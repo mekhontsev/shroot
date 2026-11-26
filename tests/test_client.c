@@ -95,12 +95,18 @@ static void arguments(shroot_context *context, const char *directory) {
     install.kind=SHROOT_SOURCE_REGISTRY;
     install.source="alpine:latest";
     file=tmpfile(); assert(file); io.output=fileno(file);
+    install.replace_resolver=1;
     assert(!shroot_environment_install(library,&install,&io,&job));
     assert(!wait_job(job).error);
     rewind(file); memset(output,0,sizeof(output)); assert(fread(output,1,sizeof(output)-1,file)>0);
     assert(strstr(output,"install\nregistry\nalpine:latest\nnamed\n"));
     assert(strstr(output,"--ca-file\n/private/trust file.pem\n"));
+    assert(strstr(output,"--replace-resolver\nnameserver 192.0.2.1\n") && !strstr(output,"--resolver\n"));
     fclose(file);
+    install.resolver=NULL;
+    assert(shroot_environment_install(library,&install,&io,&job)==-EINVAL && !job);
+    install.resolver="";
+    assert(shroot_environment_install(library,&install,&io,&job)==-EINVAL && !job);
     io=(struct shroot_io){-1,-1,-1,launch_env};
     assert(!shroot_environment_launch(library,"named",&options,&io,&job));
     result=wait_job(job);

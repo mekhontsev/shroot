@@ -73,12 +73,14 @@ static int install_options(int argc, char **argv, struct shroot_install_options 
             options->kind = !strcmp(argv[i], "--oci") ? SHROOT_SOURCE_OCI : SHROOT_SOURCE_ROOTFS;
             continue;
         }
+        int replace = !strcmp(argv[i], "--replace-resolver");
         const char **field = !strcmp(argv[i], "--name") ? &options->name :
-            !strcmp(argv[i], "--resolver") ? &options->resolver :
+            replace || !strcmp(argv[i], "--resolver") ? &options->resolver :
             !strcmp(argv[i], "--ca-file") ? &options->ca_file :
             !strcmp(argv[i], "--ca-directory") ? &options->ca_directory : NULL;
         if (!field || *field || ++i == argc || !*argv[i]) return -EINVAL;
         *field = argv[i];
+        if (replace) options->replace_resolver = 1;
     }
     return options->name && (options->kind == SHROOT_SOURCE_REGISTRY ||
            (!options->ca_file && !options->ca_directory)) ? 0 : -EINVAL;

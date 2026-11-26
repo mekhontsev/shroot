@@ -13,7 +13,7 @@ import tempfile
 import unittest
 import uuid
 
-from client_fixture import archive_fixture
+from client_fixture import archive_fixture, installed_resolver
 from rootfs_oci_fixture import write_layout
 
 BUILD = None
@@ -140,11 +140,34 @@ class LibraryTest(unittest.TestCase):
         self.call("install", backup, "--oci", "--name", "imported")
         self.call("exec", "imported", "--", "/bin/client-guest", "exit42", code=42)
 
+    def test_install_resolver_policy_is_per_instance(self):
+        selected = "search guest.example\nnameserver 2001:db8::53\n"
+        original = "nameserver 192.0.2.53\n"
+        for name, args, expected in (("replace", ["--replace-resolver", selected], selected),
+                                     ("seed", ["--resolver", selected], original),
+                                     ("preserve", [], original)):
+            with self.subTest(name=name):
+                self.call("install", self.archive, "--rootfs", "--name", name, *args)
+                store = json.loads(self.call("resolve", name))["store"]
+                self.assertEqual(installed_resolver(BUILD, store, self.root / name), expected)
+        self.assertEqual(len(list((self.library / "images").iterdir())), 1)
+
+    def test_install_rejects_conflicting_resolver_options(self):
+        for flags in (("--resolver", "--replace-resolver"), ("--replace-resolver", "--resolver"),
+                      ("--replace-resolver", "--replace-resolver")):
+            with self.subTest(flags=flags):
+                self.call("install", self.archive, "--rootfs", "--name", "conflict",
+                          flags[0], "nameserver 192.0.2.1", flags[1], "nameserver 192.0.2.2", code=125)
+        self.assertEqual(json.loads(self.call("list")), [])
+
     def test_local_oci_reuses_shared_layers(self):
         layout = self.root / "layout"
         write_layout([self.archive], layout)
-        self.call("install", layout, "--oci", "--name", "a")
+        resolver = "nameserver 2001:db8::1\n"
+        self.call("install", layout, "--oci", "--name", "a", "--replace-resolver", resolver)
         self.call("install", layout, "--oci", "--name", "b")
+        store = json.loads(self.call("resolve", "a"))["store"]
+        self.assertEqual(installed_resolver(BUILD, store, self.root / "etc-a"), resolver)
         self.assertEqual(len(list((self.library / "layers").iterdir())), 1)
         self.call("remove", "a")
         self.call("prune")
@@ -326,7 +349,8 @@ class LibraryTest(unittest.TestCase):
         link = self.root / "link"
         link.symlink_to(self.archive)
         self.call("install", link, "--rootfs", "--name", "blocked", code=1)
-        self.call("install", self.archive, "--rootfs", "--name", "blocked", "--resolver", "x" * 8193, code=1)
+        for option in ("--resolver", "--replace-resolver"):
+            self.call("install", self.archive, "--rootfs", "--name", "blocked", option, "x" * 8193, code=1)
         self.assertEqual(json.loads(self.call("list")), [])
         self.call("prune")
         self.assertFalse(list((self.library / "instances").iterdir()))

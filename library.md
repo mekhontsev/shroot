@@ -42,9 +42,20 @@ The backup is also a Linux ARM64 container image: `docker load -i alpine.tar.zst
 or an ordinary OCI archive. `install SOURCE --oci --name NAME` accepts a local
 OCI layout directory or archive and creates an instance backed by a sealed image. `install REFERENCE --name NAME` pulls a public OCI
 image over HTTPS, including registries requiring anonymous Bearer authorization.
-`--resolver CONTENTS` on installation seeds an absent or empty
-resolver file; `resolver NAME CONTENTS --replace` explicitly replaces it while
-the environment is idle. No host DNS choice or network privilege is implicit.
+
+By default, installation preserves the image's `/etc/resolv.conf`. Use
+`--resolver CONTENTS` to fill a missing or empty file, or `--replace-resolver CONTENTS`
+to set it even when the image supplies its own. These mutually exclusive options
+take literal resolv.conf text, not a host filename. Both apply only to the new
+writable instance, before its name is published. For example:
+
+```sh
+shroot install debian:stable --name work --replace-resolver 'nameserver 192.0.2.53'
+```
+
+Use a DNS server reachable from your guest in place of the example address.
+For an already installed, idle environment use `shroot resolver NAME CONTENTS --replace`.
+No host DNS choice or network privilege is implicit.
 
 Initialization, installation and restore can create the library root and, for
 the default location, its parents. An explicit directory's parent must exist.

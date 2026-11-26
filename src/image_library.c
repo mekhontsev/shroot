@@ -232,7 +232,7 @@ static int prepare_base(const char *path) {
     md_inode_store_close(store); return r;
 }
 static int install(struct md_library *lib, const char *kind, const char *source, const char *name,
-        const char *resolver,const struct md_http_trust *trust) {
+        const char *resolver,int replace_resolver,const struct md_http_trust *trust) {
     int r=require_new(lib,name);
     struct md_environment item={0};
     if (!r) { strcpy(item.name,name); item.source=(char *)source; r=uuid(item.id); }
@@ -294,7 +294,7 @@ static int install(struct md_library *lib, const char *kind, const char *source,
     if (cache>=0) close(cache);
     if (layout>=0) close(layout);
     md_image_publish_close(&staging);
-    if (!r && resolver) r=md_image_resolver(store,resolver,0);
+    if (!r && resolver) r=md_image_resolver(store,resolver,replace_resolver);
     if (!r) r=publish(lib,&item);
     if (!r) r=output_record(lib,&item);
     /* Failed unpublished instances are collected by the dependency-aware prune. */
@@ -316,15 +316,18 @@ int md_library_command(int argc,char **argv) {
     int install_command=!strcmp(operation,"install"),restore=!strcmp(operation,"restore");
     int r=0;
     const char *resolver=NULL;
+    int replace_resolver=0;
     struct md_http_trust trust={0};
     if (install_command) {
         if (argc<5 || (strcmp(argv[2],"rootfs") && strcmp(argv[2],"oci") && strcmp(argv[2],"registry"))) return -EINVAL;
         for (int i=5; i<argc; i+=2) {
-            const char **field=!strcmp(argv[i],"--resolver") ? &resolver
+            int replace=!strcmp(argv[i],"--replace-resolver");
+            const char **field=replace || !strcmp(argv[i],"--resolver") ? &resolver
                 : !strcmp(argv[i],"--ca-file") ? &trust.file
                 : !strcmp(argv[i],"--ca-directory") ? &trust.directory : NULL;
-            if (!field || *field || i+1>=argc) return -EINVAL;
+            if (!field || *field || i+1>=argc || (replace && !*argv[i+1])) return -EINVAL;
             *field=argv[i+1];
+            if (replace) replace_resolver=1;
         }
         if (strcmp(argv[2],"registry") && (trust.file || trust.directory)) return -EINVAL;
     }
@@ -335,8 +338,8 @@ int md_library_command(int argc,char **argv) {
     r=open_library(argv[0],install_command || restore || !strcmp(operation,"init"),locked,&lib);
     if (r) fprintf(stderr,"shroot: library %s: %s\n",argv[0],strerror(-r));
     if (!r && argc==2 && !strcmp(operation,"init")) { }
-    else if (!r && install_command) r=install(&lib,argv[2],argv[3],argv[4],resolver,&trust);
-    else if (!r && restore) r=install(&lib,"restore",argv[2],argv[3],NULL,NULL);
+    else if (!r && install_command) r=install(&lib,argv[2],argv[3],argv[4],resolver,replace_resolver,&trust);
+    else if (!r && restore) r=install(&lib,"restore",argv[2],argv[3],NULL,0,NULL);
     else if (!r && argc==2 && !strcmp(operation,"list")) r=list(&lib);
     else if (!r && argc==2 && !strcmp(operation,"prune")) r=md_library_prune(&lib);
     else if (!r && argc>=3) {

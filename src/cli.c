@@ -147,7 +147,7 @@ static int runtime_directory(char path[PATH_MAX]) {
 static void usage(void) {
     puts("Usage: shroot [--library DIR] [--runtime DIR] [--parent-pid PID] COMMAND [ARGS]\n"
         "  --print-library | init | list | prune | resolve NAME | remove NAME\n"
-        "  install SOURCE [--rootfs|--oci] --name NAME [--resolver CONTENTS]\n"
+        "  install SOURCE [--rootfs|--oci] --name NAME [--resolver CONTENTS | --replace-resolver CONTENTS]\n"
         "      [--ca-file FILE] [--ca-directory DIRECTORY] (registry only)\n"
         "  backup NAME ARCHIVE | restore ARCHIVE --name NAME\n"
         "  exec|run|login NAME [OPTIONS] [-- COMMAND...]\n"

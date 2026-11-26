@@ -94,6 +94,9 @@ struct shroot_install_options {
     const char *source, *name, *resolver;
     /* Optional HTTPS trust for registry pulls; NULL selects host certificates. */
     const char *ca_file, *ca_directory;
+    /* If set, resolver must be nonempty and replaces the image's resolv.conf
+     * in the new instance. Otherwise resolver only seeds a missing or empty file. */
+    int replace_resolver;
 };
 int shroot_library_initialize(shroot_library *, const struct shroot_io *, shroot_job **);
 int shroot_library_list(shroot_library *, const struct shroot_io *, shroot_job **);

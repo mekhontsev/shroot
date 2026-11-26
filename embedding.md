@@ -186,6 +186,10 @@ contract fixture. `TEST_REJECTION=ON` verifies rejection before storage mutation
 - A library captures an absolute catalog directory, without creating it or
   opening its metadata in the embedding process. Named install, resolve, launch,
   backup/restore and prune use the [native catalog owner](library.md).
+  To override the image's DNS configuration before the new name is published,
+  set `shroot_install_options.resolver` to the desired resolv.conf text and
+  `replace_resolver` to 1 before calling `shroot_environment_install()`. With
+  `replace_resolver` left at zero, that text only seeds a missing or empty file.
 - A job owns one child process, its pidfd and its completion channel. A submitted
   job is independent of the context and store objects.
 - Contexts may be used concurrently. A job has one wait owner; another thread

@@ -7,6 +7,12 @@ import tarfile
 from bundle_layout import elf_details, elf_interpreter
 
 
+def installed_resolver(build, store, destination):
+    subprocess.run([build / "shroot", "--runtime", build, "export-tree", store, "/etc", destination],
+                   check=True, timeout=30)
+    return (destination / "resolv.conf").read_text()
+
+
 def guest_libraries(binary):
     interpreter = elf_interpreter(elf_details(binary, 'readelf'))
     if not interpreter:

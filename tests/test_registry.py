@@ -12,7 +12,7 @@ import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-from client_fixture import archive_fixture
+from client_fixture import archive_fixture, installed_resolver
 from rootfs_oci_fixture import write_layout
 
 BUILD = None
@@ -190,7 +190,11 @@ class RegistryTest(unittest.TestCase):
 
     def test_explicit_digest_and_directory_trust(self):
         reference = self.ref.rsplit(":", 1)[0] + "@" + self.identity["digest"]
-        self.call("install", reference, "--name", "test", "--ca-directory", self.cert.parent)
+        resolver = "nameserver 192.0.2.42\n"
+        self.call("install", reference, "--name", "test", "--ca-directory", self.cert.parent,
+                  "--replace-resolver", resolver)
+        store = json.loads(self.call("resolve", "test"))["store"]
+        self.assertEqual(installed_resolver(BUILD, store, self.root / "etc-test"), resolver)
         self.call("exec", "test", "--", "/bin/client-guest", "exit42", code=42)
 
     def test_certificate_verification_and_no_plaintext_redirect(self):
