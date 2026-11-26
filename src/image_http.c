@@ -188,3 +188,21 @@ int md_http_get(struct md_http *http,const char *text,const char *accept,
     }
     free(url); return r;
 }
+int md_http_status_error(long status) {
+    if (status==200) return 0;
+    if (status==401 || status==403) return -EACCES;
+    if (status==404) return -ENOENT;
+    if (status==429) return -EAGAIN;
+    return -EPROTO;
+}
+int md_http_download(const struct md_http_trust *trust,const char *url,int output,uint64_t limit) {
+    struct md_http *http=NULL;
+    struct md_http_response response={0};
+    int r=md_http_open(trust,&http);
+    if (!r) r=md_http_get(http,url,NULL,NULL,NULL,output,limit,&response);
+    if (!r && (r=md_http_status_error(response.status)))
+        fprintf(stderr,"shroot: archive download: HTTP %ld\n",response.status);
+    free(response.challenge);
+    md_http_close(http);
+    return r;
+}

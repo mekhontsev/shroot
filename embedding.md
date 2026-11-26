@@ -161,7 +161,7 @@ still contributes code to each executable that links it. `libshroot` itself has
 no SQLite dependency in either configuration.
 
 Other bundled third-party dependencies are static. Curl and Mbed TLS serve only
-the image worker's registry operations; lwIP and minimal SHA/HMAC retain their
+the image worker's HTTPS downloads; lwIP and minimal SHA/HMAC retain their
 existing runtime owners. Full TLS and minimal cryptography have separate symbol
 namespaces. The embedding library loads none of these dependencies. Updating a
 bundled dependency requires rebuilding the matching native bundle.
@@ -186,6 +186,9 @@ contract fixture. `TEST_REJECTION=ON` verifies rejection before storage mutation
 - A library captures an absolute catalog directory, without creating it or
   opening its metadata in the embedding process. Named install, resolve, launch,
   backup/restore and prune use the [native catalog owner](library.md).
+  To install a rootfs directly from HTTPS, use `SHROOT_SOURCE_ROOTFS` with
+  the URL in `source` and the expected archive digest in `sha256`; the client
+  does not download anything itself.
   To override the image's DNS configuration before the new name is published,
   set `shroot_install_options.resolver` to the desired resolv.conf text and
   `replace_resolver` to 1 before calling `shroot_environment_install()`. With

@@ -92,11 +92,14 @@ enum shroot_source_kind { SHROOT_SOURCE_ROOTFS, SHROOT_SOURCE_OCI, SHROOT_SOURCE
 struct shroot_install_options {
     enum shroot_source_kind kind;
     const char *source, *name, *resolver;
-    /* Optional HTTPS trust for registry pulls; NULL selects host certificates. */
+    /* Optional HTTPS trust for registry pulls or remote rootfs; NULL uses host trust. */
     const char *ca_file, *ca_directory;
     /* If set, resolver must be nonempty and replaces the image's resolv.conf
      * in the new instance. Otherwise resolver only seeds a missing or empty file. */
     int replace_resolver;
+    /* SHA-256 of the archive bytes (64 hex digits). Required for HTTPS rootfs,
+     * optional for local rootfs; registry references use OCI digests instead. */
+    const char *sha256;
 };
 int shroot_library_initialize(shroot_library *, const struct shroot_io *, shroot_job **);
 int shroot_library_list(shroot_library *, const struct shroot_io *, shroot_job **);

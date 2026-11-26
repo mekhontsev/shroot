@@ -162,13 +162,6 @@ static int challenge(const char *text,char **realm,char **service) {
     if (r) { free(*realm); free(*service); *realm=*service=NULL; }
     return r;
 }
-static int status_error(long status) {
-    if (status==200) return 0;
-    if (status==401 || status==403) return -EACCES;
-    if (status==404) return -ENOENT;
-    if (status==429) return -EAGAIN;
-    return -EPROTO;
-}
 static int authorize(struct registry *reg,const char *header) {
     char *realm=NULL,*service=NULL,*url=NULL,*next=NULL,*json=NULL,*token=NULL,*access=NULL;
     int r=challenge(header,&realm,&service);
@@ -186,7 +179,7 @@ static int authorize(struct registry *reg,const char *header) {
     if (!r && (fd=(int)md_host_temporary(reg->cache,".",0600))<0) r=fd;
     struct md_http_response response={0};
     if (!r) r=md_http_get(reg->http,url,"application/json",NULL,NULL,fd,JSON_LIMIT,&response);
-    if (!r) r=status_error(response.status);
+    if (!r) r=md_http_status_error(response.status);
     if (!r) r=md_image_read(fd,JSON_LIMIT,&json);
     if (!r) r=md_json_validate(reg->json,json,strlen(json));
     if (!r) { r=md_json_string(reg->json,json,"$.token",&token); if (r==-ENOENT) r=0; }
@@ -211,7 +204,7 @@ static int request(struct registry *reg,const char *kind,const char *id,int fd,u
         int retry=!r && !attempt && response.status==401 && response.challenge;
         if (retry) r=authorize(reg,response.challenge);
         else if (!r) {
-            r=status_error(response.status);
+            r=md_http_status_error(response.status);
             if (r) fprintf(stderr,"shroot: registry %s: HTTP %ld\n",kind,response.status);
         }
         free(response.challenge);

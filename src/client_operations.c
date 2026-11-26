@@ -1,5 +1,6 @@
 #include "client_internal.h"
 #include "attachment_option.h"
+#include "install_source.h"
 #include <errno.h>
 
 static int command(shroot_context *context, const char *name, const char *first,
@@ -187,9 +188,7 @@ ENVIRONMENT_OPERATION(shroot_environment_remove,"remove")
 #undef ENVIRONMENT_OPERATION
 int shroot_environment_install(shroot_library *lib,const struct shroot_install_options *options,
         const struct shroot_io *io,shroot_job **out) {
-    if (!options || options->kind<SHROOT_SOURCE_ROOTFS || options->kind>SHROOT_SOURCE_REGISTRY
-            || (options->replace_resolver && (!options->resolver || !*options->resolver))
-            || (options->kind!=SHROOT_SOURCE_REGISTRY && (options->ca_file || options->ca_directory))) {
+    if (md_install_options_error(options)) {
         if (out) *out=NULL;
         return -EINVAL;
     }
@@ -198,6 +197,7 @@ int shroot_environment_install(shroot_library *lib,const struct shroot_install_o
     const char *kinds[]={"rootfs","oci","registry"};
     shroot_argument(&args,kinds[options->kind]);
     shroot_argument(&args,options->source); shroot_argument(&args,options->name);
+    shroot_option(&args,"--sha256",options->sha256);
     shroot_option(&args,options->replace_resolver ? "--replace-resolver" : "--resolver",options->resolver);
     shroot_option(&args,"--ca-file",options->ca_file);
     shroot_option(&args,"--ca-directory",options->ca_directory);

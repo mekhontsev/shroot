@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "host_open.h"
+#include "install_source.h"
 #include "image_library.h"
 #include "image_io.h"
 #include "image_json.h"
@@ -231,70 +232,96 @@ static int prepare_base(const char *path) {
     if (!r && !md_inode_store_readonly(store)) r=-EINVAL;
     md_inode_store_close(store); return r;
 }
-static int install(struct md_library *lib, const char *kind, const char *source, const char *name,
-        const char *resolver,int replace_resolver,const struct md_http_trust *trust) {
+static int rootfs_snapshot(struct md_library *lib,const struct shroot_install_options *options,
+        const struct md_http_trust *trust,int *snapshot,char digest[65]) {
+    int work=openat(lib->root,"work",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (work<0) return -errno;
+    int r=0;
+    if (md_rootfs_https(options)) {
+        *snapshot=(int)md_host_temporary(work,".",0600);
+        if (*snapshot<0) r=*snapshot;
+        else {
+            fprintf(stderr,"shroot: downloading rootfs (SHA-256 %s)\n",options->sha256);
+            r=md_http_download(trust,options->source,*snapshot,MD_IMAGE_MAX_BYTES);
+        }
+    } else {
+        int fd=open(options->source,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        if (fd<0) r=-errno;
+        else { r=md_image_snapshot(fd,work,MD_IMAGE_MAX_BYTES,snapshot); close(fd); }
+    }
+    close(work);
+    struct stat st;
+    if (!r && fstat(*snapshot,&st)) r=-errno;
+    if (!r) r=md_image_hash(*snapshot,(uint64_t)st.st_size,digest);
+    if (!r && options->sha256 && strcasecmp(options->sha256,digest)) {
+        fprintf(stderr,"shroot: rootfs SHA-256 mismatch (expected %s, received %s)\n",options->sha256,digest);
+        r=-EBADMSG;
+    }
+    return r;
+}
+static int install(struct md_library *lib,const struct shroot_install_options *options,int restore) {
+    const char *source=options->source,*name=options->name;
+    struct md_http_trust trust={.file=options->ca_file,.directory=options->ca_directory};
     int r=require_new(lib,name);
     struct md_environment item={0};
     if (!r) { strcpy(item.name,name); item.source=(char *)source; r=uuid(item.id); }
     if (!r) r=uuid(item.key);
     char store[PATH_MAX],base[PATH_MAX],layers[PATH_MAX],input[PATH_MAX];
     if (!r) r=md_library_path(lib,"instances",item.key,store);
-    int work=-1,snapshot=-1,cache=-1,layout=-1;
+    int snapshot=-1,cache=-1,layout=-1;
+    char source_digest[72];
     char cache_path[PATH_MAX];
     struct md_image_publish staging={.stage=-1,.parent=-1};
-    if (!r && !strcmp(kind,"rootfs")) {
-        work=openat(lib->root,"work",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-        if (work<0) r=-errno;
-        int fd=r ? -1 : open(source,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
-        if (!r && fd<0) r=-errno;
-        if (!r) r=md_image_snapshot(fd,work,MD_IMAGE_MAX_BYTES,&snapshot);
-        if (fd>=0) close(fd);
-        struct stat st;
-        if (!r && fstat(snapshot,&st)) r=-errno;
+    if (!r && restore) r=md_image_archive_import(source,store,1);
+    else if (!r && options->kind==SHROOT_SOURCE_ROOTFS) {
         char digest[65];
-        if (!r) r=md_image_hash(snapshot,(uint64_t)st.st_size,digest);
+        r=rootfs_snapshot(lib,options,&trust,&snapshot,digest);
         if (!r) {
             snprintf(item.image,sizeof(item.image),"import-v%d-rootfs-%s",MD_IMAGE_IMPORT_VERSION,digest);
+            if (md_rootfs_https(options)) {
+                /* Signed URLs may contain credentials. Only the digest belongs in the catalog. */
+                snprintf(source_digest,sizeof(source_digest),"sha256:%s",digest);
+                item.source=source_digest;
+            }
         }
-    } else if (!r && !strcmp(kind,"oci")) {
+    } else if (!r && options->kind==SHROOT_SOURCE_OCI) {
         char id[37]; r=uuid(id);
         if (!r) snprintf(item.image,sizeof(item.image),"import-v%d-local-%s",MD_IMAGE_IMPORT_VERSION,id);
         struct stat st;
         if (!r && lstat(source,&st)) r=-errno;
         if (!r && !S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) r=-EINVAL;
         if (!r && !realpath(source,input)) r=-errno;
-    } else if (!r && !strcmp(kind,"registry")) {
+    } else if (!r && options->kind==SHROOT_SOURCE_REGISTRY) {
         r=md_library_path(lib,"work","registry",input);
         if (!r) r=md_image_publish_begin(input,&staging);
         if (!r && mkdirat(staging.stage,"store",0700)) r=-errno;
         if (!r && (layout=openat(staging.stage,"store",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC))<0) r=-errno;
         if (!r && (cache=openat(lib->root,"cache",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC))<0) r=-errno;
         char digest[72];
-        if (!r) r=md_registry_pull(lib->json,source,cache,layout,trust,digest);
+        if (!r) r=md_registry_pull(lib->json,source,cache,layout,&trust,digest);
         if (!r) {
             strcpy(input,staging.path);
             snprintf(item.image,sizeof(item.image),"import-v%d-oci-%s",MD_IMAGE_IMPORT_VERSION,digest+7);
             r=md_library_path(lib,"cache",NULL,cache_path);
         }
     }
-    if (!r && strcmp(kind,"restore")) {
+    if (!r && !restore) {
         r=md_library_path(lib,"images",item.image,base);
         struct stat st;
         if (!r && !lstat(base,&st)) r=S_ISDIR(st.st_mode) ? prepare_base(base) : -EINVAL;
         else if (!r && errno!=ENOENT) r=-errno;
-        else if (!r && !strcmp(kind,"rootfs")) r=md_image_archive_snapshot(snapshot,base,0);
+        else if (!r && options->kind==SHROOT_SOURCE_ROOTFS) r=md_image_archive_snapshot(snapshot,base,0);
         else if (!r) {
             r=md_library_path(lib,"layers",NULL,layers);
             if (!r) r=md_image_import(input,base,NULL,1,layers,cache>=0 ? cache_path : NULL);
         }
         if (!r) r=md_image_create(base,store);
-    } else if (!r) r=md_image_archive_import(source,store,1);
+    }
     if (snapshot>=0) close(snapshot);
-    if (work>=0) close(work);
     if (cache>=0) close(cache);
     if (layout>=0) close(layout);
     md_image_publish_close(&staging);
-    if (!r && resolver) r=md_image_resolver(store,resolver,replace_resolver);
+    if (!r && options->resolver) r=md_image_resolver(store,options->resolver,options->replace_resolver);
     if (!r) r=publish(lib,&item);
     if (!r) r=output_record(lib,&item);
     /* Failed unpublished instances are collected by the dependency-aware prune. */
@@ -315,31 +342,37 @@ int md_library_command(int argc,char **argv) {
     const char *operation=argv[1];
     int install_command=!strcmp(operation,"install"),restore=!strcmp(operation,"restore");
     int r=0;
-    const char *resolver=NULL;
-    int replace_resolver=0;
-    struct md_http_trust trust={0};
+    struct shroot_install_options options={0};
     if (install_command) {
-        if (argc<5 || (strcmp(argv[2],"rootfs") && strcmp(argv[2],"oci") && strcmp(argv[2],"registry"))) return -EINVAL;
+        if (argc<5) return -EINVAL;
+        if (!strcmp(argv[2],"rootfs")) options.kind=SHROOT_SOURCE_ROOTFS;
+        else if (!strcmp(argv[2],"oci")) options.kind=SHROOT_SOURCE_OCI;
+        else if (!strcmp(argv[2],"registry")) options.kind=SHROOT_SOURCE_REGISTRY;
+        else return -EINVAL;
+        options.source=argv[3]; options.name=argv[4];
         for (int i=5; i<argc; i+=2) {
             int replace=!strcmp(argv[i],"--replace-resolver");
-            const char **field=replace || !strcmp(argv[i],"--resolver") ? &resolver
-                : !strcmp(argv[i],"--ca-file") ? &trust.file
-                : !strcmp(argv[i],"--ca-directory") ? &trust.directory : NULL;
-            if (!field || *field || i+1>=argc || (replace && !*argv[i+1])) return -EINVAL;
+            const char **field=replace || !strcmp(argv[i],"--resolver") ? &options.resolver
+                : !strcmp(argv[i],"--sha256") ? &options.sha256
+                : !strcmp(argv[i],"--ca-file") ? &options.ca_file
+                : !strcmp(argv[i],"--ca-directory") ? &options.ca_directory : NULL;
+            if (!field || *field || i+1>=argc) return -EINVAL;
             *field=argv[i+1];
-            if (replace) replace_resolver=1;
+            if (replace) options.replace_resolver=1;
         }
-        if (strcmp(argv[2],"registry") && (trust.file || trust.directory)) return -EINVAL;
+        if (md_install_options_error(&options)) return -EINVAL;
     }
-    if (restore && argc!=4) return -EINVAL;
+    if (restore) {
+        if (argc!=4) return -EINVAL;
+        options.source=argv[2]; options.name=argv[3];
+    }
     if (!strcmp(operation,"init") && argc!=2) return -EINVAL;
     struct md_library lib;
     int locked=strcmp(operation,"list") && strcmp(operation,"resolve");
     r=open_library(argv[0],install_command || restore || !strcmp(operation,"init"),locked,&lib);
     if (r) fprintf(stderr,"shroot: library %s: %s\n",argv[0],strerror(-r));
     if (!r && argc==2 && !strcmp(operation,"init")) { }
-    else if (!r && install_command) r=install(&lib,argv[2],argv[3],argv[4],resolver,replace_resolver,&trust);
-    else if (!r && restore) r=install(&lib,"restore",argv[2],argv[3],NULL,0,NULL);
+    else if (!r && (install_command || restore)) r=install(&lib,&options,restore);
     else if (!r && argc==2 && !strcmp(operation,"list")) r=list(&lib);
     else if (!r && argc==2 && !strcmp(operation,"prune")) r=md_library_prune(&lib);
     else if (!r && argc>=3) {

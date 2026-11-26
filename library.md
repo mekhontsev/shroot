@@ -100,11 +100,30 @@ where possible. `relocate-library OLD NEW` moves an idle library without copying
 file bodies and coordinates with the same catalog lock. A library handle captures
 its selected path; recreate handles after an explicitly coordinated move.
 
-Rootfs input is copied once into a private anonymous snapshot before hashing and
-import. Identical archives share a sealed base image but retain separate
+Local rootfs input is copied once into a private anonymous snapshot before hashing
+and import. Identical archives share a sealed base image but retain separate
 environment IDs and writable stores. Local OCI layouts use shared verified
 layers. The importer owns archive validation and metadata; the catalog never
 extracts files itself or creates another filesystem implementation.
+
+## HTTPS Rootfs Archives
+
+```sh
+shroot install "$url" --rootfs --sha256 "$sha256" --name alpine
+```
+
+Supply the expected SHA-256 (64 hex digits) of the archive **as downloaded**,
+from a trusted source. Tar, gzip and zstd rootfs archives use the same importer
+as local files. On a local rootfs, `--sha256` is optional. Registry references
+use OCI digests instead.
+
+The image worker follows HTTPS-only redirects, verifies TLS with the same trust
+settings as registry pulls and accepts only a complete HTTP 200 response. It
+downloads into a private anonymous file (up to 64 GiB), checks the digest, then
+imports from that file. No archive cache or second download file is created.
+A failed or cancelled transfer publishes no environment; retry the same command.
+Identical bytes from disk or HTTPS share the same sealed base. For a URL source
+the catalog records `sha256:HEX` rather than retaining a potentially signed URL.
 
 ## Registry Downloads
 
@@ -187,5 +206,6 @@ Every run creates and removes its own temporary library.
 the actual CLI, image worker and importer. It covers anonymous Bearer exchange,
 multi-platform selection, cross-origin redirects, certificate verification,
 corrupt input/cache, cancellation and retry, then executes the imported guest.
-It requires Python and the OpenSSL command-line tool to generate ephemeral
-certificates; no public network or preinstalled distribution is required.
+It also installs tar, gzip and zstd rootfs archives with pinned digests and
+checks truncated transfers and cleanup. It uses Python, OpenSSL for ephemeral
+certificates and zstd for test archives; no public network or preinstalled distribution is required.

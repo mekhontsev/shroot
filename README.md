@@ -89,6 +89,9 @@ for details on guest metadata and ownership.
 
 Already have an ARM64 rootfs tarball? Import it with
 `shroot install alpine-rootfs.tar.gz --rootfs --name alpine`.
+To install directly from its HTTPS URL, use
+`shroot install "$url" --rootfs --sha256 "$sha256" --name alpine`
+with the archive's digest from a trusted source.
 `shroot --print-library` shows where your environments live.
 See the [library guide](library.md) for other image sources, storage locations and cleanup.
 

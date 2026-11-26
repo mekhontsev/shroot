@@ -275,7 +275,7 @@ guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/process_owner.c ${sr
     ${src}/elf.c ${src}/fs_client.c ${wire} ${raw})
 target_compile_definitions(image PRIVATE MD_NO_START MD_USE_LIBC)
 target_compile_options(image PRIVATE -iquote ${src})
-target_include_directories(image PRIVATE ${guest_archive_SOURCE_DIR}/libarchive)
+target_include_directories(image PRIVATE include ${guest_archive_SOURCE_DIR}/libarchive)
 target_link_libraries(image PRIVATE guest-database guest-sha256 archive_static shroot-image-http m)
 
 install(TARGETS bootstrap supervisor run service image RUNTIME DESTINATION libexec/shroot COMPONENT Shroot)

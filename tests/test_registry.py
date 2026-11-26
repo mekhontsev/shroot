@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Production OCI client against authenticated local HTTPS registries and CDNs."""
+"""Production OCI and rootfs downloads against local HTTPS origins and CDNs."""
 import argparse
+import gzip
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -43,11 +45,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         for key, value in headers:
             self.send_header(key, value)
-        self.send_header("Content-Length", str(len(data)))
+        if not any(key.lower() == "content-length" for key, _ in headers):
+            self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        if self.path.endswith(fixture.layer_digest) and fixture.pause_layer:
-            fixture.layer_entered.set()
-            fixture.layer_release.wait(15)
+        if (self.path.endswith(fixture.layer_digest) or self.path == "/archive") and fixture.pause_payload:
+            fixture.payload_entered.set()
+            fixture.payload_release.wait(15)
         try:
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
@@ -88,9 +91,9 @@ class RegistryTest(unittest.TestCase):
         self.index = {"schemaVersion": 2, "mediaType": MEDIA + "index.v1+json",
                       "manifests": [wrong_arch, descriptor]}
         self.requests = []
-        self.pause_layer = False
-        self.layer_entered, self.layer_release = threading.Event(), threading.Event()
-        self.addCleanup(self.layer_release.set)
+        self.pause_payload = False
+        self.payload_entered, self.payload_release = threading.Event(), threading.Event()
+        self.addCleanup(self.payload_release.set)
         self.corrupt = None
         self.fail_layer = False
         self.redirect = True
@@ -117,7 +120,7 @@ class RegistryTest(unittest.TestCase):
         thread.start()
 
         def close():
-            self.layer_release.set()
+            self.payload_release.set()
             server.shutdown()
             server.server_close()
             thread.join(5)
@@ -127,6 +130,17 @@ class RegistryTest(unittest.TestCase):
 
     def reply(self, role, path, headers):
         route = urlsplit(path)
+        if route.path == "/rootfs":
+            scheme = "http" if self.downgrade else "https"
+            return 302, [("Location", f"{scheme}://localhost:{self.cdn.server_port}/archive")], b"redirect"
+        if route.path in ("/archive", "/truncated", "/too-large", "/not-found", "/invalid-archive"):
+            data = (self.root / "rootfs.tar.gz").read_bytes()
+            if route.path in ("/truncated", "/too-large"):
+                size = len(data) + 1 if route.path == "/truncated" else (64 << 30) + 1
+                return 200, [("Content-Length", str(size)), ("Connection", "close")], data
+            if route.path == "/invalid-archive":
+                return 200, [], b"not a tar archive"
+            return (404 if route.path == "/not-found" else 200), [], data
         if role == "cdn":
             if self.foreign_auth:
                 return 401, [("WWW-Authenticate", f'Bearer realm="https://localhost:{self.registry.server_port}/evil"')], b""
@@ -187,6 +201,62 @@ class RegistryTest(unittest.TestCase):
         self.assertFalse(any("/blobs/" in path or role == "cdn" for role, path, _ in self.requests))
         self.assertEqual(len(list((self.library / "images").iterdir())), 1)
         self.assertFalse(list((self.library / "work").iterdir()))
+
+    def rootfs_args(self, path="/rootfs", digest=None):
+        if digest is None:
+            digest = hashlib.sha256((self.root / "rootfs.tar.gz").read_bytes()).hexdigest()
+        return ["install", f"https://localhost:{self.registry.server_port}{path}", "--rootfs",
+                "--name", "remote", "--sha256", digest, "--ca-file", str(self.cert)]
+
+    def test_https_rootfs_shares_verified_local_image(self):
+        archive = self.root / "rootfs.tar.gz"
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.call(*self.rootfs_args("/rootfs?temporary-token=secret", digest.upper()))
+        remote = json.loads(self.call("resolve", "remote"))
+        self.assertEqual(remote["source"], "sha256:" + digest)
+        self.assertTrue(any(role == "cdn" and path == "/archive" for role, path, _ in self.requests))
+        self.assertTrue(all(auth is None for _, _, auth in self.requests))
+        self.call("exec", "remote", "--", "/bin/client-guest", "exit42", code=42)
+        self.call("install", archive, "--rootfs", "--sha256", digest, "--name", "local")
+        local = json.loads(self.call("resolve", "local"))
+        self.assertEqual(remote["image"], local["image"])
+        self.assertNotEqual(remote["store"], local["store"])
+        for directory in ("work", "cache"):
+            self.assertFalse(list((self.library / directory).iterdir()))
+
+    def test_https_rootfs_rejects_unverified_or_incomplete_input(self):
+        args = self.rootfs_args()
+        for options in (args[:5], self.rootfs_args(digest="z"*64), self.rootfs_args(digest="0"*63),
+                        [*args[:1], args[1].replace("https:", "http:"), *args[2:]],
+                        [*args[:1], args[1].replace("https:", "file:"), *args[2:]]):
+            self.call(*options, code=125)
+        self.assertEqual(self.requests, [])
+        for url in (args[1] + "#fragment", args[1].replace("https://", "https://user:pass@")):
+            self.call(args[0], url, *args[2:], code=1)
+        self.assertEqual(self.requests, [])
+        self.call(*args[:-2], code=1)  # the test CA is not a trusted system CA
+        self.downgrade = True
+        self.call(*args, code=1)
+        self.assertFalse(any(role == "cdn" for role, _, _ in self.requests))
+        self.downgrade = False
+        for path, digest in (("/archive", "0"*64), ("/truncated", None), ("/not-found", None),
+                             ("/too-large", None), ("/invalid-archive", hashlib.sha256(b"not a tar archive").hexdigest())):
+            with self.subTest(path=path):
+                self.call(*self.rootfs_args(path, digest), code=1)
+                for directory in ("work", "cache", "images", "instances", "names"):
+                    self.assertFalse(list((self.library / directory).iterdir()), directory)
+        self.call(*args)
+
+    def test_https_rootfs_uses_archive_bytes_not_url_extension(self):
+        archive = self.root / "rootfs.tar.gz"
+        tar = gzip.decompress(archive.read_bytes())
+        zst = subprocess.run(["zstd", "-q", "-c"], input=tar, capture_output=True, check=True).stdout
+        for codec, data in (("tar", tar), ("zstd", zst)):
+            with self.subTest(codec=codec):
+                archive.write_bytes(data)
+                self.call(*self.rootfs_args("/archive"))
+                self.call("exec", "remote", "--", "/bin/client-guest", "exit42", code=42)
+                self.call("remove", "remote")
 
     def test_explicit_digest_and_directory_trust(self):
         reference = self.ref.rsplit(":", 1)[0] + "@" + self.identity["digest"]
@@ -266,23 +336,32 @@ class RegistryTest(unittest.TestCase):
                 self.install(code=1)
         self.assertFalse(list((self.library / "names").iterdir()))
 
-    def test_cancelled_download_has_no_named_partial_and_releases_lock(self):
-        self.redirect = False
-        self.pause_layer = True
-        command = self.cli + ["install", self.ref, "--name", "test", "--ca-file", str(self.cert)]
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    def cancel_download(self, args):
+        self.pause_payload = True
+        process = subprocess.Popen(self.cli + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            self.assertTrue(self.layer_entered.wait(10), "download did not reach the layer")
+            self.assertTrue(self.payload_entered.wait(10), "download did not reach the payload")
             process.send_signal(signal.SIGTERM)
             output, error = process.communicate(timeout=5)
             self.assertNotEqual(process.returncode, 0, output + error)
         finally:
-            self.layer_release.set()
+            self.payload_release.set()
             if process.poll() is None:
                 process.kill()
             process.communicate(timeout=5)
+        self.pause_payload = False
+
+    def test_cancelled_rootfs_download_releases_anonymous_file_and_name(self):
+        args = self.rootfs_args()
+        self.cancel_download(args)
+        for directory in ("work", "cache", "images", "instances", "names"):
+            self.assertFalse(list((self.library / directory).iterdir()), directory)
+        self.call(*args)
+
+    def test_cancelled_download_has_no_named_partial_and_releases_lock(self):
+        self.redirect = False
+        self.cancel_download(["install", self.ref, "--name", "test", "--ca-file", str(self.cert)])
         self.assertFalse((self.library / "cache" / self.layer_digest[7:]).exists())
-        self.pause_layer = False
         self.install()
         self.assertFalse(list((self.library / "work").iterdir()))
         self.assertFalse(list((self.library / "cache").glob(".download-*")))

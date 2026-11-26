@@ -13,4 +13,6 @@ int md_http_query(const char *url, const char *key, const char *value, char **ou
 int md_http_get(struct md_http *, const char *url, const char *accept,
     const char *token_origin, const char *token, int output, uint64_t limit,
     struct md_http_response *);
+int md_http_status_error(long status);
+int md_http_download(const struct md_http_trust *, const char *url, int output, uint64_t limit);
 #endif

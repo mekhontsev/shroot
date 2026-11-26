@@ -123,7 +123,8 @@ and launch data. `libshroot` and its CLI use this owner through a private,
 same-bundle management contract. Standalone `service` and offline clients reuse
 the filesystem engine rather than a separate filesystem implementation.
 The [native named catalog](library.md) supplies local OCI/rootfs installation,
-authenticated anonymous HTTPS OCI pulls and dependency-aware cleanup through
+SHA-256-pinned HTTPS rootfs downloads, authenticated anonymous HTTPS OCI pulls
+and dependency-aware cleanup through
 the public library and CLI. Integrators, including MagicDesk, use this catalog
 rather than maintaining their own environment metadata or import implementation.
 

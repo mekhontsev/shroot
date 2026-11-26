@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "cli_library.h"
+#include "install_source.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,14 +77,16 @@ static int install_options(int argc, char **argv, struct shroot_install_options 
         int replace = !strcmp(argv[i], "--replace-resolver");
         const char **field = !strcmp(argv[i], "--name") ? &options->name :
             replace || !strcmp(argv[i], "--resolver") ? &options->resolver :
+            !strcmp(argv[i], "--sha256") ? &options->sha256 :
             !strcmp(argv[i], "--ca-file") ? &options->ca_file :
             !strcmp(argv[i], "--ca-directory") ? &options->ca_directory : NULL;
         if (!field || *field || ++i == argc || !*argv[i]) return -EINVAL;
         *field = argv[i];
         if (replace) options->replace_resolver = 1;
     }
-    return options->name && (options->kind == SHROOT_SOURCE_REGISTRY ||
-           (!options->ca_file && !options->ca_directory)) ? 0 : -EINVAL;
+    const char *error = md_install_options_error(options);
+    if (error) fprintf(stderr, "shroot: %s\n", error);
+    return error ? -EINVAL : 0;
 }
 
 int cli_library_submit(shroot_context *context, const char *selected, int argc,

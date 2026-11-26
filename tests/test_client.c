@@ -107,6 +107,18 @@ static void arguments(shroot_context *context, const char *directory) {
     assert(shroot_environment_install(library,&install,&io,&job)==-EINVAL && !job);
     install.resolver="";
     assert(shroot_environment_install(library,&install,&io,&job)==-EINVAL && !job);
+    install=(struct shroot_install_options){.kind=SHROOT_SOURCE_ROOTFS,.name="named",
+        .source="https://example.invalid/rootfs.tar.zst",.ca_file="/private/ca.pem"};
+    assert(shroot_environment_install(library,&install,&io,&job)==-EINVAL && !job);
+    install.sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    file=tmpfile(); assert(file); io.output=fileno(file);
+    assert(!shroot_environment_install(library,&install,&io,&job));
+    assert(!wait_job(job).error);
+    rewind(file); memset(output,0,sizeof(output)); assert(fread(output,1,sizeof(output)-1,file)>0);
+    assert(strstr(output,"install\nrootfs\nhttps://example.invalid/rootfs.tar.zst\nnamed\n"));
+    assert(strstr(output,"--sha256\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"));
+    assert(strstr(output,"--ca-file\n/private/ca.pem\n"));
+    fclose(file);
     io=(struct shroot_io){-1,-1,-1,launch_env};
     assert(!shroot_environment_launch(library,"named",&options,&io,&job));
     result=wait_job(job);
