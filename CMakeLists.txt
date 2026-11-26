@@ -268,7 +268,7 @@ target_compile_options(shroot-image-http PRIVATE -std=c17 -O2 -Wall -Wextra -Wer
 target_compile_definitions(shroot-image-http PRIVATE SHROOT_VERSION="${SHROOT_VERSION}")
 target_link_libraries(shroot-image-http PRIVATE CURL::libcurl_static)
 guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/process_owner.c ${src}/image_io.c ${src}/image_json.c ${src}/launch_registry.c ${src}/image_launches.c ${src}/image_applications.c
-    ${src}/image_presentation.c
+    ${src}/image_presentation.c ${src}/image_tar_reader.c
     ${src}/image_import.c ${src}/image_library.c ${src}/image_library_gc.c ${src}/image_registry.c ${src}/image_oci.c ${src}/image_oci_archive.c ${src}/image_layer.c ${src}/image_pool.c ${src}/image_backup.c ${src}/image_maintenance.c ${src}/image_relocate.c
     ${src}/image_acl.c ${src}/image_publish.c ${src}/image_launch.c ${src}/image_prepare.c ${src}/image_export.c ${src}/guest_accounts.c ${src}/socket_routes.c ${inodes}
     ${namespace_engine} ${mounts} ${src}/image_catalogue.c ${src}/elf_admission.c ${identity} ${src}/proc_paths.c
@@ -276,7 +276,7 @@ guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/process_owner.c ${sr
 target_compile_definitions(image PRIVATE MD_NO_START MD_USE_LIBC)
 target_compile_options(image PRIVATE -iquote ${src})
 target_include_directories(image PRIVATE include ${guest_archive_SOURCE_DIR}/libarchive)
-target_link_libraries(image PRIVATE guest-database guest-sha256 archive_static shroot-image-http m)
+target_link_libraries(image PRIVATE guest-database guest-sha256 archive_static liblzma shroot-image-http m)
 
 install(TARGETS bootstrap supervisor run service image RUNTIME DESTINATION libexec/shroot COMPONENT Shroot)
 install(DIRECTORY "${shroot_license_directory}/" DESTINATION share/doc/shroot/licenses COMPONENT Shroot)
@@ -611,7 +611,7 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(test_image_layer PRIVATE -iquote ${src} -UNDEBUG)
     target_compile_definitions(test_image_layer PRIVATE MD_INODE_TESTING MD_NO_START MD_USE_LIBC)
     target_include_directories(test_image_layer PRIVATE ${guest_archive_SOURCE_DIR}/libarchive)
-    target_link_libraries(test_image_layer PRIVATE guest-database guest-sha256 archive_static shroot-image-http m)
+    target_link_libraries(test_image_layer PRIVATE guest-database guest-sha256 archive_static liblzma shroot-image-http m)
     foreach(name inodes schema publication native_leaf durability import rpc snapshot mounts credentials)
         guest_executable(test_${name} tests/test_${name}.c ${inodes})
         target_compile_options(test_${name} PRIVATE -iquote ${src} -UNDEBUG)

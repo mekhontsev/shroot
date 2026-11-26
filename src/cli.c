@@ -89,6 +89,7 @@ static int submit(shroot_context *context, int argc, char **argv, shroot_job **o
     const char *name = argv[0];
     if (argc == 1 && !strcmp(name, "format")) return shroot_storage_format(context, NULL, out);
     if (argc == 1 && !strcmp(name, "import-version")) return shroot_import_version(context, NULL, out);
+    if (argc == 1 && !strcmp(name, "rootfs-formats")) return shroot_rootfs_formats(context, NULL, out);
     if (argc == 2 && !strcmp(name, "recover-staging")) return shroot_recover_staging(context, argv[1], NULL, out);
     if (argc == 2 && !strcmp(name, "remove-layer")) return shroot_remove_layer(context, argv[1], NULL, out);
     if (argc == 3 && !strcmp(name, "relocate-library")) return shroot_relocate_library(context, argv[1], argv[2], NULL, out);
@@ -161,7 +162,7 @@ static void usage(void) {
         "  Options: --user USER --cwd PATH --env KEY=VALUE --network MODE --dns IP\n"
         "           --bind HOST GUEST --bind-ro HOST GUEST --bind-ro-create HOST GUEST --statistics\n"
         "           --bind-fuse SOCKET GUEST --bind-fuse-ro SOCKET GUEST\n"
-        "  --version | format | import-version");
+        "  --version | format | import-version | rootfs-formats");
 }
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--version")) { puts(shroot_version()); return 0; }

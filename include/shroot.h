@@ -87,6 +87,8 @@ int shroot_relocate_library(shroot_context *, const char *source, const char *de
 int shroot_remove_layer(shroot_context *, const char *path, const struct shroot_io *, shroot_job **);
 int shroot_storage_format(shroot_context *, const struct shroot_io *, shroot_job **);
 int shroot_import_version(shroot_context *, const struct shroot_io *, shroot_job **);
+/* Newline-separated formats accepted by install --rootfs. */
+int shroot_rootfs_formats(shroot_context *, const struct shroot_io *, shroot_job **);
 
 enum shroot_source_kind { SHROOT_SOURCE_ROOTFS, SHROOT_SOURCE_OCI, SHROOT_SOURCE_REGISTRY };
 struct shroot_install_options {

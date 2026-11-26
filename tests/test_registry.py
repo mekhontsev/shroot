@@ -5,6 +5,7 @@ import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import lzma
 from pathlib import Path
 import signal
 import ssl
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
+import zlib
 
 from client_fixture import archive_fixture, installed_resolver
 from rootfs_oci_fixture import write_layout
@@ -251,12 +253,36 @@ class RegistryTest(unittest.TestCase):
         archive = self.root / "rootfs.tar.gz"
         tar = gzip.decompress(archive.read_bytes())
         zst = subprocess.run(["zstd", "-q", "-c"], input=tar, capture_output=True, check=True).stdout
-        for codec, data in (("tar", tar), ("zstd", zst)):
+        # Split across two XZ streams inside a tar record, not at an entry boundary.
+        xz = lzma.compress(tar[:777]) + lzma.compress(tar[777:])
+        for codec, data in (("tar", tar), ("zstd", zst), ("xz", xz)):
             with self.subTest(codec=codec):
                 archive.write_bytes(data)
                 self.call(*self.rootfs_args("/archive"))
+                identity = json.loads(self.call("resolve", "remote"))
+                digest = hashlib.sha256(data).hexdigest()
+                self.assertEqual("sha256:" + digest, identity["source"])
                 self.call("exec", "remote", "--", "/bin/client-guest", "exit42", code=42)
                 self.call("remove", "remote")
+
+    def test_xz_rejects_corrupt_footer_truncation_and_excessive_dictionary(self):
+        rootfs = self.root / "rootfs.tar.gz"
+        # Compress a tar with one LZMA2 filter, then change only its declared
+        # dictionary size, without allocating that dictionary in the test.
+        raw = gzip.decompress(rootfs.read_bytes())
+        valid = lzma.compress(raw, filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 20}])
+        big = bytearray(valid)
+        self.assertEqual(bytes(big[13:16]), b"\x00\x21\x01")
+        big[16] = 40
+        crc = 12 + (big[12] + 1) * 4 - 4
+        big[crc:crc+4] = zlib.crc32(big[12:crc]).to_bytes(4, "little")
+        for data in (valid[:-1], valid[:-2] + b"XX", valid + b"junk", big):
+            rootfs.write_bytes(data)
+            self.call("install", rootfs, "--rootfs", "--name", "bad", code=1)
+            for directory in ("names", "instances", "images", "work"):
+                self.assertFalse(list((self.library / directory).iterdir()), directory)
+        rootfs.write_bytes(valid)
+        self.call("install", rootfs, "--rootfs", "--name", "good")
 
     def test_explicit_digest_and_directory_trust(self):
         reference = self.ref.rsplit(":", 1)[0] + "@" + self.identity["digest"]

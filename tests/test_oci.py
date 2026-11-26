@@ -167,6 +167,9 @@ class Images(unittest.TestCase):
         self.run_import(self.layout())
         self.assertEqual(self.object('hello').read_bytes(), b'world')
 
+    def test_rootfs_formats(self):
+        self.assertEqual(self.command('rootfs-formats').stdout.splitlines(), ['tar', 'gzip', 'zstd', 'xz'])
+
     def test_format_and_revision_are_independent_of_import_identity(self):
         version = int(self.command('format').stdout)
         self.assertEqual(version, 17)

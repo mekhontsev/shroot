@@ -87,7 +87,7 @@ or load the same file into Docker with `docker load -i debian.tar.zst`,
 without conversion. See [images and storage](images.md#rootfs-archives-and-backup)
 for details on guest metadata and ownership.
 
-Already have an ARM64 rootfs tarball? Import it with
+Already have an ARM64 rootfs tarball (uncompressed, gzip, zstd or XZ)? Import it with
 `shroot install alpine-rootfs.tar.gz --rootfs --name alpine`.
 To install directly from its HTTPS URL, use
 `shroot install "$url" --rootfs --sha256 "$sha256" --name alpine`

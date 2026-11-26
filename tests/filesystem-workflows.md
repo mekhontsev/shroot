@@ -336,7 +336,7 @@ runs the contract as UID 1000 and powers off only that VM; it does not reboot
 Android. A process deadline kills a hung emulator. This control is a reference
 Linux implementation, not a Shroot pass or a new runtime kernel requirement.
 
-XZ rootfs archives are transcoded without changing tar contents, including device
+When wrapping a rootfs as an OCI fixture, XZ archives are transcoded without changing tar contents, including device
 entries. The production importer retains logical device metadata and rejects
 unsupported objects. Verify source signatures before
 conversion; wrapping or transcoding alone does not authenticate a rootfs.

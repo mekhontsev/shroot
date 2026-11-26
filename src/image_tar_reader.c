@@ -1,0 +1,89 @@
+#define _GNU_SOURCE
+#include "image_tar_reader.h"
+#include "image_io.h"
+#include <errno.h>
+#include <lzma.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+struct md_image_xz {
+    int fd, eof, done;
+    lzma_stream stream;
+    unsigned char in[65536], out[65536];
+};
+
+/* Accept the largest standard xz preset (64 MiB dictionary), but don't let
+ * an archive select an unbounded decoder allocation on the phone. */
+#define XZ_MEMORY_LIMIT (UINT64_C(128) << 20)
+static la_ssize_t xz_read(struct archive *ar, void *opaque, const void **data) {
+    struct md_image_xz *xz = opaque;
+    *data = xz->out;
+    xz->stream.next_out = xz->out;
+    xz->stream.avail_out = sizeof(xz->out);
+    while (!xz->done && xz->stream.avail_out == sizeof(xz->out)) {
+        if (!xz->stream.avail_in && !xz->eof) {
+            ssize_t n;
+            do n = read(xz->fd, xz->in, sizeof(xz->in)); while (n < 0 && errno == EINTR);
+            if (n < 0) { archive_set_error(ar, errno, "Cannot read XZ stream"); return -1; }
+            xz->eof = !n;
+            xz->stream.next_in = xz->in;
+            xz->stream.avail_in = (size_t)n;
+        }
+        lzma_ret rc = lzma_code(&xz->stream, xz->eof ? LZMA_FINISH : LZMA_RUN);
+        if (rc == LZMA_STREAM_END) xz->done = 1;
+        else if (rc != LZMA_OK) {
+            int error = rc == LZMA_MEMLIMIT_ERROR ? EFBIG : rc == LZMA_MEM_ERROR ? ENOMEM : EBADMSG;
+            archive_set_error(ar, error, "XZ decoder error %d", (int)rc);
+            return -1;
+        }
+        if (xz->stream.total_out > MD_IMAGE_MAX_BYTES) {
+            archive_set_error(ar, EFBIG, "Uncompressed rootfs exceeds the import limit"); return -1;
+        }
+    }
+    return (la_ssize_t)(sizeof(xz->out) - xz->stream.avail_out);
+}
+
+void md_image_rootfs_formats(void) { puts("tar\ngzip\nzstd\nxz"); }
+
+int md_image_tar_open(struct archive *ar, int fd, int rootfs, struct md_image_xz **out) {
+    static const unsigned char magic[] = {0xfd, '7', 'z', 'X', 'Z', 0};
+    unsigned char header[sizeof(magic)];
+    *out = NULL;
+    if (lseek(fd, 0, SEEK_SET) < 0) return -errno;
+    archive_read_support_format_tar(ar);
+    if (rootfs) {
+        ssize_t n;
+        do n = pread(fd, header, sizeof(header), 0); while (n < 0 && errno == EINTR);
+        if (n < 0) return -errno;
+        if (n == sizeof(header) && !memcmp(header, magic, sizeof(magic))) {
+            struct md_image_xz *xz = *out = calloc(1, sizeof(*xz));
+            if (!xz) return -ENOMEM;
+            xz->fd = fd;
+            if (lzma_stream_decoder(&xz->stream, XZ_MEMORY_LIMIT,
+                    LZMA_CONCATENATED | LZMA_TELL_UNSUPPORTED_CHECK) != LZMA_OK)
+                return -ENOMEM;
+            if (archive_read_open(ar, xz, NULL, xz_read, NULL) == ARCHIVE_OK) return 0;
+            return archive_errno(ar) > 0 ? -archive_errno(ar) : -EBADMSG;
+        }
+    }
+    archive_read_support_filter_gzip(ar);
+    archive_read_support_filter_zstd(ar);
+    return archive_read_open_fd(ar, fd, 65536) == ARCHIVE_OK ? 0 : -EBADMSG;
+}
+
+int md_image_tar_close(struct archive *ar, struct md_image_xz *xz, int verify_end) {
+    int r = 0;
+    /* Tar EOF can precede the XZ index and integrity check. Verify them
+     * once, on the validation pass over the immutable archive snapshot. */
+    if (xz && verify_end) {
+        const void *data;
+        while (!xz->done && !r)
+            if (xz_read(ar, xz, &data) < 0) r = -archive_errno(ar);
+    }
+    if (archive_read_close(ar) != ARCHIVE_OK && !r) r = -EBADMSG;
+    archive_read_free(ar);
+    if (xz) { lzma_end(&xz->stream); free(xz); }
+    return r;
+}

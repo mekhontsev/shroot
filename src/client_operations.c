@@ -98,6 +98,9 @@ int shroot_storage_format(shroot_context *context, const struct shroot_io *io, s
 int shroot_import_version(shroot_context *context, const struct shroot_io *io, shroot_job **out) {
     return command(context, "import-version", NULL, NULL, io, out);
 }
+int shroot_rootfs_formats(shroot_context *context, const struct shroot_io *io, shroot_job **out) {
+    return command(context, "rootfs-formats", NULL, NULL, io, out);
+}
 static void options(struct shroot_arguments *args, const char *name, const char *const *values) {
     if (values) for (size_t i = 0; values[i]; ++i) shroot_option(args, name, values[i]);
 }

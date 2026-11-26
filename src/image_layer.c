@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "image_layer.h"
+#include "image_tar_reader.h"
 #include "image_acl.h"
 #include "image_pool.h"
 #include "inode_internal.h"
@@ -356,11 +357,8 @@ static int read_tree(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t
     for (unsigned pass = 0; pass < 2 && !r; ++pass) {
         struct archive *ar = archive_read_new();
         if (!ar) { r = -ENOMEM; break; }
-        archive_read_support_format_tar(ar);
-        archive_read_support_filter_gzip(ar);
-        archive_read_support_filter_zstd(ar);
-        if (lseek(fd, 0, SEEK_SET) < 0) r = -errno;
-        if (!r && archive_read_open_fd(ar, fd, 65536) != ARCHIVE_OK) r = -EBADMSG;
+        struct md_image_xz *xz;
+        r = md_image_tar_open(ar, fd, !overlay && !backup, &xz);
         struct archive_entry *entry;
         uint64_t index = 0;
         while (!r) {
@@ -382,8 +380,8 @@ static int read_tree(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t
             if (pass && !marker) r = entry_file(s, ar, entry, path, bytes, source, index, backup);
             if (r) fprintf(stderr,"Guest image: entry %s: %s\n",path,strerror(-r));
         }
-        if (archive_read_close(ar) != ARCHIVE_OK && !r) r = -EBADMSG;
-        archive_read_free(ar);
+        int close_result = md_image_tar_close(ar, xz, !r && !pass);
+        if (!r) r = close_result;
     }
     if (!r) r = links(s);
     if (!r) r = md_image_acls_finish(s);

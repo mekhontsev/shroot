@@ -115,7 +115,7 @@ layer; batching that directory flush does not make a partial layer visible.
 
 `image_oci.c` selects descriptors, `image_json.c` uses the existing SQLite JSON
 parser, `image_io.c` verifies SHA-256 and bounded archive streams, and
-`image_layer.c` applies names through the inode API. Libarchive, zlib, Zstandard
+`image_layer.c` applies names through the inode API. Libarchive, zlib, Zstandard, liblzma
 and the SHA-256-only Mbed TLS component link only into the offline image tool,
 not the supervisor or syscall adapter. Sources and licenses are pinned in
 `image-dependencies.cmake` and included in installed bundles' license notices.
@@ -276,10 +276,12 @@ still-valid SQLite database. A conflicting name or live owner is an error.
 
 ## Rootfs Archives And Backup
 
-`rootfs` imports a tar, gzip or zstd rootfs through the same bounded inode importer,
+`rootfs` imports an uncompressed, gzip, zstd or XZ tar through the same bounded inode importer,
 with preserved guest ownership and no OCI whiteout interpretation. It creates a
 sealed image whose default command is `/bin/sh`. It runs no installation scripts.
-Other codecs are not enabled. Archive input is copied into a private bounded
+XZ is decoded in process with a 128 MiB decoder memory limit; no external tool or
+intermediate tar is required. `shroot rootfs-formats` lists the supported formats.
+Archive input is copied into a private bounded
 snapshot before parsing; observed source mutation rejects publication.
 
 `backup` requires exclusive store ownership. It writes a zstd-compressed OCI image archive with a

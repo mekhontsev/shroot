@@ -113,7 +113,7 @@ shroot install "$url" --rootfs --sha256 "$sha256" --name alpine
 ```
 
 Supply the expected SHA-256 (64 hex digits) of the archive **as downloaded**,
-from a trusted source. Tar, gzip and zstd rootfs archives use the same importer
+from a trusted source. Uncompressed, gzip, zstd and XZ tar archives use the same importer
 as local files. On a local rootfs, `--sha256` is optional. Registry references
 use OCI digests instead.
 
@@ -206,6 +206,6 @@ Every run creates and removes its own temporary library.
 the actual CLI, image worker and importer. It covers anonymous Bearer exchange,
 multi-platform selection, cross-origin redirects, certificate verification,
 corrupt input/cache, cancellation and retry, then executes the imported guest.
-It also installs tar, gzip and zstd rootfs archives with pinned digests and
+It also installs tar, gzip, zstd and XZ rootfs archives with pinned digests and
 checks truncated transfers and cleanup. It uses Python, OpenSSL for ephemeral
 certificates and zstd for test archives; no public network or preinstalled distribution is required.

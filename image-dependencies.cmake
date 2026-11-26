@@ -28,6 +28,22 @@ FetchContent_MakeAvailable(guest_zstd)
 set(ZSTD_INCLUDE_DIR "${guest_zstd_SOURCE_DIR}/lib" CACHE PATH "" FORCE)
 set(ZSTD_LIBRARY libzstd_static CACHE STRING "" FORCE)
 
+# Rootfs imports need the streaming XZ decoder, not the command-line tools,
+# encoders or a host liblzma. Keep the decoder private to the tar reader.
+FetchContent_Declare(guest_xz
+    URL https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.xz
+    URL_HASH SHA256=4ce24038fd4221e0d13bc1a2de7a4db56e90b92b3bf75321f6c14be73f65de4b
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR shroot-no-auto-add)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+foreach(feature TOOL_XZ TOOL_XZDEC TOOL_LZMADEC TOOL_LZMAINFO DOC NLS MICROLZMA_ENCODER MICROLZMA_DECODER LZIP_DECODER)
+    set(XZ_${feature} OFF CACHE BOOL "" FORCE)
+endforeach()
+set(XZ_THREADS no CACHE STRING "" FORCE)
+set(XZ_ENCODERS "" CACHE STRING "" FORCE)
+FetchContent_MakeAvailable(guest_xz)
+add_subdirectory("${guest_xz_SOURCE_DIR}" "${guest_xz_BINARY_DIR}" EXCLUDE_FROM_ALL)
+
 FetchContent_Declare(guest_archive
     URL https://github.com/libarchive/libarchive/releases/download/v3.8.9/libarchive-3.8.9.tar.xz
     URL_HASH SHA256=888c934f9d95648ecb9163dc8e23ab80a476ecb81a8f1154704a227b5b676dde
@@ -49,4 +65,5 @@ FetchContent_MakeAvailable(guest_archive)
 
 configure_file(${guest_zlib_SOURCE_DIR}/LICENSE ${shroot_license_directory}/zlib.txt COPYONLY)
 configure_file(${guest_zstd_SOURCE_DIR}/LICENSE ${shroot_license_directory}/zstd.txt COPYONLY)
+configure_file(${guest_xz_SOURCE_DIR}/COPYING.0BSD ${shroot_license_directory}/xz.txt COPYONLY)
 configure_file(${guest_archive_SOURCE_DIR}/COPYING ${shroot_license_directory}/libarchive.txt COPYONLY)

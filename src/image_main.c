@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "image_io.h"
+#include "image_tar_reader.h"
 #include "image_import.h"
 #include "image_library.h"
 #include "image_launch.h"
@@ -53,6 +54,7 @@ static int execute(int argc, char **argv) {
     /* Import semantics, not the SQLite layout or runtime build. Keep this key
      * stable across metadata upgrades so installed sources retain identity. */
     else if (argc == 2 && !strcmp(argv[1], "import-version")) { printf("%d\n",MD_IMAGE_IMPORT_VERSION); r = 0; }
+    else if (argc == 2 && !strcmp(argv[1], "rootfs-formats")) { md_image_rootfs_formats(); r = 0; }
     else if (argc == 3 && !strcmp(argv[1], "prepare")) {
         struct md_inode_store *store=NULL;
         r=md_inode_store_open(argv[2],0,&store);
@@ -100,6 +102,7 @@ static int execute(int argc, char **argv) {
         "       image inspect IMAGE_OR_INSTANCE\n"
         "       image format (stable persistent namespace format)\n"
         "       image import-version (import semantics for derived image cache keys)\n"
+        "       image rootfs-formats (accepted rootfs archive formats)\n"
         "       image prepare STORE (update supported metadata before use; busy stores are retained)\n"
         "       image maintain STORE (reclaim detached objects and unused backings; requires idle store)\n"
         "       image exec INSTANCE [OPTIONS] -- COMMAND... | login INSTANCE [OPTIONS] [-- SHELL...]\n"
