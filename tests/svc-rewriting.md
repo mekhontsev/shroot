@@ -377,9 +377,10 @@ A later guest filter is not evidence about the inherited policy. When a
 guest filter does not depend on the instruction address, a native fallback
 in a movable SVC pool uses that filter directly. Reusing the address after
 `exec` does not turn an ordinary syscall into a private runtime operation.
-The launch-policy controls check both an ordinary syscall and an
-argument-specific denial at a warmed SVC site before and after a guest
-ALLOW filter. The paired permissive and restrictive launch controls install
+The launch-policy controls check a native priority query before and after a
+guest ALLOW filter. Separate guest-policy controls check argument-specific
+denials on virtual identity reads across fork and exec.
+The paired permissive and restrictive launch controls install
 one filter each: they present the same launch status but produce different
 syscall outcomes. Every Lazy control, including the one expecting a denial,
 must record completed calls. With `--statistics`,

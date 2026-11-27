@@ -797,14 +797,17 @@ static long required_call(struct md_entry_client *local,int nr,const uint64_t ar
     assert(outcome==MD_ENTRY_COMPLETED);
     return call.result;
 }
-static void scalar_credentials(void) {
+static void scalar_credentials(int check_channel) {
     pid_t child=fork(); assert(child>=0);
     if (!child) {
         struct md_entry_client local={0};
         const int calls[]={SYS_getuid,SYS_geteuid,SYS_getgid,SYS_getegid};
-        assert(required_call(&local,SYS_getuid,(uint64_t[6]){0})==getuid());
-        struct md_entry_channel *channel=(void *)local.opaque[MD_ENTRY_CLIENT_CHANNEL];
-        assert(channel);
+        struct md_entry_channel *channel=NULL;
+        if (check_channel) {
+            assert(required_call(&local,SYS_getuid,(uint64_t[6]){0})==getuid());
+            channel=(void *)local.opaque[MD_ENTRY_CLIENT_CHANNEL];
+            assert(channel);
+        }
         for (unsigned round=0;round<4;++round) {
             if (round==1) {
                 assert(!setresgid(7,8,0));
@@ -816,12 +819,18 @@ static void scalar_credentials(void) {
                 assert(!unshare(CLONE_NEWUSER));
             }
             for (unsigned i=0;i<4;++i) {
-                uint64_t sequence=channel->sequence;
-                long result=required_call(&local,calls[i],(uint64_t[6]){0});
-                assert(channel->sequence==sequence+(round==3));
+                long result=syscall(calls[i]);
                 /* Published scalars need no request. An unfinished namespace
                  * map retains live translation through the shared owner. */
-                assert(result==syscall(calls[i]));
+                if (channel) {
+                    uint64_t sequence=channel->sequence;
+                    assert(required_call(&local,calls[i],(uint64_t[6]){0})==result);
+                    assert(channel->sequence==sequence+(round==3));
+                }
+                if (round==1) {
+                    const long changed[]={9,10,7,8};
+                    assert(result==changed[i]);
+                } else assert(result==(round==3 ? 65534 : 0));
             }
         }
         _exit(0);
@@ -2025,7 +2034,7 @@ static void contracts(const char *executable) {
     }
     long fd=call6(SYS_openat,AT_FDCWD,(uintptr_t)path,O_CREAT|O_RDWR|O_TRUNC,0600,0,0); assert(fd>=0);
     assert(call6(SYS_write,fd,(uintptr_t)"payload",7,0,0,0)==7);
-    scalar_credentials(); scalar_process_policy();
+    scalar_credentials(1); scalar_process_policy();
     native_descriptors();
     native_interruptions();
     task_completion(); create_admission(); birth_retirement();
@@ -2154,6 +2163,9 @@ int main(int argc,char **argv) {
     assert(!sigaction(SIGUSR2,&action,NULL));
     api=(void *)getauxval(MD_AT_COOPERATIVE);
     assert(md_entry_api_valid(api));
+    if (argc==2 && !strcmp(argv[1],"--credential-changes")) {
+        scalar_credentials(0); return 0;
+    }
     if (argc==3 && !strcmp(argv[1],"--native-payload")) {
         native_payload(atoi(argv[2])); return 0;
     }

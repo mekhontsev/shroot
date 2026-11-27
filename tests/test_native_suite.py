@@ -55,8 +55,10 @@ def launch_controls(suite, build, store, entry):
                            [0, 1] if policy == 'exec-deny-priority' else [0])
         assert counts == expected_counts, (policy, effects)
         for item in effects:
-            expected_errno = errno.EACCES if policy == 'exec-deny-priority' or item['guestFilters'] else 0
-            assert item['getpriorityErrno'] == item['taggedGetuidErrno'] == expected_errno, (policy, item)
+            guest_deny = policy == 'guest-filter' and item['guestFilters'] > 0
+            priority_deny = guest_deny or policy == 'exec-deny-priority'
+            assert item['getpriorityErrno'] == (errno.EACCES if priority_deny else 0), (policy, item)
+            assert item['taggedGetuidErrno'] == (errno.EACCES if guest_deny else 0), (policy, item)
     # Setting NNP alone does not change the inherited filter chain. Compare
     # the actual launch observations rather than assuming a host filter count.
     fields = ('seccompMode', 'queryErrno')

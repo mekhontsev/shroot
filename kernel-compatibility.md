@@ -1483,8 +1483,9 @@ Stock glibc/musl signal storms and real document-portal shutdown exercise
 the integrated owner. Device execution remains 6.12/4 KiB, not a 5.15 claim.
 Launch mode is independent of inherited `no_new_privs`. A reported filter is
 a supported launch environment on either platform; it is not evidence that
-a native operation is permitted. Scalar identity reads preserve the native
-result before namespace translation, independently of the reported mode.
+a native operation is permitted. After guest policy admission, published
+scalar identities need no host syscall. Required native operations retain
+their host errors.
 An unreadable mode retains restricted admission. Guest mode and filter count
 describe only the current guest's chain, including after a nested launch.
 They do not identify the launcher or authorize optional native probes.

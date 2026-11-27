@@ -5,12 +5,39 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
 
 from client_fixture import archive_fixture
 from fixture_executor import add_external_watchdog
+
+
+def check_identity_reads(run, nested_command):
+    # The Base observer sees real calls from the inner runtime. Use the
+    # same warmup in both inner launches to remove startup from the count.
+    def observe(inner, case):
+        entries = ['1'] if inner else []
+        output = run(nested_command(entries, stats_at={0, 1}, inner_options=['--user', '0:0'])
+                     + [case], capture=True).stdout
+        reads, = [json.loads(line.removeprefix('SHROOT_TEST_READS ')) for line in output.splitlines()
+                  if line.startswith('SHROOT_TEST_READS ')]
+        reports = output.split('MD_CPU supervisor ')[1:]
+        assert len(reports) == len(entries) + 1, len(reports)
+        counts = re.findall(rf"^MD_SYSCALL nr={reads['nr']} trace=(\d+) notification=(\d+)$", reports[-1], re.M)
+        if inner:
+            completions = sum(json.loads(line.removeprefix('SVC_RUNTIME_STATS '))['completed']
+                              for line in output.splitlines() if line.startswith('SVC_RUNTIME_STATS '))
+            assert completions >= max(1, reads['count']), completions
+        return sum(int(a) + int(b) for a, b in counts), reads['count']
+
+    direct, reads = observe(False, 'identity-reads')
+    assert direct >= reads > 0, ('observer missed native UID reads', direct, reads)
+    warm, _ = observe(True, 'identity-warmup')
+    active, _ = observe(True, 'identity-reads')
+    assert active == warm, ('virtual UID reads reached the host', warm, active, reads)
+    print(f'PASS {reads} published UID reads: outer calls {warm} -> {active} (direct control {direct})', flush=True)
 
 
 def main():
@@ -74,6 +101,8 @@ def main():
     if args.case == 'signals':
         binaries = [(build / f'libshroot_guest_test_{fixture}.so', f'bin/{fixture}')
                     for fixture in signal_fixtures]
+    if args.case == 'nested' and args.depth == 2:
+        binaries.append((build / 'libshroot_guest_cooperative_guest.so', 'bin/probe'))
     for name in (('run', 'supervisor', 'service', 'bootstrap') if args.case == 'nested' else ()):
         binary = 'libshroot_guest_' + name + '.so'
         binaries.append((build / binary, 'runtime/' + binary))
@@ -102,37 +131,47 @@ def main():
                 # native policy rejects syscall -1 outside the runtime.
                 run(command + ['--', '/bin/signal_checkpoint', '--syscall-stop-restore'])
             else:
-                def nested_command(entries, *, inner_stats_only=False):
+                def nested_command(entries, *, stats_at=None, inner_options=(), program='/bin/client-guest'):
+                    def stats(level):
+                        return args.statistics if stats_at is None else level in stats_at
                     nested = command + ['--user', str(os.getuid()) + ':' + str(os.getgid()),
                                         '--bind-create', str(root), '/nested']
-                    if args.statistics and not inner_stats_only:
+                    if stats(0):
                         nested += ['--statistics']
                     for level, inner in enumerate(entries, start=1):
                         nested += ['--', '/runtime/libshroot_guest_run.so']
                         if args.diagnostics:
                             nested += ['--diagnostics']
-                        if (level == len(entries) if inner_stats_only else args.statistics):
+                        if stats(level):
                             nested += ['--statistics']
                         nested += ['--store', f'/nested/level-{level}']
+                        if level == len(entries):
+                            nested += inner_options
                         if inner is not None:
                             nested += ['--env', 'SHROOT_MACHINE_ENTRY=' + inner]
                         if level < len(entries):
                             nested += ['--bind-create', '/nested', '/nested']
-                    return nested + ['--env', "LIBSHROOT_TEST=retained ' value", '--', '/bin/client-guest']
+                    return nested + ['--env', "LIBSHROOT_TEST=retained ' value", '--', program]
 
                 if args.depth == 2 and entry == '0' and '1' in entries_to_test:
-                    result = run(nested_command([None], inner_stats_only=True) + ['priority-baseline'], capture=True)
+                    result = run(nested_command([None], stats_at={1}) + ['priority-baseline'], capture=True)
                     records = [json.loads(line.removeprefix('SVC_RUNTIME_STATS '))
                                for line in result.stdout.splitlines() if line.startswith('SVC_RUNTIME_STATS ')]
                     assert sum(row['completed'] for row in records) > 0, (
                         'No inner Lazy completions with an outer Base launch', records)
+                    check_identity_reads(run, nested_command)
                 if args.depth == 2:
+                    run(command + ['--user', '0:0', '--', '/bin/probe', '--credential-changes'])
                     case = nested_command([None]) + ['priority-denied']
                     run([str(build / 'client-guest'), 'exec-deny-priority', *case])
                     inner = case.index('/runtime/libshroot_guest_run.so')
                     run([*case[:inner], '/bin/client-guest', 'exec-deny-priority', *case[inner:]])
                 for entries in itertools.product(entries_to_test, repeat=args.depth-1):
                     nested = nested_command(entries)
+                    if args.depth == 2:
+                        run(nested + ['install-guest-policy'])
+                        run(nested_command(entries, inner_options=['--user', '0:0'], program='/bin/probe')
+                            + ['--credential-changes'])
                     run(nested + ['exit42'], expected=42)
                     run(nested + ['fork-exec', 'exit42'], expected=42)
                     run(nested + ['fork-exec', "spaces ' ; $(false)"])

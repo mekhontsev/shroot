@@ -16,7 +16,13 @@ Read architecture.md and the relevant focused contracts before changing a mechan
 Runtime resource owners define semantics once across native, Base and lazy-SVC
 paths. Frontends adapt arguments, descriptors and results; they must not duplicate
 filesystem, policy, lifecycle or namespace implementations. Ordinary native IO
-must remain direct. Guest policy checks and signals remain meaningful.
+must remain direct. Preserve guest signal semantics.
+
+At every nesting level, guest seccomp governs guest requests; host policy
+governs the syscalls Shroot actually makes. Preserve real host denials, but
+do not issue or require a matching host syscall just to test whether a local
+guest operation would have been denied. The launcher supplies a Lazy-compatible
+environment.
 
 For performance work, first identify which guest operations cause stops,
 wakes or RPCs and which processes issue them. Before optimizing the exchange,

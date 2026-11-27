@@ -47,7 +47,10 @@ static int check_view(const char *path,int count) {
     }
     return 0;
 }
-static int check_policy(int denied,int count) {
+enum test_policy { PERMIT, DENY_PRIORITY, DENY_PRIORITY_AND_TAGGED_IDS };
+
+static int check_policy(enum test_policy policy,int count) {
+    int denied=policy!=PERMIT,deny_ids=policy==DENY_PRIORITY_AND_TAGGED_IDS;
     if (check_view("/proc/self/status",count) || check_view("/proc/thread-self/status",count)) return 1;
     errno=0;
     long priority=syscall(SYS_getpriority,PRIO_PROCESS,0);
@@ -62,7 +65,7 @@ static int check_policy(int denied,int count) {
         errno=0;
         long result=syscall(SYS_getuid,tag,0L,0L,0L,0L,0L);
         if (tag) tagged_uid_errno=result==-1 ? errno : 0;
-        int expect_denial=tag && denied;
+        int expect_denial=tag && deny_ids;
         if (expect_denial ? result!=-1 || errno!=EACCES : result!=uid) {
             fprintf(stderr,"getuid: iteration=%u result=%ld errno=%d denied=%d\n",
                     i,result,errno,expect_denial); return 1;
@@ -75,9 +78,9 @@ static int check_policy(int denied,int count) {
         int normal_errno=normal==-1 ? errno : 0;
         errno=0;
         long tagged=syscall(nr,POLICY_UID_TAG,0L,0L,0L,0L,0L);
-        if (normal<0 || (denied ? tagged!=-1 || errno!=EACCES : tagged!=normal)) {
+        if (normal<0 || (deny_ids ? tagged!=-1 || errno!=EACCES : tagged!=normal)) {
             fprintf(stderr,"identity %d: normal=%ld errno=%d tagged=%ld errno=%d denied=%d\n",
-                nr,normal,normal_errno,tagged,tagged==-1 ? errno : 0,denied);
+                nr,normal,normal_errno,tagged,tagged==-1 ? errno : 0,deny_ids);
             return 1;
         }
     }
@@ -87,15 +90,16 @@ static int check_policy(int denied,int count) {
     return 0;
 }
 
-static int install_priority_policy(int deny) {
+static int install_test_policy(enum test_policy policy) {
     enum { count=sizeof(policy_ids)/sizeof(*policy_ids), tag=2+count+1, verdict=tag+2 };
     struct sock_filter code[verdict+2]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getpriority,verdict-2,0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getpriority,verdict-2,
+            policy==DENY_PRIORITY_AND_TAGGED_IDS ? 0 : tag-3),
         [tag-1]=BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
         [tag]=BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,POLICY_UID_TAG,0,1),
-        BPF_STMT(BPF_RET|BPF_K,deny ? (SECCOMP_RET_ERRNO|EACCES) : SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET|BPF_K,policy!=PERMIT ? (SECCOMP_RET_ERRNO|EACCES) : SECCOMP_RET_ALLOW),
         BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)
     };
     for (unsigned i=0;i<count;++i)
@@ -106,21 +110,29 @@ static int install_priority_policy(int deny) {
 }
 
 int main(int argc, char **argv) {
+    if (argc==2 && (!strcmp(argv[1],"identity-warmup") || !strcmp(argv[1],"identity-reads"))) {
+        unsigned reads=!strcmp(argv[1],"identity-reads") ? 1024 : 0;
+        long uid=syscall(SYS_getuid);
+        if (uid<0) return 1;
+        for (unsigned i=0;i<32+reads;++i) if (syscall(SYS_getuid)!=uid) return 1;
+        printf("SHROOT_TEST_READS {\"nr\":%d,\"count\":%u}\n",SYS_getuid,reads);
+        return 0;
+    }
     if (argc==2 && !strcmp(argv[1],"install-guest-policy")) {
-        if (check_policy(0,0)) return 1;
+        if (check_policy(PERMIT,0)) return 1;
         if (prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)<0) { perror("set no_new_privs"); return 1; }
-        if (install_priority_policy(1) || check_policy(1,1)) return 1;
+        if (install_test_policy(DENY_PRIORITY_AND_TAGGED_IDS) || check_policy(DENY_PRIORITY_AND_TAGGED_IDS,1)) return 1;
         pid_t child=fork();
         if (!child) {
-            if (!check_policy(1,1)) execl(argv[0],argv[0],"inherited-guest-policy",(char *)NULL);
+            if (!check_policy(DENY_PRIORITY_AND_TAGGED_IDS,1)) execl(argv[0],argv[0],"inherited-guest-policy",(char *)NULL);
             _exit(1);
         }
         int status;
         if (child<0 || waitpid(child,&status,0)!=child || status) return 1;
-        if (install_priority_policy(1) || check_policy(1,2)) return 1;
+        if (install_test_policy(DENY_PRIORITY_AND_TAGGED_IDS) || check_policy(DENY_PRIORITY_AND_TAGGED_IDS,2)) return 1;
         puts(argv[1]); return 0;
     }
-    if (argc==2 && !strcmp(argv[1],"inherited-guest-policy")) return check_policy(1,1);
+    if (argc==2 && !strcmp(argv[1],"inherited-guest-policy")) return check_policy(DENY_PRIORITY_AND_TAGGED_IDS,1);
     if (argc==2 && !strcmp(argv[1],"exec-request-lazy")) {
         if (setenv("SHROOT_MACHINE_ENTRY","1",1)<0) { perror("setenv"); return 1; }
         execl(argv[0],argv[0],"priority-baseline",(char *)NULL);
@@ -129,7 +141,8 @@ int main(int argc, char **argv) {
     if (argc>=3 && (!strcmp(argv[1],"exec-nnp") || !strcmp(argv[1],"exec-deny-priority")
             || !strcmp(argv[1],"exec-allow-priority"))) {
         if (prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)<0) { perror("set no_new_privs"); return 1; }
-        if (strcmp(argv[1],"exec-nnp") && install_priority_policy(!strcmp(argv[1],"exec-deny-priority"))) return 1;
+        if (strcmp(argv[1],"exec-nnp") && install_test_policy(
+                !strcmp(argv[1],"exec-deny-priority") ? DENY_PRIORITY : PERMIT)) return 1;
         execv(argv[2],argv+2); perror("exec policy test"); return 1;
     }
     if (argc==2 && (!strcmp(argv[1],"priority-baseline") || !strcmp(argv[1],"priority-allowed")
@@ -137,13 +150,13 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1],"priority-baseline") && prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0)!=1) {
             fputs("no_new_privs was not inherited\n",stderr); return 1;
         }
-        int denied=!strcmp(argv[1],"priority-denied");
-        if (check_policy(denied,0)) return 1;
-        if (denied) {
+        enum test_policy policy=!strcmp(argv[1],"priority-denied") ? DENY_PRIORITY : PERMIT;
+        if (check_policy(policy,0)) return 1;
+        if (policy==DENY_PRIORITY) {
             struct sock_filter allow=BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
             struct sock_fprog suffix={1,&allow};
             if (prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&suffix)<0) { perror("extend test policy"); return 1; }
-            if (check_policy(denied,1)) return 1;
+            if (check_policy(policy,1)) return 1;
             int fd=open(argv[0],O_RDONLY|O_CLOEXEC);
             char header[4];
             if (fd<0) { perror("open executable under stacked policy"); return 1; }
