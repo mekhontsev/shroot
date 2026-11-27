@@ -19,4 +19,7 @@ void md_task_descriptor_release(int *process);
 int md_task_descriptor_pin(pid_t actor,int number);
 struct stat;
 int md_task_descriptor_stat(pid_t actor,int number,struct stat *);
+/* Caller holds the exact task stopped. Zero means an absent FD entry in
+ * its accessible table, not a missing task or a dangling target. */
+int md_task_descriptor_present(pid_t actor,int number);
 #endif

@@ -390,6 +390,17 @@ static long loan_close_finish(struct task_action *owner,long result) {
     if (result==-EBADF) return md_fd_origins_close_range(owner->loan_table,owner->number,owner->number,0);
     return result;
 }
+static int loan_verify_absence(struct task_action *owner,const struct thread *actor) {
+    struct md_fd_order *turn=owner->loan_turn ? owner->loan_turn : &owner->files;
+    if (actor->resources.files!=turn->table) return -ESTALE;
+    int match=md_fd_origins_loan_matches(turn,owner->number,owner->loan);
+    if (match!=-ESTALE) return match>0 ? -ESTALE : match;
+    int present=md_task_descriptor_present(actor->pid,owner->number);
+    if (present) return present>0 ? -ESTALE : present;
+    /* The ordered slot still names this loan. Only its metadata remains;
+     * never close an uncertain number, even when a replacement looks alike. */
+    return md_fd_origins_close_range(turn->table,owner->number,owner->number,0);
+}
 static void loan_close_lost(struct task_action *owner,enum md_task_call_effect effect,long result) {
     if (effect==MD_EFFECT_UNSTARTED) return;
     if (effect==MD_EFFECT_RETURNED && (!loan_close_finish(owner,result)
@@ -434,8 +445,10 @@ static void task_action_call_complete(long result,int retry) {
         md_task_checkpoint_restore(&checkpoints,actor->pid); owner->checkpoint_suspended=0;
     }
     if (owner->loan) {
-        if (result==-ESRCH) loan_close_lost(owner,owner->native.effect,owner->native.result);
-        else if (!retry) result=loan_close_finish(owner,result);
+        if (!owner->verify_loan) {
+            if (result==-ESRCH) loan_close_lost(owner,owner->native.effect,owner->native.result);
+            else if (!retry) result=loan_close_finish(owner,result);
+        }
     } else if (!owner->capture && !result && !retry) {
         if (owner->pid_filter) {
             for (struct thread *peer=threads;peer;peer=peer->next)
@@ -462,7 +475,7 @@ static void task_action_call_complete(long result,int retry) {
     if (owner->loan) {
         if (retry || result==-ESRCH) return;
         if (result<0) {
-            loan_failed(owner,result,"borrowed close");
+            loan_failed(owner,result,owner->verify_loan ? "slot verification" : "borrowed close");
             return;
         }
         task_action_finish(owner,result); return;
@@ -528,6 +541,10 @@ static void task_action_call_start(struct task_action *owner) {
             if (event!=PTRACE_EVENT_SECCOMP && (event || WSTOPSIG(stop.status)!=(SIGTRAP|0x80))) {
                 task_action_call_complete(0,1); return;
             }
+        }
+        if (owner->verify_loan) {
+            task_action_call_complete(loan_verify_absence(owner,actor),0);
+            return;
         }
         struct ptrace_syscall_info info={0};
         if (!registers(actor->pid,&saved)) { task_action_call_complete(-ESRCH,1); return; }
@@ -939,6 +956,7 @@ static int loan_close_needed(const struct task_action *owner,const struct md_fd_
 }
 static int loan_borrow(struct task_action *owner,struct thread *p,int *alive,int *stopped) {
     if (!loan_holder(owner,p)) return 0;
+    if (owner->verify_loan && !loan_surviving_holder(owner,p)) return 0;
     if (retained_task_held(p) || p->signals.return_pending || (p!=owner->requester && p->pid!=owner->retirement.task
             && !task_action_borrowable(p,owner->requester))) {
         *alive=1; return 0;
@@ -960,10 +978,11 @@ static void loan_start(struct task_action *owner) {
     if (md_fd_order_state(turn)==MD_RESOURCE_ORDER_QUEUED) return;
     if (md_fd_order_state(turn)==MD_RESOURCE_ORDER_READY) CHECK(!md_fd_order_start(turn));
     int exists=loan_close_needed(owner,turn);
-    if (exists<0) { loan_failed(owner,exists,"ownership check"); return; }
+    owner->verify_loan=exists==-ESTALE;
+    if (exists<0 && !owner->verify_loan) { loan_failed(owner,exists,"ownership check"); return; }
     if (!exists) { task_action_finish(owner,0); return; }
     struct thread *t=owner->requester;
-    if (t && t->pid && !t->kernel_stopped && !t->listening && !t->terminal_stop && !t->resume_lost
+    if (!owner->verify_loan && t && t->pid && !t->kernel_stopped && !t->listening && !t->terminal_stop && !t->resume_lost
             && t->resources.files==owner->loan_table
             && t->entry.control && !t->entry.effect && !t->entry.stop.resume && task_continuation_available(t)) {
         owner->native.arguments=(struct md_task_call_arguments){.number=SYS_close,

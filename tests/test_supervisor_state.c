@@ -3709,6 +3709,42 @@ static void loan_pending_lifecycle(void) {
     md_fd_loan_release(loan); md_fd_origins_release(peer.resources.files); md_fd_origins_release(files);
     puts("PASS temporary FD custody: deferred exit across barrier and robust owners, exec and surviving peers");
 }
+static void uncertain_loan_with_survivor(void) {
+    int old_ready=fd_ready;
+    fd_ready=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(fd_ready>=0);
+    int number=fcntl(fd_ready,F_DUPFD_CLOEXEC,128); assert(number>=128);
+    struct md_fd_origins *files=md_fd_origins_new(); assert(files);
+    struct md_fd_loan *loan=md_fd_loan_new(files); assert(loan);
+    struct md_fd_origin_update update;
+    assert(!md_fd_origins_prepare(files,NULL,FD_CLOEXEC,&update));
+    assert(!md_fd_origins_prepare_loan(&update,loan)); md_fd_origins_finish(&update,number);
+    struct md_fd_order turn={0};
+    assert(md_fd_order_begin(files,&turn,NULL)==1 && !md_fd_order_start(&turn));
+    assert(!md_fd_origins_abandon_range(files,number,number));
+    struct thread survivor={.pid=getpid(),.tgid=getpid(),.ready=1,.kernel_stopped=1,.resources.files=files};
+    struct thread exiting={.pid=0x7ffffffe,.tgid=getpid(),.next=&survivor,.resources.files=md_fd_origins_fork(files,1)};
+    exiting.robust.terminal=1; exiting.robust.status=(PTRACE_EVENT_EXIT<<16)|(SIGTRAP<<8)|0x7f;
+    assert(!threads && exiting.resources.files==files); threads=&exiting;
+    assert(!md_fd_order_begin(files,&survivor.descriptors.order,NULL));
+    struct task_action *owner=calloc(1,sizeof(*owner)); assert(owner);
+    owner->loan=loan; owner->loan_table=md_fd_origins_pin(files); owner->number=number;
+    resident_loan_completions=0;
+    loan_retire(owner,&exiting,&turn,resident_loan_complete);
+    assert(loan_verify_absence(owner,&survivor)==-ESTALE);
+    assert(!close(number) && dup2(STDERR_FILENO,number)==number);
+    assert(loan_verify_absence(owner,&survivor)==-ESTALE && fcntl(number,F_GETFD)>=0);
+    struct thread unavailable={.pid=0x7fffffff,.resources.files=files};
+    assert(loan_verify_absence(owner,&unavailable)<0 && md_fd_origins_loan_matches(&turn,number,loan)==-ESTALE);
+    assert(!close(number));
+    loan_start(owner);
+    assert(resident_loan_completions==1 && !exiting.action && !task_action_execution);
+    assert(!md_fd_origins_has_loans(files) && !md_fd_order_complete(&turn));
+    assert(md_fd_order_state(&survivor.descriptors.order)==MD_RESOURCE_ORDER_READY);
+    assert(!md_fd_order_cancel(&survivor.descriptors.order));
+    threads=NULL; md_fd_origins_release(exiting.resources.files);
+    md_fd_origins_release(files); close(fd_ready); fd_ready=old_ready;
+    puts("PASS interrupted FD retirement: verified empty slot in surviving table, no close of reused FD");
+}
 static void queued_loan_retirement(void) {
     int previous_fd_ready=fd_ready;
     fd_ready=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(fd_ready>=0);
@@ -9180,7 +9216,7 @@ int main(void) {
     event_completion();
     lost_stop_delivery();
     orphan_loan_retirement();
-    queued_loan_retirement(); provisional_retirement_identity(); loan_pending_lifecycle();
+    queued_loan_retirement(); provisional_retirement_identity(); loan_pending_lifecycle(); uncertain_loan_with_survivor();
     resident_loan_retirement();
     resident_loan_abandonment();
     readiness_local_duplicate();

@@ -1063,11 +1063,12 @@ For a borrowed close, observing its kernel result and restoring the actor are
 separate events. Losing the actor between them does not erase the result. If
 the requester exits first, the in-flight close retains its place in the table
 queue. A rejected resume at the syscall entry does not start the close.
-If execution may have started but no result is known, Shroot does not
-close the slot again: it stops the guest rather than risking another FD when
-a holder remains. An exit or reap held by a stop barrier or by robust-futex
-cleanup counts as exit before replay; an exec does not. With no live holder,
-kernel teardown suffices.
+If execution may have started but no result is known, Shroot never repeats the
+close. It retains the table turn and checks the FD entry through a stopped
+holder of that table. A verified empty slot retires only the loan metadata;
+an occupied slot or an unreadable table cannot authorize recovery. With no
+live holder, kernel teardown suffices. An exit or reap held by a stop barrier
+or by robust-futex cleanup counts as exit before replay; an exec does not.
 Native task observation is shared by capture, mapping, robust cleanup and guest
 debugging. Repeated owners reuse installed exit observation; birth inherits both
 the installed policy and any pending update. A borrowed user boundary must still

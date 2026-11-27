@@ -26,7 +26,7 @@ struct task_action {
     /* The requester closes through its resident journal when available;
      * orphan retirement borrows an actor. Both retain the same table turn. */
     struct md_fd_loan *loan;
-    int resident;
+    int resident, verify_loan;
     struct capture_owner *capture;
     struct md_process_member *capture_capacity;
     int capture_capacity_needed;
