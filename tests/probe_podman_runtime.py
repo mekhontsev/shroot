@@ -131,7 +131,7 @@ def guest(options):
         raise AssertionError('DNS service not found')
 
     def exercise_ports():
-        from docker_network_fixture import observe, port_binding_conflict, wait_service
+        from docker_network_fixture import observe, port_binding_conflict, record_exchange_sockets, wait_service
         managed_network = options['network'] == 'bridge'
         network = 'md-podman-ports' if managed_network else options['network']
         names = ('md-podman-first', 'md-podman-second')
@@ -202,6 +202,7 @@ def guest(options):
                                                 for name in names]
                 report['internetIpv6Passed'] = True
         except Exception as error:
+            record_exchange_sockets(report, error)
             report['portFailure'] = repr(error)
             run(['nft', 'list', 'ruleset'], required=False)
             run(['cat', '/etc/resolv.conf'], required=False)

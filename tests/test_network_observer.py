@@ -3,12 +3,23 @@
 import errno
 import socket
 import unittest
+from unittest.mock import mock_open, patch
 import urllib.request
 
-from docker_network_fixture import Observer, observe
+from docker_network_fixture import ExchangeFailure, Observer, observe, record_exchange_sockets
 
 
 class PortOwnershipTest(unittest.TestCase):
+    def test_collision_diagnostic_uses_local_port_and_both_address_families(self):
+        error = ExchangeFailure('udp-receive', 1, 20, ('0.0.0.0', 44728), '127.0.0.1', 31244, TimeoutError())
+        report = {}
+        owner = '7: 010012AC:AEB8 020012AC:1F90 01'
+        data = f'8: 0100007F:1F90 0200007F:AEB8 01\n{owner}\n'
+        with patch('pathlib.Path.open', mock_open(read_data=data)):
+            record_exchange_sockets(report, AssertionError({'endpoint': error.endpoint}))
+        self.assertEqual(report['networkSockets'], dict(port=44728, tables={'probe/udp': [owner],
+                                                                           'probe/udp6': [owner]}))
+
     def test_outbound_has_exact_native_reply(self):
         observer = Observer()
         try:

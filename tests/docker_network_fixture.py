@@ -4,6 +4,7 @@ import http.client
 import errno
 import ipaddress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import itertools
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,38 @@ def wait_service(command):
         assert not waiter.is_alive()
 
 
+class ExchangeFailure(AssertionError):
+    def __init__(self, stage, iteration, repeats, local, host, port, error):
+        self.endpoint = dict(protocol=stage.split('-')[0], port=port, sourcePort=local[1] if local else None)
+        super().__init__(f'{stage} {iteration}/{repeats} from {local} at {host}:{port}: {error!r}')
+
+
+def record_exchange_sockets(report, error, *, daemon_pidfile=None):
+    detail = error.args[0] if error.args else None
+    if not isinstance(detail, dict) or 'endpoint' not in detail:
+        return
+    endpoint = detail['endpoint']
+    port = endpoint['sourcePort'] or endpoint['port']
+    views = {'probe': Path('/proc/self/net')}
+    sockets = report['networkSockets'] = dict(port=port, tables={})
+    if daemon_pidfile is not None:
+        try:
+            views['dockerd'] = Path('/proc') / str(int(daemon_pidfile.read_text())) / 'net'
+        except (OSError, ValueError) as unavailable:
+            sockets['tables']['dockerd'] = str(unavailable)
+    for role, view in views.items():
+        for table in (endpoint['protocol'], endpoint['protocol'] + '6'):
+            key = f'{role}/{table}'
+            try:
+                with (view / table).open() as stream:
+                    suffix = f':{port:04X}'
+                    rows = (line.strip() for line in stream if len(fields := line.split(None, 2)) > 1
+                            and fields[1].endswith(suffix))
+                    sockets['tables'][key] = list(itertools.islice(rows, 16))
+            except OSError as unavailable:
+                sockets['tables'][key] = str(unavailable)
+
+
 def exchange(host, port, token, repeats=1, family=socket.AF_INET):
     host = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)[0][4][0]
     for index in range(repeats):
@@ -71,13 +104,14 @@ def exchange(host, port, token, repeats=1, family=socket.AF_INET):
             with socket.socket(family, socket.SOCK_DGRAM) as connection:
                 connection.settimeout(10)
                 stage = 'udp-send'
+                local = None
                 connection.sendto(b'PING', (host, port))
                 local = connection.getsockname()
                 stage = 'udp-receive'
                 data, peer = connection.recvfrom(100)
                 assert data.decode() == token and peer[:2] == (host, port), (data, peer)
         except Exception as error:
-            raise AssertionError(f'{stage} {index + 1}/{repeats} from {local} at {host}:{port}: {error!r}') from error
+            raise ExchangeFailure(stage, index + 1, repeats, local, host, port, error) from error
 
 
 def container_service(token, family=socket.AF_INET):
@@ -276,6 +310,8 @@ class Observer:
                     result['passed'] = True
                 except Exception as error:
                     result.update(passed=False, error=repr(error))
+                    if isinstance(error, ExchangeFailure):
+                        result['endpoint'] = error.endpoint
                 owner.records.append(result)
                 body = json.dumps(result).encode()
                 self.send_response(200)

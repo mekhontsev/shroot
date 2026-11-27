@@ -214,7 +214,7 @@ def guest(profile, image, trace=False, cgroup='none', cgroupns='private', trace_
         return item.get('exitCode') == 0
 
     def exercise_ports():
-        from docker_network_fixture import observe, port_binding_conflict, wait_service
+        from docker_network_fixture import observe, port_binding_conflict, record_exchange_sockets, wait_service
         names = (base.name + '-first', base.name + '-second')
         network = base.name + '-network'
         conflict = base.name + '-conflict'
@@ -267,7 +267,8 @@ def guest(profile, image, trace=False, cgroup='none', cgroupns='private', trace_
             if internet_ipv6:
                 report['internetIpv6Results'] = [client('exec', name, 'python3', '/fixture.py', '--internet-ipv6') for name in names]
                 report['internetIpv6Passed'] = all(report['internetIpv6Results'])
-        except Exception:
+        except Exception as error:
+            record_exchange_sockets(report, error, daemon_pidfile=None if external else base / 'docker.pid')
             report['networkRules'] = subprocess.run(['nft', '-a', 'list', 'ruleset'], capture_output=True,
                                                     text=True, timeout=15).stdout
             report['containerDiagnostics'] = []
