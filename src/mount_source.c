@@ -116,7 +116,7 @@ int md_mount_source_create(struct md_filesystem *fs,const struct md_fs_request *
         s.pid=md_pid_namespace_retain(pid);
         int parent=md_fs_private_mounts_parent(fs->store);
         if (parent<0) { md_mount_source_close(&s); return parent; }
-        s.provider=md_procfs_new(parent,q->value_size ? q->value : NULL,fs->store->identity);
+        s.provider=md_procfs_new(parent,q->value_size ? q->value : NULL,fs->store->identity,NULL);
         int error=errno; close(parent);
         if (!s.provider) { md_mount_source_close(&s); return -error; }
         md_provider_tree_set_owner(s.provider,md_pid_namespace_owner(pid));

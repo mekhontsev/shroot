@@ -53,7 +53,7 @@ int md_inode_open_object(struct md_inode_store *s, const char *id, int flags) {
 }
 
 static int create_node(struct md_inode_store *s, int dirfd, const char *path,
-        mode_t kind, mode_t mode, const char *target, dev_t device) {
+        mode_t kind, mode_t mode, const char *target, dev_t device,int *pin) {
     if (mode & ~(s->identity ? 07777 : 01777)) return -ENOTSUP;
     int r = mdi_begin(s, 0);
     if (r) return r;
@@ -73,12 +73,17 @@ static int create_node(struct md_inode_store *s, int dirfd, const char *path,
     }
     if (!r) r=mdi_write(s);
     struct mdi_node node;
+    int fd=-1;
     if (!r) r = mdi_allocate(s, kind, mode, O_PATH, target,
-        loc.parent.id, &node, NULL);
+        loc.parent.id, &node, pin ? &fd : NULL);
     if (!r && (kind==S_IFCHR || kind==S_IFBLK)) r=mdi_device_number(s,&node,device);
     if (!r) r = mdi_add_name(s, loc.parent.id, loc.name, node.id);
     if (!r) r = mdi_event(s, loc.parent.id, &node, loc.name, IN_CREATE, NULL);
     r = mdi_commit(s, r);
+    if (pin) {
+        if (!r) *pin=fd;
+        else if (fd>=0) close(fd);
+    }
     /* Retain unpublished objects on failure: commit IO errors can have an
      * unknown outcome. Reclamation requires a separate lifetime contract. */
     return r;
@@ -87,10 +92,10 @@ int md_inode_create(struct md_inode_store *s, int dirfd, const char *path, mode_
     return md_inode_open(s, dirfd, path, O_CREAT | O_EXCL | O_RDWR, mode);
 }
 int md_inode_mkdir(struct md_inode_store *s, int dirfd, const char *path, mode_t mode) {
-    return create_node(s, dirfd, path, S_IFDIR, mode, NULL, 0);
+    return create_node(s, dirfd, path, S_IFDIR, mode, NULL, 0,NULL);
 }
 int md_inode_mkfifo(struct md_inode_store *s, int dirfd, const char *path, mode_t mode) {
-    return create_node(s, dirfd, path, S_IFIFO, mode, NULL, 0);
+    return create_node(s, dirfd, path, S_IFIFO, mode, NULL, 0,NULL);
 }
 int mdi_device_number(struct md_inode_store *s,struct mdi_node *node,dev_t device) {
     if (node->kind!=S_IFCHR && node->kind!=S_IFBLK) return device ? -EINVAL : 0;
@@ -106,13 +111,19 @@ int mdi_device_number(struct md_inode_store *s,struct mdi_node *node,dev_t devic
 int md_inode_mknod(struct md_inode_store *s,int dirfd,const char *path,mode_t mode,dev_t device) {
     mode_t kind=mode&S_IFMT;
     if (kind!=S_IFREG && kind!=S_IFIFO && kind!=S_IFCHR && kind!=S_IFBLK) return -EINVAL;
-    return create_node(s,dirfd,path,kind,mode&07777,NULL,device);
+    return create_node(s,dirfd,path,kind,mode&07777,NULL,device,NULL);
+}
+int md_inode_device_pin(struct md_inode_store *s,int dirfd,const char *path,mode_t mode,dev_t device) {
+    mode_t kind=mode&S_IFMT;
+    if (kind!=S_IFCHR && kind!=S_IFBLK) return -EINVAL;
+    int fd=-1,r=create_node(s,dirfd,path,kind,mode&07777,NULL,device,&fd);
+    return r ? r : fd;
 }
 int md_inode_symlink(struct md_inode_store *s, const char *target, int dirfd, const char *path) {
     if (!target) return -EFAULT;
     if (!*target) return -ENOENT;
     if (strnlen(target, PATH_MAX) == PATH_MAX) return -ENAMETOOLONG;
-    return create_node(s, dirfd, path, S_IFLNK, 0777, target, 0);
+    return create_node(s, dirfd, path, S_IFLNK, 0777, target, 0,NULL);
 }
 ssize_t mdi_readlink(struct md_inode_store *s,const struct mdi_node *node,char *out,size_t size,int empty) {
     if (!out) return -EFAULT;

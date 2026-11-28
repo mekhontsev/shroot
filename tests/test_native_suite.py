@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from client_fixture import archive_fixture
+from fixture_executor import FixtureWatchdog
 from rootfs_oci_fixture import write_layout
 from test_oci_services import Server, Suite
 
@@ -77,9 +78,21 @@ def launch_controls(suite, build, store, entry):
     return controls
 
 
-def check_profile(build, root, layout, native_reserve, profile, entry, policy_only):
+def cancel_guest(suite, store, launch):
+    server = Server(suite, [*launch, *suite.run(store, '--', '/bin/client-guest', 'hold')], timeout=30)
+    try:
+        server.ready('ready', timeout=15, exact=True)
+        server.executor.cancel()
+        server.process.join(15)
+        assert not server.process.is_alive(), 'cancelled guest tree did not terminate'
+    finally:
+        server.close()
+    assert not suite.command(suite.image_command('launches', store), quiet=True).strip()
+
+
+def check_profile(build, root, layout, native_reserve, profile, entry, options):
     suite = Suite(root / 'reports', build, machine_entry=entry,
-                  kernel_profile=profile, executor='local')
+                  kernel_profile=profile, executor='local', external_watchdog=options.external_watchdog)
 
     def workload(store):
         metadata = root / f'metadata-{profile}-{int(entry)}'
@@ -108,21 +121,12 @@ def check_profile(build, root, layout, native_reserve, profile, entry, policy_on
         assert 'PASS guest: arguments, environment, metadata and descriptor isolation' in output
         info = json.loads(suite.stdout(suite.image_command('inspect', store)))
         assert info['format'] == 17
-        # Use the same readiness/completion owner as real OCI services.
-        server = Server(suite, [*launch, *suite.run(store, '--', '/bin/client-guest', 'hold')], timeout=30)
-        try:
-            server.ready('ready', timeout=15)
-            server.executor.cancel()
-            server.process.join(15)
-            assert not server.process.is_alive(), 'cancelled guest tree did not terminate'
-        finally:
-            server.close()
-        assert not suite.command(suite.image_command('launches', store), quiet=True).strip()
+        cancel_guest(suite, store, launch)
 
     try:
         store = suite.prepare('fixture', layout)
         policy_controls = launch_controls(suite, build, store, entry)
-        if not policy_only:
+        if not options.launch_policy_only:
             workload(store)
         if entry:
             completed = {name: control['lazyCompleted'] for name, control in policy_controls.items()}
@@ -144,7 +148,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
     parser.add_argument('--launch-policy-only', action='store_true', help='Only run the launch policy controls')
-    args = parser.parse_args()
+    args = FixtureWatchdog.parse(parser)
     build = args.build.resolve()
     native_reserve = None
     if not args.launch_policy_only:
@@ -156,7 +160,7 @@ def main():
         binaries = [] if args.launch_policy_only else [
             (build / 'libshroot_guest_resource_guest.so', 'bin/resource-guest'),
             (build / 'libshroot_guest_guest_policy.so', 'bin/libshroot_guest_guest_policy.so')]
-        archive_fixture(build, archive, binaries=binaries)
+        archive_fixture(build, archive, binaries=binaries, timeout=args.wall_timeout(30))
         layout = root / 'layout'
         write_layout([archive], layout)
         # Independent profiles share only the immutable image input. A failed
@@ -165,7 +169,7 @@ def main():
         for profile in ('native', 'linux-5.15'):
             for entry in (False, True):
                 def run(profile=profile, entry=entry):
-                    check_profile(build, root, layout, native_reserve, profile, entry, args.launch_policy_only)
+                    check_profile(build, root, layout, native_reserve, profile, entry, args)
                 cases.addTest(unittest.FunctionTestCase(run, description=f'{profile}, lazy={entry}'))
         return unittest.TextTestRunner(verbosity=2).run(cases).wasSuccessful()
 

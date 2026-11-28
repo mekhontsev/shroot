@@ -10,7 +10,7 @@
 
 int md_storage_directory_path(int directory,char *path,size_t size) {
     char proc[64],resolved[PATH_MAX];
-    snprintf(proc,sizeof(proc),"/proc/self/fd/%d",directory);
+    snprintf(proc,sizeof(proc),"/proc/thread-self/fd/%d",directory);
     if (!realpath(proc,resolved)) return -errno;
     size_t length=strlen(resolved);
     if (length>=size) return -ENAMETOOLONG;

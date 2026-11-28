@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fs_mount_internal.h"
+#include "startup_progress.h"
 #include "fs_control.h"
 #include "host_fs_view.h"
 #include "sysfs_uevent.h"
@@ -9,12 +10,16 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-int md_fs_provider_mount(struct md_filesystem *fs,struct md_provider_tree *tree,const char *path) {
+int md_fs_provider_mount(struct md_filesystem *fs,struct md_provider_tree *tree,const char *path,
+        struct md_view_mount **out) {
     struct md_view_location location={.fd=-1,.parent=-1};
     int error=md_view_walk(fs,AT_FDCWD,NULL,path,1,0,MD_VIEW_MOUNT_TARGET,&location);
     struct md_mount_source source={.fd=md_provider_tree_root(tree),.backing=MD_MOUNT_PROVIDER,.provider=tree,
         .policy=MD_MOUNT_NOSUID|MD_MOUNT_NOEXEC};
-    if (!error) error=md_view_attach_source(fs,&source,&location,NULL);
+    if (!error) {
+        md_startup_enter(fs->startup,"provider attachment");
+        error=md_view_attach_source(fs,&source,&location,out);
+    }
     md_view_location_close(&location); return error;
 }
 int md_fs_provider_operation(struct md_filesystem *fs,struct md_mount_namespace *view,

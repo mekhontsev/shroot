@@ -26,7 +26,7 @@ function(shroot_component name target)
         --timeout 90 -- $<TARGET_FILE:${target}> ${ARGN})
     set_tests_properties(component_${name} PROPERTIES LABELS component TIMEOUT 100)
 endfunction()
-foreach(name socket_routes host_open process_limits pid_namespace mapping_reader
+foreach(name socket_routes host_open process_limits guardian pid_namespace mapping_reader
         task_memory received_fds netlink_attributes directory_record interception_memory
         interception_buffers input_devices input_uinput render_device launch_registry
         native_mounts binfmt_rule cooperative_native exchange_model guest_copy freestanding_memory

@@ -215,6 +215,12 @@ static void sessions(void) {
         md_fuse_session_release(s); md_fuse_connection_release(c); md_identity_release(&identity);
     }
 }
+static _Thread_local unsigned *device_reopens;
+int __real_md_inode_open(struct md_inode_store *,int,const char *,int,mode_t);
+int __wrap_md_inode_open(struct md_inode_store *s,int dir,const char *path,int flags,mode_t mode) {
+    if (device_reopens && s->lifetime->temporary && dir==MD_INODE_ROOT && (flags&O_PATH)) ++*device_reopens;
+    return __real_md_inode_open(s,dir,path,flags,mode);
+}
 void md_test_fuse_device(const char *path) {
     alarm(30); setbuf(stdout,NULL);
     struct md_inode_store *store=NULL; assert(!md_inode_store_open(path,1,&store));
@@ -226,7 +232,19 @@ void md_test_fuse_device(const char *path) {
     assert(!md_fs_mounts_open(&fs,NULL,0));
     struct md_provider_tree *sys=NULL,*dev=NULL;
     assert(!md_fs_sysfs_prepare(&fs,&sys));
+    struct md_inode_statistics setup={0}; md_inode_measure(store,&setup);
+    unsigned reopens=0; device_reopens=&reopens;
     assert(!md_fs_devices_prepare(&fs,0,&dev)); fs.devices=dev;
+    device_reopens=NULL;
+    fprintf(stderr,"/dev: %u published nodes reopened by name\n",reopens);
+    assert(!reopens);
+    md_inode_measure(store,NULL);
+    /* Only the original /dev/shm and the covered /dev belong to this store.
+     * Descendants of the newly built provider must not walk its old parent. */
+    if (setup.walk_components>3)
+        fprintf(stderr,"/dev setup walked %llu original-store components\n",
+            (unsigned long long)setup.walk_components);
+    assert(setup.walk_components<=3);
     struct md_fs_context context={.filesystem=&fs};
     struct md_fs_request stat={.operation=MD_FS_STAT,.directory={-1,-1},.path={"/",NULL}};
     assert(md_fs_context_operation_window(&context,&stat,0)==store);

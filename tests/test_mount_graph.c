@@ -908,7 +908,7 @@ static void provider_delegation(const char *base) {
     int lower=open("/proc",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(parent>=0 && lower>=0);
     const struct md_provider_tree_ops ops={.lower_visible=projection_visible};
     struct md_provider_tree *tree=md_provider_tree_new(parent,lower,NULL,0,&ops,NULL); assert(tree);
-    assert(!md_fs_provider_mount(&fs,tree,"/projection"));
+    assert(!md_fs_provider_mount(&fs,tree,"/projection",NULL));
     char delegated[PATH_MAX]={0};
     struct md_inode_boundary boundary={.path=delegated,.capacity=sizeof(delegated)};
     fs.store->boundary=&boundary;
@@ -1010,7 +1010,7 @@ static void host_projections(const char *base) {
     assert(!md_fs_proc_prepare(&fs));
     assert(!md_inode_mkdir(fs.store,-1,"/process",0755));
     int parent=md_fs_private_mounts_parent(fs.store); assert(parent>=0);
-    struct md_provider_tree *proc=md_procfs_new(parent,"hidepid=2,gid=123,subset=pid",&identity);
+    struct md_provider_tree *proc=md_procfs_new(parent,"hidepid=2,gid=123,subset=pid",&identity,NULL);
     close(parent); assert(proc);
     struct md_procfs_policy saved;
     assert(md_procfs_export(proc,&saved)==1);

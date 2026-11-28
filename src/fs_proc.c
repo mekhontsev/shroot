@@ -10,6 +10,7 @@
 #include "user_sysctl.h"
 #include "kernel_policy.h"
 #include "procfs_view.h"
+#include "startup_progress.h"
 #include "linux_abi.h"
 #include "file_permissions.h"
 #include <errno.h>
@@ -229,12 +230,14 @@ int md_fs_proc_task(struct md_filesystem *fs,struct md_fs_anchor *origin,const c
 }
 
 int md_fs_proc_prepare(struct md_filesystem *fs) {
+    const struct md_startup_progress *progress=fs->startup;
     int parent=md_fs_private_mounts_parent(fs->store);
     if (parent<0) return parent;
-    struct md_provider_tree *tree=md_procfs_new(parent,NULL,fs->store->identity);
+    struct md_provider_tree *tree=md_procfs_new(parent,NULL,fs->store->identity,progress);
     int error=tree ? 0 : -errno;
     close(parent);
     struct md_view_location target={.fd=-1,.parent=-1};
+    if (!error) md_startup_enter(progress,"proc mount");
     if (!error) error=md_view_walk(fs,AT_FDCWD,NULL,"/proc",1,0,MD_VIEW_MOUNT_TARGET,&target);
     /* The initial mount retains native PID numbering. Its network directories
      * and controls use the same task-selected provider as a guest proc mount. */

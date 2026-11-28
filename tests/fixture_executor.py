@@ -12,6 +12,19 @@ def add_external_watchdog(parser):
                         help='The enclosing runner monitors the process tree instead of a wall timeout')
 
 
+class FixtureWatchdog:
+    external_watchdog = False
+
+    @classmethod
+    def parse(cls, parser):
+        add_external_watchdog(parser)
+        return parser.parse_args(namespace=cls())
+
+    def wall_timeout(self, seconds):
+        """Bounds for the harness only; protocol deadlines do not use this."""
+        return None if self.external_watchdog else seconds
+
+
 def deadline_seconds(value):
     seconds = int(value)
     if not 1 <= seconds <= MAX_DEADLINE_SECONDS:

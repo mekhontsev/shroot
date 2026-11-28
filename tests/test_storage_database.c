@@ -5,12 +5,14 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/close_range.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 static unsigned descriptors(void) {
@@ -48,6 +50,39 @@ static int value(sqlite3 *db) {
     assert(sqlite3_step(q)==SQLITE_ROW);
     int n=sqlite3_column_int(q,0);
     assert(sqlite3_finalize(q)==SQLITE_OK); return n;
+}
+struct worker_directory { int directory, slot, result; };
+static void *open_in_private_table(void *context) {
+    struct worker_directory *w=context;
+    assert(!syscall(SYS_close_range,w->slot,w->slot,CLOSE_RANGE_UNSHARE));
+    assert(dup3(w->directory,w->slot,O_CLOEXEC)==w->slot);
+    sqlite3 *db=NULL;
+    w->result=md_database_open(w->slot,"state.db",1,&db);
+    if (!w->result) {
+        execute(db,"CREATE TABLE test(value);INSERT INTO test VALUES(17)");
+        assert(sqlite3_close(db)==SQLITE_OK);
+    }
+    assert(!close(w->slot));
+    return NULL;
+}
+static void worker_directory(void) {
+    char path[]="database-worker-XXXXXX"; assert(mkdtemp(path));
+    /* The same FD number is a directory for the worker and a non-directory
+     * for the leader. A retained-dirfd API must use the caller's file table. */
+    struct worker_directory w={.directory=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC),
+        .slot=open("/dev/null",O_RDONLY|O_CLOEXEC)};
+    assert(w.directory>=0 && w.slot>=0);
+    pthread_t thread;
+    assert(!pthread_create(&thread,NULL,open_in_private_table,&w));
+    assert(!pthread_join(thread,NULL));
+    if (!w.result) {
+        sqlite3 *db=NULL;
+        assert(!md_database_open_readonly(w.directory,"state.db",&db));
+        assert(value(db)==17 && sqlite3_close(db)==SQLITE_OK);
+    }
+    assert(!close(w.directory) && !close(w.slot) && !md_private_tree_discard(AT_FDCWD,path));
+    if (w.result) fprintf(stderr,"private file table: database open returned %d\n",w.result);
+    assert(!w.result);
 }
 static void retained(const char *journal) {
     unsigned initial=descriptors();
@@ -99,7 +134,7 @@ static void retained(const char *journal) {
 struct concurrent { int directory; const char *name; pthread_barrier_t *start; };
 static void *connections(void *context) {
     struct concurrent *c=context;
-    /* EVENT_WAIT: both independent database owners start; fixture alarm fails a missing peer. */
+    /* EVENT_WAIT: both independent database owners start; the runner observes liveness. */
     int ready=pthread_barrier_wait(c->start);
     assert(!ready || ready==PTHREAD_BARRIER_SERIAL_THREAD);
     for (unsigned i=0;i<64;++i) {
@@ -120,7 +155,7 @@ static void concurrent(void) {
     struct concurrent owners[]={{root,"first.db",&start},{root,"second.db",&start}};
     pthread_t threads[2];
     for (unsigned i=0;i<2;++i) assert(!pthread_create(&threads[i],NULL,connections,&owners[i]));
-    /* EVENT_WAIT: both owners finish their transactions; fixture alarm bounds deadlock. */
+    /* EVENT_WAIT: both owners finish their transactions before their directory is discarded. */
     for (unsigned i=0;i<2;++i) assert(!pthread_join(threads[i],NULL));
     assert(!pthread_barrier_destroy(&start)); close(root);
     assert(!md_private_tree_discard(AT_FDCWD,path));
@@ -198,6 +233,7 @@ static void contract(void) {
 void test_storage_database(void) {
     assert(sqlite3_threadsafe()!=0);
     contract(); fprintf(stderr,"PASS database SQL contract\n");
+    worker_directory(); fprintf(stderr,"PASS database caller-owned directory descriptor\n");
     temporary(); fprintf(stderr,"PASS database temporary files\n");
     concurrent(); fprintf(stderr,"PASS database concurrent owners\n");
     retained("PRAGMA journal_mode=WAL"); fprintf(stderr,"PASS database retained WAL\n");

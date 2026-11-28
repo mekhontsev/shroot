@@ -7,32 +7,37 @@
 #include "fs_mount_internal.h"
 #include "inode_lifetime.h"
 #include "inode_internal.h"
+#include "startup_progress.h"
 #include "file_open.h"
 #include <errno.h>
 #include <stdio.h>
 #include <unistd.h>
 
 static int portable_nodes(struct md_filesystem *fs,struct md_provider_tree *dev,int parent,
-        struct md_inode_store **out) {
+        const struct md_startup_progress *progress,int *pins,struct md_inode_store **out) {
+    md_startup_enter(progress,"device store");
     int error=md_inode_store_transient(parent,md_mount_namespace_owner(fs->mounts),out);
     if (error) return error;
     md_inode_store_lifetime(*out)->filesystem_kind=MD_FILESYSTEM_TMPFS;
+    md_startup_enter(progress,"device nodes");
     error=md_inode_operation_window_begin(*out);
     if (error) return error;
     const char *path; uint64_t device;
-    for (unsigned i=0;!error && md_open_device_node(i,&path,&device);++i)
-        error=md_inode_mknod(*out,MD_INODE_ROOT,path+5,S_IFCHR|0666,device);
+    for (unsigned i=0;!error && md_open_device_node(i,&path,&device);++i) {
+        pins[i]=md_inode_device_pin(*out,MD_INODE_ROOT,path+5,S_IFCHR|0666,device);
+        if (pins[i]<0) error=pins[i];
+        else md_startup_enter(progress,path);
+    }
     int end=md_inode_operation_window_end(*out);
     if (!error) error=end;
+    if (!error) md_startup_enter(progress,"device placeholders");
     for (unsigned i=0;!error && md_open_device_node(i,&path,&device);++i)
         error=md_provider_placeholder(md_provider_tree_root(dev),path+5,0600);
     return error;
 }
-static int attach_nodes(struct md_filesystem *fs,struct md_inode_store *store,
-        const struct md_mount_source *shm) {
+static int attach_nodes(struct md_filesystem *fs,struct md_view_mount *dev,struct md_inode_store *store,
+        const struct md_mount_source *shm,unsigned nodes,const int *pins,const struct md_startup_progress *progress) {
     const char *path; uint64_t device;
-    unsigned nodes=0;
-    while (md_open_device_node(nodes,&path,&device)) ++nodes;
     unsigned count=nodes+1;
     struct md_mount_source sources[count];
     struct md_view_location targets[count];
@@ -40,38 +45,46 @@ static int attach_nodes(struct md_filesystem *fs,struct md_inode_store *store,
     for (unsigned i=0;i<count;++i) {
         sources[i]=(struct md_mount_source){.fd=-1,.backing=MD_MOUNT_INODE,
             .storage=md_inode_store_lifetime(store),.policy=MD_MOUNT_NOSUID|MD_MOUNT_NOEXEC};
-        targets[i]=(struct md_view_location){.fd=-1,.parent=-1};
+        targets[i]=(struct md_view_location){.view=fs->mounts,.mount=dev,.fd=-1,.parent=-1};
         items[i]=(struct md_mount_attachment){&sources[i],&targets[i]};
     }
     sources[nodes]=*shm;
-    int error=md_inode_read_scope_begin(store);
-    if (!error) {
-        for (unsigned i=0;!error && md_open_device_node(i,&path,&device);++i) {
-            int fd=md_inode_open(store,MD_INODE_ROOT,path+5,O_PATH|O_CLOEXEC,0);
-            if (fd<0) error=fd; else sources[i].fd=fd;
-        }
-        int end=md_inode_read_scope_end(store);
-        if (!error) error=end;
+    for (unsigned i=0;i<nodes;++i) sources[i].fd=pins[i];
+    int error=0;
+    /* These dentries belong to the private upper just published as /dev.
+     * No guest lookup or lower-provider fallback is involved in placing them. */
+    if (!error) md_startup_enter(progress,"device targets");
+    for (unsigned i=0;!error && i<count;++i) {
+        const char *name="shm";
+        if (md_open_device_node(i,&path,&device)) name=path+5;
+        targets[i].fd=openat(dev->source,name,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+        if (targets[i].fd<0) error=-errno;
     }
-    for (unsigned i=0;!error && md_open_device_node(i,&path,&device);++i)
-        error=md_view_walk(fs,-1,NULL,path,1,0,MD_VIEW_MOUNT_TARGET,&targets[i]);
-    if (!error) error=md_view_walk(fs,-1,NULL,"/dev/shm",1,0,MD_VIEW_MOUNT_TARGET,&targets[nodes]);
-    if (!error) error=md_view_attach_sources(fs,items,count,NULL);
+    if (!error) {
+        md_startup_enter(progress,"device mount publication");
+        error=md_view_attach_sources(fs,items,count,NULL);
+    }
     for (unsigned i=0;i<count;++i) {
         md_view_location_close(&targets[i]);
-        if (i<nodes && sources[i].fd>=0) close(sources[i].fd);
     }
     return error;
 }
 int md_fs_devices_prepare(struct md_filesystem *fs,int hide_native_input,struct md_provider_tree **out) {
+    const struct md_startup_progress *progress=fs->startup;
     *out=NULL;
     int parent=md_fs_private_mounts_parent(fs->store);
     if (parent<0) return parent;
     struct md_provider_tree *dev=md_device_tree_new(parent,hide_native_input);
     struct md_inode_store *nodes=NULL;
-    int error=dev ? portable_nodes(fs,dev,parent,&nodes) : -errno;
+    int error=dev ? 0 : -errno;
+    unsigned count=0; const char *path; uint64_t device;
+    while (md_open_device_node(count,&path,&device)) ++count;
+    int pins[count ? count : 1];
+    for (unsigned i=0;i<count;++i) pins[i]=-1;
+    if (!error) error=portable_nodes(fs,dev,parent,progress,pins,&nodes);
     close(parent);
     struct md_control_file fuse={0};
+    if (!error) md_startup_enter(progress,"device controls");
     if (!error) error=md_fuse_device_node(&fuse);
     if (!error) error=md_device_tree_publish(dev,"fuse",fuse);
     md_control_file_release(fuse);
@@ -90,12 +103,20 @@ int md_fs_devices_prepare(struct md_filesystem *fs,int hide_native_input,struct 
     }
     /* /dev/shm keeps its inode namespace, independently of device discovery. */
     struct md_view_location shm={.fd=-1,.parent=-1};
+    if (!error) md_startup_enter(progress,"device mounts");
     if (!error) error=md_view_walk(fs,-1,NULL,"/dev/shm",1,0,0,&shm);
     if (!error && !md_view_inode(shm.mount)) error=-EOPNOTSUPP;
     struct md_mount_source source={.fd=shm.fd,.backing=MD_MOUNT_INODE,
         .storage=shm.mount && shm.mount->storage ? shm.mount->storage : md_inode_store_lifetime(fs->store)};
-    if (!error) error=md_fs_provider_mount(fs,dev,"/dev");
-    if (!error) error=attach_nodes(fs,nodes,&source);
+    struct md_view_mount *mounted=NULL;
+    if (!error) {
+        md_startup_enter(progress,"device provider mount");
+        error=md_fs_provider_mount(fs,dev,"/dev",&mounted);
+    }
+    if (!error) md_startup_enter(progress,"device attachments");
+    if (!error) error=attach_nodes(fs,mounted,nodes,&source,count,pins,progress);
+    for (unsigned i=0;i<count;++i) if (pins[i]>=0) close(pins[i]);
+    if (!error) md_startup_enter(progress,"device store release");
     md_view_location_close(&shm);
     md_inode_store_close(nodes);
     if (error) md_provider_tree_release(dev); else *out=dev;

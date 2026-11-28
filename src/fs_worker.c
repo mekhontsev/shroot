@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fs_worker.h"
+#include "startup_progress.h"
 #include "fs_service.h"
 #include "fs_mount_internal.h"
 #include "fs_storage.h"
@@ -36,6 +37,7 @@ struct md_fs_worker {
     struct md_resource_wakeup *wakeup;
     int stop, ready, error, statistics;
     atomic_int_fast64_t startup_progress;
+    _Atomic(const char *) startup_phase;
     const char *store, *endpoint, *admit;
     struct md_task_registry *tasks;
     struct md_fd_exchanges *exchanges;
@@ -181,68 +183,71 @@ struct worker_runtime {
     struct md_provider_tree *sysfs, *devices;
     int listener;
 };
-static void startup_stage(struct md_fs_worker *w,const char **stage,int64_t *started,const char *next) {
+static void startup_stage(void *context,const char *next) {
+    struct md_fs_worker *w=context;
     int64_t now=md_event_now();
-    atomic_store_explicit(&w->startup_progress,now,memory_order_relaxed);
     if (w->statistics) {
-        if (*stage) fprintf(stderr,"MD_WORKER_STARTUP pid=%d phase=%s ns=%lld next=%s\n",
-            getpid(),*stage,(long long)(now-*started),next);
-        *started=now;
+        const char *stage=atomic_load_explicit(&w->startup_phase,memory_order_relaxed);
+        int64_t started=atomic_load_explicit(&w->startup_progress,memory_order_relaxed);
+        if (stage) fprintf(stderr,"MD_WORKER_STARTUP pid=%d phase=%s ns=%lld next=%s\n",
+            getpid(),stage,(long long)(now-started),next);
     }
-    *stage=next;
+    atomic_store_explicit(&w->startup_phase,next,memory_order_relaxed);
+    atomic_store_explicit(&w->startup_progress,now,memory_order_relaxed);
 }
 static int runtime_open(struct md_fs_worker *w,struct worker_runtime *runtime,
         struct md_inode_statistics *stats,struct md_fs_statistics *rpc,const struct md_fs_work_source *source) {
     *runtime=(struct worker_runtime){.listener=-1};
     struct md_filesystem *fs=&runtime->fs;
     fs->statistics=rpc;
-    const char *stage=NULL;
-    int64_t started=0;
-    startup_stage(w,&stage,&started,"filesystem address");
+    const struct md_startup_progress progress={w,startup_stage};
+    fs->startup=&progress;
+    startup_stage(w,"filesystem address");
     runtime->listener=md_fs_listener_bind(w->endpoint);
     int error=runtime->listener<0 ? runtime->listener : 0;
-    if (!error) { startup_stage(w,&stage,&started,"inode store"); error=md_inode_store_open(w->store,0,&fs->store); }
+    if (!error) { startup_stage(w,"inode store"); error=md_inode_store_open(w->store,0,&fs->store); }
     if (!error && stats) md_inode_measure(fs->store,stats);
-    if (!error) { startup_stage(w,&stage,&started,"runtime directories"); error=md_inode_runtime_prepare(fs->store); }
-    if (!error && w->admit) { startup_stage(w,&stage,&started,"image catalogue"); error=md_image_catalogue_open(fs->store,w->admit,&fs->images); }
+    if (!error) { startup_stage(w,"runtime directories"); error=md_inode_runtime_prepare(fs->store); }
+    if (!error && w->admit) { startup_stage(w,"image catalogue"); error=md_image_catalogue_open(fs->store,w->admit,&fs->images); }
     fs->storage=&runtime->storage; fs->exchanges=w->exchanges;
     fs->cursors=w->cursors; fs->ipc_store=w->store;
-    if (!error) { startup_stage(w,&stage,&started,"mount attachments"); error=md_fs_mounts_open(fs,w->attachments,w->attachment_count); }
+    if (!error) { startup_stage(w,"mount attachments"); error=md_fs_mounts_open(fs,w->attachments,w->attachment_count); }
     /* Startup attachment creation belongs to this store owner, not PID 0.
      * Publish request authentication after the initial layout is prepared. */
     fs->tasks=w->tasks;
     if (!error) {
-        startup_stage(w,&stage,&started,"resolver");
+        startup_stage(w,"resolver");
         error=md_network_resolver_prepare(fs,w->network);
         if (error) fprintf(stderr,"Shroot resolver: %s; supply --dns IP or prepare /etc/resolv.conf\n",strerror(-error));
     }
     w->network=NULL;
-    if (!error) { startup_stage(w,&stage,&started,"render"); md_fs_render_prepare(fs); }
-    if (!error) { startup_stage(w,&stage,&started,"sysfs"); error=md_fs_sysfs_prepare(fs,&runtime->sysfs); }
-    if (!error) { startup_stage(w,&stage,&started,"devices"); error=md_fs_devices_prepare(fs,w->input && w->input->endpoint,&runtime->devices); }
+    if (!error) { startup_stage(w,"render"); md_fs_render_prepare(fs); }
+    if (!error) { startup_stage(w,"sysfs"); error=md_fs_sysfs_prepare(fs,&runtime->sysfs); }
+    if (!error) { startup_stage(w,"devices"); error=md_fs_devices_prepare(fs,w->input && w->input->endpoint,&runtime->devices); }
     fs->devices=runtime->devices;
-    if (!error) { startup_stage(w,&stage,&started,"procfs"); error=md_fs_proc_prepare(fs); }
+    if (!error) { startup_stage(w,"procfs"); error=md_fs_proc_prepare(fs); }
     if (!error) {
-        startup_stage(w,&stage,&started,"device events");
+        startup_stage(w,"device events");
         w->device_events=md_device_events_new();
         if (!w->device_events) error=-errno;
     }
     fs->device_events=w->device_events;
-    if (!error) { startup_stage(w,&stage,&started,"input"); error=md_input_session_start(fs,w->input,w->device_events,runtime->sysfs,&runtime->input); }
+    if (!error) { startup_stage(w,"input"); error=md_input_session_start(fs,w->input,w->device_events,runtime->sysfs,&runtime->input); }
     w->input=NULL;
     if (!error && w->inherited && w->inherited->count) {
-        startup_stage(w,&stage,&started,"inherited IPC");
+        startup_stage(w,"inherited IPC");
         struct md_ipc_credentials *authority=NULL;
         error=md_fs_ipc_authority(fs,&authority);
         if (!error) error=md_ipc_credentials_inherit(authority,w->inherited);
     }
     w->inherited=NULL;
     if (!error) {
-        startup_stage(w,&stage,&started,"filesystem listener");
+        startup_stage(w,"filesystem listener");
         error=md_fs_service_open(fs,runtime->listener,w->stop,5000,rpc,source,&runtime->service);
     }
-    if (error) fprintf(stderr,"Shroot filesystem startup (%s): %s\n",stage,strerror(-error));
-    startup_stage(w,&stage,&started,error ? "failed" : "ready");
+    if (error) fprintf(stderr,"Shroot filesystem startup (%s): %s\n",atomic_load_explicit(&w->startup_phase,memory_order_relaxed),strerror(-error));
+    fs->startup=NULL;
+    startup_stage(w,error ? "failed" : "ready");
     return error;
 }
 static void retire_work(struct md_fs_worker *w,int error) {
@@ -327,14 +332,19 @@ static void *run(void *context) {
 }
 static int stop_and_join(struct md_fs_worker *,int *service_error);
 static int wait_ready(struct md_fs_worker *w) {
+    enum { stall_seconds = 30 };
     int64_t progress=atomic_load_explicit(&w->startup_progress,memory_order_relaxed);
     for (;;) {
         /* EVENT_WAIT: only the ready FD publishes completion. A completed
          * startup stage renews the stall deadline without waking the caller. */
-        int r=(int)md_event_wait_fd(w->ready,POLLIN,progress+30000000000LL);
+        int r=(int)md_event_wait_fd(w->ready,POLLIN,progress+stall_seconds*1000000000LL);
         if (r!=-ETIMEDOUT) return r;
         int64_t next=atomic_load_explicit(&w->startup_progress,memory_order_relaxed);
-        if (next<=progress) return r;
+        if (next<=progress) {
+            fprintf(stderr,"Shroot filesystem startup: no completed stage for %ds (last observed: %s)\n",
+                stall_seconds,atomic_load_explicit(&w->startup_phase,memory_order_relaxed));
+            return r;
+        }
         progress=next;
     }
 }
@@ -374,6 +384,7 @@ int md_fs_worker_start(const char *store, const char *endpoint, const char *admi
     if (!error) error=md_resource_wakeup_create_pipe(w->wake.reader,w->wake.writer,&w->wakeup);
     if (error) goto failed;
     atomic_init(&w->startup_progress,md_event_now());
+    atomic_init(&w->startup_phase,"worker thread start");
     error = pthread_create(&w->thread, NULL, run, w);
     if (error) { error = -error; goto failed; }
     error = wait_ready(w);

@@ -11,7 +11,13 @@ import tempfile
 import time
 
 from client_fixture import archive_fixture
-from fixture_executor import add_external_watchdog
+from fixture_executor import FixtureWatchdog
+
+
+def run_fixture(argv, *, timeout, capture=False):
+    output = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) if capture else {}
+    # A resize of the observer's terminal must not inject SIGWINCH into a traced guest.
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, start_new_session=True, timeout=timeout, **output)
 
 
 def check_identity_reads(run, nested_command):
@@ -42,7 +48,6 @@ def check_identity_reads(run, nested_command):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    add_external_watchdog(parser)
     parser.add_argument('build', type=Path)
     parser.add_argument('--case', choices=('debugger', 'signals', 'nested'), default='debugger')
     parser.add_argument('--diagnostics', action='store_true')
@@ -53,7 +58,7 @@ def main():
                         help='Select Base (0) or lazy (1); default tests both at every level')
     parser.add_argument('--scenario', action='append', help='Existing debugger fixture scenario[:group]')
     parser.add_argument('--list-scenarios', action='store_true', help='List debugger cases without running fixtures')
-    args = parser.parse_args()
+    args = FixtureWatchdog.parse(parser)
     if args.depth < 1:
         parser.error('--depth must be positive')
     build = args.build.resolve()
@@ -75,8 +80,7 @@ def main():
     def run(argv, expected=0, *, capture=False):
         print('RUN', *map(str, argv), flush=True)
         started = time.monotonic()
-        output = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) if capture else {}
-        result = subprocess.run(argv, timeout=None if args.external_watchdog else 60, **output)
+        result = run_fixture(argv, timeout=args.wall_timeout(60), capture=capture)
         if capture:
             print(result.stdout, end='', flush=True)
         assert result.returncode == expected, result
@@ -108,7 +112,7 @@ def main():
         binaries.append((build / binary, 'runtime/' + binary))
     with tempfile.TemporaryDirectory(prefix='shroot-nested-') as directory:
         root = Path(directory)
-        archive_fixture(build, root / 'rootfs.tar', binaries=binaries)
+        archive_fixture(build, root / 'rootfs.tar', binaries=binaries, timeout=args.wall_timeout(30))
         run(cli + ['rootfs', str(root / 'rootfs.tar'), str(root / 'image')])
         run(cli + ['create', str(root / 'image'), str(root / 'outer')])
         for level in range(1, args.depth if args.case == 'nested' else 1):

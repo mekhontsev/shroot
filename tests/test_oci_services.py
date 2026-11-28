@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from kernel_profile import KernelProfile
-from fixture_executor import FixtureExecutor, probe_native_capability, bounded_shell
+from fixture_executor import FixtureExecutor, FixtureWatchdog, probe_native_capability, bounded_shell
 
 NAMES = ('nginx', 'redis', 'postgres', 'python', 'node', 'caddy', 'mariadb',
          'httpd', 'memcached', 'java', 'php', 'ruby', 'dotnet')
@@ -35,9 +35,9 @@ class Server:
         self.log = []
         self.result = None
         self.error = None
-        self.timeout = timeout
+        self.timeout = suite.wall_timeout(timeout)
         argv = [suite.executor.native_path(argv[0]), *argv[1:]]
-        self.command = suite.kernel_profile.shell(bounded_shell(self.executor, shlex.join(argv), timeout))
+        self.command = suite.kernel_profile.shell(bounded_shell(self.executor, shlex.join(argv), self.timeout))
         self.process = threading.Thread(target=self.execute)
         self.process.start()
 
@@ -48,21 +48,27 @@ class Server:
 
     def execute(self):
         try:
-            self.result = self.executor.execute(self.command, self.timeout + 15, on_line=self.record)
+            self.result = self.executor.execute(self.command, None if self.timeout is None else self.timeout + 15,
+                                                on_line=self.record)
         except Exception as error:
             self.error = str(error)
         finally:
             self.lines.put(None)
 
-    def ready(self, text, timeout=90):
-        deadline = time.monotonic() + timeout
+    def ready(self, text, timeout=90, *, exact=False):
+        timeout = self.suite.wall_timeout(timeout)
+        deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            # EVENT_WAIT: service log record; timeout/EOF fails, never implies readiness.
-            line = self.lines.get(timeout=max(0, deadline - time.monotonic()))
+            # EVENT_WAIT: an actual service record; EOF or the observer's deadline fails.
+            try:
+                line = self.lines.get(timeout=None if deadline is None else max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise TimeoutError(f'No service readiness record {text!r} within {timeout}s') from None
             if line is None:
                 raise AssertionError('server ended before ' + text + ': ' + ''.join(self.log)
                                      + ' result=' + repr(self.result) + ' error=' + repr(self.error))
-            if text in line:
+            matched = line.rstrip('\r\n') == text if exact else text in line
+            if matched:
                 return
 
     def completed(self, expected=0, timeout=30):
@@ -97,8 +103,9 @@ def add_machine_entry_argument(parser):
                        help='Disable lazy SVC entry; otherwise use the production default')
 
 
-class Suite:
-    def __init__(self, output, build=None, machine_entry=None, kernel_profile=None, session=None, executor=None):
+class Suite(FixtureWatchdog):
+    def __init__(self, output, build=None, machine_entry=None, kernel_profile=None, session=None, executor=None,
+                 *, external_watchdog=False):
         if session is not None:
             selected = session.get('executor', {}).get('mode', 'shell')
             if executor is not None and executor != selected:
@@ -111,6 +118,9 @@ class Suite:
         if self.kernel_profile.options and not build and session is None:
             raise ValueError('Kernel profiles require an explicit fixture build, not installed APK helpers')
         selected = executor or os.environ.get('SHROOT_TEST_EXECUTOR', 'local')
+        if external_watchdog and selected != 'local':
+            raise ValueError('An external watchdog requires local custody of the process tree')
+        self.external_watchdog = external_watchdog
         if selected == 'local' and not build and session is None:
             raise ValueError('Local suites require --build pointing to the native runtime bundle')
         output.mkdir(parents=True, exist_ok=True)
@@ -203,6 +213,7 @@ class Suite:
         return self.executor.transport
 
     def observe(self, argv, quiet=False, timeout=180, raw=False):
+        timeout = self.wall_timeout(timeout)
         argv = [self.executor.native_path(argv[0]), *argv[1:]]
         # Built-in shell functions retain their selected identity and FPATH.
         shell = getattr(self.executor, 'command_shell', shlex.quote(self.executor.shell))

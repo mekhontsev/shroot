@@ -18,7 +18,7 @@ int md_fs_sysfs_prepare(struct md_filesystem *fs,struct md_provider_tree **out) 
     int error=tree ? 0 : -errno;
     close(parent);
     if (!error && fs->render_device.ops) error=md_render_device_sysfs(fs->render_device,md_provider_tree_root(tree));
-    if (!error) error=md_fs_provider_mount(fs,tree,"/sys");
+    if (!error) error=md_fs_provider_mount(fs,tree,"/sys",NULL);
     if (!error && initial) {
         /* /sys never used proc/dev's native passthrough. Preparing only
          * this provider must not disable that existing launch contract. */

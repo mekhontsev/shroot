@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,19 +28,149 @@ static int leaf(const char *name) {
     return name && *name && strcmp(name,".") && strcmp(name,"..")
         && !strchr(name,'/') && strlen(name)<=NAME_MAX;
 }
-static int retained_path(const char *path, const char **name) {
-    static const char prefix[]="/proc/self/fd/";
-    if (strncmp(path,prefix,sizeof(prefix)-1)) return -1;
-    const char *p=path+sizeof(prefix)-1, *first=p;
+/* Connections and their retained directory belong to the calling thread. */
+static const char directory_prefix[]="/proc/thread-self/fd/";
+static int retained_target(const char *path, const char **name) {
+    if (!path || strncmp(path,directory_prefix,sizeof(directory_prefix)-1)) return -1;
+    const char *p=path+sizeof(directory_prefix)-1, *first=p;
     unsigned fd=0;
     while (*p>='0' && *p<='9') {
         unsigned digit=(unsigned)(*p++-'0');
         if (fd>((unsigned)INT_MAX-digit)/10) return -1;
         fd=fd*10+digit;
     }
-    if (p==first || *p++!='/') return -1;
-    if (!leaf(p)) return -1;
+    if (p==first) return -1;
+    if (!*p) { *name=NULL; return (int)fd; }
+    if (*p++!='/' || !leaf(p)) return -1;
     *name=p; return (int)fd;
+}
+static int retained_path(const char *path,const char **name) {
+    int root=retained_target(path,name);
+    return root>=0 && *name ? root : -1;
+}
+
+/* The Unix VFS owns locking, WAL, descriptor reuse, and the file methods.
+ * Its open/stat callbacks have no VFS argument. Lend the directory only for
+ * the duration of a private file operation; default VFS calls retain their
+ * previous hooks even if the filename happens to have the same spelling. */
+static _Thread_local int active_directory=-1;
+static sqlite3_vfs *unix_vfs;
+static int (*unix_open)(const char *,int,int);
+static int (*unix_stat)(const char *,struct stat *);
+static int (*unix_unlink)(const char *);
+struct directory_file {
+    const sqlite3_io_methods *original;
+    sqlite3_io_methods methods;
+    int root;
+};
+static size_t directory_offset;
+static struct directory_file *directory_file(sqlite3_file *file) {
+    return (void *)((char *)file+directory_offset);
+}
+static int directory_open(const char *path,int flags,int mode) {
+    const char *name;
+    if (active_directory>=0 && retained_target(path,&name)==active_directory)
+        return openat(active_directory,name ? name : ".",flags,(mode_t)mode);
+    return unix_open(path,flags,mode);
+}
+static int directory_stat(const char *path,struct stat *st) {
+    const char *name;
+    if (active_directory>=0 && path && retained_path(path,&name)==active_directory)
+        return fstatat(active_directory,name,st,0);
+    return unix_stat(path,st);
+}
+static int directory_unlink(const char *path) {
+    const char *name;
+    if (active_directory>=0 && retained_path(path,&name)==active_directory)
+        return unlinkat(active_directory,name,0);
+    return unix_unlink(path);
+}
+static int retained_delete(sqlite3_vfs *vfs,const char *path,int sync) {
+    const char *name;
+    int saved=active_directory; active_directory=retained_path(path,&name);
+    int rc=unix_vfs->xDelete(vfs,path,sync);
+    active_directory=saved; return rc;
+}
+static int directory_close(sqlite3_file *file) {
+    struct directory_file *f=directory_file(file);
+    int saved=active_directory; active_directory=f->root;
+    file->pMethods=f->original;
+    int rc=file->pMethods->xClose(file);
+    active_directory=saved; return rc;
+}
+static int directory_shm(sqlite3_file *file,int page,int size,int extend,void volatile **out) {
+    struct directory_file *f=directory_file(file);
+    int saved=active_directory; active_directory=f->root;
+    int rc=f->original->xShmMap(file,page,size,extend,out);
+    active_directory=saved; return rc;
+}
+static int directory_shm_unmap(sqlite3_file *file,int remove) {
+    struct directory_file *f=directory_file(file);
+    int saved=active_directory; active_directory=f->root;
+    int rc=f->original->xShmUnmap(file,remove);
+    active_directory=saved; return rc;
+}
+static int directory_sync(sqlite3_file *file,int flags) {
+    struct directory_file *f=directory_file(file);
+    int saved=active_directory; active_directory=f->root;
+    int rc=f->original->xSync(file,flags);
+    active_directory=saved; return rc;
+}
+static int directory_control(sqlite3_file *file,int op,void *arg) {
+    struct directory_file *f=directory_file(file);
+    if (op!=SQLITE_FCNTL_HAS_MOVED) return f->original->xFileControl(file,op,arg);
+    int saved=active_directory; active_directory=f->root;
+    int rc=f->original->xFileControl(file,op,arg);
+    active_directory=saved; return rc;
+}
+static int retained_open(sqlite3_vfs *vfs,const char *path,sqlite3_file *file,int flags,int *out) {
+    const char *name;
+    int root=path ? retained_path(path,&name) : -1;
+    int saved=active_directory; active_directory=root;
+    int rc=unix_vfs->xOpen(vfs,path,file,flags,out);
+    active_directory=saved;
+    const sqlite3_io_methods *io=file->pMethods;
+    if (rc==SQLITE_OK && root>=0 && io && io->iVersion>=1 && io->iVersion<=3) {
+        struct directory_file *f=directory_file(file);
+        size_t n=io->iVersion==1 ? offsetof(sqlite3_io_methods,xShmMap)
+                : io->iVersion==2 ? offsetof(sqlite3_io_methods,xFetch) : sizeof(*io);
+        f->root=root; f->original=io; memcpy(&f->methods,io,n);
+        f->methods.xClose=directory_close;
+        f->methods.xSync=directory_sync;
+        f->methods.xFileControl=directory_control;
+        if (io->iVersion>=2 && io->xShmMap) f->methods.xShmMap=directory_shm;
+        if (io->iVersion>=2 && io->xShmUnmap) f->methods.xShmUnmap=directory_shm_unmap;
+        file->pMethods=&f->methods;
+    }
+    return rc;
+}
+static int setup_directory_io(sqlite3_vfs *base) {
+    if (base->iVersion<3 || !base->xGetSystemCall || !base->xSetSystemCall) return SQLITE_OK;
+    unix_open=(int(*)(const char*,int,int))base->xGetSystemCall(base,"open");
+    unix_stat=(int(*)(const char*,struct stat*))base->xGetSystemCall(base,"stat");
+    unix_unlink=(int(*)(const char*))base->xGetSystemCall(base,"unlink");
+    if (!unix_open || !unix_stat || !unix_unlink) return SQLITE_OK;
+    size_t a=_Alignof(struct directory_file);
+    directory_offset=((size_t)base->szOsFile+a-1)/a*a;
+    if (directory_offset>INT_MAX-sizeof(struct directory_file)) return SQLITE_TOOBIG;
+    int rc=base->xSetSystemCall(base,"open",(sqlite3_syscall_ptr)directory_open);
+    if (rc!=SQLITE_OK) return rc;
+    rc=base->xSetSystemCall(base,"stat",(sqlite3_syscall_ptr)directory_stat);
+    if (rc!=SQLITE_OK) {
+        base->xSetSystemCall(base,"open",(sqlite3_syscall_ptr)unix_open);
+        return rc;
+    }
+    rc=base->xSetSystemCall(base,"unlink",(sqlite3_syscall_ptr)directory_unlink);
+    if (rc!=SQLITE_OK) {
+        base->xSetSystemCall(base,"stat",(sqlite3_syscall_ptr)unix_stat);
+        base->xSetSystemCall(base,"open",(sqlite3_syscall_ptr)unix_open);
+        return rc;
+    }
+    unix_vfs=base;
+    anchored.szOsFile=(int)(directory_offset+sizeof(struct directory_file));
+    anchored.xOpen=retained_open;
+    anchored.xDelete=retained_delete;
+    return SQLITE_OK;
 }
 static int access_path(sqlite3_vfs *vfs,const char *path,int flags,int *result) {
     (void)vfs;
@@ -93,7 +224,8 @@ static void initialize(void) {
     anchored.zName="shroot-retained-directory";
     anchored.pNext=NULL; anchored.xFullPathname=full_path;
     anchored.xAccess=access_path;
-    status=sqlite3_vfs_register(&anchored,0);
+    status=setup_directory_io(base);
+    if (status==SQLITE_OK) status=sqlite3_vfs_register(&anchored,0);
 }
 int md_database_result(int rc) {
     if (rc<0) return rc;
@@ -124,7 +256,7 @@ static int database_open(int root, const char *name, int flags, sqlite3 **out) {
     if (root<0 || !leaf(name)) return -EINVAL;
     pthread_once(&initialized,initialize);
     if (status!=SQLITE_OK) return md_database_result(status);
-    char path[NAME_MAX+64]; snprintf(path,sizeof(path),"/proc/self/fd/%d/%s",root,name);
+    char path[NAME_MAX+64]; snprintf(path,sizeof(path),"%s%d/%s",directory_prefix,root,name);
     int rc=sqlite3_open_v2(path,out,
         flags|SQLITE_OPEN_NOMUTEX|SQLITE_OPEN_NOFOLLOW,anchored.zName);
     int r=md_database_error(*out,rc);

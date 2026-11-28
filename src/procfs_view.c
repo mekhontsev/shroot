@@ -2,6 +2,7 @@
 #include "linux_abi.h"
 #include "file_permissions.h"
 #include "procfs_view.h"
+#include "startup_progress.h"
 #include "directory_cursor.h"
 #include "fs_mount_internal.h"
 #include "fs_continuation.h"
@@ -128,7 +129,8 @@ int md_procfs_kernel_snapshot(int upper,int lower) {
     if (close(fd) && !error) error=-errno;
     return error;
 }
-struct md_provider_tree *md_procfs_new(int parent,const char *text,const struct md_identity *id) {
+struct md_provider_tree *md_procfs_new(int parent,const char *text,const struct md_identity *id,
+        const struct md_startup_progress *progress) {
     struct md_procfs_policy p;
     int error=options(&p,text,id);
     if (error) { errno=-error; return NULL; }
@@ -148,6 +150,7 @@ struct md_provider_tree *md_procfs_new(int parent,const char *text,const struct 
     p.pressure=(unsigned)pressure;
     struct md_provider_tree *tree=md_procfs_tree_new(parent,lower,&p);
     error=tree ? 0 : errno;
+    if (tree) md_startup_enter(progress,"proc kernel snapshot");
     if (tree) error=-md_procfs_kernel_snapshot(md_provider_tree_root(tree),lower);
     const char *sampled[]={"uptime","stat"};
     for (size_t i=0;!error && i<sizeof(sampled)/sizeof(*sampled);++i) {
@@ -160,22 +163,27 @@ struct md_provider_tree *md_procfs_new(int parent,const char *text,const struct 
     close(lower);
     if (!tree || error) { md_provider_tree_release(tree); errno=error; return NULL; }
     int root=md_provider_tree_root(tree);
+    md_startup_enter(progress,"proc sysctl directories");
     if (!error && (mkdirat(root,"sys",0755) || mkdirat(root,"sys/kernel",0755) || mkdirat(root,"sys/net",0755)
             || mkdirat(root,"sys/fs",0755) || mkdirat(root,"sys/fs/inotify",0755)
             || mkdirat(root,"sys/fs/binfmt_misc",0755))) error=errno;
+    if (!error) md_startup_enter(progress,"proc sysctls");
     for (unsigned i=MD_PROC_FILE_HOSTNAME;!error && i<=MD_PROC_FILE_INOTIFY_QUEUE;++i) {
         char path[64]; snprintf(path,sizeof(path),"%s/%s",md_proc_sysctl_directory(i),md_proc_sysctl_name(i));
         error=-md_provider_placeholder(root,path,0600);
     }
+    if (!error) md_startup_enter(progress,"proc policy");
     if (!error && mkdirat(root,"sys/user",0755)) error=errno;
     if (!error && (mkdirat(root,"sys/vm",0755) || mkdirat(root,"sys/kernel/keys",0755))) error=errno;
     for (unsigned i=0;!error && i<MD_KERNEL_POLICY_COUNT;++i)
         error=-md_provider_placeholder(root,md_kernel_policy_specs[i].path,0600);
     const char *files[]={"sys/user/max_user_namespaces","devices","cmdline","filesystems","swaps","diskstats","modules"};
+    if (!error) md_startup_enter(progress,"proc catalogue");
     for (size_t i=0;!error && i<sizeof(files)/sizeof(*files);++i)
         error=-md_provider_placeholder(root,files[i],0600);
     /* Host-global nodes have inert, inaccessible private attachment points.
      * Container runtimes may open O_PATH before covering them with a mount. */
+    if (!error) md_startup_enter(progress,"proc attachment points");
     for (size_t i=0;!error && i<sizeof(kernel_nodes)/sizeof(*kernel_nodes);++i) {
         if (kernel_nodes[i].directory) {
             if (mkdirat(root,kernel_nodes[i].name,0700)) error=errno;

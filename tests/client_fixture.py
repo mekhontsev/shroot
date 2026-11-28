@@ -7,21 +7,21 @@ import tarfile
 from bundle_layout import elf_details, elf_interpreter
 
 
-def installed_resolver(build, store, destination):
+def installed_resolver(build, store, destination, *, timeout=30):
     subprocess.run([build / "shroot", "--runtime", build, "export-tree", store, "/etc", destination],
-                   check=True, timeout=30)
+                   check=True, timeout=timeout)
     return (destination / "resolv.conf").read_text()
 
 
-def guest_libraries(binary):
-    interpreter = elf_interpreter(elf_details(binary, 'readelf'))
+def guest_libraries(binary, timeout):
+    interpreter = elf_interpreter(elf_details(binary, 'readelf', timeout=timeout))
     if not interpreter:
         return
     yield Path(interpreter)
     # These executables were built for the native runner. Its ELF loader
     # resolves the whole dependency tree, including the system SQLite provider.
     listing = subprocess.check_output([interpreter, '--list', str(binary.resolve())],
-                                      env={'LC_ALL': 'C'}, text=True, timeout=30)
+                                      env={'LC_ALL': 'C'}, text=True, timeout=timeout)
     for line in listing.splitlines():
         name, arrow, resolved = line.strip().partition(' => ')
         path = Path((resolved if arrow else name).rsplit(' (0x', 1)[0])
@@ -31,7 +31,7 @@ def guest_libraries(binary):
             raise ValueError(f'{binary}: unresolved dependency: {line.strip()}')
 
 
-def archive_fixture(build, archive, *, binaries=()):
+def archive_fixture(build, archive, *, binaries=(), timeout=30):
     def installed_file(entry):
         entry.uid = entry.gid = 0
         entry.uname = entry.gname = ''
@@ -48,7 +48,7 @@ def archive_fixture(build, archive, *, binaries=()):
         libraries = set()
         for path, name in binaries:
             tar.add(path.resolve(strict=True), arcname=name, filter=installed_file)
-            libraries.update(guest_libraries(path))
+            libraries.update(guest_libraries(path, timeout))
         for path in sorted(libraries):
             # Archive the bytes at the path used by the loader, not a host symlink.
             tar.add(path.resolve(strict=True), arcname=str(path.relative_to('/')), filter=installed_file)

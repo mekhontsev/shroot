@@ -134,7 +134,7 @@ recursion, then `test_nested_runtime.py BUILD --case nested --depth N` checks th
 chosen additional levels. This is a test-plan choice, not a runtime depth limit.
 
 For deep qualification under an outer process-tree observer, the local component,
-signal-checkpoint and nested runners accept `--external-watchdog`. This replaces
+signal-checkpoint, nested and native-suite runners accept `--external-watchdog`. This replaces
 their command wall timeout, not protocol deadlines or expected results. It does
 not pass a depth, option or environment variable to the program under test.
 The outer runner records elapsed time, checks progress across the owned process

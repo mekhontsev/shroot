@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fs_mount_internal.h"
+#include "startup_progress.h"
 #include "inode_internal.h"
 #include "mount_topology.h"
 #include "mount_graph.h"
@@ -498,6 +499,7 @@ int md_view_attach_sources(struct md_filesystem *fs,const struct md_mount_attach
     }
     int r=first ? md_view_mount_reconcile_branch(fs,first->mount) : 0;
     if (!r) r=collect_admission(fs);
+    if (!r) md_startup_enter(fs->startup,"mount descriptor validation");
     for (unsigned i=0;!r && i<number;++i) {
         const struct md_mount_source *source=items[i].source;
         const struct md_view_location *target=items[i].target;
@@ -525,6 +527,7 @@ int md_view_attach_sources(struct md_filesystem *fs,const struct md_mount_attach
         int slot=md_view_mount_vacant(pending,&count);
         if (slot<0) { r=slot; break; }
         slots[prepared++]=(unsigned)slot;
+        md_startup_enter(fs->startup,"mount descriptor retention");
         const struct md_mount_source *source=items[i].source;
         const struct md_view_location *target=items[i].target;
         struct md_view_mount *mount=&pending[slot];
@@ -540,7 +543,10 @@ int md_view_attach_sources(struct md_filesystem *fs,const struct md_mount_attach
             mount->ipc_namespace=md_ipc_namespace_retain(source->ipc);
         }
     }
-    if (!r) r=md_view_mount_attach(fs,pending,count,slots,prepared,slots[0]);
+    if (!r) {
+        md_startup_enter(fs->startup,"mount publication");
+        r=md_view_mount_attach(fs,pending,count,slots,prepared,slots[0]);
+    }
     if (!r) {
         if (out) for (unsigned i=0;i<number;++i) out[i]=&tree->mounts[slots[i]];
         atomic_store_explicit(&fs->mounts->managed_paths,1,memory_order_release);

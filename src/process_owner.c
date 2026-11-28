@@ -160,9 +160,10 @@ long md_process_guard(long owner, const char *bootstrap,
     }
     int failed = md_process_close_fds(&signals.fd, 1) < 0;
     int root_status = 125, root_seen = 0, result = failed ? 125 : 0, phase = failed ? 2 : 0;
+    int reap_expired = 0;
     int64_t deadline = failed ? md_event_now() + MD_REAP_NS : INT64_MAX;
     for (;;) {
-        long cancel = md_process_signals_read(signals.fd);
+        long cancel = reap_expired ? 0 : md_process_signals_read(signals.fd);
         if (cancel && !phase) {
             result = cancel < 0 ? 125 : 128 + cancel;
             phase = 1;
@@ -171,7 +172,7 @@ long md_process_guard(long owner, const char *bootstrap,
         int status;
         long pid;
         while ((pid = RAW4(wait4, -1, &status, WNOHANG | __WALL, 0)) > 0)
-            if (pid == guest) {
+            if (!root_seen && pid == guest && (WIFEXITED(status) || WIFSIGNALED(status))) {
                 root_status = md_process_status(status); root_seen = 1;
                 if ((status & 127) || root_status == 125) {
                     char message[96]="Shroot: supervisor terminated ", code[32];
@@ -185,9 +186,14 @@ long md_process_guard(long owner, const char *bootstrap,
                 }
             }
         if (pid == -ECHILD) return result ? result : root_seen ? root_status : 125;
-        if (pid < 0 && pid != -EINTR) { md_error("guardian reap", pid); return 125; }
+        if (pid == -EINTR) continue;
+        if (pid < 0) { md_error("guardian reap", pid); return 125; }
+        if (reap_expired) { md_error("guardian wait", -ETIMEDOUT); return 125; }
         if (phase) {
-            long signalled=md_process_signal_children(phase == 1 ? SIGTERM : SIGKILL);
+            /* The supervisor becomes a subreaper before forking its guest.
+             * Discover adoptees only after that owner has actually exited. */
+            int sig=phase == 1 ? SIGTERM : SIGKILL;
+            long signalled=root_seen ? md_process_signal_children(sig) : md_process_signal_child((int)guest,sig);
             if (signalled < 0) {
                 md_error("guardian cancellation", signalled);
                 return 125; /* No ownership proof means no broad kill fallback. */
@@ -200,6 +206,10 @@ long md_process_guard(long owner, const char *bootstrap,
         if (r == -ETIMEDOUT && phase == 1) {
             phase = 2;
             deadline = md_event_now() + MD_REAP_NS;
+        } else if (r == -ETIMEDOUT && phase == 2) {
+            /* Signalling can race the final exit. Check wait4 once more
+             * without renewing the deadline or issuing another signal. */
+            reap_expired = 1;
         } else if (r < 0) { md_error("guardian wait", r); return 125; }
     }
 }

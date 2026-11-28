@@ -82,7 +82,7 @@ int md_fs_mount_temporary(struct md_filesystem *, const struct md_fs_request *, 
 int md_fs_temporary_reconfigure(const char *,const struct md_identity *);
 int md_fs_mount_overlay(struct md_filesystem *, const struct md_fs_request *, struct md_mount_source *);
 int md_fs_private_mounts_parent(struct md_inode_store *);
-int md_fs_provider_mount(struct md_filesystem *,struct md_provider_tree *,const char *);
+int md_fs_provider_mount(struct md_filesystem *,struct md_provider_tree *,const char *,struct md_view_mount **);
 int md_fs_sysfs_prepare(struct md_filesystem *,struct md_provider_tree **);
 int md_fs_proc_prepare(struct md_filesystem *);
 

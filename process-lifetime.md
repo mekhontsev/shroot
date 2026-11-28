@@ -91,14 +91,16 @@ during cancellation. Private memory and IO helpers remain under their respective
 owners until guest exit cleanup releases them. Double-fork, setsid and changed
 process groups do not remove guest membership.
 
-Only guardian cancellation enumerates `/proc`, discovering descendants adopted
-after supervisor failure. `waitid(P_PIDFD)` proves direct-child ownership before
+The guardian signals its known supervisor first. Only if that subreaper has
+exited and children remain does it enumerate `/proc` to discover adoptees.
+`waitid(P_PIDFD)` proves direct-child ownership before
 signalling each candidate; a matching UID or name is never sufficient. Pidfds
 exclude PID reuse. The optional `/proc/.../children` interface is not used.
 A positive candidate rejected by flags-zero `pidfd_open` as missing or not a
 process leader is ignored; discovery does not retain PID identity. Descriptor
 resource errors and failed ownership operations still fail cleanup explicitly.
-A scan never proves quiescence; only the final wait result does.
+A scan never proves quiescence; only the final wait result does. At the
+reap deadline the guardian drains already-terminal children without a new wait budget.
 
 The frontend returns the root application's status after normal completion,
 `128 + signal` for requested cancellation, and 125 for supervision/service failure.

@@ -14,7 +14,7 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
     from executors.local import LocalExecutor
     from fixture_executor import probe_native_capability
     from kernel_profile import KernelProfile
-    from test_oci_services import Suite
+    from test_oci_services import Server, Suite
     from test_debugger_runtime import outcome
     from test_ipc_credentials_runtime import custody_cases
     from list_unittests import cases as unittest_cases
@@ -133,12 +133,13 @@ class GuestFixtureTest(unittest.TestCase):
             with patch.object(sys, 'argv', ['nested', '/build', '--entry', '0', '--scenario',
                               'syscall-info', *options]), patch('test_nested_runtime.archive_fixture'), \
                     patch('test_nested_runtime.tempfile.TemporaryDirectory') as tmp, \
-                    patch('test_nested_runtime.subprocess.run', return_value=Mock(returncode=0)) as run, \
+                    patch('test_nested_runtime.run_fixture', return_value=Mock(returncode=0)) as run, \
                     patch('builtins.print'):
                 tmp.return_value.__enter__.return_value = '/work'
                 test_nested_runtime.main()
                 runs.append([call.args for call in run.call_args_list])
-                self.assertTrue(all(call.kwargs == {'timeout': timeout} for call in run.call_args_list))
+                self.assertTrue(all(call.kwargs == {'timeout': timeout, 'capture': False}
+                                    for call in run.call_args_list))
         self.assertEqual(runs[0], runs[1])
         with self.assertRaises(AssertionError):
             self.suite('local', code=23).command(['/fixture/test'], timeout=None, quiet=True)
@@ -229,6 +230,24 @@ class GuestFixtureTest(unittest.TestCase):
             self.assertEqual('checkpoint\n', suite.command(['/fixture/test'], timeout=None))
             output.assert_called_once()
         self.assertEqual('checkpoint\n', suite.report['commands'][0]['output'])
+
+    def test_native_suite_watchdog_owns_command_and_server_startup(self):
+        suite = self.suite('local')
+        suite.external_watchdog = True
+        suite.command(['/fixture/test'], quiet=True)
+        self.assertIsNone(suite.executor.execute.call_args.args[1])
+
+        diagnostics = 'MD_WORKER_STARTUP phase=listener next=ready\n'
+        server = Server.__new__(Server)
+        server.suite, server.result, server.error = suite, {'exitCode': 19}, None
+        server.lines = Mock()
+        server.log = [diagnostics]
+        server.lines.get.side_effect = [diagnostics, None]
+        with self.assertRaisesRegex(AssertionError, 'ended before ready'):
+            server.ready('ready', timeout=15, exact=True)
+        self.assertTrue(all(call.kwargs == {'timeout': None} for call in server.lines.get.call_args_list))
+        server.lines.get.side_effect = [diagnostics, 'ready\n']
+        server.ready('ready', timeout=15, exact=True)
 
     def test_transport_failure_is_not_a_command_result(self):
         suite = self.suite()

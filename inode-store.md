@@ -128,6 +128,12 @@ is an explicit diagnostic/test operation, not a launch prerequisite. SQLite may
 check affected tables internally during a schema change; that belongs to the
 one-time upgrade, not to normal opens or filesystem operations.
 
+SQLite connections borrow the calling thread's retained directory FD until close.
+The private VFS opens, checks and removes database and sidecar files relative
+to that directory, including journal cleanup and directory sync. The Unix VFS
+still decides when to sync, lock or reuse a descriptor. Ordinary SQLite
+connections and data reads/writes keep their original methods.
+
 Append metadata-only SQL steps to `mdi_schema_current` when the schema evolves;
 each step and its next revision commit together with full synchronization. Update
 the current creation SQL in the same change and verify that fresh and upgraded

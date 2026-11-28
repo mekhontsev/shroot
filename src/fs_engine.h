@@ -16,7 +16,9 @@ struct md_fs_statistics {
 void md_fs_statistics_report(int fd, const struct md_fs_statistics *);
 /* The worker borrows its store/images and retains an initial mount view.
  * Authenticated task requests borrow their own retained view for dispatch. */
+struct md_startup_progress;
 struct md_filesystem {
+    const struct md_startup_progress *startup; /* borrowed only during worker preparation */
     struct md_inode_store *store;
     struct md_fs_storage_cache *storage;
     struct md_inode_store *selected_store;

@@ -207,7 +207,7 @@ void md_test_fs_provider_async(struct md_filesystem *fs) {
     int root=md_provider_tree_root(tree); assert(!mkdirat(root,"dir",0700));
     int fd=openat(root,"dir/leaf",O_CREAT|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
     assert(write(fd,"data",4)==4); close(fd); assert(!symlinkat("dir/leaf",root,"link"));
-    assert(!md_fs_provider_mount(fs,tree,"/deferred"));
+    assert(!md_fs_provider_mount(fs,tree,"/deferred",NULL));
     result=run(fs,"/deferred/dir/leaf",0,2); assert(!result.error && result.info.size==4);
     result=run(fs,"/deferred/dir/../link",0,5); assert(!result.error && result.info.size==4);
     result=run(fs,"/deferred/link",AT_SYMLINK_NOFOLLOW,1); assert(!result.error && S_ISLNK(result.info.mode));

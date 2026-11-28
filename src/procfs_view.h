@@ -24,7 +24,9 @@ struct md_provider_tree *md_procfs_import(int upper,const struct md_procfs_polic
 int md_fs_proc_control_stat(struct md_filesystem *,struct md_control_file,struct stat *);
 int md_fs_proc_task(struct md_filesystem *,struct md_fs_anchor *,const char *,
     const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
-struct md_provider_tree *md_procfs_new(int parent,const char *options,const struct md_identity *);
+struct md_startup_progress;
+struct md_provider_tree *md_procfs_new(int parent,const char *options,const struct md_identity *,
+    const struct md_startup_progress *);
 /* One-time host capability admission: 1 available, 0 unavailable, negative errno. */
 int md_procfs_pressure_probe(int proc_root);
 /* Prepare immutable fallbacks only for host information denied to this executor. */

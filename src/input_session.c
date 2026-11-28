@@ -322,7 +322,7 @@ int md_input_session_start(struct md_filesystem *fs,const struct md_input_launch
         struct md_fs_result result; md_fs_context_execute(&preparation,&q,&result,NULL);
         if (result.error && result.error!=-EEXIST) error=result.error;
     }
-    if (!error) error=md_fs_provider_mount(fs,s->udev,"/run/udev");
+    if (!error) error=md_fs_provider_mount(fs,s->udev,"/run/udev",NULL);
     if (error) goto failed;
     *out=s; return 0;
 failed:

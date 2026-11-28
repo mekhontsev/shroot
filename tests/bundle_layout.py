@@ -11,9 +11,9 @@ HOST_LIBRARY = re.compile(r'(lib(c|m|dl|pthread|rt|gcc_s)\.so(\.\d+)*|'
                           r'libc\.musl-aarch64\.so\.1|ld-linux-aarch64\.so\.1)')
 
 
-def elf_details(path, readelf):
+def elf_details(path, readelf, *, timeout=30):
     return subprocess.check_output([readelf, '-W', '-h', '-l', '-S', '-d', str(path)],
-                                   text=True, env=dict(os.environ, LC_ALL='C'), timeout=30)
+                                   text=True, env=dict(os.environ, LC_ALL='C'), timeout=timeout)
 
 
 def elf_interpreter(details):
