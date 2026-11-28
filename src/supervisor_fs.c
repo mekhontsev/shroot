@@ -142,9 +142,7 @@ void adapter_discard(struct thread *t) {
 }
 
 int duplicate_fd(pid_t pid, int descriptor) {
-    /* Never substitute a group's leader for another thread's descriptor table.
-     * Older kernels can duplicate a leader's descriptors; other threads use
-     * their task-affine SCM_RIGHTS continuation instead. */
+    /* No table turn is supplied here: only the exact task is authoritative. */
     struct thread *t=find_thread(pid);
     return t ? md_task_descriptor_copy(pid,descriptor,&t->descriptor_process) : -ESRCH;
 }

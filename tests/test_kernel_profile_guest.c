@@ -2,20 +2,68 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/close_range.h>
+#include <pthread.h>
 #include "../src/statx_abi.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+struct socket_table_case { int shared[2],other[2],split; };
+static void *socket_table_worker(void *arg) {
+    struct socket_table_case *c=arg;
+    int fd=c->shared[0];
+    if (c->split) {
+        assert(!syscall(SYS_close_range,(unsigned)fd,(unsigned)fd,CLOSE_RANGE_UNSHARE));
+        assert(dup3(c->other[0],fd,O_CLOEXEC)==fd);
+    }
+    char byte;
+    struct iovec iov={&byte,1};
+    union { struct cmsghdr header; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
+    struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1,.msg_control=&control,.msg_controllen=sizeof(control)};
+    assert(recvmsg(fd,&msg,MSG_DONTWAIT)==1 && byte==(c->split ? 'b' : 'a') && !msg.msg_controllen);
+    msg.msg_controllen=sizeof(control);
+    control.header=(struct cmsghdr){.cmsg_len=CMSG_LEN(sizeof(fd)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
+    memcpy(CMSG_DATA(&control.header),&fd,sizeof(fd));
+    assert(sendmsg(fd,&msg,MSG_NOSIGNAL)==1);
+    return NULL;
+}
+static void socket_table_capture(int split) {
+    struct socket_table_case c={.split=split};
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,c.shared));
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,c.other));
+    assert(send(c.shared[1],"a",1,0)==1 && send(c.other[1],"b",1,0)==1);
+    pthread_t worker;
+    assert(!pthread_create(&worker,NULL,socket_table_worker,&c) && !pthread_join(worker,NULL));
+    char byte;
+    struct iovec iov={&byte,1};
+    union { struct cmsghdr header; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
+    struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1,.msg_control=&control,.msg_controllen=sizeof(control)};
+    int peer=split ? c.other[1] : c.shared[1];
+    assert(recvmsg(peer,&msg,MSG_DONTWAIT|MSG_CMSG_CLOEXEC)==1 && byte==(split ? 'b' : 'a'));
+    struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
+    assert(h && h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
+    int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd));
+    assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && send(fd,"x",1,0)==1);
+    assert(recv(peer,&byte,1,MSG_DONTWAIT)==1 && byte=='x');
+    assert(recv(split ? c.shared[0] : c.other[0],&byte,1,MSG_DONTWAIT)==1 && byte==(split ? 'a' : 'b'));
+    close(fd);
+    for (unsigned i=0;i<2;++i) { close(c.shared[i]); close(c.other[i]); }
+}
+
 int test_kernel_profile_guest(void) {
     alarm(30);
     assert(!getenv("SHROOT_TEST_KERNEL_PROFILE"));
     assert(!prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0));
+    socket_table_capture(0);
+    socket_table_capture(1);
     const char *path="/tmp/kernel-profile-file";
     int fd=open(path,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
     assert(!syscall(452 /* fchmodat2 */,AT_FDCWD,path,0640,0));

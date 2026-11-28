@@ -387,6 +387,7 @@ struct thread {
     struct readiness_owner *readiness;
     pid_t pid;
     int descriptor_process;
+    unsigned thread_pidfd_unavailable:1;
     pid_t tgid;
     pid_t parent;
     int ready;

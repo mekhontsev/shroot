@@ -169,7 +169,10 @@ supervisor task, shared by IO, readiness, control and filesystem preparation.
 Exec and terminal retirement close it; nonleader exec never transfers a former
 task's handle. Each copy still checks native access and the current guest slot
 under its file-table turn. Only the task handle is retained, not FD numbers or
-OFD results. Unsupported or denied native capture uses task-affine export.
+OFD results. On kernels without thread pidfds, an ordered supervisor capture
+can use the group leader's handle while both tasks demonstrably share the
+same FD table. This does not apply to task lifetime or to a denied capture.
+Without that proof or native access, the operation uses task-affine export.
 Worker-side capture retains its own handle under the broker's borrow lifetime;
 it never shares the supervisor's mutable task record.
 

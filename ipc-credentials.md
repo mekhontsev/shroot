@@ -431,7 +431,11 @@ Recvmmsg uses one native batch so its
 timeout and partial completion are not replaced by a userspace receive loop.
 MSG_PEEK does not consume identity metadata; truncation closes unpublished FDs.
 
-Unfiltered receive without an admitted channel runs in a same-process private-table helper. Its socket is captured
+Send and receive first capture the exact open descriptions under the table
+turn. Without thread pidfds, a live leader sharing that table can supply them
+without installing a descriptor in the application. If native capture is
+unavailable, unfiltered receive without an admitted channel runs in a
+same-process private-table helper. Its socket is captured
 under the destination table turn; the turn ends at clone, before blocking IO.
 Unrelated inherited descriptors are closed before receiving. The helper exports
 the actual socket and received rights through an owned channel and is reaped
@@ -455,7 +459,8 @@ arbitrary message's mount-origin association.
 Application-filtered operations export the captured socket and source rights
 through the existing table-owned channel. Ordinary operations reuse that path
 when their held file-table turn finds an already admitted, unambiguous channel.
-This includes a channel admitted by a filtered CLONE_FILES peer. Ordinary IO
+This includes a channel admitted by a filtered CLONE_FILES peer. An inherited
+host filter alone does not request a channel in the guest. Ordinary IO
 does not create a new infrastructure FD just to select this optimization;
 cold/uncertain tables retain the private-helper path and its capacity semantics.
 Admission uses an exact gettid gate,

@@ -4,6 +4,8 @@
 #include "supervisor_thread.h"
 
 void fd_discard(struct thread *t);
+int fd_copy_ordered(struct thread *,const struct md_fd_order *,int);
+int fd_capture_ordered(struct thread *,const struct md_fd_order *,const int *,unsigned,struct md_received_fds **);
 void fd_return(struct thread *t,struct user_pt_regs *regs,long result);
 void fd_finish(struct thread *t, long result);
 void mount_copy_complete(struct md_mount_copy_request *request, int actor, int error);

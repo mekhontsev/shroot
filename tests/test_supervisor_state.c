@@ -2218,11 +2218,13 @@ static void machine_context_admission(void) {
     launch_kernel_filtered=1;
     launch_original_entry=1;
     assert(effective_filter(&t) && !filter_chain_captured(&t) && !machine_discovery(&t));
+    assert(ipc_guest_requires_channel(&t));
     assert(buffer_result_needs_replay(&t,0) && !buffer_result_needs_replay(&t,1));
     t.execution.request.nr=SYS_getuid;
     assert(!buffer_result_needs_replay(&t,0));
     t.seccomp.guest_filter_count=0;
     assert(effective_filter(&t) && !machine_discovery(&t));
+    assert(!ipc_guest_requires_channel(&t));
     launch_original_entry=0;
     assert(effective_filter(&t) && machine_discovery(&t) && !filter_chain_captured(&t));
     launch_kernel_filtered=0;
@@ -2660,6 +2662,55 @@ static void native_capture_owner(void) {
     assert(!task_wait.cursor);
     puts("PASS descriptor task owner: lazy acquisition, terminal release and clean record reuse");
 }
+static void shared_table_capture(int unavailable) {
+    struct cancellation_candidate c;
+    assert(!pipe2(c.ready,O_CLOEXEC) && !pipe2(c.release,O_CLOEXEC));
+    pthread_t worker;
+    assert(!pthread_create(&worker,NULL,cancellation_thread_candidate,&c));
+    pid_t tid; assert(read(c.ready[0],&tid,sizeof(tid))==sizeof(tid));
+    struct thread *leader=thread(getpid()), *t=thread(tid);
+    t->tgid=leader->pid;
+    leader->resources.files=md_fd_origins_new(); assert(leader->resources.files);
+    t->resources.files=md_fd_origins_fork(leader->resources.files,1);
+    int file=memfd_create("ordered-capture",MFD_CLOEXEC); assert(file>=0);
+    assert(write(file,"ab",2)==2 && !lseek(file,0,SEEK_SET));
+    struct sock_filter code[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_pidfd_open,0,3),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])),
+        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,MD_PIDFD_THREAD,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|(unavailable ? EINVAL : EPERM)),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)
+    };
+    struct sock_fprog policy={sizeof(code)/sizeof(*code),code};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0) && !syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&policy));
+    struct md_received_fds *parcel=NULL;
+    int slots[]={file,file};
+    struct md_fd_order turn={0};
+    assert(md_fd_order_begin(t->resources.files,&turn,NULL)>0);
+    assert(!fd_capture_ordered(t,&turn,slots,2,&parcel) && !parcel);
+    assert(!md_fd_order_start(&turn));
+    assert(fd_capture_ordered(t,&turn,slots,2,&parcel)==unavailable);
+    if (unavailable) {
+        char a,b;
+        assert(parcel && parcel->count==2 && read(parcel->fds[0],&a,1)==1 && a=='a'
+            && read(parcel->fds[1],&b,1)==1 && b=='b' && lseek(file,0,SEEK_CUR)==2);
+        md_received_fds_release(parcel); parcel=NULL;
+        int fd=fd_copy_ordered(t,&turn,file);
+        assert(fd>=0 && lseek(fd,0,SEEK_CUR)==2 && !close(fd));
+    } else assert(!parcel);
+    assert(!md_fd_order_complete(&turn));
+    struct md_fd_origins *private=md_fd_origins_fork(t->resources.files,0); assert(private && private!=leader->resources.files);
+    md_fd_origins_release(t->resources.files); t->resources.files=private;
+    assert(md_fd_order_begin(private,&turn,NULL)>0 && !md_fd_order_start(&turn));
+    assert(!fd_capture_ordered(t,&turn,slots,2,&parcel) && !parcel);
+    assert(fd_copy_ordered(t,&turn,file)==(unavailable ? -ENOTSUP : -EPERM));
+    assert(!md_fd_order_complete(&turn));
+    release_thread(t); release_thread(leader);
+    assert(write(c.release[1],"x",1)==1 && !pthread_join(worker,NULL));
+    close(file);
+    for (unsigned i=0;i<2;++i) { close(c.ready[i]); close(c.release[i]); }
+}
 static void native_capture(void) {
     int process=-1;
     int file=memfd_create("native-capture",MFD_CLOEXEC);
@@ -2702,6 +2753,12 @@ static void native_capture(void) {
     child=fork(); assert(child>=0);
     if (!child) { native_capture_owner(); native_capture_retained(); fflush(stdout); _exit(0); }
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    for (int unavailable=0;unavailable<=1;++unavailable) {
+        child=fork(); assert(child>=0);
+        if (!child) { shared_table_capture(unavailable); _exit(0); }
+        assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    puts("PASS ordered FD capture: shared OFD vector, table split, running turn and native denial");
 }
 int __wrap_md_debugger_active(struct md_debugger *d) {
     (void)d; return accounting_enabled;

@@ -85,6 +85,52 @@ static void pidfd_result(struct thread *t,struct md_pid_identity *identity,pid_t
 static void pidfd_capture_step(struct thread *t,unsigned command,long value);
 static void pidfd_begin(struct thread *t);
 
+static int fd_capture_source(struct thread *t,const struct md_fd_order *turn,struct thread **source) {
+    if (t->pid!=t->tgid && t->descriptor_process<0) {
+        if (!t->thread_pidfd_unavailable) {
+            int fd=md_task_thread_pidfd_open(t->pid);
+            if (fd>=0) t->descriptor_process=fd;
+            else if (fd==-EINVAL) t->thread_pidfd_unavailable=1;
+            else return fd;
+        }
+        if (t->thread_pidfd_unavailable) {
+            /* A process pidfd names the correct slots only while both tasks
+             * own this very table. Its turn excludes exec and table splits. */
+            struct thread *leader=find_thread(t->tgid);
+            if (!leader || leader->tgid!=t->tgid || !turn->table || turn->table!=t->resources.files
+                    || turn->table!=leader->resources.files || md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING)
+                return -ENOTSUP;
+            *source=leader;
+            return 0;
+        }
+    }
+    *source=t;
+    return 0;
+}
+
+static int fd_capture_result(struct thread *t,struct thread *source,int result) {
+    /* Leader exit can discard its files while the caller is live. */
+    return source!=t && (result==-ESRCH || result==-EBADF) ? -ENOTSUP : result;
+}
+
+int fd_copy_ordered(struct thread *t,const struct md_fd_order *turn,int number) {
+    if (number<0) return -EBADF;
+    struct thread *source;
+    int error=fd_capture_source(t,turn,&source);
+    if (error) return error;
+    int fd=md_task_descriptor_copy(source->pid,number,&source->descriptor_process);
+    return fd_capture_result(t,source,fd);
+}
+
+int fd_capture_ordered(struct thread *t,const struct md_fd_order *turn,const int *numbers,
+        unsigned count,struct md_received_fds **out) {
+    struct thread *source;
+    int result=fd_capture_source(t,turn,&source);
+    if (!result) result=fd_capture_result(t,source,
+        md_fd_capture_native(source->pid,&source->descriptor_process,numbers,count,out));
+    return md_task_descriptor_needs_export(result) ? 0 : result;
+}
+
 struct foreign_duplicate {
     struct md_fd_origins *files;
     struct md_fd_order source;
@@ -1092,7 +1138,7 @@ static void control_capture_step(struct thread *t,unsigned command,long value) {
     if (!error && command==MD_BUFFER_CONTROL_CAPTURE) {
         memcpy(&t->control.input_number,(char *)span.data+spec.descriptor,sizeof(int));
         t->control.origin=md_fd_origins_object(t->resources.files,t->control.input_number,NULL);
-        error=md_fd_capture_native(t->pid,&t->descriptor_process,&t->control.input_number,1,&t->control.input);
+        error=fd_capture_ordered(t,&t->fs.descriptor_order,&t->control.input_number,1,&t->control.input);
         if (error>0) error=0;
     }
     if (!error && !t->control.input) {
@@ -1385,7 +1431,7 @@ static void pidfd_begin(struct thread *t) {
     md_fd_object_release(object);
     int number=(int)t->execution.request.args[0];
     struct md_received_fds *captured=NULL;
-    int ready=md_fd_capture_native(t->pid,&t->descriptor_process,&number,1,&captured);
+    int ready=fd_capture_ordered(t,&t->descriptors.order,&number,1,&captured);
     if (ready) {
         pid_t native=0;
         int error=ready<0 ? ready : md_pid_descriptor_read(captured->fds[0],&native);

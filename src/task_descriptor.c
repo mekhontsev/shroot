@@ -8,16 +8,21 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-int md_task_pidfd_open(pid_t actor, int *thread_handle) {
+int md_task_thread_pidfd_open(pid_t actor) {
     if (actor<=0) return -EINVAL;
     int fd=(int)syscall(SYS_pidfd_open,actor,MD_PIDFD_THREAD);
+    return fd<0 ? -errno : fd;
+}
+int md_task_pidfd_open(pid_t actor, int *thread_handle) {
+    if (actor<=0) return -EINVAL;
+    int fd=md_task_thread_pidfd_open(actor);
     int exact=fd>=0;
-    if (fd<0 && errno==EINVAL) {
+    if (fd==-EINVAL) {
         fd=(int)syscall(SYS_pidfd_open,actor,0);
-        if (fd<0 && (errno==EINVAL || errno==ENOENT)) return -ENOTSUP;
+        if (fd<0) return errno==EINVAL || errno==ENOENT ? -ENOTSUP : -errno;
     }
     if (fd>=0 && thread_handle) *thread_handle=exact;
-    return fd<0 ? -errno : fd;
+    return fd;
 }
 int md_task_descriptor_needs_export(int error) {
     return error==-ENOTSUP || error==-ENOSYS || error==-EPERM || error==-EACCES;

@@ -463,6 +463,12 @@ static int reusable_io_channel(struct thread *t) {
     return !error && number>=0;
 }
 
+static int ipc_guest_requires_channel(const struct thread *t) {
+    /* Mandatory channel custody follows guest policy. The host still checks
+     * every native call; its filter alone must not reserve a guest FD. */
+    return t->seccomp.guest_filter_count!=0;
+}
+
 static void outgoing_capture_task(struct thread *t) {
     struct outgoing_owner *owner=t->io.outgoing;
     if (entry_require_stop(t,MD_CONTEXT_DESCRIPTOR,0,outgoing_capture_task)) return;
@@ -501,7 +507,7 @@ void outgoing_start(struct thread *t) {
         error=md_fd_message_capture(t->resources.files,owner->input.keep+1,owner->input.count-1,&owner->message);
     if (!error) {
         struct md_received_fds *received=NULL;
-        error=md_fd_capture_native(t->pid,&t->descriptor_process,owner->input.keep,owner->input.count,&received);
+        error=fd_capture_ordered(t,&owner->files,owner->input.keep,owner->input.count,&received);
         if (error>0) {
             CHECK(!md_fd_order_complete(&owner->files));
             owner->stage=OUTGOING_CAPTURE;
@@ -530,7 +536,7 @@ static void outgoing_begin(struct thread *t, const struct user_pt_regs *regs) {
     if (!error) { owner=calloc(1,sizeof(*owner)); if (!owner) error=-ENOMEM; }
     if (!error) {
         *owner=(struct outgoing_owner){.caller=t->pid,.input=input,
-            .brokered=effective_filter(t),
+            .brokered=ipc_guest_requires_channel(t),
             .options=((struct md_task_outgoing_frame *)span.data)->options,.destination={.anchor=-1}};
         if (regs) owner->continuation=*regs;
         owner->options.brokered=owner->brokered || t->entry.execution!=NULL;
@@ -810,7 +816,7 @@ void receive_start(struct thread *t) {
         }
     }
     if (!error) {
-        error=md_fd_capture_native(t->pid,&t->descriptor_process,&owner->request.socket,1,&owner->received);
+        error=fd_capture_ordered(t,&owner->files,&owner->request.socket,1,&owner->received);
         if (error>0) {
             owner->started=owner->brokered=1;
             CHECK(!md_fd_order_complete(&owner->files));
@@ -834,7 +840,7 @@ static void receive_begin(struct thread *t, const struct user_pt_regs *regs,unsi
     if (!error) { owner=calloc(1,sizeof(*owner)); if (!owner) error=-ENOMEM; }
     if (!error) {
         *owner=(struct receive_owner){.caller=t->pid,
-            .brokered=effective_filter(t),
+            .brokered=ipc_guest_requires_channel(t),
             .request=((struct md_task_receive_frame *)span.data)->input};
         if (regs) owner->continuation=*regs;
         if (command==MD_BUFFER_NETWORK_DATA) {
@@ -1107,7 +1113,7 @@ static struct receive_owner *receive_prepare(struct thread *t,unsigned policy) {
     int ready=md_fd_order_begin(t->resources.files,&owner->files,fd_wakeup);
     if (ready>0) {
         CHECK(!md_fd_order_start(&owner->files));
-        ready=md_fd_capture_native(t->pid,&t->descriptor_process,&owner->request.socket,1,&owner->received);
+        ready=fd_capture_ordered(t,&owner->files,&owner->request.socket,1,&owner->received);
     }
     if (ready>0) ready=!md_ipc_io_prepare(&owner->io,&frame->io,owner->received->fds[0],owner->request.flags,0)
         && owner->io.nonblocking;

@@ -1058,7 +1058,7 @@ void memory_start(struct thread *t) {
                     md_fs_anchor_fd(native.origin),call->args[5]);
             }
             if (captured<=0) {
-                int fd=duplicate_fd(t->pid,number);
+                int fd=fd_copy_ordered(t,&t->memory_op.files,number);
                 t->memory_op.backing_pending=fd<0;
                 captured=fd<0 ? fd : md_memory_mapping_backing(t->memory,&t->memory_op.change,fd,call->args[5]);
                 if (fd>=0) close(fd);
