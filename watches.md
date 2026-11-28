@@ -95,9 +95,11 @@ also checks actual kernel-assigned numbers before copying them out. An error
 after kernel installation never closes an already installed prefix.
 `fd_selector.c` tracks installed filters
 by thread group: pthreads share that metadata, fork copies it and exec retains it.
-Selectors use the low nine descriptor bits, bounding activation to 512 filters
-per retained chain even across arbitrary descriptor-number churn. Reusing a
-class installs no filter. A selector
+Selectors use the low nine descriptor bits. Sparse allocations stay exact.
+Three distinct slots of the same kind in an aligned group of eight indicate
+a dense allocation, or two when an adjacent group is already full. One filter
+then covers the group; subsequent slots in it need no installation. Coverage is published only
+after the kernel confirms installation. A selector
 only requests interception; retained kernel device/inode identity decides whether
 the descriptor still belongs to a watch. Unselected classes keep native reads.
 The owner counts confirmed installations against a converted-BPF instruction

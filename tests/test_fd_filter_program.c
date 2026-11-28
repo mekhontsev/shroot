@@ -299,6 +299,26 @@ void test_fd_filter_program(void) {
     const unsigned commands[]={0,F_GETFL,F_SETFL,F_GETFD,F_GET_SEALS,F_ADD_SEALS,F_DUPFD,F_DUPFD_CLOEXEC,
         FIONREAD,FIONBIO,FIOCLEX,FIONCLEX,_IOR('z',19,unsigned),_IOW('z',19,unsigned)};
     struct md_fd_filter_program built;
+    const unsigned widths[]={MD_FD_SELECTOR_WINDOW,MD_FD_SELECTOR_RUN,MD_FD_SELECTOR_WORD};
+    for (unsigned w=0;w<sizeof(widths)/sizeof(*widths);++w)
+    for (unsigned kind=0;kind<MD_FD_SELECTOR_KINDS;++kind) {
+        if (kind==MD_FD_SELECTOR_POLL) continue;
+        unsigned begin=64,end=begin+widths[w];
+        assert(!md_fd_filter_build_window(kind,(int)begin+3,widths[w],&gates,&built));
+        for (unsigned nr=0;nr<512;++nr) for (unsigned arg=0;arg<6;++arg)
+            for (unsigned fd=begin-1;fd<=end;++fd) {
+                if (w && fd>begin+3 && fd<end-2) continue;
+                struct seccomp_data d={.nr=(int)nr,.instruction_pointer=0x4412345678,
+                    .args={191,F_GETFL,191,PROT_WRITE,191,191}};
+                d.args[arg]=fd+MD_FD_SELECTOR_MASK+1u;
+                unsigned want=SECCOMP_RET_ALLOW;
+                for (int slot=(int)begin;slot<(int)end;++slot) {
+                    unsigned result=expected(kind,slot,&d);
+                    if (result!=SECCOMP_RET_ALLOW) want=result;
+                }
+                assert(evaluate(&built,&d)==want);
+            }
+    }
     assert(md_fd_filter_build(MD_FD_SELECTOR_PROC,0,&gates,NULL)==-EINVAL);
     assert(md_fd_filter_build(MD_FD_SELECTOR_PROC,0,NULL,&built)==-EINVAL && !built.count);
     assert(md_fd_filter_build(MD_FD_SELECTOR_PROC,-2,&gates,&built)==-EINVAL && !built.count);

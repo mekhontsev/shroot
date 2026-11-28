@@ -39,7 +39,7 @@
 } } while (0)
 static char root[PATH_MAX];
 static unsigned serial;
-enum fault { NORMAL, SIGNAL, HOLD_AFTER, COUNT_CLOSE, HOLD_DIRECTORY, COUNT_REPLY, REPLACE_TASK, VALUE_METADATA, PEER_METADATA };
+enum fault { NORMAL, SIGNAL, HOLD_AFTER, COUNT_CLOSE, HOLD_DIRECTORY, COUNT_REPLY, REPLACE_TASK, VALUE_METADATA, PEER_METADATA, SLOW_CURSOR_CONFIRMATION, SLOW_RESPONSE, ACCEPT_BACKLOG };
 struct service { pid_t pid; int stop, events, control; char endpoint[96], directory[PATH_MAX]; };
 struct replacement {
     struct md_filesystem *filesystem;
@@ -47,7 +47,7 @@ struct replacement {
     struct md_identity identities[2];
     int swapped;
 };
-struct hooks { enum fault fault; int notify, control; pid_t client; struct replacement *replacement; };
+struct hooks { enum fault fault; int notify, control, timed_directory; pid_t client; struct replacement *replacement; };
 static void byte(int fd) { CHECK(write(fd, "x", 1) == 1); }
 static void event(int fd) {
     char value;
@@ -61,8 +61,39 @@ static void joined(pid_t pid, int expected_signal) {
     CHECK(expected_signal ? WIFSIGNALED(status) && WTERMSIG(status) == expected_signal
         : WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
+static void hold_phase(unsigned ms) {
+    int timer=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC); CHECK(timer>=0);
+    struct itimerspec at={.it_value={ms/1000,(long)(ms%1000)*1000000}};
+    CHECK(!timerfd_settime(timer,0,&at,NULL));
+    uint64_t ticks;
+    /* EVENT_WAIT: controlled delay inside one protocol phase, not startup. */
+    CHECK(read(timer,&ticks,sizeof(ticks))==sizeof(ticks)); close(timer);
+}
+static _Thread_local unsigned authentication_delay;
+static struct { int notify,control; unsigned countdown; } admission_gate;
+long __real_md_fs_peer(int,pid_t *);
+long __wrap_md_fs_peer(int fd,pid_t *peer) {
+    long result=__real_md_fs_peer(fd,peer);
+    if (!result && !peer && authentication_delay) hold_phase(authentication_delay);
+    if (!result && peer && admission_gate.countdown && !--admission_gate.countdown) {
+        byte(admission_gate.notify); event(admission_gate.control);
+    }
+    return result;
+}
 static void observe(enum md_fs_checkpoint point, const struct md_fs_packet *packet, void *context) {
     struct hooks *h = context;
+    if (h->fault==SLOW_RESPONSE && point==MD_FS_BEFORE_DISPATCH) hold_phase(3000);
+    if (h->fault==PEER_METADATA && point==MD_FS_BEFORE_DISPATCH && packet->operation==MD_FS_IPC)
+        byte(h->notify);
+    if (h->fault==SLOW_CURSOR_CONFIRMATION) {
+        if (point==MD_FS_BEFORE_DISPATCH) h->timed_directory=packet->operation==MD_FS_GETDENTS;
+        if (h->timed_directory && (point==MD_FS_BEFORE_DISPATCH || point==MD_FS_REPLY_SENT)) {
+            /* Two responsive legs, each below the 5 s protocol bound. Their
+             * total exceeds it so a confirmation using the request deadline fails. */
+            hold_phase(3000);
+            if (point==MD_FS_REPLY_SENT) h->timed_directory=0;
+        }
+    }
     if (point==MD_FS_BEFORE_DISPATCH && h->replacement && !h->replacement->swapped
             && packet->operation==MD_FS_CREATE) {
         struct replacement *r=h->replacement;
@@ -128,6 +159,10 @@ static void start(struct service *s, enum fault fault, const char *existing, uns
         md_fs_observe(observe, &hooks);
         CHECK(!md_fs_service_open(&fs,listener,stop[0],timeout,NULL,NULL,&service));
         byte(ready[1]); close(ready[1]);
+        if (fault==ACCEPT_BACKLOG) {
+            admission_gate.notify=notice[1]; admission_gate.control=control[0]; admission_gate.countdown=2;
+            event(control[0]);
+        }
         CHECK(!md_fs_service_run(service));
         md_fs_service_close(service);
         if (fault==REPLACE_TASK || fault==PEER_METADATA) {
@@ -185,6 +220,15 @@ static void captured_authentication(void) {
     call(s.endpoint,MD_FS_STAT,-1,"/unauthenticated",-1,NULL,0,0,-ENOENT);
     stop(&s,0);
     puts("PASS RPC uses captured credentials through task replacement; rejected actors cannot mutate the store");
+}
+static void submitted_request(void) {
+    struct service s; start(&s,SLOW_RESPONSE,NULL,5000);
+    authentication_delay=3000;
+    struct md_fs_response r=call(s.endpoint,MD_FS_STAT,-1,"/",-1,NULL,0,0,0);
+    authentication_delay=0;
+    CHECK(S_ISDIR(r.result.info.mode));
+    stop(&s,0);
+    puts("PASS submitted RPC retains its reply budget after a slow authenticated connection");
 }
 static void semantics(const char *exe) {
     struct service s; start(&s, NORMAL, NULL, 5000);
@@ -629,6 +673,25 @@ static void idle(void) {
     stop(&s, 0);
     puts("PASS idle peer does not block other requests and is closed at its failure deadline");
 }
+static void pending_connection(void) {
+    struct service s; start(&s,ACCEPT_BACKLOG,NULL,5000);
+    int first=connect_peer(s.endpoint),second=connect_peer(s.endpoint);
+    struct md_fs_packet p={.magic=MD_FS_MAGIC,.version=MD_FS_VERSION,.actor=getpid(),
+        .operation=MD_FS_STAT,.length={2,1},.data="/"};
+    const struct md_fs_rights none={0};
+    CHECK(md_fs_send(first,&p,offsetof(struct md_fs_packet,data)+3,&none)>0);
+    byte(s.control); event(s.events);
+    /* The next peer's admission is held until the first client can collect
+     * its reply. A listener that drains its backlog first creates a cycle. */
+    struct md_fs_request q={.operation=MD_FS_STAT,.directory={-1,-1},.path={"/",NULL}};
+    struct md_fs_response out={.delivery=MD_FS_UNCONFIRMED,.result.fd=-1};
+    union { struct md_fs_reply_view view; char bytes[sizeof(struct md_fs_reply)]; } reply;
+    long result=md_fs_receive_reply(first,5000,&q,&out,&reply.view,0,NULL,NULL);
+    byte(s.control); close(second); close(first); stop(&s,0);
+    if (result) fprintf(stderr,"queued request waited for unrelated connection admission: %ld\n",result);
+    CHECK(!result && out.delivery==MD_FS_REPLIED && !out.result.error && S_ISDIR(out.result.info.mode));
+    puts("PASS ready RPC completes before the next pending connection can hold the listener");
+}
 static void reply_lifetime(void) {
     struct service s; start(&s, COUNT_REPLY, NULL, 5000);
     int socket = connect_peer(s.endpoint);
@@ -752,15 +815,13 @@ static void reply_framing(void) {
     struct md_fs_response out={.delivery=MD_FS_UNCONFIRMED,.result.fd=-1};
     /* Only the continuation is missing: no fork, connect or descriptor
      * admission can spend this 100 ms before the first packet is readable. */
-    int64_t deadline=md_event_now()+100000000LL;
     union { struct md_fs_reply_view view; char bytes[sizeof(struct md_fs_reply)]; } received;
-    CHECK(md_fs_receive_reply(pair[0],&deadline,100,&q,&out,&received.view,0,NULL,NULL)==-ETIMEDOUT);
+    CHECK(md_fs_receive_reply(pair[0],100,&q,&out,&received.view,0,NULL,NULL)==-ETIMEDOUT);
     CHECK(out.delivery==MD_FS_UNCONFIRMED && out.result.fd==-1);
     CHECK(md_fs_receive(pair[0],&reply,sizeof(reply),&none)==-EAGAIN);
     q.operation=MD_FS_STAT;
     CHECK(md_fs_send(pair[1],&reply,first,&none)==(long)first);
-    deadline=md_event_now()+100000000LL;
-    CHECK(md_fs_receive_reply(pair[0],&deadline,100,&q,&out,&received.view,0,NULL,NULL)==-EPROTO);
+    CHECK(md_fs_receive_reply(pair[0],100,&q,&out,&received.view,0,NULL,NULL)==-EPROTO);
     CHECK(out.delivery==MD_FS_UNCONFIRMED && out.result.fd==-1);
     CHECK(!close(pair[0]) && !close(pair[1]) && fd_count(getpid())==before);
     puts("PASS RPC framing: a missing continuation times out; an oversized metadata frame is rejected immediately");
@@ -881,10 +942,12 @@ static void directories(const char *exe) {
     call(s.endpoint,MD_FS_UNLINK,fd,"sym",-1,NULL,0,0,0);
     r=directory_call(s.endpoint,fd,MD_FS_GETDENTS,24,0,0,0); entry(&r,"sub",DT_DIR);
     close(duplicate); close(fd); stop(&s,0);
+}
 
-    start(&s,NORMAL,NULL,5000);
+static void shared_directory_readers(void) {
+    struct service s; start(&s,NORMAL,NULL,5000);
     call(s.endpoint,MD_FS_MKDIR,-1,"d",-1,NULL,0,0700,0);
-    fd=call(s.endpoint,MD_FS_OPEN,-1,"d",-1,NULL,O_RDONLY|O_DIRECTORY,0,0).result.fd;
+    int fd=call(s.endpoint,MD_FS_OPEN,-1,"d",-1,NULL,O_RDONLY|O_DIRECTORY,0,0).result.fd;
     for(unsigned i=0;i<48;++i) {
         char name[16]; snprintf(name,sizeof(name),"n%02u",i);
         close(call(s.endpoint,MD_FS_CREATE,fd,name,-1,NULL,0,0600,0).result.fd);
@@ -895,22 +958,32 @@ static void directories(const char *exe) {
         readers[i]=(struct reader){.endpoint=s.endpoint,.fd=fd};
         CHECK(pthread_create(&threads[i],NULL,directory_reader,&readers[i])==0);
     }
+    puts("All eight RPC readers created; waiting for EOF on the shared cursor");
     /* EVENT_WAIT: concurrent readers finish at EOF; fixture deadline detects a stuck service. */
     for(unsigned i=0;i<8;++i) {
         CHECK(pthread_join(threads[i],NULL)==0 && !(mask&readers[i].mask)); mask|=readers[i].mask;
     }
     CHECK(mask==(1ULL<<50)-1);
-    cookie=directory_call(s.endpoint,fd,MD_FS_SEEKDIR,0,0,SEEK_CUR,0).result.position;
+    int64_t cookie=directory_call(s.endpoint,fd,MD_FS_SEEKDIR,0,0,SEEK_CUR,0).result.position;
     for(unsigned i=0;i<48;++i) {
         char name[16]; snprintf(name,sizeof(name),"n%02u",i);
         call(s.endpoint,MD_FS_UNLINK,fd,name,-1,NULL,0,0,0);
     }
     close(call(s.endpoint,MD_FS_CREATE,fd,"new",-1,NULL,0,0600,0).result.fd);
-    r=directory_call(s.endpoint,fd,MD_FS_GETDENTS,24,0,0,0); CHECK(entry(&r,"new",DT_REG).next>cookie);
+    struct md_fs_response r=directory_call(s.endpoint,fd,MD_FS_GETDENTS,24,0,0,0);
+    CHECK(entry(&r,"new",DT_REG).next>cookie);
     call(s.endpoint,MD_FS_UNLINK,fd,"new",-1,NULL,0,0,0);
     call(s.endpoint,MD_FS_UNLINK,-1,"d",-1,NULL,AT_REMOVEDIR,0,0);
     directory_call(s.endpoint,fd,MD_FS_GETDENTS,24,0,0,-ENOENT); close(fd); stop(&s,0);
-    puts("PASS directory RPC: paging, shared dup/fork/exec cursor, service restart, cookies and concurrent readers");
+    puts("PASS eight RPC readers: one shared cursor, all entries delivered exactly once");
+}
+static void cursor_confirmation(void) {
+    struct service s; start(&s,SLOW_CURSOR_CONFIRMATION,NULL,5000);
+    int fd=call(s.endpoint,MD_FS_OPEN,-1,"/",-1,NULL,O_RDONLY|O_DIRECTORY,0,0).result.fd;
+    struct md_fs_response r=directory_call(s.endpoint,fd,MD_FS_GETDENTS,24,0,0,0);
+    CHECK(entry(&r,".",DT_DIR).next==1 && lseek(fd,0,SEEK_CUR)==1);
+    close(fd); stop(&s,0);
+    puts("PASS confirmed directory delivery: both legs bounded and cursor advances once");
 }
 static void lost_directory_reply(void) {
     struct service s; start(&s,NORMAL,NULL,5000);
@@ -1071,16 +1144,39 @@ static int value_copy(void *context, const void *data, size_t size) {
     CHECK(size==out->size && !memcmp(data,out->expected,size));
     ++out->calls; return out->error;
 }
-static void peer_transport(void) {
+struct held_ipc_gate { int gate, dispatched; };
+static void *release_ipc_gate(void *arg) {
+    struct held_ipc_gate *held=arg;
+    event(held->dispatched);
+    /* Keep an admitted first use blocked past the client's 5 s handshake.
+     * Only this owner controls the lock; the operation itself must not be replayed. */
+    hold_phase(5200);
+    CHECK(!flock(held->gate,LOCK_UN)); return NULL;
+}
+static void peer_transport(int hold_cold_gate) {
     struct service s; start(&s,PEER_METADATA,NULL,5000);
     int pair[2]; CHECK(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
-    call(s.endpoint,MD_FS_IPC,pair[0],NULL,pair[1],NULL,MD_IPC_PAIR,0,0);
+    struct held_ipc_gate held={.gate=-1,.dispatched=s.events}; pthread_t holder;
+    if (hold_cold_gate) {
+        int rootfd=open(s.directory,O_DIRECTORY|O_CLOEXEC); CHECK(rootfd>=0);
+        CHECK(!mkdirat(rootfd,"ipc",0700) || errno==EEXIST);
+        held.gate=openat(rootfd,"ipc/gate",O_CREAT|O_RDWR|O_CLOEXEC,0600); close(rootfd);
+        CHECK(held.gate>=0 && !flock(held.gate,LOCK_EX));
+        CHECK(!pthread_create(&holder,NULL,release_ipc_gate,&held));
+    }
+    struct md_fs_request registration={.operation=MD_FS_IPC,.flags=MD_IPC_PAIR,.directory={pair[0],pair[1]}};
+    struct md_fs_response registered;
+    long status=md_fs_call(s.endpoint,5000,&registration,&registered);
+    if (hold_cold_gate) { CHECK(!pthread_join(holder,NULL)); close(held.gate); }
     struct md_fs_request q={.operation=MD_FS_IPC_PEER,.directory={pair[0],-1}};
     struct md_fs_response out;
     CHECK(!md_fs_call(s.endpoint,5000,&q,&out) && !out.result.error && out.result.fd==-1);
     struct md_ipc_identity *expected=malloc(MD_IPC_IDENTITY_MAX); CHECK(expected);
     *expected=(struct md_ipc_identity){.pid=getpid(),.uid=111,.gid=111,.group_count=MD_IDENTITY_GROUPS_MAX};
     CHECK(out.result.size==sizeof(*expected) && !memcmp(out.data,expected,sizeof(*expected)));
+    if (status) fprintf(stderr,"registered pair is visible, but registration returned %ld (delivery=%d)\n",
+        status,registered.delivery);
+    CHECK(!status && registered.delivery==MD_FS_REPLIED && !registered.result.error);
     uint32_t *groups=(void *)(expected+1);
     for (unsigned i=0;i<MD_IDENTITY_GROUPS_MAX;++i) groups[i]=2*i+1;
     struct value_output result={.expected=expected,.size=MD_IPC_IDENTITY_MAX};
@@ -1341,6 +1437,29 @@ static void peer_deadline(struct md_filesystem *fs,int listener,const char *endp
     close(peer);
     CHECK(md_event_poll(wait.fds,wait.count)>0 && !md_fs_service_dispatch(service));
     CHECK(!md_fs_service_prepare(service,&wait) && wait.deadline==INT64_MAX);
+    int held[32];
+    for (unsigned i=0;i<sizeof(held)/sizeof(*held);++i) {
+        held[i]=connect_peer(endpoint);
+        CHECK(md_event_poll(wait.fds,wait.count)>0 && !md_fs_service_dispatch(service));
+        CHECK(!md_fs_service_prepare(service,&wait));
+    }
+    peer=connect_peer(endpoint);
+    struct md_fs_packet p={.magic=MD_FS_MAGIC,.version=MD_FS_VERSION,.actor=getpid(),
+        .operation=MD_FS_STAT,.length={2,1},.data="/"};
+    struct md_fs_rights rights={0};
+    CHECK(md_fs_send(peer,&p,offsetof(struct md_fs_packet,data)+3,&rights)>0);
+    CHECK(md_event_poll(wait.fds,wait.count)==0); /* Full slots leave the listener queued. */
+    close(held[0]);
+    for (unsigned turn=0;turn<3;++turn) {
+        /* Slot release, backlog admission and the already submitted request. */
+        CHECK(!md_fs_service_prepare(service,&wait));
+        CHECK(md_event_poll(wait.fds,wait.count)>0 && !md_fs_service_dispatch(service));
+    }
+    struct md_fs_reply reply;
+    CHECK(md_fs_receive(peer,&reply,sizeof(reply),&rights)==(long)offsetof(struct md_fs_reply,data));
+    CHECK(!reply.error && !rights.count && S_ISDIR(reply.info.mode));
+    for (unsigned i=1;i<sizeof(held)/sizeof(*held);++i) close(held[i]);
+    close(peer);
     md_fs_service_close(service); close(stop);
 }
 static void service_lifecycle(void) {
@@ -1435,6 +1554,20 @@ int main(int argc, char **argv) {
     if (argc==2 && !strcmp(argv[1],"--directory-cursor")) {
         provider_directory_cursor(); return 0;
     }
+    if (argc==3 && (!strcmp(argv[1],"--shared-readers") || !strcmp(argv[1],"--cursor-confirmation")
+            || !strcmp(argv[1],"--peer-metadata") || !strcmp(argv[1],"--cold-peer")
+            || !strcmp(argv[1],"--submission") || !strcmp(argv[1],"--accept-backlog") || !strcmp(argv[1],"--listener"))) {
+        CHECK(argv[2][0]=='/' && strlen(argv[2])<sizeof(root)); strcpy(root,argv[2]);
+        CHECK(!mkdir(root,0700)); md_test_prepare_fd_transfer();
+        if (!strcmp(argv[1],"--shared-readers")) shared_directory_readers();
+        else if (!strcmp(argv[1],"--submission")) submitted_request();
+        else if (!strcmp(argv[1],"--accept-backlog")) pending_connection();
+        else if (!strcmp(argv[1],"--listener")) service_lifecycle();
+        else if (!strcmp(argv[1],"--peer-metadata") || !strcmp(argv[1],"--cold-peer"))
+            peer_transport(!strcmp(argv[1],"--cold-peer"));
+        else cursor_confirmation();
+        return 0;
+    }
     if (argc==2 && !strcmp(argv[1],"--reply-framing")) {
         reply_framing(); return 0;
     }
@@ -1460,9 +1593,9 @@ int main(int argc, char **argv) {
     CHECK(mkdir(root, 0700) == 0);
     md_test_prepare_fd_transfer();
     service_lifecycle();
-    request_contract(); result_contract(); engine_buffers(); value_transport(); peer_transport();
-    captured_authentication(); exchange_retirement(); transport_contract();
-    semantics(argv[0]); directories(argv[0]); lost_directory_reply(); concurrent(); contention(); reentrant(); malformed(); idle(); lost_reply();
+    request_contract(); result_contract(); engine_buffers(); value_transport(); peer_transport(1); submitted_request();
+    captured_authentication(); exchange_retirement(); transport_contract(); pending_connection();
+    semantics(argv[0]); directories(argv[0]); shared_directory_readers(); lost_directory_reply(); concurrent(); contention(); reentrant(); malformed(); idle(); lost_reply();
     reply_lifetime(); watch_delivery(); descriptor_stress(1000);
     puts("PASS filesystem service fixture (explicit RPC, not guest syscall integration)");
     return 0;

@@ -133,6 +133,8 @@ The private VFS opens, checks and removes database and sidecar files relative
 to that directory, including journal cleanup and directory sync. The Unix VFS
 still decides when to sync, lock or reuse a descriptor. Ordinary SQLite
 connections and data reads/writes keep their original methods.
+If creation exhausts file descriptors and the read-only retry finds no file,
+the caller receives the original `EMFILE` or `ENFILE`, not `ENOENT`.
 
 Append metadata-only SQL steps to `mdi_schema_current` when the schema evolves;
 each step and its next revision commit together with full synchronization. Update

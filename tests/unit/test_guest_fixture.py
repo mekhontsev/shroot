@@ -1,4 +1,5 @@
 """Shared command transport preserves executor selection and test evidence."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shlex
 import sys
@@ -20,6 +21,9 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
     from list_unittests import cases as unittest_cases
     import test_nested_runtime
     import test_bundle
+    import test_client_runtime
+    import test_library
+    import test_oci
 
 
 class GuestFixtureTest(unittest.TestCase):
@@ -71,21 +75,25 @@ class GuestFixtureTest(unittest.TestCase):
             (source / 'payload').write_text('unchanged')
             (source / 'alias').symlink_to('payload')
 
-            def audit(prefix, readelf):
+            def audit(prefix, readelf, *, timeout):
+                self.assertEqual(timeout, None if external else 30)
                 self.assertNotEqual(prefix, source)
                 self.assertEqual('relocated bundle', prefix.name)
                 self.assertEqual('unchanged', (prefix / 'payload').read_text())
                 self.assertEqual(Path('payload'), (prefix / 'alias').readlink())
                 return dict(version='test', helpers={})
 
-            with patch.object(sys, 'argv', ['bundle', '/read-only-build', '--prefix', str(source), '--case', 'cli']), \
-                    patch('test_bundle.audit_bundle', side_effect=audit), \
-                    patch('test_bundle.subprocess.check_output', return_value='test\n'), \
-                    patch('test_bundle.subprocess.run') as run, patch('builtins.print'):
-                test_bundle.main()
-            run.assert_called_once()
-            self.assertTrue(run.call_args.args[0][1].endswith('test_client_runtime.py'))
-            self.assertEqual(['--case', 'cli'], run.call_args.args[0][-2:])
+            for external in (False, True):
+                options = ['--case', 'cli'] + (['--external-watchdog'] if external else [])
+                with patch.object(sys, 'argv', ['bundle', '/read-only-build', '--prefix', str(source), *options]), \
+                        patch('test_bundle.audit_bundle', side_effect=audit), \
+                        patch('test_bundle.subprocess.check_output', return_value='test\n'), \
+                        patch('test_bundle.subprocess.run') as run, patch('builtins.print'):
+                    test_bundle.main()
+                run.assert_called_once()
+                self.assertTrue(run.call_args.args[0][1].endswith('test_client_runtime.py'))
+                self.assertEqual(options, run.call_args.args[0][-len(options):])
+                self.assertEqual(run.call_args.kwargs, dict(check=True, timeout=None if external else 180))
             self.assertEqual('unchanged', (source / 'payload').read_text())
             self.assertEqual(Path('payload'), (source / 'alias').readlink())
 
@@ -147,26 +155,49 @@ class GuestFixtureTest(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 self.suite(mode).command(['/fixture/test'], timeout=None)
 
+    def test_management_watchdog_preserves_command_and_checks_exit(self):
+        library = test_library.LibraryTest()
+        library.cli = ['/fixture/shroot']
+        with patch.object(test_oci, 'BINARY', '/fixture/shroot', create=True):
+            for suite, limit in ((library, 30), (test_oci.Images(), 60)):
+                for external in (False, True):
+                    suite.external_watchdog = external
+                    with self.subTest(suite=type(suite).__name__, external=external), \
+                            patch('subprocess.run') as run:
+                        run.return_value = Mock(returncode=0, stdout='', stderr='')
+                        suite.command('list')
+                        self.assertEqual(run.call_args.args[0], ['/fixture/shroot', 'list'])
+                        self.assertEqual(run.call_args.kwargs['timeout'], None if external else limit)
+                        run.return_value.returncode = 23
+                        with self.assertRaises(AssertionError):
+                            suite.command('list')
+
+    def test_client_api_command_keeps_exit_checks_with_external_watchdog(self):
+        for options, timeout in (([], 180), (['--external-watchdog'], None)):
+            with patch.object(sys, 'argv', ['client', '/fixture', '--case', 'api', *options]), \
+                    patch.object(test_client_runtime, 'archive_fixture'), patch('subprocess.run') as run:
+                test_client_runtime.main()
+                self.assertEqual(run.call_args.kwargs, dict(check=True, timeout=timeout))
+                self.assertEqual(run.call_args.args[0][:2], ['/fixture/test_client_integration', '/fixture'])
+
     def test_external_watchdog_can_cancel_silent_local_fixture(self):
         with tempfile.TemporaryDirectory() as directory:
             executor = LocalExecutor(directory)
             try:
                 ready = threading.Event()
-                outcome = []
                 command = [sys.executable, '-c', "import signal; print('ready', flush=True); signal.pause()"]
-                def run():
-                    outcome.append(executor.run(command, None, on_line=lambda line: ready.set()))
-                worker = threading.Thread(target=run)
-                worker.start()
-                try:
-                    self.assertTrue(ready.wait(5))
-                    executor.cancel()
-                    worker.join(5)
-                    self.assertFalse(worker.is_alive())
-                    self.assertEqual(137, outcome[0]['exitCode'])
-                finally:
-                    executor.cancel()
-                    worker.join(5)
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    job = worker.submit(executor.run, command, None,
+                                        on_line=lambda line: ready.set() if line == 'ready\n' else None)
+                    job.add_done_callback(lambda _: ready.set())
+                    try:
+                        # EVENT_WAIT: child readiness or early exit; the runner bounds a stuck fixture.
+                        ready.wait()
+                    finally:
+                        executor.cancel()
+                    outcome = job.result()
+                    self.assertIn('ready', outcome['output'].splitlines())
+                    self.assertEqual(137, outcome['exitCode'])
                 with self.assertRaises(TimeoutError):
                     executor.run(command, 1)
             finally:

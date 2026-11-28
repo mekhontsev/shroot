@@ -92,6 +92,10 @@ unsupported operations to make a test pass. Record runtime identity, host kernel
 page size and capabilities. Test in disposable stores and clean their owned
 processes and files. Never reboot a device without immediate user confirmation.
 
+Write Shroot unit tests and their behavioral assertions in C. Use Python to
+prepare fixtures, launch them and collect results, not to implement a substitute
+guest workload. Tests of the Python harness itself are transport checks.
+
 Nesting depth belongs to the test runner. Do not pass it to a fixture to
 select code paths, expected results, iteration counts or protocol timeouts.
 Distinguish a timeout being tested from the watchdog observing the test.

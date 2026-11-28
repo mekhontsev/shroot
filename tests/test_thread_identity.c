@@ -315,6 +315,51 @@ static void *robust_worker(void *lock) {
     assert(!pthread_mutex_lock(lock));
     return NULL;
 }
+enum recovery_end { OWNER_EXITS, OWNER_UNLOCKS };
+struct recovery_step {
+    pthread_mutex_t *lock;
+    int expected, confirm;
+    enum recovery_end end;
+};
+static void *robust_contender(void *lock) {
+    assert(pthread_mutex_trylock(lock)==EBUSY);
+    return NULL;
+}
+static void *run_recovery_step(void *arg) {
+    struct recovery_step *s=arg;
+    int result=pthread_mutex_lock(s->lock);
+    if (result!=s->expected)
+        fprintf(stderr,"robust acquire: expected %d, got %d\n",s->expected,result);
+    assert(result==s->expected);
+    if (result==ENOTRECOVERABLE) return NULL; /* No ownership to release. */
+    if (result==EOWNERDEAD) {
+        pthread_t contender;
+        assert(!pthread_create(&contender,NULL,robust_contender,s->lock));
+        assert(!pthread_join(contender,NULL));
+    }
+    if (s->confirm) assert(!pthread_mutex_consistent(s->lock));
+    if (s->end==OWNER_UNLOCKS) assert(!pthread_mutex_unlock(s->lock));
+    return NULL;
+}
+static void robust_recovery_cycle(pthread_mutex_t *lock) {
+    struct recovery_step steps[]={
+        {lock,0,0,OWNER_UNLOCKS},          /* Exit after unlock is not abandonment. */
+        {lock,0,0,OWNER_EXITS},
+        {lock,EOWNERDEAD,0,OWNER_EXITS},
+        {lock,EOWNERDEAD,1,OWNER_EXITS},   /* Confirmation is not an unlock. */
+        {lock,EOWNERDEAD,1,OWNER_UNLOCKS},
+        {lock,0,0,OWNER_EXITS},
+        {lock,EOWNERDEAD,0,OWNER_UNLOCKS},
+        {lock,ENOTRECOVERABLE,0,OWNER_EXITS},
+        {lock,ENOTRECOVERABLE,0,OWNER_EXITS}
+    };
+    for (size_t i=0;i<sizeof(steps)/sizeof(steps[0]);++i) {
+        pthread_t owner;
+        assert(!pthread_create(&owner,NULL,run_recovery_step,&steps[i]));
+        assert(!pthread_join(owner,NULL));
+    }
+    puts("PASS robust recovery: grant with repair due, repeated owner death, confirmed release and persistent rejection");
+}
 static void robust_thread(void) {
     pthread_mutex_t lock;
     robust_mutex_init(&lock,0);
@@ -324,6 +369,7 @@ static void robust_thread(void) {
         assert(!pthread_join(thread,NULL));
         robust_recover(&lock);
     }
+    robust_recovery_cycle(&lock);
     assert(!pthread_mutex_destroy(&lock));
     puts("PASS robust mutex thread owner death");
 }

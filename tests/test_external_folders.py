@@ -9,6 +9,7 @@ import tempfile
 import threading
 
 from client_fixture import archive_fixture
+from fixture_executor import FixtureWatchdog
 
 
 class Peer(socketserver.StreamRequestHandler):
@@ -63,11 +64,13 @@ class Server(socketserver.ThreadingUnixStreamServer):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("build", type=Path)
-    build = parser.parse_args().build.resolve()
+    options = FixtureWatchdog.parse(parser)
+    build = options.build.resolve()
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         def cli(*args):
-            subprocess.run([build/"shroot", "--library",tmp/"library", *args], check=True, timeout=60)
+            subprocess.run([build/"shroot", "--library",tmp/"library", *args], check=True,
+                           timeout=options.wall_timeout(60))
         archive_fixture(build, tmp/"root.tar.gz")
         cli("install",tmp/"root.tar.gz","--rootfs","--name","folders")
         with Server(str(tmp/"rw"), Peer) as rw, Server(str(tmp/"ro"), Peer) as ro:

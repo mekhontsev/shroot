@@ -183,7 +183,6 @@ static void boundary(uintptr_t pc,int kind) {
     }
     pid_t child=fork(); assert(child>=0);
     if (!child) {
-        alarm(5);
         unsigned before=descriptors();
         assert(!ptrace(PTRACE_TRACEME,0,NULL,NULL));
         assert(!raise(SIGSTOP));
@@ -330,7 +329,7 @@ static void descriptor_lease(void) {
 static pthread_barrier_t phase;
 static atomic_int wake_requested;
 static void barrier(void) {
-    /* EVENT_WAIT: fixture peer reaches its protocol phase; alarm bounds failure. */
+    /* EVENT_WAIT: both peers reach the same protocol phase. */
     int r=pthread_barrier_wait(&phase); assert(!r || r==PTHREAD_BARRIER_SERIAL_THREAD);
 }
 static void *retire(void *unused) {
@@ -497,7 +496,7 @@ static void unclaimed_park(void) {
     puts("PASS unclaimed request: enroll once before parking without replaying the operation");
 }
 int main(void) {
-    alarm(30); unsigned count=0;
+    unsigned count=0;
     descriptor_lease();
     string_operands();
     open_admission();

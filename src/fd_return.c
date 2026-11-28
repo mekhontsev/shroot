@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_return.h"
+#include "fd_return_policy.h"
 #include "fd_channel.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -108,7 +109,7 @@ int md_fd_return_install(struct md_fd_return *r, int listener, uint64_t notifica
 int md_fd_return_finish(struct md_fd_return *r, long received, uint64_t token) {
     if (!r || !r->files.table || received < -4095) return -EINVAL;
     int result=received<0 ? (int)received : -EPROTO;
-    if (r->offered && r->delivery.capacity) {
+    if (md_fd_settled_needs_publication(r->offered,r->delivery.capacity)) {
         int count=md_fd_delivery_publish(&r->delivery);
         if (count<0) result=count;
         else if (count) {
@@ -128,7 +129,7 @@ int md_fd_return_finish(struct md_fd_return *r, long received, uint64_t token) {
 int md_fd_return_cancel(struct md_fd_return *r) {
     if (!r) return -EINVAL;
     int error=0;
-    if (r->offered && r->delivery.capacity) {
+    if (md_fd_settled_needs_publication(r->offered,r->delivery.capacity)) {
         int count=md_fd_delivery_publish(&r->delivery);
         if (count<0) error=count;
     }

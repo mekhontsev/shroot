@@ -761,7 +761,6 @@ static void notification_injection(int protected,int interrupt,int retire,int co
     close(listener); close(start[0]); close(start[1]); close(sockets[0]); close(sockets[1]);
 }
 int main(void) {
-    alarm(30);
     for (int protected=0;protected<2;++protected) {
         notification_injection(protected,0,0,0);
         notification_injection(protected,0,1,0);

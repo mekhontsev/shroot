@@ -177,9 +177,18 @@ it to its real parent. Ordinary memory reads remain native.
 After the final mm member detaches, `task_child_reap` retires the exact private
 PID and preserves real or directed SIGCHLD. Retirement acquires its memory turn
 and waits for existing helper and exit owners before stopping the real parent
-group and its direct children; unrelated processes remain runnable.
+group and its direct children. A Base sender already continued into a racing
+native SIGCHLD send joins this barrier rather than taking a syscall-exit stop
+on every send; unrelated processes remain runnable.
 Debugger notifications for that parent group are coalesced separately while
 the private SIGCHLD is being removed, then published before releasing the group.
+Guest SIGCHLD sends keep their native sender and siginfo. An in-flight send
+finishes before private retirement; a conflicting later send resumes after
+signal cleanup. This exclusion follows the private child across a change of
+borrowed thread. Group sends and unresolved pidfd targets conservatively overlap
+any private retirement. Other signals, ordinary child exits and waits need no
+additional kernel observation. This orders guest operations, not signals sent
+by unrelated host processes.
 Each retirement pass checks each blocked parent group once before searching for a
 borrowable continuation. Ready groups try their indexed leader first, then other
 members. Many adopted private children therefore do not multiply the same blocked

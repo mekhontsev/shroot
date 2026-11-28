@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "ipc_credentials.h"
 #include "fd_bundle.h"
+#include "fs_wire.h"
 #include "storage_database.h"
 #include <assert.h>
 #include <errno.h>
@@ -72,6 +73,26 @@ static int receive_token(int socket) {
     struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
     assert(h && h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
     int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd)); return fd;
+}
+static int observed_right=-1;
+static unsigned rights_peeks;
+long __real_md_fs_peek_fds(int,void *,size_t,int *,unsigned,unsigned *);
+long __wrap_md_fs_peek_fds(int fd,void *data,size_t size,int *fds,unsigned capacity,unsigned *count) {
+    if (fd==observed_right) ++rights_peeks;
+    return __real_md_fs_peek_fds(fd,data,size,fds,capacity,count);
+}
+static void unrelated_right(struct md_ipc_credentials *owner,int receiver,int payload) {
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    send_token(pair[0],payload);
+    observed_right=pair[1]; rights_peeks=0;
+    token_check(owner,receiver,pair[1],0,-ENODATA);
+    observed_right=-1;
+    assert(!rights_peeks && "non-bundle classification must not import SCM_RIGHTS");
+    int original=receive_token(pair[1]);
+    struct stat a,b;
+    assert(!fstat(original,&a) && !fstat(payload,&b) && a.st_dev==b.st_dev && a.st_ino==b.st_ino);
+    assert(!close(original) && !close(pair[0]) && !close(pair[1]));
 }
 void test_ipc_store_cleanup(const char *store) {
     char path[PATH_MAX]; assert(snprintf(path,sizeof(path),"%s/ipc",store)<(int)sizeof(path));
@@ -255,6 +276,7 @@ static void paired(struct md_ipc_credentials *first, struct md_ipc_credentials *
     same(a,connection(second,alias),0);
     send_token(native[0],sockets[1]);
     int imported=receive_token(native[1]); same(b,connection(first,imported),0);
+    unrelated_right(second,sockets[1],imported);
     for (unsigned i=0;i<2;++i) {
         int value=token(first,sockets[i]);
         token_check(second,sockets[i^1],value,getpid(),0);

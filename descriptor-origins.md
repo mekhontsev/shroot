@@ -178,6 +178,11 @@ native-effect receipts use the shared channel without fetching application
 registers. A cancelled effect does not publish descriptor changes; a completed
 close retains Linux's descriptor-retirement semantics even when it returns EINTR.
 
+Selector coverage is not descriptor identity. Isolated numbers stay exact;
+dense runs share aligned windows within one 64-slot inventory word to bound
+growth of permanent kernel filters. A call matched by a wider window still
+uses the actual descriptor's owner.
+
 After a resident duplicate of an unannotated FD commits in a private table,
 the owner publishes its two exact unannotated slots and a mask of slot groups
 containing metadata, including IO hints and loans. Empty groups allow local

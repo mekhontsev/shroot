@@ -12,10 +12,16 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+static void await_readable(struct pollfd *fd) {
+    /* EVENT_WAIT: the job exits or the guest writes its startup record.
+     * test_client_runtime owns the fixture watchdog, not the operation. */
+    int ready;
+    do { ready=poll(fd,1,-1); } while (ready<0 && errno==EINTR);
+    assert(ready==1 && (fd->revents&POLLIN));
+}
 static struct shroot_result wait_job(shroot_job *job) {
     struct pollfd fd = {shroot_job_fd(job), POLLIN, 0};
-    /* EVENT_WAIT: real operation completion, with a fixture failure bound. */
-    assert(poll(&fd, 1, 30000) == 1 && (fd.revents & POLLIN));
+    await_readable(&fd);
     struct shroot_result result;
     assert(!shroot_job_wait(job, 0, &result));
     assert(!shroot_job_close(job)); return result;
@@ -53,8 +59,7 @@ static void cancellation(shroot_store *store) {
     }
     close(ready[1]);
     struct pollfd fd = {ready[0], POLLIN, 0};
-    /* EVENT_WAIT: guest has entered its blocking work before cancellation. */
-    assert(poll(&fd, 1, 30000) == 1 && (fd.revents & POLLIN));
+    await_readable(&fd);
     char data[6]; assert(read(ready[0], data, sizeof(data)) == sizeof(data));
     for (int i = 0; i < 2; ++i) {
         struct pollfd lease = {leases[i][0], POLLIN, 0};

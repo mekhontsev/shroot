@@ -42,4 +42,13 @@ int md_fd_selector_missing(const struct md_fd_selector *required,struct md_fd_se
 enum { MD_FD_SELECTOR_BUDGET = 16384 };
 int md_fd_selector_target(const struct md_fd_selector *, int fd, unsigned instructions);
 int md_fd_selector_installed(struct md_fd_selector *, unsigned kind, int fd, unsigned instructions);
+/* An isolated pair stays exact. Dense runs can coalesce within one mask word. */
+enum { MD_FD_SELECTOR_WINDOW = 8, MD_FD_SELECTOR_RUN = 32, MD_FD_SELECTOR_WORD = 64 };
+static inline int md_fd_selector_valid_width(unsigned kind,int fd,unsigned width) {
+    return width==1 || (fd>=0 && kind!=MD_FD_SELECTOR_POLL
+        && (width==MD_FD_SELECTOR_WINDOW || width==MD_FD_SELECTOR_RUN || width==MD_FD_SELECTOR_WORD));
+}
+unsigned md_fd_selector_width(const struct md_fd_selector *,unsigned kind,int fd);
+int md_fd_selector_installed_window(struct md_fd_selector *,unsigned kind,int fd,
+    unsigned width,unsigned instructions);
 #endif

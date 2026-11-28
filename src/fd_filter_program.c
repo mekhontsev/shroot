@@ -144,7 +144,7 @@ static int finish(const struct md_fd_filter_gates *gates,struct md_fd_filter_pro
     return 0;
 }
 struct descriptor_operation { unsigned nr,arguments,action; };
-static int descriptor_operations(struct md_fd_filter_program *out,int fd,
+static int descriptor_operations(struct md_fd_filter_program *out,int fd,unsigned mask,
         const struct descriptor_operation *operations,unsigned count) {
     enum { MAX_OPERATIONS=32 };
     unsigned targets[MAX_OPERATIONS];
@@ -181,9 +181,9 @@ static int descriptor_operations(struct md_fd_filter_program *out,int fd,
             if (fd!=-1) for (unsigned arg=0;arg<6;++arg) if (op->arguments&(1u<<arg)) {
                 out->code[out->count++]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,
                     offsetof(struct seccomp_data,args)+arg*sizeof(uint64_t));
-                out->code[out->count++]=(struct sock_filter)BPF_STMT(BPF_ALU|BPF_AND|BPF_K,MD_FD_SELECTOR_MASK);
+                out->code[out->count++]=(struct sock_filter)BPF_STMT(BPF_ALU|BPF_AND|BPF_K,mask);
                 out->code[out->count++]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,
-                    (unsigned)fd&MD_FD_SELECTOR_MASK,3*(tests-++seen)+1,0);
+                    (unsigned)fd&mask,3*(tests-++seen)+1,0);
             }
             if (fd!=-1) out->code[out->count++]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
             out->code[out->count++]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|op->action);
@@ -197,10 +197,15 @@ static int descriptor_operations(struct md_fd_filter_program *out,int fd,
 
 int md_fd_filter_build(enum md_fd_selector_kind kind,int fd,
         const struct md_fd_filter_gates *gates,struct md_fd_filter_program *out) {
+    return md_fd_filter_build_window(kind,fd,1,gates,out);
+}
+int md_fd_filter_build_window(enum md_fd_selector_kind kind,int fd,unsigned width,
+        const struct md_fd_filter_gates *gates,struct md_fd_filter_program *out) {
     if (!out) return -EINVAL;
     out->count=0;
     if (!gates || fd< -1 || kind<0 || kind>=MD_FD_SELECTOR_KINDS) return -EINVAL;
-    unsigned mask=fd==-1 ? 0 : MD_FD_SELECTOR_MASK;
+    if (!md_fd_selector_valid_width(kind,fd,width)) return -EINVAL;
+    unsigned mask=fd==-1 ? 0 : MD_FD_SELECTOR_MASK&~(width-1);
     out->code[out->count++]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr));
 #define ADAPT(n) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##n,0,1), \
     BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH),
@@ -213,7 +218,7 @@ int md_fd_filter_build(enum md_fd_selector_kind kind,int fd,
 #define OP(n,args,action) {SYS_##n,args,MD_INTERCEPT_##action}
 #define SELECT_OPERATIONS(...) do { \
     const struct descriptor_operation operations[]={__VA_ARGS__}; \
-    int error=descriptor_operations(out,fd,operations,sizeof(operations)/sizeof(*operations)); \
+    int error=descriptor_operations(out,fd,mask,operations,sizeof(operations)/sizeof(*operations)); \
     return error ? error : finish(gates,out,fd==-1); \
 } while (0)
     if (kind==MD_FD_SELECTOR_WATCH || kind==MD_FD_SELECTOR_IOCTL) {

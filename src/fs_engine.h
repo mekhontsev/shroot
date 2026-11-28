@@ -44,6 +44,10 @@ struct md_filesystem {
 /* Worker-only lazy authority admission, shared by guest IPC and private peer
  * setup. No connection/database ownership crosses into the supervisor. */
 int md_fs_ipc_authority(struct md_filesystem *, struct md_ipc_credentials **);
+static inline int md_fs_ipc_admission_pending(const struct md_filesystem *fs,unsigned operation) {
+    return !fs->ipc && fs->ipc_store && (operation==MD_FS_IPC || operation==MD_FS_IPC_PEER
+        || operation==MD_FS_SOCKET_BIND || operation==MD_FS_SOCKET_NAME);
+}
 void md_fs_render_prepare(struct md_filesystem *);
 /* Request-local authentication, independent of transport. Keep this context
  * until delivery/cancellation finishes; the borrowed filesystem outlives it.

@@ -21,8 +21,8 @@ def elf_interpreter(details):
     return match[1] if match else None
 
 
-def audit_elf(path, readelf, *, dynamic, system):
-    details = elf_details(path, readelf)
+def audit_elf(path, readelf, *, dynamic, system, timeout=30):
+    details = elf_details(path, readelf, timeout=timeout)
     assert re.search(r'Class:\s+ELF64\b', details), path
     assert re.search(r'Machine:\s+AArch64\b', details), path
     assert re.search(r'Data:.*little endian', details), path
@@ -44,7 +44,7 @@ def audit_elf(path, readelf, *, dynamic, system):
     return needed
 
 
-def audit_bundle(prefix, readelf='readelf', *, production=False, system=None, version=None):
+def audit_bundle(prefix, readelf='readelf', *, production=False, system=None, version=None, timeout=30):
     prefix = Path(prefix).resolve()
     runtime = prefix / 'libexec/shroot'
     metadata = json.loads((runtime / 'runtime.json').read_text())
@@ -69,7 +69,7 @@ def audit_bundle(prefix, readelf='readelf', *, production=False, system=None, ve
         binaries.append((path, role == 'image'))
     for path, dynamic in binaries:
         assert path.resolve().is_relative_to(prefix), path
-        audit_elf(path, readelf, dynamic=dynamic, system=metadata['system'])
+        audit_elf(path, readelf, dynamic=dynamic, system=metadata['system'], timeout=timeout)
     for filename in ('include/shroot.h', 'lib/libshroot.a', 'lib/cmake/Shroot/ShrootConfig.cmake',
                      'share/doc/shroot/LICENSE'):
         assert (prefix / filename).is_file(), filename

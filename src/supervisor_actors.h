@@ -13,7 +13,7 @@ struct task_action {
     enum md_fd_selector_kind kind;
     enum md_task_call_boundary boundary;
     int selector_number;
-    unsigned selector_instructions;
+    unsigned selector_instructions,selector_width;
     int pid_filter;
     int number;
     struct thread *requester, *actor;

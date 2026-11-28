@@ -346,6 +346,41 @@ static void routing(void) {
     md_seccomp_policy_release(policy); free(large);
     puts("PASS selective policy routing, original accumulator, size bounds and unchanged failure output");
 }
+static void invariant_capacity(void) {
+    struct sock_filter *code=calloc(BPF_MAXINSNS,sizeof(*code));
+    struct sock_filter *output=malloc(BPF_MAXINSNS*sizeof(*output));
+    assert(code && output);
+    struct sock_fprog source={BPF_MAXINSNS,code};
+    struct md_seccomp_gate gate={.first=0x1000,.end=0x2000,.number=-1,.decision=SECCOMP_RET_ALLOW};
+    struct md_seccomp_route route={.entry_first=1,.gates=&gate,.gate_count=1,.notify_cookie=42};
+    for (unsigned i=0;i<BPF_MAXINSNS-1;++i)
+        code[i]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_IMM,i);
+    code[BPF_MAXINSNS-1]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+    struct md_seccomp_policy *p=NULL;
+    assert(!md_seccomp_policy_capture(NULL,&source,&p));
+    assert(md_seccomp_policy_route(p,NULL,0,0,output,BPF_MAXINSNS,&route)==BPF_MAXINSNS);
+    assert(!memcmp(code,output,BPF_MAXINSNS*sizeof(*code)));
+    assert(md_seccomp_policy_route(p,NULL,0,0,output,BPF_MAXINSNS-1,&route)==-ENOSPC);
+    gate.decision=SECCOMP_RET_TRACE|42;
+    assert(md_seccomp_policy_route(p,NULL,0,0,output,BPF_MAXINSNS,&route)==-E2BIG);
+    md_seccomp_policy_release(p);
+    gate.decision=SECCOMP_RET_ALLOW;
+    code[BPF_MAXINSNS-1].k=SECCOMP_RET_ERRNO|EACCES;
+    assert(!md_seccomp_policy_capture(NULL,&source,&p));
+    assert(md_seccomp_policy_route(p,NULL,0,0,output,BPF_MAXINSNS,&route)==-E2BIG);
+    struct md_seccomp_policy *child=NULL;
+    code[BPF_MAXINSNS-2].k=SECCOMP_RET_ALLOW;
+    code[BPF_MAXINSNS-1]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_A,0);
+    assert(!md_seccomp_policy_capture(p,&source,&child));
+    assert(md_seccomp_policy_route(child,NULL,0,0,output,BPF_MAXINSNS,&route)==BPF_MAXINSNS);
+    assert(!memcmp(code,output,BPF_MAXINSNS*sizeof(*code)));
+    struct seccomp_data call={.nr=SYS_getuid,.arch=AUDIT_ARCH_AARCH64};
+    uint32_t verdict=0;
+    assert(!md_seccomp_policy_eval(child,&call,&verdict) && verdict==(SECCOMP_RET_ERRNO|EACCES));
+    md_seccomp_policy_release(child);
+    md_seccomp_policy_release(p);
+    free(output); free(code);
+}
 static void notification_routing(void) {
     struct sock_filter code[] = {BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF)};
     struct sock_fprog source = {1, code};
@@ -896,6 +931,7 @@ static void inherited_entry(void) {
     puts("PASS inherited entry: stable gates, policy ancestry and admitted checkpoint selection");
 }
 int main(void) {
+    invariant_capacity();
     constant_admission();
     inherited_entry();
     ip_guards();

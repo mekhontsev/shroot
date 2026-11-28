@@ -109,7 +109,44 @@ static int install_test_policy(enum test_policy policy) {
     return 0;
 }
 
+static int open_descriptor_batch(int proc_files,int mixed) {
+    int fds[256];
+    for (unsigned i=0;i<sizeof(fds)/sizeof(*fds);++i) {
+        fds[i]=mixed && i%8>=6 ? open("/bin/client-guest",O_RDONLY|O_CLOEXEC)
+            : proc_files ? open("/proc/self/status",O_RDONLY|O_CLOEXEC)
+            : socket(AF_NETLINK,SOCK_RAW|SOCK_CLOEXEC,NETLINK_ROUTE);
+        if (fds[i]<0) {
+            fprintf(stderr,"guest %s budget index=%u: %s\n",proc_files ? "proc" : "netlink",i,strerror(errno));
+            return 22;
+        }
+    }
+    for (unsigned i=0;i<sizeof(fds)/sizeof(*fds);++i) if (close(fds[i])) return 23;
+    return 0;
+}
+
+static int exec_filter_pressure(char **command) {
+    /* Reserve the same filter-path capacity for each launch. None of these
+     * ancestors denies a syscall or modifies the limits of the guest. */
+    struct sock_filter code[4096];
+    if (prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0)) { perror("budget no_new_privs"); return 1; }
+    for (unsigned left=16000;left;) {
+        unsigned n=left<4096 ? left : 4096;
+        for (unsigned i=0;i<n-1;++i) code[i]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_IMM,i);
+        code[n-1]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+        struct sock_fprog p={.len=(unsigned short)n,.filter=code};
+        if (syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&p)) { perror("budget filter"); return 1; }
+        left-=n;
+    }
+    execv(command[0],command); perror("budget exec"); return 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc>=3 && !strcmp(argv[1],"exec-filter-pressure")) return exec_filter_pressure(argv+2);
+    if (argc==2 && (!strcmp(argv[1],"descriptor-batches") || !strcmp(argv[1],"mixed-descriptors"))) {
+        int mixed=!strcmp(argv[1],"mixed-descriptors");
+        int rc=open_descriptor_batch(0,mixed);
+        return rc ? rc : open_descriptor_batch(1,mixed);
+    }
     if (argc==2 && (!strcmp(argv[1],"identity-warmup") || !strcmp(argv[1],"identity-reads"))) {
         unsigned reads=!strcmp(argv[1],"identity-reads") ? 1024 : 0;
         long uid=syscall(SYS_getuid);
@@ -306,16 +343,8 @@ int main(int argc, char **argv) {
         if (getrlimit(RLIMIT_NOFILE, &limit) || limit.rlim_cur != 128 || limit.rlim_max != 4096) return 20;
         limit.rlim_cur = limit.rlim_max;
         if (setrlimit(RLIMIT_NOFILE, &limit)) return 21;
-        int descriptors[256];
-        for (unsigned i = 0; i < sizeof(descriptors)/sizeof(*descriptors); ++i) {
-            descriptors[i] = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-            if (descriptors[i] < 0) {
-                fprintf(stderr,"guest netlink budget index=%u errno=%d\n",i,errno);
-                perror("guest netlink budget"); return 22;
-            }
-        }
-        for (unsigned i = 0; i < sizeof(descriptors)/sizeof(*descriptors); ++i)
-            if (close(descriptors[i])) return 23;
+        int rc=open_descriptor_batch(0,0);
+        if (rc) return rc;
         puts("PASS guest limits: inherited soft/hard, raised soft, independent service budget");
         return 0;
     }

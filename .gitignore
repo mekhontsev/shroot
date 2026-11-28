@@ -1,4 +1,5 @@
 /build/
+/tests/models/
 __pycache__/
 *.pyc
 .cache/

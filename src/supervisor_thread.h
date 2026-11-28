@@ -326,6 +326,9 @@ struct supervisor_process_op_state {
     int init_pending;
     int wait_result;
     int wait_recheck;
+    pid_t child_notice_target;
+    pid_t child_notice_continued;
+    struct md_pending_node child_notice_wait;
     int inspection_denied;
     int info_code;
     pid_t info_native;

@@ -42,7 +42,12 @@ endforeach()
 set(XZ_THREADS no CACHE STRING "" FORCE)
 set(XZ_ENCODERS "" CACHE STRING "" FORCE)
 FetchContent_MakeAvailable(guest_xz)
-add_subdirectory("${guest_xz_SOURCE_DIR}" "${guest_xz_BINARY_DIR}" EXCLUDE_FROM_ALL)
+function(shroot_add_xz_decoder)
+    set(BUILD_TESTING OFF)
+    add_subdirectory("${guest_xz_SOURCE_DIR}" "${guest_xz_BINARY_DIR}" EXCLUDE_FROM_ALL)
+    target_include_directories(liblzma INTERFACE "$<BUILD_INTERFACE:${guest_xz_SOURCE_DIR}/src/liblzma/api>")
+endfunction()
+shroot_add_xz_decoder()
 
 FetchContent_Declare(guest_archive
     URL https://github.com/libarchive/libarchive/releases/download/v3.8.9/libarchive-3.8.9.tar.xz

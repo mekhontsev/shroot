@@ -28,6 +28,7 @@ pid_t native_pid(struct thread *t,pid_t visible);
 pid_t process_self(const struct thread *t,long number);
 void process_reboot_info(pid_t pid,int *code,int *status);
 int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r,unsigned long *cookie);
+void process_retry(struct thread *t);
 int freezer_parked(const struct thread *t);
 void freezer_progress(void);
 int private_wait_children(pid_t pid,const struct seccomp_data *call,pid_t **candidates,size_t *count);

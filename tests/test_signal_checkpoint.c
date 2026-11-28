@@ -2082,10 +2082,12 @@ int main(int argc,char **argv) {
         for (int protected=0;protected<2;++protected) caller_checkpoint(protected);
         puts("PASS explicit SYSEMU borrowing: exact native calls, registers and masks under strict seccomp");
         for (int protected=0;protected<2;++protected)
-            for (int denied=0;denied<2;++denied)
+            for (int denied=0;denied<2;++denied) {
                 for (int invalid=0;invalid<2;++invalid)
                     for (int stage=0;stage<(denied ? 5 : 6);++stage)
                         unified_checkpoint(protected,1,denied,invalid,stage);
+                printf("PASS checkpoint borrowing group: protected=%d denied=%d\n",protected,denied);
+            }
         puts("PASS checkpoint borrowing: intermediate stages retain exact-once IO and registers");
         if (argc==2) return 0;
     }

@@ -35,6 +35,9 @@ struct retained_memory *retained_memories,*retained_creation,*retained_work;
 static struct retained_memory *retained_actors[RETAINED_ACTOR_BUCKETS];
 static unsigned robust_replays;
 static uint64_t retirement_pass;
+static struct md_pending_queue child_sends;
+static struct retained_memory *notice_owners;
+static int child_sends_released;
 struct retained_retirement *retained_retirement;
 struct md_task_quiesce *retained_barrier;
 
@@ -356,6 +359,22 @@ void retained_progress(void) {
     }
 }
 
+static void private_notice_begin(struct retained_memory *m,pid_t group) {
+    if (m->notice_group) { CHECK(m->notice_group==group); return; }
+    m->notice_group=group; m->notice_next=notice_owners; notice_owners=m;
+}
+
+static void private_notice_end(struct retained_memory *m,int publish) {
+    if (!m->notice_group) return;
+    struct retained_memory **at=&notice_owners;
+    while (*at!=m) at=&(*at)->notice_next;
+    pid_t group=m->notice_group;
+    *at=m->notice_next; m->notice_next=NULL; m->notice_group=0; m->notice_committed=0;
+    if (publish && m->child_notice) retained_publish_child_notice(group);
+    m->child_notice=0;
+    if (child_sends.lists[child_sends.current].first) child_sends_released=1;
+}
+
 static void retained_memory_release(struct retained_memory *m) {
     CHECK(!m->members && !m->creator && !m->cleaning && !m->previous && !m->replacement && !m->departing);
     struct retained_memory **link=&retained_memories;
@@ -368,20 +387,44 @@ static void retained_memory_release(struct retained_memory *m) {
         *link=m->indexed;
     }
     md_task_wait_untrack(&task_wait,&m->wait);
+    private_notice_end(m,1);
     free(m);
 }
 
 void retained_publish_child_notice(pid_t recipient) {
-    struct retained_retirement *r=retained_retirement;
-    if (r && r->stage) {
+    if (notice_owners) {
         struct thread *target=find_thread(recipient);
-        if (target && target->tgid==r->actor->tgid) {
+        for (struct retained_memory *m=notice_owners;target && m;m=m->notice_next) {
+            if (!m->notice_committed || target->tgid!=m->notice_group) continue;
             /* The private child's native SIGCHLD may be the one the kernel
              * kept. Coalesce real notices separately until its exact reap. */
-            r->child_notice=1; return;
+            m->child_notice=1; return;
         }
     }
     kill(recipient,SIGCHLD);
+}
+
+/* A negative target covers an unresolved pidfd or a group/broadcast send.
+ * Keep the original sender and syscall; do not reconstruct siginfo after
+ * the kernel has coalesced a shared or directed SIGCHLD. */
+static int child_send_overlaps(pid_t target,pid_t parent) {
+    return target && (target==parent || target<0);
+}
+
+int retained_child_send_begin(struct thread *t,pid_t group) {
+    CHECK(group && !t->process_op.child_notice_target);
+    for (struct retained_memory *m=notice_owners;m;m=m->notice_next) if (child_send_overlaps(group,m->notice_group)) {
+        md_pending_add(&child_sends,&t->process_op.child_notice_wait);
+        return 0;
+    }
+    t->process_op.child_notice_target=group;
+    return 1;
+}
+
+static void retained_child_send_retry(struct md_pending_node *node,void *context) {
+    (void)context;
+    struct thread *t=(void *)((char *)node - offsetof(struct thread,process_op.child_notice_wait));
+    process_retry(t);
 }
 
 static void retained_retirement_finish(int completed) {
@@ -393,7 +436,7 @@ static void retained_retirement_finish(int completed) {
     CHECK(!md_buffer_release(&r->buffer));
     if (r->order.queue && md_resource_order_cancel(&r->order)==1)
         CHECK(!md_resource_order_complete(&r->order));
-    if (r->child_notice) kill(t->tgid,SIGCHLD);
+    if (r->memory && (completed || !r->memory->notice_committed)) private_notice_end(r->memory,1);
     CHECK(!md_task_quiesce_release(retained_barrier));
     if (r->synthetic) t->kernel_stopped=0;
     if (completed) retained_memory_release(r->memory);
@@ -402,7 +445,9 @@ static void retained_retirement_finish(int completed) {
 }
 
 static int retained_retirement_member(const struct thread *t,pid_t parent) {
-    return t->pid && t->born && (t->tgid==parent || md_task_parent(t->pid)==parent);
+    return t->pid && t->born && (t->tgid==parent
+        || (!t->kernel_stopped && child_send_overlaps(t->process_op.child_notice_continued,parent))
+        || md_task_parent(t->pid)==parent);
 }
 
 static int retained_retirement_group_ready(pid_t parent,uint64_t pass) {
@@ -410,10 +455,10 @@ static int retained_retirement_group_ready(pid_t parent,uint64_t pass) {
     if (pass && leader && leader->robust.retirement_blocked==pass) return 0;
     for (struct thread *t=threads;t;t=t->next) {
         if (statistics) ++statistics->retirement_group_scans;
-        if (t->pid && t->born
-            && (t->terminal_stop || retained_task_held(t) || md_task_helpers_group_busy(helpers,t->tgid)
-                || md_broker_task_active(broker,t->pid))
-            && retained_retirement_member(t,parent)) {
+        if (!t->pid || !t->born) continue;
+        if (child_send_overlaps(t->process_op.child_notice_target,parent)
+            || ((t->terminal_stop || retained_task_held(t) || md_task_helpers_group_busy(helpers,t->tgid)
+                || md_broker_task_active(broker,t->pid)) && retained_retirement_member(t,parent))) {
             if (leader) leader->robust.retirement_blocked=pass;
             return 0;
         }
@@ -461,6 +506,7 @@ static void retained_retirement_progress(void) {
             CHECK(md_resource_order_state(&r->order)==MD_RESOURCE_ORDER_RUNNING);
             CHECK(!md_buffers_take_reserved(md_memory_buffers(t->memory),&r->buffer));
             r->peer=md_memory_buffer_address(t->memory,&r->buffer);
+            m->notice_committed=1;
             md_task_wait_release_exit(&task_wait,&m->wait);
             retained_retire_child(m);
             r->stage=1;
@@ -502,6 +548,17 @@ static void retained_retirement_progress(void) {
         pid_t stable_parent,group; int signal;
         long parent=retained_child_identity(m,&stable_parent,&group,&signal)
             ? stable_parent : md_task_parent(m->retained.actor);
+        /* The borrower may die after its wait4 but before signal cleanup.
+         * A missing child then means ECHILD on retry, not a cleared queue. */
+        if (m->notice_group && parent!=m->notice_group) {
+            if (parent==-ENOENT && m->dead) {
+                for (struct thread *p=threads;p;p=p->next)
+                    if (p->pid && p->born && !p->terminal_stop && !p->resume_lost && p->tgid==m->notice_group) {
+                        parent=m->notice_group; break;
+                    }
+            }
+            if ((parent>0 || parent==-ENOENT) && parent!=m->notice_group) private_notice_end(m,0);
+        }
         if (!m->parent && parent>0) {
             struct thread *owner=find_thread((pid_t)parent);
             if (owner && owner->born && !owner->terminal_stop && !owner->resume_lost
@@ -544,6 +601,7 @@ static void retained_retirement_progress(void) {
             free(r); continue;
         }
         CHECK(!md_resource_order_start(&r->order));
+        private_notice_begin(m,actor->tgid);
         retained_retirement=r;
         retained_barrier=md_task_quiesce_new(quiesce_trace); CHECK(retained_barrier);
         CHECK(!quiesce_task_add(retained_barrier,actor,stopped));
@@ -591,6 +649,10 @@ pid_t retained_take(int *status,struct rusage *usage) {
         if (pid) return pid;
         md_task_quiesce_destroy(retained_barrier); retained_barrier=NULL;
         CHECK(!md_event_signal(fd_ready));
+    }
+    if (child_sends_released && !retained_barrier) {
+        child_sends_released=0;
+        CHECK(!md_pending_dispatch(&child_sends,retained_child_send_retry,NULL));
     }
     if (robust_replays) for (struct thread *t=threads;t;t=t->next) if (t->pid && t->robust.terminal==2) {
         --robust_replays;
@@ -724,7 +786,7 @@ void retained_destroy(void) {
         if (m->order.queue && md_resource_order_cancel(&m->order)==1) md_resource_order_complete(&m->order);
         free(m);
     }
-    retained_creation=NULL;
+    retained_creation=NULL; notice_owners=NULL; child_sends_released=0;
     retained_work=NULL; robust_replays=0;
     memset(retained_actors,0,sizeof(retained_actors));
 }

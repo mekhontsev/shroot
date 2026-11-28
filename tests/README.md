@@ -23,10 +23,16 @@ ctest --test-dir build --rerun-failed --output-on-failure
 | CTest selection | Scope |
 | --- | --- |
 | `-L component` | Native resource, policy, signal, storage and image contracts |
-| `-L integration` | Native integration checks, including environment and import workflows |
+| `-L integration` | Integration checks, including public CLI, environment and import workflows |
+| `-L transport` | Fixture runners, isolation from the observer and executor contracts |
 | `-L packaging` | Bundle validation and dependency preparation |
 | `-L benchmark` | Checkpoint timings; run without competing builds or workloads |
 | No selection | All registered tests, including benchmarks |
+
+Shroot unit tests exercise the engine and check its behavior in C. Python
+sets up and launches fixtures. The CTest total also includes tests of the
+Python harness itself, CLI integration, packaging and benchmarks; it is not
+a count of C unit tests.
 
 Use CMake, Ninja, a C compiler and Python 3.11+. Archive checks use `zstd`;
 local HTTPS tests use OpenSSL. The standalone suite needs no Android
@@ -126,6 +132,16 @@ all groups with the same assertions, variants and 32 signal iterations per sysca
 CTest discovers these scenario names from the runner and registers each separately,
 so one failure neither prevents later scenarios nor requires replaying earlier ones.
 
+For a **full suite at level N**, start every command from the current CTest
+manifest inside N enclosing Shroot runtimes. Do not subtract a layer for
+tests that launch guests: at level three, a test that starts one guest exercises
+level four, and a test that starts two exercises level five. Run one case at
+a time and record the enclosing depth with each result. For timing comparisons,
+record the runtime build at each level, the fixture build, the executor, and
+whether its working directory is guest storage or a bind. Measure the same
+interval on both builds: timing a command in an existing guest excludes
+startup and teardown. A watchdog cutoff is not a completion time.
+
 `--depth` counts the runtimes created by the recursive fixture, not runtimes
 already enclosing it. Plan the total depth explicitly: inside Debian hosted by
 Alpine, `--depth 1` exercises level three; the default adds levels three and four.
@@ -134,8 +150,9 @@ recursion, then `test_nested_runtime.py BUILD --case nested --depth N` checks th
 chosen additional levels. This is a test-plan choice, not a runtime depth limit.
 
 For deep qualification under an outer process-tree observer, the local component,
-signal-checkpoint, nested and native-suite runners accept `--external-watchdog`. This replaces
-their command wall timeout, not protocol deadlines or expected results. It does
+signal-checkpoint, nested, native-suite, library, registry, OCI image, client, relocated bundle
+and external-folder runners accept `--external-watchdog`. A bundle forwards
+it to its client test. This replaces command wall timeouts, not protocol deadlines or expected results. It does
 not pass a depth, option or environment variable to the program under test.
 The outer runner records elapsed time, checks progress across the owned process
 tree, and handles cancellation; lack of output alone is not evidence of a hang.

@@ -118,6 +118,7 @@ struct peer {
     int64_t deadline;
     int64_t timeout_ns;
     int admitted_wait;
+    size_t pending_request_size;
     struct md_fs_reply reply;
     size_t reply_position;
     struct md_fs_rights output;
@@ -211,51 +212,77 @@ static int continuation_progress(struct peer *peer) {
     OBSERVE(MD_FS_AFTER_DISPATCH,&observed); (void)observed;
     return 1;
 }
-static int service_request(struct md_filesystem *fs, int socket,
-        struct peer *peer, struct md_resource_wakeup *wake) {
-    struct md_fs_packet packet;
-    struct md_fs_rights input = {0};
-    long n = md_fs_receive(socket, &packet, sizeof(packet), &input);
-    if (n == -EAGAIN || n == -EINTR) return 0;
-    if (!n) { md_fs_close_rights(&input); return 1; }
+static int admit_wait(struct pollfd *,struct peer *);
+/* Return 1 with a captured request, 0 on backpressure, -1 on disconnect.
+ * A first-use authority can block on another owner or synchronous store IO. */
+static int receive_request(struct md_filesystem *fs,struct pollfd *fd,struct peer *peer,
+        struct md_fs_packet *packet,struct md_fs_rights *input) {
     struct md_fs_reply *reply = &peer->reply;
+    if (peer->pending_request_size) {
+        if (admit_wait(fd,peer)) return -1;
+        if (!peer->admitted_wait) return 0;
+        memcpy(packet,reply->data,peer->pending_request_size);
+        peer->pending_request_size=0; *input=peer->output; peer->output.count=0;
+        return 1;
+    }
+    long n=md_fs_receive(fd->fd,packet,sizeof(*packet),input);
+    if (n==-EAGAIN || n==-EINTR) return 0;
+    if (!n) { md_fs_close_rights(input); return -1; }
     memset(reply,0,offsetof(struct md_fs_reply,data));
     reply->magic=MD_FS_MAGIC; reply->version=MD_FS_VERSION;
-    if (n > 0) {
-        reply->error = valid(&packet, (size_t)n, &input);
-        if (!reply->error) reply->error=md_fs_context_begin(fs,packet.actor,peer->process,&peer->context);
-        if (!reply->error && packet.exchange) {
-            peer->exchange=md_fd_exchange_acquire(fs->exchanges,packet.exchange,packet.actor,peer->context.task.files);
-            if (!peer->exchange || md_fd_exchange_cwd(peer->exchange)!=packet.cwd) reply->error=-ESTALE;
+    reply->error=n<0 ? -EPROTO : valid(packet,(size_t)n,input);
+    if (!reply->error) reply->error=md_fs_context_begin(fs,packet->actor,peer->process,&peer->context);
+    if (!reply->error && packet->exchange) {
+        peer->exchange=md_fd_exchange_acquire(fs->exchanges,packet->exchange,packet->actor,peer->context.task.files);
+        if (!peer->exchange || md_fd_exchange_cwd(peer->exchange)!=packet->cwd) reply->error=-ESTALE;
+    }
+    if (!reply->error && md_fs_ipc_admission_pending(fs,packet->operation)) {
+        if (admit_wait(fd,peer)) { md_fs_close_rights(input); return -1; }
+        if (!peer->admitted_wait) {
+            /* No reply exists yet. Keep the authenticated operands in the
+             * same slot until POLLOUT; no allocation or second dispatch. */
+            _Static_assert(sizeof(*packet)<=sizeof(reply->data),"request fits pending slot");
+            memcpy(reply->data,packet,(size_t)n); peer->pending_request_size=(size_t)n;
+            peer->output=*input; input->count=0;
+            return 0;
         }
-        if (!reply->error) {
-            OBSERVE(MD_FS_BEFORE_DISPATCH, &packet);
-            struct md_fs_anchor *origin=NULL;
-            if (packet.operation==MD_FS_GETDENTS || packet.operation==MD_FS_SEEKDIR) {
-                peer->directory_fd=input.fd[0]; input.count=0;
-                peer->directory=(struct md_fs_request){.actor=packet.actor,.peer=peer->context.peer,
-                    .operation=packet.operation,.directory={peer->directory_fd,-1},
-                    .origin={md_fd_exchange_input(peer->exchange,0),NULL},
-                    .flags=packet.flags,.capacity=packet.capacity,.offset=packet.offset};
-                int ready=md_ofd_order_begin(fs->cursors,peer->directory_fd,packet.operation==MD_FS_GETDENTS,
-                    &peer->cursor,wake);
-                if (ready<0) reply->error=ready;
-                else peer->phase=DIRECTORY;
-            } else {
-                reply->error=dispatch(&peer->context,&packet,&input,reply,&peer->output,peer->exchange,&origin,&peer->continuation);
-                if (peer->continuation && reply->error==MD_OPERATION_PENDING) peer->phase=DEFERRED;
-            }
-            if (!reply->error && packet.operation==MD_FS_WATCH_READ) {
-                peer->watch_reader=input.fd[0]; input.count=0;
-            }
-            if (peer->exchange && peer->phase!=DEFERRED) {
-                int error=md_fd_exchange_offer(peer->exchange,origin,peer->output.count);
-                if (error) { md_fs_close_rights(&peer->output); reply->error=error; }
-            }
-            md_fs_anchor_release(origin);
-            if (peer->phase!=DIRECTORY && peer->phase!=DEFERRED) OBSERVE(MD_FS_AFTER_DISPATCH, &packet);
+    }
+    return 1;
+}
+static int service_request(struct md_filesystem *fs,struct pollfd *fd,
+        struct peer *peer, struct md_resource_wakeup *wake) {
+    struct md_fs_packet packet;
+    struct md_fs_rights input={0};
+    int received=receive_request(fs,fd,peer,&packet,&input);
+    if (received<=0) return received<0;
+    struct md_fs_reply *reply=&peer->reply;
+    if (!reply->error) {
+        OBSERVE(MD_FS_BEFORE_DISPATCH, &packet);
+        struct md_fs_anchor *origin=NULL;
+        if (packet.operation==MD_FS_GETDENTS || packet.operation==MD_FS_SEEKDIR) {
+            peer->directory_fd=input.fd[0]; input.count=0;
+            peer->directory=(struct md_fs_request){.actor=packet.actor,.peer=peer->context.peer,
+                .operation=packet.operation,.directory={peer->directory_fd,-1},
+                .origin={md_fd_exchange_input(peer->exchange,0),NULL},
+                .flags=packet.flags,.capacity=packet.capacity,.offset=packet.offset};
+            int ready=md_ofd_order_begin(fs->cursors,peer->directory_fd,packet.operation==MD_FS_GETDENTS,
+                &peer->cursor,wake);
+            if (ready<0) reply->error=ready;
+            else peer->phase=DIRECTORY;
+        } else {
+            reply->error=dispatch(&peer->context,&packet,&input,reply,&peer->output,peer->exchange,&origin,&peer->continuation);
+            if (peer->continuation && reply->error==MD_OPERATION_PENDING) peer->phase=DEFERRED;
         }
-    } else reply->error = -EPROTO;
+        if (!reply->error && packet.operation==MD_FS_WATCH_READ) {
+            peer->watch_reader=input.fd[0]; input.count=0;
+        }
+        if (peer->exchange && peer->phase!=DEFERRED) {
+            int error=md_fd_exchange_offer(peer->exchange,origin,peer->output.count);
+            if (error) { md_fs_close_rights(&peer->output); reply->error=error; }
+        }
+        md_fs_anchor_release(origin);
+        if (peer->phase!=DIRECTORY && peer->phase!=DEFERRED) OBSERVE(MD_FS_AFTER_DISPATCH, &packet);
+    }
     md_fs_close_rights(&input);
     if (peer->phase==DEFERRED) return 0;
     reply_finish(peer);
@@ -302,7 +329,7 @@ static int service_peer(struct md_filesystem *fs,
         if (sent != sizeof(peer->reply.error)) return 1;
         peer->phase = RELEASE; fd->events = POLLIN; return 0;
     }
-    if (peer->phase == REQUEST && service_request(fs, fd->fd, peer,wake)) return 1;
+    if (peer->phase == REQUEST && service_request(fs,fd,peer,wake)) return 1;
     if (peer->phase==DIRECTORY && !directory_progress(peer)) return admit_wait(fd,peer);
     if (peer->phase==DEFERRED && !continuation_progress(peer)) return admit_wait(fd,peer);
     if (md_fd_exchange_closed(peer->exchange)) return 1;
@@ -341,6 +368,11 @@ static int service_peer(struct md_filesystem *fs,
     /* Client close acknowledges receipt. Do not race a nonblocking SEQPACKET
      * receive with server shutdown; never redispatch a completed mutation. */
     peer->phase = peer->watch_reader >= 0 || peer->directory_reserved ? ACKNOWLEDGE : RELEASE;
+    if (peer->phase==ACKNOWLEDGE) {
+        long now=md_event_now();
+        if (now<0) return 1;
+        peer->deadline=now+peer->timeout_ns;
+    }
     fd->events = POLLIN;
     OBSERVE(MD_FS_REPLY_SENT, NULL);
     return 0;
@@ -353,6 +385,7 @@ static void close_peer(struct md_inode_store *s, struct pollfd *fd, struct peer 
         close(peer->watch_reader); peer->watch_reader = -1;
     }
     md_fs_close_rights(&peer->output);
+    peer->pending_request_size=0;
     close(fd->fd); fd->fd = -1;
     md_fs_context_end(&peer->context);
     md_fd_exchange_release(peer->exchange); peer->exchange=NULL;
@@ -432,6 +465,7 @@ int md_fs_service_prepare(struct md_fs_service *service,struct md_fs_service_pol
     long now=-1;
     int64_t nearest=INT64_MAX;
     int expired_watch=0;
+    unsigned active=0;
     for (unsigned i=0;i<SLOTS;++i) if (fds[BASE+i].fd>=0) {
         if (now<0 && peers[i].deadline!=INT64_MAX) {
             now=md_event_now(); if (now<0) return (int)now;
@@ -447,7 +481,9 @@ int md_fs_service_prepare(struct md_fs_service *service,struct md_fs_service_pol
             }
             if (fds[BASE+i].fd>=0 && peers[i].deadline<nearest) nearest=peers[i].deadline;
         }
+        active+=fds[BASE+i].fd>=0;
     }
+    fds[0].events=active<SLOTS ? POLLIN : 0;
     if (expired_watch && work && work->notification) {
         error=work->notification(work->context,fs,0);
         if (error) return error;
@@ -458,6 +494,26 @@ int md_fs_service_prepare(struct md_fs_service *service,struct md_fs_service_pol
     fds[8].fd=md_shm_bridge_pollfd(fs->shm_bridge);
     service->shared_ready=work && work->prepare_wait && work->prepare_wait(work->context);
     *wait=(struct md_fs_service_poll){fds,BASE+SLOTS,service->shared_ready ? 0 : nearest};
+    return 0;
+}
+static int accept_peer(struct md_fs_service *service) {
+    struct pollfd *fds=service->fds;
+    unsigned slot=0;
+    while (slot<SLOTS && fds[BASE+slot].fd>=0) ++slot;
+    if (slot==SLOTS) return 0;
+    int fd=accept4(fds[0].fd,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK);
+    if (fd<0) return errno==EAGAIN || errno==EINTR ? 0 : -errno;
+    pid_t process;
+    if (md_fs_peer(fd,&process)) { close(fd); return 0; }
+    long now=md_event_now();
+    if (now<0) { close(fd); return (int)now; }
+    fds[BASE+slot]=(struct pollfd){.fd=fd,.events=POLLIN};
+    struct peer *peer=&service->peers[slot];
+    peer->phase=REQUEST; peer->process=process;
+    peer->watch_reader=peer->directory_fd=-1;
+    peer->admitted_wait=0;
+    peer->timeout_ns=(int64_t)service->timeout_ms*1000000;
+    peer->deadline=now+peer->timeout_ns;
     return 0;
 }
 int md_fs_service_dispatch(struct md_fs_service *service) {
@@ -505,25 +561,10 @@ int md_fs_service_dispatch(struct md_fs_service *service) {
         if (service_peer(fs,&fds[i],&peers[i-BASE],service->cursor_wake)) close_peer(s,&fds[i],&peers[i-BASE]);
     }
     if (fds[0].revents & POLLIN) {
-        /* Bound each accept batch so a connecting peer cannot starve shutdown or requests. */
-        for (unsigned n=0;n<SLOTS;++n) {
-            int fd=accept4(fds[0].fd,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK);
-            if (fd<0) { if (errno==EAGAIN || errno==EINTR) break; return -errno; }
-            pid_t peer;
-            if (md_fs_peer(fd,&peer)) { close(fd); continue; }
-            unsigned slot=0; while (slot<SLOTS && fds[BASE+slot].fd>=0) ++slot;
-            if (slot==SLOTS) { close(fd); continue; }
-            long now=md_event_now();
-            if (now<0) { close(fd); return (int)now; }
-            fds[BASE+slot]=(struct pollfd){.fd=fd,.events=POLLIN};
-            peers[slot].phase=REQUEST;
-            peers[slot].process=peer;
-            peers[slot].watch_reader=-1;
-            peers[slot].directory_fd=-1;
-            peers[slot].admitted_wait=0;
-            peers[slot].timeout_ns=(int64_t)service->timeout_ms*1000000;
-            peers[slot].deadline=now+peers[slot].timeout_ns;
-        }
+        /* Level-triggered: a backlog stays readable. Give the admitted peer
+         * a readiness turn before authenticating the next connection. */
+        error=accept_peer(service);
+        if (error) return error;
     }
     /* Event-driven retry on watch readiness or cancellation. Namespace
      * commits signal the native journal watch; unrelated stat/open traffic

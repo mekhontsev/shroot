@@ -14,6 +14,9 @@ static unsigned span_for(unsigned count) {
     while ((count-1)/span>=FANOUT) span*=FANOUT;
     return span;
 }
+static int matches(const struct node *h,unsigned count,unsigned span) {
+    return h->magic==MAGIC && h->version==VERSION && h->count==count && h->span==span;
+}
 static void close_fds(int *fds, unsigned count) {
     for (unsigned i=0;i<count;++i) if (fds[i]>=0) { close(fds[i]); fds[i]=-1; }
 }
@@ -50,8 +53,7 @@ static int peek(int fd, unsigned count, int *out) {
     int fds[FANOUT]; struct node header={0};
     long n=md_fs_peek_fds(fd,&header,sizeof(header),fds,children,&installed);
     if (n<0) return (int)n;
-    int error=n!=sizeof(header) || header.magic!=MAGIC || header.version!=VERSION
-        || header.count!=count || header.span!=span || installed!=children ? -EPROTO : 0;
+    int error=n!=sizeof(header) || !matches(&header,count,span) || installed!=children ? -EPROTO : 0;
     if (!error && span==1) {
         for (unsigned i=0;i<count;++i) { out[i]=fds[i]; fds[i]=-1; }
     } else for (unsigned i=0;!error && i<children;++i) {
@@ -62,11 +64,19 @@ static int peek(int fd, unsigned count, int *out) {
     close_fds(fds,installed);
     return error;
 }
-int md_fd_bundle_peek(int fd, unsigned count, int *out) {
+static int read_bundle(int fd,unsigned count,int *out,int untyped) {
     if (!count || !out) return -EINVAL;
     if (count>FANOUT*FANOUT*FANOUT) return -E2BIG;
     for (unsigned i=0;i<count;++i) out[i]=-1;
+    if (untyped) {
+        struct node h;
+        ssize_t n=recv(fd,&h,sizeof(h),MSG_PEEK|MSG_TRUNC|MSG_DONTWAIT);
+        if (n<0) return -errno;
+        if (n!=sizeof(h) || !matches(&h,count,span_for(count))) return -EPROTO;
+    }
     int error=peek(fd,count,out);
     if (error) close_fds(out,count);
     return error;
 }
+int md_fd_bundle_peek(int fd,unsigned count,int *out) { return read_bundle(fd,count,out,0); }
+int md_fd_bundle_probe(int fd,unsigned count,int *out) { return read_bundle(fd,count,out,1); }

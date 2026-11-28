@@ -193,7 +193,13 @@ void pid_store_add(struct thread *t, uintptr_t address, pid_t value) {
     t->process_op.stores[t->process_op.store_count++].value=value;
 }
 
+static void process_notice_discard(struct thread *t) {
+    md_pending_cancel(&t->process_op.child_notice_wait);
+    t->process_op.child_notice_target=t->process_op.child_notice_continued=0;
+}
+
 void release_thread(struct thread *t) {
+    process_notice_discard(t);
     image_layout_discard(t);
     int buffered=t->fs.buffer.pool || t->fs.call || t->fs.waiting || t->action || t->debug.wait_output;
     debugger_wait_release(t);
@@ -523,6 +529,7 @@ void process_reboot_info(pid_t pid,int *code,int *status) {
 
 static long process_native_result(struct thread *t,long value) {
     long nr=t->execution.request.nr;
+    if (t->process_op.child_notice_target) t->process_op.child_notice_target=0;
     md_memory_release(t->memory_op.remote); t->memory_op.remote=NULL;
     if (t->process_op.inspection_denied) {
         if (value==-ESRCH) value=-EPERM;
@@ -587,7 +594,12 @@ static int process_wait_interrupt(struct thread *t) {
     return 1;
 }
 
-static void process_retry(struct thread *t);
+static int child_send_defer(struct thread *t,const struct seccomp_data *call,
+        const struct user_pt_regs *regs,pid_t group) {
+    if (retained_child_send_begin(t,group)) return 0;
+    execution_retain(t,call,regs);
+    return 1;
+}
 static int handoff_wait_exit(struct thread *t,const struct seccomp_data *call) {
     pid_t pid=0;
     if (call->nr==SYS_wait4) {
@@ -619,6 +631,8 @@ pid_t process_self(const struct thread *t,long number) {
 }
 int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r,unsigned long *cookie) {
     long nr=call->nr;
+    if (t->process_op.child_notice_continued && t->phase==IDLE && call->instruction_pointer!=RAW_GATE)
+        t->process_op.child_notice_continued=0;
     if ((nr==SYS_wait4 || nr==SYS_waitid) && t->phase==IDLE && call->instruction_pointer!=RAW_GATE) {
         int error=handoff_wait_exit(t,call);
         if (error) { return_value(t,r,error); return 1; }
@@ -656,6 +670,7 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
         fd_begin(t,&translated,&native,0); return 1;
     }
     if (nr==SYS_pidfd_send_signal) {
+        if ((int)call->args[1]==SIGCHLD && child_send_defer(t,call,r,-1)) return 1;
         execution_begin(t,call,r,"pidfd-signal-mask");
         return 1;
     }
@@ -683,6 +698,7 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
         return 1;
     }
     if (nr==SYS_kill && (pid_t)call->args[0]<=0) {
+        if ((int)call->args[1]==SIGCHLD && child_send_defer(t,call,r,-1)) return 1;
         execution_begin(t,call,r,"pid-group-signal-mask");
         return 1;
     }
@@ -750,6 +766,7 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
                     }
                 }
                 if (to && init_signal_suppressed(t,to,signal)) { return_value(t,r,0); return 1; }
+                if (to && signal==SIGCHLD && child_send_defer(t,call,r,to->tgid)) return 1;
                 if (to && to->signals.host && signal==SIGSYS) {
                     if (nr==SYS_rt_sigqueueinfo || nr==SYS_rt_tgsigqueueinfo) {
                         execution_begin(t,call,r,"signal-queue-mask");
@@ -804,12 +821,21 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
             t->memory_op.remote=md_memory_fork(target->memory,1); CHECK(t->memory_op.remote);
         }
     }
-    /* Signal admission has no result-side state. Preserve native errors and
-     * delivery without a second exchange or syscall-exit stop. Translated
-     * arguments still need retirement to restore the caller's original view. */
+    /* Base resumes at the original syscall. If retirement races this send,
+     * its own barrier takes the sender's next stop. Do not request an exit
+     * stop per signal. A continuation not yet resumed keeps its receipt. */
     if (signaling && !memcmp(native.args,call->args,sizeof(native.args))) {
-        native_continue(t);
-        return 1;
+        if (!t->process_op.child_notice_target) { native_continue(t); return 1; }
+        if (!entry_pending(t)) {
+            native_continue(t);
+            if (!t->kernel_stopped) {
+                t->process_op.child_notice_continued=t->process_op.child_notice_target;
+                t->process_op.child_notice_target=0;
+            } else {
+                execution_retain(t,call,r); t->phase=PROCESS_OBSERVING;
+            }
+            return 1;
+        }
     }
     if (entry_pending(t)) {
         t->execution.request=*call;
@@ -824,7 +850,7 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
     return 1;
 }
 
-static void process_retry(struct thread *t) {
+void process_retry(struct thread *t) {
     unsigned long cookie=MD_INTERCEPT_PROCESS;
     CHECK(process_call(t,&t->execution.request,entry_pending(t) ? NULL : &t->execution.registers,&cookie));
 }
@@ -1249,6 +1275,7 @@ void task_vfork_done_event(struct thread *t,pid_t pid,unsigned event) {
 }
 
 void task_exec_event(struct thread *t,pid_t pid,unsigned event) {
+    process_notice_discard(t);
     CHECK(event==PTRACE_EVENT_EXEC);
     image_layout_discard(t);
     md_task_descriptor_release(&t->descriptor_process);

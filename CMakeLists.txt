@@ -336,6 +336,8 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(guest_policy tests/test_guest_policy.c)
     guest_executable(debugger_guest tests/test_debugger_guest.c)
     target_compile_options(debugger_guest PRIVATE -UNDEBUG)
+    guest_executable(test_fixture_terminal tests/test_fixture_terminal.c)
+    target_compile_options(test_fixture_terminal PRIVATE -UNDEBUG)
     guest_executable(readiness_benchmark tests/fixtures/readiness-benchmark.c)
     target_compile_options(readiness_benchmark PRIVATE -UNDEBUG)
     guest_executable(seccomp_replay tests/test_seccomp_replay.c ${src}/seccomp_policy.c)
@@ -572,6 +574,7 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(fd_handoff tests/test_fd_handoff.c tests/test_ipc_connections.c
         ${origins} ${src}/fd_install.c ${src}/mount_namespace.c ${src}/ipc_credentials.c ${identity})
     target_compile_options(fd_handoff PRIVATE -iquote ${src} -UNDEBUG)
+    target_link_options(fd_handoff PRIVATE -Wl,--wrap=md_fs_peek_fds)
     target_link_libraries(fd_handoff PRIVATE guest-database m)
     guest_executable(test_ipc_peer tests/test_ipc_peer.c tests/test_launch_peer.c
         tests/test_message_route.c ${origins} ${src}/mount_namespace.c
@@ -638,6 +641,7 @@ if(SHROOT_BUILD_TESTS)
     target_sources(test_rpc PRIVATE ${src}/fs_client.c ${src}/fs_service.c ${namespace_engine} ${mounts}
         ${src}/image_catalogue.c ${src}/elf_admission.c ${identity} ${src}/elf.c ${wire} ${raw})
     target_compile_definitions(test_rpc PRIVATE MD_FS_TESTING MD_NO_START MD_USE_LIBC)
+    target_link_options(test_rpc PRIVATE -Wl,--wrap=md_fs_peer)
     target_sources(test_mounts PRIVATE tests/test_mount_copy.c tests/test_fs_anchor.c tests/test_user_namespace_fs.c tests/test_mount_alias.c tests/test_mount_policy.c tests/test_mount_graph.c tests/test_inode_custody.c tests/test_origin_transfer.c ${namespace_engine} ${mounts} ${src}/image_catalogue.c
         ${src}/elf_admission.c ${identity} ${src}/elf.c ${src}/fs_client.c ${wire} ${raw})
     target_compile_definitions(test_mounts PRIVATE MD_NO_START MD_USE_LIBC)

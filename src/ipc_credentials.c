@@ -796,7 +796,7 @@ static int message_identity(struct md_ipc_credentials *s,const struct md_identit
         close(sender); return error;
     }
     int rights[4];
-    int error=md_fd_bundle_peek(req->directory[1],4,rights);
+    int error=md_fd_bundle_probe(req->directory[1],4,rights);
     if (error) return error==-ENOMEM || error==-EMFILE || error==-ENFILE ? error : -ENODATA;
     struct md_fs_request q=*req; q.directory[1]=rights[0];
     error=message_record(s,id,process,&q,connection,rights[1],NULL,out);

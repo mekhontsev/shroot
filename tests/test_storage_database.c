@@ -178,10 +178,15 @@ static void exhausted(void) {
         assert(count<256); held[count++]=fd;
     }
     sqlite3 *failed=NULL;
-    assert(md_database_open(root,"unopened.db",1,&failed)==-EMFILE && !failed);
+    int open_result=md_database_open(root,"unopened.db",1,&failed);
+    if (open_result!=-EMFILE || failed)
+        fprintf(stderr,"exhausted database: open=%d handle=%p held=%u limit=%llu\n",
+                open_result,(void *)failed,count,(unsigned long long)limit.rlim_cur);
+    assert(open_result==-EMFILE && !failed);
     assert(md_database_step(query)==-EMFILE);
     while (count) close(held[--count]);
     assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    assert(md_database_open_readonly(root,"still-missing.db",&failed)==-ENOENT && !failed);
     sqlite3_reset(query);
     assert(value(db)==1);
     assert(md_database_step(query)==SQLITE_DONE);

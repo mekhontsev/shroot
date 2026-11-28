@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline image boundary checks. No Desktop, network or kernel adaptation."""
 import argparse
-from fixture_executor import add_external_watchdog
+from fixture_executor import FixtureWatchdog, add_external_watchdog
 import base64
 import ctypes
 from contextlib import closing, contextmanager
@@ -127,9 +127,8 @@ class Layout:
         (self.path / 'index.json').write_bytes(encoded({'schemaVersion': 2, 'manifests': descriptors}))
 
 
-class Images(unittest.TestCase):
+class Images(FixtureWatchdog, unittest.TestCase):
     command_timeout = 60
-    external_watchdog = False
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='md-oci-')
@@ -245,16 +244,16 @@ class Images(unittest.TestCase):
         process = subprocess.Popen([BINARY, *map(str, arguments)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             # EVENT_WAIT: staging directory creation; timeout fails the interruption fixture.
-            self.assertTrue(select.select([watch], [], [], 10)[0], 'No publication stage created')
+            self.assertTrue(select.select([watch], [], [], self.wall_timeout(10))[0], 'No publication stage created')
             os.kill(process.pid, signal.SIGSTOP)
             os.waitpid(process.pid, os.WUNTRACED)
             self.assertTrue(list(self.root.glob('.md-image-*')))
             process.kill()
-            process.communicate(timeout=10)
+            process.communicate(timeout=self.wall_timeout(10))
         finally:
             if process.poll() is None:
                 process.kill()
-                process.communicate(timeout=10)
+                process.communicate(timeout=self.wall_timeout(10))
             os.close(watch)
 
     def test_killed_rootfs_import_and_backup_retry_without_partial_publication(self):
@@ -324,9 +323,9 @@ sys.stdin.read()
             self.assertGreaterEqual(pidfd, 0)
             self.assertFalse(select.select([pidfd], [], [], 0)[0])
             owner.kill()
-            owner.communicate(timeout=10)
+            owner.communicate(timeout=self.wall_timeout(10))
             # EVENT_WAIT: pidfd becomes readable on child exit; timeout fails owner-death propagation.
-            self.assertTrue(select.select([pidfd], [], [], 10)[0])
+            self.assertTrue(select.select([pidfd], [], [], self.wall_timeout(10))[0])
             self.assertFalse(self.destination.exists())
         finally:
             if pidfd >= 0: os.close(pidfd)
@@ -334,7 +333,7 @@ sys.stdin.read()
             os.close(reader)
             if owner is not None:
                 if owner.poll() is None: owner.kill()
-                owner.communicate(timeout=10)
+                owner.communicate(timeout=self.wall_timeout(10))
 
     def test_applications_read_guest_paths_and_account_home_without_launch(self):
         entries = [('etc', 'dir', ''), ('etc/passwd', 'file', b'root:x:0:0:root:/root:/bin/sh\n'),
@@ -366,7 +365,7 @@ sys.stdin.read()
         self.run_import(self.layout())
         instance = self.root / 'instance'
         subprocess.run([BINARY, 'create', str(self.destination), str(instance)],
-                       check=True, capture_output=True, timeout=60)
+                       check=True, capture_output=True, timeout=self.wall_timeout(60))
         ready, stop = threading.Event(), threading.Event()
         errors = []
 
@@ -395,17 +394,17 @@ sys.stdin.read()
         thread.start()
         try:
             # EVENT_WAIT: first committed write, not a settling delay.
-            self.assertTrue(ready.wait(10), 'writer did not start')
+            self.assertTrue(ready.wait(self.wall_timeout(10)), 'writer did not start')
             for _ in range(50):
                 result = subprocess.run([BINARY, 'inspect', str(instance)],
-                                        capture_output=True, text=True, timeout=10)
+                                        capture_output=True, text=True, timeout=self.wall_timeout(10))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)['kind'], 'instance')
                 self.assertFalse(errors, errors)
         finally:
             stop.set()
             # EVENT_WAIT: writer completion; failure does not count as cleanup.
-            thread.join(10)
+            thread.join(self.wall_timeout(10))
             self.assertFalse(thread.is_alive(), 'writer did not stop')
         self.assertFalse(errors, errors)
 
@@ -429,7 +428,7 @@ sys.stdin.read()
         self.assertEqual(self.object('d/a'), self.object('d/alias'))
         instance = self.root / 'instance'
         subprocess.run([BINARY, 'create', str(self.destination), str(instance)], check=True,
-                       capture_output=True, timeout=60)
+                       capture_output=True, timeout=self.wall_timeout(60))
         with database(instance / 'namespace.db') as db:
             self.assertEqual(db.execute('SELECT uid,gid,mode FROM objects WHERE object=?',
                                         (self.object('d/a').name,)).fetchone(), expected['d/a'])
@@ -441,7 +440,7 @@ sys.stdin.read()
         layout = self.layout()
         for flags in ([], ['--map-current-user', '--preserve-ownership']):
             result = subprocess.run([BINARY, 'import', str(layout.path), str(self.destination), *flags],
-                                    capture_output=True, timeout=60)
+                                    capture_output=True, timeout=self.wall_timeout(60))
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(self.destination.exists())
 
@@ -613,7 +612,7 @@ sys.stdin.read()
         (self.destination / 'image-config.json').unlink()
         instance = self.root / 'instance'
         result = subprocess.run([BINARY, 'create', str(self.destination), str(instance)],
-                                capture_output=True, text=True, timeout=60)
+                                capture_output=True, text=True, timeout=self.wall_timeout(60))
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(instance.exists())
         self.assertFalse(list(self.root.glob('.md-image-*')))
@@ -707,7 +706,7 @@ sys.stdin.read()
         for name in ('one', 'two'):
             destination = self.root / name
             result = subprocess.run([BINARY, 'create', str(self.destination), str(destination)],
-                                    capture_output=True, text=True, timeout=15)
+                                    capture_output=True, text=True, timeout=self.wall_timeout(15))
             self.assertEqual(result.returncode, 0, result.stderr)
             instances.append(destination / 'objects' / original.name)
         for fifo in instances:
@@ -771,7 +770,7 @@ sys.stdin.read()
 
     def command(self, *args, success=True):
         result = subprocess.run([BINARY, *map(str, args)], capture_output=True, text=True,
-                                timeout=None if self.external_watchdog else self.command_timeout)
+                                timeout=self.wall_timeout(self.command_timeout))
         diagnostic = f'exit={result.returncode}\n{result.stdout}{result.stderr}'
         self.assertGreaterEqual(result.returncode, 0, diagnostic)
         self.assertEqual(result.returncode == 0, success, diagnostic)
@@ -856,7 +855,8 @@ sys.stdin.read()
         self.command('create', self.destination, instance)
         layer_root = self.body('data/file').parent.parent
         check = pathlib.Path(BINARY).with_name('libshroot_guest_test_snapshot.so')
-        result = subprocess.run([check, '--imported', instance, layer_root], capture_output=True, text=True, timeout=60)
+        result = subprocess.run([check, '--imported', instance, layer_root], capture_output=True,
+                                text=True, timeout=self.wall_timeout(60))
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertEqual(self.body('data/file', instance).read_bytes(), b'upper')
         self.assertEqual(self.body('data/file', sibling).read_bytes(), b'lower')
@@ -912,12 +912,12 @@ sys.stdin.read()
                      for path in paths]
         try:
             for process in processes:
-                out, err = process.communicate(timeout=60)
+                out, err = process.communicate(timeout=self.wall_timeout(60))
                 self.assertEqual(process.returncode, 0, out+err)
         finally:
             for process in processes:
                 if process.poll() is None:
-                    process.kill(); process.wait(timeout=10)
+                    process.kill(); process.wait(timeout=self.wall_timeout(10))
                 process.stdout.close(); process.stderr.close()
         self.assertEqual(len(list(pool.iterdir())), 1)
         self.assertEqual(len({self.body('a', path) for path in paths}), 1)

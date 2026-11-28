@@ -136,13 +136,21 @@ int md_fs_result_valid(const struct md_fs_request *request, const struct md_fs_r
     return 1;
 }
 #ifdef MD_USE_LIBC
-long md_fs_receive_reply(int socket, int64_t *delivery_deadline, unsigned timeout_ms,
+static long wait_phase(int fd,short events,int64_t *deadline,unsigned timeout_ms) {
+    if (!*deadline) {
+        long now=md_event_now();
+        if (now<0) return now;
+        *deadline=now+(int64_t)timeout_ms*1000000;
+    }
+    return md_event_wait_fd(fd,events,*deadline);
+}
+long md_fs_receive_reply(int socket,unsigned timeout_ms,
                           const struct md_fs_request *request, struct md_fs_response *out,
                           struct md_fs_reply_view *reply, uint64_t exchange,
                           int (*deliver)(void *, const void *, size_t), void *context) {
     struct md_fs_rights rights = {0};
     long r; int deferred=0;
-    int64_t deadline=*delivery_deadline;
+    int64_t deadline=0;
     size_t capacity=md_fs_reply_capacity(request->operation);
     size_t first=offsetof(struct md_fs_reply,data)+md_fs_reply_chunk(capacity);
     for (;;) {
@@ -159,14 +167,10 @@ long md_fs_receive_reply(int socket, int64_t *delivery_deadline, unsigned timeou
         if (r != -EAGAIN && r != -EINTR) break;
         /* EVENT_WAIT: admitted operation completion or peer shutdown; the
          * handshake timeout must not become a filesystem operation timeout. */
-        r = md_event_wait_fd(socket, POLLIN, deadline); if (r < 0) return r;
+        r = wait_phase(socket,POLLIN,&deadline,timeout_ms); if (r < 0) return r;
     }
     if (r < 0) return r;
-    if (deferred) {
-        long now=md_event_now();
-        if (now<0) { md_fs_close_rights(&rights); return now; }
-        *delivery_deadline=deadline=now+(int64_t)timeout_ms*1000000;
-    }
+    if (deferred) deadline=0;
     if (r<(long)offsetof(struct md_fs_reply,data)) { md_fs_close_rights(&rights); return -EPROTO; }
     if (r>=(long)offsetof(struct md_fs_reply,data) && reply->receipt) {
         if (reply->magic!=MD_FS_MAGIC || reply->version!=MD_FS_VERSION || reply->receipt!=1
@@ -182,7 +186,7 @@ long md_fs_receive_reply(int socket, int64_t *delivery_deadline, unsigned timeou
         for (;;) {
             received=md_fs_receive_receipt(socket,(void *)memory,reply->descriptors,&rights,exchange);
             if (received!=-EAGAIN && received!=-EINTR) break;
-            received=md_event_wait_fd(socket,POLLIN,deadline);
+            received=wait_phase(socket,POLLIN,&deadline,timeout_ms);
             if (received<0) break;
         }
         RAW2(munmap,memory,size);
@@ -203,12 +207,11 @@ long md_fs_receive_reply(int socket, int64_t *delivery_deadline, unsigned timeou
     while (received<reply->size) {
         size_t size=md_fs_reply_chunk(reply->size-received);
         struct md_fs_rights extra={0};
-        /* EVENT_WAIT: the same accepted reply's next chunk; the original call
-         * deadline bounds missing bytes without replaying the request. */
+        /* EVENT_WAIT: one delivery deadline bounds all missing chunks. */
         for (;;) {
             r=md_fs_receive(socket,reply->data+received,size,&extra);
             if (r!=-EAGAIN && r!=-EINTR) break;
-            r=md_event_wait_fd(socket,POLLIN,deadline);
+            r=wait_phase(socket,POLLIN,&deadline,timeout_ms);
             if (r<0) break;
         }
         unsigned unexpected=extra.count; md_fs_close_rights(&extra);
@@ -283,13 +286,12 @@ static long native_call(const char *name,unsigned timeout_ms,const struct md_fs_
     }
     struct sockaddr_un address;
     long size = md_fs_address(name, &address); if (size < 0) return size;
-    long now = md_event_now(); if (now < 0) return now;
-    int64_t deadline = now + (int64_t)timeout_ms * 1000000;
+    int64_t submission_deadline=0;
     long socket = RAW3(socket, AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (socket < 0) return socket;
     long r = RAW3(connect, socket, &address, size);
     if (r == -EINPROGRESS) {
-        r = md_event_wait_fd((int)socket, POLLOUT, deadline);
+        r = wait_phase((int)socket,POLLOUT,&submission_deadline,timeout_ms);
         if (!r) {
             int error = 0; unsigned bytes = sizeof(error);
             r = RAW5(getsockopt, socket, SOL_SOCKET, SO_ERROR, &error, &bytes);
@@ -316,10 +318,10 @@ static long native_call(const char *name,unsigned timeout_ms,const struct md_fs_
                 if (end<0) { exchange=0; r=end; break; }
             }
             exchange=0;
-            r = md_event_wait_fd((int)socket, POLLOUT, deadline); continue;
+            r = wait_phase((int)socket,POLLOUT,&submission_deadline,timeout_ms); continue;
         }
         if (r >= 0) {
-            r = (size_t)r == length ? md_fs_receive_reply((int)socket, &deadline, timeout_ms,
+            r = (size_t)r == length ? md_fs_receive_reply((int)socket,timeout_ms,
                 request, out, &wire->reply, exchange,deliver,context) : -EIO;
         }
         break;
@@ -328,11 +330,14 @@ static long native_call(const char *name,unsigned timeout_ms,const struct md_fs_
             && (request->operation == MD_FS_WATCH_READ || request->operation==MD_FS_GETDENTS)) {
         int copied = deliver ? deliver(context, out->data, out->result.size) : 0;
         struct md_fs_rights none = {0};
+        /* A delivered record starts its receipt exchange. Do not charge work
+         * before delivery to that exchange, or reset its bound on retries. */
+        int64_t receipt_deadline=0;
         long sent;
         for (;;) {
             sent = md_fs_send((int)socket, &copied, sizeof(copied), &none);
             if (sent != -EAGAIN && sent != -EINTR) break;
-            sent = md_event_wait_fd((int)socket, POLLOUT, deadline);
+            sent = wait_phase((int)socket,POLLOUT,&receipt_deadline,timeout_ms);
             if (sent < 0) break;
         }
         if (sent != sizeof(copied)) {
@@ -344,7 +349,7 @@ static long native_call(const char *name,unsigned timeout_ms,const struct md_fs_
             for (;;) {
                 sent = md_fs_receive((int)socket, &committed, sizeof(committed), &rights);
                 if (sent != -EAGAIN && sent != -EINTR) break;
-                sent = md_event_wait_fd((int)socket, POLLIN, deadline);
+                sent = wait_phase((int)socket,POLLIN,&receipt_deadline,timeout_ms);
                 if (sent < 0) break;
             }
             unsigned count = rights.count; md_fs_close_rights(&rights);

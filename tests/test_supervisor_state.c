@@ -477,25 +477,123 @@ static void retained_retirement_shared_parent(void) {
 }
 static void retained_retirement_notice(void) {
     pid_t self=getpid();
-    struct thread parent={.pid=self,.tgid=self},other={.tgid=self+1};
-    struct retained_retirement turn={.actor=&parent};
+    struct thread parent={.pid=self,.tgid=self};
+    struct retained_memory owner={0};
     struct thread **slot=&thread_index[(unsigned)self%THREAD_BUCKETS];
     assert(!*slot && !retained_retirement);
     sigset_t mask,original; sigemptyset(&mask); sigaddset(&mask,SIGCHLD);
     assert(!sigprocmask(SIG_BLOCK,&mask,&original));
-    *slot=&parent; retained_retirement=&turn;
+    *slot=&parent; private_notice_begin(&owner,self);
     const struct timespec immediate={0};
     retained_publish_child_notice(self);
-    assert(sigtimedwait(&mask,NULL,&immediate)==SIGCHLD && !turn.child_notice);
-    turn.stage=1;
+    assert(sigtimedwait(&mask,NULL,&immediate)==SIGCHLD && !owner.child_notice);
+    owner.notice_committed=1;
     retained_publish_child_notice(self); retained_publish_child_notice(self);
-    assert(turn.child_notice && sigtimedwait(&mask,NULL,&immediate)<0 && errno==EAGAIN);
-    turn.child_notice=0; turn.stage=2; turn.actor=&other;
+    assert(owner.child_notice && sigtimedwait(&mask,NULL,&immediate)<0 && errno==EAGAIN);
+    private_notice_end(&owner,1);
+    assert(sigtimedwait(&mask,NULL,&immediate)==SIGCHLD);
+    private_notice_begin(&owner,self+1); owner.notice_committed=1;
     retained_publish_child_notice(self);
-    assert(sigtimedwait(&mask,NULL,&immediate)==SIGCHLD && !turn.child_notice);
-    retained_retirement=NULL; *slot=NULL;
+    assert(sigtimedwait(&mask,NULL,&immediate)==SIGCHLD && !owner.child_notice);
+    private_notice_end(&owner,0); *slot=NULL;
     assert(!sigprocmask(SIG_SETMASK,&original,NULL));
     puts("PASS private-child retirement: only the actual parent's debugger notices wait for private SIGCHLD cleanup");
+}
+/* The peer's ordinary child supplies the exact kernel state normally left by
+ * an adopted private actor. Hold the send across that state, not for a delay. */
+static void child_notice_peer(int fd,pid_t sender,int queued) {
+    sigset_t set; sigemptyset(&set); sigaddset(&set,SIGCHLD);
+    assert(!sigprocmask(SIG_BLOCK,&set,NULL));
+    pid_t child=fork(); assert(child>=0);
+    if (!child) _exit(63);
+    siginfo_t info={0}; struct timespec now={0};
+    assert(!waitid(P_PID,child,&info,WEXITED|WNOWAIT) && info.si_pid==child);
+    char token;
+    assert(write(fd,"a",1)==1 && read(fd,&token,1)==1);
+    int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==63);
+    assert(sigtimedwait(&set,&info,&now)==SIGCHLD && info.si_code==CLD_EXITED && info.si_pid==child);
+    assert(write(fd,"b",1)==1 && read(fd,&token,1)==1);
+    assert(sigtimedwait(&set,&info,&now)==SIGCHLD && info.si_pid==sender);
+    assert(queued ? info.si_code==SI_QUEUE && info.si_value.sival_int==73 : info.si_code==SI_USER);
+    assert(sigtimedwait(&set,&info,&now)<0 && errno==EAGAIN);
+    _exit(0);
+}
+
+static void child_notice_order(void) {
+    int saved_fd=fd_ready; fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd_ready>=0);
+    for (int queued=0;queued<=1;++queued) {
+        int pair[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
+        pid_t self=getpid(),peer=fork(); assert(peer>=0);
+        if (!peer) { close(pair[0]); child_notice_peer(pair[1],self,queued); }
+        close(pair[1]); char token; assert(read(pair[0],&token,1)==1);
+        struct thread recipient={.pid=peer,.tgid=peer,.born=1};
+        struct thread **slot=&thread_index[(unsigned)peer%THREAD_BUCKETS];
+        assert(!*slot); *slot=&recipient;
+        siginfo_t info={.si_signo=SIGCHLD,.si_code=SI_QUEUE};
+        info.si_pid=self; info.si_uid=getuid(); info.si_value.sival_int=73;
+        struct seccomp_data call={.nr=queued ? SYS_rt_sigqueueinfo : SYS_kill,.instruction_pointer=0x1000,
+            .args={peer,SIGCHLD,(uintptr_t)&info}};
+        struct md_entry_channel channel={.state=MD_ENTRY_RUNNING,
+            .call={.number=call.nr,.reserved=MD_ENTRY_EXECUTION_BEGIN}};
+        memcpy(channel.call.args,call.args,sizeof(call.args));
+        struct thread from={.pid=self,.tgid=self,.born=1,.entry={.control=&channel,.admission=1}};
+        struct thread *saved=threads; threads=&from;
+        struct retained_memory owner={0};
+        assert(!retained_retirement && !retained_barrier);
+        retained_barrier=md_task_quiesce_new(native_trace); assert(retained_barrier);
+        private_notice_begin(&owner,peer); owner.notice_committed=1;
+        retained_retirement=calloc(1,sizeof(*retained_retirement)); assert(retained_retirement);
+        retained_retirement->actor=&recipient; retained_retirement->memory=&owner;
+        unsigned long cookie=MD_INTERCEPT_PROCESS;
+        assert(process_call(&from,&call,NULL,&cookie));
+        /* Let an early native grant actually collide with the private signal. */
+        int early=atomic_load(&channel.state)!=MD_ENTRY_RUNNING;
+        if (early) assert(!syscall(call.nr,peer,SIGCHLD,&info));
+        int status;
+        retained_retirement_finish(0);
+        assert(!retained_take(&status,NULL) && !retained_barrier && owner.notice_group==peer);
+        if (!early) assert(atomic_load(&channel.state)==MD_ENTRY_RUNNING);
+        assert(write(pair[0],"r",1)==1 && read(pair[0],&token,1)==1);
+        private_notice_end(&owner,1);
+        assert(!retained_take(&status,NULL));
+        if (!early) {
+            assert(atomic_load(&channel.state)==MD_ENTRY_NATIVE && channel.native.number==call.nr);
+            assert(!memcmp(channel.native.args,call.args,sizeof(call.args)));
+            assert(!retained_retirement_group_ready(peer,0));
+            long result=syscall(channel.native.number,channel.native.args[0],channel.native.args[1],channel.native.args[2]);
+            assert(!process_native_result(&from,result) && retained_retirement_group_ready(peer,0));
+        }
+        assert(write(pair[0],"s",1)==1); close(pair[0]);
+        assert(waitpid(peer,&status,0)==peer && WIFEXITED(status) && !WEXITSTATUS(status));
+        *slot=NULL; threads=saved;
+    }
+    close(fd_ready); fd_ready=saved_fd;
+    puts("PASS private-child retirement: native kill/queued SIGCHLD retain sender and value across exact reap");
+}
+
+static void child_notice_selectors(void) {
+    struct retained_memory owner={0};
+    struct thread target={.pid=96,.tgid=87,.born=1};
+    struct thread **slot=&thread_index[target.pid%THREAD_BUCKETS];
+    assert(!*slot); *slot=&target;
+    private_notice_begin(&owner,target.tgid);
+    const struct seccomp_data calls[]={
+        {.nr=SYS_tkill,.args={96,SIGCHLD}}, {.nr=SYS_tgkill,.args={87,96,SIGCHLD}},
+        {.nr=SYS_rt_tgsigqueueinfo,.args={87,96,SIGCHLD,0x8000}},
+        {.nr=SYS_kill,.args={0,SIGCHLD}}, {.nr=SYS_kill,.args={(uint64_t)-1,SIGCHLD}},
+        {.nr=SYS_pidfd_send_signal,.args={12,SIGCHLD,0,0}}};
+    for (size_t i=0;i<sizeof(calls)/sizeof(*calls);++i) {
+        struct thread caller={.pid=101,.tgid=101,.born=1};
+        struct user_pt_regs regs={0}; unsigned long cookie=MD_INTERCEPT_PROCESS;
+        assert(process_call(&caller,&calls[i],&regs,&cookie));
+        assert(caller.process_op.child_notice_wait.list && !caller.process_op.child_notice_target);
+        assert(!memcmp(&caller.execution.request,&calls[i],sizeof(calls[i])));
+        process_notice_discard(&caller);
+        assert(!caller.process_op.child_notice_wait.list && retained_child_send_begin(&caller,102));
+        process_notice_discard(&caller);
+    }
+    private_notice_end(&owner,0); *slot=NULL;
+    puts("PASS private-child retirement: directed, group and pidfd send admission, unrelated recipient and cancellation");
 }
 static int wait_test_hidden,wait_test_done,wait_test_admitted=1;
 static pid_t wait_test_last;
@@ -4531,6 +4629,15 @@ static void process_signal_admission(void) {
         assert(!memcmp(channel.call.args,call.args,sizeof(call.args)));
         if (!shared) {
             assert(fd_resume_calls==1 && !caller.entry.effect);
+            call.args[group+1]=SIGCHLD; regs.regs[group+1]=SIGCHLD;
+            caller.kernel_stopped=1;
+            assert(process_call(&caller,&call,&regs,&cookie));
+            assert(fd_resume_calls==2 && caller.phase==IDLE && !caller.kernel_stopped);
+            assert(!caller.process_op.child_notice_target && caller.process_op.child_notice_continued==target.tgid);
+            assert(retained_retirement_member(&caller,target.tgid));
+            call.args[group+1]=SIGUSR1; regs.regs[group+1]=SIGUSR1;
+            assert(process_call(&caller,&call,&regs,&cookie));
+            assert(fd_resume_calls==3 && !caller.process_op.child_notice_continued);
         } else if (translated || restricted) {
             assert(caller.entry.effect==(translated ? process_entry_complete : entry_complete));
             assert(channel.native.number==call.nr && channel.native.args[0]==(unsigned)target.pid);
@@ -9204,6 +9311,8 @@ int main(void) {
     native_uid=getuid();
     md_page_size=(size_t)sysconf(_SC_PAGESIZE);
     signal_sender_credentials();
+    child_notice_order();
+    child_notice_selectors();
     terminal_cleanup_broker();
     deferred_continuations();
     entry_mapping_cancellation();

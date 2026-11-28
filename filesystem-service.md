@@ -227,7 +227,9 @@ limit and the wire chunk size; an impossible length does not start a continuatio
 wait. Every received descriptor is either transferred to the caller
 or closed, including error and malformed-message paths.
 
-The service accepts a bounded batch into at most 32 active connections. An idle
+The service owns at most 32 active connections. Each readiness turn services
+existing peers before accepting one new connection. At capacity the listener
+leaves additional connections in the kernel backlog until a slot becomes free. An idle
 peer cannot block other peers: readiness is event-driven, and each accepted
 connection has a failure deadline. Store metadata operations serialize through
 the inode model's kernel-lock gate before entering SQLite, including when
@@ -258,6 +260,19 @@ Client waits use the shared freestanding `event_wait.c` monotonic absolute
 deadline primitive, including EINTR handling. Server
 waits observe listener, request/reply, client-close and stop-FD readiness, with peer expiry. These
 are event waits with failure bounds, not readiness polling or settling delays.
+Submitting the request and receiving the reply have separate bounds. A
+blocked delivery starts one deadline for the reply, including all chunks and
+descriptors; an interrupted wait does not renew it. A ready phase does not
+need a clock read. Directory and watch reads that require a copy acknowledgement
+have a separate bounded receipt exchange after delivery. Time spent obtaining the record
+does not exhaust the confirmation budget. Retries do not renew either
+deadline, and a missing confirmation never authorizes replay.
+
+A validated socket request that may need the unopened IPC credential registry
+receives the existing pending-admission record before dispatch. Another
+live owner's gate or SQLite setup can take longer than the
+transport handshake. The client then waits for the operation or peer closure.
+An already-open registry needs no extra message.
 
 Startup reserves the local socket address before touching the store. The socket
 accepts no connections until the namespace is ready. A failed startup releases

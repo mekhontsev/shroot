@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import zlib
 
 from client_fixture import archive_fixture, installed_resolver
+from fixture_executor import FixtureWatchdog, add_external_watchdog
 from rootfs_oci_fixture import write_layout
 
 BUILD = None
@@ -52,7 +53,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if (self.path.endswith(fixture.layer_digest) or self.path == "/archive") and fixture.pause_payload:
             fixture.payload_entered.set()
-            fixture.payload_release.wait(15)
+            fixture.payload_release.wait(fixture.watchdog.wall_timeout(15))
         try:
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
@@ -60,6 +61,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class RegistryTest(unittest.TestCase):
+    watchdog = FixtureWatchdog()
+
     @classmethod
     def setUpClass(cls):
         cls.trust = tempfile.TemporaryDirectory(prefix="shroot-registry-ca-")
@@ -69,7 +72,7 @@ class RegistryTest(unittest.TestCase):
                         "-keyout", str(cls.key), "-out", str(cls.cert), "-days", "1",
                         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
                         "-addext", "basicConstraints=critical,CA:TRUE"],
-                       check=True, capture_output=True, timeout=30)
+                       check=True, capture_output=True, timeout=cls.watchdog.wall_timeout(30))
 
     @classmethod
     def tearDownClass(cls):
@@ -180,7 +183,8 @@ class RegistryTest(unittest.TestCase):
         return 404, [], b""
 
     def call(self, *args, code=0):
-        result = subprocess.run(self.cli + list(map(str, args)), capture_output=True, text=True, timeout=30)
+        result = subprocess.run(self.cli + list(map(str, args)), capture_output=True, text=True,
+                                timeout=self.watchdog.wall_timeout(30))
         self.assertEqual(result.returncode, code, result.stdout + result.stderr + repr(self.requests))
         return result.stdout
 
@@ -290,7 +294,8 @@ class RegistryTest(unittest.TestCase):
         self.call("install", reference, "--name", "test", "--ca-directory", self.cert.parent,
                   "--replace-resolver", resolver)
         store = json.loads(self.call("resolve", "test"))["store"]
-        self.assertEqual(installed_resolver(BUILD, store, self.root / "etc-test"), resolver)
+        self.assertEqual(installed_resolver(BUILD, store, self.root / "etc-test",
+                                           timeout=self.watchdog.wall_timeout(30)), resolver)
         self.call("exec", "test", "--", "/bin/client-guest", "exit42", code=42)
 
     def test_certificate_verification_and_no_plaintext_redirect(self):
@@ -366,15 +371,15 @@ class RegistryTest(unittest.TestCase):
         self.pause_payload = True
         process = subprocess.Popen(self.cli + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            self.assertTrue(self.payload_entered.wait(10), "download did not reach the payload")
+            self.assertTrue(self.payload_entered.wait(self.watchdog.wall_timeout(10)), "download did not reach the payload")
             process.send_signal(signal.SIGTERM)
-            output, error = process.communicate(timeout=5)
+            output, error = process.communicate(timeout=self.watchdog.wall_timeout(5))
             self.assertNotEqual(process.returncode, 0, output + error)
         finally:
             self.payload_release.set()
             if process.poll() is None:
                 process.kill()
-            process.communicate(timeout=5)
+            process.communicate(timeout=self.watchdog.wall_timeout(5))
         self.pause_payload = False
 
     def test_cancelled_rootfs_download_releases_anonymous_file_and_name(self):
@@ -396,6 +401,7 @@ class RegistryTest(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("build", type=Path)
-    args, rest = parser.parse_known_args()
+    add_external_watchdog(parser)
+    args, rest = parser.parse_known_args(namespace=RegistryTest.watchdog)
     BUILD = args.build.resolve()
     unittest.main(argv=[__file__] + rest)

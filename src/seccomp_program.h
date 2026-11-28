@@ -13,7 +13,9 @@ int md_seccomp_program_eval(const struct sock_fprog *,const struct seccomp_data 
 int md_seccomp_program_constant(const struct sock_fprog *,int number,uint32_t arch,uint32_t *);
 enum { MD_SECCOMP_CACHE_WORDS=8 };
 struct md_seccomp_cache { uint64_t allow[MD_SECCOMP_CACHE_WORDS]; };
-void md_seccomp_cache_build(struct md_seccomp_cache *,const struct sock_fprog *,const struct md_seccomp_cache *parent);
+/* Build the chain cache; return true only if this program itself is plain
+ * ALLOW without assuming any input fields. Not a substitute for verification. */
+int md_seccomp_cache_build(struct md_seccomp_cache *,const struct sock_fprog *,const struct md_seccomp_cache *parent);
 int md_seccomp_cache_allows(const struct md_seccomp_cache *,const struct seccomp_data *);
 uint32_t md_seccomp_policy_merge(uint32_t older,uint32_t newer);
 /* Read-only peer representation. Parents may live in an older retained mapping;

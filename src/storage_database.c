@@ -53,7 +53,21 @@ static int retained_path(const char *path,const char **name) {
  * Its open/stat callbacks have no VFS argument. Lend the directory only for
  * the duration of a private file operation; default VFS calls retain their
  * previous hooks even if the filename happens to have the same spelling. */
-static _Thread_local int active_directory=-1;
+struct directory_scope { int root, exhaustion; };
+static _Thread_local struct directory_scope active={.root=-1};
+static struct directory_scope enter_directory(int root) {
+    struct directory_scope saved=active;
+    active=(struct directory_scope){.root=root};
+    return saved;
+}
+static int leave_directory(struct directory_scope saved,int rc) {
+    /* The Unix VFS may retry a failed create as read-only. If no file
+     * was created, ENOENT from that lookup is not why creation failed. */
+    if (active.exhaustion && errno==ENOENT && ((rc&255)==SQLITE_CANTOPEN || (rc&255)==SQLITE_IOERR))
+        errno=active.exhaustion;
+    active=saved;
+    return rc;
+}
 static sqlite3_vfs *unix_vfs;
 static int (*unix_open)(const char *,int,int);
 static int (*unix_stat)(const char *,struct stat *);
@@ -69,66 +83,63 @@ static struct directory_file *directory_file(sqlite3_file *file) {
 }
 static int directory_open(const char *path,int flags,int mode) {
     const char *name;
-    if (active_directory>=0 && retained_target(path,&name)==active_directory)
-        return openat(active_directory,name ? name : ".",flags,(mode_t)mode);
+    if (active.root>=0 && retained_target(path,&name)==active.root) {
+        int fd=openat(active.root,name ? name : ".",flags,(mode_t)mode);
+        if (fd>=0) active.exhaustion=0;
+        else if ((flags&O_CREAT) && (errno==EMFILE || errno==ENFILE)) active.exhaustion=errno;
+        return fd;
+    }
     return unix_open(path,flags,mode);
 }
 static int directory_stat(const char *path,struct stat *st) {
     const char *name;
-    if (active_directory>=0 && path && retained_path(path,&name)==active_directory)
-        return fstatat(active_directory,name,st,0);
+    if (active.root>=0 && path && retained_path(path,&name)==active.root)
+        return fstatat(active.root,name,st,0);
     return unix_stat(path,st);
 }
 static int directory_unlink(const char *path) {
     const char *name;
-    if (active_directory>=0 && retained_path(path,&name)==active_directory)
-        return unlinkat(active_directory,name,0);
+    if (active.root>=0 && retained_path(path,&name)==active.root)
+        return unlinkat(active.root,name,0);
     return unix_unlink(path);
 }
 static int retained_delete(sqlite3_vfs *vfs,const char *path,int sync) {
     const char *name;
-    int saved=active_directory; active_directory=retained_path(path,&name);
-    int rc=unix_vfs->xDelete(vfs,path,sync);
-    active_directory=saved; return rc;
+    struct directory_scope saved=enter_directory(retained_path(path,&name));
+    return leave_directory(saved,unix_vfs->xDelete(vfs,path,sync));
 }
 static int directory_close(sqlite3_file *file) {
     struct directory_file *f=directory_file(file);
-    int saved=active_directory; active_directory=f->root;
+    struct directory_scope saved=enter_directory(f->root);
     file->pMethods=f->original;
-    int rc=file->pMethods->xClose(file);
-    active_directory=saved; return rc;
+    return leave_directory(saved,file->pMethods->xClose(file));
 }
 static int directory_shm(sqlite3_file *file,int page,int size,int extend,void volatile **out) {
     struct directory_file *f=directory_file(file);
-    int saved=active_directory; active_directory=f->root;
-    int rc=f->original->xShmMap(file,page,size,extend,out);
-    active_directory=saved; return rc;
+    struct directory_scope saved=enter_directory(f->root);
+    return leave_directory(saved,f->original->xShmMap(file,page,size,extend,out));
 }
 static int directory_shm_unmap(sqlite3_file *file,int remove) {
     struct directory_file *f=directory_file(file);
-    int saved=active_directory; active_directory=f->root;
-    int rc=f->original->xShmUnmap(file,remove);
-    active_directory=saved; return rc;
+    struct directory_scope saved=enter_directory(f->root);
+    return leave_directory(saved,f->original->xShmUnmap(file,remove));
 }
 static int directory_sync(sqlite3_file *file,int flags) {
     struct directory_file *f=directory_file(file);
-    int saved=active_directory; active_directory=f->root;
-    int rc=f->original->xSync(file,flags);
-    active_directory=saved; return rc;
+    struct directory_scope saved=enter_directory(f->root);
+    return leave_directory(saved,f->original->xSync(file,flags));
 }
 static int directory_control(sqlite3_file *file,int op,void *arg) {
     struct directory_file *f=directory_file(file);
     if (op!=SQLITE_FCNTL_HAS_MOVED) return f->original->xFileControl(file,op,arg);
-    int saved=active_directory; active_directory=f->root;
-    int rc=f->original->xFileControl(file,op,arg);
-    active_directory=saved; return rc;
+    struct directory_scope saved=enter_directory(f->root);
+    return leave_directory(saved,f->original->xFileControl(file,op,arg));
 }
 static int retained_open(sqlite3_vfs *vfs,const char *path,sqlite3_file *file,int flags,int *out) {
     const char *name;
     int root=path ? retained_path(path,&name) : -1;
-    int saved=active_directory; active_directory=root;
-    int rc=unix_vfs->xOpen(vfs,path,file,flags,out);
-    active_directory=saved;
+    struct directory_scope saved=enter_directory(root);
+    int rc=leave_directory(saved,unix_vfs->xOpen(vfs,path,file,flags,out));
     const sqlite3_io_methods *io=file->pMethods;
     if (rc==SQLITE_OK && root>=0 && io && io->iVersion>=1 && io->iVersion<=3) {
         struct directory_file *f=directory_file(file);

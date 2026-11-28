@@ -16,8 +16,6 @@
 
 enum wait_result { READY, EMPTY, ERROR };
 static unsigned calls, counts[2][3];
-/* Bound missing child events, not the throughput of a progressing trace. */
-static void progress(void) { alarm(30); }
 pid_t __real_wait4(pid_t, int *, int, struct rusage *);
 pid_t __wrap_wait4(pid_t pid, int *status, int options, struct rusage *usage) {
     calls++;
@@ -49,11 +47,9 @@ static void cancel_collected(void) {
         assert(!ptrace(PTRACE_SETOPTIONS,pid,0,PTRACE_O_TRACEEXIT|PTRACE_O_EXITKILL));
         assert(!ptrace(PTRACE_CONT,pid,0,0));
         siginfo_t info={0};
-        /* EVENT_WAIT: observe but do not consume this exact EXIT stop.
-         * The fixture alarm bounds a missing terminal event. */
+        /* EVENT_WAIT: observe but do not consume this exact EXIT stop. */
         assert(!waitid(P_PID,pid,&info,WSTOPPED|WNOWAIT|__WALL));
         assert(info.si_code==CLD_TRAPPED && info.si_status==(SIGTRAP|(PTRACE_EVENT_EXIT<<8)));
-        progress();
         md_task_wait_track(&state,&members[i],pid);
     }
     state.directed=64;
@@ -72,7 +68,7 @@ static void cancel_collected(void) {
         /* SIGKILL may invalidate an already collected EXIT stop. Only
          * the final wait status counts as reaping that exact child. */
         if (WIFSTOPPED(status)) assert(!ptrace(PTRACE_CONT,pid,0,0) || errno==ESRCH);
-        else { assert(WIFEXITED(status) || WIFSIGNALED(status)); children[i]=0; ++reaped; progress(); }
+        else { assert(WIFEXITED(status) || WIFSIGNALED(status)); children[i]=0; ++reaped; }
     }
     assert(reaped==CHILDREN && !state.pending_count);
     puts("PASS collected cancellation: terminal batch drained before blocking reap");
@@ -96,9 +92,8 @@ int main(int argc,char **argv) {
     pid_t parent=getpid();
     struct timespec started,ended;
     assert(!clock_gettime(CLOCK_MONOTONIC,&started));
-    progress();
     if (cancel) {
-        cancel_collected(); alarm(0); close(fd); return 0;
+        cancel_collected(); close(fd); return 0;
     }
     int gate[2]; assert(!pipe(gate));
     for (unsigned i=0;i<total;i++) {
@@ -111,7 +106,6 @@ int main(int argc,char **argv) {
             for (unsigned j=0;j<requests;j++) syscall(SYS_getpid);
             _exit(20+i);
         }
-        progress();
     }
     struct md_task_wait state={0};
     struct md_task_wait_member members[CAPACITY]={0};
@@ -139,8 +133,7 @@ int main(int argc,char **argv) {
             for (unsigned i=0;i<32;i++) assert(!md_task_wait_ready(&state,&status,NULL,0));
             assert(calls==before);
             struct pollfd item={fd,POLLIN,0};
-            /* EVENT_WAIT: blocked SIGCHLD invalidates the drained observation;
-             * the alarm bounds missing notification or unreaped children. */
+            /* EVENT_WAIT: blocked SIGCHLD invalidates the drained observation. */
             int ready;
             do { ready=poll(&item,1,-1); } while (ready<0 && errno==EINTR);
             assert(ready==1 && (item.revents&POLLIN));
@@ -161,7 +154,6 @@ int main(int argc,char **argv) {
         }
         seen[i]++; stops++;
         if (!(stops%2048)) {
-            progress();
             printf("READY wait progress: stops=%u",stops);
             print_queries(); putchar('\n');
         }
@@ -175,12 +167,11 @@ int main(int argc,char **argv) {
             int status; assert(waitpid(children[i],&status,__WALL)==children[i]
                 && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
             md_task_wait_untrack(&state,&members[i]);
-            progress();
         }
     }
     close(gate[0]); close(gate[1]);
     if (argc==1) cancel_collected();
-    alarm(0); close(fd);
+    close(fd);
     assert(!clock_gettime(CLOCK_MONOTONIC,&ended));
     double elapsed=ended.tv_sec-started.tv_sec+(ended.tv_nsec-started.tv_nsec)/1e9;
     printf("PASS live wait collection: children=%u stops=%u empty=%u",exited,stops,empty);

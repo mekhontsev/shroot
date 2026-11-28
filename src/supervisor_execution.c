@@ -736,6 +736,7 @@ static int wait_service_ready(const struct thread *t) {
  * caller's registers, signal mask or execution transport. */
 static enum execution_continuation execution_complete(struct thread *t,long value) {
     CHECK(t->phase==DISPATCHING && !t->control.pending);
+    if (t->process_op.child_notice_target) t->process_op.child_notice_target=0;
     task_wait_complete(t,value);
     if (t->execution.request.nr==SYS_chroot && !value) {
         root_changes++;
@@ -1468,7 +1469,7 @@ void execution_publish(struct thread *t,int resuming) {
 void resume(pid_t pid, int sig) {
     struct thread *t = thread(pid);
     if (t->resume_lost) return;
-    if (retained_task_held(t)) return;
+    if (retained_task_held(t) || t->process_op.child_notice_wait.list) return;
     if (t->phase==IDLE && t->seccomp.trace.stage==GUEST_TRACE_DISPATCH)
         t->seccomp.trace.stage=GUEST_TRACE_NONE;
     if (!t->signals.host_blocked && t->phase==IDLE && t->entered && t->signals.pending) {

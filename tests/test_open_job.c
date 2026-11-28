@@ -26,8 +26,7 @@ pid_t __real_fork(void);
 pid_t __wrap_fork(void) {
     pid_t child=__real_fork();
     if (!child && fork_gate>=0) {
-        /* EVENT_WAIT: the test releases this child only after its owner dies.
-         * The outer alarm bounds a missing acknowledgement. */
+        /* EVENT_WAIT: the test releases this child only after its owner dies. */
         char byte;
         ssize_t count;
         do { count=read(fork_gate,&byte,1); } while (count<0 && errno==EINTR);
@@ -142,7 +141,11 @@ static void initial_readiness(void) {
     struct md_open_job job={0};
     assert(!start(&job,pin,O_RDONLY|O_NONBLOCK,completion));
     struct md_open_observation opened={0};
-    int reader=md_open_job_finish(&job,wait_child(job.pid),&opened);
+    int status=wait_child(job.pid);
+    int reader=md_open_job_finish(&job,status,&opened);
+    if (reader<0 || !opened.initial_reader)
+        fprintf(stderr,"initial FIFO read: fd/result=%d helper_status=%#x initial_reader=%u writers=%u\n",
+            reader,status,opened.initial_reader,opened.writers);
     assert(reader>=0 && opened.initial_reader);
     struct md_fifo_readiness *gate=md_fifo_readiness_new(control,opened.writers);
     assert(gate && !md_fifo_readiness_attach(gate,reader));
@@ -204,7 +207,7 @@ static void interrupted_open(void) {
     puts("PASS FIFO interruption: before start, while waiting, after peer admission, no phantom endpoint");
 }
 int main(void) {
-    setbuf(stdout,NULL); alarm(60);
+    setbuf(stdout,NULL);
     /* A hosting runtime may lazily retain a process-scoped descriptor channel.
      * Establish it before measuring per-operation descriptor conservation. */
     initial_readiness();

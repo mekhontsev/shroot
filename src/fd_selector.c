@@ -93,11 +93,37 @@ int md_fd_selector_target(const struct md_fd_selector *a,int fd,unsigned instruc
     if (!a || fd< -1 || !instructions || instructions>4096) return -EINVAL;
     return a->instructions+instructions+4>MD_FD_SELECTOR_BUDGET ? -1 : fd;
 }
-int md_fd_selector_installed(struct md_fd_selector *a,unsigned kind,int fd,unsigned instructions) {
+unsigned md_fd_selector_width(const struct md_fd_selector *a,unsigned kind,int fd) {
+    if (fd<0 || !a || kind>=MD_FD_SELECTOR_KINDS || kind==MD_FD_SELECTOR_POLL || !a->bits[kind]) return 1;
+    unsigned slot=(unsigned)fd&MD_FD_SELECTOR_MASK;
+    unsigned byte=slot/8;
+    const unsigned char *bits=a->bits[kind];
+    unsigned prior=bits[byte] & ~(1U<<(slot%8));
+    if (!prior) return 1;
+    unsigned run=byte%(MD_FD_SELECTOR_RUN/8);
+    int left=byte && bits[byte-1]==0xff, right=byte+1<BYTES && bits[byte+1]==0xff;
+    /* A second active byte beside a full one indicates a dense FD run.
+     * Limit speculative coverage to their shared aligned block. */
+    if (left || right) {
+        uint32_t other;
+        memcpy(&other,bits+((byte-run)^(MD_FD_SELECTOR_RUN/8)),sizeof(other));
+        if (other==UINT32_MAX) return MD_FD_SELECTOR_WORD;
+    }
+    if ((left && run) || (right && run+1<MD_FD_SELECTOR_RUN/8)) return MD_FD_SELECTOR_RUN;
+    return ((prior&(prior-1)) || left || right) ? MD_FD_SELECTOR_WINDOW : 1;
+}
+int md_fd_selector_installed_window(struct md_fd_selector *a,unsigned kind,int fd,unsigned width,unsigned instructions) {
+    if (!md_fd_selector_valid_width(kind,fd,width)) return -EINVAL;
     if (!instructions || instructions>4096) return -EINVAL;
     int error=md_fd_selector_mark(a,kind,fd);
     /* Linux charges four extra instructions for each ancestor filter. Count
      * only completed installations, never queries or a failed TSYNC attempt. */
-    if (!error) a->instructions+=instructions+4;
+    if (!error) {
+        if (width>1) memset(a->bits[kind]+(((unsigned)fd&MD_FD_SELECTOR_MASK)&~(width-1))/8,0xff,width/8);
+        a->instructions+=instructions+4;
+    }
     return error;
+}
+int md_fd_selector_installed(struct md_fd_selector *a,unsigned kind,int fd,unsigned instructions) {
+    return md_fd_selector_installed_window(a,kind,fd,1,instructions);
 }

@@ -60,7 +60,7 @@ set_tests_properties(benchmark_signal_checkpoint PROPERTIES LABELS benchmark TIM
 shroot_component(lwip_context test_lwip_context)
 add_test(NAME component_os_info COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_os_info.py" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(component_os_info PROPERTIES LABELS component TIMEOUT 30)
+set_tests_properties(component_os_info PROPERTIES LABELS integration TIMEOUT 30)
 foreach(case signals uts mapping ipc registry network route route-lifetimes socket-filter ethernet
         tc endpoint nft launch private-loopback ipv6 tun ownership)
     shroot_component(task_resources_${case} test_task_resources --case ${case})
@@ -73,6 +73,7 @@ endforeach()
 shroot_component(elf test_elf @WORK@/elf)
 shroot_component(rpc test_rpc @WORK@/rpc)
 shroot_component(rpc_directory_cursor test_rpc --directory-cursor)
+shroot_component(rpc_cursor_confirmation test_rpc --cursor-confirmation @WORK@/rpc)
 shroot_component(rpc_reply_framing test_rpc --reply-framing)
 foreach(case namespace native paths metadata recovery)
     shroot_component(inodes_${case} test_inodes @WORK@/store --case ${case})
@@ -99,7 +100,7 @@ endfunction()
 shroot_unittests(library)
 shroot_unittests(oci)
 set(client_cases api cli attachments lifetime network)
-foreach(case IN LISTS client_cases)
+foreach(case IN ITEMS ${client_cases} filter_budget)
     add_test(NAME client_runtime_${case} COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_client_runtime.py" "${CMAKE_CURRENT_BINARY_DIR}" --case ${case})
     set_tests_properties(client_runtime_${case} PROPERTIES LABELS integration TIMEOUT 180)
@@ -124,6 +125,10 @@ add_test(NAME native_suite COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_suite.py" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(native_suite PROPERTIES LABELS integration TIMEOUT 180)
 add_dependencies(shroot-check-fixtures debugger_guest test_signal_delivery test_svc_machine_signal)
+add_dependencies(shroot-check-fixtures test_fixture_terminal)
+add_test(NAME fixture_terminal COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fixture_terminal.py" $<TARGET_FILE:test_fixture_terminal>)
+set_tests_properties(fixture_terminal PROPERTIES LABELS transport TIMEOUT 30)
 set(nested_runner "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nested_runtime.py")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${nested_runner}")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${nested_runner}"

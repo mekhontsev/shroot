@@ -764,8 +764,8 @@ static void memory_access_protected_child(enum mm_departure departure,const char
         assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==owner);
         close(parent[1]); close(child[0]);
         unsigned char event=1;
-        /* EVENT_WAIT: the fixture parent controls capture/protection boundaries;
-         * its alarm and PDEATHSIG terminate a failed rendezvous. */
+        /* EVENT_WAIT: the parent advances each capture phase; PDEATHSIG ends the
+         * child's wait if the runner terminates the parent. */
         assert(read(parent[0],&event,1)==1);
         assert(!prctl(PR_SET_DUMPABLE,0));
         *memory=37; assert(write(child[1],&event,1)==1);
@@ -810,7 +810,6 @@ static void memory_access_protected_child(enum mm_departure departure,const char
     md_memory_release(m); close(parent[1]); close(child[0]); assert(!munmap(memory,4096));
 }
 int main(int argc,char **argv) {
-    alarm(30);
     if (argc==4 && !strcmp(argv[1],"--mm-replaced")) {
         char byte=1;
         /* EVENT_WAIT: keep the new image alive until the old mm has been read. */

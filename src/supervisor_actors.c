@@ -453,8 +453,8 @@ static void task_action_call_complete(long result,int retry) {
         if (owner->pid_filter) {
             for (struct thread *peer=threads;peer;peer=peer->next)
                 if (peer->pid && peer->tgid==actor->tgid) peer->process_op.filter=1;
-        } else result=md_fd_selector_installed(owner->group,owner->kind,
-            owner->selector_number,owner->selector_instructions);
+        } else result=md_fd_selector_installed_window(owner->group,owner->kind,
+            owner->selector_number,owner->selector_width,owner->selector_instructions);
         if (!result) for (struct thread *peer=threads;peer;peer=peer->next)
             if (peer->pid && peer->tgid==actor->tgid) cooperative_routes_publish(peer);
     }
@@ -605,15 +605,24 @@ static void task_action_call_start(struct task_action *owner) {
             memcpy(image->code.code,program.code,program.count*sizeof(*program.code));
             error=md_task_filter_begin_program(&owner->filter,native_trace,actor->pid,boundary,
                 &saved,abi.task_call,abi.task_return,image,address);
-        } else error=md_fd_filter_build(owner->kind,owner->number,&gates,&image->code);
-        if (!error && !owner->pid_filter) {
-            owner->selector_instructions=md_fd_filter_instructions(&image->code);
-            owner->selector_number=md_fd_selector_target(owner->group,owner->number,owner->selector_instructions);
-            if (owner->selector_number< -1) error=owner->selector_number;
+        } else {
+            owner->selector_width=md_fd_selector_width(owner->group,owner->kind,owner->number);
+            error=md_fd_filter_build_window(owner->kind,owner->number,owner->selector_width,&gates,&image->code);
+            if (!error) {
+                owner->selector_instructions=md_fd_filter_instructions(&image->code);
+                owner->selector_number=md_fd_selector_target(owner->group,owner->number,owner->selector_instructions);
+                if (owner->selector_number< -1) error=owner->selector_number;
+                else if (owner->selector_number!=owner->number) {
+                    owner->selector_width=1;
+                    error=md_fd_filter_build(owner->kind,-1,&gates,&image->code);
+                    if (!error) owner->selector_instructions=md_fd_filter_instructions(&image->code);
+                }
+            }
+            if (!error) {
+                error=md_task_filter_begin_program(&owner->filter,native_trace,actor->pid,boundary,
+                    &saved,abi.task_call,abi.task_return,image,address);
+            }
         }
-        if (!error && !owner->pid_filter) error=md_task_filter_begin(&owner->filter,native_trace,actor->pid,boundary,
-            &saved,abi.task_call,abi.task_return,span.data,address,owner->kind,owner->selector_number,&gates);
-        if (!error && !owner->pid_filter) owner->selector_instructions=md_fd_filter_instructions(&image->code);
     }
     if (error && owner->filter.task.stage) {
         CHECK(error==-ESRCH); actor->resume_lost=1; return;
@@ -716,7 +725,7 @@ int task_action_borrowable(struct thread *p,struct thread *requester) {
      * Never borrow an active worker,
      * mutation or newborn awaiting its first stop. */
     int continuation=p->kernel_stopped || (p->entry.control && !p->entry.effect && !p->entry.stop.resume);
-    int waiter=continuation && (task_files_queued(p)
+    int waiter=continuation && (p->process_op.child_notice_wait.list || task_files_queued(p)
         || (p->action && !task_action_call(p->action)->stage));
     int mapping_active=p->memory_op.mapping
         && md_fd_order_state(&p->memory_op.mapping->files)!=MD_RESOURCE_ORDER_QUEUED;
@@ -1199,6 +1208,7 @@ int task_action_event(pid_t pid,int status,const struct rusage *usage) {
             result=md_task_filter_retry_all(&owner->filter,image,owner->kind,&gates);
             if (result!=-ENOMEM) {
                 owner->selector_number=-1;
+                owner->selector_width=1;
                 owner->selector_instructions=md_fd_filter_instructions(&image->code);
                 if (result) { CHECK(result==-ESRCH); t->resume_lost=1; }
                 else t->kernel_stopped=0;

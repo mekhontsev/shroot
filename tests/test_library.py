@@ -14,12 +14,13 @@ import unittest
 import uuid
 
 from client_fixture import archive_fixture, installed_resolver
+from fixture_executor import FixtureWatchdog, add_external_watchdog
 from rootfs_oci_fixture import write_layout
 
 BUILD = None
 
 
-class LibraryTest(unittest.TestCase):
+class LibraryTest(FixtureWatchdog, unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="shroot-library-")
         self.addCleanup(self.temporary.cleanup)
@@ -32,7 +33,7 @@ class LibraryTest(unittest.TestCase):
 
     def command(self, *args, code=0, env=None, cwd=None, error=None):
         result = subprocess.run(self.cli + [str(arg) for arg in args], text=True,
-                                capture_output=True, timeout=30, env=env, cwd=cwd)
+                                capture_output=True, timeout=self.wall_timeout(30), env=env, cwd=cwd)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         if error is not None:
             self.assertIn(str(error), result.stderr)
@@ -149,7 +150,7 @@ class LibraryTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.call("install", self.archive, "--rootfs", "--name", name, *args)
                 store = json.loads(self.call("resolve", name))["store"]
-                self.assertEqual(installed_resolver(BUILD, store, self.root / name), expected)
+                self.assertEqual(installed_resolver(BUILD, store, self.root / name, timeout=self.wall_timeout(30)), expected)
         self.assertEqual(len(list((self.library / "images").iterdir())), 1)
 
     def test_install_rejects_conflicting_resolver_options(self):
@@ -167,7 +168,7 @@ class LibraryTest(unittest.TestCase):
         self.call("install", layout, "--oci", "--name", "a", "--replace-resolver", resolver)
         self.call("install", layout, "--oci", "--name", "b")
         store = json.loads(self.call("resolve", "a"))["store"]
-        self.assertEqual(installed_resolver(BUILD, store, self.root / "etc-a"), resolver)
+        self.assertEqual(installed_resolver(BUILD, store, self.root / "etc-a", timeout=self.wall_timeout(30)), resolver)
         self.assertEqual(len(list((self.library / "layers").iterdir())), 1)
         self.call("remove", "a")
         self.call("prune")
@@ -329,18 +330,18 @@ class LibraryTest(unittest.TestCase):
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                self.assertTrue(selector.select(10), "guest readiness")
+                self.assertTrue(selector.select(self.wall_timeout(10)), "guest readiness")
                 self.assertEqual(os.read(process.stdout.fileno(), 6), b"ready\n")
             self.call("remove", "held", code=1)
             process.terminate()
-            output, error = process.communicate(timeout=10)
+            output, error = process.communicate(timeout=self.wall_timeout(10))
             self.assertIn(process.returncode, (143, 0), (output, error))
             self.call("remove", "held")
             self.call("prune")
         finally:
             if process.poll() is None:
                 process.terminate()
-                process.communicate(timeout=10)
+                process.communicate(timeout=self.wall_timeout(10))
 
     def test_nonregular_input_and_interrupted_install_cleanup(self):
         fifo = self.root / "fifo"
@@ -359,7 +360,9 @@ class LibraryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    add_external_watchdog(parser)
     parser.add_argument("build", type=Path)
     args, remaining = parser.parse_known_args()
+    LibraryTest.external_watchdog = args.external_watchdog
     BUILD = args.build.resolve()
     unittest.main(argv=[__file__, *remaining])

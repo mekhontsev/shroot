@@ -20,7 +20,7 @@ struct md_seccomp_policy {
     size_t users;
     void (*activity)(struct md_fd_object *,int);
     unsigned short count;
-    unsigned char may_trace,may_notify,uses_ip,entry_portable;
+    unsigned char may_trace,may_notify,uses_ip,entry_portable,invariant_allow;
     struct sock_filter code[];
 };
 
@@ -110,7 +110,7 @@ int md_seccomp_policy_capture(struct md_seccomp_policy *parent, const struct soc
         .identity=++next_identity, .references = 1, .count = source->len};
     memcpy(p->code, source->filter, p->count * sizeof(*p->code));
     struct sock_fprog snapshot={p->count,p->code};
-    md_seccomp_cache_build(&p->cache,&snapshot,parent ? &parent->cache : NULL);
+    p->invariant_allow=md_seccomp_cache_build(&p->cache,&snapshot,parent ? &parent->cache : NULL);
     p->may_trace=parent && parent->may_trace;
     p->may_notify=parent && parent->may_notify;
     for (unsigned i=0;i<p->count;++i) {
@@ -456,15 +456,20 @@ int md_seccomp_policy_route(const struct md_seccomp_policy *p,const uint32_t *ca
     if (!route || !route->gate_count) return policy_route(p,calls,count,cookie,out,capacity,route);
     if (!out || !route->gates || route->instruction_pointer) return -EINVAL;
     unsigned gates=0;
+    int unchanged=p && p->invariant_allow && !count;
     for (size_t i=0;i<route->gate_count;++i) {
         const struct md_seccomp_gate *gate=route->gates+i;
         unsigned action=gate->decision&SECCOMP_RET_ACTION_FULL;
         if (!gate->first || gate->end<gate->first || gate->number>UINT32_MAX
                 || (action!=SECCOMP_RET_ALLOW && action!=SECCOMP_RET_TRACE)) return -EINVAL;
+        if (gate->decision!=SECCOMP_RET_ALLOW) unchanged=0;
         unsigned size=gate_size(gate);
         if (size>BPF_MAXINSNS-gates) return -E2BIG;
         gates+=size;
     }
+    /* ALLOW-only gates add nothing to an invariant ALLOW. Preserve the
+     * original bytes for the kernel verifier and its instruction budget. */
+    if (unchanged) return policy_route(p,NULL,0,0,out,capacity,NULL);
     struct sock_filter *code=calloc(BPF_MAXINSNS,sizeof(*code));
     if (!code) return -ENOMEM;
     /* An entry gate may already implement the exact scoped delegation. Do not
