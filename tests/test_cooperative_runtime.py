@@ -87,6 +87,12 @@ def main():
                         re.findall(r'MD_BUFFER command=(\d+) calls=(\d+)', output)}
             assert controls.get(84, 0) >= 64, 'Typed schemas did not use the combined buffer query'
             assert controls.get(81, 0) < 8, 'Immutable queries still execute a second owner exchange'
+            output = suite.command([*runner, '--statistics', '--store', suite.base + '/store',
+                                    '--user', '0:0', '--', '/bin/probe', '--shared-close'])
+            assert 'PASS shared close:' in output
+            if args.machine_entry is True:
+                local = re.search(r'MD_EXECUTION_LOCAL_NATIVE calls=(\d+)', output)
+                assert local and int(local[1]) >= 64, 'Idle sharer forced ordinary closes through supervisor'
             if args.case == 'object-queries':
                 suite.report['passed'] = True
                 suite.command(['rm', '-rf', suite.base])

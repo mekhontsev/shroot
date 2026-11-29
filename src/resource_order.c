@@ -1,4 +1,5 @@
 #include "resource_order.h"
+#include "resource_ticket.h"
 #include "event_signal.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -53,12 +54,45 @@ int md_resource_order_begin(struct md_resource_queue *q, struct md_resource_orde
     if (md_resource_order_state(op)!=MD_RESOURCE_ORDER_IDLE || op->queue || op->previous || op->next) return -EBUSY;
     op->queue=q; op->wakeup=md_resource_wakeup_retain(wake);
     pthread_mutex_lock(&q->lock);
+    if (q->ticket && !md_ticket_withdraw(q->ticket)) q->ticket=NULL;
     op->previous=q->last;
     if (q->last) q->last->next=op; else q->first=op;
     q->last=op;
-    int ready=q->first==op;
+    int ready=q->first==op && !q->ticket;
     atomic_store_explicit(&op->state,ready ? MD_RESOURCE_ORDER_READY : MD_RESOURCE_ORDER_QUEUED,memory_order_release);
     pthread_mutex_unlock(&q->lock); return ready;
+}
+int md_resource_order_offer(struct md_resource_order *op,atomic_uint *word,unsigned value) {
+    if (!op || !op->queue || !word || value<MD_TICKET_FIRST) return 0;
+    struct md_resource_queue *q=op->queue;
+    pthread_mutex_lock(&q->lock);
+    int offered=q->first==op && q->last==op && !q->ticket && md_resource_order_state(op)==MD_RESOURCE_ORDER_RUNNING;
+    if (offered) {
+        q->ticket=word;
+        atomic_store_explicit(word,value,memory_order_release);
+    }
+    pthread_mutex_unlock(&q->lock);
+    return offered;
+}
+static struct md_resource_wakeup *ready_head(struct md_resource_queue *q) {
+    if (q->ticket || !q->first || md_resource_order_state(q->first)!=MD_RESOURCE_ORDER_QUEUED) return NULL;
+    atomic_store_explicit(&q->first->state,MD_RESOURCE_ORDER_READY,memory_order_release);
+    return md_resource_wakeup_retain(q->first->wakeup);
+}
+/* Called by the issuer after a contended claim finished or the caller
+ * exited. A late receipt must never disturb another caller's grant. */
+int md_resource_queue_disarm(struct md_resource_queue *q,atomic_uint *word) {
+    if (!q || !word) return -EINVAL;
+    struct md_resource_wakeup *next=NULL;
+    pthread_mutex_lock(&q->lock);
+    if (q->ticket==word) {
+        atomic_store_explicit(word,MD_TICKET_EMPTY,memory_order_release);
+        q->ticket=NULL;
+        next=ready_head(q);
+    }
+    pthread_mutex_unlock(&q->lock);
+    int error=md_resource_wakeup_signal(next); md_resource_wakeup_release(next);
+    return error;
 }
 enum md_resource_order_state md_resource_order_state(const struct md_resource_order *op) {
     return op ? atomic_load_explicit(&op->state,memory_order_acquire) : MD_RESOURCE_ORDER_IDLE;
@@ -78,10 +112,7 @@ static int retire(struct md_resource_order *op) {
     if (op->previous) op->previous->next=op->next; else q->first=op->next;
     if (op->next) op->next->previous=op->previous; else q->last=op->previous;
     *op=(struct md_resource_order){0};
-    if (first && q->first) {
-        atomic_store_explicit(&q->first->state,MD_RESOURCE_ORDER_READY,memory_order_release);
-        next=md_resource_wakeup_retain(q->first->wakeup);
-    }
+    if (first) next=ready_head(q);
     pthread_mutex_unlock(&q->lock);
     int error=md_resource_wakeup_signal(next);
     md_resource_wakeup_release(next); md_resource_wakeup_release(owner);

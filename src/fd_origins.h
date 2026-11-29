@@ -46,6 +46,11 @@ int md_fd_order_move(struct md_fd_order *from,struct md_fd_order *to);
  * exclusive metadata-neutral operation admitted for unobserved native execution. */
 int md_fd_order_cancel(struct md_fd_order *);
 int md_fd_order_complete(struct md_fd_order *);
+/* The channel retains this table pin until detach, independently of task
+ * ownership changes. A close can consume the exact untracked slot once. */
+struct md_fd_close_ticket { struct md_fd_origins *table; atomic_uint *word; };
+void md_fd_close_ticket_offer(struct md_fd_close_ticket *,struct md_fd_order *,atomic_uint *,int fd);
+int md_fd_close_ticket_detach(struct md_fd_close_ticket *);
 
 struct md_fd_origins *md_fd_origins_new(void);
 struct md_fd_origins *md_fd_origins_fork(struct md_fd_origins *, int shared);

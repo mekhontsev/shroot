@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <linux/filter.h>
+#include <linux/close_range.h>
 #include <linux/futex.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
@@ -388,6 +389,67 @@ static void shared_object_queries(void) {
     reap(peer);
     assert(!close(pair[0]) && !close(pair[1]) && !close(channel[0]) && !close(channel[1]));
     free(stack);
+}
+enum { REPLACEMENTS=36 };
+struct shared_replace { int command,reply,split; };
+static int shared_replace_peer(void *argument) {
+    struct shared_replace *p=argument;
+    if (p->split) {
+        int slot; assert(read(p->command,&slot,sizeof(slot))==sizeof(slot));
+        assert(fcntl(slot,F_GETFD)==FD_CLOEXEC && !eventfd_write(slot,1) && !close(slot));
+        return 0;
+    }
+    int tun=-1;
+    for (unsigned i=0;i<REPLACEMENTS;++i) {
+        int slot;
+        assert(read(p->command,&slot,sizeof(slot))==sizeof(slot));
+        if (tun<0) { tun=open("/dev/net/tun",O_RDWR|O_CLOEXEC); assert(tun>=0); }
+        assert(dup3(tun,slot,O_CLOEXEC)==slot);
+        assert(write(p->reply,"x",1)==1);
+    }
+    assert(!close(tun)); return 0;
+}
+static void shared_close_replacement(int split) {
+    int command[2],reply[2]; assert(!pipe(command) && !pipe(reply));
+    int counter=eventfd(0,EFD_CLOEXEC); assert(counter>=0);
+    size_t size=1U<<20;
+    void *stack=malloc(size); assert(stack);
+    struct shared_replace work={command[0],reply[1],split};
+    pid_t peer=clone(shared_replace_peer,(char *)stack+size,CLONE_FILES|SIGCHLD,&work); assert(peer>0);
+    for (unsigned i=0;i<128;++i) {
+        int copy=discovery_fd(SYS_fcntl,counter,F_DUPFD_CLOEXEC,32);
+        assert(copy>=32 && !discovery_close(copy));
+    }
+    if (split) {
+        int slot=discovery_fd(SYS_fcntl,counter,F_DUPFD_CLOEXEC,32); assert(slot>=32);
+        if (split==1) assert(!unshare(CLONE_FILES) && !discovery_close(slot));
+        else assert(!syscall(SYS_close_range,(unsigned)slot,(unsigned)slot,CLOSE_RANGE_UNSHARE));
+        assert(write(command[1],&slot,sizeof(slot))==sizeof(slot));
+    } else for (unsigned i=0;i<REPLACEMENTS;++i) {
+        int slot=discovery_fd(SYS_fcntl,counter,F_DUPFD_CLOEXEC,32);
+        assert(slot>=32);
+        char ack;
+        /* Include both strict orders and their unsynchronized race. The
+         * only legal survivors are a working virtual TUN or an empty slot. */
+        if (i%3==0) assert(!discovery_close(slot));
+        assert(write(command[1],&slot,sizeof(slot))==sizeof(slot));
+        if (i%3==2) assert(!discovery_close(slot));
+        assert(read(reply[0],&ack,1)==1);
+        if (i%3==1) assert(!discovery_close(slot));
+        unsigned features=0;
+        long flags=discovery_fd(SYS_fcntl,slot,F_GETFD,0);
+        long result=discovery_fd(SYS_ioctl,slot,TUNGETFEATURES,(uintptr_t)&features);
+        if (flags==-EBADF) assert(i%3!=0 && result==-EBADF);
+        else {
+            assert(i%3!=1 && flags==FD_CLOEXEC && !result);
+            assert(features==(IFF_TUN|IFF_TAP|IFF_NO_PI|IFF_MULTI_QUEUE|IFF_VNET_HDR));
+            assert(!discovery_close(slot));
+        }
+    }
+    reap(peer); free(stack);
+    if (split) { eventfd_t n; assert(!eventfd_read(counter,&n) && n==1); }
+    assert(!close(counter));
+    for (unsigned i=0;i<2;++i) assert(!close(command[i]) && !close(reply[i]));
 }
 static void object_queries(void) {
     pid_t filtered=fork(); assert(filtered>=0);
@@ -2190,6 +2252,12 @@ int main(int argc,char **argv) {
     }
     if (argc>1 && !strcmp(argv[1],"--object-queries")) {
         object_queries(); return 0;
+    }
+    if (argc>1 && !strcmp(argv[1],"--shared-close")) {
+        shared_close_replacement(1);
+        shared_close_replacement(2);
+        shared_close_replacement(0);
+        puts("PASS shared close: idle peer, concurrent replacement, live provider or EBADF"); return 0;
     }
     if (argc>1 && !strcmp(argv[1],"--xattr-pins")) {
         native_xattr_pins(); return 0;

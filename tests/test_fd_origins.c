@@ -738,6 +738,62 @@ static void ordering(struct md_fs_anchor *origin) {
     allocation_budget=-1;
     md_fd_origins_release(copy);
 }
+static void shared_close_ticket(struct md_fs_anchor *origin) {
+    struct md_fd_origins *files=md_fd_origins_new(); assert(files);
+    struct md_fd_order issuer={0},replace={0},next={0};
+    struct md_fd_close_ticket binding={0};
+    const int fd=37;
+    const unsigned key=MD_TICKET_FIRST+fd;
+    atomic_uint word=0;
+    assert(md_fd_order_begin(files,&issuer,NULL)==1 && !md_fd_order_start(&issuer));
+    md_fd_close_ticket_offer(&binding,&issuer,&word,fd);
+    assert(!binding.table && !atomic_load(&word));
+    struct md_fd_origins *peer=md_fd_origins_fork(files,1); assert(peer==files);
+    md_fd_close_ticket_offer(&binding,&issuer,&word,fd);
+    assert(binding.table==files && !md_ticket_observe_active(&word) && !md_ticket_claim(&word,key+1));
+    assert(!md_fd_order_complete(&issuer));
+    /* Replacement wins: no close of the newly published managed slot. */
+    assert(md_fd_order_begin(peer,&replace,NULL)==1 && !md_fd_order_start(&replace));
+    struct md_fd_origin_update put={0}; assert(!md_fd_origins_prepare(peer,origin,0,&put));
+    md_fd_origins_finish(&put,fd);
+    assert(!md_ticket_claim(&word,key));
+    md_fd_close_ticket_offer(&binding,&replace,&word,fd);
+    assert(!atomic_load(&word));
+    assert(!md_fd_origins_close_range(peer,fd,fd,0));
+    md_fd_close_ticket_offer(&binding,&replace,&word,fd);
+    assert(!md_fd_order_complete(&replace));
+    /* Close wins: neither cancellation of the first waiter nor a second
+     * request may admit replacement before the kernel effect is done. */
+    assert(md_ticket_claim(&word,key));
+    struct md_fd_observation seen={0}; assert(!md_fd_origins_observe(peer,fd,&seen));
+    assert(!md_fd_order_begin(peer,&replace,NULL));
+    assert(!md_fd_order_begin(peer,&next,NULL));
+    assert(!md_fd_order_cancel(&replace));
+    assert(md_fd_order_state(&next)==MD_RESOURCE_ORDER_QUEUED);
+    assert(md_ticket_finish(&word) && !md_ticket_claim(&word,key));
+    assert(!md_fd_close_ticket_detach(&binding));
+    assert(md_fd_order_state(&next)==MD_RESOURCE_ORDER_READY && !md_fd_order_start(&next));
+    assert(md_fd_origins_validate(&next,seen.generation)==-EAGAIN);
+    assert(!md_fd_origins_observe(peer,fd,&seen) && !md_fd_origins_validate(&next,seen.generation));
+    md_fd_close_ticket_offer(&binding,&next,&word,fd);
+    assert(!md_fd_order_complete(&next) && md_ticket_claim(&word,key));
+    assert(!md_ticket_finish(&word) && !md_ticket_claim(&word,key));
+    /* A waiter already queued before the offer cannot be overtaken. */
+    assert(md_fd_order_begin(files,&issuer,NULL)==1 && !md_fd_order_start(&issuer));
+    assert(!md_fd_order_begin(peer,&replace,NULL));
+    md_fd_close_ticket_offer(&binding,&issuer,&word,fd);
+    assert(!md_ticket_claim(&word,key));
+    assert(!md_fd_order_complete(&issuer) && !md_fd_order_start(&replace));
+    md_fd_close_ticket_offer(&binding,&replace,&word,fd);
+    assert(!md_fd_order_complete(&replace) && md_ticket_claim(&word,key));
+    assert(md_ticket_observe_active(&word));
+    assert(!md_fd_order_begin(files,&next,NULL));
+    /* The holder died before sending a receipt. Its mapping and the waiting
+     * turn retain independent pins even after both task owners are gone. */
+    md_fd_origins_release(peer); md_fd_origins_release(files);
+    assert(!md_fd_close_ticket_detach(&binding) && !atomic_load(&word));
+    assert(!md_fd_order_start(&next) && !md_fd_order_complete(&next));
+}
 static void filesystem_ordering(struct md_fs_anchor *origin) {
     for (unsigned bits=0;bits<4;++bits) {
         unsigned flags=(bits&1 ? CLONE_FS : 0) | (bits&2 ? CLONE_FILES : 0);
@@ -1965,7 +2021,7 @@ void test_fd_origins(void) {
     received_origins(a,b); vector_preparation(a,b,0); vector_preparation(a,b,1);
     observed_delivery(a,b); observed_return_failure(a);
     message_custody(a,b); message_batches(a);
-    filesystem_ordering(a);
+    shared_close_ticket(a); filesystem_ordering(a);
     struct stat x,y; assert(!fstat(a->fd,&x) && !fstat(b->fd,&y));
     assert(x.st_dev==y.st_dev && x.st_ino==y.st_ino && a->view!=b->view);
     struct md_fd_origins *table=md_fd_origins_new(); assert(table);

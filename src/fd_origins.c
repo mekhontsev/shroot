@@ -47,6 +47,7 @@ struct md_fd_origins {
     struct md_fd_origin_entry **buckets;
     struct md_resource_queue order;
     uint64_t generation;
+    int close_offered;
     unsigned readiness;
     uint64_t occupied;
     unsigned wide_counts[MD_FD_WIDE_GROUPS];
@@ -203,6 +204,10 @@ int md_fd_origins_validate(const struct md_fd_order *turn,uint64_t generation) {
     if (md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING) return -EBUSY;
     struct md_fd_origins *t=turn->table;
     pthread_mutex_lock(&t->lock);
+    /* A guest-local close changes slot identity without another publication.
+     * Crossing a grant invalidates optimistic observations once, even if
+     * the next owner revoked it before it was consumed. */
+    if (t->close_offered) { changed(t); t->close_offered=0; }
     int error=t->generation==UINT64_MAX ? -EOVERFLOW : t->generation!=generation ? -EAGAIN : 0;
     pthread_mutex_unlock(&t->lock); return error;
 }
@@ -767,4 +772,24 @@ int md_fd_order_cancel(struct md_fd_order *op) {
 }
 int md_fd_order_complete(struct md_fd_order *op) {
     return retired(op,md_resource_order_complete(op ? &op->order : NULL));
+}
+int md_fd_close_ticket_detach(struct md_fd_close_ticket *binding) {
+    if (!binding->table) return 0;
+    int error=md_resource_queue_disarm(&binding->table->order,binding->word);
+    md_fd_origins_unpin(binding->table);
+    *binding=(struct md_fd_close_ticket){0};
+    return error;
+}
+void md_fd_close_ticket_offer(struct md_fd_close_ticket *binding,struct md_fd_order *turn,
+        atomic_uint *word,int fd) {
+    struct md_fd_origins *t=turn->table;
+    if (fd<0 || !t || md_fd_origins_sole_owner(t)) return;
+    if (binding->table && (binding->table!=t || binding->word!=word))
+        if (md_fd_close_ticket_detach(binding)) abort();
+    pthread_mutex_lock(&t->lock);
+    if (!existing(t,fd) && md_resource_order_offer(&turn->order,word,MD_TICKET_FIRST+(unsigned)fd)) {
+        t->close_offered=1;
+        if (!binding->table) *binding=(struct md_fd_close_ticket){md_fd_origins_pin(t),word};
+    }
+    pthread_mutex_unlock(&t->lock);
 }

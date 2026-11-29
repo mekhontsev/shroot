@@ -10,6 +10,7 @@ struct md_resource_order;
 struct md_resource_queue {
     pthread_mutex_t lock;
     struct md_resource_order *first, *last;
+    atomic_uint *ticket;
 };
 enum md_resource_order_state { MD_RESOURCE_ORDER_IDLE, MD_RESOURCE_ORDER_QUEUED,
     MD_RESOURCE_ORDER_READY, MD_RESOURCE_ORDER_RUNNING, MD_RESOURCE_ORDER_CANCELLING };
@@ -40,6 +41,10 @@ int md_resource_wakeup_signal(struct md_resource_wakeup *);
 int md_resource_order_begin(struct md_resource_queue *, struct md_resource_order *, struct md_resource_wakeup *);
 enum md_resource_order_state md_resource_order_state(const struct md_resource_order *);
 int md_resource_order_start(struct md_resource_order *);
+/* Only the last running turn can grant a subsequent action. Its issuer
+ * keeps the word mapped until detach. Neither admission nor drain blocks. */
+int md_resource_order_offer(struct md_resource_order *,atomic_uint *,unsigned);
+int md_resource_queue_disarm(struct md_resource_queue *,atomic_uint *);
 /* Transfer a live turn into zero-initialized storage without waking its next
  * owner. The caller serializes both records; the queue retains their order. */
 int md_resource_order_move(struct md_resource_order *from,struct md_resource_order *to);

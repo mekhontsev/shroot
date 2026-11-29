@@ -49,8 +49,12 @@ buckets intersecting that range. Collisions still check the full descriptor
 number; wide ranges and exec scan the table. Publication generations, loans,
 uncertain channels and last-reference callbacks use the same retirement path.
 Base and resident entry need no completion receipt for a close proven to have
-no slot metadata in a privately owned table. Shared tables keep their ordered
-receipt. The kernel performs the close and supplies its result in either case.
+no slot metadata in a privately owned table. In a shared table, a resident
+duplicate can grant one local close of its exact unannotated result if no
+successor is queued. A competing table request either revokes the unused grant
+or waits for the claimed close to finish. Only contention needs an extra
+receipt; other shared closes retain their ordinary ordering. The kernel
+performs the close and supplies its result in every case.
 
 ### Origin Capture
 

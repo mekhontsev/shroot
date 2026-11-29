@@ -1,5 +1,6 @@
 #ifndef MD_FD_VIEW_H
 #define MD_FD_VIEW_H
+#include "resource_ticket.h"
 #include <stdatomic.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -28,7 +29,7 @@ struct md_fd_absence {
 };
 static inline unsigned md_fd_kind_bit(unsigned mode) { return 1u<<((mode&S_IFMT)>>12); }
 struct md_fd_view {
-    atomic_uint descriptor;
+    atomic_uint descriptor, close_ticket;
     union {
         struct { unsigned flags,kind; };
         struct md_fd_absence absence;
@@ -36,6 +37,7 @@ struct md_fd_view {
 };
 static inline void md_fd_view_revoke(struct md_fd_view *v) {
     atomic_store_explicit(&v->descriptor,0,memory_order_release);
+    md_ticket_cancel_unused(&v->close_ticket);
 }
 static inline void md_fd_view_publish(struct md_fd_view *v,unsigned descriptor,unsigned flags,unsigned kind) {
     v->flags=flags; v->kind=kind;

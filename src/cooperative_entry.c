@@ -240,6 +240,17 @@ static enum md_fd_view_route local_fd_mutation(const struct md_entry_channel *c,
     }
     return route;
 }
+static enum md_entry_outcome fd_receipt(struct md_entry_client *client,struct md_entry_channel *c,
+        const struct md_entry_call *call,unsigned command,unsigned fd) {
+    struct md_entry_call receipt=*call;
+    receipt.number=command;
+    memset(receipt.args,0,sizeof(receipt.args));
+    receipt.args[0]=fd;
+    receipt.continuation[CONT_SEQUENCE]=c->sequence;
+    receipt.continuation[CONT_FLAGS]=(uintptr_t)MD_ENTRY_FD_CONTROL<<CALL_KIND_SHIFT;
+    enum md_entry_outcome outcome=publish(client,&receipt);
+    return outcome==MD_ENTRY_COMPLETED && !receipt.result ? MD_ENTRY_COMPLETED : MD_ENTRY_UNKNOWN;
+}
 static enum md_entry_outcome checked_dup(struct md_entry_client *client,struct md_entry_channel *c,
         struct md_entry_call *call) {
     const struct md_fd_absence proof=c->descriptor.absence;
@@ -259,14 +270,7 @@ static enum md_entry_outcome checked_dup(struct md_entry_client *client,struct m
     if (effect.result>=0 && !md_fd_absent(&proof,(int)effect.result)) {
         /* The allocation has happened. Reconcile its real slot, never replay
          * the original syscall, including after an interrupted control wait. */
-        struct md_entry_call receipt=*call;
-        receipt.number=MD_FD_RECHECK_SLOT;
-        memset(receipt.args,0,sizeof(receipt.args));
-        receipt.args[0]=(uint64_t)effect.result;
-        receipt.continuation[CONT_SEQUENCE]=c->sequence;
-        receipt.continuation[CONT_FLAGS]=(uintptr_t)MD_ENTRY_FD_CONTROL<<CALL_KIND_SHIFT;
-        enum md_entry_outcome outcome=publish(client,&receipt);
-        return outcome==MD_ENTRY_COMPLETED && !receipt.result ? MD_ENTRY_COMPLETED : MD_ENTRY_UNKNOWN;
+        return fd_receipt(client,c,call,MD_FD_RECHECK_SLOT,(unsigned)effect.result);
     }
     if (c->route_statistics) atomic_fetch_add_explicit(&c->local_native,1,memory_order_relaxed);
     return finish(client,call,MD_ENTRY_COMPLETED);
@@ -454,6 +458,18 @@ classified:
             || (available!=MD_ENTRY_IDLE && available!=MD_ENTRY_RETIRING)
             || c->sequence==UINT64_MAX) goto done;
     enum md_fd_view_route fd_route=tid>0 ? local_fd_mutation(c,call) : MD_FD_VIA_OWNER;
+    if (fd_route==MD_FD_VIA_OWNER && tid>0 && call->number==SYS_close && (int)call->args[0]>=0
+            && available==MD_ENTRY_IDLE && (atomic_load_explicit(&c->routes.flags,memory_order_acquire)&MD_ROUTE_ADMITTED_KERNEL)
+            && resident_client(client) && md_ticket_claim(&c->descriptor.close_ticket,
+                MD_TICKET_FIRST+(unsigned)call->args[0])) {
+        struct md_entry_native effect={.state=MD_NATIVE_READY,.number=SYS_close,.result=-EINTR};
+        memcpy(effect.args,call->args,sizeof(effect.args));
+        native_effect(&effect);
+        call->result=effect.result;
+        if (c->route_statistics) atomic_fetch_add_explicit(&c->local_native,1,memory_order_relaxed);
+        if (md_ticket_finish(&c->descriptor.close_ticket)) return fd_receipt(client,c,call,MD_FD_CLOSE_TICKET_DONE,0);
+        return finish(client,call,MD_ENTRY_COMPLETED);
+    }
     if (fd_route!=MD_FD_VIA_OWNER
             && (atomic_load_explicit(&c->routes.flags,memory_order_acquire)&MD_ROUTE_ADMITTED_KERNEL)) {
         if (fd_route==MD_FD_CHECK_RESULT) {

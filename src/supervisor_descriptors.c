@@ -247,8 +247,10 @@ void fd_finish(struct thread *t, long result) {
         CHECK(!md_resource_order_complete(&t->memory_op.order)); t->memory_op.action=0;
     }
     int exec=nr==SYS_execve || nr==SYS_execveat;
-    if (exec || nr==SYS_unshare || (nr==SYS_close_range && (t->descriptors.mutation.args[2]&CLOSE_RANGE_UNSHARE)))
+    if (exec || nr==SYS_unshare || (nr==SYS_close_range && (t->descriptors.mutation.args[2]&CLOSE_RANGE_UNSHARE))) {
         CHECK(!md_resources_unshare_finish(&t->resources,&t->identity,&t->resource_change,result));
+        if (t->resources.files!=t->descriptors.order.table) md_broker_files_changed(broker,t->pid);
+    }
     if (md_clone_call(nr))
         CHECK(!md_resources_unshare_finish(&t->resources,&t->identity,&t->resource_change,-ECANCELED));
     if (md_clone_call(nr)) {
@@ -263,6 +265,8 @@ void fd_finish(struct thread *t, long result) {
     struct md_fd_absence absence={.source=-1};
     int view=result>=0 && entry_pending(t) && !t->descriptors.job
         && md_descriptor_duplicate_call(nr,(unsigned)t->descriptors.call.args[1]);
+    int shared=view && !md_fd_origins_sole_owner(t->resources.files)
+        && t->descriptors.mutation.update.table==t->resources.files && !t->descriptors.mutation.update.entry;
     CHECK(!md_fd_mutation_commit(&t->descriptors.mutation,t->resources.files,result,&t->close.closed,
         view ? &t->descriptors.order : NULL,view ? &absence : NULL));
     if (absence.source>=0 && !t->close.closed.first) {
@@ -280,6 +284,8 @@ void fd_finish(struct thread *t, long result) {
         }
         absence.duplicates=duplicate_selectors_ready(t);
         md_broker_entry_absence(broker,t->pid,t->entry.control,&absence);
+    } else if (shared && !t->close.closed.first) {
+        md_broker_entry_close_offer(broker,t->pid,t->entry.control,&t->descriptors.order,(int)result);
     }
     foreign_duplicate_release(t);
     if (t->descriptors.fs_order.fs) CHECK(!md_fs_order_complete(&t->descriptors.fs_order));

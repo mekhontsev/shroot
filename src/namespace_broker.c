@@ -10,6 +10,7 @@
 #include "ofd_order.h"
 #include "fd_install.h"
 #include "fd_mutation.h"
+#include "fd_client.h"
 #include "fd_selector.h"
 #include "notification_result.h"
 #include "fs_buffer.h"
@@ -157,6 +158,7 @@ struct task {
     struct md_entry_channel *channel;
     uint64_t sequence;
     struct operation *operation;
+    struct md_fd_close_ticket close_ticket;
     int control_active;
     struct md_namespace_broker *owner;
     struct md_fs_work event_work;
@@ -337,13 +339,31 @@ void md_broker_entry_effect(struct md_namespace_broker *b,struct md_entry_channe
         syscall(SYS_futex,&c->state,FUTEX_WAKE,1,NULL,NULL,0);
 }
 static struct task *find_task(struct md_namespace_broker *,int);
+static int may_publish_view(const struct task *t,const struct md_entry_channel *c) {
+    return t && t->channel==c && !t->stopped && !t->native_borrowed;
+}
 void md_broker_entry_absence(struct md_namespace_broker *b,int pid,struct md_entry_channel *c,
         const struct md_fd_absence *absence) {
     if (!b) return;
     pthread_mutex_lock(&b->lock);
     struct task *t=find_task(b,pid);
-    if (t && t->channel==c && !t->stopped && !t->native_borrowed)
+    if (may_publish_view(t,c))
         md_fd_view_publish_absence(&c->descriptor,absence);
+    pthread_mutex_unlock(&b->lock);
+}
+void md_broker_entry_close_offer(struct md_namespace_broker *b,int pid,struct md_entry_channel *c,
+        struct md_fd_order *turn,int fd) {
+    pthread_mutex_lock(&b->lock);
+    struct task *t=find_task(b,pid);
+    if (may_publish_view(t,c) && atomic_load_explicit(&c->enabled,memory_order_acquire))
+        md_fd_close_ticket_offer(&t->close_ticket,turn,&c->descriptor.close_ticket,fd);
+    pthread_mutex_unlock(&b->lock);
+}
+void md_broker_files_changed(struct md_namespace_broker *b,int pid) {
+    if (!b) return;
+    pthread_mutex_lock(&b->lock);
+    struct task *t=find_task(b,pid);
+    if (t && md_fd_close_ticket_detach(&t->close_ticket)) abort();
     pthread_mutex_unlock(&b->lock);
 }
 static void task_park(struct task *t) {
@@ -362,7 +382,11 @@ int md_broker_hold_event(struct md_namespace_broker *b,pid_t pid,int status,cons
     pthread_mutex_lock(&b->lock);
     struct task *t=find_task(b,pid);
     int held=0;
-    if (t) task_park(t);
+    if (t) {
+        task_park(t);
+        if ((!WIFSTOPPED(status) || (unsigned)status>>16==PTRACE_EVENT_EXIT
+                || (unsigned)status>>16==PTRACE_EVENT_EXEC) && md_fd_close_ticket_detach(&t->close_ticket)) abort();
+    }
     if (t && t->native_borrowed) { pthread_mutex_unlock(&b->lock); return 0; }
     if (t && t->held) {
         /* SIGKILL can advance a task that is already stopped. Its terminal
@@ -436,7 +460,8 @@ int md_broker_task_active(struct md_namespace_broker *b,pid_t pid) {
     if (!b) return 0;
     pthread_mutex_lock(&b->lock);
     struct task *t=find_task(b,pid);
-    int active=t && (t->operation || t->control_active);
+    int active=t && (t->operation || t->control_active
+        || (t->close_ticket.word && md_ticket_observe_active(t->close_ticket.word)));
     pthread_mutex_unlock(&b->lock);
     return active;
 }
@@ -448,7 +473,8 @@ int md_broker_native_borrow(struct md_namespace_broker *b,pid_t pid,int *stopped
     int result=0;
     if (t) {
         struct operation *op=t->operation;
-        if (t->native_borrowed || t->control_active) result=-EBUSY;
+        if (t->native_borrowed || t->control_active
+                || (t->close_ticket.word && md_ticket_withdraw(t->close_ticket.word))) result=-EBUSY;
         else if (t->held && (!WIFSTOPPED(t->status) || (unsigned)t->status>>16==PTRACE_EVENT_EXIT
                 || (unsigned)t->status>>16==PTRACE_EVENT_EXEC)) result=-ESRCH;
         else if (t->held && !(((unsigned)t->status>>16==PTRACE_EVENT_STOP && WSTOPSIG(t->status)==SIGTRAP)
@@ -1188,6 +1214,7 @@ int md_broker_cooperative_bind(struct md_namespace_broker *b,pid_t pid,struct md
         atomic_init(&channel->policy,0);
         atomic_init(&channel->copying,0);
         atomic_init(&channel->descriptor.descriptor,0);
+        atomic_init(&channel->descriptor.close_ticket,0);
         channel->owner=pid; channel->control_target=b->control_target;
         t->channel=channel; t->cooperative_gate=gate; t->sequence=0; ++b->cooperative_count;
     }
@@ -1210,6 +1237,7 @@ void md_broker_forget(struct md_namespace_broker *b, int pid) {
     while (*slot && (*slot)->pid != pid) slot = &(*slot)->indexed;
     struct task *t = *slot;
     if (t) {
+        if (md_fd_close_ticket_detach(&t->close_ticket)) abort();
         if (t->channel) {
             /* A held kernel event cannot retire the mapping until its exact
              * admitted operation has completed. */
@@ -1707,9 +1735,13 @@ __attribute__((noinline)) static int control_burst(struct md_namespace_broker *b
         int admitted=!t->recovering && md_entry_next_sequence(t->sequence,sequence);
         t->sequence=sequence; t->control_active=1; ++t->borrowed;
         atomic_store_explicit(&c->state,MD_ENTRY_RUNNING,memory_order_release);
+        int receipt=c->call.reserved==MD_ENTRY_FD_CONTROL && c->call.number==MD_FD_CLOSE_TICKET_DONE;
+        if (receipt && atomic_load_explicit(&c->descriptor.close_ticket,memory_order_acquire)==MD_TICKET_DONE
+                && md_fd_close_ticket_detach(&t->close_ticket)) abort();
         pthread_mutex_unlock(&b->lock);
         if (spinning) { md_spin_observed(feedback,1,cooperative_clock(),idle+spin); spinning=0; }
-        if (admitted) b->entry(t->pid,c);
+        if (receipt) channel_reply(b,c,sequence,MD_ENTRY_COMPLETED,0);
+        else if (admitted) b->entry(t->pid,c);
         else channel_reply(b,c,sequence,MD_ENTRY_DECLINED,0);
         /* Only this thread publishes execution_action. Guest request bytes may
          * already belong to the next sequence and cannot classify this reply. */
@@ -2156,6 +2188,7 @@ void md_broker_destroy(struct md_namespace_broker *b) {
     }
     while (b->tasks) {
         struct task *t = b->tasks; b->tasks = t->next;
+        if (md_fd_close_ticket_detach(&t->close_ticket)) abort();
         if (result_clear(b,t)) abort();
         md_task_descriptor_release(&t->process);
         free(t->machine.starts);
