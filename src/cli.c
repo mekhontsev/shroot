@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "cli_library.h"
 #include "attachment_option.h"
+#include "launch_usage.h"
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -145,28 +146,38 @@ static int runtime_directory(char path[PATH_MAX]) {
     if (strlen(path) + sizeof("/../libexec/shroot") > PATH_MAX) return -ENAMETOOLONG;
     strcat(path, "/../libexec/shroot"); return 0;
 }
+static void launch_usage(void) {
+    puts("  run NAME|STORE [OPTIONS] [-- COMMAND...]\n"
+        "  exec NAME|STORE [OPTIONS] -- COMMAND...\n"
+        "  login NAME|STORE [OPTIONS] [-- SHELL...]");
+    shroot_launch_usage(stdout);
+}
 static void usage(void) {
     puts("Usage: shroot [--library DIR] [--runtime DIR] [--parent-pid PID] COMMAND [ARGS]\n"
+        "\nEnvironment library:\n"
         "  --print-library | init | list | prune | resolve NAME | remove NAME\n"
         "  install SOURCE [--rootfs|--oci] --name NAME [--resolver CONTENTS | --replace-resolver CONTENTS]\n"
         "      [--sha256 HEX] (required for HTTPS rootfs) [--ca-file FILE] [--ca-directory DIRECTORY]\n"
         "  backup NAME ARCHIVE | restore ARCHIVE --name NAME\n"
-        "  exec|run|login NAME [OPTIONS] [-- COMMAND...]\n"
-        "  A bare name selects an environment; use ./STORE or /path for a store.\n"
-        "  rootfs ARCHIVE NEW_IMAGE | import OCI_LAYOUT NEW_IMAGE --preserve-ownership\n"
+        "  resolver NAME CONTENTS [--replace]\n"
+        "\nStore and image tools:\n"
+        "  rootfs ARCHIVE NEW_IMAGE\n"
+        "  import OCI_LAYOUT NEW_IMAGE (--preserve-ownership|--map-current-user)\n"
+        "      [--reference TAG] [--layers DIR] [--blobs DIR]\n"
         "  create IMAGE NEW_INSTANCE | restore ARCHIVE NEW_INSTANCE\n"
         "  inspect STORE | os-info STORE | prepare STORE | maintain STORE | remove STORE\n"
         "  backup STORE NEW_ARCHIVE | sources STORE | launches STORE | stop STORE ID\n"
-        "  run STORE [OPTIONS] [-- COMMAND...] | exec STORE [OPTIONS] -- COMMAND...\n"
-        "  login STORE [OPTIONS] [-- SHELL...]\n"
-        "  Options: --user USER --cwd PATH --env KEY=VALUE --network MODE --dns IP\n"
-        "           --bind HOST GUEST --bind-ro HOST GUEST --bind-ro-create HOST GUEST --statistics\n"
-        "           --bind-fuse SOCKET GUEST --bind-fuse-ro SOCKET GUEST\n"
-        "  --version | format | import-version | rootfs-formats");
+        "  resolver STORE CONTENTS [--replace] | relative-sources STORE\n"
+        "  applications STORE | icon STORE NAME | export-tree STORE GUEST_PATH HOST_DEST\n"
+        "  relocate-library OLD_DIR NEW_DIR | recover-staging DIR\n"
+        "  remove-layer LAYER (verify no persistent dependents first)\n"
+        "  --version | format | import-version | rootfs-formats\n"
+        "\nLaunching: a bare name selects an environment; use ./STORE or /path for a store.");
+    launch_usage();
 }
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--version")) { puts(shroot_version()); return 0; }
-    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--help"))) { usage(); return argc == 1 ? 2 : 0; }
+    if (argc == 1) { usage(); return 2; }
     char runtime[PATH_MAX]; const char *directory = NULL, *parent = NULL, *library = NULL;
     int at = 1, r = 0;
     while (!r && at < argc) {
@@ -176,6 +187,11 @@ int main(int argc, char **argv) {
         if (!option) break;
         if (*option || at + 1 >= argc || !*argv[at+1]) { r = -EINVAL; break; }
         *option = argv[at+1]; at += 2;
+    }
+    if (!r && argc-at == 1 && !strcmp(argv[at], "--help")) { usage(); return 0; }
+    if (!r && argc-at == 2 && !strcmp(argv[at+1], "--help") &&
+            (!strcmp(argv[at], "login") || !strcmp(argv[at], "exec") || !strcmp(argv[at], "run"))) {
+        launch_usage(); return 0;
     }
     if (!r && parent) {
         char *end;

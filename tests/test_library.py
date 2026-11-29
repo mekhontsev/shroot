@@ -20,6 +20,27 @@ from rootfs_oci_fixture import write_layout
 BUILD = None
 
 
+class CliHelpTest(unittest.TestCase):
+    def test_launch_help_without_runtime_or_library(self):
+        with tempfile.TemporaryDirectory(prefix="shroot-help-") as directory:
+            missing = Path(directory) / "missing"
+            cli = [BUILD / "shroot", "--library", missing, "--runtime", missing]
+            def help_text(*args):
+                return subprocess.run([*cli, *args, "--help"], check=True,
+                                      capture_output=True, text=True).stdout
+            full = help_text()
+            for command in ("run", "exec", "login"):
+                with self.subTest(command=command):
+                    launch = help_text(command)
+                    self.assertIn(launch, full)
+                    for flag, guest in (("--socket-path", "GUEST_PATH"),
+                                        ("--socket-abstract", "GUEST_NAME"),
+                                        ("--socket-resource-path", "GUEST_PATH"),
+                                        ("--socket-resource-abstract", "GUEST_NAME")):
+                        self.assertIn(f"{flag} {guest} HOST_NAME", launch)
+            self.assertFalse(missing.exists())
+
+
 class LibraryTest(FixtureWatchdog, unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="shroot-library-")

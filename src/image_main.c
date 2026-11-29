@@ -4,6 +4,7 @@
 #include "image_import.h"
 #include "image_library.h"
 #include "image_launch.h"
+#include "launch_usage.h"
 #include "image_publish.h"
 #include "image_backup.h"
 #include "image_maintenance.h"
@@ -90,7 +91,8 @@ static int execute(int argc, char **argv) {
     else if (argc >= 3 && !strcmp(argv[1], "run")) r = md_image_launch(MD_IMAGE_RUN, argc-2, argv+2);
     else if (argc >= 3 && !strcmp(argv[1], "exec")) r = md_image_launch(MD_IMAGE_EXEC, argc-2, argv+2);
     else if (argc >= 3 && !strcmp(argv[1], "login")) r = md_image_launch(MD_IMAGE_LOGIN, argc-2, argv+2);
-    else fprintf(stderr, "Usage: image import OCI_LAYOUT NEW_IMAGE (--map-current-user|--preserve-ownership) [--reference TAG] [--layers DIRECTORY] [--blobs DIRECTORY]\n"
+    else {
+        fputs("Usage: image import OCI_LAYOUT NEW_IMAGE (--map-current-user|--preserve-ownership) [--reference TAG] [--layers DIRECTORY] [--blobs DIRECTORY]\n"
         "       image create IMAGE NEW_INSTANCE\n"
         "       image rootfs ARCHIVE NEW_IMAGE\n"
         "       image backup STORE NEW_ARCHIVE\n"
@@ -106,13 +108,9 @@ static int execute(int argc, char **argv) {
         "       image prepare STORE (update supported metadata before use; busy stores are retained)\n"
         "       image maintain STORE (reclaim detached objects and unused backings; requires idle store)\n"
         "       image exec INSTANCE [OPTIONS] -- COMMAND... | login INSTANCE [OPTIONS] [-- SHELL...]\n"
-        "       image run INSTANCE [--user current|UID[:GID]|NAME[:GROUP]] [--cwd PATH] [--entrypoint PROGRAM] [--env KEY=VALUE] [--statistics] [--diagnostics[=signals]]\n"
-        "             [--hostname NAME] [--network host|none|bridge|routed] [-p [IP:]HOST:GUEST[/tcp|/udp]]\n"
-        "             [--dns IP] [--subnet CIDR] [--ip IPv4] [--ip6 IPv6] [--gateway IP]\n"
-        "             [--bind HOST GUEST] [--bind-ro HOST GUEST] [--bind-ro-create HOST GUEST]\n"
-        "             [--bind-store-ro STORE GUEST]\n"
-        "             [--bind-fuse SOCKET GUEST] [--bind-fuse-ro SOCKET GUEST]\n"
-        "             [--owner-fd FD] [-- COMMAND...]\n");
+        "       image run INSTANCE [OPTIONS] [-- COMMAND...]\n", stderr);
+        shroot_launch_usage(stderr);
+    }
     return r;
 }
 static int client_message(unsigned phase, int error) {

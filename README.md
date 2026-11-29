@@ -74,6 +74,9 @@ opening a login shell:
 shroot exec debian -- cat /etc/os-release
 ```
 
+Use `shroot login --help` for launch options, or see the
+[Termux:X11 example](library.md#use-termuxx11) to connect a graphical application.
+
 With the environment stopped, back it up and restore it under a new name:
 
 ```sh
