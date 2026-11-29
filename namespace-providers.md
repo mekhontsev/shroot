@@ -724,8 +724,11 @@ retained/copy/bind behavior and exact native FD cleanup.
 ## Private Terminal Views
 
 `devpts_view` owns each mounted devpts directory and its logical uid/gid/mode
-policy. Only terminals allocated through that instance's ptmx are resolved or
-listed. Bind aliases and copied mount views retain the instance. Kernel slave
+policy. A store-backed launch has `/dev/pts` before its first program runs;
+`/dev/ptmx` is a relative link to `pts/ptmx`, including after a guest remount.
+New slaves start at mode 0600. The launch mount also names terminal slaves
+inherited on standard input, output or error; fresh guest mounts start empty.
+Bind aliases and copied mount views retain the instance. Kernel slave
 identity, not just its number, guards against index reuse. Closed terminals
 disappear from directory results; the view retains no master/slave data FD.
 
@@ -758,8 +761,10 @@ descriptor-publication owner, including masters received through SCM_RIGHTS
 after replacing the receiver's mount namespace. The kernel selects the peer;
 logical chmod/chown still applies to that original instance. Creation without
 O_NOCTTY uses the same caller-completed open as a named slave. Ordinary terminal
-IO is not forwarded through the filesystem worker. Cross-supervisor mount export
-fails explicitly for private devpts.
+IO is not forwarded through the filesystem worker. A mount graph can transfer
+the devpts root in the initial user namespace: its directory lease retains shared
+metadata, not terminal data FDs. A slave-only bind or a devpts instance owned
+by another user namespace remains local.
 
 `pty_events` supplements native inotify only when the executor cannot watch
 its own allocated PTYs. Successful descriptor publication and final retained

@@ -82,9 +82,13 @@ A mapped-ownership image with nonempty User requires an explicit user override.
 The actual host identity remains that of the selected executor. On Android this
 may be an app UID or an authorized Shell identity. Kernel permissions and the
 host network namespace do not change. `inspect` includes the `guestUsers` policy.
-Each instance gets a stable launch hostname derived from its storage identity;
-`--hostname NAME` overrides it. The ordinary runner accepts the same option.
-This changes guest uname's nodename, not the host's hostname or network namespace.
+Run, exec and login use the guest's `/etc/hostname`, or a stable instance name
+if that file supplies no valid hostname. `--hostname NAME` overrides the guest
+name for one launch. If the guest has an `/etc` directory but no `/etc/hosts`,
+Shroot seeds an editable file with loopback entries for localhost and the
+instance's default name. Existing files and links are left alone. When changing
+the hostname, update any corresponding aliases in that file as on ordinary Linux.
+Neither the host name nor the host resolver configuration changes.
 `--network host|none|bridge|routed` selects native networking, offline operation,
 a prepared private IPv4/IPv6 network or guest-managed routed topology. The
 default is host. Run, exec and login share this profile without changing host

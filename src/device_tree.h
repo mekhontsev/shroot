@@ -7,11 +7,13 @@ struct md_provider_tree;
 struct md_provider_tree *md_device_tree_new(int parent,int hide_native_input);
 /* Only the stateless FUSE device template is reconstructible. Live input or
  * open-device authorities remain process-local and are never serialized. */
+int md_device_tree_matches(const struct md_provider_tree *);
 int md_device_tree_portable(const struct md_provider_tree *);
 struct md_provider_tree *md_device_tree_import(int upper);
 int md_device_tree_publish(struct md_provider_tree *,const char *,struct md_control_file);
 /* Returns 1 removed, 0 absent, or -errno. Existing open descriptions survive. */
 int md_device_tree_remove(struct md_provider_tree *,const char *);
 struct md_filesystem;
-int md_fs_devices_prepare(struct md_filesystem *,int hide_native_input,struct md_provider_tree **);
+struct md_identity;
+int md_fs_devices_prepare(struct md_filesystem *,int hide_native_input,const struct md_identity *,struct md_provider_tree **);
 #endif

@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/sysmacros.h>
 #include <sys/mount.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 void md_test_fs_provider_async(struct md_filesystem *);
 void md_test_fuse_filesystem(struct md_filesystem *);
@@ -112,6 +113,29 @@ checked:
     assert(host_before.st_uid==host_after.st_uid && host_before.st_gid==host_after.st_gid
         && host_before.st_mode==host_after.st_mode);
     md_fs_context_end(&other); md_fs_context_end(&owner); md_fs_context_end(&root);
+}
+static void portable_terminal(struct md_filesystem *fs,struct md_filesystem *foreign) {
+    struct md_fs_context user={.filesystem=fs,.has_identity=1,.task={.identity=md_identity_new(1000,1000)}};
+    struct md_fs_context root={.filesystem=foreign,.has_identity=1,.task={.identity=md_identity_new(0,0)}};
+    struct md_fs_result r;
+    struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},.path={"/dev/ptmx",NULL},.flags=O_RDWR|O_NOCTTY};
+    md_fs_context_execute(&user,&q,&r,NULL); assert(!r.error && r.fd>=0);
+    int master=r.fd; unsigned index; assert(!ioctl(master,TIOCGPTN,&index));
+    char path[64]; snprintf(path,sizeof(path),"/dev/pts/%u",index);
+    q=(struct md_fs_request){.operation=MD_FS_STAT,.directory={-1,-1},.path={path,NULL}};
+    md_fs_context_execute(&root,&q,&r,NULL); assert(!r.error && r.info.uid==1000 && r.info.gid==1000);
+    struct stat before,after; assert(!stat(path,&before));
+    q.operation=MD_FS_CHOWN; q.attributes.uid=321; q.attributes.gid=654;
+    md_fs_context_execute(&root,&q,&r,NULL); assert(!r.error);
+    q.operation=MD_FS_CHMOD; q.mode=0620;
+    md_fs_context_execute(&root,&q,&r,NULL); assert(!r.error);
+    q.operation=MD_FS_STAT; q.mode=0;
+    md_fs_context_execute(&user,&q,&r,NULL);
+    assert(!r.error && r.info.uid==321 && r.info.gid==654 && (r.info.mode&0777)==0620);
+    assert(!stat(path,&after) && before.st_uid==after.st_uid && before.st_gid==after.st_gid && before.st_mode==after.st_mode);
+    close(master);
+    md_fs_context_execute(&root,&q,&r,NULL); assert(r.error==-ENOENT);
+    md_fs_context_end(&root); md_fs_context_end(&user);
 }
 static void portable_directories(struct md_filesystem *fs) {
     const char *paths[]={"/dev","/dev/pts","/sys","/sys/class","/sys/fs"};
@@ -234,7 +258,7 @@ void md_test_fuse_device(const char *path) {
     assert(!md_fs_sysfs_prepare(&fs,&sys));
     struct md_inode_statistics setup={0}; md_inode_measure(store,&setup);
     unsigned reopens=0; device_reopens=&reopens;
-    assert(!md_fs_devices_prepare(&fs,0,&dev)); fs.devices=dev;
+    assert(!md_fs_devices_prepare(&fs,0,NULL,&dev)); fs.devices=dev;
     device_reopens=NULL;
     fprintf(stderr,"/dev: %u published nodes reopened by name\n",reopens);
     assert(!reopens);
@@ -260,6 +284,7 @@ void md_test_fuse_device(const char *path) {
     struct md_mount_namespace *imported=NULL;
     assert(!md_mount_graph_import(&parcel,&imported));
     struct md_filesystem foreign=fs; foreign.mounts=imported;
+    portable_terminal(&fs,&foreign);
     check_device(&foreign);
     portable_metadata(&foreign,1);
     portable_directories(&foreign);

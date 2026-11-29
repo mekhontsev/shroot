@@ -15,6 +15,7 @@
 #include "pty_events.h"
 #include "device_tree.h"
 #include "network_resolver.h"
+#include "host_identity.h"
 #include "fs_continuation.h"
 #include <errno.h>
 #include <pthread.h>
@@ -48,6 +49,9 @@ struct md_fs_worker {
     const struct md_ipc_inherited *inherited;
     const struct md_input_launch *input;
     const struct md_network_profile *network;
+    const struct md_identity *login;
+    const char *hostname_override;
+    char hostname[MD_HOSTNAME_SIZE];
     struct md_device_events *device_events;
     struct md_fs_work *completed, **completed_tail;
     int completion_announced; /* new publications since the supervisor took its batch */
@@ -152,6 +156,7 @@ static int paused(void *context) {
     if (acknowledge) md_queue_signal_send(&w->done);
     return active;
 }
+const char *md_fs_worker_hostname(struct md_fs_worker *w) { return w->hostname; }
 static int notification_fd(void *context) {
     struct md_fs_worker *w = context;
     pthread_mutex_lock(&w->lock); int fd = w->notification_fd; pthread_mutex_unlock(&w->lock);
@@ -214,6 +219,7 @@ static int runtime_open(struct md_fs_worker *w,struct worker_runtime *runtime,
     if (!error) { startup_stage(w,"mount attachments"); error=md_fs_mounts_open(fs,w->attachments,w->attachment_count); }
     /* Startup attachment creation belongs to this store owner, not PID 0.
      * Publish request authentication after the initial layout is prepared. */
+    if (!error) { startup_stage(w,"hostname"); error=md_guest_hostname_prepare(fs,w->hostname_override,w->hostname); }
     fs->tasks=w->tasks;
     if (!error) {
         startup_stage(w,"resolver");
@@ -223,7 +229,8 @@ static int runtime_open(struct md_fs_worker *w,struct worker_runtime *runtime,
     w->network=NULL;
     if (!error) { startup_stage(w,"render"); md_fs_render_prepare(fs); }
     if (!error) { startup_stage(w,"sysfs"); error=md_fs_sysfs_prepare(fs,&runtime->sysfs); }
-    if (!error) { startup_stage(w,"devices"); error=md_fs_devices_prepare(fs,w->input && w->input->endpoint,&runtime->devices); }
+    if (!error) { startup_stage(w,"devices"); error=md_fs_devices_prepare(fs,w->input && w->input->endpoint,w->login,&runtime->devices); }
+    w->login=NULL;
     fs->devices=runtime->devices;
     if (!error) { startup_stage(w,"procfs"); error=md_fs_proc_prepare(fs); }
     if (!error) {
@@ -364,6 +371,8 @@ int md_fs_worker_start(const char *store, const char *endpoint, const char *admi
     w->exchanges=exchanges;
     if (launch) {
         w->statistics=launch->statistics;
+        w->login=launch->login;
+        w->hostname_override=launch->hostname;
         w->attachments=launch->attachments; w->attachment_count=launch->attachment_count;
         w->inherited=launch->inherited; w->input=launch->input; w->network=launch->network;
     }

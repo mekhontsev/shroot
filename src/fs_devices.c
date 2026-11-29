@@ -36,9 +36,9 @@ static int portable_nodes(struct md_filesystem *fs,struct md_provider_tree *dev,
     return error;
 }
 static int attach_nodes(struct md_filesystem *fs,struct md_view_mount *dev,struct md_inode_store *store,
-        const struct md_mount_source *shm,unsigned nodes,const int *pins,const struct md_startup_progress *progress) {
+        const struct md_mount_source *shm,const struct md_mount_source *pts,unsigned nodes,const int *pins,const struct md_startup_progress *progress) {
     const char *path; uint64_t device;
-    unsigned count=nodes+1;
+    unsigned count=nodes+2;
     struct md_mount_source sources[count];
     struct md_view_location targets[count];
     struct md_mount_attachment items[count];
@@ -49,13 +49,14 @@ static int attach_nodes(struct md_filesystem *fs,struct md_view_mount *dev,struc
         items[i]=(struct md_mount_attachment){&sources[i],&targets[i]};
     }
     sources[nodes]=*shm;
+    sources[nodes+1]=*pts;
     for (unsigned i=0;i<nodes;++i) sources[i].fd=pins[i];
     int error=0;
     /* These dentries belong to the private upper just published as /dev.
      * No guest lookup or lower-provider fallback is involved in placing them. */
     if (!error) md_startup_enter(progress,"device targets");
     for (unsigned i=0;!error && i<count;++i) {
-        const char *name="shm";
+        const char *name=i==nodes+1 ? "pts" : "shm";
         if (md_open_device_node(i,&path,&device)) name=path+5;
         targets[i].fd=openat(dev->source,name,O_PATH|O_NOFOLLOW|O_CLOEXEC);
         if (targets[i].fd<0) error=-errno;
@@ -69,7 +70,7 @@ static int attach_nodes(struct md_filesystem *fs,struct md_view_mount *dev,struc
     }
     return error;
 }
-int md_fs_devices_prepare(struct md_filesystem *fs,int hide_native_input,struct md_provider_tree **out) {
+int md_fs_devices_prepare(struct md_filesystem *fs,int hide_native_input,const struct md_identity *login,struct md_provider_tree **out) {
     const struct md_startup_progress *progress=fs->startup;
     *out=NULL;
     int parent=md_fs_private_mounts_parent(fs->store);
@@ -82,6 +83,15 @@ int md_fs_devices_prepare(struct md_filesystem *fs,int hide_native_input,struct 
     int pins[count ? count : 1];
     for (unsigned i=0;i<count;++i) pins[i]=-1;
     if (!error) error=portable_nodes(fs,dev,parent,progress,pins,&nodes);
+    struct md_mount_source pts={.fd=-1,.backing=MD_MOUNT_DEVPTS,.policy=MD_MOUNT_NOSUID|MD_MOUNT_NOEXEC};
+    if (!error) {
+        const struct md_identity root={0};
+        pts.devpts=md_devpts_new(parent,"mode=0600,ptmxmode=0666",&root);
+        if (!pts.devpts) error=-errno;
+        else if ((pts.fd=openat(md_devpts_root(pts.devpts),".",O_PATH|O_DIRECTORY|O_CLOEXEC))<0) error=-errno;
+        for (int fd=0;login && !error && fd<3;++fd)
+            error=md_devpts_inherit_terminal(pts.devpts,fd,login->uid.fs,login->gid.fs);
+    }
     close(parent);
     struct md_control_file fuse={0};
     if (!error) md_startup_enter(progress,"device controls");
@@ -114,7 +124,8 @@ int md_fs_devices_prepare(struct md_filesystem *fs,int hide_native_input,struct 
         error=md_fs_provider_mount(fs,dev,"/dev",&mounted);
     }
     if (!error) md_startup_enter(progress,"device attachments");
-    if (!error) error=attach_nodes(fs,mounted,nodes,&source,count,pins,progress);
+    if (!error) error=attach_nodes(fs,mounted,nodes,&source,&pts,count,pins,progress);
+    md_mount_source_close(&pts);
     for (unsigned i=0;i<count;++i) if (pins[i]>=0) close(pins[i]);
     if (!error) md_startup_enter(progress,"device store release");
     md_view_location_close(&shm);

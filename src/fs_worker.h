@@ -62,6 +62,8 @@ void md_fs_worker_copy_fence_end(struct md_fs_worker_copy_fence *);
 /* One worker owns the namespace, image catalogue and both request transports.
  * Published work transfers to the supervisor. Queue locks never cover IO. */
 struct md_fs_worker_launch {
+    const struct md_identity *login;
+    const char *hostname;
     const struct md_fs_attachment *attachments;
     unsigned attachment_count;
     int statistics;
@@ -72,6 +74,7 @@ struct md_fs_worker_launch {
 int md_fs_worker_start(const char *store, const char *endpoint, const char *admit, struct md_task_registry *, struct md_fd_exchanges *,
         const struct md_fs_worker_launch *, struct md_fs_worker **out);
 int md_fs_worker_fd(struct md_fs_worker *);
+const char *md_fs_worker_hostname(struct md_fs_worker *);
 /* Borrowed wake owner; retained resource turns may outlive worker shutdown. */
 struct md_resource_wakeup *md_fs_worker_wakeup(struct md_fs_worker *);
 /* Borrowed until worker_stop; initialized before startup acknowledges readiness. */

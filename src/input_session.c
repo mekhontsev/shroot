@@ -282,7 +282,7 @@ int md_input_session_start(struct md_filesystem *fs,const struct md_input_launch
     int parent=md_fs_private_mounts_parent(fs->store);
     if (parent<0) { error=parent; goto failed; }
     if (fs->devices) s->dev=md_provider_tree_retain(fs->devices);
-    else error=md_fs_devices_prepare(fs,1,&s->dev);
+    else error=md_fs_devices_prepare(fs,1,NULL,&s->dev);
     s->sys=md_provider_tree_retain(sysfs);
     s->udev=md_provider_tree_new(parent,-1,NULL,0,NULL,NULL);
     close(parent);

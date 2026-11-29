@@ -192,11 +192,6 @@ int md_image_launch(enum md_image_command kind, int argc, char **argv) {
     struct md_inode_store *s = NULL;
     int r = md_inode_store_open(path, 0, &s);
     if (!r && s->readonly) r = -EROFS;
-    char hostname[MD_HOSTNAME_SIZE];
-    struct stat instance;
-    if (!r && fstat(s->lifetime->root, &instance)) r = -errno;
-    if (!r) snprintf(hostname, sizeof(hostname), "md-%llx-%llx",
-        (unsigned long long)instance.st_dev, (unsigned long long)instance.st_ino);
     struct md_fs_storage_cache storage={0};
     struct md_filesystem fs = {.store=s,.storage=&storage};
     if (!r) r = md_fs_mounts_open(&fs, attachments, attachment_count);
@@ -235,7 +230,7 @@ int md_image_launch(enum md_image_command kind, int argc, char **argv) {
     char *login[] = {(char *)shell, "-l"};
     if (kind == MD_IMAGE_LOGIN && position == argc) { command = login; command_count = 2; }
     size_t total = entry_count + explicit_count + command_count;
-    size_t launch_count=3+2*owner_count+statistics+!!diagnostics+2+2+md_network_profile_arguments(&network,NULL)+2*!!gamepad_endpoint+4*guest_user
+    size_t launch_count=3+2*owner_count+statistics+!!diagnostics+2+2*!!hostname_override+md_network_profile_arguments(&network,NULL)+2*!!gamepad_endpoint+4*guest_user
         +3*(attachment_count+routes.count)+8+8*(kind==MD_IMAGE_LOGIN)
         +2*(env_count+override_count)+2*!!path_prefix+1+total+1;
     if (!r && (!total || launch_count>MD_EXEC_POINTERS)) r = -E2BIG;
@@ -278,7 +273,7 @@ int md_image_launch(enum md_image_command kind, int argc, char **argv) {
         if (statistics) launch[n++] = "--statistics";
         if (diagnostics) launch[n++] = (char *)diagnostics;
         launch[n++] = "--cwd"; launch[n++] = (char *)working;
-        launch[n++] = "--hostname"; launch[n++] = (char *)(hostname_override ? hostname_override : hostname);
+        if (hostname_override) { launch[n++] = "--hostname"; launch[n++] = (char *)hostname_override; }
         n+=md_network_profile_arguments(&network,launch+n);
         if (gamepad_endpoint) { launch[n++]="--gamepad-endpoint"; launch[n++]=(char *)gamepad_endpoint; }
         for (unsigned i = 0; i < routes.count; ++i) {

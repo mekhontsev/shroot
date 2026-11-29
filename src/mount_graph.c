@@ -9,6 +9,7 @@
 #include "mount_pin.h"
 #include "temporary_directory.h"
 #include "host_fs_view.h"
+#include "device_tree.h"
 #include "procfs_view.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -17,9 +18,10 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { MAGIC=0x4d444d47U, VERSION=17, HEADER=144 };
+enum { MAGIC=0x4d444d47U, VERSION=18, HEADER=144 };
 enum { INODE=1, DETACHED=2, RETIRED=4, LOCKED=8, PROC=16, PARENTLESS=32, ROOT_PROVIDERS=64, HOST_SYSFS=128, HOST_DEVFS=256, HOST_DEVICES=512, HOST_PROCFS=1024 };
-#define HOST_PROVIDERS (HOST_SYSFS|HOST_DEVFS|HOST_DEVICES|HOST_PROCFS)
+enum { DEVPTS=2048 };
+#define HOST_PROVIDERS (HOST_SYSFS|HOST_DEVFS|HOST_DEVICES|HOST_PROCFS|DEVPTS)
 struct entry { uint32_t parent, flags; struct md_fd_identity source, target, policy, super_policy;
     uint32_t storage, descriptor; uint64_t generation, proc_namespace;
     uint32_t shared, master, unbindable, reserved; struct md_procfs_policy proc_policy; };
@@ -113,13 +115,16 @@ static unsigned stores(const struct md_view_mount *entries, unsigned size, struc
     }
     return count;
 }
+static struct md_mount_policy *super_policy(const struct md_view_mount *m) {
+    return m->devpts ? md_devpts_super_policy(m->devpts) : m->provider ? md_provider_tree_super_policy(m->provider) : NULL;
+}
 unsigned md_mount_graph_rights(struct md_mount_namespace *view) {
     if (!view || (view->tree && view->tree->count>MD_FS_MOUNTS_MAX)) return 0;
     if (md_mount_graph_sync(view)) return 0;
     struct md_inode_lifetime *owners[(view->tree ? view->tree->count : 0)+1];
     unsigned count=stores(view->tree ? view->tree->mounts : NULL,view->tree ? view->tree->count : 0,owners), rights=4;
     for (unsigned i=0;view->tree && i<view->tree->count;++i)
-        if (view->tree->mounts[i].id) rights+=3+!!view->tree->mounts[i].provider;
+        if (view->tree->mounts[i].id) rights+=3+!!super_policy(&view->tree->mounts[i]);
     if (view->base.source>=0) rights+=2;
     for (unsigned i=0;i<count;++i) rights+=md_inode_custody_rights(owners[i]);
     return rights;
@@ -269,9 +274,16 @@ static int mount_slot(const struct md_mount_namespace *view, const struct md_vie
     return md_view_mount_slot(view,m,count);
 }
 static int mount_portable(const struct md_view_mount *m) {
-    if (m->local_custody || m->devpts || m->cgroup || m->sysfs || m->ipc_namespace || m->file.ops) return 0;
+    if (m->local_custody || m->cgroup || m->sysfs || m->ipc_namespace || m->file.ops) return 0;
+    if (m->devpts) {
+        struct stat root;
+        return !md_devpts_owner(m->devpts) && !fstat(md_devpts_root(m->devpts),&root)
+            && md_view_same(&root,&m->native);
+    }
     if (!m->provider) return 1;
-    return (md_host_fs_kind(m->provider) || (m->backing==MD_MOUNT_PROC && md_procfs_export(m->provider,NULL)))
+    enum md_host_fs_view kind=md_host_fs_kind(m->provider);
+    if (kind==MD_HOST_FS_DEVICES && !md_device_tree_portable(m->provider)) return 0;
+    return (kind || (m->backing==MD_MOUNT_PROC && md_procfs_export(m->provider,NULL)))
         && md_provider_tree_root_matches(m->provider,&m->native);
 }
 static int layout_supported(const struct md_mount_namespace *view,const struct md_mount_layout *l,int exporting) {
@@ -340,7 +352,7 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
     }
     out->storages=stores(entries,count,owners);
     unsigned next=out->base_descriptor ? 5 : 3;
-    for (unsigned i=0;i<count;++i) if (entries[i].id) next+=3+!!entries[i].provider;
+    for (unsigned i=0;i<count;++i) if (entries[i].id) next+=3+!!super_policy(&entries[i]);
     for (unsigned i=0;i<out->storages;++i) {
         out->storage[i]=(struct storage){.root={owners[i]->device,owners[i]->inode},
             .start=next,.count=md_inode_custody_rights(owners[i])};
@@ -355,7 +367,7 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
         e->shared=md_mount_group_id(m->links.shared);
         e->master=md_mount_group_id(m->links.master);
         e->unbindable=m->links.unbindable;
-        e->descriptor=next; next+=3+!!m->provider;
+        e->descriptor=next; next+=3+!!super_policy(m);
         if (m->storage) {
             if (!md_view_inode(m)) return -EINVAL;
             unsigned j=0; while (j<out->storages && !md_inode_lifetime_same(m->storage,owners[j])) ++j;
@@ -364,6 +376,7 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
         }
         e->flags=(md_view_inode(m) ? INODE : 0) | (m->detached ? DETACHED : 0) | (m->locked ? LOCKED : 0);
         if (m->root_providers) e->flags|=ROOT_PROVIDERS;
+        if (m->devpts) e->flags|=DEVPTS;
         if (m->provider) {
             enum md_host_fs_view kind=md_host_fs_kind(m->provider);
             e->flags|=md_procfs_export(m->provider,&e->proc_policy) ? HOST_PROCFS
@@ -380,7 +393,7 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
             e->parent=j+1;
         }
         if (fds) {
-            int source=m->provider ? md_provider_tree_root(m->provider) : m->source;
+            int source=m->devpts ? md_devpts_root(m->devpts) : m->provider ? md_provider_tree_root(m->provider) : m->source;
             int r=source_object(source,md_fd_identity(&m->native),&(struct stat){0},e->flags);
             if (!r) r=path_object(m->target,md_fd_identity(&m->guest),&(struct stat){0},0);
             if (r) return r;
@@ -396,8 +409,8 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
         struct stat st; if (fstat(policy,&st)) return -errno;
         e->policy=md_fd_identity(&st);
         if (fds) fds[e->descriptor+2]=policy;
-        if (m->provider) {
-            int super=md_mount_policy_share(md_provider_tree_super_policy(m->provider));
+        if (super_policy(m)) {
+            int super=md_mount_policy_share(super_policy(m));
             if (super<0) return super;
             if (fstat(super,&st)) return -errno;
             e->super_policy=md_fd_identity(&st);
@@ -725,7 +738,7 @@ static int import_known(struct md_mount_graph_parcel *p,struct md_mount_namespac
         r=md_mount_links_observe(e->shared,e->master,e->unbindable,&m->links);
         if (r) break;
         m->backing=(e->flags&INODE) ? MD_MOUNT_INODE : e->flags&PROC ? MD_MOUNT_PROC
-            : e->flags&HOST_PROVIDERS ? MD_MOUNT_PROVIDER : MD_MOUNT_NATIVE;
+            : e->flags&DEVPTS ? MD_MOUNT_DEVPTS : e->flags&HOST_PROVIDERS ? MD_MOUNT_PROVIDER : MD_MOUNT_NATIVE;
         if ((e->flags&PROC) && e->proc_namespace!=md_pid_namespace_inode(NULL)) {
             m->pid_namespace=md_pid_namespace_by_inode(e->proc_namespace);
             if (!m->pid_namespace) { r=-EXDEV; break; }
@@ -738,11 +751,12 @@ static int import_known(struct md_mount_graph_parcel *p,struct md_mount_namespac
         m->source=take(p,e->descriptor); m->target=take(p,e->descriptor+1);
         if (fstat(m->source,&m->native) || fstat(m->target,&m->guest)) r=-errno;
         if (!r && (e->flags&HOST_PROVIDERS)) {
-            m->provider=e->flags&HOST_PROCFS ? md_procfs_import(m->source,&e->proc_policy)
+            if (e->flags&DEVPTS) m->devpts=md_devpts_import(m->source);
+            else m->provider=e->flags&HOST_PROCFS ? md_procfs_import(m->source,&e->proc_policy)
                 : md_host_fs_import(m->source,e->flags&HOST_SYSFS ? MD_HOST_FS_SYS
                 : e->flags&HOST_DEVICES ? MD_HOST_FS_DEVICES : MD_HOST_FS_DEV);
-            if (!m->provider) r=-errno;
-            if (!r) r=md_mount_policy_import(md_provider_tree_super_policy(m->provider),p->fd[e->descriptor+3]);
+            if (!super_policy(m)) r=-errno;
+            if (!r) r=md_mount_policy_import(super_policy(m),p->fd[e->descriptor+3]);
             if (!r) take(p,e->descriptor+3);
         }
         if (!r) r=md_mount_policy_import(&m->policy,p->fd[e->descriptor+2]);

@@ -63,8 +63,12 @@ struct md_provider_tree *md_device_tree_new(int parent,int hide_native_input) {
     for (unsigned i=0;i<count;++i) if (mkdirat(md_provider_tree_root(tree),dirs[i],0755)) {
         error=errno; md_provider_tree_release(tree); errno=error; return NULL;
     }
+    if (symlinkat("pts/ptmx",md_provider_tree_root(tree),"ptmx")) {
+        error=errno; md_provider_tree_release(tree); errno=error; return NULL;
+    }
     return tree;
 }
+int md_device_tree_matches(const struct md_provider_tree *tree) { return md_provider_tree_matches(tree,&operations); }
 int md_device_tree_portable(const struct md_provider_tree *tree) {
     struct registry *r=md_provider_tree_context((struct md_provider_tree *)tree,&operations);
     if (!r) return 0;

@@ -121,10 +121,12 @@ int md_view_identity(struct md_filesystem *fs, int fd, struct md_view_object **o
     if (r) return r;
     struct md_view_mount *mount=NULL;
     for (unsigned i = 0; i < m->count; ++i) {
-        if (m->mounts[i].backing!=MD_MOUNT_NATIVE || m->mounts[i].detached) continue;
-        r = md_view_fdpath(m->mounts[i].source, root, sizeof(root));
-        if (r) return r;
-        if (!beneath(path, root)) continue;
+        if (m->mounts[i].detached || !m->mounts[i].id) continue;
+        if (m->mounts[i].backing==MD_MOUNT_NATIVE) {
+            r = md_view_fdpath(m->mounts[i].source, root, sizeof(root));
+            if (r) return r;
+            if (!beneath(path, root)) continue;
+        } else if (!m->mounts[i].devpts || !S_ISDIR(st.st_mode) || !md_view_same(&m->mounts[i].native,&st)) continue;
         if (mount) return -ENOTSUP;
         mount=&m->mounts[i];
     }

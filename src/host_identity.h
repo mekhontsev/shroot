@@ -2,6 +2,8 @@
 #define MD_HOST_IDENTITY_H
 
 #define MD_HOSTNAME_SIZE 65
+struct md_filesystem;
+int md_guest_hostname_prepare(struct md_filesystem *,const char *override,char name[MD_HOSTNAME_SIZE]);
 /* Launch configuration, not a writable kernel UTS namespace. */
 static inline int md_hostname_valid(const char *name) {
     unsigned n=0, label=0;

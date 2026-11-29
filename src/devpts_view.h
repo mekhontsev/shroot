@@ -5,6 +5,8 @@
 #include <sys/stat.h>
 struct md_devpts;
 struct md_devpts *md_devpts_new(int parent,const char *,const struct md_identity *);
+struct md_devpts *md_devpts_import(int root);
+int md_devpts_inherit_terminal(struct md_devpts *,int fd,uid_t,gid_t);
 struct md_user_namespace *md_devpts_owner(struct md_devpts *);
 struct md_mount_policy *md_devpts_super_policy(struct md_devpts *);
 int md_devpts_reconfigure(struct md_devpts *,const char *,const struct md_identity *);

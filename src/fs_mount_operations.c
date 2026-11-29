@@ -142,7 +142,7 @@ static int devpts_operation(struct md_filesystem *fs,struct md_mount_namespace *
         break;
     }
     case MD_FS_ACCESS:
-        if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) r=-EINVAL;
+        if (!id || (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS))) r=-EINVAL;
         else if ((q->mode&W_OK) && (r=readonly_data(mount,fd))) break;
         else {
             struct md_identity actor=md_identity_access(id,!!(q->flags&MD_AT_EACCESS));

@@ -113,6 +113,25 @@ static void watches(const char *root,int private) {
     close(watch);
     puts("PASS devpts watches: O_PATH, caller open, dup, fork, last close, oneshot and master retirement");
 }
+static void launch_pts(void) {
+    char link[32];
+    ssize_t n=readlink("/dev/ptmx",link,sizeof(link));
+    assert(n==8 && !memcmp(link,"pts/ptmx",8));
+    struct stat link_stat; assert(!lstat("/dev/ptmx",&link_stat) && link_stat.st_uid==0 && link_stat.st_gid==0);
+    for (unsigned replacement=0;replacement<2;++replacement) {
+        if (replacement) assert(!mount("devpts","/dev/pts","devpts",MS_NOSUID|MS_NOEXEC,"newinstance,mode=620,ptmxmode=666"));
+        int master=open("/dev/ptmx",O_RDWR|O_NOCTTY); assert(master>=0);
+        unsigned number; assert(!ioctl(master,TIOCGPTN,&number));
+        char path[64]; snprintf(path,sizeof(path),"/dev/pts/%u",number);
+        struct stat st; assert(!stat(path,&st) && S_ISCHR(st.st_mode));
+        assert((st.st_mode&0777)==(replacement ? 0620 : 0600));
+        assert(!chown(path,123,456) && !chmod(path,0640));
+        assert(!stat(path,&st) && st.st_uid==123 && st.st_gid==456 && (st.st_mode&0777)==0640);
+        close(master);
+        assert(stat(path,&st)<0 && errno==ENOENT);
+        if (replacement) assert(!umount("/dev/pts"));
+    }
+}
 static void limits(void) {
     const char *path="/tmp/pts-limit";
     assert(!mkdir(path,0700));
@@ -258,6 +277,7 @@ int test_devpts_guest(int pid_namespace) {
         puts("PASS guest devpts: PID namespace terminal ownership"); return 0;
     }
     assert(!unshare(CLONE_NEWNS));
+    launch_pts();
     assert(!mkdir("/tmp/pts-a",0700) && !mkdir("/tmp/pts-b",0700));
     assert(!mount("devpts","/tmp/pts-a","devpts",MS_NOSUID|MS_NOEXEC,"newinstance,ptmxmode=0666,mode=620,max=1048576"));
     assert(!mount("devpts","/tmp/pts-b","devpts",MS_NOSUID|MS_NOEXEC,"newinstance,ptmxmode=0666,mode=600"));

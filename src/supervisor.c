@@ -916,12 +916,13 @@ int main(int argc, char **argv) {
         umask(0);
         CHECK(!md_task_registry_publish(tasks, leader, leader, &thread(leader)->identity, NULL));
         struct md_input_launch input={.endpoint=gamepad_endpoint,.wake_fd=fd_ready};
-        struct md_fs_worker_launch fs_launch={.attachments=attachments,.attachment_count=attachment_count,
+        struct md_fs_worker_launch fs_launch={.login=&launch_identity,.hostname=selected_hostname,.attachments=attachments,.attachment_count=attachment_count,
             .statistics=statistics!=NULL,.inherited=&inherited_ipc,.input=&input,.network=&network_profile};
         int startup = md_fs_worker_start(store, endpoint, admitted_path, tasks, fd_exchanges, &fs_launch, &filesystem);
         md_ipc_inherited_release(&inherited_ipc);
         if (startup) errno = -startup;
         CHECK(!startup);
+        selected_hostname=md_fs_worker_hostname(filesystem);
         struct md_mount_namespace *mounts=md_fs_worker_mounts(filesystem);
         struct md_task_resources owner_resources={.mounts=mounts};
         CHECK(!md_task_registry_publish(tasks,getpid(),getpid(),&owner,&owner_resources));
