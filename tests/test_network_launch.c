@@ -336,8 +336,17 @@ static void reserved_publication(void) {
     assert(!md_network_endpoint_open(n,0,AF_INET,SOCK_DGRAM,0,&endpoint,&udp));
     socklen_t size=sizeof(one);
     assert(!md_network_endpoint_sockopt(endpoint,udp,&root,1,SOL_SOCKET,SO_REUSEADDR,&one,&size));
-    assert(!md_network_endpoint_bind(endpoint,udp,&root,(void *)&address,sizeof(address)));
+    struct sockaddr_in udp_address={.sin_family=AF_INET,.sin_addr=address.sin_addr};
+    assert(!md_network_endpoint_bind(endpoint,udp,&root,(void *)&udp_address,sizeof(udp_address)));
+    struct sockaddr_storage selected;
+    socklen_t selected_size=sizeof(selected);
+    assert(!md_network_endpoint_name(endpoint,udp,0,&selected,&selected_size));
+    assert(selected_size==sizeof(udp_address));
+    memcpy(&udp_address,&selected,sizeof(udp_address));
+    assert(udp_address.sin_family==AF_INET && udp_address.sin_addr.s_addr==address.sin_addr.s_addr
+        && udp_address.sin_port);
     e[3].value[0]=IPPROTO_UDP;
+    memcpy(e[5].value,&udp_address.sin_port,sizeof(udp_address.sin_port));
     for (unsigned stage=0;stage<5;++stage) {
         pthread_mutex_lock(&n->fabric->lock);
         if (stage==1 || stage==3) {
@@ -351,7 +360,7 @@ static void reserved_publication(void) {
         pthread_mutex_unlock(&n->fabric->lock);
         int probe=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
         assert(probe>=0 && !setsockopt(probe,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one)));
-        int result=bind(probe,(void *)&address,sizeof(address));
+        int result=bind(probe,(void *)&udp_address,sizeof(udp_address));
         assert(stage==3 ? result==-1 && errno==EADDRINUSE : !result);
         close(probe);
     }
