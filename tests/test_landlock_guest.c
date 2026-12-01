@@ -243,6 +243,7 @@ static void mount_paths(void) {
     assert(!mount(NULL,"/",NULL,MS_REC|MS_PRIVATE,NULL));
     assert(!mkdir("denied/mount",0700) && !mkdir("allowed/mount",0700));
     assert(!mount("tmpfs","denied/mount","tmpfs",0,NULL));
+    assert(!mkdir("denied/mount/child",0700));
     assert(!mkdir("denied/mount/nested",0700));
     assert(!mount("ramfs","denied/mount/nested","ramfs",0,NULL));
     const char *paths[]={"denied/mount/file","denied/mount/nested/file"};
@@ -262,6 +263,8 @@ static void mount_paths(void) {
             }
             readable("denied/mount/file",variant==0 || variant==2 || variant==3);
             readable("allowed/mount/file",variant!=2);
+            readable("denied/mount/child",variant==0 || variant==2 || variant==3);
+            readable("allowed/mount/child",variant!=2);
             readable("denied/mount/nested/file",variant==0 || variant==2 || variant==3);
             readable("allowed/mount/nested/file",variant!=2);
             denied("allowed/mount/file"); denied("denied/mount/nested/file");

@@ -12,6 +12,16 @@
 #include <string.h>
 #include <unistd.h>
 
+static _Thread_local const char *observed_leaf;
+static _Thread_local unsigned leaf_lookups;
+int __real_mdi_lookup(struct md_inode_store *,const struct mdi_node *,const char *,struct mdi_node *,
+    struct stat *,struct mdi_path_pin *);
+int __wrap_mdi_lookup(struct md_inode_store *s,const struct mdi_node *parent,const char *name,
+        struct mdi_node *out,struct stat *st,struct mdi_path_pin *pin) {
+    if (observed_leaf && !strcmp(observed_leaf,name)) ++leaf_lookups;
+    return __real_mdi_lookup(s,parent,name,out,st,pin);
+}
+
 static struct md_fs_result request(struct md_filesystem *fs,unsigned operation,const char *path,
         unsigned flags,unsigned mode,uint64_t resolve,void *data,size_t size) {
     struct md_fs_result out;
@@ -19,6 +29,47 @@ static struct md_fs_result request(struct md_filesystem *fs,unsigned operation,c
         .flags=flags,.mode=mode,.resolve=resolve};
     md_fs_execute(fs,&q,&out,&(struct md_fs_output){.data=data,.capacity=size});
     return out;
+}
+static void directory_opens(struct md_filesystem *fs,const char *target) {
+    struct md_inode_store *s=fs->store;
+    struct md_fs_request searchable={.operation=MD_FS_CHMOD,.directory={-1,-1},.path={"/",NULL},.mode=0755};
+    assert(!md_inode_metadata(s,&searchable));
+    searchable.path[0]="/tree"; assert(!md_inode_metadata(s,&searchable));
+    assert(!md_inode_mkdir(s,-1,"/tree/private",0));
+    struct md_fs_request bind={.operation=MD_FS_MOUNT,.mode=MD_FS_MOUNT_BIND,.flags=MS_BIND,
+        .directory={-1,-1},.path={target,"/tree"}};
+    struct md_fs_result r;
+    md_fs_execute(fs,&bind,&r,NULL); assert(!r.error);
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/private",target);
+    struct md_identity user=md_identity_new(1000,1000);
+    const struct md_identity *saved=s->identity;
+    s->identity=&user;
+    observed_leaf="private"; leaf_lookups=0;
+    r=request(fs,MD_FS_OPEN,path,O_PATH|O_DIRECTORY|O_NOFOLLOW,0,RESOLVE_IN_ROOT,NULL,0);
+    if (r.error) fprintf(stderr,"O_PATH %s: %d, leaf lookups=%u\n",path,r.error,leaf_lookups);
+    assert(!r.error && r.fd>=0);
+    assert((fcntl(r.fd,F_GETFL)&(O_PATH|O_DIRECTORY|O_NOFOLLOW))==(O_PATH|O_DIRECTORY|O_NOFOLLOW));
+    close(r.fd);
+    r=request(fs,MD_FS_OPEN,path,O_RDONLY|O_DIRECTORY,0,RESOLVE_IN_ROOT,NULL,0);
+    assert(r.error==-EACCES && r.fd<0);
+    assert(leaf_lookups==2);
+    s->identity=saved;
+    r=request(fs,MD_FS_OPEN,path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW,0,RESOLVE_IN_ROOT,NULL,0);
+    assert(!r.error && r.fd>=0 && leaf_lookups==3); close(r.fd);
+    observed_leaf=NULL;
+    test_format(path,sizeof(path),"%s/link",target);
+    r=request(fs,MD_FS_OPEN,path,O_PATH|O_NOFOLLOW,0,RESOLVE_IN_ROOT,NULL,0);
+    struct stat st;
+    assert(!r.error && !fstat(r.fd,&st) && S_ISLNK(st.st_mode)); close(r.fd);
+    r=request(fs,MD_FS_OPEN,path,O_DIRECTORY,0,RESOLVE_IN_ROOT,NULL,0);
+    assert(r.error==-ENOTDIR);
+    test_format(path,sizeof(path),"%s/new-file",target);
+    r=request(fs,MD_FS_OPEN,path,O_CREAT|O_EXCL|O_RDWR,0600,RESOLVE_IN_ROOT,NULL,0);
+    assert(!r.error && r.fd>=0); close(r.fd);
+    r=request(fs,MD_FS_OPEN,path,O_CREAT|O_EXCL|O_RDWR,0600,RESOLVE_IN_ROOT,NULL,0);
+    assert(r.error==-EEXIST);
+    bind.mode=MD_FS_MOUNT_UMOUNT; bind.flags=MNT_DETACH; bind.path[1]=NULL;
+    md_fs_execute(fs,&bind,&r,NULL); assert(!r.error);
 }
 static void dynamic_queries(const char *base) {
     char store[PATH_MAX],native[PATH_MAX],host[PATH_MAX],targets[24][32];
@@ -93,6 +144,7 @@ static void dynamic_queries(const char *base) {
         assert(r.error==-ENOTDIR);
         assert(!s->locked && !s->read_depth); md_inode_measure(s,NULL);
     }
+    directory_opens(&fs,targets[23]);
     /* A dynamically added file bind covers a native leaf without requiring
      * a database object ID. Removing it invalidates the same placement index. */
     struct md_fs_request mount={.operation=MD_FS_MOUNT,.mode=MD_FS_MOUNT_BIND,.flags=MS_BIND,

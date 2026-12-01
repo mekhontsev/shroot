@@ -434,6 +434,12 @@ static int selected_operation(unsigned operation) {
     default: return 0;
     }
 }
+/* A directory has no hardlink alias to capture. For a non-creating read
+ * or path open, the selected FD supplies its identity, not its permissions. */
+static int selected_directory_open(const struct md_fs_request *q,const struct md_view_location *a) {
+    return q->operation==MD_FS_OPEN && S_ISDIR(a->captured_metadata.st_mode)
+        && !(q->flags&~(O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK|MD_O_LARGEFILE));
+}
 static void inode(struct md_filesystem *fs, struct md_mount_namespace *view, struct md_view_mount *mount,
         const struct md_fs_request *q, struct md_fs_result *out, const struct md_fs_output *output) {
     int foreign=view!=fs->mounts;
@@ -470,13 +476,17 @@ static void inode_selected(struct md_filesystem *fs, const struct md_fs_request 
         if (!(flags&O_PATH) && (flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) {
             out->error=-EEXIST; return;
         }
-        struct stat st;
-        if (fstat(a->fd,&st)) { out->error=-errno; return; }
-        if (!(flags&O_PATH) && (flags&O_CREAT) && S_ISDIR(st.st_mode)) { out->error=-EISDIR; return; }
+        if (!(flags&O_PATH) && (flags&O_CREAT)) {
+            struct stat st;
+            if (fstat(a->fd,&st)) { out->error=-errno; return; }
+            if (S_ISDIR(st.st_mode)) { out->error=-EISDIR; return; }
+        }
         if (q->operation==MD_FS_OPEN_IMAGE) {
             if (!output || !output->data || output->capacity<sizeof(struct md_image_identity)) {
                 out->error=-ERANGE; return;
             }
+            struct stat st;
+            if (fstat(a->fd,&st)) { out->error=-errno; return; }
             if (!S_ISREG(st.st_mode)) { out->error=-EACCES; return; }
             local.operation=MD_FS_ACCESS; local.flags=MD_AT_EACCESS; local.mode=X_OK;
             inode(fs,a->view,a->mount,&local,out,NULL);
@@ -1006,7 +1016,8 @@ paths:;
         /* The provider retains the exact resolved objects before suspension. */
     } else if (!r && !md_view_inode(a.mount)) native(fs, q, &a, &b, out, output);
     else if (!r && ((q->operation==MD_FS_OPEN_IMAGE && !md_view_base(a.view,a.mount))
-            || (a.fd>=0 && !strcmp(a.name,".") && selected_operation(q->operation)))) {
+            || (a.fd>=0 && (selected_directory_open(q,&a)
+                || (!strcmp(a.name,".") && selected_operation(q->operation)))))) {
         inode_selected(fs,q,&a,out,output);
     } else if (!r) {
         struct md_fs_request local = *q;
