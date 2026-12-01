@@ -250,12 +250,9 @@ static int prepare(struct md_view_mount *out, int source, int target,
         .storage=md_inode_lifetime_retain(storage)};
     atomic_init(&out->anchors,0);
     int r=md_mount_policy_set(&out->policy,policy);
-    if (!r) r=md_mount_id_allocate(&out->id);
     if (!r && (out->source=fcntl(source,F_DUPFD_CLOEXEC,3))<0) r=-errno;
     if (!r && (out->target=fcntl(target,F_DUPFD_CLOEXEC,3))<0) r=-errno;
-    if (!r && (fstat(out->source,&out->native) || fstat(out->target,&out->guest))) r=-errno;
-    if (!r) r=md_view_mount_prepare_transport(out);
-    return r;
+    return r ? r : md_view_mount_admit(out,NULL);
 }
 static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
         struct md_view_location *target,struct md_view_mount **out,const struct md_view_location *resolved) {
@@ -505,11 +502,9 @@ int md_view_attach_sources(struct md_filesystem *fs,const struct md_mount_attach
         const struct md_view_location *target=items[i].target;
         struct stat st;
         if (fstat(source->fd,&st)) { r=-errno; break; }
-        int directory=S_ISDIR(st.st_mode);
-        if (!directory && !S_ISREG(st.st_mode)) r=-EOPNOTSUPP;
-        if (!r && target && fstat(target->fd,&st)) r=-errno;
-        if (!r && directory!=!!S_ISDIR(st.st_mode)) r=directory ? -ENOTDIR : -EISDIR;
-        if (!r && !directory && !S_ISREG(st.st_mode)) r=-EINVAL;
+        mode_t mode=st.st_mode;
+        if (target && fstat(target->fd,&st)) r=-errno;
+        if (!r) r=md_view_attachment_types(mode,st.st_mode);
     }
     if (r) return r;
     if (!r && !fs->mounts->tree) {

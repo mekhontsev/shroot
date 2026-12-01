@@ -470,6 +470,39 @@ static int external_target(struct md_filesystem *fs,const char *target,struct md
     }
     md_view_location_close(&parent); return error;
 }
+static int reserved_target(const char *path) {
+    return beneath(path,"/dev") || beneath(path,"/proc") || beneath(path,"/sys");
+}
+
+static int attachment_target(struct md_filesystem *fs,const struct md_fs_attachment *entry,
+        mode_t mode,int metric,struct md_view_location *out) {
+    if (entry->flags&MD_FS_ATTACHMENT_FUSE) return external_target(fs,entry->target,out);
+    if (metric) return md_fs_proc_metric_location(fs,entry->target,out);
+    if (reserved_target(entry->target)) return -EINVAL;
+    int create=entry->flags&MD_FS_ATTACHMENT_CREATE;
+    int dir=S_ISDIR(mode);
+    int error=md_view_walk(fs,MD_INODE_ROOT,NULL,entry->target,1,create ? (dir ? 2 : 1) : 0,0,out);
+    if (error || out->fd>=0) return error;
+    /* Check the resolved parent before creating anything, including when an
+     * ordinary-looking target follows a symlink into a reserved filesystem. */
+    char path[PATH_MAX];
+    error=md_view_path(fs,out->parent,out->mount,path,sizeof(path));
+    if (!error && reserved_target(path)) error=-EINVAL;
+    struct md_fs_anchor *origin=NULL;
+    if (!error) error=md_view_anchor_duplicate(fs,out->view,out->mount,out->parent,&origin);
+    if (!error) {
+        struct md_fs_request request={.operation=dir ? MD_FS_MKDIR : MD_FS_MKNOD,
+            .directory={out->parent,-1},.origin={origin,NULL},.path={out->name,NULL},.mode=dir ? 0755 : S_IFREG|0644};
+        struct md_fs_result result;
+        md_fs_execute(fs,&request,&result,NULL);
+        error=result.error;
+    }
+    struct md_view_location created;
+    if (!error || error==-EEXIST) error=md_view_walk(fs,out->parent,origin,out->name,0,0,0,&created);
+    md_fs_anchor_release(origin); md_view_location_close(out);
+    if (!error) *out=created;
+    return error;
+}
 int md_fs_mounts_open(struct md_filesystem *fs, const struct md_fs_attachment *entries, unsigned count) {
     if (fs->mounts || count > MD_FS_MOUNTS_MAX) return -EINVAL;
     fs->mounts = md_mount_namespace_new();
@@ -486,18 +519,32 @@ int md_fs_mounts_open(struct md_filesystem *fs, const struct md_fs_attachment *e
     struct attachment_path *paths=calloc(count,sizeof(*paths));
     if (!paths) { md_fs_mounts_close(fs); return -ENOMEM; }
     int r = 0;
+    struct md_view_mount *pending=NULL;
+    unsigned failed=0;
+    int proc_ready=0;
     for (unsigned i = 0; i < count && !r; ++i) {
         const struct md_fs_attachment *entry = &entries[i];
-        struct md_view_mount *m = &tree->mounts[tree->count];
+        failed=i;
+        int external=!!(entry->flags&MD_FS_ATTACHMENT_FUSE);
+        if (!md_attachment_option(entry->flags) || !entry->source || !entry->target
+                || (entry->source[0]!='/' && !(external && entry->source[0]=='@'))
+                || entry->target[0]!='/') { r=-EINVAL; break; }
+        int metric=md_fs_proc_metric_target(entry->target);
+        if (metric) {
+            if (entry->flags & (MD_FS_ATTACHMENT_STORE|MD_FS_ATTACHMENT_FUSE)) { r=-EINVAL; break; }
+            if (!proc_ready) r=md_fs_proc_prepare(fs);
+            if (r) break;
+            proc_ready=1;
+        }
+        if (tree->count>=MD_FS_MOUNTS_MAX) { r=-ENOSPC; break; }
+        struct md_view_mount *m=pending=&tree->mounts[tree->count];
         m->generation=1;
         m->source = m->target = -1;
-        if (!md_attachment_option(entry->flags)) { r=-EINVAL; break; }
-        r = md_mount_policy_set(&m->policy,entry->flags & MD_FS_ATTACHMENT_READONLY ? MD_MOUNT_READONLY : 0);
-        if (!r) r = md_mount_id_allocate(&m->id);
+        unsigned policy=entry->flags & MD_FS_ATTACHMENT_READONLY ? MD_MOUNT_READONLY : 0;
+        if (metric) policy|=MD_MOUNT_READONLY|MD_MOUNT_NOSUID|MD_MOUNT_NODEV|MD_MOUNT_NOEXEC;
+        r=md_mount_policy_set(&m->policy,policy);
+        if (!r && metric) r=md_mount_policy_lock(&m->policy);
         if (r) break;
-        int external=!!(entry->flags&MD_FS_ATTACHMENT_FUSE);
-        if (!entry->source || !entry->target || (entry->source[0]!='/' && !(external && entry->source[0]=='@'))
-                || entry->target[0]!='/') { r=-EINVAL; break; }
         if (external) {
             struct md_mount_source source={.fd=-1};
             r=md_fuse_external_source(fs,entry->source,&source);
@@ -520,31 +567,28 @@ int md_fs_mounts_open(struct md_filesystem *fs, const struct md_fs_attachment *e
             }
             if(r) break;
         } else {
-            m->source = open(entry->source, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            m->source = open(entry->source, O_PATH | O_CLOEXEC | O_NOFOLLOW);
             if (m->source < 0) { r = -errno; break; }
         }
+        struct stat source_st;
+        if (fstat(m->source,&source_st)) { r=-errno; break; }
+        if (!S_ISDIR(source_st.st_mode) && !S_ISREG(source_st.st_mode)) { r=-EOPNOTSUPP; break; }
+        if (metric && !S_ISREG(source_st.st_mode)) { r=-EINVAL; break; }
         struct md_view_location target_location;
-        r = external ? external_target(fs,entry->target,&target_location)
-            : md_view_walk(fs, MD_INODE_ROOT, NULL, entry->target, 1, 0, 0, &target_location);
-        if (!external && r == -ENOENT && (entry->flags & MD_FS_ATTACHMENT_CREATE)) {
-            struct md_fs_request request = {.operation=MD_FS_MKDIR,.directory={MD_INODE_ROOT,-1},
-                .path={entry->target,NULL},.mode=0755};
-            struct md_fs_result result;
-            md_fs_execute(fs,&request,&result,NULL);
-            r=result.error;
-            if (!r || r==-EEXIST)
-                r=md_view_walk(fs,MD_INODE_ROOT,NULL,entry->target,1,0,0,&target_location);
-        }
+        r=attachment_target(fs,entry,source_st.st_mode,metric,&target_location);
         if (r) break;
         m->target = target_location.fd; target_location.fd = -1;
         m->parent = target_location.mount;
         md_view_location_close(&target_location);
-        if (fstat(m->source, &m->native) || fstat(m->target, &m->guest)) { r = -errno; break; }
+        r=md_view_mount_admit(m,&source_st);
+        if (r) break;
         char source[PATH_MAX], target[PATH_MAX];
         r = md_view_fdpath(m->source, source, sizeof(source));
-        if (!r && !S_ISDIR(m->guest.st_mode)) r = -ENOTDIR;
+        if (!r) r=md_view_attachment_types(m->native.st_mode,m->guest.st_mode);
         if (!r) r = md_view_path(fs, m->target, m->parent, target, sizeof(target));
-        if (!r && (!strcmp(target, "/") || beneath(target, "/dev") || beneath(target, "/proc") || beneath(target, "/sys"))) r = -EINVAL;
+        if (!r && metric && (!m->parent || m->parent->backing!=MD_MOUNT_PROC
+                || strcmp(target,entry->target))) r=-EINVAL;
+        if (!r && (!strcmp(target,"/") || (!metric && reserved_target(target)))) r=-EINVAL;
         for (unsigned j = 0; j < i && !r; ++j) {
             if (beneath(source,paths[j].source) || beneath(paths[j].source,source)) r=-EXDEV;
             /* Covering an existing subtree requires explicit mount-stack and
@@ -555,10 +599,11 @@ int md_fs_mounts_open(struct md_filesystem *fs, const struct md_fs_attachment *e
             paths[i].source=strdup(source); paths[i].target=strdup(target);
             if (!paths[i].source || !paths[i].target) r=-ENOMEM;
         }
-        if (!r) r=md_view_mount_prepare_transport(m);
-        if (!r) ++tree->count;
+        if (!r) { ++tree->count; pending=NULL; }
     }
-    if (r) md_view_mount_close(&tree->mounts[tree->count]);
+    if (pending) md_view_mount_close(pending);
+    if (r && entries[failed].source && entries[failed].target)
+        fprintf(stderr,"Shroot attachment %s -> %s: %s\n",entries[failed].source,entries[failed].target,strerror(-r));
     for (unsigned i=0;i<count;++i) { free(paths[i].source); free(paths[i].target); }
     free(paths);
     if (r) md_fs_mounts_close(fs);

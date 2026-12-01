@@ -85,6 +85,16 @@ int md_fs_private_mounts_parent(struct md_inode_store *);
 int md_fs_provider_mount(struct md_filesystem *,struct md_provider_tree *,const char *,struct md_view_mount **);
 int md_fs_sysfs_prepare(struct md_filesystem *,struct md_provider_tree **);
 int md_fs_proc_prepare(struct md_filesystem *);
+int md_fs_proc_metric_target(const char *);
+int md_fs_proc_metric_location(struct md_filesystem *,const char *,struct md_view_location *);
+
+/* Native launch inputs and prepared filesystem sources admit data files and
+ * directories only. Bind of a guest-owned special object has its own policy. */
+static inline int md_view_attachment_types(mode_t source,mode_t target) {
+    if (!S_ISDIR(source) && !S_ISREG(source)) return -EOPNOTSUPP;
+    if (!!S_ISDIR(source)!=!!S_ISDIR(target)) return S_ISDIR(source) ? -ENOTDIR : -EISDIR;
+    return S_ISDIR(source) || S_ISREG(target) ? 0 : -EINVAL;
+}
 
 enum { MD_VIEW_BUCKETS = 4096, MD_VIEW_OBJECT_LIMIT = 65536 };
 static inline int md_view_base(const struct md_mount_namespace *view, const struct md_view_mount *m) {

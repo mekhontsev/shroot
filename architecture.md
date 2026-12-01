@@ -405,7 +405,7 @@ See [namespace providers](namespace-providers.md) and
 
 Graphics, audio, gamepads, files and command access are explicit host connections.
 The integrating application owns authorization, presentation and protocol
-registration. Shroot receives socket routes, attached directories, environment
+registration. Shroot receives socket routes, attached files or directories, environment
 values and optional opaque lifetime descriptors. It does not acquire a desktop,
 display or input ownership, or require an Android application protocol.
 

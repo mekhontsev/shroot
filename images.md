@@ -12,7 +12,7 @@ This is image execution, not OCI runtime-spec or Docker Engine compatibility.
 - [Import Boundary](#import-boundary)
 - [Sharing And Copy-On-Write](#sharing-and-copy-on-write)
 - [Rootfs Archives And Backup](#rootfs-archives-and-backup)
-- [Attached Directories](#attached-directories)
+- [Attached Files and Directories](#attached-files-and-directories)
 - [Checks](#checks)
 
 ## Commands
@@ -249,7 +249,7 @@ Image directories must remain at their recorded locations while instances depend
 on them. `inspect` exposes dependencies; the native utility does not perform
 automatic image deletion or live object GC. The native library owns persistent
 dependency checks for its resources. Removing an instance after its
-launches stop does not remove its image or attached directories. The caller
+launches stop does not remove its image or attached host files and directories. The caller
 must not edit sealed backing files outside the runtime. Sharing is not a security
 boundary: lower descriptors can share kernel locks and native observation effects.
 
@@ -311,12 +311,12 @@ layer during backup and restore.
 
 Backup is filesystem data, not a process checkpoint. Sockets are omitted with
 their paths reported; running processes, FIFO streams, open descriptors and
-launch-local attached directories are not saved. Restore creates new backing and
+launch-local attachments are not saved. Restore creates new backing and
 logical inode identities; ctime and sparse-allocation layout are not preserved.
 Output publication does not replace an existing archive. The source store and its
 immutable dependencies must not be modified through external tools during export.
 
-## Attached Directories
+## Attached Files and Directories
 
 `struct md_filesystem` is the namespace owner's explicit composition of its
 inode store, sealed executable catalogue and the requesting task's mount view.
@@ -324,8 +324,12 @@ Both direct USER_NOTIF requests and task-affine RPC use `md_fs_execute`. The emp
 attachment case goes directly to the inode engine. No mount policy enters the inode database.
 
 `--bind HOST GUEST` and `--bind-ro HOST GUEST` belong to one launch. Source and
-target must be existing directories. Guest targets `/`, `/dev`, `/proc` and
-`/sys` are rejected. Nested targets are resolved in declaration order, with the
+target must both be directories or both be regular files. A file bind pins the
+source object: writes to it are visible immediately; replacing its pathname by
+rename does not retarget the mount. To follow such replacements, attach the
+parent directory instead. The source's final component cannot be a symlink.
+Guest targets `/` and paths in `/dev`, `/proc` and `/sys` are reserved, with the
+explicit exception below. Nested targets are resolved in declaration order, with the
 parent before its children. Each mount retains a source, a covered dentry, its
 parent mount, a stable launch-local ID and its own readonly policy. Both endpoints
 are retained by descriptors. Component
@@ -334,10 +338,18 @@ openat2 scopes. Cross-view link/rename returns EXDEV; removing a mount root is
 EBUSY. Native permission/SELinux failures remain failures.
 
 `--bind-create HOST GUEST` and `--bind-ro-create HOST GUEST` additionally create
-an absent guest mountpoint under an existing parent. The latter is read-only
+an absent guest mountpoint of the source's type under an existing parent. The latter is read-only
 from its first publication. Neither option creates or broadens access to the
-host source; an existing non-directory target remains an error. The C API
+host source; an existing target of the wrong type remains an error. The C API
 exposes these as `SHROOT_BIND_CREATE` and `SHROOT_BIND_READONLY_CREATE`.
+
+To supply host-collected statistics to programs that open standard Linux paths,
+attach regular files to the exact guest targets `/proc/stat`, `/proc/vmstat`,
+`/proc/loadavg` or `/proc/uptime`, for example
+`shroot login debian --bind-ro "$PREFIX/tmp/android-proc/stat" /proc/stat`.
+These mounts are always read-only, nodev, nosuid and noexec, even with `--bind`.
+They do not change host procfs or expose any other host data. The producer owns
+the file format and must update the bound object in place.
 
 `--bind-store-ro HOST_STORE GUEST` uses the same mount topology and readonly
 policy for another admitted inode store. It retains that store's lifetime and

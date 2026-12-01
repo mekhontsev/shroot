@@ -40,5 +40,8 @@ void md_view_mount_close(struct md_view_mount *);
 /* Independent instance and policy; providers and propagation retain identity.
  * Failure leaves a closeable candidate and never changes the source. */
 int md_view_mount_clone(struct md_view_mount *,const struct md_view_mount *,int target,struct md_view_mount *parent);
+/* Admit a new instance from its retained endpoints. Startup may already have
+ * inspected the source to create a matching target; never reopen a pathname. */
+int md_view_mount_admit(struct md_view_mount *,const struct stat *source);
 int md_view_mount_prepare_transport(struct md_view_mount *);
 #endif

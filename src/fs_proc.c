@@ -231,14 +231,19 @@ int md_fs_proc_task(struct md_filesystem *fs,struct md_fs_anchor *origin,const c
 
 int md_fs_proc_prepare(struct md_filesystem *fs) {
     const struct md_startup_progress *progress=fs->startup;
-    int parent=md_fs_private_mounts_parent(fs->store);
-    if (parent<0) return parent;
-    struct md_provider_tree *tree=md_procfs_new(parent,NULL,fs->store->identity,progress);
-    int error=tree ? 0 : -errno;
-    close(parent);
     struct md_view_location target={.fd=-1,.parent=-1};
+    int error=md_view_walk(fs,AT_FDCWD,NULL,"/proc",1,0,MD_VIEW_MOUNT_TARGET,&target);
+    if (error) return error;
+    if (target.mount && target.mount->backing==MD_MOUNT_PROC) {
+        md_view_location_close(&target);
+        return 0;
+    }
+    int parent=md_fs_private_mounts_parent(fs->store);
+    if (parent<0) { md_view_location_close(&target); return parent; }
+    struct md_provider_tree *tree=md_procfs_new(parent,NULL,fs->store->identity,progress);
+    error=tree ? 0 : -errno;
+    close(parent);
     if (!error) md_startup_enter(progress,"proc mount");
-    if (!error) error=md_view_walk(fs,AT_FDCWD,NULL,"/proc",1,0,MD_VIEW_MOUNT_TARGET,&target);
     /* The initial mount retains native PID numbering. Its network directories
      * and controls use the same task-selected provider as a guest proc mount. */
     struct md_mount_source source={.fd=tree ? md_provider_tree_root(tree) : -1,
@@ -248,6 +253,27 @@ int md_fs_proc_prepare(struct md_filesystem *fs) {
     md_view_location_close(&target);
     md_provider_tree_release(tree);
     return error;
+}
+
+/* Explicit launch inputs may cover system observations, never a task, kernel
+ * control, or provider directory. The ordinary proc lookup has no extra work. */
+int md_fs_proc_metric_target(const char *path) {
+    if (!path || strncmp(path,"/proc/",6)) return 0;
+    const char *name=path+6;
+    return !strcmp(name,"stat") || !strcmp(name,"uptime") || !strcmp(name,"loadavg") || !strcmp(name,"vmstat");
+}
+int md_fs_proc_metric_location(struct md_filesystem *fs,const char *path,struct md_view_location *out) {
+    int error=md_view_walk(fs,MD_INODE_ROOT,NULL,path,0,0,0,out);
+    if (error!=-EACCES && error!=-EPERM && error!=-ENOENT) return error;
+    /* Some Android policies deny even O_PATH on the native leaf. Cover an
+     * inaccessible dentry in this proc mount only; never create a host file. */
+    struct md_view_location proc;
+    error=md_view_walk(fs,MD_INODE_ROOT,NULL,"/proc",1,0,0,&proc);
+    if (error) return error;
+    if (!md_fs_proc_metric_target(path) || proc.mount->backing!=MD_MOUNT_PROC || !proc.mount->provider) error=-EINVAL;
+    else error=md_provider_placeholder(md_provider_tree_root(proc.mount->provider),path+6,0000);
+    md_view_location_close(&proc);
+    return error && error!=-EEXIST ? error : md_view_walk(fs,MD_INODE_ROOT,NULL,path,0,0,0,out);
 }
 int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *view,
         struct md_view_mount *mount,int fd,const struct stat *metadata,const struct md_fs_request *q,

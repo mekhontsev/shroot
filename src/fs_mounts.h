@@ -8,7 +8,7 @@
 #define MD_FS_MOUNTS_MAX 4096
 #include "attachment_option.h"
 struct md_fs_attachment { const char *source, *target; unsigned flags; };
-/* Explicit native directories or read-only inode stores, scoped to one launch. No mount syscall, identity
+/* Explicit native files/directories or read-only inode stores, scoped to one launch. No mount syscall, identity
  * change, source creation or persisted configuration is performed here.
  * CREATE explicitly admits an empty guest mountpoint (existing parent required). */
 int md_fs_mounts_open(struct md_filesystem *, const struct md_fs_attachment *, unsigned count);

@@ -65,7 +65,75 @@ static unsigned descriptors(void) {
     while ((entry=readdir(dir))) if (strcmp(entry->d_name,".") && strcmp(entry->d_name,"..")) ++count;
     closedir(dir); return count;
 }
+static void launch_file_mounts(const char *base) {
+    const char *targets[]={"/proc/stat","/proc/loadavg","/proc/vmstat","/proc/uptime","/rw","/ro"};
+    char store[PATH_MAX],host[6][PATH_MAX],replacement[PATH_MAX];
+    test_format(store,sizeof(store),"%s/file-bind-store",base);
+    struct md_inode_store *s=NULL;
+    assert(!md_inode_store_open(store,1,&s) && !md_inode_runtime_prepare(s));
+    assert(!md_inode_mkdir(s,-1,"/directory",0755));
+    assert(!md_inode_symlink(s,"/proc",-1,"/proc-alias"));
+    struct md_fs_storage_cache storage={0};
+    struct md_filesystem fs={.store=s,.storage=&storage};
+    struct md_fs_attachment entries[6];
+    int writers[6];
+    for (int i=0;i<6;++i) {
+        test_format(host[i],sizeof(host[i]),"%s/metric-%d",base,i);
+        writers[i]=open(host[i],O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0644);
+        char value='0'+i;
+        assert(writers[i]>=0 && write(writers[i],&value,1)==1);
+        entries[i]=(struct md_fs_attachment){host[i],targets[i],i<4 ? 0U :
+            MD_FS_ATTACHMENT_CREATE|(i==5 ? MD_FS_ATTACHMENT_READONLY : 0)};
+    }
+    unsigned fds=descriptors();
+    assert(!md_fs_mounts_open(&fs,entries,6));
+    unsigned count=fs.mounts->tree->count;
+    assert(!md_fs_proc_prepare(&fs) && fs.mounts->tree->count==count);
+    for (int i=0;i<6;++i) {
+        if (i<4) {
+            struct md_view_location location;
+            assert(!md_view_walk(&fs,MD_INODE_ROOT,NULL,targets[i],1,0,0,&location));
+            unsigned required=MD_MOUNT_READONLY|MD_MOUNT_NODEV|MD_MOUNT_NOSUID|MD_MOUNT_NOEXEC;
+            assert((md_mount_policy_flags(&location.mount->policy)&required)==required);
+            assert(md_mount_policy_set(&location.mount->policy,required&~MD_MOUNT_READONLY)==-EPERM);
+            md_view_location_close(&location);
+        }
+        int fd=opened(&fs,targets[i],O_RDONLY);
+        char value;
+        assert(pread(fd,&value,1,0)==1 && value=='0'+i);
+        assert(pwrite(writers[i],"X",1,0)==1 && pread(fd,&value,1,0)==1 && value=='X');
+        close(fd);
+        struct md_fs_result writeable=call(&fs,MD_FS_OPEN,-1,targets[i],O_WRONLY,0,NULL,0);
+        if (i==4) {
+            assert(!writeable.error && write(writeable.fd,"W",1)==1);
+            assert(pread(writers[i],&value,1,0)==1 && value=='W'); close(writeable.fd);
+        } else assert(writeable.error==-EROFS && writeable.fd<0);
+    }
+    test_format(replacement,sizeof(replacement),"%s/replacement",base);
+    int next=open(replacement,O_CREAT|O_WRONLY|O_EXCL,0644);
+    assert(next>=0 && write(next,"R",1)==1 && !close(next) && !rename(replacement,host[0]));
+    int fd=opened(&fs,targets[0],O_RDONLY); char value;
+    assert(read(fd,&value,1)==1 && value=='X'); close(fd);
+    md_fs_mounts_close(&fs);
+    const char *denied[]={"/proc","/proc/sys/kernel/hostname","/dev","/sys","/proc/self/status","/proc/../proc/stat","/proc-alias/new-stat"};
+    for (unsigned i=0;i<sizeof(denied)/sizeof(*denied);++i) {
+        struct md_fs_attachment entry={host[0],denied[i],MD_FS_ATTACHMENT_CREATE};
+        assert(md_fs_mounts_open(&fs,&entry,1)<0 && !fs.mounts);
+    }
+    assert(md_inode_open(s,-1,"/proc/new-stat",O_PATH|O_CLOEXEC,0)==-ENOENT);
+    struct md_fs_attachment mismatch={host[0],"/directory",0};
+    assert(md_fs_mounts_open(&fs,&mismatch,1)==-EISDIR && !fs.mounts);
+    assert(!symlink(host[0],replacement));
+    mismatch=(struct md_fs_attachment){replacement,"/rw",0};
+    assert(md_fs_mounts_open(&fs,&mismatch,1)==-EOPNOTSUPP && !fs.mounts);
+    md_fs_storage_close(&storage);
+    assert(descriptors()==fds);
+    for (int i=0;i<6;++i) close(writers[i]);
+    md_inode_store_close(s);
+    puts("PASS launch file mounts: explicit proc metrics, live contents, pinned inode, creation and readonly policy");
+}
 static void provider_mount_tables(const char *base) {
+    launch_file_mounts(base);
     char store[PATH_MAX],source[2][PATH_MAX],path[PATH_MAX];
     test_format(store,sizeof(store),"%s/provider-tables",base);
     struct md_inode_store *s=NULL; assert(!md_inode_store_open(store,1,&s));

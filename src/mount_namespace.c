@@ -229,6 +229,14 @@ int md_view_mount_prepare_transport(struct md_view_mount *m) {
     m->local_custody=!r;
     return 0;
 }
+int md_view_mount_admit(struct md_view_mount *m,const struct stat *source) {
+    if (!m->generation) return -EOVERFLOW;
+    if (source) m->native=*source;
+    else if (fstat(m->source,&m->native)) return -errno;
+    if (fstat(m->target,&m->guest)) return -errno;
+    int error=md_mount_id_allocate(&m->id);
+    return error ? error : md_view_mount_prepare_transport(m);
+}
 int md_view_mount_clone(struct md_view_mount *out,const struct md_view_mount *source,int target,
         struct md_view_mount *parent) {
     uint64_t generation=out->generation;
@@ -245,12 +253,9 @@ int md_view_mount_clone(struct md_view_mount *out,const struct md_view_mount *so
         .file=md_control_file_retain(source->file),
         .policy={.local=md_mount_policy_flags(&source->policy)}};
     atomic_init(&out->anchors,0);
-    int r=generation==UINT64_MAX ? -EOVERFLOW : md_mount_id_allocate(&out->id);
-    if (!r && (out->source=fcntl(source->source,F_DUPFD_CLOEXEC,3))<0) r=-errno;
-    if (!r && (out->target=fcntl(target,F_DUPFD_CLOEXEC,3))<0) r=-errno;
-    if (!r && (fstat(out->source,&out->native) || fstat(out->target,&out->guest))) r=-errno;
-    if (!r) r=md_view_mount_prepare_transport(out);
-    return r;
+    if ((out->source=fcntl(source->source,F_DUPFD_CLOEXEC,3))<0
+            || (out->target=fcntl(target,F_DUPFD_CLOEXEC,3))<0) return -errno;
+    return md_view_mount_admit(out,NULL);
 }
 void md_view_mount_forget(struct md_fs_mounts *tree, struct md_view_mount *mount) {
     tree->lookup.valid=0;
