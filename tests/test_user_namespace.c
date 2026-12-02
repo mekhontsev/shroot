@@ -205,7 +205,35 @@ static void custody(void) {
         assert(descriptors()==before);
     }
 }
+static void dense_selector_growth(void) {
+    const int word=MD_FD_SELECTOR_WORD;
+    for (int reverse=0;reverse<2;++reverse) for (int stride=1;stride<=2;++stride) {
+        struct md_fd_selector *s=md_fd_selector_new(); assert(s);
+        for (int block=0;block<4;++block) {
+            unsigned installs=0;
+            for (int i=0;i<word;i+=stride) {
+                int fd=reverse ? (4-block)*word-1-i : block*word+i;
+                int has=md_fd_selector_has(s,MD_FD_SELECTOR_PROC,fd);
+                assert(has>=0);
+                if (has) continue;
+                unsigned width=md_fd_selector_width(s,MD_FD_SELECTOR_PROC,fd);
+                assert(!md_fd_selector_installed_window(s,MD_FD_SELECTOR_PROC,fd,width,40));
+                ++installs;
+            }
+            /* At most two isolated numbers, then one installation per
+             * aligned size (byte, run, word); never claim the next word. */
+            assert(installs<=5);
+            int adjacent=reverse ? (3-block)*word-1 : (block+1)*word;
+            if (adjacent>=0) {
+                assert(!md_fd_selector_has(s,MD_FD_SELECTOR_PROC,adjacent));
+                assert(md_fd_selector_width(s,MD_FD_SELECTOR_PROC,adjacent)==1);
+            }
+        }
+        md_fd_selector_release(s);
+    }
+}
 static void selectors(void) {
+    dense_selector_growth();
     struct md_fd_selector *a=md_fd_selector_new(); assert(a);
     assert(md_fd_selector_mark(a,MD_FD_SELECTOR_PROC,7)==-EINVAL);
     assert(!md_fd_selector_has(a,MD_FD_SELECTOR_WATCH,7));
@@ -292,9 +320,8 @@ static void selectors(void) {
         assert(!md_fd_selector_has(a,MD_FD_SELECTOR_EPOLL,fd));
         assert(md_fd_selector_has(copy,proc,fd)==(fd==31 || fd==33));
     }
-    assert(!md_fd_selector_installed(a,proc,40,40));
-    assert(md_fd_selector_width(a,proc,41)==MD_FD_SELECTOR_RUN);
-    assert(!md_fd_selector_installed_window(a,proc,41,MD_FD_SELECTOR_RUN,40));
+    assert(md_fd_selector_width(a,proc,40)==MD_FD_SELECTOR_RUN);
+    assert(!md_fd_selector_installed_window(a,proc,40,MD_FD_SELECTOR_RUN,40));
     for (int fd=32;fd<64;++fd) assert(md_fd_selector_has(a,proc,fd)==1);
     assert(!md_fd_selector_has(a,proc,64) && md_fd_selector_width(a,proc,64)==1);
     assert(!md_fd_selector_has(a,proc,17) && !md_fd_selector_installed(a,proc,17,40));

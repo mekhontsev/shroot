@@ -99,11 +99,13 @@ unsigned md_fd_selector_width(const struct md_fd_selector *a,unsigned kind,int f
     unsigned byte=slot/8;
     const unsigned char *bits=a->bits[kind];
     unsigned prior=bits[byte] & ~(1U<<(slot%8));
-    if (!prior) return 1;
     unsigned run=byte%(MD_FD_SELECTOR_RUN/8);
     int left=byte && bits[byte-1]==0xff, right=byte+1<BYTES && bits[byte+1]==0xff;
-    /* A second active byte beside a full one indicates a dense FD run.
-     * Limit speculative coverage to their shared aligned block. */
+    /* A new requirement beside a full byte in this word already establishes
+     * a run. Installing an exact filter first would charge the kernel twice.
+     * Do not seed a previously untouched word from its neighbour alone. */
+    unsigned in_word=byte%(MD_FD_SELECTOR_WORD/8);
+    if (!prior && !(left && in_word) && !(right && in_word+1<MD_FD_SELECTOR_WORD/8)) return 1;
     if (left || right) {
         uint32_t other;
         memcpy(&other,bits+((byte-run)^(MD_FD_SELECTOR_RUN/8)),sizeof(other));
