@@ -10,7 +10,6 @@
 #include "interception.h"
 #include "linux_abi.h"
 #include "process_access.h"
-#include "proc_paths.h"
 #include "process_image_view.h"
 #include "process_limits.h"
 #include "queue_signal.h"
@@ -173,7 +172,7 @@ int process_limit_call(struct thread *t,const struct seccomp_data *call,struct u
 static long guest_auxv(const struct thread *t,const struct seccomp_data *call) {
     if (call->args[3] || call->args[4]) return -EINVAL;
     void *bytes=NULL;
-    ssize_t size=md_process_image_snapshot(t->pid,t->image.process_image,-1,MD_PROC_AUXV,&bytes);
+    ssize_t size=md_process_image_prctl_auxv(t->pid,t->image.process_image,call->args[2],&bytes);
     if (size<0) return size;
     size_t count=call->args[2]<(size_t)size ? (size_t)call->args[2] : (size_t)size;
     long result=size;

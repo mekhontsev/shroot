@@ -29,6 +29,10 @@ image. ELF layout assertions cover 4/16 KiB preflight, while the nested runtime
 fixture covers repeated exec and mixed Base/lazy entry on the tested 4 KiB host.
 No newer-than-5.15 kernel interface is required.
 
+Guest `PR_GET_AUXV` (Linux 6.4) reads the same saved ELF image as guest
+`/proc/self/auxv`; it does not call the host prctl. `test_exec` checks guest
+identity across exec, short reads and the prctl size query in Base and Lazy.
+
 ### Guest FUSE
 
 Guest FUSE advertises protocol 7.31, with older daemon negotiation, through a

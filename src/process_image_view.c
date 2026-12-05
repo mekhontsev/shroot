@@ -95,8 +95,34 @@ int md_process_image_identity(pid_t pid,uintptr_t image,int memory,struct md_ima
     if (!error && out->object[sizeof(out->object)-1]) error=-EPROTO;
     return error;
 }
-static int empty_cmdline(pid_t pid,unsigned kind,int error) {
-    if (kind!=MD_PROC_CMDLINE) return error;
+static ssize_t auxv_snapshot(pid_t pid,uintptr_t image,size_t minimum,size_t limit,void **out) {
+    if (!image) return -ENOENT;
+    if (!out || *out || image>UINTPTR_MAX-sizeof(struct md_process_image)) return -EINVAL;
+    size_t used;
+    int r=copy(pid,image+offsetof(struct md_process_image,auxv_bytes),&used,sizeof(used),-1);
+    if (r) return r;
+    if (used>sizeof(((struct md_process_image *)0)->auxv)) return -EPROTO;
+    size_t size=used>minimum ? used : minimum;
+    size_t count=limit<size ? limit : size;
+    if (count) {
+        size_t prefix=count<used ? count : used;
+        char *bytes=malloc(count);
+        if (!bytes) return -ENOMEM;
+        if (prefix) r=copy(pid,image+offsetof(struct md_process_image,auxv),bytes,prefix,-1);
+        if (r) { free(bytes); return r; }
+        if (count>prefix) memset(bytes+prefix,0,count-prefix);
+        *out=bytes;
+    }
+    return (ssize_t)size;
+}
+
+ssize_t md_process_image_prctl_auxv(pid_t pid,uintptr_t image,size_t limit,void **out) {
+    /* AArch64 saved_auxv: 22 generic entries, 2 arch entries and AT_NULL.
+     * Retain all actual entries even if a newer ELF ABI supplies more. */
+    return auxv_snapshot(pid,image,(22+2+1)*2*sizeof(uint64_t),limit,out);
+}
+
+static int empty_cmdline(pid_t pid,int error) {
     /* A zombie can outlive its supervised thread and mm. Only kernel EOF is
      * an empty public view; never read bytes from a potentially reused PID. */
     char path[64],byte;
@@ -109,29 +135,26 @@ static int empty_cmdline(pid_t pid,unsigned kind,int error) {
 }
 ssize_t md_process_image_snapshot(pid_t pid, uintptr_t image, int memory, unsigned kind, void **out) {
     if (!out || *out) return -EINVAL;
-    if (kind!=MD_PROC_AUXV && kind!=MD_PROC_CMDLINE) return -ENOTSUP;
-    if (!image) return empty_cmdline(pid,kind,-ENOENT);
+    /* Retained cmdline read authority is never used for auxv. */
+    if (kind==MD_PROC_AUXV) return auxv_snapshot(pid,image,0,SIZE_MAX,out);
+    if (kind!=MD_PROC_CMDLINE) return -ENOTSUP;
+    if (!image) return empty_cmdline(pid,-ENOENT);
     struct md_process_image *view=malloc(sizeof(*view));
     if (!view) return -ENOMEM;
-    /* Cmdline is public even when ptrace access has been revoked. Never lend
-     * this retained authority to auxv or executable inspection. */
-    if (kind!=MD_PROC_CMDLINE) memory=-1;
     int r=copy(pid,image,view,sizeof(*view),memory);
     if (!r && (view->argument_bytes>MD_EXEC_BYTES || view->environment_bytes>MD_EXEC_BYTES
             || view->auxv_bytes>sizeof(view->auxv) || view->executable_object[32])) r=-EPROTO;
     size_t capacity=0,size=0;
     size_t page_size=(size_t)sysconf(_SC_PAGESIZE);
     if (!r) {
-        capacity=kind==MD_PROC_AUXV ? view->auxv_bytes : view->argument_bytes+view->environment_bytes;
-        if (kind==MD_PROC_CMDLINE && capacity>page_size) {
+        capacity=view->argument_bytes+view->environment_bytes;
+        if (capacity>page_size) {
             capacity=view->argument_bytes>page_size ? view->argument_bytes : page_size;
         }
     }
     char *bytes=r ? NULL : malloc(capacity ? capacity : 1);
     if (!r && !bytes) r=-ENOMEM;
-    if (!r && kind==MD_PROC_AUXV) {
-        memcpy(bytes,view->auxv,view->auxv_bytes); size=view->auxv_bytes;
-    } else if (!r) {
+    if (!r) {
         struct argument_source source={pid,memory};
         while (size<capacity) {
             size_t count=capacity-size;
@@ -144,7 +167,7 @@ ssize_t md_process_image_snapshot(pid_t pid, uintptr_t image, int memory, unsign
     free(view);
     if (r) {
         free(bytes);
-        if (!empty_cmdline(pid,kind,r)) return 0;
+        if (!empty_cmdline(pid,r)) return 0;
     } else *out=bytes;
     return r ? r : (ssize_t)size;
 }

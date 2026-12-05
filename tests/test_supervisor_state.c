@@ -2097,6 +2097,18 @@ static void process_snapshot(void) {
     assert(md_process_image_snapshot(getpid(),(uintptr_t)&view,-1,MD_PROC_EXE,&bytes)==-ENOTSUP && !bytes);
     view.arguments=(void *)1;
     assert(md_process_image_snapshot(getpid(),(uintptr_t)&view,-1,MD_PROC_CMDLINE,&bytes)==-EFAULT && !bytes);
+    const size_t saved=25*sizeof(Elf64_auxv_t);
+    memset(view.auxv+sizeof(aux),0xa5,sizeof(view.auxv)-sizeof(aux));
+    assert(md_process_image_prctl_auxv(getpid(),(uintptr_t)&view,0,&bytes)==(ssize_t)saved && !bytes);
+    assert(md_process_image_prctl_auxv(getpid(),(uintptr_t)&view,sizeof(aux)+1,&bytes)==(ssize_t)saved);
+    assert(!memcmp(bytes,aux,sizeof(aux)) && ((unsigned char *)bytes)[sizeof(aux)]==0);
+    free(bytes); bytes=NULL;
+    view.auxv_bytes=saved+sizeof(Elf64_auxv_t);
+    assert(md_process_image_prctl_auxv(getpid(),(uintptr_t)&view,3,&bytes)==(ssize_t)view.auxv_bytes);
+    assert(!memcmp(bytes,aux,3));
+    free(bytes); bytes=NULL;
+    view.auxv_bytes=sizeof(view.auxv)+1;
+    assert(md_process_image_prctl_auxv(getpid(),(uintptr_t)&view,0,&bytes)==-EPROTO && !bytes);
     puts("PASS process snapshot: worker-independent cmdline/auxv and invalid memory");
 }
 static int accounting_enabled, accounting_requested, adoption_error, adoption_calls;

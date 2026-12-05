@@ -87,8 +87,11 @@ enters the loader. Secure entry publishes logical dumpability at the same
 checkpoint. Neither entry needs a separate image-admission or entry notification;
 atomic descriptor publication, noexec, set-ID and application-filter checks remain.
 The kernel's saved vector still describes the bootstrap, so `PR_GET_AUXV`
-returns the proc snapshot through the identity owner on every host kernel;
-multicall programs that read `AT_EXECFN` from it see the guest invocation.
+and `/proc/self/auxv` both read the saved guest image; multicall programs
+therefore see the guest invocation in `AT_EXECFN`. Proc ends at `AT_NULL`.
+The prctl returns the saved table's capacity (at least 25 AArch64 pairs),
+copying at most the requested bytes and zero-filling any copied unused slots.
+Neither reading it nor querying its size requires host prctl support.
 Queued cancellation and task death also retire in-progress worker resources,
 without leaving temporary image FDs in a surviving CLONE_FILES peer.
 The native-root laboratory path retains its inherited-image handoff.

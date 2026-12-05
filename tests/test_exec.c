@@ -94,22 +94,38 @@ static void *send_signals(void *ignored) {
 }
 /* Linux 6.4 PR_GET_AUXV reports the guest image's vector, like /proc/self/auxv. */
 static void check_prctl_auxv(void) {
-    unsigned long vector[128], proc[128];
-    long size = prctl(0x41555856, vector, sizeof(vector), 0, 0);
-    assert(size > 0 && (size_t)size <= sizeof(vector) && size % (2 * sizeof(*vector)) == 0);
+    const int option = 0x41555856;
+    long size = prctl(option, NULL, 0UL, 0UL, 0UL);
+    assert(size >= (long)(25 * 2 * sizeof(unsigned long)) && size % (2 * sizeof(unsigned long)) == 0);
+    unsigned char *vector = malloc(size + 1);
+    unsigned long *proc = malloc(size + 1);
+    assert(vector && proc);
+    memset(vector, 0xa5, size + 1);
+    assert(prctl(option, vector, size + 1, 0UL, 0UL) == size && vector[size] == 0xa5);
     int fd = open("/proc/self/auxv", O_RDONLY | O_CLOEXEC);
     assert(fd >= 0);
-    ssize_t proc_size = read(fd, proc, sizeof(proc));
+    ssize_t proc_size = read(fd, proc, size + 1);
     close(fd);
-    assert(proc_size == size && !memcmp(vector, proc, (size_t)size));
-    const char *execfn = NULL;
-    for (size_t i = 0; vector[i] != AT_NULL; i += 2)
-        if (vector[i] == AT_EXECFN) execfn = (const char *)vector[i + 1];
-    assert(execfn && execfn == (const char *)getauxval(AT_EXECFN));
-    unsigned long first = 0;
-    assert(prctl(0x41555856, &first, sizeof(first), 0, 0) == size && first == vector[0]);
-    errno = 0; assert(prctl(0x41555856, vector, sizeof(vector), 1, 0) == -1 && errno == EINVAL);
-    errno = 0; assert(prctl(0x41555856, (void *)1, sizeof(vector), 0, 0) == -1 && errno == EFAULT);
+    assert(proc_size > 0 && proc_size <= size && proc_size % (2 * sizeof(*proc)) == 0);
+    assert(!memcmp(vector, proc, proc_size));
+    for (ssize_t i = proc_size; i < size; ++i) assert(vector[i] == 0);
+    size_t words = proc_size / sizeof(*proc);
+    assert(proc[words - 2] == AT_NULL);
+    unsigned matched = 0;
+    for (size_t i = 0; i + 2 < words; i += 2) {
+        assert(proc[i] != AT_NULL);
+        if (proc[i] == AT_EXECFN || proc[i] == AT_ENTRY || proc[i] == AT_PHDR) {
+            assert(proc[i + 1] && proc[i + 1] == getauxval(proc[i]));
+            matched |= proc[i] == AT_EXECFN ? 1 : proc[i] == AT_ENTRY ? 2 : 4;
+        }
+    }
+    assert(matched == 7);
+    unsigned char prefix[4] = {0, 0, 0, 0xa5};
+    assert(prctl(option, prefix, 3UL, 0UL, 0UL) == size && !memcmp(prefix, vector, 3) && prefix[3] == 0xa5);
+    errno = 0; assert(prctl(option, NULL, 0UL, 1UL, 0UL) == -1 && errno == EINVAL);
+    errno = 0; assert(prctl(option, NULL, 0UL, 0UL, 1UL) == -1 && errno == EINVAL);
+    errno = 0; assert(prctl(option, (void *)1, 1UL, 0UL, 0UL) == -1 && errno == EFAULT);
+    free(proc); free(vector);
 }
 int main(int argc, char **argv) {
     assert(syscall(SYS_clone3, NULL, 0) == -1 && errno == EINVAL);
@@ -117,12 +133,12 @@ int main(int argc, char **argv) {
     char comm[16] = {0};
     assert(!prctl(PR_GET_NAME, comm));
     assert(!strcmp(comm, "md-exec-fixture"));
+    check_prctl_auxv();
     if (argc == 5 && !strcmp(argv[1], "chain")) {
         int remaining = atoi(argv[2]), count = atoi(argv[3]), pid = atoi(argv[4]);
         assert(filters() == count && getpid() == pid);
         assert(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1);
         assert(!strcmp((const char *)getauxval(AT_EXECFN), "/usr/bin/md-exec-fixture"));
-        check_prctl_auxv();
         char path[4096];
         ssize_t size = readlink("/proc/self/exe", path, sizeof(path) - 1);
         assert(size > 0); path[size] = 0;
