@@ -6,6 +6,11 @@ every distribution printed by `sh "$MAGICDESK_SOURCE/scripts/install_linux.sh" -
 in every table. Results do not transfer
 between distributions sharing a package manager, libc or init system.
 
+For the current image of each of the 13 recipes and its fresh-install/resume
+coverage, see the [current recipe matrix](https://github.com/mekhontsev/magicdesk/blob/develop/tests/shroot/recipe-workflows.md#current-recipe-matrix).
+A distribution name below identifies a workload on the version in its receipt,
+not a pass on a newer release or rolling snapshot.
+
 Device evidence uses NX809J, Android 16, Linux 6.12.23 and 4 KiB pages.
 The current release pass records User and Shell separately below; other tables
 use Shell unless explicitly stated. Additional App-UID acceptance is recorded

@@ -74,10 +74,10 @@ static void empty(void)
    struct util_queue queue;
    int before = atomic_load(&attempts);
    init(&queue);
-   util_queue_adjust_num_threads(&queue, 4, false);
+   util_queue_adjust_num_threads(&queue, 4);
    util_queue_finish(&queue);
    assert(util_queue_get_thread_time_nano(&queue, 0) == 0);
-   util_queue_adjust_num_threads(&queue, 2, false);
+   util_queue_adjust_num_threads(&queue, 2);
    util_queue_destroy(&queue);
    assert(atomic_load(&attempts) == before);
 }
@@ -89,7 +89,7 @@ static void parallel(void)
    util_barrier barrier;
    int before = atomic_load(&workers);
    init(&queue);
-   util_queue_adjust_num_threads(&queue, 4, false);
+   util_queue_adjust_num_threads(&queue, 4);
    assert(atomic_load(&workers) == before);
    util_barrier_init(&barrier, 5);
    for (unsigned i = 0; i < ARRAY_SIZE(jobs); ++i) {
@@ -103,8 +103,8 @@ static void parallel(void)
    assert(atomic_load(&workers) == before + 4);
    for (unsigned i = 0; i < ARRAY_SIZE(jobs); ++i)
       check(&jobs[i]);
-   util_queue_adjust_num_threads(&queue, 2, false);
-   util_queue_adjust_num_threads(&queue, 4, false);
+   util_queue_adjust_num_threads(&queue, 2);
+   util_queue_adjust_num_threads(&queue, 4);
    assert(atomic_load(&workers) == before + 6);
    struct job last = {0};
    add(&queue, &last);
@@ -160,7 +160,7 @@ static void partial_failure(void)
    int before = atomic_load(&workers);
    allowed_workers = before + 1;
    init(&queue);
-   util_queue_adjust_num_threads(&queue, 4, false);
+   util_queue_adjust_num_threads(&queue, 4);
    for (unsigned i = 0; i < ARRAY_SIZE(jobs); ++i)
       add(&queue, &jobs[i]);
    util_queue_finish(&queue);

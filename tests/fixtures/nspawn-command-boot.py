@@ -16,6 +16,16 @@ import uuid
 from network_exchange import exchange
 
 
+def port_publications(document, *, required):
+    maps = [entry for item in document['nftables'] if (entry := item.get('map'))
+            and (entry['family'], entry['table'], entry['name']) ==
+            ('ip', 'io.systemd.nat', 'map_port_ipport')]
+    if not maps and not required:
+        return []
+    assert len(maps) == 1, maps
+    return sorted(maps[0].get('elem', []), key=lambda elem: json.dumps(elem, sort_keys=True))
+
+
 def namespace_children(parent, namespace, proc=Path('/proc')):
     result = []
     for task in proc.iterdir():
@@ -117,6 +127,9 @@ def main():
 
     try:
         report['version'] = run('systemd-nspawn', '--version').stdout
+        initial = json.loads(run('nft', '-j', 'list', 'ruleset').stdout)
+        baseline = port_publications(initial, required=False)
+        report['initialPublications'] = baseline
         run('ip', 'link', 'add', bridge, 'type', 'bridge')
         connected = True
         run('ip', 'address', 'add', '10.231.245.1/30', 'dev', bridge)
@@ -226,9 +239,8 @@ def main():
                 if repeat == 1:
                     assert 'terminated by signal KILL' in record['stderr'], record['stderr']
                 tables = json.loads(run('nft', '-j', 'list', 'table', 'ip', 'io.systemd.nat').stdout)
-                ports = [item['map'] for item in tables['nftables'] if 'map' in item
-                         and item['map']['name'] == 'map_port_ipport']
-                assert len(ports) == 1 and not ports[0].get('elem'), ports
+                remaining = port_publications(tables, required=True)
+                assert remaining == baseline, (baseline, remaining)
                 links = json.loads(run('ip', '-j', 'link').stdout)
                 assert not any(link.get('master') == bridge for link in links), links
                 for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):

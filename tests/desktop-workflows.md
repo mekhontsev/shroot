@@ -172,9 +172,17 @@ library resolved through `$ORIGIN`.
 `fixtures/egl-device.c`, linked with `-lEGL -lGLESv2`, checks real green pixels,
 device enumeration, repeated initialization and rejected DRM-node queries.
 Run `egl-device hardware wayland`, `hardware x11` and `hardware surfaceless`,
-then repeat with `software` and softpipe. Retain the X11 control with
+then repeat with `software` and softpipe. The default hardware check is for a
+node-less EGL device. When the backend opens an admitted DRM render node, pass
+`--render-node /dev/dri/renderDNNN` with the independently observed device;
+its character-device identity must match the one reported by EGL.
+Retain the X11 control with
 `LIBGL_KOPPER_DISABLE=1`. These controls distinguish the driver from browser
 policy; they do not replace application acceptance.
+For drivers used by single-thread sandbox startup, run
+`mesa_glthread=true egl-device hardware wayland --single-thread-init`.
+Enumeration and the first current context must leave the caller alone;
+submitting work may start workers and must still produce the expected pixel.
 
 #### Interactive Browser Acceptance
 

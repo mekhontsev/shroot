@@ -1,10 +1,13 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
+#include <dirent.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -24,13 +27,37 @@ static bool extension(const char *extensions, const char *name) {
     return false;
 }
 
+static int thread_count(void) {
+    DIR *tasks = opendir("/proc/self/task");
+    if (!tasks) return -1;
+    int count = 0;
+    struct dirent *task;
+    errno = 0;
+    while ((task = readdir(tasks)))
+        count += task->d_name[0] >= '0' && task->d_name[0] <= '9';
+    if (errno) count = -1;
+    closedir(tasks);
+    return count;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 3 || (strcmp(argv[1], "hardware") && strcmp(argv[1], "software")) ||
+    const char *render_node = NULL;
+    bool single_thread_init = false;
+    int arg = 3;
+    for (; arg < argc; arg++) {
+        if (!strcmp(argv[arg], "--single-thread-init")) single_thread_init = true;
+        else if (!strcmp(argv[arg], "--render-node") && arg + 1 < argc) render_node = argv[++arg];
+        else break;
+    }
+    if (argc < 3 || arg < argc || (render_node && !strcmp(argv[1], "software")) ||
+            (strcmp(argv[1], "hardware") && strcmp(argv[1], "software")) ||
             (strcmp(argv[2], "wayland") && strcmp(argv[2], "x11") && strcmp(argv[2], "surfaceless"))) {
-        fprintf(stderr, "usage: egl-device hardware|software wayland|x11|surfaceless\n");
+        fprintf(stderr, "usage: egl-device hardware|software wayland|x11|surfaceless "
+                        "[--single-thread-init] [--render-node PATH]\n");
         return 2;
     }
     bool software = !strcmp(argv[1], "software");
+    if (single_thread_init) CHECK(thread_count() == 1);
     PFNEGLGETPLATFORMDISPLAYEXTPROC get_display =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     PFNEGLQUERYDISPLAYATTRIBEXTPROC query_display =
@@ -58,14 +85,23 @@ int main(int argc, char **argv) {
         const char *extensions = query_device(device, EGL_EXTENSIONS);
         CHECK(extensions);
         CHECK(extension(extensions, "EGL_MESA_device_software") == software);
-        CHECK(!extension(extensions, "EGL_EXT_device_drm"));
-        if (!software) {
+        CHECK(extension(extensions, "EGL_EXT_device_drm") == (render_node != NULL));
+        if (render_node) {
+            struct stat expected, actual;
+            CHECK(stat(render_node, &expected) == 0 && S_ISCHR(expected.st_mode));
+            CHECK(extension(extensions, "EGL_EXT_device_drm_render_node"));
+            const char *path = query_device(device, EGL_DRM_RENDER_NODE_FILE_EXT);
+            CHECK(path && stat(path, &actual) == 0 && S_ISCHR(actual.st_mode));
+            CHECK(actual.st_rdev == expected.st_rdev);
+        } else if (!software) {
             CHECK(!extension(extensions, "EGL_EXT_device_drm_render_node"));
             CHECK(!query_device(device, EGL_DRM_RENDER_NODE_FILE_EXT));
             CHECK(eglGetError() == EGL_BAD_PARAMETER);
         }
-        CHECK(!query_device(device, EGL_DRM_DEVICE_FILE_EXT));
-        CHECK(eglGetError() == EGL_BAD_PARAMETER);
+        if (!render_node) {
+            CHECK(!query_device(device, EGL_DRM_DEVICE_FILE_EXT));
+            CHECK(eglGetError() == EGL_BAD_PARAMETER);
+        }
         EGLint count = 0;
         CHECK(query_devices(0, NULL, &count));
         CHECK(count > 0 && count < 64);
@@ -91,6 +127,7 @@ int main(int argc, char **argv) {
         EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attributes);
         CHECK(context != EGL_NO_CONTEXT);
         CHECK(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context));
+        if (single_thread_init && iteration == 0) CHECK(thread_count() == 1);
         GLuint texture, framebuffer;
         glGenTextures(1, &texture);
         glBindTexture(GL_TEXTURE_2D, texture);
@@ -101,6 +138,7 @@ int main(int argc, char **argv) {
         CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
         glClearColor(0, 1, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
+        glFlush();
         unsigned char pixel[4] = {0};
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
         CHECK(glGetError() == GL_NO_ERROR);
