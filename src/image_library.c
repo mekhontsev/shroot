@@ -368,7 +368,8 @@ int md_library_command(int argc,char **argv) {
     }
     if (!strcmp(operation,"init") && argc!=2) return -EINVAL;
     struct md_library lib;
-    int locked=strcmp(operation,"list") && strcmp(operation,"resolve");
+    int path_only=!strcmp(operation,"path"), resolve=path_only || !strcmp(operation,"resolve");
+    int locked=strcmp(operation,"list") && !resolve;
     r=open_library(argv[0],install_command || restore || !strcmp(operation,"init"),locked,&lib);
     if (r) fprintf(stderr,"shroot: library %s: %s\n",argv[0],strerror(-r));
     if (!r && argc==2 && !strcmp(operation,"init")) { }
@@ -380,10 +381,10 @@ int md_library_command(int argc,char **argv) {
         r=md_library_read(&lib,argv[2],&item);
         char store[PATH_MAX];
         if (!r) r=md_library_path(&lib,"instances",item.key,store);
-        if (!r && argc==3 && !strcmp(operation,"resolve")) {
+        if (!r && argc==3 && resolve) {
             int fd=open(store,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
             if (fd<0) r=-errno;
-            else { close(fd); r=output_record(&lib,&item); }
+            else { close(fd); r=path_only ? (puts(store)<0 ? -EIO : 0) : output_record(&lib,&item); }
         }
         else if (!r && argc==3 && !strcmp(operation,"remove")) r=remove_environment(&lib,&item);
         else if (!r && argc==4 && !strcmp(operation,"backup")) r=md_image_backup(store,argv[3]);

@@ -17,13 +17,19 @@ or `$HOME/.local/share/shroot` when XDG data home is unset, empty or relative.
 The Termux package selects its target `$PREFIX/var/lib/shroot` at build time;
 an inherited `PREFIX` does not redirect a Linux binary running inside a guest.
 Packagers can set an absolute `SHROOT_DEFAULT_LIBRARY` at CMake configuration.
-This is a CLI choice: callers of `libshroot` always supply their own path.
+Set `SHROOT_LIBRARY` to an absolute directory to override either default;
+`--library DIR` takes precedence for one command. This is a CLI choice:
+callers of `libshroot` always supply their own path.
 
 `shroot --print-library` prints the selected directory without opening or
 creating it. `shroot --library DIR COMMAND` selects a different library for one
 invocation. A bare `work` in `login`, `exec`, `run`, `backup`, `remove` or
 `resolver` is always an environment name; `./work` and `/path/to/work`
 refer to a store directly. Selection never depends on what exists in the current directory.
+`list` prints a JSON array, `resolve NAME` prints one JSON record, and
+`path NAME` prints just its validated store path for use in shell scripts.
+`shroot --version` identifies the executable; `shroot --probe` checks runtime
+capabilities under the current host identity, without installing an environment.
 
 ```sh
 shroot install alpine-rootfs.tar.gz --rootfs --name alpine

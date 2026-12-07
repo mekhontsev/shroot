@@ -152,10 +152,18 @@ static void launch_usage(void) {
         "  login NAME|STORE [OPTIONS] [-- SHELL...]");
     shroot_launch_usage(stdout);
 }
+static int probe_runtime(const char *directory) {
+    char supervisor[PATH_MAX], bootstrap[PATH_MAX];
+    if (snprintf(supervisor,sizeof(supervisor),"%s/libshroot_guest_supervisor.so",directory) >= (int)sizeof(supervisor) ||
+        snprintf(bootstrap,sizeof(bootstrap),"%s/libshroot_guest_bootstrap.so",directory) >= (int)sizeof(bootstrap))
+        return -ENAMETOOLONG;
+    execl(supervisor,supervisor,bootstrap,"--probe",(char *)NULL);
+    return -errno;
+}
 static void usage(void) {
     puts("Usage: shroot [--library DIR] [--runtime DIR] [--parent-pid PID] COMMAND [ARGS]\n"
         "\nEnvironment library:\n"
-        "  --print-library | init | list | prune | resolve NAME | remove NAME\n"
+        "  --print-library | init | list | prune | resolve NAME | path NAME | remove NAME\n"
         "  install SOURCE [--rootfs|--oci] --name NAME [--resolver CONTENTS | --replace-resolver CONTENTS]\n"
         "      [--sha256 HEX] (required for HTTPS rootfs) [--ca-file FILE] [--ca-directory DIRECTORY]\n"
         "  backup NAME ARCHIVE | restore ARCHIVE --name NAME\n"
@@ -171,7 +179,7 @@ static void usage(void) {
         "  applications STORE | icon STORE NAME | export-tree STORE GUEST_PATH HOST_DEST\n"
         "  relocate-library OLD_DIR NEW_DIR | recover-staging DIR\n"
         "  remove-layer LAYER (verify no persistent dependents first)\n"
-        "  --version | format | import-version | rootfs-formats\n"
+        "  --version | --probe | format | import-version | rootfs-formats\n"
         "\nLaunching: a bare name selects an environment; use ./STORE or /path for a store.");
     launch_usage();
 }
@@ -206,6 +214,7 @@ int main(int argc, char **argv) {
         if (library || !(r = cli_default_library(path))) { puts(library ? library : path); return 0; }
     }
     if (!r && !directory) { r = runtime_directory(runtime); directory = runtime; }
+    if (!r && argc-at == 1 && !strcmp(argv[at], "--probe")) r = probe_runtime(directory);
     shroot_context *context = NULL;
     if (!r) r = shroot_context_open(directory, &context);
     sigset_t mask;

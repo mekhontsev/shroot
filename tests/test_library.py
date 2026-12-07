@@ -21,6 +21,17 @@ BUILD = None
 
 
 class CliHelpTest(unittest.TestCase):
+    def test_probe_uses_selected_runtime_and_preserves_its_status(self):
+        with tempfile.TemporaryDirectory(prefix="shroot-probe-") as directory:
+            helper = Path(directory) / "libshroot_guest_supervisor.so"
+            helper.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"; exit 42\n")
+            helper.chmod(0o700)
+            run = subprocess.run([BUILD / "shroot", "--runtime", directory, "--probe"],
+                                 capture_output=True, text=True)
+            self.assertEqual(42, run.returncode, run.stderr)
+            self.assertEqual([str(Path(directory) / "libshroot_guest_bootstrap.so"), "--probe"],
+                             run.stdout.splitlines())
+
     def test_launch_help_without_runtime_or_library(self):
         with tempfile.TemporaryDirectory(prefix="shroot-help-") as directory:
             missing = Path(directory) / "missing"
@@ -70,7 +81,7 @@ class LibraryTest(FixtureWatchdog, unittest.TestCase):
     def test_cli_selects_default_without_touching_storage(self):
         home = self.root / "home with spaces"
         home.mkdir()
-        env = dict(os.environ, HOME=str(home), XDG_DATA_HOME="relative", PREFIX="/outer/termux")
+        env = dict(os.environ, SHROOT_LIBRARY="", HOME=str(home), XDG_DATA_HOME="relative", PREFIX="/outer/termux")
         expected = home / ".local/share/shroot"
         # A packager-selected path is fixed. Never run a mutator on that location.
         cache = BUILD / "CMakeCache.txt"
@@ -100,6 +111,15 @@ class LibraryTest(FixtureWatchdog, unittest.TestCase):
         default("restore", "copy.tar.zst", "--name", "work")
         store = Path(json.loads(default("resolve", "work"))["store"])
         default("exec", os.path.relpath(store, self.root), "--", "/bin/client-guest", "exit42", code=42)
+
+    def test_host_default_and_explicit_library_have_distinct_precedence(self):
+        host = dict(os.environ, SHROOT_LIBRARY=str(self.root / "host library"))
+        self.assertEqual(self.command("--print-library", env=host).strip(), host["SHROOT_LIBRARY"])
+        self.assertEqual(json.loads(self.command("list", env=host)), [])
+        self.assertFalse(Path(host["SHROOT_LIBRARY"]).exists())
+        item = self.install("selected")
+        self.assertEqual(self.command("--library", self.library, "path", "selected", env=host).strip(), item["store"])
+        self.command("--print-library", env=dict(host, SHROOT_LIBRARY="relative"), code=125)
 
     def test_cli_invalid_locations_never_fall_back(self):
         env = dict(os.environ, HOME="", XDG_DATA_HOME="")

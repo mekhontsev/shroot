@@ -187,6 +187,7 @@ LIBRARY_OPERATION(shroot_library_prune,"prune")
         return library_command(lib,operation,name,NULL,io,out); \
     }
 ENVIRONMENT_OPERATION(shroot_environment_resolve,"resolve")
+ENVIRONMENT_OPERATION(shroot_environment_path,"path")
 ENVIRONMENT_OPERATION(shroot_environment_remove,"remove")
 #undef ENVIRONMENT_OPERATION
 int shroot_environment_install(shroot_library *lib,const struct shroot_install_options *options,

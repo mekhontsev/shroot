@@ -8,7 +8,12 @@
 #include <sys/stat.h>
 
 int cli_default_library(char path[PATH_MAX]) {
-    const char *base = SHROOT_DEFAULT_LIBRARY, *suffix = "";
+    const char *base = getenv("SHROOT_LIBRARY"), *suffix = "";
+    if (!base || !*base) base = SHROOT_DEFAULT_LIBRARY;
+    else if (*base != '/') {
+        fprintf(stderr, "shroot: SHROOT_LIBRARY must be an absolute directory\n");
+        return -EINVAL;
+    }
     if (!*base) {
         base = getenv("XDG_DATA_HOME");
         suffix = "/shroot";
@@ -34,7 +39,7 @@ int cli_named_command(int argc, char **argv) {
     if (argc < 1) return 0;
     const char *op = argv[0];
     if (!strcmp(op, "init") || !strcmp(op, "list") || !strcmp(op, "prune") ||
-        !strcmp(op, "resolve") || !strcmp(op, "install")) return 1;
+        !strcmp(op, "resolve") || !strcmp(op, "path") || !strcmp(op, "install")) return 1;
     if (!strcmp(op, "restore")) return argc >= 3 && !strcmp(argv[2], "--name");
     if (!strcmp(op, "run") || !strcmp(op, "exec") || !strcmp(op, "login") ||
         !strcmp(op, "backup") || !strcmp(op, "remove") || !strcmp(op, "resolver"))
@@ -116,6 +121,7 @@ int cli_library_submit(shroot_context *context, const char *selected, int argc,
     else if (restore) r = shroot_environment_restore(library, argv[1], argv[3], NULL, job);
     else if (argc == 1 && !strcmp(op, "prune")) r = shroot_library_prune(library, NULL, job);
     else if (argc == 2 && !strcmp(op, "resolve")) r = shroot_environment_resolve(library, argv[1], NULL, job);
+    else if (argc == 2 && !strcmp(op, "path")) r = shroot_environment_path(library, argv[1], NULL, job);
     else if (argc == 2 && !strcmp(op, "remove")) r = shroot_environment_remove(library, argv[1], NULL, job);
     else if (argc == 3 && !strcmp(op, "backup")) r = shroot_environment_backup(library, argv[1], argv[2], NULL, job);
     else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--replace"))) && !strcmp(op, "resolver"))

@@ -107,6 +107,7 @@ int shroot_library_initialize(shroot_library *, const struct shroot_io *, shroot
 int shroot_library_list(shroot_library *, const struct shroot_io *, shroot_job **);
 int shroot_library_prune(shroot_library *, const struct shroot_io *, shroot_job **);
 int shroot_environment_resolve(shroot_library *, const char *name, const struct shroot_io *, shroot_job **);
+int shroot_environment_path(shroot_library *, const char *name, const struct shroot_io *, shroot_job **);
 int shroot_environment_remove(shroot_library *, const char *name, const struct shroot_io *, shroot_job **);
 int shroot_environment_install(shroot_library *, const struct shroot_install_options *, const struct shroot_io *, shroot_job **);
 int shroot_environment_restore(shroot_library *, const char *archive, const char *name, const struct shroot_io *, shroot_job **);

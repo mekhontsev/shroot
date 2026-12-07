@@ -35,7 +35,7 @@ def exercise(work, older, newer, rootfs):
     for deb, version in zip((older, newer), versions):
         subprocess.run([*apt, 'install', str(deb)], check=True)
         assert output('dpkg-query', f'--admindir={db}', '-W', '-f=${Version}', 'shroot') == version
-        assert output(cli, '--print-library') == str(prefix/'var/lib/shroot')
+        assert output('env', 'SHROOT_LIBRARY=', cli, '--print-library') == str(prefix/'var/lib/shroot')
         guest = [cli, '--library', library]
         if deb == older:
             subprocess.run([*guest, 'install', rootfs, '--rootfs', '--name', 'alpine'], check=True)
