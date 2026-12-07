@@ -669,8 +669,8 @@ Use a fresh output directory when changing Mesa/configuration.
 
 Zink additionally needs `libwayland-egl-backend-dev`, `libxcb-glx0-dev` and
 `libxxf86vm-dev` in the authenticated SDK. Build it with `--driver zink`.
-`--wayland-zink` explicitly applies the repository's Mesa 26.2.3 non-DRM
-Wayland and KGSL timestamp patch exported by `scripts/install_linux.sh --print-mesa-patch` to a
+`--wayland-zink` explicitly applies the non-DRM Wayland and KGSL timestamp patch
+exported by the pinned ShrootKit installer (`--print-mesa-patch`) to a
 private source copy and records its hash; the original source
 tree remains unchanged. Keep patched and unmodified prefixes separate, and run
 the unmodified control. A patched fixture result is not upstream compatibility.

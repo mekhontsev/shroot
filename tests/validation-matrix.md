@@ -1,8 +1,8 @@
 # Shroot Distribution Validation Matrix
 
-This is the per-distribution acceptance ledger for MagicDesk's Linux recipes,
+This is the per-distribution acceptance ledger for ShrootKit recipes in MagicDesk,
 not a supported-applications list or a claim that all tests are automated. Keep
-every distribution printed by `sh "$MAGICDESK_SOURCE/scripts/install_linux.sh" --list`
+every distribution printed by `sh "$MAGICDESK_SOURCE/vendor/shrootkit/install_linux.sh" --list`
 in every table. Results do not transfer
 between distributions sharing a package manager, libc or init system.
 

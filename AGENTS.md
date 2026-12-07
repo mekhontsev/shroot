@@ -102,8 +102,8 @@ Distinguish a timeout being tested from the watchdog observing the test.
 
 Maintain documentation about current behavior, limitations, ownership and usage;
 keep experiment chronology in artifacts and Git. Release notes own versioned
-changes. Keep host-independent probes and engine contracts here. The integrating
-project owns its installer, graphical recipes and corresponding test payloads;
-link there for application-specific setup instead of duplicating its manual.
+changes. Keep host-independent probes and engine contracts here. ShrootKit owns
+distribution recipes and their installer tests; MagicDesk owns Android integration
+and device qualification. Link to the owner instead of duplicating its manual.
 All substantive source edits use apply_patch; mechanical relocation or
 bulk path rewrites may use appropriate tooling.

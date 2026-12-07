@@ -98,6 +98,11 @@ with the archive's digest from a trusted source.
 `shroot --print-library` shows where your environments live.
 See the [library guide](library.md) for other image sources, storage locations and cleanup.
 
+For a guided installation with distribution packages and an optional desktop,
+use [ShrootKit](https://github.com/mekhontsev/shrootkit). Its
+[standalone installer](https://github.com/mekhontsev/shrootkit/releases/latest/download/install_linux.sh)
+runs in the host console and uses the same Shroot library.
+
 ## How Shroot Compares To PRoot-Like Tools
 
 Like [PRoot](https://github.com/termux/proot), Shroot runs Linux programs on
