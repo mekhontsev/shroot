@@ -361,7 +361,7 @@ cleanup with ordinary/protected receivers and both CLOEXEC modes.
 
 ### Steam Client
 
-`test_steamos_install.py` exercises the complete current `install_linux.sh`
+`test_steamos_install.py` exercises the complete current `shrootkit`
 against Valve's official recovery archive, retaining the named test environment
 `steamos-recipe-check`. It uses the installed APK's CLI, verified download cache,
 the recipe's package update and supplied Steam bootstrap. The default test

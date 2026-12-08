@@ -100,7 +100,7 @@ See the [library guide](library.md) for other image sources, storage locations a
 
 For a guided installation with distribution packages and an optional desktop,
 use [ShrootKit](https://github.com/mekhontsev/shrootkit). Its
-[standalone installer](https://github.com/mekhontsev/shrootkit/releases/latest/download/install_linux.sh)
+[standalone installer](https://github.com/mekhontsev/shrootkit/releases/latest/download/shrootkit)
 runs in the host console and uses the same Shroot library.
 
 ## How Shroot Compares To PRoot-Like Tools

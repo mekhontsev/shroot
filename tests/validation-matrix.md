@@ -2,7 +2,7 @@
 
 This is the per-distribution acceptance ledger for ShrootKit recipes in MagicDesk,
 not a supported-applications list or a claim that all tests are automated. Keep
-every distribution printed by `sh "$MAGICDESK_SOURCE/vendor/shrootkit/install_linux.sh" --list`
+every distribution printed by `sh "$MAGICDESK_SOURCE/vendor/shrootkit/shrootkit" --list`
 in every table. Results do not transfer
 between distributions sharing a package manager, libc or init system.
 
@@ -68,7 +68,7 @@ application receipts exercise Shroot only, so Base often remains N; shared code
 and unit-test coverage do not establish an unrun Base application result.
 
 Missing workload packages or dependencies (for example Podman or aardvark-dns)
-must not add source-build fallbacks to `install_linux.sh`. Lab-only source builds
+must not add source-build fallbacks to `shrootkit`. Lab-only source builds
 may test Shroot compatibility, but their receipts must identify the upstream
 version, provenance and locally built components. Such a pass does not establish
 availability from that distribution's repositories or the installer. The

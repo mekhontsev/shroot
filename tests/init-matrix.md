@@ -70,7 +70,7 @@ still checks the distribution's own network configuration. Routed host-port
 publication retains Android permission checks, including privileged port 53.
 
 The stock-boot fixtures may install prerequisites beyond the selected
-`install_linux.sh` profile. Session `dbus-run-session`, NixOS activation and a
+`shrootkit` profile. Session `dbus-run-session`, NixOS activation and a
 booted system bus are different requirements; recipe completion alone does not
 certify a persistent init session. Use `test_installer_setup.py` for the guest
 setup payload, separately from boot tests. Booted Docker/Podman fixtures default
