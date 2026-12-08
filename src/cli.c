@@ -184,7 +184,6 @@ static void usage(void) {
     launch_usage();
 }
 int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--version")) { puts(shroot_version()); return 0; }
     if (argc == 1) { usage(); return 2; }
     char runtime[PATH_MAX]; const char *directory = NULL, *parent = NULL, *library = NULL;
     int at = 1, r = 0;
@@ -196,6 +195,7 @@ int main(int argc, char **argv) {
         if (*option || at + 1 >= argc || !*argv[at+1]) { r = -EINVAL; break; }
         *option = argv[at+1]; at += 2;
     }
+    if (!r && argc-at == 1 && !strcmp(argv[at], "--version")) { puts(shroot_version()); return 0; }
     if (!r && argc-at == 1 && !strcmp(argv[at], "--help")) { usage(); return 0; }
     if (!r && argc-at == 2 && !strcmp(argv[at+1], "--help") &&
             (!strcmp(argv[at], "login") || !strcmp(argv[at], "exec") || !strcmp(argv[at], "run"))) {

@@ -36,6 +36,8 @@ class CliHelpTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="shroot-help-") as directory:
             missing = Path(directory) / "missing"
             cli = [BUILD / "shroot", "--library", missing, "--runtime", missing]
+            self.assertEqual(subprocess.check_output([BUILD / "shroot", "--version"]),
+                             subprocess.check_output([*cli, "--version"]))
             def help_text(*args):
                 return subprocess.run([*cli, *args, "--help"], check=True,
                                       capture_output=True, text=True).stdout
