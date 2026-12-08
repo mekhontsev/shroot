@@ -93,10 +93,12 @@ int md_image_applications(const char *store, const char *name) {
     if (!r && name) {
         if (*name!='/' && (strlen(name)>1024 || strchr(name,'/'))) r=-EINVAL;
         else {
-            unsigned char data[16384];
-            int size=md_image_find_icon(s,roots,root_count,name,0,data,sizeof(data));
+            unsigned char *data=malloc(MD_IMAGE_ICON_LIMIT);
+            int size=data ? md_image_find_icon(s,roots,root_count,name,0,data,MD_IMAGE_ICON_LIMIT) : 0;
+            if (!data) r=-ENOMEM;
             for (int i=0;i<size;++i) printf("%02x",data[i]);
-            putchar('\n');
+            if (!r) putchar('\n');
+            free(data);
         }
     } else if (!r) {
         unsigned count = 0; size_t bytes = 0;

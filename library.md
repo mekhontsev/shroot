@@ -12,6 +12,15 @@ logo is resolved in system icon directories, not on the host or the network.
 These values are display hints, not a store identity or a software version
 constraint.
 
+`shroot icon /path/to/store NAME` resolves an application icon name the same
+way, offline, and prints its bytes hex-encoded (empty when unavailable). A
+fixed-size hicolor or `pixmaps` PNG of at most 16 KiB takes precedence. Otherwise
+hicolor scalable artwork, then installed icon themes in name order supply a PNG,
+an SVG or a gzip-compressed SVG of at most 96 KiB. Within a theme, application
+directories at common sizes come before other contexts such as categories,
+preferences, devices and places. Callers identify the format from its contents
+and rasterize SVG themselves.
+
 Without options, the standalone CLI uses the absolute `$XDG_DATA_HOME/shroot`,
 or `$HOME/.local/share/shroot` when XDG data home is unset, empty or relative.
 The Termux package selects its target `$PREFIX/var/lib/shroot` at build time;

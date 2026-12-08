@@ -61,6 +61,9 @@ shroot_component(lwip_context test_lwip_context)
 add_test(NAME component_os_info COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_os_info.py" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(component_os_info PROPERTIES LABELS integration TIMEOUT 30)
+add_test(NAME component_application_icons COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_application_icons.py" "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(component_application_icons PROPERTIES LABELS integration TIMEOUT 30)
 foreach(case signals uts mapping ipc registry network route route-lifetimes socket-filter ethernet
         tc endpoint nft launch private-loopback ipv6 tun ownership)
     shroot_component(task_resources_${case} test_task_resources --case ${case})
