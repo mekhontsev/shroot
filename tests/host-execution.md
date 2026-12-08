@@ -518,7 +518,7 @@ No result here establishes untested kernel/firmware compatibility.
 - Libvirt is blocked by package availability in this installation's enabled
   repositories. Direct QEMU acceptance does not substitute for Libvirt.
 
-The shared boot fixture uses the recipe's `magicdesk-init prepare` contract.
+The shared boot fixture uses the recipe's guest init preparation emitted by `shrootkit --print-init-prepare`.
 With a private bridge, SteamOS User passes default-target startup with no failed
 units, journal/system-bus IO, logind restart, binfmt execution, RTKit lifecycle,
 Avahi IPv4/IPv6 mDNS and firewalld port-rule addition/removal across three

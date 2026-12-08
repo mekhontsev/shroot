@@ -67,7 +67,7 @@ fallbacks. Neither that profile nor this scenario certifies a physical 5.15 kern
 or networking between separate devices.
 
 `test_k3s_boot.py BUILD ENVIRONMENT K3S_ARM64 INSTALL_SH --init systemd|openrc`
-tests one installed recipe through the production `magicdesk-init` helper.
+tests one installed recipe through the production `shrootkit-init` helper.
 Each boot uses a private bridge, so distribution services can bind guest ports
 such as the DNS stub's 53 without publishing privileged Android listeners.
 Supply a verified binary and its unmodified upstream installation script; their

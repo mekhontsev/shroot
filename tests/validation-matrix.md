@@ -994,7 +994,7 @@ fallbacks, not a physical 5.15 kernel. Separate-device networking and other
 recipe distributions have not been qualified for k3s.
 
 The separate `test_k3s_boot.py` lifecycle check runs the upstream installer
-inside the production `magicdesk-init` session. Three complete launches check
+inside the production `shrootkit-init` session. Three complete launches check
 the enabled service, Node Ready, CoreDNS, pod DNS/HTTP and synced PVC writes:
 initial boot, recovery after guest poweroff, then recovery after exact-supervisor
 SIGKILL. Node, namespace, pod, Service, volume and credential identities must
