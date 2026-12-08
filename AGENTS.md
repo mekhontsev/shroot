@@ -102,7 +102,9 @@ Distinguish a timeout being tested from the watchdog observing the test.
 
 Maintain documentation about current behavior, limitations, ownership and usage;
 keep experiment chronology in artifacts and Git. Release notes own versioned
-changes. Keep host-independent probes and engine contracts here. ShrootKit owns
+changes. Use current public names in command examples, download links and test
+guides; link to tagged instructions rather than repeating retired commands.
+Keep host-independent probes and engine contracts here. ShrootKit owns
 distribution recipes and their installer tests; MagicDesk owns Android integration
 and device qualification. Link to the owner instead of duplicating its manual.
 All substantive source edits use apply_patch; mechanical relocation or
