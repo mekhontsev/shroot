@@ -2,7 +2,10 @@
 # Test-only preparation of a verified official Debian image for actual UID 2000.
 set -eu
 test "$(id -u)" = 2000
+test "$#" = 2 || { echo "Usage: $0 FIXTURE_DIRECTORY RUNTIME_DIRECTORY" >&2; exit 2; }
 base=$1
+runtime=$2
+test -x "$runtime/libshroot_guest_service.so" && test -x "$runtime/libshroot_guest_run.so" || exit 2
 test ! -e "$base/debian-source"
 mkdir "$base/debian-source"
 # Android denies physical hard links. Extract the pinned image's alias through
@@ -12,8 +15,8 @@ tar -xzf "$base/debian.tar.gz" --exclude=usr/bin/perl5.40.1 -C "$base/debian-sou
 find "$base/debian-source" -perm /6000 -print -exec chmod a-s {} \;
 mkdir -p "$base/debian-source/dev/shm"
 chmod 1777 "$base/debian-source/dev/shm"
-shroot --import "$base/debian-source" "$base/debian-store"
-shroot --store "$base/debian-store" -- /bin/tar --no-same-owner \
+"$runtime/libshroot_guest_service.so" --import "$base/debian-source" "$base/debian-store"
+"$runtime/libshroot_guest_run.so" --store "$base/debian-store" -- /bin/tar --no-same-owner \
     -xzf - -C / usr/bin/perl5.40.1 < "$base/debian.tar.gz"
-shroot --store "$base/debian-store" -- /bin/sh -c \
+"$runtime/libshroot_guest_run.so" --store "$base/debian-store" -- /bin/sh -c \
     'test /usr/bin/perl -ef /usr/bin/perl5.40.1'

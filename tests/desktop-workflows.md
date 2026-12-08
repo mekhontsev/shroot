@@ -515,7 +515,7 @@ the same checks under Android application policy.
 
 ## Distribution Packages And Applications
 
-`fixtures/md-import-debian-rootless` prepares a copied official Debian rootfs
+`fixtures/md-import-debian-rootless FIXTURE_DIRECTORY RUNTIME_DIRECTORY` prepares a copied official Debian rootfs
 for the real shell UID before import. It does not fabricate package records.
 `md-package-debian`, `md-package-alpine` and `md-package-upgrade` exercise real
 signed repositories, dependencies, scripts, HTTPS, removal and updates in
