@@ -192,14 +192,15 @@ int md_image_backup(const char *store, const char *destination) {
     md_image_publish_close(&publication);
     free(config); md_inode_store_close(s); return r;
 }
-static int archive_install(int snapshot, struct md_image_publish *p, int backup) {
-    if (backup) return md_image_import_archive(snapshot,p,NULL,1,NULL,1);
+static int archive_install(int snapshot, struct md_image_publish *p, enum md_archive_kind kind) {
+    if (kind==MD_ARCHIVE_BACKUP) return md_image_import_archive(snapshot,p,NULL,1,NULL,1);
     struct md_inode_store *s = NULL;
     int r = md_inode_store_open(p->path, 1, &s);
     char *config = NULL;
     if (!r && !(config = strdup(default_config))) r=-ENOMEM;
     uint64_t bytes = 0, entries = 0;
-    if (!r) r = md_image_rootfs(s, snapshot, &bytes, &entries);
+    if (!r) r = kind==MD_ARCHIVE_PROOT_DISTRO ? md_image_proot_distro(s,snapshot,&bytes,&entries)
+        : md_image_rootfs(s, snapshot, &bytes, &entries);
     if (!r) r = md_image_layers_finish(s, 1);
     int out = -1;
     if (!r && (out = openat(s->lifetime->root, "image-config.json", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)) < 0) r = -errno;
@@ -212,21 +213,21 @@ static int archive_install(int snapshot, struct md_image_publish *p, int backup)
     if (!r) r = md_image_publish_commit(p);
     free(config); return r;
 }
-int md_image_archive_snapshot(int snapshot, const char *destination, int backup) {
+int md_image_archive_snapshot(int snapshot, const char *destination, enum md_archive_kind kind) {
     struct md_image_publish p = {.parent=-1, .stage=-1};
     int r = md_image_publish_begin(destination, &p);
     if (!r && lseek(snapshot,0,SEEK_SET)<0) r=-errno;
-    if (!r) r=archive_install(snapshot,&p,backup);
+    if (!r) r=archive_install(snapshot,&p,kind);
     md_image_publish_close(&p); return r;
 }
-int md_image_archive_import(const char *archive, const char *destination, int backup) {
+int md_image_archive_import(const char *archive, const char *destination, enum md_archive_kind kind) {
     int fd = open(archive, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -errno;
     struct md_image_publish p = {.parent=-1, .stage=-1};
     int r = md_image_publish_begin(destination, &p);
     int snapshot = -1;
     if (!r) r = md_image_snapshot(fd, p.stage, MD_IMAGE_MAX_BYTES, &snapshot);
-    if (!r) r=archive_install(snapshot,&p,backup);
+    if (!r) r=archive_install(snapshot,&p,kind);
     if (snapshot>=0) close(snapshot);
     md_image_publish_close(&p); close(fd); return r;
 }

@@ -70,6 +70,33 @@ or an incomplete catalog reports an error. Reads and removal never create librar
 Names contain 1-64 ASCII letters, digits, `_`, `.` or `-`, starting
 with a letter or digit. Arguments and paths are never interpreted as shell code.
 
+## Migrate From PRoot-Distro
+
+Stop databases and other services cleanly, then exit all sessions in the
+source distribution. In Termux, export the installed ARM64 guest and install
+it under a new Shroot name:
+
+```sh
+proot-distro backup ubuntu --output ubuntu.tar.gz
+shroot install ./ubuntu.tar.gz --proot-distro --name ubuntu-migrated
+shroot login ubuntu-migrated
+```
+
+Use a new output filename and check the backup for warnings about skipped
+files. Keep the original installation until you have checked the copy. Shroot
+reads the v5 backup's `NAME/rootfs/` directly; it does not need PRoot to be
+installed on the destination. No recipe or package post-install scripts run.
+External bind mounts are not part of the guest filesystem.
+
+**Check owners before starting services.** PRoot-Distro v5 writes files as
+`0:0`. Accounts in `/etc/passwd` survive, but a non-root user may be unable
+to enter their own home, and a database may reject its data directory. Check
+the affected paths against their intended service user and correct only those
+whose ownership you know. Do not recursively change ownership of the whole
+guest. Keep a database-native backup for important data. The exporter also
+skips special files and can store emulated hardlinks as separate files;
+Shroot cannot reconstruct metadata absent from the archive.
+
 ## Use Termux:X11
 
 A guest launched from Termux can use its existing Termux:X11 server. For

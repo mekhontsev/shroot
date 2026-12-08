@@ -272,12 +272,12 @@ static int install(struct md_library *lib,const struct shroot_install_options *o
     char source_digest[72];
     char cache_path[PATH_MAX];
     struct md_image_publish staging={.stage=-1,.parent=-1};
-    if (!r && restore) r=md_image_archive_import(source,store,1);
-    else if (!r && options->kind==SHROOT_SOURCE_ROOTFS) {
+    if (!r && restore) r=md_image_archive_import(source,store,MD_ARCHIVE_BACKUP);
+    else if (!r && md_rootfs_archive(options->kind)) {
         char digest[65];
         r=rootfs_snapshot(lib,options,&trust,&snapshot,digest);
         if (!r) {
-            snprintf(item.image,sizeof(item.image),"import-v%d-rootfs-%s",MD_IMAGE_IMPORT_VERSION,digest);
+            snprintf(item.image,sizeof(item.image),"import-v%d-%s-%s",MD_IMAGE_IMPORT_VERSION,md_source_name(options->kind),digest);
             if (md_rootfs_https(options)) {
                 /* Signed URLs may contain credentials. Only the digest belongs in the catalog. */
                 snprintf(source_digest,sizeof(source_digest),"sha256:%s",digest);
@@ -310,7 +310,8 @@ static int install(struct md_library *lib,const struct shroot_install_options *o
         struct stat st;
         if (!r && !lstat(base,&st)) r=S_ISDIR(st.st_mode) ? prepare_base(base) : -EINVAL;
         else if (!r && errno!=ENOENT) r=-errno;
-        else if (!r && options->kind==SHROOT_SOURCE_ROOTFS) r=md_image_archive_snapshot(snapshot,base,0);
+        else if (!r && md_rootfs_archive(options->kind)) r=md_image_archive_snapshot(snapshot,base,
+            options->kind==SHROOT_SOURCE_PROOT_DISTRO ? MD_ARCHIVE_PROOT_DISTRO : MD_ARCHIVE_ROOTFS);
         else if (!r) {
             r=md_library_path(lib,"layers",NULL,layers);
             if (!r) r=md_image_import(input,base,NULL,1,layers,cache>=0 ? cache_path : NULL);
@@ -323,6 +324,8 @@ static int install(struct md_library *lib,const struct shroot_install_options *o
     md_image_publish_close(&staging);
     if (!r && options->resolver) r=md_image_resolver(store,options->resolver,options->replace_resolver);
     if (!r) r=publish(lib,&item);
+    if (!r && !restore && options->kind==SHROOT_SOURCE_PROOT_DISTRO)
+        fprintf(stderr,"shroot: PRoot-Distro backups discard original owners. Check home and service data ownership before use.\n");
     if (!r) r=output_record(lib,&item);
     /* Failed unpublished instances are collected by the dependency-aware prune. */
     return r;
@@ -345,10 +348,7 @@ int md_library_command(int argc,char **argv) {
     struct shroot_install_options options={0};
     if (install_command) {
         if (argc<5) return -EINVAL;
-        if (!strcmp(argv[2],"rootfs")) options.kind=SHROOT_SOURCE_ROOTFS;
-        else if (!strcmp(argv[2],"oci")) options.kind=SHROOT_SOURCE_OCI;
-        else if (!strcmp(argv[2],"registry")) options.kind=SHROOT_SOURCE_REGISTRY;
-        else return -EINVAL;
+        if (!md_source_parse(argv[2],&options.kind)) return -EINVAL;
         options.source=argv[3]; options.name=argv[4];
         for (int i=5; i<argc; i+=2) {
             int replace=!strcmp(argv[i],"--replace-resolver");

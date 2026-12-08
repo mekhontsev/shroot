@@ -68,8 +68,8 @@ static int execute(int argc, char **argv) {
     }
     else if (argc == 4 && !strcmp(argv[1], "create")) r = md_image_create(argv[2], argv[3]);
     else if (argc == 4 && !strcmp(argv[1], "backup")) r = md_image_backup(argv[2], argv[3]);
-    else if (argc == 4 && !strcmp(argv[1], "restore")) r = md_image_archive_import(argv[2], argv[3], 1);
-    else if (argc == 4 && !strcmp(argv[1], "rootfs")) r = md_image_archive_import(argv[2], argv[3], 0);
+    else if (argc == 4 && !strcmp(argv[1], "restore")) r = md_image_archive_import(argv[2], argv[3], MD_ARCHIVE_BACKUP);
+    else if (argc == 4 && !strcmp(argv[1], "rootfs")) r = md_image_archive_import(argv[2], argv[3], MD_ARCHIVE_ROOTFS);
     else if (argc == 3 && !strcmp(argv[1], "remove")) r = md_image_remove(argv[2], 0);
     else if (argc == 3 && !strcmp(argv[1], "remove-layer")) r = md_image_remove(argv[2], 1);
     else if (argc == 3 && !strcmp(argv[1], "sources")) r = md_image_sources(argv[2]);

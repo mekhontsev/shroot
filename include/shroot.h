@@ -90,7 +90,8 @@ int shroot_import_version(shroot_context *, const struct shroot_io *, shroot_job
 /* Newline-separated formats accepted by install --rootfs. */
 int shroot_rootfs_formats(shroot_context *, const struct shroot_io *, shroot_job **);
 
-enum shroot_source_kind { SHROOT_SOURCE_ROOTFS, SHROOT_SOURCE_OCI, SHROOT_SOURCE_REGISTRY };
+enum shroot_source_kind { SHROOT_SOURCE_ROOTFS, SHROOT_SOURCE_OCI, SHROOT_SOURCE_REGISTRY,
+    SHROOT_SOURCE_PROOT_DISTRO };
 struct shroot_install_options {
     enum shroot_source_kind kind;
     const char *source, *name, *resolver;

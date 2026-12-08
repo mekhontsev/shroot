@@ -9,6 +9,7 @@ from pathlib import Path
 import selectors
 import sqlite3
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import uuid
@@ -79,6 +80,23 @@ class LibraryTest(FixtureWatchdog, unittest.TestCase):
     def install(self, name):
         self.call("install", self.archive, "--rootfs", "--name", name)
         return json.loads(self.call("resolve", name))
+
+    def test_install_proot_backup_has_its_own_image_identity(self):
+        tree = self.root / "example/rootfs"
+        tree.mkdir(parents=True)
+        (tree / "file").write_bytes(b"guest data")
+        backup = self.root / "backup.tar.gz"
+        with tarfile.open(backup, "w:gz") as tar:
+            tar.add(tree.parent, arcname="example")
+        def image(option, name):
+            self.call("install", backup, option, "--name", name)
+            return json.loads(self.call("resolve", name))["image"]
+        plain = image("--rootfs", "literal")
+        migrated = image("--proot-distro", "migrated")
+        self.assertNotEqual(plain, migrated)
+        self.assertEqual(migrated, image("--proot-distro", "second"))
+        self.call("install", self.archive, "--proot-distro", "--name", "not-a-backup", code=1)
+        self.assertNotIn("not-a-backup", [env["name"] for env in json.loads(self.call("list"))])
 
     def test_cli_selects_default_without_touching_storage(self):
         home = self.root / "home with spaces"

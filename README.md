@@ -95,6 +95,8 @@ Already have an ARM64 rootfs tarball (uncompressed, gzip, zstd or XZ)? Import it
 To install directly from its HTTPS URL, use
 `shroot install "$url" --rootfs --sha256 "$sha256" --name alpine`
 with the archive's digest from a trusted source.
+Already using PRoot-Distro? [Migrate an installed distribution](library.md#migrate-from-proot-distro)
+from its backup without reinstalling packages. Check ownership before starting services.
 `shroot --print-library` shows where your environments live.
 See the [library guide](library.md) for other image sources, storage locations and cleanup.
 

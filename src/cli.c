@@ -164,7 +164,7 @@ static void usage(void) {
     puts("Usage: shroot [--library DIR] [--runtime DIR] [--parent-pid PID] COMMAND [ARGS]\n"
         "\nEnvironment library:\n"
         "  --print-library | init | list | prune | resolve NAME | path NAME | remove NAME\n"
-        "  install SOURCE [--rootfs|--oci] --name NAME [--resolver CONTENTS | --replace-resolver CONTENTS]\n"
+        "  install SOURCE [--rootfs|--oci|--proot-distro] --name NAME [--resolver CONTENTS | --replace-resolver CONTENTS]\n"
         "      [--sha256 HEX] (required for HTTPS rootfs) [--ca-file FILE] [--ca-directory DIRECTORY]\n"
         "  backup NAME ARCHIVE | restore ARCHIVE --name NAME\n"
         "  resolver NAME CONTENTS [--replace]\n"

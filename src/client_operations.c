@@ -198,8 +198,7 @@ int shroot_environment_install(shroot_library *lib,const struct shroot_install_o
     }
     struct shroot_arguments args={0};
     library_arguments(&args,lib,"install");
-    const char *kinds[]={"rootfs","oci","registry"};
-    shroot_argument(&args,kinds[options->kind]);
+    shroot_argument(&args,md_source_name(options->kind));
     shroot_argument(&args,options->source); shroot_argument(&args,options->name);
     shroot_option(&args,"--sha256",options->sha256);
     shroot_option(&args,options->replace_resolver ? "--replace-resolver" : "--resolver",options->resolver);

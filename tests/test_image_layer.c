@@ -32,6 +32,41 @@ static void entry_cap(struct archive *a,const char *name,const char *link,const 
 static void entry(struct archive *a,const char *name,const char *link,const char *symlink) {
     entry_cap(a,name,link,symlink,0);
 }
+static void proot_backup(const char *base) {
+    enum { VALID, NO_MANIFEST, MIXED, CROSS_LINK, FLAT, NO_ROOT, WRONG_ROOT, EMPTY, UNKNOWN_MEMBER };
+    for (int test=VALID; test<=UNKNOWN_MEMBER; ++test) {
+        char image[PATH_MAX],tar[PATH_MAX];
+        snprintf(image,sizeof(image),"%s/proot-%d",base,test);
+        snprintf(tar,sizeof(tar),"%s/archive",base);
+        int fd=open(tar,O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
+        struct archive *a=archive_write_new(); assert(a);
+        assert(archive_write_set_format_pax_restricted(a)==ARCHIVE_OK);
+        assert(archive_write_open_fd(a,fd)==ARCHIVE_OK);
+        if (test!=NO_MANIFEST) entry(a,"demo/manifest.json",NULL,NULL);
+        if (test!=NO_ROOT) entry(a,"demo/rootfs/",NULL,test==WRONG_ROOT ? "elsewhere" : NULL);
+        if (test!=EMPTY) {
+            entry(a,"demo/rootfs/ref",test==CROSS_LINK ? "demo/manifest.json" : "demo/rootfs/home/file",NULL);
+            entry(a,"demo/rootfs/home/file",NULL,NULL);
+            entry(a,"demo/rootfs/sym",NULL,"/home/file");
+        }
+        if (test==MIXED) entry(a,"other/rootfs/file",NULL,NULL);
+        if (test==FLAT) entry(a,"etc/os-release",NULL,NULL);
+        if (test==UNKNOWN_MEMBER) entry(a,"demo/rootfs-extra/file",NULL,NULL);
+        assert(archive_write_close(a)==ARCHIVE_OK); archive_write_free(a);
+        int r=md_image_archive_snapshot(fd,image,MD_ARCHIVE_PROOT_DISTRO); close(fd);
+        if (test>NO_MANIFEST) { assert(r<0 && access(image,F_OK)<0 && errno==ENOENT); continue; }
+        assert(!r);
+        struct md_inode_store *s=NULL; assert(!md_inode_store_open(image,0,&s));
+        struct stat file,ref,sym;
+        assert(!md_inode_stat(s,-1,"/home/file",0,&file));
+        assert(!md_inode_stat(s,-1,"/ref",0,&ref) && ref.st_ino==file.st_ino && file.st_nlink==2);
+        assert(!md_inode_stat(s,-1,"/sym",0,&sym) && sym.st_ino==file.st_ino);
+        assert(md_inode_stat(s,-1,"/demo",0,&ref)==-ENOENT);
+        assert(md_inode_stat(s,-1,"/manifest.json",0,&ref)==-ENOENT);
+        md_inode_store_close(s);
+    }
+    puts("PASS PRoot-Distro: root projection, hardlinks, symlinks and atomic rejection of incorrect backups");
+}
 static unsigned long long chain(const char *base,unsigned count,int cycle,int symlinks) {
     char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/%u-%d-%d",base,count,cycle,symlinks);
     struct md_inode_store *s=NULL; assert(!md_inode_store_open(path,1,&s));
@@ -181,7 +216,7 @@ static void library_relocation(const char *base) {
     assert(snprintf(archive,sizeof(archive),"%s/backup.tar.zst",base)<(int)sizeof(archive));
     assert(snprintf(restored,sizeof(restored),"%s/restored",base)<(int)sizeof(restored));
     assert(!md_image_backup(instance,archive));
-    assert(!md_image_archive_import(archive,restored,1));
+    assert(!md_image_archive_import(archive,restored,MD_ARCHIVE_BACKUP));
     assert(!md_inode_store_open(restored,0,&b));
     fd=md_inode_open(b,MD_INODE_ROOT,"/file",O_RDONLY,0); assert(fd>=0);
     assert(read(fd,value,4)==4 && !memcmp(value,"data",4)); close(fd);
@@ -197,6 +232,7 @@ int main(int argc,char **argv) {
     assert(large<small*6);
     chain(argv[1],4096,0,1); chain(argv[1],4096,1,0);
     dependency_paths(argv[1]);
+    proot_backup(argv[1]);
     metadata_order(argv[1]);
     library_relocation(argv[1]);
     puts("PASS image hardlinks: linear dependency resolution, deep symlink aliases and cycle rollback");

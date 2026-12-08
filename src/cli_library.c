@@ -74,9 +74,10 @@ static int install_options(int argc, char **argv, struct shroot_install_options 
     options->source = argv[1];
     options->kind = SHROOT_SOURCE_REGISTRY;
     for (int i = 2; i < argc; ++i) {
-        if (!strcmp(argv[i], "--oci") || !strcmp(argv[i], "--rootfs")) {
+        enum shroot_source_kind kind;
+        if (!strncmp(argv[i],"--",2) && md_source_parse(argv[i]+2,&kind) && kind!=SHROOT_SOURCE_REGISTRY) {
             if (options->kind != SHROOT_SOURCE_REGISTRY) return -EINVAL;
-            options->kind = !strcmp(argv[i], "--oci") ? SHROOT_SOURCE_OCI : SHROOT_SOURCE_ROOTFS;
+            options->kind = kind;
             continue;
         }
         int replace = !strcmp(argv[i], "--replace-resolver");

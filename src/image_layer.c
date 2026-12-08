@@ -111,8 +111,42 @@ static int unique_path(struct md_inode_store *s, const char *path) {
     sqlite3_finalize(seen);
     return r;
 }
+/* PRoot-Distro v5 wraps one guest in NAME/rootfs. Only tar member names
+ * and hardlink references use that namespace; symlink contents are guest data. */
+struct proot_tree { char root[NAME_MAX+sizeof("//rootfs")]; size_t length; int saw_root, saw_child; };
+static char *proot_relative(const struct proot_tree *tree,char *path) {
+    if (strncmp(tree->root,path,tree->length)) return NULL;
+    char *p=path+tree->length;
+    return !*p || *p=='/' ? p : NULL;
+}
+static int proot_member(struct proot_tree *tree,struct archive_entry *entry,char *path,char **guest) {
+    *guest=NULL;
+    int dir=archive_entry_filetype(entry)==S_IFDIR && !archive_entry_hardlink(entry) && !archive_entry_size(entry);
+    if (!strcmp(path,"/")) return dir ? 0 : -EINVAL;
+    size_t n=1+strcspn(path+1,"/");
+    if (!tree->length) {
+        memcpy(tree->root,path,n);
+        memcpy(tree->root+n,"/rootfs",sizeof("/rootfs"));
+        tree->length=n+sizeof("/rootfs")-1;
+    }
+    if (tree->length!=n+sizeof("/rootfs")-1 || memcmp(tree->root,path,n)) return -EINVAL;
+    if (!path[n]) return dir ? 0 : -EINVAL;
+    if (!strcmp(path+n,"/manifest.json"))
+        return archive_entry_filetype(entry)==S_IFREG && !archive_entry_hardlink(entry)
+            && (uint64_t)archive_entry_size(entry)<=8*1024*1024 ? 0 : -EINVAL;
+    char *p=proot_relative(tree,path);
+    if (!p) return -EINVAL;
+    if (!*p) {
+        if (!dir) return -EINVAL;
+        tree->saw_root=1;
+        /* The archive root directory supplies the guest root's permissions. */
+        path[1]=0;
+        *guest=path;
+    } else { tree->saw_child=1; *guest=p; }
+    return 0;
+}
 static int entry_file(struct md_inode_store *s, struct archive *ar, struct archive_entry *entry,
-        char *path, uint64_t *bytes, int source, uint64_t index, int backup) {
+        char *path, uint64_t *bytes, int source, uint64_t index, int backup,const struct proot_tree *tree) {
     mode_t kind = archive_entry_filetype(entry);
     const char *link = archive_entry_hardlink(entry);
     const void *capability = NULL; size_t capability_size = 0;
@@ -161,11 +195,16 @@ static int entry_file(struct md_inode_store *s, struct archive *ar, struct archi
     if (link) {
         char target[PATH_MAX];
         r = path_name(link, target);
+        char *guest_target=target;
+        if (!r && tree) {
+            guest_target=proot_relative(tree,target);
+            if (!guest_target || !*guest_target) r=-EINVAL;
+        }
         sqlite3_stmt *q = NULL;
         if (!r) r = mdi_prepare(s, "INSERT INTO temp.layer_links(parent,name,target,capability) VALUES(?1,?2,?3,?4)", &q);
         if (!r) r = mdi_bind_id(q, 1, loc.parent.id);
         if (!r) r = mdi_bind_name(q, 2, loc.name);
-        if (!r) r = mdi_sql_error(sqlite3_bind_text(q, 3, target, -1, SQLITE_TRANSIENT));
+        if (!r) r = mdi_sql_error(sqlite3_bind_text(q, 3, guest_target, -1, SQLITE_TRANSIENT));
         if (!r && capability) r = mdi_sql_error(sqlite3_bind_blob(q,4,capability,capability_size,SQLITE_TRANSIENT));
         if (!r) r = mdi_sql_error(mdi_step(s, q));
         sqlite3_finalize(q); return r;
@@ -337,7 +376,9 @@ static int metadata(struct md_inode_store *s, int preserve) {
     }
     sqlite3_finalize(q); return r;
 }
-static int read_tree(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t *entries, int overlay, int backup, int objects) {
+enum tree_layout { TREE_LAYER, TREE_ROOTFS, TREE_BACKUP, TREE_PROOT_DISTRO };
+static int read_tree(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t *entries, enum tree_layout layout, int objects) {
+    int overlay=layout==TREE_LAYER, backup=layout==TREE_BACKUP;
     int r = mdi_begin(s, 1);
     if (r) return r;
     int source = 0;
@@ -361,6 +402,7 @@ static int read_tree(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t
         r = md_image_tar_open(ar, fd, !overlay && !backup, &xz);
         struct archive_entry *entry;
         uint64_t index = 0;
+        struct proot_tree tree={0};
         while (!r) {
             int rc = archive_read_next_header(ar, &entry);
             if (rc == ARCHIVE_EOF) break;
@@ -372,14 +414,23 @@ static int read_tree(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t
             r = path_name(name_in, path);
             if (!r && !pass) r = unique_path(s, path);
             if (r) break;
-            const char *name = strrchr(path, '/') + 1;
+            char *guest=path;
+            if (layout==TREE_PROOT_DISTRO) {
+                r=proot_member(&tree,entry,path,&guest);
+                if (r || !guest) continue;
+            }
+            const char *name = strrchr(guest, '/') + 1;
             int marker = overlay && !strncmp(name, ".wh.", 4);
             if (marker && (archive_entry_filetype(entry) != S_IFREG || archive_entry_size(entry) != 0
                     || archive_entry_hardlink(entry))) { r = -EINVAL; break; }
-            if (!pass && marker) { int removed = whiteout(s, path); if (removed < 0) r = removed; }
-            if (pass && !marker) r = entry_file(s, ar, entry, path, bytes, source, index, backup);
+            if (!pass && marker) { int removed = whiteout(s, guest); if (removed < 0) r = removed; }
+            if (pass && !marker) r = entry_file(s, ar, entry, guest, bytes, source, index, backup,
+                layout==TREE_PROOT_DISTRO ? &tree : NULL);
             if (r) fprintf(stderr,"Guest image: entry %s: %s\n",path,strerror(-r));
         }
+        if (!r && layout==TREE_PROOT_DISTRO && (!tree.saw_root || !tree.saw_child)) r=-EINVAL;
+        if (r==-EINVAL && layout==TREE_PROOT_DISTRO)
+            fprintf(stderr,"Guest image: expected one PRoot-Distro backup with NAME/rootfs/\n");
         int close_result = md_image_tar_close(ar, xz, !r && !pass);
         if (!r) r = close_result;
     }
@@ -391,16 +442,19 @@ static int read_tree(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t
     return mdi_commit(s, r);
 }
 int md_image_layer(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t *entries) {
-    return read_tree(s, fd, bytes, entries, 1, 0, -1);
+    return read_tree(s, fd, bytes, entries, TREE_LAYER, -1);
 }
 int md_image_layer_shared(struct md_inode_store *s, int fd, int objects, uint64_t *bytes, uint64_t *entries) {
-    return read_tree(s, fd, bytes, entries, 1, 0, objects);
+    return read_tree(s, fd, bytes, entries, TREE_LAYER, objects);
 }
 int md_image_rootfs(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t *entries) {
-    return read_tree(s, fd, bytes, entries, 0, 0, -1);
+    return read_tree(s, fd, bytes, entries, TREE_ROOTFS, -1);
+}
+int md_image_proot_distro(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t *entries) {
+    return read_tree(s, fd, bytes, entries, TREE_PROOT_DISTRO, -1);
 }
 int md_image_backup_tree(struct md_inode_store *s, int fd, uint64_t *bytes, uint64_t *entries) {
-    return read_tree(s, fd, bytes, entries, 0, 1, -1);
+    return read_tree(s, fd, bytes, entries, TREE_BACKUP, -1);
 }
 int md_image_layers_finish(struct md_inode_store *s, int preserve) {
     int r = mdi_begin(s, 1);
