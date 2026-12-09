@@ -44,6 +44,7 @@ jobs:
           cmake -S examples/client -B build/consumer -G Ninja \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/shroot client" -DCMAKE_C_COMPILER=${{ matrix.compiler }}
           cmake --build build/consumer --parallel 4
+          readelf -d build/consumer/shroot-inspect | grep -F 'Shared library: [libshroot.so.1]'
 
   linux-runtime:
     runs-on: ubuntu-24.04-arm
@@ -200,7 +201,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cat VERSION)
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $GITHUB_REF_NAME == "v$version" ]]
+          [[ $GITHUB_REF_NAME == "v$version" ]]
           git merge-base --is-ancestor HEAD origin/main
           assets=()
           for target in android linux termux; do

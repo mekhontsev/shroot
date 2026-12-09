@@ -38,6 +38,11 @@ structures and SQLite schema are not public ABI. Android shared libraries use
 an unversioned `.so` filename for APK packaging; ordinary Linux uses a versioned
 SONAME. Static linking is also available to an application's JNI adapter.
 
+Shroot releases use `milestone.update`: `2.0` is a planned release and
+`2.1` a maintenance release for that milestone. The version requested by
+`find_package` is the client API version, not the Shroot release number.
+The Linux SONAME changes only when the client ABI breaks.
+
 ```cmake
 find_package(Shroot 1 CONFIG REQUIRED)
 target_link_libraries(my_application PRIVATE Shroot::shroot)
