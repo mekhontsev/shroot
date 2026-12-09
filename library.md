@@ -6,11 +6,21 @@ same implementation. Names are local to that library, not global distributions.
 
 `shroot os-info /path/to/store` reads distribution presentation without
 starting a guest. It returns JSON with `prettyName`, `versionId` and a
-hex-encoded PNG (empty fields mean unavailable). The guest's
-`/etc/os-release` takes precedence over `/usr/lib/os-release`. A named
-logo is resolved in system icon directories, not on the host or the network.
+logo name (empty fields mean unavailable). The guest's
+`/etc/os-release` takes precedence over `/usr/lib/os-release`.
 These values are display hints, not a store identity or a software version
 constraint.
+
+`shroot files STORE read|list BYTE_LIMIT PATH... [--next PATH...]` reads
+regular files or lists directories **without starting the guest**. Paths are
+absolute in the guest filesystem; symlinks resolve there too. Each group
+returns its first accessible candidate that fits the byte limit. One output
+line per group contains the zero-based candidate index, a colon, and hex data;
+directory data consists of NUL-terminated names. An empty match is `INDEX:`;
+a miss is `-`. Limits: 128 KiB per group, 64 groups and 4 MiB of raw results.
+`shroot application-roots STORE` prints the guest XDG data roots used by
+`applications`, in precedence order, one hex-encoded path per line. Clients
+decide how to interpret file contents and select presentation assets.
 
 Without options, the standalone CLI uses the absolute `$XDG_DATA_HOME/shroot`,
 or `$HOME/.local/share/shroot` when XDG data home is unset, empty or relative.

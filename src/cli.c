@@ -116,7 +116,7 @@ static int submit(shroot_context *context, int argc, char **argv, shroot_job **o
     struct { const char *name; int (*function)(shroot_store *, const struct shroot_io *, shroot_job **); } unary[] = {
         {"inspect", shroot_inspect}, {"prepare", shroot_prepare}, {"maintain", shroot_maintain},
         {"remove", shroot_remove}, {"sources", shroot_sources}, {"relative-sources", shroot_relative_sources},
-        {"launches", shroot_launches}, {"applications", shroot_applications}, {"os-info", shroot_os_info}
+        {"launches", shroot_launches}, {"applications", shroot_applications}, {"application-roots", shroot_application_roots}, {"os-info", shroot_os_info}
     };
     r = -EINVAL;
     if (argc == 2) for (size_t i = 0; i < sizeof(unary)/sizeof(*unary); ++i)
@@ -124,7 +124,19 @@ static int submit(shroot_context *context, int argc, char **argv, shroot_job **o
     if (argc == 3 && !strcmp(name, "create")) r = shroot_clone(store, argv[2], NULL, out);
     else if (argc == 3 && !strcmp(name, "backup")) r = shroot_backup(store, argv[2], NULL, out);
     else if (argc == 3 && !strcmp(name, "stop")) r = shroot_stop(store, argv[2], NULL, out);
-    else if (argc == 3 && !strcmp(name, "icon")) r = shroot_icon(store, argv[2], NULL, out);
+    else if (argc >= 5 && !strcmp(name, "files")) {
+        char *end; unsigned long limit=strtoul(argv[3],&end,10);
+        struct shroot_file_group groups[64]; size_t count=0;
+        for (int start=4,i=start;i<=argc;++i) {
+            if (i<argc && strcmp(argv[i],"--next")) continue;
+            if (count==64 || i==start) { count=0; break; }
+            groups[count++]=(struct shroot_file_group){(const char *const *)(argv+start),(size_t)(i-start)};
+            start=i+1;
+        }
+        if (count && *argv[3] && !*end && limit<=131072 && (!strcmp(argv[2],"read") || !strcmp(argv[2],"list")))
+            r=shroot_query_files(store,!strcmp(argv[2],"read") ? SHROOT_READ_FILES : SHROOT_LIST_DIRECTORIES,
+                (unsigned)limit,groups,count,NULL,out);
+    }
     else if (argc == 4 && !strcmp(name, "export-tree")) r = shroot_export_tree(store, argv[2], argv[3], NULL, out);
     else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--replace"))) && !strcmp(name, "resolver"))
         r = shroot_resolver(store, argv[2], argc == 4, NULL, out);
@@ -176,7 +188,8 @@ static void usage(void) {
         "  inspect STORE | os-info STORE | prepare STORE | maintain STORE | remove STORE\n"
         "  backup STORE NEW_ARCHIVE | sources STORE | launches STORE | stop STORE ID\n"
         "  resolver STORE CONTENTS [--replace] | relative-sources STORE\n"
-        "  applications STORE | icon STORE NAME | export-tree STORE GUEST_PATH HOST_DEST\n"
+        "  applications STORE | application-roots STORE | export-tree STORE GUEST_PATH HOST_DEST\n"
+        "  files STORE read|list BYTE_LIMIT PATH... [--next PATH...]\n"
         "  relocate-library OLD_DIR NEW_DIR | recover-staging DIR\n"
         "  remove-layer LAYER (verify no persistent dependents first)\n"
         "  --version | --probe | format | import-version | rootfs-formats\n"

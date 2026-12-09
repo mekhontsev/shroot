@@ -2,6 +2,7 @@
 #include "attachment_option.h"
 #include "install_source.h"
 #include <errno.h>
+#include <stdio.h>
 
 static int command(shroot_context *context, const char *name, const char *first,
         const char *second, const struct shroot_io *io, shroot_job **out) {
@@ -28,6 +29,7 @@ STORE_OPERATION(shroot_sources, "sources")
 STORE_OPERATION(shroot_relative_sources, "relative-sources")
 STORE_OPERATION(shroot_launches, "launches")
 STORE_OPERATION(shroot_applications, "applications")
+STORE_OPERATION(shroot_application_roots, "application-roots")
 STORE_OPERATION(shroot_os_info, "os-info")
 #undef STORE_OPERATION
 #define STORE_ARGUMENT(name, operation) \
@@ -38,8 +40,29 @@ STORE_OPERATION(shroot_os_info, "os-info")
 STORE_ARGUMENT(shroot_clone, "create")
 STORE_ARGUMENT(shroot_backup, "backup")
 STORE_ARGUMENT(shroot_stop, "stop")
-STORE_ARGUMENT(shroot_icon, "icon")
 #undef STORE_ARGUMENT
+int shroot_query_files(shroot_store *store,enum shroot_file_query op,unsigned limit,
+        const struct shroot_file_group *groups,size_t count,const struct shroot_io *io,shroot_job **out) {
+    if (!store || !groups || !count || count>64 || !limit || limit>131072 || (unsigned)op>SHROOT_LIST_DIRECTORIES) {
+        if (out) *out=NULL;
+        return -EINVAL;
+    }
+    struct shroot_arguments args={0};
+    char bound[16]; snprintf(bound,sizeof(bound),"%u",limit);
+    shroot_argument(&args,"files"); shroot_argument(&args,store->path);
+    shroot_argument(&args,op==SHROOT_READ_FILES ? "read" : "list"); shroot_argument(&args,bound);
+    for (size_t i=0;i<count && !args.error;++i) {
+        if (!groups[i].paths || !groups[i].count) { args.error=-EINVAL; break; }
+        if (i) shroot_argument(&args,"--next");
+        for (size_t j=0;j<groups[i].count && !args.error;++j) {
+            const char *path=groups[i].paths[j];
+            if (!path || path[0]!='/') args.error=-EINVAL;
+            else if (args.count>=4100) args.error=-E2BIG;
+            else shroot_argument(&args,path);
+        }
+    }
+    return shroot_client_start(store->context,&args,io,out);
+}
 int shroot_import_oci(shroot_context *context, const struct shroot_oci_import *options,
         const struct shroot_io *io, shroot_job **out) {
     struct shroot_arguments args = {0};

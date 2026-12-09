@@ -1,6 +1,5 @@
 #define _GNU_SOURCE
 #include "image_launch.h"
-#include "image_presentation.h"
 #include "image_io.h"
 #include "image_json.h"
 #include "inode_internal.h"
@@ -64,7 +63,7 @@ static int scan(struct md_inode_store *s, const char *path, unsigned depth, unsi
     }
     close(fd); return r;
 }
-int md_image_applications(const char *store, const char *name) {
+int md_image_applications(const char *store, int roots_only) {
     struct md_inode_store *s = NULL;
     int r = md_inode_store_open_inspect(store, &s), guest = 0;
     struct md_filesystem fs = {.store=s};
@@ -90,12 +89,9 @@ int md_image_applications(const char *store, const char *name) {
         if (root_count == 33) r = -E2BIG;
         else roots[root_count++] = part;
     }
-    if (!r && name) {
-        if (*name!='/' && (strlen(name)>1024 || strchr(name,'/'))) r=-EINVAL;
-        else {
-            unsigned char data[16384];
-            int size=md_image_find_icon(s,roots,root_count,name,0,data,sizeof(data));
-            for (int i=0;i<size;++i) printf("%02x",data[i]);
+    if (!r && roots_only) {
+        for (unsigned i=0;i<root_count;++i) {
+            for (const unsigned char *p=(const unsigned char *)roots[i];*p;++p) printf("%02x",*p);
             putchar('\n');
         }
     } else if (!r) {

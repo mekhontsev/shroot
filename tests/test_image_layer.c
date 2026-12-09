@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "image_layer.h"
+#include "image_files.h"
 #include "image_maintenance.h"
 #include "image_publish.h"
 #include "image_backup.h"
@@ -64,6 +65,20 @@ static void proot_backup(const char *base) {
         assert(md_inode_stat(s,-1,"/demo",0,&ref)==-ENOENT);
         assert(md_inode_stat(s,-1,"/manifest.json",0,&ref)==-ENOENT);
         md_inode_store_close(s);
+        if (test==VALID) {
+            char *text=NULL; size_t size=0;
+            FILE *out=open_memstream(&text,&size); assert(out);
+            char *read[]={"/missing","/home","/sym","--next","/absent"};
+            assert(!md_image_files(out,image,"read","8",5,read));
+            char *list[]={"/ref","/home"};
+            assert(!md_image_files(out,image,"list","5",2,list));
+            assert(!md_image_files(out,image,"list","4",2,list));
+            char *invalid[]={"/ref","--next"};
+            assert(md_image_files(out,image,"read","1",2,invalid)==-EINVAL);
+            assert(md_image_files(out,image,"read","131073",2,list)==-EINVAL);
+            assert(!fclose(out));
+            assert(!strcmp(text,"2:\n-\n1:66696c6500\n-\n")); free(text);
+        }
     }
     puts("PASS PRoot-Distro: root projection, hardlinks, symlinks and atomic rejection of incorrect backups");
 }

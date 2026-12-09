@@ -12,7 +12,8 @@
 #include "image_export.h"
 #include "launch_registry.h"
 int md_image_launches(const char *store);
-int md_image_applications(const char *store, const char *icon);
+int md_image_applications(const char *store, int roots_only);
+#include "image_files.h"
 #include "image_presentation.h"
 #include "inode_internal.h"
 #include "launch_identity.h"
@@ -82,9 +83,10 @@ static int execute(int argc, char **argv) {
     else if (argc == 3 && !strcmp(argv[1], "recover-staging")) r = md_image_publish_recover(argv[2]);
     else if (argc == 3 && !strcmp(argv[1], "launches")) r = md_image_launches(argv[2]);
     else if (argc == 4 && !strcmp(argv[1], "stop")) r = md_launch_stop(argv[2], argv[3]);
-    else if (argc == 3 && !strcmp(argv[1], "applications")) r = md_image_applications(argv[2], NULL);
+    else if (argc == 3 && !strcmp(argv[1], "applications")) r = md_image_applications(argv[2], 0);
+    else if (argc == 3 && !strcmp(argv[1], "application-roots")) r = md_image_applications(argv[2], 1);
     else if (argc == 3 && !strcmp(argv[1], "os-info")) r = md_image_os_info(argv[2]);
-    else if (argc == 4 && !strcmp(argv[1], "icon")) r = md_image_applications(argv[2], argv[3]);
+    else if (argc >= 6 && !strcmp(argv[1], "files")) r = md_image_files(stdout,argv[2],argv[3],argv[4],argc-5,argv+5);
     else if (argc == 5 && !strcmp(argv[1], "export-tree")) r = md_image_export_tree(argv[2], argv[3], argv[4]);
     else if ((argc == 4 || (argc == 5 && !strcmp(argv[4], "--replace"))) && !strcmp(argv[1], "resolver"))
         r = md_image_resolver(argv[2], argv[3], argc == 5);

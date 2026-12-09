@@ -268,7 +268,7 @@ add_library(shroot-image-http STATIC ${src}/image_http.c)
 target_compile_options(shroot-image-http PRIVATE -std=c17 -O2 -Wall -Wextra -Werror)
 target_compile_definitions(shroot-image-http PRIVATE SHROOT_VERSION="${SHROOT_VERSION}")
 target_link_libraries(shroot-image-http PRIVATE CURL::libcurl_static)
-guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/process_owner.c ${src}/image_io.c ${src}/image_json.c ${src}/launch_registry.c ${src}/image_launches.c ${src}/image_applications.c
+guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/process_owner.c ${src}/image_io.c ${src}/image_json.c ${src}/launch_registry.c ${src}/image_launches.c ${src}/image_applications.c ${src}/image_files.c
     ${src}/image_presentation.c ${src}/image_tar_reader.c
     ${src}/image_import.c ${src}/image_library.c ${src}/image_library_gc.c ${src}/image_registry.c ${src}/image_oci.c ${src}/image_oci_archive.c ${src}/image_layer.c ${src}/image_pool.c ${src}/image_backup.c ${src}/image_maintenance.c ${src}/image_relocate.c
     ${src}/image_acl.c ${src}/image_publish.c ${src}/image_launch.c ${src}/image_prepare.c ${src}/image_export.c ${src}/guest_accounts.c ${src}/socket_routes.c ${inodes}
@@ -617,7 +617,7 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(test_launch_registry PRIVATE -iquote ${src} -UNDEBUG)
     get_target_property(image_test_sources image SOURCES)
     list(REMOVE_ITEM image_test_sources ${src}/image_main.c)
-    guest_executable(test_image_layer tests/test_image_layer.c ${image_test_sources})
+    guest_executable(test_image_layer tests/test_image_layer.c ${src}/image_files.c ${image_test_sources})
     target_compile_options(test_image_layer PRIVATE -iquote ${src} -UNDEBUG)
     target_compile_definitions(test_image_layer PRIVATE MD_INODE_TESTING MD_NO_START MD_USE_LIBC)
     target_include_directories(test_image_layer PRIVATE ${guest_archive_SOURCE_DIR}/libarchive)

@@ -74,9 +74,14 @@ int shroot_relative_sources(shroot_store *, const struct shroot_io *, shroot_job
 int shroot_launches(shroot_store *, const struct shroot_io *, shroot_job **);
 int shroot_stop(shroot_store *, const char *launch_id, const struct shroot_io *, shroot_job **);
 int shroot_applications(shroot_store *, const struct shroot_io *, shroot_job **);
-/* Offline distribution presentation: optional prettyName, versionId and hex PNG. */
+/* Offline os-release metadata: optional prettyName, versionId and logo name. */
 int shroot_os_info(shroot_store *, const struct shroot_io *, shroot_job **);
-int shroot_icon(shroot_store *, const char *name, const struct shroot_io *, shroot_job **);
+int shroot_application_roots(shroot_store *, const struct shroot_io *, shroot_job **);
+enum shroot_file_query { SHROOT_READ_FILES, SHROOT_LIST_DIRECTORIES };
+/* Ordered absolute paths in the guest; the first suitable candidate wins. */
+struct shroot_file_group { const char *const *paths; size_t count; };
+int shroot_query_files(shroot_store *, enum shroot_file_query, unsigned limit,
+        const struct shroot_file_group *groups, size_t count, const struct shroot_io *, shroot_job **);
 int shroot_export_tree(shroot_store *, const char *guest_path, const char *destination,
     const struct shroot_io *, shroot_job **);
 int shroot_resolver(shroot_store *, const char *servers, int replace, const struct shroot_io *, shroot_job **);
