@@ -201,7 +201,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cat VERSION)
-          [[ $GITHUB_REF_NAME == "v$version" ]]
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $GITHUB_REF_NAME == "v$version" ]]
           git merge-base --is-ancestor HEAD origin/main
           assets=()
           for target in android linux termux; do
