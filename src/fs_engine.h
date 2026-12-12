@@ -82,6 +82,8 @@ uint64_t md_fs_statfs_policy(unsigned policy);
 /* Compound operations reuse the already selected worker identity and mount view. */
 void md_fs_view_execute(struct md_filesystem *, const struct md_fs_request *,
         struct md_fs_result *, const struct md_fs_output *);
+void md_fs_xattr_path(struct md_filesystem *, const struct md_fs_request *,
+    struct md_fs_result *, const struct md_fs_output *);
 void md_fs_xattr(struct md_filesystem *, const struct md_fs_request *,
         struct md_fs_result *, const struct md_fs_output *);
 #endif

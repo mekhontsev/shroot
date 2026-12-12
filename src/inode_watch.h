@@ -12,6 +12,8 @@ int md_inode_watch_set_queue_limit(unsigned);
  * the retained kernel object, never a guest descriptor number. */
 int md_inode_watch_create(struct md_inode_store *, int flags);
 int md_inode_watch_add(struct md_inode_store *, int instance, int object, unsigned mask);
+int md_inode_watch_add_path(struct md_inode_store *,int instance,int directory,const char *path,unsigned mask);
+int md_inode_watch_add_native(struct md_inode_store *,int instance,int parent,const char *name,unsigned mask);
 int md_inode_watch_add_from(struct md_inode_store *owner, struct md_inode_store *source,
         int instance, int object, unsigned mask);
 int md_inode_watch_add_provider(struct md_inode_store *,int instance,struct md_watch_source *,

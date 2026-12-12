@@ -16,6 +16,7 @@
 #include "received_fds.h"
 #include "fd_return.h"
 #include "fd_channel.h"
+#include "test_fd_accounting.h"
 #include "control_epoll.h"
 #include "descriptor_inode.h"
 #include <assert.h>
@@ -898,20 +899,63 @@ static void transfer_burst(const char *path) {
     for (unsigned i=0;i<17;++i) {
         out[i].owner=pthread_self();
         int r=md_ipc_origins_receive(f.service[1],input,transfer_ready,&out[i],&out[i].request);
-        assert(i==16 ? r==-EBUSY && !out[i].request : !r);
+        assert(!r && out[i].request);
     }
     md_received_fds_release(input);
     for (unsigned i=1;i<16;i+=2) md_ipc_origins_cancel(&out[i].request);
     unblock(&f.owner[1],&barrier); mark(&f.owner[1]);
-    for (unsigned i=0;i<16;++i) {
+    for (unsigned i=0;i<17;++i) {
         if (i%2) assert(!out[i].calls && !out[i].request);
         else {
+            if (i==16) transfer_wait(&f.owner[1],&out[i]);
             assert(out[i].calls==1 && !out[i].error && !md_ipc_origins_take(&out[i].request,&out[i].received,NULL));
             assert(out[i].received->count==253); md_received_fds_release(out[i].received);
         }
     }
     transfer_close(&f); assert(descriptors()==before);
     puts("PASS capsule burst: bounded admission, mixed cancellation, independent results and exact cleanup");
+}
+static void admission_send(struct md_ipc_origins *service,struct md_received_fds *input,struct transfer_result *out) {
+    struct md_fs_context task={.peer=getpid(),.task={.identity=md_identity_new(0,0)}};
+    struct md_ipc_send_options options={0};
+    out->owner=pthread_self();
+    assert(!md_ipc_origins_send(service,NULL,input,&task,&options,transfer_ready,out,&out->request));
+}
+void md_test_ipc_origin_admission(const char *path) {
+    struct md_inode_store *store=NULL; assert(!md_inode_store_open(path,1,&store)); md_inode_store_close(store);
+    md_test_prepare_fd_transfer();
+    unsigned before=descriptors(); struct owner o=owner_new(path);
+    struct md_ipc_origins *service=NULL; assert(!md_ipc_origins_new(o.worker,launch_id,&service));
+    struct transfer_result out[21]={0};
+    int pair[2]; control(pair);
+    struct md_received_fds *input=captured(pair,1);
+    close(pair[0]); close(pair[1]);
+    for (unsigned i=0;i<21;++i) {
+        if (i==20) { /* Remove a middle and the tail waiter, then append. */
+            md_ipc_origins_cancel(&out[17].request); md_ipc_origins_cancel(&out[19].request);
+        }
+        admission_send(service,input,&out[i]);
+    }
+    md_received_fds_release(input);
+    mark(&o);
+    for (unsigned i=0;i<21;++i) assert(out[i].calls==(i<16));
+    assert(md_ipc_origins_take(&out[16].request,&out[16].received,NULL)==-EAGAIN);
+    unsigned waiting[]={16,18,20};
+    for (unsigned i=0;i<3;++i) {
+        if (i==1) md_ipc_origins_cancel(&out[i].request);
+        else assert(!md_ipc_origins_take(&out[i].request,&out[i].received,NULL) && out[i].received==input);
+        transfer_wait(&o,&out[waiting[i]]);
+        assert(!out[waiting[i]].error);
+        if (i<2) assert(!out[waiting[i+1]].calls);
+    }
+    struct transfer_result unclaimed={0};
+    admission_send(service,out[0].received,&unclaimed);
+    assert(md_ipc_origins_take(&unclaimed.request,&unclaimed.received,NULL)==-EAGAIN);
+    owner_close(&o); md_ipc_origins_destroy(service);
+    assert(!unclaimed.calls && !unclaimed.received);
+    for (unsigned i=0;i<21;++i) md_received_fds_release(out[i].received);
+    descriptor_balance(before,"origin admission",0,0);
+    puts("PASS capsule admission: bounded materialization, FIFO promotion, waiting cancellation and caller custody");
 }
 struct vector_receiver {
     struct md_fd_receipt *receipt;

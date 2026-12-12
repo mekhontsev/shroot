@@ -13,6 +13,7 @@
 #include "proc_control.h"
 #include "watch_calls.h"
 #include "fd_filter.h"
+#include "fd_range.h"
 #include "descriptor_calls.h"
 #include "adapter_buffer.h"
 #include "filesystem_ioctl.h"
@@ -23,6 +24,7 @@
 #include "signal_calls.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/close_range.h>
 #include <sys/prctl.h>
 #include <sys/utsname.h>
 
@@ -36,6 +38,15 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
         return md_process_query(nr,args);
     if (nr==SYS_wait4 || nr==SYS_waitid) return md_process_wait_result(nr,args);
     if (nr==SYS_clone3) return md_clone3_prepare(a0,a1);
+    if (nr==SYS_fcntl && (unsigned)a1==F_GETFD && call->prepared)
+        return md_guest_marked_flags((int)a0,(unsigned)call->prepared);
+    if (nr==SYS_close_range) {
+        /* Preserve a native denial. Only an unsupported flag reaches the
+         * admitted file-table implementation. */
+        long result=RAW3(close_range,a0,a1,args[2]);
+        if (result!=-EINVAL || (unsigned)a0>(unsigned)a1 || !md_range_mark_flags((unsigned)args[2])) return result;
+        return md_guest_range_mark((unsigned)a0,(unsigned)a1,(unsigned)args[2]&CLOSE_RANGE_UNSHARE);
+    }
     if (nr==SYS_epoll_ctl || nr==SYS_epoll_pwait || nr==SYS_epoll_pwait2) return md_epoll_call(nr,args);
     if (nr==SYS_ppoll || nr==SYS_pselect6 || nr==SYS_rt_sigsuspend) return md_poll_call(nr,args,call->prepared);
     if (nr==SYS_seccomp || nr==SYS_prctl) {
@@ -49,14 +60,14 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
     if (nr==SYS_kill && (int)a0<=0) return md_pid_signal_group((int)a0,(int)a1);
     if (nr==SYS_rt_sigqueueinfo || nr==SYS_rt_tgsigqueueinfo) return md_signal_queue_call(nr,args);
     if (nr==SYS_pidfd_send_signal) return md_pidfd_signal(args);
-    if (nr==SYS_ioctl && md_pidfd_namespace_command((unsigned)a1)) return md_pidfd_namespace(args);
-    if (nr==SYS_ioctl && md_terminal_identity_command((unsigned)a1))
-        return md_pid_terminal(args);
     if (call->control>=0 && (nr==SYS_read || nr==SYS_write || nr==SYS_readv || nr==SYS_writev
             || nr==SYS_pread64 || nr==SYS_pwrite64 || nr==SYS_preadv || nr==SYS_pwritev
             || nr==SYS_preadv2 || nr==SYS_pwritev2 || nr==SYS_lseek || nr==SYS_ioctl || nr==SYS_splice
             || nr==SYS_ftruncate || nr==SYS_fsync || nr==SYS_fdatasync || nr==SYS_mmap || nr==SYS_getdents64))
         return md_proc_control_call(nr,args,call->control);
+    if (nr==SYS_ioctl && md_pidfd_namespace_command((unsigned)a1)) return md_pidfd_namespace(args);
+    if (nr==SYS_ioctl && md_terminal_identity_command((unsigned)a1))
+        return md_pid_terminal(args);
     if (nr==SYS_ioctl && md_terminal_attributes_command((unsigned)a1))
         return md_terminal_attributes(args);
     if (nr==SYS_ioctl && md_filesystem_ioctl_command((unsigned)a1))

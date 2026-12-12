@@ -160,7 +160,7 @@ def main():
         suite.command(prefix + ['--', '/bin/mkdir', target])
         # The exec wrapper remains outside the supervised guest tree. Compare
         # its native proc text without inventing a guest identity for it.
-        suite.command(['/system/bin/sh', '-c', 'exec "$@" --guest "$$" "$(cat /proc/$$/cgroup)"',
+        suite.command([suite.executor.shell, '-c', 'exec "$@" --guest "$$" "$(cat /proc/$$/cgroup)"',
                        'proc-fixture', *prefix, '--bind-ro', suite.base, target, '--deadline-seconds', '60', '--',
                        '/usr/bin/unshare', '--mount', '/usr/bin/python3', target + '/test.py'],
                       timeout=80)

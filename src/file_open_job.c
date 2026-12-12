@@ -3,9 +3,8 @@
 #include "interruptible_call.h"
 #include "fs_wire.h"
 #include "raw.h"
-#include "directory_record.h"
+#include "fd_cleanup.h"
 #include <errno.h>
-#include <limits.h>
 #include <signal.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -16,52 +15,10 @@
 
 struct open_result { int error; struct md_open_observation observation; };
 
-static int isolate_proc(const unsigned *keep, unsigned count) {
-    long directory=RAW4(openat,AT_FDCWD,"/proc/self/fd",O_RDONLY|O_DIRECTORY|O_CLOEXEC,0);
-    if (directory<0) return (int)directory;
-    char bytes[4096];
-    int error=0;
-    for (;;) {
-        long size=RAW3(getdents64,directory,bytes,sizeof(bytes));
-        if (size<=0) { error=(int)size; break; }
-        for (long at=0;at<size;) {
-            struct md_directory_entry e;
-            if (!md_directory_record_read(bytes+at,(size_t)(size-at),&e)) { error=-EIO; break; }
-            const char *name=bytes+at+offsetof(struct md_directory_entry,name);
-            if (name[0]>='0' && name[0]<='9') {
-                unsigned number=0;
-                size_t n=0;
-                while (name[n]>='0' && name[n]<='9') {
-                    if (number>((unsigned)INT_MAX-9)/10) { error=-EIO; break; }
-                    number=number*10+(unsigned)(name[n++]-'0');
-                }
-                if (error || name[n]) { error=-EIO; break; }
-                int retained=number==(unsigned)directory;
-                for (unsigned i=0;i<count;++i) retained|=number==keep[i];
-                if (!retained) RAW1(close,number);
-            }
-            at+=e.size;
-        }
-        if (error) break;
-    }
-    RAW1(close,directory); return error;
-}
 static int isolate(int pin, int control, int channel) {
-    unsigned keep[3]={(unsigned)pin,(unsigned)channel,(unsigned)control};
+    int keep[]={pin,channel,control};
     unsigned count=control>=0 ? 3 : 2;
-    for (unsigned i=0;i<count;++i) for (unsigned j=i+1;j<count;++j)
-        if (keep[j]<keep[i]) { unsigned n=keep[i]; keep[i]=keep[j]; keep[j]=n; }
-    unsigned from=0;
-    for (unsigned i=0;i<=count;++i) {
-        unsigned to=i<count ? keep[i] : UINT_MAX;
-        if (from<to || i==count) {
-            long r=RAW3(close_range,from,i<count ? to-1 : to,0);
-            if (r==-ENOSYS) return isolate_proc(keep,count);
-            if (r<0) return (int)r;
-        }
-        from=to+1;
-    }
-    return 0;
+    return (int)md_close_fds_except(0,keep,count,MD_FD_CLEANUP_RANGES);
 }
 int md_open_job_start(struct md_open_job *job, int pin, int flags, struct md_open_completion completion) {
     if (!job || job->pid || pin<0 || (completion.kind!=MD_OPEN_PIPE && completion.kind!=MD_OPEN_FIFO)

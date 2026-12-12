@@ -168,6 +168,43 @@ static _Noreturn void notification_conflict(struct thread *t,const char *reason,
     errno=error; fail(reason,__FILE__,line);
 }
 
+static int channel_gate(struct thread *t,unsigned purpose,const struct md_fd_channel_gate *gate) {
+    struct md_fd_capture *capture=NULL;
+    struct md_fd_order *order=NULL;
+    switch (purpose) {
+    case MD_FS_BUFFER_IMPORT: return md_fd_return_install(&t->fs.returned,gate);
+    case MD_FS_BUFFER_EXPORT: return md_fs_buffer_export_install(t->fs.call,gate);
+    case MD_FS_BUFFER_IPC_ADMIT:
+        if (t->io.outgoing && t->io.outgoing->brokered && t->io.outgoing->stage==OUTGOING_CAPTURE) {
+            capture=&t->io.outgoing->capture; order=&t->io.outgoing->files;
+        } else if (t->io.receive && t->io.receive->brokered && !t->io.receive->ready) {
+            capture=&t->io.receive->capture; order=&t->io.receive->files;
+        }
+        break;
+    case MD_BUFFER_PIDFD_ADMIT:
+        if (t->descriptors.pidfd_capture.count && t->descriptors.job==MD_FD_USE) {
+            capture=&t->descriptors.pidfd_capture; order=&t->descriptors.order;
+        }
+        break;
+    case MD_BUFFER_CONTROL_CAPTURE_ADMIT:
+        if (t->control.capture.count && t->fs.descriptor_operation==MD_BUFFER_CONTROL_CAPTURE) {
+            capture=&t->control.capture; order=&t->fs.descriptor_order;
+        }
+        break;
+    case MD_FS_BUFFER_EPOLL_ADMIT:
+        if (t->readiness) { capture=&t->readiness->capture; order=&t->readiness->files; }
+        break;
+    }
+    return order && md_fd_order_state(order)==MD_RESOURCE_ORDER_RUNNING
+        ? md_fd_capture_admit(capture,order->table,gate) : -EPERM;
+}
+
+long channel_gate_interrupted(struct thread *t,unsigned long purpose,long error) {
+    if (error>=0 || error < -4095 || purpose>UINT_MAX) return -EINVAL;
+    int number=channel_gate(t,(unsigned)purpose,NULL);
+    return number>=0 ? number : error;
+}
+
 void handle_notification(const struct seccomp_notif *request) {
     signal_entries_progress();
     if (ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&request->id)) {
@@ -286,7 +323,7 @@ void handle_notification(const struct seccomp_notif *request) {
         }
         return;
     }
-    if (t->proc.delivery.files.table && t->proc.delivery.notification!=q.id) proc_deliver(t);
+    if (t->proc.delivery.install.files.table && t->proc.delivery.notification!=q.id) proc_deliver(t);
     if (q.data.nr==SYS_gettid || replay) {
         int value=-EPERM;
         if (buffer_admission) {
@@ -298,43 +335,9 @@ void handle_notification(const struct seccomp_notif *request) {
                     .val=address<0 ? 0 : address,.error=address<0 ? (int)address : 0};
                 CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
                 return;
-            } else if (purpose==MD_FS_BUFFER_IMPORT)
-                value=md_fd_return_install(&t->fs.returned,listener,q.id);
-            else if (purpose==MD_FS_BUFFER_EXPORT)
-                value=md_fs_buffer_export_install(t->fs.call,listener,q.id);
-            else if (purpose==MD_FS_BUFFER_IPC_ADMIT) {
-                struct md_fd_capture *capture=NULL;
-                struct md_fd_order *order=NULL;
-                if (t->io.outgoing && t->io.outgoing->brokered && t->io.outgoing->stage==OUTGOING_CAPTURE) {
-                    capture=&t->io.outgoing->capture; order=&t->io.outgoing->files;
-                } else if (t->io.receive && t->io.receive->brokered && !t->io.receive->ready) {
-                    capture=&t->io.receive->capture; order=&t->io.receive->files;
-                }
-                if (order && md_fd_order_state(order)==MD_RESOURCE_ORDER_RUNNING)
-                    value=md_fd_capture_admit(capture,order->table,listener,q.id);
-            } else if (purpose==MD_BUFFER_PIDFD_ADMIT && t->descriptors.pidfd_capture.count
-                    && t->descriptors.job==MD_FD_USE && md_fd_order_state(&t->descriptors.order)==MD_RESOURCE_ORDER_RUNNING)
-                value=md_fd_capture_admit(&t->descriptors.pidfd_capture,t->resources.files,listener,q.id);
-            else if (purpose==MD_BUFFER_CONTROL_CAPTURE_ADMIT && t->control.capture.count
-                    && t->fs.descriptor_operation==MD_BUFFER_CONTROL_CAPTURE
-                    && md_fd_order_state(&t->fs.descriptor_order)==MD_RESOURCE_ORDER_RUNNING)
-                value=md_fd_capture_admit(&t->control.capture,t->resources.files,listener,q.id);
-            else if (purpose==MD_FS_BUFFER_EPOLL_ADMIT && t->readiness
-                    && md_fd_order_state(&t->readiness->files)==MD_RESOURCE_ORDER_RUNNING) {
-                value=md_fd_capture_admit(&t->readiness->capture,t->readiness->files.table,listener,q.id);
-            } else if (purpose==MD_FS_BUFFER_EPOLL_LOAN && t->readiness
-                    && t->readiness->loans[t->readiness->lending].retirement
-                    && t->readiness->loans[t->readiness->lending].number<0) {
-                struct readiness_owner *o=t->readiness;
-                struct readiness_loan *loan=&o->loans[o->lending];
-                int source=o->lending==READINESS_NATIVE_QUEUE ? o->received->fds[0]
-                    : md_control_epoll_task_descriptor(md_control_epoll_from_object(o->queue));
-                struct md_fd_object *object=o->lending==READINESS_NATIVE_QUEUE ? o->queue : NULL;
-                value=o->files.table ? md_fd_install_borrow(&loan->delivery,&o->files,listener,q.id,source,object,O_CLOEXEC)
-                    : md_fd_install_begin(&loan->delivery,t->resources.files,listener,q.id,source,object,O_CLOEXEC,fd_wakeup);
-                if (!value) value=md_fd_install_loan(&loan->delivery,loan->retirement->loan);
-                if (!value) { readiness_deliver(t); return; }
-            }
+            } else if (purpose==MD_FS_BUFFER_EPOLL_LOAN) value=readiness_loan_admit(t,q.id);
+            else value=channel_gate(t,purpose,&(struct md_fd_channel_gate){
+                .notification=q.id,.listener=listener,.checked=split_fd_delivery});
         }
         if (value<0) {
             struct seccomp_notif_resp reply={.id=q.id,.error=value};
@@ -350,12 +353,13 @@ void handle_notification(const struct seccomp_notif *request) {
             int value=-EPERM;
             if (q.data.instruction_pointer==RAW_GATE
                     && (t->phase==EXPORTING || t->phase==PROC_OPENING)
-                    && op->transport && op->capture.channel && op->channel<0 && !op->checking
+                    && op->transport && op->capture.channel && !op->checking
                     && md_fd_order_state(&op->files)==MD_RESOURCE_ORDER_RUNNING
                     && !q.data.args[1] && !q.data.args[2] && !q.data.args[3]
                     && !q.data.args[4] && !q.data.args[5]) {
-                value=md_fd_channel_admit(op->transport,op->files.table,listener,q.id);
-                if (value>=0) { op->channel=value; return; }
+                value=md_fd_channel_admit(op->transport,op->files.table,&op->channel,&op->channel_confirmed,
+                    &(struct md_fd_channel_gate){.notification=q.id,.listener=listener,.checked=split_fd_delivery});
+                if (value>=0) return;
             }
             struct seccomp_notif_resp reply={.id=q.id,.error=value};
             CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);

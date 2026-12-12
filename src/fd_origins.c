@@ -1,4 +1,5 @@
 #include "fd_origins.h"
+#include "fd_range.h"
 #include "fd_channel.h"
 #include "fd_selector.h"
 #include "fd_view.h"
@@ -40,6 +41,17 @@ struct md_fd_origin_entry {
     /* IO-only observations carry no object or descriptor-flag authority. */
     int native_io;
 };
+struct md_fd_pending_mark {
+    struct md_fd_pending_mark *next;
+    union {
+        uint64_t epoch; /* Reservation: allocator admission boundary. */
+        uint64_t bits;  /* Installed: sparse word starting at fd. */
+    };
+    int fd;
+    enum { MARK_CERTAIN, MARK_AMBIGUOUS, MARK_RECHECKING, MARK_INSTALLED } state;
+    unsigned losses;
+    int may_have_closed;
+};
 struct md_fd_origins {
     atomic_uint refs;
     unsigned owners;
@@ -53,6 +65,10 @@ struct md_fd_origins {
     unsigned wide_counts[MD_FD_WIDE_GROUPS];
     atomic_uint loans;
     struct md_fd_loan_slot *loan_head;
+    struct md_fd_attempt *oldest,*newest;
+    struct md_fd_pending_mark *marks,*staged;
+    uint64_t mark_epoch;
+    unsigned batch_cancelled;
 };
 static void entry_link(struct md_fd_origins *t,struct md_fd_origin_entry *e) {
     unsigned group=md_fd_group((unsigned)e->fd);
@@ -144,11 +160,257 @@ struct md_fd_origins *md_fd_origins_pin(struct md_fd_origins *t) {
 }
 void md_fd_origins_unpin(struct md_fd_origins *t) {
     if (!t || atomic_fetch_sub_explicit(&t->refs,1,memory_order_acq_rel)!=1) return;
+    while (t->marks) {
+        struct md_fd_pending_mark *m=t->marks;
+        t->marks=m->next;
+        free(m);
+    }
     if (t->buckets) for (unsigned i=0;i<BUCKETS;++i) dispose(t->buckets[i]);
     free(t->buckets); md_resource_queue_destroy(&t->order); pthread_mutex_destroy(&t->lock); free(t);
 }
 void md_fd_origins_release(struct md_fd_origins *t) {
     if (t) { --t->owners; md_fd_origins_unpin(t); }
+}
+
+/* Each committed mark separates native calls already admitted from future
+ * ones (including SA_RESTART). No attempt or reservation follows a private
+ * table copy. The ordered list bounds mark lifetime even if a waiter dies. */
+int md_fd_attempt_begin(const struct md_fd_order *turn,struct md_fd_attempt *a) {
+    if (md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING || a->table) return -EINVAL;
+    struct md_fd_origins *t=turn->table;
+    pthread_mutex_lock(&t->lock);
+    *a=(struct md_fd_attempt){.table=md_fd_origins_pin(t),.previous=t->newest,
+        .epoch=t->mark_epoch,.published=-1};
+    if (t->newest) t->newest->next=a;
+    else t->oldest=a;
+    t->newest=a;
+    pthread_mutex_unlock(&t->lock);
+    return 0;
+}
+static int live_result(const struct md_fd_attempt *a) {
+    int64_t result=atomic_load_explicit(&a->published,memory_order_relaxed);
+    /* One aligned result word, cleared before admission. Only a
+     * successful return writes a nonnegative value before retirement. */
+    if (result<0 && a->journal) result=__atomic_load_n(a->journal,__ATOMIC_RELAXED);
+    return result>=0 && result<INT_MAX ? (int)result : -1;
+}
+/* One cancelled attempt can release at most one reservation. Marks from the
+ * same commit have the same possible cancellations. A proven vacancy spends
+ * one of those losses, unless a range close could have freed the slot. */
+static void account_vacancy(struct md_fd_origins *t,const struct md_fd_pending_mark *vacant) {
+    if (!vacant->losses || vacant->may_have_closed) return;
+    /* Reuse after publication is not evidence that cancellation freed
+     * this number, even if the accepting task still owes its receipt. */
+    for (const struct md_fd_attempt *a=t->oldest;a && a->epoch<vacant->epoch;a=a->next)
+        if (live_result(a)==vacant->fd) return;
+    for (struct md_fd_pending_mark *m=t->marks;m;m=m->next)
+        if (m->state!=MARK_INSTALLED && m->epoch==vacant->epoch && m->losses && !--m->losses)
+            m->state=MARK_CERTAIN;
+}
+static int confirmed(const struct md_fd_pending_mark *m) {
+    return m->state==MARK_CERTAIN || m->state==MARK_INSTALLED;
+}
+static uint64_t mark_bit(const struct md_fd_pending_mark *m,int fd) {
+    if (m->state!=MARK_INSTALLED) return m->fd==fd;
+    unsigned offset=(unsigned)fd-(unsigned)m->fd;
+    return offset<64 ? m->bits&(UINT64_C(1)<<offset) : 0;
+}
+static void mark_installed(struct md_fd_pending_mark *m) {
+    m->state=MARK_INSTALLED;
+    m->bits=1;
+    m->losses=0;
+}
+static int update_marks(struct md_fd_origins *t,int fd,enum md_fd_destination destination,
+        const struct md_fd_attempt *receipt) {
+    struct md_fd_pending_mark **p=&t->marks;
+    int marked=0;
+    while (*p) {
+        struct md_fd_pending_mark *m=*p;
+        if (m->state==MARK_INSTALLED) {
+            uint64_t bit=mark_bit(m,fd);
+            if (bit && receipt) {
+                /* An already installed file can still owe its receipt. */
+                marked=1;
+            } else m->bits&=~bit;
+            if (m->bits) p=&m->next;
+            else { *p=m->next; free(m); }
+        } else if (m->fd==fd && receipt && receipt->epoch<m->epoch) {
+            /* The file is in the kernel table. Only its physical flag is
+             * outstanding. It no longer depends on any allocator's life. */
+            marked=1;
+            mark_installed(m);
+            p=&m->next;
+        } else if (m->fd==fd || !t->oldest || m->epoch<=t->oldest->epoch) {
+            *p=m->next;
+            if (m->fd==fd && destination==MD_FD_ALLOCATED) account_vacancy(t,m);
+            free(m);
+        } else {
+            /* A cancelled attempt cannot have released a reservation
+             * that already existed when that attempt was admitted. */
+            if (fd<0 && receipt && receipt->epoch<m->epoch) {
+                m->state=MARK_AMBIGUOUS;
+                ++m->losses;
+            }
+            p=&m->next;
+        }
+    }
+    return marked;
+}
+static int retire_attempt(struct md_fd_attempt *a,int fd) {
+    struct md_fd_origins *t=a->table;
+    pthread_mutex_lock(&t->lock);
+    if (a->previous) a->previous->next=a->next;
+    else t->oldest=a->next;
+    if (a->next) a->next->previous=a->previous;
+    else t->newest=a->previous;
+    /* A dying allocator cannot queue behind the range owner. Record its
+     * result in the private batch as well as in any earlier live mark. */
+    if (t->staged && a->epoch<t->mark_epoch) {
+        if (fd<0) ++t->batch_cancelled;
+        else for (struct md_fd_pending_mark *m=t->staged;m;m=m->next)
+            if (m->fd==fd) { mark_installed(m); break; }
+    }
+    int marked=update_marks(t,fd,MD_FD_ALLOCATED,a);
+    *a=(struct md_fd_attempt){0};
+    pthread_mutex_unlock(&t->lock);
+    md_fd_origins_unpin(t);
+    return marked;
+}
+int md_fd_attempt_finish(const struct md_fd_order *turn,struct md_fd_attempt *a,int fd) {
+    if (md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING || a->table!=turn->table) return -EINVAL;
+    return retire_attempt(a,fd);
+}
+void md_fd_attempt_terminal(struct md_fd_attempt *a,int fd) {
+    if (a->table) retire_attempt(a,fd);
+}
+static const struct md_fd_pending_mark *marked_slot(const struct md_fd_origins *t,int fd) {
+    for (struct md_fd_pending_mark *m=t->marks;m;m=m->next)
+        if (mark_bit(m,fd)) return m;
+    return NULL;
+}
+int md_fd_flags_direct(struct md_fd_origins *t,int fd) {
+    if (!md_fd_origins_sole_owner(t)) return 0;
+    if (!t->mark_epoch) return 1;
+    pthread_mutex_lock(&t->lock);
+    int direct=!marked_slot(t,fd);
+    pthread_mutex_unlock(&t->lock);
+    return direct;
+}
+/* A native producer may reuse a dead allocator's slot without a receipt.
+ * While the survivor is still returning, its result already identifies
+ * the installed file. Do not retire the attempt or wait for the caller:
+ * the final receipt still owns the physical F_SETFD. */
+static unsigned mark_plan(const struct md_fd_origins *t,const struct md_fd_pending_mark *m) {
+    if (confirmed(m)) return 1;
+    unsigned unknown=0,eligible=0;
+    for (const struct md_fd_attempt *a=t->oldest;a;a=a->next) {
+        int result=live_result(a);
+        if (result==m->fd) return a->epoch<m->epoch;
+        if (result<0) {
+            ++unknown;
+            if (a->epoch<m->epoch) eligible=1;
+        }
+    }
+    /* A younger attempt cannot own this mark but can occupy a reservation
+     * elsewhere. Include it when sizing the caller's reservation census. */
+    return eligible ? 1+unknown : 0;
+}
+unsigned md_fd_mark_read(const struct md_fd_order *turn,int fd) {
+    if (fd<0 || md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING) return 0;
+    struct md_fd_origins *t=turn->table;
+    /* Only the supervisor starts batches. A published bit can outlive
+     * the last active attempt; never inspect the list without its lock. */
+    if (!t->mark_epoch) return 0;
+    pthread_mutex_lock(&t->lock);
+    const struct md_fd_pending_mark *m=marked_slot(t,fd);
+    unsigned marked=m ? mark_plan(t,m) : 0;
+    pthread_mutex_unlock(&t->lock);
+    return marked;
+}
+static size_t copy_marks(const struct md_fd_order *turn,int *numbers,size_t capacity,int sizing) {
+    if (md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING) return 0;
+    struct md_fd_origins *t=turn->table;
+    if (!t->mark_epoch) return 0;
+    size_t count=0;
+    pthread_mutex_lock(&t->lock);
+    for (struct md_fd_pending_mark *m=t->marks;m;m=m->next) {
+        if (!sizing && mark_plan(t,m)!=1) continue;
+        uint64_t bits=m->state==MARK_INSTALLED ? m->bits : 1;
+        if (!numbers) { count+=__builtin_popcountll(bits); continue; }
+        for (;bits;bits&=bits-1) {
+            if (count<capacity) numbers[count]=m->fd+__builtin_ctzll(bits);
+            ++count;
+        }
+    }
+    pthread_mutex_unlock(&t->lock);
+    return count;
+}
+size_t md_fd_copy_capacity(const struct md_fd_order *turn) {
+    return copy_marks(turn,NULL,0,1);
+}
+size_t md_fd_copy_marks(const struct md_fd_order *turn,int *numbers,size_t capacity) {
+    return copy_marks(turn,numbers,capacity,0);
+}
+void md_fd_mark_replaced(const struct md_fd_order *turn,int fd) {
+    if (fd<0 || md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING) return;
+    struct md_fd_origins *t=turn->table;
+    pthread_mutex_lock(&t->lock);
+    update_marks(t,fd,MD_FD_ALLOCATED,NULL);
+    pthread_mutex_unlock(&t->lock);
+}
+int md_fd_mark_below(const struct md_fd_order *turn,int before,enum md_fd_mark_evidence evidence) {
+    if (before<0 || md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING) return -1;
+    struct md_fd_origins *t=turn->table;
+    pthread_mutex_lock(&t->lock);
+    if (evidence==MD_FD_MARK_FREE) update_marks(t,before,MD_FD_ALLOCATED,NULL);
+    struct md_fd_pending_mark *next=NULL;
+    for (struct md_fd_pending_mark *m=t->marks;m;m=m->next) {
+        if (m->fd==before && m->state==MARK_RECHECKING)
+            m->state=evidence==MD_FD_MARK_RESERVED ? MARK_CERTAIN : MARK_AMBIGUOUS;
+        if (!confirmed(m) && m->fd<before && (!next || m->fd>next->fd)) next=m;
+    }
+    /* A still-reserved slot is evidence only if every possible allocator
+     * predates the mark. The turn excludes new attempts. A terminal exit
+     * during the probe invalidates RECHECKING in update_marks(). */
+    if (next) next->state=t->newest && t->newest->epoch<next->epoch ? MARK_RECHECKING : MARK_AMBIGUOUS;
+    int number=next ? next->fd : -1;
+    pthread_mutex_unlock(&t->lock);
+    return number;
+}
+int md_fd_mark_prepare(const struct md_fd_order *turn,int fd) {
+    if (md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING || fd<0) return -EINVAL;
+    struct md_fd_origins *t=turn->table;
+    if (!t->oldest) return -EOPNOTSUPP;
+    struct md_fd_pending_mark *m=malloc(sizeof(*m));
+    if (!m) return -ENOMEM;
+    /* Date the batch at staging, so a terminal cancellation during the
+     * mark also invalidates its evidence. No admission can split a batch. */
+    if (!t->staged) {
+        ++t->mark_epoch;
+        t->batch_cancelled=0;
+    }
+    *m=(struct md_fd_pending_mark){.next=t->staged,.fd=fd,.epoch=t->mark_epoch};
+    t->staged=m;
+    return 0;
+}
+void md_fd_marks_finish(const struct md_fd_order *turn,int commit) {
+    if (md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING) return;
+    struct md_fd_origins *t=turn->table;
+    if (!t->staged) return;
+    pthread_mutex_lock(&t->lock);
+    while (t->staged) {
+        struct md_fd_pending_mark *m=t->staged;
+        t->staged=m->next;
+        if (commit && (t->oldest || m->state==MARK_INSTALLED)) {
+            update_marks(t,m->fd,MD_FD_SELECTED,NULL);
+            if (m->state!=MARK_INSTALLED) {
+                m->state=t->batch_cancelled ? MARK_AMBIGUOUS : MARK_CERTAIN;
+                m->losses=t->batch_cancelled;
+            }
+            m->next=t->marks; t->marks=m;
+        } else free(m);
+    }
+    pthread_mutex_unlock(&t->lock);
 }
 struct md_fd_origins *md_fd_origins_fork(struct md_fd_origins *t, int shared) {
     if (!t) return NULL;
@@ -190,6 +452,61 @@ static struct md_fd_origin_entry *existing(struct md_fd_origins *t,int fd) {
 static void changed(struct md_fd_origins *t) {
     /* Saturation must invalidate discovery, not allow an ABA after wrapping. */
     if (t->generation!=UINT64_MAX) ++t->generation;
+}
+int md_fd_journal_prepare(struct md_fd_pending_mark **out,const int *numbers,unsigned count,
+        unsigned first,unsigned last) {
+    if (*out || !count || !numbers) return -EINVAL;
+    struct md_fd_pending_mark *head=NULL;
+    int previous=-1,error=-EINVAL;
+    for (unsigned i=0;i<count;++i) {
+        int fd=numbers[i];
+        if (fd<=previous || fd>=INT_MAX || (unsigned)fd<first || (unsigned)fd>last) goto fail;
+        if (!head || fd-head->fd>=64) {
+            struct md_fd_pending_mark *m=malloc(sizeof(*m));
+            if (!m) { error=-ENOMEM; goto fail; }
+            *m=(struct md_fd_pending_mark){.next=head,.state=MARK_INSTALLED,.fd=fd};
+            head=m;
+        }
+        head->bits|=UINT64_C(1)<<(fd-head->fd);
+        previous=fd;
+    }
+    *out=head;
+    return 0;
+fail:
+    while (head) {
+        struct md_fd_pending_mark *m=head;
+        head=m->next; free(m);
+    }
+    return error;
+}
+void md_fd_journal_finish(const struct md_fd_order *turn,struct md_fd_pending_mark **journal,
+        enum md_fd_journal_result result) {
+    if (!*journal) return;
+    struct md_fd_origins *t=turn->table;
+    pthread_mutex_lock(&t->lock);
+    if (result==MD_FD_INTERRUPTED && !t->mark_epoch) ++t->mark_epoch;
+    if (result!=MD_FD_ROLLED_BACK) changed(t);
+    struct md_fd_pending_mark *retain=NULL;
+    while (*journal) {
+        struct md_fd_pending_mark *m=*journal;
+        *journal=m->next;
+        if (result!=MD_FD_ROLLED_BACK) {
+            for (uint64_t bits=m->bits;bits;bits&=bits-1) {
+                int fd=m->fd+__builtin_ctzll(bits);
+                if (t->marks) update_marks(t,fd,MD_FD_SELECTED,NULL);
+                struct md_fd_origin_entry *e=existing(t,fd);
+                if (e) e->flags|=FD_CLOEXEC;
+            }
+        }
+        if (result==MD_FD_INTERRUPTED) { m->next=retain; retain=m; }
+        else free(m);
+    }
+    /* Avoid rescanning this batch while replacing older marks. */
+    while (retain) {
+        struct md_fd_pending_mark *m=retain;
+        retain=m->next; m->next=t->marks; t->marks=m;
+    }
+    pthread_mutex_unlock(&t->lock);
 }
 int md_fd_origins_observe(struct md_fd_origins *t,int fd,struct md_fd_observation *out) {
     if (!t || !out) return -EINVAL;
@@ -302,7 +619,7 @@ int md_fd_origins_close_untracked(const struct md_fd_order *turn,int number) {
     struct md_fd_origin_entry **p=t->buckets && number>=0 ? slot(t,number) : NULL;
     struct md_fd_origin_entry *hint=p && *p && (*p)->native_io ? *p : NULL;
     if (hint) { entry_unlink(t,hint); *p=hint->next; }
-    int empty=number<0 || !p || !*p || hint;
+    int empty=(number<0 || !p || !*p || hint) && !marked_slot(t,number);
     if (empty) changed(t);
     pthread_mutex_unlock(&t->lock);
     free(hint); return empty;
@@ -314,10 +631,19 @@ static unsigned verifiable_kind(const struct md_fd_origin_entry *e) {
 static int absence_locked(struct md_fd_origins *t,int source,int destination,struct md_fd_absence *out) {
     int empty=!existing(t,source) && !existing(t,destination);
     if (empty) {
-        *out=(struct md_fd_absence){.occupied=t->occupied,.source=source,.result=destination};
+        /* Marks can own otherwise untracked slots. A carrier check cannot
+         * prove them absent, even when some other FD in the group is known. */
+        uint64_t marked=0;
+        for (const struct md_fd_pending_mark *m=t->marks;m;m=m->next) {
+            if (mark_bit(m,source) || mark_bit(m,destination)) return 0;
+            uint64_t bits=m->state==MARK_INSTALLED ? m->bits : 1;
+            for (;bits;bits&=bits-1)
+                marked|=UINT64_C(1)<<md_fd_group((unsigned)m->fd+__builtin_ctzll(bits));
+        }
+        *out=(struct md_fd_absence){.occupied=t->occupied|marked,.source=source,.result=destination};
         /* Bound publication work independently of table size. A grouped,
          * occupied high slot remains with the ordinary mutation owner. */
-        uint32_t slots=(uint32_t)t->occupied;
+        uint32_t slots=(uint32_t)(t->occupied&~marked);
         while (slots) {
             unsigned n=(unsigned)__builtin_ctz(slots);
             slots&=slots-1;
@@ -562,8 +888,15 @@ int md_fd_origins_channel(struct md_fd_origins *t, int *number, struct md_fd_cha
     return !channel && uncertain ? -ESTALE : 0;
 }
 static struct md_fd_origin_entry *install(struct md_fd_origins *t,
-        struct md_fd_origin_entry *entry, int fd) {
+        struct md_fd_origin_entry *entry, int fd,enum md_fd_destination destination) {
     changed(t);
+    if (t->marks) {
+        if (destination!=MD_FD_EXISTING) update_marks(t,fd,destination,NULL);
+        else if (entry) {
+            const struct md_fd_pending_mark *m=marked_slot(t,fd);
+            if (m && confirmed(m)) entry->flags|=FD_CLOEXEC;
+        }
+    }
     if (!t->buckets) return NULL;
     struct md_fd_origin_entry **p=slot(t,fd), *retired=*p;
     if (retired) entry_unlink(t,retired);
@@ -594,7 +927,7 @@ int md_fd_origins_channel_resolve(struct md_fd_origins *t, int number, struct md
     int error=!e || !e->uncertain || e->channel!=channel ? -ESTALE : 0;
     if (!error) {
         if (same) { e->uncertain=0; e->flags=flags; changed(t); }
-        else retired=install(t,NULL,number);
+        else retired=install(t,NULL,number,MD_FD_SELECTED);
     }
     pthread_mutex_unlock(&t->lock); dispose(retired); return error;
 }
@@ -614,11 +947,12 @@ int md_fd_origins_recheck(const struct md_fd_order *turn,pid_t actor,int number)
     /* The turn protects the entry across the kernel observation. A caller's
      * numeric receipt alone can never erase live provenance or a provider. */
     pthread_mutex_lock(&t->lock);
-    struct md_fd_origin_entry *retired=install(t,NULL,number);
+    struct md_fd_origin_entry *retired=install(t,NULL,number,MD_FD_SELECTED);
     pthread_mutex_unlock(&t->lock);
     dispose(retired); return 0;
 }
-void md_fd_origins_commit(struct md_fd_origin_update *update,int result_fd,struct md_fd_closed *closed,
+void md_fd_origins_commit(struct md_fd_origin_update *update,int result_fd,enum md_fd_destination destination,
+        struct md_fd_closed *closed,
         const struct md_fd_order *turn,int source,struct md_fd_absence *view) {
     struct md_fd_origins *t=update->table;
     struct md_fd_origin_entry *retired=update->entry;
@@ -626,7 +960,7 @@ void md_fd_origins_commit(struct md_fd_origin_update *update,int result_fd,struc
     if (t && result_fd>=0) {
         int inspect=view && !update->entry && source>=0 && turn && turn->table==t && md_fd_origins_exclusive(turn);
         pthread_mutex_lock(&t->lock);
-        retired=install(t,update->entry,result_fd);
+        retired=install(t,update->entry,result_fd,destination);
         if (inspect) absence_locked(t,source,result_fd,view);
         pthread_mutex_unlock(&t->lock);
     }
@@ -634,10 +968,14 @@ void md_fd_origins_commit(struct md_fd_origin_update *update,int result_fd,struc
     collect_closed(retired,result_fd>=0 ? closed : NULL); md_fd_origins_unpin(t);
 }
 void md_fd_origins_finish_closed(struct md_fd_origin_update *update,int result_fd,struct md_fd_closed *closed) {
-    md_fd_origins_commit(update,result_fd,closed,NULL,-1,NULL);
+    md_fd_origins_commit(update,result_fd,MD_FD_SELECTED,closed,NULL,-1,NULL);
 }
 void md_fd_origins_finish(struct md_fd_origin_update *update,int result_fd) {
-    md_fd_origins_finish_closed(update,result_fd,NULL);
+    md_fd_origins_commit(update,result_fd,MD_FD_ALLOCATED,NULL,NULL,-1,NULL);
+}
+void md_fd_origins_adopt(struct md_fd_origin_update *update,int fd,unsigned flags) {
+    if (update->entry) update->entry->flags=flags;
+    md_fd_origins_commit(update,fd,MD_FD_EXISTING,NULL,NULL,-1,NULL);
 }
 void md_fd_origins_abandon(struct md_fd_origin_update *update) {
     if (update->table) {
@@ -676,7 +1014,7 @@ int md_fd_origins_finish_batch(struct md_fd_origin_update *updates, unsigned cou
     struct md_fd_origin_entry *retired=NULL;
     pthread_mutex_lock(&t->lock);
     for (unsigned i=0;i<count;++i) {
-        struct md_fd_origin_entry *old=i<received ? install(t,updates[i].entry,fds[i]) : updates[i].entry;
+        struct md_fd_origin_entry *old=i<received ? install(t,updates[i].entry,fds[i],MD_FD_ALLOCATED) : updates[i].entry;
         if (old) { old->next=retired; retired=old; }
         updates[i]=(struct md_fd_origin_update){0};
     }
@@ -685,9 +1023,18 @@ int md_fd_origins_finish_batch(struct md_fd_origin_update *updates, unsigned cou
     for (unsigned i=0;i<count;++i) md_fd_origins_unpin(t);
     return 0;
 }
+int md_fd_origins_retire_slot(struct md_fd_origins *t,int fd,struct md_fd_closed *closed) {
+    if (!t || fd<0) return -EINVAL;
+    pthread_mutex_lock(&t->lock);
+    struct md_fd_origin_entry *retired=install(t,NULL,fd,MD_FD_SELECTED);
+    pthread_mutex_unlock(&t->lock);
+    collect_closed(retired,closed);
+    return 0;
+}
 int md_fd_origins_set_flags(struct md_fd_origins *t, int fd, unsigned flags) {
     if (!t || fd<0 || (flags & ~FD_CLOEXEC)) return -EINVAL;
     pthread_mutex_lock(&t->lock);
+    if (t->marks) update_marks(t,fd,MD_FD_SELECTED,NULL);
     struct md_fd_origin_entry *entry=t->buckets ? *slot(t,fd) : NULL;
     if (entry) entry->flags=flags;
     changed(t);
@@ -695,11 +1042,29 @@ int md_fd_origins_set_flags(struct md_fd_origins *t, int fd, unsigned flags) {
 }
 enum retirement { RETIRE_CLOSE, RETIRE_CLOEXEC, RETIRE_UNCERTAIN };
 static void remove_entries(struct md_fd_origins *t,unsigned first,unsigned last,enum retirement action,int exec,
-        struct md_fd_closed *closed) {
+        int unchanged_flags,struct md_fd_closed *closed) {
     if (!t) return;
     struct md_fd_origin_entry *retired=NULL;
     pthread_mutex_lock(&t->lock);
     changed(t);
+    if (action==RETIRE_CLOSE || (action==RETIRE_UNCERTAIN && unchanged_flags<0)) {
+        struct md_fd_pending_mark **p=&t->marks;
+        while (*p) {
+            struct md_fd_pending_mark *m=*p;
+            if (m->state==MARK_INSTALLED) {
+                unsigned base=(unsigned)m->fd;
+                if (exec) m->bits=0;
+                else if (last>=base && first<base+64) {
+                    unsigned lo=first>base ? first-base : 0,hi=last-base<63 ? last-base : 63;
+                    m->bits&=~((UINT64_MAX<<lo)&(UINT64_MAX>>(63-hi)));
+                }
+                if (!m->bits) { *p=m->next; free(m); continue; }
+            } else if (exec || ((unsigned)m->fd>=first && (unsigned)m->fd<=last)) {
+                m->may_have_closed=1;
+            }
+            p=&m->next;
+        }
+    }
     /* Short ranges touch only their hash buckets; exec and wide ranges still
      * visit every entry. Collision filtering and retirement remain shared. */
     unsigned count=!exec && last-first<BUCKETS ? last-first+1 : BUCKETS;
@@ -711,7 +1076,14 @@ static void remove_entries(struct md_fd_origins *t,unsigned first,unsigned last,
             struct md_fd_origin_entry *e=*p;
             int selected=exec ? e->native_io || (!e->uncertain && !!(e->flags & FD_CLOEXEC))
                 : (unsigned)e->fd>=first && (unsigned)e->fd<=last;
-            if (selected && action==RETIRE_UNCERTAIN && (e->channel || e->loan)) { e->uncertain=1; p=&e->next; continue; }
+            if (selected && action==RETIRE_UNCERTAIN) {
+                /* Flag writes cannot replace a slot. If success and failure
+                 * agree, keep its provenance; native IO hints own no flags. */
+                if (unchanged_flags>=0 && (e->native_io || (!e->uncertain && e->flags==(unsigned)unchanged_flags))) {
+                    p=&e->next; continue;
+                }
+                if (e->channel || e->loan) { e->uncertain=1; p=&e->next; continue; }
+            }
             if (selected && action!=RETIRE_CLOEXEC) {
                 entry_unlink(t,e); *p=e->next; e->next=retired; retired=e;
             }
@@ -725,21 +1097,25 @@ static void remove_entries(struct md_fd_origins *t,unsigned first,unsigned last,
 }
 int md_fd_origins_close_collect(struct md_fd_origins *t,unsigned first,unsigned last,int cloexec,struct md_fd_closed *closed) {
     if (!t || first>last) return -EINVAL;
-    remove_entries(t,first,last,cloexec ? RETIRE_CLOEXEC : RETIRE_CLOSE,0,closed); return 0;
+    remove_entries(t,first,last,cloexec ? RETIRE_CLOEXEC : RETIRE_CLOSE,0,-1,closed); return 0;
 }
 int md_fd_origins_close_range(struct md_fd_origins *t,unsigned first,unsigned last,int cloexec) {
     return md_fd_origins_close_collect(t,first,last,cloexec,NULL);
 }
 int md_fd_origins_abandon_range(struct md_fd_origins *t, unsigned first, unsigned last) {
     if (!t || first>last) return -EINVAL;
-    remove_entries(t,first,last,RETIRE_UNCERTAIN,0,NULL); return 0;
+    remove_entries(t,first,last,RETIRE_UNCERTAIN,0,-1,NULL); return 0;
+}
+int md_fd_origins_abandon_flags(struct md_fd_origins *t,unsigned first,unsigned last,unsigned requested) {
+    if (!t || first>last || (requested&~FD_CLOEXEC)) return -EINVAL;
+    remove_entries(t,first,last,RETIRE_UNCERTAIN,0,(int)requested,NULL); return 0;
 }
 void md_fd_origins_exec_collect(struct md_fd_origins *t,struct md_fd_closed *closed) {
-    remove_entries(t,0,0,RETIRE_CLOSE,1,closed);
+    remove_entries(t,0,0,RETIRE_CLOSE,1,-1,closed);
 }
 void md_fd_origins_exec(struct md_fd_origins *t) { md_fd_origins_exec_collect(t,NULL); }
 void md_fd_origins_exit_collect(struct md_fd_origins *t,struct md_fd_closed *closed) {
-    if (t && t->owners==1) remove_entries(t,0,UINT_MAX,RETIRE_CLOSE,0,closed);
+    if (t && t->owners==1) remove_entries(t,0,UINT_MAX,RETIRE_CLOSE,0,-1,closed);
 }
 
 int md_fd_order_begin(struct md_fd_origins *t, struct md_fd_order *op, struct md_resource_wakeup *wake) {
@@ -787,7 +1163,8 @@ void md_fd_close_ticket_offer(struct md_fd_close_ticket *binding,struct md_fd_or
     if (binding->table && (binding->table!=t || binding->word!=word))
         if (md_fd_close_ticket_detach(binding)) abort();
     pthread_mutex_lock(&t->lock);
-    if (!existing(t,fd) && md_resource_order_offer(&turn->order,word,MD_TICKET_FIRST+(unsigned)fd)) {
+    if (!existing(t,fd) && !marked_slot(t,fd)
+            && md_resource_order_offer(&turn->order,word,MD_TICKET_FIRST+(unsigned)fd)) {
         t->close_offered=1;
         if (!binding->table) *binding=(struct md_fd_close_ticket){md_fd_origins_pin(t),word};
     }

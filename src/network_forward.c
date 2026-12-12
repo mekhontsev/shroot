@@ -209,6 +209,20 @@ static int connection_id_order(const void *left,const void *right) {
     uint64_t a=*(const uint64_t *)left,b=*(const uint64_t *)right;
     return (a>b)-(a<b);
 }
+static int local_datagram(const struct flow *c) {
+    return c->path.destination && !c->packet_channel;
+}
+static int datagram_receiver(struct md_network_forward *f,struct flow *c) {
+    if (c->receiver_generation==f->fabric->endpoint_generation && !c->receiver_closed)
+        return c->receiver!=NULL;
+    struct md_inet_address target;
+    const void *receiver=NULL;
+    if (md_network_endpoint_resolve(f->fabric,&c->path,SOCK_DGRAM,&target,&receiver) || !receiver)
+        return 0;
+    c->receiver=receiver; c->target=target; c->receiver_closed=0;
+    c->receiver_generation=f->fabric->endpoint_generation;
+    return 1;
+}
 static int datagram_reply_carrier(const struct flow *c) {
     return !c->group && !c->packet_channel && c->fd[1]>=0
         && md_network_endpoint_connected_peer(c->receiver,&c->path);
@@ -217,6 +231,10 @@ static int datagram_owned_carrier(const struct flow *c) {
     return !c->group && (c->endpoint || datagram_reply_carrier(c));
 }
 static void retire_datagram(struct md_network_forward *f,struct flow *c) {
+    /* A connected worker may have taken over after the last request. Its
+     * peer port belongs to the socket, not to the conntrack entry. */
+    if (!c->group && local_datagram(c) && c->fd[1]>=0)
+        datagram_receiver(f,c);
     if (!datagram_owned_carrier(c)) { drop_flow(f,c); return; }
     /* Conntrack expiry does not disconnect an application socket. Retain only
      * carriers still owned by endpoints, not the route/NAT decision or queues. */
@@ -512,9 +530,6 @@ static int packet_reply(struct md_network_forward *f,struct flow *c,const void *
     ssize_t sent=md_inet_sendto(c->fd[0],data,size,MSG_DONTWAIT|MSG_NOSIGNAL,&target,0);
     return sent<0 ? -errno : (size_t)sent==size ? 0 : -EIO;
 }
-static int local_datagram(const struct flow *c) {
-    return c->path.destination && !c->packet_channel;
-}
 static int datagram_send(struct md_network_forward *f,struct flow *c,unsigned direction,const void *data,size_t size,
         const struct datagram_target *target) {
     /* A retained tuple describes queued packets, not authority to deliver to a
@@ -594,21 +609,11 @@ static int datagram_submit(struct md_network_forward *f,struct flow *c,unsigned 
     if (denied) return -EACCES;
     struct datagram_target target={0};
     if (!direction && local_datagram(c)) {
-        int error=0;
-        if (c->group) {
-            target.receiver=c->receiver;
-            /* Multicast fanout already selected this specific subscriber. */
-            target.address=c->target;
+        /* Multicast fanout has already selected this specific subscriber. */
+        if (!(c->group ? c->receiver!=NULL : datagram_receiver(f,c))) {
+            ++f->dropped_datagrams; return 0;
         }
-        if (!c->group) {
-            if (c->receiver_generation!=f->fabric->endpoint_generation || c->receiver_closed) {
-                error=md_network_endpoint_resolve(f->fabric,&c->path,SOCK_DGRAM,&c->target,&c->receiver);
-                if (!error) c->receiver_generation=f->fabric->endpoint_generation;
-            }
-            target=(struct datagram_target){.receiver=c->receiver,.address=c->target};
-        }
-        if (error || !target.receiver) { ++f->dropped_datagrams; return 0; }
-        c->receiver=target.receiver; c->receiver_closed=0;
+        target=(struct datagram_target){.receiver=c->receiver,.address=c->target};
     }
     struct datagram_queue *q=&c->datagrams[direction];
     if (!q->head) {
@@ -761,7 +766,6 @@ static void udp_accept(struct md_network_forward *f,struct listener *l) {
             }
         struct flow *c=f->connections;
         while (c && !(c->listener==l->id && same(&c->client,&client) && md_ip_equal(c->path.original.destination,local.ip))) c=c->next;
-        if (c && c->receiver_closed) { drop_flow(f,c); c=NULL; }
         if (!c) {
             struct md_network_flow_path path; struct md_inet_address target;
             if (incoming_path(f,l,&client,&local,&path,&target)) continue;
@@ -1338,6 +1342,12 @@ void md_network_forward_endpoint_disconnected(struct md_network_namespace *n,con
     while (c) {
         struct flow *next=c->next;
         int sender=c->endpoint==endpoint, receiver=c->receiver==endpoint;
+        /* A reusable worker can reply before it has ever been selected for
+         * ingress. Drain one normal relay batch while its binding still proves
+         * the source, without granting a future owner of the port that right. */
+        if (c->type==SOCK_DGRAM && !sender && !c->group && !c->forgotten && local_datagram(c)
+                && (!receiver || c->borrowed) && md_network_endpoint_can_reply(endpoint,&c->path))
+            udp_receive(f,c,1);
         if (sender) c->endpoint=NULL;
         if (receiver) { c->receiver=NULL; c->receiver_closed=1; }
         for (struct datagram *d=c->datagrams[0].head;d;d=d->next)

@@ -46,6 +46,43 @@ int md_fd_order_move(struct md_fd_order *from,struct md_fd_order *to);
  * exclusive metadata-neutral operation admitted for unobserved native execution. */
 int md_fd_order_cancel(struct md_fd_order *);
 int md_fd_order_complete(struct md_fd_order *);
+
+/* A native allocator may hold a number while blocked outside a table
+ * turn. Its receipt, not the task or FD number, ends that attempt.
+ * A positive finish requests F_SETFD: the installed bit remains owned by
+ * the table until the setter commits, even if the allocator dies first. */
+struct md_fd_attempt {
+    struct md_fd_origins *table;
+    struct md_fd_attempt *previous,*next;
+    uint64_t epoch;
+    /* A stopped exit publishes here. A resident caller can instead leave
+     * the result in its single-use journal until the attempt retires. */
+    atomic_int published;
+    const int64_t *journal;
+};
+struct md_fd_pending_mark;
+int md_fd_attempt_begin(const struct md_fd_order *,struct md_fd_attempt *);
+int md_fd_attempt_finish(const struct md_fd_order *,struct md_fd_attempt *,int fd);
+void md_fd_attempt_terminal(struct md_fd_attempt *,int fd);
+/* Only the running turn can stage or finish a batch. A terminal receipt
+ * can resolve a staged reservation without publishing it before commit. */
+int md_fd_mark_prepare(const struct md_fd_order *,int fd);
+void md_fd_marks_finish(const struct md_fd_order *,int commit);
+/* Reserve recovery before the first physical write. A completed rollback
+ * leaves old metadata intact; terminal publication cannot allocate. */
+enum md_fd_journal_result { MD_FD_ROLLED_BACK, MD_FD_APPLIED, MD_FD_INTERRUPTED };
+int md_fd_journal_prepare(struct md_fd_pending_mark **,const int *numbers,unsigned count,
+        unsigned first,unsigned last);
+void md_fd_journal_finish(const struct md_fd_order *,struct md_fd_pending_mark **,enum md_fd_journal_result);
+/* Zero for a native read. A pending mark returns one plus the number
+ * of other reservations needed to disprove ownership (zero if impossible). */
+unsigned md_fd_mark_read(const struct md_fd_order *,int fd);
+int md_fd_flags_direct(struct md_fd_origins *,int fd);
+/* A syscall exit can resolve an ambiguous mark between sizing and copy.
+ * The upper bound includes all candidates under the source turn. */
+size_t md_fd_copy_capacity(const struct md_fd_order *);
+size_t md_fd_copy_marks(const struct md_fd_order *,int *numbers,size_t capacity);
+void md_fd_mark_replaced(const struct md_fd_order *,int fd);
 /* The channel retains this table pin until detach, independently of task
  * ownership changes. A close can consume the exact untracked slot once. */
 struct md_fd_close_ticket { struct md_fd_origins *table; atomic_uint *word; };
@@ -169,9 +206,15 @@ int md_fd_origins_channel(struct md_fd_origins *, int *number, struct md_fd_chan
 int md_fd_origins_channel_candidate(struct md_fd_origins *, int *number, struct md_fd_channel **);
 /* same==0 retires metadata only, never the guest slot. No allocations. */
 int md_fd_origins_channel_resolve(struct md_fd_origins *, int number, struct md_fd_channel *, int same, unsigned flags);
-void md_fd_origins_finish(struct md_fd_origin_update *, int result_fd);
+/* Finish a kernel allocation (or discard a failed preparation). Only a
+ * kernel-selected free number proves that the previous slot was vacant. */
+void md_fd_origins_finish(struct md_fd_origin_update *,int result_fd);
+/* An explicit target can replace a live file. Adoption only annotates an
+ * existing file: neither its identity nor its pending flags changed. */
 void md_fd_origins_finish_closed(struct md_fd_origin_update *,int result_fd,struct md_fd_closed *);
-void md_fd_origins_commit(struct md_fd_origin_update *,int result_fd,struct md_fd_closed *,
+void md_fd_origins_adopt(struct md_fd_origin_update *,int fd,unsigned flags);
+enum md_fd_destination { MD_FD_SELECTED, MD_FD_ALLOCATED, MD_FD_EXISTING };
+void md_fd_origins_commit(struct md_fd_origin_update *,int result_fd,enum md_fd_destination,struct md_fd_closed *,
         const struct md_fd_order *,int source,struct md_fd_absence *);
 /* Terminal mutation with no trustworthy result may have installed an alias.
  * Notify inventory-dependent owners before discarding unpublished metadata. */
@@ -189,9 +232,13 @@ int md_fd_origins_prepare_batch(struct md_fd_origins *, struct md_fd_object *con
 int md_fd_origins_finish_batch(struct md_fd_origin_update *, unsigned count,
         const int *received_fds, unsigned received);
 int md_fd_origins_set_flags(struct md_fd_origins *, int fd, unsigned flags);
+/* Confirmed removal or replacement of a live slot, not just a successful
+ * close_range (which skips uninstalled reservations). */
+int md_fd_origins_retire_slot(struct md_fd_origins *,int fd,struct md_fd_closed *);
 int md_fd_origins_close_range(struct md_fd_origins *, unsigned first, unsigned last, int cloexec);
 int md_fd_origins_close_collect(struct md_fd_origins *,unsigned first,unsigned last,int cloexec,struct md_fd_closed *);
 int md_fd_origins_abandon_range(struct md_fd_origins *, unsigned first, unsigned last);
+int md_fd_origins_abandon_flags(struct md_fd_origins *,unsigned first,unsigned last,unsigned requested);
 void md_fd_origins_exec(struct md_fd_origins *);
 void md_fd_origins_exec_collect(struct md_fd_origins *,struct md_fd_closed *);
 /* Only the last real task owner closes a shared table. Aborted copies and pins

@@ -5,6 +5,7 @@
 #include "task_helper.h"
 #include "mapping_observation.h"
 #include "fd_channel.h"
+#include "private_fd_delivery.h"
 #include "received_fds.h"
 #include "socket_control.h"
 #include "proc_paths.h"
@@ -89,6 +90,7 @@ struct helper {
     int backing, maps;
     unsigned notifications;
     int notification_result;
+    struct md_private_fd_delivery delivery;
     void *completion;
     unsigned export_count, export_offset;
     int export_inputs[];
@@ -108,6 +110,7 @@ struct md_task_helpers {
     struct helper *first;
     struct md_task_helper_callbacks callbacks;
     unsigned count;
+    int split_private_addfd;
 };
 static long trace(struct helper *m, int request, pid_t pid, void *address, void *data) {
     long r=m->manager->callbacks.trace(request,pid,address,data);
@@ -832,10 +835,10 @@ int md_task_helper_notification(struct md_task_helpers *manager, int listener, c
             .newfd=m->operation==SEND_CHANNEL || m->operation==SEND_SOCKET ? (unsigned)m->send.socket : 0,
             .newfd_flags=O_CLOEXEC};
         ++m->notifications;
-        int result=ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add);
-        m->notification_result=result<0 ? -errno : result;
-        if (result<0 && errno!=ENOENT) {
-            int error=errno;
+        int result=md_private_fd_publish(&m->delivery,&manager->split_private_addfd,m->operation,listener,add);
+        m->notification_result=result;
+        if (result<0 && result!=-ENOENT) {
+            int error=-result;
             /* SETFD reports an out-of-limit target as EBADF. The source socket
              * is retained and valid; this is private-table capacity failure. */
             if (error==EBADF && (m->operation==SEND_CHANNEL || m->operation==SEND_SOCKET)

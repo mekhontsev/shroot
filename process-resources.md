@@ -219,8 +219,10 @@ Its watcher and epoll registration are supervisor-owned. Empty task-side ppoll
 preserves the original signal mask; exact watcher events interrupt it without
 an application signal or a guest wait FD.
 
-`fd_install` owns atomic ADDFD_SEND publication for mapped filesystem results and
-foreign-process image opens. The result provider retains the source FD while the
+`fd_install` owns destination-table publication for mapped filesystem results and
+foreign-process image opens. It uses atomic ADDFD_SEND where available;
+on a checked delivery the caller's return checkpoint can recover an installed FD
+number after a lost reply. The result provider retains the source FD while the
 destination table turn is queued. An expired notification is distinct from a
 delivered result: a live task may restart admission after a signal or debugger
 stop. The provider retains its already-open result across that restart, without
@@ -339,9 +341,15 @@ uses a private table and supervisor-owned source descriptions until kernel
 publication directly into application control memory. Cancellation releases only
 unpublished resources; published rights belong to the application. Batch
 publication ordering and native quota differences remain explicit limits in
-[Unix IPC Credentials](ipc-credentials.md). Direct-image fallback descriptors
-still need terminal-custody coverage. Cleanup cannot safely close remembered
-numbers after reuse, or assume a dying task can execute another syscall.
+[Unix IPC Credentials](ipc-credentials.md).
+
+On re-exec the supervisor retains the program and ELF interpreter until the
+new bootstrap has its own file table. Direct-root preparation closes its
+temporary descriptors before exec; store-backed preparation creates them in
+the worker. The shared-table custody test exercises successful and failed exec
+on both paths. Forced termination during direct-root preparation, before its
+temporary descriptors close, is not covered by that test. Cleanup cannot close
+remembered numbers after reuse or assume a dying task can execute another syscall.
 
 The service owns its accepted endpoint, receipt and retained request context.
 Closing the authenticated exchange signals a launch-owned eventfd, independently

@@ -693,7 +693,7 @@ def main():
     try:
         # Observe PSI under the same real executor, outside the guest. An
         # existing directory alone is not evidence that its samples are usable.
-        host = suite.command(['/system/bin/sh', '-c',
+        host = suite.command([suite.executor.shell, '-c',
                               'available=1; for name in cpu memory io; do '
                               'head -c 1 /proc/pressure/$name >/dev/null 2>&1 || available=0; '
                               'done; echo PSI=$available'])

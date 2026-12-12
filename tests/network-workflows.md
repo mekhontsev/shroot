@@ -108,27 +108,54 @@ controls. Neither test substitutes for the real k3s policy controller.
 
 ## Container Publication And IPv6
 
-The Docker and Podman network probes allocate paired TCP/UDP ports through an
-observer outside Shroot, then check publication, collision rejection, and port
-release. They do not assume fixed test ports are unused. Docker diagnostic
-profiles use a private empty daemon config so their explicit flags do not collide
-with `/etc/docker/daemon.json` written by the installer. This does not validate
-that system daemon's service-unit startup. Host-side observer ownership checks:
-`python tests/test_network_observer.py`.
-The Docker probe selects a Python image automatically for `--exercise-ports`;
-an explicit `--image` must also provide Python for that scenario.
-`--profile nftables --no-userland-proxy` requires Docker 29+ and checks the
-same local matrix as `--profile routed`, which retains the older proxy profile.
-Both engine probes keep internet checks opt-in (`--internet`); local TCP/UDP,
-container-name DNS, conflicts and cleanup must pass independently. A token-scoped
-HTTP endpoint on the native host interface also verifies outbound request and
-response routing without a public server. This catches reverse-NAT/raw-chain
-ordering failures independently of external connectivity. Podman's optional
-`--host-limits` is diagnostic: normal acceptance uses the common logical
-NOFILE/NPROC contract without explicit container limit overrides. The physical
-Android limits still apply.
+Run the probe on the native host outside Shroot (`--executor local` in the
+Linux VM, `shell` or `app` on Android). The observer reserves paired TCP/UDP
+ports, hands them off to the engine and checks both containers before and
+after a conflicting publication is rejected. Require the expected payload,
+UDP reply address and port, named-peer exchange in both directions and release
+of both protocols after cleanup. Inspect `externalPortChecks` in the receipt.
+`python tests/test_network_observer.py` checks observer ownership alone.
 
-Both accept `--executor shell|app` through the shared fixture executor.
+### Engine And Firewall
+
+Use one of these rootful bridge commands. Append the address options below
+to qualify IPv6; omit them for the separate IPv4 control.
+
+```sh
+python3 tests/probe_docker_runtime.py BUILD STORE --profile iptables \
+  --no-userland-proxy --cgroup v2 --storage-driver overlay2 --exercise-ports
+python3 tests/probe_docker_runtime.py BUILD STORE --profile nftables \
+  --no-userland-proxy --cgroup v2 --storage-driver overlay2 --exercise-ports
+python3 tests/probe_podman_runtime.py BUILD STORE --network bridge \
+  --storage overlay --exercise-ports
+```
+
+Docker starts a private daemon with an empty config, independent of the installed
+service's `daemon.json`. Both firewall profiles default to a userland proxy;
+keep `--no-userland-proxy` to exercise rule-based publication.
+
+- `--profile iptables` needs the guest `iptables` frontend and, for IPv6,
+  `ip6tables`, both using `nf_tables` (iptables-nft, not legacy xtables).
+  With `--ipv6` the probe passes `--experimental=true --ip6tables=true` to
+  dockerd for Docker 26. Installing `nft` alone does not supply these commands.
+- `--profile nftables` selects the native `--firewall-backend=nftables` on
+  Docker 29 or newer, distinct from iptables-nft. `--profile routed` disables
+  Docker's firewall and masquerading; its default proxy is a separate control.
+- Podman IPv6 requires `--network bridge` (the rootful default), with
+  `aardvark-dns` for named peers. Record Netavark's effective `firewall_driver`:
+  the nftables driver uses `nft`; the iptables driver needs the same dual-stack
+  frontends as Docker's iptables profile. The probe does not select the driver.
+
+Provide `nft` for ruleset diagnostics in both probes and `ip6tables-save` for
+Docker's IPv6 failure dump. These diagnostics do not identify the active
+backend. Podman's optional `--capture-nft` forwards input to `/usr/bin/nft`.
+
+For offline runs, preseed the disposable Docker `--data-root` with its Python
+`--image`, or the Podman `--cache` with both `--image` and the Python
+`--ports-image`. Otherwise the probes can pull missing images even without
+`--internet`. Podman's `--host-limits` is diagnostic: normal acceptance uses
+the logical NOFILE/NPROC limits without overriding them. Host limits still apply.
+
 `--exercise-ports` also runs the same writable-layer checks in both containers:
 rename, hardlink identity/link counts, open-after-unlink, a nested exec with an
 inherited seccomp filter, 128 create/rename/remove cycles and 4096 open/read/close
@@ -136,22 +163,37 @@ operations. Temporary files are removed within each container. These are
 correctness checks, not isolated filesystem benchmarks. A launcher-level lazy
 completion count alone does not establish acceleration inside its containers.
 
-`--exercise-ports --ipv6` selects a dual-stack container bridge and checks IPv6
-TCP/UDP publication and named peers. `--ipv6-host ADDRESS` selects an address
-assigned to both the outer Shroot namespace and Android for publication and
-native observation; the default is `::1`. Podman's `--ipv6-publish-host ::`
-separates a guest wildcard binding from the Android observer address, which
-need not be assigned to a guest interface. Both choices are retained in the
-receipt. Test a non-loopback address separately: Netavark's IPv6 localhost
-forwarding is not equivalent to its ordinary host-address path. Its nft backend
-does not provide IPv6 loopback SNAT; a loopback source cannot enter a non-loopback
-IPv6 interface. Do not relax Shroot ingress checks to make that scenario pass.
-The fixtures neither add Android addresses nor modify Android routing.
+### IPv6 Observer
 
-`--internet-ipv6` additionally requires UDP DNS, TCP DNS and certificate-verified
+Both probes require `--exercise-ports` with `--ipv6`. On the dual-stack bridge,
+`--ipv6-host` is the native address used for reservation, exchange and release.
+`--ipv6-publish-host` sets the guest engine's bind address and defaults to the
+observer address. Check both `ipv6Host` and `ipv6PublishHost` in the receipt.
+
+| Append to either probe | Guest bind | Native observer |
+|---|---|---|
+| `--ipv6` | `::1` | IPv6 loopback |
+| `--ipv6 --ipv6-publish-host ::` | wildcard | Still `::1` |
+| `--ipv6 --ipv6-host fd42::2 --ipv6-publish-host ::` | wildcard | VM unique local address (ULA) |
+
+Pass `--local-peer` to `test_kernel_vm.py` **before** `--guest-args`. VM init
+assigns `fd42::2/64` and `192.0.2.2/24` to native `lo` without a NIC or uplink.
+The ULA is a non-loopback IPv6 address even on `lo`. The token-scoped outbound
+HTTP check still uses IPv4, including during IPv6 publication tests. On other
+hosts substitute an existing native IPv6 address. Wildcard publication does
+not require that address on a guest interface. The probes do not configure
+host addresses or routes.
+
+Qualify loopback and ULA separately. Netavark's nftables driver does not
+provide IPv6 loopback SNAT. A source of `::1` cannot enter a non-loopback
+IPv6 interface; changing only the bind to `::` does not change that source.
+Keep ingress validation intact. Neither local case qualifies public IPv6.
+
+Public checks are separate: `--internet` adds external DNS and HTTP.
+With `--ipv6`, `--internet-ipv6` requires UDP DNS, TCP DNS and certificate-verified
 HTTPS from both containers to `2606:4700:4700::1111`. All sockets explicitly use
 AF_INET6, without IPv4 fallback; the HTTPS response must identify an IPv6 source.
-This opt-in public test needs a working Android IPv6 uplink, not just addresses
+This opt-in public test needs a working host IPv6 uplink, not just addresses
 inside Shroot. A VPN can reject IPv6 even when cellular service provides it.
 Any temporary host-routing exception belongs to an explicitly authorized lab
 setup, scoped to the test destination/UID and removed after the run; it is not a

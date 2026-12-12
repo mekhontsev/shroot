@@ -5,13 +5,6 @@
 #include <errno.h>
 #include <stdlib.h>
 
-struct md_mount_family {
-    pthread_mutex_t lock;
-    unsigned count;
-    struct md_mount_namespace *first;
-    struct md_resource_wakeup *wakeup;
-    atomic_int collect;
-};
 struct md_mount_group {
     atomic_uint references;
     unsigned id, foreign;
@@ -25,6 +18,16 @@ int md_mount_family_new(struct md_mount_namespace *view) {
     atomic_init(&f->collect,0);
     f->first=view; f->count=1; view->family=f; return 0;
 }
+void md_mount_family_unlock_after_drop(struct md_mount_family *f) {
+    int empty=!f->count && !f->pins;
+    pthread_mutex_unlock(&f->lock);
+    if (empty) {
+        md_resource_wakeup_release(f->wakeup);
+        pthread_mutex_destroy(&f->lock);
+        free(f->index);
+        free(f);
+    }
+}
 void md_mount_family_leave(struct md_mount_namespace *view) {
     struct md_mount_family *f=view->family;
     if (!f) return;
@@ -32,10 +35,8 @@ void md_mount_family_leave(struct md_mount_namespace *view) {
     struct md_mount_namespace **at=&f->first;
     while (*at && *at!=view) at=&(*at)->family_next;
     if (*at) { *at=view->family_next; --f->count; }
-    int empty=!f->count;
     view->family=NULL; view->family_next=NULL;
-    pthread_mutex_unlock(&f->lock);
-    if (empty) { md_resource_wakeup_release(f->wakeup); pthread_mutex_destroy(&f->lock); free(f); }
+    md_mount_family_unlock_after_drop(f);
 }
 void md_mount_family_join(struct md_mount_namespace *view,struct md_mount_namespace *source) {
     if (view->family==source->family) return;

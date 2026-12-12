@@ -165,7 +165,11 @@ static void reserve_failures(const char *path) {
     int reader=md_inode_watch_create(s,IN_NONBLOCK); assert(reader>=0);
     int root=md_inode_open(s,-1,"/",O_PATH|O_DIRECTORY,0); assert(root>=0);
     int wd=md_inode_watch_add(s,reader,root,IN_ALL_EVENTS); assert(wd>0);
+    ssize_t after_add=md_inode_watch_bytes(s,reader);
+    assert(after_add>=0);
     int watched=md_inode_create(s,-1,"watched",0600); assert(watched>=0);
+    ssize_t after_create=md_inode_watch_bytes(s,reader);
+    assert(after_create>=0);
     close(watched);
     assert(stats.sync_directory.calls==batches+1);
     assert(!scalar(s,"SELECT count(*) FROM allocation_reserve"));
@@ -175,7 +179,11 @@ static void reserve_failures(const char *path) {
     unsigned created=0,opened=0,closed=0;
     for (ssize_t i=0;i<size;) {
         struct inotify_event *event=(void *)(events+i);
-        assert(event->wd==wd && !strcmp(event->name,"watched"));
+        assert((size_t)(size-i)>=sizeof(*event) && event->len<=(size_t)(size-i)-sizeof(*event));
+        int expected=event->wd==wd && event->len>=sizeof("watched") && !memcmp(event->name,"watched",sizeof("watched"));
+        if (!expected) fprintf(stderr,"reserve watch: expected wd=%d name=watched; wd=%d mask=%#x name=%.*s; bytes after add=%zd create=%zd close=%zd\n",
+            wd,event->wd,event->mask,(int)event->len,event->name,after_add,after_create,size);
+        assert(expected);
         assert(!(event->mask&(IN_MODIFY|IN_ATTRIB)));
         created+=!!(event->mask&IN_CREATE); opened+=!!(event->mask&IN_OPEN); closed+=!!(event->mask&IN_CLOSE_WRITE);
         i+=sizeof(*event)+event->len;

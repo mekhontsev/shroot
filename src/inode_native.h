@@ -38,5 +38,6 @@ int mdi_native_project_named(int objects,const char *backing,struct stat *,unsig
 int mdi_native_metadata(int fd, uint32_t uid, uint32_t gid, mode_t mode,bool persistent);
 int mdi_native_chown(int fd, uint32_t uid, uint32_t gid, mode_t mode,bool persistent);
 ssize_t mdi_native_attribute(int fd, int capability, void *, size_t);
+ssize_t mdi_native_attribute_named(int objects,const char *backing,const struct stat *,int capability,void *,size_t);
 int mdi_native_attribute_set(int fd, int capability, const void *, size_t, mode_t,bool persistent);
 #endif

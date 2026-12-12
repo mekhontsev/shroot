@@ -39,6 +39,8 @@ void buffer_complete(struct md_fs_buffer_request *request, pid_t pid, int error)
 int buffer_cleanup(struct thread *t);
 long buffer_result_finish(struct thread *t,long copied,long result);
 void buffer_take(struct thread *t);
+/* Consumes the provider's open result, including on failure. */
+int buffer_stage_rights(struct thread *t,struct md_fs_buffer_open opened);
 void buffer_return_progress(struct thread *t);
 void fs_buffer_control(struct thread *t,const struct supervisor_control_request *control);
 int direct_begin(struct thread *t);

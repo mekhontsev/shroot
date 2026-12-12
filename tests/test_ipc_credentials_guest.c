@@ -8,6 +8,7 @@
 #include <linux/seccomp.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -1178,6 +1179,103 @@ static int boundary_receive(int socket) {
     CHECK(h && h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
     int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd)); return fd;
 }
+enum { CONNECT_CLIENTS=64, CONNECT_ROUNDS=4 };
+struct connect_rights {
+    struct sockaddr_un address;
+    socklen_t size;
+    int directory;
+    pthread_barrier_t start;
+};
+static void *send_connected_rights(void *arg) {
+    struct connect_rights *s=arg;
+    int r=pthread_barrier_wait(&s->start);
+    CHECK(!r || r==PTHREAD_BARRIER_SERIAL_THREAD);
+    for (unsigned i=0;i<CONNECT_ROUNDS;++i) {
+        int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
+        CHECK(fd>=0 && !connect(fd,(void *)&s->address,s->size));
+        CHECK(boundary_send(fd,s->directory,0)==1);
+        char reply;
+        /* EVENT_WAIT: the server acknowledges after validating and closing the received FD. */
+        CHECK(recv(fd,&reply,1,0)==1 && reply=='a' && !close(fd));
+    }
+    return NULL;
+}
+static int rights_listener(struct connect_rights *s,const char *directory) {
+    s->address.sun_family=AF_UNIX;
+    int n=snprintf(s->address.sun_path+1,sizeof(s->address.sun_path)-1,"shroot-connect-rights-%d",getpid());
+    CHECK(n>0 && (size_t)n<sizeof(s->address.sun_path)-1);
+    s->size=offsetof(struct sockaddr_un,sun_path)+1+(unsigned)n;
+    s->directory=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC); CHECK(s->directory>=0);
+    int listener=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
+    CHECK(listener>=0 && !bind(listener,(void *)&s->address,s->size) && !listen(listener,CONNECT_CLIENTS));
+    return listener;
+}
+static void connected_rights(const char *directory) {
+    struct connect_rights s={0};
+    int listener=rights_listener(&s,directory);
+    struct stat expected; CHECK(!fstat(s.directory,&expected));
+    CHECK(!pthread_barrier_init(&s.start,NULL,CONNECT_CLIENTS+1));
+    pthread_t clients[CONNECT_CLIENTS];
+    for (unsigned i=0;i<CONNECT_CLIENTS;++i) CHECK(!pthread_create(&clients[i],NULL,send_connected_rights,&s));
+    int r=pthread_barrier_wait(&s.start);
+    CHECK(!r || r==PTHREAD_BARRIER_SERIAL_THREAD);
+    for (unsigned i=0;i<CONNECT_CLIENTS*CONNECT_ROUNDS;++i) {
+        int peer=accept4(listener,NULL,NULL,SOCK_CLOEXEC); CHECK(peer>=0);
+        int fd=boundary_receive(peer); struct stat st; int flags=fcntl(fd,F_GETFD);
+        CHECK(flags>=0 && (flags&FD_CLOEXEC) && !fstat(fd,&st) && S_ISDIR(st.st_mode)
+            && st.st_dev==expected.st_dev && st.st_ino==expected.st_ino && !close(fd));
+        CHECK(send(peer,"a",1,MSG_NOSIGNAL)==1 && !close(peer));
+    }
+    for (unsigned i=0;i<CONNECT_CLIENTS;++i) CHECK(!pthread_join(clients[i],NULL));
+    CHECK(!pthread_barrier_destroy(&s.start) && !close(listener) && !close(s.directory));
+    puts("PASS overlapping Unix connections and directory rights");
+}
+struct queued_probe {
+    struct connect_rights s;
+    int listener,result[2];
+};
+static int try_connection(struct queued_probe *p) {
+    int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0); CHECK(fd>=0);
+    int error=connect(fd,(void *)&p->s.address,p->s.size) ? errno : 0;
+    if (!error) {
+        int peer=accept4(p->listener,NULL,NULL,SOCK_CLOEXEC);
+        if (peer<0) error=errno; else CHECK(!close(peer));
+    }
+    CHECK(!close(fd)); return error;
+}
+static void probe_turn(struct queued_probe *p) {
+    /* EVENT_WAIT: transfer the same idle listener to the other probe. */
+    int r=pthread_barrier_wait(&p->s.start);
+    CHECK(!r || r==PTHREAD_BARRIER_SERIAL_THREAD);
+}
+static void *probe_queue_thread(void *arg) {
+    struct queued_probe *p=arg;
+    for (unsigned i=0;i<2;++i) {
+        probe_turn(p); p->result[i]=try_connection(p); probe_turn(p);
+    }
+    return NULL;
+}
+static void queued_connect(const char *directory) {
+    struct queued_probe p={0};
+    p.listener=rights_listener(&p.s,directory);
+    int client=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
+    CHECK(client>=0 && !connect(client,(void *)&p.s.address,p.s.size));
+    int peer=accept4(p.listener,NULL,NULL,SOCK_CLOEXEC); CHECK(peer>=0);
+    pthread_t thread; CHECK(!pthread_barrier_init(&p.s.start,NULL,2));
+    CHECK(!pthread_create(&thread,NULL,probe_queue_thread,&p));
+    for (unsigned i=0;i<80;++i) CHECK(boundary_send(client,p.s.directory,0)==1);
+    int leader[2];
+    leader[0]=try_connection(&p); probe_turn(&p); probe_turn(&p);
+    CHECK(!close(peer) && !close(client));
+    leader[1]=try_connection(&p); probe_turn(&p); probe_turn(&p);
+    CHECK(!pthread_join(thread,NULL) && !pthread_barrier_destroy(&p.s.start));
+    CHECK(!close(p.listener) && !close(p.s.directory));
+    if (leader[0] || p.result[0] || leader[1] || p.result[1])
+        fprintf(stderr,"queued connect errno: full leader/thread=%d/%d released=%d/%d\n",
+                leader[0],p.result[0],leader[1],p.result[1]);
+    CHECK(!leader[0] && !p.result[0] && !leader[1] && !p.result[1]);
+    puts("PASS leader and thread connect with queued directory rights and after discard");
+}
 static void boundary_guest(int mode, int protected) {
     if (protected) CHECK(!prctl(PR_SET_DUMPABLE,0));
     int framed[2]; CHECK(!socketpair(AF_UNIX,SOCK_STREAM,0,framed));
@@ -1236,6 +1334,8 @@ static void boundary_fixture(const char *runner, const char *store) {
 #include "test_ipc_io_guest.c"
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
+    if (argc==3 && !strcmp(argv[1],"--connected-rights")) { connected_rights(argv[2]); return 0; }
+    if (argc==3 && !strcmp(argv[1],"--queued-connect")) { queued_connect(argv[2]); return 0; }
     if (argc==5 && !strcmp(argv[1],"--send-lifetime")) {
         alarm(20); send_lifetime(atoi(argv[2]),atoi(argv[3]),atoi(argv[4])); return 0;
     }

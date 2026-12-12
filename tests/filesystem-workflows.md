@@ -107,7 +107,7 @@ This guide indexes those checks rather than maintaining a second copy:
 | Minimum-kernel routes and mandatory-operation failure | `kernel-baseline` | [Kernel compatibility](../kernel-compatibility.md) |
 
 The kernel-baseline case disables PIDFD_THREAD and exercises the existing fallback;
-a newer kernel passing that case is not a test on Linux 5.15. Missing Shroot
+this does not replace testing on the minimum kernel. Missing Shroot
 capabilities must leave independent shell execution available.
 
 Mapped request/output checks include invalid and guard-page paths, relative cwd
@@ -335,6 +335,10 @@ The VM has no network, host filesystem attachment or Docker service. Its init
 runs the contract as UID 1000 and powers off only that VM; it does not reboot
 Android. A process deadline kills a hung emulator. This control is a reference
 Linux implementation, not a Shroot pass or a new runtime kernel requirement.
+For store-backed Shroot benchmarks use `--admission-only` with a test build.
+The runner still checks each requested Base/Lazy mode but does not enable
+per-operation statistics. Compare the same fixture, arguments, storage and VM
+configuration; VM timings are not Android device timings.
 
 When wrapping a rootfs as an OCI fixture, XZ archives are transcoded without changing tar contents, including device
 entries. The production importer retains logical device metadata and rejects
@@ -415,6 +419,26 @@ It neither installs an APK nor changes Desktop or access settings.
 launches, so newly created regular files exercise native names. The default
 `--user 2000:2000` checks non-root creation and its sparse metadata; neither
 changes Android UID.
+
+For a focused check, run `ctest -R '^guest_native_name_events$'`.
+It runs one C workload directly on a native directory, then through a
+guest bind of the same directory in Base and Lazy. It checks watch
+registration, intermediate lookups, reopening data through `/proc/self/fd`,
+creation, rename and unlink against
+the expected inotify events. Run it on the target kernel: a compatibility
+profile does not change the host filesystem's notification behavior.
+
+The mount component's `--data-reopen WORKDIR` case checks the filesystem
+owner separately: reopening a regular file or directory on a native mount
+works with one FD slot left, a stored file adds only one live FD, and
+releasing the reopened FD's origin does not emit a close event.
+
+`--mount-transport WORKDIR` checks that local binds and lookups do not
+require a socket or permission to send FDs. Export is checked separately
+with nested host mounts, a constrained FD table, and denied socket operations.
+The full `--mount-graph` stress case holds 4096 mounts and their exported and
+imported descriptors at once. For that case use `test_kernel_vm.py --nofile
+65536`; omit the option to retain the kernel's initial test-user limits.
 
 The suite covers directory/name events, rename cookies, file-data events,
 read/readv/FIONREAD boundaries, concurrent readers, dup/fcntl, queued SCM_RIGHTS

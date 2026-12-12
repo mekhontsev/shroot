@@ -2,6 +2,7 @@
 #define MD_MOUNT_GRAPH_H
 #include "fs_mounts.h"
 #include "inode_custody.h"
+#include "sealed_manifest.h"
 struct md_fs_mounts;
 struct md_view_mount;
 
@@ -15,12 +16,19 @@ enum { MD_MOUNT_GRAPH_PLACEMENT_FDS=6+4*MD_FS_MOUNTS_MAX,
  * Use only with authenticated store/connection custody, not guest input. */
 struct md_mount_graph_parcel { unsigned count; int *fd; };
 void md_mount_graph_parcel_close(struct md_mount_graph_parcel *);
-unsigned md_mount_graph_rights(struct md_mount_namespace *);
-/* Private providers retain process-local owners, not serializable host paths. */
-int md_mount_graph_portable(const struct md_mount_namespace *);
+/* Export eligibility: 0 or negative errno. -EOPNOTSUPP selects local custody;
+ * resource errors are retryable, not evidence about the placement. */
+int md_mount_graph_check_export(struct md_mount_namespace *);
 /* Worker-only. The final right identifies the live topology stream. Snapshot
  * rights retain their own revision and backing stores until import completes. */
 int md_mount_graph_export(struct md_mount_namespace *, int store_root, struct md_mount_graph_parcel *);
+/* A revision bundle pins placement, root-only stores and a stream reader.
+ * Stores with additional custody travel with each message. */
+unsigned md_mount_graph_capture_rights(struct md_mount_namespace *);
+int md_mount_graph_capture(struct md_mount_namespace *,int store_root,struct md_fd_identity *stream,
+        struct md_mount_graph_parcel *);
+/* Consumes the message fields. Expands and validates even a known revision. */
+int md_mount_graph_restore(struct md_mount_graph_parcel *,struct md_fd_identity stream,struct md_mount_namespace **);
 int md_mount_graph_foreign(const struct md_mount_namespace *);
 int md_mount_graph_acquire_pin(struct md_mount_namespace *, const struct md_view_mount *);
 int md_mount_graph_exclude(const struct md_mount_namespace *, const struct md_view_mount *, int *lease);
@@ -31,7 +39,8 @@ int md_mount_graph_check_pin(const struct md_mount_namespace *, int pin);
  * Local mounts continue; foreign sync explicitly fails until a complete
  * portable revision is published again. */
 struct md_mount_layout {
-    const struct md_view_mount *base, *entries, *root;
+    struct md_view_mount *base, *entries;
+    const struct md_view_mount *root;
     unsigned count;
 };
 int md_mount_graph_update(struct md_mount_namespace *, const struct md_mount_layout *);

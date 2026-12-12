@@ -96,16 +96,17 @@ static void describe_process(pid_t pid, uint64_t pc);
 static long checkpoint_native_trace(int request, pid_t pid, void *address, void *data);
 static void checkpoint_resumed(pid_t pid,int request);
 static int checkpoint_marker(uintptr_t pc);
-static int checkpoint_entry_marker(uintptr_t pc,unsigned long command);
+static int checkpoint_entry_marker(pid_t pid,uintptr_t pc,unsigned long command);
 struct md_task_checkpoints checkpoints={.trace=checkpoint_native_trace,
     .resumed=checkpoint_resumed,.restricted=checkpoint_restricted,
     .marker=checkpoint_marker,.entry_marker=checkpoint_entry_marker};
 static int machine_context(struct thread *t,const struct ptrace_syscall_info *info);
-static enum execution_continuation execution_complete(struct thread *t,long value);
+static enum execution_continuation execution_complete(struct thread *t,long *result);
 static void entry_begin(struct thread *t,struct md_entry_channel *channel);
 static void entry_execution_finish(struct thread *t,long result);
 static void entry_execution_retire(struct thread *t,long result);
 static void entry_execution_native_done(struct thread *t,long result);
+static void entry_io_stopped(struct thread *t);
 static void buffer_control(struct thread *t,const struct supervisor_control_request *control,const struct user_pt_regs *r);
 static int resource_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r,unsigned long *cookie);
 static int svc_client_alive(pid_t pid,uintptr_t channel,void *memory);
@@ -163,10 +164,15 @@ static int checkpoint_marker(uintptr_t pc) {
     return 0;
 }
 
-static int checkpoint_entry_marker(uintptr_t pc,unsigned long command) {
+static int checkpoint_entry_marker(pid_t pid,uintptr_t pc,unsigned long command) {
     /* Full-register completion and task-context injection retain their
      * post-syscall stop; scalar C returns need no interrupt round trip. */
-    if (abi.ready && pc==abi.ready+4) return 1;
+    if (abi.ready && pc==abi.ready+4) {
+        /* Exec only needs a full return stop if copied flags still need
+         * a task-local effect before the loader opens its first FD. */
+        struct thread *t=abi.ordered_fd_flags ? find_thread(pid) : NULL;
+        return !t || !t->descriptors.copied;
+    }
     if (abi.fd_control && pc==abi.fd_control+4) return md_fd_control_scalar(command);
     return abi.buffer_control && pc==abi.buffer_control+4
         && (md_adapter_buffer_scalar(command) || md_fs_buffer_scalar(command));
@@ -476,6 +482,17 @@ int task_stop_pending(const struct thread *t) {
     return t->signals.delivery.stopping || md_debugger_stop_pending(debugger,t->pid);
 }
 
+/* Preparation can consume a debugger interrupt without satisfying the stop.
+ * A retained ordinary signal also needs a kernel interruption decision at
+ * the original stream IO, not at a broker wait or a non-consuming peek. */
+int task_wait_rearm(struct thread *t) {
+    if (t->interrupt_pending) return 1;
+    int transfer=t->phase==WATCH_READ && t->watch_wait==2
+        && md_descriptor_stream_call(t->execution.request.nr) && md_signal_delivery_pending(&t->signals.delivery);
+    if (!transfer && !task_stop_pending(t)) return 1;
+    return tracee_request(t,PTRACE_INTERRUPT,NULL,NULL,"interruptible-wait");
+}
+
 void entry_complete(struct thread *t,long result) {
     CHECK(t->entry.control && !t->entry.execution && t->phase==IDLE);
     signal_query_publish(t);
@@ -489,9 +506,33 @@ static int entry_native_return(const struct thread *t,enum md_execution_context 
     return (reason==MD_CONTEXT_WAIT || reason==MD_CONTEXT_COUNT) && !checkpoint_restricted(t->pid);
 }
 
+static struct seccomp_data entry_request(const struct md_entry_channel *channel) {
+    struct seccomp_data call={.nr=(int)channel->call.number,.arch=AUDIT_ARCH_AARCH64,
+        .instruction_pointer=channel->instruction_pointer};
+    memcpy(call.args,channel->call.args,sizeof(call.args));
+    return call;
+}
+
+/* A signal retained during classification must reach a blocking transfer,
+ * but cannot replace ready data, a short write or a native error. Promote
+ * only this unstarted operation, not a transfer with a committed receipt. */
+static int entry_io_pending_signal(struct thread *t,long nr,uint64_t count) {
+    if (!md_descriptor_stream_call(nr) || !count || !md_signal_delivery_pending(&t->signals.delivery))
+        return 0;
+    if (t->entry.execution) t->entry.control=t->entry.execution;
+    else {
+        struct seccomp_data request=entry_request(t->entry.control);
+        execution_retain(t,&request,NULL);
+    }
+    t->fs.request=(struct supervisor_control_request){.command=MD_BUFFER_FINISH};
+    CHECK(entry_require_stop(t,MD_CONTEXT_SIGNAL,0,entry_io_stopped));
+    return 1;
+}
+
 void native_continue(struct thread *t) {
     if (!entry_pending(t)) { resume(t->pid,0); return; }
     struct md_entry_request *call=&t->entry.control->call;
+    if (entry_io_pending_signal(t,call->number,call->args[2])) return;
     if (statistics) {
         unsigned nr=(unsigned)call->number;
         ++statistics->entry_native;
@@ -629,6 +670,13 @@ struct md_entry_native *entry_native_journal(const struct thread *t) {
         ? &channel->adapter_native : NULL;
 }
 
+int entry_has_guest_receipt(const struct thread *t) {
+    /* A resident C adapter must report its result before guest code can run.
+     * A native continuation already released to the caller makes no such promise. */
+    return t->entry.execution && t->phase==DISPATCHING && !t->entry.control
+        && !t->entry.stop.resume && !t->entry.effect && !t->entry.wait.complete && !t->action;
+}
+
 int entry_effect_observe(struct thread *t) {
     struct md_entry_native *native=entry_native_journal(t);
     return native ? cooperative_native_observe(t->pid,native,0) : 0;
@@ -734,8 +782,10 @@ static int wait_service_ready(const struct thread *t) {
 
 /* Retire operation ownership and choose the next action without touching the
  * caller's registers, signal mask or execution transport. */
-static enum execution_continuation execution_complete(struct thread *t,long value) {
+static enum execution_continuation execution_complete(struct thread *t,long *result) {
     CHECK(t->phase==DISPATCHING && !t->control.pending);
+    if (t->proc.delivery.active || t->proc.snapshot) *result=proc_image_finish(t,*result);
+    long value=*result;
     if (t->process_op.child_notice_target) t->process_op.child_notice_target=0;
     task_wait_complete(t,value);
     if (t->execution.request.nr==SYS_chroot && !value) {
@@ -801,9 +851,25 @@ static void execution_sigpipe(struct thread *t) {
     t->io.socket_sigpipe=0;
 }
 
+static void dispatch_native_io(struct thread *t,int watch) {
+    struct user_pt_regs regs=t->execution.registers;
+    syscall_issue_operands(&regs,&t->execution.request);
+    regs.pc=RAW_GATE-4;
+    t->watch_wait=watch ? 1 : 2;
+    if (watch) {
+        /* EVENT_WAIT: native MSG_PEEK waits without consuming queue data.
+         * Original signals/restart policy apply; the worker stays runnable. */
+        regs.regs[8]=SYS_recvfrom;
+        regs.regs[1]=t->execution.stack-16; regs.regs[2]=1;
+        regs.regs[3]=MSG_PEEK; regs.regs[4]=regs.regs[5]=0;
+    }
+    if (!set_registers(t->pid,&regs)) return;
+    t->phase=WATCH_ENTRY; resume(t->pid,0);
+}
+
 void dispatch_complete(struct thread *t,long value) {
     CHECK(!t->entry.execution);
-    enum execution_continuation next=execution_complete(t,value);
+    enum execution_continuation next=execution_complete(t,&value);
     pid_t pid=t->pid;
     struct user_pt_regs regs=t->execution.registers;
     switch (next) {
@@ -840,18 +906,7 @@ void dispatch_complete(struct thread *t,long value) {
     }
     case EXECUTION_WATCH_WAIT:
     case EXECUTION_NATIVE:
-        syscall_issue_operands(&regs,&t->execution.request);
-        regs.pc=RAW_GATE-4;
-        t->watch_wait=next==EXECUTION_WATCH_WAIT ? 1 : 2;
-        if (t->watch_wait==1) {
-            /* EVENT_WAIT: native MSG_PEEK waits without consuming queue data.
-             * Original signals/restart policy apply; the worker stays runnable. */
-            regs.regs[8]=SYS_recvfrom;
-            regs.regs[1]=t->execution.stack-16; regs.regs[2]=1;
-            regs.regs[3]=MSG_PEEK; regs.regs[4]=regs.regs[5]=0;
-        }
-        if (!set_registers(pid,&regs)) return;
-        t->phase=WATCH_ENTRY; resume(pid,0); return;
+        dispatch_native_io(t,next==EXECUTION_WATCH_WAIT); return;
     case EXECUTION_RETURN:
         break;
     }
@@ -911,9 +966,7 @@ void entry_execution_begin(struct thread *t) {
 }
 
 static void entry_begin(struct thread *t,struct md_entry_channel *channel) {
-    struct seccomp_data call={.nr=(int)channel->call.number,.arch=AUDIT_ARCH_AARCH64,
-        .instruction_pointer=channel->instruction_pointer};
-    memcpy(call.args,channel->call.args,sizeof(call.args));
+    struct seccomp_data call=entry_request(channel);
     t->entry.control=channel; t->entry.admission=1;
     channel->return_checkpoint=0;
     if (statistics) {
@@ -989,7 +1042,7 @@ int entry_execution_interrupt(struct thread *t,struct md_task_signal_stop *stop)
     socket_unwatch(t);
     CHECK(buffer_result_finish(t,0,-EINTR)==-EINTR);
     t->phase=DISPATCHING;
-    CHECK(execution_complete(t,-EINTR)==EXECUTION_RETURN);
+    CHECK(execution_complete(t,&result)==EXECUTION_RETURN && result==-EINTR);
     uintptr_t address=md_memory_buffer_address(t->memory,&t->entry.buffer);
     error=md_svc_machine_abandon(md_memory_svc(t->memory),&t->machine,t->pid,address,&original);
     if (error==-ESRCH) { t->resume_lost=1; return 1; }
@@ -1028,6 +1081,15 @@ static int entry_unwind(struct thread *t,struct user_pt_regs *original) {
     return 1;
 }
 
+static void entry_io_stopped(struct thread *t) {
+    if (!entry_unwind(t,&t->execution.registers)) return;
+    if (t->entry.execution) {
+        CHECK(t->entry.kernel_context);
+        (void)entry_execution_release(t);
+    } else if (!save_signal_mask(t,&t->execution.mask,"entry-io-mask")) return;
+    if (shield(t)) dispatch_native_io(t,0);
+}
+
 static void entry_restart_stopped(struct thread *t) {
     struct user_pt_regs original;
     uint64_t mask;
@@ -1062,7 +1124,7 @@ static void entry_finish_stopped(struct thread *t) {
 static void entry_execution_finish(struct thread *t,long result) {
     if (result==-EINTR && t->execution.restart) result=t->execution.restart;
     t->entry.execution->execution_action=MD_EXECUTION_RESULT;
-    enum execution_continuation next=execution_complete(t,result);
+    enum execution_continuation next=execution_complete(t,&result);
     if (next==EXECUTION_IPC_WAIT) {
         t->entry.control=t->entry.execution;
         ipc_entry_wait(t); return;
@@ -1089,6 +1151,7 @@ static void entry_execution_finish(struct thread *t,long result) {
         return;
     }
     if (next==EXECUTION_NATIVE) {
+        if (entry_io_pending_signal(t,t->execution.request.nr,t->execution.request.args[2])) return;
         /* Classification is complete. A native effect needs no retained C owner:
          * release it before the resident driver enters the original syscall.
          * Its private journal preserves real signal/restart boundaries. */
@@ -1119,13 +1182,53 @@ void entry_execution_retry(struct thread *t) {
 
 static void entry_adapter_native_done(struct thread *t,long result) {
     CHECK(t->entry.control==t->entry.execution && t->phase==DISPATCHING);
+    if (t->descriptors.attempt.table && result>=0 && !t->entry.effect_cancelled)
+        atomic_store_explicit(&t->descriptors.attempt.published,(int)result,memory_order_relaxed);
     CHECK(entry_reply(t,t->entry.effect_cancelled ? RESTART_SIGNAL : result,0));
+}
+
+/* Exactly one native accept runs between BEGIN and END. The stopped and
+ * managed transports observe its exit; a local adapter leaves its result
+ * in the journal even after returning the state to EMPTY. Invalidate the
+ * previous use while the caller still waits for admission. */
+void entry_allocation_begin(struct thread *t) {
+    if (t->entry.execution) {
+        struct md_entry_native *native=&t->entry.execution->adapter_native;
+        native->result=-1;
+        t->descriptors.attempt.journal=&native->result;
+    }
+}
+
+long entry_allocation_terminal(struct thread *t) {
+    int published=atomic_load_explicit(&t->descriptors.attempt.published,memory_order_relaxed);
+    if (published>=0) return published;
+    uintptr_t first=abi.adapter_native_return,last=first;
+    if (t->entry.execution) {
+        int managed=t->entry.effect==entry_adapter_native_done;
+        const struct md_entry_native *native=managed ? &t->entry.execution->native
+            : &t->entry.execution->adapter_native;
+        unsigned state=atomic_load_explicit(&native->state,memory_order_acquire);
+        if (native->number!=SYS_accept && native->number!=SYS_accept4) return -1;
+        if (state==MD_NATIVE_DONE || (!managed && state==MD_NATIVE_EMPTY)) return native->result;
+        if (state!=MD_NATIVE_RUNNING) return -1;
+        first=abi.native_return; last=abi.native_end;
+    } else if (t->phase!=ADAPTER_NATIVE) return -1;
+    /* Death can precede both the exit stop and the first store. Never
+     * mistake an unchanged listening FD at syscall entry for a result. */
+    struct user_pt_regs regs;
+    if (!registers(t->pid,&regs) || regs.pc<first || regs.pc>last
+            || (regs.regs[8]!=SYS_accept && regs.regs[8]!=SYS_accept4)
+            || (regs.pc==first && regs.regs[0]==t->execution.request.args[0])) return -1;
+    return (long)regs.regs[0];
 }
 
 void entry_control(pid_t pid,struct md_entry_channel *channel) {
     struct thread *t=find_thread(pid);
     if (t) signal_execution_checkpoint(t);
     unsigned command=(unsigned)channel->call.number;
+    if (t && t->descriptors.deferred_selector && t->entry.execution==channel && entry_has_guest_receipt(t)) {
+        md_broker_entry_reply(broker,channel,MD_ENTRY_SYNC_FILES,0); return;
+    }
     if (t && channel->call.reserved==MD_ENTRY_EXECUTION_BEGIN) {
         if (t->phase!=IDLE || t->entry.execution || t->entry.control || !t->ready
                 || !channel->instruction_pointer || !md_entry_supported(command)) {
@@ -1200,6 +1303,19 @@ void entry_control(pid_t pid,struct md_entry_channel *channel) {
 }
 
 static void buffer_control(struct thread *t,const struct supervisor_control_request *control,const struct user_pt_regs *r) {
+    if (statistics && !t->entry.stop.resume && control->command<128) {
+        ++statistics->buffer_commands[control->command].calls;
+        if (r) ++statistics->buffer_commands[control->command].stopped;
+    }
+    if (control->command==MD_BUFFER_SYNC_FILES && r) {
+        /* A full checkpoint, not a scalar syscall-entry marker. Acknowledge
+         * using its own register result; leave the active C operation intact. */
+        int valid=t->descriptors.deferred_selector && entry_has_guest_receipt(t);
+        if (!set_stopped_result(t,valid ? 0 : -EINVAL)) return;
+        if (valid) selector_resume(t,t->phase,MD_TASK_CALL_USER);
+        else resume(t->pid,0);
+        return;
+    }
     if (t->entry.stop.resume) {
         CHECK(r && !t->entry.control && control->command==t->fs.request.command
             && control->args[0]==t->fs.request.args[0] && control->args[1]==t->fs.request.args[1]);
@@ -1210,17 +1326,18 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
         continuation(t); return;
     }
     long result=-EINVAL;
-    if (statistics && control->command<128) {
-        ++statistics->buffer_commands[control->command].calls;
-        if (r) ++statistics->buffer_commands[control->command].stopped;
-    }
     if (t->fs.waiting || t->fs.return_waiting || (t->fs.call && !md_fs_buffer_ack_pending(t->fs.call)
             && !md_fs_buffer_export_pending(t->fs.call)
             && !md_fs_buffer_snapshot_pending(t->fs.call)
             && !md_fs_buffer_task_pending(t->fs.call))) { CHECK(0); }
     t->fs.request=*control;
     if (r) t->fs.registers=*r;
+    if (control->command==MD_FS_BUFFER_CHANNEL_SETTLE) {
+        buffer_reply(t,channel_gate_interrupted(t,control->args[0],(long)control->args[1]));
+        return;
+    }
     if (!buffer_service && control->command!=MD_BUFFER_MAPPED && control->command!=MD_BUFFER_READONLY_MAPPED
+            && control->command!=MD_FS_BUFFER_EXEC_RETAIN && control->command!=MD_FS_BUFFER_EXEC_CANCEL
             && control->command!=MD_BUFFER_READONLY_INSTALL
             && control->command!=MD_BUFFER_SIGNAL_ENABLE && control->command!=MD_BUFFER_TAKE
             && control->command!=MD_BUFFER_RELEASE && control->command!=MD_BUFFER_PROBE && control->command!=MD_BUFFER_UTS
@@ -1234,7 +1351,8 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
             && control->command!=MD_BUFFER_PROC_OPEN && control->command!=MD_BUFFER_PROC_META && control->command!=MD_FS_BUFFER_RIGHTS_READY
             && control->command!=MD_FS_BUFFER_RIGHTS_DONE && control->command!=MD_FS_BUFFER_CHANNEL_OBSERVED
             && control->command!=MD_BUFFER_PID_NUMBER && control->command!=MD_BUFFER_NATIVE_IDENTITY
-            && control->command!=MD_BUFFER_DESCRIPTOR_META && control->command!=MD_BUFFER_PIDFD_NAMESPACE
+            && control->command!=MD_BUFFER_DESCRIPTOR_META && control->command!=MD_BUFFER_FD_RANGE
+            && control->command!=MD_BUFFER_FD_CAPACITY && control->command!=MD_BUFFER_PIDFD_NAMESPACE
             && control->command!=MD_BUFFER_PIDFD_SIGNAL && control->command!=MD_BUFFER_PIDFD_COPY
             && control->command!=MD_BUFFER_PIDFD_READY && control->command!=MD_BUFFER_PIDFD_SENT && control->command!=MD_BUFFER_PIDFD_OBSERVED
             && control->command!=MD_BUFFER_CONTROL_IOCTL
@@ -1279,9 +1397,11 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
     }
     switch (control->command) {
     case MD_FS_BUFFER_RESULT_REPLAY:
+    case MD_FS_BUFFER_RESULT_SETTLE:
     case MD_BUFFER_TAKE:
     case MD_FS_BUFFER_CALL:
     case MD_FS_BUFFER_EXEC_PREPARE:
+    case MD_FS_BUFFER_EXEC_RETAIN:
     case MD_FS_BUFFER_EXEC_CANCEL:
     case MD_FS_BUFFER_SNAPSHOT_BEGIN:
     case MD_FS_BUFFER_SNAPSHOT_APPEND:
@@ -1346,6 +1466,8 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
     case MD_BUFFER_PROC_IO:
     case MD_BUFFER_PROC_ACK:
         proc_buffer_control(t,control); return;
+    case MD_BUFFER_FD_RANGE:
+    case MD_BUFFER_FD_CAPACITY:
     case MD_BUFFER_DESCRIPTOR_META:
     case MD_BUFFER_PIDFD_NAMESPACE:
     case MD_BUFFER_PIDFD_SIGNAL:
@@ -1506,8 +1628,15 @@ void resume(pid_t pid, int sig) {
         t->seccomp.admission_policy_valid=0;
     }
     if (t->terminal_stop) {
-        if (t->close.terminal_pending) {
-            t->close.terminal_pending=0;
+        /* Newborns and fatal syscalls may have a preceding debugger stop.
+         * Publish EXIT exactly once before FLUSH: the debugger can itself
+         * be serving the filesystem that FLUSH needs. */
+        if (t->close.terminal==MD_EXIT_REPORT) {
+            t->close.terminal=MD_EXIT_FILES;
+            if (md_debugger_event(debugger,pid,PTRACE_EVENT_EXIT,t->close.message)) return;
+        }
+        if (t->close.terminal==MD_EXIT_FILES) {
+            t->close.terminal=MD_EXIT_REAP;
             md_resources_exit_files(&t->resources,&t->close.closed);
             close_event_begin(t,PTRACE_EVENT_EXIT,t->close.message);
             return;
@@ -1530,6 +1659,10 @@ void resume(pid_t pid, int sig) {
     if (t->memory_op.access_pending && t->born && t->initial_stop) {
         t->memory_op.access_pending=0;
         memory_access_capture(t);
+    }
+    if (t->descriptors.copied && !t->descriptors.running && t->ready && t->initial_stop && t->born && t->phase==IDLE) {
+        t->descriptors.copied->signal=sig;
+        fd_copy_begin(t,MD_TASK_CALL_USER); return;
     }
     if (t->process_op.birth_child) {
         /* EVENT_WAIT: the stopped newborn publishes shared SETTID fields before
@@ -1619,15 +1752,9 @@ void resume(pid_t pid, int sig) {
         if (error==-ESRCH) { t->resume_lost=1; return; }
         CHECK(!error);
     }
-    /* A borrowed/preparation stop may consume the debugger's interrupt before
-     * the operation reaches an interruptible wait. Preserve that stop demand:
-     * the wait's existing cancellation owner restores guest context first. */
-    if (!t->interrupt_pending && !t->signals.shielded
+    if (!t->signals.shielded
             && (task_parked(t) || phase==ADAPTER_NATIVE || phase==NATIVE_WAIT)
-            && task_stop_pending(t)) {
-        if (!tracee_request(t,PTRACE_INTERRUPT,NULL,NULL,"debugger-wait-boundary")) return;
-        t->interrupt_pending=1;
-    }
+            && !task_wait_rearm(t)) return;
     /* A signal carrier suppresses guest debugger stepping through
      * debugger_at_boundary(), not an operation's owned kernel completion. */
     t->kernel_resume=phase==CALL_RESTART_ENTRY ? PTRACE_SYSEMU
@@ -1697,6 +1824,7 @@ int restore_mask(struct thread *t) {
 }
 
 uintptr_t dispatch_input(struct thread *t,unsigned policy) {
+    if (t->descriptors.marked_read) return t->descriptors.marked_read;
     if (t->execution.prepared) return md_memory_buffer_address(t->memory,&t->fs.buffer);
     long nr=(long)t->execution.request.nr;
     unsigned long count=nr==SYS_ppoll ? t->execution.request.args[1] : t->execution.request.args[0];
@@ -2158,9 +2286,12 @@ void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct 
 
 static void adapter_native_exit(struct thread *t) {
     long result;
-    if (!stopped_result(t,&result) || !shield(t)) return;
+    if (!stopped_result(t,&result)) return;
+    if (t->descriptors.attempt.table && result>=0)
+        atomic_store_explicit(&t->descriptors.attempt.published,(int)result,memory_order_relaxed);
+    if (!shield(t)) return;
     if (md_syscall_restarting(result) && !set_stopped_result(t,RESTART_SIGNAL)) return;
-    t->phase=DISPATCHING; resume(t->pid,0);
+    selector_resume(t,DISPATCHING,MD_TASK_CALL_EXIT);
 }
 
 void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct rusage *usage) {
@@ -2204,7 +2335,7 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
     if (((t->phase==RESULT_REPLAY_ENTRY) || (t->phase==RESULT_REPLAY_EXIT)) && fs_result_exit(t,pid)) return;
     if ((t->fs.direct==DIRECT_ADMIT) && fs_direct_exit(t,pid)) return;
     if (((t->phase==PROCESS_INIT_ENTRY) || (t->phase==PROCESS_INIT_EXIT) || (t->phase==PROCESS_OBSERVING)) && task_process_exit(t,pid)) return;
-    if ((t->descriptors.running) && descriptors_native_exit(t,pid)) return;
+    if (t->descriptors.running && descriptors_native_exit(t)) return;
     if (interrupted_operation(t)) return;
     if (((t->phase==DEBUG_WAIT_ENTRY) || (t->phase==DEBUG_WAIT_EXIT) || (t->phase==DEBUG_PARK_ENTRY) || (t->phase==DEBUG_PARK_EXIT)) && debug_wait_exit(t,pid)) return;
     if (t->phase==IDLE) {
@@ -2293,7 +2424,18 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
         t->phase = IDLE; resume(pid, 0); return;
     }
     if (((t->phase == EXPORT_ENTRY) || (t->phase == EXPORT_RETURN || t->phase == EXPORT_NOTIFY)) && fs_export_exit(t,pid)) return;
-    if (t->phase==NATIVE_WAIT) { t->phase=IDLE; resume(pid,0); return; }
+    if (t->phase==NATIVE_WAIT) {
+        /* There is no result to read here. SIGKILL can replace the collected
+         * syscall exit with a still-unreported EXIT; CONT would consume it. */
+        if (task_exit_option(t)) {
+            int displaced=md_task_stop_displaced(checkpoints.trace,pid);
+            if (displaced) {
+                tracee_stop_error(t,displaced>0 ? ESRCH : -displaced,"native-wait-exit");
+                return;
+            }
+        }
+        t->phase=IDLE; resume(pid,0); return;
+    }
     if (t->phase == OBSERVING) {
         struct user_pt_regs regs;
         if (!registers(pid, &regs)) return;
@@ -2337,8 +2479,7 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
             memory_kernel_complete(t,(long)regs.regs[0]);
         }
         t->memory_op.arguments_only=0;
-        if (t->descriptors.deferred_selector) { selector_deferred_complete(t,0); return; }
-        t->phase = IDLE; resume(pid, 0); return;
+        selector_resume(t,IDLE,MD_TASK_CALL_EXIT); return;
     }
     if (t->phase!=EXECUTING) {
         struct user_pt_regs unexpected;
@@ -2426,6 +2567,7 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
         CHECK(process_vm_readv(pid, &local, 1, &remote, 1, 0) == sizeof(received));
         CHECK(received.magic == MD_INTERCEPTION_MAGIC && received.size == sizeof(received)
             && received.ready == checkpoint && received.copy_end > received.copy_begin);
+        if (abi.magic && (int)regs.regs[0]<0) received.ordered_fd_flags=abi.ordered_fd_flags;
         CHECK(!abi.magic || !memcmp(&abi, &received, sizeof(abi)));
         abi = received;
         checkpoints.begin=abi.code_begin; checkpoints.end=abi.code_end;
@@ -2454,6 +2596,7 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
             regs.regs[0]|=MD_INTERCEPTION_MACHINE;
         if (statistics) regs.regs[0]|=MD_INTERCEPTION_STATISTICS;
         if (md_host_logical_sigsys()) regs.regs[0]|=MD_INTERCEPTION_HOST_POLICY;
+        if (abi.ordered_fd_flags) regs.regs[0]|=MD_INTERCEPTION_ORDERED_FD_FLAGS;
         if (!set_registers(pid, &regs)) return;
         describe_process(pid, 0);
         SUPERVISOR_TRACE("PROBE guest image ready pid=%d\n", pid); resume(pid, 0);

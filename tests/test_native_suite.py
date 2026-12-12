@@ -110,9 +110,20 @@ def check_profile(build, root, layout, native_reserve, profile, entry, options):
         output = suite.command([*launch, *suite.run(store, '--bind-create', str(metadata), '/native-metadata',
             '--', '/bin/resource-guest', 'native-metadata', '/native-metadata')])
         assert 'PASS native metadata:' in output
+        output = suite.command([*launch, *suite.run(store, '--user', '0:0', '--', '/bin/resource-guest',
+                                                   'mount-monitor')])
+        assert 'PASS mount monitor:' in output, output
+        for mode in ('--exclusive', '--exclusive-filtered'):
+            output = suite.command([*launch, *suite.run(store, '--user', '0:0', '--', '/bin/readiness', mode)])
+            assert 'PASS mixed epoll: exclusive FIFO and signalfd' in output, output
+            if mode == '--exclusive-filtered':
+                assert 'PASS readiness selector admission' in output, output
         for case in ('modern-mount', 'modern-mount-filtered', 'modern-mount-denied'):
             output = suite.command([*launch, *suite.run(store, '--', '/bin/libshroot_guest_guest_policy.so', case)])
             assert 'PASS modern mount:' in output, output
+        output = suite.command([*launch, *suite.run(store, '--', '/bin/libshroot_guest_guest_policy.so',
+                                                   'listener-interrupt')])
+        assert 'PASS listener ' in output, output
         suite.command([*launch, *suite.guest(store, '--', '/bin/client-guest', 'exit42')], expected=42)
         if profile == 'native' and native_reserve == 0:
             suite.command(suite.guest(store, '--', '/bin/client-guest', 'reserve-large-range'))
@@ -159,6 +170,7 @@ def main():
         archive = root / 'rootfs.tar.gz'
         binaries = [] if args.launch_policy_only else [
             (build / 'libshroot_guest_resource_guest.so', 'bin/resource-guest'),
+            (build / 'libshroot_guest_readiness_guest.so', 'bin/readiness'),
             (build / 'libshroot_guest_guest_policy.so', 'bin/libshroot_guest_guest_policy.so')]
         archive_fixture(build, archive, binaries=binaries, timeout=args.wall_timeout(30))
         layout = root / 'layout'

@@ -217,13 +217,13 @@ def main():
                     '\n'.join(args.property)]
         command += ['/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
         suite.command(command, timeout=110)
-        result = suite.command(['/system/bin/cat', suite.base + '/result'])
+        result = suite.command(['cat', suite.base + '/result'])
         assert 'PASS systemd PID1' in result
         suite.report['passed'] = True
     finally:
         try:
             for name in ('services.log', 'oneshot.log', 'notify.log', 'fdstore.log', 'fdstore-restored', 'user.log', 'user-service.log', 'result'):
-                suite.command(['/system/bin/sh', '-c', 'test ! -f "$1" || tail -100 "$1"',
+                suite.command([suite.executor.shell, '-c', 'test ! -f "$1" || tail -100 "$1"',
                                'systemd-log', suite.base + '/' + name])
             if args.trace:
                 suite.download(suite.base + '/trace.log',

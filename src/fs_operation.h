@@ -46,6 +46,7 @@ static inline int md_fs_operation_value(unsigned operation) {
         || operation==MD_FS_BPF || operation==MD_FS_LANDLOCK;
 }
 enum { MD_FS_STAT_MOUNT = 1, MD_FS_STAT_CANONICAL = 2 };
+enum { MD_FS_FDINFO_ORDERED_FLAGS = 1 };
 /* A proc magic-link description may name another mount tree. It is display
  * text, not an executable identity or a path known to resolve in the caller. */
 enum { MD_FS_PATH_DISPLAY = 1 };
@@ -92,6 +93,8 @@ struct md_fs_request {
     /* OPEN(O_PATH|O_NOFOLLOW) may use operand 1 for a caller-captured proc
      * link on a protected-path retry. The walker verifies its exact leaf. */
     int directory[2];
+    /* Worker-only path selection, never part of a public file description. */
+    unsigned lookup_flags;
     /* Optional store-local object operand, mutually exclusive with a descriptor.
      * The filesystem owner opens/releases it; no temporary guest FD is needed. */
     const char *object[2];
@@ -101,9 +104,9 @@ struct md_fs_request {
     /* Optional trusted provenance for the already captured base descriptors.
      * RPC peers cannot supply pointers or claim another task's mount view. */
     const struct md_fs_anchor *origin[2];
-    /* Internal fdinfo provenance for an authorized, ordinary target carrier.
-     * Not a wire operand. The proc entry can outlive replacement of this slot. */
-    struct { int task, number; } fdinfo_slot;
+    /* Subject of matching task-captured proc operands, never a wire field.
+     * native_origin is set only when the target carrier was proven under its turn. */
+    struct { int task, number, native_origin; } fdinfo_slot;
     /* Captured typed authority, never decoded from wire pointers or carrier
      * inodes. Its owning descriptor object lives through worker completion. */
     struct md_control_file control;
@@ -116,6 +119,9 @@ struct md_fs_request {
     int64_t offset;
     struct md_fs_attributes attributes;
 };
+static inline unsigned md_fs_lookup_flags(const struct md_fs_request *q) {
+    return q->flags|q->lookup_flags;
+}
 /* Validated, adapter-owned strings; descriptor capture remains transport-owned. */
 int md_fs_request_validate(const struct md_fs_request *);
 const char *md_fs_operation_name(unsigned);
@@ -166,6 +172,9 @@ struct md_fs_output {
     /* Opt-in: a checked existing regular file may return one owned O_PATH
      * anchor instead of a data FD. Completion is explicitly MD_OPEN_PLAN. */
     int native_open_plan;
+    /* A path result is a private pin; the recipient opens its own O_PATH
+     * description with the request's publication flags. */
+    int reopens_path;
     /* Worker-owned unpublished creation. No pointer crosses a wire protocol. */
     struct md_inode_birth **birth;
     int (*control)(void *,const struct md_control_file_ops *,void *,const struct md_identity *,int,struct md_fs_anchor *);

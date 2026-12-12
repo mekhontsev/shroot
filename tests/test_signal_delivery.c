@@ -138,25 +138,46 @@ static uintptr_t pc(pid_t pid) {
     assert(!ptrace(PTRACE_GETREGSET,pid,(void *)NT_PRSTATUS,&io));
     return regs.pc;
 }
-static void deferred_stop(int inject) {
-    fprintf(stderr,"signal delivery: deferred stop inject=%d\n",inject);
+static const int blocked_signals[]={SIGURG,SIGWINCH,SIGCHLD};
+static void check_pending(pid_t pid,unsigned expected) {
+    siginfo_t pending[sizeof(blocked_signals)/sizeof(*blocked_signals)+1];
+    struct ptrace_peeksiginfo_args args={.nr=sizeof(pending)/sizeof(*pending)};
+    long count=ptrace(PTRACE_PEEKSIGINFO,pid,&args,pending);
+    if (count!=expected) fprintf(stderr,"signal delivery: expected %u pending, got %ld\n",expected,count);
+    assert(count==expected);
+    for (unsigned i=0;i<expected;++i) {
+        assert(pending[i].si_signo==blocked_signals[i] && pending[i].si_code==SI_TKILL);
+        assert(pending[i].si_pid==pid && pending[i].si_uid==getuid());
+    }
+}
+static void deferred_stop(int inject,unsigned pending,int race) {
+    fprintf(stderr,"signal delivery: deferred stop inject=%d pending=%u race=%d\n",inject,pending,race);
     int channel[2]; assert(!pipe(channel));
     pid_t pid=fork(); assert(pid>=0);
     if (!pid) {
         close(channel[1]);
         uint64_t mask=UINT64_C(1)<<(SIGURG-1),inherited=0;
+        for (unsigned i=0;i<pending;++i) mask|=UINT64_C(1)<<(blocked_signals[i]-1);
         assert(!syscall(SYS_rt_sigprocmask,SIG_BLOCK,&mask,&inherited,8));
         mask|=inherited;
         char byte; assert(read(channel[0],&byte,1)==1);
+        for (unsigned i=0;i<pending;++i) assert(!syscall(SYS_tkill,syscall(SYS_gettid),blocked_signals[i]));
         assert(!syscall(SYS_tkill,syscall(SYS_gettid),SIGSTOP));
         uint64_t observed=0;
         assert(!syscall(SYS_rt_sigprocmask,SIG_SETMASK,NULL,&observed,8) && observed==mask);
+        for (unsigned i=0;i<pending+race;++i) {
+            uint64_t one=UINT64_C(1)<<(blocked_signals[i]-1);
+            siginfo_t info;
+            assert(syscall(SYS_rt_sigtimedwait,&one,&info,&(struct timespec){0},8)==blocked_signals[i]);
+            assert(info.si_code==SI_TKILL && info.si_pid==getpid() && info.si_uid==getuid());
+        }
         _exit(0);
     }
     close(channel[0]);
     assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)PTRACE_O_EXITKILL));
     assert(write(channel[1],"s",1)==1); close(channel[1]);
     int status; assert(waitpid(pid,&status,0)==pid && status==((SIGSTOP<<8)|0x7f));
+    if (pending) check_pending(pid,pending);
     siginfo_t original; assert(!ptrace(PTRACE_GETSIGINFO,pid,NULL,&original));
     struct md_signal_delivery q={0};
     assert(!md_signal_delivery_defer_stop(&q,&original) && q.stopping);
@@ -166,9 +187,21 @@ static void deferred_stop(int inject) {
     assert(waitpid(pid,&status,0)==pid && (unsigned)status>>16==PTRACE_EVENT_STOP);
     assert(!md_signal_delivery_publish(&q,pid,pid) && q.active);
     assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
-    assert(waitpid(pid,&status,0)==pid && status==((SIGURG<<8)|0x7f));
+    assert(waitpid(pid,&status,0)==pid && WIFSTOPPED(status) && !((unsigned)status>>16));
+    if (!pending) assert(WSTOPSIG(status)==SIGURG);
     int deliver=0;
-    assert(md_signal_delivery_event(&q,pid,SIGURG,&deliver)==MD_SIGNAL_RESTORED);
+    if (race) {
+        /* Model a private SIGURG winning the enqueue after the pending
+         * scan. Use a real blocked requeue and real debugger stops. */
+        siginfo_t urgent={.si_signo=SIGURG,.si_code=SI_TKILL,.si_pid=pid,.si_uid=getuid()};
+        assert(!ptrace(PTRACE_SETSIGINFO,pid,NULL,&urgent));
+        assert(md_signal_delivery_event(&q,pid,SIGURG,&deliver)==MD_SIGNAL_CARRIER);
+        assert(deliver==SIGURG && q.active && q.stopping && pc(pid)==stopped);
+        assert(!ptrace(PTRACE_CONT,pid,NULL,(void *)(intptr_t)deliver));
+        assert(waitpid(pid,&status,0)==pid && WIFSTOPPED(status) && !((unsigned)status>>16));
+    }
+    assert(md_signal_delivery_event(&q,pid,WSTOPSIG(status),&deliver)==MD_SIGNAL_RESTORED);
+    if (pending || race) check_pending(pid,pending+race);
     assert(deliver==SIGSTOP && !q.stopping && !q.active && !md_signal_delivery_pending(&q));
     siginfo_t restored; assert(!ptrace(PTRACE_GETSIGINFO,pid,NULL,&restored));
     assert(restored.si_signo==SIGSTOP && restored.si_code==original.si_code
@@ -199,7 +232,9 @@ static void child(unsigned round,int traced) {
     }
     if (traced) {
         assert(!ptrace(PTRACE_TRACEME,0,NULL,NULL));
-        if (round==1) assert(!raise(SIGURG));
+        /* This control requires SI_TKILL. libc raise() can instead queue
+         * siginfo, which has different sender and quota semantics. */
+        if (round==1) assert(!syscall(SYS_tgkill,getpid(),syscall(SYS_gettid),SIGURG));
         assert(!syscall(SYS_tgkill,getpid(),syscall(SYS_gettid),SIGSTOP));
         if (round==6) {
             struct sock_filter code[]={
@@ -219,7 +254,10 @@ static void child(unsigned round,int traced) {
             assert(!syscall(SYS_rt_sigprocmask,SIG_SETMASK,NULL,&observed,8));
             assert(!!(observed&changed)==(round==7));
         }
-    } else assert(!raise(SIGUSR1) && !raise(SIGTRAP));
+    } else {
+        assert(!syscall(SYS_tgkill,getpid(),syscall(SYS_gettid),SIGUSR1));
+        assert(!syscall(SYS_tgkill,getpid(),syscall(SYS_gettid),SIGTRAP));
+    }
     unsigned count=round==1 || round==3 ? 3 : 2;
     uint64_t seen=0;
     int fd=round==2 || round==3 ? signalfd(-1,&set,SFD_CLOEXEC|SFD_NONBLOCK) : -1;
@@ -256,7 +294,10 @@ static void child(unsigned round,int traced) {
     _exit(0);
 }
 int main(void) {
-    deferred_stop(0); deferred_stop(1);
+    deferred_stop(0,0,0); deferred_stop(1,0,0);
+    deferred_stop(0,1,0); deferred_stop(1,2,0);
+    deferred_stop(0,3,0);
+    deferred_stop(0,0,1);
     coalesced_kernel_signal(SIGALRM,SI_KERNEL);
     coalesced_kernel_signal(SIGCHLD,CLD_EXITED);
     coalesced_kernel_signal(SIGIO,POLL_IN);
@@ -277,6 +318,7 @@ int main(void) {
         if (!pid) child(round,1);
         int status;
         assert(waitpid(pid,&status,0)==pid && WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
+        if (round==1) check_pending(pid,1);
         if (round==4 || round==5) {
             assert(!ptrace(PTRACE_SETOPTIONS,pid,NULL,(void *)PTRACE_O_TRACESYSGOOD));
             for (unsigned i=0;i<(round==4 ? 2u : 1u);++i) {
@@ -340,7 +382,11 @@ int main(void) {
             assert(q.active && ++stops<=2);
             int deliver=0;
             int owned=md_signal_delivery_event(&q,pid,WSTOPSIG(status),&deliver);
-            assert(owned==(stops<2 ? MD_SIGNAL_CARRIER : MD_SIGNAL_RESTORED));
+            int expected=stops<2 ? MD_SIGNAL_CARRIER : MD_SIGNAL_RESTORED;
+            if (owned!=expected)
+                fprintf(stderr,"signal delivery round=%u stop=%u status=%#x owned=%d expected=%d deliver=%d active=%d mask=%#llx\n",
+                    round,stops,status,owned,expected,deliver,q.active,(unsigned long long)q.mask);
+            assert(owned==expected);
             if (owned==MD_SIGNAL_RESTORED) {
                 siginfo_t restored;
                 assert(!ptrace(PTRACE_GETSIGINFO,pid,NULL,&restored));

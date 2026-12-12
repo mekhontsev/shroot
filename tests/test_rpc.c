@@ -826,6 +826,41 @@ static void reply_framing(void) {
     CHECK(!close(pair[0]) && !close(pair[1]) && fd_count(getpid())==before);
     puts("PASS RPC framing: a missing continuation times out; an oversized metadata frame is rejected immediately");
 }
+static void directory_cookie_reply(void) {
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair));
+    struct md_fs_request q={.operation=MD_FS_GETDENTS,.directory={3,-1},.capacity=PATH_MAX};
+    struct md_fs_reply reply={.magic=MD_FS_MAGIC,.version=MD_FS_VERSION};
+    /* A new native cookie can precede a previously mapped one after insertion.
+     * Fix the wire input so this does not depend on host directory ordering. */
+    size_t first=md_directory_record_write(reply.data,q.capacity,"a",1,11,0x60000002,DT_REG);
+    CHECK(first);
+    size_t second=md_directory_record_write(reply.data+first,q.capacity-first,"b",1,12,0x60000001,DT_REG);
+    CHECK(second);
+    reply.size=first+second;
+    struct md_fs_rights none={0};
+    union { struct md_fs_reply_view view; char bytes[offsetof(struct md_fs_reply,data)+PATH_MAX]; } received;
+    struct md_fs_response out={.delivery=MD_FS_UNCONFIRMED,.result.fd=-1};
+    size_t bytes=offsetof(struct md_fs_reply,data)+reply.size;
+    CHECK(md_fs_send(pair[1],&reply,bytes,&none)==(long)bytes);
+    CHECK(!md_fs_receive_reply(pair[0],5000,&q,&out,&received.view,0,NULL,NULL));
+    CHECK(out.delivery==MD_FS_REPLIED && !out.result.error && out.result.fd==-1);
+    CHECK(out.result.size==reply.size && !memcmp(out.data,reply.data,reply.size));
+
+    /* Reject invalid or stalled cursors, and a short dirent in a complete frame. */
+    const struct { int64_t next; size_t trim; } faults[]={{0,0},{-1,0},{0x60000002,0},{0x60000001,1}};
+    for (size_t i=0;i<sizeof(faults)/sizeof(*faults);i++) {
+        CHECK(md_directory_record_write(reply.data+first,q.capacity-first,"b",1,12,faults[i].next,DT_REG)==second);
+        reply.size=first+second-faults[i].trim;
+        bytes=offsetof(struct md_fs_reply,data)+reply.size;
+        out.delivery=MD_FS_UNCONFIRMED;
+        CHECK(md_fs_send(pair[1],&reply,bytes,&none)==(long)bytes);
+        CHECK(md_fs_receive_reply(pair[0],5000,&q,&out,&received.view,0,NULL,NULL)==-EPROTO);
+        CHECK(out.delivery==MD_FS_UNCONFIRMED);
+    }
+    close(pair[0]); close(pair[1]);
+    puts("PASS RPC getdents: descending cookies preserved, truncated record rejected");
+}
 static void deferred_reply(void) {
     for (unsigned fault=0;fault<4;++fault) {
         char endpoint[96]; snprintf(endpoint,sizeof(endpoint),"md-fs-deferred-rpc-%d-%u",getpid(),fault);
@@ -1538,6 +1573,7 @@ static void service_lifecycle(void) {
     puts("PASS filesystem loop lifecycle: readiness order, shared work, pause, stop priority and borrowed resources");
 }
 static void transport_contract(void) {
+    directory_cookie_reply();
     deferred_reply();
     for (enum reply_fault fault = UNEXPECTED_FD; fault < REPLY_FAULT_COUNT; fault++) {
         printf("Checking RPC reply fault %u/%u\n", fault+1, REPLY_FAULT_COUNT);

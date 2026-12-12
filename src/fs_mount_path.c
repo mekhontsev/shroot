@@ -18,27 +18,36 @@ void md_view_location_close(struct md_view_location *p) {
     p->parent = p->fd = -1;
 }
 static int duplicate(int fd) { int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3); return copy < 0 ? -errno : copy; }
-int md_view_descriptor(struct md_filesystem *fs, int fd, const struct md_fs_anchor *origin,
+int md_view_descriptor_authority(struct md_filesystem *fs,int fd,const struct md_fs_anchor *origin,
         struct md_view_location *out) {
     *out=(struct md_view_location){.parent=-1,.fd=-1};
-    if (origin && origin->child) return -EOPNOTSUPP;
-    int r=origin ? md_view_anchor_check(fs,fd,origin) : 0;
-    if (r) return r;
-    struct md_mount_namespace *view=origin ? origin->view : fs->mounts;
-    struct md_view_mount *mount=origin ? origin->mount : view ? &view->base : NULL;
-    if (!origin) {
-        struct md_view_object *object=NULL;
-        r=md_view_identity(fs,fd,&object);
-        if (!r) mount=object->mount;
-        else if (r==-EXDEV) {
-            char id[33];
-            r=md_inode_object_id(fs->store,fd,id);
-        }
+    if (origin) {
+        /* A virtual child's descriptor names its parent, never the child.
+         * An explicit native origin must not acquire policy by inode match. */
+        if (origin->child) return -EOPNOTSUPP;
+        int r=md_view_anchor_check(fs,fd,origin);
+        if (r) return r;
+        out->view=origin->view; out->mount=origin->mount;
+        return 0;
+    }
+    struct md_view_object *object=NULL;
+    int r=md_view_identity(fs,fd,&object);
+    if (r==-EXDEV) {
+        char id[33];
+        r=md_inode_object_id(fs->store,fd,id);
     }
     if (r) return r;
-    out->fd=duplicate(fd);
-    if (out->fd<0) { r=out->fd; out->fd=-1; return r; }
-    out->view=view; out->mount=mount;
+    out->view=fs->mounts;
+    out->mount=object ? object->mount : fs->mounts ? &fs->mounts->base : NULL;
+    return 0;
+}
+int md_view_descriptor(struct md_filesystem *fs, int fd, const struct md_fs_anchor *origin,
+        struct md_view_location *out) {
+    int r=md_view_descriptor_authority(fs,fd,origin,out);
+    if (r) return r;
+    int copy=duplicate(fd);
+    if (copy<0) return copy;
+    out->fd=copy;
     return 0;
 }
 int md_view_task_path(struct md_filesystem *fs, int fd, const char *name, const char *tail,
@@ -152,11 +161,14 @@ static int point_fd(struct path_walk *w,struct path_point *p) {
 }
 static int observe(struct path_walk *w,struct md_mount_namespace *view,struct md_view_mount *mount,
         struct path_point *point,struct md_view_observer *observer,int *error) {
-    if (!observer || !md_view_inode(mount)) return 0;
+    if (!observer || !observer->complete || !md_view_inode(mount)) return 0;
     *error=walk_select(w,view,mount);
     if (!*error) *error=point_logical(w,point);
     if (!*error) *error=observer->complete(observer->context,w->scope.store,mount,&point->node,&point->identity);
     observer->completed=1; return 1;
+}
+static int plain_native(const struct md_view_mount *mount) {
+    return mount && mount->backing==MD_MOUNT_NATIVE && !mount->provider && !mount->file.ops && !mount->cgroup;
 }
 static int component(struct path_walk *w,struct md_mount_namespace *view,
         struct md_view_mount *mount,struct path_point *current,const char *name,
@@ -192,7 +204,18 @@ static int component(struct path_walk *w,struct md_mount_namespace *view,
         if (!r) r=md_file_permissions(&st,X_OK,w->fs->store->identity);
         if (r) return r;
     }
-    int fd=openat(current->fd,name,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+    int flags=O_PATH|O_NOFOLLOW|O_CLOEXEC;
+    int directory=*tail=='/' && plain_native(mount);
+    int fd=openat(current->fd,name,flags|(directory ? O_DIRECTORY : 0));
+    if (fd<0 && directory && errno==ENOTDIR) {
+        /* Lookup must not open a non-directory just to reject descent. A
+         * link or a covered dentry can still lead to a guest directory. */
+        struct stat st;
+        if (fstatat(current->fd,name,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
+        if (!S_ISLNK(st.st_mode) && !S_ISDIR(st.st_mode) && !md_view_mount_lookup(view,mount,&st))
+            return -ENOTDIR;
+        fd=openat(current->fd,name,flags);
+    }
     return point_native(next,fd<0 ? -errno : fd);
 }
 static int enter(struct md_mount_namespace *view,
@@ -204,7 +227,7 @@ static int enter(struct md_mount_namespace *view,
         if (!m) return 0;
         if (depth>tree->count) return -ELOOP;
         if (resolve & RESOLVE_NO_XDEV) return -EXDEV;
-        int copy = duplicate(m->source);
+        int copy = duplicate(md_mount_fd(m->source));
         if (copy < 0) return copy;
         point_close(p); *mount=m;
         int r=point_native(p,copy);
@@ -233,7 +256,7 @@ static int parent(struct path_walk *w, struct md_mount_namespace *view,
                 && md_view_same(&st,&fs->native_root->identity)) { clamped=1; break; }
         if ((*mount)->detached) { clamped=1; break; }
         if (resolve&RESOLVE_NO_XDEV) return -EXDEV;
-        fd=(*mount)->target; st=(*mount)->guest; *mount=(*mount)->parent;
+        fd=md_mount_fd((*mount)->target); st=(*mount)->guest; *mount=(*mount)->parent;
     }
     if (fd<0) {
         int r=point_fd(w,current);
@@ -404,6 +427,39 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
                 r=native && (resolve&MD_VIEW_TASK_PATH)
                     ? md_view_task_path(fs,current.fd,name,todo,resolve,0) : 0;
                 if (r==-EREMOTE && md_view_nosymfollow(mount)) r=-EOPNOTSUPP;
+                int plain=plain_native(mount);
+                if (!r && plain && !strcmp(name,".") && (!last || (observer && observer->native))) {
+                    /* "." searches the directory but does not select a new
+                     * object. Reopening it leaks OPEN/CLOSE to inotify. */
+                    struct stat st;
+                    if (fstatat(current.fd,".",&st,AT_SYMLINK_NOFOLLOW)) { r=-errno; break; }
+                    if (!last) continue;
+                    r=observer->native(observer->context,mount,&st);
+                    observer->completed=1;
+                    break;
+                }
+                if (!r && last && !trailing && plain
+                        && observer && (observer->native || observer->native_dentry)
+                        && strcmp(name,"..") && strcmp(name,".")) {
+                    /* A name operation needs its parent, not an open child.
+                     * Mount crossings and followed links still take the full walk. */
+                    struct stat st;
+                    if (fstatat(current.fd,name,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
+                    else if (!(S_ISLNK(st.st_mode) && follow>0)
+                            && !md_view_mount_lookup(view,mount,&st)) {
+                        if (observer->native) {
+                            r=observer->native(observer->context,mount,&st);
+                            observer->completed=1;
+                            break;
+                        }
+                        if (!md_view_same(&st,&mount->native) && !md_view_mount_children(view,mount)) {
+                            out->parent=current.fd; current.fd=-1;
+                            out->view=view; out->mount=mount; strcpy(out->name,name);
+                            out->captured_metadata=st; out->metadata_captured=1;
+                            break;
+                        }
+                    }
+                }
                 if (!r) r=component(&walk,view,mount,&current,name,todo,0,&next);
             }
         }
@@ -413,8 +469,8 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
             if (!r) r=md_view_anchor_pin(fs,view,mount,current.fd,&current.identity,&pins[0]);
             if (!r && boundary_fd>=0)
                 r=md_view_anchor_duplicate(fs,boundary_view,boundary_mount,boundary_fd,&pins[1]);
-            if (!r && next_mount!=mount && next_mount && next_mount->source>=0)
-                r=md_view_anchor_duplicate(fs,view,next_mount,next_mount->source,&pins[2]);
+            if (!r && next_mount!=mount && next_mount && next_mount->source)
+                r=md_view_anchor_duplicate(fs,view,next_mount,md_mount_fd(next_mount->source),&pins[2]);
             struct md_view_walk_pending *p=resume;
             if (!r && !p) { p=calloc(1,sizeof(*p)); if (!p) r=-ENOMEM; }
             if (!r) {

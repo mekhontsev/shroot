@@ -15,11 +15,13 @@
 #include <sys/mman.h>
 
 static int valid_entries(const char *data, size_t size) {
+    /* A cookie identifies a resume point, not the entry's sort position.
+     * Native positions can acquire mapped IDs in a different scan order. */
     int64_t previous = 0;
     while (size) {
         struct md_directory_entry entry;
         size_t length=md_directory_record_read(data,size,&entry);
-        if (!length || length>NAME_MAX || entry.next<=previous) return 0;
+        if (!length || length>NAME_MAX || entry.next<=0 || entry.next==previous) return 0;
         previous = entry.next; data += entry.size; size -= entry.size;
     }
     return 1;

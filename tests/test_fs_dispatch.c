@@ -2281,6 +2281,7 @@ static void buffer_export_lifetime(const char *store) {
 }
 void md_test_ipc_peer_worker(const char *);
 void md_test_ipc_origins(const char *);
+void md_test_ipc_origin_admission(const char *);
 void md_test_ipc_origin_child(const char *,int,unsigned);
 void md_test_ipc_origin_guest(const char *,const char *);
 void md_test_namespace_broker(const char *);
@@ -2368,6 +2369,7 @@ int main(int argc, char **argv) {
     if (argc==3 && !strcmp(argv[1],"--broker-identity")) { md_test_broker_identity(argv[2]); return 0; }
     if (argc==3 && !strcmp(argv[1],"--ipc-peer")) { md_test_ipc_peer_worker(argv[2]); return 0; }
     if (argc==3 && !strcmp(argv[1],"--ipc-origins")) { md_test_ipc_origins(argv[2]); return 0; }
+    if (argc==3 && !strcmp(argv[1],"--ipc-origin-admission")) { md_test_ipc_origin_admission(argv[2]); return 0; }
     if (argc==5 && !strcmp(argv[1],"--ipc-origin-child")) { md_test_ipc_origin_child(argv[2],atoi(argv[3]),(unsigned)atoi(argv[4])); return 0; }
     if (argc==4 && !strcmp(argv[1],"--ipc-origin-guest")) { md_test_ipc_origin_guest(argv[2],argv[3]); return 0; }
     if (argc==9 && !strcmp(argv[1],"--receiver")) { map_receiver(argv); return 99; }

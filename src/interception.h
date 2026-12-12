@@ -84,16 +84,17 @@ struct md_interception_abi {
     uintptr_t task_abort_return;
     uintptr_t compare_exchange, exchanged;
     uintptr_t signal_entry, signal_entry_committed, signal_entry_end;
-    unsigned host_policy,filesystem_endpoint;
+    unsigned host_policy,filesystem_endpoint,ordered_fd_flags;
 };
 long md_guest_buffer_admit(unsigned purpose);
+long md_guest_channel_result(unsigned purpose,long result);
 struct md_task_call_arguments;
 long md_guest_buffer_replay(const struct md_task_call_arguments *);
 void md_cooperative_revoke(void);
 extern uintptr_t md_cooperative_registration;
 
 enum { MD_INTERCEPTION_COOPERATIVE=1, MD_INTERCEPTION_MACHINE=2, MD_INTERCEPTION_STATISTICS=4,
-    MD_INTERCEPTION_HOST_POLICY=8 };
+    MD_INTERCEPTION_HOST_POLICY=8, MD_INTERCEPTION_ORDERED_FD_FLAGS=16 };
 /* Returns admitted entry capabilities, or a negative errno. */
 int md_interception_install(int inherited);
 int md_cooperative_routes_init(const struct md_interception_abi *);
@@ -101,6 +102,7 @@ long md_shm_dispatch(long, const unsigned long *);
 long md_ipc_dispatch(long, const unsigned long *);
 long md_pid_filter_install(void);
 int md_interception_map_image(int fd);
+long md_interception_take_image(unsigned kind);
 __attribute__((noreturn)) void md_interception_enter_image(uintptr_t entry, uintptr_t stack,
     const void *image, void *aux, unsigned count, int machine);
 #endif

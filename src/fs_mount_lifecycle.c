@@ -79,10 +79,10 @@ static int target_removed(struct md_filesystem *fs,const struct md_view_mount *m
                 if (r) md_fs_storage_leave(scope);
             }
         }
-        if (!r) r=md_inode_fstat(scope->store,m->target,&st);
+        if (!r) r=md_inode_fstat(scope->store,md_mount_fd(m->target),&st);
     } else {
         r=finish_snapshot(scope,0);
-        if (!r && fstat(m->target,&st)) r=-errno;
+        if (!r && fstat(md_mount_fd(m->target),&st)) r=-errno;
     }
     /* proc dentries can lose their task before their retained target FD is
      * released. ENOENT and an unlinked inode both retire that placement. */

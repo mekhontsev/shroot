@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run prepared userspace through the shared Android executor fixtures."""
 import argparse
-from fixture_executor import FixtureExecutor
+from fixture_executor import FILTER_OBSERVER, FixtureExecutor, filter_observer_prefix
 import io
 import json
 from pathlib import Path
@@ -57,10 +57,10 @@ def main():
             # Android executes immutable APK ELF files, not writable imported copies.
             for target in ['libshroot_guest_' + name + '.so' for name in ('supervisor', 'bootstrap', 'run', 'service', 'image')] + \
                     ['md-command-test', 'md-capabilities-test', 'md-lifecycle-test', 'md-sockets-test']:
-                packaged = ('libshroot_guest_capabilities.so' if target == 'md-capabilities-test' else
+                packaged = (FILTER_OBSERVER if target == 'md-capabilities-test' else
                             'libshroot_guest_prepared_' + target[3:].replace('-', '_') + '.so'
                             if target.startswith('md-') else target)
-                source = args.native_build / ('libshroot_guest_capabilities.so' if target == 'md-capabilities-test' else target)
+                source = args.native_build / (FILTER_OBSERVER if target == 'md-capabilities-test' else target)
                 remote = root + '/' + target
                 executor.upload(source, remote, packaged_name=packaged)
                 check('admit immutable ' + target, shlex.join(['ln', '-sf', executor.native_path(remote), remote]))
@@ -131,7 +131,7 @@ def main():
         check("explicit Unix routes survive exec and environment replacement", "timeout 60 " + root
               + "/md-sockets-test routes " + root + "/rootfs",
               contains="PASS socket routes: independent connections, shell/exec/env-i, credentials, SCM_RIGHTS and shared mmap")
-        observe = root + "/md-capabilities-test --observe-filters "
+        observe = shlex.join(filter_observer_prefix(executor, 'md-capabilities-test')) + ' '
         check("namespace signal, stack and exec regressions", "timeout 90 " + observe + namespace
               + "/usr/bin/md-exec-fixture", contains=["PASS posix_spawn file actions, cwd and full signal mask", "PASS 64 execs"])
         check("namespace path and descriptor extended attributes", "timeout 45 " + namespace

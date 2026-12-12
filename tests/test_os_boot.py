@@ -49,7 +49,6 @@ cat "$1/state"
 systemctl --failed --no-pager
 systemctl list-jobs --no-pager
 systemctl status --no-pager
-journalctl -b --since="@$(cat "$1/started")" -p warning --no-pager > "$1/journal.log"
 systemctl --failed --plain --no-legend | while read -r unit rest; do
     journalctl -b --since="@$(cat "$1/started")" -u "$unit" --no-pager >> "$1/journal.log"
 done
@@ -57,7 +56,7 @@ systemctl show -p ActiveState -p SubState systemd-journald.service dbus.service 
 # Check real service IO, not merely an ActiveState reported by the manager.
 if test "$code" = 0; then
     # A separate shell retains errexit even though its status is tested by if.
-    if /bin/sh -es -- "$1" > "$1/services.log" 2>&1 <<'CHECK'
+    if /bin/sh -exs -- "$1" > "$1/services.log" 2>&1 <<'CHECK'
         systemctl is-active systemd-journald.service dbus.service
         busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ListNames
         marker="md-boot-${1##*/}"
@@ -80,7 +79,7 @@ CHECK
     fi
 fi
 printf '%s\n' "$code" > "$1/result"
-journalctl -b --since="@$(cat "$1/started")" -p warning --no-pager > "$1/journal.log"
+journalctl -b --since="@$(cat "$1/started")" -p warning --no-pager >> "$1/journal.log"
 systemctl exit "$code"
 EOF
 exec /usr/lib/systemd/systemd --system --show-status=yes --crash-shell=no --crash-reboot=no
@@ -171,10 +170,38 @@ def observe_openrc(target):
             assert stat.S_ISFIFO(fifo.stat().st_mode)
             assert os.readlink('/proc/1/exe') == '/sbin/openrc-init'
 
-            def run(*argv):
-                result = subprocess.check_output(argv, stderr=subprocess.STDOUT, text=True)
-                print(result, end='', flush=True)
-                return result
+            def describe(pid):
+                lines = []
+                proc = Path('/proc') / str(pid)
+                for name in ('stat', 'status', 'wchan', 'syscall'):
+                    try:
+                        data = (proc / name).read_text(errors='replace')
+                        if name == 'status':
+                            data = ' '.join(s for s in data.splitlines() if s.startswith('Sig'))
+                        lines.append(name + ' ' + data.strip())
+                    except OSError as error:
+                        lines.append(str(error))
+                return '\n'.join(lines)
+
+            def run(*argv, stopping=None):
+                print('+', *argv, 'pid=' + str(stopping) if stopping else '', flush=True)
+                sample = None
+                with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+                    try:
+                        # EVENT_WAIT: sample a slow stop before OpenRC logs an
+                        # error (which can itself wake syslog). Never retry it.
+                        output, _ = proc.communicate(timeout=1 if stopping else None)
+                    except subprocess.TimeoutExpired:
+                        sample = describe(stopping)
+                        output, _ = proc.communicate()
+                    print(output, end='', flush=True)
+                    if sample:
+                        print('While stopping', stopping, sample, sep='\n', flush=True)
+                    if proc.returncode:
+                        if stopping:
+                            print(describe(stopping), flush=True)
+                        raise subprocess.CalledProcessError(proc.returncode, argv, output)
+                    return output
 
             assert run('rc-status', '--runlevel').strip() == 'default'
             for service in ('syslog', 'crond'):
@@ -185,12 +212,12 @@ def observe_openrc(target):
                 run('rc-service', service, 'status')
                 before = Path('/run/' + ('syslogd' if service == 'syslog' else service) + '.pid')
                 previous = int(before.read_text())
-                run('rc-service', service, 'restart')
+                run('rc-service', service, 'restart', stopping=previous)
                 current = int(before.read_text())
                 assert previous != current
                 assert not Path('/proc/' + str(previous)).exists()
                 run('rc-service', service, 'status')
-                run('rc-service', service, 'stop')
+                run('rc-service', service, 'stop', stopping=current)
                 assert not Path('/proc/' + str(current)).exists()
             run('rc-status', '--all')
             assert not list(Path('/run/openrc/failed').glob('*'))
@@ -224,10 +251,8 @@ def check_systemd_boot(log):
     assert not failures, '\n'.join(failures)
 
 
-def main():
-    from fixture_executor import FixtureExecutor, add_diagnostics_argument, diagnostic_options
-    from test_oci_services import Server, Suite
-    from init_fixture import prepare_init, TRACE_SYSCALLS
+def parse_args(argv=None):
+    from fixture_executor import FixtureExecutor, add_diagnostics_argument
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--store', required=True)
@@ -250,7 +275,7 @@ def main():
     parser.add_argument('--output', type=Path, default=Path('build/os-boot-results'))
     FixtureExecutor.add_argument(parser)
     add_diagnostics_argument(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if any(not re.fullmatch('[a-z][a-z0-9_]*', cap) for cap in args.drop_capability):
         parser.error('capability names must use setpriv lowercase spelling without CAP_')
     if args.init != 'systemd' and args.trace:
@@ -265,7 +290,14 @@ def main():
         parser.error('--binfmt requires systemd')
     if args.networkd_ipv6 and args.init != 'systemd':
         parser.error('--networkd-ipv6 requires systemd')
-    suite = Suite(args.output, args.build, executor=args.executor)
+    return args
+
+
+def run(args, suite):
+    from fixture_executor import diagnostic_options
+    from init_fixture import prepare_init, TRACE_SYSCALLS
+    from test_oci_services import Server
+
     suite.report['store'] = args.store
     suite.report['entryMode'] = args.entry
     suite.report['bootPolicy'] = {'init': args.init, 'dropCapabilities': args.drop_capability,
@@ -370,7 +402,6 @@ printf ':md-boot:E::mdboot::/bin/true:P\\n' > /run/binfmt.d/md-boot.conf
                             '/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
         if args.init == 'systemd':
             boot_log = suite.command(command, timeout=205)
-            check_systemd_boot(boot_log)
         else:
             server = Server(suite, command)
             try:
@@ -397,29 +428,39 @@ printf ':md-boot:E::mdboot::/bin/true:P\\n' > /run/binfmt.d/md-boot.conf
                 finally:
                     server.close()
             boot_log = ''.join(server.log)
-            suite.report['bootLog'] = boot_log
-            if args.init == 'runit':
-                check_runit_boot(boot_log)
+        suite.report['bootLog'] = boot_log
+        if args.init == 'systemd':
+            check_systemd_boot(boot_log)
+        elif args.init == 'runit':
+            check_runit_boot(boot_log)
         result = suite.command(['cat', suite.base + '/result'])
         assert result.strip() == '0', result
-        suite.report['passed'] = True
     except Exception as error:
         suite.report['failure'] = repr(error)
         raise
     finally:
         try:
             for name in ('boot.log', 'services.log', 'stock-services.log', 'journal.log', 'state', 'result'):
-                suite.command(['/system/bin/sh', '-c', 'test ! -f "$1" || tail -200 "$1"',
+                suite.command([suite.executor.shell, '-c', 'test ! -f "$1" || tail -200 "$1"',
                                'boot-log', suite.base + '/' + name])
             if args.trace:
                 suite.download(suite.base + '/boot.trace',
                                          args.output / (suite.report['id'] + '.trace'))
         finally:
-            try:
-                if created:
-                    suite.command(prefix + ['--', '/bin/rmdir', target])
-            finally:
-                suite.finish()
+            if created:
+                suite.command(prefix + ['--', '/bin/rmdir', target])
+    suite.report['passed'] = True
+
+
+def main():
+    from test_oci_services import Suite
+
+    args = parse_args()
+    suite = Suite(args.output, args.build, executor=args.executor)
+    try:
+        run(args, suite)
+    finally:
+        suite.finish()
 
 
 if __name__ == '__main__':

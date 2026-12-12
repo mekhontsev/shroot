@@ -1,12 +1,15 @@
 #define _GNU_SOURCE
 #include <limits.h>
 #include "proc_fdinfo.h"
+#include "proc_file.h"
 #include "fs_engine.h"
 #include "fs_control.h"
 #include "fs_mounts.h"
 #include "pid_namespace.h"
 #include "task_registry.h"
+#include "task_descriptor.h"
 #include "fd_origins.h"
+#include "fd_weak.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -30,7 +33,8 @@ struct fdinfo {
     uint64_t native_mount, native_inode;
     struct md_task_registry *tasks;
     struct md_fs_anchor *origin;
-    int task, number;
+    struct md_fd_weak *subject;
+    int task, number, ordered;
 };
 static void *retain(void *context) {
     struct fdinfo *f=context;
@@ -40,6 +44,7 @@ static void release(void *context) {
     struct fdinfo *f=context;
     if (atomic_fetch_sub_explicit(&f->references,1,memory_order_acq_rel)!=1) return;
     close(f->fd); md_pid_namespace_release(f->view); md_fs_anchor_release(f->origin);
+    md_fd_weak_release(f->subject);
     free(f->text); free(f);
 }
 static int stat_info(void *context,struct stat *st) {
@@ -47,6 +52,20 @@ static int stat_info(void *context,struct stat *st) {
 }
 static int access_info(void *context,const struct md_identity *identity,unsigned mode) {
     (void)context; (void)identity; return mode&(W_OK|X_OK) ? -EACCES : 0;
+}
+static int write_subject(FILE *out,const struct fdinfo *f,const struct md_fd_order *turn,int cloexec) {
+    struct md_fd_object *object=md_fd_origins_object(turn->table,f->number,NULL);
+    struct md_proc_file *file=md_proc_file_from_object(object);
+    int error=-ESTALE;
+    if (file && atomic_load_explicit(&object->weak,memory_order_acquire)==f->subject) {
+        long status;
+        error=md_proc_file_fcntl(file,F_GETFL,0,&status) ? 0 : -EIO;
+        /* No carrier-specific fields belong to this regular proc file. */
+        if (!error) fprintf(out,"pos:\t%" PRId64 "\nflags:\t0%lo\nmnt_id:\t%" PRIu64 "\nino:\t%" PRIu64 "\n",
+            md_proc_file_position(file),(unsigned long)status|cloexec,f->mount_id,f->inode);
+    }
+    md_fd_object_release(object);
+    return error;
 }
 static void write_pid(FILE *out,const char *name,long pid,struct md_pid_namespace *view,int nested) {
     struct md_pid_identity *id=pid>0 ? md_pid_namespace_find(view,(pid_t)pid) : NULL;
@@ -62,7 +81,7 @@ static void write_pid(FILE *out,const char *name,long pid,struct md_pid_namespac
     }
     fputc('\n',out); md_pid_identity_release(id);
 }
-static int refresh(struct fdinfo *f) {
+static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
     if (lseek(f->fd,0,SEEK_SET)<0) return -errno;
     int copy=fcntl(f->fd,F_DUPFD_CLOEXEC,0);
     if (copy<0) return -errno;
@@ -71,63 +90,145 @@ static int refresh(struct fdinfo *f) {
     char *text=NULL,*line=NULL; size_t size=0,capacity=0;
     FILE *out=open_memstream(&text,&size);
     if (!out) { int error=-errno; fclose(in); return error; }
-    int error=0,has_pid=0,has_nested=0;
+    int error=0,has_pid=0,has_nested=0,has_mount=0,has_inode=0;
+    int cloexec=-1;
     long target=0;
     errno=0;
     while (getline(&line,&capacity,in)>=0) {
         size_t prefix=!strncmp(line,"Pid:",4) ? 4 : !strncmp(line,"NSpid:",6) ? 6 : 0;
-        if (prefix && f->view) {
+        if (!f->subject && prefix && f->view) {
             char *end; long pid=strtol(line+prefix,&end,10);
             if (end==line+prefix || pid>INT_MAX || pid<-1) { error=-EPROTO; break; }
             if (prefix==4) { has_pid=1; target=pid; }
             else has_nested=1;
             write_pid(out,prefix==4 ? "Pid:" : "NSpid:",pid,f->view,prefix==6);
+        } else if (turn && !strncmp(line,"flags:",6)) {
+            int marked=md_fd_mark_read(turn,f->number)==1;
+            if (!marked && !f->subject) { fputs(line,out); continue; }
+            /* Only CLOEXEC belongs to this particular slot. A pending
+             * physical setter may not yet be visible in the kernel record. */
+            char *end;
+            unsigned long flags=strtoul(line+6,&end,8);
+            if (end==line+6 || (*end && *end!='\n') || flags>UINT_MAX) { error=-EPROTO; break; }
+            if (marked) flags|=O_CLOEXEC;
+            if (f->subject) cloexec=(int)(flags&O_CLOEXEC);
+            else fprintf(out,"flags:\t0%lo\n",flags);
         } else if (f->mount_id && !strncmp(line,"mnt_id:",7)) {
             uint64_t current;
             if (sscanf(line+7,"%" SCNu64,&current)!=1 || current!=f->native_mount) { error=-ESTALE; break; }
+            has_mount=1;
+            if (f->subject) continue;
             fprintf(out,"mnt_id:\t%" PRIu64 "\n",f->mount_id);
+            if (turn) fprintf(out,"ino:\t%" PRIu64 "\n",f->inode);
         } else if (f->mount_id && !strncmp(line,"ino:",4)) {
             uint64_t current;
             if (sscanf(line+4,"%" SCNu64,&current)!=1 || current!=f->native_inode) { error=-ESTALE; break; }
-            fprintf(out,"ino:\t%" PRIu64 "\n",f->inode);
-        } else fputs(line,out);
+            has_inode=1;
+            if (!turn && !f->subject) fprintf(out,"ino:\t%" PRIu64 "\n",f->inode);
+        } else if (!f->subject) fputs(line,out);
     }
     /* Native kernels without CONFIG_PID_NS omit NSpid. A logical proc mount
      * still exposes the namespace chain owned by the runtime. */
     if (has_pid && !has_nested) write_pid(out,"NSpid:",target,f->view,1);
-    if (ferror(in) || ferror(out)) error=errno ? -errno : -EIO;
+    if (ferror(in)) error=errno ? -errno : -EIO;
+    if (!error && has_mount && !has_inode && f->task) {
+        f->ordered=1;
+        if (turn && !f->origin && !f->subject) {
+            /* The native record supplies flags and mount, but not inode.
+             * Typed subjects are checked by exact OFD under this same turn. */
+            struct stat st;
+            error=md_task_descriptor_stat(f->task,f->number,&st);
+            if (!error && (uint64_t)st.st_ino!=f->native_inode) error=-ESTALE;
+        }
+    }
+    if (!error && turn && f->subject)
+        error=cloexec<0 || !has_mount ? -EPROTO : write_subject(out,f,turn,cloexec);
+    if (ferror(out) && !error) error=errno ? -errno : -EIO;
     free(line); fclose(in);
     if (fclose(out) && !error) error=-errno;
-    if (!error && f->origin) {
+    if (!error && (turn || f->origin)) {
         /* Two guest bind mounts can share BOTH native IDs. Do not publish a
          * cached guest mount after a peer replaced or unshared its FD slot. */
         struct md_fd_origins *files=NULL;
-        if (md_task_registry_files(f->tasks,f->task,0,&files)
-                || !md_fd_origins_matches_native(files,f->number,f->origin)) error=-ESTALE;
+        if (md_task_registry_files(f->tasks,f->task,0,&files) || (turn && files!=turn->table)
+                || (f->origin && !md_fd_origins_matches_native(files,f->number,f->origin))) error=-ESTALE;
         md_fd_origins_unpin(files);
     }
-    if (error) free(text);
+    if (error || (f->ordered && !turn)) free(text);
     else { free(f->text); f->text=text; f->size=size; }
     return error;
 }
-static long read_info(void *context,const struct md_control_actor *actor,void *out,size_t size,int64_t offset) {
-    (void)actor;
-    struct fdinfo *f=context;
-    if (offset<0) return -EINVAL;
-    if (!size) return 0;
-    if (!offset || !f->text) {
-        int error=refresh(f);
-        if (error) {
-            free(f->text); f->text=NULL; f->size=0;
-            return error;
-        }
-    }
+static long copy_text(struct fdinfo *f,void *out,size_t size,int64_t offset) {
     if ((uint64_t)offset>=f->size) return 0;
     if (size>f->size-(size_t)offset) size=f->size-(size_t)offset;
     memcpy(out,f->text+offset,size); return (long)size;
 }
+struct ordered_read {
+    struct md_control_pending pending;
+    struct md_fd_order turn;
+    struct fdinfo *file;
+    int64_t offset;
+    size_t size;
+};
+static long ordered_resume(struct md_control_pending *p,void *out,size_t capacity) {
+    struct ordered_read *read=(struct ordered_read *)p;
+    if (md_fd_order_state(&read->turn)==MD_RESOURCE_ORDER_QUEUED) return MD_OPERATION_PENDING;
+    int error=md_fd_order_start(&read->turn);
+    if (error) return error;
+    error=refresh(read->file,&read->turn);
+    int released=md_fd_order_complete(&read->turn);
+    if (error || released) return error ? error : released;
+    size_t size=read->size<capacity ? read->size : capacity;
+    return copy_text(read->file,out,size,read->offset);
+}
+static void ordered_dispose(struct md_control_pending *p) {
+    struct ordered_read *read=(struct ordered_read *)p;
+    if (read->turn.table) md_fd_order_cancel(&read->turn);
+    release(read->file); free(read);
+}
+static long read_info(void *context,const struct md_control_actor *actor,unsigned operation,
+        void *out,size_t size,int64_t offset,struct md_control_pending **pending) {
+    struct fdinfo *f=context;
+    if (operation!=MD_CONTROL_READ) return operation==MD_CONTROL_GETDENTS ? -ENOTDIR : -EBADF;
+    if (offset<0) return -EINVAL;
+    if (!size) return 0;
+    if (offset && f->text) return copy_text(f,out,size,offset);
+    free(f->text); f->text=NULL; f->size=0;
+    if (!f->ordered) {
+        int error=refresh(f,NULL);
+        if (error || !f->ordered) return error ? error : copy_text(f,out,size,offset);
+    }
+    struct md_fd_origins *table=NULL;
+    int error=md_task_registry_files(f->tasks,f->task,0,&table);
+    if (error) {
+        if (error!=-ESRCH) return error;
+        /* Task death and a live, unmanaged table are different. The retained
+         * kernel entry reports its own error and cannot follow a reused PID. */
+        error=refresh(f,NULL);
+        return error ? error : -EOPNOTSUPP;
+    }
+    struct ordered_read local={.file=f,.size=size,.offset=offset};
+    int ready=md_fd_order_begin(table,&local.turn,actor->wakeup);
+    md_fd_origins_unpin(table);
+    if (ready<0) return ready;
+    if (ready) {
+        long result=ordered_resume(&local.pending,out,size);
+        if (local.turn.table) md_fd_order_cancel(&local.turn);
+        return result;
+    }
+    struct ordered_read *read=calloc(1,sizeof(*read));
+    if (!read) { md_fd_order_cancel(&local.turn); return -ENOMEM; }
+    error=md_fd_order_move(&local.turn,&read->turn);
+    if (error) { md_fd_order_cancel(&local.turn); free(read); return error; }
+    read->file=retain(f); read->size=size; read->offset=offset;
+    read->pending=(struct md_control_pending){.resume=ordered_resume,.dispose=ordered_dispose,
+        .deadline=INT64_MAX,.retry_preparation=1};
+    *pending=&read->pending;
+    /* EVENT_WAIT: a preceding FD mutation publishes its result or the read is cancelled. */
+    return MD_OPERATION_PENDING;
+}
 static const struct md_control_file_ops ops={.retain=retain,.release=release,.stat=stat_info,
-    .access=access_info,.read=read_info,.filesystem=PROC_SUPER_MAGIC};
+    .access=access_info,.io=read_info,.filesystem=PROC_SUPER_MAGIC};
 void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *result,const struct md_fs_output *output) {
     *result=(struct md_fs_result){.fd=-1};
@@ -137,12 +238,21 @@ void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
     atomic_init(&f->references,1); f->fd=-1;
     if (q->fdinfo_slot.task) {
         f->tasks=fs->tasks; f->task=q->fdinfo_slot.task; f->number=q->fdinfo_slot.number;
-        f->origin=md_fs_anchor_retain((struct md_fs_anchor *)q->origin[1]);
+        f->ordered=!!(q->mode&MD_FS_FDINFO_ORDERED_FLAGS);
+        if (q->fdinfo_slot.native_origin) f->origin=md_fs_anchor_retain((struct md_fs_anchor *)q->origin[1]);
     }
     f->view=q->offset ? md_pid_namespace_by_inode((uint64_t)q->offset) : NULL;
     if (q->offset && !f->view && (uint64_t)q->offset!=md_pid_namespace_inode(NULL)) result->error=-ENOENT;
     if (!result->error && q->directory[1]>=0) {
         struct md_control_file control=q->control;
+        struct md_proc_file *file=md_proc_file_from_control(control);
+        struct md_control_file provider=md_proc_file_control(file);
+        if (provider.ops && provider.ops->proc_path) {
+            /* A held fdinfo must not keep the observed OFD or carrier alive. */
+            f->subject=md_fd_weak_observe(md_proc_file_object(file));
+            if (!f->subject) { result->error=-errno; release(f); return; }
+            f->ordered=1;
+        }
         const struct md_fs_anchor *origin=control.ops && control.ops->origin
             ? control.ops->origin(control.context) : q->origin[1];
         struct md_fs_request metadata={.operation=MD_FS_FSTAT,
@@ -157,27 +267,22 @@ void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
                 md_fs_anchor_mount_info(origin,&info.info);
             }
         } else md_fs_view_execute(fs,&metadata,&info,NULL);
-        if (info.error && info.error!=-EXDEV) result->error=info.error;
+        if (info.error && (control.ops || info.error!=-EXDEV)) result->error=info.error;
         if (!info.error) { f->mount_id=info.info.mount_id; f->inode=info.info.inode; }
         struct md_statx native;
         if (!result->error && syscall(SYS_statx,q->directory[1],"",AT_EMPTY_PATH,
                 STATX_MNT_ID|STATX_INO,&native)) result->error=-errno;
         if (!result->error) {
             f->native_mount=native.stx_mnt_id; f->native_inode=native.stx_ino;
-            if (!f->mount_id && native.stx_mnt_id) {
+            if (!f->subject && !f->mount_id && native.stx_mnt_id) {
                 result->error=md_fs_native_mount(fs,native.stx_mnt_id,&f->mount_id);
-                f->inode=native.stx_ino;
+                if (!control.ops) f->inode=native.stx_ino;
             }
         }
-        if (!result->error && control.ops) {
-            struct stat st;
-            result->error=control.ops->stat(control.context,&st);
-            if (!result->error) f->inode=st.st_ino;
-            if (!result->error && !origin && control.ops->filesystem==PROC_SUPER_MAGIC) {
-                struct md_statx proc;
-                if (syscall(SYS_statx,AT_FDCWD,"/proc",0,STATX_MNT_ID,&proc)) result->error=-errno;
-                else result->error=md_fs_native_mount(fs,proc.stx_mnt_id,&f->mount_id);
-            }
+        if (!result->error && !origin && control.ops && control.ops->filesystem==PROC_SUPER_MAGIC) {
+            struct md_statx proc;
+            if (syscall(SYS_statx,AT_FDCWD,"/proc",0,STATX_MNT_ID,&proc)) result->error=-errno;
+            else result->error=md_fs_native_mount(fs,proc.stx_mnt_id,&f->mount_id);
         }
     }
     if (!result->error) {

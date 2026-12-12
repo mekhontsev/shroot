@@ -192,7 +192,8 @@ int mdi_setattr_permission(struct md_inode_store *s, const struct mdi_node *node
     default: return -EINVAL;
     }
 }
-int mdi_metadata(struct md_inode_store *s, const struct mdi_node *node, uint32_t uid, uint32_t gid, mode_t mode) {
+static int metadata(struct md_inode_store *s,const struct mdi_node *node,uint32_t uid,uint32_t gid,
+        mode_t mode,int update_backing) {
     if (uid == UINT32_MAX || gid == UINT32_MAX || (mode & ~07777)) return -EINVAL;
     if (node->native) {
         int fd=mdi_backing_open(s,node,O_PATH);
@@ -210,11 +211,21 @@ int mdi_metadata(struct md_inode_store *s, const struct mdi_node *node, uint32_t
     r = mdi_query_release(q,r);
     /* Keep the caller-owned backing usable without granting kernel set-ID.
      * This is data storage, not the guest's permission authority. */
-    int dir = r ? -1 : mdi_backing_directory(s, node);
-    if (!r && dir < 0) r = dir;
-    if (!r && !node->shared && node->kind != S_IFLNK && fchmodat(dir, node->backing,
-            node->kind == S_IFDIR ? 0700 : 0600 | ((mode & 0111) ? 0100 : 0), 0)) r = -errno;
-    return r;
+    if (r || !update_backing || node->shared || node->kind==S_IFLNK) return r;
+    int dir=mdi_backing_directory(s,node);
+    if (dir<0) return dir;
+    return fchmodat(dir,node->backing,node->kind==S_IFDIR ? 0700 : 0600|((mode&0111) ? 0100 : 0),0) ? -errno : 0;
+}
+int mdi_metadata(struct md_inode_store *s,const struct mdi_node *node,uint32_t uid,uint32_t gid,mode_t mode) {
+    return metadata(s,node,uid,gid,mode,1);
+}
+int mdi_copy_metadata(struct md_inode_store *s,const struct mdi_node *to,
+        const struct mdi_node *from,const struct stat *st) {
+    /* Two catalogue projections of the same body need independent logical
+     * metadata, not a second chmod on the already prepared backing inode. */
+    int shared=from->mode>=0 && !from->native && from->kind==to->kind
+        && from->device==to->device && from->inode==to->inode;
+    return metadata(s,to,st->st_uid,st->st_gid,st->st_mode&07777,!shared);
 }
 int md_inode_import_metadata(struct md_inode_store *s, int fd, uint32_t uid, uint32_t gid, mode_t mode) {
     int r = mdi_begin(s, 1);

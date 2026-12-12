@@ -101,6 +101,12 @@ static void image_links(const char *proc,pid_t process,int extended) {
 }
 static void image_metadata(const char *proc) {
     image_links(proc,getpid(),1);
+    const char *regular[]={"cmdline","auxv","mountinfo","comm"};
+    for (unsigned i=0;i<sizeof(regular)/sizeof(*regular);++i) {
+        char path[256],bytes[64];
+        snprintf(path,sizeof(path),"%s/self/%s",proc,regular[i]);
+        assert(readlink(path,bytes,sizeof(bytes))==-1 && errno==EINVAL);
+    }
     puts("PASS proc symlink descriptors: O_PATH reopen retains link identity, flags and target text");
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
@@ -126,7 +132,12 @@ static void image_metadata(const char *proc) {
             how.flags=O_RDONLY|O_CLOEXEC;
             fd=syscall(SYS_openat2,AT_FDCWD,path,&how,sizeof(how)); assert(fd>=0);
             assert(read(fd,bytes,sizeof(bytes))>0); close(fd);
-            errno=0; assert(readlink(path,bytes,sizeof(bytes))==-1 && errno==EINVAL);
+            errno=0;
+            ssize_t n=readlink(path,bytes,sizeof(bytes));
+            int link_error=errno;
+            if (n!=-1 || link_error!=EINVAL)
+                fprintf(stderr,"proc regular-file readlink %s returned %zd errno=%d\n",path,n,link_error);
+            assert(n==-1 && link_error==EINVAL);
             strncat(path,"/child",sizeof(path)-strlen(path)-1);
             errno=0; assert(stat(path,&st)==-1 && errno==ENOTDIR);
         }

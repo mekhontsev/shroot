@@ -48,28 +48,23 @@ static int proc_task_apply(struct md_filesystem *fs,struct md_fs_anchor *origin,
             : md_proc_file_task_access(fs->store->identity,&st,q->mode,1);
         break;
     case MD_FS_OPEN: case MD_FS_REOPEN: {
-        unsigned mode=(q->flags&O_PATH) ? 0 : (q->flags&MD_O_ACCMODE)==O_RDWR ? R_OK|W_OK
-            : (q->flags&MD_O_ACCMODE)==O_WRONLY ? W_OK : R_OK;
-        if (!(q->flags&O_PATH) && (q->flags&O_TRUNC)) mode|=W_OK;
-        error=(mode&W_OK) && md_view_readonly(origin->mount) ? -EROFS
-            : md_proc_file_task_access(fs->store->identity,&st,mode,1);
-        if (!error && (q->flags&O_NOATIME) && !(q->flags&O_PATH))
-            error=md_file_noatime(&st,fs->store->identity);
+        error=md_proc_file_task_open_access(fs->store->identity,&st,(int)q->flags,md_view_readonly(origin->mount));
         struct md_proc_file *file=NULL;
         if (!error) {
             file=md_proc_file_open(target->identity.user_namespace,kind,fs->store->identity,(int)q->flags);
             if (!file) error=-errno;
         }
         if (file) {
+            node.generation=target->generation;
             md_proc_file_node(file,node);
             md_proc_file_pid_view(file,origin->mount->pid_namespace);
             md_proc_file_cgroup(file,target->cgroup);
             md_proc_file_place(file,origin,&st);
-            if (backing>=0) error=md_proc_file_backing(file,backing,metadata,target->generation);
+            if (backing>=0) error=md_proc_file_backing(file,backing,metadata);
             if (!error && directory) error=md_proc_file_directory_snapshot(file,directory,directory_size);
             if (!error) {
                 int descriptor=md_proc_file_descriptor(file);
-                if (descriptor<0 && md_proc_file_directory(kind)) observation=descriptor;
+                if (descriptor<0) observation=descriptor;
                 error=md_fs_control_publish(descriptor,md_proc_file_control(file),origin,
                     fs->store->identity,(int)q->flags,out,output);
             }
@@ -217,12 +212,11 @@ int md_fs_proc_task(struct md_filesystem *fs,struct md_fs_anchor *origin,const c
     int inspect=target.tgid==fs->actor->tgid || (fs->store->identity
         && md_identity_capable_in(fs->store->identity,target.identity.user_namespace,CAP_SYS_PTRACE));
     if ((observation==-EACCES || observation==-EPERM || observation==-ENOENT) && inspect) {
-        unsigned flags=O_CLOEXEC;
-        if (md_proc_file_directory(kind)) {
-            int metadata_only=q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT
-                || q->operation==MD_FS_ACCESS || (q->flags&O_PATH);
-            flags|=O_DIRECTORY|(metadata_only ? O_PATH : O_RDONLY);
-        }
+        int metadata_only=q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT
+            || q->operation==MD_FS_ACCESS || (q->flags&O_PATH);
+        unsigned flags=O_CLOEXEC|(md_proc_file_directory(kind)
+            ? O_DIRECTORY|(metadata_only ? O_PATH : O_RDONLY)
+            : md_proc_file_leaf_access(kind,metadata_only ? O_PATH : q->flags));
         proc_capture_begin(origin,&target,kind,NULL,flags,q,out,output);
     }
     md_task_snapshot_release(&target);

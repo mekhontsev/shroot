@@ -20,7 +20,7 @@ struct md_task_checkpoints {
     int (*marker)(uintptr_t);
     /* C-only continuations that never restore application registers may
      * consume an entry stop, where ARM64 still owns its saved x7. */
-    int (*entry_marker)(uintptr_t,unsigned long);
+    int (*entry_marker)(pid_t,uintptr_t,unsigned long);
     uintptr_t begin,end;
 };
 /* All caller ptrace requests use this owner. Stop decoding hands off each

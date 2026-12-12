@@ -12,7 +12,7 @@ struct md_epoll_wait {
     struct md_ipc_io_job job;
     struct pollfd sources[2];
     int64_t deadline;
-    int initialized;
+    int initialized, scalar_timeout_only, polling_native;
     int task_started, virtual_count, blocking;
     int task_phase, task_sampled, task_count, task_first, task_copied;
 };

@@ -501,6 +501,8 @@ selected native devices and their real permissions, not a private device manager
 Recursive binds of the implicit `/dev` retain guest `/dev/shm` and its nested
 mounts. `host_fs_view` supplies a portable device projection with guest-owned
 `shm` and `pts` attachment points; ordinary binds omit the shared-memory child.
+Both device projections provide `fd`, `stdin`, `stdout` and `stderr` as links
+through the guest's `/proc/self/fd`, even on a bare devtmpfs host.
 Detached `open_tree` clones use the same composition and mount ownership.
 Guest device-node creation requires logical CAP_MKNOD and stores type/rdev in
 the inode provider without native mknod. Supported character numbers use explicit

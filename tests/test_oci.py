@@ -22,12 +22,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
+import struct
 import unittest
 
 ROOT = '0' * 32
 OCI = 'application/vnd.oci.image.'
 BINARY = None
+IN_OPEN = 0x20
+IN_CREATE = 0x100
 
 
 @contextmanager
@@ -236,25 +238,40 @@ class Images(FixtureWatchdog, unittest.TestCase):
             self.assertEqual('wal', db.execute('PRAGMA journal_mode').fetchone()[0])
             self.assertTrue(db.execute("SELECT 1 FROM sqlite_schema WHERE name='objects_parent'").fetchone())
 
-    def interrupt_publication(self, *arguments):
+    @contextmanager
+    def command_at_event(self, directory, mask, *arguments):
         libc = ctypes.CDLL(None, use_errno=True)
         watch = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
         self.assertGreaterEqual(watch, 0)
-        self.assertGreaterEqual(libc.inotify_add_watch(watch, os.fsencode(self.root), 0x100), 0)
-        process = subprocess.Popen([BINARY, *map(str, arguments)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = None
         try:
-            # EVENT_WAIT: staging directory creation; timeout fails the interruption fixture.
-            self.assertTrue(select.select([watch], [], [], self.wall_timeout(10))[0], 'No publication stage created')
+            wd = libc.inotify_add_watch(watch, os.fsencode(directory), mask)
+            self.assertGreaterEqual(wd, 0)
+            process = subprocess.Popen([BINARY, *map(str, arguments)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # EVENT_WAIT: the child reached the requested filesystem boundary.
+            self.assertTrue(select.select([watch], [], [], self.wall_timeout(10))[0],
+                            f'{arguments[0]} did not reach {directory} (mask={mask:#x})')
+            descriptor, observed = struct.unpack_from('=iI', os.read(watch, 4096))
+            self.assertEqual(descriptor, wd)
+            self.assertTrue(observed & mask, observed)
+            yield process
+        finally:
+            os.close(watch)
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.communicate(timeout=self.wall_timeout(10))
+
+    def interrupt_publication(self, *arguments):
+        with self.command_at_event(self.root, IN_CREATE, *arguments) as process:
             os.kill(process.pid, signal.SIGSTOP)
-            os.waitpid(process.pid, os.WUNTRACED)
+            # EVENT_WAIT: distinguish a group stop from an early exit. Popen
+            # remains the sole reaper even when publication unexpectedly wins.
+            event = os.waitid(os.P_PID, process.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+            self.assertEqual((event.si_code, event.si_status), (os.CLD_STOPPED, signal.SIGSTOP))
             self.assertTrue(list(self.root.glob('.md-image-*')))
             process.kill()
             process.communicate(timeout=self.wall_timeout(10))
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.communicate(timeout=self.wall_timeout(10))
-            os.close(watch)
+            self.assertEqual(process.returncode, -signal.SIGKILL)
 
     def test_killed_rootfs_import_and_backup_retry_without_partial_publication(self):
         source = self.root / 'rootfs.tar'
@@ -366,47 +383,27 @@ sys.stdin.read()
         instance = self.root / 'instance'
         subprocess.run([BINARY, 'create', str(self.destination), str(instance)],
                        check=True, capture_output=True, timeout=self.wall_timeout(60))
-        ready, stop = threading.Event(), threading.Event()
-        errors = []
-
-        def writer():
-            lock = os.open(instance / 'objects', os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                with database(instance / 'namespace.db', timeout=0) as db:
-                    while not stop.is_set():
-                        # EVENT_WAIT: the same kernel gate used by namespace writers;
-                        # the test completion bound fails a stuck participant.
-                        fcntl.flock(lock, fcntl.LOCK_EX)
-                        try:
-                            db.execute('BEGIN IMMEDIATE')
-                            db.execute("UPDATE properties SET value=value WHERE key='image-users'")
-                            db.commit()
-                        finally:
-                            fcntl.flock(lock, fcntl.LOCK_UN)
-                        ready.set()
-            except Exception as error:
-                errors.append(error)
-                ready.set()
-            finally:
-                os.close(lock)
-
-        thread = threading.Thread(target=writer)
-        thread.start()
+        # Hold a real write until each inspector opens the gate. Repeatedly
+        # reacquiring flock races the scheduler, not the admission contract.
+        objects = instance / 'objects'
+        lock = os.open(objects, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            # EVENT_WAIT: first committed write, not a settling delay.
-            self.assertTrue(ready.wait(self.wall_timeout(10)), 'writer did not start')
-            for _ in range(50):
-                result = subprocess.run([BINARY, 'inspect', str(instance)],
-                                        capture_output=True, text=True, timeout=self.wall_timeout(10))
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(result.stdout)['kind'], 'instance')
-                self.assertFalse(errors, errors)
+            with database(instance / 'namespace.db', timeout=0) as db:
+                for i in range(50):
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    db.execute('BEGIN IMMEDIATE')
+                    db.execute("UPDATE properties SET value=? WHERE key='image-users'", (i % 2,))
+                    with self.command_at_event(objects, IN_OPEN, 'inspect', instance) as process:
+                        self.assertIsNone(process.poll())
+                        db.commit()
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        out, err = process.communicate(timeout=self.wall_timeout(10))
+                        self.assertEqual(process.returncode, 0, err)
+                        result = json.loads(out)
+                        self.assertEqual(result['kind'], 'instance')
+                        self.assertEqual(int(result['guestUsers']), i % 2)
         finally:
-            stop.set()
-            # EVENT_WAIT: writer completion; failure does not count as cleanup.
-            thread.join(self.wall_timeout(10))
-            self.assertFalse(thread.is_alive(), 'writer did not stop')
-        self.assertFalse(errors, errors)
+            os.close(lock)
 
     def test_preserved_owners_and_snapshot(self):
         layout = self.layout([[('d', 'dir', '', 0o2750, 1000, 2000),
@@ -868,7 +865,8 @@ sys.stdin.read()
         self.assertEqual(self.body('a'), self.body('c'))
 
     def test_pool_large_tree_cleanup_keeps_live_local_backings(self):
-        self.command_timeout = 120
+        # Budget import of the 2048 subtrees separately from the backing audit and cleanup.
+        self.command_timeout = 240
         lower = [('old', 'dir', ''), ('old/body', 'file', b'old')]
         upper = [('.wh.old', 'file', b'')]
         for i in range(2048):

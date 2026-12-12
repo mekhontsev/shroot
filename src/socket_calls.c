@@ -8,6 +8,8 @@
 #include "ipc_credentials.h"
 #include "socket_ancillary.h"
 #include "descriptor_calls.h"
+#include "fd_client.h"
+#include "fd_range.h"
 #include "proc_paths.h"
 #include "raw.h"
 #include "fs_wire.h"
@@ -27,6 +29,15 @@ static long domain(int fd) {
     return r < 0 ? r : family;
 }
 long md_socket_invoke(long nr, const unsigned long *a) {
+    if ((nr==SYS_accept4 || nr==SYS_accept) && md_fd_ordered_flags) {
+        /* Native accept reserves its result before waiting. A restarted
+         * syscall enters here again, after retirement of the old attempt. */
+        long error=md_fd_control(MD_FD_ATTEMPT_BEGIN,0,0,0);
+        if (error) return error;
+        long fd=md_guest_native_call(nr,a);
+        md_guest_allocation_finish(fd);
+        return fd;
+    }
     if (md_socket_wait_call(nr,a[2],a[3]))
         return md_guest_native_call(nr,a);
     return md_raw(nr, a[0], a[1], a[2], a[3], a[4], a[5]);

@@ -56,17 +56,35 @@ int md_fd_channel_resolve(struct md_fd_channel *c, struct md_fd_origins *files, 
     if (length!=sizeof(cookie)) return -EPROTO;
     return md_fd_origins_channel_resolve(files,number,c,observed.cookie==cookie,observed.flags);
 }
-int md_fd_channel_admit(struct md_fd_channel *c, struct md_fd_origins *files,
-        int listener, uint64_t notification) {
+static int install_endpoint(struct md_fd_channel *c,struct md_fd_origins *files,
+        const struct md_fd_channel_gate *gate) {
     struct md_fd_origin_update update={0};
     int error=md_fd_origins_prepare_channel(files,c,FD_CLOEXEC,&update);
     if (error) return error;
-    struct seccomp_notif_addfd add={.id=notification,.flags=SECCOMP_ADDFD_FLAG_SEND,
+    struct seccomp_notif_addfd add={.id=gate->notification,.flags=gate->checked ? 0 : SECCOMP_ADDFD_FLAG_SEND,
         .srcfd=md_fd_channel_endpoint(c),.newfd_flags=O_CLOEXEC};
-    int installed=ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add);
+    int installed=ioctl(gate->listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add);
     if (installed<0) error=-errno;
     md_fd_origins_finish(&update,installed);
     return error ? error : installed;
+}
+int md_fd_channel_admit(struct md_fd_channel *c,struct md_fd_origins *files,int *endpoint,int *confirmed,
+        const struct md_fd_channel_gate *gate) {
+    if (!gate) return *confirmed ? *endpoint : -ENODATA;
+    if (*endpoint<0) {
+        int installed=install_endpoint(c,files,gate);
+        if (installed<0) return installed;
+        *endpoint=installed; *confirmed=gate->checked;
+    } else if (!gate->checked || !*confirmed) {
+        return -EPERM;
+    }
+    if (gate->checked) {
+        struct seccomp_notif_resp reply={.id=gate->notification,.val=*endpoint};
+        int sent;
+        do { sent=ioctl(gate->listener,SECCOMP_IOCTL_NOTIF_SEND,&reply); } while (sent<0 && errno==EINTR);
+        if (sent<0 && errno!=ENOENT && errno!=EINPROGRESS) return -errno;
+    }
+    return *endpoint;
 }
 int md_fd_channel_output_begin(struct md_fd_channel *c, struct md_resource_order *order,
         struct md_resource_wakeup *wake) {
@@ -94,19 +112,16 @@ int md_fd_channel_output_vector(struct md_fd_channel *c, const int *fds, unsigne
 int md_fd_channel_output_send(struct md_fd_channel *c, int fd, uint64_t *request) {
     return md_fd_channel_output_vector(c,&fd,1,request);
 }
-int md_fd_channel_output_discard(struct md_fd_channel *c) {
-    if (!c) return -EINVAL;
-    for (;;) {
-        uint64_t id;
-        struct iovec vector={&id,sizeof(id)};
-        /* No control buffer: the kernel releases rights without installing
-         * scratch FDs, including when the supervisor's own table is full. */
-        struct msghdr message={.msg_iov=&vector,.msg_iovlen=1};
-        ssize_t n=recvmsg(c->send,&message,MSG_DONTWAIT);
-        if (n<0 && errno==EINTR) continue;
-        if (n<0) return errno==EAGAIN ? 0 : -errno;
-        if (!n) return -EPIPE;
-    }
+int md_fd_channel_output_retire(struct md_fd_channel *c,uint64_t request) {
+    if (!c || !request) return -EINVAL;
+    /* A return turn offers one seqpacket. No ancillary buffer: the kernel
+     * releases any unreceived rights without installing scratch FDs. */
+    uint64_t id;
+    ssize_t n;
+    do n=recv(c->send,&id,sizeof(id),MSG_DONTWAIT|MSG_TRUNC); while (n<0 && errno==EINTR);
+    if (n<0) return errno==EAGAIN ? 0 : -errno;
+    if (!n) return 0; /* Nothing left to retire after read shutdown. */
+    return n==sizeof(id) && id==request ? 0 : -EPROTO;
 }
 void md_fd_channel_input_close(struct md_fd_channel_input *message) {
     for (unsigned i=0;i<message->count;++i) close(message->fd[i]);

@@ -247,10 +247,17 @@ void md_inode_xattr_origin(struct md_inode_store *s,const struct md_fs_request *
     int set=q->mode==MD_FS_XATTR_SET,remove=q->mode==MD_FS_XATTR_REMOVE;
     int write=set || remove,list=q->mode==MD_FS_XATTR_LIST;
     const char *name=q->path[1] ? q->path[1] : "";
-    int r=mdi_begin(s,write);
+    int named=q->operation==MD_FS_XATTR;
+    unsigned flags=named ? q->flags&~AT_SYMLINK_NOFOLLOW : q->flags;
+    int r=mdi_begin(s,write && !named);
     if (r) { out->error=r; return; }
     struct mdi_node node;
-    if (!write && s->identity && !s->overlay && native_leaf) {
+    if (named) {
+        struct mdi_location loc;
+        r=mdi_walk(s,q->directory[0],q->path[0],q->flags&AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW,0,&loc);
+        if (!r) node=loc.node;
+        if (!r && write) r=mdi_write(s);
+    } else if (!write && s->identity && !s->overlay && native_leaf) {
         struct stat st;
         /* Membership belongs to the retained pin; metadata and promotion are
          * still read in this operation. Mutations need their dentry identity. */
@@ -280,20 +287,20 @@ void md_inode_xattr_origin(struct md_inode_store *s,const struct md_fs_request *
         result=mdi_xattr_get(s,&node,name,data,q->capacity);
         if (result<0) r=(int)result;
     } else if (!r) {
-        if (q->flags&~(XATTR_CREATE|XATTR_REPLACE)) r=-EINVAL;
+        if (flags&~(XATTR_CREATE|XATTR_REPLACE)) r=-EINVAL;
         int control=mdi_xattr_virtual(name);
         if (!r && control) {
             ssize_t size=mdi_xattr_get(s,&node,name,NULL,0);
             if (size<0 && size!=-ENODATA) r=(int)size;
-            else if (size>=0 && set && (q->flags&XATTR_CREATE)) r=-EEXIST;
-            else if (size==-ENODATA && (remove || (q->flags&XATTR_REPLACE))) r=-ENODATA;
+            else if (size>=0 && set && (flags&XATTR_CREATE)) r=-EEXIST;
+            else if (size==-ENODATA && (remove || (flags&XATTR_REPLACE))) r=-ENODATA;
             if (!r && !mdi_overlay_attribute(name) && (!node.native || node.attached)) r=mdi_leaf_promote(s,&node);
             if (!r) r=mdi_xattr_virtual_set(s,&node,name,remove ? NULL : q->value_size ? q->value : "",q->value_size);
         } else if (!r) {
             r=mdi_copy_up(s,&node);
             char target[NAME_MAX+96]; if (!r) r=mdi_backing_path(s,&node,target,sizeof(target));
-            if (!r && (node.descriptor ? (set ? setxattr(target,name,q->value,q->value_size,q->flags)
-                    : removexattr(target,name)) : (set ? lsetxattr(target,name,q->value,q->value_size,q->flags)
+            if (!r && (node.descriptor ? (set ? setxattr(target,name,q->value,q->value_size,flags)
+                    : removexattr(target,name)) : (set ? lsetxattr(target,name,q->value,q->value_size,flags)
                     : lremovexattr(target,name)))) r=-errno;
         }
         if (!r) r=mdi_event(s,NULL,&node,NULL,IN_ATTRIB,NULL);

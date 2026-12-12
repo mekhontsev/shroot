@@ -18,6 +18,7 @@
 #include "fd_mutation.h"
 #include "fd_object.h"
 #include "fd_origins.h"
+#include "fd_table_observation.h"
 #include "task_descriptor.h"
 #include "fd_selector.h"
 #include "file_open.h"
@@ -47,12 +48,14 @@
 #include "proc_file.h"
 #include "proc_namespace.h"
 #include "process_limits.h"
+#include "task_status.h"
 #include "received_fds.h"
 #include "resource_order.h"
 #include "signal_pending.h"
 #include "supervisor_actors.h"
 #include "supervisor_debug.h"
 #include "supervisor_descriptors.h"
+#include "fd_range.h"
 #include "supervisor_domain.h"
 #include "supervisor_execution.h"
 #include "supervisor_fs.h"
@@ -187,7 +190,54 @@ static void fd_policy_release(struct thread *t) {
         CHECK(!md_resource_order_complete(&t->descriptors.policy_order));
 }
 
+static int copy_prepare(struct thread *t,int exec) {
+    const struct md_fd_order *turn=&t->descriptors.order;
+    size_t count=md_fd_copy_capacity(turn);
+    if (!count) return 0;
+    CHECK(!t->descriptors.copied);
+    struct fd_copied_flags *copy=calloc(1,sizeof(*copy)+count*sizeof(int));
+    if (!copy) return -ENOMEM;
+    copy->exec=exec;
+    copy->count=count;
+    t->descriptors.copied=copy;
+    return 0;
+}
+
+static void copy_discard(struct thread *t) {
+    struct fd_copied_flags *copy=t->descriptors.copied;
+    if (!copy) return;
+    if (copy->call.stage) md_task_checkpoint_restore(&checkpoints,t->pid);
+    free(copy); t->descriptors.copied=NULL;
+}
+
+static void copy_finish(struct thread *t,int committed) {
+    struct fd_copied_flags *copy=t->descriptors.copied;
+    if (!committed) { copy_discard(t); return; }
+    /* No new mark can start under this turn, but native returns and
+     * allocator deaths can change which reserved slots are confirmed.
+     * Resolve them after the kernel copy, before releasing the source. */
+    size_t capacity=copy->count;
+    copy->count=md_fd_copy_marks(&t->descriptors.order,copy->number,capacity);
+    CHECK(copy->count<=capacity);
+    if (!copy->count) copy_discard(t);
+}
+
 void fd_discard(struct thread *t) {
+    copy_discard(t);
+    t->descriptors.marked_read=0;
+    md_fd_attempt_terminal(&t->descriptors.attempt,-1);
+    /* No setter was admitted until its entire journal was reserved.
+     * A terminal event supersedes any missing setter or rollback receipt. */
+    int interrupted=t->descriptors.journal!=NULL;
+    if (interrupted) {
+        md_fd_journal_finish(&t->descriptors.order,&t->descriptors.journal,MD_FD_INTERRUPTED);
+        if (t->descriptors.running) {
+            CHECK(t->descriptors.mutation.nr==SYS_fcntl && t->descriptors.mutation.args[1]==F_SETFD);
+            md_fd_mutation_discard(&t->descriptors.mutation);
+            t->descriptors.running=0;
+        }
+    }
+    if (t->descriptors.job==MD_FD_USE) md_fd_marks_finish(&t->descriptors.order,interrupted);
     /* A temporary close may borrow this descriptor turn. Reconcile its native
      * receipt before cancellation admits another mutation of the same slot. */
     task_action_discard(t);
@@ -235,6 +285,19 @@ static int duplicate_selectors_ready(struct thread *t) {
     return md_fd_selector_has_mask(t->descriptors.selector,MD_FD_SANDBOX_SELECTORS,-1)==1;
 }
 
+static int range_turn(const struct thread *t) {
+    return t->descriptors.job==MD_FD_USE && t->execution.request.nr==SYS_close_range;
+}
+static int flag_turn(const struct thread *t) {
+    return range_turn(t) || t->descriptors.job==MD_FD_ATTEMPT_END;
+}
+
+static int range_copy(const struct thread *t,const struct seccomp_data *call) {
+    return range_turn(t) && (t->execution.request.args[2]&CLOSE_RANGE_UNSHARE)
+        && call->nr==SYS_close_range && call->args[0]==UINT_MAX && call->args[1]==UINT_MAX
+        && call->args[2]==CLOSE_RANGE_UNSHARE;
+}
+
 void fd_finish(struct thread *t, long result) {
     if (t->descriptors.task) {
         /* The adapter must acknowledge execution. Fatal filter exits can
@@ -243,6 +306,11 @@ void fd_finish(struct thread *t, long result) {
         return;
     }
     long nr=t->descriptors.mutation.nr;
+    /* A range close racing publication may have removed the installed
+     * file before its deferred flag setter got the turn. */
+    if (t->descriptors.job==MD_FD_ATTEMPT_END && nr==SYS_fcntl && result==-EBADF)
+        md_fd_mark_replaced(&t->descriptors.order,(int)t->descriptors.mutation.args[0]);
+    if (t->descriptors.copied) copy_finish(t,md_clone_call(nr) ? result>0 : !result);
     if (md_clone_call(nr) && t->memory_op.action==MEMORY_FORK) {
         CHECK(!md_resource_order_complete(&t->memory_op.order)); t->memory_op.action=0;
     }
@@ -267,7 +335,9 @@ void fd_finish(struct thread *t, long result) {
         && md_descriptor_duplicate_call(nr,(unsigned)t->descriptors.call.args[1]);
     int shared=view && !md_fd_origins_sole_owner(t->resources.files)
         && t->descriptors.mutation.update.table==t->resources.files && !t->descriptors.mutation.update.entry;
-    CHECK(!md_fd_mutation_commit(&t->descriptors.mutation,t->resources.files,result,&t->close.closed,
+    /* A shared range publishes metadata once, never a partial prefix. */
+    if (t->descriptors.journal) md_fd_mutation_discard(&t->descriptors.mutation);
+    else CHECK(!md_fd_mutation_commit(&t->descriptors.mutation,t->resources.files,result,&t->close.closed,
         view ? &t->descriptors.order : NULL,view ? &absence : NULL));
     if (absence.source>=0 && !t->close.closed.first) {
         int minimum=nr==SYS_fcntl ? (int)t->descriptors.call.args[2] : 0;
@@ -291,7 +361,7 @@ void fd_finish(struct thread *t, long result) {
     if (t->descriptors.fs_order.fs) CHECK(!md_fs_order_complete(&t->descriptors.fs_order));
     if (t->descriptors.job==MD_FD_DUPLICATE_BEGIN)
         t->descriptors.duplicate_result=nr==SYS_close || result<0 ? -1 : (int)result;
-    else CHECK(!md_fd_order_complete(&t->descriptors.order));
+    else if (!flag_turn(t)) CHECK(!md_fd_order_complete(&t->descriptors.order));
     t->descriptors.running=0; t->descriptors.cwd=0; t->descriptors.capture=0;
     fd_policy_release(t);
 }
@@ -345,6 +415,23 @@ void fd_start(struct thread *t) {
         CHECK(!md_fd_order_start(&t->descriptors.order));
     struct user_pt_regs *r=&t->descriptors.registers;
     const struct seccomp_data *call=&t->descriptors.call;
+    if (t->descriptors.job==MD_FD_ATTEMPT_BEGIN || t->descriptors.job==MD_FD_ATTEMPT_END) {
+        int result=t->descriptors.job==MD_FD_ATTEMPT_BEGIN
+            ? md_fd_attempt_begin(&t->descriptors.order,&t->descriptors.attempt)
+            : md_fd_attempt_finish(&t->descriptors.order,&t->descriptors.attempt,
+                (int)t->descriptors.request.args[1]);
+        if (!result && t->descriptors.job==MD_FD_ATTEMPT_BEGIN) entry_allocation_begin(t);
+        if (!result && t->descriptors.job==MD_FD_ATTEMPT_END && (long)t->descriptors.request.args[1]<0) {
+            result=md_fd_mark_below(&t->descriptors.order,INT_MAX,MD_FD_MARK_UNKNOWN)+1;
+            t->descriptors.request.args[0]=(unsigned)result;
+        }
+        /* Only the task-affine flag setter may borrow the receipt turn.
+         * In particular the blocking allocation itself never owns it. */
+        if (result<=0) {
+            CHECK(!md_fd_order_complete(&t->descriptors.order)); t->descriptors.job=0;
+        }
+        control_return(t,r,result,0); return;
+    }
     if (t->descriptors.job==MD_FD_RECHECK_SLOT) {
         int error=md_fd_origins_recheck(&t->descriptors.order,t->pid,(int)t->descriptors.request.args[0]);
         CHECK(!md_fd_order_complete(&t->descriptors.order)); t->descriptors.job=0;
@@ -358,7 +445,8 @@ void fd_start(struct thread *t) {
             return;
         }
     }
-    if ((!t->descriptors.job || t->descriptors.job==MD_FD_DUPLICATE_BEGIN) && !fd_loans_ready(t)) return;
+    if ((!t->descriptors.job || t->descriptors.job==MD_FD_DUPLICATE_BEGIN || range_turn(t))
+            && !fd_loans_ready(t)) return;
     int needs_fs=t->descriptors.job==MD_FD_INPUT ? (int)t->descriptors.request.args[1]==AT_FDCWD || (int)t->descriptors.request.args[2]==AT_FDCWD
         : t->descriptors.job==MD_FD_USE ? t->execution.request.nr==SYS_setns
         : !t->descriptors.job && (t->descriptors.cwd || md_clone_call(call->nr)
@@ -373,7 +461,7 @@ void fd_start(struct thread *t) {
         }
         CHECK(!md_fs_order_start(&t->descriptors.fs_order));
     }
-    if (t->descriptors.job) {
+    if (t->descriptors.job && !range_copy(t,call)) {
         long result=0;
         if (t->descriptors.job==MD_FD_DUPLICATE_BEGIN) {
             struct md_fd_observation view;
@@ -445,6 +533,18 @@ static int fd_release_untracked_close(struct thread *t,int number) {
 static void fd_native_start(struct thread *t) {
     struct user_pt_regs *r=&t->descriptors.registers;
     const struct seccomp_data *call=&t->descriptors.call;
+    if (call->nr==SYS_fcntl && (unsigned)call->args[1]==F_GETFD
+            && !t->descriptors.job && t->phase==IDLE && abi.ordered_fd_flags) {
+        unsigned plan=md_fd_mark_read(&t->descriptors.order,(int)call->args[0]);
+        if (plan) {
+            /* The reader borrows this turn through its actual F_GETFD and
+             * any bitmap observations. No gap for a close or a restart. */
+            t->descriptors.job=MD_FD_USE;
+            t->descriptors.marked_read=plan;
+            execution_begin(t,call,r,"pending-fd-flags");
+            return;
+        }
+    }
     if (!t->descriptors.job && !t->descriptors.cwd && !t->descriptors.capture && t->phase==IDLE
             && (call->nr==SYS_close || (call->nr==SYS_fcntl && (unsigned)call->args[1]==F_SETFD))
             && !t->debug.options && !t->debug.call_active && !t->debug.step_call
@@ -510,6 +610,11 @@ static void fd_native_start(struct thread *t) {
     unsigned long args[6];
     for (unsigned i=0;i<6;++i) args[i]=call->args[i];
     int error=0;
+    int exec=call->nr==SYS_execve || call->nr==SYS_execveat;
+    if (abi.ordered_fd_flags && (exec || (md_clone_call(call->nr) && !(t->process_op.cloning&CLONE_FILES))
+            || (call->nr==SYS_unshare && (args[0]&CLONE_FILES))
+            || (call->nr==SYS_close_range && (args[2]&CLOSE_RANGE_UNSHARE))))
+        error=copy_prepare(t,exec);
     if (!error) error=md_fd_mutation_prepare(t->resources.files,call->nr,args,&t->descriptors.mutation);
     if (!error && call->nr==SYS_pidfd_getfd) {
         struct foreign_duplicate *copy=t->descriptors.foreign;
@@ -608,8 +713,43 @@ static void fd_native_start(struct thread *t) {
     } else resume(t->pid,0);
 }
 
+static int range_arm(struct thread *t,const struct seccomp_data *range,int fd) {
+    const struct md_fd_range_archive *log=t->fs.range_archive;
+    unsigned count;
+    const int *numbers;
+    if (log) {
+        numbers=log->fds;
+        count=log->count;
+    } else {
+        struct md_buffer_span span;
+        int error=md_buffer_span(&t->fs.buffer,&span);
+        if (error) return error;
+        const struct md_fd_range_page *page=span.data;
+        if (span.size<sizeof(*page)) return -EOVERFLOW;
+        count=page->count;
+        if (count>sizeof(page->numbers)/sizeof(int)) return -EINVAL;
+        numbers=page->numbers;
+    }
+    if (!count || numbers[0]!=fd) return -EINVAL;
+    return md_fd_journal_prepare(&t->descriptors.journal,numbers,count,
+        (unsigned)range->args[0],(unsigned)range->args[1]);
+}
+
 void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *r,unsigned operation) {
     long nr=call->nr;
+    if (nr==SYS_fcntl && (unsigned)call->args[1]==F_GETFD && md_fd_flags_direct(t->resources.files,(int)call->args[0])) {
+        native_continue(t); return;
+    }
+    if (nr==SYS_close_range && t->ready && t->entered && t->phase==IDLE && !t->descriptors.job
+            && operation==MD_INTERCEPT_FD && md_range_mark_flags((unsigned)call->args[2])
+            && (unsigned)call->args[0]<=(unsigned)call->args[1]
+            && abi.ordered_fd_flags) {
+        execution_begin(t,call,r,"close-range-cloexec"); return;
+    }
+    if ((nr==SYS_dup3 || nr==SYS_close_range) && t->phase==IDLE && !t->descriptors.job
+            && operation==MD_INTERCEPT_FD && md_fd_mutation_impossible(nr,call->args[0],call->args[1],call->args[2])) {
+        native_continue(t); return;
+    }
     /* Birth, FS topology and file-table unsharing change the kernel carrier.
      * Ordinary slot mutations need only the ordered effect and its receipt. */
     if ((md_clone_call(nr) || nr==SYS_execve || nr==SYS_execveat || nr==SYS_unshare
@@ -617,6 +757,41 @@ void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user
             || (nr==SYS_close_range && (call->args[2]&CLOSE_RANGE_UNSHARE)))
             && entry_context(t,md_clone_call(nr) ? MD_CONTEXT_BIRTH
                 : nr==SYS_execve || nr==SYS_execveat ? MD_CONTEXT_EXEC : MD_CONTEXT_NAMESPACE)) return;
+    if (flag_turn(t)) {
+        /* The mark and its rollback are one mutation relative to fork,
+         * exec and slot replacements. Observe each real F_SETFD result
+         * without queuing behind the adapter's own turn. */
+        const struct seccomp_data *range=&t->execution.request;
+        int copy=range_copy(t,call);
+        int setter=nr==SYS_fcntl && (unsigned)call->args[1]==F_SETFD;
+        if (range_turn(t)) {
+            setter=setter && md_range_mark_flags((unsigned)range->args[2])
+                && (unsigned)call->args[0]>=(unsigned)range->args[0]
+                && (unsigned)call->args[0]<=(unsigned)range->args[1]
+                && !(call->args[2]&~(uint64_t)FD_CLOEXEC)
+                && (!(range->args[2]&CLOSE_RANGE_UNSHARE) || !call->args[2]);
+        } else setter=setter && call->args[0]==t->descriptors.request.args[1] && call->args[2]==FD_CLOEXEC;
+        if (operation!=MD_INTERCEPT_FD || t->phase!=DISPATCHING || t->descriptors.running
+                || md_fd_order_state(&t->descriptors.order)!=MD_RESOURCE_ORDER_RUNNING
+                || t->descriptors.order.table!=t->resources.files
+                || (!copy && !setter)) {
+            struct user_pt_regs rejected;
+            if (r) rejected=*r;
+            fd_return(t,r ? &rejected : NULL,-EPERM); return;
+        }
+        if (range_turn(t) && setter && call->args[2] && !t->descriptors.journal) {
+            int error=range_arm(t,range,(int)call->args[0]);
+            if (error) {
+                struct user_pt_regs rejected;
+                if (r) rejected=*r;
+                fd_return(t,r ? &rejected : NULL,error); return;
+            }
+        }
+        descriptor_retain(t,call,r);
+        if (copy) fd_start(t);
+        else fd_native_start(t);
+        return;
+    }
     if (t->descriptors.job==MD_FD_DUPLICATE_BEGIN) {
         /* The adapter already owns discovery/admission and the table turn.
          * Observe its exact duplicate or rollback close under that same turn;
@@ -789,11 +964,10 @@ int fd_native_io(struct thread *t,const struct ptrace_syscall_info *info) {
     }
     if (!action) return 0;
     if (statistics) { ++statistics->native_io; ++statistics->calls[call.nr].trace; }
-    /* An original-site call still passes the kernel's application filter.
-     * Retain its exit across TSYNC: interrupting a blocked read would restart
-     * it at that site under a newer policy. Resident native calls use the
-     * admitted gate and have no exit observer. */
-    if (t->phase==IDLE && effective_filter(t)) {
+    /* A TSYNC peer could interrupt an admitted wait and restart it under
+     * a newer policy. A sole mm owner cannot acquire such a peer while
+     * blocked: CLONE_THREAD requires CLONE_VM. Keep that wait native. */
+    if (t->phase==IDLE && effective_filter(t) && !md_memory_sole_owner(t->memory)) {
         uint64_t args[6]; memcpy(args,call.args,sizeof(args));
         if (md_execution_native_context(call.nr,args)==MD_CONTEXT_WAIT)
             t->phase=NATIVE_WAIT;
@@ -806,6 +980,14 @@ static void fd_control_needs_stop(struct thread *t) {
     CHECK(channel && !t->entry.admission && !t->entry.effect);
     t->entry.control=NULL;
     md_broker_entry_reply(broker,channel,MD_ENTRY_DECLINED,0);
+}
+
+static int fd_observe_exit(struct thread *t,struct user_pt_regs *r) {
+    if (t->terminal_observation && !t->trace_options_dirty) return 1;
+    if (t->entry.control) { fd_control_needs_stop(t); return 0; }
+    int error=task_observe_exit(t);
+    if (error) control_return(t,r,error,0);
+    return !error;
 }
 
 void fd_control(struct thread *t,const struct supervisor_control_request *control,struct user_pt_regs *r) {
@@ -829,6 +1011,36 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
                     : file ? md_proc_file_kind(file)+1 : md_descriptor_inode_is(object) ? MD_DESCRIPTOR_ANONYMOUS : 0;
                 md_fd_object_release(object);
             }
+        }
+    } else if (operation==MD_FD_MARK_PENDING) {
+        const struct seccomp_data *range=&t->execution.request;
+        unsigned long fd=control->args[1];
+        if (!range_turn(t) || t->phase!=DISPATCHING || id || control->args[2] || fd>=INT_MAX
+                || (unsigned)range->args[2]!=CLOSE_RANGE_CLOEXEC
+                || fd<(unsigned)range->args[0] || fd>(unsigned)range->args[1]) result=-EINVAL;
+        else result=md_fd_mark_prepare(&t->descriptors.order,(int)fd);
+    } else if (operation==MD_FD_MARK_RECHECK) {
+        if (t->descriptors.job!=MD_FD_ATTEMPT_END || t->phase!=DISPATCHING
+                || !id || id!=t->descriptors.request.args[0] || control->args[1]>MD_FD_MARK_RESERVED || control->args[2]
+                || (long)t->descriptors.request.args[1]!=-1) result=-EINVAL;
+        else {
+            result=md_fd_mark_below(&t->descriptors.order,(int)id-1,(enum md_fd_mark_evidence)control->args[1])+1;
+            t->descriptors.request.args[0]=(unsigned)result;
+        }
+    } else if (operation==MD_FD_ATTEMPT_BEGIN || operation==MD_FD_ATTEMPT_END) {
+        long nr=t->execution.request.nr,fd=(long)control->args[1];
+        int begin=operation==MD_FD_ATTEMPT_BEGIN;
+        if (!abi.ordered_fd_flags || t->phase!=DISPATCHING || (nr!=SYS_accept && nr!=SYS_accept4)
+                || t->descriptors.order.table || t->descriptors.running || t->descriptors.job
+                || !!t->descriptors.attempt.table==begin || !t->resources.files || id || control->args[2]
+                || (begin ? fd!=0 : fd< -1 || fd>=INT_MAX)) result=-EINVAL;
+        else {
+            if (begin && !fd_observe_exit(t,r)) return;
+            if (r) t->descriptors.registers=*r;
+            t->descriptors.request=*control; t->descriptors.job=operation;
+            int ready=md_fd_order_begin(t->resources.files,&t->descriptors.order,fd_wakeup);
+            if (ready<0) { t->descriptors.job=0; result=ready; }
+            else { if (ready) fd_start(t); else retry_wait(t,RETRY_FD); return; }
         }
     } else if (operation==MD_FD_RECHECK_SLOT) {
         if (!t->entry.control || t->phase!=IDLE || t->entry.execution || !t->ready
@@ -920,8 +1132,12 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
                 : operation==MD_FD_INPUT ? t->descriptors.exchange!=NULL
                 : !id || id!=md_fd_exchange_id(t->descriptors.exchange))) result=-EINVAL;
         else if (t->resources.files) {
+            if (operation==MD_FD_USE && t->execution.request.nr==SYS_close_range
+                    && (unsigned)t->execution.request.args[2]==CLOSE_RANGE_CLOEXEC
+                    && !fd_observe_exit(t,r)) return;
             if (r) t->descriptors.registers=*r;
             t->descriptors.request=*control; t->descriptors.job=operation;
+            if (range_turn(t)) t->descriptors.call=t->execution.request;
             int ready=md_fd_order_begin(t->resources.files,&t->descriptors.order,fd_wakeup);
             if (ready<0) { t->descriptors.job=0; result=ready; }
             else { if (ready) fd_start(t); else retry_wait(t,RETRY_FD); return; }
@@ -937,9 +1153,17 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
             CHECK(!md_fd_order_complete(&t->descriptors.order)); t->descriptors.job=0;
         }
     } else if (operation==MD_FD_RELEASE) {
-        if (id || control->args[1] || control->args[2] || t->descriptors.job!=MD_FD_USE
+        if (id || control->args[1]>(unsigned)(range_turn(t) || t->descriptors.marked_read>1) || control->args[2]
+                || (t->descriptors.job!=MD_FD_USE && t->descriptors.job!=MD_FD_ATTEMPT_END)
                 || md_fd_order_state(&t->descriptors.order)!=MD_RESOURCE_ORDER_RUNNING) result=-EINVAL;
         else {
+            if (t->descriptors.marked_read && control->args[1])
+                md_fd_mark_replaced(&t->descriptors.order,(int)t->execution.request.args[0]);
+            t->descriptors.marked_read=0;
+            if (t->descriptors.journal)
+                md_fd_journal_finish(&t->descriptors.order,&t->descriptors.journal,
+                    control->args[1] ? MD_FD_ROLLED_BACK : MD_FD_APPLIED);
+            if (range_turn(t)) md_fd_marks_finish(&t->descriptors.order,!control->args[1]);
             if (t->descriptors.fs_order.fs) CHECK(!md_fs_order_complete(&t->descriptors.fs_order));
             CHECK(!md_fd_order_complete(&t->descriptors.order)); t->descriptors.job=0;
         }
@@ -1007,18 +1231,69 @@ static int close_entry_begin(struct thread *t,long result,int errors,void (*comp
     return 1;
 }
 
-static void fd_entry_complete(struct thread *t,long result) {
-    long nr=t->descriptors.call.nr;
-    /* A cancelled effect never entered the kernel. In particular, it is not
-     * close(EINTR), which commits slot removal on Linux. */
-    fd_finish(t,t->entry.effect_cancelled ? -ECANCELED : result);
-    if (t->entry.effect_cancelled && t->entry.execution) result=RESTART_SIGNAL;
+/* A native allocator can install its result between source admission and
+ * the kernel copy. Only the private table knows whether the file made it.
+ * A reservation alone copies as a hole; do not retain its bit for reuse. */
+static struct md_task_call_arguments copied_effect(const struct fd_copied_flags *copy) {
+    int fd=copy->number[copy->count-1];
+    if (copy->exec) return (struct md_task_call_arguments){.number=SYS_close,.value={fd}};
+    return (struct md_task_call_arguments){.number=SYS_fcntl,.value={fd,F_SETFD,FD_CLOEXEC}};
+}
+static int copied_result(struct thread *t,long result) {
+    struct fd_copied_flags *copy=t->descriptors.copied;
+    /* A late close error cannot keep a socket installed. Never retry
+     * close; in particular EINTR is not an unstarted flag setter. */
+    if (!copy->exec && result==-EINTR) return 1;
+    if (result && result!=-EBADF && !(copy->exec && md_fd_close_committed(result))) {
+        /* The kernel copy has committed. A host denial cannot be rolled
+         * back or reported as a failed fork/exec. Do not expose a partial
+         * table or abandon unrelated tasks on the same supervisor. */
+        int stopped=copy->call.stage!=0;
+        fprintf(stderr,"Shroot: private fd table pid=%d fd=%d operation=%s result=%ld\n",
+            t->pid,copy->number[copy->count-1],copy->exec ? "close" : "setfd",result);
+        copy_discard(t);
+        CHECK(!kill(t->pid,SIGKILL) || errno==ESRCH);
+        if (stopped && tracee_request(t,PTRACE_CONT,NULL,NULL,"private-fd-table-failed")) {
+            t->kernel_resume=PTRACE_CONT; t->kernel_stopped=0;
+        }
+        return 0;
+    }
+    --copy->count;
+    return 1;
+}
+
+static void fd_entry_return(struct thread *t,long result) {
     /* C duplication retains its mutation turn until selector publication.
      * END owns provider retirement after releasing that turn, in both entry
      * transports; waiting here could block the provider's own FD operation. */
     if (t->descriptors.job!=MD_FD_DUPLICATE_BEGIN
-            && close_entry_begin(t,result,nr==SYS_close,fd_entry_reply)) return;
+            && close_entry_begin(t,result,t->descriptors.call.nr==SYS_close,fd_entry_reply)) return;
     fd_entry_reply(t,result);
+}
+
+static void fd_entry_copied(struct thread *t,long result) {
+    struct fd_copied_flags *copy=t->descriptors.copied;
+    if (!t->entry.effect_cancelled && !copied_result(t,result)) return;
+    if (copy->count) {
+        struct md_task_call_arguments args=copied_effect(copy);
+        entry_effect(t,args.number,args.value,fd_entry_copied);
+        return;
+    }
+    copy_discard(t);
+    fd_entry_return(t,0);
+}
+
+static void fd_entry_complete(struct thread *t,long result) {
+    /* A cancelled effect never entered the kernel. In particular, it is not
+     * close(EINTR), which commits slot removal on Linux. */
+    fd_finish(t,t->entry.effect_cancelled ? -ECANCELED : result);
+    if (t->descriptors.copied) {
+        struct md_task_call_arguments args=copied_effect(t->descriptors.copied);
+        entry_effect(t,args.number,args.value,fd_entry_copied);
+        return;
+    }
+    if (t->entry.effect_cancelled && t->entry.execution) result=RESTART_SIGNAL;
+    fd_entry_return(t,result);
 }
 
 static void close_event_complete(struct thread *t) {
@@ -1228,6 +1503,37 @@ void buffer_descriptor_begin(struct thread *t,const struct supervisor_control_re
 void descriptors_buffer_control(struct thread *t,const struct supervisor_control_request *control) {
     long result=-EINVAL;
     switch (control->command) {
+    case MD_BUFFER_FD_CAPACITY:
+    case MD_BUFFER_FD_RANGE: {
+        const struct seccomp_data *call=&t->execution.request;
+        if (t->phase!=DISPATCHING || call->nr!=SYS_close_range || !md_range_mark_flags((unsigned)call->args[2])) break;
+        if (control->command==MD_BUFFER_FD_CAPACITY) {
+            if (!control->args[0] && !control->args[1]) result=md_task_fd_capacity(t->pid);
+            break;
+        }
+        struct md_buffer_span span;
+        result=md_buffer_span(&t->fs.buffer,&span);
+        if (result) break;
+        if (span.size<sizeof(struct md_fd_range_page)) { result=-EOVERFLOW; break; }
+        unsigned first=(unsigned)call->args[0];
+        if (control->args[1]!=MD_RANGE_ENUMERATE) {
+            if (control->args[1]!=MD_RANGE_APPEND && control->args[1]!=MD_RANGE_LOAD) { result=-EINVAL; break; }
+            result=md_fd_range_archive_page(&t->fs.range_archive,(unsigned)control->args[1],
+                control->args[0],first,(unsigned)call->args[1],span.data);
+            break;
+        }
+        /* Preflight of a split checks the currently installed files under
+         * the turn. It never uses this list as the result of the split. */
+        result=md_fd_origins_sole_owner(t->resources.files)
+                || (range_turn(t) && (call->args[2]&CLOSE_RANGE_UNSHARE))
+            ? md_fd_range_reader_read(&t->fs.range,t->pid,first,(unsigned)call->args[1],
+                (int64_t)control->args[0],span.data) : MD_FD_RANGE_SHARED;
+        if (result==MD_FD_RANGE_NO_DIRECTORY) {
+            long slots=md_task_fd_capacity(t->pid);
+            ((struct md_fd_range_page *)span.data)->slots=slots>0 ? (unsigned)slots : 0;
+        }
+        break;
+    }
     case MD_BUFFER_DESCRIPTOR_META: {
         if (t->phase!=DISPATCHING || !t->fs.buffer.pool || (long)control->args[1]!=t->execution.request.nr) break;
         buffer_descriptor_begin(t,control); return;
@@ -1491,22 +1797,63 @@ int fd_capture_valid(const struct thread *t,const struct seccomp_data *call) {
         && args[1]==md_memory_buffer_address(t->memory,&t->fs.buffer)+offsetof(struct md_fs_buffer_frame,source);
 }
 
-int descriptors_native_exit(struct thread *t,pid_t pid) {
+static int fd_native_return(struct thread *t,long nr) {
+    if (!t->descriptors.job && close_begin(t,NULL,nr==SYS_close)) return 1;
+    if (md_clone_call(nr) || nr==SYS_execve || nr==SYS_execveat) return 0;
+    /* Bootstrap descriptor operations are not completion of the guest
+     * exec; only an entered image exposes stops. */
+    if (t->phase==IDLE && t->entered && t->image.process_image) {
+        if (debug_syscall_exit(t,NULL)) return 1;
+        t->debug.step_call=md_debugger_step(debugger,t->pid);
+    }
+    resume(t->pid,0); return 1;
+}
+
+void fd_copy_begin(struct thread *t,enum md_task_call_boundary boundary) {
+    struct fd_copied_flags *copy=t->descriptors.copied;
+    struct user_pt_regs regs;
+    if (!registers(t->pid,&regs)) return;
+    struct md_task_call_arguments args=copied_effect(copy);
+    int error=md_task_checkpoint_suspend(&checkpoints,t->pid);
+    if (!error) error=md_task_call_begin(&copy->call,native_trace,t->pid,boundary,&regs,
+        abi.task_call,abi.task_return,&args);
+    if (error) { CHECK(error==-ESRCH); t->resume_lost=1; }
+    else t->kernel_stopped=0;
+}
+
+int fd_copy_event(struct thread *t,int status) {
+    struct fd_copied_flags *copy=t->descriptors.copied;
+    struct md_task_call *call=&copy->call;
+    unsigned event=(unsigned)status>>16;
+    if (!call->stage || !WIFSTOPPED(status) || event==PTRACE_EVENT_EXEC || event==PTRACE_EVENT_EXIT) return 0;
+    if (task_call_signal(t,call,status)) return 1;
+    int ready=copy->count>1 ? md_task_call_collect(call,status) : md_task_call_event(call,status);
+    if (ready>0) {
+        if (!copied_result(t,call->result)) return 1;
+        if (copy->count) {
+            struct md_task_call_arguments args=copied_effect(copy);
+            ready=md_task_call_again(call,&args);
+        } else {
+            int startup=call->boundary==MD_TASK_CALL_USER,sig=copy->signal;
+            copy_discard(t); t->kernel_stopped=1;
+            if (startup) resume(t->pid,sig);
+            else CHECK(fd_native_return(t,t->descriptors.call.nr));
+            return 1;
+        }
+    }
+    if (ready<0) { CHECK(ready==-ESRCH); t->resume_lost=1; }
+    else t->kernel_stopped=0;
+    return 1;
+}
+
+int descriptors_native_exit(struct thread *t) {
     if (t->descriptors.running && !t->entry.effect) {
         long result;
         if (!stopped_result(t,&result)) return 1;
         long nr=t->descriptors.task ? t->descriptors.call.nr : t->descriptors.mutation.nr;
         fd_finish(t,result);
-        if (!t->descriptors.job && close_begin(t,NULL,nr==SYS_close)) return 1;
-        if (!md_clone_call(nr) && nr!=SYS_execve && nr!=SYS_execveat) {
-            /* Bootstrap descriptor operations are not completion of
-             * the guest exec; only an entered image exposes stops. */
-            if (t->phase==IDLE && t->entered && t->image.process_image) {
-                if (debug_syscall_exit(t,NULL)) return 1;
-                t->debug.step_call=md_debugger_step(debugger,pid);
-            }
-            resume(pid,0); return 1;
-        }
+        if (t->descriptors.copied) { fd_copy_begin(t,MD_TASK_CALL_EXIT); return 1; }
+        return fd_native_return(t,nr);
     }
     return 0;
 }

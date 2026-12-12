@@ -7,6 +7,7 @@
 #include <linux/seccomp.h>
 #include <pthread.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -111,10 +113,15 @@ static void cancelled_cleanup(void *unused) {
 static pthread_barrier_t barrier;
 static _Thread_local sigjmp_buf escape;
 static _Thread_local volatile sig_atomic_t escape_armed;
-static int escape_ready, escape_done;
+static int escape_ready;
 static void escape_handler(int signal) {
     (void)signal;
-    if (escape_armed) siglongjmp(escape,1);
+    if (escape_armed) {
+        /* Restoring the signal mask can deliver a pending signal before
+         * siglongjmp has restored the stack. Consume this jump only once. */
+        escape_armed=0;
+        siglongjmp(escape,1);
+    }
 }
 static void *escaping_thread(void *unused) {
     (void)unused;
@@ -123,12 +130,11 @@ static void *escaping_thread(void *unused) {
         __atomic_store_n(&escape_ready,1,__ATOMIC_RELEASE);
         for (;;) { struct stat st; assert(!stat("marker",&st)); }
     }
-    escape_armed=0;
+    assert(!escape_armed);
     int state;
     assert(!pthread_setcancelstate(PTHREAD_CANCEL_DISABLE,&state));
     assert(state==PTHREAD_CANCEL_ENABLE);
     assert(!pthread_setcancelstate(state,NULL));
-    __atomic_store_n(&escape_done,1,__ATOMIC_RELEASE);
     return NULL;
 }
 static void signal_abandonment(void) {
@@ -137,13 +143,10 @@ static void signal_abandonment(void) {
     assert(!sigaction(SIGUSR1,&action,&old));
     for (unsigned i=0;i<16;++i) {
         __atomic_store_n(&escape_ready,0,__ATOMIC_RELEASE);
-        __atomic_store_n(&escape_done,0,__ATOMIC_RELEASE);
         pthread_t thread; assert(!pthread_create(&thread,NULL,escaping_thread,NULL));
         while (!__atomic_load_n(&escape_ready,__ATOMIC_ACQUIRE)) sched_yield();
-        while (!__atomic_load_n(&escape_done,__ATOMIC_ACQUIRE)) {
-            int result=pthread_kill(thread,SIGUSR1); assert(!result || result==ESRCH);
-            sched_yield();
-        }
+        /* Once armed, the worker can leave its stat loop only via this signal. */
+        assert(!pthread_kill(thread,SIGUSR1));
         assert(!pthread_join(thread,NULL));
     }
     assert(!sigaction(SIGUSR1,&old,NULL));
@@ -179,67 +182,79 @@ static unsigned descriptor_count(void) {
     while (readdir(dir)) ++count;
     assert(!closedir(dir)); return count;
 }
-static int fifo_finished, fifo_signalled, fifo_opened, fifo_writer_ready;
-static void fifo_signal(int signal) {
-    (void)signal;
-    __atomic_store_n(&fifo_signalled,1,__ATOMIC_RELEASE);
+static sem_t fifo_progress;
+static _Thread_local volatile sig_atomic_t fifo_restart;
+static const char fifo_path[]="signal-fifo";
+static void fifo_signal(int signal,siginfo_t *info,void *context) {
+    (void)signal; (void)info;
+    const ucontext_t *uc=context;
+    if (fifo_restart && uc->uc_mcontext.regs[8]==SYS_openat
+            && uc->uc_mcontext.regs[1]==(uintptr_t)fifo_path) {
+        int saved=errno;
+        fifo_restart=0;
+        if (sem_post(&fifo_progress)) _exit(92);
+        errno=saved;
+    }
 }
 static void *fifo_signalled_open(void *context) {
     int restart=(int)(uintptr_t)context;
+    fifo_restart=restart;
     int b=pthread_barrier_wait(&barrier); assert(!b || b==PTHREAD_BARRIER_SERIAL_THREAD);
-    int fd=open("signal-fifo",O_RDONLY|O_CLOEXEC);
+    int fd=open(fifo_path,O_RDONLY|O_CLOEXEC);
     if (restart) {
         assert(fd>=0);
-        __atomic_store_n(&fifo_opened,1,__ATOMIC_RELEASE);
-        while (!__atomic_load_n(&fifo_writer_ready,__ATOMIC_ACQUIRE)) sched_yield();
+        b=pthread_barrier_wait(&barrier); assert(!b || b==PTHREAD_BARRIER_SERIAL_THREAD);
         char byte; ssize_t n;
         do { n=read(fd,&byte,1); } while (n<0 && errno==EINTR);
         assert(n==1 && byte=='x' && !close(fd));
     } else {
         if (fd!=-1 || errno!=EINTR) fprintf(stderr,"Unexpected signalled FIFO completion: fd=%d errno=%d\n",fd,errno);
         assert(fd==-1 && errno==EINTR);
+        assert(!sem_post(&fifo_progress));
     }
-    __atomic_store_n(&fifo_finished,1,__ATOMIC_RELEASE);
     return NULL;
 }
 static void fifo_signals(void) {
     unsigned before=descriptor_count();
-    assert(!mkfifo("signal-fifo",0600));
+    assert(!mkfifo(fifo_path,0600));
     for (unsigned round=0;round<8;++round) for (int restart=0;restart<2;++restart) {
-        struct sigaction action={.sa_handler=fifo_signal,.sa_flags=restart ? SA_RESTART : 0},old;
+        struct sigaction action={.sa_sigaction=fifo_signal,.sa_flags=SA_SIGINFO|(restart ? SA_RESTART : 0)},old;
         sigemptyset(&action.sa_mask); assert(!sigaction(SIGUSR1,&action,&old));
-        __atomic_store_n(&fifo_finished,0,__ATOMIC_RELEASE);
-        __atomic_store_n(&fifo_signalled,0,__ATOMIC_RELEASE);
-        __atomic_store_n(&fifo_opened,0,__ATOMIC_RELEASE);
-        __atomic_store_n(&fifo_writer_ready,0,__ATOMIC_RELEASE);
+        assert(!sem_init(&fifo_progress,0,0));
         assert(!pthread_barrier_init(&barrier,NULL,2));
         pthread_t thread; assert(!pthread_create(&thread,NULL,fifo_signalled_open,(void *)(uintptr_t)restart));
         int b=pthread_barrier_wait(&barrier); assert(!b || b==PTHREAD_BARRIER_SERIAL_THREAD);
         int writer=-1;
-        while (!__atomic_load_n(&fifo_finished,__ATOMIC_ACQUIRE)) {
-            if (restart && __atomic_load_n(&fifo_signalled,__ATOMIC_ACQUIRE)) {
-                writer=open("signal-fifo",O_WRONLY|O_NONBLOCK|O_CLOEXEC);
-                if (writer>=0) {
-                    /* An interrupted native FIFO open may close its temporary
-                     * reader before restarting. Retain the writer until the
-                     * application confirms its final open, then test data. */
-                    while (!__atomic_load_n(&fifo_opened,__ATOMIC_ACQUIRE)) sched_yield();
-                    __atomic_store_n(&fifo_writer_ready,1,__ATOMIC_RELEASE);
-                    assert(write(writer,"x",1)==1); break;
-                }
-                assert(errno==ENXIO);
-            }
-            assert(!pthread_kill(thread,SIGUSR1)); sched_yield();
+        /* EVENT_WAIT: wait for EINTR or an interrupted FIFO open. A signal can arrive
+         * before open; retry without starving the reader with pending signals. */
+        for (;;) {
+            int rc=pthread_kill(thread,SIGUSR1);
+            assert(!rc || rc==ESRCH);
+            struct timespec next;
+            assert(!clock_gettime(CLOCK_REALTIME,&next));
+            next.tv_nsec+=10000000;
+            if (next.tv_nsec>=1000000000) { next.tv_nsec-=1000000000; ++next.tv_sec; }
+            do rc=sem_timedwait(&fifo_progress,&next); while (rc && errno==EINTR);
+            if (!rc) break;
+            assert(errno==ETIMEDOUT);
+        }
+        if (restart) {
+            writer=open(fifo_path,O_WRONLY|O_CLOEXEC);
+            assert(writer>=0);
+            /* Keep the writer alive across the reader's restarted open. */
+            b=pthread_barrier_wait(&barrier); assert(!b || b==PTHREAD_BARRIER_SERIAL_THREAD);
+            assert(write(writer,"x",1)==1);
         }
         assert(!pthread_join(thread,NULL));
         if (writer>=0) assert(!close(writer));
+        assert(!sem_destroy(&fifo_progress));
         assert(!pthread_barrier_destroy(&barrier)); assert(!sigaction(SIGUSR1,&old,NULL));
     }
-    assert(!unlink("signal-fifo") && descriptor_count()==before);
+    assert(!unlink(fifo_path) && descriptor_count()==before);
     puts("PASS " MD_LIBC_NAME " FIFO signals: EINTR, SA_RESTART, completed endpoint and exact FD retirement");
 }
 static void descriptor_contracts(void) {
-    int warm=open("marker",O_RDONLY|O_CLOEXEC); assert(warm>=0); close(warm);
+    int warm=open("marker",O_RDONLY|O_CLOEXEC); assert(warm>=0 && !close(warm));
     unsigned before=descriptor_count();
     for (unsigned i=0;i<64;++i) {
         int fd=open("created",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
@@ -256,11 +271,20 @@ static void descriptor_contracts(void) {
         fd=open("marker",O_PATH|O_CLOEXEC); assert(fd>=0 && (fcntl(fd,F_GETFL)&O_PATH));
         assert(!fstat(fd,&st) && st.st_size==7); assert(!close(fd));
     }
-    /* Typed mount-context FDs retain the kernel carrier even when ordinary
-     * opens become native plans. Keep that publication path under coverage. */
+    assert(descriptor_count()==before);
+    /* A first typed publication may install the table's persistent channel
+     * in the lowest free slot. It must not consume a slot per request. */
     for (unsigned i=0;i<128;++i) {
         int fd=syscall(SYS_fsopen,"tmpfs",1);
         assert(fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC && !close(fd));
+        assert(fcntl(fd,F_GETFD)==-1 && errno==EBADF);
+        if (!i && descriptor_count()!=before) {
+            int type; socklen_t size=sizeof(type);
+            assert(fcntl(warm,F_GETFD)==FD_CLOEXEC);
+            assert(!getsockopt(warm,SOL_SOCKET,SO_TYPE,&type,&size) && type==SOCK_SEQPACKET);
+            ++before;
+            assert(descriptor_count()==before);
+        }
     }
     assert(descriptor_count()==before);
     puts("PASS " MD_LIBC_NAME " FD: exclusive creation, CLOEXEC, O_PATH and exact descriptor retirement");

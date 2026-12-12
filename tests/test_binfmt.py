@@ -67,13 +67,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True)
     parser.add_argument('--name', default='alpine')
+    parser.add_argument('--store', help='Existing store accessible to the selected executor; required for local runs')
     parser.add_argument('--systemd', action='store_true')
     parser.add_argument('--qemu', type=Path, help='x86-64 ELF fixture, built from fixtures/binfmt-x86_64.S; requires guest qemu-x86_64')
     args = parser.parse_args()
     suite = Suite(args.build, args.build)
     target = '/opt/md-binfmt-fixture'
     try:
-        info = suite.installed_environment(args.name)
+        info = suite.installed_environment(args.name, args.store)
         suite.report['environment'] = info
         for name in ('test_binfmt_rule', 'binfmt_guest'):
             binary = 'libshroot_guest_' + name + '.so'

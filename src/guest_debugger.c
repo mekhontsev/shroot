@@ -434,7 +434,6 @@ int md_debugger_syscall_observed(struct md_debugger *d,pid_t pid,const struct pt
     p->syscall_stop=entry ? 1 : 2;
     p->syscall_marker=entry ? 0 : 1;
     p->syscall=*info;
-    if (!(p->options&PTRACE_O_TRACESYSGOOD)) p->syscall.op=PTRACE_SYSCALL_INFO_NONE;
     return stopped;
 }
 void md_debugger_exit(struct md_debugger *d, pid_t pid, int status) {
@@ -669,6 +668,10 @@ static long control(struct md_debugger *d, pid_t caller, const struct seccomp_da
     case PTRACE_GETREGSET: case PTRACE_SETREGSET: return regset(d,caller,p,op,address,data);
     case PTRACE_GET_SYSCALL_INFO: {
         struct ptrace_syscall_info info=p->syscall;
+        /* TRACESYSGOOD limits reporting, not the retained entry or the
+         * effect of subsequent regset edits on that entry. */
+        if (p->syscall_stop && !(WSTOPSIG(p->status)&0x80))
+            info.op=PTRACE_SYSCALL_INFO_NONE;
         if (info.op==PTRACE_SYSCALL_INFO_NONE) {
             struct user_pt_regs registers;
             struct iovec io={&registers,sizeof(registers)};

@@ -5,6 +5,18 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
+/* Namespace copies share only the backing pins, never mount instances.
+ * The index is weak: the last pin can outlive the last family membership. */
+struct md_mount_family {
+    pthread_mutex_t lock;
+    unsigned count, pins;
+    struct md_mount_namespace *first;
+    struct md_resource_wakeup *wakeup;
+    atomic_int collect;
+    struct md_mount_endpoint **index;
+};
+void md_mount_family_unlock_after_drop(struct md_mount_family *);
+
 struct md_mount_namespace {
     atomic_uint refs;
     atomic_int managed_paths;

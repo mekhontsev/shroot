@@ -8,10 +8,30 @@
 #include <sys/stat.h>
 
 struct md_inode_lifetime;
+/* One immutable backing reference. A mount owns one reference per endpoint;
+ * a tentative layout borrows them until its placement is committed. */
+struct md_mount_endpoint {
+    atomic_uint refs;
+    int fd;
+    struct md_mount_family *family;
+    struct md_mount_endpoint *next;
+    dev_t device;
+    ino_t inode;
+    uint64_t mount_id;
+};
+struct md_view_mount;
+int md_mount_endpoint_copy(struct md_mount_endpoint **,struct md_mount_namespace *,
+    const struct md_view_mount *owner,int fd,const struct stat *);
+/* Consumes the owned descriptor even on allocation failure. */
+int md_mount_endpoint_take(struct md_mount_endpoint **,int fd);
+struct md_mount_endpoint *md_mount_endpoint_retain(struct md_mount_endpoint *);
+void md_mount_endpoint_release(struct md_mount_endpoint *);
+static inline int md_mount_fd(const struct md_mount_endpoint *p) { return p ? p->fd : -1; }
+
 enum md_mount_backing { MD_MOUNT_NATIVE, MD_MOUNT_INODE, MD_MOUNT_PROC, MD_MOUNT_DEVPTS, MD_MOUNT_CGROUP, MD_MOUNT_SYSFS, MD_MOUNT_MQUEUE, MD_MOUNT_PROVIDER };
 /* Stable mount identity, independently of its placement or worker connection. */
 struct md_view_mount {
-    int source, target;
+    struct md_mount_endpoint *source, *target;
     struct md_mount_policy policy;
     struct md_mount_links links;
     unsigned id;
@@ -26,8 +46,8 @@ struct md_view_mount {
     struct md_ipc_namespace *ipc_namespace;
     struct md_control_file file;
     int detached, locked;
-    /* Host carriers admitted locally but not transferable through SCM_RIGHTS. */
-    int local_custody;
+    /* A transport decision belongs to this exact source/covered placement. */
+    enum { MD_MOUNT_UNTESTED, MD_MOUNT_TRANSFERABLE, MD_MOUNT_LOCAL } transport;
     /* Implicit launch providers retained by a root moved through pivot_root. */
     int root_providers;
     atomic_uint anchors;
@@ -39,9 +59,10 @@ struct md_view_mount {
 void md_view_mount_close(struct md_view_mount *);
 /* Independent instance and policy; providers and propagation retain identity.
  * Failure leaves a closeable candidate and never changes the source. */
-int md_view_mount_clone(struct md_view_mount *,const struct md_view_mount *,int target,struct md_view_mount *parent);
+int md_view_mount_clone(struct md_view_mount *,const struct md_view_mount *,struct md_view_mount *parent,
+                        uint64_t generation);
 /* Admit a new instance from its retained endpoints. Startup may already have
  * inspected the source to create a matching target; never reopen a pathname. */
 int md_view_mount_admit(struct md_view_mount *,const struct stat *source);
-int md_view_mount_prepare_transport(struct md_view_mount *);
+int md_view_mount_check_transport(struct md_view_mount *,const struct md_view_mount *parent);
 #endif

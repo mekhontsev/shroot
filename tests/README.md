@@ -76,6 +76,38 @@ capability fallbacks on these hosts, not a real 5.15 kernel. Executing stock mus
 applications alone does not qualify a musl-hosted runtime; that build is covered
 separately below.
 
+### Linux 5.10 and 5.15
+
+The kernel comparison boots two ARM64 kernels in QEMU (KVM or HVF), with
+4 KiB pages and an unprivileged test user (UID 1000, no effective capabilities).
+These are real kernels, not capability profiles.
+
+| Kernel | L1 | L2 (outer Base, inner Lazy) |
+| --- | --- | --- |
+| Debian 5.10.0-32-arm64 (5.10.223) | 305/305 | 302/305 in the full run; all three failures passed on rerun |
+| Ubuntu 5.15.0-208-generic (5.15.225) | 305/305 | 299/305 and 301/305 in full runs; all seven distinct failures passed on rerun |
+
+The L2 results combine builds, not a single clean run. The separate mount
+lifetime regression passed on both kernels at both levels. Stock glibc and
+musl fixtures exercised descriptor ownership, interrupted and restarted
+operations in both Base and Lazy.
+
+Headless Debian 13 and Alpine 3.25 workloads included Docker, Podman,
+rootless containers, LXC, the LTP selection and single- and two-node k3s.
+This is not a pass for every package or driver. Netavark with nftables
+failed IPv6 loopback publication on both kernels; wildcard publication
+from a non-loopback IPv6 address passed. Alpine's BuildKit 0.33.0 retained
+records after cancellation; 0.34.1 passed. A rootless UDP timeout on Debian
+5.10 did not recur in the final checks. The debugger fixtures ran, but the
+VM images lacked tools for the full debugger workflow.
+
+Compare matched workloads on the same VM host. In particular, marking a
+range close-on-exec can cost substantially more on 5.10 without native
+`CLOSE_RANGE_CLOEXEC`. VM timings do not predict Android performance.
+The Android integration checks passed under User (70/70) and Shell (75/75)
+on API 36, Linux 6.12.23 with 4 KiB pages. They do not qualify physical
+Android devices on 5.10 or 5.15, or Android with 16 KiB pages.
+
 ### Nested Runtime
 
 `test_nested_runtime.py BUILD --case nested` creates disposable outer and inner
@@ -133,7 +165,14 @@ CTest discovers these scenario names from the runner and registers each separate
 so one failure neither prevents later scenarios nor requires replaying earlier ones.
 
 For a **full suite at level N**, start every command from the current CTest
-manifest inside N enclosing Shroot runtimes. Do not subtract a layer for
+manifest inside N enclosing Shroot runtimes. For an ARM64 cross-build, set
+`-DSHROOT_CROSS_TEST_MANIFEST=ON` at configure time to register the same
+target tests for external execution. `ctest --show-only=json-v1` then lists
+the commands for that build; discovery on the build host is not a test run.
+Make its build tree, source paths and referenced tools available to the guest.
+Use `ctest --no-tests=error` for selections: a successful empty selection
+is not coverage.
+Do not subtract a layer for
 tests that launch guests: at level three, a test that starts one guest exercises
 level four, and a test that starts two exercises level five. Run one case at
 a time and record the enclosing depth with each result. For timing comparisons,
@@ -156,7 +195,11 @@ it to its client test. This replaces command wall timeouts, not protocol deadlin
 not pass a depth, option or environment variable to the program under test.
 The outer runner records elapsed time, checks progress across the owned process
 tree, and handles cancellation; lack of output alone is not evidence of a hang.
-Ordinary runs keep their runner timeouts.
+Ordinary runs keep their runner timeouts. Size the observer for the work in
+one invocation (including repeated launches), independently of the machine
+and nesting depth. Before extending that budget, verify completion with the
+same inputs and assertions under an outer observer. Do not adjust a deadline
+that is part of the behavior under test.
 
 ## Fixture Transports
 

@@ -361,7 +361,7 @@ def main():
         remote_log = suite.base + '/runtime.log'
         local_log = suite.output.with_suffix('.log')
         try:
-            suite.command(['/system/bin/sh', '-c', shlex.join(command) + ' >' +
+            suite.command([suite.executor.shell, '-c', shlex.join(command) + ' >' +
                            shlex.quote(remote_log) + ' 2>&1'], timeout=deadline+20)
         finally:
             suite.download(remote_log, local_log, overwrite=True)

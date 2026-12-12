@@ -16,6 +16,7 @@
 #include "sysfs_view.h"
 #include <assert.h>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <linux/rtnetlink.h>
 #include <linux/fib_rules.h>
@@ -26,10 +27,12 @@
 #include <netinet/in.h>
 #include <linux/sockios.h>
 #include <linux/if_arp.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct packet { union { struct nlmsghdr align; unsigned char bytes[2048]; }; };
@@ -81,6 +84,41 @@ static int reject_after_notification(void *context,const void *data,size_t size)
     struct nlmsghdr header; memcpy(&header,packet+sizeof(envelope),sizeof(header));
     assert(header.nlmsg_type==RTM_NEWADDR && !header.nlmsg_seq);
     return -EAGAIN;
+}
+static void route_prefixes(void) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_network_interface *link=md_network_interface_find(n,0,"eth0"); assert(link);
+    unsigned initial=n->route_count;
+    struct packet packet;
+    struct nlmsghdr *h=request(&packet,RTM_NEWROUTE,NLM_F_CREATE|NLM_F_EXCL);
+    h->nlmsg_len=NLMSG_LENGTH(sizeof(struct rtmsg));
+    struct rtmsg *m=NLMSG_DATA(h);
+    *m=(struct rtmsg){.rtm_family=AF_INET6,.rtm_dst_len=65,.rtm_table=RT_TABLE_MAIN,
+        .rtm_protocol=RTPROT_BOOT,.rtm_type=RTN_UNICAST};
+    struct md_ip_address host,network;
+    assert(!md_network_profile_ip("fd6d:6473:2:0:ffff::1",&host));
+    assert(!md_network_profile_ip("fd6d:6473:2:0:8000::",&network));
+    struct rtattr *dst=attr(h,RTA_DST,host.bytes,16);
+    attr(h,RTA_OIF,&link->info.index,4);
+    assert(!ack(n,&root,h,NULL));
+    assert(n->route_count==initial+1 && md_ip_equal(n->routes[initial].destination,network));
+    memcpy(RTA_DATA(dst),network.bytes,16);
+    assert(ack(n,&root,h,NULL)==-EEXIST);
+    memcpy(RTA_DATA(dst),host.bytes,16);
+    h->nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|NLM_F_REPLACE;
+    assert(!ack(n,&root,h,NULL) && n->route_count==initial+1);
+    h->nlmsg_type=RTM_DELROUTE; h->nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK;
+    assert(!ack(n,&root,h,NULL) && n->route_count==initial);
+
+    h=request(&packet,RTM_NEWROUTE,NLM_F_CREATE|NLM_F_EXCL);
+    h->nlmsg_len=NLMSG_LENGTH(sizeof(struct rtmsg));
+    *(struct rtmsg *)NLMSG_DATA(h)=(struct rtmsg){.rtm_family=AF_INET,.rtm_dst_len=24,
+        .rtm_table=RT_TABLE_MAIN,.rtm_protocol=RTPROT_BOOT,.rtm_type=RTN_UNICAST};
+    assert(!md_network_profile_ip("192.0.2.1",&host));
+    attr(h,RTA_DST,host.bytes,4); attr(h,RTA_OIF,&link->info.index,4);
+    assert(ack(n,&root,h,NULL)==-EINVAL && n->route_count==initial);
+    md_identity_release(&root); md_network_namespace_release(n);
 }
 static void route_metrics(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
@@ -575,6 +613,56 @@ static void link_flags(void) {
     md_network_namespace_release(n); md_identity_release(&root); md_identity_release(&user);
     puts("PASS link flags: TAP UP/NOARP, permissions, masked/unmasked state and attribute-only preservation");
 }
+static void sysfs_no_directory_pins(int root) {
+    struct stat net,classes;
+    assert(!fstatat(root,"devices/virtual/net",&net,AT_SYMLINK_NOFOLLOW));
+    assert(!fstatat(root,"class/net",&classes,AT_SYMLINK_NOFOLLOW));
+    DIR *fds=opendir("/proc/self/fd"); assert(fds);
+    for (;;) {
+        errno=0;
+        struct dirent *entry=readdir(fds);
+        if (!entry) { assert(!errno); break; }
+        if (entry->d_name[0]=='.') continue;
+        struct stat st;
+        assert(!fstat(atoi(entry->d_name),&st));
+        assert(st.st_dev!=net.st_dev || st.st_ino!=net.st_ino);
+        assert(st.st_dev!=classes.st_dev || st.st_ino!=classes.st_ino);
+    }
+    assert(!closedir(fds));
+}
+static void sysfs_refresh_budget(struct md_sysfs *view,unsigned index) {
+    int root=md_sysfs_root(view);
+    sysfs_no_directory_pins(root);
+    /* Fail first while acquiring the pair, then while staging a new veth.
+     * dup finds the lowest free slots even with gaps in the inherited table. */
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    int slots[2];
+    for (unsigned i=0;i<2;++i) { slots[i]=dup(root); assert(slots[i]>=0); }
+    for (unsigned i=0;i<2;++i) assert(!close(slots[i]));
+    struct rlimit limit=saved;
+    for (unsigned i=0;i<2;++i) {
+        limit.rlim_cur=(rlim_t)slots[i]+1;
+        assert(!setrlimit(RLIMIT_NOFILE,&limit));
+        int error=md_sysfs_refresh(view);
+        assert(!setrlimit(RLIMIT_NOFILE,&saved));
+        assert(error==-EMFILE);
+        sysfs_no_directory_pins(root);
+    }
+    assert(!md_sysfs_refresh(view));
+    sysfs_no_directory_pins(root);
+
+    int fd=openat(root,"class/net/veth-guest/ifindex",O_PATH|O_CLOEXEC);
+    assert(fd>=0);
+    struct md_sysfs_node node;
+    limit.rlim_cur=0;
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    int error=md_sysfs_node(view,fd,&node);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    assert(!error && node.interface==index && S_ISREG(node.stat.st_mode));
+    assert(!close(fd));
+    puts("PASS sysfs directory retirement, refresh retry and unchanged lookup without free descriptors");
+}
 void test_network_route(void) {
     link_flags();
     neighbor_ioctl();
@@ -585,6 +673,7 @@ void test_network_route(void) {
     point_to_point();
     copied_ip_configuration();
     scoped_gateway();
+    route_prefixes();
     route_metrics();
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
     struct md_network_namespace *child=md_network_namespace_copy(n,NULL);
@@ -636,6 +725,7 @@ void test_network_route(void) {
     info->rta_len=(char *)h+h->nlmsg_len-(char *)info;
     assert(!ack(n,&root,h,NULL) && n->count==5);
     unsigned endpoint=md_network_interface_find(n,0,"veth-guest")->info.index;
+    sysfs_refresh_budget(sysfs,endpoint);
     assert(md_network_interface_find(n,endpoint,NULL)->info.tx_queue_length==77);
     struct md_fd_object *socket=md_network_socket_new(n);
     assert(socket && md_network_interface_ioctl(SIOCGIFHWADDR) && md_network_interface_ioctl(SIOCSIFHWADDR));

@@ -97,34 +97,58 @@ void proc_query_start(struct thread *t) {
     t->phase = PROC_OPENING; resume(t->pid, 0);
 }
 
+long proc_image_finish(struct thread *t,long value) {
+    struct md_notification_result *r=&t->proc.delivery;
+    retry_clear(t,RETRY_PROC_DELIVERY);
+    md_fs_buffer_cancel(&t->proc.snapshot);
+    if (r->active) {
+        /* This capture is the open's final result. Its application return
+         * checkpoint wins over a lost scalar reply, never over a host denial
+         * before installation. */
+        if (r->installed) value=r->value;
+        CHECK(!md_notification_result_clear(r));
+        close(t->proc.image_fd); t->proc.image_fd=-1;
+    }
+    return value;
+}
+
+static int proc_delivery_state(struct thread *t,int state) {
+    struct md_notification_result *r=&t->proc.delivery;
+    if (state==MD_NOTIFICATION_STATUS) state=md_notification_result_reply(r);
+    if (state==MD_NOTIFICATION_WAIT) retry_wait(t,RETRY_PROC_DELIVERY);
+    else if (state==MD_NOTIFICATION_DELIVERED && !r->installed) proc_image_finish(t,0);
+    else if (state<0) {
+        if (!r->installed) proc_image_finish(t,0);
+        return state;
+    }
+    return 0;
+}
+
 void proc_deliver(struct thread *t) {
     retry_clear(t,RETRY_PROC_DELIVERY);
-    if (!t->proc.delivery.files.table) return;
-    int installed=md_fd_install_progress(&t->proc.delivery);
-    if (installed==MD_FD_INSTALL_WAIT) { retry_wait(t,RETRY_PROC_DELIVERY); return; }
-    CHECK(!t->proc.delivery.retire_error);
-    close(t->proc.image_fd); t->proc.image_fd=-1;
-    if (installed==MD_FD_INSTALL_CANCELLED) return;
-    if (installed<0) {
-        struct seccomp_notif_resp reply={.id=t->proc.delivery.notification,.error=installed};
-        CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
-    }
+    if (t->proc.delivery.install.files.table)
+        CHECK(!proc_delivery_state(t,md_notification_result_progress(&t->proc.delivery)));
 }
 
 /* Consumes the snapshot FD, retaining it through destination publication. */
 static int proc_snapshot_install(struct thread *t,const struct seccomp_notif *q,int fd) {
     struct md_fd_object *pin=md_fd_native_pin_new(fd,NULL);
-    int error=pin ? md_fd_install_begin(&t->proc.delivery,t->resources.files,listener,q->id,
-        fd,pin,(unsigned)q->data.args[3]&O_CLOEXEC,fd_wakeup) : -errno;
+    struct md_notification_result *r=&t->proc.delivery;
+    int error=pin ? md_notification_result_fd(r,&q->data,t->resources.files,
+        fd,pin,(unsigned)q->data.args[3]&O_CLOEXEC) : -errno;
     md_fd_object_release(pin);
-    if (!error) {
-        t->proc.image_fd=fd;
-        proc_deliver(t);
-    } else close(fd);
-    return error;
+    if (error) { close(fd); return error; }
+    t->proc.image_fd=fd; r->checked_install=split_fd_delivery;
+    return proc_delivery_state(t,md_notification_result_offer(r,listener,q->id,fd_wakeup));
 }
 
 void proc_image_request(struct thread *t,const struct seccomp_notif *q) {
+    struct md_notification_result *r=&t->proc.delivery;
+    if (t->phase==DISPATCHING && md_notification_result_matches(r,&q->data)) {
+        if (r->delivered) { CHECK(r->installed && md_notification_retire(listener,q->id,r->value)>=0); return; }
+        CHECK(!proc_delivery_state(t,md_notification_result_offer(r,listener,q->id,fd_wakeup)));
+        return;
+    }
     struct thread *target=find_thread((pid_t)q->data.args[1]);
     struct proc_owner owner=proc_owner((pid_t)q->data.args[1]);
     const struct md_private_memory_access *access=target ? md_memory_private_access(target->memory) : NULL;
@@ -202,14 +226,14 @@ static int proc_node_stat(struct proc_owner target, enum md_proc_file_kind kind,
         struct md_namespace_reference ref=md_namespace_reference_capture(
             (enum md_namespace_kind)(kind-MD_PROC_FILE_NS_USER),target.resources,target.identity->user_namespace);
         md_namespace_reference_stat(&ref,value); md_namespace_reference_release(&ref);
-        *node=(struct md_proc_file_node){value->st_dev,value->st_ino,target.pid}; return 0;
+        *node=(struct md_proc_file_node){.device=value->st_dev,.inode=value->st_ino,.process=target.pid}; return 0;
     }
     if (md_proc_file_sysctl(kind)) {
         /* These virtual sysctls exist independently of Android's sysctl DAC
          * and SELinux labels. The accessible proc parent supplies the device. */
         int error=md_proc_sysctl_stat(kind,value);
         if (error) return error;
-        *node=(struct md_proc_file_node){value->st_dev,value->st_ino,0};
+        *node=(struct md_proc_file_node){.device=value->st_dev,.inode=value->st_ino};
         return 0;
     }
     return md_proc_file_task_stat(target.pid,target.identity,
@@ -340,16 +364,9 @@ static int proc_file_publish(struct thread *t,struct md_proc_file *file) {
     if (!buffer_service) {
         /* Direct-root launches have no filesystem worker. Use the same
          * retained result and rights transfer as their network providers. */
-        struct md_buffer_span span;
-        int error=md_buffer_span(&t->fs.buffer,&span);
-        if (!error && span.size<sizeof(struct md_fs_buffer_frame)) error=-EINVAL;
-        if (error) { md_fs_buffer_open_release(&opened); return error; }
-        struct md_fs_buffer_frame *frame=span.data;
-        frame->reply=(struct md_fs_response){.delivery=MD_FS_REPLIED,.result={.fd=-1,
-            .selectors=md_fd_object_selectors(opened.object)}};
-        frame->transfer=MD_FS_BUFFER_RIGHTS;
-        t->fs.open=opened;
-        buffer_reply(t,0); return 0;
+        int error=buffer_stage_rights(t,opened);
+        if (!error) buffer_reply(t,0);
+        return error;
     }
     struct md_fs_result result={.fd=-1};
     int error=md_fs_buffer_adopt(buffer_service,t->pid,t->resources.fs,MD_FS_OPEN,opened.flags,
@@ -597,14 +614,18 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
             if (!error && source && !control && (node.device!=previous.device || node.inode!=previous.inode)) error=-ESRCH;
             unsigned mode=(flags&MD_O_ACCMODE)!=O_RDONLY || (flags&O_TRUNC) ? W_OK : R_OK;
             if (!error && namespace && (flags&O_NOFOLLOW) && !(flags&O_PATH)) error=-ELOOP;
-            if (!error && !(flags&O_PATH)) error=control ? md_proc_file_control_access(source,&t->identity,mode)
-                : namespace || md_proc_file_cgroup_kind(file_kind) ? mode==W_OK ? -EACCES : 0
-                : sysctl ? md_proc_sysctl_access(file_kind,&t->identity,mode,1)
-                : md_proc_file_task_access(&t->identity,&st,mode,1);
-            if (!error && (flags&O_NOATIME) && !(flags&O_PATH)) error=md_file_noatime(&st,&t->identity);
+            if (!error && md_proc_file_task(file_kind)) {
+                if (!source) error=md_proc_file_task_open_access(&t->identity,&st,flags,0);
+            } else if (!error && !(flags&O_PATH)) {
+                error=control ? md_proc_file_control_access(source,&t->identity,mode)
+                    : namespace ? mode==W_OK ? -EACCES : 0
+                    : sysctl ? md_proc_sysctl_access(file_kind,&t->identity,mode,1)
+                    : md_proc_file_task_access(&t->identity,&st,mode,1);
+                if (!error && (flags&O_NOATIME)) error=md_file_noatime(&st,&t->identity);
+            }
             struct md_proc_file *file=NULL;
             if (!error && source) file=md_proc_file_reopen(source,
-                &(struct md_control_opener){.identity=&t->identity,.network=t->resources.network},flags);
+                &(struct md_control_opener){.identity=&t->identity,.network=t->resources.network},flags,retained ? &st : NULL);
             else if (!error && namespace) {
                 struct md_namespace_reference ref=md_namespace_reference_capture(
                     (enum md_namespace_kind)(file_kind-MD_PROC_FILE_NS_USER),selected.resources,selected.identity->user_namespace);
@@ -902,19 +923,20 @@ void proc_lookup_start(struct thread *t) {
     t->proc.splice_write=!file;
     if (!file && (nr==SYS_sendfile || nr==SYS_tee || nr==SYS_splice || nr==SYS_copy_file_range))
         file=proc_file_capture(t,(int)args[nr==SYS_sendfile || nr==SYS_tee ? 1 : 2]);
-    unsigned policy=nr==SYS_ioctl ? domain_descriptor_policy(t,call) : 0;
+    unsigned policy=nr==SYS_ioctl && !file ? domain_descriptor_policy(t,call) : 0;
     CHECK(!md_fd_order_complete(&t->proc.lookup));
     t->phase=IDLE;
-    if (nr==SYS_ioctl && domain_ioctl(t,call,regs,policy)) { md_proc_file_release(file); return; }
     /* A selector collision changes the filter cookie, not syscall ownership.
      * Ordinary directory cursors and filesystem metadata still need their
      * filesystem adapter, including after the pre-sandbox all-FD selector. */
     struct md_control_file operations=md_proc_file_control(file);
     if (md_proc_file_filesystem_paths(file) && (nr==SYS_fstatfs || nr==SYS_syncfs
             || ((nr==SYS_fsync || nr==SYS_fdatasync) && (!operations.ops || !operations.ops->command))
-            || (nr==SYS_ioctl && md_filesystem_ioctl_command((unsigned)args[1])))) {
+            || (nr==SYS_ioctl && md_filesystem_ioctl_command((unsigned)args[1])
+                && !md_filesystem_ioctl_opens((unsigned)args[1])))) {
         md_proc_file_release(file); file=NULL;
     }
+    if (!file && nr==SYS_ioctl && domain_ioctl(t,call,regs,policy)) return;
     int filesystem_call=!file && (nr==SYS_lseek || nr==SYS_getdents64 || nr==SYS_fstatfs
         || nr==SYS_fsync || nr==SYS_fdatasync || nr==SYS_syncfs
         || (nr==SYS_ioctl && md_filesystem_ioctl_command((unsigned)args[1])));

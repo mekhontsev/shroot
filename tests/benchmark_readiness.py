@@ -10,7 +10,7 @@ from test_oci_services import Suite
 from benchmark_cpu import observe_suite_cpu
 from fixture_executor import FixtureExecutor
 
-CONTROL_WORKLOADS = ('fd-dup', 'fd-dup-floor', 'fd-stat', 'fd-flags', 'fd-ioctl', 'fd-bytes',
+CONTROL_WORKLOADS = ('fd-dup', 'fd-dup-floor', 'fd-stat', 'fd-flags', 'fd-ioctl', 'fd-bytes', 'fd-range',
                      'identity', 'process-identity', 'uname', 'ipc-nowait', 'socket-nowait', 'socket-rights',
                      'epoll-vector-ready', 'epoll-signalfd-ready', 'select-sparse')
 

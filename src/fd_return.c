@@ -9,7 +9,7 @@ static int release(struct md_fd_return *r) {
     int error=0;
     if (r->channel_order.queue) {
         if (md_resource_order_cancel(&r->channel_order)==1) {
-            error=md_fd_channel_output_discard(r->channel);
+            if (r->offered) error=md_fd_channel_output_retire(r->channel,r->request);
             int ended=md_resource_order_complete(&r->channel_order);
             if (!error) error=ended;
         }
@@ -69,6 +69,7 @@ int md_fd_return_progress(struct md_fd_return *r, struct md_resource_wakeup *wak
     }
     if (md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING) return MD_FD_RETURN_WAIT;
     if (!r->channel) {
+        r->confirmed=0;
         error=md_fd_origins_channel(r->files.table,&r->endpoint,&r->channel);
         if (error==-ESTALE) {
             error=md_fd_origins_channel_candidate(r->files.table,&r->endpoint,&r->channel);
@@ -99,12 +100,10 @@ int md_fd_return_observed(struct md_fd_return *r, const struct md_fd_channel_obs
     md_fd_channel_release(r->channel); r->channel=NULL; r->endpoint=-1; r->checking=0;
     return 0;
 }
-int md_fd_return_install(struct md_fd_return *r, int listener, uint64_t notification) {
-    if (!r || !r->admission || r->endpoint>=0 || !r->channel
+int md_fd_return_install(struct md_fd_return *r,const struct md_fd_channel_gate *gate) {
+    if (!r || !r->admission || r->offered || !r->channel
             || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING) return -EPERM;
-    int installed=md_fd_channel_admit(r->channel,r->files.table,listener,notification);
-    if (installed>=0) r->endpoint=installed;
-    return installed;
+    return md_fd_channel_admit(r->channel,r->files.table,&r->endpoint,&r->confirmed,gate);
 }
 int md_fd_return_finish(struct md_fd_return *r, long received, uint64_t token) {
     if (!r || !r->files.table || received < -4095) return -EINVAL;

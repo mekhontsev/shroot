@@ -14,12 +14,15 @@
 #include <sys/un.h>
 
 enum { PREPARE, RECEIVE };
+enum origin_phase { WAITING, SUBMITTED, READY };
+enum { ORIGIN_WINDOW=16 };
 struct md_ipc_origins {
     struct md_fs_worker *worker;
     struct md_ipc_capsules *capsules; /* worker-owned until join */
-    struct md_ipc_origin_request *requests;
+    struct md_ipc_origin_request *requests,*waiting,**tail;
     char launch[33];
-    unsigned count;
+    unsigned active;
+    int promoting;
 };
 struct md_ipc_origin_request {
     struct md_fs_work work;
@@ -29,33 +32,47 @@ struct md_ipc_origin_request {
     struct md_received_fds *source, *result;
     void (*complete)(struct md_ipc_origin_request *, int, void *);
     void *context;
-    int kind, submitted, error, implicit_credentials;
+    int kind, error, implicit_credentials;
+    enum origin_phase phase;
     enum md_ipc_ancillary_transport transport;
     struct md_fs_context task;
     struct md_ipc_send_options options;
     struct md_ipc_send_address destination;
     atomic_int cancelled;
 };
-static void dispose(struct md_ipc_origin_request *r) {
+static void unlink_request(struct md_ipc_origin_request *r) {
     *r->previous=r->next;
     if (r->next) r->next->previous=r->previous;
-    --r->service->count;
+    else if (r->phase==WAITING) r->service->tail=r->previous;
+    if (r->phase!=WAITING) --r->service->active;
+}
+static void dispose(struct md_ipc_origin_request *r) {
+    unlink_request(r);
     md_fd_message_release(r->message);
     md_received_fds_release(r->source);
     md_fs_context_end(&r->task);
     if (r->destination.anchor>=0) close(r->destination.anchor);
     md_received_fds_release(r->result); free(r);
 }
+static void promote(struct md_ipc_origins *);
+static void retire(struct md_ipc_origin_request *r) {
+    struct md_ipc_origins *s=r->service;
+    int admitted=r->phase!=WAITING;
+    dispose(r);
+    if (admitted && s->waiting) promote(s);
+}
 int md_ipc_origins_new(struct md_fs_worker *worker, const char *launch, struct md_ipc_origins **out) {
     if (!worker || !launch || strlen(launch)!=32 || strspn(launch,"0123456789abcdef")!=32
             || !out || *out) return -EINVAL;
     struct md_ipc_origins *s=calloc(1,sizeof(*s));
     if (!s) return -ENOMEM;
-    s->worker=worker; memcpy(s->launch,launch,sizeof(s->launch)); *out=s; return 0;
+    s->worker=worker; s->tail=&s->waiting;
+    memcpy(s->launch,launch,sizeof(s->launch)); *out=s; return 0;
 }
 void md_ipc_origins_destroy(struct md_ipc_origins *s) {
     if (!s) return;
     while (s->requests) dispose(s->requests);
+    while (s->waiting) dispose(s->waiting);
     md_ipc_capsules_free(s->capsules); free(s);
 }
 static int prepare(struct md_ipc_origin_request *r, const struct md_ipc_binding *binding) {
@@ -221,7 +238,7 @@ static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
 }
 static int completed(struct md_fs_work *work) {
     struct md_ipc_origin_request *r=(struct md_ipc_origin_request *)work;
-    r->submitted=0;
+    r->phase=READY;
     /* Shared custody/reference mutations stay on the event-loop owner. The
      * worker only borrows them; cancellation cannot release a running input. */
     md_fd_message_release(r->message); r->message=NULL;
@@ -229,9 +246,27 @@ static int completed(struct md_fs_work *work) {
         r->result=r->source; r->source=NULL;
     }
     md_received_fds_release(r->source); r->source=NULL;
-    if (atomic_load_explicit(&r->cancelled,memory_order_relaxed)) dispose(r);
+    if (atomic_load_explicit(&r->cancelled,memory_order_relaxed)) retire(r);
     else r->complete(r,r->error,r->context);
     return 0;
+}
+static int submit(struct md_ipc_origins *s,struct md_ipc_origin_request *r) {
+    r->phase=SUBMITTED; r->next=s->requests; r->previous=&s->requests;
+    if (r->next) r->next->previous=&r->next;
+    s->requests=r; ++s->active;
+    return md_fs_worker_submit(s->worker,&r->work);
+}
+static void promote(struct md_ipc_origins *s) {
+    /* A rejected submission may synchronously complete and retire its slot. */
+    if (s->promoting) return;
+    s->promoting=1;
+    while (s->active<ORIGIN_WINDOW && s->waiting) {
+        struct md_ipc_origin_request *r=s->waiting;
+        unlink_request(r);
+        int error=submit(s,r);
+        if (error) { r->error=error; completed(&r->work); }
+    }
+    s->promoting=0;
 }
 static int begin(struct md_ipc_origins *s, int kind, struct md_fd_message *message,
         struct md_received_fds *source,
@@ -245,23 +280,25 @@ static int begin(struct md_ipc_origins *s, int kind, struct md_fd_message *messa
             || (kind==PREPARE && (source->count>1 ? !message || md_fd_message_count(message)!=source->count-1 : message!=NULL))
             || (options && (!task || options->length>sizeof(options->address)))) return -EINVAL;
     for (unsigned i=0;i<source->count;++i) if (source->fds[i]<0) return -EBADF;
-    if (s->count>=16) return -EBUSY;
     struct md_ipc_origin_request *r=calloc(1,sizeof(*r));
     if (!r) return -ENOMEM;
     *r=(struct md_ipc_origin_request){.work={.run=run,.complete=completed},
-        .service=s,.kind=kind,.complete=complete,.context=context,.submitted=1,
+        .service=s,.kind=kind,.complete=complete,.context=context,
         .source=md_received_fds_retain(source),.message=md_fd_message_retain(message),
         .destination={.anchor=-1}};
     if (task) r->task=*task;
     if (options) r->options=*options;
     atomic_init(&r->cancelled,0);
-    int error=md_fs_worker_submit(s->worker,&r->work);
-    if (error) {
-        md_received_fds_release(r->source); md_fd_message_release(r->message); free(r); return error;
+    if (s->active<ORIGIN_WINDOW && !s->waiting) {
+        int error=submit(s,r);
+        if (error) {
+            /* The caller retains its context on synchronous failure. */
+            r->task=(struct md_fs_context){0}; dispose(r); return error;
+        }
+    } else {
+        r->phase=WAITING; r->previous=s->tail; *s->tail=r; s->tail=&r->next;
     }
-    r->next=s->requests; r->previous=&s->requests;
-    if (r->next) r->next->previous=&r->next;
-    s->requests=r; ++s->count; *out=r; return 0;
+    *out=r; return 0;
 }
 int md_ipc_origins_prepare(struct md_ipc_origins *s, struct md_fd_message *message,
         struct md_received_fds *source,
@@ -287,14 +324,14 @@ int md_ipc_origins_take_send(struct md_ipc_origin_request **owner, struct md_rec
         enum md_ipc_ancillary_transport *transport, struct md_ipc_send_address *destination) {
     if (!owner || !*owner || !out || *out) return -EINVAL;
     struct md_ipc_origin_request *r=*owner;
-    if (r->submitted) return -EAGAIN;
+    if (r->phase!=READY) return -EAGAIN;
     if (!destination && (r->options.addressed || r->options.credentials)) return -EINVAL;
     int error=r->error;
     if (!error) {
         *out=r->result; r->result=NULL; if (transport) *transport=r->transport;
         if (destination) { *destination=r->destination; r->destination.anchor=-1; }
     }
-    *owner=NULL; dispose(r); return error;
+    *owner=NULL; retire(r); return error;
 }
 int md_ipc_origins_take(struct md_ipc_origin_request **owner, struct md_received_fds **out,
         enum md_ipc_ancillary_transport *transport) {
@@ -304,5 +341,5 @@ void md_ipc_origins_cancel(struct md_ipc_origin_request **owner) {
     if (!owner || !*owner) return;
     struct md_ipc_origin_request *r=*owner; *owner=NULL;
     atomic_store_explicit(&r->cancelled,1,memory_order_relaxed);
-    if (!r->submitted) dispose(r);
+    if (r->phase!=SUBMITTED) retire(r);
 }

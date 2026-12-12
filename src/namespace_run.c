@@ -24,7 +24,7 @@ void md_boot(uintptr_t *stack) {
     size_t argc = *stack;
     char **argv = (char **)(stack + 1), **env = argv + argc + 1;
     if (!md_launch_identity(RAW0(getuid), RAW0(geteuid), RAW0(getgid), RAW0(getegid)))
-        md_die("guest runtime requires the selected shell or root identity", -EACCES);
+        md_die("unsupported host identity or capabilities", -EACCES);
     if (argc < 5)
         md_die("usage: guest-run --store HOST_PATH [--cwd GUEST_PATH] -- PROGRAM [ARGS]", -EINVAL);
     const char *store = NULL, *cwd = "/", *home = "/tmp", *admit = NULL, *run_deadline = NULL;

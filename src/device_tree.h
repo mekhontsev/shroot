@@ -4,6 +4,7 @@
 struct md_provider_tree;
 /* Shared /dev projection. Device producers publish typed nodes; the registry
  * owns their carrier identities and does not implement device protocols. */
+int md_device_tree_layout(int upper);
 struct md_provider_tree *md_device_tree_new(int parent,int hide_native_input);
 /* Only the stateless FUSE device template is reconstructible. Live input or
  * open-device authorities remain process-local and are never serialized. */

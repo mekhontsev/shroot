@@ -13,7 +13,10 @@ enum md_entry_outcome { MD_ENTRY_DECLINED, MD_ENTRY_COMPLETED, MD_ENTRY_UNKNOWN,
     MD_ENTRY_NATIVE_CALL,
     /* Worker-to-execution handoff before any effect. Consumed inside the
      * runtime, unlike a cancellation or admission decline requiring Base. */
-    MD_ENTRY_DISPATCH };
+    MD_ENTRY_DISPATCH,
+    /* Internal control message has not been consumed. Synchronize this
+     * caller's shared FD view before presenting that same message again. */
+    MD_ENTRY_SYNC_FILES };
 struct md_entry_client;
 struct md_entry_call;
 typedef enum md_entry_outcome (*md_entry_step_fn)(struct md_entry_client *,struct md_entry_call *);

@@ -14,7 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { MAGIC=0x4d444f56U, VERSION=8, MAX=MD_FD_RECEIPT_MAX };
+enum { MAGIC=0x4d444f56U, VERSION=9, MAX=MD_FD_RECEIPT_MAX };
 struct span { uint32_t start, count; struct md_fd_identity identity; };
 struct origin { uint32_t view, owner, mount, descriptor; struct md_fd_identity identity; uint64_t generation;
     struct md_fd_identity endpoint; char fifo_channel[32]; uint64_t dentry; uint32_t native_leaf,tmpfile; };
@@ -106,11 +106,9 @@ static unsigned view_slot(const struct md_fs_anchor *a) {
         if (a->mount==&a->view->tree->mounts[i]) return i+1;
     return UINT_MAX;
 }
-static int add_span(struct span *s, struct md_fs_origin_parcel *p, int *fd, unsigned n) {
-    int r=identity(fd[0],&s->identity);
-    if (r) return r;
+static void add_span(struct span *s, struct md_fs_origin_parcel *p, int *fd, unsigned n) {
     s->start=p->count; s->count=n;
-    memcpy(p->fd+p->count,fd,n*sizeof(*fd)); p->count+=n; return 0;
+    memcpy(p->fd+p->count,fd,n*sizeof(*fd)); p->count+=n;
 }
 int md_fs_origin_export_entries(const struct md_fd_message *message, struct md_fd_object *const *entries,
         struct md_fs_origin_parcel *out) {
@@ -154,7 +152,7 @@ int md_fs_origin_export_entries(const struct md_fd_message *message, struct md_f
         if (o->mount==UINT_MAX) return -ESTALE;
         unsigned v=0; while (v<data.views && views[v]!=a->view) ++v;
         if (v==data.views) {
-            unsigned graph_rights=md_mount_graph_rights(a->view);
+            unsigned graph_rights=md_mount_graph_capture_rights(a->view);
             if (!graph_rights) return -EINVAL;
             views[data.views++]=a->view; rights+=graph_rights;
         }
@@ -172,19 +170,15 @@ int md_fs_origin_export_entries(const struct md_fd_message *message, struct md_f
         struct md_inode_custody_parcel p={0};
         r=md_inode_custody_export(owners[i],&p);
         if (!r && p.count>rights-candidate.count) r=-EOVERFLOW;
-        if (!r) r=add_span(&data.owner[i],&candidate,p.fd,p.count);
-        if (!r) p.count=0;
+        if (!r) r=identity(p.fd[0],&data.owner[i].identity);
+        if (!r) { add_span(&data.owner[i],&candidate,p.fd,p.count); p.count=0; }
         md_inode_custody_parcel_close(&p);
     }
     for (unsigned i=0;!r && i<data.views;++i) {
         struct md_mount_graph_parcel p={0};
-        r=md_mount_graph_export(views[i],md_fd_message_store_root(message),&p);
+        r=md_mount_graph_capture(views[i],md_fd_message_store_root(message),&data.view[i].identity,&p);
         if (!r && p.count>rights-candidate.count) r=-EOVERFLOW;
-        struct md_fd_identity stream;
-        if (!r) r=identity(p.fd[p.count-1],&stream);
-        if (!r) r=add_span(&data.view[i],&candidate,p.fd,p.count);
-        if (!r) data.view[i].identity=stream;
-        if (!r) p.count=0;
+        if (!r) { add_span(&data.view[i],&candidate,p.fd,p.count); p.count=0; }
         md_mount_graph_parcel_close(&p);
     }
     for (unsigned i=0;!r && i<data.origins;++i) {
@@ -261,10 +255,14 @@ static struct cached_view *find(struct cached_view *p, struct md_fd_identity id)
 }
 static int check_span(const struct span *s, unsigned max, unsigned *next, struct md_fs_origin_parcel *p, int graph) {
     if (s->start!=*next || !s->count || s->count>max || s->count>p->count-*next) return -EPROTO;
-    struct md_fd_identity actual;
-    int r=identity(p->fd[*next+(graph ? s->count-1 : 0)],&actual);
-    if (!r && !md_fd_identity_same(actual,s->identity)) r=-EPROTO;
-    *next+=s->count; return r;
+    if (!graph) {
+        struct md_fd_identity actual;
+        int r=identity(p->fd[*next],&actual);
+        if (r) return r;
+        if (!md_fd_identity_same(actual,s->identity)) return -EPROTO;
+    }
+    /* Graph restore checks the stream inside the immutable snapshot. */
+    *next+=s->count; return 0;
 }
 static int validate(struct md_fs_origin_imports *s, const struct md_fd_message_route *route,
         struct md_fs_origin_parcel *p, struct manifest *m) {
@@ -352,7 +350,7 @@ static int import(struct md_fs_origin_imports *s, const struct md_fd_message_rou
         struct cached_view *known=find(s->views,b->identity);
         if (!known) known=find(pending,b->identity);
         struct md_mount_namespace *view=known ? known->view : NULL;
-        r=md_mount_graph_import(&parcel,&view);
+        r=md_mount_graph_restore(&parcel,b->identity,&view);
         if (!r && !known) {
             struct cached_view *entry=calloc(1,sizeof(*entry));
             if (!entry) { md_mount_namespace_release(view); r=-ENOMEM; }

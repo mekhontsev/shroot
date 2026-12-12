@@ -11,8 +11,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+struct oob_fault { int error,hit; };
+static _Thread_local struct oob_fault *oob_fault;
+ssize_t __real_send(int,const void *,size_t,int);
+ssize_t __wrap_send(int fd,const void *data,size_t size,int flags) {
+    if (oob_fault && (flags&MSG_OOB)) {
+        oob_fault->hit=1;
+        errno=oob_fault->error;
+        if (oob_fault->error!=EOPNOTSUPP) oob_fault=NULL;
+        return -1;
+    }
+    return __real_send(fd,data,size,flags);
+}
 
 struct provider { unsigned refs,calls; int error,prepare_error,untyped,require_origin; };
 static void *retain(void *context) { struct provider *p=context; ++p->refs; return p; }
@@ -82,18 +97,92 @@ static int table_capture(void *out,const struct md_control_file_ops *ops,void *d
     (void)identity; (void)flags; (void)origin;
     *(struct md_control_file *)out=(struct md_control_file){ops,ops->retain(data)}; return 0;
 }
-static void mount_table_reads(struct md_filesystem *fs) {
-    struct md_identity root=md_identity_new(0,0);
-    const struct md_identity *identity=fs->store->identity; fs->store->identity=&root;
-    struct md_fs_storage_cache cache={0}; fs->storage=&cache;
-    assert(!md_fs_mounts_open(fs,NULL,0));
-    int target=md_inode_open(fs->store,-1,"/table-alias",O_CREAT|O_RDWR,0600); assert(target>=0); close(target);
-    struct md_control_file file={0};
+static int table_watch(int fd,unsigned events) {
+    int ep=epoll_create1(EPOLL_CLOEXEC); assert(ep>=0);
+    struct epoll_event event={.events=events,.data.fd=fd};
+    assert(!epoll_ctl(ep,EPOLL_CTL_ADD,fd,&event));
+    return ep;
+}
+static void table_event(int ep,int fd,unsigned events) {
+    struct epoll_event event;
+    assert(epoll_wait(ep,&event,1,0)==!!events);
+    if (events) assert(event.data.fd==fd && event.events==events);
+}
+static void table_edge(int outer,int inner,int fd) {
+    table_event(outer,inner,EPOLLIN);
+    table_event(inner,fd,EPOLLIN);
+    table_event(outer,inner,0);
+    table_event(inner,fd,0);
+}
+static void table_priority(int fd,int priority,int ready) {
+    struct pollfd events[]={{fd,POLLIN,0},{fd,POLLPRI,0}};
+    assert(poll(events,2,0)==1+ready);
+    assert(events[0].revents==POLLIN && events[1].revents==(ready ? POLLPRI : 0));
+    table_event(priority,fd,ready ? EPOLLPRI : 0);
+}
+static int table_read_open(struct md_filesystem *fs,int without_oob,struct md_control_file *file) {
     struct md_fs_request q={.operation=MD_FS_MOUNT_TABLE,.directory={-1,-1},.flags=O_RDONLY,.mode=1};
     struct md_fs_result r;
-    md_fs_execute(fs,&q,&r,&(struct md_fs_output){.control=table_capture,.control_context=&file});
-    assert(!r.error && r.fd>=0 && file.ops);
-    int fd=r.fd;
+    struct oob_fault fault={.error=EOPNOTSUPP};
+    oob_fault=without_oob ? &fault : NULL;
+    md_fs_execute(fs,&q,&r,&(struct md_fs_output){.control=table_capture,.control_context=file});
+    oob_fault=NULL;
+    assert(fault.hit==without_oob);
+    assert(!r.error && r.fd>=0 && file->ops);
+    return r.fd;
+}
+static int table_notify_error(struct md_filesystem *fs,int error) {
+    struct oob_fault fault={.error=error};
+    oob_fault=&fault;
+    md_fs_mount_table_changed(fs);
+    oob_fault=NULL;
+    return fault.hit;
+}
+static void mount_table_errors(struct md_filesystem *fs) {
+    unsigned before=descriptors();
+    struct md_control_file file={0};
+    int fd=table_read_open(fs,0,&file);
+    int priority=table_watch(fd,EPOLLPRI);
+    struct table_work work={.fs=fs};
+    struct md_control_actor actor={.filesystem=&work,.submit=table_submit};
+    struct md_control_pending *pending=NULL;
+    char byte;
+    table_priority(fd,priority,0);
+    /* A packet carrier sends no OOB notification, even if open probed OOB. */
+    int oob=table_notify_error(fs,EINTR);
+    table_priority(fd,priority,1);
+    assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,&byte,1,0,&pending)==MD_OPERATION_PENDING);
+    table_work_run(&work);
+    assert(pending->resume(pending,&byte,1)==1);
+    pending->dispose(pending); pending=NULL;
+    table_priority(fd,priority,0);
+    if (oob) {
+        assert(table_notify_error(fs,EIO));
+        for (unsigned i=0;i<3;++i) {
+            /* A terminal carrier need not attempt another send. */
+            if (i==1) table_notify_error(fs,EIO);
+            if (i==2) md_fs_mount_table_changed(fs);
+            struct epoll_event event;
+            assert(epoll_wait(priority,&event,1,0)==1 && event.data.fd==fd && (event.events&EPOLLHUP));
+            assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,&byte,1,0,&pending)==-EIO && !pending);
+        }
+    }
+    close(priority); close(fd); md_control_file_release(file);
+    assert(descriptors()==before);
+    if (oob) puts("PASS mount table OOB notifications: EINTR retry, persistent HUP/EIO and FD cleanup");
+    else puts("PASS mount table notification and FD cleanup without OOB sends");
+}
+static void mount_table_round(struct md_filesystem *fs,int without_oob) {
+    struct md_control_file file={0};
+    int fd=table_read_open(fs,without_oob,&file);
+    /* libmount drains the initial edge before the outer loop watches it. */
+    int inner=table_watch(fd,EPOLLIN|EPOLLET);
+    table_event(inner,fd,EPOLLIN);
+    table_event(inner,fd,0);
+    int outer=table_watch(inner,EPOLLIN);
+    int priority=table_watch(fd,EPOLLPRI);
+    table_event(outer,inner,0);
+    table_priority(fd,priority,0);
     char before[65536],after[65536];
     struct md_control_pending *pending=NULL;
     struct table_work work={.fs=fs};
@@ -101,39 +190,45 @@ static void mount_table_reads(struct md_filesystem *fs) {
     long size=file.ops->io(file.context,&actor,MD_CONTROL_READ,before,sizeof(before)-1,0,&pending);
     assert(size>1 && !pending); before[size]=0;
     assert(!strstr(before," /table-alias "));
-    q=(struct md_fs_request){.operation=MD_FS_MOUNT,.directory={-1,-1},
+    struct md_fs_result r;
+    struct md_fs_request q={.operation=MD_FS_MOUNT,.directory={-1,-1},
         .path={"/table-alias","/file"},.mode=MD_FS_MOUNT_BIND,.flags=MS_BIND};
     md_fs_execute(fs,&q,&r,NULL);
     if (r.error) fprintf(stderr,"table fixture bind: %d\n",r.error);
     assert(!r.error);
+    table_edge(outer,inner,fd);
+    table_priority(fd,priority,1);
     struct md_inode_statistics statistics={0}; md_inode_measure(fs->store,&statistics);
     for (unsigned i=0;i<64;++i) md_fs_mount_table_changed(fs);
     assert(!statistics.prepare.calls && !statistics.step.calls);
     md_inode_measure(fs->store,NULL);
-    struct pollfd event={.fd=fd,.events=POLLPRI};
-    assert(poll(&event,1,0)==1 && (event.revents&POLLPRI));
+    table_edge(outer,inner,fd);
+    table_priority(fd,priority,1);
     assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,after,sizeof(after),1,&pending)==size-1);
     assert(!pending && !memcmp(after,before+1,(size_t)size-1));
-    assert(poll(&event,1,0)==1);
+    table_priority(fd,priority,1);
     assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,after,sizeof(after),0,&pending)==MD_OPERATION_PENDING);
     assert(pending && pending->retry_preparation && !work.done);
     assert(pending->resume(pending,after,sizeof(after))==MD_OPERATION_PENDING);
     table_work_run(&work);
+    table_priority(fd,priority,1);
     size=pending->resume(pending,after,sizeof(after)-1);
     assert(size>0); after[size]=0;
     assert(strstr(after," /table-alias "));
     pending->dispose(pending); pending=NULL;
-    assert(!poll(&event,1,0));
+    table_priority(fd,priority,0);
+    table_event(outer,inner,0);
     q=(struct md_fs_request){.operation=MD_FS_MOUNT,.mode=MD_FS_MOUNT_UMOUNT,
         .directory={-1,-1},.path={"/table-alias",NULL}};
     md_fs_execute(fs,&q,&r,NULL); assert(!r.error);
+    table_edge(outer,inner,fd);
     assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,after,sizeof(after),0,&pending)==MD_OPERATION_PENDING);
     pending->dispose(pending); pending=NULL;
-    assert(poll(&event,1,0)==1);
+    table_priority(fd,priority,1);
     assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,after,sizeof(after),0,&pending)==MD_OPERATION_PENDING);
     table_work_run(&work);
     pending->dispose(pending); pending=NULL;
-    assert(poll(&event,1,0)==1);
+    table_priority(fd,priority,1);
     assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,after,sizeof(after),0,&pending)==MD_OPERATION_PENDING);
     table_work_run(&work);
     /* A later change stays signalled even when an older read completes. */
@@ -141,15 +236,38 @@ static void mount_table_reads(struct md_filesystem *fs) {
     size=pending->resume(pending,after,sizeof(after)-1);
     assert(size>0); after[size]=0; assert(!strstr(after," /table-alias "));
     pending->dispose(pending); pending=NULL;
-    assert(poll(&event,1,0)==1);
+    table_edge(outer,inner,fd);
+    table_priority(fd,priority,1);
+    /* Only the fresh retry can acknowledge the outstanding change. */
+    assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,after,sizeof(after),0,&pending)==MD_OPERATION_PENDING);
+    table_work_run(&work);
+    assert(pending->resume(pending,after,sizeof(after))>0);
+    pending->dispose(pending); pending=NULL;
+    table_priority(fd,priority,0);
+    table_event(outer,inner,0);
+    md_fs_mount_table_changed(fs);
+    table_edge(outer,inner,fd);
+    table_priority(fd,priority,1);
+    close(priority); close(outer); close(inner);
     assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,after,sizeof(after),0,&pending)==MD_OPERATION_PENDING);
     md_control_file_release(file); close(fd);
     table_work_run(&work);
     assert(pending->resume(pending,after,sizeof(after))>0);
     pending->dispose(pending);
+}
+static void mount_table_reads(struct md_filesystem *fs) {
+    struct md_identity root=md_identity_new(0,0);
+    const struct md_identity *identity=fs->store->identity; fs->store->identity=&root;
+    struct md_fs_storage_cache cache={0}; fs->storage=&cache;
+    assert(!md_fs_mounts_open(fs,NULL,0));
+    int target=md_inode_open(fs->store,-1,"/table-alias",O_CREAT|O_RDWR,0600); assert(target>=0); close(target);
+    mount_table_round(fs,0);
+    mount_table_round(fs,1);
+    mount_table_errors(fs);
     md_fs_mounts_close(fs); md_fs_storage_close(&cache); fs->storage=NULL;
     fs->store->identity=identity; md_identity_release(&root);
     puts("PASS mount table reads: lazy refresh, no notification queries, stable partial snapshot, cancellation and retained OFD");
+    puts("PASS mount table readiness: nested edges and persistent priority with default and forced no-OOB opens");
 }
 void test_fs_control(const char *base) {
     char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/control-store",base);

@@ -3,6 +3,7 @@
 #include <stddef.h>
 
 enum { MD_ADAPTER_BUFFER_SLOTS=32, MD_ADAPTER_CONTROL_SLOTS=1, MD_ADAPTER_CHANNEL_SLOTS=8 };
+enum md_startup_fd { MD_STARTUP_BUFFER, MD_STARTUP_READONLY };
 /* A provider read filled one transport page, not the complete syscall. */
 #define MD_BUFFER_PROC_MORE (1UL<<32)
 enum md_adapter_buffer_control { MD_BUFFER_MAPPED=1, MD_BUFFER_TAKE, MD_BUFFER_RELEASE,
@@ -23,13 +24,14 @@ enum md_adapter_buffer_control { MD_BUFFER_MAPPED=1, MD_BUFFER_TAKE, MD_BUFFER_R
     MD_BUFFER_READONLY_INSTALL, MD_BUFFER_NATIVE_IDENTITY, MD_BUFFER_PROC_OPEN,
     MD_BUFFER_CHANNEL_INSTALL, MD_BUFFER_CLIENT_INSTALL, MD_BUFFER_IDENTITY, MD_BUFFER_PROCESS_QUERY,
     MD_BUFFER_SIGNAL_SEND, MD_BUFFER_PROCESS_WAIT, MD_BUFFER_SIGNAL_QUERY, MD_BUFFER_MEMORY_MAP,
-    MD_BUFFER_PIDFD_COPY };
+    MD_BUFFER_PIDFD_COPY, MD_BUFFER_FD_RANGE, MD_BUFFER_FD_CAPACITY, MD_BUFFER_SYNC_FILES };
 /* These operations always resume the C caller with a scalar return value.
  * They neither restore application registers nor inject task-context calls. */
 static inline int md_adapter_buffer_scalar(unsigned long command) {
     return command==MD_BUFFER_MAPPED || command==MD_BUFFER_READONLY_MAPPED || command==MD_BUFFER_SIGNAL_ENABLE || command==MD_BUFFER_TAKE
         || command==MD_BUFFER_RELEASE || command==MD_BUFFER_PROC_META
         || command==MD_BUFFER_PID_NUMBER || command==MD_BUFFER_NATIVE_IDENTITY || command==MD_BUFFER_DESCRIPTOR_META
+        || command==MD_BUFFER_FD_RANGE || command==MD_BUFFER_FD_CAPACITY
         || command==MD_BUFFER_MEMORY_OPEN || command==MD_BUFFER_MEMORY_OPEN_RESULT
         || command==MD_BUFFER_CONTROL_IOCTL_LAYOUT
         || command==MD_BUFFER_PROC_ACK || command==MD_BUFFER_UTS
@@ -41,7 +43,8 @@ struct md_adapter_input { long value; void *buffer; };
 /* No input payload is needed before these owners prepare their buffer. */
 static inline int md_adapter_buffer_query(unsigned long command) {
     return command==MD_BUFFER_UTS || command==MD_BUFFER_SHM_STAT || command==MD_BUFFER_IPC_PREPARE
-        || command==MD_BUFFER_CONTROL_IOCTL_LAYOUT || command==MD_BUFFER_PROCESS_QUERY;
+        || command==MD_BUFFER_CONTROL_IOCTL_LAYOUT || command==MD_BUFFER_PROCESS_QUERY
+        || command==MD_BUFFER_FD_RANGE;
 }
 static inline int md_adapter_buffer_resident(unsigned long command) {
     return command==MD_BUFFER_PROC_START || command==MD_BUFFER_PROC_IO || command==MD_BUFFER_NETWORK_DATA

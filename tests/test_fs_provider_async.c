@@ -6,6 +6,7 @@
 #include "task_resources.h"
 #include "inode_internal.h"
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -96,8 +97,9 @@ static void captured_proc_identity(enum md_proc_file_kind kind,int snapshot) {
     struct md_proc_file_node node;
     md_proc_file_task_metadata(number,&before,NULL,kind,&node,&metadata);
     struct md_proc_file *file=md_proc_file_open(NULL,kind,&before,flags); assert(file);
+    node.generation=generation;
     md_proc_file_node(file,node);
-    assert(!md_proc_file_backing(file,fd,&raw,generation));
+    assert(!md_proc_file_backing(file,fd,&raw));
     if (snapshot) {
         char entries[16384];
         ssize_t size=syscall(SYS_getdents64,fd,entries,sizeof(entries)); assert(size>0);
@@ -111,9 +113,9 @@ static void captured_proc_identity(enum md_proc_file_kind kind,int snapshot) {
     uint64_t inode=st.st_ino;
     assert(!md_proc_file_retained_stat(file,tasks,1,&st) && st.st_uid==1234 && st.st_ino==inode);
     struct md_control_opener opener={.identity=&before};
-    struct md_proc_file *reopened=md_proc_file_reopen(file,&opener,flags); assert(reopened);
+    struct md_proc_file *reopened=md_proc_file_reopen(file,&opener,flags,&st); assert(reopened);
     md_proc_file_release(file); file=reopened;
-    assert(md_proc_file_backing_generation(file)==generation);
+    assert(md_proc_file_get_node(file).generation==generation);
     if (directory) {
         struct md_proc_file_io io={0};
         char entries[16384];
@@ -144,6 +146,25 @@ static void captured_proc_identity(enum md_proc_file_kind kind,int snapshot) {
     md_identity_release(&before); md_identity_release(&after);
     puts("PASS captured proc metadata: credentials refresh, reopen, retirement and PID reuse");
 }
+static struct md_fs_result resume_lookup(struct md_fs_context *context,struct md_fs_continuation **pending) {
+    struct md_fs_continuation *old=*pending;
+    assert(old && !old->ready(old));
+    calls.ready=1;
+    assert(!!old->task_input==calls.capture);
+    if (old->task_input) {
+        struct md_fs_task_input *input=old->task_input;
+        input->descriptor=open(input->request.path,input->request.flags);
+        input->error=input->descriptor<0 ? -errno : fstat(input->descriptor,&input->metadata) ? -errno : 0;
+        input->completed=1;
+    }
+    assert(old->ready(old));
+    *pending=NULL;
+    struct md_fs_result r;
+    md_fs_context_resume(context,old,&r,&(struct md_fs_output){.continuation=pending});
+    int suspended=md_fs_continuation_pending(old,pending,&r);
+    assert(suspended==(r.error==MD_OPERATION_PENDING));
+    return r;
+}
 static struct md_fs_result run(struct md_filesystem *fs,const char *path,unsigned flags,unsigned expected) {
     struct md_fs_context context={.filesystem=fs};
     struct md_fs_request q={.operation=MD_FS_STAT,.directory={-1,-1},.path={path,NULL},.flags=flags};
@@ -157,22 +178,79 @@ static struct md_fs_result run(struct md_filesystem *fs,const char *path,unsigne
         /* Another operation progresses while the provider has not replied. */
         struct md_fs_request other={.operation=MD_FS_STAT,.directory={-1,-1},.path={"/",NULL}};
         struct md_fs_result result; md_fs_execute(fs,&other,&result,NULL); assert(!result.error);
-        calls.ready=1;
-        assert(!!pending->task_input==calls.capture);
-        if (pending->task_input) {
-            struct md_fs_task_input *input=pending->task_input;
-            input->descriptor=open(input->request.path,input->request.flags);
-            input->error=input->descriptor<0 ? -errno : fstat(input->descriptor,&input->metadata) ? -errno : 0;
-            input->completed=1;
-        }
-        assert(pending->ready(pending));
-        struct md_fs_continuation *old=pending; pending=NULL;
-        md_fs_context_resume(&context,old,&r,&output);
-        int suspended=md_fs_continuation_pending(old,&pending,&r);
-        assert(suspended==(r.error==MD_OPERATION_PENDING));
+        r=resume_lookup(&context,&pending);
     }
     assert(!pending && calls.admitted-before==expected);
     return r;
+}
+static unsigned descriptors_for(int fd) {
+    struct stat expected; assert(!fstat(fd,&expected));
+    DIR *d=opendir("/proc/self/fd"); assert(d);
+    unsigned count=0;
+    for (struct dirent *e;(e=readdir(d));) {
+        if (e->d_name[0]=='.') continue;
+        struct stat st;
+        if (!fstat(atoi(e->d_name),&st) && md_view_same(&st,&expected)) ++count;
+    }
+    closedir(d); return count;
+}
+static struct md_fs_continuation *after_crossing(struct md_fs_context *context,const struct md_fs_request *q) {
+    struct md_fs_continuation *pending=NULL;
+    struct md_fs_result r;
+    unsigned before=calls.admitted;
+    md_fs_context_execute(context,q,&r,&(struct md_fs_output){.continuation=&pending});
+    assert(r.error==MD_OPERATION_PENDING && pending);
+    /* Finish the provider's lookup of "mounted", then stop at ".." or the rename destination. */
+    r=resume_lookup(context,&pending);
+    assert(r.error==MD_OPERATION_PENDING && pending && !pending->ready(pending) && calls.admitted==before+2);
+    return pending;
+}
+static void suspended_mounts(struct md_filesystem *fs,struct md_view_mount *provider,int root) {
+    assert(!mkdirat(root,"mounted",0700));
+    struct md_view_location target={.view=fs->mounts,.mount=provider,.parent=-1,
+        .fd=openat(root,"mounted",O_PATH|O_DIRECTORY|O_CLOEXEC)};
+    struct md_mount_source source={.backing=MD_MOUNT_NATIVE,.fd=openat(root,"dir",O_PATH|O_DIRECTORY|O_CLOEXEC)};
+    struct md_view_mount *child=NULL;
+    assert(target.fd>=0 && source.fd>=0 && !md_view_attach_source(fs,&source,&target,&child));
+    md_view_location_close(&target);
+    struct md_fs_context context={.filesystem=fs};
+    unsigned roots=descriptors_for(root),dirs=descriptors_for(source.fd),cancelled=calls.cancelled;
+    struct md_fs_request up={.operation=MD_FS_STAT,.directory={-1,-1},.path={"/deferred/mounted/..",NULL}};
+    struct md_fs_continuation *pending=after_crossing(&context,&up);
+    /* The lookup itself holds the covered directory, not the provider root. */
+    int parent_pinned=descriptors_for(root)==roots+1;
+    if (!parent_pinned) fprintf(stderr,"suspended .. did not pin the provider root\n");
+    pending->destroy(pending);
+    assert(calls.cancelled==cancelled+1 && descriptors_for(root)==roots && descriptors_for(source.fd)==dirs);
+    struct md_fs_result r=run(fs,up.path[0],0,2);
+    assert(!r.error && S_ISDIR(r.info.mode) && descriptors_for(root)==roots && descriptors_for(source.fd)==dirs);
+
+    struct md_fs_request rename={.operation=MD_FS_RENAME,.directory={-1,-1},
+        .path={"/deferred/mounted/leaf","/deferred/mounted/new"}};
+    struct stat before,after;
+    assert(!fstatat(source.fd,"leaf",&before,0));
+    pending=after_crossing(&context,&rename);
+    r=resume_lookup(&context,&pending);
+    assert(!r.error && !pending && !fstatat(source.fd,"new",&after,0) && md_view_same(&before,&after));
+    assert(fstatat(source.fd,"leaf",&after,0)<0 && errno==ENOENT);
+    assert(descriptors_for(source.fd)==dirs && descriptors_for(root)==roots);
+
+    rename.path[0]="/deferred/mounted/new"; rename.path[1]="/deferred/mounted/leaf";
+    pending=after_crossing(&context,&rename);
+    /* The source is a parent-only dentry. Its directory FD alone cannot prevent mount slot reuse. */
+    unsigned id=child->id;
+    assert(id && !md_view_mount_detach(fs,child) && !md_view_mount_collect_detached(fs));
+    int source_pinned=child->id==id;
+    if (!source_pinned) fprintf(stderr,"suspended rename lost its detached source mount\n");
+    pending->destroy(pending);
+    assert(calls.cancelled==cancelled+2 && calls.completed+calls.cancelled==calls.admitted);
+    assert(!md_view_mount_collect_detached(fs) && !child->id);
+    assert(!fstatat(source.fd,"new",&after,0) && md_view_same(&before,&after));
+    assert(fstatat(source.fd,"leaf",&after,0)<0 && errno==ENOENT);
+    assert(descriptors_for(source.fd)==dirs-1 && descriptors_for(root)==roots);
+    close(source.fd);
+    assert(parent_pinned && source_pinned);
+    puts("PASS suspended mount crossings: provider root pin, rename creation, detached source and cancellation");
 }
 static void continuation_descriptors(struct md_filesystem *fs) {
     int fd=open("/proc/self",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
@@ -207,7 +285,8 @@ void md_test_fs_provider_async(struct md_filesystem *fs) {
     int root=md_provider_tree_root(tree); assert(!mkdirat(root,"dir",0700));
     int fd=openat(root,"dir/leaf",O_CREAT|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
     assert(write(fd,"data",4)==4); close(fd); assert(!symlinkat("dir/leaf",root,"link"));
-    assert(!md_fs_provider_mount(fs,tree,"/deferred",NULL));
+    struct md_view_mount *provider=NULL;
+    assert(!md_fs_provider_mount(fs,tree,"/deferred",&provider));
     result=run(fs,"/deferred/dir/leaf",0,2); assert(!result.error && result.info.size==4);
     result=run(fs,"/deferred/dir/../link",0,5); assert(!result.error && result.info.size==4);
     result=run(fs,"/deferred/link",AT_SYMLINK_NOFOLLOW,1); assert(!result.error && S_ISLNK(result.info.mode));
@@ -232,6 +311,7 @@ void md_test_fs_provider_async(struct md_filesystem *fs) {
     pending->destroy(pending);
     assert(fcntl(fd,F_GETFD)==-1 && errno==EBADF);
     assert(calls.cancelled==2 && calls.completed+calls.cancelled==calls.admitted);
+    suspended_mounts(fs,provider,root);
     md_provider_tree_release(tree);
     puts("PASS asynchronous path walk: exact-stage resume, symlinks, errors, cancellation and unrelated progress");
     puts("PASS task-affine lookup: metadata receipt, chained suspension, captured FD cancellation and exact ownership");

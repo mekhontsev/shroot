@@ -2,6 +2,7 @@
 #include "user_namespace.h"
 #include "user_sysctl.h"
 #include "proc_file.h"
+#include "fs_mount_internal.h"
 #include "guest_identity.h"
 #include "identity_snapshot.h"
 #include "identity_view.h"
@@ -207,6 +208,17 @@ static void custody(void) {
 }
 static void dense_selector_growth(void) {
     const int word=MD_FD_SELECTOR_WORD;
+    /* A full boundary byte alone is not proof of a continuing word. */
+    for (int reverse=0;reverse<2;++reverse) {
+        int edge=reverse ? word-1 : word,step=reverse ? -1 : 1;
+        struct md_fd_selector *s=md_fd_selector_new(); assert(s);
+        assert(!md_fd_selector_has(s,MD_FD_SELECTOR_PROC,edge-step));
+        assert(!md_fd_selector_installed_window(s,MD_FD_SELECTOR_PROC,edge-step,MD_FD_SELECTOR_WINDOW,40));
+        assert(md_fd_selector_width(s,MD_FD_SELECTOR_PROC,edge)==1);
+        assert(!md_fd_selector_installed(s,MD_FD_SELECTOR_PROC,edge,40));
+        assert(md_fd_selector_width(s,MD_FD_SELECTOR_PROC,edge+step)==MD_FD_SELECTOR_WINDOW);
+        md_fd_selector_release(s);
+    }
     for (int reverse=0;reverse<2;++reverse) for (int stride=1;stride<=2;++stride) {
         struct md_fd_selector *s=md_fd_selector_new(); assert(s);
         for (int block=0;block<4;++block) {
@@ -220,13 +232,15 @@ static void dense_selector_growth(void) {
                 assert(!md_fd_selector_installed_window(s,MD_FD_SELECTOR_PROC,fd,width,40));
                 ++installs;
             }
-            /* At most two isolated numbers, then one installation per
-             * aligned size (byte, run, word); never claim the next word. */
-            assert(installs<=5);
+            /* Establish density in the first word. A continuing allocation
+             * (including alternating typed and ordinary FDs) must not pay
+             * for the full promotion ladder again at each word boundary. */
+            assert(installs<=(block ? 2U : 5U));
             int adjacent=reverse ? (3-block)*word-1 : (block+1)*word;
             if (adjacent>=0) {
                 assert(!md_fd_selector_has(s,MD_FD_SELECTOR_PROC,adjacent));
                 assert(md_fd_selector_width(s,MD_FD_SELECTOR_PROC,adjacent)==1);
+                assert(!md_fd_selector_has(s,MD_FD_SELECTOR_WATCH,adjacent));
             }
         }
         md_fd_selector_release(s);
@@ -508,18 +522,137 @@ static void proc_files(void) {
     md_proc_file_release(groups); md_user_namespace_release(child);
     md_identity_release(&stripped); md_identity_release(&parent);
 }
+static unsigned process_leaf_fds(const struct stat *leaf,int access) {
+    DIR *dir=opendir("/proc/self/fd"); assert(dir);
+    unsigned count=0;
+    for (;;) {
+        errno=0;
+        struct dirent *entry=readdir(dir);
+        if (!entry) { assert(!errno); break; }
+        if (entry->d_name[0]=='.') continue;
+        int fd; assert(sscanf(entry->d_name,"%d",&fd)==1);
+        struct stat st; assert(!fstat(fd,&st));
+        if (st.st_dev!=leaf->st_dev || st.st_ino!=leaf->st_ino) continue;
+        assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
+        int flags=fcntl(fd,F_GETFL);
+        assert(flags>=0 && (flags&(O_PATH|O_ACCMODE))==access);
+        ++count;
+    }
+    assert(!closedir(dir));
+    return count;
+}
+static void process_path_reopen(const struct md_identity *id,uint64_t generation,int captured) {
+    /* A task-local capture can select /proc/PID/task/TID, not /proc/TID. */
+    int fd=open(captured ? "/proc/thread-self/status" : "/proc/self/status",O_PATH|O_CLOEXEC); assert(fd>=0);
+    struct stat native,metadata; assert(!fstat(fd,&native)); metadata=native;
+    struct md_proc_file_node node;
+    md_proc_file_task_metadata(getpid(),id,NULL,MD_PROC_FILE_STATUS,&node,&metadata);
+    node.generation=generation;
+    struct md_proc_file *path=md_proc_file_open(NULL,MD_PROC_FILE_STATUS,id,O_PATH); assert(path);
+    md_proc_file_node(path,node);
+    if (captured) assert(!md_proc_file_backing(path,fd,&native));
+    int carrier=md_proc_file_descriptor(path); assert(carrier>=0 && !close(carrier));
+    assert(!close(fd));
+    assert(process_leaf_fds(&native,O_PATH)==1);
+    char text[4096];
+    assert(md_proc_file_read_at(path,NULL,NULL,text,sizeof(text),0)==-EBADF);
+
+    struct md_control_opener opener={.identity=id};
+    struct md_proc_file *reader=md_proc_file_reopen(path,&opener,O_RDONLY,&metadata); assert(reader);
+    carrier=md_proc_file_descriptor(reader); assert(carrier>=0 && !close(carrier));
+    md_proc_file_release(path);
+    /* No reference FD, original path or carrier can supply the readable pin. */
+    assert(process_leaf_fds(&native,O_RDONLY)==1);
+    long size=md_proc_file_read_at(reader,NULL,NULL,text,sizeof(text)-1,0); assert(size>0);
+    text[size]=0; assert(strstr(text,"Umask:\t"));
+    path=md_proc_file_reopen(reader,&opener,O_PATH,&metadata); assert(path);
+    md_proc_file_release(reader);
+    carrier=md_proc_file_descriptor(path); assert(carrier>=0 && !close(carrier));
+    assert(process_leaf_fds(&native,O_PATH)==1);
+    assert(md_proc_file_read_at(path,NULL,NULL,text,sizeof(text),0)==-EBADF);
+    md_proc_file_release(path);
+    assert(!process_leaf_fds(&native,O_RDONLY));
+}
+static void process_reopen_permissions(struct md_task_registry *tasks,const struct md_task_credentials *target) {
+    const struct md_identity *id=&target->identity;
+    struct md_filesystem fs={.tasks=tasks};
+    int parent=open("/proc/self",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
+    struct stat directory,native,metadata;
+    assert(!fstat(parent,&directory));
+    struct md_fs_anchor *origin=NULL;
+    assert(!md_view_anchor_child(&fs,NULL,NULL,parent,&directory,"syscall",&origin));
+    int fd=openat(parent,"syscall",O_PATH|O_CLOEXEC); assert(fd>=0 && !fstat(fd,&native));
+    assert(!close(parent));
+
+    /* Guest PR_SET_DUMPABLE changes the owner of the same 0400 leaf.
+     * The initial path lookup needs no read permission. */
+    assert(!md_process_set_dumpable(target->access,0));
+    struct md_proc_file_node node;
+    assert(!md_proc_file_task_stat(getpid(),id,target->access,MD_PROC_FILE_SYSCALL,&node,&metadata));
+    assert(node.device==native.st_dev && node.inode==native.st_ino);
+    assert(!md_proc_file_task_access(id,&metadata,0,1));
+    assert(md_proc_file_task_access(id,&metadata,R_OK,1)==-EACCES);
+    node.generation=target->generation;
+    struct md_proc_file *path=md_proc_file_open(NULL,MD_PROC_FILE_SYSCALL,id,O_PATH); assert(path);
+    md_proc_file_node(path,node);
+    md_proc_file_place(path,origin,&metadata);
+    int carrier=md_proc_file_descriptor(path); assert(carrier>=0 && !close(carrier));
+    struct md_control_opener opener={.identity=id};
+    struct md_control_file published=md_proc_file_control(path);
+    int extra=-1;
+    struct md_fd_object *object=md_proc_file_control_object(published.ops,published.context,
+        &opener,O_PATH,origin,&extra);
+    assert(object==md_proc_file_object(path) && extra==-1);
+    md_fd_object_release(object);
+    md_fs_anchor_release(origin);
+
+    assert(!md_process_set_dumpable(target->access,1));
+    char link[64],text[256];
+    snprintf(link,sizeof(link),"/proc/self/fd/%d",fd);
+    int control=open(link,O_RDONLY|O_CLOEXEC); assert(control>=0);
+    struct stat current; assert(!fstat(control,&current));
+    assert(current.st_dev==native.st_dev && current.st_ino==native.st_ino);
+    assert(pread(control,text,sizeof(text),0)>0);
+    assert(!close(control) && !close(fd));
+
+    /* Reopen admission uses current credentials, not the owner at O_PATH open. */
+    assert(!md_proc_file_retained_stat(path,tasks,1,&current));
+    assert(current.st_uid==id->uid.effective && current.st_uid!=metadata.st_uid);
+    assert(!md_proc_file_task_access(id,&current,R_OK,1));
+    struct md_proc_file *reader=md_proc_file_reopen(path,&opener,O_RDONLY,&current); assert(reader);
+    md_proc_file_release(path);
+    carrier=md_proc_file_descriptor(reader); assert(carrier>=0 && !close(carrier));
+    assert(process_leaf_fds(&native,O_RDONLY)==1);
+    assert(md_proc_file_read_at(reader,NULL,NULL,text,sizeof(text),0)>0);
+    assert(!md_process_set_dumpable(target->access,0));
+    assert(!md_proc_file_retained_stat(reader,tasks,1,&current));
+    assert(current.st_uid==metadata.st_uid);
+    assert(!md_proc_file_reopen(reader,&opener,O_RDONLY,&current) && errno==EACCES);
+    assert(!md_process_set_dumpable(target->access,1));
+    md_proc_file_release(reader);
+    assert(!process_leaf_fds(&native,O_RDONLY));
+}
 static void process_backing(void) {
     unsigned before=descriptors();
     struct md_identity id=md_identity_new(1234,1235);
     struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
-    struct md_task_resources resources={0};
+    struct md_task_resources resources={.access=md_process_access_new(id.user_namespace)};
+    assert(resources.access);
     assert(!md_task_registry_publish(tasks,getpid(),getpid(),&id,&resources));
+    md_process_access_release(resources.access);
+    struct md_task_credentials target;
+    assert(!md_task_registry_credentials(tasks,getpid(),&target));
+    uint64_t generation=target.generation; assert(generation);
+    process_reopen_permissions(tasks,&target);
+    md_task_credentials_release(&target);
+    process_path_reopen(&id,generation,0);
+    process_path_reopen(&id,generation,1);
     const enum md_proc_file_kind kinds[]={MD_PROC_FILE_STATUS,MD_PROC_FILE_STAT,MD_PROC_FILE_LIMITS,MD_PROC_FILE_SYSCALL};
-    for (unsigned i=0;i<sizeof(kinds)/sizeof(*kinds);++i) {
+    for (unsigned capture=0;capture<2;++capture) for (unsigned i=0;i<sizeof(kinds)/sizeof(*kinds);++i) {
         char path[64]; snprintf(path,sizeof(path),"/proc/self/%s",md_proc_file_process_name(kinds[i]));
         int fd=open(path,O_RDONLY|O_CLOEXEC); assert(fd>=0);
         int dumpable=prctl(PR_GET_DUMPABLE); assert(dumpable>=0);
-        assert(!prctl(PR_SET_DUMPABLE,0));
+        if (capture) assert(!prctl(PR_SET_DUMPABLE,0));
         struct stat direct,captured,native;
         assert(!fstat(fd,&native));
         struct md_proc_file_node a,b;
@@ -529,16 +662,30 @@ static void process_backing(void) {
         assert(direct.st_ino==captured.st_ino && direct.st_mode==captured.st_mode
             && direct.st_uid==captured.st_uid && direct.st_gid==captured.st_gid);
         struct md_proc_file *file=md_proc_file_open(NULL,kinds[i],&id,O_RDONLY); assert(file);
-        md_proc_file_node(file,(struct md_proc_file_node){.inode=b.inode+1,.device=b.device,.process=b.process});
-        assert(md_proc_file_backing(file,fd,&native,0)==-ESTALE);
-        md_proc_file_node(file,b);
-        assert(!md_proc_file_backing(file,fd,&native,0));
-        assert(md_proc_file_backing(file,fd,&native,0)==-EINVAL);
+        if (capture) {
+            md_proc_file_node(file,(struct md_proc_file_node){.inode=b.inode+1,.device=b.device,.process=b.process});
+            assert(md_proc_file_backing(file,fd,&native)==-ESTALE);
+            md_proc_file_node(file,b);
+            assert(!md_proc_file_backing(file,fd,&native));
+            assert(md_proc_file_backing(file,fd,&native)==-EINVAL);
+        } else {
+            a.generation=generation;
+            struct md_proc_file_node stale=a; ++stale.inode;
+            md_proc_file_node(file,stale);
+            assert(md_proc_file_descriptor(file)==-ESRCH);
+            assert(process_leaf_fds(&native,O_RDONLY)==1);
+            md_proc_file_node(file,a);
+        }
+        int carrier=md_proc_file_descriptor(file); assert(carrier>=0 && !close(carrier));
+        /* Before the first read, only the reference FD and the description's
+         * own pin may keep this exact proc leaf alive, not just its task. */
+        assert(process_leaf_fds(&native,O_RDONLY)==2);
         assert(lseek(fd,3,SEEK_SET)==3);
         char text[16384];
         long size=md_proc_file_read_at(file,NULL,NULL,text,sizeof(text),0); assert(size>0);
         assert(lseek(fd,0,SEEK_CUR)==3);
-        close(fd);
+        assert(!close(fd));
+        assert(process_leaf_fds(&native,O_RDONLY)==1);
         assert(!prctl(PR_SET_DUMPABLE,1));
         assert(!md_proc_file_retained_stat(file,tasks,0,&captured) && captured.st_ino==direct.st_ino);
         assert(captured.st_uid==1234 && captured.st_gid==1235);
@@ -550,6 +697,16 @@ static void process_backing(void) {
         assert(md_proc_file_read_at(file,NULL,NULL,prefix,sizeof(prefix),1)==(long)copied);
         assert(!memcmp(prefix,text+1,copied));
         assert(!md_proc_file_read_at(file,NULL,NULL,prefix,sizeof(prefix),size));
+        struct md_control_opener opener={.identity=&id};
+        struct md_proc_file *copy=md_proc_file_reopen(file,&opener,O_RDONLY,&captured); assert(copy);
+        md_proc_file_release(file); file=copy;
+        assert(process_leaf_fds(&native,O_RDONLY)==1);
+        struct md_proc_file_node reopened=md_proc_file_get_node(file);
+        assert(reopened.device==a.device && reopened.inode==a.inode && reopened.process==a.process);
+        assert(reopened.generation==(capture ? b.generation : a.generation));
+        carrier=md_proc_file_descriptor(file); assert(carrier>=0 && !close(carrier));
+        assert(process_leaf_fds(&native,O_RDONLY)==1);
+        assert(md_proc_file_read_at(file,NULL,NULL,text,sizeof(text),0)>0);
         if (kinds[i]==MD_PROC_FILE_STATUS) {
             mode_t saved=umask(0027);
             int event=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(event>=0);
@@ -591,6 +748,7 @@ static void process_backing(void) {
             assert(!md_proc_file_io_finish(&io,-EPERM));
         }
         md_proc_file_release(file);
+        assert(!process_leaf_fds(&native,O_RDONLY));
     }
     md_task_registry_destroy(tasks);
     md_identity_release(&id);
@@ -617,7 +775,7 @@ static void process_retirement(void) {
         for (unsigned pin=0;pin<2;++pin) {
             struct md_proc_file *file=md_proc_file_open(NULL,kinds[i],&id,O_RDONLY); assert(file);
             md_proc_file_node(file,node);
-            if (pin) assert(!md_proc_file_backing(file,fd,&st,0));
+            if (pin) assert(!md_proc_file_backing(file,fd,&st));
             files[2*i+pin]=file;
         }
         close(fd);
@@ -642,7 +800,7 @@ static void process_directory_backing(void) {
         md_proc_file_task_metadata(INT_MAX,&id,NULL,MD_PROC_FILE_PROCESS_DIRECTORY,&node,&metadata);
         struct md_proc_file *file=md_proc_file_open(NULL,MD_PROC_FILE_PROCESS_DIRECTORY,&id,flags); assert(file);
         md_proc_file_node(file,node);
-        assert(!md_proc_file_backing(file,fd,&native,1)); close(fd);
+        assert(!md_proc_file_backing(file,fd,&native)); close(fd);
         int published=md_proc_file_descriptor(file); assert(published>=0);
         struct stat observed; assert(!fstat(published,&observed));
         assert(observed.st_ino==native.st_ino && observed.st_dev==native.st_dev);
@@ -651,7 +809,7 @@ static void process_directory_backing(void) {
         int child=openat(published,"stat",O_RDONLY|O_CLOEXEC); assert(child>=0); close(child);
         close(published);
         struct md_control_opener opener={.identity=&id};
-        struct md_proc_file *copy=md_proc_file_reopen(file,&opener,flags); assert(copy);
+        struct md_proc_file *copy=md_proc_file_reopen(file,&opener,flags,&metadata); assert(copy);
         md_proc_file_release(file);
         published=md_proc_file_descriptor(copy); assert(published>=0); close(published);
         md_proc_file_release(copy);

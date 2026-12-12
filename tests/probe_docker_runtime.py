@@ -133,6 +133,9 @@ def guest(profile, image, trace=False, cgroup='none', cgroupns='private', trace_
         argv += ['--firewall-backend=nftables']
     elif profile == 'iptables':
         argv += ['--iptables=true']
+        if ipv6:
+            # Docker 26 gates IPv6 firewall programming on its experimental profile.
+            argv += ['--experimental=true', '--ip6tables=true']
     if trace_runtime or no_new_keyring:
         wrapper = base / 'runc-trace'
         wrapper.write_text('#!/usr/bin/python3\nimport os, sys\n'
@@ -213,6 +216,23 @@ def guest(profile, image, trace=False, cgroup='none', cgroupns='private', trace_
             progress.write(json.dumps(item) + '\n')
         return item.get('exitCode') == 0
 
+    def diagnostic(command):
+        # A missing tool or stalled daemon must not replace the original failure.
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=15)
+            return result.returncode, result.stdout, result.stderr
+        except (OSError, subprocess.SubprocessError) as error:
+            return None, '', str(error)
+
+    def capture_rules():
+        commands = [('networkRules', ['nft', '-a', 'list', 'ruleset'])]
+        if ipv6:
+            commands.append(('ip6tablesSave', ['ip6tables-save']))
+        for field, command in commands:
+            code, output, errors = diagnostic(command)
+            report[field] = output
+            report[field + 'Status'] = dict(exitCode=code, stderr=errors)
+
     def exercise_ports():
         from docker_network_fixture import observe, port_binding_conflict, record_exchange_sockets, wait_service
         names = (base.name + '-first', base.name + '-second')
@@ -222,23 +242,24 @@ def guest(profile, image, trace=False, cgroup='none', cgroupns='private', trace_
         ports = []
         family = ['--ipv6'] if ipv6 else []
         host = '[' + ipv6_host + ']' if ipv6 else '127.0.0.1'
-        def external(**request):
+        def observe_port(**request):
             return observe(observer, ipv6=ipv6, **request)
         # Engines without an automatic IPv6 pool require an explicit subnet.
         subnet = ['--subnet', 'fd6d:6473:2::/64'] if ipv6 else []
-        assert client('network', 'create', *family, *subnet, network)
+        assert client('network', 'create', *family, *subnet, network), report['commands'][-1]
         try:
             for name in names:
-                port = external(operation='allocate')['port']
+                port = observe_port(operation='allocate')['port']
                 ports.append(port)
-                external(operation='handoff', port=port)
+                observe_port(operation='handoff', port=port)
                 assert client('run', '-d', '--name', name, '--network', network,
                               '-p', f'{host}:{port}:8080/tcp', '-p', f'{host}:{port}:8080/udp',
                               '--cgroupns', cgroupns, '--mount',
                               'type=bind,src=' + str(Path(__file__).with_name('docker_network_fixture.py'))
                               + ',dst=/fixture.py,readonly', image, 'python3', '/fixture.py', name, *family)
                 wait_service(['docker', '--host', endpoint, 'logs', '-f', name])
-                report.setdefault('portChecks', []).append(external(operation='exchange', port=port, token=name, repeats=network_repeats))
+                report.setdefault('portChecks', []).append(observe_port(operation='exchange', port=port,
+                    token=name, repeats=network_repeats))
             for source, target in (names, tuple(reversed(names))):
                 field = 'GlobalIPv6Address' if ipv6 else 'IPAddress'
                 assert client('inspect', '--format', '{{range .NetworkSettings.Networks}}{{.' + field + '}}{{end}}', target)
@@ -258,7 +279,7 @@ def guest(profile, image, trace=False, cgroup='none', cgroupns='private', trace_
                               '-p', f'{host}:{ports[0]}:8080', image, '/bin/true')
             assert port_binding_conflict(report['commands'][-1]), report['commands'][-1]
             for name, port in zip(names, ports):
-                report['portChecks'].append(external(operation='exchange', port=port,
+                report['portChecks'].append(observe_port(operation='exchange', port=port,
                     token=name, repeats=network_repeats))
             report['portPublicationTested'] = True
             if internet:
@@ -267,31 +288,29 @@ def guest(profile, image, trace=False, cgroup='none', cgroupns='private', trace_
             if internet_ipv6:
                 report['internetIpv6Results'] = [client('exec', name, 'python3', '/fixture.py', '--internet-ipv6') for name in names]
                 report['internetIpv6Passed'] = all(report['internetIpv6Results'])
+            if ipv6 and (report.get('internetPassed') is False or report.get('internetIpv6Passed') is False):
+                capture_rules()
         except Exception as error:
             record_exchange_sockets(report, error, daemon_pidfile=None if external else base / 'docker.pid')
-            report['networkRules'] = subprocess.run(['nft', '-a', 'list', 'ruleset'], capture_output=True,
-                                                    text=True, timeout=15).stdout
+            capture_rules()
             report['containerDiagnostics'] = []
+            network_state = ('from pathlib import Path; '
+                             '[(print(p), print(Path(p).read_text())) for p in '
+                             '("/proc/net/tcp", "/proc/net/tcp6", "/proc/net/route", "/etc/resolv.conf")]')
             for name in names:
-                for operation in ('inspect', 'logs'):
-                    diagnostic = subprocess.run(['docker', '--host', endpoint, operation, name],
-                                                capture_output=True, text=True, timeout=15)
+                for args in (['inspect', name], ['logs', name], ['exec', name, 'python3', '-c', network_state]):
+                    operation = 'network-state' if args[0] == 'exec' else args[0]
+                    code, output, errors = diagnostic(['docker', '--host', endpoint, *args])
                     report['containerDiagnostics'].append(dict(name=name, operation=operation,
-                        exitCode=diagnostic.returncode, output=(diagnostic.stdout + diagnostic.stderr)[-12000:]))
-                diagnostic = subprocess.run(['docker', '--host', endpoint, 'exec', name, 'python3', '-c',
-                    'from pathlib import Path; '
-                    '[(print(p), print(Path(p).read_text())) for p in '
-                    '("/proc/net/tcp", "/proc/net/tcp6", "/proc/net/route", "/etc/resolv.conf")]'],
-                    capture_output=True, text=True, timeout=15)
-                report['containerDiagnostics'].append(dict(name=name, operation='network-state',
-                    exitCode=diagnostic.returncode, output=(diagnostic.stdout + diagnostic.stderr)[-12000:]))
+                        exitCode=code, output=(output + errors)[-12000:]))
             raise
         finally:
             removed = client('rm', '-f', *names, conflict)
             network_removed = client('network', 'rm', network)
-            assert removed and network_removed, report['commands'][-2:]
+        # Both cleanup results are recorded even when the exchange itself raised.
+        assert removed and network_removed, report['commands'][-2:]
         for port in ports:
-            report['portChecks'].append(external(operation='released', port=port))
+            report['portChecks'].append(observe_port(operation='released', port=port))
         report['portPublicationPassed'] = True
 
     try:
@@ -347,6 +366,9 @@ def guest(profile, image, trace=False, cgroup='none', cgroupns='private', trace_
     except Exception:
         report['failure'] = traceback.format_exc()
     finally:
+        # Startup, network creation and release can fail outside the live bridge checks.
+        if ipv6 and observer and not report.get('portPublicationPassed') and 'networkRules' not in report:
+            capture_rules()
         if tracer:
             if tracer.poll() is None:
                 tracer.send_signal(signal.SIGINT)
@@ -429,7 +451,9 @@ def main():
     parser.add_argument('--userland-proxy', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--internet', action='store_true', help='Also require external DNS and HTTP')
     parser.add_argument('--ipv6', action='store_true', help='Require a dual-stack bridge and IPv6 TCP/UDP, publication and named peers')
-    parser.add_argument('--ipv6-host', default='::1', help='Native Android IPv6 address for the external port observer')
+    parser.add_argument('--ipv6-host', default='::1', help='Native IPv6 address for the external port observer')
+    parser.add_argument('--ipv6-publish-host', type=ipaddress.IPv6Address,
+                        help='Guest bind address; defaults to --ipv6-host. Use :: for wildcard publication')
     parser.add_argument('--internet-ipv6', action='store_true', help='Require public IPv6 UDP/TCP DNS and verified HTTPS')
     tracing = parser.add_mutually_exclusive_group()
     tracing.add_argument('--trace', action='store_true')
@@ -452,8 +476,8 @@ def main():
     args.profile = args.profile or ('rootless' if args.rootless_user else 'rootless-no-network')
     if args.ipv6 and not args.exercise_ports:
         parser.error('--ipv6 requires --exercise-ports')
-    if (args.internet_ipv6 or args.ipv6_host != '::1') and not args.ipv6:
-        parser.error('--internet-ipv6 and --ipv6-host require --ipv6')
+    if (args.internet_ipv6 or args.ipv6_host != '::1' or args.ipv6_publish_host is not None) and not args.ipv6:
+        parser.error('--internet-ipv6, --ipv6-host and --ipv6-publish-host require --ipv6')
     if args.exercise_ports and args.profile not in NETWORK_PROFILES and not args.rootless_user:
         parser.error('--exercise-ports requires a network profile or --rootless-user')
     if args.image is None:
@@ -461,6 +485,9 @@ def main():
     suite = Suite(args.build, args.build, machine_entry=args.machine_entry,
                   kernel_profile=args.kernel_profile, executor=args.executor)
     suite.report.update(store=args.store, probe=True, profile=args.profile, cgroup=args.cgroup)
+    ipv6_publish_host = str(args.ipv6_publish_host) if args.ipv6_publish_host is not None else args.ipv6_host
+    if args.ipv6:
+        suite.report.update(ipv6Host=args.ipv6_host, ipv6PublishHost=ipv6_publish_host)
     target = '/tmp/md-docker-probe-' + suite.report['id']
     prefix = suite.guest(args.store, '--user', '0:0')
     observer = None
@@ -494,7 +521,7 @@ def main():
                                         str(int(args.trace_network)), observer.address if observer else '',
                                         args.storage_driver, args.data_root,
                                         str(int(args.userland_proxy)), str(int(args.internet)), str(int(args.ipv6)),
-                                        str(int(args.internet_ipv6)), args.ipv6_host, args.rootless_user],
+                                        str(int(args.internet_ipv6)), ipv6_publish_host, args.rootless_user],
                                quiet=True, timeout=deadline + 30, raw=True)
         suite.kernel_profile.observe(output, required=True)
         reports = [line.removeprefix('DOCKER_REPORT ') for line in output.splitlines()

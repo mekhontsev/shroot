@@ -12,6 +12,13 @@
 #include <sys/resource.h>
 
 extern long md_guest_buffer_control(unsigned, unsigned long, unsigned long);
+long md_guest_channel_result(unsigned purpose,long result) {
+    return result<0 ? md_guest_buffer_control(MD_FS_BUFFER_CHANNEL_SETTLE,purpose,(unsigned long)result) : result;
+}
+
+static long admit_channel(unsigned purpose) {
+    return md_guest_channel_result(purpose,md_guest_buffer_admit(purpose));
+}
 extern long md_guest_open_anchor(int, const char *, int, unsigned, int);
 static long open_anchor(void *context,const char *path,int flags) {
     (void)context;
@@ -42,7 +49,7 @@ long md_adapter_receive_fd(struct md_fs_buffer_frame *frame, unsigned flags, uns
     receipt->vector=(struct iovec){&frame->receive.token,sizeof(frame->receive.token)};
     long result=check_channels(frame,md_guest_buffer_control(begin,0,0));
     if (!result && frame->receive.number<0) {
-        result=md_guest_buffer_admit(MD_FS_BUFFER_IMPORT);
+        result=admit_channel(MD_FS_BUFFER_IMPORT);
         if (result>=0) result=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_READY,0,0);
     }
     if (!result) result=md_fd_filter_before_allocation(frame->reply.result.selectors);
@@ -62,7 +69,7 @@ static long receive_result(struct md_fs_buffer_frame *frame, const struct md_fs_
     unsigned transfer=frame->transfer;
     unsigned descriptors=transfer!=MD_FS_BUFFER_NO_FD;
     if (out->delivery!=MD_FS_REPLIED || out->result.fd!=-1 || out->result.open_completion.kind
-            || transfer>MD_FS_BUFFER_REPLAY_ADDFD
+            || transfer>MD_FS_BUFFER_CHECKED_ADDFD
             || !md_fs_result_valid(q,&out->result,data,capacity,descriptors)) result=-EPROTO;
     else if (transfer==MD_FS_BUFFER_TASK_PATH) {
         if (q->operation!=MD_FS_TASK_PATH || frame->source[sizeof(frame->source)-1]
@@ -76,10 +83,12 @@ static long receive_result(struct md_fs_buffer_frame *frame, const struct md_fs_
         else if (q->mode==MD_FS_TASK_TRUNCATE) out->result.error=(int)RAW2(truncate,frame->source,q->offset);
         else result=-EPROTO;
     }
-    else if (transfer==MD_FS_BUFFER_ADDFD || transfer==MD_FS_BUFFER_REPLAY_ADDFD) {
+    else if (transfer==MD_FS_BUFFER_ADDFD || transfer==MD_FS_BUFFER_REPLAY_ADDFD || transfer==MD_FS_BUFFER_CHECKED_ADDFD) {
         long fd=transfer==MD_FS_BUFFER_REPLAY_ADDFD
             ? md_guest_buffer_control(MD_FS_BUFFER_RESULT_REPLAY,0,0)
             : md_guest_buffer_admit(MD_FS_BUFFER_RESULT_ADMIT);
+        if (fd<0 && transfer==MD_FS_BUFFER_CHECKED_ADDFD)
+            fd=md_guest_buffer_control(MD_FS_BUFFER_RESULT_SETTLE,(unsigned long)fd,0);
         if (fd<0) out->result.error=(int)fd;
         else out->result.fd=(int)fd;
     } else if (transfer==MD_FS_BUFFER_RIGHTS) {
@@ -173,7 +182,7 @@ static long exchange(const struct md_fs_request *q, struct md_fs_response *out,
         long fd=frame->export.number;
         long sent=-EPROTO;
         if (request && mask && !(mask&~3U)) {
-            if (fd<0) fd=md_guest_buffer_admit(MD_FS_BUFFER_EXPORT);
+            if (fd<0) fd=admit_channel(MD_FS_BUFFER_EXPORT);
             struct md_fs_rights rights={0};
             for (unsigned i=0;i<2;++i)
                 if (mask&(1U<<i)) rights.fd[rights.count++]=q->directory[i];
@@ -305,7 +314,7 @@ long md_fs_buffer_publish(enum md_received_source source, const int *indices, co
     receipt->vector=(struct iovec){&frame->receive.token,sizeof(frame->receive.token)};
     long result=check_channels(frame,md_guest_buffer_control(MD_FS_BUFFER_RECEIVED_RIGHTS,0,0));
     if (!result && frame->receive.number<0) {
-        result=md_guest_buffer_admit(MD_FS_BUFFER_IMPORT);
+        result=admit_channel(MD_FS_BUFFER_IMPORT);
         if (result>=0) result=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_READY,0,0);
     }
     /* Prepared sandbox filters need neither a limit query nor a free-slot

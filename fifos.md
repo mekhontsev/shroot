@@ -50,7 +50,9 @@ the typed filesystem result. The mapped transport retains both in the supervisor
 `file_open_job` completes the open in a short-lived child with its own kernel file
 table. Only those inputs and its private result channel survive initial descriptor
 cleanup. This channel is never installed in the guest. The existing SIGCHLD loop
-reaps completion, then atomic ADDFD_SEND publishes the single application endpoint.
+reaps completion. The [file-table owner](descriptor-origins.md#kernel-publication-boundaries)
+publishes one application endpoint, using atomic SEND when available or
+retaining the installed result across a separate reply.
 An application signal requests interruption and awaits the exact helper's result
 without blocking the supervisor. The shared `interruptible_call` gate preserves a
 completed native open; virtual peer admission and cancellation use the same

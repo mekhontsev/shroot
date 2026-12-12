@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "test_format.h"
 #include "fs_mount_internal.h"
+#include "fs_mount_propagation.h"
+#include "guest_identity.h"
 #include "inode_internal.h"
 #include "resource_order.h"
 #include <assert.h>
@@ -30,30 +32,28 @@ static uint64_t mount_id(struct md_filesystem *fs, const char *path) {
     struct md_fs_result r; md_fs_execute(fs,&q,&r,NULL);
     assert(!r.error && r.info.mount_id); return r.info.mount_id;
 }
-static void rollback(struct md_filesystem *fs, const struct md_fs_location *root) {
+static void copy_with_one_pin(struct md_filesystem *fs, const struct md_fs_location *root,
+        struct md_filesystem *copy, struct md_fs_location *selected) {
+    unsigned before=descriptors();
     struct rlimit original; assert(!getrlimit(RLIMIT_NOFILE,&original));
-    struct rlimit limited=original; if (limited.rlim_cur>256) limited.rlim_cur=256;
-    for (unsigned budget=0; budget<=4; ++budget) {
-        unsigned before=descriptors();
-        assert(!setrlimit(RLIMIT_NOFILE,&limited));
-        int held[256]; unsigned count=0;
-        for (;;) {
-            int fd=open("/dev/null",O_RDONLY|O_CLOEXEC);
-            if (fd<0) { assert(errno==EMFILE); break; }
-            assert(count<256); held[count++]=fd;
-        }
-        assert(count>=budget);
-        for (unsigned i=0; i<budget; ++i) close(held[--count]);
-        struct md_mount_namespace *copy=NULL;
-        struct md_fs_location selected={.mount=UINT32_MAX,.object="unchanged"};
-        int error=md_fs_mounts_copy(fs,root,&copy,&selected);
-        if (error!=-EMFILE) fprintf(stderr,"mount copy FD budget=%u: %d\n",budget,error);
-        assert(error==-EMFILE);
-        assert(!copy && selected.mount==UINT32_MAX && !strcmp(selected.object,"unchanged"));
-        while (count) close(held[--count]);
-        assert(!setrlimit(RLIMIT_NOFILE,&original));
-        assert(descriptors()==before);
-    }
+    /* Hold the lowest free slot so closing it gives the copy exactly one FD. */
+    int spare=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(spare>=0);
+    struct rlimit limited=original; limited.rlim_cur=(rlim_t)spare+1;
+    assert(!setrlimit(RLIMIT_NOFILE,&limited));
+
+    struct md_mount_namespace *plain=NULL;
+    assert(!md_fs_mounts_copy(fs,&(struct md_fs_location){0},&plain,selected));
+    assert(plain && plain->tree && plain->tree->count==fs->mounts->tree->count && !plain->tree->objects);
+    md_mount_namespace_release(plain);
+
+    *selected=(struct md_fs_location){.mount=UINT32_MAX,.object="unchanged"};
+    assert(md_fs_mounts_copy(fs,root,&copy->mounts,selected)==-EMFILE);
+    assert(!copy->mounts && selected->mount==UINT32_MAX && !strcmp(selected->object,"unchanged"));
+    assert(!close(spare) && descriptors()==before);
+    int error=md_fs_mounts_copy(fs,root,&copy->mounts,selected);
+    assert(!setrlimit(RLIMIT_NOFILE,&original));
+    assert(!error && copy->mounts && copy->mounts->tree);
+    assert(descriptors()==before+1 && copy->mounts->tree->objects==1);
 }
 static void detached_copy(struct md_inode_store *store,const char *source) {
     struct md_filesystem fs={.store=store},copy={.store=store};
@@ -65,7 +65,7 @@ static void detached_copy(struct md_inode_store *store,const char *source) {
     md_mount_family_wakeup(fs.mounts,wake);
     struct md_view_mount *mount=&fs.mounts->tree->mounts[0];
     struct md_fs_anchor *held=NULL,*copied=NULL;
-    assert(!md_view_anchor_duplicate(&fs,fs.mounts,mount,mount->source,&held));
+    assert(!md_view_anchor_duplicate(&fs,fs.mounts,mount,md_mount_fd(mount->source),&held));
     assert(!md_view_mount_detach(&fs,mount));
     struct md_fs_location root={0},selected;
     assert(!md_fs_mounts_copy(&fs,&root,&copy.mounts,&selected));
@@ -90,6 +90,266 @@ static void detached_copy(struct md_inode_store *store,const char *source) {
     md_fs_mounts_close(&copy); md_fs_mounts_close(&fs);
     puts("PASS detached namespace copy: retained cwd, coalesced retirement and last-anchor wakeup");
 }
+static void recursive_detached_copy(struct md_inode_store *store,const struct md_fs_attachment *entries) {
+    struct md_filesystem fs={.store=store};
+    assert(!md_fs_mounts_open(&fs,entries,2));
+    struct md_identity identity=md_identity_new(0,0);
+    const struct md_identity *saved=store->identity;
+    store->identity=&identity;
+    uint64_t source=mount_id(&fs,"/tree"),nested=mount_id(&fs,"/tree/scope/child/value");
+    unsigned before=descriptors();
+    struct md_fs_anchor *root=NULL,*child=NULL;
+    struct md_fs_request clone={.operation=MD_FS_OPEN_TREE,.mode=OPEN_TREE_CLONE|AT_RECURSIVE,
+        .directory={-1,-1},.path={"/tree",NULL}};
+    struct md_fs_result tree,file;
+    md_fs_execute(&fs,&clone,&tree,&(struct md_fs_output){.origin=&root});
+    assert(!tree.error && tree.fd>=0 && root && root->mount);
+    struct md_view_mount *parent=root->mount;
+    assert(parent->id && parent->id!=source && parent->detached && !parent->parent);
+
+    /* A live tree FD must keep even the as-yet unopened child reachable. */
+    assert(!md_view_mount_collect_detached(&fs));
+    struct md_fs_request open_child={.operation=MD_FS_OPEN,.flags=O_RDONLY,
+        .directory={tree.fd,-1},.origin={root,NULL},.path={"scope/child/value",NULL}};
+    md_fs_execute(&fs,&open_child,&file,&(struct md_fs_output){.origin=&child});
+    assert(!file.error && file.fd>=0 && child && child->mount);
+    struct md_view_mount *submount=child->mount;
+    assert(submount->id && submount->id!=nested && submount->parent==parent && !submount->detached);
+    unsigned parent_id=parent->id,child_id=submount->id;
+    close(tree.fd); md_fs_anchor_release(root);
+    assert(!md_mount_family_collect(&fs));
+    assert(parent->id==parent_id && submount->id==child_id);
+    char bytes[5];
+    assert(read(file.fd,bytes,sizeof(bytes))==5 && !memcmp(bytes,"value",5));
+    close(file.fd); md_fs_anchor_release(child);
+    assert(!md_mount_family_collect(&fs));
+    assert(!parent->id && !submount->id);
+    assert(!atomic_load(&fs.mounts->detached_mounts) && descriptors()==before);
+    assert(mount_id(&fs,"/tree")==source && mount_id(&fs,"/tree/scope/child/value")==nested);
+    store->identity=saved;
+    md_fs_mounts_close(&fs);
+    puts("PASS recursive open_tree: child retains detached tree until last close");
+}
+static void shared_move_target(struct md_inode_store *store,const struct md_fs_attachment *entries) {
+    unsigned before=descriptors();
+    struct md_filesystem fs={.store=store},peer={.store=store};
+    assert(!md_fs_mounts_open(&fs,entries,2));
+    struct md_identity identity=md_identity_new(0,0);
+    const struct md_identity *saved=store->identity;
+    store->identity=&identity;
+    struct md_fs_request bind={.operation=MD_FS_MOUNT,.mode=MD_FS_MOUNT_BIND,.flags=MS_BIND,
+        .directory={MD_INODE_ROOT,MD_INODE_ROOT},.path={"/jail","/"}};
+    assert(!md_fs_mount_change(&fs,NULL,&bind));
+    struct md_fs_mounts *tree=fs.mounts->tree;
+    struct md_view_mount *mounts=tree->mounts;
+    assert(tree->count==3 && mounts[1].parent==&mounts[0]);
+    assert(!md_view_mount_propagation(&fs,&mounts[2],MS_SHARED,0));
+    struct md_fs_location root={0},selected;
+    assert(!md_fs_mounts_copy(&fs,&root,&peer.mounts,&selected));
+
+    /* /jail/tree covers the same directory as /tree through a different parent.
+     * Exercise placement directly with a retained target instead of a fresh dup. */
+    struct md_mount_endpoint *target=mounts[0].target,*child=mounts[1].target;
+    unsigned owners=atomic_load(&target->refs),children=atomic_load(&child->refs);
+    struct md_view_mount base=fs.mounts->base,*pending=md_view_mount_array_new();
+    assert(pending);
+    memcpy(pending,mounts,tree->count*sizeof(*pending));
+    const unsigned slots[]={1,2};
+    pending[0].parent=&mounts[2];
+    pending[0].target=md_mount_endpoint_retain(target);
+    pending[0].transport=MD_MOUNT_UNTESTED;
+    pending[0].links=md_mount_links_copy(&mounts[0].links);
+    pending[1].links=md_mount_links_copy(&mounts[1].links);
+    pending[1].links.unbindable=1;
+    assert(md_view_mount_place(&fs,&base,pending,tree->count,slots,2,1)==-EINVAL);
+    assert(mounts[0].parent==&fs.mounts->base && peer.mounts->tree->count==3);
+    assert(atomic_load(&target->refs)==owners+1 && atomic_load(&child->refs)==children);
+    pending[1].links.unbindable=0;
+    assert(!md_view_mount_place(&fs,&base,pending,tree->count,slots,2,1));
+    md_view_mount_array_free(pending);
+    assert(mount_id(&fs,"/jail/tree/scope/child/value")==mounts[1].id);
+    assert(mount_id(&peer,"/jail/tree/scope/child/value")!=mounts[1].id);
+    /* Only the new peer replica adds one owner of each target. */
+    assert(atomic_load(&target->refs)==owners+1 && atomic_load(&child->refs)==children+1);
+    store->identity=saved;
+    md_identity_release(&identity);
+    md_fs_mounts_close(&peer); md_fs_mounts_close(&fs);
+    assert(descriptors()==before);
+}
+static void repeated_bind(struct md_inode_store *store,const struct md_fs_attachment *entries) {
+    unsigned before=descriptors();
+    struct md_filesystem fs={.store=store},peer={.store=store};
+    assert(!md_fs_mounts_open(&fs,entries,2));
+    struct md_identity identity=md_identity_new(0,0);
+    const struct md_identity *saved=store->identity;
+    store->identity=&identity;
+    struct md_fs_location root={0},selected;
+    assert(!md_fs_mounts_copy(&fs,&root,&peer.mounts,&selected));
+    struct md_fs_request bind={.operation=MD_FS_MOUNT,.mode=MD_FS_MOUNT_BIND,.flags=MS_BIND,
+        .directory={MD_INODE_ROOT,MD_INODE_ROOT},.path={"/jail","/dev/shm"}};
+    assert(!md_fs_mount_change(&fs,NULL,&bind));
+    unsigned first=descriptors();
+    assert(!md_fs_mount_change(&peer,NULL,&bind));
+    unsigned second=descriptors();
+    assert(first==second);
+    unsigned id=mount_id(&peer,"/jail");
+    assert(id!=mount_id(&fs,"/jail"));
+    assert(!md_mount_policy_set(&fs.mounts->tree->mounts[2].policy,MD_MOUNT_READONLY));
+    assert(!md_view_readonly(&peer.mounts->tree->mounts[2]));
+    md_fs_mounts_close(&fs);
+    assert(id==mount_id(&peer,"/jail"));
+    md_fs_mounts_close(&peer);
+    store->identity=saved;
+    md_identity_release(&identity);
+    assert(descriptors()==before);
+    puts("PASS independent bind mounts: shared private paths, separate IDs and policies, final release");
+}
+static void descriptor_origins(struct md_filesystem *fs) {
+    struct md_view_mount *mount=&fs->mounts->tree->mounts[0];
+    int parent=md_mount_fd(mount->source);
+    int data=openat(parent,"late",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); assert(data>=0);
+    struct stat st; assert(!fstat(data,&st));
+    struct md_fs_anchor *native=NULL,*child=NULL,*tree=NULL;
+    struct md_fs_result opened={.fd=data},result;
+    md_view_capture_open(fs,NULL,NULL,&opened,&(struct md_fs_output){.origin=&native},O_RDWR);
+    assert(!opened.error && native && !native->view);
+    assert(!md_view_anchor_child(fs,NULL,NULL,parent,&st,"late",&child));
+    struct md_fs_request q={.operation=MD_FS_OPEN_TREE,.mode=OPEN_TREE_CLONE,.flags=O_PATH,
+        .directory={md_fs_anchor_fd(child),-1},.origin={child,NULL},.path={"",NULL}};
+    struct md_fs_output output={.origin=&tree};
+    struct md_view_location location;
+    unsigned objects=fs->mounts->tree->objects, before=descriptors();
+
+    /* With no spare FD a virtual leaf must still reject use of its parent.
+     * With one spare FD an ordinary origin needs only its result descriptor. */
+    struct rlimit original; assert(!getrlimit(RLIMIT_NOFILE,&original));
+    int spare=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(spare>=0);
+    struct rlimit limited=original; limited.rlim_cur=(rlim_t)spare+1;
+    assert(!setrlimit(RLIMIT_NOFILE,&limited));
+    assert(md_view_descriptor(fs,parent,native,&location)==-ESTALE);
+    assert(md_view_descriptor(fs,q.directory[0],child,&location)==-EOPNOTSUPP);
+    md_fs_execute(fs,&q,&result,&output);
+    assert(result.error==-EOPNOTSUPP && result.fd<0 && !tree);
+    assert(!close(spare));
+    assert(!md_view_descriptor(fs,md_fs_anchor_fd(native),native,&location));
+    assert(!setrlimit(RLIMIT_NOFILE,&original));
+    assert(!location.view && !location.mount && location.fd>=0);
+    md_view_location_close(&location);
+    assert(descriptors()==before && fs->mounts->tree->objects==objects);
+
+    /* The unannotated import establishes the attachment policy. Its registry
+     * pin must survive the clone and the loss of the original path. */
+    q.directory[0]=data; q.origin[0]=NULL;
+    md_fs_execute(fs,&q,&result,&output);
+    assert(!result.error && result.fd>=0 && tree && md_view_readonly(tree->mount));
+    close(result.fd); md_fs_anchor_release(tree); tree=NULL;
+    assert(!md_view_mount_collect_detached(fs));
+    assert(!renameat(parent,"late",parent,"../late-moved"));
+    assert(!unlinkat(parent,"../late-moved",0));
+    assert(!md_view_descriptor(fs,data,NULL,&location) && location.mount==mount);
+    md_view_location_close(&location);
+    assert(fs->mounts->tree->objects==objects+1 && descriptors()==before+1);
+
+    /* The same inode with explicit native provenance is not an alias of the
+     * readonly attachment, even after an unannotated lookup cached it. */
+    q.origin[0]=native;
+    int inputs[]={md_fs_anchor_fd(native),data};
+    for (unsigned i=0;i<2;++i) {
+        q.directory[0]=inputs[i];
+        md_fs_execute(fs,&q,&result,&output);
+        assert(!result.error && result.fd>=0 && tree && !md_view_readonly(tree->mount));
+        int flags=fcntl(result.fd,F_GETFL); assert(flags>=0 && (flags&O_PATH));
+        close(result.fd); md_fs_anchor_release(tree); tree=NULL;
+        assert(!md_view_mount_collect_detached(fs) && descriptors()==before+1);
+    }
+    md_fs_anchor_release(child); md_fs_anchor_release(native); close(data);
+    puts("PASS descriptor origins: virtual child rejection, exact native pin and late readonly lookup");
+}
+static void inherited_clone(struct md_inode_store *store,const char *directory) {
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/value",directory);
+    struct md_fs_attachment entry={directory,"/tree",MD_FS_ATTACHMENT_READONLY};
+    int target=md_inode_open(store,MD_INODE_ROOT,"/bound",O_CREAT|O_RDWR,0600);
+    assert(target>=0 && !close(target));
+    struct md_identity identity=md_identity_new(0,0);
+    const struct md_identity *saved=store->identity;
+    unsigned failures=0;
+    for (unsigned attached=0;attached<2;++attached) {
+        struct md_filesystem fs={.store=store};
+        assert(!md_fs_mounts_open(&fs,attached ? &entry : NULL,attached));
+        if (attached) {
+            store->identity=&identity;
+            descriptor_origins(&fs);
+            store->identity=saved;
+        }
+        int data=open(path,O_RDWR|O_CLOEXEC),probe=open(path,O_RDWR|O_CLOEXEC);
+        assert(data>=0 && probe>=0 && !flock(data,LOCK_EX|LOCK_NB));
+        assert(flock(probe,LOCK_EX|LOCK_NB)<0 && errno==EWOULDBLOCK);
+        /* AT_EMPTY_PATH reaches the worker as an empty name and a borrowed FD,
+         * without an origin for an inherited application description. */
+        struct md_fs_request clone={.operation=MD_FS_OPEN_TREE,.mode=OPEN_TREE_CLONE,
+            .flags=O_PATH|O_CLOEXEC,.directory={data,-1},.path={"",NULL}};
+        struct md_fs_anchor *origin=NULL;
+        struct md_fs_result tree;
+        store->identity=&identity;
+        md_fs_execute(&fs,&clone,&tree,&(struct md_fs_output){.origin=&origin});
+        store->identity=saved;
+        assert(!tree.error && tree.fd>=0 && origin && origin->mount && origin->mount->detached);
+        if (attached) assert(md_view_readonly(origin->mount));
+        struct stat input,output;
+        assert(!fstat(data,&input) && !fstat(tree.fd,&output) && md_view_same(&input,&output));
+        int flags=fcntl(tree.fd,F_GETFL); assert(flags>=0);
+        struct md_mount_namespace *copy=NULL;
+        struct md_fs_location selected;
+        assert(!md_fs_mounts_copy(&fs,&(struct md_fs_location){0},&copy,&selected));
+        /* Neither the live placement nor its copy may keep the data OFD locked. */
+        assert(!close(tree.fd) && !close(data));
+        int error=flock(probe,LOCK_EX|LOCK_NB) ? errno : 0;
+        if (!(flags&O_PATH) || error) {
+            fprintf(stderr,"inherited open_tree (%s): flags=%#x, flock errno=%d\n",
+                attached ? "attached" : "external",flags,error);
+            ++failures;
+        }
+        close(probe); md_mount_namespace_release(copy);
+        md_fs_anchor_release(origin); origin=NULL;
+        assert(!md_view_mount_collect_detached(&fs));
+
+        /* The placement retains the exact private path. The result is a
+         * fresh O_PATH description, independent of the source's lookup flags. */
+        int pin=open(path,O_PATH|O_NOFOLLOW|O_CLOEXEC); assert(pin>=0);
+        int original=fcntl(pin,F_GETFL); assert(original>=0 && (original&O_NOFOLLOW));
+        unsigned before=descriptors();
+        clone.directory[0]=pin;
+        store->identity=&identity;
+        md_fs_execute(&fs,&clone,&tree,&(struct md_fs_output){.origin=&origin});
+        store->identity=saved;
+        assert(!tree.error && tree.fd>=0 && origin && descriptors()==before+3);
+        assert(fcntl(pin,F_GETFL)==original && fcntl(md_mount_fd(origin->mount->source),F_GETFL)==original);
+        assert(fcntl(tree.fd,F_GETFL)==O_PATH && fcntl(md_fs_anchor_fd(origin),F_GETFL)==O_PATH);
+        if (attached) assert(md_view_readonly(origin->mount));
+        close(tree.fd); md_fs_anchor_release(origin);
+        assert(!md_view_mount_collect_detached(&fs) && descriptors()==before);
+        close(pin);
+
+        /* A proc-FD bind reaches the same importer with its source in slot 1. */
+        data=open(path,O_RDWR|O_CLOEXEC); probe=open(path,O_RDWR|O_CLOEXEC);
+        assert(data>=0 && probe>=0 && !flock(data,LOCK_EX|LOCK_NB));
+        struct md_fs_request bind={.operation=MD_FS_MOUNT,.mode=MD_FS_MOUNT_BIND,.flags=MS_BIND,
+            .directory={MD_INODE_ROOT,data},.path={"/bound",""}};
+        store->identity=&identity;
+        assert(!md_fs_mount_change(&fs,NULL,&bind));
+        store->identity=saved;
+        assert(!close(data) && !flock(probe,LOCK_EX|LOCK_NB));
+        struct md_view_location bound;
+        assert(!md_view_walk(&fs,MD_INODE_ROOT,NULL,"/bound",1,0,0,&bound));
+        assert(!fstat(bound.fd,&output) && md_view_same(&input,&output));
+        if (attached) assert(md_view_readonly(bound.mount));
+        md_view_location_close(&bound);
+        close(probe); md_fs_mounts_close(&fs);
+    }
+    md_identity_release(&identity);
+    assert(!failures);
+    puts("PASS inherited empty-path clone and bind: O_PATH, attachment policy and data lock release across copies");
+}
 void test_mount_copy(const char *base) {
     unsigned before=descriptors();
     char store[PATH_MAX], source[2][PATH_MAX], path[PATH_MAX], moved[PATH_MAX];
@@ -110,6 +370,10 @@ void test_mount_copy(const char *base) {
     assert(!md_inode_mkdir(store_owner,-1,"/dev/shm",01777));
     struct md_filesystem fs={.store=store_owner};
     struct md_fs_attachment entries[]={{source[0],"/tree",1},{source[1],"/tree/scope/child",0}};
+    inherited_clone(store_owner,source[1]);
+    recursive_detached_copy(store_owner,entries);
+    shared_move_target(store_owner,entries);
+    repeated_bind(store_owner,entries);
     assert(!md_fs_mounts_open(&fs,entries,2));
     int scope=opened(&fs,"/tree/scope",O_PATH|O_DIRECTORY);
     struct md_fs_location root; assert(!md_fs_root_capture(&fs,scope,NULL,&root)); close(scope);
@@ -125,9 +389,7 @@ void test_mount_copy(const char *base) {
     struct md_fs_location copied_root;
     struct md_filesystem copy={.store=store_owner};
     assert(md_mount_policy_share(&fs.mounts->tree->mounts[1].policy)>=0);
-    unsigned prior=descriptors();
-    assert(!md_fs_mounts_copy(&fs,&root,&copy.mounts,&copied_root));
-    assert(descriptors()==prior+5 && copy.mounts->tree->objects==1);
+    copy_with_one_pin(&fs,&root,&copy,&copied_root);
     assert(copied_root.mount!=root.mount && strcmp(copied_root.object,root.object));
     assert(md_fs_root_select(&copy,&root)==-ESTALE);
     assert(md_fs_root_select(&fs,&copied_root)==-ESTALE);
@@ -137,7 +399,7 @@ void test_mount_copy(const char *base) {
     assert(!copy.mounts->tree->mounts[1].policy.page);
     for (unsigned i=0; i<2; ++i) {
         struct md_view_mount *a=&fs.mounts->tree->mounts[i], *b=&copy.mounts->tree->mounts[i];
-        assert(a->id!=b->id && a->source!=b->source && a->target!=b->target);
+        assert(a->id && b->id && a->id!=b->id);
     }
     const char *paths[]={"/","/dev/shm","/tree","/tree/scope/child/value"};
     for (unsigned i=0; i<4; ++i) assert(mount_id(&fs,paths[i])!=mount_id(&copy,paths[i]));
@@ -155,10 +417,9 @@ void test_mount_copy(const char *base) {
     assert(!md_mount_policy_set(&copy.mounts->tree->mounts[1].policy,0));
     struct md_fs_location bad=root; ++bad.mount;
     struct md_mount_namespace *failed=NULL;
-    prior=descriptors();
+    unsigned prior=descriptors();
     assert(md_fs_mounts_copy(&fs,&bad,&failed,&bad)==-ESTALE && !failed);
     assert(descriptors()==prior);
-    rollback(&fs,&root);
 
     /* No readable/writable OFD is retained by either the object registry or a
      * tree copy. A closed writer delivers EOF, and a closed lock owner unlocks. */
@@ -213,6 +474,7 @@ void test_mount_copy(const char *base) {
     md_fs_mounts_close(&copy); md_fs_mounts_close(&fs); md_inode_store_close(store_owner);
     assert(descriptors()==before);
     puts("PASS mount-tree copy, distinct IDs, explicit root rebasing and independent policy");
-    puts("PASS mount-copy rollback at every descriptor allocation, rename and source teardown");
+    puts("PASS mount-copy FD budget: inherited mounts need no FDs, scoped root rollback and one-pin retry");
+    puts("PASS mount-copy rename and source teardown");
     puts("PASS lazy object caches, FIFO EOF and flock/OFD-lock release with live mount views");
 }

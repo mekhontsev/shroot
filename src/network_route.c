@@ -943,8 +943,7 @@ int md_network_route_legacy6(struct md_network_namespace *n,const struct md_iden
         *(struct rtmsg *)NLMSG_DATA(header)=(struct rtmsg){.rtm_family=AF_INET6,.rtm_dst_len=prefix,
             .rtm_table=RT_TABLE_MAIN,.rtm_protocol=RTPROT_BOOT,.rtm_type=RTN_UNICAST,
             .rtm_scope=r->rtmsg_flags&RTF_GATEWAY ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK};
-        struct md_ip_address destination=md_ip_network(md_ip_load(AF_INET6,&r->rtmsg_dst),prefix);
-        error=md_network_message_attribute(&message,RTA_DST,destination.bytes,16);
+        error=md_network_message_attribute(&message,RTA_DST,&r->rtmsg_dst,sizeof(r->rtmsg_dst));
         if(!error && r->rtmsg_ifindex) error=md_network_message_attribute(&message,RTA_OIF,&r->rtmsg_ifindex,4);
         if(!error && (r->rtmsg_flags&RTF_GATEWAY)) error=md_network_message_attribute(&message,RTA_GATEWAY,&r->rtmsg_gateway,16);
         uint32_t metric=r->rtmsg_metric ? r->rtmsg_metric : 1024;

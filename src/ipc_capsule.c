@@ -20,7 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { MAGIC=0x4d444643, VERSION=2, KEY_BYTES=32, CUSTODY_FDS=4,
+enum { MAGIC=0x4d444643, VERSION=4, KEY_BYTES=32,
     PORTABLE=0, LOCAL=1, PORTABLE_TYPED=2 };
 struct capsule {
     uint32_t magic, version, metadata, kind;
@@ -105,19 +105,27 @@ static int authenticate(struct md_ipc_capsules *s, const struct capsule *p, unsi
         (const unsigned char *)p,offsetof(struct capsule,tag),tag);
     return r ? (r==MBEDTLS_ERR_MD_ALLOC_FAILED ? -ENOMEM : -EIO) : 0;
 }
+static unsigned metadata_rights(const struct capsule *p) {
+    return p->kind==LOCAL ? 1 : p->metadata;
+}
+static unsigned direct_rights(const struct capsule *p) {
+    unsigned n=p->route.count+metadata_rights(p)+1;
+    return n<=MD_FD_RECEIPT_MAX ? n : 0;
+}
 int md_ipc_capsules_publish(struct md_ipc_capsules *s, const struct md_ipc_binding *b,
         const char *launch, struct md_fd_message *message, const int *fds, unsigned count, int *out) {
     if (!message || !fds || !count || count!=md_fd_message_count(message) || !out || *out>=0) return -EINVAL;
     int error=binding(s,b);
-    int local=0, anonymous=0, published=0, lifetime[2]={-1,-1};
+    int local=0, anonymous=0, anchored=0, published=0, lifetime[2]={-1,-1};
     struct md_fd_object *const *origins=md_fd_message_origins(message);
-    const struct md_mount_namespace *views[MD_FD_RECEIPT_MAX]; unsigned checked=0;
+    struct md_mount_namespace *views[MD_FD_RECEIPT_MAX]; unsigned checked=0;
     for (unsigned i=0;!error && i<count;++i) {
         if (fds[i]<0) error=-EBADF;
         else if (origins[i]) {
             int fifo=md_fifo_description_is(origins[i]);
             if (fifo) anonymous=1;
             struct md_fs_anchor *anchor=md_fs_anchor_from_object(origins[i]);
+            if (anchor) anchored=1;
             /* A typed provider's placement is not its native carrier inode.
              * Keep its exact authority in local custody, never flatten it into
              * a portable path. FIFO descriptions have their own wire format. */
@@ -125,7 +133,7 @@ int md_ipc_capsules_publish(struct md_ipc_capsules *s, const struct md_ipc_bindi
                     && !origins[i]->type->portable_origin) local=1;
             else if (anchor) {
                 error=md_fs_anchor_check_fd(anchor,fds[i]);
-                const struct md_mount_namespace *view=md_fs_anchor_view(anchor);
+                struct md_mount_namespace *view=md_fs_anchor_view(anchor);
                 if (!error && !local && view) {
                     unsigned v=0; while (v<checked && views[v]!=view) ++v;
                     if (v==checked) views[checked++]=view;
@@ -135,20 +143,25 @@ int md_ipc_capsules_publish(struct md_ipc_capsules *s, const struct md_ipc_bindi
             else if (!md_fd_message_exports_native(message,i)) local=1;
         }
     }
-    int pair[2]={-1,-1}, rights[CUSTODY_FDS]={-1,-1,-1,-1};
+    int pair[2]={-1,-1}, rights[2]={-1,-1};
     struct md_fs_origin_parcel parcel={0};
     struct capsule p={.magic=MAGIC,.version=VERSION};
     if (!error && socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair)) error=-errno;
     if (!error) error=md_fd_message_bind(message,b,launch);
     if (!error) error=md_fd_message_issue(message,pair[1]);
     if (!error) error=md_fd_message_route(message,&p.route);
-    if (!error && !local) {
+    /* A vector of plain native descriptions has no filesystem metadata.
+     * The carrier still authenticates its route and pins the same epoch. */
+    if (!error && !local && (anchored || anonymous)) {
         p.kind=anonymous ? PORTABLE_TYPED : PORTABLE;
         error=anonymous ? md_descriptor_parcel_export(message,fds,&parcel) : md_fs_origin_export(message,&parcel);
         /* A successful export already validated each live graph. Only on
          * failure distinguish a local-only layout from an export error. */
-        for (unsigned i=0;error==-EOPNOTSUPP && i<checked;++i)
-            if (!md_mount_graph_portable(views[i])) { local=1; error=0; }
+        for (unsigned i=0;error==-EOPNOTSUPP && i<checked;++i) {
+            int check=md_mount_graph_check_export(views[i]);
+            if (check==-EOPNOTSUPP) { local=1; error=0; }
+            else if (check) error=check;
+        }
     }
     if (!error && local) {
         if (!b->scope->local_messages) error=md_fd_messages_new(&b->scope->local_messages);
@@ -156,18 +169,26 @@ int md_ipc_capsules_publish(struct md_ipc_capsules *s, const struct md_ipc_bindi
         if (!error) error=md_fd_messages_hold_issued(b->scope->local_messages,message,lifetime[0]);
         if (!error) { lifetime[0]=-1; published=1; p.kind=LOCAL; }
     }
-    if (!error) error=md_fd_bundle_pack(fds,count,&rights[0]);
-    if (!error && !local) error=md_fd_bundle_pack(parcel.fd,parcel.count,&rights[1]);
-    if (!error && local) { rights[1]=lifetime[1]; lifetime[1]=-1; }
-    if (!error) {
-        p.metadata=parcel.count;
-        error=authenticate(s,&p,p.tag);
-    }
+    p.metadata=parcel.count;
+    unsigned direct=direct_rights(&p);
+    if (!error) error=authenticate(s,&p,p.tag);
+    if (!error && !direct) error=md_fd_bundle_pack(fds,count,&rights[0]);
+    if (!error && !direct && p.metadata) error=md_fd_bundle_pack(parcel.fd,parcel.count,&rights[1]);
+    if (!error && !direct && local) { rights[1]=lifetime[1]; lifetime[1]=-1; }
+    int pin=error ? -1 : md_ipc_scope_pin(s->scope.scope);
+    if (!error && pin<0) error=pin;
     if (!error) {
         /* Queued duplicates retain both the key's epoch and maintenance gate,
          * even for wholly unknown origins and after every supervisor exits. */
-        rights[2]=b->scope->lease; rights[3]=b->scope->root;
-        long n=md_fs_send_fds(pair[0],&p,sizeof(p),rights,CUSTODY_FDS);
+        int flat[MD_FD_RECEIPT_MAX];
+        unsigned used=1+!!metadata_rights(&p);
+        if (direct) {
+            memcpy(flat,fds,count*sizeof(*flat)); used=count;
+            if (local) flat[used++]=lifetime[1];
+            else if (p.metadata) { memcpy(flat+used,parcel.fd,parcel.count*sizeof(*flat)); used+=parcel.count; }
+        } else memcpy(flat,rights,used*sizeof(*flat));
+        flat[used++]=pin;
+        long n=md_fs_send_fds(pair[0],&p,sizeof(p),flat,used);
         if (n!=sizeof(p)) error=n<0 ? (int)n : -EPROTO;
     }
     for (unsigned i=0;i<2;++i) if (rights[i]>=0) close(rights[i]);
@@ -184,7 +205,7 @@ int md_ipc_capsules_publish(struct md_ipc_capsules *s, const struct md_ipc_bindi
 static int verify(struct md_ipc_capsules *s, const struct md_ipc_binding *b,
         int carrier, const struct capsule *p) {
     if (p->magic!=MAGIC || p->version!=VERSION || p->kind>PORTABLE_TYPED
-            || (p->kind!=LOCAL ? !p->metadata : p->metadata!=0)
+            || (p->kind==LOCAL && p->metadata) || (p->kind==PORTABLE_TYPED && !p->metadata)
             || p->metadata>MD_FS_ORIGIN_MAX_RIGHTS || p->route.magic!=MD_FD_ROUTE_MAGIC
             || p->route.version!=MD_FD_ROUTE_VERSION || !p->route.count
             || p->route.count>MD_FD_RECEIPT_MAX) return -EPROTO;
@@ -197,6 +218,12 @@ static int verify(struct md_ipc_capsules *s, const struct md_ipc_binding *b,
     int error=authenticate(s,p,tag);
     if (!error && mbedtls_ct_memcmp(tag,p->tag,sizeof(tag))) error=-EACCES;
     mbedtls_platform_zeroize(tag,sizeof(tag)); return error;
+}
+/* Direct fields are already owned by the validated packet peek. */
+static int take_vector(int *rights,unsigned count,int *out,int direct) {
+    if (!direct) return md_fd_bundle_peek(*rights,count,out);
+    for (unsigned i=0;i<count;++i) { out[i]=rights[i]; rights[i]=-1; }
+    return 0;
 }
 int md_ipc_capsules_receive(struct md_ipc_capsules *s, const struct md_ipc_binding *b,
         int carrier, struct md_received_fds **out) {
@@ -214,10 +241,11 @@ int md_ipc_capsules_receive(struct md_ipc_capsules *s, const struct md_ipc_bindi
     if (n!=sizeof(p)) return -EPROTO;
     error=verify(s,b,carrier,&p);
     if (error) return error;
-    int rights[CUSTODY_FDS]; unsigned installed=0;
-    n=md_fs_peek_fds(carrier,&observed,sizeof(observed),rights,CUSTODY_FDS,&installed);
+    unsigned direct=direct_rights(&p), expected=direct ? direct : 2+!!metadata_rights(&p);
+    int rights[MD_FD_RECEIPT_MAX]; unsigned installed=0;
+    n=md_fs_peek_fds(carrier,&observed,sizeof(observed),rights,expected,&installed);
     if (n<0) return (int)n;
-    if (n!=sizeof(p) || installed!=CUSTODY_FDS || memcmp(&observed,&p,sizeof(p))) error=-ESTALE;
+    if (n!=sizeof(p) || installed!=expected || memcmp(&observed,&p,sizeof(p))) error=-ESTALE;
     struct md_received_fds *received=NULL;
     struct md_fs_origin_parcel parcel={0};
     struct md_fs_origin_vector *vector=NULL;
@@ -226,40 +254,40 @@ int md_ipc_capsules_receive(struct md_ipc_capsules *s, const struct md_ipc_bindi
         error=md_fd_messages_claim(b->scope->local_messages,b,carrier,&p.route,&local);
         if (error==-ENODATA) error=-EXDEV;
     }
-    if (!error && p.kind!=LOCAL) {
+    if (!error && p.metadata) {
         parcel.fd=malloc(p.metadata*sizeof(int));
         if (!parcel.fd) error=-ENOMEM;
     }
-    if (!error && p.kind!=LOCAL) {
-        error=md_fd_bundle_peek(rights[1],p.metadata,parcel.fd);
+    if (!error && p.metadata) {
+        error=take_vector(rights+(direct ? p.route.count : 1),p.metadata,parcel.fd,direct);
         if (!error) parcel.count=p.metadata;
     }
-    if (!error && p.kind!=LOCAL && !s->imports) error=md_fs_origin_imports_new(b->scope->root,&s->imports);
-    if (!error && p.kind==PORTABLE) error=md_fs_origin_import(s->imports,&p.route,&parcel,&vector);
+    if (!error && p.metadata && !s->imports) error=md_fs_origin_imports_new(b->scope->root,&s->imports);
+    if (!error && p.kind==PORTABLE && p.metadata) error=md_fs_origin_import(s->imports,&p.route,&parcel,&vector);
     if (!error) error=md_received_fds_reserve(&received,p.route.count);
     if (!error) {
-        error=md_fd_bundle_peek(rights[0],p.route.count,received->fds);
+        error=take_vector(rights,p.route.count,received->fds,direct);
         if (!error) received->count=p.route.count;
     }
     if (!error && p.kind==PORTABLE_TYPED) error=md_descriptor_parcel_import(s->imports,&p.route,&parcel,received);
-    if (!error && p.kind!=PORTABLE_TYPED
-            && (local ? md_fd_message_count(local) : md_fs_origin_vector_count(vector))!=p.route.count) error=-EPROTO;
-    struct md_fs_anchor *const *entries=md_fs_origin_vector_entries(vector);
-    struct md_fd_object *objects[MD_FD_RECEIPT_MAX];
-    for (unsigned i=0;!error && p.kind!=PORTABLE_TYPED && i<p.route.count;++i) {
-        objects[i]=local ? md_fd_message_origins(local)[i] : md_fs_anchor_object(entries[i]);
-        struct md_fs_anchor *anchor=md_fs_anchor_from_object(objects[i]);
-        if (anchor && (objects[i]==md_fs_anchor_object(anchor) || md_fifo_description_is(objects[i])))
-            error=md_fs_anchor_check_fd(anchor,received->fds[i]);
-    }
-    if (!error && p.kind!=PORTABLE_TYPED) {
-        error=md_received_fds_annotate(received,objects,p.route.count);
+    if (!error && (p.kind==LOCAL || (p.kind==PORTABLE && p.metadata))) {
+        unsigned count=local ? md_fd_message_count(local) : md_fs_origin_vector_count(vector);
+        if (count!=p.route.count) error=-EPROTO;
+        struct md_fs_anchor *const *entries=md_fs_origin_vector_entries(vector);
+        struct md_fd_object *objects[MD_FD_RECEIPT_MAX];
+        for (unsigned i=0;!error && i<count;++i) {
+            objects[i]=local ? md_fd_message_origins(local)[i] : md_fs_anchor_object(entries[i]);
+            struct md_fs_anchor *anchor=md_fs_anchor_from_object(objects[i]);
+            if (anchor && (objects[i]==md_fs_anchor_object(anchor) || md_fifo_description_is(objects[i])))
+                error=md_fs_anchor_check_fd(anchor,received->fds[i]);
+        }
+        if (!error) error=md_received_fds_annotate(received,objects,count);
     }
     md_fd_message_release(local);
     md_fs_origin_vector_free(vector);
     md_fs_origin_imports_collect(s->imports);
     md_fs_origin_parcel_close(&parcel);
-    for (unsigned i=0;i<installed;++i) close(rights[i]);
+    for (unsigned i=0;i<installed;++i) if (rights[i]>=0) close(rights[i]);
     if (error) md_received_fds_release(received); else *out=received;
     return error;
 }

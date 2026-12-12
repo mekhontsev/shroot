@@ -30,22 +30,37 @@ as well as success. A root from another view is rejected as stale.
 An empty view allocates only its owner, not attachment arrays or object indexes;
 requests without attachments retain the direct inode-engine path. Ordinary
 requests acquire references without heap allocation, extra RPC or syscall stops.
-`md_fs_mounts_copy` constructs an unpublished candidate on the filesystem worker.
-It copies source/covered O_PATH references, parent relationships and per-mount
-policy, then explicitly rebases the selected root. Inode roots retain their
+
+An attachment holds one reference for its source and one for the covered
+object. Each immutable endpoint owns one O_PATH FD until its last release.
+Copies, recursive binds and propagation retain existing endpoints without
+duplicating their O_PATH descriptors. A detached root can use one endpoint
+for both roles. Placement drafts borrow unchanged references; move and pivot
+transfer replacements on commit and release prepared references on rollback.
+Mount IDs, parent relationships and per-mount policy remain instance-local.
+
+At placement admission a mount family indexes private O_PATH pins only for
+inode-store directories and single-link regular files, and for provider-backed
+proc directories. Reuse requires matching device, inode and native mount ID.
+If identity or a private reopen is unavailable, the attachment takes a separate
+pin. The index never owns a reference or participates in ordinary file IO.
+Final release removes the entry even if the last view has left the family.
+
+`md_fs_mounts_copy` builds an unpublished candidate on the filesystem worker
+and rebases the selected root. Inode roots retain their
 backend identity; native roots receive a location in the new tree. A location
 from the original native tree is stale in the copy. Neither registry publication
 nor the original context changes on failure, and partial candidates release all
-acquired descriptors.
+acquired references.
 
 Mount IDs identify instances, not attachment indexes. Root, shared-memory,
 attachment and admitted native mounts use one allocator per owner process; IDs
 are not reused, and exhaustion fails explicitly. statx and mount-table publication
 use the same mapping. Copies have distinct IDs and independent lazy native-ID
-maps. The object cache is not copied: only the selected native root is registered,
-so copy cost depends on mount count, not the number of previously opened files.
-Only O_PATH references are retained; FIFO reader/writer counts and flock/OFD-lock
-lifetime remain with application descriptions.
+maps. The object cache is not copied: rebasing a selected native root needs
+one object pin, not one FD per inherited mount or previously opened file.
+Placement pins do not retain application data descriptions, FIFO readers or
+writers, or their flock/OFD locks.
 Captured native opens retain their own anchor instead of registering a second,
 view-lifetime object pin. Explicit object/image IDs and root locations register
 lazily; anonymous transports still register because they carry no anchor.
@@ -154,6 +169,13 @@ and host mount privilege are not used. Filesystem contexts use nonseekable
 control-file IO, while cgroup controls retain their existing cursor semantics.
 Reconfiguration, typed binary/path/FD parameters, cross-view placement and
 unimplemented attributes are not silently accepted.
+
+Provider trees and devpts retain their own read-only directory lease. A mount
+uses a separate O_PATH pin, preserving an already prepared path's status
+flags. `open_tree` returns an independent O_PATH description: neither
+O_DIRECTORY on the pin nor O_NOFOLLOW used for lookup appears in F_GETFL.
+OPEN_TREE_CLOEXEC controls FD_CLOEXEC. The returned FD's origin retains the
+mount, but the path description alone does not extend the provider's lease.
 
 `fs_control` owns shared stat/access/statfs/open validation and descriptor
 publication for native-backed cgroup/sysfs controls. Providers supply metadata,
@@ -272,21 +294,25 @@ the base-root policy and its optional relocated placement. The selected graph
 root is explicit. Backing type, detached state and mounted-store identities
 are explicit. Parent
 indices need not precede children; cyclic or out-of-range relationships fail.
-The parcel retains those actual O_PATH references and policy FDs, not paths or
-application data descriptions. Native aliases remain separate mount entries;
+The parcel carries O_PATH pins and policy FDs, not paths or application data
+descriptions. For portable provider roots it carries the validated directory
+lease in the source slot; import opens a separate O_PATH pin from that lease.
+Local pin sharing does not reduce the per-placement rights in the parcel.
+Native aliases remain separate mount entries;
 nested mounts retain their exact covered dentry and parent. Replacement of an
 old source pathname cannot redirect the imported graph. Mounted inode stores
 append deduplicated `inode_custody` parcels; their exact spans and root identities
 belong to the sealed graph. Even a repeated import validates all backing rights
 before reusing a known view. Forwarding retains those original leases.
 
-Host-backed sources and attachment points require an admission-time SCM_RIGHTS
-check: opening an O_PATH descriptor does not imply that the executor may receive
-it over a Unix socket. Startup binds and guest mount operations share this check.
-Nontransferable carriers keep their metadata in the existing local custody path;
-they are never published as incomplete portable graphs. Namespace copies retain
-the result, and placement changes check newly selected host carriers. Ordinary
-path lookup and file IO perform no transfer probe.
+Creating or using a local mount does not require socket access. When exporting
+a graph, or publishing a change to an already exported graph, Shroot checks
+that its host-backed sources and covered objects can travel over SCM_RIGHTS.
+Local-only carriers stay in local custody; no incomplete graph is published.
+Copies with the same endpoints can reuse a confirmed result. A placement
+change invalidates it. Resource exhaustion and a truncated transfer do not
+mark an endpoint permanently local. Ordinary path lookup and file IO do
+not probe the transport.
 
 Proc provider roots carry their immutable visibility and PSI-admission policy
 alongside the existing PID-namespace identity, upper-tree lease and superblock
@@ -309,9 +335,9 @@ Export returns an owned bounded parcel. Import always consumes it and publishes
 a destination only after complete validation. Invalid seals, graph structure,
 FD count/type/identity and allocation/mapping failures close partial resources
 without replacing an existing destination. Empty views transfer the manifest,
-root policy, anonymous pin carrier and stream. Placement needs at most 54
-descriptors; each distinct additional
-store adds 2..512 custody descriptors, up to 16 stores. The cold parcel allocates
+root policy, anonymous pin carrier and stream. Each mount adds its placement
+descriptors; mounts backed by the same inode store share one custody parcel.
+Its size depends on the retained layers, leases and namespace policy. The cold parcel allocates
 only its actual FD count and travels through the existing bounded FD bundles.
 Validation and duplicate-safe cleanup sort descriptor numbers rather than doing
 quadratic scans of expanded vectors. Cold publication is lazy. Ordinary
@@ -408,7 +434,14 @@ imports, by explicit collection, or on owner teardown, without periodic scans.
 Base-store backing custody belongs to the anchors. Mounted-store custody belongs
 to their graph, so cache collection also releases otherwise unused mounted-store
 leases. Anchors survive cache teardown and retain all required backing owners.
-Different transfers retain independent snapshots of loaded backing sources.
+Messages from one graph revision share a bundle containing its placement,
+a reader for the live topology stream, and the mounted stores that need only
+their root lease and manifest. Capture validates each such root before reuse.
+Loaded backing sources, projection leases and namespace credentials travel
+with the individual message. Updating the graph does not revoke a queued
+message's bundle; the stream itself never queues a reference to its own reader.
+Import validates the stream identity, sealed placement and every backing store,
+even when the receiving worker already knows the revision.
 
 Imported origins use the same anchor constructor, filesystem engine and FD-table
 batch publication as local origins. Local retains, ordinary data IO and unrelated
@@ -435,9 +468,10 @@ to receive a published capsule.
 `fd_bundle` stores each node as one seqpacket with its writer closed before
 publication. A leaf holds up to 253 rights; larger metadata vectors use bounded
 trees of those queues. Every traversal peeks at the only packet, without a
-shared read cursor. Application data and metadata have separate bundles. The
-outer queue owns both plus the original IPC epoch and store-maintenance leases.
-Their queued references survive the last supervisor's exit, including messages
+shared read cursor. When the application FDs, metadata and scope pin fit in
+one packet, the carrier holds them directly. Larger messages use separate
+data and metadata bundles. Each carrier retains a shared pin on the original
+IPC epoch and store-maintenance leases. These references survive the last supervisor's exit, including messages
 with no known origins. Discarding the carrier releases the complete tree.
 Origin metadata never retains application data descriptions after queue disposal.
 
@@ -502,7 +536,9 @@ capture. After validating the creation-time binding, the worker authenticates,
 imports and peeks through `ipc_capsule`. It returns one annotated
 `received_fds` owner, not metadata for caller-selected descriptors. Repeated
 receives share native data offsets; known origins retain their backing leases
-after the importer closes. Unknown-only vectors allocate no annotation array.
+after the importer closes. A vector of plain native descriptions still has
+an authenticated carrier and epoch pin, but carries no origin manifest and
+requires neither a filesystem importer nor an annotation array.
 Neither operation looks up or contacts the source process.
 
 Shared input reference counts change only on the event loop; the worker borrows
@@ -515,17 +551,20 @@ guessed or closed, and no operation is replayed.
 
 The source helper can export socket plus rights at one private-table clone.
 A separate captured-send operation accepts a retained socket plus 0..253 rights,
-covering both a capsule and an ordinary native vector. It clears inherited helper
-FDs and installs a private import channel with atomic ADDFD_SEND. The kernel
-receives all rights, including O_PATH, directly into an outgoing control block
-in caller-owned control memory. It closes that channel before installing the
-captured application socket at its original number. There is no per-right ADDFD, application
-slot or lookup of original guest FD numbers. Import scratch and control ranges
-are bounded, aligned and disjoint; partial import fails before application send.
+covering both a capsule and an ordinary native vector. The helper clears inherited
+FDs. For rights or a pathname anchor it uses the original socket slot for an
+import channel. SCM_RIGHTS imports the rights, including O_PATH, directly into
+the caller's outgoing control block. The helper closes the channel before
+installing the captured socket at its original number. Both installations use
+[private-table FD delivery](kernel-compatibility.md#syscall-entry-and-fd-publication):
+without atomic SEND, the helper step retains the installed number across a lost reply.
+There is no per-right ADDFD, application slot or lookup of original guest FD
+numbers. Import scratch and control ranges are bounded, aligned and disjoint;
+partial import fails before application send.
 The kernel reports both quota and control-copy failures as MSG_CTRUNC; the
 helper returns EMFILE for incomplete private import and releases its whole table.
-The queue remains supervisor-owned through exact reaping, so cancellation drops
-both unreceived and installed private rights. Native filters, quota errors and
+On cancellation, helper exit closes installed private rights. The supervisor
+releases queued rights after reaping that helper. Native filters, quota errors and
 SIGPIPE remain observable; cancellation after committed send preserves its
 byte count. The existing task-local send owns final execution.
 
@@ -645,7 +684,11 @@ copy-up and unlink. Releasing the last origin releases those leases immediately.
 The worker alone mutates its mount view and source catalogue: reference counting
 does not authorize concurrent workers or serialize a live view across processes.
 Successful open/reopen operations can return an owned anchor when explicitly
-requested. Other calls allocate no anchor; RPC clients cannot serialize pointers
+requested. Reopening an ordinary data FD creates a new open file description.
+If the source already holds a private path reference to the same backing inode
+in the same store and mount view, the new description can share that reference.
+A guest O_PATH description is not such a private reference: sharing it would
+delay the guest's final close. Other calls allocate no anchor; RPC clients cannot serialize pointers
 or claim a view. The transport must obtain provenance from trusted task resources.
 
 Relative paths, relative symlinks and `..` follow the origin's tree and policy,

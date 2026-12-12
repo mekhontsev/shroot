@@ -13,6 +13,7 @@
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -20,16 +21,21 @@
 
 enum { RIGHTS_MAX=253 };
 union control { struct cmsghdr align; char bytes[CMSG_SPACE(RIGHTS_MAX*sizeof(int))]; };
-static void send_rights(int socket, int fd, unsigned count) {
+static void send_descriptors(int socket, const int *fds, unsigned count) {
+    assert(count && count<=RIGHTS_MAX);
     union control control={0};
     char byte='x'; struct iovec vector={&byte,1};
     struct msghdr message={.msg_iov=&vector,.msg_iovlen=1,.msg_control=control.bytes,
         .msg_controllen=CMSG_SPACE(count*sizeof(int))};
     struct cmsghdr *c=CMSG_FIRSTHDR(&message);
     *c=(struct cmsghdr){.cmsg_len=CMSG_LEN(count*sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
-    int *fds=(void *)CMSG_DATA(c);
-    for (unsigned i=0;i<count;++i) fds[i]=fd;
+    memcpy(CMSG_DATA(c),fds,count*sizeof(int));
     assert(sendmsg(socket,&message,MSG_NOSIGNAL)==1);
+}
+static void send_rights(int socket, int fd, unsigned count) {
+    int fds[RIGHTS_MAX]; assert(count<=RIGHTS_MAX);
+    for (unsigned i=0;i<count;++i) fds[i]=fd;
+    send_descriptors(socket,fds,count);
 }
 static unsigned descriptors(struct msghdr *message, int *out) {
     unsigned count=0;
@@ -101,6 +107,105 @@ static void rights_limit(void) {
     close_descriptors(&message,1); assert(read(pipefd[0],&byte,1)==0);
     assert(!close(pipefd[0]) && !close(sockets[0]) && !close(sockets[1]));
     puts("OBS rights-limit delivered=253 cloexec=1 eof=1");
+}
+static void exchange_one_right(const int pair[2], int source) {
+    union control control={0}; char byte=0; struct iovec vec={&byte,1};
+    struct msghdr m={.msg_iov=&vec,.msg_iovlen=1,.msg_control=control.bytes,
+        .msg_controllen=CMSG_SPACE(sizeof(int))};
+    send_rights(pair[0],source,1);
+    assert(recvmsg(pair[1],&m,MSG_CMSG_CLOEXEC)==1 && byte=='x' && !(m.msg_flags&MSG_CTRUNC));
+    int fds[RIGHTS_MAX]; assert(descriptors(&m,fds)==1);
+    close_descriptors(&m,1);
+}
+static void rights_last_slot(int warm) {
+    int source=open(".",O_PATH|O_CLOEXEC|O_DIRECTORY), pair[2];
+    assert(source>=0 && !socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    union control control={0}; char byte=0; struct iovec vec={&byte,1};
+    struct msghdr m={.msg_iov=&vec,.msg_iovlen=1,.msg_control=control.bytes,
+        .msg_controllen=CMSG_SPACE(sizeof(int))};
+    if (warm) exchange_one_right(pair,source);
+    send_rights(pair[0],source,1);
+    assert(!close(pair[0]));
+    int slot=dup(source);
+    assert(slot>=0 && !close(slot));
+    struct rlimit saved; assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){(rlim_t)slot+1,saved.rlim_max}));
+    assert(fcntl(slot,F_GETFD)==-1 && errno==EBADF);
+    ssize_t n=recvmsg(pair[1],&m,MSG_CMSG_CLOEXEC);
+    int error=n<0 ? errno : 0;
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    int fds[RIGHTS_MAX]; unsigned count=n<0 ? 0 : descriptors(&m,fds);
+    printf("OBS rights-last-slot warm=%d payload=%d errno=%d count=%u truncated=%d reused=%d\n",
+        warm,n==1 && byte=='x',error,count,!!(m.msg_flags&MSG_CTRUNC),count==1 && fds[0]==slot);
+    if (!count) {
+        struct stat st; int rc=fstat(slot,&st);
+        fprintf(stderr,"rights-last-slot fd=%d after recv: type=%#o errno=%d\n",
+            slot,rc ? 0u : (unsigned)(st.st_mode&S_IFMT),rc ? errno : 0);
+    }
+    assert(n==1 && byte=='x' && !(m.msg_flags&MSG_CTRUNC) && count==1 && fds[0]==slot);
+    struct stat src,got;
+    assert(!fstat(source,&src) && !fstat(fds[0],&got) && src.st_dev==got.st_dev && src.st_ino==got.st_ino);
+    close_descriptors(&m,1);
+    assert(!close(pair[1]) && !close(source));
+}
+enum receiver_capacity { TWO_LOW_SLOTS, TWO_SPARSE_SLOTS, ORIGINAL_LIMIT };
+static void rights_receiver_slots(enum receiver_capacity capacity, int warm) {
+    enum { LIMIT=128 };
+    int pair[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    pid_t pid=fork(); assert(pid>=0);
+    if (!pid) {
+        assert(!close(pair[1]));
+        char path[]="rights-XXXXXX";
+        int file=mkstemp(path); assert(file>=0 && !unlink(path));
+        assert(write(file,"abc",3)==3 && lseek(file,1,SEEK_SET)==1);
+        int dir=open(".",O_PATH|O_CLOEXEC|O_DIRECTORY); assert(dir>=0);
+        send_descriptors(pair[0],(int[]){file,dir},2);
+        _exit(0);
+    }
+    assert(!close(pair[0]));
+    int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    if (warm) {
+        int extra[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,extra));
+        exchange_one_right(extra,pair[1]);
+        assert(!close(extra[0]) && !close(extra[1]));
+    }
+    struct rlimit saved; assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    struct rlimit small=saved;
+    int held[LIMIT], nheld=0;
+    if (capacity==TWO_SPARSE_SLOTS) {
+        if (small.rlim_cur>LIMIT) small.rlim_cur=LIMIT;
+        assert(!setrlimit(RLIMIT_NOFILE,&small));
+        int fd;
+        while ((fd=dup(pair[1]))>=0) { assert(nheld<LIMIT); held[nheld++]=fd; }
+        assert(errno==EMFILE && nheld>=2);
+    } else {
+        for (;nheld<2;++nheld) { held[nheld]=dup(pair[1]); assert(held[nheld]>=0); }
+        if (capacity==TWO_LOW_SLOTS) {
+            small.rlim_cur=(rlim_t)held[1]+1;
+            assert(!setrlimit(RLIMIT_NOFILE,&small));
+        }
+    }
+    int first=held[0], last=held[nheld-1]; assert(!close(first) && !close(last));
+    union control control={0}; char byte=0; struct iovec vec={&byte,1};
+    struct msghdr m={.msg_iov=&vec,.msg_iovlen=1,.msg_control=control.bytes,
+        .msg_controllen=CMSG_LEN(2*sizeof(int))};
+    ssize_t n=recvmsg(pair[1],&m,MSG_CMSG_CLOEXEC);
+    int error=n<0 ? errno : 0;
+    if (capacity!=ORIGINAL_LIMIT) assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    int fds[RIGHTS_MAX]; unsigned count=n<0 ? 0 : descriptors(&m,fds);
+    int exact=count==2 && fds[0]==first && fds[1]==last;
+    printf("OBS rights-receiver-slots capacity=%d warm=%d payload=%d errno=%d count=%u truncated=%d exact=%d\n",
+        capacity,warm,n==1 && byte=='x',error,count,!!(m.msg_flags&MSG_CTRUNC),exact);
+    if (!exact) fprintf(stderr,"receiver limit=%llu available=%d,%d received=%d,%d\n",
+        (unsigned long long)small.rlim_cur,first,last,count ? fds[0] : -1,count>1 ? fds[1] : -1);
+    assert(n==1 && byte=='x' && !(m.msg_flags&MSG_CTRUNC) && exact);
+    char content[2]; assert(read(fds[0],content,2)==2 && !memcmp(content,"bc",2));
+    struct stat expected,got; assert(!stat(".",&expected) && !fstat(fds[1],&got));
+    int flags=fcntl(fds[1],F_GETFL);
+    assert(flags>=0 && (flags&O_PATH) && expected.st_dev==got.st_dev && expected.st_ino==got.st_ino);
+    close_descriptors(&m,1);
+    for (int i=1;i<nheld-1;++i) assert(!close(held[i]));
+    assert(!close(pair[1]));
 }
 static void rights_batch(void) {
     int sockets[2], pipefd[2];
@@ -705,6 +810,12 @@ int md_test_ancillary_contract(const char *name) {
     if (!strcmp(name,"rights-peek")) rights_peek();
     else if (!strcmp(name,"rights-truncate")) rights_truncate();
     else if (!strcmp(name,"rights-limit")) rights_limit();
+    else if (!strcmp(name,"rights-last-slot")) rights_last_slot(0);
+    else if (!strcmp(name,"rights-last-slot-warm")) rights_last_slot(1);
+    else if (!strcmp(name,"rights-receiver-slots")) rights_receiver_slots(TWO_LOW_SLOTS,0);
+    else if (!strcmp(name,"rights-receiver-slots-filled")) rights_receiver_slots(TWO_SPARSE_SLOTS,0);
+    else if (!strcmp(name,"rights-receiver-slots-warm")) rights_receiver_slots(TWO_SPARSE_SLOTS,1);
+    else if (!strcmp(name,"rights-receiver-order")) rights_receiver_slots(ORIGINAL_LIMIT,0);
     else if (!strcmp(name,"rights-batch")) rights_batch();
     else if (!strcmp(name,"receive-large-batch")) receive_large_batch();
     else if (!strcmp(name,"receive-batch-snapshot")) receive_batch_snapshot();

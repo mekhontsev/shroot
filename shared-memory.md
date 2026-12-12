@@ -178,8 +178,8 @@ FDs. Failure never falls back to a native SysV ID in another namespace. Modern
 the server's mapping/lifetime implementation with bridged attachments.
 
 Pixel reads and writes use the shared mapping, with no per-frame broker request,
-SQLite work, Binder copy or X11 stream proxy. All mechanisms used here predate
-Linux 5.15. The renderer remains app-UID; no host SysV support, root or new
+SQLite work, Binder copy or X11 stream proxy. These mechanisms are available on
+Linux 5.10. The renderer remains app-UID; no host SysV support, root or new
 persistent storage family is required.
 
 ## Checks

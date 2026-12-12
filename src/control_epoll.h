@@ -34,6 +34,10 @@ int md_control_epoll_turn(struct md_control_epoll *);
  * no readiness transport or virtual subscription has been published. */
 int md_control_epoll_admit_begin(struct md_control_epoll *);
 int md_control_epoll_admit_finish(struct md_control_epoll *,int commit);
+/* Complete an owned cold reservation with the actual first subscription.
+ * Consumes the reservation on both success and failure. */
+int md_control_epoll_admit_add(struct md_control_epoll *,int fd,
+    struct md_fd_object *,struct md_control_file,const struct epoll_event *,int native);
 /* Linux interest identity is (open description, registering FD), not data.u64.
  * The caller retains identity during ctl; provider is owned by that identity.
  * ADD weakly observes identity, so the subscription cannot keep its target
@@ -54,13 +58,17 @@ int md_control_epoll_ctl(struct md_control_epoll *,int operation,int fd,
 int md_control_epoll_collect(struct md_control_epoll *,struct epoll_event *,int capacity);
 /* Task-affine native targets use a separate kernel queue. Only their caller
  * executes ctl/wait on it; application data never becomes an internal token.
- * A ctl reservation serializes native publication with metadata commit. */
+ * A ctl reservation serializes native publication with metadata commit.
+ * For a cold ADD, successful begin takes over the caller's admission
+ * reservation. Only the registering caller can borrow its provisional FD. */
 struct md_epoll_task_control;
 int md_control_epoll_task_descriptor(const struct md_control_epoll *);
+int md_control_epoll_task_control_descriptor(const struct md_epoll_task_control *);
 int md_control_epoll_task_begin(struct md_control_epoll *,int operation,int fd,
     struct md_fd_object *,const struct md_control_actor *,const struct epoll_event *,
     struct epoll_event *native,struct md_epoll_task_control **);
-void md_control_epoll_task_finish(struct md_epoll_task_control *,long result);
+/* Returns a publication error, or zero to preserve the caller's native result. */
+int md_control_epoll_task_finish(struct md_epoll_task_control *,long result);
 void md_control_epoll_task_abandon(struct md_epoll_task_control *);
 int md_control_epoll_task_ready(struct md_control_epoll *,const struct md_control_actor *);
 /* Serialize only nonblocking task-queue collection/publication, never sleep.

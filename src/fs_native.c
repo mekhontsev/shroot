@@ -228,7 +228,7 @@ void md_fs_native_boundary(struct md_filesystem *fs, const struct md_inode_bound
          * They retain their provider; regular observations cannot block it. */
         int result=md_reopen_file(fd,q->flags|O_CLOEXEC,&out->open_completion);
         out->error=result<0 ? result : 0;
-        if (result>=0) { out->fd=result; md_view_capture(fs,NULL,NULL,out,output); }
+        if (result>=0) { out->fd=result; md_view_capture_open(fs,NULL,NULL,out,output,q->flags); }
     }
     close(fd);
 finished:

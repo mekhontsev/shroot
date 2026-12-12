@@ -53,14 +53,15 @@ long md_epoll_call(long nr,const unsigned long *a) {
         result=md_descriptor_capture_inputs(result,&f->capture,&fd,1,&p);
     }
     while (result==MD_EPOLL_LOAN || result==MD_EPOLL_PARK || result==MD_EPOLL_COPY) {
-        if (result==MD_EPOLL_LOAN) {
-            result=f->admission.number ? md_guest_buffer_replay(&f->admission)
-                : md_guest_buffer_admit(MD_FS_BUFFER_EPOLL_LOAN);
-            if (result<0) break;
-        }
+        int loan=result==MD_EPOLL_LOAN;
         int park=result==MD_EPOLL_PARK;
         int copying=result==MD_EPOLL_COPY;
         long copied=0;
+        if (loan) {
+            long raw=f->admission.number ? md_guest_buffer_replay(&f->admission)
+                : md_guest_buffer_admit(MD_FS_BUFFER_EPOLL_LOAN);
+            copied=raw<0 ? raw : 0;
+        }
         if (copying) {
             size_t size=(size_t)f->copy_count*sizeof(*f->events);
             void *output=(void *)(a[1]+(size_t)f->copy_offset*sizeof(*f->events));
@@ -69,7 +70,7 @@ long md_epoll_call(long nr,const unsigned long *a) {
         }
         if (park) parked=f->park;
         struct md_adapter_input reply=md_guest_buffer_start(MD_BUFFER_EPOLL_WAIT,
-            park ? (uintptr_t)&parked : (uintptr_t)copied,park ? MD_EPOLL_PARK : copying ? MD_EPOLL_COPY : 0);
+            park ? (uintptr_t)&parked : (uintptr_t)copied,result);
         result=reply.value;
         f=reply.buffer;
     }

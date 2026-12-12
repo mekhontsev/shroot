@@ -6,7 +6,6 @@
 #include "temporary_directory.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -66,7 +65,7 @@ int md_fs_anchor_same(const struct md_fs_anchor *a, const struct md_fs_anchor *b
         && (a->child && b->child ? !strcmp(a->child,b->child) : a->child==b->child)
         && md_inode_lifetime_same(a->lifetime,b->lifetime);
 }
-const struct md_mount_namespace *md_fs_anchor_view(const struct md_fs_anchor *p) {
+struct md_mount_namespace *md_fs_anchor_view(const struct md_fs_anchor *p) {
     return p ? p->view : NULL;
 }
 int md_fs_anchor_check_fd(const struct md_fs_anchor *p, int fd) {
@@ -144,11 +143,18 @@ int md_view_anchor_child(struct md_filesystem *fs,struct md_mount_namespace *vie
     if (!p->child) { md_fs_anchor_release(p); return -ENOMEM; }
     *out=p; return 0;
 }
-void md_view_capture(struct md_filesystem *fs, struct md_mount_namespace *view,
-        struct md_view_mount *mount, struct md_fs_result *out, const struct md_fs_output *output) {
+int md_view_path_pin(int fd,mode_t kind,int retained) {
+    if (retained || S_ISLNK(kind)) return fcntl(fd,F_DUPFD_CLOEXEC,3);
+    char proc[64]; md_descriptor_path(proc,0,(unsigned)fd);
+    return open(proc,O_PATH|O_CLOEXEC);
+}
+void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespace *view,
+        struct md_view_mount *mount, struct md_fs_result *out, const struct md_fs_output *output,
+        int fd_flags,const struct md_fs_anchor *source) {
     if (out->error || out->fd<0 || !output || !output->origin) return;
     int r=0;
     if (!view && mount) r=-EINVAL;
+    if (!mount && view) mount=&view->base;
     int transfer=out->open_completion.kind==MD_OPEN_PLAN;
     struct stat st={0};
     if (transfer) {
@@ -156,11 +162,22 @@ void md_view_capture(struct md_filesystem *fs, struct md_mount_namespace *view,
         st.st_ino=out->open_completion.backing_inode;
         st.st_mode=out->open_completion.mode;
     } else if (!r && fstat(out->fd,&st)) r=-errno;
+    int data_path=out->open_completion.kind==MD_OPEN_READY && !(fd_flags&O_PATH)
+        && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode));
+    /* A data reopen needs a new application OFD, not a second private pin.
+     * A copy-up may have selected a different backing inode. Never borrow
+     * a public path description, or carry a typed endpoint across a reopen. */
+    if (!r && data_path && source && source->independent_path && !source->endpoint.inode
+            && source->view==view && source->mount==mount && source->device==st.st_dev && source->inode==st.st_ino
+            && md_inode_lifetime_same(source->lifetime,md_inode_store_lifetime(fs->store))) {
+        *output->origin=md_fs_anchor_retain((struct md_fs_anchor *)source);
+        return;
+    }
     int fd=-1;
     if (!r && transfer) fd=out->fd;
     else if (!r) {
-        char proc[64]; snprintf(proc,sizeof(proc),"/proc/self/fd/%d",out->fd);
-        fd=S_ISLNK(st.st_mode) ? fcntl(out->fd,F_DUPFD_CLOEXEC,3) : open(proc,O_PATH|O_CLOEXEC);
+        /* A pending open can return a carrier, not the requested description. */
+        fd=md_view_path_pin(out->fd,st.st_mode,(fd_flags&O_PATH) && out->open_completion.kind==MD_OPEN_READY);
         if (fd<0) r=-errno;
     }
     struct md_fs_anchor *p=r ? NULL : md_view_anchor_new(md_inode_store_lifetime(fs->store),
@@ -176,6 +193,15 @@ void md_view_capture(struct md_filesystem *fs, struct md_mount_namespace *view,
     p->kind=st.st_mode&S_IFMT;
     p->native_leaf=out->open_completion.native_leaf;
     p->dentry=out->open_completion.dentry;
+    p->independent_path=data_path;
     *output->origin=p;
     if (transfer) out->fd=-1;
+}
+void md_view_capture_open(struct md_filesystem *fs,struct md_mount_namespace *view,
+        struct md_view_mount *mount,struct md_fs_result *out,const struct md_fs_output *output,int fd_flags) {
+    md_view_capture_open_from(fs,view,mount,out,output,fd_flags,NULL);
+}
+void md_view_capture(struct md_filesystem *fs,struct md_mount_namespace *view,
+        struct md_view_mount *mount,struct md_fs_result *out,const struct md_fs_output *output) {
+    md_view_capture_open(fs,view,mount,out,output,0);
 }

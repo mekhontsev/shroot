@@ -3,14 +3,21 @@
 #include "fs_mount_internal.h"
 #include "inode_internal.h"
 #include "fd_messages.h"
+#include "fs_wire.h"
+#include "mount_graph.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
 #include <linux/openat2.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -52,6 +59,76 @@ static void opens(struct md_filesystem *fs, const struct md_fs_anchor *base,
 static void contents(const char *path) {
     int fd=open(path,O_CREAT|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
     assert(write(fd,"value",5)==5); close(fd);
+}
+static unsigned close_event(int watch) {
+    struct inotify_event event;
+    ssize_t n=read(watch,&event,sizeof(event));
+    if (n<0) { assert(errno==EAGAIN); return 0; }
+    assert(n==sizeof(event) && !event.len && (event.mask&~IN_ISDIR)==IN_CLOSE_NOWRITE);
+    return event.mask;
+}
+static void path_anchor_events(struct md_filesystem *fs,const char *host,const char *suffix,mode_t kind) {
+    char guest[PATH_MAX],path[PATH_MAX];
+    test_format(guest,sizeof(guest),"/prepared%s",suffix);
+    test_format(path,sizeof(path),"%s%s",host,suffix);
+    struct md_fs_anchor *origin=NULL;
+    struct md_fs_result r=request(fs,NULL,-1,MD_FS_OPEN,guest,O_PATH|O_CLOEXEC,0,&origin);
+    assert(!r.error && r.fd>=0 && origin);
+    struct md_fs_anchor *reopened_origin=NULL;
+    struct md_fs_result reopened=request(fs,origin,r.fd,MD_FS_REOPEN,NULL,
+        O_PATH|O_CLOEXEC,0,&reopened_origin);
+    assert(!reopened.error && reopened.fd>=0 && reopened_origin);
+    struct md_fs_result named=request(fs,NULL,-1,MD_FS_OPEN,guest,O_PATH|O_CLOEXEC,0,NULL);
+    assert(!named.error && named.fd>=0);
+    struct md_fs_anchor *data_origin=NULL;
+    struct md_fs_result data=request(fs,origin,r.fd,MD_FS_REOPEN,NULL,O_RDONLY,0,&data_origin);
+    assert(!data.error && data.fd>=0 && data_origin);
+    int direct=open(path,O_PATH|O_CLOEXEC); assert(direct>=0);
+    int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    assert(watch>=0 && inotify_add_watch(watch,path,IN_OPEN|IN_CLOSE)>=0);
+    assert(!close(direct)); unsigned native=close_event(watch);
+    md_fs_anchor_release(reopened_origin);
+    assert(!close_event(watch));
+    assert(!close(reopened.fd) && close_event(watch)==native);
+    md_fs_anchor_release(origin);
+    assert(!close_event(watch));
+    struct stat st; assert(!fstat(r.fd,&st) && (st.st_mode&S_IFMT)==kind);
+    assert(!close(r.fd) && close_event(watch)==native);
+    assert(!close(named.fd) && close_event(watch)==native);
+    /* A derived data open must not extend the public O_PATH description's lifetime. */
+    close(watch);
+    md_fs_anchor_release(data_origin); assert(!close(data.fd));
+}
+static void data_anchor_reopen(struct md_filesystem *fs,const char *guest,unsigned initial_flags,int one_slot) {
+    struct md_fs_anchor *origin=NULL,*next=NULL;
+    struct md_fs_result first=request(fs,NULL,-1,MD_FS_OPEN,guest,initial_flags,0,&origin);
+    assert(!first.error && first.fd>=0 && origin);
+    char path[64]; md_descriptor_path(path,0,(unsigned)first.fd);
+    for (int limited=0;limited<=one_slot;++limited) {
+        int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC); assert(watch>=0);
+        unsigned before=descriptors();
+        struct rlimit original,limit;
+        if (limited) {
+            assert(!getrlimit(RLIMIT_NOFILE,&original));
+            int free_slot=dup(first.fd); assert(free_slot>=0 && !close(free_slot));
+            limit=original; limit.rlim_cur=(rlim_t)free_slot+1;
+            assert(!setrlimit(RLIMIT_NOFILE,&limit));
+        }
+        struct md_fs_result second=request(fs,origin,first.fd,MD_FS_REOPEN,NULL,O_RDONLY,0,&next);
+        if (limited) assert(!setrlimit(RLIMIT_NOFILE,&original));
+        if (second.error) fprintf(stderr,"data reopen %s one-slot=%d: %d\n",guest,limited,second.error);
+        assert(!second.error && second.fd>=0 && next);
+        assert(inotify_add_watch(watch,path,IN_CLOSE)>=0);
+        unsigned added=descriptors()-before;
+        md_fs_anchor_release(next); next=NULL;
+        unsigned extra=close_event(watch);
+        if (extra) fprintf(stderr,"data reopen %s origin release: mask=%#x\n",guest,extra);
+        if (added!=1) fprintf(stderr,"data reopen %s: %u additional descriptors\n",guest,added);
+        assert(!extra && added==1);
+        assert(!close(second.fd) && (close_event(watch)&~IN_ISDIR)==IN_CLOSE_NOWRITE);
+        assert(!close(watch));
+    }
+    md_fs_anchor_release(origin); assert(!close(first.fd));
 }
 static void capture_failure(struct md_filesystem *fs) {
     unsigned before=descriptors();
@@ -348,8 +425,85 @@ static void store_custody(const char *base) {
     assert(descriptors()==before);
     puts("PASS message backing custody: source connection exit, layer locks, no extra descriptors for pins, reopen after rename, readonly origins, copy-up/unlink and foreign-store rejection");
 }
+void test_fs_mount_transport(const char *base) {
+    char host[PATH_MAX],inner[PATH_MAX],store[PATH_MAX],point[PATH_MAX];
+    test_format(host,sizeof(host),"%s/transport-source",base); assert(!mkdir(host,0700));
+    test_format(inner,sizeof(inner),"%s/transport-inner",base); assert(!mkdir(inner,0700));
+    test_format(point,sizeof(point),"%s/inner",host); assert(!mkdir(point,0700));
+    for (unsigned variant=0;variant<3;++variant) {
+        test_format(store,sizeof(store),"%s/transport-store-%u",base,variant);
+        pid_t child=fork(); assert(child>=0);
+        if (!child) {
+            struct md_filesystem fs={0}; assert(!md_inode_store_open(store,1,&fs.store));
+            assert(!md_inode_mkdir(fs.store,-1,"/host",0700));
+            if (variant) {
+                unsigned nr=variant==1 ? SYS_socketpair : SYS_sendmsg;
+                struct sock_filter rules[]={
+                    BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+                    BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,nr,0,1),
+                    BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
+                    BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+                struct sock_fprog program={sizeof(rules)/sizeof(*rules),rules};
+                assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+                assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
+            }
+            struct md_fs_attachment attachments[]={{host,"/host",0},{inner,"/host/inner",0}};
+            int mounted=md_fs_mounts_open(&fs,attachments,2);
+            if (mounted) fprintf(stderr,"local mount with transport policy %u: %d\n",variant,mounted);
+            assert(!mounted);
+            if (!variant) {
+                struct rlimit saved,limit; assert(!getrlimit(RLIMIT_NOFILE,&saved));
+                int first=dup(fs.store->objects), second=dup(fs.store->objects);
+                assert(first>=0 && second>first && !close(first) && !close(second));
+                limit=saved; limit.rlim_cur=(rlim_t)first;
+                assert(!setrlimit(RLIMIT_NOFILE,&limit));
+                assert(md_mount_graph_check_export(fs.mounts)==-EMFILE);
+                limit.rlim_cur=(rlim_t)second+1;
+                assert(!setrlimit(RLIMIT_NOFILE,&limit));
+                int check=md_mount_graph_check_export(fs.mounts);
+                assert(!setrlimit(RLIMIT_NOFILE,&saved));
+                if (check) fprintf(stderr,"graph with two free slots: %d\n",check);
+                assert(!check);
+            }
+            struct md_mount_graph_parcel parcel={0};
+            int result=md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&parcel);
+            int expected=variant==1 ? -EACCES : variant==2 ? -EOPNOTSUPP : 0;
+            if (result!=expected) fprintf(stderr,"graph export policy %u: %d expected %d\n",variant,result,expected);
+            assert(result==expected && (!!parcel.count==!expected));
+            md_mount_graph_parcel_close(&parcel);
+            struct md_fs_result stat=request(&fs,NULL,-1,MD_FS_STAT,"/host",0,0,NULL);
+            assert(!stat.error && S_ISDIR(stat.info.mode));
+            md_fs_mounts_close(&fs); md_inode_store_close(fs.store); _exit(0);
+        }
+        int status;
+        /* EVENT_WAIT: the child with its own syscall policy completes; the runner bounds failure. */
+        assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    puts("PASS local mount and graph export: independent admission, transport errors and denied rights");
+}
+void test_fs_data_reopen(const char *base) {
+    char store[PATH_MAX],host[PATH_MAX],path[PATH_MAX];
+    test_format(store,sizeof(store),"%s/reopen-store",base);
+    test_format(host,sizeof(host),"%s/reopen-source",base); assert(!mkdir(host,0700));
+    test_format(path,sizeof(path),"%s/value",host); contents(path);
+    struct md_inode_store *s; assert(!md_inode_store_open(store,1,&s));
+    struct md_filesystem fs={.store=s};
+    struct md_fs_attachment attachment={.source=host,.target="/prepared",
+        .flags=MD_FS_ATTACHMENT_CREATE|MD_FS_ATTACHMENT_READONLY};
+    assert(!md_fs_mounts_open(&fs,&attachment,1));
+    data_anchor_reopen(&fs,"/prepared/value",O_RDONLY,1);
+    data_anchor_reopen(&fs,"/prepared",O_RDONLY,1);
+    md_fs_mounts_close(&fs);
+    assert(!md_fs_mounts_open(&fs,NULL,0));
+    int data=md_inode_create(s,-1,"/data-reopen",0600); assert(data>=0 && !close(data));
+    data_anchor_reopen(&fs,"/data-reopen",O_CREAT|O_RDONLY,0);
+    md_fs_mounts_close(&fs); md_inode_store_close(s);
+    puts("PASS data reopens: single descriptor, independent guest close and retained origin");
+}
 void test_fs_anchor(const char *base) {
     store_custody(base);
+    test_fs_mount_transport(base);
+    test_fs_data_reopen(base);
     unsigned before=descriptors();
     char store[PATH_MAX],host[2][PATH_MAX],path[PATH_MAX],next[PATH_MAX];
     test_format(store,sizeof(store),"%s/anchor-store",base);
@@ -367,6 +521,8 @@ void test_fs_anchor(const char *base) {
     assert(md_fs_mounts_open(&preparation,&prepared,1)==-ENOENT);
     prepared.flags=MD_FS_ATTACHMENT_CREATE|MD_FS_ATTACHMENT_READONLY;
     assert(!md_fs_mounts_open(&preparation,&prepared,1));
+    path_anchor_events(&preparation,host[0],"/value",S_IFREG);
+    path_anchor_events(&preparation,host[0],"",S_IFDIR);
     struct md_fs_result imported=request(&preparation,NULL,-1,MD_FS_OPEN,"/prepared/value",O_RDONLY,0,NULL);
     assert(!imported.error && imported.fd>=0); close(imported.fd);
     imported=request(&preparation,NULL,-1,MD_FS_OPEN,"/prepared/value",O_RDWR,0,NULL);

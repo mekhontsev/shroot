@@ -245,9 +245,11 @@ can split a live thread group's kernel policy, selectors are prepared for all
 future virtual FDs: a later TSYNC must neither fail nor spread that thread's
 policy to its peers. This prepared path adds admission overhead to native IO
 and waits; single-threaded and synchronized policy installation stay selective.
-Typed descriptors, including seccomp listeners and signal FDs, prepare their
-exact ioctl/readiness selectors before publication through the shared task-action
-owner. Their provisional table turn remains held until admission or retirement.
+Typed descriptors, including seccomp listeners and signal FDs, use the shared
+task-action owner for exact ioctl/readiness coverage. Before publication each
+affected consumer must either have that coverage or have an owned return that
+will install it before guest code can run. Their provisional table turn
+remains held until admission or retirement. See [descriptor origins](descriptor-origins.md).
 When all destination selectors are already prepared, descriptor duplication
 uses the native mutation owner directly. It still orders shared-table changes,
 retires internal loans and publishes only the kernel's actual result. Ordinary
@@ -449,11 +451,11 @@ This adds no work to the syscall path and no implicit authority to guest root.
 | [Unix IPC](ipc-credentials.md) | Peer identity, authenticated FD origins and batch publication |
 | [Shared memory](shared-memory.md) and [SysV IPC](sysv-ipc.md) | Namespace scope, mappings, semaphore undo, messages and waits |
 | [Debugging](debugging.md) | Same-launch GDB/LLDB/gdbserver/strace and supported trace operations |
-| [Kernel compatibility](kernel-compatibility.md) | Linux 5.15 baseline, newer dependencies, probes and fallbacks |
+| [Kernel compatibility](kernel-compatibility.md) | Linux 5.10 baseline, newer dependencies, probes and fallbacks |
 
 ## Execution Policy
 
-Minimum supported Linux is **5.15**. Record every dependency newer than 5.15 in
+Minimum supported Linux is **5.10**. Record every dependency newer than 5.10 in
 [kernel compatibility](kernel-compatibility.md), including flags and semantics.
 An available header or kernel version does not establish firmware permission.
 Runtime probes belong to guest startup, not the embedding application's other

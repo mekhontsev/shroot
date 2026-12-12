@@ -48,11 +48,11 @@ struct md_provider_tree *md_host_fs_new(int parent,enum md_host_fs_view kind) {
     const char *sys[]={"block","bus","class","devices","dev","dev/block","dev/char","fs","fs/cgroup"};
     /* Stable guest mountpoints avoid exporting restricted Android directory
      * handles. The provider still merges native pts children until covered. */
-    const char *dev[]={"shm","pts"};
-    const char **dirs=kind==MD_HOST_FS_SYS ? sys : dev;
-    unsigned count=kind==MD_HOST_FS_SYS ? sizeof(sys)/sizeof(*sys) : sizeof(dev)/sizeof(*dev);
-    for (unsigned i=0;i<count;++i) if (mkdirat(md_provider_tree_root(tree),dirs[i],0755)) {
-        int error=errno; md_provider_tree_release(tree); errno=error; return NULL;
-    }
+    int upper=md_provider_tree_root(tree);
+    int error=0;
+    if (kind==MD_HOST_FS_DEV) error=md_device_tree_layout(upper);
+    else for (unsigned i=0;i<sizeof(sys)/sizeof(*sys);++i)
+        if (mkdirat(upper,sys[i],0755)) { error=-errno; break; }
+    if (error) { md_provider_tree_release(tree); errno=-error; return NULL; }
     return tree;
 }

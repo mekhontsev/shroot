@@ -65,7 +65,7 @@ int md_ipc_credentials_open(const char *store, enum md_ipc_ancillary_transport o
     s->offer = offer;
     s->scope=calloc(1,sizeof(*s->scope));
     if (!s->scope) { free(s); return -ENOMEM; }
-    atomic_init(&s->scope->refs,1); s->scope->lease=s->scope->root=-1;
+    atomic_init(&s->scope->refs,1); atomic_init(&s->scope->pin,-1); s->scope->lease=s->scope->root=-1;
     int root = open(store, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW), dir = -1;
     int r = root < 0 ? -errno : 0;
     s->scope->root=root;
@@ -789,19 +789,20 @@ static int message_identity(struct md_ipc_credentials *s,const struct md_identit
         int error=message_record(s,id,process,req,connection,sender,&claim,out);
         if (!error) {
             int token=out->fd, bundle=-1;
-            int rights[]={token,sender,s->scope->lease,s->scope->root};
-            error=md_fd_bundle_pack(rights,4,&bundle);
+            int pin=md_ipc_scope_pin(s->scope);
+            int rights[]={token,sender,pin};
+            error=pin<0 ? pin : md_fd_bundle_pack(rights,3,&bundle);
             close(token); out->fd=bundle;
         }
         close(sender); return error;
     }
-    int rights[4];
-    int error=md_fd_bundle_probe(req->directory[1],4,rights);
+    int rights[3];
+    int error=md_fd_bundle_probe(req->directory[1],3,rights);
     if (error) return error==-ENOMEM || error==-EMFILE || error==-ENFILE ? error : -ENODATA;
     struct md_fs_request q=*req; q.directory[1]=rights[0];
     error=message_record(s,id,process,&q,connection,rights[1],NULL,out);
     if (!error) { out->fd=rights[1]; rights[1]=-1; }
-    for (unsigned i=0;i<4;++i) if (rights[i]>=0) close(rights[i]);
+    for (unsigned i=0;i<3;++i) if (rights[i]>=0) close(rights[i]);
     return error;
 }
 int md_ipc_credentials_message(struct md_ipc_credentials *s,const struct md_ipc_binding *binding,

@@ -3,6 +3,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <poll.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,14 @@ static double now(void) {
     assert(!clock_gettime(CLOCK_MONOTONIC, &t));
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
+static int shared_child(void *arg) { (void)arg; return 0; }
+static void share_once(void) {
+    char *stack=malloc(65536); assert(stack);
+    pid_t pid=clone(shared_child,stack+65536,CLONE_FILES|SIGCHLD,NULL);
+    int status;
+    assert(pid>0 && waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    free(stack);
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "child")) return 0;
     assert(argc == 4 || argc == 5);
@@ -41,10 +50,12 @@ int main(int argc, char **argv) {
     unsigned count = strtoul(argv[2], NULL, 10);
     assert(count && count <= 10000000);
     int fork_only = !strcmp(workload, "fork"), execute = !strcmp(workload, "exec");
-    int epoll = !strcmp(workload, "epoll"), poll = !strcmp(workload, "poll");
+    int shared_poll=!strcmp(workload,"poll-after-share"),shared_epoll=!strcmp(workload,"epoll-after-share");
+    int epoll = shared_epoll || !strcmp(workload, "epoll"), poll = shared_poll || !strcmp(workload, "poll");
     assert(fork_only || execute || epoll || poll);
     assert(!execute || argc == 5);
     filter(policy);
+    if (shared_poll || shared_epoll) share_once();
     int fd = -1, queue = -1;
     struct epoll_event event = {.events = EPOLLIN, .data.u64 = 42}, received;
     struct pollfd item = {.events = POLLIN};

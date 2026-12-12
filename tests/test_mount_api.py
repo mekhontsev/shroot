@@ -1202,7 +1202,7 @@ def main():
     suite.report['entry'] = 'base' if args.base else 'default'
     try:
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(['/system/bin/ln', '-s', 'test.py', suite.base + '/linked.py'])
+        suite.command([suite.executor.host_tool('ln'), '-s', 'test.py', suite.base + '/linked.py'])
         suite.command(prefix + ['--', '/bin/mkdir', target])
         suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '30', '--',
                               '/usr/bin/unshare', '--mount', '/usr/bin/python3',

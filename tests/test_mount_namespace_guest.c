@@ -1,10 +1,14 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <asm/ioctls.h>
+#include <asm/termbits.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <linux/fs.h>
+#include <linux/mount.h>
+#include <poll.h>
 #include "../src/statx_abi.h"
 #include <sched.h>
 #include <signal.h>
@@ -12,6 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -30,19 +37,71 @@ static void fdinfo_path_matches(int fd,const char *name) {
     char line[256];
     FILE *info=fopen(name,"re"); assert(info);
     uint64_t mount=0,inode=0;
+    unsigned mounts=0,inodes=0;
     while (fgets(line,sizeof(line),info)) {
-        if (!strncmp(line,"mnt_id:",7)) assert(sscanf(line+7,"%" SCNu64,&mount)==1);
-        if (!strncmp(line,"ino:",4)) assert(sscanf(line+4,"%" SCNu64,&inode)==1);
+        if (!strncmp(line,"mnt_id:",7)) { ++mounts; assert(sscanf(line+7,"%" SCNu64,&mount)==1); }
+        if (!strncmp(line,"ino:",4)) { ++inodes; assert(sscanf(line+4,"%" SCNu64,&inode)==1); }
     }
     assert(!ferror(info)); fclose(info);
+    if (mounts!=1 || inodes!=1 || mount!=st.stx_mnt_id || inode!=st.stx_ino)
+        fprintf(stderr,"%s: mnt_id=%" PRIu64 " (%u), ino=%" PRIu64 " (%u); expected %" PRIu64 ":%" PRIu64 "\n",
+            name,mount,mounts,inode,inodes,(uint64_t)st.stx_mnt_id,(uint64_t)st.stx_ino);
+    assert(mounts==1 && inodes==1);
     assert(mount==st.stx_mnt_id && inode==st.stx_ino);
 }
 static void fdinfo_matches(int fd) {
     char path[64]; snprintf(path,sizeof(path),"/proc/self/fdinfo/%d",fd);
     fdinfo_path_matches(fd,path);
 }
-static void foreign_fdinfo(int bound) {
-    int original=open("/tmp/source/value",O_RDONLY|O_CLOEXEC),command[2],done[2];
+static void reused_fdinfo(int bound) {
+    /* A different bind of the same inode has identical native fdinfo IDs. */
+    int alias=dup(bound); assert(alias>=0);
+    char name[64],byte;
+    snprintf(name,sizeof(name),"/proc/self/fdinfo/%d",alias);
+    int held=open(name,O_RDONLY|O_CLOEXEC); assert(held>=0 && pread(held,&byte,1,0)==1);
+    int from=open("/tmp/source/value",O_RDONLY), to=open("/tmp/source",O_PATH|O_DIRECTORY);
+    assert(from>=0 && to>=0);
+    assert(id(from,"")!=id(bound,"") && dup2(from,alias)==alias);
+    assert(pread(held,&byte,1,0)<0 && errno==ESTALE);
+    fdinfo_matches(alias);
+    close(held); close(alias);
+    struct stat a,b;
+    assert(!fstat(from,&a) && !fstat(to,&b) && a.st_ino!=b.st_ino && id(from,"")==id(to,""));
+    snprintf(name,sizeof(name),"/proc/self/fdinfo/%d",from);
+    held=open(name,O_RDONLY|O_CLOEXEC); assert(held>=0 && pread(held,&byte,1,0)==1);
+    assert(dup3(to,from,O_CLOEXEC)==from);
+    assert(pread(held,&byte,1,0)<0 && errno==ESTALE);
+    fdinfo_matches(from);
+    FILE *info=fopen(name,"re"); assert(info);
+    char line[256]; unsigned flags=0,count=0;
+    while (fgets(line,sizeof(line),info)) if (!strncmp(line,"flags:",6)) {
+        assert(sscanf(line+6,"%o",&flags)==1); ++count;
+    }
+    assert(!ferror(info) && count==1 && (flags&(O_PATH|O_CLOEXEC))==(O_PATH|O_CLOEXEC));
+    fclose(info);
+    assert(!close(from) && pread(held,&byte,1,0)<0 && errno==ENOENT);
+    close(held); close(to);
+}
+static void anonymous_fdinfo(void) {
+    int fd=eventfd(7,EFD_CLOEXEC); assert(fd>=0);
+    fdinfo_matches(fd);
+    char name[64],line[256];
+    snprintf(name,sizeof(name),"/proc/self/fdinfo/%d",fd);
+    FILE *info=fopen(name,"re"); assert(info);
+    int inode_seen=0,count_seen=0;
+    while (fgets(line,sizeof(line),info)) {
+        if (!strncmp(line,"ino:",4)) inode_seen=1;
+        if (!strncmp(line,"eventfd-count:",14)) {
+            uint64_t count;
+            assert(inode_seen && sscanf(line+14,"%" SCNx64,&count)==1 && count==7);
+            ++count_seen;
+        }
+    }
+    assert(!ferror(info) && count_seen==1);
+    fclose(info); close(fd);
+}
+static void foreign_fdinfo(int bound,const char *path_original,int flags) {
+    int original=open(path_original,flags|O_CLOEXEC),command[2],done[2];
     assert(original>=0 && !pipe(command) && !pipe(done));
     pid_t child=fork(); assert(child>=0);
     char byte='x';
@@ -72,7 +131,7 @@ static void foreign_fdinfo(int bound) {
     assert(read(held,buf,sizeof(buf))<0 && errno==ENOENT);
     close(command[1]); close(done[0]); close(held); close(original);
     int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
-    puts("PASS foreign fdinfo: exact regular carrier, bind alias replacement and closed slot");
+    puts("PASS foreign fdinfo: bound carrier, bind alias replacement and closed slot");
 }
 struct context { uint64_t original; int dir; int split; };
 static void not_a_link(const char *path) {
@@ -142,10 +201,13 @@ static void binding(void) {
     uint64_t first=id(AT_FDCWD,"/tmp/source"), second=id(AT_FDCWD,"/tmp/target");
     assert(first!=second);
     value=open("/tmp/target/value",O_RDONLY); assert(value>=0);
-    foreign_fdinfo(value);
+    foreign_fdinfo(value,"/tmp/source/value",O_RDONLY);
+    reused_fdinfo(value);
+    anonymous_fdinfo();
     char text[8]={0}; assert(read(value,text,sizeof(text))==4 && !strcmp(text,"data")); close(value);
     int dir=open("/tmp/target",O_PATH|O_DIRECTORY); assert(dir>=0);
     assert(id(dir,"")==second);
+    foreign_fdinfo(dir,"/tmp/source",O_PATH|O_DIRECTORY);
     fdinfo_matches(dir);
     entry_aliases(dir,"/proc/self");
     entry_aliases(dir,"/proc/thread-self");
@@ -169,6 +231,50 @@ static void binding(void) {
     value=open("/tmp/target/value",O_RDONLY); assert(value<0 && errno==ENOENT);
     close(dir);
     puts("PASS guest bind: distinct mount IDs, alias data, readonly policy, busy/detached lifetime");
+}
+static void open_tree_flags(const char *path) {
+    const int status=O_PATH|O_DIRECTORY|O_NOFOLLOW;
+    int source=open(path,status|O_CLOEXEC);
+    assert(source>=0 && fcntl(source,F_GETFL)==status && fcntl(source,F_GETFD)==FD_CLOEXEC);
+    struct stat original,opened;
+    assert(!fstat(source,&original));
+    uint64_t mount_id=id(source,"");
+    for (int cloned=0;cloned<2;++cloned) for (int cloexec=0;cloexec<2;++cloexec) {
+        unsigned flags=AT_EMPTY_PATH|(cloned ? OPEN_TREE_CLONE : 0)|(cloexec ? OPEN_TREE_CLOEXEC : 0);
+        int tree=syscall(SYS_open_tree,source,"",flags);
+        assert(tree>=0 && fcntl(tree,F_GETFL)==O_PATH);
+        assert(fcntl(tree,F_GETFD)==(cloexec ? FD_CLOEXEC : 0));
+        assert(!fstat(tree,&opened) && opened.st_dev==original.st_dev && opened.st_ino==original.st_ino);
+        assert((id(tree,"")!=mount_id)==cloned);
+        assert(!close(tree));
+        assert(fcntl(source,F_GETFL)==status && fcntl(source,F_GETFD)==FD_CLOEXEC);
+    }
+    assert(!close(source));
+    /* AT_SYMLINK_NOFOLLOW controls lookup, not the returned file status. */
+    int tree=syscall(SYS_open_tree,AT_FDCWD,path,AT_SYMLINK_NOFOLLOW);
+    assert(tree>=0 && fcntl(tree,F_GETFL)==O_PATH && fcntl(tree,F_GETFD)==0);
+    assert(!close(tree));
+    const char *link="/tmp/tree-link";
+    assert(!symlink(path,link));
+    struct stat symlink_inode;
+    assert(!lstat(link,&symlink_inode) && S_ISLNK(symlink_inode.st_mode));
+    for (int clone=0;clone<2;++clone) for (int nofollow=0;nofollow<2;++nofollow) {
+        unsigned flags=(clone ? OPEN_TREE_CLONE : 0)|(nofollow ? AT_SYMLINK_NOFOLLOW : 0);
+        tree=syscall(SYS_open_tree,AT_FDCWD,link,flags);
+        assert(tree>=0 && fcntl(tree,F_GETFL)==O_PATH && !fstat(tree,&opened));
+        const struct stat *expected=nofollow ? &symlink_inode : &original;
+        assert(opened.st_dev==expected->st_dev && opened.st_ino==expected->st_ino);
+        assert(!close(tree));
+    }
+    int exact=open(link,O_PATH|O_NOFOLLOW);
+    assert(exact>=0 && fcntl(exact,F_GETFL)==(O_PATH|O_NOFOLLOW));
+    assert(!close(exact) && !unlink(link));
+    tree=syscall(SYS_open_tree,AT_FDCWD,"/proc/self/status",AT_SYMLINK_NOFOLLOW);
+    if (tree<0) perror("open_tree /proc/self/status");
+    assert(tree>=0);
+    assert(fcntl(tree,F_GETFL)==O_PATH);
+    assert(!fstat(tree,&opened) && S_ISREG(opened.st_mode));
+    assert(!close(tree));
 }
 static void descriptor_bind(void) {
     assert(!mkdir("/tmp/fd-target",0755));
@@ -505,6 +611,98 @@ static int retired_proc_target(void *argument) {
     puts("PASS mount tables: retired proc targets do not hide live mounts or revoke held descriptors");
     return 0;
 }
+static void check_table_descriptor(int fd,const char *table,long long position) {
+    struct stat st;
+    assert(!fstat(fd,&st) && S_ISREG(st.st_mode) && !isatty(fd));
+    struct termios2 term;
+    int group;
+    assert(ioctl(fd,TCGETS2,&term)==-1 && errno==ENOTTY);
+    assert(ioctl(fd,TIOCGPGRP,&group)==-1 && errno==ENOTTY);
+    assert(ioctl(fd,TIOCGPTPEER,O_RDONLY|O_NOCTTY)==-1 && errno==ENOTTY);
+    char name[64],text[512];
+    snprintf(name,sizeof(name),"/proc/self/fd/%d",fd);
+    ssize_t n=readlink(name,text,sizeof(text)-1);
+    assert(n>0);
+    text[n]=0;
+    snprintf(name,sizeof(name),"/proc/%d/%s",getpid(),table);
+    assert(!strcmp(text,name));
+    struct stat target;
+    assert(!stat(name,&target) && target.st_ino==st.st_ino);
+    assert(lseek(fd,0,SEEK_END)==-1 && errno==EINVAL);
+    assert(lseek(fd,0,SEEK_CUR)==position);
+    snprintf(name,sizeof(name),"/proc/self/fdinfo/%d",fd);
+    int info=open(name,O_RDONLY);
+    assert(info>=0);
+    n=read(info,text,sizeof(text)-1);
+    assert(n>0);
+    text[n]=0;
+    close(info);
+    int status=fcntl(fd,F_GETFL),descriptor=fcntl(fd,F_GETFD);
+    assert(status>=0 && descriptor>=0 && (status&O_ACCMODE)==O_RDONLY);
+    long long pos;
+    unsigned long flags;
+    assert(sscanf(text,"pos: %lld\nflags: %lo",&pos,&flags)==2);
+    assert(pos==position && flags==((unsigned long)status|(descriptor&FD_CLOEXEC ? O_CLOEXEC : 0)));
+    const char *ino=strstr(text,"\nino:");
+    assert(ino && strtoull(ino+5,NULL,10)==st.st_ino);
+    assert(!strstr(text,"tty-index:") && !strstr(text,"scm_fds:"));
+}
+void test_mount_monitor_guest(void) {
+    const char target[]="/tmp/mount-monitor";
+    assert(!mkdir(target,0700));
+    open_tree_flags(target);
+    int table=open("/proc/self/mountinfo",O_RDONLY|O_CLOEXEC);
+    int alias=open("/proc/self/mounts",O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    int inner=epoll_create1(EPOLL_CLOEXEC),outer=epoll_create1(EPOLL_CLOEXEC);
+    int priority=epoll_create1(EPOLL_CLOEXEC);
+    assert(table>=0 && alias>=0 && inner>=0 && outer>=0 && priority>=0);
+    check_table_descriptor(table,"mountinfo",0);
+    check_table_descriptor(alias,"mounts",0);
+    assert(fcntl(alias,F_GETFL)&O_NONBLOCK);
+    assert(open("/proc/self/mounts",O_RDONLY|O_DIRECT)<0 && errno==EINVAL);
+    int copy=dup(table);
+    assert(copy>=0 && !fcntl(copy,F_GETFD));
+    char first,again;
+    assert(read(copy,&first,1)==1 && pread(table,&again,1,0)==1 && first==again);
+    check_table_descriptor(copy,"mountinfo",1);
+    check_table_descriptor(table,"mountinfo",1);
+    close(copy);
+    /* A mount monitor drains the initial readable edge, then registers its
+     * epoll descriptor in the service manager's own event loop. */
+    struct epoll_event event={.events=EPOLLIN|EPOLLET,.data.fd=table},out;
+    int r=epoll_ctl(inner,EPOLL_CTL_ADD,table,&event);
+    if (r) perror("epoll_ctl mountinfo");
+    assert(!r);
+    assert(epoll_wait(inner,&out,1,0)==1 && out.data.fd==table && (out.events&EPOLLIN));
+    assert(!epoll_wait(inner,&out,1,0));
+    event=(struct epoll_event){.events=EPOLLIN,.data.fd=inner};
+    assert(!epoll_ctl(outer,EPOLL_CTL_ADD,inner,&event));
+    event=(struct epoll_event){.events=EPOLLPRI,.data.fd=alias};
+    assert(!epoll_ctl(priority,EPOLL_CTL_ADD,alias,&event));
+    struct pollfd change={.fd=table,.events=POLLPRI};
+    for (int i=0;i<4;++i) {
+        assert(!epoll_wait(outer,&out,1,0));
+        if (i!=1) assert(!epoll_wait(priority,&out,1,0) && !poll(&change,1,0));
+        if (!(i&1)) assert(!mount("tmpfs",target,"tmpfs",0,NULL));
+        else assert(!umount(target));
+        /* EVENT_WAIT: a committed mount change wakes the outer loop. */
+        assert(epoll_wait(outer,&out,1,2000)==1 && out.data.fd==inner && (out.events&EPOLLIN));
+        assert(epoll_wait(inner,&out,1,0)==1 && out.data.fd==table && (out.events&EPOLLIN));
+        assert(!epoll_wait(inner,&out,1,0));
+        assert(poll(&change,1,0)==1 && (change.revents&POLLPRI));
+        assert(epoll_wait(priority,&out,1,0)==1 && out.data.fd==alias && (out.events&EPOLLPRI));
+        /* A second change must deliver a new edge even if PRI is still set. */
+        if (!i) continue;
+        char buffer[32];
+        assert(pread(table,buffer,sizeof(buffer),0)>0 && !poll(&change,1,0));
+        assert(epoll_wait(priority,&out,1,0)==1 && (out.events&EPOLLPRI));
+        assert(pread(alias,buffer,sizeof(buffer),0)>0);
+    }
+    assert(!poll(&change,1,0) && !epoll_wait(priority,&out,1,0));
+    close(priority); close(outer); close(inner); close(alias); close(table);
+    assert(!rmdir(target));
+    puts("PASS mount monitor: nested edge, priority and repeated mount changes");
+}
 void test_mount_namespace_guest(void) {
     assert(!chdir("/tmp"));
     uint64_t root=id(AT_FDCWD,"/");
@@ -540,6 +738,7 @@ void test_mount_namespace_guest(void) {
     assert(clone(copied,(char *)stack+1024*1024,SIGCHLD|CLONE_FS|CLONE_NEWNS,&c)<0 && errno==EINVAL);
     root_busy();
     binding();
+    open_tree_flags("/tmp/source");
     descriptor_bind();
     churn();
     stacks();

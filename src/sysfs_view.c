@@ -49,7 +49,7 @@ struct interface {
 };
 struct md_sysfs {
     atomic_uint refs;
-    int root,net,classes,staging;
+    int root,staging;
     struct md_provider_tree *tree;
     struct md_network_namespace *network;
     struct md_sysfs_node nodes[NODE_COUNT];
@@ -59,6 +59,7 @@ struct md_sysfs {
     uid_t uid;
     gid_t gid;
 };
+struct link_dirs { int net,classes,staging; };
 struct opened {
     atomic_uint refs;
     struct md_sysfs *view;
@@ -85,8 +86,6 @@ struct md_sysfs *md_sysfs_retain(struct md_sysfs *v) {
 }
 void md_sysfs_release(struct md_sysfs *v) {
     if (!v || atomic_fetch_sub_explicit(&v->refs,1,memory_order_acq_rel)!=1) return;
-    if (v->net>=0) close(v->net);
-    if (v->classes>=0) close(v->classes);
     if (v->staging>=0) md_temporary_directory_release(v->staging);
     for (unsigned i=0;i<v->count;++i) free(v->links[i]);
     free(v->links);
@@ -118,11 +117,11 @@ static int materialize(struct md_sysfs *v,int directory,const struct node *spec,
 static void staged_name(const struct interface *link,char name[32]) {
     snprintf(name,32,"%u",link->index);
 }
-static int remove_interface(struct md_sysfs *v,struct interface *link) {
+static int remove_interface(const struct link_dirs *dirs,struct interface *link) {
     char name[32]; staged_name(link,name);
-    int parent=link->staged ? v->staging : v->net;
+    int parent=link->staged ? dirs->staging : dirs->net;
     const char *path=link->staged ? name : link->name;
-    if (*link->name && unlinkat(v->classes,link->name,0) && errno!=ENOENT) return -errno;
+    if (*link->name && unlinkat(dirs->classes,link->name,0) && errno!=ENOENT) return -errno;
     int directory=openat(parent,path,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
     if (directory<0) return errno==ENOENT ? 0 : -errno;
     int error=0;
@@ -139,23 +138,23 @@ static int same_interface(const struct interface *a,const struct md_network_link
 static int unlink_node(int parent,const char *path,int flags) {
     return unlinkat(parent,path,flags) && errno!=ENOENT ? -errno : 0;
 }
-static int port_aliases_remove(struct md_sysfs *v,struct interface *link) {
+static int port_aliases_remove(int net,struct interface *link) {
     if (!link->aliases) return 0;
     char path[80];
     snprintf(path,sizeof(path),"%s/brif/%s",link->bridge_name,link->name);
-    int error=unlink_node(v->net,path,0);
+    int error=unlink_node(net,path,0);
     snprintf(path,sizeof(path),"%s/brport/bridge",link->name);
-    if (!error) error=unlink_node(v->net,path,0);
+    if (!error) error=unlink_node(net,path,0);
     snprintf(path,sizeof(path),"%s/master",link->name);
-    if (!error) error=unlink_node(v->net,path,0);
+    if (!error) error=unlink_node(net,path,0);
     if (!error) { link->aliases=0; memset(link->port+2,0,3*sizeof(*link->port)); }
     return error;
 }
-static int port_remove(struct md_sysfs *v,struct interface *link) {
-    int error=port_aliases_remove(v,link);
+static int port_remove(const struct link_dirs *dirs,struct interface *link) {
+    int error=port_aliases_remove(dirs->net,link);
     if (error) return error;
     char name[32]; staged_name(link,name);
-    int directory=openat(link->staged ? v->staging : v->net,link->staged ? name : link->name,
+    int directory=openat(link->staged ? dirs->staging : dirs->net,link->staged ? name : link->name,
         O_DIRECTORY|O_RDONLY|O_CLOEXEC);
     if (directory<0 && errno!=ENOENT) return -errno;
     if (directory>=0) {
@@ -170,10 +169,10 @@ static const struct md_network_link *snapshot_link(const struct md_network_link 
     for (int i=0;i<count;++i) if (links[i].index==index) return links+i;
     return NULL;
 }
-static int port_publish(struct md_sysfs *v,struct interface *link,const struct md_network_link *wanted,
+static int port_publish(struct md_sysfs *v,int net,struct interface *link,const struct md_network_link *wanted,
         const struct md_network_link *bridge) {
     if (link->port_ready && link->aliases) return 0;
-    int directory=openat(v->net,link->name,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+    int directory=openat(net,link->name,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
     if (directory<0) return -errno;
     int error=0;
     if (!link->port_ready) {
@@ -199,16 +198,13 @@ static int port_publish(struct md_sysfs *v,struct interface *link,const struct m
         snprintf(path,sizeof(path),"%s/brif/%s",bridge->name,link->name);
         snprintf(target,sizeof(target),"../../%s/brport",link->name);
         alias.path=path;
-        if (!error) error=materialize(v,v->net,&alias,link->port+4);
-        if (error) port_aliases_remove(v,link);
+        if (!error) error=materialize(v,net,&alias,link->port+4);
+        if (error) port_aliases_remove(net,link);
     }
     close(directory); return error;
 }
-int md_sysfs_refresh(struct md_sysfs *v) {
-    struct md_network_link snapshot[256];
-    uint64_t generation=v->generation;
-    int count=md_network_link_snapshot(v->network,&generation,snapshot,256);
-    if (count<=0) return count;
+static int reconcile_links(struct md_sysfs *v,const struct link_dirs *dirs,
+        const struct md_network_link *snapshot,int count) {
     /* Detach cross-interface aliases before retiring or staging either end.
      * Renames retain the port directory and its open state descriptors. */
     for (unsigned i=0;i<v->count;++i) {
@@ -218,9 +214,9 @@ int md_sysfs_refresh(struct md_sysfs *v) {
         const struct md_network_link *bridge=snapshot_link(snapshot,count,link->master);
         int error=0;
         if (!wanted || !same_interface(link,wanted) || !bridge || wanted->master!=link->master
-                || wanted->bridge_lifetime!=link->bridge_lifetime) error=port_remove(v,link);
+                || wanted->bridge_lifetime!=link->bridge_lifetime) error=port_remove(dirs,link);
         else if (strcmp(link->name,wanted->name) || strcmp(link->bridge_name,bridge->name))
-            error=port_aliases_remove(v,link);
+            error=port_aliases_remove(dirs->net,link);
         if (error) return error;
     }
     /* Only topology revisions materialize dentries. Open controls own values,
@@ -230,7 +226,7 @@ int md_sysfs_refresh(struct md_sysfs *v) {
         int found=0;
         for (int j=0;j<count;++j) if (same_interface(link,&snapshot[j])) { found=1; break; }
         if (found) { ++i; continue; }
-        int error=remove_interface(v,link);
+        int error=remove_interface(dirs,link);
         if (error) return error;
         free(link); v->links[i]=v->links[--v->count];
     }
@@ -241,9 +237,9 @@ int md_sysfs_refresh(struct md_sysfs *v) {
         for (int j=0;j<count;++j) {
             if (!same_interface(link,&snapshot[j]) || !strcmp(link->name,snapshot[j].name)) continue;
             char name[32]; staged_name(link,name);
-            if (*link->name && unlinkat(v->classes,link->name,0) && errno!=ENOENT) return -errno;
+            if (*link->name && unlinkat(dirs->classes,link->name,0) && errno!=ENOENT) return -errno;
             if (!link->staged) {
-                if (renameat(v->net,link->name,v->staging,name)) return -errno;
+                if (renameat(dirs->net,link->name,dirs->staging,name)) return -errno;
                 link->staged=1;
                 link->name[0]=0;
             }
@@ -264,8 +260,8 @@ int md_sysfs_refresh(struct md_sysfs *v) {
         }
         char name[32]; staged_name(link,name);
         if (!link->ready) {
-            if (mkdirat(v->staging,name,0700) && errno!=EEXIST) return -errno;
-            int directory=openat(v->staging,name,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+            if (mkdirat(dirs->staging,name,0700) && errno!=EEXIST) return -errno;
+            int directory=openat(dirs->staging,name,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
             if (directory<0) return -errno;
             int error=0;
             for (unsigned i=0;i<ATTRIBUTE_COUNT && !error;++i) {
@@ -279,13 +275,13 @@ int md_sysfs_refresh(struct md_sysfs *v) {
             link->ready=1;
         }
         if (link->staged) {
-            if (renameat(v->staging,name,v->net,wanted->name)) return -errno;
+            if (renameat(dirs->staging,name,dirs->net,wanted->name)) return -errno;
             link->staged=0;
             memcpy(link->name,wanted->name,sizeof(link->name));
         }
         char target[64]; snprintf(target,sizeof(target),"../../devices/virtual/net/%s",link->name);
         struct node alias={link->name,LINK,target};
-        int error=materialize(v,v->classes,&alias,&link->nodes[ATTRIBUTE_COUNT]);
+        int error=materialize(v,dirs->classes,&alias,&link->nodes[ATTRIBUTE_COUNT]);
         if (error) return error;
     }
     for (unsigned i=0;i<v->count;++i) {
@@ -293,10 +289,28 @@ int md_sysfs_refresh(struct md_sysfs *v) {
         const struct md_network_link *wanted=snapshot_link(snapshot,count,link->index);
         const struct md_network_link *bridge=snapshot_link(snapshot,count,wanted->master);
         if (!bridge) continue;
-        int error=port_publish(v,link,wanted,bridge);
+        int error=port_publish(v,dirs->net,link,wanted,bridge);
         if (error) return error;
     }
-    v->generation=generation; return 0;
+    return 0;
+}
+int md_sysfs_refresh(struct md_sysfs *v) {
+    struct md_network_link snapshot[256];
+    uint64_t generation=v->generation;
+    int count=md_network_link_snapshot(v->network,&generation,snapshot,256);
+    if (count<=0) return count;
+    /* Only staging must survive an interrupted rename. Acquire both working
+     * directories before changing the published tree. */
+    struct link_dirs dirs={.staging=v->staging};
+    const int flags=O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC;
+    dirs.net=openat(v->root,"devices/virtual/net",flags);
+    if (dirs.net<0) return -errno;
+    dirs.classes=openat(v->root,"class/net",flags);
+    int error=dirs.classes<0 ? -errno : reconcile_links(v,&dirs,snapshot,count);
+    if (dirs.classes>=0) close(dirs.classes);
+    close(dirs.net);
+    if (!error) v->generation=generation;
+    return error;
 }
 struct md_sysfs *md_sysfs_new(int parent,struct md_network_namespace *network,const struct md_identity *id) {
     struct md_network_link link;
@@ -304,7 +318,7 @@ struct md_sysfs *md_sysfs_new(int parent,struct md_network_namespace *network,co
     if (r) { errno=-r; return NULL; }
     struct md_sysfs *v=calloc(1,sizeof(*v));
     if (!v) return NULL;
-    atomic_init(&v->refs,1); v->root=v->net=v->classes=v->staging=-1;
+    atomic_init(&v->refs,1); v->root=v->staging=-1;
     v->uid=md_user_namespace_into(id->user_namespace,0,0);
     v->gid=md_user_namespace_into(id->user_namespace,1,0);
     v->network=md_network_namespace_retain(network);
@@ -318,9 +332,6 @@ struct md_sysfs *md_sysfs_new(int parent,struct md_network_namespace *network,co
         if ((r=materialize(v,v->root,&nodes[i],&v->nodes[i]))) { errno=-r; goto failed; }
     v->staging=md_temporary_directory_new(parent);
     if (v->staging<0) { errno=-v->staging; goto failed; }
-    v->net=openat(v->root,"devices/virtual/net",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-    v->classes=openat(v->root,"class/net",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-    if (v->net<0 || v->classes<0) goto failed;
     if ((r=md_sysfs_refresh(v))) { errno=-r; goto failed; }
     return v;
 failed:;

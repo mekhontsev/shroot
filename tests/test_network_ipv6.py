@@ -522,6 +522,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True)
     parser.add_argument('--name', default='arch-turnip')
+    parser.add_argument('--store', help='Existing store accessible to the selected executor; required for local runs')
     parser.add_argument('--entry', choices=('base', 'lazy'), default='lazy')
     parser.add_argument('--internet', action='store_true', help='Also require native and guest IPv6 UDP/TCP DNS and verified HTTPS')
     args = parser.parse_args()
@@ -531,7 +532,7 @@ def main():
     suite.entry_options = ['--env', 'SHROOT_MACHINE_ENTRY=' + ('1' if args.entry == 'lazy' else '0')]
     suite.report['entryMode'] = args.entry
     target = '/tmp/md-ipv6-' + suite.report['id']
-    info = suite.installed_environment(args.name)
+    info = suite.installed_environment(args.name, args.store)
     try:
         suite.upload(Path(__file__), suite.base + '/ipv6.py')
         suite.command(suite.guest(info['store'], '--user', '0:0', '--', '/bin/mkdir', target))

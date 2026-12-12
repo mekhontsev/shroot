@@ -28,7 +28,7 @@ struct md_epoll_task_control {
     struct task_interest *interest;
     struct epoll_event event;
     uint64_t domain;
-    int operation;
+    int operation,descriptor,cold;
 };
 struct md_control_epoll {
     struct md_fd_object object;
@@ -44,8 +44,8 @@ struct md_control_epoll {
 enum { UNCERTAIN=1U<<28, PREPARING=1U<<29, NATIVE=1U<<30, VIRTUAL=1U<<31, EXPORTS=UNCERTAIN-1 };
 static void alias_lost(struct md_fd_object *object) {
     struct md_control_epoll *q=(void *)object;
-    unsigned previous=atomic_fetch_or_explicit(&q->admission,UNCERTAIN,memory_order_release);
-    if (!(previous&UNCERTAIN) && q->ready>=0) md_event_signal(q->ready);
+    unsigned previous=atomic_fetch_or_explicit(&q->admission,UNCERTAIN,memory_order_acq_rel);
+    if ((previous&(VIRTUAL|UNCERTAIN))==VIRTUAL) md_event_signal(q->ready);
 }
 static int export_begin(struct md_fd_object *object) {
     struct md_control_epoll *q=(void *)object;
@@ -165,7 +165,8 @@ void md_control_epoll_release(struct md_control_epoll *q) {
     md_fd_object_release(md_control_epoll_object(q));
 }
 int md_control_epoll_descriptor(const struct md_control_epoll *q) {
-    return q ? q->events : -EINVAL;
+    if (!q) return -EINVAL;
+    return atomic_load_explicit(&q->admission,memory_order_acquire)&VIRTUAL ? q->events : -1;
 }
 int md_control_epoll_turn(struct md_control_epoll *q) {
     q->next_virtual=!q->next_virtual; return q->next_virtual;
@@ -188,7 +189,14 @@ int md_control_epoll_admit_finish(struct md_control_epoll *q,int commit) {
         unsigned next=state&~PREPARING;
         if (commit && !(state&UNCERTAIN)) next|=VIRTUAL;
         if (atomic_compare_exchange_weak_explicit(&q->admission,&state,next,
-                memory_order_acq_rel,memory_order_acquire)) return error ? error : commit && (state&UNCERTAIN) ? -ESTALE : 0;
+                memory_order_acq_rel,memory_order_acquire)) {
+            if (!(next&VIRTUAL)) {
+                /* Only the first ADD can own unpublished interests or FDs. */
+                if (q->first) discard(q,q->first);
+                transport_close(q);
+            }
+            return error ? error : commit && (state&UNCERTAIN) ? -ESTALE : 0;
+        }
     }
 }
 static struct interest *find(struct md_control_epoll *q,int fd,const struct md_fd_object *identity) {
@@ -259,7 +267,6 @@ static int control(struct md_control_epoll *q,int operation,int fd,
     }
     if (i) return -EEXIST;
     if (!provider.ops || !provider.ops->poll) return -EPERM;
-    int cold=q->events<0;
     i=calloc(1,sizeof(*i));
     if (!i) return -ENOMEM;
     i->wake=i->lifetime=-1; i->fd=fd; i->event=*event;
@@ -289,41 +296,40 @@ static int control(struct md_control_epoll *q,int operation,int fd,
     }
     if (!error) error=arm(q,i);
     long mask=error ? error : provider.ops->poll(provider.context);
-    if (mask<0) {
-        discard(q,i);
-        if (cold) transport_close(q);
-        return (int)mask;
-    }
+    if (mask<0) { discard(q,i); return (int)mask; }
     if ((uint32_t)mask&requested(event)) enqueue(q,i);
     error=ready_signal(q);
-    if (error) { discard(q,i); if (cold) transport_close(q); }
+    if (error) discard(q,i);
     return error;
+}
+int md_control_epoll_admit_add(struct md_control_epoll *q,int fd,
+        struct md_fd_object *identity,struct md_control_file provider,const struct epoll_event *event,int native) {
+    if (!q) return -EINVAL;
+    unsigned state=atomic_load_explicit(&q->admission,memory_order_acquire);
+    if (!(state&PREPARING)) return -EINVAL;
+    int error=state&UNCERTAIN ? -ESTALE : control(q,EPOLL_CTL_ADD,fd,identity,provider,event,native);
+    int finished=md_control_epoll_admit_finish(q,!error);
+    return error ? error : finished;
 }
 int md_control_epoll_ctl(struct md_control_epoll *q,int operation,int fd,
         struct md_fd_object *identity,struct md_control_file provider,const struct epoll_event *event,int native) {
     if (!q) return -EINVAL;
     if (atomic_load_explicit(&q->admission,memory_order_acquire)&UNCERTAIN) return -ESTALE;
-    int admitted=0;
     if (operation==EPOLL_CTL_ADD) {
-        admitted=md_control_epoll_admit_begin(q);
+        int admitted=md_control_epoll_admit_begin(q);
         if (admitted<0) return admitted;
+        if (admitted) return md_control_epoll_admit_add(q,fd,identity,provider,event,native);
     } else if (atomic_load_explicit(&q->admission,memory_order_acquire)&PREPARING) {
         return -EBUSY;
     }
-    int error=control(q,operation,fd,identity,provider,event,native);
-    /* A failed first subscription publishes no virtual state. Native send
-     * reservations and activation exclude one another, including worker races. */
-    if (admitted) {
-        int finished=md_control_epoll_admit_finish(q,!error);
-        if (!error) error=finished;
-    }
-    return error;
+    return control(q,operation,fd,identity,provider,event,native);
 }
 int md_control_epoll_collect(struct md_control_epoll *q,struct epoll_event *out,int capacity) {
     if (!q || capacity<=0) return -EINVAL;
     if (!out) return -EFAULT;
-    if (atomic_load_explicit(&q->admission,memory_order_acquire)&UNCERTAIN) return -ESTALE;
-    if (q->events<0) return 0;
+    unsigned state=atomic_load_explicit(&q->admission,memory_order_acquire);
+    if (state&UNCERTAIN) return -ESTALE;
+    if (!(state&VIRTUAL)) return 0;
     int observed=harvest(q);
     if (observed) return observed;
     /* A bounded ready-list turn prevents level-ready entries from appearing
@@ -353,6 +359,9 @@ int md_control_epoll_collect(struct md_control_epoll *q,struct epoll_event *out,
 int md_control_epoll_task_descriptor(const struct md_control_epoll *q) {
     return q ? q->task_events : -1;
 }
+int md_control_epoll_task_control_descriptor(const struct md_epoll_task_control *c) {
+    return c ? c->descriptor : -1;
+}
 static void task_remove(struct md_control_epoll *q,struct task_interest *i) {
     struct task_interest **at=&q->tasks;
     while (*at && *at!=i) at=&(*at)->next;
@@ -375,7 +384,13 @@ int md_control_epoll_task_begin(struct md_control_epoll *q,int operation,int fd,
     if (validated) return validated;
     unsigned state=atomic_load_explicit(&q->admission,memory_order_acquire);
     if (state&UNCERTAIN) return -ESTALE;
-    if (!(state&VIRTUAL)) return -EINVAL;
+    int cold=!!(state&PREPARING);
+    if (!(state&VIRTUAL)) {
+        if (state&NATIVE) return -EOPNOTSUPP;
+        if (state&EXPORTS) return -EBUSY;
+        if (operation!=EPOLL_CTL_ADD) return -ENOENT;
+        if (!cold) return -EINVAL;
+    }
     if (q->task_control || q->task_delivery) return -EAGAIN;
     task_reap(q);
     struct md_fd_weak *weak=atomic_load_explicit(&object->weak,memory_order_acquire);
@@ -394,34 +409,48 @@ int md_control_epoll_task_begin(struct md_control_epoll *q,int operation,int fd,
         i->fd=fd; i->token=++q->task_token;
         i->disabled=1; i->next=q->tasks; q->tasks=i;
     }
-    if (q->task_events<0) q->task_events=epoll_create1(EPOLL_CLOEXEC);
-    if (q->task_events<0) {
-        int error=-errno;
+    /* Prepare both queues before the native effect, but let only this ctl
+     * borrow the new task queue until the caller confirms registration. */
+    int descriptor=q->task_events>=0 ? q->task_events : epoll_create1(EPOLL_CLOEXEC);
+    int error=descriptor<0 ? -errno : cold ? transport_open(q) : 0;
+    if (error) {
+        if (descriptor>=0 && descriptor!=q->task_events) close(descriptor);
         if (operation==EPOLL_CTL_ADD) task_remove(q,i);
         free(c); return error;
     }
     *c=(struct md_epoll_task_control){.queue=q,.interest=i,.operation=operation,
+        .descriptor=descriptor,.cold=cold,
         .event=operation!=EPOLL_CTL_DEL ? *event : (struct epoll_event){0},
         .domain=object->type->task_poll_epoch(object,actor).domain};
     *native=(struct epoll_event){.events=c->event.events,.data.u64=i->token};
     q->task_control=c; md_fd_object_retain(&q->object); *out=c;
     return 0;
 }
-void md_control_epoll_task_finish(struct md_epoll_task_control *c,long result) {
-    if (!c) return;
+int md_control_epoll_task_finish(struct md_epoll_task_control *c,long result) {
+    if (!c) return 0;
     struct md_control_epoll *q=c->queue;
     struct task_interest *i=c->interest;
+    int error=c->cold ? md_control_epoll_admit_finish(q,!result) : 0;
+    if (error) result=error;
+    if (!result) q->task_events=c->descriptor;
+    else if (c->descriptor!=q->task_events) close(c->descriptor);
     if ((!result && c->operation==EPOLL_CTL_DEL) || (result && c->operation==EPOLL_CTL_ADD)) task_remove(q,i);
     else if (!result) {
         i->event=c->event; i->disabled=0; i->seen=(struct md_task_readiness_epoch){0};
         if (c->operation==EPOLL_CTL_ADD) i->domain=c->domain;
     }
     q->task_control=NULL; free(c); md_control_epoll_release(q);
+    return error;
 }
 void md_control_epoll_task_abandon(struct md_epoll_task_control *c) {
     if (!c) return;
     /* Native ctl may have committed before its caller vanished. A shared alias
-     * must not mistake that unknown result for an unchanged registration. */
+     * must not mistake that unknown result for an unchanged registration.
+     * Keep the prepared wake channel for ESTALE, not the unconfirmed interest. */
+    if (c->cold) {
+        md_control_epoll_admit_finish(c->queue,1);
+        c->cold=0;
+    }
     alias_lost(&c->queue->object);
     md_control_epoll_task_finish(c,-ECANCELED);
 }

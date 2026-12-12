@@ -48,6 +48,10 @@ Single-FD retirement and short close/mark/abandon ranges visit only the hash
 buckets intersecting that range. Collisions still check the full descriptor
 number; wide ranges and exec scan the table. Publication generations, loans,
 uncertain channels and last-reference callbacks use the same retirement path.
+If the completion of a flag-only change is lost, an origin with the requested
+flag already set (or already clear) remains valid: success and failure agree.
+Other affected flags remain uncertain; this rule does not apply to closure or
+replacement of the slot.
 Base and resident entry need no completion receipt for a close proven to have
 no slot metadata in a privately owned table. In a shared table, a resident
 duplicate can grant one local close of its exact unannotated result if no
@@ -148,6 +152,10 @@ The mapped request captures its identity under the file-table turn, without a
 temporary guest anchor. Current-thread cwd suffixes use the retained filesystem
 context; proc-root paths resolve through the selected guest root. `/proc/self`
 selects the group leader, while `/proc/thread-self` selects the calling thread.
+An open proc task directory retains the selected inode: the top-level TID
+and the task-group alias can have different inodes for the same live task.
+Reopening uses that directory and the registered task generation, not a path
+reconstructed from the PID. A recycled PID does not revive the old handle.
 An alias of a different thread's resources retains native lookup with unknown
 provenance; it never borrows the caller's annotations, even when the owners
 happen to be shared.
@@ -252,6 +260,13 @@ on a final errno such as EINTR. A denied replay retains the filter's action.
 Optional mapping-backing capture is omitted when its clone/sendmsg
 helpers would introduce additional calls after filter installation.
 
+The destination of a publication is part of the evidence. A kernel-assigned
+number (open, allocating dup, delivery without a fixed target) proves that
+the previous reservation no longer occupies the slot. A caller-selected
+target can replace a live file and gives no such proof. Annotating an
+existing file, including an inherited stream or an existing signal FD,
+does not replace it or consume a pending close-on-exec bit.
+
 `resource_order` provides an intrusive queue embedded independently in each
 file-table and filesystem-context owner. Typed adapters pin their resource through
 completion, including after its last task owner exits. The supervisor and
@@ -266,6 +281,34 @@ the same filesystem context. Cwd capture releases that turn once its directory
 identity and origin are retained, before filesystem execution or RPC send. Fork captures both
 resources at the kernel birth event; filesystem unshare holds both through its
 kernel result. Neither waits for child completion while retaining a turn.
+
+Without native `CLOSE_RANGE_CLOEXEC`, a shared multi-slot mark orders
+application `F_GETFD` against the entire journal, not just individual
+flag changes. The adapter borrows its existing use turn for each bounded
+`F_SETFD`, including restoration. Before the first write the table owner
+reserves a sparse recovery bitmap from the validated journal. A successful
+batch publishes its flags once; rollback keeps the prior metadata. If the
+writer dies during application, the table retains the flags until physical
+confirmation, replacement or close. Such slots cannot be delegated as
+untracked by a local close or duplicate view. For a split, the same turn spans validation
+and the kernel copy. Only a successful split releases the adapter to mark
+the new private table; the original never receives temporary marks.
+If another task is allocating a descriptor, the source owns that attempt.
+The running turn stages reservation marks in that table. A terminal receipt
+can identify an installed file even during staging; the mark is still
+invisible until commit and is discarded on rollback.
+The attempt also owns a single native result until retirement. After
+another allocator dies, an observed return can identify the surviving
+file before its adapter queues the final receipt. This is evidence for
+reads and copies, not permission to change a replaced slot. Waiting for
+the receipt while holding the table turn would block its delivery.
+The source turn spans the kernel copy. Reserve capacity before the copy,
+then select confirmed close-on-exec bits on successful completion, so
+allocator returns and deaths during the copy are visible. Apply the bits
+only to installed files in the private table; a hole must stay reusable
+without a stale flag.
+The [kernel contract](kernel-compatibility.md)
+describes the separate allocation checks and remaining restrictions.
 
 A zero-initialized caller-owned record is queued or immediately ready, then
 explicitly started. Completion follows the exact kernel result and its metadata
@@ -298,6 +341,24 @@ or this queue's existence. Close and replacement can release a native descriptio
 with blocking cleanup; complete peer-dependent progress for such native resources
 is not established by the short-operation fixtures.
 
+A kernel `accept4` can reserve a number in a shared table before installing
+the socket. An independent thread group must still get `EBUSY` from `dup3`
+into that number; a private fork must be able to reuse it. Preparing a newly
+published FD must not interrupt that accept. The shared table determines which
+groups need selector coverage. A compatible thread in the same group can
+install coverage even if it has a private file table. A task whose return
+is already owned can instead retain the missing requirements: the supervisor
+applies them at its observed kernel exit or the resident C adapter's next
+control message, before application code or a signal handler can use the FD.
+The adapter synchronizes only on demand and resubmits the unconsumed message,
+not the original operation. A released native continuation does not promise a
+receipt and is not eligible for this deferral.
+
+The `range-fork-*` cases distinguish a reserved slot from a published file,
+including copies of a shared table, a compatible sibling and reuse of a
+previously typed number. The signal and restart cases check the new FD
+inside the handler, before the interrupted or restarted accept returns.
+
 ### Kernel Publication Boundaries
 
 `ADDFD_FLAG_SEND` makes FD installation and the notification response atomic
@@ -309,8 +370,22 @@ description of the same inode is not detected by device/inode validation.
 A split ADDFD followed by a cancelled notification can leave an installed FD
 while the caller receives EINTR. A failed SEND is therefore not proof that no
 descriptor was installed, and rollback cannot blindly close a reusable FD number.
+For managed filesystem results with an exit checkpoint, the table owner
+publishes the annotation when ADDFD succeeds. After that it retains only the
+number to return, never an obligation to reinstall the FD. A failed gate
+can query that result before returning to guest code, even if a peer has
+already reused the slot. An unobserved notification has no such guarantee;
+the broker delegates the open before performing its filesystem effects.
 SCM_RIGHTS similarly installs received FDs before an application acknowledgement;
 the acknowledgement is not a shared-table publication barrier.
+
+Cold descriptor channels use the same distinction. Where atomic delivery is
+available, installing the endpoint and replying costs one ioctl. Otherwise
+the operation publishes the endpoint under its file-table turn before replying.
+A restart resends only the number; an interrupted caller can recover it only
+from that operation's confirmed installation, not from a channel cached in the
+table. If installation itself failed (for example, a full table), the caller
+receives the original error.
 
 The direct broker prepares the annotation before atomic ADDFD_SEND, publishes
 the returned FD number, then releases its table turn. An observed shared-table
@@ -322,7 +397,11 @@ search-permission check before offering the plan; their F_GETFL flags remain
 unchanged. Non-directories retain exact descriptor custody: reopening a procfs
 magic link would either open the link itself or lose NOFOLLOW. They keep the
 task-affine route, as do directories that cannot admit the extra search.
-An already matching O_PATH pin can be duplicated without another pathname lookup.
+A per-open origin can duplicate a known O_PATH result: dropping the origin
+while the guest still holds its FD does not close a second description.
+For a regular file or directory, the mount registry instead needs an independent
+path description. It can outlive the guest FD and must not postpone the guest's
+last close or retain its data locks.
 
 Task-affine RPC captures input origins under a short send turn. A launch-local
 exchange ID binds them to the authenticated actor and exact table; wire values

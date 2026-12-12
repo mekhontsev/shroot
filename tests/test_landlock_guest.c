@@ -24,7 +24,7 @@
     | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG \
     | LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO \
     | LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_MAKE_SYM)
-/* Deliberately exercise ABI 1: no requirement for a host kernel newer than 5.15. */
+/* Exercise guest ABI 1 independently of the host's native Landlock support. */
 #define HANDLED (READ_RIGHTS | WRITE_RIGHTS | LANDLOCK_ACCESS_FS_EXECUTE)
 
 static void expect_error(long result, int error) {

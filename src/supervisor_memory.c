@@ -256,17 +256,20 @@ void entry_fence_cancel(struct thread *t) {
 static void probe_complete(void *context, struct md_task_helper_result result) {
     struct probe_owner *owner=context;
     struct thread *t=owner->caller ? find_thread(owner->caller) : NULL;
-    struct stat st;
     long error=result.value;
     if (!error && result.descriptor<0) error=-EPROTO;
-    if (!error && fstat(result.descriptor,&st)) error=-errno;
-    if (!error && !S_ISDIR(st.st_mode)) error=-ENOTDIR;
-    if (result.descriptor>=0) close(result.descriptor);
+    SUPERVISOR_TRACE("PROBE helper capture pid=%d result=%ld descriptor=%d\n",
+        owner->caller,error,result.descriptor);
     if (t && t->probe==owner) {
+        if (!error) {
+            error=buffer_stage_rights(t,(struct md_fs_buffer_open){.fd=result.descriptor,.flags=O_PATH|O_CLOEXEC});
+            result.descriptor=-1;
+        }
         t->probe=NULL; t->kernel_stopped=1;
         buffer_capture(t,&owner->continuation);
         buffer_reply(t,error);
     }
+    if (result.descriptor>=0) close(result.descriptor);
     free(owner);
 }
 
@@ -283,7 +286,10 @@ static void probe_begin(struct thread *t, const struct user_pt_regs *regs) {
         error=md_task_helper_begin(helpers,t->pid,t->tgid,regs,&abi,t->memory,&t->fs.buffer,
             &request,probe_complete,owner);
     }
-    if (error) { free(owner); buffer_reply(t,error); }
+    if (error) {
+        SUPERVISOR_TRACE("PROBE helper admission pid=%d error=%d\n",t->pid,error);
+        free(owner); buffer_reply(t,error);
+    }
     else { t->probe=owner; t->kernel_stopped=0; }
 }
 
@@ -634,20 +640,8 @@ static int mapping_helper_start(struct thread *t) {
 int mapping_notification(struct thread *t,const struct seccomp_notif *q) {
     struct mapping_owner *owner=t->memory_op.mapping;
     if (!owner || !md_task_mapping_notification(&owner->direct,q)) return 0;
-    CHECK(owner->loan && md_fd_order_state(&owner->files)==MD_RESOURCE_ORDER_RUNNING);
-    struct seccomp_notif_addfd add={.id=q->id,.flags=SECCOMP_ADDFD_FLAG_SEND,
-        .srcfd=owner->request.source,.newfd_flags=O_CLOEXEC};
-    int number=ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add);
-    if (number<0) {
-        int error=errno;
-        if (error!=ENOENT) {
-            struct seccomp_notif_resp reply={.id=q->id,.error=-error};
-            CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
-        }
-    } else {
-        md_fd_origins_finish(&owner->delivery,number);
-        owner->loan->number=owner->direct.descriptor=number;
-    }
+    loan_publish(owner->loan,&owner->files,owner->request.source,q->id,&owner->delivery);
+    if (owner->loan->number>=0) owner->direct.descriptor=owner->loan->number;
     return 1;
 }
 

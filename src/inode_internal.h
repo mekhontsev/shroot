@@ -61,7 +61,7 @@ struct mdi_directory_check {
     int objects;
     char backing[33];
 };
-/* Borrowed O_PATH pins, scoped to one filesystem operation. Identity and type
+/* Borrowed directory FDs, scoped to one filesystem operation. Identity and type
  * cannot change while pinned; catalogue membership and permissions still can. */
 struct mdi_directory_pins {
     unsigned count;
@@ -145,6 +145,8 @@ struct mdi_location {
     struct mdi_node node, parent;
     char name[NAME_MAX+1];
     int exists, special, trailing;
+    /* fd+1 borrowed from this synchronous walk's caller; never retained by a birth. */
+    int parent_descriptor;
 };
 /* Optional final native-leaf capture. The caller owns fd on success; metadata
  * and identity come from that exact descriptor, never another pathname lookup. */
@@ -241,6 +243,7 @@ int mdi_open_permission(struct md_inode_store *, const struct mdi_node *, int fl
 int mdi_sticky(struct md_inode_store *, const struct mdi_location *);
 int mdi_sticky_as(struct md_inode_store *, const struct mdi_location *, const struct md_identity *);
 int mdi_metadata(struct md_inode_store *, const struct mdi_node *, uint32_t, uint32_t, mode_t);
+int mdi_copy_metadata(struct md_inode_store *,const struct mdi_node *to,const struct mdi_node *from,const struct stat *);
 int mdi_device_number(struct md_inode_store *, struct mdi_node *, dev_t);
 int mdi_file_capability(struct md_inode_store *, const struct mdi_node *, const void *, size_t);
 int mdi_acl_store(struct md_inode_store *, const struct mdi_node *, unsigned, const void *, size_t);

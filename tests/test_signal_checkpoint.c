@@ -74,7 +74,8 @@ __asm__(".text\n.balign 4\n.global replay_original\nreplay_original:\n"
 enum { BREAKPOINT, SINGLESTEP, SYSCALL, SECCOMP, SYSEMU, SYSEMU_CONTEXT,
     IGNORE=1, BLOCK=2, PROTECTED=4, FILTER=8,
     REPLAY=16, EXHAUSTED=32, PENDING=64, DENY_SKIP=128, EXTERNAL=256, SHARED=512,
-    TRACE=1024, DENY_GATE=2048, TRACE_SKIP=4096 };
+    TRACE=1024, DENY_GATE=2048, TRACE_SKIP=4096, TRACE_DEATH=8192, KILL_THREAD=16384,
+    UNTAGGED=32768 };
 struct report { int changed,mask_changed,delivered,progress; };
 static int control_mode=-1;
 static unsigned control_flags;
@@ -116,7 +117,7 @@ static void skipped_exit(pid_t pid) {
         resume(pid,PTRACE_SYSCALL,0);
         signal=stopped(pid);
     }
-    assert(signal==(SIGTRAP|0x80));
+    assert(signal==(control_flags&UNTAGGED ? SIGTRAP : SIGTRAP|0x80));
 }
 static void child(unsigned flags,struct report *out) {
     pid_t self=(pid_t)syscall(SYS_getpid);
@@ -143,6 +144,7 @@ static void child(unsigned flags,struct report *out) {
             BPF_STMT(BPF_RET|BPF_K,flags&TRACE ? SECCOMP_RET_TRACE : SECCOMP_RET_KILL_PROCESS),
             BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,UINT32_MAX,0,1),
             BPF_STMT(BPF_RET|BPF_K,flags&TRACE_SKIP ? SECCOMP_RET_TRACE|44
+                : flags&KILL_THREAD ? SECCOMP_RET_KILL_THREAD
                 : flags&DENY_SKIP ? SECCOMP_RET_KILL_PROCESS : SECCOMP_RET_ALLOW),
             BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getpgid,0,1),
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|ENOKEY),
@@ -215,10 +217,12 @@ static void checkpoint(pid_t pid,struct user_pt_regs saved,int mode) {
         assert(info.si_code==(mode==BREAKPOINT ? TRAP_BRKPT : TRAP_TRACE));
         return;
     }
-    assert(signal==(mode==SECCOMP ? SIGTRAP : SIGTRAP|0x80));
+    int untagged=control_flags&UNTAGGED;
+    assert(signal==(mode==SECCOMP || untagged ? SIGTRAP : SIGTRAP|0x80));
     struct ptrace_syscall_info info={0};
     assert(ptrace(PTRACE_GET_SYSCALL_INFO,pid,(void *)sizeof(info),&info)>0);
-    assert(info.op==(mode==SECCOMP ? PTRACE_SYSCALL_INFO_SECCOMP : PTRACE_SYSCALL_INFO_ENTRY)
+    if (untagged) assert(info.op==PTRACE_SYSCALL_INFO_NONE);
+    else assert(info.op==(mode==SECCOMP ? PTRACE_SYSCALL_INFO_SECCOMP : PTRACE_SYSCALL_INFO_ENTRY)
         && info.entry.nr==SYS_gettid);
     if (mode>=SYSEMU) return;
     int skip=-1; struct iovec io={&skip,sizeof(skip)};
@@ -227,7 +231,7 @@ static void checkpoint(pid_t pid,struct user_pt_regs saved,int mode) {
     resume(pid,PTRACE_SYSCALL,0);
     skipped_exit(pid);
     assert(ptrace(PTRACE_GET_SYSCALL_INFO,pid,(void *)sizeof(info),&info)>0);
-    assert(info.op==PTRACE_SYSCALL_INFO_EXIT);
+    assert(info.op==(untagged ? PTRACE_SYSCALL_INFO_NONE : PTRACE_SYSCALL_INFO_EXIT));
 }
 static void replay(pid_t pid,struct user_pt_regs saved,unsigned flags,const struct report *out) {
     const int signals[]={SIGUSR1,SIGTRAP};
@@ -298,7 +302,8 @@ static double run(int mode,unsigned flags,unsigned repetitions) {
     if (!pid) child(flags,out);
     assert(stopped(pid)==SIGSTOP);
     assert(!ptrace(PTRACE_SETOPTIONS,pid,NULL,
-        (void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
+        (void *)(uintptr_t)((flags&UNTAGGED ? 0 : PTRACE_O_TRACESYSGOOD)|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL
+            |(flags&TRACE_DEATH ? PTRACE_O_TRACEEXIT : 0))));
     struct user_pt_regs saved=registers(pid);
     uint64_t mask;
     assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(mask),&mask));
@@ -321,7 +326,16 @@ static double run(int mode,unsigned flags,unsigned repetitions) {
     int status;
     assert(waitpid(pid,&status,0)==pid);
     if (mode==SYSCALL && flags&DENY_SKIP && !(flags&EXTERNAL)) {
-        assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
+        if (flags&TRACE_DEATH) {
+            assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGTRAP
+                && (unsigned)status>>16==PTRACE_EVENT_EXIT);
+            unsigned long message;
+            assert(!ptrace(PTRACE_GETEVENTMSG,pid,NULL,&message));
+            assert(WIFSIGNALED(message) && WTERMSIG(message)==SIGSYS);
+            resume(pid,PTRACE_CONT,0);
+            assert(waitpid(pid,&status,0)==pid && (unsigned)status==message);
+        }
+        assert(!out->progress && WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
         assert(!munmap(out,sizeof(*out))); return 0;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status))
@@ -1105,7 +1119,8 @@ static int scalar_site(uintptr_t pc) {
     return checkpoint_site(pc) || pc==(uintptr_t)md_guest_fd_control_checkpoint+4
         || pc==(uintptr_t)md_guest_done_checkpoint+4;
 }
-static int scalar_entry(uintptr_t pc,unsigned long command) {
+static int scalar_entry(pid_t pid,uintptr_t pc,unsigned long command) {
+    assert(pid>0);
     if (pc==(uintptr_t)md_guest_fd_control_checkpoint+4) return md_fd_control_scalar(command);
     return checkpoint_site(pc) && (md_adapter_buffer_scalar(command) || md_fs_buffer_scalar(command));
 }
@@ -2178,6 +2193,12 @@ int main(int argc,char **argv) {
         run(SYSCALL,flags|FILTER|DENY_SKIP,1);
         run(SECCOMP,flags|DENY_GATE,1);
     }
+    /* With no TRACESYSGOOD the entry's original number selects TRACE;
+     * only the edited number selects the fatal action. */
+    for (unsigned flags=0;flags<8;++flags)
+        run(SYSCALL,FILTER|DENY_SKIP|TRACE_DEATH|(flags&1 ? PROTECTED : 0)
+            |(flags&2 ? KILL_THREAD : 0)|(flags&4 ? UNTAGGED|TRACE : 0),1);
+    puts("PASS fatal checkpoints: syscall exit precedes TRACEEXIT and terminal SIGSYS without user progress");
     for (int protected=0;protected<2;++protected)
         for (int tsync=0;tsync<2;++tsync)
             for (int negative=0;negative<2;++negative)
@@ -2254,7 +2275,7 @@ int main(int argc,char **argv) {
             for (int boundary=0;boundary<3;boundary+=2)
                 chained_native_replay(protected,0,writing,boundary,2,0,2,0);
     puts("PASS task injection admission: 8 controls; ENTRY/EXIT reconstruction never executes a cancelled syscall under KILL(-1)");
-    printf("PASS checkpoints: %u positive/control cases, 16 strict-filter rejection controls; uid=%u\n",cases,getuid());
+    printf("PASS checkpoints: %u positive/control cases, 24 strict-filter rejection controls; uid=%u\n",cases,getuid());
     if (costs) checkpoint_costs(native_skip);
     return 0;
 }

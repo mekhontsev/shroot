@@ -33,11 +33,14 @@ void test_fs_context(const char *base);
 void test_inode_view(const char *base);
 int test_transient_store_child(int argc, char **argv);
 void test_fs_anchor(const char *base);
+void test_fs_data_reopen(const char *base);
+void test_fs_mount_transport(const char *base);
 void test_user_namespace_fs(const char *base);
 void test_mount_alias(const char *base);
 void test_mount_policy(const char *base);
 int test_mount_policy_child(int argc, char **argv);
 void test_mount_graph(const char *base);
+void test_mount_publication(const char *base);
 int test_mount_graph_child(int argc, char **argv);
 void test_inode_custody(const char *base);
 int test_inode_custody_child(int argc, char **argv);
@@ -316,11 +319,12 @@ static void nested_mounts(const char *base) {
         assert(md_fs_mounts_open(&fs,overlapping,2)==-EXDEV && !fs.mounts);
         assert(descriptors()==before);
     }
-    struct md_view_mount partial={.source=open(source[0],O_PATH|O_CLOEXEC),.target=-1,.generation=17};
-    assert(partial.source>=0 && !md_mount_policy_set(&partial.policy,MD_MOUNT_READONLY));
+    struct md_view_mount partial={.generation=17};
+    assert(!md_mount_endpoint_take(&partial.source,open(source[0],O_PATH|O_CLOEXEC)));
+    assert(partial.source && !md_mount_policy_set(&partial.policy,MD_MOUNT_READONLY));
     assert(md_mount_policy_share(&partial.policy)>=0);
     md_view_mount_close(&partial);
-    assert(partial.source==-1 && partial.target==-1 && partial.detached && !partial.id && partial.generation==17);
+    assert(!partial.source && !partial.target && partial.detached && !partial.id && partial.generation==17);
     int reused=open(source[0],O_PATH|O_CLOEXEC); assert(reused>=0);
     md_view_mount_close(&partial);
     assert(fcntl(reused,F_GETFD)>=0); close(reused);
@@ -464,6 +468,24 @@ static void native_attributes(const char *base) {
     puts("PASS host bind attributes: filtered size, exact buffer, path/FD parity and untouched host labels");
 }
 int main(int argc, char **argv) {
+    if (argc==3 && !strcmp(argv[1],"--mount-lifetimes")) {
+        assert(!mkdir(argv[2],0700));
+        test_mount_publication(argv[2]);
+        test_mount_copy(argv[2]);
+        return 0;
+    }
+    if (argc==3 && !strcmp(argv[1],"--mount-transport")) {
+        assert(!mkdir(argv[2],0700)); test_fs_mount_transport(argv[2]); return 0;
+    }
+    if (argc==3 && !strcmp(argv[1],"--data-reopen")) {
+        assert(!mkdir(argv[2],0700)); test_fs_data_reopen(argv[2]); return 0;
+    }
+    if (argc==3 && !strcmp(argv[1],"--fs-anchor")) {
+        assert(!mkdir(argv[2],0700)); test_fs_anchor(argv[2]); return 0;
+    }
+    if (argc==3 && !strcmp(argv[1],"--fs-control")) {
+        assert(!mkdir(argv[2],0700)); test_fs_control(argv[2]); return 0;
+    }
     if (argc==3 && !strcmp(argv[1],"--provider-tables")) {
         assert(!mkdir(argv[2],0700)); provider_mount_tables(argv[2]); return 0;
     }

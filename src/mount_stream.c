@@ -56,8 +56,7 @@ static int decision_read(int fd, unsigned *out) {
     if (!r) *out=state;
     return r;
 }
-int md_mount_stream_read(int reader, uint64_t *revision, int **rights, unsigned *count,int *settled) {
-    if (!rights || *rights || !count) return -EINVAL;
+static int snapshot(int reader,uint64_t *sequence,uint64_t *revision,int **rights,unsigned *count,int *settled) {
     struct publication p={0};
     unsigned received=0; int parts[3]={-1,-1,-1};
     long n=md_fs_peek_fds(reader,&p,sizeof(p),parts,3,&received);
@@ -68,9 +67,9 @@ int md_mount_stream_read(int reader, uint64_t *revision, int **rights, unsigned 
     unsigned selected=state==1 ? 0 : 1;
     unsigned size=selected ? p.previous_count : p.count;
     int *fds=NULL;
-    if (!r && !(fds=calloc(size,sizeof(int)))) r=-ENOMEM;
-    if (!r) r=md_fd_bundle_peek(parts[selected],size,fds);
-    if (r && selected && received==3) {
+    if (!r && rights && !(fds=calloc(size,sizeof(int)))) r=-ENOMEM;
+    if (!r && rights) r=md_fd_bundle_peek(parts[selected],size,fds);
+    if (r && rights && selected && received==3) {
         unsigned current=0;
         int checked=decision_read(parts[2],&current);
         if (!checked && current==1) {
@@ -84,19 +83,26 @@ int md_mount_stream_read(int reader, uint64_t *revision, int **rights, unsigned 
     for (unsigned i=0;i<received;++i) close(parts[i]);
     if (r) free(fds);
     else {
-        *rights=fds; *count=size; *revision=selected ? p.previous : p.revision;
+        if (sequence) *sequence=p.sequence;
+        if (rights) { *rights=fds; *count=size; }
+        *revision=selected ? p.previous : p.revision;
         if (settled) *settled=state!=0;
     }
     return r;
+}
+int md_mount_stream_read(int reader, uint64_t *revision, int **rights, unsigned *count,int *settled) {
+    if (!revision || !rights || *rights || !count) return -EINVAL;
+    return snapshot(reader,NULL,revision,rights,count,settled);
 }
 struct pending { struct publication header; int next, previous; uint64_t sequence; };
 static int prepare(const struct md_mount_stream_change *c,int transaction,struct pending *p) {
     if (c->writer<0) return -EPERM;
     if (c->previous==UINT64_MAX || !c->count || c->count>=MD_MOUNT_GRAPH_FDS) return -EOVERFLOW;
-    int r=c->previous ? md_mount_stream_revision(c->reader,&p->sequence) : 0;
-    if (!r && p->sequence==UINT64_MAX) r=-EOVERFLOW;
     uint64_t revision=0; int *old=NULL; unsigned count=0; int settled=0;
-    if (!r && c->previous) r=md_mount_stream_read(c->reader,&revision,&old,&count,&settled);
+    /* A single writer validates the selected revision but never needs the old
+     * payload. Only multi-stream commits stage an independent rollback copy. */
+    int r=c->previous ? snapshot(c->reader,&p->sequence,&revision,transaction ? &old : NULL,&count,&settled) : 0;
+    if (!r && p->sequence==UINT64_MAX) r=-EOVERFLOW;
     if (!r && c->previous && (revision!=c->previous || !settled)) r=-ESTALE;
     if (!r && transaction && !c->previous) r=-EINVAL;
     if (!r && transaction) r=md_fd_bundle_pack(old,count,&p->previous);

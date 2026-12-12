@@ -9,6 +9,7 @@
 #include "proc_paths.h"
 #include "interception.h"
 #include "adapter_buffer.h"
+#include "fs_buffer.h"
 #include "cooperative_channel.h"
 #include "svc_runtime.h"
 #include <errno.h>
@@ -22,17 +23,6 @@ char md_bootstrap[PATH_MAX];
 char md_executable[PATH_MAX];
 static struct md_process_image process_image;
 static struct md_socket_routes connections;
-
-static int descriptor_number(const char *number) {
-    if (!*number) md_die("missing image descriptor", -EINVAL);
-    unsigned long value = 0;
-    for (; *number; ++number) {
-        if (*number < '0' || *number > '9' || value > (2147483647UL - (*number - '0')) / 10)
-            md_die("invalid image descriptor", -EINVAL);
-        value = value * 10 + (unsigned)(*number - '0');
-    }
-    return (int)value;
-}
 
 void md_boot(uintptr_t *kernel_stack) {
     size_t argc = *kernel_stack;
@@ -50,7 +40,7 @@ void md_boot(uintptr_t *kernel_stack) {
         md_die("invalid page size", -EINVAL);
     md_cooperative_init();
     if (!md_launch_identity(RAW0(getuid), RAW0(geteuid), RAW0(getgid), RAW0(getegid)))
-        md_die("guest runtime requires the selected shell or root identity", -EACCES);
+        md_die("unsupported host identity or capabilities", -EACCES);
     if (argc == 2 && md_equal(argv[1], "--probe")) {
         long process = RAW2(pidfd_open, RAW0(getpid), 0);
         if (process < 0) md_die("probe pidfd_open", process);
@@ -60,7 +50,7 @@ void md_boot(uintptr_t *kernel_stack) {
         check = RAW2(prctl, PR_SET_CHILD_SUBREAPER, 1);
         if (check < 0) md_die("probe child subreaper", check);
         check = RAW4(faccessat2, AT_FDCWD, "/proc/self/exe", 1, MD_AT_EACCESS);
-        if (check < 0) md_die("probe faccessat2", check);
+        if (check < 0) md_die("probe executable access", check);
         long memory = RAW6(mmap, 0, md_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (memory < 0) md_die("probe memory", memory);
         check = RAW3(mprotect, memory, md_page_size, PROT_READ | PROT_EXEC);
@@ -73,31 +63,30 @@ void md_boot(uintptr_t *kernel_stack) {
         register long output __asm__("x1") = 0;
         __asm__ volatile("svc #0" : "+r"(result) : "r"(number), "r"(output) : "memory", "cc");
         if (result != -EBADF) md_die("probe external syscall dispatch", -EIO);
-        check=md_adapter_buffer_install();
-        if (check<0) md_die("probe atomic descriptor publication",check);
-        check=md_adapter_buffer_take();
-        if (check<0) md_die("probe mapped request lease",check);
+        long frame=md_adapter_buffer_take();
+        if (frame<0) md_die("probe mapped request lease",frame);
         check=md_guest_buffer_control(MD_BUFFER_PROBE,0,0);
+        long published=check<0 ? check : md_adapter_receive_fd((void *)frame,O_CLOEXEC,MD_FS_BUFFER_RIGHTS_BEGIN);
         long released=md_adapter_buffer_release();
         if (check<0) md_die("probe private-table helper",check);
+        if (published<0) md_die("probe application descriptor publication",published);
         if (released<0) md_die("probe mapped request release",released);
+        struct stat st;
+        check=RAW2(fstat,published,&st);
+        if (check<0 || !S_ISDIR(st.st_mode)) md_die("probe published directory",check<0 ? check : -ENOTDIR);
+        check=RAW3(fcntl,published,F_GETFD,0);
+        if (check!=FD_CLOEXEC) md_die("probe published descriptor flags",check<0 ? check : -EIO);
+        check=RAW1(close,published);
+        if (check<0) md_die("probe close published descriptor",check);
         const char message[] = "shroot: aarch64 syscall adapter ready\nmachine-entry=1\n";
         RAW3(write, 1, message, sizeof(message) - 1);
         RAW1(exit_group, 0);
     }
     int inherited = argc > 1 && md_equal(argv[1], "--resume");
     unsigned root_arg = inherited ? 2 : 1;
-    int program_fd = -1, interpreter_fd = -1;
-    int retained=0, retained_loader=0, retained_execfd=0;
+    int retained_loader=0, retained_execfd=0;
     const char *execfn = NULL;
     const char *object = "";
-    if (inherited && root_arg<argc && md_equal(argv[root_arg],"--retained-images")) {
-        retained=1; ++root_arg;
-    }
-    if (inherited && root_arg + 1 < argc && md_equal(argv[root_arg], "--program-fd")) {
-        program_fd = descriptor_number(argv[root_arg + 1]);
-        root_arg += 2;
-    }
     if (inherited && root_arg + 1 < argc && md_equal(argv[root_arg], "--program-object")) {
         object = argv[root_arg + 1];
         if (md_length(object) != 32) md_die("invalid image identity", -EINVAL);
@@ -106,14 +95,10 @@ void md_boot(uintptr_t *kernel_stack) {
                 md_die("invalid image identity", -EINVAL);
         root_arg += 2;
     }
-    if (inherited && root_arg + 1 < argc && md_equal(argv[root_arg], "--interpreter-fd")) {
-        interpreter_fd = descriptor_number(argv[root_arg + 1]);
-        root_arg += 2;
-    }
-    if (retained && root_arg<argc && md_equal(argv[root_arg],"--retained-loader")) {
+    if (inherited && root_arg<argc && md_equal(argv[root_arg],"--retained-loader")) {
         retained_loader=1; ++root_arg;
     }
-    if (retained && root_arg<argc && md_equal(argv[root_arg],"--retained-execfd")) {
+    if (inherited && root_arg<argc && md_equal(argv[root_arg],"--retained-execfd")) {
         retained_execfd=1; ++root_arg;
     }
     if (inherited && root_arg + 1 < argc && md_equal(argv[root_arg], "--execfn")) {
@@ -173,29 +158,12 @@ void md_boot(uintptr_t *kernel_stack) {
     struct md_command command;
     if (!execfn) execfn = argv[root_arg + 1];
     if (inherited) {
-        if (retained) {
-            long fd=RAW3(prctl,MD_GUEST_MAP_IMAGE,0,MD_IMAGE_TAKE_PROGRAM);
-            if (fd<0) md_die("receive prepared program",fd);
-            program_fd=(int)fd;
-            if (retained_loader) {
-                fd=RAW3(prctl,MD_GUEST_MAP_IMAGE,0,MD_IMAGE_TAKE_LOADER);
-                if (fd<0) md_die("receive prepared loader",fd);
-                interpreter_fd=(int)fd;
-            }
-        }
-        if (program_fd < 0 || program_fd == interpreter_fd) md_die("invalid prepared images", -EINVAL);
-        if ((!namespace && *object) || (namespace && !*object && !retained))
-            md_die("missing prepared object identity", -EINVAL);
+        if (!namespace && *object) md_die("unexpected prepared object identity", -EINVAL);
         r=md_command_arguments(&command,argv[root_arg+1],argv+root_arg+2);
         if (r<0) md_die("guest arguments",r);
         memset(command.object, 0, sizeof(command.object));
         md_copy(command.object, sizeof(command.object), object);
-        command.fd = program_fd; command.interpreter_fd = interpreter_fd;
-        if (retained_execfd) {
-            long binary=RAW3(prctl,MD_GUEST_MAP_IMAGE,0,MD_IMAGE_TAKE_EXECFD);
-            if (binary<0) md_die("receive binary descriptor",binary);
-            command.execfd=(int)binary;
-        }
+        r=md_command_take_images(&command,retained_loader,retained_execfd);
     } else if (namespace) r=md_command_initial(&md_files,&command,argv[root_arg+1],argv+root_arg+1);
     else r = md_command_prepare(&md_files, &command, argv[root_arg + 1], argv + root_arg + 1, NULL, 0);
     if (r < 0) md_die("prepare guest program", r);
@@ -211,7 +179,7 @@ void md_boot(uintptr_t *kernel_stack) {
     memcpy(process_image.executable_object, command.object, sizeof(command.object));
     process_image.executable_path = md_executable;
     struct md_image program;
-    r = namespace && (!inherited || retained) ? 0 : md_interception_map_image((int)fd);
+    r = namespace || inherited ? 0 : md_interception_map_image((int)fd);
     if (!r) r = md_elf_load((int)fd, 0, &program);
     if (r < 0) md_die("map guest program", r);
     struct md_image image = {.entry = program.entry};

@@ -9,6 +9,9 @@ struct md_fd_mutation {
     long nr;
     unsigned long args[3];
 };
+/* These argument combinations cannot mutate any slot. Leave the observed
+ * return value to the kernel and its policy, including for invalid requests. */
+int md_fd_mutation_impossible(long nr,unsigned first,unsigned second,unsigned flags);
 /* Cold admission for a mutation that can remove or change an operation-owned
  * slot in this exact table. 1 retains the conflicting loan; 0 does not require
  * rendezvous. Copy-on-unshare/exec affect another table, not its live waiters.
@@ -17,6 +20,8 @@ int md_fd_mutation_loan(const struct md_fd_order *,long nr,const unsigned long a
         int *number,struct md_fd_loan **);
 int md_fd_mutation_prepare(struct md_fd_origins *, long nr,
         const unsigned long args[6], struct md_fd_mutation *);
+/* Linux releases a valid slot before reporting close's late IO errors. */
+int md_fd_close_committed(long result);
 int md_fd_mutation_finish(struct md_fd_mutation *, struct md_fd_origins *, long result);
 int md_fd_mutation_finish_closed(struct md_fd_mutation *,struct md_fd_origins *,long result,struct md_fd_closed *);
 int md_fd_mutation_commit(struct md_fd_mutation *,struct md_fd_origins *,long result,struct md_fd_closed *,

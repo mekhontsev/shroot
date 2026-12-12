@@ -5,7 +5,7 @@
 Install a distribution from an OCI image or rootfs archive, then run its
 unmodified binaries on the host kernel. On Android, Shroot runs under an app's
 own UID (including Termux) or Android Shell; on ARM64 Linux, it runs as your
-normal user. Both need a [Linux 5.15 or newer kernel](kernel-compatibility.md).
+normal user. Both need a [Linux 5.10 or newer kernel](kernel-compatibility.md).
 Workloads include systemd, sandboxed Chromium and k3s.
 
 Shroot stands for *Supervisor-Hosted Root*. Here, *root* means the root of the

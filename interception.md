@@ -76,16 +76,18 @@ worker under the captured identity, root, cwd and mount view. Descriptor exec
 captures the actual input OFD, including protected callers; no private image FD
 is installed into the old guest table during preparation. The supervisor retains
 both completed images while the guest constructs argv and enters real kernel exec.
-The new bootstrap takes each lease with ADDFD_SEND
-after kernel file-table separation, validates the load segments and maps them
-without reopening filenames or reparsing the command. Failed exec or task loss
+After exec separates the file table, the bootstrap takes each lease through
+[private-table FD delivery](kernel-compatibility.md#syscall-entry-and-fd-publication),
+validates and maps the load segments without reopening filenames or reparsing
+the command. Failed exec or task loss
 releases the leases; nonleader exec transfers them to the resulting task identity.
 Program publication also prepares logical exec credentials from that same retained
 image. The final entry checkpoint registers actual mappings from those retained
 backings, commits credentials, updates both live and proc-snapshot auxv, and
 enters the loader. Secure entry publishes logical dumpability at the same
-checkpoint. Neither entry needs a separate image-admission or entry notification;
-atomic descriptor publication, noexec, set-ID and application-filter checks remain.
+checkpoint. Neither entry needs a separate image-admission or entry notification.
+Bootstrap FD installations must be acknowledged before entry; noexec, set-ID and
+application-filter checks remain.
 The kernel's saved vector still describes the bootstrap, so `PR_GET_AUXV`
 and `/proc/self/auxv` both read the saved guest image; multicall programs
 therefore see the guest invocation in `AT_EXECFN`. Proc ends at `AT_NULL`.
@@ -187,11 +189,15 @@ supplies its admitted logical call. Admission requires a running file-table
 turn, sole task ownership and explicit native-data provenance. Unknown,
 provider-backed, provisional and uncertain FDs, shared tables and debugger
 execution retain their owners. The table turn ends before potentially blocking
-IO. Base resumes the untouched kernel call; under an application filter its
-blocking continuation retains an exit observer so TSYNC does not interrupt and
-re-admit the operation under a newer policy. Resident entry transfers it to the
-terminal native journal without another ptrace entry/exit. Unselected native IO
-and unfiltered Base IO are unchanged.
+IO. Base resumes the untouched kernel call. A filtered blocking call retains
+a syscall-exit observer when another thread could synchronize policy (TSYNC)
+and cause re-admission under a newer policy. A sole address-space owner needs
+no observer: it cannot gain a thread-group peer while blocked. If terminal
+events are enabled, the observer checks that SIGKILL has not replaced the
+collected syscall stop with an unreported exit event before resuming the task.
+Resident entry transfers the call to the terminal native journal without
+another ptrace entry/exit. Unselected native IO and unfiltered Base IO are
+unchanged.
 Poll and pselect can similarly resume at their original syscall when an ordered
 table snapshot contains no potential readiness providers. A maintained provider
 count avoids scanning the FD table or copying the vector for this decision.
@@ -281,9 +287,9 @@ An internal FD-admission notification may wait with application signals shielded
 After requesting a real quiescence interrupt, the coordinator answers an
 unpublished internal token with a reserved retry value outside Linux's errno
 range. The common admission gate retries only that token after the kernel stop;
-ordinary `EINTR` and application operations are not replayed. Atomic ADDFD_SEND
-invalidates an already published token, so a competing barrier cannot duplicate
-its FD. Both queued and newly arriving notifications follow this protocol.
+ordinary `EINTR` and application operations are not replayed. Atomic SEND
+consumes the token at installation. With split delivery the owner records the
+installed number before replying, so a retry cannot duplicate the FD.
 Epoll capture/loan admission uses the original wait syscall and all six original
 arguments at the notification gate. The supervisor validates that identity and
 the live capture/loan owner; application filters still decide the call. This
@@ -425,14 +431,13 @@ an unrelated metadata request must not block a mapping owner's worker-pause
 acknowledgement. Native loader validation remains a native `fstat`; guest metadata
 uses the shared filesystem provider.
 
-The same address-space owner retains shared adapter buffers. Namespace
-bootstrap obtains a size-sealed memfd through ADDFD_SEND, maps it and closes the
-setup FD before entering the guest image. Setup occurs once per fresh exec, not
-per call; its file table is private after kernel exec. Fork retains the shared
+The same address-space owner retains shared adapter buffers. Once per exec,
+the bootstrap obtains a size-sealed memfd through ADDFD in its private table,
+maps it and closes the setup FD before guest entry. This installation selects
+atomic or split delivery for the broker. Fork retains the shared
 allocator and inherited mapping, preventing overlapping leases between parent
 and child. Exec creates an independent pool; outstanding workers retain old
-storage until completion. The pool has 32 page-rounded response slots, allocated
-only for namespace execution, not direct-rootfs launches.
+storage until completion. The pool has 32 page-rounded response slots.
 Eight inline cooperative-channel slots and demand-mapped channel blocks cannot
 consume response or control capacity. They are leased lazily and returned on
 task retirement.
@@ -517,15 +522,14 @@ to fstat, whose existing notification route carries the pending result. Seccomp'
 post-TRACE recheck delivers it without executing fstat or interpreting its
 arguments as a metadata request. The broker first matches the exact task,
 architecture, syscall, original PC and all six original arguments, including
-ARM64's preserved orig_x0. The application's general registers, PC, stack and
-flags remain untouched; no guest instruction or signal-mask change is needed.
-The syscall-exit stop remains the completion boundary. A confirmed broker reply
-supplies its result without another register read or restoration. Unconfirmed
-delivery reads the stopped kernel result instead. This removes three ptrace
-requests per successful direct open, not the exit stop or table-order barrier.
-Cancelled admission retries only the retained FD through the signal-shielded
-gate, never the completed mutation. Final CLOEXEC belongs to atomic ADDFD_SEND;
-there is no follow-up fcntl. Results needing
+ARM64's preserved orig_x0. Admission preserves the application's registers,
+PC, stack and flags; no guest instruction or signal-mask change is needed.
+The syscall-exit stop remains the completion boundary. A confirmed atomic reply
+saves three ptrace requests per successful direct open. With split delivery,
+the supervisor checks the return register and restores the installed FD number
+if the reply was interrupted. If cancellation precedes installation, the
+signal-shielded gate retries only FD admission, never the completed mutation.
+ADDFD applies the requested CLOEXEC flag without a follow-up fcntl. Results needing
 selectors, caller-side opening or anchor transfer retain the full delivery adapter;
 both paths release their lease at the terminal acknowledgement.
 The broker's per-syscall notification counts include this fstat carrier;
@@ -563,12 +567,13 @@ anonymous nofollow sources return the retained result through SCM_RIGHTS on the
 table-owned channel, without repeating the filesystem lookup.
 
 Mapped creation, temporary-file, ACL/xattr, mount-table and prepared-image results
-use atomic ADDFD_SEND for their data FD. The provider retains the original open
-description until release. The destination table turn orders kernel delivery and
-allocation-free origin publication; it does not cover worker execution or guest
-data IO. A cancelled notification installs nothing, while a successful ioctl
-publishes even if the receiving task dies immediately. Delivery consumes only the
-result slot and does not add a guest service FD.
+use [ADDFD publication](kernel-compatibility.md#syscall-entry-and-fd-publication)
+for their data FD. The provider retains the original open description until
+release. The destination table turn orders installation and allocation-free
+origin publication, not worker execution or guest data IO. Atomic SEND combines
+installation and reply. Otherwise the owner commits the FD and its origin before
+replying. If that reply is cancelled, the receiver recovers the installed number
+without reinstalling the FD. Delivery consumes only the result slot.
 
 Before resuming that receiver, the supervisor registers its completed result in
 the broker's indexed task record. The namespace worker admits the exact task,
@@ -579,8 +584,7 @@ unregistered result-purpose notification is rejected.
 Only table-blocked admissions enter the readiness list. The broker pins the
 table/origin and borrows the completed source until synchronous retirement,
 which precedes provider release on acknowledgement, cancellation and exec.
-Interrupted admissions retry delivery of that same result, never the filesystem
-operation. Nondumpable and application-filtered callers use the same contract;
+Nondumpable and application-filtered callers use the same contract;
 O_PATH/SCM_RIGHTS and task-affine results retain their respective transport.
 For a completed open observed at a signal-delivery stop, signal custody transfers
 to the retained queue only after buffer/result admission succeeds. If admission
@@ -667,8 +671,9 @@ Inherited shared bytes are not isolation between mutually hostile guest processe
 ### Descriptor Channels
 
 `fd_channel` owns both receive queues of a seqpacket pair in the supervisor.
-A file table acquires its CLOEXEC endpoint lazily via atomic ADDFD_SEND when
-protected input export or a result-rights transfer needs it.
+A file table acquires its CLOEXEC endpoint on the first protected input export
+or result-rights transfer. Without atomic SEND, a retry returns the endpoint
+number recorded by that admission, not a new FD.
 Sparse descriptor metadata follows its aliases
 through dup, close/range, fork, unshare and exec. The file-table turn covers
 export, not worker execution. Each message is bound to its retained channel,
@@ -735,14 +740,16 @@ its shared kernel position. Enumeration retains a separate delivery contract.
 namespace worker, alongside adapter RPC. The worker alone owns SQLite and the
 sealed-image catalogue; `fs_engine.c` also dispatches shared-buffer requests. Eligible notifications
 copy paths page by page, retain exact-task descriptors and validate notification
-IDs before execution and result publication. Successful opens use atomic ADDFD
-plus response. The optional kernel synchronous-wakeup hint changes scheduling
-only; unsupported kernels retain normal notification delivery.
-Eligible opens, including create/truncate and fsopen, retain their completed
-result through atomic publication. If notification cancellation wins, the
-supervisor adopts the same FD, origin and provider completion without repeating
-the operation. A kernel restart can occur without a signal-delivery stop in that
-thread; the broker therefore retains a handoff barrier until the stopped receiver
+IDs before execution and result publication. The optional kernel synchronous-wakeup
+hint changes scheduling only; unsupported kernels retain normal notification delivery.
+
+Direct worker FD replies require atomic SEND. With split delivery, the broker
+delegates an open before execution unless it can retain the result. For opens
+it owns, including create/truncate and fsopen, final errors need only a scalar
+reply. With split delivery or if cancellation wins before atomic installation,
+the supervisor takes the same FD, origin and provider completion without
+repeating the open. A kernel restart can occur without a signal-delivery stop;
+the broker therefore retains a handoff barrier until the stopped receiver
 acknowledges custody. Repeated notifications delegate to that retained result,
 not another execution. Scalar mutations still complete under the task-affine
 signal shield: successful NOTIF_SEND alone is not a consumption acknowledgement.
@@ -981,8 +988,9 @@ The supervisor first attempts kernel remote-memory/descriptor access. A
 host permission denial retains the task-affine fallback, which exports a
 retained descriptor through SCM_RIGHTS,
 uses notification ADDFD and resumes a bounded copy at the original call site.
-Instruction-only copy faults return EFAULT. Notification IDs are checked when
-replying; cancellation invalidates pending work rather than authorizing a replay.
+Instruction-only copy faults return EFAULT. Replies check the notification ID.
+If a retained-directory open installed an FD before its separate reply was
+cancelled, the return checkpoint supplies that number without reopening the path.
 
 Filesystem service authorization remains based on the real executor UID, not
 the browser's seccomp domain. Same-site filtering alone is not a complete

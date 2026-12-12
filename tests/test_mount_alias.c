@@ -39,7 +39,7 @@ static void captured_lifetime(struct md_filesystem *fs, const char *parent) {
         assert(fs->mounts->tree->objects==objects && descriptors()==before+2);
         assert(!md_fs_anchor_check_fd(origin,md_fs_anchor_fd(origin)));
         assert(!md_fs_anchor_check_fd(origin,r.fd));
-        assert(md_fs_anchor_check_fd(origin,fs->mounts->tree->mounts[0].source)==-ESTALE);
+        assert(md_fs_anchor_check_fd(origin,md_mount_fd(fs->mounts->tree->mounts[0].source))==-ESTALE);
         assert(!write(r.fd,"",0) && !unlink(path));
         int fd=r.fd;
         r=call(fs,MD_FS_FSTAT,NULL,fd,origin,0,NULL,0,NULL);
@@ -122,7 +122,7 @@ static void file_aliases(struct md_filesystem *fs, const char *path, int reverse
     assert(md_view_same(&x,&y));
     struct md_fs_location root;
     assert(md_fs_root_capture(fs,fds[0],origin[0],&root)==-ENOTDIR);
-    assert(md_fs_root_capture(fs,fs->mounts->tree->mounts[0].source,origin[0],&root)==-ESTALE);
+    assert(md_fs_root_capture(fs,md_mount_fd(fs->mounts->tree->mounts[0].source),origin[0],&root)==-ESTALE);
     for (unsigned i=0;i<2;++i) {
         struct md_fs_result r=call(fs,MD_FS_FSTAT,NULL,fds[i],origin[i],0,NULL,0,NULL);
         assert(!r.error && r.info.mount_id==fs->mounts->tree->mounts[i].id);
@@ -216,7 +216,7 @@ void test_mount_alias(const char *base) {
     /* Construct a duplicated bind source before exposing the view. Public
      * launch admission still rejects this until FD provenance is connected. */
     struct md_view_mount *rw=&fs.mounts->tree->mounts[0], *ro=&fs.mounts->tree->mounts[1];
-    close(ro->source); ro->source=fcntl(rw->source,F_DUPFD_CLOEXEC,3); assert(ro->source>=0);
+    md_mount_endpoint_release(ro->source); ro->source=md_mount_endpoint_retain(rw->source);
     ro->native=rw->native;
     captured_lifetime(&fs,host[0]);
     native_open_plans(&fs,host[0]);

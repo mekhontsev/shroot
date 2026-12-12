@@ -68,7 +68,7 @@ static int create_node(struct md_inode_store *s, int dirfd, const char *path,
             && !md_identity_capable(s->identity,CAP_MKNOD)) r=-EPERM;
     if (!r) r=mdi_landlock(s,&loc.parent,NULL,md_landlock_make_access(kind));
     if (!r && kind==S_IFREG) {
-        int result=mdi_leaf_mknod(s,&loc.parent,loc.name,mode);
+        int result=mdi_leaf_mknod(s,&loc,mode);
         if (result!=-EOPNOTSUPP) return mdi_finish(s,result);
     }
     if (!r) r=mdi_write(s);
@@ -196,19 +196,22 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     int r = mdi_begin(s, 0);
     if (r) return r;
     struct mdi_location loc;
-    enum mdi_follow follow=create && (flags&O_EXCL) ? MDI_ENTRY : flags&O_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW;
+    int exclusive=create && (flags&O_EXCL);
+    enum mdi_follow follow=exclusive ? MDI_ENTRY : flags&O_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW;
     struct mdi_path_pin pin={.fd=-1};
     int regular_error=!create && (flags&O_DIRECTORY) ? -ENOTDIR
         : !create && (flags&(O_WRONLY|O_RDWR)) && mdi_readonly(s) ? -EROFS : 0;
     if ((flags&O_TRUNC) && !(flags&MD_O_ACCMODE)) regular_error=0;
-    r=native_plan || regular_error ? mdi_walk_pinned(s,dirfd,path,follow,!!create,resolve,&loc,&pin,regular_error)
+    /* Exclusive creation can only open a new inode. Pinning a conflicting
+     * leaf would consume a worker FD and may emit spurious watch events. */
+    r=(native_plan && !exclusive) || regular_error ? mdi_walk_pinned(s,dirfd,path,follow,!!create,resolve,&loc,&pin,regular_error)
         : mdi_walk_resolved(s,dirfd,path,follow,!!create,resolve,&loc);
     int fd=pin.fd;
     /* The selected provider owns data-open semantics. Do not reject this
      * inode endpoint combination before discovering a mount crossing. */
     if (!r && (flags&O_TRUNC) && !(flags&MD_O_ACCMODE)) r=-EINVAL;
     if (!r && create && loc.trailing) r = -EISDIR;
-    if (!r && create && (flags & O_EXCL) && loc.exists) r = -EEXIST;
+    if (!r && exclusive && loc.exists) r = -EEXIST;
     if (!r && !loc.exists) {
         if (native_plan && !birth) return mdi_finish(s,-EXDEV);
         r=birth_permission(s,&loc,flags);
@@ -230,7 +233,7 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
             return fd;
         }
         if (!r) {
-            fd=mdi_leaf_create(s,&loc.parent,loc.name,flags,mode);
+            fd=mdi_leaf_create(s,&loc,flags,mode);
             if (fd!=-EOPNOTSUPP) {
                 r=mdi_finish(s,fd<0 ? fd : 0);
                 if (r && fd>=0) close(fd);
@@ -370,7 +373,7 @@ int md_inode_unlink(struct md_inode_store *s, int dirfd, const char *path, int f
     if (!r) r=mdi_landlock(s,&loc.parent,NULL,loc.node.kind==S_IFDIR ? MD_LL_REMOVE_DIR : MD_LL_REMOVE_FILE);
     if (!r) r=mdi_super_preserve_writer(s,&loc.node);
     if (!r && loc.node.native) {
-        int directory=mdi_directory_pin(s,&loc.parent);
+        int directory=loc.parent_descriptor-1;
         r=unlinkat(directory<0 ? s->objects : directory,
             directory<0 ? loc.node.backing : loc.name,0) ? -errno : 0;
         return mdi_finish(s,r);
@@ -436,7 +439,7 @@ int md_inode_rename(struct md_inode_store *s, int sourcefd, const char *source,
         int n=snprintf(target,sizeof(target),"%s/%s",b.parent.backing,b.name);
         if (n<0 || (size_t)n>=sizeof(target)) r=-ENAMETOOLONG;
         else {
-            int from=mdi_directory_pin(s,&a.parent),to=mdi_directory_pin(s,&b.parent);
+            int from=a.parent_descriptor-1,to=b.parent_descriptor-1;
             r=(int)md_host_rename(from<0 ? s->objects : from,from<0 ? a.node.backing : a.name,
                     to<0 ? s->objects : to,to<0 ? target : b.name,flags);
         }

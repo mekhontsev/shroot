@@ -12,6 +12,7 @@ struct md_notification_result {
     struct md_fd_install install;
     struct seccomp_data call;
     int source, active, delivered, pending;
+    int checked_install, installed;
     int listener;
     uint64_t notification;
     long value;
@@ -33,6 +34,10 @@ int md_notification_result_matches(const struct md_notification_result *,const s
 /* Only queued descriptor publication can yield to a competing table owner.
  * The provider retains its completed result across notification cancellation. */
 int md_notification_result_queued(const struct md_notification_result *);
+/* A checked receiver observes its syscall exit or reconciles a failed gate
+ * before returning to application code. Only it can use a separate reply. */
+enum { MD_RESULT_NO_REPLY, MD_RESULT_REPLIED, MD_RESULT_INSTALLED };
+int md_notification_result_outcome(const struct md_notification_result *,long *);
 int md_notification_result_offer(struct md_notification_result *,int,uint64_t,struct md_resource_wakeup *);
 int md_notification_result_progress(struct md_notification_result *);
 /* Scalar SEND acceptance does not prove consumption when a signal races it.

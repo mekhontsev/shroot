@@ -158,16 +158,28 @@ static void pinned_birth(int directory) {
     int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC); assert(watch>=0);
     char proc[64]; test_format(proc,sizeof(proc),"/proc/self/fd/%d",directory);
     assert(inotify_add_watch(watch,proc,IN_CREATE|IN_OPEN|IN_CLOSE)>0);
+    union { struct inotify_event align; char bytes[1024]; } event;
+    ssize_t size=read(watch,event.bytes,sizeof(event.bytes));
+    if (size>0) fprintf(stderr,"register watch: mask=%x bytes=%zd\n",event.align.mask,size);
+    assert(size==-1 && errno==EAGAIN);
     int created=mdi_native_mknod_in(directory,NULL,"pinned",0,0,0644);
     if (created==-EOPNOTSUPP) {
         close(watch);
         puts("SKIP native pin creation: host mknodat regular-file policy; preparation fallback retained"); return;
     }
-    assert(!created && mdi_native_pin_create(directory,"pinned",0,0,0600)==-EEXIST);
-    union { struct inotify_event align; char bytes[1024]; } event;
-    ssize_t size=read(watch,event.bytes,sizeof(event.bytes));
+    assert(!created);
+    size=read(watch,event.bytes,sizeof(event.bytes));
+    if (size>0 && (size!=(ssize_t)(sizeof(event.align)+event.align.len) || event.align.mask!=IN_CREATE)) {
+        for (size_t pos=0;pos+sizeof(event.align)<=(size_t)size;) {
+            struct inotify_event *e=(void *)(event.bytes+pos);
+            if (e->len>(size_t)size-pos-sizeof(*e)) break;
+            fprintf(stderr,"pinned birth: mask=%x name=%.*s\n",e->mask,(int)e->len,e->name);
+            pos+=sizeof(*e)+e->len;
+        }
+    }
     assert(size==(ssize_t)(sizeof(event.align)+event.align.len) && event.align.mask==IN_CREATE);
     assert(event.align.len && !strcmp(event.align.name,"pinned"));
+    assert(mdi_native_pin_create(directory,"pinned",0,0,0600)==-EEXIST);
     assert(read(watch,event.bytes,sizeof(event.bytes))<0 && errno==EAGAIN);
     close(watch); assert(!unlinkat(directory,"pinned",0));
     int fd=mdi_native_pin_create(directory,"pinned",0,0,0644);
@@ -508,9 +520,27 @@ static void stable_source(struct md_inode_store *s,int dir) {
     assert(md_inode_descriptor_source(s,fd,source,sizeof(source),1)==-EXDEV); close(fd);
     puts("PASS O_PATH source discovery leaves native files unchanged; catalogue sources survive rename/unlink");
 }
+static void expect_empty_creation_watch(struct md_inode_store *s,int observer,const char *name,const char *step) {
+    union { struct inotify_event align; char data[4096]; } events;
+    ssize_t count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL);
+    if (count!=-EAGAIN) {
+        fprintf(stderr,"%s after %s: unexpected watch read %zd\n",name,step,count);
+        for (size_t pos=0;count>0 && pos+sizeof(events.align)<=(size_t)count;) {
+            struct inotify_event *e=(void *)(events.data+pos);
+            if (e->len>(size_t)count-pos-sizeof(*e)) break;
+            fprintf(stderr,"  wd=%d mask=%x name=%.*s\n",e->wd,e->mask,(int)e->len,e->name);
+            pos+=sizeof(*e)+e->len;
+        }
+    }
+    assert(count==-EAGAIN);
+}
 static void creation_events(struct md_inode_store *s,int dir) {
     int observer=md_inode_watch_create(s,IN_NONBLOCK); assert(observer>=0);
     assert(md_inode_watch_add(s,observer,dir,IN_CREATE|IN_OPEN|IN_CLOSE_WRITE)>0);
+    expect_empty_creation_watch(s,observer,"directory","watch registration");
+    struct stat missing;
+    assert(md_inode_stat(s,dir,"absent-events",0,&missing)==-ENOENT);
+    expect_empty_creation_watch(s,observer,"directory","missing child lookup");
     for (unsigned variant=0;variant<3;++variant) {
         const char *name=variant==2 ? "catalogue-events" : variant ? "staged-events" : "native-events";
         s->native_files=variant!=2;
@@ -529,10 +559,17 @@ static void creation_events(struct md_inode_store *s,int dir) {
         struct stat observed;
         assert(!md_inode_stat(s,dir,name,0,&observed));
         assert((observed.st_mode&0777)==(variant==1 ? 0400 : 0644));
+        expect_empty_creation_watch(s,observer,name,"stat");
+        struct md_inode_birth *birth=NULL;
+        assert(md_inode_plan_open(s,dir,name,O_CREAT|O_EXCL|O_WRONLY,0600,0,
+            &(struct md_open_completion){0},1,&birth)==-EEXIST && !birth);
+        expect_empty_creation_watch(s,observer,name,"exclusive create conflict");
         assert(!md_inode_rename(s,dir,name,dir,"renamed-events",0));
+        expect_empty_creation_watch(s,observer,name,"rename");
         assert(!md_inode_rename(s,dir,"renamed-events",dir,name,0));
+        expect_empty_creation_watch(s,observer,name,"rename back");
         assert(!md_inode_unlink(s,dir,name,0));
-        assert(md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL)==-EAGAIN);
+        expect_empty_creation_watch(s,observer,name,"unlink");
         s->native_files=variant!=2;
         assert(!md_inode_mknod(s,dir,name,S_IFREG|(variant==1 ? 0400 : 0644),0));
         s->native_files=1;
@@ -546,8 +583,9 @@ static void creation_events(struct md_inode_store *s,int dir) {
         }
         assert(count==(ssize_t)(sizeof(events.align)+events.align.len));
         assert(events.align.mask==IN_CREATE && events.align.len && !strcmp(events.align.name,name));
-        assert(md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL)==-EAGAIN);
+        expect_empty_creation_watch(s,observer,name,"mknod");
         assert(!md_inode_unlink(s,dir,name,0));
+        expect_empty_creation_watch(s,observer,name,"unlink after mknod");
     }
     int sock=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
     assert(sock>=0);
@@ -615,6 +653,16 @@ static void birth_fallback(struct md_inode_store *s,int dir) {
         int fd=open(proc,O_RDWR|O_CLOEXEC); assert(fd>=0);
         assert(!md_inode_birth_commit(&birth) && !birth);
         assert(!md_inode_stat(s,dir,"pin-fallback",0,&st) && (st.st_mode&0777)==0644);
+        /* This is the worker's FD budget, not the caller's. Checking a
+         * conflicting name does not require opening the existing file. */
+        struct rlimit saved;
+        assert(!getrlimit(RLIMIT_NOFILE,&saved));
+        assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){0,saved.rlim_max}));
+        int conflict=md_inode_plan_open(s,dir,"pin-fallback",O_CREAT|O_EXCL|O_RDWR,0644,0,
+            &(struct md_open_completion){0},1,&birth);
+        assert(!setrlimit(RLIMIT_NOFILE,&saved));
+        if (conflict!=-EEXIST) fprintf(stderr,"exclusive conflict without worker slots: %d\n",conflict);
+        assert(conflict==-EEXIST && !birth);
         assert(!md_inode_unlink(s,dir,"pin-fallback",0));
         close(fd); close(pin);
     }

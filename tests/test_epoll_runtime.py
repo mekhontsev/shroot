@@ -44,7 +44,7 @@ def main():
                 finally:
                     if args.trace:
                         path = suite.base + '/' + trace
-                        found = suite.command(['/system/bin/sh', '-c',
+                        found = suite.command([suite.executor.shell, '-c',
                                                '[ ! -f "$1" ] || printf %s "$1"', 'fixture', path], quiet=True)
                         if found:
                             artifact = args.build / ('epoll-' + suite.report['id'] + '-' + trace)

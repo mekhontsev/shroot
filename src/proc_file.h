@@ -46,7 +46,19 @@ struct md_fd_object *md_proc_file_control_object(const struct md_control_file_op
 struct md_fs_anchor *md_proc_file_origin(const struct md_proc_file *);
 int md_proc_file_control_stat(const struct md_proc_file *,struct stat *);
 struct md_control_file md_proc_file_control(const struct md_proc_file *);
+/* Borrow a named proc file's metadata with the exact OFD as its context.
+ * Unlike the provider context this distinguishes independent opens from dup. */
+struct md_control_file md_proc_file_fdinfo_metadata(struct md_fd_object *);
 struct md_proc_file *md_proc_file_from_control(struct md_control_file);
+/* Status carried by MD_FS_MOUNT_TABLE, separate from O_PATH and O_CLOEXEC. */
+#define MD_PROC_MOUNT_STATUS_FLAGS (O_APPEND|O_NONBLOCK|O_NOFOLLOW|O_NOATIME|O_SYNC|O_DSYNC|O_ASYNC)
+/* Capture the proc mount's visible numbers at open, not the later reader's.
+ * group is nonzero only for an explicit /proc/G/task/T entry. */
+int md_proc_file_mount_path(char *out,size_t size,uint64_t view,pid_t process,pid_t group,int info);
+/* MD_FS_PATH_DISPLAY on an authorized object: size including NUL, zero to
+ * continue ordinary path resolution, or a negative error. */
+long md_proc_file_display(struct md_fd_object *,char *out,size_t size);
+int64_t md_proc_file_position(const struct md_proc_file *);
 unsigned long md_proc_file_filesystem(const struct md_proc_file *);
 int md_proc_file_mapping(const struct md_proc_file *,unsigned protection,unsigned flags);
 int md_proc_file_fcntl(struct md_proc_file *,int command,unsigned long argument,long *result);
@@ -113,9 +125,10 @@ static inline const char *md_proc_file_namespace_name(enum md_proc_file_kind kin
 struct md_proc_file *md_proc_file_open_namespace(const struct md_namespace_reference *,
     const struct md_identity *, int flags);
 const struct md_namespace_reference *md_proc_file_namespace_reference(const struct md_proc_file *);
-struct md_proc_file_node { uint64_t device, inode; int process; };
+struct md_proc_file_node { uint64_t device, inode; int process; uint64_t generation; };
 int md_proc_file_task_stat(int,const struct md_identity *,const struct md_process_access *,enum md_proc_file_kind,
     struct md_proc_file_node *,struct stat *);
+int md_proc_file_leaf_access(enum md_proc_file_kind kind,unsigned flags);
 /* A native proc descriptor captured in the caller's context supplies the same
  * metadata/content as the external fast path. The caller retains fd ownership. */
 int md_proc_file_task_fd_stat(int fd,int pid,const struct md_identity *,const struct md_process_access *,enum md_proc_file_kind,
@@ -124,8 +137,7 @@ void md_proc_file_task_metadata(int pid,const struct md_identity *,const struct 
     struct md_proc_file_node *,struct stat *);
 /* Exact FD and metadata captured together under the task's kernel authority.
  * Retain the task incarnation, not only its reusable native PID. */
-int md_proc_file_backing(struct md_proc_file *,int fd,const struct stat *,uint64_t generation);
-uint64_t md_proc_file_backing_generation(const struct md_proc_file *);
+int md_proc_file_backing(struct md_proc_file *,int fd,const struct stat *);
 /* Bounded native getdents records, captured under the exact task authority.
  * Copies and normalizes entries through the ordinary process-directory owner. */
 int md_proc_file_directory_snapshot(struct md_proc_file *,const void *,size_t);
@@ -133,14 +145,17 @@ struct md_task_registry;
 /* Metadata survives task exit; reopening requires the same task incarnation. */
 int md_proc_file_retained_stat(const struct md_proc_file *,struct md_task_registry *,int require_live,struct stat *);
 int md_proc_file_task_access(const struct md_identity *,const struct stat *,unsigned,int effective);
+int md_proc_file_task_open_access(const struct md_identity *,const struct stat *,int flags,int readonly);
 void md_proc_file_place(struct md_proc_file *,struct md_fs_anchor *,const struct stat *);
 /* Descriptor-host identity of the proc entry, independent of the carrier FD. */
 void md_proc_file_node(struct md_proc_file *, struct md_proc_file_node);
 struct md_proc_file_node md_proc_file_get_node(const struct md_proc_file *);
 enum md_proc_file_kind md_proc_file_kind(const struct md_proc_file *);
 int md_proc_file_filesystem_paths(const struct md_proc_file *);
+/* Task files require live metadata from md_proc_file_retained_stat; the owner
+ * at the original open need not be the current owner of the pinned inode. */
 struct md_proc_file *md_proc_file_reopen(const struct md_proc_file *,
-    const struct md_control_opener *, int flags);
+    const struct md_control_opener *, int flags,const struct stat *current);
 struct md_fd_object *md_proc_file_object(struct md_proc_file *);
 struct md_proc_file *md_proc_file_from_object(struct md_fd_object *);
 /* Map opens retain the target user namespace and opener credentials. Sysctl
@@ -151,8 +166,8 @@ struct md_proc_file *md_proc_file_open(struct md_user_namespace *,
     enum md_proc_file_kind, const struct md_identity *opener, int flags);
 struct md_proc_file *md_proc_file_retain(struct md_proc_file *);
 void md_proc_file_release(struct md_proc_file *);
-/* Inert kernel carrier; proc contents and operations are served by the owner. */
-int md_proc_file_descriptor(const struct md_proc_file *);
+/* Prepare the retained description before publishing its guest carrier. */
+int md_proc_file_descriptor(struct md_proc_file *);
 int md_proc_file_flags(const struct md_proc_file *);
 long md_proc_file_namespace_entries(uint64_t inode,int64_t *position,void *,size_t capacity);
 long md_proc_file_read_at(struct md_proc_file *, const struct md_uts_namespace *, const struct md_cgroup_namespace *,

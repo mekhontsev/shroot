@@ -29,6 +29,27 @@
 #include "private_tree.h"
 #include "full_device.h"
 
+/* Use an unallocatable Linux TID when a simulated task can reach a real
+ * kernel lookup. Tests of real process access use an owned task instead. */
+enum { MODEL_TID=1000000000 };
+
+static void statistics_record_boundary(void) {
+    /* A packet socket exposes each write without a timing race against another writer. */
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    int saved=dup(STDERR_FILENO);
+    assert(saved>=0 && dup2(pair[0],STDERR_FILENO)==STDERR_FILENO);
+    close(pair[0]);
+    supervisor_record("RECORD {\"name\":\"%0256u\"}\n",42u);
+    assert(dup2(saved,STDERR_FILENO)==STDERR_FILENO);
+    close(saved);
+    char expected[320],actual[320];
+    int n=snprintf(expected,sizeof(expected),"RECORD {\"name\":\"%0256u\"}\n",42u);
+    assert(recv(pair[1],actual,sizeof(actual),MSG_DONTWAIT)==n);
+    assert(!memcmp(expected,actual,n));
+    close(pair[1]);
+}
+
 static void stopped_call_context(void) {
     const unsigned stops[]={PTRACE_SYSCALL_INFO_ENTRY,PTRACE_SYSCALL_INFO_SECCOMP};
     for (unsigned i=0;i<sizeof(stops)/sizeof(*stops);++i) {
@@ -345,6 +366,60 @@ static void terminal_observation_inheritance(void) {
     }
     puts("PASS terminal observation inheritance: installed and pending runtime/debugger options retain native EXIT events");
 }
+static void native_wait_custody(int shared,int replace) {
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        assert(!ptrace(PTRACE_TRACEME,0,NULL,NULL));
+        raise(SIGSTOP);
+        struct timespec zero={0};
+        _exit(syscall(SYS_ppoll,NULL,0,&zero,NULL,sizeof(uint64_t))!=0);
+    }
+    int status;
+    assert(waitpid(child,&status,0)==child && WIFSTOPPED(status));
+    unsigned long options=PTRACE_O_TRACEEXIT|PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL;
+    assert(!ptrace(PTRACE_SETOPTIONS,child,NULL,(void *)options));
+    /* EVENT_WAIT: stop at ppoll. libc may restore a mask after SIGSTOP. */
+    struct ptrace_syscall_info info={0};
+    for (;;) {
+        assert(!ptrace(PTRACE_SYSCALL,child,NULL,NULL));
+        assert(waitpid(child,&status,__WALL)==child && WIFSTOPPED(status)
+            && WSTOPSIG(status)==(SIGTRAP|0x80));
+        assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
+        if (info.op==PTRACE_SYSCALL_INFO_ENTRY && info.entry.nr==SYS_ppoll) break;
+    }
+    struct thread t={.pid=child,.tgid=child,.born=1,.kernel_stopped=1,
+        .memory=md_memory_new(),.resources.files=md_fd_origins_new(),
+        .seccomp.guest_filter_count=1,.debug.options=options};
+    assert(t.memory && t.resources.files);
+    struct md_interception_memory *peer=shared ? md_memory_fork(t.memory,1) : NULL;
+    assert(!shared || peer);
+    assert(!thread_index[child%THREAD_BUCKETS]); thread_index[child%THREAD_BUCKETS]=&t;
+    /* The kernel entry and the native IO admission have the same operands. */
+    info.op=PTRACE_SYSCALL_INFO_SECCOMP; info.seccomp.ret_data=MD_INTERCEPT_DISPATCH;
+    assert(fd_native_io(&t,&info) && !t.kernel_stopped);
+    assert(t.kernel_resume==(shared ? PTRACE_SYSCALL : PTRACE_CONT));
+    if (shared) {
+        assert(waitpid(child,&status,__WALL)==child && WIFSTOPPED(status)
+            && WSTOPSIG(status)==(SIGTRAP|0x80));
+        t.kernel_stopped=1;
+        if (replace) {
+            assert(!kill(child,SIGKILL));
+            siginfo_t pending={0};
+            /* EVENT_WAIT: EXIT replaces the collected syscall stop; leave it queued. */
+            assert(!waitid(P_PID,child,&pending,WSTOPPED|WNOWAIT|__WALL));
+            assert(pending.si_code==CLD_TRAPPED && pending.si_status==(SIGTRAP|(PTRACE_EVENT_EXIT<<8)));
+        }
+        execution_syscall_event(&t,child,status,NULL);
+        assert(t.kernel_stopped==replace && t.resume_lost==replace);
+    }
+    assert(waitpid(child,&status,__WALL)==child && (unsigned)status>>16==PTRACE_EVENT_EXIT);
+    unsigned long message=0;
+    assert(!ptrace(PTRACE_GETEVENTMSG,child,NULL,&message) && message==(replace ? SIGKILL : 0));
+    assert(!ptrace(PTRACE_CONT,child,NULL,NULL));
+    assert(waitpid(child,&status,__WALL)==child && (unsigned)status==message);
+    thread_index[child%THREAD_BUCKETS]=NULL;
+    md_memory_release(peer); md_memory_release(t.memory); md_fd_origins_release(t.resources.files);
+}
 static void borrowed_terminal_replacement(void) {
     int channel[2]; assert(!pipe2(channel,O_CLOEXEC));
     pid_t child=fork(); assert(child>=0);
@@ -450,19 +525,20 @@ static __attribute__((noinline)) void retained_replacement(void) {
     puts("PASS retained replacement: shared birth, rollback and exact transfer of registrations and pending exits");
 }
 static void retained_retirement_shared_parent(void) {
-    enum { CHILDREN=256, PASSES=8 };
+    enum { CHILDREN=256, PASSES=8, PARENT=MODEL_TID, FIRST_PEER=PARENT-CHILDREN,
+        FIRST_ACTOR=FIRST_PEER-CHILDREN };
     struct retained_memory children[CHILDREN]={0};
     struct thread peers[CHILDREN]={0};
-    struct thread parent={.pid=123,.tgid=123,.born=1,.entered=1,.ready=1,.robust.terminal=1};
+    struct thread parent={.pid=PARENT,.tgid=PARENT,.born=1,.entered=1,.ready=1,.robust.terminal=1};
     struct interception_statistics counts={0},*previous=statistics;
     struct thread *saved=threads;
     assert(!retained_work && !retained_retirement && !retained_barrier && !quiescence_busy(NULL));
     assert(!thread_index[parent.pid%THREAD_BUCKETS]);
     thread_index[parent.pid%THREAD_BUCKETS]=&parent;
     for (unsigned i=0;i<CHILDREN;++i) {
-        peers[i]=(struct thread){.pid=1000+(pid_t)i,.tgid=1000+(pid_t)i,.born=1,
+        peers[i]=(struct thread){.pid=FIRST_PEER+(pid_t)i,.tgid=FIRST_PEER+(pid_t)i,.born=1,
             .next=i+1<CHILDREN ? &peers[i+1] : &parent};
-        children[i]=(struct retained_memory){.retained.actor=2000+(pid_t)i,.ready=1,
+        children[i]=(struct retained_memory){.retained.actor=FIRST_ACTOR+(pid_t)i,.ready=1,
             .retiring=1,.queued=1,.parent=&parent,
             .work_next=i+1<CHILDREN ? &children[i+1] : NULL};
     }
@@ -926,6 +1002,48 @@ static long continuation_trace(int request,pid_t pid,void *address,void *data) {
     }
     return 0;
 }
+static unsigned replay_writes;
+static long replay_trace(int request,pid_t pid,void *address,void *data) {
+    if (request==PTRACE_GETEVENTMSG) {
+        *(unsigned long *)data=MD_INTERCEPT_TASK;
+        return 0;
+    }
+    if (request==PTRACE_GETREGSET && (uintptr_t)address==NT_ARM_SYSTEM_CALL) {
+        struct iovec *io=data;
+        *(int *)io->iov_base=SYS_getpid;
+        return 0;
+    }
+    if (request==PTRACE_CONT) return 0;
+    if (request==PTRACE_SETREGSET && (uintptr_t)address==NT_PRSTATUS) ++replay_writes;
+    return continuation_trace(request,pid,address,data);
+}
+static void borrowed_replay_pstate(void) {
+    const unsigned long ssbs=1ul<<12;
+    const int stop=((SIGTRAP|0x80)<<8)|0x7f;
+    for (unsigned before=0;before<2;++before) for (unsigned after=0;after<2;++after) {
+        struct user_pt_regs saved={.pc=0x2004,.regs={[8]=SYS_getpid},.pstate=before*ssbs};
+        struct md_task_call_arguments args={.number=SYS_gettid};
+        struct md_task_call call={0};
+        continuation_mask=0;
+        continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_SECCOMP,
+            .instruction_pointer=saved.pc,.seccomp={.nr=SYS_getpid}};
+        assert(!md_task_call_begin(&call,replay_trace,123,MD_TASK_CALL_SECCOMP,&saved,0x1000,0x1004,&args));
+        continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_EXIT,
+            .instruction_pointer=0x1004,.exit={.rval=123}};
+        assert(!md_task_call_event(&call,stop));
+        continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_ENTRY,
+            .instruction_pointer=0x1004,.entry={.nr=SYS_getpid}};
+        assert(!md_task_call_event(&call,stop));
+        assert(!memcmp(&continuation_registers,&saved,sizeof(saved)));
+        /* Model a change during the resume from syscall entry to the filter stop. */
+        continuation_registers.pstate=after*ssbs;
+        replay_writes=0;
+        assert(md_task_call_event(&call,(PTRACE_EVENT_SECCOMP<<16)|(SIGTRAP<<8)|0x7f)==1);
+        assert(!memcmp(&continuation_registers,&saved,sizeof(saved)));
+        assert(replay_writes==(before!=after) && !continuation_mask && call.result==123);
+    }
+    puts("PASS borrowed replay: exact PSTATE without redundant register writes");
+}
 static long rejected_resume_trace(int request,pid_t pid,void *address,void *data) {
     if (request==PTRACE_SYSCALL) { errno=ESRCH; return -1; }
     return continuation_trace(request,pid,address,data);
@@ -953,6 +1071,84 @@ static unsigned native_receipts;
 static void collect_native_receipt(struct thread *t,long value) {
     assert(!t->entry.effect && !t->entry.waiting);
     ++native_receipts; native_receipt_value=value;
+}
+static void allocation_terminal_journal(void) {
+    struct md_interception_abi saved=abi;
+    abi.adapter_native_return=0x2004;
+    abi.native_return=0x1008; abi.native_end=0x1014;
+    struct thread t={.pid=123,.kernel_stopped=1,.phase=ADAPTER_NATIVE,
+        .execution.request={.nr=SYS_accept,.args={7}}};
+    assert(!thread_index[t.pid%THREAD_BUCKETS]); thread_index[t.pid%THREAD_BUCKETS]=&t;
+    checkpoints.trace=continuation_trace;
+    struct md_entry_channel channel={0};
+    for (int path=0;path<3;++path) {
+        t.entry.execution=path ? &channel : NULL;
+        t.entry.effect=path==2 ? entry_adapter_native_done : NULL;
+        struct md_entry_native *n=path==2 ? &channel.native : &channel.adapter_native;
+        n->number=SYS_accept4; n->result=41;
+        atomic_store(&n->state,MD_NATIVE_EMPTY);
+        const uintptr_t pc=path ? abi.native_return : abi.adapter_native_return;
+        continuation_registers=(struct user_pt_regs){.pc=pc-4,.regs={9,[8]=SYS_accept4}};
+        t.descriptors.attempt=(struct md_fd_attempt){.published=-1};
+        entry_allocation_begin(&t);
+        assert(entry_allocation_terminal(&t)<0);
+        atomic_store(&n->state,MD_NATIVE_RUNNING);
+        assert(entry_allocation_terminal(&t)<0);
+        continuation_registers.pc=pc; continuation_registers.regs[0]=7;
+        assert(entry_allocation_terminal(&t)<0);
+        continuation_registers.regs[0]=0;
+        assert(entry_allocation_terminal(&t)==0);
+        continuation_registers.pc=pc+64;
+        assert(entry_allocation_terminal(&t)<0);
+        if (path) {
+            n->result=12;
+            atomic_store(&n->state,MD_NATIVE_CANCELLED);
+            assert(entry_allocation_terminal(&t)<0);
+            atomic_store(&n->state,MD_NATIVE_DONE);
+            assert(entry_allocation_terminal(&t)==12);
+            atomic_store(&n->state,MD_NATIVE_EMPTY);
+            if (path==1) assert(entry_allocation_terminal(&t)==12);
+        }
+        atomic_store(&t.descriptors.attempt.published,15);
+        assert(entry_allocation_terminal(&t)==15);
+    }
+    checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL; abi=saved;
+}
+static void allocation_during_table_copy(void) {
+    const int calls[]={SYS_unshare,SYS_close_range,SYS_execve,SYS_execveat,SYS_clone};
+    for (unsigned i=0;i<sizeof(calls)/sizeof(*calls);++i) for (int trial=0;trial<8;++trial) {
+        int nr=calls[i],exec=nr==SYS_execve || nr==SYS_execveat;
+        struct thread t={.pid=123,.resources.files=md_fd_origins_new()};
+        struct md_fd_order *turn=&t.descriptors.order;
+        assert(t.resources.files && md_fd_order_begin(t.resources.files,turn,NULL)==1);
+        assert(!md_fd_order_start(turn));
+        struct md_fd_attempt a={0},b={0};
+        assert(!md_fd_attempt_begin(turn,&a) && !md_fd_attempt_begin(turn,&b));
+        int64_t journal=-1;
+        if (trial&1) a.journal=&journal;
+        assert(!md_fd_mark_prepare(turn,10) && !md_fd_mark_prepare(turn,11));
+        md_fd_marks_finish(turn,1);
+        /* One reservation is lost either before or during the copy. A
+         * native producer can reuse that hole without an ordered receipt. */
+        if (!(trial&2)) md_fd_attempt_terminal(&b,-1);
+        assert(!copy_prepare(&t,exec));
+        if (trial&2) md_fd_attempt_terminal(&b,-1);
+        if (trial&1) journal=10;
+        else atomic_store(&a.published,10);
+        t.descriptors.mutation=(struct md_fd_mutation){.nr=nr};
+        if (nr==SYS_close_range) t.descriptors.mutation.args[2]=CLOSE_RANGE_UNSHARE;
+        t.descriptors.running=1;
+        fd_finish(&t,trial&4 ? -ENOMEM : nr==SYS_clone ? 124 : 0);
+        struct fd_copied_flags *copy=t.descriptors.copied;
+        if (trial&4) assert(!copy);
+        else {
+            assert(copy && copy->count==1 && copy->number[0]==10 && copy->exec==exec);
+            copy_discard(&t);
+        }
+        md_fd_attempt_terminal(&a,10);
+        md_fd_origins_release(t.resources.files);
+    }
+    puts("PASS private FD copy: publication and cancellation during the source turn");
 }
 static void native_terminal_journal(void) {
     struct md_interception_abi saved=abi;
@@ -1227,7 +1423,18 @@ static void signalfd_information(void) {
         struct signalfd_siginfo actual,expected;
         assert(read(fd,&actual,sizeof(actual))==sizeof(actual));
         md_signal_fd_info(&info,&expected);
-        assert(!memcmp(&actual,&expected,sizeof(actual)));
+        if (info.si_signo==SIGSYS && info.si_code==MD_SYS_USER_DISPATCH) {
+            struct signalfd_siginfo dispatch={.ssi_signo=SIGSYS,.ssi_errno=info.si_errno,
+                .ssi_code=info.si_code,.ssi_call_addr=(uintptr_t)info.si_call_addr,
+                .ssi_syscall=info.si_syscall,.ssi_arch=info.si_arch};
+            /* Before user dispatch this positive si_code used the poll layout. */
+            struct signalfd_siginfo poll={.ssi_signo=SIGSYS,.ssi_errno=info.si_errno,
+                .ssi_code=info.si_code,.ssi_fd=info.si_fd,.ssi_band=info.si_band};
+            assert(!memcmp(&expected,&dispatch,sizeof(expected)));
+            assert(!memcmp(&actual,&dispatch,sizeof(actual)) || !memcmp(&actual,&poll,sizeof(actual)));
+        } else {
+            assert(!memcmp(&actual,&expected,sizeof(actual)));
+        }
     }
     assert(!close(fd) && !sigprocmask(SIG_SETMASK,&previous,NULL));
     puts("PASS signalfd information: native kernel layout oracle for queued, timer, poll and signal-specific codes");
@@ -2613,6 +2820,78 @@ static void nonblocking_socket_admission(void) {
     }
     puts("PASS socket admission: per-call and OFD nonblocking, fresh blocking deadlines and exact socket validation");
 }
+static void udp_connect_now(struct md_fd_object *client,struct md_received_fds **fds,
+        struct md_identity *identity,const struct md_inet_address *peer) {
+    struct md_network_io network={.endpoint=md_fd_object_retain(client),.identity=identity,.number=SYS_connect};
+    struct md_ipc_io op={0};
+    struct md_ipc_io_message *io=calloc(1,sizeof(*io)); assert(io);
+    if (peer) assert(!md_inet_encode(peer,0,&io->address,&io->address_size));
+    else {
+        io->address.ss_family=AF_UNSPEC;
+        io->address_size=sizeof(struct sockaddr);
+    }
+    /* A pending return would let a guest signal interrupt the operation
+     * before the host even attempts the datagram connect. */
+    long result=-EIO;
+    assert(!md_network_io_progress(&network,&op,fds,io,&result));
+    assert(!result);
+    md_network_io_release(&network,&op); md_ipc_io_release(&op); free(io);
+
+    struct sockaddr_storage address; socklen_t size=sizeof(address);
+    int error=md_network_endpoint_name(client,(*fds)->fds[0],1,&address,&size);
+    if (peer) {
+        struct md_inet_address actual;
+        assert(!error && !md_inet_decode((void *)&address,size,&actual));
+        assert(md_inet_equal(&actual,peer));
+    } else assert(error==-ENOTCONN);
+}
+static void udp_connect_receive(int fd,uint32_t expected,struct sockaddr_storage *source,socklen_t *size) {
+    struct pollfd ready={.fd=fd,.events=POLLIN};
+    /* EVENT_WAIT: only the owned loopback relay is asynchronous. Missing
+     * delivery fails the exchange; connect itself never waits here. */
+    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
+    uint32_t data;
+    assert(recvfrom(fd,&data,sizeof(data),MSG_DONTWAIT|MSG_TRUNC,(void *)source,size)==sizeof(data));
+    assert(data==expected);
+}
+static void udp_connect_immediate(void) {
+    const int families[]={AF_INET,AF_INET6};
+    struct md_network_namespace *space=md_network_namespace_new(NULL,MD_NETWORK_ROUTED); assert(space);
+    struct md_identity identity=md_identity_new(0,0);
+    for (unsigned i=0;i<2;++i) for (unsigned nonblock=0;nonblock<2;++nonblock) {
+        int family=families[i],type=SOCK_DGRAM|(nonblock ? SOCK_NONBLOCK : 0);
+        struct md_fd_object *client,*servers[2];
+        struct md_received_fds *fds=NULL;
+        assert(!md_received_fds_reserve(&fds,1));
+        assert(!md_network_endpoint_open(space,0,family,type,0,&client,&fds->fds[0]));
+        fds->count=1;
+        int fd=fds->fds[0],sockets[2];
+        /* Keep both peers alive: reconnect must change the destination of
+         * an unaddressed send, not merely the reported peer name. */
+        for (unsigned j=0;j<2;++j) {
+            struct md_inet_address peer={.ip=md_ip_loopback(family)};
+            struct sockaddr_storage address; socklen_t size;
+            assert(!md_network_endpoint_open(space,0,family,SOCK_DGRAM,0,&servers[j],&sockets[j]));
+            assert(!md_inet_encode(&peer,0,&address,&size));
+            assert(!md_network_endpoint_bind(servers[j],sockets[j],&identity,(void *)&address,size));
+            assert(!md_network_endpoint_name(servers[j],sockets[j],0,&address,&size));
+            assert(!md_inet_decode((void *)&address,size,&peer) && peer.port);
+            udp_connect_now(client,&fds,&identity,&peer);
+            uint32_t request=0x12340000U+j,reply=~request;
+            assert(send(fd,&request,sizeof(request),MSG_DONTWAIT)==sizeof(request));
+            size=sizeof(address);
+            udp_connect_receive(sockets[j],request,&address,&size);
+            assert(sendto(sockets[j],&reply,sizeof(reply),MSG_DONTWAIT,(void *)&address,size)==sizeof(reply));
+            udp_connect_receive(fd,reply,NULL,NULL);
+        }
+        udp_connect_now(client,&fds,&identity,NULL);
+        assert(send(fd,"x",1,MSG_DONTWAIT)==-1 && errno==EDESTADDRREQ);
+        md_received_fds_release(fds); md_fd_object_release(client);
+        for (unsigned j=0;j<2;++j) { close(sockets[j]); md_fd_object_release(servers[j]); }
+    }
+    md_identity_release(&identity); md_network_namespace_release(space);
+    puts("PASS UDP connect: immediate IPv4/IPv6 connect, reconnect and AF_UNSPEC on blocking and nonblocking sockets");
+}
 static void socket_control_lengths(void) {
     const int families[]={AF_INET,AF_INET6};
     struct md_network_namespace *space=md_network_namespace_new(NULL,MD_NETWORK_ROUTED); assert(space);
@@ -3005,6 +3284,44 @@ static void readiness_admission_order(void) {
     md_control_epoll_release(queue); md_fd_selector_release(group); md_fd_origins_release(files);
     puts("PASS supervisor readiness: earlier table turn drains during cold admission");
 }
+static void readiness_deferred_peer(void) {
+    int saved_fd=fd_ready;
+    fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+    assert(fd_ready>=0 && !threads);
+    struct md_control_epoll *queue=md_control_epoll_new();
+    struct md_fd_origins *files=md_fd_origins_new();
+    struct md_fd_selector *group=md_fd_selector_new();
+    assert(queue && files && group);
+    struct md_fd_origin_update update={0};
+    assert(!md_fd_origins_prepare_object(files,md_control_epoll_object(queue),0,&update));
+    md_fd_origins_finish(&update,4);
+    struct readiness_owner o={.operation=EPOLL_CTL_ADD,.classified=1,.sealed=1,
+        .queue=md_control_epoll_object(queue)};
+    o.admission=md_fd_admission_new(o.queue,1U<<MD_FD_SELECTOR_EPOLL);
+    assert(o.admission && !md_fd_admission_add(o.admission,files,group));
+    assert(!md_fd_admission_begin(o.admission,NULL) && md_fd_admission_prepare(o.admission)==1);
+    assert(!md_fd_admission_seal(o.admission));
+    struct md_entry_channel channel={0};
+    struct thread t={.pid=123,.phase=DISPATCHING,.readiness=&o};
+    struct thread peer={.pid=456,.born=1,.phase=DISPATCHING};
+    peer.descriptors.selector=group; peer.resources.files=files; peer.entry.execution=&channel;
+    assert(entry_has_guest_receipt(&peer));
+    threads=&peer;
+    /* A peer is already in its adapter. It must install before returning
+     * to the guest, but its file operation may need the held table first. */
+    readiness_start(&t);
+    assert(!t.action && peer.descriptors.deferred_selector);
+    assert(md_fd_selector_has(peer.descriptors.deferred_selector,MD_FD_SELECTOR_EPOLL,4)==1);
+    assert(!md_fd_selector_has(group,MD_FD_SELECTOR_EPOLL,4));
+    assert(md_fd_admission_next(o.admission,&o.request)==2);
+    retry_clear(&t,RETRY_READINESS);
+    threads=NULL;
+    md_fd_admission_release(o.admission);
+    md_fd_selector_release(peer.descriptors.deferred_selector);
+    md_fd_selector_release(group); md_fd_origins_release(files); md_control_epoll_release(queue);
+    close(fd_ready); fd_ready=saved_fd;
+    puts("PASS readiness admission: pending guest receipt protects peer without claiming an installed selector");
+}
 static unsigned readiness_cancel_step;
 static struct user_pt_regs readiness_before_call;
 static unsigned readiness_entry_reads,readiness_entry_resumes;
@@ -3075,21 +3392,60 @@ static void readiness_expired_observer(void) {
     const long numbers[]={SYS_epoll_pwait,SYS_epoll_pwait2};
     struct md_control_epoll *queue=md_control_epoll_new(); assert(queue);
     assert(md_control_epoll_admit_begin(queue)==1 && !md_control_epoll_admit_finish(queue,1));
-    for (unsigned n=0;n<2;++n) for (unsigned expired=0;expired<2;++expired) {
+    for (unsigned n=0;n<2;++n) for (unsigned scalar=0;scalar<2;++scalar) for (unsigned expired=0;expired<2;++expired) {
         struct md_epoll_wait wait={.initialized=1,.task_started=1,.blocking=1,
-            .deadline=expired ? 0 : INT64_MAX};
+            .deadline=expired ? 0 : INT64_MAX,.scalar_timeout_only=scalar};
         struct md_epoll_frame frame={.capacity=1};
         struct md_task_call_arguments call={0};
         long result=-1;
         assert(md_epoll_wait_task(&wait,queue,&frame,0x1000,numbers[n],5,0,0,&call,&result)==1);
-        assert(call.number==numbers[n]);
+        assert(call.number==(scalar ? SYS_epoll_pwait : numbers[n]));
         assert(wait.blocking==!expired && wait.job.started==!expired);
-        if (expired && numbers[n]==SYS_epoll_pwait) assert(!call.value[3]);
+        if (call.number==SYS_epoll_pwait) assert((long)call.value[3]==(expired ? 0 : -1));
         if (expired) assert(!frame.timeout.tv_sec && !frame.timeout.tv_nsec);
         md_epoll_wait_cancel(&wait);
     }
     md_control_epoll_release(queue);
     puts("PASS readiness deadlines: expired waits still sample native IO without starting a wake observer");
+}
+static void readiness_timespec_compat(void) {
+    const uintptr_t address=0x10000;
+    for (unsigned scenario=0;scenario<4;++scenario) {
+        struct md_epoll_wait wait={.scalar_timeout_only=1};
+        struct md_epoll_frame frame={.timed=1,.timeout={120,17},.capacity=2,.output=0x4000,.masked=1,.mask=0x20};
+        struct md_task_call_arguments call={0};
+        long result=-1;
+        assert(md_epoll_wait_task(&wait,NULL,&frame,address,SYS_epoll_pwait2,5,0,0,&call,&result)==1);
+        assert(call.number==SYS_epoll_pwait && call.value[0]==5 && !call.value[3] && call.value[1]==frame.output);
+        int64_t deadline=wait.deadline;
+        if (!scenario) {
+            assert(!md_epoll_wait_task(&wait,NULL,&frame,address,SYS_epoll_pwait2,5,1,-EBADF,&call,&result));
+            assert(result==-EBADF && !wait.polling_native); continue;
+        }
+        for (unsigned pass=0;pass<2;++pass) {
+            assert(md_epoll_wait_task(&wait,NULL,&frame,address,SYS_epoll_pwait2,5,1,0,&call,&result)==1);
+            uintptr_t park=address+offsetof(struct md_epoll_frame,park);
+            assert(call.number==SYS_ppoll && call.value[0]==park+offsetof(struct md_epoll_park,queues)
+                && call.value[1]==1 && frame.park.queues[0].fd==5 && frame.park.queues[0].events==POLLIN);
+            assert(call.value[2]==park+offsetof(struct md_epoll_park,timeout)
+                && call.value[3]==park+offsetof(struct md_epoll_park,mask) && call.value[4]==8);
+            assert(frame.park.mask==frame.mask && frame.park.timeout.tv_sec==frame.timeout.tv_sec
+                && frame.park.timeout.tv_nsec==frame.timeout.tv_nsec && wait.deadline==deadline);
+            if (scenario==1) {
+                assert(!md_epoll_wait_task(&wait,NULL,&frame,address,SYS_epoll_pwait2,5,1,-EINTR,&call,&result));
+                assert(result==-EINTR && !wait.polling_native); break;
+            }
+            if (scenario==2) wait.deadline=0;
+            assert(md_epoll_wait_task(&wait,NULL,&frame,address,SYS_epoll_pwait2,5,1,scenario!=2,&call,&result)==1);
+            assert(!wait.polling_native && call.number==SYS_epoll_pwait && !call.value[3]);
+            if (scenario==2 || pass) {
+                assert(!md_epoll_wait_task(&wait,NULL,&frame,address,SYS_epoll_pwait2,5,1,scenario!=2,&call,&result));
+                assert(result==(scenario!=2)); break;
+            }
+            /* Another reader consumed the ready event before our sample. */
+        }
+    }
+    puts("PASS timespec epoll without pwait2: validate before park, exact deadline, mask, signal and competing reader");
 }
 static unsigned readiness_ignored_reads,readiness_ignored_writes,readiness_ignored_resumes;
 static struct md_task_call_arguments wait_admitted_call;
@@ -3360,7 +3716,7 @@ static void resident_file_waiter_custody(void) {
     struct readiness_owner readiness={0}; t.readiness=&readiness;
     struct filter_install install={0}; t.seccomp.install=&install;
     struct md_fd_order *turns[]={&t.descriptors.order,&t.proc.lookup,&t.memory_op.files,
-        &t.metadata.files,&t.fs.descriptor_order,&t.fs.returned.files,&t.proc.delivery.files,&readiness.files,
+        &t.metadata.files,&t.fs.descriptor_order,&t.fs.returned.files,&t.proc.delivery.install.files,&readiness.files,
         &install.files};
     for (unsigned i=0;i<sizeof(turns)/sizeof(*turns);++i) {
         assert(!md_fd_order_begin(files,turns[i],NULL));
@@ -4009,7 +4365,7 @@ static void exclusive_signal_entry(void) {
 static uint64_t signal_query_mask;
 static unsigned signal_query_reads,signal_query_writes,signal_query_calls,signal_query_returns;
 static long signal_query_trace(int request,pid_t pid,void *address,void *data) {
-    assert(pid==123);
+    assert(pid==MODEL_TID);
     if (request==PTRACE_GETSIGMASK || request==PTRACE_SETSIGMASK) {
         assert(address==(void *)sizeof(uint64_t));
         if (request==PTRACE_GETSIGMASK) { *(uint64_t *)data=signal_query_mask; ++signal_query_reads; }
@@ -4033,7 +4389,7 @@ static void native_signal_query(void) {
     assert(signal_query_native(&eligible));
     for (unsigned blocked=0;blocked<2;++blocked) for (unsigned output=0;output<2;++output)
             for (unsigned input=0;input<2;++input) {
-        struct thread t={.pid=123,.phase=IDLE,.kernel_stopped=1,.entered=1,.signals.host=1,
+        struct thread t={.pid=MODEL_TID,.phase=IDLE,.kernel_stopped=1,.entered=1,.signals.host=1,
             .signals.host_blocked=blocked,.memory=md_memory_new()};
         assert(t.memory);
         uint64_t before=UINT64_C(1)<<(SIGUSR2-1);
@@ -4060,7 +4416,7 @@ static void native_signal_query(void) {
         checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
         md_memory_release(t.memory);
     }
-    struct thread pending={.pid=123,.phase=SIGNAL_NATIVE_EXIT,.kernel_stopped=1,
+    struct thread pending={.pid=MODEL_TID,.phase=SIGNAL_NATIVE_EXIT,.kernel_stopped=1,
         .entered=1,.signals.host=1,.signals.delivery={.active=1},.memory=md_memory_new()};
     assert(pending.memory);
     signal_query_calls=signal_query_returns=0;
@@ -4122,7 +4478,7 @@ static void direct_signal_query(void) {
 }
 static long signal_frame_trace(int request,pid_t pid,void *address,void *data) {
     if (request==PTRACE_INTERRUPT || (request==PTRACE_CONT && data==(void *)(uintptr_t)SIGALRM)) {
-        assert(pid==123 && !address);
+        assert(pid==MODEL_TID && !address);
         if (request==PTRACE_INTERRUPT) { assert(!data); ++signal_frame_interrupts; }
         else ++signal_frame_deliveries;
         return 0;
@@ -4132,7 +4488,7 @@ static long signal_frame_trace(int request,pid_t pid,void *address,void *data) {
 static void logical_signal_frame(void) {
     debugger=md_debugger_create(&(struct md_debugger_host){0}); assert(debugger);
     for (unsigned blocked=0;blocked<2;++blocked) for (unsigned action_bit=0;action_bit<2;++action_bit) {
-        struct thread t={.pid=123,.phase=IDLE,.kernel_stopped=1,.entered=1,.signals.host=1,
+        struct thread t={.pid=MODEL_TID,.phase=IDLE,.kernel_stopped=1,.entered=1,.signals.host=1,
             .signals.host_blocked=blocked,.memory=md_memory_new(),.signals.actions=md_signal_actions_new()};
         assert(t.memory && t.signals.actions);
         struct md_signal_actions *peer=md_signal_actions_fork(t.signals.actions,1,0); assert(peer);
@@ -4417,6 +4773,30 @@ static void pair_selector_scope(void) {
     md_fd_selector_release(opener.descriptors.selector); md_fd_selector_release(peer.descriptors.selector);
     md_fd_origins_release(peer.resources.files); md_fd_origins_release(opener.resources.files);
 }
+static void selector_actor_scope(void) {
+    struct thread holder={.pid=123,.tgid=123,.ready=1,.born=1,.initial_stop=1,.phase=ADAPTER_NATIVE};
+    struct thread sibling={.pid=124,.tgid=123,.ready=1,.born=1,.initial_stop=1,.phase=IDLE};
+    struct md_fd_selector *group=md_fd_selector_new(),*other=md_fd_selector_new();
+    assert(group && other);
+    struct thread *previous=threads;
+    threads=&holder; holder.next=&sibling;
+    holder.descriptors.selector=sibling.descriptors.selector=group;
+    assert(selector_actor(&holder,NULL)==&sibling);
+    sibling.tgid=124; assert(!selector_actor(&holder,NULL)); sibling.tgid=123;
+    sibling.descriptors.selector=other; assert(!selector_actor(&holder,NULL)); sibling.descriptors.selector=group;
+    struct sock_filter allow[]= {BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+    struct sock_fprog program={1,allow};
+    assert(!md_seccomp_policy_capture(NULL,&program,&sibling.seccomp.policy));
+    assert(!selector_actor(&holder,NULL));
+    md_seccomp_policy_release(sibling.seccomp.policy); sibling.seccomp.policy=NULL;
+    sibling.initial_stop=0; assert(!selector_actor(&holder,NULL)); sibling.initial_stop=1;
+    struct md_entry_channel channel={0};
+    atomic_store(&channel.adapter_native.state,MD_NATIVE_RUNNING);
+    sibling.entry.execution=&channel; assert(!selector_actor(&holder,NULL)); sibling.entry.execution=NULL;
+    holder.phase=IDLE; assert(selector_actor(&holder,NULL)==&holder);
+    holder.entry.execution=&channel; assert(selector_actor(&holder,NULL)==&sibling);
+    threads=previous; md_fd_selector_release(group); md_fd_selector_release(other);
+}
 static void duplicate_prepared_admission(void) {
     struct thread t={.pid=123,.phase=IDLE,.ready=1};
     t.resources.files=md_fd_origins_new(); assert(t.resources.files);
@@ -4461,7 +4841,7 @@ static void duplicate_prepared_admission(void) {
             checkpoints.trace=duplicate_exit_trace;
             duplicate_exit_result=success ? 6 : -EPERM; duplicate_exit_reads=0;
             fd_expected_resume=PTRACE_CONT;
-            assert(descriptors_native_exit(&t,t.pid));
+            assert(descriptors_native_exit(&t));
             assert(duplicate_exit_reads==1 && fd_resume_calls==2);
         }
         t.entry.effect=NULL; t.entry.control=NULL; t.entry.admission=0;
@@ -4504,7 +4884,7 @@ static void fd_shared_mutations(void) {
         assert(atomic_load(&channel.state)==MD_ENTRY_NATIVE && channel.native.number==calls[i].nr);
         assert(!memcmp(channel.native.args,calls[i].args,sizeof(calls[i].args)));
         assert(!memcmp(&untouched,&t.descriptors.registers,sizeof(untouched)));
-        assert(!descriptors_native_exit(&t,t.pid));
+        assert(!descriptors_native_exit(&t));
         channel.call.reserved=MD_ENTRY_EFFECT_DONE;
         assert(entry_pending(&t));
         fd_finish(&t,-EBADF);
@@ -4782,7 +5162,8 @@ static void memory_shared_detach(void) {
         assert(!memcmp(channel.execution.args,call.args,sizeof(call.args)));
         assert(t.memory_op.action==MEMORY_DETACH
             && md_resource_order_state(&t.memory_op.order)==MD_RESOURCE_ORDER_RUNNING);
-        assert(execution_complete(&t,queued ? -EINVAL : 0)==EXECUTION_RETURN);
+        long value=queued ? -EINVAL : 0;
+        assert(execution_complete(&t,&value)==EXECUTION_RETURN && value==(queued ? -EINVAL : 0));
         assert(!t.memory_op.action && !t.memory_op.order.queue);
         assert(!memcmp(&untouched,&t.execution.registers,sizeof(untouched)));
         assert(!t.retries[0].mask && !t.retries[1].mask);
@@ -4867,7 +5248,45 @@ static void readiness_local_duplicate(void) {
     puts("PASS readiness local duplicate: exact loan publication, allocation errors, cancelled plans and terminal cleanup without capture or ADDFD");
 }
 
+static void interrupted_native_io(void) {
+    /* A signal has arrived after guest admission, while the descriptor
+     * owner was distinguishing a watch from an ordinary socket. */
+    const long calls[]={SYS_read,SYS_readv,SYS_write,SYS_writev};
+    for (unsigned i=0;i<sizeof(calls)/sizeof(*calls);++i)
+    for (unsigned path=0;path<3;++path) {
+        int committed=path==1;
+        struct md_entry_channel channel={0};
+        struct thread t={.pid=123,.phase=DISPATCHING,.entry.execution=&channel,
+            .execution.request={.nr=calls[i],.args={0,0x1234,1},.instruction_pointer=0x2004}};
+        thread_index[t.pid%THREAD_BUCKETS]=&t;
+        siginfo_t info={.si_signo=SIGTERM,.si_code=SI_USER};
+        assert(!md_signal_delivery_hold(&t.signals.delivery,&info));
+        debug_stop_reply=&channel;
+        debug_reply_outcome=committed ? MD_ENTRY_COMPLETED : MD_ENTRY_NEEDS_STOP;
+        /* Until the actual IO, a ready FD, EBADF and a blocking wait are
+         * indistinguishable. A pending signal is not a restart result. */
+        debug_reply_value=committed ? 1 : 0;
+        if (path==2) {
+            channel.call=(struct md_entry_request){.number=calls[i],.args={0,0x1234,1}};
+            channel.instruction_pointer=0x2004;
+            t.phase=IDLE; t.entry.execution=NULL;
+            t.entry.control=&channel; t.entry.admission=1;
+            t.execution.request=(struct seccomp_data){0};
+            native_continue(&t);
+            assert(t.execution.request.nr==calls[i] && t.execution.request.instruction_pointer==0x2004);
+        } else entry_execution_finish(&t,committed ? 1 : MD_CALL_NATIVE);
+        assert(!debug_stop_reply && !t.entry.effect && md_signal_delivery_pending(&t.signals.delivery));
+        if (committed) assert(channel.execution_action==MD_EXECUTION_RESULT && channel.return_checkpoint);
+        else assert(t.entry.stop.resume && !t.execution.restart);
+        md_signal_delivery_clear(&t.signals.delivery);
+        thread_index[t.pid%THREAD_BUCKETS]=NULL;
+    }
+    debug_reply_outcome=MD_ENTRY_NEEDS_STOP; debug_reply_value=RESTART_SIGNAL;
+    puts("PASS native IO: kernel decides interruption of unstarted IO, committed data is not retried");
+}
+
 static void adapter_native_receipts(void) {
+    interrupted_native_io();
     struct md_entry_channel local={0};
     struct thread owner={.phase=DISPATCHING,.entry.execution=&local};
     assert(!entry_native_journal(&owner) && !entry_fence_drained(&owner));
@@ -5235,7 +5654,12 @@ static void signal_group_resource(void) {
         const unsigned long args[4]={0};
         checkpoints.trace=no_trace;
         long selected=(long)t.pid<<1;
-        assert(resource_control(&t,MD_GUEST_PID_SIGNAL_GROUP,0,args)==selected);
+        assert(!kill(0,0));
+        long result=resource_control(&t,MD_GUEST_PID_SIGNAL_GROUP,0,args);
+        if (result!=selected)
+            fprintf(stderr,"signal group: pid=%d pgid=%d result=%ld expected=%ld\n",
+                t.pid,getpgid(t.pid),result,selected);
+        assert(result==selected);
         debug_stop_reply=&channel; debug_reply_outcome=MD_ENTRY_COMPLETED; debug_reply_value=selected;
         entry_control(t.pid,&channel); assert(!debug_stop_reply);
         assert(!resource_control(&t,MD_GUEST_PID_SIGNAL_GROUP,0,(unsigned long[4]){0,t.pid}));
@@ -5439,8 +5863,16 @@ static void readiness_admission_identity(void) {
     owner.done=1; assert(!readiness_admission_purpose(&t,&call)); owner.done=0;
     assert(!md_fd_order_complete(&owner.files));
     struct task_action retirement={0}; owner.loans[0].retirement=&retirement;
+    assert(!readiness_admission_purpose(&t,&call));
+    owner.loan_pending=1;
+    int saved_split=split_fd_delivery; split_fd_delivery=0;
     assert(readiness_admission_purpose(&t,&call)==MD_FS_BUFFER_EPOLL_LOAN);
     owner.loans[0].number=9; assert(!readiness_admission_purpose(&t,&call));
+    split_fd_delivery=1;
+    assert(readiness_admission_purpose(&t,&call)==MD_FS_BUFFER_EPOLL_LOAN);
+    ++call.args[0]; assert(!readiness_admission_purpose(&t,&call)); --call.args[0];
+    owner.loan_pending=0; assert(!readiness_admission_purpose(&t,&call));
+    split_fd_delivery=saved_split;
     t.readiness=NULL; assert(!readiness_admission_purpose(&t,&call));
     md_fd_origins_release(files);
     puts("PASS readiness admission: exact call identity, capture/loan ownership and completed-call rejection");
@@ -5950,8 +6382,8 @@ static void virtual_listener_lifetime(void) {
     assert(md_fd_object_selectors(object)==expected);
     int carrier=md_proc_file_descriptor(file); assert(carrier>=0); close(carrier);
     errno=0;
-    assert(!md_proc_file_reopen(file,&(struct md_control_opener){.identity=&identity},O_RDWR) && errno==ENXIO);
-    struct md_proc_file *path=md_proc_file_reopen(file,&(struct md_control_opener){.identity=&identity},O_PATH|O_CLOEXEC);
+    assert(!md_proc_file_reopen(file,&(struct md_control_opener){.identity=&identity},O_RDWR,NULL) && errno==ENXIO);
+    struct md_proc_file *path=md_proc_file_reopen(file,&(struct md_control_opener){.identity=&identity},O_PATH|O_CLOEXEC,NULL);
     assert(path && !md_seccomp_listener_notifications(md_proc_file_object(path)));
     assert(md_fd_object_selectors(md_proc_file_object(path))==(1U<<MD_FD_SELECTOR_PROC));
     assert(md_proc_file_access(path,MD_PROC_FILE_READ)==-EBADF);
@@ -5959,7 +6391,7 @@ static void virtual_listener_lifetime(void) {
     struct stat before,after;
     assert(!md_proc_file_control_stat(file,&before));
     assert(md_proc_file_control_access(path,&identity,R_OK)==md_file_permissions(&before,R_OK,&identity));
-    struct md_proc_file *path_copy=md_proc_file_reopen(path,&(struct md_control_opener){.identity=&identity},O_PATH);
+    struct md_proc_file *path_copy=md_proc_file_reopen(path,&(struct md_control_opener){.identity=&identity},O_PATH,NULL);
     assert(path_copy); md_proc_file_release(path); path=path_copy;
     struct md_seccomp_notify *q=md_seccomp_listener_notifications(object); assert(q);
     struct md_control_file control=md_seccomp_notify_control(q);
@@ -5999,7 +6431,7 @@ static void virtual_listener_lifetime(void) {
     assert(!md_seccomp_policy_listener(policy));
     assert(!md_proc_file_control_stat(path,&after) && before.st_dev==after.st_dev && before.st_ino==after.st_ino);
     errno=0;
-    assert(!md_proc_file_reopen(path,&(struct md_control_opener){.identity=&identity},O_RDONLY) && errno==ENXIO);
+    assert(!md_proc_file_reopen(path,&(struct md_control_opener){.identity=&identity},O_RDONLY,NULL) && errno==ENXIO);
     carrier=md_proc_file_descriptor(path);
     assert(carrier>=0 && (fcntl(carrier,F_GETFL)&O_PATH)); close(carrier);
     md_proc_file_release(path);
@@ -6129,7 +6561,7 @@ static void prepared_input(void) {
     puts("PASS prepared input: recv/poll/exec admission, native limits, unmapped and exhausted pool, early cleanup");
 }
 static void resident_receive_admission(void) {
-    struct thread t={.pid=getpid(),.memory=md_memory_new(),.descriptor_process=-1,
+    struct thread t={.pid=getpid(),.tgid=getpid(),.memory=md_memory_new(),.descriptor_process=-1,
         .fs.open.fd=-1,.proc.image_fd=-1,.control.mapping_fd=-1};
     t.resources.files=md_fd_origins_new();
     assert(t.memory && t.resources.files);
@@ -6158,7 +6590,11 @@ static void resident_receive_admission(void) {
             .args={(unsigned)sockets[1],(uintptr_t)&message,mode==4 ? 0 : MSG_DONTWAIT}};
         assert(dispatch_input(&t,0));
         long result=99;
-        assert(receive_resident(&t,mode==5 ? MD_DISPATCH_NETWORK_DATA : 0,&result)==(mode<3));
+        int admitted=receive_resident(&t,mode==5 ? MD_DISPATCH_NETWORK_DATA : 0,&result);
+        if (admitted!=(mode<3))
+            fprintf(stderr,"resident recvmsg mode=%u admitted=%d result=%ld pidfd=%d errno=%d\n",
+                mode,admitted,result,t.descriptor_process,errno);
+        assert(admitted==(mode<3));
         if (mode<3) {
             assert(result==(mode ? 1 : -EAGAIN) && t.io.receive && t.io.receive->ready);
             struct md_buffer_span span; assert(!md_buffer_span(&t.fs.buffer,&span));
@@ -7541,11 +7977,148 @@ static long debugger_borrowed_trace(int request,pid_t pid,void *address,void *da
     if (request==PTRACE_SYSCALL) { debugger_borrowed_signal=(int)(intptr_t)data; data=NULL; }
     return borrowed_trace(request,pid,address,data);
 }
+static long notification_entry_trace(int request,pid_t pid,void *address,void *data) {
+    if (request!=PTRACE_GET_SYSCALL_INFO) return debugger_borrowed_trace(request,pid,address,data);
+    *(struct ptrace_syscall_info *)data=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_ENTRY,
+        .instruction_pointer=0x1004,.entry={.nr=SYS_gettid,.args={MD_GUEST_SECCOMP_LISTENER,1}}};
+    return 0;
+}
+static long wait_rearm_trace(int request,pid_t pid,void *address,void *data) {
+    if (request==PTRACE_INTERRUPT) {
+        assert(!continuation_request); /* Arm before resuming the blocking call. */
+        return debugger_borrowed_trace(request,pid,address,data);
+    }
+    return continuation_trace(request,pid,address,data);
+}
+static void native_wait_interrupt(void) {
+    const struct { int kind,nr,interrupt; } cases[]={
+        {0,SYS_read,0},{1,SYS_read,0},{2,SYS_ppoll,0},{2,SYS_read,1}};
+    struct thread t={.pid=123,.execution.mask=MD_SIGNAL_SYS_BIT,.execution.request.args={7,0x4000,16}};
+    thread_index[t.pid%THREAD_BUCKETS]=&t;
+    checkpoints.trace=wait_rearm_trace;
+    siginfo_t info={.si_signo=SIGTERM,.si_code=SI_USER};
+    assert(!md_signal_delivery_hold(&t.signals.delivery,&info));
+    for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        t.phase=WATCH_ENTRY; t.watch_wait=cases[i].kind; t.execution.request.nr=cases[i].nr;
+        t.kernel_stopped=1; t.signals.shielded=1; t.interrupt_pending=0;
+        continuation_mask=md_signal_blockable_mask();
+        continuation_request=debugger_borrowed_interrupts=0;
+        execution_syscall_event(&t,t.pid,((SIGTRAP|0x80)<<8)|0x7f,NULL);
+        assert(t.phase==WATCH_READ && !t.kernel_stopped && continuation_request==PTRACE_SYSCALL);
+        assert(!t.signals.shielded && continuation_mask==t.execution.mask);
+        assert(md_signal_delivery_pending(&t.signals.delivery) && !t.signals.delivery.active);
+        assert(t.interrupt_pending==cases[i].interrupt && debugger_borrowed_interrupts==cases[i].interrupt);
+        assert(task_wait_rearm(&t) && debugger_borrowed_interrupts==cases[i].interrupt);
+    }
+    md_signal_delivery_clear(&t.signals.delivery);
+    checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
+}
+static void debugger_notification_wait(const struct md_debugger_host *host) {
+    for (unsigned stop=0;stop<3;++stop) {
+        struct guest_notification n={.queue=md_seccomp_notify_new(NULL),.original={.nr=SYS_openat}};
+        struct thread t={.pid=123,.phase=GUEST_NOTIFICATION,.resources.files=md_fd_origins_new(),
+            .seccomp.notification=&n};
+        assert(n.queue && t.resources.files);
+        thread_index[t.pid%THREAD_BUCKETS]=&t;
+        debugger=md_debugger_create(host); assert(debugger);
+        struct seccomp_data attach={.nr=SYS_ptrace,.args={PTRACE_SEIZE,t.pid}};
+        assert(md_debugger_call(debugger,getpid(),attach) && !debugger_result);
+        struct user_pt_regs original={.pc=0x2004};
+        struct md_task_call_arguments args={.number=SYS_gettid,.value={MD_GUEST_SECCOMP_LISTENER,1},
+            .flags=MD_TASK_CALL_INTERRUPTIBLE};
+        assert(!md_task_call_begin(&n.call,debugger_borrowed_trace,t.pid,MD_TASK_CALL_EXIT,
+            &original,0x1000,0x1004,&args));
+        checkpoints.trace=debugger_borrowed_trace;
+        debugger_borrowed_interrupts=0;
+        if (stop) {
+            attach.args[0]=PTRACE_INTERRUPT;
+            assert(md_debugger_call(debugger,getpid(),attach) && !debugger_result);
+            assert(t.interrupt_pending && debugger_borrowed_interrupts==1);
+            if (stop==1) {
+                /* The interrupt arrived during preparation, before the listener could answer. */
+                t.kernel_stopped=1;
+                assert(task_call_signal(&t,&n.call,(PTRACE_EVENT_STOP<<16)|(SIGTRAP<<8)|0x7f));
+                assert(!t.interrupt_pending && !t.kernel_stopped);
+            }
+        }
+        n.call.trace=notification_entry_trace;
+        assert(!md_task_call_event(&n.call,((SIGTRAP|0x80)<<8)|0x7f));
+        struct seccomp_notif q={.id=1,.pid=t.pid,.data={.arch=AUDIT_ARCH_AARCH64,
+            .instruction_pointer=0x1004,.nr=SYS_gettid,.args={MD_GUEST_SECCOMP_LISTENER,1}}};
+        assert(guest_notification_kernel(&t,&q));
+        assert(task_stop_pending(&t)==!!stop && t.interrupt_pending==!!stop);
+        assert(debugger_borrowed_interrupts==(stop==1 ? 2 : !!stop));
+        assert(n.message && !n.queue);
+        md_seccomp_notification_release(n.message);
+        md_fd_origins_release(t.resources.files);
+        md_debugger_destroy(debugger); debugger=NULL;
+        checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
+    }
+    puts("PASS listener wait: debugger interrupt consumed during preparation is rearmed exactly once");
+}
+static void debugger_notification_continue(const struct md_debugger_host *host) {
+    const int stop=((SIGTRAP|0x80)<<8)|0x7f;
+    struct user_pt_regs original={.pc=0x2004,.sp=0x8000,.regs={7,0x4000,16,[8]=SYS_read}};
+    struct thread t={.pid=123,.phase=GUEST_NOTIFICATION};
+    execution_capture(&t,&original);
+    struct guest_notification *n=calloc(1,sizeof(*n)); assert(n);
+    t.seccomp.notification=n; n->original=t.execution.request;
+    thread_index[t.pid%THREAD_BUCKETS]=&t;
+    checkpoints.trace=wait_rearm_trace;
+    debugger=md_debugger_create(host); assert(debugger);
+    struct seccomp_data attach={.nr=SYS_ptrace,.args={PTRACE_SEIZE,t.pid}};
+    assert(md_debugger_call(debugger,getpid(),attach) && !debugger_result);
+
+    struct md_task_call_arguments args={.number=SYS_gettid,.value={MD_GUEST_SECCOMP_LISTENER,1},
+        .flags=MD_TASK_CALL_INTERRUPTIBLE};
+    continuation_mask=MD_SIGNAL_SYS_BIT;
+    continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_EXIT};
+    assert(!md_task_call_begin(&n->call,replay_trace,t.pid,MD_TASK_CALL_EXIT,&original,0x1000,0x1004,&args));
+    continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_ENTRY,
+        .instruction_pointer=0x1004,.entry={.nr=SYS_gettid,.args={MD_GUEST_SECCOMP_LISTENER,1}}};
+    assert(guest_notification_event(&t,stop));
+    struct md_seccomp_notify *queue=md_seccomp_notify_new(NULL); assert(queue);
+    struct md_control_file file=md_seccomp_notify_control(queue);
+    struct md_control_pending *pending=NULL;
+    struct seccomp_notif message={0};
+    assert(!md_seccomp_notify_begin(queue,t.pid,NULL,&n->original,&n->message));
+    assert(!notify_ioctl(file,SECCOMP_IOCTL_NOTIF_RECV,&message,sizeof(message),&pending));
+    pending->copied(pending,0); pending->dispose(pending);
+    assert(!notify_send(file,(struct seccomp_notif_resp){.id=message.id,.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE}));
+    continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_EXIT,.instruction_pointer=0x1004};
+    assert(guest_notification_event(&t,stop));
+
+    /* CONTINUE won. Consume the debugger wake while restoring admission,
+     * before the original read can block without another listener request. */
+    continuation_request=debugger_borrowed_interrupts=0;
+    attach.args[0]=PTRACE_INTERRUPT;
+    assert(md_debugger_call(debugger,getpid(),attach) && !debugger_result);
+    assert(t.interrupt_pending && debugger_borrowed_interrupts==1);
+    t.kernel_stopped=1;
+    assert(guest_notification_event(&t,(PTRACE_EVENT_STOP<<16)|(SIGTRAP<<8)|0x7f));
+    assert(!t.interrupt_pending && !t.kernel_stopped && task_stop_pending(&t));
+    continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_ENTRY,
+        .instruction_pointer=0x1004,.entry={.nr=SYS_read,.args={7,0x4000,16}}};
+    assert(guest_notification_event(&t,stop));
+    t.kernel_stopped=1; continuation_request=0;
+    assert(guest_notification_event(&t,(PTRACE_EVENT_SECCOMP<<16)|(SIGTRAP<<8)|0x7f));
+    assert(t.interrupt_pending && debugger_borrowed_interrupts==2 && task_stop_pending(&t));
+    assert(n->continuing_native && !t.kernel_stopped && continuation_request==PTRACE_SYSCALL);
+    assert(continuation_mask==MD_SIGNAL_SYS_BIT && continuation_registers.regs[8]==SYS_read);
+    assert(!memcmp(continuation_registers.regs,n->original.args,sizeof(n->original.args)));
+    guest_notification_discard(&t); md_seccomp_notify_release(queue);
+    md_debugger_destroy(debugger); debugger=NULL;
+    checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
+    puts("PASS listener CONTINUE: debugger stop rearmed before the restored native read");
+}
 static void debugger_borrowed_stop(void) {
     struct md_debugger_host host={.trace=native_trace,.group=debugger_test_group,.parent=debugger_test_parent,
         .attachable=debugger_test_attachable,.observe=debugger_test_observe,
         .options=debugger_test_options,.interrupt=debugger_interrupt,.complete=debugger_test_complete,
         .uid=debugger_test_uid,.usage=debugger_test_usage};
+    debugger_notification_wait(&host);
+    debugger_notification_continue(&host);
+    native_wait_interrupt();
     for (unsigned traced=0;traced<2;++traced) for (unsigned interruptible=0;interruptible<2;++interruptible) {
         struct thread t={.pid=123,.phase=WATCH_READ,.kernel_stopped=1};
         thread_index[t.pid%THREAD_BUCKETS]=&t;
@@ -8413,6 +8986,7 @@ static void admission_quiescence(void) {
             assert(md_guest_buffer_admit(42)==-EINTR);
             fd=(int)md_guest_buffer_admit(43);
             char byte=1; assert(fd>=0 && read(fd,&byte,1)==1 && !byte);
+            assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
             assert(!close(fd)); _exit(0);
         }
         close(channel[1]); int remote;
@@ -8447,7 +9021,10 @@ static void admission_quiescence(void) {
         int source=open("/dev/zero",O_RDONLY|O_CLOEXEC); assert(source>=0);
         struct seccomp_notif_addfd add={.id=q.id,.srcfd=source,
             .flags=SECCOMP_ADDFD_FLAG_SEND,.newfd_flags=O_CLOEXEC};
-        assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add)>=0); close(source);
+        struct md_private_fd_delivery delivery={0};
+        int split=0;
+        assert(md_private_fd_publish(&delivery,&split,43,listener,add)>=0 && !delivery.step);
+        close(source);
         t.fs.admission_id=q.id; t.fs.admission_pending=1;
         buffer_admission_yield(&t); /* Expired publication cannot be replayed. */
         assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
@@ -8512,7 +9089,24 @@ static void descriptor_command_selection(void) {
             assert(!domain_call(&t,&request,&regs,MD_INTERCEPT_FD));
         }
     }
-    puts("PASS descriptor command selection: shared app/shell filter, unsigned ioctl command and FD owner");
+    for (unsigned ordered=0;ordered<2;++ordered) {
+        abi.ordered_fd_flags=ordered;
+        md_interception_program_build(&abi,&program);
+        struct sock_fprog filter={program.count,program.code};
+        for (unsigned high=0;high<2;++high) for (unsigned site=0;site<3;++site) {
+            struct seccomp_data call={.nr=SYS_fcntl,.arch=AUDIT_ARCH_AARCH64,
+                .instruction_pointer=site==0 ? abi.raw_gate : site==1 ? abi.raw_gate+4
+                    : abi.raw_gate+(UINT64_C(1)<<32),
+                .args={17,F_GETFD|((uint64_t)high<<32),0}};
+            uint32_t result;
+            assert(!md_seccomp_program_eval(&filter,&call,&result));
+            if (ordered && site) assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_FD));
+            else if (!high || !site) assert(result==SECCOMP_RET_ALLOW);
+            call.args[1]=F_GETFL;
+            assert(!md_seccomp_program_eval(&filter,&call,&result) && result==SECCOMP_RET_ALLOW);
+        }
+    }
+    puts("PASS descriptor command selection: unsigned commands, range flag ordering and native service reads");
 }
 static void file_lock_selection(void) {
     const unsigned commands[]={F_SETLK,F_SETLKW,F_OFD_SETLK,F_OFD_SETLKW};
@@ -8579,11 +9173,13 @@ static void retained_child_selection(void) {
     assert(private_child_matches(&selection,456)==1);
     selection.options=__WCLONE;
     assert(private_child_matches(&selection,456)==1);
+    selection.grouped=1;
+    assert(!private_child_matches(&selection,456));
     selection.group=456;
     assert(private_child_matches(&selection,456)==1);
     selection.group=100;
     assert(!private_child_matches(&selection,456));
-    selection.group=0; retained.parent_exit_signal=SIGCHLD;
+    selection.grouped=0; retained.parent_exit_signal=SIGCHLD;
     assert(!private_child_matches(&selection,456));
     selection.options=__WALL;
     assert(private_child_matches(&selection,456)==1);
@@ -9108,7 +9704,8 @@ static void execution_completion(void) {
             .execution.registers={.pc=0x1004,.sp=0x2000,.regs={[8]=SYS_uname}},.execution.epoll_started=1};
         execution_capture(&t,&t.execution.registers);
         struct user_pt_regs original=t.execution.registers;
-        assert(execution_complete(&t,cases[i].value)==cases[i].next);
+        long value=cases[i].value;
+        assert(execution_complete(&t,&value)==cases[i].next && value==cases[i].value);
         assert(!t.execution.epoll_started && !t.resume_lost && t.phase==DISPATCHING);
         assert(t.execution.stack==0x8000 && t.execution.mask==0x400);
         assert(!memcmp(&original,&t.execution.registers,sizeof(original)));
@@ -9118,7 +9715,8 @@ static void execution_completion(void) {
             .debug.call_active=1,.debug.adapter=1,.execution.stack=0x8000};
         t.seccomp.trace.stage=traced ? GUEST_TRACE_ADMISSION : GUEST_TRACE_NONE;
         assert(guest_trace_recheck(&t,&t.execution.request)==traced);
-        assert(execution_complete(&t,error ? -EINVAL : 0)
+        long value=error ? -EINVAL : 0;
+        assert(execution_complete(&t,&value)
             ==(error ? EXECUTION_PREFLIGHT_RETURN : EXECUTION_PREFLIGHT_REPLAY));
         assert(t.seccomp.trace.stage==(!traced ? GUEST_TRACE_NONE : error ? GUEST_TRACE_DISPATCH : GUEST_TRACE_ADMISSION));
         assert(!t.process_op.preflight && !t.seccomp.preflight && t.entry.registration_revoked==filter);
@@ -9129,9 +9727,19 @@ static void execution_completion(void) {
         .memory=md_memory_new(),.execution.stack=0x8000};
     assert(clone.memory && !md_memory_buffers_prepare(clone.memory,1,4096,0,0));
     assert(!md_buffers_take(md_memory_buffers(clone.memory),&clone.fs.buffer));
-    assert(execution_complete(&clone,MD_CALL_CLONE)==EXECUTION_CLONE);
+    long value=MD_CALL_CLONE;
+    assert(execution_complete(&clone,&value)==EXECUTION_CLONE);
     assert(clone.process_op.clone_prepared && clone.fs.buffer.pool && clone.execution.stack==0x8000 && !clone.resume_lost);
     assert(!md_buffer_release(&clone.fs.buffer)); md_memory_release(clone.memory);
+    for (int installed=0;installed<=1;++installed) {
+        int source=dup(STDERR_FILENO); assert(source>=0);
+        struct thread t={.phase=DISPATCHING,.proc.image_fd=source,.execution.request.nr=SYS_openat};
+        assert(!md_notification_result_status(&t.proc.delivery,&t.execution.request,42));
+        t.proc.delivery.installed=installed;
+        value=-EINTR;
+        assert(execution_complete(&t,&value)==EXECUTION_RETURN && value==(installed ? 42 : -EINTR));
+        assert(!t.proc.delivery.active && t.proc.image_fd==-1 && fcntl(source,F_GETFD)<0 && errno==EBADF);
+    }
     puts("PASS execution completion: resource retirement and continuations without register or resume transport");
 }
 static void execution_register_boundary(void) {
@@ -9317,11 +9925,21 @@ static void signal_sender_credentials(void) {
     md_identity_release(&sender.identity); md_identity_release(&observer.identity);
     puts("PASS signal sender credentials: native substitution and explicit debugger UID retained for live PID");
 }
-int main(void) {
+int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IOLBF,0);
     machine_entry_requested=1;
     native_uid=getuid();
     md_page_size=(size_t)sysconf(_SC_PAGESIZE);
+    if (argc==3 && !strcmp(argv[1],"--case")) {
+        if (!strcmp(argv[2],"seccomp-notify")) md_test_seccomp_notify();
+        else if (!strcmp(argv[2],"signalfd-information")) signalfd_information();
+        else if (!strcmp(argv[2],"resident-receive")) resident_receive_admission();
+        else if (!strcmp(argv[2],"signal-group")) signal_group_resource();
+        else if (!strcmp(argv[2],"udp-connect")) udp_connect_immediate();
+        else return 2;
+        return 0;
+    }
+    statistics_record_boundary();
     signal_sender_credentials();
     child_notice_order();
     child_notice_selectors();
@@ -9342,6 +9960,7 @@ int main(void) {
     signal_frame_records();
     filesystem_control_metadata();
     borrowed_interrupt();
+    borrowed_replay_pstate();
     borrowed_close_release_receipt();
     borrowed_continuations();
     native_child_membership();
@@ -9389,6 +10008,7 @@ int main(void) {
     filter_replay_ownership();
     receive_error_queue();
     nonblocking_socket_admission();
+    udp_connect_immediate();
     socket_control_lengths();
     resident_receive_admission();
     event_completion();
@@ -9425,6 +10045,7 @@ int main(void) {
     fd_native_admission();
     fd_native_retirement();
     pair_selector_scope();
+    selector_actor_scope();
     duplicate_prepared_admission();
     fd_shared_mutations(); pidfd_shared_birth(); process_shared_waits(); process_remote_repair(); close_shared_completion();
     process_signal_admission();
@@ -9432,11 +10053,12 @@ int main(void) {
     native_ioctl_route();
     readiness_ignored_effect();
     queued_actions();
+    readiness_deferred_peer();
     barrier_admission(); readiness_admission_order(); readiness_entry_interrupt(); readiness_signal_return(); readiness_parked_signal_return(); readiness_cancel_entry(); readiness_pending_signal_cancel(); readiness_admission_identity(); entry_fence_ownership(); control_deadlines(); pid_collection_waiters(); terminal_buffer_completion(); ioctl_publication_completion(); notification_queue(); virtual_listener_lifetime(); notification_policy_binding(); md_test_seccomp_notify(); buffered_io_pressure(); prepared_input(); captured_writes(); repair_events(); repair_retirement(); quiescent_birth(); event_accounting();
     for (unsigned mode=0;mode<4;++mode) {
         completed_open(mode,SIGUSR1); completed_open(mode,SIGRTMAX);
     }
-    provider_wait_restarts(); provider_wait_boundaries(); wait_admission_wakeup(); readiness_wait_retirement(); readiness_expired_observer(); debugger_wait_cancellation(); debugger_shared_waits();
+    provider_wait_restarts(); provider_wait_boundaries(); wait_admission_wakeup(); readiness_wait_retirement(); readiness_expired_observer(); readiness_timespec_compat(); debugger_wait_cancellation(); debugger_shared_waits();
     process_wait_signal_receipts();
     memory_shared_detach();
     adapter_native_receipts();
@@ -9449,6 +10071,8 @@ int main(void) {
     signal_group_resource();
     thread_exit_target();
     stopped_call_context();
+    allocation_terminal_journal();
+    allocation_during_table_copy();
     proc_call_context();
     image_entry_identity();
     for (unsigned order=0;order<6;++order) for (int descriptor=0;descriptor<2;++descriptor)
@@ -9461,6 +10085,10 @@ int main(void) {
     terminal_observation_idempotent();
     terminal_observation_inheritance();
     borrowed_action_terminal();
+    native_wait_custody(0,0);
+    native_wait_custody(1,0);
+    native_wait_custody(1,1);
+    puts("PASS native wait: direct private IO, shared completion and intact terminal event after displacement");
     borrowed_terminal_replacement();
     retirement_preparation_terminal();
     retirement_preparation_blocked();

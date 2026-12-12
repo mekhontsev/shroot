@@ -210,7 +210,10 @@ an inherited filter can still reject syscall number -1.
 
 `seccomp_notify` supplies RECV/SEND/ID_VALID and readiness through the shared
 control-file provider and wakeup. Notification IDs have a hash index and RECV
-uses a ready queue. Only notification operations incur these costs.
+uses a ready queue. POLLIN reflects readable requests, not cancelled
+ones. An unread withdrawal leaves one receive admission: RECV takes
+the next live request first or returns ENOENT instead of blocking.
+Cancellation after RECV does not leave another admission.
 
 RECV holds its message through the adapter's terminal copy acknowledgement.
 EFAULT or receiver cancellation requeues an unanswered message. A committed

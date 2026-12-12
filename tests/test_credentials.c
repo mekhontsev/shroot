@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "task_registry.h"
+#include "test_registry_peer.h"
 #include "task_resources.h"
 #include "inode_internal.h"
 #include "fs_operation.h"
@@ -119,7 +120,7 @@ static void identities(void) {
     struct md_task_registry *registry = md_task_registry_create(); assert(registry);
     assert(!md_task_registry_publish(registry, 123, 120, &child, NULL));
     struct md_task_snapshot read;
-    assert(md_task_registry_read(registry, 123, 119, &read) == -EPERM);
+    assert(md_task_registry_read(registry, 123, test_unrelated_peer(120), &read) == -EPERM);
     assert(!md_task_registry_read(registry, 123, 120, &read));
     md_identity_release(&child);
     assert(read.identity.uid.effective == 1000 && md_identity_group_count(&read.identity) == 2);
@@ -220,7 +221,7 @@ static void root_context(struct md_inode_store *s) {
         else { assert(!out.error && out.fd>=0); close(out.fd); }
     }
     struct md_task_snapshot snap;
-    assert(md_task_registry_read(fs.tasks,123,119,&snap)==-EPERM);
+    assert(md_task_registry_read(fs.tasks,123,test_unrelated_peer(120),&snap)==-EPERM);
     assert(!md_task_registry_read(fs.tasks,123,120,&snap) && snap.root.object[0]);
     assert(snap.mounts==fs.mounts); md_task_snapshot_release(&snap);
     out=root_call(&fs,123,MD_FS_OPEN,-1,"/",O_RDONLY|O_DIRECTORY,NULL,0);
@@ -265,7 +266,7 @@ static void retained_request_context(struct md_inode_store *s) {
     assert(original.fs && original.files && replacement.fs && replacement.files);
     assert(!md_task_registry_publish(fs.tasks,123,120,&privileged,&original));
     struct md_fs_context context;
-    assert(md_fs_context_begin(&fs,123,119,&context)==-EPERM && !context.filesystem);
+    assert(md_fs_context_begin(&fs,123,test_unrelated_peer(120),&context)==-EPERM && !context.filesystem);
     md_fs_context_end(&context);
     assert(!md_fs_context_begin(&fs,123,120,&context));
     assert(context.task.fs==original.fs && context.task.files==original.files);

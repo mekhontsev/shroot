@@ -92,7 +92,7 @@ static void initial_sysfs(struct md_filesystem *fs) {
     assert(!alias.error && alias.fd>=0); close(alias.fd);
     assert(!md_inode_rename(fs->store,-1,"/moved-sys",-1,"/sys",0));
     struct md_mount_graph_parcel parcel={0};
-    assert(md_mount_graph_portable(fs->mounts));
+    assert(!md_mount_graph_check_export(fs->mounts));
     assert(!md_mount_graph_export(fs->mounts,fs->store->lifetime->root,&parcel));
     struct md_mount_namespace *imported=NULL;
     assert(!md_mount_graph_import(&parcel,&imported));
@@ -156,7 +156,7 @@ static void initial_devices(struct md_filesystem *fs) {
     assert(read(r.fd,bytes,2)==2 && !memcmp(bytes,"ok",2)); close(r.fd);
     close(root); md_fs_anchor_release(detached); assert(!md_view_mount_collect(fs));
     struct md_mount_graph_parcel parcel={0};
-    assert(md_mount_graph_portable(fs->mounts));
+    assert(!md_mount_graph_check_export(fs->mounts));
     assert(!md_mount_graph_export(fs->mounts,fs->store->lifetime->root,&parcel));
     struct md_mount_namespace *imported=NULL;
     assert(!md_mount_graph_import(&parcel,&imported));
@@ -166,13 +166,13 @@ static void initial_devices(struct md_filesystem *fs) {
     shared_memory(&foreign,"/devices-again/shm/nested/sentinel");
     shared_memory(&foreign,"/devices-again/pts/sentinel");
     mount_request(fs,MD_FS_MOUNT_BIND,MS_BIND,"/devices-copy/null","/memory-source/sentinel");
-    assert(!md_mount_graph_portable(fs->mounts));
+    assert(md_mount_graph_check_export(fs->mounts)==-EOPNOTSUPP);
     assert(md_mount_graph_export(fs->mounts,fs->store->lifetime->root,&parcel)==-EOPNOTSUPP);
     assert(request(&foreign,MD_FS_STAT,"/devices-copy/null",0,NULL,NULL).error==-EOPNOTSUPP);
     shared_memory(fs,"/devices-copy/null");
     mount_request(fs,MD_FS_MOUNT_UMOUNT,MNT_DETACH,"/devices-copy/null",NULL);
     assert(!md_view_mount_collect(fs));
-    assert(md_mount_graph_portable(fs->mounts));
+    assert(!md_mount_graph_check_export(fs->mounts));
     shared_memory(&foreign,"/devices-again/shm/sentinel");
     md_mount_namespace_release(imported);
     mount_request(fs,MD_FS_MOUNT_UMOUNT,MNT_DETACH,"/devices-copy",NULL);

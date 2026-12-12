@@ -4,8 +4,10 @@
 #include "test_fd_accounting.h"
 #include "task_resources.h"
 #include "task_registry.h"
+#include "test_registry_peer.h"
 #include "event_wait.h"
 #include "fd_mutation.h"
+#include "fd_range.h"
 #include "fd_exchange.h"
 #include "fd_delivery.h"
 #include "fd_receipt.h"
@@ -669,14 +671,18 @@ static void registry_and_readers(struct md_fs_anchor *a, struct md_fs_anchor *b)
     assert(!md_domain_scoped(resources.fs));
     struct md_identity identity=md_identity_new(0,0);
     struct md_task_registry *registry=md_task_registry_create(); assert(registry);
-    assert(!md_task_registry_publish(registry,123,120,&identity,&resources));
+    pid_t owner=getpid(), group=owner+1, tid=group+2;
+    assert(!md_task_registry_publish(registry,tid,group,&identity,&resources));
     struct md_task_snapshot snapshot;
-    assert(md_task_registry_read(registry,123,119,&snapshot)==-EPERM);
+    assert(md_task_registry_read(registry,tid,test_unrelated_peer(group),&snapshot)==-EPERM);
     assert(!snapshot.files && !snapshot.cwd);
-    assert(!md_task_registry_read(registry,123,120,&snapshot));
+    assert(!md_task_registry_read(registry,tid,owner,&snapshot));
+    assert(snapshot.files==resources.files && snapshot.cwd==a);
+    md_task_snapshot_release(&snapshot);
+    assert(!md_task_registry_read(registry,tid,group,&snapshot));
     assert(snapshot.files==resources.files && snapshot.cwd==a && snapshot.mounts==a->view);
     assert(!md_domain_set_cwd(resources.fs,b)); assert(snapshot.cwd==a);
-    md_task_registry_forget(registry,123); md_task_registry_destroy(registry);
+    md_task_registry_forget(registry,tid); md_task_registry_destroy(registry);
     md_identity_release(&identity); assert(!md_resources_release(&resources));
     put(snapshot.files,9,a,0);
     struct readers readers={.table=snapshot.files,.a=a,.b=b};
@@ -936,7 +942,8 @@ static void mutations(struct md_fs_anchor *a, struct md_fs_anchor *b) {
         put(files,13,b,FD_CLOEXEC);
         args[0]=13;
         assert(!md_fd_mutation_prepare(files,SYS_ioctl,args,&op));
-        assert(!md_fd_mutation_abandon(&op,files)); expect(files,13,NULL,0);
+        assert(!md_fd_mutation_abandon(&op,files));
+        expect(files,13,i ? b : NULL,i ? FD_CLOEXEC : 0);
         args[0]=10;
     }
     assert(!md_fd_mutation_prepare(files,SYS_close,args,&op));
@@ -947,11 +954,52 @@ static void mutations(struct md_fs_anchor *a, struct md_fs_anchor *b) {
     assert(!md_fd_mutation_prepare(files,SYS_close_range,args,&op));
     assert(!md_fd_mutation_finish(&op,files,0));
     expect(files,11,a,FD_CLOEXEC); expect(files,12,a,FD_CLOEXEC);
+    put(files,13,b,0);
+    put(files,14,b,FD_CLOEXEC);
+    args[1]=UINT_MAX;
+    assert(!md_fd_mutation_prepare(files,SYS_close_range,args,&op));
+    allocation_budget=0;
+    assert(!md_fd_mutation_abandon(&op,files));
+    allocation_budget=-1;
+    expect(files,11,a,FD_CLOEXEC); expect(files,12,a,FD_CLOEXEC);
+    expect(files,13,NULL,0); expect(files,14,b,FD_CLOEXEC);
+    args[1]=12;
+    /* No possible kernel result changes the table left with another owner. */
+    const unsigned isolated[]={CLOSE_RANGE_UNSHARE,CLOSE_RANGE_UNSHARE|CLOSE_RANGE_CLOEXEC,0x80000000u};
+    for (unsigned i=0;i<sizeof(isolated)/sizeof(*isolated);++i) {
+        args[2]=isolated[i];
+        assert(!md_fd_mutation_prepare(files,SYS_close_range,args,&op));
+        assert(!md_fd_mutation_abandon(&op,files));
+        expect(files,11,a,FD_CLOEXEC); expect(files,12,a,FD_CLOEXEC);
+    }
+    const unsigned long invalid_dups[][3]={{11,11,0},{(unsigned long)-1,12,0},{11,12,O_NONBLOCK},
+        {INT_MAX,12,0},{11,INT_MAX,O_CLOEXEC}};
+    for (unsigned i=0;i<sizeof(invalid_dups)/sizeof(*invalid_dups);++i) {
+        memcpy(args,invalid_dups[i],sizeof(invalid_dups[i]));
+        allocation_budget=0;
+        assert(!md_fd_mutation_prepare(files,SYS_dup3,args,&op));
+        assert(!md_fd_mutation_abandon(&op,files));
+        allocation_budget=-1;
+        expect(files,11,a,FD_CLOEXEC); expect(files,12,a,FD_CLOEXEC);
+    }
+    args[0]=11; args[2]=INT_MAX;
+    for (unsigned i=0;i<2;++i) {
+        args[1]=i ? F_DUPFD_CLOEXEC : F_DUPFD;
+        allocation_budget=0;
+        assert(!md_fd_mutation_prepare(files,SYS_fcntl,args,&op));
+        assert(!md_fd_mutation_abandon(&op,files));
+        allocation_budget=-1;
+        expect(files,11,a,FD_CLOEXEC);
+    }
     args[0]=11; args[1]=12; args[2]=0;
     assert(!md_fd_mutation_prepare(files,SYS_dup3,args,&op));
     assert(!md_fd_mutation_abandon(&op,files));
     expect(files,11,a,FD_CLOEXEC); expect(files,12,NULL,0);
     args[0]=11; args[1]=F_SETFD;
+    args[2]=FD_CLOEXEC;
+    assert(!md_fd_mutation_prepare(files,SYS_fcntl,args,&op));
+    assert(!md_fd_mutation_abandon(&op,files)); expect(files,11,a,FD_CLOEXEC);
+    args[2]=0;
     assert(!md_fd_mutation_prepare(files,SYS_fcntl,args,&op));
     assert(!md_fd_mutation_abandon(&op,files)); expect(files,11,NULL,0);
     args[0]=(unsigned long)AT_FDCWD; args[2]=O_PATH|O_CLOEXEC;
@@ -966,6 +1014,7 @@ static void mutations(struct md_fs_anchor *a, struct md_fs_anchor *b) {
     assert(md_fd_mutation_terminal_open(&op,(unsigned long)AT_FDCWD,&result) && result<0);
     assert(md_fd_mutation_terminal_open(&op,(unsigned)AT_FDCWD,&result) && result<0);
     result=123;
+    assert(!md_fd_mutation_terminal_open(&op,INT_MAX,&result) && result==123);
     assert(!md_fd_mutation_terminal_open(&op,1UL<<32,&result) && result==123);
     assert(!md_fd_mutation_terminal_open(&op,(unsigned long)-4096,&result) && result==123);
     op.args[0]=3;
@@ -1419,7 +1468,7 @@ static void vector_custody(void) {
         close(pipefd[0]); md_fd_channel_release(channel);
         assert(descriptors()==before);
     }
-    for (int delivered=0;delivered<2;++delivered) {
+    for (int delivered=0;delivered<2;++delivered) for (int shutdown_mode=0;shutdown_mode<3;++shutdown_mode) {
         struct md_fd_channel *channel=NULL; assert(!md_fd_channel_new(&channel));
         struct md_fd_origins *files=md_fd_origins_new(); assert(files);
         int endpoint=fcntl(md_fd_channel_endpoint(channel),F_DUPFD_CLOEXEC,0); assert(endpoint>=0);
@@ -1443,8 +1492,11 @@ static void vector_custody(void) {
             memcpy(&installed,CMSG_DATA(&control.align),sizeof(installed));
             assert(fcntl(installed,F_GETFD)==FD_CLOEXEC);
         }
-        /* Terminal cancellation never rolls back the kernel-published prefix. */
-        assert(!md_fd_return_cancel(&handoff));
+        if (shutdown_mode) assert(!shutdown(endpoint,SHUT_RD));
+        /* Retire only outstanding custody, not the kernel-published prefix.
+         * EOF on the channel is not the result of the application's copy. */
+        if (shutdown_mode==2) assert(md_fd_return_finish(&handoff,-EFAULT,0)==-EFAULT);
+        else assert(!md_fd_return_cancel(&handoff));
         if (installed>=0) assert(fcntl(installed,F_GETFD)==FD_CLOEXEC && !close(installed));
         char byte; assert(read(pipefd[0],&byte,1)==0);
         close(pipefd[0]); close(endpoint); md_fd_origins_release(files); md_fd_channel_release(channel);
@@ -1673,7 +1725,7 @@ static void observed_return_failure(struct md_fs_anchor *a) {
     assert(!md_fd_origins_prepare_channel(files,channel,FD_CLOEXEC,&update));
     md_fd_origins_finish(&update,endpoint);
     int source=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(source>=0);
-    for (unsigned offered=0;offered<2;++offered) {
+    for (int offered=1;offered>=0;--offered) {
         int directory=offered ? open("/proc/self/fd",O_RDONLY|O_DIRECTORY|O_CLOEXEC) : source;
         assert(directory>=0);
         struct md_fd_table_observation observation={0};
@@ -1686,11 +1738,15 @@ static void observed_return_failure(struct md_fs_anchor *a) {
         assert(md_fd_return_progress(&operation,NULL)==(offered ? MD_FD_RETURN_READY : -ENOTDIR));
         struct md_fd_order next={0}; assert(!md_fd_order_begin(files,&next,NULL));
         if (offered) assert(!close(directory));
+        else assert(!shutdown(endpoint,SHUT_RD));
         allocation_budget=0;
         assert(md_fd_return_cancel(&operation)==(offered ? -EBADF : 0));
         assert(!operation.files.table && !operation.channel && !operation.delivery.capacity && number==-19);
         assert(md_fd_order_state(&next)==MD_RESOURCE_ORDER_READY && !md_fd_order_cancel(&next));
-        assert(!md_fd_channel_output_discard(channel));
+        if (offered) {
+            char byte;
+            assert(recv(endpoint,&byte,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
+        }
         allocation_budget=-1;
     }
     close(source); close(endpoint); md_fd_origins_release(files); md_fd_channel_release(channel);
@@ -1994,7 +2050,287 @@ static void native_input_pin(void) {
     md_identity_release(&root);
     assert(descriptors()==pin_before);
 }
+static void publish_marked(struct md_fd_order *turn,struct md_fd_attempt *attempt,int fd) {
+    assert(md_fd_attempt_finish(turn,attempt,fd)==1);
+    assert(md_fd_mark_read(turn,fd)==1);
+    assert(!md_fd_origins_set_flags(turn->table,fd,FD_CLOEXEC));
+    assert(!md_fd_mark_read(turn,fd));
+}
+static void interrupted_range(void) {
+    struct md_fd_origins *files=md_fd_origins_new();
+    struct md_fd_order turn={0};
+    struct md_fd_pending_mark *log=NULL;
+    assert(files && md_fd_order_begin(files,&turn,NULL)==1 && !md_fd_order_start(&turn));
+    int numbers[]={31,32,63,64,94,95,96,INT_MAX-1},copy[8];
+    assert(md_fd_journal_prepare(&log,numbers,8,31,96)==-EINVAL && !log);
+    assert(md_fd_journal_prepare(&log,(int[]){31,31},2,31,96)==-EINVAL && !log);
+    allocation_budget=1;
+    assert(md_fd_journal_prepare(&log,numbers,8,31,UINT_MAX)==-ENOMEM && !log);
+    allocation_budget=-1;
+    assert(!md_fd_journal_prepare(&log,numbers,8,31,UINT_MAX));
+    /* No operations during terminal publication may need more memory.
+     * The old flags remain visible until the owner commits or dies. */
+    assert(!md_fd_copy_marks(&turn,NULL,0));
+    allocation_budget=0;
+    md_fd_journal_finish(&turn,&log,MD_FD_INTERRUPTED);
+    allocation_budget=-1;
+    assert(!log && md_fd_copy_marks(&turn,copy,8)==8);
+    for (unsigned i=0;i<8;i++) {
+        unsigned seen=0;
+        for (unsigned j=0;j<8;j++) seen+=copy[j]==numbers[i];
+        assert(seen==1 && md_fd_mark_read(&turn,copy[i])==1);
+        assert(!md_fd_flags_direct(files,copy[i]) && !md_fd_origins_close_untracked(&turn,copy[i]));
+    }
+    assert(md_fd_flags_direct(files,33));
+    struct md_fd_absence absence={0};
+    assert(md_fd_origins_absence(&turn,4,5,&absence));
+    assert(md_fd_absent(&absence,4) && md_fd_absent(&absence,5));
+    for (unsigned i=0;i<8;i++) assert(!md_fd_absent(&absence,numbers[i]));
+    assert(!md_fd_journal_prepare(&log,numbers,3,31,63));
+    md_fd_journal_finish(&turn,&log,MD_FD_ROLLED_BACK);
+    assert(md_fd_copy_marks(&turn,NULL,0)==8);
+    assert(!md_fd_origins_close_range(files,32,63,0));
+    assert(md_fd_mark_read(&turn,31)==1 && !md_fd_mark_read(&turn,32));
+    assert(!md_fd_mark_read(&turn,63) && md_fd_mark_read(&turn,64)==1);
+    struct md_fd_origin_update update;
+    struct md_identity identity=md_identity_new(0,0);
+    struct md_fd_object *object=md_descriptor_inode_new(&identity,S_IFIFO|0600);
+    assert(object && !md_fd_origins_prepare_object(files,object,0,&update));
+    md_fd_origins_adopt(&update,64,0);
+    unsigned flags=0;
+    struct md_fd_object *adopted=md_fd_origins_object(files,64,&flags);
+    assert(adopted==object && flags==FD_CLOEXEC && md_fd_mark_read(&turn,64)==1);
+    md_fd_object_release(adopted);
+    assert(!md_fd_origins_set_flags(files,64,0) && !md_fd_mark_read(&turn,64));
+    adopted=md_fd_origins_object(files,64,&flags);
+    assert(adopted==object && !flags);
+    md_fd_object_release(adopted); md_fd_object_release(object); md_identity_release(&identity);
+    assert(!md_fd_origins_retire_slot(files,64,NULL));
+    assert(!md_fd_origins_retire_slot(files,95,NULL) && !md_fd_mark_read(&turn,95));
+    assert(md_fd_copy_marks(&turn,NULL,0)==4);
+    assert(!md_fd_journal_prepare(&log,numbers+4,3,94,96));
+    md_fd_journal_finish(&turn,&log,MD_FD_APPLIED);
+    assert(md_fd_copy_marks(&turn,NULL,0)==2 && md_fd_mark_read(&turn,31)==1);
+    assert(!md_fd_origins_close_range(files,INT_MAX-1,UINT_MAX,0));
+    assert(md_fd_copy_marks(&turn,NULL,0)==1);
+    md_fd_origins_exec(files);
+    assert(!md_fd_copy_marks(&turn,NULL,0));
+    assert(md_fd_origins_absence(&turn,4,5,&absence) && md_fd_absent(&absence,95));
+    assert(!md_fd_order_complete(&turn));
+    md_fd_origins_release(files);
+}
+static void pending_flags(void) {
+    struct md_fd_origins *files=md_fd_origins_new();
+    struct md_fd_order turn={0};
+    struct md_fd_attempt a={0},b={0};
+    assert(files && md_fd_order_begin(files,&turn,NULL)==1 && !md_fd_order_start(&turn));
+    assert(md_fd_mark_prepare(&turn,10)==-EOPNOTSUPP && !md_fd_mark_read(&turn,10));
+    allocation_budget=0;
+    assert(!md_fd_attempt_begin(&turn,&a) && !md_fd_attempt_begin(&turn,&b));
+    assert(md_fd_mark_prepare(&turn,10)==-ENOMEM && !md_fd_mark_read(&turn,10));
+    allocation_budget=-1;
+    assert(!md_fd_mark_prepare(&turn,10));
+    md_fd_marks_finish(&turn,0);
+    assert(!md_fd_mark_read(&turn,10) && !md_fd_attempt_finish(&turn,&a,10));
+    assert(!md_fd_attempt_begin(&turn,&a));
+    assert(!md_fd_mark_prepare(&turn,10) && !md_fd_mark_prepare(&turn,11));
+    md_fd_marks_finish(&turn,1);
+    assert(!md_fd_mark_read(&turn,9) && md_fd_mark_read(&turn,10)==1);
+    int copied[2];
+    assert(md_fd_copy_marks(&turn,NULL,0)==2 && md_fd_copy_marks(&turn,copied,2)==2);
+    assert((copied[0]==10 && copied[1]==11) || (copied[0]==11 && copied[1]==10));
+    assert(!md_fd_attempt_finish(&turn,&a,-1));
+    assert(!md_fd_copy_marks(&turn,NULL,0));
+    assert(md_fd_mark_read(&turn,10)==2 && md_fd_mark_read(&turn,11)==2);
+    assert(!md_fd_attempt_begin(&turn,&a));
+    assert(md_fd_mark_read(&turn,10)==3);
+    /* A fresh attempt can reuse the cancelled number while b is live. */
+    assert(!md_fd_attempt_finish(&turn,&a,10));
+    publish_marked(&turn,&b,11);
+    assert(!md_fd_mark_read(&turn,11));
+    assert(!md_fd_attempt_begin(&turn,&b) && !md_fd_mark_prepare(&turn,12));
+    md_fd_marks_finish(&turn,1);
+    assert(md_fd_copy_marks(&turn,copied,2)==1 && copied[0]==12);
+    assert(!md_fd_origins_set_flags(files,12,0) && !md_fd_attempt_finish(&turn,&b,12));
+    assert(!md_fd_copy_marks(&turn,NULL,0));
+    /* A younger attempt cannot have released the older reservation, even
+     * when it dies before the second mark has finished staging. */
+    for (int staged=0;staged<2;++staged) {
+        assert(!md_fd_attempt_begin(&turn,&a));
+        assert(!md_fd_mark_prepare(&turn,10));
+        md_fd_marks_finish(&turn,1);
+        assert(!md_fd_attempt_begin(&turn,&b));
+        assert(!md_fd_mark_prepare(&turn,11));
+        if (staged) md_fd_attempt_terminal(&b,-1);
+        md_fd_marks_finish(&turn,1);
+        if (!staged) assert(!md_fd_attempt_finish(&turn,&b,-1));
+        assert(md_fd_mark_read(&turn,10)==1 && md_fd_mark_read(&turn,11)==2);
+        assert(md_fd_copy_marks(&turn,copied,2)==1 && copied[0]==10);
+        publish_marked(&turn,&a,10);
+        assert(!md_fd_mark_read(&turn,11));
+    }
+    /* A new allocation needs a free slot; replacing a descriptor does not.
+     * A range close may itself have released an installed file. */
+    for (unsigned trial=0;trial<5;++trial) {
+        assert(!md_fd_attempt_begin(&turn,&a) && !md_fd_attempt_begin(&turn,&b));
+        assert(!md_fd_mark_prepare(&turn,10) && !md_fd_mark_prepare(&turn,11));
+        md_fd_marks_finish(&turn,1);
+        md_fd_attempt_terminal(&b,-1);
+        assert(!md_fd_copy_marks(&turn,NULL,0));
+        if (trial==4) assert(!md_fd_origins_close_range(files,11,11,0));
+        struct md_fd_mutation op;
+        long nr=trial==3 ? SYS_dup3 : trial==2 ? SYS_dup : SYS_fcntl;
+        unsigned long args[6]={4,trial==3 ? 11 : trial==1 ? F_DUPFD_CLOEXEC : F_DUPFD,0};
+        assert(!md_fd_mutation_prepare(files,nr,args,&op));
+        assert(!md_fd_mutation_finish(&op,files,-EMFILE) && !md_fd_copy_marks(&turn,NULL,0));
+        assert(!md_fd_mutation_prepare(files,nr,args,&op));
+        assert(!md_fd_mutation_finish(&op,files,11));
+        assert(!md_fd_mark_read(&turn,11));
+        if (trial<3) assert(md_fd_copy_marks(&turn,copied,2)==1 && copied[0]==10);
+        else assert(!md_fd_copy_marks(&turn,NULL,0));
+        publish_marked(&turn,&a,10);
+    }
+    /* A kernel-selected result is evidence even without an origin.
+     * A caller-selected replacement may have overwritten an installed file. */
+    for (int selected=0;selected<=1;++selected) {
+        assert(!md_fd_attempt_begin(&turn,&a) && !md_fd_attempt_begin(&turn,&b));
+        assert(!md_fd_mark_prepare(&turn,10) && !md_fd_mark_prepare(&turn,11));
+        md_fd_marks_finish(&turn,1);
+        md_fd_attempt_terminal(&b,-1);
+        struct md_fd_origin_update update={0};
+        assert(!md_fd_origins_prepare(files,NULL,0,&update));
+        md_fd_origins_finish(&update,-EMFILE);
+        assert(!md_fd_copy_marks(&turn,NULL,0) && md_fd_mark_read(&turn,11)==2);
+        assert(!md_fd_origins_prepare(files,NULL,0,&update));
+        if (selected) md_fd_origins_finish_closed(&update,11,NULL);
+        else md_fd_origins_finish(&update,11);
+        assert(!md_fd_mark_read(&turn,11));
+        if (selected) assert(!md_fd_copy_marks(&turn,NULL,0));
+        else assert(md_fd_copy_marks(&turn,copied,2)==1 && copied[0]==10);
+        publish_marked(&turn,&a,10);
+    }
+    /* An unobserved native allocation reuses the dead waiter's slot.
+     * A successful syscall exit is evidence before the adapter queues its
+     * receipt. It gives no authority over a later replacement. */
+    for (int trial=0;trial<4;++trial) {
+        int local=trial&1;
+        int64_t journal=-1;
+        assert(!md_fd_attempt_begin(&turn,&a) && !md_fd_attempt_begin(&turn,&b));
+        if (local) a.journal=&journal;
+        assert(!md_fd_mark_prepare(&turn,10) && !md_fd_mark_prepare(&turn,11));
+        md_fd_marks_finish(&turn,1);
+        md_fd_attempt_terminal(&b,-1);
+        assert(md_fd_copy_capacity(&turn)==2);
+        assert(!md_fd_copy_marks(&turn,NULL,0) && md_fd_mark_read(&turn,11)==2);
+        if (local) journal=10;
+        else atomic_store(&a.published,10);
+        if (trial<2) {
+            assert(md_fd_copy_marks(&turn,copied,2)==1 && copied[0]==10);
+            assert(md_fd_mark_read(&turn,10)==1 && !md_fd_mark_read(&turn,11));
+        }
+        md_fd_mark_replaced(&turn,10);
+        assert(!md_fd_copy_marks(&turn,NULL,0));
+        assert(!md_fd_mark_read(&turn,10) && !md_fd_mark_read(&turn,11));
+        assert(!md_fd_attempt_finish(&turn,&a,10));
+    }
+    /* Two losses need two distinct vacancies. The last one settles the
+     * remaining bit without another probe, even after a younger admission. */
+    {
+        struct md_fd_attempt c={0};
+        assert(!md_fd_attempt_begin(&turn,&a) && !md_fd_attempt_begin(&turn,&b));
+        assert(!md_fd_attempt_begin(&turn,&c));
+        for (int fd=10;fd<=12;++fd) assert(!md_fd_mark_prepare(&turn,fd));
+        md_fd_marks_finish(&turn,1);
+        md_fd_attempt_terminal(&b,-1);
+        md_fd_attempt_terminal(&c,-1);
+        assert(!md_fd_attempt_begin(&turn,&b));
+        assert(md_fd_mark_below(&turn,INT_MAX,MD_FD_MARK_UNKNOWN)==12);
+        assert(md_fd_mark_below(&turn,12,MD_FD_MARK_FREE)==11);
+        assert(!md_fd_copy_marks(&turn,NULL,0));
+        assert(md_fd_mark_below(&turn,11,MD_FD_MARK_FREE)==-1);
+        assert(md_fd_copy_marks(&turn,copied,2)==1 && copied[0]==10);
+        publish_marked(&turn,&a,10);
+        md_fd_attempt_terminal(&b,-1);
+    }
+    /* A still-reserved bit identifies an old attempt only if no younger
+     * allocator could reuse it, and no death invalidated the observation. */
+    for (int race=0;race<3;++race) {
+        struct md_fd_attempt c={0};
+        assert(!md_fd_attempt_begin(&turn,&a) && !md_fd_attempt_begin(&turn,&b));
+        if (race==1) assert(!md_fd_attempt_begin(&turn,&c));
+        assert(!md_fd_mark_prepare(&turn,10) && !md_fd_mark_prepare(&turn,11));
+        md_fd_marks_finish(&turn,1);
+        if (race==2) assert(!md_fd_attempt_begin(&turn,&c));
+        /* A previous range close means that vacancy alone is inconclusive. */
+        assert(!md_fd_origins_close_range(files,11,11,0));
+        assert(!md_fd_attempt_finish(&turn,&b,-1));
+        assert(md_fd_mark_below(&turn,INT_MAX,MD_FD_MARK_UNKNOWN)==11);
+        assert(md_fd_mark_below(&turn,11,MD_FD_MARK_FREE)==10);
+        if (race==1) md_fd_attempt_terminal(&c,-1);
+        assert(md_fd_mark_below(&turn,10,MD_FD_MARK_RESERVED)==-1);
+        assert(md_fd_copy_marks(&turn,copied,2)==(race ? 0u : 1u));
+        assert(!md_fd_mark_read(&turn,11));
+        if (race==2) md_fd_attempt_terminal(&c,-1);
+        publish_marked(&turn,&a,10);
+    }
+    /* A killed publisher has no setter receipt. The file is live even
+     * when another attempt is cancelled and no allocator remains. */
+    for (unsigned trial=0;trial<4;++trial) {
+        assert(!md_fd_attempt_begin(&turn,&a) && !md_fd_attempt_begin(&turn,&b));
+        assert(!md_fd_mark_prepare(&turn,10) && !md_fd_mark_prepare(&turn,11));
+        md_fd_marks_finish(&turn,1);
+        md_fd_attempt_terminal(&b,11);
+        md_fd_attempt_terminal(&a,-1);
+        assert(!md_fd_mark_read(&turn,10) && md_fd_mark_read(&turn,11)==1);
+        assert(md_fd_flags_direct(files,10) && !md_fd_flags_direct(files,11));
+        assert(md_fd_copy_marks(&turn,copied,2)==1 && copied[0]==11);
+        assert(!md_fd_origins_close_untracked(&turn,11));
+        if (!trial) assert(!md_fd_origins_close_range(files,10,12,0));
+        else if (trial==1) assert(!md_fd_origins_set_flags(files,11,0));
+        else if (trial==2) assert(!md_fd_origins_retire_slot(files,11,NULL));
+        else md_fd_origins_exec(files);
+        assert(!md_fd_mark_read(&turn,11) && !md_fd_copy_marks(&turn,NULL,0));
+        assert(md_fd_flags_direct(files,11));
+    }
+    /* The terminal event need not wait for the range owner's turn. */
+    for (int commit=0;commit<=1;++commit) {
+        assert(!md_fd_attempt_begin(&turn,&a));
+        assert(!md_fd_mark_prepare(&turn,10));
+        struct md_fd_order queued={0};
+        assert(!md_fd_order_begin(files,&queued,NULL));
+        md_fd_marks_finish(&queued,0);
+        assert(!md_fd_order_cancel(&queued));
+        md_fd_attempt_terminal(&a,10);
+        assert(!md_fd_copy_marks(&turn,NULL,0));
+        md_fd_marks_finish(&turn,commit);
+        assert(md_fd_mark_read(&turn,10)==(unsigned)commit);
+        assert(!md_fd_origins_retire_slot(files,10,NULL));
+    }
+    /* A peer can close the installed file before the allocator reports
+     * that number. Unlike close_range, close tells us it found a file. */
+    for (int late=0;late<=1;++late) {
+        assert(!md_fd_attempt_begin(&turn,&b) && !md_fd_mark_prepare(&turn,12));
+        md_fd_marks_finish(&turn,1);
+        struct md_fd_mutation op;
+        unsigned long args[6]={12,12};
+        assert(!md_fd_mutation_prepare(files,SYS_close_range,args,&op));
+        assert(!md_fd_mutation_finish(&op,files,0) && md_fd_mark_read(&turn,12)==1);
+        assert(!md_fd_mutation_prepare(files,SYS_close,args,&op));
+        assert(!md_fd_mutation_finish(&op,files,-EBADF) && md_fd_mark_read(&turn,12)==1);
+        assert(!md_fd_mutation_prepare(files,SYS_close,args,&op));
+        assert(!md_fd_mutation_finish(&op,files,late ? -EIO : 0));
+        assert(!md_fd_mark_read(&turn,12) && !md_fd_attempt_finish(&turn,&b,12));
+    }
+    assert(!md_fd_attempt_begin(&turn,&a) && !md_fd_mark_prepare(&turn,13));
+    md_fd_marks_finish(&turn,1);
+    assert(!md_fd_order_complete(&turn));
+    md_fd_origins_release(files);
+    md_fd_attempt_terminal(&a,-1);
+    assert(!a.table);
+}
 void test_fd_origins(void) {
+    interrupted_range();
+    pending_flags();
     native_input_pin();
     native_loans();
     close_lifecycle();

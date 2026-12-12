@@ -105,8 +105,8 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(identity ${src}/guest_identity.c ${src}/process_access.c ${src}/user_namespace.c ${src}/namespace_identity.c ${src}/pid_namespace.c ${src}/process_limits.c ${src}/process_oom.c ${src}/task_status.c)
 set(raw ${src}/raw.c ${src}/memory.c ${src}/raw.S)
 set(wire ${src}/fs_wire.c ${src}/event_wait.c)
-add_library(guest-raw STATIC ${raw} ${src}/host_file.c)
-set_source_files_properties(${src}/host_file.c PROPERTIES
+add_library(guest-raw STATIC ${raw} ${src}/host_file.c ${src}/fd_cleanup.c)
+set_source_files_properties(${src}/host_file.c ${src}/fd_cleanup.c PROPERTIES
     COMPILE_OPTIONS "-ffreestanding;-fno-builtin;-fno-stack-protector;-mgeneral-regs-only")
 target_compile_definitions(guest-raw PRIVATE MD_NO_START MD_USE_LIBC)
 target_compile_options(guest-raw PRIVATE -O2 -Wall -Wextra -Werror ${shroot_archive_code})
@@ -149,7 +149,7 @@ list(APPEND mounts ${src}/binfmt.c ${src}/binfmt_rule.c ${src}/proc_paths.c ${sr
     ${src}/fs_landlock.c ${src}/fs_provider.c ${src}/fs_control.c ${src}/fs_mount_propagation.c)
 set(inodes ${src}/inode_store.c ${src}/inode_db.c ${src}/inode_schema.c ${src}/inode_super.c ${src}/inode_cache.c ${src}/inode_events.c ${src}/inode_watch.c ${src}/watch_queue.c ${src}/watch_source.c ${src}/inode_path.c ${src}/inode_path_cache.c
     ${src}/inode_directory.c ${src}/inode_import.c ${src}/inode_socket.c ${src}/inode_backing.c ${src}/storage_paths.c ${src}/inode_snapshot.c ${src}/inode_view.c ${src}/inode_maintenance.c ${src}/inode_fifo.c ${src}/inode_channel.c ${src}/file_open.c
-    ${identity} ${src}/task_registry.c ${src}/task_status.c ${src}/guest_domain.c ${src}/mount_namespace.c ${origins} ${src}/inode_metadata.c ${src}/inode_xattr.c ${src}/inode_capability.c ${src}/inode_acl.c ${src}/posix_acl.c
+    ${identity} ${src}/task_registry.c ${src}/task_status.c ${src}/guest_domain.c ${src}/host_open.c ${src}/mount_namespace.c ${origins} ${src}/inode_metadata.c ${src}/inode_xattr.c ${src}/inode_capability.c ${src}/inode_acl.c ${src}/posix_acl.c
     ${src}/inode_overlay_policy.c ${src}/inode_landlock.c ${src}/inode_transient.c ${src}/inode_overlay.c ${src}/inode_overlay_write.c
     ${src}/inode_overlay_native.c)
 list(APPEND inodes ${src}/inode_reserve.c ${src}/inode_durability.c ${src}/inode_publication.c ${src}/inode_native.c ${src}/inode_leaf.c)
@@ -204,7 +204,7 @@ guest_executable(bootstrap ${src}/bootstrap.c ${src}/elf.c ${src}/exec.c ${src}/
     ${src}/file_calls.c ${src}/fs.c ${src}/proc_paths.c ${src}/proc_image.c ${src}/proc_control.c ${src}/program_files.c ${src}/task_status.c
     ${src}/namespace.c ${src}/namespace_proc.c ${src}/namespace_mount.c ${src}/namespace_mount_fd.c ${src}/namespace_bpf.c ${src}/namespace_landlock.c ${src}/socket_calls.c ${src}/socket_namespace.c ${src}/socket_identity.c ${src}/socket_ancillary.c ${src}/socket_routes.c ${src}/fd_metadata.c
     ${src}/task_receive.c ${src}/fs_client.c ${src}/fs_buffer_client.c ${src}/adapter_buffer.c ${src}/file_open.c ${wire} ${src}/raw.c ${src}/raw.S)
-target_sources(bootstrap PRIVATE ${src}/guest_execution.c ${src}/guest_transfer.c ${src}/identity_transfer.c ${src}/signal_calls.c ${src}/descriptor_calls.c ${src}/epoll_calls.c ${src}/descriptor_capture.c ${src}/freestanding_memory.c)
+target_sources(bootstrap PRIVATE ${src}/guest_execution.c ${src}/guest_fd_range.c ${src}/guest_transfer.c ${src}/identity_transfer.c ${src}/signal_calls.c ${src}/descriptor_calls.c ${src}/epoll_calls.c ${src}/descriptor_capture.c ${src}/freestanding_memory.c)
 target_sources(bootstrap PRIVATE ${src}/host_open.c)
 target_sources(bootstrap PRIVATE ${src}/fd_filter_program.c)
 target_sources(bootstrap PRIVATE ${src}/task_atomic.S)
@@ -317,6 +317,9 @@ if(SHROOT_BUILD_TESTS)
     target_include_directories(test_database PRIVATE ${src})
     target_compile_options(test_database PRIVATE -UNDEBUG)
     target_link_libraries(test_database PRIVATE guest-database)
+    if(SHROOT_SQLITE STREQUAL "bundled")
+        target_compile_definitions(test_database PRIVATE MD_BUNDLED_SQLITE)
+    endif()
     add_test(NAME database COMMAND test_database)
     add_test(NAME database_directory_io COMMAND test_database --directory-io)
     set_tests_properties(database PROPERTIES TIMEOUT 60)
@@ -471,7 +474,7 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(kernel_baseline tests/test_kernel_baseline.c tests/kernel_profile.c ${src}/task_descriptor.c ${src}/task_lifetime.c ${src}/fd_filesystem.c)
     target_compile_options(kernel_baseline PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_task_resources tests/test_task_resources.c tests/test_fd_origins.c tests/test_task_receive.c tests/test_ofd_order.c ${src}/task_registry.c ${src}/task_status.c
-        ${src}/task_resources.c ${src}/uts_namespace.c ${src}/ipc_namespace_services.c ${src}/sysv_shm.c ${src}/guest_domain.c ${src}/mount_namespace.c ${origins} ${identity} ${ipc}
+        ${src}/task_resources.c ${src}/uts_namespace.c ${src}/ipc_namespace_services.c ${src}/sysv_shm.c ${src}/guest_domain.c ${src}/host_open.c ${src}/mount_namespace.c ${origins} ${identity} ${ipc}
         ${src}/task_receive.c ${src}/event_wait.c ${src}/process_owner.c ${raw})
     target_compile_definitions(test_task_resources PRIVATE MD_NO_START MD_USE_LIBC)
     target_sources(test_task_resources PRIVATE tests/test_user_namespace.c ${src}/fd_selector.c)
@@ -530,6 +533,9 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(pidfd_table tests/test_pidfd_table.c)
     target_compile_options(pidfd_table PRIVATE -UNDEBUG)
     guest_executable(fd_observation tests/test_fd_observation.c ${origins} ${src}/mount_namespace.c ${identity})
+    guest_executable(test_fd_range tests/test_fd_range.c ${src}/fd_table_observation.c ${src}/task_descriptor.c ${src}/task_status.c ${src}/guest_fd_range.c)
+    target_compile_options(test_fd_range PRIVATE -iquote ${src} -UNDEBUG)
+    target_link_options(test_fd_range PRIVATE -Wl,--wrap=md_raw)
     target_compile_options(fd_observation PRIVATE -iquote ${src} -UNDEBUG)
     target_link_libraries(fd_observation PRIVATE guest-database m)
     guest_executable(task_helper_fd tests/test_task_helper_fd.c ${src}/task_helper.c ${src}/task_quiesce.c ${src}/task_checkpoint.c ${src}/task_wait.c
@@ -658,7 +664,8 @@ if(SHROOT_BUILD_TESTS)
     target_link_libraries(test_mounts PRIVATE guest-sha256)
     target_link_options(test_mounts PRIVATE -Wl,--wrap=memfd_create -Wl,--wrap=mmap -Wl,--wrap=calloc)
     target_link_options(test_mounts PRIVATE -Wl,--wrap=md_inode_store_reconnect -Wl,--wrap=md_fs_storage_readonly)
-    target_link_options(test_mounts PRIVATE -Wl,--wrap=mdi_lookup)
+    target_link_options(test_mounts PRIVATE -Wl,--wrap=md_fs_rights_transferable)
+    target_link_options(test_mounts PRIVATE -Wl,--wrap=mdi_lookup -Wl,--wrap=send)
     guest_executable(watch_guest tests/test_watch_guest.c)
     guest_executable(cooperative_guest tests/test_cooperative_guest.c)
     guest_executable(test_cooperative_native tests/test_cooperative_native.c ${src}/cooperative_native.S ${src}/file_open.c)

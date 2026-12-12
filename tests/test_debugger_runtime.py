@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Matched debugger lifecycle and profiler workflows for Shroot and Termux PRoot."""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ from test_proot_debugger import run
 from test_development_runtime import development_sources
 
 TARGET = '/tmp/md-debugger-tests'
+DEBUGGER_SOURCE = 'tests/test_debugger_guest.c'
 STRACE_DETACH = r'''
 import selectors
 from pathlib import Path
@@ -352,6 +354,17 @@ def outcome(name, output):
     return {'passed': passed, 'status': 'passed' if passed else 'failed'}
 
 
+def debugger_sources():
+    # Keep quoted includes relative to the C file in both guest workspaces.
+    root = Path(__file__).resolve().parents[1]
+    return {name: (root / name).read_text() for name in (
+        DEBUGGER_SOURCE, 'tests/trace_stop_diagnostic.h', 'src/process_owner.h', 'src/signal_abi.h')}
+
+
+def compile_debugger(directory):
+    return ['gcc', '-O0', '-g', '-pthread', directory + '/' + DEBUGGER_SOURCE, '-o', TARGET]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
@@ -371,7 +384,7 @@ def main():
                       or args.executor == 'app'):
         parser.error('runtime and namespace options apply only to Shroot')
     args.output.mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).with_name('test_debugger_guest.c')
+    fixture = debugger_sources()
     sources = development_sources()
     step = sources['/tmp/md-debug.c']
     remote = sources['/tmp/md-gdb.commands'].replace('/tmp/md-debug', '/tmp/md-debugger-step')
@@ -386,15 +399,17 @@ def main():
         env['LC_ALL'] = 'C'
         report = {'uid': os.getuid(), 'kernel': os.uname().release, 'cases': []}
         with tempfile.TemporaryDirectory(prefix='md-debugger-') as temporary:
+            for name, text in fixture.items():
+                path = Path(temporary, name)
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(text)
             Path(temporary, 'md-debugger-step.c').write_text(step)
             Path(temporary, 'md-gdbserver.commands').write_text(remote)
-            prefix = ['proot-distro', 'login', '--isolated', '--bind',
-                      str(source.resolve()) + ':' + TARGET + '.c', '--bind',
-                      temporary + ':/tmp']
+            prefix = ['proot-distro', 'login', '--isolated', '--bind', temporary + ':/tmp']
             if args.gdbserver_binary:
                 prefix += ['--bind', str(args.gdbserver_binary.resolve()) + ':/tmp/md-gdbserver']
             prefix += [args.proot, '--']
-            setup = run(prefix + ['gcc', '-O0', '-g', '-pthread', TARGET + '.c', '-o', TARGET], env, 30)
+            setup = run(prefix + compile_debugger('/tmp'), env, 30)
             assert setup['exitCode'] == 0, setup
             setup = run(prefix + ['gcc', '-O0', '-g', '/tmp/md-debugger-step.c', '-o', '/tmp/md-debugger-step'], env, 30)
             assert setup['exitCode'] == 0, setup
@@ -409,42 +424,46 @@ def main():
     else:
         suite = Suite(args.output, args.build, machine_entry=args.machine_entry, executor=args.executor)
         try:
-            if args.gdbserver_binary:
-                suite.upload(args.gdbserver_binary, suite.base+'/md-gdbserver')
-                suite.command(suite.run(args.instance, '--bind-ro', suite.base, '/mnt', '--',
-                                        '/bin/sh', '-ec', 'cp /mnt/md-gdbserver /tmp/md-gdbserver; chmod 755 /tmp/md-gdbserver'))
-            write_script(suite, args.instance, TARGET+'.c', source.read_text())
-            write_script(suite, args.instance, '/tmp/md-debugger-step.c', step)
-            write_script(suite, args.instance, '/tmp/md-gdbserver.commands', remote)
-            suite.command(suite.run(args.instance, '--', 'gcc', '-O0', '-g', '-pthread', TARGET+'.c', '-o', TARGET))
-            suite.command(suite.run(args.instance, '--', 'gcc', '-O0', '-g', '/tmp/md-debugger-step.c', '-o', '/tmp/md-debugger-step'))
-            for name, argv in cases:
-                case = {'name': name, 'passed': False}; suite.report['cases'].append(case)
-                try:
-                    options = ['--env', 'LC_ALL=C']
-                    if args.diagnostics:
-                        options.append('--diagnostics')
-                    child = (['unshare', '--mount', '--pid', '--fork', '--mount-proc']
-                             if args.pid_namespace else []) + argv
-                    if args.pid_namespace:
-                        command = [suite.runner, *suite.entry_options, *options, '--store', args.instance,
-                                   '--user', '0:0', '--', '/bin/sh', '-c', 'exec "$@"',
-                                   'debugger-test', *child]
-                    else:
-                        command = suite.run(args.instance, *options, *(['--user', '0:0']
-                            if name == 'credential-transition' else []), '--', *argv)
-                    output = suite.command(command, timeout=35)
-                    case.update(outcome(name, output))
-                    assert case['passed'] is not False, output
-                except Exception as error:
-                    case['error'] = str(error)
-                print(name, case, flush=True)
+            with ExitStack() as cleanup:
+                cleanup.callback(suite.command, ['rm', '-rf', '--', suite.base], quiet=True)
+                directory = '/tmp/md-debugger-src-' + suite.report['id']
+                suite.command(suite.run(args.instance, '--', 'mkdir', '-m', '700', directory))
+                cleanup.callback(suite.command, suite.run(args.instance, '--', 'rm', '-rf', '--', directory))
+                suite.command(suite.run(args.instance, '--', 'mkdir', directory + '/tests', directory + '/src'))
+                for name, text in fixture.items():
+                    write_script(suite, args.instance, directory + '/' + name, text)
+                if args.gdbserver_binary:
+                    suite.upload(args.gdbserver_binary, suite.base+'/md-gdbserver')
+                    suite.command(suite.run(args.instance, '--bind-ro', suite.base, '/mnt', '--',
+                                            '/bin/sh', '-ec', 'cp /mnt/md-gdbserver /tmp/md-gdbserver; chmod 755 /tmp/md-gdbserver'))
+                write_script(suite, args.instance, '/tmp/md-debugger-step.c', step)
+                write_script(suite, args.instance, '/tmp/md-gdbserver.commands', remote)
+                suite.command(suite.run(args.instance, '--', *compile_debugger(directory)))
+                suite.command(suite.run(args.instance, '--', 'gcc', '-O0', '-g', '/tmp/md-debugger-step.c', '-o', '/tmp/md-debugger-step'))
+                for name, argv in cases:
+                    case = {'name': name, 'passed': False}; suite.report['cases'].append(case)
+                    try:
+                        options = ['--env', 'LC_ALL=C']
+                        if args.diagnostics:
+                            options.append('--diagnostics')
+                        child = (['unshare', '--mount', '--pid', '--fork', '--mount-proc']
+                                 if args.pid_namespace else []) + argv
+                        if args.pid_namespace:
+                            command = [suite.runner, *suite.entry_options, *options, '--store', args.instance,
+                                       '--user', '0:0', '--', '/bin/sh', '-c', 'exec "$@"',
+                                       'debugger-test', *child]
+                        else:
+                            command = suite.run(args.instance, *options, *(['--user', '0:0']
+                                if name == 'credential-transition' else []), '--', *argv)
+                        output = suite.command(command, timeout=35)
+                        case.update(outcome(name, output))
+                        assert case['passed'] is not False, output
+                    except Exception as error:
+                        case['error'] = str(error)
+                    print(name, case, flush=True)
             suite.report['passed'] = all(c['passed'] is not False for c in suite.report['cases'])
         finally:
-            try:
-                suite.command(['rm', '-rf', '--', suite.base], quiet=True)
-            finally:
-                suite.finish()
+            suite.finish()
         report = suite.report
     if args.gdbserver_binary:
         with args.gdbserver_binary.open('rb') as binary:

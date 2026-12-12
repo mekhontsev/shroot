@@ -7,15 +7,19 @@
 #include "procfs_view.h"
 #include "fuse_view.h"
 #include "proc_paths.h"
+#include "proc_file.h"
 #include "mount_graph.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/sysmacros.h>
+#include <termios.h>
 #include <unistd.h>
 
 struct md_mount_identity { uint64_t native[4096]; unsigned guest[4096], count; };
@@ -84,7 +88,7 @@ static int paths_capture(struct md_filesystem *fs,const struct md_view_mount *se
             if (r) break;
             captured=1;
         }
-        char path[PATH_MAX]; r=md_view_path_at(fs,&root,m->target,m->parent,0,0,path,sizeof(path));
+        char path[PATH_MAX]; r=md_view_path_at(fs,&root,md_mount_fd(m->target),m->parent,0,0,path,sizeof(path));
         /* A retained mount may no longer have a reachable target, including
          * proc task dentries after exit, not just paths outside a chroot. */
         if (r==-ENOENT) { r=0; continue; }
@@ -345,10 +349,11 @@ struct md_mount_table_file {
     int has_identity;
     pthread_mutex_t lock;
     struct stat metadata;
+    char path[64];
     unsigned info;
     uint64_t generation;
     int latest, reading, error, linked, dirty;
-    int reader, writer;
+    int reader, writer, packet;
 };
 static void *table_retain(void *context) {
     struct md_mount_table_file *f=context;
@@ -377,6 +382,9 @@ static void table_release(void *context) {
 static int table_stat(void *context,struct stat *out) {
     *out=((struct md_mount_table_file *)context)->metadata; return 0;
 }
+static const char *table_path(void *context) {
+    return ((struct md_mount_table_file *)context)->path;
+}
 static int table_access(void *context,const struct md_identity *id,unsigned mode) {
     (void)context; (void)id;
     return mode&~7U ? -EINVAL : mode&(W_OK|X_OK) ? -EACCES : 0;
@@ -392,12 +400,27 @@ static int table_snapshot(struct md_mount_table_file *f) {
     if (fd<0) return -errno;
     if (f->reading>=0) close(f->reading);
     f->reading=fd;
-    if (f->reader>=0) { char byte; recv(f->reader,&byte,1,MSG_DONTWAIT|MSG_OOB); }
     return 0;
 }
 static long table_read_snapshot(struct md_mount_table_file *f,void *out,size_t size,int64_t offset) {
     long result=pread(f->reading,out,size,offset);
     return result<0 ? -errno : result;
+}
+/* Held under the table lock. A lost edge must wake watchers too. Leave
+ * the current partial snapshot readable, then report the persistent error. */
+static void table_failed(struct md_mount_table_file *f,int error) {
+    f->error=error;
+    if (f->writer>=0) { close(f->writer); f->writer=-1; }
+}
+static int table_acknowledge(struct md_mount_table_file *f) {
+    if (f->reader<0) return 0;
+    unsigned char byte;
+    ssize_t n;
+    do n=f->packet ? read(f->reader,&byte,1)
+        : recv(f->reader,&byte,1,MSG_DONTWAIT|MSG_OOB);
+    while (n<0 && errno==EINTR);
+    if (n<0) return -errno;
+    return n==1 && (f->packet ? (byte&TIOCPKT_FLUSHREAD) : byte=='m') ? 0 : -EIO;
 }
 struct table_refresh {
     struct md_control_pending pending;
@@ -442,11 +465,20 @@ static long table_refresh_resume(struct md_control_pending *base,void *out,size_
     int fd=fcntl(p->snapshot,F_DUPFD_CLOEXEC,3);
     if (fd<0) return -errno;
     pthread_mutex_lock(&f->lock);
-    close(f->latest); f->latest=p->snapshot; p->snapshot=-1;
-    if (f->reading>=0) close(f->reading);
-    f->reading=fd; f->error=0; f->dirty=f->generation!=p->generation;
-    if (!f->dirty && f->reader>=0) { char byte; recv(f->reader,&byte,1,MSG_DONTWAIT|MSG_OOB); }
-    result=table_read_snapshot(f,out,size,p->offset);
+    if (!f->error && f->dirty && f->generation==p->generation) {
+        int error=table_acknowledge(f);
+        if (error) table_failed(f,error);
+        else {
+            f->dirty=0;
+            close(f->latest); f->latest=p->snapshot; p->snapshot=-1;
+        }
+    }
+    if (f->error) { close(fd); result=f->error; }
+    else {
+        if (f->reading>=0) close(f->reading);
+        f->reading=fd;
+        result=table_read_snapshot(f,out,size,p->offset);
+    }
     pthread_mutex_unlock(&f->lock); return result;
 }
 static void table_refresh_dispose(struct md_control_pending *base) {
@@ -462,8 +494,8 @@ static long table_io(void *data,const struct md_control_actor *actor,unsigned op
     struct md_mount_table_file *f=data;
     pthread_mutex_lock(&f->lock);
     int start=!offset || f->reading<0;
-    int refresh=start && f->dirty;
-    int error=start && !refresh ? f->error : 0;
+    int error=start ? f->error : 0;
+    int refresh=start && !error && f->dirty;
     if (start && !refresh && !error) error=table_snapshot(f);
     long result=error;
     if (!refresh && !error) result=table_read_snapshot(f,out,size,offset);
@@ -484,7 +516,8 @@ static long table_io(void *data,const struct md_control_actor *actor,unsigned op
     return result ? result : -EPROTO;
 }
 static const struct md_control_file_ops table_ops={.retain=table_retain,.release=table_release,
-    .stat=table_stat,.access=table_access,.io=table_io,.filesystem=PROC_SUPER_MAGIC,.descriptor=table_descriptor};
+    .stat=table_stat,.access=table_access,.io=table_io,.filesystem=PROC_SUPER_MAGIC,
+    .descriptor=table_descriptor,.proc_path=table_path};
 
 static int table_socket(struct md_mount_table_file *f) {
     int pair[2];
@@ -503,21 +536,57 @@ static int table_socket(struct md_mount_table_file *f) {
     if (error) { close(pair[0]); close(pair[1]); return error; }
     f->reader=pair[0]; f->writer=pair[1]; return 0;
 }
+/* Without UNIX urgent data, a private packet-mode PTY supplies the same
+ * native readiness: one permanent readable byte and an independent priority
+ * packet. Flushing the peer's empty input queue wakes edge watchers even
+ * while a previous change is pending. No table data travels over the pair. */
+static int table_packet(struct md_mount_table_file *f) {
+    int flags=O_RDWR|O_CLOEXEC|O_NOCTTY|O_NONBLOCK;
+    int reader=open("/dev/ptmx",flags);
+    if (reader<0) return -errno;
+    int off=0,on=1,writer=-1;
+    int error=0;
+    if (ioctl(reader,TIOCSPTLCK,&off)
+            || (writer=ioctl(reader,TIOCGPTPEER,(unsigned long)flags))<0
+            || ioctl(reader,TIOCSPTLCK,&on) || ioctl(reader,TIOCPKT,&on)) error=-errno;
+    if (!error) {
+        ssize_t n=write(writer,"r",1);
+        if (n!=1) error=n<0 ? -errno : -EIO;
+    }
+    if (!error) {
+        /* EVENT_WAIT: publish only after delivery of the seed byte. */
+        struct pollfd p={.fd=reader,.events=POLLIN};
+        int ready;
+        do ready=poll(&p,1,1000); while (ready<0 && errno==EINTR);
+        if (ready<0 || !(p.revents&POLLIN)) error=ready<0 ? -errno : -EIO;
+    }
+    if (error) {
+        close(reader);
+        if (writer>=0) close(writer);
+        return error;
+    }
+    f->reader=reader; f->writer=writer; f->packet=1; return 0;
+}
 static int table_signal(struct md_mount_table_file *f) {
+    if (f->packet) return ioctl(f->writer,TCFLSH,(unsigned long)TCIFLUSH) ? -errno : 0;
     if (f->reader<0) return 0;
     char bytes[64];
-    while (recv(f->reader,bytes,sizeof(bytes),MSG_DONTWAIT)>0);
-    recv(f->reader,bytes,1,MSG_DONTWAIT|MSG_OOB);
-    ssize_t n=send(f->writer,"rm",2,MSG_OOB|MSG_DONTWAIT|MSG_NOSIGNAL);
+    ssize_t n;
+    while ((n=recv(f->reader,bytes,sizeof(bytes),MSG_DONTWAIT))>0);
+    if (n<0 && errno!=EAGAIN) return -errno;
+    if (recv(f->reader,bytes,1,MSG_DONTWAIT|MSG_OOB)<0 && errno!=EINVAL && errno!=EAGAIN)
+        return -errno;
+    n=send(f->writer,"rm",2,MSG_OOB|MSG_DONTWAIT|MSG_NOSIGNAL);
     return n==2 ? 0 : n<0 ? -errno : -EIO;
 }
 
 static void table_open(struct md_filesystem *fs,const struct md_fs_request *q,
-        struct md_fs_result *out,const struct md_fs_output *output,const struct stat *metadata) {
-    int fd=md_fs_mount_table(fs,q->mode,q->flags);
+        struct md_fs_result *out,const struct md_fs_output *output,const struct stat *metadata,
+        pid_t process,pid_t group) {
+    int fd=md_fs_mount_table(fs,q->mode,q->flags&(O_PATH|O_CLOEXEC));
     if (fd<0) { out->error=fd; return; }
     if ((q->flags&O_PATH) || !output || !output->control) {
-        out->fd=fd; md_view_capture(fs,fs->mounts,fs->inode_mount,out,output); return;
+        out->fd=fd; md_view_capture_open(fs,fs->mounts,fs->inode_mount,out,output,q->flags); return;
     }
     struct md_mount_table_file *f=calloc(1,sizeof(*f));
     if (!f) { close(fd); out->error=-ENOMEM; return; }
@@ -528,15 +597,24 @@ static void table_open(struct md_filesystem *fs,const struct md_fs_request *q,
     f->latest=fd; f->reading=f->reader=f->writer=-1; f->info=q->mode;
     int root=md_view_root_fd(fs);
     error=root<0 ? root : md_view_anchor_duplicate(fs,fs->mounts,md_view_root_mount(fs),root,&f->root_anchor);
+    if (!error) error=md_proc_file_mount_path(f->path,sizeof(f->path),q->offset,process,group,f->info);
     if (!error) error=md_fs_root_capture(fs,root,f->root_anchor,&f->root);
     if (root>=0) close(root);
     if (metadata) f->metadata=*metadata;
-    else if (!error && stat(q->mode ? "/proc/self/mountinfo" : "/proc/self/mounts",&f->metadata)) error=-errno;
+    else if (!error) {
+        char path[64];
+        snprintf(path,sizeof(path),"/proc/%d/%s",process,q->mode ? "mountinfo" : "mounts");
+        if (stat(path,&f->metadata)) error=-errno;
+    }
     if (!error) {
-        error=table_socket(f);
-        /* Optional AF_UNIX_OOB support. Without it, reads remain live but
-         * epoll explicitly rejects the regular-file carrier with EPERM. */
-        if (error==-EOPNOTSUPP) error=0;
+        do error=table_socket(f); while (error==-EINTR);
+        if (error==-EOPNOTSUPP) {
+            do error=table_packet(f); while (error==-EINTR);
+            /* A missing, restricted or exhausted devpts must not prevent
+             * reading mount tables. A regular descriptor rejects epoll. */
+            if (error==-ENOENT || error==-ENODEV || error==-ENXIO || error==-EACCES
+                    || error==-EPERM || error==-ENOSPC || error==-ENOTTY || error==-EOPNOTSUPP) error=0;
+        }
     }
     if (!error) {
         pthread_mutex_lock(&f->view->tables_lock);
@@ -549,7 +627,10 @@ static void table_open(struct md_filesystem *fs,const struct md_fs_request *q,
 }
 void md_fs_mount_table_open(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *out,const struct md_fs_output *output) {
-    if (q->directory[0]<0) { table_open(fs,q,out,output,NULL); return; }
+    if (q->directory[0]<0) {
+        table_open(fs,q,out,output,NULL,fs->actor ? fs->actor->tgid : getpid(),0);
+        return;
+    }
     /* The caller opens this proc inode before delegation. Never substitute
      * the caller's mount view for another task, or read Android's mount table. */
     char path[PATH_MAX];
@@ -569,7 +650,8 @@ void md_fs_mount_table_open(struct md_filesystem *fs,const struct md_fs_request 
         selected.mounts=target.mounts;
         error=md_mount_graph_sync(selected.mounts);
         if (!error) error=md_fs_root_select(&selected,&target.root);
-        if (!error) table_open(&selected,q,out,output,&captured);
+        if (!error) table_open(&selected,q,out,output,&captured,proc.process,
+            strstr(path,"/task/") ? target.tgid : 0);
     }
     fs->store->root_id=root;
     md_task_snapshot_release(&target);
@@ -588,8 +670,11 @@ void md_fs_mount_table_changed(struct md_filesystem *fs) {
          * same filesystem worker serializes rendering against mount changes. */
         pthread_mutex_lock(&f->lock);
         f->dirty=1; ++f->generation;
-        int changed=table_signal(f);
-        if (changed && !f->error) f->error=changed;
+        if (!f->error) {
+            int changed;
+            do changed=table_signal(f); while (changed==-EINTR);
+            if (changed) table_failed(f,changed);
+        }
         pthread_mutex_unlock(&f->lock);
         pthread_mutex_lock(&view->tables_lock);
         struct md_mount_table_file *next=f->next;

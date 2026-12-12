@@ -675,11 +675,14 @@ void test_ipc_connections(const char *directory) {
     struct md_ipc_connection before=connection(first,sockets[0]);
     int value=token(first,sockets[0]);
     /* Retain the sealed identity, but not the epoch leases, for a stale replay. */
-    int rights[4], stale=-1;
-    assert(!md_fd_bundle_peek(value,4,rights));
-    int snapshot[]={rights[0],rights[1],rights[0],rights[0]};
-    assert(!md_fd_bundle_pack(snapshot,4,&stale));
-    for (unsigned i=0;i<4;++i) assert(!close(rights[i]));
+    int rights[3], stale=-1, other=token(first,sockets[0]), next[3];
+    assert(!md_fd_bundle_peek(value,3,rights) && !md_fd_bundle_peek(other,3,next));
+    struct stat a,b;
+    assert(!fstat(rights[2],&a) && !fstat(next[2],&b) && a.st_dev==b.st_dev && a.st_ino==b.st_ino);
+    int snapshot[]={rights[0],rights[1],rights[0]};
+    assert(!md_fd_bundle_pack(snapshot,3,&stale));
+    for (unsigned i=0;i<3;++i) assert(!close(rights[i]) && !close(next[i]));
+    assert(!close(other));
     md_ipc_credentials_close(first);
     same(before,connection(second,sockets[0]),0);
     md_ipc_credentials_close(second);

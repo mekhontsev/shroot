@@ -5,6 +5,12 @@ import shlex
 from host_integration import adapter
 
 MAX_DEADLINE_SECONDS = 7200
+FILTER_OBSERVER = 'libshroot_guest_capabilities.so'
+
+
+def filter_observer_prefix(executor, name=FILTER_OBSERVER):
+    """Run outside the guest: test_filter_count.h needs a duplex socket on stdin."""
+    return [executor.native_path(executor.root + '/' + name), '--observe-filters']
 
 
 def add_external_watchdog(parser):

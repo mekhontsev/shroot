@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fs_mount_internal.h"
+#include "file_open.h"
 #include "mount_graph.h"
 #include "fs_wire.h"
 #include "mount_topology.h"
@@ -8,11 +9,13 @@
 #include "namespace_identity.h"
 #include "native_mounts.h"
 #include "inode_mount_boundary.h"
+#include "statx_abi.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 /* IDs belong to mount instances, not array positions or native inode numbers.
@@ -56,7 +59,7 @@ static void placement_index(struct md_mount_namespace *view) {
     for (unsigned end=tree->count+1;end;--end) {
         unsigned i=end-1;
         struct md_view_mount *m=md_view_mount_node(view,i);
-        if (m->source<0 || m->detached) continue;
+        if (!m->source || m->detached) continue;
         unsigned hash=placement_hash(m->parent,&m->guest);
         tree->lookup.next[i]=tree->lookup.buckets[hash];
         tree->lookup.buckets[hash]=(uint16_t)(i+1);
@@ -79,7 +82,7 @@ struct md_view_mount *md_view_mount_lookup(struct md_mount_namespace *view,
     if (tree->count<=8) {
         for (unsigned i=0;i<=tree->count;++i) {
             struct md_view_mount *m=md_view_mount_node(view,i);
-            if (m->source>=0 && !m->detached && m->parent==parent && md_view_same(st,&m->guest)) return m;
+            if (m->source && !m->detached && m->parent==parent && md_view_same(st,&m->guest)) return m;
         }
         return NULL;
     }
@@ -95,7 +98,7 @@ int md_view_mount_vacant(struct md_view_mount *entries,unsigned *count) {
         if (!entries[i].id && entries[i].generation<UINT64_MAX) return (int)i;
     if (*count>=MD_FS_MOUNTS_MAX) return -ENOSPC;
     unsigned i=(*count)++;
-    entries[i]=(struct md_view_mount){.source=-1,.target=-1}; return (int)i;
+    entries[i]=(struct md_view_mount){0}; return (int)i;
 }
 int md_mount_topology_order(unsigned count, const unsigned *parents, unsigned *order) {
     if (count>MD_FS_MOUNTS_MAX+1 || (count && (!parents || !order))) return -EINVAL;
@@ -154,7 +157,7 @@ int md_mount_id_allocate(unsigned *out) {
 struct md_mount_namespace *md_mount_namespace_new(void) {
     struct md_mount_namespace *n=calloc(1,sizeof(*n));
     if (n) {
-        n->base=(struct md_view_mount){.source=-1,.target=-1,.backing=MD_MOUNT_INODE,.generation=1};
+        n->base=(struct md_view_mount){.backing=MD_MOUNT_INODE,.generation=1};
         n->root=&n->base;
         int r=md_mount_id_allocate(&n->base.id);
         if (!r) r=md_mount_id_allocate(&n->shm_id);
@@ -198,11 +201,85 @@ int md_mount_namespace_lock_inherited(struct md_mount_namespace *n) {
     md_mount_members_release(&members);
     return error;
 }
+int md_mount_endpoint_take(struct md_mount_endpoint **out,int fd) {
+    if (fd<0) return -errno;
+    struct md_mount_endpoint *pin=malloc(sizeof(*pin));
+    if (!pin) { close(fd); return -ENOMEM; }
+    atomic_init(&pin->refs,1);
+    pin->fd=fd; pin->family=NULL; *out=pin;
+    return 0;
+}
+enum { PIN_BUCKETS=256 };
+static unsigned pin_bucket(dev_t device,ino_t inode) {
+    return (unsigned)(device^inode^(inode>>16))%PIN_BUCKETS;
+}
+int md_mount_endpoint_copy(struct md_mount_endpoint **out,struct md_mount_namespace *view,
+        const struct md_view_mount *owner,int fd,const struct stat *st) {
+    /* A store gives each backing a single physical name, even for logical
+     * hardlinks. Never merge arbitrary host dentries, control descriptors or
+     * files in a provider's native lower tree by device and inode alone. */
+    int eligible=owner && (owner->backing==MD_MOUNT_INODE
+        ? S_ISDIR(st->st_mode) || (S_ISREG(st->st_mode) && st->st_nlink==1)
+        : owner->backing==MD_MOUNT_PROC && owner->provider && S_ISDIR(st->st_mode));
+    struct md_mount_family *family=eligible && view ? view->family : NULL;
+    struct md_statx identity;
+    int flags=family ? fcntl(fd,F_GETFL) : -1;
+    if (flags<0 || !(flags&O_PATH)
+            || syscall(SYS_statx,fd,"",AT_EMPTY_PATH,STATX_MNT_ID,&identity)
+            || !(identity.stx_mask&STATX_MNT_ID) || !identity.stx_mnt_id)
+        return md_mount_endpoint_take(out,fcntl(fd,F_DUPFD_CLOEXEC,3));
+    unsigned bucket=pin_bucket(st->st_dev,st->st_ino);
+    /* Admission is worker-owned. Last release can run on a different thread;
+     * never hold the family lock across a descriptor operation. */
+    pthread_mutex_lock(&family->lock);
+    if (!family->index) family->index=calloc(PIN_BUCKETS,sizeof(*family->index));
+    int indexed=family->index!=NULL;
+    for (struct md_mount_endpoint *p=indexed ? family->index[bucket] : NULL;p;p=p->next) {
+        if (p->device==st->st_dev && p->inode==st->st_ino
+                && p->mount_id==identity.stx_mnt_id) {
+            *out=md_mount_endpoint_retain(p);
+            pthread_mutex_unlock(&family->lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&family->lock);
+    /* A descriptor operand can belong to the caller. Only index our own
+     * description of the admitted object, never an alias of that operand. */
+    int private_fd=indexed ? md_open_pinned(fd,O_PATH|(S_ISDIR(st->st_mode) ? O_DIRECTORY : 0)) : -1;
+    if (private_fd<0) return md_mount_endpoint_take(out,fcntl(fd,F_DUPFD_CLOEXEC,3));
+    int r=md_mount_endpoint_take(out,private_fd);
+    if (r) return r;
+    struct md_mount_endpoint *p=*out;
+    p->device=st->st_dev; p->inode=st->st_ino;
+    p->mount_id=identity.stx_mnt_id; p->family=family;
+    pthread_mutex_lock(&family->lock);
+    p->next=family->index[bucket]; family->index[bucket]=p; ++family->pins;
+    pthread_mutex_unlock(&family->lock);
+    return 0;
+}
+struct md_mount_endpoint *md_mount_endpoint_retain(struct md_mount_endpoint *pin) {
+    if (pin) atomic_fetch_add_explicit(&pin->refs,1,memory_order_relaxed);
+    return pin;
+}
+void md_mount_endpoint_release(struct md_mount_endpoint *pin) {
+    if (!pin) return;
+    struct md_mount_family *family=pin->family;
+    if (family) pthread_mutex_lock(&family->lock);
+    int last=atomic_fetch_sub_explicit(&pin->refs,1,memory_order_acq_rel)==1;
+    if (family && last) {
+        struct md_mount_endpoint **at=&family->index[pin_bucket(pin->device,pin->inode)];
+        while (*at!=pin) at=&(*at)->next;
+        *at=pin->next; --family->pins;
+        md_mount_family_unlock_after_drop(family);
+    } else if (family) pthread_mutex_unlock(&family->lock);
+    if (!last) return;
+    close(pin->fd); free(pin);
+}
 void md_view_mount_close(struct md_view_mount *mount) {
     /* A mount pin can duplicate the provider's shared directory lease.
      * Drop our pins before the last owner checks for independent holders. */
-    if (mount->source>=0) close(mount->source);
-    if (mount->target>=0) close(mount->target);
+    md_mount_endpoint_release(mount->source);
+    md_mount_endpoint_release(mount->target);
     md_mount_links_release(&mount->links);
     md_mount_policy_close(&mount->policy);
     md_inode_lifetime_release(mount->storage);
@@ -213,37 +290,37 @@ void md_view_mount_close(struct md_view_mount *mount) {
     md_provider_tree_release(mount->provider);
     md_ipc_namespace_release(mount->ipc_namespace);
     md_control_file_release(mount->file);
-    *mount=(struct md_view_mount){.source=-1,.target=-1,.detached=1,.generation=mount->generation};
+    *mount=(struct md_view_mount){.detached=1,.generation=mount->generation};
 }
 static int host_backing(const struct md_view_mount *m) {
     return m && (m->backing==MD_MOUNT_NATIVE || m->backing==MD_MOUNT_PROC);
 }
-int md_view_mount_prepare_transport(struct md_view_mount *m) {
-    if (m->local_custody) return 0;
+int md_view_mount_check_transport(struct md_view_mount *m,const struct md_view_mount *parent) {
+    if (m->transport!=MD_MOUNT_UNTESTED) return m->transport==MD_MOUNT_LOCAL ? -EOPNOTSUPP : 0;
     int fds[2]; unsigned count=0;
-    if (host_backing(m)) fds[count++]=m->source;
-    if (host_backing(m->parent)) fds[count++]=m->target;
-    if (!count) return 0;
-    int r=md_fs_rights_transferable(fds,count);
+    if (host_backing(m)) fds[count++]=md_mount_fd(m->source);
+    if (host_backing(parent)) fds[count++]=md_mount_fd(m->target);
+    int r=count ? md_fs_rights_transferable(fds,count) : MD_RIGHTS_TRANSFERABLE;
     if (r<0) return r;
-    m->local_custody=!r;
-    return 0;
+    if (r==MD_RIGHTS_STRIPPED) return -EOPNOTSUPP;
+    m->transport=r==MD_RIGHTS_TRANSFERABLE ? MD_MOUNT_TRANSFERABLE : MD_MOUNT_LOCAL;
+    return r==MD_RIGHTS_TRANSFERABLE ? 0 : -EOPNOTSUPP;
 }
 int md_view_mount_admit(struct md_view_mount *m,const struct stat *source) {
     if (!m->generation) return -EOVERFLOW;
     if (source) m->native=*source;
-    else if (fstat(m->source,&m->native)) return -errno;
-    if (fstat(m->target,&m->guest)) return -errno;
-    int error=md_mount_id_allocate(&m->id);
-    return error ? error : md_view_mount_prepare_transport(m);
+    else if (fstat(md_mount_fd(m->source),&m->native)) return -errno;
+    if (m->target && m->source==m->target) m->guest=m->native;
+    else if (fstat(md_mount_fd(m->target),&m->guest)) return -errno;
+    return md_mount_id_allocate(&m->id);
 }
-int md_view_mount_clone(struct md_view_mount *out,const struct md_view_mount *source,int target,
-        struct md_view_mount *parent) {
-    uint64_t generation=out->generation;
-    *out=(struct md_view_mount){.source=-1,.target=-1,.generation=generation+1,
+int md_view_mount_clone(struct md_view_mount *out,const struct md_view_mount *source,
+        struct md_view_mount *parent,uint64_t generation) {
+    *out=(struct md_view_mount){.generation=generation,
+        .source=md_mount_endpoint_retain(source->source),.target=md_mount_endpoint_retain(source->target),
+        .native=source->native,.guest=source->guest,
         .parent=parent,.backing=source->backing,.locked=source->locked,
         .root_providers=source->root_providers,
-        .local_custody=source->local_custody,
         .links=md_mount_links_copy(&source->links),
         .storage=md_inode_lifetime_retain(source->storage),
         .pid_namespace=md_pid_namespace_retain(source->pid_namespace),
@@ -253,9 +330,7 @@ int md_view_mount_clone(struct md_view_mount *out,const struct md_view_mount *so
         .file=md_control_file_retain(source->file),
         .policy={.local=md_mount_policy_flags(&source->policy)}};
     atomic_init(&out->anchors,0);
-    if ((out->source=fcntl(source->source,F_DUPFD_CLOEXEC,3))<0
-            || (out->target=fcntl(target,F_DUPFD_CLOEXEC,3))<0) return -errno;
-    return md_view_mount_admit(out,NULL);
+    return generation ? md_mount_id_allocate(&out->id) : -EOVERFLOW;
 }
 void md_view_mount_forget(struct md_fs_mounts *tree, struct md_view_mount *mount) {
     tree->lookup.valid=0;

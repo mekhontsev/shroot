@@ -17,6 +17,9 @@ struct md_mount_source {
     struct md_provider_tree *provider;
     struct md_ipc_namespace *ipc;
 };
+/* Borrow the prepared source. A provider may supply its directory lease
+ * directly at startup; only the provider retains that open description. */
+int md_mount_source_pin(struct md_mount_endpoint **,const struct md_mount_source *);
 void md_mount_source_close(struct md_mount_source *);
 int md_mount_source_create(struct md_filesystem *,const struct md_fs_request *,struct md_mount_source *);
 #endif

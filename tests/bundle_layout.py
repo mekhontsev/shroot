@@ -48,7 +48,7 @@ def audit_bundle(prefix, readelf='readelf', *, production=False, system=None, ve
     prefix = Path(prefix).resolve()
     runtime = prefix / 'libexec/shroot'
     metadata = json.loads((runtime / 'runtime.json').read_text())
-    assert metadata['format'] == 1 and metadata['minimumKernel'] == '5.15', metadata
+    assert metadata['format'] == 1 and metadata['minimumKernel'] == '5.10', metadata
     assert metadata['system'] in ('Android', 'Linux'), metadata
     assert metadata['architecture'].lower() in ('aarch64', 'arm64'), metadata
     assert isinstance(metadata['testHooks'], bool), metadata

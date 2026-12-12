@@ -234,7 +234,15 @@ static void rejected_observation(void) {
     assert(dup3(directory,o.candidates[1],O_CLOEXEC)==o.candidates[1]);
     assert(md_fd_table_observation_read(&o,output)==-EPROTO);
     assert(output[0]==-19 && output[1]==-19 && output[2]==-19);
-    close(o.candidates[1]); close(directory);
+    close(o.candidates[1]);
+    /* A reserved slot is invisible in proc. If it displaces a receive past
+     * the final candidate, reporting an empty or shorter prefix loses an FD. */
+    int displaced=fcntl(directory,F_DUPFD_CLOEXEC,o.candidates[2]+1);
+    assert(displaced>o.candidates[2]);
+    assert(md_fd_table_observation_read(&o,output)==-EPROTO && output[0]==-19);
+    assert(dup3(directory,o.candidates[0],O_CLOEXEC)==o.candidates[0]);
+    assert(md_fd_table_observation_read(&o,output)==-EPROTO && output[0]==-19);
+    close(o.candidates[0]); close(displaced); close(directory);
     assert(md_fd_table_observation_read(&o,output)==-EBADF && output[0]==-19);
     assert(descriptors()==before);
     puts("PASS FD observation rejection: unarmed, duplicate arm, non-prefix mutation and lost directory leave output unchanged");

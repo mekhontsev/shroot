@@ -240,8 +240,39 @@ static void library_relocation(const char *base) {
     puts("PASS relocated library backup and independent restore publish regular archives and directory stores");
 }
 
+static void backup_names(const char *base) {
+    /* Linux filenames and link targets are bytes, not text in the host locale. */
+    const char file[]="/F\xc5\x91tan\xc3\xba.pem", alias[]="/z\xff", link[]="/cert";
+    char source[PATH_MAX],archive[PATH_MAX],target[PATH_MAX];
+    assert(snprintf(source,sizeof(source),"%s/names",base)<(int)sizeof(source));
+    assert(snprintf(archive,sizeof(archive),"%s/names.tar.zst",base)<(int)sizeof(archive));
+    assert(snprintf(target,sizeof(target),"%s/names-restored",base)<(int)sizeof(target));
+    struct md_inode_store *s=NULL;
+    assert(!md_inode_store_open(source,1,&s));
+    int fd=md_inode_open(s,MD_INODE_ROOT,file,O_CREAT|O_RDWR,0600); assert(fd>=0);
+    assert(write(fd,"cert",4)==4); close(fd);
+    assert(!md_inode_link(s,MD_INODE_ROOT,file,MD_INODE_ROOT,alias,0));
+    assert(!md_inode_symlink(s,file,MD_INODE_ROOT,link));
+    md_inode_store_close(s);
+    assert(!md_image_backup(source,archive));
+    assert(!md_image_archive_import(archive,target,MD_ARCHIVE_BACKUP));
+    assert(!md_inode_store_open(target,0,&s));
+    char buffer[sizeof(file)];
+    assert(md_inode_readlink(s,MD_INODE_ROOT,link,buffer,sizeof(buffer))==sizeof(file)-1);
+    assert(!memcmp(buffer,file,sizeof(file)-1));
+    struct stat original,other;
+    fd=md_inode_open(s,MD_INODE_ROOT,file,O_RDONLY,0); assert(fd>=0);
+    assert(!fstat(fd,&original)); close(fd);
+    fd=md_inode_open(s,MD_INODE_ROOT,alias,O_RDONLY,0); assert(fd>=0);
+    assert(!fstat(fd,&other) && other.st_dev==original.st_dev && other.st_ino==original.st_ino);
+    assert(read(fd,buffer,4)==4 && !memcmp(buffer,"cert",4)); close(fd);
+    md_inode_store_close(s);
+    puts("PASS backup retains UTF-8 and non-UTF-8 names, symlink contents and hardlink identity");
+}
+
 int main(int argc,char **argv) {
     assert(argc==2 && !mkdir(argv[1],0700));
+    backup_names(argv[1]);
     unsigned long long small=chain(argv[1],128,0,0),large=chain(argv[1],512,0,0);
     printf("hardlink SQL work: 128=%llu 512=%llu steps\n",small,large); fflush(stdout);
     assert(large<small*6);

@@ -393,7 +393,10 @@ static int task_call_event(struct md_task_call *f,int status,int collect) {
                     || memcmp(current.regs,f->saved.regs,6*sizeof(current.regs[0]))) return -EPROTO;
             if (f->admitted_entry && cookie!=MD_INTERCEPT_TASK) return -EPROTO;
             if (f->admitted_entry) { error=number(f,f->entry_number); if (error) return error; }
-            f->cookie=cookie; return finish(f,f->admitted_entry);
+            /* The task ran between replay and this stop. A context switch
+             * can change PSTATE (notably SSBS) even without a user instruction. */
+            f->cookie=cookie;
+            return finish(f,f->admitted_entry || current.pstate!=f->saved.pstate);
         }
         if (f->stage!=CALLING || cookie!=MD_INTERCEPT_TASK || current.pc!=f->returned
                 || current.regs[8]!=(unsigned long)f->active_number

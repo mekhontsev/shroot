@@ -82,7 +82,8 @@ struct operation {
     struct md_fd_object *control_input;
     int control_descriptor;
     int64_t position;
-    int listener, directory, undelivered, owned_open, executed, recovering;
+    enum { OPEN_UNOWNED, OPEN_ATOMIC, OPEN_CHECKPOINT } owned_open;
+    int listener, directory, undelivered, executed, recovering;
     char path[PATH_MAX];
     char second_path[PATH_MAX];
     void *value;
@@ -119,6 +120,7 @@ struct md_namespace_broker {
     struct task *task_index[TASK_BUCKETS];
     struct task *result_waiting;
     atomic_uint results_pending;
+    atomic_int fd_checkpoint_required;
     struct task *event_ready;
     unsigned held_events;
     pthread_mutex_t lock;
@@ -735,9 +737,13 @@ static int prepare_call(struct md_filesystem *fs, struct operation *op, size_t c
     if (q->data.nr==SYS_openat) {
         if (q->data.args[2]&MD_O_TMPFILE_BIT) return 0;
         if ((q->data.args[2]&O_PATH) && !op->native_plan) return 0;
-        op->owned_open=op->owner->recover && (op->task->eligible&MD_BROKER_OPEN);
-        if (op->native_plan) op->owned_open=0;
-        if (!op->owned_open && !op->native_plan && (q->data.args[2]&(O_CREAT|O_TRUNC))) return 0;
+    }
+    if (!op->native_plan && (q->data.nr==SYS_openat || q->data.nr==SYS_fsopen)) {
+        int checked=atomic_load_explicit(&op->owner->fd_checkpoint_required,memory_order_relaxed);
+        if (checked && op->channel) return 0;
+        if (op->owner->recover && (op->task->eligible&MD_BROKER_OPEN))
+            op->owned_open=checked ? OPEN_CHECKPOINT : OPEN_ATOMIC;
+        else if (checked || q->data.nr==SYS_fsopen || (q->data.args[2]&(O_CREAT|O_TRUNC))) return 0;
     }
     if (q->data.nr == SYS_newfstatat && (q->data.args[3] & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT))) return 0;
     uint64_t arguments[6];
@@ -800,10 +806,6 @@ static int prepare_call(struct md_filesystem *fs, struct operation *op, size_t c
             || op->request.operation==MD_FS_CHOWN || op->request.operation==MD_FS_UTIMENS) {
         if (op->request.path[0] && !*op->path && !(op->request.flags&AT_EMPTY_PATH)) return -ENOENT;
         op->request.flags&=~AT_EMPTY_PATH;
-    }
-    if (q->data.nr==SYS_fsopen) {
-        if (!op->owner->recover || !(op->task->eligible&MD_BROKER_OPEN)) return 0;
-        op->owned_open=1;
     }
     int error=md_fs_context_begin(fs,(int)q->pid,0,&op->context);
     if (error) return error;
@@ -996,7 +998,11 @@ static int reply(struct operation *op, const void *data) {
     }
     struct seccomp_notif_resp response = {.id = op->notification.id, .error = op->result.error};
     if (op->owned_open && op->executed) {
-        if (!op->result.error && (op->result.fd<0 || op->result.open_completion.kind!=MD_OPEN_READY
+        /* An unchecked notification cannot publish a split FD. Transfer the
+         * completed open, not its pathname, to the checked receiver. Scalar
+         * errors need neither a descriptor checkpoint nor another lookup. */
+        if (!op->result.error && (op->owned_open==OPEN_CHECKPOINT
+                || op->result.fd<0 || op->result.open_completion.kind!=MD_OPEN_READY
                 || md_fd_object_selectors(op->output_object))) {
             recover(op); return 0;
         }
@@ -1110,14 +1116,30 @@ int md_broker_result_begin(struct md_namespace_broker *b, int pid, const struct 
     struct task *t=find_task(b,pid);
     int error=!t ? -ESRCH : t->result.completion.active ? -EBUSY
         : md_notification_result_fd(&t->result.completion,call,files,source,origin,flags);
+    if (!error && atomic_load_explicit(&b->fd_checkpoint_required,memory_order_relaxed)) {
+        t->result.completion.checked_install=1; error=1;
+    }
     pthread_mutex_unlock(&b->lock); return error;
+}
+void md_broker_require_fd_checkpoint(struct md_namespace_broker *b) {
+    if (b) atomic_store_explicit(&b->fd_checkpoint_required,1,memory_order_relaxed);
+}
+long md_broker_result_interrupted(struct md_namespace_broker *b,int pid,long error) {
+    if (!b || error>=0 || error < -4095) return -EINVAL;
+    pthread_mutex_lock(&b->lock);
+    struct task *t=find_task(b,pid);
+    const struct md_notification_result *r=t ? &t->result.completion : NULL;
+    long value=-EPERM;
+    if (r && r->checked_install && r->call.nr==SYS_gettid && r->call.args[0]==MD_FS_BUFFER_RESULT_ADMIT)
+        value=r->installed ? r->value : error;
+    pthread_mutex_unlock(&b->lock);
+    return value;
 }
 int md_broker_result_finish(struct md_namespace_broker *b, int pid, long *value) {
     if (!b) return 0;
     pthread_mutex_lock(&b->lock);
     struct task *t=find_task(b,pid);
-    int delivered=t && t->result.completion.delivered;
-    if (delivered && value) *value=t->result.completion.value;
+    int delivered=t ? md_notification_result_outcome(&t->result.completion,value) : 0;
     int error=t ? result_clear(b,t) : 0;
     pthread_mutex_unlock(&b->lock); return error ? error : delivered;
 }

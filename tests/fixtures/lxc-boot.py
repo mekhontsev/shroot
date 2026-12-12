@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import time
 import uuid
 from systemd_ready import wait_systemd
 from network_exchange import exchange
@@ -53,8 +54,57 @@ def main():
                    '--set-var=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                    '--', *argv, **kwargs)
 
-    def active(timeout):
-        assert lxc('lxc-info', '-sH', timeout=timeout).stdout.strip() == 'RUNNING'
+    def running_leader(timeout):
+        fields = lxc('lxc-info', '-sp', timeout=timeout).stdout.split()
+        assert len(fields) == 4 and fields[:3] == ['State:', 'RUNNING', 'PID:'], fields
+        leader = int(fields[3])
+        assert leader > 1, fields
+        return leader
+
+    def booted(timeout):
+        # LXC can report RUNNING before PID 1 creates sd_booted()'s directory.
+        # Probe inside the container's /run, not the extracted rootfs.
+        result = attached('/bin/sh', '-ec',
+                          'if test -d /run/systemd/system; then echo present; '
+                          'else test ! -e /run/systemd/system; echo absent; fi',
+                          timeout=timeout)
+        state = result.stdout.strip()
+        assert state in ('present', 'absent'), result
+        return state == 'present'
+
+    def ready(record, timeout=90):
+        start = time.monotonic()
+        deadline = start + timeout
+
+        def remaining():
+            left = deadline - time.monotonic()
+            assert left > 0, 'LXC systemd startup deadline expired'
+            return left
+
+        leader = running_leader(remaining())
+        record['leader'] = leader
+
+        def active(timeout):
+            current = running_leader(timeout)
+            assert current == leader, (leader, current)
+
+        try:
+            wait_systemd(lambda timeout: attached('systemctl', 'is-system-running', '--wait',
+                                                   required=False, timeout=timeout),
+                         active, timeout=remaining(), booted=booted)
+            active(remaining())
+        except AssertionError:
+            left = deadline - time.monotonic()
+            if left > 0:
+                try:
+                    attached('/bin/sh', '-c', 'cat /proc/1/comm; stat -Lc "%d:%i %n" / /proc/1/root; '
+                             'ls -ld /run/systemd/system /run/systemd/private', required=False, timeout=left)
+                except (OSError, UnicodeError) as error:
+                    record['diagnosticFailure'] = repr(error)
+            raise
+        finally:
+            record['startupMs'] = (time.monotonic() - start) * 1000
+        return leader
 
     def service(*argv):
         return attached('systemd-run', '--wait', '--pipe', '--collect', *argv)
@@ -85,11 +135,7 @@ def main():
             started = True
             lxc('lxc-start', '-d', '-o', log, '-l', 'TRACE')
             lxc('lxc-wait', '-s', 'RUNNING', '-t', '60')
-            wait_systemd(lambda timeout: attached('systemctl', 'is-system-running', '--wait',
-                                                   required=False, timeout=timeout), active)
-            leader = int(lxc('lxc-info', '-pH').stdout.strip())
-            record['leader'] = leader
-            assert leader > 1
+            leader = ready(record)
             result = attached('/bin/sh', '-ec',
                               'test "$(cat /proc/1/comm)" = systemd; '
                               'test "$(id -u)" = 0; test -c /dev/ptmx; '

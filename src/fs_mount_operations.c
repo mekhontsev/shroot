@@ -3,6 +3,7 @@
 #include "fs_mount_internal.h"
 #include "fs_native.h"
 #include "inode_internal.h"
+#include "inode_watch.h"
 #include "image_catalogue.h"
 #include "fs_storage.h"
 #include "linux_abi.h"
@@ -13,6 +14,7 @@
 #include "temporary_directory.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/inotify.h>
 #include <linux/openat2.h>
 #include <linux/magic.h>
 #include <sys/sysmacros.h>
@@ -96,7 +98,7 @@ static int record(struct md_filesystem *fs, int fd, struct md_view_mount *mount,
         struct md_fs_result *out, int named) {
     if (fd < 0) return -errno;
     struct md_view_object *object;
-    int r = named ? md_view_record(fs, fd, mount, &object) : 0;
+    int r = named ? md_view_record(fs,fd,mount,&object) : 0;
     if (r) close(fd); else out->fd = fd;
     return r;
 }
@@ -183,7 +185,7 @@ static int devpts_operation(struct md_filesystem *fs,struct md_mount_namespace *
                 else out->open_completion.kind=MD_OPEN_CALLER;
             }
         }
-        if (r>=0) { out->fd=r; r=0; md_view_capture(fs,view,mount,out,output); }
+        if (r>=0) { out->fd=r; r=0; md_view_capture_open(fs,view,mount,out,output,q->flags); }
         break;
     }
     case MD_FS_MKDIR: case MD_FS_CREATE: case MD_FS_MKNOD: case MD_FS_SYMLINK:
@@ -350,7 +352,7 @@ static int descriptor(struct md_filesystem *fs, const struct md_fs_request *q,
             out->fd=r; r=0;
             if (origin && origin->tmpfile_lease>=0 && output && output->origin)
                 *output->origin=md_fs_anchor_retain((struct md_fs_anchor *)origin);
-            else md_view_capture(fs,owner.mounts,p->mount,out,output);
+            else md_view_capture_open_from(fs,owner.mounts,p->mount,out,output,q->flags,origin);
         }
         break;
     case MD_FS_OBJECT_ID:
@@ -384,7 +386,7 @@ static int has_path(unsigned operation) {
     switch (operation) {
     case MD_FS_CREATE: case MD_FS_OPEN: case MD_FS_MKDIR: case MD_FS_MKNOD: case MD_FS_SYMLINK:
     case MD_FS_READLINK: case MD_FS_LINK: case MD_FS_UNLINK: case MD_FS_RENAME:
-    case MD_FS_STAT: case MD_FS_STATFS: case MD_FS_REALPATH: case MD_FS_OPEN_IMAGE:
+    case MD_FS_STAT: case MD_FS_STATFS: case MD_FS_REALPATH: case MD_FS_OPEN_IMAGE: case MD_FS_WATCH_PATH:
     case MD_FS_SOCKET_BIND: case MD_FS_SOCKET_ADDRESS:
     case MD_FS_CHMOD: case MD_FS_CHOWN: case MD_FS_UTIMENS:
         return 1;
@@ -393,8 +395,9 @@ static int has_path(unsigned operation) {
 }
 static int follow(const struct md_fs_request *q) {
     switch (q->operation) {
+    case MD_FS_WATCH_PATH: return !(q->flags&IN_DONT_FOLLOW);
     case MD_FS_OPEN: case MD_FS_OPEN_IMAGE:
-        return (q->flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) ? -1 : !(q->flags & O_NOFOLLOW);
+        return (q->flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) ? -1 : !(md_fs_lookup_flags(q) & O_NOFOLLOW);
     case MD_FS_STAT: case MD_FS_ACCESS:
     case MD_FS_CHMOD: case MD_FS_CHOWN: case MD_FS_UTIMENS:
         return !(q->flags & AT_SYMLINK_NOFOLLOW);
@@ -409,6 +412,12 @@ static int missing(const struct md_fs_request *q) {
     if (q->operation == MD_FS_MKDIR) return 2;
     return q->operation == MD_FS_CREATE || q->operation == MD_FS_MKNOD || q->operation == MD_FS_SYMLINK
         || q->operation == MD_FS_SOCKET_BIND || (q->operation == MD_FS_OPEN && (q->flags & O_CREAT));
+}
+static int requires_absence(const struct md_fs_request *q) {
+    return q->operation==MD_FS_MKDIR || q->operation==MD_FS_MKNOD
+        || q->operation==MD_FS_SYMLINK || q->operation==MD_FS_CREATE
+        || (q->operation==MD_FS_OPEN && !(q->flags&O_PATH)
+            && (q->flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL));
 }
 static int mutates(const struct md_fs_request *q, const struct md_view_location *location) {
     switch (q->operation) {
@@ -537,13 +546,17 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
     case MD_FS_CHMOD:
         r=(int)md_host_chmod_fd(a->fd,q->mode);
         break;
-    case MD_FS_CHOWN:
-        if (fchownat(a->fd,"",q->attributes.uid,q->attributes.gid,AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW)) r=-errno;
-        break;
-    case MD_FS_UTIMENS: {
-        const struct timespec times[2]={{q->attributes.seconds[0],q->attributes.nanos[0]},
-            {q->attributes.seconds[1],q->attributes.nanos[1]}};
-        if (utimensat(a->fd,"",times,AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW)) r=-errno;
+    case MD_FS_CHOWN: case MD_FS_UTIMENS: {
+        int dir=a->fd<0 ? a->parent : a->fd;
+        const char *name=a->fd<0 ? a->name : "";
+        int flags=AT_SYMLINK_NOFOLLOW|(a->fd<0 ? 0 : AT_EMPTY_PATH);
+        if (q->operation==MD_FS_CHOWN) {
+            if (fchownat(dir,name,q->attributes.uid,q->attributes.gid,flags)) r=-errno;
+        } else {
+            const struct timespec times[2]={{q->attributes.seconds[0],q->attributes.nanos[0]},
+                {q->attributes.seconds[1],q->attributes.nanos[1]}};
+            if (utimensat(dir,name,times,flags)) r=-errno;
+        }
         break;
     }
     case MD_FS_ACCESS:
@@ -626,7 +639,7 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
             if (!r) { memcpy(identity->object, object->id, sizeof(identity->object)); out->size = offsetof(struct md_image_identity, path)+strlen(identity->path)+1; }
             if (r) { close(out->fd); out->fd = -1; }
         }
-        if (!r) md_view_capture(fs,a->view,a->mount,out,output);
+        if (!r) md_view_capture_open(fs,a->view,a->mount,out,output,flags);
         break;
     }
     case MD_FS_STAT:
@@ -683,7 +696,7 @@ static int local_inode_view(struct md_filesystem *fs, const struct md_fs_request
     /* View object IDs are not inode-store IDs, even without a path crossing. */
     if (q->operation==MD_FS_OPEN_OBJECT && md_mount_namespace_attached(fs->mounts)) return 0;
     if (fs->native_root || q->resolve || (fs->mounts
-            && (fs->mounts->root!=&fs->mounts->base || fs->mounts->base.source>=0))) return 0;
+            && (fs->mounts->root!=&fs->mounts->base || fs->mounts->base.source))) return 0;
     if (md_view_policy_walk(fs,q)) return 0;
     for (unsigned i=0;i<2;++i) {
         const struct md_fs_anchor *p=q->origin[i];
@@ -716,6 +729,14 @@ struct observation {
     struct md_fs_result *result;
     const struct md_fs_output *output;
 };
+static int observe_native(void *context,struct md_view_mount *mount,const struct stat *st) {
+    struct observation *o=context;
+    if (o->request->operation!=MD_FS_STAT) return -EEXIST;
+    if (o->request->flags&~AT_SYMLINK_NOFOLLOW) return -EINVAL;
+    md_fs_stat_info(st,&o->result->info);
+    md_fs_info_mount(&o->result->info,mount->id,md_view_same(st,&mount->native));
+    return 0;
+}
 /* Read-only completion borrows the walk's admitted inode. It must not start
  * another lookup, retain that inode, or mutate the store under its read scope. */
 static int observe_inode(void *context,struct md_inode_store *store,struct md_view_mount *mount,
@@ -737,7 +758,7 @@ static int observe_inode(void *context,struct md_inode_store *store,struct md_vi
         if (store==o->fs->store) md_catalogue_stat_project(o->fs->images,&st);
         md_fs_stat_info(&st,&out->info);
         if (q->mode&MD_FS_STAT_MOUNT)
-            md_fs_info_mount(&out->info,mount->id,mount->source>=0
+            md_fs_info_mount(&out->info,mount->id,mount->source
                 ? md_view_same(physical,&mount->native) : !strcmp(node->id,store->lifetime->scope));
         return 0;
     }
@@ -771,8 +792,14 @@ static int path_suspend(struct md_filesystem *fs,const struct md_fs_request *q,
     int error=0;
     struct md_fs_anchor *pins[2]={0};
     struct md_view_location *locations[]={a,b};
-    for (unsigned i=0;i<2 && !error;++i) if (locations[i]->fd>=0)
-        error=md_view_anchor_duplicate(fs,locations[i]->view,locations[i]->mount,locations[i]->fd,&pins[i]);
+    for (unsigned i=0;i<2 && !error;++i) {
+        const struct md_view_location *location=locations[i];
+        int fd=location->fd;
+        /* An existing native dentry can have only a parent FD. A missing
+         * creation target has no captured child metadata. */
+        if (fd<0 && location->metadata_captured) fd=location->parent;
+        if (fd>=0) error=md_view_anchor_duplicate(fs,location->view,location->mount,fd,&pins[i]);
+    }
     if (!error && !p) {
         p=calloc(1,sizeof(*p));
         if (!p) error=-ENOMEM;
@@ -830,7 +857,7 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
             struct md_view_object detached={0};
             for (struct md_view_mount *m=q->origin[0]->mount;m;m=m->parent) {
                 if (m->detached) {
-                    detached=(struct md_view_object){.fd=m->source,.mount=m};
+                    detached=(struct md_view_object){.fd=md_mount_fd(m->source),.mount=m};
                     owner.native_root=&detached;
                     break;
                 }
@@ -864,6 +891,10 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
     }
     int pause_error=md_inode_operation_window_pause(fs->store);
     if (pause_error) { out->error=pause_error; return; }
+    if (q->operation==MD_FS_XATTR) {
+        md_fs_xattr_path(fs,q,out,output);
+        return;
+    }
     if (fd_link) goto paths;
     if (q->operation == MD_FS_OPEN_OBJECT) {
         struct md_view_object *p=md_view_object(fs,q->path[0]);
@@ -881,7 +912,7 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
             if (policy) { out->error=policy; return; }
             int fd = reopen(fs,fs->mounts,p, (int)q->flags, 0,q,out,output);
             if (fd < 0) out->error = fd; else out->fd = fd;
-            md_view_capture(fs,fs->mounts,p->mount,out,output);
+            md_view_capture_open(fs,fs->mounts,p->mount,out,output,q->flags);
             return;
         }
     }
@@ -929,9 +960,16 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
 paths:;
     struct md_view_location a = {.parent=-1,.fd=-1}, b = {.parent=-1,.fd=-1};
     struct observation observation={fs,q,out,output};
-    struct md_view_observer observer={.context=&observation,.complete=observe_inode};
-    struct md_view_observer *observer_ptr=q->operation==MD_FS_STAT || q->operation==MD_FS_READLINK
-        || q->operation==MD_FS_ACCESS ? &observer : NULL;
+    int inspect=q->operation==MD_FS_STAT || q->operation==MD_FS_READLINK || q->operation==MD_FS_ACCESS;
+    int exclusive=requires_absence(q);
+    /* These native commands consume a dentry. A followed attribute mutation
+     * or object-specific policy continues to require the selected child FD. */
+    int nofollow_attr=q->flags==AT_SYMLINK_NOFOLLOW && (q->operation==MD_FS_UTIMENS || q->operation==MD_FS_CHOWN);
+    int dentry=!fs->store->landlock && (q->operation==MD_FS_UNLINK || q->operation==MD_FS_RENAME
+        || q->operation==MD_FS_WATCH_PATH || nofollow_attr);
+    struct md_view_observer observer={.context=&observation,.complete=inspect ? observe_inode : NULL,
+        .native=q->operation==MD_FS_STAT || exclusive ? observe_native : NULL,.native_dentry=dentry};
+    struct md_view_observer *observer_ptr=inspect || exclusive || dentry ? &observer : NULL;
     struct md_view_walk_pending *pending=NULL;
     unsigned operand=0;
     if (resume) {
@@ -960,25 +998,38 @@ paths:;
             return;
         }
     }
+    struct md_fs_request open;
+    if (!r && q->operation==MD_FS_WATCH_PATH) {
+        if (a.fd<0 && a.metadata_captured) {
+            int wd=md_inode_watch_add_native(fs->store,q->directory[1],a.parent,a.name,q->flags);
+            if (wd<0) out->error=wd; else out->position=wd;
+            md_view_location_close(&a);
+            return;
+        }
+        /* Provider and mount-root watches need the selected object's
+         * descriptor and origin, including across provider suspension. */
+        open=*q;
+        open.operation=MD_FS_OPEN;
+        open.flags=O_PATH|O_CLOEXEC|(q->flags&IN_DONT_FOLLOW ? O_NOFOLLOW : 0);
+        open.directory[1]=-1; open.origin[1]=NULL;
+        q=&open;
+    }
     /* Plain native mounts can pin an existing regular file/directory as well.
      * Typed providers must not open an endpoint and then decline its result. */
     if (!r && output && output->native_open_plan && !md_view_inode(a.mount)
             && a.mount->backing!=MD_MOUNT_NATIVE) r=-EXDEV;
     if (!r && pair) {
         operand=1;
-        r=pending ? md_view_walk_resume(fs,pending,&b,NULL)
-            : output && output->continuation ? md_view_walk_async(fs,q->directory[1],q->origin[1],q->path[1],
-                -1,1,MD_VIEW_TASK_PATH,&b,NULL,&pending)
-            : md_view_walk(fs,q->directory[1],q->origin[1],q->path[1],-1,1,MD_VIEW_TASK_PATH,&b);
+        struct md_view_observer *destination=dentry ? &observer : NULL;
+        r=pending ? md_view_walk_resume(fs,pending,&b,destination)
+            : md_view_walk_async(fs,q->directory[1],q->origin[1],q->path[1],-1,1,MD_VIEW_TASK_PATH,
+                &b,destination,output && output->continuation ? &pending : NULL);
         if (r==MD_OPERATION_PENDING) goto suspended;
         md_view_walk_destroy(pending); pending=NULL;
         if (r==-EREMOTE && fs->store->boundary) fs->store->boundary->operand=1;
     }
     if (!r && pair && (a.view != b.view || a.mount != b.mount)) r = -EXDEV;
-    if (!r && a.fd>=0 && (q->operation==MD_FS_MKDIR || q->operation==MD_FS_MKNOD
-            || q->operation==MD_FS_SYMLINK || q->operation==MD_FS_CREATE
-            || (q->operation==MD_FS_OPEN && !(q->flags&O_PATH)
-                && (q->flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)))) r=-EEXIST;
+    if (!r && a.fd>=0 && exclusive) r=-EEXIST;
     if (!r && mutates(q,&a) && a.mount && md_view_readonly(a.mount)) {
         r=-EROFS;
         if (q->operation==MD_FS_OPEN && a.fd>=0) {

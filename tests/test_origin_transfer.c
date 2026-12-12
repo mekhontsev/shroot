@@ -29,8 +29,10 @@
 #include <unistd.h>
 
 void test_mount_allocation_failure_after(int);
-/* Manifest, six distinct anchors with pins, root/lower custody and two views. */
-enum { TEST_RIGHTS=1+2*6+4+2*(4+3*3) };
+/* Each view contributes its manifest and immutable snapshot. */
+enum { VIEW_FIELDS=2, VIEW_ONE=1+4, VIEW_TWO=VIEW_ONE+VIEW_FIELDS,
+    ANCHOR_ONE=VIEW_TWO+VIEW_FIELDS, TEST_RIGHTS=ANCHOR_ONE+2*6,
+    MOUNTED_RIGHTS=1+2+VIEW_FIELDS+2*2 };
 struct source {
     struct md_filesystem fs, copy;
     struct md_fs_anchor *anchor[6];
@@ -121,7 +123,7 @@ static struct source source(const char *base, unsigned count) {
     struct md_fs_attachment attachment[]={{host[0],"/outer",0},{host[1],"/outer/nested",1},{host[2],"/alias",0}};
     assert(!md_fs_mounts_open(&s.fs,attachment,3));
     struct md_view_mount *a=&s.fs.mounts->tree->mounts[1], *b=&s.fs.mounts->tree->mounts[2];
-    close(b->source); b->source=fcntl(a->source,F_DUPFD_CLOEXEC,3); assert(b->source>=0); b->native=a->native;
+    md_mount_endpoint_release(b->source); b->source=md_mount_endpoint_retain(a->source); b->native=a->native;
     s.copy.store=s.fs.store; struct md_fs_location root={0}, rebased;
     assert(!md_fs_mounts_copy(&s.fs,&root,&s.copy.mounts,&rebased));
     assert(!md_mount_policy_set(&s.copy.mounts->tree->mounts[0].policy,MD_MOUNT_READONLY));
@@ -268,9 +270,9 @@ static void failures(const char *base) {
         case 5: mutate(&p,34,2,seals); break; /* First vector index must be 1. */
         case 6: mutate(&p,30,0,seals); break; /* Store device identity. */
         case 7: mutate(&p,0,0x4d444f56U,seals&~F_SEAL_WRITE); break;
-        case 8: { int fd=p.fd[5]; p.fd[5]=p.fd[15]; p.fd[15]=fd; break; }
-        case 9: { int fd=p.fd[25]; p.fd[25]=p.fd[26]; p.fd[26]=fd; break; }
-        case 10: close(p.fd[26]); p.fd[26]=p.fd[25]; break;
+        case 8: { int fd=p.fd[VIEW_ONE+1]; p.fd[VIEW_ONE+1]=p.fd[VIEW_TWO+1]; p.fd[VIEW_TWO+1]=fd; break; }
+        case 9: { int fd=p.fd[ANCHOR_ONE]; p.fd[ANCHOR_ONE]=p.fd[ANCHOR_ONE+1]; p.fd[ANCHOR_ONE+1]=fd; break; }
+        case 10: close(p.fd[ANCHOR_ONE+1]); p.fd[ANCHOR_ONE+1]=p.fd[ANCHOR_ONE]; break;
         case 11: close(p.fd[--p.count]); break;
         case 12: expected.nonce[0]^=1; break;
         case 13: mutate(&p,34+253+2,UINT_MAX,seals); break; /* First origin mount slot. */
@@ -430,7 +432,7 @@ static void storage_sender(int channel, const char *base) {
     }
     md_inode_store_close(extra);
     publish(&s,store,s.anchor,2); struct md_fs_origin_parcel p={0};
-    assert(!md_fs_origin_export(s.message,&p) && p.count==19);
+    assert(!md_fs_origin_export(s.message,&p) && p.count==MOUNTED_RIGHTS);
     packet(channel,&s.route,sizeof(s.route),&(struct md_fs_rights){0}); send_parcel(channel,&p);
     md_fs_storage_close(&cache); source_close(&s); assert(descriptors()==before);
 }
@@ -484,7 +486,7 @@ static void storage_process(const char *base) {
     int lease=open(moved,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(lease>=0);
     assert(flock(lease,LOCK_EX|LOCK_NB)<0 && errno==EWOULDBLOCK);
     struct md_fs_origin_imports *i=imports(base); struct md_fs_origin_parcel p=receive_parcel(fd[0]); close(fd[0]);
-    assert(p.count==19);
+    assert(p.count==MOUNTED_RIGHTS);
     struct md_fs_origin_vector *v=NULL; assert(!md_fs_origin_import(i,&expected,&p,&v));
     assert(md_fs_origin_vector_count(v)==2); struct md_fs_anchor *const *a=md_fs_origin_vector_entries(v);
     assert(a[0]->mount->storage==a[1]->mount->storage && a[0]->mount!=a[1]->mount);
@@ -680,14 +682,14 @@ static void typed_capsules(const char *base, int mode) {
     struct source source_state={0};
     if (private_view || placed) {
         source_state=source(base,1);
-        assert(md_mount_graph_portable(md_fs_anchor_view(source_state.anchor[5])));
+        assert(!md_mount_graph_check_export(md_fs_anchor_view(source_state.anchor[5])));
     }
     if (private_view) {
         int parent=open(base,O_PATH|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
         struct md_view_mount *mount=&source_state.fs.mounts->tree->mounts[0];
-        mount->provider=md_provider_tree_new(parent,mount->source,NULL,0,NULL,NULL);
+        mount->provider=md_provider_tree_new(parent,md_mount_fd(mount->source),NULL,0,NULL,NULL);
         close(parent); assert(mount->provider);
-        assert(!md_mount_graph_portable(md_fs_anchor_view(source_state.anchor[5])));
+        assert(md_mount_graph_check_export(md_fs_anchor_view(source_state.anchor[5]))==-EOPNOTSUPP);
         struct md_fs_origin_parcel parcel={0};
         assert(md_fs_origin_export(source_state.message,&parcel)==-EOPNOTSUPP && !parcel.count);
     }
@@ -774,6 +776,29 @@ static void unknown(const char *base) {
     md_fs_origin_vector_free(v); md_fs_origin_imports_free(i); message_close(&s);
     assert(descriptors()==before); puts("PASS unknown origin vector: one manifest, no invented mount or backing owner");
 }
+static void capsule_rights_boundary(struct md_ipc_capsules *writer,const struct md_ipc_binding *sender,
+        struct md_ipc_capsules *reader,const struct md_ipc_binding *receiver,const int ends[2]) {
+    /* Native-only data needs an epoch pin but no origin manifest. Exercise
+     * both sides of the actual SCM_RIGHTS capacity with identical IO. */
+    struct md_fd_object *unknown[MD_FD_RECEIPT_MAX]={0};
+    int data[MD_FD_RECEIPT_MAX];
+    for (unsigned i=0;i<MD_FD_RECEIPT_MAX;++i) data[i]=ends[i%2];
+    for (unsigned n=MD_FD_RECEIPT_MAX-2;n<=MD_FD_RECEIPT_MAX;++n) {
+        int carrier=-1;
+        struct md_fd_message *message=capture_objects(unknown,n);
+        assert(!md_ipc_capsules_publish(writer,sender,"0123456789abcdef0123456789abcdef",message,data,n,&carrier));
+        md_fd_message_release(message);
+        for (unsigned peek=0;peek<2;++peek) {
+            struct md_received_fds *result=NULL;
+            assert(!md_ipc_capsules_receive(reader,receiver,carrier,&result) && result->count==n && !result->origins);
+            for (unsigned i=0;i<n;++i)
+                assert(fcntl(result->fds[i],F_GETFD)==FD_CLOEXEC
+                    && fcntl(result->fds[i],F_GETFL)==fcntl(data[i],F_GETFL));
+            md_received_fds_release(result);
+        }
+        close(carrier);
+    }
+}
 static void anonymous_capsules(const char *base) {
     unsigned before=descriptors(); struct source source_state=source(base,1);
     char store[PATH_MAX]; path(store,base,"store");
@@ -790,6 +815,7 @@ static void anonymous_capsules(const char *base) {
     assert(!md_ipc_credentials_bind(foreign,app[1],&receiver));
     struct md_ipc_capsules *owner=NULL,*reader=NULL;
     assert(!md_ipc_capsules_new(&sender,&owner) && !md_ipc_capsules_new(&receiver,&reader));
+    capsule_rights_boundary(owner,&sender,reader,&receiver,ends);
     struct md_fd_object *inode=md_descriptor_inode_new(&root,S_IFIFO|0600); assert(inode);
     struct md_fd_object *objects[]={inode,md_fs_anchor_object(source_state.anchor[0]),inode};
     int fds[]={ends[0],md_fs_anchor_fd(source_state.anchor[0]),ends[1]};

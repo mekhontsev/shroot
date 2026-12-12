@@ -56,6 +56,7 @@ void md_broker_entry_effect(struct md_namespace_broker *,struct md_entry_channel
 struct md_namespace_broker *md_broker_create(struct md_fs_worker *, int statistics,
         void (*delegate)(const struct seccomp_notif *));
 void md_broker_listen(struct md_namespace_broker *, int listener);
+void md_broker_require_fd_checkpoint(struct md_namespace_broker *);
 /* Supervisor callback takes a completed operation, never permission to replay
  * it. The callback consumes opened ownership before returning. */
 void md_broker_completion_handler(struct md_namespace_broker *,void (*)(pid_t,struct md_broker_completion *));
@@ -132,12 +133,13 @@ struct md_fd_object;
  * user registers; task-affine delivery uses gettid at the admission gate. Neither
  * carrier executes its native syscall when it matches the pending result.
  * Filtered task-affine delivery can instead re-admit the original filesystem
- * syscall with its complete original IP/argument context. */
+ * syscall with its complete original IP/argument context. Returns 1 when
+ * the caller must reconcile a possibly interrupted reply at its checkpoint. */
 int md_broker_result_begin(struct md_namespace_broker *, int pid, const struct seccomp_data *,
         struct md_fd_origins *, int source, struct md_fd_object *, unsigned flags);
-/* Retire one pending result. Returns 1 with the kernel-confirmed response, 0
- * without a confirmed response, or a negative cleanup error. Does not infer
- * why an unconfirmed syscall returned; its stopped receiver owns that check. */
+/* Retire one result: md_notification_result_outcome or a cleanup error. */
 int md_broker_result_finish(struct md_namespace_broker *, int pid, long *value);
+/* Reconcile a failed internal admission without retiring or retrying it. */
+long md_broker_result_interrupted(struct md_namespace_broker *, int pid, long error);
 void md_broker_destroy(struct md_namespace_broker *);
 #endif

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "kernel_clone.h"
 #include "test_syscall_registers.h"
+#include "test_range_peer.h"
 #include <sys/mman.h>
 #include "fs_buffer.h"
 #include "posix_acl.h"
@@ -14,6 +15,7 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/nsfs.h>
 #include <linux/seccomp.h>
 #include <sched.h>
 #include <pthread.h>
@@ -30,6 +32,7 @@
 #include <sys/resource.h>
 #include <sys/sem.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <sys/syscall.h>
@@ -183,6 +186,974 @@ static void range_sharing(unsigned flags, int invalid) {
     if (split || invalid || (flags & CLOSE_RANGE_CLOEXEC)) assert(!close(c.file));
     close(c.ready[0]); close(c.ready[1]); close(c.done[0]); close(c.done[1]);
     printf("PASS close_range flags=%#x invalid=%d\n",flags,invalid);
+}
+static int range_detach_child(void *argument) {
+    const unsigned *input=argument;
+    int fd=(int)input[0];
+    struct rlimit limits;
+    assert(!getrlimit(RLIMIT_NOFILE,&limits));
+    limits.rlim_cur=0;
+    assert(!setrlimit(RLIMIT_NOFILE,&limits));
+    assert(dup(fd)==-1 && errno==EMFILE);
+    assert(!fcntl(fd,F_SETFD,FD_CLOEXEC));
+    /* INT_MAX is a limit on capacity, not an allocatable index. */
+    assert(!syscall(SYS_close_range,input[2],UINT_MAX,input[1]));
+    assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && !fcntl(fd,F_SETFD,0));
+    return 0;
+}
+static void range_detach(void) {
+    int fd=fcntl(STDERR_FILENO,F_DUPFD,256); assert(fd>=256);
+    void *stack=malloc(65536); assert(stack);
+    for (unsigned trial=0;trial<4;++trial) {
+        unsigned input[]={(unsigned)fd,CLOSE_RANGE_UNSHARE|(trial&1 ? CLOSE_RANGE_CLOEXEC : 0),
+            trial&2 ? INT_MAX : UINT_MAX-31};
+        assert(!fcntl(fd,F_SETFD,0));
+        pid_t child=md_test_clone(range_detach_child,(char *)stack+65536,CLONE_FILES|SIGCHLD,input);
+        assert(child>0); reap(child);
+        assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
+    }
+    free(stack); assert(!close(fd));
+    puts("PASS close_range UNSHARE: detach without closing or allocating a slot");
+}
+struct range_origin { int slot,replacement,invalid; unsigned flags; };
+static int range_origin_child(void *arg) {
+    const struct range_origin *r=arg;
+    int result=syscall(SYS_close_range,UINT_MAX,UINT_MAX-(unsigned)r->invalid,r->flags);
+    if (r->invalid) assert(result==-1 && errno==EINVAL);
+    else assert(!result);
+    assert(dup3(r->replacement,r->slot,O_CLOEXEC)==r->slot);
+    assert(ioctl(r->slot,NS_GET_NSTYPE)==CLONE_NEWIPC);
+    return 0;
+}
+static void range_origin(void) {
+    int uts=open("/proc/self/ns/uts",O_RDONLY|O_CLOEXEC);
+    int ipc=open("/proc/self/ns/ipc",O_RDONLY|O_CLOEXEC);
+    assert(uts>=0 && ipc>=0 && ioctl(uts,NS_GET_NSTYPE)==CLONE_NEWUTS && ioctl(ipc,NS_GET_NSTYPE)==CLONE_NEWIPC);
+    void *stack=malloc(65536); assert(stack);
+    for (unsigned flags=0;flags<=1;++flags) for (int invalid=0;invalid<=1;++invalid) {
+        int slot=dup(uts); assert(slot>=0);
+        struct range_origin r={slot,ipc,invalid,CLOSE_RANGE_UNSHARE|(flags ? CLOSE_RANGE_CLOEXEC : 0)};
+        pid_t child=md_test_clone(range_origin_child,(char *)stack+65536,CLONE_FILES|SIGCHLD,&r);
+        assert(child>0); reap(child);
+        int actual=ioctl(slot,NS_GET_NSTYPE),expected=invalid ? CLONE_NEWIPC : CLONE_NEWUTS;
+        if (actual!=expected)
+            fprintf(stderr,"range origin: flags=%#x invalid=%d expected=%#x actual=%#x errno=%d\n",
+                r.flags,invalid,expected,actual,errno);
+        assert(actual==expected && fcntl(slot,F_GETFD)==(invalid ? FD_CLOEXEC : 0));
+        assert(!close(slot));
+    }
+    assert(!close(uts) && !close(ipc)); free(stack);
+    puts("PASS shared range: copied or retained namespace descriptor identity after replacement");
+}
+struct range_exec_origin { int slot,kept,trial; };
+static int range_exec_origin_child(void *argument) {
+    const struct range_exec_origin *r=argument;
+    if (!r->trial) assert(!fcntl(r->slot,F_SETFD,FD_CLOEXEC));
+    else {
+        unsigned end=r->trial==1 ? (unsigned)r->slot : UINT_MAX;
+        unsigned flags=CLOSE_RANGE_CLOEXEC|(r->trial==3 ? CLOSE_RANGE_UNSHARE : 0);
+        assert(!syscall(SYS_close_range,(unsigned)r->slot,end,flags));
+    }
+    assert(fcntl(r->slot,F_GETFD)==FD_CLOEXEC && !fcntl(r->kept,F_GETFD));
+    char slot[24],kept[24];
+    snprintf(slot,sizeof(slot),"%d",r->slot); snprintf(kept,sizeof(kept),"%d",r->kept);
+    execl(executable,executable,"range-origin-reuse",slot,kept,(char *)NULL);
+    return 127;
+}
+static void range_origin_reuse(int slot,int kept) {
+    assert(fcntl(slot,F_GETFD)==-1 && errno==EBADF);
+    assert(ioctl(kept,NS_GET_NSTYPE)==CLONE_NEWUTS);
+    /* A fresh kernel allocation need not publish Shroot metadata. Using
+     * dup3 here would clear a stale annotation and hide an exec defect. */
+    int fd;
+    do { fd=(int)syscall(SYS_eventfd2,0,0); assert(fd>=0 && fd<=slot); } while (fd<slot);
+    int type=ioctl(slot,NS_GET_NSTYPE);
+    if (type!=-1 || errno!=ENOTTY) fprintf(stderr,"reused eventfd: namespace=%d errno=%d\n",type,errno);
+    assert(type==-1 && errno==ENOTTY);
+}
+static void range_origin_exec(void) {
+    int kept=open("/proc/self/ns/uts",O_RDONLY); assert(kept>=0);
+    int slot=fcntl(kept,F_DUPFD,64); assert(slot>kept && ioctl(slot,NS_GET_NSTYPE)==CLONE_NEWUTS);
+    void *stack=malloc(65536); assert(stack);
+    for (int trial=0;trial<4;++trial) {
+        struct range_exec_origin r={slot,kept,trial};
+        int shared=trial<2;
+        pid_t child=md_test_clone(range_exec_origin_child,(char *)stack+65536,SIGCHLD|(shared ? CLONE_FILES : 0),&r);
+        assert(child>0); reap(child);
+        assert(fcntl(slot,F_GETFD)==(shared ? FD_CLOEXEC : 0));
+        assert(ioctl(slot,NS_GET_NSTYPE)==CLONE_NEWUTS && !fcntl(slot,F_SETFD,0));
+    }
+    free(stack); assert(!close(slot) && !close(kept));
+    puts("PASS CLOEXEC origin: exec releases only the marked slot, including on native FD reuse");
+}
+static int range_slot_child(void *argument) {
+    const int *slots=argument;
+    int fd=slots[0],hole=slots[1];
+    struct rlimit zero={0,0};
+    assert(!setrlimit(RLIMIT_NOFILE,&zero));
+    assert(!syscall(SYS_close_range,(unsigned)fd,(unsigned)fd,CLOSE_RANGE_CLOEXEC));
+    assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
+    assert(fcntl(hole,F_GETFD)==-1 && errno==EBADF);
+    assert(!syscall(SYS_close_range,(unsigned)hole,(unsigned)hole,CLOSE_RANGE_CLOEXEC));
+    assert(!syscall(SYS_close_range,1U<<30,1U<<30,CLOSE_RANGE_CLOEXEC));
+    assert(!syscall(SYS_close_range,1U<<30,UINT_MAX,CLOSE_RANGE_CLOEXEC));
+    assert(!syscall(SYS_close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_CLOEXEC));
+    struct sock_filter rules[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_close_range,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program={sizeof(rules)/sizeof(*rules),rules};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
+    unsigned other=(unsigned)slots[2];
+    assert(syscall(SYS_close_range,other,other,CLOSE_RANGE_CLOEXEC)==-1 && errno==EACCES);
+    assert(!fcntl(slots[2],F_GETFD));
+    return 0;
+}
+static int range_exec_child(void *argument) {
+    const int *slots=argument;
+    char closed[24],kept[24];
+    snprintf(closed,sizeof(closed),"%d",slots[0]);
+    snprintf(kept,sizeof(kept),"%d",slots[1]);
+    execl(executable,executable,"range-exec",closed,kept,(char *)NULL);
+    return 127;
+}
+static void check_range_exec(int closed,int kept) {
+    int slots[]={closed,kept};
+    void *stack=malloc(65536); assert(stack);
+    pid_t child=md_test_clone(range_exec_child,(char *)stack+65536,CLONE_FILES|SIGCHLD,slots);
+    assert(child>0); reap(child); free(stack);
+}
+static void range_slot(void) {
+    int path=open("/",O_PATH|O_DIRECTORY); assert(path>=0);
+    int fd=fcntl(path,F_DUPFD,256); assert(fd>=256);
+    int slots[]={fd,fcntl(path,F_DUPFD,fd+1),path};
+    assert(slots[1]>fd && !close(slots[1]));
+    void *stack=malloc(65536); assert(stack);
+    pid_t child=md_test_clone(range_slot_child,(char *)stack+65536,CLONE_FILES|SIGCHLD,slots);
+    assert(child>0); reap(child); free(stack);
+    check_range_exec(fd,path);
+    assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && !fcntl(path,F_GETFD));
+    assert(!close(fd) && !close(path));
+    puts("PASS close_range single CLOEXEC: shared O_PATH above hard limit, holes, denied mark and exec isolation");
+}
+static void range_sparse(void) {
+    int lo=fcntl(STDERR_FILENO,F_DUPFD,64);
+    int hi=fcntl(STDERR_FILENO,F_DUPFD,256);
+    assert(lo>=64 && hi>lo+1);
+    struct rlimit limits;
+    assert(!getrlimit(RLIMIT_NOFILE,&limits));
+    struct rlimit lowered=limits;
+    lowered.rlim_cur=lo;
+    assert(!setrlimit(RLIMIT_NOFILE,&lowered));
+    /* Existing descriptors above a newly lowered limit still belong to the range. */
+    assert(!syscall(SYS_close_range,(unsigned)lo,UINT_MAX,CLOSE_RANGE_CLOEXEC));
+    assert(fcntl(lo,F_GETFD)==FD_CLOEXEC && fcntl(hi,F_GETFD)==FD_CLOEXEC);
+    assert(!setrlimit(RLIMIT_NOFILE,&limits));
+    int fresh=fcntl(STDERR_FILENO,F_DUPFD,lo+1);
+    assert(fresh>lo && fresh<hi && !fcntl(fresh,F_GETFD));
+    assert(!close(fresh) && !close(hi) && !close(lo));
+    puts("PASS close_range CLOEXEC: sparse range beyond soft limit, new slot not marked");
+}
+static int range_without_memory(void *unused) {
+    (void)unused;
+    struct rlimit saved; assert(!getrlimit(RLIMIT_AS,&saved));
+    unsigned first=1U<<30;
+    assert(!syscall(SYS_close_range,first,UINT_MAX,CLOSE_RANGE_CLOEXEC));
+    assert(!setrlimit(RLIMIT_AS,&(struct rlimit){0,saved.rlim_max}));
+    int error=syscall(SYS_close_range,first,UINT_MAX,CLOSE_RANGE_CLOEXEC)<0 ? errno : 0;
+    if (!error && syscall(SYS_close_range,first,first,CLOSE_RANGE_CLOEXEC)<0) error=errno;
+    assert(!setrlimit(RLIMIT_AS,&saved));
+    return error;
+}
+static void range_capacity(void) {
+    int high=fcntl(STDERR_FILENO,F_DUPFD,1023); assert(high>=1023);
+    void *stack=malloc(65536); assert(stack);
+    pid_t pid=md_test_clone(range_without_memory,(char *)stack+65536,CLONE_FILES|SIGCHLD,NULL);
+    int status;
+    assert(pid>0 && waitpid(pid,&status,0)==pid && WIFEXITED(status));
+    free(stack);
+    assert(!fcntl(high,F_GETFD) && !close(high));
+    if (WEXITSTATUS(status)) fprintf(stderr,"shared empty FD range with zero address-space budget: errno=%d\n",WEXITSTATUS(status));
+    assert(!WEXITSTATUS(status));
+    puts("PASS shared empty range: no guest memory required above the allocated FD table");
+}
+static void range_private_budget(void) {
+    enum { COUNT=320 };
+    int fds[COUNT];
+    for (unsigned i=0;i<COUNT;i++)
+        assert((fds[i]=fcntl(STDERR_FILENO,i%3 ? F_DUPFD : F_DUPFD_CLOEXEC,16))>=16);
+    for (unsigned split=0;split<2;split++) {
+        pid_t child=fork(); assert(child>=0);
+        if (!child) {
+            assert(!setrlimit(RLIMIT_AS,&(struct rlimit){0,0}));
+            int failed=syscall(SYS_close_range,(unsigned)fds[1],(unsigned)fds[COUNT-2],
+                    CLOSE_RANGE_CLOEXEC|(split ? CLOSE_RANGE_UNSHARE : 0));
+            if (failed) fprintf(stderr,"private mark with no guest address space: errno=%d\n",errno);
+            assert(!failed);
+            for (unsigned i=0;i<COUNT;i++)
+                assert(fcntl(fds[i],F_GETFD)==((i>0 && i<COUNT-1) || !(i%3) ? FD_CLOEXEC : 0));
+            _exit(0);
+        }
+        reap(child);
+    }
+    for (unsigned i=0;i<COUNT;i++) {
+        assert(fcntl(fds[i],F_GETFD)==(i%3 ? 0 : FD_CLOEXEC));
+        assert(!close(fds[i]));
+    }
+    puts("PASS private FD range: original flags and private split with no guest address space");
+}
+static void range_batch(void) {
+    enum { COUNT=150 };
+    int fds[COUNT];
+    for (int i=0;i<COUNT;++i) {
+        fds[i]=fcntl(STDERR_FILENO,i%3==1 ? F_DUPFD_CLOEXEC : F_DUPFD,16+i);
+        assert(fds[i]>=16 && (!i || fds[i]>fds[i-1]));
+    }
+    for (unsigned protected=0;protected<2;++protected) for (unsigned split=0;split<2;++split) {
+        pid_t child=fork(); assert(child>=0);
+        if (!child) {
+            if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
+            assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){0,0}));
+            int marked=syscall(SYS_close_range,(unsigned)fds[1],(unsigned)fds[COUNT-2],
+                CLOSE_RANGE_CLOEXEC|(split ? CLOSE_RANGE_UNSHARE : 0));
+            if (marked) fprintf(stderr,"private fd range: protected=%u split=%u errno=%d\n",protected,split,errno);
+            assert(!marked);
+            for (int i=0;i<COUNT;++i)
+                assert(fcntl(fds[i],F_GETFD)==(i%3==1 || (i>0 && i<COUNT-1) ? FD_CLOEXEC : 0));
+            _exit(0);
+        }
+        reap(child);
+    }
+    for (int i=0;i<COUNT;++i) {
+        assert(fcntl(fds[i],F_GETFD)==(i%3==1 ? FD_CLOEXEC : 0));
+        assert(!close(fds[i]));
+    }
+    puts("PASS private range: 150 slots above a zero hard limit, finite boundaries and UNSHARE");
+}
+struct shared_range { int low,high,beyond; unsigned flags; };
+enum fork_source { FORK_NATIVE, FORK_TYPED_EARLY, FORK_TYPED_LATE };
+struct fork_alias { int number; enum fork_source source; };
+static void check_fork_alias(int fd,enum fork_source source) {
+    assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
+    if (source==FORK_NATIVE) {
+        int type=0; socklen_t len=sizeof(type);
+        assert(!getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&len) && type==SOCK_DGRAM);
+    } else assert(ioctl(fd,NS_GET_NSTYPE)==CLONE_NEWUTS);
+}
+static int range_accept_and_check_alias(void *arg) {
+    const struct pending_accept *p=arg;
+    const struct fork_alias *alias=p->context;
+    int result=range_accept_child(arg);
+    check_fork_alias(alias->number,alias->source);
+    return result;
+}
+struct range_sibling {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int detached,finished;
+};
+static void *range_sibling_wait(void *arg) {
+    struct range_sibling *s=arg;
+    assert(!syscall(SYS_close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE));
+    assert(!pthread_mutex_lock(&s->lock));
+    s->detached=1;
+    assert(!pthread_cond_signal(&s->changed));
+    /* EVENT_WAIT: the other thread finishes its kernel accept. */
+    while (!s->finished) assert(!pthread_cond_wait(&s->changed,&s->lock));
+    assert(!pthread_mutex_unlock(&s->lock));
+    return NULL;
+}
+static int range_accept_with_sibling(void *arg) {
+    struct range_sibling s={.lock=PTHREAD_MUTEX_INITIALIZER,.changed=PTHREAD_COND_INITIALIZER};
+    pthread_t sibling;
+    assert(!pthread_create(&sibling,NULL,range_sibling_wait,&s));
+    assert(!pthread_mutex_lock(&s.lock));
+    /* EVENT_WAIT: before reserving a slot the sibling must have its own table. */
+    while (!s.detached) assert(!pthread_cond_wait(&s.changed,&s.lock));
+    assert(!pthread_mutex_unlock(&s.lock));
+    int result=range_accept_and_check_alias(arg);
+    assert(!pthread_mutex_lock(&s.lock));
+    s.finished=1;
+    assert(!pthread_cond_signal(&s.changed) && !pthread_mutex_unlock(&s.lock));
+    assert(!pthread_join(sibling,NULL));
+    assert(!pthread_cond_destroy(&s.changed) && !pthread_mutex_destroy(&s.lock));
+    return result;
+}
+enum fork_history { NO_HISTORY, SOCKET_HISTORY, NAMESPACE_HISTORY };
+static void range_fork_reservation(enum fork_source source,int sibling,enum fork_history history) {
+    struct range_peer p={0};
+    range_peer_prepare(&p,0);
+    if (history!=NO_HISTORY) {
+        /* Populate and release both the low working slots and the high alias
+         * before sharing. Neither the old descriptions nor their flags survive. */
+        int old=history==SOCKET_HISTORY ? socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0)
+            : open("/proc/self/ns/uts",O_RDONLY|O_CLOEXEC);
+        assert(old>=0);
+        int previous[32],high=fcntl(old,F_DUPFD_CLOEXEC,128); assert(high>=128);
+        for (size_t i=0;i<sizeof(previous)/sizeof(*previous);++i)
+            assert((previous[i]=fcntl(old,F_DUPFD_CLOEXEC,0))>=0);
+        for (size_t i=0;i<sizeof(previous)/sizeof(*previous);++i) assert(!close(previous[i]));
+        assert(!close(high) && !close(old));
+    }
+    int from=-1;
+    if (source==FORK_NATIVE) from=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    if (source==FORK_TYPED_EARLY) from=open("/proc/self/ns/uts",O_RDONLY|O_CLOEXEC);
+    assert(source==FORK_TYPED_LATE || from>=0);
+    int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0),ready[2],done[2];
+    assert(client>=0 && !pipe2(ready,O_CLOEXEC) && !pipe2(done,O_CLOEXEC));
+    int low=dup(client),next=dup(client); assert(low>=0 && next>low);
+    struct fork_alias alias={fcntl(client,F_DUPFD_CLOEXEC,128),source};
+    assert(alias.number>=128 && !close(alias.number));
+    int slot=range_peer_start_with(&p,RANGE_PUBLISH,
+        sibling ? range_accept_with_sibling : range_accept_and_check_alias,&alias);
+    /* A restarted accept cannot silently recover by reserving the same
+     * number. Leave a second lower hole for a source opened after sharing. */
+    assert(slot>next && !close(low) && !close(next));
+    fprintf(stderr,"OBS fork reservation: accept reserved %d, source fd=%d\n",slot,from);
+    if (source==FORK_TYPED_LATE) {
+        from=open("/proc/self/ns/uts",O_RDONLY|O_CLOEXEC); assert(from>=0 && from!=slot);
+        fprintf(stderr,"OBS fork reservation: opened namespace fd=%d after reservation\n",from);
+    }
+    int replaced=dup3(from,slot,O_CLOEXEC),error=replaced<0 ? errno : 0;
+    if (replaced!=-1 || error!=EBUSY)
+        fprintf(stderr,"shared dup3(%d,%d) returned %d, errno=%d; expected EBUSY\n",from,slot,replaced,error);
+    assert(replaced==-1 && error==EBUSY);
+    assert(dup3(from,alias.number,O_CLOEXEC)==alias.number);
+    pid_t copy=fork(); assert(copy>=0);
+    if (!copy) {
+        assert(!close(ready[0]) && !close(done[1]));
+        assert(fcntl(slot,F_GETFD)==-1 && errno==EBADF);
+        assert(dup3(from,slot,O_CLOEXEC)==slot);
+        put(ready[1]); get(done[0]);
+        check_fork_alias(slot,source);
+        _exit(0);
+    }
+    assert(!close(ready[1]) && !close(done[0]));
+    get(ready[0]);
+    assert(fcntl(slot,F_GETFD)==-1 && errno==EBADF);
+    int receipt[2]; range_peer_finish(&p,client,receipt);
+    assert(!close(alias.number));
+    assert(receipt[0]==slot && !receipt[1]);
+    int type=0; socklen_t len=sizeof(type);
+    assert(!getsockopt(slot,SOL_SOCKET,SO_TYPE,&type,&len) && type==SOCK_STREAM);
+    /* Compare like sockets: Android may reject the ioctl before the socket
+     * driver. Neither slot may resolve to the private copy's namespace. */
+    assert(ioctl(client,NS_GET_NSTYPE,0)==-1);
+    int socket_error=errno;
+    assert(ioctl(slot,NS_GET_NSTYPE,0)==-1 && errno==socket_error);
+    put(done[1]); reap(copy);
+    assert(!close(slot) && !close(from) && !close(client) && !close(ready[0]) && !close(done[1]));
+    range_peer_close(&p);
+    const char *name=source==FORK_NATIVE ? "native" : source==FORK_TYPED_EARLY ? "typed early" : "typed late";
+    printf("PASS fork with pending accept: %s%s\n",name,sibling ? ", separate-table sibling" : "");
+}
+static volatile sig_atomic_t signal_alias,signal_report;
+static void range_check_signal_alias(int signo) {
+    (void)signo;
+    int saved=errno;
+    int type=(int)syscall(SYS_ioctl,(int)signal_alias,NS_GET_NSTYPE,0);
+    if (write(signal_report,&type,sizeof(type))!=(ssize_t)sizeof(type)) _exit(1);
+    errno=saved;
+}
+struct range_signal_alias { int alias,report,restart; };
+static int range_accept_with_handler(void *arg) {
+    const struct pending_accept *p=arg;
+    const struct range_signal_alias *s=p->context;
+    signal_alias=s->alias; signal_report=s->report;
+    struct sigaction action={.sa_handler=range_check_signal_alias,.sa_flags=s->restart ? SA_RESTART : 0};
+    sigemptyset(&action.sa_mask);
+    assert(!sigaction(SIGUSR1,&action,NULL));
+    sigset_t set; sigemptyset(&set); sigaddset(&set,SIGUSR1);
+    assert(!sigprocmask(SIG_UNBLOCK,&set,NULL));
+    return range_accept_child(arg);
+}
+static void range_fork_signal(int restart) {
+    struct range_peer p={0};
+    range_peer_prepare(&p,0);
+    int reply[2],client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    assert(client>=0 && !pipe2(reply,O_CLOEXEC));
+    struct range_signal_alias s={fcntl(client,F_DUPFD_CLOEXEC,128),reply[1],restart};
+    assert(s.alias>=128 && !close(s.alias));
+    int lower=dup(client); assert(lower>=0);
+    int reserved=range_peer_start_with(&p,RANGE_PUBLISH,range_accept_with_handler,&s);
+    int fd=open("/proc/self/ns/uts",O_RDONLY|O_CLOEXEC);
+    assert(fd>=0 && fd!=reserved && dup3(fd,s.alias,O_CLOEXEC)==s.alias);
+    assert(dup3(fd,reserved,O_CLOEXEC)==-1 && errno==EBUSY);
+    assert(lower<reserved && !close(lower));
+    int next=dup(client); assert(next>=0 && next<reserved && !close(next));
+    assert(!kill(p.pid,SIGUSR1));
+    int type,receipt[2];
+    /* EVENT_WAIT: the handler must see the published type before sigreturn. */
+    assert(read(reply[0],&type,sizeof(type))==(ssize_t)sizeof(type) && type==CLONE_NEWUTS);
+    if (restart) range_peer_finish(&p,client,receipt);
+    else range_peer_collect(&p,receipt);
+    if (restart) assert(receipt[0]==next && !receipt[1] && !close(next));
+    else assert(receipt[0]==-1 && receipt[1]==-EINTR);
+    assert(!close(fd) && !close(s.alias) && !close(client) && !close(reply[0]) && !close(reply[1]));
+    range_peer_close(&p);
+    printf("PASS typed fd in accept signal handler: restart=%d\n",restart);
+}
+static void range_reserved(enum pending_range action) {
+    struct range_peer p={0};
+    range_peer_prepare(&p,0);
+    int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
+    if (action==RANGE_SPLIT) {
+        /* Leave two holes for the reservation/probe race between installed
+         * endpoints. Both tables must retain the files, with different flags. */
+        p.bounds[0]=dup(client); assert(p.bounds[0]>=0);
+        int a=dup(client),b=dup(client); assert(a>p.bounds[0] && b>a);
+        p.bounds[1]=dup(client); assert(p.bounds[1]>b);
+        assert(!close(a) && !close(b));
+    }
+    int reserved=range_peer_start(&p,action);
+    int copying=action==RANGE_COPY;
+    unsigned first=copying ? UINT_MAX : (unsigned)reserved,last=first;
+    if (action==RANGE_SPLIT) {
+        assert(p.bounds[0]<reserved && reserved<p.bounds[1]);
+        first=p.bounds[0]; last=p.bounds[1];
+    }
+    unsigned range_flags=copying ? CLOSE_RANGE_UNSHARE
+        : CLOSE_RANGE_CLOEXEC|(action==RANGE_SPLIT ? CLOSE_RANGE_UNSHARE : 0);
+    int result=syscall(SYS_close_range,first,last,range_flags);
+    int error=result<0 ? errno : 0;
+    if (copying) {
+        /* Copy while the peer still owns the reservation. Reusing the same
+         * number before accept finishes proves that only installed FDs copied. */
+        assert(!error && fcntl(reserved,F_GETFD)==-1 && errno==EBADF);
+        assert(fcntl(client,F_DUPFD_CLOEXEC,reserved)==reserved);
+    }
+    int receipt[2];
+    range_peer_finish(&p,action==RANGE_CANCEL ? -1 : client,receipt);
+    printf("OBS pending accept: action=%d reserved=%d published=%d markError=%d flagsOrError=%d\n",
+        action,reserved,receipt[0],error,receipt[1]);
+    if (action==RANGE_CANCEL) assert(receipt[0]==-1 && receipt[1]==-EINTR);
+    else assert(receipt[0]==reserved && receipt[1]==(action==RANGE_PUBLISH ? FD_CLOEXEC : 0));
+    if (copying) assert(fcntl(reserved,F_GETFD)==FD_CLOEXEC);
+    else if (action!=RANGE_PUBLISH) {
+        assert(fcntl(reserved,F_GETFD)==-1 && errno==EBADF);
+        assert(fcntl(client,F_DUPFD,reserved)==reserved && !fcntl(reserved,F_GETFD));
+    } else assert(fcntl(reserved,F_GETFD)==FD_CLOEXEC);
+    assert(!close(reserved) && !close(client));
+    range_peer_close(&p);
+    assert(!error);
+    if (action==RANGE_SPLIT)
+        for (unsigned i=0;i<2;++i) {
+            assert(fcntl(p.bounds[i],F_GETFD)==FD_CLOEXEC && !close(p.bounds[i]));
+        }
+    printf("PASS shared range: reservation action %d\n",action);
+}
+static int range_copy_slot(int client,int reserved) {
+    int flags=fcntl(reserved,F_GETFD);
+    if (flags<0) {
+        assert(errno==EBADF);
+        assert(fcntl(client,F_DUPFD,reserved)==reserved && !fcntl(reserved,F_GETFD));
+    }
+    assert(!close(reserved));
+    return flags<0 ? 0 : flags==FD_CLOEXEC ? 1 : 2;
+}
+static void range_copy_holes(void) {
+    struct range_peer peers[2]={0};
+    int clients[2],slots[2];
+    for (unsigned i=0;i<2;++i) {
+        range_peer_prepare(&peers[i],i);
+        clients[i]=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+        assert(clients[i]>=0);
+    }
+    for (unsigned i=0;i<2;++i) {
+        slots[i]=range_peer_start(&peers[i],RANGE_PUBLISH);
+        assert(!syscall(SYS_close_range,slots[i],slots[i],CLOSE_RANGE_CLOEXEC));
+    }
+    /* A copy cannot wait for the accepting processes to finish: this
+     * process alone holds the clients that will wake them afterwards. */
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        for (unsigned i=0;i<2;++i) assert(!range_copy_slot(clients[i],slots[i]));
+        _exit(0);
+    }
+    reap(child);
+    assert(!syscall(SYS_close_range,slots[0],slots[0],CLOSE_RANGE_UNSHARE|CLOSE_RANGE_CLOEXEC));
+    for (unsigned i=0;i<2;++i) assert(!range_copy_slot(clients[i],slots[i]));
+    for (unsigned i=0;i<2;++i) {
+        int receipt[2];
+        range_peer_finish(&peers[i],clients[i],receipt);
+        assert(receipt[0]==slots[i] && receipt[1]==FD_CLOEXEC);
+        assert(!close(clients[i]));
+        range_peer_close(&peers[i]);
+    }
+    puts("PASS shared range: copied holes reusable before both marked accepts return");
+}
+static void range_kill_waiter(struct range_peer *p) {
+    /* No cancellation receipt: the table stays shared after the task dies. */
+    assert(!kill(p->pid,SIGKILL));
+    int status;
+    assert(waitpid(p->pid,&status,0)==p->pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+    free(p->stack);
+}
+static int range_hold_accept(void *arg) {
+    range_accept_child(arg);
+    /* EVENT_WAIT: the parent kills the allocator after observing its socket. */
+    for (;;) pause();
+}
+static void range_wait_published(int reserved) {
+    int type=0,result;
+    socklen_t size=sizeof(type);
+    /* EVENT_WAIT: observe installation without a flag read or a receipt. */
+    do result=getsockopt(reserved,SOL_SOCKET,SO_TYPE,&type,&size); while (result<0 && errno==EBADF);
+    assert(!result && type==SOCK_STREAM);
+}
+static void range_published_death(void) {
+    struct range_peer p={0};
+    range_peer_prepare(&p,0);
+    int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    int kept=open("/",O_RDONLY|O_DIRECTORY);
+    assert(client>=0 && kept>=0 && !fcntl(kept,F_GETFD));
+    int reserved=range_peer_start_with(&p,RANGE_PUBLISH,range_hold_accept,NULL);
+    assert(!syscall(SYS_close_range,reserved,reserved,CLOSE_RANGE_CLOEXEC));
+    assert(!connect(client,(void *)&p.address,p.length));
+    range_wait_published(reserved);
+    range_kill_waiter(&p);
+    assert(fcntl(reserved,F_GETFD)==FD_CLOEXEC);
+    pid_t child=fork(); assert(child>=0);
+    if (!child) _exit(fcntl(reserved,F_GETFD)!=FD_CLOEXEC);
+    reap(child);
+    check_range_exec(reserved,kept);
+    assert(fcntl(reserved,F_GETFD)==FD_CLOEXEC);
+    assert(!syscall(SYS_close_range,reserved,reserved,0));
+    assert(fcntl(client,F_DUPFD,reserved)==reserved && !fcntl(reserved,F_GETFD));
+    assert(!close(reserved) && !close(client) && !close(kept));
+    range_peer_close(&p);
+    puts("PASS shared range: a published mark survives allocator death but not close");
+}
+struct range_writer { int first,last,done; };
+static int range_writer_child(void *arg) {
+    const struct range_writer *w=arg;
+    assert(!syscall(SYS_close_range,w->first,w->last,CLOSE_RANGE_CLOEXEC));
+    put(w->done);
+    /* EVENT_WAIT: the other table owner terminates us even if the mark won. */
+    for (;;) pause();
+}
+static int range_info_marked(int info) {
+    char data[256];
+    ssize_t n=pread(info,data,sizeof(data)-1,0); assert(n>0);
+    data[n]=0;
+    const char *flags=strstr(data,"flags:"); assert(flags);
+    return !!(strtoul(flags+6,NULL,8)&O_CLOEXEC);
+}
+static void range_writer_death(void) {
+    int done[2]; assert(!pipe2(done,O_CLOEXEC|O_NONBLOCK));
+    int slots[48];
+    for (unsigned i=0;i<48;++i) {
+        slots[i]=fcntl(STDERR_FILENO,F_DUPFD,64);
+        assert(slots[i]>=64 && slots[i]<128);
+    }
+    struct range_writer w={slots[0],slots[47],done[1]};
+    char name[64];
+    snprintf(name,sizeof(name),"/proc/self/fdinfo/%d",w.first);
+    int info=open(name,O_RDONLY|O_CLOEXEC); assert(info>=0);
+    snprintf(name,sizeof(name),"/proc/self/fdinfo/%d",w.last);
+    int tail=open(name,O_RDONLY|O_CLOEXEC); assert(tail>=0 && !range_info_marked(tail));
+    int kept=open("/",O_RDONLY|O_DIRECTORY); assert(kept>=0);
+    void *stack=malloc(65536); assert(stack);
+    pid_t pid=md_test_clone(range_writer_child,(char *)stack+65536,CLONE_FILES|SIGCHLD,&w);
+    assert(pid>0);
+    /* EVENT_WAIT: catch a native flag change, or completion if fdinfo is
+     * a snapshot. Neither observation substitutes for checking all slots. */
+    int returned=0;
+    for (;;) {
+        char byte;
+        if (range_info_marked(info)) break;
+        if (read(done[0],&byte,1)==1) { returned=1; break; }
+        assert(errno==EAGAIN);
+        sched_yield();
+    }
+    assert(!kill(pid,SIGKILL));
+    int status;
+    assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+    free(stack);
+    unsigned marked=0;
+    for (unsigned i=0;i<48;++i) {
+        int flags=fcntl(slots[i],F_GETFD); assert(flags==0 || flags==FD_CLOEXEC);
+        marked+=flags==FD_CLOEXEC;
+    }
+    fprintf(stderr,"OBS writer death: returned=%d marked=%u/48\n",returned,marked);
+    assert(marked==48);
+    check_range_exec(w.last,kept);
+    assert(range_info_marked(tail));
+    assert(!fcntl(w.last,F_SETFD,0) && !range_info_marked(tail));
+    assert(!close(slots[16]) && fcntl(kept,F_DUPFD,slots[16])==slots[16]);
+    assert(!fcntl(slots[16],F_GETFD) && fcntl(slots[17],F_GETFD)==FD_CLOEXEC);
+    assert(!close(tail) && !close(kept));
+    for (unsigned i=0;i<48;++i) assert(!close(slots[i]));
+    assert(!close(info) && !close(done[0]) && !close(done[1]));
+    puts("PASS shared range: death after first visible mark preserves the complete word");
+}
+enum range_cancel_kind { CANCEL_LATER, CANCEL_PAIR, KILL_PAIR, KILL_OPEN, KILL_EVENT };
+static void range_copy_cancel(enum range_cancel_kind kind) {
+    int together=kind!=CANCEL_LATER;
+    int killed=kind!=CANCEL_LATER && kind!=CANCEL_PAIR;
+    struct range_peer a={0},b={0};
+    range_peer_prepare(&a,0); range_peer_prepare(&b,1);
+    int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
+    int first=range_peer_start(&a,RANGE_PUBLISH);
+    if (!together) assert(!syscall(SYS_close_range,first,first,CLOSE_RANGE_CLOEXEC));
+    int second=range_peer_start(&b,killed ? RANGE_PUBLISH : RANGE_CANCEL);
+    assert(first!=second);
+    /* The reservation probe briefly owns one slot. Keep that lower hole
+     * occupied if accept took the second candidate: native allocation uses
+     * the lowest FD. */
+    int filler=-1;
+    if (kind==KILL_OPEN || kind==KILL_EVENT) {
+        filler=dup(client);
+        assert(filler>=0 && filler!=second);
+    }
+    int lo=together && first<second ? first : second;
+    int hi=together && first>second ? first : second;
+    assert(!syscall(SYS_close_range,lo,hi,CLOSE_RANGE_CLOEXEC));
+    int receipt[2];
+    if (killed) range_kill_waiter(&b);
+    else {
+        range_peer_finish(&b,-1,receipt);
+        assert(receipt[0]==-1 && receipt[1]==-EINTR);
+    }
+    int replacement=kind==KILL_OPEN ? open("/",O_RDONLY|O_DIRECTORY)
+        : kind==KILL_EVENT ? (int)syscall(SYS_eventfd2,0,0) : fcntl(client,F_DUPFD,second);
+    assert(replacement==second);
+    assert(!connect(client,(void *)&a.address,a.length));
+    if (kind==KILL_EVENT) range_wait_published(first);
+    assert(!syscall(SYS_close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE));
+    int copied=range_copy_slot(client,first);
+    range_peer_collect(&a,receipt);
+    assert(receipt[0]==first && receipt[1]==FD_CLOEXEC);
+    assert(!fcntl(replacement,F_GETFD));
+    assert(kind==KILL_EVENT ? copied==1 : copied!=2);
+    if (filler>=0) assert(!close(filler));
+    assert(!close(replacement) && !close(client));
+    range_peer_close(&a); range_peer_close(&b);
+    puts(kind==KILL_EVENT ? "PASS shared range: native reuse after allocator death preserves the published mark on copy"
+        : kind==KILL_OPEN ? "PASS shared range: open after allocator death preserves the other mark on copy"
+        : kind==KILL_PAIR ? "PASS shared range: allocator death preserves the other mark on copy"
+        : together ? "PASS shared range: cancellation preserves the other mark in the same batch"
+        : "PASS shared range: cancelling a later attempt preserves the earlier mark on copy");
+}
+static void range_racing_exec(void) {
+    struct range_peer p={0};
+    range_peer_prepare(&p,0);
+    int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    int kept=open("/",O_DIRECTORY|O_RDONLY);
+    assert(client>=0 && kept>=0 && !fcntl(kept,F_GETFD));
+    int reserved=range_peer_start(&p,RANGE_PUBLISH);
+    assert(!syscall(SYS_close_range,reserved,reserved,CLOSE_RANGE_CLOEXEC));
+    /* Each child shares the original table until its own successful exec.
+     * The new image must not see the socket on either side of publication. */
+    check_range_exec(reserved,kept);
+    assert(!connect(client,(void *)&p.address,p.length));
+    check_range_exec(reserved,kept);
+    int receipt[2]; range_peer_collect(&p,receipt);
+    assert(receipt[0]==reserved && receipt[1]==FD_CLOEXEC);
+    assert(fcntl(reserved,F_GETFD)==FD_CLOEXEC);
+    assert(!close(reserved) && !close(kept) && !close(client));
+    range_peer_close(&p);
+    puts("PASS shared range: exec excludes the pending or published marked socket");
+}
+static void range_racing_copy(int detach) {
+    unsigned copied=0,lost=0;
+    for (unsigned i=0;i<8;++i) {
+        struct range_peer p={0};
+        range_peer_prepare(&p,i);
+        int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
+        int reserved=range_peer_start(&p,RANGE_PUBLISH);
+        assert(!syscall(SYS_close_range,reserved,reserved,CLOSE_RANGE_CLOEXEC));
+        assert(!connect(client,(void *)&p.address,p.length));
+        /* Copy immediately: neither F_GETFD nor the accept receipt may
+         * serialize the copy behind publication. A hole must be reusable;
+         * an installed socket must already carry its close-on-exec bit. */
+        int result;
+        if (detach) {
+            assert(!syscall(SYS_close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE));
+            result=range_copy_slot(client,reserved);
+        } else {
+            pid_t child=fork(); assert(child>=0);
+            if (!child) _exit(range_copy_slot(client,reserved));
+            int status;
+            assert(waitpid(child,&status,0)==child && WIFEXITED(status));
+            result=WEXITSTATUS(status); assert(result<=2);
+        }
+        copied+=result!=0;
+        lost+=result==2;
+        int receipt[2]; range_peer_collect(&p,receipt);
+        assert(receipt[0]==reserved && receipt[1]==FD_CLOEXEC);
+        if (!detach) assert(!close(reserved));
+        assert(!close(client));
+        range_peer_close(&p);
+    }
+    const char *operation=detach ? "unshare" : "fork";
+    fprintf(stderr,"OBS racing copy: %s lost=%u/%u\n",operation,lost,copied);
+    assert(!lost);
+    printf("PASS shared range: %s races with marked publication\n",operation);
+}
+static void range_live_receipt(int copy) {
+    for (unsigned i=0;i<12;++i) {
+        struct range_peer p={0};
+        range_peer_prepare(&p,i);
+        int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
+        int reserved=range_peer_start(&p,RANGE_PUBLISH);
+        assert(!syscall(SYS_close_range,reserved,reserved,CLOSE_RANGE_CLOEXEC));
+        assert(fcntl(reserved,F_GETFD)<0 && errno==EBADF);
+        assert(!connect(client,(void *)&p.address,p.length));
+        /* EVENT_WAIT: observe the kernel publication, not the allocator's
+         * later userspace receipt. The fixture watchdog bounds a lost FD. */
+        int seen;
+        do seen=fcntl(reserved,F_GETFD); while (seen<0 && errno==EBADF);
+        /* Once the slot is visible, a copy must include both the file and
+         * its flag. Do not synchronize with the accepting task first. */
+        if (copy && !(i&1)) {
+            pid_t child=fork(); assert(child>=0);
+            if (!child) {
+                assert(fcntl(reserved,F_GETFD)==FD_CLOEXEC);
+                _exit(0);
+            }
+            reap(child);
+        } else if (copy) {
+            assert(!syscall(SYS_close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE));
+            assert(fcntl(reserved,F_GETFD)==FD_CLOEXEC);
+        }
+        int receipt[2]; range_peer_collect(&p,receipt);
+        if (seen!=FD_CLOEXEC)
+            fprintf(stderr,"first live flag=%d, receipt=%d on fd=%d\n",seen,receipt[1],reserved);
+        assert(seen==FD_CLOEXEC && receipt[0]==reserved && receipt[1]==FD_CLOEXEC);
+        assert(!close(reserved) && !close(client));
+        range_peer_close(&p);
+    }
+    puts(copy ? "PASS shared range: first live flag retained by fork and unshare"
+        : "PASS shared range: flag visible at first live observation");
+}
+enum range_reuse { REUSE_DUP, REUSE_EVENT, REUSE_AFTER_DEATH, REUSE_SOCKET_AFTER_DEATH, REUSE_SINGLE };
+static void range_interleaved(enum range_reuse reuse) {
+    int native=reuse!=REUSE_DUP;
+    int terminal=reuse!=REUSE_DUP && reuse!=REUSE_EVENT;
+    struct range_peer a={0},b={0};
+    range_peer_prepare(&a,0); range_peer_prepare(&b,1);
+    int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
+    int dir=open("/",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
+    int surviving,cancelled;
+    if (native) {
+        surviving=range_peer_start(&b,RANGE_PUBLISH);
+        cancelled=range_peer_start(&a,terminal ? RANGE_PUBLISH : RANGE_CANCEL);
+    } else {
+        cancelled=range_peer_start(&a,RANGE_CANCEL);
+        surviving=range_peer_start(&b,RANGE_PUBLISH);
+    }
+    assert(cancelled!=surviving);
+    int gap=-1;
+    if (native) {
+        gap=dup(client); assert(gap>=0 && gap!=cancelled);
+        if (gap>cancelled) { assert(!close(gap)); gap=-1; }
+    }
+    unsigned first=cancelled<surviving ? cancelled : surviving,last=cancelled<surviving ? surviving : cancelled;
+    if (reuse==REUSE_SINGLE) first=last=(unsigned)cancelled;
+    int error=syscall(SYS_close_range,first,last,CLOSE_RANGE_CLOEXEC)<0 ? errno : 0;
+    int receipt[2];
+    if (terminal) range_kill_waiter(&a);
+    else {
+        range_peer_finish(&a,-1,receipt);
+        assert(receipt[0]==-1 && receipt[1]==-EINTR);
+    }
+    int replacement=reuse==REUSE_SOCKET_AFTER_DEATH || reuse==REUSE_SINGLE ? socket(AF_UNIX,SOCK_STREAM,0)
+        : native ? (int)syscall(SYS_eventfd2,0,0) : fcntl(dir,F_DUPFD,cancelled);
+    int initial=fcntl(replacement,F_GETFD);
+    range_peer_finish(&b,client,receipt);
+    int fresh=fcntl(replacement,F_GETFD);
+    printf("OBS pending pair: markError=%d cancelled=%d replacement=%d initial=%d flags=%d surviving=%d published=%d flags=%d\n",
+        error,cancelled,replacement,initial,fresh,surviving,receipt[0],receipt[1]);
+    assert(!error && replacement==cancelled && !initial && !fresh && receipt[0]==surviving
+        && receipt[1]==(reuse==REUSE_SINGLE ? 0 : FD_CLOEXEC));
+    if (!native) check_range_exec(surviving,replacement);
+    if (gap>=0) assert(!close(gap));
+    assert(!close(replacement) && !close(surviving) && !close(dir) && !close(client));
+    range_peer_close(&a); range_peer_close(&b);
+    puts(reuse==REUSE_SINGLE ? "PASS shared range: dead allocator's slot reused outside the peer's range" : terminal
+        ? "PASS shared range: dead allocator's slot reused while the other remains marked"
+        : "PASS shared range: one reservation cancelled and reused while the other remains marked");
+}
+static void range_restart(int pair) {
+    struct range_peer p={0},survivor={0};
+    range_peer_prepare(&p,0);
+    int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
+    int other=-1,waiting=-1;
+    if (pair) {
+        range_peer_prepare(&survivor,1);
+        other=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(other>=0);
+        waiting=range_peer_start(&survivor,RANGE_PUBLISH);
+    }
+    int reserved=range_peer_start(&p,RANGE_RESTART);
+    /* If our reservation probe occupied the lowest hole when accept started,
+     * hold that lower hole across restart. Never reuse the tested number:
+     * an intervening dup could itself clear the old close-on-exec bit. */
+    int gap=dup(client); assert(gap>=0 && gap!=reserved);
+    if (gap>reserved) { assert(!close(gap)); gap=-1; }
+    assert(!pair || waiting<reserved);
+    int error=syscall(SYS_close_range,pair ? waiting : reserved,reserved,CLOSE_RANGE_CLOEXEC)<0 ? errno : 0;
+    assert(!kill(p.pid,SIGUSR1)); get(p.ready[0]);
+    assert(fcntl(reserved,F_GETFD)==-1 && errno==EBADF);
+    put(p.resume[1]);
+    int receipt[2]; range_peer_finish(&p,client,receipt);
+    printf("OBS restarted accept: reserved=%d published=%d flags=%d markError=%d\n",
+        reserved,receipt[0],receipt[1],error);
+    assert(receipt[0]==reserved && !receipt[1] && !error);
+    if (pair) {
+        /* The restarted call has already published the same number. It
+         * neither consumed its old mark nor cancelled the peer's mark. */
+        range_peer_finish(&survivor,other,receipt);
+        assert(receipt[0]==waiting && receipt[1]==FD_CLOEXEC);
+        assert(fcntl(waiting,F_GETFD)==FD_CLOEXEC && !fcntl(reserved,F_GETFD));
+        assert(!close(waiting) && !close(other));
+        range_peer_close(&survivor);
+        puts("PASS shared range: another marked attempt survives restart");
+    }
+    if (gap>=0) assert(!close(gap));
+    assert(!close(reserved) && !close(client) && !close(p.resume[0]) && !close(p.resume[1]));
+    range_peer_close(&p);
+    puts("PASS shared range: restarted accept reuses the same number without the old mark");
+}
+static int shared_range_child(void *arg) {
+    const struct shared_range *r=arg;
+    assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){0,0}));
+    int error=syscall(SYS_close_range,(unsigned)r->low,(unsigned)r->high,r->flags)<0 ? errno : 0;
+    int expected=error ? 0 : FD_CLOEXEC;
+    assert(fcntl(r->low,F_GETFD)==expected && fcntl(r->high,F_GETFD)==expected);
+    assert(fcntl(r->beyond,F_GETFD)==FD_CLOEXEC);
+    /* A peer sees this independent mutation unless a successful call split the table. */
+    assert(!fcntl(r->beyond,F_SETFD,0));
+    return error;
+}
+static void range_shared(unsigned split) {
+    struct shared_range r={.flags=CLOSE_RANGE_CLOEXEC|split};
+    int dir=open("/",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
+    r.low=fcntl(dir,F_DUPFD,64);
+    r.high=fcntl(dir,F_DUPFD,256);
+    assert(r.low>=64 && r.high>r.low+1);
+    r.beyond=fcntl(dir,F_DUPFD_CLOEXEC,r.high+1); assert(r.beyond>r.high);
+    void *stack=malloc(65536); assert(stack);
+    pid_t pid=md_test_clone(shared_range_child,(char *)stack+65536,CLONE_FILES|SIGCHLD,&r);
+    int status;
+    assert(pid>0 && waitpid(pid,&status,0)==pid && WIFEXITED(status)); free(stack);
+    int error=WEXITSTATUS(status),detached=!error && split;
+    int expected=(!error && !split) ? FD_CLOEXEC : 0;
+    assert(fcntl(r.low,F_GETFD)==expected && fcntl(r.high,F_GETFD)==expected);
+    assert(fcntl(r.beyond,F_GETFD)==(detached ? FD_CLOEXEC : 0));
+    if (error) {
+        check_range_exec(dir,r.low);
+        check_range_exec(dir,r.beyond);
+    } else if (detached) check_range_exec(r.beyond,r.low);
+    else check_range_exec(r.low,r.beyond);
+    assert(!close(r.beyond) && !close(r.high) && !close(r.low) && !close(dir));
+    if (error) fprintf(stderr,"shared close_range: split=%d errno=%d; original table intact across exec\n",!!split,error);
+    assert(!error);
+    printf("PASS shared range: sparse open descriptors and peer table identity, split=%d\n",!!split);
+}
+struct range_snapshot { int start[2],reply[2],low,high,read_low,read_high; };
+static int range_snapshot_peer(void *arg) {
+    struct range_snapshot *s=arg;
+    for (;;) {
+        char op;
+        assert(read(s->start[0],&op,1)==1);
+        if (op=='q') return 0;
+        if (op=='r') {
+            put(s->reply[1]);
+            /* EVENT_WAIT: the other owner sets this word once. A failed
+             * mark closes the low endpoint instead of stranding the reader. */
+            int low;
+            do low=fcntl(s->read_low,F_GETFD); while (!low);
+            unsigned char high=low==FD_CLOEXEC && fcntl(s->read_high,F_GETFD)==FD_CLOEXEC;
+            assert(write(s->reply[1],&high,1)==1);
+            continue;
+        }
+        assert(op=='s');
+        put(s->reply[1]);
+        pid_t child=fork(); assert(child>=0);
+        if (!child) {
+            int low=fcntl(s->low,F_GETFD),high=fcntl(s->high,F_GETFD);
+            assert((low==0 || low==FD_CLOEXEC) && (high==0 || high==FD_CLOEXEC));
+            _exit((!!low) | ((!!high)<<1));
+        }
+        int status;
+        assert(waitpid(child,&status,0)==child && WIFEXITED(status));
+        unsigned char bits=WEXITSTATUS(status); assert(bits<=3);
+        assert(write(s->reply[1],&bits,1)==1);
+    }
+}
+static void snapshot_start(const struct range_snapshot *s) {
+    assert(write(s->start[1],"s",1)==1);
+    get(s->reply[0]);
+}
+static unsigned snapshot_result(const struct range_snapshot *s) {
+    unsigned char bits; assert(read(s->reply[0],&bits,1)==1); return bits;
+}
+static void range_snapshot(void) {
+    enum { SLOTS=64, ROUNDS=16 };
+    struct range_snapshot s;
+    assert(!pipe2(s.start,O_CLOEXEC) && !pipe2(s.reply,O_CLOEXEC));
+    int fds[SLOTS];
+    for (unsigned i=0;i<SLOTS;++i) {
+        fds[i]=fcntl(STDERR_FILENO,F_DUPFD,i ? fds[i-1]+1 : 64);
+        assert(fds[i]>=0);
+    }
+    s.low=fds[0]; s.high=fds[SLOTS-1];
+    s.read_low=s.read_high=s.low;
+    for (unsigned i=0,begin=0;i<SLOTS;++i) {
+        if (fds[i]/64!=fds[begin]/64) begin=i;
+        if (fds[i]-fds[begin]>s.read_high-s.read_low) {
+            s.read_low=fds[begin]; s.read_high=fds[i];
+        }
+    }
+    assert(s.read_low<s.read_high);
+    void *stack=malloc(65536); assert(stack);
+    pid_t peer=md_test_clone(range_snapshot_peer,(char *)stack+65536,CLONE_FILES|SIGCHLD,&s);
+    assert(peer>0);
+    /* A private fork snapshot distinguishes a torn range from two reads
+     * that merely straddle publication. Calibrate all four observations. */
+    for (unsigned bits=0;bits<4;++bits) {
+        assert(!fcntl(s.low,F_SETFD,bits&1 ? FD_CLOEXEC : 0));
+        assert(!fcntl(s.high,F_SETFD,bits&2 ? FD_CLOEXEC : 0));
+        snapshot_start(&s); assert(snapshot_result(&s)==bits);
+    }
+    unsigned before=0,after=0;
+    int error=0;
+    for (unsigned round=0;round<ROUNDS;++round) {
+        for (unsigned i=0;i<SLOTS;++i) assert(!fcntl(fds[i],F_SETFD,0));
+        snapshot_start(&s);
+        if (syscall(SYS_close_range,(unsigned)s.low,(unsigned)s.high,CLOSE_RANGE_CLOEXEC)<0) error=errno;
+        unsigned bits=snapshot_result(&s);
+        if (bits==0) ++before;
+        else if (bits==3) ++after;
+        else { fprintf(stderr,"partial close_range snapshot: round=%u endpoints=%u\n",round,bits); break; }
+        if (error) break;
+        for (unsigned i=0;i<SLOTS;++i) assert(fcntl(fds[i],F_GETFD)==FD_CLOEXEC);
+    }
+    unsigned complete=0;
+    if (!error && before+after==ROUNDS) {
+        /* Within a single bitmap word Linux publishes the entire mask
+         * together. Seeing new then old cannot straddle a single store. */
+        for (unsigned i=0;i<SLOTS;++i) assert(!fcntl(fds[i],F_SETFD,0));
+        assert(write(s.start[1],"r",1)==1);
+        get(s.reply[0]);
+        if (syscall(SYS_close_range,(unsigned)s.low,(unsigned)s.high,CLOSE_RANGE_CLOEXEC)<0) {
+            error=errno;
+            assert(!close(s.read_low));
+            for (unsigned i=0;i<SLOTS;++i) if (fds[i]==s.read_low) fds[i]=-1;
+        }
+        complete=snapshot_result(&s);
+        printf("OBS live shared range: both marked after first flag=%u error=%d\n",complete,error);
+    }
+    assert(write(s.start[1],"q",1)==1); reap(peer); free(stack);
+    for (unsigned i=0;i<SLOTS;++i) if (fds[i]>=0) assert(!close(fds[i]));
+    assert(!close(s.start[0]) && !close(s.start[1]) && !close(s.reply[0]) && !close(s.reply[1]));
+    printf("OBS shared range snapshots: before=%u after=%u markError=%d\n",before,after,error);
+    assert(!error && before+after==ROUNDS && complete);
+    puts("PASS shared range: fork sees one complete mark, with calibrated partial snapshots");
 }
 static int import_descriptor(int original);
 static void restricted_descriptors(int via_prctl) {
@@ -909,7 +1880,31 @@ static void *proc_thread(void *argument) {
     assert(!setrlimit(RLIMIT_NOFILE,&saved) && !close(watch));
     return NULL;
 }
+static void proc_task_alias(void) {
+    const char *names[]={"/proc/self","/proc/thread-self","/proc/thread-self/status"};
+    for (unsigned i=0;i<sizeof(names)/sizeof(*names);++i) {
+        int flags=O_CLOEXEC|(i==2 ? 0 : O_DIRECTORY);
+        for (int path_only=0;path_only<=1;++path_only) {
+            int fd=open(names[i],flags|(path_only ? O_PATH : O_RDONLY)); assert(fd>=0);
+            char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
+            for (int as_path=0;as_path<=1;++as_path) {
+                int reopened=open(path,flags|(as_path ? O_PATH : O_RDONLY));
+                if (reopened<0) perror(names[i]);
+                assert(reopened>=0);
+                struct stat original,copy; assert(!fstat(fd,&original) && !fstat(reopened,&copy));
+                assert(original.st_dev==copy.st_dev && original.st_ino==copy.st_ino);
+                if (!path_only && !as_path) {
+                    assert(lseek(reopened,1,SEEK_SET)==1 && lseek(fd,0,SEEK_CUR)==0);
+                }
+                assert(!close(reopened));
+            }
+            assert(!close(fd));
+        }
+    }
+    puts("PASS proc task aliases: reopening the retained FD preserves the selected inode");
+}
 static void proc_thread_capture(void) {
+    proc_task_alias();
     assert(!mkdir("proc-parent",0700) && !mkdir("proc-thread",0700));
     int a=open("proc-parent/item",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
     int b=open("proc-thread/item",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
@@ -1335,6 +2330,23 @@ static void metadata_export(int guest, int managed) {
     assert(!close(proc) && !close(file));
     puts("PASS metadata export custody: cold EMFILE, admitted full table, proc open flags/filter/result only, shared-table sender death and bounded infrastructure");
 }
+static void retained_root_open(void) {
+    int anchor=open("/proc/self/fdinfo",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(anchor>=0 && !chroot("/proc/self/fdinfo"));
+    struct stat expected,actual;
+    assert(!fstat(anchor,&expected));
+    for (unsigned i=0;i<4;++i) {
+        int flags=O_DIRECTORY|O_RDONLY|(i&1 ? O_CLOEXEC : 0);
+        int fd=openat(anchor,".",flags);
+        if (fd<0) perror("open retained root");
+        assert(fd>=0 && fcntl(fd,F_GETFD)==(i&1 ? FD_CLOEXEC : 0));
+        assert(!fstat(fd,&actual) && actual.st_dev==expected.st_dev && actual.st_ino==expected.st_ino);
+        assert(!close(fd));
+    }
+    assert(openat(anchor,"absent-entry",O_RDONLY)==-1 && errno==ENOENT);
+    assert(!close(anchor));
+    puts("PASS retained root open: same directory, caller flags, repeated close and native ENOENT");
+}
 static const char *return_paths[2];
 static int return_child(void *unused) {
     (void)unused;
@@ -1530,7 +2542,40 @@ static int exec_custody_child(void *argument) {
     execl(executable,executable,"exec-custody-target",(char *)NULL);
     _exit(77);
 }
+static void foreign_image_reads(int guest) {
+    int lifetime[2]; assert(!pipe2(lifetime,O_CLOEXEC));
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        close(lifetime[1]);
+        char byte;
+        /* EVENT_WAIT: the parent releases the writer after checking our image. */
+        _exit(read(lifetime[0],&byte,1)==0 ? 0 : 1);
+    }
+    close(lifetime[0]);
+    const char *names[]={"cmdline","auxv"};
+    int files[2]; char expected[2][96],actual[96]; ssize_t size[2];
+    for (unsigned i=0;i<2;++i) {
+        char path[80];
+        snprintf(path,sizeof(path),"/proc/self/%s",names[i]);
+        int self=open(path,O_RDONLY|O_CLOEXEC); assert(self>=0);
+        size[i]=read(self,expected[i],sizeof(expected[i])); assert(size[i]>0 && !close(self));
+        snprintf(path,sizeof(path),"/proc/%d/%s",child,names[i]);
+        int fd=open(path,O_RDONLY|O_CLOEXEC);
+        if (fd<0) fprintf(stderr,"foreign snapshot %s: %s\n",path,strerror(errno));
+        assert(fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+        assert(read(fd,actual,sizeof(actual))==size[i] && !memcmp(actual,expected[i],(size_t)size[i]));
+        files[i]=fd;
+    }
+    assert(!close(lifetime[1])); reap(child);
+    for (unsigned i=0;i<2;++i) {
+        /* Shroot returns a per-open snapshot; native proc files are live. */
+        if (guest) assert(pread(files[i],actual,sizeof(actual),0)==size[i]
+            && !memcmp(actual,expected[i],(size_t)size[i]));
+        assert(!close(files[i]));
+    }
+}
 static int exec_custody(int guest, int proc) {
+    if (proc==1) foreign_image_reads(guest);
     void *stack=malloc(1024*1024); assert(stack);
     unsigned leaked=0;
     for (int scenario=proc==2 ? 5 : proc ? 3 : 0;scenario<(proc==2 ? 6 : proc ? 5 : 3);++scenario)
@@ -1821,8 +2866,127 @@ static void watch_slots(void) {
     assert(!close(file) && !unlink("watch-link") && !unlink("watch-slots"));
     puts("PASS watch paths without private FDs: protected callers, admitted transport, full table and symlink selection");
 }
-static void xattr_at(void) {
-    const char *name="user.shroot.at", *text="metadata";
+static int name_events(int watch,const char *op,const char *name,const unsigned *masks,unsigned count) {
+    union { struct inotify_event align; char data[4096]; } events;
+    unsigned index=0;
+    int valid=1;
+    for (;;) {
+        ssize_t bytes=read(watch,events.data,sizeof(events.data));
+        if (bytes<0 && errno==EAGAIN) break;
+        assert(bytes>0);
+        for (size_t pos=0;pos<(size_t)bytes;) {
+            struct inotify_event *e=(void *)(events.data+pos);
+            assert((size_t)bytes-pos>=sizeof(*e) && e->len<=(size_t)bytes-pos-sizeof(*e));
+            assert(!e->len || memchr(e->name,'\0',e->len));
+            if (index>=count || e->mask!=masks[index] || !e->len || strcmp(e->name,name)) {
+                fprintf(stderr,"%s event %u: %#x name=%.*s\n",op,index,e->mask,(int)e->len,e->name);
+                valid=0;
+            }
+            ++index; pos+=sizeof(*e)+e->len;
+        }
+    }
+    if (index!=count) fprintf(stderr,"%s: expected %u events, received %u\n",op,count,index);
+    return valid && index==count;
+}
+static int no_name_events(int watch,const char *op) {
+    return name_events(watch,op,NULL,NULL,0);
+}
+static int check_named_creation(int watch,int dir) {
+    const char *name="created";
+    int file=openat(dir,name,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    assert(file>=0 && !close(file));
+    const unsigned masks[]={IN_CREATE,IN_OPEN,IN_CLOSE_WRITE};
+    int valid=name_events(watch,"relative create",name,masks,3);
+    assert(!unlinkat(dir,name,0));
+    return valid;
+}
+static void native_name_events(void) {
+    char name[]="name-events-XXXXXX";
+    assert(mkdtemp(name));
+    int dir=open(name,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(dir>=0);
+    int fd=openat(dir,"file",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    struct stat st,expected;
+    assert(fd>=0 && !fstat(fd,&expected));
+    assert(!symlinkat(".",dir,"subdir-link"));
+    assert(!fstatat(dir,"subdir-link/file",&st,AT_SYMLINK_NOFOLLOW));
+    assert(st.st_dev==expected.st_dev && st.st_ino==expected.st_ino);
+    assert(!fstatat(dir,"subdir-link/",&st,AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode));
+    assert(!unlinkat(dir,"subdir-link",0));
+    int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    char proc[64]; snprintf(proc,sizeof(proc),"/proc/self/fd/%d",dir);
+    assert(watch>=0);
+    int wd=inotify_add_watch(watch,proc,IN_OPEN|IN_CLOSE|IN_CREATE);
+    assert(wd>=0);
+    int valid=no_name_events(watch,"add_watch by fd");
+    assert(inotify_add_watch(watch,name,IN_OPEN|IN_CLOSE|IN_CREATE|IN_ONLYDIR)==wd);
+    assert(inotify_add_watch(watch,name,IN_ATTRIB|IN_MASK_CREATE)==-1 && errno==EEXIST);
+    valid &= no_name_events(watch,"update_watch by name");
+    char file_ref[64]; snprintf(file_ref,sizeof(file_ref),"/proc/self/fd/%d",fd);
+    int data=open(file_ref,O_RDONLY|O_CLOEXEC); assert(data>=0);
+    assert(!fstat(data,&st) && st.st_dev==expected.st_dev && st.st_ino==expected.st_ino);
+    assert(!close(data));
+    const unsigned reopened[]={IN_OPEN,IN_CLOSE_NOWRITE};
+    valid &= name_events(watch,"data reopen by fd","file",reopened,2);
+    valid &= check_named_creation(watch,dir);
+    assert(inotify_add_watch(watch,proc,IN_OPEN|IN_CLOSE)==wd);
+    valid &= no_name_events(watch,"update_watch by fd");
+    assert(!fstatat(dir,".",&st,AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode));
+    valid &= no_name_events(watch,"stat of current directory");
+    assert(!fstatat(dir,"././file",&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode));
+    valid &= no_name_events(watch,"stat through current directory");
+    assert(fstatat(dir,"file/child",&st,0)==-1 && errno==ENOTDIR);
+    assert(fstatat(dir,"file/",&st,AT_SYMLINK_NOFOLLOW)==-1 && errno==ENOTDIR);
+    valid &= no_name_events(watch,"non-directory prefix");
+    char relative[sizeof(name)+16]; snprintf(relative,sizeof(relative),"%s/file",name);
+    assert(!fstatat(AT_FDCWD,relative,&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode));
+    valid &= no_name_events(watch,"stat through watched parent");
+    snprintf(relative,sizeof(relative),"%s/missing",name);
+    assert(fstatat(AT_FDCWD,relative,&st,AT_SYMLINK_NOFOLLOW)==-1 && errno==ENOENT);
+    valid &= no_name_events(watch,"missing child through watched parent");
+    assert(!fstatat(dir,"file",&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode));
+    valid &= no_name_events(watch,"fstatat");
+    assert(mknodat(dir,"file",S_IFREG|0600,0)==-1 && errno==EEXIST);
+    valid &= no_name_events(watch,"mknodat existing");
+    assert(mkdirat(dir,"file",0700)==-1 && errno==EEXIST);
+    valid &= no_name_events(watch,"mkdirat existing");
+    assert(symlinkat("unused",dir,"file")==-1 && errno==EEXIST);
+    valid &= no_name_events(watch,"symlinkat existing");
+    assert(openat(dir,"file",O_CREAT|O_EXCL|O_WRONLY,0600)==-1 && errno==EEXIST);
+    valid &= no_name_events(watch,"openat exclusive existing");
+    assert(!symlinkat("file",dir,"link"));
+    const struct timespec times[2]={{.tv_nsec=UTIME_OMIT},{.tv_sec=12345678}};
+    assert(!utimensat(dir,"link",times,AT_SYMLINK_NOFOLLOW));
+    struct stat link;
+    assert(!fstatat(dir,"link",&link,AT_SYMLINK_NOFOLLOW) && link.st_mtim.tv_sec==times[1].tv_sec);
+    assert(!fstatat(dir,"file",&link,0) && link.st_mtim.tv_sec==st.st_mtim.tv_sec);
+    assert(!fchownat(dir,"link",-1,-1,AT_SYMLINK_NOFOLLOW));
+    assert(!unlinkat(dir,"link",0));
+    valid &= no_name_events(watch,"nofollow metadata");
+    assert(!renameat(dir,"file",dir,"renamed"));
+    valid &= no_name_events(watch,"renameat");
+    assert(!unlinkat(dir,"renamed",0));
+    valid &= no_name_events(watch,"unlinkat");
+    assert(!close(watch) && !close(fd));
+    watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    assert(watch>=0);
+    wd=inotify_add_watch(watch,name,IN_OPEN|IN_CLOSE);
+    assert(wd>=0);
+    valid &= no_name_events(watch,"add_watch by name");
+    char moved[sizeof(name)+8];
+    snprintf(moved,sizeof(moved),"%s-moved",name);
+    assert(!rename(name,moved) && !mkdir(name,0700));
+    assert(inotify_add_watch(watch,moved,IN_OPEN|IN_CLOSE)==wd);
+    int replacement=inotify_add_watch(watch,name,IN_OPEN|IN_CLOSE|IN_MASK_CREATE);
+    assert(replacement>=0 && replacement!=wd);
+    assert(inotify_add_watch(watch,proc,IN_ATTRIB|IN_MASK_ADD)==wd);
+    valid &= no_name_events(watch,"update_watch after rename and replacement");
+    assert(!close(watch) && !close(dir) && !rmdir(name) && !rmdir(moved));
+    assert(valid);
+    puts("PASS native name operations: stat, exclusive creation errors, rename and unlink without spurious opens or closes");
+}
+static void xattr_at(int native_attachment) {
+    const char *name="user.fixture.at", *text="metadata";
     int fd=open("xattr-at",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
     int dir=open(".",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
     int pathfd=open("xattr-at",O_PATH|O_CLOEXEC); assert(pathfd>=0);
@@ -1832,7 +2996,14 @@ static void xattr_at(void) {
     assert(strlen(absolute)+strlen("/xattr-at")<sizeof(absolute));
     strcat(absolute,"/xattr-at");
     struct md_xattr_args value={.value=(uintptr_t)text,.size=8,.flags=XATTR_CREATE};
-    assert(!syscall(SYS_setxattrat,dir,"xattr-at",0,name,&value,sizeof(value)));
+    if (native_attachment) {
+        const char *reserved="user.shroot.at";
+        assert(syscall(SYS_setxattrat,dir,"xattr-at",0,reserved,&value,sizeof(value))==-1 && errno==EOPNOTSUPP);
+        assert(getxattr("xattr-at",reserved,NULL,0)==-1 && errno==ENODATA);
+    }
+    long created=syscall(SYS_setxattrat,dir,"xattr-at",0,name,&value,sizeof(value));
+    if (created) perror("setxattrat named create");
+    assert(!created);
     assert(syscall(SYS_setxattrat,dir,"xattr-at",0,name,&value,sizeof(value))==-1 && errno==EEXIST);
     struct md_xattr_args get={.value=(uintptr_t)output,.size=sizeof(output)};
     const struct { int fd; const char *path; unsigned flags; } targets[]={
@@ -1909,10 +3080,32 @@ static void xattr_at(void) {
     puts("PASS xattr-at: dirfd, legacy metadata, empty descriptor, nofollow, versioned arguments, faults and guest seccomp");
 }
 static volatile sig_atomic_t size_signals;
+static void xattr_events(int fd) {
+    const char attribute[]="user.watch";
+    char value=0;
+    int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    assert(watch>=0 && inotify_add_watch(watch,".",IN_OPEN)>=0);
+    assert(!lsetxattr("xattr-slots",attribute,"a",1,XATTR_CREATE));
+    assert(getxattr("xattr-link",attribute,&value,1)==1 && value=='a');
+    assert(lsetxattr("xattr-slots",attribute,"b",1,XATTR_CREATE)==-1 && errno==EEXIST);
+    assert(!lsetxattr("xattr-slots",attribute,"b",1,XATTR_REPLACE));
+    assert(llistxattr("xattr-slots",NULL,0)>0);
+    assert(fgetxattr(fd,attribute,&value,1)==1 && value=='b');
+    assert(!lremovexattr("xattr-slots",attribute));
+    assert(lgetxattr("xattr-slots",attribute,&value,1)==-1 && errno==ENODATA);
+    union { struct inotify_event event; char bytes[256]; } record;
+    assert(read(watch,record.bytes,sizeof(record.bytes))==-1 && errno==EAGAIN);
+    int probe=open("xattr-slots",O_RDONLY|O_CLOEXEC); assert(probe>=0 && !close(probe));
+    ssize_t n=read(watch,record.bytes,sizeof(record.bytes));
+    assert(n>0 && (size_t)n==sizeof(record.event)+record.event.len && record.event.mask==IN_OPEN
+        && record.event.len && !strcmp(record.event.name,"xattr-slots"));
+    close(watch);
+}
 static void xattr_slots(int guest) {
     int fd=open("xattr-slots",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
     char alias[80]; snprintf(alias,sizeof(alias),"/proc/thread-self/fd/%d",fd);
     assert(!mkdir("xattr-directory",0700) && !symlink("xattr-slots","xattr-link"));
+    xattr_events(fd);
     const char *name="user.shroot.slots";
     unsigned char value[64]; char received[256];
     for (unsigned i=0;i<sizeof(value);++i) value[i]=(unsigned char)i;
@@ -2373,6 +3566,7 @@ static void buffer_park(int protected,int busy) {
     get(parked[0]); abort();
 }
 void test_mount_namespace_guest(void);
+void test_mount_monitor_guest(void);
 void test_tmpfs_guest(void);
 void test_overlay_guest(void);
 void test_setns_guest(void);
@@ -2398,7 +3592,7 @@ int test_read_capture_guest(const char *);
 int test_kernel_profile_guest(void);
 int test_kernel_profile_child(void);
 #include "native_probe.h"
-int main(int argc, char **argv) {
+static int resource_case(int argc, char **argv) {
     md_test_native_probe(argc,argv);
     if (argc==2 && !strcmp(argv[1],"kernel-profile")) return test_kernel_profile_guest();
     if (argc==2 && !strcmp(argv[1],"kernel-profile-child")) return test_kernel_profile_child();
@@ -2443,7 +3637,16 @@ int main(int argc, char **argv) {
         assert(!chdir(argv[2])); return test_metadata_signal_guest(atoi(argv[3]));
     }
     if (argc==2 && !strcmp(argv[1],"mount-namespace")) { test_mount_namespace_guest(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"mount-monitor")) { test_mount_monitor_guest(); return 0; }
     if (argc==2 && !strcmp(argv[1],"exec-custody-target")) return 0;
+    if (argc==4 && !strcmp(argv[1],"range-exec")) {
+        int closed=atoi(argv[2]),kept=atoi(argv[3]);
+        struct stat st;
+        assert(fcntl(closed,F_GETFD)==-1 && errno==EBADF);
+        assert(fstat(closed,&st)==-1 && errno==EBADF);
+        assert(!fcntl(kept,F_GETFD) && !fstat(kept,&st) && S_ISDIR(st.st_mode));
+        return 0;
+    }
     if (argc>=2 && !strcmp(argv[1],"proc-exec")) {
         extern int test_proc_exec_guest(int, char **);
         return test_proc_exec_guest(argc,argv);
@@ -2460,6 +3663,7 @@ int main(int argc, char **argv) {
         put(atoi(argv[2])); get(atoi(argv[3])); return 0;
     }
     if (argc>=3 && !strcmp(argv[1],"proc-snapshot")) { proc_snapshot(argc,argv); return 0; }
+    if (argc==4 && !strcmp(argv[1],"range-origin-reuse")) { range_origin_reuse(atoi(argv[2]),atoi(argv[3])); return 0; }
     assert(argc == 3); executable = argv[0];
     if (!strcmp(argv[1],"export-exec")) {
         assert(fcntl(atoi(argv[2]),F_GETFD)==-1 && errno==EBADF); return 0;
@@ -2471,6 +3675,51 @@ int main(int argc, char **argv) {
         origins(argv[2],!strcmp(argv[1],"origins-protected")); return 0;
     }
     assert(!chdir(argv[2]));
+    if (!strcmp(argv[1],"retained-root-open")) { retained_root_open(); return 0; }
+    if (!strcmp(argv[1],"range-sparse")) { range_sparse(); return 0; }
+    if (!strcmp(argv[1],"range-batch")) { range_batch(); return 0; }
+    if (!strcmp(argv[1],"range-capacity")) { range_capacity(); return 0; }
+    if (!strcmp(argv[1],"range-private-budget")) { range_private_budget(); return 0; }
+    if (!strcmp(argv[1],"range-shared")) { range_shared(0); return 0; }
+    if (!strcmp(argv[1],"range-snapshot")) { range_snapshot(); return 0; }
+    if (!strcmp(argv[1],"range-reserved")) { range_reserved(RANGE_PUBLISH); return 0; }
+    if (!strcmp(argv[1],"range-reserved-cancel")) { range_reserved(RANGE_CANCEL); return 0; }
+    if (!strcmp(argv[1],"range-reserved-split")) { range_reserved(RANGE_SPLIT); return 0; }
+    if (!strcmp(argv[1],"range-copy")) { range_reserved(RANGE_COPY); return 0; }
+    if (!strcmp(argv[1],"range-fork-native")) { range_fork_reservation(FORK_NATIVE,0,NO_HISTORY); return 0; }
+    if (!strcmp(argv[1],"range-fork-early")) { range_fork_reservation(FORK_TYPED_EARLY,0,NO_HISTORY); return 0; }
+    if (!strcmp(argv[1],"range-fork-late")) { range_fork_reservation(FORK_TYPED_LATE,0,NO_HISTORY); return 0; }
+    if (!strcmp(argv[1],"range-fork-sibling")) { range_fork_reservation(FORK_TYPED_EARLY,1,NO_HISTORY); return 0; }
+    if (!strcmp(argv[1],"range-fork-sibling-late")) { range_fork_reservation(FORK_TYPED_LATE,1,NO_HISTORY); return 0; }
+    if (!strcmp(argv[1],"range-fork-reuse-native")) { range_fork_reservation(FORK_TYPED_LATE,0,SOCKET_HISTORY); return 0; }
+    if (!strcmp(argv[1],"range-fork-reuse-typed")) { range_fork_reservation(FORK_TYPED_LATE,0,NAMESPACE_HISTORY); return 0; }
+    if (!strcmp(argv[1],"range-fork-signal")) { range_fork_signal(0); return 0; }
+    if (!strcmp(argv[1],"range-fork-restart")) { range_fork_signal(1); return 0; }
+    if (!strcmp(argv[1],"range-interleaved")) { range_interleaved(REUSE_DUP); return 0; }
+    if (!strcmp(argv[1],"range-native-reuse")) { range_interleaved(REUSE_EVENT); return 0; }
+    if (!strcmp(argv[1],"range-terminal")) { range_interleaved(REUSE_AFTER_DEATH); return 0; }
+    if (!strcmp(argv[1],"range-terminal-socket")) { range_interleaved(REUSE_SOCKET_AFTER_DEATH); return 0; }
+    if (!strcmp(argv[1],"range-terminal-single")) { range_interleaved(REUSE_SINGLE); return 0; }
+    if (!strcmp(argv[1],"range-restart")) { range_restart(0); return 0; }
+    if (!strcmp(argv[1],"range-restart-pair")) { range_restart(1); return 0; }
+    if (!strcmp(argv[1],"range-live-receipt")) { range_live_receipt(0); return 0; }
+    if (!strcmp(argv[1],"range-live-copy")) { range_live_receipt(1); return 0; }
+    if (!strcmp(argv[1],"range-racing-fork")) { range_racing_copy(0); return 0; }
+    if (!strcmp(argv[1],"range-racing-unshare")) { range_racing_copy(1); return 0; }
+    if (!strcmp(argv[1],"range-copy-holes")) { range_copy_holes(); return 0; }
+    if (!strcmp(argv[1],"range-copy-cancel")) { range_copy_cancel(CANCEL_LATER); return 0; }
+    if (!strcmp(argv[1],"range-copy-cancel-pair")) { range_copy_cancel(CANCEL_PAIR); return 0; }
+    if (!strcmp(argv[1],"range-copy-terminal")) { range_copy_cancel(KILL_PAIR); return 0; }
+    if (!strcmp(argv[1],"range-copy-terminal-open")) { range_copy_cancel(KILL_OPEN); return 0; }
+    if (!strcmp(argv[1],"range-copy-terminal-event")) { range_copy_cancel(KILL_EVENT); return 0; }
+    if (!strcmp(argv[1],"range-published-death")) { range_published_death(); return 0; }
+    if (!strcmp(argv[1],"range-writer-death")) { range_writer_death(); return 0; }
+    if (!strcmp(argv[1],"range-racing-exec")) { range_racing_exec(); return 0; }
+    if (!strcmp(argv[1],"range-shared-detach")) { range_shared(CLOSE_RANGE_UNSHARE); return 0; }
+    if (!strcmp(argv[1],"range-slot")) { range_slot(); return 0; }
+    if (!strcmp(argv[1],"range-detach")) { range_detach(); return 0; }
+    if (!strcmp(argv[1],"range-origin")) { range_origin(); return 0; }
+    if (!strcmp(argv[1],"range-origin-exec")) { range_origin_exec(); return 0; }
     if (!strcmp(argv[1],"exec-custody") || !strcmp(argv[1],"exec-custody-native"))
         return exec_custody(!strcmp(argv[1],"exec-custody"),0);
     if (!strcmp(argv[1],"proc-custody") || !strcmp(argv[1],"proc-custody-native"))
@@ -2485,7 +3734,10 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1],"metadata-slots-native")) { metadata_slots(0); return 0; }
     if (!strcmp(argv[1],"xattr-slots")) { xattr_slots(1); return 0; }
     if (!strcmp(argv[1],"xattr-slots-native")) { xattr_slots(0); return 0; }
-    if (!strcmp(argv[1],"xattr-at")) { xattr_at(); return 0; }
+    if (!strcmp(argv[1],"native-name-events")) { native_name_events(); return 0; }
+    if (!strcmp(argv[1],"xattr-at") || !strcmp(argv[1],"xattr-at-bind")) {
+        xattr_at(!strcmp(argv[1],"xattr-at-bind")); return 0;
+    }
     if (!strcmp(argv[1],"watch-slots")) { watch_slots(); return 0; }
     if (!strcmp(argv[1],"proc-reopen-slots")) { proc_reopen_slots(); return 0; }
     if (!strcmp(argv[1],"buffer-cwd")) { buffer_cwd(); return 0; }
@@ -2493,6 +3745,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1],"native-cwd") || !strcmp(argv[1],"native-cwd-inherited")) {
         native_cwd(!strcmp(argv[1],"native-cwd-inherited")); return 0;
     }
+    if (!strcmp(argv[1],"proc-task-alias")) { proc_task_alias(); return 0; }
     if (!strcmp(argv[1],"proc-thread-capture")) { proc_thread_capture(); return 0; }
     if (!strcmp(argv[1],"capture-terminal") || !strcmp(argv[1],"capture-terminal-native")
             || !strcmp(argv[1],"capture-terminal-inherited") || !strcmp(argv[1],"capture-terminal-inherited-native")) {
@@ -2584,6 +3837,9 @@ int main(int argc, char **argv) {
     range_sharing(CLOSE_RANGE_UNSHARE|CLOSE_RANGE_CLOEXEC,0);
     range_sharing(CLOSE_RANGE_UNSHARE,1);
     range_sharing(CLOSE_RANGE_UNSHARE|CLOSE_RANGE_CLOEXEC,1);
+    range_sparse();
+    range_slot();
+    range_detach();
     if (guest) {
         int root=managed ? 2 : 1;
         case_sharing(CLONE_FS, -1, root);
@@ -2597,4 +3853,26 @@ int main(int argc, char **argv) {
     }
     puts("PASS process resources");
     return 0;
+}
+
+int main(int argc,char **argv) {
+    if (argc<4 || strcmp(argv[1],"--cases")) return resource_case(argc,argv);
+    /* Share only runtime startup. A case may lower its hard limits, install
+     * a filter, split its FD table or exec. Never reuse that process. */
+    int failed=0;
+    for (int i=3;i<argc;++i) {
+        fprintf(stderr,"RUN %s\n",argv[i]);
+        pid_t child=fork(); assert(child>=0);
+        if (!child) return resource_case(3,(char *[]){argv[0],argv[i],argv[2],NULL});
+        int status;
+        pid_t done;
+        /* EVENT_WAIT: the individual fixture's alarm bounds child completion. */
+        do { done=waitpid(child,&status,0); } while (done<0 && errno==EINTR);
+        assert(done==child);
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+            fprintf(stderr,"FAIL %s status=%#x\n",argv[i],status);
+            failed=1;
+        }
+    }
+    return failed;
 }

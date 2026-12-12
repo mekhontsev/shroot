@@ -68,10 +68,13 @@ int md_command_prepare(const struct md_fs *fs, struct md_command *c, const char 
     if (error) md_command_close(c);
     return error;
 }
-void md_command_close(struct md_command *c) {
+void md_command_close_images(struct md_command *c) {
     if (c->fd >= 0) RAW1(close, c->fd);
     if (c->interpreter_fd >= 0) RAW1(close, c->interpreter_fd);
     if (c->execfd >= 0) RAW1(close, c->execfd);
     c->fd = c->interpreter_fd = c->execfd = -1;
+}
+void md_command_close(struct md_command *c) {
+    md_command_close_images(c);
     md_arguments_close(&c->args);
 }

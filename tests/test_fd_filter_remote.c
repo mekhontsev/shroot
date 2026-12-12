@@ -52,7 +52,15 @@ struct shared {
 };
 static struct user_pt_regs get(pid_t pid) {
     struct user_pt_regs r; struct iovec io={&r,sizeof(r)};
-    assert(!ptrace(PTRACE_GETREGSET,pid,(void *)NT_PRSTATUS,&io)); return r;
+    assert(!ptrace(PTRACE_GETREGSET,pid,(void *)NT_PRSTATUS,&io) && io.iov_len==sizeof(r)); return r;
+}
+static void check_registers(const struct user_pt_regs *saved,const struct user_pt_regs *now) {
+    if (!memcmp(saved,now,sizeof(*saved))) return;
+    for (unsigned i=0;i<31;++i) if (saved->regs[i]!=now->regs[i])
+        fprintf(stderr,"register x%u: %#llx -> %#llx\n",i,saved->regs[i],now->regs[i]);
+    fprintf(stderr,"sp %#llx -> %#llx pc %#llx -> %#llx pstate %#llx -> %#llx\n",
+        saved->sp,now->sp,saved->pc,now->pc,saved->pstate,now->pstate);
+    assert(!memcmp(saved,now,sizeof(*saved)));
 }
 static int stop(pid_t pid) {
     /* EVENT_WAIT: exact tracee stop/exit; fixture alarm bounds failure. */
@@ -509,7 +517,7 @@ static void task_context(int protected,int interrupted,int boundary,int collecte
     }
     assert(!interrupted || events.foreign_interrupts);
     assert(events.group_stops==(interrupted>=2));
-    struct user_pt_regs restored=get(pid); assert(!memcmp(&restored,&saved,sizeof(saved)));
+    struct user_pt_regs restored=get(pid); check_registers(&saved,&restored);
     if (boundary!=MD_TASK_CALL_USER) {
         assert(!ptrace(PTRACE_SYSCALL,pid,0,0));
         assert(WSTOPSIG(stop(pid))==(SIGTRAP|0x80));
@@ -580,7 +588,7 @@ static void restart_exit(int protected,int interrupted) {
     assert(!md_task_call_again(&call,&args));
     do { done=md_task_call_event(&call,stop(pid)); assert(done>=0); } while (!done);
     assert(call.result==pid);
-    struct user_pt_regs unchanged=get(pid); assert(!memcmp(&saved,&unchanged,sizeof(saved)));
+    struct user_pt_regs unchanged=get(pid); check_registers(&saved,&unchanged);
     assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(after),&after) && before==after);
     syscall_page_instruction(code_page,0);
     if (interrupted) assert(write(data[1],"q",1)==1);
@@ -743,7 +751,11 @@ static void notification_injection(int protected,int interrupt,int retire,int co
         do { ready=md_task_call_event(&call,stop(pid)); } while (!ready);
         assert(ready==1 && call.result==pid);
     }
-    struct user_pt_regs restored=get(pid); assert(!memcmp(&restored,&saved,sizeof(saved)));
+    struct user_pt_regs restored=get(pid);
+    if (memcmp(&restored,&saved,sizeof(saved)))
+        fprintf(stderr,"notification restore protected=%d interrupt=%d retire=%d collected=%d\n",
+            protected,interrupt,retire,collected);
+    check_registers(&saved,&restored);
     uint64_t mask;
     assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(mask),&mask) && mask==call.mask);
     if (retire) {

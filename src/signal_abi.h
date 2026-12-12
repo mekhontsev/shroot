@@ -29,7 +29,6 @@
 #ifndef NSIGPOLL
 #define NSIGPOLL 6
 #endif
-#ifndef NSIGSYS
-#define NSIGSYS 2
-#endif
+/* The guest SIGSYS layout includes user dispatch even with older host headers. */
+#define MD_SYS_USER_DISPATCH 2
 #endif

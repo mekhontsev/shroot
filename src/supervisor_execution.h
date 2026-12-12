@@ -52,6 +52,9 @@ int entry_require_stop(struct thread *t,enum md_execution_context reason,long re
 void entry_effect(struct thread *t,long number,const uint64_t args[6],void (*complete)(struct thread *,long));
 int entry_effect_observe(struct thread *t);
 struct md_entry_native *entry_native_journal(const struct thread *t);
+void entry_allocation_begin(struct thread *);
+long entry_allocation_terminal(struct thread *);
+int entry_has_guest_receipt(const struct thread *t);
 unsigned entry_effect_reconcile(struct thread *t);
 int entry_wait_begin(struct thread *,int64_t,void (*complete)(struct thread *,long));
 void entry_wait_end(struct thread *);
@@ -81,6 +84,7 @@ void signal_wait_restore(struct thread *t);
 int entry_execution_interrupt(struct thread *t,struct md_task_signal_stop *stop);
 int interrupted_operation(struct thread *t);
 int task_stop_pending(const struct thread *t);
+int task_wait_rearm(struct thread *t);
 void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct rusage *usage);
 void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct rusage *usage);
 void execution_checkpoint_event(struct thread *t,pid_t pid);

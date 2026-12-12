@@ -41,6 +41,7 @@ int debugger_wait_pending(const struct thread *);
 void debugger_wait(pid_t pid,const struct seccomp_data *call,enum md_debugger_wait_action action);
 void debugger_wait_retry(struct thread *t);
 int debug_syscall_exit(struct thread *t, const struct user_pt_regs *regs);
+int debug_terminal_syscall(struct thread *t);
 int debug_syscall_observed(struct thread *t,const struct ptrace_syscall_info *info);
 /* 0 exposes the exit, 1 defers to host delivery, 2 transferred it to guest TRACE. */
 int debug_host_policy_pending(struct thread *t,struct ptrace_syscall_info *info);

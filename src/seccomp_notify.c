@@ -5,6 +5,7 @@
 #include "pid_namespace.h"
 #include "task_resources.h"
 #include "fd_install.h"
+#include "notification_addfd.h"
 #include "guest_identity.h"
 #include "received_fds.h"
 #include <errno.h>
@@ -39,7 +40,7 @@ struct md_seccomp_notify {
     struct md_seccomp_notification *first,*last,*ready_first,*ready_last;
     struct md_seccomp_notification **index;
     size_t capacity,count;
-    uint64_t sequence;
+    uint64_t sequence,withdrawn;
     size_t queued,sent;
     int closed,active;
 };
@@ -130,7 +131,12 @@ static int commit(struct md_seccomp_notification *n,const struct seccomp_notif_r
     return ioctl(n->kernel.listener,SECCOMP_IOCTL_NOTIF_SEND,&native) ? -errno : 0;
 }
 static void cancel(struct md_seccomp_notification *n) {
-    if (n->state==QUEUED) dequeue(n);
+    if (n->state==QUEUED) {
+        /* Linux keeps the receive admission when an unread request goes
+         * away. Keep only the count, never a request, FD or poll readiness. */
+        dequeue(n);
+        ++n->owner->withdrawn;
+    }
     else if (n->state==SENT) --n->owner->sent;
     n->state=CANCELLED;
 }
@@ -198,14 +204,13 @@ void md_seccomp_notification_release(struct md_seccomp_notification *n) {
     if (!n) return;
     struct md_seccomp_notify *q=n->owner;
     pthread_mutex_lock(&q->lock);
-    if (n->state==QUEUED) dequeue(n);
-    else if (n->state==SENT) --q->sent;
+    cancel(n);
     if (n->previous) n->previous->next=n->next; else q->first=n->next;
     if (n->next) n->next->previous=n->previous; else q->last=n->previous;
     struct md_seccomp_notification **slot=&q->index[n->message.id&(q->capacity-1)];
     while (*slot!=n) slot=&(*slot)->indexed_next;
     *slot=n->indexed_next; n->indexed_next=NULL; --q->count;
-    n->next=n->previous=NULL; n->state=CANCELLED;
+    n->next=n->previous=NULL;
     int retired=!--n->references; changed(q);
     pthread_mutex_unlock(&q->lock);
     if (retired) notification_destroy(n);
@@ -252,6 +257,12 @@ static long receive_resume(struct md_control_pending *pending,void *data,size_t 
             n->pid_count*sizeof(*n->pids),r->view,n->message.pid);
         break;
     }
+    /* A live request can satisfy any admission. Only an otherwise empty
+     * RECV consumes a withdrawal, including cancellation during valid(). */
+    if (result==MD_OPERATION_PENDING && q->withdrawn) {
+        --q->withdrawn;
+        result=-ENOENT;
+    }
     pthread_mutex_unlock(&q->lock);
     return result;
 }
@@ -281,28 +292,44 @@ static struct md_control_actor addfd_actor(struct addfd *a) {
     struct md_seccomp_notification *n=a->message;
     return (struct md_control_actor){.pid=(int)n->message.pid,.identity=&n->identity,.wakeup=n->owner->wakeup};
 }
+static int addfd_effect(void *context,int listener,const struct seccomp_notif_addfd *input) {
+    struct md_seccomp_notification *n=context;
+    struct md_seccomp_notify *q=n->owner;
+    struct seccomp_notif_addfd add=*input;
+    int send=!!(add.flags&SECCOMP_ADDFD_FLAG_SEND);
+    int checked=send && n->kernel.wake_checked;
+    if (checked) add.flags&=~SECCOMP_ADDFD_FLAG_SEND;
+    /* Serialize the successful installation with SEND, close, cancellation
+     * and inspection of the caller's return. Do not hold this lock while
+     * awaiting table admission or disposing a replaced provider. */
+    pthread_mutex_lock(&q->lock);
+    int fd=n->state==SENT ? md_notification_addfd(listener,&add) : -ENOENT;
+    if (fd>=0 && send) {
+        struct seccomp_notif_resp response={.id=n->message.id,.val=fd};
+        reply(n,&response);
+        if (checked) n->kernel.wake_checked(n->kernel.wait,listener,add.id,fd);
+        changed(q);
+    }
+    pthread_mutex_unlock(&q->lock);
+    return fd;
+}
 static long addfd_resume(struct md_control_pending *pending,void *data,size_t size) {
     (void)data; (void)size;
     struct addfd *a=(void *)pending;
     struct md_seccomp_notification *n=a->message;
     struct md_seccomp_notify *q=n->owner;
     if (!a->completed) {
-        pthread_mutex_lock(&q->lock);
-        int error=n->state!=SENT ? -ENOENT : valid(n);
-        pthread_mutex_unlock(&q->lock);
-        long result=error ? error : md_fd_install_progress(&a->install);
-        if (result==MD_FD_INSTALL_WAIT) return MD_OPERATION_PENDING;
-        if (result==MD_FD_INSTALL_CANCELLED) result=-ENOENT;
-        if (error) md_fd_install_cancel(&a->install);
-        a->completed=1; a->result=result;
-        if (result>=0 && (a->install.add_flags&SECCOMP_ADDFD_FLAG_SEND)) {
-            /* ADDFD_SEND is the commit witness, even if a concurrent close
-             * already observed the now-expired kernel notification. */
-            struct seccomp_notif_resp response={.id=n->message.id,.val=result};
+        long result=md_fd_install_progress_with(&a->install,addfd_effect,n);
+        if (result==MD_FD_INSTALL_WAIT) {
             pthread_mutex_lock(&q->lock);
-            reply(n,&response); changed(q);
+            int live=n->state==SENT;
             pthread_mutex_unlock(&q->lock);
+            if (live) return MD_OPERATION_PENDING;
+            md_fd_install_cancel(&a->install);
+            result=-ENOENT;
         }
+        if (result==MD_FD_INSTALL_CANCELLED) result=-ENOENT;
+        a->completed=1; a->result=result;
     }
     struct md_control_actor actor=addfd_actor(a);
     while (a->closing || a->install.closed.first) {

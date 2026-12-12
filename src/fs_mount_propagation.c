@@ -25,7 +25,7 @@ int md_mount_family_collect(struct md_filesystem *fs) {
 
 struct relocation {
     unsigned slot;
-    int target;
+    struct md_mount_endpoint *target;
     struct stat guest;
     struct md_view_mount *parent;
     struct relocation *next;
@@ -57,14 +57,14 @@ static int stack_replica(struct draft *d,unsigned slot) {
                 || !md_view_same(&old->guest,&mounted->guest)) continue;
         struct relocation *r=malloc(sizeof(*r));
         if (!r) return -ENOMEM;
-        int target=fcntl(mounted->source,F_DUPFD_CLOEXEC,3);
-        if (target<0) { int error=-errno; free(r); return error; }
+        struct md_mount_endpoint *target=md_mount_endpoint_retain(mounted->source);
         *r=(struct relocation){i,old->target,old->guest,old->parent,d->relocations};
         d->relocations=r;
         /* Propagation inserts beneath an existing mount at the destination,
          * not as an unreachable sibling. Keep its old top visible. */
         old->target=target; old->guest=mounted->native;
         old->parent=&d->view->tree->mounts[slot];
+        old->transport=MD_MOUNT_UNTESTED;
         break;
     }
     return 0;
@@ -84,8 +84,8 @@ static int group(struct mapping **map,struct md_mount_group *parent,unsigned sou
     m->parent=parent; m->source=source; m->next=*map; *map=m; *out=m->child; return 0;
 }
 static int covered(struct md_filesystem *fs,const struct md_view_mount *parent,int target) {
-    if (parent->source<0) return 1;
-    return md_view_backing_contains(fs,parent,parent->source,target);
+    if (!parent->source) return 1;
+    return md_view_backing_contains(fs,parent,md_mount_fd(parent->source),target);
 }
 static int replica(struct md_filesystem *fs,struct draft *d,struct md_view_mount *parent,
         struct md_mount_namespace *source_view,const struct md_view_mount *entries,
@@ -105,7 +105,7 @@ static int replica(struct md_filesystem *fs,struct draft *d,struct md_view_mount
         if (index<0) return index;
         copied[i]=(unsigned)index; d->created[index]=1;
         struct md_view_mount *b=&d->entries[index];
-        int r=md_view_mount_clone(b,a,a->target,owner);
+        int r=md_view_mount_clone(b,a,owner,b->generation+1);
         if (r) return r;
         if (md_view_file_cycle(b->file,d->view)) return -EINVAL;
         struct md_mount_group *g=NULL;
@@ -159,7 +159,7 @@ static int attach(struct md_filesystem *fs,struct md_view_mount *base,struct md_
             struct md_view_mount *p=md_view_mount_node(view,n);
             if (!p->id || p->detached || p==parent || (p->links.shared!=shared
                     && !md_mount_group_contains(p->links.master,shared))) continue;
-            int inside=covered(fs,p,source->target);
+            int inside=covered(fs,p,md_mount_fd(source->target));
             if (inside<0) { r=inside; break; }
             if (!inside) continue;
             if (md_mount_graph_foreign(view)) { r=-EXDEV; break; }
@@ -198,9 +198,14 @@ static int attach(struct md_filesystem *fs,struct md_view_mount *base,struct md_
                 struct md_view_mount *old=md_view_mount_node(d->view,slots[j]),*next=node(d->base,d->entries,slots[j]);
                 if (!replacing) *old=*next;
                 else {
-                    if (old->target!=next->target) close(old->target);
-                    old->target=next->target; old->parent=next->parent;
-                    old->guest=next->guest; old->detached=next->detached;
+                    /* Only the moved root transfers a target reference, even
+                     * when it retained the same endpoint. Children borrow theirs. */
+                    if (slots[j]==root) {
+                        md_mount_endpoint_release(old->target);
+                        old->target=next->target; old->parent=next->parent;
+                        old->transport=next->transport;
+                        old->guest=next->guest; old->detached=next->detached;
+                    }
                     md_mount_links_release(&old->links); old->links=next->links;
                 }
                 if (old->detached) atomic_store_explicit(&d->view->detached_mounts,1,memory_order_release);
@@ -214,9 +219,10 @@ static int attach(struct md_filesystem *fs,struct md_view_mount *base,struct md_
             if (!r) {
                 struct md_view_mount *old=&d->view->tree->mounts[change->slot];
                 old->target=next->target; old->guest=next->guest; old->parent=next->parent;
-                close(change->target);
+                old->transport=next->transport;
+                md_mount_endpoint_release(change->target);
             } else {
-                close(next->target); next->target=change->target;
+                md_mount_endpoint_release(next->target); next->target=change->target;
                 next->guest=change->guest; next->parent=change->parent;
             }
             d->relocations=change->next; free(change);

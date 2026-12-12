@@ -12,6 +12,8 @@
 #include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/close_range.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
@@ -30,11 +32,10 @@ long md_guest_export(int descriptor) {
     }
     if (reply.endpoint==MD_EXPORT_ADMIT) {
         long installed=RAW1(prctl,MD_GUEST_FD_CHANNEL);
-        if (installed<0) return installed;
+        reply=md_guest_export_control(MD_EXPORT_READY,0,0,0,installed<0 ? (int)installed : 0);
         /* Cold admission must not turn an invalid application source into the
          * infrastructure endpoint which just occupied that number. */
-        if (installed==descriptor) descriptor=-1;
-        reply=md_guest_export_control(MD_EXPORT_READY,0,0,0,0);
+        if (reply.endpoint>=0 && reply.endpoint==descriptor) descriptor=-1;
     }
     if (reply.endpoint<0) return reply.endpoint;
     if (!reply.token) return -EPROTO;
@@ -124,8 +125,9 @@ static struct md_interception_abi abi = {
     .enter = (uintptr_t)md_enter_checkpoint
 };
 
+long md_interception_take_image(unsigned kind) { return RAW3(prctl,MD_GUEST_MAP_IMAGE,0,kind); }
 int md_interception_map_image(int fd) {
-    long result = RAW3(prctl, MD_GUEST_MAP_IMAGE, fd, 0);
+    long result=RAW3(prctl,MD_GUEST_MAP_IMAGE,fd,MD_IMAGE_PROGRAM);
     return result < 0 ? (int)result : 0;
 }
 void md_interception_enter_image(uintptr_t entry,uintptr_t stack,const void *image,void *aux,unsigned count,int machine) {
@@ -157,10 +159,12 @@ static int host_signal_install(int inherited) {
 int md_interception_install(int inherited) {
     abi.host_policy=md_app_uid_active;
     abi.filesystem_endpoint=!!md_files.endpoint[0];
-    long result=md_cooperative_routes_init(&abi);
-    if (result) return (int)result;
+    long result=0;
     int listener = -1, capabilities=0;
     if (!inherited) {
+        /* No possible FD is UINT_MAX. Only EINVAL identifies a missing flag;
+         * a denied probe is not permission to substitute another operation. */
+        abi.ordered_fd_flags=RAW3(close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_CLOEXEC)==-EINVAL;
         struct md_interception_program code;
         md_interception_program_build(&abi,&code);
         struct sock_fprog program={code.count,code.code};
@@ -172,9 +176,13 @@ int md_interception_install(int inherited) {
     } else if (RAW1(prctl, PR_GET_SECCOMP) != SECCOMP_MODE_FILTER) result = -EINVAL;
     if (!result) {
         capabilities=md_guest_ready(listener, md_files.endpoint, MD_INTERCEPTION_MAGIC, &abi);
+        /* Exec inherits the installed program. Reconstruct the same routes
+         * without probing again under the new image's policy. */
+        if (inherited) abi.ordered_fd_flags=!!(capabilities&MD_INTERCEPTION_ORDERED_FD_FLAGS);
+        result=md_cooperative_routes_init(&abi);
         if (!(capabilities&MD_INTERCEPTION_COOPERATIVE)) md_cooperative_revoke();
     }
-    if (!result) md_fd_client_enable();
+    if (!result) md_fd_client_enable(abi.ordered_fd_flags);
     if (listener >= 0) RAW1(close, listener);
     if (!result) result=md_adapter_buffer_install();
     if (!result && (capabilities&MD_INTERCEPTION_HOST_POLICY)) result=host_signal_install(inherited);

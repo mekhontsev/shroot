@@ -70,26 +70,37 @@ static int projection(int root, const char *scope, int lease, struct md_fd_ident
     if (!r) *id=md_fd_identity(&st);
     return r;
 }
-int md_inode_custody_export(const struct md_inode_lifetime *owner, struct md_inode_custody_parcel *out) {
-    if (!owner || !out || out->count) return -EINVAL;
+static int describe_root(const struct md_inode_lifetime *owner,uint32_t *flags,
+        struct md_fd_identity *root_id,struct md_fd_identity *scope_lease) {
     unsigned depth=md_user_namespace_depth(owner->owner);
-    unsigned scoped=owner->scope_lease>=0, start=2+scoped;
-    struct manifest data={.magic=MAGIC,.version=VERSION,
-        .flags=(owner->temporary ? TEMPORARY : 0)|(scoped ? SCOPED : 0)
-            |(owner->overlay_identity ? CREDENTIALS : 0)|((unsigned)owner->filesystem_kind<<KIND_SHIFT)|(depth<<OWNER_SHIFT)};
+    unsigned scoped=owner->scope_lease>=0;
+    *flags=(owner->temporary ? TEMPORARY : 0)|(scoped ? SCOPED : 0)
+        |(owner->overlay_identity ? CREDENTIALS : 0)|((unsigned)owner->filesystem_kind<<KIND_SHIFT)|(depth<<OWNER_SHIFT);
     if ((owner->filesystem_kind && !owner->temporary && !scoped)
             || scoped!=(strcmp(owner->scope,MDI_ROOT)!=0)
             || (scoped && owner->filesystem_kind!=MD_FILESYSTEM_OVERLAY)
             || (owner->overlay_identity && (owner->filesystem_kind!=MD_FILESYSTEM_OVERLAY
                 || !md_user_namespace_same(owner->owner,owner->overlay_identity->user_namespace)))) return -EINVAL;
-    memcpy(data.scope,owner->scope,sizeof(data.scope));
     struct stat root;
     int r=directory(owner->root,&root);
     if (!r && owner->temporary) r=md_temporary_directory_check(owner->root);
-    if (!r && scoped) r=projection(owner->root,owner->scope,owner->scope_lease,&data.scope_lease);
+    if (!r && scoped) r=projection(owner->root,owner->scope,owner->scope_lease,scope_lease);
     if (r) return r;
-    data.root=md_fd_identity(&root);
-    if (data.root.device!=(uint64_t)owner->device || data.root.inode!=(uint64_t)owner->inode) return -ESTALE;
+    *root_id=md_fd_identity(&root);
+    return root_id->device==(uint64_t)owner->device && root_id->inode==(uint64_t)owner->inode ? 0 : -ESTALE;
+}
+int md_inode_custody_root_flags(const struct md_inode_lifetime *owner,uint32_t *flags) {
+    if (!owner || !flags || md_inode_custody_rights(owner)!=MD_INODE_CUSTODY_ROOT_FDS) return -EINVAL;
+    struct md_fd_identity root,lease;
+    return describe_root(owner,flags,&root,&lease);
+}
+int md_inode_custody_export(const struct md_inode_lifetime *owner, struct md_inode_custody_parcel *out) {
+    if (!owner || !out || out->count) return -EINVAL;
+    unsigned scoped=owner->scope_lease>=0, start=2+scoped;
+    struct manifest data={.magic=MAGIC,.version=VERSION};
+    int r=describe_root(owner,&data.flags,&data.root,&data.scope_lease);
+    if (r) return r;
+    memcpy(data.scope,owner->scope,sizeof(data.scope));
     int fds[MD_INODE_CUSTODY_FDS]; fds[1]=owner->root;
     if (scoped) fds[2]=owner->scope_lease;
     for (unsigned i=1;i<MDI_SOURCES;++i) {

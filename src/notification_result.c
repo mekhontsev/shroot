@@ -10,7 +10,9 @@ int md_notification_same_call(const struct seccomp_data *a,const struct seccomp_
 }
 int md_notification_retire(int listener,uint64_t id,long value) {
     struct seccomp_notif_resp reply={.id=id,.val=value};
-    if (!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply)) return 1;
+    int sent;
+    do { sent=ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply); } while (sent<0 && errno==EINTR);
+    if (!sent) return 1;
     /* SEND arbitrates against concurrent ADDFD_SEND. A replied token can
      * remain present until the tracee consumes it, producing EINPROGRESS. */
     return errno==ENOENT || errno==EINPROGRESS ? 0 : -errno;
@@ -45,6 +47,11 @@ int md_notification_result_matches(const struct md_notification_result *r,const 
 int md_notification_result_queued(const struct md_notification_result *r) {
     return r && md_fd_order_state(&r->install.files)==MD_RESOURCE_ORDER_QUEUED;
 }
+int md_notification_result_outcome(const struct md_notification_result *r,long *value) {
+    if (!r || (!r->installed && !r->delivered)) return MD_RESULT_NO_REPLY;
+    if (value) *value=r->value;
+    return r->installed ? MD_RESULT_INSTALLED : MD_RESULT_REPLIED;
+}
 int md_notification_result_progress(struct md_notification_result *r) {
     if (!r || !r->active || !r->pending || r->delivered) return -EINVAL;
     if (r->source>=0) {
@@ -53,9 +60,14 @@ int md_notification_result_progress(struct md_notification_result *r) {
         if (r->install.retire_error) return r->install.retire_error;
         if (value==MD_FD_INSTALL_CANCELLED) { r->pending=0; return MD_NOTIFICATION_CANCELLED; }
         r->value=value;
-        if (value>=0) { r->delivered=1; r->pending=0; return MD_NOTIFICATION_DELIVERED; }
-        /* Installation failed. Retain this errno, not another installation
-         * attempt if the following status reply is cancelled. */
+        if (value>=0) {
+            if (!r->checked_install) { r->delivered=1; r->pending=0; return MD_NOTIFICATION_DELIVERED; }
+            /* The table owner already published this FD and its origin.
+             * Retain the scalar even if SEND loses to cancellation. Never
+             * repeat installation or close a number a peer may have reused. */
+            r->installed=1;
+        }
+        /* Success or failure, only the scalar is left to deliver. */
         r->source=-1;
     }
     return MD_NOTIFICATION_STATUS;
@@ -65,7 +77,9 @@ int md_notification_result_reply(struct md_notification_result *r) {
     struct seccomp_notif_resp reply={.id=r->notification};
     if (r->value<0) reply.error=(int)r->value;
     else reply.val=r->value;
-    int error=ioctl(r->listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) ? -errno : 0;
+    int sent;
+    do { sent=ioctl(r->listener,SECCOMP_IOCTL_NOTIF_SEND,&reply); } while (sent<0 && errno==EINTR);
+    int error=sent<0 ? -errno : 0;
     r->pending=0;
     if (error) return error==-ENOENT ? MD_NOTIFICATION_CANCELLED : error;
     r->delivered=1; return MD_NOTIFICATION_DELIVERED;
@@ -82,6 +96,7 @@ int md_notification_result_offer(struct md_notification_result *r,int listener,u
     int error=0;
     if (r->source>=0) error=md_fd_install_begin(&r->install,r->files,listener,notification,
         r->source,r->origin,r->flags,wakeup);
+    if (!error && r->source>=0 && r->checked_install) error=md_fd_install_target(&r->install,0,0);
     if (error) return error;
     r->listener=listener; r->notification=notification; r->pending=1;
     return md_notification_result_progress(r);

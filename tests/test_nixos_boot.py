@@ -200,7 +200,7 @@ def main():
             assert 'Failed unmounting ' not in result, result
             assert suite.command(['cat', suite.base + '/result'], quiet=True).strip() == '0'
         finally:
-            suite.command(['/system/bin/sh', '-c',
+            suite.command([suite.executor.shell, '-c',
                 'for file in boot.log services.log journal.log state result; do '
                 'if test -f "$1/$file"; then printf "\\n%s\\n" "$file"; cat "$1/$file"; fi; done', 'logs', suite.base])
         verified = True

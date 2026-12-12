@@ -131,7 +131,7 @@ static int marker(struct md_task_checkpoints *m,struct md_task_checkpoint *c,pid
         int error=trace(m,PTRACE_SETREGSET,pid,(void *)NT_ARM_SYSTEM_CALL,&io);
         if (error) return error;
     }
-    if (m->entry_marker && m->entry_marker(pc,command)) {
+    if (m->entry_marker && m->entry_marker(pid,pc,command)) {
         c->stage=0;
         *status=(MD_TASK_CHECKPOINT_EVENT<<16)|(SIGTRAP<<8)|0x7f;
         return 0;

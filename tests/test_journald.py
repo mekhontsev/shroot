@@ -94,14 +94,14 @@ def main():
         command = prefix + ['--env', 'SHROOT_GUEST_LABEL=' + label,
                             '--bind', suite.base, target, '--deadline-seconds', '90', '--',
                             '/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
-        suite.command(['/system/bin/sh', '-c', 'log=$1; shift; exec "$@" >"$log" 2>&1',
+        suite.command([suite.executor.shell, '-c', 'log=$1; shift; exec "$@" >"$log" 2>&1',
                        'journal-boot', suite.base + '/boot.log', *command], timeout=110)
         assert suite.command(['cat', suite.base + '/result']).strip() == '0'
         suite.report['passed'] = True
     finally:
         try:
             for name in ('driver.log', 'journald.log', 'result', 'boot.log'):
-                suite.command(['/system/bin/sh', '-c', 'test ! -f "$1" || tail -100 "$1"',
+                suite.command([suite.executor.shell, '-c', 'test ! -f "$1" || tail -100 "$1"',
                                'journal-log', suite.base + '/' + name])
             suite.download(suite.base + '/boot.log',
                                      args.output / (suite.report['id'] + '.boot.log'))

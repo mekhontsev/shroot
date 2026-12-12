@@ -40,7 +40,7 @@ void md_signal_fd_info(const siginfo_t *in,struct signalfd_siginfo *out) {
     *out=(struct signalfd_siginfo){.ssi_signo=in->si_signo,.ssi_errno=in->si_errno,.ssi_code=in->si_code};
     static const unsigned limits[]={
         [SIGILL]=NSIGILL,[SIGFPE]=NSIGFPE,[SIGSEGV]=NSIGSEGV,[SIGBUS]=NSIGBUS,
-        [SIGTRAP]=NSIGTRAP,[SIGCHLD]=NSIGCHLD,[SIGSYS]=NSIGSYS};
+        [SIGTRAP]=NSIGTRAP,[SIGCHLD]=NSIGCHLD,[SIGSYS]=MD_SYS_USER_DISPATCH};
     int specific=in->si_signo>0 && (unsigned)in->si_signo<sizeof(limits)/sizeof(*limits)
         && in->si_code>0 && (unsigned)in->si_code<=limits[in->si_signo];
     if (in->si_code==SI_TIMER) {

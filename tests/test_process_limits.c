@@ -25,6 +25,47 @@ static struct md_process_member *member(const struct md_identity *id,const struc
     limits.nproc=*nproc;
     return md_process_member_new(id,&limits);
 }
+static void cleanup_full_table(void) {
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        int a=fcntl(STDERR_FILENO,F_DUPFD,64), b=fcntl(STDERR_FILENO,F_DUPFD,128);
+        int c=fcntl(STDERR_FILENO,F_DUPFD,256), d=fcntl(STDERR_FILENO,F_DUPFD,512);
+        assert(a>=64 && b>a && c>b && d>c);
+        int keep[]={c,-1,a,c};
+        assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){0,0}));
+        assert(!md_process_close_fds(keep,sizeof(keep)/sizeof(*keep)));
+        assert(!fcntl(a,F_GETFD) && !fcntl(c,F_GETFD) && fcntl(STDERR_FILENO,F_GETFD)>=0);
+        assert(fcntl(b,F_GETFD)==-1 && errno==EBADF);
+        assert(fcntl(d,F_GETFD)==-1 && errno==EBADF);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child,&status,0)==child && !status);
+    puts("PASS service cleanup: no spare FD, sparse retained slots above hard limit");
+}
+static void cleanup_denied(void) {
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        int fd=fcntl(STDERR_FILENO,F_DUPFD,64); assert(fd>=64);
+        struct sock_filter rules[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_close,0,3),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(unsigned)fd,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog filter={sizeof(rules)/sizeof(*rules),rules};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
+        assert(md_process_close_fds(NULL,0)==-EACCES);
+        assert(!fcntl(fd,F_GETFD));
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child,&status,0)==child && !status);
+    puts("PASS service cleanup: denied close is not acknowledged as completed");
+}
 static void service_nofile(void) {
     struct rlimit original;
     assert(!getrlimit(RLIMIT_NOFILE,&original));
@@ -203,7 +244,10 @@ static void oom(struct md_identity *root,struct md_identity *user) {
     close(fd);
     puts("PASS OOM policy: native denial, error preservation, thread sharing, fork, exec, legacy and credentials");
 }
-int main(void) {
+int main(int argc,char **argv) {
+    cleanup_full_table();
+    cleanup_denied();
+    if (argc==2 && !strcmp(argv[1],"--cleanup")) return 0;
     struct md_identity root=md_identity_new(0,0), user=md_identity_new(1000,1000), other=md_identity_new(1001,1001);
     struct rlimit limit={3,3}, old;
     service_nofile();

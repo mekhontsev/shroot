@@ -9,6 +9,7 @@
 #include "fd_mutation.h"
 #include "fd_origins.h"
 #include "fd_selector.h"
+#include "file_open.h"
 #include "fs_anchor.h"
 #include "fs_buffer_service.h"
 #include "fs_location.h"
@@ -65,6 +66,7 @@
 #include "task_birth.h"
 #include "task_call.h"
 #include "task_descriptor.h"
+#include "task_memory.h"
 #include "task_registry.h"
 #include "task_resources.h"
 #include "task_status.h"
@@ -80,6 +82,7 @@ struct private_child_selection {
     pid_t group,*candidates;
     size_t count,capacity;
     unsigned options;
+    int grouped;
     int error;
 };
 struct thread *threads;
@@ -132,6 +135,32 @@ void exec_images_activate(struct thread *t) {
     t->image.executable_origin=t->image.prepared_executable_origin; t->image.prepared_executable_origin=NULL;
 }
 
+static int copy_image(struct thread *t,int number) {
+    int fd=fd_copy_ordered(t,&t->descriptors.order,number);
+    if (!md_task_descriptor_needs_export(fd)) return fd;
+    /* ELF inspection and mapping use only positioned reads. If there is no
+     * usable pidfd, retain the exact regular file, never its displayed name. */
+    int pin=md_task_descriptor_pin(t->pid,number);
+    if (pin<0) return pin;
+    struct stat st;
+    fd=fstat(pin,&st)<0 ? -errno : !S_ISREG(st.st_mode) ? -EACCES : md_open_pinned(pin,O_RDONLY);
+    close(pin);
+    return fd;
+}
+
+int exec_images_retain(struct thread *t,int program,int loader) {
+    if (buffer_service || t->phase!=DISPATCHING || !t->entered
+            || (t->execution.request.nr!=SYS_execve && t->execution.request.nr!=SYS_execveat)
+            || program<0 || loader < -1 || loader==program
+            || t->image.images[0]>=0 || t->image.images[1]>=0 || t->image.images[2]>=0) return -EINVAL;
+    int first=copy_image(t,program);
+    if (first<0) return first;
+    int second=loader>=0 ? copy_image(t,loader) : -1;
+    if (loader>=0 && second<0) { close(first); return second; }
+    t->image.images[0]=first; t->image.images[1]=second;
+    return 0;
+}
+
 void release_operation(struct thread *t) {
     retry_clear(t,RETRY_EXPORT);
     struct metadata_operation *op=&t->metadata;
@@ -159,7 +188,7 @@ struct thread *thread(pid_t pid) {
     if (!t) { t = calloc(1, sizeof(*t)); CHECK(t); t->next = threads; threads = t; }
     CHECK(!t->retries[0].node.list && !t->retries[1].node.list);
     *t = (struct thread){.pid = pid, .descriptor_process=-1, .tgid = pid, .next = t->next,
-        .metadata = {.channel = -1, .descriptor = -1},
+        .metadata = {.channel = -1, .descriptor = -1, .installed_fd = -1},
         .identity = md_identity_copy(&launch_identity), .memory = md_memory_new(),
         .shm_space = md_shm_space_new(),
         .fs.open = {.fd=-1}, .proc.image_fd=-1, .control.mapping_fd=-1,
@@ -293,6 +322,9 @@ void image_entry_complete(struct thread *t,const struct user_pt_regs *regs) {
 
 int image_enter(struct thread *t,uintptr_t image,uintptr_t address,size_t count,unsigned long machine) {
     if (!t->ready || t->entered || !t->image.mapped || count>128 || machine>1) return -EPERM;
+    /* Even an optional bootstrap mapping must not leak an installed FD if
+     * its receiver never obtained the reply. Exec/exit owns table cleanup. */
+    if (t->image.bootstrap_fd.step) return -EPROTO;
     if (!image || image>UINTPTR_MAX-sizeof(struct md_process_image)) return -EFAULT;
     Elf64_auxv_t aux[128];
     struct iovec local={aux,count*sizeof(*aux)},remote={(void *)address,local.iov_len};
@@ -349,9 +381,14 @@ void image_request(struct thread *t, const struct seccomp_notif *q) {
     else if (q->data.args[0] == MD_GUEST_MAP_IMAGE) {
         if (q->data.args[2]>=MD_IMAGE_TAKE_PROGRAM && q->data.args[2]<=MD_IMAGE_TAKE_EXECFD) {
             unsigned index=q->data.args[2]-MD_IMAGE_TAKE_PROGRAM;
+            unsigned step=BOOTSTRAP_PROGRAM+index;
             if (t->entered || !t->image.images_ready || q->data.args[1]
-                    || q->data.args[3] || q->data.args[4] || q->data.args[5]
-                    || t->image.images[index]<0) reply.error=-EPERM;
+                    || q->data.args[3] || q->data.args[4] || q->data.args[5]) reply.error=-EPERM;
+            else if (t->image.bootstrap_fd.step) {
+                int sent=md_private_fd_reply(&t->image.bootstrap_fd,step,listener,q->id);
+                if (sent>=0 || sent==-ENOENT) return;
+                reply.error=sent;
+            } else if (t->image.images[index]<0) reply.error=-EPERM;
             else {
                 struct md_exec_identity next={0};
                 int replacement=-1,matched=0;
@@ -364,9 +401,11 @@ void image_request(struct thread *t, const struct seccomp_notif *q) {
                 if (error) { reply.error=error; goto image_reply; }
                 struct seccomp_notif_addfd add={.id=q->id,.flags=SECCOMP_ADDFD_FLAG_SEND,
                     .srcfd=replacement>=0 ? replacement : t->image.images[index],.newfd_flags=index==2 ? 0 : O_CLOEXEC};
-                int fd=ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add);
-                int saved=errno;
-                if (index==2) md_fd_origins_finish(&update,fd<0 ? -saved : fd);
+                int sent=md_private_fd_publish(&t->image.bootstrap_fd,&split_fd_delivery,step,listener,add);
+                /* Commit identity and exact backing at install, even if the
+                 * reply expired. A replay returns only the retained number. */
+                int fd=t->image.bootstrap_fd.step==step ? t->image.bootstrap_fd.fd : sent;
+                if (index==2) md_fd_origins_finish(&update,fd);
                 if (fd>=0) {
                     if (index<2) {
                         /* Retain the exact published file until its mappings
@@ -385,13 +424,18 @@ void image_request(struct thread *t, const struct seccomp_notif *q) {
                             SUPERVISOR_TRACE("PROBE stored-setid-image pid=%d euid=%u egid=%u secure=%d\n",
                                 t->pid,next.value.uid.effective,next.value.gid.effective,next.secure);
                     }
-                    t->image.images[index]=-1; return;
-                }
-                if (replacement>=0) close(replacement);
-                reply.error=-saved;
+                    t->image.images[index]=-1;
+                } else if (replacement>=0) close(replacement);
+                if (sent>=0 || sent==-ENOENT) return;
+                reply.error=sent;
             }
         } else if (t->entered || q->data.args[2]) reply.error = -EPERM;
-        else {
+        else if (t->image.bootstrap_fd.step) {
+            int sent=q->data.args[1]==(unsigned)t->image.bootstrap_fd.fd
+                ? md_private_fd_reply(&t->image.bootstrap_fd,BOOTSTRAP_REPLACEMENT,listener,q->id) : -EPROTO;
+            if (sent>=0 || sent==-ENOENT) return;
+            reply.error=sent;
+        } else {
             int fd = admitted_path ? duplicate_fd(t->pid, (int)q->data.args[1]) : -1;
             struct md_exec_identity next;
             int replacement=-1;
@@ -403,16 +447,16 @@ void image_request(struct thread *t, const struct seccomp_notif *q) {
                     struct seccomp_notif_addfd add = {.id = q->id, .srcfd = replacement,
                         .newfd = q->data.args[1], .newfd_flags = O_CLOEXEC,
                         .flags = SECCOMP_ADDFD_FLAG_SETFD | SECCOMP_ADDFD_FLAG_SEND};
-                    int sent = ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD, &add);
-                    int error = errno; close(replacement);
-                    if (sent >= 0) {
+                    int sent=md_private_fd_publish(&t->image.bootstrap_fd,&split_fd_delivery,
+                        BOOTSTRAP_REPLACEMENT,listener,add);
+                    close(replacement);
+                    if (sent>=0 || t->image.bootstrap_fd.step==BOOTSTRAP_REPLACEMENT) {
                         t->image.pending_identity = next; t->image.mapped = 1; admitted_images++;
                         SUPERVISOR_TRACE("PROBE admitted-image pid=%d fd=%d euid=%u secure=%d\n",
-                            t->pid, sent, next.value.uid.effective, next.secure);
-                        return;
+                            t->pid, (int)add.newfd, next.value.uid.effective, next.secure);
                     }
-                    if (error == ENOENT) return;
-                    reply.error = -error;
+                    if (sent>=0 || sent==-ENOENT) return;
+                    reply.error=sent;
                 }
                 if (!reply.error) {
                     t->image.pending_identity = next; t->image.mapped = 1;
@@ -694,8 +738,10 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
         return_value(t,r,op==FUTEX_UNLOCK_PI ? -ENOSYS : -EOPNOTSUPP); return 1;
     }
     if (nr==SYS_ioctl) {
-        execution_begin(t,call,r,"pid-terminal-mask");
-        return 1;
+        /* PID translation applies to actual terminals, not to the hidden
+         * backing FD of a typed file. Resolve the description first. */
+        *cookie=MD_INTERCEPT_PROC;
+        return 0;
     }
     if (nr==SYS_kill && (pid_t)call->args[0]<=0) {
         if ((int)call->args[1]==SIGCHLD && child_send_defer(t,call,r,-1)) return 1;
@@ -905,11 +951,11 @@ static int private_child_matches(struct private_child_selection *s,pid_t pid) {
     if (parent==-ENOENT || parent==-ESRCH) return 0;
     if (parent<0) return (int)parent;
     if (parent!=s->caller->tgid) return 0;
-    if (s->group || !(s->options&__WALL)) {
+    if (s->grouped || !(s->options&__WALL)) {
         int error=known ? 0 : md_task_child_class(pid,&group,&signal);
         if (error==-ENOENT || error==-ESRCH) return 0;
         if (error) return error;
-        if (s->group && group!=s->group) return 0;
+        if (s->grouped && group!=s->group) return 0;
         if (!(s->options&__WALL) && ((signal==SIGCHLD)==!!(s->options&__WCLONE))) return 0;
     }
     return 1;
@@ -950,12 +996,17 @@ int private_wait_children(pid_t pid,const struct seccomp_data *call,pid_t **cand
     }
     struct private_child_selection selection={.caller=t,
         .options=(unsigned)call->args[id ? 3 : 2]};
-    int grouped=id ? call->args[0]==P_PGID : selected!=-1;
-    if (grouped) {
-        if (selected==INT32_MIN) return -ECHILD;
-        selection.group=selected ? native_pid(t,id ? selected : -selected) : getpgid(pid);
-        if (selection.group<0) return -errno;
-        if (!selection.group) return -ECHILD;
+    selection.grouped=id ? call->args[0]==P_PGID : selected!=-1;
+    if (selection.grouped) {
+        if (!selected) {
+            selection.group=getpgid(pid);
+            if (selection.group<0) return -errno;
+        } else {
+            if (id && selected<0) return -EINVAL;
+            if (selected==INT32_MIN) return -ECHILD;
+            selection.group=native_pid(t,id ? selected : -selected);
+            if (!selection.group) return -ECHILD;
+        }
     }
     int hidden=0;
     for (struct retained_memory *m=retained_memories;m;m=m->next) if (m->retained.actor) {
@@ -1012,12 +1063,14 @@ void pid_collect(void) {
     md_task_registry_collect(tasks,pid_collectible); pid_collection_pending=0;
 }
 
+unsigned long task_exit_option(const struct thread *t) {
+    return t->terminal_observation ? PTRACE_O_TRACEEXIT : (t->debug.options&PTRACE_O_TRACEEXIT);
+}
+
 int task_trace_options(struct thread *t) {
     if (!t->trace_options_dirty) return 0;
     if (!t->kernel_stopped) return debugger_interrupt(t->pid);
-    unsigned long required=t->terminal_observation ? PTRACE_O_TRACEEXIT : 0;
-    if (native_trace(PTRACE_SETOPTIONS,t->pid,NULL,
-            (void *)(trace_options|required|(t->debug.options&PTRACE_O_TRACEEXIT)))) return -errno;
+    if (native_trace(PTRACE_SETOPTIONS,t->pid,NULL,(void *)(trace_options|task_exit_option(t)))) return -errno;
     t->trace_options_dirty=0;
     return 0;
 }
@@ -1117,6 +1170,7 @@ static int publish_birth(struct thread *t,pid_t child,unsigned event) {
     c->descriptors.selector=t->descriptors.fork_selector; t->descriptors.fork_selector=NULL;
     CHECK(c->descriptors.selector);
     if (t->descriptors.running) fd_finish(t,(long)child);
+    c->descriptors.copied=t->descriptors.copied; t->descriptors.copied=NULL;
     md_memory_release(c->memory);
     c->memory = md_memory_fork(t->memory, !!(t->process_op.cloning & CLONE_VM)); CHECK(c->memory);
     /* Linux resets robust registration in every new thread, including fork.
@@ -1136,9 +1190,7 @@ static int publish_birth(struct thread *t,pid_t child,unsigned event) {
      * arrive in either order. Both must precede the child's resume. */
     int debug_birth=untraced ? 0 : md_debugger_birth(debugger,pid,c->pid,event); CHECK(debug_birth>=0);
     c->debug.birth=debug_birth;
-    if (c->terminal_stop) {
-        if (!md_debugger_event(debugger,c->pid,PTRACE_EVENT_EXIT,c->close.message)) resume(c->pid,0);
-    } else if (c->initial_stop) resume(c->pid,0);
+    if (c->initial_stop) resume(c->pid,0);
     return debug_birth;
 }
 
@@ -1170,7 +1222,7 @@ void task_terminal_event(struct thread *t,pid_t pid,int status) {
     release_thread(t); return;
 }
 
-void task_exit_event(struct thread *t,pid_t pid,unsigned event) {
+void task_exit_event(struct thread *t,pid_t pid) {
     if (t->born && !process_thread(t->parent)) {
         long parent=md_task_parent(pid);
         if (parent>=0) t->parent=(pid_t)parent;
@@ -1181,7 +1233,7 @@ void task_exit_event(struct thread *t,pid_t pid,unsigned event) {
          * ownership; cancellation still drains it through wait4. */
         t->initial_stop=1; t->terminal_stop=1;
         if (!tracee_request(t,PTRACE_GETEVENTMSG,NULL,&t->close.message,"newborn-exit")) return;
-        t->close.terminal_pending=1;
+        t->close.terminal=MD_EXIT_REPORT;
         return;
     }
     if (t->descriptors.running && t->process_op.reservation && md_clone_call(t->execution.request.nr)) {
@@ -1205,6 +1257,12 @@ void task_exit_event(struct thread *t,pid_t pid,unsigned event) {
             publish_birth(t,(pid_t)child,birth);
         }
     }
+    /* Resolve the native receipt before retiring the resident frame. */
+    if (t->descriptors.attempt.table) {
+        long fd=t->descriptors.job==MD_FD_ATTEMPT_END
+            ? (long)t->descriptors.request.args[1] : entry_allocation_terminal(t);
+        md_fd_attempt_terminal(&t->descriptors.attempt,fd>=0 && fd<INT_MAX ? (int)fd : -1);
+    }
     struct md_svc_registry *machine=md_memory_svc(t->memory);
     if (machine) {
         int error=md_svc_machine_retire(native_trace,machine,pid,t->phase==IDLE ? NULL : &t->execution.registers);
@@ -1215,7 +1273,7 @@ void task_exit_event(struct thread *t,pid_t pid,unsigned event) {
     if (machine && statistics && t->pid==t->tgid) {
         struct md_svc_payload_state state;
         if (!md_svc_registry_read(pid,machine->frames+MD_SVC_POOL_SIZE,&state,sizeof(state)))
-            fprintf(stderr,"SVC_RUNTIME_STATS {\"pid\":%d,\"sites\":%u,\"completed\":%llu,"
+            supervisor_record("SVC_RUNTIME_STATS {\"pid\":%d,\"sites\":%u,\"completed\":%llu,"
                 "\"declined\":%llu,\"unknown\":%llu,\"retiredClients\":%llu,\"revoked\":%u,"
                 "\"filteredCompleted\":%llu,\"nativeCompleted\":%llu}\n",
                 pid,machine->count,(unsigned long long)state.completed,
@@ -1259,11 +1317,9 @@ void task_exit_event(struct thread *t,pid_t pid,unsigned event) {
                 pid,(unsigned long)terminal.regs[8],(unsigned long)terminal.pc,
                 (unsigned long)terminal.regs[0],(unsigned long)t->execution.request.nr);
     }
-    /* Linux exposes the exit stop before retiring files. The virtual
-     * debugger may service FUSE itself, so FLUSH starts only after its
-     * continuation, never before delivery of PTRACE_EVENT_EXIT. */
-    t->close.terminal_pending=1; t->close.message=message;
-    if (!md_debugger_event(debugger,pid,event,message)) resume(pid,0);
+    t->close.terminal=MD_EXIT_REPORT; t->close.message=message;
+    if (WIFSIGNALED(message) && WTERMSIG(message)==SIGSYS && debug_terminal_syscall(t)) return;
+    resume(pid,0);
 }
 
 void task_vfork_done_event(struct thread *t,pid_t pid,unsigned event) {
@@ -1289,9 +1345,14 @@ void task_exec_event(struct thread *t,pid_t pid,unsigned event) {
     t->debug.exec_old=(pid_t)old;
     struct thread *executing=old && old!=(unsigned)pid ? find_thread((pid_t)old) : t;
     struct md_fd_closed exec_closed={0};
+    struct fd_copied_flags *exec_flags=NULL;
     if (executing) {
         if (executing->descriptors.running) fd_finish(executing,0);
         else CHECK(!md_resources_exec_closed(&executing->resources,executing->identity.user_namespace,&executing->close.closed));
+        if (executing->descriptors.copied && executing->descriptors.copied->exec) {
+            exec_flags=executing->descriptors.copied;
+            executing->descriptors.copied=NULL;
+        }
         exec_closed=executing->close.closed; executing->close.closed=(struct md_fd_closed){0};
     }
     if (old && old != (unsigned)pid) {
@@ -1345,6 +1406,7 @@ void task_exec_event(struct thread *t,pid_t pid,unsigned event) {
         }
     }
     fd_discard(t);
+    t->descriptors.copied=exec_flags;
     adapter_discard(t);
     signal_control_discard(t);
     CHECK(!md_signal_pending_exec(t->signals.pending));
@@ -1366,6 +1428,8 @@ void task_exec_event(struct thread *t,pid_t pid,unsigned event) {
     t->memory_op.access_pending=0;
     t->phase = IDLE; t->execution.stack = 0; t->ready = 0; t->resume_lost = 0; t->terminal_stop=0; images++;
     t->image.mapped = 0; t->entered = 0; t->image.backings_ready=0;
+    t->image.bootstrap_fd=(struct md_private_fd_delivery){0};
+    t->image.prepared_buffer=0;
     /* Entry revocation belongs to the retired address space. Only
      * inherited application policy still needs admission in this image. */
     t->entry.blocked=entry_needs_policy(t);

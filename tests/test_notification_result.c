@@ -1,4 +1,6 @@
 #include "notification_result.h"
+#include "fd_channel.h"
+#include "private_fd_delivery.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -8,11 +10,28 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-static int listener=-1, install_error, valid_error, send_error, interrupted, expired, sends, installs, released;
+static int listener=-1, install_error, valid_error, send_error, interrupted, expired, sends, installs, released, split;
+static struct { int attempts, plain, replies, atomic_error, plain_error, reply_error; uint64_t id; } private_io;
 int __real_ioctl(int,unsigned long,...);
 int __wrap_ioctl(int fd,unsigned long request,...) {
     va_list args; va_start(args,request);
     void *argument=va_arg(args,void *); va_end(args);
+    if (fd==-2) {
+        if (request==SECCOMP_IOCTL_NOTIF_ADDFD) {
+            struct seccomp_notif_addfd *a=argument;
+            assert(a->id==private_io.id && a->srcfd==7 && a->newfd==4 && a->newfd_flags==O_CLOEXEC);
+            if (a->flags==(SECCOMP_ADDFD_FLAG_SETFD|SECCOMP_ADDFD_FLAG_SEND)) {
+                ++private_io.attempts; errno=private_io.atomic_error;
+            } else {
+                assert(a->flags==SECCOMP_ADDFD_FLAG_SETFD);
+                ++private_io.plain; errno=private_io.plain_error;
+            }
+            return errno ? -1 : 4;
+        }
+        struct seccomp_notif_resp *r=argument;
+        assert(request==SECCOMP_IOCTL_NOTIF_SEND && r->id==private_io.id && r->val==4 && !r->error && !r->flags);
+        ++private_io.replies; errno=private_io.reply_error; return errno ? -1 : 0;
+    }
     if (fd!=listener) return __real_ioctl(fd,request,argument);
     if (request==SECCOMP_IOCTL_NOTIF_ID_VALID) {
         if (interrupted) { --interrupted; errno=EINTR; return -1; }
@@ -22,7 +41,7 @@ int __wrap_ioctl(int fd,unsigned long request,...) {
     if (request==SECCOMP_IOCTL_NOTIF_ADDFD) {
         ++installs;
         struct seccomp_notif_addfd *add=argument;
-        assert(add->flags==SECCOMP_ADDFD_FLAG_SEND);
+        assert(add->flags==(split ? 0U : SECCOMP_ADDFD_FLAG_SEND));
         errno=install_error; return install_error ? -1 : 42;
     }
     assert(request==SECCOMP_IOCTL_NOTIF_SEND);
@@ -30,7 +49,53 @@ int __wrap_ioctl(int fd,unsigned long request,...) {
     ++sends; errno=ENOENT; return expired ? -1 : 0;
 }
 static void release(struct md_fd_object *object) { (void)object; ++released; }
+static void private_delivery(void) {
+    struct md_private_fd_delivery p={0};
+    struct seccomp_notif_addfd add={.id=1,.srcfd=7,.newfd=4,.newfd_flags=O_CLOEXEC,
+        .flags=SECCOMP_ADDFD_FLAG_SETFD|SECCOMP_ADDFD_FLAG_SEND};
+    int split=0;
+    private_io.id=add.id;
+    assert(md_private_fd_publish(&p,&split,1,-2,add)==4 && !split && !p.step);
+    private_io.atomic_error=EACCES;
+    assert(md_private_fd_publish(&p,&split,1,-2,add)==-EACCES && !split);
+    assert(private_io.attempts==2 && !private_io.plain && !private_io.replies);
+    private_io.atomic_error=EINVAL; private_io.plain_error=EACCES;
+    assert(md_private_fd_publish(&p,&split,1,-2,add)==-EACCES && !split && !p.step);
+    private_io.plain_error=0; private_io.reply_error=ENOENT;
+    assert(md_private_fd_publish(&p,&split,1,-2,add)==-ENOENT && split && p.step==1);
+    private_io.id=++add.id; private_io.reply_error=0;
+    assert(md_private_fd_publish(&p,&split,2,-2,add)==-EPROTO);
+    assert(md_private_fd_publish(&p,&split,1,-2,add)==4 && !p.step);
+    assert(private_io.attempts==4 && private_io.plain==2 && private_io.replies==2);
+}
+static void channel_delivery(struct md_fd_origins *files) {
+    struct md_fd_channel *channel=NULL,*published=NULL;
+    assert(!md_fd_channel_new(&channel));
+    struct md_fd_order turn={0};
+    assert(md_fd_order_begin(files,&turn,NULL)==1 && !md_fd_order_start(&turn));
+    for (split=0;split<=1;++split) {
+        int number=-1,confirmed=0,old_installs=installs,old_sends=sends;
+        struct md_fd_channel_gate gate={.notification=50,.listener=listener,.checked=split};
+        install_error=EMFILE;
+        assert(md_fd_channel_admit(channel,files,&number,&confirmed,&gate)==-EMFILE && number==-1);
+        assert(md_fd_channel_admit(channel,files,&number,&confirmed,NULL)==-ENODATA);
+        install_error=0; expired=1;
+        assert(md_fd_channel_admit(channel,files,&number,&confirmed,&gate)==42 && number==42);
+        int slot=-1;
+        assert(!md_fd_origins_channel(files,&slot,&published) && published==channel && slot==number);
+        md_fd_channel_release(published); published=NULL;
+        expired=0; ++gate.notification;
+        assert(md_fd_channel_admit(channel,files,&number,&confirmed,NULL)==(split ? 42 : -ENODATA));
+        assert(md_fd_channel_admit(channel,files,&number,&confirmed,&gate)==(split ? 42 : -EPERM));
+        assert(installs==old_installs+2 && sends==old_sends+2*split);
+        assert(!md_fd_origins_close_range(files,number,number,0));
+    }
+    split=0;
+    assert(!md_fd_order_complete(&turn));
+    md_fd_channel_release(channel);
+}
 void md_test_notification_result(void) {
+    private_delivery();
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
     struct md_fd_object origin;
     const struct md_fd_object_type type={.destroy=release};
@@ -122,7 +187,46 @@ void md_test_notification_result(void) {
     assert(md_notification_result_reply(&result)==MD_NOTIFICATION_DELIVERED);
     assert(result.value==-ENOENT && installs==3 && sends==4);
     assert(!md_notification_result_clear(&result));
-    md_fd_object_release(&origin); assert(released==1);
+    split=1;
+    assert(!md_notification_result_fd(&result,&call,files,source,&origin,O_CLOEXEC));
+    result.checked_install=1;
+    assert(md_notification_result_offer(&result,listener,9,NULL)==MD_NOTIFICATION_STATUS);
+    assert(result.installed && !result.delivered && installs==4);
+    published=md_fd_origins_object(files,42,NULL);
+    assert(published==&origin); md_fd_object_release(published);
+    expired=1;
+    assert(md_notification_result_reply(&result)==MD_NOTIFICATION_CANCELLED);
+    long value=-1;
+    assert(md_notification_result_outcome(&result,&value)==MD_RESULT_INSTALLED && value==42);
+    /* A peer takes the table turn between the effect and the retried reply.
+     * The old result is a number, not authority to touch the slot again. */
+    assert(!md_fd_origins_close_range(files,42,42,0));
+    struct md_fd_object replacement;
+    struct md_fd_origin_update replace={0};
+    md_fd_object_init(&replacement,&type);
+    assert(!md_fd_origins_prepare_object(files,&replacement,0,&replace));
+    md_fd_origins_finish(&replace,42);
+    expired=0;
+    assert(md_notification_result_offer(&result,listener,10,NULL)==MD_NOTIFICATION_STATUS);
+    assert(md_notification_result_reply(&result)==MD_NOTIFICATION_DELIVERED && installs==4);
+    assert(md_notification_result_outcome(&result,&value)==MD_RESULT_INSTALLED && value==42);
+    assert(!md_notification_result_clear(&result));
+    published=md_fd_origins_object(files,42,NULL);
+    assert(published==&replacement); md_fd_object_release(published);
+    assert(!md_fd_origins_close_range(files,42,42,0));
+    md_fd_object_release(&replacement);
+    assert(!md_notification_result_fd(&result,&call,files,source,&origin,0));
+    result.checked_install=1;
+    install_error=EACCES;
+    assert(md_notification_result_offer(&result,listener,11,NULL)==MD_NOTIFICATION_STATUS);
+    assert(!result.installed && result.value==-EACCES && installs==5);
+    expired=1;
+    assert(md_notification_result_reply(&result)==MD_NOTIFICATION_CANCELLED);
+    assert(md_notification_result_outcome(&result,NULL)==MD_RESULT_NO_REPLY);
+    assert(!md_notification_result_clear(&result));
+    split=expired=install_error=0;
+    channel_delivery(files);
+    md_fd_object_release(&origin); assert(released==2);
     md_fd_origins_release(files);
     assert(!close(listener) && !close(source)); listener=-1;
     puts("PASS notification result: exact cancelled-token replacement, queued ESRCH cancellation, retained FD, explicit scalar reply, retry and ownership");

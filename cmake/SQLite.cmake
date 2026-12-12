@@ -11,9 +11,11 @@ if(SHROOT_SQLITE STREQUAL "bundled")
     add_library(shroot-sqlite STATIC ${shroot_sqlite_SOURCE_DIR}/sqlite3.c)
     target_include_directories(shroot-sqlite PUBLIC ${shroot_sqlite_SOURCE_DIR})
     # Independent connections need global SQLite protection, not a mutex per query.
+    # A single indexed namespace change can journal over 16 pages. Keep
+    # ordinary statements off disk, but let larger imports spill as usual.
     target_compile_definitions(shroot-sqlite PRIVATE SQLITE_ENABLE_PREUPDATE_HOOK
         SQLITE_THREADSAFE=2 SQLITE_OMIT_LOAD_EXTENSION SQLITE_DQS=0
-        SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_OMIT_DEPRECATED)
+        SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_OMIT_DEPRECATED SQLITE_STMTJRNL_SPILL=131072)
     target_compile_options(shroot-sqlite PRIVATE -O2 ${shroot_archive_code})
     set(shroot_sqlite_target shroot-sqlite)
 elseif(SHROOT_SQLITE STREQUAL "system")

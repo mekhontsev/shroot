@@ -48,7 +48,9 @@ struct md_inode_statistics {
 /* Caller-owned diagnostic counters; NULL disables clock sampling. */
 void md_inode_measure(struct md_inode_store *, struct md_inode_statistics *);
 /* No implicit process cwd: pass the root sentinel or a directory FD from this
- * store. Absolute paths ignore dirfd. Data/directory FDs are real kernel FDs. */
+ * store. The caller retains the FD for the synchronous operation. Absolute
+ * paths start at the store root unless resolved with RESOLVE_IN_ROOT.
+ * Data/directory FDs are real kernel FDs. */
 #define MD_INODE_ROOT (-1)
 int md_inode_store_open(const char *directory, int create, struct md_inode_store **out);
 /* No schema/journal updates or index preparation. Unknown/newer schemas fail

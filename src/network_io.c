@@ -190,6 +190,15 @@ int md_network_io_progress(struct md_network_io *n,struct md_ipc_io *io,struct m
                 if (!error) error=md_network_endpoint_destination(n->endpoint,(void *)&message->address,message->address_size,
                     &n->destination,&n->length);
             }
+            /* A datagram peer change has no handshake, even on a blocking
+             * socket. An interruptible job would allow a signal to cancel
+             * the operation before the kernel ever sees it. */
+            if (!error && md_network_endpoint_datagram(n->endpoint)) {
+                *result=md_network_endpoint_datagram_connect(n->endpoint,fd,
+                    (const struct sockaddr *)&message->address,message->address_size,
+                    (const struct sockaddr *)&n->destination,n->length);
+                return 0;
+            }
             args[1]=(long)&n->destination; args[2]=n->length;
         } else {
             args[3]=(nr==SYS_accept4 ? n->args[3] : 0)|SOCK_CLOEXEC;

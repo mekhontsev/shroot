@@ -36,6 +36,7 @@ int md_fd_capture_progress(struct md_fd_capture *c, struct md_fd_origins *files,
         c->count=count; c->endpoint=-1;
     }
     if (!c->channel) {
+        c->confirmed=0;
         error=md_fd_origins_channel(files,&c->endpoint,&c->channel);
         if (error==-ESTALE) {
             error=md_fd_origins_channel_candidate(files,&c->endpoint,&c->channel);
@@ -61,11 +62,9 @@ int md_fd_capture_observed(struct md_fd_capture *c, struct md_fd_origins *files,
     if (!error) { md_fd_channel_release(c->channel); c->channel=NULL; c->endpoint=-1; c->checking=0; }
     return error;
 }
-int md_fd_capture_admit(struct md_fd_capture *c, struct md_fd_origins *files, int listener, uint64_t id) {
-    if (!c->channel || c->endpoint>=0 || c->checking || c->packet.channel) return -EPERM;
-    int fd=md_fd_channel_admit(c->channel,files,listener,id);
-    if (fd>=0) c->endpoint=fd;
-    return fd;
+int md_fd_capture_admit(struct md_fd_capture *c,struct md_fd_origins *files,const struct md_fd_channel_gate *gate) {
+    if (!c->channel || c->checking || c->packet.channel) return -EPERM;
+    return md_fd_channel_admit(c->channel,files,&c->endpoint,&c->confirmed,gate);
 }
 int md_fd_capture_sent(struct md_fd_capture *c, long sent) {
     if (sent<0) return (int)sent;

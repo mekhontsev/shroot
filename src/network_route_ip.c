@@ -311,7 +311,10 @@ int md_network_routes(struct md_network_namespace *n,const struct nlmsghdr *h,ui
         if (!link) return error;
         return md_network_route_reply(o,h,port,0,link,&route,&value.destination);
     }
-    if (!md_ip_equal(md_ip_network(value.destination,value.prefix),value.destination)) return -EINVAL;
+    /* IPv6 route mutations name a prefix; IPv4 requires a network address. */
+    struct md_ip_address network=md_ip_network(value.destination,value.prefix);
+    if (m->rtm_family==AF_INET && !md_ip_equal(network,value.destination)) return -EINVAL;
+    value.destination=network;
     if ((value.flags&RTNH_F_ONLINK) && (!value.interface || md_ip_unspecified(value.gateway))) return -EINVAL;
     if (value.nexthop) {
         if (value.interface || !md_ip_unspecified(value.gateway) || value.flags) return -EINVAL;

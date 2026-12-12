@@ -213,12 +213,12 @@ PY'''.replace('@SNAP@', args.snap).replace('@COUNT@', str(args.cold_launch_check
         command = prefix + ['--bind', suite.base, target, '--deadline-seconds', str(args.timeout), '--',
                             '/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
         if args.profile:
-            command = ['/system/bin/simpleperf', 'record', '-e', 'cpu-clock:u', '-f', '500',
+            command = [suite.executor.host_tool('simpleperf'), 'record', '-e', 'cpu-clock:u', '-f', '500',
                        '--call-graph', 'dwarf', '-o', suite.base + '/perf.data', '--', *command]
         with observe_suite_cpu(suite) as cpu:
             suite.report['cpu'] = cpu
             suite.command(command, timeout=args.timeout+20)
-        result = suite.command(['/system/bin/cat', suite.base + '/result'])
+        result = suite.command(['cat', suite.base + '/result'])
         assert ('PASS cold snap namespace' if args.namespace_only else 'PASS snapd') in result
         if args.snap == 'firefox' and not args.namespace_only:
             suite.report['screenshots'] = []
@@ -240,7 +240,7 @@ PY'''.replace('@SNAP@', args.snap).replace('@COUNT@', str(args.cold_launch_check
                                      r'exited on signal|Sandbox: seccomp sandbox violation', line)]
             assert not failures, 'Firefox child failure despite rendered image: ' + '\n'.join(failures)
         suite.report['sandboxFeatures'] = suite.command(
-            ['/system/bin/cat', suite.base + '/sandbox-features.log'])
+            ['cat', suite.base + '/sandbox-features.log'])
         # Execution alone cannot certify mandatory access control, even when
         # the daemon advertises it. Keep that claim separate from this receipt.
         suite.report['strictConfinementVerified'] = False
@@ -255,7 +255,7 @@ PY'''.replace('@SNAP@', args.snap).replace('@COUNT@', str(args.cold_launch_check
                          *('cold-trace-%d.log' % i for i in range(args.cold_launch_checks) if args.trace_cold),
                          *('cold-launch-%d.log' % i for i in range(args.cold_launch_checks))):
                 remote = suite.base + '/' + name
-                exists = suite.command(['/system/bin/sh', '-c', 'test ! -f "$1" || printf yes',
+                exists = suite.command([suite.executor.shell, '-c', 'test ! -f "$1" || printf yes',
                                         'snap-log', remote], quiet=True)
                 if exists == 'yes':
                     local = args.output / (suite.report['id'] + '-' + name)

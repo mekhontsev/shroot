@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "mount_graph.h"
+#include "linux_abi.h"
 #include "host_fs_view.h"
 #include "mount_stream.h"
 #include "fs_mount_internal.h"
@@ -20,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -28,6 +30,12 @@
 #include <unistd.h>
 
 static int fail_allocation=-1;
+static int strip_right;
+int __real_md_fs_rights_transferable(const int *,unsigned);
+int __wrap_md_fs_rights_transferable(const int *fds,unsigned count) {
+    if (strip_right) { strip_right=0; return MD_RIGHTS_STRIPPED; }
+    return __real_md_fs_rights_transferable(fds,count);
+}
 void test_mount_allocation_failure_after(int count) { fail_allocation=count; }
 void test_mount_policy_map_failure_after(int count);
 void test_mount_reservation_failure(int enabled);
@@ -121,7 +129,7 @@ static struct md_filesystem filesystem(const char *base, int create) {
     /* The engine supports aliases; launch admission stays restricted until
      * application FD provenance is connected. Build one before publication. */
     struct md_view_mount *a=&fs.mounts->tree->mounts[1], *b=&fs.mounts->tree->mounts[2];
-    close(b->source); b->source=fcntl(a->source,F_DUPFD_CLOEXEC,3); assert(b->source>=0);
+    md_mount_endpoint_release(b->source); b->source=md_mount_endpoint_retain(a->source);
     b->native=a->native; return fs;
 }
 static void close_filesystem(struct md_filesystem *fs) {
@@ -132,9 +140,10 @@ static void *deep_paths(void *context) {
     enum { DEPTH=600 };
     struct md_view_mount *mounts=calloc(DEPTH,sizeof(*mounts)); assert(mounts);
     struct md_view_mount *base=&fs->mounts->tree->mounts[0];
-    int target=openat(base->source,"nested",O_PATH|O_DIRECTORY|O_CLOEXEC);
-    int leaf=openat(base->source,"parent",O_PATH|O_CLOEXEC);
+    int target=openat(md_mount_fd(base->source),"nested",O_PATH|O_DIRECTORY|O_CLOEXEC);
+    int leaf=openat(md_mount_fd(base->source),"parent",O_PATH|O_CLOEXEC);
     assert(target>=0 && leaf>=0);
+    struct md_mount_endpoint nested={.fd=target};
     for (unsigned i=0;i<DEPTH;++i) {
         mounts[i]=*base;
         mounts[i].parent=i ? &mounts[i-1] : base;
@@ -144,7 +153,7 @@ static void *deep_paths(void *context) {
     assert(!md_view_path(fs,leaf,&mounts[DEPTH-1],actual,sizeof(actual)));
     assert(!strcmp(actual,"/outer/parent"));
     for (unsigned i=0;i<512;++i) {
-        mounts[i].target=target;
+        mounts[i].target=&nested;
         strcat(expected,"/nested");
     }
     strcat(expected,"/parent");
@@ -153,7 +162,7 @@ static void *deep_paths(void *context) {
     mounts[255].detached=1;
     assert(md_view_path(fs,leaf,&mounts[511],actual,sizeof(actual))==-ENOENT);
     mounts[255].detached=0;
-    for (unsigned i=512;i<DEPTH;++i) mounts[i].target=target;
+    for (unsigned i=512;i<DEPTH;++i) mounts[i].target=&nested;
     assert(md_view_path(fs,leaf,&mounts[DEPTH-1],actual,sizeof(actual))==-ERANGE);
     close(leaf); close(target); free(mounts);
     return NULL;
@@ -264,7 +273,7 @@ static void failures(struct md_filesystem *source) {
         assert(result==-ENOMEM && !view && !p.count && descriptors()==before);
     }
     puts("CHECK mount graph descriptor exhaustion");
-    int guard=fcntl(source->mounts->tree->mounts[0].source,F_DUPFD_CLOEXEC,3); assert(guard>=3);
+    int guard=fcntl(md_mount_fd(source->mounts->tree->mounts[0].source),F_DUPFD_CLOEXEC,3); assert(guard>=3);
     assert(fcntl(3,F_GETFD)>=0);
     struct rlimit old, limited; assert(!getrlimit(RLIMIT_NOFILE,&old)); limited=old; limited.rlim_cur=4;
     assert(!setrlimit(RLIMIT_NOFILE,&limited));
@@ -276,7 +285,7 @@ static void failures(struct md_filesystem *source) {
     limited.rlim_cur=128; if (limited.rlim_cur>old.rlim_cur) limited.rlim_cur=old.rlim_cur;
     assert(!setrlimit(RLIMIT_NOFILE,&limited));
     int fill[128]; unsigned filled=0;
-    while ((guard=fcntl(source->mounts->tree->mounts[0].source,F_DUPFD_CLOEXEC,3))>=0) {
+    while ((guard=fcntl(md_mount_fd(source->mounts->tree->mounts[0].source),F_DUPFD_CLOEXEC,3))>=0) {
         assert(filled<128); fill[filled++]=guard;
     }
     assert(errno==EMFILE && filled); close(fill[--filled]);
@@ -351,14 +360,15 @@ static void unordered(const char *base) {
     puts("PASS mount topology: child-before-parent placement, portable graph/copy and cycle rejection");
 }
 static void placement_lookup(void) {
-    struct md_mount_namespace view={.base={.source=0}};
+    struct md_mount_endpoint backing={.fd=0};
+    struct md_mount_namespace view={.base={.source=&backing}};
     view.tree=md_view_tree_new(); assert(view.tree);
     const unsigned counts[]={0,1,8,9,MD_FS_MOUNTS_MAX};
     for (unsigned c=0;c<sizeof(counts)/sizeof(*counts);++c) {
         view.tree->count=counts[c];
         for (unsigned i=1;i<=counts[c];++i) {
             struct md_view_mount *m=md_view_mount_node(&view,i);
-            *m=(struct md_view_mount){.source=i%11 ? 0 : -1,
+            *m=(struct md_view_mount){.source=i%11 ? &backing : NULL,
                 .parent=i%7 ? &view.base : NULL,.detached=!(i%13),
                 .guest={.st_dev=i%3,.st_ino=i%37}};
         }
@@ -378,7 +388,7 @@ static void placement_lookup(void) {
                     struct md_view_mount *expected=NULL;
                     for (unsigned i=0;i<=counts[c];++i) {
                         struct md_view_mount *m=md_view_mount_node(&view,i);
-                        if (m->source>=0 && !m->detached && m->parent==parent && md_view_same(&m->guest,&st)) {
+                        if (m->source && !m->detached && m->parent==parent && md_view_same(&m->guest,&st)) {
                             expected=m; break;
                         }
                     }
@@ -564,7 +574,7 @@ static void indexed_updates(const char *base) {
     assert(!md_mount_graph_sync(foreign.mounts));
     assert(!md_view_mount_lookup(foreign.mounts,&foreign.mounts->base,&covered));
     assert(!mutation(&fs,MD_FS_MOUNT_BIND,MS_BIND,"/alias","/point-15"));
-    assert(m->source>=0 && !m->detached && md_view_mount_lookup(fs.mounts,m->parent,&m->guest)==m);
+    assert(m->source && !m->detached && md_view_mount_lookup(fs.mounts,m->parent,&m->guest)==m);
     contents(&foreign,"/point-15/value",NULL,"value");
     assert(md_view_mount_lookup(foreign.mounts,&foreign.mounts->base,&m->guest)==&foreign.mounts->tree->mounts[last]);
     md_fs_mounts_close(&foreign); close_filesystem(&fs);
@@ -676,6 +686,17 @@ static void private_publication(const char *base) {
     assert(peer.mounts->tree->mounts[0].id==id);
     assert(!md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&p));
     assert(!md_mount_graph_import(&p,&peer.mounts));
+    /* A stripped right is inconclusive, unlike an explicit host denial. */
+    layout.entries=fs.mounts->tree->mounts;
+    layout.entries[0].transport=MD_MOUNT_UNTESTED;
+    strip_right=1;
+    assert(!md_mount_graph_update(fs.mounts,&layout) && !strip_right);
+    assert(md_mount_graph_sync(peer.mounts)==-EOPNOTSUPP);
+    contents(&fs,"/outer/nested/value",NULL,"value");
+    assert(!md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&p));
+    contents(&peer,"/outer/nested/value",NULL,"value");
+    assert(!md_mount_graph_import(&p,&peer.mounts));
+    assert(peer.mounts->tree->mounts[0].id==id);
     md_fs_mounts_close(&peer); close_filesystem(&fs);
     assert(descriptors()==before);
     puts("PASS private mount publication: local authority, explicit foreign rejection, recovery and rollback");
@@ -729,7 +750,7 @@ static void retirement(const char *base, int exported) {
         assert(!md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&p));
         assert(!md_mount_graph_import(&p,&stale.mounts));
         struct md_view_mount *m=&stale.mounts->tree->mounts[2];
-        int fd=fcntl(m->source,F_DUPFD_CLOEXEC,3); assert(fd>=0);
+        int fd=fcntl(md_mount_fd(m->source),F_DUPFD_CLOEXEC,3); assert(fd>=0);
         assert(!mutation(&fs,MD_FS_MOUNT_UMOUNT,0,NULL,"/alias"));
         assert(!mutation(&fs,MD_FS_MOUNT_BIND,MS_BIND,"/outer","/alias"));
         errno=0;
@@ -945,7 +966,7 @@ static void batch_attachments(const char *base) {
     for (unsigned i=0;i<2;++i) {
         assert(!md_inode_mkdir(fs.store,-1,names[i],0755));
         assert(!md_view_walk(&fs,-1,NULL,names[i],1,0,MD_VIEW_MOUNT_TARGET,&targets[i]));
-        sources[i]=(struct md_mount_source){.fd=fs.mounts->tree->mounts[i].source,
+        sources[i]=(struct md_mount_source){.fd=md_mount_fd(fs.mounts->tree->mounts[i].source),
             .backing=MD_MOUNT_NATIVE,.policy=i ? MD_MOUNT_READONLY : 0};
         items[i]=(struct md_mount_attachment){&sources[i],&targets[i]};
     }
@@ -995,6 +1016,84 @@ static void batch_attachments(const char *base) {
     md_fs_storage_close(&storage); close_filesystem(&foreign); close_filesystem(&fs);
     assert(descriptors()==before);
     puts("PASS mount batch: single publication, foreign visibility, readonly policy and complete allocation rollback");
+}
+static void provider_pin_budget(struct md_provider_tree *tree) {
+    int root=md_provider_tree_root(tree);
+    int pathfd=openat(root,".",O_PATH|O_NOFOLLOW|O_CLOEXEC); assert(pathfd>=0);
+    int flags=fcntl(pathfd,F_GETFL); assert(flags>=0 && (flags&O_NOFOLLOW));
+    struct md_mount_source source={.fd=root,.provider=tree,.backing=MD_MOUNT_PROVIDER};
+    struct md_mount_endpoint *pin=NULL;
+    struct rlimit old; assert(!getrlimit(RLIMIT_NOFILE,&old));
+    int spare=fcntl(root,F_DUPFD_CLOEXEC,3); assert(spare>=3);
+    struct rlimit limit=old; limit.rlim_cur=(rlim_t)spare+1;
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    assert(md_mount_source_pin(&pin,&source)==-EMFILE && !pin);
+    assert(!close(spare));
+    assert(!md_mount_source_pin(&pin,&source));
+    assert(fcntl(md_mount_fd(pin),F_GETFL)==(O_PATH|O_DIRECTORY));
+    md_mount_endpoint_release(pin); pin=NULL;
+    /* A prepared path is not a lease, even at the exact same root. */
+    source.fd=pathfd;
+    assert(!md_mount_source_pin(&pin,&source));
+    assert(!setrlimit(RLIMIT_NOFILE,&old));
+    assert(fcntl(md_mount_fd(pin),F_GETFL)==flags && fcntl(md_mount_fd(pin),F_GETFD)==FD_CLOEXEC);
+    md_mount_endpoint_release(pin); assert(!close(pathfd));
+}
+static void check_provider_pins(struct md_mount_namespace *view) {
+    unsigned providers=0;
+    for (unsigned i=0;i<view->tree->count;++i) {
+        struct md_view_mount *m=&view->tree->mounts[i];
+        if (!m->provider && !m->devpts) continue;
+        int lease=m->devpts ? md_devpts_root(m->devpts) : md_provider_tree_root(m->provider);
+        int pin=md_mount_fd(m->source);
+        struct stat root,selected;
+        assert(!fstat(lease,&root) && !fstat(pin,&selected) && md_view_same(&root,&selected));
+        int flags=fcntl(lease,F_GETFL);
+        assert(flags>=0 && !(flags&O_PATH) && (flags&MD_O_ACCMODE)==O_RDONLY);
+        assert(fcntl(pin,F_GETFL)==(O_PATH|O_DIRECTORY) && fcntl(pin,F_GETFD)==FD_CLOEXEC);
+        ++providers;
+    }
+    assert(providers==4); /* sys, proc, devpts and the detached proc clone */
+}
+static void provider_pins(const char *base) {
+    unsigned before=descriptors();
+    char directory[PATH_MAX]; path(directory,base,"provider-pins"); assert(!mkdir(directory,0700));
+    struct md_filesystem fs=filesystem(directory,1);
+    struct md_fs_storage_cache storage={0}; fs.storage=&storage;
+    assert(!md_inode_runtime_prepare(fs.store));
+    struct md_provider_tree *sysfs=NULL;
+    assert(!md_fs_sysfs_prepare(&fs,&sysfs));
+    provider_pin_budget(sysfs);
+    md_provider_tree_release(sysfs);
+    assert(!md_inode_mkdir(fs.store,-1,"/terminals",0755));
+    assert(!mutation(&fs,MD_FS_MOUNT_DEVPTS,0,NULL,"/terminals"));
+    struct md_identity identity=md_identity_new(0,0); fs.store->identity=&identity;
+    assert(!md_fs_proc_prepare(&fs));
+    struct md_fs_request q={.operation=MD_FS_OPEN_TREE,.mode=OPEN_TREE_CLONE,
+        .flags=O_PATH|O_CLOEXEC,.directory={MD_INODE_ROOT,-1},.path={"/proc",NULL}};
+    struct md_fs_anchor *origin=NULL;
+    struct md_fs_result result;
+    md_fs_execute(&fs,&q,&result,&(struct md_fs_output){.origin=&origin});
+    assert(!result.error && origin && result.fd>=0);
+    assert(fcntl(result.fd,F_GETFL)==O_PATH && fcntl(result.fd,F_GETFD)==FD_CLOEXEC);
+    check_provider_pins(fs.mounts);
+    struct md_mount_graph_parcel parcel={0};
+    struct md_mount_namespace *peer=NULL;
+    assert(!md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&parcel));
+    assert(!md_mount_graph_import(&parcel,&peer));
+    md_fs_anchor_release(origin);
+    fs.store->identity=NULL; md_identity_release(&identity);
+    md_fs_storage_close(&storage); close_filesystem(&fs);
+    check_provider_pins(peer);
+
+    /* Only the imported provider still leases this directory. The caller's
+     * open_tree result can outlive that lease without extending it. */
+    int probe=openat(result.fd,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(probe>=0);
+    assert(flock(probe,LOCK_EX|LOCK_NB)==-1 && errno==EWOULDBLOCK);
+    md_mount_namespace_release(peer);
+    assert(!flock(probe,LOCK_EX|LOCK_NB));
+    assert(!close(probe) && !close(result.fd) && descriptors()==before);
+    puts("PASS provider roots: startup, open_tree and imported path pins independent of directory leases");
 }
 static void host_projections(const char *base) {
     unsigned before=descriptors(); char directory[PATH_MAX];
@@ -1080,16 +1179,24 @@ static void initial_pivot(const char *base) {
     assert(!mkdir(fixture,0700));
     struct md_filesystem fs=filesystem(fixture,1), peer=filesystem(fixture,0);
     path(old,fixture,"host0/old"); assert(!mkdir(old,0700));
-    struct md_mount_graph_parcel p={0}, prior={0};
+    struct md_mount_graph_parcel p={0}, prior={0}, delayed={0};
     assert(!md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&p));
     assert(!md_mount_graph_import(&p,&peer.mounts));
-    assert(!md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&prior));
+    struct md_fd_identity stream,second;
+    assert(!md_mount_graph_capture(fs.mounts,fs.store->lifetime->root,&stream,&prior));
+    assert(!md_mount_graph_capture(fs.mounts,fs.store->lifetime->root,&second,&delayed));
+    assert(md_fd_identity_same(stream,second));
+    struct stat old_snapshot, same_snapshot;
+    assert(prior.count>=2 && delayed.count==prior.count && !fstat(prior.fd[1],&old_snapshot)
+        && !fstat(delayed.fd[1],&same_snapshot) && same_snapshot.st_dev==old_snapshot.st_dev
+        && same_snapshot.st_ino==old_snapshot.st_ino);
     struct md_fs_anchor *held=NULL;
     struct md_fs_result opened=open_file(&peer,"/",O_PATH|O_DIRECTORY,NULL,&held);
     assert(!opened.error && held->mount==&peer.mounts->base); close(opened.fd);
     opened=open_file(&fs,"/",O_PATH|O_DIRECTORY,NULL,NULL); assert(!opened.error);
     struct md_view_object *cached;
     assert(!md_view_record(&fs,opened.fd,&fs.mounts->base,&cached));
+    char cached_id[sizeof(cached->id)]; memcpy(cached_id,cached->id,sizeof(cached_id));
     struct md_fs_location initial;
     assert(!md_fs_root_capture(&fs,opened.fd,NULL,&initial) && !initial.mount && !initial.object[0]);
     close(opened.fd);
@@ -1100,11 +1207,18 @@ static void initial_pivot(const char *base) {
         .directory={-1,-1},.path={"/outer","/outer/old"}};
     int complete=0;
     for (int n=0;n<24 && !complete;++n) {
+        unsigned objects=fs.mounts->tree->objects, fds=descriptors();
         fail_allocation=n;
         int r=md_fs_mount_change(&fs,domain,&q);
         fail_allocation=-1;
         if (!r) { complete=1; break; }
-        assert(r==-ENOMEM && fs.mounts->root==&fs.mounts->base && fs.mounts->base.source==-1);
+        assert(r==-ENOMEM && fs.mounts->root==&fs.mounts->base && !fs.mounts->base.source);
+        unsigned remaining=descriptors();
+        if (fs.mounts->tree->objects!=objects || remaining!=fds)
+            fprintf(stderr,"failed pivot after %d allocations: objects %u -> %u, FDs %u -> %u\n",
+                n,objects,fs.mounts->tree->objects,fds,remaining);
+        assert(fs.mounts->tree->objects==objects && remaining==fds);
+        assert(md_view_object(&fs,cached_id)==cached);
         contents(&peer,"/parent",NULL,"guest");
     }
     assert(complete);
@@ -1125,8 +1239,17 @@ static void initial_pivot(const char *base) {
     contents(&peer,"/parent",NULL,"native");
     contents(&peer,"/old/parent",NULL,"guest");
     contents(&peer,"parent",held,"guest");
-    assert(!md_mount_graph_import(&prior,&peer.mounts));
+    assert(!md_mount_graph_capture(fs.mounts,fs.store->lifetime->root,&second,&p));
+    assert(md_fd_identity_same(stream,second));
+    struct stat next_snapshot; assert(!fstat(p.fd[1],&next_snapshot));
+    assert(next_snapshot.st_dev!=old_snapshot.st_dev || next_snapshot.st_ino!=old_snapshot.st_ino);
+    md_mount_graph_parcel_close(&p);
+    assert(!md_mount_graph_restore(&prior,stream,&peer.mounts));
     contents(&peer,"/parent",NULL,"native");
+    struct md_mount_namespace *delayed_view=NULL;
+    assert(!md_mount_graph_restore(&delayed,stream,&delayed_view) && delayed_view->root==&delayed_view->base);
+    assert(!md_mount_graph_sync(delayed_view) && delayed_view->root!=&delayed_view->base);
+    md_mount_namespace_release(delayed_view);
     struct md_filesystem copy={.store=fs.store}; struct md_fs_location copied;
     assert(!md_fs_mounts_copy(&fs,&(struct md_fs_location){0},&copy.mounts,&copied));
     contents(&copy,"/old/parent",NULL,"guest"); contents(&copy,"/parent",NULL,"native");
@@ -1390,6 +1513,68 @@ static void stream_transactions(void) {
     assert(descriptors()==before);
     puts("PASS mount stream transaction: two-view commit, late staging failure, retry and exact cleanup");
 }
+struct fd_pressure { struct rlimit old; int fill[128]; unsigned used; };
+static void constrain(struct fd_pressure *p,int fd) {
+    /* RLIMIT_NOFILE also bounds rights in flight across all Unix sockets of
+     * the user. Fill the local table instead of lowering it below that load. */
+    assert(!getrlimit(RLIMIT_NOFILE,&p->old));
+    struct rlimit limit=p->old;
+    p->used=0;
+    int high=0;
+    do {
+        high=fcntl(fd,F_DUPFD_CLOEXEC,3);
+        assert(high>=0 && p->used<128); p->fill[p->used++]=high;
+    } while (high<128);
+    limit.rlim_cur=high+9;
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+}
+static void unconstrain(struct fd_pressure *p) {
+    assert(!setrlimit(RLIMIT_NOFILE,&p->old));
+    while (p->used) close(p->fill[--p->used]);
+}
+static void stream_replacement(void) {
+    unsigned before=descriptors();
+    int reader,writer,fd=memfd_create("mount-value",MFD_CLOEXEC),value=37;
+    assert(fd>=0 && write(fd,&value,sizeof(value))==sizeof(value));
+    assert(!md_mount_stream_new(&reader,&writer));
+    int rights[48];
+    for (unsigned i=0;i<48;i++) rights[i]=fd;
+    assert(!md_mount_stream_publish(reader,writer,0,rights,48));
+
+    /* A writer replacing a settled snapshot needs the revision, not one
+     * descriptor table slot for every object the old snapshot describes. */
+    struct fd_pressure pressure;
+    constrain(&pressure,fd);
+    int stale=md_mount_stream_publish(reader,writer,2,&fd,1);
+    int result=md_mount_stream_publish(reader,writer,1,&fd,1);
+    unconstrain(&pressure);
+    if (stale!=-ESTALE || result) fprintf(stderr,"mount replacement: stale %d, publish %d\n",stale,result);
+    assert(stale==-ESTALE && !result);
+    stream_value(reader,2,value);
+    close(fd); close(reader); close(writer);
+    assert(descriptors()==before);
+    puts("PASS mount publication: replace a wide snapshot with bounded FD space");
+}
+static void bounded_update(const char *base) {
+    char name[PATH_MAX]; path(name,base,"bounded-update"); assert(!mkdir(name,0700));
+    unsigned before=descriptors();
+    struct md_filesystem fs=filesystem(name,1),peer={.store=fs.store};
+    struct md_mount_graph_parcel parcel={0};
+    assert(!md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&parcel));
+    assert(!md_mount_graph_import(&parcel,&peer.mounts));
+    struct md_mount_layout layout={.base=&fs.mounts->base,.root=fs.mounts->root,
+        .entries=fs.mounts->tree->mounts,.count=fs.mounts->tree->count};
+    struct fd_pressure pressure;
+    constrain(&pressure,fs.store->lifetime->root);
+    int result=md_mount_graph_update(fs.mounts,&layout);
+    unconstrain(&pressure);
+    assert(!result);
+    md_fs_mounts_close(&fs);
+    contents(&peer,"/outer/nested/value",NULL,"value");
+    md_fs_mounts_close(&peer); md_inode_store_close(fs.store);
+    assert(descriptors()==before);
+    puts("PASS mount graph publication: bounded placement descriptors, independent reader after writer exit");
+}
 static void propagation_stack(const char *base) {
     unsigned before=descriptors();
     char dir[PATH_MAX],name[PATH_MAX]; path(dir,base,"propagation-stack"); assert(!mkdir(dir,0700));
@@ -1506,21 +1691,28 @@ static void propagation(const char *base) {
     puts("PASS mount propagation: peer/slave attach and detach, private isolation, graph publication and allocation rollback");
 }
 static void *thread_runtime(void *context) { return context; }
-void test_mount_graph(const char *base) {
-    /* Bionic can retain its process-wide trace_marker on the first pthread
-     * creation. Admit libc before measuring Shroot's exact FD balance. */
+void test_mount_publication(const char *base) {
+    /* Admit process-wide resources before measuring transaction ownership:
+     * Bionic's first pthread can open trace_marker, and the first SCM_RIGHTS
+     * transfer can acquire a persistent descriptor channel for this table. */
     pthread_t initialized;
     assert(!pthread_create(&initialized,NULL,thread_runtime,NULL));
     assert(!pthread_join(initialized,NULL));
-    stream_transactions(); topology_order(); placement_lookup();
-    /* EVENT_WAIT: full-limit graph transfer/copy plus failure injection. The
-     * capacity stress case now exercises 4096 real mounts, not 512. */
+    int probe=memfd_create("mount-right",MFD_CLOEXEC);
+    assert(probe>=0 && md_fs_rights_transferable(&probe,1)==MD_RIGHTS_TRANSFERABLE);
+    assert(!close(probe));
+    stream_transactions(); stream_replacement(); bounded_update(base);
+    private_publication(base); initial_pivot(base); provider_pins(base);
+}
+void test_mount_graph(const char *base) {
+    test_mount_publication(base); topology_order(); placement_lookup();
+    /* EVENT_WAIT: full-limit graph transfer/copy plus failure injection. */
     alarm(300); char model[PATH_MAX], peers[PATH_MAX];
     path(model,base,"graph-model"); path(peers,base,"graph-peers");
     assert(!mkdir(model,0700) && !mkdir(peers,0700));
-    models(model); deep_mount_paths(base); sizes(base); unordered(base); indexed_updates(base); updates(base); private_publication(base);
+    models(model); deep_mount_paths(base); sizes(base); unordered(base); indexed_updates(base); updates(base);
     retirement(base,0); retirement(base,1); processes(peers); provider_paths(base); provider_delegation(base);
     batch_attachments(base); host_projections(base);
-    initial_pivot(base); removed_points(base); branch_reconciliation(base); subtree_ancestry(base);
+    removed_points(base); branch_reconciliation(base); subtree_ancestry(base);
     unlinked_propagation(base); propagation_stack(base); propagation(base); alarm(0);
 }

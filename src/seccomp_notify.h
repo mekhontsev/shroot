@@ -33,6 +33,11 @@ struct md_seccomp_notification_kernel {
     /* Captured target table and close credentials, not the listener's opener. */
     struct md_fd_origins *files;
     const struct md_identity *identity;
+    /* A checked receiver observes the committed result before returning to
+     * the guest. Its owner releases the exact kernel wait after installation;
+     * an ordinary notification must leave this callback unset. */
+    void (*wake_checked)(void *,int listener,uint64_t id,int fd);
+    void *wait;
 };
 int md_seccomp_notify_begin_kernel(struct md_seccomp_notify *,unsigned pid,const struct md_pid_identity *,
     const struct seccomp_data *,const struct md_seccomp_notification_kernel *,struct md_seccomp_notification **);

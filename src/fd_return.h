@@ -13,7 +13,7 @@ struct md_fd_return {
     struct md_fd_delivery delivery;
     struct md_fd_table_observation *observation;
     struct md_fd_origin_update update;
-    int source, endpoint, number, offered, admission, checking, observation_directory;
+    int source, endpoint, number, offered, admission, checking, observation_directory, confirmed;
     const int *vector;
     unsigned count;
     uint64_t request;
@@ -43,7 +43,8 @@ int md_fd_return_vector_begin(struct md_fd_return *, struct md_fd_origins *,
 /* Owner-loop progress only. ADMIT requests one atomic channel installation;
  * READY means the packet is queued for a single nonblocking task-local receive. */
 int md_fd_return_progress(struct md_fd_return *, struct md_resource_wakeup *);
-int md_fd_return_install(struct md_fd_return *, int listener, uint64_t notification);
+struct md_fd_channel_gate;
+int md_fd_return_install(struct md_fd_return *,const struct md_fd_channel_gate *);
 int md_fd_return_observed(struct md_fd_return *, const struct md_fd_channel_observation *);
 /* Scalar result FD, vector success (zero), or errno. Vector native output errors
  * survive even when some rights were installed and their origins published.

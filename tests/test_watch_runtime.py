@@ -7,7 +7,7 @@ from pathlib import Path
 import shlex
 import uuid
 from kernel_profile import KernelProfile
-from fixture_executor import FixtureExecutor
+from fixture_executor import FixtureExecutor, filter_observer_prefix
 
 
 def main():
@@ -73,7 +73,7 @@ def main():
             command("timeout 60 " + executable(name))
         command("timeout 30 " + executable('service') + " --import "
                 + directory + "/rootfs " + directory + "/store --preserve-ownership")
-        observe = executable('capabilities') + " --observe-filters "
+        observe = shlex.join(filter_observer_prefix(executor)) + ' '
         output = command("timeout 60 " + observe + runner + " --statistics --store "
                 + directory + "/store --home /tmp --cwd / -- /bin/watch /tmp/test")
         assert "MD_SUPERVISOR " in output, "Supervisor statistics are missing"

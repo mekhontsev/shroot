@@ -28,7 +28,7 @@ def main():
             remote = suite.base + '/' + target
             suite.upload(local, remote)
             assert suite.command(['sha256sum', remote], quiet=True).split()[0] == digest
-            suite.command(['/system/bin/sh', '-c', 'cat ' + shlex.quote(remote) + ' | '
+            suite.command([suite.executor.shell, '-c', 'cat ' + shlex.quote(remote) + ' | '
                 + shlex.join(suite.run(args.store, '--', '/bin/sh', '-ec', 'cat > /tmp/' + target))], timeout=240)
         suite.command(suite.run(args.store, '--env', 'DEBIAN_FRONTEND=noninteractive', '--', '/bin/sh', '-ec', '''
 . /etc/os-release

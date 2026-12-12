@@ -136,6 +136,16 @@ int main(void) {
     compare(-1,"dir/file",O_RDONLY);
     struct open_how unsupported={.flags=O_RDONLY,.resolve=RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS};
     assert(md_host_open_resolved(directory,"dir/file",&unsupported)==-EOPNOTSUPP);
+    struct open_how leaf={.flags=O_RDONLY|O_DIRECTORY|O_NOFOLLOW,.resolve=RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS};
+    long named=md_host_open_resolved(directory,"./dir",&leaf);
+    assert(named>=0 && (fcntl(named,F_GETFL)&O_NOFOLLOW)); close(named);
+    leaf.flags=O_RDONLY|O_NOFOLLOW;
+    assert(md_host_open_resolved(directory,"linkfile",&leaf)==-ELOOP);
+    leaf.flags=O_RDONLY;
+    assert(md_host_open_resolved(directory,"missing",&leaf)==-ENOENT);
+    assert(md_host_open_resolved(directory,"linkfile",&leaf)==-EOPNOTSUPP);
+    leaf.resolve|=RESOLVE_NO_XDEV; leaf.flags|=O_NOFOLLOW;
+    assert(md_host_open_resolved(directory,"dir",&leaf)==-EOPNOTSUPP);
     const unsigned scopes[]={RESOLVE_BENEATH,RESOLVE_IN_ROOT,RESOLVE_NO_XDEV,
         RESOLVE_BENEATH|RESOLVE_NO_XDEV|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS};
     const char *self[]={".","./","././"};

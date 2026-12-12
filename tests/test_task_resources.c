@@ -552,8 +552,14 @@ static void ipc_mount_lifetime(void) {
         struct md_identity id=md_identity_new(0,0);
         struct md_task_resources task; assert(!md_resources_init(&task,NULL));
         struct md_task_registry *registry=md_task_registry_create(); assert(registry);
+        int baseline=descriptors();
         struct md_mqueue_view *view=md_ipc_namespace_queues(task.ipc,parent); assert(view);
         assert(view==md_ipc_namespace_queues(task.ipc,parent));
+        int root=md_mqueue_open_root(view); assert(root>=0);
+        struct stat original;
+        assert(!fstat(root,&original) && S_ISDIR(original.st_mode));
+        assert(!close(root));
+        assert(descriptors()==baseline+1); /* Only the private storage lease. */
         assert(!md_ipc_namespace_active(task.ipc));
         assert(!md_task_registry_publish(registry,getpid(),getpid(),&id,&task));
         struct md_task_snapshot snapshot;
@@ -562,9 +568,20 @@ static void ipc_mount_lifetime(void) {
         md_task_registry_forget(registry,getpid());
         md_task_registry_destroy(registry);
         assert(!md_resources_release(&task));
-        struct stat st;
-        assert(!md_mqueue_stat(view,md_mqueue_root(view),&st) && st.st_size==40);
         assert(md_ipc_namespace_queues(snapshot.ipc,-1)==view);
+        root=md_mqueue_open_root(view); assert(root>=0);
+        struct stat st;
+        assert(!md_mqueue_stat(view,root,&st) && st.st_size==40);
+        assert(st.st_dev==original.st_dev && st.st_ino==original.st_ino);
+        if (!i) {
+            int storage=openat(root,"..",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(storage>=0);
+            assert(!renameat(storage,"mqueue",storage,"original"));
+            assert(!mkdirat(storage,"mqueue",0700));
+            assert(md_mqueue_open_root(view)==-ESTALE);
+            assert(!md_mqueue_stat(view,root,&st) && st.st_size==40);
+            assert(!close(storage));
+        }
+        assert(!close(root));
         md_task_snapshot_release(&snapshot);
         md_identity_release(&id);
         assert(descriptors()==before);
@@ -613,6 +630,7 @@ void test_socket_filter(void);
 void test_network_ethernet(void);
 void test_network_tc(void);
 void test_network_endpoint(void);
+void test_network_multicast(void);
 void test_network_nft(void);
 void test_network_launch(void);
 void test_network_loopback(void);
@@ -713,7 +731,7 @@ int main(int argc,char **argv) {
         {"registry",test_task_registry_exit},{"network",test_network_model},
         {"route",test_network_route},{"route-lifetimes",test_network_route_lifetimes},
         {"socket-filter",test_socket_filter},{"ethernet",test_network_ethernet},
-        {"tc",test_network_tc},{"endpoint",test_network_endpoint},
+        {"tc",test_network_tc},{"endpoint",test_network_endpoint},{"multicast",test_network_multicast},
         {"nft",test_network_nft},{"launch",test_network_launch},{"private-loopback",test_network_loopback},
         {"ipv6",test_network_ipv6},{"tun",test_network_tun},{"ownership",ownership}};
     unsigned executed=0;

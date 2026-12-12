@@ -85,6 +85,7 @@ int main(int argc,char **argv) {
     assert(!epoll_ctl(ep,EPOLL_CTL_ADD,fd,&event));
     if (filtered) sandbox();
     epoll_custody();
+    int pwait2=1;
     struct timespec start,end; assert(!clock_gettime(CLOCK_MONOTONIC,&start));
     for (unsigned i=0;i<10000;++i) {
         struct pollfd p={fd,POLLIN,0};
@@ -92,14 +93,21 @@ int main(int argc,char **argv) {
         assert(syscall(SYS_ppoll,&p,1,&zero,NULL,8)==1 && p.revents==POLLIN);
         assert(syscall(SYS_epoll_pwait,ep,&out,1,0,NULL,8)==1);
         assert(out.events==EPOLLIN && out.data.u64==event.data.u64);
-        assert(syscall(SYS_epoll_pwait2,ep,&out,1,&zero,NULL,8)==1);
-        assert(out.events==EPOLLIN && out.data.u64==event.data.u64);
+        if (pwait2) {
+            long result=syscall(SYS_epoll_pwait2,ep,&out,1,&zero,NULL,8);
+            if (!i && result==-1 && errno==ENOSYS) {
+                pwait2=0;
+            } else {
+                assert(result==1 && out.events==EPOLLIN && out.data.u64==event.data.u64);
+            }
+        }
         fd_set read; FD_ZERO(&read); FD_SET(fd,&read);
         assert(syscall(SYS_pselect6,fd+1,&read,NULL,NULL,&zero,NULL)==1 && FD_ISSET(fd,&read));
     }
     assert(!clock_gettime(CLOCK_MONOTONIC,&end));
     close(fd); close(ep);
     uint64_t ns=(end.tv_sec-start.tv_sec)*UINT64_C(1000000000)+end.tv_nsec-start.tv_nsec;
-    printf("PASS native wait fast paths filtered=%d iterations=10000 elapsedNs=%llu\n",filtered,(unsigned long long)ns);
+    printf("PASS native wait fast paths filtered=%d iterations=10000 epoll_pwait2=%s elapsedNs=%llu\n",
+           filtered,pwait2 ? "ready" : "ENOSYS",(unsigned long long)ns);
     return 0;
 }

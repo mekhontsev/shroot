@@ -226,8 +226,10 @@ catalog record cannot retarget them. No switching command, snapshot catalog,
 process checkpoint or cross-store transaction engine is implemented now.
 
 Each retained view selects its own root and physical-to-logical inode mapping.
-Different views can share a native body without aliasing their logical metadata;
-copy-up retains old descriptor identity within the originating view. Roots in
+Different views can share a native body without aliasing their logical metadata.
+Copying metadata between two views of the same prepared body does not change
+its host permissions. Copy-up retains old descriptor identity within the originating
+view. Roots in
 the same store share one SQLite transaction and one short-lived object-directory
 gate. There is no second database journal for projection publication.
 Projection roots carry independent kernel leases through local references and
@@ -488,6 +490,16 @@ resolving the leaf again. Mount policy, logical metadata, executable-catalogue
 projection and caller credentials remain authoritative. Operations returning
 objects or changing names still retain their normal descriptor/dentry custody.
 
+On an ordinary native bind, a terminal stat or exclusive-create collision needs
+only the attributes of the named entry. Looking up `.` for traversal or stat
+checks directory search permission without reopening the directory. A regular
+file used as a path prefix is rejected without opening it; links and guest
+mount points still go through namespace resolution. Rename and unlink use the retained
+parent and name; neither needs to open the child. Explicit no-follow timestamp
+and ownership changes can use that same entry. Mount crossings,
+special providers and operations that require the selected object's descriptor
+keep their normal lookup and policy checks.
+
 Base-store paths use the inode walker even after dynamic mounts. A compact
 native-identity filter, derived from the mount placement index, rejects only
 possible crossings; exact lookup confirms each hit. A confirmed crossing
@@ -549,9 +561,12 @@ nodes and child-directory default ACLs. ACL mutations copy up before native
 metadata changes, preserving sealed lower bodies. The backing filesystem never
 receives guest-user ACLs or executable kernel file capabilities.
 
-Ordinary xattr bytes remain on the backing inode. Their preparation uses the
-same logical permission authority, including ACL masks and sticky-directory
-ownership, and returns a retained descriptor after any required copy-up.
+Ordinary xattr bytes remain on the backing inode. Named operations within the
+store resolve the name and check guest permissions in the same transaction;
+a write copies up the object before changing its attributes. A metadata query
+does not open a file merely to obtain its attributes. Descriptor operations
+retain the selected object. Cross-provider requests use the mount owner's
+resolution, and ACLs and file capabilities use their typed operations.
 Kernel/LSM restrictions still apply; virtual root cannot bypass Android's
 attribute restrictions. Attribute listing does not require file-read access.
 

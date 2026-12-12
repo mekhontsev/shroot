@@ -249,6 +249,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
     parser.add_argument('environment')
+    parser.add_argument('--store', help='Existing store accessible to the selected executor; required for local runs')
     parser.add_argument('--output', type=Path)
     add_machine_entry_argument(parser)
     KernelProfile.add_argument(parser)
@@ -257,7 +258,7 @@ def main():
     target = '/tmp/md-vxlan-' + suite.report['id']
     created = False
     try:
-        prefix = suite.guest(suite.installed_environment(args.environment)['store'], '--user', '0:0')
+        prefix = suite.guest(suite.installed_environment(args.environment, args.store)['store'], '--user', '0:0')
         suite.upload(Path(__file__), suite.base + '/test.py')
         suite.command(prefix + ['--', '/bin/mkdir', target])
         created = True

@@ -165,7 +165,8 @@ int domain_ioctl(struct thread *t,const struct seccomp_data *call,struct user_pt
     if (descriptor_network_owner(policy)) { execution_begin(t,call,r,"network-call-mask"); return 1; }
     if (policy&MD_DISPATCH_OFFLINE_SOCKET) { return_value(t,r,-ENOTTY); return 1; }
     unsigned command=(unsigned)call->args[1];
-    if (md_terminal_attributes_command(command) || md_pidfd_namespace_command(command)
+    if (md_terminal_identity_command(command) || md_terminal_attributes_command(command)
+            || md_pidfd_namespace_command(command)
             || md_filesystem_ioctl_command(command)) {
         execution_begin(t,call,r,"descriptor-ioctl-mask"); return 1;
     }
@@ -176,6 +177,7 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
     /* Descriptor-table ioctls retain native validation and FD bookkeeping;
      * a managed/offline socket does not give them network semantics. */
     if (nr==SYS_ioctl && (cookie==MD_INTERCEPT_FD || cookie==MD_INTERCEPT_PROC)) return 0;
+    if (nr==SYS_fcntl && (unsigned)call->args[1]==F_GETFD && cookie==MD_INTERCEPT_FD) return 0;
     if (nr==SYS_pidfd_getfd && t->ready && t->phase==IDLE) {
         execution_begin(t,call,r,"descriptor-copy-mask"); return 1;
     }

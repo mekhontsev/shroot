@@ -155,6 +155,9 @@ struct md_control_file_ops {
     void *(*at)(void *,struct md_fs_anchor *);
     /* Borrowed placement, distinct from the native descriptor carrier. */
     struct md_fs_anchor *(*origin)(void *);
+    /* Immutable proc entry name, borrowed while the control is retained.
+     * The logical OFD, not its readiness carrier, owns pos and status flags. */
+    const char *(*proc_path)(void *);
     /* IO is controlled, but metadata, reopen and bind retain filesystem
      * authority through origin. Never substitute the descriptor carrier. */
     int filesystem_paths;

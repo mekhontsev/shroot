@@ -3,6 +3,15 @@
 
 #include "supervisor_thread.h"
 
+struct fd_copied_flags {
+    struct md_task_call call;
+    size_t count;
+    int exec;
+    int signal;
+    int number[];
+};
+void fd_copy_begin(struct thread *,enum md_task_call_boundary);
+int fd_copy_event(struct thread *,int status);
 void fd_discard(struct thread *t);
 int fd_copy_ordered(struct thread *,const struct md_fd_order *,int);
 int fd_capture_ordered(struct thread *,const struct md_fd_order *,const int *,unsigned,struct md_received_fds **);
@@ -28,7 +37,7 @@ void descriptors_buffer_control(struct thread *t,const struct supervisor_control
 int network_descriptor_call(long nr);
 int descriptor_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r, unsigned long cookie);
 int fd_capture_valid(const struct thread *t,const struct seccomp_data *call);
-int descriptors_native_exit(struct thread *t,pid_t pid);
+int descriptors_native_exit(struct thread *t);
 int descriptors_close_exit(struct thread *t,pid_t pid);
 
 #endif

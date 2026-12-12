@@ -444,9 +444,13 @@ long signal_process_next(struct thread *from,pid_t selector,int signal,pid_t aft
             || selector!=(pid_t)from->execution.request.args[0]
             || signal!=(int)from->execution.request.args[1]) return -EINVAL;
     if (signal<0 || signal>=NSIG) return -EINVAL;
-    pid_t group=selector==0 ? getpgid(from->tgid)
-        : selector < -1 && selector!=INT32_MIN ? native_pid(from,-selector) : 0;
-    if (selector!=-1 && group<=0) return -ESRCH;
+    pid_t group=0;
+    if (!selector) {
+        group=getpgid(from->tgid);
+        if (group<0) return -errno;
+    } else if (selector < -1) {
+        if (selector==INT32_MIN || !(group=native_pid(from,-selector))) return -ESRCH;
+    }
     struct signal_selection selection={.from=from,.selector=selector,.group=group,.after=after,.signal=signal};
     for (struct thread *to=threads;to;to=to->next) {
         if (!to->pid || to->pid!=to->tgid || !to->born) continue;
@@ -670,9 +674,9 @@ static void signal_descriptor_selected(struct thread *t,long error) {
     if (selected<0) signal_descriptor_selected(t,selected);
     if (selected) return;
     md_fd_origins_release_custody(&owner->publication);
-    md_fd_origins_finish(&owner->publication,(int)owner->descriptor_result);
-    if ((int)t->execution.request.args[0]>=0)
-        CHECK(!md_fd_origins_set_flags(t->resources.files,(int)owner->descriptor_result,owner->control.operation.descriptor_flags));
+    if ((int)t->execution.request.args[0]<0)
+        md_fd_origins_finish(&owner->publication,(int)owner->descriptor_result);
+    else md_fd_origins_adopt(&owner->publication,(int)owner->descriptor_result,owner->control.operation.descriptor_flags);
     if (owner->loan) {
         md_fd_loan_end(owner->loan->loan); md_fd_loan_release(owner->loan->loan);
         md_fd_origins_unpin(owner->loan->loan_table); free(owner->loan); owner->loan=NULL;

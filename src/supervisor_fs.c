@@ -32,6 +32,7 @@
 #include "linux_abi.h"
 #include "mount_namespace.h"
 #include "namespace_broker.h"
+#include "notification_result.h"
 #include "pending.h"
 #include "proc_file.h"
 #include "proc_paths.h"
@@ -86,7 +87,11 @@ static void direct_complete(struct thread *t,int error);
 int buffer_release(struct thread *t) {
     int error=md_buffer_release(&t->fs.buffer);
     /* Prepared input belongs to this lease, not to the next adapter call. */
-    if (!error) t->execution.prepared=0;
+    if (!error) {
+        if (t->fs.range.actor) md_fd_range_reader_close(&t->fs.range);
+        if (t->fs.range_archive) md_fd_range_archive_release(&t->fs.range_archive);
+        t->execution.prepared=0;
+    }
     return error;
 }
 
@@ -124,9 +129,7 @@ void adapter_discard(struct thread *t) {
     receive_discard(t);
     t->fs.return_waiting=0;
     CHECK(md_broker_result_finish(broker,t->pid,NULL)>=0);
-    CHECK(!md_fd_install_cancel(&t->proc.delivery));
-    md_fs_buffer_cancel(&t->proc.snapshot);
-    if (t->proc.image_fd>=0) { close(t->proc.image_fd); t->proc.image_fd=-1; }
+    proc_image_finish(t,-ECANCELED);
     if (t->control.mapping_fd>=0) { close(t->control.mapping_fd); t->control.mapping_fd=-1; }
     md_fs_buffer_cancel(&t->fs.call);
     if (t->capture) {
@@ -155,7 +158,7 @@ int read_string(pid_t pid, uintptr_t address, char *text, size_t capacity) {
 void export_begin(struct thread *t, const struct seccomp_notif *q) {
     CHECK(t->phase == IDLE || t->phase == DISPATCHING);
     t->metadata = (struct metadata_operation){.previous = t->phase, .request = *q,
-        .channel = -1, .descriptor = -1,
+        .channel = -1, .descriptor = -1, .installed_fd = -1,
         .output_size = q->data.nr == SYS_openat ? 0 : sizeof(struct stat),
         .output = q->data.args[q->data.nr == SYS_newfstatat ? 2 : 1]};
     t->phase = EXPORT_CANCEL;
@@ -220,6 +223,7 @@ void export_progress(struct thread *t) {
     if (md_fd_order_state(&op->files)!=MD_RESOURCE_ORDER_RUNNING) { retry_wait(t,RETRY_EXPORT); return; }
     int error=0;
     if (!op->transport) {
+        op->channel_confirmed=0;
         error=md_fd_origins_channel(op->files.table,&op->channel,&op->transport);
         if (error==-ESTALE) {
             error=md_fd_origins_channel_candidate(op->files.table,&op->channel,&op->transport);
@@ -240,11 +244,16 @@ void export_control(struct thread *t, const struct user_pt_regs *regs) {
     op->control=*regs;
     int error=-EINVAL;
     if ((t->phase==EXPORTING || t->phase==PROC_OPENING) && !op->waiting) {
-        if ((regs->regs[0]==MD_EXPORT_BEGIN || regs->regs[0]==MD_EXPORT_READY)
+        if (regs->regs[0]==MD_EXPORT_BEGIN
                 && !regs->regs[1] && !regs->regs[2] && !regs->regs[3] && !regs->regs[4]
                 && !op->checking) {
             error=0;
             if (!op->files.table) error=md_fd_order_begin(t->resources.files,&op->files,fd_wakeup);
+        } else if (regs->regs[0]==MD_EXPORT_READY && !regs->regs[1] && !regs->regs[2] && !regs->regs[3]
+                && !op->checking && op->capture.channel && md_fd_order_state(&op->files)==MD_RESOURCE_ORDER_RUNNING) {
+            int raw=(int)regs->regs[4];
+            if (raw<=0 && raw>=-4095)
+                error=raw && !op->channel_confirmed ? raw : op->channel>=0 ? 0 : -EPROTO;
         } else if (regs->regs[0]==MD_EXPORT_OBSERVED && op->checking
                 && md_fd_order_state(&op->files)==MD_RESOURCE_ORDER_RUNNING) {
             struct md_fd_channel_observation observation={.cookie=regs->regs[1],
@@ -297,7 +306,7 @@ static void export_finish(struct thread *t) {
         /* Same-site admission preceded this fixed-path call. Its descriptor
          * is the application's result, never a temporary adapter handle. */
         op->returned=op->saved; op->returned.regs[0]=sent;
-        if (sent>=0) CHECK(!md_fd_origins_close_range(op->files.table,sent,sent,0));
+        if (sent>=0) CHECK(!md_fd_origins_retire_slot(op->files.table,(int)sent,NULL));
         else op->error=(int)sent;
         store_next(t); return;
     }
@@ -376,12 +385,21 @@ void retained_result(struct thread *t, const struct seccomp_notif *q) {
         t->pid, q->data.nr, q->data.args[0], op->path, op->error,
         q->data.args[q->data.nr == SYS_openat ? 2 : 3]);
     if (!op->error && q->data.nr == SYS_openat) {
-        struct seccomp_notif_addfd add = {.id = q->id, .srcfd = fd,
-            .newfd_flags = (unsigned)q->data.args[2] & O_CLOEXEC,
-            .flags = SECCOMP_ADDFD_FLAG_SEND};
-        int result = ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD, &add);
-        if (result < 0) op->error = -errno;
-        else { close(fd); t->phase = EXPORT_RETURN; return; }
+        struct md_fd_install install={0};
+        CHECK(!md_fd_install_borrow(&install,&op->files,listener,q->id,fd,NULL,q->data.args[2]&O_CLOEXEC));
+        if (split_fd_delivery) CHECK(!md_fd_install_target(&install,0,0));
+        int result=md_fd_install_progress(&install);
+        CHECK(!install.retire_error && result!=MD_FD_INSTALL_WAIT);
+        close(fd); fd=-1;
+        if (result>=0 || result==MD_FD_INSTALL_CANCELLED) {
+            if (result>=0 && split_fd_delivery) {
+                /* The table mutation is final even if its scalar reply expires. */
+                op->installed_fd=result;
+                CHECK(md_notification_retire(listener,q->id,result)>=0);
+            }
+            t->phase=EXPORT_RETURN; return;
+        }
+        op->error=result;
     }
     if (fd >= 0) close(fd);
     struct seccomp_notif_resp reply = {.id = q->id, .error = op->error};
@@ -391,30 +409,43 @@ void retained_result(struct thread *t, const struct seccomp_notif *q) {
 
 void delegate_begin(struct thread *t, const struct seccomp_notif *q) {
     CHECK(t->phase == IDLE);
-    t->metadata = (struct metadata_operation){.request = *q, .descriptor = -1, .channel = -1};
+    t->metadata = (struct metadata_operation){.request = *q, .descriptor = -1, .channel = -1, .installed_fd = -1};
     t->phase = DELEGATE_CANCEL;
     tracee_request(t, PTRACE_INTERRUPT, NULL, NULL, "interrupt-delegation");
 }
 
 void buffer_setup(struct thread *t, const struct seccomp_notif *q) {
     size_t page=(size_t)getpagesize();
-    int readonly=q->data.args[2]==1;
+    int readonly=q->data.args[2]==MD_STARTUP_READONLY;
+    unsigned step=readonly ? BOOTSTRAP_READONLY : BOOTSTRAP_DATA;
     size_t size=readonly ? (sizeof(struct md_seccomp_image)+page-1)/page*page*MD_SECCOMP_IMAGE_SLOTS
         : (sizeof(union md_adapter_frame)+page-1)/page*page
             *(MD_ADAPTER_BUFFER_SLOTS+MD_ADAPTER_CONTROL_SLOTS+MD_ADAPTER_CHANNEL_SLOTS);
     struct seccomp_notif_resp reply={.id=q->id};
     if (!t->ready || t->entered || t->phase!=IDLE
-            || q->data.instruction_pointer!=RAW_GATE || q->data.args[1]!=size
-            || q->data.args[2]>1 || q->data.args[3] || q->data.args[4] || q->data.args[5]) reply.error=-EPERM;
-    else if (readonly) reply.error=md_memory_readonly_prepare(t->memory,MD_SECCOMP_IMAGE_SLOTS,sizeof(struct md_seccomp_image));
-    else reply.error=md_memory_buffers_prepare(t->memory,MD_ADAPTER_BUFFER_SLOTS+MD_ADAPTER_CHANNEL_SLOTS,sizeof(union md_adapter_frame),
-        offsetof(struct md_fs_buffer_frame,value),MD_ADAPTER_CONTROL_SLOTS);
-    if (!reply.error && !readonly) reply.error=md_buffers_partition_channels(md_memory_buffers(t->memory),MD_ADAPTER_CHANNEL_SLOTS);
+            || q->data.instruction_pointer!=RAW_GATE
+            || q->data.args[3] || q->data.args[4] || q->data.args[5]) reply.error=-EPERM;
+    else if (q->data.args[1]!=size || q->data.args[2]>MD_STARTUP_READONLY) reply.error=-EPERM;
+    else if (t->image.prepared_buffer && t->image.prepared_buffer!=step) reply.error=-EBUSY;
+    else if (!t->image.prepared_buffer) {
+        if (readonly) reply.error=md_memory_readonly_prepare(t->memory,MD_SECCOMP_IMAGE_SLOTS,sizeof(struct md_seccomp_image));
+        else {
+            reply.error=md_memory_buffers_prepare(t->memory,MD_ADAPTER_BUFFER_SLOTS+MD_ADAPTER_CHANNEL_SLOTS,sizeof(union md_adapter_frame),
+                offsetof(struct md_fs_buffer_frame,value),MD_ADAPTER_CONTROL_SLOTS);
+            if (!reply.error) reply.error=md_buffers_partition_channels(md_memory_buffers(t->memory),MD_ADAPTER_CHANNEL_SLOTS);
+        }
+        if (!reply.error) t->image.prepared_buffer=step;
+    }
     if (!reply.error) {
         struct seccomp_notif_addfd add={.id=q->id,.flags=SECCOMP_ADDFD_FLAG_SEND,
             .srcfd=md_buffers_fd(readonly ? md_memory_readonly_buffers(t->memory) : md_memory_buffers(t->memory)),.newfd_flags=O_CLOEXEC};
-        if (ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add)>=0) return;
-        reply.error=-errno;
+        /* Exec unshared the table. Bootstrap maps and closes this FD before
+         * application entry; an interrupted step owns its backing until replay. */
+        int fd=md_private_fd_publish(&t->image.bootstrap_fd,&split_fd_delivery,step,listener,add);
+        if (split_fd_delivery) md_broker_require_fd_checkpoint(broker);
+        if (fd>=0) { t->image.prepared_buffer=0; return; }
+        if (fd==-ENOENT) return;
+        reply.error=fd;
     }
     CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
 }
@@ -561,8 +592,13 @@ static void buffer_result_begin(struct thread *t,int direct) {
     if (direct || replay) for (unsigned i=0;i<6;++i) call.args[i]=t->execution.request.args[i];
     else call.args[0]=MD_FS_BUFFER_RESULT_ADMIT;
     unsigned flags=direct ? t->execution.request.args[2] : t->fs.open.flags;
-    CHECK(!md_broker_result_begin(broker,t->pid,&call,t->resources.files,
-        t->fs.open.fd,md_fs_buffer_open_object(&t->fs.open),flags&O_CLOEXEC));
+    int checked=md_broker_result_begin(broker,t->pid,&call,t->resources.files,
+        t->fs.open.fd,md_fs_buffer_open_object(&t->fs.open),flags&O_CLOEXEC);
+    CHECK(checked>=0);
+    if (checked && !direct && !replay) {
+        struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
+        ((struct md_fs_buffer_frame *)span.data)->transfer=MD_FS_BUFFER_CHECKED_ADDFD;
+    }
 }
 
 static void buffer_replay_request(const struct thread *t,uintptr_t pc,struct user_pt_regs *regs) {
@@ -710,7 +746,6 @@ int buffer_cleanup(struct thread *t) {
     md_fs_buffer_open_release(&t->fs.open);
     t->fs.result_replay=0;
     md_ipc_transport_close(&t->io.transport);
-    if (t->proc.image_fd>=0) { close(t->proc.image_fd); t->proc.image_fd=-1; }
     if (t->control.mapping_fd>=0) { close(t->control.mapping_fd); t->control.mapping_fd=-1; }
     t->fs.rights_delivered=0;
     return buffer_release(t);
@@ -752,11 +787,25 @@ void buffer_take(struct thread *t) {
     if (!error && query) {
         if (t->fs.request.command==MD_BUFFER_UTS) domain_buffer_control(t,&t->fs.request);
         else if (t->fs.request.command==MD_BUFFER_PROCESS_QUERY) task_buffer_control(t,&t->fs.request);
-        else if (t->fs.request.command==MD_BUFFER_CONTROL_IOCTL_LAYOUT) descriptors_buffer_control(t,&t->fs.request);
+        else if (t->fs.request.command==MD_BUFFER_CONTROL_IOCTL_LAYOUT || t->fs.request.command==MD_BUFFER_FD_RANGE)
+            descriptors_buffer_control(t,&t->fs.request);
         else io_buffer_control(t,&t->fs.request,NULL);
         return;
     }
     buffer_reply(t,error ? error : (long)address);
+}
+
+int buffer_stage_rights(struct thread *t,struct md_fs_buffer_open opened) {
+    struct md_buffer_span span;
+    int error=t->fs.open.fd>=0 ? -EBUSY : md_buffer_span(&t->fs.buffer,&span);
+    if (!error && span.size<sizeof(struct md_fs_buffer_frame)) error=-EINVAL;
+    if (error) { md_fs_buffer_open_release(&opened); return error; }
+    struct md_fs_buffer_frame *frame=span.data;
+    frame->reply=(struct md_fs_response){.delivery=MD_FS_REPLIED,.result={.fd=-1,
+        .selectors=md_fd_object_selectors(md_fs_buffer_open_object(&opened))}};
+    frame->transfer=MD_FS_BUFFER_RIGHTS;
+    t->fs.open=opened;
+    return 0;
 }
 
 void buffer_return_progress(struct thread *t) {
@@ -796,6 +845,9 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
     long result=-EINVAL;
     int snapshot=md_fs_buffer_snapshot_pending(t->fs.call);
     switch (control->command) {
+    case MD_FS_BUFFER_RESULT_SETTLE:
+        if (!control->args[1]) result=md_broker_result_interrupted(broker,t->pid,(long)control->args[0]);
+        break;
     case MD_FS_BUFFER_RESULT_REPLAY: {
         if (!t->fs.result_replay || t->phase!=DISPATCHING || t->fs.open.fd<0
                 || control->args[0] || control->args[1]) { result=-EPERM; break; }
@@ -835,6 +887,8 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
             md_debugger_traced(debugger,t->pid));
         if (!result) { adapter_progress(); return; }
         break;
+    case MD_FS_BUFFER_EXEC_RETAIN:
+        result=exec_images_retain(t,(int)control->args[0],(int)control->args[1]); break;
     case MD_FS_BUFFER_EXEC_CANCEL:
         if (control->args[0] || control->args[1] || (t->phase!=DISPATCHING && (t->phase!=IDLE || t->entered))) break;
         exec_images_release(t); result=0; break;
@@ -1112,10 +1166,14 @@ int fs_direct_exit(struct thread *t,pid_t pid) {
         long value;
         int delivered=md_broker_result_finish(broker,pid,&value);
         CHECK(delivered>=0);
-        if (!delivered) {
+        if (!delivered || delivered==MD_RESULT_INSTALLED) {
             struct user_pt_regs regs;
             if (!registers(pid,&regs)) return 1;
-            value=(long)regs.regs[0];
+            if (!delivered) value=(long)regs.regs[0];
+            else if ((long)regs.regs[0]!=value) {
+                regs.regs[0]=value;
+                if (!set_registers(pid,&regs)) return 1;
+            }
         }
         if (value==-EINTR || md_syscall_restarting(value)) {
             if (statistics) ++statistics->direct_retry;
@@ -1154,7 +1212,9 @@ int fs_export_exit(struct thread *t,pid_t pid) {
     if (t->phase == EXPORT_RETURN || t->phase == EXPORT_NOTIFY) {
         struct metadata_operation *op = &t->metadata;
         if (!registers(pid, &op->returned)) return 1;
-        if (t->phase == EXPORT_NOTIFY || (long)op->returned.regs[0] < 0)
+        if (t->phase==EXPORT_RETURN && op->installed_fd>=0)
+            op->returned.regs[0]=op->installed_fd;
+        else if (t->phase == EXPORT_NOTIFY || (long)op->returned.regs[0] < 0)
             op->error = (int)op->returned.regs[0];
         /* A newer policy can complete the replay without notifying us,
          * even with ERRNO|0. Preserve that result and leave output alone. */

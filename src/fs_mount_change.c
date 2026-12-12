@@ -24,13 +24,45 @@ int md_view_require_root(struct md_filesystem *fs,const struct md_view_location 
     if (!p->mount) return -EINVAL;
     /* The initial inode mount has no materialized source until relocation.
      * Its logical root identity is independent of path spelling and chroot. */
-    if (md_view_base(p->view,p->mount) && p->mount->source<0) {
+    if (md_view_base(p->view,p->mount) && !p->mount->source) {
         char id[33];
         int r=md_inode_object_id(fs->store,p->fd,id);
         return r ? r : strcmp(id,MDI_ROOT) ? -EINVAL : 0;
     }
     struct stat st;
     return fstat(p->fd,&st) ? -errno : md_view_same(&st,&p->mount->native) ? 0 : -EINVAL;
+}
+static int bind_source(const struct md_fs_request *q,unsigned index) {
+    return q->operation==MD_FS_OPEN_TREE ? !!(q->mode&OPEN_TREE_CLONE)
+        : index==1 && q->mode==MD_FS_MOUNT_BIND;
+}
+static int inherited_endpoint(const struct md_fs_request *q,unsigned index) {
+    const struct md_fs_anchor *origin=q->origin[index];
+    if (!q->path[index] || *q->path[index] || (origin && origin->view)) return 0;
+    if (bind_source(q,index)) return !q->control.ops;
+    if (origin) return 0;
+    if (q->operation==MD_FS_OPEN_TREE) return !q->control.ops;
+    if (q->mode==MD_FS_MOUNT_PIVOT) return index==1;
+    /* A policy change, removal or move source consumes no new endpoint. */
+    return !index && q->mode!=MD_FS_MOUNT_SETATTR && q->mode!=MD_FS_MOUNT_REMOUNT
+        && q->mode!=MD_FS_MOUNT_PROPAGATION && q->mode!=MD_FS_MOUNT_UMOUNT;
+}
+static int descriptor_operand(struct md_filesystem *fs,const struct md_fs_request *q,unsigned index,
+        struct md_view_location *out) {
+    int fd=q->directory[index];
+    const struct md_fs_anchor *origin=q->origin[index];
+    if (!inherited_endpoint(q,index) || (origin && origin->independent_path && fd==origin->fd))
+        return md_view_descriptor(fs,fd,origin,out);
+
+    /* Only a bind source can introduce an unknown external object. */
+    int r=md_view_descriptor_authority(fs,fd,origin,out);
+    if (r && !(r==-EXDEV && !origin && bind_source(q,index))) return r;
+    int flags=fcntl(fd,F_GETFL);
+    if (flags<0) return -errno;
+    int pin=md_view_path_pin(fd,0,flags&O_PATH);
+    if (pin<0) return -errno;
+    out->fd=pin;
+    return 0;
 }
 static int walk_operand(struct md_filesystem *fs, const struct md_fs_request *q, unsigned index,
         struct md_view_location *out,struct md_view_walk_pending **pending) {
@@ -45,14 +77,14 @@ static int walk_operand(struct md_filesystem *fs, const struct md_fs_request *q,
     if (pending && *pending) {
         r=md_view_walk_resume(fs,*pending,out,NULL);
         if (r!=MD_OPERATION_PENDING) { md_view_walk_destroy(*pending); *pending=NULL; }
-    } else if (!*q->path[index]) r=md_view_descriptor(fs,q->directory[index],q->origin[index],out);
+    } else if (!*q->path[index]) r=descriptor_operand(fs,q,index,out);
     else if (pending) r=md_view_walk_async(fs,q->directory[index],q->origin[index],q->path[index],follow,0,resolve,out,NULL,pending);
     else r=md_view_walk(fs,q->directory[index],q->origin[index],q->path[index],follow,0,resolve,out);
     if (r==-EREMOTE && fs->store->boundary) fs->store->boundary->operand=index;
     /* Legacy mount targets follow mounts above a retained dentry, including
      * proc-FD links and cwd after pivot_root(".", "."). FD-based mount APIs
      * instead name the selected mount itself, even when another covers it. */
-    if (!r && !clone && q->mode!=MD_FS_MOUNT_SETATTR && q->mode!=MD_FS_MOUNT_MOVE_FD)
+    if (!r && out->view && !clone && q->mode!=MD_FS_MOUNT_SETATTR && q->mode!=MD_FS_MOUNT_MOVE_FD)
         r=md_view_location_mountpoint(out);
     return r;
 }
@@ -71,6 +103,7 @@ static int operand(struct md_filesystem *fs, const struct md_fs_request *q, unsi
             if (out->parent<0) { int error=-errno; md_view_location_close(out); return error; }
         }
     }
+    if (!out->view) return 0;
     struct md_filesystem selected=*fs; selected.mounts=out->view;
     int recursive=q->operation==MD_FS_OPEN_TREE ? !!(q->mode&AT_RECURSIVE)
         : q->mode==MD_FS_MOUNT_SETATTR ? !!(q->flags&AT_RECURSIVE)
@@ -190,49 +223,65 @@ int md_view_mount_collect_detached(struct md_filesystem *fs) {
     if (!tree) return 0;
     if (md_mount_graph_foreign(fs->mounts)) return -EPERM;
     if (!atomic_load_explicit(&fs->mounts->detached_mounts,memory_order_acquire)) return 0;
-    unsigned retire[tree->count+1], order[tree->count+1];
+    unsigned order[tree->count+1], held=0;
+    uint16_t owner[tree->count+1];
+    unsigned char retire[tree->count+1];
     int leases[tree->count+1];
     memset(retire,0,sizeof(retire));
-    for (unsigned i=0;i<tree->count;++i) leases[i]=-1;
     int r=md_view_topology_order(fs->mounts,order);
     if (r) return r;
-    for (unsigned i=0;i<tree->count;++i) {
-        struct md_view_mount *m=&tree->mounts[i];
-        if (!m->id || !m->detached || atomic_load_explicit(&m->anchors,memory_order_relaxed)
+    /* A recursive open_tree keeps its children attached. They share the
+     * nearest detached root's lifetime; a separately detached child starts
+     * its own lifetime. Owner zero is the permanent namespace tree. */
+    for (unsigned n=0;n<=tree->count;++n) {
+        unsigned i=order[n];
+        const struct md_view_mount *m=md_view_mount_node(fs->mounts,i);
+        owner[i]=0;
+        if (!i || !m->id || m==fs->mounts->root) continue;
+        if (m->detached) {
+            owner[i]=(uint16_t)i;
+            retire[i]=1;
+        } else owner[i]=owner[md_view_mount_slot(fs->mounts,m->parent,tree->count)];
+        if (!retire[owner[i]]) continue;
+        if (atomic_load_explicit(&m->anchors,memory_order_relaxed)
                 || (fs->native_root && fs->native_root->mount==m)
-                || md_domain_mount_root_used(fs->mounts,m->id)) continue;
-        r=md_mount_graph_exclude(fs->mounts,m,&leases[i]);
-        if (r==-EBUSY) { r=0; continue; }
-        if (r) break;
-        retire[i+1]=1;
+                || md_domain_mount_root_used(fs->mounts,m->id)) retire[owner[i]]=0;
     }
-    /* A retained child keeps its ancestors, including a detached subtree.
-     * Independent OFD leases exclude new foreign origins until publication. */
+    /* Foreign origins lease individual slots, including attached children.
+     * Exclude new origins through publication only for locally idle trees. */
+    if (fs->mounts->graph) for (unsigned n=0;n<=tree->count;++n) {
+        unsigned i=order[n];
+        if (!retire[owner[i]]) continue;
+        r=md_mount_graph_exclude(fs->mounts,md_view_mount_node(fs->mounts,i),&leases[held]);
+        if (r==-EBUSY) { retire[owner[i]]=0; r=0; continue; }
+        if (r) break;
+        ++held;
+    }
+    /* A retained detached child or relocated base also pins its ancestors. */
     for (unsigned n=tree->count+1;n;--n) {
         unsigned i=order[n-1];
-        struct md_view_mount *m=md_view_mount_node(fs->mounts,i);
-        if (!retire[i] && m->parent) {
-            unsigned parent=md_view_base(fs->mounts,m->parent) ? 0
-                : (unsigned)(m->parent-tree->mounts)+1;
-            retire[parent]=0;
-        }
+        if (owner[i]!=i || retire[i]) continue;
+        const struct md_view_mount *m=md_view_mount_node(fs->mounts,i);
+        if (m->parent) retire[owner[md_view_mount_slot(fs->mounts,m->parent,tree->count)]]=0;
     }
     unsigned count=0;
-    for (unsigned i=0;i<tree->count;++i) count+=!!retire[i+1];
+    for (unsigned i=1;i<=tree->count;++i) count+=retire[owner[i]];
     struct md_view_mount *next=NULL;
     if (!r && count) {
         next=calloc(tree->count,sizeof(*next));
         if (!next) r=-ENOMEM;
         else {
             memcpy(next,tree->mounts,tree->count*sizeof(*next));
-            for (unsigned i=0;i<tree->count;++i) if (retire[i+1])
-                next[i]=(struct md_view_mount){.source=-1,.target=-1,.detached=1,.generation=next[i].generation};
+            for (unsigned i=0;i<tree->count;++i) if (retire[owner[i+1]])
+                next[i]=(struct md_view_mount){.detached=1,.generation=next[i].generation};
         }
     }
     if (!r && count) r=publish(fs,0,next,tree->count);
-    if (!r) for (unsigned i=0;i<tree->count;++i)
-        if (retire[i+1]) md_view_mount_forget(tree,&tree->mounts[i]);
-    for (unsigned i=0;i<tree->count;++i) if (leases[i]>=0) close(leases[i]);
+    if (!r && count) for (unsigned n=tree->count+1;n;--n) {
+        unsigned i=order[n-1];
+        if (retire[owner[i]]) md_view_mount_forget(tree,md_view_mount_node(fs->mounts,i));
+    }
+    while (held) close(leases[--held]);
     free(next);
     if (!r) md_fs_storage_prune(fs->storage);
     if (!r) {
@@ -242,17 +291,35 @@ int md_view_mount_collect_detached(struct md_filesystem *fs) {
     }
     return r;
 }
-static int prepare(struct md_view_mount *out, int source, int target,
-        struct md_view_mount *parent, enum md_mount_backing backing,
+struct mount_paths {
+    int source,target;
+    const struct md_mount_source *input;
+    struct stat native,guest;
+};
+static int inspect_paths(struct mount_paths *paths,int source,int target) {
+    paths->source=source; paths->target=target; paths->input=NULL;
+    if (fstat(source,&paths->native)) return -errno;
+    if (source==target) paths->guest=paths->native;
+    else if (fstat(target,&paths->guest)) return -errno;
+    return 0;
+}
+static int prepare(struct md_mount_namespace *view,struct md_view_mount *out,
+        const struct mount_paths *paths,const struct md_view_mount *origin,
+        struct md_view_mount *parent,enum md_mount_backing backing,
         struct md_inode_lifetime *storage, unsigned policy) {
-    *out=(struct md_view_mount){.source=-1,.target=-1,.parent=parent,.backing=backing,
+    *out=(struct md_view_mount){.parent=parent,.backing=backing,
+        .native=paths->native,.guest=paths->guest,
         .generation=out->generation+1,
         .storage=md_inode_lifetime_retain(storage)};
     atomic_init(&out->anchors,0);
     int r=md_mount_policy_set(&out->policy,policy);
-    if (!r && (out->source=fcntl(source,F_DUPFD_CLOEXEC,3))<0) r=-errno;
-    if (!r && (out->target=fcntl(target,F_DUPFD_CLOEXEC,3))<0) r=-errno;
-    return r ? r : md_view_mount_admit(out,NULL);
+    if (!r && !out->generation) r=-EOVERFLOW;
+    if (!r) r=paths->input ? md_mount_source_pin(&out->source,paths->input)
+        : md_mount_endpoint_copy(&out->source,view,origin,paths->source,&out->native);
+    /* A detached tree has no distinct covered location until it is moved. */
+    if (!r && paths->source==paths->target) out->target=md_mount_endpoint_retain(out->source);
+    else if (!r) r=md_mount_endpoint_copy(&out->target,view,parent,paths->target,&out->guest);
+    return r ? r : md_mount_id_allocate(&out->id);
 }
 static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
         struct md_view_location *target,struct md_view_mount **out,const struct md_view_location *resolved) {
@@ -278,28 +345,22 @@ static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
             }
         }
     }
-    if (!r && !native_source && q->path[input] && !*q->path[input] && (!q->origin[input] || !q->origin[input]->view)) {
-        struct md_view_object *object=NULL;
-        int found=q->origin[input] ? -EXDEV : md_view_identity(fs,q->directory[input],&object);
-        if (q->origin[input]) r=md_view_anchor_check(fs,q->directory[input],q->origin[input]);
-        char inode[33];
-        if (found==-EXDEV) found=md_inode_object_id(fs->store,q->directory[input],inode);
-        if (found==-EXDEV) {
-            source.fd=fcntl(q->directory[input],F_DUPFD_CLOEXEC,3);
-            if (source.fd<0) r=-errno;
-            else native_source=1;
-            if (!r) r=md_mount_native_policy(source.fd,&policy);
-        } else if (found) r=found;
-    }
     if (!r && !native_source) {
         r=operand(fs,q,input,&source,resolved);
-        if (!r) policy=md_mount_policy_flags(source.mount ? &source.mount->policy : &source.view->base.policy);
+        if (r) { md_view_location_close(&source); return r; }
+        if (!source.view) {
+            if (!inherited_endpoint(q,input)) r=-EXDEV;
+            else {
+                native_source=1;
+                r=md_mount_native_policy(source.fd,&policy);
+            }
+        } else policy=md_mount_policy_flags(source.mount ? &source.mount->policy : &source.view->base.policy);
         if (!r && source.mount) file=md_control_file_retain(source.mount->file);
         if (!r && source.mount && source.mount->links.unbindable) r=-EINVAL;
         if (!r && source.mount && md_mount_links_foreign(&source.mount->links)) r=-EXDEV;
     }
     if (!r && md_view_file_cycle(file,fs->mounts)) r=-EINVAL;
-    struct md_view_mount next={.source=-1,.target=-1};
+    struct mount_paths paths;
     struct md_provider_tree *devices=NULL;
     int shared=-1;
     struct md_inode_lifetime *shared_store=NULL;
@@ -322,8 +383,14 @@ static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
             }
         }
     }
-    if (!r && (fstat(source.fd,&next.native) || (target && fstat(target->fd,&next.guest)))) r=-errno;
-    if (!r && target && !!S_ISDIR(next.native.st_mode)!=!!S_ISDIR(next.guest.st_mode)) r=-ENOTDIR;
+    int device_fd=-1;
+    if (!r && devices) {
+        device_fd=openat(md_provider_tree_root(devices),".",O_PATH|O_DIRECTORY|O_CLOEXEC);
+        if (device_fd<0) r=-errno;
+    }
+    int source_fd=devices ? device_fd : source.fd;
+    if (!r) r=inspect_paths(&paths,source_fd,target ? target->fd : source_fd);
+    if (!r && !!S_ISDIR(paths.native.st_mode)!=!!S_ISDIR(paths.guest.st_mode)) r=-ENOTDIR;
     if (!r && !fs->mounts->tree) {
         fs->mounts->tree=md_view_tree_new();
         if (!fs->mounts->tree) r=-ENOMEM;
@@ -351,13 +418,12 @@ static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
             if (fstatfs(source.fd,&type)) r=-errno;
             else if (type.f_type==PROC_SUPER_MAGIC) backing=MD_MOUNT_PROC;
         }
-        int device_fd=devices ? openat(md_provider_tree_root(devices),".",O_PATH|O_DIRECTORY|O_CLOEXEC) : -1;
-        int source_fd=devices ? device_fd : source.fd;
-        if (!r) r=devices && device_fd<0 ? -errno : prepare(&pending[root_slot],source_fd,target ? target->fd : source_fd,target ? target->mount : NULL,
+        if (!r) r=prepare(fs->mounts,&pending[root_slot],&paths,
+            devices || native_source || inherited_endpoint(q,input) ? NULL : source.mount,
+            target ? target->mount : NULL,
             backing,
             !devices && source.mount ? source.mount->storage : NULL,
             policy);
-        if (device_fd>=0) close(device_fd);
         pending[root_slot].detached=!target;
         if (!r && devices) pending[root_slot].provider=md_provider_tree_retain(devices);
         if (!r && source.mount && !devices) {
@@ -371,6 +437,7 @@ static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
         }
         if (!r) pending[root_slot].file=md_control_file_retain(file);
     }
+    if (device_fd>=0) close(device_fd);
     int shared_slot=-1;
     if (!r && shared>=0) {
         shared_slot=md_view_mount_vacant(pending,&count);
@@ -380,7 +447,8 @@ static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
             int covered=openat(md_provider_tree_root(devices),"shm",O_PATH|O_DIRECTORY|O_CLOEXEC);
             if (covered<0) r=-errno;
             else {
-                r=prepare(&pending[shared_slot],shared,covered,&tree->mounts[root_slot],
+                r=inspect_paths(&paths,shared,covered);
+                if (!r) r=prepare(fs->mounts,&pending[shared_slot],&paths,source.mount,&tree->mounts[root_slot],
                     MD_MOUNT_INODE,shared_store,policy);
                 close(covered);
             }
@@ -392,7 +460,7 @@ static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
         struct md_filesystem selected=*fs; selected.mounts=source.view;
         r=md_view_mount_reconcile_branch(&selected,m);
         if (r || m->detached) continue;
-        int found=beneath(fs,m->target,&source);
+        int found=beneath(fs,md_mount_fd(m->target),&source);
         if (found) r=found<0 ? found : -EINVAL;
     }
     unsigned nodes=native_source ? 0 : original ? original->count+1 : 1;
@@ -402,15 +470,15 @@ static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
     if (q->flags&MS_REC) for (unsigned n=0;!r && n<nodes;++n) {
         unsigned i=order[n];
         struct md_view_mount *m=md_view_mount_node(source.view,i);
-        if (!m->id || m->source<0 || m->detached || m==source.mount || m->links.unbindable) continue;
+        if (!m->id || !m->source || m->detached || m==source.mount || m->links.unbindable) continue;
         unsigned parent=(unsigned)root_slot;
         if (m->parent==source.mount) {
-            int found=beneath(fs,m->target,&source);
+            int found=beneath(fs,md_mount_fd(m->target),&source);
             if (found<0) { r=found; break; }
             if (!found) continue;
             if (devices) {
                 struct md_view_location memory=source; memory.fd=shared;
-                found=beneath(fs,m->target,&memory);
+                found=beneath(fs,md_mount_fd(m->target),&memory);
                 if (found<0) { r=found; break; }
                 if (!found) continue;
                 parent=(unsigned)shared_slot;
@@ -425,7 +493,7 @@ static int bind(struct md_filesystem *fs, const struct md_fs_request *q,
         int slot=md_view_mount_vacant(pending,&count);
         if (slot<0) { r=slot; break; }
         included[i]=(unsigned)slot+1; slots[prepared++]=(unsigned)slot;
-        r=md_view_mount_clone(&pending[slot],m,m->target,&tree->mounts[parent]);
+        r=md_view_mount_clone(&pending[slot],m,&tree->mounts[parent],pending[slot].generation+1);
         if (!target) md_mount_links_release(&pending[slot].links);
         if (!r && md_view_file_cycle(m->file,fs->mounts)) r=-EINVAL;
     }
@@ -459,7 +527,7 @@ static void clone_tree(struct md_filesystem *fs,const struct md_fs_request *q,
     int cloned=q->mode&OPEN_TREE_CLONE;
     if (!r && cloned) {
         r=bind(fs,&clone,NULL,&mount,resolved);
-        if (!r) selected=(struct md_view_location){.view=fs->mounts,.mount=mount,.fd=mount->source,.parent=-1};
+        if (!r) selected=(struct md_view_location){.view=fs->mounts,.mount=mount,.fd=md_mount_fd(mount->source),.parent=-1};
     } else if (!r) r=operand(fs,q,0,&selected,resolved);
     if (!r && (attr.attr_set || attr.attr_clr || attr.propagation)) {
         /* Attributes commit in the same worker operation, before the opened
@@ -469,10 +537,10 @@ static void clone_tree(struct md_filesystem *fs,const struct md_fs_request *q,
         r=selected.view!=fs->mounts ? -EINVAL : attributes(fs,&change,&selected,&attr);
     }
     if (!r) {
-        result->fd=fcntl(selected.fd,F_DUPFD_CLOEXEC,3);
+        result->fd=md_view_path_pin(selected.fd,0,out->reopens_path);
         if (result->fd<0) r=-errno;
-        else {
-            md_view_capture(fs,selected.view,selected.mount,result,out);
+        if (!r) {
+            md_view_capture_open(fs,selected.view,selected.mount,result,out,O_PATH);
             r=result->error;
         }
     }
@@ -496,16 +564,6 @@ int md_view_attach_sources(struct md_filesystem *fs,const struct md_mount_attach
     }
     int r=first ? md_view_mount_reconcile_branch(fs,first->mount) : 0;
     if (!r) r=collect_admission(fs);
-    if (!r) md_startup_enter(fs->startup,"mount descriptor validation");
-    for (unsigned i=0;!r && i<number;++i) {
-        const struct md_mount_source *source=items[i].source;
-        const struct md_view_location *target=items[i].target;
-        struct stat st;
-        if (fstat(source->fd,&st)) { r=-errno; break; }
-        mode_t mode=st.st_mode;
-        if (target && fstat(target->fd,&st)) r=-errno;
-        if (!r) r=md_view_attachment_types(mode,st.st_mode);
-    }
     if (r) return r;
     if (!r && !fs->mounts->tree) {
         fs->mounts->tree=md_view_tree_new();
@@ -521,12 +579,18 @@ int md_view_attach_sources(struct md_filesystem *fs,const struct md_mount_attach
     for (unsigned i=0;!r && i<number;++i) {
         int slot=md_view_mount_vacant(pending,&count);
         if (slot<0) { r=slot; break; }
-        slots[prepared++]=(unsigned)slot;
-        md_startup_enter(fs->startup,"mount descriptor retention");
         const struct md_mount_source *source=items[i].source;
         const struct md_view_location *target=items[i].target;
+        struct mount_paths paths;
+        md_startup_enter(fs->startup,"mount descriptor validation");
+        r=inspect_paths(&paths,source->fd,target ? target->fd : source->fd);
+        paths.input=source;
+        if (!r) r=md_view_attachment_types(paths.native.st_mode,paths.guest.st_mode);
+        if (r) break;
+        slots[prepared++]=(unsigned)slot;
+        md_startup_enter(fs->startup,"mount descriptor retention");
         struct md_view_mount *mount=&pending[slot];
-        r=prepare(mount,source->fd,target ? target->fd : source->fd,
+        r=prepare(fs->mounts,mount,&paths,NULL,
             target ? target->mount : NULL,source->backing,source->storage,source->policy);
         if (!r) {
             mount->detached=!target;
@@ -600,13 +664,13 @@ static int move(struct md_filesystem *fs, const struct md_fs_request *q,
     struct stat st;
     if (!r && fstat(target->fd,&st)) r=-errno;
     if (!r && !!S_ISDIR(st.st_mode)!=!!S_ISDIR(source.mount->native.st_mode)) r=-ENOTDIR;
-    int covered=-1;
-    if (!r && (covered=fcntl(target->fd,F_DUPFD_CLOEXEC,3))<0) r=-errno;
+    struct md_mount_endpoint *covered=NULL;
+    if (!r) r=md_mount_endpoint_copy(&covered,fs->mounts,target->mount,target->fd,&st);
     if (!r && target->mount->links.shared) {
         struct md_fs_mounts *tree=fs->mounts->tree;
         struct md_view_mount base=fs->mounts->base;
         struct md_view_mount *pending=md_view_mount_array_new();
-        if (!pending) { close(covered); md_view_location_close(&source); return -ENOMEM; }
+        if (!pending) { md_mount_endpoint_release(covered); md_view_location_close(&source); return -ENOMEM; }
         memcpy(pending,tree->mounts,tree->count*sizeof(*pending));
         unsigned slots[tree->count+1],used=0,order[tree->count+1];
         unsigned root=source.mount==&fs->mounts->base ? 0 : (unsigned)(source.mount-tree->mounts)+1;
@@ -621,21 +685,19 @@ static int move(struct md_filesystem *fs, const struct md_fs_request *q,
         struct md_view_mount *next=root ? &pending[root-1] : &base;
         next->target=covered; next->guest=st;
         next->parent=target->mount; next->detached=0;
-        if (!r) r=md_view_mount_prepare_transport(next);
+        next->transport=MD_MOUNT_UNTESTED;
         if (!r) r=md_view_mount_place(fs,&base,pending,tree->count,slots,used,root);
         if (r) {
             for (unsigned i=0;i<used;++i) md_mount_links_release(slots[i] ? &pending[slots[i]-1].links : &base.links);
-            close(covered);
+            md_mount_endpoint_release(covered);
         }
         md_view_mount_array_free(pending); md_view_location_close(&source); return r;
     }
-    int local_custody=0;
     if (!r) {
         struct md_view_mount *m=source.mount;
         struct md_view_mount next=*m;
         next.target=covered; next.guest=st; next.parent=target->mount; next.detached=0;
-        r=md_view_mount_prepare_transport(&next);
-        local_custody=next.local_custody;
+        next.transport=MD_MOUNT_UNTESTED;
         if (!r && m==&fs->mounts->base) {
             struct md_mount_layout l={.base=&next,.root=fs->mounts->root,
                 .entries=fs->mounts->tree->mounts,.count=fs->mounts->tree->count};
@@ -644,12 +706,12 @@ static int move(struct md_filesystem *fs, const struct md_fs_request *q,
     }
     if (!r) {
         struct md_view_mount *m=source.mount;
-        int old=m->target;
+        struct md_mount_endpoint *old=m->target;
         md_view_mount_lookup_changed(fs->mounts);
         m->target=covered; m->guest=st; m->parent=target->mount; m->detached=0;
-        m->local_custody=local_custody;
-        close(old);
-    } else if (covered>=0) close(covered);
+        m->transport=MD_MOUNT_UNTESTED;
+        md_mount_endpoint_release(old);
+    } else md_mount_endpoint_release(covered);
     md_view_location_close(&source); return r;
 }
 static int anchor(struct md_filesystem *fs, int fd, struct md_view_mount *mount,
@@ -677,16 +739,15 @@ static int pivot(struct md_filesystem *fs, struct md_guest_domain *context,
     if (root_fd<0) return root_fd;
     struct md_view_mount base=fs->mounts->base;
     int initialized=0, r=0;
-    if (old==&fs->mounts->base && base.source<0) {
+    if (old==&fs->mounts->base && !base.source) {
         const char *selected=fs->store->root_id; fs->store->root_id=NULL;
-        base.source=md_inode_open(fs->store,MD_INODE_ROOT,"/",O_PATH|O_DIRECTORY|O_CLOEXEC,0);
+        int fd=md_inode_open(fs->store,MD_INODE_ROOT,"/",O_PATH|O_DIRECTORY|O_CLOEXEC,0);
         fs->store->root_id=selected;
-        if (base.source<0) r=base.source;
-        else {
+        r=fd<0 ? fd : md_mount_endpoint_take(&base.source,fd);
+        if (!r) {
             initialized=1;
-            base.target=fcntl(base.source,F_DUPFD_CLOEXEC,3);
-            if (base.target<0) r=-errno;
-            if (!r && fstat(base.source,&base.native)) r=-errno;
+            base.target=md_mount_endpoint_retain(base.source);
+            if (fstat(base.source->fd,&base.native)) r=-errno;
             base.guest=base.native;
         }
     }
@@ -706,18 +767,16 @@ static int pivot(struct md_filesystem *fs, struct md_guest_domain *context,
     if (!r && (!S_ISDIR(st.st_mode) || !S_ISDIR(next->mount->native.st_mode))) r=-ENOTDIR;
     if (!r && !st.st_nlink) r=-ENOENT;
     struct md_fs_anchor *from=NULL, *to=NULL;
-    struct md_fs_location before, after;
+    struct md_view_pivot_roots roots={0};
     if (!r) r=anchor(fs,root_fd,old,&from);
     if (!r) r=anchor(fs,next->fd,next->mount,&to);
-    if (!r) r=md_fs_root_capture(fs,root_fd,from,&before);
-    if (!r) r=md_fs_root_capture(fs,next->fd,to,&after);
-    int covered=-1;
-    if (!r && (covered=fcntl(put.fd,F_DUPFD_CLOEXEC,3))<0) r=-errno;
-    int inherited_target=previous->target;
+    if (!r) r=md_view_pivot_roots_prepare(fs,from,to,&roots);
+    struct md_mount_endpoint *covered=NULL;
+    if (!r) r=md_mount_endpoint_copy(&covered,fs->mounts,put.mount,put.fd,&st);
+    struct md_mount_endpoint *inherited_target=previous->target;
     struct stat inherited_guest=previous->guest;
     struct md_view_mount *inherited_parent=previous->parent;
     struct md_view_mount *pending=NULL;
-    int old_local=0, new_local=0;
     if (!r) {
         unsigned count=fs->mounts->tree->count;
         pending=calloc(count ? count : 1,sizeof(*pending));
@@ -730,9 +789,7 @@ static int pivot(struct md_filesystem *fs, struct md_guest_domain *context,
         struct md_view_mount *b=next->mount==&fs->mounts->base ? &base : &pending[next->mount-tree->mounts];
         b->target=inherited_target; b->guest=inherited_guest; b->parent=inherited_parent;
         a->target=covered; a->guest=st; a->parent=put.mount;
-        r=md_view_mount_prepare_transport(a);
-        if (!r) r=md_view_mount_prepare_transport(b);
-        old_local=a->local_custody; new_local=b->local_custody;
+        a->transport=b->transport=MD_MOUNT_UNTESTED;
         a->root_providers=1;
         if (a->locked) { b->locked=1; a->locked=0; }
         struct md_mount_layout l={.base=&base,.entries=pending,.count=tree->count,
@@ -740,26 +797,27 @@ static int pivot(struct md_filesystem *fs, struct md_guest_domain *context,
         if (!r) r=md_mount_graph_update(fs->mounts,&l);
     }
     free(pending);
+    md_view_pivot_roots_finish(fs,&roots,r);
     if (!r) {
         /* Both mount placements and all process-location replacements are
          * prepared before publication. Stable mount objects keep old FD
          * provenance; only root/cwd references exactly at the old root move. */
         struct md_view_mount *new=next->mount;
         md_view_mount_lookup_changed(fs->mounts);
-        close(new->target); new->target=inherited_target; new->guest=inherited_guest; new->parent=inherited_parent;
+        md_mount_endpoint_release(new->target); new->target=inherited_target; new->guest=inherited_guest; new->parent=inherited_parent;
         if (initialized) { old->source=base.source; old->native=base.native; }
         old->target=covered; old->guest=st; old->parent=put.mount;
-        old->local_custody=old_local; new->local_custody=new_local;
+        old->transport=new->transport=MD_MOUNT_UNTESTED;
         old->root_providers=1;
         if (old->locked) { new->locked=1; old->locked=0; }
         if (fs->mounts->root==old) fs->mounts->root=new;
-        md_domain_relocate_roots(fs->mounts,&before,&after,from,to);
-        md_domain_relocate_root(context,&before,&after,from,to);
+        md_domain_relocate_roots(fs->mounts,&roots.before,&roots.after,from,to);
+        md_domain_relocate_root(context,&roots.before,&roots.after,from,to);
     } else {
-        if (covered>=0) close(covered);
+        md_mount_endpoint_release(covered);
         if (initialized) {
-            close(base.source);
-            if (inherited_target>=0) close(inherited_target);
+            md_mount_endpoint_release(base.source);
+            md_mount_endpoint_release(inherited_target);
         }
     }
     close(root_fd);
@@ -882,10 +940,10 @@ static void mount_execute(struct md_filesystem *fs,const struct md_fs_request *q
         || q->mode==MD_FS_MOUNT_MOVE_FD || q->mode==MD_FS_MOUNT_PIVOT) ? 2 : 1;
     for (;p->index<count;++p->index) {
         unsigned i=p->index;
-        /* Typed bind endpoints and inherited native FDs have a separate,
-         * synchronous authority path in bind(). Never reinterpret carriers. */
-        if ((clone || (i==1 && q->mode==MD_FS_MOUNT_BIND)) && (q->control.ops
-                || (!*q->path[i] && (!q->origin[i] || !q->origin[i]->view)))) continue;
+        /* Resolve borrowed sources synchronously after collection. Typed
+         * carriers are handled by their control owner, never as native FDs. */
+        if ((clone || (i==1 && q->mode==MD_FS_MOUNT_BIND))
+                && (q->control.ops || inherited_endpoint(q,i))) continue;
         out->error=walk_operand(fs,q,i,&p->locations[i],output && output->continuation ? &p->walk : NULL);
         if (out->error==MD_OPERATION_PENDING) {
             for (unsigned n=0;n<i;++n) if (!p->pins[n] && p->locations[n].fd>=0) {

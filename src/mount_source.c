@@ -10,6 +10,14 @@
 #include <string.h>
 #include <unistd.h>
 
+int md_mount_source_pin(struct md_mount_endpoint **out,const struct md_mount_source *s) {
+    int lease=s->provider ? md_provider_tree_root(s->provider) : s->devpts ? md_devpts_root(s->devpts) : -1;
+    /* A prepared path may name the same directory with different status
+     * flags. Only replace the provider's own borrowed lease, never that pin. */
+    int fd=s->fd==lease && lease>=0 ? openat(lease,".",O_PATH|O_DIRECTORY|O_CLOEXEC)
+        : fcntl(s->fd,F_DUPFD_CLOEXEC,3);
+    return md_mount_endpoint_take(out,fd);
+}
 void md_mount_source_close(struct md_mount_source *s) {
     if (s->fd>=0) close(s->fd);
     md_inode_lifetime_release(s->storage);
@@ -58,8 +66,8 @@ static int mqueue_source(struct md_filesystem *fs,const struct md_fs_request *q,
     struct md_mqueue_view *view=md_ipc_namespace_queues(ipc,parent);
     int error=errno; close(parent); errno=error;
     if (!view) return -errno;
-    int fd=openat(md_mqueue_root(view),".",O_PATH|O_DIRECTORY|O_CLOEXEC);
-    if (fd<0) return -errno;
+    int fd=md_mqueue_open_root(view);
+    if (fd<0) return fd;
     *out=(struct md_mount_source){.fd=fd,.backing=MD_MOUNT_MQUEUE,
         .policy=md_fs_mount_flags(q->flags)|MD_MOUNT_NOSUID|MD_MOUNT_NODEV|MD_MOUNT_NOEXEC,
         .ipc=md_ipc_namespace_retain(ipc)};

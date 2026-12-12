@@ -4,6 +4,7 @@
 #include "ipc_credentials.h"
 #include "posix_acl.h"
 #include "bpf_request.h"
+#include "proc_file.h"
 #include "proc_paths.h"
 #include "filesystem_ioctl.h"
 #include "inode_store.h"
@@ -154,7 +155,8 @@ int md_fs_request_validate(const struct md_fs_request *q) {
             || q->capacity || q->offset ? -EINVAL : 0;
     if (q->operation==MD_FS_FDINFO)
         return descriptors!=3 || (q->directory[0]<0 && !q->capture[0].path)
-            || (q->directory[1]<0 && !q->capture[1].path) || *a || *b || q->mode || q->capacity
+            || (q->directory[1]<0 && !q->capture[1].path) || *a || *b
+            || (q->mode&~MD_FS_FDINFO_ORDERED_FLAGS) || q->capacity
             || q->offset<0 || (q->flags&~(O_PATH|O_CLOEXEC)) ? -EINVAL : 0;
     if (q->operation==MD_FS_FSMOUNT)
         return descriptors!=1 || q->directory[0]<0 || *a || *b || (q->flags&~(O_PATH|O_CLOEXEC))
@@ -221,9 +223,11 @@ int md_fs_request_validate(const struct md_fs_request *q) {
             || (q->mode&~(S_IFMT|07777U))
             || ((q->mode&S_IFMT)!=S_IFREG && (q->mode&S_IFMT)!=S_IFIFO
                 && (q->mode&S_IFMT)!=S_IFCHR && (q->mode&S_IFMT)!=S_IFBLK) ? -EINVAL : 0;
-    if (q->operation==MD_FS_MOUNT_TABLE)
-        return (descriptors&2) || q->directory[0]==AT_FDCWD || *a || *b || (q->flags&~(O_PATH|O_CLOEXEC)) || q->mode>1
-            || q->capacity || q->offset || q->resolve ? -EINVAL : 0;
+    if (q->operation==MD_FS_MOUNT_TABLE) {
+        unsigned allowed=O_CLOEXEC|((q->flags&O_PATH) ? O_PATH : MD_PROC_MOUNT_STATUS_FLAGS);
+        return (descriptors&2) || q->directory[0]==AT_FDCWD || *a || *b || (q->flags&~allowed) || q->mode>1
+            || q->capacity || q->offset<0 || q->resolve ? -EINVAL : 0;
+    }
     if (q->operation==MD_FS_NATIVE_MOUNT)
         return descriptors || *a || *b || q->flags || q->mode || q->capacity || q->offset<=0 || q->resolve ? -EINVAL : 0;
     if (q->operation>=MD_FS_GETACL && q->operation<=MD_FS_REMOVEACL) {

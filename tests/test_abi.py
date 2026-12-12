@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 import tarfile
 import uuid
-from fixture_executor import FixtureExecutor
+from fixture_executor import FILTER_OBSERVER, FixtureExecutor, filter_observer_prefix
 from test_oci_services import Suite, add_machine_entry_argument
 
 
@@ -46,6 +46,9 @@ def main():
     root = suite.guest(args.store, '--user', '0:0')
     created = False
     try:
+        observer = suite.base + '/' + FILTER_OBSERVER
+        result['filterObserver'] = suite.upload(args.build / FILTER_OBSERVER, observer)
+        suite.chmod('700', observer)
         result['bundle'] = suite.upload(archive, suite.base + '/fixtures.tar')
         command(root + ['--', '/bin/mkdir', mount])
         created = True
@@ -54,8 +57,14 @@ def main():
             # EVENT_WAIT: console command completion; timeout terminates a hung fixture tree.
             arguments = ["/usr/bin/" + path.name]
             if path.name == "md-ipc-fixture": arguments += ["local", "/tmp/md-ipc-" + tag]
-            value = command(suite.guest(args.store, '--user', args.user,
-                '--deadline-seconds', '60', '--', *arguments), timeout=75)
+            launch = suite.guest(args.store, '--user', args.user,
+                                 '--deadline-seconds', '60', '--', *arguments)
+            observe = path.name == "md-exec-fixture"
+            if observe:
+                launch = filter_observer_prefix(suite.executor) + launch
+            value = command(launch, timeout=75)
+            if observe:
+                assert 'PASS 64 execs:' in value, value
             result["checks"].append({"fixture": path.name, "output": value})
             print(args.libc, path.name, value.strip(), flush=True)
         result["passed"] = True

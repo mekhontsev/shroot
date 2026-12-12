@@ -63,7 +63,7 @@ static int metadata(struct md_inode_store *s,const struct mdi_node *from,struct 
     struct md_inode_store *u=&s->overlay->upper;
     struct stat st={0};
     int r=mdi_stat(s,from,&st);
-    if (!r) r=mdi_metadata(u,to,st.st_uid,st.st_gid,st.st_mode&07777);
+    if (!r) r=mdi_copy_metadata(u,to,from,&st);
     if (!r) r=mdi_device_number(u,to,from->rdev);
     if (!r && from->kind!=S_IFLNK) r=mdi_acl_store(u,to,MD_ACL_ACCESS,NULL,0);
     if (!r && from->kind==S_IFDIR) r=mdi_acl_store(u,to,MD_ACL_DEFAULT,NULL,0);

@@ -91,6 +91,8 @@
 #include "task_wait.h"
 #include "task_descriptor.h"
 #include "uts_namespace.h"
+#include <limits.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
 #include <sys/prctl.h>
@@ -113,6 +115,7 @@ struct denial denials[64];
 int result, signal_fd;
 static int entry_wake_fd=-1;
 int listener = -1;
+int split_fd_delivery;
 int fd_ready = -1;
 struct md_resource_wakeup *fd_wakeup;
 struct md_fd_exchanges *fd_exchanges;
@@ -162,6 +165,22 @@ static int tasks_pending(void);
 static pid_t wait_event(int *status, struct rusage *usage);
 static void supervisor_sigsys(int signal,siginfo_t *info,void *context);
 static void report_statistics(void);
+
+void supervisor_record(const char *format,...) {
+    /* A guest can write to the same pipe. Even unbuffered stdio can split
+       one formatted line; publish these bounded JSON records in one write. */
+    int saved=errno;
+    char line[_POSIX_PIPE_BUF];
+    va_list ap;
+    va_start(ap,format);
+    int n=vsnprintf(line,sizeof(line),format,ap);
+    va_end(ap);
+    if (n>0 && (size_t)n<sizeof(line)) {
+        ssize_t result;
+        do result=write(STDERR_FILENO,line,(size_t)n); while (result<0 && errno==EINTR);
+    }
+    errno=saved;
+}
 
 void retry_clear(struct thread *t, enum retry_kind kind) {
     struct retry_owner *owner=&t->retries[kind>=RETRY_FD && kind!=RETRY_TRANSFER];
@@ -396,6 +415,7 @@ static void describe_pending_tasks(void) {
             t->pid,t->tgid,t->phase,t->kernel_stopped,t->kernel_resume,t->listening,t->interrupt_pending,t->execution.request.nr,
             t->fs.call!=NULL,t->broker_completion!=NULL,t->io.pending!=NULL,t->io.outgoing!=NULL,
             t->action!=NULL,t->readiness!=NULL);
+        selector_describe_pending(t);
     }
     if (total>shown) fprintf(stderr,"Shroot: pending tasks shown=%u total=%u\n",shown,total);
     if (task_action_execution) {
@@ -846,8 +866,13 @@ int main(int argc, char **argv) {
     int observed=mode==SECCOMP_MODE_DISABLED || mode==SECCOMP_MODE_FILTER;
     launch_kernel_filtered=mode!=SECCOMP_MODE_DISABLED;
     launch_original_entry=!observed || (!machine_entry_requested && launch_kernel_filtered);
-    if (statistics || diagnostics)
-        fprintf(stderr, "SHROOT_ENTRY_ADMISSION {\"requestedMode\":\"%s\",\"admittedMode\":\"%s\","
+    int report_entry=statistics || diagnostics;
+#ifdef MD_KERNEL_TESTING
+    const char *entry_report=getenv("SHROOT_TEST_REPORT_ENTRY");
+    report_entry |= entry_report && !strcmp(entry_report,"1");
+#endif
+    if (report_entry)
+        supervisor_record("SHROOT_ENTRY_ADMISSION {\"requestedMode\":\"%s\",\"admittedMode\":\"%s\","
             "\"reason\":\"%s\",\"noNewPrivs\":%d,"
             "\"seccompMode\":%d,\"queryErrno\":%d}\n",
             !entry_option ? "default" : machine_entry_requested ? "lazy" : "base",
@@ -984,7 +1009,7 @@ int main(int argc, char **argv) {
         }
         struct md_fd_origin_update update={0};
         CHECK(!md_fd_origins_prepare_object(thread(leader)->resources.files,pin,(unsigned)flags,&update));
-        md_fd_origins_finish(&update,fd);
+        md_fd_origins_adopt(&update,fd,(unsigned)flags);
         md_fd_object_release(pin);
     }
     thread(leader)->resources.process=md_process_member_new(&thread(leader)->identity,&limits);
@@ -1040,6 +1065,7 @@ int main(int argc, char **argv) {
         if (mapped) { adapter_progress(); continue; }
         if (retained_event(pid,status,&usage)) continue;
         struct thread *t = thread(pid);
+        if (t->descriptors.copied && fd_copy_event(t,status)) continue;
         /* Retire a completed signal veneer before syscall-restart recovery.
          * A nested delivery must observe the handler's actual IDLE state. */
         if (t->signals.control && t->signals.control->entry_packet) {
@@ -1124,7 +1150,12 @@ int main(int argc, char **argv) {
             }
         }
         if (!event && sig!=(SIGTRAP|0x80)) notification_interrupted(t);
-        if (event==PTRACE_EVENT_EXIT) { task_exit_event(t,pid,event); } else if (event==PTRACE_EVENT_VFORK_DONE) { task_vfork_done_event(t,pid,event); } else if (event == PTRACE_EVENT_EXEC) { task_exec_event(t,pid,event); } else if (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE) { task_birth_event(t,pid,event); } else if (event == PTRACE_EVENT_STOP) { task_stop_event(t,pid,status,sig); }
+        if (event==PTRACE_EVENT_EXIT) task_exit_event(t,pid);
+        else if (event==PTRACE_EVENT_VFORK_DONE) task_vfork_done_event(t,pid,event);
+        else if (event==PTRACE_EVENT_EXEC) task_exec_event(t,pid,event);
+        else if (event==PTRACE_EVENT_FORK || event==PTRACE_EVENT_VFORK || event==PTRACE_EVENT_CLONE)
+            task_birth_event(t,pid,event);
+        else if (event==PTRACE_EVENT_STOP) task_stop_event(t,pid,status,sig);
         else if (event == PTRACE_EVENT_SECCOMP) { execution_seccomp_event(t,pid,status,&usage); } else if (!event && sig == (SIGTRAP | 0x80)) { execution_syscall_event(t,pid,status,&usage); } else if (event==MD_TASK_CHECKPOINT_EVENT) { execution_checkpoint_event(t,pid); } else { signals_event(t,pid,sig,&signal_stop,restored_signal); }
     }
     for (unsigned i = 0; i < 64 && denials[i].count; i++)

@@ -2,6 +2,7 @@
 #include "process_owner.h"
 #include "event_wait.h"
 #include "raw.h"
+#include "fd_cleanup.h"
 #include "directory_record.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -65,29 +66,7 @@ long md_process_service_nofile(void) {
 }
 
 long md_process_close_fds(const int *keep, unsigned count) {
-    long dir = RAW4(openat, AT_FDCWD, "/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (dir < 0) return dir;
-    char buffer[4096];
-    long n;
-    while ((n = RAW3(getdents64, dir, buffer, sizeof(buffer))) > 0) {
-        for (long offset = 0; offset < n;) {
-            struct md_directory_entry entry;
-            if (!md_directory_record_read(buffer+offset,(size_t)(n-offset),&entry)) {
-                RAW1(close, dir);
-                return -EIO;
-            }
-            const char *name=buffer+offset+offsetof(struct md_directory_entry,name);
-            offset += entry.size;
-            unsigned long fd = 0;
-            while (*name >= '0' && *name <= '9' && fd <= INT_MAX) fd = fd * 10 + (*name++ - '0');
-            if (*name || fd < 3 || fd > INT_MAX || fd == (unsigned long)dir) continue;
-            int retained = 0;
-            for (unsigned i = 0; i < count; ++i) if (keep[i] == (int)fd) retained = 1;
-            if (!retained) RAW1(close, fd);
-        }
-    }
-    RAW1(close, dir);
-    return n < 0 ? n : 0;
+    return md_close_fds_except(3,keep,count,MD_FD_CLEANUP_PROC);
 }
 
 long md_process_signal_child(int pid, int signal) {

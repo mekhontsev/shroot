@@ -36,7 +36,7 @@ struct readiness_owner {
     struct readiness_loan loans[READINESS_QUEUES];
     unsigned lending;
     struct md_epoll_task_control *task_control;
-    int task_target, task_started, park_pending, restore_completed;
+    int task_target, task_started, park_pending, loan_pending, restore_completed;
     int delivery_claimed, delivery_waiting, copy_pending, resample;
     int evicting, parked, finishing, signal_ready, signal_pending;
     long finish_result;
@@ -57,6 +57,7 @@ void readiness_release(struct thread *t);
 
 void readiness_reply(struct thread *t,long result);
 void readiness_deliver(struct thread *t);
+int readiness_loan_admit(struct thread *t,uint64_t notification);
 void readiness_loan_closed(pid_t pid,long result);
 void readiness_start(struct thread *t);
 

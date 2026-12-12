@@ -345,6 +345,7 @@ def main():
     parser.add_argument('--installed', action='store_true',
                         help='Use the installed APK runtime; --build still selects the TAP test binary')
     parser.add_argument('--environment', default='debian-turnip')
+    parser.add_argument('--store', help='Existing store accessible to the selected executor; required for local runs')
     parser.add_argument('--base', action='store_true')
     parser.add_argument('--load', action='store_true', help='Add concurrent traffic and receiver backpressure')
     parser.add_argument('--container-image', help='Pre-pulled Python container for the OpenVPN consumer')
@@ -391,7 +392,7 @@ def main():
     target = '/tmp/md-packet-' + suite.report['id']
     runner = None
     try:
-        store = suite.installed_environment(args.environment)['store']
+        store = suite.installed_environment(args.environment, args.store)['store']
         runner = suite.guest(store, '--user', '0:0', '--network', args.network)
         if args.load:
             runner += ['--env', 'MD_PACKET_LOAD=1']
@@ -419,7 +420,7 @@ def main():
                    '/usr/bin/python3', target + '/fixture.py', '--guest', '--assets', target,
                    '--kind', args.kind, *extra]
         with observe_suite_cpu(suite) if args.load else contextlib.nullcontext() as cpu:
-            output = suite.command((['/system/bin/time', '-p'] if args.load else []) + command, timeout=200)
+            output = suite.command(([suite.executor.host_tool('time'), '-p'] if args.load else []) + command, timeout=200)
         if args.load:
             suite.report['load'] = dict(cpu=cpu,
                 lifecycle=dict(re.findall(r'^(real|user|sys)\s+(\d+\.\d+)\s*$', output, re.M)),

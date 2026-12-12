@@ -104,8 +104,15 @@ static void pinned_lookup(const char *path,int filtered) {
         s->readonly=0;
     }
     unsigned after=descriptors();
-    size_t queued=md_inode_watch_bytes(s,watch);
-    if (after!=before || queued) fprintf(stderr,"pinned lookup descriptors=%u/%u watch-bytes=%zu\n",after,before,queued);
+    ssize_t queued=md_inode_watch_bytes(s,watch);
+    if (after!=before || queued) fprintf(stderr,"pinned lookup descriptors=%u/%u watch-bytes=%zd\n",after,before,queued);
+    if (queued>0) {
+        union { struct inotify_event e; char bytes[4096]; } first;
+        ssize_t n=md_inode_watch_read(s,watch,first.bytes,sizeof(first.bytes),NULL,NULL);
+        if (n>=(ssize_t)sizeof(first.e) && first.e.len<=(size_t)n-sizeof(first.e))
+            fprintf(stderr,"pinned lookup first event: wd=%d mask=%#x name=%.*s\n",
+                first.e.wd,first.e.mask,(int)first.e.len,first.e.name);
+    }
     assert(after==before && queued==0);
     struct mdi_location location;
     struct mdi_path_pin pin;

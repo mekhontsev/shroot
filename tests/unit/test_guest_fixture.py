@@ -117,12 +117,20 @@ class GuestFixtureTest(unittest.TestCase):
                 self.assertEqual(binaries, [name for _, name in archive.call_args.kwargs['binaries']])
                 commands = [call.args[0] for call in run.call_args_list]
                 self.assertEqual(stores, sum('create' in command for command in commands))
-                self.assertTrue(all(call.kwargs['timeout'] == 60 for call in run.call_args_list))
+                for call in run.call_args_list:
+                    borrow = call.args[0][-2:] == ['/bin/signal_checkpoint', '--checkpoint-borrow']
+                    self.assertEqual(call.kwargs['timeout'], 120 if borrow else 60, call.args[0])
                 if 'seccomp-trace:openat' in options:
                     self.assertEqual(['seccomp-trace', 'openat'], commands[-1][-2:])
                 if options[1] == 'signals':
+                    self.assertEqual(1, sum('--checkpoint-borrow' in command for command in commands))
                     groups = [command[-1] for command in commands if '--group' in command]
                     self.assertEqual(['frame', 'alias', 'native', 'kernel'], groups)
+                    run.reset_mock()
+                    sys.argv.append('--external-watchdog')
+                    test_nested_runtime.main()
+                    self.assertEqual(commands, [call.args[0] for call in run.call_args_list])
+                    self.assertTrue(all(call.kwargs['timeout'] is None for call in run.call_args_list))
 
     def test_ctest_discovers_independent_cases_without_executing_them(self):
         fixture = type('Fixture', (unittest.TestCase,), {

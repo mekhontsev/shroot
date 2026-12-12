@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/kcmp.h>
 #include <linux/mount.h>
@@ -650,6 +651,24 @@ static int pid_init_signals(void) {
     puts("PASS protected PID init: default suppression and caught ordinary/SIGSYS delivery");
     return 0;
 }
+static int process_group_selection(void) {
+    assert(!kill(0,0));
+    pid_t other=fork(); assert(other>=0);
+    if (!other) { assert(!setpgid(0,0)); _exit(41); }
+    siginfo_t info;
+    /* Observe without reaping: an exited child in another group is not eligible. */
+    assert(!waitid(P_PID,other,&info,WEXITED|WNOWAIT) && info.si_pid==other && info.si_status==41);
+    int status;
+    assert(waitpid(0,&status,WNOHANG)==-1 && errno==ECHILD);
+    assert(waitid(P_PGID,0,&info,WEXITED|WNOHANG)==-1 && errno==ECHILD);
+    pid_t same=fork(); assert(same>=0);
+    if (!same) _exit(42);
+    assert(!waitid(P_PGID,0,&info,WEXITED|WNOWAIT) && info.si_pid==same && info.si_status==42);
+    assert(waitpid(0,&status,0)==same && WIFEXITED(status) && WEXITSTATUS(status)==42);
+    assert(waitpid(other,&status,0)==other && WIFEXITED(status) && WEXITSTATUS(status)==41);
+    puts("PASS process group selection: own group, both wait interfaces, unrelated zombie retained");
+    return 0;
+}
 static _Atomic unsigned entry_ready;
 static volatile sig_atomic_t entry_seen;
 static uint64_t entry_number;
@@ -955,6 +974,7 @@ static void listener_signal(int signal) {
 static int listener_transfer(int mode) {
     pid_t parent=getpid();
     const char *target="/tmp/listener-mount";
+    int cancel_queued=mode==7;
     int interrupted=(mode>=7 && mode<=10) || mode==20 || mode==21;
     int restarting=mode==8 || mode==10 || mode==21;
     int stat_call=mode==4 || mode==20 || mode==21;
@@ -995,7 +1015,12 @@ static int listener_transfer(int mode) {
         struct cmsghdr *header=CMSG_FIRSTHDR(&message);
         *header=(struct cmsghdr){.cmsg_len=CMSG_LEN(sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
         memcpy(CMSG_DATA(header),&fd,sizeof(fd));
-        assert(sendmsg(sockets[1],&message,MSG_NOSIGNAL)==1); close(fd); close(sockets[1]);
+        assert(sendmsg(sockets[1],&message,MSG_NOSIGNAL)==1); close(fd);
+        if (cancel_queued) {
+            assert(syscall(SYS_getppid)==-1 && errno==EINTR);
+            assert(write(sockets[1],&byte,1)==1 && read(sockets[1],&byte,1)==1);
+        }
+        close(sockets[1]);
         if (mode==18) {
             execl("/proc/self/exe","policy","listener-exec-child",NULL);
             perror("listener exec"); _exit(1);
@@ -1036,8 +1061,19 @@ static int listener_transfer(int mode) {
         && header->cmsg_len==CMSG_LEN(sizeof(int)));
     int received; memcpy(&received,CMSG_DATA(header),sizeof(received));
     assert(fcntl(received,F_GETFD)&FD_CLOEXEC);
-    int listener=dup(received); assert(listener>=0); close(received); close(sockets[0]);
+    int listener=dup(received); assert(listener>=0); close(received);
     struct seccomp_notif notification={0};
+    if (cancel_queued) {
+        struct pollfd ready={.fd=listener,.events=POLLIN};
+        assert(poll(&ready,1,-1)==1 && (ready.revents&POLLIN));
+        assert(!kill(child,SIGUSR1) && read(signal_pipe[0],&byte,1)==1);
+        /* EVENT_WAIT: the child has returned EINTR and cannot publish its
+         * next request until we finish RECV. The launcher bounds a lost wake. */
+        assert(read(sockets[0],&byte,1)==1 && !poll(&ready,1,0));
+        assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&notification)<0 && errno==ENOENT);
+        assert(!notification.id && write(sockets[0],&byte,1)==1);
+    }
+    close(sockets[0]);
     int received_result=ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&notification);
     if (received_result) fprintf(stderr,"notification receive: value=%d errno=%d (%s)\n",received_result,errno,strerror(errno));
     assert(!received_result);
@@ -1399,6 +1435,13 @@ static int signal_descriptors(int filtered) {
     assert(!close(flags_copy));
     struct signalfd_siginfo info[3];
     assert(read(fd,info,sizeof(info))==-1 && errno==EAGAIN);
+    siginfo_t dispatch={.si_signo=SIGSYS,.si_code=2,.si_errno=17};
+    dispatch.si_call_addr=(void *)0x123456789abcUL;
+    dispatch.si_syscall=123; dispatch.si_arch=AUDIT_ARCH_AARCH64;
+    assert(!syscall(SYS_rt_sigqueueinfo,getpid(),SIGSYS,&dispatch));
+    struct signalfd_siginfo expected={.ssi_signo=SIGSYS,.ssi_code=2,.ssi_errno=17,
+        .ssi_call_addr=(uintptr_t)dispatch.si_call_addr,.ssi_syscall=123,.ssi_arch=AUDIT_ARCH_AARCH64};
+    assert(read(fd,info,sizeof(expected))==sizeof(expected) && !memcmp(info,&expected,sizeof(expected)));
     assert(!sigqueue(getpid(),SIGSYS,(union sigval){.sival_int=123}));
     struct pollfd pollfd={fd,POLLIN,0};
     assert(poll(&pollfd,1,0)==1 && pollfd.revents==POLLIN);
@@ -2171,6 +2214,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "cold-identity")) return cold_identity(0);
     if (!strcmp(argv[1], "oom-sharing")) return oom_sharing();
     if (!strcmp(argv[1], "pid-init-signals")) return pid_init_signals();
+    if (!strcmp(argv[1], "process-group-selection")) return process_group_selection();
     if (!strcmp(argv[1], "cold-identity-denied")) return cold_identity(1);
     if (!strcmp(argv[1], "signal-epoll-filtered")) return signal_epoll(1);
     if (!strcmp(argv[1], "signal-epoll-domains")) return signal_epoll_domains(0);

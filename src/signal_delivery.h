@@ -13,6 +13,7 @@ struct md_signal_delivery {
     unsigned carriers[NSIG];
     uintptr_t carrier_cookie;
     uint64_t mask, kernel_mask;
+    unsigned occupied;
     int active, committing, stopping;
     md_signal_origin_capture capture;
     void *capture_context;

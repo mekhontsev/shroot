@@ -49,6 +49,16 @@ static struct registry *registry_new(int local) {
     if (error) { free(r); errno=error; return NULL; }
     r->local=local; return r;
 }
+int md_device_tree_layout(int upper) {
+    /* devtmpfs itself supplies no fd aliases. Both guest projections must
+     * resolve them through the guest's proc mount, including after a bind. */
+    if (mkdirat(upper,"shm",0755) || mkdirat(upper,"pts",0755)
+            || symlinkat("/proc/self/fd",upper,"fd")
+            || symlinkat("/proc/self/fd/0",upper,"stdin")
+            || symlinkat("/proc/self/fd/1",upper,"stdout")
+            || symlinkat("/proc/self/fd/2",upper,"stderr")) return -errno;
+    return 0;
+}
 struct md_provider_tree *md_device_tree_new(int parent,int hide_native_input) {
     struct registry *r=registry_new(hide_native_input); if (!r) return NULL;
     int error;
@@ -58,14 +68,11 @@ struct md_provider_tree *md_device_tree_new(int parent,int hide_native_input) {
     struct md_provider_tree *tree=md_provider_tree_new(parent,lower,opaque,hide_native_input ? 1 : 0,&operations,r);
     error=errno; close(lower); release(r);
     if (!tree) { errno=error; return NULL; }
-    const char *dirs[]={"shm","pts","net","input"};
-    unsigned count=hide_native_input ? 4 : 3;
-    for (unsigned i=0;i<count;++i) if (mkdirat(md_provider_tree_root(tree),dirs[i],0755)) {
-        error=errno; md_provider_tree_release(tree); errno=error; return NULL;
-    }
-    if (symlinkat("pts/ptmx",md_provider_tree_root(tree),"ptmx")) {
-        error=errno; md_provider_tree_release(tree); errno=error; return NULL;
-    }
+    int upper=md_provider_tree_root(tree);
+    error=md_device_tree_layout(upper);
+    if (!error && (mkdirat(upper,"net",0755) || (hide_native_input && mkdirat(upper,"input",0755))
+            || symlinkat("pts/ptmx",upper,"ptmx"))) error=-errno;
+    if (error) { md_provider_tree_release(tree); errno=-error; return NULL; }
     return tree;
 }
 int md_device_tree_matches(const struct md_provider_tree *tree) { return md_provider_tree_matches(tree,&operations); }

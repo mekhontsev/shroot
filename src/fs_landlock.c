@@ -46,10 +46,10 @@ int md_fs_landlock_scope(struct md_filesystem *fs,const struct md_view_mount *mo
         if (r) return r;
         if (m->parent->parent) {
             struct mdi_node root;
-            r=mdi_fd(a.store,m->parent->source,&root);
+            r=mdi_fd(a.store,md_mount_fd(m->parent->source),&root);
             if (!r) memcpy(a.root,root.id,sizeof(a.root));
         }
-        if (!r) r=mdi_fd(a.store,m->target,&a.node);
+        if (!r) r=mdi_fd(a.store,md_mount_fd(m->target),&a.node);
         if (!r) r=md_landlock_collect(policy,ancestor_matches,&a,scope->inherited);
         r=mdi_finish(a.store,r);
         if (r) return r;
@@ -75,7 +75,7 @@ int md_fs_landlock_native(struct md_filesystem *fs,const struct md_fs_request *q
     r=mdi_begin(scope.store,0);
     if (!r) {
         struct mdi_node node;
-        r=mdi_fd(scope.store,mount->target,&node);
+        r=mdi_fd(scope.store,md_mount_fd(mount->target),&node);
         if (!r) r=mdi_landlock_object(scope.store,&node,access);
         r=mdi_finish(scope.store,r);
     }

@@ -193,20 +193,24 @@ static int project(int fd,const char *name,struct stat *st,unsigned *acl) {
 int mdi_native_project(int fd,struct stat *st,unsigned *acl) {
     return project(fd,NULL,st,acl);
 }
-int mdi_native_project_named(int objects,const char *backing,struct stat *st,unsigned *acl) {
-    /* The namespace gate stabilizes this private backing name. Do not open
-     * it for a metadata query: Linux 5.15 can notify even an O_PATH open. */
-    char path[NAME_MAX+96];
-    int n=snprintf(path,sizeof(path),"/proc/self/fd/%d/%s",objects,backing);
-    if (n<0 || (size_t)n>=sizeof(path)) return -ENAMETOOLONG;
-    struct stat logical=*st,check;
-    int r=project(-1,path,&logical,acl);
-    if (r) return r;
+static int named_path(int objects,const char *backing,char *path,size_t size) {
+    int n=snprintf(path,size,"/proc/self/fd/%d/%s",objects,backing);
+    return n<0 || (size_t)n>=size ? -ENAMETOOLONG : 0;
+}
+static int named_check(int objects,const char *backing,const struct stat *st) {
+    struct stat check;
     if (fstatat(objects,backing,&check,AT_SYMLINK_NOFOLLOW)) return -errno;
-    if (check.st_dev!=st->st_dev || check.st_ino!=st->st_ino
-            || check.st_mode!=st->st_mode || check.st_nlink!=st->st_nlink) return -ESTALE;
-    *st=logical;
-    return 0;
+    return check.st_dev!=st->st_dev || check.st_ino!=st->st_ino
+        || check.st_mode!=st->st_mode || check.st_nlink!=st->st_nlink ? -ESTALE : 0;
+}
+int mdi_native_project_named(int objects,const char *backing,struct stat *st,unsigned *acl) {
+    /* A metadata lookup must not open the watched leaf, even with O_PATH. */
+    char path[NAME_MAX+96]; struct stat logical=*st;
+    int r=named_path(objects,backing,path,sizeof(path));
+    if (!r) r=project(-1,path,&logical,acl);
+    if (!r) r=named_check(objects,backing,st);
+    if (!r) *st=logical;
+    return r;
 }
 int mdi_native_stat(int fd,struct stat *st) {
     return fstat(fd,st) ? -errno : mdi_native_project(fd,st,NULL);
@@ -233,13 +237,10 @@ static int metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,int clear_capab
 }
 int mdi_native_metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,bool persistent) { return metadata(fd,uid,gid,mode,0,persistent); }
 int mdi_native_chown(int fd,uint32_t uid,uint32_t gid,mode_t mode,bool persistent) { return metadata(fd,uid,gid,mode,1,persistent); }
-ssize_t mdi_native_attribute(int fd,int capability,void *out,size_t capacity) {
-    struct stat st;
-    int r=physical(fd,&st);
-    if (r) return r;
-    if (!(st.st_mode&S_ISVTX)) return -ENODATA;
+static ssize_t attribute(int fd,const char *path,const struct stat *st,int capability,void *out,size_t capacity) {
+    if (!(st->st_mode&S_ISVTX)) return -ENODATA;
     struct metadata_buffer buffer;
-    r=load(fd,NULL,&st,&buffer);
+    int r=load(fd,path,st,&buffer);
     if (r) return r;
     const struct metadata *p=buffer.record;
     size_t size=le32toh(capability ? p->cap : p->acl),offset=capability ? le32toh(p->acl) : 0;
@@ -247,6 +248,22 @@ ssize_t mdi_native_attribute(int fd,int capability,void *out,size_t capacity) {
     else if (capacity && (!out || capacity<size)) r=-ERANGE;
     else if (capacity) memcpy(out,p->data+offset,size);
     release(&buffer); return r ? r : (ssize_t)size;
+}
+ssize_t mdi_native_attribute(int fd,int capability,void *out,size_t capacity) {
+    struct stat st;
+    int r=physical(fd,&st);
+    return r ? r : attribute(fd,NULL,&st,capability,out,capacity);
+}
+ssize_t mdi_native_attribute_named(int objects,const char *backing,const struct stat *st,
+        int capability,void *out,size_t capacity) {
+    int r=valid_physical(st);
+    if (r || !(st->st_mode&S_ISVTX)) return r ? r : -ENODATA;
+    char path[NAME_MAX+96];
+    r=named_path(objects,backing,path,sizeof(path));
+    if (r) return r;
+    ssize_t n=attribute(-1,path,st,capability,out,capacity);
+    r=named_check(objects,backing,st);
+    return r ? r : n;
 }
 int mdi_native_attribute_set(int fd,int capability,const void *value,size_t size,mode_t mode,bool persistent) {
     if ((!value && size) || (mode&~07777)) return -EINVAL;

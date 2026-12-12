@@ -21,6 +21,7 @@
 #include "interception_memory.h"
 #include "ipc_io_job.h"
 #include "linux_abi.h"
+#include "notification_result.h"
 #include "poll_calls.h"
 #include "poll_wait.h"
 #include "queue_signal.h"
@@ -53,7 +54,7 @@ static void readiness_begin(struct thread *t,const struct user_pt_regs *r);
 static void readiness_poll_load(struct thread *t);
 static void readiness_park(struct thread *t,uintptr_t address);
 static void readiness_task_progress(struct thread *t,int completed,long value);
-static void readiness_admission_release(struct readiness_owner *o,int commit);
+static void readiness_admission_release(struct readiness_owner *o);
 static void readiness_delivery_release(struct readiness_owner *o);
 static void readiness_retired(struct thread *t,long result);
 static void readiness_request_loan(struct thread *t);
@@ -82,7 +83,10 @@ unsigned readiness_admission_purpose(const struct thread *t,const struct seccomp
     const struct readiness_owner *o=t->readiness;
     if (!o || o->done || call->nr!=(long)t->execution.request.nr) return 0;
     for (unsigned i=0;i<6;++i) if (call->args[i]!=t->execution.request.args[i]) return 0;
-    if (o->loans[o->lending].retirement && o->loans[o->lending].number<0) return MD_FS_BUFFER_EPOLL_LOAN;
+    if (o->loan_pending) {
+        const struct readiness_loan *loan=&o->loans[o->lending];
+        return loan->retirement && (loan->number<0 || split_fd_delivery) ? MD_FS_BUFFER_EPOLL_LOAN : 0;
+    }
     if (!o->received && md_fd_order_state(&o->files)==MD_RESOURCE_ORDER_RUNNING)
         return MD_FS_BUFFER_EPOLL_ADMIT;
     return 0;
@@ -102,16 +106,21 @@ void readiness_wait_cancel(struct thread *t) {
     md_epoll_wait_cancel(&t->readiness->wait);
 }
 
-static void readiness_admission_release(struct readiness_owner *o,int commit) {
-    if (o->reserved) {
-        CHECK(!md_control_epoll_admit_finish(md_control_epoll_from_object(o->queue),commit));
-        o->reserved=0;
-    }
+static void readiness_selectors_release(struct readiness_owner *o) {
     md_fd_admission_release(o->admission); o->admission=NULL;
     if (readiness_activation==o) {
         readiness_activation=NULL;
         CHECK(!md_event_signal(fd_ready));
     }
+}
+
+static void readiness_admission_release(struct readiness_owner *o) {
+    if (o->reserved) {
+        CHECK(!md_control_epoll_admit_finish(md_control_epoll_from_object(o->queue),0));
+        o->reserved=0;
+        if (readiness_activation!=o) CHECK(!md_event_signal(fd_ready));
+    }
+    readiness_selectors_release(o);
 }
 
 static void readiness_delivery_release(struct readiness_owner *o) {
@@ -174,14 +183,18 @@ void readiness_release(struct thread *t) {
         }
         loan->retirement=NULL;
     }
-    if (o->task_started) md_control_epoll_task_abandon(o->task_control);
-    else md_control_epoll_task_finish(o->task_control,-ECANCELED);
-    if (o->task_control) CHECK(!md_event_signal(fd_ready));
+    if (o->task_control) {
+        if (o->task_started) {
+            md_control_epoll_task_abandon(o->task_control);
+            readiness_activated(o->queue);
+        } else md_control_epoll_task_finish(o->task_control,-ECANCELED);
+        CHECK(!md_event_signal(fd_ready));
+    }
     readiness_wait_cancel(t);
     md_poll_wait_free(o->poll);
     md_fd_capture_cancel(&o->capture);
     md_received_fds_release(o->received);
-    readiness_admission_release(o,0);
+    readiness_admission_release(o);
     if (o->files.table && md_fd_order_cancel(&o->files)==1) CHECK(!md_fd_order_complete(&o->files));
     md_fd_object_release(o->target); md_fd_object_release(o->queue);
     free(o->detached); free(o); t->readiness=NULL;
@@ -253,7 +266,7 @@ void readiness_reply(struct thread *t,long result) {
         loan_retire(retirement,t,o->files.table ? &o->files : NULL,readiness_retired); return;
     }
     retry_clear(t,RETRY_READINESS);
-    readiness_admission_release(o,0);
+    readiness_admission_release(o);
     if (o->files.table && md_fd_order_cancel(&o->files)==1) CHECK(!md_fd_order_complete(&o->files));
     o->done=1; t->phase=DISPATCHING;
     if (!t->entry.control) buffer_capture(t,&o->continuation);
@@ -299,7 +312,32 @@ void readiness_deliver(struct thread *t) {
     if (installed<0) {
         struct seccomp_notif_resp reply={.id=loan->delivery.notification,.error=installed};
         CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
-    } else loan->retirement->number=loan->number=installed;
+    } else {
+        loan->retirement->number=loan->number=installed;
+        if (split_fd_delivery) CHECK(md_notification_retire(listener,loan->delivery.notification,installed)>=0);
+    }
+}
+
+int readiness_loan_admit(struct thread *t,uint64_t notification) {
+    struct readiness_owner *o=t->readiness;
+    if (!o || !o->loan_pending || o->done) return -EPERM;
+    struct readiness_loan *loan=&o->loans[o->lending];
+    if (!loan->retirement) return -EPERM;
+    if (loan->number>=0) {
+        if (!split_fd_delivery) return -EPERM;
+        return md_notification_retire(listener,notification,loan->number);
+    }
+    int native=o->lending==READINESS_NATIVE_QUEUE;
+    int source=native ? o->received->fds[0] : o->task_control
+        ? md_control_epoll_task_control_descriptor(o->task_control)
+        : md_control_epoll_task_descriptor(md_control_epoll_from_object(o->queue));
+    struct md_fd_object *object=native ? o->queue : NULL;
+    int error=o->files.table ? md_fd_install_borrow(&loan->delivery,&o->files,listener,notification,source,object,O_CLOEXEC)
+        : md_fd_install_begin(&loan->delivery,t->resources.files,listener,notification,source,object,O_CLOEXEC,fd_wakeup);
+    if (!error && split_fd_delivery) error=md_fd_install_target(&loan->delivery,0,0);
+    if (!error) error=md_fd_install_loan(&loan->delivery,loan->retirement->loan);
+    if (!error) readiness_deliver(t);
+    return error;
 }
 
 static int readiness_prepare_loan(struct thread *t,unsigned index) {
@@ -321,6 +359,7 @@ static void readiness_request_loan(struct thread *t) {
     if (!readiness_restore(t,READINESS_RESTORE_LOAN,0)) return;
     int error=readiness_prepare_loan(t,o->lending);
     if (error) { readiness_reply(t,error); return; }
+    o->loan_pending=1;
     t->phase=DISPATCHING;
     if (!t->entry.control) buffer_capture(t,&o->continuation);
     buffer_reply(t,MD_EPOLL_LOAN);
@@ -372,10 +411,10 @@ static void readiness_selected(struct thread *t,long result) {
         for (struct thread *p=threads;p;p=p->next) if (p->pid && p->born && p->descriptors.selector==o->request.group) alive=1;
         if (!alive) result=md_fd_admission_retire(o->admission,o->request.group);
         else { retry_wait(t,RETRY_READINESS); CHECK(!md_event_signal(fd_ready)); return; }
-    } else {
-        result=md_fd_admission_observed(o->admission,&o->request,result);
-        if (!result) for (struct thread *p=threads;p;p=p->next)
-            if (p->pid && p->descriptors.selector==o->request.group) cooperative_routes_publish(p);
+    } else if (!result) {
+        /* The task action publishes routes on actual installation, including
+         * an installation deferred to a peer's return barrier. */
+        result=md_fd_admission_covered(o->admission,&o->request);
     }
     if (result) readiness_reply(t,result);
     else { retry_wait(t,RETRY_READINESS); CHECK(!md_event_signal(fd_ready)); }
@@ -436,12 +475,11 @@ static int readiness_shared(struct thread *t) {
 }
 
 static void readiness_activated(struct md_fd_object *queue) {
-    /* Cold admission only: wake the exact waits that entered before this
-     * queue gained its virtual transport. Their owner retains the deadline,
-     * native result and temporary signal mask. No other task is stopped. */
+    /* Wake only waits on the affected queue. Their owner retains the
+     * deadline, native result and temporary signal mask. */
     for (struct thread *p=threads;p;p=p->next) {
         struct readiness_owner *o=p->readiness;
-        if (p->pid && o && o->queue==queue && readiness_waiting(p)
+        if (p->pid && o && !o->operation && o->queue==queue && readiness_waiting(p)
                 && !p->io.socket_waking) {
             p->io.socket_waking=1;
             tracee_request(p,PTRACE_INTERRUPT,NULL,NULL,"epoll-cold-admission");
@@ -519,15 +557,15 @@ void readiness_start(struct thread *t) {
             }
         } else {
             if (readiness_shared(t)) return;
-            if (!queue && !t->signals.host) { readiness_reply(t,MD_EPOLL_NATIVE); return; }
+            if (!queue && !t->signals.host && !o->wait.scalar_timeout_only) { readiness_reply(t,MD_EPOLL_NATIVE); return; }
             struct md_epoll_frame *frame;
             struct md_buffer_span span;
             error=md_buffer_span(&t->fs.buffer,&span);
             if (error) { readiness_reply(t,error); return; }
             frame=span.data;
             int masked=t->signals.host && frame->masked;
-            if (!queue && !masked) { readiness_reply(t,MD_EPOLL_NATIVE); return; }
-            if (md_control_epoll_native_wait(o->queue)
+            if (!queue && !masked && !o->wait.scalar_timeout_only) { readiness_reply(t,MD_EPOLL_NATIVE); return; }
+            if (!o->wait.scalar_timeout_only && md_control_epoll_native_wait(o->queue)
                     && !masked && frame->timed && !frame->timeout.tv_sec && !frame->timeout.tv_nsec) {
                 readiness_reply(t,MD_EPOLL_NATIVE); return;
             }
@@ -543,12 +581,17 @@ void readiness_start(struct thread *t) {
         }
     }
     queue=md_control_epoll_from_object(o->queue);
-    if (!o->admission) {
+    if (o->operation==EPOLL_CTL_ADD && !o->files.table && !o->admission && !o->reserved) {
         /* Serialize cold admissions only after releasing the caller's table
          * turn. Earlier readiness operations must drain those same turns;
          * parking them behind an admission would create a wait cycle. */
         if (readiness_activation && readiness_activation!=o) { retry_wait(t,RETRY_READINESS); return; }
         error=md_control_epoll_admit_begin(queue);
+        /* A first task-affine ADD can still be in the caller after selector
+         * installation. Its completion wakes retries without holding a turn. */
+        if (error==-EBUSY && !md_control_epoll_native_wait(o->queue)) {
+            retry_wait(t,RETRY_READINESS); return;
+        }
         if (error<0) { readiness_reply(t,error); return; }
         o->reserved=error;
         if (error) {
@@ -583,10 +626,9 @@ void readiness_start(struct thread *t) {
             task_action_start(t); return;
         }
         if (error!=2) { readiness_reply(t,error); return; }
-        error=md_control_epoll_admit_finish(queue,1); o->reserved=0;
-        if (error) { readiness_reply(t,error); return; }
-        readiness_activated(o->queue);
-        readiness_admission_release(o,0);
+        /* Release the inventory's table turns, not the queue reservation.
+         * Installed selectors are harmless if the first ADD fails. */
+        readiness_selectors_release(o);
     }
     struct md_control_file provider=md_fd_object_readiness(o->target);
     if (o->task_target) {
@@ -612,11 +654,16 @@ void readiness_start(struct thread *t) {
             CHECK(!md_fd_order_complete(&o->files)); retry_wait(t,RETRY_READINESS); return;
         }
         if (error) { readiness_reply(t,error); return; }
-        readiness_activated(o->queue);
+        o->reserved=0; /* The task ctl now owns any cold reservation. */
         o->native_caller=1; readiness_progress(t); return;
     }
-    readiness_reply(t,md_control_epoll_ctl(queue,o->operation,o->number,o->target,provider,&o->event,
-        o->received ? o->received->fds[0] : -1));
+    int native=o->received ? o->received->fds[0] : -1;
+    if (o->reserved) {
+        error=md_control_epoll_admit_add(queue,o->number,o->target,provider,&o->event,native);
+        o->reserved=0;
+        if (!error) readiness_activated(o->queue);
+    } else error=md_control_epoll_ctl(queue,o->operation,o->number,o->target,provider,&o->event,native);
+    readiness_reply(t,error);
 }
 
 static void readiness_capture(struct thread *t,unsigned command,long value) {
@@ -651,6 +698,14 @@ static void readiness_mask_saved(struct thread *t,long result) {
     readiness_start(t);
 }
 
+static int host_scalar_timeout_only(void) {
+    /* Supervisor-thread only. An invalid descriptor cannot consume an event.
+     * A policy error is not evidence that the kernel lacks the operation. */
+    static int abi;
+    if (!abi) abi=syscall(SYS_epoll_pwait2,-1,NULL,0,NULL,NULL,8)<0 && errno==ENOSYS ? -1 : 1;
+    return abi<0;
+}
+
 static void readiness_begin(struct thread *t,const struct user_pt_regs *r) {
     struct md_buffer_span span;
     int error=md_buffer_span(&t->fs.buffer,&span);
@@ -658,6 +713,8 @@ static void readiness_begin(struct thread *t,const struct user_pt_regs *r) {
     if (!error && !o) error=-ENOMEM;
     if (error) { buffer_reply(t,error); return; }
     if (r) o->continuation=*r;
+    if (t->execution.request.nr==SYS_epoll_pwait2)
+        o->wait.scalar_timeout_only=host_scalar_timeout_only();
     for (unsigned n=0;n<READINESS_QUEUES;++n) o->loans[n].number=-1;
     if (!filter_chain_captured(t) && (t->execution.request.nr==SYS_epoll_pwait || t->execution.request.nr==SYS_epoll_pwait2
             || t->execution.request.nr==SYS_epoll_ctl)) {
@@ -738,8 +795,19 @@ static void readiness_effect_done(struct thread *t,long result) {
     readiness_task_progress(t,1,result);
 }
 
+static int readiness_missing_task_queue(const struct readiness_owner *o) {
+    return !o->poll && !o->operation && o->loans[READINESS_TASK_QUEUE].number<0
+        && md_control_epoll_task_descriptor(md_control_epoll_from_object(o->queue))>=0;
+}
+
 static void readiness_native_call(struct thread *t) {
     struct readiness_owner *o=t->readiness;
+    /* Publication can race a parked frame on its way to a blocking call.
+     * Never replace a probe that already holds an undelivered virtual event. */
+    if (!o->wait.virtual_count && readiness_missing_task_queue(o)) {
+        readiness_wait_cancel(t);
+        o->lending=READINESS_TASK_QUEUE; readiness_request_loan(t); return;
+    }
     if (t->entry.control) {
         struct md_buffer_span span; CHECK(!readiness_frame(t,&span));
         struct md_epoll_frame *frame=span.data;
@@ -812,7 +880,7 @@ static void readiness_park(struct thread *t,uintptr_t address) {
 static void readiness_task_progress(struct thread *t,int completed,long value) {
     struct readiness_owner *o=t->readiness;
     if (completed) readiness_wait_cancel(t);
-    if (o->detached && o->loans[READINESS_TASK_QUEUE].number>=0) {
+    if (o->detached && (o->loans[READINESS_TASK_QUEUE].number>=0 || o->wait.polling_native)) {
         o->restore_completed=completed;
         if (!readiness_restore(t,READINESS_RESTORE_WAIT,value)) return;
         o->restore_completed=0;
@@ -823,7 +891,8 @@ static void readiness_task_progress(struct thread *t,int completed,long value) {
     struct md_control_actor actor={.pid=t->pid,.signals=t->signals.pending};
     if (o->task_control) {
         if (completed) {
-            md_control_epoll_task_finish(o->task_control,value); o->task_control=NULL;
+            int error=md_control_epoll_task_finish(o->task_control,value); o->task_control=NULL;
+            if (error) value=error;
             CHECK(!md_event_signal(fd_ready));
             CHECK(!md_fd_order_complete(&o->files));
             if (!value) readiness_activated(o->queue);
@@ -857,15 +926,12 @@ static void readiness_task_progress(struct thread *t,int completed,long value) {
         if (!t->entry.control) buffer_capture(t,&o->continuation);
         buffer_reply(t,MD_EPOLL_COPY); return;
     }
-    if (!o->poll && task_descriptor>=0 && o->wait.blocking && o->native_call.number==SYS_ppoll) {
+    if (!o->poll && o->wait.blocking && o->native_call.number==SYS_ppoll) {
         /* The adapter's private stack owns these few wait arguments. Release
          * the shared transport slot before sleeping, including with a mask. */
         o->park_pending=1; t->phase=DISPATCHING;
         if (!t->entry.control) buffer_capture(t,&o->continuation);
         buffer_reply(t,MD_EPOLL_PARK); return;
-    }
-    if (!o->poll && task_descriptor<0 && md_control_epoll_task_descriptor(md_control_epoll_from_object(o->queue))>=0) {
-        o->lending=READINESS_TASK_QUEUE; readiness_request_loan(t); return;
     }
     if (!o->poll) {
         struct md_epoll_frame *frame=span.data;
@@ -875,14 +941,13 @@ static void readiness_task_progress(struct thread *t,int completed,long value) {
             if (readiness_restore(t,READINESS_RESTORE_WAIT,0)) readiness_task_progress(t,0,0);
             return;
         }
-        if (!o->detached && task_descriptor<0 && frame->native_output && !independent
-                && (frame->timeout.tv_sec || frame->timeout.tv_nsec)) {
+        if (!o->detached && task_descriptor<0 && frame->native_output && !independent && o->wait.blocking) {
             frame->park=(struct md_epoll_park){.timeout=frame->timeout,.mask=frame->mask};
             o->park_pending=1; t->phase=DISPATCHING;
             if (!t->entry.control) buffer_capture(t,&o->continuation);
             buffer_reply(t,MD_EPOLL_PARK); return;
         }
-        if (!o->detached && independent) {
+        if (!o->detached && independent && !(o->wait.scalar_timeout_only && frame->timed)) {
             /* A native wait writes directly to the application's output and
              * uses no transport pointers. Sleeping with a shared pool slot
              * would exhaust it across forked clients and block their wakeups. */
@@ -900,7 +965,7 @@ void readiness_progress(struct thread *t) {
     if (o->received && o->loans[READINESS_NATIVE_QUEUE].number<0) {
         o->lending=READINESS_NATIVE_QUEUE; readiness_request_loan(t); return;
     }
-    if (md_control_epoll_task_descriptor(md_control_epoll_from_object(o->queue))>=0
+    if ((o->task_control || md_control_epoll_task_descriptor(md_control_epoll_from_object(o->queue))>=0)
             && o->loans[READINESS_TASK_QUEUE].number<0) {
         o->lending=READINESS_TASK_QUEUE; readiness_request_loan(t); return;
     }
@@ -1042,7 +1107,8 @@ int readiness_native_event(struct thread *t,int status) {
             o->finishing=1; o->finish_result=md_poll_wait_interrupted(o->poll,&actor);
             wait_cancel_entry(t,EPOLL_CALL); return 1;
         }
-        if (o->wait.blocking && md_control_epoll_task_ready(md_control_epoll_from_object(o->queue),&actor)>0) {
+        if (o->wait.blocking && (readiness_missing_task_queue(o)
+                || md_control_epoll_task_ready(md_control_epoll_from_object(o->queue),&actor)>0)) {
             o->resample=1;
             wait_cancel_entry(t,EPOLL_CALL); return 1;
         }
@@ -1195,6 +1261,16 @@ void readiness_buffer_control(struct thread *t,const struct supervisor_control_r
     case MD_BUFFER_EPOLL_WAIT:
         if (t->phase!=DISPATCHING || !t->readiness || t->readiness->done
                 || (!t->readiness->received && !t->readiness->native_caller)) break;
+        if (t->readiness->loan_pending) {
+            long raw=(long)control->args[0];
+            if (control->args[1]!=MD_EPOLL_LOAN || raw>0 || raw < -4095) break;
+            if (r) t->readiness->continuation=*r;
+            t->readiness->loan_pending=0;
+            if (t->readiness->loans[t->readiness->lending].number<0)
+                readiness_reply(t,raw ? raw : -EPROTO);
+            else readiness_progress(t);
+            return;
+        }
         if (t->readiness->copy_pending) {
             if (control->args[1]!=MD_EPOLL_COPY || (long)control->args[0]>0) break;
             t->readiness->copy_pending=0;

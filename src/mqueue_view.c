@@ -10,18 +10,17 @@
 /* Directory-only capability until POSIX queue IO is implemented. No ordinary
  * file creation may bypass the queue authority through this filesystem. */
 struct md_mqueue_view {
-    int storage,root;
+    int storage;
     struct stat identity;
 };
 struct md_mqueue_view *md_mqueue_view_new(int parent,const struct md_user_namespace *owner) {
     struct md_mqueue_view *v=calloc(1,sizeof(*v));
     if (!v) return NULL;
-    v->storage=v->root=-1;
     v->storage=md_temporary_directory_new(parent);
     if (v->storage<0) { errno=-v->storage; goto failed; }
     if (mkdirat(v->storage,"mqueue",0700)) goto failed;
-    v->root=openat(v->storage,"mqueue",O_PATH|O_DIRECTORY|O_CLOEXEC);
-    if (v->root<0 || fstat(v->root,&v->identity)) goto failed;
+    if (fstatat(v->storage,"mqueue",&v->identity,AT_SYMLINK_NOFOLLOW)) goto failed;
+    if (!S_ISDIR(v->identity.st_mode)) { errno=ENOTDIR; goto failed; }
     v->identity.st_uid=md_user_namespace_into(owner,0,0);
     v->identity.st_gid=md_user_namespace_into(owner,1,0);
     v->identity.st_mode=S_IFDIR|01777;
@@ -32,11 +31,17 @@ failed:;
 }
 void md_mqueue_view_free(struct md_mqueue_view *v) {
     if (!v) return;
-    if (v->root>=0) close(v->root);
     if (v->storage>=0) md_temporary_directory_release(v->storage);
     free(v);
 }
-int md_mqueue_root(const struct md_mqueue_view *v) { return v->root; }
+int md_mqueue_open_root(const struct md_mqueue_view *v) {
+    int fd=openat(v->storage,"mqueue",O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) return -errno;
+    struct stat st;
+    int r=md_mqueue_stat(v,fd,&st);
+    if (r) { close(fd); return r; }
+    return fd;
+}
 int md_mqueue_stat(const struct md_mqueue_view *v,int fd,struct stat *st) {
     if (fd<0) return -ENOENT;
     struct stat native;

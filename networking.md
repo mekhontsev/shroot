@@ -228,6 +228,9 @@ a listener. A published zero-port bind selects a host-permitted port within
 the guest's ephemeral range; an explicit port keeps the host's denial.
 Guest backing sockets use ephemeral native ports. Conflicts and
 final release belong to the same endpoint/forwarding owners.
+Reuse options apply to guest bindings and public listeners, not to the
+ephemeral ports of private carriers. Each selected receiver owns a distinct
+native queue, including when several sockets subscribe to the same group.
 Reusable UDP wildcard and address-specific endpoints share the existing physical
 listener. Closing the wildcard retains that listener while a matching endpoint
 still owns it; ingress must resolve a live logical receiver before delivery.
@@ -255,13 +258,26 @@ selection or IPv6 loopback semantics. This does not reinterpret wildcard binds
 or incoming packet addresses, and cannot fall through to another namespace's
 listener via the default route.
 
-`network_io` uses the shared exact-description capture and cancellable IO owner
-for control, connect/accept and addressed TCP/UDP calls. No table/fabric turn
-spans blocking IO or guest copying. Connect/accept jobs use the existing
-completion event and interrupt/reap path; cancellation closes an undelivered
+`network_io` captures the exact open file description for control, connect/accept
+and addressed TCP/UDP calls. No table/fabric turn spans blocking IO or guest
+copying. TCP connect and accept jobs use the existing completion event
+and interrupt/reap path; cancellation closes an undelivered
 accepted FD. Ordinary stream IO remains native. Shared payload/vector helpers
 serve both Unix ancillary transport and routed message IO; native networking
 does not allocate these routed owners.
+
+UDP connect, reconnect and `AF_UNSPEC` disconnect need no interruptible job,
+even on blocking sockets. The native peer change and endpoint update share
+one fabric lock. Publication follows the original bind address, not the source
+selected for a peer. That selection survives reconnect. Disconnect clears the
+peer mapping and restores the bind address, including a wildcard.
+
+A successful disconnect preserves a requested nonzero guest port and its
+publication. Only if the kernel releases the private IP port does Shroot
+bind the same socket to port zero and read back its address. Host errors
+propagate. For `bind(0)` and implicit autobind, kernel release instead drops
+the guest port and its share of any listener. The private Unix loopback
+carrier keeps its bound pathname until final close.
 
 `network_connection` owns mediated TCP handshake completion and its readiness
 overlay. The relay retains the actual upstream connect; acceptance by the local
@@ -368,8 +384,6 @@ This is connection-time transport policy, not full Linux live PMTU convergence.
 Application transport options are copied to new relay sockets; changing them
 while that endpoint has active relay mappings also returns `EBUSY`, rather than
 updating only the local leg. Unmediated native sockets remain independently mutable.
-UDP `AF_UNSPEC` disconnect resets the selected source and private flow mapping;
-the original explicit binding remains distinct from the previous route's source.
 External IPv6 TCP/UDP uses native backing sockets and requires an IPv6 route
 permitted to the executor by Android/VPN policy; Shroot does not alter that policy.
 
@@ -746,9 +760,8 @@ relay. Topology admission is separate; address activation does not make an
 unrelated firewall update retarget a retained native connection. Counters do not change admission, so adding them
 does not revoke an existing native stream. They account for observed mediated
 traffic, not payload on already native connections; this is not complete kernel
-packet accounting. New flows reaching counters use mediation. Direct path
-records are bounded per endpoint and
-retained until socket close, including accepted stream owners. Relayed flows
+packet accounting. New flows reaching counters use mediation. Each endpoint
+retains at most 1024 direct paths until close or disconnect. Relayed flows
 retain their original NAT binding, as do direct flows. Adding NAT chains and
 counters therefore cannot revoke an existing unmediated flow; non-NAT filter
 changes still undergo both-direction admission checks. Relayed flows
@@ -758,9 +771,12 @@ filter rules: its queued source identity must survive sending-socket closure.
 The retained tuple does not authorize delivery to a reused native port; closed
 peers cannot receive new traffic. A listener-to-connected-worker handoff resolves
 the eligible receiver again only when the endpoint catalogue changes. Queued
-datagrams retain their chosen target; queued replies retain their admitted native
-tuple even if that sender closes. Addressed UDP reuses its established translation
-instead of interpreting NEW/NAT for each send. Removed/down interfaces and
+datagrams are never retargeted; queued replies retain their admitted source
+tuple after sender close. On disconnect or close the relay can drain up to
+16 replies per eligible flow against the old binding before invalidating the
+receiver. New ingress resolves a live receiver, even for the former peer.
+Addressed UDP reuses its established translation instead of interpreting
+NEW/NAT for each send. Removed/down interfaces and
 disabled forwarding stop mediated traffic; established direct native IO is not
 intercepted by such topology updates.
 

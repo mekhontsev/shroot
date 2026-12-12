@@ -51,7 +51,7 @@ int md_fs_mqueue_operation(struct md_filesystem *fs,struct md_mount_namespace *v
         struct stat st; r=md_mqueue_stat(queues,fd,&st);
         if (!r && !(q->flags&O_PATH)) r=md_file_permissions(&st,R_OK,id);
         if (!r) r=md_reopen_file(fd,(int)q->flags|O_CLOEXEC,&out->open_completion);
-        if (r>=0) { out->fd=r; r=0; md_view_capture(fs,view,mount,out,output); }
+        if (r>=0) { out->fd=r; r=0; md_view_capture_open(fs,view,mount,out,output,q->flags); }
         break;
     }
     case MD_FS_CHMOD:

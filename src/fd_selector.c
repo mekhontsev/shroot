@@ -104,8 +104,17 @@ unsigned md_fd_selector_width(const struct md_fd_selector *a,unsigned kind,int f
     /* A new requirement beside a full byte in this word already establishes
      * a run. Installing an exact filter first would charge the kernel twice.
      * Do not seed a previously untouched word from its neighbour alone. */
-    unsigned in_word=byte%(MD_FD_SELECTOR_WORD/8);
-    if (!prior && !(left && in_word) && !(right && in_word+1<MD_FD_SELECTOR_WORD/8)) return 1;
+    enum { word_bytes=MD_FD_SELECTOR_WORD/8 };
+    unsigned in_word=byte%word_bytes;
+    if (!prior && !(left && in_word) && !(right && in_word+1<word_bytes)) return 1;
+    /* A second slot at the edge of a fully covered neighbour confirms
+     * that the run continues. Charge a single word, not each smaller
+     * window again. Never select an untouched word speculatively. */
+    if (prior && ((left && !in_word) || (right && in_word==word_bytes-1))) {
+        uint64_t neighbor;
+        memcpy(&neighbor,bits+(in_word ? byte+1 : byte-word_bytes),sizeof(neighbor));
+        if (neighbor==UINT64_MAX) return MD_FD_SELECTOR_WORD;
+    }
     if (left || right) {
         uint32_t other;
         memcpy(&other,bits+((byte-run)^(MD_FD_SELECTOR_RUN/8)),sizeof(other));

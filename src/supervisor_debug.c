@@ -453,6 +453,28 @@ int debug_syscall_exit(struct thread *t, const struct user_pt_regs *regs) {
     return debug_syscall_observed(t,&info);
 }
 
+int debug_terminal_syscall(struct thread *t) {
+    /* Some kernels terminate inside seccomp, with no syscall-exit stop.
+     * Only a matching, still outstanding guest entry can own this exit.
+     * The kernel's terminal stop remains held; no guest code can resume. */
+    if (!t->debug.call_active || t->debug.adapter || !t->entered) return 0;
+    struct seccomp_data call;
+    if (!md_debugger_syscall_entry(debugger,t->pid,&call)) return 0;
+    uint32_t decision;
+    CHECK(!md_seccomp_policy_eval(admission_policy(t),&call,&decision));
+    unsigned action=decision&SECCOMP_RET_ACTION_FULL;
+    if (action==SECCOMP_RET_KILL_THREAD) {
+        /* Only a last-thread kill has the process-fatal exit sequence. */
+        for (const struct thread *peer=threads;peer;peer=peer->next)
+            if (peer!=t && peer->pid && peer->tgid==t->tgid) return 0;
+    } else if (action!=SECCOMP_RET_KILL_PROCESS) return 0;
+    struct user_pt_regs regs;
+    if (!registers(t->pid,&regs)) return 1;
+    if (regs.pc!=call.instruction_pointer) return 0;
+    signal_host_fatal(t);
+    return debug_syscall_exit(t,&regs);
+}
+
 struct debug_host_policy_probe {
     struct thread *thread;
     struct seccomp_data *call;

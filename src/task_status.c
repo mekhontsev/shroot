@@ -121,8 +121,9 @@ long md_status_decimal(const char *text,const char *field) {
         while (*p==' ' || *p=='\t') ++p;
         unsigned value=0,digits=0;
         while (*p>='0' && *p<='9') {
-            if (++digits>9) return -EIO;
-            value=10*value+(unsigned)(*p++-'0');
+            unsigned digit=(unsigned)(*p++-'0');
+            if (value>(INT32_MAX-digit)/10) return -EIO;
+            value=10*value+digit; ++digits;
         }
         return !digits || *p!='\n' ? -EIO : (long)value;
     }
@@ -134,6 +135,10 @@ static long status_decimal(int tid,const char *field) {
     return result<0 ? result : md_status_decimal(text,field);
 }
 long md_task_parent(int tid) { return status_decimal(tid,"PPid:"); }
+long md_task_fd_capacity(int tid) {
+    long slots=status_decimal(tid,"FDSize:");
+    return slots ? slots : -ESRCH;
+}
 long md_task_core_dumping(int tid) {
     long value=status_decimal(tid,"CoreDumping:");
     return value>1 ? -EIO : value;

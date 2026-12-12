@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "device_tree.h"
+#include "host_fs_view.h"
 #include "fuse_device.h"
 #include "fuse_transport.h"
 #include "fuse_session.h"
@@ -35,6 +36,18 @@ static struct md_fs_result request(struct md_filesystem *fs,unsigned operation,c
         .directory={-1,-1},.path={path,NULL}};
     struct md_fs_output output={.control=control ? capture : NULL,.control_context=control};
     struct md_fs_result r; md_fs_execute(fs,&q,&r,&output); return r;
+}
+static void check_descriptor_links(struct md_provider_tree *dev) {
+    /* A minimal host devtmpfs has no userspace aliases. Check the portable
+     * projection alone, without falling through to the test host's /dev. */
+    const char *names[]={"fd","stdin","stdout","stderr"};
+    const char *targets[]={"/proc/self/fd","/proc/self/fd/0","/proc/self/fd/1","/proc/self/fd/2"};
+    for (unsigned i=0;i<sizeof(names)/sizeof(*names);++i) {
+        char target[64];
+        ssize_t n=readlinkat(md_provider_tree_root(dev),names[i],target,sizeof(target));
+        if (n<0) fprintf(stderr,"portable /dev/%s: %s\n",names[i],strerror(errno));
+        assert(n==(ssize_t)strlen(targets[i]) && !memcmp(target,targets[i],n));
+    }
 }
 static void check_device(struct md_filesystem *fs) {
     struct md_fs_result r=request(fs,MD_FS_STAT,"/dev/fuse",0,NULL);
@@ -260,6 +273,12 @@ void md_test_fuse_device(const char *path) {
     unsigned reopens=0; device_reopens=&reopens;
     assert(!md_fs_devices_prepare(&fs,0,NULL,&dev)); fs.devices=dev;
     device_reopens=NULL;
+    check_descriptor_links(dev);
+    int parent=md_fs_private_mounts_parent(store); assert(parent>=0);
+    struct md_provider_tree *projection=md_host_fs_new(parent,MD_HOST_FS_DEV);
+    assert(!close(parent) && projection);
+    check_descriptor_links(projection);
+    md_provider_tree_release(projection);
     fprintf(stderr,"/dev: %u published nodes reopened by name\n",reopens);
     assert(!reopens);
     md_inode_measure(store,NULL);
@@ -278,7 +297,7 @@ void md_test_fuse_device(const char *path) {
     check_device(&fs); portable_metadata(&fs,0); portable_directories(&fs); continuations(&fs); sessions();
     struct md_fs_result shm=request(&fs,MD_FS_OPEN,"/dev/shm/test",O_CREAT|O_RDWR,NULL);
     assert(!shm.error && shm.fd>=0 && write(shm.fd,"ok",2)==2); close(shm.fd);
-    assert(md_mount_graph_portable(fs.mounts));
+    assert(!md_mount_graph_check_export(fs.mounts));
     struct md_mount_graph_parcel parcel={0};
     assert(!md_mount_graph_export(fs.mounts,store->lifetime->root,&parcel));
     struct md_mount_namespace *imported=NULL;

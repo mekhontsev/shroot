@@ -10,7 +10,7 @@ from test_oci_services import Suite
 POLICY = ('plain', 'blocked', 'ignored', 'allow', 'errno', 'trap', 'blocked-trap',
           'ignored-trap', 'kill', 'protected-creation', 'modern-mount',
           'modern-mount-filtered', 'modern-mount-denied', 'cold-identity',
-          'cold-identity-denied', 'oom-sharing', 'pid-init-signals',
+          'cold-identity-denied', 'oom-sharing', 'pid-init-signals', 'process-group-selection',
           'optional-native-calls', 'unavailable-calls', 'accept-calls', 'socket-service-filter',
           'vfork-shared-socket', 'namespace-service-filter', 'relative-path-filter',
           'proc', 'proc-limits', 'dumpability')

@@ -6,18 +6,19 @@ failure, and the checks that exercise it.
 
 | Looking for | Start here |
 | --- | --- |
-| Required behavior on Linux 5.15 | [Baseline](#baseline) |
+| Required behavior on Linux 5.10 | [Baseline](#baseline) |
 | A newer operation and its fallback | [Newer interfaces](#newer-interfaces) |
+| ARM64 kernel qualification | [VM checks](#arm64-kernel-vm-checks), [test evidence](tests/README.md), [validation limits](#validation-limits) |
 | Address-space and process interfaces | [Task-affine calls](#task-affine-calls-and-checkpoints), [process birth](#process-birth-and-proc-views), [memory and JIT](#memory-and-jit-repair) |
 | Guest filesystem and network interfaces | [Mount policies](#mount-policies-and-graphs), [network configuration](#network-configuration), [cgroups](#cgroups-and-device-policy) |
 | Profile masking versus real hardware coverage | [Host kernel profiles](#host-kernel-profiles), [validation limits](#validation-limits) |
 
 ## Baseline
 
-Shroot's minimum supported kernel is **Linux 5.15**. This is a design/support
-boundary, not a claim of complete host coverage. Native capability checks belong
-to guest launch; embedding applications must not make unrelated services depend
-on their success.
+Shroot's minimum supported host kernel is **Linux 5.10**. The kernel version
+alone does not guarantee the required operations. Check capabilities at guest
+launch under the selected executor, independently of other host services.
+Guest ABI versions do not set the host minimum.
 
 ### Bootstrap Placement
 
@@ -27,7 +28,6 @@ existing ARM64 syscall-regset and syscall-stop contract before guest entry;
 rejected placement terminates and reaps that task rather than running a partial
 image. ELF layout assertions cover 4/16 KiB preflight, while the nested runtime
 fixture covers repeated exec and mixed Base/lazy entry on the tested 4 KiB host.
-No newer-than-5.15 kernel interface is required.
 
 Guest `PR_GET_AUXV` (Linux 6.4) reads the same saved ELF image as guest
 `/proc/self/auxv`; it does not call the host prctl. `test_exec` checks guest
@@ -39,10 +39,10 @@ Guest FUSE advertises protocol 7.31, with older daemon negotiation, through a
 typed guest `/dev/fuse` and the existing descriptor transport. It does not open
 the host FUSE device, mount a kernel filesystem or require CONFIG_FUSE_FS.
 Requests use baseline event notification, private sealed memfd snapshots and
-O_TMPFILE-backed read-only shared mappings with ordinary pwrite/ftruncate;
-there is no post-5.15 host dependency. `test_fuse_transport`, `test_fuse_device`,
-`test_fuse_filesystem` and the stock rofiles/portal/squashfuse fixtures cover
-protocol, cancellation, publication and teardown. See [FUSE limits](fuse.md).
+O_TMPFILE-backed read-only shared mappings with ordinary pwrite/ftruncate.
+`test_fuse_transport`, `test_fuse_device`, `test_fuse_filesystem` and the stock
+rofiles/portal/squashfuse fixtures cover protocol, cancellation, publication
+and teardown. See [FUSE limits](fuse.md).
 `fuse_snapshot` reuses sealed images across exec/mmap with baseline F_DUPFD_CLOEXEC,
 FOPEN_KEEP_CACHE and explicit inode invalidation. Its bounded cache adds no host
 kernel dependency or work to ordinary native-backed IO.
@@ -50,12 +50,14 @@ kernel dependency or work to ordinary native-backed IO.
 ### Native Storage
 
 Directory cursor ordering in `ofd_order` optionally uses `fcntl(F_DUPFD_QUERY)`
-(Linux 6.10+) for exact local open-description comparison. An unsupported or
-denied command uses inode ordering without probing kcmp: a guest-visible
-unfiltered state cannot establish permission to issue that syscall. Active
-operations on the same native inode then share a queue, retaining their individual
-descriptors and offsets. This adds no work to ordinary data reads/writes or to a
-synchronous directory operation when no asynchronous reservation exists.
+(Linux 6.10+) for exact local open-description comparison. Only `EINVAL`,
+`ENOSYS`, `EPERM` or `EACCES` on the initial probe select inode ordering.
+Errors during subsequent exact comparisons propagate. Shroot does not probe
+`kcmp`: a guest-visible unfiltered state cannot establish permission to issue
+that syscall. With inode ordering, active operations on the same native inode
+share a queue but retain independent descriptors and offsets. This adds no
+work to ordinary data reads/writes or to a synchronous directory operation
+when no asynchronous reservation exists.
 `test_ofd_order` covers exact and forced-conservative admission, aliasing,
 cancellation and FD reuse. The 5.15 profile rejects `F_DUPFD_QUERY` explicitly.
 
@@ -63,7 +65,7 @@ Native-leaf storage uses baseline openat/fstat/fchmod, user xattrs, proc FD magi
 links and fsync. `inode_native.c` uses the retained proc alias for O_PATH metadata,
 not fchmodat2/AT_EMPTY_PATH. `inode_publication.c` uses renameat2 with
 RENAME_NOREPLACE and a shared lock-free 32-bit atomic hint; unsupported native
-filesystem operations return their errors. These primitives add no post-5.15
+filesystem operations return their errors. These primitives add no post-5.10
 dependency or shared startup probe. Store admission tests O_TMPFILE and user
 xattrs before enabling eligible native creation; denial keeps the catalogue
 allocator. Mixed directory enumeration uses getdents64 and bounded OFD cookies,
@@ -110,12 +112,11 @@ The namespace-local nftables adapter implements a supported subset of the
 over the existing Unix datagram carrier. Generation, tables/chains/rules/sets and
 atomic batches require neither host NETLINK_NETFILTER permission nor CONFIG_NF_TABLES.
 `network_flow` and `network_forward` apply IPv4 TCP/UDP flow filtering and NAT
-using ordinary sockets, epoll, eventfd and nonblocking IO, all predating 5.15.
+using ordinary sockets, epoll, eventfd and nonblocking IO, all predating 5.10.
 Unsupported expressions fail before publication; direct-flow revocation returns
 `EBUSY`, and native backing ports are not kernel-firewall isolated.
 `test_network_nft`, `probe_nft_runtime.py`, `probe_nft_traffic.py` and the stock
-Podman/Docker fixtures cover protocol, atomicity, traffic and cleanup. No
-post-5.15 host primitive or new shared-startup requirement is added.
+Podman/Docker fixtures cover protocol, atomicity, traffic and cleanup.
 Verdict maps, rule/base-chain logical counters, revision-zero xt TCP/UDP and
 DNAT/SNAT adapters, bridge hairpin control, netlink credential snapshots and
 IPv4 IP_PKTINFO use baseline userspace wire formats
@@ -126,7 +127,7 @@ and existing socket/relay owners. They introduce no newer host dependency.
 Cooperative-entry callers use iteration-bounded spinning followed by the existing
 futex handshake, without a borrowed clock mapping or hardware timer dependency.
 The separate worker retains its monotonic clock and time-bounded service budget.
-These mechanisms predate 5.15. Cooperative runtime/libc fixtures cover execution,
+These mechanisms predate 5.10. Cooperative runtime/libc fixtures cover execution,
 cancellation and filter fallback; the debugger fixture also runs stock Callgrind,
 whose loader removes the initial vDSO mapping. No shared-service prerequisite is
 added.
@@ -135,6 +136,15 @@ Admission uses actual operations under the selected executor identity, not an
 Android-version inference or `uname`-only capability check. Kernel configuration,
 SELinux, application filters and vendor backports affect availability. Headers
 merely allow compiling an operation; they do not make it available at runtime.
+
+Run `shroot --probe` as the intended executor. `bootstrap.c` accepts power-of-two
+page sizes from 4 to 64 KiB; that check does not qualify every size.
+`host_policy.c` requires matching real and effective UIDs and GIDs. Ordinary
+Linux users and Android app IDs 10000-19999 must have empty effective,
+permitted and inheritable capability sets. UID 0 and Android Shell (UID 2000)
+have separate admission rules. Shroot neither requires root nor changes the
+executor's identity.
+See [probe coverage and limits](#validation-limits).
 
 ### Limits, Cancellation And Landlock
 
@@ -163,43 +173,410 @@ for unbounded launches; admission errors fail that launch, never shared services
 `test_resources.py --case launch-cancel` covers idle/busy, dumpable/protected
 groups, ignored TERM, exact reaping and the distinction from cleanup failure.
 
-Guest Landlock filesystem ABI 1 is implemented by `landlock_policy`, the task
-resource owners and the filesystem worker; it does not require the host's
-`CONFIG_SECURITY_LANDLOCK` or become a shared-startup prerequisite. Its syscall
-numbers and filesystem rights predate the 5.15 baseline. Newer ABI rights are
-rejected, not advertised as enforced. Native host queries retain the kernel's
-own result. `landlock_guest` and `test_arch_runtime.py` distinguish that query
-from actual guest permission checks. The same ABI 1 assertions run under UID
-1000 in a reference Linux 6.18 QEMU VM; that reference does not raise Shroot's
-minimum. See [guest policy](architecture.md#guest-policy)
-for provider limits and the difference from native security confinement.
+`namespace_landlock.c` answers the guest filesystem ABI query with version 1.
+`landlock_policy`, the task resource owners and the filesystem worker enforce
+those rights and reject unknown rights. This guest ABI does not require
+`CONFIG_SECURITY_LANDLOCK` or provide native host confinement. See
+[guest policy](architecture.md#guest-policy) for provider limits.
+
+`test_arch_runtime.py` records the native `landlock_guest --probe` result
+separately from the guest filesystem and mount assertions. A native query
+reports the host ABI or error, not Shroot's ABI. Neither that query nor
+`--setup-only` tests enforcement. The native ABI 1 control under UID 1000
+in a Linux 6.18 QEMU VM is not evidence of native Landlock on 5.10.
 
 ### Syscall Entry And FD Publication
 
-The baseline includes pidfds, selective ptrace, seccomp notifications,
-`openat2`, `faccessat2`, `close_range` and shared/sealed memfds. The native read
-provider uses `openat2(RESOLVE_NO_SYMLINKS, O_PATH|O_NOFOLLOW)` to pin admitted
+The adapter uses pidfds, selective ptrace, seccomp notifications,
+`close_range` and shared/sealed memfds. Availability of native `openat2` and
+`faccessat2` depends on the [executor](#host-opens-and-filter-admission).
+The native read provider uses `openat2(RESOLVE_NO_SYMLINKS, O_PATH|O_NOFOLLOW)` to pin admitted
 task-independent paths. A missing or denied operation retains task-affine
 dispatch; self aliases and private PID views do not use this optimization.
 Both implicit proc paths and mounted native-PID views use it after logical
 mount/access admission; a namespace inode alone does not imply PID translation.
-These flags predate the 5.15 baseline. In particular,
-atomic `SECCOMP_ADDFD_FLAG_SEND` is a required FD-publication primitive, available
-since Linux 5.14. Separate ADDFD and reply calls are not an equivalent fallback:
-cancellation between them can leave an installed descriptor without a confirmed
-result. `CLOSE_RANGE_CLOEXEC` is available since 5.11. Both fit the 5.15 baseline.
+These flags predate the 5.10 baseline.
+
+`CLOSE_RANGE_CLOEXEC` (5.11) is distinct from unflagged `close_range`
+and `CLOSE_RANGE_UNSHARE`. The initial adapter tests the CLOEXEC flag on
+the unallocatable number `UINT_MAX`; only `EINVAL` selects ordered flag
+reads. Exec inherits this choice with the installed program. For the actual
+guest request, `guest_execution.c` tries the native operation first. Only
+`EINVAL` on a valid marking request selects emulation; `ENOSYS` and `EPERM`
+propagate. Hosts with the flag keep native range operations and flag reads.
+Without it, a single-slot mark without `UNSHARE` uses
+task-local `F_SETFD`. On `EBADF`, a zero-timeout `pselect6` distinguishes a
+free slot from one already allocated to an unfinished operation: Linux
+[validates the allocation bitmap](https://github.com/torvalds/linux/blob/v5.10/fs/select.c#L390-L421)
+and truncates the user sets to the table capacity. A free slot succeeds.
+If an observed reservation publishes, the task can mark the installed FD.
+If the mark still finds no file, it rechecks allocation: cancellation can
+have freed the slot without ever publishing a file.
+An interrupted internal probe is retried. If the probe fails, the supervisor
+can still establish that the slot lies outside the table using the calling
+task's `FDSize`. Within the table, capacity says nothing about an unfinished
+allocation; the original allocation-probe error is preserved.
+If the file is still unpublished, the operation joins the ordered
+shared-table path below. For a table with one owner, Shroot
+pages through the caller's open slots without allocating a guest FD or
+using `RLIMIT_NOFILE` as a bound. One supervisor-owned proc directory
+serves the whole scan and closes on completion or cancellation. It
+identifies the exact task, not a frozen table: after that task detaches,
+the same directory enumerates its new slots. The mark operation records
+only previously clear flags for rollback. Small journals fit on the stack;
+larger ones normally grow in the caller. If that growth returns `ENOMEM`,
+the supervisor stores the journal prefix for the lifetime of the existing
+buffer lease. No extra guest mapping or FD is required. If the observer cannot allocate
+or read the task's proc directory, the sole owner continues that journal
+with local `F_GETFD` calls after the last completed page. If the calling
+task's `/proc/<tid>/status` is readable, `FDSize` bounds this scan even
+when the task has lowered its hard limit to zero. It is the number of slots
+in the allocated table, not a count of open files. Without this observation,
+only a hole at the start of a nonfinal block needs a separate capacity
+probe. A missing proc entry is not proof
+that a live task has no descriptors. Errors from the task's own operations
+and errors decoding a directory page are not treated as missing visibility.
+This does not require either process to have a free slot. When requested,
+the kernel detaches the table before the
+operation returns. On a shared table a mark starting beyond its current
+capacity is a no-op at the instant capacity is observed. That observation
+alone does not authorize detaching the table: another task could grow it
+before the copy. A range starting at or above `INT_MAX` can detach without
+modifying any slot, regardless of concurrent growth.
+
+For a shared mark with `UNSHARE`, the adapter checks installed clear flags
+with a no-change setter under the original table's turn. The same turn
+covers loan retirement and the native, empty-range split. A rejected split
+leaves the table and flags unchanged. On success the adapter walks the
+caller's **new** table, not a journal of numbers from the old one.
+This includes files installed up to the kernel copy and excludes pending
+reservations. The old table no longer needs to wait for this private walk.
+After the split, loss of a directory page or a capacity probe can only slow
+the walk: neither a stale size nor the hard limit bounds the new table.
+This requires stable host permission for the adapter's flag operations.
+
+On a shared table, a multi-slot mark without `UNSHARE` takes one file-table
+turn for collection, application and rollback. Flag reads, replacements,
+copies and exec use the same order. Only the adapter's own queries remain
+direct inside the turn. The turn alone does not stop native producers:
+they can still fill holes. With removal and replacement excluded, a second
+walk checks that the installed population did not grow and tests holes
+for pending allocations. A changed population discards the journal before
+any mutation. A completely populated range needs no second walk. The
+allocation check uses scratch space alongside the journal in the same
+leased buffer; larger probes reuse one growing mapping.
+
+The shared journal holds up to 128 slot numbers in that buffer and
+spills larger batches to the existing supervisor archive. The first
+setter admits the whole ordered list and reserves a sparse recovery
+bitmap before any flag changes. This costs no extra message per slot.
+If the writer dies before admission there is nothing to publish. After
+admission, terminal cleanup publishes the whole batch under the turn,
+without allocating or rescanning a range that can now contain new files.
+The table owns outstanding close-on-exec bits for flag reads, fdinfo,
+private copies and exec. Closing or replacing one slot retires only its
+own bit. Normal completion needs no deferred copy, and a completed
+rollback leaves the previous metadata intact.
+
+For a native `accept` or `accept4` the adapter registers the allocation
+attempt before the wait and reports its result afterwards. Neither registration
+nor receipt holds the file-table turn while blocked in the kernel.
+An ordered range operation stages marks for allocated but unpublished
+numbers. The marks commit together with the installed-file journal.
+The caller rechecks each reservation after staging. A slot that became
+free or acquired a file during admission restarts collection before
+the first write. A still unowned reservation is not a successful mark.
+An attempt admitted after that commit, including a restart, cannot inherit
+it. A successful `F_GETFD` can observe the pending bit before the accepting
+task sets it in the kernel; an uninstalled slot still reports `EBADF`.
+Cancellation rechecks outstanding numbers against the allocation bitmap
+before the signal handler can reuse them. An attempt can invalidate only
+marks committed after its admission. A slot still reserved but not yet
+installed confirms a surviving mark only when no newer attempt could
+have taken it and no competing cancellation invalidated the check.
+
+Before a private table copy, the descriptor owner reserves space for
+every possible pending mark. No new mark can start under the source turn,
+but a native allocator can finish or die during the copy. The owner selects
+the confirmed marks after kernel success, before releasing the source turn.
+The private table then determines which files actually crossed the boundary:
+an installed file receives its bit on fork or unshare, or is closed on
+successful exec before the new program starts. A hole carries no bit
+to its next user. The private table inherits neither the original
+attempts nor a wait for them. A failed operation discards its plan.
+Native range support needs no plan or additional descriptor calls.
+
+An allocator killed during the wait cannot report the released number.
+If the kernel has returned a file, terminal observation uses the receipt,
+the observed syscall exit or the resident native journal. Each admission
+invalidates the previous result. Only a stop at the adapter's own return
+can supply a result before its first store; an unchanged argument at the
+return instruction is not proof of installation. A confirmed publication
+retains the mark independently of the remaining attempts, even if the
+range owner is still staging the batch.
+Otherwise a confirmed vacancy can account for one lost reservation in
+that batch. Kernel selection of a free number supplies this evidence;
+replacement at a caller-selected number does not.
+On the fallback path an ordered flag read of a live, unflagged slot
+with a mark exposed to cancellation first checks the results of live
+allocators. A syscall can have returned a number before its adapter
+reports it. The descriptor owner uses that evidence for flag reads,
+fdinfo and table copies without waiting for the receipt or tracing
+unrelated native allocations. Only unresolved attempts
+contribute to the remaining reservation count.
+The same bitmap walk counts allocated but uninstalled slots, including
+those outside the original range. When every remaining registered
+attempt is accounted for elsewhere, the observed file is a replacement.
+The walk stops at that count and does not run on ordinary flag reads.
+A confirmed single-file close also retires a mark before any late receipt;
+`EBADF` or a successful `close_range` cannot establish removal of that file.
+
+`allocation_during_table_copy` in `component_supervisor_state` interleaves
+publication and cancellation with successful and failed copies at fork,
+unshare, close-range unshare and exec, for both native result sources.
+`range-slot`, `range-sparse`, `range-batch` and `range-detach` in
+`resource_guest` cover shared O_PATH and exec, reuse of holes, private
+multi-page ranges above a zero hard limit, and detachment from a live peer.
+`range-origin` replaces a typed descriptor at the same slot after a valid
+or rejected detach. The peer must retain its original namespace handle on
+success and see the replacement on rejection.
+`range-origin-exec` checks that closing a marked slot at exec removes its
+type even when the kernel reuses the number without an explicit dup.
+`range-private-budget` checks all 320 descriptor flags in a private table
+and in its parent with no guest address space available for journal growth.
+`test_fd_range` also distinguishes a thread's private table from its
+leader's and covers an exhausted observer and failures during enumeration,
+marking, journal transfer and detach. `range-capacity` marks an empty range and a single slot
+above an expanded shared table with the caller's address-space budget at zero.
+`range-shared` and `range-shared-detach` check what
+a peer inherits at exec, including that rejection neither splits the table
+nor partially marks the range. `range-snapshot` checks flags on a private copy made by
+a competing `fork`. It also reads two bits in one bitmap word through
+the live shared table. After the first bit becomes set, the other must
+already be set; the reverse observation could straddle a successful mark.
+CTest's `guest_fd_range_*` groups (or `tests/test_resources.py BUILD --case fd-range`
+for a selected executor) exercises the private batch, shared ranges and
+pending `accept4` reservations in both Base and Lazy. Admission is checked
+per launch; the component test covers the journal, not guest execution.
+`range-reserved` requires the flag on the eventual descriptor, not just
+success from the mark. Its cancellation variant requires the reused number
+to start unmarked. Its detach variant brackets the pending slot with two
+installed descriptors: only the caller's copies acquire the flag, and the
+pending accept publishes only in the peer's original table.
+`range-interleaved` marks two pending reservations together, cancels and
+reuses one number, then checks flags and executes a new image: the surviving
+accept must close on exec, while the replacement directory must remain open.
+`range-restart` interrupts a marked reservation with `SA_RESTART` and
+checks that the restarted accept can acquire the same number without the
+old mark. The allocating task, syscall and FD number alone do not identify
+the allocation.
+`range-restart-pair` leaves a second marked accept active during restart.
+`range-native-reuse` immediately allocates an eventfd in the cancelled
+slot, without a duplicate or flag setter to clear stale state.
+`range-terminal`, `range-terminal-socket` and `range-terminal-single`
+kill one of two blocked acceptors sharing a table. They check the first
+flag read on a replacement eventfd or stream socket, then the flags on
+both files after the other accept returns, inside or outside the range.
+`range-live-receipt` checks the peer's first successful flag read without
+waiting for the accepting task to acknowledge the new descriptor.
+`range-copy` isolates plain `UNSHARE`: the copy reuses the pending
+number before the original accept completes, and each table retains its own flags.
+On a shared table, waiting for publication inside
+the mark can deadlock: the marking task may itself have to connect the client.
+`range-live-copy` checks fork and unshare after a first successful flag
+read. `range-racing-fork`, `range-racing-unshare` and `range-racing-exec`
+race a copy against publication without a prior flag read or receipt.
+`range-copy-holes` copies two still-blocked reservations and reuses both
+numbers. `range-copy-cancel` and `range-copy-cancel-pair` check a surviving
+reservation after cancellation in a later or the same marking batch.
+`range-copy-terminal`, `range-copy-terminal-open` and
+`range-copy-terminal-event` check reuse by allocating dup, open and
+native eventfd after fatal cancellation of one allocator. The eventfd
+case observes socket publication without first reading either flag.
+`range-published-death` checks a live socket after its
+allocator dies. `range-writer-death` terminates a shared-table writer
+after a visible mark or completion and checks the full word, exec,
+fdinfo and slot reuse. The component ownership test independently forces
+interrupted publication with no allocation budget, sparse slots and
+partial retirement across bitmap boundaries.
+
+On ARM64 Linux 5.10.223, controlled interruptions exercise copies after
+one allocator dies and another has returned a file but not yet reported it.
+A separate control kills the writer after its first successful setter and
+checks the complete mark, including fdinfo and exec. An ordinary writer run
+can finish before signal delivery. These controls do not establish ownership
+between kernel installation and syscall return, after death without a
+recoverable result or vacancy, or with simultaneous unregistered allocators.
+
+The [5.15 range implementation](https://github.com/torvalds/linux/blob/v5.15/fs/file.c#L617-L629)
+updates the bitmap under the file-table lock. Iterating visible descriptors
+while peers can allocate, replace or copy the table is not equivalent.
+For a shared-table split, the kernel
+[marks the copy before publishing it](https://github.com/torvalds/linux/blob/v5.15/fs/file.c#L687-L712).
+Detaching first and returning an error from a later marking step would leave
+the caller on a different table despite the failed call.
+Interrupting a peer blocked in `accept4` is not a transparent way to stop
+those changes: its reserved slot can become free before the accept restarts.
+Service cleanup is distinct from guest range marking: it closes descriptors in
+a private table. When a full table prevents opening `/proc/self/fd`, unflagged
+`close_range` closes the gaps around retained descriptors without allocating a
+slot. An individual close denial is reported, not counted as cleanup.
 See the [seccomp notification contract](https://man7.org/linux/man-pages/man2/seccomp_unotify.2.html)
 and [close_range flags](https://man7.org/linux/man-pages/man2/close_range.2.html).
 
-`host_open` keeps native openat2 when available. On ENOSYS, NO_SYMLINKS opens
-use an O_PATH-pinned no-follow component walk. Scoped opens of the retained
-directory itself use an atomic openat; nontrivial scoped walks fail explicitly.
-This fallback does not turn a permission denial into success or
-relax a requested resolve constraint. `test_host_open` compares its supported
-cases with the native oracle. Firmware denial remains independent of version.
+`SECCOMP_IOCTL_NOTIF_ADDFD` is required. Its optional `SECCOMP_ADDFD_FLAG_SEND`
+flag (5.14) installs an FD and answers its notification atomically.
+A signal can cancel a separate reply after installation succeeds.
+Only a receiver that can account for the installed FD may split these steps.
+In `notification_addfd.h`, `md_owned_addfd` retries without SEND only on
+`EINVAL` and remembers split delivery only after that installation succeeds.
+Permission errors propagate. A cancelled reply does not authorize repeating
+the open or closing a possibly reused slot.
+
+Two receivers have private tables: the short-lived task helper and the bootstrap
+after kernel exec unshares the table and before guest entry. On kernels without
+atomic SEND they can retain the installed FD across a cancelled reply and
+return it to the same step without another installation. Executable identity
+and backing are committed at installation, not reconstructed on replay.
+The loader may not enter guest code with an unacknowledged installation.
+
+For managed filesystem opens, the destination-table owner commits the FD
+and its origin together. If the bootstrap needed separate ADDFD and SEND,
+non-native opens use a receiver that can reconcile an interrupted return
+with that committed result. An ordinary notification cannot do this alone.
+Where the broker owns the open, it resolves the path once: a final error
+is a scalar reply, while a successful open transfers the retained result
+to the checked receiver. This applies to managed file opens and filesystem
+contexts; it never reopens a path to deliver an already executed effect.
+An open relative to a retained directory borrows the export's existing table
+turn. Its return checkpoint reports the installed descriptor even if delivery
+of the separate reply was interrupted. `retained-root-open /tmp` checks the
+directory identity, close-on-exec flag and lookup failure under a direct root.
+The startup probe returns a captured proc directory through the ordinary
+application FD channel and checks its type and close-on-exec flag. It tests
+publication in the caller's table, not a particular ioctl flag. Passing the
+probe and managed-open tests does not qualify every FD producer on 5.10.
+
+Virtual listener installation and task-local file mappings hold the destination
+table turn and reserve a descriptor loan before admission. On a host without
+atomic SEND the loan records the installed number before the separate reply.
+Re-delivery returns that number; cancellation retires the loan rather than
+installing another FD or closing a slot whose owner is unknown.
+
+An application using `ADDFD|SEND` on a guest listener has a different
+receiver: its interrupted syscall returns through the notification owner.
+On hosts without atomic SEND, that owner commits the installed number before
+waking the receiver. Cancellation cannot turn a committed installation into
+a second one. Hosts with atomic SEND still use one ioctl. The
+`listener-addfd-send` and `listener-addfd-fixed-send` guest cases exercise
+both fresh and replaced slots; the `seccomp-notify` component case interrupts
+delivery after installation and checks the FD, flags and retained reply.
+
+### ARM64 Kernel VM Checks
+
+With a static ARM64 build, `tests/test_kernel_vm.py BUILD --kernel ARM64_KERNEL`
+accepts `--runtime-probe` for admission, `--fixture ELF` for a native control,
+or `--runtime-guest ELF` to import and execute a fixture in a disposable store.
+For example, use `--runtime-guest BUILD/libshroot_guest_resource_guest.so
+--guest-args exec-custody /tmp` to check re-exec with a surviving shared-table
+peer. Add `--base` before `--guest-args` for Base entry. Add `--outer base`
+or `--outer lazy` to execute the same fixture inside an independent enclosing
+Shroot store. Use `--fixture` with the same `--guest-args` for the native
+control, with no Shroot layer. The runner records the arguments and, for
+store-backed runs, checks the initial admissions against the requested modes
+in outer-to-inner order. The `machine-entry=1` line from `--runtime-probe`
+is not an entry receipt. `SHROOT_ENTRY_ADMISSION` distinguishes requested
+and admitted mode at each layer; a Lazy-specific assertion also needs
+evidence of completed Lazy calls.
+
+Runtime guest runs use summary statistics by default. Before `--guest-args`,
+add `--trace` for per-event serial output or, with a test build, use
+`--admission-only` for a store-backed run without per-operation statistics.
+The harness keeps logs and hashes but deletes its temporary boot image unless
+given `--keep-initramfs`.
+To test a distribution, use a guest rootfs archive instead of a static fixture:
+
+```sh
+python3 tests/test_kernel_vm.py BUILD --kernel ARM64_KERNEL \
+  --host-initramfs HOST_LIBC.cpio --runtime-rootfs DEBIAN_ROOTFS.tar.gz \
+  --guest-args /usr/bin/dpkg-query -W libc6
+```
+
+The host initramfs is a trusted uncompressed newc archive containing the
+interpreter and shared libraries of the Linux **image helper**, at their
+host paths. It need not match the guest libc. Import and instance creation
+run as UID 1000 inside the VM, before the requested guest entry. `--outer`
+adds an enclosing runtime without changing the guest command. By default the
+VM keeps its input archive, image and instance in RAM. For storage tests,
+pass `--store-disk-mib 1536` to create a fresh ext4 filesystem for `/tmp`
+(`mke2fs` on the host PATH). The 5.10 and 5.15 reference initramfs filesystems
+reject `user.*` xattrs even before Shroot starts. If virtio block or ext4 is
+modular, supply matching uncompressed modules with repeated `--store-module`
+arguments in dependency order. Alternatively, `--store-snapshot FILE` uses a
+temporary QEMU overlay on a prepared raw ext4 disk. The driver records the
+base image digest and discards writes on exit. Only VM init loads the modules: the importer and
+runtime remain unprivileged. A native `--fixture` can use the same disk.
+The VM brings up loopback but has no external NIC. Use `--memory-mib` for
+larger boot archives. `--timeout` is the external watchdog, not a guest assertion.
+On expiry the report remains failed and retains the observed admissions and
+watchdog duration; the serial log shows which workload actually started.
+The default accelerator is TCG. Use `--accel kvm` on ARM64 Linux with access
+to `/dev/kvm` or `--accel hvf` on Apple silicon. Both run the same ARM64
+Linux kernel and Linux-built fixtures with the host CPU model. The runner
+records the accelerator and does not fall back silently. In particular,
+wall-clock limits on nested CTest commands can expire under TCG even when
+the same fixture and runtime pass on KVM.
+
+On ARM64 QEMU with Debian 5.10.223 (`5.10.0-32-arm64`) and Ubuntu 5.15.225
+(`5.15.0-208-generic`), the Alpine 3.23 minirootfs runs `apk info -e musl`,
+a shell pipeline and a copy/compare, in both Base and
+Lazy and in Lazy inside Base. Debian trixie-slim runs `dpkg-query -W libc6`
+and a GNU tar create/delete/extract/content check in both modes and in Base
+inside Lazy. These are distribution smoke tests, not the full nested suite
+or Android firmware measurements.
+
+The same L1 CTest selection passed 305/305 on each kernel
+(ARM64 QEMU/HVF, 4 KiB pages, UID 1000, ext4 snapshot, Lazy admitted,
+`-j 1 -LE 'benchmark|recursive'`). The reports identify the fixture and
+supervisor by SHA-256 prefixes `15a4c8fcc26a` and `1684ff378871`. They record
+admission, not per-call statistics.
+
+The full L2 runs (outer Base, inner Lazy) had failures on both kernels.
+Every failing case passed in a later full or focused run. Those runs used
+different builds and do not establish a full L2 pass on one build. See the
+[test guide](tests/README.md#linux-510-and-515) for checks and evidence.
+
+A passing exec test alone does not qualify application FD publication.
+`proc-custody /tmp` checks self and foreign image opens, including readable
+snapshots after the target is reaped. The same fixture passes on ARM64 5.10.223
+and 5.15.30 with Base, Lazy and direct-root entry. `proc-open-slots /tmp`
+checks foreign opens with zero or one available descriptor.
+
+On 5.10.223 and 5.15.30, `buffer-return /tmp` and `buffer-export /tmp` exercise cold
+descriptor-channel installation in Base and Lazy. For the former, pass
+`--run-arg=--bind --run-arg=/dev --run-arg=/attached`; for the latter,
+pass `--run-arg=--env --run-arg=SHROOT_TEST_CAPTURE_FALLBACK=1` before
+`--guest-args` to exercise capture without host descriptor copying. These
+check full-table errors, descriptor reuse and cancellation, not just startup.
+
+### Host Opens And Filter Admission
+
+For an admitted Android app UID, `host_policy.c` implements wrapped
+`faccessat2` requests with `faccessat` and compatible pinned-object checks.
+It reports `ENOSYS` for wrapped `openat2` and `fchmodat2` to their respective
+owners. These are host operations, not guest permission decisions.
+
+`host_open.c` keeps native `openat2` when available. Only `ENOSYS` selects
+the fallback. It can walk `RESOLVE_NO_SYMLINKS` paths using pinned no-follow
+components or open the retained directory itself atomically. A scoped
+single-leaf open is possible under restricted no-follow conditions; a walk
+requiring unavailable containment checks fails explicitly. No permission
+denial authorizes a weaker lookup. `file_calls.c` returns `EAGAIN` for an
+otherwise valid guest `RESOLVE_CACHED` request. See `test_host_policy`
+and `test_host_open`.
 
 Application-filter capture uses `interception_buffers` with
-`F_SEAL_FUTURE_WRITE` plus grow/shrink/seal seals, all within the 5.15 baseline.
+`F_SEAL_FUTURE_WRITE` plus grow/shrink/seal seals, all within the 5.10 baseline.
 The supervisor creates its shared writer before sealing; later guest mappings
 are shared/read-only. The writer must not be inherited by guest code. A denied
 memfd or seal fails preparation explicitly, never falling back to mutable guest
@@ -208,14 +585,16 @@ existing `interception_memory` turn through native installation, and
 `seccomp_capture` retains the slot through completion or confirmed task death.
 `test_seccomp_policy` covers seals, pinning, failure and reuse; the app-UID
 `filter-study` also covers concurrent source mutation, mapping replacement,
-CLONE_VM sharing and death during installation. These are native component
-tests on Linux 6.12, not full app-only or real-5.15 admission. Ordinary writable
-request pools do not use these seals. UID-2000 execution does not enable
-host-SIGSYS translation.
+CLONE_VM sharing and death during installation. These native component tests
+on Linux 6.12 do not establish full app-only admission or device support on
+5.10 or 5.15. Ordinary writable request pools do not use these seals.
+UID-2000 execution does not enable host-SIGSYS translation.
 The combined `signal-study` uses baseline rt_sigaction/procmask/pending,
 process_vm_readv/writev and the same ptrace events. It verifies native TSYNC
-publication ordering, SA_UNSUPPORTED normalization (available before 5.15),
-partial-size pending masks and EFAULT-after-commit behavior. Native component
+publication ordering, partial-size pending masks and EFAULT-after-commit
+behavior. The native `test_signal_shadow.c` controls require `SA_UNSUPPORTED`
+normalization (scenario 22) and atomic `ADDFD|SEND` (scenario 41). These
+are fixture requirements, not prerequisites for guest launch. Native component
 fixtures retain real dumpable=0 to exercise the `task_call` owner's fault-aware
 process_vm self-copy. Supervised guests use logical dumpability instead. The fixture uses baseline
 PTRACE_SEIZE/SYSEMU at handler-entry checkpoints and observes rt_sigreturn exit;
@@ -233,7 +612,14 @@ copies still shield their temporary register context and restore the native
 handler mask on completion. The shared signal suite covers all
 128 Base/lazy cases under app UID on Linux 6.12, including protected copying,
 nested handlers, nonlocal exits, application filters and temporary wait masks.
-Physical 5.15 coverage remains outstanding.
+These results do not qualify physical devices on 5.10 or 5.15.
+
+Fatal seccomp can terminate directly at the kernel exit event (ARM64
+5.10.223) or first report syscall exit (5.15.30). The [guest debugger](debugging.md)
+completes only a still-outstanding observation of the matching fatal call.
+`component_signal_checkpoint` checks the syscall stop and irreversible SIGSYS
+with and without TRACEEXIT, including protected tasks. A bare host control
+does not provide this normalization.
 
 The native notification protocol fixture retains a real kernel listener. Its exact-PC
 getpid carrier selects the winning captured filter, while other captured filters
@@ -245,17 +631,25 @@ post-debugger policy evaluation on the edited operands. ARM64 kernels differ in
 how register writes at syscall entry affect the first argument reported by the
 kernel. For a replaced entry, Shroot reads back the kernel syscall information
 when that argument changes and matches the notification to that exact value.
-These primitives and ADDFD_FLAG_SEND fit the 5.15 baseline, but current
-app-UID evidence is on 6.12 only. Production original-filter capture, lifecycle
-publication, signal waits and cold-denial/TSYNC admission ordering have focused
-app-UID coverage. `signal_pending`, `signal_fd` and task-affine epoll combine
-logical SIGSYS with native signal queues using baseline signalfd4, rt_sigtimedwait,
-PTRACE_PEEKSIGINFO, ppoll/pselect6 and epoll_pwait/pwait2. Blocking waits release
+Current app-UID evidence for this fixture is on 6.12 only.
+
+Production original-filter capture, lifecycle publication, signal waits and
+cold-denial/TSYNC admission ordering have focused app-UID coverage.
+`signal_pending`, `signal_fd` and task-affine epoll combine
+logical SIGSYS with native signal queues using signalfd4, rt_sigtimedwait,
+PTRACE_PEEKSIGINFO, ppoll/pselect6 and epoll_pwait. Managed waits do not
+require native [epoll_pwait2](#namespace-events-and-readiness). Blocking waits release
 shared transport capacity; private argument pages reuse the existing memory
 owner. Native epoll validates caller output before consumption, and logical
-ET/ONESHOT publication waits for copy acknowledgement. No post-5.15 primitive,
+ET/ONESHOT publication waits for copy acknowledgement. No post-5.10 primitive,
 per-IO observation or new shared-service prerequisite is introduced. These
-app-UID tests do not establish physical kernel-5.15 compatibility.
+app-UID tests do not establish physical device compatibility on 5.10 or 5.15.
+
+For a queued `SIGSYS` with `si_code=SYS_USER_DISPATCH`, the guest signalfd
+record carries the call address, syscall number and architecture. The
+`signal-descriptors` and `signal-descriptors-filtered` guest cases check the
+entire record on ARM64 5.10.223 and 5.15.30. Native signalfd on 5.10.223 uses the
+poll layout for that code; its raw output is not the guest ABI oracle here.
 
 Linux rejects a second native NEW_LISTENER in an existing listener chain. The
 failure is reproduced inside Shroot under both app UID and UID 2000. The
@@ -264,20 +658,21 @@ copy acknowledgement, receiver PID views, readiness and closure using the shared
 descriptor owners, without another kernel listener or a newer syscall. Its
 concurrent coordinator tests complement the production app-UID notifications
 suite: installation, original-call replay, native interruption/restart and
-guest ADDFD use the existing task-call and FD-publication owners. SEND and
-SETFD use flags available within the 5.15 baseline. The newer
-SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV contract is explicitly rejected with
-EOPNOTSUPP by filter admission; it is not silently accepted with different
-signal behavior. No per-native-IO interception is introduced.
+guest ADDFD use the existing task-call and FD-publication owners.
+`seccomp_notify.c` preserves guest `ADDFD|SEND` semantics for both new and
+`SETFD` slots through [checked delivery](#syscall-entry-and-fd-publication)
+when the host lacks atomic SEND. Filter admission rejects the newer
+`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` with `EOPNOTSUPP` rather than
+changing signal behavior. No per-native-IO interception is introduced.
 Metadata-only O_PATH reopening uses the existing descriptor host and does not
 retain listener authority; a native-kernel lifetime oracle and coordinator
 tests cover this distinction. Task attachments separately drive last-user HUP;
 retaining a listener FD or captured policy does not keep a guest task alive.
-Neither mechanism requires a post-5.15 primitive.
+Neither mechanism requires a post-5.10 primitive.
 
 Optional `cooperative_entry.c` / `namespace_broker.c` communication uses the
 existing shared memfd, ordinary shared `FUTEX_WAIT`/`FUTEX_WAKE`, monotonic clock,
-checked process-memory copying and notification wake gate. It adds no post-5.15
+checked process-memory copying and notification wake gate. It adds no post-5.10
 kernel primitive. Runtime admission failure selects the caller-owned SVC
 continuation; installed application filters do not acquire an unfiltered direct
 route. Kernel-carried `openat`/`fsopen` records retire at exact notification
@@ -291,7 +686,7 @@ a native guest `openat` through `/proc/SUPERVISOR/fd/PIN`, with exact-PC admissi
 in Shroot's filter. `close`, duplication, regular-file seeks and FD flags use the
 same file-table owner and native result journal. Stop recovery uses existing
 GET/SETREGSET on AArch64; cancellation preflight invokes libc's own check in the
-caller-owned action driver, without a synthetic syscall. None requires a post-5.15 kernel
+caller-owned action driver, without a synthetic syscall. None requires a post-5.10 kernel
 operation. Denied native reopens return their real errno; unsupported providers
 decline before a data-open effect, not after it. A 112-boundary instruction-stop
 fixture checks actual open/close/flag results under shell UID 2000. Deferred
@@ -316,11 +711,15 @@ there is no new allocation syscall, loader dependency or kernel capability.
 Notification read-window batching relies on the baseline listener poll and
 RECV cancellation contract, not on O_NONBLOCK (RECV does not honor that flag).
 `namespace_broker.c` is the sole receiver and checks zero-time POLLIN before each
-additional receive. On cancellation after readiness, Linux 5.15 consumes the
+additional receive. On cancellation after readiness, Linux 5.10 and 5.15 consume the
 pending request count and returns ENOENT when no INIT notification remains;
 it does not wait for a future guest call. The native notification-lifecycle
 fixture repeats that exact readiness/cancellation/receive ordering 32 times,
 holding the child before its next syscall, and checks readiness is then clear.
+The guest `listener-interrupt` case in `native_suite` exercises the same
+ordering before testing cancellation after RECV. The virtual listener
+preserves one receive admission per unread withdrawal, independently of
+POLLIN. A ready request always takes priority over an empty admission.
 Batch limits, provider changes and every handoff release the same bounded store
 scope as cooperative calls. No WAIT_KILLABLE_RECV or newer-kernel behavior is
 required. Full watch, buffer, signal and continuous-reader/writer fixtures cover
@@ -343,9 +742,13 @@ mutation signals, preserved registers/NZCV, file-table pressure and group termin
 `--case fs-dispatch` also checks both carriers' exact argument matching, rejected
 replay, confirmed results and FD cleanup.
 
-Direct worker FD replies use the same baseline ADDFD_SEND primitive. Cancellation
-can report ENOENT, or ESRCH after the receiver discards an already queued ADDFD;
-the latter is accepted as cancellation only after ID_VALID confirms expiry.
+The direct `openat` reply in `namespace_broker.c` requires atomic
+`ADDFD|SEND` and reports an installation error without retrying it as a
+split operation. When bootstrap selects split delivery, broker admission
+routes eligible non-native opens to the [checked receiver](#syscall-entry-and-fd-publication)
+or declines direct handling. Cancellation can report ENOENT, or ESRCH after the receiver
+discards an already queued ADDFD. ESRCH counts as cancellation only after
+ID_VALID confirms expiry.
 `notification_result.c` retains the result; `namespace_broker.c` prevents another
 execution during supervisor handoff, including kernel restarts without a delivered
 signal. Nonblocking metadata recovery in `supervisor_notifications.c` uses baseline ptrace
@@ -410,7 +813,7 @@ substitutes for retained directory identity.
 Live graph publication adds nonblocking Unix seqpacket queues and the existing
 bounded SCM_RIGHTS bundles. Mounted-origin lifetime uses one `O_TMPFILE` carrier
 per exported graph and independent `F_OFD_SETLK` byte-range leases, all available
-within the 5.15 baseline. Retirement and normal unmount acquire exclusive leases
+within the 5.10 baseline. Retirement and normal unmount acquire exclusive leases
 without waiting; imported origins refresh their generation under a shared lease.
 These operations run only on explicit graph publication/transfer or mount changes.
 Failure does not change the selected identity or require them for other services.
@@ -425,16 +828,31 @@ namespace privileges. Their clone/unshare adapters remove only the implemented
 namespace flags before the ordinary kernel transition and commit on its exact
 success event. UTS argument copies reuse the mapped-buffer transport; IPC uses
 the existing store locks, getrandom identities and owner leases. These add no
-post-5.15 dependency. Guest CLONE_NEWUSER and typed proc map writes follow the
+post-5.10 dependency. Guest CLONE_NEWUSER and typed proc map writes follow the
 5.15 UID/GID mapping and CAP_SETFCAP rules without requiring host CONFIG_USER_NS.
 UTS sysctl files use the same lazy descriptor-selector mechanism as map files.
 Their internal notification model uses baseline eventfd, epoll, atomic references
-and a source mutex; it requires no kernel change above 5.15. Independent opens
+and a source mutex. Independent opens
 own generation cursors and lazy wake descriptors. The virtual-interest collector
-is connected to selected guest epoll queues. Native `epoll_pwait2`
-(Linux 5.11) shares caller-context wait ownership; unsupported or denied native
-calls retain their kernel error. Pure native waits allocate no notification
-helper; virtual sources use the existing cancellable IO job without sampling.
+is connected to selected guest epoll queues.
+
+For `epoll_pwait2` (Linux 5.11),
+`supervisor_readiness.c` checks the host ABI once with an invalid descriptor.
+Only `ENOSYS` selects the fallback, not a policy denial. For finite waits,
+`epoll_wait.c` samples the actual epoll FD with zero-time `epoll_pwait`
+before sleeping. This preserves kernel validation and event consumption.
+`ppoll` waits for the remaining time without consuming events, then the
+caller samples again. Both calls carry the requested temporary mask.
+A competing reader cannot reset the original deadline; no private event
+is inserted into the application's queue. Independently of host ABI,
+`cooperative_entry.c` can sample eligible unmasked zero-time or infinite
+waits with a zero-time `epoll_pwait` after guest policy admission.
+`test_supervisor_state` checks the fallback sequence. In `--case wait-fast-paths`
+only the native control may lack `epoll_pwait2`; guest readiness is required.
+The mixed-epoll fixture covers ready events, signals, mask restoration and
+cross-owner wakeups on ARM64 5.10 and 5.15. Pure native waits allocate no
+notification helper; virtual sources use the existing cancellable IO job
+without sampling.
 Weak descriptor authorities use lazy eventfd notifications and userspace mutexes
 within the same baseline. Subscriptions borrow a strong reference only while
 accessing the provider; final release publishes expiry before destruction.
@@ -444,7 +862,7 @@ kernel OFD reference-count inspection or newer syscall is required for this
 internal lifetime mechanism.
 Epoll creation custody and optional native-export reservations reuse the
 existing file-table terminal observation, SCM_RIGHTS and userspace atomics.
-They add no post-5.15 dependency, retained native epoll duplicate or kernel
+They add no post-5.10 dependency, retained native epoll duplicate or kernel
 nesting level. `control-event` requires zero interception of unfiltered native
 zero-time waits with lazy entry (creation alone is observed); Base blocking
 waits retain supervision for cold virtual admission. `ofd-order` covers export rollback
@@ -459,8 +877,15 @@ cross-owner admission also has guest coverage with protected foreign readers.
 
 The common task-call executor also uses baseline `PTRACE_GET_SYSCALL_INFO` and
 `NT_ARM_SYSTEM_CALL` to restore syscall entry/seccomp/exit boundaries without
-repeating side effects. Restart-code exits use the kernel-restarted entry to
-recover the private original argument, then rearm baseline PTRACE_INTERRUPT when
+repeating side effects. On replay to a seccomp stop, a context switch can
+change ARM64 PSTATE (notably SSBS) without executing a user instruction.
+`task_call.c` compares PSTATE in the existing final register read. Ordinary
+replay restores the saved registers only on a difference; admitted-entry
+replay still restores them unconditionally. `test_supervisor_state.c` checks
+both restoration and the unchanged case without a redundant register write.
+
+Restart-code exits use the kernel-restarted entry to recover the private
+original argument, then rearm baseline PTRACE_INTERRUPT when
 restoring the exit. This preserves restart processing without a pending real
 signal. Native UID-2000 fixtures cover both dumpable and protected tasks,
 signal-induced and synthetic-interrupt restarts, and IP-scoped TRACE filters.
@@ -490,7 +915,7 @@ FD in TRACE's 16-bit data, read through baseline PTRACE_GETEVENTMSG. Large and
 negative descriptors retain full capture. Ordinary close skips an entry register
 read but retains actual syscall-exit observation and table ownership. Scalar
 filesystem receipts use the existing stopped-task result publication, with no
-new seccomp flag, ioctl or post-5.15 dependency.
+new seccomp flag, ioctl or post-5.10 dependency.
 Sandbox-wide ordinary-IO admission uses that same GET_SYSCALL_INFO interface
 to read the real call/arguments and resume it unchanged. It retains the installed
 selectors and application filters. `test_cooperative_libc.py --sandbox` covers
@@ -514,21 +939,33 @@ the existing ptrace syscall boundary and exact native descriptor, not a new
 kernel operation or a guest FD. Guest tests cover pending/process signals,
 virtual wakeups, simultaneous ready events/signals, equal event data and filtered
 cross-owner queue activation.
-Shared-table waits use the same caller context with an atomic ADDFD_SEND loan
-of the captured queue. Loan retirement reuses baseline close/close_range and the
+Shared-table waits use the same caller context with a loan of the captured
+queue. Atomic ADDFD_SEND remains the fast path. Without it, the table owner
+records the installed loan before replying; the wait handshake consumes its
+confirmed number, including after an interrupted reply. A rejected installation
+does not create a loan. Loan retirement reuses baseline close/close_range and the
 common short-call/quiescence owner. Regression coverage includes exact-number
 reuse, close_range, fork/unshare while waiting, retained CLOEXEC, denied close,
 policy-rejected retirement and terminal cleanup through a surviving owner. No new kernel API, nested epoll
-or post-5.15 dependency is introduced.
+or post-5.10 dependency is introduced.
 PTRACE_SETSIGMASK clears pending kernel saved-mask restoration,
 so it cannot be used blindly at an interrupted epoll/ppoll exit. This semantic
-requirement is part of the 5.15 baseline, not a reason to raise the minimum.
+requirement is part of the 5.10 baseline.
+
+When `PTRACE_O_TRACEEXIT` is active, a fatal signal can replace a collected
+native-wait syscall exit with a pending `PTRACE_EVENT_EXIT`. Continuing the
+old stop could consume the event. Before resuming from `NATIVE_WAIT`,
+`supervisor_execution.c` uses `md_task_stop_displaced` to check
+`PTRACE_GETSIGINFO`. An EXIT or EXEC replacement, or `ESRCH`, leaves the
+task owned until its actual event arrives. `test_supervisor_state.c` checks
+that a displaced wait leaves the exit event available to its owner.
+
 Named-FIFO readiness uses baseline epoll, shared read-only mappings and the
 existing rendezvous generation file. Poll/select native waits reuse that
 task-affine ptrace boundary even for shared file tables; provider helpers never
 wait on the application's ordinary descriptors. Channel rejoining uses existing
 O_PATH pins, flock leases and authenticated origin parcels. These paths add no
-post-5.15 requirement. `test_fifo_runtime.py` covers initial hangup suppression,
+post-5.10 requirement. `test_fifo_runtime.py` covers initial hangup suppression,
 signalfd, temporary masks/EINTR and transfer across sender exit and receiver exec;
 `fs-buffer` covers contiguous mapped loans and terminal cleanup.
 The live inventory fixture combines those baseline operations with CLONE_FILES
@@ -537,7 +974,7 @@ after one group's application filter denies seccomp. Quiescence loans retain
 existing ptrace event/rusage and resume ownership without another kernel API.
 Logical IPv4 sysctls, including forwarding policy, use the shared typed-control transport and retained mount
 anchors; numeric values and permissions are launch-owned state, not host sysctl
-writes. They add no post-5.15 interface. Foreign proc executable selection reuses
+writes. They add no post-5.10 interface. Foreign proc executable selection reuses
 the existing process-image inspection, worker preparation and anonymous-image
 custody; it does not add a kernel exec or proc-FD capability requirement.
 Local typed SCM_RIGHTS custody adds a pipe EOF to the existing worker event loop;
@@ -552,11 +989,11 @@ logical PID namespaces use the shared managed owner; Shell otherwise retains
 native registration. Private-child selection uses the existing task registry
 and `/proc/PID/stat`/status, not the optional `/proc/PID/task/TID/children` file.
 Exact reaping and signal preservation use wait4, rt_sigtimedwait and
-PTRACE_PEEKSIGINFO, all available before 5.15. `--case robust-futex` tests the
+PTRACE_PEEKSIGINFO, all available before 5.10. `--case robust-futex` tests the
 component lifecycle; `test_thread_identity_runtime.py --case robust` checks
 stock glibc/musl mutexes, exec, SIGKILL, wait selection and private SIGCHLD
 exclusion. `--native-control` isolates kernel behavior from Shroot. A passing
-6.12 device run is not physical-kernel-5.15 coverage.
+6.12 device run does not qualify physical devices on 5.10 or 5.15.
 
 PI futex words contain owner TIDs and cannot use native PI state inside a
 logical PID namespace. The PID selector leaves ordinary futex waits and wakes
@@ -565,7 +1002,7 @@ ENOSYS. The distinct unlock result preserves glibc's capability probe; musl
 propagates the acquisition result from `pthread_mutexattr_setprotocol`.
 Neither path changes the futex word or claims priority inheritance. The
 `test_thread_identity` fixture covers both libc probes, ordinary mutex fallback
-and protected tasks. This does not require host support newer than 5.15.
+and protected tasks. This does not require host support newer than 5.10.
 The installer configures PipeWire clients, servers and WirePlumber with
 `context.data-loops` and `loop.prio-inherit = false`, including the private
 Android-audio graph and NixOS activation. This retains the data thread and
@@ -605,8 +1042,8 @@ remain kernel-owned; `pid_namespace` reserves `set_tid` numbers in logical PID
 views (including ancestor permissions), and `cgroup` reserves a v2 placement
 before `CLONE_INTO_CGROUP` birth. Failed births release both reservations without
 publishing membership. An explicitly requested native ancestor PID remains
-subject to the host kernel's permission check. These interfaces predate 5.15;
-they introduce no newer kernel prerequisite. `test_clone3.py` compares native
+subject to the host kernel's permission check. These interfaces are available
+by Linux 5.10. `test_clone3.py` compares native
 fork/thread/vfork behavior and tests logical PID reuse, placement, namespace
 capture, rollback, protected callers and pidfd permissions in both entry modes.
 It also checks versioned read-only argument structures ending at a guard page,
@@ -638,20 +1075,38 @@ access. `test_proc_policy.py` checks credentials, groups, protected/live/zombie
 tasks, retained FDs, bind/copy and both mount APIs under shell.
 Shared clone-TID publication uses the existing ptrace birth stop and task-affine
 memory adapter. Proc-root capture and live fdinfo use retained O_PATH/proc
-descriptions and that same private-table helper. None adds a post-5.15 runtime
+descriptions and that same private-table helper. None adds a post-5.10 runtime
 requirement; `test_thread_identity_runtime.py` and `test_proc_root_runtime.py`
 cover ordinary/protected tasks, PID namespaces and debugger ownership.
+
+For projected `/proc/PID/fdinfo/N`, `proc_fdinfo.c` uses the inode in the
+kernel record when present. On hosts needing ordered descriptor flags,
+the same table turn projects a confirmed close-on-exec bit into the
+kernel flags, leaving all open-description flags intact.
+When procfs supplies only the mount ID (as on
+5.10), the filesystem adapter identifies the slot from the caller's matching
+proc operands. Reading a managed task's record and confirming its live origin
+or carrier share one FD-table turn. A held view cannot combine a replacement
+file's flags with a previously captured inode. This does not require a second
+proc lookup for kernels that supply the inode or for a confirmed ordinary
+origin. The mount-namespace guest fixture covers same-mount slot reuse, guest
+bind aliases for both local and foreign slots, native directory carriers,
+eventfd fields and a closed descriptor. Even a kernel that supplies both
+native IDs cannot distinguish two guest binds of the same inode: a confirmed
+guest origin must still match when refreshing the record.
 
 ### Memory And JIT Repair
 
 Noexec mapping policy uses the existing seccomp/ptrace observation and
-CLONE_VM ownership, not MFD_NOEXEC_SEAL or a host mount. MREMAP_DONTUNMAP is
-within the baseline (5.7 for anonymous private mappings, 5.13 for additional
-mapping types); rejected native mappings keep their kernel errors.
+CLONE_VM ownership, not MFD_NOEXEC_SEAL or a host mount. `MREMAP_DONTUNMAP`
+is a native operation (5.7 for private anonymous mappings, 5.13 for additional
+mapping types). On success, `interception_memory.c` retains the source
+restrictions and tracks the destination. Unsupported mappings keep the
+kernel error; the adapter does not emulate the extended operation.
 Focused tests cover execution admission, mmap/mprotect, remap, fork and failed
 metadata allocation. This adds no requirement for newer memfd execution flags.
 Private-memory preparation uses retained smaps/mem/pagemap descriptions, ordinary
-private file mappings and pagemap's present/swap/file/soft-dirty bits, all within 5.15.
+private file mappings and pagemap's present/swap/file/soft-dirty bits, all within 5.10.
 Candidate admission reads bit 55 from its untouched mapping: both populated and
 absent entries include the VMA's soft-dirty flag, as implemented in
 [Linux 5.15 pagemap](https://github.com/torvalds/linux/blob/v5.15/fs/proc/task_mmu.c).
@@ -687,7 +1142,7 @@ uses baseline PTRACE_INTERRUPT, wait4 and original CONT/SYSCALL/SINGLESTEP
 continuations to quiesce launch-owned writers. Existing group stops stay stopped;
 real events and rusage return to the normal dispatcher. Pending syscall/debugger
 interrupts retain their original event owner across nested barriers. The helper and worker
-barriers add no post-5.15 dependency. A `vfork` parent remains kernel-blocked
+barriers add no post-5.10 dependency. A `vfork` parent remains kernel-blocked
 until the baseline PTRACE_EVENT_VFORK_DONE stop; child exit/exec and concurrent
 JIT compilation exercise this ordering without waiting for another interrupt.
 Concurrent ordinary/protected JIT writers
@@ -711,9 +1166,12 @@ use newer userfaultfd move/poison ioctls or change SELinux/sysctl policy.
 
 Anonymous ELF custody uses baseline `F_GET_SEALS`, CLOEXEC duplication, pread
 and backed mappings. It does not require `MFD_EXEC` or `MFD_NOEXEC_SEAL`.
-Read-only anonymous views and task-local controlled mappings use the same 5.15
-primitives, including `F_SEAL_FUTURE_WRITE` and atomic ADDFD+SEND. The optional
-`MFD_NOEXEC_SEAL` variant in `test_memfd_views.py` requires Linux 6.3 and skips
+`md_task_mapping_safe` accepts read-only regular files; for read-write
+backing it requires size seals and either `F_SEAL_WRITE` or
+`F_SEAL_FUTURE_WRITE`. Task-local controlled mappings use atomic ADDFD+SEND
+when available and otherwise retain the [descriptor loan](#syscall-entry-and-fd-publication)
+across the reply. The optional `MFD_NOEXEC_SEAL` variant in
+`test_memfd_views.py` requires Linux 6.3 and skips
 that variant on EINVAL; its ordinary memfd tests and production path remain
 independent of this flag.
 `test_anonymous_exec.py` checks ordinary/sealed images and process-image lifetime;
@@ -721,7 +1179,7 @@ firmware execution-policy rejection remains an error, not an implicit elevation.
 Portable backing custody uses the same sealed-manifest primitive and transfers
 existing root/lower directory descriptions through SCM_RIGHTS. CLOEXEC duplication
 and queued rights preserve their existing flock leases; import never relocks
-them. These semantics fit the 5.15 baseline and add no startup requirement.
+them. These semantics fit the 5.10 baseline and add no startup requirement.
 `--case inode-custody` covers malformed/partial imports, allocation/FD exhaustion,
 sender exit, receiver death, queued-right discard, exclusive-lock preservation
 and bounded transfer of all 512 rights. Native FD/in-flight quotas remain errors.
@@ -736,7 +1194,7 @@ kernel crypto API. Single-packet queue trees use MSG_PEEK without SO_PEEK_OFF;
 native descriptor, in-flight and Unix graph-depth limits remain errors.
 `--case origin-transfer` covers independent sender exit, fresh receiving owner,
 repeated/concurrent peeks, authentication rejection, partial FD limits and final
-queue/epoch/backing release. It adds no post-5.15 dependency.
+queue/epoch/backing release. It adds no post-5.10 dependency.
 
 The `ipc_origins` service uses the same capsule primitives and existing pipe-backed
 worker queue. It adds no kernel interface, private listener or live-source RPC.
@@ -747,11 +1205,11 @@ Actual data capture uses baseline `recvmsg(MSG_PEEK | MSG_CMSG_CLOEXEC)`
 and `fstat` through the shared bounded ancillary parser; incomplete custody
 never becomes success.
 
-Captured-send helpers use existing atomic ADDFD_SEND (Linux 5.14) only for their
-private import channel and application socket. The same bounded SCM_RIGHTS
+Captured-send helpers use private-table FD delivery only for their
+import channel and application socket. The same bounded SCM_RIGHTS
 queue imports 0..253 rights, including O_PATH, which ADDFD rejects with EBADF.
 Closing the import channel before socket admission preserves the 254-slot bound
-for 253 outgoing rights. No pidfd-getfd or post-5.15 primitive is needed.
+for 253 outgoing rights. No pidfd-getfd or post-5.10 primitive is needed.
 `--case fd-observation` covers protected/full callers, zero/one helper slot,
 exact/partial import capacity, receive/close/send filters, SIGPIPE, clone
 rejection and cancellation before/after import and native send.
@@ -787,40 +1245,44 @@ Otherwise the helper transfers that same open description over its private
 channel. Neither route changes the quota on application `SCM_RIGHTS` sends.
 `fd_table_observation` uses task-captured proc-FD directory iteration, `lseek`,
 `getdents64` and the existing `PTRACE_EVENT_EXIT` stop. It observes the table before
-`exit_files`, not after reaping. These interfaces and ordering are present in
-5.15 ([proc iteration](https://github.com/torvalds/linux/blob/v5.15/fs/proc/fd.c),
-[exit ordering](https://github.com/torvalds/linux/blob/v5.15/kernel/exit.c)).
+`exit_files`, not after reaping. For examples of this baseline behavior, see
+Linux 5.15 [proc iteration](https://github.com/torvalds/linux/blob/v5.15/fs/proc/fd.c)
+and [exit ordering](https://github.com/torvalds/linux/blob/v5.15/kernel/exit.c).
 Denied capture/iteration remains an explicit guest-operation failure, not an
 empty receipt or a shared-service prerequisite. `--case fd-observation` covers
 the device policy, production private-table capture and cancellation, partial
 control faults, protected/shared-table receivers, quotas and fatal exit. The
 typed capture request reuses the same helper lifecycle, clone flags, private
-channel and atomic ADDFD_SEND; it adds no kernel primitive or startup probe.
+channel and [private-table delivery](#syscall-entry-and-fd-publication);
+it adds no kernel primitive or startup probe.
 O_PATH capture can retain the stopped private helper's object through
-`/proc/<tid>/fd/<n>` with O_PATH, available in 5.15. Restricted proc access falls
+`/proc/<tid>/fd/<n>` with O_PATH, available in 5.10. Restricted proc access falls
 back to SCM_RIGHTS; nofollow and stateful descriptions retain exact transfer.
 `--case fd-observation` checks regular/directory/nofollow objects, protected
 callers, filters, full tables, cancellation, name replacement and `/dev/full`
 custody. `test_device_bind.py` checks device binding separately from the native
-data-access denial. No post-5.15 primitive or privilege change is required.
+data-access denial. No post-5.10 primitive or privilege change is required.
 This is an alternative observation fixture, not the guest annotated-return path.
 Production annotated return uses the existing mapped kernel receipt and
 SCM_RIGHTS, including O_PATH, without proc-table capture or ADDFD_SETFD. Filtered
-input capture reuses table-owned channels and atomic ADDFD_SEND only for channel
-admission. The exact gettid notification gate still evaluates application
+input capture uses ADDFD only for admission of a table-owned channel.
+`fd_channel.c` uses atomic SEND when available. With checked delivery it
+records the installed endpoint before replying and reuses that endpoint
+on retry. The exact gettid notification gate still evaluates application
 filters. Mapped export-channel admission, task-affine ADDFD results and private-helper
 admissions use the same gettid mechanism rather than depending on application
 prctl policy. A protected PID-namespace fixture denies prctl and verifies cold
 metadata export, a returned mount-table FD and bidirectional native-peer
 credentials. Unix PID snapshots use the existing logical process identities and
 SCM transport; no kernel PID namespace or newer credential API is required.
-None of these operations adds a post-5.15 dependency.
+None of these operations adds a post-5.10 dependency.
 Shielded internal FD admission uses NOTIF_SEND plus PTRACE_INTERRUPT to yield
 to an active task barrier. Its reserved userspace retry result is not a Linux
 errno; an application seccomp denial is returned unchanged. `supervisor-state`
 exercises the production gate and coordinator against real kernel notifications
-arriving before/after interruption, normal EINTR and atomic FD publication.
-This uses the existing 5.15 interfaces; the live device coverage is Linux 6.12.23,
+arriving before/after interruption, normal EINTR and a single private-table
+FD publication using the available delivery mode.
+This uses baseline interfaces; the live device coverage is Linux 6.12.23,
 not a substitute for a minimum-kernel run.
 Epoll wait capture/loans reuse the same notification gate with the original
 syscall number and arguments, validated against the retained owner. They do not
@@ -836,14 +1298,14 @@ are baseline interfaces; no newer pidfd, io_uring or kernel page-fault mediation
 is required. `--case ipc-ancillary` compares signal restart, socket timeouts,
 SIGPIPE, Unix/TCP peeks, large messages and batch completion under UID 2000.
 Explicit source-vector export uses the same private-table clone, close_range,
-atomic ADDFD_SEND and authenticated SCM_RIGHTS channel, without pidfd_getfd or
+private FD delivery and authenticated SCM_RIGHTS channel, without pidfd_getfd or
 new proc operations. Its 254-input bound allows a socket plus 253 data rights;
 export splits into existing 253-right packets. `--case fd-observation` checks
 protected callers, source-table replacement, quotas, filter denial and partial
-export cancellation. It adds no post-5.15 requirement or startup probe.
+export cancellation. It adds no post-5.10 requirement or startup probe.
 
 Scalar receive capture optionally uses pidfd_open/pidfd_getfd (available before
-5.15) in `fd_capture.c`. The exact thread identity and file-table turn select the
+5.10) in `fd_capture.c`. The exact thread identity and file-table turn select the
 OFD; EPERM/EACCES/ENOSYS and unsupported forms retain task-affine export. Partial
 capture closes every duplicate. The task owner retains the exact pidfd until
 exec or retirement; every pidfd_getfd still checks access and the current slot.
@@ -875,7 +1337,7 @@ checks stock tc in Base/lazy modes and `test_booted_libvirt.py --network` checks
 DHCP/DNS and VM packet traffic through the installed network backend.
 
 Offline network namespaces, private devpts views and logical cgroups require
-no post-5.15 interface or host namespace/cgroup privilege. Their owners use the
+no post-5.10 interface or host namespace/cgroup privilege. Their owners use the
 existing resource transactions, socketpair/SCM_RIGHTS, native PTY ioctls and
 mapped control-file transport. Native terminal permission denials remain errors.
 Anonymous-pipe metadata carriers use O_TMPFILE and OFD locks, also within the
@@ -887,7 +1349,7 @@ that result instead of treating it as a failed mount lookup.
 The logical v2 freezer uses existing PTRACE_INTERRUPT stops and eventfd wakeups,
 not host cgroup permissions or injected SIGSTOP. `test_cgroup_guest` covers
 freeze/thaw, nested membership and newborn tasks; stock CUPS exercises Snap's
-freezer workflow. No post-5.15 interface is added.
+freezer workflow. No post-5.10 interface is added.
 
 `cgroup_resources` reads baseline per-thread proc stat/status and
 `sched_getaffinity` only for requested accounting or machine-set discovery.
@@ -908,7 +1370,7 @@ Opt-in routed networking uses the Linux 5.15 NETLINK_ROUTE wire contract in
 `network_route`, retained namespace/interface/endpoint owners in `network_model`
 and `network_endpoint`, and the existing baseline capture/cancellable IO path
 in `network_io`. Its native sockets, accept4, eventfd and SCM_RIGHTS introduce
-no post-5.15 dependency or privileged Android network operation. Unsupported
+no post-5.10 dependency or privileged Android network operation. Unsupported
 protocols return explicit errors. `test_network_{model,route,endpoint}.c`,
 `test_routed_network.py` and `probe_docker_runtime.py --profile routed
 --exercise-ports` cover mutation rollback, namespace moves, TCP/UDP, independent
@@ -936,7 +1398,7 @@ control modes fail explicitly. `test_network_ipv6.{c,py}`, resource tests and
 an IPv6 uplink allowed by Android; a kernel version alone does not prove it.
 `network_transport` uses baseline IPV6_MTU, IPV6_UNICAST_HOPS and TCP_MAXSEG
 to apply supported route/interface policy to captured native sockets and relays.
-No Android route mutation, capability elevation or post-5.15 option is required.
+No Android route mutation, capability elevation or post-5.10 option is required.
 Native tests verify UDP EMSGSIZE, received hop-limit ancillary data, explicit
 application overrides/reset and TCP MSS; stock networkd boot tests verify the
 effective route and connected socket values.
@@ -979,7 +1441,7 @@ shell identity; an emulated guest capability cannot enlarge the host limit.
 
 Namespace-handle bind mounts use retained typed providers, baseline sealed
 memfd carriers, O_PATH and descriptor duplication. They do not call host mount
-or setns and introduce no post-5.15 dependency. Carrier reads are never reopened
+or setns and introduce no post-5.10 dependency. Carrier reads are never reopened
 through proc: the retained description supplies the descriptor, as for anonymous
 ELF images. `--case mount-namespace` covers path/FD aliases, owner exit, recursive
 bind, copy-cycle prevention, authority and repeated lazy retirement.
@@ -1049,7 +1511,7 @@ break signals target the worker TID through baseline `F_SETOWN_EX`, with scoped
 blocking and pending-signal preservation. Policy lives in the retained store,
 not a new per-write syscall adapter. `test_mount_api.py` and the native
 transient-store fixture cover writers, unlinked files, mappings, aliases,
-cross-process snapshots and release. This does not require a post-5.15 kernel.
+cross-process snapshots and release. This does not require a post-5.10 kernel.
 Native-leaf temporary-store writer discovery uses this same lease probe before unlink or
 overwrite; a busy leaf is promoted so an unlinked writer still blocks read-only
 remount until its description/mapping is released. Persistent-store mutation
@@ -1101,11 +1563,15 @@ detached-origin lifetime; neither requires host mount privilege. Mounted proc
 directories retain PID selection and typed UTS controls. `test_mount_api.py`
 and `--case mount-namespace` cover these paths under shell identity.
 
-Live mount-table descriptors use optional AF_UNIX out-of-band readiness
-(`CONFIG_AF_UNIX_OOB`, upstream 5.15). `fs_mount_table.c` falls back to a regular
-typed descriptor when the host rejects OOB: table reads remain supported, but
-epoll registration may fail. PRI readiness is not a complete procfs ERR/poll
-contract; typed UTS sysctl poll notification remains unsupported.
+Live mount tables use a private AF_UNIX pair when it accepts urgent data.
+Without AF_UNIX OOB, `fs_mount_table.c` uses a private packet-mode PTY
+(`TIOCGPTPEER`, `TIOCPKT`, `TCFLSH`). Both supply a readable edge for
+nested epoll monitors and priority readiness until a fresh snapshot is read.
+Neither transports file contents. If devpts is also unavailable, reads stay
+live but the regular descriptor rejects epoll registration. PRI readiness
+does not implement the complete procfs ERR/poll contract.
+`component_fs_control` covers both carriers and notification failure;
+`mount-monitor` checks guest-visible descriptors and nested event delivery.
 
 `terminal_calls.c` first tries native termios2 on the original task/FD. Firmware
 EACCES or ENOTTY falls back to legacy termios for representable standard baud
@@ -1115,19 +1581,34 @@ unavailable. `test_terminal_attributes.py` checks both ABI and terminal identity
 `sysfs_view` retains the existing logical network owner and exposes its loopback
 state through typed control files, O_PATH provenance and a private native name
 tree. Legacy mount and fsopen share this provider; no host sysfs mount or
-post-5.15 API is used. `test_sysfs.py` covers namespace authority and capture,
+post-5.10 API is used. `test_sysfs.py` covers namespace authority and capture,
 live netlink updates, retained/bound files, cgroup nesting, unsupported mutations,
 stock util-linux mounting and repeated detached retirement under UID 2000.
 
 `mqueue_view` implements a limited IPC-owned directory provider through the same
 mount APIs, without CONFIG_POSIX_MQUEUE or a host mount. POSIX message calls
 explicitly return ENOSYS; their absence must not fall through to Android queues
-on kernels which enable them. No post-5.15 API is required. `test_mqueue_mount.py`
+on kernels which enable them. No post-5.10 API is required. `test_mqueue_mount.py`
 checks both mount APIs, IPC capture and authority, bind/copy/readonly behavior
 and unsupported operations. The resource-owner fixture checks final namespace
 release, private-tree removal and exact native FD baseline over 40 iterations.
 
 ## Newer Interfaces
+
+Record every owned dependency newer than Linux 5.10 here, including optional
+optimizations and experimental fixtures. A guest ABI alone does not imply a
+matching host requirement. Unadapted guest syscalls retain native errors.
+
+| Interface | Owner and checks | Behavior without host support |
+| --- | --- | --- |
+| `CLOSE_RANGE_CLOEXEC` (5.11) | `interception.c`, `guest_execution.c`, `guest_fd_range.c` and the file-table owner; `test_fd_range`, `guest_fd_range_*`. | Only `EINVAL` selects [ordered flag reads on the probe and emulation on a valid mark](#syscall-entry-and-fd-publication). A split still uses native `CLOSE_RANGE_UNSHARE`. |
+| `epoll_pwait2` (5.11) | `supervisor_readiness.c` and `epoll_wait.c`; `test_supervisor_state`, mixed epoll and `--case wait-fast-paths`. | Only a probe result of `ENOSYS` selects [caller-context waits](#namespace-events-and-readiness) using `epoll_pwait` and `ppoll` with the original deadline and mask. |
+| `SECCOMP_ADDFD_FLAG_SEND` (5.14) | `notification_addfd.h` and the receiving owners; `test_notification_result`, `test_seccomp_notify`, guest listener cases. | [Owned installations](#syscall-entry-and-fd-publication) retain the FD across a separate reply. Direct atomic replies cannot split. Missing ADDFD itself fails guest admission. |
+| `mount_setattr` | `namespace_mount_fd.c`, `fs_mount_change.c` and `mount_policy.c`; `test_mount_api.py`. | The [guest mount graph](#mount-api-and-transient-filesystems) needs no host mount syscall. Clearing a locked bit returns `EPERM`. Setting `MOUNT_ATTR_IDMAP` returns `EOPNOTSUPP`; clearing it returns `EINVAL`. |
+| Landlock filesystem ABI 1 | `namespace_landlock.c`, `landlock_policy` and the filesystem worker; `test_landlock_guest.c`, `test_arch_runtime.py`. | [Guest filesystem checks](#limits-cancellation-and-landlock) do not require host Landlock. Native queries retain the host result. |
+| `SYS_USER_DISPATCH` in a SIGSYS signalfd record | `signal_fd.c`; `signal-descriptors` and its filtered variant. | The guest encodes the call address, number and architecture even when native signalfd uses the poll layout. This is record translation, not a requirement for host user dispatch. |
+| `MREMAP_DONTUNMAP` for additional mapping types (5.13) | `interception_memory.c`; `test_interception_memory` and `test_interception_buffers` check tracking and admission. | The [observed remap](#memory-and-jit-repair) retains native mapping errors. Shroot does not emulate unsupported mapping types. |
+| `UFFD_USER_MODE_ONLY` (5.11) | Optional `test_jit_memory.c` userfaultfd probe. | Reports the native error separately from the kernel-fault probe. Neither is required for production. |
 
 Linux 6.8 `statmount` and `listmount` currently have no guest query provider.
 The shared syscall catalogue returns ENOSYS for both executors, allowing callers
@@ -1135,13 +1616,10 @@ such as libfuse to use the virtual proc mount views without exposing Android's
 topology. The `unavailable-calls` fixture covers admission and guest seccomp
 precedence; availability of these syscalls on the host does not change this policy.
 
-Every owned dependency newer than 5.15 belongs here, including optional
-optimizations and experimental fixtures. Guest programs' unadapted syscalls
-retain native errors; arbitrary new guest syscalls are not runtime requirements.
-
 | Interface | First upstream kernel | Owner and purpose | Behavior without it |
 | --- | --- | --- | --- |
-| `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` / `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` | 6.0 | Graphics DMA-BUF fence bridge; `render_device.c` probes allocation/export/poll/import once per Turnip-enabled launch. `test_render.py` checks strict and completion-owned admission; hosted-runtime and Wayland fixtures check GPU ordering, idle release and cancellation. | The `turnip-completion-v1` recipe enables the common Mesa completion fallback plus compositor-held read leases on `ENOTTY`/`ENOSYS`. Legacy DMA-BUF validation and readiness are still required; `EPERM` is not absence. The older `turnip` profile remains bridge-only. Modern ioctls retain the native GPU dependency path. Neither profile is a Shroot startup prerequisite. |
+| `F_DUPFD_QUERY` | 6.10 | `ofd_order.c` compares open descriptions for [directory cursor ordering](#native-storage). `test_ofd_order` covers exact and conservative ordering. | Only initial `EINVAL`, `ENOSYS`, `EPERM` or `EACCES` select inode ordering without `kcmp` or merged offsets. Later exact-comparison errors propagate. |
+| `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` / `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` | 6.0 | Graphics DMA-BUF fence bridge; `render_device.c` probes allocation/export/poll/import once per Turnip-enabled launch. `test_render.py` checks strict and completion-owned admission; hosted-runtime and Wayland fixtures check GPU ordering, idle release and cancellation. | `turnip-completion-v1` permits Mesa completion plus compositor-held read leases only after successful allocation and `ENOTTY`/`ENOSYS` on sync-file export. Legacy DMA-BUF validation and readiness are still required; `EPERM` is not absence. The older `turnip` profile remains bridge-only. Modern ioctls retain the native GPU dependency path. Neither profile is a Shroot startup prerequisite. |
 | `PIDFD_THREAD` | 6.9 | `task_descriptor.c` owns pidfd acquisition; `supervisor_descriptors.c` owns ordered table capture; `task_lifetime.c` owns exact-thread liveness. | Without the flag, capture can use a leader's pidfd only under a running turn on the identical file table; otherwise export from the caller. Exact-task clients without that proof never use another task. Liveness retains `/proc/<tid>/stat`: a process pidfd observes group death, not exact-thread death. |
 | `pidfs` filesystem identity | 6.9 | `fd_filesystem.c` supplies statfs metadata for an actual retained pidfd when Android denies native fstatfs. It identifies the kernel object and compares its superblock with anon_inodefs; it does not grant process access. `test_kernel_baseline.c` compares native and denial-injected results; `test_proc_root_guest.py` covers proc aliases, duplicates, peer pidfds and protected callers. | For anon_inodefs pidfds, a reference FD on the same mount supplies the actual statfs, including a zero FSID on older kernels; no pidfs ioctl, release check or new startup requirement. Non-pidfd denials remain errors. |
 | `SECCOMP_IOCTL_NOTIF_SET_FLAGS` / `SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP` | 6.6 | `namespace_broker.c`: optional notification scheduling hint. | Failed ioctl leaves normal notification wakeups enabled; no permission or affinity change. Success does not guarantee CPU co-location: the scheduler still owns placement, and not every FD-install completion uses this hint. |
@@ -1169,21 +1647,43 @@ and [Linux 6.14 exec flags](https://github.com/torvalds/linux/blob/v6.14/include
 
 ## Validation Limits
 
-Android device coverage includes actual UID 2000 on RM11/NX809J, Linux 6.12.23,
-API 36, 4 KiB pages. Standalone native/runtime and package coverage additionally
+Android device coverage includes MagicDesk User and Shell (UID 2000) on
+RM11/NX809J, Linux 6.12.23, API 36, 4 KiB pages. Standalone native/runtime and package coverage additionally
 includes Raspberry Pi 5, Debian 13, UID 1000 without capabilities and 16 KiB pages;
 see [qualified hosts](tests/README.md#qualified-hosts) for the kernel and exact scope.
-A real 5.15 kernel and API 34 remain unverified.
-Missing-operation injection on a newer kernel tests explicit failure/fallback,
-not the scheduling, ABI or security policy of an older kernel.
 
-The launch probe covers pidfds, subreaper, faccessat2, executable mappings,
-ptrace, seccomp notification dispatch and atomic ADDFD through the production
-mapped-buffer installation. It acquires a mapped lease and completes a production
-private-table helper: clone, inherited-FD removal, channel publication, exact-task
-proc capture, descriptor export and full helper reaping. Only then does the probe
-release its lease and report readiness. These guest-only checks do not initialize
-the filesystem worker or affect independent shell services.
+The [ARM64 VM checks](#arm64-kernel-vm-checks) boot the target kernel.
+The `linux-5.15` profile only masks capabilities on the running kernel;
+it does not simulate 5.10. Compare results by kernel
+build, accelerator, page size, executor, storage, runtime and fixture hashes,
+test name, timeout bounds and admitted entry modes. Distribution receipts
+cover only the workload and configuration run. Results from different builds
+do not establish a single suite pass. Neither VM execution nor a profile
+qualifies Android firmware on 5.10 or 5.15, or guest execution through an
+API 34 APK.
+
+In ARM64 ext4 controls, 5.15.30 reports `IN_OPEN` and `IN_CLOSE_NOWRITE`
+when pinning a directory or reopening a file through `/proc/self/fd` with
+`O_PATH`. The same operations on 5.10.223 and Ubuntu 5.15.225 produce no
+such events. The [native name checks](tests/filesystem-workflows.md#native-names-and-publication)
+on 5.15.30 show extra directory events during intermediate lookups and an
+extra close after successful creation. A pass on a different 5.15 build
+does not cover this limitation. Masking newer operations does not reproduce
+the host filesystem's notification semantics.
+
+`shroot --probe` runs the supervisor and bootstrap as the selected executor.
+It checks a self pidfd with signal 0, child subreaper setup, effective execute
+access to `/proc/self/exe`, an RW-to-RX mapping, ptrace and seccomp notification
+dispatch. The [access check](#host-opens-and-filter-admission) need not issue
+native `faccessat2`. A mapped request lease exercises the private-table helper:
+clone, inherited-FD removal, channel publication, capture of `/proc/thread-self`,
+descriptor export and helper reaping. The application receiver verifies that
+the FD is a directory with `FD_CLOEXEC` and closes it before reporting readiness.
+
+A mandatory failure rejects the probe for that executor. Success checks this
+handoff, not all FD producers, store operations, workloads, graphics or Lazy
+paths. The probe does not initialize the filesystem worker or gate independent
+shell services.
 
 ### Host Kernel Profiles
 
@@ -1269,10 +1769,11 @@ already-cancelled syscall entries. Protected proc exports exercise exact open
 flags and full-table behavior in Base and lazy SVC. Mount graph tests retain
 proc visibility and PSI policy across exec peers and publisher exit.
 
-The same suite injects missing pidfd, faccessat2, seccomp, close_range, private
-clone and ADDFD operations. ADDFD also covers EINVAL and EACCES. Each rejected
-guest probe must leave an independent shell usable. Probe success alone is not
-certification of the full execution path.
+`test_capabilities.c` injects missing pidfd, ptrace, seccomp, close_range,
+private clone and ADDFD operations, plus `EINVAL` and `EACCES` for ADDFD.
+It expects missing `faccessat2` to fail the probe except on the Android app-UID
+path, where the underlying `faccessat` must work. It checks independent shell
+execution separately from guest admission.
 
 ### Optional Probe Coverage
 
@@ -1289,7 +1790,7 @@ ptrace flags, seccomp ioctls, proc observation and metadata operations. Recogniz
 a guest syscall is not the same as requiring the host implementation: worker-owned
 chmod handles logical objects, native attachments and borrowed proc-FD targets without fchmodat2, whereas
 direct passthrough preserves the host error. It does not certify arbitrary guest
-libraries or replace execution on a real 5.15 device.
+libraries or replace execution on physical devices running 5.10 or 5.15.
 
 `test_resources.py --case fd-messages` includes an optional exact Unix-socket
 diagnostic probe. The request and inode/cookie validation are already present in
@@ -1301,18 +1802,25 @@ operations and does not depend on socket diagnostics.
 
 The [entry/runtime fixtures](tests/cooperative-entry.md) exercise
 the production shared-memory channel, FD publication and cancellation owners.
-They add no post-5.15 dependency or separate transport implementation.
+They add no post-5.10 dependency or separate transport implementation.
 An ordinary proc FD link is not a generic descriptor-transfer mechanism.
 
 ### Signal And Checkpoint Coverage
 
-The shared deferred-standard-signal owner uses baseline tkill and ptrace
-siginfo/mask operations, not service single-step. It queues the retained signal's
-own number and restores its original metadata at a real delivery stop. Chained
-stops remain inside kernel signal processing, preserving native EINTR/SA_RESTART
-and exactly-once IO. Job-control signals instead remain in kernel custody with
-temporary mask ownership: requeueing the original delivery does not repeat
-generation-time STOP/CONT effects. Realtime signals retain kernel queue order.
+For ordinary deferred standard signals, `signal_delivery.c` uses `tkill`
+with the retained signal's own number and restores its metadata at a real
+ptrace delivery stop. Chained stops remain inside kernel signal processing,
+preserving native EINTR/SA_RESTART and exactly-once IO.
+
+Job-control signals retained under a temporary mask stay in the kernel
+queue. For an already deferred job-control stop, the owner instead borrows
+another signal number to avoid repeating generation-time STOP/CONT effects.
+It scans the task's private pending queue with `PTRACE_PEEKSIGINFO` and
+prefers an unused SIGURG, SIGWINCH or SIGCHLD. If an application signal
+wins the race to that number, the owner requeues it blocked and switches
+carriers when a spare exists; otherwise it retains the observed signal for
+later delivery. `test_signal_delivery` covers occupied preferred numbers
+and a competing private SIGURG. Realtime signals retain kernel queue order.
 Fixtures cover sigwait/signalfd, ignored/blocked SIGTRAP, original metadata,
 private/shared pending signals, altstack, interrupted calls, group stops and
 RLIMIT_SIGPENDING exhaustion. The kernel can lose metadata under exhaustion;
@@ -1374,13 +1882,14 @@ can refresh that generation after its own close. Shared-table replacement and
 filtered/unfiltered native-wait fixtures cover these paths.
 
 ARM64 PTRACE_SYSEMU and its pre-seccomp ordering exist in Android common 5.15;
-PTRACE_INTERRUPT/SEIZE and GET_SYSCALL_INFO predate the minimum. There is no
-newer-than-5.15 dependency. The guest-only startup private-helper probe exercises
+PTRACE_INTERRUPT/SEIZE and GET_SYSCALL_INFO predate the 5.10 minimum.
+The guest-only startup private-helper probe exercises
 the restricted owner; rejection is a native runtime failure, never a reason to
 disable an unrelated host service or silently fall back to signal-forcing BRKs.
 UID-2000 device coverage is Linux 6.12 on 4 KiB pages. The shared checkpoint
-controls also pass on Raspberry Pi 5 with Linux 6.18 and 16 KiB pages, but not
-on a real 5.15 device. Strict IP/number KILL, TSYNC, protected
+controls also pass on Raspberry Pi 5 with Linux 6.18 and 16 KiB pages.
+These results do not qualify physical devices on 5.10 or 5.15.
+Strict IP/number KILL, TSYNC, protected
 tasks, full register payloads, clone/exec, cancellation and actual GDB/strace
 workflows have focused fixtures.
 
@@ -1438,7 +1947,7 @@ path. `test_interception_buffers` checks range publication and revocation;
 addresses, resize/content preservation, forced kernel relocation, file-backed
 fallback, signal reentry and filter denial. Remapping accepts only flags zero
 or baseline `MREMAP_MAYMOVE`; fixed destinations and cloning keep the observed
-path. Minimum kernel remains 5.15.
+path.
 
 `svc_machine.c` uses the existing seccomp TRACE/USER_NOTIF routing and baseline
 register/siginfo APIs to recover logical contexts. Deferred standard and realtime
@@ -1449,7 +1958,7 @@ Carrier identity survives a queue handoff to the leader during exec; determinist
 tests also cover repeated custody of the oldest event before delivery.
 A caller-owned getuid checkpoint handles pending signals; its syscall must exit
 before delivery installs the recovered guest registers. It is not a service
-SIGTRAP. This mechanism adds no post-5.15 dependency.
+SIGTRAP. This mechanism adds no post-5.10 dependency.
 Cold cooperative controls can also use `rt_tgsigqueueinfo` (2.6.31), directed
 only at the native supervisor, with `signalfd4` (2.6.27) for bounded consumption.
 `entry_wakeup` owns this optional endpoint; `namespace_broker` validates its
@@ -1472,7 +1981,7 @@ signal/churn fixtures and deterministic instruction-boundary fixture cover it.
 Application filters fence admission before publication. Eligible calls then
 evaluate a read-only policy view; original-site fallback retains other actions.
 The views use the existing sealed memfd/private-table mapping owner and add no
-post-5.15 dependency. Passing fallback tests alone does not prove acceleration;
+post-5.10 dependency. Passing fallback tests alone does not prove acceleration;
 the policy-cost and SVC filter fixtures separately assert direct completions.
 
 Interrupted native aliases use baseline PTRACE_INTERRUPT at a signal-delivery
@@ -1486,7 +1995,7 @@ drain and a native alias returning without signal delivery. Known unfiltered
 aliases keep their resident return branch instead of another SETREGSET; filter
 barriers also reconcile a quiet return at the next ordinary guest boundary.
 Stock glibc/musl signal storms and real document-portal shutdown exercise
-the integrated owner. Device execution remains 6.12/4 KiB, not a 5.15 claim.
+the integrated owner. Device coverage here is limited to Linux 6.12/4 KiB.
 Launch mode is independent of inherited `no_new_privs`. A reported filter is
 a supported launch environment on either platform; it is not evidence that
 a native operation is permitted. After guest policy admission, published
@@ -1515,13 +2024,13 @@ waits remain runnable; publication does not stop peers. Failure to drain within
 the bound returns EBUSY without applying the filter; acceleration stays revoked.
 Guest dumpability is mm-scoped userspace policy in `process_access`, independently
 of the executor. Its transitions need no native prctl, text restoration or
-peer-stop barrier. Both interfaces are within the 5.15 baseline. Common policy
+peer-stop barrier. Both interfaces are within the 5.10 baseline. Common policy
 fixtures cover fork/exec, shared state, guest-filter denial and foreign inspection.
 Arbitrary externally mutable backing and untested architectures remain outside
 this coverage. Entry admission falls back to Base.
 
 The deterministic instruction-boundary fixture alone uses `svc_text.c` to
 prepare a private RX memfd view with a retained shared RW writer. It uses
-memfd seals and mapping operations available by 5.15, with explicit failure
+memfd seals and mapping operations available by 5.10, with explicit failure
 when the firmware denies preparation. This is test scaffolding, not the
 production loader, a global permission workaround or a startup prerequisite.

@@ -34,9 +34,9 @@ def main():
     defined = False
     resources = contextlib.ExitStack()
 
-    def run(*args, required=True):
+    def run(*args, required=True, timeout=90):
         print('RUN', args, flush=True)
-        result = subprocess.run([*prefix, *args], capture_output=True, text=True, timeout=90,
+        result = subprocess.run([*prefix, *args], capture_output=True, text=True, timeout=timeout,
                                 env={**os.environ, 'LC_ALL': 'C'})
         report['commands'].append(dict(args=args, code=result.returncode,
                                        stdout=result.stdout, stderr=result.stderr))
@@ -113,7 +113,15 @@ def main():
             assert marker in output, output[-4000:]
             if args.network:
                 assert checked_peer
-        assert run('domstate', name).stdout.strip() == 'shut off'
+        # Serial EOF can precede libvirt's terminal state. Keep the same boot deadline.
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, ('domain did not shut off', report['commands'][-1])
+            state = run('domstate', name, timeout=min(remaining, 90)).stdout.strip()
+            if state == 'shut off':
+                break
+            assert state in ('running', 'in shutdown'), state
+            time.sleep(min(0.1, remaining))
         report['passed'] = True
         print('PASS libvirt: define, paused start, serial, resume, kernel boot and poweroff', flush=True)
     finally:

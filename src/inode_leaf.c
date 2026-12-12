@@ -61,30 +61,43 @@ static int leaf_path(char out[NAME_MAX+34],const char *parent,const char *name) 
     memcpy(out,parent,prefix); out[prefix]='/'; memcpy(out+prefix+1,name,length+1);
     return 0;
 }
-int mdi_leaf_mknod(struct md_inode_store *s,const struct mdi_node *parent,const char *name,mode_t mode) {
+static int publish_stage(struct md_inode_store *s,const char *stage,int directory,const char *backing,const char *name) {
+    char target[NAME_MAX+34];
+    if (directory<0) {
+        int r=leaf_path(target,backing,name);
+        if (r) return r;
+        directory=s->objects; name=target;
+    }
+    return (int)md_host_rename(s->objects,stage,directory,name,RENAME_NOREPLACE);
+}
+int mdi_leaf_mknod(struct md_inode_store *s,const struct mdi_location *loc,mode_t mode) {
+    const struct mdi_node *parent=&loc->parent;
     if (parent->mode<0 || (parent->acl_mask&MD_ACL_DEFAULT)) return -EOPNOTSUPP;
     uint32_t uid,gid;
-    int r=birth_attributes(s,parent,name,&uid,&gid,&mode);
-    return r ? r : mdi_native_mknod_in(s->objects,parent->backing,name,uid,gid,mode);
+    int r=birth_attributes(s,parent,loc->name,&uid,&gid,&mode);
+    int dir=loc->parent_descriptor-1;
+    return r ? r : mdi_native_mknod_in(dir<0 ? s->objects : dir,dir<0 ? parent->backing : NULL,loc->name,uid,gid,mode);
 }
-int mdi_leaf_create(struct md_inode_store *s,const struct mdi_node *parent,const char *name,int flags,mode_t mode) {
+int mdi_leaf_create(struct md_inode_store *s,const struct mdi_location *loc,int flags,mode_t mode) {
+    const struct mdi_node *parent=&loc->parent;
+    const char *name=loc->name;
     if (parent->mode<0) return -EOPNOTSUPP;
     uint32_t uid,gid;
     int r=birth_attributes(s,parent,name,&uid,&gid,&mode);
     if (r) return r;
     flags&=~(O_CREAT|O_EXCL|O_TRUNC|O_NOFOLLOW|O_NOCTTY);
+    int dir=loc->parent_descriptor-1;
     if (!(parent->acl_mask&MD_ACL_DEFAULT) && mdi_native_eligible(uid,gid,mode))
-        return mdi_native_create_in(s->objects,parent->backing,name,flags,uid,gid,mode);
-    char stage[33],target[NAME_MAX+34];
+        return mdi_native_create_in(dir<0 ? s->objects : dir,dir<0 ? parent->backing : NULL,name,flags,uid,gid,mode);
+    char stage[33];
     r=mdi_name_valid(name);
-    if (!r) r=leaf_path(target,parent->backing,name);
     if (!r) r=mdi_random_id(stage);
     if (r) return r;
     int fd=prepare_backing(s,parent,stage,flags,uid,gid,mode);
     if (fd<0) return fd;
     /* Only unpublished native births move out of the backing root. The watch
      * owner uses this exact kernel move cookie to publish CREATE then OPEN. */
-    r=(int)md_host_rename(s->objects,stage,s->objects,target,RENAME_NOREPLACE);
+    r=publish_stage(s,stage,dir,parent->backing,name);
     if (r) { close(fd); unlinkat(s->objects,stage,0); }
     return r ? r : fd;
 }
@@ -188,11 +201,9 @@ int md_inode_birth_commit(struct md_inode_birth **owner) {
     }
     if (!r) r=mdi_overlay_native_name(s,&parent,birth->name);
     if (!r && birth->catalogue) return catalogue_birth(owner);
-    char target[NAME_MAX+34];
     int committed=0;
-    if (!r) r=leaf_path(target,birth->backing,birth->name);
     if (!r) {
-        r=(int)md_host_rename(s->objects,birth->stage,s->objects,target,RENAME_NOREPLACE);
+        r=publish_stage(s,birth->stage,mdi_directory_pin(s,&parent),parent.backing,birth->name);
         if (!r) committed=1;
     }
     /* Consuming the owner records the accepted rename even if retirement fails.
@@ -218,7 +229,7 @@ int mdi_leaf_id(const struct stat *st,const char *scope,char out[33]) {
     }
     return 0;
 }
-static int leaf(struct md_inode_store *s,const struct mdi_node *parent,
+static int leaf(int directory,const char *selected,const struct mdi_node *parent,
         const char *backing,int descriptor,const struct stat *physical,struct mdi_node *out,struct stat *attributes) {
     if (!S_ISREG(physical->st_mode) || physical->st_nlink>1) return -EXDEV;
     struct mdi_node node={.native=1,.descriptor=descriptor<0 ? 0 : descriptor+1,
@@ -232,7 +243,7 @@ static int leaf(struct md_inode_store *s,const struct mdi_node *parent,
     struct stat logical=*physical;
     if (physical->st_mode&S_ISVTX) {
         int r=descriptor>=0 ? mdi_native_project(descriptor,&logical,&node.acl_mask)
-            : mdi_native_project_named(s->objects,backing,&logical,&node.acl_mask);
+            : mdi_native_project_named(directory,selected,&logical,&node.acl_mask);
         if (r) return r;
     } else {
         if (!mdi_native_eligible(0,0,physical->st_mode&07777)) return -EIO;
@@ -264,13 +275,13 @@ int mdi_leaf_lookup(struct md_inode_store *s,const struct mdi_node *parent,const
     if (pin) {
         int fd=openat(directory,selected,O_PATH|O_NOFOLLOW|O_CLOEXEC);
         if (fd<0) return -errno;
-        int r=fstat(fd,&st) ? -errno : leaf(s,parent,path,fd,&st,out,attributes);
+        int r=fstat(fd,&st) ? -errno : leaf(directory,selected,parent,path,fd,&st,out,attributes);
         if (r) close(fd);
         else *pin=(struct mdi_path_pin){.fd=fd,.physical=st};
         return r;
     }
     if (fstatat(directory,selected,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
-    return leaf(s,parent,path,-1,&st,out,attributes);
+    return leaf(directory,selected,parent,path,-1,&st,out,attributes);
 }
 static int fdpath(int fd,char *out,size_t size) {
     char proc[64]; snprintf(proc,sizeof(proc),"/proc/self/fd/%d",fd);
@@ -329,7 +340,7 @@ selected:
         if (fstatat(s->objects,selected,&actual,AT_SYMLINK_NOFOLLOW)) return -errno;
         if (st->st_dev!=actual.st_dev || st->st_ino!=actual.st_ino) return -ESTALE;
     }
-    return leaf(s,&directory,selected,fd,st,out,NULL);
+    return leaf(s->objects,selected,&directory,selected,fd,st,out,NULL);
 }
 int mdi_leaf_promote(struct md_inode_store *s,struct mdi_node *node) {
     if (!node->native) return 0;
@@ -342,10 +353,12 @@ int mdi_leaf_promote(struct md_inode_store *s,struct mdi_node *node) {
     return r;
 }
 ssize_t mdi_leaf_attribute(struct md_inode_store *s,const struct mdi_node *node,int cap,void *out,size_t size) {
-    int fd=mdi_backing_open(s,node,O_PATH);
-    if (fd<0) return fd;
-    ssize_t r=mdi_native_attribute(fd,cap,out,size);
-    close(fd); return r;
+    if (node->descriptor) return mdi_native_attribute(node->descriptor-1,cap,out,size);
+    struct stat st;
+    int r=mdi_backing_stat(s,node,&st);
+    if (r) return r;
+    int dir=mdi_backing_directory(s,node);
+    return dir<0 ? dir : mdi_native_attribute_named(dir,node->backing,&st,cap,out,size);
 }
 int mdi_leaf_attribute_set(struct md_inode_store *s,const struct mdi_node *node,int cap,
         const void *value,size_t size,mode_t mode) {

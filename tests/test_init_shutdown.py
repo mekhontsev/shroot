@@ -66,7 +66,7 @@ def main():
         command = prefix + ['--bind', suite.base, target,
             '--deadline-seconds', '90', '--', '/usr/bin/script', '-q', '-e', '-c',
             shlex.join(boot), '/dev/null']
-        suite.command(['/system/bin/sh', '-c', shlex.join(command) +
+        suite.command([suite.executor.shell, '-c', shlex.join(command) +
                        ' > ' + shlex.quote(suite.base + '/shutdown.log') + ' 2>&1'], timeout=110, expected=130)
         archive = args.output / (suite.report['id'] + '-shutdown.log')
         suite.download(suite.base + '/shutdown.log', archive)

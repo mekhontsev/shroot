@@ -179,8 +179,9 @@ int md_image_backup(const char *store, const char *destination) {
     if (!r && (layer=(int)md_host_temporary(publication.stage,".",0600))<0) r=layer;
     struct archive *ar = archive_write_new();
     if (!ar && !r) r = -ENOMEM;
+    /* PAX must preserve guest pathname and link bytes, not transcode from the host locale. */
     if (!r && (archive_write_set_format_pax(ar) != ARCHIVE_OK ||
-            archive_write_set_options(ar,"xattrheader=SCHILY") != ARCHIVE_OK ||
+            archive_write_set_options(ar,"hdrcharset=BINARY,xattrheader=SCHILY") != ARCHIVE_OK ||
             archive_write_open_fd(ar, layer) != ARCHIVE_OK)) r = -EIO;
     if (!r) r = write_tree(s, ar);
     if (ar) { if (archive_write_close(ar) != ARCHIVE_OK && !r) r = -EIO; archive_write_free(ar); }

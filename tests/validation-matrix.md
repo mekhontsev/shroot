@@ -15,7 +15,7 @@ Device evidence uses NX809J, Android 16, Linux 6.12.23 and 4 KiB pages.
 The current release pass records User and Shell separately below; other tables
 use Shell unless explicitly stated. Additional App-UID acceptance is recorded
 in [host execution](host-execution.md). Neither executor's results certify the
-other, the minimum supported kernel 5.15, other firmware or Android root execution.
+other, the minimum supported kernel 5.10, other firmware or Android root execution.
 
 - [Reading Results](#reading-results)
 - [Current Release Qualification](#current-release-qualification)

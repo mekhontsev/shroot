@@ -53,7 +53,7 @@ boundary for hostile code; independent Android UIDs supply an outer sandbox.
 
 ## Compatibility
 
-Linux 5.15 is the minimum supported kernel. Record newer capability dependencies,
+Linux 5.10 is the minimum supported kernel. Record newer capability dependencies,
 fallbacks or explicit errors and coverage in kernel-compatibility.md. Version
 numbers and headers alone do not prove permission or required semantics.
 

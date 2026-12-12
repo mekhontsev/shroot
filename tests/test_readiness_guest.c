@@ -267,8 +267,12 @@ static void native_wait_signals(void) {
     timer_t timer;
     struct sigevent notification={.sigev_notify=SIGEV_SIGNAL,.sigev_signo=SIGUSR1};
     assert(!timer_create(CLOCK_MONOTONIC,&notification,&timer));
-    for (unsigned mode=0;mode<6;++mode) {
+    for (unsigned mode=0;mode<7;++mode) {
         signalled=0;
+        if (mode==6) {
+            sigset_t blocked=before; assert(!sigaddset(&blocked,SIGUSR1));
+            assert(!sigprocmask(SIG_SETMASK,&blocked,NULL));
+        }
         struct itimerspec fire={.it_value={0,50000000},.it_interval={0,50000000}};
         assert(!timer_settime(timer,0,&fire,NULL));
         struct timespec limit={1,0};
@@ -279,7 +283,7 @@ static void native_wait_signals(void) {
         long result=mode==0 ? syscall(SYS_ppoll,&poll,1,&limit,NULL,8)
             : mode==1 ? syscall(SYS_pselect6,fd+1,&set,NULL,NULL,&limit,NULL)
             : mode==2 || mode==4 ? syscall(SYS_epoll_pwait,ep,&event,1,mode==4 ? -1 : 1000,NULL,8)
-            : syscall(SYS_epoll_pwait2,ep,&event,1,mode==5 ? NULL : &limit,NULL,8);
+            : syscall(SYS_epoll_pwait2,ep,&event,1,mode==5 ? NULL : &limit,mode==6 ? &before : NULL,8);
         int error=errno;
         struct itimerspec stopped={0};
         assert(!timer_settime(timer,0,&stopped,NULL));
@@ -288,8 +292,11 @@ static void native_wait_signals(void) {
         assert(result==-1 && error==EINTR && signalled);
         assert(!sigprocmask(SIG_SETMASK,NULL,&after));
         for (int signal=1;signal<NSIG;++signal)
-            assert(sigismember(&before,signal)==sigismember(&after,signal));
+            assert(sigismember(&after,signal)==(mode==6 && signal==SIGUSR1 ? 1 : sigismember(&before,signal)));
+        if (mode==6) assert(!sigprocmask(SIG_SETMASK,&before,NULL));
     }
+    struct timespec short_wait={.tv_nsec=200000};
+    assert(!syscall(SYS_epoll_pwait2,ep,&event,1,&short_wait,&before,8));
     assert(!timer_delete(timer)); close(fd); close(ep);
     puts("PASS mixed epoll: native-only poll/select/epoll preserve asynchronous signals");
 }
@@ -334,16 +341,16 @@ static void owned_wait_signals(int ep,int fd) {
     assert(!timer_create(CLOCK_MONOTONIC,&notification,&timer));
     for (unsigned mode=0;mode<3;++mode)
     for (unsigned jump=0;jump<2;++jump) {
-        wait_jump=jump; signalled=0;
-        struct itimerspec fire={.it_value={0,50000000}};
-        assert(!timer_settime(timer,0,&fire,NULL));
         if (!sigsetjmp(wait_escape,1)) {
+            wait_jump=jump; signalled=0;
+            struct itimerspec fire={.it_value={0,50000000}};
+            assert(!timer_settime(timer,0,&fire,NULL));
             long result=owned_wait(mode,ep,fd,1000);
             assert(!jump && result==-1 && errno==EINTR && signalled);
         } else assert(jump && signalled);
+        wait_jump=0;
         assert(!owned_wait(mode,ep,fd,0));
     }
-    wait_jump=0;
     assert(!timer_delete(timer));
     puts("PASS mixed epoll/poll/select: ignored signals, EINTR, SA_RESTART, longjmp and reuse");
 }
@@ -524,7 +531,18 @@ static void deny_seccomp(void) {
     assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
 }
-static void cold_admission(int protected,int infinite) {
+static void failed_first_add(int ep,int source) {
+    struct epoll_event event={.events=EPOLLIN|EPOLLEXCLUSIVE|EPOLLONESHOT};
+    assert(epoll_ctl(ep,EPOLL_CTL_ADD,source,&event)==-1 && errno==EINVAL);
+    /* A rejected first subscription must leave a native epoll target. */
+    int outer=epoll_create1(EPOLL_CLOEXEC); assert(outer>=0);
+    event.events=EPOLLIN;
+    int result=epoll_ctl(outer,EPOLL_CTL_ADD,ep,&event);
+    if (result) fprintf(stderr,"nest after failed first ADD: ep=%d source=%d errno=%d\n",ep,source,errno);
+    assert(!result);
+    close(outer);
+}
+static void cold_admission(int protected,int infinite,int reject_first) {
     assert(!unshare(CLONE_NEWNS|CLONE_NEWUTS));
     assert(!mount("proc","/proc","proc",0,NULL));
     int fd=open("/proc/sys/kernel/hostname",O_RDONLY|O_CLOEXEC),ep=epoll_create1(EPOLL_CLOEXEC);
@@ -554,6 +572,7 @@ static void cold_admission(int protected,int infinite) {
     /* Test scheduling window: the child enters an empty native queue before
      * its first virtual interest. Readiness itself is asserted by the event. */
     assert(!poll(NULL,0,100));
+    if (reject_first) failed_first_add(ep,fd);
     struct epoll_event event={.events=EPOLLET|EPOLLONESHOT,.data.u64=85};
     int added=epoll_ctl(ep,EPOLL_CTL_ADD,fd,&event);
     if (added) fprintf(stderr,"cold admission ADD: errno=%d protected=%d\n",errno,protected);
@@ -873,6 +892,8 @@ static void exclusive_sources(void) {
     assert(reader>=0);
     int alias=dup(reader); assert(alias>=0);
     int queues[2]={epoll_create1(EPOLL_CLOEXEC),epoll_create1(EPOLL_CLOEXEC)};
+    assert(queues[0]>=0);
+    failed_first_add(queues[0],reader);
     for (unsigned i=0;i<2;++i) {
         assert(queues[i]>=0);
         struct epoll_event event={.events=EPOLLIN|EPOLLET|(i ? EPOLLEXCLUSIVE : 0),.data.u64=41+i};
@@ -908,6 +929,7 @@ static void exclusive_sources(void) {
     assert(!sigprocmask(SIG_BLOCK,&mask,&previous));
     int signal=signalfd(-1,&mask,SFD_CLOEXEC|SFD_NONBLOCK),ep=epoll_create1(EPOLL_CLOEXEC);
     assert(signal>=0 && ep>=0);
+    failed_first_add(ep,signal);
     event=(struct epoll_event){.events=EPOLLIN|EPOLLEXCLUSIVE,.data.u64=UINT64_MAX};
     assert(!epoll_ctl(ep,EPOLL_CTL_ADD,signal,&event));
     event.events=EPOLLIN;
@@ -977,7 +999,8 @@ int main(int argc,char **argv) {
     if (argc==2 && !strcmp(argv[1],"--native-ready")) { native_ready(); return 0; }
     if (argc==2 && !strcmp(argv[1],"--native-capacity")) { native_wait_capacity(); return 0; }
     if (argc==2 && !strcmp(argv[1],"--cold-admission")) {
-        for (int infinite=0;infinite<3;++infinite) { cold_admission(0,infinite); cold_admission(1,infinite); }
+        for (int infinite=0;infinite<3;++infinite) { cold_admission(0,infinite,0); cold_admission(1,infinite,0); }
+        cold_admission(0,0,1);
         return 0;
     }
     if (argc==2 && !strcmp(argv[1],"--concurrent-admission")) { concurrent_admission(); return 0; }

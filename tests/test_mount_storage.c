@@ -577,7 +577,72 @@ static void table_policy(const char *base) {
     assert(descriptors()==before);
     puts("PASS table policies: one read/reconnect per superblock, bounded cache, fresh peer remounts and stable alias order");
 }
+static void mixed_graph_custody(const char *base) {
+    unsigned before=descriptors();
+    const char *names[]={"/first","/second","/third","/fourth"};
+    char path[PATH_MAX];
+    assert(snprintf(path,sizeof(path),"%s/mixed-main",base)<PATH_MAX);
+    struct md_inode_store *main=NULL;
+    assert(!md_inode_store_open(path,1,&main));
+    struct md_fs_storage_cache cache={0};
+    struct md_filesystem sender={.store=main,.storage=&cache};
+    assert(!md_fs_mounts_open(&sender,NULL,0));
+    unsigned dynamic[2]={0};
+    for (unsigned i=0;i<4;++i) {
+        assert(!md_inode_mkdir(main,-1,names[i],0755));
+        assert(snprintf(path,sizeof(path),"%s/mixed-store-%u",base,i)<PATH_MAX);
+        struct md_inode_store *store=NULL;
+        assert(!md_inode_store_open(path,1,&store));
+        if (i%2) {
+            assert(snprintf(path,sizeof(path),"%s/mixed-lower-%u",base,i)<PATH_MAX);
+            struct md_inode_store *lower=NULL;
+            assert(!md_inode_store_open(path,1,&lower));
+            put(lower,"/value",names[i]);
+            assert(!md_inode_store_seal(lower) && !md_inode_snapshot(lower,store));
+            md_inode_store_close(lower);
+            dynamic[i/2]=md_inode_custody_rights(store->lifetime);
+            assert(dynamic[i/2]>MD_INODE_CUSTODY_ROOT_FDS);
+        } else {
+            put(store,"/value",names[i]);
+            assert(md_inode_custody_rights(store->lifetime)==MD_INODE_CUSTODY_ROOT_FDS);
+        }
+        struct md_view_location target;
+        assert(!md_view_walk(&sender,-1,NULL,names[i],1,0,0,&target));
+        int fd=md_inode_open(store,-1,"/",O_PATH|O_DIRECTORY,0); assert(fd>=0);
+        struct md_mount_source source={.fd=fd,.backing=MD_MOUNT_INODE,.storage=store->lifetime};
+        assert(!md_view_attach_source(&sender,&source,&target,NULL));
+        close(fd); md_view_location_close(&target); md_inode_store_close(store);
+    }
+    struct md_mount_graph_parcel first={0},second={0};
+    struct md_fd_identity stream,again;
+    assert(!md_mount_graph_capture(sender.mounts,main->lifetime->root,&stream,&first));
+    assert(first.count==md_mount_graph_capture_rights(sender.mounts));
+    unsigned stable=first.count-dynamic[0]-dynamic[1];
+    assert(stable==2);
+    assert(!md_mount_graph_capture(sender.mounts,main->lifetime->root,&again,&second));
+    assert(md_fd_identity_same(stream,again) && second.count==first.count);
+    md_fs_mounts_close(&sender); md_fs_storage_close(&cache);
+
+    /* Swapping entire valid parcels must not exchange the two store identities. */
+    assert(dynamic[0]==dynamic[1]);
+    for (unsigned i=0;i<dynamic[0];++i) {
+        int *a=&second.fd[stable+i], *b=&second.fd[stable+dynamic[0]+i], tmp=*a;
+        *a=*b; *b=tmp;
+    }
+    struct md_filesystem receiver={.store=main,.storage=&cache};
+    assert(md_mount_graph_restore(&second,again,&receiver.mounts)==-EPROTO);
+    assert(!receiver.mounts && !second.fd && !second.count);
+    assert(!md_mount_graph_restore(&first,stream,&receiver.mounts));
+    for (unsigned i=0;i<4;++i) {
+        assert(snprintf(path,sizeof(path),"%s/value",names[i])<PATH_MAX);
+        contents(&receiver,path,NULL,names[i]);
+    }
+    md_fs_mounts_close(&receiver); md_fs_storage_close(&cache); md_inode_store_close(main);
+    assert(descriptors()==before);
+    puts("PASS mixed graph custody: interleaved layered stores, publisher exit and swapped store rejection");
+}
 void test_mount_storage(const char *base) {
+    mixed_graph_custody(base);
     file_binds(base);
     socket_binds(base);
     readonly_root(base);

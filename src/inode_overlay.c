@@ -65,7 +65,7 @@ static int value(struct md_inode_store *s, const struct mdi_node *node,
 static int properties(struct merge *m, const struct mdi_node *source, struct mdi_node *target) {
     struct stat st;
     int r=mdi_stat(m->source,source,&st);
-    if (!r) r=mdi_metadata(m->index,target,st.st_uid,st.st_gid,st.st_mode&07777);
+    if (!r) r=mdi_copy_metadata(m->index,target,source,&st);
     if (!r && target->kind!=S_IFLNK) r=mdi_acl_store(m->index,target,MD_ACL_ACCESS,NULL,0);
     if (!r && target->kind==S_IFDIR) r=mdi_acl_store(m->index,target,MD_ACL_DEFAULT,NULL,0);
     if (!r) r=mdi_file_capability(m->index,target,NULL,0);

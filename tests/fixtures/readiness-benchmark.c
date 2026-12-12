@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
+#include <linux/close_range.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <poll.h>
@@ -51,16 +52,17 @@ int main(int argc,char **argv) {
     int dup_floor=!strcmp(argv[1],"fd-dup-floor") ? 64 : 0;
     int duplicate=dup_floor || !strcmp(argv[1],"fd-dup"),metadata=!strcmp(argv[1],"fd-stat");
     int flags=!strcmp(argv[1],"fd-flags"),control=!strcmp(argv[1],"fd-ioctl");
+    int range=!strcmp(argv[1],"fd-range");
     int bytes=!strcmp(argv[1],"fd-bytes");
     int identity=!strcmp(argv[1],"identity"),uts=!strcmp(argv[1],"uname");
     int process=!strcmp(argv[1],"process-identity");
     int rights=!strcmp(argv[1],"socket-rights");
     int messages=!strcmp(argv[1],"ipc-nowait"),sockets=rights || !strcmp(argv[1],"socket-nowait");
-    assert(files || memory || idle || epoll || sparse || duplicate || metadata || flags || control || bytes
+    assert(files || memory || idle || epoll || sparse || duplicate || metadata || flags || control || bytes || range
         || identity || process || uts || messages || sockets || !strcmp(argv[1],"poll"));
     pid_t pid=getpid(),tid=(pid_t)syscall(SYS_gettid);
     if (getenv("MD_BENCH_PID_NAMESPACE")) assert(pid==1 && tid==1);
-    assert(files || blocks==1);
+    assert(files || range || blocks==1);
     char directory[]="/tmp/md-readiness-XXXXXX";
     int dir=-1;
     if (files || bytes) {
@@ -78,6 +80,12 @@ int main(int argc,char **argv) {
         assert(write(fd,"payload",7)==7 && lseek(fd,0,SEEK_SET)==0);
     }
     int queue=epoll_create1(EPOLL_CLOEXEC); assert(queue>=0);
+    int first=-1,last=-1;
+    if (range) {
+        first=fcntl(fd,F_DUPFD,64);
+        last=fcntl(fd,F_DUPFD,256);
+        assert(first>=64 && last>first+1);
+    }
     struct epoll_event event={.events=EPOLLIN,.data.u64=42},received[32];
     if (!bytes) assert(!epoll_ctl(queue,EPOLL_CTL_ADD,fd,&event));
     int signals=-1;
@@ -162,6 +170,9 @@ int main(int argc,char **argv) {
                 char value=0;
                 assert(send(pair[0],"s",1,MSG_DONTWAIT|MSG_NOSIGNAL)==1);
                 assert(recv(pair[1],&value,1,MSG_DONTWAIT)==1 && value=='s');
+            } else if (range) {
+                assert(!fcntl(first,F_SETFD,0) && !fcntl(last,F_SETFD,0));
+                assert(!syscall(SYS_close_range,(unsigned)first,(unsigned)last,CLOSE_RANGE_CLOEXEC));
             } else if (duplicate) {
                 int copy=fcntl(fd,F_DUPFD_CLOEXEC,dup_floor);
                 assert(copy>=dup_floor && !close(copy));
@@ -201,6 +212,7 @@ int main(int argc,char **argv) {
         samples[block].voluntary=after.ru_nvcsw-before.ru_nvcsw;
         samples[block].involuntary=after.ru_nivcsw-before.ru_nivcsw;
         samples[block].end_cpu=sched_getcpu();
+        if (range) assert(fcntl(first,F_GETFD)==FD_CLOEXEC && fcntl(last,F_GETFD)==FD_CLOEXEC);
     }
     /* Output after the entire series: logging must not park the worker between blocks. */
     for (unsigned block=0;block<blocks;++block)
@@ -220,6 +232,7 @@ int main(int argc,char **argv) {
         assert(!close(signals) && !sigprocmask(SIG_SETMASK,&saved,NULL));
     }
     if (sparse) assert(!close(high) && !close(provider));
+    if (range) assert(!close(first) && !close(last));
     assert(!close(queue) && !close(fd));
     if (messages) assert(!msgctl(message_queue,IPC_RMID,NULL));
     if (sockets) assert(!close(pair[0]) && !close(pair[1]));

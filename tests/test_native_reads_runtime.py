@@ -21,12 +21,12 @@ def main():
     base = [suite.runner, '--store', args.store, '--user', '0:0', '--deadline-seconds', '120']
     try:
         suite.upload(Path(__file__).with_name('test_native_reads_guest.py'), suite.base + '/probe.py')
-        suite.command(['/system/bin/sh', '-c',
+        suite.command([suite.executor.shell, '-c',
                        'printf "native data" > "$1/target"; ln -s target "$1/link"', 'fixture', suite.base])
         suite.command(base + ['--', '/bin/mkdir', target])
         suite.command(base + ['--', '/bin/mkdir', target + '-alias'])
         command = shlex.join(base + ['--bind-ro', suite.base, target, '--', '/usr/bin/python3', target + '/probe.py'])
-        suite.command(['/system/bin/sh', '-c', 'exec 3< "$1/target"\n' + command + ' "$$" ' + shlex.quote(target)
+        suite.command([suite.executor.shell, '-c', 'exec 3< "$1/target"\n' + command + ' "$$" ' + shlex.quote(target)
                        + ' ' + shlex.quote(target + '-alias'),
                        'fixture', suite.base])
         workloads = []

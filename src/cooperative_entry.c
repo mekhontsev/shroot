@@ -626,6 +626,19 @@ static enum md_entry_outcome progress(struct md_entry_client *client,struct md_e
         }
         if (state==MD_ENTRY_RESPONSE) {
             if (!md_entry_read_reply(c,&outcome,&call->result)) break;
+            if (request && outcome==MD_ENTRY_SYNC_FILES) {
+                /* The caller still owns this channel and its unconsumed
+                 * control message. Neither the C adapter nor its committed
+                 * native effect is run again. */
+                if (c->sequence==UINT64_MAX) md_die("shared descriptor sequence",-EOVERFLOW);
+                long error=md_guest_buffer_control_kernel(MD_BUFFER_SYNC_FILES,0,0);
+                if (error) md_die("shared descriptor sync",error<0 ? error : -EPROTO);
+                call->continuation[CONT_SEQUENCE]=++c->sequence;
+                int wake=md_entry_publish_request(c,MD_ENTRY_REQUEST);
+                if (wake) wake_owner(c);
+                unannounced=!wake;
+                continue;
+            }
             if (outcome!=MD_ENTRY_DECLINED && outcome!=MD_ENTRY_COMPLETED
                     && !(outcome==MD_ENTRY_DISPATCH && !request && !descriptor)
                     && !(request && outcome==MD_ENTRY_NEEDS_STOP)) outcome=MD_ENTRY_UNKNOWN;

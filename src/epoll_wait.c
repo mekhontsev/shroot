@@ -24,13 +24,36 @@ int md_epoll_wait_observe(struct md_epoll_wait *w,struct md_control_epoll *q) {
     long args[5]={(long)w->sources,1,0,0,8};
     return md_ipc_io_job_start(&w->job,SYS_ppoll,args);
 }
+static int park_queues(struct md_epoll_wait *w,struct md_control_epoll *q,struct md_epoll_frame *frame,
+        uintptr_t address,int descriptor,int task_descriptor,int64_t remaining,
+        struct md_task_call_arguments *call,long *out) {
+    frame->park=(struct md_epoll_park){.timeout={remaining/1000000000LL,remaining%1000000000LL},
+        .queues={{descriptor,POLLIN,0},{task_descriptor,POLLIN,0}},.mask=frame->mask};
+    uintptr_t park=address+offsetof(struct md_epoll_frame,park);
+    *call=(struct md_task_call_arguments){.number=SYS_ppoll,.value={
+        park+offsetof(struct md_epoll_park,queues),task_descriptor<0 ? 1U : 2U,
+        remaining==INT64_MAX ? 0 : park+offsetof(struct md_epoll_park,timeout),
+        frame->masked ? park+offsetof(struct md_epoll_park,mask) : 0,8}};
+    w->blocking=remaining!=0;
+    int error=md_epoll_wait_observe(w,q);
+    if (error) { *out=error; return 0; }
+    return 1;
+}
 int md_epoll_wait_task(struct md_epoll_wait *w,struct md_control_epoll *q,
         struct md_epoll_frame *frame,uintptr_t address,long number,int descriptor,
         int completed,long native_result,struct md_task_call_arguments *call,long *out) {
     md_epoll_wait_initialize(w,frame);
     int capacity=frame->capacity;
     if (capacity<=0 || capacity>MD_EPOLL_EVENTS) { *out=-EINVAL; return 0; }
-    if (completed) {
+    int sampled=0;
+    if (completed && w->polling_native) {
+        md_epoll_wait_cancel(w);
+        w->polling_native=0;
+        if (native_result<0) { *out=native_result; return 0; }
+        /* Poll never consumes an epoll event. Sample even on timeout: a
+         * virtual wake, a racing reader or an expired deadline can coincide. */
+        w->blocking=0;
+    } else if (completed) {
         md_epoll_wait_cancel(w);
         if (native_result<0) { *out=w->virtual_count ? w->virtual_count : native_result; return 0; }
         if (native_result>capacity-w->virtual_count) { *out=-EPROTO; return 0; }
@@ -43,7 +66,7 @@ int md_epoll_wait_task(struct md_epoll_wait *w,struct md_control_epoll *q,
             if (n>0) count+=n;
         }
         if (count || md_event_now()>=w->deadline) { *out=count; return 0; }
-        w->blocking=1; w->virtual_count=0;
+        w->blocking=1; w->virtual_count=0; sampled=1;
     } else if (!w->task_started) {
         w->task_started=1;
         if (md_control_epoll_descriptor(q)<0) w->blocking=1;
@@ -64,8 +87,19 @@ int md_epoll_wait_task(struct md_epoll_wait *w,struct md_control_epoll *q,
      * admission can interrupt this wait but cannot invent a native result. */
     frame->native_output=md_control_epoll_descriptor(q)<0;
     if (md_control_epoll_descriptor(q)>=0 && !w->virtual_count && count>1) count=(capacity+1)/2;
+    if (w->scalar_timeout_only && number==SYS_epoll_pwait2) {
+        if (remaining && remaining!=INT64_MAX && sampled) {
+            w->polling_native=1;
+            return park_queues(w,q,frame,address,descriptor,-1,remaining,call,out);
+        }
+        /* Sample with the actual epoll FD before sleeping: poll alone would
+         * accept a non-epoll FD and lose the kernel's validation/errno. */
+        if (remaining!=INT64_MAX) { remaining=0; w->blocking=0; }
+        number=SYS_epoll_pwait;
+    }
     unsigned long timeout=number==SYS_epoll_pwait2 ? (remaining==INT64_MAX ? 0
-        : address+offsetof(struct md_epoll_frame,timeout)) : remaining==INT64_MAX ? (unsigned long)-1
+        : address+offsetof(struct md_epoll_frame,timeout))
+        : remaining==INT64_MAX ? (unsigned long)-1
         : remaining/1000000>=INT_MAX ? INT_MAX : (unsigned long)((remaining+999999)/1000000);
     *call=(struct md_task_call_arguments){.number=number,.value={(unsigned long)descriptor,
         frame->native_output ? frame->output
@@ -146,14 +180,6 @@ int md_epoll_wait_task_affine(struct md_epoll_wait *w,struct md_control_epoll *q
     if (w->task_count || md_event_now()>=w->deadline) { *out=w->task_count; return 0; }
     int64_t remaining=w->deadline==INT64_MAX ? INT64_MAX : w->deadline-md_event_now();
     if (remaining<0) remaining=0;
-    frame->park=(struct md_epoll_park){.timeout={remaining/1000000000LL,remaining%1000000000LL},
-        .queues={{descriptor,POLLIN,0},{task_descriptor,POLLIN,0}},.mask=frame->mask};
-    w->task_phase=QUEUES_WAIT; w->blocking=remaining!=0;
-    *call=(struct md_task_call_arguments){.number=SYS_ppoll,.value={
-        address+offsetof(struct md_epoll_frame,park)+offsetof(struct md_epoll_park,queues),2,
-        remaining==INT64_MAX ? 0 : address+offsetof(struct md_epoll_frame,park)+offsetof(struct md_epoll_park,timeout),
-        frame->masked ? address+offsetof(struct md_epoll_frame,park)+offsetof(struct md_epoll_park,mask) : 0,8}};
-    int error=md_epoll_wait_observe(w,q);
-    if (error) { *out=error; return 0; }
-    return 1;
+    w->task_phase=QUEUES_WAIT;
+    return park_queues(w,q,frame,address,descriptor,task_descriptor,remaining,call,out);
 }

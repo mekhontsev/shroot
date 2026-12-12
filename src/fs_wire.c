@@ -101,21 +101,38 @@ long md_fs_receive_fds(int socket, void *data, size_t size, int *fds, unsigned c
 long md_fs_peek_fds(int socket, void *data, size_t size, int *fds, unsigned capacity, unsigned *count) {
     return receive_fds(socket,data,size,fds,capacity,count,MSG_PEEK);
 }
-int md_fs_rights_transferable(const int *fds, unsigned count) {
-    if (!count || count>MD_FS_MAX_FDS || !fds) return -EINVAL;
-    int pair[2], received[MD_FS_MAX_FDS]; unsigned installed=0;
+static int transferable_right(int fd) {
+    int pair[2];
     long r=RAW4(socketpair,AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,pair);
     if (r<0) return (int)r;
     char byte=1;
-    r=md_fs_send_fds(pair[0],&byte,1,fds,count);
-    if (r==1) r=md_fs_receive_fds(pair[1],&byte,1,received,count,&installed);
-    for (unsigned i=0;i<installed;++i) RAW1(close,received[i]);
-    RAW1(close,pair[0]); RAW1(close,pair[1]);
-    /* An LSM may admit open(O_PATH) but reject file_receive. This private
-     * packet has exact capacity; a truncated control means lost authority. */
-    if (r==-EPROTO || r==-EACCES || r==-EPERM) return 0;
-    if (r<0) return (int)r;
-    return r==1 && byte==1 && installed==count;
+    /* A socket pair already proves two slots. Reuse the sender's slot for
+     * the receive and retire this right before testing another carrier. */
+    r=md_fs_send_fds(pair[0],&byte,1,&fd,1);
+    RAW1(close,pair[0]);
+    int result=MD_RIGHTS_TRANSFERABLE;
+    if (r==1) {
+        int received; unsigned installed=0;
+        r=md_fs_receive_fds(pair[1],&byte,1,&received,1,&installed);
+        if (installed) RAW1(close,received);
+        if (r==-EPROTO || (r==1 && !installed)) {
+            long slot=RAW3(fcntl,pair[1],F_DUPFD_CLOEXEC,0);
+            if (slot>=0) RAW1(close,slot);
+            result=slot<0 ? (int)slot : MD_RIGHTS_STRIPPED;
+        }
+    }
+    RAW1(close,pair[1]);
+    if (result!=MD_RIGHTS_TRANSFERABLE) return result;
+    if (r==-EACCES || r==-EPERM) return MD_RIGHTS_DENIED;
+    return r==1 && byte==1 ? MD_RIGHTS_TRANSFERABLE : r<0 ? (int)r : -EIO;
+}
+int md_fs_rights_transferable(const int *fds,unsigned count) {
+    if (!count || count>MD_FS_MAX_FDS || !fds) return -EINVAL;
+    for (unsigned i=0;i<count;++i) {
+        int result=transferable_right(fds[i]);
+        if (result!=MD_RIGHTS_TRANSFERABLE) return result;
+    }
+    return MD_RIGHTS_TRANSFERABLE;
 }
 long md_fs_receive_receipt(int socket, struct md_fd_receipt *receipt, unsigned capacity,
         struct md_fs_rights *rights, uint64_t exchange) {

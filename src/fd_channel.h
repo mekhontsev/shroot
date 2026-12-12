@@ -47,9 +47,11 @@ int md_fd_channel_new(struct md_fd_channel **);
 struct md_fd_channel *md_fd_channel_retain(struct md_fd_channel *);
 void md_fd_channel_release(struct md_fd_channel *);
 int md_fd_channel_endpoint(const struct md_fd_channel *);
-/* Atomic CLOEXEC endpoint installation plus allocation-free metadata publication.
- * The caller owns the destination file-table turn throughout this operation. */
-int md_fd_channel_admit(struct md_fd_channel *, struct md_fd_origins *, int listener, uint64_t notification);
+struct md_fd_channel_gate { uint64_t notification; int listener, checked; };
+/* The operation owns the table turn, endpoint and zero-initialized receipt.
+ * A NULL gate only reads this operation's split-install receipt. */
+int md_fd_channel_admit(struct md_fd_channel *,struct md_fd_origins *,int *endpoint,int *confirmed,
+        const struct md_fd_channel_gate *);
 void md_fd_channel_input_close(struct md_fd_channel_input *);
 /* The caller retains the channel throughout its output turn. This queue spans
  * fork-copied tables and aliases, independently of destination table ordering.
@@ -58,5 +60,5 @@ void md_fd_channel_input_close(struct md_fd_channel_input *);
 int md_fd_channel_output_begin(struct md_fd_channel *, struct md_resource_order *, struct md_resource_wakeup *);
 int md_fd_channel_output_send(struct md_fd_channel *, int source, uint64_t *request);
 int md_fd_channel_output_vector(struct md_fd_channel *, const int *, unsigned, uint64_t *);
-int md_fd_channel_output_discard(struct md_fd_channel *);
+int md_fd_channel_output_retire(struct md_fd_channel *, uint64_t request);
 #endif

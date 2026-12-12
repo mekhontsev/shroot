@@ -112,18 +112,34 @@ int md_signal_delivery_retain(struct md_signal_delivery *q,pid_t tid,const sigin
      * A later opposite signal cancels it there; never send a saved CONT. */
     return info->si_signo;
 }
-static int carrier_signal(const struct md_signal_delivery_node *node) {
-    int signal=node->info.si_signo;
-    return signal==SIGSTOP || job_control(signal) ? SIGURG : signal;
+static int spare_carrier(const struct md_signal_delivery *q) {
+    /* A job-control stop must neither generate another STOP/CONT nor
+     * consume a pending application signal. Prefer default-ignored signals. */
+    static const int inert[]={SIGURG,SIGWINCH,SIGCHLD};
+    for (unsigned i=0;i<sizeof(inert)/sizeof(*inert);++i)
+        if (!(q->occupied&(1U<<(inert[i]-1)))) return inert[i];
+    /* A traced task stops before disposition. If all three are occupied,
+     * only borrow an ordinary asynchronous number: job control would take
+     * effect at generation, and fault and trap stops have their own owners. */
+    unsigned available=(unsigned)md_signal_async_mask()&~q->occupied;
+    for (int signal=1;signal<MD_SIGRTMIN;++signal)
+        if ((available&(1U<<(signal-1))) && signal!=SIGTRAP && !job_control(signal)) return signal;
+    return 0;
+}
+static int carrier_signal(const struct md_signal_delivery *q) {
+    int signal=q->first->info.si_signo;
+    if (signal!=SIGSTOP && !job_control(signal)) return signal;
+    int spare=spare_carrier(q);
+    return spare ? spare : SIGURG;
 }
 static int carrier_mask(struct md_signal_delivery *q,pid_t tid) {
-    uint64_t mask=md_signal_blockable_mask() & ~(UINT64_C(1)<<(carrier_signal(q->first)-1));
+    uint64_t mask=md_signal_blockable_mask() & ~(UINT64_C(1)<<(carrier_signal(q)-1));
     if (ptrace(PTRACE_SETSIGMASK,tid,(void *)sizeof(mask),&mask)<0) return -errno;
     return 0;
 }
 static int arm(struct md_signal_delivery *q,pid_t tid) {
     int error=carrier_mask(q,tid);
-    return error ? error : syscall(SYS_tkill,tid,carrier_signal(q->first))<0 ? -errno : 0;
+    return error ? error : syscall(SYS_tkill,tid,carrier_signal(q))<0 ? -errno : 0;
 }
 int md_signal_delivery_update_mask(struct md_signal_delivery *q,pid_t tid,uint64_t mask) {
     if (!q->active || !q->first) return -EINVAL;
@@ -134,9 +150,11 @@ int md_signal_delivery_update_mask(struct md_signal_delivery *q,pid_t tid,uint64
 static long pending_trace(int request,pid_t pid,void *address,void *data) {
     return ptrace(request,pid,address,data);
 }
-static int pending_exception(void *context,const siginfo_t *info) {
-    const uint64_t *mask=context;
-    return md_signal_synchronous(info) && !(*mask&(UINT64_C(1)<<(info->si_signo-1)));
+static int inspect_pending(void *context,const siginfo_t *info) {
+    struct md_signal_delivery *q=context;
+    if (info->si_signo>0 && info->si_signo<MD_SIGRTMIN)
+        q->occupied|=1U<<(info->si_signo-1);
+    return md_signal_synchronous(info) && !(q->mask&(UINT64_C(1)<<(info->si_signo-1)));
 }
 int md_signal_delivery_before_handler(struct md_signal_delivery *q,pid_t pid,const siginfo_t *info) {
     if (!q->first || q->active || q->committing || !md_signal_synchronous(info)) return 0;
@@ -163,7 +181,8 @@ int md_signal_delivery_publish(struct md_signal_delivery *q,pid_t tid,pid_t grou
     /* Seccomp TRAP has a syscall-exit stop before signal delivery. A carrier
      * must not mask that pending exception and run an async handler first:
      * SIGSYS would then lose its original syscall register context. */
-    int pending=md_task_pending_scan(pending_trace,tid,pending_exception,&q->mask);
+    q->occupied=0;
+    int pending=md_task_pending_scan(pending_trace,tid,inspect_pending,q);
     if (pending) return pending<0 ? pending : 0;
     int error=arm(q,tid);
     if (error) {
@@ -175,7 +194,7 @@ int md_signal_delivery_publish(struct md_signal_delivery *q,pid_t tid,pid_t grou
 int md_signal_delivery_event(struct md_signal_delivery *q,pid_t tid,int signal,int *deliver) {
     if (signal>=MD_SIGRTMIN && signal<NSIG && (q->realtime || q->carriers[signal]))
         return realtime_event(q,tid,signal,deliver);
-    if (!q->active || signal!=carrier_signal(q->first)) return MD_SIGNAL_NEW;
+    if (!q->active || signal!=carrier_signal(q)) return MD_SIGNAL_NEW;
     siginfo_t observed;
     if (ptrace(PTRACE_GETSIGINFO,tid,NULL,&observed)<0) return -errno;
     /* Standard carriers can coalesce with asynchronous kernel signals too. */
@@ -187,6 +206,14 @@ int md_signal_delivery_event(struct md_signal_delivery *q,pid_t tid,int signal,i
     int anonymous=observed.si_code==SI_USER && !observed.si_pid && !observed.si_uid;
     if (signal!=n->info.si_signo && !anonymous
             && !(observed.si_code==SI_TKILL && observed.si_pid==getpid())) {
+        /* A sender can win between the scan and tkill. Reinject the
+         * original, now blocked, before presenting the stop to a tracer. */
+        q->occupied|=1U<<(signal-1);
+        if (spare_carrier(q)) {
+            *deliver=signal;
+            int error=arm(q,tid);
+            return error ? error : MD_SIGNAL_CARRIER;
+        }
         int error=md_signal_delivery_hold(q,&observed);
         if (error) return error;
     }
@@ -200,6 +227,7 @@ int md_signal_delivery_event(struct md_signal_delivery *q,pid_t tid,int signal,i
         /* Requeue this blocked signal and select the next inside the same
          * kernel get_signal invocation. Do not execute a userspace checkpoint:
          * it would discard the pending SA_RESTART decision. */
+        q->occupied|=1U<<(*deliver-1);
         int error=arm(q,tid);
         return error ? error : MD_SIGNAL_CARRIER;
     }

@@ -114,18 +114,27 @@ int md_fd_admission_next(struct md_fd_admission *a,struct md_fd_admission_reques
     }
     return 2;
 }
-int md_fd_admission_observed(struct md_fd_admission *a,const struct md_fd_admission_request *request,long result) {
+static int validate_offer(struct md_fd_admission *a,const struct md_fd_admission_request *request) {
     if (!a || !request || !a->offered || request->group!=a->pending.group
             || request->kind!=a->pending.kind || request->number!=a->pending.number) return -EINVAL;
-    if (a->error) return a->error;
+    return a->error;
+}
+int md_fd_admission_covered(struct md_fd_admission *a,const struct md_fd_admission_request *request) {
+    int error=validate_offer(a,request);
+    if (error) return error;
+    a->offered=0; ++a->kind; return 0;
+}
+int md_fd_admission_observed(struct md_fd_admission *a,const struct md_fd_admission_request *request,long result) {
+    int error=validate_offer(a,request);
+    if (error) return error;
     /* A positive TSYNC result identifies a rejecting sibling, not success.
      * The task owner may wait for an exact retiring helper and retry; no mark
      * is published and the same request remains outstanding. */
     if (result>0) return -EAGAIN;
     if (result<0) return a->error=(int)result;
-    int error=md_fd_selector_mark(request->group,request->kind,request->number);
+    error=md_fd_selector_mark(request->group,request->kind,request->number);
     if (error) return a->error=error;
-    a->offered=0; ++a->kind; return 0;
+    return md_fd_admission_covered(a,request);
 }
 int md_fd_admission_retire(struct md_fd_admission *a,struct md_fd_selector *group) {
     if (!a || !group) return -EINVAL;

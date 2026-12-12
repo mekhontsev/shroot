@@ -165,7 +165,8 @@ static inline struct md_view_mount *md_view_mount_node(struct md_mount_namespace
 void md_view_mount_forget(struct md_fs_mounts *, struct md_view_mount *);
 struct md_view_location {
     int parent, fd, boundary, implicit_devices;
-    /* Task-admitted metadata belongs only to this path operation. */
+    /* A native name operation can retain the parent and attributes without a
+     * child FD. The snapshot is specific to this operation, never an FD grant. */
     struct stat captured_metadata;
     int metadata_captured;
     struct md_mount_namespace *view;
@@ -183,6 +184,9 @@ struct md_fs_anchor {
     dev_t device;
     ino_t inode;
     unsigned kind, native_leaf;
+    /* A path description opened solely for this origin, not a duplicate
+     * of an application-visible description. Unknown provenance stays false. */
+    unsigned independent_path;
     uint64_t dentry;
     /* Optional native data endpoint of a logical device inode. The retained
      * path descriptor above remains authoritative for metadata and names. */
@@ -200,6 +204,16 @@ int md_bind_tmpfile_parent(int store,int create);
 int md_bind_tmpfile_pending(const struct md_fs_anchor *);
 int md_bind_tmpfile_publish(const struct md_fs_anchor *,int,const char *);
 int md_view_root_fd(struct md_filesystem *);
+/* A pivot selects two distinct mounts. Only cache misses belong to the
+ * candidate, until the graph update commits or fails. */
+struct md_view_pivot_roots {
+    struct md_fs_location before, after;
+    struct md_view_object *pending[2];
+    unsigned count;
+};
+int md_view_pivot_roots_prepare(struct md_filesystem *,const struct md_fs_anchor *from,
+    const struct md_fs_anchor *to,struct md_view_pivot_roots *);
+void md_view_pivot_roots_finish(struct md_filesystem *,struct md_view_pivot_roots *,int error);
 int md_view_record(struct md_filesystem *, int fd, struct md_view_mount *, struct md_view_object **);
 int md_view_backing_contains(struct md_filesystem *,const struct md_view_mount *,int root,int object);
 int md_view_identity(struct md_filesystem *, int fd, struct md_view_object **);
@@ -246,6 +260,9 @@ struct md_view_object *md_view_object(struct md_filesystem *, const char *id);
 #define MD_VIEW_PROVIDER_SOURCE (UINT64_C(1)<<62)
 /* Mount placement may cover the initial proc/dev provider's own dentry. */
 #define MD_VIEW_MOUNT_TARGET (UINT64_C(1)<<61)
+/* Resolve provenance only. The caller still owns fd and chooses how to pin it.
+ * A validated native origin has no view; an unknown unannotated FD is -EXDEV. */
+int md_view_descriptor_authority(struct md_filesystem *,int,const struct md_fs_anchor *,struct md_view_location *);
 int md_view_descriptor(struct md_filesystem *, int, const struct md_fs_anchor *, struct md_view_location *);
 int md_view_location_mountpoint(struct md_view_location *);
 /* Native device delegation is only for unannotated inherited descriptors.
@@ -255,12 +272,13 @@ int md_view_walk(struct md_filesystem *, int base, const struct md_fs_anchor *, 
         uint64_t resolve, struct md_view_location *);
 struct md_view_walk_pending;
 struct mdi_node;
-/* Read-only completion borrows the selected inode and attributes with backing
- * identity under its read scope. It cannot retain pointers, mutate or suspend. */
+/* Observation callbacks borrow attributes for this walk: no mutation or
+ * suspension. A native dentry request instead returns parent/name to its owner. */
 struct md_view_observer {
     void *context;
     int (*complete)(void *,struct md_inode_store *,struct md_view_mount *,const struct mdi_node *,const struct stat *);
-    int completed;
+    int (*native)(void *,struct md_view_mount *,const struct stat *);
+    int completed, native_dentry;
 };
 int md_view_walk_async(struct md_filesystem *,int base,const struct md_fs_anchor *,const char *,int follow,int missing,
     uint64_t resolve,struct md_view_location *,struct md_view_observer *,struct md_view_walk_pending **);
@@ -286,4 +304,10 @@ int md_view_anchor_child(struct md_filesystem *,struct md_mount_namespace *,stru
         int parent,const struct stat *,const char *name,struct md_fs_anchor **);
 void md_view_capture(struct md_filesystem *, struct md_mount_namespace *, struct md_view_mount *,
         struct md_fs_result *, const struct md_fs_output *);
+void md_view_capture_open(struct md_filesystem *,struct md_mount_namespace *,struct md_view_mount *,
+        struct md_fs_result *,const struct md_fs_output *,int fd_flags);
+void md_view_capture_open_from(struct md_filesystem *,struct md_mount_namespace *,struct md_view_mount *,
+        struct md_fs_result *,const struct md_fs_output *,int fd_flags,const struct md_fs_anchor *);
+/* Duplicate an existing pin, otherwise strip the data description and its locks. */
+int md_view_path_pin(int fd,mode_t kind,int retained);
 #endif

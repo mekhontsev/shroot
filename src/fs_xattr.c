@@ -106,6 +106,13 @@ static void planned(struct md_filesystem *fs,const struct md_fs_request *q,
     capture.native_open_plan=0;
     md_fs_view_then(fs,q,&request,out,&capture,opened);
 }
+void md_fs_xattr_path(struct md_filesystem *fs,const struct md_fs_request *q,
+        struct md_fs_result *out,const struct md_fs_output *output) {
+    struct md_fs_request open=open_request(q);
+    struct md_fs_output capture=output ? *output : (struct md_fs_output){0};
+    capture.native_open_plan=!!fs->mounts;
+    md_fs_view_then(fs,q,&open,out,&capture,planned);
+}
 static void execute(struct md_filesystem *fs, const struct md_fs_request *q,
         struct md_fs_result *out, const struct md_fs_output *output) {
     *out=(struct md_fs_result){.fd=-1};
@@ -116,10 +123,13 @@ static void execute(struct md_filesystem *fs, const struct md_fs_request *q,
         int flags=fcntl(fd,F_GETFL);
         if (flags<0 || (flags&O_PATH)) { out->error=flags<0 ? -errno : -EBADF; return; }
     } else if (path) {
-        struct md_fs_request open=open_request(q);
-        struct md_fs_output capture=output ? *output : (struct md_fs_output){0};
-        capture.native_open_plan=!!fs->mounts;
-        md_fs_view_then(fs,q,&open,out,&capture,planned); return;
+        const char *name=q->path[1] ? q->path[1] : "";
+        /* Inode-owned attributes need the admitted name, not a transient
+         * open. ACL and capability objects retain their typed operations. */
+        if (strcmp(name,MD_ACL_ACCESS_NAME) && strcmp(name,MD_ACL_DEFAULT_NAME)
+                && strcmp(name,MD_FILE_CAPABILITY_NAME)) md_fs_view_execute(fs,q,out,output);
+        else md_fs_xattr_path(fs,q,out,output);
+        return;
     }
     selected(fs,q,fd,origin,out,output);
 }

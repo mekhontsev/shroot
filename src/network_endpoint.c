@@ -20,7 +20,7 @@ struct md_network_endpoint {
     struct md_fd_object object;
     struct md_network_namespace *space;
     struct md_network_endpoint *next;
-    int type, protocol, bound, connected, accepted, v6only, local_carrier;
+    int type, protocol, bound, fixed_port, connected, accepted, v6only, local_carrier;
     int reuse_address, reuse_port, priority, nodelay;
     unsigned family;
     int published, publication_requested, listening, backlog;
@@ -41,13 +41,15 @@ static void endpoint_changed(struct md_network_endpoint *e) {
 }
 static void detach(struct md_network_endpoint *e) {
     struct md_network_fabric *f=e->space->fabric;
+    /* The forwarder may still have queued replies from a departing worker.
+     * Let it validate those against the live binding under the fabric lock. */
+    md_network_forward_endpoint_closed(e->space,e);
     struct md_network_endpoint **at=&f->endpoints;
     while (*at && *at!=e) at=&(*at)->next;
     if (*at) *at=e->next;
     if (e->local_carrier && e->bound && !e->accepted)
         md_loopback_unbind(f,e->inode,e->native);
     endpoint_changed(e);
-    md_network_forward_endpoint_closed(e->space,e);
     while (e->direct) { struct direct_path *p=e->direct; e->direct=p->next; free(p); }
     for (unsigned i=0;i<2;++i) md_network_multicast_destroy(&e->multicast[i]);
     md_network_connection_free(e->connection);
@@ -118,6 +120,9 @@ int md_network_endpoint_transport_update(struct md_network_namespace *n) {
     return 0;
 }
 int md_network_endpoint_is(const struct md_fd_object *o) { return o && o->type==&endpoint_type; }
+int md_network_endpoint_datagram(const struct md_fd_object *o) {
+    return md_network_endpoint_is(o) && ((const struct md_network_endpoint *)o)->type==SOCK_DGRAM;
+}
 int md_network_endpoint_local_carrier(const struct md_fd_object *o) {
     return md_network_endpoint_is(o) && ((const struct md_network_endpoint *)o)->local_carrier;
 }
@@ -372,6 +377,7 @@ static int bind_locked(struct md_network_endpoint *e,int fd,struct md_inet_addre
             if (!e->local_carrier && md_inet_name(fd,0,&native)) error=-errno;
             else {
                 e->local=logical; e->binding=logical.ip; e->native=native; e->bound=1;
+                e->fixed_port=!automatic;
                 e->published=published; e->publication_requested=external;
                 struct md_network_endpoint **at=&n->fabric->endpoints;
                 while (*at && *at!=e) at=&(*at)->next;
@@ -426,10 +432,12 @@ int md_network_endpoint_listen(struct md_fd_object *o,int fd,int backlog) {
 int md_network_endpoint_publishes(const void *endpoint,struct md_network_namespace *n,int type,
         const struct md_inet_address *address) {
     const struct md_network_endpoint *e=endpoint;
-    return e && e->space==n && e->type==type && e->bound && e->published
-        && (md_inet_equal(&e->local,address) || (type==SOCK_DGRAM
-            && e->local.port==address->port && e->local.ip.family==address->ip.family
-            && md_ip_unspecified(address->ip)));
+    if (!e || e->space!=n || e->type!=type || !e->bound || !e->published) return 0;
+    struct md_inet_address binding=e->local;
+    if (type==SOCK_DGRAM) binding.ip=e->binding;
+    return md_inet_equal(&binding,address) || (type==SOCK_DGRAM
+        && binding.port==address->port && binding.ip.family==address->ip.family
+        && md_ip_unspecified(address->ip));
 }
 const void *md_network_endpoint_publication(struct md_network_namespace *n,const void *except,int type,
         const struct md_inet_address *address) {
@@ -467,12 +475,15 @@ int md_network_endpoint_connected_peer(const void *endpoint,const struct md_netw
     const struct md_network_endpoint *e=endpoint;
     return e && e->connected && receives(e,path,SOCK_DGRAM);
 }
+int md_network_endpoint_can_reply(const void *endpoint,const struct md_network_flow_path *path) {
+    const struct md_network_endpoint *e=endpoint;
+    return receives(e,path,SOCK_DGRAM) && !device_admits(e,md_network_flow_input(path));
+}
 int md_network_endpoint_reply(struct md_network_fabric *f,const struct md_network_flow_path *path,
         const struct md_inet_address *native) {
     if (!md_ip_is_loopback(native->ip)) return 0;
     for (struct md_network_endpoint *e=f->endpoints;e;e=e->next)
-        if (e->native.port==native->port && receives(e,path,SOCK_DGRAM)
-                && !device_admits(e,md_network_flow_input(path))) return 1;
+        if (e->native.port==native->port && md_network_endpoint_can_reply(e,path)) return 1;
     return 0;
 }
 int md_network_endpoint_resolve(struct md_network_fabric *f,struct md_network_flow_path *path,int type,
@@ -734,15 +745,16 @@ int md_network_endpoint_sockopt(struct md_fd_object *o,int fd,const struct md_id
             if (*size<sizeof(int)) error=-EINVAL;
             else {
                 int value; memcpy(&value,buffer,sizeof(value));
-                error=!e->local_carrier && setsockopt(fd,SOL_SOCKET,option,&value,sizeof(value)) ? -errno : 0;
-                if (!error) {
-                    int previous=*setting;
+                /* Reuse belongs to the logical bind and its publication.
+                 * Private carriers need unique ports: the host must not
+                 * dispatch a packet again after we selected its receiver. */
+                int previous=*setting;
+                if (previous!=!!value) {
                     *setting=!!value;
-                    if (option==SO_REUSEADDR && e->type==SOCK_DGRAM && e->published && *setting!=previous)
+                    if (option==SO_REUSEADDR && e->type==SOCK_DGRAM && e->published)
                         error=md_network_forward_reuse(e->space,e);
                     if (error) {
                         *setting=previous;
-                        setsockopt(fd,SOL_SOCKET,option,&previous,sizeof(previous));
                         md_network_forward_reuse(e->space,e);
                     } else endpoint_changed(e);
                 }
@@ -797,33 +809,53 @@ void md_network_endpoint_connect_reported(struct md_fd_object *o,int result) {
     int error;
     md_network_connection_error(((struct md_network_endpoint *)o)->connection,&error);
 }
-int md_network_endpoint_connected(struct md_fd_object *o,int fd,const struct sockaddr *a,socklen_t length) {
+static int change_peer(struct md_fd_object *o,int fd,const struct sockaddr *a,socklen_t length,
+        const struct sockaddr *datagram,socklen_t size) {
     if (!md_network_endpoint_is(o)) return -EBADF;
     struct md_network_endpoint *e=(void *)o;
     struct md_inet_address peer={.ip=md_ip_any(e->family)},native;
     int disconnect=length>=sizeof(sa_family_t) && a->sa_family==AF_UNSPEC;
     int error=disconnect ? 0 : address(e,a,length,&peer); if (error) return error;
-    if (!e->local_carrier && md_inet_name(fd,0,&native)) return -errno;
     pthread_mutex_lock(&e->space->fabric->lock);
+    /* A UDP peer change never waits for a handshake. Keep the kernel change
+     * and route publication indivisible to the forwarder. TCP gets here only
+     * after the caller has performed the potentially blocking operation. */
+    if (datagram && connect(fd,datagram,size)) { error=-errno; goto done; }
     if (e->local_carrier) native=e->native;
-    if (!disconnect) peer.ip=socket_destination(e,e->binding,peer.ip,e->device);
+    else if (md_inet_name(fd,0,&native)) { error=-errno; goto done; }
+    /* A fixed guest port uses an ephemeral private carrier. AF_UNSPEC can
+     * release the latter, but must leave the guest binding and listener in
+     * place. Restore only the carrier before publishing the new route. */
+    if (disconnect && e->type==SOCK_DGRAM && e->fixed_port && !native.port) {
+        if (md_inet_bind(fd,&native,e->family) || md_inet_name(fd,0,&native)) error=-errno;
+    }
+    if (disconnect) md_network_forward_endpoint_disconnected(e->space,e,!native.port);
+    else peer.ip=socket_destination(e,e->binding,peer.ip,e->device);
     e->peer=peer; e->connected=!disconnect; e->native=native;
     endpoint_changed(e);
     if (disconnect) {
         md_network_connection_reset(e->connection);
-        md_network_forward_endpoint_disconnected(e->space,e,!native.port);
         while (e->direct) { struct direct_path *p=e->direct; e->direct=p->next; free(p); }
         e->direct_count=0;
         e->source=md_ip_any(e->family);
         e->local.ip=e->binding;
-        if (!native.port) { e->bound=0; e->local.port=0; e->published=e->publication_requested=0; }
+        if (!native.port) { e->bound=e->fixed_port=0; e->local.port=0; e->published=e->publication_requested=0; }
     } else {
         if (!e->bound) { e->local=native; e->local.ip=e->binding; e->bound=1; }
         /* Like Linux, an assigned UDP source survives reconnect until an
          * AF_UNSPEC disconnect resets it to the original binding. */
         if (md_ip_unspecified(e->local.ip)) e->local.ip=source_address(e->space,peer.ip);
     }
-    pthread_mutex_unlock(&e->space->fabric->lock); return 0;
+done:
+    pthread_mutex_unlock(&e->space->fabric->lock); return error;
+}
+int md_network_endpoint_connected(struct md_fd_object *o,int fd,const struct sockaddr *a,socklen_t length) {
+    return change_peer(o,fd,a,length,NULL,0);
+}
+int md_network_endpoint_datagram_connect(struct md_fd_object *o,int fd,const struct sockaddr *a,socklen_t length,
+        const struct sockaddr *transport,socklen_t size) {
+    if (!md_network_endpoint_datagram(o) || !transport) return -EINVAL;
+    return change_peer(o,fd,a,length,transport,size);
 }
 int md_network_endpoint_name(struct md_fd_object *o,int fd,int peer,struct sockaddr_storage *out,socklen_t *size) {
     if (!md_network_endpoint_is(o)) return -EBADF;
@@ -910,6 +942,7 @@ int md_network_endpoint_accept(struct md_fd_object *o,int fd,struct md_fd_object
     pthread_mutex_lock(&parent->space->fabric->lock);
     e->local=parent->local; e->native=parent->native; e->bound=e->connected=e->accepted=1;
     e->local_carrier=parent->local_carrier;
+    e->reuse_address=parent->reuse_address; e->reuse_port=parent->reuse_port;
     e->nodelay=parent->nodelay;
     if (md_ip_unspecified(e->local.ip)) e->local.ip=info.destination;
     if (md_ip_linklocal(e->local.ip)) e->local.scope=info.interface;

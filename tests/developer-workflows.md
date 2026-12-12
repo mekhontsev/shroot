@@ -90,6 +90,11 @@ interception; it is a diagnostic fixture, not a substitute for the full
 application/compilation comparison. Record CPU state and alternate modes as
 in the main harness.
 
+Compare `poll` with `poll-after-share`, or `epoll` with `epoll-after-share`,
+to measure the cost that remains after another process has shared the FD table
+and exited. The child creation and wait are outside the timed interval;
+the readiness operation and its expected result do not change.
+
 Prepare a new build-only sysroot with the authenticated package helper:
 
 ```sh

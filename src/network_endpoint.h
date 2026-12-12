@@ -9,6 +9,7 @@
 /* Endpoint metadata never retains a native socket. The caller captures its
  * actual description under the file-table turn for each operation. */
 int md_network_endpoint_is(const struct md_fd_object *);
+int md_network_endpoint_datagram(const struct md_fd_object *);
 int md_network_endpoint_local_carrier(const struct md_fd_object *);
 struct md_network_namespace *md_network_endpoint_namespace(const struct md_fd_object *);
 int md_network_endpoint_enabled(const struct md_network_namespace *);
@@ -20,6 +21,7 @@ struct md_network_nat_ports;
 void md_network_endpoint_nat_ports(struct md_network_namespace *,const struct md_filter_packet *,struct md_network_nat_ports *);
 /* Resolve a logical destination to its current socket, without retaining it. */
 int md_network_endpoint_resolve(struct md_network_fabric *,struct md_network_flow_path *,int,struct md_inet_address *,const void **);
+int md_network_endpoint_can_reply(const void *,const struct md_network_flow_path *);
 int md_network_endpoint_reply(struct md_network_fabric *,const struct md_network_flow_path *,const struct md_inet_address *);
 /* Under the fabric lock: a connected receiver still owns its relay peer port. */
 int md_network_endpoint_connected_peer(const void *,const struct md_network_flow_path *);
@@ -40,6 +42,8 @@ int md_network_endpoint_destination_info(struct md_fd_object *,const struct sock
     struct md_network_packet_info *,struct sockaddr_storage *,socklen_t *);
 int md_network_endpoint_name(struct md_fd_object *,int,int,struct sockaddr_storage *,socklen_t *);
 int md_network_endpoint_connected(struct md_fd_object *,int,const struct sockaddr *,socklen_t);
+int md_network_endpoint_datagram_connect(struct md_fd_object *,int,const struct sockaddr *,socklen_t,
+    const struct sockaddr *,socklen_t);
 int md_network_endpoint_autobind(struct md_fd_object *,int,const struct md_identity *,const struct sockaddr *,socklen_t,unsigned);
 int md_network_endpoint_sockopt(struct md_fd_object *,int,const struct md_identity *,int,unsigned,unsigned,void *,socklen_t *);
 /* Caller holds the fabric lock; copy application settings to a new relay socket. */

@@ -139,7 +139,7 @@ CMD ["/bin/sh", "-ec", "cat /left /right"]
             (context / 'Dockerfile').write_text(dockerfile)
             run(*command)
             usage = json.loads(run('buildctl', '--addr', args.address, 'du', '--format', '{{json .}}').stdout)
-            assert not any(item['inUse'] for item in usage), usage
+            assert usage and not any(item['inUse'] for item in usage), usage
             report['releasedCacheRecords'] = len(usage)
             containers = run(*engine, 'ps', '-a', '--format', '{{.Names}}').stdout.splitlines()
             assert name not in containers, containers

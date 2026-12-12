@@ -505,6 +505,12 @@ before its owner releases the resource turn. A stopped caller's journal distingu
 unstarted action from an executed result; teardown never repeats an uncertain
 effect. Native decisions with retained resource ownership also use this protocol,
 without returning through the original SVC and repeating FD classification.
+If another file-table holder publishes a typed FD while a resident C adapter
+is running, the adapter can receive a synchronization request on its next
+control message. That message has not been consumed. The caller retains the
+channel, synchronizes its missing descriptor selectors at its own checkpoint,
+then submits the same control payload with the next sequence. It never repeats
+the application syscall. No synchronization message is sent for existing coverage.
 An admitted terminal native call instead uses a private-frame journal after
 releasing its client and channel. It neither retains a file-table turn across
 blocking IO nor requires ptrace on entry or completion. An actual signal restores
@@ -872,9 +878,10 @@ copy is terminal; it never retries the operation. Directory reads retain
 synchronous checked output because cursor advancement requires a successful
 write. Large outputs retain the existing transport.
 
-Except for admitted native plans below, FD-producing and task-affine calls reuse the existing kernel result-custody
-protocol, file-table/OFD ordering, atomic ADDFD publication and protected-caller
-transport. No second cooperative FD-delivery channel is introduced. An accepted
+Except for admitted native plans below, FD-producing and task-affine calls
+reuse kernel result custody, file-table/OFD ordering, the shared
+[FD publication protocol](descriptor-origins.md#kernel-publication-boundaries)
+and protected-caller transport. There is no separate cooperative FD channel. An accepted
 mutation is never retried because its result delivery was interrupted. Ordinary
 blocking calls continue to wait in their guest thread, not in the shared worker.
 
@@ -1576,5 +1583,5 @@ and completion ownership. See the
 [measurement workflow](tests/cooperative-entry.md).
 
 No storage-format change, runtime dependency, ART integration or kernel newer
-than 5.15 is required. Extending SVC-free execution to more syscall families and
+than 5.10 is required. Extending SVC-free execution to more syscall families and
 delivering additional policy actions in userspace remain separate work.

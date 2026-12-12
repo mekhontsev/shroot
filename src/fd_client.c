@@ -3,7 +3,11 @@
 #ifndef MD_USE_LIBC
 static int enabled;
 extern struct md_fd_observation md_guest_fd_control(unsigned, uint64_t, long, long);
-void md_fd_client_enable(void) { enabled=1; }
+int md_fd_ordered_flags;
+void md_fd_client_enable(int ordered_flags) {
+    md_fd_ordered_flags=ordered_flags;
+    enabled=1;
+}
 long md_fd_control(unsigned op, uint64_t id, long first, long second) {
     return enabled ? md_guest_fd_control(op,id,first,second).selectors : 0;
 }

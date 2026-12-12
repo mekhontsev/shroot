@@ -1,4 +1,5 @@
 #include "fd_install.h"
+#include "notification_addfd.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/seccomp.h>
@@ -44,7 +45,7 @@ int md_fd_install_loan(struct md_fd_install *p,struct md_fd_loan *loan) {
     p->loan=loan;
     return 0;
 }
-int md_fd_install_progress(struct md_fd_install *p) {
+int md_fd_install_progress_with(struct md_fd_install *p,md_fd_install_effect effect,void *context) {
     if (!p || (!p->files.table && !p->borrowed)) return -EINVAL;
     struct md_fd_order *files=p->borrowed ? p->borrowed : &p->files;
     if (!p->borrowed && md_fd_order_state(files)!=MD_RESOURCE_ORDER_READY) {
@@ -66,8 +67,8 @@ int md_fd_install_progress(struct md_fd_install *p) {
     if (!result) {
         struct seccomp_notif_addfd add={.id=p->notification,.flags=p->add_flags,
             .srcfd=p->source,.newfd=p->number,.newfd_flags=p->flags};
-        result=ioctl(p->listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add);
-        if (result<0) result=errno==ENOENT ? MD_FD_INSTALL_CANCELLED : -errno;
+        result=effect ? effect(context,p->listener,&add) : md_notification_addfd(p->listener,&add);
+        if (result==-ENOENT) result=MD_FD_INSTALL_CANCELLED;
         if (result==-ESRCH) {
             /* Cancellation after queuing ADDFD reports ESRCH when the receiver
              * discards that queue. Confirm expiry instead of exposing it as an
@@ -83,6 +84,9 @@ int md_fd_install_progress(struct md_fd_install *p) {
     p->borrowed=NULL;
     md_fd_object_release(p->origin); p->origin=NULL;
     return result;
+}
+int md_fd_install_progress(struct md_fd_install *p) {
+    return md_fd_install_progress_with(p,NULL,NULL);
 }
 int md_fd_install_cancel(struct md_fd_install *p) {
     if (!p) return -EINVAL;

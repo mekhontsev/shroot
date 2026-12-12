@@ -176,6 +176,18 @@ static inline void md_interception_program_build(const struct md_interception_ab
              * cannot acquire or inherit USER_NOTIF delivery. */
             {watch,-1,SECCOMP_RET_USER_NOTIF},
             {capture,SYS_openat,SECCOMP_RET_TRACE|MD_INTERCEPT_CAPTURE}};
+        /* Only kernels without a native range mark need to order live
+         * flag readers. The adapter's own queries run inside that turn. */
+        const struct sock_filter flag_read[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_fcntl,0,7),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,F_GETFD,0,5),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)+4),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)(gate>>32),0,2),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)gate,1,0),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|MD_INTERCEPT_FD)};
         struct sock_filter filter[]={
             /* Descriptor metadata must remain serviceable after an application
              * installs a higher-precedence filter or becomes nondumpable. */
@@ -352,7 +364,7 @@ static inline void md_interception_program_build(const struct md_interception_ab
 #undef NATIVE
 #undef DESCRIPTOR
 
-    _Static_assert((sizeof(prefix)+sizeof(wait_tail)+sizeof(filter))/sizeof(*filter)
+    _Static_assert((sizeof(prefix)+sizeof(wait_tail)+sizeof(flag_read)+sizeof(filter))/sizeof(*filter)
         +7*(sizeof(waits)/sizeof(*waits)+sizeof(services)/sizeof(*services))
         +MD_SIGNAL_QUERY_INSTRUCTIONS<=MD_INTERCEPTION_PROGRAM_INSTRUCTIONS,"interception filter capacity");
     _Static_assert(5*sizeof(services)/sizeof(*services)<256,"service group branch capacity");
@@ -366,6 +378,8 @@ static inline void md_interception_program_build(const struct md_interception_ab
     used+=wait_count;
     for (unsigned i=0;i<sizeof(wait_tail)/sizeof(*wait_tail);++i) out->code[used++]=wait_tail[i];
     used+=md_interception_sites(services,sizeof(services)/sizeof(*services),out->code+used);
+    if (abi->ordered_fd_flags)
+        for (unsigned i=0;i<sizeof(flag_read)/sizeof(*flag_read);++i) out->code[used++]=flag_read[i];
     for (unsigned i=0;i<sizeof(filter)/sizeof(*filter);++i) out->code[used++]=filter[i];
     out->count=used;
 }

@@ -74,10 +74,13 @@ int task_continuation_available(const struct thread *t);
 int task_completion_available(pid_t pid);
 int task_action_borrowable(struct thread *p,struct thread *requester);
 void task_action_start(struct thread *t);
+void selector_describe_pending(const struct thread *t);
 void pid_filter_begin(struct thread *t,const struct user_pt_regs *continuation,
         void (*complete)(struct thread *,long));
-void selector_deferred_complete(struct thread *t,long result);
+void selector_resume(struct thread *t,enum phase next,enum md_task_call_boundary boundary);
 void task_action_schedule(void);
+void loan_publish(struct task_action *,const struct md_fd_order *,int source,uint64_t notification,
+        struct md_fd_origin_update *publish);
 void loan_retire(struct task_action *owner,struct thread *requester,
         struct md_fd_order *turn,void (*complete)(struct thread *,long));
 int broker_retire(const struct md_broker_retirement *request);

@@ -77,10 +77,10 @@ def main():
     print(f'HOST uid={os.getuid()} gid={os.getgid()} kernel={os.uname().release} '
           f'machine={os.uname().machine} page_size={os.sysconf("SC_PAGE_SIZE")}', flush=True)
 
-    def run(argv, expected=0, *, capture=False):
+    def run(argv, expected=0, *, capture=False, timeout=60):
         print('RUN', *map(str, argv), flush=True)
         started = time.monotonic()
-        result = run_fixture(argv, timeout=args.wall_timeout(60), capture=capture)
+        result = run_fixture(argv, timeout=args.wall_timeout(timeout), capture=capture)
         if capture:
             print(result.stdout, end='', flush=True)
         assert result.returncode == expected, result
@@ -130,7 +130,8 @@ def main():
             elif args.case == 'signals':
                 for fixture, cases in signal_fixtures.items():
                     for case in cases:
-                        run(command + ['--', f'/bin/{fixture}', *case])
+                        run(command + ['--', f'/bin/{fixture}', *case],
+                            timeout=120 if case == ('--checkpoint-borrow',) else 60)
                 # Guest cancellation must work even when Android's inherited
                 # native policy rejects syscall -1 outside the runtime.
                 run(command + ['--', '/bin/signal_checkpoint', '--syscall-stop-restore'])

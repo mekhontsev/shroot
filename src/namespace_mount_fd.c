@@ -29,8 +29,7 @@ long md_namespace_mount_fd(const struct md_fs *fs,long nr,const unsigned long *a
         if (r<0) return r;
         if (!*key && !(flags&AT_EMPTY_PATH)) return -ENOENT;
         unsigned opened=O_PATH|((flags&OPEN_TREE_CLOEXEC) ? O_CLOEXEC : 0);
-        if (!(flags&OPEN_TREE_CLONE) && !q.value_size) {
-            if (flags&AT_SYMLINK_NOFOLLOW) opened|=O_NOFOLLOW;
+        if (!(flags&OPEN_TREE_CLONE) && !q.value_size && (!*key || !(flags&AT_SYMLINK_NOFOLLOW))) {
             if (!*key && (int)a[0]!=AT_FDCWD) return md_namespace_proc_reopen(fs,(int)a[0],opened);
             return md_namespace_open(fs,(int)a[0],*key ? key : ".",opened,0);
         }

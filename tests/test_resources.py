@@ -21,13 +21,17 @@ def main():
     parser.add_argument("--server")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--diagnostics", action="store_true")
-    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "namespaces", "devpts", "mount-flags", "supervisor-state", "robust-futex", "control-event", "launch-cancel", "event-fairness", "kernel-baseline", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "rpc", "stores", "durability"), default="all",
+    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "namespaces", "devpts", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "rpc", "stores", "durability"), default="all",
                         help="Run resource regressions, FD handoff/parcel, terminal RPC custody, native FD lifecycle, or worker transport")
+    parser.add_argument("--range-group", choices=("table", "birth", "shared", "publication"),
+                        help="Run one independent FD range group in both execution modes")
     parser.add_argument("--compare-installed", action="store_true",
                         help="Compare identical metadata/spawn fixtures with the installed runtime")
     KernelProfile.add_argument(parser)
     FixtureExecutor.add_argument(parser)
     args = parser.parse_args()
+    if args.range_group and args.case != "fd-range":
+        parser.error("--range-group requires --case fd-range")
     profile = KernelProfile(args.kernel_profile)
     if profile.options and args.compare_installed:
         parser.error("Kernel profiles require fixture helpers, not installed APK helpers")
@@ -52,7 +56,8 @@ def main():
             return executor.execute(shlex.join(argv), timeout)
         return probe_native_capability(observe, result, executable("resource_guest"), name)
 
-    def check(name, command, contains=None, patterns=(), exit_code=0, absent_patterns=(), kernel=None, profile_log=None):
+    def check(name, command, contains=None, patterns=(), exit_code=0, absent_patterns=(), kernel=None, profile_log=None,
+              entry_mode=None, failures=None):
         command = (kernel or profile).shell(command)
         entry = {"name": name, "command": command, "passed": False}
         result["checks"].append(entry)
@@ -64,6 +69,13 @@ def main():
         passed = value["exitCode"] == exit_code and (contains is None or contains in value["output"])
         passed = passed and all(re.search(pattern, value["output"]) for pattern in patterns)
         passed = passed and not any(re.search(pattern, value["output"]) for pattern in absent_patterns)
+        if entry_mode is not None:
+            marker = 'SHROOT_ENTRY_ADMISSION '
+            admissions = [json.loads(line[len(marker):]) for line in value['output'].splitlines()
+                          if line.startswith(marker)]
+            entry['admissions'] = admissions
+            passed = passed and [(item.get('requestedMode'), item.get('admittedMode'))
+                                 for item in admissions] == [(entry_mode, entry_mode)]
         entry.update(passed=passed, **value)
         active = kernel or profile
         if passed and '--test-kernel-profile' not in command and active.options:
@@ -82,8 +94,67 @@ def main():
                 raise
         print(("PASS " if passed else "FAIL ") + name + "\n" + value["output"], flush=True)
         if not passed:
-            raise RuntimeError(name)
+            if failures is None:
+                raise RuntimeError(name)
+            failures.append(name)
         return value
+
+    def check_fd_ranges():
+        # The full resource fixture already runs these three cases in-process.
+        basic = (("range-slot", "PASS close_range single CLOEXEC:"),
+                 ("range-detach", "PASS close_range UNSHARE:"),
+                 ("range-sparse", "PASS close_range CLOEXEC:")) if args.case == "fd-range" else ()
+        table = (*basic, ("range-batch", "PASS private range:"),
+                 ("range-capacity", "PASS shared empty range:"),
+                 ("range-private-budget", "PASS private FD range:"),
+                 ("range-origin", "PASS shared range: copied or retained namespace descriptor identity"),
+                 ("range-origin-exec", "PASS CLOEXEC origin:"),
+                 ("range-copy", "PASS shared range: reservation action 3"))
+        birth = (("range-fork-native", "PASS fork with pending accept: native"),
+                 ("range-fork-early", "PASS fork with pending accept: typed early"),
+                 ("range-fork-late", "PASS fork with pending accept: typed late"),
+                 ("range-fork-signal", "PASS typed fd in accept signal handler: restart=0"),
+                 ("range-fork-restart", "PASS typed fd in accept signal handler: restart=1"),
+                 ("range-fork-reuse-native", "PASS fork with pending accept: typed late"),
+                 ("range-fork-reuse-typed", "PASS fork with pending accept: typed late"),
+                 ("range-fork-sibling", "PASS fork with pending accept: typed early, separate-table sibling"),
+                 ("range-fork-sibling-late", "PASS fork with pending accept: typed late, separate-table sibling"))
+        shared = (("range-shared", "PASS shared range:"), ("range-shared-detach", "PASS shared range:"),
+                 ("range-snapshot", "PASS shared range: fork sees one complete mark"),
+                 ("range-reserved", "PASS shared range: reservation action 0"),
+                 ("range-reserved-cancel", "PASS shared range: reservation action 1"),
+                 ("range-reserved-split", "PASS shared range: reservation action 2"),
+                 ("range-interleaved", "PASS shared range: one reservation cancelled"),
+                 ("range-native-reuse", "PASS shared range: one reservation cancelled"),
+                 ("range-terminal", "PASS shared range: dead allocator's slot reused"),
+                 ("range-terminal-socket", "PASS shared range: dead allocator's slot reused"),
+                 ("range-terminal-single", "PASS shared range: dead allocator's slot reused outside"),
+                 ("range-restart", "PASS shared range: restarted accept"),
+                 ("range-restart-pair", "PASS shared range: another marked attempt survives restart"))
+        publication = (("range-live-receipt", "PASS shared range: flag visible at first live observation"),
+                 ("range-racing-fork", "PASS shared range: fork races with marked publication"),
+                 ("range-racing-unshare", "PASS shared range: unshare races with marked publication"),
+                 ("range-copy-holes", "PASS shared range: copied holes reusable before both marked accepts return"),
+                 ("range-copy-cancel", "PASS shared range: cancelling a later attempt preserves the earlier mark"),
+                 ("range-copy-cancel-pair", "PASS shared range: cancellation preserves the other mark in the same batch"),
+                 ("range-copy-terminal", "PASS shared range: allocator death preserves the other mark on copy"),
+                 ("range-copy-terminal-open", "PASS shared range: open after allocator death preserves the other mark on copy"),
+                 ("range-copy-terminal-event", "PASS shared range: native reuse after allocator death preserves the published mark on copy"),
+                 ("range-published-death", "PASS shared range: a published mark survives allocator death but not close"),
+                 ("range-writer-death", "PASS shared range: death after first visible mark preserves the complete word"),
+                 ("range-racing-exec", "PASS shared range: exec excludes the pending or published marked socket"),
+                 ("range-live-copy", "PASS shared range: first live flag retained by fork and unshare"))
+        failures = []
+        for enabled, mode in enumerate(('base', 'lazy')):
+            runner = (guest_run + f" --env SHROOT_MACHINE_ENTRY={enabled} --env SHROOT_TEST_REPORT_ENTRY=1"
+                      + " --store " + root + "/store --deadline-seconds 60 -- /bin/test --cases /tmp ")
+            for name, cases in (("table", table), ("birth", birth), ("shared", shared), ("publication", publication)):
+                if args.range_group and name != args.range_group:
+                    continue
+                check(f"guest range {name} {mode}", runner + shlex.join(case for case, _ in cases),
+                      patterns=[re.escape(marker) for _, marker in cases], entry_mode=mode, failures=failures)
+        if failures:
+            raise RuntimeError('Failed FD range checks: ' + ', '.join(failures))
 
     def check_cgroups():
         for entry in (0, 1):
@@ -189,13 +260,31 @@ def main():
                                       ("buffer-import", "PASS buffered imported dirfd")):
                     check(f'guest {case} {name} entry={entry}', runner + case + ' /tmp', message, kernel=selected)
 
+    def check_native_name_events():
+        marker = "PASS native name operations:"
+        failures = []
+        check("native name events", executable("resource_guest") + " native-name-events " + root + "/native",
+              marker, failures=failures)
+        for enabled, mode in enumerate(('base', 'lazy')):
+            runner = (guest_run + f" --env SHROOT_MACHINE_ENTRY={enabled} --env SHROOT_TEST_REPORT_ENTRY=1"
+                      + " --store " + root + "/store --bind " + root + "/native /attached"
+                      + " --deadline-seconds 90 -- /bin/test native-name-events ")
+            for kind, path in (("store", "/tmp"), ("native attachment", "/attached")):
+                check(f"{kind} name events {mode}", runner + path, marker, entry_mode=mode, failures=failures)
+        if failures:
+            raise RuntimeError('Failed name event checks: ' + ', '.join(failures))
+
     def check_xattrs():
+        check("native xattr with full table", executable("resource_guest") + " xattr-slots-native "
+              + root + "/native", "PASS xattr without private FDs")
+        check("guest xattr with full table", guest_run + " --diagnostics --store " + root
+              + "/store --deadline-seconds 90 -- /bin/test xattr-slots /tmp", "PASS xattr without private FDs")
         for entry in (0, 1):
-            for location in ("/tmp", "/attached"):
+            for case, location in (("xattr-at", "/tmp"), ("xattr-at-bind", "/attached")):
                 check(f"guest xattr-at entry={entry} location={location}", guest_run
                       + f" --env SHROOT_MACHINE_ENTRY={entry} --store " + root
                       + "/store --bind " + root + "/native /attached"
-                      + " --deadline-seconds 90 -- /bin/test xattr-at " + location,
+                      + f" --deadline-seconds 90 -- /bin/test {case} {location}",
                       "PASS xattr-at:")
         check("direct xattr-at", supervisor_run + " --user 0:0 "
               + executable("bootstrap") + " " + root + "/source /bin/test xattr-at /tmp",
@@ -222,11 +311,8 @@ def main():
                       + str(entry) + " --store " + root
                       + f"/store --deadline-seconds 90 -- /bin/test result-custody /tmp {mode}",
                       "PASS cancellation stress:", patterns=(carrier,))
-        check("native xattr with full table", executable("resource_guest") + " xattr-slots-native "
-              + root + "/native", "PASS xattr without private FDs")
-        check("guest xattr with full table", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test xattr-slots /tmp", "PASS xattr without private FDs")
         check_xattrs()
+        check_native_name_events()
         check("native watches with full table", executable("resource_guest") + " watch-slots "
               + root + "/native", "PASS watch paths without private FDs")
         check("guest watches with full table", guest_run + " --diagnostics --store " + root
@@ -409,6 +495,9 @@ def main():
                       + " --deadline-seconds 90 -- /bin/test proc-exec " + image + " /tmp", "PASS foreign executable selection")
         check("native exec preparation control", executable("resource_guest") + " exec-custody-native "
               + root + "/native", "PASS exec preparation custody")
+        check("direct exec preparation custody", supervisor_run + " --deadline-seconds 90 "
+              + executable("bootstrap") + " " + root + "/source /bin/test exec-custody /tmp",
+              "PASS exec preparation custody")
         check("guest exec preparation custody", guest_run + " --diagnostics --store " + root
               + "/store --deadline-seconds 90 -- /bin/test exec-custody /tmp", "PASS exec preparation custody")
 
@@ -459,6 +548,9 @@ def main():
         check("native metadata export control", executable("resource_guest") + " metadata-export-native "
               + root + "/native", "PASS metadata export custody")
         check("relative root alias", "ln -s source " + root + "/source-alias")
+        check("direct retained root descriptor", supervisor_run + " --diagnostics "
+              + executable("bootstrap") + " " + root + "/source-alias /bin/test retained-root-open /tmp",
+              "PASS retained root open")
         check("direct guest protected metadata export", "SHROOT_TEST_CAPTURE_FALLBACK=1 "
               + supervisor_run + " --diagnostics "
               + executable("bootstrap") + " " + root + "/source-alias /bin/test metadata-export /tmp",
@@ -540,13 +632,19 @@ def main():
               root + "/ipc-store", root + "/addressed"]), "PASS addressed send custody:")
         check_origin_guest()
         check_ipc_custody(fixture, run)
+        for name, prefix, directory in (("native", [fixture], root + "/ipc-source/tmp"),
+                                        ("guest", run, "/tmp")):
+            check(f"{name} concurrent directory rights", shlex.join(prefix + ["--connected-rights", directory]),
+                  "PASS overlapping Unix connections and directory rights")
+            check(f"{name} queued rights and fresh connection", shlex.join(prefix + ["--queued-connect", directory]),
+                  "PASS leader and thread connect with queued directory rights")
 
     try:
         check("isolated staging", "chmod 700 " + root)
         names = ("fd_handoff",) if args.case in ("fd-handoff", "fd-parcel", "fd-messages") else (
             "bootstrap", "supervisor", "run", "service", "resource_guest", "root_guest",
             "test_task_resources", "test_inodes", "test_mounts", "test_credentials", "test_rpc", "test_snapshot", "fd_handoff", "test_ipc_peer")
-        if args.case in ("launch-cancel", "mount-namespace", "proc-custody", "exec-custody", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "xattr"):
+        if args.case in ("fd-range", "native-name-events", "launch-cancel", "mount-namespace", "proc-custody", "exec-custody", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "xattr"):
             names = ("bootstrap", "supervisor", "run", "service", "resource_guest")
         if args.case == "restricted-descriptors":
             names = ("bootstrap", "supervisor", "run", "service", "resource_guest")
@@ -559,8 +657,10 @@ def main():
         if args.case == "all":
             names += ("test_open_job", "fs_dispatch", "test_launch_registry", "ipc_credentials_guest", "ipc_io_job", "fd_observation", "task_helper_fd", "test_native_mounts", "file_metadata", "event_signal", "test_svc_machine_signal")
             names += ("control_event", "wait_guest")
-        if args.case == "control-event":
-            names = ("control_event", "fd_filter_remote", "wait_guest", "bootstrap", "supervisor", "run", "service")
+        if args.case in ("control-event", "wait-fast-paths"):
+            names = ("wait_guest", "bootstrap", "supervisor", "run", "service")
+            if args.case == "control-event":
+                names += ("control_event", "fd_filter_remote")
         elif args.case == "all":
             names += ("fd_filter_remote",)
         if args.case == "fd-observation":
@@ -722,6 +822,7 @@ def main():
                   "PASS remote FD filter:")
             check("control event ownership", "timeout -k 5 60 " + executable("control_event"),
                   "PASS mixed native wakeups and coalesced generations")
+        if args.case in ("all", "control-event", "wait-fast-paths"):
             check("wait fixture directories", "mkdir -p " + root + "/wait-source/bin")
             check("wait fixture image", "cp " + executable("wait_guest") + " " + root + "/wait-source/bin/waits")
             check("wait fixture import", executable("service") + " --import "
@@ -729,40 +830,35 @@ def main():
             for filtered in range(2):
                 check("native wait control " + str(filtered), executable("wait_guest") + " "
                       + str(filtered), "PASS native wait fast paths")
-                absent = [r"MD_SYSCALL nr=(?:21|22|72|73) "]
-                if filtered:
-                    absent = []
-                value = check("guest wait fast paths " + str(filtered), guest_run + " --statistics --store "
+                # Only the native control may lack epoll_pwait2. The guest
+                # must complete every iteration, including under guest policy.
+                value = check("guest wait fast paths " + str(filtered), guest_run
+                      + " --env SHROOT_MACHINE_ENTRY=1 --env SHROOT_TEST_REPORT_ENTRY=1 --statistics --store "
                       + root + "/wait-store --deadline-seconds 30 " + ("--diagnostics " if args.diagnostics else "")
                       + "-- /bin/waits " + str(filtered),
-                      "PASS native wait fast paths",
-                      absent_patterns=absent)
-                counts = {int(nr): int(count) for nr, count in re.findall(
-                    r'MD_SYSCALL nr=(\d+) trace=(\d+)', value['output'])}
-                entries = {int(nr): int(count) for nr, count in re.findall(
-                    r'MD_ENTRY_SYSCALL nr=(\d+) calls=(\d+)', value['output'])}
-                assert counts.get(20, 0) + entries.get(20, 0) == 2, value['output']
-                # epoll_pwait2 may discover a shared SVC once; repeated native
-                # waits must still avoid interception under either executor.
-                assert counts.get(441, 0) <= 1, counts
+                      f"PASS native wait fast paths filtered={filtered} iterations=10000 epoll_pwait2=ready",
+                      entry_mode='lazy')
+                # Count every crossing, not just stops. A constant allow may
+                # stay in the kernel; a local probe need not visit the broker.
+                counts = {}
+                for nr, trace, notifications in re.findall(
+                        r'MD_SYSCALL nr=(\d+) trace=(\d+) notification=(\d+)', value['output']):
+                    counts[int(nr)] = int(trace) + int(notifications)
+                for nr, entries in re.findall(r'MD_ENTRY_SYSCALL nr=(\d+) calls=(\d+)', value['output']):
+                    counts[int(nr)] = counts.get(int(nr), 0) + int(entries)
+                assert counts.get(20) == 2, counts  # epoll_create1
+                assert all(not counts.get(nr) for nr in (21, 22, 72, 73)), counts
+                assert counts.get(441, 0) <= 1, counts  # cold epoll_pwait2 discovery
                 if filtered:
-                    # Resident poll/select finish classification before the
-                    # terminal native effect; only discovery may stop.
-                    assert counts.get(72, 0) <= 2 and counts.get(73, 0) <= 2, counts
-                    terminal = [int(count) for count in re.findall(r'"nativeCompleted":(\d+)', value['output'])]
-                    assert terminal and max(terminal) >= 19996, value['output']
-                    assert counts.get(21, 0) <= 3, counts
-                    # Only cold admission may stop; not one stop per loop.
-                    assert counts.get(22, 0) <= 8, counts
-                    native = re.search(r'nativeReadiness=(\d+)', value['output'])
-                    assert native and int(native[1]) >= 19992, value['output']
+                    local = [int(n) for n in re.findall(r'"filteredCompleted":(\d+)', value['output'])]
+                    assert local and max(local) >= 9999, value['output']
                     executions = re.search(r'MD_EXECUTION taskEntries=(\d+) completed=(\d+)', value['output'])
                     contexts = sum(map(int, re.findall(r'MD_EXECUTION_CONTEXT reason=\w+ calls=(\d+)', value['output'])))
                     kernel = re.search(r'MD_EXECUTION_NATIVE calls=(\d+)', value['output'])
                     assert executions and kernel and int(executions[2]) > 0, value['output']
                     assert int(executions[1]) == int(executions[2]) + contexts, value['output']
                     assert int(kernel[1]) <= int(executions[1]), value['output']
-            if args.case == "control-event":
+            if args.case in ("control-event", "wait-fast-paths"):
                 return
         if args.case == "all":
             check("file metadata ABI", executable("file_metadata"), "PASS file metadata:")
@@ -1031,13 +1127,19 @@ def main():
                 "unobserved": [line.removeprefix("UNOBSERVED ") for line in value["output"].splitlines()
                                if line.startswith("UNOBSERVED ")]})
             return
-        if args.case in ("launch-cancel", "proc-custody", "exec-custody", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "xattr"):
+        if args.case in ("fd-range", "native-name-events", "launch-cancel", "proc-custody", "exec-custody", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "xattr"):
             check("fixture directories", "mkdir -p " + root + "/native " + root + "/source/tmp "
                   + root + "/source/bin " + root + "/source/attached")
             check("stage guest image", "cp " + executable("resource_guest") + " " + root + "/source/bin/test")
             check("import fixture", executable("service") + " --import " + root + "/source " + root + "/store")
+            if args.case == "fd-range":
+                check_fd_ranges()
+                return
             if args.case == "xattr":
                 check_xattrs()
+                return
+            if args.case == "native-name-events":
+                check_native_name_events()
                 return
             if args.case == "launch-cancel":
                 check_cancellation()
@@ -1107,6 +1209,7 @@ def main():
             check("native resource semantics", executable("resource_guest") + " native " + root + "/native",
                   "PASS process resources")
             runner = guest_run + " --store " + root + "/store --deadline-seconds 60 -- "
+            check_fd_ranges()
             for protected in (False, True):
                 check("initial cwd and proc origins" + (" protected" if protected else ""),
                               guest_run + " --diagnostics --cwd /tmp --store "

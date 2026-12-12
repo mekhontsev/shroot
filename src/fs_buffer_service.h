@@ -41,7 +41,8 @@ int md_fs_buffer_ack(struct md_fs_buffer_request *, int copied);
 /* Captured context and table turn survive the task-local, export-only send.
  * The install function returns an ADDFD_SEND result, not a generic FD number. */
 int md_fs_buffer_export_pending(const struct md_fs_buffer_request *);
-int md_fs_buffer_export_install(struct md_fs_buffer_request *, int listener, uint64_t notification);
+struct md_fd_channel_gate;
+int md_fs_buffer_export_install(struct md_fs_buffer_request *,const struct md_fd_channel_gate *);
 int md_fs_buffer_export_sent(struct md_fs_buffer_request *, int error);
 int md_fs_buffer_channel_observed(struct md_fs_buffer_request *);
 /* Unknown cwd is captured by a private-table task helper. The request retains

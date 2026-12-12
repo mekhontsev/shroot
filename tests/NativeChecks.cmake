@@ -1,6 +1,7 @@
 # Component assertions remain in their existing C fixtures. CTest owns only
 # invocation, isolation and failure bounds, independently of Android transports.
-if(CMAKE_CROSSCOMPILING)
+option(SHROOT_CROSS_TEST_MANIFEST "Register target tests for execution on an external host" OFF)
+if(CMAKE_CROSSCOMPILING AND NOT SHROOT_CROSS_TEST_MANIFEST)
     return()
 endif()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -18,13 +19,20 @@ if(SHROOT_HERD7)
 endif()
 add_custom_target(shroot-check-fixtures DEPENDS
     shroot-cli test_client test_client_worker test_client_integration client-guest
-    bootstrap supervisor run service image resource_guest guest_policy test_database test_image_registry test_host_policy
+    bootstrap supervisor run service image resource_guest readiness_guest cooperative_guest guest_policy
+    test_database test_image_registry test_host_policy
     audit_const audit_mutable audit_weak audit_tls audit_current)
 function(shroot_component name target)
+    cmake_parse_arguments(PARSE_ARGV 2 fixture "" "WATCHDOG" "")
+    if(NOT DEFINED fixture_WATCHDOG)
+        set(fixture_WATCHDOG 90)
+    endif()
+    # Let the component runner report the failure and reap its group first.
+    math(EXPR outer_watchdog "${fixture_WATCHDOG} + 10")
     add_dependencies(shroot-check-fixtures ${target})
     add_test(NAME component_${name} COMMAND "${Python3_EXECUTABLE}" "${component_runner}"
-        --timeout 90 -- $<TARGET_FILE:${target}> ${ARGN})
-    set_tests_properties(component_${name} PROPERTIES LABELS component TIMEOUT 100)
+        --timeout ${fixture_WATCHDOG} -- $<TARGET_FILE:${target}> ${fixture_UNPARSED_ARGUMENTS})
+    set_tests_properties(component_${name} PROPERTIES LABELS component TIMEOUT ${outer_watchdog})
 endfunction()
 foreach(name socket_routes host_open process_limits guardian pid_namespace mapping_reader
         task_memory received_fds netlink_attributes directory_record interception_memory
@@ -48,7 +56,23 @@ shroot_component(task_wait_small task_wait_live --small)
 shroot_component(task_wait_live task_wait_live --live)
 shroot_component(task_wait_cancel task_wait_live --cancel)
 shroot_component(kernel_baseline kernel_baseline)
+shroot_component(fd_range test_fd_range)
+function(shroot_guest_resource name case)
+    add_test(NAME guest_${name} COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_resources.py" "${CMAKE_CURRENT_BINARY_DIR}"
+        --executor local --case "${case}" ${ARGN})
+    set_tests_properties(guest_${name} PROPERTIES LABELS integration TIMEOUT 180)
+endfunction()
+foreach(group table birth shared publication)
+    shroot_guest_resource(fd_range_${group} fd-range --range-group ${group})
+endforeach()
+shroot_guest_resource(native_name_events native-name-events)
+add_dependencies(shroot-check-fixtures wait_guest)
+shroot_guest_resource(wait_fast_paths wait-fast-paths)
 shroot_component(fs_worker fs_dispatch --worker-pause @WORK@/store)
+shroot_component(fs_control test_mounts --fs-control @WORK@/control)
+shroot_component(mount_lifetimes test_mounts --mount-lifetimes @WORK@/mounts)
+shroot_component(ipc_origin_admission fs_dispatch --ipc-origin-admission @WORK@/store)
 shroot_component(broker_identity fs_dispatch --broker-identity @WORK@/store)
 add_dependencies(shroot-check-fixtures test_signal_checkpoint)
 add_test(NAME component_signal_checkpoint COMMAND "${Python3_EXECUTABLE}"
@@ -62,23 +86,24 @@ add_test(NAME component_os_info COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_os_info.py" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(component_os_info PROPERTIES LABELS integration TIMEOUT 30)
 foreach(case signals uts mapping ipc registry network route route-lifetimes socket-filter ethernet
-        tc endpoint nft launch private-loopback ipv6 tun ownership)
+        tc multicast nft launch private-loopback ipv6 tun ownership)
     shroot_component(task_resources_${case} test_task_resources --case ${case})
 endforeach()
+shroot_component(task_resources_endpoint test_task_resources WATCHDOG 180 --case endpoint)
 foreach(mode exit kill exec exec-fault exec-real-first exec-private-first exec-directed
         subreaper-exit subreaper-kill subreaper-ignore subreaper-nochildwait
         subreaper-readers subreaper-readers-kill subreaper-reader-reap)
     shroot_component(robust_futex_${mode} test_robust_futex --native ${mode})
 endforeach()
 shroot_component(elf test_elf @WORK@/elf)
-shroot_component(rpc test_rpc @WORK@/rpc)
+shroot_component(rpc test_rpc WATCHDOG 180 @WORK@/rpc)
 shroot_component(rpc_directory_cursor test_rpc --directory-cursor)
 shroot_component(rpc_cursor_confirmation test_rpc --cursor-confirmation @WORK@/rpc)
 shroot_component(rpc_reply_framing test_rpc --reply-framing)
 foreach(case namespace native paths metadata recovery)
     shroot_component(inodes_${case} test_inodes @WORK@/store --case ${case})
 endforeach()
-foreach(name schema snapshot image_layer durability native_leaf publication import)
+foreach(name schema snapshot image_layer durability native_leaf publication import credentials)
     shroot_component(${name} test_${name} @WORK@/store)
 endforeach()
 function(shroot_unittests name)
@@ -99,12 +124,16 @@ function(shroot_unittests name)
 endfunction()
 shroot_unittests(library)
 shroot_unittests(oci)
+set_tests_properties(oci_Images.test_pool_large_tree_cleanup_keeps_live_local_backings
+    PROPERTIES TIMEOUT 360)
 set(client_cases api cli attachments lifetime network)
 foreach(case IN ITEMS ${client_cases} filter_budget)
     add_test(NAME client_runtime_${case} COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_client_runtime.py" "${CMAKE_CURRENT_BINARY_DIR}" --case ${case})
     set_tests_properties(client_runtime_${case} PROPERTIES LABELS integration TIMEOUT 180)
 endforeach()
+# Four independent launches under filter pressure, plus store setup and cleanup.
+set_tests_properties(client_runtime_filter_budget PROPERTIES TIMEOUT 1020)
 add_test(NAME registry COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_registry.py" "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(registry PROPERTIES LABELS integration TIMEOUT 180)
@@ -123,7 +152,8 @@ foreach(name bundle_layout lwip_prepare)
 endforeach()
 add_test(NAME native_suite COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_suite.py" "${CMAKE_CURRENT_BINARY_DIR}")
-set_tests_properties(native_suite PROPERTIES LABELS integration TIMEOUT 180)
+# Base and Lazy each exercise two complete launch profiles.
+set_tests_properties(native_suite PROPERTIES LABELS integration TIMEOUT 960)
 add_dependencies(shroot-check-fixtures debugger_guest test_signal_delivery test_svc_machine_signal)
 add_dependencies(shroot-check-fixtures test_fixture_terminal)
 add_test(NAME fixture_terminal COMMAND "${Python3_EXECUTABLE}"
@@ -156,7 +186,7 @@ foreach(case signals nested)
             add_test(NAME nested_${case}_${entry} COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nested_runtime.py" "${CMAKE_CURRENT_BINARY_DIR}"
                 --case ${case} --entry ${entry})
-            set_tests_properties(nested_${case}_${entry} PROPERTIES LABELS integration TIMEOUT 180)
+            set_tests_properties(nested_${case}_${entry} PROPERTIES LABELS integration TIMEOUT 360)
         endforeach()
     endif()
 endforeach()

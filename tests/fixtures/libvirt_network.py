@@ -11,6 +11,46 @@ import xml.etree.ElementTree as ET
 from probe_packet_runtime import echoes, exchange
 
 MAC = '52:54:00:12:34:56'
+IPV4_FORWARD = Path('/proc/sys/net/ipv4/ip_forward')
+IPV6_CONF = Path('/proc/sys/net/ipv6/conf')
+IPV6_FORWARD = IPV6_CONF / 'all' / 'forwarding'
+
+
+def forwarding_state(phase):
+    paths = [IPV4_FORWARD, IPV6_FORWARD]
+    paths.extend(link / 'forwarding' for link in sorted(IPV6_CONF.iterdir()) if link.name != 'all')
+    state = {path: int(path.read_text()) for path in paths}
+    print('libvirt open forwarding', phase, {str(path): value for path, value in state.items()}, flush=True)
+    return state
+
+
+def set_forwarding(path, value):
+    if int(path.read_text()) != value:
+        path.write_text(f'{value}\n')
+
+
+def restore_forwarding(before):
+    try:
+        # Restore globals before overrides, even if an earlier write fails.
+        with contextlib.ExitStack() as restore:
+            for path, value in reversed(before.items()):
+                restore.callback(set_forwarding, path, value)
+    finally:
+        released = forwarding_state('released')
+    assert released == before, (released, before)
+
+
+def enable_forwarding(before, bridge, link):
+    # Writing IPv6 "all" also sets "default" and every link. Reapply the
+    # existing overrides and enable only the fixture's two routing interfaces.
+    target = before.copy()
+    target[IPV4_FORWARD] = target[IPV6_FORWARD] = 1
+    for interface in (bridge, link):
+        target[IPV6_CONF / interface / 'forwarding'] = 1
+    for path, value in target.items():
+        set_forwarding(path, value)
+    active = forwarding_state('active')
+    assert active == target, (active, target)
 
 
 def serve_peer(nat):
@@ -49,7 +89,7 @@ def routed_peer(work, name, forward):
             assert select.select([process.stdout], [], [], 20)[0], 'packet peer not ready'
             assert process.stdout.readline().strip() == 'READY NAT peer'
             try:
-                yield
+                yield link
             finally:
                 process.stdin.close()
                 assert process.wait(timeout=20) == 0, 'packet peer failed'
@@ -87,17 +127,24 @@ def managed_network(run, work, name, forward):
     ET.SubElement(network, 'ip', family='ipv6', address='fd42:7::1', prefix='64')
     path = work / 'network.xml'
     ET.ElementTree(network).write(path, encoding='unicode')
-    run('net-define', str(path))
-    try:
-        run('net-start', name)
-        with routed_peer(work, name, forward):
-            yield
-    finally:
-        run('net-destroy', name, required=False)
-        run('net-undefine', name)
-        links = json.loads(subprocess.check_output(['ip', '-j', 'link', 'show']))
-        assert not any(link['ifname'] == bridge or link.get('master') == bridge for link in links), links
-        print('PASS libvirt network and TAP cleanup', flush=True)
+    with contextlib.ExitStack() as cleanup:
+        if forward == 'open':
+            # Older libvirt may enable forwarding itself during net-start.
+            before = forwarding_state('before')
+            cleanup.callback(restore_forwarding, before)
+        run('net-define', str(path))
+        try:
+            run('net-start', name)
+            with routed_peer(work, name, forward) as link:
+                if forward == 'open':
+                    enable_forwarding(before, bridge, link)
+                yield
+        finally:
+            run('net-destroy', name, required=False)
+            run('net-undefine', name)
+            links = json.loads(subprocess.check_output(['ip', '-j', 'link', 'show']))
+            assert not any(link['ifname'] == bridge or link.get('master') == bridge for link in links), links
+            print('PASS libvirt network and TAP cleanup', flush=True)
 
 
 def verify_peer(run, name):

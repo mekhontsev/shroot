@@ -11,7 +11,9 @@ struct md_ipc_origin_request;
 struct md_fs_context;
 /* One event-loop owner and its existing filesystem worker, no live-peer RPC.
  * The launch ID is copied as a diagnostic hint, not an authentication proof.
- * Capsule/key/import state is lazy and worker-owned. At most 16 requests. */
+ * Capsule/key/import state is lazy and worker-owned. Up to 16 requests can
+ * be submitted or hold unclaimed results; others wait FIFO with captured
+ * inputs only. Taking or cancelling an admitted result releases its slot. */
 int md_ipc_origins_new(struct md_fs_worker *, const char *launch_id, struct md_ipc_origins **);
 /* Stop/join worker first, then reclaim undelivered completions and cached state. */
 void md_ipc_origins_destroy(struct md_ipc_origins *);

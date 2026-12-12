@@ -327,6 +327,12 @@ connection cannot authenticate a native pathname anchor as its peer and rejects
 that combination with EOPNOTSUPP rather than silently changing wire format.
 Payload-only non-Unix sends retain native execution without a helper or worker.
 
+Origin preparation and receive share a 16-result window. Additional calls wait
+in arrival order with their captured inputs; they do not materialize output
+FDs or return a socket error merely because the worker is busy. Taking or
+cancelling a result admits the next waiter. A cancelled waiter releases its
+inputs without a worker round trip.
+
 Receive accepts captured socket/carrier custody, authenticates the capsule and
 returns actual data rights with imported origins. No source registry, launch
 lookup or live source process is involved. Cancellation and worker join own all
@@ -390,7 +396,9 @@ the claimed process and captures its namespace numbers; reaping cannot retarget
 the claim to a reused native PID. On adapted connections the kernel receives
 the actual Android credentials, plus an identity bundle as one extra
 SCM_RIGHTS descriptor. The bundle retains a sealed identity record, the original
-claimed-process PIDFD, and the IPC epoch/store leases. Its random nonce, connection identity, kernel file identity
+claimed-process PIDFD, and a shared pin on the IPC epoch and its store.
+Messages from the same scope share only this pin, not their credential tokens.
+The token's random nonce, connection identity, kernel file identity
 and sending side are recorded by the metadata authority. Only the
 opposite side of the same connection can validate it; replay toward the sender,
 another connection or another store does not translate the token. The receiving
@@ -548,7 +556,10 @@ Current limits are explicit:
 - The private capability consumes one kernel descriptor slot per explicit
   credential message. It does not remove kernel ancillary/FD limits.
 - The private receiver and return channel consume infrastructure resources.
-  Cold return-channel admission needs an extra application FD slot. Export from
+  The first return-channel admission occupies a real slot in the receiver's FD
+  table. Even with ample capacity this can change the numbers returned by
+  recvmsg; with exactly enough slots it can truncate an otherwise complete
+  rights vector. Reusing an admitted channel needs no additional slot. Export from
   a protected private table is a real SCM_RIGHTS send, subject to the real UID's
   in-flight quota and RLIMIT_NOFILE; in particular, a queued MSG_PEEK can cause
   ETOOMANYREFS where a direct native receive succeeds. Failure releases custody,

@@ -57,6 +57,7 @@ struct interception_statistics {
     uint64_t retirement_group_scans, retirement_actor_scans;
     struct { uint64_t trace, notification, entry, native_decisions; } calls[512];
 };
+void supervisor_record(const char *format,...) __attribute__((format(printf,1,2)));
 #define SUPERVISOR_TRACE(...) do { if (diagnostics) fprintf(stderr, __VA_ARGS__); } while (0)
 #define SUPERVISOR_SIGNAL_TRACE(...) do { if (diagnostics || signal_diagnostics) fprintf(stderr, __VA_ARGS__); } while (0)
 #define CHECK(x) do { if (!(x)) fail(#x, __FILE__, __LINE__); } while (0)
@@ -78,6 +79,7 @@ extern unsigned calls;
 extern struct denial denials[64];
 extern int result, signal_fd;
 extern int listener;
+extern int split_fd_delivery;
 extern const char *direct_root;
 extern int fd_ready;
 extern struct md_resource_wakeup *fd_wakeup;

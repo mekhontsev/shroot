@@ -23,6 +23,10 @@ publishing a new subscription.
 Registration and watch updates require guest read permission on the logical
 inode; path traversal uses the same launch-local credentials as other filesystem
 operations. Native attached objects retain kernel permission checks.
+Registering by name selects the logical inode or the resolved native child
+without opening it for data. Native aliases and retained descriptors that
+resolve to the same kernel watch update one subscription. Replacing a name
+does not redirect a watch already attached to the original object.
 
 The store includes `events` and `watch.lock`. Each active watch owner
 holds a shared kernel lock; mutators check its presence inside store admission.
@@ -98,7 +102,10 @@ by thread group: pthreads share that metadata, fork copies it and exec retains i
 Selectors use the low nine descriptor bits. Sparse allocations stay exact.
 Three distinct slots of the same kind in an aligned group of eight indicate
 a dense allocation, or two when an adjacent group is already full. One filter
-then covers the group; subsequent slots in it need no installation. Coverage is published only
+then covers the group. Sustained allocation can grow to 32 and 64 slots.
+At the boundary of a fully covered 64-slot word, the first slot of the next
+word stays exact. A second slot in the touching group confirms continuation
+and covers that word directly. Coverage is published only
 after the kernel confirms installation. A selector
 only requests interception; retained kernel device/inode identity decides whether
 the descriptor still belongs to a watch. Unselected classes keep native reads.

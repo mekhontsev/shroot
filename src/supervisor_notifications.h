@@ -21,6 +21,7 @@ int notification_entry_context(struct thread *t,const struct user_pt_regs *regs,
         const struct seccomp_data *call);
 void notification_interrupted(struct thread *t);
 void handle_notification(const struct seccomp_notif *request);
+long channel_gate_interrupted(struct thread *t,unsigned long purpose,long error);
 void delegated_notification(const struct seccomp_notif *request);
 void completed_notification(pid_t pid,struct md_broker_completion *result);
 int completed_event_resume(struct thread *t);

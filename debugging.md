@@ -104,9 +104,12 @@ disabled. The last detach or debugger exit permits lazy re-admission through
 the same registry owner, subject to independent filter and mapping constraints.
 An inferior's unmaskable SIGSTOP also waits for that boundary, after its internal
 file-table and filesystem turns finish. The common signal-delivery owner retains
-its original siginfo and cancels interruptible waits. An inert carrier restores
-a real delivery stop before debugger publication, so suppression and injection
-both retain native semantics without exposing adapter registers. Untraced
+its original siginfo and cancels interruptible waits. A temporary signal restores
+a real delivery stop before debugger publication. The existing private-queue
+scan identifies unused carrier numbers so a blocked signal stays available to
+PEEKSIGINFO and sigwait. If another sender wins the enqueue, the kernel can
+requeue its signal under the next carrier's mask without running guest code.
+Suppression and injection do not expose adapter registers. Untraced
 processes retain kernel job control.
 Borrowed interruptible calls cancel through their call owner before publishing
 that stop. Signals recovered from native or provider waits pass the same debugger
@@ -159,6 +162,13 @@ admits its adapter. For an actively syscall-traced guest, the coordinator checks
 the pending signal's exact latched syscall number, PC and original guest policy.
 An empty or unrelated pending queue needs no syscall-number register read; an
 actual candidate still checks the latch independently of the saved x8 value.
+If the kernel terminates a process directly inside seccomp, the terminal
+stop can also complete an outstanding syscall observation. This requires
+SIGSYS, the matching entry PC and a process-fatal guest decision on the
+edited call. A kill of one thread with live peers does not qualify.
+The debugger receives syscall exit, then any requested TRACEEXIT, then
+the terminal status. Neither stop permits a return to user code.
+TRACESYSGOOD affects the reported stop, not the retained call.
 A scalar emulated errno is published at that native exit; the later matching
 service SIGSYS is consumed without overwriting the debugger's register changes.
 Guest TRACE also publishes before consuming that exit, with the retained entry's

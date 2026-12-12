@@ -96,6 +96,9 @@ class KernelProfileTest(unittest.TestCase):
         self.assertEqual(['/image', 'inspect', '/store'], suite.image_command('inspect', '/store'))
         self.assertEqual(['/run', '--store', '/store', *suite.entry_options, '--', '/bin/true'],
                          suite.guest('/store', '--', '/bin/true'))
+        suite.image, suite.runner = None, 'shroot'
+        self.assertEqual(['shroot', 'import', '/layout', '/image', '--preserve-ownership'],
+                         suite.image_command('import', '/layout', '/image', '--preserve-ownership'))
 
     def test_installed_helpers_cannot_silently_ignore_profile(self):
         with self.assertRaisesRegex(ValueError, 'fixture build'):

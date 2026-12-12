@@ -289,10 +289,17 @@ void guest_notification_discard(struct thread *t) {
     free(n); t->seccomp.notification=NULL;
 }
 
+static void guest_notification_wake_checked(void *wait,int descriptor,uint64_t id,int fd) {
+    if (md_notification_retire(descriptor,id,fd)>=0) return;
+    int error=md_task_call_interrupt(wait);
+    CHECK(!error || error==-ESRCH);
+}
+
 static int guest_notification_publish(struct thread *t,const struct seccomp_notif *q) {
     struct guest_notification *n=t->seccomp.notification;
     struct md_seccomp_notification_kernel kernel={.listener=listener,.id=q->id,.borrowed=1,
-        .files=t->resources.files,.identity=&t->identity};
+        .files=t->resources.files,.identity=&t->identity,
+        .wake_checked=split_fd_delivery ? guest_notification_wake_checked : NULL,.wait=&n->call};
     int error=md_seccomp_notify_begin_kernel(n->queue,t->pid,t->resources.pid,&n->original,&kernel,&n->message);
     SUPERVISOR_TRACE("PROBE guest-notification pid=%d nr=%d result=%d\n",t->pid,n->original.nr,error);
     md_seccomp_notify_release(n->queue); n->queue=NULL;
@@ -356,6 +363,9 @@ int guest_notification_begin(struct thread *t,const struct seccomp_data *data,
 int guest_notification_kernel(struct thread *t,const struct seccomp_notif *q) {
     struct guest_notification *n=t->seccomp.notification;
     if (!n || !md_task_call_notification(&n->call,q)) return 0;
+    /* A listener may itself be waiting for this task's debugger stop. The
+     * borrowed carrier reaches its wait without going through resume(). */
+    if (!task_wait_rearm(t)) return 1;
     if (n->continuing_native) {
         struct seccomp_notif_resp reply={.id=q->id,.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE};
         CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
@@ -395,6 +405,9 @@ int guest_notification_event(struct thread *t,int status) {
         struct md_task_call_arguments args={.number=n->original.nr,.flags=MD_TASK_CALL_INTERRUPTIBLE};
         memcpy(args.value,n->original.args,sizeof(args.value));
         args.value[0]=t->execution.registers.regs[0];
+        /* Restoring the original entry after CONTINUE may have consumed
+         * the interrupt as well. This call can now block in the kernel. */
+        if (!task_wait_rearm(t)) return 1;
         n->continuing_native=1;
         int error=md_task_call_again(&n->call,&args);
         if (!error) error=md_task_call_retire_entry(&n->call);
@@ -757,16 +770,7 @@ int filter_listener_notification(struct thread *t,const struct seccomp_notif *q)
         (unsigned long long)q->data.args[1],(unsigned long long)q->data.args[2],
         (unsigned long long)q->data.args[3],(unsigned long long)q->data.args[4],(unsigned long long)q->data.args[5]);
     if (!install || !install->virtual_listener || !md_task_call_notification(&install->admission,q)) return 0;
-    CHECK(install->loan && install->loan->number<0 && md_fd_order_state(&install->files)==MD_RESOURCE_ORDER_RUNNING);
-    struct seccomp_notif_addfd add={.id=q->id,.flags=SECCOMP_ADDFD_FLAG_SEND,
-        .srcfd=install->source,.newfd_flags=O_CLOEXEC};
-    int number=ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add);
-    SUPERVISOR_TRACE("PROBE filter-listener-injected pid=%d fd=%d error=%d\n",t->pid,number,number<0 ? errno : 0);
-    if (number>=0) install->loan->number=number;
-    else if (errno!=ENOENT) {
-        struct seccomp_notif_resp reply={.id=q->id,.error=-errno};
-        CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
-    }
+    loan_publish(install->loan,&install->files,install->source,q->id,NULL);
     return 1;
 }
 

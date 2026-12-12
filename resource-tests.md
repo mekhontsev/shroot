@@ -307,8 +307,9 @@ This transport costs one infrastructure FD per admitted table and the native
 SCM_RIGHTS in-flight quota. Its quota control reaches ETOOMANYREFS and then
 discards the owned queue, releasing pipe EOF. It does not satisfy a zero-extra-FD
 contract, and neither an FD reservation nor a limit increase is hidden from the
-fixture. Production `fd_channel` integrates lazy ADDFD_SEND admission with sparse
-descriptor metadata, dup/close/exec and shared/copied file-table lifetimes.
+fixture. Production `fd_channel` admits the endpoint on demand, using atomic
+SEND or [checked split delivery](descriptor-origins.md#kernel-publication-boundaries).
+Both paths share sparse metadata and track dup/close/exec and file-table copies.
 Messages match the retained channel, request token, expected rights count and
 kernel sender process. Cancellation drains owned rights; request disposal closes
 captured descriptions; last table/channel release closes the receive queue.

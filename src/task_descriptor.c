@@ -58,11 +58,18 @@ int md_task_descriptor_stat(pid_t actor,int number,struct stat *st) {
     do r=stat(path,st); while (r<0 && errno==EINTR);
     return r<0 ? -errno : 0;
 }
-int md_task_descriptor_present(pid_t actor,int number) {
-    if (actor<=0 || number<0) return -EINVAL;
+int md_task_descriptor_directory(pid_t actor,int flags) {
+    if (actor<=0 || (flags!=O_PATH && flags!=O_RDONLY)) return -EINVAL;
     char path[64]; snprintf(path,sizeof(path),"/proc/%d/fd",actor);
-    int dir=open(path,O_DIRECTORY|O_PATH|O_CLOEXEC);
-    if (dir<0) return -errno;
+    int fd;
+    do fd=open(path,flags|O_DIRECTORY|O_CLOEXEC); while (fd<0 && errno==EINTR);
+    return fd<0 ? -errno : fd;
+}
+int md_task_descriptor_present(pid_t actor,int number) {
+    if (number<0) return -EINVAL;
+    int dir=md_task_descriptor_directory(actor,O_PATH);
+    if (dir<0) return dir;
+    char path[32];
     snprintf(path,sizeof(path),"%d",number);
     struct stat st;
     int r;

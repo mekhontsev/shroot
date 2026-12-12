@@ -58,7 +58,7 @@ static int attach_nodes(struct md_filesystem *fs,struct md_view_mount *dev,struc
     for (unsigned i=0;!error && i<count;++i) {
         const char *name=i==nodes+1 ? "pts" : "shm";
         if (md_open_device_node(i,&path,&device)) name=path+5;
-        targets[i].fd=openat(dev->source,name,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+        targets[i].fd=openat(md_mount_fd(dev->source),name,O_PATH|O_NOFOLLOW|O_CLOEXEC);
         if (targets[i].fd<0) error=-errno;
     }
     if (!error) {

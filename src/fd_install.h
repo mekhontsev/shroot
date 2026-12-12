@@ -38,6 +38,12 @@ int md_fd_install_borrow(struct md_fd_install *,struct md_fd_order *,
  * retire_error reports an internal turn/wakeup failure separately: it cannot
  * replace a committed kernel result or authorize a second notification reply. */
 int md_fd_install_progress(struct md_fd_install *);
+/* An owner of the receiver's return can commit its reply at the kernel
+ * installation point. The callback runs under the table turn, outside table
+ * locks; return the installed number or a negative pre-installation error. */
+struct seccomp_notif_addfd;
+typedef int (*md_fd_install_effect)(void *,int,const struct seccomp_notif_addfd *);
+int md_fd_install_progress_with(struct md_fd_install *,md_fd_install_effect,void *);
 /* Guest notification ADDFD options. Default remains atomic SEND into a new
  * slot. SETFD replacement returns provider closures in closed, after the turn. */
 int md_fd_install_target(struct md_fd_install *,unsigned flags,unsigned number);

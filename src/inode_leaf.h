@@ -4,6 +4,7 @@
 #include <sys/types.h>
 struct md_inode_store;
 struct mdi_node;
+struct mdi_location;
 struct mdi_path_pin;
 struct md_inode_birth;
 int mdi_leaf_id(const struct stat *,const char *scope,char out[33]);
@@ -18,8 +19,8 @@ int mdi_leaf_materialize(struct md_inode_store *);
 int mdi_leaf_materialize_directory(struct md_inode_store *,const struct mdi_node *);
 int mdi_leaf_materialize_tree(struct md_inode_store *,const struct mdi_node *);
 void mdi_leaf_admit(struct md_inode_store *);
-int mdi_leaf_create(struct md_inode_store *,const struct mdi_node *,const char *,int flags,mode_t);
-int mdi_leaf_mknod(struct md_inode_store *,const struct mdi_node *,const char *,mode_t);
+int mdi_leaf_create(struct md_inode_store *,const struct mdi_location *,int flags,mode_t);
+int mdi_leaf_mknod(struct md_inode_store *,const struct mdi_location *,mode_t);
 int mdi_leaf_prepare_birth(struct md_inode_store *,const struct mdi_node *,const char *,
         int flags,mode_t,struct md_inode_birth **);
 #endif

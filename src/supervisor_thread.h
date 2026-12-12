@@ -8,9 +8,12 @@
 #include "svc_machine.h"
 #include "fd_channel.h"
 #include "fd_install.h"
+#include "notification_result.h"
+#include "private_fd_delivery.h"
 #include "fd_return.h"
 #include "fd_mutation.h"
 #include "fd_capture.h"
+#include "fd_table_observation.h"
 #include "fs_buffer.h"
 #include "fs_buffer_service.h"
 #include "proc_file.h"
@@ -55,7 +58,7 @@ struct metadata_operation {
     struct user_pt_regs saved, returned;
     uint64_t mask;
     int mask_shielded;
-    int channel, error, descriptor;
+    int channel, error, descriptor, channel_confirmed, installed_fd;
     struct md_fd_channel *transport;
     struct md_fd_channel_capture capture;
     struct md_fd_order files;
@@ -147,6 +150,8 @@ struct supervisor_entry_state {
 };
 
 struct supervisor_fs_state {
+    struct md_fd_range_reader range;
+    struct md_fd_range_archive *range_archive;
     uint64_t admission_id;
     int admission_pending;
     unsigned int admission_yields;
@@ -193,6 +198,7 @@ struct supervisor_descriptors_state {
     struct md_fd_selector *selector;
     struct md_fd_selector *fork_selector;
     struct md_fd_selector *deferred_selector;
+    enum md_task_call_boundary deferred_boundary;
     pid_t selector_exit;
     struct md_mount_copy_request *mount_copy;
     struct md_fd_order order;
@@ -200,6 +206,10 @@ struct supervisor_descriptors_state {
     struct md_fs_anchor *origin;
     struct md_fd_mutation mutation;
     struct md_fd_origin_update pair_updates[2];
+    struct md_fd_attempt attempt;
+    unsigned marked_read;
+    struct md_fd_pending_mark *journal;
+    struct fd_copied_flags *copied;
     struct user_pt_regs registers;
     struct seccomp_data call;
     struct supervisor_control_request request;
@@ -227,7 +237,7 @@ struct supervisor_io_state {
 };
 
 struct supervisor_proc_state {
-    struct md_fd_install delivery;
+    struct md_notification_result delivery;
     struct md_fs_buffer_request *snapshot;
     struct seccomp_notif snapshot_notification;
     int image_fd;
@@ -263,7 +273,7 @@ struct supervisor_close_state {
     long result;
     int done;
     int errors;
-    int terminal_pending;
+    enum { MD_EXIT_REAP, MD_EXIT_REPORT, MD_EXIT_FILES } terminal;
     unsigned int event;
     unsigned long message;
 };
@@ -334,8 +344,14 @@ struct supervisor_process_op_state {
     pid_t info_native;
 };
 
+enum bootstrap_fd_step {
+    BOOTSTRAP_DATA=1, BOOTSTRAP_READONLY, BOOTSTRAP_PROGRAM, BOOTSTRAP_INTERPRETER,
+    BOOTSTRAP_EXECFD, BOOTSTRAP_REPLACEMENT
+};
 struct supervisor_image_state {
     struct md_exec_identity pending_identity;
+    struct md_private_fd_delivery bootstrap_fd;
+    unsigned prepared_buffer;
     int images[3];
     int backings[2];
     struct md_process_executable *executable;

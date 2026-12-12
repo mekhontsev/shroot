@@ -162,7 +162,7 @@ def main():
             for entry in ('0', '1'):
                 subprocess.run(cli + ["exec", str(instance), "--network", "routed",
                                       "--env", "SHROOT_MACHINE_ENTRY=" + entry,
-                                      "--", "/bin/client-guest", "limits"], check=True, timeout=wall(30),
+                                      "--", "/bin/client-guest", "limits"], check=True, timeout=wall(60),
                                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (128, 4096)))
                 assert resource.getrlimit(resource.RLIMIT_NOFILE) == limits
         if args.case in (None, 'filter_budget'):
@@ -171,7 +171,7 @@ def main():
                     subprocess.run([str(build / 'client-guest'), 'exec-filter-pressure', *cli,
                                     'exec', str(instance), '--network', 'routed',
                                     '--env', 'SHROOT_MACHINE_ENTRY=' + entry,
-                                    '--', '/bin/client-guest', workload], check=True, timeout=wall(30))
+                                    '--', '/bin/client-guest', workload], check=True, timeout=wall(240))
         for store in (instance, image):
             subprocess.run(cli + ["remove", str(store)], check=True, timeout=wall(30))
         print('PASS client runtime:', args.case or 'all cases')

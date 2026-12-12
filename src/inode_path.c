@@ -40,6 +40,8 @@ int mdi_path_step(struct md_inode_store *s, const struct mdi_node *current,
     if (!r && s->mount_boundary && md_inode_mount_contains(s->mount_boundary,next->device,next->inode)) return -EXDEV;
     return !r && attributes ? mdi_stat(s,next,attributes) : r;
 }
+static int walk_from(struct md_inode_store *,const struct mdi_node *,const char *,enum mdi_follow,int,uint64_t,
+        struct mdi_location *,struct stat *,struct mdi_path_pin *);
 static int walk(struct md_inode_store *,int,const char *,enum mdi_follow,int,uint64_t,
         struct mdi_location *,struct stat *,struct mdi_path_pin *);
 int mdi_walk(struct md_inode_store *s, int dirfd, const char *path,
@@ -74,21 +76,34 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
     if (*path == '/' && (resolve & RESOLVE_BENEATH)) return -EXDEV;
     size_t length = strnlen(path, PATH_MAX);
     if (length == PATH_MAX) return -ENAMETOOLONG;
-    char todo[PATH_MAX];
-    const char *cursor=path;
-    struct mdi_node current;
-    int r = (path[0] == '/' && !(resolve & RESOLVE_IN_ROOT)) || dirfd == MD_INODE_ROOT
-        ? mdi_node(s, mdi_root(s), &current) : mdi_fd(s, dirfd, &current);
+    int root=(path[0]=='/' && !(resolve&RESOLVE_IN_ROOT)) || dirfd==MD_INODE_ROOT;
+    struct mdi_node base;
+    int r=root ? mdi_node(s,mdi_root(s),&base) : mdi_fd(s,dirfd,&base);
     if (r==-EXDEV) {
         struct stat native;
         if (fstat(dirfd,&native)) return -errno;
         if (!S_ISDIR(native.st_mode)) return -ENOTDIR;
     }
     if (r) return r;
-    if (((path[0]=='/' && !(resolve&RESOLVE_IN_ROOT)) || dirfd==MD_INODE_ROOT) && s->mount_boundary
-            && md_inode_mount_contains(s->mount_boundary,current.device,current.inode)) return -EXDEV;
-    if (current.kind != S_IFDIR) return -ENOTDIR;
-    struct mdi_node boundary = current;
+    if (root && s->mount_boundary && md_inode_mount_contains(s->mount_boundary,base.device,base.inode)) return -EXDEV;
+    if (base.kind!=S_IFDIR) return -ENOTDIR;
+    const struct mdi_directory_pins *previous=s->directory_pins;
+    struct mdi_directory_pins local;
+    if (!root && !previous && base.attached && !base.source) {
+        local=(struct mdi_directory_pins){.count=1,.entries={{dirfd,base.device,base.inode}}};
+        s->directory_pins=&local;
+    }
+    r=walk_from(s,&base,path,follow,missing,resolve,out,attributes,pin);
+    if (!r) out->parent_descriptor=mdi_directory_pin(s,&out->parent)+1;
+    s->directory_pins=previous;
+    return r;
+}
+static int walk_from(struct md_inode_store *s,const struct mdi_node *boundary,const char *path,
+        enum mdi_follow follow,int missing,uint64_t resolve,struct mdi_location *out,struct stat *attributes,struct mdi_path_pin *pin) {
+    char todo[PATH_MAX];
+    const char *cursor=path;
+    struct mdi_node current=*boundary;
+    int r;
     struct mdi_path_prefix prefix;
     prefix.count=1;
     prefix.nodes[0]=current;
@@ -125,7 +140,7 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
             remember=0;
         }
         if (!strcmp(name,"..") && (resolve&(RESOLVE_BENEATH|RESOLVE_IN_ROOT))
-                && !strcmp(current.id,boundary.id)) {
+                && !strcmp(current.id,boundary->id)) {
             r=mdi_access(s,&current,X_OK);
             if (!r && (resolve&RESOLVE_BENEATH)) r=-EXDEV;
             next=current;
@@ -160,7 +175,7 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
             cursor=todo;
             if (target[0] == '/') {
                 if (resolve & RESOLVE_BENEATH) return -EXDEV;
-                if (resolve & RESOLVE_IN_ROOT) current = boundary;
+                if (resolve & RESOLVE_IN_ROOT) current = *boundary;
                 else if ((r = mdi_node(s, mdi_root(s), &current))) return r;
                 if (s->mount_boundary && md_inode_mount_contains(s->mount_boundary,current.device,current.inode)) return -EXDEV;
             }

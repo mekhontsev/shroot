@@ -39,6 +39,10 @@ int md_fd_admission_seal(struct md_fd_admission *);
  * At 2 the owner commits its reservation BEFORE releasing this admission.
  * Negative errno leaves the transaction cancellable, never committed. */
 int md_fd_admission_next(struct md_fd_admission *,struct md_fd_admission_request *);
+/* The task owner has covered every live member, either by recording an
+ * installation or by retaining the requirement until that member returns
+ * to guest code. Consume only this offer; do not mark the group installed. */
+int md_fd_admission_covered(struct md_fd_admission *,const struct md_fd_admission_request *);
 int md_fd_admission_observed(struct md_fd_admission *,const struct md_fd_admission_request *,long result);
 /* Only after the outer task registry confirms no live member of this group.
  * An outstanding task call must have returned or reached terminal cleanup.

@@ -8,6 +8,7 @@
 #include "raw.h"
 #include "socket_routes.h"
 #include "fs_buffer.h"
+#include "adapter_buffer.h"
 #include "command_image.h"
 #include "exec_prepare.h"
 #include "interception.h"
@@ -55,24 +56,29 @@ static long prepare_retained(const struct md_fs *fs, int base, const char *path,
     error=md_fs_buffer_exec_prepare(&q,recipe,prepared);
     return error;
 }
+int md_command_take_images(struct md_command *c,int loader,int execfd) {
+    long fd=md_interception_take_image(MD_IMAGE_TAKE_PROGRAM);
+    if (fd<0) return (int)fd;
+    c->fd=(int)fd;
+    if (loader) {
+        fd=md_interception_take_image(MD_IMAGE_TAKE_LOADER);
+        if (fd<0) return (int)fd;
+        c->interpreter_fd=(int)fd;
+    }
+    if (execfd) {
+        fd=md_interception_take_image(MD_IMAGE_TAKE_EXECFD);
+        if (fd<0) return (int)fd;
+        c->execfd=(int)fd;
+    }
+    return 0;
+}
 int md_command_initial(const struct md_fs *fs, struct md_command *c, const char *path, char *const argv[]) {
     int error=md_command_arguments(c,path,argv);
     if (error) return error;
     struct md_command_recipe recipe;
     error=(int)prepare_retained(fs,AT_FDCWD,path,0,0,&recipe,0);
     if (!error) error=md_command_apply_recipe(c,&recipe);
-    if (!error) {
-        long fd=RAW3(prctl,MD_GUEST_MAP_IMAGE,0,MD_IMAGE_TAKE_PROGRAM);
-        if (fd<0) error=(int)fd; else c->fd=(int)fd;
-    }
-    if (!error && recipe.loader) {
-        long fd=RAW3(prctl,MD_GUEST_MAP_IMAGE,0,MD_IMAGE_TAKE_LOADER);
-        if (fd<0) error=(int)fd; else c->interpreter_fd=(int)fd;
-    }
-    if (!error && recipe.execfd) {
-        long fd=RAW3(prctl,MD_GUEST_MAP_IMAGE,0,MD_IMAGE_TAKE_EXECFD);
-        if (fd<0) error=(int)fd; else c->execfd=(int)fd;
-    }
+    if (!error) error=md_command_take_images(c,recipe.loader,recipe.execfd);
     if (error) { md_fs_buffer_exec_cancel(); md_command_close(c); }
     return error;
 }
@@ -100,8 +106,8 @@ long md_guest_execat(const struct md_fs *fs, int base, const char *program, char
      * canonical name which could reopen a replaced entry after exec. */
     const char *invocation = *path && (*path == '/' || base == AT_FDCWD) ? path : identity;
     struct md_command c;
-    int retained=!!fs->endpoint[0], loader=0, execfd=0;
-    if (retained) {
+    int loader=0, execfd=0;
+    if (fs->endpoint[0]) {
         r=md_command_arguments(&c,invocation,argv);
         if (r<0) return r;
         struct md_command_recipe recipe;
@@ -117,27 +123,16 @@ long md_guest_execat(const struct md_fs *fs, int base, const char *program, char
         RAW1(close,input.fd);
         if (r<0) return r;
         loader=c.interpreter_fd>=0;
-        r = RAW3(fcntl, c.fd, F_SETFD, 0);
-        if (!r && loader) r = RAW3(fcntl, c.interpreter_fd, F_SETFD, 0);
+        r=md_guest_buffer_control(MD_FS_BUFFER_EXEC_RETAIN,c.fd,c.interpreter_fd);
+        md_command_close_images(&c);
     }
     if (r < 0) { md_command_close(&c); return r; }
-    char number[24]; md_decimal(number, (unsigned)c.fd);
-    char interpreter_number[24];
     char *next[24 + MD_SOCKET_ROUTES_MAX * 3];
     next[0] = md_bootstrap;
     next[1] = "--resume";
     unsigned n=2;
-    if (retained) next[n++]="--retained-images";
-    else { next[n++] = "--program-fd"; next[n++] = number; }
     if (c.object[0]) { next[n++] = "--program-object"; next[n++] = c.object; }
-    if (loader) {
-        if (retained) next[n++]="--retained-loader";
-        else {
-            md_decimal(interpreter_number, (unsigned)c.interpreter_fd);
-            next[n++] = "--interpreter-fd";
-            next[n++] = interpreter_number;
-        }
-    }
+    if (loader) next[n++]="--retained-loader";
     if (execfd) next[n++]="--retained-execfd";
     // AT_EXECFN is the caller's spelling, not the canonical executable or the
     // final shebang interpreter. Linux uses /dev/fd/N for descriptor exec.
@@ -159,7 +154,7 @@ long md_guest_execat(const struct md_fs *fs, int base, const char *program, char
         memcpy(c.args.values,next,n*sizeof(char *));
         r=RAW3(execve,md_bootstrap,c.args.values,env);
     }
-    if (retained) md_fs_buffer_exec_cancel();
+    md_fs_buffer_exec_cancel();
     md_command_close(&c);
     return r;
 }

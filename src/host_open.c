@@ -91,6 +91,19 @@ long md_host_open_resolved(int base,const char *path,const struct open_how *how)
                 if (anchor<0) return anchor;
                 RAW1(close,anchor); return -EXDEV;
             }
+            const char *leaf_end=p;
+            while (*leaf_end && *leaf_end!='/') ++leaf_end;
+            if (!(how->resolve&RESOLVE_NO_XDEV) && !md_open_creates(how->flags) && !(how->flags&O_TRUNC)
+                    && !*leaf_end && !(leaf_end-p==2 && p[0]=='.' && p[1]=='.')) {
+                /* One non-followed name under the supplied directory needs no
+                 * path walk. Never add O_NOFOLLOW to a successful open: it
+                 * would change the status flags observable through F_GETFL. */
+                if (how->flags&O_NOFOLLOW) return RAW4(openat,base,p,how->flags,how->mode);
+                struct stat st;
+                long found=RAW4(newfstatat,base,p,&st,AT_SYMLINK_NOFOLLOW);
+                if (found==-ENOENT) return found;
+                /* Existence does not authorize an unscoped second open. */
+            }
         }
     }
     if (!(how->resolve&RESOLVE_NO_SYMLINKS)

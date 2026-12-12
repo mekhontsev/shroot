@@ -13,13 +13,14 @@ void test_storage_database(void);
 static int (*unix_open)(const char *,int,int);
 static int (*unix_stat)(const char *,struct stat *);
 static int (*unix_unlink)(const char *);
-static unsigned absolute_opens,absolute_stats,absolute_unlinks;
+static unsigned absolute_opens,absolute_stats,absolute_unlinks,temporary_opens;
 static int absolute_db_path(const char *path) {
     static const char prefix[]="/proc/thread-self/fd/";
     return path && !strncmp(path,prefix,sizeof(prefix)-1);
 }
 static int count_open(const char *path,int flags,int mode) {
     if (absolute_db_path(path)) ++absolute_opens;
+    if ((flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) ++temporary_opens;
     return unix_open(path,flags,mode);
 }
 static int count_stat(const char *path,struct stat *st) {
@@ -29,6 +30,31 @@ static int count_stat(const char *path,struct stat *st) {
 static int count_unlink(const char *path) {
     if (absolute_db_path(path)) ++absolute_unlinks;
     return unix_unlink(path);
+}
+static void statement_rollback(sqlite3 *db) {
+    /* One row per 4 KiB page. A late constraint error must undo only the
+     * failing statement, whether the statement journal spills or not. */
+    assert(sqlite3_exec(db,"CREATE TABLE pages(v INTEGER CHECK(v>=0),body BLOB);"
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<64) "
+        "INSERT INTO pages SELECT 1,zeroblob(3000) FROM n",NULL,NULL,NULL)==SQLITE_OK);
+    for (unsigned large=0;large<2;++large) {
+        assert(sqlite3_exec(db,"BEGIN; UPDATE pages SET v=0",NULL,NULL,NULL)==SQLITE_OK);
+        unsigned before=temporary_opens;
+        const char *sql=large ? "UPDATE pages SET v=CASE WHEN rowid=64 THEN -1 ELSE 1 END"
+            : "UPDATE pages SET v=CASE WHEN rowid=21 THEN -1 ELSE 1 END";
+        assert((sqlite3_exec(db,sql,NULL,NULL,NULL)&255)==SQLITE_CONSTRAINT);
+        unsigned opens=temporary_opens-before;
+        assert(!sqlite3_get_autocommit(db));
+        sqlite3_stmt *q=NULL;
+        assert(sqlite3_prepare_v2(db,"SELECT count(*) FROM pages WHERE v=0",-1,&q,NULL)==SQLITE_OK);
+        assert(sqlite3_step(q)==SQLITE_ROW && sqlite3_column_int(q,0)==64);
+        assert(sqlite3_finalize(q)==SQLITE_OK);
+        assert(sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL)==SQLITE_OK);
+        fprintf(stderr,"statement rollback (%s): %u temporary opens\n",large ? "large" : "ordinary",opens);
+#ifdef MD_BUNDLED_SQLITE
+        assert((opens!=0)==large);
+#endif
+    }
 }
 static void directory_io(void) {
     char path[]="database-relative-XXXXXX"; assert(mkdtemp(path));
@@ -42,11 +68,15 @@ static void directory_io(void) {
     assert(unixv->xSetSystemCall(unixv,"unlink",(sqlite3_syscall_ptr)count_unlink)==SQLITE_OK);
     sqlite3 *db=NULL;
     assert(!md_database_open(root,"data.db",1,&db));
-    assert(sqlite3_exec(db,"PRAGMA journal_mode=WAL; CREATE TABLE t(i); INSERT INTO t VALUES(1)",
+    assert(sqlite3_exec(db,"PRAGMA page_size=4096; PRAGMA journal_mode=WAL; CREATE TABLE t(i); INSERT INTO t VALUES(1)",
         NULL,NULL,NULL)==SQLITE_OK);
     int moved=-1;
     assert(sqlite3_file_control(db,"main",SQLITE_FCNTL_HAS_MOVED,&moved)==SQLITE_OK && !moved);
     assert(sqlite3_exec(db,"PRAGMA journal_mode=DELETE; INSERT INTO t VALUES(2)",NULL,NULL,NULL)==SQLITE_OK);
+    char *absolute=realpath(path,NULL); assert(absolute);
+    assert(!md_database_temporary_directory(absolute)); free(absolute);
+    statement_rollback(db);
+    assert(!md_database_temporary_directory(NULL));
     assert(sqlite3_close(db)==SQLITE_OK);
     unsigned private_opens=absolute_opens;
     unsigned private_stats=absolute_stats,private_unlinks=absolute_unlinks;

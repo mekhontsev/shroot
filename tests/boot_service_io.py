@@ -15,7 +15,14 @@ import time
 
 
 def command(*args):
-    return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=10).strip()
+    try:
+        return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=10).strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        tail = (error.output or '')[-8192:]
+        if isinstance(tail, bytes):
+            tail = tail.decode(errors='replace')
+        print(error, tail, sep='\n', file=sys.stderr, flush=True)
+        raise
 
 
 def dns_name(packet, offset):

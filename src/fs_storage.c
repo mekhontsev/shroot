@@ -103,7 +103,7 @@ int md_fs_storage_enter(struct md_filesystem *fs, const struct md_view_mount *mo
             r=mdi_begin(store,0);
             if (!r) {
                 struct mdi_node root;
-                r=mdi_fd(store,mount->source,&root);
+                r=mdi_fd(store,md_mount_fd(mount->source),&root);
                 if (!r) memcpy(scope->landlock_scope->root,root.id,sizeof(root.id));
                 r=mdi_finish(store,r);
             }

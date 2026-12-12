@@ -185,7 +185,7 @@ class Suite(FixtureWatchdog):
     def image_command(self, *args):
         if args and args[0] in ('run', 'exec', 'login'):
             args = (*args[:2], *self.kernel_profile.options, *args[2:])
-        return [self.image, *args] if self.image else [self.runner, 'image', *args]
+        return [self.image or self.runner, *args]
 
     def installed_environment(self, name, store=None):
         if store is None:

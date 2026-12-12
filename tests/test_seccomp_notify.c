@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "seccomp_notify.h"
+#include "notification_result.h"
+#include "received_fds.h"
 #include "pid_namespace.h"
 #include "task_resources.h"
 #include <assert.h>
@@ -15,6 +17,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -49,6 +52,74 @@ static long call(struct md_control_file file,unsigned command,void *data,size_t 
         struct md_control_pending **pending) {
     return file.ops->ioctl_async(file.context,NULL,command,0,data,size,pending);
 }
+struct checked_cut { pid_t receiver; int channel, installed; };
+static void interrupt_delivery(int signo) { (void)signo; }
+static void cancel_installed(void *context,int listener,uint64_t id,int fd) {
+    struct checked_cut *cut=context;
+    assert(cut->installed==-1 && write(cut->channel,&fd,sizeof(fd))==sizeof(fd));
+    cut->installed=fd;
+    assert(!kill(cut->receiver,SIGUSR1));
+    /* EVENT_WAIT: the exact receiver acknowledges EINTR and the installed
+     * file before we attempt the now-stale physical reply. */
+    char byte;
+    assert(read(cut->channel,&byte,1)==1 && byte=='x');
+    assert(!md_notification_retire(listener,id,fd));
+}
+static void checked_delivery_cut(int fixed) {
+    int channel[2],data[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel) && !pipe2(data,O_CLOEXEC));
+    assert(write(data[1],"x",1)==1 && !close(data[1]));
+    struct sock_filter code[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getppid,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF),BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+    struct sock_fprog program={sizeof(code)/sizeof(*code),code};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    int listener=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_NEW_LISTENER,&program);
+    assert(listener>=0);
+    pid_t pid=fork(); assert(pid>=0);
+    if (!pid) {
+        close(channel[0]); close(listener);
+        if (fixed) assert(dup3(channel[1],data[0],O_CLOEXEC)==data[0]);
+        else close(data[0]);
+        struct sigaction action={.sa_handler=interrupt_delivery}; sigemptyset(&action.sa_mask);
+        sigset_t set; sigemptyset(&set); sigaddset(&set,SIGUSR1);
+        assert(!sigaction(SIGUSR1,&action,NULL) && !sigprocmask(SIG_UNBLOCK,&set,NULL));
+        assert(syscall(SYS_getppid)==-1 && errno==EINTR);
+        int fd; char byte;
+        assert(read(channel[1],&fd,sizeof(fd))==sizeof(fd) && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+        assert(read(fd,&byte,1)==1 && !close(fd) && write(channel[1],&byte,1)==1);
+        _exit(0);
+    }
+    close(channel[1]);
+    struct seccomp_notif physical={0},message={0};
+    assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&physical) && physical.pid==(unsigned)pid);
+    struct checked_cut cut={pid,channel[0],-1};
+    struct md_seccomp_notify *q=md_seccomp_notify_new(NULL); assert(q);
+    struct md_control_file file=md_seccomp_notify_control(q);
+    struct md_seccomp_notification_kernel kernel={.listener=listener,.id=physical.id,.borrowed=1,
+        .files=md_fd_origins_new(),.wake_checked=cancel_installed,.wait=&cut};
+    struct md_seccomp_notification *request=NULL;
+    assert(kernel.files && !md_seccomp_notify_begin_kernel(q,pid,NULL,&physical.data,&kernel,&request));
+    struct md_control_pending *p=NULL;
+    assert(!call(file,SECCOMP_IOCTL_NOTIF_RECV,&message,sizeof(message),&p));
+    p->copied(p,0); p->dispose(p); p=NULL;
+    struct md_received_fds *source=NULL;
+    assert(!md_received_fds_reserve(&source,1)); source->fds[source->count++]=data[0];
+    struct md_control_actor actor={.descriptor=source,.descriptor_number=data[0]};
+    struct seccomp_notif_addfd add={.id=message.id,.srcfd=data[0],.newfd=fixed ? (unsigned)data[0] : 0U,
+        .newfd_flags=O_CLOEXEC,.flags=SECCOMP_ADDFD_FLAG_SEND|(fixed ? SECCOMP_ADDFD_FLAG_SETFD : 0)};
+    long result=file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&p);
+    assert(result>=0 && result==cut.installed && (!fixed || result==data[0]));
+    p->dispose(p); p=NULL;
+    assert(file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&p)==-ENOENT && !p);
+    md_seccomp_notify_close(q);
+    struct seccomp_notif_resp saved={0};
+    assert(md_seccomp_notification_result(request,&saved)==1 && saved.val==result && !saved.error);
+    int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    md_received_fds_release(source); md_seccomp_notification_release(request);
+    md_fd_origins_release(kernel.files); md_seccomp_notify_release(q); close(listener); close(channel[0]);
+}
 static void *worker(void *context) {
     struct worker *w=context;
     for (unsigned i=0;i<64;++i) {
@@ -68,6 +139,37 @@ static struct md_pid_identity *identity_in(struct md_pid_namespace *space,pid_t 
     struct md_pid_identity *id=NULL;
     assert(!md_pid_identity_prepare(space,&id));
     assert(!md_pid_identity_publish(id,native,native)); return id;
+}
+static void cancelled_before_receive(void) {
+    struct md_seccomp_notify *q=md_seccomp_notify_new(NULL); assert(q);
+    struct md_control_file file=md_seccomp_notify_control(q);
+    const struct seccomp_data data={.nr=SYS_getpid};
+    struct md_seccomp_notification *first=NULL,*second=NULL,*live=NULL;
+    assert(!md_seccomp_notify_begin(q,101,NULL,&data,&first));
+    assert(file.ops->poll(q)&POLLIN);
+    md_seccomp_notification_release(first);
+    assert(!file.ops->poll(q));
+    assert(!md_seccomp_notify_begin(q,102,NULL,&data,&second));
+    assert(!md_seccomp_notify_begin(q,103,NULL,&data,&live));
+    md_seccomp_notification_release(second);
+    /* A live request wins over stale admissions. Neither cancellation
+     * authorizes POLLIN without a request, or a second delivery of it. */
+    for (unsigned i=0;i<4;++i) {
+        struct md_control_pending *pending=NULL; struct seccomp_notif msg={0};
+        long result=call(file,SECCOMP_IOCTL_NOTIF_RECV,&msg,sizeof(msg),&pending);
+        assert(pending);
+        if (!i) {
+            assert(!result && msg.pid==103);
+            pending->copied(pending,0);
+            md_seccomp_notification_release(live);
+        } else {
+            assert(result==(i<=2 ? -ENOENT : MD_OPERATION_PENDING));
+            assert(!msg.id && !file.ops->poll(q));
+        }
+        pending->dispose(pending);
+    }
+    md_seccomp_notify_close(q); md_seccomp_notify_release(q);
+    puts("PASS queued cancellation: live request first, one ENOENT per withdrawal and no phantom readiness");
 }
 static void notification_pid_views(void) {
     struct md_pid_namespace *parent=md_pid_namespace_new(NULL,NULL);
@@ -96,6 +198,9 @@ static void notification_pid_views(void) {
     struct md_task_resources resources={.pid=inner};
     struct md_control_actor actor={.resources=&resources};
     struct md_control_pending *pending=NULL; struct seccomp_notif received={0};
+    /* The failed copy requeued a live request before its cancellation. */
+    assert(call(file,SECCOMP_IOCTL_NOTIF_RECV,&received,sizeof(received),&pending)==-ENOENT);
+    pending->dispose(pending); pending=NULL;
     assert(file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_RECV,0,
         &received,sizeof(received),&pending)==MD_OPERATION_PENDING);
     resources.pid=other;
@@ -110,6 +215,13 @@ static void notification_pid_views(void) {
 }
 void md_test_seccomp_notify(void) {
     native_path_lifetime();
+    for (int fixed=0;fixed<2;++fixed) {
+        pid_t driver=fork(); assert(driver>=0);
+        if (!driver) { checked_delivery_cut(fixed); _exit(0); }
+        int status; assert(waitpid(driver,&status,0)==driver && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    puts("PASS checked ADDFD_SEND: lost physical reply preserves exact installed FD and rejects replay");
+    cancelled_before_receive();
     notification_pid_views();
     struct md_seccomp_notify *q=md_seccomp_notify_new(NULL); assert(q);
     struct md_seccomp_notification *requests[512]={0};

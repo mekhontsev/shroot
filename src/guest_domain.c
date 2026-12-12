@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
 #include "guest_domain.h"
+#include "host_open.h"
 #include "mount_namespace_internal.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -344,8 +345,7 @@ int md_domain_open_retained(int directory, pid_t caller, const char *path, int f
     }
     struct open_how how = {.flags = (unsigned)flags | O_CLOEXEC,
         .resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS};
-    int fd = syscall(SYS_openat2, directory, path, &how, sizeof(how));
-    return fd < 0 ? -errno : fd;
+    return (int)md_host_open_resolved(directory,path,&how);
 }
 int md_domain_proc_fd_query(int directory, const char *path, int flags) {
     struct stat held, proc;
