@@ -166,6 +166,7 @@ static inline void md_interception_program_build(const struct md_interception_ab
             /* Descriptor admission has no dependency on application prctl
              * policy. The installed chain must admit this exact service site. */
             {admit,SYS_gettid,SECCOMP_RET_USER_NOTIF},
+            {abi->inbox_closed,SYS_close,SECCOMP_RET_ALLOW},
             /* Exact private-helper termination site. Its admitted service
              * policy must not strand the private file table because ordinary
              * guest exit is denied. Guest exits never use this site. */
@@ -378,7 +379,7 @@ static inline void md_interception_program_build(const struct md_interception_ab
     used+=wait_count;
     for (unsigned i=0;i<sizeof(wait_tail)/sizeof(*wait_tail);++i) out->code[used++]=wait_tail[i];
     used+=md_interception_sites(services,sizeof(services)/sizeof(*services),out->code+used);
-    if (abi->ordered_fd_flags)
+    if (abi->range_fallback)
         for (unsigned i=0;i<sizeof(flag_read)/sizeof(*flag_read);++i) out->code[used++]=flag_read[i];
     for (unsigned i=0;i<sizeof(filter)/sizeof(*filter);++i) out->code[used++]=filter[i];
     out->count=used;

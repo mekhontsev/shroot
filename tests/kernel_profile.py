@@ -5,12 +5,13 @@ import shlex
 
 
 class KernelProfile:
-    choices = ('native', 'linux-5.15')
+    default_comparison = ('native', 'linux-5.15')
+    choices = (*default_comparison, 'linux-5.10', 'linux-5.4')
     variable = 'SHROOT_TEST_KERNEL_PROFILE'
     marker = 'SHROOT_KERNEL_PROFILE '
 
     def __init__(self, name=None):
-        self.name = name if name is not None else os.environ.get('SHROOT_TEST_KERNEL_PROFILE', 'native')
+        self.name = name if name is not None else os.environ.get(self.variable, 'native')
         if self.name not in self.choices:
             raise ValueError('Unknown kernel profile: ' + self.name)
         self.options = [] if self.name == 'native' else ['--env', self.variable + '=' + self.name]
@@ -23,28 +24,50 @@ class KernelProfile:
     @classmethod
     def add_argument(cls, parser):
         parser.add_argument('--kernel-profile', choices=cls.choices,
-                            default=os.environ.get('SHROOT_TEST_KERNEL_PROFILE', 'native'),
+                            default=os.environ.get(cls.variable, 'native'),
                             help='Restrict native Shroot owners, not the emulated guest ABI; requires fixture helpers')
 
-    def observe(self, output, required=False):
+    def comparison(self):
+        return ('native', self.name) if self.options else self.default_comparison
+
+    def _records(self, output, required):
         records = []
         for line in output.splitlines():
             if line.startswith(self.marker):
                 record = json.loads(line[len(self.marker):])
-                if record.get('profile') != self.name or record.get('scope') != 'host' or not record.get('verified'):
+                if record.get('profile') != self.name or record.get('scope') != 'host' or record.get('verified') is not True:
                     raise AssertionError('Invalid kernel profile evidence: ' + repr(record))
                 records.append(record)
         if required and self.options and not records:
             raise AssertionError('No verified host kernel profile; a production or unprofiled helper was launched')
+        return records
+
+    def observe(self, output, required=False):
+        records = self._records(output, required)
         self.evidence['launches'].extend(records)
         return records
+
+    def observe_delivery(self, output, mode):
+        prefix = 'SHROOT_FD_DELIVERY '
+        routes = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
+        if len(routes) != 1 or routes[0] not in ('atomic', 'split', 'inbox'):
+            raise AssertionError(f'Expected one FD delivery receipt for {mode}: {routes}')
+        route = routes[0]
+        required = {'linux-5.4': 'inbox', 'linux-5.10': 'split'}.get(self.name)
+        if required and route != required:
+            raise AssertionError(f'{self.name} {mode} did not exercise {required}: got {route}')
+        self.evidence.setdefault('fdDelivery', {})[mode] = route
+        return route
 
     def prepare(self, command, supervisor):
         if self.options:
             output = command([*self.environment, supervisor, '--test-kernel-profile'])
-            records = self.observe(output, required=True)
+            records = self._records(output, required=True)
+            if len(records) != 1:
+                raise AssertionError('Expected one host kernel profile probe')
+            if self.name == 'linux-5.10' and records[0].get('addfdFlagMask') != 2:
+                raise AssertionError('The 5.10 supervisor must reject ADDFD_FLAG_SEND only')
             self.evidence['probe'] = records[0]
-            self.evidence['launches'].clear()
 
     def bind_session(self, command, state):
         assert not state.get('closed') and state.get('ready'), 'Retained session is not ready'

@@ -78,9 +78,8 @@ void md_debugger_child_changed(struct md_debugger *,pid_t);
 int md_debugger_step(struct md_debugger *, pid_t);
 int md_debugger_traced(struct md_debugger *, pid_t);
 pid_t md_debugger_owner(struct md_debugger *, pid_t);
-/* Only the exact stopped debugger request may borrow its inferior's registers.
- * The caller must keep that request parked until the kernel context is restored. */
-int md_debugger_stopped_by(struct md_debugger *, pid_t target, pid_t owner);
+/* A published stop with no pending interrupt. This grants no inspection rights. */
+pid_t md_debugger_stop_owner(struct md_debugger *,pid_t target);
 int md_debugger_running(struct md_debugger *, pid_t target);
 int md_debugger_stop_pending(struct md_debugger *,pid_t);
 int md_debugger_active(struct md_debugger *);

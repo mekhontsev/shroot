@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "launch_identity.h"
+#include "../src/linux_abi.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,7 +19,7 @@ extern long __wrap_syscall(long, long, long, long, long, long, long);
 static long observed[7], returned;
 static unsigned capabilities;
 static char path[128];
-static int native;
+static int native, missing_access;
 long __real_md_raw(long nr, long a, long b, long c, long d, long e, long f) {
     if (native) {
         long result = syscall(nr, a, b, c, d, e, f);
@@ -31,6 +32,7 @@ long __real_md_raw(long nr, long a, long b, long c, long d, long e, long f) {
     }
     long args[] = {nr, a, b, c, d, e, f};
     memcpy(observed, args, sizeof(args));
+    if (missing_access && nr == SYS_faccessat2) return -ENOSYS;
     if (nr == SYS_faccessat) snprintf(path, sizeof(path), "%s", (char *)b);
     return returned;
 }
@@ -44,6 +46,30 @@ long __real_syscall(long nr, ...) {
 }
 static long access_raw(int fd, const char *name, int mode, int flags) {
     return __wrap_md_raw(SYS_faccessat2, fd, (long)name, mode, flags, 0, 0);
+}
+static void optional_access(void) {
+    assert(md_host_identity_admit(MD_HOST_LINUX,1000,1000,1000,1000));
+    returned=0;
+    assert(!access_raw(123,"",X_OK,AT_EMPTY_PATH|MD_AT_EACCESS));
+    assert(observed[0]==SYS_faccessat2);
+    missing_access=1;
+    assert(!access_raw(123,"",X_OK,AT_EMPTY_PATH|MD_AT_EACCESS));
+    assert(observed[0]==SYS_faccessat && !strcmp(path,"/proc/self/fd/123"));
+    returned=-EACCES;
+    assert(__wrap_syscall(SYS_faccessat2,AT_FDCWD,(long)"test",X_OK,MD_AT_EACCESS,0,0)==-1);
+    assert(errno==EACCES && observed[0]==SYS_faccessat && !strcmp(path,"test"));
+    missing_access=0;
+    assert(access_raw(123,"",X_OK,AT_EMPTY_PATH|MD_AT_EACCESS)==-EACCES);
+    assert(observed[0]==SYS_faccessat2);
+    returned=-EPERM;
+    assert(__wrap_syscall(SYS_faccessat2,AT_FDCWD,(long)"test",X_OK,MD_AT_EACCESS,0,0)==-1);
+    assert(errno==EPERM && observed[0]==SYS_faccessat2);
+    missing_access=1; capabilities=1;
+    assert(md_host_identity_admit(MD_HOST_ANDROID,2000,2000,2000,2000));
+    assert(access_raw(AT_FDCWD,"test",R_OK,MD_AT_EACCESS)==-ENOSYS);
+    assert(md_host_identity_admit(MD_HOST_LINUX,0,0,0,0));
+    assert(access_raw(AT_FDCWD,"test",R_OK,MD_AT_EACCESS)==-ENOSYS);
+    capabilities=0; missing_access=0;
 }
 static void native_access(const char *root) {
     char directory[4096];
@@ -60,12 +86,18 @@ static void native_access(const char *root) {
         for (int mode = 0; mode <= 7; ++mode) {
             long result = access_raw(dir, names[i], mode, AT_SYMLINK_NOFOLLOW);
             if (!mode) assert(result == (i == 5 ? -ENOENT : i == 6 ? -ENOTDIR : 0));
-            assert(result == access_raw(dir, names[i], mode, AT_SYMLINK_NOFOLLOW | AT_EACCESS));
+            assert(result == access_raw(dir, names[i], mode, AT_SYMLINK_NOFOLLOW | MD_AT_EACCESS));
 #ifdef __ANDROID__
             if (getuid() == 2000 || getuid() == 0)
 #endif
             {
                 long expected = __real_md_raw(SYS_faccessat2, dir, (long)names[i], mode, AT_SYMLINK_NOFOLLOW, 0, 0);
+                if (expected == -ENOSYS) {
+                    /* The three symlinks themselves have mode 0777. On kernels
+                     * without faccessat2, compare all other names directly. */
+                    expected = i >= 1 && i <= 3 ? 0 :
+                        __real_md_raw(SYS_faccessat, dir, (long)names[i], mode, 0, 0, 0);
+                }
                 if (result != expected)
                     fprintf(stderr, "access %s mode=%d: pinned=%ld faccessat2=%ld\n",
                             names[i], mode, result, expected);
@@ -92,6 +124,7 @@ static void native_access(const char *root) {
     close(dir); assert(!rmdir(directory));
 }
 int main(int argc, char **argv) {
+    optional_access();
     assert(md_host_identity_admit(MD_HOST_LINUX,1000,1000,1000,1000));
     assert(!md_app_uid_active);
     assert(md_host_identity_admit(MD_HOST_LINUX,10123,10123,10123,10123));

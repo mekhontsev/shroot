@@ -3,8 +3,10 @@
 #include "fs_mount_internal.h"
 #include "inode_internal.h"
 #include "fd_messages.h"
+#include "fd_cleanup.h"
 #include "fs_wire.h"
 #include "mount_graph.h"
+#include "statx_abi.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -275,10 +277,30 @@ static void directory_identity(struct md_filesystem *fs) {
     s->identity=previous; md_identity_release(&owner); md_identity_release(&user);
     puts("PASS directory identity pins: live permissions, rename, size, unlink and operation-local lifetime");
 }
+static void base_file_mount_probe(struct md_filesystem *fs) {
+    const char *path="/mnt/probe";
+    int fd=md_inode_create(fs->store,-1,path,0600);
+    assert(fd>=0);
+    for (unsigned by_fd=0;by_fd<=1;++by_fd) {
+        struct md_fs_request q={.operation=by_fd ? MD_FS_FSTAT : MD_FS_STAT,
+            .directory={by_fd ? fd : -1,-1},.path={by_fd ? NULL : path,NULL},.mode=MD_FS_STAT_MOUNT_ROOT};
+        struct md_inode_statistics costs={0};
+        struct md_fs_result out;
+        mdi_cache_invalidate(fs->store);
+        md_inode_measure(fs->store,&costs);
+        md_fs_inode_execute(fs,&q,&out,NULL);
+        md_inode_measure(fs->store,NULL);
+        assert(!out.error && S_ISREG(out.info.mode));
+        assert((out.info.attributes_mask&STATX_ATTR_MOUNT_ROOT) && !(out.info.attributes&STATX_ATTR_MOUNT_ROOT));
+        assert(!costs.path.calls);
+    }
+    assert(!close(fd) && !md_inode_unlink(fs->store,-1,path,0));
+}
 static void empty_views(struct md_inode_store *s) {
     struct md_filesystem fs={.store=s}, copy={.store=s};
     struct md_fs_location root={0}, selected;
     assert(!md_fs_mounts_open(&fs,NULL,0));
+    base_file_mount_probe(&fs);
     pinned_opens(&fs);
     directory_identity(&fs);
     assert(!md_fs_mounts_copy(&fs,&root,&copy.mounts,&selected));
@@ -383,7 +405,7 @@ static void store_custody(const char *base) {
     if (!child) {
         /* Do not mistake inherited copies of the parent's locks for evidence
          * that its message-origin owner still excludes an independent process. */
-        assert(!syscall(SYS_close_range,3U,~0U,0));
+        assert(!md_close_fds_except(3,NULL,0,MD_FD_CLEANUP_RANGES));
         assert(md_inode_store_open_exclusive(upper,&probe)==-EBUSY && !probe);
         assert(md_inode_store_open_exclusive(lower,&probe)==-EBUSY && !probe);
         _exit(0);
@@ -497,6 +519,8 @@ void test_fs_data_reopen(const char *base) {
     assert(!md_fs_mounts_open(&fs,NULL,0));
     int data=md_inode_create(s,-1,"/data-reopen",0600); assert(data>=0 && !close(data));
     data_anchor_reopen(&fs,"/data-reopen",O_CREAT|O_RDONLY,0);
+    /* Without O_CREAT the inode plan transfers its lookup pin to the origin. */
+    data_anchor_reopen(&fs,"/data-reopen",O_RDONLY,0);
     md_fs_mounts_close(&fs); md_inode_store_close(s);
     puts("PASS data reopens: single descriptor, independent guest close and retained origin");
 }

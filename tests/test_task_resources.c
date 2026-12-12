@@ -2,10 +2,11 @@
 #include "linux_abi.h"
 #include "task_resources.h"
 #include "task_registry.h"
+#include "test_registry_peer.h"
 #include "task_status.h"
 #include "process_owner.h"
 #include "mqueue_view.h"
-#include "private_tree.h"
+#include "test_fd_accounting.h"
 #include <assert.h>
 #include "uts_view.h"
 #include <dirent.h>
@@ -138,18 +139,6 @@ static int descriptors(void) {
     int count = 0;
     while (readdir(dir)) count++;
     closedir(dir); return count;
-}
-static void prepare_descriptor_baseline(void) {
-    /* A hosting runtime may admit its table-owned O_PATH return channel on
-     * the first promoted-directory cleanup. Prepare filesystem transport, not
-     * the IPC/resource owners whose exact descriptor balance is measured. */
-    char path[]="md-fd-baseline-XXXXXX"; assert(mkdtemp(path));
-    int parent=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
-    assert(!mkdirat(parent,"child",0700));
-    int fd=openat(parent,"file",O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600); assert(fd>=0);
-    assert(!close(fd) && !unlinkat(parent,"child",AT_REMOVEDIR));
-    fd=openat(parent,"file",O_PATH|O_CLOEXEC); assert(fd>=0);
-    assert(!close(fd) && !close(parent) && !md_private_tree_discard(AT_FDCWD,path));
 }
 static void status_signal_handler(int signal) { (void)signal; }
 static void signal_dispositions(void) {
@@ -388,7 +377,7 @@ static void file_table_snapshot(void) {
     assert(proc.tid==tid && proc.pid==task.pid && proc.cgroup==task.cgroup && !proc.fs && !proc.files);
     md_task_snapshot_release(&proc);
     struct md_fd_origins *files;
-    assert(md_task_registry_files(registry,tid,tid+1,&files)==-EPERM && !files);
+    assert(md_task_registry_files(registry,tid,test_unrelated_peer(tid),&files)==-EPERM && !files);
     assert(md_task_registry_files(registry,tid+1,0,&files)==-ESRCH && !files);
     assert(!md_task_registry_files(registry,tid,tid,&files) && files==task.files);
     md_task_registry_retire(registry,tid,0,&id);
@@ -517,7 +506,7 @@ static void resource_generations(void) {
     assert(!md_task_registry_publish(registry,tid,tid,&id[0],&task[1]));
     assert(!md_task_registry_read(registry,tid,0,&changed));
     assert(changed.owner!=first.owner && changed.files==task[1].files && first.files==task[0].files);
-    assert(md_task_registry_read(registry,tid,tid+1,&denied)==-EPERM && !denied.owner);
+    assert(md_task_registry_read(registry,tid,test_unrelated_peer(tid),&denied)==-EPERM && !denied.owner);
     assert(!md_task_registry_publish(registry,tid,tid,&id[1],&task[1]));
     assert(!md_task_registry_read(registry,tid,0,&second));
     assert(second.owner!=changed.owner && changed.identity.uid.fs==101 && second.identity.uid.fs==102);
@@ -639,7 +628,7 @@ void test_network_tun(void);
 void test_task_registry_exit(void);
 void test_task_mapping(void);
 static void ownership(void) {
-    prepare_descriptor_baseline();
+    md_test_prepare_fd_transfer();
     struct md_identity identity=md_identity_new(0,0);
     struct md_task_resources r; assert(!md_resources_init(&r,NULL));
     struct md_resource_change change;

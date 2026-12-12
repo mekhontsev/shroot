@@ -1,6 +1,7 @@
 #include "epoll_calls.h"
 #include "adapter_buffer.h"
 #include "fs_buffer.h"
+#include "fd_inbox.h"
 #include "raw.h"
 #include "descriptor_capture.h"
 #include "interception.h"
@@ -11,6 +12,18 @@ void md_epoll_frame_begin(struct md_epoll_frame *f) {
     /* The header is input. Task events and park arguments are filled by the
      * producer; only the public output slice can expose event padding. */
     memset(f,0,offsetof(struct md_epoll_frame,events));
+}
+static long accept_loan(struct md_epoll_frame *f) {
+    int inbox=-1;
+    if (f->inbox) {
+        inbox=md_fd_inbox_open(&f->name);
+        if (inbox<0) return inbox;
+    }
+    long result=f->admission.number ? md_guest_buffer_replay(&f->admission)
+        : md_guest_buffer_admit(MD_FS_BUFFER_EPOLL_LOAN);
+    if (inbox<0) return result;
+    if (result<0) { md_fd_inbox_close(inbox); return result; }
+    return md_fd_inbox_receive(inbox,(pid_t)result,(void *)f->receipt);
 }
 long md_epoll_call(long nr,const unsigned long *a) {
     long memory=md_adapter_buffer_take();
@@ -58,8 +71,7 @@ long md_epoll_call(long nr,const unsigned long *a) {
         int copying=result==MD_EPOLL_COPY;
         long copied=0;
         if (loan) {
-            long raw=f->admission.number ? md_guest_buffer_replay(&f->admission)
-                : md_guest_buffer_admit(MD_FS_BUFFER_EPOLL_LOAN);
+            long raw=accept_loan(f);
             copied=raw<0 ? raw : 0;
         }
         if (copying) {

@@ -9,6 +9,12 @@
 
 /* Scalar decoding is shared by stopped-task capture and the task-local adapter.
  * Capturing operands and deciding host boundaries remain their owners' jobs. */
+static inline unsigned md_fs_stat_mode(long nr,unsigned mask) {
+    if (nr!=SYS_statx) return 0;
+    /* statx attributes are independent of the requested fields. A UNIQUE
+     * request can receive an ordinary guest ID, never a global one. */
+    return mask&(STATX_MNT_ID|STATX_MNT_ID_UNIQUE) ? MD_FS_STAT_MOUNT : MD_FS_STAT_MOUNT_ROOT;
+}
 static inline void md_fs_open_parameters(struct md_fs_request *q,unsigned flags,unsigned mode,uint64_t resolve) {
     q->operation=MD_FS_OPEN; q->flags=flags; q->mode=mode; q->resolve=resolve;
     q->attributes.creation_mask=md_open_creates(flags) ? MD_FS_CAPTURE_UMASK : 0;

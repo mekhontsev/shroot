@@ -1,6 +1,7 @@
 """A stopped VM retains serial evidence but cannot qualify its workload."""
 from contextlib import redirect_stdout
-from io import StringIO
+import hashlib
+from io import BytesIO, StringIO
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -27,14 +28,16 @@ class VMObservation(unittest.TestCase):
             host.write_bytes(b'host tools')
             argv = ['vm', work, '--kernel', str(init), '--fixture', str(init), '--host-initramfs', str(host),
                     '--store-snapshot', str(disk), '--accel', 'hvf']
-            with patch.object(vm.sys, 'argv', argv), patch.object(vm, 'fixture_archive', return_value=init) as pack, \
+            with patch.object(vm.sys, 'argv', argv), \
                     patch.object(vm, 'run_vm', return_value=(0, 'PASS kernel contract in VM status=0')) as run, \
-                    patch.object(vm.subprocess, 'run', side_effect=AssertionError('unexpected disk format')), \
+                    patch.object(vm.subprocess, 'run') as pack, \
                     redirect_stdout(self.output):
                 vm.main()
             command, _, _, report, _ = run.call_args.args
-            self.assertEqual(pack.call_args.args[-1], host)
+            pack.assert_called_once()
+            self.assertEqual(pack.call_args.args[0][0], 'cpio')
             self.assertEqual(report['hostInitramfsSha256'], vm.sha256(host))
+            self.assertEqual(report['hostLayers'], [dict(name=host.name, sha256=vm.sha256(host))])
             self.assertEqual(command[command.index('-accel') + 1], 'hvf')
             self.assertEqual(command[command.index('-cpu') + 1], 'host')
             drive = command[command.index('-drive') + 1]
@@ -42,6 +45,23 @@ class VMObservation(unittest.TestCase):
             self.assertIn('snapshot=on', drive.split(','))
             self.assertEqual(disk.read_bytes(), b'original')
             self.assertEqual(report['scratchDisk']['snapshotSha256'], vm.sha256(disk))
+
+    def test_host_layers_keep_order_alignment_and_identity(self):
+        with tempfile.TemporaryDirectory() as work:
+            a, b = Path(work) / 'base.cpio', Path(work) / 'tools.cpio'
+            a.write_bytes(b'abc')
+            b.write_bytes(b'tools')
+            _, options = vm.parse_options([work, '--kernel', 'linux', '--fixture', 'guest',
+                                           '--host-initramfs', str(a), '--host-initramfs', str(b)])
+            output = BytesIO()
+            vm.append_host_layers(output, options.host_initramfs, self.report)
+            payload = b'abc\0tools'
+            self.assertEqual(output.getvalue(), payload + bytes(3))
+            self.assertEqual(self.report['hostInitramfsSha256'], hashlib.sha256(payload).hexdigest())
+            self.assertEqual(self.report['hostLayers'], [dict(name=p.name, sha256=vm.sha256(p)) for p in (a, b)])
+            b.unlink()
+            with self.assertRaises(FileNotFoundError):
+                vm.append_host_layers(BytesIO(), options.host_initramfs, {})
 
     def test_guest_owns_all_arguments_after_boundary(self):
         prefix = ['build', '--kernel', 'linux', '--runtime-rootfs', 'debian.tar.gz']

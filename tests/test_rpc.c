@@ -1604,11 +1604,11 @@ int main(int argc, char **argv) {
         else cursor_confirmation();
         return 0;
     }
-    if (argc==2 && !strcmp(argv[1],"--reply-framing")) {
-        reply_framing(); return 0;
-    }
-    if (argc==2 && !strcmp(argv[1],"--transport")) {
-        md_test_prepare_fd_transfer(); reply_framing(); transport_contract(); return 0;
+    if (argc==2 && (!strcmp(argv[1],"--reply-framing") || !strcmp(argv[1],"--transport"))) {
+        md_test_prepare_fd_transfer();
+        reply_framing();
+        if (!strcmp(argv[1],"--transport")) transport_contract();
+        return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "stress")) {
         CHECK(argv[2][0] == '/' && strlen(argv[2]) < sizeof(root)); strcpy(root, argv[2]);

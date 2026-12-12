@@ -4,6 +4,7 @@
 #include "fs_wire.h"
 #include "interception.h"
 #include "fd_filter.h"
+#include "fd_inbox.h"
 #include "namespace_internal.h"
 #include "raw.h"
 #include <errno.h>
@@ -12,12 +13,16 @@
 #include <sys/resource.h>
 
 extern long md_guest_buffer_control(unsigned, unsigned long, unsigned long);
-long md_guest_channel_result(unsigned purpose,long result) {
-    return result<0 ? md_guest_buffer_control(MD_FS_BUFFER_CHANNEL_SETTLE,purpose,(unsigned long)result) : result;
+long md_guest_channel_result(unsigned purpose,long result,int capture) {
+    int joined=-1;
+    if (result==MD_FD_INBOX_REQUIRED) result=md_guest_channel_inbox(purpose,capture ? &joined : NULL);
+    if (result<0) result=md_guest_buffer_control(MD_FS_BUFFER_CHANNEL_SETTLE,purpose,(unsigned long)result);
+    if (result<0 && joined>=0) md_fd_inbox_close(joined);
+    return result;
 }
 
 static long admit_channel(unsigned purpose) {
-    return md_guest_channel_result(purpose,md_guest_buffer_admit(purpose));
+    return md_guest_channel_result(purpose,md_guest_buffer_admit(purpose),purpose==MD_FS_BUFFER_EXPORT);
 }
 extern long md_guest_open_anchor(int, const char *, int, unsigned, int);
 static long open_anchor(void *context,const char *path,int flags) {
@@ -51,6 +56,10 @@ long md_adapter_receive_fd(struct md_fs_buffer_frame *frame, unsigned flags, uns
     if (!result && frame->receive.number<0) {
         result=admit_channel(MD_FS_BUFFER_IMPORT);
         if (result>=0) result=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_READY,0,0);
+        else if (result==-EMFILE) {
+            long error=md_fd_filter_before_allocation(frame->reply.result.selectors);
+            if (error) result=error;
+        }
     }
     if (!result) result=md_fd_filter_before_allocation(frame->reply.result.selectors);
     if (!result) result=RAW3(recvmsg,frame->receive.number,&receipt->message,
@@ -176,16 +185,21 @@ static long exchange(const struct md_fs_request *q, struct md_fs_response *out,
         }
     }
     if (!result) result=check_channels(frame,md_guest_buffer_control(command,q->operation,0));
-    if (result==MD_FS_BUFFER_EXPORT) {
+    if (result==MD_FS_BUFFER_CURSOR_EXPORT) {
+        long sent=md_fd_inbox_offer(frame->inbox.name,frame->inbox.recipient,q->directory[0]);
+        result=md_guest_buffer_control(MD_FS_BUFFER_SENT,(unsigned long)sent,0);
+    } else if (result==MD_FS_BUFFER_EXPORT) {
         uint64_t request=frame->export.request;
         unsigned mask=frame->export.mask;
         long fd=frame->export.number;
         long sent=-EPROTO;
         if (request && mask && !(mask&~3U)) {
-            if (fd<0) fd=admit_channel(MD_FS_BUFFER_EXPORT);
             struct md_fs_rights rights={0};
+            /* An admitted proc link can select a live slot that wasn't a
+             * numeric operand of the original request. */
             for (unsigned i=0;i<2;++i)
-                if (mask&(1U<<i)) rights.fd[rights.count++]=q->directory[i];
+                if (mask&(1U<<i)) rights.fd[rights.count++]=frame->input.base[i];
+            if (fd<0) fd=admit_channel(MD_FS_BUFFER_EXPORT);
             sent=fd<0 ? fd : md_fs_send((int)fd,&request,sizeof(request),&rights);
             if (sent>=0) sent=sent==sizeof(request) ? 0 : -EIO;
         }

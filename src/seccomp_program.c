@@ -1,4 +1,5 @@
 #include "seccomp_program.h"
+#include "classic_filter.h"
 #include <errno.h>
 #include <linux/audit.h>
 #include <string.h>
@@ -6,7 +7,7 @@
 enum known_inputs { ALL_INPUTS, NUMBER_AND_ARCH, NO_INPUTS };
 static __attribute__((always_inline)) inline int evaluate(const struct sock_fprog *p,
         const struct seccomp_data *call,uint32_t *result,enum known_inputs known) {
-    if (!p || !p->len || p->len > BPF_MAXINSNS || !p->filter || (!call && known!=NO_INPUTS) || !result) return -EINVAL;
+    if (!md_classic_filter_has_code(p) || (!call && known!=NO_INPUTS) || !result) return -EINVAL;
     uint32_t a = 0, x = 0, memory[BPF_MEMWORDS];
     /* The per-slot initialization mask rejects reads before writes; clearing
      * all scratch words on every admission would do no useful work. */

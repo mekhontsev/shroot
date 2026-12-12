@@ -6,6 +6,7 @@
 #include "inode_watch.h"
 #include "inode_internal.h"
 #include "task_registry.h"
+#include "test_registry_peer.h"
 #include "task_resources.h"
 #include "mount_instance.h"
 #include "native_mounts.h"
@@ -13,12 +14,18 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
 #include <linux/openat2.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -377,7 +384,7 @@ static void task_mount_views(const char *base) {
         assert(!strstr(bytes,i ? "/left " : "/right "));
         assert(fs.mounts==views[0].mounts && !fs.native_root && !s->root_id);
     }
-    q.actor=123; q.peer=121; q.operation=MD_FS_OPEN; q.path[0]="/left/value"; q.flags=O_RDONLY; q.mode=0;
+    q.actor=123; q.peer=test_unrelated_peer(120); q.operation=MD_FS_OPEN; q.path[0]="/left/value"; q.flags=O_RDONLY; q.mode=0;
     md_fs_execute(&fs,&q,&out,NULL); assert(out.error==-EPERM);
     assert(!md_task_registry_publish(tasks,125,120,&ids,NULL));
     q.actor=125; q.peer=120;
@@ -425,6 +432,64 @@ static void task_mount_views(const char *base) {
     assert(descriptors()==before);
     puts("PASS task-selected mount views, readonly policy, authenticated snapshots, stale roots and retained lifetime");
 }
+static void empty_path_utimens_error(unsigned error) {
+    struct sock_filter rules[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_utimensat,0,3),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[3])),
+        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,AT_EMPTY_PATH,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|error),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+    struct sock_fprog program={sizeof(rules)/sizeof(*rules),rules};
+    assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
+}
+static void native_timestamps(const char *base,const char *host,const char *store) {
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        unsigned before=descriptors();
+        char source[PATH_MAX],link[PATH_MAX];
+        test_format(source,sizeof(source),"%s/time-source",base);
+        test_format(link,sizeof(link),"%s/time-link",host);
+        int fd=open(source,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0000);
+        assert(fd>=0 && !symlink("value",link));
+        struct stat original,covered,st;
+        assert(!fstat(fd,&original) && !stat(link,&covered));
+        struct md_filesystem fs={0};
+        assert(!md_inode_store_open(store,0,&fs.store));
+        /* A nested mount keeps even the no-follow lookup on the pinned path. */
+        struct md_fs_attachment mounts[]={{host,"/attached",0},{source,"/attached/value",0}};
+        assert(!md_fs_mounts_open(&fs,mounts,2) && !unlink(source));
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        empty_path_utimens_error(EINVAL);
+        struct md_fs_request q={.operation=MD_FS_UTIMENS,.directory={-1,-1},
+            .path={"/attached/time-link"},.attributes={.seconds={0,123456789},.nanos={UTIME_OMIT,42}}};
+        struct md_fs_result r;
+        md_fs_execute(&fs,&q,&r,NULL);
+        assert(!r.error && r.fd==-1 && !fstat(fd,&st) && !st.st_nlink
+            && st.st_mtim.tv_sec==123456789 && st.st_mtim.tv_nsec==42
+            && st.st_atim.tv_sec==original.st_atim.tv_sec && st.st_atim.tv_nsec==original.st_atim.tv_nsec
+            && st.st_uid==original.st_uid && st.st_gid==original.st_gid && st.st_mode==original.st_mode);
+        q.flags=AT_SYMLINK_NOFOLLOW; q.attributes.nanos[1]=43;
+        md_fs_execute(&fs,&q,&r,NULL);
+        assert(!r.error && !lstat(link,&st) && S_ISLNK(st.st_mode)
+            && st.st_mtim.tv_sec==123456789 && st.st_mtim.tv_nsec==43);
+        assert(!stat(link,&st) && st.st_mtim.tv_sec==covered.st_mtim.tv_sec
+            && st.st_mtim.tv_nsec==covered.st_mtim.tv_nsec);
+        q.flags=0; q.attributes.nanos[1]=1000000000;
+        md_fs_execute(&fs,&q,&r,NULL);
+        assert(r.error==-EINVAL);
+        empty_path_utimens_error(EPERM);
+        q.attributes.nanos[1]=44;
+        md_fs_execute(&fs,&q,&r,NULL);
+        assert(r.error==-EPERM && !fstat(fd,&st) && st.st_mtim.tv_nsec==42);
+        close(fd); md_fs_mounts_close(&fs); md_inode_store_close(fs.store);
+        assert(descriptors()==before); _exit(0);
+    }
+    int status;
+    /* EVENT_WAIT: isolated timestamp policy completes; the runner bounds failure. */
+    assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    puts("PASS native timestamps: unlinked bind, retained symlink, omitted atime and host denial");
+}
 static void native_attributes(const char *base) {
     char host[PATH_MAX],path[PATH_MAX],store[PATH_MAX],data[512],before[512],after[512];
     test_format(host,sizeof(host),"%s/xattr-host",base); assert(!mkdir(host,0700));
@@ -466,6 +531,7 @@ static void native_attributes(const char *base) {
         && !memcmp(before,after,(size_t)label));
     close(fd); md_fs_mounts_close(&fs); md_inode_store_close(s);
     puts("PASS host bind attributes: filtered size, exact buffer, path/FD parity and untouched host labels");
+    native_timestamps(base,host,store);
 }
 int main(int argc, char **argv) {
     if (argc==3 && !strcmp(argv[1],"--mount-lifetimes")) {

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <asm/ptrace.h>
 #include "../src/event_wait.h"
+#include "../src/notification_id.h"
 #include "../src/watch_queue.h"
 #include <elf.h>
 #include <errno.h>
@@ -312,7 +313,7 @@ static void run(enum mode mode, const char *name) {
                 CHECK(phase == IDLE);
                 if (!native_mode(mode)) {
                     CHECK(pending);
-                    CHECK(ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &pending) < 0 && errno == ENOENT);
+                    CHECK(md_notification_validate(listener,pending)==-ENOENT);
                 }
                 pending = 0; interrupted_count++; resume(PTRACE_CONT, signal);
             } else { fprintf(stderr, "unexpected phase=%d event=%u signal=%d\n", phase, event, signal); CHECK(0); }

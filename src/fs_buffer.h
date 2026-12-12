@@ -47,7 +47,7 @@ enum md_fs_buffer_transfer { MD_FS_BUFFER_NO_FD, MD_FS_BUFFER_ANCHOR, MD_FS_BUFF
     MD_FS_BUFFER_TASK_PATH, MD_FS_BUFFER_CALLER_OPEN, MD_FS_BUFFER_REPLAY_ADDFD, MD_FS_BUFFER_CHECKED_ADDFD };
 enum { MD_FS_BUFFER_EXPORT=2, MD_FS_BUFFER_IMPORT=3, MD_FS_BUFFER_CHANNEL_CHECK=4,
     MD_FS_BUFFER_IPC_ADMIT=5, MD_FS_BUFFER_RESULT_ADMIT=6, MD_FS_BUFFER_EPOLL_ADMIT=7,
-    MD_FS_BUFFER_EPOLL_LOAN=8 };
+    MD_FS_BUFFER_EPOLL_LOAN=8, MD_FS_BUFFER_CURSOR_EXPORT=9 };
 struct md_fs_buffer_input {
     int base[2];
     unsigned flags, mode, capacity, value_size;
@@ -73,7 +73,10 @@ struct md_fs_buffer_frame {
     unsigned source_flags;
     unsigned source_verify;
     uint64_t source_device, source_inode;
-    struct { uint64_t request; unsigned mask; int number; } export;
+    union {
+        struct { uint64_t request; unsigned mask; int number; } export;
+        struct { uint64_t name; int recipient; } inbox;
+    };
     char source[64+NAME_MAX];
     struct { uint64_t token; int number; unsigned mapped; } receive;
     struct { unsigned count; enum md_received_source source; int index[253]; } rights;

@@ -79,6 +79,7 @@ extern unsigned calls;
 extern struct denial denials[64];
 extern int result, signal_fd;
 extern int listener;
+int startup_listener(pid_t pid,int offered,int *peer);
 extern int split_fd_delivery;
 extern const char *direct_root;
 extern int fd_ready;
@@ -125,6 +126,7 @@ extern unsigned identity_changes;
 
 void retry_clear(struct thread *t, enum retry_kind kind);
 void retry_wait(struct thread *t, enum retry_kind kind);
+void retry_buffer_slot(struct thread *,enum retry_kind,struct md_interception_buffers *,enum md_buffer_partition);
 void cleanup(void);
 _Noreturn void fail(const char *what, const char *file, int line);
 void adapter_progress(void);

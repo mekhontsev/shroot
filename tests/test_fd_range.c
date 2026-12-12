@@ -7,6 +7,7 @@
 #include "raw.h"
 #include "task_descriptor.h"
 #include "task_status.h"
+#include "test_private_files.h"
 #include "test_range_peer.h"
 #include <assert.h>
 #include <errno.h>
@@ -19,20 +20,24 @@
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 static struct md_fd_range_page page;
-static unsigned first,last,pages,leases;
+static unsigned first,last,pages,leases,error_page=2;
 static int denied=-1,command,read_error,deny_detach,deny_allocation,deny_select;
+static int take_error,close_error,late_close;
+static unsigned close_calls,range_splits,file_splits;
 static unsigned allocations;
 static unsigned interrupt_probes;
 static int observed_fd=-1;
+static int reuse_closed=-1;
 static unsigned observations;
 static int only_poll=-1;
 static int shared;
 static int grant_turn,turn,turns,fill=-1;
-static int split_slot=-1,split_done;
+static int split_slot=-1,split_done,split_retry;
 static int observer_reply;
 static unsigned observed_slots,capacity_queries;
 static struct md_fd_range_archive *archive;
@@ -42,7 +47,7 @@ static int pending_fd,pending_client,pending_receipt[2];
 static int resolving_stage;
 static unsigned set_attempts;
 
-struct split_probe { int go[2],done[2],drop; };
+struct split_probe { int go[2],done[2],kept,drop; };
 static void exchange_byte(int fd,int send) {
     char token='x';
     ssize_t n;
@@ -52,16 +57,19 @@ static void exchange_byte(int fd,int send) {
 static int split_files(void *arg) {
     struct split_probe *p=arg;
     exchange_byte(p->go[0],0);
-    assert(!syscall(SYS_close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE));
+    assert(!md_test_private_fd_table());
     assert(!close(p->drop));
     exchange_byte(p->done[1],1);
     exchange_byte(p->go[0],0);
+    assert(fcntl(p->kept,F_GETFD)==FD_CLOEXEC);
+    assert(fcntl(p->drop,F_GETFD)==-1 && errno==EBADF);
     return 0;
 }
 static void observe_split(int first_fd,int last_fd) {
     struct split_probe p;
     int kept=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,last_fd+1);
     assert(kept>last_fd);
+    p.kept=kept;
     p.drop=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,kept+1);
     assert(p.drop>kept && !pipe2(p.go,O_CLOEXEC) && !pipe2(p.done,O_CLOEXEC));
     void *stack=malloc(65536); assert(stack);
@@ -71,22 +79,49 @@ static void observe_split(int first_fd,int last_fd) {
     struct md_fd_range_reader reader={0};
     assert(!md_fd_range_reader_read(&reader,child,first_fd,p.drop,0,&out) && out.next && out.count);
     int observed=reader.directory;
+    int previous=out.numbers[out.count-1];
+    int64_t cursor=out.next;
     /* EVENT_WAIT: the target has detached and removed its marker; its old
      * table remains live in this process. The fixture runner bounds the wait. */
     exchange_byte(p.go[1],1); exchange_byte(p.done[0],0);
     assert(!close(kept) && fcntl(p.drop,F_GETFD)==FD_CLOEXEC);
+    /* Hold one real right in flight. The directory cursor already exists:
+     * continuing it must not require the reader to send another right. */
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))]={0};
+    struct iovec byte={(void *)"x",1};
+    struct msghdr message={.msg_iov=&byte,.msg_iovlen=1,
+        .msg_control=control,.msg_controllen=sizeof(control)};
+    struct cmsghdr *right=CMSG_FIRSTHDR(&message);
+    *right=(struct cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,.cmsg_len=CMSG_LEN(sizeof(int))};
+    memcpy(CMSG_DATA(right),&p.drop,sizeof(p.drop));
+    assert(sendmsg(pair[0],&message,MSG_NOSIGNAL)==1);
     struct rlimit original,full;
     assert(!getrlimit(RLIMIT_NOFILE,&original)); full=original; full.rlim_cur=0;
     assert(!setrlimit(RLIMIT_NOFILE,&full));
-    int result=md_fd_range_reader_read(&reader,child,first_fd,p.drop,out.next,&out);
+    out=(struct md_fd_range_page){0};
+    int result=md_fd_range_reader_read(&reader,child,first_fd,p.drop,cursor,&out);
     assert(!reader.actor && fcntl(observed,F_GETFD)<0 && errno==EBADF);
     assert(!setrlimit(RLIMIT_NOFILE,&original));
+    assert(!close(pair[0]) && !close(pair[1]));
+    if (result || out.next || !out.count || out.numbers[out.count-1]!=kept) {
+        /* Compare a fresh view of just the markers while the child still
+         * holds its private table. It cannot replace the original result. */
+        struct md_fd_range_page fresh={0};
+        int check=md_fd_range_reader_read(&reader,child,kept,p.drop,0,&fresh);
+        md_fd_range_reader_close(&reader);
+        fprintf(stderr,"continued FD range after split: pid=%d dir=%d previous=%d cursor=%lld "
+            "kept=%d drop=%d result=%d next=%lld count=%u last=%d fresh=%d count=%u last=%d\n",
+            child,observed,previous,(long long)cursor,kept,p.drop,result,(long long)out.next,
+            out.count,out.count ? out.numbers[out.count-1] : -1,
+            check,fresh.count,fresh.count ? fresh.numbers[fresh.count-1] : -1);
+    }
     exchange_byte(p.go[1],1);
     int status;
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
     free(stack);
     assert(!close(p.drop) && !close(p.go[0]) && !close(p.go[1]) && !close(p.done[0]) && !close(p.done[1]));
-    if (result) fprintf(stderr,"continued FD range after split: %d\n",result);
     assert(!result && !out.next && out.count && out.numbers[out.count-1]==kept);
 }
 
@@ -194,12 +229,25 @@ long md_guest_buffer_control(unsigned op,unsigned long cursor,unsigned long extr
     page.slots=observed_slots;
     if (observer_reply) return observer_reply;
     if (shared && !(turn && split_slot>=0)) return MD_FD_RANGE_SHARED;
-    if (++pages==2 && read_error) return read_error;
+    if (++pages==error_page && read_error) {
+        if (reuse_closed>=0) {
+            assert(fcntl(reuse_closed,F_GETFD)==-1 && errno==EBADF);
+            assert(dup3(STDERR_FILENO,reuse_closed,0)==reuse_closed);
+        }
+        return read_error;
+    }
     return md_fd_range_reader_read(&range,getpid(),first,last,(int64_t)cursor,&page);
 }
+long md_adapter_buffer_take(void) {
+    assert(!leases);
+    if (take_error) return -take_error;
+    leases=1; pages=0;
+    return (long)&page;
+}
 struct md_adapter_input md_adapter_buffer_begin(unsigned op,unsigned long cursor) {
-    assert(!leases++ && !cursor);
-    pages=0;
+    assert(!cursor);
+    long address=md_adapter_buffer_take();
+    if (address<0) return (struct md_adapter_input){.value=address};
     return (struct md_adapter_input){md_guest_buffer_control(op,cursor,0),&page};
 }
 long __real_md_raw(long,long,long,long,long,long,long);
@@ -219,13 +267,29 @@ long __wrap_md_raw(long nr,long a,long b,long c,long d,long e,long f) {
     }
     if (nr==SYS_fcntl && a==observed_fd && b==F_GETFD) ++observations;
     if (nr==SYS_fcntl && a==denied && b==command) return -EACCES;
-    if (nr==SYS_close_range && deny_detach) return -EPERM;
-    if (nr==SYS_close_range && split_slot>=0) {
-        assert(turn && !split_done && a==UINT_MAX && b==UINT_MAX && c==CLOSE_RANGE_UNSHARE);
-        /* A publication in the gap between enumeration and copy must
-         * appear in both tables, but be marked in only one. */
-        assert(dup3(STDERR_FILENO,split_slot,0)==split_slot);
+    if (nr==SYS_close && a==denied && close_error) {
+        assert(!close_calls++);
+        if (late_close) {
+            assert(!__real_md_raw(nr,a,b,c,d,e,f));
+            assert(dup3(STDERR_FILENO,(int)a,0)==a);
+        }
+        return -close_error;
+    }
+    if (deny_detach && (nr==SYS_close_range || nr==SYS_unshare)) {
+        if (nr==SYS_close_range) ++range_splits;
+        else { assert(a==CLONE_FILES); ++file_splits; }
+        return -EPERM;
+    }
+    if (split_slot>=0 && (nr==SYS_close_range || nr==SYS_unshare)) {
+        assert(turn && !split_done);
+        if (nr==SYS_close_range) {
+            assert(!split_retry && a==UINT_MAX && b==UINT_MAX && c==CLOSE_RANGE_UNSHARE);
+            /* Publish once between enumeration and copy, including when
+             * ENOSYS sends the actual split through unshare(CLONE_FILES). */
+            assert(dup3(STDERR_FILENO,split_slot,0)==split_slot);
+        } else assert(split_retry && a==CLONE_FILES);
         long result=__real_md_raw(nr,a,b,c,d,e,f);
+        split_retry=nr==SYS_close_range && result==-ENOSYS;
         if (!result) { split_done=1; shared=0; }
         return result;
     }
@@ -318,10 +382,15 @@ static int split_attempt(void *arg) {
      * into a failed operation. The private walk can use local slots. */
     read_error=test>=3 ? -EIO : 0;
     deny_select=test==4 ? ENOMEM : 0;
-    long result=md_guest_range_mark(first,last,1);
-    assert(!leases && !turn && !range.actor);
+    if (test==5) {
+        /* Two admission pages, then lose the second private page. */
+        error_page=4; observed_fd=(int)first; observations=0;
+    }
+    long result=md_guest_range_mark(first,last,MD_RANGE_SPLIT_NATIVE);
+    assert(!leases && !turn && !range.actor && !split_retry);
     assert(result==(test==0 ? -EACCES : test==1 ? -EPERM : 0));
     assert(split_done==(test>=2));
+    if (test==5) assert(pages==4 && observations==2);
     int flags=split_done ? FD_CLOEXEC : 0;
     assert(fcntl(first,F_GETFD)==flags && fcntl(last,F_GETFD)==flags);
     if (split_done) assert(fcntl(split_slot,F_GETFD)==FD_CLOEXEC);
@@ -334,7 +403,11 @@ static void shared_split_journal(void) {
     int lo=fcntl(STDERR_FILENO,F_DUPFD,32); assert(lo>=32);
     first=lo;
     split_slot=fcntl(lo,F_DUPFD,lo+1); assert(split_slot>lo && !close(split_slot));
-    for (int test=0;test<5;++test) {
+    for (int test=0;test<6;++test) {
+        int extra[sizeof(page.numbers)/sizeof(*page.numbers)];
+        if (test==5) for (unsigned i=0;i<sizeof(extra)/sizeof(*extra);++i) {
+            extra[i]=fcntl(lo,F_DUPFD,split_slot+1); assert(extra[i]>split_slot);
+        }
         /* Cross an empty scan block with neither a directory, FDSize nor
          * probe storage after the copy. A high file still needs its flag. */
         int hi=fcntl(lo,F_DUPFD,test==4 ? split_slot+512 : split_slot+1); assert(hi>split_slot);
@@ -350,6 +423,8 @@ static void shared_split_journal(void) {
             assert(!fcntl(hi,F_GETFD) && !fcntl(split_slot,F_GETFD));
             assert(!close(hi) && !close(split_slot));
         }
+        if (test==5) for (unsigned i=0;i<sizeof(extra)/sizeof(*extra);++i)
+            assert(!fcntl(extra[i],F_GETFD) && !close(extra[i]));
     }
     split_slot=-1;
     assert(!close(lo)); free(stack);
@@ -378,7 +453,7 @@ static void *private_thread_capacity(void *arg) {
     int self=(int)syscall(SYS_gettid),leader=*(int *)arg;
     long shared_slots=md_task_fd_capacity(leader);
     assert(self!=leader && shared_slots>0 && md_task_fd_capacity(self)==shared_slots);
-    assert(!syscall(SYS_close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE));
+    assert(!md_test_private_fd_table());
     int high=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,(int)shared_slots);
     assert(high>=shared_slots && md_task_fd_capacity(self)>high);
     assert(md_task_fd_capacity(leader)==shared_slots && !close(high));
@@ -398,7 +473,7 @@ static void journal_pressure(int ordered) {
         archived_pages=archive_reads=0; deny_page=trial==0 ? 2 : 0;
         deny_load=trial==3 ? 2 : 0;
         denied=trial==1 ? fds[COUNT-3] : -1; command=F_SETFD; deny_detach=trial==2;
-        assert(md_guest_range_mark(first,last,deny_detach)==expected[trial]);
+        assert(md_guest_range_mark(first,last,deny_detach ? MD_RANGE_SPLIT_NATIVE : MD_RANGE_KEEP)==expected[trial]);
         assert(!leases && !archive && !turn && archived_pages>=2 && (trial ? archive_reads>=2 : !archive_reads));
         for (unsigned i=0;i<COUNT;i++) {
             int marked=!(i%3) || (!expected[trial] && i>0 && i<COUNT-1);
@@ -431,7 +506,7 @@ static void observed_capacity(void) {
     assert(!md_guest_range_mark(observed_slots,UINT_MAX,0));
     assert(capacity_queries==1);
     assert(md_guest_range_mark(observed_slots-1,UINT_MAX,0)==-EOPNOTSUPP);
-    assert(md_guest_range_mark(observed_slots,UINT_MAX,1)==-EOPNOTSUPP);
+    assert(md_guest_range_mark(observed_slots,UINT_MAX,MD_RANGE_SPLIT_NATIVE)==-EOPNOTSUPP);
     assert(capacity_queries==2);
     assert(!md_guest_range_mark(observed_slots,observed_slots,0));
     assert(md_guest_range_mark((unsigned)lo+1,(unsigned)lo+1,0)==-EACCES);
@@ -442,6 +517,45 @@ static void observed_capacity(void) {
     observed_slots=0; observer_reply=deny_select=0;
     assert(!leases && !close(lo) && !close(hi));
     puts("PASS FD table capacity: bounded private scan above NOFILE and shared no-op without detaching");
+}
+static void close_failures(int second) {
+    deny_detach=1; range_splits=file_splits=0;
+    take_error=ENOMEM;
+    assert(md_guest_range_close(first,last,1)==-ENOMEM && !leases && !file_splits && !range_splits);
+    take_error=0;
+    assert(md_guest_range_close(first,last,1)==-EPERM && !leases && !pages);
+    assert(file_splits==1 && !range_splits);
+    assert(md_guest_range_mark(first,last,MD_RANGE_SPLIT_FILES)==-EPERM && !leases);
+    assert(file_splits==2 && !range_splits);
+    assert(md_guest_range_mark(first,last,MD_RANGE_SPLIT_NATIVE)==-EPERM && !leases);
+    assert(file_splits==2 && range_splits==1);
+    deny_detach=0;
+
+    int fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,(int)last+1); assert(fd>(int)last);
+    denied=fd;
+    const int errors[]={ENOSYS,EPERM,EACCES,ENOMEM,EINTR,EIO,ENOSPC,EDQUOT};
+    for (unsigned i=0;i<sizeof(errors)/sizeof(*errors);++i) {
+        close_calls=0; close_error=errors[i]; late_close=i>=4;
+        assert(md_guest_range_close(fd,fd,0)==(late_close ? 0 : -close_error));
+        assert(close_calls==1 && fcntl(fd,F_GETFD)==(late_close ? 0 : FD_CLOEXEC));
+    }
+    assert(!close(fd));
+    /* A slot failure after a successful close is not an observer failure. */
+    denied=second; close_calls=late_close=0; close_error=ENOMEM;
+    assert(md_guest_range_close(first,last,0)==-ENOMEM && close_calls==1 && !leases);
+    assert(fcntl(first,F_GETFD)==-1 && errno==EBADF && fcntl(second,F_GETFD)>=0);
+    assert(dup3(STDERR_FILENO,(int)first,O_CLOEXEC)==(int)first);
+    denied=-1; close_error=0;
+}
+static void close_suffix(const int *fds,unsigned count,int error) {
+    /* Lose directory access after page one, with a new file in a consumed
+     * slot and a hole in the unvisited suffix. Only the suffix may be scanned. */
+    assert(!close(fds[count-3]));
+    reuse_closed=fds[1]; read_error=error;
+    assert(!md_guest_range_close(first,last,0) && pages==2 && !leases && !range.actor);
+    assert(!fcntl(reuse_closed,F_GETFD));
+    for (unsigned i=2;i<count-1;++i) assert(fcntl(fds[i],F_GETFD)==-1 && errno==EBADF);
+    assert(!close(fds[0]) && !close(reuse_closed) && !close(fds[count-1]));
 }
 int main(void) {
     enum { SLOTS=150 };
@@ -476,7 +590,7 @@ int main(void) {
         denied=stage==1 || stage==2 ? fds[SLOTS-2] : -1;
         command=stage==1 ? F_GETFD : F_SETFD;
         deny_detach=stage==3;
-        long result=md_guest_range_mark(first,last,deny_detach);
+        long result=md_guest_range_mark(first,last,deny_detach ? MD_RANGE_SPLIT_NATIVE : MD_RANGE_KEEP);
         long expected=stage==0 ? -EIO : stage<3 ? -EACCES : deny_detach ? -EPERM : 0;
         if (result!=expected) fprintf(stderr,"range stage %d result %ld expected %ld pages %u\n",stage,result,expected,pages);
         assert(result==expected);
@@ -528,7 +642,7 @@ int main(void) {
     long full_error=md_guest_range_mark(first,last,0);
     int preserved=fcntl(fds[3],F_GETFD);
     denied=-1;
-    long full_mark=md_guest_range_mark(first,last,1);
+    long full_mark=md_guest_range_mark(first,last,MD_RANGE_SPLIT_NATIVE);
     assert(!setrlimit(RLIMIT_NOFILE,&original));
     if (full_error!=-EACCES || full_mark)
         fprintf(stderr,"private mark with full observer: rollback=%ld mark=%ld\n",full_error,full_mark);
@@ -553,9 +667,18 @@ int main(void) {
     assert(!md_guest_range_mark(1U<<30,UINT_MAX,0) && !allocations);
     assert(!interrupt_probes);
     assert(md_guest_range_mark(fds[3],UINT_MAX,0)==-EOPNOTSUPP);
-    assert(md_guest_range_mark(1U<<30,UINT_MAX,1)==-EOPNOTSUPP);
+    assert(md_guest_range_mark(1U<<30,UINT_MAX,MD_RANGE_SPLIT_NATIVE)==-EOPNOTSUPP);
     assert(!leases);
     assert(dup3(STDERR_FILENO,hole,0)==hole);
-    for (unsigned i=0;i<SLOTS;++i) assert(!close(fds[i]));
     puts("PASS private range: multiple pages, unchanged edges, exact rollback and allocation by changed slots");
+
+    shared=deny_allocation=0; only_poll=-1;
+    close_failures(fds[2]);
+    for (unsigned i=0;i<SLOTS;++i) assert(fcntl(fds[i],F_GETFD)>=0);
+    pid_t child=fork(); assert(child>=0);
+    if (!child) { close_suffix(fds,SLOTS,-EIO); _exit(0); }
+    int status;
+    assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    close_suffix(fds,SLOTS,MD_FD_RANGE_NO_DIRECTORY);
+    puts("PASS plain close_range: denied split preserves files, fallback never recloses a reused slot");
 }

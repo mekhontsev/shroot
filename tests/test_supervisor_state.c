@@ -4,6 +4,7 @@
 #include "../src/supervisor.c"
 #undef main
 #include "test_capabilities.h"
+#include "notification_id.h"
 #include "../src/supervisor_identity.c"
 #include "../src/supervisor_signals.c"
 #include "../src/supervisor_seccomp.c"
@@ -332,6 +333,17 @@ static void terminal_observation_idempotent(void) {
     assert(task.debug.options==PTRACE_O_TRACEEXIT && !task.trace_options_dirty);
     observation_error=0;
     assert(!debugger_options(task.pid,0) && !task.debug.options);
+    struct task_action active={.actor=&task,.remote=1};
+    task.debug.options=PTRACE_O_TRACEEXIT;
+    task.kernel_stopped=0;
+    task_action_execution=&active;
+    unsigned updates=observation_updates;
+    assert(!debugger_options(task.pid,0) && task.trace_options_dirty && !task.debug.options);
+    resume_signal(task.pid,0,NULL,0);
+    assert(active.abandoned_stop && observation_updates==updates && !task.interrupt_pending);
+    task_action_execution=NULL;
+    task.kernel_stopped=1;
+    assert(!task_trace_options(&task) && observation_updates==updates+1 && !task.trace_options_dirty);
     observation_extra=PTRACE_O_TRACEEXIT;
     checkpoints.trace=checkpoint_native_trace;
     thread_index[task.pid%THREAD_BUCKETS]=NULL;
@@ -770,6 +782,17 @@ static void group_listen_publication(void) {
     }
     debugger=saved;
     puts("PASS group-stop publication: native and guest-debugger LISTEN wake the real parent after admission");
+}
+static void with_buffer_wakeup(void (*test)(void)) {
+    int saved=fd_ready;
+    assert(!fd_wakeup);
+    fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+    assert(fd_ready>=0 && !md_resource_wakeup_create(fd_ready,&fd_wakeup));
+    test();
+    uint64_t count=0;
+    assert(read(fd_ready,&count,sizeof(count))==sizeof(count) && count==1);
+    md_resource_wakeup_release(fd_wakeup); fd_wakeup=NULL;
+    close(fd_ready); fd_ready=saved;
 }
 static void private_wait_buffer_cancel(void) {
     struct thread t={.pid=123,.memory=md_memory_new()};
@@ -3251,10 +3274,10 @@ static void queued_actions(void) {
     assert(!task_action_queue.lists[0].first && !task_action_queue.lists[1].first);
     puts("PASS action queue: no population scan, blocked retry, cancellation, deferred insertion and detached teardown");
 }
+static struct user_pt_regs readiness_returned;
 static long readiness_return_trace(int request,pid_t pid,void *address,void *data) {
     assert(request==PTRACE_SETREGSET && pid==123 && (uintptr_t)address==NT_PRSTATUS);
-    struct user_pt_regs *regs=((struct iovec *)data)->iov_base;
-    assert((long)regs->regs[0]==MD_EPOLL_NATIVE);
+    readiness_returned=*(struct user_pt_regs *)((struct iovec *)data)->iov_base;
     errno=ESRCH; return -1;
 }
 static void readiness_admission_order(void) {
@@ -3277,6 +3300,7 @@ static void readiness_admission_order(void) {
     checkpoints.trace=checkpoint_native_trace;
     thread_index[t.pid%THREAD_BUCKETS]=NULL;
     assert(prior.done && !prior.files.table && t.resume_lost);
+    assert((long)readiness_returned.regs[0]==MD_EPOLL_NATIVE);
     assert(md_fd_admission_prepare(activation.admission)==1);
     assert(!t.retries[0].mask && !t.retries[1].mask);
     readiness_activation=NULL;
@@ -3307,6 +3331,24 @@ static void readiness_deferred_peer(void) {
     peer.descriptors.selector=group; peer.resources.files=files; peer.entry.execution=&channel;
     assert(entry_has_guest_receipt(&peer));
     threads=&peer;
+    /* A task-affine source capture can finish over the channel even when
+     * classification began at a stop. Its receipt has no machine frame. */
+    t.descriptors.selector=group;
+    t.entry.execution=t.entry.control=&channel;
+    struct user_pt_regs receipt={.pc=0x7890,.regs={MD_BUFFER_EPOLL_CAPTURE_SENT}};
+    t.fs.request=control_description(&receipt);
+    policy_installer=&peer;
+    debug_stop_reply=&channel; debug_reply_outcome=MD_ENTRY_NEEDS_STOP; debug_reply_value=0;
+    readiness_start(&t);
+    assert(!debug_stop_reply && !t.action && t.entry.stop.reason==MD_CONTEXT_DESCRIPTOR);
+    readiness_start(&t);
+    assert(!t.action && t.entry.stop.resume);
+    buffer_control(&t,&t.fs.request,&receipt);
+    assert(t.action && !t.entry.stop.resume && t.action->continuation.pc==receipt.pc
+        && o.continuation.pc==receipt.pc && !t.resume_lost);
+    task_action_discard(&t); retry_clear(&t,RETRY_TASK_ACTION);
+    policy_installer=NULL;
+    t.descriptors.selector=NULL; t.entry.execution=NULL;
     /* A peer is already in its adapter. It must install before returning
      * to the guest, but its file operation may need the held table first. */
     readiness_start(&t);
@@ -3321,6 +3363,18 @@ static void readiness_deferred_peer(void) {
     md_fd_selector_release(group); md_fd_origins_release(files); md_control_epoll_release(queue);
     close(fd_ready); fd_ready=saved_fd;
     puts("PASS readiness admission: pending guest receipt protects peer without claiming an installed selector");
+}
+static void readiness_private_capture_receipt(void) {
+    struct readiness_owner o={.loans={{.number=-1},{.number=-1}},.continuation={.pc=0x1004}};
+    struct thread t={.pid=123,.phase=DISPATCHING,.readiness=&o};
+    t.fs.registers=(struct user_pt_regs){.pc=0x2004,.regs={MD_BUFFER_EPOLL_CAPTURE_SENT}};
+    thread_index[t.pid%THREAD_BUCKETS]=&t;
+    checkpoints.trace=readiness_return_trace;
+    readiness_capture_private(&t,(struct md_task_helper_result){.value=-EIO,.descriptor=-1});
+    checkpoints.trace=checkpoint_native_trace;
+    thread_index[t.pid%THREAD_BUCKETS]=NULL;
+    assert(o.done && (long)readiness_returned.regs[0]==-EIO && readiness_returned.pc==0x2004);
+    puts("PASS private epoll capture: reply uses the promoted capture receipt");
 }
 static unsigned readiness_cancel_step;
 static struct user_pt_regs readiness_before_call;
@@ -3608,6 +3662,11 @@ static void readiness_signal_return(void) {
     t.memory_op.svc_pool=&pool;
     assert(!task_action_borrowable(&t,NULL));
     t.memory_op.svc_pool=NULL;
+    /* A native waiter owns its syscall exit, but no descriptor turn. */
+    t.phase=NATIVE_WAIT;
+    assert(task_action_borrowable(&t,NULL));
+    t.kernel_stopped=1; assert(!task_action_borrowable(&t,NULL));
+    t.kernel_stopped=0;
     const enum phase parked[]={WATCH_READ,IPC_WAITING,SOCKET_WAITING,FILE_WAITING,
         CONTROL_WAITING,CLOSE_WAITING,EPOLL_WAIT};
     for (unsigned i=0;i<sizeof(parked)/sizeof(*parked);++i) {
@@ -7152,6 +7211,87 @@ static int debugger_index_interrupt(pid_t pid) { (void)pid; return debugger_inde
 static void debugger_index_resume(pid_t pid,int signal,const struct md_signal_origin *origin,int delivery) {
     (void)pid; (void)origin; (void)delivery; assert(!signal);
 }
+enum { INFERIOR_THREAD=MODEL_TID+1, TRACER_THREAD=MODEL_TID+2, ORIGINAL_PARENT=MODEL_TID+3 };
+static pid_t inferior_parent;
+static int terminal_notices,terminal_wakes;
+static int inferior_test_parent(pid_t pid) {
+    assert(pid==MODEL_TID || pid==INFERIOR_THREAD);
+    return inferior_parent;
+}
+static int inferior_test_group(pid_t pid) {
+    if (pid==TRACER_THREAD) return getpid();
+    return pid==INFERIOR_THREAD ? MODEL_TID : pid;
+}
+static void inferior_notice(pid_t pid) { assert(pid==TRACER_THREAD); ++terminal_notices; }
+static void inferior_wake(pid_t pid) { assert(pid==getpid()); ++terminal_wakes; }
+static int inferior_children(pid_t pid,const struct seccomp_data *call,pid_t **candidates,size_t *count) {
+    assert(pid==getpid() && call->nr==SYS_wait4);
+    if ((pid_t)call->args[0]!=-1) return 0;
+    /* A sibling reaps the creator while the first filtered probe is in flight. */
+    *candidates=malloc(sizeof(**candidates)); assert(*candidates);
+    **candidates=inferior_parent==pid ? MODEL_TID : ORIGINAL_PARENT;
+    *count=1;
+    return 1;
+}
+static void debugger_reparent(void) {
+    struct md_debugger_host host={.group=inferior_test_group,.parent=inferior_test_parent,
+        .attachable=debugger_index_attachable,.observe=debugger_test_observe,.options=debugger_test_options,
+        .uid=debugger_test_uid,.usage=debugger_test_usage,.complete=debugger_test_complete,
+        .child_notice=inferior_notice,.wait=wait_test_run,.wait_wake=inferior_wake};
+    enum { ADOPT_PARKED, ADOPT_PROBING, ADOPT_FILTERED, ADOPT_ZOMBIE, NONLEADER, AFTER_EXEC, DIRECT };
+    for (int mode=ADOPT_PARKED;mode<=DIRECT;++mode) {
+        host.wait_children=mode==ADOPT_FILTERED ? inferior_children : NULL;
+        struct md_debugger *d=md_debugger_create(&host); assert(d);
+        pid_t target=mode==NONLEADER || mode==AFTER_EXEC ? INFERIOR_THREAD : MODEL_TID;
+        inferior_parent=mode==DIRECT || mode==NONLEADER ? getpid() : ORIGINAL_PARENT;
+        terminal_notices=terminal_wakes=0;
+        struct seccomp_data seize={.nr=SYS_ptrace,.args={PTRACE_SEIZE,target}};
+        assert(md_debugger_call(d,TRACER_THREAD,seize)==MD_DEBUG_CALL_HANDLED && !debugger_result);
+        if (mode==AFTER_EXEC) {
+            md_debugger_rekey(d,target,MODEL_TID);
+            target=MODEL_TID;
+        }
+        /* One thread traces; its group leader waits. The initial native probe
+         * sees no child. Deliver its result before or after adoption and exit. */
+        struct seccomp_data wait={.nr=SYS_wait4,.args={target,0,__WALL}};
+        int waiting=mode==ADOPT_PARKED || mode==ADOPT_PROBING || mode==ADOPT_FILTERED;
+        if (waiting) {
+            if (mode==ADOPT_FILTERED) wait.args[0]=-1;
+            assert(md_debugger_call(d,getpid(),wait)==MD_DEBUG_CALL_HANDLED);
+            assert(wait_test_action==MD_DEBUG_WAIT_PROBE);
+            assert((pid_t)wait_test_probe.args[0]==(mode==ADOPT_FILTERED ? ORIGINAL_PARENT : target));
+        }
+        if (mode==ADOPT_PARKED) {
+            md_debugger_wait_complete(d,getpid(),-ECHILD,NULL);
+            assert(wait_test_action==MD_DEBUG_WAIT_PARK);
+        }
+        if (mode!=ADOPT_ZOMBIE) inferior_parent=getpid();
+        md_debugger_exit(d,target,SIGKILL);
+        if (mode==ADOPT_ZOMBIE) inferior_parent=getpid();
+        assert(terminal_wakes==(mode==ADOPT_PARKED));
+        if (waiting) {
+            if (mode==ADOPT_PARKED) md_debugger_wait_resumed(d,getpid(),0);
+            else md_debugger_wait_complete(d,getpid(),-ECHILD,NULL);
+            assert(wait_test_action==MD_DEBUG_WAIT_REPROBE && wait_test_probe.args[0]==(unsigned)target);
+            md_debugger_wait_complete(d,getpid(),target,&(union md_process_wait){.status=SIGKILL});
+            assert(debugger_result==target);
+        }
+        wait.args[0]=target;
+        wait.args[2]|=WNOHANG;
+        if (mode==ADOPT_ZOMBIE || mode==NONLEADER) {
+            assert(terminal_notices==1);
+            siginfo_t info={0};
+            struct seccomp_data peek={.nr=SYS_waitid,.args={P_PID,target,(uintptr_t)&info,WEXITED|WNOWAIT|WNOHANG}};
+            assert(md_debugger_call(d,getpid(),peek)==MD_DEBUG_CALL_HANDLED && !debugger_result);
+            assert(info.si_pid==target && info.si_code==CLD_KILLED && info.si_status==SIGKILL);
+            assert(md_debugger_call(d,getpid(),wait)==MD_DEBUG_CALL_HANDLED && debugger_result==target);
+        } else assert(!terminal_notices);
+        assert(md_debugger_call(d,getpid(),wait)==MD_DEBUG_CALL_NATIVE);
+        assert(!__real_md_debugger_active(d));
+        md_debugger_destroy(d);
+    }
+    puts("PASS debugger terminal waits: live and zombie adoption, nonleader, exec and parent group");
+}
 static void debugger_index_lifetime(void) {
     enum { FIRST=1000000000, COUNT=520 };
     struct md_debugger_host host={.group=debugger_test_group,.parent=debugger_test_parent,
@@ -7449,6 +7589,43 @@ static void borrowed_action_cleanup_race(void) {
 static void terminal_capture_complete(struct thread *t,struct md_task_helper_result result) {
     assert(t->pid==456 && result.value==-ECANCELED && result.descriptor==-1);
     ++terminal_capture_completions;
+}
+static void borrowed_debugger_release(void) {
+    const struct { long result; int event; } cases[]={
+        {-ESRCH,0},{-ECANCELED,0},{-ECANCELED,PTRACE_EVENT_EXIT},{-ECANCELED,PTRACE_EVENT_EXEC}
+    };
+    int saved_fd=fd_ready; fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd_ready>=0);
+    for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        struct thread actor={.pid=123,.tgid=123,.born=1,.initial_stop=1,.kernel_stopped=1};
+        struct thread requester={.pid=456};
+        assert(!helpers && !thread_index[123%THREAD_BUCKETS] && !task_action_barrier && !task_action_execution);
+        thread_index[123%THREAD_BUCKETS]=&actor;
+        checkpoints.trace=debugger_quiesce_trace; debugger_continuations=0;
+        task_action_barrier=md_task_quiesce_new(debugger_quiesce_trace); assert(task_action_barrier);
+        assert(!quiesce_task_add(task_action_barrier,&actor,0) && !md_task_quiesce_stop(task_action_barrier));
+        struct md_task_quiesce_stop stop;
+        assert(!md_task_quiesce_borrow(task_action_barrier,actor.pid,&stop) && stop.kind==MD_TASK_QUIESCE_HELD);
+        struct task_action *owner=task_action_new(&requester); assert(owner);
+        owner->actor=&actor; owner->remote=owner->borrowed=1; actor.kernel_stopped=0;
+        owner->capture=calloc(1,sizeof(*owner->capture)); assert(owner->capture);
+        owner->capture->started=1; owner->capture->complete=terminal_capture_complete;
+        task_action_execution=owner;
+        /* The requester and tracer leave while the helper still owns the stop. */
+        task_action_discard(&requester);
+        resume_signal(actor.pid,0,NULL,0);
+        assert(!owner->requester && owner->abandoned_stop && !debugger_continuations);
+        int status=(cases[i].event<<16)|(SIGTRAP<<8)|0x7f;
+        if (cases[i].event) assert(task_action_event(actor.pid,status,NULL)==1);
+        capture_borrowed_complete(owner,(struct md_task_helper_result){.value=cases[i].result,.descriptor=-1});
+        assert(!task_action_execution && !actor.memory_op.resume && debugger_continuations==!cases[i].event);
+        int replay;
+        if (cases[i].event) assert(quiesce_take_event(task_action_barrier,&replay,NULL)==actor.pid && replay==status);
+        assert(!md_task_quiesce_take(task_action_barrier,&replay,NULL));
+        md_task_quiesce_destroy(task_action_barrier); task_action_barrier=NULL;
+        thread_index[123%THREAD_BUCKETS]=NULL;
+    }
+    checkpoints.trace=checkpoint_native_trace;
+    close(fd_ready); fd_ready=saved_fd;
 }
 /* Advance the real executor to a chosen boundary, using synthetic kernel
  * observations. No native descriptor is closed by this fixture. */
@@ -7799,7 +7976,7 @@ static void debugger_quiescence(void) {
         assert(md_task_quiesce_ready(barrier) && !md_task_quiesce_release(barrier));
         assert(!debugger_continuations && t.memory_op.resume && t.kernel_stopped && !t.interrupt_pending);
         assert(md_debugger_boundary(debugger,t.pid));
-        assert(md_debugger_stopped_by(debugger,t.pid,getpid()));
+assert(md_debugger_stop_owner(debugger,t.pid)==getpid());
         assert(!md_debugger_stop_pending(debugger,t.pid));
         assert(!entry_return_pending(&t));
         md_task_quiesce_destroy(barrier);
@@ -7848,7 +8025,7 @@ static void debugger_provider_wait(void) {
         int status=(PTRACE_EVENT_STOP<<16)|(SIGTRAP<<8)|0x7f;
         assert(epoll ? readiness_native_event(&t,status) : interrupted_operation(&t));
         assert(readiness_interrupted_step==3 && t.phase==IDLE && !t.readiness);
-        assert(md_debugger_boundary(debugger,t.pid) && md_debugger_stopped_by(debugger,t.pid,getpid()));
+        assert(md_debugger_boundary(debugger,t.pid) && md_debugger_stop_owner(debugger,t.pid)==getpid());
         assert(!md_debugger_stop_pending(debugger,t.pid));
         md_debugger_destroy(debugger); debugger=NULL;
         checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
@@ -7929,15 +8106,15 @@ static void debugger_boundary_demand(void) {
     assert(md_debugger_call(debugger,getpid(),call) && !debugger_result);
     assert(md_debugger_stop_pending(debugger,t.pid));
     assert(debugger_boundary(&t) && debugger_boundary_queries==3);
-    assert(md_debugger_stopped_by(debugger,t.pid,getpid()));
+    assert(md_debugger_stop_owner(debugger,t.pid)==getpid());
     assert(!debugger_boundary(&t) && debugger_boundary_queries==3);
     const int stops[]={(SIGTRAP|0x80)<<8|0x7f,(SIGUSR1<<8)|0x7f,
         (PTRACE_EVENT_SECCOMP<<16)|(SIGTRAP<<8)|0x7f};
     for (unsigned i=0;i<sizeof(stops)/sizeof(*stops);++i) {
         assert(md_debugger_call(debugger,getpid(),call) && !debugger_result);
-        assert(!md_debugger_stopped_by(debugger,t.pid,getpid()));
+        assert(md_debugger_stop_owner(debugger,t.pid)!=getpid());
         assert(md_debugger_stop(debugger,t.pid,stops[i],NULL,0));
-        assert(md_debugger_stopped_by(debugger,t.pid,getpid()));
+        assert(md_debugger_stop_owner(debugger,t.pid)==getpid());
     }
     md_debugger_destroy(debugger); debugger=NULL;
     thread_index[t.pid%THREAD_BUCKETS]=NULL; checkpoints.trace=NULL;
@@ -7962,7 +8139,7 @@ static void debugger_signal_delivery(void) {
         stop.has_info=1;
         if (direct) deliver_signal(t.pid,signals[i],0,&stop);
         else signals_event(&t,t.pid,signals[i],&stop,0);
-        assert(md_debugger_stopped_by(debugger,t.pid,getpid()) && t.kernel_stopped);
+        assert(md_debugger_stop_owner(debugger,t.pid)==getpid() && t.kernel_stopped);
         md_debugger_destroy(debugger); debugger=NULL;
         thread_index[t.pid%THREAD_BUCKETS]=NULL;
     }
@@ -8056,7 +8233,43 @@ static void debugger_notification_wait(const struct md_debugger_host *host) {
     }
     puts("PASS listener wait: debugger interrupt consumed during preparation is rearmed exactly once");
 }
-static void debugger_notification_continue(const struct md_debugger_host *host) {
+static struct seccomp_notif admission_request(void);
+static void notification_loan_wait(struct thread *t) {
+    /* Keep the live kernel ID and arguments; replay_trace models the
+     * waiter's TID and the address of its syscall gate. */
+    struct seccomp_notif q=admission_request();
+    q.pid=t->pid; q.data.instruction_pointer=0x1004;
+    assert(guest_notification_kernel(t,&q));
+}
+static void notification_loan_exit(struct thread *actor,struct task_action *owner,
+        struct md_control_file file,uint64_t id) {
+    struct thread *requester=owner->requester;
+    assert(!helpers && !task_action_execution && !task_action_barrier && !thread_index[456%THREAD_BUCKETS]);
+    thread_index[456%THREAD_BUCKETS]=requester;
+    task_action_barrier=md_task_quiesce_new(debugger_quiesce_trace); assert(task_action_barrier);
+    assert(!quiesce_task_add(task_action_barrier,actor,0) && !md_task_quiesce_stop(task_action_barrier));
+    struct md_task_quiesce_stop held;
+    assert(!md_task_quiesce_borrow(task_action_barrier,actor->pid,&held));
+    owner->actor=actor; owner->remote=owner->borrowed=1;
+    owner->capture=requester->capture=calloc(1,sizeof(*owner->capture)); assert(owner->capture);
+    *owner->capture=(struct capture_owner){.caller=requester->pid,.started=1,.foreign=1,
+        .complete=terminal_capture_complete,.result.descriptor=-1};
+    task_action_execution=owner;
+    terminal_capture_completions=continuation_request=debugger_continuations=0;
+    int status,exit_stop=(PTRACE_EVENT_EXIT<<16)|(SIGTRAP<<8)|0x7f;
+    assert(task_action_event(actor->pid,exit_stop,NULL)==1);
+    /* EXIT invalidates the public ID even before the helper is reaped. */
+    assert(notify_valid(file,id)==-ENOENT && notify_send(file,(struct seccomp_notif_resp){.id=id})==-ENOENT);
+    assert(!terminal_capture_completions);
+    capture_borrowed_complete(owner,(struct md_task_helper_result){.value=-ECANCELED,.descriptor=-1});
+    assert(terminal_capture_completions==1 && !continuation_request && !debugger_continuations);
+    assert(quiesce_take_event(task_action_barrier,&status,NULL)==actor->pid && status==exit_stop);
+    assert(!md_task_quiesce_take(task_action_barrier,&status,NULL));
+    md_task_quiesce_destroy(task_action_barrier); task_action_barrier=NULL;
+    thread_index[456%THREAD_BUCKETS]=NULL;
+}
+enum notification_order { DIRECT_REPLY, LENT_CONTINUE, LENT_TERMINAL };
+static void debugger_notification_continue(const struct md_debugger_host *host,enum notification_order order) {
     const int stop=((SIGTRAP|0x80)<<8)|0x7f;
     struct user_pt_regs original={.pc=0x2004,.sp=0x8000,.regs={7,0x4000,16,[8]=SYS_read}};
     struct thread t={.pid=123,.phase=GUEST_NOTIFICATION};
@@ -8081,10 +8294,38 @@ static void debugger_notification_continue(const struct md_debugger_host *host) 
     struct md_control_file file=md_seccomp_notify_control(queue);
     struct md_control_pending *pending=NULL;
     struct seccomp_notif message={0};
-    assert(!md_seccomp_notify_begin(queue,t.pid,NULL,&n->original,&n->message));
+    if (order==DIRECT_REPLY) assert(!md_seccomp_notify_begin(queue,t.pid,NULL,&n->original,&n->message));
+    else {
+        n->queue=md_seccomp_notify_retain(queue);
+        notification_loan_wait(&t);
+    }
     assert(!notify_ioctl(file,SECCOMP_IOCTL_NOTIF_RECV,&message,sizeof(message),&pending));
+    assert(message.pid==(unsigned)t.pid && message.data.nr==SYS_read);
     pending->copied(pending,0); pending->dispose(pending);
-    assert(!notify_send(file,(struct seccomp_notif_resp){.id=message.id,.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE}));
+    struct seccomp_notif_resp reply={.id=message.id,.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE};
+    if (order==DIRECT_REPLY) assert(!notify_send(file,reply));
+    else {
+        struct thread requester={.pid=456};
+        struct task_action *owner=task_action_new(&requester); assert(owner);
+        assert(!guest_notification_borrow(&t,owner));
+        struct ptrace_syscall_info entry=continuation_info;
+        continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_EXIT,.instruction_pointer=0x1004};
+        t.kernel_stopped=1;
+        assert(guest_notification_event(&t,stop) && guest_notification_borrow(&t,owner)==1);
+        assert(!notify_valid(file,message.id));
+        if (order==LENT_TERMINAL) {
+            notification_loan_exit(&t,owner,file,message.id);
+            goto done;
+        }
+        /* Commit while the borrower still holds the exit, before the
+         * private wait's next entry can consume the public reply. */
+        assert(!notify_send(file,reply) && notify_send(file,reply)==-EINPROGRESS);
+        task_action_discard(&requester);
+        continuation_info=entry;
+        assert(guest_notification_event(&t,stop));
+        notification_loan_wait(&t);
+        assert(notify_valid(file,message.id)==-ENOENT && !file.ops->poll(file.context));
+    }
     continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_EXIT,.instruction_pointer=0x1004};
     assert(guest_notification_event(&t,stop));
 
@@ -8106,23 +8347,59 @@ static void debugger_notification_continue(const struct md_debugger_host *host) 
     assert(n->continuing_native && !t.kernel_stopped && continuation_request==PTRACE_SYSCALL);
     assert(continuation_mask==MD_SIGNAL_SYS_BIT && continuation_registers.regs[8]==SYS_read);
     assert(!memcmp(continuation_registers.regs,n->original.args,sizeof(n->original.args)));
+done:
     guest_notification_discard(&t); md_seccomp_notify_release(queue);
     md_debugger_destroy(debugger); debugger=NULL;
     checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
-    puts("PASS listener CONTINUE: debugger stop rearmed before the restored native read");
+    if (order==DIRECT_REPLY) puts("PASS listener CONTINUE: debugger stop rearmed before the restored native read");
+}
+static const struct md_debugger_host borrowed_debugger_host={
+    .trace=native_trace,.group=debugger_test_group,.parent=debugger_test_parent,
+    .attachable=debugger_test_attachable,.observe=debugger_test_observe,
+    .options=debugger_test_options,.interrupt=debugger_interrupt,.complete=debugger_test_complete,
+    .uid=debugger_test_uid,.usage=debugger_test_usage};
+static void notification_loans(void) {
+    int pair[2],saved=fd_ready;
+    assert(listener==-1 && !socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    pid_t parent=getpid(),child=fork(); assert(child>=0);
+    if (!child) {
+        close(pair[0]);
+        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==parent);
+        struct sock_filter code[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_gettid,0,3),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,MD_GUEST_SECCOMP_LISTENER,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF),BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        struct sock_fprog program={sizeof(code)/sizeof(*code),code};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        int fd=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_NEW_LISTENER,&program);
+        assert(fd>=0 && md_fs_send_fds(pair[1],"l",1,&fd,1)==1);
+        close(fd);
+        /* One loan and rearm, then one loan displaced by EXIT. */
+        for (int i=0;i<3;++i) assert(!syscall(SYS_gettid,(long)MD_GUEST_SECCOMP_LISTENER,1L,0L,0L,0L,0L));
+        _exit(0);
+    }
+    close(pair[1]);
+    char byte; unsigned count;
+    /* EVENT_WAIT: receive the listener before driving the private waits. */
+    assert(!md_event_wait_fd(pair[0],POLLIN,md_event_now()+3000000000LL));
+    assert(md_fs_receive_fds(pair[0],&byte,1,&listener,1,&count)==1 && count==1 && byte=='l');
+    fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd_ready>=0);
+    debugger_notification_continue(&borrowed_debugger_host,LENT_CONTINUE);
+    debugger_notification_continue(&borrowed_debugger_host,LENT_TERMINAL);
+    int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    close(pair[0]); close(listener); listener=-1; close(fd_ready); fd_ready=saved;
+    puts("PASS notification loans: concurrent CONTINUE, terminal cancellation and exact exit replay");
 }
 static void debugger_borrowed_stop(void) {
-    struct md_debugger_host host={.trace=native_trace,.group=debugger_test_group,.parent=debugger_test_parent,
-        .attachable=debugger_test_attachable,.observe=debugger_test_observe,
-        .options=debugger_test_options,.interrupt=debugger_interrupt,.complete=debugger_test_complete,
-        .uid=debugger_test_uid,.usage=debugger_test_usage};
-    debugger_notification_wait(&host);
-    debugger_notification_continue(&host);
+    debugger_notification_wait(&borrowed_debugger_host);
+    debugger_notification_continue(&borrowed_debugger_host,DIRECT_REPLY);
     native_wait_interrupt();
     for (unsigned traced=0;traced<2;++traced) for (unsigned interruptible=0;interruptible<2;++interruptible) {
         struct thread t={.pid=123,.phase=WATCH_READ,.kernel_stopped=1};
         thread_index[t.pid%THREAD_BUCKETS]=&t;
-        debugger=md_debugger_create(&host); assert(debugger);
+        debugger=md_debugger_create(&borrowed_debugger_host); assert(debugger);
         if (traced) {
             struct seccomp_data attach={.nr=SYS_ptrace,.args={PTRACE_SEIZE,t.pid}};
             assert(md_debugger_call(debugger,getpid(),attach) && !debugger_result);
@@ -8142,7 +8419,7 @@ static void debugger_borrowed_stop(void) {
         assert(t.signals.delivery.stopping==(int)traced);
         assert(!md_debugger_stop_pending(debugger,t.pid));
         assert(!md_debugger_boundary(debugger,t.pid));
-        assert(!md_debugger_stopped_by(debugger,t.pid,getpid()));
+        assert(md_debugger_stop_owner(debugger,t.pid)!=getpid());
         md_signal_delivery_clear(&t.signals.delivery);
         md_debugger_destroy(debugger); debugger=NULL;
         checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
@@ -8709,6 +8986,87 @@ static int notification_stop(pid_t pid) {
     assert((unsigned)status>>16==PTRACE_EVENT_STOP && WSTOPSIG(status)==SIGTRAP);
     return status;
 }
+static void signal_query_fallback(void) {
+    char temporary[]="signal-query-XXXXXX";
+    assert(mkdtemp(temporary));
+    pid_t owner=fork(); assert(owner>=0);
+    if (!owner) {
+        alarm(30);
+        int pair[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+        uint64_t output=0;
+        pid_t parent=getpid(),child=fork(); assert(child>=0);
+        if (!child) {
+            assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==parent);
+            close(pair[0]);
+            struct md_interception_abi selector={.host_policy=1};
+            struct sock_filter code[MD_SIGNAL_QUERY_INSTRUCTIONS+1];
+            unsigned n=md_signal_query_program(&selector,SECCOMP_RET_USER_NOTIF,code);
+            code[n++]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+            struct sock_fprog program={n,code};
+            assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+            int fd=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_NEW_LISTENER,&program);
+            assert(fd>=0 && md_fs_send_fds(pair[1],"l",1,&fd,1)==1);
+            close(fd);
+            char go; assert(read(pair[1],&go,1)==1);
+            syscall(SYS_rt_sigprocmask,SIG_SETMASK,NULL,&output,sizeof(output));
+            _exit(91);
+        }
+        close(pair[1]);
+        char byte; unsigned count;
+        /* EVENT_WAIT: the child must send its listener before the nonblocking
+         * receive. Timeout or peer shutdown without the packet fails the case. */
+        assert(!md_event_wait_fd(pair[0],POLLIN,md_event_now()+3000000000LL));
+        assert(md_fs_receive_fds(pair[0],&byte,1,&listener,1,&count)==1 && byte=='l' && count==1);
+        assert(!ptrace(PTRACE_SEIZE,child,NULL,(void *)(uintptr_t)PTRACE_O_EXITKILL));
+        /* This listener carries one native mask query. Reject its SEND in
+         * both owners; RECV, token validation and cancellation stay real. */
+        struct sock_filter reject[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_ioctl,0,5),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(unsigned)listener,0,3),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SECCOMP_IOCTL_NOTIF_SEND,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EINVAL),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        struct sock_fprog policy={sizeof(reject)/sizeof(*reject),reject};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0) && !syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&policy));
+        char store[PATH_MAX],endpoint[80]; assert(realpath(temporary,store));
+        assert(strlcat(store,"/store",sizeof(store))<sizeof(store));
+        struct md_inode_store *inodes=NULL;
+        assert(!md_inode_store_open(store,1,&inodes)); md_inode_store_close(inodes);
+        snprintf(endpoint,sizeof(endpoint),"md-signal-query-%d",parent);
+        tasks=md_task_registry_create(); assert(tasks);
+        assert(!md_fs_worker_start(store,endpoint,NULL,tasks,NULL,NULL,&filesystem));
+        struct thread *t=thread(child);
+        t->born=t->ready=t->signals.host=1;
+        assert(!md_resources_init(&t->resources,md_fs_worker_mounts(filesystem)));
+        assert(!md_task_registry_publish(tasks,child,child,&t->identity,&t->resources));
+        broker=md_broker_create(filesystem,0,delegated_notification); assert(broker);
+        assert(!md_broker_task(broker,child,MD_BROKER_READ,0,0,NULL,1));
+        signal_query_publish(t); assert(t->signals.native_query);
+        md_broker_listen(broker,listener);
+        assert(write(pair[0],"q",1)==1);
+        /* EVENT_WAIT: the worker must delegate the live query, not exit or
+         * acknowledge it. The owner alarm bounds a lost handoff. */
+        while (t->phase==IDLE) {
+            assert(!md_event_wait_fd(md_fs_worker_fd(filesystem),POLLIN,md_event_now()+3000000000LL));
+            assert(!md_fs_worker_dispatch(filesystem) && !md_fs_worker_error(filesystem));
+        }
+        assert(t->phase==DELEGATE_CANCEL && t->interrupt_pending);
+        struct seccomp_notif q=t->metadata.request;
+        assert(q.pid==(unsigned)child && q.data.nr==SYS_rt_sigprocmask && q.data.args[0]==SIG_SETMASK
+            && !q.data.args[1] && q.data.args[2]==(uintptr_t)&output && q.data.args[3]==sizeof(output));
+        notification_stop(child);
+        notification_interrupted(t);
+        assert(t->phase==IDLE);
+        close(pair[0]); cleanup(); _exit(0);
+    }
+    int status; assert(waitpid(owner,&status,0)==owner);
+    assert(!md_private_tree_discard(AT_FDCWD,temporary));
+    assert(WIFEXITED(status) && !WEXITSTATUS(status));
+    puts("PASS signal query: missing CONTINUE delegates the original notification for cancellation");
+}
 static void notification_rejections(struct thread *t,const struct seccomp_notif *q) {
     assert(!fflush(NULL));
     for (unsigned mismatch=0;mismatch<11;++mismatch) {
@@ -8739,7 +9097,7 @@ static void notification_rejections(struct thread *t,const struct seccomp_notif 
         assert(strstr(report,"notification conflict reason=") && strstr(report,"completion id=")
             && strstr(report," origin=") && strstr(report," args=[") && strstr(report,"supervisor failure"));
         assert(strstr(report,mismatch==10 ? "duplicate-completion" : "completed-notification-reentry"));
-        assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&q->id));
+        assert(!md_notification_validate(listener,q->id));
     }
 }
 static void completed_notification_orders(unsigned order,int descriptor) {
@@ -8786,7 +9144,7 @@ static void completed_notification_orders(unsigned order,int descriptor) {
         if (order==5) delegate_begin(&t,&q);
         else assert(!ptrace(PTRACE_INTERRUPT,pid,NULL,NULL));
         status=notification_stop(pid);
-        assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&first.id)<0 && errno==ENOENT);
+        assert(md_notification_validate(listener,first.id)==-ENOENT);
         assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
         q=admission_request();
         assert(q.id!=first.id && md_notification_same_call(&q.data,&first.data));
@@ -9090,7 +9448,7 @@ static void descriptor_command_selection(void) {
         }
     }
     for (unsigned ordered=0;ordered<2;++ordered) {
-        abi.ordered_fd_flags=ordered;
+        abi.range_fallback=ordered ? MD_INTERCEPTION_RANGE_MARK : 0;
         md_interception_program_build(&abi,&program);
         struct sock_fprog filter={program.count,program.code};
         for (unsigned high=0;high<2;++high) for (unsigned site=0;site<3;++site) {
@@ -9934,7 +10292,12 @@ int main(int argc,char **argv) {
         if (!strcmp(argv[2],"seccomp-notify")) md_test_seccomp_notify();
         else if (!strcmp(argv[2],"signalfd-information")) signalfd_information();
         else if (!strcmp(argv[2],"resident-receive")) resident_receive_admission();
+        else if (!strcmp(argv[2],"epoll-admission")) { readiness_deferred_peer(); readiness_private_capture_receipt(); }
         else if (!strcmp(argv[2],"signal-group")) signal_group_resource();
+        else if (!strcmp(argv[2],"signal-query")) signal_query_fallback();
+        else if (!strcmp(argv[2],"notification-loan")) notification_loans();
+        else if (!strcmp(argv[2],"debugger-reparent")) debugger_reparent();
+        else if (!strcmp(argv[2],"debugger-release")) borrowed_debugger_release();
         else if (!strcmp(argv[2],"udp-connect")) udp_connect_immediate();
         else return 2;
         return 0;
@@ -9944,6 +10307,7 @@ int main(int argc,char **argv) {
     child_notice_order();
     child_notice_selectors();
     terminal_cleanup_broker();
+    signal_query_fallback();
     deferred_continuations();
     entry_mapping_cancellation();
     execution_request_boundary();
@@ -9968,7 +10332,7 @@ int main(int argc,char **argv) {
     retained_retirement_shared_parent();
     retained_retirement_notice();
     private_wait_selection();
-    private_wait_buffer_cancel();
+    with_buffer_wakeup(private_wait_buffer_cancel);
     parked_checkpoint_ownership();
     native_signal_entry();
     signal_execution_admission();
@@ -9977,7 +10341,7 @@ int main(int argc,char **argv) {
     native_signal_query();
     logical_signal_frame();
     direct_signal_query();
-    signal_buffer_pressure();
+    with_buffer_wakeup(signal_buffer_pressure);
     external_signal_target();
     debugger_delivery_mask();
     policy_signal_observation();
@@ -9993,6 +10357,7 @@ int main(int argc,char **argv) {
     signal_immediate_waits();
     debugger_boundary_demand();
     debugger_index_lifetime();
+    debugger_reparent();
     group_listen_publication();
     native_terminal_journal();
     debugger_observed_syscalls();
@@ -10019,7 +10384,7 @@ int main(int argc,char **argv) {
     resident_loan_abandonment();
     readiness_local_duplicate();
     readiness_resident_native();
-    readiness_transport_pressure();
+    with_buffer_wakeup(readiness_transport_pressure);
     signal_shield_ownership();
     typed_transfer_ownership();
     metadata_mask_mutation();
@@ -10054,7 +10419,8 @@ int main(int argc,char **argv) {
     readiness_ignored_effect();
     queued_actions();
     readiness_deferred_peer();
-    barrier_admission(); readiness_admission_order(); readiness_entry_interrupt(); readiness_signal_return(); readiness_parked_signal_return(); readiness_cancel_entry(); readiness_pending_signal_cancel(); readiness_admission_identity(); entry_fence_ownership(); control_deadlines(); pid_collection_waiters(); terminal_buffer_completion(); ioctl_publication_completion(); notification_queue(); virtual_listener_lifetime(); notification_policy_binding(); md_test_seccomp_notify(); buffered_io_pressure(); prepared_input(); captured_writes(); repair_events(); repair_retirement(); quiescent_birth(); event_accounting();
+    readiness_private_capture_receipt();
+    barrier_admission(); readiness_admission_order(); readiness_entry_interrupt(); readiness_signal_return(); readiness_parked_signal_return(); readiness_cancel_entry(); readiness_pending_signal_cancel(); readiness_admission_identity(); entry_fence_ownership(); control_deadlines(); pid_collection_waiters(); terminal_buffer_completion(); ioctl_publication_completion(); notification_queue(); virtual_listener_lifetime(); notification_policy_binding(); md_test_seccomp_notify(); with_buffer_wakeup(buffered_io_pressure); prepared_input(); captured_writes(); repair_events(); repair_retirement(); quiescent_birth(); event_accounting();
     for (unsigned mode=0;mode<4;++mode) {
         completed_open(mode,SIGUSR1); completed_open(mode,SIGRTMAX);
     }
@@ -10084,6 +10450,7 @@ int main(int argc,char **argv) {
     terminal_cleanup_custody();
     terminal_observation_idempotent();
     terminal_observation_inheritance();
+    borrowed_debugger_release();
     borrowed_action_terminal();
     native_wait_custody(0,0);
     native_wait_custody(1,0);
@@ -10104,6 +10471,7 @@ int main(int argc,char **argv) {
     debugger_provider_wait();
     debugger_resident_wait();
     debugger_signal_delivery();
+    notification_loans();
     debugger_borrowed_stop();
     md_task_checkpoints_clear(&checkpoints);
     puts("PASS supervisor completed open: exhausted buffer, failed adoption and single standard/realtime delivery");

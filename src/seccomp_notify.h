@@ -30,6 +30,9 @@ int md_seccomp_notify_begin(struct md_seccomp_notify *,unsigned pid,const struct
 struct md_seccomp_notification_kernel {
     int listener,borrowed;
     uint64_t id;
+    /* A borrowed wait can lend the waiting task to install a right when
+     * the host has no notification FD operation. */
+    int receiver_installs;
     /* Captured target table and close credentials, not the listener's opener. */
     struct md_fd_origins *files;
     const struct md_identity *identity;
@@ -44,6 +47,13 @@ int md_seccomp_notify_begin_kernel(struct md_seccomp_notify *,unsigned pid,const
 /* 1 committed result, 0 pending, negative error. Copy is independent of sender
  * memory/lifetime. Caller termination releases its exact request, not an ID. */
 int md_seccomp_notification_result(struct md_seccomp_notification *,struct seccomp_notif_resp *);
+/* The public request stays live while its private kernel wait is in use.
+ * A concurrent reply is delivered once, on attachment of the next wait. */
+int md_seccomp_notification_lend(struct md_seccomp_notification *);
+int md_seccomp_notification_transfer(struct md_seccomp_notification *,struct seccomp_notif_addfd *);
+/* Rebind only the physical wait, preserving the public ID. If this loan
+ * installed a file, acknowledge its exact result before waking the sender. */
+int md_seccomp_notification_rearm(struct md_seccomp_notification *,int result,uint64_t next_wait);
 void md_seccomp_notification_release(struct md_seccomp_notification *);
 /* Borrowed typed ioctl/readiness provider. RECV requires the common terminal
  * copy acknowledgement; disposal before acknowledgement requeues the message. */

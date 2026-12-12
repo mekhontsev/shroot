@@ -57,6 +57,7 @@ shroot_component(task_wait_live task_wait_live --live)
 shroot_component(task_wait_cancel task_wait_live --cancel)
 shroot_component(kernel_baseline kernel_baseline)
 shroot_component(fd_range test_fd_range)
+shroot_component(fd_inbox test_fd_inbox)
 function(shroot_guest_resource name case)
     add_test(NAME guest_${name} COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_resources.py" "${CMAKE_CURRENT_BINARY_DIR}"
@@ -74,6 +75,7 @@ shroot_component(fs_control test_mounts --fs-control @WORK@/control)
 shroot_component(mount_lifetimes test_mounts --mount-lifetimes @WORK@/mounts)
 shroot_component(ipc_origin_admission fs_dispatch --ipc-origin-admission @WORK@/store)
 shroot_component(broker_identity fs_dispatch --broker-identity @WORK@/store)
+shroot_component(managed_proc_pins fs_dispatch --managed-proc-pins @WORK@/proc-pins)
 add_dependencies(shroot-check-fixtures test_signal_checkpoint)
 add_test(NAME component_signal_checkpoint COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_signal_checkpoint.py" "${CMAKE_CURRENT_BINARY_DIR}" --executor local --mode controls)
@@ -127,7 +129,7 @@ shroot_unittests(oci)
 set_tests_properties(oci_Images.test_pool_large_tree_cleanup_keeps_live_local_backings
     PROPERTIES TIMEOUT 360)
 set(client_cases api cli attachments lifetime network)
-foreach(case IN ITEMS ${client_cases} filter_budget)
+foreach(case IN ITEMS ${client_cases} filter_budget network_inbox)
     add_test(NAME client_runtime_${case} COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_client_runtime.py" "${CMAKE_CURRENT_BINARY_DIR}" --case ${case})
     set_tests_properties(client_runtime_${case} PROPERTIES LABELS integration TIMEOUT 180)
@@ -150,10 +152,14 @@ foreach(name bundle_layout lwip_prepare)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${name}.py")
     set_tests_properties(${name} PROPERTIES LABELS packaging TIMEOUT 60)
 endforeach()
-add_test(NAME native_suite COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_suite.py" "${CMAKE_CURRENT_BINARY_DIR}")
-# Base and Lazy each exercise two complete launch profiles.
-set_tests_properties(native_suite PROPERTIES LABELS integration TIMEOUT 960)
+# Each profile runs both entry modes. Give independent workloads their own
+# result and watchdog instead of charging later profiles for earlier runs.
+foreach(profile native linux-5.15)
+    add_test(NAME native_suite_${profile} COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_suite.py" "${CMAKE_CURRENT_BINARY_DIR}"
+        --kernel-profile "${profile}")
+    set_tests_properties(native_suite_${profile} PROPERTIES LABELS integration TIMEOUT 960)
+endforeach()
 add_dependencies(shroot-check-fixtures debugger_guest test_signal_delivery test_svc_machine_signal)
 add_dependencies(shroot-check-fixtures test_fixture_terminal)
 add_test(NAME fixture_terminal COMMAND "${Python3_EXECUTABLE}"

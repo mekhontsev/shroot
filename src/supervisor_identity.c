@@ -256,21 +256,13 @@ static void process_limit_captured(struct thread *t,struct md_task_helper_result
 }
 
 static int process_limit_capture(struct thread *t,struct thread *target) {
-    struct md_task_credentials credentials;
-    int error=md_task_registry_credentials(tasks,target->pid,&credentials);
-    if (error) return error;
-    struct md_fs_task_subject subject={target->pid,credentials.generation};
-    md_task_credentials_release(&credentials);
     struct capture_owner *owner=calloc(1,sizeof(*owner)+64);
     if (!owner) return -ENOMEM;
-    struct task_action *action=task_action_new(t);
-    if (!action) { free(owner); return -ENOMEM; }
     char *path=(char *)(owner+1);
     snprintf(path,64,"/proc/%d/limits",target->pid);
-    *owner=(struct capture_owner){.caller=t->pid,.subject=subject,.foreign=1,
-        .target={path,O_RDONLY|O_CLOEXEC},.result={.descriptor=-1},
+    *owner=(struct capture_owner){.target={path,O_RDONLY|O_CLOEXEC},
         .authorize=process_limit_capture_allowed,.complete=process_limit_captured};
-    t->capture=owner; action->capture=owner;
-    CHECK(!md_event_signal(fd_ready));
-    return MD_OPERATION_PENDING;
+    int result=task_capture_begin(t,target,owner,NULL);
+    if (result!=MD_OPERATION_PENDING) free(owner);
+    return result;
 }

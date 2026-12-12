@@ -11,7 +11,7 @@ int md_adapter_buffer_install(void) {
     if (enabled) return 0;
     size_t stride=(sizeof(union md_adapter_frame)+md_page_size-1)/md_page_size*md_page_size;
     size_t size=stride*(MD_ADAPTER_BUFFER_SLOTS+MD_ADAPTER_CONTROL_SLOTS+MD_ADAPTER_CHANNEL_SLOTS);
-    long fd=RAW3(prctl,MD_GUEST_BUFFER,size,MD_STARTUP_BUFFER);
+    long fd=md_bootstrap_fd(MD_GUEST_BUFFER,size,MD_STARTUP_BUFFER);
     if (fd<0) return (int)fd;
     long base=RAW6(mmap,NULL,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
     long closed=RAW1(close,fd);
@@ -25,7 +25,7 @@ int md_adapter_readonly_install(void) {
     if (readonly_enabled) return 0;
     size_t stride=(sizeof(struct md_seccomp_image)+md_page_size-1)/md_page_size*md_page_size;
     size_t size=stride*MD_SECCOMP_IMAGE_SLOTS;
-    long fd=RAW3(prctl,MD_GUEST_BUFFER,size,MD_STARTUP_READONLY);
+    long fd=md_bootstrap_fd(MD_GUEST_BUFFER,size,MD_STARTUP_READONLY);
     if (fd<0) return (int)fd;
     long base=RAW6(mmap,NULL,size,PROT_READ,MAP_SHARED,fd,0);
     long closed=RAW1(close,fd);

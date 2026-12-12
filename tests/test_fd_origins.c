@@ -295,6 +295,44 @@ static void close_lifecycle(void) {
     assert(drain_closed(&closed)==1 && file.closes==5 && file.destroyed==1);
     puts("PASS confirmed FD closes: allocation-free retirement, reuse, dup replacement, exec, last owner and cancelled publication");
 }
+static void native_continuity(struct md_mount_namespace *view) {
+    struct md_fd_origins *files=md_fd_origins_new(); assert(files);
+    int data=memfd_create("fdinfo",MFD_CLOEXEC); assert(data>=0);
+    struct md_fs_anchor *pin=capture(view,dup(data));
+    struct md_fs_anchor *other=capture(view,data);
+    assert(pin!=other && md_fs_anchor_same(pin,other));
+    put(files,8,other,0);
+    assert(md_fd_origins_matches_native(files,8,pin));
+
+    /* Model a recycled inode without depending on the host allocator. Neither
+     * slot annotation owns a file pin, and both have identical placement. */
+    struct md_fs_anchor *held=md_view_anchor_new(NULL,view,NULL,-1,pin->device,pin->inode);
+    struct md_fs_anchor *next=md_view_anchor_new(NULL,view,NULL,-1,pin->device,pin->inode);
+    assert(held && next);
+    held->kind=next->kind=S_IFREG;
+    assert(md_fs_anchor_same(held,next));
+    put(files,8,held,0);
+    struct md_fd_origin_update update={0};
+    assert(!md_fd_origins_prepare_copy(files,8,FD_CLOEXEC,&update));
+    md_fd_origins_finish(&update,9);
+    assert(md_fd_origins_matches_native(files,9,held));
+    /* A received annotation is valid in its own right. Only the old pinless
+     * observation goes stale when this number is allocated again. */
+    assert(!md_fd_origins_close_range(files,8,8,0));
+    struct md_fd_object *received=md_fs_anchor_object(next);
+    int number=8;
+    assert(!md_fd_origins_prepare_batch(files,&received,0,1,&update));
+    assert(!md_fd_origins_finish_batch(&update,1,&number,1));
+    assert(!md_fd_origins_matches_native(files,8,held));
+    assert(md_fd_origins_matches_native(files,8,next));
+    assert(md_fd_origins_matches_native(files,8,pin));
+    assert(md_fd_origins_matches_native(files,9,held));
+    put(files,8,other,0);
+    assert(!md_fd_origins_matches_native(files,8,held));
+    md_fs_anchor_release(held); md_fs_anchor_release(next);
+    md_fs_anchor_release(pin); md_fs_anchor_release(other);
+    md_fd_origins_release(files);
+}
 static void native_io_proofs(struct md_mount_namespace *view,struct md_fs_anchor *directory) {
     struct md_fs_anchor *file=capture(view,memfd_create("native-io",MFD_CLOEXEC));
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
@@ -494,7 +532,14 @@ static void native_anonymous_io(void) {
     assert(md_fd_origins_native_anonymous_io(&turn,getpid(),fd));
     assert(!md_fd_origins_native_io(&turn,fd));
     allocation_budget=-1;
-    assert(md_fd_origins_native_anonymous_io(&turn,getpid(),fd));
+    /* Cold classification needs neither a data reference nor a path pin. */
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    struct rlimit full=saved; full.rlim_cur=0;
+    assert(!setrlimit(RLIMIT_NOFILE,&full));
+    int anonymous=md_fd_origins_native_anonymous_io(&turn,getpid(),fd);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    assert(anonymous);
     assert(md_fd_origins_native_io(&turn,fd));
     assert(!md_fd_origins_native_anonymous_io(&turn,getpid(),sockets[0]));
     /* Cached answers need neither another proc lookup nor allocation. */
@@ -2350,6 +2395,7 @@ void test_fd_origins(void) {
     assert(first && second);
     struct md_fs_anchor *a=capture(first,open("/",O_PATH|O_CLOEXEC));
     struct md_fs_anchor *b=capture(second,open("/",O_PATH|O_CLOEXEC));
+    native_continuity(first);
     native_io_proofs(first,a);
     native_anonymous_io();
     provisional_custody(a);

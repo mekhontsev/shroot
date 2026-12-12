@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "fd_table_observation.h"
 #include "robust_futex.h"
 #include "task_child_reap.h"
 #include "task_checkpoint.h"
@@ -10,6 +11,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
 #include <linux/seccomp.h>
@@ -26,6 +28,7 @@
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <linux/ptrace.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -155,10 +158,112 @@ static void retained_termination(void) {
     int statuses[]={SIGKILL,0,(PTRACE_EVENT_EXIT<<16)|(SIGTRAP<<8)|0x7f,
         (PTRACE_EVENT_EXEC<<16)|(SIGTRAP<<8)|0x7f};
     for (unsigned i=0;i<sizeof(statuses)/sizeof(*statuses);++i) {
-        struct md_task_retained r={.parent={.actor=100},.actor=200,.stage=1,.parent_ready=1};
+        struct md_task_retained r={.parent={.actor=100},.actor=200,.stage=SYS_close_range,.parent_ready=1};
         assert(md_task_retained_event(&r,100,statuses[i])==-EAGAIN);
         assert(r.parent_terminal && r.actor==200);
+        for (int restored=0;restored<=1;++restored) {
+            struct md_task_retained child={.parent={.actor=100},.actor=200,.stage=SYS_close_range,.parent_ready=restored};
+            assert(md_task_retained_event(&child,200,statuses[i])==restored);
+            assert(child.error==-ESRCH && !child.parent_terminal);
+        }
     }
+}
+/* Drive the real birth and borrowed-call state machines without a tracee.
+ * The two tasks share one address space; neither exit removes its mapping. */
+enum { CREATOR=INT_MAX-1, RETAINER=INT_MAX };
+static struct user_pt_regs creator_regs,actor_regs;
+static struct ptrace_syscall_info creator_stop;
+static unsigned unmaps;
+static long setup_trace(int request,pid_t pid,void *address,void *data) {
+    assert(pid==CREATOR || pid==RETAINER);
+    struct user_pt_regs *regs=pid==CREATOR ? &creator_regs : &actor_regs;
+    switch (request) {
+        case PTRACE_GETREGSET:
+        case PTRACE_SETREGSET: {
+            struct iovec *io=data;
+            assert((uintptr_t)address==NT_PRSTATUS && io->iov_len==sizeof(*regs));
+            if (request==PTRACE_GETREGSET) memcpy(io->iov_base,regs,sizeof(*regs));
+            else {
+                memcpy(regs,io->iov_base,sizeof(*regs));
+                if (regs->pc==(uintptr_t)md_test_task_call && regs->regs[8]==SYS_munmap) ++unmaps;
+            }
+            break;
+        }
+        case PTRACE_GET_SYSCALL_INFO: *(struct ptrace_syscall_info *)data=creator_stop; break;
+        case PTRACE_GETSIGMASK: *(uint64_t *)data=UINT64_MAX; break;
+        case PTRACE_GETSIGINFO: case PTRACE_SETSIGMASK: case PTRACE_INTERRUPT:
+        case PTRACE_CONT: case PTRACE_SYSCALL: break;
+        default: assert(0);
+    }
+    return 0;
+}
+static int stopped(unsigned event) { return (int)(event<<16)|(SIGTRAP<<8)|0x7f; }
+static int creator_result(struct md_task_retained *r,long result) {
+    int status=stopped(0)|(0x80<<8);
+    creator_regs.pc=r->abi.task_return;
+    creator_stop=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_ENTRY,.instruction_pointer=creator_regs.pc};
+    creator_stop.entry.nr=creator_regs.regs[8];
+    memcpy(creator_stop.entry.args,creator_regs.regs,sizeof(creator_stop.entry.args));
+    assert(!md_task_retained_event(r,CREATOR,status));
+    creator_stop.op=PTRACE_SYSCALL_INFO_EXIT;
+    creator_stop.exit.rval=result;
+    assert(!md_task_retained_event(r,CREATOR,status));
+    return md_task_retained_event(r,CREATOR,stopped(PTRACE_EVENT_STOP));
+}
+static int actor_result(struct md_task_retained *r,long result) {
+    actor_regs.pc=(actor_regs.pc==r->abi.compare_exchange ? r->abi.exchanged : r->abi.task_completed)+4;
+    actor_regs.regs[0]=result;
+    return md_task_retained_event(r,RETAINER,stopped(MD_TASK_CHECKPOINT_EVENT));
+}
+enum probe_loss { LOSE_CREATOR, LOSE_ACTOR, LATE_CREATOR, INTERRUPTED, DENIED, IN_FLIGHT };
+static void cancelled_probe(enum probe_loss loss) {
+    struct md_task_retained r={0};
+    struct md_interception_abi abi=retained_abi();
+    struct user_pt_regs saved={.pc=0x1000};
+    creator_stop=(struct ptrace_syscall_info){0};
+    unmaps=0;
+    assert(!md_task_retained_begin(&r,setup_trace,CREATOR,MD_TASK_CALL_USER,&saved,&abi));
+    r.actor=RETAINER; /* No proc directory or status for this synthetic TID. */
+    if (loss!=LATE_CREATOR) assert(!creator_result(&r,RETAINER));
+    assert(!md_task_retained_event(&r,RETAINER,stopped(PTRACE_EVENT_STOP)));
+    assert(r.stage==SYS_close_range && !actor_result(&r,-ENOSYS));
+    assert(r.stage==SYS_mmap);
+    size_t bytes=actor_regs.regs[1];
+    uintptr_t base=0x100000;
+    int terminal=stopped(PTRACE_EVENT_EXIT);
+    if (loss==LATE_CREATOR) {
+        /* Exit displaced the mmap return marker before clone restoration. */
+        actor_regs.pc=abi.task_return; actor_regs.regs[0]=base;
+        assert(!md_task_retained_event(&r,RETAINER,terminal) && !unmaps);
+        assert(!creator_result(&r,RETAINER));
+    } else {
+        assert(!actor_result(&r,base) && actor_regs.pc==abi.compare_exchange);
+        if (loss==LOSE_ACTOR) assert(!md_task_retained_event(&r,RETAINER,terminal));
+        else {
+            if (loss!=LOSE_CREATOR) assert(!actor_result(&r,0) && r.stage==SYS_pselect6);
+            if (loss==IN_FLIGHT) {
+                assert(!actor_result(&r,-EPERM) && r.stage==SYS_munmap);
+                assert(md_task_retained_event(&r,RETAINER,terminal)==1);
+                assert(unmaps==1 && r.error==-EPERM && !r.scan);
+                return;
+            }
+            assert(!md_task_retained_event(&r,CREATOR,terminal) && r.parent_terminal);
+            assert(!actor_result(&r,loss==INTERRUPTED ? -EINTR : loss==DENIED ? -EPERM : 0));
+        }
+    }
+    struct user_pt_regs *live=r.parent_terminal ? &actor_regs : &creator_regs;
+    assert(unmaps==1 && live->regs[8]==SYS_munmap && live->regs[0]==base && bytes && live->regs[1]==bytes);
+    if (r.parent_terminal) {
+        assert(!actor_result(&r,loss==DENIED ? -EACCES : 0));
+        assert(!r.scan && r.error==(loss==DENIED ? -EPERM : -ESRCH));
+        assert(md_task_retained_event(&r,CREATOR,terminal)==-EAGAIN);
+    } else {
+        assert(creator_result(&r,loss==LATE_CREATOR ? -EACCES : 0)==1);
+        assert(!r.scan && r.error==(loss==LATE_CREATOR ? -EACCES : -ESRCH));
+        assert(!memcmp(&saved,&creator_regs,sizeof(saved)));
+    }
+    assert(unmaps==1);
+    md_task_retained_discard(&r);
 }
 struct native_shared {
     uintptr_t head; uint32_t word;
@@ -169,7 +274,7 @@ static void registers(pid_t pid,struct user_pt_regs *r,int write) {
     struct iovec io={r,sizeof(*r)};
     assert(!ptrace(write ? PTRACE_SETREGSET : PTRACE_GETREGSET,pid,(void *)NT_PRSTATUS,&io));
 }
-static void trace_marker(void) {
+static void trace_marker(int close_error) {
 #define CHECKPOINT(at) \
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)+4), \
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(at)>>32,0,3), \
@@ -179,6 +284,9 @@ static void trace_marker(void) {
     struct sock_filter code[]={
         CHECKPOINT((uintptr_t)md_guest_exchanged+4),
         CHECKPOINT((uintptr_t)md_test_task_completed+4),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_close_range,0,1),
+        BPF_STMT(BPF_RET|BPF_K,close_error ? SECCOMP_RET_ERRNO|(unsigned)close_error : SECCOMP_RET_ALLOW),
         BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
 #undef CHECKPOINT
     struct sock_fprog filter={sizeof(code)/sizeof(*code),code};
@@ -201,41 +309,174 @@ static long checkpoint_trace(int request,pid_t pid,void *address,void *data) {
     return md_task_checkpoint_trace(&checkpoints,request,pid,address,data);
 }
 static pid_t borrowed_actor;
+static int readonly_probe;
 static long retained_trace(int request,pid_t pid,void *address,void *data) {
+    if (readonly_probe && pid!=borrowed_actor && request==PTRACE_SETREGSET && (uintptr_t)address==NT_PRSTATUS) {
+        struct user_pt_regs *regs=((struct iovec *)data)->iov_base;
+        /* Restrict only this new mapping, so the real marker store faults. */
+        if (regs->regs[8]==SYS_mmap) regs->regs[2]=PROT_READ;
+    }
     return pid==borrowed_actor ? native_trace(request,pid,address,data)
         : checkpoint_trace(request,pid,address,data);
 }
-static pid_t retain_mm(pid_t pid) {
+enum cleanup_case { OBSERVE, NONDUMPABLE, NO_PROC, PROBE_FAULT, DENY_MAP, DENY_BOUND, DENY_CLOSE };
+static pid_t retain_mm(pid_t pid,int expected_error,enum cleanup_case test) {
     struct user_pt_regs saved,restored; registers(pid,&saved,0);
+    uint64_t mask,after;
+    assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(mask),&mask));
     struct md_task_retained retained={0};
     struct md_interception_abi abi=retained_abi();
     borrowed_actor=pid;
+    readonly_probe=test==PROBE_FAULT;
     assert(!md_task_retained_begin(&retained,retained_trace,pid,MD_TASK_CALL_USER,&saved,&abi));
     int ready=0,early_status=0; pid_t early=0;
+    unsigned maps=0,probes=0,releases=0;
+    long range=0;
     while (!ready) {
         int status; pid_t actor;
         if (early && early==retained.actor) { actor=early; status=early_status; early=0; }
-        else { actor=waitpid(-1,&status,__WALL); assert(actor>0); }
+        else {
+            /* Leave the creator's clone exit queued until the child fails. */
+            pid_t next=expected_error && retained.actor && !retained.error ? retained.actor : -1;
+            actor=waitpid(next,&status,__WALL); assert(actor>0);
+        }
         if (actor!=pid && actor!=retained.actor) {
             assert(!early && !retained.actor && WIFSTOPPED(status));
             early=actor; early_status=status; continue;
         }
+        int hide_proc=0;
         if (actor!=pid) {
             int handled=md_task_checkpoint_event(&checkpoints,actor,&status); assert(handled>=0);
             if (handled) continue;
+            if ((unsigned)status>>16==MD_TASK_CHECKPOINT_EVENT) {
+                struct user_pt_regs regs; registers(actor,&regs,0);
+                assert(!regs.sp);
+                if (retained.stage==SYS_close_range) {
+                    range=(long)regs.regs[0];
+                    hide_proc=test>=NO_PROC && range==-ENOSYS;
+                }
+                if (retained.stage==SYS_mmap && (long)regs.regs[0]>0) ++maps;
+                if (retained.stage==SYS_pselect6) ++probes;
+                if (retained.stage==SYS_munmap && !regs.regs[0]) ++releases;
+                if (retained.stage==SYS_close || retained.stage==SYS_setsid) assert(maps==releases);
+            }
+        }
+        /* Remove the observer's spare slot only during the proc lookup.
+         * The actor's own table and policy are unchanged. */
+        struct rlimit saved_limit;
+        if (hide_proc) {
+            assert(!getrlimit(RLIMIT_NOFILE,&saved_limit));
+            assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){0,saved_limit.rlim_max}));
         }
         ready=md_task_retained_event(&retained,actor,status); assert(ready>=0);
+        if (hide_proc) assert(!setrlimit(RLIMIT_NOFILE,&saved_limit));
+        if (actor!=pid && retained.error) assert(!ready && !retained.parent_ready);
     }
+    assert(maps==releases);
+    if (test==PROBE_FAULT) assert(maps==1 && !probes);
+    else if (test>=NO_PROC && test!=DENY_MAP) assert(probes);
+    if (test==DENY_BOUND) assert(probes==1);
+    if (test==DENY_MAP || range!=-ENOSYS) assert(!maps && !probes);
+    assert(retained.parent_ready && retained.error==expected_error && !retained.scan);
     registers(pid,&restored,0);
     assert(!memcmp(&saved,&restored,sizeof(saved)));
+    assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(after),&after) && after==mask);
     assert(!early && retained.actor>0);
-    borrowed_actor=0;
+    borrowed_actor=0; readonly_probe=0;
+    static const char *const names[]={"observe","nondumpable","no-proc","fault","deny-map","deny-bound","deny-close"};
+    printf("retained setup: %s close_range=%ld maps=%u probes=%u releases=%u error=%d\n",
+        names[test],range,maps,probes,releases,retained.error);
     return retained.actor;
 }
 static void seize(pid_t child) {
     unsigned long options=PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACEFORK|PTRACE_O_TRACECLONE
         |PTRACE_O_TRACEEXEC|PTRACE_O_TRACEEXIT|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL;
     assert(!ptrace(PTRACE_SEIZE,child,NULL,(void *)options));
+}
+static pid_t seized_child(void) {
+    int channel[2]; assert(!pipe2(channel,O_CLOEXEC));
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        close(channel[1]); char ready; assert(read(channel[0],&ready,1)==1); close(channel[0]);
+    } else {
+        close(channel[0]); seize(child);
+        assert(write(channel[1],"r",1)==1); close(channel[1]);
+    }
+    return child;
+}
+static void kill_agent(pid_t agent) {
+    assert(!kill(agent,SIGKILL));
+    int status=waiter_status(agent); assert(WIFSTOPPED(status) && status>>16==PTRACE_EVENT_EXIT);
+    assert(!ptrace(PTRACE_CONT,agent,NULL,NULL));
+    status=waiter_status(agent); assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+}
+static void retained_setup(int close_error,enum cleanup_case test) {
+    int writers[2]; assert(!pipe2(writers,O_CLOEXEC|O_NONBLOCK));
+    pid_t child=seized_child();
+    if (!child) {
+        close(writers[0]);
+        if (test==NONDUMPABLE) assert(!prctl(PR_SET_DUMPABLE,0));
+        trace_marker(close_error);
+        /* More than one observation page, with a hole above the new limit. */
+        for (int i=0;i<128;++i) assert(fcntl(writers[1],F_DUPFD_CLOEXEC,0)>=0);
+        int high=fcntl(writers[1],F_DUPFD_CLOEXEC,256); assert(high>=256);
+        assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){64,64}));
+        if (test>=DENY_MAP) {
+            struct sock_filter code[]={
+                BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+                BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,
+                    test==DENY_MAP ? SYS_mmap : test==DENY_BOUND ? SYS_pselect6 : SYS_close,0,3),
+                BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+                BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(unsigned)high,0,test==DENY_CLOSE ? 1 : 0),
+                BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
+                BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+            struct sock_fprog filter={sizeof(code)/sizeof(*code),code};
+            assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
+        }
+        assert(!raise(SIGSTOP));
+        assert(fcntl(high,F_GETFD)==FD_CLOEXEC);
+        _exit(0);
+    }
+    assert(!close(writers[1]));
+    int status=waiter_status(child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
+    int error_expected=close_error==EPERM ? -EPERM : test==PROBE_FAULT ? -EFAULT : test>=DENY_MAP ? -EACCES : 0;
+    pid_t agent=retain_mm(child,error_expected,test);
+    md_task_checkpoints_clear(&checkpoints);
+    assert(!ptrace(PTRACE_CONT,child,NULL,NULL));
+    status=waiter_status(child); assert(WIFSTOPPED(status) && status>>16==PTRACE_EVENT_EXIT);
+    assert(!ptrace(PTRACE_CONT,child,NULL,NULL));
+    status=waiter_status(child); assert(WIFEXITED(status) && !WEXITSTATUS(status));
+    /* Only the stopped actor should still be able to hold a writer. */
+    char byte;
+    ssize_t n=read(writers[0],&byte,1);
+    int error=n<0 ? errno : 0;
+    int expected=error_expected ? n==-1 && error==EAGAIN : n==0;
+    if (!expected) {
+        struct md_fd_range_reader reader={0};
+        struct md_fd_range_page page={0};
+        int scan=md_fd_range_reader_read(&reader,agent,0,UINT_MAX,0,&page);
+        md_fd_range_reader_close(&reader);
+        siginfo_t info={0};
+        int wait=waitid(P_PID,agent,&info,__WALL|WEXITED|WSTOPPED|WNOHANG|WNOWAIT) ? -errno : info.si_pid;
+        fprintf(stderr,"retained setup actor=%d close_range_errno=%d read=%zd errno=%d "
+            "wait=%d code=%d status=%d scan=%d count=%u first=%d last=%d more=%d\n",
+            agent,close_error,n,error,wait,info.si_code,info.si_status,scan,page.count,
+            page.count ? page.numbers[0] : -1,page.count ? page.numbers[page.count-1] : -1,!!page.next);
+    }
+    assert(expected);
+    kill_agent(agent);
+    assert(!read(writers[0],&byte,1)); close(writers[0]);
+    /* The tracer adopted the live actor before SIGKILL. Its terminal wait
+     * must also have consumed the real parent's result. */
+    pid_t extra=waitpid(-1,&status,__WALL|WNOHANG);
+    int wait_error=extra<0 ? errno : 0;
+    if (extra!=-1 || wait_error!=ECHILD)
+        fprintf(stderr,"retained setup subreaper=%d creator=%d actor=%d close_range_errno=%d "
+            "extra=%d status=%#x errno=%d\n",getpid(),child,agent,close_error,
+            extra,extra>0 ? (unsigned)status : 0U,wait_error);
+    assert(extra==-1 && wait_error==ECHILD);
+    puts("PASS retained cleanup: original table, private writer lifetime and exact reap");
 }
 static uintptr_t exec_relocation(pid_t pid) {
     char path[64]; snprintf(path,sizeof(path),"/proc/%d/auxv",pid);
@@ -420,7 +661,7 @@ static void *native_reader(void *context) {
 }
 static void native_owner(struct native_shared *shared,const char *mode,const char *executable) {
     assert(!raise(SIGSTOP));
-    trace_marker();
+    trace_marker(0);
     sigset_t mask; sigemptyset(&mask); sigaddset(&mask,SIGCHLD);
     assert(!sigprocmask(SIG_BLOCK,&mask,NULL));
     pid_t real=0;
@@ -468,16 +709,20 @@ static void native(const char *mode,const char *executable) {
         || !strcmp(mode,"subreaper-ignore") || !strcmp(mode,"subreaper-nochildwait") || readers;
     assert(!strcmp(mode,"exit") || !strcmp(mode,"kill") || !strcmp(mode,"exec") || racing || subreaper || fault);
     assert(!prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0));
+    if (!strcmp(mode,"exit")) {
+        retained_setup(ENOSYS,OBSERVE);
+        retained_setup(EPERM,OBSERVE);
+        retained_setup(ENOSYS,NONDUMPABLE);
+        retained_setup(ENOSYS,NO_PROC);
+        retained_setup(ENOSYS,PROBE_FAULT);
+        retained_setup(ENOSYS,DENY_MAP);
+        retained_setup(ENOSYS,DENY_BOUND);
+        retained_setup(ENOSYS,DENY_CLOSE);
+    }
     struct native_shared *s=mmap(NULL,sizeof(*s),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(s!=MAP_FAILED);
-    int channel[2]; assert(!pipe2(channel,O_CLOEXEC));
-    pid_t child=fork(); assert(child>=0);
-    if (!child) {
-        close(channel[1]); char ready; assert(read(channel[0],&ready,1)==1); close(channel[0]);
-        native_owner(s,mode,executable);
-    }
-    close(channel[0]); seize(child);
-    assert(write(channel[1],"r",1)==1); close(channel[1]);
+    pid_t child=seized_child();
+    if (!child) native_owner(s,mode,executable);
     int status=waiter_status(child);
     assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
     assert(!ptrace(PTRACE_CONT,child,NULL,NULL));
@@ -519,7 +764,7 @@ static void native(const char *mode,const char *executable) {
         }
     }
     assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP && !(status>>16));
-    pid_t agent=retain_mm(child);
+    pid_t agent=retain_mm(child,0,OBSERVE);
     pthread_t waiter;
     int killed=strstr(mode,"kill")!=NULL;
     if (killed) assert(!kill(child,SIGKILL));
@@ -545,10 +790,7 @@ static void native(const char *mode,const char *executable) {
         assert(!ptrace(PTRACE_CONT,real,NULL,NULL));
         status=waiter_status(real); assert(WIFEXITED(status) && WEXITSTATUS(status)==47);
     }
-    assert(!kill(agent,SIGKILL));
-    status=waiter_status(agent); assert(WIFSTOPPED(status) && status>>16==PTRACE_EVENT_EXIT);
-    assert(!ptrace(PTRACE_CONT,agent,NULL,NULL));
-    status=waiter_status(agent); assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+    kill_agent(agent);
     if (racing && strcmp(mode,"exec-real-first")) {
         assert(!ptrace(PTRACE_CONT,real,NULL,NULL));
         status=waiter_status(real); assert(WIFSTOPPED(status) && status>>16==PTRACE_EVENT_EXIT);
@@ -615,6 +857,8 @@ int main(int argc,char **argv) {
     if (argc==3 && !strcmp(argv[1],"--native")) { native(argv[2],argv[0]); return 0; }
     assert(argc==1);
     ordinary(); races(); incomplete(); malformed(); scheduling(); read_only_cleanup(); retained_termination();
+    for (int loss=LOSE_CREATOR;loss<=IN_FLIGHT;++loss) cancelled_probe(loss);
+    puts("PASS retained scratch: creator/actor loss, exact release, denial and no replay");
     puts("PASS robust futex cursor: owner races, waiters, pending operation, malformed list");
     return 0;
 }

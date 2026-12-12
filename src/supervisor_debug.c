@@ -162,7 +162,7 @@ int debugger_call(struct thread *t,const struct seccomp_data *call,const struct 
     execution_retain(t,call,regs);
     if (call->nr==SYS_ptrace && call->args[0]!=PTRACE_TRACEME) {
         struct thread *target=find_thread(native_pid(t,(pid_t)call->args[1]));
-        if (target && memory_access_defer(t,target->memory,debugger_call_retry)) return MD_DEBUG_CALL_HANDLED;
+        if (target && task_access_defer(t,target,debugger_call_retry)) return MD_DEBUG_CALL_HANDLED;
     }
     return md_debugger_call(debugger,t->pid,*call);
 }
@@ -282,6 +282,9 @@ int debugger_options(pid_t pid, unsigned long options) {
     int changed=((t->debug.options^options)&PTRACE_O_TRACEEXIT) && !t->terminal_observation;
     t->debug.options=options;
     if (changed) t->trace_options_dirty=1;
+    /* Tracer departure can drop TRACEEXIT during a borrowed stop. Apply
+     * the dirty options at normal resume, not to the temporary execution. */
+    if (task_remote_action(t)) return 0;
     int error=task_trace_options(t);
     if (error) { t->debug.options=previous; t->trace_options_dirty=dirty; }
     return error;
@@ -384,7 +387,8 @@ void debugger_wait(pid_t pid,const struct seccomp_data *call,enum md_debugger_wa
         int error=out ? md_buffers_take(md_memory_buffers(t->memory),&out->buffer) : -ENOMEM;
         if (error==-EAGAIN) {
             out->call=*call; out->action=action;
-            t->phase=DEBUG_WAIT_BUFFER; retry_wait(t,RETRY_DEBUG_WAIT); return;
+            t->phase=DEBUG_WAIT_BUFFER;
+            retry_buffer_slot(t,RETRY_DEBUG_WAIT,md_memory_buffers(t->memory),MD_BUFFER_ORDINARY); return;
         }
         if (error) {
             debugger_wait_release(t); t->phase=IDLE;

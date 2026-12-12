@@ -97,8 +97,9 @@ static int dispatch(struct md_fs_context *context, const struct md_fs_packet *q,
             /* The authenticated exchange captures the same table turn as
              * SCM_RIGHTS. Path operations use its retained dentry, not a typed
              * provider's carrier; data operations still need the actual OFD. */
-            request.directory[i]=request.origin[i] && !(md_fs_operation_data_inputs(q->operation)&(1U<<i))
-                ? md_fs_anchor_fd(request.origin[i]) : fd;
+            int pin=md_fs_anchor_fd(request.origin[i]);
+            request.directory[i]=pin>=0 && !(md_fs_operation_data_inputs(q->operation)&(1U<<i))
+                ? pin : fd;
         }
     }
     struct md_fs_result result;
@@ -106,6 +107,7 @@ static int dispatch(struct md_fs_context *context, const struct md_fs_packet *q,
         .capacity = md_fs_reply_capacity(q->operation),
         .reserve_watch=q->operation==MD_FS_WATCH_READ,
         .origin=exchange && md_fs_operation_has_origin(q->operation) ? origin : NULL,
+        .slot_origin=exchange && md_fs_operation_slot_open(q->operation),
         .continuation=continuation};
     md_fs_context_execute(context, &request, &result, &buffer);
     md_fs_continuation_pending(NULL,continuation,&result);
@@ -189,6 +191,7 @@ static int continuation_progress(struct peer *peer) {
     struct md_fs_output output={.data=peer->reply.data,
         .capacity=md_fs_reply_capacity(operation),
         .origin=peer->exchange && md_fs_operation_has_origin(operation) ? &origin : NULL,
+        .slot_origin=peer->exchange && md_fs_operation_slot_open(operation),
         .directory_position=operation==MD_FS_GETDENTS ? &peer->directory_position : NULL,
         .continuation=&peer->continuation};
     struct md_fs_result result={.fd=-1,.error=ready<0 ? ready : 0};

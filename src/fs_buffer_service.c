@@ -10,6 +10,7 @@
 #include "task_resources.h"
 #include "task_descriptor.h"
 #include "fd_channel.h"
+#include "fd_inbox.h"
 #include "inode_watch.h"
 #include "ofd_order.h"
 #include "file_open_job.h"
@@ -64,6 +65,7 @@ struct md_fs_buffer_request {
     struct md_fs_buffer_request *next;
     struct md_interception_buffer buffer;
     struct md_fd_order files;
+    struct md_fd_order proc_files;
     struct md_fs_order order;
     struct md_ofd_order cursor;
     int cursor_waiting;
@@ -112,7 +114,7 @@ struct md_fs_buffer_request {
     unsigned capture_mask;
     unsigned capture_active;
     int capturing;
-    int export_number, exporting, export_confirmed;
+    int export_number, exporting, export_confirmed, inbox;
     pid_t actor;
     int submitted, error, executable;
     atomic_int cancelled;
@@ -157,7 +159,9 @@ static void dispose(struct md_fs_buffer_request *r) {
     if (*p) *p=r->next;
     if (r->task_started) md_domain_set_cwd(r->context.task.fs,NULL);
     md_fd_channel_capture_cancel(&r->export_capture);
+    if (r->inbox>=0) close(r->inbox);
     if (r->order.fs && md_fs_order_cancel(&r->order)==1) md_fs_order_complete(&r->order);
+    if (r->proc_files.table && md_fd_order_cancel(&r->proc_files)==1) md_fd_order_complete(&r->proc_files);
     if (r->files.table && md_fd_order_cancel(&r->files)==1) md_fd_order_complete(&r->files);
     if (r->cursor.owner && md_ofd_order_cancel(&r->cursor)==1) md_ofd_order_complete(&r->cursor);
     for (unsigned i=0;i<2;++i) {
@@ -388,23 +392,50 @@ int md_fs_buffer_export_pending(const struct md_fs_buffer_request *r) {
     return r && (r->exporting || r->channel_checking);
 }
 int md_fs_buffer_export_install(struct md_fs_buffer_request *r,const struct md_fd_channel_gate *gate) {
-    if (!r || !r->exporting
+    if (!r || !r->exporting || !r->export
             || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING) return -EPERM;
-    return md_fd_channel_admit(r->export,r->files.table,&r->export_number,&r->export_confirmed,gate);
+    return md_fd_channel_admit_input(&r->export,r->files.table,&r->export_number,&r->export_confirmed,
+        gate,&r->export_capture);
+}
+struct md_fd_order *md_fs_buffer_export_sources(struct md_fs_buffer_request *r,int numbers[2],unsigned *count) {
+    if (!r || !r->exporting) return NULL;
+    *count=0;
+    for (unsigned i=0;i<2;++i)
+        if (r->export_mask&(1U<<i)) numbers[(*count)++]=r->request.directory[i];
+    return &r->files;
+}
+static void export_received(struct md_fs_buffer_request *r,int *fds,unsigned *count) {
+    unsigned index=0;
+    for (unsigned i=0;i<2;++i)
+        if (r->export_mask&(1U<<i)) r->request.directory[i]=r->captured[i]=fds[index++];
+    *count=0;
+}
+void md_fs_buffer_export_received(struct md_fs_buffer_request *r,int error,struct md_received_fds *received) {
+    r->exporting=0;
+    if (r->inbox>=0) { close(r->inbox); r->inbox=-1; }
+    md_fd_channel_capture_cancel(&r->export_capture);
+    if (!error) export_received(r,received->fds,&received->count);
+    md_received_fds_release(received);
+    submit(r,error);
 }
 int md_fs_buffer_export_sent(struct md_fs_buffer_request *r, int error) {
     if (!r || !r->exporting || error>0 || error < -4095) return -EINVAL;
+    r->exporting=0;
+    if (r->inbox>=0) {
+        if (error) close(r->inbox);
+        else {
+            int fd=md_fd_inbox_take(r->inbox,r->context.peer);
+            if (fd<0) error=fd;
+            else r->request.directory[0]=r->captured[0]=fd;
+        }
+        r->inbox=-1;
+        submit(r,error); return 0;
+    }
     struct md_fd_channel_input message;
     int received=md_fd_channel_capture_finish(&r->export_capture,&message);
     if (!error) error=received;
-    if (!error) {
-        unsigned index=0;
-        for (unsigned i=0;i<2;++i)
-            if (r->export_mask&(1U<<i)) r->request.directory[i]=r->captured[i]=message.fd[index++];
-        message.count=0;
-    }
+    if (!error) export_received(r,message.fd,&message.count);
     md_fd_channel_input_close(&message);
-    r->exporting=0;
     submit(r,error); return 0;
 }
 static int export_begin(struct md_fs_buffer_request *r) {
@@ -419,6 +450,17 @@ static int export_begin(struct md_fs_buffer_request *r) {
         r->service->complete(r,r->actor,MD_FS_BUFFER_CHANNEL_CHECK);
         return 0;
     }
+    /* A cursor may enumerate its own descriptor table. Once a caller closes
+     * the last channel, seeking or reading must not keep recreating it. */
+    if (!error && !r->export && r->export_mask==1 &&
+            (r->request.operation==MD_FS_GETDENTS || r->request.operation==MD_FS_SEEKDIR)) {
+        r->inbox=md_fd_inbox_open(&r->output->inbox.name);
+        if (r->inbox<0) return r->inbox;
+        r->output->inbox.recipient=getpid();
+        r->exporting=1;
+        r->service->complete(r,r->actor,MD_FS_BUFFER_CURSOR_EXPORT);
+        return 0;
+    }
     if (!error && !r->export) error=md_fd_channel_new(&r->export);
     if (error) return error;
     error=md_fd_channel_capture_begin(r->export,r->context.peer,
@@ -427,6 +469,10 @@ static int export_begin(struct md_fs_buffer_request *r) {
     r->output->export.request=r->export_capture.request;
     r->output->export.mask=r->export_mask;
     r->output->export.number=r->export_number;
+    /* A proc operand initially has base -1. Only publish actual guest slots
+     * selected for export under this turn, never a worker's captured FD. */
+    for (unsigned i=0;i<2;++i)
+        if (r->export_mask&(1U<<i)) r->output->input.base[i]=r->request.directory[i];
     r->exporting=1;
     /* EVENT_WAIT: caller exports the selected inputs then acknowledges send;
      * task death drains/discards its queue entry and releases the table turn. */
@@ -435,6 +481,9 @@ static int export_begin(struct md_fs_buffer_request *r) {
 }
 int md_fs_buffer_capture_pending(const struct md_fs_buffer_request *r) {
     return r && r->capturing;
+}
+int md_fs_buffer_inspects_dentry(const struct md_fs_buffer_request *r) {
+    return r && (r->request.operation==MD_FS_FSTAT || r->request.operation==MD_FS_ACCESS);
 }
 int md_fs_buffer_capture_start(struct md_fs_buffer_request *r) {
     if (!r || r->capturing!=1 || r->cancelled) return -EINVAL;
@@ -463,12 +512,69 @@ int md_fs_buffer_capture_target(const struct md_fs_buffer_request *r, struct md_
     *out=r->request.capture[r->capture_mask&1 ? 0 : 1];
     return out->path ? 0 : -EINVAL;
 }
+static int copy_slot(struct md_fs_buffer_request *r,int number,int *process) {
+    return r->service->descriptor_capture ? r->service->descriptor_capture(r->actor,number)
+        : md_task_descriptor_copy(r->actor,number,process);
+}
+static void capture_next(struct md_fs_buffer_request *,int);
 static void capture_begin(struct md_fs_buffer_request *r) {
-    r->capture_active=r->capture_mask&1 ? 1 : 2;
+    unsigned first=r->capture_mask&1 ? 0 : 1;
+    r->capture_active=1U<<first;
     if (r->capture_mask==3 && r->request.capture[0].flags==r->request.capture[1].flags
             && !strcmp(r->request.capture[0].path,r->request.capture[1].path)) r->capture_active=3;
     r->capturing=1;
+    if (r->capture_active==3 && !r->request.origin[first]) first=1;
+    if (r->request.origin[first] && md_fs_anchor_fd(r->request.origin[first])<0) {
+        /* The proc owner authorized this slot, but no private pin holds the
+         * inode. Capture under its own turn, never waiting on a peer table
+         * while holding the caller's. Both active operands name the same slot. */
+        const char *path=r->request.capture[first].path;
+        struct md_proc_path p=md_proc_path_for(path,r->context.task.tid,r->context.task.tgid);
+        struct md_task_snapshot target={0};
+        int error=md_task_registry_read(r->service->tasks,p.process,0,&target);
+        /* In /proc/PID/task/TID, a local TID alone does not prove that the
+         * prefix belongs to its thread group. Let proc resolve other prefixes. */
+        int local=!error && target.tgid==r->context.task.tgid && target.files==r->files.table
+            && (p.kind==MD_PROC_FD || md_proc_path_for(path,target.tid,target.tgid).kind==MD_PROC_FD);
+        if (!error && target.files!=r->files.table) {
+            int ready=md_fd_order_begin(target.files,&r->proc_files,NULL);
+            error=ready>0 ? md_fd_order_start(&r->proc_files) : ready<0 ? ready : -EAGAIN;
+        }
+        for (unsigned i=0;i<2 && !error;++i) if ((r->capture_active&(1U<<i)) && r->request.origin[i]
+                && !md_fd_origins_matches_native(target.files,p.descriptor,r->request.origin[i])) error=-ESTALE;
+        md_task_snapshot_release(&target);
+        if (error) { md_fs_buffer_capture_finish(r,-1,error,NULL,NULL,0); return; }
+        if (local) {
+            if ((r->request.capture[first].flags&O_DIRECTORY) && md_fs_anchor_kind(r->request.origin[first])!=S_IFDIR) {
+                md_fs_buffer_capture_finish(r,-1,-ENOTDIR,NULL,NULL,0); return;
+            }
+            int process=-1;
+            int fd=copy_slot(r,p.descriptor,&process);
+            md_task_descriptor_release(&process);
+            if (!md_task_descriptor_needs_export(fd)) {
+                md_fs_buffer_capture_finish(r,fd,fd<0 ? fd : 0,NULL,NULL,0);
+                return;
+            }
+            for (unsigned i=0;i<2;++i) if (r->capture_active&(1U<<i)) {
+                r->request.directory[i]=p.descriptor;
+                r->request.capture[i]=(struct md_fs_task_capture){0};
+            }
+            r->export_mask|=r->capture_active;
+            r->capturing=0;
+            capture_next(r,0); return;
+        }
+        /* Even CLONE_FILES across processes is not proc access authority.
+         * Keep the target turn while the caller opens the real proc path. */
+    }
     r->service->complete(r,r->actor,0);
+}
+static void select_proc_origin(struct md_fs_buffer_request *r,unsigned index,struct md_fs_anchor *origin) {
+    r->request.origin[index]=origin;
+    int fd=md_fs_anchor_fd(origin);
+    if (fd<0) return;
+    r->request.directory[index]=fd;
+    r->request.capture[index]=(struct md_fs_task_capture){0};
+    r->capture_mask&=~(1U<<index);
 }
 static int fdinfo_subject(struct md_fs_request *q) {
     if (q->operation!=MD_FS_FDINFO || !q->capture[0].path) return 0;
@@ -531,6 +637,11 @@ int md_fs_buffer_capture_finish(struct md_fs_buffer_request *r, int descriptor, 
         if (descriptor>=0) close(descriptor);
         dispose(r); return 0;
     }
+    if (r->proc_files.table) {
+        int released=md_fd_order_cancel(&r->proc_files);
+        if (released==1) released=md_fd_order_complete(&r->proc_files);
+        if (!error) error=released;
+    }
     struct md_fs_task_input *input=r->continuation ? r->continuation->task_input : NULL;
     if (directory && input && !input->completed && !error && directory_size<=input->directory_limit) {
         input->directory=directory; input->directory_size=directory_size;
@@ -561,16 +672,20 @@ int md_fs_buffer_capture_finish(struct md_fs_buffer_request *r, int descriptor, 
         }
         if (!owned) { close(descriptor); error=-EPROTO; }
     } else if (descriptor>=0) close(descriptor);
+    capture_next(r,error);
+    return 0;
+}
+static void capture_next(struct md_fs_buffer_request *r,int error) {
     r->capture_mask&=~r->capture_active;
     r->capture_active=0;
-    if (!error && r->capture_mask) { capture_begin(r); return 0; }
+    if (!error && r->capture_mask) { capture_begin(r); return; }
     int released=retains_context(r) ? 0 : md_fs_order_complete(&r->order);
     if (!error) error=released;
     if (!error && r->export_mask) {
         error=export_begin(r);
-        if (!error) return 0;
+        if (!error) return;
     }
-    submit(r,error); return 0;
+    submit(r,error);
 }
 int md_fs_buffer_channel_observed(struct md_fs_buffer_request *r) {
     if (!r || !r->channel_checking || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING) return -EINVAL;
@@ -756,9 +871,11 @@ static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
     memset(r->output->source,0,sizeof(r->output->source));
     struct md_fs_output output={.data=reply->data,.capacity=sizeof(reply->data),
         .reopens_path=1,
+        .caller_open=md_fs_worker_caller_open(r->service->worker,&r->request),
         .reserve_watch=r->request.operation==MD_FS_WATCH_READ,
         .directory_position=r->request.operation==MD_FS_GETDENTS ? &r->position : NULL,
         .origin=md_fs_operation_has_origin(r->request.operation) ? &r->opened.origin : NULL,
+        .slot_origin=md_fs_operation_slot_open(r->request.operation),
         .control=control_open,.control_context=r,.landlock=&r->landlock};
     if (md_fs_operation_value(r->request.operation)) {
         output.data=r->output->value; output.capacity=sizeof(r->output->value);
@@ -920,7 +1037,7 @@ static struct md_fs_buffer_request *request_new(struct md_fs_buffer_service *s,p
     struct md_fs_buffer_request *r=calloc(1,sizeof(*r)+extra);
     if (!r) return NULL;
     atomic_init(&r->cancelled,0);
-    r->service=s; r->actor=actor; r->opened.fd=r->control_descriptor=r->fifo_control=-1;
+    r->service=s; r->actor=actor; r->opened.fd=r->control_descriptor=r->fifo_control=r->inbox=-1;
     r->restricted=!s->restricted || s->restricted(actor);
     r->images=(struct md_command_images)MD_COMMAND_IMAGES_EMPTY;
     r->snapshot.fd=-1; r->captured[0]=r->captured[1]=-1;
@@ -1230,11 +1347,8 @@ static int capture_native_path(struct md_fs_buffer_request *r,unsigned index,con
     if (found) r->input[index]=md_fs_anchor_retain(native.origin);
     md_task_snapshot_release(&target);
     if (!found) return 0;
-    if ((capture->flags&O_DIRECTORY) && native.kind!=S_IFDIR) return -ENOTDIR;
-    r->request.origin[index]=r->input[index];
-    r->request.directory[index]=md_fs_anchor_fd(r->input[index]);
-    r->capture_mask&=~(1U<<index);
-    r->request.capture[index]=(struct md_fs_task_capture){0};
+    if ((capture->flags&O_DIRECTORY) && native.kind!=S_IFDIR && md_fs_anchor_fd(native.origin)>=0) return -ENOTDIR;
+    select_proc_origin(r,index,r->input[index]);
     return 1;
 }
 static long proc_display(struct md_fs_buffer_request *r,struct md_fd_object *object) {
@@ -1279,15 +1393,13 @@ static int capture_proc_object(struct md_fs_buffer_request *r,unsigned index,lon
         r->input[index]=md_fs_anchor_retain(md_fs_anchor_from_object(object));
         md_fd_object_release(object);
         if (!r->input[index]) return 0;
-        if ((capture->flags&O_DIRECTORY) && md_fs_anchor_kind(r->input[index])!=S_IFDIR)
+        if ((capture->flags&O_DIRECTORY) && md_fs_anchor_fd(r->input[index])>=0
+                && md_fs_anchor_kind(r->input[index])!=S_IFDIR)
             return -ENOTDIR;
         /* Capture authorizes the owner and selects its retained object. A
          * directory's mount/provider is as essential as a typed file's name;
          * reopening its native carrier would discard that namespace. */
-        r->request.origin[index]=r->input[index];
-        r->request.directory[index]=md_fs_anchor_fd(r->input[index]);
-        r->capture_mask&=~(1U<<index);
-        r->request.capture[index]=(struct md_fs_task_capture){0};
+        select_proc_origin(r,index,r->input[index]);
         return 1;
     }
     if ((kind!=MD_PROC_ROOT && kind!=MD_PROC_CWD && kind!=MD_PROC_EXE) || !path.tail || *path.tail) return 0;
@@ -1369,8 +1481,8 @@ int md_fs_buffer_progress(struct md_fs_buffer_service *s) {
                     if (!found) {
                         r->input[i]=md_fs_anchor_retain(md_fs_anchor_from_object(r->control_input));
                         if (!r->input[i]) { error=-EOPNOTSUPP; break; }
-                        r->request.origin[i]=r->input[i];
-                        r->request.directory[i]=md_fs_anchor_fd(r->input[i]);
+                        select_proc_origin(r,i,r->input[i]);
+                        continue;
                     } else if (found<0) { error=found; break; }
                     r->capture_mask&=~(1U<<i);
                     r->request.capture[i]=(struct md_fs_task_capture){0};
@@ -1401,6 +1513,15 @@ int md_fs_buffer_progress(struct md_fs_buffer_service *s) {
             if (i==1 && r->request.fdinfo_slot.task && base>=0 && md_fd_origins_native(&r->files,base,&native)) {
                 r->input[i]=md_fs_anchor_retain(native.origin);
                 r->request.fdinfo_slot.native_origin=1;
+                if (!r->request.control.ops && md_fs_anchor_fd(native.origin)<0
+                        && md_fs_anchor_carrier_kind(md_fs_anchor_object(native.origin))==S_IFREG) {
+                    /* fdinfo_subject matched the caller and slot. Capture the
+                     * real proc record, not the OFD it describes; the reader
+                     * rechecks this exact annotation under its own table turn. */
+                    r->request.origin[i]=r->input[i];
+                    r->request.directory[i]=-1;
+                    continue;
+                }
             } else if (base==AT_FDCWD) r->input[i]=md_fs_anchor_retain(r->context.task.cwd);
             else if (base>=0) r->input[i]=md_fd_origins_get(r->files.table,base,NULL);
             if (!i && base>=0 && r->request.operation==MD_FS_FSTAT) {
@@ -1427,8 +1548,9 @@ int md_fs_buffer_progress(struct md_fs_buffer_service *s) {
             }
             if (base!=-1) {
                 r->request.origin[i]=r->input[i];
-                if (r->input[i] && !(data&(1U<<i))) {
-                    r->request.directory[i]=md_fs_anchor_fd(r->input[i]);
+                int path_fd=md_fs_anchor_fd(r->input[i]);
+                if (path_fd>=0 && !(data&(1U<<i))) {
+                    r->request.directory[i]=path_fd;
                 } else if (r->captured_only) {
                     error=MD_FS_BUFFER_NEEDS_TASK;
                 } else if (base>=0) {
@@ -1437,15 +1559,16 @@ int md_fs_buffer_progress(struct md_fs_buffer_service *s) {
                     display=proc_display(r,object);
                     if (display) { md_fd_object_release(object); break; }
                     int pin=md_fd_native_pin_descriptor(object);
-                    int fd=pin<0 ? (s->descriptor_capture ? s->descriptor_capture(r->actor,base)
-                            : md_task_descriptor_copy(r->actor,base,&process))
+                    int fd=pin<0 ? copy_slot(r,base,&process)
                         : fcntl(pin,F_DUPFD_CLOEXEC,3);
                     if (pin>=0 && fd<0) fd=-errno;
                     md_fd_object_release(object);
-                    if (md_task_descriptor_needs_export(fd)
-                            && (r->request.operation==MD_FS_FSTAT || r->request.operation==MD_FS_READLINK)) {
-                        /* O_PATH proc symlinks may be withheld from SCM_RIGHTS
-                         * by Android. Metadata needs identity, not the source OFD. */
+                    if (md_task_descriptor_needs_export(fd) && (!r->input[i] || path_fd>=0)
+                            && (r->request.operation==MD_FS_FSTAT || r->request.operation==MD_FS_READLINK
+                                || r->request.operation==MD_FS_WATCH_CONTAINS)) {
+                        /* Pin the actual inode for metadata and watch identity.
+                         * Neither needs the OFD nor a right in the caller's
+                         * Unix queue. Reading a watch still needs its socket. */
                         int path=md_task_descriptor_pin(r->actor,base);
                         if (path>=0) fd=path;
                     }

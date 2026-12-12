@@ -7,6 +7,7 @@
 #include "mount_graph.h"
 #include "sealed_manifest.h"
 #include "fd_receipt.h"
+#include "received_fds.h"
 #include "temporary_directory.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -14,10 +15,11 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { MAGIC=0x4d444f56U, VERSION=9, MAX=MD_FD_RECEIPT_MAX };
+enum { MAGIC=0x4d444f56U, VERSION=10, MAX=MD_FD_RECEIPT_MAX };
+enum { PATH_PIN, TMPFILE_PIN, LIVE_REGULAR };
 struct span { uint32_t start, count; struct md_fd_identity identity; };
 struct origin { uint32_t view, owner, mount, descriptor; struct md_fd_identity identity; uint64_t generation;
-    struct md_fd_identity endpoint; char fifo_channel[32]; uint64_t dentry; uint32_t native_leaf,tmpfile; };
+    struct md_fd_identity endpoint; char fifo_channel[32]; uint64_t dentry; uint32_t native_leaf,custody; };
 struct manifest {
     uint32_t magic, version, count, origins, views, owners, rights, reserved;
     struct md_fd_message_route route;
@@ -82,12 +84,15 @@ static int identity(int fd, struct md_fd_identity *out) {
     struct stat st; if (fstat(fd,&st)) return -errno;
     *out=md_fd_identity(&st); return 0;
 }
-static int path_identity(int fd, struct md_fd_identity *out) {
-    *out=(struct md_fd_identity){0};
-    int flags=fcntl(fd,F_GETFL);
-    if (flags<0) return -errno;
-    if (!(flags&O_PATH)) return -EPROTO;
-    return identity(fd,out);
+static int verify_identity(int fd, struct md_fd_identity expected, int path_only, int mismatch) {
+    if (path_only) {
+        int flags=fcntl(fd,F_GETFL);
+        if (flags<0) return -errno;
+        if (!(flags&O_PATH)) return -EPROTO;
+    }
+    struct stat st;
+    if (fstat(fd,&st)) return -errno;
+    return md_fd_identity_same(md_fd_identity(&st),expected) ? 0 : mismatch;
 }
 static int fifo_channel(const struct md_fs_anchor *a,char channel[32]) {
     struct stat st;
@@ -105,6 +110,11 @@ static unsigned view_slot(const struct md_fs_anchor *a) {
     if (a->view->tree) for (unsigned i=0;i<a->view->tree->count;++i)
         if (a->mount==&a->view->tree->mounts[i]) return i+1;
     return UINT_MAX;
+}
+/* Every record holds a mount pin. Only a pinned path and a tmpfile lease
+ * consume additional rights; the live regular file travels with the data. */
+static unsigned origin_rights(const struct origin *o) {
+    return 1U+(o->custody!=LIVE_REGULAR)+(o->custody==TMPFILE_PIN);
 }
 static void add_span(struct span *s, struct md_fs_origin_parcel *p, int *fd, unsigned n) {
     s->start=p->count; s->count=n;
@@ -140,14 +150,21 @@ int md_fs_origin_export_entries(const struct md_fd_message *message, struct md_f
         if (n<data.origins) continue;
         if (!a->view || !a->lifetime || a->lifetime->device!=data.store.device
                 || a->lifetime->inode!=data.store.inode) return -EXDEV;
-        anchors[data.origins++]=a; rights+=2;
+        anchors[data.origins++]=a;
         struct origin *o=&data.origin[n];
         o->identity=(struct md_fd_identity){a->device,a->inode}; o->mount=view_slot(a);
         o->endpoint=a->endpoint;
         o->dentry=a->dentry; o->native_leaf=a->native_leaf;
-        if (a->tmpfile_lease>=0) { o->tmpfile=1; ++rights; }
-        r=fifo_channel(a,o->fifo_channel);
-        if (r) return r;
+        if (a->fd<0) {
+            if (a->kind!=S_IFREG || a->endpoint.device || a->endpoint.inode || a->tmpfile_lease>=0 || a->fifo_custody)
+                return -EOPNOTSUPP;
+            o->custody=LIVE_REGULAR;
+        } else {
+            o->custody=a->tmpfile_lease>=0 ? TMPFILE_PIN : PATH_PIN;
+            r=fifo_channel(a,o->fifo_channel);
+            if (r) return r;
+        }
+        rights+=origin_rights(o);
         o->generation=a->mount->generation;
         if (o->mount==UINT_MAX) return -ESTALE;
         unsigned v=0; while (v<data.views && views[v]!=a->view) ++v;
@@ -182,18 +199,21 @@ int md_fs_origin_export_entries(const struct md_fd_message *message, struct md_f
         md_mount_graph_parcel_close(&p);
     }
     for (unsigned i=0;!r && i<data.origins;++i) {
-        struct md_fd_identity actual;
-        if (candidate.count>=rights) { r=-ESTALE; break; }
-        r=path_identity(anchors[i]->fd,&actual);
-        if (!r && !md_fd_identity_same(actual,data.origin[i].identity)) r=-ESTALE;
-        int fd=r ? -1 : fcntl(anchors[i]->fd,F_DUPFD_CLOEXEC,3);
-        if (!r && fd<0) r=-errno;
-        if (!r) { data.origin[i].descriptor=candidate.count; candidate.fd[candidate.count++]=fd; }
+        struct origin *o=&data.origin[i];
+        if (origin_rights(o)>rights-candidate.count) { r=-ESTALE; break; }
+        o->descriptor=candidate.count;
+        if (o->custody!=LIVE_REGULAR) {
+            r=verify_identity(anchors[i]->fd,o->identity,1,-ESTALE);
+            if (!r) {
+                int fd=fcntl(anchors[i]->fd,F_DUPFD_CLOEXEC,3);
+                if (fd<0) r=-errno; else candidate.fd[candidate.count++]=fd;
+            }
+        }
         if (!r) {
             int pin=md_mount_graph_acquire_pin(anchors[i]->view,anchors[i]->mount);
             if (pin<0) r=pin; else candidate.fd[candidate.count++]=pin;
         }
-        if (!r && data.origin[i].tmpfile) {
+        if (!r && o->custody==TMPFILE_PIN) {
             int lease=fcntl(anchors[i]->tmpfile_lease,F_DUPFD_CLOEXEC,3);
             if (lease<0) r=-errno; else candidate.fd[candidate.count++]=lease;
         }
@@ -256,10 +276,8 @@ static struct cached_view *find(struct cached_view *p, struct md_fd_identity id)
 static int check_span(const struct span *s, unsigned max, unsigned *next, struct md_fs_origin_parcel *p, int graph) {
     if (s->start!=*next || !s->count || s->count>max || s->count>p->count-*next) return -EPROTO;
     if (!graph) {
-        struct md_fd_identity actual;
-        int r=identity(p->fd[*next],&actual);
+        int r=verify_identity(p->fd[*next],s->identity,0,-EPROTO);
         if (r) return r;
-        if (!md_fd_identity_same(actual,s->identity)) return -EPROTO;
     }
     /* Graph restore checks the stream inside the immutable snapshot. */
     *next+=s->count; return 0;
@@ -287,16 +305,18 @@ static int validate(struct md_fs_origin_imports *s, const struct md_fd_message_r
     for (unsigned i=0;!r && i<m->owners;++i) r=check_span(&m->owner[i],MD_INODE_CUSTODY_FDS,&next,p,0);
     for (unsigned i=0;!r && i<m->views;++i) r=check_span(&m->view[i],MD_MOUNT_GRAPH_FDS,&next,p,1);
     for (unsigned i=0;!r && i<m->origins;++i) {
-        struct origin *o=&m->origin[i]; struct md_fd_identity actual;
-        if (o->view>=m->views || o->owner>=m->owners || o->descriptor!=next || next>=p->count
-                || o->tmpfile>1 || o->native_leaf>1 || o->dentry>INT64_MAX) return -EPROTO;
-        r=path_identity(p->fd[next++],&actual);
-        if (!r && !md_fd_identity_same(actual,o->identity)) r=-EPROTO;
-        if (!r) {
-            if (next>=p->count) r=-EPROTO; else ++next;
+        struct origin *o=&m->origin[i];
+        if (o->view>=m->views || o->owner>=m->owners || o->descriptor!=next
+                || o->custody>LIVE_REGULAR || origin_rights(o)>p->count-next
+                || o->native_leaf>1 || o->dentry>INT64_MAX) return -EPROTO;
+        if (o->custody==LIVE_REGULAR) {
+            if (o->endpoint.device || o->endpoint.inode || memcmp(o->fifo_channel,(char[32]){0},32))
+                return -EPROTO;
+        } else {
+            r=verify_identity(p->fd[next++],o->identity,1,-EPROTO);
         }
-        if (!r && o->tmpfile) {
-            if (next>=p->count) return -EPROTO;
+        ++next; /* Mount pin; its graph identity is checked during restore. */
+        if (!r && o->custody==TMPFILE_PIN) {
             int lease=p->fd[next++];
             r=md_temporary_directory_check(lease);
             struct stat expected,parent;
@@ -325,11 +345,12 @@ static int validate(struct md_fs_origin_imports *s, const struct md_fd_message_r
 }
 static int take(struct md_fs_origin_parcel *p, unsigned slot) { int fd=p->fd[slot]; p->fd[slot]=-1; return fd; }
 static int import(struct md_fs_origin_imports *s, const struct md_fd_message_route *route,
-        struct md_fs_origin_parcel *p, struct md_fs_origin_vector **out) {
+        struct md_fs_origin_parcel *p, const struct md_received_fds *data, struct md_fs_origin_vector **out) {
     if (!s || !route || !out || *out) return -EINVAL;
     struct manifest m;
     int r=validate(s,route,p,&m);
     if (r) return r;
+    if (data && data->count!=m.count) return -EPROTO;
     struct md_inode_lifetime *owners[MAX]={0};
     struct md_mount_namespace *views[MAX]={0};
     struct md_fs_anchor *anchors[MAX]={0};
@@ -365,15 +386,18 @@ static int import(struct md_fs_origin_imports *s, const struct md_fd_message_rou
         if (!mount->id || o->generation!=mount->generation) {
             r=-ESTALE; break;
         }
+        unsigned slot=o->descriptor;
+        int path=o->custody==LIVE_REGULAR ? -1 : p->fd[slot++];
         struct md_fs_anchor *a=md_view_anchor_import(owners[o->owner],view,
-            mount,p->fd[o->descriptor],p->fd[o->descriptor+1],
+            mount,path,p->fd[slot],
             o->identity.device,o->identity.inode);
         if (!a) { r=-errno; break; }
         a->endpoint=o->endpoint;
         a->dentry=o->dentry; a->native_leaf=o->native_leaf;
-        take(p,o->descriptor);
-        take(p,o->descriptor+1);
-        if (o->tmpfile) a->tmpfile_lease=take(p,o->descriptor+2);
+        if (path>=0) take(p,o->descriptor);
+        else a->kind=S_IFREG;
+        take(p,slot);
+        if (o->custody==TMPFILE_PIN) a->tmpfile_lease=take(p,slot+1);
         anchors[i]=a;
         if (o->fifo_channel[0]) {
             char channel[33]={0}; memcpy(channel,o->fifo_channel,32);
@@ -383,8 +407,17 @@ static int import(struct md_fs_origin_imports *s, const struct md_fd_message_rou
                 if (o->fifo_channel[j]) { r=-EPROTO; break; }
         }
     }
+    for (unsigned i=0;!r && i<m.count;++i) if (m.index[i]) {
+        struct md_fs_anchor *a=anchors[m.index[i]-1];
+        if (a->fd<0) {
+            struct stat st;
+            if (!data) r=-EPROTO;
+            else if (fstat(data->fds[i],&st)) r=-errno;
+            else if (!S_ISREG(st.st_mode) || st.st_dev!=a->device || st.st_ino!=a->inode) r=-ESTALE;
+        } else if (data) r=md_fs_anchor_check_fd(a,data->fds[i]);
+        if (!r) v->entries[i]=md_fs_anchor_retain(a);
+    }
     if (!r) {
-        for (unsigned i=0;i<m.count;++i) if (m.index[i]) v->entries[i]=md_fs_anchor_retain(anchors[m.index[i]-1]);
         while (pending) { struct cached_view *next=pending->next; pending->next=s->views; s->views=pending; pending=next; }
         *out=v;
     } else md_fs_origin_vector_free(v);
@@ -395,7 +428,7 @@ static int import(struct md_fs_origin_imports *s, const struct md_fd_message_rou
     return r;
 }
 int md_fs_origin_import(struct md_fs_origin_imports *s, const struct md_fd_message_route *route,
-        struct md_fs_origin_parcel *p, struct md_fs_origin_vector **out) {
+        struct md_fs_origin_parcel *p, const struct md_received_fds *data, struct md_fs_origin_vector **out) {
     if (!p) return -EINVAL;
-    int r=import(s,route,p,out); md_fs_origin_parcel_close(p); return r;
+    int r=import(s,route,p,data,out); md_fs_origin_parcel_close(p); return r;
 }

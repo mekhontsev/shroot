@@ -52,6 +52,7 @@ enum retry_kind {
     RETRY_MEMORY_ACCESS=1u<<20, RETRY_ENTRY_MAPPING=1u<<21
 };
 
+enum metadata_step { METADATA_CAPTURE, METADATA_PROC_STAT, METADATA_PROC_OPEN, METADATA_RECEIVE };
 struct metadata_operation {
     enum phase previous;
     struct seccomp_notif request;
@@ -65,7 +66,8 @@ struct metadata_operation {
     struct md_fs_buffer_request *stat_call;
     struct user_pt_regs control;
     int waiting, checking;
-    int proc_attempted, proc_directory, proc_stat, task_open;
+    enum metadata_step step;
+    int proc_directory;
     size_t copied, output_size;
     uintptr_t output;
     char path[4096];
@@ -168,6 +170,7 @@ struct supervisor_fs_state {
     unsigned int descriptor_operation;
     unsigned long descriptor_argument;
     struct md_fd_return returned;
+    struct buffer_publication *publication;
     int return_waiting;
     int rights_delivered;
     int waiting;

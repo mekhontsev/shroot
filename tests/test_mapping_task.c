@@ -275,7 +275,7 @@ struct observed_mapping {
 static unsigned query_unavailable;
 static int query_error;
 
-/* Optional Linux 6.11 observation ABI; build headers must not raise the 5.10
+/* Optional Linux 6.11 observation ABI; build headers must not raise the 5.4
  * runtime floor. The production owner and the text control do not use it. */
 struct mapping_query {
     uint64_t size, query_flags, query_addr, vma_start, vma_end, vma_flags;

@@ -4,12 +4,15 @@
 #include "fs_storage.h"
 #include "procfs_view.h"
 #include "file_permissions.h"
+#include "statx_abi.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 void md_view_location_close(struct md_view_location *p) {
@@ -50,6 +53,9 @@ int md_view_descriptor(struct md_filesystem *fs, int fd, const struct md_fs_anch
     out->fd=copy;
     return 0;
 }
+static int native_proc_path(const char *path) {
+    return !strncmp(path,"/proc",5) && (!path[5] || path[5]=='/');
+}
 int md_view_task_path(struct md_filesystem *fs, int fd, const char *name, const char *tail,
         uint64_t resolve, int native_devices) {
     struct md_inode_boundary *boundary=fs->store->boundary;
@@ -57,9 +63,8 @@ int md_view_task_path(struct md_filesystem *fs, int fd, const char *name, const 
     char path[PATH_MAX];
     int r=md_view_fdpath(fd,path,sizeof(path));
     if (r) return r;
-    int proc=!strncmp(path,"/proc",5) && (!path[5] || path[5]=='/');
     int device=native_devices && !strncmp(path,"/dev",4) && (!path[4] || path[4]=='/');
-    if (!proc && !device) return 0;
+    if (!native_proc_path(path) && !device) return 0;
     struct stat st;
     if (fstat(fd,&st)) return -errno;
     if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
@@ -169,6 +174,58 @@ static int observe(struct path_walk *w,struct md_mount_namespace *view,struct md
 }
 static int plain_native(const struct md_view_mount *mount) {
     return mount && mount->backing==MD_MOUNT_NATIVE && !mount->provider && !mount->file.ops && !mount->cgroup;
+}
+/* A directory has no hardlink aliases within a native mount. Without a
+ * mount ID, require the live pin's actual parent and basename as well.
+ * The rendered path is never used to open anything. */
+static int directory_matches(int fd,int parent,const char *name,const struct md_statx *named) {
+    if (named->stx_mask&STATX_MNT_ID) {
+        struct md_statx held;
+        if (syscall(SYS_statx,fd,"",AT_EMPTY_PATH,STATX_MNT_ID,&held)
+                || !(held.stx_mask&STATX_MNT_ID) || held.stx_mnt_id!=named->stx_mnt_id) return 0;
+    }
+    char base[PATH_MAX],path[PATH_MAX];
+    if (md_view_fdpath(fd,path,sizeof(path)) || path[0]!='/' || native_proc_path(path)) return 0;
+    char *leaf=strrchr(path,'/');
+    if (strcmp(leaf+1,name) || md_view_fdpath(parent,base,sizeof(base))) return 0;
+    *leaf=0;
+    return !strcmp(base,leaf==path ? "/" : path);
+}
+/* An existing path pin can serve the next walk step without reopening the
+ * directory. Metadata-only consumers can finish synchronously on that pin. */
+static int pinned_directory_step(struct md_view_observer *observer,struct md_mount_namespace *view,
+        struct md_view_mount *mount,const struct path_point *parent,const char *name,
+        const char *child,int follow,struct path_point *next) {
+    if (!strcmp(name,"..")) return 0;
+    struct md_fs_mounts *tree=view ? view->tree : NULL;
+    if (!tree || (!tree->objects && !atomic_load_explicit(&tree->directory_count,memory_order_relaxed))) return 0;
+    struct md_statx named;
+    const unsigned fields=STATX_TYPE|STATX_INO;
+    if (syscall(SYS_statx,parent->fd,name,AT_SYMLINK_NOFOLLOW,fields|STATX_MNT_ID,&named)
+            || (named.stx_mask&fields)!=fields || !S_ISDIR(named.stx_mode)) return 0;
+    struct stat dir={.st_dev=makedev(named.stx_dev_major,named.stx_dev_minor),.st_ino=named.stx_ino};
+    if (md_view_mount_lookup(view,mount,&dir)) return 0;
+    const struct md_view_object *p=md_view_recorded(tree,&dir,mount);
+    struct md_fs_anchor *live=p ? NULL : md_view_directory_retain(tree,mount,&dir);
+    int fd=p ? p->fd : md_fs_anchor_fd(live);
+    if (fd<0 || !directory_matches(fd,parent->fd,name,&named)) {
+        md_fs_anchor_release(live);
+        return 0;
+    }
+    if (observer && observer->native && !strchr(child,'/') && strcmp(child,"..")
+            && strcmp(child,".") && strlen(child)<=NAME_MAX) {
+        struct stat st;
+        int error=fstatat(fd,child,&st,AT_SYMLINK_NOFOLLOW) ? -errno : 0;
+        if (error || (!(S_ISLNK(st.st_mode) && follow>0) && !md_view_mount_lookup(view,mount,&st))) {
+            md_fs_anchor_release(live);
+            observer->completed=1;
+            return error ? error : observer->native(observer->context,mount,&st);
+        }
+    }
+    int copy=fcntl(fd,F_DUPFD_CLOEXEC,0);
+    int error=copy<0 ? -errno : point_native(next,copy);
+    md_fs_anchor_release(live);
+    return error;
 }
 static int component(struct path_walk *w,struct md_mount_namespace *view,
         struct md_view_mount *mount,struct path_point *current,const char *name,
@@ -438,6 +495,10 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
                     observer->completed=1;
                     break;
                 }
+                if (!r && plain && !last && resolve==MD_VIEW_TASK_PATH && !missing) {
+                    r=pinned_directory_step(observer,view,mount,&current,name,rest,follow,&next);
+                    if (observer && observer->completed) break;
+                }
                 if (!r && last && !trailing && plain
                         && observer && (observer->native || observer->native_dentry)
                         && strcmp(name,"..") && strcmp(name,".")) {
@@ -460,7 +521,7 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
                         }
                     }
                 }
-                if (!r) r=component(&walk,view,mount,&current,name,todo,0,&next);
+                if (!r && next.fd<0) r=component(&walk,view,mount,&current,name,todo,0,&next);
             }
         }
         if (r==MD_OPERATION_PENDING && lookup && pending) {

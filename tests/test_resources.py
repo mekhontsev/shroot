@@ -21,7 +21,7 @@ def main():
     parser.add_argument("--server")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--diagnostics", action="store_true")
-    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "namespaces", "devpts", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "rpc", "stores", "durability"), default="all",
+    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "namespaces", "devpts", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "kernel-smoke", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "rpc", "stores", "durability"), default="all",
                         help="Run resource regressions, FD handoff/parcel, terminal RPC custody, native FD lifecycle, or worker transport")
     parser.add_argument("--range-group", choices=("table", "birth", "shared", "publication"),
                         help="Run one independent FD range group in both execution modes")
@@ -104,7 +104,7 @@ def main():
         basic = (("range-slot", "PASS close_range single CLOEXEC:"),
                  ("range-detach", "PASS close_range UNSHARE:"),
                  ("range-sparse", "PASS close_range CLOEXEC:")) if args.case == "fd-range" else ()
-        table = (*basic, ("range-batch", "PASS private range:"),
+        table = (("first-open-slot", "PASS first open:"), *basic, ("range-batch", "PASS private range:"),
                  ("range-capacity", "PASS shared empty range:"),
                  ("range-private-budget", "PASS private FD range:"),
                  ("range-origin", "PASS shared range: copied or retained namespace descriptor identity"),
@@ -233,26 +233,34 @@ def main():
               + root + "/store --bind /dev /attached --deadline-seconds 90 -- /bin/test mount-flags", "PASS guest mount flags")
 
     def check_kernel_workflows():
-        check("native read capture", executable("resource_guest") + " read-capture "
-              + root + "/native", "PASS read capture:")
+        smoke = args.case == "kernel-smoke"
+        if not smoke:
+            check("native read capture", executable("resource_guest") + " read-capture "
+                  + root + "/native", "PASS read capture:")
         result['kernelComparison'] = []
-        for name in KernelProfile.choices:
-            selected = KernelProfile(name)
-            selected.prepare(lambda argv: check('kernel admission ' + name, shlex.join(argv))['output'],
-                             executable("supervisor"))
+        profiles = [profile] if smoke else [KernelProfile(name) for name in profile.comparison()]
+        for selected in profiles:
+            name = selected.name
+            if 'probe' not in selected.evidence:
+                selected.prepare(lambda argv: check('kernel admission ' + name, shlex.join(argv), kernel=selected)['output'],
+                                 executable("supervisor"))
             result['kernelComparison'].append(selected.evidence)
-            for entry in (0, 1):
+            for entry, mode in enumerate(('base', 'lazy')):
                 runner = shlex.join([executable("run"), *selected.options,
                                     '--statistics', '--env', f'SHROOT_MACHINE_ENTRY={entry}',
                                     '--user', '0:0', '--store', root + '/store', '--deadline-seconds', '90',
                                     '--', '/bin/test']) + ' '
                 value = check(f'guest kernel contract {name} entry={entry}', runner + 'kernel-profile',
-                              'PASS kernel profile guest:', kernel=selected)
+                              'PASS kernel profile guest:', kernel=selected, entry_mode=mode)
+                route = selected.observe_delivery(value['output'], mode)
                 records = [json.loads(line.removeprefix('SVC_RUNTIME_STATS '))
                            for line in value['output'].splitlines() if line.startswith('SVC_RUNTIME_STATS ')]
                 completed = sum(record['completed'] for record in records)
                 if (entry and not completed) or (not entry and completed):
                     raise AssertionError('Kernel profile changed the requested syscall entry mode')
+                if smoke:
+                    print(f'PASS kernel smoke: {name} {mode} delivery={route} lazyCalls={completed}', flush=True)
+                    continue
                 for case, message in (("read-capture", "PASS read capture:"),
                                       ("proc-thread-capture", "PASS proc task capture"),
                                       ("buffer-descriptors", "PASS buffered descriptors"),
@@ -539,6 +547,10 @@ def main():
               + "/store --deadline-seconds 90 -- /bin/test proc-custody /tmp", "PASS proc snapshot custody")
         check("guest proc snapshot semantics", guest_run + " --diagnostics --store " + root
               + "/store --deadline-seconds 90 -- /bin/test proc-snapshot /tmp", "PASS proc snapshots")
+        for label, command in (("native", executable("resource_guest")),
+                               ("guest", guest_run + " --store " + root + "/store -- /bin/test")):
+            check(label + " proc metadata with queued rights", command + " proc-metadata-quota /tmp",
+                  "PASS proc metadata with queued rights")
         check("native mount snapshot O_PATH", executable("resource_guest") + " proc-mount-paths "
               + root + "/native", "PASS mount snapshot O_PATH")
         check("guest mount snapshot O_PATH", guest_run + " --diagnostics --store " + root
@@ -667,6 +679,10 @@ def main():
             names = ("fd_observation", "task_helper_fd")
         if args.case in ("ipc-ancillary", "ipc-origin-guest", "ipc-paths", "ipc-custody"):
             names = ("bootstrap", "supervisor", "run", "service", "ipc_credentials_guest", "ipc_io_job", "fs_dispatch")
+        if args.case in ("cgroup", "kernel-baseline"):
+            names = ("bootstrap", "supervisor", "run", "service", "resource_guest", "test_task_resources")
+        if args.case == "kernel-smoke":
+            names = ("bootstrap", "supervisor", "run", "service", "resource_guest")
         if args.case in ("all", "kernel-baseline"):
             names += ("kernel_baseline", "capabilities")
         if args.case == "open-job":
@@ -699,8 +715,6 @@ def main():
             names = ("fs_dispatch",)
         if args.case == "ofd-order":
             names = ("test_task_resources",)
-        if args.case == "cgroup":
-            names = ("bootstrap", "supervisor", "run", "service", "resource_guest", "test_task_resources")
         if args.case == "pidfd-table":
             names = ("pidfd_table",)
         if args.case == "event-fairness":
@@ -1045,14 +1059,20 @@ def main():
                       absent_patterns=(r"assertion .* failed",))
             return
         if args.case in ("all", "kernel-baseline"):
+            # These controls install their own fault filters and ceilings.
+            # Do not stack the selected workload profile or claim their receipts.
+            control = KernelProfile('native')
             check("mandatory capability admission", executable("capabilities") + " "
                   + executable("supervisor") + " " + executable("bootstrap"),
-                  "PASS capability isolation")
+                  "PASS capability isolation", kernel=control)
             check("exact task kernel baseline", executable("kernel_baseline"),
-                  "PASS exact task kernel baseline")
-            check("resource model with 5.15 host profile", executable("kernel_baseline") + " --host "
-                  + executable("test_task_resources"), "PASS resource ownership")
-        if args.case in ("kernel-baseline", "namespaces", "devpts", "mount-flags"):
+                  "PASS exact task kernel baseline", kernel=control)
+            _, ceiling = profile.comparison()
+            component = KernelProfile(ceiling)
+            command = executable("kernel_baseline") + " --host " + executable("test_task_resources")
+            check(f"resource model with {ceiling} host profile", command,
+                  "PASS resource ownership", kernel=component)
+        if args.case in ("kernel-smoke", "kernel-baseline", "namespaces", "devpts", "mount-flags"):
             check("fixture directories", "mkdir -p " + root + "/native " + root + "/source/tmp "
                   + root + "/source/bin " + root + "/source/attached")
             check("stage guest image", "cp " + executable("resource_guest") + " " + root + "/source/bin/test")

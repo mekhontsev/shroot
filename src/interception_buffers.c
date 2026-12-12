@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "interception_buffers.h"
+#include "resource_order.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -15,6 +16,7 @@ struct md_interception_buffers {
     unsigned slots, ordinary, channels, references, next, next_reserved, next_channel;
     uint64_t generation;
     int fd, peer_readonly;
+    struct md_resource_wakeup *wait[MD_BUFFER_CHANNEL+1];
     struct slot slot[];
 };
 static int create(unsigned slots, size_t capacity, size_t clear_prefix,
@@ -65,6 +67,7 @@ struct md_interception_buffers *md_buffers_retain(struct md_interception_buffers
 }
 void md_buffers_release(struct md_interception_buffers *p) {
     if (!p || --p->references) return;
+    for (unsigned i=0;i<sizeof(p->wait)/sizeof(*p->wait);++i) md_resource_wakeup_release(p->wait[i]);
     if (p->memory) munmap(p->memory,p->size);
     if (p->fd>=0) close(p->fd);
     free(p);
@@ -77,16 +80,17 @@ static int valid(const struct md_interception_buffer *b) {
     return b->index<p->slots && b->generation && p->slot[b->index].extent && p->slot[b->index].generation==b->generation
         && p->slot[b->index].references ? 0 : -ESTALE;
 }
-static int take(struct md_interception_buffers *p, struct md_interception_buffer *out, int reserved,size_t capacity) {
+static int take(struct md_interception_buffers *p, struct md_interception_buffer *out,
+        enum md_buffer_partition part,size_t capacity) {
     if (!p || !out) return -EINVAL;
     if (out->pool) return -EBUSY;
     if (p->generation==UINT64_MAX || p->references==UINT_MAX) return -EOVERFLOW;
-    unsigned base=reserved==2 ? p->ordinary-p->channels : reserved ? p->ordinary : 0;
-    unsigned count=reserved==2 ? p->channels : reserved ? p->slots-p->ordinary : p->ordinary-p->channels;
+    unsigned base=part==MD_BUFFER_CHANNEL ? p->ordinary-p->channels : part==MD_BUFFER_RESERVED ? p->ordinary : 0;
+    unsigned count=part==MD_BUFFER_CHANNEL ? p->channels : part==MD_BUFFER_RESERVED ? p->slots-p->ordinary : p->ordinary-p->channels;
     if (!count) return -ENOTSUP;
     if (capacity>(count-1)*p->stride+p->capacity) return -ENOMEM;
     unsigned extent=capacity>p->capacity ? (unsigned)((capacity-p->capacity-1)/p->stride+2) : 1;
-    unsigned *next=reserved==2 ? &p->next_channel : reserved ? &p->next_reserved : &p->next;
+    unsigned *next=part==MD_BUFFER_CHANNEL ? &p->next_channel : part==MD_BUFFER_RESERVED ? &p->next_reserved : &p->next;
     for (unsigned n=0;n<count;++n) {
         unsigned i=base+(unsigned)(((uint64_t)*next+n)%count);
         if (extent>base+count-i) continue;
@@ -96,20 +100,20 @@ static int take(struct md_interception_buffers *p, struct md_interception_buffer
         for (j=0;j<extent;++j) p->slot[i+j]=(struct slot){.generation=p->generation,.references=1};
         p->slot[i].extent=extent;
         ++p->references; *next=(i-base+extent)%count;
-        if (!reserved) memset((char *)p->memory+i*p->stride,0,p->clear_prefix);
+        if (part==MD_BUFFER_ORDINARY) memset((char *)p->memory+i*p->stride,0,p->clear_prefix);
         *out=(struct md_interception_buffer){.pool=p,.index=i,.generation=p->generation};
         return 0;
     }
     return -EAGAIN;
 }
 int md_buffers_take(struct md_interception_buffers *p, struct md_interception_buffer *out) {
-    return take(p,out,0,0);
+    return take(p,out,MD_BUFFER_ORDINARY,0);
 }
 int md_buffers_take_sized(struct md_interception_buffers *p,size_t size,struct md_interception_buffer *out) {
-    return take(p,out,0,size);
+    return take(p,out,MD_BUFFER_ORDINARY,size);
 }
 int md_buffers_take_reserved(struct md_interception_buffers *p, struct md_interception_buffer *out) {
-    return take(p,out,1,0);
+    return take(p,out,MD_BUFFER_RESERVED,0);
 }
 int md_buffers_partition_channels(struct md_interception_buffers *p,unsigned count) {
     if (!p || count>=p->ordinary) return -EINVAL;
@@ -117,7 +121,14 @@ int md_buffers_partition_channels(struct md_interception_buffers *p,unsigned cou
     p->channels=count; return 0;
 }
 int md_buffers_take_channel(struct md_interception_buffers *p,struct md_interception_buffer *out) {
-    return take(p,out,2,0);
+    return take(p,out,MD_BUFFER_CHANNEL,0);
+}
+int md_buffers_await_slot(struct md_interception_buffers *p,enum md_buffer_partition part,
+        struct md_resource_wakeup *wake) {
+    if (!p || (unsigned)part>MD_BUFFER_CHANNEL || !wake) return -EINVAL;
+    if (p->wait[part]) return p->wait[part]==wake ? 0 : -EBUSY;
+    p->wait[part]=md_resource_wakeup_retain(wake);
+    return 0;
 }
 int md_buffer_pin(const struct md_interception_buffer *b, struct md_interception_buffer *out) {
     if (!out) return -EINVAL;
@@ -144,8 +155,14 @@ int md_buffer_release(struct md_interception_buffer *b) {
     if (!--p->slot[b->index].references) {
         unsigned extent=p->slot[b->index].extent;
         for (unsigned i=1;i<extent;++i) p->slot[b->index+i].references=0;
+        enum md_buffer_partition part=b->index>=p->ordinary ? MD_BUFFER_RESERVED
+            : b->index>=p->ordinary-p->channels ? MD_BUFFER_CHANNEL : MD_BUFFER_ORDINARY;
+        if (p->wait[part]) {
+            error=md_resource_wakeup_signal(p->wait[part]);
+            md_resource_wakeup_release(p->wait[part]); p->wait[part]=NULL;
+        }
     }
     *b=(struct md_interception_buffer){0};
     md_buffers_release(p);
-    return 0;
+    return error;
 }

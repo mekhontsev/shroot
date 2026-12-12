@@ -45,7 +45,9 @@ static inline int md_fs_operation_value(unsigned operation) {
         || operation==MD_FS_MOUNT || operation==MD_FS_OPEN_TREE || operation==MD_FS_FSCONFIG
         || operation==MD_FS_BPF || operation==MD_FS_LANDLOCK;
 }
-enum { MD_FS_STAT_MOUNT = 1, MD_FS_STAT_CANONICAL = 2 };
+/* The view knows its root independently of any host mount-ID lookup. */
+enum { MD_FS_STAT_MOUNT_ID = 1, MD_FS_STAT_CANONICAL = 2, MD_FS_STAT_MOUNT_ROOT = 4,
+    MD_FS_STAT_MOUNT = MD_FS_STAT_MOUNT_ID | MD_FS_STAT_MOUNT_ROOT };
 enum { MD_FS_FDINFO_ORDERED_FLAGS = 1 };
 /* A proc magic-link description may name another mount tree. It is display
  * text, not an executable identity or a path known to resolve in the caller. */
@@ -55,8 +57,11 @@ enum { MD_FS_REOPEN_MUTABLE=1, MD_FS_REOPEN_NATIVE=2, MD_FS_REOPEN_EXECUTE=4 };
 enum { MD_FS_OBJECT_EXECUTE=1 };
 enum { MD_FS_IMAGE_INTERPRETER=1 };
 enum md_fs_task_path { MD_FS_TASK_CHDIR=1, MD_FS_TASK_TRUNCATE, MD_FS_TASK_FCHDIR };
+static inline int md_fs_operation_slot_open(unsigned operation) {
+    return operation==MD_FS_OPEN || operation==MD_FS_CREATE || operation==MD_FS_REOPEN;
+}
 static inline int md_fs_operation_has_origin(unsigned operation) {
-    return operation==MD_FS_OPEN || operation==MD_FS_CREATE || operation==MD_FS_REOPEN
+    return md_fs_operation_slot_open(operation)
         || operation==MD_FS_OPEN_OBJECT || operation==MD_FS_OPEN_IMAGE
         || operation==MD_FS_MOUNT_TABLE || operation==MD_FS_TASK_PATH || operation==MD_FS_FSMOUNT
         || operation==MD_FS_OPEN_TREE || operation==MD_FS_IOCTL;
@@ -169,12 +174,18 @@ struct md_fs_output {
     /* Optional owned path anchor from a successful file open/reopen. No origin
      * allocation occurs when omitted; caller releases a returned anchor. */
     struct md_fs_anchor **origin;
+    /* A live FD table slot supplies the file itself; its placement need
+     * not own a second open description. Independent consumers leave zero. */
+    int slot_origin;
     /* Opt-in: a checked existing regular file may return one owned O_PATH
      * anchor instead of a data FD. Completion is explicitly MD_OPEN_PLAN. */
     int native_open_plan;
     /* A path result is a private pin; the recipient opens its own O_PATH
      * description with the request's publication flags. */
     int reopens_path;
+    /* A fresh data open can consume the caller's last FD directly. Never
+     * substitute a reopen for an already materialized description. */
+    int caller_open;
     /* Worker-owned unpublished creation. No pointer crosses a wire protocol. */
     struct md_inode_birth **birth;
     int (*control)(void *,const struct md_control_file_ops *,void *,const struct md_identity *,int,struct md_fs_anchor *);

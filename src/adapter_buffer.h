@@ -24,7 +24,8 @@ enum md_adapter_buffer_control { MD_BUFFER_MAPPED=1, MD_BUFFER_TAKE, MD_BUFFER_R
     MD_BUFFER_READONLY_INSTALL, MD_BUFFER_NATIVE_IDENTITY, MD_BUFFER_PROC_OPEN,
     MD_BUFFER_CHANNEL_INSTALL, MD_BUFFER_CLIENT_INSTALL, MD_BUFFER_IDENTITY, MD_BUFFER_PROCESS_QUERY,
     MD_BUFFER_SIGNAL_SEND, MD_BUFFER_PROCESS_WAIT, MD_BUFFER_SIGNAL_QUERY, MD_BUFFER_MEMORY_MAP,
-    MD_BUFFER_PIDFD_COPY, MD_BUFFER_FD_RANGE, MD_BUFFER_FD_CAPACITY, MD_BUFFER_SYNC_FILES };
+    MD_BUFFER_PIDFD_COPY, MD_BUFFER_FD_RANGE, MD_BUFFER_FD_CAPACITY, MD_BUFFER_SYNC_FILES,
+    MD_BUFFER_PIDFD_EXPORT };
 /* These operations always resume the C caller with a scalar return value.
  * They neither restore application registers nor inject task-context calls. */
 static inline int md_adapter_buffer_scalar(unsigned long command) {

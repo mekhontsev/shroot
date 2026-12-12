@@ -3,6 +3,7 @@
 #include "adapter_buffer.h"
 #include "clone_call.h"
 #include "device_events.h"
+#include "fd_inbox.h"
 #include "fd_object.h"
 #include "fd_origins.h"
 #include "filesystem_ioctl.h"
@@ -172,6 +173,20 @@ int domain_ioctl(struct thread *t,const struct seccomp_data *call,struct user_pt
     }
     return 0;
 }
+/* Both private bootstrap delivery and metadata export receive an already
+ * open description. Autobind takes a family only, never a filesystem name. */
+static int inbox_receiver_call(const struct seccomp_data *call,int channel) {
+    switch (call->nr) {
+    case SYS_socket:
+        return call->args[0]==AF_UNIX && call->args[1]==MD_INBOX_TYPE && !call->args[2];
+    case SYS_bind: return call->args[2]==sizeof(sa_family_t);
+    case SYS_listen: return call->args[1]==1;
+    case SYS_accept4: return !call->args[1] && !call->args[2] && call->args[3]==MD_INBOX_FLAGS;
+    case SYS_getsockopt:
+        return call->args[1]==SOL_SOCKET && (call->args[2]==SO_PEERCRED || (channel && call->args[2]==SO_COOKIE));
+    default: return 0;
+    }
+}
 int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r, unsigned long cookie) {
     long nr = call->nr;
     /* Descriptor-table ioctls retain native validation and FD bookkeeping;
@@ -232,6 +247,12 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
         if (error) { return_value(t, r, error); return 1; }
     }
     if (t->ready && t->phase==IDLE) {
+        /* Exec owns a private table from buffer preparation through image
+         * entry. Its receiver cannot use the network adapter to obtain the
+         * adapter's own buffer. Leave the actual call to the host kernel. */
+        if (!t->entered && cookie==MD_INTERCEPT_NATIVE && call->instruction_pointer==RAW_GATE
+                && fd_inbox_required() && md_memory_buffers(t->memory) && inbox_receiver_call(call,0))
+            return 0;
         unsigned policy=domain_descriptor_policy(t,call);
         int native_payload=md_socket_payload_native(nr,call->args[4])
             && !(policy&(MD_DISPATCH_NETWORK_CONTROL|MD_DISPATCH_DEVICE_EVENTS));
@@ -253,6 +274,10 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
         }
     }
     if (nr == SYS_unshare) {
+        if (t->phase==DISPATCHING && t->execution.request.nr==SYS_close_range
+                && call->instruction_pointer==RAW_GATE && call->args[0]==CLONE_FILES) {
+            fd_begin(t,call,r,MD_INTERCEPT_FD); return 1;
+        }
         CHECK(t->phase == IDLE);
         if (!(call->args[0]&CLONE_NEWUSER) && md_resources_namespace_flags(call->args[0])
                 && !md_identity_capable(&t->identity,CAP_SYS_ADMIN)) {
@@ -304,6 +329,10 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
         if (cookie==MD_INTERCEPT_DISPATCH) return 0;
     }
     if (!md_domain_restricted(t->resources.fs)) return 0;
+    if (cookie==MD_INTERCEPT_NATIVE && call->instruction_pointer==RAW_GATE
+            && fd_inbox_required() && export_admitting(t) && inbox_receiver_call(call,1)) {
+        resume(t->pid,0); return 1;
+    }
     /* FD selectors require adapter admission for the new slot as well as the
      * kernel table mutation. A restricted root does not turn that dispatch
      * into an unobserved native dup, losing the retained object's identity. */
@@ -312,7 +341,7 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
      * owners validate typed IO and recheck reused slots before native IO;
      * a restricted root must not revoke an already opened pipe or proc file. */
     if (cookie==MD_INTERCEPT_PROC || cookie==MD_INTERCEPT_WATCH) return 0;
-    if (t->phase==PROC_OPENING && t->metadata.task_open && cookie==MD_INTERCEPT_NATIVE
+    if (t->phase==PROC_OPENING && t->metadata.step==METADATA_PROC_OPEN && cookie==MD_INTERCEPT_NATIVE
             && nr==SYS_openat && (int)call->args[0]==t->metadata.proc_directory
             && call->args[1]==abi.proc_open_path && call->args[2]==t->metadata.request.data.args[2]
             && !call->args[3]

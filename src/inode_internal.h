@@ -47,6 +47,7 @@ struct mdi_read_cache;
 struct mdi_path_cache;
 struct mdi_stat_location {
     char *path; /* Optional PATH_MAX buffer for mount lookup without a selected view. */
+    int directory_only;
     dev_t device;
     ino_t inode;
     int root;
@@ -225,6 +226,16 @@ int mdi_name_valid(const char *);
 int mdi_node(struct md_inode_store *, const char *, struct mdi_node *);
 int mdi_super_preserve_writer(struct md_inode_store *,struct mdi_node *);
 int mdi_fd(struct md_inode_store *, int, struct mdi_node *);
+/* Unprojected descriptor identity. Cached directory pins supply only device, inode and type. */
+int mdi_fd_identity(struct md_inode_store *, int, struct mdi_node *, struct stat *);
+int mdi_descriptor_node(struct md_inode_store *,const struct stat *,struct mdi_node *);
+int mdi_leaf_link(struct md_inode_store *,const struct stat *,const char *link,
+        struct mdi_node *directory,char backing[NAME_MAX+34]);
+/* The caller authenticates the live regular slot under its table turn. Only
+ * native name resolution needs the matching kernel link and full stat. */
+int mdi_observe_regular(struct md_inode_store *s,const struct stat *physical,const char *link,
+        uint64_t dentry,int native_birth,char *out,size_t size,uint64_t *logical_inode);
+int mdi_observe_regular_stat(struct md_inode_store *,struct stat *,const char *proc_path,int native_birth);
 int mdi_fd_membership(struct md_inode_store *, int, struct mdi_node *, int *attached);
 int mdi_lookup(struct md_inode_store *, const struct mdi_node *parent, const char *, struct mdi_node *, struct stat *, struct mdi_path_pin *);
 int mdi_catalogue_lookup(struct md_inode_store *, const char *parent, const char *, struct mdi_node *);
@@ -235,6 +246,8 @@ int mdi_backing_stat(struct md_inode_store *, const struct mdi_node *, struct st
 int mdi_backing_fstat(const struct mdi_node *, int, struct stat *);
 int mdi_fstat(struct md_inode_store *, int, struct mdi_node *, struct stat *);
 int mdi_fstat_origin(struct md_inode_store *, int, struct mdi_node *, struct stat *, int native_leaf);
+/* Projects the physical stat of this held FD sampled in the same store read scope. */
+int mdi_fstat_observed(struct md_inode_store *,int fd,struct mdi_node *,struct stat *,int native_leaf);
 int mdi_access(struct md_inode_store *, const struct mdi_node *, int);
 int mdi_permission(struct md_inode_store *, const struct mdi_node *, int, int real);
 int mdi_permission_as(struct md_inode_store *, const struct mdi_node *, int, const struct md_identity *);

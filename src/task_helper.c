@@ -5,6 +5,10 @@
 #include "task_helper.h"
 #include "mapping_observation.h"
 #include "fd_channel.h"
+#include "fd_inbox.h"
+#include "fs_wire.h"
+#include "fd_cleanup.h"
+#include "fd_table_observation.h"
 #include "private_fd_delivery.h"
 #include "received_fds.h"
 #include "socket_control.h"
@@ -25,9 +29,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -36,7 +42,22 @@
 
 enum operation { ALLOCATE, PROTECT_STACK, RELEASE_STACK, CLONE, CLEAR, CHANNEL, OPEN, METADATA, DIRECTORY, EXPORT, BACKING, MAP, EXIT,
     SEND_INPUT, SEND_CHANNEL, SEND_ANCHOR, SEND_IMPORT, SEND_CLOSE, SEND_SOCKET, SEND,
-    RECEIVE_CHANNEL, RECEIVE, RECEIVE_EXPORT, RECEIVE_COLLECT };
+    RECEIVE_CHANNEL, RECEIVE, RECEIVE_EXPORT, RECEIVE_COLLECT, CLEAR_BOUND, CLEAR_CLOSE,
+    SEND_CAPACITY, SLOT_CLONE, SLOT_RECEIVE, SLOT_FAILED, SLOT_HELD, SLOT_CLOSE,
+    SLOT_OPEN, SLOT_CONNECT, SLOT_BLOCK, SLOT_DISCARD };
+struct slot_frame {
+    struct md_mmsghdr messages[2];
+    struct iovec vectors[2];
+    uint64_t token;
+    _Alignas(struct md_cmsghdr) char control[MD_CMSG_SPACE(sizeof(int))];
+    char marker[MD_FD_CHANNEL_MARKER];
+};
+_Static_assert(sizeof(struct slot_frame)<=sizeof(struct md_task_receive_frame),"private send scratch");
+#define SLOT_FLAGS (CLONE_VM|CLONE_THREAD|CLONE_SIGHAND|CLONE_FILES)
+struct clear_scan {
+    struct md_fd_range_page page;
+    unsigned index;
+};
 struct parcel {
     uint64_t token;
     struct iovec vector;
@@ -49,6 +70,8 @@ struct helper {
     struct helper *next;
     struct md_task_helpers *manager;
     struct md_task_wait_member wait_member;
+    struct helper *closer, *receiver;
+    uint64_t slot_event;
     pid_t owner, group, child;
     int parent_ready, reaped, started, cancelled, before, observed, child_stopped;
     enum operation parent_operation, operation;
@@ -67,7 +90,7 @@ struct helper {
     struct md_task_mapping_request request;
     enum md_task_helper_kind kind;
     int flags;
-    int capture_metadata, captured_fd;
+    int capture_metadata, captured_fd, dentry_only;
     void *directory;
     size_t directory_size, directory_limit;
     struct stat metadata;
@@ -80,7 +103,10 @@ struct helper {
     uint64_t anchor_token;
     uint64_t send_token;
     int export_fds[253], endpoint;
+    int rendezvous;
+    socklen_t address_length;
     unsigned keep_index, clear_from;
+    struct clear_scan *scan;
     siginfo_t signal;
     void (*captured)(void *);
     md_task_helper_complete complete;
@@ -89,7 +115,7 @@ struct helper {
     struct md_fd_channel_capture capture;
     int backing, maps;
     unsigned notifications;
-    int notification_result;
+    int notification_result, receiving_private;
     struct md_private_fd_delivery delivery;
     void *completion;
     unsigned export_count, export_offset;
@@ -110,7 +136,8 @@ struct md_task_helpers {
     struct helper *first;
     struct md_task_helper_callbacks callbacks;
     unsigned count;
-    int split_private_addfd;
+    int split_private_addfd, inbox;
+    uint64_t next_event;
 };
 static long trace(struct helper *m, int request, pid_t pid, void *address, void *data) {
     long r=m->manager->callbacks.trace(request,pid,address,data);
@@ -137,23 +164,38 @@ static int registers(struct helper *m, pid_t pid, struct user_pt_regs *r, int wr
     struct iovec io={r,sizeof(*r)};
     return (int)trace(m,write ? PTRACE_SETREGSET : PTRACE_GETREGSET,pid,(void *)NT_PRSTATUS,&io);
 }
-static int call(struct helper *m, pid_t pid, long nr, const unsigned long args[6]) {
-    struct user_pt_regs r=md_task_registers_entry(m->abi.task_call,m->stack,m->pstate);
+static int call_at(struct helper *m,pid_t pid,uintptr_t entry,long nr,const unsigned long args[6]) {
+    struct user_pt_regs r=md_task_registers_entry(entry,m->stack,m->pstate);
     memcpy(r.regs,args,6*sizeof(*args)); r.regs[8]=nr;
+    if (entry!=m->abi.task_call) r.regs[30]=m->abi.task_return;
     int error=registers(m,pid,&r,1);
     return error==-ESRCH ? 0 : error ? error : resume(m,pid);
 }
+static int call(struct helper *m,pid_t pid,long nr,const unsigned long args[6]) {
+    if (nr==SYS_gettid && args[0]==MD_GUEST_TASK_HELPER && m->manager->inbox) {
+        m->receiving_private=1;
+        return call_at(m,pid,m->abi.task_inbox,nr,args);
+    }
+    return call_at(m,pid,m->abi.task_call,nr,args);
+}
+static void clear_release(struct helper *m) {
+    free(m->scan); m->scan=NULL;
+}
 static void dispose(struct helper *m) {
+    clear_release(m);
     struct md_task_helpers *manager=m->manager;
     md_task_wait_untrack(manager->callbacks.wait,&m->wait_member);
     struct helper **p=&manager->first;
     while (*p && *p!=m) p=&(*p)->next;
     if (*p) { *p=m->next; --manager->count; }
+    if (m->receiver) { free(m); return; } /* Borrows the receiver's stack and memory. */
+    free(m->closer); /* Clone failed before birth. */
     md_fd_channel_capture_cancel(&m->capture);
     md_received_fds_release(m->received);
     md_received_fds_release(m->send_inputs);
     if (m->send_address && m->send_anchor>=0) close(m->send_anchor);
     md_fd_channel_release(m->channel);
+    if (m->rendezvous>=0) close(m->rendezvous);
     if (m->maps>=0) close(m->maps);
     if (m->backing>=0) close(m->backing);
     md_buffer_release(&m->buffer);
@@ -170,11 +212,21 @@ static int parent_restore(struct helper *m) {
     if (!error || error==-ESRCH) m->parent_shielded=0;
     return error==-ESRCH ? 0 : error;
 }
+static int finish_close(struct helper *closer);
+static int slot_receipt(struct helper *);
 static int complete(struct helper *m) {
+    if (m->receiver) return finish_close(m);
+    if (m->closer && m->closer->child) return 0;
     int error=parent_restore(m);
     if (error) return error;
     void *context=m->completion;
     struct md_task_helper_result result={.value=m->result,.descriptor=-1,.signal=m->signal,.metadata=m->metadata};
+    if (m->kind==MD_TASK_HELPER_PUBLISH && m->send_token) {
+        /* Reaping, not the receiver's return stop, is the final observation.
+         * A detached caller may leave a committed FD with CLONE_FILES peers. */
+        int fd=slot_receipt(m);
+        if (fd>=0 || !result.value) result.value=fd;
+    }
     if (descriptor_helper(m) && !m->result && !m->cancelled) {
         result.descriptor=m->maps; m->maps=-1;
         result.directory=m->directory; m->directory=NULL;
@@ -190,20 +242,151 @@ static int complete(struct helper *m) {
     return 0;
 }
 static int abort_child(struct helper *m) {
+    if (m->kind==MD_TASK_HELPER_PUBLISH && m->endpoint>=0) {
+        int fd=m->endpoint;
+        m->endpoint=-1;
+        m->operation=SLOT_DISCARD;
+        return call(m,m->child,SYS_close,(unsigned long[6]){fd});
+    }
     m->operation=EXIT;
     struct user_pt_regs r=md_task_registers_entry(m->abi.task_abort,m->stack,m->pstate);
     int error=registers(m,m->child,&r,1);
     return error==-ESRCH ? 0 : error ? error : resume(m,m->child);
 }
+/* Keep the kernel socket reference across two receives and release its
+ * number between them. The private import owns its entire table. A cold
+ * publication instead holds the application's ordered table turn. */
+static int slot_failure(struct helper *m,int error) {
+    m->operation=SLOT_FAILED;
+    m->result=error;
+    m->slot_event=0;
+    /* Release a receiver blocked on either packet, including on close denial. */
+    if (m->channel) return shutdown(md_fd_channel_endpoint(m->channel),SHUT_RD) ? -errno : 0;
+    return shutdown(m->rendezvous,SHUT_WR) && errno!=ENOTCONN ? -errno : 0;
+}
+static int finish_close(struct helper *closer) {
+    struct helper *m=closer->receiver;
+    int error=(int)closer->result;
+    m->closer=NULL;
+    dispose(closer);
+    if (m->reaped) return (!m->owner || m->parent_ready) ? complete(m) : 0;
+    if (m->operation!=SLOT_RECEIVE || m->cancelled) return 0;
+    if (!error && m->channel) error=md_fd_channel_output_send(m->channel,m->send_inputs->fds[0],&m->send_token);
+    else if (!error) {
+        const uint64_t token=1;
+        long n;
+        do n=md_fs_send_fds(m->rendezvous,&token,sizeof(token),&m->backing,1);
+        while (n==-EINTR);
+        if (n==sizeof(token)) m->send_token=token;
+        else error=n<0 ? (int)n : -EIO;
+    }
+    return error ? slot_failure(m,error) : 0;
+}
+static int slot_close(struct helper *closer) {
+    struct helper *m=closer->receiver;
+    if (m->cancelled || m->reaped || m->operation==EXIT || m->operation==SLOT_FAILED)
+        return abort_child(closer);
+    if (m->operation!=SLOT_RECEIVE || m->slot_event) return 0;
+    closer->operation=SLOT_CLOSE;
+    int fd=m->endpoint;
+    m->endpoint=-1; /* Only the closer owns this number from here on. */
+    return call(closer,closer->child,SYS_close,(unsigned long[6]){fd});
+}
+int md_task_helper_socket_ready(struct md_task_helpers *manager,uint64_t key) {
+    for (struct helper *m=manager->first;m;m=m->next) {
+        if (m->slot_event!=key || m->operation!=SLOT_RECEIVE || !m->closer
+                || m->cancelled || m->reaped) continue;
+        int error=m->channel ? md_fd_channel_marker_consumed(m->channel) : md_fd_handoff_consumed(m->rendezvous);
+        if (error) return slot_failure(m,error);
+        m->slot_event=0;
+        return m->closer->operation==SLOT_HELD ? slot_close(m->closer) : 0;
+    }
+    return 0; /* A cancelled handoff may already be in this epoll batch. */
+}
+static int slot_receive(struct helper *m,long child) {
+    if (!m->closer || m->cancelled) return abort_child(m);
+    if (!child || child!=m->closer->child) return protocol_error(m,__LINE__);
+    struct md_buffer_span span;
+    if (md_buffer_span(&m->buffer,&span)) return protocol_error(m,__LINE__);
+    struct slot_frame *p=(void *)((char *)span.data+m->send_import-m->parcel);
+    uintptr_t base=m->send_import;
+    *p=(struct slot_frame){.vectors={
+        {(void *)(base+offsetof(struct slot_frame,marker)),sizeof(p->marker)},
+        {(void *)(base+offsetof(struct slot_frame,token)),sizeof(p->token)}}};
+    for (int i=0;i<2;++i) {
+        p->messages[i].msg_hdr.msg_iov=(void *)(base+offsetof(struct slot_frame,vectors)+i*sizeof(struct iovec));
+        p->messages[i].msg_hdr.msg_iovlen=1;
+    }
+    p->messages[1].msg_hdr.msg_control=(void *)(base+offsetof(struct slot_frame,control));
+    p->messages[1].msg_hdr.msg_controllen=sizeof(p->control);
+    int *events=m->manager->callbacks.socket_events;
+    if (!events) return protocol_error(m,__LINE__);
+    if (*events<0) *events=epoll_create1(EPOLL_CLOEXEC);
+    m->slot_event=MD_TASK_HELPER_EVENT_BIT|++m->manager->next_event;
+    int error=*events<0 ? -errno : m->channel ? md_fd_channel_arm_handoff(m->channel,*events,m->slot_event)
+        : md_fd_handoff_arm(m->rendezvous,*events,m->slot_event);
+    if (error) { m->result=error; return abort_child(m); }
+    /* EVENT_WAIT: marker consumption releases the closer; only its successful
+     * reaping queues packet two. Detach or failure interrupts the receive. */
+    m->operation=SLOT_RECEIVE;
+    unsigned flags=m->kind!=MD_TASK_HELPER_PUBLISH || (m->flags&O_CLOEXEC) ? MSG_CMSG_CLOEXEC : 0;
+    return call(m,m->child,SYS_recvmmsg,(unsigned long[6]){m->endpoint,base,2,flags});
+}
+static int slot_receipt(struct helper *m) {
+    struct md_buffer_span span;
+    if (md_buffer_span(&m->buffer,&span)) return -EPROTO;
+    struct slot_frame *p=(void *)((char *)span.data+m->send_import-m->parcel);
+    struct md_msghdr *msg=&p->messages[1].msg_hdr;
+    if (msg->msg_flags&MSG_CTRUNC) return -EMFILE;
+    const struct md_cmsghdr *header=(void *)p->control;
+    if (m->closer || p->messages[0].msg_len!=sizeof(p->marker) || p->marker[0]!=1
+            || p->messages[0].msg_hdr.msg_flags&(MSG_TRUNC|MSG_CTRUNC)
+            || p->messages[1].msg_len!=sizeof(p->token) || p->token!=m->send_token
+            || msg->msg_flags&MSG_TRUNC || msg->msg_controllen!=sizeof(p->control)
+            || header->cmsg_level!=SOL_SOCKET || header->cmsg_type!=SCM_RIGHTS
+            || header->cmsg_len!=MD_CMSG_LEN(sizeof(int))) return -EPROTO;
+    int fd;
+    memcpy(&fd,MD_CMSG_DATA(header),sizeof(fd));
+    return fd>=0 && (m->kind==MD_TASK_HELPER_PUBLISH || fd==m->send.socket) ? fd : -EPROTO;
+}
+static unsigned long clone_flags(const struct helper *m) {
+    return CLONE_VM|CLONE_THREAD|CLONE_SIGHAND|(m->kind==MD_TASK_HELPER_PUBLISH ? CLONE_FILES : 0);
+}
 static int clone_begin(struct helper *m) {
     m->parent_operation=CLONE;
-    unsigned long args[6]={CLONE_VM|CLONE_THREAD|CLONE_SIGHAND,m->stack};
+    unsigned long args[6]={clone_flags(m),m->stack};
     if (m->borrowed) {
         struct md_task_call_arguments call={.number=SYS_clone};
         memcpy(call.value,args,sizeof(args));
         return md_task_call_again(&m->parent_call,&call);
     }
     return call(m,m->owner,SYS_clone,args);
+}
+static unsigned helper_fd_kind(enum operation operation) {
+    switch (operation) {
+    case BACKING: return MD_HELPER_FD_BACKING;
+    case SEND_SOCKET: return MD_HELPER_FD_SOCKET;
+    case RECEIVE_CHANNEL: return MD_HELPER_FD_RECEIVER;
+    default: return MD_HELPER_FD_CHANNEL;
+    }
+}
+static int request_fd(struct helper *m) {
+    unsigned long args[6]={MD_GUEST_TASK_HELPER,helper_fd_kind(m->operation)};
+    return call(m,m->child,SYS_gettid,args);
+}
+static int cleared(struct helper *m) {
+    if (io_helper(m)) {
+        if (m->kind==MD_TASK_HELPER_SEND_CAPTURED) {
+            int channel=m->send_address || m->send_inputs->count>1;
+            m->operation=channel ? SEND_CHANNEL : SEND_SOCKET;
+            return request_fd(m);
+        }
+        m->operation=SEND_INPUT; m->keep_index=0;
+        unsigned long args[6]={m->send.keep[0],F_GETFD};
+        return call(m,m->child,SYS_fcntl,args);
+    }
+    m->operation=CHANNEL;
+    return request_fd(m);
 }
 static int clear_next(struct helper *m) {
     /* Only the captured socket/rights survive; unrelated pipe writers and
@@ -219,20 +402,48 @@ static int clear_next(struct helper *m) {
         unsigned long args[6]={m->clear_from,UINT_MAX,0}; m->clear_from=UINT_MAX;
         return call(m,m->child,SYS_close_range,args);
     }
-    if (io_helper(m)) {
-        if (m->kind==MD_TASK_HELPER_SEND_CAPTURED) {
-            int channel=m->send_address || m->send_inputs->count>1;
-            m->operation=channel ? SEND_CHANNEL : SEND_SOCKET;
-            unsigned long args[6]={MD_GUEST_TASK_HELPER,channel ? 0 : 2};
-            return call(m,m->child,SYS_gettid,args);
+    return cleared(m);
+}
+/* The clone owns a private table, even when the caller's peers have
+ * already replaced their slots. Never bound it by the caller's NOFILE. */
+static int clear_sparse(struct helper *m) {
+    struct clear_scan *s=m->scan;
+    for (;;) {
+        if (!s->page.slots && s->index==s->page.count) {
+            if (s->index && !s->page.next) break;
+            int error=md_fd_private_cleanup_page(m->child,m->clear_from,&s->page);
+            if (md_fd_cleanup_needs_bound(error)) {
+                /* Neither fd/ nor FDSize is available. Query the stopped
+                 * clone's own table; malformed observations remain errors. */
+                m->operation=CLEAR_BOUND;
+                return call_at(m,m->child,m->abi.task_clear,SYS_pselect6,
+                    (unsigned long[6]){0,0,MD_FD_MASK_BOUND});
+            }
+            if (error) { m->result=error; return abort_child(m); }
+            if (s->page.slots) continue;
+            if (!s->page.count) break;
+            s->index=0;
         }
-        m->operation=SEND_INPUT; m->keep_index=0;
-        unsigned long args[6]={m->send.keep[0],F_GETFD};
-        return call(m,m->child,SYS_fcntl,args);
+        unsigned slots=s->page.slots;
+        if (slots && m->clear_from>=slots) break;
+        unsigned first=slots ? m->clear_from : (unsigned)s->page.numbers[s->index];
+        unsigned long mask=0;
+        while (slots ? m->clear_from<slots : s->index<s->page.count) {
+            unsigned fd=slots ? m->clear_from : (unsigned)s->page.numbers[s->index];
+            if (fd-first>=sizeof(mask)*CHAR_BIT) break;
+            if (!slots) ++s->index;
+            m->clear_from=fd+1;
+            while (m->keep_index<m->send.count && (unsigned)m->send.keep[m->keep_index]<fd) ++m->keep_index;
+            if (m->keep_index==m->send.count || (unsigned)m->send.keep[m->keep_index]!=fd)
+                mask|=1UL<<(fd-first);
+        }
+        if (!mask) continue;
+        m->operation=CLEAR_CLOSE;
+        return call_at(m,m->child,m->abi.task_clear,SYS_close,
+            (unsigned long[6]){first,mask,slots ? MD_FD_MASK_PROBE : MD_FD_MASK_CLOSE});
     }
-    m->operation=CHANNEL;
-    unsigned long args[6]={MD_GUEST_TASK_HELPER,0};
-    return call(m,m->child,SYS_gettid,args);
+    clear_release(m);
+    return cleared(m);
 }
 static int receive_export(struct helper *m) {
     struct md_task_receive_frame *p=receive_frame(m);
@@ -273,12 +484,25 @@ static int export_next(struct helper *m) {
     return receive_export(m);
 }
 static int child_begin(struct helper *m) {
+    if (m->receiver) {
+        /* Inherited the receiver's blocked signals and trace options.
+         * This task runs only the raw close and exit gates. */
+        m->child_stopped=1;
+        m->operation=SLOT_HELD;
+        return slot_close(m);
+    }
     unsigned long options=PTRACE_O_TRACESECCOMP|PTRACE_O_TRACEEXIT|PTRACE_O_EXITKILL|PTRACE_O_TRACESYSGOOD;
+    if (m->kind==MD_TASK_HELPER_SEND_CAPTURED || m->kind==MD_TASK_HELPER_PUBLISH) options|=PTRACE_O_TRACECLONE;
     int error=(int)trace(m,PTRACE_SETOPTIONS,m->child,NULL,(void *)options);
     uint64_t mask=md_signal_protocol_mask();
     if (!error) error=(int)trace(m,PTRACE_SETSIGMASK,m->child,(void *)sizeof(mask),&mask);
     if (error) return error==-ESRCH ? 0 : error;
     if (m->cancelled) return abort_child(m);
+    if (m->kind==MD_TASK_HELPER_PUBLISH) {
+        /* This is the caller's live table: never enter the private clear path. */
+        m->operation=SLOT_OPEN;
+        return call(m,m->child,SYS_socket,(unsigned long[6]){AF_UNIX,MD_INBOX_TYPE,0});
+    }
     m->operation=CLEAR;
     return clear_next(m);
 }
@@ -293,6 +517,14 @@ static int child_adopt(struct helper *m,pid_t child) {
         return resume(m,child);
     }
     return ready<0 ? ready : ready==MD_TASK_BIRTH_READY ? child_begin(m) : 0;
+}
+static int closer_adopt(struct helper *m,pid_t child) {
+    struct helper *closer=m->closer;
+    if (!closer || closer->child) return protocol_error(m,__LINE__);
+    closer->next=m->manager->first;
+    m->manager->first=closer;
+    ++m->manager->count;
+    return child_adopt(closer,child);
 }
 static int observe(struct helper *m, const struct user_pt_regs *r) {
     if (m->observed || !m->started) return 0;
@@ -324,10 +556,46 @@ static int map_backing(struct helper *m) {
         if (m->before<0) { m->result=m->before; return abort_child(m); }
     }
     m->operation=BACKING;
-    unsigned long args[6]={MD_GUEST_TASK_HELPER,1};
-    return call(m,m->child,SYS_gettid,args);
+    return request_fd(m);
+}
+static int finish_import(struct helper *m) {
+    if (m->manager->inbox && m->operation!=SEND_CAPACITY) {
+        /* A listening inbox plus accept4 needs two slots. Read this task's
+         * actual soft limit, never the caller's possibly hidden proc limits. */
+        m->operation=SEND_CAPACITY;
+        return call(m,m->child,SYS_prlimit64,(unsigned long[6]){0,RLIMIT_NOFILE,0,m->send_import});
+    }
+    m->operation=SEND_CLOSE;
+    return call(m,m->child,SYS_close,(unsigned long[6]){m->endpoint});
 }
 static int advance(struct helper *m, long value) {
+    m->receiving_private=0;
+    if (value==MD_FD_INBOX_REQUIRED && m->manager->inbox) return request_fd(m);
+    if (m->operation==SLOT_FAILED || (m->cancelled && (m->operation==SLOT_RECEIVE
+            || m->operation==SEND_CAPACITY || m->operation==SLOT_CLONE))) return abort_child(m);
+    if (m->operation==SLOT_DISCARD) return abort_child(m);
+    if (m->kind==MD_TASK_HELPER_PUBLISH && m->cancelled) {
+        if (m->operation==SLOT_OPEN && value>=0 && value<=INT_MAX) m->endpoint=(int)value;
+        return abort_child(m);
+    }
+    if (m->operation==SLOT_RECEIVE && value>=0) {
+        if (m->kind==MD_TASK_HELPER_PUBLISH) {
+            m->result=value==2 && m->send_token ? 0 : -EINTR;
+            return abort_child(m);
+        }
+        value=value==2 ? slot_receipt(m) : -EINTR;
+        m->operation=SEND_SOCKET;
+    }
+    if (m->operation==CLEAR || m->operation==CLEAR_BOUND || m->operation==CLEAR_CLOSE) {
+        if (m->cancelled) return abort_child(m);
+        if (m->operation==CLEAR && value==-ENOSYS) {
+            /* clear_next advanced past the attempted gap before its result. */
+            m->scan=calloc(1,sizeof(*m->scan));
+            if (!m->scan) { m->result=-ENOMEM; return abort_child(m); }
+            m->keep_index=m->clear_from=0;
+            return clear_sparse(m);
+        }
+    }
     if (m->operation==SEND && value==-EPIPE) {
         /* Preserve the actual kernel signal, not an invented signal for an
          * application filter that merely returned EPIPE. No signal is consumed. */
@@ -344,18 +612,25 @@ static int advance(struct helper *m, long value) {
         case CLEAR:
             if (value) return protocol_error(m,__LINE__);
             return clear_next(m);
+        case CLEAR_BOUND:
+            if (!value || value>INT_MAX) return protocol_error(m,__LINE__);
+            m->scan->page.slots=(unsigned)value;
+            return clear_sparse(m);
+        case CLEAR_CLOSE:
+            if (value) return protocol_error(m,__LINE__);
+            return clear_sparse(m);
         case SEND_INPUT:
             if (++m->keep_index<m->send.count) {
                 nr=SYS_fcntl; args[0]=m->send.keep[m->keep_index]; args[1]=F_GETFD;
             } else {
                 m->operation=RECEIVE_CHANNEL;
-                args[0]=MD_GUEST_TASK_HELPER;
+                return request_fd(m);
             }
             break;
         case SEND_CHANNEL:
             /* SCM_RIGHTS preserves O_PATH; ADDFD cannot install it. Import
              * before the application socket so its slot replaces this channel. */
-            if (value>INT_MAX) return protocol_error(m,__LINE__);
+            if (value!=m->send.socket) return protocol_error(m,__LINE__);
             m->endpoint=(int)value; m->operation=m->send_address ? SEND_ANCHOR : SEND_IMPORT; nr=SYS_recvmsg;
             args[0]=value; args[1]=m->send_import+offsetof(struct md_task_send_import,message);
             args[2]=MSG_CMSG_CLOEXEC|MSG_DONTWAIT;
@@ -386,7 +661,7 @@ static int advance(struct helper *m, long value) {
                 m->operation=SEND_IMPORT; nr=SYS_recvmsg;
                 args[0]=m->endpoint; args[1]=m->send_import+offsetof(struct md_task_send_import,message);
                 args[2]=MSG_CMSG_CLOEXEC|MSG_DONTWAIT;
-            } else { m->operation=SEND_CLOSE; nr=SYS_close; args[0]=m->endpoint; }
+            } else return finish_import(m);
             break;
         }
         case SEND_IMPORT: {
@@ -399,13 +674,52 @@ static int advance(struct helper *m, long value) {
             if (p->message.msg_flags&MSG_CTRUNC) { m->result=-EMFILE; return abort_child(m); }
             if (p->message.msg_flags&MSG_TRUNC
                     || p->message.msg_controllen!=MD_CMSG_SPACE((m->send_inputs->count-1)*sizeof(int))) return protocol_error(m,__LINE__);
-            m->operation=SEND_CLOSE; nr=SYS_close; args[0]=m->endpoint;
+            return finish_import(m);
+        }
+        case SLOT_OPEN:
+            if (value>INT_MAX) return protocol_error(m,__LINE__);
+            m->endpoint=(int)value;
+            m->operation=SLOT_CONNECT;
+            return call(m,m->child,SYS_connect,(unsigned long[6]){value,m->parcel,m->address_length});
+        case SLOT_CONNECT: {
+            int socket=md_fd_inbox_accept(m->rendezvous,m->group);
+            if (socket<0) { m->result=socket; return abort_child(m); }
+            close(m->rendezvous);
+            m->rendezvous=socket;
+            m->operation=SLOT_BLOCK;
+            return call(m,m->child,SYS_fcntl,(unsigned long[6]){m->endpoint,F_SETFL,0});
+        }
+        case SEND_CAPACITY: {
+            struct md_buffer_span span;
+            if (md_buffer_span(&m->buffer,&span)) return protocol_error(m,__LINE__);
+            struct rlimit limit;
+            memcpy(&limit,(char *)span.data+m->send_import-m->parcel,sizeof(limit));
+            /* The table was cleared before admission. Only the channel,
+             * complete rights vector and optional pathname anchor remain. */
+            if (limit.rlim_cur!=m->send_inputs->count+!!m->send_address) return finish_import(m);
+            __attribute__((fallthrough));
+        }
+        case SLOT_BLOCK: {
+            struct helper *closer=calloc(1,sizeof(*closer));
+            if (!closer) { m->result=-ENOMEM; return abort_child(m); }
+            /* Both tasks use stackless raw syscall gates until closer exit.
+             * The receiver's stack lease covers both stack pointers. */
+            *closer=(struct helper){.receiver=m,.manager=m->manager,.group=m->group,
+                .parent_operation=CLONE,.memory=m->memory,.abi=m->abi,.pstate=m->pstate,
+                .stack=m->stack-MD_TASK_STACK_SIZE/2,.result=-ECANCELED};
+            m->closer=closer;
+            m->operation=SLOT_CLONE; nr=SYS_clone;
+            args[0]=SLOT_FLAGS; args[1]=closer->stack;
             break;
         }
+        case SLOT_CLONE:
+            return slot_receive(m,value);
+        case SLOT_CLOSE:
+            m->result=value ? -EPROTO : 0;
+            return abort_child(m);
         case SEND_CLOSE:
             m->operation=SEND_SOCKET;
-            args[0]=MD_GUEST_TASK_HELPER; args[1]=2;
-            break;
+            return request_fd(m);
         case SEND_SOCKET:
             if (value>INT_MAX) return protocol_error(m,__LINE__);
             m->send.socket=(int)value;
@@ -500,14 +814,14 @@ capture_directory:
                 break;
             }
 export_open:
-            if (m->kind==MD_TASK_HELPER_CAPTURE && (m->flags&O_PATH) && !(m->flags&O_NOFOLLOW)) {
+            if (m->kind==MD_TASK_HELPER_CAPTURE && (m->flags&O_PATH) && (m->dentry_only || !(m->flags&O_NOFOLLOW))) {
                 /* The stopped helper owns a private table: this alias pins the
                  * object already opened under caller filters, not its pathname.
                  * O_PATH needs no data access (unlike SCM_RIGHTS file_receive).
-                 * Stateful and nofollow descriptions retain exact FD transfer. */
+                 * NOFOLLOW was applied to the original lookup, not this alias. */
                 char path[64];
                 snprintf(path,sizeof(path),"/proc/%d/fd/%d",m->child,(int)value);
-                m->maps=open(path,m->flags);
+                m->maps=open(path,m->flags&~O_NOFOLLOW);
                 if (m->maps>=0) { m->result=0; return abort_child(m); }
                 int error=errno;
                 if (error!=EACCES && error!=EPERM && error!=ENOENT) {
@@ -604,7 +918,10 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
     if (request->kind!=MD_TASK_HELPER_MAP && request->kind!=MD_TASK_HELPER_CAPTURE
             && request->kind!=MD_TASK_HELPER_RECEIVE
             && request->kind!=MD_TASK_HELPER_FD_TABLE && request->kind!=MD_TASK_HELPER_EXPORT
-            && request->kind!=MD_TASK_HELPER_SEND_CAPTURED) return -EINVAL;
+            && request->kind!=MD_TASK_HELPER_SEND_CAPTURED && request->kind!=MD_TASK_HELPER_PUBLISH) return -EINVAL;
+    int publish=request->kind==MD_TASK_HELPER_PUBLISH;
+    if (publish && (request->publication_fd<0 || request->path || (request->flags&~O_CLOEXEC)
+            || boundary>=0)) return -EINVAL;
     char directory[64];
     if (request->kind==MD_TASK_HELPER_FD_TABLE) {
         if (request->path || request->flags) return -EINVAL;
@@ -612,7 +929,7 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
     }
     const char *path=request->kind==MD_TASK_HELPER_MAP ? "/proc/thread-self/maps" : request->path;
     if (request->kind==MD_TASK_HELPER_FD_TABLE) path=directory;
-    if (request->kind!=MD_TASK_HELPER_RECEIVE && request->kind!=MD_TASK_HELPER_EXPORT
+    if (!publish && request->kind!=MD_TASK_HELPER_RECEIVE && request->kind!=MD_TASK_HELPER_EXPORT
             && request->kind!=MD_TASK_HELPER_SEND_CAPTURED
             && (!path || !*path || strnlen(path,PATH_MAX)==PATH_MAX)) return -EINVAL;
     if (request->kind==MD_TASK_HELPER_SEND_CAPTURED && (!request->send_inputs || request->send_inputs->count<1
@@ -633,6 +950,7 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
             || (!request->receive.batch && request->receive.count!=1) || !request->captured)) return -EINVAL;
     if (request->kind==MD_TASK_HELPER_MAP && !request->mapping.size) return -EINVAL;
     if (request->capture_metadata && request->kind!=MD_TASK_HELPER_CAPTURE) return -EINVAL;
+    if (request->dentry_only && (request->kind!=MD_TASK_HELPER_CAPTURE || !(request->flags&O_PATH))) return -EINVAL;
     if (request->directory_limit && (request->kind!=MD_TASK_HELPER_CAPTURE
             || !(request->flags&O_DIRECTORY) || (request->flags&O_PATH)
             || request->directory_limit>65536)) return -EINVAL;
@@ -660,8 +978,9 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
     *m=(struct helper){.manager=manager,.owner=owner,.group=group,.abi=*abi,.request=request->mapping,
         .kind=request->kind,.complete=callback,.flags=request->kind==MD_TASK_HELPER_MAP
             ? O_RDONLY|O_CLOEXEC : request->flags|O_CLOEXEC,
-        .completion=context,.backing=-1,.maps=-1,.result=-ECANCELED,.pstate=regs->pstate,
-        .capture_metadata=request->capture_metadata,.directory_limit=request->directory_limit,.borrowed=boundary>=0};
+        .completion=context,.backing=-1,.maps=-1,.rendezvous=-1,.endpoint=-1,.result=-ECANCELED,.pstate=regs->pstate,
+        .capture_metadata=request->capture_metadata,.directory_limit=request->directory_limit,
+        .dentry_only=request->dentry_only,.borrowed=boundary>=0};
     if (m->kind==MD_TASK_HELPER_FD_TABLE) m->flags=O_RDONLY|O_DIRECTORY|O_CLOEXEC;
     if (m->kind==MD_TASK_HELPER_SEND_CAPTURED) {
         m->send=request->send;
@@ -712,12 +1031,12 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
     if (!error && request->kind==MD_TASK_HELPER_SEND_CAPTURED) {
         uintptr_t control=m->send.token_slot-MD_CMSG_LEN(0);
         size_t control_size=MD_CMSG_SPACE((m->send_inputs->count-1)*sizeof(int));
-        if (m->send_import<m->parcel || m->send_import%_Alignof(struct md_task_send_import)
-                || span.size<sizeof(struct md_task_send_import)
-                || m->send_import-m->parcel>span.size-sizeof(struct md_task_send_import)
+        if (m->send_import<m->parcel || m->send_import%_Alignof(struct slot_frame)
+                || span.size<sizeof(struct slot_frame)
+                || m->send_import-m->parcel>span.size-sizeof(struct slot_frame)
                 || (m->send_inputs->count>1 && (!control || control%_Alignof(struct md_cmsghdr)
                     || control>UINTPTR_MAX-control_size))
-                || (control<m->send_import+sizeof(struct md_task_send_import)
+                || (control<m->send_import+sizeof(struct slot_frame)
                     && m->send_import<control+control_size)) error=-EINVAL;
         else {
             struct md_task_send_import *p=(void *)((char *)span.data+m->send_import-m->parcel);
@@ -739,11 +1058,24 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
             }
         }
     }
+    if (!error && publish) {
+        if (span.size<sizeof(struct slot_frame)) error=-EINVAL;
+        else {
+            m->send_import=m->parcel;
+            m->flags=request->flags;
+            m->backing=fcntl(request->publication_fd,F_DUPFD_CLOEXEC,0);
+            if (m->backing<0) error=-errno;
+            else {
+                m->rendezvous=md_fd_inbox_listen(span.data,&m->address_length);
+                if (m->rendezvous<0) error=m->rendezvous;
+            }
+        }
+    }
     if (!error && request->kind==MD_TASK_HELPER_MAP) {
         m->backing=fcntl(request->mapping.source,F_DUPFD_CLOEXEC,0);
         error=m->backing<0 ? -errno : md_mapping_source(m->backing,&m->source);
     }
-    if (!error && (request->kind!=MD_TASK_HELPER_SEND_CAPTURED || m->send_address || m->send_inputs->count>1))
+    if (!error && !publish && (request->kind!=MD_TASK_HELPER_SEND_CAPTURED || m->send_address || m->send_inputs->count>1))
         error=md_fd_channel_new(&m->channel);
     if (!error && request->kind==MD_TASK_HELPER_SEND_CAPTURED && m->send_address)
         error=md_fd_channel_output_vector(m->channel,&m->send_anchor,1,&m->anchor_token);
@@ -766,7 +1098,7 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
     m->stack=md_memory_stack_take(memory);
     if (m->borrowed) {
         struct md_task_call_arguments call={.number=SYS_clone,
-            .value={CLONE_VM|CLONE_THREAD|CLONE_SIGHAND,m->stack}};
+            .value={clone_flags(m),m->stack}};
         m->parent_operation=CLONE;
         if (!m->stack) {
             m->parent_operation=ALLOCATE;
@@ -814,6 +1146,13 @@ int md_task_helper_detach(struct md_task_helpers *manager, pid_t owner) {
     for (struct helper *m=manager->first;m;m=m->next) if (m->owner==owner) {
         m->owner=0; m->cancelled=1;
         if (!m->child || m->reaped) return complete(m);
+        if (m->operation==SLOT_RECEIVE) {
+            int failure=slot_failure(m,-ECANCELED);
+            if (failure) return failure;
+        }
+        /* Only the two-packet receive can sleep and shutdown above wakes it.
+         * Collect the socket allocation/close checkpoint even on detach. */
+        if (m->kind==MD_TASK_HELPER_PUBLISH) return 0;
         int error=(int)trace(m,PTRACE_INTERRUPT,m->child,NULL,NULL);
         return error==-ESRCH ? 0 : error;
     }
@@ -821,10 +1160,11 @@ int md_task_helper_detach(struct md_task_helpers *manager, pid_t owner) {
 }
 int md_task_helper_notification(struct md_task_helpers *manager, int listener, const struct seccomp_notif *q) {
     for (struct helper *m=manager ? manager->first : NULL;m;m=m->next) if (m->child==(pid_t)q->pid) {
-        if (q->data.nr!=SYS_gettid || q->data.instruction_pointer!=m->abi.task_return
+        int inbox=!!q->data.args[3];
+        if (q->data.nr!=SYS_gettid || q->data.instruction_pointer!=(inbox ? m->abi.buffer_admit : m->abi.task_return)
                 || q->data.args[0]!=MD_GUEST_TASK_HELPER
-                || q->data.args[1]!=(unsigned)(m->operation==SEND_SOCKET ? 2 : m->operation==BACKING)
-                || q->data.args[2] || q->data.args[3] || q->data.args[4] || q->data.args[5]
+                || q->data.args[1]!=helper_fd_kind(m->operation)
+                || q->data.args[2] || (inbox ? !manager->inbox : !!q->data.args[4]) || q->data.args[5]
                 || (m->operation!=CHANNEL && m->operation!=BACKING && m->operation!=SEND_SOCKET
                     && m->operation!=SEND_CHANNEL && m->operation!=RECEIVE_CHANNEL)) return protocol_error(m,__LINE__);
         struct seccomp_notif_addfd add={.id=q->id,.flags=SECCOMP_ADDFD_FLAG_SEND
@@ -835,7 +1175,16 @@ int md_task_helper_notification(struct md_task_helpers *manager, int listener, c
             .newfd=m->operation==SEND_CHANNEL || m->operation==SEND_SOCKET ? (unsigned)m->send.socket : 0,
             .newfd_flags=O_CLOEXEC};
         ++m->notifications;
-        int result=md_private_fd_publish(&m->delivery,&manager->split_private_addfd,m->operation,listener,add);
+        int result=inbox
+            ? md_private_fd_offer(&m->delivery,m->operation,listener,add,m->group,q->data.args[3],q->data.args[4])
+            : md_private_fd_publish(&m->delivery,&manager->split_private_addfd,m->operation,listener,add);
+        if (!inbox && !manager->split_private_addfd && !m->delivery.step && m->abi.task_inbox
+                && md_private_fd_absent(result)) {
+            manager->inbox=1;
+            struct seccomp_notif_resp reply={.id=q->id,.val=MD_FD_INBOX_REQUIRED};
+            if (ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) && errno!=ENOENT) return -errno;
+            return 1;
+        }
         m->notification_result=result;
         if (result<0 && result!=-ENOENT) {
             int error=-result;
@@ -894,6 +1243,10 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
         if (!child) return 0;
         md_task_wait_untrack(manager->callbacks.wait,&m->wait_member);
         m->reaped=1;
+        if (m->closer && m->closer->operation==SLOT_HELD) {
+            int error=abort_child(m->closer);
+            return error ? error : 1;
+        }
         int error=(!m->owner || m->parent_ready) ? complete(m) : 0;
         return error ? error : 1;
     }
@@ -904,8 +1257,7 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
         if (event==PTRACE_EVENT_EXIT && !m->child && m->parent_operation==CLONE) {
             /* Group exit can replace the parent's CLONE stop before wait4
              * observes it. Retain its exact child through terminal reaping. */
-            long born=md_task_birth_terminal(manager->callbacks.trace,pid,SYS_clone,
-                CLONE_VM|CLONE_THREAD|CLONE_SIGHAND);
+            long born=md_task_birth_terminal(manager->callbacks.trace,pid,SYS_clone,clone_flags(m));
             if (born<0) return born==-ESRCH ? 1 : (int)born;
             if (born) {
                 m->cancelled=1;
@@ -944,12 +1296,29 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
         }
     } else if (!child && m->borrowed) {
         error=borrowed_parent(m,status);
+    } else if (child && event==PTRACE_EVENT_CLONE && m->operation==SLOT_CLONE) {
+        int terminal=0;
+        long born=md_task_birth_read(manager->callbacks.trace,pid,event,&terminal);
+        if (born<0) error=(int)born;
+        else {
+            m->cancelled|=terminal;
+            error=closer_adopt(m,(pid_t)born);
+            if (!error && !terminal) error=resume(m,pid);
+        }
     } else if (child && !event && sig==SIGSTOP) {
         /* STOP targets the whole application group even when its delivery
          * selects this private thread. Do not consume it as helper failure. */
         error=(int)trace(m,PTRACE_CONT,pid,NULL,(void *)(uintptr_t)SIGSTOP);
         if (!error) m->child_stopped=0;
     } else if (child && event==PTRACE_EVENT_EXIT) {
+        if (m->operation==SLOT_CLONE && m->closer && !m->closer->child) {
+            long born=md_task_birth_terminal(manager->callbacks.trace,pid,SYS_clone,SLOT_FLAGS);
+            if (born<0) return born==-ESRCH ? 1 : (int)born;
+            if (born) {
+                m->cancelled=1;
+                error=closer_adopt(m,(pid_t)born);
+            }
+        }
         if (m->operation==MAP) {
             struct user_pt_regs r;
             error=registers(m,pid,&r,0);
@@ -965,7 +1334,11 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
             if (!error) m->child_stopped=0;
             else if (error==-ESRCH) error=0;
         } else if (!m->operation) error=child_begin(m);
-        else if (m->cancelled) {
+        else if (m->operation==SLOT_HELD) error=slot_close(m);
+        /* A large table_bound probe may own a temporary mapping in the
+         * shared VM. Finish its zero-timeout call and unmap before advance
+         * observes cancellation, without starting a close or admission. */
+        else if (m->cancelled && m->operation!=CLEAR_BOUND) {
             struct user_pt_regs r;
             error=registers(m,pid,&r,0);
             if (!error && m->operation==MAP) error=observe(m,&r);
@@ -974,7 +1347,15 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
     } else if (event==PTRACE_EVENT_SECCOMP) {
         struct user_pt_regs r;
         error=registers(m,pid,&r,0);
-        if (!error && r.pc!=m->abi.task_return) return protocol_error(m,__LINE__);
+        if (!error && r.pc!=m->abi.task_return && !(child && r.pc==m->abi.raw_gate
+                && (m->receiving_private || (m->operation==CLEAR_BOUND
+                    && (r.regs[8]==SYS_pselect6 || r.regs[8]==SYS_mmap || r.regs[8]==SYS_munmap))
+                    || (m->operation==CLEAR_CLOSE
+                    && (r.regs[8]==SYS_close || r.regs[8]==SYS_fcntl))))) {
+            fprintf(stderr,"guest-runtime: unexpected helper call pc=%#lx nr=%ld raw=%#lx\n",
+                (unsigned long)r.pc,(long)r.regs[8],(unsigned long)m->abi.raw_gate);
+            return protocol_error(m,__LINE__);
+        }
         if (!error) {
             if (child && m->operation==MAP) m->started=1;
             error=resume(m,pid);
@@ -1031,7 +1412,8 @@ int md_task_helpers_visit(struct md_task_helpers *manager,struct md_interception
 }
 int md_task_helper_owns(struct md_task_helpers *manager,pid_t owner,pid_t task) {
     for (struct helper *m=manager ? manager->first : NULL;m;m=m->next)
-        if (m->owner==owner && (m->owner==task || m->child==task)) return 1;
+        if (m->owner==owner && (m->owner==task || m->child==task
+                || (m->closer && m->closer->child==task))) return 1;
     return 0;
 }
 void md_task_helpers_describe(struct md_task_helpers *manager,pid_t owner,int output) {

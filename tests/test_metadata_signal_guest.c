@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "namespace_broker.h"
+#include "../src/linux_abi.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -85,7 +86,7 @@ static void reads(int file,int directory,int filtered,int protected,int restart)
         {SYS_statx,{directory,P(name),0,STATX_BASIC_STATS,P(&sx)},0},
         {SYS_readlinkat,{directory,P("metadata-notification-link"),P(value),sizeof(value)},21},
         {SYS_faccessat,{directory,P(name),R_OK},0},
-        {SYS_faccessat2,{directory,P(name),R_OK,AT_EACCESS},0},
+        {SYS_faccessat2,{directory,P(name),R_OK,MD_AT_EACCESS},0},
         {SYS_statfs,{P(name),P(&space)},0},
         {SYS_fstatfs,{file,P(&space)},0},
         {SYS_getxattr,{P(name),P(attribute),P(value),sizeof(value)},5},

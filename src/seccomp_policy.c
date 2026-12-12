@@ -1,4 +1,5 @@
 #include "seccomp_policy.h"
+#include "classic_filter.h"
 #include "fd_weak.h"
 #include <errno.h>
 #include <linux/audit.h>
@@ -102,7 +103,7 @@ void md_seccomp_policy_replace(struct md_seccomp_policy **slot,struct md_seccomp
 }
 int md_seccomp_policy_capture(struct md_seccomp_policy *parent, const struct sock_fprog *source,
         struct md_seccomp_policy **out) {
-    if (!source || !source->filter || !source->len || source->len > BPF_MAXINSNS || !out) return -EINVAL;
+    if (!md_classic_filter_has_code(source) || !out) return -EINVAL;
     if (next_identity==UINT64_MAX) return -EOVERFLOW;
     struct md_seccomp_policy *p = malloc(sizeof(*p) + source->len * sizeof(*p->code));
     if (!p) return -ENOMEM;

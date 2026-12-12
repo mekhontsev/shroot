@@ -145,7 +145,11 @@ int main(int argc, char **argv) {
         assert(!strcmp(path, "/usr/bin/md-exec-fixture"));
         int executable = open("/proc/self/exe", O_RDONLY);
         assert(executable >= 0); close(executable);
-        if (!remaining) { puts("PASS 64 execs: same PID, one unchanged filter stack, no-new-privileges"); return 0; }
+        if (!remaining) {
+            printf("PASS 64 execs: same PID, %s, no-new-privileges\n",count==FILTER_COUNT_UNAVAILABLE
+                ? "active filters (host count unavailable)" : "one unchanged filter stack");
+            return 0;
+        }
         char next[32]; snprintf(next, sizeof(next), "%d", remaining - 1);
         char *args[] = {argv[0], "chain", next, argv[3], argv[4], NULL};
         execve("/usr/bin/md-exec-fixture", args, environ);

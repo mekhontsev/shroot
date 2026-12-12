@@ -6,14 +6,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/sched.h>
 #include <stddef.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
 
-enum mark_operation { MARK_JOURNAL, MARK_ADMIT_SPLIT, MARK_PRIVATE_COPY };
+enum mark_operation { MARK_JOURNAL, MARK_ADMIT_SPLIT, MARK_PRIVATE_COPY, CLOSE_INSTALLED };
 struct mark_list {
     enum mark_operation operation;
+    int committed; /* Split or close: the original table cannot be restored. */
     int local[32],*fds;
     size_t count,capacity,archived,cache;
     struct md_fd_range_page *window;
@@ -73,6 +75,18 @@ static long append(struct mark_list *list,int fd) {
 }
 
 static long visit_slot(struct mark_list *list,int fd,int *installed) {
+    if (list->operation==CLOSE_INSTALLED) {
+        /* Each close is its own ordered mutation. Never retry a number after
+         * consumption: the kernel may already have reused that slot. */
+        long result=RAW1(close,fd);
+        if (installed) *installed=result!=-EBADF;
+        if (result==-EBADF) return 0;
+        /* Match md_fd_close_committed: only late errors consumed the FD. */
+        if (result && result!=-EINTR && result!=-EIO && result!=-ENOSPC && result!=-EDQUOT)
+            return result;
+        list->committed=1;
+        return 0;
+    }
     long flags;
     do flags=RAW3(fcntl,fd,F_GETFD,0); while (flags==-EINTR);
     if (installed) {
@@ -98,23 +112,30 @@ static long visit_pages(struct mark_list *list,unsigned *remaining,unsigned last
         struct md_fd_range_page page;
         memcpy(&page,list->window,offsetof(struct md_fd_range_page,allocation));
         if (page.count>sizeof(page.numbers)/sizeof(*page.numbers)
-                || page.next<0 || (page.next && (!page.count || cursor==page.next))) { error=-EPROTO; break; }
+                || page.next<0 || (page.next && (!page.count || cursor==page.next))) return -EPROTO;
         for (unsigned i=0;i<page.count;++i) {
             int fd=page.numbers[i];
-            if (fd<=previous || (unsigned)fd<first || (unsigned)fd>last) { error=-EPROTO; break; }
-            previous=fd;
+            if (fd<=previous || (unsigned)fd<first || (unsigned)fd>last) return -EPROTO;
             error=visit_slot(list,fd,NULL);
-            if (error) break;
+            if (error) return error;
+            previous=fd;
         }
         cursor=page.next;
-        if (error || !cursor) break;
+        if (!cursor) return 0;
         error=md_guest_buffer_control(MD_BUFFER_FD_RANGE,cursor,0);
     }
-    if (error==MD_FD_RANGE_NO_DIRECTORY)
-        *slots=list->window->slots;
     if (error==MD_FD_RANGE_SHARED) return -EAGAIN;
-    if (error==MD_FD_RANGE_NO_DIRECTORY && previous>=0) *remaining=(unsigned)previous+1;
-    return error;
+    if (error==MD_FD_RANGE_NO_DIRECTORY) *slots=list->window->slots;
+    else {
+        /* Only an observation failed. After an irreversible effect, finish
+         * locally without revisiting a slot that may already be reused. */
+        if (!list->committed || (error!=-EIO && error!=-ENOMEM && error!=-EINTR && error!=-ETOOMANYREFS))
+            return error;
+        long capacity=md_guest_buffer_control(MD_BUFFER_FD_CAPACITY,0,0);
+        if (capacity>0) *slots=(unsigned)capacity;
+    }
+    if (previous>=0) *remaining=(unsigned)previous+1;
+    return MD_FD_RANGE_NO_DIRECTORY;
 }
 
 struct range_probe {
@@ -267,16 +288,16 @@ static long scan_slots(struct mark_list *list,unsigned first,unsigned last,unsig
                 long inside=table_has((unsigned)at,0);
                 if (!inside) return 0;
                 if (inside<0) {
-                    if (!list || list->operation!=MARK_PRIVATE_COPY) return inside;
-                    /* Detach has committed. Capacity only shortens this
-                     * private walk; losing the probe cannot undo the copy
-                     * or prove that higher slots are empty. */
+                    if (!list || !list->committed) return inside;
+                    /* A finite suffix can still be completed. For a close
+                     * through the end of the table, never replace a failed
+                     * bound with INT_MAX destructive calls or a guessed EOF. */
                     long current=md_guest_buffer_control(MD_BUFFER_FD_CAPACITY,0,0);
                     if (current>0) {
                         slots=(unsigned)current;
                         if (stop>slots) stop=slots;
                         if (end>stop) end=stop;
-                    }
+                    } else if (list->operation==CLOSE_INSTALLED && stop==INT_MAX) return inside;
                 }
             }
         }
@@ -330,7 +351,47 @@ static long visit_range(struct mark_list *list,unsigned first,unsigned last,long
     return error;
 }
 
-static long split_mark(struct mark_list *list,unsigned first,unsigned last) {
+static long split_table(enum md_range_split split) {
+    if (split==MD_RANGE_SPLIT_NATIVE) {
+        long result=RAW3(close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE);
+        if (result!=-ENOSYS) return result;
+    }
+    return RAW1(unshare,CLONE_FILES);
+}
+
+long md_guest_range_close(unsigned first,unsigned last,int detach) {
+    struct mark_list list={.operation=CLOSE_INSTALLED};
+    if (detach) {
+        /* Reserve only the buffer. A page sampled before the split could
+         * miss a file installed by a peer up to the instant of the copy. */
+        if (md_fd_number_possible(first) && first!=last) {
+            long memory=md_adapter_buffer_take();
+            if (memory<=0) return memory ? memory : -EPROTO;
+            list.window=(void *)memory;
+        }
+        long error=split_table(MD_RANGE_SPLIT_FILES);
+        if (error) {
+            if (list.window) md_adapter_buffer_release();
+            return error;
+        }
+        list.committed=1;
+    }
+    if (!md_fd_number_possible(first)) return 0;
+    if (first==last) return visit_slot(&list,(int)first,NULL);
+    long initial;
+    if (detach) initial=md_guest_buffer_control(MD_BUFFER_FD_RANGE,0,MD_RANGE_ENUMERATE);
+    else {
+        struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_FD_RANGE,0);
+        if (!input.buffer) return input.value ? input.value : -EPROTO;
+        list.window=input.buffer;
+        initial=input.value;
+    }
+    long result=visit_range(&list,first,last,initial);
+    long released=md_adapter_buffer_release();
+    return result ? result : released;
+}
+
+static long split_mark(struct mark_list *list,unsigned first,unsigned last,enum md_range_split split) {
     long error=md_fd_control(MD_FD_USE,0,0,0);
     if (error) return error;
     list->operation=MARK_ADMIT_SPLIT;
@@ -338,23 +399,18 @@ static long split_mark(struct mark_list *list,unsigned first,unsigned last) {
     /* The normal unshare owner evicts loans, prepares the metadata copy
      * and commits it only on success. Never copy a list of FD numbers
      * sampled before that point: a native producer can publish meanwhile. */
-    if (!error) error=RAW3(close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE);
+    if (!error) error=split_table(split);
     long released=md_fd_control(MD_FD_RELEASE,0,0,0);
     if (error) return error;
     if (released) md_die("release original file table",released);
     list->operation=MARK_PRIVATE_COPY;
+    list->committed=1;
     error=visit_range(list,first,last,md_guest_buffer_control(MD_BUFFER_FD_RANGE,0,MD_RANGE_ENUMERATE));
-    if (error) {
-        /* Enumeration is only an optimization. On the private copy each
-         * setter is idempotent and needs neither a journal nor a new FD. */
-        long slots=md_guest_buffer_control(MD_BUFFER_FD_CAPACITY,0,0);
-        error=scan_slots(list,first,last,slots>0 ? (unsigned)slots : 0,NULL,NULL);
-        if (error) md_die("private descriptor flags after unshare",error);
-    }
+    if (error) md_die("private descriptor flags after unshare",error);
     return 0;
 }
 
-static long mark_batch(unsigned first,unsigned last,int detach,int *retry) {
+static long mark_batch(unsigned first,unsigned last,enum md_range_split split,int *retry) {
     struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_FD_RANGE,0);
     if (!input.buffer) return input.value ? input.value : -EPROTO;
     struct mark_list list={.capacity=sizeof(list.local)/sizeof(*list.local),.cache=SIZE_MAX,.window=input.buffer};
@@ -362,8 +418,8 @@ static long mark_batch(unsigned first,unsigned last,int detach,int *retry) {
     int ordered=0;
     long error;
     if (input.value==MD_FD_RANGE_SHARED) {
-        if (detach) {
-            error=split_mark(&list,first,last);
+        if (split) {
+            error=split_mark(&list,first,last,split);
             long released=md_adapter_buffer_release();
             if (!error && released) md_die("release private range buffer",released);
             return error;
@@ -402,7 +458,7 @@ static long mark_batch(unsigned first,unsigned last,int detach,int *retry) {
         error=fd<0 ? fd : RAW3(fcntl,fd,F_SETFD,FD_CLOEXEC);
         if (!error) ++applied;
     }
-    if (!error && detach) error=RAW3(close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE);
+    if (!error && split) error=split_table(split);
     if (!error && leased) {
         error=md_adapter_buffer_release();
         if (!error) leased=0;
@@ -421,9 +477,9 @@ static long mark_batch(unsigned first,unsigned last,int detach,int *retry) {
     return error;
 }
 
-long md_guest_range_mark(unsigned first,unsigned last,int detach) {
-    if (!md_fd_number_possible(first)) return detach ? RAW3(close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_UNSHARE) : 0;
-    if (first==last && !detach) {
+long md_guest_range_mark(unsigned first,unsigned last,enum md_range_split split) {
+    if (!md_fd_number_possible(first)) return split ? split_table(split) : 0;
+    if (first==last && !split) {
         long result=RAW3(fcntl,(int)first,F_SETFD,FD_CLOEXEC);
         if (result!=-EBADF) return result;
         result=observed_table_has(NULL,first,1);
@@ -439,7 +495,7 @@ long md_guest_range_mark(unsigned first,unsigned last,int detach) {
     }
     for (;;) {
         int retry=0;
-        long error=mark_batch(first,last,detach,&retry);
+        long error=mark_batch(first,last,split,&retry);
         if (error || !retry) return error;
     }
 }

@@ -371,10 +371,156 @@ static void seccomp_interrupt_test(void) {
         exited(child,0);
     }
 }
+static void pidfd_copy_position(void) {
+    int ready[2],release[2];
+    assert(!pipe(ready) && !pipe(release));
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        assert(!close(ready[0]) && !close(release[1]));
+        int file=memfd_create("shared-position",MFD_CLOEXEC);
+        assert(file>=0 && write(file,"abc",3)==3 && lseek(file,1,SEEK_SET)==1);
+        int next=memfd_create("replacement",MFD_CLOEXEC);
+        assert(next>=0 && write(next,"new",3)==3 && !lseek(next,0,SEEK_SET));
+        struct rlimit limit;
+        assert(!getrlimit(RLIMIT_NOFILE,&limit));
+        struct rlimit small=limit; small.rlim_cur=4;
+        assert(!setrlimit(RLIMIT_NOFILE,&small));
+        assert(write(ready[1],&file,sizeof(file))==sizeof(file));
+        /* EVENT_WAIT: parent consumed one byte from the shared description;
+         * the fixture watchdog bounds a missing handoff. */
+        char byte;
+        assert(read(release[0],&byte,1)==1);
+        assert(read(file,&byte,1)==1 && byte=='c');
+        assert(!setrlimit(RLIMIT_NOFILE,&limit));
+        assert(dup3(next,file,O_CLOEXEC)==file && !close(next));
+        assert(write(ready[1],"r",1)==1 && read(release[0],&byte,1)==1);
+        assert(read(file,&byte,1)==1 && byte=='e');
+        _exit(0);
+    }
+    assert(!close(ready[1]) && !close(release[0]));
+    int file;
+    assert(read(ready[0],&file,sizeof(file))==sizeof(file));
+    int target=syscall(SYS_pidfd_open,child,0);
+    assert(target>=0);
+    /* A reduced soft limit can still fit the private sockets. Unrelated
+     * queued rights of this UID must not make pidfd_getfd a guest send. */
+    int pair[2],rights[40];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    for (unsigned i=0;i<sizeof(rights)/sizeof(*rights);i++) rights[i]=ready[0];
+    char control[CMSG_SPACE(sizeof(rights))]={0};
+    struct iovec payload={.iov_base=rights,.iov_len=1};
+    struct msghdr message={.msg_iov=&payload,.msg_iovlen=1,
+        .msg_control=control,.msg_controllen=sizeof(control)};
+    struct cmsghdr *header=CMSG_FIRSTHDR(&message);
+    header->cmsg_level=SOL_SOCKET; header->cmsg_type=SCM_RIGHTS;
+    header->cmsg_len=CMSG_LEN(sizeof(rights));
+    memcpy(CMSG_DATA(header),rights,sizeof(rights));
+    assert(sendmsg(pair[1],&message,0)==1);
+    /* The receiver's own in-flight quota is unrelated to pidfd_getfd too.
+     * Exhaust its slots independently, then reuse the same pidfd. */
+    struct rlimit original;
+    assert(!getrlimit(RLIMIT_NOFILE,&original));
+    struct rlimit small=original;
+    if (small.rlim_cur>32) small.rlim_cur=32;
+    assert(!setrlimit(RLIMIT_NOFILE,&small));
+    int fillers[32],fd;
+    unsigned count=0;
+    while ((fd=fcntl(ready[0],F_DUPFD_CLOEXEC,0))>=0) {
+        assert(count<32);
+        fillers[count++]=fd;
+    }
+    assert(errno==EMFILE && count);
+    errno=0;
+    int full=syscall(SYS_pidfd_getfd,target,file,0);
+    if (full!=-1 || errno!=EMFILE) fprintf(stderr,"pidfd full table: result=%d errno=%d\n",full,errno);
+    assert(full==-1 && errno==EMFILE);
+    while (count) assert(!close(fillers[--count]));
+    int copy=syscall(SYS_pidfd_getfd,target,file,0);
+    assert(copy>=0 && fcntl(copy,F_GETFD)==FD_CLOEXEC);
+    assert(!setrlimit(RLIMIT_NOFILE,&original));
+    assert(!close(pair[0]) && !close(pair[1]));
+    char byte;
+    assert(read(copy,&byte,1)==1 && byte=='b');
+    assert(write(release[1],"x",1)==1);
+    assert(read(ready[0],&byte,1)==1 && byte=='r');
+    int replaced=syscall(SYS_pidfd_getfd,target,file,0);
+    assert(replaced>=0 && fcntl(replaced,F_GETFD)==FD_CLOEXEC);
+    assert(read(replaced,&byte,1)==1 && byte=='n');
+    assert(write(release[1],"x",1)==1);
+    exited(child,0);
+    assert(lseek(copy,0,SEEK_CUR)==3 && lseek(replaced,0,SEEK_CUR)==2);
+    assert(!close(replaced));
+    assert(!close(copy) && !close(target) && !close(ready[0]) && !close(release[1]));
+}
+static void pidfd_copy_stopped(void) {
+    /* A debugger holds the stop while a different process (the parent)
+     * copies an OFD. Neither operation depends on the debugger continuing. */
+    int channel[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
+    pid_t parent=fork(); assert(parent>=0);
+    char byte;
+    if (!parent) {
+        assert(!close(channel[0]));
+        int ready[2],release[2];
+        assert(!pipe(ready) && !pipe(release));
+        pid_t child=fork(); assert(child>=0);
+        if (!child) {
+            assert(!close(channel[1]) && !close(ready[0]) && !close(release[1]));
+            int fd=memfd_create("stopped",MFD_CLOEXEC);
+            assert(fd>=0 && write(fd,"ab",2)==2 && !lseek(fd,0,SEEK_SET));
+            assert(write(ready[1],&fd,sizeof(fd))==sizeof(fd));
+            /* EVENT_WAIT: the debugger has detached; a lost handoff fails the fixture. */
+            assert(read(release[0],&byte,1)==1);
+            assert(read(fd,&byte,1)==1 && byte=='b');
+            _exit(0);
+        }
+        assert(!close(ready[1]) && !close(release[0]));
+        int fd;
+        assert(read(ready[0],&fd,sizeof(fd))==sizeof(fd));
+        int target=syscall(SYS_pidfd_open,child,0); assert(target>=0);
+        assert(write(channel[1],&child,sizeof(child))==sizeof(child));
+        assert(read(channel[1],&byte,1)==1);
+        int copy=syscall(SYS_pidfd_getfd,target,fd,0);
+        assert(copy>=0 && fcntl(copy,F_GETFD)==FD_CLOEXEC);
+        assert(read(copy,&byte,1)==1 && byte=='a');
+        assert(write(channel[1],&byte,1)==1 && read(channel[1],&byte,1)==1);
+        assert(write(release[1],&byte,1)==1);
+        exited(child,0);
+        _exit(0);
+    }
+    assert(!close(channel[1]));
+    pid_t child;
+    assert(read(channel[0],&child,sizeof(child))==sizeof(child));
+    assert(!ptrace(PTRACE_SEIZE,child,0,0) && !ptrace(PTRACE_INTERRUPT,child,0,0));
+    assert((unsigned)stop(child)>>16==PTRACE_EVENT_STOP);
+    struct user_pt_regs saved,actual;
+    struct iovec io={&saved,sizeof(saved)};
+    assert(!ptrace(PTRACE_GETREGSET,child,NT_PRSTATUS,&io) && io.iov_len==sizeof(saved));
+    assert(write(channel[0],"x",1)==1);
+    /* Sample the stopped image during the handoff as well as after it. */
+    for (unsigned i=0;i<=8;i++) {
+        if (i==8) assert(read(channel[0],&byte,1)==1 && byte=='a');
+        io=(struct iovec){&actual,sizeof(actual)};
+        assert(!ptrace(PTRACE_GETREGSET,child,NT_PRSTATUS,&io) && io.iov_len==sizeof(actual));
+        assert(!memcmp(&actual,&saved,sizeof(saved)));
+    }
+    assert(!ptrace(PTRACE_DETACH,child,0,0));
+    assert(write(channel[0],"x",1)==1 && !close(channel[0]));
+    exited(parent,0);
+}
+static void *pidfd_notified_peer(void *unused) {
+    (void)unused;
+    uint64_t number;
+    assert(seccomp_trace_call(SYS_getpid,&number)==617);
+    return NULL;
+}
 static void pidfd_copy_test(void) {
+    pidfd_copy_position();
+    pidfd_copy_stopped();
     for (unsigned self=0;self<2;++self) for (unsigned query=0;query<3;++query) {
         int nr=query ? SYS_rt_sigprocmask : SYS_getpid;
         int continuing=query==2;
+        int pressure=self && !query;
         int ready[2],release[2]; assert(!pipe(ready) && !pipe(release));
         pid_t child=fork(); assert(child>=0);
         if (!child) {
@@ -399,12 +545,24 @@ static void pidfd_copy_test(void) {
             assert(write(ready[1],&fd,sizeof(fd))==sizeof(fd));
             char byte; assert(read(release[0],&byte,1)==1);
             assert(!close(fd));
+            pthread_t peer;
+            struct rlimit saved;
+            if (pressure) {
+                assert(!pthread_create(&peer,NULL,pidfd_notified_peer,NULL));
+                assert(!getrlimit(RLIMIT_NOFILE,&saved));
+                struct rlimit low=saved; low.rlim_cur=0;
+                assert(!setrlimit(RLIMIT_NOFILE,&low));
+            }
             uint64_t number=UINT64_MAX;
             long result=query ? syscall(SYS_rt_sigprocmask,SIG_SETMASK,NULL,&number,sizeof(number))
                 : seccomp_trace_call(SYS_getpid,&number);
             if (result!=(continuing ? 0 : 617)) fprintf(stderr,"notification query=%u self=%u result=%ld errno=%d\n",query,self,result,errno);
             assert(result==(continuing ? 0 : 617));
             if (query) assert(number==(continuing ? before : UINT64_MAX));
+            if (pressure) {
+                assert(!setrlimit(RLIMIT_NOFILE,&saved));
+                assert(!pthread_join(peer,NULL));
+            }
             int next=open("/dev/null",O_RDONLY|O_CLOEXEC);
             assert(next>=0 && !close(next));
             _exit(0);
@@ -432,14 +590,35 @@ static void pidfd_copy_test(void) {
             int status; assert(waitpid(child,&status,0)==child && WIFSIGNALED(status));
         }
         assert(copy>=0);
-        assert(fcntl(copy,F_GETFD)==FD_CLOEXEC && !close(process));
+        assert(fcntl(copy,F_GETFD)==FD_CLOEXEC);
         assert(write(release[1],"x",1)==1);
-        struct seccomp_notif notification={0};
+        struct seccomp_notif notification={0},sibling={0};
         assert(!ioctl(copy,SECCOMP_IOCTL_NOTIF_RECV,&notification));
+        if (pressure) {
+            /* EVENT_WAIT: both threads must remain parked while the parent
+             * copies an existing FD. The fixture watchdog bounds a deadlock. */
+            assert(!ioctl(copy,SECCOMP_IOCTL_NOTIF_RECV,&sibling));
+            if (sibling.pid==(unsigned)child) {
+                struct seccomp_notif temp=notification; notification=sibling; sibling=temp;
+            }
+            assert(sibling.pid!=(unsigned)child && sibling.data.nr==nr && sibling.id!=notification.id);
+        }
         assert(notification.pid==(unsigned)child && notification.data.nr==nr);
+        /* The child cannot leave this call before we reply. Looking up
+         * its still-open pipe must preserve this same notification. */
+        int writer=syscall(SYS_pidfd_getfd,process,ready[1],0);
+        assert(writer>=0 && fcntl(writer,F_GETFD)==FD_CLOEXEC);
+        assert(!ioctl(copy,SECCOMP_IOCTL_NOTIF_ID_VALID,&notification.id));
+        char byte;
+        assert(write(writer,"p",1)==1 && read(ready[0],&byte,1)==1 && byte=='p');
+        assert(!close(writer) && !close(process));
         struct seccomp_notif_resp reply={.id=notification.id,.val=continuing ? 0 : 617,
             .flags=continuing ? SECCOMP_USER_NOTIF_FLAG_CONTINUE : 0};
         assert(!ioctl(copy,SECCOMP_IOCTL_NOTIF_SEND,&reply));
+        if (pressure) {
+            reply.id=sibling.id;
+            assert(!ioctl(copy,SECCOMP_IOCTL_NOTIF_SEND,&reply));
+        }
         exited(child,0);
         assert(!close(copy) && !close(ready[0]) && !close(release[1]));
     }

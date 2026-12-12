@@ -2,6 +2,7 @@
 #define MD_SECCOMP_LISTENER_H
 #include "fd_object.h"
 #include "seccomp_policy.h"
+#include <sys/eventfd.h>
 
 /* Descriptor provenance only. Linux owns the listener and its last-close
  * semantics; retaining this authority does not duplicate a kernel FD. The
@@ -11,6 +12,7 @@ struct md_fd_object *md_seccomp_listener_new(struct md_seccomp_policy *);
  * exposes Shroot's kernel listener. Outstanding calls retain only queue state;
  * the last descriptor/in-flight-ioctl release closes that queue. */
 struct md_seccomp_notify;
+enum { MD_LISTENER_CARRIER_FLAGS=EFD_CLOEXEC|EFD_NONBLOCK };
 struct md_fd_object *md_seccomp_listener_virtual(struct md_seccomp_policy *,
     const struct md_control_opener *,struct md_resource_wakeup *);
 struct md_seccomp_notify *md_seccomp_listener_notifications(struct md_fd_object *);

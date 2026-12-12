@@ -91,7 +91,18 @@ static void protected_image(int argc,char **argv,int other_user,int inspect_allo
     int fd=open(path,O_RDONLY);
     if (inspect_allowed) {
         Elf64_auxv_t aux;
-        assert(fd>=0 && read(fd,&aux,sizeof(aux))==sizeof(aux)); close(fd);
+        assert(fd>=0 && fcntl(fd,F_GETFD)==0 && read(fd,&aux,sizeof(aux))==sizeof(aux));
+        /* The child forked without exec. An independent open must start at
+         * the first entry and expose the same ELF program headers. */
+        FILE *stream=fopen(path,"re"); assert(stream);
+        assert(fileno(stream)!=fd && fcntl(fileno(stream),F_GETFD)==FD_CLOEXEC);
+        Elf64_auxv_t entry;
+        assert(fread(&entry,sizeof(entry),1,stream)==1 && !memcmp(&entry,&aux,sizeof(aux)));
+        while (entry.a_type!=AT_PHDR) {
+            assert(entry.a_type!=AT_NULL && fread(&entry,sizeof(entry),1,stream)==1);
+        }
+        assert(entry.a_un.a_val && entry.a_un.a_val==getauxval(AT_PHDR));
+        assert(!fclose(stream) && !close(fd));
     } else assert(fd==-1 && errno==EACCES);
     snprintf(path,sizeof(path),"/proc/%d/exe",child);
     fd=open(path,O_RDONLY);

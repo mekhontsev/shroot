@@ -12,9 +12,11 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../src/statx_abi.h"
 
 static void file(const char *path, const char *data) {
     int fd=open(path,O_CREAT|O_EXCL|O_RDWR,0600); assert(fd>=0);
@@ -27,6 +29,33 @@ static void mapping(const char *path, const char *data) {
 static void finished(pid_t pid) {
     /* EVENT_WAIT: exact test child exits; the fixture alarm bounds failure. */
     int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+static struct md_statx mount_stat(int fd,const char *path,unsigned mask) {
+    struct md_statx st;
+    assert(!syscall(SYS_statx,fd,path,*path ? AT_STATX_DONT_SYNC : AT_EMPTY_PATH,mask,&st));
+    return st;
+}
+static void nested_mount(void) {
+    const char *path="/tmp/temporary/sub/volume";
+    struct md_statx parent=mount_stat(AT_FDCWD,"/tmp/temporary/sub",STATX_MNT_ID);
+    assert(parent.stx_mask&STATX_MNT_ID);
+    assert(!mkdir(path,0755));
+    assert(!mount("tmpfs",path,"tmpfs",MS_NOSUID|MS_NODEV,"size=1m"));
+    struct md_statx mounted=mount_stat(AT_FDCWD,path,STATX_MNT_ID);
+    assert((mounted.stx_mask&STATX_MNT_ID) && mounted.stx_mnt_id!=parent.stx_mnt_id);
+    /* A mountpoint probe requests attributes even with a zero field mask. */
+    struct md_statx probe=mount_stat(AT_FDCWD,path,0);
+    int fd=open(path,O_PATH|O_DIRECTORY); assert(fd>=0);
+    struct md_statx descriptor=mount_stat(fd,"",STATX_BASIC_STATS);
+    assert(!close(fd));
+    assert(unlinkat(AT_FDCWD,path,AT_REMOVEDIR)<0 && errno==EBUSY);
+    assert(!umount2(path,0));
+    struct md_statx after=mount_stat(AT_FDCWD,path,0);
+    assert(mount_stat(AT_FDCWD,path,STATX_MNT_ID).stx_mnt_id==parent.stx_mnt_id);
+    assert(!unlinkat(AT_FDCWD,path,AT_REMOVEDIR));
+    assert(probe.stx_attributes_mask&probe.stx_attributes&STATX_ATTR_MOUNT_ROOT);
+    assert(descriptor.stx_attributes_mask&descriptor.stx_attributes&STATX_ATTR_MOUNT_ROOT);
+    assert((after.stx_attributes_mask&STATX_ATTR_MOUNT_ROOT) && !(after.stx_attributes&STATX_ATTR_MOUNT_ROOT));
 }
 static void private_owner(void) {
     assert(!mkdir("/tmp/tmpfs-user",0777));
@@ -88,6 +117,7 @@ void test_tmpfs_guest(void) {
     file("/tmp/temporary/data","hello");
     assert(!link("/tmp/temporary/data","/tmp/temporary/link"));
     assert(!mkdir("/tmp/temporary/sub",0755));
+    nested_mount();
     assert(!symlink("../link","/tmp/temporary/sub/relative"));
     int fd=open("/tmp/temporary/sub/relative",O_RDWR); assert(fd>=0);
     assert(!fstat(fd,&st) && st.st_nlink==2);

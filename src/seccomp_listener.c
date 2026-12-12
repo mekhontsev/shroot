@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <stdlib.h>
-#include <sys/eventfd.h>
 #include <unistd.h>
 
 struct listener {
@@ -88,7 +87,7 @@ struct md_fd_object *md_seccomp_listener_virtual(struct md_seccomp_policy *polic
     atomic_init(&f->references,1); f->carrier=-1;
     f->policy=md_seccomp_policy_retain(policy);
     f->notifications=md_seccomp_notify_new(wakeup);
-    if (f->notifications) f->carrier=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+    if (f->notifications) f->carrier=eventfd(0,MD_LISTENER_CARRIER_FLAGS);
     struct md_proc_file *file=f->carrier>=0
         ? md_proc_file_open_control(&virtual_ops,f,opener,O_RDWR|O_CLOEXEC) : NULL;
     int error=errno;

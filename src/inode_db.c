@@ -394,7 +394,7 @@ int mdi_node(struct md_inode_store *s, const char *id, struct mdi_node *node) {
     if (cacheable) mdi_cache_put(s,&key,node,r);
     return r;
 }
-static int descriptor_node(struct md_inode_store *s, const struct stat *st,
+int mdi_descriptor_node(struct md_inode_store *s, const struct stat *st,
         struct mdi_node *node) {
     if (S_ISFIFO(st->st_mode)) return mdi_fifo_descriptor(s, st, node);
     const struct mdi_cache_key key={.query=MDI_FD,.device=st->st_dev,.inode=st->st_ino};
@@ -416,22 +416,25 @@ int mdi_directory_pin(const struct md_inode_store *s,const struct mdi_node *node
             return pins->entries[i].fd;
     return -1;
 }
-int mdi_fd(struct md_inode_store *s, int fd, struct mdi_node *node) {
+int mdi_fd_identity(struct md_inode_store *s, int fd, struct mdi_node *node, struct stat *physical) {
     const struct mdi_directory_pins *pins=s->directory_pins;
     if (pins) for (unsigned i=0;i<pins->count;++i) if (pins->entries[i].fd==fd) {
-        struct stat identity={.st_dev=pins->entries[i].device,
+        *physical=(struct stat){.st_dev=pins->entries[i].device,
             .st_ino=pins->entries[i].inode,.st_mode=S_IFDIR};
-        int r=descriptor_node(s,&identity,node);
+        int r=mdi_descriptor_node(s,physical,node);
         if (r!=-EXDEV) {
             if (s->statistics) ++s->statistics->directory_pin_hits;
             return r ? r : node->kind==S_IFDIR ? 0 : -EIO;
         }
         break;
     }
-    struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    int r=descriptor_node(s,&st,node);
-    return r==-EXDEV ? mdi_leaf_descriptor(s,fd,&st,node) : r;
+    if (fstat(fd,physical)) return -errno;
+    int r=mdi_descriptor_node(s,physical,node);
+    return r==-EXDEV ? mdi_leaf_descriptor(s,fd,physical,node) : r;
+}
+int mdi_fd(struct md_inode_store *s, int fd, struct mdi_node *node) {
+    struct stat physical;
+    return mdi_fd_identity(s,fd,node,&physical);
 }
 static int catalogue_empty(struct md_inode_store *s,const char *parent) {
     const struct mdi_cache_key key={.query=MDI_EMPTY,.id=parent};
@@ -535,7 +538,7 @@ int mdi_fd_membership(struct md_inode_store *s, int fd, struct mdi_node *node, i
     struct stat st;
     if (fstat(fd, &st)) return -errno;
     if (s->statistics) s->statistics->membership_queries++;
-    int r = descriptor_node(s, &st, node);
+    int r = mdi_descriptor_node(s, &st, node);
     if (r==-EXDEV) r=mdi_leaf_descriptor(s,fd,&st,node);
     if (!r && (st.st_mode & S_IFMT) != (node->kind == S_IFSOCK ? S_IFREG : node->kind)
             && !((node->kind == S_IFIFO || node->kind == S_IFCHR || node->kind == S_IFBLK)
@@ -545,8 +548,11 @@ int mdi_fd_membership(struct md_inode_store *s, int fd, struct mdi_node *node, i
 }
 int mdi_fstat_origin(struct md_inode_store *s, int fd, struct mdi_node *node, struct stat *st, int native_leaf) {
     if (fstat(fd, st)) return -errno;
+    return mdi_fstat_observed(s,fd,node,st,native_leaf);
+}
+int mdi_fstat_observed(struct md_inode_store *s,int fd,struct mdi_node *node,struct stat *st,int native_leaf) {
     if (s->statistics) s->statistics->link_count_queries++;
-    int r = descriptor_node(s, st, node);
+    int r = mdi_descriptor_node(s, st, node);
     /* The pipe is the data endpoint. Named FIFO metadata, including times,
      * belongs to its backing inode just as it does for path-based stat. */
     if (!r && S_ISFIFO(st->st_mode) && node->kind==S_IFIFO) return mdi_stat(s,node,st);
@@ -569,6 +575,24 @@ int mdi_fstat_origin(struct md_inode_store *s, int fd, struct mdi_node *node, st
 }
 int mdi_fstat(struct md_inode_store *s, int fd, struct mdi_node *node, struct stat *st) {
     return mdi_fstat_origin(s,fd,node,st,0);
+}
+int mdi_observe_regular_stat(struct md_inode_store *s,struct stat *st,const char *proc_path,int native_birth) {
+    if (!S_ISREG(st->st_mode)) return -EXDEV;
+    int r=mdi_begin(s,0);
+    if (r) return r;
+    struct stat projected=*st;
+    struct mdi_node node;
+    r=mdi_descriptor_node(s,st,&node);
+    if (!r) {
+        /* Regular backings can also carry a non-regular logical object. */
+        if (node.kind!=S_IFREG) r=-EXDEV;
+        else mdi_stat_project(&node,&projected);
+    } else if (r==-EXDEV && native_birth && st->st_nlink<=1) {
+        r=mdi_native_project_proc(proc_path,&projected);
+    }
+    r=mdi_finish(s,r);
+    if (!r) *st=projected;
+    return r;
 }
 void mdi_stat_project(const struct mdi_node *node,struct stat *st) {
     st->st_mode = (st->st_mode & ~S_IFMT) | node->kind;

@@ -435,6 +435,7 @@ static int task_call_event(struct md_task_call *f,int status,int collect) {
         uint64_t blocked=md_signal_blockable_mask();
         error=trace(f,PTRACE_SETSIGMASK,(void *)sizeof(blocked),&blocked);
         if (error) return error;
+        mask=blocked;
     }
     if (!interruptible && md_syscall_restarting(f->result)) {
         /* EVENT_WAIT: let the kernel restore orig_x0/restart_block and stop at
@@ -450,7 +451,7 @@ static int task_call_event(struct md_task_call *f,int status,int collect) {
          * original argument as its own ERESTART result during restoration. */
         error=number(f,-1); if (error) return error;
     }
-    if (collect && !interruptible && !f->restarting && mask==md_signal_blockable_mask()) {
+    if (collect && f->effect==MD_EFFECT_RETURNED && !f->restarting && mask==md_signal_blockable_mask()) {
         f->stage=COLLECTED; return 1;
     }
     return restore_boundary(f);

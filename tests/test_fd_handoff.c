@@ -5,6 +5,7 @@
 #include "fd_delivery.h"
 #include "fd_return.h"
 #include "fd_install.h"
+#include "notification_id.h"
 #include "fd_channel.h"
 #include "fd_receipt.h"
 #include "ipc_credentials.h"
@@ -304,7 +305,7 @@ static void scenario(enum scenario scenario, const char *directory) {
         struct seccomp_notif_resp reply={.id=request.id,.val=target};
         if (scenario==SPLIT || scenario==CANCEL_SPLIT) {
             assert(ioctl(notify,SECCOMP_IOCTL_NOTIF_ADDFD,&add)==target);
-            assert(!ioctl(notify,SECCOMP_IOCTL_NOTIF_ID_VALID,&request.id));
+            assert(!md_notification_validate(notify,request.id));
         }
         if (scenario==SPLIT) {
             peer_command(control[0],REPLACE,target,0);
@@ -323,7 +324,7 @@ static void scenario(enum scenario scenario, const char *directory) {
         } else {
             assert(!syscall(SYS_tgkill,pid,request.pid,SIGUSR1));
             completed(control[0]);
-            assert(ioctl(notify,SECCOMP_IOCTL_NOTIF_ID_VALID,&request.id)==-1 && errno==ENOENT);
+            assert(md_notification_validate(notify,request.id)==-ENOENT);
             if (scenario==CANCEL_ATOMIC) {
                 add.flags|=SECCOMP_ADDFD_FLAG_SEND;
                 assert(ioctl(notify,SECCOMP_IOCTL_NOTIF_ADDFD,&add)==-1 && errno==ENOENT);

@@ -12,6 +12,7 @@
 #include "fd_capture.h"
 #include "supervisor_descriptors.h"
 #include "fd_install.h"
+#include "fd_inbox.h"
 #include "fd_object.h"
 #include "fd_origins.h"
 #include "fd_selector.h"
@@ -71,6 +72,21 @@ static void readiness_duplicate_done(struct thread *t,long result);
 static void readiness_loan_publish(struct readiness_loan *loan,long result) {
     md_fd_origins_finish(&loan->publication,(int)result);
     if (result>=0) loan->retirement->number=loan->number=(int)result;
+}
+static void readiness_loan_settle(struct thread *t,struct readiness_loan *loan) {
+    if (!loan->offered) return;
+    struct md_buffer_span span;
+    CHECK(!md_buffer_span(&t->fs.buffer,&span));
+    struct md_epoll_frame *frame=span.data;
+    int number=-1;
+    /* A receiver can die between recvmsg and the adapter acknowledgement.
+     * The kernel-written receipt, not the reply, owns the installed loan. */
+    int count=md_fd_receipt_read((void *)frame->receipt,1,&number);
+    CHECK(count>=0);
+    md_fd_install_complete(&loan->delivery,&loan->publication,number);
+    CHECK(!loan->delivery.retire_error);
+    loan->offered=0;
+    if (count) loan->retirement->number=loan->number=number;
 }
 
 int readiness_waiting(const struct thread *t) {
@@ -157,6 +173,7 @@ void readiness_release(struct thread *t) {
     readiness_delivery_release(o);
     for (unsigned n=0;n<READINESS_QUEUES;++n) {
         struct readiness_loan *loan=&o->loans[n];
+        readiness_loan_settle(t,loan);
         if (loan->publication.table) {
             CHECK(t->entry.effect==readiness_duplicate_done);
             unsigned state=entry_effect_reconcile(t);
@@ -234,7 +251,7 @@ static int readiness_restore(struct thread *t,int continuation,long result) {
     int error=md_buffers_take_sized(md_memory_buffers(t->memory),sizeof(*o->detached),&t->fs.buffer);
     if (error==-EAGAIN) {
         o->restoring=continuation; o->restore_result=result;
-        retry_wait(t,RETRY_READINESS); return 0;
+        retry_buffer_slot(t,RETRY_READINESS,md_memory_buffers(t->memory),MD_BUFFER_ORDINARY); return 0;
     }
     if (error) { readiness_reply(t,error); return 0; }
     struct md_buffer_span span;
@@ -305,10 +322,25 @@ void readiness_deliver(struct thread *t) {
     struct readiness_owner *o=t->readiness;
     struct readiness_loan *loan=&o->loans[o->lending];
     retry_clear(t,RETRY_READINESS);
-    int installed=md_fd_install_progress(&loan->delivery);
+    int inbox=fd_inbox_required();
+    int installed=inbox ? md_fd_install_prepare(&loan->delivery,&loan->publication)
+        : md_fd_install_progress(&loan->delivery);
     if (installed==MD_FD_INSTALL_WAIT) { retry_wait(t,RETRY_READINESS); return; }
     CHECK(!loan->delivery.retire_error);
     if (installed==MD_FD_INSTALL_CANCELLED) return;
+    if (inbox && !installed) {
+        struct md_buffer_span span;
+        CHECK(!md_buffer_span(&t->fs.buffer,&span));
+        const struct md_epoll_frame *frame=span.data;
+        installed=md_fd_inbox_offer(frame->name,t->tgid,loan->delivery.source);
+        if (!installed) {
+            loan->offered=frame->name;
+            CHECK(md_notification_retire(listener,loan->delivery.notification,getpid())>=0);
+            return;
+        }
+        md_fd_install_complete(&loan->delivery,&loan->publication,installed);
+        CHECK(!loan->delivery.retire_error);
+    }
     if (installed<0) {
         struct seccomp_notif_resp reply={.id=loan->delivery.notification,.error=installed};
         CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
@@ -323,6 +355,13 @@ int readiness_loan_admit(struct thread *t,uint64_t notification) {
     if (!o || !o->loan_pending || o->done) return -EPERM;
     struct readiness_loan *loan=&o->loans[o->lending];
     if (!loan->retirement) return -EPERM;
+    if (loan->offered) {
+        struct md_buffer_span span;
+        CHECK(!md_buffer_span(&t->fs.buffer,&span));
+        const struct md_epoll_frame *frame=span.data;
+        if (frame->name!=loan->offered) return -EPROTO;
+        return md_notification_retire(listener,notification,getpid());
+    }
     if (loan->number>=0) {
         if (!split_fd_delivery) return -EPERM;
         return md_notification_retire(listener,notification,loan->number);
@@ -359,6 +398,11 @@ static void readiness_request_loan(struct thread *t) {
     if (!readiness_restore(t,READINESS_RESTORE_LOAN,0)) return;
     int error=readiness_prepare_loan(t,o->lending);
     if (error) { readiness_reply(t,error); return; }
+    struct md_buffer_span span;
+    CHECK(!md_buffer_span(&t->fs.buffer,&span));
+    struct md_epoll_frame *frame=span.data;
+    frame->inbox=fd_inbox_required();
+    if (frame->inbox) memset(frame->receipt,0,sizeof(frame->receipt));
     o->loan_pending=1;
     t->phase=DISPATCHING;
     if (!t->entry.control) buffer_capture(t,&o->continuation);
@@ -437,6 +481,11 @@ static void readiness_shared_done(struct thread *t,long result) {
     readiness_reply(t,result);
 }
 
+static int readiness_needs_source(const struct readiness_owner *o,struct md_control_file provider) {
+    return o->operation==EPOLL_CTL_ADD && !o->task_target
+        && md_control_poll_needs_subscription(provider,o->event.events&EPOLLEXCLUSIVE);
+}
+
 static int readiness_shared(struct thread *t) {
     if (!t->entry.control) return 0;
     struct readiness_owner *o=t->readiness;
@@ -447,12 +496,11 @@ static int readiness_shared(struct thread *t) {
     if (!o->operation && t->entry.execution) return 0;
     /* An admitted virtual subscription is supervisor-owned state. Reuse its
      * normal ctl path without manufacturing a stopped caller. Cold selector
-     * admission, task-affine targets and exclusive native capture retain
+     * admission, task-affine targets and native source capture retain
      * their explicit context owner. */
     if (o->operation && !o->task_target && provider.ops && provider.ops->poll
             && md_control_epoll_descriptor(md_control_epoll_from_object(o->queue))>=0
-            && !(o->operation==EPOLL_CTL_ADD && (o->event.events&EPOLLEXCLUSIVE)
-                && provider.ops->poll_subscribe)) return 0;
+            && !readiness_needs_source(o,provider)) return 0;
     int native=o->operation ? !o->task_target && (!provider.ops || !provider.ops->poll)
         : !frame->masked && frame->timed && !frame->timeout.tv_sec && !frame->timeout.tv_nsec
             && md_control_epoll_native_wait(o->queue);
@@ -543,10 +591,9 @@ void readiness_start(struct thread *t) {
             if (readiness_shared(t)) return;
             if (!o->task_target && (!provider.ops || !provider.ops->poll)) { readiness_reply(t,MD_EPOLL_NATIVE); return; }
             if (!queue) { readiness_reply(t,-EINVAL); return; }
-            if (!o->task_target && o->operation==EPOLL_CTL_ADD
-                    && (o->event.events&EPOLLEXCLUSIVE) && provider.ops->poll_subscribe) {
-                /* Capture under the existing table turn; only cold layered
-                 * exclusive ADD needs a native source. Ordinary waits do not. */
+            if (readiness_needs_source(o,provider)) {
+                /* Bind this ADD to the exact source under the existing table
+                 * turn. Neither later MOD nor waits need to recapture it. */
                 int captured=fd_capture_ordered(t,&o->files,&o->number,1,&o->received);
                 if (captured<0) { readiness_reply(t,captured); return; }
                 if (!captured) { readiness_capture(t,MD_BUFFER_EPOLL_CAPTURE_READY,0); return; }
@@ -618,6 +665,11 @@ void readiness_start(struct thread *t) {
         error=md_fd_admission_next(o->admission,&o->request);
         SUPERVISOR_TRACE("PROBE readiness-selector pid=%d result=%d fd=%d kind=%d\n",t->pid,error,o->request.number,o->request.kind);
         if (error==1) {
+            /* Source capture may return over the channel after a stopped
+             * BEGIN. The sealed offer survives promotion; use the current
+             * receipt's frame only if installation needs the caller itself. */
+            if (o->request.group==t->descriptors.selector && (t->entry.stop.resume
+                    || entry_require_stop(t,MD_CONTEXT_DESCRIPTOR,0,readiness_start_stopped))) return;
             struct task_action *s=task_action_new(t);
             if (!s) { readiness_reply(t,-ENOMEM); return; }
             s->continuation=o->continuation;
@@ -666,12 +718,31 @@ void readiness_start(struct thread *t) {
     readiness_reply(t,error);
 }
 
+static void readiness_capture_finish(struct thread *t,int error) {
+    struct readiness_owner *o=t->readiness;
+    if (error) { readiness_reply(t,error); return; }
+    CHECK(!md_fd_order_complete(&o->files));
+    if (o->operation) { readiness_start(t); return; }
+    o->native_caller=1;
+    /* The capture receipt already pins the queue. Reply with the loan the
+     * caller must accept, not an acknowledgement it has to send back. */
+    readiness_progress(t);
+}
+static void readiness_capture_private(struct thread *t,struct md_task_helper_result result) {
+    t->readiness->continuation=t->fs.registers;
+    t->readiness->received=result.received;
+    readiness_capture_finish(t,(int)result.value);
+}
 static void readiness_capture(struct thread *t,unsigned command,long value) {
     struct readiness_owner *o=t->readiness;
     struct md_buffer_span span;
     int error=md_buffer_span(&t->fs.buffer,&span);
     struct md_epoll_frame *f=error ? NULL : span.data;
-    if (!error && command==MD_BUFFER_EPOLL_CAPTURE_SENT) error=md_fd_capture_sent(&o->capture,value);
+    if (!error && command==MD_BUFFER_EPOLL_CAPTURE_SENT) {
+        int number=o->operation ? o->number : (int)t->execution.request.args[0];
+        error=task_capture_input_sent(t,&o->capture,value,&o->files,number,readiness_capture_private);
+        if (error==MD_OPERATION_PENDING) return;
+    }
     if (!error && command==MD_BUFFER_EPOLL_CAPTURE_OBSERVED)
         error=md_fd_capture_observed(&o->capture,o->files.table,&f->capture);
     if (!error) error=md_fd_capture_progress(&o->capture,o->files.table,t->tgid,1,&f->capture);
@@ -680,13 +751,7 @@ static void readiness_capture(struct thread *t,unsigned command,long value) {
         o->received=md_fd_capture_take(&o->capture);
         if (!o->received) error=-EPROTO;
     }
-    if (error) { readiness_reply(t,error); return; }
-    CHECK(!md_fd_order_complete(&o->files));
-    if (o->operation) { readiness_start(t); return; }
-    o->native_caller=1;
-    /* The capture receipt already pins the queue. Reply with the loan the
-     * caller must accept, not an acknowledgement it has to send back. */
-    readiness_progress(t);
+    readiness_capture_finish(t,error);
 }
 
 static void readiness_mask_saved(struct thread *t,long result) {
@@ -1266,6 +1331,7 @@ void readiness_buffer_control(struct thread *t,const struct supervisor_control_r
             if (control->args[1]!=MD_EPOLL_LOAN || raw>0 || raw < -4095) break;
             if (r) t->readiness->continuation=*r;
             t->readiness->loan_pending=0;
+            readiness_loan_settle(t,&t->readiness->loans[t->readiness->lending]);
             if (t->readiness->loans[t->readiness->lending].number<0)
                 readiness_reply(t,raw ? raw : -EPROTO);
             else readiness_progress(t);

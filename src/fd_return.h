@@ -46,6 +46,9 @@ int md_fd_return_progress(struct md_fd_return *, struct md_resource_wakeup *);
 struct md_fd_channel_gate;
 int md_fd_return_install(struct md_fd_return *,const struct md_fd_channel_gate *);
 int md_fd_return_observed(struct md_fd_return *, const struct md_fd_channel_observation *);
+/* Cold scalar channel admission consumed the last slot. Retain the same
+ * ordered publication across a one-shot transfer, including caller exit. */
+int md_fd_return_take_slot(struct md_fd_return *,struct md_fd_order *,struct md_fd_origin_update *);
 /* Scalar result FD, vector success (zero), or errno. Vector native output errors
  * survive even when some rights were installed and their origins published.
  * Publication comes from a kernel-written receipt or retained table observation,

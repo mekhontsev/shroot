@@ -14,7 +14,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/magic.h>
-#include "statx_abi.h"
+#include "pinned_mount.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,7 +115,10 @@ static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
             else fprintf(out,"flags:\t0%lo\n",flags);
         } else if (f->mount_id && !strncmp(line,"mnt_id:",7)) {
             uint64_t current;
-            if (sscanf(line+7,"%" SCNu64,&current)!=1 || current!=f->native_mount) { error=-ESTALE; break; }
+            if (md_fdinfo_mount_value(line+7,&current)) { error=-ESTALE; break; }
+            if (turn && f->origin && md_fs_anchor_fd(f->origin)<0 && !f->native_mount)
+                f->native_mount=current;
+            if (current!=f->native_mount) { error=-ESTALE; break; }
             has_mount=1;
             if (f->subject) continue;
             fprintf(out,"mnt_id:\t%" PRIu64 "\n",f->mount_id);
@@ -229,6 +232,18 @@ static long read_info(void *context,const struct md_control_actor *actor,unsigne
 }
 static const struct md_control_file_ops ops={.retain=retain,.release=release,.stat=stat_info,
     .access=access_info,.io=read_info,.filesystem=PROC_SUPER_MAGIC};
+static int proc_mount(struct md_filesystem *fs,uint64_t *id) {
+    struct md_statx proc;
+    if (syscall(SYS_statx,AT_FDCWD,"/proc",0,STATX_MNT_ID,&proc)) return -errno;
+    if (proc.stx_mask&STATX_MNT_ID) return md_fs_native_mount(fs,proc.stx_mnt_id,id);
+    /* A proc control's carrier need not itself reside on the proc mount. */
+    int fd=open("/proc",O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd<0) return -errno;
+    uint64_t native=0;
+    int error=md_fdinfo_mount_id(fd,&native);
+    close(fd);
+    return error ? error : md_fs_native_mount(fs,native,id);
+}
 void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *result,const struct md_fs_output *output) {
     *result=(struct md_fs_result){.fd=-1};
@@ -243,7 +258,16 @@ void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
     }
     f->view=q->offset ? md_pid_namespace_by_inode((uint64_t)q->offset) : NULL;
     if (q->offset && !f->view && (uint64_t)q->offset!=md_pid_namespace_inode(NULL)) result->error=-ENOENT;
-    if (!result->error && q->directory[1]>=0) {
+    if (!result->error && q->directory[1]<0 && f->origin) {
+        /* The caller opened the real proc record. A plain native slot
+         * supplies its inode and guest mount without opening the subject.
+         * Validate the exact annotation under the same turn as each read. */
+        struct md_fs_info info={0};
+        result->error=md_fs_slot_info(fs,f->origin,&info,&f->native_inode);
+        if (!result->error) {
+            f->ordered=1; f->inode=info.inode; f->mount_id=info.mount_id;
+        }
+    } else if (!result->error && q->directory[1]>=0) {
         struct md_control_file control=q->control;
         struct md_proc_file *file=md_proc_file_from_control(control);
         struct md_control_file provider=md_proc_file_control(file);
@@ -255,8 +279,9 @@ void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
         }
         const struct md_fs_anchor *origin=control.ops && control.ops->origin
             ? control.ops->origin(control.context) : q->origin[1];
+        int pin=md_fs_anchor_fd(origin);
         struct md_fs_request metadata={.operation=MD_FS_FSTAT,
-            .directory={origin ? md_fs_anchor_fd(origin) : q->directory[1],-1},
+            .directory={pin>=0 ? pin : q->directory[1],-1},
             .origin={origin,NULL},.mode=MD_FS_STAT_MOUNT};
         struct md_fs_result info={.error=-EXDEV};
         if (control.ops) {
@@ -272,18 +297,17 @@ void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_statx native;
         if (!result->error && syscall(SYS_statx,q->directory[1],"",AT_EMPTY_PATH,
                 STATX_MNT_ID|STATX_INO,&native)) result->error=-errno;
+        if (!result->error) result->error=!(native.stx_mask&STATX_INO) ? -EOPNOTSUPP
+            : md_pinned_mount_id(q->directory[1],&native,&f->native_mount);
         if (!result->error) {
-            f->native_mount=native.stx_mnt_id; f->native_inode=native.stx_ino;
-            if (!f->subject && !f->mount_id && native.stx_mnt_id) {
-                result->error=md_fs_native_mount(fs,native.stx_mnt_id,&f->mount_id);
+            f->native_inode=native.stx_ino;
+            if (!f->subject && !f->mount_id && f->native_mount) {
+                result->error=md_fs_native_mount(fs,f->native_mount,&f->mount_id);
                 if (!control.ops) f->inode=native.stx_ino;
             }
         }
-        if (!result->error && !origin && control.ops && control.ops->filesystem==PROC_SUPER_MAGIC) {
-            struct md_statx proc;
-            if (syscall(SYS_statx,AT_FDCWD,"/proc",0,STATX_MNT_ID,&proc)) result->error=-errno;
-            else result->error=md_fs_native_mount(fs,proc.stx_mnt_id,&f->mount_id);
-        }
+        if (!result->error && !origin && control.ops && control.ops->filesystem==PROC_SUPER_MAGIC)
+            result->error=proc_mount(fs,&f->mount_id);
     }
     if (!result->error) {
         f->fd=fcntl(q->directory[0],F_DUPFD_CLOEXEC,0);

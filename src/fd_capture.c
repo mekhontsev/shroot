@@ -64,7 +64,7 @@ int md_fd_capture_observed(struct md_fd_capture *c, struct md_fd_origins *files,
 }
 int md_fd_capture_admit(struct md_fd_capture *c,struct md_fd_origins *files,const struct md_fd_channel_gate *gate) {
     if (!c->channel || c->checking || c->packet.channel) return -EPERM;
-    return md_fd_channel_admit(c->channel,files,&c->endpoint,&c->confirmed,gate);
+    return md_fd_channel_admit_input(&c->channel,files,&c->endpoint,&c->confirmed,gate,NULL);
 }
 int md_fd_capture_sent(struct md_fd_capture *c, long sent) {
     if (sent<0) return (int)sent;

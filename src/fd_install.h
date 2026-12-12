@@ -38,6 +38,11 @@ int md_fd_install_borrow(struct md_fd_install *,struct md_fd_order *,
  * retire_error reports an internal turn/wakeup failure separately: it cannot
  * replace a committed kernel result or authorize a second notification reply. */
 int md_fd_install_progress(struct md_fd_install *);
+/* A receiver can perform the effect asynchronously. A zero result holds the
+ * exact table turn and a prepared origin until complete; WAIT has no effect.
+ * The owner must report the actual installed number, never a requested slot. */
+int md_fd_install_prepare(struct md_fd_install *,struct md_fd_origin_update *);
+int md_fd_install_complete(struct md_fd_install *,struct md_fd_origin_update *,int result);
 /* An owner of the receiver's return can commit its reply at the kernel
  * installation point. The callback runs under the table turn, outside table
  * locks; return the installed number or a negative pre-installation error. */

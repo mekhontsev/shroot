@@ -1,6 +1,9 @@
 #include "notification_result.h"
 #include "fd_channel.h"
+#include "fd_inbox.h"
+#include "guest_execution.h"
 #include "private_fd_delivery.h"
+#include "watch_broker.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,10 +15,23 @@
 
 static int listener=-1, install_error, valid_error, send_error, interrupted, expired, sends, installs, released, split;
 static struct { int attempts, plain, replies, atomic_error, plain_error, reply_error; uint64_t id; } private_io;
+static struct { int attempts, first, second; } watch_io;
 int __real_ioctl(int,unsigned long,...);
 int __wrap_ioctl(int fd,unsigned long request,...) {
     va_list args; va_start(args,request);
     void *argument=va_arg(args,void *); va_end(args);
+    if (fd==-3) {
+        struct seccomp_notif_resp *r=argument;
+        assert(request==SECCOMP_IOCTL_NOTIF_SEND && r->id==37 && !r->error);
+        if (++watch_io.attempts==1) {
+            assert(r->flags==SECCOMP_USER_NOTIF_FLAG_CONTINUE && !r->val);
+            errno=watch_io.first;
+        } else {
+            assert(watch_io.attempts==2 && !r->flags && r->val==MD_WATCH_TASK_AFFINE);
+            errno=watch_io.second;
+        }
+        return errno ? -1 : 0;
+    }
     if (fd==-2) {
         if (request==SECCOMP_IOCTL_NOTIF_ADDFD) {
             struct seccomp_notif_addfd *a=argument;
@@ -33,7 +49,7 @@ int __wrap_ioctl(int fd,unsigned long request,...) {
         ++private_io.replies; errno=private_io.reply_error; return errno ? -1 : 0;
     }
     if (fd!=listener) return __real_ioctl(fd,request,argument);
-    if (request==SECCOMP_IOCTL_NOTIF_ID_VALID) {
+    if (request==_IOR(SECCOMP_IOC_MAGIC,2,__u64)) {
         if (interrupted) { --interrupted; errno=EINTR; return -1; }
         if (valid_error) { errno=valid_error; return -1; }
         errno=ENOENT; return expired ? -1 : 0;
@@ -49,6 +65,38 @@ int __wrap_ioctl(int fd,unsigned long request,...) {
     ++sends; errno=ENOENT; return expired ? -1 : 0;
 }
 static void release(struct md_fd_object *object) { (void)object; ++released; }
+static void private_inbox(void) {
+    uint64_t name;
+    int file=open("/proc/self/status",O_RDONLY|O_CLOEXEC);
+    assert(file>=0 && lseek(file,3,SEEK_SET)==3);
+    int inbox=md_fd_inbox_open(&name);
+    assert(inbox>=0 && md_fd_inbox_offer(name,getpid()+1,file)==-EACCES);
+    assert(!close(inbox));
+    assert(md_fd_inbox_open(&name)==inbox && !md_fd_inbox_offer(name,getpid(),file));
+    assert(md_fd_inbox_take(inbox,getpid()+1)==-EACCES);
+    assert(md_fd_inbox_open(&name)==inbox && !md_fd_inbox_offer(name,getpid(),file));
+    assert(!close(inbox)); /* Cancel after queueing but before installation. */
+    assert(md_fd_inbox_open(&name)==inbox && !md_fd_inbox_offer(name,getpid(),file));
+    int installed=md_fd_inbox_take(inbox,getpid());
+    assert(installed==inbox && fcntl(installed,F_GETFD)==FD_CLOEXEC);
+    assert(lseek(installed,0,SEEK_CUR)==3 && lseek(installed,1,SEEK_SET)==1);
+    assert(lseek(file,0,SEEK_CUR)==1);
+    assert(!close(installed) && !close(file));
+}
+static void watch_delivery(void) {
+    struct md_watch_broker *broker=md_watch_broker_create(NULL); assert(broker);
+    struct seccomp_notif q={.id=37,.data={.nr=SYS_ioctl,.args={7,FIONBIO}}};
+    const struct { int first,second,result; } cases[]={
+        {0,0,0},{ENOENT,0,0},{EPERM,0,-EPERM},{EACCES,0,-EACCES},
+        {EINVAL,0,0},{EINVAL,ENOENT,0},{EINVAL,EINVAL,-EINVAL}
+    };
+    for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        watch_io.attempts=0; watch_io.first=cases[i].first; watch_io.second=cases[i].second;
+        assert(md_watch_broker_submit(broker,NULL,-3,&q,-1)==cases[i].result);
+        assert(watch_io.attempts==(cases[i].first==EINVAL ? 2 : 1));
+    }
+    md_watch_broker_destroy(broker);
+}
 static void private_delivery(void) {
     struct md_private_fd_delivery p={0};
     struct seccomp_notif_addfd add={.id=1,.srcfd=7,.newfd=4,.newfd_flags=O_CLOEXEC,
@@ -67,6 +115,8 @@ static void private_delivery(void) {
     assert(md_private_fd_publish(&p,&split,2,-2,add)==-EPROTO);
     assert(md_private_fd_publish(&p,&split,1,-2,add)==4 && !p.step);
     assert(private_io.attempts==4 && private_io.plain==2 && private_io.replies==2);
+    split=0; private_io.plain_error=EINVAL;
+    assert(md_private_fd_publish(&p,&split,1,-2,add)==-EINVAL && !split && !p.step);
 }
 static void channel_delivery(struct md_fd_origins *files) {
     struct md_fd_channel *channel=NULL,*published=NULL;
@@ -95,6 +145,8 @@ static void channel_delivery(struct md_fd_origins *files) {
     md_fd_channel_release(channel);
 }
 void md_test_notification_result(void) {
+    watch_delivery();
+    private_inbox();
     private_delivery();
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
     struct md_fd_object origin;

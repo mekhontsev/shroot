@@ -18,14 +18,17 @@
 #include "namespace_broker.h"
 #include "notification_addfd.h"
 #include "notification_result.h"
+#include "operation_result.h"
 #include "pending.h"
 #include "pid_filter_program.h"
 #include "proc_paths.h"
 #include "process_limits.h"
 #include "queue_signal.h"
+#include "received_fds.h"
 #include "resource_order.h"
 #include "signal_delivery.h"
 #include "signal_protocol.h"
+#include "socket_abi.h"
 #include "supervisor_actors.h"
 #include "supervisor_debug.h"
 #include "supervisor_descriptors.h"
@@ -213,8 +216,21 @@ struct task_action *task_action_new(struct thread *t) {
     return owner;
 }
 
+static void export_release(struct task_action *owner) {
+    if (!owner->export_memory.queue) return;
+    md_fd_channel_capture_cancel(&owner->export_packet);
+    md_received_fds_release(owner->export_received);
+    owner->export_received=NULL;
+    CHECK(!md_resource_order_complete(&owner->export_memory));
+}
+
 static void task_action_release(struct task_action *owner) {
     CHECK(owner!=task_action_execution);
+    export_release(owner);
+    if (owner->notification_actor) {
+        struct thread *actor=find_thread(owner->notification_actor);
+        if (actor) guest_notification_return(actor,owner);
+    }
     md_pending_cancel(&owner->pending);
     CHECK(!md_buffer_release(&owner->buffer));
     md_fd_selector_release(owner->group);
@@ -308,9 +324,14 @@ void task_action_discard(struct thread *t) {
         }
         return;
     }
-    /* A foreign actor can still be using this payload. Its exact completion
-     * retires the detached request, independently of requester death. */
-    if (owner!=task_action_execution) task_action_release(owner);
+    /* A running action keeps its capture through helper detachment and exact
+     * retirement. Queued release completes synchronously during teardown. */
+    if (owner==task_action_execution) return;
+    if (owner->capture) {
+        owner->capture->caller=0;
+        if (t->capture==owner->capture) t->capture=NULL;
+    }
+    task_action_release(owner);
 }
 
 void task_continuation_defer(struct thread *t) {
@@ -431,6 +452,7 @@ static void loan_entry_complete(struct thread *t,long result) {
 static void task_action_call_complete(long result,int retry) {
     struct task_action *owner=task_action_execution;
     struct thread *actor=owner->actor;
+    export_release(owner);
     if (owner->capture_capacity) {
         int error=md_process_nofile_release(owner->capture_capacity,actor->pid);
         if (error==-ESRCH) {
@@ -460,8 +482,8 @@ static void task_action_call_complete(long result,int retry) {
         if (!result) for (struct thread *peer=threads;peer;peer=peer->next)
             if (peer->pid && peer->tgid==actor->tgid) cooperative_routes_publish(peer);
     }
-    if (owner->borrowed) CHECK(!md_task_quiesce_return(
-        owner->outer_barrier ? owner->outer_barrier : task_action_barrier,actor->pid));
+    struct md_task_quiesce *barrier=owner->outer_barrier ? owner->outer_barrier : task_action_barrier;
+    if (owner->borrowed) CHECK(!md_task_quiesce_return(barrier,actor->pid));
     if (owner->broker_borrowed) {
         md_broker_native_return(broker,actor->pid); owner->broker_borrowed=0;
     }
@@ -474,6 +496,14 @@ static void task_action_call_complete(long result,int retry) {
     task_action_execution=NULL;
     task_action_unpark();
     task_action_releasing=0;
+    if (owner->abandoned_stop) {
+        owner->abandoned_stop=0;
+        /* A helper can return ESRCH on a live actor, or ECANCELED after
+         * exit/exec replaced the debugger stop with a deferred event. */
+        if (!actor->resume_lost && !actor->terminal_stop
+                && !md_task_quiesce_pending(barrier,actor->pid,NULL))
+            resume_signal(actor->pid,0,NULL,0);
+    }
     if (owner->loan) {
         if (retry || result==-ESRCH) return;
         if (result<0) {
@@ -494,12 +524,196 @@ static void task_action_call_complete(long result,int retry) {
     else retry_wait(owner->requester,RETRY_TASK_ACTION);
 }
 
+int task_capture_begin(struct thread *t,struct thread *actor,struct capture_owner *capture,
+        struct md_fd_order *source) {
+    if (!capture->authorize || !capture->complete || !actor || t->capture) return -EINVAL;
+    if (source && (source->table!=actor->resources.files ||
+            md_fd_order_state(source)!=MD_RESOURCE_ORDER_RUNNING)) return -ESTALE;
+    struct md_task_credentials credentials;
+    int error=md_task_registry_credentials(tasks,actor->pid,&credentials);
+    if (error) return error;
+    capture->subject=(struct md_fs_task_subject){actor->pid,credentials.generation};
+    md_task_credentials_release(&credentials);
+    struct task_action *action=task_action_new(t);
+    if (!action) return -ENOMEM;
+    if (source) CHECK(!md_fd_order_move(source,&capture->source));
+    capture->caller=t->pid; capture->foreign=1; capture->result.descriptor=-1;
+    t->capture=capture; action->capture=capture;
+    CHECK(!md_event_signal(fd_ready));
+    return MD_OPERATION_PENDING;
+}
+
+static int same_actor(struct thread *caller,struct thread *actor) {
+    return caller==actor ? 0 : -ESRCH;
+}
+
+int task_export_from(struct thread *t,struct thread *actor,struct md_fd_order *turn,
+        const int *numbers,unsigned count,int (*authorize)(struct thread *,struct thread *),
+        void (*complete)(struct thread *,struct md_task_helper_result)) {
+    if (!turn || !numbers || !count || count>2) return -EINVAL;
+    struct capture_owner *capture=calloc(1,sizeof(*capture));
+    if (!capture) return -ENOMEM;
+    capture->authorize=authorize;
+    capture->complete=complete;
+    capture->reserve_transfer=t==actor;
+    capture->export_count=count;
+    memcpy(capture->export_numbers,numbers,count*sizeof(*numbers));
+    int result=task_capture_begin(t,actor,capture,turn);
+    if (result!=MD_OPERATION_PENDING) free(capture);
+    return result;
+}
+
+int task_export_private(struct thread *t,struct md_fd_order *turn,const int *numbers,unsigned count,
+        void (*complete)(struct thread *,struct md_task_helper_result)) {
+    /* The caller has already observed ETOOMANYREFS on its private channel. */
+    return task_export_from(t,t,turn,numbers,count,same_actor,complete);
+}
+int task_capture_input_sent(struct thread *t,struct md_fd_capture *capture,long sent,
+        struct md_fd_order *turn,int number,void (*complete)(struct thread *,struct md_task_helper_result)) {
+    int error=md_fd_capture_sent(capture,sent);
+    if (error!=-ETOOMANYREFS || !capture->packet.channel || capture->count!=1) return error;
+    /* This is an internal reference, not a caller's SCM_RIGHTS send. Keep
+     * the original turn through the private snapshot and its continuation. */
+    error=task_export_private(t,turn,&number,1,complete);
+    if (error==MD_OPERATION_PENDING) {
+        t->capture->resume_turn=turn;
+        md_fd_capture_cancel(capture);
+    }
+    return error;
+}
+
+static void capture_snapshot_taken(void *context) {
+    struct task_action *owner=context;
+    if (owner->capture->resume_turn) return;
+    /* Only a nonblocking, private export can be retried. Keep the very same
+     * slots and origins until its first send if there is quota headroom. */
+    if (!owner->capture->reserve_transfer && md_process_nofile_can_reserve(owner->actor->resources.process)) return;
+    CHECK(!md_fd_order_complete(&owner->capture->source));
+}
+
 static void capture_borrowed_complete(void *context,struct md_task_helper_result result) {
     struct task_action *owner=context;
     CHECK(owner==task_action_execution && owner->capture);
     owner->actor->kernel_stopped=1;
+    if (result.value==-ETOOMANYREFS && owner->capture->source.table
+            && !owner->capture->reserve_transfer && owner->requester) {
+        owner->capture->reserve_transfer=1;
+        owner->capture->started=0;
+        task_action_call_complete(result.value,1);
+        return;
+    }
     owner->capture->result=result;
     task_action_call_complete(result.value,0);
+}
+
+static int capture_authorized(struct thread *t,struct thread *actor,struct capture_owner *capture) {
+    if (!t || t->capture!=capture || t->pid!=capture->caller) return -ECANCELED;
+    struct md_task_credentials credentials;
+    int error=md_task_registry_credentials(tasks,capture->subject.task,&credentials);
+    if (error) return error;
+    if (credentials.retired || credentials.generation!=capture->subject.generation) error=-ENOENT;
+    md_task_credentials_release(&credentials);
+    if (error) return error;
+    if (!actor || actor->pid!=capture->subject.task || !actor->born || actor->terminal_stop) return -ENOENT;
+    if (capture->authorize) {
+        error=capture->authorize(t,actor);
+        if (!error && capture->export_count && (capture->source.table!=actor->resources.files
+                || md_fd_order_state(&capture->source)!=MD_RESOURCE_ORDER_RUNNING)) return -ESTALE;
+        return error;
+    }
+    struct md_proc_path path=md_proc_path_for(capture->target.path,0,0);
+    int public_dentry=(capture->target.flags&(O_PATH|O_NOFOLLOW))==(O_PATH|O_NOFOLLOW)
+        && md_proc_public_task_dentry(path)
+        && path.process==actor->pid && !md_domain_restricted(t->resources.fs);
+    return public_dentry || proc_allowed(t->pid,actor->pid) ? 0 : -EACCES;
+}
+
+struct export_message {
+    struct md_msghdr message;
+    struct iovec vector;
+    uint64_t token;
+    struct md_cmsghdr header;
+    int number;
+    int padding;
+};
+
+/* A confirmed input endpoint needs no new slot. Never wait for the mapping
+ * turn while borrowing the actor or expose the source number in writable
+ * scratch. A cold table or unavailable immutable view keeps the clone path. */
+static int export_prepare(struct task_action *owner,struct md_task_call_arguments *args) {
+    struct capture_owner *capture=owner->capture;
+    struct thread *actor=owner->actor;
+    /* Machine entry and guest gate admission do not describe an inherited
+     * host filter. Its sendmsg could trap or kill the borrowed application
+     * thread before an errno can be checked. Keep that send on the helper. */
+    if (capture->export_count!=1 || owner->capture_capacity_needed || actor==owner->requester
+            || !capture->authorize || capture->source.table==owner->requester->resources.files
+            || launch_kernel_filtered || checkpoint_restricted(actor->pid)
+            || !md_memory_readonly_base(actor->memory)) return 0;
+    int error=capture_authorized(owner->requester,actor,capture);
+    if (error) return error;
+    struct md_fd_channel *channel=NULL;
+    int endpoint=-1;
+    error=md_fd_origins_channel(capture->source.table,&endpoint,&channel);
+    if (error==-ESTALE || (!error && !channel)) return 0;
+    if (error) return error;
+    int ready=md_memory_order_begin(actor->memory,&owner->export_memory,NULL);
+    if (ready<=0) {
+        if (!ready) CHECK(!md_resource_order_cancel(&owner->export_memory));
+        md_fd_channel_release(channel);
+        return ready;
+    }
+    CHECK(!md_resource_order_start(&owner->export_memory));
+    error=md_buffers_take(md_memory_readonly_buffers(actor->memory),&owner->buffer);
+    if (error) {
+        md_fd_channel_release(channel);
+        export_release(owner);
+        return error==-EAGAIN ? 0 : error;
+    }
+    struct md_buffer_span span;
+    error=md_buffer_span(&owner->buffer,&span);
+    uintptr_t address=md_memory_buffer_address(actor->memory,&owner->buffer);
+    if (!error && (!address || span.size<sizeof(struct export_message))) error=-EFAULT;
+    if (!error) error=md_received_fds_reserve(&owner->export_received,1);
+    if (!error) error=md_fd_channel_capture_vector_begin(channel,actor->tgid,1,
+        owner->export_received->fds,&owner->export_packet);
+    md_fd_channel_release(channel);
+    if (error) return error;
+    struct export_message *p=span.data;
+    *p=(struct export_message){
+        .message={.msg_iov=(void *)(address+offsetof(struct export_message,vector)),.msg_iovlen=1,
+            .msg_control=(void *)(address+offsetof(struct export_message,header)),
+            .msg_controllen=MD_CMSG_SPACE(sizeof(int))},
+        .vector={(void *)(address+offsetof(struct export_message,token)),sizeof(p->token)},
+        .token=owner->export_packet.request,
+        .header={.cmsg_len=MD_CMSG_LEN(sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS},
+        .number=capture->export_numbers[0]};
+    *args=(struct md_task_call_arguments){.number=SYS_sendmsg,.value={endpoint,address,MSG_DONTWAIT|MSG_NOSIGNAL}};
+    SUPERVISOR_TRACE("PROBE export-warm requester=%d actor=%d fd=%d endpoint=%d\n",
+        capture->caller,actor->pid,p->number,endpoint);
+    return 1;
+}
+
+static void export_returned(struct task_action *owner) {
+    struct capture_owner *capture=owner->capture;
+    long sent=owner->native.effect==MD_EFFECT_RETURNED ? owner->native.result : -EPROTO;
+    /* Only a rejected send can be retried. A missing receipt after success
+     * or loss of the actor never authorizes another transfer. */
+    if (sent==-ETOOMANYREFS && owner->requester && md_process_nofile_can_reserve(owner->actor->resources.process)) {
+        capture->reserve_transfer=1;
+        task_action_call_complete(sent,1); return;
+    }
+    long result=sent<0 ? sent : sent!=sizeof(uint64_t) ? -EPROTO
+        : md_fd_channel_capture_vector_finish(&owner->export_packet);
+    if (!result) {
+        owner->export_received->count=1;
+        result=capture_authorized(owner->requester,owner->actor,capture);
+        if (!result) {
+            capture->result.received=owner->export_received;
+            owner->export_received=NULL;
+        }
+    }
+    task_action_call_complete(result,0);
 }
 
 int task_checkpoint_borrow(struct thread *actor,int *owned) {
@@ -555,16 +769,21 @@ static void task_action_call_start(struct task_action *owner) {
         }
         boundary=(enum md_task_call_boundary)info.op;
     }
-    int checkpoint=task_checkpoint_borrow(actor,&owner->checkpoint_suspended);
+    if (owner->capture && !owner->requester) { task_action_call_complete(-ECANCELED,0); return; }
+    int checkpoint=owner->notification_actor ? 0 : task_checkpoint_borrow(actor,&owner->checkpoint_suspended);
     if (checkpoint<0) { task_action_boundary_failed(checkpoint,0); return; }
     if (checkpoint && boundary==MD_TASK_CALL_ENTRY) boundary=MD_TASK_CALL_EMULATED_ENTRY;
     SUPERVISOR_TRACE("PROBE selector-start requester=%d actor=%d remote=%d synthetic=%d kind=%u fd=%d boundary=%d pc=%llx nr=%llu value=%lld\n",
         owner->requester ? owner->requester->pid : 0,actor->pid,owner->remote,owner->synthetic,
         (unsigned)owner->kind,owner->number,boundary,
         (unsigned long long)saved.pc,(unsigned long long)saved.regs[8],(long long)saved.regs[0]);
-    if (owner->loan) {
-        struct md_task_call_arguments args={.number=SYS_close,.value={(unsigned long)owner->number}};
-        int error=md_task_call_begin(&owner->native,native_trace,actor->pid,boundary,
+    struct md_task_call_arguments args;
+    int direct=owner->capture ? export_prepare(owner,&args) : 0;
+    if (direct<0) { task_action_call_complete(direct,0); return; }
+    if (owner->loan || direct) {
+        if (owner->loan) args=(struct md_task_call_arguments){.number=SYS_close,.value={(unsigned long)owner->number}};
+        int error=direct ? task_observe_exit(actor) : 0;
+        if (!error) error=md_task_call_begin(&owner->native,native_trace,actor->pid,boundary,
             &saved,abi.task_call,abi.task_return,&args);
         if (error && owner->native.stage) { CHECK(error==-ESRCH); actor->resume_lost=1; return; }
         if (error) { task_action_boundary_failed(error,error==-EAGAIN); return; }
@@ -574,14 +793,18 @@ static void task_action_call_start(struct task_action *owner) {
         struct capture_owner *capture=owner->capture;
         int error=md_buffers_take_reserved(md_memory_buffers(actor->memory),&owner->buffer);
         if (!error && owner->capture_capacity_needed) {
-            error=md_process_nofile_reserve(actor->resources.process,actor->pid,2);
+            error=capture->reserve_transfer
+                ? md_process_nofile_reserve_transfer(actor->resources.process,actor->pid)
+                : md_process_nofile_reserve(actor->resources.process,actor->pid,2);
             if (!error) owner->capture_capacity=md_process_member_retain(actor->resources.process);
         }
         if (!error) error=task_observe_exit(actor);
         if (!error) {
-            struct md_task_helper_request request={.kind=MD_TASK_HELPER_CAPTURE,
-                .path=capture->target.path,.flags=capture->target.flags,
-                .capture_metadata=capture->metadata,.directory_limit=capture->directory_limit};
+            struct md_task_helper_request request=capture_helper_request(capture);
+            if (capture->source.table)
+                request=(struct md_task_helper_request){.kind=MD_TASK_HELPER_EXPORT,
+                    .descriptors=capture->export_numbers,.descriptor_count=capture->export_count,
+                    .captured=capture_snapshot_taken};
             error=md_task_helper_borrow(helpers,actor->pid,actor->tgid,boundary,&saved,&abi,
                 actor->memory,&owner->buffer,&request,capture_borrowed_complete,owner);
         }
@@ -720,6 +943,11 @@ int task_completion_available(pid_t pid) {
     return t && task_continuation_available(t);
 }
 
+struct task_action *task_remote_action(const struct thread *target) {
+    struct task_action *owner=task_action_execution;
+    return owner && owner->remote && owner->actor==target ? owner : NULL;
+}
+
 int task_action_borrowable(struct thread *p,struct thread *requester) {
     if (retained_task_held(p) || (!p->kernel_stopped && retained_cleanup_pending(p))
             || quiescence_pending(p->pid)) return 0;
@@ -733,16 +961,15 @@ int task_action_borrowable(struct thread *p,struct thread *requester) {
     int mapping_active=p->memory_op.mapping
         && md_fd_order_state(&p->memory_op.mapping->files)!=MD_RESOURCE_ORDER_QUEUED;
     int traced=md_debugger_traced(debugger,p->pid);
-    /* A debugger can share files with its stopped inferior (crash collectors
-     * commonly do). Its own parked request is the only control owner, so the
-     * exact held continuation can install selectors without exposing adapter
-     * registers or resuming guest code. Unrelated debuggers remain excluded. */
+    /* A stable stop is a continuation, not a lock on the files table.
+     * The operation checks access separately. A concurrent debugger request
+     * waits for the borrowed registers to be restored in task_access_defer. */
     int debug_held=traced && requester && p->kernel_stopped && debugger_at_boundary(p)
-        && md_debugger_stopped_by(debugger,p->pid,requester->pid);
+        && md_debugger_stop_owner(debugger,p->pid);
     /* Tracing does not own a running task. Borrow its exact kernel boundary
      * while preserving debugger state, just as for an untraced task. Excluding
      * it could strand a temporary FD behind the table turn needed by every
-     * peer. Published debugger stops and pending interrupts remain excluded. */
+     * peer. A pending interrupt still belongs to the debugger. */
     int debug_running=traced && md_debugger_running(debugger,p->pid);
     return p->ready && !birth_stop_pending(p) && !p->resume_lost && !p->terminal_stop
         && !p->listening && !p->process_op.vfork_child && !p->interrupt_pending && !p->signals.return_pending
@@ -752,7 +979,7 @@ int task_action_borrowable(struct thread *p,struct thread *requester) {
         && (waiter || debug_held || (p->freezer_resume && debugger_at_boundary(p))
             /* A provider owns the pending operation, not this native wait.
              * Borrow and restore its exact boundary without cancelling it. */
-            || (!p->kernel_stopped && (p->phase==IDLE || p->phase==DISPATCHING
+            || (!p->kernel_stopped && (p->phase==IDLE || p->phase==DISPATCHING || p->phase==NATIVE_WAIT
             || task_parked(p) || signal_control_parked(p) || p->phase==PROCESS_OBSERVING)));
 }
 
@@ -812,33 +1039,35 @@ void task_action_start(struct thread *t) {
         task_action_call_start(owner); return;
     }
     if (owner->capture) {
-        struct md_fs_task_subject *target=&owner->capture->subject;
-        struct thread *actor=find_thread(target->task);
-        struct md_task_credentials credentials;
-        int error=md_task_registry_credentials(tasks,target->task,&credentials);
-        if (!error) {
-            if (credentials.retired || credentials.generation!=target->generation) error=-ENOENT;
-            md_task_credentials_release(&credentials);
-        }
-        if (!error && (!actor || !actor->born || actor->terminal_stop)) error=-ENOENT;
-        if (!error) {
-            struct md_proc_path path=md_proc_path_for(owner->capture->target.path,0,0);
-            int public_dentry=(owner->capture->target.flags&(O_PATH|O_NOFOLLOW))==(O_PATH|O_NOFOLLOW)
-                && md_proc_public_task_dentry(path)
-                && path.process==actor->pid && !md_domain_restricted(t->resources.fs);
-            error=owner->capture->authorize ? owner->capture->authorize(t,actor)
-                : public_dentry || proc_allowed(t->pid,actor->pid) ? 0 : -EACCES;
-        }
+        if (owner->capture->export_count && owner->capture->subject.task==t->pid && (t->entry.stop.resume
+                || entry_require_stop(t,MD_CONTEXT_DESCRIPTOR,0,task_action_start))) return;
+        struct thread *actor=find_thread(owner->capture->subject.task);
+        int error=capture_authorized(t,actor,owner->capture);
         if (error) { task_action_finish(owner,error); return; }
-        if (!task_action_borrowable(actor,t)) { retry_wait(t,RETRY_TASK_ACTION); return; }
-        owner->capture_capacity_needed=md_process_native_nofile(actor->resources.process)<2;
+        if (actor->phase==GUEST_NOTIFICATION) {
+            /* A listener may need the blocked task's OFD before it can
+             * answer. Borrow only a stop collected by that notification. */
+            int held=guest_notification_borrow(actor,owner);
+            if (held<0) { task_action_finish(owner,held); return; }
+            if (!held) { retry_wait(t,RETRY_TASK_ACTION); return; }
+        } else if (!task_action_borrowable(actor,t)) { retry_wait(t,RETRY_TASK_ACTION); return; }
+        int need_slots=md_process_native_nofile(actor->resources.process)<2;
+        if (owner->capture->export_count && need_slots) owner->capture->reserve_transfer=1;
+        owner->capture_capacity_needed=owner->capture->reserve_transfer || need_slots;
         if (owner->capture_capacity_needed) {
-            /* Only a zero/one-slot group needs extra native capacity. Keep
-             * every guest participant stopped until the private table is gone;
-             * normal limits never acquire this group-wide barrier. */
-            if (md_task_helpers_group_busy(helpers,actor->tgid)) { retry_wait(t,RETRY_TASK_ACTION); return; }
+            /* A private table may need slots, or its internal export may
+             * have exhausted the sender's in-flight budget. No application
+             * task runs with the helper's temporary reservation. */
+            if (md_task_helpers_group_busy(helpers,actor->tgid)) {
+                /* A blocking helper may need this caller to make progress.
+                 * Decline the quota fallback without changing the group limit. */
+                if (owner->capture->export_count) task_action_finish(owner,-ETOOMANYREFS);
+                else retry_wait(t,RETRY_TASK_ACTION);
+                return;
+            }
             for (struct thread *peer=threads;peer;peer=peer->next)
                 if (peer->pid && peer!=actor && peer->tgid==actor->tgid
+                        && !guest_notification_parked(peer)
                         && !task_action_borrowable(peer,t)) { retry_wait(t,RETRY_TASK_ACTION); return; }
         }
         int stopped=0;
@@ -850,7 +1079,7 @@ void task_action_start(struct thread *t) {
         CHECK(!quiesce_task_add(task_action_barrier,actor,stopped));
         if (owner->capture_capacity_needed) for (struct thread *peer=threads;peer;peer=peer->next)
             if (peer->pid && peer!=actor && peer->tgid==actor->tgid)
-                CHECK(!quiesce_task_add(task_action_barrier,peer,0));
+                CHECK(!quiesce_task_add(task_action_barrier,peer,guest_notification_parked(peer)));
         CHECK(!md_task_quiesce_stop(task_action_barrier));
         task_action_call_start(owner); return;
     }
@@ -1223,6 +1452,10 @@ int task_action_event(pid_t pid,int status,const struct rusage *usage) {
             struct md_task_quiesce *barrier=owner->outer_barrier ? owner->outer_barrier : task_action_barrier;
             CHECK(!md_task_quiesce_terminal(barrier,pid,status,usage));
             owner->borrowed=owner->synthetic=0;
+            if (owner->notification_actor) {
+                guest_notification_discard(t);
+                owner->notification_actor=0;
+            }
         }
         if (helper) {
             /* Adopt an unreported clone before detaching its parent. Keep
@@ -1264,6 +1497,7 @@ int task_action_event(pid_t pid,int status,const struct rusage *usage) {
     if (result<0) { CHECK(result==-ESRCH); t->resume_lost=1; return 1; }
     if (result) {
         t->kernel_stopped=1;
+        if (owner->capture) { export_returned(owner); return 1; }
         if (owner->loan && loan_close_denied(call->arguments.number,call->result)) {
             struct md_task_call_arguments args={.number=SYS_close_range,
                 .value={(unsigned long)owner->number,(unsigned long)owner->number,0}};

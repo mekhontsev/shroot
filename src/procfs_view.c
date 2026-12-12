@@ -761,6 +761,9 @@ ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *
         if (size>=0 && (error=md_directory_seek_exact(fd,position))) return error;
         return size;
     }
+    /* Task directories have no upper layer. Read the retained kernel OFD:
+     * reopening by PID can select a later task, and readdir hides ENOENT. */
+    struct md_provider_tree *entries=ref.process ? NULL : mount->provider;
     const struct md_procfs_policy *p=policy(mount);
     pid_t group=directory(path);
     int net=network_directory(fs,path);
@@ -784,11 +787,11 @@ ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *
         }
     }
     if ((!group || (group>0 && !mount->pid_namespace)) && !net) {
-        ssize_t n=mount->provider ? (host_network(fs,path)
-            ? md_provider_tree_host_getdents(mount->provider,fd,data,capacity)
-            : md_provider_tree_getdents(mount->provider,fd,data,capacity))
+        ssize_t n=entries ? (host_network(fs,path)
+            ? md_provider_tree_host_getdents(entries,fd,data,capacity)
+            : md_provider_tree_getdents(entries,fd,data,capacity))
             : syscall(SYS_getdents64,fd,data,capacity);
-        if (n<0 && !mount->provider) n=-errno;
+        if (n<0 && !entries) n=-errno;
         struct md_inode_boundary *boundary=fs->store->boundary;
         if ((n==-EACCES || n==-EPERM || n==-ENOENT) && boundary && boundary->path) {
             /* No namespace remapping or filtering is needed here. The native
@@ -808,9 +811,9 @@ ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *
         off_t cursor=lseek(fd,0,SEEK_CUR);
         if (cursor<0) return -errno;
         size_t size=capacity<sizeof(input) ? capacity : sizeof(input);
-        ssize_t n=mount->provider ? md_provider_tree_getdents(mount->provider,fd,input,size)
+        ssize_t n=entries ? md_provider_tree_getdents(entries,fd,input,size)
             : syscall(SYS_getdents64,fd,input,size);
-        if (n<0) return mount->provider ? n : -errno;
+        if (n<0) return entries ? n : -errno;
         if (!n) return n;
         size_t read=0,written=0;
         while (read<(size_t)n) {

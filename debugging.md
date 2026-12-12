@@ -234,12 +234,12 @@ Unrelated native waits allocate no candidate list or output buffer.
 A debugger may share a descriptor table with its inferior through `CLONE_FILES`,
 as crash collectors do. Publishing a virtual descriptor must install its selector
 in every holder, including stopped inferiors. The existing task-call machinery
-may borrow an acknowledged guest-boundary stop only for a parked request from
-that inferior's exact debugger TID. It restores the native continuation and signal
-mask before completing the request; the guest debugger retains its original stop,
-registers and siginfo. This neither runs inferior user code nor publishes internal
-stops. Unrelated debugger ownership, pending stop delivery and active adapter work
-remain ineligible. Ordinary launches gain no additional interception or polling.
+may borrow an acknowledged guest-boundary stop for an independently authorized
+operation, including a parent's `pidfd_getfd` while a debugger holds the child
+stopped. A concurrent debugger request waits for the original context to be
+restored. The debugger retains its stop, registers and siginfo; no inferior
+user code runs and no internal stop is published. Pending stop delivery and
+active adapter work remain ineligible. Ordinary launches gain no new polling.
 
 Native-only poll/select/epoll fallback also leaves the adapter before waiting.
 An inherited readiness selector can still intercept these calls after its last

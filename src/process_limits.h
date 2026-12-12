@@ -34,5 +34,7 @@ rlim_t md_process_native_nofile(const struct md_process_member *);
 /* Private helper capacity while the caller holds every guest thread in this
  * group. Guest limits stay visible and updates remain committed on release. */
 int md_process_nofile_reserve(struct md_process_member *,pid_t,rlim_t);
+int md_process_nofile_can_reserve(const struct md_process_member *);
+int md_process_nofile_reserve_transfer(struct md_process_member *,pid_t);
 int md_process_nofile_release(struct md_process_member *,pid_t);
 #endif

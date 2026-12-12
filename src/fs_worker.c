@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "fs_worker.h"
+#include "notification_id.h"
 #include "startup_progress.h"
 #include "fs_service.h"
+#include "fs_operation.h"
 #include "fs_mount_internal.h"
 #include "fs_storage.h"
 #include "image_catalogue.h"
@@ -64,6 +66,7 @@ struct md_fs_worker {
     int (*prepare_wait)(void *);
     struct md_fs_worker_pause *pause;
     atomic_int pause_requested;
+    atomic_int receiver_required;
     atomic_uint_fast64_t copy_sequence;
     atomic_int copy_waiting;
     struct md_fs_worker_copy_fence *copy_fence;
@@ -415,6 +418,16 @@ failed:
     pthread_mutex_destroy(&w->lock); free(w); return error;
 }
 int md_fs_worker_fd(struct md_fs_worker *w) { return w ? w->done.reader : -1; }
+void md_fs_worker_require_receiver(struct md_fs_worker *w) {
+    atomic_store_explicit(&w->receiver_required,1,memory_order_relaxed);
+}
+int md_fs_worker_caller_open(const struct md_fs_worker *w,const struct md_fs_request *q) {
+    /* A receiver and a data FD cannot both occupy the last free slot.
+     * Only defer the first open of an existing object, never replay an
+     * effect or re-create an already open file description. */
+    return q->operation==MD_FS_OPEN && w && atomic_load_explicit(&w->receiver_required,memory_order_relaxed)
+        && !(q->flags&(O_PATH|O_CREAT|O_TRUNC|MD_O_TMPFILE_BIT)) && md_open_native_plan(q->flags,0);
+}
 struct md_resource_wakeup *md_fs_worker_wakeup(struct md_fs_worker *w) { return w ? w->wakeup : NULL; }
 struct md_mount_namespace *md_fs_worker_mounts(struct md_fs_worker *w) { return w ? w->mounts : NULL; }
 struct md_device_events *md_fs_worker_device_events(struct md_fs_worker *w) { return w ? w->device_events : NULL; }
@@ -488,7 +501,7 @@ ssize_t md_fs_worker_copy_to_task(struct md_fs_worker *w,pid_t pid,int listener,
         uintptr_t destination,const void *data,size_t size) {
     md_fs_worker_copy_begin(w);
     ssize_t result=-ECANCELED;
-    if (listener<0 || !ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&id)) {
+    if (listener<0 || !md_notification_validate(listener,id)) {
         struct iovec local={(void *)data,size},remote={(void *)destination,size};
         result=process_vm_writev(pid,&local,1,&remote,1,0);
         if (result<0) result=-errno;

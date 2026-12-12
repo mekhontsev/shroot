@@ -13,6 +13,7 @@ import sys
 import tempfile
 from client_fixture import archive_fixture
 from fixture_executor import FixtureWatchdog
+from kernel_profile import KernelProfile
 
 
 def owner_lifetime(command, wall):
@@ -59,12 +60,36 @@ def parent_lifetime(cli, instance, wall):
             process.wait()
 
 
+def network_inbox(build, instance, wall):
+    profile = KernelProfile('linux-5.4')
+
+    def launch(entry, mode, options, case, receipt):
+        command = [build / 'client-guest', 'exec-nnp', build / 'libshroot_guest_run.so',
+                   '--store', instance, *options, *profile.options,
+                   '--env', 'SHROOT_TEST_REPORT_ENTRY=1', '--env', 'SHROOT_MACHINE_ENTRY=' + entry,
+                   '--', '/bin/client-guest', case]
+        result = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=wall(30))
+        print(result.stdout, end='')
+        profile.observe(result.stdout, required=True)
+        marker = 'SHROOT_ENTRY_ADMISSION '
+        admission, = (json.loads(line[len(marker):]) for line in result.stdout.splitlines()
+                      if line.startswith(marker))
+        assert admission['requestedMode'] == admission['admittedMode'] == mode, admission
+        result.check_returncode()
+        assert receipt in result.stdout.splitlines()
+
+    for entry, mode in (('0', 'base'), ('1', 'lazy')):
+        launch(entry, mode, ['--network', 'none'], 'private-loopback', 'PASS private loopback: no off-link route')
+        launch(entry, mode, ['--user', '0:0'], 'offline-exec', 'PASS offline exec: guest seqpacket denied')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("build", type=Path)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--consumer", type=Path)
-    parser.add_argument('--case', choices=('api', 'cli', 'attachments', 'lifetime', 'network', 'filter_budget'))
+    parser.add_argument('--case', choices=('api', 'cli', 'attachments', 'lifetime', 'network', 'network_inbox', 'filter_budget'))
     args = FixtureWatchdog.parse(parser)
     wall = args.wall_timeout
     build = args.build.resolve()
@@ -146,6 +171,8 @@ def main():
             parent_lifetime(cli, instance, wall)
             for command in ([*cli, 'exec', str(instance)], [str(runtime / 'libshroot_guest_run.so'), '--store', str(instance)]):
                 owner_lifetime(command, wall)
+        if args.case == 'network_inbox' or (args.case is None and not prefix):
+            network_inbox(build, instance, wall)
         if args.case in (None, 'network'):
             with socket.socket() as port:
                 port.bind(('127.0.0.1', 0))

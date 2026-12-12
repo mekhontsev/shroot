@@ -46,7 +46,7 @@ static int descriptor(void *context,int flags) {
     (void)context;
     /* The carrier supplies native readiness, never /dev/full data semantics. */
     struct md_open_completion completion;
-    return md_open_device(S_IFCHR,makedev(1,3),flags,&completion);
+    return md_open_device(S_IFCHR,makedev(1,3),flags,0,&completion);
 }
 static struct md_fs_anchor *origin(void *context) {
     struct full_device *f=context; return f->origin;

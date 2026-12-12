@@ -41,11 +41,17 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
     if (nr==SYS_fcntl && (unsigned)a1==F_GETFD && call->prepared)
         return md_guest_marked_flags((int)a0,(unsigned)call->prepared);
     if (nr==SYS_close_range) {
-        /* Preserve a native denial. Only an unsupported flag reaches the
-         * admitted file-table implementation. */
+        /* Keep native denials and errors. A missing syscall still needs the
+         * same argument validation as the native operation. */
         long result=RAW3(close_range,a0,a1,args[2]);
-        if (result!=-EINVAL || (unsigned)a0>(unsigned)a1 || !md_range_mark_flags((unsigned)args[2])) return result;
-        return md_guest_range_mark((unsigned)a0,(unsigned)a1,(unsigned)args[2]&CLOSE_RANGE_UNSHARE);
+        unsigned flags=(unsigned)args[2];
+        if (result==-ENOSYS) {
+            if ((unsigned)a0>(unsigned)a1 || (flags&~(CLOSE_RANGE_CLOEXEC|CLOSE_RANGE_UNSHARE))) return -EINVAL;
+            if (!(flags&CLOSE_RANGE_CLOEXEC)) return md_guest_range_close(a0,a1,flags&CLOSE_RANGE_UNSHARE);
+        } else if (result!=-EINVAL || (unsigned)a0>(unsigned)a1 || !md_range_mark_flags(flags)) return result;
+        enum md_range_split split=!(flags&CLOSE_RANGE_UNSHARE) ? MD_RANGE_KEEP
+            : result==-ENOSYS ? MD_RANGE_SPLIT_FILES : MD_RANGE_SPLIT_NATIVE;
+        return md_guest_range_mark(a0,a1,split);
     }
     if (nr==SYS_epoll_ctl || nr==SYS_epoll_pwait || nr==SYS_epoll_pwait2) return md_epoll_call(nr,args);
     if (nr==SYS_ppoll || nr==SYS_pselect6 || nr==SYS_rt_sigsuspend) return md_poll_call(nr,args,call->prepared);

@@ -98,7 +98,8 @@ static void discard(struct md_control_epoll *q,struct interest *i) {
     if (i->wake>=0) {
         /* Explicit DEL is required: another registration can retain a dup of
          * this source's OFD, so closing this descriptor alone is insufficient. */
-        disarm(q,i); close(i->wake);
+        disarm(q,i);
+        if (!i->owned_provider) close(i->wake);
     }
     if (i->lifetime>=0) {
         if (i->lifetime_armed) epoll_ctl(q->events,EPOLL_CTL_DEL,i->lifetime,NULL);
@@ -274,14 +275,15 @@ static int control(struct md_control_epoll *q,int operation,int fd,
     if (!i->identity) { int error=-errno; free(i); return error; }
     i->next=q->first; if (q->first) q->first->previous=i; q->first=i;
     int descriptor=-1,error=0;
-    if ((event->events&EPOLLEXCLUSIVE) && provider.ops->poll_subscribe) {
+    if (md_control_poll_needs_subscription(provider,event->events&EPOLLEXCLUSIVE)) {
         error=provider.ops->poll_subscribe(provider.context,native,event->events,&i->provider);
         if (!error) i->owned_provider=1;
     }
     provider=i->provider;
     if (!error && provider.ops->poll_descriptor) error=provider.ops->poll_descriptor(provider.context,&descriptor);
     if (!error && descriptor>=0) {
-        i->wake=fcntl(descriptor,F_DUPFD_CLOEXEC,3);
+        /* Only shared sources need a distinct registration key per interest. */
+        i->wake=i->owned_provider ? descriptor : fcntl(descriptor,F_DUPFD_CLOEXEC,3);
         if (i->wake<0) error=-errno;
     }
     if (!error) {

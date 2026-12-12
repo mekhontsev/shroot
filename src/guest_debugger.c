@@ -23,13 +23,13 @@
 struct inferior {
     struct inferior *next,*indexed;
     struct inferior *ready_next,**ready_previous;
-    /* The debugger and real parent consume separate exit events. Its admitted
-     * visible number remains valid after the parent has reaped native state. */
+    /* A tracing nonparent keeps the admitted visible number even after
+     * the real parent has reaped native state. */
     pid_t pid, owner, group, number, exec_former;
     uid_t uid;
     unsigned long options, message;
     uint64_t syscall_marker;
-    int stopped, status, step, terminal, real_child;
+    int stopped, status, step, terminal;
     int seized, pending, syscall_mode, syscall_stop;
     struct ptrace_syscall_info syscall;
     struct rusage usage;
@@ -114,11 +114,7 @@ static int add(struct md_debugger *d, pid_t pid, pid_t owner, unsigned long opti
     if (!p) return -ENOMEM;
     *p=(struct inferior){.next=d->inferiors,.pid=pid,.owner=owner,.options=options,
         .number=d->host.visible_pid ? d->host.visible_pid(owner,pid) : pid,
-        /* Nonleader threads have no native parent wait result. Their terminal
-         * event belongs to this tracing relationship, even when the debugger
-         * is also the thread group's real parent. */
-        .real_child=d->host.group(pid)==pid
-            && d->host.group(d->host.parent(pid))==d->host.group(owner),.group=getpgid(pid)};
+        .group=getpgid(pid)};
     d->inferiors=p; index_add(d,p);
     int error=d->host.observe(owner);
     if (error) { unlink_inferior(d,&d->inferiors); free(p); }
@@ -387,9 +383,9 @@ pid_t md_debugger_owner(struct md_debugger *d,pid_t pid) {
     struct inferior *p=find(d,pid);
     return p && !p->terminal ? p->owner : 0;
 }
-int md_debugger_stopped_by(struct md_debugger *d,pid_t target,pid_t owner) {
+pid_t md_debugger_stop_owner(struct md_debugger *d,pid_t target) {
     struct inferior *p=d ? find(d,target) : NULL;
-    return p && p->owner==owner && p->stopped && !p->terminal && !p->pending;
+    return p && p->stopped && !p->terminal && !p->pending ? p->owner : 0;
 }
 int md_debugger_running(struct md_debugger *d,pid_t target) {
     struct inferior *p=d ? find(d,target) : NULL;
@@ -440,21 +436,23 @@ void md_debugger_exit(struct md_debugger *d, pid_t pid, int status) {
     if (!md_debugger_active(d)) return;
     struct inferior *ending=find(d,pid);
     pid_t parent=d->host.parent(pid);
+    /* A subreaper can adopt a live inferior after attachment or exec. Only
+     * a leader has a native parent wait result. Once published, a separate
+     * tracer exit remains owned by the tracer even if the zombie is adopted. */
+    int tracing_parent=ending && parent>0 && d->host.group(parent)==d->host.group(ending->owner);
     pid_t notify=0;
-    if (ending && !ending->real_child) {
+    if (ending && (!tracing_parent || d->host.group(pid)!=pid)) {
         ending->terminal=1; ending->status=status; ending->stopped=0;
         ending->uid=d->host.uid(pid);
         d->host.usage(pid,&ending->usage);
         ready_append(d,ending); notify=ending->owner;
     }
     struct inferior **at=&d->inferiors;
-    pid_t owner=0;
     while (*at) {
         struct inferior *p=*at;
         if ((p->pid==pid && !p->terminal) || p->owner==pid) {
             unlink_inferior(d,at);
-            if (p->pid==pid) owner=p->owner;
-            else if (!p->terminal) {
+            if (p->pid!=pid && !p->terminal) {
                 if (p->options & PTRACE_O_EXITKILL) kill(p->pid,SIGKILL);
                 /* The real ptracer survives the guest tracer. Release its
                  * stop even after EXITKILL: an exit-event stop cannot die
@@ -477,8 +475,7 @@ void md_debugger_exit(struct md_debugger *d, pid_t pid, int status) {
     if (notify) wake(d,notify);
     /* Real children already publish a kernel SIGCHLD, respecting SIG_IGN and
      * SA_NOCLDWAIT. Only the synthetic tracer relationship needs a notice. */
-    if (owner) wake_waiters(d,owner);
-    if (parent && parent!=owner && parent!=notify) wake_waiters(d,parent);
+    if (parent>0 && (!notify || !tracing_parent)) wake_waiters(d,parent);
 }
 void md_debugger_rekey(struct md_debugger *d, pid_t old, pid_t pid) {
     struct inferior *source=find(d,old);
@@ -490,7 +487,6 @@ void md_debugger_rekey(struct md_debugger *d, pid_t old, pid_t pid) {
             p->exec_former=visible(d,p->owner,old);
             p->number=visible(d,p->owner,pid);
             index_remove(d,p); p->pid=pid; index_add(d,p);
-            p->real_child=d->host.group(d->host.parent(pid))==d->host.group(p->owner);
         }
         if (p->owner==old) p->owner=pid;
         at=&p->next;
@@ -790,6 +786,7 @@ void md_debugger_wait_complete(struct md_debugger *d,pid_t pid,long value,const 
     if (!*at) return;
     struct waiting *w=*at;
     int children=0, id=w->call.nr==SYS_waitid, result=0;
+    int nonblock=wait_options(&w->call)&WNOHANG;
     if (id && value==0 && (w->call.args[2] || captured)) {
         siginfo_t info;
         int error=0;
@@ -827,28 +824,22 @@ void md_debugger_wait_complete(struct md_debugger *d,pid_t pid,long value,const 
         d->host.complete(pid,value);
     } else if (wait_result(d,pid,&w->call,&children)) {
         /* The queued trace event owns completion. */
-    } else if (w->filtered) {
-        if ((!children && !w->native_children) || (wait_options(&w->call)&WNOHANG)) {
-            wait_empty(d,pid,&w->call,children || w->native_children ? 0 : -ECHILD);
-        } else {
-            w->probing=0;
-            if (w->retry) wait_retry(d,w);
-            else d->host.wait(pid,&w->call,MD_DEBUG_WAIT_PARK);
-            return;
-        }
-    } else if (!children && !value && !(wait_options(&w->call)&WNOHANG)) {
+    } else if (!w->filtered && !children && !value && !nonblock) {
         /* A native nonblocking probe may predate the final tracee exit event.
          * Once no virtual children remain, let the real parent reap normally. */
         struct seccomp_data call=w->call;
         *at=w->next; wait_free(w);
         d->host.wait(pid,&call,MD_DEBUG_WAIT_NATIVE); return;
-    } else if (!children || (wait_options(&w->call)&WNOHANG)) {
-        d->host.complete(pid,children ? 0 : value);
+    } else if (w->retry && !nonblock) {
+        /* Even ECHILD can predate adoption and exit of the last inferior.
+         * Honor the wake before deciding that a blocking wait has no child. */
+        wait_retry(d,w); return;
+    } else if ((!children && !w->native_children) || nonblock) {
+        if (w->filtered) wait_empty(d,pid,&w->call,children || w->native_children ? 0 : -ECHILD);
+        else d->host.complete(pid,children ? 0 : value);
     } else {
         w->probing=0;
-        if (w->retry) {
-            w->retry=0; w->probing=1; d->host.wait(pid,&w->call,MD_DEBUG_WAIT_REPROBE);
-        } else d->host.wait(pid,&w->call,MD_DEBUG_WAIT_PARK);
+        d->host.wait(pid,&w->call,MD_DEBUG_WAIT_PARK);
         return;
     }
     *at=w->next; wait_free(w);

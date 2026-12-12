@@ -56,7 +56,12 @@ static int exec_watch(int fd, int round, int expected) {
     if (expected && count!=expected)
         fprintf(stderr,"watch exec round=%d filters=%d expected=%d transient=%d\n",round,count,expected,transient);
     if (expected) CHECK(count == expected);
-    if (!round) { CHECK(!close(fd)); puts("PASS inherited watch and stable filters across 64 execs"); return 0; }
+    if (!round) {
+        CHECK(!close(fd));
+        printf("PASS inherited watch across 64 execs: %s\n",count==FILTER_COUNT_UNAVAILABLE
+            ? "active filters (host count unavailable)" : "stable filter count");
+        return 0;
+    }
     create("exec-event");
     char descriptor[24], remaining[24], installed[24];
     snprintf(descriptor, sizeof(descriptor), "%d", fd);
@@ -496,6 +501,14 @@ int main(int argc, char **argv) {
     CHECK(!close(sockets[0]) && !close(sockets[1]));
     int ordinary = fcntl(copy, F_DUPFD_CLOEXEC, 200); CHECK(ordinary >= 200);
     for (int i = 0; i < 10000; ++i) CHECK(read(ordinary, &zero, 1) == 1 && !zero);
+    /* The selector survives watch close. FIONREAD on the reused slot must
+     * query the pipe without consuming its data. */
+    CHECK(!pipe(barrier) && dup3(barrier[0], copy, O_CLOEXEC) == copy);
+    CHECK(!close(barrier[0]) && write(barrier[1], "ab", 2) == 2);
+    available = -1;
+    CHECK(!ioctl(copy, FIONREAD, &available) && available == 2);
+    CHECK(read(copy, buffer.bytes, 2) == 2 && !memcmp(buffer.bytes, "ab", 2));
+    CHECK(!close(barrier[1]));
     CHECK(!close(ordinary) && !close(copy) && !close(fd));
     puts("PASS queued SCM_RIGHTS lifetime, descriptor reuse and unrelated native reads"); fflush(stdout);
     child = fork(); CHECK(child >= 0);

@@ -187,7 +187,8 @@ FD slot and flag-specific seccomp denial. The negative browser control requires
 the helper's denial and actual child exit status, not version-specific wording
 from the parent zygote diagnostic.
 
-Protected metadata uses task-affine descriptor export, notification ADDFD and
+Protected metadata uses task-affine descriptor export, [receiver-owned
+delivery](../../kernel-compatibility.md#syscall-entry-and-fd-publication) and
 original-site replay without relaxing dumpability. A second native kernel tracer
 cannot attach; guest GDB/strace use the supervisor's
 [virtual debugging contract](../../debugging.md).

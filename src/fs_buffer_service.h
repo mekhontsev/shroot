@@ -44,11 +44,16 @@ int md_fs_buffer_export_pending(const struct md_fs_buffer_request *);
 struct md_fd_channel_gate;
 int md_fs_buffer_export_install(struct md_fs_buffer_request *,const struct md_fd_channel_gate *);
 int md_fs_buffer_export_sent(struct md_fs_buffer_request *, int error);
+struct md_fd_order;
+struct md_received_fds;
+struct md_fd_order *md_fs_buffer_export_sources(struct md_fs_buffer_request *,int numbers[2],unsigned *count);
+void md_fs_buffer_export_received(struct md_fs_buffer_request *,int error,struct md_received_fds *);
 int md_fs_buffer_channel_observed(struct md_fs_buffer_request *);
 /* Unknown cwd is captured by a private-table task helper. The request retains
  * its FS/table turns and buffer until that helper has been reaped. Finish
  * always consumes the owned descriptor, including after cancellation. */
 int md_fs_buffer_capture_pending(const struct md_fs_buffer_request *);
+int md_fs_buffer_inspects_dentry(const struct md_fs_buffer_request *);
 int md_fs_buffer_capture_start(struct md_fs_buffer_request *);
 struct md_fs_task_subject;
 int md_fs_buffer_capture_target(const struct md_fs_buffer_request *, struct md_fs_task_capture *,int *metadata,size_t *directory_limit,
@@ -116,7 +121,6 @@ int md_fs_buffer_adopt(struct md_fs_buffer_service *,pid_t,struct md_guest_domai
     const struct md_interception_buffer *,struct md_fs_result *,struct md_fs_buffer_open *,struct md_fs_buffer_request **);
 /* Inspect one captured rights vector using a shared custody reference. No
  * application table/FS turn or per-descriptor duplication is needed. */
-struct md_received_fds;
 int md_fs_buffer_inspect_begin(struct md_fs_buffer_service *, pid_t, struct md_guest_domain *,
         const struct md_interception_buffer *, struct md_received_fds *, struct md_fs_buffer_request **);
 /* In the completion callback only: 1 means a successfully inspected message

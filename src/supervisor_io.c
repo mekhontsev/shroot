@@ -43,6 +43,7 @@
 #include "pending.h"
 #include "pid_namespace.h"
 #include "proc_file.h"
+#include "process_limits.h"
 #include "received_fds.h"
 #include "resource_order.h"
 #include "socket_payload.h"
@@ -496,16 +497,21 @@ void outgoing_start(struct thread *t) {
     if (!error && md_fs_order_state(&owner->fs_order)!=MD_RESOURCE_ORDER_READY) { retry_wait(t,RETRY_OUTGOING); return; }
     if (!error) error=md_fs_order_start(&owner->fs_order);
     if (!error) error=md_task_registry_read(tasks,t->pid,0,&owner->context.task);
+    int sender_quota=owner->input.count>1 && md_process_nofile_can_reserve(t->resources.process);
     if (!error) {
         owner->context.actor=t->pid; owner->context.peer=t->tgid;
         owner->context.authenticated=owner->context.has_identity=1;
         owner->brokered|=reusable_io_channel(t);
-        owner->options.brokered=owner->brokered || t->entry.execution!=NULL;
+        owner->options.brokered=owner->brokered || t->entry.execution!=NULL || sender_quota;
         error=md_fs_order_complete(&owner->fs_order);
     }
     if (!error && owner->input.count>1)
         error=md_fd_message_capture(t->resources.files,owner->input.keep+1,owner->input.count-1,&owner->message);
-    if (!error) {
+    /* With a lower sender limit the kernel must admit the application rights
+     * in that task. Capture through its normal channel (or private table)
+     * instead of duplicating them in the service, which has a larger budget.
+     * The final socket wait still belongs to the interruptible IO owner. */
+    if (!error && !sender_quota) {
         struct md_received_fds *received=NULL;
         error=fd_capture_ordered(t,&owner->files,owner->input.keep,owner->input.count,&received);
         if (error>0) {
@@ -539,7 +545,6 @@ static void outgoing_begin(struct thread *t, const struct user_pt_regs *regs) {
             .brokered=ipc_guest_requires_channel(t),
             .options=((struct md_task_outgoing_frame *)span.data)->options,.destination={.anchor=-1}};
         if (regs) owner->continuation=*regs;
-        owner->options.brokered=owner->brokered || t->entry.execution!=NULL;
         error=md_fd_order_begin(t->resources.files,&owner->files,fd_wakeup);
         if (error>0) error=0;
     }
@@ -611,6 +616,25 @@ static void receive_complete(void *context, struct md_task_helper_result result)
     } else receive_release(owner);
 }
 
+static void ipc_capture_finish(struct thread *t,struct md_task_helper_result result) {
+    struct outgoing_owner *out=t->io.outgoing;
+    struct receive_owner *in=t->io.receive;
+    if (out) outgoing_exported(out,result);
+    else if (result.value) receive_complete(in,result);
+    else {
+        in->received=result.received;
+        if (in->request.inline_receive) socket_io_progress(t);
+        else buffer_reply(t,MD_IPC_TASK_IO);
+    }
+}
+
+static void ipc_capture_private_finish(struct thread *t,struct md_task_helper_result result) {
+    /* Entry promotion supplied the continuation after IPC capture began. */
+    if (t->io.outgoing) t->io.outgoing->continuation=t->fs.registers;
+    else t->io.receive->continuation=t->fs.registers;
+    ipc_capture_finish(t,result);
+}
+
 static void ipc_capture_step(struct thread *t, unsigned command, long value) {
     struct outgoing_owner *out=t->io.outgoing;
     struct receive_owner *in=t->io.receive;
@@ -622,6 +646,15 @@ static void ipc_capture_step(struct thread *t, unsigned command, long value) {
         ? &((struct md_task_outgoing_frame *)span.data)->scratch.capture.capture
         : &((struct md_task_receive_frame *)span.data)->capture;
     if (!error && command==MD_FS_BUFFER_IPC_CAPTURE_SENT) error=md_fd_capture_sent(capture,value);
+    /* A receive or a payload-only send acquires the socket, not an
+     * application right. Never retry a guest SCM_RIGHTS send over quota. */
+    if (error==-ETOOMANYREFS && capture->packet.channel && (!out || out->input.count==1)) {
+        int socket=out ? out->input.keep[0] : in->request.socket;
+        error=task_export_private(t,order,&socket,1,ipc_capture_private_finish);
+        if (error==MD_OPERATION_PENDING) {
+            md_fd_capture_cancel(capture); return;
+        }
+    }
     if (!error && command==MD_FS_BUFFER_IPC_CAPTURE_OBSERVED)
         error=md_fd_capture_observed(capture,order->table,frame);
     if (!error) error=md_fd_capture_progress(capture,order->table,t->tgid,out ? out->input.count : 1,frame);
@@ -629,13 +662,7 @@ static void ipc_capture_step(struct thread *t, unsigned command, long value) {
     struct md_received_fds *received=error ? NULL : md_fd_capture_take(capture);
     if (!error && !received) error=-EPROTO;
     if (!error) CHECK(!md_fd_order_complete(order));
-    if (out) outgoing_exported(out,(struct md_task_helper_result){.value=error,.descriptor=-1,.received=received});
-    else if (error) receive_complete(in,(struct md_task_helper_result){.value=error,.descriptor=-1});
-    else {
-        in->received=received;
-        if (in->request.inline_receive) socket_io_progress(t);
-        else buffer_reply(t,MD_IPC_TASK_IO);
-    }
+    ipc_capture_finish(t,(struct md_task_helper_result){.value=error,.descriptor=-1,.received=received});
 }
 
 static struct md_ipc_io *socket_operation(struct thread *t) {
@@ -694,7 +721,7 @@ int socket_watch(struct thread *t) {
         : md_ipc_io_event(socket_operation(t),t->io.outgoing ? t->io.outgoing->prepared->fds[0] : t->io.receive->received->fds[0]);
     int sending=!t->readiness && (t->io.outgoing || (t->io.receive && !t->io.receive->io.job.started
         && md_network_io_sending(&t->io.receive->network)));
-    struct epoll_event event={.events=(sending ? EPOLLOUT : EPOLLIN)|EPOLLONESHOT,.data.u32=(unsigned)t->pid};
+    struct epoll_event event={.events=(sending ? EPOLLOUT : EPOLLIN)|EPOLLONESHOT,.data.u64=(unsigned)t->pid};
     if (epoll_ctl(socket_events,EPOLL_CTL_ADD,fd,&event)) return -errno;
     *watch=1;
     return 0;
@@ -762,6 +789,10 @@ void socket_events_ready(void) {
     int count=epoll_wait(socket_events,events,32,0);
     CHECK(count>=0 || errno==EINTR);
     for (int i=0;i<count;++i) {
+        if (events[i].data.u64&MD_TASK_HELPER_EVENT_BIT) {
+            CHECK(!md_task_helper_socket_ready(helpers,events[i].data.u64));
+            continue;
+        }
         struct thread *t=find_thread((pid_t)events[i].data.u32);
         if (t && ((t->io.outgoing && t->io.outgoing->io_waiting) || (t->io.receive && t->io.receive->io_waiting)
                 || (t->readiness && t->readiness->io_waiting))) {

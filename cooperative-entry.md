@@ -1583,5 +1583,5 @@ and completion ownership. See the
 [measurement workflow](tests/cooperative-entry.md).
 
 No storage-format change, runtime dependency, ART integration or kernel newer
-than 5.10 is required. Extending SVC-free execution to more syscall families and
+than 5.4 is required. Extending SVC-free execution to more syscall families and
 delivering additional policy actions in userspace remain separate work.

@@ -22,7 +22,8 @@ struct md_task_mapping_request {
     uint64_t offset;
 };
 enum md_task_helper_kind { MD_TASK_HELPER_MAP, MD_TASK_HELPER_CAPTURE,
-    MD_TASK_HELPER_RECEIVE, MD_TASK_HELPER_FD_TABLE, MD_TASK_HELPER_EXPORT, MD_TASK_HELPER_SEND_CAPTURED };
+    MD_TASK_HELPER_RECEIVE, MD_TASK_HELPER_FD_TABLE, MD_TASK_HELPER_EXPORT, MD_TASK_HELPER_SEND_CAPTURED,
+    MD_TASK_HELPER_PUBLISH };
 struct md_task_helper_request {
     enum md_task_helper_kind kind;
     struct md_task_mapping_request mapping;
@@ -35,7 +36,13 @@ struct md_task_helper_request {
      * in the private table and exports only that directory, never a caller FD. */
     const char *path;
     int flags;
+    /* PUBLISH only: the caller holds the destination table turn until
+     * completion. Place one retained OFD without a second free slot. */
+    int publication_fd;
     int capture_metadata;
+    /* A private O_PATH operand needs the selected dentry and mount, not the
+     * open description's F_GETFL. Public descriptions keep exact flags. */
+    int dentry_only;
     /* CAPTURE only: bounded getdents snapshot under the same task authority.
      * Zero retains ordinary descriptor capture without reading its contents. */
     size_t directory_limit;
@@ -45,7 +52,8 @@ struct md_task_helper_request {
      * no guest FD is captured. All installs belong to the private helper table.
      * send_import occupies the retained mapping. The contiguous SCM_RIGHTS
      * block may be in caller-owned control memory; recvmsg writes it directly.
-     * Scratch must be disjoint from headers, vectors, control and payload. */
+     * Reuse the capture scratch (sizeof(struct md_task_receive_frame)),
+     * disjoint from headers, vectors, control and payload. */
     struct md_received_fds *send_inputs;
     uintptr_t send_import;
     /* Optional worker-owned pathname anchor. Imported separately from rights;
@@ -79,7 +87,11 @@ struct md_task_helper_callbacks {
     int (*newborn)(pid_t);
     /* Shared fair collection includes private tasks until their terminal wait. */
     struct md_task_wait *wait;
+    /* Borrowed socket epoll owner; lazily created on the first full handoff. */
+    int *socket_events;
 };
+#define MD_TASK_HELPER_EVENT_BIT (UINT64_C(1)<<63)
+int md_task_helper_socket_ready(struct md_task_helpers *,uint64_t key);
 struct md_task_helpers *md_task_helpers_new(const struct md_task_helper_callbacks *);
 /* Every helper must be reaped before destruction. */
 void md_task_helpers_destroy(struct md_task_helpers *);

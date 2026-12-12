@@ -20,8 +20,13 @@ enum { MD_IMAGE_PROGRAM=0, MD_IMAGE_LOADER=1, MD_IMAGE_TAKE_PROGRAM=2, MD_IMAGE_
 #define MD_GUEST_PROC_IMAGE 0x4d440106
 #define MD_GUEST_IPC 0x4d440107
 #define MD_GUEST_BUFFER 0x4d440108
+long md_bootstrap_fd(unsigned operation,unsigned long argument,unsigned kind);
+long md_private_fd_receive(unsigned operation,unsigned long argument,unsigned kind);
 #define MD_GUEST_FD_CHANNEL 0x4d440109
 #define MD_GUEST_TASK_HELPER 0x4d44010a
+enum md_helper_fd_kind {
+    MD_HELPER_FD_CHANNEL, MD_HELPER_FD_BACKING, MD_HELPER_FD_SOCKET, MD_HELPER_FD_RECEIVER
+};
 #define MD_GUEST_TASK_MAPPING 0x4d44010f
 #define MD_GUEST_SECCOMP_LISTENER 0x4d440110
 #define MD_GUEST_PID_SIGNAL_GROUP 0x4d44010d
@@ -63,7 +68,7 @@ struct md_interception_abi {
     uintptr_t ready, done, allocate, allocated, dispatch, export_fd, exported;
     uintptr_t done_entry, exported_entry;
     uintptr_t export_control, transfer;
-    uintptr_t proc_open, proc_open_path;
+    uintptr_t proc_open, proc_open_path, receive_open;
     uintptr_t raw_gate, copy_begin, copy_end;
     uintptr_t watch_gate,watch_return,adapter_native_return;
     uintptr_t enter;
@@ -72,7 +77,7 @@ struct md_interception_abi {
     uintptr_t capture_gate;
     uintptr_t buffer_control;
     uintptr_t task_control, task_call, task_return, task_abort;
-    uintptr_t task_collect, task_collected;
+    uintptr_t task_collect, task_collected, task_inbox, inbox_closed, task_clear;
     uintptr_t buffer_admit;
     uintptr_t buffer_result;
     uintptr_t buffer_enter;
@@ -84,17 +89,18 @@ struct md_interception_abi {
     uintptr_t task_abort_return;
     uintptr_t compare_exchange, exchanged;
     uintptr_t signal_entry, signal_entry_committed, signal_entry_end;
-    unsigned host_policy,filesystem_endpoint,ordered_fd_flags;
+    unsigned host_policy,filesystem_endpoint,range_fallback;
 };
 long md_guest_buffer_admit(unsigned purpose);
-long md_guest_channel_result(unsigned purpose,long result);
+long md_guest_channel_result(unsigned purpose,long result,int capture);
+long md_guest_channel_inbox(unsigned purpose,int *joined);
 struct md_task_call_arguments;
 long md_guest_buffer_replay(const struct md_task_call_arguments *);
 void md_cooperative_revoke(void);
 extern uintptr_t md_cooperative_registration;
 
 enum { MD_INTERCEPTION_COOPERATIVE=1, MD_INTERCEPTION_MACHINE=2, MD_INTERCEPTION_STATISTICS=4,
-    MD_INTERCEPTION_HOST_POLICY=8, MD_INTERCEPTION_ORDERED_FD_FLAGS=16 };
+    MD_INTERCEPTION_HOST_POLICY=8, MD_INTERCEPTION_RANGE_MARK=16, MD_INTERCEPTION_RANGE_ALL=32 };
 /* Returns admitted entry capabilities, or a negative errno. */
 int md_interception_install(int inherited);
 int md_cooperative_routes_init(const struct md_interception_abi *);

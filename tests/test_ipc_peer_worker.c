@@ -1292,9 +1292,9 @@ void md_test_ipc_origin_guest(const char *path, const char *runner) {
     for (unsigned protected=4;protected<6;++protected)
         for (unsigned mode=0;mode<16;++mode) transfer_guest_send(path,runner,mode,protected);
     for (unsigned protected=0;protected<6;++protected) for (unsigned mode=0;mode<15;++mode) {
-        /* Batch broker IO and helper-specific in-flight quotas have their own
-         * contracts. This matrix covers scalar receipt publication. */
-        if ((protected&6) && (mode==3 || mode==9)) continue;
+        /* Filtered and warm-channel batch IO has a separate fixture. The
+         * scalar publication contract is the same for every receiver. */
+        if ((protected&6) && mode==3) continue;
         unsigned before=descriptors(); struct transfer_fixture f;
         transfer_new(&f,path); transfer_prepare(&f);
         int rights[2]={f.result[0].received->fds[1],-1}, token=-1;
@@ -1323,6 +1323,22 @@ void md_test_ipc_origin_guest(const char *path, const char *runner) {
         }
         md_received_fds_release(f.result[0].received); f.result[0].received=NULL;
         close(f.application[0]); f.application[0]=-1;
+        int pressure=-1;
+        if (mode==9) {
+            /* Keep actual per-UID in-flight rights above the receiver's low
+             * soft limit, independently of capsule representation or caches. */
+            int sockets[2], held[253], file=open("/dev/null",O_RDONLY|O_CLOEXEC);
+            assert(file>=0); control(sockets);
+            for (unsigned i=0;i<253;++i) held[i]=file;
+            assert(md_fs_send_fds(sockets[0],"q",1,held,253)==1);
+            struct rlimit saved;
+            assert(!getrlimit(RLIMIT_NOFILE,&saved) && saved.rlim_cur>=253);
+            struct rlimit low=saved; low.rlim_cur=252;
+            assert(!setrlimit(RLIMIT_NOFILE,&low));
+            assert(md_fs_send_fds(sockets[0],"q",1,&file,1)==-ETOOMANYREFS);
+            assert(!setrlimit(RLIMIT_NOFILE,&saved));
+            close(file); close(sockets[0]); pressure=sockets[1];
+        }
         pid_t parent=getpid(), child=fork(); assert(child>=0);
         if (!child) {
             assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==parent);
@@ -1336,7 +1352,9 @@ void md_test_ipc_origin_guest(const char *path, const char *runner) {
             _exit(90);
         }
         close(f.application[1]); f.application[1]=-1;
-        reap_child(child); transfer_close(&f); assert(descriptors()==before);
+        reap_child(child);
+        if (pressure>=0) close(pressure);
+        transfer_close(&f); assert(descriptors()==before);
         int maintenance=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(maintenance>=0);
         assert(!flock(maintenance,LOCK_EX|LOCK_NB)); close(maintenance);
         printf("PASS guest capsule receive mode=%u protected=%u: publication and exact release\n",mode,protected);

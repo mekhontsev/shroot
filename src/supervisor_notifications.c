@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "adapter_buffer.h"
+#include "notification_id.h"
 #include "control_epoll.h"
 #include "cooperative_channel.h"
 #include "cooperative_native.h"
@@ -113,7 +114,7 @@ void notification_interrupted(struct thread *t) {
      * retire the request before the handler can replace its register context.
      * The kernel retains EINTR/SA_RESTART and the pending interrupt is harmless
      * in IDLE. Never execute the cancelled call in a signal handler's frame. */
-    CHECK(ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&t->metadata.request.id)==-1 && errno==ENOENT);
+    CHECK(md_notification_validate(listener,t->metadata.request.id)==-ENOENT);
     notification_release(t);
     t->phase=IDLE;
     if (t->metadata_restart) t->metadata_restart->stage=METADATA_ENTRY;
@@ -135,11 +136,10 @@ static int notification_same_call(struct thread *t,const struct seccomp_data *a,
 static void describe_notification_call(struct thread *t,const char *owner,uint64_t id,
         const struct seccomp_data *call) {
     struct seccomp_data identity=notification_identity(t,call);
-    int valid=ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&id);
-    int validation_error=valid<0 ? errno : 0;
+    int validation_error=-md_notification_validate(listener,id);
     fprintf(stderr,"guest-runtime: notification %s id=%llu valid=%d validationErrno=%d nr=%d arch=%#x pc=%#llx origin=%#llx"
         " args=[%#llx,%#llx,%#llx,%#llx,%#llx,%#llx]\n",owner,(unsigned long long)id,
-        valid==0,validation_error,call->nr,call->arch,(unsigned long long)call->instruction_pointer,
+        !validation_error,validation_error,call->nr,call->arch,(unsigned long long)call->instruction_pointer,
         (unsigned long long)identity.instruction_pointer,(unsigned long long)call->args[0],
         (unsigned long long)call->args[1],(unsigned long long)call->args[2],
         (unsigned long long)call->args[3],(unsigned long long)call->args[4],(unsigned long long)call->args[5]);
@@ -168,6 +168,17 @@ static _Noreturn void notification_conflict(struct thread *t,const char *reason,
     errno=error; fail(reason,__FILE__,line);
 }
 
+static struct md_fd_channel_gate admission_gate(struct thread *t,const struct seccomp_notif *q) {
+    struct md_fd_channel_gate gate={.notification=q->id,.listener=listener,.checked=split_fd_delivery};
+    if (!fd_inbox_required()) return gate;
+    gate.recipient=t->tgid;
+    /* A replay carries the original syscall operands, not an inbox name.
+     * Only the subsequent channel notice owns these three arguments. */
+    if (q->data.nr==SYS_gettid || q->data.nr==SYS_prctl) {
+        gate.inbox=q->data.args[3]; gate.slot=q->data.args[4]; gate.cookie=q->data.args[5];
+    }
+    return gate;
+}
 static int channel_gate(struct thread *t,unsigned purpose,const struct md_fd_channel_gate *gate) {
     struct md_fd_capture *capture=NULL;
     struct md_fd_order *order=NULL;
@@ -205,11 +216,26 @@ long channel_gate_interrupted(struct thread *t,unsigned long purpose,long error)
     return number>=0 ? number : error;
 }
 
+static int notification_live(uint64_t id) {
+    int error=md_notification_validate(listener,id);
+    CHECK(!error || error==-ENOENT);
+    return !error;
+}
+
+static void continue_or_delegate(struct thread *t,const struct seccomp_notif *q) {
+    struct seccomp_notif_resp reply={.id=q->id,.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE};
+    if (!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT) return;
+    /* Kernels without CONTINUE reject the flag before checking the ID.
+     * Only a live original call can enter the adapter through cancellation. */
+    CHECK(errno==EINVAL && q->data.instruction_pointer!=RAW_GATE);
+    if (!notification_live(q->id)) return;
+    CHECK(q->data.nr!=SYS_rt_sigprocmask || t->signals.host);
+    delegate_begin(t,q);
+}
+
 void handle_notification(const struct seccomp_notif *request) {
     signal_entries_progress();
-    if (ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&request->id)) {
-        CHECK(errno==ENOENT); return;
-    }
+    if (!notification_live(request->id)) return;
     int mapped=md_task_helper_notification(helpers,listener,request);
     if (mapped<0) errno=-mapped;
     CHECK(mapped>=0);
@@ -226,10 +252,12 @@ void handle_notification(const struct seccomp_notif *request) {
             || q.data.nr==SYS_rt_sigprocmask || replay))
         notification_conflict(t,"unexpected-notification-call",&q,NULL,__LINE__);
     unsigned purpose=replay ? readiness_admission_purpose(t,&q.data) : q.data.args[0];
+    int inbox=fd_inbox_required() && q.data.args[3] && !q.data.args[1] && !q.data.args[2]
+        && purpose!=MD_ENTRY_BIND && purpose!=MD_FS_BUFFER_EPOLL_LOAN;
     int buffer_admission=replay || (q.data.nr==SYS_gettid && t->ready
         && q.data.instruction_pointer==abi.buffer_admit
-        && !q.data.args[1] && !q.data.args[2] && !q.data.args[3]
-        && !q.data.args[4] && !q.data.args[5]);
+        && (inbox || (!q.data.args[1] && !q.data.args[2] && !q.data.args[3]
+        && !q.data.args[4] && !q.data.args[5])));
     if (buffer_admission) {
         t->fs.admission_id=q.id; t->fs.admission_pending=1;
         if (buffer_admission_quiescing(t->pid)) { buffer_admission_yield(t); return; }
@@ -285,7 +313,7 @@ void handle_notification(const struct seccomp_notif *request) {
             && !(q.data.instruction_pointer>=checkpoints.begin && q.data.instruction_pointer<checkpoints.end))) {
         if (!t->memory_op.notification) { t->memory_op.notification=malloc(sizeof(*request)); CHECK(t->memory_op.notification); }
         else CHECK(t->memory_op.notification->id==request->id
-            || (ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&t->memory_op.notification->id)<0 && errno==ENOENT));
+            || md_notification_validate(listener,t->memory_op.notification->id)==-ENOENT);
         *t->memory_op.notification=*request; task_continuation_defer(t); return;
     }
     /* Guest policy and its continuation must see the original call, never
@@ -305,8 +333,7 @@ void handle_notification(const struct seccomp_notif *request) {
         CHECK(!q.data.args[1]);
         if (!t->signals.host || (!t->metadata_restart && !t->signals.host_blocked && !t->signals.delivery.active) || !q.data.args[2]
                 || q.data.args[3]!=sizeof(uint64_t)) {
-            struct seccomp_notif_resp reply={.id=q.id,.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE};
-            CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
+            continue_or_delegate(t,&q);
         } else {
             /* A replay is admitted under a temporary shield. Queries must
              * expose the interrupted application's mask, not that shield. */
@@ -336,8 +363,10 @@ void handle_notification(const struct seccomp_notif *request) {
                 CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
                 return;
             } else if (purpose==MD_FS_BUFFER_EPOLL_LOAN) value=readiness_loan_admit(t,q.id);
-            else value=channel_gate(t,purpose,&(struct md_fd_channel_gate){
-                .notification=q.id,.listener=listener,.checked=split_fd_delivery});
+            else {
+                struct md_fd_channel_gate gate=admission_gate(t,&q);
+                value=channel_gate(t,purpose,&gate);
+            }
         }
         if (value<0) {
             struct seccomp_notif_resp reply={.id=q.id,.error=value};
@@ -351,14 +380,12 @@ void handle_notification(const struct seccomp_notif *request) {
         } else if (q.data.args[0] == MD_GUEST_FD_CHANNEL) {
             struct metadata_operation *op=&t->metadata;
             int value=-EPERM;
-            if (q.data.instruction_pointer==RAW_GATE
-                    && (t->phase==EXPORTING || t->phase==PROC_OPENING)
-                    && op->transport && op->capture.channel && !op->checking
-                    && md_fd_order_state(&op->files)==MD_RESOURCE_ORDER_RUNNING
-                    && !q.data.args[1] && !q.data.args[2] && !q.data.args[3]
-                    && !q.data.args[4] && !q.data.args[5]) {
-                value=md_fd_channel_admit(op->transport,op->files.table,&op->channel,&op->channel_confirmed,
-                    &(struct md_fd_channel_gate){.notification=q.id,.listener=listener,.checked=split_fd_delivery});
+            if (q.data.instruction_pointer==RAW_GATE && export_admitting(t)
+                    && (inbox || (!q.data.args[1] && !q.data.args[2] && !q.data.args[3]
+                    && !q.data.args[4] && !q.data.args[5]))) {
+                struct md_fd_channel_gate gate=admission_gate(t,&q);
+                value=md_fd_channel_admit_input(&op->transport,op->files.table,&op->channel,&op->channel_confirmed,
+                    &gate,&op->capture);
                 if (value>=0) return;
             }
             struct seccomp_notif_resp reply={.id=q.id,.error=value};
@@ -377,8 +404,8 @@ void handle_notification(const struct seccomp_notif *request) {
     }
     if (q.data.nr == SYS_getdents64 && md_domain_restricted(t->resources.fs)) {
         CHECK(t->phase == IDLE);
-        struct seccomp_notif_resp reply = {.id = q.id, .flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE};
-        CHECK(!ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, &reply) || errno == ENOENT); return;
+        continue_or_delegate(t,&q);
+        return;
     }
     if (t->phase == EXPORT_NOTIFY) {
         struct metadata_operation *op = &t->metadata;
@@ -438,7 +465,7 @@ void handle_notification(const struct seccomp_notif *request) {
         error = fstat(fd, &st) ? -errno : 0;
         close(fd);
     }
-    if (ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &q.id)) { CHECK(errno == ENOENT); return; }
+    if (!notification_live(q.id)) return;
     if (!error) {
         struct iovec local = {&st, sizeof(st)}, remote = {(void *)q.data.args[1], sizeof(st)};
         ssize_t n = process_vm_writev(q.pid, &local, 1, &remote, 1, 0);

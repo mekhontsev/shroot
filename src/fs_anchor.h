@@ -3,18 +3,24 @@
 #include "fd_object.h"
 
 /* Worker-produced path provenance, not an open-file-description mirror. Pins
- * the mount view, O_PATH identity and backing-store lifetime, not its SQLite
+ * the mount view, file identity and backing-store lifetime, not its SQLite
  * connection; the kernel owns data IO and locks. Process-local pointers never
  * cross RPC; private peers use the explicit origin-transfer contract. */
 struct md_fs_anchor;
+struct md_fs_info;
 struct md_mount_namespace;
 struct md_mount_namespace *md_fs_anchor_view(const struct md_fs_anchor *);
 struct md_fd_object *md_fs_anchor_object(struct md_fs_anchor *);
 struct md_fs_anchor *md_fs_anchor_from_object(struct md_fd_object *);
 struct md_fs_anchor *md_fs_anchor_retain(struct md_fs_anchor *);
 void md_fs_anchor_release(struct md_fs_anchor *);
-/* Borrowed O_PATH descriptor, suitable for cwd/path traversal, not data IO. */
+/* Borrowed O_PATH descriptor, never data IO. A regular file placed with
+ * its live table slot can have no independent descriptor (-1). */
 int md_fs_anchor_fd(const struct md_fs_anchor *);
+/* The unpublished birth is owned exclusively by the pending table update.
+ * The application now owns the data file; retire its temporary lookup pin
+ * before the staged name becomes observable. */
+void md_fs_anchor_finish_birth(struct md_fs_anchor *);
 /* Immutable type when captured; zero means unknown, never a guessed type. */
 unsigned md_fs_anchor_kind(const struct md_fs_anchor *);
 /* A single native data identity; excludes synthetic children and alternate carriers. */
@@ -28,10 +34,11 @@ unsigned md_fs_anchor_policy(const struct md_fs_anchor *);
 /* Metadata effects on an ordinary writable host attachment need no provider
  * mutation. The caller still owns the FD-table turn and native result. */
 int md_fs_anchor_native_metadata(const struct md_fs_anchor *);
+/* An unprojected regular file whose authenticated slot owns its identity. */
+int md_fs_anchor_native_slot(const struct md_fs_anchor *,struct md_fs_info *);
 struct md_cgroup_view;
 /* Borrowed provider identity, pinned by this anchor's mount lifetime. */
 struct md_cgroup_view *md_fs_anchor_cgroup(const struct md_fs_anchor *);
-struct md_fs_info;
 /* Add placement identity to provider metadata without exposing its carrier. */
 void md_fs_anchor_mount_info(const struct md_fs_anchor *,struct md_fs_info *);
 int md_fs_anchor_same(const struct md_fs_anchor *, const struct md_fs_anchor *);

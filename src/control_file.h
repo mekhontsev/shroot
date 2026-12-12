@@ -181,10 +181,11 @@ struct md_control_file_ops {
      * Negative return values are errors, never application event masks. */
     int (*poll_descriptor)(void *,int *descriptor);
     long (*poll)(void *);
-    /* Exclusive subscriptions to layered native readiness need the original
-     * caller FD, not an internal epoll transport. Returns an owned per-interest
-     * provider; its release must not retain or close the original data OFD.
-     * The caller holds the target identity while evaluating its poll method. */
+    /* Layered readiness needs the original caller FD on exclusive ADD, and
+     * on every ADD if there is no shared poll_descriptor. The subscription
+     * owns its private wake descriptor until release, never the data OFD.
+     * Ordinary subscriptions must support later mask changes without another
+     * capture. The caller holds the target identity while evaluating poll. */
     int (*poll_subscribe)(void *,int descriptor,uint32_t events,struct md_control_file *);
     /* True when the original application descriptor now supplies equivalent
      * native readiness. Existing virtual epoll subscriptions remain valid. */
@@ -193,6 +194,9 @@ struct md_control_file_ops {
      * epoll subscription, poll/select can refresh this source after a wake. */
     int (*poll_wait_descriptor)(void *,int *descriptor);
 };
+static inline int md_control_poll_needs_subscription(struct md_control_file f,int exclusive) {
+    return f.ops && f.ops->poll_subscribe && (exclusive || !f.ops->poll_descriptor);
+}
 static inline struct md_control_file md_control_file_retain(struct md_control_file f) {
     if (f.ops) f.context=f.ops->retain(f.context);
     return f;

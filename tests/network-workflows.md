@@ -52,6 +52,12 @@ Use `test_k3s.py --nodes 2` for two nodes within one distribution; the mixed
 entrypoint always uses two nodes. Server and agent have independent network,
 PID, mount, UTS and cgroup namespaces, connected by a veth underlay on the same device.
 Both profiles retain stock Traefik, ServiceLB and NetworkPolicy.
+The disposable server and agent kubelets report status every 10 seconds.
+The policy controller waits for a Ready heartbeat newer than its own startup;
+a retained Ready condition alone is insufficient after restart. The client
+must observe each deny, allow, update and deletion within the same 60-second
+bound, both initially and after the receiving node restarts. The receipt
+records the phase, attempts and observed response for each transition.
 The fixture checks Node Ready, CoreDNS, kubelet root filesystem capacity, cross-pod
 DNS/ClusterIP HTTP, policy deny/allow/update/delete, Deployment scale/rolling
 update, local-path PVC retention, and ingress through the Service and node address.
@@ -184,10 +190,20 @@ hosts substitute an existing native IPv6 address. Wildcard publication does
 not require that address on a guest interface. The probes do not configure
 host addresses or routes.
 
-Qualify loopback and ULA separately. Netavark's nftables driver does not
-provide IPv6 loopback SNAT. A source of `::1` cannot enter a non-loopback
-IPv6 interface; changing only the bind to `::` does not change that source.
-Keep ingress validation intact. Neither local case qualifies public IPv6.
+Qualify loopback and ULA separately. With the nftables driver,
+[Netavark 1.14.0](https://github.com/containers/netavark/blob/v1.14.0/src/firewall/nft.rs#L980-L994)
+and [2.1.0](https://github.com/containers/netavark/blob/v2.1.0/src/firewall/nft.rs#L1129-L1146)
+masquerade localhost traffic only for IPv4. A source of `::1` cannot enter
+a non-loopback IPv6 interface. Changing the bind to `::` does not change
+that source. Keep ingress validation intact.
+
+For a native control, run the same Podman bridge, firewall driver, server and
+observer without Shroot. Test `::1` on both binds, then reuse the wildcard
+publication for `fd42::2`. Record the failing TCP stage: native Linux may
+time out on connect, whereas an external observer can connect to Shroot's
+listener before the relay rejects the route. Neither a passing ULA exchange
+nor the same failure on two Shroot hosts qualifies loopback. Neither local
+case qualifies public IPv6.
 
 Public checks are separate: `--internet` adds external DNS and HTTP.
 With `--ipv6`, `--internet-ipv6` requires UDP DNS, TCP DNS and certificate-verified

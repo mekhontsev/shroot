@@ -131,6 +131,7 @@ int md_fd_origins_prepare_copy(struct md_fd_origins *, int source, unsigned flag
         struct md_fd_origin_update *);
 int md_fd_origins_prepare_channel(struct md_fd_origins *, struct md_fd_channel *, unsigned flags,
         struct md_fd_origin_update *);
+void md_fd_origins_channel_pending(struct md_fd_origin_update *,int slot);
 /* Operation-owned CLOEXEC slots. A loan owns no kernel FD or table reference;
  * the operation retains its home table through end(). Fork-copied slots are
  * immediately collectable in the child; explicit dup creates an application

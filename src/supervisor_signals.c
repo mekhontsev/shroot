@@ -342,6 +342,14 @@ void deliver_signal(pid_t pid,int sig,int restored,struct md_task_signal_stop *s
 void resume_signal(pid_t pid,int sig,const struct md_signal_origin *origin,int delivery_stop) {
     /* Debugger release has already passed ordinary signal admission. */
     struct thread *t=thread(pid);
+    struct task_action *owner=task_remote_action(t);
+    if (owner) {
+        /* Explicit debugger commands wait at admission. Only tracer exit
+         * releases its stop asynchronously, without injecting a signal. */
+        CHECK(!sig && !delivery_stop);
+        owner->abandoned_stop=1;
+        return;
+    }
     if (diagnostics && sig) {
         struct ptrace_syscall_info call={0};
         siginfo_t info={0};
@@ -878,7 +886,7 @@ void signal_control_progress(struct thread *t) {
     int wrapped=owner->signal && md_signal_actions_entry(t->signals.actions,owner->signal);
     int native_frame=owner->signal && !t->signals.wait_view.active && !wrapped;
     int error=owner->scratch.pool || native_frame ? 0 : md_buffers_take(md_memory_buffers(t->memory),&owner->scratch);
-    if (error==-EAGAIN) { retry_wait(t,RETRY_SIGNAL); return; }
+    if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_SIGNAL,md_memory_buffers(t->memory),MD_BUFFER_ORDINARY); return; }
     if (error) { signal_control_finish(t,error); return; }
     if (!owner->memory.queue) {
         error=md_memory_order_begin(t->memory,&owner->memory,fd_wakeup);

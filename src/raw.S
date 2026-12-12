@@ -42,6 +42,18 @@ md_raw_return:
     ret
 .size md_raw, .-md_raw
 
+/* The transport retires only its temporary sockets. In particular it must
+ * not reacquire the table turn held by the operation receiving a channel. */
+.global md_fd_inbox_close
+.type md_fd_inbox_close, %function
+md_fd_inbox_close:
+    mov x8, #__NR_close
+    svc #0
+.global md_fd_inbox_closed
+md_fd_inbox_closed:
+    ret
+.size md_fd_inbox_close, .-md_fd_inbox_close
+
 .global md_guest_native_call_kernel
 .type md_guest_native_call_kernel, %function
 md_guest_native_call_kernel:

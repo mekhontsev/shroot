@@ -34,6 +34,9 @@ int mdi_native_stat(int fd, struct stat *);
 /* Fresh fstat observation of the same retained FD, under the store owner.
  * Reads mutable metadata without a second fstat or pathname resolution. */
 int mdi_native_project(int fd, struct stat *, unsigned *acl);
+/* Authenticated kernel proc link, not its target spelling. Caller holds the
+ * file-table turn through the last metadata read. */
+int mdi_native_project_proc(const char *proc_path,struct stat *);
 int mdi_native_project_named(int objects,const char *backing,struct stat *,unsigned *acl);
 int mdi_native_metadata(int fd, uint32_t uid, uint32_t gid, mode_t mode,bool persistent);
 int mdi_native_chown(int fd, uint32_t uid, uint32_t gid, mode_t mode,bool persistent);

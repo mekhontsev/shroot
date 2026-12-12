@@ -345,7 +345,10 @@ unexported views create no manifest and ordinary data IO takes no new path.
 Failed export can retain successfully materialized publication state in its
 source view, but leaves no partial output parcel or changed mount policy.
 
-The owner prepares a complete new revision, queues its immutable FD bundle and
+Each reader starts with a complete snapshot from the export. For the first
+revision the update stream therefore retains only its manifest, not another
+copy of the initial placement descriptors. For changes, the owner prepares
+a complete new revision, queues its immutable FD bundle and
 then consumes the old head to expose the new one atomically. The bundle never
 contains its own topology stream, avoiding SCM_RIGHTS reference cycles. Death
 before commit preserves the old head; after writer exit readers retain the last

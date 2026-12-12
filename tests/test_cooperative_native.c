@@ -60,6 +60,16 @@ static void string_operands(void) {
         }
     }
     puts("PASS string operands: caller capture and executor decoding share exact argument selectors");
+    const unsigned masks[]={0,STATX_BASIC_STATS,STATX_ALL,STATX_MNT_ID,STATX_MNT_ID_UNIQUE};
+    for (unsigned i=0;i<sizeof(masks)/sizeof(*masks);++i) {
+        uint64_t args[]={41,22,AT_EMPTY_PATH,masks[i],55,0};
+        struct md_fs_syscall decoded;
+        struct md_fs_request request;
+        assert(md_fs_syscall_decode(&decoded,&request,SYS_statx,args,4096)==1);
+        assert(request.mode==(i<3 ? MD_FS_STAT_MOUNT_ROOT : MD_FS_STAT_MOUNT) && decoded.copy==MD_FS_COPY_STATX);
+    }
+    /* AT_EMPTY_PATH occupies the mount-ID bit in newfstatat's flags slot. */
+    assert(!md_fs_stat_mode(SYS_newfstatat,AT_EMPTY_PATH));
     for (unsigned i=0;i<3;++i) {
         const int numbers[]={SYS_fsync,SYS_fdatasync,SYS_syncfs};
         const unsigned modes[]={MD_INODE_SYNC_FILE,MD_INODE_SYNC_DATA,MD_INODE_SYNC_FILESYSTEM};

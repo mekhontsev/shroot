@@ -58,7 +58,7 @@ void transfer_progress(struct thread *t) {
         return;
     }
     int error=copy->buffer.pool ? 0 : md_buffers_take_reserved(md_memory_buffers(t->memory),&copy->buffer);
-    if (error==-EAGAIN) { retry_wait(t,RETRY_TRANSFER); return; }
+    if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_TRANSFER,md_memory_buffers(t->memory),MD_BUFFER_RESERVED); return; }
     if (error) { transfer_finish(t,error); return; }
     if (!copy->stack) copy->stack=md_memory_stack_take(t->memory);
     struct user_pt_regs regs=copy->saved;

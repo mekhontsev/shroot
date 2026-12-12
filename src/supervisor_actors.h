@@ -2,6 +2,7 @@
 #define MD_SUPERVISOR_ACTORS_H
 
 #include "supervisor_thread.h"
+#include "fd_channel.h"
 #include "task_filter.h"
 #include "namespace_broker.h"
 
@@ -22,12 +23,16 @@ struct task_action {
     void (*complete)(struct thread *,long);
     struct md_fd_order files;
     pid_t rejected_group, rejected_task;
-    int borrowed, remote, synthetic, checkpoint_suspended;
+    int borrowed, remote, synthetic, checkpoint_suspended, abandoned_stop;
     /* The requester closes through its resident journal when available;
      * orphan retirement borrows an actor. Both retain the same table turn. */
     struct md_fd_loan *loan;
     int resident, verify_loan;
     struct capture_owner *capture;
+    struct md_resource_order export_memory;
+    struct md_fd_channel_capture export_packet;
+    struct md_received_fds *export_received;
+    pid_t notification_actor;
     struct md_process_member *capture_capacity;
     int capture_capacity_needed;
     struct md_fd_origins *loan_table;
@@ -73,6 +78,7 @@ int task_parked(const struct thread *t);
 int task_continuation_available(const struct thread *t);
 int task_completion_available(pid_t pid);
 int task_action_borrowable(struct thread *p,struct thread *requester);
+struct task_action *task_remote_action(const struct thread *target);
 void task_action_start(struct thread *t);
 void selector_describe_pending(const struct thread *t);
 void pid_filter_begin(struct thread *t,const struct user_pt_regs *continuation,

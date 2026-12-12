@@ -56,7 +56,7 @@ struct md_view_object *md_view_object(struct md_filesystem *fs, const char *id) 
         if (!strcmp(p->id,id)) return p;
     return NULL;
 }
-static struct md_view_object *find(struct md_fs_mounts *m, const struct stat *st, struct md_view_mount *mount) {
+struct md_view_object *md_view_recorded(struct md_fs_mounts *m,const struct stat *st,const struct md_view_mount *mount) {
     for (struct md_view_object *p = m->table[bucket(st)]; p; p = p->next)
         if (p->mount==mount && md_view_same(&p->identity, st)) return p;
     return NULL;
@@ -70,7 +70,7 @@ static int record(struct md_filesystem *fs,int fd,struct md_view_mount *mount,co
         int retained,struct md_view_object **out,struct md_view_pivot_roots *roots) {
     struct stat st=*metadata;
     struct md_fs_mounts *m = fs->mounts->tree;
-    struct md_view_object *p = find(m, &st, mount);
+    struct md_view_object *p = md_view_recorded(m,&st,mount);
     if (p) { *out = p; return 0; }
     if (m->objects+(roots ? roots->count : 0)>=MD_VIEW_OBJECT_LIMIT) return -ENFILE;
     p = calloc(1, sizeof(*p));
@@ -181,7 +181,44 @@ static int backing_dentry_path(struct md_filesystem *fs,int fd,struct md_view_mo
     r=md_inode_dentry_path(scope.store,fd,dentry,native_birth,out,size);
     md_fs_storage_leave(&scope); return r;
 }
-static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount *m,
+struct observed_link { const struct stat *st; const char *path; };
+static int observed_inode(struct md_filesystem *fs,const struct md_fs_anchor *origin,
+        const struct stat *st,const char *link,char *out,size_t size,uint64_t *ino) {
+    struct md_fs_storage_scope scope;
+    int r=md_fs_storage_enter(fs,origin->mount,&scope);
+    if (r) return r;
+    scope.store->root_id=NULL;
+    r=mdi_observe_regular(scope.store,st,link,origin->dentry,origin->native_leaf,out,size,ino);
+    md_fs_storage_leave(&scope);
+    return r;
+}
+int md_fs_slot_info(struct md_filesystem *fs,const struct md_fs_anchor *origin,struct md_fs_info *out,
+        uint64_t *native_inode) {
+    if (!origin || origin->fd>=0 || origin->kind!=S_IFREG) return -ESTALE;
+    *native_inode=origin->inode;
+    if (md_fs_anchor_native_slot(origin,out)) return 0;
+    if (!md_view_inode(origin->mount)) return -ESTALE;
+    struct stat identity={.st_dev=origin->device,.st_ino=origin->inode,.st_mode=S_IFREG};
+    int r=observed_inode(fs,origin,&identity,NULL,NULL,0,&out->inode);
+    if (!r) md_fs_anchor_mount_info(origin,out);
+    return r;
+}
+int md_fs_slot_stat(struct md_filesystem *fs,const struct md_fs_anchor *origin,struct stat *st,
+        const char *proc_path) {
+    if (!origin || origin->fd>=0 || origin->kind!=S_IFREG || !origin->mount || origin->child
+            || origin->endpoint.inode || origin->tmpfile_lease>=0) return -EREMOTE;
+    if (!S_ISREG(st->st_mode) || st->st_dev!=origin->device || st->st_ino!=origin->inode) return -ESTALE;
+    if (md_fs_anchor_native_slot(origin,NULL)) return 0;
+    if (!md_view_inode(origin->mount) || origin->mount->provider || origin->mount->file.ops) return -EREMOTE;
+    struct md_fs_storage_scope scope;
+    int r=md_fs_storage_enter(fs,origin->mount,&scope);
+    if (!r) {
+        r=mdi_observe_regular_stat(scope.store,st,proc_path,origin->native_leaf && !origin->dentry);
+        md_fs_storage_leave(&scope);
+    }
+    return r==-EXDEV ? -EREMOTE : r;
+}
+static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount *m,const struct observed_link *link,
         const struct md_view_mount *boundary,uint64_t dentry,int native_birth,char *out, size_t size) {
     if (!m) m=&fs->mounts->base;
     /* Prepend each backing-relative suffix once. Mount depth must not consume
@@ -199,7 +236,8 @@ static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount 
          * detached below that boundary have no reachable pathname. */
         if (m->detached && m!=boundary) return -ENOENT;
         struct stat st;
-        if (fstat(fd,&st)) return -errno;
+        if (link) st=*link->st;
+        else if (fstat(fd,&st)) return -errno;
         if (m==boundary) {
             if (!st.st_nlink) return -ENOENT;
             int r=backing_dentry_path(fs,fd,m,dentry,native_birth,path,sizeof(path));
@@ -211,22 +249,37 @@ static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount 
         if (!md_view_same(&st,&m->native)) {
             if (!st.st_nlink) return -ENOENT;
             int r=md_view_backing_path(fs,md_mount_fd(m->source),m,root,sizeof(root));
-            if (!r) r=backing_dentry_path(fs,fd,m,dentry,native_birth,path,sizeof(path));
+            if (!r && !link) r=backing_dentry_path(fs,fd,m,dentry,native_birth,path,sizeof(path));
             if (r) return r;
-            if (!beneath(path,root)) return -EXDEV;
-            const char *part=!strcmp(path,root) ? "" : path+(strlen(root)==1 ? 0 : strlen(root));
+            const char *child=link ? link->path : path;
+            if (!beneath(child,root)) return -EXDEV;
+            const char *part=!strcmp(child,root) ? "" : child+(strlen(root)==1 ? 0 : strlen(root));
             size_t length=strlen(part);
             if (length>begin) return -ERANGE;
             begin-=length; memcpy(suffix+begin,part,length);
         }
         if (!m->parent) { strcpy(path,"/"); break; }
-        fd=md_mount_fd(m->target); m=m->parent; dentry=0; native_birth=0;
+        fd=md_mount_fd(m->target); m=m->parent; dentry=0; native_birth=0; link=NULL;
     }
     size_t prefix=!strcmp(path,"/") && suffix[begin]=='/' ? 0 : strlen(path);
     size_t length=sizeof(suffix)-1-begin;
     if (prefix+length>=size) return -ERANGE;
     memcpy(out,path,prefix); memcpy(out+prefix,suffix+begin,length+1);
     return 0;
+}
+int md_view_native_link(struct md_filesystem *fs,const struct md_fs_anchor *origin,
+        const struct stat *st,const char *path,char *out,size_t size) {
+    /* A proc link already supplied the native leaf's name and identity under
+     * the table turn. Compose its mount suffix without opening the leaf. */
+    if (origin->view!=fs->mounts || fs->native_root || fs->store->root_id) return -EREMOTE;
+    if (md_view_inode(origin->mount) && md_view_base(origin->view,origin->mount)) {
+        int r=observed_inode(fs,origin,st,path,out,size,NULL);
+        return r==-EXDEV ? -EREMOTE : r;
+    }
+    if (!md_fs_anchor_native_slot(origin,NULL) || !origin->mount->source) return -EREMOTE;
+    struct observed_link link={st,path};
+    int r=location_path(fs,-1,origin->mount,&link,NULL,0,0,out,size);
+    return r==-EXDEV ? -EREMOTE : r;
 }
 int md_view_path(struct md_filesystem *fs, int fd, struct md_view_mount *m, char *out, size_t size) {
     return md_view_dentry_path(fs,fd,m,0,0,out,size);
@@ -248,14 +301,14 @@ int md_view_path_root(struct md_filesystem *fs,struct md_view_path_root *root) {
     /* Source and covered dentries belong to their backing filesystem. Apply
      * the process root only after composing the complete mount-tree path. */
     fs->store->root_id=NULL;
-    int r=location_path(fs,root_fd,root->boundary,root->boundary,0,0,root->path,sizeof(root->path));
+    int r=location_path(fs,root_fd,root->boundary,NULL,root->boundary,0,0,root->path,sizeof(root->path));
     fs->store->root_id=selected;
     if (!fs->native_root) close(root_fd);
     return r;
 }
 int md_view_path_at(struct md_filesystem *fs,const struct md_view_path_root *root,int fd,
         struct md_view_mount *m,uint64_t dentry,int native_birth,char *out,size_t size) {
-    if (!root->scoped) return location_path(fs,fd,m,NULL,dentry,native_birth,out,size);
+    if (!root->scoped) return location_path(fs,fd,m,NULL,NULL,dentry,native_birth,out,size);
     if (root->boundary) {
         struct md_view_mount *ancestor=m;
         while (ancestor && ancestor!=root->boundary) ancestor=ancestor->parent;
@@ -264,7 +317,7 @@ int md_view_path_at(struct md_filesystem *fs,const struct md_view_path_root *roo
     const char *selected=fs->store->root_id;
     fs->store->root_id=NULL;
     char path[PATH_MAX];
-    int r=location_path(fs,fd,m,root->boundary,dentry,native_birth,path,sizeof(path));
+    int r=location_path(fs,fd,m,NULL,root->boundary,dentry,native_birth,path,sizeof(path));
     fs->store->root_id=selected;
     if (!r && !beneath(path,root->path)) r = -ENOENT;
     if (!r) {

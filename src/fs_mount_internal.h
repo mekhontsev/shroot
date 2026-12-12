@@ -128,6 +128,11 @@ struct md_fs_mounts {
     struct md_view_mount *mounts;
     struct md_view_object *table[MD_VIEW_BUCKETS];
     struct md_view_object *by_id[MD_VIEW_BUCKETS];
+    /* Directory opens are not permanent mount records. Their weak entries
+     * disappear on last release, possibly outside the filesystem worker. */
+    pthread_mutex_t directory_lock;
+    struct md_fs_anchor *directories[256];
+    atomic_uint directory_count;
     /* Worker-owned, rebuildable placement index. Zero links mean no node;
      * slot+1 includes the base mount. No persistent or imported pointers. */
     struct {
@@ -186,12 +191,13 @@ struct md_fs_anchor {
     unsigned kind, native_leaf;
     /* A path description opened solely for this origin, not a duplicate
      * of an application-visible description. Unknown provenance stays false. */
-    unsigned independent_path;
+    unsigned independent_path, indexed_directory;
     uint64_t dentry;
     /* Optional native data endpoint of a logical device inode. The retained
      * path descriptor above remains authoritative for metadata and names. */
     struct md_fd_identity endpoint;
     struct mdi_fifo_owner *fifo_custody;
+    struct md_fs_anchor *directory_next, **directory_link;
     /* A provider-only leaf pins its real parent, never an inert carrier. */
     char *child;
 };
@@ -215,6 +221,8 @@ int md_view_pivot_roots_prepare(struct md_filesystem *,const struct md_fs_anchor
     const struct md_fs_anchor *to,struct md_view_pivot_roots *);
 void md_view_pivot_roots_finish(struct md_filesystem *,struct md_view_pivot_roots *,int error);
 int md_view_record(struct md_filesystem *, int fd, struct md_view_mount *, struct md_view_object **);
+/* Worker-borrowed registry entry, not proof of a named dentry. */
+struct md_view_object *md_view_recorded(struct md_fs_mounts *,const struct stat *,const struct md_view_mount *);
 int md_view_backing_contains(struct md_filesystem *,const struct md_view_mount *,int root,int object);
 int md_view_identity(struct md_filesystem *, int fd, struct md_view_object **);
 int md_view_path(struct md_filesystem *, int fd, struct md_view_mount *, char *, size_t);
@@ -223,6 +231,7 @@ int md_view_dentry_path(struct md_filesystem *,int,struct md_view_mount *,uint64
  * It retains no descriptors or locks and must not outlive that operation. */
 struct md_view_path_root { struct md_view_mount *boundary; int scoped; char path[PATH_MAX]; };
 int md_view_path_root(struct md_filesystem *,struct md_view_path_root *);
+int md_view_native_link(struct md_filesystem *,const struct md_fs_anchor *,const struct stat *,const char *,char *,size_t);
 int md_view_path_at(struct md_filesystem *,const struct md_view_path_root *,int,
     struct md_view_mount *,uint64_t,int,char *,size_t);
 int md_view_location_path(struct md_filesystem *,const struct md_view_location *,char *,size_t);
@@ -290,6 +299,9 @@ void md_view_location_close(struct md_view_location *);
 int md_view_fdpath(int fd, char *, size_t);
 int md_mount_id_allocate(unsigned *);
 int md_view_anchor_check(struct md_filesystem *, int fd, const struct md_fs_anchor *);
+struct md_fs_anchor *md_view_directory_retain(struct md_fs_mounts *,const struct md_view_mount *,
+        const struct stat *);
+int md_view_anchor_check_stat(struct md_filesystem *,int fd,const struct md_fs_anchor *,struct stat *physical);
 /* Consumes a validated O_PATH descriptor only on success; retains the owners. */
 struct md_fs_anchor *md_view_anchor_new(struct md_inode_lifetime *, struct md_mount_namespace *,
         struct md_view_mount *, int fd, dev_t, ino_t);

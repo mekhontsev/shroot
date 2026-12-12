@@ -1,4 +1,5 @@
 #include "notification_result.h"
+#include "notification_id.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -20,10 +21,8 @@ int md_notification_retire(int listener,uint64_t id,long value) {
 int md_notification_rebind(int listener,struct seccomp_notif *old,const struct seccomp_notif *next) {
     if (!old || !next || old->id==next->id || old->pid!=next->pid || !md_notification_same_call(&old->data,&next->data))
         return -EINVAL;
-    int valid;
-    do { valid=ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&old->id); } while (valid<0 && errno==EINTR);
-    if (!valid) return -EBUSY;
-    if (errno!=ENOENT) return -errno;
+    int error=md_notification_require_expired(listener,old->id);
+    if (error) return error;
     *old=*next;
     return 0;
 }
@@ -87,13 +86,8 @@ int md_notification_result_reply(struct md_notification_result *r) {
 int md_notification_result_offer(struct md_notification_result *r,int listener,uint64_t notification,
         struct md_resource_wakeup *wakeup) {
     if (!r || !r->active || r->delivered || listener<0) return -EINVAL;
-    if (r->pending) {
-        int valid;
-        do { valid=ioctl(r->listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&r->notification); } while (valid<0 && errno==EINTR);
-        if (!valid) return -EBUSY;
-        if (errno!=ENOENT) return -errno;
-    }
-    int error=0;
+    int error=r->pending ? md_notification_require_expired(r->listener,r->notification) : 0;
+    if (error) return error;
     if (r->source>=0) error=md_fd_install_begin(&r->install,r->files,listener,notification,
         r->source,r->origin,r->flags,wakeup);
     if (!error && r->source>=0 && r->checked_install) error=md_fd_install_target(&r->install,0,0);

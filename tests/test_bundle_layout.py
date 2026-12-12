@@ -74,7 +74,7 @@ class BundleLayout(unittest.TestCase):
         self.prefix = Path(temporary.name) / 'bundle'
         self.runtime = self.prefix / 'libexec/shroot'
         self.runtime.mkdir(parents=True)
-        self.metadata = dict(format=1, version='1.0.0-dev', minimumKernel='5.10', system='Android',
+        self.metadata = dict(format=1, version='1.0.0-dev', minimumKernel='5.4', system='Android',
                              architecture='aarch64', testHooks=False,
                              helpers={role: f'libshroot_guest_{role}.so' for role in HELPERS})
         paths = ['bin/shroot', 'lib/libshroot.so', 'include/shroot.h', 'lib/libshroot.a',
@@ -102,7 +102,7 @@ class BundleLayout(unittest.TestCase):
 
     def test_reject_mismatched_metadata(self):
         for key, value in (('testHooks', True), ('testHooks', 'false'), ('system', 'Windows'),
-                           ('architecture', 'x86_64'), ('minimumKernel', '5.15'), ('format', 2)):
+                           ('architecture', 'x86_64'), ('minimumKernel', '5.10'), ('format', 2)):
             original = self.metadata[key]
             with self.subTest(key=key), self.assertRaises(AssertionError):
                 self.metadata[key] = value

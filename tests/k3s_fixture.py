@@ -18,6 +18,7 @@ import uuid
 
 
 NODE_STATE_DIRECTORIES = ('/etc/rancher', '/var/lib/kubelet', '/var/lib/rancher', '/var/lib/cni', '/var/log')
+NODE_DATA = Path('/tmp/k3s-data')
 
 STATE = '''
 mount -t sysfs sysfs /sys
@@ -78,6 +79,19 @@ def prepare_images(inputs, data):
         images = Path(data) / 'agent/images'
         images.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(archive, images / archive.name)
+
+
+def prepare_workload_node(k3s):
+    prepare_images(Path(k3s).parent, NODE_DATA)
+    # K3s waits for a Ready heartbeat newer than its policy controller.
+    # Publish on the kubelet's normal 10 s update cycle: an unchanged node
+    # otherwise reports every 5 min, beyond the 60 s traffic assertion.
+    config = NODE_DATA / 'agent/etc/kubelet.conf.d'
+    config.mkdir(parents=True, mode=0o700, exist_ok=True)
+    (config / '10-status.conf').write_text(
+        'apiVersion: kubelet.config.k8s.io/v1beta1\n'
+        'kind: KubeletConfiguration\n'
+        'nodeStatusReportFrequency: 10s\n')
 
 
 class Kubectl:
@@ -157,7 +171,8 @@ def wait_node_ready(kubectl, node, started, check_alive=None, timeout=90):
 
 def network_diagnostics():
     for args in (('ip', '-d', 'link'), ('ip', 'addr'), ('ip', 'route', 'show', 'table', 'all'),
-                 ('ip', 'neigh'), ('bridge', 'fdb'), ('nft', 'list', 'ruleset')):
+                 ('ip', 'neigh'), ('bridge', 'fdb'), ('nft', 'list', 'ruleset'),
+                 ('iptables-save', '-c'), ('ipset', 'list')):
         try:
             command(*args)
         except Exception as error:
@@ -166,7 +181,7 @@ def network_diagnostics():
 
 def snapshot_diagnostics():
     """Bounded metadata only; do not collect container files or credentials."""
-    root = Path('/tmp/k3s-data/agent/containerd')
+    root = NODE_DATA / 'agent/containerd'
     for snapshotter in sorted(root.glob('io.containerd.snapshotter.v1.*')):
         for directory in sorted(snapshotter.glob('snapshots/*/fs'))[:64]:
             try:
@@ -219,7 +234,7 @@ def agent(k3s, control_fd, root):
     # Each node owns its runtime, mounts and cgroup subtree, while installed
     # executables remain shared read-only inputs to this topology fixture.
     subprocess.run(['/bin/sh', '-ec', STATE], check=True)
-    prepare_images(Path(k3s).parent, '/tmp/k3s-data')
+    prepare_workload_node(k3s)
     Path('/sys/fs/cgroup/init/cgroup.procs').write_text(str(os.getpid()))
     controllers = Path('/sys/fs/cgroup/cgroup.controllers').read_text().split()
     Path('/sys/fs/cgroup/cgroup.subtree_control').write_text(' '.join('+' + c for c in controllers))
@@ -245,7 +260,7 @@ def agent(k3s, control_fd, root):
                     channel.send(b'stopped')
                     break
                 process = subprocess.Popen([k3s, 'agent', '--server', 'https://192.0.2.1:6443',
-                    '--data-dir', '/tmp/k3s-data', '--node-name', 'md-k3s-agent',
+                    '--data-dir', NODE_DATA, '--node-name', 'md-k3s-agent',
                     '--node-ip', '192.0.2.2', '--flannel-iface', 'eth0'],
                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 channel.send(b'started')
@@ -254,7 +269,7 @@ def agent(k3s, control_fd, root):
                 process.kill()
                 process.wait()
             print('AGENT_LOG', Path('/tmp/agent.log').read_text(), flush=True)
-            path = Path('/tmp/k3s-data/agent/containerd/containerd.log')
+            path = NODE_DATA / 'agent/containerd/containerd.log'
             if path.exists():
                 print('AGENT_CONTAINERD_LOG', path.read_text(), flush=True)
     channel.close()
@@ -314,8 +329,8 @@ class Agent:
 
 
 def guest(k3s, backend, nodes, agent_root, restart_checks=1):
-    prepare_images(Path(k3s).parent, '/tmp/k3s-data')
-    env = dict(os.environ, KUBECONFIG='/tmp/kubeconfig', K3S_DATA_DIR='/tmp/k3s-data', K3S_TOKEN=uuid.uuid4().hex)
+    prepare_workload_node(k3s)
+    env = dict(os.environ, KUBECONFIG='/tmp/kubeconfig', K3S_DATA_DIR=str(NODE_DATA), K3S_TOKEN=uuid.uuid4().hex)
     server = None
     remote = None
     report = {'passed': False, 'checks': [], 'serverDistribution': platform.freedesktop_os_release(),
@@ -330,7 +345,7 @@ def guest(k3s, backend, nodes, agent_root, restart_checks=1):
         if nodes == 2:
             options += ['--node-ip', '192.0.2.1', '--flannel-iface', 'md-server']
         started = time.time()
-        process = subprocess.Popen([k3s, 'server', '--data-dir', '/tmp/k3s-data',
+        process = subprocess.Popen([k3s, 'server', '--data-dir', NODE_DATA,
             '--node-name', 'md-k3s-lab', *options,
             '--write-kubeconfig', '/tmp/kubeconfig'], env=env,
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -395,7 +410,7 @@ def guest(k3s, backend, nodes, agent_root, restart_checks=1):
                 server.wait(timeout=45)
             assert server.returncode == 0, f'unclean k3s shutdown: {server.returncode}'
 
-    def policies():
+    def policies(cycle):
         policy = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
                   'metadata': {'name': 'md-ingress'},
                   'spec': {'podSelector': {'matchLabels': {'run': 'md-http'}},
@@ -406,13 +421,17 @@ def guest(k3s, backend, nodes, agent_root, restart_checks=1):
             path.write_text(json.dumps(policy))
             kubectl('apply', '-f', str(path))
 
-        def traffic(allowed):
+        def traffic(phase, allowed):
             ip = kubectl('get', 'pod/md-http', '-o', 'jsonpath={.status.podIP}')
             deadline = time.monotonic() + 60
+            observation = {'cycle': cycle, 'phase': phase, 'ip': ip, 'attempts': 0}
+            report.setdefault('networkPolicy', []).append(observation)
             while time.monotonic() < deadline:
                 assert server.poll() is None, 'server exited during policy convergence'
                 result = kubectl('exec', 'md-client', '--', 'wget', '-q', '-T', '2', '-O', '-',
                                  'http://' + ip + ':8080/', check=False, timeout=10)
+                observation['attempts'] += 1
+                observation.update(exitCode=result.returncode, output=result.stdout[-512:])
                 if allowed and result.returncode == 0 and result.stdout.strip() == 'SHROOT_K3S_SERVICE':
                     return
                 if not allowed and result.returncode != 0 and ('refused' in result.stdout.lower()
@@ -420,20 +439,19 @@ def guest(k3s, backend, nodes, agent_root, restart_checks=1):
                     return
                 # Bounded observation of the controller's asynchronous reconciliation.
                 time.sleep(1)
-            raise AssertionError(f'NetworkPolicy traffic did not converge: allowed={allowed}')
+            raise AssertionError(f'NetworkPolicy traffic did not converge: {observation}')
 
         apply()
-        traffic(False)
+        traffic('create-deny', False)
         policy['spec']['ingress'] = [{'from': [{'podSelector': {'matchLabels': {'run': 'md-client'}}}],
                                       'ports': [{'protocol': 'TCP', 'port': 8080}]}]
         apply()
-        traffic(True)
+        traffic('update-allow', True)
         policy['spec']['ingress'] = []
         apply()
-        traffic(False)
+        traffic('update-deny', False)
         kubectl('delete', 'networkpolicy/md-ingress')
-        traffic(True)
-        report['checks'].append('network-policy-deny-allow-update-delete')
+        traffic('delete-allow', True)
 
     def workload():
         def apply(value):
@@ -524,11 +542,13 @@ def guest(k3s, backend, nodes, agent_root, restart_checks=1):
             address = kubectl('get', 'service/md-http', '-o', 'jsonpath={.spec.clusterIP}')
             network()
             report['checks'].append('cross-pod-dns-and-service')
-            policies()
+            policies('initial')
+            report['checks'].append('network-policy-deny-allow-update-delete')
             workload()
             if remote:
                 remote.action('restart')
                 network()
+                policies('agent-restart')
                 report['checks'].append('agent-restart-preserves-workload')
             for index in range(restart_checks):
                 stop()
@@ -539,6 +559,9 @@ def guest(k3s, backend, nodes, agent_root, restart_checks=1):
                 for name in ('md-http', 'md-client'):
                     kubectl('wait', 'pod/' + name, '--for=condition=Ready', '--timeout=120s', timeout=135)
                 network()
+                # Ingress is enforced on the node hosting md-http.
+                if not remote:
+                    policies(f'server-restart-{index + 1}')
                 report['completedRestarts'] = index + 1
                 print('PASS server restart', index + 1, flush=True)
             report['checks'].append('server-restart-preserves-workload')
@@ -578,7 +601,9 @@ def guest(k3s, backend, nodes, agent_root, restart_checks=1):
                                     pod['metadata']['name'], '-c', container['name'], '--tail=50', check=False, timeout=15)
                 except Exception as error:
                     print('CONTAINER_DIAGNOSTICS', repr(error), flush=True)
-                for args in [('get', 'nodes', '-o', 'wide'), ('get', 'pods', '-A', '-o', 'wide'),
+                for args in [('get', 'nodes', '-o', 'wide'),
+                             ('get', 'nodes', '-o', 'custom-columns=NODE:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].lastHeartbeatTime'),
+                             ('get', 'pods', '-A', '-o', 'wide'),
                              ('get', 'events', '-A', '--sort-by=.metadata.creationTimestamp')]:
                     try:
                         kubectl('--request-timeout=5s', *args, check=False, timeout=15)
@@ -597,7 +622,7 @@ def guest(k3s, backend, nodes, agent_root, restart_checks=1):
                     server.kill()
                     server.wait()
     print('SERVER_LOG', Path('/tmp/server.log').read_text(), flush=True)
-    containerd = Path('/tmp/k3s-data/agent/containerd/containerd.log')
+    containerd = NODE_DATA / 'agent/containerd/containerd.log'
     if containerd.exists():
         print('CONTAINERD_LOG', containerd.read_text(), flush=True)
     print('K3S_REPORT', json.dumps(report), flush=True)

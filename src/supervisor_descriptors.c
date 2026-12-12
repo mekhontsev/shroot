@@ -87,6 +87,7 @@ static void control_capture_step(struct thread *t,unsigned command,long value);
 static void pidfd_result(struct thread *t,struct md_pid_identity *identity,pid_t native,long error);
 static void pidfd_capture_step(struct thread *t,unsigned command,long value);
 static void pidfd_begin(struct thread *t);
+static int pidfd_export(struct thread *t);
 
 static int fd_capture_source(struct thread *t,const struct md_fd_order *turn,struct thread **source) {
     if (t->pid!=t->tgid && t->descriptor_process<0) {
@@ -137,9 +138,10 @@ int fd_capture_ordered(struct thread *t,const struct md_fd_order *turn,const int
 struct foreign_duplicate {
     struct md_fd_origins *files;
     struct md_fd_order source;
+    struct md_fd_object *object;
     uint64_t generation;
     pid_t target;
-    int admitted;
+    int admitted, missing;
 };
 
 static void foreign_duplicate_release(struct thread *t) {
@@ -147,6 +149,7 @@ static void foreign_duplicate_release(struct thread *t) {
     if (!copy) return;
     if (copy->source.table && md_fd_order_cancel(&copy->source)==1)
         CHECK(!md_fd_order_complete(&copy->source));
+    md_fd_object_release(copy->object);
     md_fd_origins_unpin(copy->files);
     free(copy); t->descriptors.foreign=NULL;
 }
@@ -293,8 +296,9 @@ static int flag_turn(const struct thread *t) {
 }
 
 static int range_copy(const struct thread *t,const struct seccomp_data *call) {
-    return range_turn(t) && (t->execution.request.args[2]&CLOSE_RANGE_UNSHARE)
-        && call->nr==SYS_close_range && call->args[0]==UINT_MAX && call->args[1]==UINT_MAX
+    if (!range_turn(t) || !(t->execution.request.args[2]&CLOSE_RANGE_UNSHARE)) return 0;
+    if (call->nr==SYS_unshare) return call->args[0]==CLONE_FILES;
+    return call->nr==SYS_close_range && call->args[0]==UINT_MAX && call->args[1]==UINT_MAX
         && call->args[2]==CLOSE_RANGE_UNSHARE;
 }
 
@@ -357,7 +361,9 @@ void fd_finish(struct thread *t, long result) {
     } else if (shared && !t->close.closed.first) {
         md_broker_entry_close_offer(broker,t->pid,t->entry.control,&t->descriptors.order,(int)result);
     }
-    foreign_duplicate_release(t);
+    if (nr==SYS_pidfd_getfd && result==-ENOSYS && t->descriptors.foreign)
+        t->descriptors.foreign->missing=1;
+    else foreign_duplicate_release(t);
     if (t->descriptors.fs_order.fs) CHECK(!md_fs_order_complete(&t->descriptors.fs_order));
     if (t->descriptors.job==MD_FD_DUPLICATE_BEGIN)
         t->descriptors.duplicate_result=nr==SYS_close || result<0 ? -1 : (int)result;
@@ -534,7 +540,7 @@ static void fd_native_start(struct thread *t) {
     struct user_pt_regs *r=&t->descriptors.registers;
     const struct seccomp_data *call=&t->descriptors.call;
     if (call->nr==SYS_fcntl && (unsigned)call->args[1]==F_GETFD
-            && !t->descriptors.job && t->phase==IDLE && abi.ordered_fd_flags) {
+            && !t->descriptors.job && t->phase==IDLE && abi.range_fallback) {
         unsigned plan=md_fd_mark_read(&t->descriptors.order,(int)call->args[0]);
         if (plan) {
             /* The reader borrows this turn through its actual F_GETFD and
@@ -611,7 +617,7 @@ static void fd_native_start(struct thread *t) {
     for (unsigned i=0;i<6;++i) args[i]=call->args[i];
     int error=0;
     int exec=call->nr==SYS_execve || call->nr==SYS_execveat;
-    if (abi.ordered_fd_flags && (exec || (md_clone_call(call->nr) && !(t->process_op.cloning&CLONE_FILES))
+    if (abi.range_fallback && (exec || (md_clone_call(call->nr) && !(t->process_op.cloning&CLONE_FILES))
             || (call->nr==SYS_unshare && (args[0]&CLONE_FILES))
             || (call->nr==SYS_close_range && (args[2]&CLOSE_RANGE_UNSHARE))))
         error=copy_prepare(t,exec);
@@ -741,10 +747,10 @@ void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user
         native_continue(t); return;
     }
     if (nr==SYS_close_range && t->ready && t->entered && t->phase==IDLE && !t->descriptors.job
-            && operation==MD_INTERCEPT_FD && md_range_mark_flags((unsigned)call->args[2])
-            && (unsigned)call->args[0]<=(unsigned)call->args[1]
-            && abi.ordered_fd_flags) {
-        execution_begin(t,call,r,"close-range-cloexec"); return;
+            && operation==MD_INTERCEPT_FD && (abi.range_fallback==MD_INTERCEPTION_RANGE_ALL
+                || (abi.range_fallback && md_range_mark_flags((unsigned)call->args[2])
+                    && (unsigned)call->args[0]<=(unsigned)call->args[1]))) {
+        execution_begin(t,call,r,"close-range"); return;
     }
     if ((nr==SYS_dup3 || nr==SYS_close_range) && t->phase==IDLE && !t->descriptors.job
             && operation==MD_INTERCEPT_FD && md_fd_mutation_impossible(nr,call->args[0],call->args[1],call->args[2])) {
@@ -800,6 +806,10 @@ void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user
         unsigned arguments=nr==SYS_dup ? 1 : 3;
         if (duplicate) for (unsigned i=0;i<arguments;++i)
             if (call->args[i]!=t->execution.request.args[i]) duplicate=0;
+        struct foreign_duplicate *copy=t->descriptors.foreign;
+        if (copy && copy->missing && copy->files==t->resources.files && nr==SYS_fcntl
+                && call->args[0]==t->execution.request.args[1] && call->args[1]==F_DUPFD_CLOEXEC
+                && !call->args[2]) duplicate=1;
         int rollback=t->descriptors.duplicate_attempted && t->descriptors.duplicate_result>=0
             && nr==SYS_close && (int)call->args[0]==t->descriptors.duplicate_result;
         if (operation!=MD_INTERCEPT_FD || t->phase!=DISPATCHING || t->descriptors.running
@@ -1030,7 +1040,7 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
     } else if (operation==MD_FD_ATTEMPT_BEGIN || operation==MD_FD_ATTEMPT_END) {
         long nr=t->execution.request.nr,fd=(long)control->args[1];
         int begin=operation==MD_FD_ATTEMPT_BEGIN;
-        if (!abi.ordered_fd_flags || t->phase!=DISPATCHING || (nr!=SYS_accept && nr!=SYS_accept4)
+        if (!abi.range_fallback || t->phase!=DISPATCHING || (nr!=SYS_accept && nr!=SYS_accept4)
                 || t->descriptors.order.table || t->descriptors.running || t->descriptors.job
                 || !!t->descriptors.attempt.table==begin || !t->resources.files || id || control->args[2]
                 || (begin ? fd!=0 : fd< -1 || fd>=INT_MAX)) result=-EINVAL;
@@ -1406,6 +1416,17 @@ void control_input_discard(struct thread *t) {
     }
 }
 
+static void control_capture_finish(struct thread *t,int error) {
+    if (!error) error=md_received_fds_annotate(t->control.input,&t->control.origin,1);
+    CHECK(!md_fd_order_complete(&t->fs.descriptor_order));
+    t->fs.descriptor_operation=0;
+    if (error) control_input_discard(t);
+    buffer_reply(t,error);
+}
+static void control_capture_private(struct thread *t,struct md_task_helper_result result) {
+    t->control.input=result.received;
+    control_capture_finish(t,(int)result.value);
+}
 static void control_capture_step(struct thread *t,unsigned command,long value) {
     struct md_buffer_span span;
     struct md_control_file file=md_proc_file_control(t->proc.file);
@@ -1423,7 +1444,11 @@ static void control_capture_step(struct thread *t,unsigned command,long value) {
         if (error>0) error=0;
     }
     if (!error && !t->control.input) {
-        if (command==MD_BUFFER_CONTROL_CAPTURE_SENT) error=md_fd_capture_sent(&t->control.capture,value);
+        if (command==MD_BUFFER_CONTROL_CAPTURE_SENT) {
+            error=task_capture_input_sent(t,&t->control.capture,value,&t->fs.descriptor_order,
+                t->control.input_number,control_capture_private);
+            if (error==MD_OPERATION_PENDING) return;
+        }
         if (!error && command==MD_BUFFER_CONTROL_CAPTURE_OBSERVED)
             error=md_fd_capture_observed(&t->control.capture,t->resources.files,frame);
         if (!error) error=md_fd_capture_progress(&t->control.capture,t->resources.files,t->tgid,1,frame);
@@ -1433,11 +1458,7 @@ static void control_capture_step(struct thread *t,unsigned command,long value) {
             if (!t->control.input) error=-EPROTO;
         }
     }
-    if (!error) error=md_received_fds_annotate(t->control.input,&t->control.origin,1);
-    CHECK(!md_fd_order_complete(&t->fs.descriptor_order));
-    t->fs.descriptor_operation=0;
-    if (error) control_input_discard(t);
-    buffer_reply(t,error);
+    control_capture_finish(t,error);
 }
 
 void buffer_descriptor_start(struct thread *t) {
@@ -1506,7 +1527,9 @@ void descriptors_buffer_control(struct thread *t,const struct supervisor_control
     case MD_BUFFER_FD_CAPACITY:
     case MD_BUFFER_FD_RANGE: {
         const struct seccomp_data *call=&t->execution.request;
-        if (t->phase!=DISPATCHING || call->nr!=SYS_close_range || !md_range_mark_flags((unsigned)call->args[2])) break;
+        if (t->phase!=DISPATCHING || call->nr!=SYS_close_range) break;
+        int closing=!(call->args[2]&CLOSE_RANGE_CLOEXEC);
+        if (closing && (abi.range_fallback!=MD_INTERCEPTION_RANGE_ALL || control->args[1]!=MD_RANGE_ENUMERATE)) break;
         if (control->command==MD_BUFFER_FD_CAPACITY) {
             if (!control->args[0] && !control->args[1]) result=md_task_fd_capacity(t->pid);
             break;
@@ -1524,7 +1547,7 @@ void descriptors_buffer_control(struct thread *t,const struct supervisor_control
         }
         /* Preflight of a split checks the currently installed files under
          * the turn. It never uses this list as the result of the split. */
-        result=md_fd_origins_sole_owner(t->resources.files)
+        result=closing || md_fd_origins_sole_owner(t->resources.files)
                 || (range_turn(t) && (call->args[2]&CLOSE_RANGE_UNSHARE))
             ? md_fd_range_reader_read(&t->fs.range,t->pid,first,(unsigned)call->args[1],
                 (int64_t)control->args[0],span.data) : MD_FD_RANGE_SHARED;
@@ -1551,6 +1574,12 @@ void descriptors_buffer_control(struct thread *t,const struct supervisor_control
         if (t->phase!=DISPATCHING || t->execution.request.nr!=SYS_pidfd_getfd
                 || t->descriptors.foreign || control->args[0] || control->args[1]) break;
         pidfd_begin(t); return;
+    case MD_BUFFER_PIDFD_EXPORT:
+        if (t->phase!=DISPATCHING || t->execution.request.nr!=SYS_pidfd_getfd
+                || !t->fs.buffer.pool || control->args[0] || control->args[1]) break;
+        result=pidfd_export(t);
+        if (result==MD_OPERATION_PENDING) return;
+        break;
     case MD_BUFFER_PIDFD_READY:
     case MD_BUFFER_PIDFD_SENT:
     case MD_BUFFER_PIDFD_OBSERVED:
@@ -1633,6 +1662,43 @@ void descriptors_buffer_control(struct thread *t,const struct supervisor_control
     buffer_reply(t,result); adapter_progress();
 }
 
+static int pidfd_export_allowed(struct thread *t,struct thread *actor) {
+    struct foreign_duplicate *copy=t->descriptors.foreign;
+    if (!copy || actor->pid!=copy->target || actor->resources.files!=copy->files) return -ESRCH;
+    return inspect_allowed(t->pid,actor->pid,0) ? 0 : -EPERM;
+}
+
+static void pidfd_export_complete(struct thread *t,struct md_task_helper_result result) {
+    struct foreign_duplicate *copy=t->descriptors.foreign;
+    int error=(int)result.value;
+    if (!error && !copy) error=-EPROTO;
+    if (!error) {
+        struct md_fs_buffer_open opened={.fd=result.received->fds[0],.flags=O_CLOEXEC,.object=copy->object};
+        result.received->count=0;
+        copy->object=NULL;
+        error=buffer_stage_rights(t,opened);
+    }
+    md_received_fds_release(result.received);
+    buffer_reply(t,error);
+}
+
+static int pidfd_export(struct thread *t) {
+    struct foreign_duplicate *copy=t->descriptors.foreign;
+    if (!copy || !copy->admitted || !copy->missing || t->descriptors.running
+            || t->descriptors.job!=MD_FD_DUPLICATE_BEGIN
+            || md_fd_order_state(&t->descriptors.order)!=MD_RESOURCE_ORDER_RUNNING) return -EINVAL;
+    /* Only a live, registered guest task can supply a description. Never
+     * reconstruct an OFD from its pathname or infer access to an outsider. */
+    if (!copy->files) return -ENOSYS;
+    int number=(int)t->execution.request.args[1];
+    if (number<0) return -EBADF;
+    if (copy->files==t->resources.files) return MD_PIDFD_LOCAL_DUP;
+    struct thread *actor=find_thread(copy->target);
+    if (!actor || copy->source.table!=actor->resources.files) return -ESRCH;
+    copy->object=md_fd_origins_object(copy->files,number,NULL);
+    return task_export_from(t,actor,&copy->source,&number,1,pidfd_export_allowed,pidfd_export_complete);
+}
+
 static void pidfd_result(struct thread *t,struct md_pid_identity *identity,pid_t native,long error) {
     struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
     struct md_pidfd_frame *frame=span.data;
@@ -1700,21 +1766,31 @@ static void pidfd_result(struct thread *t,struct md_pid_identity *identity,pid_t
     buffer_reply(t,MD_PIDFD_DONE);
 }
 
+static void pidfd_capture_finish(struct thread *t,struct md_received_fds *captured,int error) {
+    pid_t native=0;
+    if (!error) error=!captured || captured->count!=1 ? -EPROTO : md_pid_descriptor_read(captured->fds[0],&native);
+    pidfd_result(t,NULL,native,error);
+    md_received_fds_release(captured);
+}
+static void pidfd_capture_private(struct thread *t,struct md_task_helper_result result) {
+    pidfd_capture_finish(t,result.received,(int)result.value);
+}
 static void pidfd_capture_step(struct thread *t,unsigned command,long value) {
     struct md_buffer_span span;
     int error=md_buffer_span(&t->fs.buffer,&span);
     struct md_pidfd_frame *frame=error ? NULL : span.data;
-    if (!error && command==MD_BUFFER_PIDFD_SENT) error=md_fd_capture_sent(&t->descriptors.pidfd_capture,value);
+    if (!error && command==MD_BUFFER_PIDFD_SENT) {
+        error=task_capture_input_sent(t,&t->descriptors.pidfd_capture,value,&t->descriptors.order,
+            (int)t->execution.request.args[0],pidfd_capture_private);
+        if (error==MD_OPERATION_PENDING) return;
+    }
     if (!error && command==MD_BUFFER_PIDFD_OBSERVED)
         error=md_fd_capture_observed(&t->descriptors.pidfd_capture,t->resources.files,&frame->capture);
     if (!error) error=md_fd_capture_progress(&t->descriptors.pidfd_capture,t->resources.files,t->tgid,1,&frame->capture);
     if (error>0) { buffer_reply(t,error); return; }
-    pid_t native=0;
     struct md_received_fds *captured=error ? NULL : md_fd_capture_take(&t->descriptors.pidfd_capture);
-    if (!error) error=!captured || captured->count!=1 ? -EPROTO : md_pid_descriptor_read(captured->fds[0],&native);
     md_fd_capture_cancel(&t->descriptors.pidfd_capture);
-    pidfd_result(t,NULL,native,error);
-    md_received_fds_release(captured);
+    pidfd_capture_finish(t,captured,error);
 }
 
 static void pidfd_begin(struct thread *t) {
@@ -1745,10 +1821,7 @@ static void pidfd_begin(struct thread *t) {
     struct md_received_fds *captured=NULL;
     int ready=fd_capture_ordered(t,&t->descriptors.order,&number,1,&captured);
     if (ready) {
-        pid_t native=0;
-        int error=ready<0 ? ready : md_pid_descriptor_read(captured->fds[0],&native);
-        pidfd_result(t,NULL,native,error);
-        md_received_fds_release(captured);
+        pidfd_capture_finish(t,captured,ready<0 ? ready : 0);
         return;
     }
     pidfd_capture_step(t,MD_BUFFER_PIDFD_READY,0);

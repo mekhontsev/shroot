@@ -2,6 +2,7 @@
 #include "kernel_clone.h"
 #include "fd_return.h"
 #include "fd_channel.h"
+#include "fd_cleanup.h"
 #include "fs_mount_internal.h"
 #include <assert.h>
 #include <dirent.h>
@@ -74,8 +75,7 @@ static unsigned descriptors(void) {
 struct capture { int channel, tid; pid_t owner; };
 static int capture_directory(void *opaque) {
     struct capture *c=opaque;
-    if (c->channel) assert(!syscall(SYS_close_range,0,c->channel-1,0));
-    assert(!syscall(SYS_close_range,c->channel+1,~0U,0));
+    assert(!md_close_fds_except(0,&c->channel,1,MD_FD_CLEANUP_RANGES));
     char path[64]; snprintf(path,sizeof(path),"/proc/%d/fd",c->owner);
     int fd=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
     send_fds(c->channel,fd,1);

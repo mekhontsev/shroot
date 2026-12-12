@@ -6,6 +6,7 @@
 #include "fd_client.h"
 #include "guest_execution.h"
 #include "fd_filter.h"
+#include "fs_buffer.h"
 #include "watch_calls.h"
 #include "interception.h"
 #include "proc_control.h"
@@ -24,8 +25,9 @@ long md_descriptor_duplicate(const struct md_fs *fs, long nr, const unsigned lon
     if (nr==SYS_fcntl && command!=F_DUPFD && command!=F_DUPFD_CLOEXEC)
         return md_raw(nr,a[0],a[1],a[2],a[3],a[4],a[5]);
     unsigned required;
+    void *buffer=NULL;
     if (nr==SYS_pidfd_getfd) {
-        long prepared=md_pidfd_copy_begin(a);
+        long prepared=md_pidfd_copy_begin(a,&buffer);
         if (prepared<0) return prepared;
         required=(unsigned)prepared;
     } else for (;;) {
@@ -50,6 +52,24 @@ long md_descriptor_duplicate(const struct md_fs *fs, long nr, const unsigned lon
         result=md_fd_filter_arm_mask(required,(int)a[1]);
     } else if (nr!=SYS_dup3) result=md_fd_filter_before_allocation(required);
     if (!result) result=md_guest_native_call(nr,a);
+    if (buffer && result==-ENOSYS) {
+        result=md_guest_buffer_control(MD_BUFFER_PIDFD_EXPORT,0,0);
+        if (result==MD_PIDFD_LOCAL_DUP) {
+            unsigned long args[6]={a[1],F_DUPFD_CLOEXEC,0};
+            result=md_guest_native_call(SYS_fcntl,args);
+        } else if (!result) {
+            /* The source description and its origin are now independent of
+             * both tables. Delivery owns its own ordered destination turn. */
+            result=md_fd_control(MD_FD_DUPLICATE_END,0,0,0);
+            if (!result) result=md_adapter_receive_fd(buffer,O_CLOEXEC,MD_FS_BUFFER_RIGHTS_BEGIN);
+            if (result>=0) {
+                long error=md_fd_filter_arm_mask(required,(int)result);
+                if (error) { RAW1(close,result); result=error; }
+            }
+            md_adapter_buffer_release();
+            return result;
+        }
+    }
     if (result>=0 && nr!=SYS_dup3) {
         long activation=md_fd_filter_arm_mask(required,(int)result);
         if (activation) {
@@ -58,6 +78,7 @@ long md_descriptor_duplicate(const struct md_fs *fs, long nr, const unsigned lon
         }
     }
     long released=md_fd_control(MD_FD_DUPLICATE_END,0,0,0);
+    if (buffer) md_adapter_buffer_release();
     return result<0 ? result : released<0 ? released : result;
 }
 long md_descriptor_pair(long nr, const unsigned long *a) {

@@ -57,10 +57,10 @@ int md_task_call_begin(struct md_task_call *,long (*trace)(int,pid_t,void *,void
  * A restored restart exit has a pending synthetic interrupt, owned by the
  * enclosing dispatcher after completion or consumed by again(). */
 int md_task_call_event(struct md_task_call *,int status);
-/* A sequence owner may collect a noninterruptible result at its borrowed exit,
+/* A sequence owner may collect a completed result at its shielded exit,
  * retaining the original registers/mask until another effect or finish().
  * It must not resume the actor, release admission or lend it to another owner
- * before finish() completes. Interruptible/restarted effects restore normally. */
+ * before finish() completes. Interrupted/restarted effects restore normally. */
 int md_task_call_collect(struct md_task_call *,int status);
 /* 1 is already restored; 0 requires event() until restoration completes.
  * Neither collection nor restoration repeats the completed native effect. */

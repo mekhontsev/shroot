@@ -24,6 +24,9 @@ _Static_assert(offsetof(struct md_statx,stx_mnt_id)==144, "Linux statx mount ID 
 #ifndef STATX_BASIC_STATS
 #define STATX_BASIC_STATS 0x000007ffU
 #endif
+#ifndef STATX_TYPE
+#define STATX_TYPE 0x00000001U
+#endif
 #ifndef STATX_INO
 #define STATX_INO 0x00000100U
 #endif

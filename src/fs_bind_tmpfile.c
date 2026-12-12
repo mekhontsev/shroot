@@ -2,6 +2,7 @@
 #include "fs_mount_internal.h"
 #include "host_open.h"
 #include "inode_internal.h"
+#include "pinned_mount.h"
 #include "temporary_directory.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -34,7 +35,15 @@ static int compatible(int reference,int fd) {
     struct md_statx a,b;
     if (syscall(SYS_statx,reference,"",AT_EMPTY_PATH,STATX_BASIC_STATS|STATX_MNT_ID,&a)
             || syscall(SYS_statx,fd,"",AT_EMPTY_PATH,STATX_BASIC_STATS|STATX_MNT_ID,&b)) return -errno;
-    if (!(a.stx_mask&b.stx_mask&STATX_MNT_ID) || a.stx_mnt_id!=b.stx_mnt_id
+    /* STATX_TYPE | STATX_MODE | STATX_UID | STATX_GID, including on libcs
+     * without the individual Linux statx field definitions. */
+    const unsigned creation_fields=0x1b;
+    if ((a.stx_mask&b.stx_mask&creation_fields)!=creation_fields) return -EOPNOTSUPP;
+    uint64_t source=0,target=0;
+    int error=md_pinned_mount_id(reference,&a,&source);
+    if (!error) error=md_pinned_mount_id(fd,&b,&target);
+    if (error) return error;
+    if (!source || source!=target
             || a.stx_uid!=b.stx_uid || a.stx_gid!=b.stx_gid || a.stx_mode!=b.stx_mode
             || !same_attribute(reference,fd,"security.selinux")
             || !same_attribute(reference,fd,"system.posix_acl_access")) return -EOPNOTSUPP;

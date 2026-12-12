@@ -118,7 +118,8 @@ static void prepare(char *const argv[]) {
     }
 }
 static void import_store(const char *store) {
-    prepare((char *[]){RUNTIME("service"),"--import","/work",(char *)store,NULL});
+    /* Keep the fixture's directory search permissions across guest UID changes. */
+    prepare((char *[]){RUNTIME("service"),"--import","/work",(char *)store,"--preserve-ownership",NULL});
 }
 static void run_argv(void) {
     FILE *f=fopen("/runtime.argv","rb"); assert(f);

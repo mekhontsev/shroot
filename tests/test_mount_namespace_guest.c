@@ -47,6 +47,7 @@ static void fdinfo_path_matches(int fd,const char *name) {
         fprintf(stderr,"%s: mnt_id=%" PRIu64 " (%u), ino=%" PRIu64 " (%u); expected %" PRIu64 ":%" PRIu64 "\n",
             name,mount,mounts,inode,inodes,(uint64_t)st.stx_mnt_id,(uint64_t)st.stx_ino);
     assert(mounts==1 && inodes==1);
+    assert((st.stx_mask&STATX_INO) && (!mount || (st.stx_mask&STATX_MNT_ID)));
     assert(mount==st.stx_mnt_id && inode==st.stx_ino);
 }
 static void fdinfo_matches(int fd) {
@@ -189,7 +190,9 @@ static void binding(void) {
     assert(mount("/tmp/source","/tmp/target",NULL,MS_BIND|(1U<<31),NULL)<0 && errno==EINVAL);
     assert(!mount("/tmp/source","/tmp/target",NULL,MS_BIND|MS_SHARED|MS_PRIVATE|MS_RDONLY|MS_MOVE,NULL));
     value=open("/tmp/target/value",O_RDWR); assert(value>=0); close(value);
-    FILE *mounts=fopen("/proc/self/mountinfo","re"); assert(mounts);
+    FILE *mounts=fopen("/proc/self/mountinfo","re");
+    if (!mounts) fprintf(stderr,"bind: open /proc/self/mountinfo errno=%d\n",errno);
+    assert(mounts);
     char mountline[2048]; int found=0;
     while (fgets(mountline,sizeof(mountline),mounts)) if (strstr(mountline," /tmp/target ")) {
         assert(!strstr(mountline," shared:") && !strstr(mountline," master:")); ++found;
@@ -613,7 +616,9 @@ static int retired_proc_target(void *argument) {
 }
 static void check_table_descriptor(int fd,const char *table,long long position) {
     struct stat st;
-    assert(!fstat(fd,&st) && S_ISREG(st.st_mode) && !isatty(fd));
+    int rc=fstat(fd,&st);
+    if (rc) fprintf(stderr,"%s slot=%d pos=%lld: fstat errno=%d\n",table,fd,position,errno);
+    assert(!rc && S_ISREG(st.st_mode) && !isatty(fd));
     struct termios2 term;
     int group;
     assert(ioctl(fd,TCGETS2,&term)==-1 && errno==ENOTTY);
@@ -632,18 +637,29 @@ static void check_table_descriptor(int fd,const char *table,long long position) 
     assert(lseek(fd,0,SEEK_CUR)==position);
     snprintf(name,sizeof(name),"/proc/self/fdinfo/%d",fd);
     int info=open(name,O_RDONLY);
+    if (info<0) fprintf(stderr,"%s slot=%d pos=%lld: open %s errno=%d\n",table,fd,position,name,errno);
     assert(info>=0);
     n=read(info,text,sizeof(text)-1);
+    int error=n<0 ? errno : 0;
+    text[n>0 ? n : 0]=0;
+    long long pos;
+    unsigned long flags;
+    int fields=sscanf(text,"pos: %lld\nflags: %lo",&pos,&flags);
+    const char *ino=strstr(text,"\nino:");
+    if (n<=0 || fields!=2 || !ino) {
+        struct stat meta={0};
+        int stat_error=fstat(info,&meta) ? errno : 0;
+        fprintf(stderr,"%s slot=%d pos=%lld mode=%#o ino=%ju: read %s fd=%d n=%zd errno=%d "
+                "fstat_errno=%d mode=%#o ino=%ju size=%jd text='%s'\n",
+                table,fd,position,(unsigned)st.st_mode,(uintmax_t)st.st_ino,name,info,n,error,
+                stat_error,(unsigned)meta.st_mode,(uintmax_t)meta.st_ino,(intmax_t)meta.st_size,text);
+    }
     assert(n>0);
-    text[n]=0;
     close(info);
     int status=fcntl(fd,F_GETFL),descriptor=fcntl(fd,F_GETFD);
     assert(status>=0 && descriptor>=0 && (status&O_ACCMODE)==O_RDONLY);
-    long long pos;
-    unsigned long flags;
-    assert(sscanf(text,"pos: %lld\nflags: %lo",&pos,&flags)==2);
+    assert(fields==2);
     assert(pos==position && flags==((unsigned long)status|(descriptor&FD_CLOEXEC ? O_CLOEXEC : 0)));
-    const char *ino=strstr(text,"\nino:");
     assert(ino && strtoull(ino+5,NULL,10)==st.st_ino);
     assert(!strstr(text,"tty-index:") && !strstr(text,"scm_fds:"));
 }
@@ -652,7 +668,9 @@ void test_mount_monitor_guest(void) {
     assert(!mkdir(target,0700));
     open_tree_flags(target);
     int table=open("/proc/self/mountinfo",O_RDONLY|O_CLOEXEC);
+    if (table<0) fprintf(stderr,"mount monitor: open /proc/self/mountinfo errno=%d\n",errno);
     int alias=open("/proc/self/mounts",O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    if (alias<0) fprintf(stderr,"mount monitor: open /proc/self/mounts errno=%d\n",errno);
     int inner=epoll_create1(EPOLL_CLOEXEC),outer=epoll_create1(EPOLL_CLOEXEC);
     int priority=epoll_create1(EPOLL_CLOEXEC);
     assert(table>=0 && alias>=0 && inner>=0 && outer>=0 && priority>=0);

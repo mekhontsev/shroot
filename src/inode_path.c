@@ -343,21 +343,26 @@ int mdi_dentry_move(struct md_inode_store *s,uint64_t id,const char *parent,cons
     if (!r && sqlite3_changes(s->db)!=1) r=-ESTALE;
     sqlite3_finalize(q); return r;
 }
-int md_inode_dentry_path(struct md_inode_store *s,int fd,uint64_t id,int native_birth,char *out,size_t size) {
-    if (!out) return -EFAULT;
-    if (!size) return -ERANGE;
-    if (!id && !native_birth) return md_inode_path(s,fd,out,size);
-    int r=mdi_begin(s,0);
-    if (r) return r;
-    struct mdi_node node={0};
-    r=mdi_fd(s,fd,&node);
-    if (!r && (node.native || node.kind==S_IFDIR)) return mdi_finish(s,mdi_node_path(s,&node,out,size));
+static int display_location(struct md_inode_store *s,const struct mdi_location *loc,int deleted,
+        char *out,size_t size) {
+    int r=mdi_location_path(s,loc,out,size);
+    if (!r && deleted) {
+        size_t length=strlen(out);
+        if (length+sizeof(" (deleted)")>size) return -ERANGE;
+        memcpy(out+length," (deleted)",sizeof(" (deleted)"));
+    }
+    return r;
+}
+static int dentry_path(struct md_inode_store *s,const struct mdi_node *node,uint64_t id,
+        int native_birth,char *out,size_t size) {
+    if (node->native || node->kind==S_IFDIR || (!id && !native_birth))
+        return mdi_node_path(s,node,out,size);
     enum mdi_query slot=id ? MDI_DENTRY_PATH : MDI_DENTRY_BIRTH;
     sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_query_acquire(s,slot,&q);
+    int r=mdi_query_acquire(s,slot,&q);
     if (!r && id) r=mdi_sql_error(sqlite3_bind_int64(q,1,(sqlite3_int64)id));
-    if (!r) r=mdi_bind_id(q,2,node.id);
-    struct mdi_location loc={.node=node};
+    if (!r) r=mdi_bind_id(q,2,node->id);
+    struct mdi_location loc={.node=*node};
     int deleted=0;
     char parent[33];
     if (!r) {
@@ -375,13 +380,51 @@ int md_inode_dentry_path(struct md_inode_store *s,int fd,uint64_t id,int native_
     }
     r=mdi_query_release(q,r);
     if (!r) r=mdi_node(s,parent,&loc.parent);
-    if (!r) r=mdi_location_path(s,&loc,out,size);
-    if (!r && deleted) {
-        size_t length=strlen(out);
-        if (length+sizeof(" (deleted)")>size) r=-ERANGE;
-        else memcpy(out+length," (deleted)",sizeof(" (deleted)"));
-    }
+    return r ? r : display_location(s,&loc,deleted,out,size);
+}
+int md_inode_dentry_path(struct md_inode_store *s,int fd,uint64_t id,int native_birth,char *out,size_t size) {
+    if (!out) return -EFAULT;
+    if (!size) return -ERANGE;
+    if (!id && !native_birth) return md_inode_path(s,fd,out,size);
+    int r=mdi_begin(s,0);
+    if (r) return r;
+    struct mdi_node node;
+    r=mdi_fd(s,fd,&node);
+    if (!r) r=dentry_path(s,&node,id,native_birth,out,size);
     return mdi_finish(s,r);
+}
+int mdi_observe_regular(struct md_inode_store *s,const struct stat *physical,const char *link,
+        uint64_t dentry,int native_birth,char *out,size_t size,uint64_t *logical_inode) {
+    if (!physical || (!out && !logical_inode)) return -EINVAL;
+    if (!S_ISREG(physical->st_mode)) return -EXDEV;
+    if (out && !size) return -ERANGE;
+    int r=mdi_begin(s,0);
+    if (r) return r;
+    /* A promoted leaf keeps its birth dentry, but the catalogue now owns
+     * its logical identity even for an older, still open backing. */
+    struct mdi_node node;
+    uint64_t inode=physical->st_ino;
+    r=mdi_descriptor_node(s,physical,&node);
+    if (!r) {
+        if (node.kind!=S_IFREG) r=-EXDEV;
+        else {
+            inode=node.logical_inode;
+            if (out) r=dentry_path(s,&node,dentry,native_birth,out,size);
+        }
+    } else if (r==-EXDEV && !dentry && physical->st_nlink<=1) {
+        if (!out && native_birth) r=0;
+        else if (out && link) {
+            struct mdi_location loc={.node.kind=S_IFREG};
+            r=mdi_leaf_link(s,physical,link,&loc.parent,loc.node.backing);
+            if (!r) {
+                strcpy(loc.name,strchr(loc.node.backing,'/')+1);
+                r=display_location(s,&loc,!physical->st_nlink,out,size);
+            }
+        }
+    }
+    r=mdi_finish(s,r);
+    if (!r && logical_inode) *logical_inode=inode;
+    return r;
 }
 int mdi_node_path(struct md_inode_store *s, const struct mdi_node *source, char *out, size_t size) {
     struct mdi_node node = *source;
@@ -396,12 +439,7 @@ int mdi_node_path(struct md_inode_store *s, const struct mdi_node *source, char 
         r=path_name(s,&node,&name);
         if (!r && name.ambiguous) r=-ENOTSUP;
         if (!r) { strcpy(location.name,name.name); r=mdi_node(s,name.parent,&location.parent); }
-        if (!r) r = mdi_location_path(s, &location, out, size);
-        if (!r && !node.links) {
-            size_t length = strlen(out);
-            if (length + sizeof(" (deleted)") > size) r = -ERANGE;
-            else memcpy(out + length, " (deleted)", sizeof(" (deleted)"));
-        }
+        if (!r) r=display_location(s,&location,!node.links,out,size);
     }
     return r;
 }

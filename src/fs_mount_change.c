@@ -36,22 +36,25 @@ static int bind_source(const struct md_fs_request *q,unsigned index) {
     return q->operation==MD_FS_OPEN_TREE ? !!(q->mode&OPEN_TREE_CLONE)
         : index==1 && q->mode==MD_FS_MOUNT_BIND;
 }
-static int inherited_endpoint(const struct md_fs_request *q,unsigned index) {
-    const struct md_fs_anchor *origin=q->origin[index];
-    if (!q->path[index] || *q->path[index] || (origin && origin->view)) return 0;
-    if (bind_source(q,index)) return !q->control.ops;
-    if (origin) return 0;
-    if (q->operation==MD_FS_OPEN_TREE) return !q->control.ops;
+static int descriptor_endpoint(const struct md_fs_request *q,unsigned index) {
+    if (!q->path[index] || *q->path[index]) return 0;
+    if (q->operation==MD_FS_OPEN_TREE || bind_source(q,index)) return !q->control.ops;
     if (q->mode==MD_FS_MOUNT_PIVOT) return index==1;
     /* A policy change, removal or move source consumes no new endpoint. */
     return !index && q->mode!=MD_FS_MOUNT_SETATTR && q->mode!=MD_FS_MOUNT_REMOUNT
         && q->mode!=MD_FS_MOUNT_PROPAGATION && q->mode!=MD_FS_MOUNT_UMOUNT;
 }
+static int inherited_endpoint(const struct md_fs_request *q,unsigned index) {
+    const struct md_fs_anchor *origin=q->origin[index];
+    return (!origin || (!origin->view && bind_source(q,index))) && descriptor_endpoint(q,index);
+}
 static int descriptor_operand(struct md_filesystem *fs,const struct md_fs_request *q,unsigned index,
         struct md_view_location *out) {
     int fd=q->directory[index];
     const struct md_fs_anchor *origin=q->origin[index];
-    if (!inherited_endpoint(q,index) || (origin && origin->independent_path && fd==origin->fd))
+    /* A slot can prove placement without owning a path. Never make its
+     * supplied data description the durable source or covered endpoint. */
+    if (!descriptor_endpoint(q,index) || (origin && fd==origin->fd && (origin->view || origin->independent_path)))
         return md_view_descriptor(fs,fd,origin,out);
 
     /* Only a bind source can introduce an unknown external object. */

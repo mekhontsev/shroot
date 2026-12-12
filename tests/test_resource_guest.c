@@ -8,6 +8,7 @@
 #include "linux_abi.h"
 #include <assert.h>
 #include <asm/hwcap.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include "../src/statx_abi.h"
@@ -405,6 +406,23 @@ static void range_private_budget(void) {
     }
     puts("PASS private FD range: original flags and private split with no guest address space");
 }
+struct close_batch { const int *fds; int count; unsigned flags; };
+static void check_close_batch(const struct close_batch *b,int closed) {
+    for (int i=0;i<b->count;++i) {
+        int flags=fcntl(b->fds[i],F_GETFD);
+        if (i>0 && i<b->count-1 && (closed || !(i%32))) assert(flags==-1 && errno==EBADF);
+        else assert(flags==(i%3==1 ? FD_CLOEXEC : 0));
+    }
+}
+static int close_batch_child(void *arg) {
+    const struct close_batch *b=arg;
+    assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){0,0}));
+    long result=syscall(SYS_close_range,(unsigned)b->fds[1],(unsigned)b->fds[b->count-2],b->flags);
+    if (result) fprintf(stderr,"plain close_range flags=%#x errno=%d\n",b->flags,errno);
+    assert(!result);
+    check_close_batch(b,1);
+    return 0;
+}
 static void range_batch(void) {
     enum { COUNT=150 };
     int fds[COUNT];
@@ -429,9 +447,22 @@ static void range_batch(void) {
     }
     for (int i=0;i<COUNT;++i) {
         assert(fcntl(fds[i],F_GETFD)==(i%3==1 ? FD_CLOEXEC : 0));
-        assert(!close(fds[i]));
+        if (i && !(i%32)) assert(!close(fds[i]));
     }
+    /* Four holes leave 144 live slots inside the inclusive bounds. Split
+     * first so the same shared table can then exercise ordinary close. */
+    void *stack=malloc(65536); assert(stack);
+    const unsigned flags[]={CLOSE_RANGE_UNSHARE,0};
+    for (unsigned i=0;i<2;++i) {
+        struct close_batch batch={fds,COUNT,flags[i]};
+        pid_t child=md_test_clone(close_batch_child,(char *)stack+65536,CLONE_FILES|SIGCHLD,&batch);
+        assert(child>0); reap(child);
+        check_close_batch(&batch,!flags[i]);
+    }
+    free(stack);
+    assert(!close(fds[0]) && !close(fds[COUNT-1]));
     puts("PASS private range: 150 slots above a zero hard limit, finite boundaries and UNSHARE");
+    puts("PASS plain close_range: 144 live slots, holes, zero hard limit, shared close and private split");
 }
 struct shared_range { int low,high,beyond; unsigned flags; };
 enum fork_source { FORK_NATIVE, FORK_TYPED_EARLY, FORK_TYPED_LATE };
@@ -1449,9 +1480,50 @@ static uint64_t custody_cookie(int fd) {
     int type=0; socklen_t size=sizeof(type);
     assert(!getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&size) && type==SOCK_SEQPACKET);
     assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && fcntl(fd,F_GETFL)==(O_RDWR|O_NONBLOCK));
+    /* A temporary inbox and its accepted endpoint have a bound local name.
+     * The channel endpoint is unnamed; its credential-receiving peer can
+     * have a kernel-assigned abstract name. */
+    struct sockaddr_un addr;
+    size=sizeof(addr);
+    assert(!getsockname(fd,(struct sockaddr *)&addr,&size) && addr.sun_family==AF_UNIX
+        && size==offsetof(struct sockaddr_un,sun_path));
+    size=sizeof(addr);
+    assert(!getpeername(fd,(struct sockaddr *)&addr,&size) && addr.sun_family==AF_UNIX);
     uint64_t cookie=0; size=sizeof(cookie);
     assert(!getsockopt(fd,SOL_SOCKET,SO_COOKIE,&cookie,&size) && size==sizeof(cookie) && cookie);
     return cookie;
+}
+struct custody_table { int flags[256]; };
+static int custody_flags(int fd) {
+    int flags=fcntl(fd,F_GETFD);
+    assert(flags>=0 || errno==EBADF);
+    return flags;
+}
+static void custody_snapshot(struct custody_table *table) {
+    for (unsigned i=0;i<sizeof(table->flags)/sizeof(*table->flags);++i)
+        table->flags[i]=custody_flags((int)i);
+}
+/* A successful transfer can establish one table-owned channel. Once observed,
+ * the number, cookie and flags must survive reuse and the sender's exit. */
+static void custody_check(const struct custody_table *table,struct custody_transport *transport,int admit) {
+    for (unsigned i=0;i<sizeof(table->flags)/sizeof(*table->flags);++i) {
+        int flags=custody_flags((int)i);
+        if (table->flags[i]<0 && flags>=0 && (int)i!=transport->fd) {
+            if (!admit || transport->fd>=0)
+                fprintf(stderr,"unexpected custody fd=%u flags=%#x channel=%d\n",i,flags,transport->fd);
+            assert(admit && transport->fd<0);
+            transport->cookie=custody_cookie((int)i);
+            transport->fd=(int)i;
+        }
+        if ((int)i!=transport->fd) assert(flags==table->flags[i]);
+    }
+    if (transport->fd>=0) assert(custody_cookie(transport->fd)==transport->cookie);
+}
+static void custody_release(const struct custody_table *table,struct custody_transport *transport) {
+    if (transport->fd<0) return;
+    assert(!close(transport->fd));
+    transport->fd=-1;
+    custody_check(table,transport,0);
 }
 static void rpc_cwd(int protected) {
     int base=open(".",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(base>=0);
@@ -1518,15 +1590,15 @@ static int custody_child(void *argument) {
     else syscall(c->call,-1,NULL,0);
     assert(!"denied application operation returned"); return 99;
 }
-static unsigned terminal_custody(int guest, int protected, int call, int explicit_base, int nofollow,
+static void terminal_custody(int guest, int protected, int call, int explicit_base, int nofollow,
         struct custody_transport *transport) {
     int fd=open("custody-file",O_RDWR|O_CREAT|O_TRUNC|O_CLOEXEC,0600);
     assert(fd>=0 && fd<256 && !close(fd));
     int base=explicit_base ? open(".",O_PATH|O_DIRECTORY|O_CLOEXEC) : AT_FDCWD;
     assert(base==AT_FDCWD || base>=0);
     int ready[2],release[2]; assert(!pipe2(ready,O_CLOEXEC) && !pipe2(release,O_CLOEXEC));
-    int before[256];
-    for (unsigned i=0;i<256;++i) before[i]=fcntl((int)i,F_GETFD);
+    struct custody_table before;
+    custody_snapshot(&before);
     if (transport->fd>=0) assert(custody_cookie(transport->fd)==transport->cookie);
     void *stack=malloc(1024*1024); assert(stack);
     struct custody_context context={getpid(),protected,call,base,
@@ -1536,42 +1608,19 @@ static unsigned terminal_custody(int guest, int protected, int call, int explici
     /* EVENT_WAIT: successful open/close precedes the denial. A native-leaf
      * O_PATH result may admit one table-owned channel, not a child-owned FD. */
     get(ready[0]);
-    for (unsigned i=0;i<256;++i) {
-        int flags=fcntl((int)i,F_GETFD);
-        if (before[i]>=0) assert(flags==before[i]);
-        else if (flags>=0) {
-            assert(guest && nofollow && transport->fd<0);
-            transport->cookie=custody_cookie((int)i); transport->fd=(int)i;
-            before[i]=flags;
-        }
-    }
+    custody_check(&before,transport,guest && nofollow);
     put(release[1]);
     int status;
     /* EVENT_WAIT: exact child termination precedes inspection of its surviving
      * shared FD table. The fixture alarm is a failure bound, not a settling delay. */
     assert(waitpid(child,&status,0)==child);
     assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
-    unsigned leaked=0;
-    for (unsigned i=0;i<256;++i) {
-        int flags=fcntl((int)i,F_GETFD);
-        if (before[i]>=0) assert(flags==before[i]);
-        else if (flags>=0) {
-            int type=0; socklen_t size=sizeof(type);
-            int result=getsockopt((int)i,SOL_SOCKET,SO_TYPE,&type,&size);
-            int error=result<0 ? errno : 0;
-            printf("PROBE retained private fd=%u flags=%#x status=%#x socketType=%d socketErrno=%d\n",
-                i,flags,fcntl((int)i,F_GETFL),type,error);
-            ++leaked;
-            assert(!close((int)i));
-        }
-    }
-    if (transport->fd>=0) assert(custody_cookie(transport->fd)==transport->cookie);
+    custody_check(&before,transport,0);
     for (unsigned i=0;i<2;++i) assert(!close(ready[i]) && !close(release[i]));
     if (base>=0) assert(!close(base));
     free(stack); assert(!unlink("custody-file"));
-    printf("%s terminal RPC custody protected=%d call=%d explicitBase=%d nofollow=%d channel=%d leaked=%u\n",
-        leaked ? "FAIL" : "PASS",protected,call,explicit_base,nofollow,transport->fd>=0,leaked);
-    return leaked;
+    printf("PASS terminal RPC custody protected=%d call=%d explicitBase=%d nofollow=%d channel=%d\n",
+        protected,call,explicit_base,nofollow,transport->fd>=0);
 }
 static void buffer_cwd_calls(const char *expected, int protected) {
     if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
@@ -2006,7 +2055,35 @@ static void buffer_data(void) {
     assert(!close(directory) && !close(duplicate) && !close(separate));
     puts("PASS buffered data inputs: socket identities, watch registration and shared directory seeks without guest RPC or free FD slots");
 }
+static void directory_closefrom(void) {
+    /* A closefrom implementation may rewind after closing each batch.
+     * Enumerating descriptors must not keep adding new ones to the table. */
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        int extra=dup(STDERR_FILENO); assert(extra>=3);
+        DIR *dir=opendir("/proc/self/fd"); assert(dir);
+        int found=0;
+        for (int pass=0;pass<2;++pass) {
+            struct dirent *entry;
+            errno=0;
+            while ((entry=readdir(dir))) {
+                if (entry->d_name[0]=='.') continue;
+                int fd=atoi(entry->d_name);
+                if (fd<3 || fd==dirfd(dir)) continue;
+                assert(!pass && !close(fd));
+                found|=fd==extra;
+                errno=0;
+            }
+            assert(!errno);
+            if (!pass) rewinddir(dir);
+        }
+        assert(found && !closedir(dir));
+        _exit(0);
+    }
+    reap(child);
+}
 static void buffer_directory(void) {
+    directory_closefrom();
     assert(!mkdir("cursor",0700) && !chdir("cursor"));
     for (unsigned i=0;i<32;++i) {
         char path[16]; snprintf(path,sizeof(path),"n%02u",i);
@@ -2335,6 +2412,14 @@ static void retained_root_open(void) {
     assert(anchor>=0 && !chroot("/proc/self/fdinfo"));
     struct stat expected,actual;
     assert(!fstat(anchor,&expected));
+    /* A failed copy consumes nothing. Each successful call advances the
+     * retained proc directory exactly once, including through its alias. */
+    int alias=dup(anchor); assert(alias>=0);
+    char entry[24];
+    assert(syscall(SYS_getdents64,anchor,(void *)1,sizeof(entry))==-1 && errno==EFAULT);
+    assert(syscall(SYS_getdents64,alias,entry,sizeof(entry))==24 && !memcmp(entry+19,".",2));
+    assert(syscall(SYS_getdents64,anchor,entry,sizeof(entry))==24 && !memcmp(entry+19,"..",3));
+    assert(!close(alias));
     for (unsigned i=0;i<4;++i) {
         int flags=O_DIRECTORY|O_RDONLY|(i&1 ? O_CLOEXEC : 0);
         int fd=openat(anchor,".",flags);
@@ -2449,6 +2534,26 @@ static void buffer_return(int guest) {
     free(stack); assert(!close(directory));
     puts("PASS protected return: O_PATH nofollow, forbidden RPC, exact 0/1 result slots, fork channel ordering and terminal receiver cleanup");
 }
+static int last_slot_writer(void *argument) {
+    int *p=argument;
+    assert(open("/proc/self/mountinfo",O_RDONLY|p[1])==p[0]);
+    return 0;
+}
+static void shared_last_slot(int last,int flags) {
+    /* A different owner of the table must see the published description
+     * after the opener exits, and may immediately reuse its number. */
+    int p[]={last,flags};
+    char *stack=malloc(65536); assert(stack);
+    pid_t pid=md_test_clone(last_slot_writer,stack+65536,CLONE_FILES|SIGCHLD,p);
+    assert(pid>0); reap(pid);
+    char first[32],again[32];
+    assert(fcntl(last,F_GETFD)==(flags ? FD_CLOEXEC : 0));
+    assert(read(last,first,sizeof(first))==sizeof(first) && lseek(last,0,SEEK_SET)==0);
+    assert(read(last,again,sizeof(again))==sizeof(again) && !memcmp(first,again,sizeof(first)));
+    assert(!close(last) && fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0)==last);
+    assert(!close(last));
+    free(stack);
+}
 static void buffer_descriptors(void) {
     for (int protected=0;protected<2;++protected) for (int slots=0;slots<2;++slots)
         for (int cloexec=0;cloexec<2;++cloexec) {
@@ -2456,7 +2561,9 @@ static void buffer_descriptors(void) {
             if (!child) {
                 if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
                 struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-                limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
+                limit.rlim_cur=64;
+                if (protected) limit.rlim_max=limit.rlim_cur;
+                assert(!setrlimit(RLIMIT_NOFILE,&limit));
                 int last=-1,fd;
                 while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) last=fd;
                 assert(errno==EMFILE && last>=0);
@@ -2491,9 +2598,12 @@ static void buffer_descriptors(void) {
                     assert(lseek(fd,0,SEEK_SET)==0 && read(fd,again,sizeof(again))==sizeof(again));
                     assert(!memcmp(first,again,sizeof(first)) && !close(fd));
                 }
+                if (slots) shared_last_slot(last,cloexec ? O_CLOEXEC : 0);
                 _exit(0);
             }
             reap(child);
+            /* A reaped child proves this entire descriptor series finished. */
+            alarm(40);
         }
     puts("PASS buffered descriptors: protected receivers, executable images, exact 0/1 FD slots, flags, data and seek without RPC");
 }
@@ -2577,10 +2687,13 @@ static void foreign_image_reads(int guest) {
 static int exec_custody(int guest, int proc) {
     if (proc==1) foreign_image_reads(guest);
     void *stack=malloc(1024*1024); assert(stack);
-    unsigned leaked=0;
-    for (int scenario=proc==2 ? 5 : proc ? 3 : 0;scenario<(proc==2 ? 6 : proc ? 5 : 3);++scenario)
-        for (int protected=0;protected<2;++protected) {
-        unsigned char before[256]; export_fds(before);
+    struct custody_table before;
+    custody_snapshot(&before);
+    struct custody_transport transport={.fd=-1};
+    int create=proc==2;
+    for (int scenario=create ? 5 : proc ? 3 : 0;scenario<(create ? 6 : proc ? 5 : 3);++scenario)
+    for (int pass=0;pass<=(guest && create);++pass)
+    for (int protected=0;protected<2;++protected) {
         struct exec_custody_case test={protected,scenario};
         pid_t child=md_test_clone(exec_custody_child,(char *)stack+1024*1024,CLONE_FILES|SIGCHLD,&test); assert(child>=0);
         int status;
@@ -2591,23 +2704,16 @@ static int exec_custody(int guest, int proc) {
             printf("OBS proc custody scenario=%d protected=%d guest=%d status=%#x\n",scenario,protected,guest,status);
         int native_denied=!guest && scenario==4 && protected && WIFEXITED(status) && WEXITSTATUS(status)==EACCES;
         if (native_denied) puts("UNAVAILABLE native nondumpable auxv open: EACCES; guest coverage remains required");
-        else if (guest && (!scenario || proc)) assert((WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS)
+        else if (guest && (!scenario || proc==1)) assert((WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS)
             || (WIFEXITED(status) && !WEXITSTATUS(status)));
         else assert(WIFEXITED(status) && !WEXITSTATUS(status));
-        for (unsigned i=0;i<sizeof(before);++i) {
-            int present=fcntl((int)i,F_GETFD)>=0;
-            if (before[i]) assert(present);
-            else if (present) {
-                printf("FAIL adapter private fd=%u protected=%d scenario=%d flags=%#x\n",
-                    i,protected,scenario,fcntl((int)i,F_GETFL));
-                ++leaked; assert(!close((int)i));
-            }
-        }
+        custody_check(&before,&transport,guest && create && !pass);
     }
+    int retained=transport.fd>=0;
+    custody_release(&before,&transport);
     free(stack);
-    printf("%s %s custody leaked=%u\n",leaked ? "FAIL" : "PASS",
-        proc==2 ? "umask" : proc ? "proc snapshot" : "exec preparation",leaked);
-    return !!leaked;
+    printf("PASS %s custody channel=%d\n",create ? "umask" : proc ? "proc snapshot" : "exec preparation",retained);
+    return 0;
 }
 static void forbid_rpc(void) {
     struct sock_filter filter[]={
@@ -2623,6 +2729,86 @@ static void forbid_rpc(void) {
     assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
 }
+static void proc_metadata_quota(void) {
+    /* SCM_RIGHTS charges the sender against all outstanding rights for its
+     * real UID. Keep a packet queued while the caller has a small soft limit. */
+    int pair[2]={socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0),socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0)};
+    assert(pair[0]>=0 && pair[1]>=0);
+    /* Select the receiving datagram socket by address on each send. */
+    struct sockaddr_un peer={.sun_family=AF_UNIX};
+    assert(!bind(pair[1],(struct sockaddr *)&peer,offsetof(struct sockaddr_un,sun_path)));
+    socklen_t address_size=sizeof(peer);
+    assert(!getsockname(pair[1],(struct sockaddr *)&peer,&address_size));
+    int watch[2]; assert(!pipe2(watch,O_NONBLOCK|O_CLOEXEC));
+    int rights[80];
+    for (unsigned i=0;i<sizeof(rights)/sizeof(*rights);++i) rights[i]=watch[1];
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(rights))]; } control={0};
+    char byte='x'; struct iovec v={&byte,1};
+    struct msghdr msg={.msg_name=&peer,.msg_namelen=address_size,.msg_iov=&v,.msg_iovlen=1,
+        .msg_control=control.bytes,.msg_controllen=sizeof(control)};
+    struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
+    struct rlimit original,low;
+    assert(!getrlimit(RLIMIT_NOFILE,&original)); low=original; low.rlim_cur=64;
+    h->cmsg_level=SOL_SOCKET; h->cmsg_type=SCM_RIGHTS; h->cmsg_len=CMSG_LEN(sizeof(int));
+    msg.msg_controllen=CMSG_SPACE(sizeof(int));
+    memcpy(CMSG_DATA(h),rights,sizeof(int));
+    /* Establish the route and its retained metadata before measuring the
+     * effect of this packet on the already running transport. */
+    assert(sendmsg(pair[0],&msg,MSG_DONTWAIT)==1);
+    assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==1);
+    /* Other processes with this real UID can already have rights queued.
+     * Find a working limit in steps smaller than our 80-right packet. */
+    for (;;) {
+        assert(!setrlimit(RLIMIT_NOFILE,&low));
+        if (sendmsg(pair[0],&msg,MSG_DONTWAIT)==1) break;
+        assert(errno==ETOOMANYREFS && original.rlim_cur>=64 && low.rlim_cur<=original.rlim_cur-64);
+        low.rlim_cur+=64;
+    }
+    assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==1);
+    assert(!setrlimit(RLIMIT_NOFILE,&original));
+    h->cmsg_len=CMSG_LEN(sizeof(rights)); msg.msg_controllen=sizeof(control);
+    memcpy(CMSG_DATA(h),rights,sizeof(rights));
+    assert(sendmsg(pair[0],&msg,MSG_DONTWAIT)==1);
+    assert(!close(watch[1]));
+    assert(read(watch[0],&byte,1)==-1 && errno==EAGAIN);
+    memcpy(CMSG_DATA(h),&watch[0],sizeof(int));
+    for (int protected=0;protected<2;++protected) {
+        pid_t child=fork(); assert(child>=0);
+        if (child) { reap(child); continue; }
+        if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
+        const char *names[]={"/proc/self/cmdline","/proc/self/auxv","/proc/self/mem"};
+        struct stat expected[sizeof(names)/sizeof(*names)];
+        for (size_t i=0;i<sizeof(names)/sizeof(*names);++i) assert(!stat(names[i],&expected[i]));
+        assert(!setrlimit(RLIMIT_NOFILE,&low));
+        msg.msg_controllen=CMSG_SPACE(sizeof(int));
+        h->cmsg_len=CMSG_LEN(sizeof(int));
+        ssize_t sent=sendmsg(pair[0],&msg,MSG_DONTWAIT);
+        if (sent!=-1 || errno!=ETOOMANYREFS)
+            fprintf(stderr,"in-flight control protected=%d sent=%zd errno=%d\n",protected,sent,sent<0 ? errno : 0);
+        assert(sent==-1 && errno==ETOOMANYREFS);
+        for (size_t i=0;i<sizeof(names)/sizeof(*names);++i) {
+            struct stat actual;
+            int r=stat(names[i],&actual);
+            if (r) fprintf(stderr,"metadata with queued rights: %s protected=%d errno=%d\n",names[i],protected,errno);
+            assert(!r && actual.st_dev==expected[i].st_dev && actual.st_ino==expected[i].st_ino
+                && actual.st_mode==expected[i].st_mode && actual.st_uid==expected[i].st_uid
+                && actual.st_gid==expected[i].st_gid);
+            assert(!access(names[i],F_OK));
+        }
+        _exit(0);
+    }
+    assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==1);
+    assert(read(watch[0],&byte,1)==0);
+    msg.msg_controllen=CMSG_SPACE(sizeof(int)); h->cmsg_len=CMSG_LEN(sizeof(int));
+    assert(!setrlimit(RLIMIT_NOFILE,&low));
+    ssize_t recovered=sendmsg(pair[0],&msg,MSG_DONTWAIT);
+    if (recovered!=1) fprintf(stderr,"send after queue release: limit=%llu errno=%d\n",
+        (unsigned long long)low.rlim_cur,errno);
+    assert(recovered==1);
+    assert(!setrlimit(RLIMIT_NOFILE,&original));
+    assert(!close(watch[0]) && !close(pair[0]) && !close(pair[1]));
+    puts("PASS proc metadata with queued rights");
+}
 static void proc_snapshot(int argc, char **argv) {
     if (argc==3) {
         char argument[32769];
@@ -2637,7 +2823,9 @@ static void proc_snapshot(int argc, char **argv) {
         size_t n=strlen(argv[i])+1; assert(size+n<sizeof(expected));
         memcpy(expected+size,argv[i],n); size+=n;
     }
-    unsigned baseline=export_fds(NULL);
+    struct custody_table before;
+    custody_snapshot(&before);
+    struct custody_transport transport={.fd=-1};
     for (int protected=0;protected<2;++protected) for (int slots=0;slots<2;++slots)
         for (int cloexec=0;cloexec<2;++cloexec) for (int path=0;path<2;++path) {
             pid_t child=fork(); assert(child>=0);
@@ -2658,7 +2846,11 @@ static void proc_snapshot(int argc, char **argv) {
                     assert(!fstat(fd,&snapshot) && S_ISREG(snapshot.st_mode));
                     if (path) {
                         /* O_PATH pins the proc inode, not the readable snapshot. */
-                        struct stat named; assert(!stat("/proc/self/cmdline",&named));
+                        struct stat named;
+                        int result=stat("/proc/self/cmdline",&named);
+                        if (result) fprintf(stderr,"proc path stat protected=%d fd=%d pass=%u errno=%d\n",
+                            protected,fd,i,errno);
+                        assert(!result);
                         assert(snapshot.st_size==0 && snapshot.st_dev==named.st_dev
                             && snapshot.st_ino==named.st_ino && snapshot.st_mode==named.st_mode);
                         assert(!fstatat(fd,"",&snapshot,AT_EMPTY_PATH) && snapshot.st_ino==named.st_ino);
@@ -2687,7 +2879,8 @@ static void proc_snapshot(int argc, char **argv) {
                 }
                 _exit(0);
             }
-            reap(child); assert(export_fds(NULL)==baseline);
+            reap(child); custody_check(&before,&transport,0);
+            alarm(40);
         }
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
     void *unreadable=(void *)(((uintptr_t)argv[3]+2*page)&~(page-1));
@@ -2696,11 +2889,16 @@ static void proc_snapshot(int argc, char **argv) {
         int fd=open("/proc/self/cmdline",O_RDONLY);
         int error=errno;
         assert(!mprotect(unreadable,page,PROT_READ|PROT_WRITE));
-        assert(fd==-1 && error==EFAULT && export_fds(NULL)==baseline);
+        assert(fd==-1 && error==EFAULT);
+        custody_check(&before,&transport,0);
     }
-    int fd=open("/proc/self/cmdline",O_RDONLY);
-    assert(fd>=0 && read(fd,actual,sizeof(actual))==(ssize_t)size && !memcmp(actual,expected,size));
-    assert(!close(fd) && export_fds(NULL)==baseline);
+    for (unsigned pass=0;pass<2;++pass) {
+        int fd=open("/proc/self/cmdline",O_RDONLY);
+        assert(fd>=0 && read(fd,actual,sizeof(actual))==(ssize_t)size && !memcmp(actual,expected,size));
+        assert(!close(fd));
+        custody_check(&before,&transport,!pass);
+    }
+    custody_release(&before,&transport);
     puts("PASS proc snapshots: large argv, protected callers, exact 0/1 result slots, read-only/O_PATH, CLOEXEC, seek and rejected copying");
 }
 static void proc_link_slots(void) {
@@ -2747,16 +2945,32 @@ static void proc_link_slots(void) {
 }
 static void proc_open_slots(void) {
     const char *names[]={"cmdline","auxv","exe"};
+    /* Gather reference bytes in the target. Opening these in the parent
+     * can pre-admit a persistent channel inherited by all the readers. */
+    struct sample { ssize_t size; char data[4096]; };
+    size_t bytes=3*sizeof(struct sample);
+    struct sample *samples=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    assert(samples!=MAP_FAILED);
     int ready[2], done[2]; assert(!pipe2(ready,O_CLOEXEC) && !pipe2(done,O_CLOEXEC));
     pid_t target=fork(); assert(target>=0);
-    if (!target) { put(ready[1]); get(done[0]); _exit(0); }
+    if (!target) {
+        assert(!close(ready[0]) && !close(done[1]));
+        for (unsigned kind=0;kind<3;++kind) {
+            char path[64];
+            snprintf(path,sizeof(path),"/proc/self/%s",names[kind]);
+            int source=open(path,O_RDONLY|O_CLOEXEC); assert(source>=0);
+            samples[kind].size=read(source,samples[kind].data,sizeof(samples[kind].data));
+            assert(samples[kind].size>0 && !close(source));
+        }
+        put(ready[1]); get(done[0]); _exit(0);
+    }
+    assert(!close(ready[1]) && !close(done[0]));
     get(ready[0]);
     unsigned baseline=export_fds(NULL);
     for (unsigned kind=0;kind<3;++kind) {
-        char path[64], expected[4096];
-        snprintf(path,sizeof(path),"/proc/self/%s",names[kind]);
-        int source=open(path,O_RDONLY|O_CLOEXEC); assert(source>=0);
-        ssize_t size=read(source,expected,sizeof(expected)); assert(size>0 && !close(source));
+        char path[64];
+        const char *expected=samples[kind].data;
+        ssize_t size=samples[kind].size;
         snprintf(path,sizeof(path),"/proc/%d/%s",target,names[kind]);
         for (int protected=0;protected<2;++protected) for (int cloexec=0;cloexec<2;++cloexec) {
             pid_t child=fork(); assert(child>=0);
@@ -2785,8 +2999,24 @@ static void proc_open_slots(void) {
         }
     }
     put(done[1]); reap(target);
-    assert(!close(ready[0]) && !close(ready[1]) && !close(done[0]) && !close(done[1]));
+    assert(!close(ready[0]) && !close(done[1]) && !munmap(samples,bytes));
     puts("PASS foreign proc open: protected callers, exact 0/1 slots, CLOEXEC, contents and repeated delivery");
+}
+static void first_open_slot(void) {
+    /* Fill using dup, not open: the first open itself must fit in one slot. */
+    struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
+    if (limit.rlim_cur>64) limit.rlim_cur=64;
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    int last=-1, fd;
+    while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) last=fd;
+    assert(errno==EMFILE && last>=0);
+    assert(open("/proc/self/fd",O_RDONLY|O_DIRECTORY)==-1 && errno==EMFILE);
+    assert(!close(last));
+    for (unsigned i=0;i<2;++i) {
+        fd=open("/proc/self/fd",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        assert(fd==last && fcntl(fd,F_GETFD)==FD_CLOEXEC && !close(fd));
+    }
+    puts("PASS first open: exact last FD, CLOEXEC and reuse");
 }
 static void proc_reopen_slots(void) {
     int sources[]={open("proc-reopen-slots",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600),
@@ -2898,6 +3128,53 @@ static int check_named_creation(int watch,int dir) {
     const unsigned masks[]={IN_CREATE,IN_OPEN,IN_CLOSE_WRITE};
     int valid=name_events(watch,"relative create",name,masks,3);
     assert(!unlinkat(dir,name,0));
+
+    /* Drain each phase so a late metadata open cannot coalesce with the data open. */
+    name="created-live";
+    file=openat(dir,name,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    assert(file>=0);
+    valid &= name_events(watch,"live relative create",name,masks,2);
+    struct stat expected,st;
+    assert(!fstat(file,&expected) && S_ISREG(expected.st_mode));
+    valid &= no_name_events(watch,"created fstat");
+    struct flock lock={.l_type=F_WRLCK,.l_whence=SEEK_SET,.l_len=1};
+    assert(!fcntl(file,F_OFD_SETLK,&lock));
+    int alias=dup(file);
+    assert(alias>=0 && !close(file));
+    valid &= no_name_events(watch,"created dup and nonfinal close");
+
+    char proc[64],target[PATH_MAX];
+    snprintf(proc,sizeof(proc),"/proc/self/fd/%d",alias);
+    assert(!stat(proc,&st) && st.st_dev==expected.st_dev && st.st_ino==expected.st_ino
+        && st.st_mode==expected.st_mode);
+    valid &= no_name_events(watch,"created stat by dup");
+    ssize_t n=readlink(proc,target,sizeof(target));
+    assert(n>0 && (size_t)n<sizeof(target));
+    target[n]=0;
+    const char *leaf=strrchr(target,'/');
+    assert(leaf && !strcmp(leaf+1,name));
+    valid &= no_name_events(watch,"created readlink by dup");
+    int data=open(proc,O_RDONLY|O_CLOEXEC);
+    assert(data>=0);
+    valid &= name_events(watch,"created data reopen",name,(const unsigned[]){IN_OPEN},1);
+    assert(!fstat(data,&st) && st.st_dev==expected.st_dev && st.st_ino==expected.st_ino);
+    valid &= no_name_events(watch,"created reopened fstat");
+
+    /* An open fdinfo may retain provenance, but must not keep the writer's OFD alive. */
+    snprintf(proc,sizeof(proc),"/proc/self/fdinfo/%d",alias);
+    int info=open(proc,O_RDONLY|O_CLOEXEC);
+    assert(info>=0 && read(info,target,sizeof(target))>0);
+    valid &= no_name_events(watch,"created fdinfo");
+    lock.l_type=F_RDLCK;
+    assert(fcntl(data,F_OFD_SETLK,&lock)==-1 && (errno==EAGAIN || errno==EACCES));
+    assert(!close(alias));
+    assert(!fcntl(data,F_OFD_SETLK,&lock));
+    valid &= name_events(watch,"created final writer close",name,(const unsigned[]){IN_CLOSE_WRITE},1);
+    assert(!close(data));
+    valid &= name_events(watch,"created data close",name,(const unsigned[]){IN_CLOSE_NOWRITE},1);
+    assert(!close(info));
+    valid &= no_name_events(watch,"created fdinfo close");
+    assert(!unlinkat(dir,name,0));
     return valid;
 }
 static void native_name_events(void) {
@@ -2912,7 +3189,6 @@ static void native_name_events(void) {
     assert(!fstatat(dir,"subdir-link/file",&st,AT_SYMLINK_NOFOLLOW));
     assert(st.st_dev==expected.st_dev && st.st_ino==expected.st_ino);
     assert(!fstatat(dir,"subdir-link/",&st,AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode));
-    assert(!unlinkat(dir,"subdir-link",0));
     int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
     char proc[64]; snprintf(proc,sizeof(proc),"/proc/self/fd/%d",dir);
     assert(watch>=0);
@@ -2944,6 +3220,8 @@ static void native_name_events(void) {
     snprintf(relative,sizeof(relative),"%s/missing",name);
     assert(fstatat(AT_FDCWD,relative,&st,AT_SYMLINK_NOFOLLOW)==-1 && errno==ENOENT);
     valid &= no_name_events(watch,"missing child through watched parent");
+    assert(openat(AT_FDCWD,relative,O_PATH|O_CLOEXEC|O_NOFOLLOW)==-1 && errno==ENOENT);
+    valid &= no_name_events(watch,"missing O_PATH child through watched parent");
     assert(!fstatat(dir,"file",&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode));
     valid &= no_name_events(watch,"fstatat");
     assert(mknodat(dir,"file",S_IFREG|0600,0)==-1 && errno==EEXIST);
@@ -2964,10 +3242,18 @@ static void native_name_events(void) {
     assert(!unlinkat(dir,"link",0));
     valid &= no_name_events(watch,"nofollow metadata");
     assert(!renameat(dir,"file",dir,"renamed"));
+    assert(!fstat(fd,&st) && st.st_dev==expected.st_dev && st.st_ino==expected.st_ino);
     valid &= no_name_events(watch,"renameat");
     assert(!unlinkat(dir,"renamed",0));
     valid &= no_name_events(watch,"unlinkat");
-    assert(!close(watch) && !close(fd));
+    assert(!close(watch));
+    int replaced=openat(dir,"renamed",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    struct stat renamed;
+    assert(replaced>=0 && !fstat(replaced,&renamed));
+    assert(renamed.st_dev!=expected.st_dev || renamed.st_ino!=expected.st_ino);
+    data=open(file_ref,O_RDONLY|O_CLOEXEC);
+    assert(data>=0 && !fstat(data,&st) && st.st_dev==expected.st_dev && st.st_ino==expected.st_ino);
+    assert(!close(data) && !close(fd) && !close(replaced));
     watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
     assert(watch>=0);
     wd=inotify_add_watch(watch,name,IN_OPEN|IN_CLOSE);
@@ -2975,13 +3261,25 @@ static void native_name_events(void) {
     valid &= no_name_events(watch,"add_watch by name");
     char moved[sizeof(name)+8];
     snprintf(moved,sizeof(moved),"%s-moved",name);
+    int alias=dup(dir); assert(alias>=0);
     assert(!rename(name,moved) && !mkdir(name,0700));
     assert(inotify_add_watch(watch,moved,IN_OPEN|IN_CLOSE)==wd);
     int replacement=inotify_add_watch(watch,name,IN_OPEN|IN_CLOSE|IN_MASK_CREATE);
     assert(replacement>=0 && replacement!=wd);
     assert(inotify_add_watch(watch,proc,IN_ATTRIB|IN_MASK_ADD)==wd);
     valid &= no_name_events(watch,"update_watch after rename and replacement");
-    assert(!close(watch) && !close(dir) && !rmdir(name) && !rmdir(moved));
+    snprintf(relative,sizeof(relative),"%s/renamed",moved);
+    assert(!fstatat(AT_FDCWD,relative,&st,AT_SYMLINK_NOFOLLOW)
+        && st.st_dev==renamed.st_dev && st.st_ino==renamed.st_ino);
+    valid &= no_name_events(watch,"stat through moved parent");
+    assert(!close(watch) && !close(dir));
+    assert(!fstatat(alias,"subdir-link/renamed",&st,AT_SYMLINK_NOFOLLOW)
+        && st.st_dev==renamed.st_dev && st.st_ino==renamed.st_ino);
+    /* Only the moved parent has a live directory FD. */
+    snprintf(relative,sizeof(relative),"%s/renamed",name);
+    assert(fstatat(AT_FDCWD,relative,&st,AT_SYMLINK_NOFOLLOW)==-1 && errno==ENOENT);
+    assert(!unlinkat(alias,"renamed",0) && !unlinkat(alias,"subdir-link",0) && !close(alias));
+    assert(!rmdir(name) && !rmdir(moved));
     assert(valid);
     puts("PASS native name operations: stat, exclusive creation errors, rename and unlink without spurious opens or closes");
 }
@@ -3662,6 +3960,7 @@ static int resource_case(int argc, char **argv) {
         assert(!fcntl(fd, F_SETFD, FD_CLOEXEC) && lseek(fd, 9, SEEK_SET) == 9);
         put(atoi(argv[2])); get(atoi(argv[3])); return 0;
     }
+    if (argc==3 && !strcmp(argv[1],"proc-metadata-quota")) { proc_metadata_quota(); return 0; }
     if (argc>=3 && !strcmp(argv[1],"proc-snapshot")) { proc_snapshot(argc,argv); return 0; }
     if (argc==4 && !strcmp(argv[1],"range-origin-reuse")) { range_origin_reuse(atoi(argv[2]),atoi(argv[3])); return 0; }
     assert(argc == 3); executable = argv[0];
@@ -3676,6 +3975,7 @@ static int resource_case(int argc, char **argv) {
     }
     assert(!chdir(argv[2]));
     if (!strcmp(argv[1],"retained-root-open")) { retained_root_open(); return 0; }
+    if (!strcmp(argv[1],"first-open-slot")) { first_open_slot(); return 0; }
     if (!strcmp(argv[1],"range-sparse")) { range_sparse(); return 0; }
     if (!strcmp(argv[1],"range-batch")) { range_batch(); return 0; }
     if (!strcmp(argv[1],"range-capacity")) { range_capacity(); return 0; }
@@ -3806,15 +4106,14 @@ static int resource_case(int argc, char **argv) {
         int guest=strncmp(argv[1],"custody-native",14)!=0;
         struct custody_transport transport={.fd=-1};
         if (nofollow) assert(!mkdir("custody-parent",0700) && !chdir("custody-parent"));
-        unsigned leaked=0;
         for (int protected=0;protected<2;++protected) {
-            leaked+=terminal_custody(guest,protected,SYS_connect,explicit_base,nofollow,&transport);
-            leaked+=terminal_custody(guest,protected,SYS_recvmsg,explicit_base,nofollow,&transport);
-            leaked+=terminal_custody(guest,protected,SYS_openat,explicit_base,nofollow,&transport);
+            terminal_custody(guest,protected,SYS_connect,explicit_base,nofollow,&transport);
+            terminal_custody(guest,protected,SYS_recvmsg,explicit_base,nofollow,&transport);
+            terminal_custody(guest,protected,SYS_openat,explicit_base,nofollow,&transport);
         }
         if (transport.fd>=0) assert(!close(transport.fd));
         if (nofollow) assert(!chdir("..") && !rmdir("custody-parent"));
-        return leaked ? 1 : 0;
+        return 0;
     }
     int managed=!strcmp(argv[1],"guest-managed");
     int guest = managed || !strcmp(argv[1], "guest");

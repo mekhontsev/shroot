@@ -176,11 +176,41 @@ static void *cancelled_regular_open(void *disabled) {
     pthread_cleanup_pop(0);
     return disabled;
 }
-static unsigned descriptor_count(void) {
+struct fd_set_observation { unsigned count, numbers; };
+static struct fd_set_observation observe_fds(void) {
     DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned count=0;
-    while (readdir(dir)) ++count;
-    assert(!closedir(dir)); return count;
+    struct fd_set_observation state={0};
+    struct dirent *entry;
+    while ((entry=readdir(dir))) {
+        if (entry->d_name[0]=='.') continue;
+        int fd=atoi(entry->d_name);
+        if (fd==dirfd(dir)) continue;
+        ++state.count; state.numbers^=(unsigned)fd;
+    }
+    assert(!closedir(dir)); return state;
+}
+static unsigned descriptor_count(void) {
+    return observe_fds().count;
+}
+struct fd_channel_observation { struct fd_set_observation table; int fd; uint64_t cookie; };
+static void check_retirement(struct fd_channel_observation *initial,int first) {
+    struct fd_set_observation now=observe_fds();
+    if (now.count!=initial->table.count) {
+        /* The first open or typed result can admit one persistent channel.
+         * Derive its actual slot; another FD may have occupied the lowest one. */
+        assert(first && initial->fd<0 && now.count==initial->table.count+1);
+        initial->fd=(int)(now.numbers^initial->table.numbers);
+        int type=0; socklen_t len=sizeof(type);
+        assert(fcntl(initial->fd,F_GETFD)==FD_CLOEXEC);
+        assert(!getsockopt(initial->fd,SOL_SOCKET,SO_TYPE,&type,&len) && type==SOCK_SEQPACKET);
+        len=sizeof(initial->cookie);
+        assert(!getsockopt(initial->fd,SOL_SOCKET,SO_COOKIE,&initial->cookie,&len) && initial->cookie);
+        initial->table=now;
+    } else assert(now.numbers==initial->table.numbers);
+    if (initial->fd>=0) {
+        uint64_t cookie=0; socklen_t len=sizeof(cookie);
+        assert(!getsockopt(initial->fd,SOL_SOCKET,SO_COOKIE,&cookie,&len) && cookie==initial->cookie);
+    }
 }
 static sem_t fifo_progress;
 static _Thread_local volatile sig_atomic_t fifo_restart;
@@ -255,7 +285,7 @@ static void fifo_signals(void) {
 }
 static void descriptor_contracts(void) {
     int warm=open("marker",O_RDONLY|O_CLOEXEC); assert(warm>=0 && !close(warm));
-    unsigned before=descriptor_count();
+    struct fd_channel_observation initial={.table=observe_fds(),.fd=-1};
     for (unsigned i=0;i<64;++i) {
         int fd=open("created",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
         assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
@@ -270,23 +300,16 @@ static void descriptor_contracts(void) {
         assert(!unlink("created"));
         fd=open("marker",O_PATH|O_CLOEXEC); assert(fd>=0 && (fcntl(fd,F_GETFL)&O_PATH));
         assert(!fstat(fd,&st) && st.st_size==7); assert(!close(fd));
+        if (!i) check_retirement(&initial,1);
     }
-    assert(descriptor_count()==before);
-    /* A first typed publication may install the table's persistent channel
-     * in the lowest free slot. It must not consume a slot per request. */
+    check_retirement(&initial,0);
     for (unsigned i=0;i<128;++i) {
         int fd=syscall(SYS_fsopen,"tmpfs",1);
         assert(fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC && !close(fd));
         assert(fcntl(fd,F_GETFD)==-1 && errno==EBADF);
-        if (!i && descriptor_count()!=before) {
-            int type; socklen_t size=sizeof(type);
-            assert(fcntl(warm,F_GETFD)==FD_CLOEXEC);
-            assert(!getsockopt(warm,SOL_SOCKET,SO_TYPE,&type,&size) && type==SOCK_SEQPACKET);
-            ++before;
-            assert(descriptor_count()==before);
-        }
+        if (!i) check_retirement(&initial,1);
     }
-    assert(descriptor_count()==before);
+    check_retirement(&initial,0);
     puts("PASS " MD_LIBC_NAME " FD: exclusive creation, CLOEXEC, O_PATH and exact descriptor retirement");
 }
 static void relative_contracts(void) {

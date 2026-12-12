@@ -57,7 +57,7 @@ __attribute__((noinline)) static long cold_mount(const char *target) {
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory", "cc");
     return x0;
 }
-static void filter_call(int number,unsigned action) {
+static void filter_call_flags(int number,unsigned action,unsigned flags) {
     struct sock_filter rules[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)number, 0, 1),
@@ -66,7 +66,59 @@ static void filter_call(int number,unsigned action) {
     };
     struct sock_fprog program = {sizeof(rules) / sizeof(*rules), rules};
     assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
-    assert(!syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program));
+    assert(!syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &program));
+}
+static void filter_call(int number,unsigned action) { filter_call_flags(number,action,0); }
+static unsigned probe_tsync_flags(void) {
+    /* A NULL program distinguishes unsupported flags from a supported
+     * installation that got as far as reading the program. */
+    assert(syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_TSYNC,NULL)==-1 && errno==EFAULT);
+    assert(syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_TSYNC_ESRCH,NULL)==-1);
+    assert(errno==EINVAL || errno==EFAULT);
+    unsigned flags=SECCOMP_FILTER_FLAG_TSYNC;
+    if (errno==EFAULT) flags|=SECCOMP_FILTER_FLAG_TSYNC_ESRCH;
+    struct sock_fprog bad={.len=1,.filter=NULL};
+    assert(syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,flags,&bad)==-1 && errno==EINVAL);
+    assert(prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&bad,0,0)==-1 && errno==EINVAL);
+    bad.filter=(void *)UINTPTR_MAX;
+    assert(syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,flags,&bad)==-1 && errno==EFAULT);
+    assert(prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&bad,0,0)==-1 && errno==EFAULT);
+    assert(syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,1U<<31,NULL)==-1 && errno==EINVAL);
+    assert(syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,1U<<31,&bad)==-1 && errno==EINVAL);
+    return flags;
+}
+static int socket_filter_copy(void) {
+    int native=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    int netlink=socket(AF_NETLINK,SOCK_DGRAM|SOCK_CLOEXEC,NETLINK_ROUTE);
+    assert(native>=0 && netlink>=0);
+    struct sock_filter allow=BPF_STMT(BPF_RET|BPF_K,~0U);
+    struct sock_fprog program={.len=1,.filter=&allow};
+    assert(!setsockopt(netlink,SOL_SOCKET,SO_ATTACH_FILTER,&program,sizeof(program)));
+    uintptr_t pointers[]={0,1,UINTPTR_MAX};
+    for (unsigned i=0;i<sizeof(pointers)/sizeof(*pointers);++i) {
+        program.filter=(void *)pointers[i];
+        assert(setsockopt(native,SOL_SOCKET,SO_ATTACH_FILTER,&program,sizeof(program))==-1);
+        int expected=errno;
+        assert(expected==EINVAL || (pointers[i] && expected==EFAULT));
+        assert(setsockopt(netlink,SOL_SOCKET,SO_ATTACH_FILTER,&program,sizeof(program))==-1 && errno==expected);
+    }
+    struct sock_filter retained={0};
+    socklen_t count=1;
+    assert(!getsockopt(netlink,SOL_SOCKET,SO_GET_FILTER,&retained,&count));
+    assert(count==1 && !memcmp(&allow,&retained,sizeof(allow)));
+    close(netlink); close(native);
+    puts("PASS socket filter copy and retained program");
+    return 0;
+}
+static int filter_flags(void) {
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    unsigned flags=probe_tsync_flags();
+    filter_call_flags(SYS_getppid,SECCOMP_RET_ERRNO|EBUSY,flags);
+    assert(!prctl(PR_SET_DUMPABLE,0,0,0,0));
+    assert(probe_tsync_flags()==flags);
+    assert(syscall(SYS_getppid)==-1 && errno==EBUSY);
+    printf("PASS seccomp flag probes and TSYNC installation: flags=%#x\n",flags);
+    return 0;
 }
 static void filter(unsigned action) { filter_call(SYS_mount,action); }
 static int accept_calls(void) {
@@ -978,8 +1030,10 @@ static int listener_transfer(int mode) {
     int interrupted=(mode>=7 && mode<=10) || mode==20 || mode==21;
     int restarting=mode==8 || mode==10 || mode==21;
     int stat_call=mode==4 || mode==20 || mode==21;
-    int adding=mode>=11 && mode<=17, fixed=mode==13 || mode==14 || mode==16;
-    int send=mode==11 || mode==14 || mode==15 || mode==16, protected=mode>=15 && mode<=17;
+    int last_slot=mode==22;
+    int adding=(mode>=11 && mode<=17) || last_slot, fixed=mode==13 || mode==14 || mode==16;
+    int send=mode==11 || mode==14 || mode==15 || mode==16 || last_slot, protected=mode>=15 && mode<=17;
+    int multiple=adding && !send;
     int cold=mode==5 || mode==6 || mode==9 || mode==10;
     if (cold) assert(!mkdir(target,0700) || errno==EEXIST);
     long number=stat_call ? SYS_newfstatat : cold ? SYS_mount : SYS_getppid;
@@ -1020,10 +1074,21 @@ static int listener_transfer(int mode) {
             assert(syscall(SYS_getppid)==-1 && errno==EINTR);
             assert(write(sockets[1],&byte,1)==1 && read(sockets[1],&byte,1)==1);
         }
-        close(sockets[1]);
+        if (!multiple) close(sockets[1]);
         if (mode==18) {
             execl("/proc/self/exe","policy","listener-exec-child",NULL);
             perror("listener exec"); _exit(1);
+        }
+        struct rlimit original;
+        int last=-1;
+        if (last_slot) {
+            assert(!getrlimit(RLIMIT_NOFILE,&original));
+            struct rlimit limit=original;
+            if (limit.rlim_cur>64) limit.rlim_cur=64;
+            assert(!setrlimit(RLIMIT_NOFILE,&limit));
+            int next;
+            while ((next=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) last=next;
+            assert(errno==EMFILE && last>=0 && !close(last));
         }
         struct stat metadata;
         long result=stat_call ? syscall(SYS_newfstatat,AT_FDCWD,"/bin/sh",&metadata,0)
@@ -1035,6 +1100,18 @@ static int listener_transfer(int mode) {
             fprintf(stderr,"notification result: mode=%d value=%ld expected=%ld errno=%d (%s)\n",mode,result,expected,errno,strerror(errno));
         assert(result==expected && (!expected_error || cold || errno==expected_error));
         if (adding) {
+            if (last_slot) {
+                assert(result==last && fcntl(last,F_GETFD)==FD_CLOEXEC);
+                assert(fcntl(last,F_DUPFD,0)==-1 && errno==EMFILE);
+                assert(!setrlimit(RLIMIT_NOFILE,&original));
+            }
+            if (multiple) {
+                int slots[2];
+                assert(recv(sockets[1],slots,sizeof(slots),MSG_DONTWAIT)==sizeof(slots));
+                assert(slots[0]==result && slots[1]!=result && fcntl(slots[1],F_GETFD)==0);
+                assert(write(sockets[1],"x",1)==1 && recv(slots[1],&byte,1,MSG_DONTWAIT)==1 && byte=='x');
+                assert(!close(slots[1]) && !close(sockets[1]));
+            }
             assert(result>=0 && (fcntl((int)result,F_GETFD)&FD_CLOEXEC));
             assert(!fstat((int)result,&metadata) && metadata.st_uid==123 && metadata.st_gid==456);
             char bytes[2]; assert(read((int)result,bytes,sizeof(bytes))==sizeof(bytes) && !memcmp(bytes,"cd",2));
@@ -1073,7 +1150,7 @@ static int listener_transfer(int mode) {
         assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&notification)<0 && errno==ENOENT);
         assert(!notification.id && write(sockets[0],&byte,1)==1);
     }
-    close(sockets[0]);
+    if (!multiple) close(sockets[0]);
     int received_result=ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&notification);
     if (received_result) fprintf(stderr,"notification receive: value=%d errno=%d (%s)\n",received_result,errno,strerror(errno));
     assert(!received_result);
@@ -1130,7 +1207,19 @@ static int listener_transfer(int mode) {
         if (transferred<0) fprintf(stderr,"ADDFD mode=%d errno=%d (%s)\n",mode,errno,strerror(errno));
         assert(transferred>=0 && (!fixed || transferred==42));
         if (send) assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&notification.id)==-1 && errno==ENOENT);
-        else { assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&notification.id)); reply.val=transferred; }
+        else {
+            assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&notification.id));
+            /* Install the peer independently, then report both slots before
+             * the single reply releases the child with the original file. */
+            struct seccomp_notif_addfd peer={.id=notification.id,.srcfd=(unsigned)sockets[0]};
+            int other=ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&peer);
+            if (other<0) fprintf(stderr,"second ADDFD mode=%d errno=%d (%s)\n",mode,errno,strerror(errno));
+            assert(other>=0 && other!=transferred);
+            assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&notification.id));
+            int slots[2]={transferred,other};
+            assert(write(sockets[0],slots,sizeof(slots))==sizeof(slots) && !close(sockets[0]));
+            reply.val=transferred;
+        }
     }
     if (mode!=3 && (!interrupted || restarting) && !send) assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply));
     close(listener);
@@ -1976,6 +2065,10 @@ static void *sync_notified_worker(void *arg) {
     long result=sync_notified_call(mode);
     fprintf(stderr,"TSYNC admitted mode=%d result=%ld\n",mode,result);
     assert(continuing ? sync_notified_number(mode)==SYS_mount ? result==-ENOENT : result>=0 : result==713);
+    if (sync_notified_number(mode)==SYS_gettid) {
+        /* Clear the sixth argument so the reference call is unmarked. */
+        assert(result>0 && result==syscall(SYS_gettid,0L,0L,0L,0L,0L,0L));
+    }
     if (mode==6 && result>=0) assert(!close((int)result));
     result=sync_notified_call(mode);
     assert(result==-EACCES);
@@ -2189,6 +2282,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1],"dumpability")) return dumpability(argv[0]);
     if (!strcmp(argv[1],"dumpability-exec")) { assert(prctl(PR_GET_DUMPABLE)==1); return 0; }
     if (!strcmp(argv[1], "host")) return host();
+    if (!strcmp(argv[1], "filter-flags")) return filter_flags();
+    if (!strcmp(argv[1], "socket-filter-copy")) return socket_filter_copy();
     if (!strcmp(argv[1], "optional-native-calls")) return capability_calls(0);
     if (!strcmp(argv[1], "unavailable-calls")) return capability_calls(1);
     if (!strcmp(argv[1], "accept-calls")) return accept_calls();
@@ -2257,6 +2352,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "listener-cold-interrupt")) return listener_transfer(9);
     if (!strcmp(argv[1], "listener-cold-restart")) return listener_transfer(10);
     if (!strcmp(argv[1], "listener-addfd-send")) return listener_transfer(11);
+    if (!strcmp(argv[1], "listener-addfd-last")) return listener_transfer(22);
     if (!strcmp(argv[1], "listener-addfd")) return listener_transfer(12);
     if (!strcmp(argv[1], "listener-addfd-fixed")) return listener_transfer(13);
     if (!strcmp(argv[1], "listener-addfd-fixed-send")) return listener_transfer(14);

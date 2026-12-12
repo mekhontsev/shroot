@@ -17,7 +17,7 @@
 #include <fcntl.h>
 #include <linux/netlink.h>
 #include <linux/netfilter/ipset/ip_set.h>
-#include <linux/filter.h>
+#include "classic_filter.h"
 #include <linux/sockios.h>
 #include <linux/if.h>
 #include <stddef.h>
@@ -333,7 +333,7 @@ static long control_call(long nr,const unsigned long *a,int events) {
             if (size!=sizeof(struct sock_fprog)) return -EINVAL;
             struct sock_fprog program;
             long error=md_read_memory(&program,input,sizeof(program)); if (error) return error;
-            if (!program.len || program.len>BPF_MAXINSNS) return -EINVAL;
+            if (!md_classic_filter_has_code(&program)) return -EINVAL;
             size=program.len*sizeof(*program.filter); input=program.filter;
         }
     }
@@ -404,7 +404,15 @@ static long control_call(long nr,const unsigned long *a,int events) {
             if(result>=0) result=0;
         }
         r->route.rt_dev=NULL;
-    } else if (size) result=md_read_memory(data,input,size);
+    } else if (size) {
+        result=md_read_memory(data,input,size);
+        if (result==-EFAULT && nr==SYS_setsockopt && a[1]==SOL_SOCKET && a[2]==SO_ATTACH_FILTER) {
+            /* Socket filter copy faults have different errno on older kernels.
+             * Never retry a mutable guest pointer or install an untranslated filter. */
+            struct sock_fprog invalid={.len=1,.filter=(void *)UINTPTR_MAX};
+            result=RAW5(setsockopt,a[0],SOL_SOCKET,SO_ATTACH_FILTER,&invalid,sizeof(invalid));
+        }
+    }
     if (!result) result=md_guest_buffer_control(MD_BUFFER_NETWORK_CALL,size,0);
     if (!result && nr==SYS_ioctl && a[1]==SIOCGIFCONF) {
         struct md_network_ifconf *list=data;

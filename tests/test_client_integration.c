@@ -12,22 +12,39 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-static void await_readable(struct pollfd *fd) {
+static void await_readable(struct pollfd *fd, shroot_job *job, const char *phase) {
     /* EVENT_WAIT: the job exits or the guest writes its startup record.
      * test_client_runtime owns the fixture watchdog, not the operation. */
     int ready;
     do { ready=poll(fd,1,-1); } while (ready<0 && errno==EINTR);
+    if (ready!=1 || !(fd->revents&POLLIN)) {
+        int error = ready < 0 ? errno : 0;
+        struct pollfd completion = {shroot_job_fd(job), POLLIN, 0};
+        int startup = fd->fd != completion.fd;
+        fprintf(stderr, "%s: pid=%d %s fd=%d poll=%d errno=%d revents=%#x\n",
+                phase, (int)shroot_job_pid(job), startup ? "startup pipe" : "pidfd",
+                fd->fd, ready, error, (unsigned short)fd->revents);
+        /* EVENT_WAIT: the last stdout writer may close just before job exit.
+         * Bound diagnostic collection only; the original poll still fails. */
+        int exited = startup && ready==1 && (fd->revents&POLLHUP)
+            && poll(&completion, 1, 5000)==1 && (completion.revents&POLLIN);
+        struct shroot_result result;
+        int waited = shroot_job_wait(job, !exited, &result);
+        if (waited) fprintf(stderr, "%s: job wait=%d\n", phase, waited);
+        else fprintf(stderr, "%s: error=%d exit=%d signal=%d\n",
+                     phase, result.error, result.exit_code, result.signal);
+    }
     assert(ready==1 && (fd->revents&POLLIN));
 }
-static struct shroot_result wait_job(shroot_job *job) {
+static struct shroot_result wait_job(shroot_job *job, const char *phase) {
     struct pollfd fd = {shroot_job_fd(job), POLLIN, 0};
-    await_readable(&fd);
+    await_readable(&fd, job, phase);
     struct shroot_result result;
     assert(!shroot_job_wait(job, 0, &result));
     assert(!shroot_job_close(job)); return result;
 }
 static void success(shroot_job *job) {
-    struct shroot_result result = wait_job(job);
+    struct shroot_result result = wait_job(job, "store operation");
     if (result.error || result.exit_code || result.signal)
         fprintf(stderr, "operation: error=%d exit=%d signal=%d\n", result.error, result.exit_code, result.signal);
     assert(!result.error && !result.exit_code && !result.signal);
@@ -38,7 +55,7 @@ static void execute(shroot_store *store, const char *argument, int expected) {
     struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv, .environment=env};
     shroot_job *job = NULL;
     assert(!shroot_launch(store, &options, NULL, &job));
-    struct shroot_result result = wait_job(job);
+    struct shroot_result result = wait_job(job, argument);
     if (result.error || result.exit_code != expected || result.signal)
         fprintf(stderr, "guest: error=%d exit=%d signal=%d\n", result.error, result.exit_code, result.signal);
     assert(!result.error && result.exit_code == expected && !result.signal);
@@ -48,9 +65,17 @@ static void cancellation(shroot_store *store) {
     int leases[2][2];
     for (int i = 0; i < 2; ++i) assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, leases[i]));
     int owners[] = {leases[0][1], leases[1][1]};
-    const char *argv[] = {"/bin/client-guest", "hold-owner", NULL};
+    char cookies[3][32];
+    int observed[] = {leases[0][0], owners[0], owners[1]};
+    for (unsigned i=0; i<3; ++i) {
+        unsigned long long cookie;
+        socklen_t size=sizeof(cookie);
+        assert(!getsockopt(observed[i],SOL_SOCKET,SO_COOKIE,&cookie,&size) && size==sizeof(cookie) && cookie);
+        snprintf(cookies[i],sizeof(cookies[i]),"%llu",cookie);
+    }
+    const char *argv[] = {"/bin/client-guest", "hold-owner", cookies[0], cookies[1], cookies[2], NULL};
     struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv, .owner_fds=owners, .owner_fd_count=2};
-    struct shroot_io io = {-1, ready[1], 2, NULL};
+    struct shroot_io io = {leases[0][0], ready[1], 2, NULL};
     shroot_job *job = NULL;
     assert(!shroot_launch(store, &options, &io, &job));
     for (int i = 0; i < 2; ++i) {
@@ -59,14 +84,14 @@ static void cancellation(shroot_store *store) {
     }
     close(ready[1]);
     struct pollfd fd = {ready[0], POLLIN, 0};
-    await_readable(&fd);
+    await_readable(&fd, job, "hold-owner");
     char data[6]; assert(read(ready[0], data, sizeof(data)) == sizeof(data));
     for (int i = 0; i < 2; ++i) {
         struct pollfd lease = {leases[i][0], POLLIN, 0};
         assert(poll(&lease, 1, 0) == 0);
     }
     assert(!shroot_job_cancel(job));
-    struct shroot_result result = wait_job(job);
+    struct shroot_result result = wait_job(job, "hold-owner cancellation");
     if (result.error || (result.exit_code != 128 + SIGTERM && result.signal != SIGTERM))
         fprintf(stderr, "cancellation: error=%d exit=%d signal=%d\n", result.error, result.exit_code, result.signal);
     assert(!result.error && (result.exit_code == 128 + SIGTERM || result.signal == SIGTERM));
@@ -108,7 +133,7 @@ int main(int argc, char **argv) {
     const char *missing[] = {"/no-such-program", NULL};
     struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=missing};
     assert(!shroot_launch(a, &options, NULL, &job));
-    struct shroot_result result = wait_job(job);
+    struct shroot_result result = wait_job(job, missing[0]);
     /* Absolute commands are admitted by the existing runner; its conventional
      * 127 remains a runtime exit, not a fabricated successful launch. */
     assert(result.error == -ENOENT || (!result.error && result.exit_code == 127));
@@ -119,7 +144,7 @@ int main(int argc, char **argv) {
     execute(copy, "spaces ' ; $(false)", 0);
     assert(!shroot_inspect(copy, NULL, &job)); success(job);
     assert(!shroot_import_archive(context, SHROOT_ROOTFS, "/nonexistent-shroot-test-archive", restored, NULL, &job));
-    assert(wait_job(job).error == -ENOENT);
+    assert(wait_job(job, "missing archive").error == -ENOENT);
     assert(!shroot_remove(copy, NULL, &job)); success(job); shroot_store_close(copy);
     assert(!shroot_remove(b, NULL, &job)); success(job); shroot_store_close(b);
     assert(!shroot_remove(a, NULL, &job)); success(job); shroot_store_close(a);

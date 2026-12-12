@@ -451,11 +451,11 @@ This adds no work to the syscall path and no implicit authority to guest root.
 | [Unix IPC](ipc-credentials.md) | Peer identity, authenticated FD origins and batch publication |
 | [Shared memory](shared-memory.md) and [SysV IPC](sysv-ipc.md) | Namespace scope, mappings, semaphore undo, messages and waits |
 | [Debugging](debugging.md) | Same-launch GDB/LLDB/gdbserver/strace and supported trace operations |
-| [Kernel compatibility](kernel-compatibility.md) | Linux 5.10 baseline, newer dependencies, probes and fallbacks |
+| [Kernel compatibility](kernel-compatibility.md) | Linux 5.4 baseline, newer dependencies, probes and fallbacks |
 
 ## Execution Policy
 
-Minimum supported Linux is **5.10**. Record every dependency newer than 5.10 in
+Minimum supported Linux is **5.4**. Record every dependency newer than 5.4 in
 [kernel compatibility](kernel-compatibility.md), including flags and semantics.
 An available header or kernel version does not establish firmware permission.
 Runtime probes belong to guest startup, not the embedding application's other

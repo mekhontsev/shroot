@@ -29,10 +29,13 @@ void md_fs_origin_imports_free(struct md_fs_origin_imports *);
 /* Atomic publication into an empty output; always consumes the parcel. The
  * expected route must come from the verified carrier/claim, not this parcel.
  * Existing views/IDs are reused; new cache entries appear only after validation.
+ * The borrowed data vector is checked by application index. Without it only
+ * independently pinned origins (or unknown entries) can be imported.
  * Vector entries are borrowed until release, and may be NULL (unknown). */
 struct md_fs_origin_vector;
+struct md_received_fds;
 int md_fs_origin_import(struct md_fs_origin_imports *, const struct md_fd_message_route *,
-        struct md_fs_origin_parcel *, struct md_fs_origin_vector **);
+        struct md_fs_origin_parcel *, const struct md_received_fds *, struct md_fs_origin_vector **);
 unsigned md_fs_origin_vector_count(const struct md_fs_origin_vector *);
 struct md_fs_anchor *const *md_fs_origin_vector_entries(const struct md_fs_origin_vector *);
 void md_fs_origin_vector_free(struct md_fs_origin_vector *);

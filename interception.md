@@ -432,9 +432,10 @@ acknowledgement. Native loader validation remains a native `fstat`; guest metada
 uses the shared filesystem provider.
 
 The same address-space owner retains shared adapter buffers. Once per exec,
-the bootstrap obtains a size-sealed memfd through ADDFD in its private table,
-maps it and closes the setup FD before guest entry. This installation selects
-atomic or split delivery for the broker. Fork retains the shared
+the bootstrap obtains a size-sealed memfd in its private table, maps it
+and closes the setup FD before guest entry. This installation selects
+[atomic ADDFD, split delivery or a receiver inbox](kernel-compatibility.md#syscall-entry-and-fd-publication)
+from the host's response. Fork retains the shared
 allocator and inherited mapping, preventing overlapping leases between parent
 and child. Exec creates an independent pool; outstanding workers retain old
 storage until completion. The pool has 32 page-rounded response slots.
@@ -567,7 +568,7 @@ anonymous nofollow sources return the retained result through SCM_RIGHTS on the
 table-owned channel, without repeating the filesystem lookup.
 
 Mapped creation, temporary-file, ACL/xattr, mount-table and prepared-image results
-use [ADDFD publication](kernel-compatibility.md#syscall-entry-and-fd-publication)
+use [descriptor publication](kernel-compatibility.md#syscall-entry-and-fd-publication)
 for their data FD. The provider retains the original open description until
 release. The destination table turn orders installation and allocation-free
 origin publication, not worker execution or guest data IO. Atomic SEND combines
@@ -986,8 +987,8 @@ this is not an empty or partially fabricated mount list.
 
 The supervisor first attempts kernel remote-memory/descriptor access. A
 host permission denial retains the task-affine fallback, which exports a
-retained descriptor through SCM_RIGHTS,
-uses notification ADDFD and resumes a bounded copy at the original call site.
+retained descriptor through SCM_RIGHTS, uses the selected delivery mechanism
+and resumes a bounded copy at the original call site.
 Instruction-only copy faults return EFAULT. Replies check the notification ID.
 If a retained-directory open installed an FD before its separate reply was
 cancelled, the return checkpoint supplies that number without reopening the path.

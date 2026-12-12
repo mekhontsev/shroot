@@ -14,7 +14,7 @@ POLICY = ('plain', 'blocked', 'ignored', 'allow', 'errno', 'trap', 'blocked-trap
           'optional-native-calls', 'unavailable-calls', 'accept-calls', 'socket-service-filter',
           'vfork-shared-socket', 'namespace-service-filter', 'relative-path-filter',
           'proc', 'proc-limits', 'dumpability')
-SYNC = ('tsync-cold', 'tsync-cold-fork', 'tsync-notification', 'tsync-notification-native',
+SYNC = ('filter-flags', 'tsync-cold', 'tsync-cold-fork', 'tsync-notification', 'tsync-notification-native',
         'tsync-continue', 'tsync-continue-native', 'tsync-continue-identity',
         'tsync-continue-fcntl', 'tsync-continue-open', 'tsync-continue-stat', 'tsync-continue-pid', 'socket-tsync',
         'signal-wait-tsync', 'signal-epoll-tsync')
@@ -22,7 +22,7 @@ NOTIFICATIONS = ('listener', 'listener-continue', 'listener-error', 'listener-cl
                  'listener-stat', 'listener-stat-interrupt', 'listener-stat-restart',
                  'listener-reject', 'listener-cold', 'listener-cold-continue',
                  'listener-interrupt', 'listener-restart', 'listener-cold-interrupt',
-                 'listener-cold-restart', 'listener-addfd-send', 'listener-addfd',
+                 'listener-cold-restart', 'listener-addfd-send', 'listener-addfd-last', 'listener-addfd',
                  'listener-addfd-fixed', 'listener-addfd-fixed-send',
                  'listener-addfd-protected-send', 'listener-addfd-protected-fixed',
                  'listener-addfd-protected', 'listener-exec', 'listener-target-death')

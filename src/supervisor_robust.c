@@ -229,6 +229,7 @@ static void retained_replace_finish(struct retained_memory *m,int commit) {
 
 static void retained_creation_finish(struct retained_memory *m,long error) {
     struct thread *t=m->creator;
+    if (error) md_task_retained_discard(&m->retained);
     if (m->checkpoint_suspended) md_task_checkpoint_restore(&checkpoints,t->pid);
     m->checkpoint_suspended=0; m->creator=NULL; retained_creation=NULL;
     if (m->order.queue && md_resource_order_cancel(&m->order)==1)
@@ -279,13 +280,12 @@ static void retained_track_actor(struct retained_memory *m) {
     m->indexed=retained_actors[bucket]; retained_actors[bucket]=m;
     md_task_wait_track(&task_wait,&m->wait,m->retained.actor);
     int initial=helper_newborn(m->retained.actor);
-    if (initial==MD_TASK_BIRTH_READY) {
-        int state=md_task_retained_event(&m->retained,m->retained.actor,
-            (PTRACE_EVENT_STOP<<16)|(SIGTRAP<<8)|0x7f);
-        CHECK(state>=0);
-    } else if (initial==MD_TASK_BIRTH_EXIT) {
-        m->error=-ESRCH;
-    } else CHECK(initial==MD_TASK_BIRTH_PENDING);
+    if (initial==MD_TASK_BIRTH_PENDING) return;
+    CHECK(initial==MD_TASK_BIRTH_READY || initial==MD_TASK_BIRTH_EXIT);
+    m->exit_held=initial==MD_TASK_BIRTH_EXIT;
+    if (m->retained.parent_terminal) return;
+    int event=m->exit_held ? PTRACE_EVENT_EXIT : PTRACE_EVENT_STOP;
+    CHECK(!md_task_retained_event(&m->retained,m->retained.actor,(event<<16)|(SIGTRAP<<8)|0x7f));
 }
 
 static void robust_cleanup_complete(struct retained_memory *m,int state) {
@@ -644,6 +644,16 @@ int retained_runnable(void) {
 }
 
 pid_t retained_take(int *status,struct rusage *usage) {
+    if (retained_creation && retained_creation->retained.parent_terminal
+            && !retained_creation->retained.scan) {
+        /* Replay through the original owner (including mapping repair), not
+         * through the actor's final scratch checkpoint. */
+        struct thread *t=retained_creation->creator;
+        *status=t->robust.status;
+        if (usage) *usage=t->robust.usage;
+        retained_creation->retained.parent_terminal=0;
+        return t->pid;
+    }
     if (retained_barrier && !retained_creation && !retained_retirement) {
         pid_t pid=quiesce_take_event(retained_barrier,status,usage);
         if (pid) return pid;
@@ -701,13 +711,21 @@ int retained_event(pid_t pid,int status,const struct rusage *usage) {
     if (birth && (pid==birth->retained.parent.actor || m==birth)) {
         struct thread *t=birth->creator;
         if (!m && task_call_signal(t,&birth->retained.parent,status)) return 1;
-        int terminal=!WIFSTOPPED(status) || event==PTRACE_EVENT_EXIT || event==PTRACE_EVENT_EXEC;
+        /* An early actor exit still belongs to private retirement. Do not
+         * release its exit stop or finish the borrowed caller here. */
+        if (m && !WIFSTOPPED(status)) m->dead=1;
+        else if (m && event==PTRACE_EVENT_EXIT) m->exit_held=1;
         int state=md_task_retained_event(&birth->retained,pid,status);
         retained_track_actor(birth);
-        if (birth->retained.parent_terminal || (terminal && m==birth)) {
-            if (m==birth) birth->error=-ESRCH;
-            retained_creation_finish(birth,-ESRCH);
-            if (!m) return 0;
+        if (!m && birth->retained.parent_terminal) {
+            if (!state) {
+                CHECK(!t->robust.terminal && birth->retained.scan);
+                t->robust.status=status;
+                t->robust.usage=usage ? *usage : (struct rusage){0};
+                return 1;
+            }
+            retained_creation_finish(birth,birth->retained.error ? birth->retained.error : -ESRCH);
+            return 0;
         } else if (state==-EAGAIN) {
             if (!m && task_call_signal(t,&birth->retained.parent,status)) return 1;
             if (!m) return 0;
@@ -716,7 +734,7 @@ int retained_event(pid_t pid,int status,const struct rusage *usage) {
             if (state==-ESRCH) { if (!m) t->resume_lost=1; return 1; }
             retained_creation_finish(birth,state); return 1;
         } else {
-            if (state==1) retained_creation_finish(birth,birth->error);
+            if (state==1) retained_creation_finish(birth,birth->retained.error);
             return 1;
         }
     }
@@ -782,6 +800,7 @@ void retained_destroy(void) {
     md_task_quiesce_destroy(retained_barrier); retained_barrier=NULL;
     while (retained_memories) {
         struct retained_memory *m=retained_memories; retained_memories=m->next;
+        md_task_retained_discard(&m->retained);
         md_task_wait_untrack(&task_wait,&m->wait);
         if (m->order.queue && md_resource_order_cancel(&m->order)==1) md_resource_order_complete(&m->order);
         free(m);

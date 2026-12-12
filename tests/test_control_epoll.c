@@ -4,6 +4,7 @@
 #include "control_subscription.h"
 #include "event_signal.h"
 #include "fd_weak.h"
+#include "test_fd_accounting.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -419,6 +420,7 @@ static void task_affinity(uint32_t policy) {
     puts("PASS task epoll: caller domain, edge/one-shot state, internal token isolation, reservation rollback and stale events");
 }
 void test_control_epoll(void) {
+    md_test_prepare_fd_transfer();
     struct md_control_epoll *q=md_control_epoll_new(); assert(q);
     struct md_fd_object *object=md_control_epoll_object(q);
     assert(md_control_epoll_native_wait(NULL));

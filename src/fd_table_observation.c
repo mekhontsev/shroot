@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "fd_table_observation.h"
 #include "task_descriptor.h"
+#include "task_status.h"
 #include "directory_record.h"
 #include <fcntl.h>
 #include <limits.h>
@@ -109,6 +110,18 @@ int md_fd_range_reader_read(struct md_fd_range_reader *reader,pid_t actor,unsign
         return MD_FD_RANGE_NO_DIRECTORY;
     if (next<0) return (int)next;
     page->next=next; return 0;
+}
+int md_fd_private_cleanup_page(pid_t actor,unsigned first,struct md_fd_range_page *page) {
+    /* Closing slots may invalidate ordinal proc cookies. Never reuse the
+     * previous offset after mutation, even when some low slots are retained. */
+    struct md_fd_range_reader reader={0};
+    int error=md_fd_range_reader_read(&reader,actor,first,UINT_MAX,0,page);
+    md_fd_range_reader_close(&reader);
+    if (error!=MD_FD_RANGE_NO_DIRECTORY) return error;
+    long capacity=md_task_fd_capacity(actor);
+    if (capacity<0) return (int)capacity;
+    page->slots=(unsigned)capacity;
+    return 0;
 }
 /* Proc emits numeric entries in allocation order. A receive installs the
  * lowest available slots in that same order; control/header faults can leave

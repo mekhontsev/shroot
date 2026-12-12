@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "seccomp_notify.h"
+#include "notification_id.h"
 #include "notification_result.h"
 #include "received_fds.h"
+#include "fs_wire.h"
 #include "pid_namespace.h"
 #include "task_resources.h"
 #include <assert.h>
@@ -65,7 +67,28 @@ static void cancel_installed(void *context,int listener,uint64_t id,int fd) {
     assert(read(cut->channel,&byte,1)==1 && byte=='x');
     assert(!md_notification_retire(listener,id,fd));
 }
-static void checked_delivery_cut(int fixed) {
+enum delivery_cut { CHECKED_INSTALL, RECEIVER_INSTALL, SENDER_EXIT, TARGET_EXIT,
+    LENT_REPLY, LENT_CLOSE, LENT_EXIT };
+static void receiver_install(int channel,int target,enum delivery_cut cut) {
+    /* EVENT_WAIT: the first wait lends the receiver to the transfer. The
+     * second wait returns the listener's reply. The fixture bounds both. */
+    assert(syscall(SYS_getppid)==0);
+    if (cut==TARGET_EXIT || cut==LENT_EXIT) return;
+    if (cut==LENT_REPLY) { assert(syscall(SYS_getppid)==49); return; }
+    if (cut==LENT_CLOSE) { assert(syscall(SYS_getppid)==-1 && errno==ENOSYS); return; }
+    struct pollfd ready={.fd=channel,.events=POLLIN};
+    assert(poll(&ready,1,-1)==1 && (ready.revents&POLLIN));
+    int fd; unsigned count; char byte;
+    assert(md_fs_receive_fds(channel,&byte,1,&fd,1,&count)==1 && count==1);
+    if (target>=0) {
+        assert(dup3(fd,target,O_CLOEXEC)==target && !close(fd));
+        fd=target;
+    }
+    assert(write(channel,&fd,sizeof(fd))==sizeof(fd));
+    assert(syscall(SYS_getppid)==fd && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+    assert(read(fd,&byte,1)==1 && byte=='x' && !close(fd));
+}
+static void delivery_cut(int fixed,enum delivery_cut stage) {
     int channel[2],data[2];
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel) && !pipe2(data,O_CLOEXEC));
     assert(write(data[1],"x",1)==1 && !close(data[1]));
@@ -77,11 +100,21 @@ static void checked_delivery_cut(int fixed) {
     assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     int listener=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_NEW_LISTENER,&program);
     assert(listener>=0);
+    int receiver=stage!=CHECKED_INSTALL;
+    if (!receiver) {
+        /* No pending ID and no SEND flag: only an unknown ADDFD command
+         * selects receiver staging. A real host denial must fail. */
+        struct seccomp_notif_addfd probe={.srcfd=(unsigned)data[0]};
+        assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&probe)==-1 && (errno==ENOENT || errno==EINVAL));
+        receiver=errno==EINVAL;
+        if (receiver) dprintf(STDOUT_FILENO,"Native ADDFD unavailable: staging receiver installation\n");
+    }
     pid_t pid=fork(); assert(pid>=0);
     if (!pid) {
         close(channel[0]); close(listener);
         if (fixed) assert(dup3(channel[1],data[0],O_CLOEXEC)==data[0]);
         else close(data[0]);
+        if (receiver) { receiver_install(channel[1],fixed ? data[0] : -1,stage); _exit(0); }
         struct sigaction action={.sa_handler=interrupt_delivery}; sigemptyset(&action.sa_mask);
         sigset_t set; sigemptyset(&set); sigaddset(&set,SIGUSR1);
         assert(!sigaction(SIGUSR1,&action,NULL) && !sigprocmask(SIG_UNBLOCK,&set,NULL));
@@ -98,25 +131,99 @@ static void checked_delivery_cut(int fixed) {
     struct md_seccomp_notify *q=md_seccomp_notify_new(NULL); assert(q);
     struct md_control_file file=md_seccomp_notify_control(q);
     struct md_seccomp_notification_kernel kernel={.listener=listener,.id=physical.id,.borrowed=1,
-        .files=md_fd_origins_new(),.wake_checked=cancel_installed,.wait=&cut};
+        .files=md_fd_origins_new(),.receiver_installs=receiver,.wake_checked=receiver ? NULL : cancel_installed,.wait=&cut};
     struct md_seccomp_notification *request=NULL;
     assert(kernel.files && !md_seccomp_notify_begin_kernel(q,pid,NULL,&physical.data,&kernel,&request));
     struct md_control_pending *p=NULL;
+    if (stage==LENT_CLOSE) assert(!md_seccomp_notification_lend(request));
     assert(!call(file,SECCOMP_IOCTL_NOTIF_RECV,&message,sizeof(message),&p));
     p->copied(p,0); p->dispose(p); p=NULL;
+    if (stage==LENT_REPLY || stage==LENT_CLOSE || stage==LENT_EXIT) {
+        if (stage!=LENT_CLOSE) assert(!md_seccomp_notification_lend(request));
+        assert(md_seccomp_notification_lend(request)==-EBUSY);
+        assert(!call(file,_IOR(SECCOMP_IOC_MAGIC,2,__u64),&message.id,sizeof(message.id),&p));
+        assert(!call(file,_IOW(SECCOMP_IOC_MAGIC,2,__u64),&message.id,sizeof(message.id),&p));
+        if (stage==LENT_EXIT) {
+            md_seccomp_notification_release(request);
+        } else {
+            struct seccomp_notif_resp reply={.id=message.id,.val=49};
+            if (stage==LENT_CLOSE) md_seccomp_notify_close(q);
+            else assert(!call(file,SECCOMP_IOCTL_NOTIF_SEND,&reply,sizeof(reply),&p));
+            struct seccomp_notif rearmed={0};
+            assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&rearmed) && rearmed.pid==(unsigned)pid);
+            assert(!md_seccomp_notification_rearm(request,0,rearmed.id));
+            assert(md_seccomp_notification_rearm(request,0,rearmed.id)==-ENOENT);
+            md_seccomp_notification_release(request);
+        }
+        assert(call(file,_IOR(SECCOMP_IOC_MAGIC,2,__u64),&message.id,sizeof(message.id),&p)==-ENOENT);
+        assert(call(file,_IOW(SECCOMP_IOC_MAGIC,2,__u64),&message.id,sizeof(message.id),&p)==-ENOENT);
+        int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+        md_seccomp_notify_close(q); md_seccomp_notify_release(q);
+        md_fd_origins_release(kernel.files); close(listener); close(channel[0]); close(data[0]);
+        return;
+    }
     struct md_received_fds *source=NULL;
     assert(!md_received_fds_reserve(&source,1)); source->fds[source->count++]=data[0];
     struct md_control_actor actor={.descriptor=source,.descriptor_number=data[0]};
     struct seccomp_notif_addfd add={.id=message.id,.srcfd=data[0],.newfd=fixed ? (unsigned)data[0] : 0U,
         .newfd_flags=O_CLOEXEC,.flags=SECCOMP_ADDFD_FLAG_SEND|(fixed ? SECCOMP_ADDFD_FLAG_SETFD : 0)};
+    if (stage==SENDER_EXIT && !fixed) add.flags=0;
     long result=file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&p);
-    assert(result>=0 && result==cut.installed && (!fixed || result==data[0]));
-    p->dispose(p); p=NULL;
-    assert(file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&p)==-ENOENT && !p);
-    md_seccomp_notify_close(q);
     struct seccomp_notif_resp saved={0};
-    assert(md_seccomp_notification_result(request,&saved)==1 && saved.val==result && !saved.error);
-    int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    if (!receiver) {
+        assert(result>=0 && result==cut.installed && (!fixed || result==data[0]));
+        p->dispose(p); p=NULL;
+        assert(file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&p)==-ENOENT && !p);
+    } else {
+        assert(result==MD_OPERATION_PENDING && p && p->resume(p,NULL,0)==MD_OPERATION_PENDING);
+        struct md_control_pending *other=NULL;
+        assert(file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&other)
+            ==-EINPROGRESS && !other);
+        md_received_fds_release(source); source=NULL;
+        if (stage==SENDER_EXIT) { p->dispose(p); p=NULL; }
+        struct seccomp_notif_addfd transfer={0};
+        assert(md_seccomp_notification_transfer(request,&transfer)==1);
+        assert(transfer.id==message.id && transfer.flags==add.flags && transfer.newfd==add.newfd
+            && transfer.newfd_flags==O_CLOEXEC && fcntl(transfer.srcfd,F_GETFD)==FD_CLOEXEC);
+        struct md_fd_order next={0};
+        assert(!md_fd_order_begin(kernel.files,&next,NULL));
+        if (stage==TARGET_EXIT) {
+            int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+            md_seccomp_notification_release(request); request=NULL;
+            result=-ENOENT;
+        } else {
+            int fd=transfer.srcfd;
+            assert(md_fs_send_fds(channel[0],"f",1,&fd,1)==1);
+            /* EVENT_WAIT: the receiver reports its actual slot and rearms
+             * before we acknowledge publication against the new wait. */
+            assert(read(channel[0],&fd,sizeof(fd))==sizeof(fd) && fd>=0 && (!fixed || fd==data[0]));
+            struct seccomp_notif rearmed={0};
+            assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&rearmed) && rearmed.pid==(unsigned)pid);
+            assert(md_notification_validate(listener,physical.id)==-ENOENT);
+            assert(!call(file,SECCOMP_IOCTL_NOTIF_ID_VALID,&message.id,sizeof(message.id),&other));
+            assert(!md_seccomp_notification_result(request,&saved));
+            assert(!md_seccomp_notification_rearm(request,fd,rearmed.id));
+            assert(!md_seccomp_notification_transfer(request,&transfer));
+            assert(md_seccomp_notification_rearm(request,fd,rearmed.id)==-ENOENT);
+            if (!(add.flags&SECCOMP_ADDFD_FLAG_SEND)) {
+                assert(!md_seccomp_notification_result(request,&saved));
+                struct seccomp_notif_resp reply={.id=message.id,.val=fd};
+                assert(!call(file,SECCOMP_IOCTL_NOTIF_SEND,&reply,sizeof(reply),&other));
+            }
+            result=fd;
+        }
+        /* Target retirement must not wait for the surviving ioctl owner. */
+        assert(call(file,SECCOMP_IOCTL_NOTIF_ID_VALID,&message.id,sizeof(message.id),&other)==-ENOENT);
+        assert(!file.ops->poll(q));
+        assert(!md_fd_order_start(&next) && !md_fd_order_complete(&next));
+        if (p) { assert(p->resume(p,NULL,0)==result); p->dispose(p); }
+        assert(fcntl(data[0],F_GETFD)==-1 && errno==EBADF);
+    }
+    md_seccomp_notify_close(q);
+    if (request) {
+        assert(md_seccomp_notification_result(request,&saved)==1 && saved.val==result && !saved.error);
+        int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
     md_received_fds_release(source); md_seccomp_notification_release(request);
     md_fd_origins_release(kernel.files); md_seccomp_notify_release(q); close(listener); close(channel[0]);
 }
@@ -215,12 +322,17 @@ static void notification_pid_views(void) {
 }
 void md_test_seccomp_notify(void) {
     native_path_lifetime();
-    for (int fixed=0;fixed<2;++fixed) {
+    const struct { enum delivery_cut stage; int fixed; } cases[]={
+        {CHECKED_INSTALL,0},{CHECKED_INSTALL,1},{RECEIVER_INSTALL,0},
+        {SENDER_EXIT,0},{SENDER_EXIT,1},{TARGET_EXIT,1},
+        {LENT_REPLY,0},{LENT_CLOSE,0},{LENT_EXIT,0}
+    };
+    for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
         pid_t driver=fork(); assert(driver>=0);
-        if (!driver) { checked_delivery_cut(fixed); _exit(0); }
+        if (!driver) { delivery_cut(cases[i].fixed,cases[i].stage); _exit(0); }
         int status; assert(waitpid(driver,&status,0)==driver && WIFEXITED(status) && !WEXITSTATUS(status));
     }
-    puts("PASS checked ADDFD_SEND: lost physical reply preserves exact installed FD and rejects replay");
+    puts("PASS listener ADDFD: fresh and fixed slots, receiver rearm, sender and target exit, stale IDs");
     cancelled_before_receive();
     notification_pid_views();
     struct md_seccomp_notify *q=md_seccomp_notify_new(NULL); assert(q);

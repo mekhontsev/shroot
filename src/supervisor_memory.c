@@ -482,7 +482,7 @@ void memory_buffer_control(struct thread *t,const struct supervisor_control_requ
         if (!target || (!(control->args[1]&O_PATH) && !proc_allowed(t->pid,target->pid))) {
             result=-EACCES; break;
         }
-        if (memory_access_defer(t,target->memory,memory_open_retry)) {
+        if (task_access_defer(t,target,memory_open_retry)) {
             t->fs.request=*control;
             if (r) t->fs.registers=*r;
             return;
@@ -734,14 +734,17 @@ static void mapping_admitted(struct thread *t) {
     /* Admission, access checks and the memory turn need no registers. Only
      * the private-table mapper or guarded FD loan borrows a stopped task. */
     if (entry_require_stop(t,MD_CONTEXT_MEMORY,0,mapping_admitted)) return;
+    /* Without ADDFD, map in the helper's private table before taking a
+     * guest table turn or stopping peers for a loan we cannot publish. */
+    int direct=owner->file && !fd_inbox_required();
     int error=0;
     if (!owner->admitted) {
         owner->continuation=t->fs.registers;
         owner->admitted=1;
         error=task_observe_exit(t);
-        if (!error && owner->file) owner->guarded=!md_task_mapping_safe(owner->request.source);
+        if (!error && direct) owner->guarded=!md_task_mapping_safe(owner->request.source);
     }
-    if (!error) error=owner->file ? mapping_direct_start(t) : mapping_helper_start(t);
+    if (!error) error=direct ? mapping_direct_start(t) : mapping_helper_start(t);
     if (error) mapping_complete(owner,(struct md_task_helper_result){.value=error,.descriptor=-1});
 }
 
@@ -1047,7 +1050,7 @@ void memory_start(struct thread *t) {
             /* The running file-table turn authenticates this immutable pin.
              * Typed providers, uncertain slots and denied pin access still
              * take the exact kernel-descriptor capture path below. */
-            if (native.kind==S_IFREG) {
+            if (native.kind==S_IFREG && md_fs_anchor_fd(native.origin)>=0) {
                 captured=md_memory_mapping_pin(t->memory,&t->memory_op.change,
                     md_fs_anchor_fd(native.origin),call->args[5]);
             }
@@ -1392,8 +1395,11 @@ int memory_available(pid_t pid) {
         && (!task_action_execution || !md_task_quiesce_contains(task_action_barrier,pid));
 }
 
-int memory_access_defer(struct thread *t,const struct md_interception_memory *memory,void (*retry)(struct thread *)) {
-    if (!memory_execution || (!memory_execution->global && memory_execution->actor->memory!=memory)) return 0;
+int task_access_defer(struct thread *t,const struct thread *target,void (*retry)(struct thread *)) {
+    /* EVENT_WAIT: a mapping transaction owns the mm, a borrowed stop owns
+     * only its task. Both wake retained requests when they return custody. */
+    int mapping=memory_execution && (memory_execution->global || memory_execution->actor->memory==target->memory);
+    if (!mapping && !task_remote_action(target)) return 0;
     CHECK(!t->memory_op.access_retry || t->memory_op.access_retry==retry);
     t->memory_op.access_retry=retry;
     retry_wait(t,RETRY_MEMORY_ACCESS);

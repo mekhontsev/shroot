@@ -68,7 +68,7 @@ static int child(void *data) {
     return 0;
 }
 static void exercise(int baseline, int protected, int channel) {
-    if (baseline) assert(!md_test_kernel_profile_install(1));
+    if (baseline) assert(!md_test_kernel_profile_install(baseline));
     assert(!prctl(PR_SET_DUMPABLE,!protected));
     struct md_task_lifetime leader={.fd=-1};
     assert(!md_task_lifetime_open(&leader,getpid()));
@@ -126,7 +126,8 @@ int main(int argc, char **argv) {
         if (argc<3 || strcmp(argv[1],"--host")) {
             fputs("usage: kernel_baseline [--host NATIVE-FIXTURE ...]\n",stderr); return 2;
         }
-        assert(!md_test_kernel_profile_install(1));
+        int profile=md_test_kernel_profile_prepare(argc,argv);
+        assert(!md_test_kernel_profile_install(profile ? profile : MD_TEST_PROFILE_5_15));
         execv(argv[2],argv+2); perror("baseline exec"); return 126;
     }
     alarm(20);
@@ -136,10 +137,11 @@ int main(int argc, char **argv) {
     assert(waitpid(metadata,&metadata_status,0)==metadata && WIFEXITED(metadata_status) && !WEXITSTATUS(metadata_status));
     assert(!md_task_descriptor_needs_export(-EBADF));
     assert(!md_task_descriptor_needs_export(-EINVAL));
-    for (int baseline=0;baseline<2;++baseline) for (int protected=0;protected<2;++protected) {
+    const int profiles[]={0,MD_TEST_PROFILE_5_15,MD_TEST_PROFILE_5_10,MD_TEST_PROFILE_5_4};
+    for (unsigned i=0;i<sizeof(profiles)/sizeof(*profiles);++i) for (int protected=0;protected<2;++protected) {
         int channel[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
         pid_t pid=fork(); assert(pid>=0);
-        if (!pid) { close(channel[0]); exercise(baseline,protected,channel[1]); _exit(0); }
+        if (!pid) { close(channel[0]); exercise(profiles[i],protected,channel[1]); _exit(0); }
         close(channel[1]);
         /* EVENT_WAIT: full child-group reaping bounds final task teardown. */
         int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));

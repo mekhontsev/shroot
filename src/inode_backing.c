@@ -242,6 +242,10 @@ int mdi_copy_body(struct md_inode_store *s, int source, int destination, const s
     if (!r) r=mdi_sync(s,destination);
     return r;
 }
+static int regular_backing(const struct mdi_node *node, const struct stat *st) {
+    return node->kind==S_IFREG && S_ISREG(st->st_mode)
+        && st->st_dev==node->device && st->st_ino==node->inode;
+}
 int mdi_copy_up(struct md_inode_store *s, struct mdi_node *node) {
     if (mdi_readonly(s)) return -EROFS;
     int mark=s->overlay ? mdi_overlay_touch(s,node) : 0;
@@ -254,7 +258,7 @@ int mdi_copy_up(struct md_inode_store *s, struct mdi_node *node) {
     if (source < 0) return -errno;
     struct stat before = {0}, after = {0};
     int r = fstat(source, &before) ? -errno : 0;
-    if (!r && (before.st_dev != node->device || before.st_ino != node->inode || !S_ISREG(before.st_mode))) r = -ESTALE;
+    if (!r && !regular_backing(node,&before)) r = -ESTALE;
     char backing[33], temporary[48] = {0};
     if (!r) r = mdi_random_id(backing);
     int destination = -1;
@@ -329,7 +333,8 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
     int r = mdi_begin(s, 0);
     if (r) return r;
     struct mdi_node node;
-    r = mdi_fd(s, original, &node);
+    struct stat physical;
+    r = mdi_fd_identity(s, original, &node, &physical);
     if (!r && (flags & O_DIRECTORY) && node.kind != S_IFDIR) r = -ENOTDIR;
     if (!r && node.kind==S_IFLNK && !(flags&O_PATH)) r=-ELOOP;
     if (!r && node.kind==S_IFSOCK && !(flags&O_PATH)) r=-ENXIO;
@@ -337,7 +342,14 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
     if (!r && write && (mutable || node.kind==S_IFREG) && mdi_readonly(s)) r=-EROFS;
     int device=!r && (node.kind==S_IFCHR || node.kind==S_IFBLK) && !(flags&O_PATH);
     if (device && s->nodev) r=-EACCES;
-    if (!r) r = mdi_open_permission(s, &node, flags,NULL);
+    struct stat observed;
+    int leaf=!r && node.descriptor==original+1;
+    int use_observed=leaf && !(flags&O_PATH);
+    if (use_observed) {
+        observed=physical;
+        mdi_stat_project(&node,&observed);
+    }
+    if (!r) r=mdi_open_permission(s,&node,flags,use_observed ? &observed : NULL);
     if (!r) r=mdi_landlock_object(s,&node,s->image_open ? MD_LL_EXECUTE : md_landlock_open_access(flags,node.kind));
     if (!r && mutable && (flags & O_PATH) && s->identity) {
         struct stat st;
@@ -361,11 +373,16 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
     int directory = r ? -1 : mdi_backing_directory(s, &node);
     if (!r && directory < 0) r = directory;
     if (!r) {
-        if (!deferred && !device && !native_plan && node.descriptor==original+1)
+        /* An old descriptor still resolves to its catalogue object after copy-up.
+         * Reopen only the current backing. Keep the catalogue's named pin
+         * for O_PATH|O_NOFOLLOW: a proc magic link would lose NOFOLLOW. */
+        int ready=!deferred && !device && !native_plan;
+        if (ready && regular_backing(&node,&physical)
+                && (leaf || (flags&(O_PATH|O_NOFOLLOW))!=(O_PATH|O_NOFOLLOW)))
             fd=md_open_pinned(original,flags);
         else {
             fd=mdi_backing_open(s,&node,O_PATH);
-            if (fd>=0 && !deferred && !device && !native_plan) {
+            if (fd>=0 && ready) {
                 int pin=fd;
                 fd=md_open_pinned(pin,flags);
                 close(pin);

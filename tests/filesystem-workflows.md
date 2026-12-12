@@ -121,6 +121,16 @@ not establish transparent application mount-origin transfer merely by importing
 a component parcel. Source/message association, store authorization and receiver
 publication each need their own proof.
 
+### Descriptor Capacity
+
+`buffer-descriptors` fills the table before the first result and checks zero
+and one free slot, both close-on-exec settings, protected callers, repeated
+reads and a CLONE_FILES peer that survives the opener. `proc-open-slots`
+collects its comparison data in the target to avoid prewarming the reader.
+The native `fd-observation` suite detaches at marker consumption and again
+after kernel installation but before acknowledgement. Only the latter
+publishes a descriptor, including when its number is zero.
+
 ### Optional Transport Experiments
 
 `fd-parcel`, `pidfd-table` and `mapping-task` are isolated experiments, not
@@ -331,6 +341,11 @@ only its ABI probe runs outside Shroot on that device.
 
 `test_kernel_vm.py` requires local `qemu-system-aarch64` and `cpio`. It creates a
 minimal initramfs and records kernel/fixture/init hashes and the serial log.
+For offline workloads, repeat `--host-initramfs FILE.cpio` in extraction order.
+Stage the workload once per comparison and reuse the same layers and store
+snapshot across kernels. Check the ordered `hostLayers`, `hostInitramfsSha256`,
+fixture arguments and snapshot hash in each report. Only the kernel and its
+required disk modules should change.
 The VM has no network, host filesystem attachment or Docker service. Its init
 runs the contract as UID 1000 and powers off only that VM; it does not reboot
 Android. A process deadline kills a hung emulator. This control is a reference
@@ -442,10 +457,12 @@ imported descriptors at once. For that case use `test_kernel_vm.py --nofile
 
 The suite covers directory/name events, rename cookies, file-data events,
 read/readv/FIONREAD boundaries, concurrent readers, dup/fcntl, queued SCM_RIGHTS
-through recvmsg/recvmmsg, descriptor reuse, EINTR/SA_RESTART and 64 execs with
-constant filter count. The complete glibc/musl suite runs again with dumpability
-disabled. A test-only observer outside the runtime checks the sending task's
-filter count across exec, without opening a guest proc FD to take the measurement.
+through recvmsg/recvmmsg, descriptor reuse, EINTR/SA_RESTART and 64 execs.
+The complete glibc/musl suite runs again with dumpability disabled. An external
+observer verifies the sender and active filter mode without opening a guest
+proc FD. It also checks the physical filter count across exec, receive and
+descriptor churn when host procfs exposes `Seccomp_filters`. Otherwise it
+reports the count as unavailable; mode alone cannot establish stack depth.
 `receive-filtered` runs in Base and Lazy. A guest filter denies further
 filter installation and `MSG_PEEK`. The denied peek leaves the queue,
 descriptor table and both filter counts unchanged. Receiving an inotify FD

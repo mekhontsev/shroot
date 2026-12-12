@@ -434,7 +434,7 @@ __attribute__((noinline)) static long path_metadata(const struct md_fs *fs, long
             return -EINVAL;
         if (nr == SYS_statx)
             flags &= ~(AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC);
-        r = md_namespace_inspect(fs, operand, first, flags, nr==SYS_statx ? MD_FS_STAT_MOUNT : 0, &out);
+        r = md_namespace_inspect(fs, operand, first, flags, md_fs_stat_mode(nr,a[3]), &out);
         if (r==-EREMOTE && out.result.info.mount_id)
             return md_namespace_proc_link_metadata(nr,a,out.data,out.result.info.mount_id);
         if (r==-EREMOTE) return md_namespace_host_call(fs,fs->image ? fs->image->executable_path : "",nr,a,1,out.data,out.result.proc_namespace);

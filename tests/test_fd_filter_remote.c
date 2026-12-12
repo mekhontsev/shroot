@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_filter_program.h"
+#include "notification_id.h"
 #include "task_filter.h"
 #include "task_quiesce.h"
 #include "interception.h"
@@ -742,7 +743,7 @@ static void notification_injection(int protected,int interrupt,int retire,int co
         fprintf(stderr,"notification injection protected=%d interrupt=%d retire=%d collected=%d stage=%u status=%#x ready=%d result=%ld\n",
             protected,interrupt,retire,collected,call.stage,status,ready,call.result);
     assert(ready==1 && call.result==(interrupt ? -512 : -ENOKEY));
-    assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&request.id)==-1 && errno==ENOENT);
+    assert(md_notification_validate(listener,request.id)==-ENOENT);
     if (collected) {
         args=(struct md_task_call_arguments){.number=SYS_gettid};
         assert(!md_task_call_again(&call,&args));

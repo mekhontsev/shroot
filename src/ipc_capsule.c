@@ -263,12 +263,13 @@ int md_ipc_capsules_receive(struct md_ipc_capsules *s, const struct md_ipc_bindi
         if (!error) parcel.count=p.metadata;
     }
     if (!error && p.metadata && !s->imports) error=md_fs_origin_imports_new(b->scope->root,&s->imports);
-    if (!error && p.kind==PORTABLE && p.metadata) error=md_fs_origin_import(s->imports,&p.route,&parcel,&vector);
     if (!error) error=md_received_fds_reserve(&received,p.route.count);
     if (!error) {
         error=take_vector(rights,p.route.count,received->fds,direct);
         if (!error) received->count=p.route.count;
     }
+    if (!error && p.kind==PORTABLE && p.metadata)
+        error=md_fs_origin_import(s->imports,&p.route,&parcel,received,&vector);
     if (!error && p.kind==PORTABLE_TYPED) error=md_descriptor_parcel_import(s->imports,&p.route,&parcel,received);
     if (!error && (p.kind==LOCAL || (p.kind==PORTABLE && p.metadata))) {
         unsigned count=local ? md_fd_message_count(local) : md_fs_origin_vector_count(vector);
@@ -277,7 +278,7 @@ int md_ipc_capsules_receive(struct md_ipc_capsules *s, const struct md_ipc_bindi
         struct md_fd_object *objects[MD_FD_RECEIPT_MAX];
         for (unsigned i=0;!error && i<count;++i) {
             objects[i]=local ? md_fd_message_origins(local)[i] : md_fs_anchor_object(entries[i]);
-            struct md_fs_anchor *anchor=md_fs_anchor_from_object(objects[i]);
+            struct md_fs_anchor *anchor=local ? md_fs_anchor_from_object(objects[i]) : NULL;
             if (anchor && (objects[i]==md_fs_anchor_object(anchor) || md_fifo_description_is(objects[i])))
                 error=md_fs_anchor_check_fd(anchor,received->fds[i]);
         }

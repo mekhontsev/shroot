@@ -1,18 +1,17 @@
 #define _GNU_SOURCE
 #include "storage_database.h"
 #include "private_tree.h"
+#include "test_private_files.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/close_range.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 static unsigned descriptors(void) {
@@ -54,7 +53,7 @@ static int value(sqlite3 *db) {
 struct worker_directory { int directory, slot, result; };
 static void *open_in_private_table(void *context) {
     struct worker_directory *w=context;
-    assert(!syscall(SYS_close_range,w->slot,w->slot,CLOSE_RANGE_UNSHARE));
+    assert(!md_test_private_fd_table());
     assert(dup3(w->directory,w->slot,O_CLOEXEC)==w->slot);
     sqlite3 *db=NULL;
     w->result=md_database_open(w->slot,"state.db",1,&db);

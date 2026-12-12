@@ -4,6 +4,8 @@
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <netinet/in.h>
+#include <sched.h>
 #include <stddef.h>
 #include <signal.h>
 #include <stdio.h>
@@ -47,6 +49,32 @@ static int check_view(const char *path,int count) {
     }
     return 0;
 }
+/* stdin is the intentionally inherited peer; neither supervisor-owned socket
+ * may appear at any number, including a duplicate outside the original slots. */
+static int owner_sockets_absent(char **cookies) {
+    unsigned long long control=strtoull(cookies[0],NULL,10),
+        first=strtoull(cookies[1],NULL,10), second=strtoull(cookies[2],NULL,10);
+    DIR *dir=opendir("/proc/self/fd");
+    if (!dir) return 0;
+    int valid=1, seen=0;
+    while (valid) {
+        errno=0;
+        struct dirent *entry=readdir(dir);
+        if (!entry) { valid=!errno; break; }
+        if (entry->d_name[0]=='.') continue;
+        int fd=atoi(entry->d_name);
+        unsigned long long cookie=0;
+        socklen_t size=sizeof(cookie);
+        if (getsockopt(fd,SOL_SOCKET,SO_COOKIE,&cookie,&size)) {
+            valid=errno==ENOTSOCK;
+            continue;
+        }
+        valid=size==sizeof(cookie) && cookie && cookie!=first && cookie!=second;
+        if (fd==STDIN_FILENO && cookie==control) seen=1;
+    }
+    return !closedir(dir) && valid && seen;
+}
+
 enum test_policy { PERMIT, DENY_PRIORITY, DENY_PRIORITY_AND_TAGGED_IDS };
 
 static int check_policy(enum test_policy policy,int count) {
@@ -140,7 +168,47 @@ static int exec_filter_pressure(char **command) {
     execv(command[0],command); perror("budget exec"); return 1;
 }
 
+static int private_loopback(void) {
+    /* A real managed endpoint must work after bootstrap, but none has no
+     * uplink. UDP connect selects a route without sending a packet. */
+    struct sockaddr_in peer={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    socklen_t length=sizeof(peer);
+    int receiver=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    if (receiver<0 || bind(receiver,(void *)&peer,sizeof(peer))
+            || getsockname(receiver,(void *)&peer,&length)) { perror("private receiver"); return 1; }
+    if (length!=sizeof(peer) || !peer.sin_port || peer.sin_addr.s_addr!=htonl(INADDR_LOOPBACK)) return 1;
+    int fd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    if (fd<0 || connect(fd,(void *)&peer,sizeof(peer))) { perror("private loopback"); return 1; }
+    if (close(fd) || close(receiver)) return 1;
+    fd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    if (fd<0) { perror("off-link socket"); return 1; }
+    peer.sin_addr.s_addr=htonl(0xc0000201); /* 192.0.2.1, TEST-NET-1 */
+    int result=connect(fd,(void *)&peer,sizeof(peer)),error=errno;
+    if (close(fd)) return 1;
+    if (result!=-1 || error!=ENETUNREACH) {
+        fprintf(stderr,"private off-link connect: result=%d errno=%d\n",result,error);
+        return 1;
+    }
+    puts("PASS private loopback: no off-link route");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"private-loopback")) return private_loopback();
+    if (argc==2 && !strcmp(argv[1],"offline-exec")) {
+        if (unshare(CLONE_NEWNET)) { perror("private network"); return 1; }
+        execl(argv[0],argv[0],"offline-socket",NULL);
+        perror("private exec"); return 1;
+    }
+    if (argc==2 && !strcmp(argv[1],"offline-socket")) {
+        /* Exec just used this exact receiver in a private table. Once the
+         * guest has entered, an offline namespace admits datagrams only. */
+        int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+        if (fd>=0) { close(fd); fputs("guest received a private receiver\n",stderr); return 1; }
+        if (errno!=EPROTONOSUPPORT) { perror("offline socket"); return 1; }
+        puts("PASS offline exec: guest seqpacket denied");
+        return 0;
+    }
     if (argc>=3 && !strcmp(argv[1],"exec-filter-pressure")) return exec_filter_pressure(argv+2);
     if (argc==2 && (!strcmp(argv[1],"descriptor-batches") || !strcmp(argv[1],"mixed-descriptors"))) {
         int mixed=!strcmp(argv[1],"mixed-descriptors");
@@ -348,9 +416,8 @@ int main(int argc, char **argv) {
         puts("PASS guest limits: inherited soft/hard, raised soft, independent service budget");
         return 0;
     }
-    if (argc == 2 && (!strcmp(argv[1], "hold") || !strcmp(argv[1], "hold-owner"))) {
-        if (!strcmp(argv[1], "hold-owner")) for (int i = 4; i <= 5; ++i)
-            if (fcntl(i, F_GETFD) >= 0 || errno != EBADF) return 41;
+    if ((argc == 2 && !strcmp(argv[1], "hold")) || (argc == 5 && !strcmp(argv[1], "hold-owner"))) {
+        if (argc==5 && !owner_sockets_absent(argv+2)) return 41;
         if (fork() < 0) return 10;
         if (write(1, "ready\n", 6) != 6) return 11;
         for (;;) pause();

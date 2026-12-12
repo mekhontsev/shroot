@@ -3,6 +3,7 @@
 #include "control_file.h"
 #include "control_ioctl.h"
 #include "descriptor_calls.h"
+#include "fd_inbox.h"
 #include "fd_install.h"
 #include "fd_native_pin.h"
 #include "fd_object.h"
@@ -78,25 +79,6 @@ static int process_image_memory(const struct thread *caller,const struct thread 
 static void proc_file_request(struct thread *t, const struct md_proc_open_request *q);
 static int proc_write_capture(struct thread *t,size_t *total);
 
-void proc_query_begin(struct thread *t, const struct seccomp_notif *q, int target) {
-    struct metadata_operation *op = &t->metadata;
-    op->proc_stat=target>=0; op->task_open=target<0;
-    op->proc_directory=target>=0 ? target : (int)q->data.args[0];
-    op->request = *q; op->proc_attempted = 1; op->error = 0;
-    t->phase = PROC_CANCEL; tracee_request(t, PTRACE_INTERRUPT, NULL, NULL, "interrupt-proc-query");
-}
-
-void proc_query_start(struct thread *t) {
-    struct metadata_operation *op = &t->metadata;
-    CHECK(ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &op->request.id) == -1 && errno == ENOENT);
-    struct user_pt_regs regs = op->saved;
-    regs.pc = op->task_open ? abi.proc_open : EXPORT; regs.regs[30] = abi.exported_entry;
-    regs.regs[0] = op->proc_directory;
-    if (op->task_open) regs.regs[1] = op->request.data.args[2];
-    if (!set_registers(t->pid, &regs)) return;
-    t->phase = PROC_OPENING; resume(t->pid, 0);
-}
-
 long proc_image_finish(struct thread *t,long value) {
     struct md_notification_result *r=&t->proc.delivery;
     retry_clear(t,RETRY_PROC_DELIVERY);
@@ -130,6 +112,29 @@ void proc_deliver(struct thread *t) {
         CHECK(!proc_delivery_state(t,md_notification_result_progress(&t->proc.delivery)));
 }
 
+static int proc_snapshot_offer(struct thread *t,uint64_t id) {
+    if (fd_inbox_required()) {
+        /* A cancelled notice can restart. Keep the same snapshot until
+         * the adapter claims it or the enclosing open is retired. */
+        CHECK(md_notification_retire(listener,id,MD_FD_INBOX_REQUIRED)>=0);
+        return 0;
+    }
+    return proc_delivery_state(t,md_notification_result_offer(&t->proc.delivery,listener,id,fd_wakeup));
+}
+
+static int proc_snapshot_collect(struct thread *t,const struct md_proc_open_request *q) {
+    struct md_notification_result *r=&t->proc.delivery;
+    if (!fd_inbox_required() || !r->active || r->files!=t->resources.files || q->view
+            || r->source<0 || r->source!=t->proc.image_fd || (pid_t)r->call.args[1]!=q->process
+            || r->call.args[2]!=q->selector || r->call.args[3]!=q->flags) return -EPERM;
+    /* Move both leases to the ordinary mapped result. Its receipt owns
+     * publication even if the caller disappears after recvmsg. */
+    struct md_fs_buffer_open opened={.fd=t->proc.image_fd,.flags=q->flags,.object=r->origin};
+    t->proc.image_fd=-1; r->origin=NULL;
+    CHECK(!md_notification_result_clear(r));
+    return buffer_stage_rights(t,opened);
+}
+
 /* Consumes the snapshot FD, retaining it through destination publication. */
 static int proc_snapshot_install(struct thread *t,const struct seccomp_notif *q,int fd) {
     struct md_fd_object *pin=md_fd_native_pin_new(fd,NULL);
@@ -139,14 +144,14 @@ static int proc_snapshot_install(struct thread *t,const struct seccomp_notif *q,
     md_fd_object_release(pin);
     if (error) { close(fd); return error; }
     t->proc.image_fd=fd; r->checked_install=split_fd_delivery;
-    return proc_delivery_state(t,md_notification_result_offer(r,listener,q->id,fd_wakeup));
+    return proc_snapshot_offer(t,q->id);
 }
 
 void proc_image_request(struct thread *t,const struct seccomp_notif *q) {
     struct md_notification_result *r=&t->proc.delivery;
     if (t->phase==DISPATCHING && md_notification_result_matches(r,&q->data)) {
         if (r->delivered) { CHECK(r->installed && md_notification_retire(listener,q->id,r->value)>=0); return; }
-        CHECK(!proc_delivery_state(t,md_notification_result_offer(r,listener,q->id,fd_wakeup)));
+        CHECK(!proc_snapshot_offer(t,q->id));
         return;
     }
     struct thread *target=find_thread((pid_t)q->data.args[1]);
@@ -557,6 +562,8 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
         }
         md_control_file_release(view); md_proc_file_release(file);
         if (!reply.error) return;
+    } else if (operation==MD_PROC_FILE_OPEN && (q->selector==MD_PROC_CMDLINE || q->selector==MD_PROC_AUXV)) {
+        reply.error=proc_snapshot_collect(t,q);
     } else if (operation==MD_PROC_FILE_OPEN && q->selector==MD_PROC_EXE) {
         struct thread *target=find_thread((pid_t)q->process);
         int flags=(int)q->flags;

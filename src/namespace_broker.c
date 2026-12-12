@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "task_memory.h"
 #include "namespace_broker.h"
+#include "notification_addfd.h"
+#include "notification_id.h"
 #include "directory_cursor.h"
 #include "svc_registry.h"
 #include "fs_engine.h"
@@ -127,7 +129,7 @@ struct md_namespace_broker {
     int listener;
     unsigned process;
     struct counters { uint64_t received, handled, delegated; } *counts;
-    int synchronous_wake;
+    int synchronous_wake, delegate_signal_queries;
     atomic_uint cooperative_count;
     _Atomic uint64_t cooperative_completed, cooperative_declined, cooperative_wakes;
     _Atomic uint64_t cooperative_descriptors;
@@ -555,7 +557,7 @@ static int result_receive(struct md_namespace_broker *b, struct task *t, const s
 }
 static int valid(struct operation *op) {
     if (op->channel) return atomic_load_explicit(&op->channel->state,memory_order_acquire)==MD_ENTRY_RUNNING;
-    return !ioctl(op->listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &op->notification.id);
+    return !md_notification_validate(op->listener,op->notification.id);
 }
 static void cooperative_reply(struct operation *op,enum md_entry_outcome outcome,long result) {
     channel_reply(op->owner,op->channel,op->sequence,outcome,result);
@@ -606,7 +608,9 @@ static void execute(struct operation *op,
     struct md_fs_output output = {.data = data, .capacity = capacity,
         .directory_position=op->request.operation==MD_FS_GETDENTS ? &op->position : NULL,
         .origin=op->request.operation==MD_FS_OPEN ? &op->output_origin : NULL,
+        .slot_origin=op->request.operation==MD_FS_OPEN,
         .native_open_plan=op->native_plan,
+        .caller_open=op->owned_open==OPEN_CHECKPOINT && md_fs_worker_caller_open(op->owner->worker,&op->request),
         .birth=op->native_plan && op->owner->retire ? &op->birth : NULL,
         .control=op->owned_open && op->owner->control ? control_open : NULL,.control_context=op,
         .continuation=&op->continuation};
@@ -864,7 +868,7 @@ static int capture(struct operation *op) {
             if (*origin && ((path && *path) || op->request.operation==MD_FS_FSTAT
                     || op->request.operation==MD_FS_STATFS
                     || op->request.operation==MD_FS_READLINK)) borrowed=md_fs_anchor_fd(*origin);
-            else *fd=duplicate(op->task,q->pid,base);
+            if (borrowed<0) *fd=duplicate(op->task,q->pid,base);
         }
         if (*fd<0 && borrowed<0) return 0;
         if (!path && md_fs_syscall_descriptor_effect(q->data.nr,q->data.args[1])) {
@@ -1042,9 +1046,9 @@ static int reply(struct operation *op, const void *data) {
         struct seccomp_notif_addfd add = {.id = response.id, .srcfd = op->result.fd,
             .flags = SECCOMP_ADDFD_FLAG_SEND,
             .newfd_flags = (uint32_t)op->notification.data.args[2] & O_CLOEXEC};
-        int fd=ioctl(op->listener, SECCOMP_IOCTL_NOTIF_ADDFD, &add);
+        int fd=md_notification_addfd(op->listener,&add);
         if (fd>=0) { md_fd_origins_finish(&op->update,fd); return 1; }
-        response.error = -errno;
+        response.error=fd;
     } else if (!response.error && (op->notification.data.nr == SYS_getdents64
             || op->notification.data.nr==SYS_readlinkat)) {
         size_t size=op->result.size;
@@ -1487,6 +1491,7 @@ static int native_progress(struct md_namespace_broker *b,struct md_execution_win
                             cooperative_clock(),EXECUTION_BURST_CALLS,EXECUTION_BURST_NS);
                         if (error) return error;
                     }
+                    md_fs_anchor_finish_birth(op->output_origin);
                     error=md_fs_anchor_policy(op->output_origin)&MD_MOUNT_READONLY ? -EROFS
                         : md_inode_birth_commit(&op->birth);
                     /* An accepted rename with a retirement error is terminal,
@@ -1999,14 +2004,21 @@ static int receive_one(struct md_namespace_broker *b,struct md_filesystem *fs,
     struct task *task = find_task(b, (int)q.pid);
     if (task && task->native_signal_query && !task->stopped && !task->recovering
             && q.data.nr==SYS_rt_sigprocmask && !q.data.args[1]
-            && q.data.instruction_pointer!=task->gate) {
+            && q.data.instruction_pointer!=task->gate && !b->delegate_signal_queries) {
         pthread_mutex_unlock(&b->lock);
         int error=md_execution_window_end(window);
         if (error) return error;
         struct seccomp_notif_resp reply={.id=q.id,.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE};
-        if (ioctl(b->listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) && errno!=ENOENT) return -errno;
-        if (count) ++count->handled;
-        return 0;
+        if (!ioctl(b->listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT) {
+            if (count) ++count->handled;
+            return 0;
+        }
+        if (errno!=EINVAL) return -errno;
+        /* CONTINUE is unavailable on this listener. Hand the unexecuted
+         * query to the supervisor without changing native entry eligibility. */
+        b->delegate_signal_queries=1;
+        pthread_mutex_lock(&b->lock);
+        task=find_task(b,(int)q.pid);
     }
     if (task && task->channel && task->operation && task->operation->native_plan==2) {
         /* A caller can already be in its next kernel syscall. Retire the

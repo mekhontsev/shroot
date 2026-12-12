@@ -19,7 +19,7 @@ long md_descriptor_capture_inputs(long state,struct md_fd_capture_frame *f,const
                 if (valid<0) return md_guest_buffer_control(p->sent,valid,0);
             }
             long fd=p->replay ? md_guest_buffer_replay(p->replay) : md_guest_buffer_admit(p->admit);
-            fd=md_guest_channel_result(p->admit,fd);
+            fd=md_guest_channel_result(p->admit,fd,1);
             if (fd<0) return md_guest_buffer_control(p->sent,fd,0);
             state=md_guest_buffer_control(p->ready,0,0);
         } else if (state==MD_FD_CAPTURE_CHECK) {

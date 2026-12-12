@@ -68,6 +68,14 @@ static inline struct md_fd_object *md_fd_object_retain(struct md_fd_object *o) {
     if (o) atomic_fetch_add_explicit(&o->references,1,memory_order_relaxed);
     return o;
 }
+/* The caller holds the lock that excludes removal from a weak index.
+ * Destruction may already have started: never resurrect a final release. */
+static inline int md_fd_object_try_retain(struct md_fd_object *o) {
+    unsigned count=atomic_load_explicit(&o->references,memory_order_relaxed);
+    while (count && !atomic_compare_exchange_weak_explicit(&o->references,&count,count+1,
+            memory_order_relaxed,memory_order_relaxed)) {}
+    return count!=0;
+}
 static inline void md_fd_object_release(struct md_fd_object *o) {
     if (o && atomic_fetch_sub_explicit(&o->references,1,memory_order_acq_rel)==1) {
         struct md_fd_weak *weak=atomic_load_explicit(&o->weak,memory_order_acquire);

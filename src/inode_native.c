@@ -73,11 +73,21 @@ static int change_mode(int fd,mode_t mode) {
     char path[64]; descriptor_path(fd,path);
     return chmod(path,mode) ? -errno : 0;
 }
-static ssize_t get(int fd,const char *name,void *record,size_t size) {
-    ssize_t n=name ? lgetxattr(name,MDI_NATIVE_METADATA,record,size)
-        : fgetxattr(fd,MDI_NATIVE_METADATA,record,size);
-    if (!name && n<0 && errno==EBADF) {
-        char path[64]; descriptor_path(fd,path); n=getxattr(path,MDI_NATIVE_METADATA,record,size);
+struct metadata_path { const char *name; bool proc_slot; };
+static ssize_t get(int fd,const struct metadata_path *path,void *record,size_t size) {
+    ssize_t n;
+    if (path && path->proc_slot) {
+        /* Only the authenticated, turn-held proc link names the live slot.
+         * Follow it with the kernel's access checks, never its readlink text. */
+        if (!path->name || !*path->name) return -EXDEV;
+        n=getxattr(path->name,MDI_NATIVE_METADATA,record,size);
+        if (n<0 && (errno==ENOSYS || errno==EOPNOTSUPP || errno==ENODATA)) return -EXDEV;
+    } else if (path) n=lgetxattr(path->name,MDI_NATIVE_METADATA,record,size);
+    else {
+        n=fgetxattr(fd,MDI_NATIVE_METADATA,record,size);
+        if (n<0 && errno==EBADF) {
+            char proc[64]; descriptor_path(fd,proc); n=getxattr(proc,MDI_NATIVE_METADATA,record,size);
+        }
     }
     return n<0 ? -errno : n;
 }
@@ -128,7 +138,7 @@ struct metadata_buffer {
 static void release(struct metadata_buffer *buffer) {
     if ((void *)buffer->record!=buffer->local) free(buffer->record);
 }
-static int load(int fd,const char *name,const struct stat *st,struct metadata_buffer *buffer) {
+static int load(int fd,const struct metadata_path *path,const struct stat *st,struct metadata_buffer *buffer) {
     buffer->record=(void *)buffer->local;
     struct metadata *p=buffer->record;
     if (!(st->st_mode&S_ISVTX)) {
@@ -137,14 +147,14 @@ static int load(int fd,const char *name,const struct stat *st,struct metadata_bu
     }
     /* The complete xattr is one atomic observation. Common ownership/mode and
      * small ACL records need neither a size query nor a heap allocation. */
-    ssize_t size=get(fd,name,p,sizeof(buffer->local));
+    ssize_t size=get(fd,path,p,sizeof(buffer->local));
     if (size==-ERANGE) {
-        size=get(fd,name,NULL,0);
+        size=get(fd,path,NULL,0);
         if (size>0 && size<=65536) {
             p=malloc((size_t)size);
             if (!p) return -ENOMEM;
             buffer->record=p;
-            size=get(fd,name,p,(size_t)size);
+            size=get(fd,path,p,(size_t)size);
         }
     }
     int r=0;
@@ -175,13 +185,13 @@ static int publish(int fd,const struct stat *st,const struct metadata *old,const
     }
     return r ? r : set(fd,next);
 }
-static int project(int fd,const char *name,struct stat *st,unsigned *acl) {
+static int project(int fd,const struct metadata_path *path,struct stat *st,unsigned *acl) {
     if (acl) *acl=0;
     int r=valid_physical(st);
     if (r) return r;
     if (!(st->st_mode&S_ISVTX)) { st->st_uid=st->st_gid=0; return 0; }
     struct metadata_buffer buffer;
-    r=load(fd,name,st,&buffer);
+    r=load(fd,path,st,&buffer);
     if (!r) {
         const struct metadata *p=buffer.record;
         st->st_uid=le32toh(p->uid); st->st_gid=le32toh(p->gid); st->st_mode=S_IFREG|le32toh(p->mode);
@@ -192,6 +202,10 @@ static int project(int fd,const char *name,struct stat *st,unsigned *acl) {
 }
 int mdi_native_project(int fd,struct stat *st,unsigned *acl) {
     return project(fd,NULL,st,acl);
+}
+int mdi_native_project_proc(const char *proc_path,struct stat *st) {
+    const struct metadata_path path={.name=proc_path,.proc_slot=true};
+    return project(-1,&path,st,NULL);
 }
 static int named_path(int objects,const char *backing,char *path,size_t size) {
     int n=snprintf(path,size,"/proc/self/fd/%d/%s",objects,backing);
@@ -207,7 +221,7 @@ int mdi_native_project_named(int objects,const char *backing,struct stat *st,uns
     /* A metadata lookup must not open the watched leaf, even with O_PATH. */
     char path[NAME_MAX+96]; struct stat logical=*st;
     int r=named_path(objects,backing,path,sizeof(path));
-    if (!r) r=project(-1,path,&logical,acl);
+    if (!r) r=project(-1,&(struct metadata_path){.name=path},&logical,acl);
     if (!r) r=named_check(objects,backing,st);
     if (!r) *st=logical;
     return r;
@@ -237,7 +251,7 @@ static int metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,int clear_capab
 }
 int mdi_native_metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,bool persistent) { return metadata(fd,uid,gid,mode,0,persistent); }
 int mdi_native_chown(int fd,uint32_t uid,uint32_t gid,mode_t mode,bool persistent) { return metadata(fd,uid,gid,mode,1,persistent); }
-static ssize_t attribute(int fd,const char *path,const struct stat *st,int capability,void *out,size_t capacity) {
+static ssize_t attribute(int fd,const struct metadata_path *path,const struct stat *st,int capability,void *out,size_t capacity) {
     if (!(st->st_mode&S_ISVTX)) return -ENODATA;
     struct metadata_buffer buffer;
     int r=load(fd,path,st,&buffer);
@@ -261,7 +275,7 @@ ssize_t mdi_native_attribute_named(int objects,const char *backing,const struct 
     char path[NAME_MAX+96];
     r=named_path(objects,backing,path,sizeof(path));
     if (r) return r;
-    ssize_t n=attribute(-1,path,st,capability,out,capacity);
+    ssize_t n=attribute(-1,&(struct metadata_path){.name=path},st,capability,out,capacity);
     r=named_check(objects,backing,st);
     return r ? r : n;
 }

@@ -10,30 +10,27 @@
 #include <unistd.h>
 
 enum { NATIVE, PENDING, COMPLETE, FAILED };
+enum { NATIVE_EVENTS=EPOLLIN|EPOLLOUT|EPOLLPRI|EPOLLRDHUP|EPOLLRDNORM|EPOLLWRNORM };
 struct md_network_connection {
     pthread_mutex_t lock;
-    int query,wake,completion,state,result,error;
+    int query,completion,state,result,error;
 };
 void md_network_connection_free(struct md_network_connection *c) {
     if (!c) return;
     if (c->query>=0) close(c->query);
-    if (c->wake>=0) close(c->wake);
     if (c->completion>=0) close(c->completion);
     pthread_mutex_destroy(&c->lock); free(c);
 }
 struct md_network_connection *md_network_connection_new(int fd) {
     struct md_network_connection *c=calloc(1,sizeof(*c));
     if (!c) return NULL;
-    c->query=c->wake=c->completion=-1;
+    c->query=c->completion=-1;
     int error=pthread_mutex_init(&c->lock,NULL);
     if (error) { free(c); errno=error; return NULL; }
     c->query=epoll_create1(EPOLL_CLOEXEC);
-    c->wake=epoll_create1(EPOLL_CLOEXEC);
-    if (c->query<0 || c->wake<0) error=errno;
-    struct epoll_event e={.events=EPOLLIN|EPOLLOUT|EPOLLPRI|EPOLLRDHUP|EPOLLRDNORM|EPOLLWRNORM};
+    if (c->query<0) error=errno;
+    struct epoll_event e={.events=NATIVE_EVENTS};
     if (!error && epoll_ctl(c->query,EPOLL_CTL_ADD,fd,&e)) error=errno;
-    e.events|=EPOLLET;
-    if (!error && epoll_ctl(c->wake,EPOLL_CTL_ADD,fd,&e)) error=errno;
     if (error) { md_network_connection_free(c); errno=error; return NULL; }
     return c;
 }
@@ -41,8 +38,6 @@ static int prepare_completion(struct md_network_connection *c) {
     if (c->completion>=0) return 0;
     int fd=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
     if (fd<0) return -errno;
-    struct epoll_event e={.events=EPOLLIN,.data.u64=1};
-    if (epoll_ctl(c->wake,EPOLL_CTL_ADD,fd,&e)) { int error=-errno; close(fd); return error; }
     c->completion=fd; return 0;
 }
 int md_network_connection_begin(struct md_network_connection *c) {
@@ -91,14 +86,10 @@ int md_network_connection_error(struct md_network_connection *c,int *value) {
     if (failed) { *value=c->error; c->error=0; }
     pthread_mutex_unlock(&c->lock); return failed;
 }
-static int poll_descriptor(void *context,int *fd) {
-    *fd=((struct md_network_connection *)context)->wake; return 0;
-}
 static long poll_value(void *context) {
     struct md_network_connection *c=context;
     pthread_mutex_lock(&c->lock);
-    /* Never consume the shared wake queue: each enclosing epoll needs its own
-     * notification. Only the separate level query supplies the current mask. */
+    /* Only the level query supplies the native mask, never a wake hint. */
     struct epoll_event e;
     long result=0;
     if (c->state==FAILED)
@@ -123,13 +114,19 @@ static int poll_wait_descriptor(void *context,int *fd) {
 }
 static int subscribe(void *context,int native,uint32_t events,struct md_control_file *out) {
     struct md_network_connection *c=context;
+    if (native<0 || !out) return -EINVAL;
+    /* Each observer drains its own edges. Ordinary MOD and one-shot rearm
+     * change only the outer interest, so watch all supported native events.
+     * Exclusive ADD is immutable and must use its exact kernel wake policy. */
+    if (!(events&EPOLLEXCLUSIVE)) events=NATIVE_EVENTS;
     pthread_mutex_lock(&c->lock);
+    int cold=c->completion<0;
     int error=prepare_completion(c);
     if (!error) error=md_control_subscription(md_network_connection_readiness(c),native,c->completion,events,out);
+    if (error && cold && c->completion>=0) { close(c->completion); c->completion=-1; }
     pthread_mutex_unlock(&c->lock); return error;
 }
-static const struct md_control_file_ops operations={.poll_descriptor=poll_descriptor,.poll=poll_value,
-    .poll_subscribe=subscribe,
+static const struct md_control_file_ops operations={.poll=poll_value,.poll_subscribe=subscribe,
     .poll_native=poll_native,.poll_wait_descriptor=poll_wait_descriptor};
 struct md_control_file md_network_connection_readiness(struct md_network_connection *c) {
     return c ? (struct md_control_file){&operations,c} : (struct md_control_file){0};

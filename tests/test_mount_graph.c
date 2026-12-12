@@ -1513,19 +1513,21 @@ static void stream_transactions(void) {
     assert(descriptors()==before);
     puts("PASS mount stream transaction: two-view commit, late staging failure, retry and exact cleanup");
 }
-struct fd_pressure { struct rlimit old; int fill[128]; unsigned used; };
+enum { PRESSURE_SLOTS=512, FREE_SLOTS=8 };
+struct fd_pressure { struct rlimit old; int fill[PRESSURE_SLOTS]; unsigned used; };
 static void constrain(struct fd_pressure *p,int fd) {
-    /* RLIMIT_NOFILE also bounds rights in flight across all Unix sockets of
-     * the user. Fill the local table instead of lowering it below that load. */
+    /* A graph publication can have both snapshots and their origin parcels
+     * in flight. Exhaust local slots, not the independent per-UID quota for
+     * SCM_RIGHTS. stream_replacement exercises that quota separately. */
     assert(!getrlimit(RLIMIT_NOFILE,&p->old));
     struct rlimit limit=p->old;
     p->used=0;
     int high=0;
     do {
         high=fcntl(fd,F_DUPFD_CLOEXEC,3);
-        assert(high>=0 && p->used<128); p->fill[p->used++]=high;
-    } while (high<128);
-    limit.rlim_cur=high+9;
+        assert(high>=0 && p->used<PRESSURE_SLOTS); p->fill[p->used++]=high;
+    } while (high<PRESSURE_SLOTS);
+    limit.rlim_cur=high+1+FREE_SLOTS;
     assert(!setrlimit(RLIMIT_NOFILE,&limit));
 }
 static void unconstrain(struct fd_pressure *p) {
@@ -1540,6 +1542,16 @@ static void stream_replacement(void) {
     int rights[48];
     for (unsigned i=0;i<48;i++) rights[i]=fd;
     assert(!md_mount_stream_publish(reader,writer,0,rights,48));
+
+    /* Peeking at the existing snapshot receives a right, but never sends
+     * one. The in-flight rights exceed the new soft limit. */
+    struct rlimit original,low;
+    assert(!getrlimit(RLIMIT_NOFILE,&original));
+    low=original; low.rlim_cur=24;
+    assert(!setrlimit(RLIMIT_NOFILE,&low));
+    int peek=md_mount_stream_publish(reader,writer,2,&fd,1);
+    assert(!setrlimit(RLIMIT_NOFILE,&original));
+    assert(peek==-ESTALE);
 
     /* A writer replacing a settled snapshot needs the revision, not one
      * descriptor table slot for every object the old snapshot describes. */
@@ -1568,6 +1580,7 @@ static void bounded_update(const char *base) {
     constrain(&pressure,fs.store->lifetime->root);
     int result=md_mount_graph_update(fs.mounts,&layout);
     unconstrain(&pressure);
+    if (result) fprintf(stderr,"bounded mount graph update: %d\n",result);
     assert(!result);
     md_fs_mounts_close(&fs);
     contents(&peer,"/outer/nested/value",NULL,"value");

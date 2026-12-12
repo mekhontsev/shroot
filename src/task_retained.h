@@ -15,18 +15,24 @@
 struct md_task_retained {
     struct md_task_call parent;
     struct md_interception_abi abi;
+    struct md_retained_scan *scan;
     pid_t actor;
     uint64_t pstate;
-    int stage,parent_ready,parent_terminal;
+    int stage,parent_ready,parent_terminal,error;
 };
 int md_task_retained_begin(struct md_task_retained *,long (*trace)(int,pid_t,void *,void *),
     pid_t,enum md_task_call_boundary,const struct user_pt_regs *,const struct md_interception_abi *);
-/* 0 awaits another event, 1 publishes a stopped initialized actor AND the
- * exactly restored caller. The actor PID becomes available at the caller's
+/* 0 awaits another event, 1 returns the exactly restored caller. Only publish
+ * the stopped actor if error is zero: a setup failure can precede restoration
+ * and is latched until then. The actor PID becomes available at the caller's
  * CLONE event; transfer any earlier newborn stop then. -EAGAIN leaves an
  * unrelated caller signal/lifecycle event with its enclosing owner. If group
  * death displaces a CLONE stop, parent_terminal records cancellation and actor
- * retains the recovered child; do not resume that caller or publish readiness. Other
- * negative results retain any born actor for cancellation and exact reaping. */
+ * retains the recovered child; do not resume that caller or publish readiness.
+ * A zero return on a terminal caller event holds that event while the actor
+ * drains its scratch mapping. Replay the exact event when scan becomes NULL.
+ * Other negative results retain any born actor for cancellation and exact reaping. */
 int md_task_retained_event(struct md_task_retained *,pid_t,int status);
+/* Drop temporary descriptor observation on cancellation, not task custody. */
+void md_task_retained_discard(struct md_task_retained *);
 #endif

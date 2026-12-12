@@ -6,6 +6,7 @@ struct md_filesystem;
 struct md_fs_attachment;
 struct md_image_catalogue;
 struct md_fs_worker;
+struct md_fs_request;
 struct md_task_registry;
 struct md_mount_namespace;
 struct md_fd_exchanges;
@@ -74,6 +75,10 @@ struct md_fs_worker_launch {
 int md_fs_worker_start(const char *store, const char *endpoint, const char *admit, struct md_task_registry *, struct md_fd_exchanges *,
         const struct md_fs_worker_launch *, struct md_fs_worker **out);
 int md_fs_worker_fd(struct md_fs_worker *);
+/* Bootstrap establishes whether delivering an existing FD needs a receiver
+ * in the caller's table. Both open frontends share the same admission. */
+void md_fs_worker_require_receiver(struct md_fs_worker *);
+int md_fs_worker_caller_open(const struct md_fs_worker *,const struct md_fs_request *);
 const char *md_fs_worker_hostname(struct md_fs_worker *);
 /* Borrowed wake owner; retained resource turns may outlive worker shutdown. */
 struct md_resource_wakeup *md_fs_worker_wakeup(struct md_fs_worker *);

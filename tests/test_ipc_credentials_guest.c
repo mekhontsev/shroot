@@ -895,8 +895,7 @@ static void origin_receive(unsigned mode, int protected) {
     int filtered=protected&2, warm=protected&4; protected&=1;
     if (warm) warm_shared_channel();
     CHECK(mode<15);
-    /* The host-only fixture restriction retains private-helper SCM quotas;
-     * logical dumpability is varied independently of native FD capture. */
+    /* Vary logical dumpability independently of native FD capture. */
     if (protected || mode==9) CHECK(!prctl(PR_SET_DUMPABLE,0));
     if (filtered) {
         struct sock_filter code[]={
@@ -964,28 +963,29 @@ static void origin_receive(unsigned mode, int protected) {
                 for (unsigned i=0;i<expected;++i) CHECK(!close(held[--held_count]));
             } else {
                 CHECK(!getrlimit(RLIMIT_NOFILE,&limit));
-                unsigned left=3;
-                for (unsigned i=0;i<1024;++i) if (before[i]<0) {
-                    if (left) { --left; continue; }
-                    struct rlimit next=limit; next.rlim_cur=i;
-                    CHECK(!setrlimit(RLIMIT_NOFILE,&next)); break;
+                expected=3;
+                unsigned left=expected;
+                unsigned i;
+                for (i=0;i<253;++i) if (before[i]<0) {
+                    if (!left) break;
+                    --left;
                 }
+                CHECK(i<253);
+                struct rlimit next=limit; next.rlim_cur=i;
+                CHECK(!setrlimit(RLIMIT_NOFILE,&next));
             }
         }
         int result=mode==3 ? recvmmsg(STDIN_FILENO,m,count,flags,NULL) : (int)recvmsg(STDIN_FILENO,target,flags);
         if (mode==14) CHECK(!mprotect(memory,3*page,PROT_READ|PROT_WRITE));
-        if (result!=(int)count)
-            fprintf(stderr,"origin receive mode=%u protected=%d filtered=%d pass=%u result=%d errno=%d\n",
-                mode,protected,!!filtered,pass,result,errno);
-        CHECK(!peek && (mode==6 || mode==9) ? result==-1 && errno==(mode==6 ? EFAULT : ETOOMANYREFS)
-            : result==(int)count);
+        int error=result<0 ? errno : 0;
+        int wanted=!peek && mode==6 ? EFAULT : 0;
+        if (result!=(wanted ? -1 : (int)count) || error!=wanted)
+            fprintf(stderr,"origin receive mode=%u protected=%d filtered=%d pass=%u result=%d errno=%d wanted=%d flags=%x control=%zu\n",
+                mode,protected,!!filtered,pass,result,error,wanted,target->msg_flags,(size_t)target->msg_controllen);
+        CHECK(result==(wanted ? -1 : (int)count) && error==wanted);
         if (mode>=7 && mode<10 && !peek) CHECK(!setrlimit(RLIMIT_NOFILE,&limit));
         while (held_count) CHECK(!close(held[--held_count]));
-        if (mode==9 && !peek) {
-            for (unsigned i=0;i<1024;++i) CHECK(fcntl((int)i,F_GETFD)==before[i]);
-            continue;
-        }
-        if (!peek && (mode==7 || mode==8)) {
+        if (!peek && mode>=7 && mode<=9) {
             for (unsigned i=expected;i<253;++i) {
                 int untouched; memcpy(&untouched,control[0].bytes+CMSG_LEN(0)+i*sizeof(int),sizeof(untouched));
                 CHECK(!untouched);
@@ -1001,6 +1001,8 @@ static void origin_receive(unsigned mode, int protected) {
                 CHECK(n==expected); origin_descriptors(installed,n,flags);
             } else origin_rights(&m[i].msg_hdr,expected,flags,mode);
         }
+        if (mode==9 && !peek)
+            for (unsigned i=0;i<1024;++i) CHECK(fcntl((int)i,F_GETFD)==before[i]);
         if (memory) CHECK(!munmap(memory,3*page));
     }
     printf("PASS capsule guest receiver mode=%u protected=%d filtered=%d\n",mode,protected,!!filtered);
@@ -1060,7 +1062,7 @@ static void addressed_send(const char *path, unsigned protected, unsigned full, 
     socklen_t length=offsetof(struct sockaddr_un,sun_path)+strlen(path)+1;
     if (*path=='@') { a.sun_path[0]=0; a.sun_path[strlen(path)+1]='z'; length+=2; }
     int server=-1;
-    if (local>0) { server=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0); CHECK(server>=0 && !bind(server,(void *)&a,length)); }
+    if (local>0) { server=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0); CHECK(server>=0); }
     int socket_fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0), file=open("/dev/null",O_RDONLY|O_CLOEXEC);
     int directory=open("/dev",O_PATH|O_DIRECTORY|O_CLOEXEC); CHECK(socket_fd>=0 && file>=0 && directory>=0);
     socket_fd=md_test_capture_socket(socket_fd);
@@ -1086,6 +1088,9 @@ static void addressed_send(const char *path, unsigned protected, unsigned full, 
     /* Any required export channel is admitted once. Every subsequent send
      * preserves this exact baseline, including a full application table. */
     capture_channel_admission(socket_fd,0);
+    /* Bind can itself admit an input channel on kernels without ADDFD.
+     * Exercise cold admission before setting up the local receiver. */
+    if (local>0) CHECK(!bind(server,(void *)&a,length));
     for (unsigned mode=0;mode<9;++mode) {
         char byte='a'; struct iovec io={mode==6 ? (void *)1 : &byte,mode==7 ? 0 : 1};
         union { struct cmsghdr align; char bytes[CMSG_SPACE(253*sizeof(int))+CMSG_SPACE(sizeof(struct ucred))]; } control={0};

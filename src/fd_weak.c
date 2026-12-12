@@ -39,12 +39,7 @@ struct md_fd_object *md_fd_weak_lock(struct md_fd_weak *w) {
     if (!w) return NULL;
     pthread_mutex_lock(&w->lock);
     struct md_fd_object *object=w->object;
-    if (object) {
-        unsigned count=atomic_load_explicit(&object->references,memory_order_relaxed);
-        while (count && !atomic_compare_exchange_weak_explicit(&object->references,&count,count+1,
-                memory_order_relaxed,memory_order_relaxed)) {}
-        if (!count) object=NULL;
-    }
+    if (object && !md_fd_object_try_retain(object)) object=NULL;
     pthread_mutex_unlock(&w->lock);
     return object;
 }

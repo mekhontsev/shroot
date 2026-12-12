@@ -430,7 +430,7 @@ static long host_call(const struct md_fs *fs, const char *exe, long nr, const un
                             unsigned path_index, const char *path, uint64_t proc_namespace) {
     struct md_proc_path ref = md_proc_path(path);
     enum md_proc_kind control=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
-    if ((control==MD_PROC_MEMORY || control==MD_PROC_AUXV || control==MD_PROC_CMDLINE)
+    if (md_proc_task_data_inode(control)
             && ref.tail && !*ref.tail && (nr==SYS_newfstatat || nr==SYS_statx
                 || nr==SYS_faccessat || nr==SYS_faccessat2)) {
         struct md_namespace_operand entry={.descriptor=-1,.capture={path,O_PATH|O_NOFOLLOW}};

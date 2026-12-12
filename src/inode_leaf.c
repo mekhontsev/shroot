@@ -290,28 +290,30 @@ static int fdpath(int fd,char *out,size_t size) {
     if ((size_t)n>=size) return -ENAMETOOLONG;
     out[n]=0; return 0;
 }
-int mdi_leaf_descriptor(struct md_inode_store *s,int fd,const struct stat *st,struct mdi_node *out) {
-    if (!S_ISREG(st->st_mode) || st->st_nlink>1) return -EXDEV;
-    char path[PATH_MAX],root[PATH_MAX];
-    int r=fdpath(fd,path,sizeof(path));
-    if (!r) r=fdpath(s->objects,root,sizeof(root));
+int mdi_leaf_link(struct md_inode_store *s,const struct stat *st,const char *path,
+        struct mdi_node *directory,char backing[NAME_MAX+34]) {
+    char root[PATH_MAX];
+    int r=fdpath(s->objects,root,sizeof(root));
     if (r) return r;
     size_t length=strlen(root);
     if (strncmp(path,root,length) || path[length]!='/') return -EXDEV;
-    char *parent=path+length+1,*name=strchr(parent,'/');
-    if (!name || name-parent!=32) return -EXDEV;
-    *name++=0;
-    if (strspn(parent,"0123456789abcdef")!=32 || strchr(name,'/')) return -EXDEV;
+    const char *relative=path+length+1;
+    size_t size=strlen(relative);
     /* The kernel appends this suffix only after final unlink. A real filename
      * ending in the same bytes is left untouched while it still has a link. */
-    size_t size=strlen(name);
     const char suffix[]=" (deleted)";
-    if (!st->st_nlink && size>=sizeof(suffix)-1 && !strcmp(name+size-(sizeof(suffix)-1),suffix))
-        name[size-(sizeof(suffix)-1)]=0;
-    if (mdi_name_valid(name)) return -EXDEV;
-    struct mdi_node directory;
-    r=mdi_node(s,parent,&directory);
-    if (!r && !strcmp(directory.scope,s->lifetime->scope) && !strcmp(directory.backing,parent))
+    if (!st->st_nlink) {
+        if (size<sizeof(suffix)-1 || strcmp(relative+size-(sizeof(suffix)-1),suffix)) return -EXDEV;
+        size-=sizeof(suffix)-1;
+    }
+    if (size<=33 || size>NAME_MAX+33 || relative[32]!='/' || strspn(relative,"0123456789abcdef")!=32)
+        return -EXDEV;
+    char parent[33];
+    memcpy(parent,relative,32); parent[32]=0;
+    memcpy(backing,relative,size); backing[size]=0;
+    if (mdi_name_valid(backing+33)) return -EXDEV;
+    r=mdi_node(s,parent,directory);
+    if (!r && !strcmp(directory->scope,s->lifetime->scope) && !strcmp(directory->backing,parent))
         goto selected;
     if (r && r!=-ENOENT) return r;
     sqlite3_stmt *q=NULL;
@@ -325,21 +327,27 @@ int mdi_leaf_descriptor(struct md_inode_store *s,int fd,const struct stat *st,st
         else r=next==SQLITE_DONE ? -ENOENT : -EIO;
     }
     r=mdi_query_release(q,r);
-    if (!r) r=mdi_node(s,id,&directory);
+    if (!r) r=mdi_node(s,id,directory);
     if (r) return r==-ENOENT ? -EXDEV : r;
 selected:
-    if (directory.kind!=S_IFDIR || directory.source || strcmp(directory.scope,s->lifetime->scope)
-            || strcmp(directory.backing,parent)) return -EXDEV;
+    if (directory->kind!=S_IFDIR || directory->source || strcmp(directory->scope,s->lifetime->scope)
+            || strcmp(directory->backing,parent)) return -EXDEV;
     struct stat actual;
-    r=mdi_backing_stat(s,&directory,&actual);
-    if (r) return r;
-    char selected[NAME_MAX+34];
-    r=leaf_path(selected,parent,name);
+    r=mdi_backing_stat(s,directory,&actual);
     if (r) return r;
     if (st->st_nlink) {
-        if (fstatat(s->objects,selected,&actual,AT_SYMLINK_NOFOLLOW)) return -errno;
+        if (fstatat(s->objects,backing,&actual,AT_SYMLINK_NOFOLLOW)) return -errno;
         if (st->st_dev!=actual.st_dev || st->st_ino!=actual.st_ino) return -ESTALE;
     }
+    return 0;
+}
+int mdi_leaf_descriptor(struct md_inode_store *s,int fd,const struct stat *st,struct mdi_node *out) {
+    if (!S_ISREG(st->st_mode) || st->st_nlink>1) return -EXDEV;
+    char path[PATH_MAX],selected[NAME_MAX+34];
+    struct mdi_node directory;
+    int r=fdpath(fd,path,sizeof(path));
+    if (!r) r=mdi_leaf_link(s,st,path,&directory,selected);
+    if (r) return r;
     return leaf(s->objects,selected,&directory,selected,fd,st,out,NULL);
 }
 int mdi_leaf_promote(struct md_inode_store *s,struct mdi_node *node) {

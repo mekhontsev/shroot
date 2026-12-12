@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "provider_tree.h"
 #include "directory_record.h"
+#include "fs_mount_internal.h"
+#include "inode_internal.h"
+#include "procfs_view.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -11,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -108,9 +112,43 @@ static void placeholder(int upper) {
     assert(fstatat(upper,"untouched",&empty,AT_SYMLINK_NOFOLLOW)<0 && errno==ENOENT);
     assert(!unlinkat(upper,"alias",0) && !unlinkat(upper,"empty",0));
 }
+static void retained_proc_directories(int parent) {
+    int lower=open("/proc",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(lower>=0);
+    struct md_view_mount mount={.backing=MD_MOUNT_PROC,
+        .provider=md_procfs_tree_new(parent,lower,&(struct md_procfs_policy){0})};
+    assert(mount.provider && !close(lower));
+    struct md_inode_store store={0};
+    struct md_filesystem fs={.store=&store};
+    int gate[2]; assert(!pipe(gate));
+    pid_t pid=fork(); assert(pid>=0);
+    if (!pid) {
+        close(gate[1]); char byte;
+        /* EVENT_WAIT: parent closes the pipe after reading the live directories. */
+        _exit(read(gate[0],&byte,1)==0 ? 0 : 1);
+    }
+    close(gate[0]);
+    int fds[4]; char data[4096];
+    for (unsigned i=0;i<4;++i) {
+        char path[80];
+        const char *leaf=i&1 ? "fdinfo" : "fd";
+        if (i<2) snprintf(path,sizeof(path),"/proc/%d/%s",pid,leaf);
+        else snprintf(path,sizeof(path),"/proc/%d/task/%d/%s",pid,pid,leaf);
+        fds[i]=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(fds[i]>=0);
+        assert(md_procfs_getdents(&fs,&mount,fds[i],data,sizeof(data))>0);
+    }
+    close(gate[1]); int status;
+    assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    for (unsigned i=0;i<4;++i) {
+        assert(!lseek(fds[i],0,SEEK_SET));
+        assert(md_procfs_getdents(&fs,&mount,fds[i],data,sizeof(data))==-ENOENT);
+        assert(!close(fds[i]));
+    }
+    md_provider_tree_release(mount.provider);
+}
 void md_test_provider_directory(const char *path) {
     assert(!mkdir(path,0700));
     int parent=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
+    retained_proc_directories(parent);
     assert(!mkdirat(parent,"lower",0700));
     int lower=openat(parent,"lower",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(lower>=0);
     struct md_provider_tree *tree=md_provider_tree_new(parent,lower,NULL,0,&ops,NULL); assert(tree);

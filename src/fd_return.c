@@ -6,14 +6,7 @@
 #include <fcntl.h>
 
 static int release(struct md_fd_return *r) {
-    int error=0;
-    if (r->channel_order.queue) {
-        if (md_resource_order_cancel(&r->channel_order)==1) {
-            if (r->offered) error=md_fd_channel_output_retire(r->channel,r->request);
-            int ended=md_resource_order_complete(&r->channel_order);
-            if (!error) error=ended;
-        }
-    }
+    int error=md_fd_channel_output_end(r->channel,&r->channel_order,r->request);
     md_fd_delivery_dispose(&r->delivery);
     md_fd_channel_release(r->channel);
     if (r->files.table && md_fd_order_cancel(&r->files)==1) {
@@ -81,13 +74,9 @@ int md_fd_return_progress(struct md_fd_return *r, struct md_resource_wakeup *wak
     }
     if (r->checking) return MD_FD_RETURN_CHECK;
     if (r->endpoint<0) { r->admission=1; return MD_FD_RETURN_ADMIT; }
-    if (!r->channel_order.queue) {
-        error=md_fd_channel_output_begin(r->channel,&r->channel_order,wake);
-        if (error<0) return error;
-    }
-    if (md_resource_order_state(&r->channel_order)!=MD_RESOURCE_ORDER_READY) return MD_FD_RETURN_WAIT;
-    error=md_resource_order_start(&r->channel_order);
-    if (!error && r->observation) error=md_fd_table_observation_begin(r->observation,r->observation_directory,r->count);
+    int started=md_fd_channel_output_start(r->channel,&r->channel_order,wake);
+    if (started<=0) return started ? started : MD_FD_RETURN_WAIT;
+    if (r->observation) error=md_fd_table_observation_begin(r->observation,r->observation_directory,r->count);
     if (!error) error=r->vector ? md_fd_channel_output_vector(r->channel,r->vector,r->count,&r->request)
         : md_fd_channel_output_send(r->channel,r->source,&r->request);
     if (error) return error;
@@ -104,6 +93,16 @@ int md_fd_return_install(struct md_fd_return *r,const struct md_fd_channel_gate 
     if (!r || !r->admission || r->offered || !r->channel
             || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING) return -EPERM;
     return md_fd_channel_admit(r->channel,r->files.table,&r->endpoint,&r->confirmed,gate);
+}
+int md_fd_return_take_slot(struct md_fd_return *r,struct md_fd_order *files,struct md_fd_origin_update *update) {
+    if (!r->admission || r->offered || r->confirmed || r->endpoint<0 || r->vector
+            || r->delivery.capacity!=1 || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING)
+        return -EINVAL;
+    int error=md_fd_order_move(&r->files,files);
+    if (error) return error;
+    *update=r->update;
+    r->update=(struct md_fd_origin_update){0};
+    return release(r);
 }
 int md_fd_return_finish(struct md_fd_return *r, long received, uint64_t token) {
     if (!r || !r->files.table || received < -4095) return -EINVAL;

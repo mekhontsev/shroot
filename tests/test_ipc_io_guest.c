@@ -362,6 +362,14 @@ static void io_contract(unsigned mode) {
                 CHECK(sendmsg(pair[0],&message,MSG_NOSIGNAL)==-1 && errno==EAGAIN);
             } else if (mode==10) {
                 io_alarm(); CHECK(sendmsg(pair[0],&message,MSG_NOSIGNAL)==-1 && errno==EINTR && io_signal==SIGALRM);
+                /* Sender-local rights admission must not move the blocking
+                 * socket wait away from the interruptible caller. */
+                struct rlimit original; CHECK(!getrlimit(RLIMIT_NOFILE,&original));
+                struct rlimit reduced=original; reduced.rlim_cur=64;
+                CHECK(!setrlimit(RLIMIT_NOFILE,&reduced));
+                io_signal=0;
+                io_alarm(); CHECK(sendmsg(pair[0],&message,MSG_NOSIGNAL)==-1 && errno==EINTR && io_signal==SIGALRM);
+                CHECK(!setrlimit(RLIMIT_NOFILE,&original));
             } else {
                 CHECK(shutdown(pair[1],SHUT_RD)==0);
                 action=(struct sigaction){.sa_sigaction=broken_pipe,.sa_flags=SA_SIGINFO};

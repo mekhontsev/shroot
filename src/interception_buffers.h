@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 struct md_interception_buffers;
+struct md_resource_wakeup;
+enum md_buffer_partition { MD_BUFFER_ORDINARY, MD_BUFFER_RESERVED, MD_BUFFER_CHANNEL };
 /* Supervisor-loop-owned metadata. Only bytes are shared with a tracee; no
  * allocator state, pointers, ownership counters or generations are writable
  * through the mapping. A worker borrows a pinned span, not the allocator. */
@@ -43,6 +45,9 @@ int md_buffers_take_reserved(struct md_interception_buffers *, struct md_interce
  * cannot consume capacity needed by an ordinary syscall or its control path. */
 int md_buffers_partition_channels(struct md_interception_buffers *, unsigned);
 int md_buffers_take_channel(struct md_interception_buffers *, struct md_interception_buffer *);
+/* After EAGAIN, the owning loop can arm one coalesced wake for the next
+ * last-pin release in this partition. A wake is a retry, not a reservation. */
+int md_buffers_await_slot(struct md_interception_buffers *,enum md_buffer_partition,struct md_resource_wakeup *);
 /* Independent owner, e.g. a submitted request outliving its initiating task.
  * Copy handles only through pin; a released handle is invalid. */
 int md_buffer_pin(const struct md_interception_buffer *, struct md_interception_buffer *);

@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include "launch_identity.h"
 #include "host_policy.h"
+#include "test_filter_count.h"
 
 enum { NO_ADDFD=-1, NO_PRIVATE_CLONE=-2 };
 static int execute(const char *supervisor, const char *bootstrap, int denied, int error) {
@@ -48,7 +49,32 @@ static int execute(const char *supervisor, const char *bootstrap, int denied, in
     return WEXITSTATUS(status);
 }
 
+static int filter_status(const char *path, const char *expected) {
+    char line[256], name[32]={0};
+    int mode=-1, count=FILTER_COUNT_UNAVAILABLE;
+    FILE *f=fopen(path,"r"); assert(f);
+    while (fgets(line,sizeof(line),f)) {
+        (void)sscanf(line,"Name: %31s",name);
+        (void)sscanf(line,"Seccomp: %d",&mode);
+        if (!strncmp(line,"Seccomp_filters:",16)) {
+            assert(sscanf(line,"Seccomp_filters: %d",&count)==1 && count>=0);
+            break;
+        }
+    }
+    assert(!ferror(f) && !fclose(f));
+    assert(mode>=0);
+    if (expected) {
+        if (strcmp(name,expected))
+            fprintf(stderr,"filter observer: %s is %s, expected %s\n",path,name,expected);
+        assert(!strcmp(name,expected) && mode==SECCOMP_MODE_FILTER && count!=0);
+    }
+    return count;
+}
+
 static int observe_filters(char **command) {
+    int counted=filter_status("/proc/self/status",NULL)!=FILTER_COUNT_UNAVAILABLE;
+    if (!counted)
+        fprintf(stderr,"UNAVAILABLE host Seccomp_filters; checking Seccomp mode on every observation\n");
     int pair[2], enabled=1;
     assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
     assert(!setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)));
@@ -73,17 +99,10 @@ static int observe_filters(char **command) {
         struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
         assert(c && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_CREDENTIALS && c->cmsg_len==CMSG_LEN(sizeof(struct ucred)));
         struct ucred cred; memcpy(&cred,CMSG_DATA(c),sizeof(cred));
-        char path[64], line[256], name[32]={0}; int count=-1;
+        char path[64];
         snprintf(path,sizeof(path),"/proc/%d/status",cred.pid);
-        FILE *f=fopen(path,"r"); assert(f);
-        while (fgets(line,sizeof(line),f)) {
-            (void)sscanf(line,"Name: %31s",name);
-            if (sscanf(line,"Seccomp_filters: %d",&count)==1) break;
-        }
-        if (strcmp(name,comm))
-            fprintf(stderr,"filter observer: sender %d is %s, expected %s\n",cred.pid,name,comm);
-        assert(!strcmp(name,comm));
-        assert(!fclose(f) && count>0);
+        int count=filter_status(path,comm);
+        assert((count!=FILTER_COUNT_UNAVAILABLE)==counted);
         assert(send(pair[0],&count,sizeof(count),MSG_NOSIGNAL)==sizeof(count));
     }
     close(pair[0]);
@@ -100,21 +119,25 @@ int main(int argc, char **argv) {
     assert(!md_launch_identity(2000, 0, 2000, 0));
     assert(!md_launch_identity(9999, 9999, 9999, 9999));
     assert(md_launch_identity(getuid(), geteuid(), getgid(), getegid()));
-    const int missing[] = {SYS_pidfd_open, SYS_faccessat2, SYS_seccomp,SYS_close_range,NO_ADDFD,NO_PRIVATE_CLONE};
+    const int missing[] = {SYS_pidfd_open, SYS_faccessat2, SYS_pidfd_getfd, SYS_seccomp,SYS_close_range,NO_ADDFD,NO_PRIVATE_CLONE};
     for (unsigned i = 0; i < sizeof(missing)/sizeof(*missing); ++i) {
-        int expected=md_app_uid_active && missing[i]==SYS_faccessat2 ? 0 : 126;
+        int optional=missing[i]==SYS_faccessat2 || missing[i]==SYS_pidfd_getfd
+            || missing[i]==SYS_close_range || missing[i]==NO_ADDFD;
+        int expected=optional ? 0 : 126;
         int result=execute(argv[1], argv[2], missing[i], ENOSYS);
         if (result!=expected) fprintf(stderr,"Capability denial nr=%d returned %d, expected %d\n",missing[i],result,expected);
         assert(result==expected);
         assert(execute(NULL, NULL, missing[i], ENOSYS) == 0);
     }
+    if (!md_app_uid_active) assert(execute(argv[1],argv[2],SYS_faccessat2,EACCES)==126);
     /* Bootstrap HUP and SIGCHLD are independent events: closing the listener
      * must leave a valid wait set while child exit is still in flight. */
     for (unsigned i=0;i<32;i++)
-        assert(execute(argv[1],argv[2],SYS_close_range,ENOSYS)==126);
-    const int publication_errors[]={EINVAL,EACCES};
+        assert(execute(argv[1],argv[2],SYS_close_range,EACCES)==126);
+    const int publication_errors[]={EINVAL,ENOTTY,EACCES,EPERM};
     for (unsigned i=0;i<sizeof(publication_errors)/sizeof(*publication_errors);++i) {
-        assert(execute(argv[1],argv[2],NO_ADDFD,publication_errors[i])==126);
+        int error=publication_errors[i];
+        assert(execute(argv[1],argv[2],NO_ADDFD,error)==(error==EINVAL || error==ENOTTY ? 0 : 126));
         assert(execute(NULL,NULL,NO_ADDFD,publication_errors[i])==0);
     }
     assert(execute(argv[1], argv[2], SYS_ptrace, ENOSYS) == 125);
@@ -125,6 +148,6 @@ int main(int argc, char **argv) {
          * optional faccessat2 entry. Its absence must reject guest admission. */
         assert(execute(argv[1],argv[2],SYS_faccessat,ENOSYS)==126);
     }
-    puts("PASS capability isolation: unavailable kernel calls reject guest only; parent and shell unaffected");
+    puts("PASS capability isolation: optional fallbacks, denied guest operations and independent shell");
     return 0;
 }

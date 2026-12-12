@@ -5,6 +5,7 @@
 #include "fs_mounts.h"
 #include "task_resources.h"
 #include "fs_native.h"
+#include "pinned_mount.h"
 #include "fs_continuation.h"
 #include "inode_internal.h"
 #include "../src/cooperative_channel.h"
@@ -30,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/ioctl.h>
 #include <sys/ptrace.h>
@@ -454,13 +456,180 @@ static unsigned native_provider_released;
 static void native_provider_release(struct md_fd_object *object) {
     (void)object; ++native_provider_released;
 }
-static void managed_proc_reads(const char *store) {
-    unsigned before=descriptors();
+static uint64_t native_descriptor_mount(struct md_filesystem *fs,int fd) {
+    struct md_fs_request q={.operation=MD_FS_FSTAT,.directory={fd,-1}};
+    struct md_fs_result out={.fd=-1};
+    md_fs_native_descriptor(fs,&q,&out,NULL);
+    assert(!out.error && !out.info.mount_id && !out.info.attributes_mask);
+    q.mode=MD_FS_STAT_MOUNT;
+    md_fs_native_descriptor(fs,&q,&out,NULL);
+    assert(!out.error);
+    uint64_t native,expected;
+    assert(!md_fdinfo_mount_id(fd,&native) && native);
+    assert(!md_fs_native_mount(fs,native,&expected));
+    struct md_statx host,guest;
+    assert(!syscall(SYS_statx,fd,"",AT_EMPTY_PATH,STATX_MNT_ID,&host));
+    md_fs_info_statx(&out.info,&guest);
+    assert((guest.stx_mask&STATX_MNT_ID) && guest.stx_mnt_id==expected);
+    assert(!(guest.stx_mask&STATX_MNT_ID_UNIQUE));
+    assert(guest.stx_attributes_mask==(host.stx_attributes_mask&STATX_ATTR_MOUNT_ROOT));
+    assert(guest.stx_attributes==(host.stx_attributes&guest.stx_attributes_mask));
+    return expected;
+}
+static struct md_task_registry *managed_proc_tasks(const struct md_identity *id,struct md_task_resources *resources) {
     struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
-    struct md_task_resources resources={.fs=md_domain_new(),.files=md_fd_origins_new()};
-    assert(resources.fs && resources.files);
+    *resources=(struct md_task_resources){.fs=md_domain_new(),.files=md_fd_origins_new()};
+    assert(resources->fs && resources->files);
+    assert(!md_task_registry_publish(tasks,getpid(),getpid(),id,resources));
+    return tasks;
+}
+static void proc_pin_error(struct md_filesystem *fs,const struct md_inode_boundary *boundary,
+        const struct md_fs_output *output,int error) {
+    for (unsigned op=0;op<2;++op) {
+        struct md_fs_request q={.operation=op ? MD_FS_STAT : MD_FS_READLINK};
+        struct md_fs_result out={.fd=-1,.error=-EREMOTE};
+        md_fs_native_boundary(fs,boundary,&q,&out,output);
+        assert(out.error==error);
+    }
+}
+static void managed_proc_pins(struct md_inode_store *store,struct md_task_registry *tasks,const char *native) {
+    struct md_task_snapshot actor;
+    assert(!md_task_registry_read(tasks,getpid(),0,&actor));
+    struct md_task_snapshot peer={.tid=getpid()+100000,.tgid=getpid()+100000,
+        .identity=md_identity_copy(&actor.identity),.fs=md_domain_new(),.files=md_fd_origins_new()};
+    assert(peer.fs && peer.files);
+    const struct md_task_snapshot *callers[]={&actor,&peer};
+    struct md_filesystem fs={.store=store,.actor=&actor,.tasks=tasks};
+    struct md_fs_attachment attachment={.source=native,.target="/native"};
+    assert(!md_fs_mounts_open(&fs,&attachment,1));
+    enum { PIN_DIRECTORY, PIN_FILE, SLOT_NATIVE, SLOT_INODE };
+    const char *names[]={[PIN_DIRECTORY]="/native",[PIN_FILE]="/native/entry-000",
+        [SLOT_NATIVE]="/native/created",[SLOT_INODE]="/created"};
+    for (unsigned i=0;i<sizeof(names)/sizeof(*names);++i) {
+        int pinless=i==SLOT_NATIVE || i==SLOT_INODE;
+        struct md_fs_anchor *origin=NULL;
+        struct md_fs_request open_request={.operation=MD_FS_OPEN,.directory={-1,-1},
+            .path={names[i]},.flags=O_RDONLY|O_CLOEXEC|(pinless ? O_CREAT|O_EXCL : 0),
+            .mode=pinless ? 0640 : 0};
+        struct md_fs_result opened;
+        md_fs_view_execute(&fs,&open_request,&opened,&(struct md_fs_output){.origin=&origin,.slot_origin=pinless});
+        assert(!opened.error && opened.fd>=0 && origin && (md_fs_anchor_fd(origin)<0)==pinless);
+        struct stat st;
+        assert(!fstat(opened.fd,&st) && (i==PIN_DIRECTORY ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)));
+        if (i==SLOT_INODE) assert(!md_inode_stat(store,-1,names[i],0,&st));
+        struct md_fs_info expected={0};
+        md_fs_anchor_mount_info(origin,&expected);
+        assert(expected.mount_id);
+        struct md_fd_origin_update update;
+        assert(!md_fd_origins_prepare(actor.files,origin,FD_CLOEXEC,&update));
+        md_fd_origins_finish(&update,opened.fd);
+
+        char path[96],data[256];
+        snprintf(path,sizeof(path),"/proc/%d/fd/%d",getpid(),opened.fd);
+        int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+        assert(watch>=0 && inotify_add_watch(watch,path,IN_OPEN|IN_CLOSE)>=0);
+        struct md_fs_output output={.data=data,.capacity=sizeof(data)};
+        struct inotify_event event;
+        struct md_inode_boundary boundary={.path=path,.capacity=sizeof(path)};
+        unsigned count=sizeof(callers)/sizeof(*callers);
+        for (unsigned caller=0;caller<count;++caller) for (unsigned view=0;view<2;++view) {
+            fs.actor=callers[caller];
+            boundary.proc_namespace=view ? md_pid_namespace_inode(NULL) : 0;
+            boundary.proc_link_mount=view ? UINT64_C(0x123456789) : 0;
+            struct md_fs_request q={.operation=MD_FS_READLINK};
+            struct md_fs_result out={.fd=-1,.error=-EREMOTE};
+            md_fs_native_boundary(&fs,&boundary,&q,&out,&output);
+            assert(!out.error && out.size==strlen(names[i]) && !memcmp(data,names[i],out.size));
+            if (i==SLOT_INODE) {
+                /* The independent FD query includes its final NUL. */
+                struct md_fs_request name={.operation=MD_FS_PATH,.mode=MD_FS_PATH_DISPLAY,
+                    .directory={opened.fd,-1},.origin={origin,NULL}};
+                md_fs_view_execute(&fs,&name,&out,&output);
+                assert(!out.error && out.size==strlen(names[i])+1 && !strcmp(data,names[i]));
+            }
+            assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
+
+            q=(struct md_fs_request){.operation=MD_FS_STAT,.mode=MD_FS_STAT_MOUNT};
+            out=(struct md_fs_result){.fd=-1,.error=-EREMOTE};
+            md_fs_native_boundary(&fs,&boundary,&q,&out,&output);
+            assert(!out.error && out.info.inode==st.st_ino && out.info.mode==st.st_mode
+                && out.info.device==st.st_dev && out.info.mount_id==expected.mount_id
+                && (out.info.attributes_mask&STATX_ATTR_MOUNT_ROOT)
+                && (out.info.attributes&STATX_ATTR_MOUNT_ROOT)==(expected.attributes&STATX_ATTR_MOUNT_ROOT));
+            assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
+            if (view) {
+                q.flags=AT_SYMLINK_NOFOLLOW;
+                out=(struct md_fs_result){.fd=-1,.error=-EREMOTE};
+                md_fs_native_boundary(&fs,&boundary,&q,&out,&output);
+                assert(!out.error && S_ISLNK(out.info.mode) && out.info.mount_id==boundary.proc_link_mount);
+                assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
+            }
+        }
+        {
+            /* Matching UIDs do not grant inspection with different FSCREDS.
+             * Nor may a known target TID bypass a nonexistent task alias. */
+            fs.actor=&peer;
+            peer.identity.gid.fs++;
+            proc_pin_error(&fs,&boundary,&output,-EREMOTE);
+            peer.identity.gid.fs--;
+            char alias[96];
+            snprintf(alias,sizeof(alias),"/proc/%d/task/%d/fd/%d",peer.tgid,getpid(),opened.fd);
+            struct md_inode_boundary missing={.path=alias,.capacity=sizeof(alias)};
+            proc_pin_error(&fs,&missing,&output,-EREMOTE);
+            assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
+        }
+        fs.actor=&actor;
+        /* Replace the data OFD without updating its annotation. The real close
+         * must be observable and neither query may report the stale object. */
+        int other=open("/",O_PATH|O_CLOEXEC);
+        assert(other>=0 && dup3(other,opened.fd,O_CLOEXEC)==opened.fd);
+        assert(read(watch,&event,sizeof(event))==sizeof(event)
+            && event.mask==(IN_CLOSE_NOWRITE|(i==PIN_DIRECTORY ? IN_ISDIR : 0)));
+        assert(!close(watch));
+        for (unsigned caller=0;caller<count;++caller) {
+            fs.actor=callers[caller];
+            proc_pin_error(&fs,&boundary,&output,-ESTALE);
+        }
+        fs.actor=&actor;
+        assert(!close(other) && !close(opened.fd));
+        assert(!md_fd_origins_close_range(actor.files,opened.fd,opened.fd,0));
+        md_fs_anchor_release(origin);
+    }
+    md_fs_mounts_close(&fs);
+    md_fd_origins_release(peer.files); md_domain_release(peer.fs); md_identity_release(&peer.identity);
+    md_task_snapshot_release(&actor);
+}
+void md_test_managed_proc_pins(const char *root) {
+    unsigned before=descriptors();
+    char store[PATH_MAX],native[PATH_MAX];
+    assert(strlen(root)+sizeof("/native")<=PATH_MAX && !mkdir(root,0700));
+    snprintf(store,sizeof(store),"%s/store",root);
+    snprintf(native,sizeof(native),"%s/native",root);
+    assert(!mkdir(native,0700));
+    int dir=open(native,O_DIRECTORY|O_RDONLY|O_CLOEXEC); assert(dir>=0);
+    int fd=openat(dir,"entry-000",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
+    assert(fd>=0 && !close(fd) && !close(dir));
+    struct md_inode_store *s=NULL; assert(!md_inode_store_open(store,1,&s));
+    assert(!md_inode_mkdir(s,-1,"/native",0755));
+
     struct md_identity id=md_identity_new(1000,1000);
-    assert(!md_task_registry_publish(tasks,getpid(),getpid(),&id,&resources));
+    struct md_task_resources resources;
+    struct md_task_registry *tasks=managed_proc_tasks(&id,&resources);
+    int dumpable=prctl(PR_GET_DUMPABLE); assert(dumpable>=0);
+    assert(!prctl(PR_SET_DUMPABLE,1));
+    managed_proc_pins(s,tasks,native);
+    assert(!prctl(PR_SET_DUMPABLE,dumpable));
+    md_task_registry_destroy(tasks); md_fd_origins_release(resources.files);
+    md_domain_release(resources.fs); md_identity_release(&id);
+    md_inode_store_close(s);
+    assert(descriptors()==before);
+    puts("PASS managed proc pins: names, mount identity, no extra watch events and stale descriptor rejection");
+}
+static void managed_proc_reads(const char *store,const char *native_path) {
+    unsigned before=descriptors();
+    struct md_identity id=md_identity_new(1000,1000);
+    struct md_task_resources resources;
+    struct md_task_registry *tasks=managed_proc_tasks(&id,&resources);
     struct md_task_snapshot actor={.tid=getpid()+100000,.tgid=getpid()+100000,
         .identity=id,.fs=resources.fs};
     struct md_inode_store *s=NULL; assert(!md_inode_store_open(store,0,&s));
@@ -480,6 +649,7 @@ static void managed_proc_reads(const char *store) {
     md_fd_object_init(&typed,&provider);
     int dumpable=prctl(PR_GET_DUMPABLE); assert(dumpable>=0);
     assert(!prctl(PR_SET_DUMPABLE,1));
+    managed_proc_pins(s,tasks,native_path);
     for (unsigned scenario=0;scenario<7;++scenario) {
         if (scenario==1) {
             assert(md_fd_order_begin(resources.files,&busy,NULL)==1);
@@ -498,6 +668,23 @@ static void managed_proc_reads(const char *store) {
             if (fd!=sockets[0]) { assert(dup2(fd,sockets[0])==sockets[0]); close(fd); }
             assert(!fstat(sockets[0],&native));
             length=readlink(path,expected,sizeof(expected)); assert(length>0);
+            int proc=open("/proc",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(proc>=0);
+            uint64_t link_mount=native_descriptor_mount(&fs,proc);
+            uint64_t target_mount=native_descriptor_mount(&fs,sockets[0]);
+            assert(link_mount!=target_mount && !close(proc));
+            /* The same proc name selects the target, the native link or a
+             * no-follow link in an explicitly selected guest proc mount. */
+            for (unsigned i=0;i<3;++i) {
+                struct md_inode_boundary selected=boundary;
+                selected.proc_namespace=i==2 ? md_pid_namespace_inode(NULL) : 0;
+                selected.proc_link_mount=i==2 ? UINT64_C(0x123456789) : 0;
+                struct md_fs_request stat={.operation=MD_FS_STAT,.mode=MD_FS_STAT_MOUNT,
+                    .flags=i ? AT_SYMLINK_NOFOLLOW : 0};
+                struct md_fs_result result={.fd=-1,.error=-EREMOTE};
+                md_fs_native_boundary(&fs,&selected,&stat,&result,&output);
+                assert(!result.error && result.info.mount_id==
+                    (i==2 ? selected.proc_link_mount : i ? link_mount : target_mount));
+            }
         }
         if (scenario==5) {
             /* A native service owner is authenticated in this registry but has
@@ -535,6 +722,7 @@ static void managed_proc_reads(const char *store) {
     md_task_registry_destroy(tasks); md_fd_origins_release(resources.files);
     md_domain_release(resources.fs); md_identity_release(&id);
     md_fd_object_release(&typed); assert(native_provider_released==1);
+    md_fs_mounts_close(&fs);
     md_inode_store_close(s);
     failed_opens(store,0);
     failed_opens(store,1);
@@ -1057,7 +1245,7 @@ void md_test_namespace_broker(const char *root) {
     for (int checked=0;checked<=1;++checked) {
         completed_result(store,SYS_fstat,checked); completed_result(store,SYS_gettid,checked);
     }
-    managed_proc_reads(store);
+    managed_proc_reads(store,native);
     for (enum deferred_end end=DEFERRED_REPLY;end<=DEFERRED_REPLACE_READY;++end)
         for (int xattr=0;xattr<2;++xattr) deferred_operation_lifetime(store,xattr,end);
     stopped_queued_entry(store,(PTRACE_EVENT_STOP<<16)|(SIGTRAP<<8)|0x7f,1);

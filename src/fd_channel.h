@@ -47,18 +47,35 @@ int md_fd_channel_new(struct md_fd_channel **);
 struct md_fd_channel *md_fd_channel_retain(struct md_fd_channel *);
 void md_fd_channel_release(struct md_fd_channel *);
 int md_fd_channel_endpoint(const struct md_fd_channel *);
-struct md_fd_channel_gate { uint64_t notification; int listener, checked; };
+struct md_fd_channel_gate {
+    uint64_t notification;
+    int listener, checked;
+    pid_t recipient;
+    uint64_t inbox, slot, cookie;
+};
 /* The operation owns the table turn, endpoint and zero-initialized receipt.
  * A NULL gate only reads this operation's split-install receipt. */
 int md_fd_channel_admit(struct md_fd_channel *,struct md_fd_origins *,int *endpoint,int *confirmed,
         const struct md_fd_channel_gate *);
+int md_fd_channel_admit_input(struct md_fd_channel **,struct md_fd_origins *,int *endpoint,int *confirmed,
+        const struct md_fd_channel_gate *,struct md_fd_channel_capture *reserved);
 void md_fd_channel_input_close(struct md_fd_channel_input *);
 /* The caller retains the channel throughout its output turn. This queue spans
  * fork-copied tables and aliases, independently of destination table ordering.
  * One running owner sends one packet, observes its kernel receipt, then drains
  * any unreceived rights before releasing the turn. Input export is independent. */
-int md_fd_channel_output_begin(struct md_fd_channel *, struct md_resource_order *, struct md_resource_wakeup *);
+/* One starts the turn; zero leaves it queued. End also cancels a queued
+ * turn. Pass the packet token, or zero if nothing was offered. */
+int md_fd_channel_output_start(struct md_fd_channel *, struct md_resource_order *, struct md_resource_wakeup *);
+int md_fd_channel_output_end(struct md_fd_channel *, struct md_resource_order *,uint64_t request);
 int md_fd_channel_output_send(struct md_fd_channel *, int source, uint64_t *request);
 int md_fd_channel_output_vector(struct md_fd_channel *, const int *, unsigned, uint64_t *);
-int md_fd_channel_output_retire(struct md_fd_channel *, uint64_t request);
+/* One final transfer on a dedicated, drained private channel only. The
+ * receiver blocks for packet two after consuming the marker. Never use on
+ * a reusable channel: this changes both endpoints through their last close. */
+enum { MD_FD_CHANNEL_MARKER = 4096 };
+int md_fd_handoff_arm(int sender,int events,uint64_t key);
+int md_fd_handoff_consumed(int sender);
+int md_fd_channel_arm_handoff(struct md_fd_channel *, int events, uint64_t key);
+int md_fd_channel_marker_consumed(struct md_fd_channel *);
 #endif

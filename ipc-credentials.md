@@ -301,7 +301,10 @@ partial import is an error before any application send.
 Guest ancillary sends and addressed Unix sends use one outgoing owner for
 this complete path. Source metadata and actual descriptors are captured under
 the same file-table turn, which ends at helper clone rather than after IO.
-Preparation follows export reaping; final send uses only retained descriptions.
+Preparation follows capture; the final send uses only retained descriptions.
+When the caller has a lower FD limit than the service, capture of application
+rights goes through the caller's channel or private table. The service cannot
+use its larger budget to admit a send the caller could not make.
 Format selection runs on that captured socket; a guest filter denying SO_DOMAIN
 cannot silently downgrade an agreed format. Non-Unix sockets retain native
 selection and kernel ancillary validation.
@@ -371,7 +374,8 @@ death, source-slot replacement and unrelated pipe EOF. Signal checks retain
 SIGPIPE delivery, masking and MSG_NOSIGNAL. Native/guest UDP controls check
 payload delivery without rights; denied guest SO_DOMAIN cannot change selected framing. Native
 in-flight-right limits may reject helper export with ETOOMANYREFS even when
-table slots are free; the runtime does not raise quotas or replay consumption.
+table slots are free. The runtime does not raise an application sender's
+quota or replay a consumed message.
 Address checks cover binary abstract names, virtual paths, absolute/relative
 native anchors, zero-right/payload messages, mixed headers, all three sending
 syscalls and full/protected callers. On a shell policy denying native socket-file
@@ -559,12 +563,15 @@ Current limits are explicit:
   The first return-channel admission occupies a real slot in the receiver's FD
   table. Even with ample capacity this can change the numbers returned by
   recvmsg; with exactly enough slots it can truncate an otherwise complete
-  rights vector. Reusing an admitted channel needs no additional slot. Export from
-  a protected private table is a real SCM_RIGHTS send, subject to the real UID's
-  in-flight quota and RLIMIT_NOFILE; in particular, a queued MSG_PEEK can cause
-  ETOOMANYREFS where a direct native receive succeeds. Failure releases custody,
-  but does not undo delivered payload or consumed messages. Limits are not raised
-  and an attempted receive is not replayed. This is not full native quota parity.
+  rights vector. Reusing an admitted channel needs no additional slot.
+  Private SCM_RIGHTS exports are charged to the real UID's in-flight quota.
+  This is not a receive limit: if capturing just the socket hits that quota,
+  the owner can retry the capture before receiving, using a private helper
+  with reserved capacity. Application tasks do not run with the reservation.
+  Publication still honors the caller's FD limit and reports MSG_CTRUNC for
+  rights that do not fit. If private capture cannot proceed, its error is
+  returned. No consumed message is replayed and an application rights send
+  is never retried with extra quota.
 - Connection/message records remain until the last live owner exits. Long-lived
   workloads sending credentials continuously need lifecycle-aware reclamation;
   deleting records merely on receipt is unsafe with concurrent MSG_PEEK.

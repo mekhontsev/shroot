@@ -12,6 +12,9 @@ On the target ARM64 host, configure, build and run the suite from the checkout:
 tests/build.sh build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 ```
 
+In Termux, set up the [native Android build](../README.md#build) and append
+`-C cmake/TermuxHost.cmake` to the command above.
+
 For a configured test build, select just the work you need:
 
 ```sh
@@ -76,37 +79,51 @@ capability fallbacks on these hosts, not a real 5.15 kernel. Executing stock mus
 applications alone does not qualify a musl-hosted runtime; that build is covered
 separately below.
 
-### Linux 5.10 and 5.15
+### ARM64 Kernel Comparison
 
-The kernel comparison boots two ARM64 kernels in QEMU (KVM or HVF), with
+The kernel comparison boots ARM64 kernels in QEMU (KVM or HVF), with
 4 KiB pages and an unprivileged test user (UID 1000, no effective capabilities).
 These are real kernels, not capability profiles.
 
 | Kernel | L1 | L2 (outer Base, inner Lazy) |
 | --- | --- | --- |
+| Ubuntu 5.4.0-216-generic (5.4.291) | 310/310 | 310/310 in complementary sets of 4 and 306 |
 | Debian 5.10.0-32-arm64 (5.10.223) | 305/305 | 302/305 in the full run; all three failures passed on rerun |
 | Ubuntu 5.15.0-208-generic (5.15.225) | 305/305 | 299/305 and 301/305 in full runs; all seven distinct failures passed on rerun |
 
-The L2 results combine builds, not a single clean run. The separate mount
-lifetime regression passed on both kernels at both levels. Stock glibc and
-musl fixtures exercised descriptor ownership, interrupted and restarted
-operations in both Base and Lazy.
+These are per-kernel coverage results, not a single build across all hosts.
+The 5.4 L2 sets were reconciled by test name. Changes to listener ID validation
+and the last-slot test were checked separately: a full 5.4 L1 run, the
+updated inbox component and 13 affected L2 tests. The last-slot check fills
+the table, then releases one FD without lowering the UID-wide rights budget
+to the number of open descriptors. It passed with every Base/Lazy nesting
+pair on all three kernels, both normally and with the `linux-5.4` profile.
+Stock glibc and musl controls on 5.4 and 5.10 exercise the same guest ABI.
 
-Headless Debian 13 and Alpine 3.25 workloads included Docker, Podman,
-rootless containers, LXC, the LTP selection and single- and two-node k3s.
-This is not a pass for every package or driver. Netavark with nftables
-failed IPv6 loopback publication on both kernels; wildcard publication
-from a non-loopback IPv6 address passed. Alpine's BuildKit 0.33.0 retained
-records after cancellation; 0.34.1 passed. A rootless UDP timeout on Debian
-5.10 did not recur in the final checks. The debugger fixtures ran, but the
-VM images lacked tools for the full debugger workflow.
+Headless Debian 13 and Alpine 3.25 workloads included image operations,
+systemd or OpenRC, Docker, Podman, rootless containers, LXC, selected LTP
+tests and single- and two-node k3s. The Alpine Base checks on 5.4 and 5.10
+verify NetworkPolicy transitions before and after the receiving node restarts.
+These checks do not qualify every driver or package. Netavark IPv6 loopback
+publication and BuildKit 0.33.0 cancellation cleanup also failed in native
+controls without Shroot. BuildKit 0.34.1 passed the same cleanup check.
+Debugger fixtures are not a full distribution debugger workflow.
 
-Compare matched workloads on the same VM host. In particular, marking a
-range close-on-exec can cost substantially more on 5.10 without native
-`CLOSE_RANGE_CLOEXEC`. VM timings do not predict Android performance.
-The Android integration checks passed under User (70/70) and Shell (75/75)
-on API 36, Linux 6.12.23 with 4 KiB pages. They do not qualify physical
-Android devices on 5.10 or 5.15, or Android with 16 KiB pages.
+Compare matched workloads on the same VM host. In three rounds on Pi 5
+with KVM, median Lazy FD-range times were 1.031/1.010/0.205 s on
+5.4/5.10/5.15 respectively. Marking a range costs more without native
+`CLOSE_RANGE_CLOEXEC`. Median Lazy exec times were 0.463/0.398/0.421 s.
+VM timings do not predict Android performance.
+
+On Android 16 (API 36, Linux 6.12.23, 4 KiB pages, SELinux enforcing),
+User and Shell passed `kernel-baseline` (35/35 and 36/36) with each of
+`linux-5.4` and `linux-5.10`. The 5.4 profile also passed proc custody
+(26/26 and 28/28) and ancillary IO (109/109 and 110/110). In Base and Lazy,
+both executors used the inbox, split and atomic paths respectively for
+5.4, 5.10 and 5.15. An independent private-loopback test on the three VM
+kernels exercised the same paths without profiles, including as the outer
+runtime of a nested launch.
+This is not a physical Android 5.4, 5.10, 5.15 or 16 KiB page-size result.
 
 ### Nested Runtime
 
@@ -324,25 +341,39 @@ KWin and Weston package changes belong to the [MagicDesk recipe tests](https://g
 
 ## Kernel Profiles
 
-Use a native build configured with `-DSHROOT_BUILD_TESTS=ON`. The
-`linux-5.15` profile removes newer host capabilities from the supervisor and its
-workers, without putting a denial filter around the guest or disabling lazy SVC.
-It needs neither root nor a phone reboot. Existing Linux sessions are unchanged.
+Use a native build configured with `-DSHROOT_BUILD_TESTS=ON`. The profiles
+restrict the supervisor and its workers, without putting a denial filter
+around the guest or disabling lazy SVC. They leave the launcher's existing
+policy in force and do not require root, a reboot or a persistent store.
+
+| Profile | First unavailable ARM64 syscall | FD delivery on a fully capable host |
+| --- | ---: | --- |
+| `linux-5.4` | 436 | Receiver inbox, no ADDFD |
+| `linux-5.10` | 441 | ADDFD then a separate reply |
+| `linux-5.15` | 449 | Atomic ADDFD with SEND |
+
+For a quick check, `kernel-smoke` runs the selected profile in Base and Lazy.
+It checks the admitted mode, completed Lazy calls, FD transfer and marking,
+private file tables, metadata and re-exec. The result records the observed
+FD delivery in each mode. A 5.10 check must exercise split delivery: a host
+without ADDFD cannot validate it.
 
 ```sh
-python tests/test_resources.py BUILD --case kernel-baseline
+python tests/test_resources.py BUILD --case kernel-smoke --kernel-profile linux-5.10
+python tests/test_resources.py BUILD --case kernel-baseline --kernel-profile linux-5.4
 python tests/test_resources.py BUILD --case fs-results --kernel-profile linux-5.15
 python tests/test_watch_runtime.py BUILD --kernel-profile linux-5.15
 python tests/test_systemd.py --build BUILD --store STORE --kernel-profile linux-5.15 --machine-entry
 SHROOT_TEST_KERNEL_PROFILE=linux-5.15 python tests/test_clone3.py --build BUILD --name ENVIRONMENT
 ```
 
-`kernel-baseline` always compares both profiles and both syscall entry modes.
+`kernel-baseline` compares native execution with the selected ceiling
+(default `linux-5.15`) in both syscall entry modes.
 Other commands select one profile; omit it or select `native` for the ordinary
 host. The environment form applies to runners using the shared `Suite` launcher,
 including prepared-distribution workflows. Stock native controls stay native.
 For a standalone host component, use the device-side
-`libshroot_guest_kernel_baseline.so --host NATIVE-FIXTURE ...`; do not wrap a
+`SHROOT_TEST_KERNEL_PROFILE=linux-5.4 libshroot_guest_kernel_baseline.so --host NATIVE-FIXTURE ...`; do not wrap a
 whole Shroot launch in that command, because its descendants inherit the filter.
 
 Reports retain the real kernel and verified profile separately. The runner
@@ -351,4 +382,4 @@ remains usable as JSON or text. A missing profile is a failure, not a silent
 modern-kernel pass. Release binaries contain no profile hooks. See the
 [scope and limits](../kernel-compatibility.md#host-kernel-profiles): this
 tests missing host APIs, not old-kernel scheduling, SELinux or all native guest
-semantics. It does not replace testing on a real 5.15 device.
+semantics. It does not replace testing on the target kernel.

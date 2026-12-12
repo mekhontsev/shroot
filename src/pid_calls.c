@@ -85,7 +85,7 @@ static long pidfd_capture(long state,struct md_pidfd_frame *frame,int fd) {
     state=md_descriptor_capture_inputs(state,&frame->capture,&fd,1,&protocol);
     return state==MD_PIDFD_DONE ? frame->result : state;
 }
-long md_pidfd_copy_begin(const unsigned long *a) {
+long md_pidfd_copy_begin(const unsigned long *a,void **buffer) {
     if ((unsigned)a[2]) return -EINVAL;
     long memory=md_adapter_buffer_take();
     if (memory<0) return memory;
@@ -99,7 +99,8 @@ long md_pidfd_copy_begin(const unsigned long *a) {
         if (!result) result=released;
         if (!result) result=md_fd_control(MD_FD_DUPLICATE_BEGIN,0,0,0);
     } while (result==-EAGAIN);
-    md_adapter_buffer_release();
+    if (result<0) md_adapter_buffer_release();
+    else *buffer=(void *)memory;
     return result;
 }
 long md_pidfd_signal(const unsigned long *a) {

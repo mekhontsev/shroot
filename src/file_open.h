@@ -45,7 +45,8 @@ struct md_open_completion {
     /* Worker-local, stable catalogue dentry selected by this open. */
     uint64_t dentry;
 };
-int md_open_device(unsigned mode, uint64_t device, int flags, struct md_open_completion *);
+int md_open_device(unsigned mode, uint64_t device, int flags, int caller, struct md_open_completion *);
+int md_open_caller_pin(int fd,unsigned mode,struct md_open_completion *);
 /* Enumerate the portable character endpoints; zero marks the end. The returned
  * absolute name and device number also seed launch-private guest metadata. */
 int md_open_device_node(unsigned index,const char **path,uint64_t *device);

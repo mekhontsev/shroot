@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <sys/ioctl.h>
+#include "classic_filter.h"
 #include "control_file.h"
+#include "event_signal.h"
 #include "cooperative_native.h"
 #include "fd_filter.h"
 #include "fd_object.h"
@@ -283,6 +285,8 @@ const struct seccomp_data *guest_trace_drain_exit(struct thread *t) {
 void guest_notification_discard(struct thread *t) {
     struct guest_notification *n=t->seccomp.notification;
     if (!n) return;
+    if (n->stage==NOTIFY_IMPORT) md_task_inbox_dispose(&n->inbox);
+    if (n->stage==NOTIFY_REARM) md_seccomp_notification_rearm(n->message,n->inbox.result,0);
     md_seccomp_notification_release(n->message);
     md_seccomp_notify_release(n->queue);
     if (n->checkpoint_suspended) md_task_checkpoint_restore(&checkpoints,t->pid);
@@ -298,6 +302,7 @@ static void guest_notification_wake_checked(void *wait,int descriptor,uint64_t i
 static int guest_notification_publish(struct thread *t,const struct seccomp_notif *q) {
     struct guest_notification *n=t->seccomp.notification;
     struct md_seccomp_notification_kernel kernel={.listener=listener,.id=q->id,.borrowed=1,
+        .receiver_installs=fd_inbox_required(),
         .files=t->resources.files,.identity=&t->identity,
         .wake_checked=split_fd_delivery ? guest_notification_wake_checked : NULL,.wait=&n->call};
     int error=md_seccomp_notify_begin_kernel(n->queue,t->pid,t->resources.pid,&n->original,&kernel,&n->message);
@@ -368,11 +373,86 @@ int guest_notification_kernel(struct thread *t,const struct seccomp_notif *q) {
     if (!task_wait_rearm(t)) return 1;
     if (n->continuing_native) {
         struct seccomp_notif_resp reply={.id=q->id,.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE};
+        if (!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT) return 1;
+        /* Without CONTINUE, only an admitted gettid can use the caller's
+         * identity. The same gate also carries cancellation of other calls. */
+        CHECK(errno==EINVAL && n->original.nr==SYS_gettid && q->data.nr==SYS_gettid);
+        reply.flags=0;
+        reply.val=process_self(t,SYS_gettid);
         CHECK(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT);
+        return 1;
+    }
+    if (n->stage==NOTIFY_REARM) {
+        n->stage=NOTIFY_WAIT;
+        int error=md_seccomp_notification_rearm(n->message,n->inbox.result,q->id);
+        CHECK(!error || error==-ENOENT);
         return 1;
     }
     CHECK(!n->message);
     guest_notification_publish(t,q); return 1;
+}
+
+static void notification_rearm(struct thread *t) {
+    struct guest_notification *n=t->seccomp.notification;
+    n->stage=NOTIFY_REARM;
+    struct md_task_call_arguments args={.number=SYS_gettid,.value={MD_GUEST_SECCOMP_LISTENER,1},
+        .flags=MD_TASK_CALL_INTERRUPTIBLE};
+    int error=md_task_call_again(&n->call,&args);
+    if (error) { CHECK(error==-ESRCH); t->resume_lost=1; }
+    else t->kernel_stopped=0;
+}
+
+int guest_notification_parked(const struct thread *t) {
+    const struct guest_notification *n=t->seccomp.notification;
+    /* A reply can release this private wait, but the carrier cannot run
+     * guest code until its syscall exit is dispatched by the supervisor. */
+    return t->phase==GUEST_NOTIFICATION && n && n->message && !n->continuing_native
+        && n->stage==NOTIFY_WAIT;
+}
+
+int guest_notification_borrow(struct thread *t,struct task_action *owner) {
+    struct guest_notification *n=t->seccomp.notification;
+    if (!n || !n->message || n->continuing_native) return 0;
+    if (n->borrower==owner) return n->stage==NOTIFY_HELD;
+    if (n->stage!=NOTIFY_WAIT) return 0;
+    int error=md_seccomp_notification_lend(n->message);
+    if (error) return error==-ENOENT || error==-EBUSY ? 0 : error;
+    owner->notification_actor=t->pid;
+    n->borrower=owner;
+    n->stage=NOTIFY_LENDING;
+    return 0;
+}
+
+void guest_notification_return(struct thread *t,struct task_action *owner) {
+    struct guest_notification *n=t->seccomp.notification;
+    if (!n || n->borrower!=owner) return;
+    n->borrower=NULL;
+    if (n->stage==NOTIFY_HELD && !t->terminal_stop && !t->resume_lost) notification_rearm(t);
+}
+
+static int guest_notification_transfer(struct thread *t,int status) {
+    struct guest_notification *n=t->seccomp.notification;
+    struct seccomp_notif_addfd add;
+    if (n->stage==NOTIFY_REARM || n->stage==NOTIFY_HELD || (n->stage==NOTIFY_WAIT &&
+            (!fd_inbox_required() || !md_seccomp_notification_transfer(n->message,&add)))) return 0;
+    int ready=md_task_call_collect(&n->call,status);
+    if (ready>0 && n->stage==NOTIFY_LENDING) {
+        /* This is the carrier's own syscall exit, not an interrupted
+         * application operation. Its checkpoint remains suspended. */
+        n->stage=NOTIFY_HELD;
+        if (!n->borrower) notification_rearm(t);
+        else CHECK(!md_event_signal(fd_ready));
+        return 1;
+    } else if (ready>0) {
+        if (n->stage==NOTIFY_WAIT) {
+            n->stage=NOTIFY_IMPORT;
+            ready=md_task_inbox_begin(&n->inbox,t->tgid,t->memory,t->resources.files,&add,&n->call);
+        } else ready=md_task_inbox_advance(&n->inbox,&n->call);
+    }
+    if (ready>0) notification_rearm(t);
+    else if (ready<0) { CHECK(ready==-ESRCH); t->resume_lost=1; }
+    else t->kernel_stopped=0;
+    return 1;
 }
 
 int guest_notification_event(struct thread *t,int status) {
@@ -382,10 +462,14 @@ int guest_notification_event(struct thread *t,int status) {
     if (!WIFSTOPPED(status) || event==PTRACE_EVENT_EXIT || event==PTRACE_EVENT_EXEC) return 0;
     if (task_call_signal(t,&n->call,status)) return 1;
     if (event==PTRACE_EVENT_STOP && WSTOPSIG(status)!=SIGTRAP) return 0;
+    if (guest_notification_transfer(t,status)) return 1;
     SUPERVISOR_TRACE("PROBE guest-notification-event pid=%d phase=%d status=%x stage=%u\n",
         t->pid,t->phase,status,n->call.stage);
     struct seccomp_notif_resp response;
-    int replied=n->message ? md_seccomp_notification_result(n->message,&response) : 0;
+    /* A queued reply belongs to the exit of the rebound wait. Its private
+     * entry has not yet reached the kernel notification boundary. */
+    int replied=n->message && n->stage!=NOTIFY_REARM
+        ? md_seccomp_notification_result(n->message,&response) : 0;
     int continuing=replied>0 && (response.flags&SECCOMP_USER_NOTIF_FLAG_CONTINUE);
     if (replied>0 && (!continuing || n->continuing_native)) CHECK(!md_task_call_retire_entry(&n->call));
     else if (continuing && !n->host_signal.si_signo)
@@ -699,7 +783,7 @@ static void filter_install_retired(struct thread *t,long result) {
     } else return_value(t,&original,error);
 }
 
-void filter_install_fail(struct thread *t,int error) {
+static void filter_install_fail(struct thread *t,int error) {
     struct filter_install *install=t->seccomp.install;
     SUPERVISOR_TRACE("PROBE filter-install-failed pid=%d stage=%u admission=%u error=%d\n",
         t->pid,install->stage,install->admission.stage,error);
@@ -713,6 +797,38 @@ void filter_install_fail(struct thread *t,int error) {
         install->retiring=1;
         loan_retire(loan,t,&install->files,filter_install_retired);
     } else filter_install_retired(t,0);
+}
+
+static void filter_copy_failed(struct thread *t,int error) {
+    const struct seccomp_data *request=&t->execution.request;
+    if (error!=-EFAULT || !md_seccomp_filter_flags(request->nr,request->args[1])) {
+        filter_install_fail(t,error);
+        return;
+    }
+    /* Linux validates flags before reading the program. Finish the probe in
+     * the caller, without retrying a guest pointer that could now be valid. */
+    struct user_pt_regs probe=t->execution.registers;
+    probe.regs[2]=UINTPTR_MAX;
+    t->phase=OBSERVING;
+    if (set_registers(t->pid,&probe)) resume(t->pid,0);
+}
+
+int filter_install_return(struct thread *t,struct user_pt_regs *regs) {
+    struct filter_install *install=t->seccomp.install;
+    if (!install->capture.program || install->virtual_listener) {
+        install->native_completed=1;
+        if ((long)regs->regs[0]!=0) {
+            filter_install_fail(t,(int)regs->regs[0]);
+            return 0;
+        }
+        /* An inaccessible program cannot commit. Only a listener installation
+         * can turn a successful native result into a reserved guest FD. */
+        CHECK(install->loan && install->loan->number>=0);
+        regs->regs[0]=install->loan->number;
+    }
+    regs->regs[1]=t->execution.request.args[1];
+    regs->regs[2]=t->execution.request.args[2];
+    return set_registers(t->pid,regs);
 }
 
 static int filter_listener_prepare(struct thread *t) {
@@ -730,8 +846,10 @@ static int filter_listener_prepare(struct thread *t) {
     int error=md_fd_origins_prepare_object(t->resources.files,object,FD_CLOEXEC,&install->listener);
     if (!error) {
         install->selectors=md_fd_object_selectors(object);
-        install->source=md_proc_file_descriptor(md_proc_file_from_object(object));
-        if (install->source<0) error=install->source;
+        if (!fd_inbox_required()) {
+            install->source=md_proc_file_descriptor(md_proc_file_from_object(object));
+            if (install->source<0) error=install->source;
+        }
     }
     md_fd_object_release(object);
     if (!error) {
@@ -753,7 +871,11 @@ static int filter_listener_admit(struct thread *t) {
     int error=md_task_checkpoint_suspend(&checkpoints,t->pid);
     if (error>=0) { CHECK(!error); install->checkpoint_suspended=1; }
     if (!error) {
-        struct md_task_call_arguments args={.number=SYS_gettid,.value={MD_GUEST_SECCOMP_LISTENER}};
+        /* This carrier is inert: the control object owns both notifications
+         * and readiness. No existing application OFD needs to be copied. */
+        struct md_task_call_arguments args=install->source<0
+            ? (struct md_task_call_arguments){.number=SYS_eventfd2,.value={0,MD_LISTENER_CARRIER_FLAGS}}
+            : (struct md_task_call_arguments){.number=SYS_gettid,.value={MD_GUEST_SECCOMP_LISTENER}};
         error=md_task_call_begin(&install->admission,native_trace,t->pid,MD_TASK_CALL_SECCOMP,
             &t->execution.registers,abi.task_call,abi.task_return,&args);
         if (error && install->admission.stage) { CHECK(error==-ESRCH); t->resume_lost=1; return 1; }
@@ -769,7 +891,7 @@ int filter_listener_notification(struct thread *t,const struct seccomp_notif *q)
         (unsigned long)install->admission.returned,(unsigned long long)q->data.args[0],
         (unsigned long long)q->data.args[1],(unsigned long long)q->data.args[2],
         (unsigned long long)q->data.args[3],(unsigned long long)q->data.args[4],(unsigned long long)q->data.args[5]);
-    if (!install || !install->virtual_listener || !md_task_call_notification(&install->admission,q)) return 0;
+    if (!install || install->source<0 || !md_task_call_notification(&install->admission,q)) return 0;
     loan_publish(install->loan,&install->files,install->source,q->id,NULL);
     return 1;
 }
@@ -884,13 +1006,13 @@ void filter_install_progress(struct thread *t) {
         void *data=install->stage ? (void *)install->code : (void *)&install->program;
         uintptr_t address=install->stage ? (uintptr_t)install->program.filter : t->execution.request.args[2];
         size_t size=install->stage ? install->program.len*sizeof(*install->code) : sizeof(install->program);
-        if (install->stage && (!install->program.len || install->program.len>BPF_MAXINSNS)) {
+        if (install->stage && !md_classic_filter_has_code(&install->program)) {
             filter_install_fail(t,-EINVAL); return;
         }
         ssize_t copied=md_task_copy_direct(t->pid,address,data,size,0);
         if (copied==-EPERM || copied==-EACCES) {
             int error=install->scratch.pool ? 0 : md_buffers_take(md_memory_buffers(t->memory),&install->scratch);
-            if (error==-EAGAIN) { retry_wait(t,RETRY_FILTER); return; }
+            if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_FILTER,md_memory_buffers(t->memory),MD_BUFFER_ORDINARY); return; }
             struct md_buffer_span span;
             if (!error) error=md_buffer_span(&install->scratch,&span);
             if (!error) {
@@ -906,7 +1028,7 @@ void filter_install_progress(struct thread *t) {
             else t->kernel_stopped=0;
             return;
         }
-        if (copied!=(ssize_t)size) { filter_install_fail(t,copied<0 ? (int)copied : -EFAULT); return; }
+        if (copied!=(ssize_t)size) { filter_copy_failed(t,copied<0 ? (int)copied : -EFAULT); return; }
         ++install->stage;
     }
     if (install->stage==2) {
@@ -933,7 +1055,7 @@ void filter_install_progress(struct thread *t) {
                 NULL,0,MD_INTERCEPT_TASK,&fallback);
         }
         free(gates);
-        if (error==-EAGAIN) { retry_wait(t,RETRY_FILTER); return; }
+        if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_FILTER,md_memory_readonly_buffers(t->memory),MD_BUFFER_ORDINARY); return; }
         if (error) { filter_install_fail(t,error); return; }
         ++install->stage;
     }
@@ -966,7 +1088,12 @@ int filter_install_event(struct thread *t,int status) {
             || (unsigned)status>>16==PTRACE_EVENT_EXIT || (unsigned)status>>16==PTRACE_EVENT_EXEC) return 0;
     if (install->admission.stage && !install->admitted) {
         if (task_call_signal(t,&install->admission,status)) return 1;
-        int ready=md_task_call_event(&install->admission,status);
+        int local=install->source<0;
+        int ready=local ? md_task_call_collect(&install->admission,status)
+            : md_task_call_event(&install->admission,status);
+        if (local && ready>0 && install->loan->number<0 && install->admission.result>=0)
+            install->loan->number=(int)install->admission.result;
+        if (local && ready>0) ready=md_task_call_finish(&install->admission);
         if (ready<0) { CHECK(ready==-ESRCH); t->resume_lost=1; return 1; }
         if (!ready) { t->kernel_stopped=0; return 1; }
         md_task_checkpoint_restore(&checkpoints,t->pid); install->checkpoint_suspended=0;
@@ -986,7 +1113,7 @@ int filter_install_event(struct thread *t,int status) {
     size_t size=install->copy.size;
     install->copy=(struct md_task_copy){0};
     md_task_checkpoint_restore(&checkpoints,t->pid); install->checkpoint_suspended=0;
-    if (copied!=(long)size) { filter_install_fail(t,copied<0 ? (int)copied : -EFAULT); return 1; }
+    if (copied!=(long)size) { filter_copy_failed(t,copied<0 ? (int)copied : -EFAULT); return 1; }
     ++install->stage; filter_install_progress(t); return 1;
 }
 

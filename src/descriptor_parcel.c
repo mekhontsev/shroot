@@ -93,7 +93,7 @@ int md_descriptor_parcel_import(struct md_fs_origin_imports *imports, const stru
     fs.count=m.files;
     for (unsigned i=0;i<m.files;++i) { fs.fd[i]=parcel->fd[i+1]; parcel->fd[i+1]=-1; }
     struct md_fs_origin_vector *vector=NULL;
-    if (!error) error=md_fs_origin_import(imports,route,&fs,&vector);
+    if (!error) error=md_fs_origin_import(imports,route,&fs,received,&vector);
     if (!error && md_fs_origin_vector_count(vector)!=m.count) error=-EPROTO;
     struct md_fs_anchor *const *entries=md_fs_origin_vector_entries(vector);
     struct md_fd_object *objects[MAX]={0};
@@ -103,17 +103,13 @@ int md_descriptor_parcel_import(struct md_fs_origin_imports *imports, const stru
             if (entries[i]) { error=-EPROTO; break; }
             error=md_descriptor_inode_import(parcel->fd[m.files+e.index],received->fds[i],&objects[i]);
         } else if (e.kind==FIFO) {
-            if (!entries[i]) { error=-EPROTO; break; }
-            error=md_fs_anchor_check_fd(entries[i],received->fds[i]);
-            if (!error) {
-                unsigned j=0; while (j<i && m.index[j].index!=e.index) ++j;
-                objects[i]=j<i ? md_fd_object_retain(objects[j])
-                    : md_fifo_description_new(entries[i],received->fds[i],parcel->fd[m.files+e.index],e.writers);
-                if (!objects[i]) error=-errno;
-            }
+            if (md_fs_anchor_fd(entries[i])<0) { error=-EPROTO; break; }
+            unsigned j=0; while (j<i && m.index[j].index!=e.index) ++j;
+            objects[i]=j<i ? md_fd_object_retain(objects[j])
+                : md_fifo_description_new(entries[i],received->fds[i],parcel->fd[m.files+e.index],e.writers);
+            if (!objects[i]) error=-errno;
         } else {
             objects[i]=md_fd_object_retain(md_fs_anchor_object(entries[i]));
-            if (entries[i]) error=md_fs_anchor_check_fd(entries[i],received->fds[i]);
         }
     }
     if (!error) error=md_received_fds_annotate(received,objects,m.count);

@@ -22,12 +22,34 @@ def contract_archive(work, init, fixture, argv=None):
     return fixture_archive(work, init, {'contract': fixture}, argv if argv is not None else ['/contract', '/work'])
 
 
-def fixture_archive(work, init, binaries, argv=None, host_initramfs=None):
+def fixture_archive(work, init, binaries, argv=None, host_initramfs=(), report=None):
     with tempfile.TemporaryDirectory(dir=work, prefix='initramfs-') as staging:
-        return write_archive(Path(staging), work / 'initramfs.cpio', init, binaries, argv, host_initramfs)
+        return write_archive(Path(staging), work / 'initramfs.cpio', init, binaries, argv, host_initramfs, report)
 
 
-def write_archive(root, archive, init, binaries, argv, host_initramfs=None):
+def append_host_layers(output, layers, report):
+    # Hash the bytes staged for this boot, excluding final padding and the
+    # kernel-specific archive. A single layer retains its original file hash.
+    combined = hashlib.sha256()
+    records = []
+    for path in layers:
+        padding = bytes(-output.tell() % 4)
+        output.write(padding)
+        combined.update(padding)
+        digest = hashlib.sha256() if len(layers) > 1 else combined
+        with path.open('rb') as source:
+            while chunk := source.read(1024 * 1024):
+                output.write(chunk)
+                digest.update(chunk)
+                if digest is not combined:
+                    combined.update(chunk)
+        records.append(dict(name=path.name, sha256=digest.hexdigest()))
+    if report is not None:
+        report.update(hostInitramfsSha256=combined.hexdigest(), hostLayers=records)
+    output.write(bytes(-output.tell() % 4))
+
+
+def write_archive(root, archive, init, binaries, argv, host_initramfs=(), report=None):
     directories = ('proc', 'sys', 'work', 'dev', 'tmp')
     if any(name.startswith('runtime/') for name in binaries):
         directories += ('runtime',)
@@ -51,9 +73,7 @@ def write_archive(root, archive, init, binaries, argv, host_initramfs=None):
         (root / 'work/tmp').chmod(0o1777)
     with archive.open('wb') as output:
         if host_initramfs:
-            with host_initramfs.open('rb') as base:
-                shutil.copyfileobj(base, output)
-            output.write(bytes(-output.tell() % 4))
+            append_host_layers(output, host_initramfs, report)
             output.flush()
         subprocess.run(['cpio', '-o', '--format=newc', '--null', '--owner=0:0'],
                        cwd=root, input=b''.join(name.encode() + b'\0' for name in entries), stdout=output, check=True)
@@ -115,8 +135,8 @@ def parse_options(argv):
                       help='Import this static ELF into a disposable Shroot store and execute it')
     mode.add_argument('--runtime-rootfs', type=Path,
                       help='Import a distribution archive and execute the command supplied in --guest-args')
-    parser.add_argument('--host-initramfs', type=Path,
-                        help='Trusted uncompressed newc archive with host tools for the native fixture or image helper')
+    parser.add_argument('--host-initramfs', type=Path, action='append', default=[],
+                        help='Trusted uncompressed newc host archive; repeat in extraction order')
     parser.add_argument('--timeout', type=int, default=180, help='External VM watchdog in seconds')
     parser.add_argument('--memory-mib', type=int, help='VM RAM: default 1024 MiB for rootfs import, 512 otherwise')
     parser.add_argument('--nofile', type=int, help='Set the test user soft and hard FD limits before dropping privileges')
@@ -234,14 +254,13 @@ def main():
             report['fixtureArgv'] = ['/contract', *(args.guest_args if args.guest_args is not None else ['/work'])]
             binaries = {'contract': args.fixture}
             report['fixtureSha256'] = sha256(args.fixture)
-        if args.host_initramfs:
-            report['hostInitramfsSha256'] = sha256(args.host_initramfs)
         if args.store_module:
             report['storeModules'] = []
             for i, module in enumerate(args.store_module):
                 binaries[f'modules/{i}.ko'] = module
                 report['storeModules'].append({'name': module.name, 'sha256': sha256(module)})
-        archive = fixture_archive(work, init, binaries, report.get('runtimeArgv', report.get('fixtureArgv')), args.host_initramfs)
+        archive = fixture_archive(work, init, binaries, report.get('runtimeArgv', report.get('fixtureArgv')),
+                                  args.host_initramfs, report)
         report.update({'kernelSha256': sha256(args.kernel), 'initSha256': sha256(init)})
         boot = ('console=ttyAMA0 rdinit=/init panic=-1 shroot.kernel_fixture=1 random.trust_cpu=on'
                 f' shroot.epoch={int(time.time())}')

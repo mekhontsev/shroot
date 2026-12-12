@@ -87,7 +87,9 @@ Routed remains a supported low-level mode, not an obsolete bridge alias.
 Private loopback normally uses host IP sockets. Only with `--network none`,
 when the host denies creation of a TCP or UDP socket with `EPERM` or `EACCES`,
 Shroot carries same-namespace IPv4/IPv6 loopback traffic over private Unix
-sockets. Port allocation, bind conflicts, logical names and firewall admission
+sockets. If the executor also lacks permission to bind a filesystem Unix socket
+in its private temporary directory, the bind returns the host error. Port
+allocation, bind conflicts, logical names and firewall admission
 still belong to the network namespace. The carrier has no uplink or published
 port; unsupported IP options, ancillary data and routes requiring a relay
 are not silently passed through. Ordinary connected reads and writes stay native.

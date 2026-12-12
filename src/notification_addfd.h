@@ -2,8 +2,15 @@
 #include <errno.h>
 #include <linux/seccomp.h>
 #include <sys/ioctl.h>
+#ifdef MD_KERNEL_TESTING
+#include "kernel_profile.h"
+#endif
 
 static inline int md_notification_addfd(int listener,const struct seccomp_notif_addfd *add) {
+#ifdef MD_KERNEL_TESTING
+    /* A seccomp selector cannot inspect the ioctl payload. */
+    if (add->flags&md_test_addfd_unsupported) return -EINVAL;
+#endif
     int fd=ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,add);
     return fd<0 ? -errno : fd;
 }

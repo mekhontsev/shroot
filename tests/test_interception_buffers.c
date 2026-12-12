@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "interception_buffers.h"
+#include "resource_order.h"
 #include "interception_memory.h"
 #include "adapter_frame.h"
 #include "fd_filter_program.h"
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -33,6 +35,7 @@ static int md_test_allocation_requested(void) {
 }
 #define MD_TEST_WRAP_REALLOC
 #include "test_allocation.h"
+#include "test_fd_accounting.h"
 static unsigned descriptors(void) {
     DIR *d=opendir("/proc/self/fd"); assert(d);
     unsigned n=0; struct dirent *e;
@@ -131,6 +134,30 @@ static void slots(void) {
     md_buffers_release(p);
     puts("PASS request buffers: bounded slots, exact spans, sealed size, retained ownership, stale generation and allocation-free reuse");
 }
+static void slot_wakeup(void) {
+    struct md_interception_buffers *pool=NULL;
+    struct md_resource_wakeup *wake=NULL;
+    struct md_interception_buffer slot={0},pin={0},other={0},miss={0};
+    int fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
+    assert(fd>=0 && !md_resource_wakeup_create(fd,&wake));
+    assert(!md_buffers_create(1,64,0,1,&pool));
+    assert(!md_buffers_take(pool,&slot) && !md_buffer_pin(&slot,&pin));
+    assert(md_buffers_take(pool,&miss)==-EAGAIN);
+    assert(!md_buffers_await_slot(pool,MD_BUFFER_ORDINARY,wake));
+    assert(!md_buffers_await_slot(pool,MD_BUFFER_ORDINARY,wake));
+    assert(!md_buffers_take_reserved(pool,&other) && !md_buffer_release(&other));
+    uint64_t count=0;
+    assert(!md_buffer_release(&slot));
+    assert(read(fd,&count,sizeof(count))<0 && errno==EAGAIN);
+    md_resource_wakeup_release(wake);
+    assert(!md_buffer_release(&pin));
+    assert(read(fd,&count,sizeof(count))==sizeof(count) && count==1);
+    assert(!md_buffers_take(pool,&slot) && !md_buffer_release(&slot));
+    assert(read(fd,&count,sizeof(count))<0 && errno==EAGAIN);
+    md_buffers_release(pool); close(fd);
+    puts("PASS exhausted buffer partition: one wake on final pin release");
+}
+
 static void spans(void) {
     struct md_interception_buffers *p=NULL;
     size_t page=(size_t)getpagesize(),capacity=page+1;
@@ -815,8 +842,9 @@ int main(int argc,char **argv) {
         /* EVENT_WAIT: keep the new image alive until the old mm has been read. */
         return !(write(atoi(argv[3]),&byte,1)==1 && read(atoi(argv[2]),&byte,1)==1);
     }
+    md_test_prepare_fd_transfer();
     unsigned before=descriptors();
-    execution_windows(); slots(); spans(); channels(); filter_payload(); owner_lifetime(); failures(); address_spaces(); payload_reuse(); mapping_policy(); native_memory_admission(); file_views(); file_view_failures();
+    execution_windows(); slots(); slot_wakeup(); spans(); channels(); filter_payload(); owner_lifetime(); failures(); address_spaces(); payload_reuse(); mapping_policy(); native_memory_admission(); file_views(); file_view_failures();
     file_backing_lifetime(); image_backings(); memory_access_lifetime(); memory_access_capture();
     for (enum mm_departure d=CHILD_EXIT;d<=THREAD_EXEC;++d) memory_access_protected_child(d,argv[0]);
     puts("PASS private-memory capture: independent parent COW and exact old-mm EOF after exit, SIGKILL and exec");

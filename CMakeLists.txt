@@ -104,7 +104,7 @@ set(src ${CMAKE_CURRENT_SOURCE_DIR}/src)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(identity ${src}/guest_identity.c ${src}/process_access.c ${src}/user_namespace.c ${src}/namespace_identity.c ${src}/pid_namespace.c ${src}/process_limits.c ${src}/process_oom.c ${src}/task_status.c)
 set(raw ${src}/raw.c ${src}/memory.c ${src}/raw.S)
-set(wire ${src}/fs_wire.c ${src}/event_wait.c)
+set(wire ${src}/fs_wire.c ${src}/fd_inbox.c ${src}/event_wait.c)
 add_library(guest-raw STATIC ${raw} ${src}/host_file.c ${src}/fd_cleanup.c)
 set_source_files_properties(${src}/host_file.c ${src}/fd_cleanup.c PROPERTIES
     COMPILE_OPTIONS "-ffreestanding;-fno-builtin;-fno-stack-protector;-mgeneral-regs-only")
@@ -116,7 +116,7 @@ target_compile_options(guest-mappings PRIVATE -O2 -Wall -Wextra -Werror ${shroot
 add_library(guest-svc STATIC ${src}/svc_registry.c ${src}/svc_direct.c ${src}/svc_patch.c ${src}/svc_frame.c ${src}/svc_single.S)
 target_link_libraries(guest-svc PUBLIC guest-mappings)
 target_compile_options(guest-svc PRIVATE -O2 -Wall -Wextra -Werror ${shroot_archive_code})
-add_library(guest-parcels STATIC ${src}/fd_bundle.c ${src}/fs_wire.c)
+add_library(guest-parcels STATIC ${src}/fd_bundle.c ${src}/fs_wire.c ${src}/fd_inbox.c)
 target_compile_definitions(guest-parcels PRIVATE MD_NO_START MD_USE_LIBC)
 target_compile_options(guest-parcels PRIVATE -O2 -Wall -Wextra -Werror ${shroot_archive_code})
 target_link_libraries(guest-parcels PUBLIC guest-raw)
@@ -205,12 +205,13 @@ guest_executable(bootstrap ${src}/bootstrap.c ${src}/elf.c ${src}/exec.c ${src}/
     ${src}/namespace.c ${src}/namespace_proc.c ${src}/namespace_mount.c ${src}/namespace_mount_fd.c ${src}/namespace_bpf.c ${src}/namespace_landlock.c ${src}/socket_calls.c ${src}/socket_namespace.c ${src}/socket_identity.c ${src}/socket_ancillary.c ${src}/socket_routes.c ${src}/fd_metadata.c
     ${src}/task_receive.c ${src}/fs_client.c ${src}/fs_buffer_client.c ${src}/adapter_buffer.c ${src}/file_open.c ${wire} ${src}/raw.c ${src}/raw.S)
 target_sources(bootstrap PRIVATE ${src}/guest_execution.c ${src}/guest_fd_range.c ${src}/guest_transfer.c ${src}/identity_transfer.c ${src}/signal_calls.c ${src}/descriptor_calls.c ${src}/epoll_calls.c ${src}/descriptor_capture.c ${src}/freestanding_memory.c)
-target_sources(bootstrap PRIVATE ${src}/host_open.c)
+target_sources(bootstrap PRIVATE ${src}/host_open.c ${src}/fd_cleanup.c)
 target_sources(bootstrap PRIVATE ${src}/fd_filter_program.c)
 target_sources(bootstrap PRIVATE ${src}/task_atomic.S)
 target_sources(bootstrap PRIVATE ${src}/pid_filter_program.c)
 guest_freestanding(bootstrap)
-target_sources(bootstrap PRIVATE ${src}/arguments.c ${src}/guest_copy.S ${src}/cooperative_entry.c ${src}/cooperative_native.S)
+target_sources(bootstrap PRIVATE ${src}/arguments.c ${src}/guest_copy.S ${src}/cooperative_entry.c ${src}/cooperative_native.S
+    ${src}/fd_inbox_client.c)
 target_sources(bootstrap PRIVATE ${src}/svc_runtime.c ${src}/svc_payload.c)
 set_source_files_properties(${src}/cooperative_entry.c PROPERTIES COMPILE_OPTIONS -mno-outline-atomics)
 target_compile_options(bootstrap PRIVATE -mgeneral-regs-only -fPIE)
@@ -240,7 +241,7 @@ set(supervisor_owners
 target_sources(supervisor PRIVATE ${supervisor_owners})
 target_sources(bootstrap PRIVATE ${src}/network_calls.c ${src}/network_packet.c)
 target_sources(supervisor PRIVATE ${capsules})
-target_sources(supervisor PRIVATE ${src}/task_wait.c ${src}/pending.c)
+target_sources(supervisor PRIVATE ${src}/task_wait.c ${src}/task_inbox.c ${src}/pending.c)
 target_sources(supervisor PRIVATE ${src}/signal_delivery.c ${src}/svc_machine.c ${src}/task_checkpoint.c ${src}/task_birth.c)
 target_sources(supervisor PRIVATE ${src}/control_epoll.c ${src}/fd_admission.c ${src}/task_call.c ${src}/task_filter.c ${src}/task_mapping.c ${src}/fd_filter_program.c ${src}/epoll_wait.c)
 target_sources(bootstrap PRIVATE ${src}/poll_calls.c)
@@ -332,7 +333,8 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(test_robust_futex tests/test_robust_futex.c tests/test_robust_futex_entry.S ${src}/robust_futex.c
         ${src}/task_atomic.S ${src}/task_call.c ${src}/task_quiesce.c
         ${src}/task_robust.c ${src}/task_checkpoint.c ${src}/task_copy.c ${src}/task_child_reap.c
-        ${src}/task_retained.c ${src}/task_birth.c)
+        ${src}/task_retained.c ${src}/task_birth.c ${src}/fd_table_observation.c
+        ${src}/task_descriptor.c ${src}/task_status.c)
     target_compile_options(test_robust_futex PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_host_policy tests/test_host_policy.c)
     target_link_libraries(test_host_policy PRIVATE guest-host-libc guest-host-raw)
@@ -358,7 +360,7 @@ if(SHROOT_BUILD_TESTS)
     endforeach()
     guest_executable(test_seccomp_policy tests/test_seccomp_policy.c
         ${src}/seccomp_policy.c ${src}/seccomp_capture.c ${src}/seccomp_reply.c
-        ${src}/signal_view.c ${src}/signal_actions.c ${src}/interception_buffers.c)
+        ${src}/signal_view.c ${src}/signal_actions.c ${src}/interception_buffers.c ${src}/resource_order.c)
     target_compile_options(test_seccomp_policy PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_seccomp_entry tests/test_seccomp_entry.c ${src}/seccomp_policy.c)
     target_compile_options(test_seccomp_entry PRIVATE -iquote ${src} -UNDEBUG)
@@ -419,6 +421,7 @@ if(SHROOT_BUILD_TESTS)
         tests/test_fd_filter_program.c ${src}/fd_filter_program.c ${src}/pid_filter_program.c
         ${src}/control_event.c ${src}/control_epoll.c)
     target_compile_options(control_event PRIVATE -iquote ${src} -UNDEBUG)
+    target_link_libraries(control_event PRIVATE guest-parcels)
     target_link_options(control_event PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=epoll_wait)
     guest_executable(wait_guest tests/test_wait_guest.c)
     target_compile_options(wait_guest PRIVATE -UNDEBUG)
@@ -536,9 +539,13 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(test_fd_range tests/test_fd_range.c ${src}/fd_table_observation.c ${src}/task_descriptor.c ${src}/task_status.c ${src}/guest_fd_range.c)
     target_compile_options(test_fd_range PRIVATE -iquote ${src} -UNDEBUG)
     target_link_options(test_fd_range PRIVATE -Wl,--wrap=md_raw)
+    guest_executable(test_fd_inbox tests/test_fd_inbox.c ${src}/fd_inbox_client.c)
+    target_compile_options(test_fd_inbox PRIVATE -iquote ${src} -UNDEBUG)
+    target_link_options(test_fd_inbox PRIVATE -Wl,--wrap=md_raw)
     target_compile_options(fd_observation PRIVATE -iquote ${src} -UNDEBUG)
     target_link_libraries(fd_observation PRIVATE guest-database m)
     guest_executable(task_helper_fd tests/test_task_helper_fd.c ${src}/task_helper.c ${src}/task_quiesce.c ${src}/task_checkpoint.c ${src}/task_wait.c
+        ${src}/fd_inbox_client.c ${src}/buffer_admission.S
         ${src}/task_call.c ${src}/task_birth.c
         ${src}/mapping_observation.c ${src}/interception_memory.c ${src}/interception_buffers.c ${src}/proc_paths.c
         ${origins} ${src}/mount_namespace.c ${identity} ${raw})
@@ -550,6 +557,7 @@ if(SHROOT_BUILD_TESTS)
     target_link_options(test_interception_memory PRIVATE -Wl,--wrap=malloc)
     guest_executable(test_interception_buffers tests/test_interception_buffers.c ${src}/interception_buffers.c ${src}/interception_memory.c ${src}/resource_order.c ${src}/fd_filter_program.c)
     target_compile_options(test_interception_buffers PRIVATE -iquote ${src} -UNDEBUG)
+    target_link_libraries(test_interception_buffers PRIVATE guest-parcels)
     target_link_options(test_interception_buffers PRIVATE -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=realloc)
     guest_executable(fs_dispatch tests/test_fs_dispatch.c tests/test_ipc_peer_worker.c tests/test_namespace_broker.c tests/test_fd_lifecycle.S
         ${src}/namespace_broker.c ${src}/entry_wakeup.c ${src}/notification_result.c ${src}/watch_broker.c ${src}/fd_install.c

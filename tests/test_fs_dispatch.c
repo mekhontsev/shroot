@@ -1407,6 +1407,90 @@ static int buffer_source_restricted;
 static int buffer_source_policy(pid_t pid) {
     assert(pid==getpid()); return buffer_source_restricted;
 }
+static int reject_subject_copy(pid_t actor,int fd) {
+    assert(actor==getpid() && fd>=0); return -EIO;
+}
+static void buffer_numeric_fdinfo(const char *root) {
+    unsigned before=all_fds();
+    char store[PATH_MAX],endpoint[64];
+    assert(snprintf(store,sizeof(store),"%s/store",root)<(int)sizeof(store));
+    snprintf(endpoint,sizeof(endpoint),"md-numeric-fdinfo-%d",getpid());
+    struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
+    struct md_fs_worker *worker=NULL;
+    assert(!md_fs_worker_start(store,endpoint,NULL,tasks,NULL,NULL,&worker));
+    struct md_task_resources resources={.fs=md_domain_new(),.files=md_fd_origins_new(),.mounts=md_fs_worker_mounts(worker)};
+    struct md_identity identity=md_identity_new(0,0);
+    assert(!md_task_registry_publish(tasks,getpid(),getpid(),&identity,&resources));
+    int wake=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(wake>=0);
+    struct md_resource_wakeup *token=NULL; assert(!md_resource_wakeup_create(wake,&token));
+    struct md_task_wait wait={0};
+    struct md_fs_buffer_service *service=md_fs_buffer_service_new(worker,tasks,token,&wait,buffer_completed); assert(service);
+    md_fs_buffer_control_factory(service,md_proc_file_control_object);
+    struct md_interception_buffers *pool=NULL;
+    assert(!md_buffers_create(1,sizeof(struct md_fs_buffer_frame),sizeof(struct md_fs_buffer_frame),0,&pool));
+    struct md_interception_buffer buffer={0}; assert(!md_buffers_take(pool,&buffer));
+    struct md_buffer_span span; assert(!md_buffer_span(&buffer,&span));
+    struct md_fs_buffer_frame *frame=span.data;
+    *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.mode=0600,.flags=O_CREAT|O_EXCL|O_RDWR,
+        .path={"/fdinfo-subject"},.length={sizeof("/fdinfo-subject"),0}}};
+    assert(!buffer_request(service,worker,resources.fs,&buffer,MD_FS_OPEN) && !frame->reply.result.error);
+    struct md_fs_buffer_open subject=buffered_open; buffered_open=(struct md_fs_buffer_open){.fd=-1};
+    assert(subject.fd>=0 && subject.origin && md_fs_anchor_fd(subject.origin)==-1);
+    assert(lseek(subject.fd,37,SEEK_SET)==37);
+    *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.mode=MD_FS_STAT_MOUNT,
+        .path={"/fdinfo-subject"},.length={sizeof("/fdinfo-subject"),0}}};
+    assert(!buffer_request(service,worker,resources.fs,&buffer,MD_FS_STAT) && !frame->reply.result.error);
+    char mount[64],inode[64];
+    snprintf(mount,sizeof(mount),"mnt_id:\t%llu\n",(unsigned long long)frame->reply.result.info.mount_id);
+    snprintf(inode,sizeof(inode),"ino:\t%llu\n",(unsigned long long)frame->reply.result.info.inode);
+    struct md_fd_origin_update update={0};
+    assert(!md_fd_origins_prepare(resources.files,subject.origin,0,&update));
+    md_fd_origins_finish(&update,subject.fd);
+    md_fs_buffer_descriptor_capture(service,reject_subject_copy);
+    *frame=(struct md_fs_buffer_frame){.input={.base={-1,subject.fd},.capture_flags={O_CLOEXEC}}};
+    frame->input.capture_length[0]=1+snprintf(frame->input.capture_path[0],sizeof(frame->input.capture_path[0]),
+        "/proc/%d/fdinfo/%d",getppid(),subject.fd);
+    struct md_fs_buffer_request *foreign=NULL;
+    assert(md_fs_buffer_begin(service,getpid(),resources.fs,MD_FS_FDINFO,&buffer,&foreign)==-EINVAL && !foreign);
+    for (int denied=1;denied>=0;--denied) {
+        *frame=(struct md_fs_buffer_frame){.input={.base={-1,subject.fd},.capture_flags={O_CLOEXEC}}};
+        char path[64]; snprintf(path,sizeof(path),"/proc/%d/fdinfo/%d",getpid(),subject.fd);
+        strcpy(frame->input.capture_path[0],path);
+        frame->input.capture_length[0]=strlen(path)+1;
+        struct md_fs_buffer_request *r=buffer_request(service,worker,resources.fs,&buffer,MD_FS_FDINFO);
+        struct md_fs_task_capture capture;
+        assert(r && !md_fs_buffer_capture_target(r,&capture,NULL,NULL,NULL));
+        assert(!strcmp(capture.path,path) && capture.flags==O_CLOEXEC && !md_fs_buffer_capture_start(r));
+        int record=denied ? -1 : open(path,O_RDONLY|O_CLOEXEC);
+        assert(denied || record>=0);
+        int callbacks=buffer_callbacks;
+        assert(!md_fs_buffer_capture_finish(r,record,denied ? -EACCES : 0,NULL,NULL,0));
+        while (callbacks==buffer_callbacks) worker_event(worker);
+        assert(!buffer_pending && buffer_error==(denied ? -EACCES : 0));
+        if (denied) { assert(buffered_open.fd<0); continue; }
+        assert(buffered_open.fd>=0 && !frame->reply.result.error);
+        struct md_control_file info=md_proc_file_control(md_proc_file_from_object(buffered_open.object));
+        struct md_control_actor actor={.pid=getpid(),.resources=&resources};
+        struct md_control_pending *pending=NULL;
+        char text[1024];
+        assert(info.ops && info.ops->io);
+        long n=info.ops->io(info.context,&actor,MD_CONTROL_READ,text,sizeof(text)-1,0,&pending);
+        assert(!pending && n>0); text[n]=0;
+        assert(strstr(text,"pos:\t37\n") && strstr(text,mount) && strstr(text,inode));
+        assert(!md_fd_origins_close_range(resources.files,subject.fd,subject.fd,0));
+        assert(info.ops->io(info.context,&actor,MD_CONTROL_READ,text,sizeof(text),0,&pending)==-ESTALE && !pending);
+        md_fs_buffer_open_release(&buffered_open);
+    }
+    md_fs_buffer_open_release(&subject);
+    assert(!md_buffer_release(&buffer)); md_buffers_release(pool);
+    md_fs_buffer_service_destroy(service);
+    assert(!md_fs_worker_stop(worker));
+    md_task_registry_destroy(tasks); md_identity_release(&identity);
+    md_domain_release(resources.fs); md_fd_origins_release(resources.files);
+    md_resource_wakeup_release(token); assert(!close(wake));
+    assert(all_fds()==before);
+    puts("PASS numeric fdinfo: no subject copy, real record denial, live position and exact slot revalidation");
+}
 static void buffer_leaf_delivery(struct md_fs_buffer_service *service,
         struct md_fs_worker *worker,struct md_guest_domain *fs,
         const struct md_interception_buffer *buffer,struct md_fs_buffer_frame *frame) {
@@ -2285,6 +2369,7 @@ void md_test_ipc_origin_admission(const char *);
 void md_test_ipc_origin_child(const char *,int,unsigned);
 void md_test_ipc_origin_guest(const char *,const char *);
 void md_test_namespace_broker(const char *);
+void md_test_managed_proc_pins(const char *);
 void md_test_broker_identity(const char *);
 void md_test_input_session(const char *);
 void md_test_fuse_device(const char *);
@@ -2366,6 +2451,10 @@ int main(int argc, char **argv) {
         md_test_fs_deferred(argv[2]); return 0;
     }
     if (argc==3 && !strcmp(argv[1],"--broker-directory")) { md_test_namespace_broker(argv[2]); return 0; }
+    if (argc==3 && !strcmp(argv[1],"--managed-proc-pins")) {
+        md_test_prepare_fd_transfer();
+        md_test_managed_proc_pins(argv[2]); buffer_numeric_fdinfo(argv[2]); return 0;
+    }
     if (argc==3 && !strcmp(argv[1],"--broker-identity")) { md_test_broker_identity(argv[2]); return 0; }
     if (argc==3 && !strcmp(argv[1],"--ipc-peer")) { md_test_ipc_peer_worker(argv[2]); return 0; }
     if (argc==3 && !strcmp(argv[1],"--ipc-origins")) { md_test_ipc_origins(argv[2]); return 0; }

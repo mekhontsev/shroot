@@ -384,8 +384,30 @@ available, installing the endpoint and replying costs one ioctl. Otherwise
 the operation publishes the endpoint under its file-table turn before replying.
 A restart resends only the number; an interrupted caller can recover it only
 from that operation's confirmed installation, not from a channel cached in the
-table. If installation itself failed (for example, a full table), the caller
-receives the original error.
+table. If the table has no free slot, installation returns EMFILE.
+
+Without ADDFD a cold channel normally needs an extra slot for accept. When
+only the listener fits, an input operation can connect from the single free
+slot instead. The supervisor accepts and authenticates the peer and the exact
+connected description; that socket becomes the channel, with no change to
+the caller's limit. An existing capture keeps its original packet token.
+For an ordinary scalar FD result, the slot must instead hold the result. The
+table owner lends its running turn and prepared annotation to a one-shot
+receiver. It connects to a supervisor listener instead of accepting another
+socket. A marker consumed inside recvmmsg proves the kernel holds the socket;
+only then may the closer release its number. The sender queues the retained
+open description after the close completes. The receiver's kernel-written
+receipt, inspected through reaping, publishes the actual result even when
+the caller exits with CLONE_FILES peers. No limit changes, second open or
+persistent channel are needed. O_PATH and vector transfers keep their own
+admission contracts.
+
+In the private bootstrap and helper tables, an unconstrained transfer consumes
+the FD number actually returned by SCM_RIGHTS. Closing the listener before
+receipt does not reserve its former slot. Only an explicit replacement requests
+a particular destination; an already published AT_EXECFD must match its
+registered slot without replacing an unrelated descriptor. Shared-table
+channel publication still verifies both the registered slot and socket cookie.
 
 The direct broker prepares the annotation before atomic ADDFD_SEND, publishes
 the returned FD number, then releases its table turn. An observed shared-table

@@ -5,7 +5,8 @@
 Install a distribution from an OCI image or rootfs archive, then run its
 unmodified binaries on the host kernel. On Android, Shroot runs under an app's
 own UID (including Termux) or Android Shell; on ARM64 Linux, it runs as your
-normal user. Both need a [Linux 5.10 or newer kernel](kernel-compatibility.md).
+normal user. Both need [Linux 5.4 or newer](kernel-compatibility.md).
+Run `shroot --probe` to check the required operations under your current account.
 Workloads include systemd, sandboxed Chromium and k3s.
 
 Shroot stands for *Supervisor-Hosted Root*. Here, *root* means the root of the
@@ -244,17 +245,23 @@ cmake --install build --prefix "$HOME/.local" --component Shroot
 Ensure `$HOME/.local/bin` is on `PATH`. Android cross builds use the NDK CMake
 toolchain with `ANDROID_ABI=arm64-v8a` and `ANDROID_PLATFORM=android-34`.
 
-For a local ARM64 Termux package, use a separate build directory:
+To build on an ARM64 Android device, use Termux Clang and set
+`ANDROID_NDK_HOME` to an extracted Android NDK (r27). The
+`cmake/TermuxHost.cmake` profile uses its ARM64 headers, startup files and
+static libraries, without running the NDK's host programs. To produce a
+Termux package, add the packaging profile in a separate build directory:
 
 ```sh
-cmake -S . -B build/termux -G Ninja -C packaging/termux.cmake -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build/termux -G Ninja -C cmake/TermuxHost.cmake \
+  -C packaging/termux.cmake -DCMAKE_BUILD_TYPE=Release
 cmake --build build/termux -j 4
 cpack --config build/termux/CPackConfig.cmake -B build/packages
 ```
 
 The package installs one `shroot` command and selects `$PREFIX/var/lib/shroot`
-at build time. Cross-packagers supply the target `TERMUX_PREFIX` and Android
-toolchain. The package does not contain or own any installed environments.
+at build time. Cross-packagers use `packaging/termux.cmake` with the target
+`TERMUX_PREFIX` and the NDK toolchain instead of `cmake/TermuxHost.cmake`.
+The package does not contain or own any installed environments.
 
 Dependencies are pinned and linked statically by default. SQLite can instead
 come from the system or an embedding project's CMake target, subject to the

@@ -8,6 +8,9 @@
 struct md_fd_range_reader { pid_t actor; int directory; int64_t next; };
 void md_fd_range_reader_close(struct md_fd_range_reader *);
 int md_fd_range_reader_read(struct md_fd_range_reader *,pid_t,unsigned,unsigned,int64_t,struct md_fd_range_page *);
+/* Sole-owner cleanup mutates the directory between pages. Read from first
+ * afresh; if fd/ is hidden, slots bounds a scan of the same private table. */
+int md_fd_private_cleanup_page(pid_t,unsigned first,struct md_fd_range_page *);
 /* Optional immutable prefix of the caller's rollback journal. The buffer
  * lease owns it; appending cannot change previously accepted entries. */
 struct md_fd_range_archive { unsigned count,capacity; int fds[]; };

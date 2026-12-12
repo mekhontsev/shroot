@@ -183,6 +183,15 @@ int md_process_nofile_reserve(struct md_process_member *m,pid_t pid,rlim_t minim
     if (!error) m->limits->reserved_nofile=minimum;
     return error;
 }
+int md_process_nofile_can_reserve(const struct md_process_member *m) {
+    return md_process_native_nofile(m)<m->limits->native_nofile_max;
+}
+int md_process_nofile_reserve_transfer(struct md_process_member *m,pid_t pid) {
+    /* SCM_RIGHTS charges the sender against the whole UID's in-flight
+     * count, not the number of free slots in the private file table. */
+    if (!md_process_nofile_can_reserve(m)) return -ETOOMANYREFS;
+    return md_process_nofile_reserve(m,pid,m->limits->native_nofile_max);
+}
 int md_process_nofile_release(struct md_process_member *m,pid_t pid) {
     if (!m || !m->limits->reserved_nofile) return -EINVAL;
     int error=native_nofile(m->limits,pid,m->limits->value.nofile.rlim_cur,0);

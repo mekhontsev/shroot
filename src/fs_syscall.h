@@ -58,7 +58,7 @@ static inline int md_fs_syscall_decode(struct md_fs_syscall *s,struct md_fs_requ
         }
         if (flags&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT)) return -EINVAL;
         q->operation=MD_FS_STAT; q->flags=flags;
-        q->mode=nr==SYS_statx ? MD_FS_STAT_MOUNT : 0;
+        q->mode=md_fs_stat_mode(nr,a[3]);
         s->copy=nr==SYS_statx ? MD_FS_COPY_STATX : MD_FS_COPY_STAT;
         s->output=a[nr==SYS_statx ? 4 : 2]; return 1;
     }

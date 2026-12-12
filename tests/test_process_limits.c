@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "fd_cleanup.h"
 #include "process_limits.h"
 #include "process_oom.h"
 #include "process_owner.h"
@@ -25,13 +26,25 @@ static struct md_process_member *member(const struct md_identity *id,const struc
     limits.nproc=*nproc;
     return md_process_member_new(id,&limits);
 }
-static void cleanup_full_table(void) {
+static void deny_cleanup_call(unsigned number,unsigned error) {
+    struct sock_filter rules[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,number,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|error),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog filter={sizeof(rules)/sizeof(*rules),rules};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
+}
+static void cleanup_full_table(int missing_range) {
     pid_t child=fork(); assert(child>=0);
     if (!child) {
         int a=fcntl(STDERR_FILENO,F_DUPFD,64), b=fcntl(STDERR_FILENO,F_DUPFD,128);
         int c=fcntl(STDERR_FILENO,F_DUPFD,256), d=fcntl(STDERR_FILENO,F_DUPFD,512);
         assert(a>=64 && b>a && c>b && d>c);
         int keep[]={c,-1,a,c};
+        if (missing_range) deny_cleanup_call(SYS_close_range,ENOSYS);
         assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){0,0}));
         assert(!md_process_close_fds(keep,sizeof(keep)/sizeof(*keep)));
         assert(!fcntl(a,F_GETFD) && !fcntl(c,F_GETFD) && fcntl(STDERR_FILENO,F_GETFD)>=0);
@@ -41,7 +54,31 @@ static void cleanup_full_table(void) {
     }
     int status;
     assert(waitpid(child,&status,0)==child && !status);
-    puts("PASS service cleanup: no spare FD, sparse retained slots above hard limit");
+    printf("PASS service cleanup: no spare FD, sparse retained slots above hard limit (missing range=%d)\n",missing_range);
+}
+static void cleanup_range_first(void) {
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        /* Exercise a table wider than the stack bitmap where permitted. */
+        struct rlimit initial; assert(!getrlimit(RLIMIT_NOFILE,&initial));
+        int floor=initial.rlim_cur>32768 ? 32768 : 512;
+        int high=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,floor); assert(high>=floor);
+        deny_cleanup_call(SYS_close_range,ENOSYS);
+        assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){16,16}));
+        while (fcntl(STDERR_FILENO,F_DUPFD,0)>=0) {}
+        assert(errno==EMFILE);
+        int keep[]={7,STDERR_FILENO};
+        assert(!md_close_fds_except(0,keep,2,MD_FD_CLEANUP_RANGES));
+        for (int fd=0;fd<16;++fd) {
+            if (fd==7 || fd==STDERR_FILENO) assert(fcntl(fd,F_GETFD)>=0);
+            else assert(fcntl(fd,F_GETFD)==-1 && errno==EBADF);
+        }
+        assert(fcntl(high,F_GETFD)==-1 && errno==EBADF);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child,&status,0)==child && !status);
+    puts("PASS range-first cleanup: full table, missing range, explicit stdio retention and sparse high slot");
 }
 static void cleanup_denied(void) {
     pid_t child=fork(); assert(child>=0);
@@ -58,6 +95,16 @@ static void cleanup_denied(void) {
         struct sock_fprog filter={sizeof(rules)/sizeof(*rules),rules};
         assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
         assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
+        assert(md_process_close_fds(NULL,0)==-EACCES);
+        assert(!fcntl(fd,F_GETFD));
+        deny_cleanup_call(SYS_close_range,ENOSYS);
+        assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){0,0}));
+        assert(md_process_close_fds(NULL,0)==-EACCES);
+        assert(!fcntl(fd,F_GETFD));
+        deny_cleanup_call(SYS_pselect6,EPERM);
+        assert(md_process_close_fds(NULL,0)==-EPERM);
+        assert(!fcntl(fd,F_GETFD));
+        deny_cleanup_call(SYS_close_range,EACCES);
         assert(md_process_close_fds(NULL,0)==-EACCES);
         assert(!fcntl(fd,F_GETFD));
         _exit(0);
@@ -129,6 +176,7 @@ static void nofile(struct md_identity *root,struct md_identity *user) {
     assert(!md_process_limit(p,root,root,1,RLIMIT_NOFILE,&large,&old,0) && old.rlim_max==64);
     assert(!getrlimit(RLIMIT_NOFILE,&native) && native.rlim_cur==native.rlim_max);
     assert(md_process_native_nofile(p)==native.rlim_cur && md_process_native_nofile(thread)==native.rlim_cur);
+    assert(md_process_nofile_reserve_transfer(p,0)==-ETOOMANYREFS);
     large=(struct rlimit){RLIM_INFINITY,RLIM_INFINITY};
     assert(md_process_limit(p,root,root,1,RLIMIT_NOFILE,&large,NULL,0)==-EPERM);
     struct rlimit zero={0,0};
@@ -146,6 +194,11 @@ static void nofile(struct md_identity *root,struct md_identity *user) {
     assert(!getrlimit(RLIMIT_NOFILE,&native) && native.rlim_cur==1);
     assert(md_process_native_nofile(p)==1);
     assert(md_process_nofile_release(p,0)==-EINVAL);
+    assert(!md_process_nofile_reserve_transfer(thread,0));
+    assert(!getrlimit(RLIMIT_NOFILE,&native) && native.rlim_cur==initial.nofile.rlim_max);
+    assert(md_process_native_nofile(p)==1 && md_process_limits_value(thread).nofile.rlim_max==1);
+    assert(!md_process_nofile_release(p,0));
+    assert(!getrlimit(RLIMIT_NOFILE,&native) && native.rlim_cur==1);
     assert(!md_process_limit(p,root,root,1,RLIMIT_NOFILE,&initial.nofile,NULL,0));
     md_process_member_release(thread); md_process_member_release(child); md_process_member_release(p);
     puts("PASS nofile policy: kernel enforcement, reversible hard limit, rollback, sharing and copy");
@@ -245,7 +298,9 @@ static void oom(struct md_identity *root,struct md_identity *user) {
     puts("PASS OOM policy: native denial, error preservation, thread sharing, fork, exec, legacy and credentials");
 }
 int main(int argc,char **argv) {
-    cleanup_full_table();
+    cleanup_full_table(0);
+    cleanup_full_table(1);
+    cleanup_range_first();
     cleanup_denied();
     if (argc==2 && !strcmp(argv[1],"--cleanup")) return 0;
     struct md_identity root=md_identity_new(0,0), user=md_identity_new(1000,1000), other=md_identity_new(1001,1001);

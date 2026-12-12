@@ -52,6 +52,43 @@ static void check_reuse(struct md_fd_object *o,int fd,struct md_identity *identi
     assert(!md_network_endpoint_sockopt(o,fd,identity,0,SOL_SOCKET,option,&value,&size));
     assert(size==sizeof(value) && value==1);
 }
+static void connection_rearm(struct md_control_epoll *queues[2],struct md_fd_object *object,int fd,int peer) {
+    struct md_control_epoll *queue=queues[0];
+    struct md_control_file provider=md_fd_object_readiness(object);
+    assert(!md_control_epoll_ctl(queue,EPOLL_CTL_DEL,fd,object,provider,NULL,-1));
+    struct epoll_event event={.events=EPOLLOUT|EPOLLONESHOT,.data.u64=43},observed;
+    int captured=fcntl(fd,F_DUPFD_CLOEXEC,3);
+    assert(captured>=0);
+    assert(!md_control_epoll_ctl(queue,EPOLL_CTL_ADD,fd,object,provider,&event,captured));
+    close(captured);
+    assert(md_control_epoll_collect(queue,&observed,1)==1);
+    assert(observed.events==EPOLLOUT && observed.data.u64==43);
+    assert(!md_control_epoll_collect(queue,&observed,1));
+
+    /* No capture on MOD. A future read edge and an already readable rearm
+     * must both work after the original write-only one-shot fired. */
+    event.events=EPOLLIN|EPOLLONESHOT;
+    for (unsigned i=0;i<2;++i) {
+        ++event.data.u64;
+        assert(!md_control_epoll_ctl(queue,EPOLL_CTL_MOD,fd,object,provider,&event,-1));
+        if (!i) {
+            assert(!md_control_epoll_collect(queue,&observed,1));
+            assert(write(peer,"y",1)==1);
+        }
+        struct pollfd source={.fd=md_control_epoll_descriptor(queue),.events=POLLIN};
+        /* EVENT_WAIT: a missed edge or rearm fails on timeout. */
+        assert(poll(&source,1,2000)==1 && source.revents==POLLIN);
+        assert(md_control_epoll_collect(queue,&observed,1)==1);
+        assert(observed.events==EPOLLIN && observed.data.u64==event.data.u64);
+        assert(!md_control_epoll_collect(queue,&observed,1));
+        assert(!poll(&source,1,0));
+        /* Rearming this one-shot must neither consume nor replay the sibling's edge. */
+        assert(md_control_epoll_collect(queues[1],&observed,1)==(i ? 0 : 1));
+        if (!i) assert(observed.events==EPOLLIN && observed.data.u64==42);
+    }
+    char byte;
+    assert(read(fd,&byte,1)==1 && byte=='y');
+}
 static void connection_observers(struct md_network_namespace *n,unsigned family,uint32_t policy) {
     struct md_fd_object *object=NULL; int fd=-1;
     assert(!md_network_endpoint_open(n,0,family,SOCK_STREAM,0,&object,&fd));
@@ -67,6 +104,10 @@ static void connection_observers(struct md_network_namespace *n,unsigned family,
     struct epoll_event event={.events=EPOLLIN|EPOLLET|policy,.data.u64=42},observed;
     for (unsigned i=0;i<2;++i) {
         assert(queues[i]);
+        if (i) {
+            assert(md_control_epoll_ctl(queues[i],EPOLL_CTL_ADD,fd,object,provider,&event,-1)==-EINVAL);
+            assert(md_control_epoll_descriptor(queues[i])==-1);
+        }
         assert(!md_control_epoll_ctl(queues[i],EPOLL_CTL_ADD,fd,object,provider,&event,fd));
     }
     for (unsigned round=0;round<32;++round) {
@@ -84,11 +125,40 @@ static void connection_observers(struct md_network_namespace *n,unsigned family,
         for (unsigned i=0;i<2;++i) {
             assert(md_control_epoll_collect(queues[i],&observed,1)==0);
             struct pollfd source={.fd=md_control_epoll_descriptor(queues[i]),.events=POLLIN};
-            assert(poll(&source,1,0)==0);
+            int count=poll(&source,1,0);
+            if (count!=0) {
+                int error=count<0 ? errno : 0;
+                struct pollfd socket_state={.fd=fd,.events=POLLIN|POLLOUT|POLLRDHUP};
+                int ready=poll(&socket_state,1,0);
+                if (ready<0) ready=-errno;
+                long mask=provider.ops->poll(provider.context);
+                /* Distinguish a single stale wake from a self-renewing one. */
+                struct epoll_event extra={0};
+                int collected=md_control_epoll_collect(queues[i],&extra,1);
+                struct pollfd again={.fd=source.fd,.events=POLLIN};
+                int pending=poll(&again,1,0);
+                if (pending<0) pending=-errno;
+                fprintf(stderr,"TCP observer IPv%u policy=%#x round=%u queue=%u fd=%d source=%d "
+                    "poll=%d errno=%d revents=%#x socket=%d/%#x provider=%#lx collect=%d/%#x repoll=%d/%#x\n",
+                    family==AF_INET ? 4U : 6U,policy,round,i,fd,source.fd,count,error,
+                    (unsigned)source.revents,ready,(unsigned)socket_state.revents,(unsigned long)mask,
+                    collected,extra.events,pending,(unsigned)again.revents);
+            }
+            assert(count==0);
         }
     }
-    for (unsigned i=0;i<2;++i) md_control_epoll_release(queues[i]);
-    close(peer); close(server); close(fd); md_fd_object_release(object);
+    if (!policy) connection_rearm(queues,object,fd,peer);
+    close(fd); md_fd_object_release(object);
+    struct pollfd end={.fd=peer,.events=POLLIN};
+    /* EVENT_WAIT: the peer must see EOF before either observer is released. */
+    assert(poll(&end,1,2000)==1 && (end.revents&POLLIN));
+    char byte;
+    assert(recv(peer,&byte,1,MSG_DONTWAIT)==0);
+    for (unsigned i=0;i<2;++i) {
+        assert(!md_control_epoll_collect(queues[i],&observed,1));
+        md_control_epoll_release(queues[i]);
+    }
+    close(peer); close(server);
 }
 static void refused_connect(struct md_network_namespace *n,const struct md_inet_address *target,uint32_t policy) {
     struct md_fd_object *object=NULL; int fd=-1;

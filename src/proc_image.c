@@ -5,6 +5,7 @@
 #include "fs.h"
 #include "fs_rpc.h"
 #include "fs_buffer.h"
+#include "fd_inbox.h"
 #include "namespace.h"
 #include "interception.h"
 #include "proc_control.h"
@@ -90,7 +91,9 @@ static long snapshot_bytes(void *context, void *out, size_t capacity) {
     return (long)n;
 }
 long md_proc_image_capture(int process,enum md_proc_kind kind,int flags) {
-    return RAW5(prctl,MD_GUEST_PROC_IMAGE,process,kind,(unsigned)flags,0);
+    long fd=RAW5(prctl,MD_GUEST_PROC_IMAGE,process,kind,(unsigned)flags,0);
+    if (fd!=MD_FD_INBOX_REQUIRED) return fd;
+    return md_proc_control_open(&(struct md_proc_path){.process=process,.kind=kind},flags,0);
 }
 long md_proc_image_open(const struct md_fs *fs, enum md_proc_kind kind, int flags) {
     const struct md_process_image *image = fs->image;

@@ -30,7 +30,11 @@ static inline int md_fd_number_possible(unsigned long number) { return number<IN
 static inline int md_range_mark_flags(unsigned flags) {
     return flags==CLOSE_RANGE_CLOEXEC || flags==(CLOSE_RANGE_CLOEXEC|CLOSE_RANGE_UNSHARE);
 }
-long md_guest_range_mark(unsigned first,unsigned last,int detach);
+/* EINVAL on a valid mark leaves the native split available. ENOSYS has
+ * already established that the caller needs unshare(CLONE_FILES). */
+enum md_range_split { MD_RANGE_KEEP, MD_RANGE_SPLIT_NATIVE, MD_RANGE_SPLIT_FILES };
+long md_guest_range_mark(unsigned first,unsigned last,enum md_range_split split);
+long md_guest_range_close(unsigned first,unsigned last,int detach);
 long md_guest_marked_flags(int fd,unsigned plan);
 void md_guest_allocation_finish(long fd);
 #endif

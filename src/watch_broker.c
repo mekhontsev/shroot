@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "watch_broker.h"
+#include "notification_id.h"
 #include "fs_worker.h"
 #include "watch_calls.h"
 #include "inode_watch.h"
@@ -31,7 +32,7 @@ struct md_watch_broker {
     char output[65536];
 };
 static int valid(struct watch_read *r) {
-    return !ioctl(r->listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &r->q.id);
+    return !md_notification_validate(r->listener,r->q.id);
 }
 static int reply(int listener, uint64_t id, long result, int flags) {
     struct seccomp_notif_resp response = {.id = id, .flags = flags,
@@ -85,16 +86,16 @@ struct md_watch_broker *md_watch_broker_create(struct md_fs_worker *worker) {
 }
 int md_watch_broker_submit(struct md_watch_broker *b, struct md_inode_store *s, int listener,
         const struct seccomp_notif *q, int reader) {
-    if (md_watch_ioctl_native(q->data.nr,q->data.args[1])) {
+    if (md_watch_ioctl_native(q->data.nr,q->data.args[1])
+            || (reader>=0 && !md_inode_watch_contains(s,reader))) {
         if (reader>=0) close(reader);
-        return reply(listener,q->id,0,SECCOMP_USER_NOTIF_FLAG_CONTINUE);
+        int error=reply(listener,q->id,0,SECCOMP_USER_NOTIF_FLAG_CONTINUE);
+        /* No IO ran on a rejected CONTINUE. The caller can classify and
+         * execute the original operation through its task-affine adapter. */
+        return error==-EINVAL ? reply(listener,q->id,MD_WATCH_TASK_AFFINE,0) : error;
     }
     if (reader < 0) return reply(listener, q->id,
         md_task_descriptor_needs_export(reader) ? MD_WATCH_TASK_AFFINE : reader, 0);
-    if (!md_inode_watch_contains(s, reader)) {
-        close(reader);
-        return reply(listener, q->id, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE);
-    }
     if (q->data.nr != SYS_read && q->data.nr != SYS_readv) {
         long result = -EINVAL;
         if (q->data.nr == SYS_ioctl && (unsigned)q->data.args[1] == FIONREAD) {

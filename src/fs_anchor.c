@@ -10,9 +10,42 @@
 #include <string.h>
 #include <unistd.h>
 
+static struct md_fs_anchor **directory_bucket(struct md_fs_mounts *tree,dev_t device,ino_t inode) {
+    return &tree->directories[(inode^device)%(sizeof(tree->directories)/sizeof(*tree->directories))];
+}
+static void directory_publish(struct md_fs_anchor *p) {
+    struct md_fs_mounts *tree=p->view->tree;
+    struct md_fs_anchor **head=directory_bucket(tree,p->device,p->inode);
+    pthread_mutex_lock(&tree->directory_lock);
+    p->indexed_directory=1;
+    p->directory_link=head;
+    p->directory_next=*head;
+    if (*head) (*head)->directory_link=&p->directory_next;
+    *head=p;
+    atomic_fetch_add_explicit(&tree->directory_count,1,memory_order_relaxed);
+    pthread_mutex_unlock(&tree->directory_lock);
+}
+struct md_fs_anchor *md_view_directory_retain(struct md_fs_mounts *tree,const struct md_view_mount *mount,
+        const struct stat *st) {
+    pthread_mutex_lock(&tree->directory_lock);
+    struct md_fs_anchor *p=*directory_bucket(tree,st->st_dev,st->st_ino);
+    for (;p;p=p->directory_next)
+        if (p->mount==mount && p->device==st->st_dev && p->inode==st->st_ino
+                && md_fd_object_try_retain(&p->object)) break;
+    pthread_mutex_unlock(&tree->directory_lock);
+    return p;
+}
 static void destroy(struct md_fd_object *object) {
     struct md_fs_anchor *p=(void *)object;
-    close(p->fd);
+    if (p->indexed_directory) {
+        struct md_fs_mounts *tree=p->view->tree;
+        pthread_mutex_lock(&tree->directory_lock);
+        *p->directory_link=p->directory_next;
+        if (p->directory_next) p->directory_next->directory_link=p->directory_link;
+        atomic_fetch_sub_explicit(&tree->directory_count,1,memory_order_relaxed);
+        pthread_mutex_unlock(&tree->directory_lock);
+    }
+    if (p->fd>=0) close(p->fd);
     if (p->mount_pin>=0) close(p->mount_pin);
     if (p->tmpfile_lease>=0) md_temporary_directory_release(p->tmpfile_lease);
     md_inode_fifo_release(p->fifo_custody);
@@ -31,6 +64,11 @@ struct md_fs_anchor *md_fs_anchor_retain(struct md_fs_anchor *p) {
 }
 void md_fs_anchor_release(struct md_fs_anchor *p) { md_fd_object_release(md_fs_anchor_object(p)); }
 int md_fs_anchor_fd(const struct md_fs_anchor *p) { return p ? p->fd : -1; }
+void md_fs_anchor_finish_birth(struct md_fs_anchor *p) {
+    if (p && p->independent_path && p->kind==S_IFREG && p->fd>=0) {
+        close(p->fd); p->fd=-1; p->independent_path=0;
+    }
+}
 unsigned md_fs_anchor_kind(const struct md_fs_anchor *p) { return p ? p->kind : 0; }
 unsigned md_fs_anchor_carrier_kind(const struct md_fd_object *object) {
     if (!object || object->type!=&type) return 0;
@@ -39,7 +77,8 @@ unsigned md_fs_anchor_carrier_kind(const struct md_fd_object *object) {
 }
 int md_fs_anchor_virtual(const struct md_fs_anchor *p) { return p && p->child; }
 int md_fs_anchor_native_leaf(const struct md_fs_anchor *p,const struct md_inode_store *s,int fd) {
-    return p && p->native_leaf && fd==p->fd && md_inode_lifetime_same(p->lifetime,md_inode_store_lifetime(s));
+    return p && p->native_leaf && md_inode_lifetime_same(p->lifetime,md_inode_store_lifetime(s))
+        && (p->fd>=0 ? fd==p->fd : !md_fs_anchor_check_fd(p,fd));
 }
 unsigned md_fs_anchor_policy(const struct md_fs_anchor *p) {
     if (!p || !p->view) return 0;
@@ -49,6 +88,15 @@ unsigned md_fs_anchor_policy(const struct md_fs_anchor *p) {
 int md_fs_anchor_native_metadata(const struct md_fs_anchor *p) {
     return p && p->tmpfile_lease<0 && !p->child && p->mount && p->mount->backing==MD_MOUNT_NATIVE
         && !md_view_readonly(p->mount);
+}
+int md_fs_anchor_native_slot(const struct md_fs_anchor *p,struct md_fs_info *out) {
+    if (!p || p->fd>=0 || p->kind!=S_IFREG || !p->mount || p->mount->backing!=MD_MOUNT_NATIVE
+            || p->mount->provider || p->mount->file.ops || p->tmpfile_lease>=0) return 0;
+    if (out) {
+        out->inode=p->inode; out->device=p->device;
+        md_fs_anchor_mount_info(p,out);
+    }
+    return 1;
 }
 struct md_cgroup_view *md_fs_anchor_cgroup(const struct md_fs_anchor *p) {
     return p && p->mount ? p->mount->cgroup : NULL;
@@ -68,17 +116,21 @@ int md_fs_anchor_same(const struct md_fs_anchor *a, const struct md_fs_anchor *b
 struct md_mount_namespace *md_fs_anchor_view(const struct md_fs_anchor *p) {
     return p ? p->view : NULL;
 }
-int md_fs_anchor_check_fd(const struct md_fs_anchor *p, int fd) {
+static int check_fd(const struct md_fs_anchor *p, int fd,struct stat *physical) {
     if (!p || fd<0) return -EINVAL;
     /* The retained anchor owns this descriptor until its final release. Only
      * a separately supplied descriptor needs a kernel identity check. */
-    if (fd==p->fd) return 0;
+    if (fd==p->fd) return physical && fstat(fd,physical) ? -errno : 0;
     if (p->child) return -ESTALE;
     struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    return (st.st_dev==p->device && st.st_ino==p->inode)
-        || (p->endpoint.inode && st.st_dev==p->endpoint.device && st.st_ino==p->endpoint.inode)
+    if (!physical) physical=&st;
+    if (fstat(fd,physical)) return -errno;
+    return (physical->st_dev==p->device && physical->st_ino==p->inode)
+        || (p->endpoint.inode && physical->st_dev==p->endpoint.device && physical->st_ino==p->endpoint.inode)
         ? 0 : -ESTALE;
+}
+int md_fs_anchor_check_fd(const struct md_fs_anchor *p, int fd) {
+    return check_fd(p,fd,NULL);
 }
 static struct md_fs_anchor *create(struct md_inode_lifetime *lifetime,
         struct md_mount_namespace *view, struct md_view_mount *mount, int fd, int pin, dev_t device, ino_t inode) {
@@ -111,9 +163,12 @@ struct md_fs_anchor *md_view_anchor_import(struct md_inode_lifetime *lifetime,
     if (r) { errno=-r; return NULL; }
     return create(lifetime,view,mount,fd,pin,device,inode);
 }
-int md_view_anchor_check(struct md_filesystem *fs, int fd, const struct md_fs_anchor *p) {
+int md_view_anchor_check_stat(struct md_filesystem *fs,int fd,const struct md_fs_anchor *p,struct stat *physical) {
     if (!md_inode_lifetime_same(md_inode_store_lifetime(fs->store),p->lifetime)) return -ESTALE;
-    return md_fs_anchor_check_fd(p,fd);
+    return check_fd(p,fd,physical);
+}
+int md_view_anchor_check(struct md_filesystem *fs, int fd, const struct md_fs_anchor *p) {
+    return md_view_anchor_check_stat(fs,fd,p,NULL);
 }
 int md_view_anchor_duplicate(struct md_filesystem *fs,struct md_mount_namespace *view,
         struct md_view_mount *mount,int fd,struct md_fs_anchor **out) {
@@ -167,15 +222,18 @@ void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespa
     /* A data reopen needs a new application OFD, not a second private pin.
      * A copy-up may have selected a different backing inode. Never borrow
      * a public path description, or carry a typed endpoint across a reopen. */
-    if (!r && data_path && source && source->independent_path && !source->endpoint.inode
+    int same_source=!r && data_path && source && !source->endpoint.inode
             && source->view==view && source->mount==mount && source->device==st.st_dev && source->inode==st.st_ino
-            && md_inode_lifetime_same(source->lifetime,md_inode_store_lifetime(fs->store))) {
+            && md_inode_lifetime_same(source->lifetime,md_inode_store_lifetime(fs->store));
+    if (same_source && (source->independent_path || (source->fd<0 && output->slot_origin))) {
         *output->origin=md_fs_anchor_retain((struct md_fs_anchor *)source);
         return;
     }
     int fd=-1;
     if (!r && transfer) fd=out->fd;
-    else if (!r) {
+    else if (!r && !(output->slot_origin && view && data_path && S_ISREG(st.st_mode)
+            && ((fd_flags&O_CREAT) || same_source)
+            && (md_view_inode(mount) || (mount->backing==MD_MOUNT_NATIVE && !mount->provider)))) {
         /* A pending open can return a carrier, not the requested description. */
         fd=md_view_path_pin(out->fd,st.st_mode,(fd_flags&O_PATH) && out->open_completion.kind==MD_OPEN_READY);
         if (fd<0) r=-errno;
@@ -193,7 +251,12 @@ void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespa
     p->kind=st.st_mode&S_IFMT;
     p->native_leaf=out->open_completion.native_leaf;
     p->dentry=out->open_completion.dentry;
-    p->independent_path=data_path;
+    /* Inode data plans transfer a private lookup pin. Native mount plans
+     * can instead duplicate a walker's description of unknown provenance. */
+    p->independent_path=(fd>=0 && data_path)
+        || (transfer && !(fd_flags&O_PATH) && S_ISREG(st.st_mode) && md_view_inode(mount));
+    if (p->kind==S_IFDIR && fd>=0 && view && view->tree && mount->backing==MD_MOUNT_NATIVE
+            && !mount->provider && !mount->file.ops && !mount->cgroup) directory_publish(p);
     *output->origin=p;
     if (transfer) out->fd=-1;
 }

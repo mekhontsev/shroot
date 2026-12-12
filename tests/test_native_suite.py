@@ -10,6 +10,7 @@ import unittest
 
 from client_fixture import archive_fixture
 from fixture_executor import FixtureWatchdog
+from kernel_profile import KernelProfile
 from rootfs_oci_fixture import write_layout
 from test_oci_services import Server, Suite
 
@@ -97,7 +98,7 @@ def check_profile(build, root, layout, native_reserve, profile, entry, options):
     def workload(store):
         metadata = root / f'metadata-{profile}-{int(entry)}'
         metadata.mkdir()
-        launch = [str(build / 'client-guest'), 'exec-nnp'] if profile == 'linux-5.15' else []
+        launch = [str(build / 'client-guest'), 'exec-nnp'] if suite.kernel_profile.options else []
         if profile == 'native' and not entry:
             output = suite.command(suite.run(store, '--statistics', '--', '/bin/client-guest', 'exec-request-lazy'))
             assert 'priority-baseline' in output.splitlines(), output
@@ -113,11 +114,23 @@ def check_profile(build, root, layout, native_reserve, profile, entry, options):
         output = suite.command([*launch, *suite.run(store, '--user', '0:0', '--', '/bin/resource-guest',
                                                    'mount-monitor')])
         assert 'PASS mount monitor:' in output, output
+        for case, marker in (('buffer-descriptors', 'PASS buffered descriptors:'),
+                             ('umask-custody', 'PASS umask custody'),
+                             ('proc-metadata-quota', 'PASS proc metadata with queued rights'),
+                             ('proc-snapshot', 'PASS proc snapshots:')):
+            output = suite.command([*launch, *suite.run(store, '--', '/bin/resource-guest', case, '/tmp')])
+            assert marker in output, output
         for mode in ('--exclusive', '--exclusive-filtered'):
             output = suite.command([*launch, *suite.run(store, '--user', '0:0', '--', '/bin/readiness', mode)])
             assert 'PASS mixed epoll: exclusive FIFO and signalfd' in output, output
             if mode == '--exclusive-filtered':
                 assert 'PASS readiness selector admission' in output, output
+        output = suite.command([*launch, *suite.run(store, '--', '/bin/libshroot_guest_guest_policy.so',
+                                                   'filter-flags')])
+        assert 'PASS seccomp flag probes' in output, output
+        output = suite.command([*launch, *suite.run(store, '--network', 'routed', '--',
+            '/bin/libshroot_guest_guest_policy.so', 'socket-filter-copy')])
+        assert 'PASS socket filter copy' in output, output
         for case in ('modern-mount', 'modern-mount-filtered', 'modern-mount-denied'):
             output = suite.command([*launch, *suite.run(store, '--', '/bin/libshroot_guest_guest_policy.so', case)])
             assert 'PASS modern mount:' in output, output
@@ -159,6 +172,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
     parser.add_argument('--launch-policy-only', action='store_true', help='Only run the launch policy controls')
+    parser.add_argument('--kernel-profile', choices=KernelProfile.choices, action='append',
+                        help='Select profiles to run (repeatable; default: native and linux-5.15)')
     args = FixtureWatchdog.parse(parser)
     build = args.build.resolve()
     native_reserve = None
@@ -178,7 +193,7 @@ def main():
         # Independent profiles share only the immutable image input. A failed
         # assertion is reported for its profile without suppressing later ones.
         cases = unittest.TestSuite()
-        for profile in ('native', 'linux-5.15'):
+        for profile in dict.fromkeys(args.kernel_profile or KernelProfile.default_comparison):
             for entry in (False, True):
                 def run(profile=profile, entry=entry):
                     check_profile(build, root, layout, native_reserve, profile, entry, args)

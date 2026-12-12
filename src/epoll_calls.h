@@ -1,6 +1,7 @@
 #ifndef MD_EPOLL_CALLS_H
 #define MD_EPOLL_CALLS_H
 #include "fd_capture.h"
+#include "fd_receipt.h"
 #include "task_call_arguments.h"
 #include <sys/epoll.h>
 #include <time.h>
@@ -23,6 +24,10 @@ struct md_epoll_frame {
     struct epoll_event events[MD_EPOLL_EVENTS];
     struct epoll_event task_events[MD_EPOLL_EVENTS];
     struct md_epoll_park park;
+    /* Only initialized for a borrowed queue on hosts without ADDFD. */
+    int inbox;
+    uint64_t name;
+    _Alignas(struct md_fd_receipt) unsigned char receipt[offsetof(struct md_fd_receipt,control)+MD_CMSG_SPACE(sizeof(int))];
 };
 #ifndef MD_USE_LIBC
 void md_epoll_frame_begin(struct md_epoll_frame *);

@@ -561,9 +561,13 @@ static int prepare_update(struct md_mount_namespace *view,const struct md_mount_
     if (fd<0) { manifest_release(&data); return fd; }
     fds[0]=fd;
     out->manifest=fd;
-    if (!data.unavailable) r=parcel(&data,fds,owners,NULL,&out->parcel,&out->borrowed);
+    /* Every subscriber imports a complete snapshot before observing the
+     * stream. No subscriber can be behind revision one, even if a later
+     * multi-view update aborts back to it. Only changes need a replay payload. */
+    int payload=g->revision && !data.unavailable;
+    if (payload) r=parcel(&data,fds,owners,NULL,&out->parcel,&out->borrowed);
     if (!r) out->stream=(struct md_mount_stream_change){g->reader,g->writer,g->revision,
-        data.unavailable ? &out->manifest : out->parcel.fd,data.unavailable ? 1 : out->parcel.count};
+        payload ? out->parcel.fd : &out->manifest,payload ? out->parcel.count : 1};
     manifest_release(&data); return r;
 }
 int md_mount_graph_update_many(const struct md_mount_graph_change *changes,unsigned count) {

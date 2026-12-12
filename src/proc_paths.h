@@ -80,14 +80,17 @@ struct md_proc_path {
     enum md_proc_kind foreign_kind;
     char interface[16];
 };
+/* These regular inodes belong to procfs even when their data is task-affine. */
+static inline int md_proc_task_data_inode(enum md_proc_kind kind) {
+    return kind==MD_PROC_MEMORY || kind==MD_PROC_AUXV || kind==MD_PROC_CMDLINE;
+}
 /* O_PATH|O_NOFOLLOW observes only a public dentry. Reading a magic-link
  * target or its contents still requires the separate process access check. */
 static inline int md_proc_public_task_dentry(struct md_proc_path path) {
     enum md_proc_kind kind=path.kind==MD_PROC_FOREIGN ? path.foreign_kind : path.kind;
     return path.process>0 && path.tail && !*path.tail
         && (kind==MD_PROC_PROCESS_DIRECTORY || kind==MD_PROC_EXE
-            || kind==MD_PROC_CWD || kind==MD_PROC_ROOT || kind==MD_PROC_MEMORY
-            || kind==MD_PROC_AUXV || kind==MD_PROC_CMDLINE);
+            || kind==MD_PROC_CWD || kind==MD_PROC_ROOT || md_proc_task_data_inode(kind));
 }
 int md_host_path(const char *);
 /* Classifies adapter-owned absolute strings, without resolving guest symlinks. */

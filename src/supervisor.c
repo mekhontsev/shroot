@@ -19,6 +19,7 @@
 #include "fs_engine.h"
 #include "fs_mounts.h"
 #include "fs_storage.h"
+#include "fs_wire.h"
 #include "fs_worker.h"
 #include "guest_accounts.h"
 #include "guest_debugger.h"
@@ -115,6 +116,9 @@ struct denial denials[64];
 int result, signal_fd;
 static int entry_wake_fd=-1;
 int listener = -1;
+static struct {
+    int socket, peer, pending;
+} startup = {-1,-1,-1};
 int split_fd_delivery;
 int fd_ready = -1;
 struct md_resource_wakeup *fd_wakeup;
@@ -193,6 +197,12 @@ void retry_wait(struct thread *t, enum retry_kind kind) {
     struct retry_owner *owner=&t->retries[queue];
     owner->thread=t; owner->mask|=kind;
     md_pending_add(&retry_queues[queue],&owner->node);
+}
+
+void retry_buffer_slot(struct thread *t,enum retry_kind kind,struct md_interception_buffers *pool,
+        enum md_buffer_partition part) {
+    CHECK(!md_buffers_await_slot(pool,part,fd_wakeup));
+    retry_wait(t,kind);
 }
 
 static void cleanup_resume_tracees(void) {
@@ -305,9 +315,38 @@ void cleanup(void) {
     md_fd_exchanges_destroy(fd_exchanges); fd_exchanges=NULL;
     md_identity_release(&launch_identity);
     if (listener >= 0) close(listener);
+    if (startup.socket >= 0) close(startup.socket);
     if (fd_ready >= 0) close(fd_ready);
     md_resource_wakeup_release(fd_wakeup); fd_wakeup=NULL;
     free(statistics);
+}
+
+/* The attach socket is private to the original bootstrap. Only a missing
+ * pidfd_getfd needs a second READY, with the listener already queued. */
+int startup_listener(pid_t pid,int offered,int *peer) {
+    if (pid!=leader || startup.socket<0 || offered<0) return -EPROTO;
+    *peer=startup.peer;
+    int fd;
+    if (startup.pending<0) {
+        fd=duplicate_fd(pid,offered);
+        if (fd==-ENOSYS) {
+            startup.pending=offered;
+            return fd;
+        }
+    } else {
+        if (startup.pending!=offered) return -EPROTO;
+        unsigned count=0;
+        char byte;
+        long n;
+        do n=md_fs_receive_fds(startup.socket,&byte,1,&fd,1,&count); while (n==-EINTR);
+        if (n!=1 || count!=1 || byte!='l') {
+            if (count) close(fd);
+            return -EPROTO;
+        }
+    }
+    close(startup.socket);
+    startup.socket=-1;
+    return fd;
 }
 
 _Noreturn void fail(const char *what, const char *file, int line) {
@@ -906,7 +945,8 @@ int main(int argc, char **argv) {
         if (headless) CHECK(!setpgid(0, 0));
         char byte = 'r'; CHECK(write(channel[1], &byte, 1) == 1);
         /* EVENT_WAIT: supervisor's attach acknowledgement; the outer timeout cancels. */
-        CHECK(read(channel[1], &byte, 1) == 1 && byte == 'g'); close(channel[1]);
+        CHECK(read(channel[1], &byte, 1) == 1 && byte == 'g');
+        CHECK(!fcntl(channel[1],F_SETFD,0));
         execv(argv[argument], argv + argument); _exit(127);
     }
     /* Service descriptors aggregate the whole tree. The forked guest and its
@@ -919,6 +959,8 @@ int main(int argc, char **argv) {
 #endif
     thread(leader)->born = 1;
     thread(leader)->signals.pending=md_signal_pending_new(); CHECK(thread(leader)->signals.pending);
+    startup.socket=channel[0];
+    startup.peer=channel[1];
     close(channel[1]);
     int *keep = malloc((owners.count + 2) * sizeof(*keep)); CHECK(keep);
     keep[0] = signal_fd; keep[1] = channel[0];
@@ -927,7 +969,8 @@ int main(int argc, char **argv) {
     free(keep); md_arguments_close(&owners);
     if (store) entry_wake_fd=md_entry_wakeup_open();
     fd_exchanges=md_fd_exchanges_create(); CHECK(fd_exchanges);
-    const struct md_task_helper_callbacks helper_callbacks={.trace=native_trace,.newborn=helper_newborn,.wait=&task_wait};
+    const struct md_task_helper_callbacks helper_callbacks={.trace=native_trace,.newborn=helper_newborn,
+        .wait=&task_wait,.socket_events=&socket_events};
     helpers=md_task_helpers_new(&helper_callbacks); CHECK(helpers);
     fd_ready=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); CHECK(fd_ready>=0);
     CHECK(!md_resource_wakeup_create(fd_ready,&fd_wakeup));
@@ -1024,7 +1067,7 @@ int main(int argc, char **argv) {
     freezer=md_cgroup_member_retain(thread(leader)->resources.cgroup);
     if (selected_hostname) CHECK(!md_uts_namespace_set(thread(leader)->resources.uts,0,
         selected_hostname,strlen(selected_hostname)));
-    byte = 'g'; CHECK(write(channel[0], &byte, 1) == 1); close(channel[0]);
+    byte = 'g'; CHECK(write(channel[0], &byte, 1) == 1);
     if (seconds) cancellation_arm((unsigned)seconds);
     while (tasks_pending()) {
         signal_entries_progress();
@@ -1177,6 +1220,10 @@ int main(int argc, char **argv) {
 
 static void report_statistics(void) {
     if (statistics) {
+#ifdef MD_KERNEL_TESTING
+        fprintf(stderr,"SHROOT_FD_DELIVERY %s\n",fd_inbox_required() ? "inbox"
+            : split_fd_delivery ? "split" : "atomic");
+#endif
         struct rusage usage;
         if (!getrusage(RUSAGE_SELF, &usage)) fprintf(stderr, "MD_CPU supervisor userUs=%llu systemUs=%llu\n",
             (unsigned long long)usage.ru_utime.tv_sec * 1000000 + usage.ru_utime.tv_usec,

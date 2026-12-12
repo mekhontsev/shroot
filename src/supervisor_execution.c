@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "host_policy.h"
+#include "notification_id.h"
 #include <linux/netlink.h>
 #include <sys/ioctl.h>
 #include "adapter_buffer.h"
@@ -170,7 +171,7 @@ static int checkpoint_entry_marker(pid_t pid,uintptr_t pc,unsigned long command)
     if (abi.ready && pc==abi.ready+4) {
         /* Exec only needs a full return stop if copied flags still need
          * a task-local effect before the loader opens its first FD. */
-        struct thread *t=abi.ordered_fd_flags ? find_thread(pid) : NULL;
+        struct thread *t=abi.range_fallback ? find_thread(pid) : NULL;
         return !t || !t->descriptors.copied;
     }
     if (abi.fd_control && pc==abi.fd_control+4) return md_fd_control_scalar(command);
@@ -1354,6 +1355,7 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
             && control->command!=MD_BUFFER_DESCRIPTOR_META && control->command!=MD_BUFFER_FD_RANGE
             && control->command!=MD_BUFFER_FD_CAPACITY && control->command!=MD_BUFFER_PIDFD_NAMESPACE
             && control->command!=MD_BUFFER_PIDFD_SIGNAL && control->command!=MD_BUFFER_PIDFD_COPY
+            && control->command!=MD_BUFFER_PIDFD_EXPORT
             && control->command!=MD_BUFFER_PIDFD_READY && control->command!=MD_BUFFER_PIDFD_SENT && control->command!=MD_BUFFER_PIDFD_OBSERVED
             && control->command!=MD_BUFFER_CONTROL_IOCTL
             && control->command!=MD_BUFFER_CONTROL_MAP && control->command!=MD_BUFFER_CONTROL_IOCTL_LAYOUT
@@ -1472,6 +1474,7 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
     case MD_BUFFER_PIDFD_NAMESPACE:
     case MD_BUFFER_PIDFD_SIGNAL:
     case MD_BUFFER_PIDFD_COPY:
+    case MD_BUFFER_PIDFD_EXPORT:
     case MD_BUFFER_PIDFD_READY:
     case MD_BUFFER_PIDFD_SENT:
     case MD_BUFFER_PIDFD_OBSERVED:
@@ -1959,7 +1962,7 @@ int interrupted_operation(struct thread *t) {
     /* EVENT_WAIT: INTERRUPT cancels the exact notification. Under SYSCALL the
      * acknowledgement is a syscall-exit stop; under CONT it is EVENT_STOP. */
     if (t->phase==EXPORT_CANCEL) { export_start(t,context); return 1; }
-    if (t->phase==PROC_CANCEL) { proc_query_start(t); return 1; }
+    if (t->phase==PROC_CANCEL) { retained_start(t); return 1; }
     int stopping=(task_parked(t) || t->phase==DEBUG_PARK_EXIT) && task_stop_pending(t);
     /* A debugger wake is an interruption, never provider readiness. Reuse the
      * wait owner's cancellation/restart semantics before exposing registers. */
@@ -1974,7 +1977,7 @@ int interrupted_operation(struct thread *t) {
     }
     if (t->phase!=DELEGATE_CANCEL) return 0;
     const struct seccomp_notif *q=&t->metadata.request;
-    CHECK(ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&q->id)==-1 && errno==ENOENT);
+    CHECK(md_notification_validate(listener,q->id)==-ENOENT);
     if (t->metadata_restart) regs=t->metadata_restart->saved;
     else CHECK(context);
     regs.pc=q->data.instruction_pointer;
@@ -2456,18 +2459,7 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
         }
         SUPERVISOR_TRACE("PROBE native syscall pid=%d nr=%d arg0=%#llx arg1=%#llx result=%lld\n",
             pid, t->execution.request.nr, t->execution.request.args[0], t->execution.request.args[1], (long long)regs.regs[0]);
-        if (t->seccomp.install) {
-            struct filter_install *install=t->seccomp.install;
-            if (install->virtual_listener) {
-                install->native_completed=1;
-                if ((long)regs.regs[0]!=0) { filter_install_fail(t,(int)regs.regs[0]); return; }
-                CHECK(install->loan && install->loan->number>=0);
-                regs.regs[0]=install->loan->number;
-            }
-            regs.regs[1]=t->execution.request.args[1];
-            regs.regs[2]=t->execution.request.args[2];
-            if (!set_registers(pid,&regs)) return;
-        }
+        if (t->seccomp.install && !filter_install_return(t,&regs)) return;
         if (filter_observed(t,&regs)) return;
         if (t->memory_op.action==MEMORY_KERNEL) {
             if (memory_capture_begin(t,&regs)) return;
@@ -2567,7 +2559,7 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
         CHECK(process_vm_readv(pid, &local, 1, &remote, 1, 0) == sizeof(received));
         CHECK(received.magic == MD_INTERCEPTION_MAGIC && received.size == sizeof(received)
             && received.ready == checkpoint && received.copy_end > received.copy_begin);
-        if (abi.magic && (int)regs.regs[0]<0) received.ordered_fd_flags=abi.ordered_fd_flags;
+        if (abi.magic && (int)regs.regs[0]<0) received.range_fallback=abi.range_fallback;
         CHECK(!abi.magic || !memcmp(&abi, &received, sizeof(abi)));
         abi = received;
         checkpoints.begin=abi.code_begin; checkpoints.end=abi.code_end;
@@ -2575,6 +2567,20 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
     if (transfer_checkpoint(t,checkpoint,&regs)) return;
     if (checkpoint==EXPORTED && fs_checkpoint(t,checkpoint)) return;
     if (checkpoint == READY && t->phase == IDLE) {
+        int peer=-1;
+        if ((int)regs.regs[0]>=0) {
+            CHECK(!t->ready && listener==-1);
+            int fd=startup_listener(pid,(int)regs.regs[0],&peer);
+            if (fd==-ENOSYS) {
+                regs.regs[0]=fd;
+                regs.regs[1]=peer;
+                if (set_registers(pid,&regs)) resume(pid,0);
+                return;
+            }
+            CHECK(fd>=0);
+            listener=fd;
+            if (broker) md_broker_listen(broker,listener);
+        }
         memory_access_capture(t);
         CHECK(!read_string(pid, regs.regs[1], t->endpoint, sizeof(t->endpoint)));
         if (admitted_path && !admission.image) {
@@ -2582,11 +2588,7 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
             if (error) SUPERVISOR_TRACE("PROBE admission error=%d\n", error);
             CHECK(!error);
         }
-        if ((int)regs.regs[0] >= 0) {
-            CHECK(listener == -1);
-            listener = duplicate_fd(pid, (int)regs.regs[0]); CHECK(listener >= 0);
-            if (broker) md_broker_listen(broker, listener);
-        }
+        regs.regs[1]=peer;
         t->ready = 1;
         t->entry.registration_revoked=entry_needs_policy(t) || t->entry.blocked;
         regs.regs[0]=t->entry.registration_revoked ? 0 : MD_INTERCEPTION_COOPERATIVE;
@@ -2596,7 +2598,7 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
             regs.regs[0]|=MD_INTERCEPTION_MACHINE;
         if (statistics) regs.regs[0]|=MD_INTERCEPTION_STATISTICS;
         if (md_host_logical_sigsys()) regs.regs[0]|=MD_INTERCEPTION_HOST_POLICY;
-        if (abi.ordered_fd_flags) regs.regs[0]|=MD_INTERCEPTION_ORDERED_FD_FLAGS;
+        regs.regs[0]|=abi.range_fallback;
         if (!set_registers(pid, &regs)) return;
         describe_process(pid, 0);
         SUPERVISOR_TRACE("PROBE guest image ready pid=%d\n", pid); resume(pid, 0);

@@ -124,6 +124,37 @@ supervisor's retained-memory owner shares this actor between managed robust
 cleanup and private-memory repair. It is created on demand, not for ordinary
 Shell futex operations or native mappings. It is not a guest thread and has no
 guest stack, TLS or shared descriptor table.
+
+Before `setsid` and publication, the actor clears its inherited descriptors
+using the [private-table cleanup rules](kernel-compatibility.md#syscall-entry-and-fd-publication).
+Only the local capacity probe needs scratch memory. Under the creator's mapping
+turn the actor maps zero-filled anonymous memory for the timeout and descriptor
+set. The ARM64 compare-exchange entry writes and reads the padding bit without
+using a guest stack. The actor must successfully unmap the scratch before
+growing it or starting the bounded scan. It retries an interrupted `pselect6`.
+On a final syscall error from that probe, an invalid marker or a synchronous
+exchange fault (`EFAULT`), it attempts `munmap` and preserves the first error.
+If the probe succeeded, a failed `munmap` supplies the error. Neither failure
+permits publication.
+
+`MAP_PRIVATE` does not give a `CLONE_VM` actor a separate address space.
+If the creator exits or execs during the probe, the supervisor holds its
+terminal event and the mapping turn while the actor finishes the outstanding
+step and releases scratch. It then replays the original event, without
+starting a scan or publishing the actor. If the actor dies first, the
+borrowed creator can release a confirmed mapping under the same turn after
+its clone result is verified. Neither path retries a submitted `munmap`.
+
+Reaping alone does not remove a mapping from a surviving mm. If both tasks
+are lost, the mapping result is unknown or release fails, scratch can remain
+until explicitly unmapped or the last user releases that mm. Once the mapping
+turn is released, the address alone cannot identify the mapping for a retry.
+
+Failed creation leaves any child PID with the retirement owner. Until the
+actor is ready, retirement of a live child depends on observing its current
+`PPid` in procfs. A hidden status file can therefore delay retirement even
+after the caller has received the setup error.
+
 `robust_futex` bounds list traversal to 2048 nodes; `task_robust` yields after
 32 read steps, atomically replaces the matching owner word with OWNER_DIED
 and wakes a native waiter. Invalid lists and inaccessible words terminate their

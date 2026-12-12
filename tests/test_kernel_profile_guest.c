@@ -66,6 +66,9 @@ int test_kernel_profile_guest(void) {
     socket_table_capture(1);
     const char *path="/tmp/kernel-profile-file";
     int fd=open(path,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
+    int copy=dup(fd); assert(copy>=0 && !fcntl(copy,F_GETFD));
+    assert(!syscall(SYS_close_range,(unsigned)copy,(unsigned)copy,CLOSE_RANGE_CLOEXEC));
+    assert(fcntl(copy,F_GETFD)==FD_CLOEXEC && !close(copy));
     assert(!syscall(452 /* fchmodat2 */,AT_FDCWD,path,0640,0));
     struct stat value; assert(!fstat(fd,&value) && (value.st_mode&0777)==0640);
     assert(!syscall(452,fd,"",0600,AT_EMPTY_PATH));

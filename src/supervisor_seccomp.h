@@ -5,6 +5,7 @@
 #include "seccomp_capture.h"
 #include "seccomp_notify.h"
 #include "task_copy.h"
+#include "task_inbox.h"
 
 struct filter_install {
     struct md_resource_order memory;
@@ -25,6 +26,9 @@ struct filter_install {
 
 struct guest_notification {
     struct md_task_call call;
+    struct md_task_inbox inbox;
+    enum { NOTIFY_WAIT, NOTIFY_IMPORT, NOTIFY_LENDING, NOTIFY_HELD, NOTIFY_REARM } stage;
+    struct task_action *borrower;
     struct md_seccomp_notify *queue;
     struct md_seccomp_notification *message;
     struct seccomp_data original;
@@ -54,6 +58,9 @@ int guest_notification_begin(struct thread *t,const struct seccomp_data *data,
         const struct user_pt_regs *regs,const struct seccomp_notif *kernel,const siginfo_t *host_signal);
 int guest_notification_kernel(struct thread *t,const struct seccomp_notif *q);
 int guest_notification_event(struct thread *t,int status);
+int guest_notification_borrow(struct thread *,struct task_action *);
+int guest_notification_parked(const struct thread *);
+void guest_notification_return(struct thread *,struct task_action *);
 unsigned long guest_notification_route(struct thread *t,const struct seccomp_data *call);
 uint32_t host_policy_interception(const struct seccomp_data *call);
 int host_policy_signal(struct thread *t,struct md_task_signal_stop *stop);
@@ -64,7 +71,7 @@ void filter_entry_complete(struct thread *t);
 int filter_entry_map(struct thread *t,const struct user_pt_regs *regs,
         void (*complete)(struct thread *,const struct user_pt_regs *));
 void filter_install_discard(struct thread *t);
-void filter_install_fail(struct thread *t,int error);
+int filter_install_return(struct thread *t,struct user_pt_regs *regs);
 
 int filter_listener_notification(struct thread *t,const struct seccomp_notif *q);
 

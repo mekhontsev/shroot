@@ -549,7 +549,11 @@ int md_fd_origins_matches_native(struct md_fd_origins *t,int fd,const struct md_
     if (!t || fd<0 || !origin) return 0;
     struct md_fd_native slot;
     pthread_mutex_lock(&t->lock);
-    int match=describe_locked(t,fd,&slot) && (slot.origin==origin || md_fs_anchor_same(slot.origin,origin));
+    /* Only a pin held since the observation excludes inode reuse. A new
+     * annotation can establish its own identity, not continuity with a
+     * pinless predecessor. Dup and fork retain the exact annotation. */
+    int match=describe_locked(t,fd,&slot) && (slot.origin==origin
+        || (md_fs_anchor_fd(origin)>=0 && md_fs_anchor_same(slot.origin,origin)));
     pthread_mutex_unlock(&t->lock); return match;
 }
 int md_fd_origins_native(const struct md_fd_order *turn,int fd,struct md_fd_native *out) {
@@ -583,22 +587,18 @@ int md_fd_origins_native_anonymous_io(const struct md_fd_order *turn,pid_t actor
     int found=!!e,native=e && e->native_io>0;
     pthread_mutex_unlock(&t->lock);
     if (found) return native;
-    /* Unknown provenance alone is not proof: watch sockets and typed carriers
-     * must retain discovery. An O_PATH probe never retains the data OFD. */
-    int pin=md_task_descriptor_pin(actor,fd);
-    if (pin<0) return 0;
+    /* The sole owner is stopped for both observations. Opening even an
+     * O_PATH pin here can emit inotify events on an ordinary file. */
     struct stat st;
-    int observed=!fstat(pin,&st);
+    if (md_task_descriptor_stat(actor,fd,&st)) return 0;
     native=0;
-    if (observed && !(st.st_mode&S_IFMT)) {
+    if (!(st.st_mode&S_IFMT)) {
         char path[64],name[32];
         static const char prefix[]="anon_inode:";
-        snprintf(path,sizeof(path),"/proc/self/fd/%d",pin);
+        snprintf(path,sizeof(path),"/proc/%d/fd/%d",actor,fd);
         ssize_t size=readlink(path,name,sizeof(name));
         native=size>=(ssize_t)sizeof(prefix)-1 && !memcmp(name,prefix,sizeof(prefix)-1);
     }
-    close(pin);
-    if (!observed) return 0;
     e=calloc(1,sizeof(*e));
     if (!e) return native;
     e->fd=fd; e->native_io=native ? 1 : -1;
@@ -872,6 +872,12 @@ int md_fd_origins_prepare_copy(struct md_fd_origins *t, int source, unsigned fla
         copy->object=object; copy->channel=channel; copy->flags=flags; copy->uncertain=uncertain;
     }
     out->table=md_fd_origins_pin(t); out->entry=copy; return 0;
+}
+void md_fd_origins_channel_pending(struct md_fd_origin_update *update,int number) {
+    /* A queued right is not yet a receipt. On cancellation the next table
+     * owner must observe this slot, even if the original task died. */
+    update->entry->uncertain=1;
+    md_fd_origins_finish(update,number);
 }
 int md_fd_origins_channel(struct md_fd_origins *t, int *number, struct md_fd_channel **out) {
     if (!t || !number || !out || *out) return -EINVAL;

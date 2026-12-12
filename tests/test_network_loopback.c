@@ -5,9 +5,12 @@
 #include "guest_identity.h"
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 static _Thread_local int denied;
@@ -16,7 +19,22 @@ int __wrap_socket(int family,int type,int protocol) {
     if (denied && (family==AF_INET || family==AF_INET6)) { errno=denied; return -1; }
     return __real_socket(family,type,protocol);
 }
-static void local_pair(struct md_network_namespace *n,int family,int type) {
+static int native_bind_error(const char *parent,int type) {
+    /* Compare both implementations under the same directory label, without
+     * making long TMPDIR paths a limitation of the control itself. */
+    int dir=open(parent,O_DIRECTORY|O_CLOEXEC);
+    int fd=socket(AF_UNIX,type|SOCK_CLOEXEC,0);
+    assert(dir>=0 && fd>=0);
+    struct sockaddr_un a={.sun_family=AF_UNIX};
+    int len=snprintf(a.sun_path,sizeof(a.sun_path),"/proc/self/fd/%d/control",dir);
+    assert(len>0 && (size_t)len<sizeof(a.sun_path));
+    int error=bind(fd,(void *)&a,offsetof(struct sockaddr_un,sun_path)+len+1) ? -errno : 0;
+    if (!error) assert(!unlinkat(dir,"control",0));
+    assert(!close(fd) && !close(dir));
+    assert(!error || error==-EACCES || error==-EPERM);
+    return error;
+}
+static void local_pair(struct md_network_namespace *n,int family,int type,int expected) {
     struct md_identity user=md_identity_new(1000,1000);
     struct md_fd_object *server=NULL,*client=NULL,*accepted=NULL;
     int fd=-1,other=-1;
@@ -26,7 +44,16 @@ static void local_pair(struct md_network_namespace *n,int family,int type) {
     struct md_inet_address target={.ip=md_ip_loopback(family)};
     struct sockaddr_storage guest,native,source; socklen_t length,size;
     assert(!md_inet_encode(&target,family,&guest,&length));
-    assert(!md_network_endpoint_bind(server,fd,&user,(void *)&guest,length));
+    int error=md_network_endpoint_bind(server,fd,&user,(void *)&guest,length);
+    if (error!=expected) fprintf(stderr,"private loopback bind family=%d type=%d: %d, native %d\n",
+        family,type,error,expected);
+    assert(error==expected);
+    if (error) {
+        close(other); md_fd_object_release(client);
+        close(fd); md_fd_object_release(server);
+        printf("PASS private loopback preserves native bind denial: family=%d type=%d errno=%d\n",family,type,-error);
+        return;
+    }
     assert(!md_network_endpoint_name(server,fd,0,&guest,&length));
     if (type==SOCK_STREAM) assert(!md_network_endpoint_listen(server,fd,1));
     assert(!md_network_endpoint_autobind(client,other,&user,(void *)&guest,length,0));
@@ -73,7 +100,10 @@ void test_network_loopback(void) {
     assert(md_network_endpoint_open(launch.space,0,AF_INET,SOCK_STREAM,0,&o,&fd)==-EMFILE);
     for (unsigned family=0;family<2;++family) {
         denied=family ? EACCES : EPERM;
-        for (unsigned i=0;i<2;++i) local_pair(launch.space,family ? AF_INET6 : AF_INET,i ? SOCK_STREAM : SOCK_DGRAM);
+        for (unsigned i=0;i<2;++i) {
+            int type=i ? SOCK_STREAM : SOCK_DGRAM;
+            local_pair(launch.space,family ? AF_INET6 : AF_INET,type,native_bind_error(path,type));
+        }
     }
     md_network_launch_close(&launch);
     p.policy=MD_NETWORK_BRIDGE; launch.temporary_parent=path;
@@ -82,5 +112,5 @@ void test_network_loopback(void) {
     denied=0; md_network_launch_close(&launch);
     assert(snprintf(child,sizeof(child),"%s/.shroot-loopback-%u",path,(unsigned)getuid())<(int)sizeof(child));
     assert(!rmdir(child) && !rmdir(path));
-    puts("PASS private TCP/UDP loopback after IP denial, native success, bridge denial and final cleanup");
+    puts("PASS private TCP/UDP loopback matches host carrier permissions, bridge denial and final cleanup");
 }

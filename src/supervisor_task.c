@@ -377,13 +377,12 @@ int image_enter(struct thread *t,uintptr_t image,uintptr_t address,size_t count,
 
 void image_request(struct thread *t, const struct seccomp_notif *q) {
     struct seccomp_notif_resp reply = {.id = q->id};
-    if (q->data.instruction_pointer != RAW_GATE || t->phase != IDLE) reply.error = -EPERM;
+    if (q->data.instruction_pointer != RAW_GATE || t->phase != IDLE || !bootstrap_arguments(q)) reply.error = -EPERM;
     else if (q->data.args[0] == MD_GUEST_MAP_IMAGE) {
         if (q->data.args[2]>=MD_IMAGE_TAKE_PROGRAM && q->data.args[2]<=MD_IMAGE_TAKE_EXECFD) {
             unsigned index=q->data.args[2]-MD_IMAGE_TAKE_PROGRAM;
             unsigned step=BOOTSTRAP_PROGRAM+index;
-            if (t->entered || !t->image.images_ready || q->data.args[1]
-                    || q->data.args[3] || q->data.args[4] || q->data.args[5]) reply.error=-EPERM;
+            if (t->entered || !t->image.images_ready || q->data.args[1]) reply.error=-EPERM;
             else if (t->image.bootstrap_fd.step) {
                 int sent=md_private_fd_reply(&t->image.bootstrap_fd,step,listener,q->id);
                 if (sent>=0 || sent==-ENOENT) return;
@@ -401,7 +400,7 @@ void image_request(struct thread *t, const struct seccomp_notif *q) {
                 if (error) { reply.error=error; goto image_reply; }
                 struct seccomp_notif_addfd add={.id=q->id,.flags=SECCOMP_ADDFD_FLAG_SEND,
                     .srcfd=replacement>=0 ? replacement : t->image.images[index],.newfd_flags=index==2 ? 0 : O_CLOEXEC};
-                int sent=md_private_fd_publish(&t->image.bootstrap_fd,&split_fd_delivery,step,listener,add);
+                int sent=bootstrap_publish(t,q,step,add);
                 /* Commit identity and exact backing at install, even if the
                  * reply expired. A replay returns only the retained number. */
                 int fd=t->image.bootstrap_fd.step==step ? t->image.bootstrap_fd.fd : sent;
@@ -447,8 +446,7 @@ void image_request(struct thread *t, const struct seccomp_notif *q) {
                     struct seccomp_notif_addfd add = {.id = q->id, .srcfd = replacement,
                         .newfd = q->data.args[1], .newfd_flags = O_CLOEXEC,
                         .flags = SECCOMP_ADDFD_FLAG_SETFD | SECCOMP_ADDFD_FLAG_SEND};
-                    int sent=md_private_fd_publish(&t->image.bootstrap_fd,&split_fd_delivery,
-                        BOOTSTRAP_REPLACEMENT,listener,add);
+                    int sent=bootstrap_publish(t,q,BOOTSTRAP_REPLACEMENT,add);
                     close(replacement);
                     if (sent>=0 || t->image.bootstrap_fd.step==BOOTSTRAP_REPLACEMENT) {
                         t->image.pending_identity = next; t->image.mapped = 1; admitted_images++;
@@ -860,7 +858,7 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
              * request through the shared retry owner. A resident admission has
              * no kernel stop for memory_event() to retain. Revalidate identity
              * on retry; no remote effect has been published yet. */
-            if (memory_access_defer(t,target->memory,process_retry)) {
+            if (task_access_defer(t,target,process_retry)) {
                 execution_retain(t,call,r);
                 return 1;
             }

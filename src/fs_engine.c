@@ -749,7 +749,12 @@ static void inode_execute(struct md_filesystem *fs,
         if (q->mode & MD_FS_STAT_MOUNT) {
             /* A selected view owns mount identity. Reverse-walk names only for
              * the base-provider fallback which distinguishes /dev/shm. */
-            if (!fs->inode_mount) { path[0]=0; location.path=path; }
+            if (!fs->inode_mount) {
+                path[0]=0; location.path=path;
+                /* Only directories can be the implicit base or /dev/shm
+                 * root. Their descendants need a path only for a mount ID. */
+                location.directory_only=!(q->mode&MD_FS_STAT_MOUNT_ID);
+            }
             s->stat_location=&location;
         }
         r = q->operation == MD_FS_STAT ? md_catalogue_stat(images, s, first, a, (int)q->flags, &st)
@@ -846,8 +851,11 @@ opened:
             (*output->origin)->native_leaf=reopened->native_leaf;
         }
         if (local_plan && !out->error) {
-            int fd=md_open_pinned(md_fs_anchor_fd(*output->origin),(int)q->flags);
+            int pin=md_fs_anchor_fd(*output->origin);
+            unsigned mode=out->open_completion.mode;
             out->open_completion=(struct md_open_completion){0};
+            int fd=output->caller_open ? md_open_caller_pin(pin,mode,&out->open_completion)
+                : md_open_pinned(pin,(int)q->flags);
             out->fd=fd<0 ? -1 : fd;
             if (fd<0) {
                 out->error=fd;
@@ -867,7 +875,8 @@ opened:
                     fd=file.ops ? file.ops->descriptor(file.context,(int)q->flags) : -errno;
                 }
                 out->open_completion=(struct md_open_completion){0};
-            } else fd=md_open_device(device.mode,device.device,(int)q->flags,&out->open_completion);
+            } else fd=md_open_device(device.mode,device.device,(int)q->flags,
+                output && output->caller_open,&out->open_completion);
             if (fd>=0 && origin) {
                 struct stat st;
                 if (fstat(fd,&st)) { int error=-errno; close(fd); fd=error; }

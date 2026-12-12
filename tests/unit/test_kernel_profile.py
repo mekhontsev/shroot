@@ -2,6 +2,7 @@
 import argparse
 import base64
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shlex
@@ -17,11 +18,13 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 KernelProfile = module.KernelProfile
 with patch.object(sys, 'path', [str(lab), *sys.path]):
+    import test_native_suite
     from test_oci_services import Suite
 
 
-def evidence(**changes):
-    record = dict(profile='linux-5.15', scope='host', verified=True, rules=14, kernel='6.12-test')
+def evidence(profile='linux-5.15', **changes):
+    record = dict(profile=profile, scope='host', verified=True, addfdFlagMask=2 if profile == 'linux-5.10' else 0,
+                  kernel='6.12-test')
     record.update(changes)
     return KernelProfile.marker + json.dumps(record) + '\n'
 
@@ -36,26 +39,82 @@ class KernelProfileTest(unittest.TestCase):
         command.assert_not_called()
 
     def test_argument_and_environment(self):
-        with patch.dict('os.environ', SHROOT_TEST_KERNEL_PROFILE='linux-5.15'):
-            parser = argparse.ArgumentParser()
-            KernelProfile.add_argument(parser)
-            self.assertEqual('linux-5.15', parser.parse_args([]).kernel_profile)
-            self.assertEqual('native', parser.parse_args(['--kernel-profile', 'native']).kernel_profile)
-            self.assertEqual('linux-5.15', KernelProfile().name)
+        for name in ('linux-5.15', 'linux-5.10', 'linux-5.4'):
+            with self.subTest(name=name), patch.dict('os.environ', SHROOT_TEST_KERNEL_PROFILE=name):
+                parser = argparse.ArgumentParser()
+                KernelProfile.add_argument(parser)
+                self.assertEqual(name, parser.parse_args([]).kernel_profile)
+                self.assertEqual('native', parser.parse_args(['--kernel-profile', 'native']).kernel_profile)
+                self.assertEqual(name, KernelProfile().name)
+                self.assertEqual(['--env', 'SHROOT_TEST_KERNEL_PROFILE=' + name], KernelProfile().options)
         with self.assertRaises(ValueError):
             KernelProfile('5.15-typo')
 
+    def test_comparison_requires_opt_in_for_older_ceiling(self):
+        with patch.dict('os.environ', clear=True):
+            parser = argparse.ArgumentParser()
+            KernelProfile.add_argument(parser)
+            self.assertEqual('native', parser.parse_args([]).kernel_profile)
+            self.assertEqual(('native', 'linux-5.15'), KernelProfile().comparison())
+            for name in ('linux-5.15', 'linux-5.10', 'linux-5.4'):
+                selected = parser.parse_args(['--kernel-profile', name]).kernel_profile
+                self.assertEqual(('native', name), KernelProfile(selected).comparison())
+
+    def test_native_suite_selects_both_entries_for_each_requested_profile(self):
+        for requested in ((), ('linux-5.4',), ('linux-5.10',), ('linux-5.15', 'linux-5.10', 'linux-5.4')):
+            argv = ['suite', '/unused', '--launch-policy-only', *('--kernel-profile=' + p for p in requested)]
+            with self.subTest(profiles=requested), patch.object(sys, 'argv', argv), \
+                    patch.object(test_native_suite, 'archive_fixture'), patch.object(test_native_suite, 'write_layout'), \
+                    patch.object(test_native_suite, 'check_profile') as run, patch.object(sys, 'stderr', io.StringIO()):
+                self.assertTrue(test_native_suite.main())
+                names = requested or ('native', 'linux-5.15')
+                self.assertEqual([(name, entry) for name in names for entry in (False, True)],
+                                 [call.args[4:6] for call in run.call_args_list])
+
     def test_probe_requires_verified_evidence(self):
-        profile = KernelProfile('linux-5.15')
-        command = Mock(return_value=evidence())
+        for name, other in (('linux-5.15', 'linux-5.4'), ('linux-5.10', 'linux-5.15'), ('linux-5.4', 'linux-5.15')):
+            with self.subTest(name=name):
+                profile = KernelProfile(name)
+                command = Mock(return_value=evidence(name))
+                profile.prepare(command, '/supervisor')
+                command.assert_called_once_with(['sh', '-c', f'export SHROOT_TEST_KERNEL_PROFILE={name}\nexec "$@"',
+                                                 'kernel-profile', '/supervisor', '--test-kernel-profile'])
+                self.assertEqual('6.12-test', profile.evidence['probe']['kernel'])
+                self.assertEqual([], profile.evidence['launches'])
+                for invalid in ('', evidence(name, verified=False), evidence(name, verified='false'),
+                                evidence(name, scope='guest'), evidence('native'), evidence(other),
+                                evidence(name) * 2):
+                    with self.subTest(output=invalid), self.assertRaises(AssertionError):
+                        profile.prepare(lambda _: invalid, '/supervisor')
+                self.assertEqual([], profile.evidence['launches'])
+
+    def test_split_profile_requires_supervisor_payload_check(self):
+        for mask in (0, 1, 3):
+            with self.subTest(mask=mask), self.assertRaises(AssertionError):
+                KernelProfile('linux-5.10').prepare(Mock(return_value=evidence(
+                    'linux-5.10', addfdFlagMask=mask)), '/supervisor')
+
+    def test_delivery_is_observed_not_inferred_from_profile(self):
+        for name, route in (('linux-5.4', 'inbox'), ('linux-5.10', 'split')):
+            profile = KernelProfile(name)
+            receipt = f'SHROOT_FD_DELIVERY {route}\n'
+            for bad in ('', receipt * 2, 'SHROOT_FD_DELIVERY atomic\n',
+                        'SHROOT_FD_DELIVERY ' + ('inbox' if route == 'split' else 'split')):
+                with self.subTest(name=name, output=bad), self.assertRaises(AssertionError):
+                    profile.observe_delivery(bad, 'base')
+            self.assertEqual(route, profile.observe_delivery(receipt, 'base'))
+            self.assertEqual({'base': route}, profile.evidence['fdDelivery'])
+
+    def test_launch_requires_selected_ceiling_independently_of_probe(self):
+        profile = KernelProfile('linux-5.4')
+        command = Mock(return_value=evidence('linux-5.4'))
         profile.prepare(command, '/supervisor')
-        command.assert_called_once_with(['sh', '-c', 'export SHROOT_TEST_KERNEL_PROFILE=linux-5.15\nexec "$@"', 'kernel-profile',
-                                         '/supervisor', '--test-kernel-profile'])
-        self.assertEqual('6.12-test', profile.evidence['probe']['kernel'])
-        self.assertEqual([], profile.evidence['launches'])
-        for invalid in ('', evidence(verified=False), evidence(scope='guest'), evidence(profile='native')):
-            with self.subTest(output=invalid), self.assertRaises(AssertionError):
-                profile.prepare(lambda _: invalid, '/supervisor')
+        for output in ('', evidence('linux-5.15')):
+            with self.assertRaises(AssertionError):
+                profile.observe(output, required=True)
+        profile.observe(evidence('linux-5.4'), required=True)
+        profile.prepare(command, '/supervisor')
+        self.assertEqual([profile.evidence['probe']], profile.evidence['launches'])
 
     def test_executable_with_equals_and_spaces(self):
         profile = KernelProfile('linux-5.15')

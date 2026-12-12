@@ -37,7 +37,12 @@ int md_open_device_node(unsigned index,const char **path,uint64_t *device) {
     *path=devices[index].path; *device=makedev(devices[index].major,devices[index].minor);
     return 1;
 }
-int md_open_device(unsigned mode,uint64_t device,int flags,struct md_open_completion *completion) {
+int md_open_caller_pin(int fd,unsigned mode,struct md_open_completion *completion) {
+    long pin=C(fcntl,fd,F_DUPFD_CLOEXEC,3,0,0,0);
+    if (pin>=0) *completion=(struct md_open_completion){.kind=MD_OPEN_CALLER,.mode=mode&S_IFMT};
+    return (int)pin;
+}
+int md_open_device(unsigned mode,uint64_t device,int flags,int caller,struct md_open_completion *completion) {
     *completion=(struct md_open_completion){0};
     if (!S_ISCHR(mode)) return -ENXIO;
     /* Only explicitly supported native endpoints. Metadata-only nodes do not
@@ -49,7 +54,7 @@ int md_open_device(unsigned mode,uint64_t device,int flags,struct md_open_comple
         struct stat st;
         long r=C(fstat,fd,&st,0,0,0,0);
         if (!r && (!S_ISCHR(st.st_mode) || st.st_rdev!=device)) r=-ENXIO;
-        if (!r && devices[i].caller) {
+        if (!r && (devices[i].caller || caller)) {
             completion->kind=MD_OPEN_CALLER; return (int)fd;
         }
         struct md_open_completion opened;
@@ -162,9 +167,7 @@ int md_reopen_file(int fd, int flags, struct md_open_completion *completion) {
          * O_NOCTTY. Provider/bind aliases must not open it in the worker. */
         /* PTY append also belongs to the receiver: Android can reject the
          * transfer of an append OFD even when its own open/fcntl are allowed. */
-        long pin=C(fcntl,fd,F_DUPFD_CLOEXEC,3,0,0,0);
-        if (pin>=0) completion->kind=MD_OPEN_CALLER;
-        return (int)pin;
+        return md_open_caller_pin(fd,st.st_mode,completion);
     }
     if (S_ISFIFO(st.st_mode) && !(flags&O_PATH)) {
         long pin=C(fcntl,fd,F_DUPFD_CLOEXEC,3,0,0,0);
@@ -189,7 +192,7 @@ int md_complete_open_interruptible(int pin, int flags, struct md_open_completion
     if (pin < 0 || completion.kind == MD_OPEN_READY) return pin;
     if (completion.kind==MD_OPEN_DEVICE) {
         struct md_open_completion next;
-        int fd=md_open_device(completion.mode,completion.device,flags,&next);
+        int fd=md_open_device(completion.mode,completion.device,flags,0,&next);
         C(close,pin,0,0,0,0,0);
         return md_complete_open(fd,flags,next);
     }

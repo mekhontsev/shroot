@@ -1,5 +1,6 @@
 #ifndef MD_TEST_NATIVE_PROBE_H
 #define MD_TEST_NATIVE_PROBE_H
+#include "../src/linux_abi.h"
 #include "kernel_profile.h"
 #include <assert.h>
 #include <errno.h>
@@ -74,7 +75,7 @@ static inline void md_test_native_probe(int argc,char **argv) {
         exit(77);
     }
     if (!strcmp(argv[1],"--probe-faccessat2")) {
-        if (!syscall(SYS_faccessat2,AT_FDCWD,".",R_OK,AT_EACCESS)) exit(0);
+        if (!syscall(SYS_faccessat2,AT_FDCWD,".",R_OK,MD_AT_EACCESS)) exit(0);
         assert(errno==ENOSYS || errno==EPERM || errno==EACCES);
         fprintf(stderr,"UNAVAILABLE faccessat2 errno=%d\n",errno);
         exit(77);

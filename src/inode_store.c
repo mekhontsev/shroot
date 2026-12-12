@@ -470,6 +470,12 @@ int md_inode_rename(struct md_inode_store *s, int sourcefd, const char *source,
     if (!r && flags == RENAME_EXCHANGE) r = mdi_event(s, NULL, &b.node, NULL, IN_MOVE_SELF, NULL);
     return mdi_commit(s, r);
 }
+static int stat_location(struct md_inode_store *s,const struct mdi_node *node) {
+    struct mdi_stat_location *p=s->stat_location;
+    p->device=node->device; p->inode=node->inode;
+    p->root=!strcmp(node->id,s->lifetime->scope);
+    return p->path && (!p->directory_only || node->kind==S_IFDIR);
+}
 int md_inode_stat(struct md_inode_store *s, int dirfd, const char *path, int flags, struct stat *st) {
     if (!st) return -EFAULT;
     if (flags & ~AT_SYMLINK_NOFOLLOW) return -EINVAL;
@@ -477,12 +483,8 @@ int md_inode_stat(struct md_inode_store *s, int dirfd, const char *path, int fla
     if (r) return r;
     struct mdi_location loc;
     r = mdi_walk_stat(s, dirfd, path, flags & AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW, &loc, st);
-    if (!r && s->stat_location) {
-        struct mdi_stat_location *p=s->stat_location;
-        p->device=loc.node.device; p->inode=loc.node.inode;
-        p->root=!strcmp(loc.node.id,s->lifetime->scope);
-        if (p->path && mdi_location_path(s,&loc,p->path,PATH_MAX)) p->path[0]=0;
-    }
+    struct mdi_stat_location *p=s->stat_location;
+    if (!r && p && stat_location(s,&loc.node) && mdi_location_path(s,&loc,p->path,PATH_MAX)) p->path[0]=0;
     return mdi_finish(s, r);
 }
 int md_inode_fstat_origin(struct md_inode_store *s, int fd, struct stat *st, int native_leaf) {
@@ -490,13 +492,9 @@ int md_inode_fstat_origin(struct md_inode_store *s, int fd, struct stat *st, int
     int r = mdi_begin(s, 0);
     if (r) return r;
     struct mdi_node node;
-    r = mdi_fstat_origin(s, fd, &node, st, native_leaf && !s->stat_location);
-    if (!r && s->stat_location) {
-        struct mdi_stat_location *p=s->stat_location;
-        p->device=node.device; p->inode=node.inode;
-        p->root=!strcmp(node.id,s->lifetime->scope);
-        if (p->path && mdi_node_path(s,&node,p->path,PATH_MAX)) p->path[0]=0;
-    }
+    struct mdi_stat_location *p=s->stat_location;
+    r = mdi_fstat_origin(s, fd, &node, st, native_leaf && (!p || p->directory_only));
+    if (!r && p && stat_location(s,&node) && mdi_node_path(s,&node,p->path,PATH_MAX)) p->path[0]=0;
     return mdi_finish(s, r);
 }
 int md_inode_fstat(struct md_inode_store *s, int fd, struct stat *st) {

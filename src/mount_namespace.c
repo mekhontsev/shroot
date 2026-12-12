@@ -9,7 +9,7 @@
 #include "namespace_identity.h"
 #include "native_mounts.h"
 #include "inode_mount_boundary.h"
-#include "statx_abi.h"
+#include "pinned_mount.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -34,10 +34,14 @@ struct md_fs_mounts *md_view_tree_new(void) {
     if (!tree) return NULL;
     tree->mounts=md_view_mount_array_new();
     if (!tree->mounts) { int error=errno; free(tree); errno=error; return NULL; }
+    int error=pthread_mutex_init(&tree->directory_lock,NULL);
+    if (error) { md_view_mount_array_free(tree->mounts); free(tree); errno=error; return NULL; }
+    atomic_init(&tree->directory_count,0);
     return tree;
 }
 void md_view_tree_free(struct md_fs_mounts *tree) {
     if (!tree) return;
+    pthread_mutex_destroy(&tree->directory_lock);
     md_view_mount_array_free(tree->mounts); free(tree);
 }
 void md_view_mount_lookup_changed(struct md_mount_namespace *view) {
@@ -223,10 +227,11 @@ int md_mount_endpoint_copy(struct md_mount_endpoint **out,struct md_mount_namesp
         : owner->backing==MD_MOUNT_PROC && owner->provider && S_ISDIR(st->st_mode));
     struct md_mount_family *family=eligible && view ? view->family : NULL;
     struct md_statx identity;
+    uint64_t mount_id=0;
     int flags=family ? fcntl(fd,F_GETFL) : -1;
     if (flags<0 || !(flags&O_PATH)
             || syscall(SYS_statx,fd,"",AT_EMPTY_PATH,STATX_MNT_ID,&identity)
-            || !(identity.stx_mask&STATX_MNT_ID) || !identity.stx_mnt_id)
+            || md_pinned_mount_id(fd,&identity,&mount_id) || !mount_id)
         return md_mount_endpoint_take(out,fcntl(fd,F_DUPFD_CLOEXEC,3));
     unsigned bucket=pin_bucket(st->st_dev,st->st_ino);
     /* Admission is worker-owned. Last release can run on a different thread;
@@ -235,8 +240,7 @@ int md_mount_endpoint_copy(struct md_mount_endpoint **out,struct md_mount_namesp
     if (!family->index) family->index=calloc(PIN_BUCKETS,sizeof(*family->index));
     int indexed=family->index!=NULL;
     for (struct md_mount_endpoint *p=indexed ? family->index[bucket] : NULL;p;p=p->next) {
-        if (p->device==st->st_dev && p->inode==st->st_ino
-                && p->mount_id==identity.stx_mnt_id) {
+        if (p->device==st->st_dev && p->inode==st->st_ino && p->mount_id==mount_id) {
             *out=md_mount_endpoint_retain(p);
             pthread_mutex_unlock(&family->lock);
             return 0;
@@ -251,7 +255,7 @@ int md_mount_endpoint_copy(struct md_mount_endpoint **out,struct md_mount_namesp
     if (r) return r;
     struct md_mount_endpoint *p=*out;
     p->device=st->st_dev; p->inode=st->st_ino;
-    p->mount_id=identity.stx_mnt_id; p->family=family;
+    p->mount_id=mount_id; p->family=family;
     pthread_mutex_lock(&family->lock);
     p->next=family->index[bucket]; family->index[bucket]=p; ++family->pins;
     pthread_mutex_unlock(&family->lock);
