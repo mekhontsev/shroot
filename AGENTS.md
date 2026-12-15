@@ -6,17 +6,29 @@ an Android APK, or a MagicDesk checkout. Android and ordinary ARM64 Linux use on
 engine, with capabilities checked at the owning host boundary. Do not infer
 authority from an application's package name or silently elevate privileges.
 
-Preserve existing unrelated work. Git commits and publication require the user's
+Re-read this file after context compaction or session recovery. Preserve
+unrelated work. Git commits and publication require the user's
 authorization. Keep NFC refactoring separate from behavior changes;
 commit coherent verified blocks, not individual editing steps.
 
-## Ownership
+## Design and Ownership
 
-Read architecture.md and the relevant focused contracts before changing a mechanism.
+Read [the architecture](architecture.md) and the affected contracts before
+changing a mechanism. Start with the Linux behavior observable by the guest.
+Preserve that contract, not the current division into files or processes.
+If several paths implement the same rule, fix the shared owner even when
+that requires a wider refactor.
+
+Separate resource identity and lifetime from its current representation.
+When changing either, test a sequence that keeps a live reference across
+the change. Check what the original holder and a new observer should each
+see, including on failure. Testing the operations separately is insufficient.
+
 Runtime resource owners define semantics once across native, Base and lazy-SVC
 paths. Frontends adapt arguments, descriptors and results; they must not duplicate
 filesystem, policy, lifecycle or namespace implementations. Ordinary native IO
-must remain direct. Preserve guest signal semantics.
+must remain direct. Preserve guest signal semantics. An inner runtime is an
+ordinary Linux program to its host; neither side may rely on recognizing the other.
 
 At every nesting level, guest seccomp governs guest requests; host policy
 governs the syscalls Shroot actually makes. Preserve real host denials, but
@@ -24,21 +36,12 @@ do not issue or require a matching host syscall just to test whether a local
 guest operation would have been denied. The launcher supplies a Lazy-compatible
 environment.
 
-For performance work, first identify which guest operations cause stops,
-wakes or RPCs and which processes issue them. Before optimizing the exchange,
-ask whether the guest can complete the operation natively or locally using
-state it already owns. Delegate only what needs an authoritative owner. Prove
-eligibility by resource identity, lifetime and guest semantics, not by program
-or path name. When evidence is missing or changes concurrently, keep the
-authoritative path. Verify both paths and measure end-to-end CPU and latency,
-including helpers; fewer supervisor events alone do not establish a win.
-
 Implement guest behavior using mechanisms available on Android under app UID,
 shell UID 2000, or both. Prefer one implementation across both identities and
 ordinary ARM64 Linux. Add a distinct execution path only for a real capability
-difference between supported Android identities; select it by capability, not
-by UID or OS name. Do not add a Linux-only guest execution path merely because
-the host permits it.
+difference on supported Android hosts, including kernel capabilities. Select
+by capability, not by UID or OS name. Do not add a Linux-only guest execution
+path merely because the host permits it.
 
 The public C management API starts the native runtime out of process. Do not
 load its syscall adapter or process-global supervision into an embedding host.
@@ -51,11 +54,24 @@ retain their launch identity. Android APK packaging, authorization and UI belong
 to the integrating application. Logical guest separation is not a security
 boundary for hostile code; independent Android UIDs supply an outer sandbox.
 
+## Performance
+
+Trace stops, wakes and RPCs to the guest operation and its callers. Before
+tuning the exchange, ask which part the guest can complete locally. Prove
+eligibility by resource identity, lifetime and guest semantics, not by
+program or path name. If the proof can go stale, revalidate or use the
+authoritative path. Exercise both paths.
+
+Measure end-to-end CPU and latency including helpers. If a fast path defers
+work, measure how the later operation scales. Compare equivalent visibility
+and durability guarantees; fewer supervisor events alone do not establish a win.
+
 ## Compatibility
 
-Linux 5.4 is the minimum supported kernel. Record newer capability dependencies,
-fallbacks or explicit errors and coverage in kernel-compatibility.md. Version
-numbers and headers alone do not prove permission or required semantics.
+Linux 5.4 is the minimum supported kernel. Record newer dependencies, including
+flags, ioctls and required semantics, with their owner, fallback or explicit
+error and coverage in [kernel compatibility](kernel-compatibility.md).
+Version numbers and headers alone do not prove permission or required semantics.
 
 Storage family 17 and later supported revisions preserve installed environments,
 identities and source dependencies. Runtime version, storage family, metadata
@@ -73,17 +89,21 @@ failure paths across the owning mechanism. Add focused regression tests using
 the shared fixtures. Report unverified paths; a single successful reproduction
 is not proof of general correctness.
 
-For lost assertions in unit tests or distribution workloads, including new
-failures within an already failing test, compare good and bad runtimes with
-the same guest data and host. Test persistent-state changes independently.
-Identify the first bad change or report the verified bounds. Explain why the
-available coverage did not catch it. For shared SVC changes, exercise the
+Treat each previously passing assertion as a regression if it fails, even
+within an already failing test or distribution workload. Compare good and bad
+runtimes with the same guest data, executor and host. Test persistent-state
+changes independently. Identify the first bad change or report the verified
+bounds. Explain why the available coverage missed it.
+
+For shared SVC changes, exercise the
 affected semantics through both Base and lazy SVC; for a lazy-specific assertion
 verify that the call actually used lazy entry. Recheck the original workload.
 
-For defects exposed by nesting, reduce the failure to a single-runtime
-regression where possible. Verify the same assertions before and after the fix
-at one level, then qualify the fix at the depth that exposed it.
+Run only one qualification workload at a time on a phone, including across
+sessions and nesting levels. For defects exposed by nesting, reduce the
+failure to a single-runtime regression where possible. Verify the same
+assertions before and after the fix at one level, then qualify the fix at
+the depth that exposed it.
 
 Keep host component, runtime and real-application tests distinct. Reuse assertions
 across transport adapters and identities. Retain native controls and sandbox
@@ -99,6 +119,8 @@ guest workload. Tests of the Python harness itself are transport checks.
 Nesting depth belongs to the test runner. Do not pass it to a fixture to
 select code paths, expected results, iteration counts or protocol timeouts.
 Distinguish a timeout being tested from the watchdog observing the test.
+
+## Documentation and Editing
 
 Maintain documentation about current behavior, limitations, ownership and usage;
 keep experiment chronology in artifacts and Git. Release notes own versioned
