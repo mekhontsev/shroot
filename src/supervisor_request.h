@@ -45,8 +45,8 @@ static inline struct seccomp_data syscall_stopped(const struct user_pt_regs *reg
     return call;
 }
 
-/* ARM64 keeps orig_x0 separately: policy reads the entry argument even when
- * ptrace changes visible x0 for execution. The other arguments stay live. */
+/* Policy reads the kernel's saved orig_x0. A ptrace edit can leave it
+ * different from the live x0 used for execution. The other arguments stay live. */
 static inline struct seccomp_data syscall_policy(const struct user_pt_regs *regs,
         const struct ptrace_syscall_info *info) {
     struct seccomp_data call=syscall_stopped(regs,info);

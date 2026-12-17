@@ -118,6 +118,7 @@ class GuestFixtureTest(unittest.TestCase):
     def test_nested_workloads_stage_only_their_inputs_in_private_storage(self):
         workloads = (
             (['--case', 'debugger', '--scenario', 'syscall-info'], ['bin/debugger'], 1),
+            (['--case', 'debugger', '--scenario', 'seccomp-trace:wait-restart'], ['bin/debugger'], 1),
             (['--case', 'debugger', '--scenario', 'seccomp-trace:openat'], ['bin/debugger'], 1),
             (['--case', 'signals'], ['bin/signal_delivery', 'bin/svc_machine_signal', 'bin/signal_checkpoint'], 1),
             (['--case', 'nested', '--depth', '3'],
@@ -129,7 +130,8 @@ class GuestFixtureTest(unittest.TestCase):
                     patch('test_nested_runtime.archive_fixture') as archive, \
                     patch('test_nested_runtime.subprocess.run') as run, patch('builtins.print'):
                 temporary.return_value.__enter__.return_value = '/private-work'
-                run.side_effect = lambda argv, **kwargs: Mock(returncode=42 if argv[-1] == 'exit42' else 0)
+                run.side_effect = lambda argv, **kwargs: Mock(returncode=42 if argv[-1] == 'exit42' else 0,
+                                                            stdout='original\n')
                 test_nested_runtime.main()
                 self.assertNotIn('dir', temporary.call_args.kwargs)
                 self.assertEqual(binaries, [name for _, name in archive.call_args.kwargs['binaries']])
@@ -140,6 +142,10 @@ class GuestFixtureTest(unittest.TestCase):
                     self.assertEqual(call.kwargs['timeout'], 120 if borrow else 60, call.args[0])
                 if 'seccomp-trace:openat' in options:
                     self.assertEqual(['seccomp-trace', 'openat'], commands[-1][-2:])
+                    self.assertFalse(any('entry-control' in command for command in commands))
+                if options[-1] in ('syscall-info', 'seccomp-trace:wait-restart'):
+                    self.assertEqual('entry-control', commands[0][-1])
+                    self.assertIn('TEST_PTRACE_X0=original', commands[-1])
                 if options[1] == 'signals':
                     self.assertEqual(1, sum('--checkpoint-borrow' in command for command in commands))
                     groups = [command[-1] for command in commands if '--group' in command]
@@ -167,13 +173,14 @@ class GuestFixtureTest(unittest.TestCase):
             with patch.object(sys, 'argv', ['nested', '/build', '--entry', '0', '--scenario',
                               'syscall-info', *options]), patch('test_nested_runtime.archive_fixture'), \
                     patch('test_nested_runtime.tempfile.TemporaryDirectory') as tmp, \
-                    patch('test_nested_runtime.run_fixture', return_value=Mock(returncode=0)) as run, \
+                    patch('test_nested_runtime.run_fixture', return_value=Mock(returncode=0, stdout='updated\n')) as run, \
                     patch('builtins.print'):
                 tmp.return_value.__enter__.return_value = '/work'
                 test_nested_runtime.main()
                 runs.append([call.args for call in run.call_args_list])
-                self.assertTrue(all(call.kwargs == {'timeout': timeout, 'capture': False}
-                                    for call in run.call_args_list))
+                self.assertIn('TEST_PTRACE_X0=updated', run.call_args.args[0])
+                for call in run.call_args_list:
+                    self.assertEqual(call.kwargs, {'timeout': timeout, 'capture': call.args[0][-1] == 'entry-control'})
         self.assertEqual(runs[0], runs[1])
         with self.assertRaises(AssertionError):
             self.suite('local', code=23).command(['/fixture/test'], timeout=None, quiet=True)

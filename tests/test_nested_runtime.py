@@ -111,6 +111,10 @@ def main():
                 run([str(build / 'libshroot_guest_debugger_guest.so'), '--native-control', *scenario.split(':'),
                      *([data.name] if scenario == 'syscall' else [])])
     binaries = [(build / 'libshroot_guest_debugger_guest.so', 'bin/debugger')] if args.case == 'debugger' else []
+    entry_cases = {'syscall-info', 'seccomp-trace', 'seccomp-trace:wait-restart'}
+    if args.case == 'debugger' and entry_cases.intersection(scenarios):
+        control = run([str(binaries[0][0]), 'entry-control'], capture=True)
+        entry_env = ['--env', 'TEST_PTRACE_X0=' + control.stdout.splitlines()[-1]]
     if args.case == 'signals':
         binaries = [(build / f'libshroot_guest_test_{fixture}.so', f'bin/{fixture}')
                     for fixture in signal_fixtures]
@@ -139,7 +143,8 @@ def main():
                 command += ['--statistics']
             if args.case == 'debugger':
                 for scenario in scenarios:
-                    run(command + ['--', '/bin/debugger', *scenario.split(':')])
+                    env = entry_env if scenario in entry_cases else []
+                    run(command + env + ['--', '/bin/debugger', *scenario.split(':')])
             elif args.case == 'mappings':
                 mapping_cases(command + ['--', '/bin/mapping'], entry)
                 run(command + ['--', '/bin/service', 'shm-remap'])

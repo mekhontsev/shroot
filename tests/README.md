@@ -168,6 +168,9 @@ installation with live peers through both APIs: each original call must publish
 one event and exit even when admission requires internal preparation.
 `--scenario seccomp-trace:wait-restart` checks interrupted waits after
 the tracer edits the PID, wait options or syscall number.
+This case and `syscall-info` compare the saved first argument with an
+independent native register edit on the same host. The interrupted wait
+must expose that value both at signal delivery and on restart.
 `--native-control` also executes the selected scenarios directly on the host.
 An inherited Android filter can deliver SIGSYS instead of a native TRACE
 for syscall -1 (`skip`); the guest still has to pass that case.

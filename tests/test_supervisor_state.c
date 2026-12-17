@@ -8093,6 +8093,11 @@ static struct ptrace_syscall_info debugger_observation;
 static size_t debugger_register_size;
 static unsigned debugger_register_writes;
 static long debugger_register_trace(int request,pid_t pid,void *address,void *data) {
+    if (request==PTRACE_GET_SYSCALL_INFO) {
+        assert(pid==123 && (uintptr_t)address==sizeof(debugger_observation));
+        memcpy(data,&debugger_observation,sizeof(debugger_observation));
+        return offsetof(struct ptrace_syscall_info,entry)+sizeof(debugger_observation.entry);
+    }
     assert(pid==123 && (uintptr_t)address==NT_PRSTATUS);
     assert(request==PTRACE_GETREGSET || request==PTRACE_SETREGSET);
     struct iovec *io=data;
@@ -8131,11 +8136,15 @@ static void debugger_register_observations(void) {
         assert(md_debugger_call(d,getpid(),call)==MD_DEBUG_CALL_HANDLED && !debugger_result);
         info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_ENTRY,.entry.nr=SYS_getpid};
         assert(md_debugger_syscall_observed(d,123,&info));
-        struct user_pt_regs registers={.regs={[7]=91}};
+        debugger_observation=info;
+        debugger_observation.entry.args[0]=27;
+        struct user_pt_regs registers={.regs={[0]=27,[7]=91}};
         struct iovec io={&registers,sizeof(registers)};
         call=(struct seccomp_data){.nr=SYS_ptrace,.args={PTRACE_SETREGSET,123,NT_PRSTATUS,(uintptr_t)&io}};
         assert(md_debugger_call(d,getpid(),call)==MD_DEBUG_CALL_HANDLED && debugger_result==expected);
         assert(debugger_register_writes==!expected);
+        struct seccomp_data retained;
+        assert(md_debugger_syscall_entry(d,123,&retained) && retained.args[0]==(expected ? 0 : 27));
 
         /* A caller-requested prefix is valid; only our private observation
          * needs the whole frame. Do not turn short debugger IO into EIO. */

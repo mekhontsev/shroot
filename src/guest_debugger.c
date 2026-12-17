@@ -503,10 +503,22 @@ static unsigned long supported_options(const struct md_debugger *d) {
         |PTRACE_O_TRACEEXEC|PTRACE_O_TRACEVFORKDONE|PTRACE_O_TRACEEXIT|PTRACE_O_EXITKILL
         |(d->host.seccomp_events ? PTRACE_O_TRACESECCOMP : 0);
 }
-static void syscall_registers_changed(struct inferior *p,uintptr_t note,const void *bytes,size_t size) {
+static int syscall_registers_changed(struct md_debugger *d,struct inferior *p,uintptr_t note,
+        const void *bytes,size_t size) {
     struct ptrace_syscall_info *info=&p->syscall;
-    int entry=info->op==PTRACE_SYSCALL_INFO_ENTRY || info->op==PTRACE_SYSCALL_INFO_SECCOMP;
-    if (note==NT_ARM_SYSTEM_CALL && size>=sizeof(int) && entry) {
+    if (!size || (note!=NT_PRSTATUS && note!=NT_ARM_SYSTEM_CALL)) return 0;
+    if (info->op==PTRACE_SYSCALL_INFO_ENTRY) {
+        /* Only the stopped kernel knows whether a regset write updated
+         * orig_x0. Use its record for both the tracer and later policy. */
+        struct ptrace_syscall_info current={0};
+        long n=request(d,PTRACE_GET_SYSCALL_INFO,p->pid,sizeof(current),&current);
+        if (n<0) return (int)n;
+        if ((size_t)n<offsetof(struct ptrace_syscall_info,entry)+sizeof(current.entry)
+                || current.op!=PTRACE_SYSCALL_INFO_ENTRY) return -EIO;
+        *info=current;
+        return 0;
+    }
+    if (note==NT_ARM_SYSTEM_CALL && size>=sizeof(int) && info->op==PTRACE_SYSCALL_INFO_SECCOMP) {
         int number; memcpy(&number,bytes,sizeof(number));
         info->entry.nr=(uint64_t)(int64_t)number;
     } else if (note==NT_PRSTATUS && info->op!=PTRACE_SYSCALL_INFO_NONE) {
@@ -516,8 +528,8 @@ static void syscall_registers_changed(struct inferior *p,uintptr_t note,const vo
             memcpy(&info->instruction_pointer,(const char *)bytes+offsetof(struct user_pt_regs,pc),sizeof(uint64_t));
         if (size>=offsetof(struct user_pt_regs,sp)+sizeof(uint64_t))
             memcpy(&info->stack_pointer,(const char *)bytes+offsetof(struct user_pt_regs,sp),sizeof(uint64_t));
-        if (entry) {
-            unsigned first=info->op==PTRACE_SYSCALL_INFO_SECCOMP && (int)info->entry.nr>=0 ? 0 : 1;
+        if (info->op==PTRACE_SYSCALL_INFO_SECCOMP) {
+            unsigned first=(int)info->entry.nr>=0 ? 0 : 1;
             for (unsigned i=first;i<6;++i) if (size>=(i+1)*sizeof(uint64_t))
                 memcpy(&info->entry.args[i],(const char *)bytes+i*sizeof(uint64_t),sizeof(uint64_t));
         } else if (info->op==PTRACE_SYSCALL_INFO_EXIT && size>=sizeof(uint64_t)) {
@@ -525,6 +537,7 @@ static void syscall_registers_changed(struct inferior *p,uintptr_t note,const vo
             info->exit.is_error=(uint64_t)info->exit.rval>=(uint64_t)-4095;
         }
     }
+    return 0;
 }
 static long regset(struct md_debugger *d,pid_t caller, struct inferior *p, int op, uintptr_t note, uintptr_t address) {
     struct iovec guest;
@@ -547,9 +560,9 @@ static long regset(struct md_debugger *d,pid_t caller, struct inferior *p, int o
         if (!r) memcpy((char *)bytes+marker,&current.regs[7],sizeof(uint64_t));
     }
     if (!r) r=(int)request(d,op,p->pid,note,&local);
-    if (!r && op==PTRACE_SETREGSET) syscall_registers_changed(p,note,bytes,local.iov_len);
     if (!r && syscall_registers && op==PTRACE_SETREGSET
             && local.iov_len>=marker+sizeof(uint64_t)) p->syscall_marker=written_marker;
+    if (!r && op==PTRACE_SETREGSET) r=syscall_registers_changed(d,p,note,bytes,local.iov_len);
     if (!r && syscall_registers && op==PTRACE_GETREGSET) {
         memcpy((char *)bytes+marker,&p->syscall_marker,sizeof(p->syscall_marker));
     }

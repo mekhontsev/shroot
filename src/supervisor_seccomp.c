@@ -190,7 +190,7 @@ static int guest_trace_can_continue(struct thread *t,const struct seccomp_data *
             || execution->instruction_pointer!=entry->instruction_pointer) return 0;
     if (!memcmp(execution->args,entry->args,sizeof(entry->args))) return 1;
     if (!trace_decision_complete(t,execution)) return 0;
-    /* A fresh SVC would lose orig_x0 on restart. The kernel rechecks
+    /* A fresh SVC can lose orig_x0 on restart. Kernels retaining it recheck
      * orig_x0 with live x1..x5. Only mixed edits can make this a third
      * policy input, different from both the entry and execution. */
     if (execution->args[0]==entry->args[0]) return 1;

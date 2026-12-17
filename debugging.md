@@ -57,8 +57,9 @@ policy path with the arguments the resumed syscall will use. Borrowing a stopped
 task preserves the latched operation and the debugger-visible register separately.
 When the syscall number and PC are unchanged and both the execution and
 kernel policy views select TRACE or ALLOW, the supervisor continues the original
-entry. On ARM64 a signal restart then restores the original first argument
-while retaining edits to the other arguments. An internal replay defers
+entry. On ARM64 a signal restart then restores the kernel's saved first
+argument while retaining edits to the other arguments. Depending on the
+kernel, a tracer's register write can update that saved value. An internal replay defers
 asynchronous signals until the selected entry has regained its guest context.
 Changed PCs replay through an owned SVC before restoring the selected guest PC
 for policy checks; they do not require executing that address again.
@@ -99,7 +100,9 @@ Boundary recovery observes registers only for an outstanding stop request or
 deferred signal, not on every continuation of a traced process. Actual syscall,
 single-step and signal stops retain their own context owners.
 Ordinary syscall stops reuse the kernel's typed syscall-info record for guest
-event publication, without fetching all general registers. Actual context
+event publication, without fetching all general registers. After an entry
+regset edit, the debugger refreshes the typed record from the same stop so
+the tracer and subsequent policy checks agree on the saved argument. Actual context
 mutation, replay and a matching inherited-policy SIGSYS still read the native
 registers. Register-backed adapter completions use the same event publisher.
 A resident native call uses its effect journal

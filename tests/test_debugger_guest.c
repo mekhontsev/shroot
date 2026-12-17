@@ -220,8 +220,9 @@ static void seccomp_install_trace(void) {
 }
 static volatile sig_atomic_t restart_handled;
 static void restart_handler(int sig) { restart_handled=sig; }
+static int syscall_info_test(void);
 enum restart_edit { RESTART_PID, RESTART_PID_OPTIONS, RESTART_NUMBER, RESTART_PID_ALLOWED };
-static void seccomp_wait_restart(enum restart_edit edit,int queued) {
+static void seccomp_wait_restart(enum restart_edit edit,int queued,int sync_x0) {
     const int original=edit==RESTART_NUMBER ? SYS_getpgid : SYS_wait4;
     int gate[2],identity[2]; assert(!pipe(gate) && !pipe(identity));
     pid_t child=fork(); assert(child>=0);
@@ -257,6 +258,7 @@ static void seccomp_wait_restart(enum restart_edit edit,int queued) {
     }
     close(gate[0]); close(identity[1]);
     pid_t target; assert(read(identity[0],&target,sizeof(target))==sizeof(target)); close(identity[0]);
+    long restart_pid=sync_x0 && edit!=RESTART_NUMBER ? target : -1;
     assert(WSTOPSIG(stop(child))==SIGSTOP);
     assert(!ptrace(PTRACE_SETOPTIONS,child,0,PTRACE_O_TRACESECCOMP|PTRACE_O_TRACESYSGOOD));
     assert(!ptrace(PTRACE_CONT,child,0,0));
@@ -265,9 +267,7 @@ static void seccomp_wait_restart(enum restart_edit edit,int queued) {
         struct ptrace_syscall_info info={0};
         assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
         assert(info.op==PTRACE_SYSCALL_INFO_SECCOMP && info.seccomp.nr==(unsigned)original);
-        if ((long)info.seccomp.args[0]!=-1)
-            fprintf(stderr,"wait restart attempt=%u target=%d first=%lld\n",attempt,target,(long long)info.seccomp.args[0]);
-        assert((long)info.seccomp.args[0]==-1);
+        assert((long)info.seccomp.args[0]==(attempt ? restart_pid : -1));
         assert(info.seccomp.args[2]==(attempt && edit==RESTART_PID_OPTIONS ? WUNTRACED : 0));
         if (edit==RESTART_NUMBER) {
             /* The latched number changes for this attempt only; x8 still
@@ -300,21 +300,31 @@ static void seccomp_wait_restart(enum restart_edit edit,int queued) {
             assert(!kill(child,SIGUSR1));
         }
         assert(WSTOPSIG(stop(child))==SIGUSR1);
+        struct user_pt_regs interrupted;
+        struct iovec io={&interrupted,sizeof(interrupted)};
+        assert(!ptrace(PTRACE_GETREGSET,child,NT_PRSTATUS,&io));
+        assert((long)interrupted.regs[0]==restart_pid);
         /* Let even a missed TRACE finish instead of deadlocking the test. */
         assert(write(gate[1],"x",1)==1); close(gate[1]);
         assert(!ptrace(PTRACE_CONT,child,0,SIGUSR1));
+        /* The edited PID selects ALLOW, so there must be no second stop. */
+        if (edit==RESTART_PID_ALLOWED && restart_pid==target) goto finished;
     }
     assert(!ptrace(PTRACE_CONT,child,0,0));
+finished:
     exited(child,0);
     printf("PASS interrupted TRACE wait restart edit=%d queued=%d\n",edit,queued);
 }
 static void seccomp_trace_test(const char *group,int native_control) {
     if (!group || !strcmp(group,"wait-restart")) {
-        seccomp_wait_restart(RESTART_PID,0);
-        seccomp_wait_restart(RESTART_PID,1);
-        seccomp_wait_restart(RESTART_NUMBER,1);
-        seccomp_wait_restart(RESTART_PID_OPTIONS,0);
-        seccomp_wait_restart(RESTART_PID_ALLOWED,0);
+        /* A separate getpid entry observes the kernel's ptrace write contract.
+         * Neither the interrupted wait nor its restart chooses the expectation. */
+        int sync_x0=syscall_info_test();
+        seccomp_wait_restart(RESTART_PID,0,sync_x0);
+        seccomp_wait_restart(RESTART_PID,1,sync_x0);
+        seccomp_wait_restart(RESTART_NUMBER,1,sync_x0);
+        seccomp_wait_restart(RESTART_PID_OPTIONS,0,sync_x0);
+        seccomp_wait_restart(RESTART_PID_ALLOWED,0,sync_x0);
     }
     if (group && !strcmp(group,"wait-restart")) return;
     if (!group || !strcmp(group,"install")) seccomp_install_trace();
@@ -950,7 +960,7 @@ static void pending_peek_test(void) {
         exited(child,0);
     }
 }
-static void syscall_info_test(void) {
+static int syscall_info_test(void) {
     uid_t uid=getuid();
     pid_t child=fork(); assert(child>=0);
     if (!child) {
@@ -973,15 +983,17 @@ static void syscall_info_test(void) {
     regs.pc+=4; regs.regs[0]=999; regs.regs[1]=123; regs.regs[8]=SYS_getppid;
     assert(!ptrace(PTRACE_SETREGSET,child,NT_PRSTATUS,&io));
     assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
-    fprintf(stderr,"syscall info pc=%#llx/%#llx nr=%llu args=%llu,%llu\n",
-        (unsigned long long)info.instruction_pointer,(unsigned long long)regs.pc,
-        (unsigned long long)info.entry.nr,(unsigned long long)info.entry.args[0],
-        (unsigned long long)info.entry.args[1]);
+    int sync_x0=info.entry.args[0]==999;
+    assert(original==(uint64_t)(long)AT_FDCWD);
+    assert(sync_x0 || info.entry.args[0]==original);
+    const char *control=getenv("TEST_PTRACE_X0");
+    if (control) assert(!strcmp(control,sync_x0 ? "updated" : "original"));
     assert(info.instruction_pointer==regs.pc && info.stack_pointer==regs.sp
-        && info.entry.nr==SYS_getpid && info.entry.args[0]==original && info.entry.args[1]==123);
+        && info.entry.nr==SYS_getpid && info.entry.args[1]==123);
     int number=SYS_getuid; struct iovec nr={&number,sizeof(number)};
     assert(!ptrace(PTRACE_SETREGSET,child,NT_ARM_SYSTEM_CALL,&nr));
-    assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0 && info.entry.nr==SYS_getuid);
+    assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0 && info.entry.nr==SYS_getuid
+        && info.entry.args[0]==(sync_x0 ? 999 : original));
     assert(!ptrace(PTRACE_SYSCALL,child,0,0));
     assert(WSTOPSIG(stop(child))==(SIGTRAP|0x80));
     assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
@@ -991,6 +1003,7 @@ static void syscall_info_test(void) {
     assert(!ptrace(PTRACE_SETREGSET,child,NT_PRSTATUS,&io));
     assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0 && info.exit.rval==617);
     assert(!ptrace(PTRACE_CONT,child,0,0)); exited(child,0);
+    return sync_x0;
 }
 static void syscall_emulation_test(void) {
     for (unsigned mode=0;mode<2;++mode) {
@@ -2005,6 +2018,10 @@ static void jit_target(void) {
     assert(!munmap(address,page));
 }
 int main(int argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"entry-control")) {
+        puts(syscall_info_test() ? "updated" : "original");
+        return 0;
+    }
     int native_control=argc>1 && !strcmp(argv[1],"--native-control");
     if (native_control) { --argc; ++argv; }
     assert(argc==2 || argc==3);
