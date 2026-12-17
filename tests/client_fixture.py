@@ -43,25 +43,43 @@ def archive_fixture(build, archive, *, binaries=(), directories=(), timeout=30):
         return entry
 
     with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as tar:
-        for name in ("bin", "tmp", "etc", *directories):
-            entry = tarfile.TarInfo(name)
+        # Implicit archive parents are private. Declare the entire path so
+        # users other than the importer can reach programs and their loader.
+        declared = {Path('.')}
+
+        def directory(path):
+            if path.is_absolute() or '..' in path.parts:
+                raise ValueError(f'not a fixture directory: {path}')
+            if path in declared:
+                return
+            directory(path.parent)
+            entry = tarfile.TarInfo(str(path))
             entry.type = tarfile.DIRTYPE
-            entry.mode = 0o1777 if name == "tmp" else 0o755
+            entry.mode = 0o1777 if path == Path("tmp") else 0o755
             tar.addfile(entry)
-        tar.add(build / "client-guest", arcname="bin/client-guest", filter=installed_file)
+            declared.add(path)
+
+        def install(source, name):
+            path = Path(name)
+            directory(path.parent)
+            tar.add(source, arcname=str(path), filter=installed_file)
+
+        for name in ("tmp", "etc", *directories):
+            directory(Path(name))
+        install(build / "client-guest", "bin/client-guest")
         libraries = set()
         for path, name in binaries:
-            tar.add(path.resolve(strict=True), arcname=name, filter=installed_file)
+            install(path.resolve(strict=True), name)
             libraries.update(guest_libraries(path, timeout))
         for path in sorted(libraries):
             # Archive the bytes at the path used by the loader, not a host symlink.
-            tar.add(path.resolve(strict=True), arcname=str(path.relative_to('/')), filter=installed_file)
+            install(path.resolve(strict=True), path.relative_to('/'))
             # Bionic reports APEX paths, but without the host linker configuration
             # the guest looks up their sonames through the system aliases.
             if path.is_relative_to('/apex'):
                 alias = Path('/system/lib64') / path.name
                 if alias not in libraries and alias.is_symlink() and alias.readlink() == path:
-                    tar.add(alias, arcname=str(alias.relative_to('/')), filter=installed_file)
+                    install(alias, alias.relative_to('/'))
         payload = b"libshroot payload"
         entry = tarfile.TarInfo("payload")
         entry.mode = 0o644

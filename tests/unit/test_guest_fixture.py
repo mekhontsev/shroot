@@ -58,7 +58,7 @@ class GuestFixtureTest(unittest.TestCase):
                        f'{loader} (0x3)\n')
             with patch('client_fixture.elf_details', return_value=f'[Requesting program interpreter: {loader}]'), \
                     patch('client_fixture.subprocess.check_output', return_value=listing):
-                archive_fixture(root, archive, binaries=[(program, 'bin/one'), (program, 'bin/two')])
+                archive_fixture(root, archive, binaries=[(program, 'bin/one'), (program, 'runtime/helpers/two')])
             with tarfile.open(archive) as tar:
                 for name, mode in (('bin', 0o755), ('etc', 0o755), ('tmp', 0o1777)):
                     directory_entry = tar.getmember(name)
@@ -66,6 +66,11 @@ class GuestFixtureTest(unittest.TestCase):
                     self.assertEqual((directory_entry.mode, directory_entry.uid, directory_entry.gid), (mode, 0, 0))
                 entry = tar.getmember('bin/client-guest')
                 self.assertEqual((entry.mode, entry.uid, entry.gid), (0o755, 0, 0))
+                for parent in (Path('runtime'), Path('runtime/helpers'), loader.parent.relative_to('/')):
+                    self.assertEqual(tar.getnames().count(str(parent)), 1)
+                    entry = tar.getmember(str(parent))
+                    self.assertTrue(entry.isdir())
+                    self.assertEqual((entry.mode, entry.uid, entry.gid), (0o755, 0, 0))
                 for path, expected in ((loader, b'loader'), (alias, b'library')):
                     name = str(path.relative_to('/'))
                     self.assertEqual(tar.getnames().count(name), 1)
