@@ -14,7 +14,7 @@ POLICY = ('plain', 'blocked', 'ignored', 'allow', 'errno', 'trap', 'blocked-trap
           'optional-native-calls', 'unavailable-calls', 'accept-calls', 'socket-service-filter',
           'vfork-shared-socket', 'namespace-service-filter', 'relative-path-filter',
           'proc', 'proc-limits', 'dumpability')
-SYNC = ('filter-flags', 'tsync-cold', 'tsync-cold-fork', 'tsync-notification', 'tsync-notification-native',
+SYNC = ('filter-flags', 'tsync-after-exit', 'tsync-cold', 'tsync-cold-fork', 'tsync-notification', 'tsync-notification-native',
         'tsync-continue', 'tsync-continue-native', 'tsync-continue-identity',
         'tsync-continue-fcntl', 'tsync-continue-open', 'tsync-continue-stat', 'tsync-continue-pid', 'socket-tsync',
         'signal-wait-tsync', 'signal-epoll-tsync')
@@ -23,7 +23,9 @@ NOTIFICATIONS = ('listener', 'listener-continue', 'listener-error', 'listener-cl
                  'listener-reject', 'listener-cold', 'listener-cold-continue',
                  'listener-interrupt', 'listener-restart', 'listener-cold-interrupt',
                  'listener-cold-restart', 'listener-addfd-send', 'listener-addfd-last', 'listener-addfd',
-                 'listener-addfd-fixed', 'listener-addfd-fixed-send',
+                 'listener-addfd-fixed', 'listener-addfd-fixed-send', 'listener-addfd-readonly',
+                 'listener-addfd-queue', 'listener-addfd-queue-fixed',
+                 'listener-addfd-queue-shared', 'listener-addfd-queue-shared-fixed', 'listener-addfd-queue-shared-send',
                  'listener-addfd-protected-send', 'listener-addfd-protected-fixed',
                  'listener-addfd-protected', 'listener-exec', 'listener-target-death')
 SIGNALS = ('signal-entry', 'signal-entry-filtered', 'signal-views', 'signal-wait',
@@ -33,6 +35,8 @@ SIGNALS = ('signal-entry', 'signal-entry-filtered', 'signal-views', 'signal-wait
            'signal-mask-edges', 'signal-mask-queries', 'signal-descriptor-interrupt', 'signal-descriptor-restart',
            'signal-wait-pressure', 'signal-wait-pressure-filtered', 'signal-epoll',
            'signal-epoll-filtered', 'signal-epoll-pressure', 'signal-epoll-pressure-filtered',
+           'signal-ppoll-pressure', 'signal-pselect-pressure',
+           'signal-ppoll-wide', 'signal-pselect-wide', 'signal-wide-deadline',
            'signal-epoll-domains', 'signal-epoll-fault', 'signal-epoll-fault-filtered',
            'socket-signals', 'socket-child-signals', 'pipe-signals')
 GROUPS = dict(policy=POLICY, sync=SYNC, notifications=NOTIFICATIONS, signals=SIGNALS)
@@ -64,7 +68,6 @@ def main():
     selected = [item for item in cases(args.group) if not args.case or item[0] in args.case]
     assert selected, 'No selected policy cases'
     suite = Suite(args.output, args.build, executor=args.executor)
-    store = None
     mount = '/tmp/md-policy-' + suite.report['id']
     try:
         store = args.store or suite.installed_environment(args.name)['store']
@@ -72,27 +75,25 @@ def main():
             binary = 'libshroot_guest_' + fixture + '.so'
             suite.upload(args.build / binary, suite.base + '/' + binary)
             suite.chmod('755', suite.base + '/' + binary)
-        suite.command(suite.guest(store, '--user', '0:0', '--', '/bin/mkdir', mount), quiet=True)
-        for entry in ((0, 1) if args.entry == 'both' else (int(args.entry == 'lazy'),)):
-            for name, fixture, options in selected:
-                record = dict(name=name, entry=entry, passed=False)
-                suite.report['cases'].append(record)
-                try:
-                    output = suite.command(suite.guest(store, '--user', '0:0',
-                        *(['--diagnostics'] if args.diagnostics else []),
-                        '--env', 'SHROOT_MACHINE_ENTRY=' + str(entry),
-                        '--bind-ro', suite.base, mount, '--deadline-seconds', '60', '--',
-                        mount + '/libshroot_guest_' + fixture + '.so', *options), timeout=75, quiet=True)
-                    assert 'PASS' in output and 'FAIL' not in output, output
-                    record['passed'] = True
-                except Exception as error:
-                    record['error'] = str(error)
-                print(('PASS' if record['passed'] else 'FAIL') + f' {name} entry={entry}', flush=True)
+        with suite.guest_directories(suite.guest(store, '--user', '0:0'), mount, quiet=True):
+            for entry in ((0, 1) if args.entry == 'both' else (int(args.entry == 'lazy'),)):
+                for name, fixture, options in selected:
+                    record = dict(name=name, entry=entry, passed=False)
+                    suite.report['cases'].append(record)
+                    try:
+                        output = suite.command(suite.guest(store, '--user', '0:0',
+                            *(['--diagnostics'] if args.diagnostics else []),
+                            '--env', 'SHROOT_MACHINE_ENTRY=' + str(entry),
+                            '--bind-ro', suite.base, mount, '--deadline-seconds', '60', '--',
+                            mount + '/libshroot_guest_' + fixture + '.so', *options), timeout=75, quiet=True)
+                        assert 'PASS' in output and 'FAIL' not in output, output
+                        record['passed'] = True
+                    except Exception as error:
+                        record['error'] = str(error)
+                    print(('PASS' if record['passed'] else 'FAIL') + f' {name} entry={entry}', flush=True)
         suite.report['passed'] = all(record['passed'] for record in suite.report['cases'])
     finally:
         try:
-            if store:
-                suite.command(suite.guest(store, '--user', '0:0', '--', '/bin/rmdir', mount), quiet=True)
             suite.command(['rm', '-rf', suite.base], quiet=True)
         finally:
             suite.finish()

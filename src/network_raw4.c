@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "network_raw4.h"
+#include "network_checksum.h"
+#include "network_udp.h"
+#include "packet_carrier.h"
 #include "network_internal.h"
 #include "network_ethernet.h"
 #include "network_flow.h"
@@ -13,28 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
-#include <sys/time.h>
 
-static uint32_t checksum_add(uint32_t sum,const void *data,size_t size) {
-    const unsigned char *p=data;
-    for (size_t i=0;i<size;i+=2) sum+=((unsigned)p[i]<<8)|(i+1<size ? p[i+1] : 0);
-    return sum;
-}
 static uint16_t checksum(const void *data,size_t size) {
-    uint32_t sum=checksum_add(0,data,size);
-    while (sum>>16) sum=(sum&65535)+(sum>>16);
-    return htons((uint16_t)~sum);
+    return htons(md_checksum_finish(md_checksum_add(0,data,size)));
 }
 static struct md_filter_packet packet_tuple(const struct iphdr *h,const void *payload,size_t size) {
-    struct md_filter_packet p={.source=md_ip_v4(h->saddr),.destination=md_ip_v4(h->daddr),
-        .protocol=h->protocol,.state=8};
-    p.transport_size=size<sizeof(p.transport) ? (unsigned)size : sizeof(p.transport);
-    if (h->protocol==IPPROTO_ICMP && size<8) p.transport_size=0;
-    memcpy(p.transport,payload,p.transport_size);
-    if ((h->protocol==IPPROTO_UDP || h->protocol==IPPROTO_TCP) && size>=4) {
-        memcpy(&p.source_port,payload,2); memcpy(&p.destination_port,(const char *)payload+2,2);
-    }
-    return p;
+    return md_network_raw_tuple(md_ip_v4(h->saddr),md_ip_v4(h->daddr),h->protocol,payload,size);
 }
 void md_network_raw4_attach(struct md_network_raw4 *s,struct md_network_namespace *n,int peer,int protocol) {
     *s=(struct md_network_raw4){.space=n,.peer=peer,.protocol=protocol,.header=protocol==IPPROTO_RAW,
@@ -50,8 +37,29 @@ int md_network_raw4_options(const struct md_network_raw4 *s) {
     return MD_NETWORK_PACKET_IPV4 | (s->info ? MD_NETWORK_PACKET_IPV4_INFO : 0)
         | (s->receive_ttl ? MD_NETWORK_PACKET_IPV4_TTL : 0) | (s->timestamp ? MD_NETWORK_PACKET_TIMESTAMP : 0);
 }
-static void receive(struct md_network_namespace *n,const struct md_network_interface *link,
-        const void *frame,size_t length,int udp) {
+static int accepts(const struct md_network_interface *link,struct md_ip_address destination) {
+    return md_network_interface_has(link,destination) || md_network_interface_broadcast(link,destination);
+}
+static void observe(struct md_network_namespace *n,const struct md_network_interface *link,
+        const struct iphdr *h,const struct md_packet_body *body) {
+    struct md_network_packet envelope;
+    int prepared=0;
+    for (struct md_network_raw4 *s=n->raw4;s;s=s->next) {
+        if (s->protocol==IPPROTO_RAW || s->protocol!=h->protocol
+                || !md_network_device_matches(s->device,link)
+                || (s->local && s->local!=(uint32_t)h->daddr) || (s->connected && s->remote!=(uint32_t)h->saddr)) continue;
+        if (!prepared) {
+            struct md_ip_address source=md_ip_v4(h->saddr),destination=md_ip_v4(h->daddr);
+            md_network_raw_envelope(&envelope,link->info.index,h->ttl,source,destination);
+            envelope.ip.local4=md_network_interface_has(link,destination)
+                ? destination.v4 : md_network_interface_source(link,source).v4;
+            prepared=1;
+        }
+        md_packet_notify(s->peer,&envelope,body,&s->overflow);
+    }
+}
+void md_network_raw4_receive(struct md_network_namespace *n,const struct md_network_interface *link,
+        const void *frame,size_t length) {
     if (length<ETH_HLEN+sizeof(struct iphdr)) return;
     struct iphdr h; memcpy(&h,(const char *)frame+ETH_HLEN,sizeof(h));
     size_t header=h.ihl*4,size=ntohs(h.tot_len);
@@ -59,58 +67,37 @@ static void receive(struct md_network_namespace *n,const struct md_network_inter
             || checksum((const char *)frame+ETH_HLEN,header)) return;
     /* Fragment reassembly is not implemented; never publish partial IP data. */
     if (ntohs(h.frag_off)&(IP_MF|IP_OFFMASK)) return;
-    if (!md_network_interface_has(link,md_ip_v4(h.daddr)) && !md_network_interface_broadcast(link,md_ip_v4(h.daddr))) return;
+    if (!accepts(link,md_ip_v4(h.daddr))) return;
     const unsigned char *payload=(const unsigned char *)frame+ETH_HLEN+header;
     struct md_filter_packet packet=packet_tuple(&h,payload,size-header);
-    if (udp && h.protocol==IPPROTO_UDP) {
-        if (size-header<sizeof(struct udphdr)) return;
-        struct udphdr u; memcpy(&u,payload,sizeof(u));
-        size_t bytes=ntohs(u.len);
-        if (bytes<sizeof(u) || bytes>size-header) return;
-        if (u.check) {
-            uint32_t sum=checksum_add(IPPROTO_UDP+bytes,&h.saddr,8);
-            sum=checksum_add(sum,payload,bytes);
-            while (sum>>16) sum=(sum&65535)+(sum>>16);
-            if (sum!=65535) return;
-        }
-        if (md_network_forward_datagram(n,link->info.index,&packet,h.ttl,payload+sizeof(u),bytes-sizeof(u))) return;
-    } else if (udp && md_network_flow_packet_policy(n,link,&packet,1,size-header)) return;
-    md_network_raw4_observe(n,link,(const char *)frame+ETH_HLEN,size);
+    if (h.protocol==IPPROTO_UDP) {
+        unsigned bytes=md_udp_length(payload,size-header,0);
+        if (!bytes || !md_udp_checksum_valid(packet.source,packet.destination,payload,bytes)) return;
+        if (md_network_forward_datagram(n,link->info.index,&packet,h.ttl,payload+8,bytes-8)) return;
+    } else if (md_network_flow_packet_policy(n,link,&packet,1,size-header)) return;
+    if (n->raw4) {
+        const struct md_packet_body body={.data=(const char *)frame+ETH_HLEN,.size=size};
+        observe(n,link,&h,&body);
+    }
 }
 void md_network_raw4_observe(struct md_network_namespace *n,const struct md_network_interface *link,
         const void *data,size_t size) {
-    if(!n->raw4 || size<sizeof(struct iphdr)) return;
+    if (!n->raw4 || size<sizeof(struct iphdr)) return;
     struct iphdr h; memcpy(&h,data,sizeof(h));
-    struct md_network_packet envelope={.ip={.interface=link->info.index,.hops=h.ttl}};
-    memcpy(envelope.ip.source,&h.saddr,4); memcpy(envelope.ip.destination,&h.daddr,4);
-    envelope.ip.local4=md_network_interface_has(link,md_ip_v4(h.daddr))
-        ? (uint32_t)h.daddr : md_network_interface_source(link,md_ip_v4(h.saddr)).v4;
-    struct timeval now; gettimeofday(&now,NULL);
-    envelope.ip.seconds=now.tv_sec; envelope.ip.microseconds=now.tv_usec;
-    struct iovec vectors[]={{&envelope,sizeof(envelope)},{(void *)data,size}};
-    struct msghdr message={.msg_iov=vectors,.msg_iovlen=2};
-    for (struct md_network_raw4 *s=n->raw4;s;s=s->next) {
-        if (s->protocol==IPPROTO_RAW || s->protocol!=h.protocol
-                || (s->device && (s->device!=link->info.index || s->device_policy!=link->policy_id))
-                || (s->local && s->local!=(uint32_t)h.daddr) || (s->connected && s->remote!=(uint32_t)h.saddr)) continue;
-        if (sendmsg(s->peer,&message,MSG_DONTWAIT|MSG_NOSIGNAL)<0 && errno!=ECONNREFUSED) s->overflow=1;
-    }
+    observe(n,link,&h,&(struct md_packet_body){.data=data,.size=size});
 }
-void md_network_raw4_receive(struct md_network_namespace *n,const struct md_network_interface *link,
-        const void *frame,size_t length) { receive(n,link,frame,length,1); }
 void md_network_raw4_reply(struct md_network_namespace *n,const struct md_network_interface *link,
         const struct md_inet_address *source,const struct md_inet_address *destination,const void *data,size_t size) {
-    if (source->ip.family!=AF_INET || destination->ip.family!=AF_INET || size>65507 || !n->raw4) return;
-    size_t length=ETH_HLEN+sizeof(struct iphdr)+sizeof(struct udphdr)+size;
-    unsigned char *frame=calloc(1,length);
-    if (!frame) return;
-    struct iphdr ip={.version=4,.ihl=5,.ttl=64,.protocol=IPPROTO_UDP,
-        .tot_len=htons((uint16_t)(length-ETH_HLEN)),.saddr=source->ip.v4,.daddr=destination->ip.v4};
-    ip.check=checksum(&ip,sizeof(ip));
-    struct udphdr udp={.source=source->port,.dest=destination->port,.len=htons((uint16_t)(size+sizeof(udp)))};
-    memcpy(frame+ETH_HLEN,&ip,sizeof(ip)); memcpy(frame+ETH_HLEN+sizeof(ip),&udp,sizeof(udp));
-    memcpy(frame+ETH_HLEN+sizeof(ip)+sizeof(udp),data,size);
-    receive(n,link,frame,length,0); free(frame);
+    if (!n->raw4 || source->ip.family!=AF_INET || destination->ip.family!=AF_INET || size>65507
+            || !accepts(link,destination->ip)) return;
+    struct { struct iphdr ip; struct udphdr udp; } header={
+        .ip={.version=4,.ihl=5,.ttl=64,.protocol=IPPROTO_UDP,.tot_len=htons((uint16_t)(sizeof(header)+size)),
+             .saddr=source->ip.v4,.daddr=destination->ip.v4},
+        .udp={.source=source->port,.dest=destination->port,.len=htons((uint16_t)(sizeof(header.udp)+size))}};
+    _Static_assert(sizeof(header)==28,"IPv4 and UDP headers must be contiguous");
+    header.ip.check=checksum(&header.ip,sizeof(header.ip));
+    const struct md_packet_body body={.data=&header,.size=sizeof(header),.tail=data,.tail_size=size};
+    observe(n,link,&header.ip,&body);
 }
 static long send_packet(struct md_network_raw4 *s,const void *data,size_t size,const struct md_network_send *to) {
     if (to && to->control_size) return -EOPNOTSUPP;
@@ -123,10 +110,10 @@ static long send_packet(struct md_network_raw4 *s,const void *data,size_t size,c
     struct md_ip_address destination=md_ip_v4(address.sin_addr.s_addr);
     if (md_ip_unspecified(destination)) destination=md_ip_loopback(AF_INET);
     struct md_network_route_entry route={0};
-    struct md_network_interface *link=md_network_route_lookup(s->space,destination,s->device,&route);
-    if (!link && s->device) link=md_network_interface_find(s->space,s->device,NULL);
-    if (!link) return s->device ? -ENODEV : -ENETUNREACH;
-    if (s->device && s->device_policy!=link->policy_id) return -ENODEV;
+    struct md_network_interface *link=md_network_route_lookup(s->space,destination,s->device.index,&route);
+    if (!link && s->device.index) link=md_network_interface_find(s->space,s->device.index,NULL);
+    if (!link) return s->device.index ? -ENODEV : -ENETUNREACH;
+    if (!md_network_device_matches(s->device,link)) return -ENODEV;
     if (!(link->info.flags&IFF_UP)) return -ENETDOWN;
     int is_broadcast=md_network_interface_broadcast(link,destination);
     if (is_broadcast && !s->broadcast) return -EACCES;
@@ -198,21 +185,6 @@ long md_network_raw4_call(struct md_network_raw4 *s,long nr,const unsigned long 
         memcpy(data,&address,sizeof(address)); return sizeof(address);
     }
     if (nr!=SYS_setsockopt && nr!=SYS_getsockopt) return -EOPNOTSUPP;
-    if (a[1]==SOL_SOCKET && a[2]==SO_BINDTODEVICE) {
-        if (nr==SYS_setsockopt) {
-            if (size>IFNAMSIZ || (size && !memchr(data,0,size))) return -EINVAL;
-            const char *name=size ? data : "";
-            struct md_network_interface *link=*name ? md_network_interface_find(s->space,0,name) : NULL;
-            if (*name && !link) return -ENODEV;
-            s->device=link ? link->info.index : 0; s->device_policy=link ? link->policy_id : 0; return 0;
-        }
-        if (!s->device) return 0;
-        struct md_network_interface *link=md_network_interface_find(s->space,s->device,NULL);
-        if (!link || link->policy_id!=s->device_policy) return -ENODEV;
-        size_t length=strlen(link->info.name)+1;
-        if (capacity<IFNAMSIZ) return -EINVAL;
-        memcpy(data,link->info.name,length); return (long)length;
-    }
     int *option=NULL,boolean=1;
     if (a[1]==SOL_SOCKET) {
         if (a[2]==SO_BROADCAST) option=&s->broadcast;

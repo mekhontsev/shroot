@@ -8,19 +8,31 @@
 struct md_multicast_group {
     struct md_multicast_group *next;
     struct md_ip_address address;
-    uint64_t policy;
-    unsigned interface;
+    struct md_network_device device;
 };
-void md_network_multicast_attach(struct md_network_multicast *m,struct md_network_namespace *n) {
-    *m=(struct md_network_multicast)MD_NETWORK_MULTICAST_INITIALIZER;
-    m->space=n; m->next=n->multicast; n->multicast=m;
+/* The namespace indexes subscribers, not sockets. First join links the
+ * owner; leave, committed link retirement and final close share removal. */
+static void remove_group(struct md_network_multicast *m,struct md_multicast_group **at) {
+    struct md_multicast_group *old=*at;
+    *at=old->next; free(old);
+    if (--m->count) return;
+    *m->previous=m->next;
+    if (m->next) m->next->previous=m->previous;
+    m->next=NULL; m->previous=NULL;
 }
 void md_network_multicast_destroy(struct md_network_multicast *m) {
-    struct md_network_multicast **at=&m->space->multicast;
-    while (*at && *at!=m) at=&(*at)->next;
-    if (*at) *at=m->next;
-    while (m->groups) { struct md_multicast_group *g=m->groups; m->groups=g->next; free(g); }
-    m->count=0;
+    while (m->groups) remove_group(m,&m->groups);
+}
+void md_network_multicast_prune(struct md_network_namespace *n) {
+    for (struct md_network_multicast *m=n->multicast,*next;m;m=next) {
+        next=m->next;
+        struct md_multicast_group **at=&m->groups;
+        while (*at) {
+            struct md_network_device device=(*at)->device;
+            if (md_network_device_matches(device,md_network_interface_find(n,device.index,NULL))) at=&(*at)->next;
+            else remove_group(m,at);
+        }
+    }
 }
 int md_network_multicast_subscribed(const struct md_network_namespace *n,const struct md_network_interface *link,
         struct md_ip_address address) {
@@ -41,39 +53,46 @@ int md_network_multicast_subscribed(const struct md_network_namespace *n,const s
 int md_network_multicast_joined(const struct md_network_multicast *m,const struct md_network_interface *link,
         struct md_ip_address address) {
     for (const struct md_multicast_group *g=m->groups;g;g=g->next)
-        if (g->policy==link->policy_id && md_ip_equal(g->address,address)) return 1;
+        if (md_network_device_matches(g->device,link) && md_ip_equal(g->address,address)) return 1;
     return 0;
 }
 int md_network_multicast_output(struct md_network_namespace *n,const struct md_network_multicast *m,unsigned *out) {
-    if (!m->output) return 0;
-    struct md_network_interface *link=md_network_interface_find(n,m->output,NULL);
-    if (!link || link->policy_id!=m->output_policy) return -ENODEV;
-    *out=m->output; return 0;
+    if (!m->output.index) return 0;
+    if (!md_network_device_matches(m->output,md_network_interface_find(n,m->output.index,NULL))) return -ENODEV;
+    *out=m->output.index; return 0;
 }
 static int membership(struct md_network_namespace *n,struct md_network_multicast *m,int join,
-        struct md_ip_address address,unsigned index,struct md_ip_address local) {
+        struct md_ip_address address,unsigned index,struct md_ip_address local,struct md_network_device device) {
     if (!md_ip_multicast(address)) return -EINVAL;
+    int implicit=join && !index && address.family==AF_INET6 && device.index;
+    if (implicit) index=device.index;
     struct md_network_interface *link=index ? md_network_interface_find(n,index,NULL)
         : !md_ip_unspecified(local) ? md_network_local_interface(n,local,0)
         : join ? md_network_route_find(n,address,NULL) : NULL;
     if ((index || !md_ip_unspecified(local) || join) && !link) return -ENODEV;
+    if (implicit && !md_network_device_matches(device,link)) return -ENODEV;
     struct md_multicast_group **at=&m->groups;
-    while (*at && (!md_ip_equal((*at)->address,address) || (link && (*at)->policy!=link->policy_id))) at=&(*at)->next;
+    while (*at && (!md_ip_equal((*at)->address,address) || (link && !md_network_device_matches((*at)->device,link)))) at=&(*at)->next;
     if (!join) {
         if (!*at) return -EADDRNOTAVAIL;
-        struct md_multicast_group *old=*at; *at=old->next; free(old); --m->count;
+        remove_group(m,at);
     } else {
         if (*at) return -EADDRINUSE;
         if (m->count==64) return -ENOBUFS;
         struct md_multicast_group *g=malloc(sizeof(*g));
         if (!g) return -ENOMEM;
-        *g=(struct md_multicast_group){.next=m->groups,.address=address,.policy=link->policy_id,.interface=link->info.index};
+        *g=(struct md_multicast_group){.next=m->groups,.address=address,.device=md_network_device_of(link)};
+        if (!m->groups) {
+            m->previous=&n->multicast; m->next=n->multicast;
+            if (m->next) m->next->previous=&m->next;
+            n->multicast=m;
+        }
         m->groups=g; ++m->count;
     }
     return 0;
 }
 int md_network_multicast_option_io(struct md_network_namespace *n,struct md_network_multicast *m,
-        unsigned family,unsigned device,int writing,unsigned level,unsigned option,void *buffer,socklen_t *size) {
+        unsigned family,struct md_network_device device,int writing,unsigned level,unsigned option,void *buffer,socklen_t *size) {
     int ipv4=level==IPPROTO_IP;
     if ((int)*size<0) return -EINVAL;
     if (!ipv4 && family!=AF_INET6) return -ENOPROTOOPT;
@@ -100,7 +119,7 @@ int md_network_multicast_option_io(struct md_network_namespace *n,struct md_netw
     }
     int output=(ipv4 && option==IP_MULTICAST_IF) || (!ipv4 && option==IPV6_MULTICAST_IF);
     if (output && !writing) {
-        unsigned value=ipv4 ? m->address.v4 : m->output;
+        unsigned value=ipv4 ? m->address.v4 : m->output.index;
         if (*size>sizeof(value)) *size=sizeof(value);
         memcpy(buffer,&value,*size); return 0;
     }
@@ -133,10 +152,10 @@ int md_network_multicast_option_io(struct md_network_namespace *n,struct md_netw
         if (error || a.ip.family!=(ipv4 ? AF_INET : AF_INET6)) return -EINVAL;
         group=a.ip; index=req.gr_interface; join=option==MCAST_JOIN_GROUP;
     } else return -EOPNOTSUPP;
-    if (!output) return membership(n,m,join,group,index ? index : !ipv4 && join ? device : 0,local);
+    if (!output) return membership(n,m,join,group,index,local,device);
     struct md_network_interface *link=index ? md_network_interface_find(n,index,NULL)
         : !md_ip_unspecified(local) ? md_network_local_interface(n,local,0) : NULL;
     if ((index || !md_ip_unspecified(local)) && !link) return -EADDRNOTAVAIL;
-    m->output=link ? link->info.index : 0; m->output_policy=link ? link->policy_id : 0; m->address=local;
+    m->output=md_network_device_of(link); m->address=local;
     return 0;
 }

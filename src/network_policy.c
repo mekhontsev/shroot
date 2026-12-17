@@ -51,24 +51,19 @@ int md_network_rules(struct md_network_namespace *n,const struct nlmsghdr *h,uin
         .action=m->action,.protocol=RTPROT_BOOT};
     struct md_netlink_cursor cursor={(const char *)m+NLMSG_ALIGN(sizeof(*m)),h->nlmsg_len-NLMSG_LENGTH(sizeof(*m))};
     struct md_netlink_attribute a; uint64_t seen=0; int error;
-    while ((error=md_netlink_attribute_next(&cursor,&a))>0) {
-        if (!a.type || a.type>=64) return -EOPNOTSUPP;
-        if (seen&(UINT64_C(1)<<a.type)) return -EINVAL;
-        seen|=UINT64_C(1)<<a.type;
-        uint32_t number=0;
-        const struct rtattr *wire=a.wire;
-        size_t size=RTA_PAYLOAD(wire);
+    while ((error=md_netlink_field_next(&cursor,&a,&seen))>0) {
+        if (!a.type) return -EOPNOTSUPP;
         if (a.type==FRA_SRC || a.type==FRA_DST) {
             struct md_ip_address *address=a.type==FRA_SRC ? &value.source : &value.destination;
-            if (size!=md_ip_size(*address)) return -EINVAL;
-            memcpy(address->bytes,RTA_DATA(wire),size); continue;
+            if (md_netlink_read(&a,address->bytes,md_ip_size(*address))) return -EINVAL;
+            continue;
         }
         if (a.type==FRA_PROTOCOL) {
-            if (size!=1) return -EINVAL;
-            value.protocol=*(const unsigned char *)RTA_DATA(wire); continue;
+            if (a.size!=1) return -EINVAL;
+            value.protocol=*(const unsigned char *)a.data; continue;
         }
-        if (size!=4) return -EINVAL;
-        memcpy(&number,RTA_DATA(wire),4);
+        uint32_t number;
+        if (md_netlink_read(&a,&number,sizeof(number))) return -EINVAL;
         switch (a.type) {
         case FRA_TABLE: value.table=number; break;
         case FRA_PRIORITY: value.priority=number; break;

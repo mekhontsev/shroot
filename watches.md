@@ -50,8 +50,12 @@ ordinary guest file reads/writes remain native. Native event batches are bounded
 so a continuous writer cannot monopolize namespace admission. SQL programs are
 prepared lazily and reused; namespace rows and aliases are not cached.
 
-Each source tracks its live logical subscriptions, including removal, oneshot
-delivery and last-reader closure. With only native subscriptions it drains native
+Each source counts interest in each data event across its logical subscriptions.
+Changing a mask installs newly required events on every backing before dropping
+old ones. A failed expansion retains the existing watches. Removal, oneshot
+delivery and last-reader closure release the same interest. Empty instances and
+provider-only subscriptions need no store event source or journal snapshot.
+With only native subscriptions the worker drains native
 events without a SQLite transaction or backing-object lookup. The first new
 logical subscription resumes at its registration snapshot, not the skipped
 journal interval. Mixed subscriptions retain journal/alias resolution and normal
@@ -70,10 +74,20 @@ isolated from other instances sharing those same kernel inodes.
 
 Native-to-catalogue promotion brackets its internal namespace moves with control
 markers under the same store gate. Readers suppress those moves, not application
-data IO through retained FDs. Registration of an attached file watch promotes
-that file first, retaining a stable catalogue identity across later hardlinks;
-ordinary directory watches do not promote their children. Queue overflow clears
+data IO through retained FDs. A native file watch uses the kernel inode and its
+scope-qualified identity without changing storage. On promotion the internal
+move hands data delivery to the already armed catalogue source. The watch
+descriptor survives rename and hardlink creation. Queue overflow clears
 partial promotion state and reports IN_Q_OVERFLOW instead of guessing.
+
+Native files keep kernel last-close semantics. The private backing of a
+catalogued regular file, however, outlives its logical names. On last unlink
+or rename-over, the watch owner subscribes to closes before checking for
+remaining data opens. A watch added through a retained FD starts in that
+state. The owner checks again on close, combining consecutive closes of the
+same object in one batch. Store markers bracket the private lease check and
+order DELETE_SELF and IN_IGNORED after queued IO. No per-open bookkeeping,
+periodic scan or change to the backing's lifetime is required.
 
 ## Descriptors And Delivery
 
@@ -225,8 +239,10 @@ See [fixture commands](tests/filesystem-workflows.md#production-watch-checks).
 - Representation promotion can produce native OPEN/CLOSE data notifications from
   internal body synchronization. Its hidden namespace moves are suppressed, but
   this is not complete kernel-equivalent data-event provenance.
-- Final logical unlink emits DELETE_SELF without tracking all open references;
-  native Linux may defer that notification until the last reference is gone.
+- A catalogue lease check cannot count an O_PATH-only reference. Shared or
+  lower bodies do not identify one view's openers. Those bodies, other
+  catalogue types and hosts without usable leases retain logical deletion
+  timing rather than exact last-reference notification.
 - FD activation is not atomic publication to arbitrary concurrent CLONE_FILES
   users. Cross-thread-group shared tables and transfer of a watch instance to
   another independent supervisor are not supported ownership contracts. Independent

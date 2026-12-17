@@ -106,13 +106,11 @@ def main():
     prefix = suite.guest(args.store, '--user', '0:0', '--network', 'routed')
     if args.statistics and not args.machine_entry:
         prefix += ['--statistics']
-    created = False
     try:
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        created = True
-        program = 'snap run hello-world'
-        if args.snap == 'firefox':
-            program = r'''
+        with suite.guest_directories(prefix, target):
+            program = 'snap run hello-world'
+            if args.snap == 'firefox':
+                program = r'''
 attempt=0
 while test "$attempt" -lt @LAUNCHES@; do
 profile=/root/snap/firefox/common/md-@ID@-$attempt
@@ -126,28 +124,28 @@ rm -rf "$profile"
 attempt=$((attempt + 1))
 done
 '''.replace('@ID@', suite.report['id']).replace('@LAUNCHES@', str(args.app_launches))
-        prepare = PREPARE.replace('@SNAP@', args.snap).replace('@RUN@', program)
-        if args.user_session:
-            prepare = prepare.replace('snap version\n', '''systemctl start user@0.service
+            prepare = PREPARE.replace('@SNAP@', args.snap).replace('@RUN@', program)
+            if args.user_session:
+                prepare = prepare.replace('snap version\n', '''systemctl start user@0.service
 export XDG_RUNTIME_DIR=/run/user/0
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus
 systemctl --user is-active default.target
 systemd-run --user --wait --pipe /usr/bin/true
 snap version
 ''')
-            suite.report['userSession'] = True
-        if args.snap_file:
-            prepare = prepare.replace('snap install ' + args.snap,
-                'if ! snap list ' + args.snap + ' >/dev/null 2>&1; then\n'
-                'snap install ' + shlex.quote(args.snap_file) + '\nfi')
-            suite.report['snapFile'] = args.snap_file
-        if args.reinstall:
-            prepare = prepare.replace('snap version\n', 'snap version\n'
-                'if snap list ' + args.snap + ' >/dev/null 2>&1; then\n'
-                'snap remove --purge ' + args.snap + '\nfi\n')
-        cold_launch = ''
-        if args.cold_launch_checks:
-            cold_launch = r'''/usr/bin/python3 - "$1" @SNAP@ @COUNT@ <<'PY'
+                suite.report['userSession'] = True
+            if args.snap_file:
+                prepare = prepare.replace('snap install ' + args.snap,
+                    'if ! snap list ' + args.snap + ' >/dev/null 2>&1; then\n'
+                    'snap install ' + shlex.quote(args.snap_file) + '\nfi')
+                suite.report['snapFile'] = args.snap_file
+            if args.reinstall:
+                prepare = prepare.replace('snap version\n', 'snap version\n'
+                    'if snap list ' + args.snap + ' >/dev/null 2>&1; then\n'
+                    'snap remove --purge ' + args.snap + '\nfi\n')
+            cold_launch = ''
+            if args.cold_launch_checks:
+                cold_launch = r'''/usr/bin/python3 - "$1" @SNAP@ @COUNT@ <<'PY'
 import json, os, pathlib, subprocess, sys, time
 directory, name, count = pathlib.Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 results = []
@@ -178,73 +176,73 @@ for attempt in range(count):
     print('COLD_LAUNCH', json.dumps(results[-1]), flush=True)
     result.check_returncode()
 PY'''.replace('@SNAP@', args.snap).replace('@COUNT@', str(args.cold_launch_checks)).replace('@TRACE@', str(args.trace_cold)).replace('@DEBUG@', str(args.debug))
-        prepare = prepare.replace('@COLD_LAUNCH@', cold_launch)
-        if args.namespace_only:
-            start = prepare.index(program)
-            end = prepare.index("\nEOF\nexec /usr/lib/systemd/systemd", start)
-            prepare = prepare[:start] + 'printf "PASS cold snap namespace\\n" > "$1/result"' + prepare[end:]
-        if args.debug:
-            prepare = prepare.replace('StandardOutput=append:$1/daemon.log',
-                                      'Environment=SNAPD_DEBUG=1\nStandardOutput=append:$1/daemon.log')
-            prepare = prepare.replace('\nsnap run ' + args.snap, '\nSNAPD_DEBUG=1 snap run ' + args.snap)
-            if args.snap == 'firefox':
-                prepare = prepare.replace('\nSNAPD_DEBUG=1 snap run firefox',
-                                          '\nMOZ_LOG=SharedMemory:5 SNAPD_DEBUG=1 snap run firefox')
-        if args.trace:
-            # Hooks are snapd children. -D preserves LISTEN_PID/MAINPID;
-            # systemd needs %% to pass strace's literal syscall-class prefix.
-            prepare = prepare.replace('StandardOutput=append:$1/daemon.log',
-                'Environment=SNAPD_DEBUG=1\nExecStart=\n'
-                'ExecStart=/usr/bin/strace -D -f -ttt -T -s 256 -o $1/daemon-trace.log '
-                '-e trace=%%file,fstat,fstatfs,getdents64,unshare,setns,mount,pivot_root,chroot,execve /usr/lib/snapd/snapd\n'
-                'StandardOutput=append:$1/daemon.log')
-            prepare = prepare.replace('snap run ' + args.snap,
-                'SNAPD_DEBUG=1 strace -f -ttt -T -s 200 -o "$1/trace.log" '
-                '-e trace=openat,readlinkat,fcntl,close,unshare,mount,pivot_root,chroot,execve '
-                'snap run ' + args.snap)
-        if args.trace_app:
-            if args.snap != 'firefox':
-                parser.error('--trace-app requires --snap firefox')
-            prepare = prepare.replace('snap run firefox --headless',
-                'strace -f -ttt -T -e trace=mmap,mprotect,munmap '
-                '-o "$1/app-$attempt.trace" snap run firefox --headless')
-        boot = ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
-                '--uts', '--ipc', '--cgroup', '/bin/sh', '-ec', prepare, 'snap-test', target]
-        command = prefix + ['--bind', suite.base, target, '--deadline-seconds', str(args.timeout), '--',
-                            '/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
-        if args.profile:
-            command = [suite.executor.host_tool('simpleperf'), 'record', '-e', 'cpu-clock:u', '-f', '500',
-                       '--call-graph', 'dwarf', '-o', suite.base + '/perf.data', '--', *command]
-        with observe_suite_cpu(suite) as cpu:
-            suite.report['cpu'] = cpu
-            suite.command(command, timeout=args.timeout+20)
-        result = suite.command(['cat', suite.base + '/result'])
-        assert ('PASS cold snap namespace' if args.namespace_only else 'PASS snapd') in result
-        if args.snap == 'firefox' and not args.namespace_only:
-            suite.report['screenshots'] = []
-            for attempt in range(args.app_launches):
-                screenshot = args.output / (suite.report['id'] + '-firefox-%d.png' % attempt)
-                suite.download(suite.base + '/render-%d.png' % attempt,
-                                         screenshot, overwrite=True)
-                pixel = subprocess.check_output(['magick', str(screenshot), '-crop', '1x1+160+120',
-                                                 '-depth', '8', 'rgb:-'])
-                assert pixel == bytes([51, 153, 77]), 'Firefox screenshot did not render the requested page'
-                suite.report['screenshots'].append(str(screenshot))
-            application_log = args.output / (suite.report['id'] + '-snap.log')
-            suite.download(suite.base + '/snap.log', application_log,
-                                     overwrite=True)
-            suite.report['applicationLog'] = str(application_log)
-            failures = [line for line in application_log.read_text(errors='replace').splitlines()
-                        if re.search(r"XPCOMGlueLoad error|Couldn't load XPCOM|"
-                                     r'WARNING: process \d+ exited with status [1-9]|'
-                                     r'exited on signal|Sandbox: seccomp sandbox violation', line)]
-            assert not failures, 'Firefox child failure despite rendered image: ' + '\n'.join(failures)
-        suite.report['sandboxFeatures'] = suite.command(
-            ['cat', suite.base + '/sandbox-features.log'])
-        # Execution alone cannot certify mandatory access control, even when
-        # the daemon advertises it. Keep that claim separate from this receipt.
-        suite.report['strictConfinementVerified'] = False
-        suite.report['case'] = 'namespace' if args.namespace_only else 'application'
+            prepare = prepare.replace('@COLD_LAUNCH@', cold_launch)
+            if args.namespace_only:
+                start = prepare.index(program)
+                end = prepare.index("\nEOF\nexec /usr/lib/systemd/systemd", start)
+                prepare = prepare[:start] + 'printf "PASS cold snap namespace\\n" > "$1/result"' + prepare[end:]
+            if args.debug:
+                prepare = prepare.replace('StandardOutput=append:$1/daemon.log',
+                                          'Environment=SNAPD_DEBUG=1\nStandardOutput=append:$1/daemon.log')
+                prepare = prepare.replace('\nsnap run ' + args.snap, '\nSNAPD_DEBUG=1 snap run ' + args.snap)
+                if args.snap == 'firefox':
+                    prepare = prepare.replace('\nSNAPD_DEBUG=1 snap run firefox',
+                                              '\nMOZ_LOG=SharedMemory:5 SNAPD_DEBUG=1 snap run firefox')
+            if args.trace:
+                # Hooks are snapd children. -D preserves LISTEN_PID/MAINPID;
+                # systemd needs %% to pass strace's literal syscall-class prefix.
+                prepare = prepare.replace('StandardOutput=append:$1/daemon.log',
+                    'Environment=SNAPD_DEBUG=1\nExecStart=\n'
+                    'ExecStart=/usr/bin/strace -D -f -ttt -T -s 256 -o $1/daemon-trace.log '
+                    '-e trace=%%file,fstat,fstatfs,getdents64,unshare,setns,mount,pivot_root,chroot,execve /usr/lib/snapd/snapd\n'
+                    'StandardOutput=append:$1/daemon.log')
+                prepare = prepare.replace('snap run ' + args.snap,
+                    'SNAPD_DEBUG=1 strace -f -ttt -T -s 200 -o "$1/trace.log" '
+                    '-e trace=openat,readlinkat,fcntl,close,unshare,mount,pivot_root,chroot,execve '
+                    'snap run ' + args.snap)
+            if args.trace_app:
+                if args.snap != 'firefox':
+                    parser.error('--trace-app requires --snap firefox')
+                prepare = prepare.replace('snap run firefox --headless',
+                    'strace -f -ttt -T -e trace=mmap,mprotect,munmap '
+                    '-o "$1/app-$attempt.trace" snap run firefox --headless')
+            boot = ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
+                    '--uts', '--ipc', '--cgroup', '/bin/sh', '-ec', prepare, 'snap-test', target]
+            command = prefix + ['--bind', suite.base, target, '--deadline-seconds', str(args.timeout), '--',
+                                '/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
+            if args.profile:
+                command = [suite.executor.host_tool('simpleperf'), 'record', '-e', 'cpu-clock:u', '-f', '500',
+                           '--call-graph', 'dwarf', '-o', suite.base + '/perf.data', '--', *command]
+            with observe_suite_cpu(suite) as cpu:
+                suite.report['cpu'] = cpu
+                suite.command(command, timeout=args.timeout+20)
+            result = suite.command(['cat', suite.base + '/result'])
+            assert ('PASS cold snap namespace' if args.namespace_only else 'PASS snapd') in result
+            if args.snap == 'firefox' and not args.namespace_only:
+                suite.report['screenshots'] = []
+                for attempt in range(args.app_launches):
+                    screenshot = args.output / (suite.report['id'] + '-firefox-%d.png' % attempt)
+                    suite.download(suite.base + '/render-%d.png' % attempt,
+                                             screenshot, overwrite=True)
+                    pixel = subprocess.check_output(['magick', str(screenshot), '-crop', '1x1+160+120',
+                                                     '-depth', '8', 'rgb:-'])
+                    assert pixel == bytes([51, 153, 77]), 'Firefox screenshot did not render the requested page'
+                    suite.report['screenshots'].append(str(screenshot))
+                application_log = args.output / (suite.report['id'] + '-snap.log')
+                suite.download(suite.base + '/snap.log', application_log,
+                                         overwrite=True)
+                suite.report['applicationLog'] = str(application_log)
+                failures = [line for line in application_log.read_text(errors='replace').splitlines()
+                            if re.search(r"XPCOMGlueLoad error|Couldn't load XPCOM|"
+                                         r'WARNING: process \d+ exited with status [1-9]|'
+                                         r'exited on signal|Sandbox: seccomp sandbox violation', line)]
+                assert not failures, 'Firefox child failure despite rendered image: ' + '\n'.join(failures)
+            suite.report['sandboxFeatures'] = suite.command(
+                ['cat', suite.base + '/sandbox-features.log'])
+            # Execution alone cannot certify mandatory access control, even when
+            # the daemon advertises it. Keep that claim separate from this receipt.
+            suite.report['strictConfinementVerified'] = False
+            suite.report['case'] = 'namespace' if args.namespace_only else 'application'
         suite.report['passed'] = True
     finally:
         try:
@@ -264,11 +262,7 @@ PY'''.replace('@SNAP@', args.snap).replace('@COUNT@', str(args.cold_launch_check
                     if name == 'perf.data':
                         suite.report['profile'] = str(local)
         finally:
-            try:
-                if created:
-                    suite.command(prefix + ['--', '/bin/rmdir', target])
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 if __name__ == '__main__':

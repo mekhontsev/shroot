@@ -157,19 +157,16 @@ def main():
     prefix = suite.guest(args.store, '--user', '0:0')
     try:
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        # The exec wrapper remains outside the supervised guest tree. Compare
-        # its native proc text without inventing a guest identity for it.
-        suite.command([suite.executor.shell, '-c', 'exec "$@" --guest "$$" "$(cat /proc/$$/cgroup)"',
-                       'proc-fixture', *prefix, '--bind-ro', suite.base, target, '--deadline-seconds', '60', '--',
-                       '/usr/bin/unshare', '--mount', '/usr/bin/python3', target + '/test.py'],
-                      timeout=80)
+        with suite.guest_directories(prefix, target):
+            # The exec wrapper remains outside the supervised guest tree. Compare
+            # its native proc text without inventing a guest identity for it.
+            suite.command([suite.executor.shell, '-c', 'exec "$@" --guest "$$" "$(cat /proc/$$/cgroup)"',
+                           'proc-fixture', *prefix, '--bind-ro', suite.base, target, '--deadline-seconds', '60', '--',
+                           '/usr/bin/unshare', '--mount', '/usr/bin/python3', target + '/test.py'],
+                          timeout=80)
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

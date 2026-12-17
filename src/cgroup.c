@@ -5,11 +5,13 @@
 #include "cgroup_resources.h"
 #include "task_resources.h"
 #include "temporary_directory.h"
+#include "private_tree.h"
 #include "file_permissions.h"
 #include "mount_policy.h"
 #include "namespace_identity.h"
 #include "inode_watch.h"
 #include "watch_source.h"
+#include "control_event.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -61,7 +63,7 @@ struct group {
     struct md_cgroup_policy policy;
     struct md_cgroup_usage usage;
     uint64_t populated,direct;
-    struct { uint64_t id,generation; } events[EVENT_FILES];
+    struct { uint64_t id; struct md_control_changes changes; } events[EVENT_FILES];
     uint64_t stopped;
     int freeze, effective_freeze, frozen;
 };
@@ -75,6 +77,7 @@ struct world {
     struct md_cgroup_programs *programs;
     int namespace_created;
     atomic_uint_fast64_t freezer_generation;
+    size_t freezer_requests;
     struct md_resource_wakeup *freezer_wakeup;
     atomic_int accounting;
     int accounting_error;
@@ -135,7 +138,7 @@ struct opened {
     struct md_fs_anchor *origin;
     struct md_cgroup_namespace *namespace;
     struct md_identity opener;
-    struct md_watch_listener *listener;
+    struct md_control_observer observer;
     uint64_t observed;
     int sampled;
     char *snapshot;
@@ -175,6 +178,16 @@ static int valid_domain(const struct group *g) {
 static int below(struct group *g,struct group *parent) {
     for (;g;g=g->parent) if (g==parent) return 1;
     return 0;
+}
+static struct group *common_ancestor(struct group *a,struct group *b) {
+    if (!a || !b) return NULL;
+    /* Switching paths at the root cancels the difference in depth. */
+    struct group *left=a,*right=b;
+    while (left!=right) {
+        left=left ? left->parent : b;
+        right=right ? right->parent : a;
+    }
+    return left;
 }
 /* Topology admission also covers children reserved at an in-flight clone.
  * Ordinary birth/exit only updates the existing membership counters. */
@@ -224,8 +237,7 @@ static int member_order(const void *left,const void *right) {
     const struct md_cgroup_member *b=*(struct md_cgroup_member *const *)right;
     return a->tgid!=b->tgid ? (a->tgid>b->tgid ? 1 : -1) : (a->tid>b->tid)-(a->tid<b->tid);
 }
-/* One ordered vector serves both accounting and process enumeration. It is
- * built only on explicit control reads, never by a periodic task scanner. */
+/* Memory accounting and process enumeration need adjacent TGIDs. */
 static int members_ordered(struct world *w,size_t *count) {
     size_t n=0;
     for (struct md_cgroup_member *m=w->members;m;m=m->next) if (m->tid) ++n;
@@ -247,16 +259,23 @@ static int usage_sample(struct world *w,int cpu,int memory) {
     cpu=cpu && (!w->sampled_cpu || ns-w->sampled_cpu>=100000000);
     memory=memory && (!w->sampled_memory || ns-w->sampled_memory>=100000000);
     if (!cpu && !memory) return 0;
+    if (cpu) {
+        atomic_store_explicit(&w->accounting,1,memory_order_relaxed);
+        for (struct md_cgroup_member *m=w->members;m;m=m->next) {
+            int error=task_sample(m);
+            if (error) return error;
+        }
+        w->sampled_cpu=ns;
+    }
+    if (!memory) return 0;
     size_t count;
     int error=members_ordered(w,&count); if (error) return error;
-    if (cpu) atomic_store_explicit(&w->accounting,1,memory_order_relaxed);
-    for (struct group *g=memory ? w->views[0]->groups : NULL;g;g=g->next)
+    for (struct group *g=w->views[0]->groups;g;g=g->next)
         g->usage.anon=g->usage.file=g->usage.shmem=g->usage.swap=0;
     pid_t sampled=0;
     for (size_t i=0;i<count;++i) {
         struct md_cgroup_member *m=w->sample[i];
-        if (cpu) { error=task_sample(m); if (error) return error; }
-        if (!memory || m->accounted_exit || m->tgid==sampled) continue;
+        if (m->accounted_exit || m->tgid==sampled) continue;
         struct md_cgroup_usage usage;
         error=md_cgroup_memory_sample(m->tgid,m->tid,&usage);
         if (error==-ENOENT || error==-ESRCH) continue;
@@ -267,12 +286,11 @@ static int usage_sample(struct world *w,int cpu,int memory) {
             g->usage.shmem+=usage.shmem; g->usage.swap+=usage.swap;
         }
     }
-    for (struct group *g=memory ? w->views[0]->groups : NULL;g;g=g->next) {
+    for (struct group *g=w->views[0]->groups;g;g=g->next) {
         uint64_t current=g->usage.anon+g->usage.file+g->usage.shmem;
         if (current>g->usage.peak) g->usage.peak=current;
     }
-    if (cpu) w->sampled_cpu=ns;
-    if (memory) w->sampled_memory=ns;
+    w->sampled_memory=ns;
     return 0;
 }
 int md_cgroup_cpu_usage(struct md_cgroup_member *m,uint64_t *user,uint64_t *system) {
@@ -284,11 +302,11 @@ int md_cgroup_cpu_usage(struct md_cgroup_member *m,uint64_t *user,uint64_t *syst
     pthread_mutex_unlock(&w->lock);
     return error;
 }
-static void effective_sets(struct world *w,struct group *g,cpu_set_t *cpus,cpu_set_t *mems) {
-    *cpus=w->cpus; *mems=w->mems;
+static void effective_set(struct world *w,struct group *g,int cpu,cpu_set_t *out) {
+    *out=cpu ? w->cpus : w->mems;
     for (;g;g=g->parent) {
-        if (CPU_COUNT(&g->policy.cpus)) CPU_AND(cpus,cpus,&g->policy.cpus);
-        if (CPU_COUNT(&g->policy.mems)) CPU_AND(mems,mems,&g->policy.mems);
+        const cpu_set_t *mask=cpu ? &g->policy.cpus : &g->policy.mems;
+        if (CPU_COUNT(mask)) CPU_AND(out,out,mask);
     }
 }
 static struct group *namespace_root(const struct md_cgroup_namespace *ns,const struct md_cgroup_view *v) {
@@ -304,7 +322,7 @@ static unsigned event_slot(unsigned file) {
 }
 static void control_event(struct md_cgroup_view *v,struct group *g,unsigned file,unsigned mask) {
     unsigned slot=event_slot(file);
-    ++g->events[slot].generation;
+    md_control_changes_publish(&g->events[slot].changes);
     if (v->events) md_watch_source_emit(v->events,g->events[slot].id,mask,0,NULL,0);
 }
 static void group_event(struct md_cgroup_view *v,struct group *g,unsigned mask) {
@@ -358,8 +376,46 @@ static void freezer_changed(struct world *w) {
     atomic_fetch_add_explicit(&w->freezer_generation,1,memory_order_release);
     if (w->freezer_wakeup) md_resource_wakeup_signal(w->freezer_wakeup);
 }
-uint64_t md_cgroup_freezer_generation(const struct md_cgroup_member *m) {
-    return m ? atomic_load_explicit(&m->world->freezer_generation,memory_order_acquire) : 0;
+static void freezer_set(struct md_cgroup_view *v,struct group *group,int requested,
+        struct md_resource_wakeup *wakeup) {
+    if (group->freeze==requested) return;
+    struct world *w=v->world;
+    group->freeze=requested;
+    if (requested) ++w->freezer_requests;
+    else --w->freezer_requests;
+    /* A removed group has no members or descendants. A request hidden by
+     * an ancestor only matters when that ancestor eventually thaws. */
+    if (group->removed) {
+        if (!w->freezer_requests) freezer_changed(w);
+        return;
+    }
+    if (group->parent && group->parent->effective_freeze) return;
+    if (!w->freezer_wakeup) w->freezer_wakeup=md_resource_wakeup_retain(wakeup);
+    for (struct group *g=v->groups;g;g=g->next) {
+        if (g->removed || g->effective_freeze==requested) continue;
+        int effective=w->freezer_requests && freezing(g);
+        if (g->effective_freeze==effective) continue;
+        g->effective_freeze=effective;
+        frozen_event(v,g);
+    }
+    for (struct md_cgroup_member *m=w->members;m;m=m->next) {
+        struct group *g=m->groups[UNIFIED];
+        if (g && atomic_load_explicit(&m->freezing,memory_order_relaxed)!=g->effective_freeze)
+            atomic_store_explicit(&m->freezing,g->effective_freeze,memory_order_release);
+    }
+    freezer_changed(w);
+}
+int md_cgroup_freezer_update(const struct md_cgroup_member *m,uint64_t *generation,int *enabled) {
+    if (!m) return 0;
+    struct world *w=m->world;
+    if (*generation==atomic_load_explicit(&w->freezer_generation,memory_order_acquire)) return 0;
+    /* A vacant frozen group still gates new members. Pair the count with
+     * the generation under the writer lock only on a real transition. */
+    pthread_mutex_lock(&w->lock);
+    *generation=atomic_load_explicit(&w->freezer_generation,memory_order_relaxed);
+    *enabled=w->freezer_requests!=0;
+    pthread_mutex_unlock(&w->lock);
+    return 1;
 }
 int md_cgroup_member_freezing(const struct md_cgroup_member *m) {
     return m && atomic_load_explicit(&m->freezing,memory_order_acquire);
@@ -384,13 +440,7 @@ static void membership_change(struct md_cgroup_view *v,struct group *old,struct 
     if (old) --old->direct;
     if (next) ++next->direct;
     v->world->sampled_cpu=v->world->sampled_memory=0;
-    struct group *common=old;
-    while (common) {
-        struct group *at=next;
-        while (at && at!=common) at=at->parent;
-        if (at) break;
-        common=common->parent;
-    }
+    struct group *common=common_ancestor(old,next);
     for (struct group *g=old;g!=common;g=g->parent) {
         if (stopped) --g->stopped;
         if (!--g->populated) group_event(v,g,IN_MODIFY);
@@ -471,22 +521,30 @@ struct md_cgroup_member *md_cgroup_member_new(void) {
     atomic_init(&m->refs,1); atomic_init(&m->freezing,0); atomic_init(&m->stopped,0);
     m->world=w; w->members=m; return m;
 }
+/* The caller holds the hierarchy lock and has admitted the destination.
+ * No charge is taken until every fallible membership allocation is done. */
+static int member_reserve(struct md_cgroup_member *m,const struct md_cgroup_member *parent,
+        struct group *destination) {
+    int r=named_copy(&m->named,parent->named);
+    if (r) return r;
+    r=pids_reserve(parent->world,destination);
+    if (r) { named_free(m->named); return r; }
+    atomic_init(&m->refs,1); m->world=retain(parent->world);
+    m->reserved=m->charged=1;
+    memcpy(m->groups,parent->groups,sizeof(m->groups)); m->groups[UNIFIED]=destination;
+    atomic_init(&m->freezing,destination && destination->effective_freeze);
+    atomic_init(&m->stopped,0);
+    m->next=m->world->members; m->world->members=m;
+    return 0;
+}
 struct md_cgroup_member *md_cgroup_member_fork(struct md_cgroup_member *old) {
     if (!old) return NULL;
     struct md_cgroup_member *m=calloc(1,sizeof(*m)); if (!m) return NULL;
-    atomic_init(&m->refs,1); m->world=retain(old->world);
-    pthread_mutex_lock(&m->world->lock);
-    int r=named_copy(&m->named,old->named);
-    if (!r) r=pids_reserve(m->world,old->groups[0]);
-    if (r) {
-        pthread_mutex_unlock(&m->world->lock); named_free(m->named); release(m->world); free(m); errno=-r; return NULL;
-    }
-    m->reserved=m->charged=1;
-    memcpy(m->groups,old->groups,sizeof(m->groups));
-    atomic_init(&m->freezing,freezing(m->groups[0]));
-    atomic_init(&m->stopped,0);
-    m->next=m->world->members; m->world->members=m;
-    pthread_mutex_unlock(&m->world->lock); return m;
+    pthread_mutex_lock(&old->world->lock);
+    int r=member_reserve(m,old,old->groups[UNIFIED]);
+    pthread_mutex_unlock(&old->world->lock);
+    if (r) { free(m); errno=-r; return NULL; }
+    return m;
 }
 struct md_cgroup_member *md_cgroup_member_retain(struct md_cgroup_member *m) {
     if (m) atomic_fetch_add(&m->refs,1);
@@ -540,15 +598,12 @@ static int enabled(const struct group *g,unsigned file) {
     return !c->controller || ((g->parent || c->root) && (available(g)&c->controller));
 }
 static int control_create(struct group *g,unsigned i) {
-    int fd=openat(g->fd,control(i)->name,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
-    if (fd<0) return -errno;
-    int error=fstat(fd,&g->files[i]) ? -errno : 0; close(fd);
+    int error=md_private_carrier(g->fd,control(i)->name,S_IFREG,NULL,&g->files[i]);
     if (!error) {
         g->files[i].st_mode=S_IFREG|control(i)->mode;
         g->files[i].st_uid=g->uid; g->files[i].st_gid=g->gid;
         g->files[i].st_size=g->files[i].st_blocks=0;
     }
-    if (error) unlinkat(g->fd,control(i)->name,0);
     return error;
 }
 static int populate(struct md_cgroup_view *v,struct group *g) {
@@ -556,7 +611,7 @@ static int populate(struct md_cgroup_view *v,struct group *g) {
     for (unsigned i=0;i<EVENT_FILES;++i) g->events[i].id=++v->next_event_id;
     g->pids_max=UINT64_MAX;
     md_cgroup_policy_init(&g->policy);
-    g->effective_freeze=g->frozen=freezing(g);
+    g->effective_freeze=g->frozen=g->parent && g->parent->effective_freeze;
     for (unsigned i=0;i<FILES;++i) if (control(i)->views&(1U<<v->kind)) {
         if ((i==RELEASE && g->parent) || !enabled(g,i)) continue;
         int error=control_create(g,i); if (error) return error;
@@ -851,6 +906,7 @@ int md_cgroup_rmdir(struct md_cgroup_view *v,int fd,const char *name,const struc
         if (unlinkat(fd,name,AT_REMOVEDIR)) r=-errno;
         else {
             g->removed=1;
+            freezer_set(v,g,0,NULL);
             if (g->threaded) --g->parent->threaded_children;
             for (unsigned i=0;i<EVENT_FILES;++i) control_event(v,g,event_files[i],IN_DELETE_SELF);
             clear_programs(g);
@@ -869,8 +925,8 @@ static void opened_release(void *ctx) {
         struct opened **link=&o->group->opened;
         while (*link!=o) link=&(*link)->next;
         *link=o->next;
+        if (o->observer.changes) md_control_observer_close(&o->observer);
         pthread_mutex_unlock(&o->view->world->lock);
-        md_watch_source_unsubscribe(o->listener);
         free(o->snapshot);
         md_cgroup_namespace_release(o->namespace); md_identity_release(&o->opener);
         md_fs_anchor_release(o->origin); md_cgroup_release(o->view); free(o);
@@ -888,8 +944,7 @@ static int opened_stat(void *ctx,struct stat *st) {
 static int attach_allowed(struct md_cgroup_view *v,struct group *source,struct group *target,
         const struct md_identity *id,const struct md_cgroup_namespace *ns) {
     if (v->kind!=UNIFIED) return 0;
-    struct group *common=source;
-    while (common && !below(target,common)) common=common->parent;
+    struct group *common=common_ancestor(source,target);
     int r=common ? md_file_permissions(&common->files[PROCS],W_OK,id) : -EXDEV;
     struct group *boundary=ns->roots[0] ? ns->roots[0] : v->root;
     if (!r && (v->options&NS_DELEGATE)
@@ -917,16 +972,10 @@ int md_cgroup_member_clone(struct md_cgroup_member *parent,struct md_fs_anchor *
         : md_file_permissions(&g->files[PROCS],W_OK,id);
     if (!r) r=attach_allowed(v,parent->groups[0],g,id,ns);
     if (!r && thread && resource_domain(parent->groups[0])!=resource_domain(g)) r=-EOPNOTSUPP;
-    if (!r) r=named_copy(&m->named,parent->named);
-    if (!r) r=pids_reserve(v->world,g);
-    if (!r) {
-        atomic_init(&m->refs,1); m->world=retain(v->world); m->reserved=m->charged=1;
-        memcpy(m->groups,parent->groups,sizeof(m->groups)); m->groups[0]=g;
-        atomic_init(&m->freezing,freezing(g)); atomic_init(&m->stopped,0);
-        m->next=v->world->members; v->world->members=m; *out=m;
-    }
+    if (!r) r=member_reserve(m,parent,g);
     pthread_mutex_unlock(&v->world->lock);
-    if (r) { named_free(m->named); free(m); }
+    if (r) free(m);
+    else *out=m;
     return r;
 }
 static int remove_controls(struct md_cgroup_view *v,struct group *g,unsigned removed) {
@@ -1075,15 +1124,18 @@ static long control_read(void *ctx,const struct md_control_actor *actor,void *da
             error=usage_sample(v->world,resource==MD_CG_CPU_STAT || resource==MD_CG_MEMORY_STAT,
                 resource!=MD_CG_CPU_STAT);
         if (!error) {
-            cpu_set_t cpus,mems; effective_sets(v->world,o->group,&cpus,&mems);
-            md_cgroup_resource_text(stream,&o->group->policy,resource,&o->group->usage,&cpus,&mems);
+            cpu_set_t mask;
+            int cpu=resource==MD_CG_CPUSET_CPUS_EFFECTIVE;
+            int effective=cpu || resource==MD_CG_CPUSET_MEMS_EFFECTIVE;
+            if (effective) effective_set(v->world,o->group,cpu,&mask);
+            md_cgroup_resource_text(stream,&o->group->policy,resource,&o->group->usage,effective ? &mask : NULL);
         }
         break;
     }
     if (ferror(stream)) error=-EIO;
     if (fclose(stream) && !error) error=-errno;
-    if (!error && event_slot(o->file)<EVENT_FILES && !offset && size) {
-        o->observed=o->group->events[event_slot(o->file)].generation; o->sampled=1;
+    if (!error && o->observer.changes && !offset && size) {
+        o->observed=o->observer.changes->generation; o->sampled=1;
     }
     long result=error ? error : read_slice(text,length,data,size,offset);
     if (!error && o->file>=BASE_FILES) {
@@ -1132,19 +1184,24 @@ static long control_write(void *ctx,const struct md_control_actor *actor,const v
             for (struct md_cgroup_member *m=v->world->members;m && !r;m=m->next)
                 if (m==target || (o->file==PROCS && m->tid && m->tgid==target->tgid)) r=task_sample(m);
         if (r) break;
+        int changed=0;
         for (struct md_cgroup_member *m=v->world->members;m;m=m->next)
             if (m==target || (o->file==PROCS && m->tid && m->tgid==target->tgid)) {
                 struct group **slot=member_group(m,v);
-                if (v->kind==UNIFIED && m->charged && *slot!=o->group) {
+                if (*slot==o->group) continue;
+                if (v->kind==UNIFIED && m->charged) {
                     pids_uncharge(m);
                     for (struct group *g=o->group;g;g=g->parent) ++g->pids_charged;
                     m->charged=1;
                 }
                 if (m->tid) membership_change(v,*slot,o->group,m->stopped);
+                if (v->kind==UNIFIED && (*slot)->effective_freeze!=o->group->effective_freeze) {
+                    m->freezing=o->group->effective_freeze;
+                    changed=1;
+                }
                 *slot=o->group;
-                if (v->kind==UNIFIED) m->freezing=freezing(o->group);
             }
-        if (v->kind==UNIFIED && md_cgroup_freezer_generation(target)) freezer_changed(v->world);
+        if (changed) freezer_changed(v->world);
         break;
     }
     case SUBTREE: r=subtree_write(v,o->group,text); break;
@@ -1161,16 +1218,7 @@ static long control_write(void *ctx,const struct md_control_actor *actor,const v
     case FREEZE:
         if (strcmp(text,"0") && strcmp(text,"1")) { r=-EINVAL; break; }
         if (!o->group->parent && text[0]=='1') { r=-EOPNOTSUPP; break; }
-        if (o->group->freeze==(text[0]=='1')) break;
-        if (!v->world->freezer_wakeup)
-            v->world->freezer_wakeup=md_resource_wakeup_retain(actor->wakeup);
-        o->group->freeze=text[0]=='1';
-        for (struct group *g=v->groups;g;g=g->next) {
-            g->effective_freeze=freezing(g); frozen_event(v,g);
-        }
-        for (struct md_cgroup_member *m=v->world->members;m;m=m->next)
-            m->freezing=m->groups[0] && m->groups[0]->effective_freeze;
-        freezer_changed(v->world);
+        freezer_set(v,o->group,text[0]=='1',actor->wakeup);
         break;
     case NOTIFY: r=strcmp(text,"0") ? -EOPNOTSUPP : 0; break;
     case RELEASE: r=n ? -EOPNOTSUPP : 0; break;
@@ -1178,8 +1226,12 @@ static long control_write(void *ctx,const struct md_control_actor *actor,const v
     case DENY: r=-EOPNOTSUPP; break;
     default:
         if (o->file<BASE_FILES) { r=-EACCES; break; }
-        cpu_set_t cpus,mems; effective_sets(v->world,o->group->parent,&cpus,&mems);
-        r=md_cgroup_policy_write(&o->group->policy,o->file-BASE_FILES,text,&cpus,&mems);
+        unsigned resource=o->file-BASE_FILES;
+        cpu_set_t mask;
+        int cpu=resource==MD_CG_CPUSET_CPUS;
+        int cpuset=cpu || resource==MD_CG_CPUSET_MEMS;
+        if (cpuset) effective_set(v->world,o->group->parent,cpu,&mask);
+        r=md_cgroup_policy_write(&o->group->policy,resource,text,cpuset ? &mask : NULL);
         break;
     }
     pthread_mutex_unlock(&v->world->lock); return r ? r : (long)size;
@@ -1187,28 +1239,21 @@ static long control_write(void *ctx,const struct md_control_actor *actor,const v
 static int events_poll_descriptor(void *ctx,int *descriptor) {
     struct opened *o=ctx; struct md_cgroup_view *v=o->view;
     pthread_mutex_lock(&v->world->lock);
-    int r=0;
-    if (!o->listener) {
-        if (!v->events) r=md_watch_source_new(&v->events);
-        if (!r) r=md_watch_source_subscribe(v->events,&o->listener);
-        struct md_watch_interest *interest; uint64_t sequence;
-        if (!r) r=md_watch_listener_admit(o->listener,o->group->events[event_slot(o->file)].id,
-            IN_MODIFY|IN_DELETE_SELF,&interest,&sequence);
-        if (r) { md_watch_source_unsubscribe(o->listener); o->listener=NULL; }
-    }
-    *descriptor=r ? -1 : md_watch_listener_descriptor(o->listener);
-    pthread_mutex_unlock(&v->world->lock); return r;
+    int fd=md_control_observer_watch(&o->observer);
+    pthread_mutex_unlock(&v->world->lock);
+    *descriptor=fd<0 ? -1 : fd;
+    return fd<0 ? fd : 0;
 }
 static long events_poll(void *ctx) {
     struct opened *o=ctx;
     pthread_mutex_lock(&o->view->world->lock);
-    struct md_watch_event event;
-    if (o->listener) while (md_watch_listener_next(o->listener,&event)) {}
+    /* Poll consumes the wake, but only a read samples the control's value. */
+    int error=md_control_observer_poll(&o->observer);
     long result=POLLIN|POLLRDNORM;
     /* Like kernfs, a new OFD is ready until its first read samples the state. */
-    if (!o->sampled || o->observed!=o->group->events[event_slot(o->file)].generation) result|=POLLPRI|POLLERR;
+    if (!o->sampled || o->observed!=o->observer.changes->generation) result|=POLLPRI|POLLERR;
     if (retired(o)) result|=POLLHUP|POLLERR;
-    pthread_mutex_unlock(&o->view->world->lock); return result;
+    pthread_mutex_unlock(&o->view->world->lock); return error<0 ? error : result;
 }
 int md_cgroup_watch(struct md_cgroup_view *v,struct md_inode_store *store,
         int instance,int object,unsigned flags) {
@@ -1257,16 +1302,18 @@ int md_cgroup_open(struct md_cgroup_view *v,int fd,int flags,const struct md_ide
                 o->stat=g->files[file];
                 o->next=g->opened; g->opened=o;
                 o->origin=md_fs_anchor_retain(origin);
-                *out=&ops[event_slot(file)<EVENT_FILES ? 2 : md_cgroup_legacy(v)]; *context=o;
+                unsigned slot=event_slot(file);
+                if (slot<EVENT_FILES) md_control_observer_open(&o->observer,&g->events[slot].changes);
+                *out=&ops[slot<EVENT_FILES ? 2 : md_cgroup_legacy(v)]; *context=o;
             }
         }
     }
     pthread_mutex_unlock(&v->world->lock); return r;
 }
 static int group_path(struct group *g,struct group *root,char *text,size_t size) {
-    struct group *common=root;
+    struct group *common=common_ancestor(g,root);
     size_t up=0;
-    while (common && !below(g,common)) { common=common->parent; ++up; }
+    for (struct group *at=root;at!=common;at=at->parent) ++up;
     size_t length=up*3;
     if (length>=size) return -ENAMETOOLONG;
     for (struct group *at=g;at && at!=common;at=at->parent) {

@@ -78,6 +78,7 @@ extern unsigned live, total, images, signals, copy_faults, fstat_failures;
 extern unsigned calls;
 extern struct denial denials[64];
 extern int result, signal_fd;
+extern int shm_residency_fd;
 extern int listener;
 int startup_listener(pid_t pid,int offered,int *peer);
 extern int split_fd_delivery;
@@ -114,9 +115,6 @@ static inline int effective_filter(const struct thread *t) {
 }
 static inline int entry_needs_policy(const struct thread *t) {
     return launch_original_entry || t->seccomp.guest_filter_count;
-}
-static inline int filter_chain_captured(const struct thread *t) {
-    return !launch_kernel_filtered && t->seccomp.policy;
 }
 extern uid_t native_uid;
 extern int virtual_identity;

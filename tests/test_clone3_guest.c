@@ -4,7 +4,7 @@
 #include <linux/sched.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
-#include <linux/futex.h>
+#include "kernel_clone.h"
 #include <stdatomic.h>
 #include <stddef.h>
 #include <signal.h>
@@ -53,17 +53,6 @@ static void on_stack_tls(void) {
      * exit trampoline without calling libc or accessing errno. */
     atomic_store_explicit(&observed_tls,value,memory_order_release);
 }
-static void thread_reaped(int *tid,long child) {
-    /* EVENT_WAIT: kernel clear_child_tid releases the stack after thread exit;
-     * the process alarm bounds a missing wake or incorrect TID publication. */
-    for (;;) {
-        int value=__atomic_load_n(tid,__ATOMIC_ACQUIRE);
-        if (!value) break;
-        assert(value==child);
-        long result=syscall(SYS_futex,tid,FUTEX_WAIT,value,NULL,NULL,0);
-        assert(!result || (result==-1 && (errno==EAGAIN || errno==EINTR)));
-    }
-}
 static void stack_cases(void) {
     void *stack=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(stack!=MAP_FAILED);
@@ -81,15 +70,16 @@ static void stack_cases(void) {
     stack_child_ran=0;
     long child=clone_stack(&thread,sizeof(thread),on_stack);
     assert(child>0);
-    thread_reaped(&tid,child);
+    md_test_wait_tid(&tid,child);
     assert(atomic_load_explicit(&stack_child_ran,memory_order_acquire));
     unsigned long parent_tls,current_tls;
     __asm__ volatile("mrs %0,tpidr_el0" : "=r"(parent_tls));
     thread.flags|=CLONE_SETTLS;
     thread.tls=(uintptr_t)stack+32768;
+    tid=-1;
     child=clone_stack(&thread,sizeof(thread),on_stack_tls);
     assert(child>0);
-    thread_reaped(&tid,child);
+    md_test_wait_tid(&tid,child);
     assert(atomic_load_explicit(&observed_tls,memory_order_acquire)==thread.tls);
     __asm__ volatile("mrs %0,tpidr_el0" : "=r"(current_tls));
     assert(parent_tls==current_tls);
@@ -196,6 +186,15 @@ static void denied_case(void) {
     }
     reaped(child);
 }
+static void check_pidfd_exit(int fd,pid_t child) {
+    assert(fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+    struct pollfd p={fd,POLLIN,0};
+    /* EVENT_WAIT: wait for this child to exit without consuming its status. */
+    assert(poll(&p,1,5000)==1 && (p.revents&POLLIN));
+    siginfo_t info={0};
+    assert(!waitid(P_PIDFD,fd,&info,WEXITED|WNOWAIT));
+    assert(info.si_pid==child && info.si_code==CLD_EXITED && info.si_status==0);
+}
 static void fork_case(unsigned long flags,int protected) {
     int parent=-1,child_tid=-1,pidfd=-1;
     struct clone_args args={.flags=flags,.exit_signal=SIGCHLD,
@@ -213,12 +212,7 @@ static void fork_case(unsigned long flags,int protected) {
     }
     if (flags&CLONE_PARENT_SETTID) assert(parent==child);
     if (flags&CLONE_PIDFD) {
-        assert(pidfd>=0 && (fcntl(pidfd,F_GETFD)&FD_CLOEXEC));
-        struct pollfd p={pidfd,POLLIN,0};
-        assert(poll(&p,1,5000)==1 && (p.revents&POLLIN));
-        siginfo_t info={0};
-        assert(!waitid(P_PIDFD,pidfd,&info,WEXITED|WNOWAIT));
-        assert(info.si_pid==child && info.si_status==0);
+        check_pidfd_exit(pidfd,child);
         assert(!close(pidfd));
     }
     reaped((pid_t)child);
@@ -250,16 +244,31 @@ static void selected_pid_cases(void) {
     a.flags&=~CLONE_SIGHAND;
     child=syscall(SYS_clone3,&a,sizeof(a));
     if (!child) { assert(syscall(SYS_getpid)==42); _exit(0); }
-    assert(child==42 && tid==42 && pidfd>=0);
-    struct pollfd p={pidfd,POLLIN,0};
-    assert(poll(&p,1,5000)==1);
+    assert(child==42 && tid==42);
+    check_pidfd_exit(pidfd,child);
     int retained=pidfd;
     assert(syscall(SYS_clone3,&a,sizeof(a))==-1 && errno==EEXIST);
     reaped(42);
+    /* Reuse the number, not the identity. Keep both pidfds open while
+     * the replacement is still alive and cannot have been reaped. */
+    int gate[2]; assert(!pipe2(gate,O_CLOEXEC));
+    tid=pidfd=-1;
     child=syscall(SYS_clone3,&a,sizeof(a));
-    if (!child) { assert(syscall(SYS_getpid)==42); _exit(0); }
-    assert(child==42 && pidfd!=retained);
-    reaped(42); close(pidfd); close(retained);
+    if (!child) {
+        assert(syscall(SYS_getpid)==42 && !close(gate[1]));
+        /* EVENT_WAIT: the parent releases the writer after checking both identities. */
+        char byte; assert(read(gate[0],&byte,1)==0 && !close(gate[0]));
+        _exit(0);
+    }
+    assert(child==42 && tid==42 && pidfd>=0 && pidfd!=retained);
+    assert(!close(gate[0]));
+    assert(syscall(SYS_pidfd_send_signal,retained,0,NULL,0)==-1 && errno==ESRCH);
+    assert(!syscall(SYS_pidfd_send_signal,pidfd,0,NULL,0));
+    siginfo_t info={0};
+    assert(waitid(P_PIDFD,retained,&info,WEXITED|WNOHANG)==-1 && errno==ECHILD);
+    assert(!close(gate[1]));
+    check_pidfd_exit(pidfd,child);
+    reaped(42); assert(!close(pidfd) && !close(retained));
     selected[0]=1; selected[1]=77; a.set_tid_size=2; a.flags=CLONE_NEWPID;
     child=syscall(SYS_clone3,&a,sizeof(a));
     if (!child) { assert(syscall(SYS_getpid)==1 && syscall(SYS_getppid)==0); _exit(0); }
@@ -281,9 +290,11 @@ static void cgroup_cases(void) {
     close(wrong[0]); close(wrong[1]);
     assert(syscall(SYS_clone3,&a,sizeof(a))==-1 && errno==EBADF);
     a.cgroup=(unsigned)target;
+    int pidfd;
+    a.flags|=CLONE_PIDFD; a.pidfd=(uintptr_t)&pidfd;
     for (int protected=0;protected<2;++protected) {
         int channel[2]; assert(!pipe(channel));
-        int pidfd=-1; a.flags|=CLONE_PIDFD; a.pidfd=(uintptr_t)&pidfd;
+        pidfd=-1;
         if (protected) a.flags|=CLONE_NEWCGROUP;
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         long child=syscall(SYS_clone3,&a,sizeof(a));
@@ -298,9 +309,10 @@ static void cgroup_cases(void) {
         }
         assert(child>0); close(channel[0]);
         assert(!syscall(SYS_pidfd_send_signal,pidfd,0,NULL,0));
-        int ns=ioctl(pidfd,0xff04,0); assert(ns>=0);
+        int ns=ioctl(pidfd,0xff04 /* PIDFD_GET_NET_NAMESPACE */,0); assert(ns>=0);
         struct stat own,peer;
-        assert(!stat("/proc/self/ns/net",&own) && !fstat(ns,&peer) && own.st_ino==peer.st_ino);
+        assert(!stat("/proc/self/ns/net",&own) && !fstat(ns,&peer)
+            && own.st_dev==peer.st_dev && own.st_ino==peer.st_ino);
         close(ns);
         pid_t filtered=fork(); assert(filtered>=0);
         if (!filtered) {

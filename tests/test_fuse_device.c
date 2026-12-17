@@ -13,6 +13,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,14 +67,26 @@ static void check_device(struct md_filesystem *fs) {
     assert(connection && !md_fuse_device_is_node(file));
     struct md_fuse_request *pending=NULL;
     struct fuse_in_header h={.opcode=FUSE_GETATTR,.nodeid=FUSE_ROOT_ID};
-    assert(!md_fuse_request_submit(connection,&h,NULL,0,0,0,NULL,&pending));
     struct fuse_in_header read;
-    assert(file.ops->read(file.context,NULL,&read,sizeof(read),0)==sizeof(read));
+    struct pollfd reader={.fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC),.events=POLLIN};
+    struct md_control_actor actor={.status_flags=O_NONBLOCK};
+    assert(!md_resource_wakeup_create(reader.fd,&actor.wakeup));
+    assert(file.ops->read(file.context,&actor,&read,sizeof(read),0)==-EAGAIN);
+    actor.status_flags=0; actor.read_nowait=1;
+    assert(file.ops->read(file.context,&actor,&read,sizeof(read),0)==-EAGAIN);
+    assert(!md_fuse_request_submit(connection,&h,NULL,0,0,0,NULL,&pending));
+    assert(!poll(&reader,1,0));
+    assert(file.ops->read(file.context,&actor,&read,sizeof(read),0)==sizeof(read));
     file.ops->read_commit(file.context,sizeof(read));
     struct fuse_out_header out={.len=sizeof(out),.unique=read.unique,.error=-ENOENT};
     assert(file.ops->write(file.context,NULL,&out,sizeof(out),0)==sizeof(out));
     assert(md_fuse_request_result(pending,NULL,0)==-ENOENT); md_fuse_request_release(pending);
+    actor.read_nowait=0;
+    assert(file.ops->read(file.context,&actor,&read,sizeof(read),0)==-EAGAIN);
+    assert(file.ops->read(file.context,NULL,&read,sizeof(read),0)==-EAGAIN);
     assert(!md_fuse_request_submit(connection,&h,NULL,0,0,0,NULL,&pending));
+    assert(poll(&reader,1,0)==1 && reader.revents==POLLIN);
+    md_resource_wakeup_release(actor.wakeup); close(reader.fd);
     md_control_file_release(file);
     assert(md_fuse_request_result(pending,NULL,0)==-ECONNABORTED);
     md_fuse_request_release(pending); md_fuse_connection_release(connection);
@@ -202,6 +216,12 @@ static void continuations(struct md_filesystem *fs) {
     assert(destroyed==1);
     result.error=MD_OPERATION_PENDING;
     assert(!md_fs_continuation_pending(NULL,&next,&result) && result.error==-EPROTO);
+    int fds[2]; assert(!pipe2(fds,O_CLOEXEC));
+    result=(struct md_fs_result){.error=MD_OPERATION_PENDING,.fd=fds[0],
+        .open_completion={.kind=MD_OPEN_PIPE,.control=fds[1]}};
+    assert(!md_fs_continuation_pending(NULL,&next,&result) && result.error==-EPROTO);
+    assert(result.fd<0 && !result.open_completion.kind);
+    for (unsigned i=0;i<2;++i) assert(fcntl(fds[i],F_GETFD)==-1 && errno==EBADF);
     result.error=-EINPROGRESS;
     assert(!md_fs_continuation_pending(NULL,&next,&result) && result.error==-EINPROGRESS);
     md_fs_context_end(&context);
@@ -225,7 +245,7 @@ static void sessions(void) {
         assert(md_fuse_session_new(c,&options,&identity,999,NULL,&duplicate)==-EBUSY && !duplicate);
         assert(md_fuse_session_ready(s)==0);
         struct { struct fuse_in_header header; uint32_t init[4]; } request;
-        assert(md_fuse_connection_read(c,&request,sizeof(request))==sizeof(request));
+        assert(md_fuse_connection_read(c,&request,sizeof(request),NULL)==sizeof(request));
         assert(request.header.opcode==FUSE_INIT && request.header.uid==123 && request.header.gid==456
             && request.header.pid==999 && request.init[0]==7 && request.init[1]==MD_FUSE_PROTOCOL_MINOR
             && !request.init[2] && request.init[3]==(FUSE_ATOMIC_O_TRUNC|FUSE_SPLICE_READ|FUSE_SPLICE_WRITE|FUSE_SPLICE_MOVE));
@@ -246,10 +266,10 @@ static void sessions(void) {
             assert(md_fuse_session_request(s,&other,999,FUSE_GETATTR,1,NULL,0,0,0,NULL,&r)==-EACCES && !r);
             md_identity_release(&other);
             assert(!md_fuse_session_request(s,&identity,999,FUSE_GETATTR,1,NULL,0,0,0,NULL,&r));
-            md_fuse_session_release(s); s=NULL;
+            md_fuse_session_destroy(s); s=NULL;
             assert(md_fuse_request_result(r,NULL,0)==-ECONNABORTED); md_fuse_request_release(r);
         }
-        md_fuse_session_release(s); md_fuse_connection_release(c); md_identity_release(&identity);
+        md_fuse_session_destroy(s); md_fuse_connection_release(c); md_identity_release(&identity);
     }
 }
 static _Thread_local unsigned *device_reopens;

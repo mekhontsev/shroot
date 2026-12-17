@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "cli_library.h"
-#include "attachment_option.h"
+#include "command_output.h"
+#include "file_query.h"
+#include "launch_options.h"
 #include "launch_usage.h"
 #include <errno.h>
 #include <limits.h>
@@ -13,21 +15,27 @@
 #include <sys/signalfd.h>
 #include <unistd.h>
 
-int cli_launch(shroot_store *store, shroot_library *library, const char *name,
+/* Grow only repeatable options present before "--". Guest argv is borrowed
+ * unchanged and can be much larger than the launch configuration. */
+struct option_list { void *items; size_t count,capacity; };
+static int option_append(struct option_list *list,const void *value,size_t width) {
+    if (list->count+1>=list->capacity) {
+        size_t capacity=list->capacity ? 2*list->capacity : 8;
+        void *items=realloc(list->items,capacity*width);
+        if (!items) return -ENOMEM;
+        list->items=items; list->capacity=capacity;
+    }
+    char *item=(char *)list->items+list->count++*width;
+    memcpy(item,value,width);
+    memset(item+width,0,width);
+    return 0;
+}
+int cli_launch(const struct cli_context *cli, shroot_store *store, shroot_library *library, const char *name,
         enum shroot_launch_kind kind, int argc, char **argv, shroot_job **out) {
     struct shroot_launch_options options = {.kind=kind};
-    const char **env = calloc((size_t)argc + 1, sizeof(*env));
-    const char **dns = calloc((size_t)argc + 1, sizeof(*dns));
-    const char **ports = calloc((size_t)argc + 1, sizeof(*ports));
-    const char **subnets = calloc((size_t)argc + 1, sizeof(*subnets));
-    const char **gateways = calloc((size_t)argc + 1, sizeof(*gateways));
-    struct shroot_bind *binds = calloc((size_t)argc + 1, sizeof(*binds));
-    struct shroot_socket_route *routes = calloc((size_t)argc + 1, sizeof(*routes));
-    int *owners = calloc((size_t)argc + 1, sizeof(*owners));
-    int r = env && dns && ports && subnets && gateways && binds && routes && owners ? 0 : -ENOMEM;
-    size_t env_count = 0, dns_count = 0, port_count = 0;
-    size_t subnet_count = 0, gateway_count = 0;
-    int at = 0;
+    enum { ENV,DNS,PORTS,SUBNETS,GATEWAYS,BINDS,ROUTES,OWNERS,LISTS };
+    struct option_list lists[LISTS]={0};
+    int at = 0, r=0;
     while (!r && at < argc && strcmp(argv[at], "--")) {
         const char *name = argv[at++];
         if (!strcmp(name, "--statistics")) { options.flags |= SHROOT_STATISTICS; continue; }
@@ -36,32 +44,30 @@ int cli_launch(shroot_store *store, shroot_library *library, const char *name,
         int bind_kind = md_attachment_kind(name);
         if (bind_kind >= 0) {
             if (at + 1 >= argc) { r = -EINVAL; break; }
-            binds[options.bind_count++] = (struct shroot_bind){bind_kind, argv[at], argv[at+1]};
+            struct shroot_bind bind={bind_kind,argv[at],argv[at+1]};
+            r=option_append(&lists[BINDS],&bind,sizeof(bind));
             at += 2; continue;
         }
-        const char *route_names[] = {"--socket-path", "--socket-abstract", "--socket-resource-path", "--socket-resource-abstract"};
-        int multiple = 0;
-        for (int i = 0; i < 4; ++i) {
-            if (strcmp(name, route_names[i])) continue;
-            multiple = 1;
+        int route_kind=md_socket_kind(name);
+        if (route_kind>=0) {
             if (at + 1 >= argc) { r = -EINVAL; break; }
-            routes[options.route_count++] = (struct shroot_socket_route){i, argv[at], argv[at+1]};
-            at += 2; break;
+            struct shroot_socket_route route={route_kind,argv[at],argv[at+1]};
+            r=option_append(&lists[ROUTES],&route,sizeof(route));
+            at+=2; continue;
         }
-        if (multiple) continue;
         if (at >= argc) { r = -EINVAL; break; }
         const char *value = argv[at++];
-        if (!strcmp(name, "--env")) env[env_count++] = value;
+        if (!strcmp(name, "--env")) r=option_append(&lists[ENV],&value,sizeof(value));
         else if (!strcmp(name, "--owner-fd")) {
-            char *end; errno = 0;
-            long fd = strtol(value, &end, 10);
-            if (errno || !*value || *end || fd < 3 || fd > INT_MAX) r = -EINVAL;
-            else owners[options.owner_fd_count++] = (int)fd;
+            int fd=md_owner_fd(value);
+            if (fd<0) r=fd;
+            else if (fd == cli->signal_fd) r = -EBADF;
+            else r=option_append(&lists[OWNERS],&fd,sizeof(fd));
         }
-        else if (!strcmp(name, "--dns")) dns[dns_count++] = value;
-        else if (!strcmp(name, "-p") || !strcmp(name, "--publish")) ports[port_count++] = value;
-        else if (!strcmp(name, "--subnet")) subnets[subnet_count++] = value;
-        else if (!strcmp(name, "--gateway")) gateways[gateway_count++] = value;
+        else if (!strcmp(name, "--dns")) r=option_append(&lists[DNS],&value,sizeof(value));
+        else if (!strcmp(name, "-p") || !strcmp(name, "--publish")) r=option_append(&lists[PORTS],&value,sizeof(value));
+        else if (!strcmp(name, "--subnet")) r=option_append(&lists[SUBNETS],&value,sizeof(value));
+        else if (!strcmp(name, "--gateway")) r=option_append(&lists[GATEWAYS],&value,sizeof(value));
         else {
             struct { const char *name; const char **value; } scalars[] = {
                 {"--user", &options.user}, {"--cwd", &options.cwd}, {"--entrypoint", &options.entrypoint},
@@ -78,14 +84,17 @@ int cli_launch(shroot_store *store, shroot_library *library, const char *name,
     }
     if (at < argc && !strcmp(argv[at], "--")) ++at;
     options.arguments = (const char *const *)(argv + at);
-    options.environment = env; options.dns = dns; options.ports = ports;
-    options.subnets = subnets; options.gateways = gateways;
-    options.binds = binds; options.routes = routes;
-    options.owner_fds = owners;
+    options.environment=lists[ENV].items; options.dns=lists[DNS].items; options.ports=lists[PORTS].items;
+    options.subnets=lists[SUBNETS].items; options.gateways=lists[GATEWAYS].items;
+    options.binds=lists[BINDS].items; options.bind_count=lists[BINDS].count;
+    options.routes=lists[ROUTES].items; options.route_count=lists[ROUTES].count;
+    options.owner_fds=lists[OWNERS].items; options.owner_fd_count=lists[OWNERS].count;
     if (!r) r = library ? shroot_environment_launch(library,name,&options,NULL,out) : shroot_launch(store, &options, NULL, out);
-    free(env); free(dns); free(ports); free(subnets); free(gateways); free(binds); free(routes); free(owners); return r;
+    for (unsigned i=0;i<LISTS;++i) free(lists[i].items);
+    return r;
 }
-static int submit(shroot_context *context, int argc, char **argv, shroot_job **out) {
+static int submit(const struct cli_context *cli, int argc, char **argv, shroot_job **out) {
+    shroot_context *context = cli->runtime;
     if (!argc) return -EINVAL;
     const char *name = argv[0];
     if (argc == 1 && !strcmp(name, "format")) return shroot_storage_format(context, NULL, out);
@@ -125,23 +134,15 @@ static int submit(shroot_context *context, int argc, char **argv, shroot_job **o
     else if (argc == 3 && !strcmp(name, "backup")) r = shroot_backup(store, argv[2], NULL, out);
     else if (argc == 3 && !strcmp(name, "stop")) r = shroot_stop(store, argv[2], NULL, out);
     else if (argc >= 5 && !strcmp(name, "files")) {
-        char *end; unsigned long limit=strtoul(argv[3],&end,10);
-        struct shroot_file_group groups[64]; size_t count=0;
-        for (int start=4,i=start;i<=argc;++i) {
-            if (i<argc && strcmp(argv[i],"--next")) continue;
-            if (count==64 || i==start) { count=0; break; }
-            groups[count++]=(struct shroot_file_group){(const char *const *)(argv+start),(size_t)(i-start)};
-            start=i+1;
-        }
-        if (count && *argv[3] && !*end && limit<=131072 && (!strcmp(argv[2],"read") || !strcmp(argv[2],"list")))
-            r=shroot_query_files(store,!strcmp(argv[2],"read") ? SHROOT_READ_FILES : SHROOT_LIST_DIRECTORIES,
-                (unsigned)limit,groups,count,NULL,out);
+        struct md_file_query query;
+        r = md_file_query_parse(&query, argv[2], argv[3], argc - 4, argv + 4);
+        if (!r) r = shroot_query_files(store, query.kind, query.limit, query.groups, query.count, NULL, out);
     }
     else if (argc == 4 && !strcmp(name, "export-tree")) r = shroot_export_tree(store, argv[2], argv[3], NULL, out);
     else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--replace"))) && !strcmp(name, "resolver"))
         r = shroot_resolver(store, argv[2], argc == 4, NULL, out);
     else if (!strcmp(name, "run") || !strcmp(name, "exec") || !strcmp(name, "login"))
-        r = cli_launch(store, NULL, NULL, !strcmp(name, "run") ? SHROOT_RUN : !strcmp(name, "exec") ? SHROOT_EXEC : SHROOT_LOGIN, argc-2, argv+2, out);
+        r = cli_launch(cli, store, NULL, NULL, !strcmp(name, "run") ? SHROOT_RUN : !strcmp(name, "exec") ? SHROOT_EXEC : SHROOT_LOGIN, argc-2, argv+2, out);
     shroot_store_close(store); return r;
 }
 static int runtime_directory(char path[PATH_MAX]) {
@@ -196,7 +197,7 @@ static void usage(void) {
         "\nLaunching: a bare name selects an environment; use ./STORE or /path for a store.");
     launch_usage();
 }
-int main(int argc, char **argv) {
+static int cli_main(int argc, char **argv) {
     if (argc == 1) { usage(); return 2; }
     char runtime[PATH_MAX]; const char *directory = NULL, *parent = NULL, *library = NULL;
     int at = 1, r = 0;
@@ -228,39 +229,49 @@ int main(int argc, char **argv) {
     }
     if (!r && !directory) { r = runtime_directory(runtime); directory = runtime; }
     if (!r && argc-at == 1 && !strcmp(argv[at], "--probe")) r = probe_runtime(directory);
-    shroot_context *context = NULL;
-    if (!r) r = shroot_context_open(directory, &context);
+    struct cli_context cli = {.signal_fd = -1};
+    if (!r) r = shroot_context_open(directory, &cli.runtime);
     sigset_t mask;
     sigemptyset(&mask);
     const int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
     for (size_t i = 0; i < sizeof(signals)/sizeof(*signals); ++i) sigaddset(&mask, signals[i]);
     if (!r && sigprocmask(SIG_BLOCK, &mask, NULL)) r = -errno;
-    int signal_fd = r ? -1 : signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
-    if (!r && signal_fd < 0) r = -errno;
+    if (!r) {
+        cli.signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+        if (cli.signal_fd < 0) r = -errno;
+        else if (cli.signal_fd <= STDERR_FILENO) r = -EBADF;
+    }
     shroot_job *job = NULL;
     if (!r) r = library || cli_named_command(argc-at, argv+at)
-        ? cli_library_submit(context, library, argc-at, argv+at, &job)
-        : submit(context, argc-at, argv+at, &job);
+        ? cli_library_submit(&cli, library, argc-at, argv+at, &job)
+        : submit(&cli, argc-at, argv+at, &job);
     struct shroot_result result = {0};
     while (!r && job) {
         r = shroot_job_wait(job, 1, &result);
         if (r != -EAGAIN) break;
-        struct pollfd fds[] = {{shroot_job_fd(job), POLLIN, 0}, {signal_fd, POLLIN, 0}};
+        struct pollfd fds[] = {{shroot_job_fd(job), POLLIN, 0}, {cli.signal_fd, POLLIN, 0}};
         /* EVENT_WAIT: operation exit or CLI cancellation, without polling. */
         do { r = poll(fds, 2, -1); } while (r < 0 && errno == EINTR);
         if (r < 0) { r = -errno; break; }
         r = 0;
         struct signalfd_siginfo signal;
-        while (read(signal_fd, &signal, sizeof(signal)) == sizeof(signal))
+        while ((fds[1].revents & POLLIN) && read(cli.signal_fd, &signal, sizeof(signal)) == sizeof(signal))
             if (!r) r = shroot_job_signal(job, signal.ssi_signo);
     }
     if (job) {
         if (r) { shroot_job_cancel(job); shroot_job_wait(job, 0, &result); }
         shroot_job_close(job);
     }
-    if (signal_fd >= 0) close(signal_fd);
-    shroot_context_close(context);
+    if (cli.signal_fd >= 0) close(cli.signal_fd);
+    shroot_context_close(cli.runtime);
     if (r) { fprintf(stderr, "shroot: %s\n", strerror(-r)); return 125; }
     if (result.error) return 1;
     return result.signal ? 128 + result.signal : result.exit_code;
+}
+int main(int argc, char **argv) {
+    int status = cli_main(argc, argv);
+    if (status) return status;
+    int r = md_command_output();
+    if (r) fprintf(stderr, "shroot: stdout: %s\n", strerror(-r));
+    return r ? 125 : 0;
 }

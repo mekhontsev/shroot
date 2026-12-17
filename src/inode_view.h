@@ -10,7 +10,7 @@ int md_inode_view_create(struct md_inode_store *, enum md_filesystem_kind,
 int md_inode_view_validate(struct md_inode_store *);
 /* Called with the store transaction held. Only unleased projections are removed. */
 int mdi_views_collect(struct md_inode_store *);
-int mdi_views_busy(struct md_inode_store *);
+int mdi_views_drain(struct md_inode_store *);
 /* Requires the store's exclusive maintenance lease. */
 int mdi_views_maintain(struct md_inode_store *);
 #endif

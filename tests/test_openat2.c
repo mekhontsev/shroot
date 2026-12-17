@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "file_calls.h"
 #include "raw.h"
+#include "test_guest_copy.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +19,7 @@ static long open_how(const struct md_fs *fs, void *how, size_t size) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
+    md_test_guest_copy_init();
     struct md_fs fs = {0};
     assert(realpath(argv[1], fs.root));
     char path[PATH_MAX];

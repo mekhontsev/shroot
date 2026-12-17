@@ -1,6 +1,8 @@
 set(SHROOT_SQLITE bundled CACHE STRING "SQLite provider: bundled, system, or an existing CMake target")
-configure_file(${CMAKE_CURRENT_LIST_DIR}/sqlite-notice.txt
-    ${shroot_license_directory}/sqlite.txt COPYONLY)
+if(shroot_license_directory)
+    configure_file(${CMAKE_CURRENT_LIST_DIR}/sqlite-notice.txt
+        ${shroot_license_directory}/sqlite.txt COPYONLY)
+endif()
 if(SHROOT_SQLITE STREQUAL "bundled")
     include(FetchContent)
     FetchContent_Declare(shroot_sqlite
@@ -20,7 +22,11 @@ if(SHROOT_SQLITE STREQUAL "bundled")
     set(shroot_sqlite_target shroot-sqlite)
 elseif(SHROOT_SQLITE STREQUAL "system")
     find_package(SQLite3 3.37 REQUIRED)
-    set(shroot_sqlite_target SQLite::SQLite3)
+    if(TARGET SQLite3::SQLite3)
+        set(shroot_sqlite_target SQLite3::SQLite3)
+    else()
+        set(shroot_sqlite_target SQLite::SQLite3)
+    endif()
 elseif(TARGET "${SHROOT_SQLITE}")
     set(shroot_sqlite_target "${SHROOT_SQLITE}")
 else()

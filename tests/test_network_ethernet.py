@@ -414,20 +414,17 @@ def main():
     target = '/tmp/md-ethernet-' + suite.report['id']
     try:
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(suite.guest(args.store, '--user', '0:0', '--', '/bin/mkdir', target))
-        for entry in (0, 1):
-            suite.command(suite.guest(args.store, '--user', '0:0', '--network', 'bridge',
-                                     '--env', f'SHROOT_MACHINE_ENTRY={entry}', '--bind-ro', suite.base, target,
-                                     '--deadline-seconds', '60', '--', '/usr/bin/python3', target + '/test.py', '--guest'), timeout=80)
+        with suite.guest_directories(suite.guest(args.store, '--user', '0:0'), target):
+            for entry in (0, 1):
+                suite.command(suite.guest(args.store, '--user', '0:0', '--network', 'bridge',
+                                         '--env', f'SHROOT_MACHINE_ENTRY={entry}', '--bind-ro', suite.base, target,
+                                         '--deadline-seconds', '60', '--', '/usr/bin/python3', target + '/test.py', '--guest'), timeout=80)
         suite.report['passed'] = True
     finally:
         try:
-            suite.command(suite.guest(args.store, '--user', '0:0', '--', '/bin/rmdir', target))
+            suite.command(['rm', '-rf', suite.base], quiet=True)
         finally:
-            try:
-                suite.command(['rm', '-rf', suite.base], quiet=True)
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 if __name__ == '__main__':

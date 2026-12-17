@@ -1,5 +1,6 @@
 #ifndef MD_INODE_NATIVE_H
 #define MD_INODE_NATIVE_H
+#include "inode_xattr.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -39,8 +40,12 @@ int mdi_native_project(int fd, struct stat *, unsigned *acl);
 int mdi_native_project_proc(const char *proc_path,struct stat *);
 int mdi_native_project_named(int objects,const char *backing,struct stat *,unsigned *acl);
 int mdi_native_metadata(int fd, uint32_t uid, uint32_t gid, mode_t mode,bool persistent);
-int mdi_native_chown(int fd, uint32_t uid, uint32_t gid, mode_t mode,bool persistent);
+/* Mutations below consume the physical fstat from selecting this exact FD,
+ * not the mode projected into the guest. The caller retains the pin. */
+int mdi_native_setattr(int fd,const struct stat *,uint32_t uid,uint32_t gid,mode_t mode,
+        bool clear_capability,bool persistent);
 ssize_t mdi_native_attribute(int fd, int capability, void *, size_t);
+int mdi_native_attributes(int fd,const struct stat *,mdi_attribute_sink,void *);
 ssize_t mdi_native_attribute_named(int objects,const char *backing,const struct stat *,int capability,void *,size_t);
-int mdi_native_attribute_set(int fd, int capability, const void *, size_t, mode_t,bool persistent);
+int mdi_native_attribute_set(int fd,const struct stat *,int capability,const void *,size_t,mode_t,bool persistent);
 #endif

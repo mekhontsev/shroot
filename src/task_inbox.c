@@ -119,11 +119,11 @@ int md_task_inbox_advance(struct md_task_inbox *p,struct md_task_call *call) {
         return receive(p,call,data,p->client);
     }
     case RECEIVE: {
-        int count=md_fd_receipt_read(&data->receipt,1,&p->received);
+        error=md_fd_receipt_one(&data->receipt,&p->received);
         int valid=p->channel ? value==sizeof(data->token) && data->token==p->token
             : value==1 && data->receipt.byte=='f';
-        if (count!=1 || !valid) {
-            p->result=data->receipt.message.msg_flags&MSG_CTRUNC ? -EMFILE : -EPROTO;
+        if (error || !valid) {
+            p->result=error ? error : -EPROTO;
             break;
         }
         /* Only the one-shot socket occupies the first free slot. */

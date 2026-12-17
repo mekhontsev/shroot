@@ -3,6 +3,7 @@
 #include "image_oci.h"
 #include "image_io.h"
 #include "image_json.h"
+#include "image_tar_reader.h"
 #include <archive.h>
 #include <archive_entry.h>
 #include <errno.h>
@@ -15,39 +16,72 @@ void md_image_descriptor_free(struct md_image_descriptor *d) { free(d->media); m
 void md_image_oci_free(struct md_image_oci *o) {
     free(o->manifest); free(o->config); md_image_descriptor_free(&o->identity); memset(o, 0, sizeof(*o));
 }
-int md_image_descriptor_read(sqlite3 *db, const char *json, struct md_image_descriptor *d) {
+static int descriptor_read(sqlite3 *db, const char *json, struct md_image_descriptor *d) {
     memset(d, 0, sizeof(*d));
-    char *digest = NULL;
-    int r = md_json_string(db, json, "$.digest", &digest);
-    if (!r && !md_image_digest_valid(digest)) r = -EINVAL;
-    if (!r) memcpy(d->digest, digest, sizeof(d->digest));
-    free(digest);
-    if (!r) r = md_json_string(db, json, "$.mediaType", &d->media);
     sqlite3_stmt *q = NULL;
-    if (!r) r = md_json_query(db, json, "SELECT json_extract(?1,'$.size')", &q);
+    int r = md_json_query(db, json,
+        "SELECT json_extract(?1,'$.digest'),json_extract(?1,'$.mediaType'),json_extract(?1,'$.size') "
+        "WHERE json_type(?1,'$.digest')='text' AND json_type(?1,'$.mediaType')='text' "
+        "AND json_type(?1,'$.size')='integer'", &q);
+    if (!r && (sqlite3_step(q) != SQLITE_ROW || sqlite3_column_type(q, 2) != SQLITE_INTEGER)) r = -EINVAL;
     if (!r) {
-        if (sqlite3_step(q) != SQLITE_ROW || sqlite3_column_type(q, 0) != SQLITE_INTEGER
-                || sqlite3_column_int64(q, 0) < 0 || (uint64_t)sqlite3_column_int64(q, 0) > MD_IMAGE_MAX_BYTES) r = -EINVAL;
-        else d->size = (uint64_t)sqlite3_column_int64(q, 0);
+        const char *digest = (const char *)sqlite3_column_text(q, 0);
+        const char *media = (const char *)sqlite3_column_text(q, 1);
+        uint64_t size = (uint64_t)sqlite3_column_int64(q, 2);
+        if (!md_image_digest_valid(digest) || !media || size > MD_IMAGE_MAX_BYTES) r = -EINVAL;
+        else if (!(d->media = strdup(media))) r = -ENOMEM;
+        else { memcpy(d->digest, digest, sizeof(d->digest)); d->size = size; }
     }
     sqlite3_finalize(q);
-    if (r) md_image_descriptor_free(d);
     return r;
 }
-static int file_json(sqlite3 *db, int directory, const char *name, char **out) {
-    int fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return -errno;
-    int r = md_image_read(fd, 8*1024*1024, out);
-    close(fd);
-    if (!r) r = md_json_validate(db, *out, strlen(*out));
+int md_image_manifest_kind(const char *media, int *is_index) {
+    *is_index = !strcmp(media, "application/vnd.oci.image.index.v1+json")
+        || !strcmp(media, "application/vnd.docker.distribution.manifest.list.v2+json");
+    if (!*is_index && strcmp(media, "application/vnd.oci.image.manifest.v1+json")
+            && strcmp(media, "application/vnd.docker.distribution.manifest.v2+json")) return -ENOTSUP;
+    return 0;
+}
+void md_image_layers_close(struct md_image_layers *layers) {
+    sqlite3_finalize(layers->descriptors);
+    sqlite3_finalize(layers->diffs);
+    *layers = (struct md_image_layers){0};
+}
+int md_image_layers_open(sqlite3 *db, const char *manifest, const char *config,
+        size_t limit, struct md_image_layers *layers) {
+    *layers = (struct md_image_layers){0};
+    sqlite3_stmt *q = NULL;
+    int r = md_json_query(db, manifest,
+        "SELECT json_array_length(?1,'$.layers') WHERE json_type(?1,'$.layers')='array' "
+        "AND json_type(?2,'$.rootfs.diff_ids')='array' "
+        "AND json_array_length(?1,'$.layers')=json_array_length(?2,'$.rootfs.diff_ids')", &q);
+    if (!r && sqlite3_bind_text(q, 2, config, -1, SQLITE_STATIC) != SQLITE_OK) r = -ENOMEM;
+    if (!r && (sqlite3_step(q) != SQLITE_ROW || (uint64_t)sqlite3_column_int64(q, 0) > limit)) r = -EINVAL;
+    if (!r) layers->count = (size_t)sqlite3_column_int64(q, 0);
+    sqlite3_finalize(q);
+    /* Walk paired arrays in order. A join of two json_each cursors rescans
+     * the second array, and materializing diff_ids would impose exec limits. */
+    if (!r) r = md_json_query(db, manifest,
+        "SELECT CASE WHEN type='object' THEN value END FROM json_each(?1,'$.layers')", &layers->descriptors);
+    if (!r) r = md_json_query(db, config,
+        "SELECT CASE WHEN type='text' THEN value END FROM json_each(?1,'$.rootfs.diff_ids')", &layers->diffs);
+    if (r) md_image_layers_close(layers);
     return r;
+}
+int md_image_layers_next(struct md_image_layers *layers, struct md_image_descriptor *d, const char **diff) {
+    if (sqlite3_step(layers->descriptors) != SQLITE_ROW || sqlite3_step(layers->diffs) != SQLITE_ROW)
+        return -EINVAL;
+    const char *blob = (const char *)sqlite3_column_text(layers->descriptors, 0);
+    const char *id = (const char *)sqlite3_column_text(layers->diffs, 0);
+    if (!blob || !md_image_digest_valid(id)) return -EINVAL;
+    if (diff) *diff = id;
+    return descriptor_read(sqlite3_db_handle(layers->descriptors), blob, d);
 }
 static int blob_json(sqlite3 *db, int blobs, int scratch, const struct md_image_descriptor *d, char **out) {
-    if (d->size > 8*1024*1024) return -EFBIG;
+    if (d->size > MD_IMAGE_JSON_LIMIT) return -EFBIG;
     int fd = -1;
     int r = md_image_blob(blobs, scratch, d->digest, d->size, &fd);
-    if (!r) r = md_image_read(fd, 8*1024*1024, out);
-    if (!r) r = md_json_validate(db, *out, (size_t)d->size);
+    if (!r) r = md_json_read(db, fd, out);
     if (fd >= 0) close(fd);
     return r;
 }
@@ -81,28 +115,26 @@ int md_image_index_descriptor(sqlite3 *db, const char *json, const char *referen
         "AND (json_type(value,'$.platform') IS NULL OR "
         "(json_extract(value,'$.platform.os')='linux' AND json_extract(value,'$.platform.architecture')='arm64' "
         "AND coalesce(json_extract(value,'$.platform.variant'),'v8')='v8'))", &q);
-    if (!r && reference) sqlite3_bind_text(q, 2, reference, -1, SQLITE_STATIC);
-    char *selected = NULL;
+    if (!r && reference && sqlite3_bind_text(q, 2, reference, -1, SQLITE_STATIC) != SQLITE_OK) r = -ENOMEM;
     if (!r) {
         int rc = sqlite3_step(q);
         if (rc != SQLITE_ROW) r = rc == SQLITE_DONE ? -ENOENT : -EINVAL;
-        else if (!(selected = strdup((const char *)sqlite3_column_text(q, 0)))) r = -ENOMEM;
-        if (!r && sqlite3_step(q) != SQLITE_DONE) r = -ENOTUNIQ;
+        else r = descriptor_read(db, (const char *)sqlite3_column_text(q, 0), out);
+        if (!r && (rc = sqlite3_step(q)) != SQLITE_DONE) {
+            md_image_descriptor_free(out);
+            r = rc == SQLITE_ROW ? -ENOTUNIQ : -EINVAL;
+        }
     }
     sqlite3_finalize(q);
-    if (!r) r = md_image_descriptor_read(db, selected, out);
-    free(selected);
     return r;
 }
 static int select_manifest(sqlite3 *db, int blobs, int scratch, const char *json, const char *reference,
         unsigned depth, struct md_image_oci *out) {
-    if (depth > 4) return -ELOOP;
+    if (depth >= MD_IMAGE_MAX_MANIFEST_DEPTH) return -ELOOP;
     struct md_image_descriptor d = {0};
     int r=md_image_index_descriptor(db,json,reference,&d);
-    int index = !r && (!strcmp(d.media, "application/vnd.oci.image.index.v1+json")
-        || !strcmp(d.media, "application/vnd.docker.distribution.manifest.list.v2+json"));
-    if (!r && !index && strcmp(d.media, "application/vnd.oci.image.manifest.v1+json")
-            && strcmp(d.media, "application/vnd.docker.distribution.manifest.v2+json")) r = -ENOTSUP;
+    int index = 0;
+    if (!r) r = md_image_manifest_kind(d.media, &index);
     char *document = NULL;
     if (!r) r = blob_json(db, blobs, scratch, &d, &document);
     if (!r && index) r = select_manifest(db, blobs, scratch, document, NULL, depth+1, out);
@@ -116,10 +148,10 @@ int md_image_oci_read(sqlite3 *db, int layout, int blobs, int scratch, const cha
         struct md_image_oci *out) {
     memset(out, 0, sizeof(*out));
     char *json = NULL;
-    int r = file_json(db, layout, "oci-layout", &json);
+    int r = md_json_read_at(db, layout, "oci-layout", &json);
     if (!r) r = expect(db, json, "$.imageLayoutVersion", "1.0.0");
     free(json); json = NULL;
-    if (!r) r = file_json(db, layout, "index.json", &json);
+    if (!r) r = md_json_read_at(db, layout, "index.json", &json);
     if (!r) r = select_manifest(db, blobs, scratch, json, reference, 0, out);
     free(json);
     struct md_image_descriptor config = {0};
@@ -134,10 +166,11 @@ int md_image_config_descriptor(sqlite3 *db,const char *manifest,struct md_image_
     memset(config,0,sizeof(*config));
     int r=md_image_schema(db,manifest);
     sqlite3_stmt *q = NULL;
-    if (!r) r = md_json_query(db, manifest, "SELECT json_extract(?1,'$.config')", &q);
+    if (!r) r = md_json_query(db, manifest,
+        "SELECT json_extract(?1,'$.config') WHERE json_type(?1,'$.config')='object'", &q);
     if (!r) {
         if (sqlite3_step(q) != SQLITE_ROW || sqlite3_column_type(q, 0) != SQLITE_TEXT) r = -EINVAL;
-        else r = md_image_descriptor_read(db, (const char *)sqlite3_column_text(q, 0), config);
+        else r = descriptor_read(db, (const char *)sqlite3_column_text(q, 0), config);
     }
     sqlite3_finalize(q);
     if (!r && strcmp(config->media, "application/vnd.oci.image.config.v1+json")
@@ -153,7 +186,6 @@ int md_image_config_validate(sqlite3 *db,const char *config) {
 }
 int md_image_unpack(int blobs, int scratch, int private_blobs, const struct md_image_descriptor *d, const char *diff, int *out) {
     *out = -1;
-    if (!md_image_digest_valid(diff)) return -EINVAL;
     int filter;
     if (!strcmp(d->media, "application/vnd.oci.image.layer.v1.tar")) filter = ARCHIVE_FILTER_NONE;
     else if (!strcmp(d->media, "application/vnd.oci.image.layer.v1.tar+gzip")
@@ -167,7 +199,7 @@ int md_image_unpack(int blobs, int scratch, int private_blobs, const struct md_i
         else { *out=fd; return 0; }
     }
     struct archive *ar = NULL;
-    uint64_t size = 0;
+    char hash[65];
     if (!r && filter != ARCHIVE_FILTER_NONE) {
         ar = archive_read_new();
         if (!ar) r = -ENOMEM;
@@ -179,20 +211,11 @@ int md_image_unpack(int blobs, int scratch, int private_blobs, const struct md_i
         if (!r && archive_read_next_header(ar, &entry) != ARCHIVE_OK) r = -EBADMSG;
         if (!r && (archive_filter_count(ar) != 2 || archive_filter_code(ar, 0) != filter)) r = -EBADMSG;
         if (!r && (result=(int)md_host_temporary(scratch,".",0600))<0) r=result;
-        unsigned char buffer[65536];
-        while (!r) {
-            la_ssize_t n = archive_read_data(ar, buffer, sizeof(buffer));
-            if (n < 0) { r = -EBADMSG; break; }
-            if (!n) break;
-            if ((uint64_t)n > MD_IMAGE_MAX_BYTES-size) { r = -EFBIG; break; }
-            size += (uint64_t)n; r = md_image_write(result, buffer, (size_t)n);
-        }
+        if (!r) r = md_image_tar_inflate(ar, result, hash);
         if (!r && archive_read_next_header(ar, &entry) != ARCHIVE_EOF) r = -EBADMSG;
         if (ar && archive_read_close(ar) != ARCHIVE_OK && !r) r = -EBADMSG;
         if (ar) archive_read_free(ar);
     }
-    char hash[65];
-    if (!r) r = md_image_hash(result, size, hash);
     if (!r && strcmp(hash, diff + 7)) r = -EBADMSG;
     if (fd >= 0) close(fd);
     if (r && result >= 0) close(result);

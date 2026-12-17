@@ -28,12 +28,14 @@ static void release(void *context) {
     if (atomic_fetch_sub_explicit(&a->refs,1,memory_order_acq_rel)!=1) return;
     close(a->fd); md_device_events_release(a->events); free(a->path); free(a->subsystem); free(a);
 }
-static int metadata(void *context,struct stat *st) {
-    struct attribute *a=context;
-    if (fstat(a->fd,st)) return -errno;
+static int project(struct stat *st) {
     if (!st->st_nlink) return -ENODEV;
     st->st_uid=st->st_gid=0; st->st_mode=S_IFREG|0644;
-    st->st_size=4096; st->st_blocks=0; return 0;
+    st->st_size=st->st_blksize=getpagesize(); st->st_blocks=0; return 0;
+}
+static int metadata(void *context,struct stat *st) {
+    struct attribute *a=context;
+    return fstat(a->fd,st) ? -errno : project(st);
 }
 static int access_node(void *context,const struct md_identity *id,unsigned mode) {
     struct stat st; int error=metadata(context,&st);
@@ -109,20 +111,18 @@ static long write_node(void *context,const struct md_control_actor *actor,const 
 }
 static const struct md_control_file_ops operations={.retain=retain,.release=release,
     .stat=metadata,.access=access_node,.read=read_node,.write=write_node,.filesystem=SYSFS_MAGIC};
-int md_sysfs_uevent(struct md_provider_tree *tree,struct md_device_events *events,int fd,struct md_control_file *out) {
+int md_sysfs_uevent(struct md_provider_tree *tree,struct md_device_events *events,int fd,
+        const struct stat *selected,struct stat *st,unsigned flags,struct md_control_file *out) {
     if (!events || fd<0 || md_provider_tree_filesystem(tree)!=SYSFS_MAGIC) return 0;
-    struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    if (!S_ISREG(st.st_mode)) return 0;
-    int owned=md_provider_tree_private(tree,fd);
-    if (owned<=0) return owned;
+    if (selected) *st=*selected;
+    else if (fstat(fd,st)) return -errno;
+    if (!S_ISREG(st->st_mode)) return 0;
     char path[PATH_MAX];
-    int error=md_provider_tree_path(tree,fd,&st,path,sizeof(path));
-    if (error) return error;
+    int owned=md_provider_tree_upper(tree,fd,st,path,sizeof(path));
+    if (owned<=0) return owned;
     size_t length=strlen(path);
     if (strncmp(path,"/devices/",9) || length<16 || strcmp(path+length-7,"/uevent")) return 0;
-    path[length-6]=0;
-    if (length+sizeof("subsystem")>sizeof(path)) return -ENAMETOOLONG;
+    if (length-6+sizeof("subsystem")>sizeof(path)) return -ENAMETOOLONG;
     memcpy(path+length-6,"subsystem",sizeof("subsystem"));
     char subsystem[PATH_MAX];
     ssize_t n=readlinkat(md_provider_tree_root(tree),path+1,subsystem,sizeof(subsystem)-1);
@@ -131,6 +131,8 @@ int md_sysfs_uevent(struct md_provider_tree *tree,struct md_device_events *event
     subsystem[n]=0;
     char *name=strrchr(subsystem,'/'); name=name ? name+1 : subsystem;
     if (!*name || !strcmp(name,".") || !strcmp(name,"..")) return -EINVAL;
+    int error=project(st);
+    if (error || !out) return error ? error : 1;
     path[length-7]=0;
     struct attribute *a=calloc(1,sizeof(*a));
     if (!a) return -ENOMEM;
@@ -138,7 +140,10 @@ int md_sysfs_uevent(struct md_provider_tree *tree,struct md_device_events *event
     a->events=md_device_events_retain(events);
     a->path=strdup(path); a->subsystem=strdup(name);
     if (!a->path || !a->subsystem) error=-ENOMEM;
-    else { a->fd=md_open_pinned(fd,O_RDONLY|O_CLOEXEC); if (a->fd<0) error=a->fd; }
+    else {
+        a->fd=md_open_pinned(fd,((flags&O_PATH) ? O_PATH : O_RDONLY)|O_CLOEXEC);
+        if (a->fd<0) error=a->fd;
+    }
     if (error) { release(a); return error; }
     *out=(struct md_control_file){&operations,a}; return 1;
 }

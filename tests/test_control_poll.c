@@ -4,22 +4,17 @@
 #include "task_resources.h"
 #include "uts_namespace.h"
 #include "control_epoll.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned count=0;
-    for (struct dirent *entry;(entry=readdir(dir));) if (entry->d_name[0]!='.') ++count;
-    closedir(dir); return count;
-}
 static struct md_proc_file *open_sysctl(struct md_uts_namespace *uts,
         const struct md_identity *id,enum md_proc_file_kind kind) {
     struct md_control_file provider=md_proc_sysctl_new(kind,NULL,uts); assert(provider.ops);
@@ -41,7 +36,7 @@ static int interest(struct md_control_epoll *q,int fd,struct md_proc_file *f,
     return md_control_epoll_ctl(q,EPOLL_CTL_ADD,fd,md_proc_file_object(f),md_proc_file_control(f),&e,-1);
 }
 static void epoll_sysctl(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_identity id=md_identity_new(0,0);
     struct md_uts_namespace *uts=md_uts_namespace_new(); assert(uts);
     struct md_proc_file *a=open_sysctl(uts,&id,MD_PROC_FILE_HOSTNAME);
@@ -68,7 +63,7 @@ static void epoll_sysctl(void) {
     md_control_epoll_release(q);
     md_proc_file_release(a); md_proc_file_release(b); md_proc_file_release(constant);
     md_uts_namespace_release(uts); md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS typed sysctl epoll: ERR-only/PRI interests, read independence and constant providers");
 }
 struct capture {
@@ -84,12 +79,12 @@ static void *capture_carrier(void *opaque) {
     capture->fd=md_proc_file_descriptor(capture->file); return NULL;
 }
 static void carriers(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_identity id=md_identity_new(0,0);
     struct md_uts_namespace *uts=md_uts_namespace_new(); assert(uts);
     struct md_proc_file *a=open_sysctl(uts,&id,MD_PROC_FILE_HOSTNAME);
     struct md_proc_file *b=md_proc_file_reopen(a,&(struct md_control_opener){.identity=&id},O_RDONLY,NULL); assert(b);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     pthread_barrier_t gate; assert(!pthread_barrier_init(&gate,NULL,6));
     struct capture captures[6]; pthread_t threads[6];
     for (unsigned i=0;i<6;++i) {
@@ -103,7 +98,7 @@ static void carriers(void) {
     struct stat as,bs,ds;
     assert(!fstat(af,&as) && !fstat(bf,&bs) && !fstat(dup,&ds));
     assert(as.st_ino==ds.st_ino && as.st_dev==ds.st_dev && as.st_ino!=bs.st_ino);
-    assert(fcntl(af,F_GETFD)&FD_CLOEXEC);
+    assert(fcntl(af,F_GETFD)==FD_CLOEXEC);
     assert(fcntl(af,F_GET_SEALS)==(F_SEAL_SEAL|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_WRITE));
     for (unsigned i=0;i<6;++i) {
         struct stat st; assert(captures[i].fd>=0 && !fstat(captures[i].fd,&st));
@@ -112,12 +107,29 @@ static void carriers(void) {
     close(af); close(bf); close(dup);
     md_proc_file_release(a); md_proc_file_release(b);
     md_uts_namespace_release(uts); md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS lazy sysctl carriers: no prototype FD, independent opens and shared captures");
 }
+static void numeric_sysctls(void) {
+    uint32_t values[2]={11,22};
+    const char large[]="4294967295\t4294967295\n";
+    assert(md_sysctl_parse_uints(large,sizeof(large)-1,values,2,INT_MAX)==-EINVAL);
+    assert(md_sysctl_parse_uints("1 4294967296",12,values,2,UINT32_MAX)==-EINVAL);
+    assert(values[0]==11 && values[1]==22);
+    assert(!md_sysctl_parse_uints(large,sizeof(large)-1,values,2,UINT32_MAX));
+    assert(values[0]==UINT32_MAX && values[1]==UINT32_MAX);
+    char text[sizeof(large)];
+    for (unsigned offset=0;offset<sizeof(large);++offset) {
+        long n=md_sysctl_read_uints(values,2,text,sizeof(text),offset);
+        assert(n==(long)(sizeof(large)-1-offset) && !memcmp(text,large+offset,(size_t)n));
+    }
+    assert(!md_sysctl_read_uints(values,2,NULL,0,0));
+    assert(md_sysctl_read_uints(values,2,text,1,10)==1 && text[0]=='\t');
+}
 void test_control_poll(void) {
+    numeric_sysctls();
     carriers(); epoll_sysctl();
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_identity id=md_identity_new(0,0);
     struct md_uts_namespace *uts=md_uts_namespace_new(); assert(uts);
     struct md_proc_file *a=open_sysctl(uts,&id,MD_PROC_FILE_HOSTNAME);
@@ -126,9 +138,9 @@ void test_control_poll(void) {
     struct md_proc_file *domain=open_sysctl(uts,&id,MD_PROC_FILE_DOMAINNAME);
     struct md_control_file ac=md_proc_file_control(a),bc=md_proc_file_control(b);
     struct md_control_file dc=md_proc_file_control(domain);
-    unsigned unwatched=descriptors();
+    unsigned unwatched=md_test_open_fds();
     mask(ac,0); mask(bc,0); mask(dc,0);
-    assert(descriptors()==unwatched);
+    assert(md_test_open_fds()==unwatched);
     assert(!md_uts_namespace_set(uts,0,"change-one",10));
     int wake=-1; assert(!ac.ops->poll_descriptor(ac.context,&wake) && wake>=0);
     ready(wake,1);
@@ -159,6 +171,6 @@ void test_control_poll(void) {
     md_proc_file_release(a); md_proc_file_release(dup); md_proc_file_release(b);
     md_proc_file_release(late); md_proc_file_release(domain);
     md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS typed sysctl notifications: read independence, reopen/dup, UTS copies, masks and FD custody");
 }

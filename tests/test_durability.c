@@ -113,10 +113,28 @@ static void barriers(const char *path) {
     assert(!md_inode_store_open(path,0,&s)); audit(s); md_inode_store_close(s);
     puts("PASS data/namespace barriers, other writer, hardlink/rename/unlinked FD, O_DSYNC and propagated data/WAL IO failures");
 }
+static int fill_fault(int fd,const void *context) {
+    assert(write(fd,"payload",7)==7);
+    if (*(const int *)context==1) return -ENOSPC;
+    fail_fd=fd;
+    return 0;
+}
 static void publication_batch(const char *path) {
     struct md_inode_store *s;
     assert(!md_inode_store_open(path,1,&s));
     assert(mdi_sync_batch_begin(s)==-EDEADLK);
+    for (int fault=1;fault<=2;++fault) {
+        int previous=failures;
+        int expected=fault==1 ? -ENOSPC : -EIO;
+        struct mdi_node node;
+        assert(!mdi_begin(s,1) && !mdi_sync_batch_begin(s));
+        int r=mdi_allocate_filled(s,NULL,&node,fill_fault,&fault);
+        assert(r==expected && failures==previous+(fault==2));
+        if (fault==2) assert(fcntl(fail_fd,F_GETFD)==-1 && errno==EBADF);
+        fail_fd=-1;
+        assert(mdi_commit(s,mdi_sync_batch_end(s,r))==expected);
+        assert(!s->directory_sync_batch && !scalar(s,"SELECT count(*) FROM names"));
+    }
     for (int failed=1;failed>=0;--failed) {
         struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
         assert(!mdi_begin(s,1) && !mdi_sync_batch_begin(s));

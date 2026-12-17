@@ -1,12 +1,12 @@
 #define _GNU_SOURCE
 #include "namespace_internal.h"
+#include "file_calls.h"
 #include "native_identity.h"
 #include "host_open.h"
 #include "proc_paths.h"
 #include "fs_rpc.h"
 #include "fs_path_call.h"
 #include "fs_xattr_call.h"
-#include "fd_metadata.h"
 #include "fd_client.h"
 #include "linux_abi.h"
 #include "inode_store.h"
@@ -23,17 +23,12 @@
 
 static long namespace_request_deliver(const struct md_fs *fs, struct md_fs_request *q, struct md_fs_response *out,
         int (*deliver)(void *, const void *, size_t), void *target) {
-    for (unsigned i=0;i<2;++i) if (q->directory[i]==MD_NAMESPACE_EXECUTABLE) {
-        if (!fs->image || !fs->image->executable_object[0]) return -ENOENT;
-        q->directory[i]=-1; q->object[i]=fs->image->executable_object;
-    }
     unsigned bases = q->operation == MD_FS_LINK || q->operation == MD_FS_RENAME
         || (q->operation==MD_FS_MOUNT && (q->mode==MD_FS_MOUNT_BIND
             || q->mode==MD_FS_MOUNT_PIVOT || q->mode==MD_FS_MOUNT_MOVE || q->mode==MD_FS_MOUNT_MOVE_FD)) ? 2 : 1;
     for (unsigned i = 0; i < bases; ++i) {
         if (q->path[i] && q->path[i][0] == '/' && !(q->resolve & RESOLVE_IN_ROOT)) {
-            q->directory[i] = -1; q->object[i]=NULL;
-            q->capture[i]=(struct md_fs_task_capture){0};
+            md_namespace_set_operand(q,i,md_namespace_descriptor(-1));
         }
         else if (q->directory[i] < 0 && q->directory[i] != AT_FDCWD && !q->object[i] && !q->capture[i].path)
             return -EBADF;
@@ -87,7 +82,8 @@ static long open_operand(const struct md_fs *fs, struct md_namespace_operand ope
     int base=operand.descriptor;
     int flags = (int)how->flags;
     unsigned mode = (unsigned)how->mode;
-    struct md_fs_request q = {.directory = {base, -1}, .capture={operand.capture}, .path = {path, NULL}};
+    struct md_fs_request q = {.directory = {-1,-1}, .path = {path, NULL}};
+    md_namespace_set_operand(&q,0,operand);
     md_fs_open_parameters(&q,(unsigned)flags,mode,how->resolve);
     struct md_fs_response out;
     long r = md_namespace_request(fs, &q, &out);
@@ -101,7 +97,7 @@ static long open_operand(const struct md_fs *fs, struct md_namespace_operand ope
     }
     if (r==-EREMOTE) {
         struct md_proc_path proc=md_proc_path(out.data);
-        enum md_proc_kind kind=proc.kind==MD_PROC_FOREIGN ? proc.foreign_kind : proc.kind;
+        enum md_proc_kind kind=md_proc_target_kind(&proc);
         /* A selected proc namespace plus a terminal object means the logical
          * walker already checked the complete traversal. Rechecking an
          * absolute host /proc path would cross a different mount (or escape
@@ -139,22 +135,20 @@ long md_namespace_open_resolved(const struct md_fs *fs, int base, const char *pa
         const struct open_how *how) {
     return open_operand(fs,md_namespace_descriptor(base),path,how);
 }
-long md_namespace_inspect(const struct md_fs *fs, struct md_namespace_operand operand,
+static long inspect(const struct md_fs *fs, struct md_namespace_operand operand,
         const char *path, int flags, unsigned mode, struct md_fs_response *out) {
-    int fd=operand.descriptor;
-    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT))
-        return -EINVAL;
     struct md_fs_request q = {.operation = path && *path ? MD_FS_STAT : MD_FS_FSTAT,
-                              .directory = {fd, -1}, .capture={operand.capture}, .mode=mode,
+                              .directory = {-1,-1}, .mode=mode,
                               .path = {path, NULL},
                               .flags = (uint32_t)(flags & AT_SYMLINK_NOFOLLOW)};
+    md_namespace_set_operand(&q,0,operand);
     if (!path || !*path)
         q.flags = 0;
     if (path && !*path && !(flags & AT_EMPTY_PATH))
         return -ENOENT;
     return md_namespace_request(fs, &q, out);
 }
-static int copy_directory(void *target, const void *data, size_t size) {
+static int copy_output(void *target, const void *data, size_t size) {
     return (int)md_write_memory(target,data,size);
 }
 long md_namespace_fstatfs(const struct md_fs *fs,int fd,void *target) {
@@ -188,14 +182,13 @@ static long descriptor_call(const struct md_fs *fs, long nr, const unsigned long
         /* The namespace validates the descriptor and advances its cursor in
          * one operation; a preliminary metadata RPC adds no authority. */
         struct md_fs_request q = {.operation = MD_FS_GETDENTS, .directory = {(int)a[0], -1},
-            .capacity = a[2] > PATH_MAX ? PATH_MAX : (uint32_t)a[2]};
-        long r = md_fs_call_deliver(fs->endpoint,5000,&q,&out,copy_directory,(void *)a[1]);
-        if (!r) r=out.result.host_path ? -EREMOTE : out.result.error;
+            .capacity = md_fs_output_capacity(a[2],PATH_MAX)};
+        long r = namespace_request_deliver(fs,&q,&out,copy_output,(void *)a[1]);
         if (r == -EXDEV || r == -EREMOTE) return md_raw(nr, a[0], a[1], a[2], 0, 0, 0);
         if (r < 0) return r;
         return out.result.size;
     }
-    long r = md_namespace_inspect(fs, md_namespace_descriptor((int)a[0]), NULL, 0, 0, &out);
+    long r = inspect(fs, md_namespace_descriptor((int)a[0]), NULL, 0, 0, &out);
     if (r == -EXDEV)
         return md_raw(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
     if (r < 0)
@@ -224,19 +217,19 @@ long md_namespace_xattr(const struct md_fs *fs, long nr, struct md_namespace_ope
         long error=md_read_string(name,sizeof(name),(const char *)a[1]);
         if (error<0) return error==-ENAMETOOLONG ? -ERANGE : error;
     }
-    q.directory[0]=operand.descriptor; q.capture[0]=operand.capture;
+    md_namespace_set_operand(&q,0,operand);
     q.path[0]=path; q.path[1]=name;
     struct md_fs_response out;
     void *target=list ? (void *)a[1] : (void *)a[2];
-    long result=namespace_request_deliver(fs,&q,&out,set || remove ? NULL : copy_directory,target);
+    long result=namespace_request_deliver(fs,&q,&out,set || remove ? NULL : copy_output,target);
     if (result==-EREMOTE)
         return md_namespace_host_call(fs,fs->image ? fs->image->executable_path : "",nr,a,0,out.data,out.result.proc_namespace);
     return result<0 ? result : out.result.position;
 }
 static long metadata_request(const struct md_fs *fs, long nr, struct md_namespace_operand operand, const char *path,
         unsigned long mode, unsigned long extra, int flags, struct md_fs_response *out) {
-    int fd=operand.descriptor;
-    struct md_fs_request q = {.directory = {fd, -1}, .capture={operand.capture}, .path={path,NULL}, .flags = (unsigned)flags};
+    struct md_fs_request q = {.directory = {-1,-1}, .path={path,NULL}, .flags = (unsigned)flags};
+    md_namespace_set_operand(&q,0,operand);
     switch (nr) {
     case SYS_fchmod: case SYS_fchmodat: case SYS_fchmodat2:
         q.operation = MD_FS_CHMOD; q.mode = (unsigned)mode; break;
@@ -369,10 +362,10 @@ long md_namespace_call(const struct md_fs *fs, const char *exe, long nr, const u
 static long path_metadata(const struct md_fs *, long, const unsigned long *, struct md_namespace_operand, const char *);
 long md_namespace_path_call(const struct md_fs *fs, long nr, const unsigned long *a,
                             struct md_namespace_operand operand, const char *first) {
-    int base=operand.descriptor;
     switch (nr) {
     case SYS_chroot: {
-        struct md_fs_request q = {.operation=MD_FS_CHROOT, .directory={base,-1}, .capture={operand.capture}, .path={first,NULL}};
+        struct md_fs_request q = {.operation=MD_FS_CHROOT, .directory={-1,-1}, .path={first,NULL}};
+        md_namespace_set_operand(&q,0,operand);
         struct md_fs_response out;
         return md_namespace_paths_resolve(fs, &q, &out);
     }
@@ -388,9 +381,10 @@ long md_namespace_path_call(const struct md_fs *fs, long nr, const unsigned long
                 && (mode&S_IFMT)!=S_IFCHR && (mode&S_IFMT)!=S_IFBLK) return -EINVAL;
         long masked=md_namespace_creation_mode(fs,0777);
         if (masked<0) return masked;
-        struct md_fs_request q={.operation=MD_FS_MKNOD,.directory={base,-1}, .capture={operand.capture},
+        struct md_fs_request q={.operation=MD_FS_MKNOD,.directory={-1,-1},
             .path={first,NULL},.mode=mode&(S_IFMT|07777),.offset=(uint32_t)a[3],
             .attributes.creation_mask=0777U^(unsigned)masked};
+        md_namespace_set_operand(&q,0,operand);
         struct md_fs_response out;
         long r=md_namespace_request(fs,&q,&out);
         if (r==-EREMOTE)
@@ -398,9 +392,10 @@ long md_namespace_path_call(const struct md_fs *fs, long nr, const unsigned long
         return r;
     }
     case SYS_chdir: case SYS_truncate: {
-        struct md_fs_request q={.operation=MD_FS_TASK_PATH,.directory={base,-1}, .capture={operand.capture},.path={first,NULL},
+        struct md_fs_request q={.operation=MD_FS_TASK_PATH,.directory={-1,-1},.path={first,NULL},
             .mode=nr==SYS_chdir ? MD_FS_TASK_CHDIR : MD_FS_TASK_TRUNCATE,
             .offset=nr==SYS_truncate ? (int64_t)a[1] : 0};
+        md_namespace_set_operand(&q,0,operand);
         struct md_fs_response out;
         long r=md_namespace_request(fs,&q,&out);
         if (r==-EREMOTE)
@@ -416,7 +411,8 @@ __attribute__((noinline)) static long path_metadata(const struct md_fs *fs, long
     int base=operand.descriptor;
     char second[PATH_MAX];
     long r;
-    struct md_fs_request q = {.directory = {base, -1}, .capture={operand.capture}, .path = {first, NULL}};
+    struct md_fs_request q = {.directory = {-1,-1}, .path = {first, NULL}};
+    md_namespace_set_operand(&q,0,operand);
     struct md_fs_response out;
     switch (nr) {
     case SYS_inotify_add_watch: {
@@ -428,13 +424,9 @@ __attribute__((noinline)) static long path_metadata(const struct md_fs *fs, long
     }
     case SYS_newfstatat:
     case SYS_statx: {
-        int flags = nr == SYS_statx ? (int)a[2] : (int)a[3];
-        if (nr == SYS_statx &&
-            (((flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE) || (a[3] & STATX__RESERVED)))
-            return -EINVAL;
-        if (nr == SYS_statx)
-            flags &= ~(AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC);
-        r = md_namespace_inspect(fs, operand, first, flags, md_fs_stat_mode(nr,a[3]), &out);
+        int flags=md_fs_stat_flags(nr,a[2],a[3]);
+        if (flags<0) return flags;
+        r = inspect(fs, operand, first, flags, md_fs_stat_mode(nr,a[3]), &out);
         if (r==-EREMOTE && out.result.info.mount_id)
             return md_namespace_proc_link_metadata(nr,a,out.data,out.result.info.mount_id);
         if (r==-EREMOTE) return md_namespace_host_call(fs,fs->image ? fs->image->executable_path : "",nr,a,1,out.data,out.result.proc_namespace);
@@ -457,18 +449,14 @@ __attribute__((noinline)) static long path_metadata(const struct md_fs *fs, long
         md_fs_path_call(&q,nr,a);
         break;
     case SYS_readlinkat:
-        if (!a[3])
-            return -EINVAL;
+        if ((int)a[3]<=0) return -EINVAL;
         q.operation = MD_FS_READLINK;
         r = md_namespace_request(fs, &q, &out);
         if (r==-EREMOTE) return md_namespace_host_call(fs,fs->image ? fs->image->executable_path : "",nr,a,1,out.data,out.result.proc_namespace);
         if (r==-EXDEV && !operand.capture.path && !*first) return RAW4(readlinkat,base,first,a[2],a[3]);
         if (r < 0)
             return r;
-        if (out.result.size > a[3])
-            out.result.size = (uint32_t)a[3];
-        r = md_write_memory((void *)a[2], out.data, out.result.size);
-        return r < 0 ? r : (long)out.result.size;
+        return md_file_link_result((void *)a[2],a[3],out.data,out.result.size);
     case SYS_symlinkat:
         r = md_read_string(second, sizeof(second), (const char *)a[0]);
         if (r < 0)

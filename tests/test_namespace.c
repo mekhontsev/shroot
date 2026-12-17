@@ -56,7 +56,7 @@ int main(int argc, char **argv) {
     CHECK(getuid() != 0 && geteuid() == getuid() && mkdir("/tmp/ns-check", 0700) == 0 && chdir("/tmp/ns-check") == 0);
     umask(0077);
     int fd = open("a", O_CREAT | O_EXCL | O_RDWR, 0666);
-    CHECK(fd >= 0 && !(fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == 0);
     CHECK(ftruncate(fd, 4096) == 0 && pwrite(fd, "shared", 6, 0) == 6 && link("a", "b") == 0);
     struct stat a, b;
     CHECK(fstat(fd, &a) == 0 && stat("b", &b) == 0 && a.st_ino == b.st_ino && a.st_nlink == 2 &&
@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
     struct statx x;
     CHECK(statx(AT_FDCWD, "b", 0, STATX_BASIC_STATS, &x) == 0 && x.stx_nlink == 2 && x.stx_ino == a.st_ino);
     int other = open("b", O_RDWR | O_CLOEXEC);
-    CHECK(other >= 0 && (fcntl(other, F_GETFD) & FD_CLOEXEC));
+    CHECK(other >= 0 && fcntl(other, F_GETFD) == FD_CLOEXEC);
     char *one = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     char *two = mmap(NULL, 4096, PROT_READ, MAP_SHARED, other, 0);
     CHECK(one != MAP_FAILED && two != MAP_FAILED && !memcmp(two, "shared", 6));

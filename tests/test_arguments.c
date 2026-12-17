@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
 #include <elf.h>
@@ -63,11 +64,6 @@ static int mappings(void) {
     FILE *f=fopen("/proc/self/maps","r"); assert(f);
     int n=0,c; while ((c=fgetc(f))!=EOF) if (c=='\n') ++n;
     assert(!ferror(f)); fclose(f); return n;
-}
-static int descriptors(void) {
-    int count=0;
-    for (int i=0;i<1024;++i) if (fcntl(i,F_GETFD)>=0) ++count;
-    return count;
 }
 static void payload(char *out,int i) { snprintf(out,32,"argument-%d",i); }
 int main(int argc,char **argv) {
@@ -152,9 +148,9 @@ int main(int argc,char **argv) {
             assert(write(release[1],"x",1)==1); wait_child(pid);
             close(ready[0]); close(release[1]);
         }
-        int maps=mappings(), fds=descriptors();
+        int maps=mappings(); unsigned fds=md_test_open_fds();
         for (int i=0;i<8;++i) assert(execve("/missing-argv-program",args,environ)==-1 && errno==ENOENT);
-        assert(mappings()==maps && descriptors()==fds);
+        assert(mappings()==maps && md_test_open_fds()==fds);
         for (int i=0;i<count;++i) free(args[5+i]); free(args);
         printf("PASS %d arguments: execveat, shebang, spawn, self/foreign proc and failed-exec cleanup\n",count);
     }
@@ -162,7 +158,7 @@ int main(int argc,char **argv) {
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
     char *large=malloc(32*page+1); assert(large); memset(large,'x',32*page); large[32*page]=0;
     char *bad[]={self,large,NULL};
-    int maps=mappings(), fds=descriptors();
+    int maps=mappings(); unsigned fds=md_test_open_fds();
     for (int i=0;i<8;++i) assert(execve(self,bad,environ)==-1 && errno==E2BIG);
     bad[1]=(char *)1;
     for (int i=0;i<8;++i) assert(execve(self,bad,environ)==-1 && errno==EFAULT);
@@ -171,7 +167,7 @@ int main(int argc,char **argv) {
     assert(execve(self,bad,bad_env)==-1 && errno==E2BIG);
     bad_env[0]=(char *)1;
     assert(execve(self,bad,bad_env)==-1 && errno==EFAULT);
-    assert(mappings()==maps && descriptors()==fds); free(large);
+    assert(mappings()==maps && md_test_open_fds()==fds); free(large);
     pid_t pid=fork(); assert(pid>=0);
     if (!pid) {
         struct rlimit limit; assert(!getrlimit(RLIMIT_STACK,&limit));

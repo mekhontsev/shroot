@@ -3,21 +3,18 @@
 #include "task_checkpoint.h"
 #include "task_copy.h"
 #include "task_registers.h"
-#include <elf.h>
 #include <errno.h>
 #include <linux/futex.h>
 #include <signal.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
-#include <sys/uio.h>
 #include <sys/wait.h>
 
 static int trace(struct md_task_robust *t,int request,void *address,void *data) {
     return t->trace(request,t->actor,address,data)<0 ? -errno : 0;
 }
 static int registers(struct md_task_robust *t,struct user_pt_regs *r,int writing) {
-    struct iovec io={r,sizeof(*r)};
-    return trace(t,writing ? PTRACE_SETREGSET : PTRACE_GETREGSET,(void *)NT_PRSTATUS,&io);
+    return md_task_registers_access(t->trace,t->actor,r,writing);
 }
 static int execute(struct md_task_robust *t) {
     if (!t->trace) return -EOWNERDEAD;

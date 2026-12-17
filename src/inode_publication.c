@@ -33,11 +33,6 @@ static void observed(struct md_inode_store *s,int point) {
     (void)s; (void)point;
 #endif
 }
-static int id(sqlite3_stmt *q,int column,char out[33]) {
-    const char *value=(const char *)sqlite3_column_text(q,column);
-    if (!value || sqlite3_column_bytes(q,column)!=32 || strspn(value,"0123456789abcdef")!=32) return -EIO;
-    memcpy(out,value,33); return 0;
-}
 static int load(struct md_inode_store *s,struct intent *p) {
     sqlite3_stmt *q=NULL;
     int r=mdi_prepare(s,"SELECT object,parent,name,device,inode,uid,gid,mode FROM native_publication WHERE slot=1",&q);
@@ -46,16 +41,11 @@ static int load(struct md_inode_store *s,struct intent *p) {
         if (next==SQLITE_DONE) r=-ENOENT;
         else if (next!=SQLITE_ROW) r=mdi_sql_failure(next);
         else {
-            r=id(q,0,p->object);
-            if (!r) r=id(q,1,p->parent);
-            int length=sqlite3_column_bytes(q,2);
-            const void *name=sqlite3_column_blob(q,2);
-            if (!r && (!name || length<1 || length>NAME_MAX || memchr(name,0,(size_t)length))) r=-EIO;
-            if (!r) {
-                memcpy(p->name,name,(size_t)length); p->name[length]=0;
-                if (mdi_name_valid(p->name)) r=-EIO;
-            }
-            p->device=(dev_t)sqlite3_column_int64(q,3); p->inode=(ino_t)sqlite3_column_int64(q,4);
+            r=mdi_read_id(q,0,p->object);
+            if (!r) r=mdi_read_id(q,1,p->parent);
+            if (!r) r=mdi_read_name(q,2,p->name);
+            if ((dev_t)sqlite3_column_int64(q,3)!=s->volume) r=-ESTALE;
+            p->device=s->lifetime->device; p->inode=(ino_t)sqlite3_column_int64(q,4);
             sqlite3_int64 uid=sqlite3_column_int64(q,5),gid=sqlite3_column_int64(q,6),mode=sqlite3_column_int64(q,7);
             if (uid<0 || uid>=UINT32_MAX || gid<0 || gid>=UINT32_MAX || mode<0 || mode>07777) r=-EIO;
             p->uid=(uint32_t)uid; p->gid=(uint32_t)gid; p->mode=(mode_t)mode;
@@ -63,11 +53,11 @@ static int load(struct md_inode_store *s,struct intent *p) {
     }
     sqlite3_finalize(q); return r;
 }
-static int bind_intent(sqlite3_stmt *q,const struct intent *p) {
+static int bind_intent(struct md_inode_store *s,sqlite3_stmt *q,const struct intent *p) {
     int r=mdi_bind_id(q,1,p->object);
     if (!r) r=mdi_bind_id(q,2,p->parent);
     if (!r) r=mdi_bind_name(q,3,p->name);
-    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,4,(sqlite3_int64)p->device));
+    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,4,(sqlite3_int64)s->volume));
     if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,5,(sqlite3_int64)p->inode));
     if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,6,p->uid));
     if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,7,p->gid));
@@ -84,12 +74,10 @@ static int parent_directory(struct md_inode_store *s,const struct intent *p,stru
     int r=mdi_node(s,p->parent,parent);
     if (!r && (parent->kind!=S_IFDIR || parent->source || !parent->attached)) r=-ESTALE;
     struct stat st;
-    if (!r) r=mdi_backing_stat(s,parent,&st);
     if (r) return r;
     int fd=openat(s->objects,parent->backing,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if (fd<0) return -errno;
-    if (fstat(fd,&st)) r=-errno;
-    if (!r && (st.st_dev!=parent->device || st.st_ino!=parent->inode)) r=-ESTALE;
+    r=mdi_backing_fstat(parent,fd,&st);
     if (!r && times) { times[0]=st.st_atim; times[1]=st.st_mtim; }
     if (r) close(fd);
     return r ? r : fd;
@@ -123,23 +111,19 @@ static int publish(struct md_inode_store *s,const struct intent *p) {
     sqlite3_stmt *q=NULL;
     if (!r) r=mdi_prepare(s,"INSERT INTO objects(object,kind,device,inode,backing,logical_inode,logical_device,mode,uid,gid,scope) "
         "VALUES(?1,32768,?4,?5,?1,?5,?4,?8,?6,?7,?9)",&q);
-    if (!r) r=bind_intent(q,p);
+    if (!r) r=bind_intent(s,q,p);
     if (!r) r=mdi_bind_id(q,9,parent.scope);
     if (!r) r=mdi_sql_error(mdi_step(s,q));
     sqlite3_finalize(q);
+    struct mdi_node node;
+    if (!r) r=mdi_node(s,p->object,&node);
     if (!r) {
-        struct mdi_node node;
-        r=mdi_node(s,p->object,&node);
-        int fd=r ? -1 : mdi_backing_open(s,&node,O_PATH);
-        if (!r) r=fd<0 ? fd : mdi_leaf_import_attributes(s,&node,fd);
+        int fd=mdi_backing_open(s,&node,O_PATH);
+        r=fd<0 ? fd : mdi_leaf_import_attributes(s,&node,fd);
         if (fd>=0) close(fd);
     }
     if (!r) r=mdi_add_name(s,p->parent,p->name,p->object);
-    if (!r) {
-        struct mdi_node node;
-        r=mdi_node(s,p->object,&node);
-        if (!r) r=mdi_overlay_publish_leaf(s,&parent,&node,p->name);
-    }
+    if (!r) r=mdi_overlay_publish_leaf(s,&parent,&node,p->name);
     if (!r) r=mdi_sql(s,"DELETE FROM native_publication WHERE slot=1");
     if (!r) observed(s,MD_PUBLICATION_STAGED);
     r=commit(s,r);
@@ -202,8 +186,8 @@ int mdi_publication_promote(struct md_inode_store *s,const struct mdi_node *pare
         const char *name,const struct stat *expected,struct mdi_node *out) {
     if (!s->publication || !s->locked
             || s->read_depth>1 || sqlite3_total_changes64(s->db)!=s->operation_changes) return -EDEADLK;
-    /* Publication preserves the guest inode, contents and names. Exec and
-     * watches may need it on read-only mounts/superblocks; only a sealed
+    /* Publication preserves the guest inode, contents and names. Exec may
+     * need it on read-only mounts/superblocks; only a sealed
      * backing store or an inspection owner forbids representation changes. */
     if (s->readonly || s->publication->inspect) return -EROFS;
     if (!parent || !expected || !out || parent->kind!=S_IFDIR || parent->source
@@ -211,7 +195,8 @@ int mdi_publication_promote(struct md_inode_store *s,const struct mdi_node *pare
             || !S_ISREG(expected->st_mode) || expected->st_nlink!=1) return -EINVAL;
     int r=mdi_name_valid(name);
     struct intent p={.device=expected->st_dev,.inode=expected->st_ino};
-    if (!r) r=mdi_leaf_id(expected,parent->scope,p.object);
+    if (!r && expected->st_dev!=s->lifetime->device) r=-EXDEV;
+    if (!r) r=mdi_leaf_id(s->volume,p.inode,parent->scope,p.object);
     if (r) return r;
     strcpy(p.parent,parent->id); strcpy(p.name,name);
     struct mdi_node ignored;
@@ -229,7 +214,7 @@ int mdi_publication_promote(struct md_inode_store *s,const struct mdi_node *pare
     struct stat st;
     if (!r && fstat(fd,&st)) r=-errno;
     if (!r && !matches(&st,&p)) r=-ESTALE;
-    if (!r) r=mdi_native_stat(fd,&st);
+    if (!r) r=mdi_native_project(fd,&st,NULL);
     if (!r) { p.uid=st.st_uid; p.gid=st.st_gid; p.mode=st.st_mode&07777; }
     if (!r) r=mdi_sync(s,fd);
     if (!r) r=mdi_sync(s,directory);
@@ -245,7 +230,7 @@ int mdi_publication_promote(struct md_inode_store *s,const struct mdi_node *pare
     if (!r) r=mdi_sql(s,"BEGIN IMMEDIATE");
     sqlite3_stmt *q=NULL;
     if (!r) r=mdi_prepare(s,"INSERT INTO native_publication VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)",&q);
-    if (!r) r=bind_intent(q,&p);
+    if (!r) r=bind_intent(s,q,&p);
     if (!r) r=mdi_sql_error(mdi_step(s,q));
     sqlite3_finalize(q);
     r=commit(s,r);

@@ -17,24 +17,21 @@ def main():
     try:
         suite.upload(Path(__file__).with_suffix('.c'), suite.base + '/test.c')
         suite.chmod('777', suite.base)
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        command = prefix + ['--bind', suite.base, target, '--deadline-seconds', '60']
-        if args.diagnostics:
-            command += ['--diagnostics', '--env', 'MD_FILTER_TRAP=1']
-        suite.command(command + ['--', '/usr/bin/cc', '-O2', '-Wall', '-Wextra', '-Werror',
-                                 target + '/test.c', '-o', target + '/test'])
-        for mode in ('0', '1'):
-            selected = command + ['--env', 'SHROOT_MACHINE_ENTRY=' + mode]
-            suite.command(selected + ['--', target + '/test', target + '/created-' + mode])
-            suite.command(selected + ['--', '/bin/sh', '-ec',
-                'if command -v file >/dev/null; then file /bin/sh /etc/os-release; '
-                'else echo "SKIP file utility: not installed"; fi'])
+        with suite.guest_directories(prefix, target):
+            command = prefix + ['--bind', suite.base, target, '--deadline-seconds', '60']
+            if args.diagnostics:
+                command += ['--diagnostics', '--env', 'MD_FILTER_TRAP=1']
+            suite.command(command + ['--', '/usr/bin/cc', '-O2', '-Wall', '-Wextra', '-Werror',
+                                     target + '/test.c', '-o', target + '/test'])
+            for mode in ('0', '1'):
+                selected = command + ['--env', 'SHROOT_MACHINE_ENTRY=' + mode]
+                suite.command(selected + ['--', target + '/test', target + '/created-' + mode])
+                suite.command(selected + ['--', '/bin/sh', '-ec',
+                    'if command -v file >/dev/null; then file /bin/sh /etc/os-release; '
+                    'else echo "SKIP file utility: not installed"; fi'])
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

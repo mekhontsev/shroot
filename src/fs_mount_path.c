@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "fs_mount_internal.h"
 #include "inode_internal.h"
+#include "path_cursor.h"
 #include "fs_storage.h"
 #include "procfs_view.h"
 #include "file_permissions.h"
@@ -61,7 +63,7 @@ int md_view_task_path(struct md_filesystem *fs, int fd, const char *name, const 
     struct md_inode_boundary *boundary=fs->store->boundary;
     if (!boundary || !boundary->path) return 0;
     char path[PATH_MAX];
-    int r=md_view_fdpath(fd,path,sizeof(path));
+    int r=md_host_fd_name(fd,path,sizeof(path));
     if (r) return r;
     int device=native_devices && !strncmp(path,"/dev",4) && (!path[4] || path[4]=='/');
     if (!native_proc_path(path) && !device) return 0;
@@ -94,7 +96,8 @@ struct md_view_walk_pending {
     struct path_point current;
     struct md_mount_namespace *view,*boundary_view;
     struct md_view_mount *mount,*next_mount,*boundary_mount;
-    struct md_fs_anchor *pins[3];
+    struct md_view_lease location,scope;
+    struct md_fs_anchor *next_root;
     struct stat boundary;
     int boundary_fd,follow,missing,trailing,last;
     uint64_t resolve;
@@ -106,7 +109,9 @@ void md_view_walk_destroy(struct md_view_walk_pending *p) {
     if (p->lookup) p->lookup->destroy(p->lookup);
     if (p->current.fd>=0) close(p->current.fd);
     if (p->boundary_fd>=0) close(p->boundary_fd);
-    for (unsigned i=0;i<3;++i) md_fs_anchor_release(p->pins[i]);
+    md_view_lease_clear(&p->location);
+    md_view_lease_clear(&p->scope);
+    md_fs_anchor_release(p->next_root);
     free(p);
 }
 int md_view_walk_ready(struct md_view_walk_pending *p) {
@@ -122,7 +127,9 @@ static void point_close(struct path_point *p) {
 static int point_native(struct path_point *p,int fd) {
     *p=(struct path_point){.fd=fd};
     if (fd<0) return fd;
-    return fstat(fd,&p->identity) ? -errno : 0;
+    if (fstat(fd,&p->identity)) return -errno;
+    p->metadata_captured=1;
+    return 0;
 }
 static int walk_leave(struct path_walk *w,int result) {
     if (w->scope.store) {
@@ -185,9 +192,9 @@ static int directory_matches(int fd,int parent,const char *name,const struct md_
                 || !(held.stx_mask&STATX_MNT_ID) || held.stx_mnt_id!=named->stx_mnt_id) return 0;
     }
     char base[PATH_MAX],path[PATH_MAX];
-    if (md_view_fdpath(fd,path,sizeof(path)) || path[0]!='/' || native_proc_path(path)) return 0;
+    if (md_host_fd_name(fd,path,sizeof(path)) || path[0]!='/' || native_proc_path(path)) return 0;
     char *leaf=strrchr(path,'/');
-    if (strcmp(leaf+1,name) || md_view_fdpath(parent,base,sizeof(base))) return 0;
+    if (strcmp(leaf+1,name) || md_host_fd_name(parent,base,sizeof(base))) return 0;
     *leaf=0;
     return !strcmp(base,leaf==path ? "/" : path);
 }
@@ -297,6 +304,8 @@ int md_view_location_mountpoint(struct md_view_location *location) {
     location->fd=-1;
     if (!error) error=enter(location->view,&point,&location->mount,0);
     location->fd=point.fd;
+    location->captured_metadata=point.identity;
+    location->metadata_captured=point.metadata_captured;
     return error;
 }
 static int parent(struct path_walk *w, struct md_mount_namespace *view,
@@ -336,7 +345,8 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
     struct md_mount_namespace *view=NULL,*boundary_view=NULL;
     struct md_view_mount *mount=NULL,*next_mount=NULL,*boundary_mount=NULL;
     struct stat boundary={0};
-    char todo[PATH_MAX],name[NAME_MAX+1];
+    char scratch[PATH_MAX],name[NAME_MAX+1];
+    struct md_path_cursor cursor;
     int r=0,boundary_fd=-1,trailing=0,last=0;
     unsigned links=0;
     if (resume) {
@@ -351,7 +361,8 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
         boundary=resume->boundary; boundary_fd=resume->boundary_fd; resume->boundary_fd=-1;
         follow=resume->follow; missing=resume->missing; resolve=resume->resolve;
         walk.resolve=resolve; links=resume->links; trailing=resume->trailing; last=resume->last;
-        strcpy(todo,resume->todo); strcpy(name,resume->name);
+        cursor=(struct md_path_cursor){resume->todo,resume->todo+strlen(resume->todo)};
+        strcpy(name,resume->name);
         if (completed>=0 && resume->lookup->metadata) {
             next=(struct path_point){.fd=completed,.identity=*resume->lookup->metadata,
                 .metadata_captured=1}; r=0;
@@ -364,8 +375,9 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
     if ((resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT)) == (RESOLVE_BENEATH | RESOLVE_IN_ROOT)) return -EINVAL;
     if (resolve & RESOLVE_CACHED) return -EAGAIN;
     if (path[0] == '/' && (resolve & RESOLVE_BENEATH)) return -EXDEV;
-    if (strlen(path) >= PATH_MAX) return -ENAMETOOLONG;
-    strcpy(todo, path);
+    size_t length=strnlen(path,PATH_MAX);
+    if (length==PATH_MAX) return -ENAMETOOLONG;
+    cursor=(struct md_path_cursor){path,path+length};
     int from_root = base == MD_INODE_ROOT || (path[0] == '/' && !(resolve & RESOLVE_IN_ROOT));
     /* A native proc descriptor predates or bypasses logical mounts. Its kernel
      * inode cannot select one of several proc mounts with different PID views.
@@ -408,8 +420,9 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
         r=walk_select(&walk,view,mount);
         if (r) break;
         if (!S_ISDIR(current.identity.st_mode)) { r = -ENOTDIR; break; }
-        char *start = todo; while (*start == '/') ++start;
-        if (!*start) {
+        int count=md_path_take(&cursor,name);
+        if (count<0) { r=count; break; }
+        if (!count) {
             if (observe(&walk,view,mount,&current,observer,&r)) break;
             r=point_fd(&walk,&current);
             if (!r) {
@@ -420,13 +433,8 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
             }
             break;
         }
-        char *end = start; while (*end && *end != '/') ++end;
-        size_t length = (size_t)(end-start);
-        if (length > NAME_MAX) { r = -ENAMETOOLONG; break; }
-        memcpy(name, start, length); name[length] = 0;
-        trailing = *end == '/';
-        memmove(todo, end, strlen(end)+1);
-        char *rest = todo; while (*rest == '/') ++rest;
+        const char *todo=cursor.tail, *rest=md_path_skip_slashes(cursor.tail);
+        trailing = *todo == '/';
         last = !*rest;
         next=(struct path_point){.fd=-1};
         next_mount = mount;
@@ -472,11 +480,15 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
         else {
             if (mount && mount->backing==MD_MOUNT_PROC) {
                 next.fd=md_procfs_step(fs,view,mount,current.fd,&current.identity,name,todo,
-                    follow>0 || (trailing && follow==0 && todo[strlen(todo)-1]=='/'),resolve,&next.identity,pending ? &lookup : NULL);
+                    follow>0 || (trailing && follow==0 && cursor.end[-1]=='/'),resolve,&next.identity,pending ? &lookup : NULL);
+                next.metadata_captured=next.fd>=0;
                 r=next.fd<0 ? next.fd : 0;
             }
-            else if (mount && mount->backing==MD_MOUNT_DEVPTS)
-                r=point_native(&next,md_devpts_step(mount->devpts,current.fd,name));
+            else if (mount && mount->backing==MD_MOUNT_DEVPTS) {
+                next.fd=md_devpts_step(mount->devpts,name,&next.identity);
+                next.metadata_captured=next.fd>=0;
+                r=next.fd<0 ? next.fd : 0;
+            }
             else {
                 /* A provider owns its lower descriptors too. Their host proc
                  * paths must not bypass its visibility or lookup policy. */
@@ -526,25 +538,33 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
         }
         if (r==MD_OPERATION_PENDING && lookup && pending) {
             r=walk_leave(&walk,0);
-            struct md_fs_anchor *pins[3]={0};
-            if (!r) r=md_view_anchor_pin(fs,view,mount,current.fd,&current.identity,&pins[0]);
-            if (!r && boundary_fd>=0)
-                r=md_view_anchor_duplicate(fs,boundary_view,boundary_mount,boundary_fd,&pins[1]);
-            if (!r && next_mount!=mount && next_mount && next_mount->source)
-                r=md_view_anchor_duplicate(fs,view,next_mount,md_mount_fd(next_mount->source),&pins[2]);
             struct md_view_walk_pending *p=resume;
-            if (!r && !p) { p=calloc(1,sizeof(*p)); if (!p) r=-ENOMEM; }
+            if (!r && !p) {
+                p=calloc(1,sizeof(*p));
+                if (!p) r=-ENOMEM;
+                else p->current.fd=p->boundary_fd=-1;
+            }
+            if (!r) r=md_view_lease_set(&p->location,view,mount);
+            if (!r && boundary_fd>=0) r=md_view_lease_set(&p->scope,boundary_view,boundary_mount);
+            /* On ".." across a mount the lookup holds the covered dentry,
+             * not the parent provider's root. Only that root needs a new FD. */
+            struct md_fs_anchor *next_root=NULL;
+            if (!r && next_mount!=mount && next_mount && next_mount->source)
+                r=md_view_anchor_duplicate(fs,view,next_mount,md_mount_fd(next_mount->source),&next_root);
             if (!r) {
-                for (unsigned i=0;i<3;++i) { md_fs_anchor_release(p->pins[i]); p->pins[i]=pins[i]; }
+                md_fs_anchor_release(p->next_root); p->next_root=next_root;
                 p->lookup=lookup; p->current=current; p->boundary_fd=boundary_fd;
                 p->view=view; p->mount=mount; p->next_mount=next_mount;
                 p->boundary_view=boundary_view; p->boundary_mount=boundary_mount; p->boundary=boundary;
                 p->follow=follow; p->missing=missing; p->resolve=resolve; p->links=links;
-                p->trailing=trailing; p->last=last; strcpy(p->todo,todo); strcpy(p->name,name);
+                p->trailing=trailing; p->last=last;
+                /* A second suspension can borrow a suffix of the first one. */
+                memmove(p->todo,todo,(size_t)(cursor.end-todo)+1);
+                strcpy(p->name,name);
                 *pending=p; return MD_OPERATION_PENDING;
             }
-            for (unsigned i=0;i<3;++i) md_fs_anchor_release(pins[i]);
             lookup->destroy(lookup); lookup=NULL;
+            if (!resume) md_view_walk_destroy(p);
         }
 component_complete:
         if (r == -ENOENT && last && missing && (!trailing || missing > 1)) {
@@ -556,29 +576,26 @@ component_complete:
         if (strcmp(name,".")) r=enter(view,&next,&next_mount,resolve);
         if (r) { point_close(&next); break; }
         if (S_ISLNK(next.identity.st_mode) && (!last || follow > 0 || (trailing && follow == 0))) {
-            if (++links > 40 || (resolve & RESOLVE_NO_SYMLINKS) || md_view_nosymfollow(next_mount)) {
+            if (++links > MD_PATH_LINK_MAX || (resolve & RESOLVE_NO_SYMLINKS) || md_view_nosymfollow(next_mount)) {
                 point_close(&next); r=-ELOOP; break;
             }
-            char target[PATH_MAX];
+            size_t space=md_path_link_space(&cursor,scratch);
             ssize_t n;
             if (next.logical) {
                 int directory=mdi_backing_directory(walk.scope.store,&next.node);
                 if (directory<0) { point_close(&next); r=directory; break; }
-                n=readlinkat(directory,next.node.backing,target,sizeof(target));
+                n=readlinkat(directory,next.node.backing,scratch,space);
                 if (n<0) n=-errno;
             } else if (next_mount->backing==MD_MOUNT_PROC)
-                n=md_procfs_readlink(fs,next_mount,next.fd,target,sizeof(target));
+                n=md_procfs_readlink(fs,next_mount,next.fd,scratch,space);
             else {
-                n=readlinkat(next.fd,"",target,sizeof(target));
+                n=readlinkat(next.fd,"",scratch,space);
                 if (n<0) n=-errno;
             }
             point_close(&next);
-            if (n < 0) { r = (int)n; break; }
-            size_t rest_size = strlen(todo);
-            if (!n) { r = -ENOENT; break; }
-            if ((size_t)n + rest_size >= sizeof(target)) { r = -ENAMETOOLONG; break; }
-            memcpy(target+n, todo, rest_size+1); strcpy(todo, target);
-            if (target[0] == '/') {
+            r=md_path_link_finish(&cursor,scratch,n);
+            if (r) break;
+            if (*cursor.tail == '/') {
                 if (resolve & RESOLVE_BENEATH) { r = -EXDEV; break; }
                 struct md_mount_namespace *root_view = resolve & RESOLVE_IN_ROOT ? boundary_view : fs->mounts;
                 struct md_view_mount *root_mount = resolve & RESOLVE_IN_ROOT ? boundary_mount

@@ -2137,15 +2137,16 @@ int main(int argc,char **argv) {
         MD_BUFFER_PROC_META,MD_BUFFER_PID_NUMBER,MD_BUFFER_DESCRIPTOR_META,
         MD_BUFFER_MEMORY_OPEN,MD_BUFFER_MEMORY_OPEN_RESULT,
         MD_BUFFER_CONTROL_IOCTL_LAYOUT,MD_BUFFER_PROC_ACK,MD_BUFFER_UTS,MD_BUFFER_SHM_STAT,
-        MD_BUFFER_NETWORK_CREDENTIALS,
+        MD_BUFFER_NETWORK_CREDENTIALS,MD_BUFFER_IDENTITY,MD_BUFFER_IDENTITY_QUERY,
         MD_FS_BUFFER_CALL,MD_FS_BUFFER_EXEC_PREPARE,MD_FS_BUFFER_EXEC_CANCEL,MD_FS_BUFFER_PROC_LINK,
         MD_FS_BUFFER_IPC_IO_PREPARE,MD_FS_BUFFER_IPC_IO_COPY,MD_FS_BUFFER_IPC_IO_SELECT};
     const unsigned fd_commands[]={MD_FD_KIND,MD_FD_SELECTORS,MD_FD_SELECTOR_QUERY,
-        MD_FD_SENT,MD_FD_RECEIVED,MD_FD_END,MD_FD_RELEASE,MD_FD_PAIR_END,MD_FD_DUPLICATE_END};
+        MD_FD_SENT,MD_FD_RECEIVED,MD_FD_END,MD_FD_RELEASE,MD_FD_PAIR_BEGIN,MD_FD_PAIR_IDENTITY,
+        MD_FD_PAIR_END,MD_FD_DUPLICATE_END};
     assert(!md_adapter_buffer_scalar(MD_BUFFER_FINISH) && !md_adapter_buffer_scalar(MD_BUFFER_PROC_START));
     assert(!md_adapter_buffer_scalar(MD_BUFFER_CONTROL_IOCTL) && !md_adapter_buffer_scalar(MD_BUFFER_CONTROL_MAP));
     assert(!md_fd_control_scalar(MD_FD_SELECTOR_INSTALL) && !md_fd_control_scalar(MD_FD_DUPLICATE_BEGIN)
-        && !md_fd_control_scalar(MD_FD_INPUT));
+        && !md_fd_control_scalar(MD_FD_INPUT) && !md_fd_control_scalar(MD_FD_PAIR_ABORT));
     assert(!md_fs_buffer_scalar(MD_FS_BUFFER_RESULT_REPLAY) && !md_fs_buffer_scalar(MD_BUFFER_FINISH));
     for (unsigned i=0;i<sizeof(scalar_commands)/sizeof(*scalar_commands);++i)
         for (int protected=0;protected<2;++protected)

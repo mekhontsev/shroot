@@ -12,7 +12,11 @@ struct mdi_cache_entry {
     enum mdi_query query;
     int valid, result;
     char id[33], name[NAME_MAX+1], scope[33];
-    union { struct mdi_node node; struct mdi_path_name name; uint64_t number; } value;
+    union {
+        struct mdi_node node;
+        struct mdi_path_name name;
+        struct { char object[33]; uint64_t id; } dentry;
+    } value;
 };
 struct mdi_read_cache {
     sqlite3_int64 version;
@@ -70,7 +74,9 @@ static void changed_row(struct md_inode_store *s,sqlite3 *db,const char *table,i
     }
     if (path) changed_key(s->read_cache,MDI_DEP_PATH,id,NULL);
     if (backing) {
-        uint64_t physical[]={(uint64_t)sqlite3_value_int64(device),(uint64_t)sqlite3_value_int64(inode)};
+        dev_t live;
+        if (mdi_volume_live(s,(dev_t)sqlite3_value_int64(device),&live)) { mdi_cache_invalidate(s); return; }
+        uint64_t physical[]={live,(uint64_t)sqlite3_value_int64(inode)};
         ++s->read_cache->dependencies[dependency(MDI_DEP_BACKING,physical,sizeof(physical),NULL,0)];
     }
 }
@@ -82,8 +88,7 @@ static void changed(void *context,sqlite3 *db,int operation,const char *database
     if (operation!=SQLITE_INSERT) changed_row(s,db,table,1);
     if (operation!=SQLITE_DELETE) changed_row(s,db,table,0);
 }
-static void rolled_back(void *context) {
-    struct md_inode_store *s=context;
+void mdi_cache_rolled_back(struct md_inode_store *s) {
     if (s->read_cache && s->read_cache->dirty) mdi_cache_invalidate(s);
 }
 void mdi_cache_snapshot(struct md_inode_store *s, sqlite3_int64 version) {
@@ -92,7 +97,6 @@ void mdi_cache_snapshot(struct md_inode_store *s, sqlite3_int64 version) {
         if (!(s->read_cache=calloc(1,sizeof(*s->read_cache)))) return;
         s->read_cache->epoch=1;
         sqlite3_preupdate_hook(s->db,changed,s);
-        sqlite3_rollback_hook(s->db,rolled_back,s);
     }
     /* External writers retire the snapshot; local row hooks invalidate only
      * dependent records. Native attributes and authorization are never cached. */
@@ -261,12 +265,24 @@ void mdi_cache_name_put(struct md_inode_store *s, const struct mdi_cache_key *ke
     struct mdi_cache_entry *entry=put(s,key,0);
     if (entry) entry->value.name=*name;
 }
-int mdi_cache_number_get(struct md_inode_store *s, const struct mdi_cache_key *key, uint64_t *number) {
-    struct mdi_cache_entry *entry=get(s,key);
-    if (!entry) return 0;
-    *number=entry->value.number; return 1;
+static struct mdi_cache_key dentry_key(const struct mdi_location *loc) {
+    return (struct mdi_cache_key){.query=MDI_DENTRY_CAPTURE,.id=loc->parent.id,.name=loc->name};
 }
-void mdi_cache_number_put(struct md_inode_store *s, const struct mdi_cache_key *key, uint64_t number) {
-    struct mdi_cache_entry *entry=put(s,key,0);
-    if (entry) entry->value.number=number;
+int mdi_cache_dentry_get(struct md_inode_store *s,const struct mdi_location *loc,uint64_t *id) {
+    const struct mdi_cache_key key=dentry_key(loc);
+    struct mdi_cache_entry *entry=get(s,&key);
+    if (!entry) return 0;
+    /* A live name has just one object. Keep the same third predicate as
+     * the catalogue even when the caller retained an older selection. */
+    if (strcmp(entry->value.dentry.object,loc->node.id)) return -ESTALE;
+    *id=entry->value.dentry.id;
+    return 1;
+}
+void mdi_cache_dentry_put(struct md_inode_store *s,const struct mdi_location *loc,uint64_t id) {
+    const struct mdi_cache_key key=dentry_key(loc);
+    struct mdi_cache_entry *entry=put(s,&key,0);
+    if (entry) {
+        memcpy(entry->value.dentry.object,loc->node.id,sizeof(entry->value.dentry.object));
+        entry->value.dentry.id=id;
+    }
 }

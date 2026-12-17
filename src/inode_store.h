@@ -92,6 +92,8 @@ int md_inode_store_reconfigure(struct md_inode_store *, int readonly);
 /* Prepare store-owned runtime resources before accepting guest operations.
  * Existing directories retain their owners and permissions. */
 int md_inode_runtime_prepare(struct md_inode_store *);
+/* Whole-catalogue copy into an unpublished root store without guest objects
+ * or source leases. Empty visible names alone do not satisfy this contract. */
 int md_inode_snapshot(struct md_inode_store *source, struct md_inode_store *empty_destination);
 /* Retained FD identity selects its logical object, even after copy-up. Flags
  * select a new descriptor; the caller's original open description is untouched. */
@@ -166,7 +168,9 @@ int md_inode_landlock_fd(struct md_inode_store *,int fd,int flags);
 int md_inode_descriptor_source(struct md_inode_store *, int, char *, size_t, int promote);
 /* Pathname socket identity belongs to the namespace; data, credentials, buffer
  * passing and listener lifetime remain kernel Unix-socket operations. */
-int md_inode_socket_bind(struct md_inode_store *, int dirfd, const char *path, const char *name, mode_t, int socket);
+struct sockaddr_un;
+int md_inode_socket_bind(struct md_inode_store *, int dirfd, const char *path, const char *name,
+    mode_t, int socket, struct sockaddr_un *bound);
 int md_inode_socket_address(struct md_inode_store *, int dirfd, const char *path, char *, size_t);
 int md_inode_socket_name(struct md_inode_store *, const char *endpoint, char *, size_t);
 

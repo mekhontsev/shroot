@@ -1,5 +1,6 @@
 #ifndef MD_CONTROL_FILE_H
 #define MD_CONTROL_FILE_H
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -37,6 +38,8 @@ struct md_control_actor {
     struct md_resource_wakeup *wakeup;
     /* Current OFD status flags, captured when its ordered operation starts. */
     unsigned status_flags;
+    /* Per-call nonblocking read, independent of the shared OFD flags. */
+    int read_nowait;
     /* Exact input OFD, captured under the caller's table turn. Providers may
      * retain custody for asynchronous work; the numeric slot is not authority. */
     struct md_received_fds *descriptor;
@@ -47,6 +50,11 @@ struct md_control_actor {
     long (*submit)(void *,const struct md_control_actor *,struct md_control_fs_operation,
         struct md_control_pending **);
 };
+/* The provider deciding whether to subscribe and the owner deciding whether
+ * to park must use the same snapshot, even across a concurrent F_SETFL. */
+static inline struct md_resource_wakeup *md_control_read_waiter(const struct md_control_actor *actor) {
+    return actor && !actor->read_nowait && !(actor->status_flags&O_NONBLOCK) ? actor->wakeup : NULL;
+}
 struct md_control_file {
     const struct md_control_file_ops *ops;
     void *context;
@@ -187,12 +195,12 @@ struct md_control_file_ops {
      * Ordinary subscriptions must support later mask changes without another
      * capture. The caller holds the target identity while evaluating poll. */
     int (*poll_subscribe)(void *,int descriptor,uint32_t events,struct md_control_file *);
-    /* True when the original application descriptor now supplies equivalent
-     * native readiness. Existing virtual epoll subscriptions remain valid. */
-    int (*poll_native)(void *);
-    /* Optional per-wait gate while native readiness is suppressed. Unlike an
-     * epoll subscription, poll/select can refresh this source after a wake. */
-    int (*poll_wait_descriptor)(void *,int *descriptor);
+    /* A layered provider selects the poll/select source in one snapshot:
+     * 1 uses the caller's native descriptor, 0 supplies the logical mask
+     * and optional borrowed wake FD (NULL for a probe), negative values
+     * fail the wait. Permanent epoll subscriptions still use poll,
+     * independent of this temporary choice. */
+    int (*poll_wait)(void *,long *mask,int *descriptor);
 };
 static inline int md_control_poll_needs_subscription(struct md_control_file f,int exclusive) {
     return f.ops && f.ops->poll_subscribe && (exclusive || !f.ops->poll_descriptor);

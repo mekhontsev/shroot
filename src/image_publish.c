@@ -5,58 +5,34 @@
 #include "storage_paths.h"
 #include "inode_internal.h"
 #include "private_tree.h"
-#include <dirent.h>
+#include "private_stage.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 void md_image_publish_close(struct md_image_publish *p) {
-    if (p->stage >= 0) { md_private_tree_discard(p->parent, p->temporary); close(p->stage); }
+    if (p->stage >= 0) { md_private_tree_retire(p->parent,p->temporary,p->stage,&p->identity); close(p->stage); }
     if (p->parent >= 0) close(p->parent);
     p->stage = p->parent = -1;
 }
 
-/* The parent lock closes the mkdir/open/flock race. The retained stage lock
- * distinguishes live publication from a crashed owner, without PID heuristics. */
-static int recover(int parent) {
-    int fd = openat(parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return -errno;
-    DIR *dir = fdopendir(fd);
-    if (!dir) { int r = -errno; close(fd); return r; }
-    int r = 0;
-    for (;;) {
-        errno = 0;
-        struct dirent *e = readdir(dir);
-        if (!e) { if (errno) r = -errno; break; }
-        const char *name = e->d_name;
-        if (strlen(name) != 42 || strncmp(name, ".md-image-", 10)
-                || strspn(name+10, "0123456789abcdef") != 32) continue;
-        int stage = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (stage < 0) { if (errno == ENOENT) continue; r = -errno; break; }
-        struct stat st;
-        if (fstat(stage, &st)) r = -errno;
-        else if (st.st_uid != getuid() || (st.st_mode & 0777) != 0700) r = -EACCES;
-        else if (flock(stage, LOCK_EX | LOCK_NB)) { if (errno != EWOULDBLOCK) r = -errno; }
-        else r = md_private_tree_discard(parent, name);
-        close(stage);
-        if (r) break;
-    }
-    closedir(dir); return r;
+static const char prefix[] = ".md-image-";
+int md_image_stage_name(const char *name) {
+    return md_stage_name(name,prefix);
 }
 int md_image_publish_recover(const char *directory) {
     int fd = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -errno;
     /* EVENT_WAIT: kernel publication-lock release; caller cancellation/process
      * exit interrupts ownership. No timeout is interpreted as successful recovery. */
-    int r = flock(fd, LOCK_EX) ? -errno : recover(fd);
+    int r = flock(fd, LOCK_EX) ? -errno : md_stage_collect(fd,prefix);
     close(fd); return r;
 }
 int md_image_publish_begin(const char *destination, struct md_image_publish *p) {
@@ -66,7 +42,7 @@ int md_image_publish_begin(const char *destination, struct md_image_publish *p) 
     char directory[PATH_MAX]; strcpy(directory, destination);
     char *slash = strrchr(directory, '/');
     const char *leaf = slash ? slash + 1 : directory;
-    if (!*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..")) return -EINVAL;
+    if (!*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..") || md_image_stage_name(leaf)) return -EINVAL;
     if (strlen(leaf) > NAME_MAX) return -ENAMETOOLONG;
     strcpy(p->name, leaf);
     if (slash) *slash = 0;
@@ -75,28 +51,15 @@ int md_image_publish_begin(const char *destination, struct md_image_publish *p) 
     struct stat st;
     /* EVENT_WAIT: another publisher finishes its staging handoff; operation
      * cancellation releases this kernel wait and every owned descriptor. */
-    int r = flock(p->parent, LOCK_EX) ? -errno : recover(p->parent);
+    int r = flock(p->parent, LOCK_EX) ? -errno : md_stage_collect(p->parent,prefix);
     if (!r) {
         if (!fstatat(p->parent, p->name, &st, AT_SYMLINK_NOFOLLOW)) r = -EEXIST;
         else if (errno != ENOENT) r = -errno;
     }
-    unsigned char random[16];
-    if (!r && getrandom(random, sizeof(random), 0) != sizeof(random)) r = errno ? -errno : -EIO;
-    if (!r) {
-        strcpy(p->temporary, ".md-image-");
-        for (unsigned i = 0; i < sizeof(random); ++i) {
-            p->temporary[10+i*2] = "0123456789abcdef"[random[i] >> 4];
-            p->temporary[11+i*2] = "0123456789abcdef"[random[i] & 15];
-        }
-        if (mkdirat(p->parent, p->temporary, 0700)) r = -errno;
-        if (!r && (p->stage = openat(p->parent, p->temporary, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
-            r = -errno; unlinkat(p->parent, p->temporary, AT_REMOVEDIR);
-        }
-        if (!r && flock(p->stage, LOCK_EX | LOCK_NB)) r = -errno;
-    }
+    if (!r && (p->stage=md_stage_create(p->parent,prefix,LOCK_EX,p->temporary,&p->identity))<0) r=p->stage;
     flock(p->parent, LOCK_UN);
     if (!r) {
-        char proc[64]; snprintf(proc, sizeof(proc), "/proc/self/fd/%d", p->stage);
+        char proc[64]; md_descriptor_path(proc,0,p->stage);
         if (!realpath(proc, directory)) r = -errno;
         else if (snprintf(p->path, sizeof(p->path), "%s/store", directory) >= (int)sizeof(p->path)) r = -ENAMETOOLONG;
     }
@@ -110,7 +73,7 @@ int md_image_rebase_sources(const char *directory,const char *destination) {
     if (!r) r=md_storage_directory_path(store->lifetime->root,previous,sizeof(previous));
     if (!r) r=mdi_runtime_begin(store);
     if (!r) {
-        r=md_storage_sources_rebase(store->db,previous,destination);
+        r=md_storage_sources_rebase(store->db,previous,destination,NULL);
         store->sync_requested=1;
         r=mdi_commit(store,r);
     }
@@ -118,18 +81,16 @@ int md_image_rebase_sources(const char *directory,const char *destination) {
     return r;
 }
 
-int md_image_publish_commit(struct md_image_publish *p) {
-    struct stat metadata;
-    if (fstatat(p->stage,"store",&metadata,AT_SYMLINK_NOFOLLOW)) return -errno;
-    int directory=S_ISDIR(metadata.st_mode);
-    if (directory && !fstatat(p->stage,"store/namespace.db",&metadata,AT_SYMLINK_NOFOLLOW)) {
-        char parent[PATH_MAX],destination[PATH_MAX];
-        int r=md_storage_directory_path(p->parent,parent,sizeof(parent));
-        if (!r && snprintf(destination,sizeof(destination),"%s/%s",parent,p->name)>=(int)sizeof(destination))
-            r=-ENAMETOOLONG;
-        if (!r) r=md_image_rebase_sources(p->path,destination);
-        if (r) return r;
-    } else if (directory && errno!=ENOENT) return -errno;
+int md_image_publish_store(struct md_image_publish *p) {
+    char parent[PATH_MAX],destination[PATH_MAX];
+    int r=md_storage_directory_path(p->parent,parent,sizeof(parent));
+    if (!r && snprintf(destination,sizeof(destination),"%s/%s",parent,p->name)>=(int)sizeof(destination))
+        r=-ENAMETOOLONG;
+    if (!r) r=md_image_rebase_sources(p->path,destination);
+    return r ? r : md_image_publish_data(p);
+}
+
+int md_image_publish_data(struct md_image_publish *p) {
     if (fsync(p->stage)) return -errno;
     int r=(int)md_host_rename(p->stage,"store",p->parent,p->name,RENAME_NOREPLACE);
     if (r) return r;

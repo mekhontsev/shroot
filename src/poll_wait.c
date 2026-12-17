@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "poll_wait.h"
 #include "epoll_wait.h"
-#include "event_wait.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,8 +19,7 @@ struct md_poll_wait *md_poll_wait_new(unsigned count,int select) {
     if (!p) return NULL;
     p->count=count; p->select=select;
     p->items=calloc(count ? count : 1,sizeof(*p->items));
-    p->sources=calloc(count ? count : 1,sizeof(*p->sources));
-    if (!p->items || !p->sources) { md_poll_wait_free(p); return NULL; }
+    if (!p->items) { free(p); return NULL; }
     return p;
 }
 void md_poll_wait_free(struct md_poll_wait *p) {
@@ -82,36 +80,53 @@ int md_poll_wait_interrupted(struct md_poll_wait *p,const struct md_control_acto
     }
     return count ? count : error;
 }
+/* Sample a logical mask once. Only a blocking pass needs a wake source,
+ * and layered providers can delegate the whole sample to the caller. */
+static int sample_provider(struct md_control_file f,struct pollfd *item,int completed,int *fd) {
+    long mask;
+    if (f.ops->poll_wait) {
+        int result=f.ops->poll_wait(f.context,&mask,fd);
+        if (result) return result;
+    } else {
+        mask=f.ops->poll(f.context);
+        if (mask<0) return (int)mask;
+    }
+    /* A native probe must not erase a consumed proc-sysctl generation. */
+    short pending=completed ? item->revents : 0;
+    item->revents=pending|((short)mask&(item->events|POLLERR|POLLHUP));
+    if (fd && !item->revents && !f.ops->poll_wait && f.ops->poll_descriptor)
+        return f.ops->poll_descriptor(f.context,fd);
+    return 0;
+}
 int md_poll_wait_task(struct md_poll_wait *p,struct md_epoll_wait *wait,struct md_poll_frame *f,
         uintptr_t address,int completed,long value,const struct md_control_actor *actor,
         struct md_task_call_arguments *call,long *result) {
-    md_epoll_wait_initialize(wait,&f->wait);
     struct pollfd *native=md_poll_native(f);
     unsigned words=(p->count+63U)/64;
     unsigned long *sets=(void *)(native+p->count);
     if (completed && value<0) { *result=value; return 0; }
-    unsigned ready=0; int probe=0;
+    unsigned ready=0,sources=0; int probe=0;
     for (unsigned i=0;i<p->count;++i) {
         struct item *item=&p->items[i];
         struct md_control_file provider=md_fd_object_readiness(item->object);
         if (item->object && item->object->type->task_poll && item->poll.revents!=POLLNVAL)
             item->poll.revents=0;
-        p->sources[i]=(struct pollfd){-1,0,0};
         if (provider.ops && provider.ops->poll) {
-            long mask=provider.ops->poll(provider.context);
-            if (mask<0) { *result=mask; return 0; }
-            if (!provider.ops->poll_native || !provider.ops->poll_native(provider.context)) {
-                /* A native probe must not erase an already consumed virtual
-                 * event (for example a proc-sysctl generation notification). */
-                short pending=completed ? item->poll.revents : 0;
-                item->poll.revents=pending|((short)mask&(item->poll.events|POLLERR|POLLHUP));
-                int fd=-1,error=provider.ops->poll_wait_descriptor
-                    ? provider.ops->poll_wait_descriptor(provider.context,&fd)
-                    : provider.ops->poll_descriptor ? provider.ops->poll_descriptor(provider.context,&fd) : 0;
-                if (error) { *result=error; return 0; }
-                p->sources[i]=(struct pollfd){fd,POLLIN,0};
+            int fd=-1;
+            int original=sample_provider(provider,&item->poll,completed,
+                completed && !ready && !probe && wait->deadline ? &fd : NULL);
+            if (original<0) { *result=original; return 0; }
+            if (!original) {
                 native[i]=(struct pollfd){-1,0,0};
-                ready+=!!item->poll.revents; continue;
+                ready+=!!item->poll.revents;
+                if (fd>=0) {
+                    if (!p->sources) {
+                        p->sources=calloc(p->count,sizeof(*p->sources));
+                        if (!p->sources) { *result=-ENOMEM; return 0; }
+                    }
+                    p->sources[sources++]=(struct pollfd){fd,POLLIN,0};
+                }
+                continue;
             }
             if (completed && native[i].fd!=item->poll.fd) probe=1;
         }
@@ -129,14 +144,17 @@ int md_poll_wait_task(struct md_poll_wait *p,struct md_epoll_wait *wait,struct m
         }
         long task=task_ready(item,actor);
         if (task<0) { *result=task; return 0; }
-        item->poll.revents|=(short)task&(item->poll.events|POLLERR|POLLHUP);
+        short logical=(short)task&(item->poll.events|POLLERR|POLLHUP);
+        /* A task wake can cancel entry before the kernel samples any FD.
+         * Merge one zero-time sample with the signal, never wait again for it. */
+        if (logical && completed && wait->blocking && !value) probe=1;
+        item->poll.revents|=logical;
         ready+=!!item->poll.revents;
     }
-    if (completed && !probe && (ready || md_event_now()>=wait->deadline)) { *result=ready; return 0; }
-    wait->blocking=completed && !ready && !probe;
+    int64_t remaining=completed && !ready && !probe ? md_epoll_wait_remaining(wait) : 0;
+    if (remaining<0) { *result=remaining; return 0; }
+    if (completed && !probe && !remaining) { *result=ready; return 0; }
     wait->virtual_count=ready;
-    int64_t remaining=wait->blocking ? wait->deadline==INT64_MAX ? INT64_MAX : wait->deadline-md_event_now() : 0;
-    if (remaining<0) remaining=0;
     wait->blocking=remaining!=0;
     f->wait.timeout=(struct timespec){remaining/1000000000LL,remaining%1000000000LL};
     uintptr_t timeout=remaining==INT64_MAX ? 0 : address+offsetof(struct md_poll_frame,wait.timeout);
@@ -154,10 +172,10 @@ int md_poll_wait_task(struct md_poll_wait *p,struct md_epoll_wait *wait,struct m
         *call=(struct md_task_call_arguments){.number=SYS_pselect6,.value={p->count,bits,bits+words*sizeof(*sets),
             bits+2*words*sizeof(*sets),timeout,mask ? address+offsetof(struct md_poll_frame,signal) : 0}};
     } else *call=(struct md_task_call_arguments){.number=SYS_ppoll,.value={vector,p->count,timeout,mask,8}};
-    if (wait->blocking && p->virtual) {
+    if (wait->blocking && sources) {
         /* EVENT_WAIT: provider readiness only. The caller's native wait owns
          * its signal mask and deadline; its completion cancels this helper. */
-        long args[5]={(long)p->sources,p->count,0,0,8};
+        long args[5]={(long)p->sources,sources,0,0,8};
         int error=md_ipc_io_job_start(&wait->job,SYS_ppoll,args);
         if (error) { *result=error; return 0; }
     }

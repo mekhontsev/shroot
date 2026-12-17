@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include "fd_table_observation.h"
 #include "robust_futex.h"
+#include "task_birth.h"
 #include "task_child_reap.h"
 #include "task_checkpoint.h"
 #include "task_quiesce.h"
 #include "task_retained.h"
+#include "task_registers.h"
 #include "task_robust.h"
 #include <asm/ptrace.h>
 #include <assert.h>
@@ -119,6 +121,43 @@ static struct md_interception_abi retained_abi(void) {
     return (struct md_interception_abi){.compare_exchange=(uintptr_t)md_guest_compare_exchange,
         .exchanged=(uintptr_t)md_guest_exchanged,.task_call=(uintptr_t)md_test_task_call,
         .task_return=(uintptr_t)md_test_task_return,.task_completed=(uintptr_t)md_test_task_completed};
+}
+static size_t register_reply_size;
+static int register_reply_error,register_writes;
+static long register_reply(int request,pid_t pid,void *address,void *data) {
+    assert(pid==getpid() && (uintptr_t)address==NT_PRSTATUS);
+    assert(request==PTRACE_GETREGSET || request==PTRACE_SETREGSET);
+    struct iovec *io=data;
+    assert(io->iov_len==sizeof(struct user_pt_regs));
+    if (request==PTRACE_SETREGSET) ++register_writes;
+    if (register_reply_error) { errno=register_reply_error; return -1; }
+    if (request==PTRACE_GETREGSET) memset(io->iov_base,0,register_reply_size);
+    io->iov_len=register_reply_size;
+    return 0;
+}
+static void register_contract(void) {
+    struct md_interception_abi abi=retained_abi();
+    const size_t sizes[]={0,sizeof(struct user_pt_regs)-sizeof(uint64_t),sizeof(struct user_pt_regs)};
+    for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);++i) {
+        register_reply_size=sizes[i];
+        struct user_pt_regs registers={0};
+        int expected=sizes[i]==sizeof(registers) ? 0 : -EIO;
+        for (int writing=0;writing<=1;++writing)
+            assert(md_task_registers_access(register_reply,getpid(),&registers,writing)==expected);
+        if (!expected) continue;
+        register_writes=0;
+        struct md_task_robust task={0};
+        assert(md_task_robust_begin(&task,register_reply,getpid(),&abi,0,owner)==-EIO);
+        assert(!task.running && !task.cleanup.request.operation);
+        assert(md_task_birth_terminal(register_reply,getpid(),SYS_clone,0)==-EIO);
+        assert(md_task_call_cancel_entry(register_reply,getpid(),abi.task_return)==-EIO);
+        assert(!register_writes);
+    }
+    register_reply_error=EACCES;
+    struct user_pt_regs registers;
+    assert(md_task_registers_access(register_reply,getpid(),&registers,0)==-EACCES);
+    register_reply_error=0;
+    puts("PASS register custody: complete frames only, original errno, no continuation after a short read");
 }
 static long cursor_trace(int request,pid_t pid,void *address,void *data) {
     assert(request==PTRACE_GETREGSET && pid==getpid() && (uintptr_t)address==NT_PRSTATUS);
@@ -856,6 +895,7 @@ int main(int argc,char **argv) {
     }
     if (argc==3 && !strcmp(argv[1],"--native")) { native(argv[2],argv[0]); return 0; }
     assert(argc==1);
+    register_contract();
     ordinary(); races(); incomplete(); malformed(); scheduling(); read_only_cleanup(); retained_termination();
     for (int loss=LOSE_CREATOR;loss<=IN_FLIGHT;++loss) cancelled_probe(loss);
     puts("PASS retained scratch: creator/actor loss, exact release, denial and no replay");

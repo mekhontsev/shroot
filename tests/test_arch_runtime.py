@@ -26,10 +26,9 @@ def main():
     suite = Suite(args.build, args.build)
     suite.report['instance'] = args.store
     suite.report['pacmanFilesystemSandbox'] = True
-    base = [suite.runner, '--store', args.store, '--user', '0:0',
-            '--deadline-seconds', '180', '--']
+    prefix = [suite.runner, '--store', args.store, '--user', '0:0', '--deadline-seconds', '180']
+    base = prefix + ['--']
     guest_dir = '/tmp/md-arch-' + suite.report['id']
-    guest_created = False
     try:
         suite.command(base + ['/bin/sh', '-ec',
             '. /etc/os-release; test "$ID" = archarm\n'
@@ -52,23 +51,20 @@ def main():
         suite.report['fixtureSha256'] = digest
         suite.chmod('755', native_fixture)
         suite.report['nativeLandlockProbe'] = observe(suite, [native_fixture, '--probe'])
-        suite.command(base + ['/bin/mkdir', guest_dir])
-        guest_created = True
-        # Keep the executable in the inode store; the mount variant creates its
-        # own private topology, separate from the fixture's transport binding.
-        suite.command([suite.runner, '--store', args.store, '--user', '0:0',
-                       '--bind-ro', suite.base, guest_dir, '--', '/bin/cp',
-                       guest_dir + '/landlock-contract', '/tmp/md-landlock-' + suite.report['id']])
-        guest_fixture = '/tmp/md-landlock-' + suite.report['id']
-        suite.command(base + ['/bin/mv', guest_fixture, guest_dir + '/contract'])
-        guest_fixture = guest_dir + '/contract'
-        suite.command(base + [guest_fixture, '--setup-only', guest_dir])
-        contract = observe(suite, base + [guest_fixture, guest_dir])
-        suite.report['cases'].append({'name': 'landlock-filesystem-contract',
-                                      'passed': contract['exitCode'] == 0, 'result': contract})
-        mounts = observe(suite, base + [guest_fixture, '--mounts', guest_dir])
-        suite.report['cases'].append({'name': 'landlock-mount-contract',
-                                      'passed': mounts['exitCode'] == 0, 'result': mounts})
+        with suite.guest_directories(prefix, guest_dir, recursive=True):
+            # Only the source directory is bound; the executable lives in the inode store.
+            source_dir = guest_dir + '/source'
+            guest_fixture = guest_dir + '/contract'
+            suite.command(base + ['/bin/mkdir', source_dir])
+            suite.command(prefix + ['--bind-ro', suite.base, source_dir, '--', '/bin/cp',
+                                    source_dir + '/landlock-contract', guest_fixture])
+            suite.command(base + [guest_fixture, '--setup-only', guest_dir])
+            contract = observe(suite, base + [guest_fixture, guest_dir])
+            suite.report['cases'].append({'name': 'landlock-filesystem-contract',
+                                          'passed': contract['exitCode'] == 0, 'result': contract})
+            mounts = observe(suite, base + [guest_fixture, '--mounts', guest_dir])
+            suite.report['cases'].append({'name': 'landlock-mount-contract',
+                                          'passed': mounts['exitCode'] == 0, 'result': mounts})
         sync = observe(suite, base + ['/usr/bin/pacman', '-Syy', '--noconfirm'], timeout=200)
         suite.report['cases'].append({'name': 'stock-pacman-sync',
                                       'passed': sync['exitCode'] == 0, 'result': sync})
@@ -95,12 +91,7 @@ def main():
         suite.report['failure'] = repr(error)
         raise
     finally:
-        try:
-            if guest_created:
-                suite.command(base + ['/bin/rm', '-rf', guest_dir,
-                                      '/tmp/md-landlock-' + suite.report['id']])
-        finally:
-            suite.finish()
+        suite.finish()
     return 0 if suite.report['passed'] else 1
 
 

@@ -102,7 +102,7 @@ unsigned md_render_device_minor(struct md_control_file file) {
 static int metadata(void *context,struct stat *st) {
     struct device *d=context;
     *st=(struct stat){.st_mode=S_IFCHR|0666,.st_nlink=1,.st_ino=d->minor,
-        .st_dev=makedev(0,99),.st_rdev=makedev(226,d->minor),.st_blksize=4096}; return 0;
+        .st_dev=makedev(0,99),.st_rdev=makedev(226,d->minor),.st_blksize=getpagesize()}; return 0;
 }
 static int access_device(void *context,const struct md_identity *identity,unsigned mode) {
     (void)context; (void)identity; return mode&X_OK ? -EACCES : 0;

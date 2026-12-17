@@ -5,6 +5,7 @@
 #include <sys/syscall.h>
 #include "linux_abi.h"
 #include "host_policy.h"
+#include "host_open.h"
 
 extern long __real_md_raw(long, long, long, long, long, long, long);
 extern long __real_syscall(long, ...);
@@ -68,14 +69,8 @@ long md_host_access(long dir, long path, long mode, long flags) {
         if (dir == AT_FDCWD) path = (long)".";
         else {
             if (dir < 0) return -EBADF;
-            const char prefix[] = "/proc/self/fd/";
-            unsigned n = 0;
-            for (; prefix[n]; ++n) buffer[n] = prefix[n];
-            char digits[24]; unsigned count = 0;
-            unsigned long value = (unsigned long)dir;
-            do { digits[count++] = '0' + value % 10; value /= 10; } while (value);
-            while (count) buffer[n++] = digits[--count];
-            buffer[n] = 0; path = (long)buffer; dir = AT_FDCWD;
+            md_descriptor_path(buffer,0,(unsigned)dir);
+            path = (long)buffer; dir = AT_FDCWD;
         }
     }
     long result = __real_md_raw(SYS_faccessat, dir, path, mode, 0, 0, 0);

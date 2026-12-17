@@ -3,6 +3,8 @@
 #include "inode_custody.h"
 #include "temporary_directory.h"
 #include "fs_wire.h"
+#include "test_fd_count.h"
+#include "test_mount_fault.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -14,13 +16,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-void test_mount_allocation_failure_after(int count);
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d); unsigned count=0;
-    struct dirent *entry;
-    while ((entry=readdir(d))) if (entry->d_name[0]!='.') ++count;
-    assert(!closedir(d)); return count;
-}
 static unsigned entries(int parent) {
     int fd=openat(parent,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
     DIR *d=fdopendir(fd); assert(d); unsigned count=0; struct dirent *entry;
@@ -31,8 +26,9 @@ static unsigned entries(int parent) {
 static void temporary_recovery(int parent) {
     assert(!mkdirat(parent,"unrelated",0700));
     assert(!mkdirat(parent,".md-transient-not-owned",0700));
-    for (unsigned i=0;i<10;++i) {
-        unsigned variant=i%5;
+    enum { variants=6 };
+    for (unsigned i=0;i<2*variants;++i) {
+        unsigned variant=i%variants;
         int root=md_temporary_directory_new(parent); assert(root>=0);
         assert(!symlinkat("../unrelated",root,"outside"));
         assert(!mkdirat(root,"nested",0700));
@@ -47,20 +43,24 @@ static void temporary_recovery(int parent) {
         if (!variant) assert(!unlinkat(root,MD_TEMPORARY_DIRECTORY_MARKER,0));
         else if (variant==1) assert(!ftruncate(marker,0));
         else if (variant==2) assert(!ftruncate(marker,size-1));
+        else if (variant==5) {
+            assert(!unlinkat(root,MD_TEMPORARY_DIRECTORY_MARKER,0));
+            assert(!mkfifoat(root,MD_TEMPORARY_DIRECTORY_MARKER,0600));
+        }
         else {
             if (variant==3) memset(saved,0,(size_t)size);
             else saved[size-1]^=1;
             assert(pwrite(marker,saved,(size_t)size,0)==size);
         }
         assert(!fchmod(marker,0400) && !close(marker));
-        assert(md_temporary_directory_check(root)==(!variant ? -ENOENT : -ESTALE));
+        assert(md_temporary_directory_check(root)==(!variant ? -ENOENT : variant==5 ? -ESPIPE : -ESTALE));
         /* A damaged marker never revokes a live lease, including one retained
          * while admitting a different provider. Final close models lost owners. */
         assert(!md_temporary_directory_collect(parent) && entries(parent)==3);
         int other=md_temporary_directory_new(parent); assert(other>=0 && entries(parent)==4);
         md_temporary_directory_release(other);
         assert(entries(parent)==3);
-        if (i<5) assert(!close(root));
+        if (i<variants) assert(!close(root));
         else { md_temporary_directory_release(root); assert(entries(parent)==2); }
         assert(!md_temporary_directory_collect(parent) && entries(parent)==2);
         assert(!faccessat(parent,"unrelated",F_OK,0));
@@ -111,7 +111,7 @@ int test_transient_store_child(int argc, char **argv) {
     assert(write(socket,"d",1)==1); close(socket); return 0;
 }
 static void transferred(int parent) {
-    struct md_user_namespace *namespace=md_user_namespace_new(NULL,1000,2000,0); assert(namespace);
+    struct md_user_namespace *namespace=md_user_namespace_new(NULL,1000,2000,0,UINT64_MAX); assert(namespace);
     struct md_user_authority authority={.uid=1000,.gid=2000,.caps=UINT64_MAX};
     struct md_id_extent map={0,1000,1};
     assert(!md_user_namespace_map(namespace,0,&authority,&authority,&map,1));
@@ -241,11 +241,11 @@ void test_transient_store(const char *base) {
     char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/transient",base);
     assert(!mkdir(path,0700));
     int parent=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     temporary_recovery(parent);
     recovery(parent);
     reconfiguration(parent);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     for (unsigned i=0;i<32;++i) {
         struct md_inode_store *s=NULL; assert(!md_inode_store_transient(parent,NULL,&s));
         assert(s->lifetime->temporary && !md_temporary_directory_check(s->lifetime->root));
@@ -256,7 +256,7 @@ void test_transient_store(const char *base) {
         assert(entries(parent)==1 && !md_temporary_directory_collect(parent));
         assert(!md_inode_store_reconnect(owner,&s)); content(s);
         md_inode_store_close(s); md_inode_lifetime_release(owner);
-        assert(entries(parent)==0 && descriptors()==before);
+        assert(entries(parent)==0 && md_test_open_fds()==before);
     }
     puts("PASS transient stores: retained connection reopen, shared data and exact final retirement");
     for (unsigned drop=0;drop<2;++drop) {
@@ -272,11 +272,11 @@ void test_transient_store(const char *base) {
             assert(!md_inode_custody_import(&p,p.fd[1],&owner) && owner->temporary);
             md_inode_lifetime_release(owner);
         }
-        assert(!entries(parent) && descriptors()==before);
+        assert(!entries(parent) && md_test_open_fds()==before);
     }
     puts("PASS transient custody: import, unpublished parcel discard and admission recovery");
     transferred(parent);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS transient store: queued rights outlive publisher, fresh exec importer owns final cleanup");
     for (int i=0;i<4;++i) {
         struct md_inode_store *s=NULL;
@@ -285,7 +285,7 @@ void test_transient_store(const char *base) {
         test_mount_allocation_failure_after(-1);
         if (!r) md_inode_store_close(s);
         else assert(r==-ENOMEM && !s);
-        assert(!md_temporary_directory_collect(parent) && !entries(parent) && descriptors()==before);
+        assert(!md_temporary_directory_collect(parent) && !entries(parent) && md_test_open_fds()==before);
     }
     assert(!close(parent));
 }

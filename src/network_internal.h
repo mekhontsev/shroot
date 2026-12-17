@@ -1,6 +1,7 @@
 #ifndef MD_NETWORK_INTERNAL_H
 #define MD_NETWORK_INTERNAL_H
 #include "network_namespace.h"
+#include "netlink_socket.h"
 #include "network_ip.h"
 #include "network_transport.h"
 #include "network_vxlan.h"
@@ -66,7 +67,7 @@ struct md_network_fabric {
     int endpoints_enabled;
     const char *loopback_parent;
     int loopback_directory; /* Owned directory fd + 1, allocated on first private bind. */
-    uint64_t policy_generation, endpoint_generation;
+    uint64_t link_generation, policy_generation, endpoint_generation;
     struct md_network_forward *forward;
     int64_t configuration_deadline;
 };
@@ -94,6 +95,7 @@ struct md_network_namespace {
     struct md_network_ipv4_policy all, defaults;
     struct md_network_ipv6_policy all6, defaults6;
     struct md_network_listener *listeners;
+    uint32_t netlink_port_cursor;
     struct md_network_ethernet *ethernet;
     struct md_network_raw6 *raw6;
     struct md_network_raw4 *raw4;
@@ -104,14 +106,19 @@ struct md_network_namespace {
     struct md_network_vxlan_port *vxlan;
     atomic_bool packet_enabled;
 };
+struct md_network_log_subscription {
+    uint16_t group;
+    uint8_t metadata;
+};
 /* Weak listeners are removed under the fabric lock before final FD release.
  * Only committed topology changes are broadcast. Delivery never blocks. */
 struct md_network_listener {
     struct md_network_listener *next;
     int peer, protocol;
-    uint32_t groups, port;
-    uint32_t logs[16]; /* NFLOG group + 1, zero is an unused subscription. */
-    uint16_t log_metadata;
+    struct md_netlink_groups groups;
+    uint32_t port;
+    struct md_network_log_subscription logs[16];
+    unsigned log_count;
     int overflow, no_enobufs, broadcast_error;
 };
 static inline int md_network_forwarding(const struct md_network_namespace *n,unsigned family,unsigned input) {
@@ -120,16 +127,56 @@ static inline int md_network_forwarding(const struct md_network_namespace *n,uns
         return n->links[i].ipv6.forwarding && !n->links[i].ipv6.disabled;
     return n->all6.forwarding;
 }
+/* Valid only for the current fabric lock turn. */
+uint32_t md_network_route_groups(const struct md_network_namespace *);
 unsigned md_network_broadcast(struct md_network_namespace *,unsigned,const void *,size_t);
-void md_network_listener_deliver(struct md_network_listener *,const void *,size_t);
+int md_network_listener_deliver(struct md_network_listener *,const struct md_network_packet *,const void *,size_t);
 /* Mutators below run under the fabric lock. No guest IO or blocking syscall
  * may span that lock. Namespaces are weakly listed and unlink before release. */
 struct md_network_interface *md_network_interface_find(struct md_network_namespace *,unsigned,const char *);
+static inline int md_network_device_equal(struct md_network_device a,struct md_network_device b) {
+    return a.index==b.index && a.lifetime==b.lifetime;
+}
+static inline struct md_network_device md_network_device_of(const struct md_network_interface *link) {
+    return link ? (struct md_network_device){.index=link->info.index,.lifetime=link->policy_id}
+                : (struct md_network_device){0};
+}
+static inline int md_network_device_matches(struct md_network_device device,const struct md_network_interface *link) {
+    return !device.index || md_network_device_equal(device,md_network_device_of(link));
+}
+static inline struct md_network_device md_network_device_by_index(struct md_network_namespace *n,unsigned index) {
+    struct md_network_interface *link=index ? md_network_interface_find(n,index,NULL) : NULL;
+    return (struct md_network_device){.index=index,.lifetime=link ? link->policy_id : 0};
+}
+int md_network_device_set(struct md_network_namespace *,const struct md_identity *,struct md_network_device *,
+    const char *name,int index);
+int md_network_device_name(struct md_network_namespace *,struct md_network_device,void *,size_t);
 /* Caller holds the fabric lock; all link observers share this projection. */
 struct md_network_link md_network_interface_snapshot(struct md_network_namespace *,const struct md_network_interface *);
 int md_network_interface_reserve(struct md_network_namespace *,unsigned);
 int md_network_interface_add(struct md_network_namespace *,enum md_network_link_kind,const char *,unsigned *);
+/* Append-only changes can roll back in constant time. For other changes
+ * the journal restores the owned entries before rewinding their IDs. */
+struct md_network_link_mark {
+    unsigned count,next_index;
+    uint64_t next_policy;
+};
+static inline struct md_network_link_mark md_network_link_mark(const struct md_network_namespace *n) {
+    return (struct md_network_link_mark){n->count,n->fabric->next_index,n->next_policy};
+}
+static inline void md_network_link_rewind(struct md_network_namespace *n,struct md_network_link_mark mark) {
+    n->count=mark.count;
+    n->fabric->next_index=mark.next_index;
+    n->next_policy=mark.next_policy;
+}
 int md_network_interface_remove(struct md_network_namespace *,unsigned);
+/* Drop resources only for a committed removal. A veth peer can change
+ * carrier across namespaces, so publish link changes across the fabric. */
+void md_network_links_prune(struct md_network_namespace *);
+void md_network_links_changed(struct md_network_fabric *);
+/* Irreversible loss of a device or peer under the fabric lock. The caller
+ * refreshes forwarding after the entire batch of retirements. */
+void md_network_interface_retire(struct md_network_namespace *,unsigned);
 int md_network_interface_move(struct md_network_namespace *,unsigned,struct md_network_namespace *,const char *);
 /* NULL ingress denotes locally generated bridge traffic. */
 int md_network_bridge_forward(const struct md_network_interface *ingress,const struct md_network_interface *egress);

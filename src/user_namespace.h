@@ -10,6 +10,9 @@ struct md_user_namespace;
 struct md_user_namespace_key { uint64_t device, inode, generation; };
 /* Stable policy-page identity, usable as a cache key without retaining a live namespace. */
 struct md_user_namespace_key md_user_namespace_key(const struct md_user_namespace *);
+static inline int md_user_namespace_key_equal(struct md_user_namespace_key a,struct md_user_namespace_key b) {
+    return a.device==b.device && a.inode==b.inode && a.generation==b.generation;
+}
 enum { MD_USER_OVERFLOW_ID=65534, MD_USER_MAP_EXTENTS=340, MD_USER_NAMESPACE_DEPTH=33 };
 struct md_id_extent { uint32_t inside, outside, count; };
 struct md_user_authority {
@@ -18,7 +21,9 @@ struct md_user_authority {
     uint64_t caps;
 };
 struct md_user_namespace *md_user_namespace_new(struct md_user_namespace *parent,
-    uint32_t owner, uint32_t group, int creator_setfcap);
+    uint32_t owner, uint32_t group, int creator_setfcap, uint64_t creator_nproc);
+/* Task accounting is local to the creating supervisor, not imported file custody. */
+int md_user_namespace_creator_nproc(const struct md_user_namespace *,uint64_t *);
 struct md_user_namespace *md_user_namespace_retain(struct md_user_namespace *);
 void md_user_namespace_release(struct md_user_namespace *);
 uint32_t md_user_namespace_into(const struct md_user_namespace *, int group, uint32_t);
@@ -64,5 +69,7 @@ int md_user_charge_acquire(struct md_user_namespace *,uint32_t uid,
 int md_user_charge_add(struct md_user_charge *,enum md_user_resource);
 void md_user_charge_release(struct md_user_charge *,enum md_user_resource);
 int md_user_namespace_export(const struct md_user_namespace *, int *, unsigned capacity);
-int md_user_namespace_import(const int *, unsigned count, struct md_user_namespace **);
+/* Import from checked, distinct CLOEXEC parcel slots. Success consumes the
+ * complete vector and marks each slot -1. Failure leaves it untouched. */
+int md_user_namespace_import(int *, unsigned count, struct md_user_namespace **);
 #endif

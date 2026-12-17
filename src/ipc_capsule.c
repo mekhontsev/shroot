@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "ipc_capsule.h"
 #include "ipc_scope.h"
+#include "private_tree.h"
 #include "fd_bundle.h"
 #include "fs_origin_transfer.h"
 #include "descriptor_inode.h"
@@ -16,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/random.h>
+#include "host_random.h"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -54,8 +55,8 @@ static int epoch_key(const struct md_ipc_scope *scope, unsigned char *key) {
         }
     }
     if (!error && created) {
-        ssize_t n=getrandom(key,KEY_BYTES,0);
-        if (n!=KEY_BYTES) error=n<0 ? -errno : -EIO;
+        ssize_t n;
+        error=md_random_bytes(key,KEY_BYTES);
         if (!error && (n=write(fd,key,KEY_BYTES))!=KEY_BYTES) error=n<0 ? -errno : -EIO;
         if (!error && renameat(dir,"auth.pending",dir,"auth")) error=-errno;
     } else if (!error) {
@@ -68,8 +69,8 @@ static int epoch_key(const struct md_ipc_scope *scope, unsigned char *key) {
             if (n!=KEY_BYTES) error=n<0 ? -errno : -EIO;
         }
     }
-    if (error && created) unlinkat(dir,"auth.pending",0);
-    if (fd>=0) close(fd);
+    if (error && created) md_discard_open_file(dir,"auth.pending",fd);
+    else if (fd>=0) close(fd);
     if (gate>=0) close(gate);
     close(dir); return error;
 }

@@ -11,6 +11,8 @@ struct md_received_fds {
     int fds[];
 };
 int md_received_fds_reserve(struct md_received_fds **, unsigned capacity);
+/* Exclusive append takes fd and retains the optional origin only on success. */
+int md_received_fds_append(struct md_received_fds **, int fd, struct md_fd_object *origin);
 /* Join two exclusively owned custody vectors, including annotations. Success
  * consumes the tail; failure changes neither vector nor descriptor ownership.
  * Exclusive accumulation reuses geometric capacity, including annotations. */

@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "task_wait.h"
 #include "fd_selector.h"
+#include "file_snapshot.h"
+#include "ofd_order.h"
+#include "test_ofd_control.h"
 #include "fs_worker.h"
 #include "device_tree.h"
 #include "fuse_device.h"
@@ -12,6 +15,7 @@
 #include "fs_buffer.h"
 #include "fs_wire.h"
 #include "test_fd_accounting.h"
+#include "test_fd_capacity.h"
 #include "fs_buffer_service.h"
 #include "fd_mutation.h"
 #include "fd_channel.h"
@@ -22,6 +26,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <limits.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -128,18 +133,6 @@ static void kill_open(void) {
     struct sock_fprog program={sizeof(code)/sizeof(*code),code};
     assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
 }
-static unsigned low_fds(void) {
-    unsigned count=0;
-    for (int i=0;i<64;++i) if (fcntl(i,F_GETFD)>=0) ++count;
-    return count;
-}
-static unsigned all_fds(void) {
-    DIR *directory=opendir("/proc/self/fd"); assert(directory);
-    unsigned count=0; struct dirent *entry;
-    while ((entry=readdir(directory)))
-        if (strcmp(entry->d_name,".") && strcmp(entry->d_name,"..")) ++count;
-    assert(!closedir(directory)); return count;
-}
 static int shared_peer(void *context) {
     struct payload *data=context;
     sigset_t set; sigemptyset(&set); sigaddset(&set,SIGUSR1);
@@ -149,14 +142,14 @@ static int shared_peer(void *context) {
     assert(!sigwait(&set,&signal) && signal==SIGUSR1);
     if (data->survivor_fd>=0) {
         struct stat st;
-        assert(low_fds()==data->peer_before+1 && !fstat(data->survivor_fd,&st));
+        assert(md_test_fd_low_count()==data->peer_before+1 && !fstat(data->survivor_fd,&st));
         assert(st.st_dev==data->reply.result.device && st.st_ino==data->reply.result.inode
             && (st.st_mode&S_IFMT)==data->reply.result.type);
         assert(fcntl(data->survivor_fd,F_GETFD)==FD_CLOEXEC);
-        assert(fcntl(data->survivor_fd,F_GETFL)&O_PATH);
+        assert(md_test_status_flags(data->survivor_fd)&O_PATH);
         assert(!close(data->survivor_fd));
     }
-    data->peer_after=low_fds();
+    data->peer_after=md_test_fd_low_count();
     return data->peer_after==data->peer_before ? 0 : 98;
 }
 static void receiver(int protected, int slots, unsigned kind, pid_t parent,
@@ -164,14 +157,10 @@ static void receiver(int protected, int slots, unsigned kind, pid_t parent,
     assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
     if (getppid()!=parent) _exit(99);
     if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
-    struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit) && limit.rlim_max>=64);
-    limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-    int last=-1,next;
-    while ((next=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) last=next;
-    assert(errno==EMFILE && last>=0);
-    if (slots) assert(!close(last));
+    md_test_fd_limit();
+    md_test_fd_fill_child(STDERR_FILENO,slots);
     no_socket();
-    unsigned before=low_fds();
+    unsigned before=md_test_fd_low_count();
     if (shared) {
         sigset_t set; sigemptyset(&set); sigaddset(&set,SIGUSR1);
         assert(!sigprocmask(SIG_BLOCK,&set,NULL));
@@ -185,7 +174,7 @@ static void receiver(int protected, int slots, unsigned kind, pid_t parent,
     data->kind=kind; object_path(data->path);
     union frame request={.words={1,strlen(data->path)+1}};
     md_lifecycle_bridge(&request);
-    assert(request.words[0]==3 && low_fds()==before && !strncmp(data->reply.result.path,"/proc/",6));
+    assert(request.words[0]==3 && md_test_fd_low_count()==before && !strncmp(data->reply.result.path,"/proc/",6));
     if (data->cancellation>=OPEN_ENTRY) {
         if (data->cancellation==OPEN_FILTER) kill_open();
         md_lifecycle_open(data->reply.result.path,data->unsigned_argument);
@@ -196,12 +185,12 @@ static void receiver(int protected, int slots, unsigned kind, pid_t parent,
     if (slots) {
         struct stat st; assert(fd>=0 && !fstat(fd,&st));
         assert(st.st_dev==data->reply.result.device && st.st_ino==data->reply.result.inode
-            && (st.st_mode&S_IFMT)==data->reply.result.type && low_fds()==before+1);
-    } else assert(fd==-1 && errno==EMFILE && low_fds()==before);
+            && (st.st_mode&S_IFMT)==data->reply.result.type && md_test_fd_low_count()==before+1);
+    } else assert(fd==-1 && errno==EMFILE && md_test_fd_low_count()==before);
     union frame receipt={.words={2,(uint64_t)(long)result}};
     md_lifecycle_bridge(&receipt);
     if (fd>=0) assert(!close(fd));
-    assert(low_fds()==before);
+    assert(md_test_fd_low_count()==before);
     _exit(0);
 }
 static void exec_receiver(int protected, int slots, unsigned kind, pid_t parent,
@@ -269,7 +258,8 @@ static long terminal_open(pid_t child, int cancellation, int slots, const struct
     struct user_pt_regs r;
     struct iovec v={&r,sizeof(r)};
     assert(!ptrace(PTRACE_GETREGSET,child,(void *)NT_PRSTATUS,&v));
-    assert(r.pc==(uintptr_t)md_lifecycle_open_gate && r.regs[8]==SYS_openat);
+    assert(v.iov_len==sizeof(r) && r.pc==(uintptr_t)md_lifecycle_open_gate && r.regs[8]==SYS_openat);
+    assert(r.regs[0]==mutation->args[0] && r.regs[2]==mutation->args[2]);
     r.pc+=4; assert(!ptrace(PTRACE_SETREGSET,child,(void *)NT_PRSTATUS,&v));
     assert(!ptrace(PTRACE_SYSCALL,child,0,0));
     status=wait_child(child);
@@ -396,7 +386,7 @@ static void prepare(const char *store, unsigned kind) {
 static void path_request(const char *store, unsigned kind, int protected, int slots,
         int cancelled, int shared, int exec_image, int unsigned_argument) {
     prepare(store,kind);
-    unsigned initial=all_fds();
+    unsigned initial=md_test_open_fds();
     struct md_interception_buffers *pool=NULL;
     struct md_interception_buffer task={0},blocked={0};
     struct md_buffer_span span;
@@ -532,7 +522,7 @@ static void path_request(const char *store, unsigned kind, int protected, int sl
         assert(!md_inode_unlink(s,-1,q.path,kind==1 ? AT_REMOVEDIR : 0));
         md_inode_store_close(s);
     }
-    unsigned remaining=all_fds();
+    unsigned remaining=md_test_open_fds();
     if (remaining!=initial) {
         fprintf(stderr,"O_PATH descriptor balance kind=%u protected=%d slots=%d cancelled=%d shared=%d exec=%d unsigned=%d before=%u after=%u\n",
             kind,protected,slots,cancelled,shared,exec_image,unsigned_argument,initial,remaining);
@@ -755,18 +745,18 @@ int __wrap_md_fs_listener_bind(const char *endpoint) {
 }
 static void worker_start_failure(const char *store) {
     md_test_prepare_fd_transfer();
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     char endpoint[80],missing[PATH_MAX];
     snprintf(endpoint,sizeof(endpoint),"md-worker-start-%d",getpid());
     assert(snprintf(missing,sizeof(missing),"%s/missing-runtime",store)<PATH_MAX);
     struct md_fs_worker *worker=NULL;
     atomic_store(&listener_timeout,1);
     assert(md_fs_worker_start(store,endpoint,NULL,NULL,NULL,NULL,&worker)==-ETIMEDOUT);
-    assert(!worker && all_fds()==before);
+    assert(!worker && md_test_open_fds()==before);
     assert(md_fs_worker_start(missing,endpoint,NULL,NULL,NULL,NULL,&worker)==-ENOENT);
-    assert(!worker && all_fds()==before);
+    assert(!worker && md_test_open_fds()==before);
     assert(md_fs_worker_start(store,"",NULL,NULL,NULL,NULL,&worker)==-EINVAL);
-    assert(!worker && all_fds()==before);
+    assert(!worker && md_test_open_fds()==before);
     int listener=md_fs_listener_bind(endpoint); assert(listener>=0);
     struct sockaddr_un address;
     long length=md_fs_address(endpoint,&address); assert(length>0);
@@ -776,7 +766,7 @@ static void worker_start_failure(const char *store) {
     assert(!md_fs_listener_activate(listener));
     assert(!connect(peer,(struct sockaddr *)&address,(socklen_t)length) && !close(peer));
     assert(md_fs_worker_start(store,endpoint,NULL,NULL,NULL,NULL,&worker)==-EADDRINUSE);
-    assert(!worker && fcntl(listener,F_GETFD)>=0 && all_fds()==before+1);
+    assert(!worker && fcntl(listener,F_GETFD)>=0 && md_test_open_fds()==before+1);
     assert(!close(listener));
     startup_gate=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(startup_gate>=0);
     startup_waits=1;
@@ -792,7 +782,7 @@ static void worker_start_failure(const char *store) {
     assert(!r && !device_wait && !md_fs_worker_stop(worker));
     assert(!close(device_reached) && !close(device_continue));
     device_reached=device_continue=-1;
-    assert(all_fds()==before);
+    assert(md_test_open_fds()==before);
     char mounts[PATH_MAX];
     assert(snprintf(mounts,sizeof(mounts),"%s/mounts",store)<PATH_MAX);
     DIR *dir=opendir(mounts); assert(dir);
@@ -864,7 +854,7 @@ static void worker_copy_fence(struct md_fs_worker *worker) {
     puts("PASS worker copy fence: in-flight drain, later-copy independence, cancellation, checked output and rejected custody");
 }
 static void worker_pause(const char *store) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     for (int stop=0;stop<2;++stop) {
         char endpoint[80]; snprintf(endpoint,sizeof(endpoint),"md-worker-pause-%d-%d",getpid(),stop);
         struct md_fs_worker *worker=NULL;
@@ -953,7 +943,7 @@ static void worker_pause(const char *store) {
             assert(!md_fs_worker_stop(worker) && !copies.owner);
             assert(!close(gate) && !close(started));
         }
-        assert(all_fds()==before);
+        assert(md_test_open_fds()==before);
     }
     puts("PASS worker quiescence: confirmed pause, independent workers, deferred work, cancellation before acknowledgement, reuse and shutdown without FD leaks");
 }
@@ -990,6 +980,14 @@ static void worker_event(struct md_fs_worker *w) {
     assert(md_event_wait_fd(md_fs_worker_fd(w),POLLIN,INT64_MAX)>=0);
     assert(!md_fs_worker_dispatch(w));
 }
+/* The sentinel proves earlier submissions have had a turn. A continuation
+ * waiting on a different owner need not have completed. */
+static void worker_checkpoint(struct md_fs_worker *worker,struct md_fs_worker_pause *pause) {
+    struct queued sentinel={.work={.run=queued_run,.complete=queued_complete},.gate=-1};
+    assert(!md_fs_worker_submit(worker,&sentinel.work));
+    if (pause) assert(!md_fs_worker_pause_end(pause));
+    while (!sentinel.completed) worker_event(worker);
+}
 static long status_call(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
         struct md_guest_domain *fs,const struct md_fs_request *q) {
     int callbacks=buffer_callbacks;
@@ -1003,7 +1001,7 @@ static long status_call(struct md_fs_buffer_service *service,struct md_fs_worker
 }
 static void status_delivery(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
         struct md_task_resources *resources,struct md_resource_wakeup *token) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     char path[64]="/scalar-owned";
     struct md_fs_request q={.operation=MD_FS_MKDIR,.directory={-1,-1},.path={path},.mode=0700};
     struct md_fs_buffer_request *r=NULL;
@@ -1052,7 +1050,7 @@ static void status_delivery(struct md_fs_buffer_service *service,struct md_fs_wo
     assert(status_call(service,worker,resources->fs,&q)==-ENOENT);
     q.path[0]="relative"; q.directory[0]=123;
     assert(status_call(service,worker,resources->fs,&q)==MD_FS_BUFFER_NEEDS_TASK);
-    assert(all_fds()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS scalar receipts: owned operands, exact errno, queued capture, cancellation before/after admission, no replay or mapped buffer");
 }
 static struct md_fs_buffer_request *buffer_request(struct md_fs_buffer_service *service,
@@ -1068,7 +1066,7 @@ static struct md_fs_buffer_request *buffer_request(struct md_fs_buffer_service *
 }
 static void owned_snapshot_delivery(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
         struct md_task_resources *resources,struct md_resource_wakeup *token) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     struct md_fs_buffer_request *request=NULL;
     assert(md_fs_buffer_snapshot_copy(service,getpid(),resources->fs,O_RDWR,"x",1,&request)==-EACCES);
     for (unsigned cancel=0;cancel<2;++cancel) for (unsigned empty=0;empty<2;++empty) {
@@ -1083,10 +1081,7 @@ static void owned_snapshot_delivery(struct md_fs_buffer_service *service,struct 
         memset(bytes,'b',sizeof(bytes));
         assert(!md_fs_buffer_progress(service) && buffer_callbacks==callbacks);
         if (cancel) md_fs_buffer_cancel(&request);
-        struct queued sentinel={.work={.run=queued_run,.complete=queued_complete},.gate=-1,.started=-1};
-        assert(!md_fs_worker_submit(worker,&sentinel.work));
-        assert(!md_fs_worker_pause_end(&pause));
-        while (!sentinel.completed) worker_event(worker);
+        worker_checkpoint(worker,&pause);
         assert(buffer_callbacks==callbacks+!cancel);
         if (!cancel) {
             assert(!buffer_error && buffered_open.fd>=0);
@@ -1095,16 +1090,48 @@ static void owned_snapshot_delivery(struct md_fs_buffer_service *service,struct 
             for (size_t i=0;i<size;++i) assert(bytes[i]=='a');
             assert(read(fd,bytes,1)==0 && lseek(fd,0,SEEK_SET)==0);
             assert(write(fd,"x",1)==-1 && errno==EBADF);
-            assert((fcntl(fd,F_GETFL)&O_ACCMODE)==O_RDONLY && (fcntl(fd,F_GETFD)&FD_CLOEXEC));
+            assert((fcntl(fd,F_GETFL)&O_ACCMODE)==O_RDONLY && fcntl(fd,F_GETFD)==FD_CLOEXEC);
             md_fs_buffer_open_release(&buffered_open); request=NULL;
         }
-        assert(!md_fd_order_complete(&files) && all_fds()==before);
+        assert(!md_fd_order_complete(&files) && md_test_open_fds()==before);
     }
     puts("PASS owned snapshot receipt: paused worker, immutable bytes, empty/read-only seekable results and cancelled custody");
 }
+static unsigned admission_calls;
+static int count_admission(pid_t actor) {
+    assert(actor>0);
+    ++admission_calls;
+    return 1;
+}
+static void buffer_admission_batch(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
+        struct md_guest_domain *fs) {
+    enum { COUNT=24 };
+    struct md_fs_buffer_request *requests[COUNT]={0};
+    struct md_fs_worker_pause pause={0};
+    assert(!md_fs_worker_pause_begin(worker,&pause)); pause_wait(worker,&pause);
+    unsigned before=md_test_open_fds();
+    int callbacks=buffer_callbacks;
+    md_fs_buffer_admission(service,count_admission);
+    admission_calls=0;
+    for (unsigned i=0;i<COUNT;++i) {
+        int fd=eventfd(0,EFD_CLOEXEC);
+        assert(fd>=0 && !md_fs_buffer_stat_begin(service,getpid(),fs,fd,&requests[i]));
+    }
+    for (unsigned i=0;i<COUNT;i+=2) md_fs_buffer_cancel(&requests[i]);
+    for (unsigned i=0;i<8;++i) {
+        assert(!md_fs_buffer_progress(service));
+        assert(!md_fs_buffer_children(service) && !md_fs_buffer_child(service,getpid(),0));
+    }
+    assert(!admission_calls && buffer_callbacks==callbacks);
+    worker_checkpoint(worker,&pause);
+    assert(admission_calls==COUNT/2 && buffer_callbacks==callbacks+COUNT/2);
+    assert(!buffer_error && !status_result.error && md_test_open_fds()==before);
+    md_fs_buffer_admission(service,NULL);
+    puts("PASS buffer admission: no checks while worker owns requests, one check per delivered result");
+}
 static void captured_stat_delivery(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
         struct md_task_resources *resources,struct md_resource_wakeup *token,struct md_fs_anchor *base) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     struct md_fs_buffer_request *request=NULL;
     assert(md_fs_buffer_stat_begin(service,getpid(),resources->fs,-1,&request)==-EINVAL && !request);
     for (unsigned native=0;native<2;++native) for (unsigned cancel=0;cancel<2;++cancel) {
@@ -1121,10 +1148,7 @@ static void captured_stat_delivery(struct md_fs_buffer_service *service,struct m
         assert(!md_fs_buffer_progress(service) && buffer_callbacks==callbacks);
         assert(md_fs_worker_pause_state(&pause)==1 && fcntl(fd,F_GETFD)>=0);
         if (cancel) md_fs_buffer_cancel(&request);
-        struct queued sentinel={.work={.run=queued_run,.complete=queued_complete},.gate=-1,.started=-1};
-        assert(!md_fs_worker_submit(worker,&sentinel.work));
-        assert(!md_fs_worker_pause_end(&pause));
-        while (!sentinel.completed) worker_event(worker);
+        worker_checkpoint(worker,&pause);
         assert(buffer_callbacks==callbacks+!cancel && fcntl(fd,F_GETFD)==-1 && errno==EBADF);
         if (!cancel) {
             assert(!buffer_error && !status_result.error && !status_result.host_path);
@@ -1134,20 +1158,20 @@ static void captured_stat_delivery(struct md_fs_buffer_service *service,struct m
             request=NULL;
         }
         assert(!md_fd_order_complete(&files));
-        assert(all_fds()==before);
+        assert(md_test_open_fds()==before);
     }
     int fd=eventfd(0,EFD_CLOEXEC); assert(fd>=0);
     struct md_guest_domain *other=md_domain_new(); assert(other);
     assert(md_fs_buffer_stat_begin(service,getpid(),other,fd,&request)==-ESTALE && !request);
     assert(fcntl(fd,F_GETFD)>=0 && !close(fd));
     md_domain_release(other);
-    assert(all_fds()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS captured metadata receipt: paused worker, retained descriptor, no table wait, logical/native metadata, cancellation and failed admission custody");
 }
 static void buffer_channel_check(struct md_fs_buffer_service *service, struct md_fs_worker *worker,
         struct md_task_registry *tasks, struct md_task_resources *resources, const struct md_identity *identity,
         const struct md_interception_buffer *buffer, struct md_fs_buffer_frame *frame) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     struct md_fd_channel *channel=NULL; assert(!md_fd_channel_new(&channel));
     int endpoint=fcntl(md_fd_channel_endpoint(channel),F_DUPFD_CLOEXEC,0); assert(endpoint>=0);
     int input=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(input>=0);
@@ -1226,13 +1250,13 @@ static void buffer_channel_check(struct md_fs_buffer_service *service, struct md
     md_fd_channel_release(channel);
     assert(!close(endpoint) && !close(input) && !close(command[0]) && !close(command[1])
         && !close(ack[0]) && !close(ack[1]));
-    assert(all_fds()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS mapped channel check: protected actor, exact kernel cookie, resumed export, denied observation and cancelled request");
 }
 static void buffer_snapshot_delivery(struct md_fs_buffer_service *service,
         struct md_fs_worker *worker, struct md_guest_domain *fs,
         const struct md_interception_buffer *buffer, struct md_fs_buffer_frame *frame) {
-    unsigned initial=all_fds();
+    unsigned initial=md_test_open_fds();
     for (unsigned mode=0;mode<8;++mode) {
         struct md_fs_buffer_request *request=NULL;
         unsigned flags=mode==7 ? O_PATH : O_RDONLY|O_CLOEXEC;
@@ -1266,11 +1290,7 @@ static void buffer_snapshot_delivery(struct md_fs_buffer_service *service,
             if (queued) {
                 md_fs_buffer_cancel(&request); assert(!request);
                 uint64_t one=1; assert(write(gate,&one,sizeof(one))==sizeof(one));
-                /* A queued sentinel completes after cancellation disposal. */
-                struct root_capture tail={.work={.run=root_run,.complete=root_complete}};
-                assert(!md_fs_worker_submit(worker,&tail.work));
-                while (!tail.completed) worker_event(worker);
-                md_fs_anchor_release(tail.origin);
+                worker_checkpoint(worker,NULL);
                 assert(blocked.completed && buffer_callbacks==callbacks);
                 assert(!close(gate) && !close(started));
                 buffer_pending=NULL; cancelled=1; break;
@@ -1298,7 +1318,7 @@ static void buffer_snapshot_delivery(struct md_fs_buffer_service *service,
             struct stat anchored;
             assert(!fstat(md_fs_anchor_fd(buffered_open.origin),&anchored)
                 && anchored.st_dev==st.st_dev && anchored.st_ino==st.st_ino);
-            if (flags&O_PATH) assert(fcntl(buffered_open.fd,F_GETFL)&O_PATH);
+            if (flags&O_PATH) assert(md_test_status_flags(buffered_open.fd)&O_PATH);
             else {
                 unsigned char actual[sizeof(expected)];
                 assert(read(buffered_open.fd,actual,sizeof(actual))==sizeof(actual));
@@ -1308,7 +1328,7 @@ static void buffer_snapshot_delivery(struct md_fs_buffer_service *service,
             }
             md_fs_buffer_open_release(&buffered_open);
         }
-        assert(all_fds()==initial);
+        assert(md_test_open_fds()==initial);
     }
     puts("PASS mapped snapshots: worker-only construction, chunk validation, read-only/O_PATH results and cancellation at every stage");
 }
@@ -1331,7 +1351,7 @@ static void buffer_reopen_delivery(struct md_fs_buffer_service *service,
             .flags=O_PATH|O_CLOEXEC|(nofollow ? O_NOFOLLOW : 0)}};
         assert(!buffer_request(service,worker,fs,buffer,MD_FS_REOPEN));
         assert(!frame->reply.result.error && buffered_open.fd>=0 && buffered_open.origin
-            && frame->transfer==MD_FS_BUFFER_ANCHOR && (fcntl(buffered_open.fd,F_GETFL)&O_PATH));
+            && frame->transfer==MD_FS_BUFFER_ANCHOR && (md_test_status_flags(buffered_open.fd)&O_PATH));
         struct stat before,after;
         assert(!fstat(source.fd,&before) && !fstat(buffered_open.fd,&after));
         assert(before.st_dev==after.st_dev && before.st_ino==after.st_ino);
@@ -1360,14 +1380,14 @@ static void buffer_reopen_delivery(struct md_fs_buffer_service *service,
     *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.path={"/mapped-reopen"}}};
     frame->input.length[0]=strlen(frame->input.path[0])+1;
     assert(!buffer_request(service,worker,fs,buffer,MD_FS_UNLINK) && !frame->reply.result.error);
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     for (unsigned i=0;i<16;++i) {
         *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1}}};
         memcpy(frame->input.object[0],object,sizeof(object));
         assert(!buffer_request(service,worker,fs,buffer,MD_FS_FSTAT));
         assert(!frame->reply.result.error && !frame->reply.result.info.links
             && frame->reply.result.info.size==sizeof(bytes) && buffered_open.fd==-1);
-        assert(all_fds()==before);
+        assert(md_test_open_fds()==before);
     }
     for (unsigned cancel=0;cancel<2;++cancel) {
         int gate=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK),started=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
@@ -1391,7 +1411,7 @@ static void buffer_reopen_delivery(struct md_fs_buffer_service *service,
         assert(blocked.completed && buffer_callbacks==callbacks+!cancel && buffered_open.fd==-1);
         if (!cancel) assert(!buffer_error && !frame->reply.result.error
             && !frame->reply.result.info.links && frame->reply.result.info.size==sizeof(bytes));
-        assert(!close(gate) && !close(started) && all_fds()==before);
+        assert(!close(gate) && !close(started) && md_test_open_fds()==before);
     }
     *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.capacity=512}};
     memcpy(frame->input.object[0],object,sizeof(object));
@@ -1400,7 +1420,7 @@ static void buffer_reopen_delivery(struct md_fs_buffer_service *service,
     *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1}}};
     memset(frame->input.object[0],'x',sizeof(frame->input.object[0]));
     assert(md_fs_buffer_begin(service,getpid(),fs,MD_FS_FSTAT,buffer,&invalid)==-EINVAL && !invalid);
-    assert(all_fds()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS mapped reopen and object access: immutable/mutable origins, nofollow, data/O_PATH results, captured identity and queued cancellation");
 }
 static int buffer_source_restricted;
@@ -1411,7 +1431,7 @@ static int reject_subject_copy(pid_t actor,int fd) {
     assert(actor==getpid() && fd>=0); return -EIO;
 }
 static void buffer_numeric_fdinfo(const char *root) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     char store[PATH_MAX],endpoint[64];
     assert(snprintf(store,sizeof(store),"%s/store",root)<(int)sizeof(store));
     snprintf(endpoint,sizeof(endpoint),"md-numeric-fdinfo-%d",getpid());
@@ -1488,7 +1508,7 @@ static void buffer_numeric_fdinfo(const char *root) {
     md_task_registry_destroy(tasks); md_identity_release(&identity);
     md_domain_release(resources.fs); md_fd_origins_release(resources.files);
     md_resource_wakeup_release(token); assert(!close(wake));
-    assert(all_fds()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS numeric fdinfo: no subject copy, real record denial, live position and exact slot revalidation");
 }
 static void buffer_leaf_delivery(struct md_fs_buffer_service *service,
@@ -1532,7 +1552,7 @@ static void buffer_leaf_delivery(struct md_fs_buffer_service *service,
 static void buffer_native_path_delivery(struct md_fs_buffer_service *service,
         struct md_fs_worker *worker,struct md_guest_domain *fs,
         const struct md_interception_buffer *buffer,struct md_fs_buffer_frame *frame) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     const char *paths[]={"/dev/null","/dev/full"};
     for (unsigned i=0;i<sizeof(paths)/sizeof(*paths);++i) {
         /* Native providers reopen admitted non-links through a retained pin,
@@ -1558,7 +1578,7 @@ static void buffer_native_path_delivery(struct md_fs_buffer_service *service,
             && actual.st_rdev==expected.st_rdev && actual.st_mode==expected.st_mode);
         assert(!close(delivered));
         md_fs_buffer_open_release(&buffered_open);
-        assert(all_fds()==before);
+        assert(md_test_open_fds()==before);
     }
     for (unsigned scenario=0;scenario<3;++scenario) {
         char directory[]="md-buffer-link-XXXXXX",moved[sizeof(directory)+8];
@@ -1588,7 +1608,7 @@ static void buffer_native_path_delivery(struct md_fs_buffer_service *service,
         assert(!close(delivered));
         md_fs_buffer_open_release(&buffered_open);
         assert(!unlinkat(parent,name,0) && !close(parent) && !rmdir(scenario==1 ? moved : directory));
-        assert(all_fds()==before);
+        assert(md_test_open_fds()==before);
     }
     puts("PASS native O_PATH delivery: normalized flags, pinned link parent, replacement detection, no SCM_RIGHTS or descriptor leak");
 }
@@ -1596,7 +1616,7 @@ static void buffer_cwd_delivery(struct md_fs_buffer_service *service, struct md_
         const struct md_task_resources *resources, const struct md_interception_buffer *buffer,
         struct md_fs_buffer_frame *frame, struct md_fs_anchor *base, struct md_resource_wakeup *wake) {
     assert(!md_domain_set_cwd(resources->fs,base));
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     int fd=open(".",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
     struct stat expected; assert(!fstat(fd,&expected));
     for (unsigned scenario=0;scenario<5;++scenario) {
@@ -1637,15 +1657,15 @@ static void buffer_cwd_delivery(struct md_fs_buffer_service *service, struct md_
         assert(!md_domain_set_cwd(resources->fs,base));
         replacement=open(".",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(replacement>=0);
         assert(dup3(replacement,fd,O_CLOEXEC)==fd && !close(replacement));
-        assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && all_fds()==before+1);
+        assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && md_test_open_fds()==before+1);
     }
-    assert(!close(fd) && all_fds()==before);
+    assert(!close(fd) && md_test_open_fds()==before);
     puts("PASS task-affine cwd: captured object despite FD reuse, ordered FS publication, native error, pre-call and terminal cancellation");
 }
 static void buffer_cwd_capture(struct md_fs_buffer_service *service, struct md_fs_worker *worker,
         const struct md_task_resources *resources, const struct md_interception_buffer *buffer,
         struct md_fs_buffer_frame *frame, struct md_fs_anchor *base, struct md_resource_wakeup *wake) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     for (unsigned scenario=0;scenario<5;++scenario) {
         assert(!md_domain_set_cwd(resources->fs,NULL));
         *frame=(struct md_fs_buffer_frame){.input={.base={AT_FDCWD,-1}}};
@@ -1676,14 +1696,14 @@ static void buffer_cwd_capture(struct md_fs_buffer_service *service, struct md_f
         assert(!md_fs_order_complete(&fs) && !md_fd_order_complete(&files));
         assert(fcntl(fd,F_GETFD)==-1 && errno==EBADF);
         assert(!md_domain_set_cwd(resources->fs,base));
-        assert(all_fds()==before);
+        assert(md_test_open_fds()==before);
     }
     puts("PASS unknown cwd capture: retained FS/files turns, terminal cancellation, worker publication and exact FD cleanup");
 }
 static void buffer_kernel_capture(struct md_fs_buffer_service *service, struct md_fs_worker *worker,
         const struct md_task_resources *resources, const struct md_interception_buffer *buffer,
         struct md_fs_buffer_frame *frame, struct md_fs_anchor *base, struct md_resource_wakeup *wake) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     for (unsigned scenario=0;scenario<4;++scenario) {
         *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1}}};
         char paths[2][80];
@@ -1728,7 +1748,7 @@ static void buffer_kernel_capture(struct md_fs_buffer_service *service, struct m
         assert(md_fd_order_state(&files)==MD_RESOURCE_ORDER_READY && !md_fd_order_start(&files));
         assert(md_fs_order_state(&fs)==MD_RESOURCE_ORDER_READY && !md_fs_order_start(&fs));
         assert(!md_fs_order_complete(&fs) && !md_fd_order_complete(&files));
-        assert(fcntl(first,F_GETFD)==-1 && errno==EBADF && all_fds()==before);
+        assert(fcntl(first,F_GETFD)==-1 && errno==EBADF && md_test_open_fds()==before);
     }
     puts("PASS kernel path capture: immutable operands, ordered two-source admission and complete/failed/cancelled FD ownership");
 }
@@ -1767,6 +1787,44 @@ static void buffer_seek_delivery(struct md_fs_buffer_service *service,
     assert(!close(fd) && !close(duplicate) && !close(gate) && !close(started));
     puts("PASS mapped directory seek: shared offset, exact captured OFD after number reuse, O_PATH rejection");
 }
+struct directory_reader {
+    struct md_fs_work work;
+    struct md_ofd_order cursor;
+    int fd,completed;
+};
+static void reader_run(struct md_fs_work *work,struct md_filesystem *fs,int error) {
+    struct directory_reader *reader=(void *)work;
+    assert(!error && md_ofd_order_begin(fs->cursors,reader->fd,1,&reader->cursor,NULL)==1);
+    assert(!md_ofd_order_start(&reader->cursor));
+}
+static int reader_complete(struct md_fs_work *work) {
+    struct directory_reader *reader=(void *)work;
+    assert(!reader->completed++);
+    return 0;
+}
+static void queued_seek(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
+        struct md_guest_domain *fs,struct md_interception_buffer *buffer,
+        struct md_fs_buffer_frame *frame,int fd,int alias) {
+    /* A reader admitted by the worker can acquire this cursor after capture
+     * on the supervisor but before execution of the buffered seek. */
+    int callbacks=buffer_callbacks;
+    assert(lseek(fd,0,SEEK_SET)==0);
+    struct md_fs_worker_pause pause={0};
+    assert(!md_fs_worker_pause_begin(worker,&pause)); pause_wait(worker,&pause);
+    struct directory_reader reader={.work={.run=reader_run,.complete=reader_complete},.fd=fd};
+    assert(!md_fs_worker_submit(worker,&reader.work));
+    *frame=(struct md_fs_buffer_frame){.input={.base={alias,-1},.flags=SEEK_CUR,.offset=2}};
+    struct md_fs_buffer_request *seek=NULL;
+    assert(!md_fs_buffer_begin(service,getpid(),fs,MD_FS_SEEKDIR,buffer,&seek));
+    assert(!md_fs_buffer_progress(service));
+    worker_checkpoint(worker,&pause);
+    assert(reader.completed && buffer_callbacks==callbacks && lseek(alias,0,SEEK_CUR)==0);
+    assert(lseek(fd,1,SEEK_SET)==1 && !md_ofd_order_complete(&reader.cursor));
+    while (buffer_callbacks==callbacks) worker_event(worker);
+    assert(buffer_callbacks==callbacks+1 && !buffer_error && !frame->reply.result.error);
+    assert(frame->reply.result.position==3 && lseek(fd,0,SEEK_CUR)==3);
+    puts("PASS queued directory seek: worker-side reader reservation precedes seek on a captured alias");
+}
 static void buffer_directory_delivery(struct md_fs_buffer_service *service,
         struct md_fs_worker *worker, const struct md_task_resources *resources, struct md_fs_anchor *base) {
     char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",md_fs_anchor_fd(base));
@@ -1779,6 +1837,8 @@ static void buffer_directory_delivery(struct md_fs_buffer_service *service,
         struct md_buffer_span span;
         assert(!md_buffers_take(pool,buffers+i) && !md_buffer_span(buffers+i,&span)); frames[i]=span.data;
     }
+    queued_seek(service,worker,resources->fs,buffers,frames[0],fd,alias);
+    int exact=md_test_exact_ofd(fd);
     for (unsigned mode=0;mode<4;++mode) {
         assert(lseek(fd,0,SEEK_SET)==0 && lseek(independent,0,SEEK_SET)==0);
         *frames[0]=(struct md_fs_buffer_frame){.input={.base={fd,-1},.capacity=24}};
@@ -1786,35 +1846,48 @@ static void buffer_directory_delivery(struct md_fs_buffer_service *service,
         assert(read && frames[0]->reply.result.size==24 && !frames[0]->reply.result.error);
         assert(lseek(alias,0,SEEK_CUR)==0);
         int callbacks=buffer_callbacks;
-        *frames[1]=(struct md_fs_buffer_frame){.input={.base={alias,-1},.flags=SEEK_CUR}};
+        *frames[1]=(struct md_fs_buffer_frame){.input={.base={alias,-1},.flags=SEEK_CUR,.offset=mode==3 ? 5 : 0}};
         struct md_fs_buffer_request *seek=NULL;
         assert(!md_fs_buffer_begin(service,getpid(),resources->fs,MD_FS_SEEKDIR,buffers+1,&seek));
         assert(!md_fs_buffer_progress(service) && buffer_callbacks==callbacks);
         *frames[2]=(struct md_fs_buffer_frame){.input={.base={independent,-1},.flags=SEEK_SET,.offset=7}};
-        assert(!buffer_request(service,worker,resources->fs,buffers+2,MD_FS_SEEKDIR));
-        assert(frames[2]->reply.result.position==7 && lseek(alias,0,SEEK_CUR)==0);
-        callbacks=buffer_callbacks;
+        struct md_fs_buffer_request *other=NULL;
+        assert(!md_fs_buffer_begin(service,getpid(),resources->fs,MD_FS_SEEKDIR,buffers+2,&other));
+        assert(!md_fs_buffer_progress(service));
+        worker_checkpoint(worker,NULL);
+        /* Without exact comparison both opens wait on the inode, but their
+         * offsets must still be independent after the read is settled. */
+        assert(buffer_callbacks==callbacks+exact && lseek(alias,0,SEEK_CUR)==0);
+        assert(lseek(independent,0,SEEK_CUR)==(exact ? 7 : 0));
+        if (exact) assert(!buffer_error && !frames[2]->reply.result.error && frames[2]->reply.result.position==7);
         if (mode==3) md_fs_buffer_cancel(&seek);
         if (mode==2) md_fs_buffer_cancel(&read);
         else { assert(!md_fs_buffer_ack(read,mode==1 ? -EFAULT : 0)); read=NULL; }
-        /* EVENT_WAIT: worker completion commits/rejects the exact read; then
-         * the queued alias seek can run. Timeout fails, never settles state. */
-        worker_event(worker);
-        if (mode!=2) assert(buffer_callbacks==callbacks+1);
+        /* EVENT_WAIT: only noncancelled requests deliver callbacks. Cancelled
+         * work can wake the loop separately while retiring its own lease. */
+        int expected=callbacks+1+(mode!=2)+(mode!=3);
+        while (buffer_callbacks<expected) worker_event(worker);
+        assert(buffer_callbacks==expected && !buffer_error);
         assert(lseek(alias,0,SEEK_CUR)==(mode==1 ? 0 : 1));
-        if (seek) {
-            callbacks=buffer_callbacks;
-            assert(!md_fs_buffer_progress(service));
-            while (buffer_callbacks==callbacks) worker_event(worker);
-            seek=NULL;
-            assert(!buffer_error && !frames[1]->reply.result.error
+        assert(!frames[2]->reply.result.error && frames[2]->reply.result.position==7);
+        assert(lseek(independent,0,SEEK_CUR)==7);
+        if (mode==3) {
+            /* A cancelled seek has no callback. A following seek on this
+             * same description proves the old turn retired without moving it. */
+            *frames[0]=(struct md_fs_buffer_frame){.input={.base={alias,-1},.flags=SEEK_CUR}};
+            assert(!buffer_request(service,worker,resources->fs,buffers,MD_FS_SEEKDIR));
+            assert(!frames[0]->reply.result.error && frames[0]->reply.result.position==1);
+            assert(buffer_callbacks==expected+1);
+        } else {
+            assert(!frames[1]->reply.result.error
                 && frames[1]->reply.result.position==(mode==1 ? 0 : 1));
         }
     }
     for (unsigned i=0;i<3;++i) assert(!md_buffer_release(buffers+i));
     md_buffers_release(pool);
     assert(!close(fd) && !close(alias) && !close(independent));
-    puts("PASS mapped directory delivery: exact OFD ordering, independent opens, rejected copy and both cancellation owners");
+    printf("PASS mapped directory delivery: %s ordering, independent opens, rejected copy and both cancellation owners\n",
+        exact ? "exact OFD" : "conservative inode");
 }
 static void buffer_watch_delivery(struct md_fs_buffer_service *service,
         struct md_fs_worker *worker, struct md_guest_domain *fs,
@@ -1932,12 +2005,12 @@ static void buffer_received_inspection(struct md_fs_buffer_service *service,
         frame->rights.count=253;
         for (unsigned i=0;i<253;++i) frame->rights.index[i]=1+i%3;
         int callbacks=buffer_callbacks;
-        unsigned before=all_fds();
+        unsigned before=md_test_open_fds();
         struct md_fd_order files={0}; struct md_fs_order fs={0};
         assert(md_fd_order_begin(resources->files,&files,NULL)==1 && !md_fd_order_start(&files));
         assert(md_fs_order_begin(resources->fs,&fs,NULL)==1 && !md_fs_order_start(&fs));
         assert(!md_fs_buffer_inspect_begin(service,getpid(),resources->fs,buffer,sources,&request));
-        assert(sources->references==2 && all_fds()==before);
+        assert(sources->references==2 && md_test_open_fds()==before);
         memset(frame->rights.index,0,sizeof(frame->rights.index)); frame->rights.count=0;
         md_received_fds_release(sources);
         md_task_registry_forget(tasks,getpid());
@@ -1998,11 +2071,14 @@ static void buffer_child_admission(struct md_fs_buffer_service *service,struct m
         struct md_fs_buffer_request *request=buffer_request(service,worker,fs,buffer,MD_FS_OPEN);
         assert(request && md_fs_buffer_open_waiting(request) && wait->members==1);
         pid_t child=wait->cursor->pid;
+        assert(md_fs_buffer_children(service) && !md_fs_buffer_child(service,getpid(),0));
         int callbacks=buffer_callbacks;
         open_completion_admitted=0;
         if (cancel==1) md_fs_buffer_cancel(&request);
+        assert(md_fs_buffer_children(service));
         int status=wait_child(child);
         assert(md_fs_buffer_child(service,child,status)==1 && !wait->members);
+        assert(!md_fs_buffer_children(service) && !md_fs_buffer_child(service,child,status));
         assert(buffer_callbacks==callbacks && buffered_open.fd==-1);
         assert(!md_fs_worker_dispatch(worker) && buffer_callbacks==callbacks);
         if (cancel==2) md_fs_buffer_cancel(&request);
@@ -2042,8 +2118,33 @@ static void buffer_child_admission(struct md_fs_buffer_service *service,struct m
     assert(!status_call(service,worker,fs,&unlink));
     puts("PASS asynchronous open admission: retained child result, checkpoint before queued completion, cancellation and exact retirement");
 }
+static void snapshot_lifetime(struct md_inode_store *store,const char *directory) {
+    unsigned before=md_test_open_fds();
+    struct md_file_snapshot s={.fd=-1};
+    assert(md_file_snapshot_begin(&s,store,O_WRONLY)==-EACCES && s.fd==-1);
+    assert(md_file_snapshot_begin_direct(&s,directory,O_DIRECTORY)==-ENOTDIR && s.fd==-1);
+    for (int direct=0;direct<2;++direct) {
+        int rc=direct ? md_file_snapshot_begin_direct(&s,directory,O_RDONLY)
+                      : md_file_snapshot_begin(&s,store,O_RDONLY);
+        assert(!rc && s.fd>=0);
+        assert(md_file_snapshot_begin(&s,store,O_RDONLY)==-EBUSY);
+        assert(!md_file_snapshot_append(&s,"abc",3));
+        int fd=md_file_snapshot_finish(&s,"def",3);
+        assert(s.fd==-1 && fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+        assert((fcntl(fd,F_GETFL)&O_ACCMODE)==O_RDONLY);
+        char data[7];
+        assert(read(fd,data,sizeof(data))==6 && !memcmp(data,"abcdef",6));
+        assert(!close(fd));
+    }
+    int writer=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(writer>=0);
+    s.fd=writer;
+    assert(md_file_snapshot_finish(&s,"x",1)==-EBADF && s.fd==-1);
+    assert(fcntl(writer,F_GETFD)==-1 && errno==EBADF);
+    assert(before==md_test_open_fds());
+    puts("PASS snapshot ownership: direct and store writers consumed on success and final write failure");
+}
 static void buffer_service_lifetime(const char *store, unsigned cancelled_operation) {
-    unsigned before=all_fds();
+    unsigned before=md_test_open_fds();
     struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
     struct md_fs_worker *worker=NULL;
     char endpoint[80]; snprintf(endpoint,sizeof(endpoint),"md-buffer-service-%d",getpid());
@@ -2187,6 +2288,7 @@ static void buffer_service_lifetime(const char *store, unsigned cancelled_operat
     buffer_native_path_delivery(service,worker,resources.fs,&task,frame);
     status_delivery(service,worker,&resources,token);
     captured_stat_delivery(service,worker,&resources,token,base);
+    buffer_admission_batch(service,worker,resources.fs);
     owned_snapshot_delivery(service,worker,&resources,token);
     buffer_cwd_delivery(service,worker,&resources,&task,frame,base,token);
     buffer_cwd_capture(service,worker,&resources,&task,frame,base,token);
@@ -2211,7 +2313,7 @@ static void buffer_service_lifetime(const char *store, unsigned cancelled_operat
         request=NULL;
         assert(!buffer_error && frame->reply.delivery==MD_FS_REPLIED && !frame->reply.result.error
             && frame->reply.result.fd==-1 && frame->transfer==MD_FS_BUFFER_ADDFD && !frame->source[0]);
-        assert(buffered_open.fd>=0 && !(fcntl(buffered_open.fd,F_GETFL)&O_PATH));
+        assert(buffered_open.fd>=0 && !(md_test_status_flags(buffered_open.fd)&O_PATH));
         if (operations[i]==MD_FS_MOUNT_TABLE) {
             struct md_proc_file *file=md_proc_file_from_object(buffered_open.object);
             assert(file && !md_proc_file_control_stat(file,&st) && S_ISREG(st.st_mode));
@@ -2258,7 +2360,7 @@ static void buffer_service_lifetime(const char *store, unsigned cancelled_operat
     md_task_registry_destroy(tasks); md_identity_release(&identity);
     md_resource_wakeup_release(token);
     assert(!close(wake) && !close(gate) && !close(started));
-    assert(all_fds()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS production buffer service: cwd, path snapshots, ordered dirfd capture/reuse, path/data result, queued cancellation and terminal worker retirement operation=%u\n",cancelled_operation);
 }
 static pid_t export_actor;
@@ -2279,7 +2381,7 @@ static void send_export(int socket, uint64_t id, int fd, unsigned count) {
 }
 static void buffer_export_lifetime(const char *store) {
     for (unsigned scenario=0;scenario<8;++scenario) {
-        unsigned before=all_fds();
+        unsigned before=md_test_open_fds();
         struct md_fd_channel *channel=NULL; assert(!md_fd_channel_new(&channel));
         int send=fcntl(md_fd_channel_endpoint(channel),F_DUPFD_CLOEXEC,0), command[2],pipefd[2];
         assert(send>=0 && !socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,command));
@@ -2359,7 +2461,7 @@ static void buffer_export_lifetime(const char *store) {
         md_fd_origins_release(resources.files); md_domain_release(resources.fs);
         md_resource_wakeup_release(token); md_fd_channel_release(channel);
         assert(!close(command[0]) && !close(pipefd[0]) && !close(wake));
-        assert(all_fds()==before);
+        assert(md_test_open_fds()==before);
         printf("PASS production protected export scenario=%u: authenticated request, exact capture, terminal cancellation and pipe EOF\n",scenario);
     }
 }
@@ -2372,6 +2474,7 @@ void md_test_namespace_broker(const char *);
 void md_test_managed_proc_pins(const char *);
 void md_test_broker_identity(const char *);
 void md_test_input_session(const char *);
+void md_test_input_guest(int,char **);
 void md_test_fuse_device(const char *);
 void md_test_mount_copy_service(const char *);
 static void operation_window(struct md_inode_store *s) {
@@ -2436,14 +2539,30 @@ static void operation_window(struct md_inode_store *s) {
     assert(!md_inode_unlink(s,-1,"scope-link",0) && !md_inode_unlink(s,-1,"scope-data",0));
     puts("PASS operation windows: access, readlink, metadata, mutations and both operand authorities");
 }
+static void buffer_checks(const char *store) {
+    buffer_service_lifetime(store,MD_FS_OPEN);
+    buffer_export_lifetime(store);
+    md_test_inode_order();
+    buffer_service_lifetime(store,MD_FS_TEMPORARY);
+}
 int main(int argc, char **argv) {
     extern void md_test_provider_directory(const char *);
     extern void md_test_fs_deferred(const char *);
-    extern void md_test_prepare_libc_descriptors(void);
     md_test_prepare_libc_descriptors();
     if (argc==3 && !strcmp(argv[1],"--provider-directory")) { md_test_provider_directory(argv[2]); return 0; }
     if (argc==3 && !strcmp(argv[1],"--input")) { md_test_input_session(argv[2]); return 0; }
+    if (argc>=3 && !strcmp(argv[1],"--input-guest")) { md_test_input_guest(argc-2,argv+2); return 0; }
     if (argc==3 && !strcmp(argv[1],"--fuse-device")) { md_test_fuse_device(argv[2]); return 0; }
+    if (argc==3 && !strcmp(argv[1],"--buffers")) {
+        setbuf(stdout,NULL);
+        md_test_prepare_fd_transfer();
+        struct md_inode_store *s=NULL;
+        assert(!md_inode_store_open(argv[2],1,&s));
+        snapshot_lifetime(s,argv[2]);
+        md_inode_store_close(s);
+        buffer_checks(argv[2]);
+        return 0;
+    }
     if (argc==3 && !strcmp(argv[1],"--worker-pause")) {
         setbuf(stdout,NULL);
         struct md_inode_store *store=NULL; assert(!md_inode_store_open(argv[2],1,&store));
@@ -2469,6 +2588,7 @@ int main(int argc, char **argv) {
     char store[4096]; snprintf(store,sizeof(store),"%s/store",argv[1]);
     struct md_inode_store *s=NULL; assert(!md_inode_store_open(store,1,&s));
     operation_window(s);
+    snapshot_lifetime(s,store);
     md_inode_store_close(s);
     for (int exec_image=0;exec_image<2;++exec_image) for (int shared=0;shared<2;++shared)
         for (unsigned kind=0;kind<3;++kind) for (int protected=0;protected<2;++protected) {
@@ -2484,9 +2604,7 @@ int main(int argc, char **argv) {
     worker_pause(store);
     md_test_fs_deferred(store);
     md_test_mount_copy_service(store);
-    buffer_service_lifetime(store,MD_FS_OPEN);
-    buffer_service_lifetime(store,MD_FS_TEMPORARY);
-    buffer_export_lifetime(store);
+    buffer_checks(store);
     assert(!close(setup_listener));
     puts("PASS filesystem worker descriptor transport experiment");
     return 0;

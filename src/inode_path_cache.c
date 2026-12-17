@@ -1,4 +1,5 @@
 #include "inode_internal.h"
+#include "path_cursor.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,16 +37,14 @@ static int current(struct md_inode_store *s,const struct prefix *p) {
         if (!mdi_cache_dependencies_current(s,p->nodes[i].dependencies,i ? 2 : 1)) return 0;
     return 1;
 }
-int mdi_path_prefix_get(struct md_inode_store *s,const char *path,
-        struct mdi_path_prefix *proof,size_t *consumed) {
-    *consumed=0;
-    if (!mdi_cache_epoch(s) || !s->path_cache) return 0;
-    const struct mdi_node *start=&proof->nodes[0];
+static struct prefix *longest(struct md_inode_store *s,const char *path,const struct mdi_node *start) {
+    if (!s->path_cache) return NULL;
     uint64_t hash=start_hash(s,start);
     struct prefix *best=NULL;
     for (size_t i=0;path[i];++i) {
         /* Prefixes end before a slash and always leave an unresolved entry. */
-        if (path[i]=='/' && i && path[i-1]!='/' && path[i+1]) {
+        if (path[i]=='/' && i && path[i-1]!='/') {
+            if (!*md_path_skip_slashes(path+i)) break;
             struct prefix **set=s->path_cache->entries[hash%PREFIX_SETS];
             for (unsigned j=0;j<PREFIX_WAYS;++j) {
                 struct prefix *p=set[j];
@@ -57,34 +56,52 @@ int mdi_path_prefix_get(struct md_inode_store *s,const char *path,
         }
         hash=hash_byte(hash,(unsigned char)path[i]);
     }
-    if (!best) return 0;
+    return best;
+}
+int mdi_path_prefix_start(struct md_inode_store *s,struct md_path_cursor *path,
+        struct mdi_node *start,struct mdi_path_prefix *proof) {
+    /* A single entry has no directory route to look up or publish. */
+    const char *separator=strchr(md_path_skip_slashes(path->tail),'/');
+    if (!separator || !*md_path_skip_slashes(separator) || !mdi_cache_epoch(s)) {
+        proof->count=0;
+        return 0;
+    }
+    struct prefix *best=longest(s,path->tail,start);
+    if (!best) {
+        proof->count=1; proof->nodes[0]=*start;
+        return 0;
+    }
     /* Revalidate each ancestor with the CURRENT credentials and mount view.
      * The store admission owns catalogue coherence; only physical directory
      * checks can be reused within its gate. No authorization result is saved. */
-    const char *cursor=path;
+    struct md_path_cursor cursor=*path;
     for (unsigned i=0;i+1<best->count;++i) {
-        while (*cursor=='/') ++cursor;
-        const char *end=cursor; while (*end && *end!='/') ++end;
-        char name[NAME_MAX+1]; size_t length=(size_t)(end-cursor);
-        memcpy(name,cursor,length); name[length]=0;
         int r=mdi_access(s,&best->nodes[i].node,X_OK);
-        if (!r) r=mdi_host_boundary(s,best->nodes[i].node.id,name,end,0);
+        if (!r && s->boundary) {
+            char name[NAME_MAX+1];
+            int n=md_path_take(&cursor,name);
+            if (n<=0) return n ? n : -EIO;
+            r=mdi_host_boundary(s,best->nodes[i].node.id,name,cursor.tail,0);
+        }
         if (r) return r;
         if (s->mount_boundary && md_inode_mount_contains(s->mount_boundary,
                 best->nodes[i+1].node.device,best->nodes[i+1].node.inode)) return -EXDEV;
-        cursor=end;
     }
-    proof->count=best->count;
-    for (unsigned i=0;i<best->count;++i) proof->nodes[i]=best->nodes[i].node;
-    *consumed=best->length;
+    *start=best->nodes[best->count-1].node;
+    path->tail+=best->length;
+    /* A complete hit has no new directory to publish. Keep only the selected
+     * parent, not a second copy of every visited inode. */
+    proof->count=best->count<MDI_PATH_PREFIX_DEPTH && strchr(md_path_skip_slashes(path->tail),'/') ? best->count : 0;
+    for (unsigned i=0;i<proof->count;++i) proof->nodes[i]=best->nodes[i].node;
     best->used=++s->path_cache->clock;
     if (s->statistics) ++s->statistics->path_prefix_hits;
     return 0;
 }
 void mdi_path_prefix_put(struct md_inode_store *s,const char *path,size_t length,
         const struct mdi_path_prefix *proof) {
+    if (!length || proof->count<2) return;
     uint64_t epoch=mdi_cache_epoch(s);
-    if (!epoch || proof->count<2 || !length) return;
+    if (!epoch) return;
     if (!s->path_cache && !(s->path_cache=calloc(1,sizeof(*s->path_cache)))) return;
     uint64_t hash=start_hash(s,&proof->nodes[0]);
     for (size_t i=0;i<length;++i) hash=hash_byte(hash,(unsigned char)path[i]);
@@ -101,16 +118,16 @@ void mdi_path_prefix_put(struct md_inode_store *s,const char *path,size_t length
     *p=(struct prefix){.hash=hash,.epoch=epoch,.used=++s->path_cache->clock,
         .length=length,.count=proof->count};
     strcpy(p->root,mdi_root(s));
-    const char *cursor=path;
+    struct md_path_cursor cursor={path,path+length};
     for (unsigned i=0;i<proof->count;++i) {
         struct prefix_node *node=&p->nodes[i];
         node->node=proof->nodes[i];
         node->dependencies[0]=mdi_cache_dependency(s,MDI_DEP_OBJECT,node->node.id,32,NULL,0);
         if (!i) continue;
-        while (*cursor=='/') ++cursor;
-        const char *end=cursor; while (*end && *end!='/') ++end;
-        node->dependencies[1]=mdi_cache_dependency(s,MDI_DEP_ENTRY,proof->nodes[i-1].id,32,cursor,(size_t)(end-cursor));
-        cursor=end;
+        int n=md_path_take(&cursor,NULL);
+        if (n<=0) { free(p); return; }
+        node->dependencies[1]=mdi_cache_dependency(s,MDI_DEP_ENTRY,proof->nodes[i-1].id,32,
+            cursor.tail-n,(size_t)n);
     }
     memcpy(text(p),path,length); text(p)[length]=0;
     free(*slot); *slot=p;

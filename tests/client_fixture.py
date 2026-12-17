@@ -24,14 +24,18 @@ def guest_libraries(binary, timeout):
                                       env={'LC_ALL': 'C'}, text=True, timeout=timeout)
     for line in listing.splitlines():
         name, arrow, resolved = line.strip().partition(' => ')
-        path = Path((resolved if arrow else name).rsplit(' (0x', 1)[0])
+        target = (resolved if arrow else name).rsplit(' (0x', 1)[0]
+        # Bionic names the kernel mapping as if it were a resolved library.
+        if target == '[vdso]':
+            continue
+        path = Path(target)
         if path.is_absolute():
             yield path
         elif arrow:
             raise ValueError(f'{binary}: unresolved dependency: {line.strip()}')
 
 
-def archive_fixture(build, archive, *, binaries=(), timeout=30):
+def archive_fixture(build, archive, *, binaries=(), directories=(), timeout=30):
     def installed_file(entry):
         entry.uid = entry.gid = 0
         entry.uname = entry.gname = ''
@@ -39,10 +43,10 @@ def archive_fixture(build, archive, *, binaries=(), timeout=30):
         return entry
 
     with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as tar:
-        for name in ("bin", "tmp", "etc"):
+        for name in ("bin", "tmp", "etc", *directories):
             entry = tarfile.TarInfo(name)
             entry.type = tarfile.DIRTYPE
-            entry.mode = 0o755
+            entry.mode = 0o1777 if name == "tmp" else 0o755
             tar.addfile(entry)
         tar.add(build / "client-guest", arcname="bin/client-guest", filter=installed_file)
         libraries = set()
@@ -52,13 +56,21 @@ def archive_fixture(build, archive, *, binaries=(), timeout=30):
         for path in sorted(libraries):
             # Archive the bytes at the path used by the loader, not a host symlink.
             tar.add(path.resolve(strict=True), arcname=str(path.relative_to('/')), filter=installed_file)
+            # Bionic reports APEX paths, but without the host linker configuration
+            # the guest looks up their sonames through the system aliases.
+            if path.is_relative_to('/apex'):
+                alias = Path('/system/lib64') / path.name
+                if alias not in libraries and alias.is_symlink() and alias.readlink() == path:
+                    tar.add(alias, arcname=str(alias.relative_to('/')), filter=installed_file)
         payload = b"libshroot payload"
         entry = tarfile.TarInfo("payload")
         entry.mode = 0o644
         entry.size = len(payload)
         tar.addfile(entry, io.BytesIO(payload))
         for name, content in (("etc/resolv.conf", b"nameserver 192.0.2.53\n"),
-                              ("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n")):
+                              ("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n"
+                                             b"alice:x:1000:100:Alice:/tmp:/bin/client-guest\n"),
+                              ("etc/group", b"audio:x:210:alice\nvideo:x:200:alice\n")):
             entry = tarfile.TarInfo(name)
             entry.mode = 0o644
             entry.size = len(content)

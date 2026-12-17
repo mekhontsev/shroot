@@ -16,6 +16,8 @@ int md_mount_copy_submit(struct md_mount_copy_service *, int actor,
 int md_mount_join_submit(struct md_mount_copy_service *, int actor,
     struct md_mount_namespace *target, struct md_mount_copy_request **);
 void md_mount_copy_cancel(struct md_mount_copy_request **);
+/* Transfer once, inside the success callback. A root-only check returns a
+ * private FS context without replacing the existing mount namespace. */
 int md_mount_copy_take(struct md_mount_copy_request *,
         struct md_mount_namespace **, struct md_guest_domain **);
 /* Worker must have joined. Also retires cancelled work without completions. */

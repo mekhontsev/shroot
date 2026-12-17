@@ -67,7 +67,7 @@ static void backing_reuse(void) {
     assert(md_memory_file_view(memory,0x10000,page,&source,&source_offset)==1 && !source_offset);
     assert(!fcntl(fd,F_SETFL,O_APPEND) && lseek(fd,17,SEEK_SET)==17);
     assert((fcntl(source,F_GETFL)&(O_ACCMODE|O_APPEND))==O_RDONLY);
-    assert(fcntl(source,F_GETFD)&FD_CLOEXEC);
+    assert(fcntl(source,F_GETFD)==FD_CLOEXEC);
     assert(lseek(source,0,SEEK_CUR)==0 && lseek(fd,0,SEEK_CUR)==17);
     close(fd);
     assert(!md_memory_mapping_prepare(memory,&next,MD_MAPPING_MAP,0x20000,page,0,MAP_PRIVATE,0));
@@ -217,7 +217,61 @@ static void channel_blocks(void) {
     assert(!md_buffer_release(&last));
     puts("PASS channel blocks: expansion, fork custody, exec reset and worker pin retirement");
 }
+static void wait_storage(void) {
+    size_t page=(size_t)getpagesize();
+    uintptr_t base=16*page;
+    struct md_interception_memory *vm=md_memory_new();
+    assert(vm && !md_wait_storage_acquire(vm,0) && !md_wait_storage_acquire(vm,PTRDIFF_MAX));
+    struct md_wait_storage *small=md_wait_storage_acquire(vm,page),*large=md_wait_storage_acquire(vm,3*page);
+    assert(small && large && small!=large && md_wait_storage_size(small)==page && md_wait_storage_size(large)==4*page);
+    md_wait_storage_publish(small,base);
+    struct md_wait_storage *mapper=md_wait_storage_retain(large);
+    md_wait_storage_release(large);
+    struct md_wait_storage *cancelled=md_wait_storage_acquire(vm,3*page);
+    assert(cancelled && cancelled!=mapper);
+    md_wait_storage_publish(mapper,2*base);
+    md_wait_storage_release(mapper);
+    md_wait_storage_release(small);
+    struct md_interception_memory *child=md_memory_fork(vm,0);
+    assert(child && md_memory_runtime_intersects(child,2*base+4*page-1,1));
+    assert(!md_memory_runtime_intersects(child,2*base+4*page,1));
+    large=md_wait_storage_acquire(child,2*page); small=md_wait_storage_acquire(child,page);
+    assert(large && small && md_wait_storage_address(large)==2*base && md_wait_storage_address(small)==base);
+    md_wait_storage_release(small); md_wait_storage_release(large); md_memory_release(child);
+    md_wait_storage_release(cancelled);
+    large=md_wait_storage_acquire(vm,3*page);
+    assert(large==mapper);
+    md_wait_storage_release(large); md_memory_release(vm);
+}
+static void delayed_birth(void) {
+    const uintptr_t before=0x10000000,late=0x20000000;
+    for (int warm=0;warm<=1;++warm) {
+        struct md_interception_memory *parent=md_memory_new();
+        assert(parent);
+        struct md_interception_memory *peer=md_memory_fork(parent,1);
+        assert(peer==parent);
+        if (warm) assert(!md_memory_stack_add(parent,before));
+        struct md_memory_birth isolated=md_memory_birth_prepare(parent,0);
+        struct md_memory_birth shared=md_memory_birth_prepare(parent,1);
+        /* A peer publishes a stack after the kernel copied the address space,
+         * before the supervisor receives either birth event. */
+        assert(!md_memory_stack_add(peer,late));
+        struct md_interception_memory *child=md_memory_birth_publish(isolated);
+        struct md_interception_memory *thread=md_memory_birth_publish(shared);
+        assert(child && child!=parent && thread==parent);
+        assert(md_memory_runtime_intersects(thread,late-1,1));
+        assert(!md_memory_runtime_intersects(child,late-1,1));
+        md_memory_stack_return(peer,late);
+        assert(md_memory_stack_take(thread)==late && !md_memory_stack_take(peer));
+        md_memory_release(peer); md_memory_release(thread); md_memory_release(parent);
+        if (warm) assert(md_memory_stack_take(child)==before);
+        assert(!md_memory_stack_take(child));
+        md_memory_release(child);
+    }
+}
 int main(void) {
+    delayed_birth();
+    wait_storage();
     channel_blocks();
     entry_snapshots();
     readonly_inputs();
@@ -229,22 +283,30 @@ int main(void) {
     struct md_interception_memory *thread = md_memory_fork(parent, 1);
     assert(thread == parent && !md_memory_stack_take(thread));
     assert(!md_memory_stack_add(thread, 0x20000));
-    struct md_memory_page *page=md_memory_page_acquire(parent);
-    assert(page && !md_memory_page_address(page));
-    md_memory_page_publish(page,0x30000);
+    struct md_wait_storage *page=md_wait_storage_acquire(parent,1);
+    assert(page && !md_wait_storage_address(page));
+    md_wait_storage_publish(page,0x30000);
+    struct md_wait_storage *other=md_wait_storage_acquire(thread,3*(size_t)getpagesize());
+    assert(other && other!=page && !md_wait_storage_address(other));
+    md_wait_storage_publish(other,0x40000);
     struct md_interception_memory *child = md_memory_fork(parent, 0);
     assert(child && child != parent);
     assert(md_memory_stack_take(child) == 0x10000 && md_memory_stack_take(child) == 0x20000);
     assert(!md_memory_stack_take(child) && !md_memory_stack_take(parent));
-    struct md_memory_page *child_page=md_memory_page_acquire(child);
-    assert(child_page && md_memory_page_address(child_page)==0x30000);
-    md_memory_page_release(page);
-    assert(md_memory_page_acquire(thread)==page && md_memory_page_address(page)==0x30000);
+    struct md_wait_storage *child_page=md_wait_storage_acquire(child,1);
+    struct md_wait_storage *child_other=md_wait_storage_acquire(child,1);
+    assert(child_page && child_other && child_page!=child_other);
+    uintptr_t a=md_wait_storage_address(child_page),b=md_wait_storage_address(child_other);
+    assert((a==0x30000 && b==0x40000) || (a==0x40000 && b==0x30000));
+    md_wait_storage_release(child_other);
+    md_wait_storage_release(page);
+    assert(md_wait_storage_acquire(thread,1)==page && md_wait_storage_address(page)==0x30000);
+    md_wait_storage_release(other);
     struct md_interception_memory *image=md_memory_new_image(parent);
-    struct md_memory_page *image_page=md_memory_page_acquire(image);
-    assert(image && image_page && !md_memory_page_address(image_page) && !md_memory_stack_take(image));
-    md_memory_page_release(image_page);
-    md_memory_page_release(child_page); md_memory_page_release(page);
+    struct md_wait_storage *image_page=md_wait_storage_acquire(image,1);
+    assert(image && image_page && !md_wait_storage_address(image_page) && !md_memory_stack_take(image));
+    md_wait_storage_release(image_page);
+    md_wait_storage_release(child_page); md_wait_storage_release(page);
     md_memory_release(image);
     md_memory_stack_return(thread, 0x20000);
     for (unsigned i = 0; i < 10000; i++) {

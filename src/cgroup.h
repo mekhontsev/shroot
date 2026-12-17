@@ -40,7 +40,7 @@ void md_cgroup_member_account_exit(struct md_cgroup_member *);
 void md_cgroup_member_reaped(struct md_cgroup_member *);
 /* Requested state is independent from the supervisor's confirmed suspension.
  * Generation changes wake the existing resource loop, never a periodic scan. */
-uint64_t md_cgroup_freezer_generation(const struct md_cgroup_member *);
+int md_cgroup_freezer_update(const struct md_cgroup_member *,uint64_t *generation,int *enabled);
 int md_cgroup_member_freezing(const struct md_cgroup_member *);
 void md_cgroup_member_frozen(struct md_cgroup_member *,int);
 /* A unified hierarchy, a permissive v1 devices hierarchy and named v1

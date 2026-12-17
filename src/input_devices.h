@@ -13,6 +13,10 @@ struct md_input_description {
     struct input_absinfo abs[ABS_CNT];
     int rumble;
 };
+struct md_input_capabilities {
+    uint8_t events[(EV_CNT+7)/8],feedback[(FF_CNT+7)/8];
+};
+struct md_input_capabilities md_input_capabilities(const struct md_input_description *);
 struct md_input_rumble {
     unsigned device, effect;
     uint16_t strong, weak, milliseconds, delay;
@@ -28,6 +32,10 @@ struct md_input_backend {
     unsigned effects;
     const char *physical_path;
 };
+enum { MD_INPUT_PHYSICAL_PATH=32 };
+/* The backend owns an explicit path; otherwise both device views use the
+ * same slot-derived identity. The fallback buffer belongs to the caller. */
+const char *md_input_physical_path(unsigned,const struct md_input_backend *,char [MD_INPUT_PHYSICAL_PATH]);
 /* output() must enqueue without blocking. It runs under the short device lock;
  * it must not call back into the bus. wake_fd is duplicated, never borrowed. */
 int md_input_bus_new(int wake_fd,void (*output)(void *,const struct md_input_rumble *),
@@ -38,8 +46,10 @@ int md_input_add(struct md_input_bus *,unsigned slot,const struct md_input_descr
 int md_input_add_backend(struct md_input_bus *,unsigned,const struct md_input_description *,const struct md_input_backend *);
 int md_input_remove(struct md_input_bus *,unsigned slot);
 int md_input_frame(struct md_input_bus *,unsigned slot,const struct input_event *,size_t count);
-void md_input_neutralize(struct md_input_bus *);
-void md_input_disconnect(struct md_input_bus *);
+void md_input_neutralize_physical(struct md_input_bus *);
+/* Detach all readers under the bus lock. The publisher retires the returned
+ * slots outside the lock, without maintaining a second device inventory. */
+uint64_t md_input_disconnect(struct md_input_bus *);
 int md_input_description(struct md_input_bus *,unsigned slot,struct md_input_description *);
 /* Returns a retained node; its open() creates an independent event queue.
  * Evdev and joydev are two views of one device, not two input sources. */

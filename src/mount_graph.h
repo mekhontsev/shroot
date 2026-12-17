@@ -2,7 +2,7 @@
 #define MD_MOUNT_GRAPH_H
 #include "fs_mounts.h"
 #include "inode_custody.h"
-#include "sealed_manifest.h"
+#include "fd_identity.h"
 struct md_fs_mounts;
 struct md_view_mount;
 

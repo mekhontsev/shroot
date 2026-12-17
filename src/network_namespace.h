@@ -4,8 +4,15 @@
 #include "user_namespace.h"
 #include "control_file.h"
 #include "network_packet.h"
+#include "network_parameter.h"
 struct md_identity;
 struct md_network_target;
+/* A rename preserves the binding. Moving a link between namespaces retires
+ * its old lifetime, even when it later returns with the same numeric index. */
+struct md_network_device {
+    unsigned index;
+    uint64_t lifetime;
+};
 
 /* Native launches retain Android networking. A routed launch owns a logical
  * fabric and socket-address translation. New namespaces start private, with
@@ -19,13 +26,6 @@ void md_network_namespace_release(struct md_network_namespace *);
 uint64_t md_network_namespace_inode(const struct md_network_namespace *);
 const struct md_user_namespace *md_network_namespace_owner(const struct md_network_namespace *);
 int md_network_namespace_managed(const struct md_network_namespace *);
-enum md_network_parameter { MD_NET_UNPRIVILEGED_PORT, MD_NET_PING_GROUPS, MD_NET_LOCAL_PORTS,
-    MD_NET_IPV4_FORWARD, MD_NET_ROUTE_LOCALNET, MD_NET_RP_FILTER, MD_NET_SRC_VALID_MARK, MD_NET_ARP_NOTIFY,
-    MD_NET_BRIDGE_FILTER, MD_NET_TCP_KEEPIDLE, MD_NET_TCP_KEEPINTVL, MD_NET_TCP_KEEPCNT,
-    MD_NET_IPV6_FORWARD, MD_NET_IPV6_DISABLE, MD_NET_IPV6_BINDONLY, MD_NET_BRIDGE_FILTER6,
-    MD_NET_IPV6_DAD, MD_NET_IPV6_RA, MD_NET_IPV6_AUTOCONF, MD_NET_IPV6_MTU, MD_NET_IPV6_HOPS,
-    MD_NET_IPV6_ADDRGEN, MD_NET_IPV6_PRIVACY,
-    MD_NET_CT_TCP_ESTABLISHED, MD_NET_CT_TCP_CLOSE_WAIT };
 #define MD_NET_SCOPE_ALL UINT64_MAX
 #define MD_NET_SCOPE_DEFAULT (UINT64_MAX-1)
 /* Resolve a policy lifetime once at open. Rename retains it; namespace moves
@@ -36,6 +36,7 @@ int md_network_parameter_write(struct md_network_namespace *,enum md_network_par
 /* Policy state belongs to the selected managed namespace, never Android. */
 struct md_control_file md_network_sysctl_new(struct md_network_namespace *,enum md_network_parameter,const char *,struct md_fs_anchor *);
 enum md_network_link_kind { MD_LINK_LOOPBACK, MD_LINK_UPLINK, MD_LINK_BRIDGE, MD_LINK_VETH, MD_LINK_TUN, MD_LINK_TAP, MD_LINK_VXLAN };
+#define MD_NETWORK_LINK_MAX 256
 struct md_network_link {
     enum md_network_link_kind kind;
     unsigned index, flags, mtu, type, state, tx_queue_length;
@@ -46,7 +47,11 @@ struct md_network_link {
 };
 /* One control-plane snapshot for ioctl, netlink and namespace-mounted sysfs. */
 int md_network_link_info(const struct md_network_namespace *, unsigned, struct md_network_link *);
-int md_network_link_list(struct md_network_namespace *,struct md_network_link *,unsigned capacity);
+struct md_network_names {
+    unsigned count;
+    char names[MD_NETWORK_LINK_MAX][sizeof(((struct md_network_link *)0)->name)];
+};
+int md_network_link_names(struct md_network_namespace *,struct md_network_names *);
 /* Zero means unchanged; publish the generation only after consuming the snapshot. */
 int md_network_link_snapshot(struct md_network_namespace *,uint64_t *generation,
     struct md_network_link *,unsigned capacity);

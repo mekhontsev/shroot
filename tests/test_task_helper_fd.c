@@ -12,6 +12,7 @@
 #include "received_fds.h"
 #include "fd_messages.h"
 #include "fs_mount_internal.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <dirent.h>
 #include <elf.h>
@@ -62,15 +63,19 @@ enum scenario { NORMAL, FULL, DENIED, KILLED_OPEN, CANCEL_CHANNEL, CANCEL_EXPORT
     SLOT_DISTINCT, SLOT_CANCEL, SLOT_DENIED, SLOT_SPARE,
     KILLED_BIRTH, KILLED_BIRTH_EARLY, KILLED_BIRTH_STALE, KILLED_BIRTH_BORROWED,
     CLEAR_LOCAL, CLEAR_BOUND_DENIED, CANCEL_BOUND,
-    PUBLISH, PUBLISH_CANCEL, PUBLISH_COMMITTED };
+    PUBLISH, PUBLISH_CANCEL, PUBLISH_COMMITTED, PUBLISH_VECTOR, PUBLISH_PREFIX,
+    PUBLISH_VECTOR_CANCEL, PUBLISH_VECTOR_DENIED, PUBLISH_VECTOR_COMMITTED };
 static int publication(enum scenario scenario) {
-    return scenario==PUBLISH || scenario==PUBLISH_CANCEL || scenario==PUBLISH_COMMITTED;
+    return scenario>=PUBLISH && scenario<=PUBLISH_VECTOR_COMMITTED;
 }
 static int local_bound(enum scenario scenario) {
     return scenario==CLEAR_LOCAL || scenario==CLEAR_BOUND_DENIED || scenario==CANCEL_BOUND;
 }
 enum { HIGH_SLOT=511, SOCKET_SLOT=127 };
-struct snapshot { unsigned char present[HIGH_SLOT+1]; };
+struct snapshot {
+    unsigned char present[HIGH_SLOT+1];
+    _Alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(2*sizeof(int))];
+};
 struct completed {
     int called, captured, mutate, socket, source;
     struct md_task_helper_result result;
@@ -126,11 +131,6 @@ static void captured(void *context) {
     }
     md_fd_origins_release(c->files); c->files=NULL;
 }
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d);
-    unsigned count=0; while (readdir(d)) ++count;
-    assert(!closedir(d)); return count;
-}
 static void transfer_listener(int socket, int fd) {
     char byte=1; struct iovec io={&byte,1};
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
@@ -151,7 +151,7 @@ static int accept_listener(int socket) {
 }
 static void native_control_fault(void) {
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     transfer_listener(pair[0],pair[0]);
     char byte; struct iovec io={&byte,1};
     struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=(void *)4096,
@@ -160,8 +160,8 @@ static void native_control_fault(void) {
      * invalid control memory. It does not expose the underlying EFAULT. */
     assert(recvmsg(pair[1],&msg,MSG_CMSG_CLOEXEC|MSG_DONTWAIT)==1
         && (msg.msg_flags&MSG_CTRUNC) && !msg.msg_controllen);
-    assert(descriptors()==before);
-    assert(!close(pair[0]) && !close(pair[1]) && descriptors()==before-2);
+    assert(md_test_open_fds()==before);
+    assert(!close(pair[0]) && !close(pair[1]) && md_test_open_fds()==before-2);
 }
 struct mutation { int socket, file, replacement; pid_t parent; int drop_high; };
 static int mutate(void *context) {
@@ -239,7 +239,8 @@ static void actor(int socket, int writer, int file, int path, int replacement, i
     }
     if (publication(scenario)) {
         assert(fcntl(0,F_GETFD)<0 && errno==EBADF);
-        assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){1,1}));
+        unsigned limit=scenario>=PUBLISH_VECTOR && scenario!=PUBLISH_PREFIX ? 2 : 1;
+        assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){limit,limit}));
     }
     if (scenario==FULL) {
         struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
@@ -268,16 +269,17 @@ static void actor(int socket, int writer, int file, int path, int replacement, i
             assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&filter));
         }
     }
-    if (scenario==DENIED || scenario==KILLED_OPEN || scenario==CLONE_DENIED || scenario==CLONE_TRAPPED || scenario==FILTER_EPIPE
+    int deny_clone=scenario==CLONE_DENIED || scenario==PUBLISH_VECTOR_DENIED;
+    if (scenario==DENIED || scenario==KILLED_OPEN || deny_clone || scenario==CLONE_TRAPPED || scenario==FILTER_EPIPE
             || scenario==IMPORT_DENIED || scenario==CLOSE_DENIED || scenario==CLEAR_DENIED) {
         struct sock_filter denied[]={
             BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,scenario==CLONE_DENIED || scenario==CLONE_TRAPPED ? SYS_clone
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,deny_clone || scenario==CLONE_TRAPPED ? SYS_clone
                 : scenario==IMPORT_DENIED ? SYS_recvmsg : scenario==CLOSE_DENIED ? SYS_close
                 : scenario==CLEAR_DENIED ? SYS_close_range
                 : file<0 && !sending ? SYS_openat : SYS_sendmsg,0,1),
             BPF_STMT(BPF_RET|BPF_K,scenario==CLONE_TRAPPED ? SECCOMP_RET_TRAP : scenario==KILLED_OPEN ? SECCOMP_RET_KILL_THREAD
-                : SECCOMP_RET_ERRNO|(scenario==CLONE_DENIED ? EPERM : scenario==FILTER_EPIPE ? EPIPE : EACCES)),
+                : SECCOMP_RET_ERRNO|(deny_clone ? EPERM : scenario==FILTER_EPIPE ? EPIPE : EACCES)),
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)
         };
         struct sock_fprog deny={sizeof(denied)/sizeof(*denied),denied};
@@ -288,10 +290,14 @@ static void actor(int socket, int writer, int file, int path, int replacement, i
     sigemptyset(&trap.sa_mask); assert(!sigaction(SIGTRAP,&trap,NULL));
     caller_stop();
     assert(!sigaction(SIGTRAP,NULL,&observed) && observed.sa_handler==SIG_IGN);
-    if (scenario==PUBLISH) {
+    if (scenario==PUBLISH || scenario==PUBLISH_VECTOR || scenario==PUBLISH_PREFIX) {
         struct stat st,peer;
         assert(fcntl(0,F_GETFD)==FD_CLOEXEC && !fstat(0,&st) && !fstat(writer,&peer));
         assert(st.st_ino==peer.st_ino && st.st_dev==peer.st_dev && !close(0));
+        if (scenario==PUBLISH_VECTOR) {
+            assert(fcntl(1,F_GETFD)==FD_CLOEXEC && !fstat(1,&st));
+            assert(st.st_ino==peer.st_ino && st.st_dev==peer.st_dev && !close(1));
+        }
     }
     if (scenario==CLEAR_HIGH_DENIED) snapshot->present[HIGH_SLOT]=0;
     for (unsigned i=0;i<sizeof(snapshot->present);++i) assert(snapshot->present[i]==(fcntl((int)i,F_GETFD)>=0));
@@ -426,7 +432,7 @@ struct send_frame {
 _Static_assert(sizeof(struct send_frame)<=sizeof(union md_adapter_frame),"send fixture scratch");
 static void exercise_request(int protected, enum scenario scenario, unsigned exported, int sending,
         const struct md_task_helper_request *capture) {
-    unsigned before=descriptors(),continued=0; early_child=0;
+    unsigned before=md_test_open_fds(),continued=0; early_child=0;
     int owner_listening=0;
     checkpoints.begin=(uintptr_t)helper_call; checkpoints.end=(uintptr_t)caller_stop;
     int reference=capture ? open(capture->path,capture->flags|O_CLOEXEC) : -1;
@@ -487,9 +493,12 @@ static void exercise_request(int protected, enum scenario scenario, unsigned exp
     request.path=NULL; request.flags=O_DIRECTORY;
     assert(md_task_helper_begin(helpers,child,child,&saved,&abi,memory,&buffer,&request,completed,&c)==-EINVAL);
     request.flags=0;
+    struct md_task_publication vector={.fds=pipes,.count=2,.scratch=sizeof(union md_adapter_frame),
+        .control=(uintptr_t)snapshot->control,.capacity=sizeof(snapshot->control)};
     if (publication(scenario))
         request=(struct md_task_helper_request){.kind=MD_TASK_HELPER_PUBLISH,
-            .publication_fd=pipes[0],.flags=O_CLOEXEC};
+            .publication_fd=pipes[0],.flags=O_CLOEXEC,
+            .publication=scenario>=PUBLISH_VECTOR ? &vector : NULL};
     if (capture) request=*capture;
     if (exported) {
         request=(struct md_task_helper_request){.kind=MD_TASK_HELPER_EXPORT,
@@ -659,7 +668,7 @@ static void exercise_request(int protected, enum scenario scenario, unsigned exp
                         }
                     }
                 }
-                if (scenario==PUBLISH_COMMITTED && !cancelled && pid!=child && WIFSTOPPED(status)
+                if ((scenario==PUBLISH_COMMITTED || scenario==PUBLISH_VECTOR_COMMITTED) && !cancelled && pid!=child && WIFSTOPPED(status)
                         && event==MD_TASK_CHECKPOINT_EVENT) {
                     struct user_pt_regs r=registers(pid);
                     if (r.pc==(uintptr_t)helper_return+4 && r.regs[8]==SYS_recvmmsg) {
@@ -745,15 +754,16 @@ static void exercise_request(int protected, enum scenario scenario, unsigned exp
                 struct epoll_event event;
                 assert(epoll_wait(socket_events,&event,1,0)==1 && (event.data.u64&MD_TASK_HELPER_EVENT_BIT));
                 assert(!wakes++ && closers==1);
-                if (scenario==SLOT_CANCEL || scenario==PUBLISH_CANCEL) {
+                if (scenario==SLOT_CANCEL || scenario==PUBLISH_CANCEL || scenario==PUBLISH_VECTOR_CANCEL) {
                     assert(!md_task_helper_detach(helpers,child)); cancelled=1;
                 }
                 assert(!md_task_helper_socket_ready(helpers,event.data.u64));
             }
         }
         assert(c.called==1 && !md_task_helpers_count(helpers) && !early_child);
-        if (slot_case) assert(closers==(scenario!=SLOT_SPARE) && wakes==closers);
-        if (scenario==SLOT_CANCEL || scenario==PUBLISH_CANCEL || scenario==PUBLISH_COMMITTED) assert(cancelled);
+        if (slot_case) assert(closers==(scenario!=SLOT_SPARE && scenario!=PUBLISH_VECTOR_DENIED) && wakes==closers);
+        if (scenario==SLOT_CANCEL || scenario==PUBLISH_CANCEL || scenario==PUBLISH_COMMITTED
+                || scenario==PUBLISH_VECTOR_CANCEL || scenario==PUBLISH_VECTOR_COMMITTED) assert(cancelled);
         if (scenario==CANCEL_CLEAR || scenario==CANCEL_BOUND) assert(cancelled && !admissions);
         /* 256 occupied slots and a sparse high writer. Cleanup must not
          * synchronize with the supervisor once per discarded descriptor. */
@@ -781,7 +791,19 @@ static void exercise_request(int protected, enum scenario scenario, unsigned exp
         assert(md_memory_stack_take(memory)==top); md_memory_stack_return(memory,top);
         /* A completed send cannot be rolled back by detaching its caller;
          * preserving the committed byte count prevents accidental replay. */
-        if (scenario==PUBLISH || scenario==PUBLISH_COMMITTED)
+        if (scenario==PUBLISH_VECTOR_CANCEL || scenario==PUBLISH_VECTOR_DENIED) {
+            assert(c.result.value==(scenario==PUBLISH_VECTOR_DENIED ? -EPERM : -ECANCELED));
+            assert(c.result.descriptor==-1 && !vector.used && !vector.flags && !c.result.signal.si_signo);
+        } else if (request.publication) {
+            assert(c.result.value==0 && c.result.descriptor==-1);
+            unsigned count=scenario==PUBLISH_PREFIX ? 1 : 2;
+            assert(vector.used==CMSG_SPACE(count*sizeof(int)));
+            assert(!!(vector.flags&MSG_CTRUNC)==(count==1));
+            const struct cmsghdr *h=(const void *)snapshot->control;
+            assert(h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(count*sizeof(int)));
+            int fds[2]; memcpy(fds,CMSG_DATA(h),count*sizeof(int));
+            assert(fds[0]==0 && (count==1 || fds[1]==1));
+        } else if (scenario==PUBLISH || scenario==PUBLISH_COMMITTED)
             assert(c.result.value==0 && c.result.descriptor==-1);
         else if (sending && cancelled && scenario==CANCEL_EXPORT) assert(c.result.value==1 && c.result.descriptor==-1);
         else if (cancelled || scenario==KILLED_OPEN) assert(c.result.value==-ECANCELED && c.result.descriptor==-1);
@@ -948,7 +970,7 @@ static void exercise_request(int protected, enum scenario scenario, unsigned exp
     if (socket_events>=0) assert(!close(socket_events));
     close(pipes[0]); close(listener); close(sockets[0]); close(sockets[1]); close(signal_fd);
     assert(!sigprocmask(SIG_SETMASK,&previous,NULL));
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS task helper FD custody protected=%d scenario=%d exported=%u sending=%d capture=%s rounds=%u\n",
         protected,scenario,exported,sending,capture ? capture->path : "none",rounds);
 }
@@ -998,7 +1020,7 @@ int main(int argc, char **argv) {
     }
     native_control_fault();
     for (int protected=0;protected<2;++protected) {
-        for (enum scenario s=PUBLISH;s<=PUBLISH_COMMITTED;++s) exercise(protected,s,0,0);
+        for (enum scenario s=PUBLISH;s<=PUBLISH_VECTOR_COMMITTED;++s) exercise(protected,s,0,0);
         for (enum scenario s=KILLED_BIRTH;s<=KILLED_BIRTH_BORROWED;++s) {
             exercise(protected,s,0,0);
             exercise(protected,s,254,0);

@@ -1,8 +1,8 @@
 # Unix IPC Credentials
 
 Guest identity belongs to the supervised task, not Android. `socket_identity`
-adapts connection credentials and `socket_ancillary` adapts explicit credential
-messages. Both use the authenticated namespace request path and the same
+adapts connection credentials and `socket_ancillary` adapts message credentials.
+Both use the authenticated namespace request path and the same
 `guest_identity` snapshots as filesystem permissions. There is no D-Bus-specific
 authentication bypass, payload proxy or second process-identity model.
 
@@ -21,6 +21,21 @@ interpret the worker's FD table or traverse logical names on a backing directory
 Bind stores its original socket name independently of the resolved dentry;
 getsockname and accepted peer addresses preserve that name. Closed or reused
 directory descriptors cannot select a previously held directory.
+
+Socket-name output shares the address-copy contract with network sockets:
+the kernel operation completes before the caller's address length is read.
+An address-copy error does not put consumed data or a connection back in
+the queue. An accepted descriptor is closed if its address cannot be delivered.
+Truncated output reports the full address length; negative capacities fail.
+
+An exact host route maps only `connect()`; it does not create an inode
+or negotiate a resource handshake unless the route explicitly requests one.
+For a pathname in an attached directory, the filesystem owner keeps the
+selected native socket pinned through the caller's kernel connect, including
+nonblocking failure and signal interruption. No guest FD slot is needed.
+Addressed datagram sends keep their own message-scoped pin. Native peers use
+kernel credentials and native SCM_RIGHTS; this routing does not create a
+guest identity agreement.
 
 `ipc_credentials` is a lazy, store-scoped metadata authority owned by each
 namespace worker. Workers sharing a store serialize metadata operations with a
@@ -48,7 +63,9 @@ the process. Thread senders use their TGID, not their TID. Task-registry snapsho
 retain that identity through worker execution; credential reads do not allocate
 another process object.
 The shared connection key contains a random link identity and its side, resolved
-from the captured socket's kernel cookie. Socketpair records both sides;
+from the captured socket's kernel cookie. A shared-table socketpair captures
+both cookies under its creation turn, before either number is delivered to
+the application. Slot reuse cannot retarget this registration. Socketpair records both sides;
 connect/accept publish opposite sides independently. A client may queue a
 message and exit before accept, and accept may complete before the client's
 connect result is published. Pending, invalid and unregistered keys are not
@@ -153,6 +170,10 @@ independent sender exit, listener revisions, aliases and transaction rollback.
 private agreement, unchanged application data and exact descriptor balance.
 
 ## Private Peer Agreement
+
+Private negotiation and launch rendezvous are component-test protocols.
+The production supervisor and filesystem service use the captured socket
+binding described above, without a separate negotiation channel.
 
 `ipc_peer` agrees protocol features over an explicitly supplied private Unix
 seqpacket control channel. It never sends negotiation bytes or descriptors to an
@@ -298,7 +319,7 @@ captured-send helper accepts either result without looking up original guest FD
 numbers. Its private SCM_RIGHTS import supports O_PATH and up to 253 rights;
 partial import is an error before any application send.
 
-Guest ancillary sends and addressed Unix sends use one outgoing owner for
+Unix ancillary sends and addressed Unix sends use one outgoing owner for
 this complete path. Source metadata and actual descriptors are captured under
 the same file-table turn, which ends at helper clone rather than after IO.
 Preparation follows capture; the final send uses only retained descriptions.
@@ -306,16 +327,35 @@ When the caller has a lower FD limit than the service, capture of application
 rights goes through the caller's channel or private table. The service cannot
 use its larger budget to admit a send the caller could not make.
 Format selection runs on that captured socket; a guest filter denying SO_DOMAIN
-cannot silently downgrade an agreed format. Non-Unix sockets retain native
-selection and kernel ancillary validation.
+cannot silently downgrade an agreed format. For IPv4 and IPv6, a native
+socket-family hint selects single-socket capture instead of a Unix rights
+vector. The IO owner verifies the captured description before sending, so
+reuse of a guest FD cannot send unprocessed control data to a Unix peer.
+The IP protocol, not the Unix credential or rights owner, validates the message.
 The mapped adapter validates the selected native/capsule format and normalizes
 split rights headers. Its buffer release cancels any prepared but unused result.
+The complete declared control span is copied before parsing, including alignment
+padding. An inaccessible byte fails before descriptor publication or payload IO;
+an exact unpadded final header is accepted.
+
+The final send consumes the adapter buffer for both Unix and IP messages.
+The adapter releases the buffer itself only if preparation fails. A single
+send with no remaining guest work can return directly from the supervisor.
+Mapped control storage, a resident adapter or pending signal delivery still
+require the caller's continuation. Each `sendmmsg` entry returns to the
+batch loop for length publication and partial-success handling. A staged
+payload supplies its original length without rereading the caller's vectors.
+
 Cancellation during helper execution waits for exact reaping before freeing
 custody. Explicit credentials are validated against the captured task identity;
 their sealed capability joins the same prepared vector. Non-right headers retain
 their bytes and relative order, including kernel rejection of unsupported headers.
 
 Address resolution uses the captured cwd/root and mount view on the worker.
+For `sendto`, `sendmsg` and each `sendmmsg` entry, a proc fd, cwd or root
+link selects the referenced task's anchor. The worker resolves the suffix
+from that anchor, not from its storage path. A busy FD table suspends only
+that request; resumption checks the same task generation and table.
 Virtual socket paths become their exact abstract transport name. Native paths
 return an owned O_PATH anchor, imported separately into the private helper and
 addressed through its `/proc/thread-self/fd` alias. This anchor never appears in
@@ -348,7 +388,9 @@ See [authenticated origin transfer](mount-views.md#authenticated-origin-transfer
 The guest receive adapter uses `ipc_received` to resolve that captured binding,
 separate identity capabilities and expand one carrier into annotated custody.
 Its index plan preserves coalesced SCM_RIGHTS ordering and does not expose the
-carrier to adapted consumers. Native connections retain their original rights,
+carrier to adapted consumers. A registered datagram receiver uses the original
+batch indices for a native message. Only a mixed message copies native rights
+into the expanded vector. Native connections retain their original rights,
 including a capsule deliberately sent as ordinary application data.
 The receive owner retains raw batch custody and replaces only the expanded
 per-message vector after publication. Cancellation and worker join release
@@ -421,12 +463,21 @@ host UID 0 or another host account. No identity capability crosses this boundary
 The external-peer fixture covers self claims, denied forgery after dropping
 guest privileges, and protected callers inside a PID namespace.
 
-The namespace worker retains the sending capability; it never installs that FD
-in the application's shared table. The common outgoing owner captures source
-descriptions and task identity, releases ordering turns before IO and imports
-the prepared rights/capability into a private helper table. The application socket
-keeps its original number there so FD-specific application filters still apply.
-It performs the native send and is reaped before completion. Helper/caller death
+The common outgoing owner captures source descriptions and task identity and
+releases ordering turns before IO. The peer agreement selects the send path,
+not the entry mode or the mechanism that captured the socket:
+
+- For an authenticated destination, an adapted ancillary or addressed send
+  carries a sender token. Without an explicit claim it records the task's
+  **real** UID/GID at send time, not the effective IDs captured by SO_PEERCRED
+  at connection time. The broker performs the send. No identity FD is installed
+  in the application's shared table.
+- For a native destination the task-affine helper imports the prepared rights
+  into a private table. The socket keeps its original number there so
+  FD-specific application filters still apply. The helper performs the native
+  send and is reaped before completion.
+
+Helper/caller death
 therefore releases temporary descriptors without closing remembered numbers in a
 surviving CLONE_FILES peer. A concurrent close/reuse cannot retarget the send,
 and a blocked send does not retain unrelated pipe writers or resource turns.
@@ -446,8 +497,8 @@ MSG_PEEK does not consume identity metadata; truncation closes unpublished FDs.
 Send and receive first capture the exact open descriptions under the table
 turn. Without thread pidfds, a live leader sharing that table can supply them
 without installing a descriptor in the application. If native capture is
-unavailable, unfiltered receive without an admitted channel runs in a
-same-process private-table helper. Its socket is captured
+unavailable, unfiltered receive with neither an admitted channel nor a reduced
+descriptor limit runs in a same-process private-table helper. Its socket is captured
 under the destination table turn; the turn ends at clone, before blocking IO.
 Unrelated inherited descriptors are closed before receiving. The helper exports
 the actual socket and received rights through an owned channel and is reaped
@@ -468,19 +519,22 @@ queued rights and retained sources. Later reuse of the original socket number
 cannot retarget the accepted receive. Classification does not authenticate an
 arbitrary message's mount-origin association.
 
-Application-filtered operations export the captured socket and source rights
-through the existing table-owned channel. Ordinary operations reuse that path
-when their held file-table turn finds an already admitted, unambiguous channel.
-This includes a channel admitted by a filtered CLONE_FILES peer. An inherited
-host filter alone does not request a channel in the guest. Ordinary IO
-does not create a new infrastructure FD just to select this optimization;
-cold/uncertain tables retain the private-helper path and its capacity semantics.
-Admission uses an exact gettid gate,
-still subject to all installed application filters. A denial retires capture
-and releases its ordering turn; there is no filter rewrite or retry of the send.
-For authenticated peers, supervisor IO carries a validated sender token so its
-own native PID/UID does not become the peer's virtual identity. Native peers
-retain task-affine sending. Both paths share origin preparation and custody.
+Guest-filtered operations use brokered IO. Capturing the input socket and
+installing received rights are separate decisions. Without direct capture,
+an admitted, unambiguous table channel can export the socket, including a
+channel admitted by a CLONE_FILES peer. If a brokered receive can accept
+descriptors and has no such channel, a private snapshot exports just the
+socket before IO. This leaves the receiver's slots available. The caller's
+original control capacity, not private space for credentials, determines
+whether any entry can receive a descriptor.
+With a reduced descriptor limit, an unfiltered private receiver also
+exports only the socket before IO. Exporting the result afterwards could
+hit the sender's in-flight quota after the payload was already consumed.
+
+An inherited host filter alone does not request a guest channel. Guest
+requests retain their guest policy; service operations remain subject to
+real host denials. Explicit channel admission uses the exact gettid gate.
+Both send paths share origin preparation and custody.
 
 The broker IO owner uses the mapped 64 KiB data and 4 KiB control buffers
 inline, not as message-size ceilings. Larger single messages allocate temporary
@@ -499,7 +553,7 @@ progress determine the result; SA_RESTART is decided by the kernel against the
 original syscall context. SIGPIPE is delivered only for an actual native EPIPE
 without MSG_NOSIGNAL, including blocked delivery through sigwaitinfo.
 
-Blocking stream MSG_WAITALL, SO_RCVLOWAT and filtered recvmmsg use a host-owned
+Blocking stream MSG_WAITALL, SO_RCVLOWAT and brokered recvmmsg use a host-owned
 native IO job. One syscall retains native stream credential/rights boundaries,
 peek behavior, MSG_WAITFORONE, socket timeouts and remaining batch timeout.
 Its eventfd joins the existing supervisor event loop. Cancellation interrupts
@@ -511,14 +565,33 @@ input headers/iovecs, excessive vector counts and negative source-address length
 retain the batch's kernel-owned SO_ERROR and poll behavior after a successful prefix.
 
 Receive publication has one owner for ancillary data, translated source address
-and output header fields. Application rights use the existing table-owned return
-channel. After recvmsg returns, a resident adapter acknowledges the receipt on
-its existing channel; the table owner still validates the token and publishes
-the installed descriptors. Annotated rights are installed by kernel recvmsg into a mapped receipt;
-unannotated rights retain direct application-control output. A later copy fault
-cannot authorize closing a kernel-published descriptor. Cancellation drains only
-queued rights and releases retained sources; there is no cleanup by guessed FD
-number. Static partial-control faults limit the mapped receipt's capacity and
+and output header fields. All incoming rights are inspected for credentials
+and origins. Only the application descriptors that fit the caller's control
+buffer enter publication; an omitted suffix sets MSG_CTRUNC and stays
+with the receive owner until cleanup. Publication reuses an existing table
+channel but does not allocate a persistent one. Once payload copying ends,
+inspection and the first publication reuse the receive buffer. The adapter
+releases it with the receipt acknowledgement, before a separate namespace
+lookup, or at terminal completion if there is nothing to publish. Only an
+abstract name that could identify a store endpoint or hidden peer needs that
+lookup. Other source addresses retain the lease across batch entries. The table
+owner checks the packet token for queued transfers.
+
+Without a channel, one unannotated, non-O_PATH descriptor can be installed
+directly with ADDFD in an exclusively owned table. A shared table uses
+SCM_RIGHTS so that a caller dying before the descriptor word is written
+cannot strand an unreported installation in a peer. The exclusive table
+turn covers copying the number before the control header. If the number
+cannot be written, the caller closes just that installation and reports
+MSG_CTRUNC. Failure to copy the header does not
+retract a published number.
+
+Other cold transfers use one-shot SCM_RIGHTS delivery. With either SCM_RIGHTS
+transport, the kernel installs annotated rights into a mapped receipt and
+unannotated rights directly into application control space. A later copy fault
+cannot authorize closing a kernel-published descriptor. Cancellation drains
+only queued rights and releases retained sources; there is no cleanup by
+guessed FD number. Static partial-control faults limit the mapped receipt's capacity and
 retain MSG_CTRUNC semantics. Concurrent remapping between validation and copying
 does not have native per-word installation ordering; provenance remains tied to
 the kernel receipt even when application output fails. Input-only message fields
@@ -549,21 +622,20 @@ deferred input errors retain that native batch boundary.
 
 Current limits are explicit:
 
-- Filtered payloads and headers are copied through owned host storage. Output
+- Brokered payloads and headers are copied through owned host storage, including
+  on unfiltered calls with direct capture or a reusable channel. Output
   faults discovered during application copying occur after the kernel receive;
   they do not have native per-word copy/consumption timing. This includes payload
   faults, not only the batch-header publication boundary below. No memory
   preflight is presented as equivalent to actual kernel publication.
-- Task-affine SO_PASSCRED messages without an explicit SCM_CREDENTIALS send
-  retain native credentials. Brokered sends to registered destinations carry
-  the sending task's identity, including unconnected datagrams and sendto.
-- The private capability consumes one kernel descriptor slot per explicit
-  credential message. It does not remove kernel ancillary/FD limits.
-- The private receiver and return channel consume infrastructure resources.
-  The first return-channel admission occupies a real slot in the receiver's FD
-  table. Even with ample capacity this can change the numbers returned by
-  recvmsg; with exactly enough slots it can truncate an otherwise complete
-  rights vector. Reusing an admitted channel needs no additional slot.
+- Plain connected sends and writes outside ancillary adaptation retain native
+  SO_PASSCRED credentials. A sender token consumes one kernel descriptor slot
+  in the transmitted control data, whether the identity is explicit or implicit.
+  Kernel ancillary and FD limits still apply.
+- On one-shot SCM_RIGHTS delivery the kernel retains the temporary socket
+  while its slot is released, then installs the rights into the actual free
+  slots. Reusing an admitted channel requires no additional slot. A descriptor
+  sweep can make the next receive cold again.
   Private SCM_RIGHTS exports are charged to the real UID's in-flight quota.
   This is not a receive limit: if capturing just the socket hits that quota,
   the owner can retry the capture before receiving, using a private helper
@@ -594,8 +666,24 @@ The publication comparison isolates header outputs, source-address copying and
 the per-entry msg_len field. After one successful entry and a fault in the second,
 native Linux consumes two of three messages, leaves the third queued, and exposes
 one EFAULT through the socket. Shroot's private batch consumes all three before
-the adapter encounters that fault. This is separate from FD custody: delivered
-FDs remain caller-owned and later unpublished descriptions are released.
+the adapter encounters that fault. The brokered adapter scatters data and
+publishes control, address and header outputs for each entry before writing
+the next. A later payload can therefore overwrite an earlier header, and
+a failed header stops subsequent writes to guest memory. This ordering of
+guest writes does not restore unread messages to the socket.
+Conversely, the private-table helper receives into the original payload
+vectors. A payload fault there stops the kernel batch and sets the socket
+error, but its headers are still private: publishing an earlier header can
+overwrite a later payload that reused those bytes. Neither path establishes
+the complete contract. Delivered FDs remain caller-owned and later
+unpublished descriptions are released.
+
+Neither the final application vector nor the completed message count is a
+receipt for installed descriptors. A later payload can overwrite an earlier
+SCM_RIGHTS number without closing the FD. A failing entry can install rights
+before its header is published and never be counted. Descriptor custody must
+survive both cases independently of application memory. A slot in a private
+receiver table does not identify a slot in the caller's table.
 
 Linux's [recvmmsg loop](https://github.com/torvalds/linux/blob/v5.15/net/socket.c#L2562-L2666)
 performs publication before advancing the batch and retains a deferred error in
@@ -618,8 +706,9 @@ stream/datagram/seqpacket sockets establish these additional boundaries:
   batch, is not notified merely by setting the error. A fresh poll or epoll MOD
   observes it. An unconditional companion-eventfd notification is not equivalent.
 
-`rights-error-consumers` verifies native kernel errors through all these paths;
-`rights-publication-consumers` exposes the missing adapted publication error.
+`rights-error-consumers` compares payload faults across these paths;
+`rights-publication-consumers` compares header publication faults. Both expose
+missing socket errors when the failure occurs outside the kernel receive.
 Ordinary read/write and poll/epoll remain native. Fixing the publication boundary
 must not impose unconditional mediation on those hot paths. A per-task errno
 cache, or only intercepting the next receive, does not satisfy this contract.
@@ -647,11 +736,12 @@ registered address cannot confirm the earlier connection snapshot.
 These production metadata checks do not enable the fixture's private FD carrier
 for application traffic.
 
-The UID 2000 device suite covers Debian/glibc and Alpine/musl session buses,
+The executor-selected suite covers distribution session buses,
 independent launches sharing a store, rejection of another guest user, connection
 snapshots after credential drops and peer exit, groups, short output buffers,
 full FD tables, maximum/empty group snapshots and inaccessible output memory,
-queued explicit messages, rejected credential forgery, MSG_PEEK, recvmmsg and
+queued explicit messages, implicit senders with distinct real and effective
+IDs after exit, rejected credential forgery, MSG_PEEK, recvmmsg and
 ordinary descriptor transfer. Sending checks cover full ordinary/protected tables,
 invalid input slots, SIGPIPE delivery/masking/suppression and filter-produced
 EPIPE. A one-megabyte send into a bounded socket provides event-driven coverage of
@@ -676,8 +766,9 @@ until worker completion; pipe EOF and final descriptor balance verify release.
 Reference retention itself is checked with allocation denied.
 A stock Debian bus activates a GDBus fixture,
 reports its caller as guest UID 0 and exchanges usable FDs in both directions.
-An external native endpoint still receives UID 2000 and rejects a root claim.
-The same static ancillary fixture runs natively under shell and inside Shroot,
+An external native endpoint still receives the launcher's actual UID and rejects
+a forged root claim.
+The same static ancillary fixture runs natively under the selected executor and inside Shroot,
 comparing stream/datagram/seqpacket peek, shared offsets, close-on-exec, the
 253-FD limit, truncation, batch delivery, partial control writes, readonly input
 fields, source-name errors and late header/timeout faults. Pipe EOF verifies

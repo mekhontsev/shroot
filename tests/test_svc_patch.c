@@ -411,21 +411,25 @@ static void deferred_admission(void) {
         .checkpoint=(uintptr_t)md_svc_signal_checkpoint,.pool_count=1,
         .pools=(struct md_svc_code_pool[]){{.address=source+MD_SVC_CODE_BYTES}}};
     assert(!md_svc_registry_direct(&r,getpid(),publication_memory,source,SYS_getpid));
-    assert(r.count==1 && !r.sites[0].direct.gate && !r.pools[0].used);
+    assert(!md_svc_registry_resident(&r) && !r.pools[0].used);
     assert(md_svc_registry_deferred(&r,source,4) && !md_svc_registry_intersects(&r,source,4));
     int before=reads;
     for (unsigned i=0;i<100;++i)
         assert(!md_svc_registry_direct(&r,getpid(),publication_memory,source,SYS_getpid));
-    assert(reads==before && r.count==1);
+    assert(reads==before && r.deferred_count==1 && !r.count);
+    struct md_svc_registry *forked=md_svc_registry_copy(&r); assert(forked);
+    md_svc_registry_mapping_changed(forked,source,4);
+    assert(!md_svc_registry_deferred(forked,source,4) && md_svc_registry_deferred(&r,source,4));
+    md_svc_registry_free(forked);
     md_svc_registry_mapping_changed(&r,source+4,4);
     assert(md_svc_registry_deferred(&r,source,4));
     assert(!mprotect(publication_code,size,PROT_READ|PROT_EXEC));
     md_svc_registry_mapping_changed(&r,source,4);
     assert(!md_svc_registry_deferred(&r,source,4));
-    /* Missing gate space does not consume the invalidated slot. */
+    /* Missing gate space does not cache a rejection. */
     r.pool_count=0;
     assert(md_svc_registry_direct(&r,getpid(),publication_memory,source,SYS_getpid)==-ENOSPC);
-    assert(!r.sites[0].direct.svc);
+    assert(!r.count && !r.deferred_count);
     r.pool_count=1;
     assert(md_svc_registry_direct(&r,getpid(),publication_memory,source,SYS_getpid)==1);
     assert(r.count==1 && r.sites[0].state==MD_SVC_PUBLISHED);
@@ -435,10 +439,63 @@ static void deferred_admission(void) {
     assert(r.sites[0].direct.gate && r.sites[0].direct.svc==source);
     assert(!md_svc_registry_direct(&r,getpid(),publication_memory,source,SYS_getpid));
     assert(md_svc_registry_call_origin(&r,alias+4)==source+4);
-    free(r.sites);
+    free(r.sites); free(r.deferred);
     assert(!close(publication_memory) && !munmap(publication_code,size));
     publication_code=NULL; publication_memory=-1;
-    puts("PASS deferred SVC admission: no hot retry, mapping invalidation, slot reuse and retained gate identity");
+    puts("PASS deferred SVC admission: no hot retry, fork, mapping invalidation and retained gate identity");
+}
+static void reused_chain_slot(void) {
+    size_t size=3*MD_SVC_CODE_BYTES,page=(size_t)getpagesize();
+    publication_code=mmap(NULL,size,PROT_READ|PROT_EXEC,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(publication_code!=MAP_FAILED); publication_size=size;
+    publication_memory=open("/proc/self/mem",O_RDWR|O_CLOEXEC); assert(publication_memory>=0);
+    uintptr_t cold=(uintptr_t)publication_code,source=cold+page;
+    uint32_t original[]={0xd4000001,0xd503201f};
+    assert(pwrite(publication_memory,original,sizeof(original),(off_t)source)==sizeof(original));
+    struct md_svc_registry r={.frames=MD_SVC_POOL_BASE,.dispatch=source+8,
+        .checkpoint=(uintptr_t)md_svc_signal_checkpoint,.pool_count=1,
+        .pools=(struct md_svc_code_pool[]){{.address=cold+2*MD_SVC_CODE_BYTES}}};
+    assert(!md_svc_registry_direct(&r,getpid(),publication_memory,cold,SYS_getpid));
+    assert(md_svc_registry_direct(&r,getpid(),publication_memory,source,SYS_getpid)==1);
+    assert(md_svc_registry_deferred(&r,cold,4));
+    assert(!mprotect((void *)cold,page,PROT_READ));
+    md_svc_registry_mapping_changed(&r,cold,page);
+    assert(!md_svc_registry_deferred(&r,cold,4));
+    assert(!md_svc_registry_direct(&r,getpid(),publication_memory,source,SYS_getuid));
+    assert(r.count==2);
+    struct md_svc_site latest=r.sites[r.sites[0].direct.number==SYS_getuid ? 0 : 1];
+    assert(latest.direct.number==SYS_getuid);
+    assert(!md_svc_registry_suspend(&r,getpid(),source));
+    assert(!md_svc_registry_resume(&r,getpid(),source));
+    assert(*(uint32_t *)source==latest.replacement);
+    assert(md_svc_registry_replay(&r,source+4)==latest.kernel_alias);
+    struct md_svc_registry *copy=md_svc_registry_copy(&r); assert(copy);
+    assert(!md_svc_registry_suspend(copy,getpid(),source));
+    assert(!md_svc_registry_resume(copy,getpid(),source));
+    assert(*(uint32_t *)source==latest.replacement);
+    md_svc_registry_free(copy);
+    assert(!md_svc_registry_direct(&r,getpid(),publication_memory,source,SYS_getppid));
+    assert(r.count==3);
+    uint32_t mismatch;
+    assert(!md_svc_branch(r.sites[2].direct.gate+16,latest.direct.gate,&mismatch));
+    assert(*(uint32_t *)(r.sites[2].direct.gate+16)==mismatch);
+    size_t used=r.pools[0].used;
+    const unsigned numbers[]={SYS_getpid,SYS_getuid,SYS_getppid};
+    for (unsigned i=0;i<3;++i) {
+        assert(!md_svc_registry_direct(&r,getpid(),publication_memory,source,numbers[i]));
+        assert(*(uint32_t *)source==r.sites[2].replacement && r.count==3 && r.pools[0].used==used);
+    }
+    assert(!md_svc_registry_unpatch(&r,getpid(),source,4));
+    assert(!memcmp((void *)source,original,sizeof(original)));
+    assert(md_svc_registry_replay(&r,source+4)==source);
+    for (unsigned i=0;i<r.count;++i) {
+        assert(r.sites[i].state==MD_SVC_RETIRED);
+        assert(md_svc_registry_call_origin(&r,r.sites[i].kernel_alias+4)==source+4);
+    }
+    free(r.sites); free(r.deferred);
+    assert(!close(publication_memory) && !munmap(publication_code,size));
+    publication_code=NULL; publication_memory=-1;
+    puts("PASS SVC reused slot: latest chain survives resume, fork, extension and retirement");
 }
 static void frame_layout(void) {
     struct md_svc_registry *r=md_svc_registry_new(MD_SVC_POOL_BASE,0x4000,0x5000);
@@ -802,7 +859,9 @@ static void revoked_frames(void) {
     assert(!md_svc_registry_occupied(NULL,getpid(),&occupied) && !occupied);
     puts("PASS SVC revoked frames: occupied slots, fork reset, exact release and retired observation");
 }
-int main(void) {
+int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--chain-reuse")) { reused_chain_slot(); return 0; }
+    assert(argc==1);
     native_frame_recovery();
     frame_layout();
     client_retirement();
@@ -812,12 +871,12 @@ int main(void) {
     sole_identity();
     publication_admission();
     deferred_admission();
+    reused_chain_slot();
     registry_growth();
     guard_recovery();
     lazy_stack_guards();
     revoked_frames();
-    struct md_svc_site empty_sites[2]={0};
-    struct md_svc_registry empty={.count=2,.disabled=1,.sites=empty_sites};
+    struct md_svc_registry empty={.disabled=1,.sites=(struct md_svc_site[1]){0}};
     assert(!md_svc_registry_resident(NULL) && !md_svc_registry_resident(&empty));
     struct md_svc_registry registry={.frames=0x800000,.pool_count=1,.count=2,
         .pools=(struct md_svc_code_pool[]){{.address=0x40000,.used=0x1000}},
@@ -825,8 +884,9 @@ int main(void) {
                 {.state=MD_SVC_RETIRED,.direct={.svc=0x20000,.gate=0x40200},
                  .kernel_alias=0x40300}}};
     assert(md_svc_registry_resident(&registry));
-    empty.sites[1].direct.gate=0x40000;
-    empty.sites[1].state=MD_SVC_RETIRED;
+    empty.count=1;
+    empty.sites[0].direct.gate=0x40000;
+    empty.sites[0].state=MD_SVC_RETIRED;
     assert(md_svc_registry_resident(&empty));
     assert(md_svc_registry_call_origin(NULL,0x40104)==0x40104);
     assert(md_svc_registry_call_origin(&registry,0x10004)==0x10004);

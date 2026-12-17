@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "native_probe.h"
+#include "test_fd_capacity.h"
+#include "test_fd_count.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -27,14 +29,25 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"ipc-credentials line=%d %s errno=%d\n",__LINE__,#x,errno); exit(1); } } while (0)
-static void unchanged_descriptors(const int *before,unsigned count) {
+struct descriptor_snapshot { unsigned total; int flags[256]; };
+static struct descriptor_snapshot snapshot_descriptors(void) {
+    struct descriptor_snapshot s={.total=md_test_open_fds()};
+    for (unsigned i=0;i<sizeof(s.flags)/sizeof(*s.flags);++i) s.flags[i]=fcntl(i,F_GETFD);
+    return s;
+}
+static void unchanged_descriptors(const struct descriptor_snapshot *before,int closed) {
+    /* Keep direct slot checks as well as enumeration: the latter cannot
+     * replace them for infrastructure descriptors hidden by a guest view. */
+    CHECK(md_test_open_fds()+(closed>=0)==before->total);
+    if (closed>=0) CHECK(fcntl(closed,F_GETFD)==-1 && errno==EBADF);
     unsigned changed=0;
-    for (unsigned i=0;i<count;++i) {
+    for (unsigned i=0;i<sizeof(before->flags)/sizeof(*before->flags);++i) {
         int flags=fcntl(i,F_GETFD);
-        if (flags==before[i]) continue;
-        char path[64],target[256]; snprintf(path,sizeof(path),"/proc/self/fd/%u",i);
+        int expected=(int)i==closed ? -1 : before->flags[i];
+        if (flags==expected) continue;
+        char path[64],target[256]; snprintf(path,sizeof(path),"/proc/thread-self/fd/%u",i);
         ssize_t n=readlink(path,target,sizeof(target)-1); target[n<0 ? 0 : n]=0;
-        fprintf(stderr,"descriptor fd=%u before=%d after=%d target=%s\n",i,before[i],flags,target);
+        fprintf(stderr,"descriptor fd=%u before=%d after=%d target=%s\n",i,expected,flags,target);
         ++changed;
     }
     CHECK(!changed);
@@ -45,10 +58,19 @@ static void peer(int fd, pid_t pid, uid_t uid, gid_t gid) {
     if (c.pid!=pid || c.uid!=uid || c.gid!=gid) fprintf(stderr,"peer actual=%d:%u:%u expected=%d:%u:%u\n",c.pid,c.uid,c.gid,pid,uid,gid);
     CHECK(n==sizeof(c) && c.pid==pid && c.uid==uid && c.gid==gid);
 }
-static void done(pid_t pid) {
+static int child_status(pid_t pid) {
     int s;
     /* EVENT_WAIT: child exit; the guest launch deadline bounds a stuck fixture. */
     CHECK(waitpid(pid,&s,0)==pid);
+    return s;
+}
+static void cancel_child(pid_t pid) {
+    CHECK(!kill(pid,SIGKILL));
+    int status=child_status(pid);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+}
+static void done(pid_t pid) {
+    int s=child_status(pid);
     if (!WIFEXITED(s) || WEXITSTATUS(s)) fprintf(stderr,"child %d status=%#x\n",pid,s);
     CHECK(WIFEXITED(s) && WEXITSTATUS(s)==0);
 }
@@ -86,7 +108,78 @@ static void stream(int abstract) {
     peer(copy,child,1234,2345);
     close(copy); close(server); close(ready[0]); if (!abstract) CHECK(!unlink(a.sun_path));
 }
+static void datagram_paths(int dir,const struct sockaddr_un *name,pid_t owner) {
+    int server=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    int client=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    CHECK(server>=0 && client>=0 && !bind(server,(const void *)name,sizeof(*name)));
+    int pin=openat(dir,"attach",O_PATH|O_CLOEXEC); CHECK(pin>=0);
+    struct sockaddr_un endpoint={.sun_family=AF_UNIX};
+    snprintf(endpoint.sun_path,sizeof(endpoint.sun_path),"/proc/thread-self/fd/%d",pin);
+    CHECK(sendto(client,"a",1,0,(const void *)name,sizeof(*name))==1);
+    struct sockaddr_un via={.sun_family=AF_UNIX};
+    snprintf(via.sun_path,sizeof(via.sun_path),"/proc/thread-self/fd/%d/",pin);
+    CHECK(sendto(client,"x",1,0,(void *)&via,sizeof(via))==-1 && errno==ENOTDIR);
+    snprintf(via.sun_path,sizeof(via.sun_path),"/proc/%d/root/tmp/socket-moved/attach",owner);
+    CHECK(sendto(client,"r",1,0,(void *)&via,sizeof(via))==1);
+    int cwd=open(".",O_PATH|O_CLOEXEC|O_DIRECTORY); CHECK(cwd>=0 && !fchdir(dir));
+    strcpy(via.sun_path,"/proc/thread-self/cwd/attach");
+    CHECK(sendto(client,"c",1,0,(void *)&via,sizeof(via))==1);
+    CHECK(!fchdir(cwd) && !close(cwd));
+    struct iovec byte={(void *)"b",1};
+    struct msghdr m={.msg_iov=&byte,.msg_iovlen=1,.msg_name=&endpoint,.msg_namelen=sizeof(endpoint)};
+    CHECK(sendmsg(client,&m,0)==1);
+    CHECK(!unlinkat(dir,"attach",0));
+    struct mmsghdr batch[2]={{.msg_hdr=m},{.msg_hdr=m}};
+    batch[1].msg_hdr.msg_name=(void *)name;
+    CHECK(sendmmsg(client,batch,2,0)==1 && batch[0].msg_len==1);
+    char data;
+    for (const char *expect="arcbb";*expect;++expect)
+        CHECK(recv(server,&data,1,MSG_DONTWAIT)==1 && data==*expect);
+    CHECK(recv(server,&data,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    CHECK(!close(pin) && !close(server) && !close(client));
+}
+static void socket_output(void) {
+    struct sockaddr_un address={.sun_family=AF_UNIX},peer_address;
+    int n=snprintf(address.sun_path+1,sizeof(address.sun_path)-1,"shroot-output-%d",getpid());
+    CHECK(n>0 && (size_t)n<sizeof(address.sun_path)-1);
+    socklen_t size=offsetof(struct sockaddr_un,sun_path)+1+(unsigned)n;
+    int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
+    CHECK(listener>=0 && !bind(listener,(void *)&address,size) && !listen(listener,1));
+    int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); CHECK(client>=0);
+    CHECK(!connect(client,(void *)&address,size));
+    for (int i=0;i<2;++i) {
+        int fd=i ? client : listener;
+        socklen_t length=(socklen_t)-1;
+        memset(&peer_address,0,sizeof(peer_address));
+        CHECK((i ? getpeername(fd,(void *)&peer_address,&length) : getsockname(fd,(void *)&peer_address,&length))<0);
+        CHECK(errno==EINVAL && length==(socklen_t)-1 && !peer_address.sun_family);
+        length=sizeof(sa_family_t);
+        CHECK(!(i ? getpeername(fd,(void *)&peer_address,&length) : getsockname(fd,(void *)&peer_address,&length)));
+        CHECK(length==size && peer_address.sun_family==AF_UNIX && !peer_address.sun_path[1]);
+    }
+    unsigned before=md_test_open_fds();
+    CHECK(accept4(listener,(void *)&peer_address,NULL,SOCK_CLOEXEC)<0 && errno==EFAULT);
+    CHECK(accept4(listener,NULL,NULL,SOCK_CLOEXEC)<0 && errno==EAGAIN);
+    CHECK(md_test_open_fds()==before && !close(client) && !close(listener));
+
+    int pair[2]; CHECK(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair));
+    CHECK(!bind(pair[0],(void *)&address,size));
+    char byte=0;
+    for (int fault=0;fault<2;++fault) {
+        socklen_t length=(socklen_t)-1;
+        socklen_t *capacity=fault ? NULL : &length;
+        CHECK(recvfrom(pair[1],&byte,1,0,(void *)&peer_address,capacity)<0 && errno==EAGAIN);
+        CHECK(send(pair[0],"v",1,0)==1);
+        byte=0;
+        CHECK(recvfrom(pair[1],&byte,1,0,(void *)&peer_address,capacity)<0 && errno==(fault ? EFAULT : EINVAL));
+        CHECK(byte=='v' && length==(socklen_t)-1);
+        CHECK(recv(pair[1],&byte,1,0)<0 && errno==EAGAIN);
+    }
+    CHECK(!close(pair[0]) && !close(pair[1]));
+    puts("PASS Unix address output: truncation, error order, accepted and received queue consumption");
+}
 static void socket_paths(void) {
+    socket_output();
     CHECK(!mkdir("/tmp/socket-paths",0700));
     int dir=open("/tmp/socket-paths",O_PATH|O_DIRECTORY|O_CLOEXEC); CHECK(dir>=0);
     CHECK(!rename("/tmp/socket-paths","/tmp/socket-moved"));
@@ -110,6 +203,7 @@ static void socket_paths(void) {
             char value; CHECK(write(client,"s",1)==1 && read(accepted,&value,1)==1 && value=='s');
             CHECK(!unlinkat(dir,"attach",0));
             CHECK(!close(accepted) && !close(client) && !close(server));
+            datagram_paths(dir,&a,parent);
             if (foreign) _exit(0);
         }
         if (foreign) done(child);
@@ -159,21 +253,26 @@ static void socket_mount_paths(const char *self) {
     CHECK(!umount(directory) && !rmdir(directory));
     puts("PASS socket names: tmpfs, unlink, detached mounts, inherited/exec descriptors and peer addresses");
 }
-static void send_claim(int fd, pid_t pid, uid_t uid, int right, int error) {
+static void send_control(int fd, const struct ucred *claim, int right, int error) {
     char data='m'; struct iovec io={&data,1};
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(struct ucred))+CMSG_SPACE(sizeof(int))]; } c={0};
     struct msghdr m={.msg_iov=&io,.msg_iovlen=1,.msg_control=c.bytes,
-        .msg_controllen=CMSG_SPACE(sizeof(struct ucred))+(right>=0?CMSG_SPACE(sizeof(int)):0)};
-    struct cmsghdr *h=CMSG_FIRSTHDR(&m);
-    *h=(struct cmsghdr){.cmsg_len=CMSG_LEN(sizeof(struct ucred)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_CREDENTIALS};
-    struct ucred cred={pid,uid,getgid()}; memcpy(CMSG_DATA(h),&cred,sizeof(cred));
+        .msg_controllen=(claim?CMSG_SPACE(sizeof(*claim)):0)+(right>=0?CMSG_SPACE(sizeof(int)):0)};
+    if (claim) {
+        struct cmsghdr *h=CMSG_FIRSTHDR(&m);
+        *h=(struct cmsghdr){.cmsg_len=CMSG_LEN(sizeof(*claim)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_CREDENTIALS};
+        memcpy(CMSG_DATA(h),claim,sizeof(*claim));
+    }
     if (right>=0) {
-        h=(void *)(c.bytes+CMSG_SPACE(sizeof(cred)));
+        struct cmsghdr *h=(void *)(c.bytes+(claim?CMSG_SPACE(sizeof(*claim)):0));
         *h=(struct cmsghdr){.cmsg_len=CMSG_LEN(sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
         memcpy(CMSG_DATA(h),&right,sizeof(right));
     }
     if (!error) CHECK(sendmsg(fd,&m,0)==1);
     else { errno=0; CHECK(sendmsg(fd,&m,0)==-1 && errno==error); }
+}
+static void send_claim(int fd, pid_t pid, uid_t uid, int right, int error) {
+    send_control(fd,&(struct ucred){pid,uid,getgid()},right,error);
 }
 static void send_identity(int fd, uid_t uid, int right, int success) {
     send_claim(fd,getpid(),uid,right,success ? 0 : EPERM);
@@ -184,16 +283,21 @@ static void receive_identity(int fd, pid_t pid, uid_t uid, int flags, int batch,
     struct mmsghdr m={.msg_hdr={.msg_iov=&io,.msg_iovlen=1,.msg_control=c.bytes,
         .msg_controllen=CMSG_SPACE(sizeof(struct ucred))+(rights?CMSG_SPACE(sizeof(int)):0)}};
     CHECK((batch?recvmmsg(fd,&m,1,flags,NULL):recvmsg(fd,&m.msg_hdr,flags))==1 && data=='m');
+    CHECK(!batch || m.msg_len==1);
     int seen=0, descriptors=0;
     for (struct cmsghdr *h=CMSG_FIRSTHDR(&m.msg_hdr);h;h=CMSG_NXTHDR(&m.msg_hdr,h)) {
         CHECK(h->cmsg_level==SOL_SOCKET);
         if (h->cmsg_type==SCM_CREDENTIALS) {
-            struct ucred value; memcpy(&value,CMSG_DATA(h),sizeof(value));
+            struct ucred value; CHECK(h->cmsg_len==CMSG_LEN(sizeof(value)));
+            memcpy(&value,CMSG_DATA(h),sizeof(value));
+            if (value.pid!=pid || value.uid!=uid || value.gid!=0)
+                fprintf(stderr,"sender %d:%u:%u expected %d:%u:0\n",value.pid,value.uid,value.gid,pid,uid);
             CHECK(value.pid==pid && value.uid==uid && value.gid==0); seen++;
         } else {
             CHECK(h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
             int right; memcpy(&right,CMSG_DATA(h),sizeof(right));
-            peer(right,getpid(),0,0); close(right); descriptors++;
+            CHECK(fcntl(right,F_GETFD)==(flags&MSG_CMSG_CLOEXEC ? FD_CLOEXEC : 0));
+            peer(right,getpid(),0,0); CHECK(!close(right)); descriptors++;
         }
     }
     CHECK(seen==1 && descriptors==rights && !(m.msg_hdr.msg_flags&MSG_CTRUNC));
@@ -325,16 +429,24 @@ static void prepare_rights_delivery(void) {
     receive_right(pair[0]);
     CHECK(!close(pair[0]) && !close(pair[1]));
 }
+static void lifetime_pipe(int pair[2], int high) {
+    CHECK(!pipe2(pair,O_CLOEXEC|O_NONBLOCK));
+    if (high) {
+        int writer=fcntl(pair[1],F_DUPFD_CLOEXEC,256);
+        CHECK(writer>=256 && !close(pair[1]));
+        pair[1]=writer;
+    }
+}
 static void send_lifetime(int protected, int cancel, int credentials) {
     int pair[2], right[2], unrelated[2], one=1, capacity=4096;
     CHECK(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
     CHECK(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,right));
-    CHECK(!pipe2(unrelated,O_CLOEXEC|O_NONBLOCK));
+    lifetime_pipe(unrelated,cancel);
     if (credentials) CHECK(!setsockopt(pair[0],SOL_SOCKET,SO_PASSCRED,&one,sizeof(one)));
     CHECK(!setsockopt(pair[1],SOL_SOCKET,SO_SNDBUF,&capacity,sizeof(capacity)));
     prepare_rights_delivery();
     size_t size=1024*1024; void *stack=malloc(size); CHECK(stack);
-    int before[256]; for (unsigned i=0;i<256;++i) before[i]=fcntl(i,F_GETFD);
+    struct descriptor_snapshot before=snapshot_descriptors();
     struct paused_send context={pair[1],right[0],protected,credentials};
     pid_t child=clone(paused_sender,(char *)stack+size,CLONE_FILES|SIGCHLD,&context); CHECK(child>0);
     /* EVENT_WAIT: the first payload byte proves the helper entered sendmsg.
@@ -342,46 +454,98 @@ static void send_lifetime(int protected, int cancel, int credentials) {
      * The enclosing launch deadline bounds missing delivery/cleanup. */
     if (credentials) receive_identity(pair[0],child,0,MSG_CMSG_CLOEXEC,0,1);
     else receive_right(pair[0]);
-    CHECK(!close(unrelated[1])); before[unrelated[1]]=-1;
+    CHECK(!close(unrelated[1]));
     char byte; CHECK(read(unrelated[0],&byte,1)==0);
     /* Table turns must be released and only captured inputs retained while
      * the syscall is blocked. Reusing the original slot cannot retarget it. */
     CHECK(dup3(unrelated[0],pair[1],O_CLOEXEC)==pair[1]);
-    if (cancel) CHECK(!kill(child,SIGKILL));
+    /* kill() requests termination. Keep the stream full until termination
+     * is observed, so draining it cannot complete a still-live send. */
+    if (cancel) cancel_child(child);
     size_t received=1;
     char bytes[8192]; ssize_t n;
     while ((n=read(pair[0],bytes,sizeof(bytes)))>0) {
         received+=(size_t)n;
         for (ssize_t i=0;i<n;++i) CHECK(bytes[i]=='m');
     }
-    CHECK(!n && (cancel ? received<SEND_LIFETIME_BYTES : received==SEND_LIFETIME_BYTES));
-    int status; CHECK(waitpid(child,&status,0)==child);
-    CHECK(cancel ? WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL : WIFEXITED(status) && !WEXITSTATUS(status));
-    unchanged_descriptors(before,256);
+    if (n || (cancel ? received>=SEND_LIFETIME_BYTES : received!=SEND_LIFETIME_BYTES)) {
+        fprintf(stderr,"send lifecycle protected=%d cancel=%d credentials=%d: received=%zu read=%zd error=%d\n",
+            protected,cancel,credentials,received,n,n<0 ? errno : 0);
+        exit(1);
+    }
+    if (!cancel) done(child);
+    unchanged_descriptors(&before,unrelated[1]);
     CHECK(!close(pair[0]) && !close(pair[1]) && !close(right[0]) && !close(right[1]));
     CHECK(!close(unrelated[0])); free(stack);
     printf("PASS %s send lifecycle protected=%d cancel=%d\n",credentials ? "credential" : "captured",protected,cancel);
 }
-static void nonunix_rights(void) {
-    int fd=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0); CHECK(fd>=0);
-    struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
-    CHECK(!bind(fd,(void *)&address,sizeof(address)));
-    socklen_t length=sizeof(address); CHECK(!getsockname(fd,(void *)&address,&length));
+static void datagram_ready(int fd) {
+    /* EVENT_WAIT: routed loopback may forward the datagram asynchronously. */
+    struct pollfd ready={.fd=fd,.events=POLLIN};
+    CHECK(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
+}
+static void inet_rights(int family) {
+    int fd=socket(family,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0); CHECK(fd>=0);
+    union { struct sockaddr_in v4; struct sockaddr_in6 v6; } address={0};
+    socklen_t length;
+    if (family==AF_INET) {
+        address.v4=(struct sockaddr_in){.sin_family=family,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+        length=sizeof(address.v4);
+    } else {
+        address.v6=(struct sockaddr_in6){.sin6_family=family,.sin6_addr=IN6ADDR_LOOPBACK_INIT};
+        length=sizeof(address.v6);
+    }
+    CHECK(!bind(fd,(void *)&address,length));
+    CHECK(!getsockname(fd,(void *)&address,&length));
     CHECK(!connect(fd,(void *)&address,length));
     char byte='n'; struct iovec io={&byte,1};
+    CHECK(send(fd,&byte,1,0)==1);
+    datagram_ready(fd);
+    struct sockaddr_storage source;
+    struct msghdr peek={.msg_iov=&io,.msg_iovlen=1,.msg_name=&source,.msg_namelen=(socklen_t)-1};
+    CHECK(recvmsg(fd,&peek,MSG_DONTWAIT)<0 && errno==EINVAL);
+    peek.msg_name=NULL;
+    CHECK(recvmsg(fd,&peek,MSG_PEEK)==1 && peek.msg_namelen==(socklen_t)-1);
+    peek.msg_name=&source; peek.msg_namelen=sizeof(source)+64;
+    CHECK(recvmsg(fd,&peek,MSG_PEEK)==1 && peek.msg_namelen==length && !memcmp(&source,&address,length));
+    socklen_t invalid=(socklen_t)-1;
+    byte=0;
+    CHECK(recvfrom(fd,&byte,1,MSG_DONTWAIT,(void *)&source,&invalid)<0 && errno==EINVAL && byte=='n');
+    CHECK(recv(fd,&byte,1,MSG_DONTWAIT)<0 && errno==EAGAIN);
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
     struct msghdr message={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control)};
     control.align=(struct cmsghdr){.cmsg_len=CMSG_LEN(sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
     memcpy(CMSG_DATA(&control.align),&fd,sizeof(fd));
-    int before[256]; for (unsigned i=0;i<256;++i) before[i]=fcntl(i,F_GETFD);
+    struct descriptor_snapshot before=snapshot_descriptors();
     errno=0; ssize_t sent=sendmsg(fd,&message,MSG_NOSIGNAL);
     if (sent!=1) fprintf(stderr,"non-Unix send result=%zd errno=%d\n",sent,errno);
     CHECK(sent==1);
+    datagram_ready(fd);
     byte=0; ssize_t received=recvmsg(fd,&message,MSG_DONTWAIT);
     if (received!=1 || byte!='n' || message.msg_controllen)
         fprintf(stderr,"non-Unix receive result=%zd errno=%d byte=%d control=%zu flags=%#x\n",
             received,errno,byte,message.msg_controllen,message.msg_flags);
     CHECK(received==1 && byte=='n' && !message.msg_controllen);
+    CHECK(recv(fd,&byte,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    union { struct cmsghdr align; char bytes[3*CMSG_SPACE(sizeof(int))]; } mixed={0};
+    struct msghdr m={.msg_iov=&io,.msg_iovlen=1,.msg_control=mixed.bytes,.msg_controllen=sizeof(mixed)};
+    struct cmsghdr *h=CMSG_FIRSTHDR(&m);
+    *h=(struct cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,.cmsg_len=CMSG_LEN(sizeof(int))};
+    int badfd=-1; memcpy(CMSG_DATA(h),&badfd,sizeof(badfd));
+    h=CMSG_NXTHDR(&m,h);
+    *h=(struct cmsghdr){.cmsg_level=family==AF_INET ? IPPROTO_IP : IPPROTO_IPV6,
+        .cmsg_type=family==AF_INET ? IP_TTL : IPV6_HOPLIMIT,.cmsg_len=CMSG_LEN(sizeof(int))};
+    int hops=256; memcpy(CMSG_DATA(h),&hops,sizeof(hops));
+    struct cmsghdr *last=CMSG_NXTHDR(&m,h);
+    *last=(struct cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_CREDENTIALS,.cmsg_len=CMSG_LEN(1)};
+    CHECK(sendmsg(fd,&m,0)<0 && errno==EINVAL);
+    hops=32; memcpy(CMSG_DATA(h),&hops,sizeof(hops));
+    CHECK(sendmsg(fd,&m,0)==1);
+    datagram_ready(fd); CHECK(recv(fd,&byte,1,MSG_DONTWAIT)==1 && byte=='n');
+    struct mmsghdr partial[2]={{.msg_hdr=m},{.msg_hdr=m}};
+    partial[1].msg_hdr.msg_controllen=sizeof(struct cmsghdr);
+    CHECK(sendmmsg(fd,partial,2,MSG_NOSIGNAL)==1 && partial[0].msg_len==1 && !partial[1].msg_len);
+    datagram_ready(fd); CHECK(recv(fd,&byte,1,MSG_DONTWAIT)==1 && byte=='n');
     CHECK(recv(fd,&byte,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
     pid_t child=fork(); CHECK(child>=0);
     if (!child) {
@@ -393,6 +557,9 @@ static void nonunix_rights(void) {
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
         struct sock_fprog program={sizeof(code)/sizeof(*code),code};
         CHECK(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0) && !prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
+        int domain=0; socklen_t bytes=sizeof(domain);
+        CHECK(getsockopt(fd,SOL_SOCKET,SO_DOMAIN,&domain,&bytes)<0 && errno==EACCES);
+        CHECK(sendmsg(fd,&m,MSG_NOSIGNAL)==1);
         message.msg_name=&address; message.msg_namelen=length; message.msg_control=NULL;
         CHECK(sendmsg(fd,&message,MSG_NOSIGNAL)==1);
         struct mmsghdr batch[2]={{.msg_hdr=message},{.msg_hdr=message}};
@@ -401,10 +568,43 @@ static void nonunix_rights(void) {
         _exit(0);
     }
     done(child);
-    for (unsigned i=0;i<4;++i) CHECK(recv(fd,&byte,1,MSG_DONTWAIT)==1 && byte=='n');
+    for (unsigned i=0;i<5;++i) { datagram_ready(fd); CHECK(recv(fd,&byte,1,MSG_DONTWAIT)==1 && byte=='n'); }
     CHECK(recv(fd,&byte,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
-    unchanged_descriptors(before,256);
-    CHECK(!close(fd)); puts("PASS non-Unix ancillary send: native payload, no rights and unchanged caller table");
+    unchanged_descriptors(&before,-1);
+    CHECK(!close(fd));
+}
+static void inet_stream_batch(void) {
+    int listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+    int sender=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+    CHECK(listener>=0 && sender>=0);
+    int limit=4096;
+    CHECK(!setsockopt(listener,SOL_SOCKET,SO_RCVBUF,&limit,sizeof(limit)));
+    CHECK(!setsockopt(sender,SOL_SOCKET,SO_SNDBUF,&limit,sizeof(limit)));
+    struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    socklen_t length=sizeof(address);
+    CHECK(!bind(listener,(void *)&address,length) && !listen(listener,1));
+    CHECK(!getsockname(listener,(void *)&address,&length));
+    CHECK(!connect(sender,(void *)&address,length));
+    int peer=accept4(listener,NULL,NULL,SOCK_CLOEXEC); CHECK(peer>=0);
+    /* A short successful write ends the batch. Even a zero-byte next entry
+     * must stay untouched, regardless of available space in the send queue. */
+    const size_t size=512*1024;
+    char *payload=calloc(1,size); CHECK(payload);
+    struct iovec v[]={{payload,size},{NULL,0}};
+    struct mmsghdr batch[2]={
+        {.msg_hdr={.msg_iov=v,.msg_iovlen=1},.msg_len=0},
+        {.msg_hdr={.msg_iov=v+1,.msg_iovlen=1},.msg_len=99}};
+    long sent=syscall(SYS_sendmmsg,sender,batch,2,MSG_DONTWAIT|MSG_NOSIGNAL);
+    if (sent!=1 || !batch[0].msg_len || batch[0].msg_len>=size || batch[1].msg_len!=99)
+        fprintf(stderr,"TCP batch: sent=%ld lengths=%u,%u\n",sent,batch[0].msg_len,batch[1].msg_len);
+    CHECK(sent==1 && batch[0].msg_len>0 && batch[0].msg_len<size && batch[1].msg_len==99);
+    free(payload);
+    CHECK(!close(sender) && !close(peer) && !close(listener));
+}
+static void nonunix_rights(void) {
+    inet_rights(AF_INET); inet_rights(AF_INET6);
+    inet_stream_batch();
+    puts("PASS non-Unix ancillary send: native payload, no rights and unchanged caller table");
 }
 static void send_contract(void) {
     nonunix_rights();
@@ -439,11 +639,11 @@ static int paused_receiver(void *opaque) {
 static void receive_lifetime(int protected, int cancel) {
     int pair[2], unrelated[2], capacity=4096;
     CHECK(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
-    CHECK(!pipe2(unrelated,O_CLOEXEC|O_NONBLOCK));
+    lifetime_pipe(unrelated,cancel);
     CHECK(!setsockopt(pair[1],SOL_SOCKET,SO_SNDBUF,&capacity,sizeof(capacity)));
     prepare_rights_delivery();
     size_t size=1024*1024; void *stack=malloc(size); CHECK(stack);
-    int before[256]; for (unsigned i=0;i<256;++i) before[i]=fcntl(i,F_GETFD);
+    struct descriptor_snapshot before=snapshot_descriptors();
     struct paused_receive context={pair[0],protected};
     pid_t child=clone(paused_receiver,(char *)stack+size,CLONE_FILES|SIGCHLD,&context); CHECK(child>0);
     char *bytes=malloc(SEND_LIFETIME_BYTES); CHECK(bytes); memset(bytes,'r',SEND_LIFETIME_BYTES);
@@ -451,15 +651,16 @@ static void receive_lifetime(int protected, int cancel) {
      * send proves the receiver entered MSG_WAITALL and drained its first half.
      * Launch deadline bounds both the receive and exact cancellation/reaping. */
     CHECK(send(pair[1],bytes,SEND_LIFETIME_BYTES,MSG_NOSIGNAL)==SEND_LIFETIME_BYTES);
-    CHECK(!close(unrelated[1])); before[unrelated[1]]=-1;
+    CHECK(!close(unrelated[1]));
     char byte; CHECK(read(unrelated[0],&byte,1)==0);
     CHECK(dup3(unrelated[0],pair[0],O_CLOEXEC)==pair[0]);
-    if (cancel) CHECK(!kill(child,SIGKILL));
-    else CHECK(send(pair[1],bytes,SEND_LIFETIME_BYTES,MSG_NOSIGNAL)==SEND_LIFETIME_BYTES);
-    int status; CHECK(waitpid(child,&status,0)==child);
-    CHECK(cancel ? WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL : WIFEXITED(status) && !WEXITSTATUS(status));
+    if (cancel) cancel_child(child);
+    else {
+        CHECK(send(pair[1],bytes,SEND_LIFETIME_BYTES,MSG_NOSIGNAL)==SEND_LIFETIME_BYTES);
+        done(child);
+    }
     CHECK(send(pair[1],"x",1,MSG_NOSIGNAL)==-1 && errno==EPIPE);
-    unchanged_descriptors(before,256);
+    unchanged_descriptors(&before,unrelated[1]);
     CHECK(!close(pair[0]) && !close(pair[1]) && !close(unrelated[0])); free(bytes); free(stack);
     printf("PASS receive lifecycle protected=%d cancel=%d\n",protected,cancel);
 }
@@ -483,9 +684,23 @@ static void messages(void) {
     puts("PASS explicit message credentials: queued identity, rejected forgery, peek, recv batch, SCM_RIGHTS");
 }
 static void claimed_process(void) {
-    int pair[2], one=1;
+    int pair[2], transferred[2], one=1;
     CHECK(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair)
+        && !socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,transferred)
         && !setsockopt(pair[0],SOL_SOCKET,SO_PASSCRED,&one,sizeof(one)));
+    /* No explicit claim. The receiver needs the sender's real IDs at send
+     * time, not its effective IDs or the socket creator's SO_PEERCRED. */
+    pid_t sender=fork(); CHECK(sender>=0);
+    if (!sender) {
+        CHECK(!setresgid(0,2345,0) && !setresuid(3456,1234,0));
+        CHECK(getuid()==3456 && geteuid()==1234 && !getgid() && getegid()==2345);
+        send_control(pair[1],NULL,transferred[0],0);
+        _exit(0);
+    }
+    done(sender);
+    receive_identity(pair[0],sender,3456,MSG_PEEK|MSG_CMSG_CLOEXEC,0,1);
+    receive_identity(pair[0],sender,3456,MSG_CMSG_CLOEXEC,1,1);
+    CHECK(!close(transferred[0]) && !close(transferred[1]));
     pid_t parent=getpid(), child=fork(); CHECK(child>=0);
     if (!child) {
         send_claim(pair[1],parent,1234,-1,0);
@@ -598,11 +813,9 @@ static void peer_full_table(int protected, unsigned count) {
     if (protected) CHECK(!prctl(PR_SET_DUMPABLE,0));
     /* Admit the table-owned input channel before exhausting application slots. */
     peer(p[0],getpid(),0,0);
-    struct rlimit old, limit; CHECK(!getrlimit(RLIMIT_NOFILE,&old));
-    limit=old; limit.rlim_cur=64; CHECK(!setrlimit(RLIMIT_NOFILE,&limit));
-    int owned[64], used=0, fd;
-    while ((fd=fcntl(p[0],F_DUPFD_CLOEXEC,0))>=0) { CHECK(used<64); owned[used++]=fd; }
-    CHECK(errno==EMFILE);
+    struct rlimit old=md_test_fd_limit();
+    struct md_test_fd_fill fill={0};
+    md_test_fd_fill(&fill,p[0]);
     long page=sysconf(_SC_PAGESIZE);
     void *bad=mmap(NULL,page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0); CHECK(bad!=MAP_FAILED);
     for (unsigned repeat=0;repeat<12;++repeat) {
@@ -623,11 +836,11 @@ static void peer_full_table(int protected, unsigned count) {
             n=count*sizeof(*groups);
             CHECK(getsockopt(p[0],SOL_SOCKET,SO_PEERGROUPS,bad,&n)==-1 && errno==EFAULT);
         }
-        for (int i=0;i<used;++i) CHECK(fcntl(owned[i],F_GETFD)==FD_CLOEXEC);
+        for (unsigned i=0;i<fill.count;++i) CHECK(fcntl(fill.held[i],F_GETFD)==FD_CLOEXEC);
         CHECK(fcntl(p[0],F_DUPFD_CLOEXEC,0)==-1 && errno==EMFILE);
     }
     CHECK(!munmap(bad,page));
-    for (int i=0;i<used;++i) CHECK(!close(owned[i]));
+    md_test_fd_drain(&fill);
     CHECK(!setrlimit(RLIMIT_NOFILE,&old));
     close(p[0]); close(p[1]); free(groups); free(actual);
     printf("PASS peer identity full-table: protected=%d groups=%u, snapshot and output faults\n",protected,count);
@@ -689,8 +902,7 @@ static void custody(int guest, int receive, int protected) {
     CHECK(!setsockopt(pair[0],SOL_SOCKET,SO_PASSCRED,&one,sizeof(one)));
     if (guest) prepare_rights_delivery();
     if (receive) send_identity(pair[1],getuid(),transferred[0],1);
-    int before[256];
-    for (unsigned i=0;i<256;++i) before[i]=fcntl(i,F_GETFD);
+    struct descriptor_snapshot before=snapshot_descriptors();
     struct custody c={receive ? pair[0] : pair[1],receive,protected};
     size_t size=1024*1024; void *stack=malloc(size); CHECK(stack);
     pid_t child=clone(custody_child,(char *)stack+size,CLONE_FILES|SIGCHLD,&c); CHECK(child>0);
@@ -698,16 +910,7 @@ static void custody(int guest, int receive, int protected) {
     /* EVENT_WAIT: exact caller exit; the launch deadline bounds missing cleanup. */
     CHECK(waitpid(child,&status,0)==child);
     CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
-    unsigned changed=0;
-    for (unsigned i=0;i<256;++i) {
-        int flags=fcntl(i,F_GETFD);
-        if (flags==before[i]) continue;
-        char path[64], target[256]; snprintf(path,sizeof(path),"/proc/self/fd/%u",i);
-        ssize_t n=readlink(path,target,sizeof(target)-1); target[n<0 ? 0 : n]=0;
-        fprintf(stderr,"custody receive=%d protected=%d fd=%u before=%d after=%d target=%s\n",
-            receive,protected,i,before[i],flags,target); ++changed;
-    }
-    CHECK(!changed);
+    unchanged_descriptors(&before,-1);
     free(stack); close(pair[0]); close(pair[1]); close(transferred[0]); close(transferred[1]);
     printf("PASS IPC caller custody receive=%d protected=%d guest=%d\n",receive,protected,guest);
 }
@@ -715,7 +918,9 @@ static void origin_descriptors(const int *fds, unsigned expected, int flags) {
     for (unsigned i=0;i<expected;++i) {
         CHECK(fcntl(fds[i],F_GETFD)==(flags&MSG_CMSG_CLOEXEC ? FD_CLOEXEC : 0));
         if (i==252) { struct stat st; CHECK(!fstat(fds[i],&st) && S_ISFIFO(st.st_mode)); }
-        else if (i%70) CHECK((fcntl(fds[i],F_GETFL)&O_PATH)==O_PATH);
+        else if (i%70) {
+            int status=fcntl(fds[i],F_GETFL); CHECK(status>=0 && (status&O_PATH));
+        }
         else {
             char text[7]; CHECK(pread(fds[i],text,sizeof(text),0)==sizeof(text) && !memcmp(text,"payload",7));
             CHECK(lseek(fds[i],0,SEEK_CUR)==2);
@@ -753,6 +958,48 @@ static void origin_rights(struct msghdr *m, unsigned expected, int flags, unsign
     CHECK(rights && rights->cmsg_len==CMSG_LEN(expected*sizeof(int)));
     int fds[253]; memcpy(fds,CMSG_DATA(rights),expected*sizeof(int));
     origin_descriptors(fds,expected,flags);
+}
+/* A saturated table cannot open /proc to enumerate descriptors. Check exact
+ * slots, including the single permitted channel on cold admission. */
+enum { CHANNEL_SLOTS=1024 };
+struct channel_slots { int flags[CHANNEL_SLOTS]; };
+static int slot_flags(int fd) {
+    int flags=fcntl(fd,F_GETFD);
+    CHECK(flags>=0 || errno==EBADF);
+    return flags;
+}
+static void snapshot_slots(struct channel_slots *s) {
+    for (int i=0;i<CHANNEL_SLOTS;++i) s->flags[i]=slot_flags(i);
+}
+static void check_channel(const struct channel_slots *s, unsigned expected) {
+    unsigned admitted=0;
+    for (int i=0;i<CHANNEL_SLOTS;++i) {
+        int after=slot_flags(i);
+        if (s->flags[i]==after) continue;
+        CHECK(admitted<expected && s->flags[i]<0 && after==FD_CLOEXEC);
+        int type=0; socklen_t size=sizeof(type);
+        CHECK(!getsockopt(i,SOL_SOCKET,SO_TYPE,&type,&size) && size==sizeof(type) && type==SOCK_SEQPACKET);
+        ++admitted;
+    }
+    CHECK(admitted==expected);
+}
+struct held_slots { unsigned count; int fds[CHANNEL_SLOTS]; };
+static void occupy_slots(struct held_slots *s,int source,struct rlimit *previous) {
+    if (previous) {
+        CHECK(!getrlimit(RLIMIT_NOFILE,previous) && previous->rlim_cur>=CHANNEL_SLOTS);
+        struct rlimit limit=*previous; limit.rlim_cur=CHANNEL_SLOTS;
+        CHECK(!setrlimit(RLIMIT_NOFILE,&limit));
+    }
+    int fd;
+    while ((fd=dup(source))>=0) {
+        CHECK(s->count<CHANNEL_SLOTS);
+        s->fds[s->count++]=fd;
+    }
+    CHECK(errno==EMFILE);
+}
+static void release_slots(struct held_slots *s,unsigned count) {
+    CHECK(count<=s->count);
+    while (count--) CHECK(!close(s->fds[--s->count]));
 }
 static void capture_channel_admission(int socket, int full);
 static int admit_shared_channel(void *unused) {
@@ -823,13 +1070,8 @@ static void origin_send(unsigned mode, int protected) {
         messages[0].msg_hdr.msg_controllen+=CMSG_SPACE(sizeof(ttl));
     }
     messages[1]=messages[0];
-    int held[1024]; unsigned held_count=0; struct rlimit limit;
-    if (mode==2) {
-        CHECK(!getrlimit(RLIMIT_NOFILE,&limit)); struct rlimit next=limit; next.rlim_cur=1024;
-        CHECK(!setrlimit(RLIMIT_NOFILE,&next));
-        int fd; while ((fd=dup(STDIN_FILENO))>=0) { CHECK(held_count<1024); held[held_count++]=fd; }
-        CHECK(errno==EMFILE);
-    }
+    struct held_slots held={0}; struct rlimit limit;
+    if (mode==2) occupy_slots(&held,STDIN_FILENO,&limit);
     if (mode==5) {
         struct sock_filter code[]={
             BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
@@ -865,7 +1107,7 @@ static void origin_send(unsigned mode, int protected) {
         CHECK(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0) && !prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
         CHECK(syscall(SYS_gettid)==-1 && errno==EACCES);
     }
-    int before[1024]; for (unsigned i=0;i<1024;++i) before[i]=fcntl((int)i,F_GETFD);
+    struct channel_slots before; snapshot_slots(&before);
     int batch=mode==6 || mode==13;
     int result=batch ? sendmmsg(STDIN_FILENO,messages,2,MSG_NOSIGNAL)
         : (int)sendmsg(STDIN_FILENO,&messages[0].msg_hdr,MSG_NOSIGNAL);
@@ -875,18 +1117,9 @@ static void origin_send(unsigned mode, int protected) {
     if (expected) CHECK(result==-1 && errno==expected);
     else CHECK(result==(batch ? 2 : 1));
     if (mode==15) CHECK(syscall(SYS_gettid)==-1 && errno==EACCES);
-    unsigned admitted=0;
-    for (unsigned i=0;i<1024;++i) {
-        int after=fcntl((int)i,F_GETFD);
-        if (before[i]==after) continue;
-        CHECK(mode==15 && !warm && before[i]<0 && after==FD_CLOEXEC);
-        int type=0; socklen_t size=sizeof(type);
-        CHECK(!getsockopt((int)i,SOL_SOCKET,SO_TYPE,&type,&size) && type==SOCK_SEQPACKET);
-        ++admitted;
-    }
-    CHECK(admitted==(unsigned)(mode==15 && !warm));
+    check_channel(&before,mode==15 && !warm);
     if (mode==2) CHECK(!setrlimit(RLIMIT_NOFILE,&limit));
-    while (held_count) CHECK(!close(held[--held_count]));
+    release_slots(&held,held.count);
     CHECK(!close(directory) && !close(file));
     printf("PASS capsule guest sender mode=%u protected=%d\n",mode,protected);
 }
@@ -927,8 +1160,8 @@ static void origin_receive(unsigned mode, int protected) {
         int flags=MSG_DONTWAIT|(peek ? MSG_PEEK : 0)|(protected ? MSG_CMSG_CLOEXEC : 0);
         size_t page=(size_t)sysconf(_SC_PAGESIZE);
         char *memory=NULL; struct msghdr *target=&m[0].msg_hdr;
-        int before[1024];
-        int held[1024]; unsigned held_count=0;
+        struct channel_slots before;
+        struct held_slots held={0};
         struct rlimit limit={0};
         if (mode==14) {
             memory=mmap(NULL,3*page,PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -936,7 +1169,7 @@ static void origin_receive(unsigned mode, int protected) {
             target->msg_control=memory;
         }
         if (!peek && mode>=4 && mode<10) {
-            for (unsigned i=0;i<1024;++i) before[i]=fcntl((int)i,F_GETFD);
+            snapshot_slots(&before);
             if (mode<7) {
                 memory=mmap(NULL,3*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
                 CHECK(memory!=MAP_FAILED);
@@ -953,20 +1186,15 @@ static void origin_receive(unsigned mode, int protected) {
             } else if (mode<9) {
                 /* Saturate table slots independently of the per-UID Unix
                  * in-flight-right quota exercised by mode 9. */
-                CHECK(!getrlimit(RLIMIT_NOFILE,&limit) && limit.rlim_cur>=1024);
-                struct rlimit next=limit; next.rlim_cur=1024;
-                CHECK(!setrlimit(RLIMIT_NOFILE,&next));
-                int fd;
-                while ((fd=dup(STDIN_FILENO))>=0) { CHECK(held_count<1024); held[held_count++]=fd; }
-                CHECK(errno==EMFILE);
+                occupy_slots(&held,STDIN_FILENO,&limit);
                 expected=mode==7 ? 3 : 0;
-                for (unsigned i=0;i<expected;++i) CHECK(!close(held[--held_count]));
+                release_slots(&held,expected);
             } else {
                 CHECK(!getrlimit(RLIMIT_NOFILE,&limit));
                 expected=3;
                 unsigned left=expected;
                 unsigned i;
-                for (i=0;i<253;++i) if (before[i]<0) {
+                for (i=0;i<253;++i) if (before.flags[i]<0) {
                     if (!left) break;
                     --left;
                 }
@@ -984,7 +1212,7 @@ static void origin_receive(unsigned mode, int protected) {
                 mode,protected,!!filtered,pass,result,error,wanted,target->msg_flags,(size_t)target->msg_controllen);
         CHECK(result==(wanted ? -1 : (int)count) && error==wanted);
         if (mode>=7 && mode<10 && !peek) CHECK(!setrlimit(RLIMIT_NOFILE,&limit));
-        while (held_count) CHECK(!close(held[--held_count]));
+        release_slots(&held,held.count);
         if (!peek && mode>=7 && mode<=9) {
             for (unsigned i=expected;i<253;++i) {
                 int untouched; memcpy(&untouched,control[0].bytes+CMSG_LEN(0)+i*sizeof(int),sizeof(untouched));
@@ -995,14 +1223,13 @@ static void origin_receive(unsigned mode, int protected) {
             CHECK(bytes[i]=='s' && (mode!=3 || m[i].msg_len==1));
             if (!peek && (mode==5 || mode==6)) {
                 int installed[253]; unsigned n=0;
-                for (unsigned fd=0;fd<1024;++fd) if (before[fd]<0 && fcntl((int)fd,F_GETFD)>=0) {
+                for (int fd=0;fd<CHANNEL_SLOTS;++fd) if (before.flags[fd]<0 && slot_flags(fd)>=0) {
                     CHECK(n<253); installed[n++]=(int)fd;
                 }
                 CHECK(n==expected); origin_descriptors(installed,n,flags);
             } else origin_rights(&m[i].msg_hdr,expected,flags,mode);
         }
-        if (mode==9 && !peek)
-            for (unsigned i=0;i<1024;++i) CHECK(fcntl((int)i,F_GETFD)==before[i]);
+        if (!peek && mode>=4 && mode<10) check_channel(&before,0);
         if (memory) CHECK(!munmap(memory,3*page));
     }
     printf("PASS capsule guest receiver mode=%u protected=%d filtered=%d\n",mode,protected,!!filtered);
@@ -1025,8 +1252,10 @@ static void addressed_receive(int socket, unsigned mode) {
         for (unsigned i=0;i<n;++i) {
             int fd; memcpy(&fd,(char *)CMSG_DATA(h)+i*sizeof(fd),sizeof(fd));
             struct stat st; CHECK(!fstat(fd,&st));
-            CHECK(i%2 ? S_ISDIR(st.st_mode) && (fcntl(fd,F_GETFL)&O_PATH) : S_ISCHR(st.st_mode));
-            CHECK(fcntl(fd,F_GETFD)&FD_CLOEXEC); CHECK(!close(fd));
+            if (i%2) {
+                int status=fcntl(fd,F_GETFL); CHECK(S_ISDIR(st.st_mode) && status>=0 && (status&O_PATH));
+            } else CHECK(S_ISCHR(st.st_mode));
+            CHECK(fcntl(fd,F_GETFD)==FD_CLOEXEC && !close(fd));
         }
         count+=n;
     }
@@ -1037,32 +1266,30 @@ static void capture_channel_admission(int socket, int full) {
      * independently; neither mode may change the required channel custody. */
     int dumpable=prctl(PR_GET_DUMPABLE);
     CHECK(dumpable>=0 && !prctl(PR_SET_DUMPABLE,0));
-    int before[1024];
-    for (unsigned i=0;i<1024;++i) before[i]=fcntl(i,F_GETFD);
+    struct channel_slots before; snapshot_slots(&before);
     char byte; struct iovec io={&byte,1};
     struct msghdr m={.msg_iov=&io,.msg_iovlen=1};
     CHECK(recvmsg(socket,&m,MSG_DONTWAIT)==-1 && errno==(full ? EMFILE : EAGAIN));
-    unsigned admitted=0;
-    for (unsigned i=0;i<1024;++i) {
-        int after=fcntl(i,F_GETFD);
-        if (before[i]==after) continue;
-        CHECK(!full && before[i]<0 && after==FD_CLOEXEC);
-        int type=0; socklen_t size=sizeof(type);
-        CHECK(!getsockopt(i,SOL_SOCKET,SO_TYPE,&type,&size) && type==SOCK_SEQPACKET);
-        ++admitted;
-    }
-    CHECK(admitted==(full ? 0U : 1U));
+    check_channel(&before,!full);
     CHECK(!prctl(PR_SET_DUMPABLE,dumpable));
 }
 static void addressed_send(const char *path, unsigned protected, unsigned full, int local, uid_t uid, gid_t gid) {
     CHECK(!getenv("SHROOT_TEST_CAPTURE_FALLBACK") && !prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0));
     if (!strcmp(path,"addressed")) CHECK(!chdir("/attached"));
     struct sockaddr_un a={.sun_family=AF_UNIX};
-    CHECK(strlen(path)<sizeof(a.sun_path)); strcpy(a.sun_path,path);
-    socklen_t length=offsetof(struct sockaddr_un,sun_path)+strlen(path)+1;
-    if (*path=='@') { a.sun_path[0]=0; a.sun_path[strlen(path)+1]='z'; length+=2; }
+    size_t namesize=strlen(path)+1;
+    size_t bytes=namesize+(*path=='@' ? 2 : 0);
+    CHECK(bytes<=sizeof(a.sun_path)); memcpy(a.sun_path,path,namesize);
+    socklen_t length=offsetof(struct sockaddr_un,sun_path)+bytes;
+    if (*path=='@') { a.sun_path[0]=0; a.sun_path[namesize]='z'; }
     int server=-1;
     if (local>0) { server=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0); CHECK(server>=0); }
+    int target=-1;
+    struct sockaddr_un alias={.sun_family=AF_UNIX};
+    if (local<=0) {
+        target=open(path,O_PATH|O_CLOEXEC); CHECK(target>=0);
+        snprintf(alias.sun_path,sizeof(alias.sun_path),"/proc/self/fd/%d",target);
+    }
     int socket_fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0), file=open("/dev/null",O_RDONLY|O_CLOEXEC);
     int directory=open("/dev",O_PATH|O_DIRECTORY|O_CLOEXEC); CHECK(socket_fd>=0 && file>=0 && directory>=0);
     socket_fd=md_test_capture_socket(socket_fd);
@@ -1076,14 +1303,11 @@ static void addressed_send(const char *path, unsigned protected, unsigned full, 
         BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
     struct sock_fprog filter={sizeof(code)/sizeof(*code),code};
     CHECK(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0) && !prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
-    int held[1024]; unsigned held_count=0; struct rlimit previous;
+    struct held_slots held={0}; struct rlimit previous;
     if (full) {
-        CHECK(!getrlimit(RLIMIT_NOFILE,&previous)); struct rlimit limit=previous; limit.rlim_cur=1024;
-        CHECK(!setrlimit(RLIMIT_NOFILE,&limit));
-        int fd; while ((fd=dup(file))>=0) { CHECK(held_count<1024); held[held_count++]=fd; }
-        CHECK(errno==EMFILE);
+        occupy_slots(&held,file,&previous);
         capture_channel_admission(socket_fd,1);
-        CHECK(held_count && !close(held[--held_count]));
+        release_slots(&held,1);
     }
     /* Any required export channel is admitted once. Every subsequent send
      * preserves this exact baseline, including a full application table. */
@@ -1108,25 +1332,28 @@ static void addressed_send(const char *path, unsigned protected, unsigned full, 
         }
         struct mmsghdr messages[2]={{.msg_hdr={.msg_name=&a,.msg_namelen=length,.msg_iov=&io,.msg_iovlen=1,
             .msg_control=size ? &control : NULL,.msg_controllen=size}}}; messages[1]=messages[0];
-        int before[1024]; for (unsigned i=0;i<1024;++i) before[i]=fcntl(i,F_GETFD);
+        struct channel_slots before; snapshot_slots(&before);
         long result=mode==3 ? sendmmsg(socket_fd,messages,2,MSG_NOSIGNAL) : mode==4
             ? sendto(socket_fd,&byte,1,MSG_NOSIGNAL,(void *)&a,length) : sendmsg(socket_fd,&messages[0].msg_hdr,MSG_NOSIGNAL);
         if (mode==5 || mode==6) CHECK(result==-1 && errno==(mode==5 ? EINVAL : EFAULT));
         else if (local<0) CHECK(result==-1 && errno==ECONNREFUSED);
         else CHECK(result==(mode==3 ? 2 : mode==7 ? 0 : 1));
-        for (unsigned i=0;i<1024;++i) CHECK(before[i]==fcntl(i,F_GETFD));
+        if (mode==4 && target>=0) {
+            long pinned=sendto(socket_fd,&byte,1,MSG_NOSIGNAL,(void *)&alias,
+                offsetof(struct sockaddr_un,sun_path)+strlen(alias.sun_path)+1);
+            CHECK(local<0 ? pinned==-1 && errno==ECONNREFUSED : pinned==1);
+        }
+        check_channel(&before,0);
         if (local>0 && mode!=5 && mode!=6) {
-            while (held_count) CHECK(!close(held[--held_count]));
+            release_slots(&held,held.count);
             for (unsigned i=0;i<(mode==3 ? 2U : 1U);++i) addressed_receive(server,mode);
-            if (full) {
-                int fd; while ((fd=dup(file))>=0) { CHECK(held_count<1024); held[held_count++]=fd; }
-                CHECK(errno==EMFILE);
-            }
+            if (full) occupy_slots(&held,file,NULL);
         }
     }
     if (full) CHECK(!setrlimit(RLIMIT_NOFILE,&previous));
-    while (held_count) CHECK(!close(held[--held_count]));
+    release_slots(&held,held.count);
     CHECK(!close(socket_fd) && !close(file) && !close(directory));
+    if (target>=0) CHECK(!close(target));
     if (local>0) { CHECK(!close(server)); if (*path!='@') CHECK(!unlink(path)); }
     printf("PASS addressed sender protected=%u full=%u local=%d\n",protected,full,local);
 }
@@ -1159,7 +1386,7 @@ static void addressed_fixture(const char *runner, const char *store, const char 
             _exit(90);
         }
         if (!local) for (unsigned mode=0;mode<9;++mode) if (mode!=5 && mode!=6)
-            for (unsigned i=0;i<(mode==3 ? 2U : 1U);++i) addressed_receive(server,mode);
+            for (unsigned i=0;i<(mode==3 || mode==4 ? 2U : 1U);++i) addressed_receive(server,mode);
         done(child);
         if (local<=0) { if (server>=0) CHECK(!close(server)); CHECK(!unlink(path)); }
     }
@@ -1182,7 +1409,55 @@ static int boundary_receive(int socket) {
     CHECK(recvmsg(socket,&m,MSG_CMSG_CLOEXEC)==1 && byte=='n' && !(m.msg_flags&MSG_CTRUNC));
     struct cmsghdr *h=CMSG_FIRSTHDR(&m);
     CHECK(h && h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
-    int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd)); return fd;
+    int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd));
+    CHECK(fcntl(fd,F_GETFD)==FD_CLOEXEC);
+    return fd;
+}
+static void control_span(void) {
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    char *area=mmap(NULL,2*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(area!=MAP_FAILED && !mprotect(area+page,page,PROT_NONE));
+    int pair[2],file=open("/dev/null",O_RDONLY|O_CLOEXEC);
+    CHECK(file>=0 && !socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
+    char byte='n'; struct iovec io={&byte,1};
+    struct cmsghdr h={.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,.cmsg_len=CMSG_LEN(sizeof(int))};
+    char *control=area+page-h.cmsg_len;
+    memcpy(control,&h,sizeof(h));
+    memcpy(control+CMSG_LEN(0),&file,sizeof(file));
+    for (int batch=0;batch<2;++batch) {
+        /* Only the declared alignment padding crosses into the guard page.
+         * The kernel copies msg_controllen before parsing the first header. */
+        struct mmsghdr m={.msg_hdr={.msg_iov=&io,.msg_iovlen=1,.msg_control=control,
+            .msg_controllen=CMSG_SPACE(sizeof(int))}};
+        int sent=batch ? sendmmsg(pair[0],&m,1,0) : (int)sendmsg(pair[0],&m.msg_hdr,0);
+        CHECK(sent==-1 && errno==EFAULT);
+        char probe;
+        CHECK(recv(pair[1],&probe,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
+        m.msg_hdr.msg_controllen=h.cmsg_len;
+        CHECK((batch ? sendmmsg(pair[0],&m,1,0) : sendmsg(pair[0],&m.msg_hdr,0))==1);
+        if (batch) CHECK(m.msg_len==1);
+        CHECK(!close(boundary_receive(pair[1])));
+    }
+    /* A large control vector needs temporary storage, but still carries
+     * exactly one FD. An empty rights header contributes no descriptions. */
+    enum { N=256 };
+    _Alignas(struct cmsghdr) char large[N*CMSG_SPACE(0)+CMSG_SPACE(sizeof(int))]={0};
+    struct cmsghdr empty=h; empty.cmsg_len=CMSG_LEN(0);
+    for (unsigned i=0;i<N;++i) memcpy(large+i*CMSG_SPACE(0),&empty,sizeof(empty));
+    memcpy(large+N*CMSG_SPACE(0),control,h.cmsg_len);
+    struct mmsghdr messages[3]={
+        {.msg_hdr={.msg_iov=&io,.msg_iovlen=1,.msg_control=control,.msg_controllen=h.cmsg_len}},
+        {.msg_hdr={.msg_iov=&io,.msg_iovlen=1,.msg_control=large,.msg_controllen=sizeof(large)}},
+        {.msg_hdr={.msg_iov=&io,.msg_iovlen=1,.msg_control=control,.msg_controllen=CMSG_SPACE(sizeof(int))}}
+    };
+    CHECK(sendmsg(pair[0],&messages[1].msg_hdr,0)==1);
+    CHECK(!close(boundary_receive(pair[1])));
+    CHECK(sendmmsg(pair[0],messages,3,0)==2);
+    CHECK(messages[0].msg_len==1 && messages[1].msg_len==1 && !messages[2].msg_len);
+    CHECK(!close(boundary_receive(pair[1])) && !close(boundary_receive(pair[1])));
+    CHECK(recv(pair[1],&byte,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    CHECK(!munmap(area,2*page) && !close(file) && !close(pair[0]) && !close(pair[1]));
+    puts("PASS Unix control span: inaccessible padding rejected before send, exact length accepted");
 }
 enum { CONNECT_CLIENTS=64, CONNECT_ROUNDS=4 };
 struct connect_rights {
@@ -1346,6 +1621,8 @@ int main(int argc,char **argv) {
     }
     if (argc==3 && !strcmp(argv[1],"--io")) { io_contract((unsigned)atoi(argv[2])); return 0; }
     if (argc==2 && !strcmp(argv[1],"--nonunix-rights")) { alarm(20); nonunix_rights(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"--control-span")) { alarm(20); control_span(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"--address-output")) { alarm(20); socket_output(); return 0; }
     if (argc==4 && !strcmp(argv[1],"--boundary-fixture")) { boundary_fixture(argv[2],argv[3]); return 0; }
     if (argc==5 && !strcmp(argv[1],"--address-fixture")) { addressed_fixture(argv[2],argv[3],argv[4]); return 0; }
     if (argc==8 && !strcmp(argv[1],"--address-send")) {

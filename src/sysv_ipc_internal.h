@@ -6,7 +6,6 @@
 #include "ipc_pid.h"
 #include <linux/sem.h>
 #include <linux/msg.h>
-#include <sqlite3.h>
 
 enum { MD_IPC_SEM = 1, MD_IPC_MSG = 2, MD_MSGMAX = 8192, MD_MSGMNB = 16384 };
 struct md_ipc { struct md_ipc_database database; int events; uint64_t namespace_id; int changed;
@@ -19,12 +18,11 @@ struct md_ipc_pending {
     pid_t tid, pid;
     struct md_pid_identity *process;
     uint64_t undo;
-    int watcher, registered, number, zero, blocked;
+    int watcher, registered, number, zero, blocked, uses_undo;
     int64_t deadline;
     void *input;
     size_t size;
 };
-int md_ipc_sql(int);
 int md_ipc_exec(struct md_ipc *, const char *);
 int md_ipc_query(struct md_ipc *, const char *, sqlite3_stmt **);
 int md_ipc_begin(struct md_ipc *);

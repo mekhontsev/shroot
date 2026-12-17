@@ -36,25 +36,27 @@ int md_network_endpoint_bind(struct md_fd_object *,int,const struct md_identity 
 int md_network_endpoint_listen(struct md_fd_object *,int,int);
 int md_network_endpoint_device_set(struct md_fd_object *,const struct md_identity *,const char *);
 int md_network_endpoint_device_get(struct md_fd_object *,char *,socklen_t *);
-int md_network_endpoint_destination(struct md_fd_object *,const struct sockaddr *,socklen_t,
-    struct sockaddr_storage *,socklen_t *);
-int md_network_endpoint_destination_info(struct md_fd_object *,const struct sockaddr *,socklen_t,
+/* Validate address, apply route options and bind in one fabric turn. A NULL
+ * destination prepares the local transport without opening a forwarding path. */
+int md_network_endpoint_prepare(struct md_fd_object *,int,const struct sockaddr *,socklen_t,
     struct md_network_packet_info *,struct sockaddr_storage *,socklen_t *);
 int md_network_endpoint_name(struct md_fd_object *,int,int,struct sockaddr_storage *,socklen_t *);
 int md_network_endpoint_connected(struct md_fd_object *,int,const struct sockaddr *,socklen_t);
 int md_network_endpoint_datagram_connect(struct md_fd_object *,int,const struct sockaddr *,socklen_t,
     const struct sockaddr *,socklen_t);
-int md_network_endpoint_autobind(struct md_fd_object *,int,const struct md_identity *,const struct sockaddr *,socklen_t,unsigned);
 int md_network_endpoint_sockopt(struct md_fd_object *,int,const struct md_identity *,int,unsigned,unsigned,void *,socklen_t *);
 /* Caller holds the fabric lock; copy application settings to a new relay socket. */
 struct md_network_transport;
 void md_network_endpoint_transport(const void *,struct md_network_transport *);
 /* Relay callbacks run under the fabric lock; completion is shared by aliases. */
+struct md_network_connection *md_network_endpoint_connection(const void *);
 int md_network_endpoint_connect_begin(const void *);
 void md_network_endpoint_connect_complete(const void *,int);
 int md_network_endpoint_connect_result(struct md_fd_object *,int *);
 void md_network_endpoint_connect_reported(struct md_fd_object *,int);
 const struct md_network_multicast *md_network_endpoint_multicast(const void *,unsigned);
+int md_network_endpoint_group_member(struct md_network_namespace *,struct md_network_interface *,
+    const struct md_filter_packet *,int,const void *);
 const void *md_network_endpoint_group_next(struct md_network_namespace *,struct md_network_interface *,
     const struct md_filter_packet *,int,const void *,struct md_inet_address *);
 const void *md_network_endpoint_publication(struct md_network_namespace *,const void *,int,const struct md_inet_address *);

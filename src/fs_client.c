@@ -43,6 +43,7 @@ static enum descriptor_result descriptor_result(const struct md_fs_request *requ
     }
 }
 unsigned md_fs_publication_flags(const struct md_fs_request *request) {
+    if (request->operation==MD_FS_SOCKET_ADDRESS) return O_PATH|O_CLOEXEC;
     return request->flags | (descriptor_result(request)==MD_FS_PRIVATE_DESCRIPTOR ? O_CLOEXEC : 0);
 }
 int md_fs_result_valid(const struct md_fs_request *request, const struct md_fs_result *reply,
@@ -50,6 +51,8 @@ int md_fs_result_valid(const struct md_fs_request *request, const struct md_fs_r
     uint32_t operation=request->operation;
     int peer=operation==MD_FS_IOCTL && md_filesystem_ioctl_opens(request->mode);
     int opens=descriptor_result(request)!=MD_FS_NO_DESCRIPTOR;
+    int socket_pin=operation==MD_FS_SOCKET_ADDRESS && request->flags==MD_FS_SOCKET_PIN && !reply->size;
+    if (socket_pin) opens=1;
     if (reply->error > 0 || reply->error < -4095 || reply->host_path>2
             || (reply->proc_namespace && !reply->host_path)
             || (reply->host_path==2 && operation!=MD_FS_LINK && operation!=MD_FS_RENAME
@@ -73,7 +76,7 @@ int md_fs_result_valid(const struct md_fs_request *request, const struct md_fs_r
                 && reply->size!=sizeof(struct md_fs_statfs))
             || (!reply->error && operation == MD_FS_GETCAP && !md_file_capability_valid(data,reply->size))
             || (operation != MD_FS_OPEN_IMAGE && !md_fs_operation_value(operation) && reply->size > PATH_MAX)
-            || (!reply->error && operation == MD_FS_OBJECT_ID && (reply->size != 33 || data[32]))
+            || (!reply->error && operation == MD_FS_OBJECT_ID && (reply->size != 33 || !md_hex_id(data)))
             || (reply->position && ((operation != MD_FS_SEEKDIR && operation != MD_FS_WATCH_ADD && operation != MD_FS_WATCH_PATH
                 && operation != MD_FS_WATCH_BYTES && operation != MD_FS_WATCH_CONTAINS && operation != MD_FS_IPC
                 && operation != MD_FS_GETACL && operation != MD_FS_UMASK
@@ -118,7 +121,7 @@ int md_fs_result_valid(const struct md_fs_request *request, const struct md_fs_r
         if (reply->position>MD_FS_VALUE_MAX || (read ? reply->size!=(request->capacity ? (uint64_t)reply->position : 0)
             || reply->size>request->capacity : reply->size || reply->position)) return 0;
     }
-    int path=operation==MD_FS_PATH || operation==MD_FS_SOCKET_ADDRESS || operation==MD_FS_SOCKET_NAME
+    int path=operation==MD_FS_PATH || (operation==MD_FS_SOCKET_ADDRESS && !socket_pin) || operation==MD_FS_SOCKET_NAME
         || operation==MD_FS_REALPATH;
     if (reply->host_path && (reply->error || reply->position || !reply->size || reply->size>PATH_MAX || data[0]!='/')) return 0;
     if (!reply->error && (path || reply->host_path)
@@ -126,16 +129,21 @@ int md_fs_result_valid(const struct md_fs_request *request, const struct md_fs_r
     if (!reply->error && !reply->host_path && operation == MD_FS_OPEN_IMAGE) {
         const struct md_image_identity *image = (const void *)data;
         int valid = reply->size > offsetof(struct md_image_identity, path) + 1
-            && image->object[32] == 0 && image->path[0] == '/'
+            && md_hex_id(image->object) && image->path[0] == '/'
             && data[reply->size-1] == 0;
-        for (unsigned i = 0; valid && i < 32; i++)
-            valid = (image->object[i] >= '0' && image->object[i] <= '9')
-                || (image->object[i] >= 'a' && image->object[i] <= 'f');
         for (size_t i = offsetof(struct md_image_identity, path); valid && i + 1 < reply->size; i++)
             valid = data[i] != 0;
         if (!valid) return 0;
     }
     return 1;
+}
+int md_fs_deliver_payload(struct md_fs_response *out,const void *data,
+        int (*deliver)(void *,const void *,size_t),void *context) {
+    size_t size=out->result.size;
+    if (deliver && !out->result.host_path) return deliver(context,data,size);
+    if (size>sizeof(out->data)) return -EOVERFLOW;
+    if (size) memcpy(out->data,data,size);
+    return 0;
 }
 #ifdef MD_USE_LIBC
 static long wait_phase(int fd,short events,int64_t *deadline,unsigned timeout_ms) {
@@ -145,6 +153,24 @@ static long wait_phase(int fd,short events,int64_t *deadline,unsigned timeout_ms
         *deadline=now+(int64_t)timeout_ms*1000000;
     }
     return md_event_wait_fd(fd,events,*deadline);
+}
+static long receive_receipt(int socket, struct md_fd_receipt *receipt, unsigned capacity,
+        struct md_fs_rights *rights, uint64_t exchange) {
+    rights->count=0;
+    if (!capacity || capacity>MD_FS_MAX_FDS) return -EINVAL;
+    int reset=md_fd_receipt_reset(receipt,capacity);
+    if (reset) return reset;
+    long r=md_fd_control(MD_FD_RECEIVE,exchange,0,0);
+    if (r<0) return r;
+    r=RAW3(recvmsg,socket,&receipt->message,MSG_CMSG_CLOEXEC|MSG_DONTWAIT);
+    long end=md_fd_control(MD_FD_RECEIVED,exchange,0,0);
+    int count=md_fd_receipt_read(receipt,capacity,rights->fd);
+    if (count>=0) rights->count=(unsigned)count;
+    if (end<0 || count<0 || (r>=0 && (r!=1 || receipt->byte!=1
+            || (receipt->message.msg_flags&(MSG_TRUNC|MSG_CTRUNC))))) {
+        md_fs_close_rights(rights); return end<0 ? end : count<0 ? count : -EPROTO;
+    }
+    return r;
 }
 long md_fs_receive_reply(int socket,unsigned timeout_ms,
                           const struct md_fs_request *request, struct md_fs_response *out,
@@ -173,10 +199,15 @@ long md_fs_receive_reply(int socket,unsigned timeout_ms,
     }
     if (r < 0) return r;
     if (deferred) deadline=0;
-    if (r<(long)offsetof(struct md_fs_reply,data)) { md_fs_close_rights(&rights); return -EPROTO; }
-    if (r>=(long)offsetof(struct md_fs_reply,data) && reply->receipt) {
-        if (reply->magic!=MD_FS_MAGIC || reply->version!=MD_FS_VERSION || reply->receipt!=1
-                || !exchange || reply->error || rights.count!=1 || !reply->descriptors
+    if (r<(long)offsetof(struct md_fs_reply,data)
+            || reply->magic!=MD_FS_MAGIC || reply->version!=MD_FS_VERSION
+            || reply->receipt>1 || reply->size>capacity
+            || (size_t)r!=offsetof(struct md_fs_reply,data)+md_fs_reply_chunk(reply->size)
+            || (reply->size>MD_FS_REPLY_CHUNK && (reply->receipt || reply->descriptors))) {
+        md_fs_close_rights(&rights); return -EPROTO;
+    }
+    if (reply->receipt) {
+        if (!exchange || reply->error || rights.count!=1 || !reply->descriptors
                 || reply->descriptors>MD_FS_MAX_FDS) {
             md_fs_close_rights(&rights); return -EPROTO;
         }
@@ -186,7 +217,7 @@ long md_fs_receive_reply(int socket,unsigned timeout_ms,
         if (memory<0 && memory>=-4095) return memory;
         long received;
         for (;;) {
-            received=md_fs_receive_receipt(socket,(void *)memory,reply->descriptors,&rights,exchange);
+            received=receive_receipt(socket,(void *)memory,reply->descriptors,&rights,exchange);
             if (received!=-EAGAIN && received!=-EINTR) break;
             received=wait_phase(socket,POLLIN,&deadline,timeout_ms);
             if (received<0) break;
@@ -196,13 +227,7 @@ long md_fs_receive_reply(int socket,unsigned timeout_ms,
     } else if (exchange && rights.count) {
         md_fs_close_rights(&rights); return -EPROTO;
     }
-    if (r < (long)offsetof(struct md_fs_reply, data)
-            || reply->magic != MD_FS_MAGIC || reply->version != MD_FS_VERSION
-            || reply->receipt>1
-            || reply->size > capacity
-            || (size_t)r != offsetof(struct md_fs_reply, data) + md_fs_reply_chunk(reply->size)
-            || (reply->size>MD_FS_REPLY_CHUNK && (reply->receipt || reply->descriptors))
-            || reply->descriptors != rights.count) {
+    if (reply->descriptors != rights.count) {
         md_fs_close_rights(&rights); return -EPROTO;
     }
     size_t received=(size_t)r - offsetof(struct md_fs_reply,data);
@@ -230,12 +255,7 @@ long md_fs_receive_reply(int socket,unsigned timeout_ms,
         md_fs_close_rights(&rights); return -EPROTO;
     }
     out->delivery = MD_FS_REPLIED; out->result=result;
-    if (reply->size<=sizeof(out->data)) memcpy(out->data, reply->data, reply->size);
-    if (!result.error && !result.host_path && md_fs_operation_value(request->operation)) {
-        if (deliver) return deliver(context,reply->data,reply->size);
-        if (reply->size>sizeof(out->data)) return -EOVERFLOW;
-    }
-    return 0;
+    return result.error ? 0 : md_fs_deliver_payload(out,reply->data,deliver,context);
 }
 #endif
 long md_fs_public_fd(int fd,unsigned flags) {
@@ -267,7 +287,7 @@ static long native_call(const char *name,unsigned timeout_ms,const struct md_fs_
     size_t length = 0;
     for (unsigned i = 0; i < 2; ++i) {
         if (request->object[i]) {
-            if (request->directory[i]!=-1 || !md_fs_object_id_valid(request->object[i])) return -EINVAL;
+            if (request->directory[i]!=-1 || !md_hex_id(request->object[i])) return -EINVAL;
             memcpy(wire->packet.object[i],request->object[i],33);
         }
         const char *path = request->path[i] ? request->path[i] : "";
@@ -328,9 +348,9 @@ static long native_call(const char *name,unsigned timeout_ms,const struct md_fs_
         }
         break;
     }
-    if (!r && !out->result.error && !out->result.host_path
-            && (request->operation == MD_FS_WATCH_READ || request->operation==MD_FS_GETDENTS)) {
-        int copied = deliver ? deliver(context, out->data, out->result.size) : 0;
+    if (out->delivery==MD_FS_REPLIED && !out->result.error && !out->result.host_path
+            && md_fs_operation_receipt(request->operation)) {
+        int copied=(int)r;
         struct md_fs_rights none = {0};
         /* A delivered record starts its receipt exchange. Do not charge work
          * before delivery to that exchange, or reset its bound on retries. */
@@ -365,6 +385,13 @@ static long native_call(const char *name,unsigned timeout_ms,const struct md_fs_
         long end=md_fd_control(MD_FD_END,exchange,0,0);
         if (!r && end<0) r=end;
     }
+    if (!r && !out->result.error && !out->result.host_path && request->operation==MD_FS_TASK_PATH) {
+        int fd=out->result.fd; out->result.fd=-1;
+        if (md_fs_task_directory(request->mode)) out->result.error=(int)RAW1(fchdir,fd);
+        else if (request->mode==MD_FS_TASK_TRUNCATE) out->result.error=(int)RAW2(ftruncate,fd,request->offset);
+        else r=-EPROTO;
+        RAW1(close,fd);
+    }
     if (r<0 && out->result.fd>=0) {
         RAW1(close,out->result.fd); out->result.fd=-1;
         if (out->result.open_completion.kind==MD_OPEN_PIPE)
@@ -379,13 +406,14 @@ long md_fs_call_deliver(const char *name, unsigned timeout_ms,
         const struct md_fs_request *request, struct md_fs_response *out,
         int (*deliver)(void *, const void *, size_t), void *context) {
     if (!out) return -EFAULT;
-    memset(out, 0, sizeof(*out)); out->result.fd = -1;
+    out->delivery=MD_FS_NOT_SENT;
+    out->result=(struct md_fs_result){.fd=-1};
     if (!request) return -EFAULT;
     if (!timeout_ms || timeout_ms > 60000) return -EINVAL;
+    if (deliver && !md_fs_operation_receipt(request->operation)
+            && !md_fs_operation_value(request->operation)) return -EINVAL;
 #ifndef MD_USE_LIBC
     (void)name;
-    if (deliver && request->operation!=MD_FS_WATCH_READ && request->operation!=MD_FS_GETDENTS
-            && !md_fs_operation_value(request->operation)) return -EINVAL;
     /* Guest calls have one transport. Task-affine inputs are captured before
      * worker execution, without retrying an accepted filesystem operation. */
     return md_fs_buffer_call(request,out,deliver,context);
@@ -409,14 +437,5 @@ long md_fs_call_deliver(const char *name, unsigned timeout_ms,
 }
 long md_fs_call(const char *name, unsigned timeout_ms,
         const struct md_fs_request *request, struct md_fs_response *out) {
-    long r=md_fs_call_deliver(name, timeout_ms, request, out, NULL, NULL);
-#ifdef MD_USE_LIBC
-    if (!r && !out->result.error && !out->result.host_path && request->operation==MD_FS_TASK_PATH) {
-        int fd=out->result.fd; out->result.fd=-1;
-        out->result.error=(int)(request->mode==MD_FS_TASK_CHDIR ? RAW1(fchdir,fd)
-            : RAW2(ftruncate,fd,request->offset));
-        RAW1(close,fd);
-    }
-#endif
-    return r;
+    return md_fs_call_deliver(name,timeout_ms,request,out,NULL,NULL);
 }

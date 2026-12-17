@@ -6,7 +6,7 @@
 #include <errno.h>
 
 long md_ipc_dispatch(long nr, const unsigned long *args) {
-    struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_IPC_PREPARE,0);
+    struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_IPC_PREPARE,0,0);
     if (!input.buffer) {
         md_guest_resource_control(MD_GUEST_IPC,MD_IPC_CLOSE,1,0,0,0);
         return input.value;

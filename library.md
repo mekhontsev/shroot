@@ -107,6 +107,33 @@ guest. Keep a database-native backup for important data. The exporter also
 skips special files and can store emulated hardlinks as separate files;
 Shroot cannot reconstruct metadata absent from the archive.
 
+## Connect to a Host Unix Socket
+
+For a client that knows the service name, forward just its `connect()` calls.
+The **guest path comes first**, then the absolute host socket path:
+
+```sh
+shroot login debian --user 1000:1000 \
+  --socket-host-path /tmp/anland/display_daemon.sock "$PREFIX/tmp/anland/display_daemon.sock"
+```
+
+This route does not create a guest file or expose the host directory. The host
+server can start later. Each connection looks up the current server; replacing
+its socket name does not disturb an established connection.
+
+For clients that list sockets with `readdir` or check them with `stat`, attach
+the containing directory instead. Here the **host directory comes first**:
+
+```sh
+shroot login debian --user 1000:1000 --bind-ro-create "$PREFIX/tmp/anland" /tmp/anland
+```
+
+This exposes the directory's contents. A read-only attachment prevents file
+changes, not communication with a reachable socket. Use a single route when
+only one service should be exposed. A socket itself is not a regular-file bind
+source. For **abstract** host sockets use `--socket-path` or `--socket-abstract`,
+even if the abstract name looks like a path.
+
 ## Use Termux:X11
 
 A guest launched from Termux can use its existing Termux:X11 server. For
@@ -143,8 +170,8 @@ where possible. `relocate-library OLD NEW` moves an idle library without copying
 file bodies and coordinates with the same catalog lock. A library handle captures
 its selected path; recreate handles after an explicitly coordinated move.
 
-Local rootfs input is copied once into a private anonymous snapshot before hashing
-and import. Identical archives share a sealed base image but retain separate
+Local rootfs input is hashed as it is copied into a private anonymous snapshot
+for import. Identical archives share a sealed base image but retain separate
 environment IDs and writable stores. Local OCI layouts use shared verified
 layers. The importer owns archive validation and metadata; the catalog never
 extracts files itself or creates another filesystem implementation.

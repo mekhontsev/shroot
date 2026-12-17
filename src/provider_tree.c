@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "provider_tree.h"
 #include "directory_cursor.h"
 #include "temporary_directory.h"
@@ -55,13 +56,6 @@ struct md_provider_tree {
     unsigned next_directory;
     pthread_mutex_t directory_lock;
 };
-static int fdpath(int fd,char *out,size_t size) {
-    char proc[64]; snprintf(proc,sizeof(proc),"/proc/self/fd/%d",fd);
-    ssize_t n=readlink(proc,out,size);
-    if (n<0) return -errno;
-    if ((size_t)n>=size) return -ENAMETOOLONG;
-    out[n]=0; return 0;
-}
 static int below(const char *path,const char *root) {
     size_t length=strlen(root);
     return !strncmp(path,root,length) && (!path[length] || path[length]=='/');
@@ -75,21 +69,24 @@ static int capture_roots(struct md_provider_tree *tree) {
     }
     return 0;
 }
-struct md_provider_tree *md_provider_tree_new(int parent,int lower,const char *const *opaque,
+static struct md_provider_tree *create(int parent,int upper,int lower,const char *const *opaque,
         unsigned count,const struct md_provider_tree_ops *ops,void *context) {
-    if (count>32 || (count && !opaque)) { errno=EINVAL; return NULL; }
     struct md_provider_tree *tree=calloc(1,sizeof(*tree));
     if (!tree) return NULL;
     int error=pthread_mutex_init(&tree->directory_lock,NULL);
     if (error) { free(tree); errno=error; return NULL; }
     atomic_init(&tree->references,1); tree->upper=tree->lower=-1;
     if (lower>=0) { tree->lower=fcntl(lower,F_DUPFD_CLOEXEC,3); if (tree->lower<0) goto failed; }
-    tree->upper=md_temporary_directory_new(parent);
-    if (tree->upper<0) { errno=-tree->upper; tree->upper=-1; goto failed; }
+    if (upper>=0) {
+        tree->upper=fcntl(upper,F_DUPFD_CLOEXEC,3);
+        if (tree->upper<0) goto failed;
+    } else {
+        tree->upper=md_temporary_directory_new(parent);
+        if (tree->upper<0) { errno=-tree->upper; goto failed; }
+    }
     error=capture_roots(tree);
     if (error) { errno=-error; goto failed; }
-    tree->opaque=calloc(count ? count : 1,sizeof(*tree->opaque));
-    if (!tree->opaque) goto failed;
+    if (count && !(tree->opaque=calloc(count,sizeof(*tree->opaque)))) goto failed;
     for (unsigned i=0;i<count;++i) {
         if (!opaque[i] || opaque[i][0]!='/' || strstr(opaque[i],"..")) { errno=EINVAL; goto failed; }
         tree->opaque[i]=strdup(opaque[i]); if (!tree->opaque[i]) goto failed;
@@ -97,9 +94,14 @@ struct md_provider_tree *md_provider_tree_new(int parent,int lower,const char *c
     }
     tree->ops=ops; tree->context=ops && ops->retain ? ops->retain(context) : context;
     return tree;
-failed: {
-    int error=errno; md_provider_tree_release(tree); errno=error; return NULL;
-}}
+failed:
+    error=errno; md_provider_tree_release(tree); errno=error; return NULL;
+}
+struct md_provider_tree *md_provider_tree_new(int parent,int lower,const char *const *opaque,
+        unsigned count,const struct md_provider_tree_ops *ops,void *context) {
+    if (count>32 || (count && !opaque)) { errno=EINVAL; return NULL; }
+    return create(parent,-1,lower,opaque,count,ops,context);
+}
 struct md_provider_tree *md_provider_tree_retain(struct md_provider_tree *tree) {
     if (tree) atomic_fetch_add_explicit(&tree->references,1,memory_order_relaxed);
     return tree;
@@ -110,20 +112,7 @@ struct md_provider_tree *md_provider_tree_import(int upper,int lower,const struc
 struct md_provider_tree *md_provider_tree_import_context(int upper,int lower,const struct md_provider_tree_ops *ops,void *context) {
     int error=md_temporary_directory_check(upper);
     if (error) { errno=-error; return NULL; }
-    struct md_provider_tree *tree=calloc(1,sizeof(*tree));
-    if (!tree) return NULL;
-    error=pthread_mutex_init(&tree->directory_lock,NULL);
-    if (error) { free(tree); errno=error; return NULL; }
-    atomic_init(&tree->references,1); tree->upper=tree->lower=-1;
-    tree->upper=fcntl(upper,F_DUPFD_CLOEXEC,3);
-    if (tree->upper>=0 && lower>=0) tree->lower=fcntl(lower,F_DUPFD_CLOEXEC,3);
-    if (tree->upper<0 || (lower>=0 && tree->lower<0)) {
-        error=errno; md_provider_tree_release(tree); errno=error; return NULL;
-    }
-    error=capture_roots(tree);
-    if (error) { md_provider_tree_release(tree); errno=-error; return NULL; }
-    tree->ops=ops; tree->context=ops && ops->retain ? ops->retain(context) : context;
-    return tree;
+    return create(-1,upper,lower,NULL,0,ops,context);
 }
 int md_provider_tree_matches(const struct md_provider_tree *tree,const struct md_provider_tree_ops *ops) {
     return tree && tree->ops==ops;
@@ -157,11 +146,7 @@ void *md_provider_tree_context(struct md_provider_tree *tree,const struct md_pro
     return tree && tree->ops==ops ? tree->context : NULL;
 }
 int md_provider_tree_private(struct md_provider_tree *tree,int fd) {
-    if (fd<0) return 0;
-    char path[PATH_MAX],root[PATH_MAX];
-    int error=fdpath(fd,path,sizeof(path));
-    if (!error) error=fdpath(tree->upper,root,sizeof(root));
-    return error ? error : below(path,root);
+    return md_provider_tree_upper(tree,fd,NULL,NULL,0);
 }
 unsigned long md_provider_tree_filesystem(struct md_provider_tree *tree) { return tree->ops ? tree->ops->filesystem : 0; }
 int md_provider_tree_filesystem_at(struct md_provider_tree *tree,int fd,unsigned long *type) {
@@ -178,29 +163,48 @@ int md_provider_tree_readonly(struct md_provider_tree *tree,int fd) {
     if (tree->ops && tree->ops->readonly_node) return tree->ops->readonly_node(tree->context,fd);
     return tree->ops && tree->ops->readonly ? 1 : md_provider_tree_private(tree,fd);
 }
-int md_provider_tree_path(struct md_provider_tree *tree,int fd,const struct stat *metadata,char *out,size_t size) {
-    if (tree->ops && tree->ops->path) return tree->ops->path(tree->context,fd,out,size);
+static int locate(struct md_provider_tree *tree,int fd,const struct stat *metadata,unsigned count,
+        char *out,size_t size) {
     const int roots[]={tree->upper,tree->lower};
+    const int layers[]={MD_PROVIDER_UPPER,MD_PROVIDER_LOWER};
     /* Pinned root identities survive rename and cannot be recycled while the
      * tree owns them. Reuse the walk's metadata, never a cached dentry path. */
-    for (unsigned i=0;i<2;++i) if (roots[i]>=0 && (fd==roots[i]
+    for (unsigned i=0;i<count;++i) if (roots[i]>=0 && (fd==roots[i]
             || (metadata && S_ISDIR(metadata->st_mode)
                 && metadata->st_dev==tree->roots[i].device && metadata->st_ino==tree->roots[i].inode))) {
+        if (!out) return layers[i];
         if (size<2) return -ENAMETOOLONG;
-        memcpy(out,"/",2); return 0;
+        memcpy(out,"/",2); return layers[i];
     }
-    char path[PATH_MAX],root[PATH_MAX]; int error=fdpath(fd,path,sizeof(path));
+    char path[PATH_MAX],root[PATH_MAX]; int error=md_host_fd_name(fd,path,sizeof(path));
     if (error) return error;
-    for (unsigned i=0;i<2;++i) {
+    for (unsigned i=0;i<count;++i) {
         if (roots[i]<0) continue;
-        error=fdpath(roots[i],root,sizeof(root)); if (error) return error;
+        error=md_host_fd_name(roots[i],root,sizeof(root)); if (error) return error;
         if (!below(path,root)) continue;
+        if (!out) return layers[i];
         const char *suffix=path+strlen(root); if (!*suffix) suffix="/";
         size_t length=strlen(suffix);
         if (length>=size) return -ENAMETOOLONG;
-        memcpy(out,suffix,length+1); return 0;
+        memcpy(out,suffix,length+1); return layers[i];
     }
-    return -EXDEV;
+    return 0;
+}
+int md_provider_tree_upper(struct md_provider_tree *tree,int fd,const struct stat *metadata,char *out,size_t size) {
+    /* Private carriers belong to the temporary tree's filesystem. Equal
+     * devices alone prove nothing: resolve the live name in that case. */
+    if (fd<0 || (metadata && metadata->st_dev!=tree->roots[0].device)) return 0;
+    int found=locate(tree,fd,metadata,1,out,size);
+    return found<0 ? found : found==MD_PROVIDER_UPPER;
+}
+int md_provider_tree_resolve(struct md_provider_tree *tree,int fd,const struct stat *metadata,
+        char *out,size_t size,int *upper) {
+    if (upper) *upper=0;
+    if (tree->ops && tree->ops->path) return tree->ops->path(tree->context,fd,out,size);
+    int found=locate(tree,fd,metadata,2,out,size);
+    if (found<=0) return found ? found : -EXDEV;
+    if (upper) *upper=found==MD_PROVIDER_UPPER;
+    return 0;
 }
 static int opaque(struct md_provider_tree *tree,const char *path) {
     for (unsigned i=0;i<tree->opaque_count;++i) if (below(path,tree->opaque[i])) return 1;
@@ -288,13 +292,16 @@ static struct directory_checkpoint *directory_position(struct md_provider_tree *
     for (unsigned i=0;i<count;++i) if (d->positions[i].position==position) return &d->positions[i];
     return create ? &d->positions[d->next++%count] : NULL;
 }
+static int unavailable(int error) {
+    return error==EACCES || error==EPERM || error==ENOENT;
+}
 static int directory_open(int root,const char *path,int retained) {
     int fd=openat(root,relative(path),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if (fd>=0) return fd;
     int error=errno;
-    if (error!=EACCES && error!=EPERM && error!=ENOENT) return -error;
+    if (!unavailable(error)) return -error;
     char actual[PATH_MAX],base[PATH_MAX];
-    if (fdpath(retained,actual,sizeof(actual)) || fdpath(root,base,sizeof(base))
+    if (md_host_fd_name(retained,actual,sizeof(actual)) || md_host_fd_name(root,base,sizeof(base))
             || !below(actual,base)) return -error;
     const char *suffix=actual+strlen(base);
     if (strcmp(*suffix ? suffix : "/",path)) return -error;
@@ -306,20 +313,21 @@ static int directory_open(int root,const char *path,int retained) {
     if (error) { close(fd); return error; }
     return fd;
 }
-static ssize_t read_entries(struct md_provider_tree *tree,int fd,void *out,size_t capacity,int host) {
-    char path[PATH_MAX]; int error=md_provider_tree_path(tree,fd,NULL,path,sizeof(path));
-    if (error) return error;
+ssize_t md_provider_tree_read_directory(struct md_provider_tree *tree,int fd,const char *path,
+        enum md_provider_layers layers,void *out,size_t capacity) {
+    int error=0;
     off_t position=lseek(fd,0,SEEK_CUR); if (position<0) return -errno;
-    int upper=host ? -1 : directory_open(tree->upper,path,fd);
-    int lower=-1,lower_error=ENOENT;
-    if (!opaque(tree,path) && tree->lower>=0 && lower_visible(tree,path)) {
+    int upper=layers==MD_PROVIDER_LOWER ? -ENOENT : directory_open(tree->upper,path,fd);
+    if (upper<0 && (layers==MD_PROVIDER_UPPER || !unavailable(-upper))) return upper;
+    int lower=-ENOENT;
+    if (layers!=MD_PROVIDER_UPPER && !opaque(tree,path) && tree->lower>=0 && lower_visible(tree,path)) {
         lower=directory_open(tree->lower,path,fd);
-        if (lower<0) lower_error=-lower;
+        if (lower<0 && !unavailable(-lower)) error=lower;
     }
-    if (upper<0 && lower<0) return -lower_error;
+    if (upper<0 && lower<0) return lower==-ENOENT ? upper : lower;
     struct directory_checkpoint checkpoint={0};
     struct directory_identity identities[2];
-    int cache=directory_identity(upper,&identities[0]) && directory_identity(lower,&identities[1]);
+    int cache=!error && directory_identity(upper,&identities[0]) && directory_identity(lower,&identities[1]);
     unsigned first=0;
     size_t used=0; off_t index=0,next=position,native=0;
     if (cache && position) {
@@ -329,6 +337,7 @@ static ssize_t read_entries(struct md_provider_tree *tree,int fd,void *out,size_
         pthread_mutex_unlock(&tree->directory_lock);
     }
     int roots[]={upper,lower},stop=0;
+    DIR *streams[2]={0};
     /* A hint must never turn a previously readable directory into an error. */
     if (native && md_directory_seek_exact(roots[first],native)) {
         error=md_directory_seek_exact(roots[first],0);
@@ -336,9 +345,10 @@ static ssize_t read_entries(struct md_provider_tree *tree,int fd,void *out,size_
     }
     for (unsigned i=first;i<2 && !error && !stop;++i) {
         if (roots[i]<0) continue;
-        int duplicate=fcntl(roots[i],F_DUPFD_CLOEXEC,3);
-        DIR *dir=duplicate<0 ? NULL : fdopendir(duplicate);
-        if (!dir) { if (duplicate>=0) close(duplicate); error=-errno; break; }
+        /* fdopendir owns this temporary cursor. Keep the upper stream alive
+         * for shadow checks until the lower scan is also finished. */
+        DIR *dir=streams[i]=fdopendir(roots[i]);
+        if (!dir) { error=-errno; break; }
         off_t cursor=i==first ? native : 0;
         for (;;) {
             errno=0; struct dirent *e=readdir(dir);
@@ -363,33 +373,27 @@ static ssize_t read_entries(struct md_provider_tree *tree,int fd,void *out,size_
             struct stat st;
             if (i && upper>=0 && !fstatat(upper,e->d_name,&st,AT_SYMLINK_NOFOLLOW)) continue;
             if (index++<position) continue;
+            uint64_t inode=e->d_ino;
+            unsigned char type=e->d_type;
+            if (!i && (type==DT_REG || type==DT_UNKNOWN) && tree->ops && tree->ops->entry) {
+                int projected=tree->ops->entry(tree->context,tree->roots[0].device,e->d_ino,&st);
+                if (projected<0) { error=projected; break; }
+                if (projected) { type=md_directory_record_type(st.st_mode); inode=st.st_ino; }
+            }
             size_t size=md_directory_record_write((char *)out+used,capacity-used,
-                e->d_name,strlen(e->d_name),e->d_ino,index,e->d_type);
+                e->d_name,strlen(e->d_name),inode,index,type);
             if (!size) {
                 if (!used) error=-EINVAL;
                 checkpoint.position=next; checkpoint.layer=i; checkpoint.native=before;
                 stop=1; break;
             }
-            struct md_directory_entry *entry=(void *)((char *)out+used);
-            int node=tree->ops && tree->ops->control
-                ? openat(roots[i],e->d_name,O_PATH|O_NOFOLLOW|O_CLOEXEC) : -1;
-            if (node>=0) {
-                struct md_control_file control={0};
-                int managed=md_provider_tree_control(tree,node,&control);
-                if (managed>0) {
-                    if (!control.ops->stat(control.context,&st)) {
-                        entry->type=S_ISCHR(st.st_mode) ? DT_CHR : entry->type; entry->inode=st.st_ino;
-                    }
-                    md_control_file_release(control);
-                }
-                close(node);
-            }
             used+=size; next=index;
         }
-        closedir(dir);
     }
-    if (upper>=0) close(upper);
-    if (lower>=0) close(lower);
+    for (unsigned i=0;i<2;++i) {
+        if (streams[i]) closedir(streams[i]);
+        else if (roots[i]>=0) close(roots[i]);
+    }
     int seek=md_directory_seek_exact(fd,error ? position : next);
     if (seek) error=seek;
     if (!error && cache && checkpoint.position) {
@@ -401,11 +405,15 @@ static ssize_t read_entries(struct md_provider_tree *tree,int fd,void *out,size_
     return error ? error : (ssize_t)used;
 }
 ssize_t md_provider_tree_getdents(struct md_provider_tree *tree,int fd,void *out,size_t capacity) {
-    return read_entries(tree,fd,out,capacity,0);
+    char path[PATH_MAX]; int error=md_provider_tree_path(tree,fd,NULL,path,sizeof(path));
+    return error ? error : md_provider_tree_read_directory(tree,fd,path,MD_PROVIDER_MERGED,out,capacity);
 }
-ssize_t md_provider_tree_host_getdents(struct md_provider_tree *tree,int fd,void *out,size_t capacity) {
-    return read_entries(tree,fd,out,capacity,1);
-}
-int md_provider_tree_control(struct md_provider_tree *tree,int fd,struct md_control_file *out) {
-    return tree->ops && tree->ops->control && fd>=0 ? tree->ops->control(tree->context,fd,out) : 0;
+int md_provider_tree_control(struct md_provider_tree *tree,int fd,const struct stat *metadata,struct md_control_file *out) {
+    if (!tree->ops || !tree->ops->control || fd<0) return 0;
+    struct stat st;
+    if (!metadata) {
+        if (fstat(fd,&st)) return -errno;
+        metadata=&st;
+    }
+    return tree->ops->control(tree->context,metadata,out);
 }

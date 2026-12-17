@@ -65,9 +65,6 @@ int md_fd_mutation_prepare(struct md_fd_origins *files, long nr,
         || (nr==SYS_fcntl && command==F_DUPFD_CLOEXEC) ? FD_CLOEXEC : 0;
     return md_fd_origins_prepare_copy(files,(int)a[0],flags,&out->update);
 }
-int md_fd_close_committed(long result) {
-    return !result || result==-EINTR || result==-EIO || result==-ENOSPC || result==-EDQUOT;
-}
 int md_fd_mutation_commit(struct md_fd_mutation *op,struct md_fd_origins *files,long result,struct md_fd_closed *closed,
         const struct md_fd_order *turn,struct md_fd_absence *view) {
     int error=0;

@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "fd_cleanup.h"
+#include "descriptor_path.h"
 #include "directory_record.h"
+#include "path_number.h"
 #include "raw.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -40,15 +42,10 @@ static long close_proc(int directory,unsigned first,const int *keep,unsigned cou
             const char *name=bytes+at+offsetof(struct md_directory_entry,name);
             at+=entry.size;
             if (name[0]=='.' && (!name[1] || (name[1]=='.' && !name[2]))) continue;
-            unsigned number=0;
-            for (;*name;++name) {
-                if (*name<'0' || *name>'9' || number>((unsigned)INT_MAX-(*name-'0'))/10) {
-                    r=-EIO; goto done;
-                }
-                number=number*10+(*name-'0');
-            }
-            if (number<first || number==(unsigned)directory) continue;
-            if (!retained((int)number,keep,count)) {
+            int number=md_path_number(name,NULL);
+            if (number<0) { r=-EIO; goto done; }
+            if ((unsigned)number<first || number==directory) continue;
+            if (!retained(number,keep,count)) {
                 long error=RAW1(close,number);
                 if (error<0) { r=error; goto done; }
             }
@@ -118,7 +115,7 @@ long md_close_fds_except(unsigned first,const int *keep,unsigned count,enum md_f
         long r=close_ranges(first,keep,count);
         if (r!=-ENOSYS) return r;
     }
-    long dir=RAW4(openat,AT_FDCWD,"/proc/thread-self/fd",O_RDONLY|O_DIRECTORY|O_CLOEXEC,0);
+    long dir=RAW4(openat,AT_FDCWD,MD_LOCAL_FD_DIRECTORY,O_RDONLY|O_DIRECTORY|O_CLOEXEC,0);
     if (dir>=0) return close_proc((int)dir,first,keep,count);
     if (dir!=-EMFILE && dir!=-ENFILE) return dir;
     if (start==MD_FD_CLEANUP_PROC) {

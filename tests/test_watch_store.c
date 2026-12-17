@@ -14,6 +14,20 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static unsigned registrations,open_checks;
+int __real_mdi_backing_check_unused(struct md_inode_store *,const char *);
+int __wrap_mdi_backing_check_unused(struct md_inode_store *s,const char *backing) {
+    ++open_checks;
+    return __real_mdi_backing_check_unused(s,backing);
+}
+static int reject_registration;
+int __real_inotify_add_watch(int,const char *,uint32_t);
+int __wrap_inotify_add_watch(int fd,const char *path,uint32_t mask) {
+    ++registrations;
+    if (reject_registration) { errno=ENOSPC; return -1; }
+    return __real_inotify_add_watch(fd,path,mask);
+}
+
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"store watch line=%d %s errno=%d\n",__LINE__,#x,errno); exit(1); } } while (0)
 static int64_t count(struct md_inode_store *s) {
     sqlite3_stmt *q = NULL;
@@ -122,15 +136,23 @@ static void source_readiness(const char *base) {
     md_inode_store_close(writer); md_inode_store_close(foreign); md_inode_store_close(s);
     puts("PASS event-driven watch sources: idle/foreign/provider IO avoids SQL; WAL recovers commit without a marker");
 }
-static void unrelated_io(struct md_inode_store *s) {
-    int noisy=md_inode_open(s,-1,"/unsubscribed",O_RDONLY,0); CHECK(noisy>=0);
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",noisy);
-    for (unsigned n=0;n<40000;++n) {
-        int opened=open(path,O_RDONLY|O_CLOEXEC); CHECK(opened>=0); close(opened);
+static void unrelated_io(struct md_inode_store *s,struct md_inode_store *writer,int burst) {
+    /* No wakeup is stronger than an empty guest queue: a discarded event
+     * still costs a dispatch and can overflow the shared kernel queue. */
+    CHECK(!md_inode_watch_pump(s));
+    struct pollfd ready={.fd=md_inode_watch_pollfd(s),.events=POLLIN};
+    CHECK(ready.fd>=0 && !poll(&ready,1,0));
+    int noisy=md_inode_open(writer,-1,"/unsubscribed",O_RDONLY,0); CHECK(noisy>=0);
+    if (burst) {
+        char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",noisy);
+        for (unsigned n=0;n<40000;++n) {
+            int opened=open(path,O_RDONLY|O_CLOEXEC); CHECK(opened>=0); close(opened);
+        }
     }
     close(noisy);
+    CHECK(!poll(&ready,1,0));
 }
-static void native_transitions(const char *base) {
+static void native_transitions(const char *base,int burst) {
     char path[PATH_MAX];
     snprintf(path,sizeof(path),"%s/mixed",base);
     struct md_inode_store *s,*writer;
@@ -144,14 +166,14 @@ static void native_transitions(const char *base) {
     physical_create(native,"before"); expect_record(reader,s,native_wd,IN_CREATE,"before");
     CHECK(!stats.step.calls && !stats.transaction.calls);
     logical_create(writer,"/unsubscribed");
-    unrelated_io(writer);
+    unrelated_io(s,writer,burst);
     CHECK(md_inode_watch_read(s,reader,path,sizeof(path),NULL,NULL)==-EAGAIN);
     CHECK(!mdi_begin(writer,1));
     CHECK(!mdi_sql(writer,"UPDATE events SET sequence=sequence+70000"));
     CHECK(!mdi_finish(writer,0));
     CHECK(md_inode_watch_read(s,reader,path,sizeof(path),NULL,NULL)==-EAGAIN);
     int logical_wd=md_inode_watch_add(s,reader,root,IN_CREATE); CHECK(logical_wd>0);
-    unrelated_io(writer);
+    unrelated_io(s,writer,burst);
     CHECK(md_inode_watch_read(s,reader,path,sizeof(path),NULL,NULL)==-EAGAIN);
     logical_create(writer,"/mixed"); expect_record(reader,s,logical_wd,IN_CREATE,"mixed");
     physical_create(native,"mixed"); expect_record(reader,s,native_wd,IN_CREATE,"mixed");
@@ -163,7 +185,7 @@ static void native_transitions(const char *base) {
     CHECK(md_inode_watch_read(s,reader,path,sizeof(path),NULL,NULL)==-EAGAIN);
     close(second); CHECK(!md_inode_watch_pump(s));
     physical_create(native,"after-close"); expect_record(reader,s,native_wd,IN_CREATE,"after-close");
-    unrelated_io(writer);
+    unrelated_io(s,writer,burst);
     CHECK(md_inode_watch_read(s,reader,path,sizeof(path),NULL,NULL)==-EAGAIN);
     logical_create(writer,"/before-oneshot");
     logical_wd=md_inode_watch_add(s,reader,root,IN_CREATE|IN_ONESHOT); CHECK(logical_wd>0);
@@ -187,6 +209,88 @@ static void native_transitions(const char *base) {
     close(reader); CHECK(!md_inode_watch_pump(s) && md_inode_watch_pollfd(s)==-1);
     close(root); close(native); md_inode_store_close(writer); md_inode_store_close(s);
     puts("PASS native/logical transitions, mixed observers, remove/close/oneshot, late cursor, independent hardlink wakeup");
+}
+static void detached_file(const char *base) {
+    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/detached",base);
+    struct md_inode_store *s,*writer;
+    CHECK(!md_inode_store_open(path,1,&s) && !md_inode_store_open(path,0,&writer));
+    int watch=md_inode_watch_create(s,IN_NONBLOCK); CHECK(watch>=0);
+    for (unsigned replace=0;replace<2;++replace) {
+        int file=md_inode_create(writer,-1,"/file",0600); CHECK(file>=0);
+        int reader=md_inode_open(writer,-1,"/file",O_RDONLY,0); CHECK(reader>=0);
+        int wd=md_inode_watch_add_path(s,watch,-1,"/file",IN_OPEN|IN_MODIFY|IN_CLOSE|IN_DELETE_SELF);
+        CHECK(wd>0);
+        if (replace) {
+            logical_create(writer,"/new");
+            CHECK(!md_inode_rename(writer,-1,"/new",-1,"/file",0));
+        } else CHECK(!md_inode_unlink(writer,-1,"/file",0));
+        CHECK(!md_inode_watch_bytes(s,watch));
+        CHECK(write(file,"a",1)==1);
+        if (!replace) expect_record(watch,s,wd,IN_MODIFY,NULL);
+        open_checks=0;
+        CHECK(!close(file));
+        if (!replace) {
+            expect_record(watch,s,wd,IN_CLOSE_WRITE,NULL);
+            CHECK(!md_inode_watch_bytes(s,watch));
+            CHECK(open_checks==1); open_checks=0;
+        }
+        CHECK(!close(reader));
+        struct inotify_event records[6];
+        unsigned masks[]={IN_MODIFY,IN_CLOSE_WRITE,IN_CLOSE_NOWRITE,IN_DELETE_SELF,IN_IGNORED};
+        unsigned start=replace ? 0 : 2;
+        ssize_t size=md_inode_watch_read(s,watch,records,sizeof(records),NULL,NULL);
+        CHECK(size==(ssize_t)((5-start)*sizeof(*records)));
+        for (unsigned i=start;i<5;++i)
+            CHECK(records[i-start].wd==wd && records[i-start].mask==masks[i]);
+        CHECK(!md_inode_watch_bytes(s,watch));
+        CHECK(open_checks==1);
+    }
+    int file=md_inode_create(writer,-1,"/late",0600); CHECK(file>=0);
+    CHECK(!md_inode_unlink(writer,-1,"/late",0));
+    int wd=md_inode_watch_add(s,watch,file,IN_MODIFY|IN_DELETE_SELF); CHECK(wd>0);
+    CHECK(write(file,"x",1)==1);
+    expect_record(watch,s,wd,IN_MODIFY,NULL);
+    CHECK(md_inode_watch_add(s,watch,file,IN_DELETE_SELF)==wd);
+    CHECK(!close(file));
+    struct inotify_event last[2];
+    CHECK(md_inode_watch_read(s,watch,last,sizeof(last),NULL,NULL)==sizeof(last));
+    CHECK(last[0].wd==wd && last[0].mask==IN_DELETE_SELF);
+    CHECK(last[1].wd==wd && last[1].mask==IN_IGNORED);
+    close(watch); md_inode_store_close(writer); md_inode_store_close(s);
+    puts("PASS unlinked catalogue watches follow independent opens through final close and rename-over");
+}
+static void data_interest(const char *base) {
+    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/data-interest",base);
+    struct md_inode_store *s;
+    CHECK(!md_inode_store_open(path,1,&s));
+    int file=md_inode_create(s,-1,"/file",0600); CHECK(file>=0);
+    struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
+    int a=md_inode_watch_create(s,IN_NONBLOCK),b=md_inode_watch_create(s,IN_NONBLOCK);
+    CHECK(a>=0 && b>=0);
+    CHECK(!stats.transaction.calls && !stats.step.calls);
+    int first=md_inode_watch_add(s,a,file,IN_MODIFY); CHECK(first>0);
+    CHECK(write(file,"a",1)==1);
+    expect_record(a,s,first,IN_MODIFY,NULL);
+    registrations=0;
+    int second=md_inode_watch_add(s,b,file,IN_MODIFY); CHECK(second>0);
+    CHECK(md_inode_watch_add(s,a,file,IN_MODIFY|IN_MASK_ADD)==first);
+    CHECK(md_inode_watch_add(s,a,file,IN_DELETE_SELF)==first);
+    close(a); CHECK(!md_inode_watch_pump(s));
+    CHECK(write(file,"b",1)==1);
+    expect_record(b,s,second,IN_MODIFY,NULL);
+    CHECK(!registrations);
+    reject_registration=1;
+    CHECK(md_inode_watch_add(s,b,file,IN_OPEN|IN_MASK_ADD)==-ENOSPC);
+    reject_registration=0;
+    CHECK(write(file,"c",1)==1);
+    expect_record(b,s,second,IN_MODIFY,NULL);
+    CHECK(md_inode_watch_add(s,b,file,IN_DELETE_SELF)==second);
+    CHECK(write(file,"d",1)==1 && !md_inode_watch_bytes(s,b));
+    CHECK(md_inode_watch_add(s,b,file,IN_MODIFY|IN_MASK_ADD)==second);
+    CHECK(write(file,"e",1)==1);
+    expect_record(b,s,second,IN_MODIFY,NULL);
+    close(b); close(file); md_inode_store_close(s);
+    puts("PASS shared data interest survives denied updates and follows the last subscriber");
 }
 static void provider_lifetime(struct md_inode_store *s) {
     struct md_watch_source *source;
@@ -291,7 +395,8 @@ static void collected_view_journal(const char *base) {
     puts("PASS overlay collection retains journal continuity without unrelated overflow");
 }
 int main(int argc, char **argv) {
-    CHECK(argc == 2);
+    setvbuf(stdout,NULL,_IOLBF,0);
+    CHECK(argc==2 || (argc==3 && !strcmp(argv[2],"--open-burst")));
     sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIGPIPE); CHECK(!sigprocmask(SIG_BLOCK, &mask, NULL));
     struct md_inode_store *s, *writer;
     CHECK(!md_inode_store_open(argv[1], 1, &s));
@@ -352,7 +457,9 @@ int main(int argc, char **argv) {
     CHECK(!md_inode_watch_pump(s));
     provider_lifetime(s);
     md_inode_store_close(writer); md_inode_store_close(s);
-    native_transitions(argv[1]);
+    data_interest(argv[1]);
+    detached_file(argv[1]);
+    native_transitions(argv[1],argc==3);
     directory_timestamps(argv[1]);
     collected_view_journal(argv[1]);
     source_readiness(argv[1]);

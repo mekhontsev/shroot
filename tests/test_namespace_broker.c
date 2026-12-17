@@ -13,8 +13,8 @@
 #include "test_syscall_sites.h"
 #include "entry_wakeup.h"
 #include "process_owner.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -113,13 +113,6 @@ ssize_t __wrap_process_vm_writev(pid_t pid,const struct iovec *local,unsigned lo
     }
     return result;
 }
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned count=0;
-    for (struct dirent *entry; (entry=readdir(dir));)
-        if (strcmp(entry->d_name,".") && strcmp(entry->d_name,"..")) ++count;
-    assert(!closedir(dir)); return count;
-}
 static int listener(int nr) {
     struct sock_filter code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
@@ -202,7 +195,7 @@ static void unexpected_completion(pid_t pid,struct md_broker_completion *result)
     assert(0);
 }
 static void failed_opens(const char *store,int checked) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     int sockets[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,sockets));
     pid_t parent=getpid(),child=fork(); assert(child>=0);
     if (!child) {
@@ -249,12 +242,12 @@ static void failed_opens(const char *store,int checked) {
     assert(!md_fs_worker_stop(worker)); md_broker_destroy(broker);
     md_task_registry_destroy(tasks); md_identity_release(&id);
     md_domain_release(resources.fs); md_fd_origins_release(resources.files);
-    close(fd); close(sockets[0]); assert(descriptors()==before);
+    close(fd); close(sockets[0]); assert(md_test_open_fds()==before);
     printf("PASS failed open replies: ENOENT/ENOTDIR/EISDIR/EEXIST, no ptrace or task recovery, no FD leak (%s)\n",
         checked ? "checked FD receiver" : "atomic FD receiver");
 }
 static void run(const char *store,const char *native,int directory,int cancel) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     assert(lseek(directory,0,SEEK_SET)==0);
     int channel[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
     assert(!pipe2(signal_pipe,O_CLOEXEC));
@@ -286,7 +279,7 @@ static void run(const char *store,const char *native,int directory,int cancel) {
     md_task_registry_destroy(tasks); md_identity_release(&identity);
     md_domain_release(resources.fs); md_fd_origins_release(resources.files);
     assert(!close(fd) && !close(channel[0]) && !close(signal_pipe[0]));
-    assert(!atomic_load(&cancel_pid) && descriptors()==before);
+    assert(!atomic_load(&cancel_pid) && md_test_open_fds()==before);
     assert(WIFEXITED(status) && !WEXITSTATUS(status));
     printf("PASS broker directory publication: native=%d cancelledAfterCopy=%d faultAndPartialCopy=1 complete=96 noDescriptorLeak=1\n",native!=NULL,cancel);
 }
@@ -305,7 +298,7 @@ static void discovery_delegate(const struct seccomp_notif *request) {
     assert(!ioctl(discovery_listener,SECCOMP_IOCTL_NOTIF_SEND,&reply));
 }
 static void discovery(const char *store) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     int channel[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
     pid_t parent=getpid(),child=fork(); assert(child>=0);
     if (!child) {
@@ -369,13 +362,13 @@ static void discovery(const char *store) {
     assert(!md_fs_worker_stop(worker)); md_broker_destroy(broker);
     md_task_registry_destroy(tasks); md_identity_release(&identity);
     md_domain_release(resources.fs); md_fd_origins_release(resources.files);
-    assert(!close(discovery_listener) && !close(channel[0]) && descriptors()==before);
+    assert(!close(discovery_listener) && !close(channel[0]) && md_test_open_fds()==before);
     puts("PASS broker discovery: one cold delegation, exact/all-site resampling, warm calls and eligibility refresh");
     puts("PASS broker discovery cache: 32 sites, bounded repeat suppression, evicted-site retry and new owner");
     puts("PASS broker admission: entry and discovery flags do not authorize raw notifications");
 }
 static void completed_result(const char *store,int nr,int checked) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct seccomp_data call={.nr=nr,.arch=AUDIT_ARCH_AARCH64,.instruction_pointer=(uintptr_t)result_return,
         .args={6,11,22,33,44,55}};
     if (nr==SYS_gettid) {
@@ -449,7 +442,7 @@ static void completed_result(const char *store,int nr,int checked) {
     assert(!md_fs_worker_error(worker)); md_broker_forget(broker,child);
     assert(!md_fs_worker_stop(worker)); md_broker_destroy(broker);
     md_task_registry_destroy(tasks); md_fd_origins_release(files);
-    assert(!close(source) && !close(fd) && !close(channel[0]) && descriptors()==before);
+    assert(!close(source) && !close(fd) && !close(channel[0]) && md_test_open_fds()==before);
     printf("PASS completed FD result: carrier=%d exact arguments, rejected replay, confirmed result and no FD leak\n",nr);
 }
 static unsigned native_provider_released;
@@ -492,6 +485,38 @@ static void proc_pin_error(struct md_filesystem *fs,const struct md_inode_bounda
         assert(out.error==error);
     }
 }
+static void socket_path_wait(struct md_filesystem *fs,int fd,int directory) {
+    struct md_fs_context context={.filesystem=fs,.task=*fs->actor,.actor=getpid(),.peer=getpid(),
+        .authenticated=1,.has_identity=1};
+    context.task.mounts=fs->mounts;
+    struct stat root;
+    assert(!md_inode_stat(fs->store,-1,"/",0,&root));
+    context.task.identity=md_identity_new(root.st_uid,root.st_gid);
+    struct md_fd_order holder={0};
+    assert(md_fd_order_begin(context.task.files,&holder,NULL)==1 && !md_fd_order_start(&holder));
+    char path[96],resolved[PATH_MAX];
+    snprintf(path,sizeof(path),"/proc/%d/fd/%d%s",getpid(),fd,directory ? "/entry-000" : "");
+    assert(!md_inode_symlink(fs->store,path,-1,"/pending-socket"));
+    struct md_fs_result result;
+    struct md_socket_path_wait *wait=NULL;
+    for (unsigned attempt=0;attempt<2;++attempt) {
+        md_fs_socket_destination(&context,"/pending-socket",&result,resolved,sizeof(resolved),&wait);
+        if (result.error!=MD_OPERATION_PENDING)
+            fprintf(stderr,"socket path: attempt=%u error=%d fd=%d delegated=%u\n",
+                attempt,result.error,result.fd,result.host_path);
+        assert(result.error==MD_OPERATION_PENDING && result.fd<0 && wait && !md_fs_socket_ready(wait));
+        if (!attempt) { md_fs_socket_cancel(wait); wait=NULL; }
+    }
+    assert(!md_inode_unlink(fs->store,-1,"/pending-socket",0));
+    assert(!md_fd_order_complete(&holder) && md_fs_socket_ready(wait));
+    md_fs_socket_destination(&context,"/pending-socket",&result,resolved,sizeof(resolved),&wait);
+    assert(!result.error && !wait && result.fd>=0 && fcntl(result.fd,F_GETFD)==FD_CLOEXEC);
+    struct stat expected,actual;
+    assert(!(directory ? fstatat(fd,"entry-000",&expected,0) : fstat(fd,&expected)));
+    assert(!fstat(result.fd,&actual));
+    assert(expected.st_ino==actual.st_ino && expected.st_dev==actual.st_dev && !close(result.fd));
+    md_identity_release(&context.task.identity);
+}
 static void managed_proc_pins(struct md_inode_store *store,struct md_task_registry *tasks,const char *native) {
     struct md_task_snapshot actor;
     assert(!md_task_registry_read(tasks,getpid(),0,&actor));
@@ -523,6 +548,7 @@ static void managed_proc_pins(struct md_inode_store *store,struct md_task_regist
         struct md_fd_origin_update update;
         assert(!md_fd_origins_prepare(actor.files,origin,FD_CLOEXEC,&update));
         md_fd_origins_finish(&update,opened.fd);
+        if (i!=SLOT_INODE) socket_path_wait(&fs,opened.fd,i==PIN_DIRECTORY);
 
         char path[96],data[256];
         snprintf(path,sizeof(path),"/proc/%d/fd/%d",getpid(),opened.fd);
@@ -600,7 +626,7 @@ static void managed_proc_pins(struct md_inode_store *store,struct md_task_regist
     md_task_snapshot_release(&actor);
 }
 void md_test_managed_proc_pins(const char *root) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char store[PATH_MAX],native[PATH_MAX];
     assert(strlen(root)+sizeof("/native")<=PATH_MAX && !mkdir(root,0700));
     snprintf(store,sizeof(store),"%s/store",root);
@@ -622,11 +648,11 @@ void md_test_managed_proc_pins(const char *root) {
     md_task_registry_destroy(tasks); md_fd_origins_release(resources.files);
     md_domain_release(resources.fs); md_identity_release(&id);
     md_inode_store_close(s);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS managed proc pins: names, mount identity, no extra watch events and stale descriptor rejection");
 }
 static void managed_proc_reads(const char *store,const char *native_path) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_identity id=md_identity_new(1000,1000);
     struct md_task_resources resources;
     struct md_task_registry *tasks=managed_proc_tasks(&id,&resources);
@@ -726,12 +752,12 @@ static void managed_proc_reads(const char *store,const char *native_path) {
     md_inode_store_close(s);
     failed_opens(store,0);
     failed_opens(store,1);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS managed proc observations: socket identity, descriptor reuse, credentials, busy table and typed provider fallback, no FD leak");
 }
 enum deferred_end { DEFERRED_REPLY, DEFERRED_SHUTDOWN, DEFERRED_REPLACE_QUEUED, DEFERRED_REPLACE_READY };
 static void deferred_operation_lifetime(const char *store,int xattr,enum deferred_end end) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     pid_t pid=getpid();
     struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
     struct md_fs_worker *worker=NULL;
@@ -801,11 +827,11 @@ static void deferred_operation_lifetime(const char *store,int xattr,enum deferre
     assert(!close(notification));
     md_task_registry_destroy(tasks); md_domain_release(resources.fs);
     md_fd_origins_release(resources.files); md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS broker deferred lifetime: xattr=%d end=%d continuation and both operand FDs released\n",xattr,end);
 }
 static void stopped_queued_entry(const char *store,int status,int admission) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     pid_t pid=getpid();
     struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
     struct md_fs_worker *worker=NULL;
@@ -931,7 +957,7 @@ static void stopped_queued_entry(const char *store,int status,int admission) {
     assert(!close(notification));
     md_task_registry_destroy(tasks); md_domain_release(resources.fs);
     md_fd_origins_release(resources.files); md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS stopped cooperative reservation: queued close retires without waiting for the stopped table owner or executing an effect");
 }
 static struct {
@@ -950,7 +976,8 @@ static void registration_control(pid_t pid,struct md_entry_channel *c) {
     if (registration.retained) return;
     if (registration.native && c->call.reserved==MD_ENTRY_BUFFER_CONTROL) {
         uint64_t args[6]={7,0,1,registration.native==2 ? (uint64_t)-1 : 0};
-        md_broker_entry_effect(registration.broker,c,SYS_epoll_pwait,args);
+        md_broker_entry_effect(c,SYS_epoll_pwait,args,registration.native==2);
+        assert(c->native_interruptible==(registration.native==2));
         assert(atomic_load(&c->control_awake)==(registration.native==1));
         return;
     }
@@ -1006,7 +1033,7 @@ static void *registration_publish(void *unused) {
     return NULL;
 }
 static void registration_retirement(const char *store,int control) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     int sockets[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,sockets));
     pid_t parent=getpid(),child=fork(); assert(child>=0);
     if (!child) {
@@ -1147,7 +1174,7 @@ static void registration_retirement(const char *store,int control) {
     close(registration.listener); close(sockets[0]);
     md_task_registry_destroy(tasks); md_domain_release(resources.fs);
     md_fd_origins_release(resources.files); md_identity_release(&identity);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS delegated retirement: published next request wakes after parked worker without another guest syscall");
 }
 static unsigned notification_attempts;

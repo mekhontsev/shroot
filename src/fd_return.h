@@ -13,7 +13,8 @@ struct md_fd_return {
     struct md_fd_delivery delivery;
     struct md_fd_table_observation *observation;
     struct md_fd_origin_update update;
-    int source, endpoint, number, offered, admission, checking, observation_directory, confirmed;
+    enum { MD_FD_RETURN_PENDING, MD_FD_RETURN_QUEUED, MD_FD_RETURN_DIRECT, MD_FD_RETURN_SINGLE } state;
+    int source, endpoint, number, admission, checking, observation_directory, confirmed;
     const int *vector;
     unsigned count;
     uint64_t request;
@@ -35,14 +36,16 @@ struct md_fd_return_publication {
     int directory;
     unsigned flags;
 };
-/* Without publication, ancillary delivery goes directly into application control
- * memory: the kernel owns partial-copy installation and cancellation only drains
- * unreceived rights. This mode does not publish origins. */
+/* Without publication, the destination does not require origin updates.
+ * SCM_RIGHTS delivery can use application control memory directly. */
 int md_fd_return_vector_begin(struct md_fd_return *, struct md_fd_origins *,
         const int *, unsigned, const struct md_fd_return_publication *, struct md_resource_wakeup *);
-/* Owner-loop progress only. ADMIT requests one atomic channel installation;
- * READY means the packet is queued for a single nonblocking task-local receive. */
+/* ADMIT means the table has no channel. Scalars admit one before the receive;
+ * vectors publish directly without changing future slot availability. READY means a packet
+ * is queued for a single nonblocking task-local receive. */
 int md_fd_return_progress(struct md_fd_return *, struct md_resource_wakeup *);
+/* On ADMIT, select direct ADDFD if the destination needs no receipt. */
+int md_fd_return_try_single(struct md_fd_return *);
 struct md_fd_channel_gate;
 int md_fd_return_install(struct md_fd_return *,const struct md_fd_channel_gate *);
 int md_fd_return_observed(struct md_fd_return *, const struct md_fd_channel_observation *);

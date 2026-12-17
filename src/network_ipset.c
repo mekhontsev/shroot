@@ -2,7 +2,6 @@
 #include "network_internal.h"
 #include "network_nft_attr.h"
 #include "network_filter_update.h"
-#include "network_forward.h"
 #include "guest_identity.h"
 #include <linux/netfilter/ipset/ip_set.h>
 #include <linux/netfilter/ipset/ip_set_hash.h>
@@ -51,12 +50,13 @@ static int set_header(struct md_network_message *o,const struct md_filter_set *s
     PUT(u8(o,IPSET_ATTR_FAMILY,s->ipset_family));
     PUT(u8(o,IPSET_ATTR_REVISION,s->ipset_revision)); return error;
 }
+static void add_prefix(struct md_filter_set *s,unsigned prefix) {
+    s->prefixes[prefix/64]|=UINT64_C(1)<<(prefix%64);
+}
 static void prefixes(struct md_filter_set *s) {
     memset(s->prefixes,0,sizeof(s->prefixes));
-    if (s->ipset_kind==SET_NET) for (size_t i=0;i<s->count;++i) {
-        unsigned prefix=s->elements[i].key[s->key_size-1];
-        s->prefixes[prefix/64]|=UINT64_C(1)<<(prefix%64);
-    }
+    if (s->ipset_kind==SET_NET) for (size_t i=0;i<s->count;++i)
+        add_prefix(s,s->elements[i].key[s->key_size-1]);
 }
 int md_ipset_matches(const struct md_filter_set *s,struct md_ip_address ip) {
     if (!s || s->ipset_family!=ip.family) return 0;
@@ -128,7 +128,7 @@ static int create(struct md_network_filter *f,const struct attribute *a,const ch
         && s->ipset_timeout==!!b[IPSET_ATTR_TIMEOUT].data && s->ipset_max==(max ? max : 65536) ? 0 : -EEXIST;
     unsigned index=0; while (md_ipset_find(f,NULL,index)) ++index;
     if (index>=IPSET_INVALID_ID || f->next_handle==UINT64_MAX) return -IPSET_ERR_MAX_SETS;
-    error=md_filter_reserve((void **)&f->sets,&f->set_capacity,f->set_count+1,sizeof(*s),256);
+    error=md_filter_reserve((void **)&f->sets,&f->set_capacity,f->set_count+1,sizeof(*s),MD_FILTER_OBJECT_MAX);
     if (error) return error;
     s=&f->sets[f->set_count++];
     *s=(struct md_filter_set){.handle=f->next_handle++,.key_size=(family==AF_INET ? 4U : 16U)+(k==SET_NET),
@@ -136,7 +136,8 @@ static int create(struct md_network_filter *f,const struct attribute *a,const ch
         .ipset_max=max ? max : 65536,.ipset_hashsize=hash ? hash : 1024,.ipset_timeout=!!b[IPSET_ATTR_TIMEOUT].data};
     strcpy(s->name,name); return 0;
 }
-static int element(struct md_filter_set *s,const struct attribute *a,unsigned command,int exist) {
+static int element(struct md_filter_set *s,const struct attribute *a,unsigned command,int exist,
+        struct md_filter_selection *removed) {
     struct attribute b[IPSET_ATTR_ADT_MAX+1],ip[IPSET_ATTR_IPADDR_MAX+1];
     int error=nested(a,BIT(IPSET_ATTR_IP)|BIT(IPSET_ATTR_CIDR)|BIT(IPSET_ATTR_TIMEOUT)
         |BIT(IPSET_ATTR_CADT_FLAGS)|BIT(IPSET_ATTR_CADT_LINENO),b,IPSET_ATTR_ADT_MAX+1);
@@ -159,21 +160,17 @@ static int element(struct md_filter_set *s,const struct attribute *a,unsigned co
     struct md_filter_element e={0}; memcpy(e.key,value.bytes,bytes);
     if (s->ipset_kind==SET_NET) e.key[bytes]=prefix;
     e.data[0]=!!(flags&IPSET_FLAG_NOMATCH);
-    size_t at=md_filter_set_position(s,e.key,0);
-    int found=at<s->count && !memcmp(s->elements[at].key,e.key,s->key_size);
-    if (command==IPSET_CMD_TEST) return found && !s->elements[at].data[0] ? 0 : -IPSET_ERR_EXIST;
-    if (command==IPSET_CMD_DEL) {
-        if (!found) return exist ? 0 : -IPSET_ERR_EXIST;
-        memmove(s->elements+at,s->elements+at+1,(s->count-at-1)*sizeof(e)); --s->count;
-    } else if (found) {
-        if (!exist) return -IPSET_ERR_EXIST;
-        s->elements[at]=e;
-    } else {
-        error=md_filter_reserve((void **)&s->elements,&s->capacity,s->count+1,sizeof(e),s->ipset_max<1024 ? s->ipset_max : 1024);
-        if (error) return error;
-        memmove(s->elements+at+1,s->elements+at,(s->count-at)*sizeof(e)); s->elements[at]=e; ++s->count;
+    if (command==IPSET_CMD_TEST) {
+        const struct md_filter_element *found=md_filter_set_lookup(s,e.key);
+        return found && !found->data[0] ? 0 : -IPSET_ERR_EXIST;
     }
-    return 0;
+    if (command==IPSET_CMD_DEL) {
+        error=md_filter_element_select(s,&e,removed);
+        return error==-ENOENT ? (exist ? 0 : -IPSET_ERR_EXIST) : error;
+    }
+    error=md_filter_set_put(s,&e,exist);
+    if (!error && s->ipset_kind==SET_NET) add_prefix(s,prefix);
+    return error==-EEXIST ? -IPSET_ERR_EXIST : error;
 }
 static int dispatch(struct md_network_filter *f,const struct nlmsghdr *h,uint32_t port,struct md_network_message *o) {
     unsigned command=NFNL_MSG_TYPE(h->nlmsg_type),protocol=0;
@@ -224,14 +221,16 @@ static int dispatch(struct md_network_filter *f,const struct nlmsghdr *h,uint32_
     }
     if (command==IPSET_CMD_DESTROY || command==IPSET_CMD_FLUSH) {
         if (name && !s) return command==IPSET_CMD_DESTROY && !(h->nlmsg_flags&NLM_F_EXCL) ? 0 : -ENOENT;
-        if (f) for (size_t i=0;i<f->set_count;) {
+        struct md_filter_selection removed={0};
+        if (f) for (size_t i=0;i<f->set_count;++i) {
             s=&f->sets[i];
-            if (!s->ipset_kind || (name && strcmp(s->name,name))) { ++i; continue; }
+            if (!s->ipset_kind || (name && strcmp(s->name,name))) continue;
             if (command==IPSET_CMD_DESTROY) {
                 if (references(f,s->handle)) return -IPSET_ERR_BUSY;
-                md_filter_set_delete(f,i);
-            } else { s->count=0; prefixes(s); ++i; }
+                md_filter_select(&removed,i);
+            } else { s->count=0; prefixes(s); }
         }
+        if (f && command==IPSET_CMD_DESTROY) md_filter_sets_delete(f,&removed);
         return 0;
     }
     if (command==IPSET_CMD_GET_BYINDEX) {
@@ -272,21 +271,25 @@ static int dispatch(struct md_network_filter *f,const struct nlmsghdr *h,uint32_
     }
     if (command!=IPSET_CMD_ADD && command!=IPSET_CMD_DEL && command!=IPSET_CMD_TEST) return -EOPNOTSUPP;
     if (a[IPSET_ATTR_DATA].data && a[IPSET_ATTR_ADT].data) return -EINVAL;
+    struct md_filter_selection removed={0};
     if (a[IPSET_ATTR_DATA].data) {
-        error=element(s,&a[IPSET_ATTR_DATA],command,exist);
-        if (!error && command!=IPSET_CMD_TEST) prefixes(s);
-        return error;
+        error=element(s,&a[IPSET_ATTR_DATA],command,exist,&removed);
+    } else {
+        if (command==IPSET_CMD_TEST || !a[IPSET_ATTR_ADT].data || a[IPSET_ATTR_ADT].flags!=NLA_F_NESTED) return -EINVAL;
+        struct md_netlink_cursor cursor={a[IPSET_ATTR_ADT].data,a[IPSET_ATTR_ADT].size};
+        struct md_netlink_attribute item;
+        while ((error=md_netlink_attribute_next(&cursor,&item))>0) {
+            if (item.type!=IPSET_ATTR_DATA) return -EINVAL;
+            struct attribute data={item.data,item.size,item.flags};
+            error=element(s,&data,command,exist,&removed);
+            if (error) return error;
+        }
     }
-    if (command==IPSET_CMD_TEST || !a[IPSET_ATTR_ADT].data || a[IPSET_ATTR_ADT].flags!=NLA_F_NESTED) return -EINVAL;
-    struct md_netlink_cursor cursor={a[IPSET_ATTR_ADT].data,a[IPSET_ATTR_ADT].size};
-    struct md_netlink_attribute item; int result;
-    while ((result=md_netlink_attribute_next(&cursor,&item))>0) {
-        if (item.type!=IPSET_ATTR_DATA) return -EINVAL;
-        struct attribute data={item.data,item.size,item.flags};
-        error=element(s,&data,command,exist); if (error) return error;
+    if (!error && command==IPSET_CMD_DEL) {
+        md_filter_elements_delete(s,&removed);
+        prefixes(s);
     }
-    if (!result) prefixes(s);
-    return result;
+    return error;
 }
 long md_network_ipset(struct md_network_namespace *n,const struct md_identity *identity,const void *data,size_t size,
         uint32_t port,int capped,void *reply,size_t capacity,const struct md_network_publication *publication) {
@@ -314,8 +317,7 @@ long md_network_ipset(struct md_network_namespace *n,const struct md_identity *i
     if (error) out.size=0;
     int encoded=md_network_message_done(&out,h,port,error,dump,capped);
     long result=encoded ? encoded : publication && out.size ? publication->publish(publication->context,out.data,out.size) : (long)out.size;
-    if (!error && result>=0 && writing) { next=md_network_filter_commit(n,next,update); update=NULL; }
-    md_network_forward_abort(update); md_network_filter_free(next);
+    if (writing) md_network_filter_finish(n,next,update,!error && result>=0);
     pthread_mutex_unlock(&n->fabric->lock); return result;
 }
 long md_ipset_sockopt(const struct md_network_filter *f,void *data,size_t size) {

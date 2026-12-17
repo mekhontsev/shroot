@@ -46,14 +46,14 @@ def main():
         '-Wl,--start-group', '-lc', '-lgcc', '-lgcc_eh', '-Wl,--end-group',
         str(gcc / 'crtend.o'), str(lib / 'crtn.o'), '-o', str(binary)], check=True)
     suite = Suite(args.output, args.build, executor=args.executor)
-    observer = Observer()
+    observer = None
     guest = ['--store', args.store, '--user', '0:0']
     prefix = [suite.runner, *guest]
     target = '/tmp/md-network-benchmark-' + suite.report['id']
     modes = {'native': ('native', suite.runner)} if not args.profile or 'native' in args.profile else {}
     groups = [['native']] if modes else []
-    created = False
     try:
+        observer = Observer()
         suite.upload(binary, suite.base + '/bench')
         suite.chmod('700', suite.base + '/bench')
         if args.reference:
@@ -70,60 +70,58 @@ def main():
                 group.append('reference-' + mode)
             groups.append(group)
         samples = {name: [] for name in modes}
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        created = True
-        # Keep reference pairs adjacent; reverse and rotate their order so
-        # neither build always follows the same warmup or idle interval.
-        for iteration in range(args.rounds):
-            offset = (iteration // 2) % len(groups)
-            order = [name for group in groups[offset:] + groups[:offset] for name in group]
-            sequence = order if iteration % 2 == 0 else list(reversed(order))
-            for name in sequence:
-                mode, runner = modes[name]
-                port = observer.allocate_port()
-                front = observer.allocate_port()
-                for sock in observer.reservations:
-                    sock.close()
-                observer.reservations.clear()
-                rules = ''
-                if mode in ('filtered', 'nat'):
-                    rules = 'add table ip bench\nadd chain ip bench output { type filter hook output priority 0; policy accept; }\n'
-                    rules += 'add rule ip bench output ct state invalid drop\n'
-                if mode == 'nat':
-                    rules += 'add chain ip bench translate { type nat hook output priority -100; policy accept; }\n'
-                    for protocol in ('tcp', 'udp'):
-                        rules += f'add rule ip bench translate {protocol} dport {front} dnat to 127.0.0.1:{port}\n'
-                command = [suite.base + '/bench', str(port), str(front if mode == 'nat' else port)]
-                if mode != 'native':
-                    command[0] = target + '/bench'
-                    script = ('printf %s ' + shlex.quote(rules) + ' | nft -f -\n' if rules else '')
-                    script += 'exec ' + shlex.join(command)
-                    command = [runner, *guest, '--network', 'host' if mode == 'host' else 'routed',
-                        '--bind-ro', suite.base, target, '--deadline-seconds', '90', '--', '/bin/sh', '-ec', script]
-                with observe_suite_cpu(suite) as cpu_conditions:
-                    output = suite.command([suite.base + '/bench', '--time', *command], timeout=110)
-                result = json.loads(next(line.removeprefix('NETWORK_BENCH ') for line in output.splitlines()
-                                         if line.startswith('NETWORK_BENCH ')))
-                cpu = next(line.split()[1:] for line in output.splitlines() if line.startswith('NETWORK_CPU '))
-                result['lifecycleCpuSeconds'] = sum(map(float, cpu))
-                result['cpu'] = cpu_conditions
-                result['round'] = iteration
-                samples[name].append(result)
-        suite.report['samples'] = samples
-        suite.report['medians'] = {mode: {
-            'tcpSeconds': statistics.median(row['tcp']['seconds'] for row in rows),
-            'udpSeconds': statistics.median(row['udp']['seconds'] for row in rows),
-            'lifecycleCpuSeconds': statistics.median(row['lifecycleCpuSeconds'] for row in rows),
-            'applicationCpuSeconds': statistics.median(row['tcp']['applicationCpuSeconds'] +
-                                                      row['udp']['applicationCpuSeconds'] for row in rows)
-        } for mode, rows in samples.items()}
-        print(json.dumps(suite.report['medians'], indent=2))
+        with suite.guest_directories(prefix, target):
+            # Keep reference pairs adjacent; reverse and rotate their order so
+            # neither build always follows the same warmup or idle interval.
+            for iteration in range(args.rounds):
+                offset = (iteration // 2) % len(groups)
+                order = [name for group in groups[offset:] + groups[:offset] for name in group]
+                sequence = order if iteration % 2 == 0 else list(reversed(order))
+                for name in sequence:
+                    mode, runner = modes[name]
+                    port = observer.allocate_port()
+                    front = observer.allocate_port()
+                    for sock in observer.reservations:
+                        sock.close()
+                    observer.reservations.clear()
+                    rules = ''
+                    if mode in ('filtered', 'nat'):
+                        rules = 'add table ip bench\nadd chain ip bench output { type filter hook output priority 0; policy accept; }\n'
+                        rules += 'add rule ip bench output ct state invalid drop\n'
+                    if mode == 'nat':
+                        rules += 'add chain ip bench translate { type nat hook output priority -100; policy accept; }\n'
+                        for protocol in ('tcp', 'udp'):
+                            rules += f'add rule ip bench translate {protocol} dport {front} dnat to 127.0.0.1:{port}\n'
+                    command = [suite.base + '/bench', str(port), str(front if mode == 'nat' else port)]
+                    if mode != 'native':
+                        command[0] = target + '/bench'
+                        script = ('printf %s ' + shlex.quote(rules) + ' | nft -f -\n' if rules else '')
+                        script += 'exec ' + shlex.join(command)
+                        command = [runner, *guest, '--network', 'host' if mode == 'host' else 'routed',
+                            '--bind-ro', suite.base, target, '--deadline-seconds', '90', '--', '/bin/sh', '-ec', script]
+                    with observe_suite_cpu(suite) as cpu_conditions:
+                        output = suite.command([suite.base + '/bench', '--time', *command], timeout=110)
+                    result = json.loads(next(line.removeprefix('NETWORK_BENCH ') for line in output.splitlines()
+                                             if line.startswith('NETWORK_BENCH ')))
+                    cpu = next(line.split()[1:] for line in output.splitlines() if line.startswith('NETWORK_CPU '))
+                    result['lifecycleCpuSeconds'] = sum(map(float, cpu))
+                    result['cpu'] = cpu_conditions
+                    result['round'] = iteration
+                    samples[name].append(result)
+            suite.report['samples'] = samples
+            suite.report['medians'] = {mode: {
+                'tcpSeconds': statistics.median(row['tcp']['seconds'] for row in rows),
+                'udpSeconds': statistics.median(row['udp']['seconds'] for row in rows),
+                'lifecycleCpuSeconds': statistics.median(row['lifecycleCpuSeconds'] for row in rows),
+                'applicationCpuSeconds': statistics.median(row['tcp']['applicationCpuSeconds'] +
+                                                          row['udp']['applicationCpuSeconds'] for row in rows)
+            } for mode, rows in samples.items()}
+            print(json.dumps(suite.report['medians'], indent=2))
         suite.report['passed'] = True
     finally:
-        observer.close()
         try:
-            if created:
-                suite.command(prefix + ['--', '/bin/rmdir', target])
+            if observer:
+                observer.close()
         finally:
             suite.finish()
 

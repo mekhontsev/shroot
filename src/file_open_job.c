@@ -54,7 +54,10 @@ int md_open_job_start(struct md_open_job *job, int pin, int flags, struct md_ope
         struct md_fs_rights rights={0};
         result.error=r<0 ? (int)r : 0;
         if (!result.error) { rights.count=1; rights.fd[0]=(int)r; }
-        long sent=md_fs_send(pair[1],&result,sizeof(result),&rights);
+        /* Interruption of the open is a result; interruption of its private
+         * packet transport must not lose that result or repeat the open. */
+        long sent;
+        do { sent=md_fs_send(pair[1],&result,sizeof(result),&rights); } while (sent==-EINTR);
         RAW1(exit_group,sent==sizeof(result) ? 0 : 125);
         __builtin_unreachable();
     }
@@ -84,8 +87,10 @@ int md_open_job_finish(struct md_open_job *job, int status,struct md_open_observ
     if (!job->cancelled) {
         struct md_fs_rights rights={0};
         struct open_result reply={0};
-        long received=md_fs_receive(job->channel,&reply,sizeof(reply),&rights);
+        long received;
+        do { received=md_fs_receive(job->channel,&reply,sizeof(reply),&rights); } while (received==-EINTR);
         if (!WIFEXITED(status) || WEXITSTATUS(status)) result=-EIO;
+        else if (received<0) result=(int)received;
         else if (received!=sizeof(reply) || reply.error>0 || reply.error < -4095
                 || reply.observation.initial_reader>1
                 || rights.count!=(unsigned)!reply.error) result=-EPROTO;

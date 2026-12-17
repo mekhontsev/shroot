@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fuse_view_internal.h"
+#include "private_tree.h"
 #include "fuse_peer.h"
 #include "fuse_device.h"
 #include "fuse_xattr.h"
@@ -78,7 +79,7 @@ void md_fuse_view_release(void *context) {
     for (unsigned i=0;i<NODE_BUCKETS;++i) while (v->names[i]) {
         struct fuse_name *n=v->names[i]; v->names[i]=n->next; free(n);
     }
-    md_fuse_session_release(v->session);
+    md_fuse_session_destroy(v->session);
     md_user_namespace_release(v->user_namespace); md_pid_namespace_release(v->pid_namespace);
     if (v->root>=0) md_temporary_directory_release(v->root);
     free(v->type); free(v->source);
@@ -94,19 +95,26 @@ static int64_t lease_deadline(int64_t started,uint64_t seconds,uint32_t nanos) {
 static void attributes_store(struct fuse_view *v,struct fuse_node *node,const struct stat *st,
         uint64_t epoch,int64_t started,uint64_t seconds,uint32_t nanos) {
     pthread_mutex_lock(&v->lock);
-    node->attributes=*st; node->attributes_epoch=epoch;
-    node->attributes_until=epoch==v->name_epoch ? lease_deadline(started,seconds,nanos) : 0;
+    node->attributes=*st;
+    node->attributes_until=epoch==v->lease_epoch ? lease_deadline(started,seconds,nanos) : 0;
     pthread_mutex_unlock(&v->lock);
+}
+static int lease_valid(int64_t until) {
+    if (!until) return 0;
+    int64_t now=md_event_now(); return now>0 && now<until;
+}
+static int attributes_locked(struct fuse_node *node,struct stat *out) {
+    int valid=lease_valid(node->attributes_until);
+    if (valid) *out=node->attributes;
+    return valid;
 }
 static int attributes_cached(struct fuse_view *v,struct fuse_node *node,struct stat *out) {
     pthread_mutex_lock(&v->lock);
-    int valid=node->attributes_epoch==v->name_epoch && node->attributes_until>0;
-    if (valid) { int64_t now=md_event_now(); valid=now>0 && now<node->attributes_until; }
-    if (valid) *out=node->attributes;
+    int valid=attributes_locked(node,out);
     pthread_mutex_unlock(&v->lock); return valid;
 }
 static void lease_begin(struct fuse_view *v,uint64_t *epoch,int64_t *started) {
-    pthread_mutex_lock(&v->lock); *epoch=v->name_epoch; pthread_mutex_unlock(&v->lock);
+    pthread_mutex_lock(&v->lock); *epoch=v->lease_epoch; pthread_mutex_unlock(&v->lock);
     *started=md_event_now();
 }
 static struct fuse_node *node_fd(struct fuse_view *v,int fd) {
@@ -145,6 +153,7 @@ static void name_unindex(struct fuse_view *v,struct fuse_name *d) {
     *at=d->node_next; d->node_next=NULL;
 }
 static void name_move(struct fuse_view *v,struct fuse_name *d,struct fuse_node *parent,const char *name) {
+    d->valid_until=0;
     name_unindex(v,d); d->parent=parent; strcpy(d->name,name); name_insert(v,d);
 }
 int md_fuse_view_watch(struct md_provider_tree *tree,struct md_inode_store *store,
@@ -178,7 +187,10 @@ void md_fuse_name_release(struct fuse_view *v,struct fuse_name *d) {
 }
 static void node_event(struct fuse_view *v,struct fuse_node *node,unsigned mask,unsigned cookie,
         const char *name,int unlinked) {
-    if (mask&(IN_MODIFY|IN_ATTRIB|IN_CREATE|IN_DELETE|IN_MOVED_FROM|IN_MOVED_TO)) ++v->name_epoch;
+    if (mask&(IN_MODIFY|IN_ATTRIB|IN_CREATE|IN_DELETE|IN_MOVED_FROM|IN_MOVED_TO|IN_MOVE_SELF)) {
+        ++v->lease_epoch;
+        if (node) node->attributes_until=0;
+    }
     if (node) md_watch_source_emit(v->events,node->carrier.st_ino,mask,cookie,name,unlinked);
 }
 static void named_event(struct fuse_view *v,struct fuse_node *node,struct fuse_node *parent,
@@ -214,7 +226,7 @@ int md_fuse_node_write_begin(struct fuse_view *v,struct fuse_node *node,
         : state==MD_RESOURCE_ORDER_RUNNING ? 0 : md_resource_order_start(turn);
 }
 void md_fuse_node_write_end(struct md_resource_order *turn) {
-    if (turn->queue && md_resource_order_cancel(turn)==1) md_resource_order_complete(turn);
+    md_resource_order_release(turn);
 }
 void md_fuse_file_event(struct fuse_view *v,struct fuse_node *node,struct fuse_name *name,unsigned mask) {
     pthread_mutex_lock(&v->lock);
@@ -237,7 +249,7 @@ static int view_notification(void *context,unsigned code,const void *data,size_t
         /* Existing shared pages cannot be discarded without a guest fault
          * service. Do not acknowledge a data invalidation we cannot honor. */
         int error=n && n->mapping && in.off>=0 ? -EOPNOTSUPP : 0;
-        if (n) { ++n->changes; ++v->name_epoch; }
+        if (n) { md_fuse_node_changed(v,n); n->attributes_until=0; ++v->lease_epoch; }
         pthread_mutex_unlock(&v->lock); return n ? error : -ENOENT;
     }
     if (code==FUSE_NOTIFY_INVAL_ENTRY) {
@@ -258,9 +270,11 @@ static int view_notification(void *context,unsigned code,const void *data,size_t
     while (n && n->id!=parent) n=n->id_next;
     int error=!n ? -ENOENT : !S_ISDIR(n->type) ? -ENOTDIR : 0;
     if (!error) {
-        ++v->name_epoch;
+        ++v->lease_epoch; n->attributes_until=0;
         struct fuse_name *d=name_find(v,n,name);
+        if (d) d->valid_until=0;
         if (d && (!child || d->node->id==child)) {
+            d->node->attributes_until=0;
             if (code==FUSE_NOTIFY_DELETE) {
                 named_event(v,d->node,n,name,IN_DELETE,0,0);
                 if (d->node->attributes.st_nlink) --d->node->attributes.st_nlink;
@@ -274,7 +288,7 @@ static int view_notification(void *context,unsigned code,const void *data,size_t
     }
     pthread_mutex_unlock(&v->lock); return error;
 }
-int md_fuse_view_attributes(struct fuse_view *v,const struct fuse_attr *a,struct stat *st) {
+static int attributes(struct fuse_view *v,const struct fuse_attr *a,struct stat *st) {
     mode_t type=a->mode&S_IFMT;
     if ((type!=S_IFREG && type!=S_IFDIR && type!=S_IFLNK) || a->size>INT64_MAX
             || a->atime>INT64_MAX || a->mtime>INT64_MAX || a->ctime>INT64_MAX
@@ -283,10 +297,18 @@ int md_fuse_view_attributes(struct fuse_view *v,const struct fuse_attr *a,struct
     uint32_t uid=md_user_namespace_into(v->user_namespace,0,a->uid);
     uint32_t gid=md_user_namespace_into(v->user_namespace,1,a->gid);
     if (uid==UINT32_MAX || gid==UINT32_MAX) return -EOVERFLOW;
-    *st=(struct stat){.st_dev=v->device,.st_ino=a->ino,.st_mode=a->mode,.st_nlink=a->nlink,.st_uid=uid,.st_gid=gid,
+    if (st) *st=(struct stat){.st_dev=v->device,.st_ino=a->ino,.st_mode=a->mode,.st_nlink=a->nlink,.st_uid=uid,.st_gid=gid,
         .st_size=a->size,.st_blocks=a->blocks,.st_blksize=a->blksize,.st_rdev=a->rdev,
         .st_atim={a->atime,a->atimensec},.st_mtim={a->mtime,a->mtimensec},.st_ctim={a->ctime,a->ctimensec}};
     return 0;
+}
+int md_fuse_node_attributes(struct fuse_view *v,const struct fuse_node *node,long size,
+        const struct fuse_attr_out *reply,struct stat *st) {
+    if (size<0) return (int)size;
+    if (size!=sizeof(*reply)) return -EPROTO;
+    int error=attributes(v,&reply->attr,st);
+    if (error) return error;
+    return (reply->attr.mode&S_IFMT)==node->type ? 0 : -EIO;
 }
 static void node_insert(struct fuse_view *v,struct fuse_node *n) {
     unsigned key=bucket(n->id); n->id_next=v->by_id[key]; v->by_id[key]=n;
@@ -299,7 +321,7 @@ int md_fuse_node_open(struct fuse_view *v,struct fuse_node *n,int flags) {
 static int node_publish(struct fuse_view *v,struct fuse_node *parent,const char *name,
         const struct fuse_entry_out *entry,const char *link,uint64_t epoch,int64_t started,struct fuse_node **out) {
     struct stat st;
-    int error=md_fuse_view_attributes(v,&entry->attr,&st);
+    int error=attributes(v,&entry->attr,&st);
     if (error) return error;
     if (!entry->nodeid || entry->nodeid==FUSE_ROOT_ID) return -EIO;
     pthread_mutex_lock(&v->lock);
@@ -318,30 +340,20 @@ static int node_publish(struct fuse_view *v,struct fuse_node *parent,const char 
         if (!n) error=-ENOMEM;
         else {
             snprintf(n->carrier_name,sizeof(n->carrier_name),"node-%u",v->count);
-            const char *carrier=n->carrier_name;
             n->id=entry->nodeid; n->generation=entry->generation; n->type=st.st_mode&S_IFMT;
-            if (S_ISDIR(st.st_mode)) error=mkdirat(v->root,carrier,0700) ? -errno : 0;
-            else if (S_ISLNK(st.st_mode)) error=!link ? -EINVAL : symlinkat(link,v->root,carrier) ? -errno : 0;
-            else {
-                int fd=openat(v->root,carrier,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
-                if (fd<0) error=-errno; else close(fd);
-            }
-            if (!error && fstatat(v->root,carrier,&n->carrier,AT_SYMLINK_NOFOLLOW)) error=-errno;
-            if (error) {
-                unlinkat(v->root,carrier,S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0); free(n); n=NULL;
-            } else node_insert(v,n);
+            error=md_private_carrier(v->root,n->carrier_name,n->type,link,&n->carrier);
+            if (error) { free(n); n=NULL; } else node_insert(v,n);
         }
     }
     if (!error && n->lookups==UINT64_MAX) error=-EOVERFLOW;
     if (!error) {
         ++n->lookups; n->attributes=st; d->node=n;
-        d->epoch=epoch; d->valid_until=0;
+        d->valid_until=0;
         /* Start each independent lease at submission: an invalidated or slow
          * reply cannot revive it. Symlink targets are never leased. */
-        if (epoch==v->name_epoch && !S_ISLNK(st.st_mode))
+        if (epoch==v->lease_epoch && !S_ISLNK(st.st_mode))
             d->valid_until=lease_deadline(started,entry->entry_valid,entry->entry_valid_nsec);
-        n->attributes_epoch=epoch;
-        n->attributes_until=epoch==v->name_epoch
+        n->attributes_until=epoch==v->lease_epoch
             ? lease_deadline(started,entry->attr_valid,entry->attr_valid_nsec) : 0;
         if (st.st_nlink) n->deleted=0;
         if (fresh_name) name_insert(v,d);
@@ -428,10 +440,7 @@ static struct fuse_node *lookup_cached(struct fuse_view *v,struct fuse_node *par
     struct fuse_node *node=NULL;
     pthread_mutex_lock(&v->lock);
     struct fuse_name *d=name_find(v,parent,name);
-    if (d && d->epoch==v->name_epoch && d->valid_until>0) {
-        int64_t now=md_event_now();
-        if (now>0 && now<d->valid_until) node=d->node;
-    }
+    if (d && lease_valid(d->valid_until)) node=d->node;
     pthread_mutex_unlock(&v->lock); return node;
 }
 static int lookup_complete(struct md_provider_lookup *base) {
@@ -443,7 +452,7 @@ static int lookup_complete(struct md_provider_lookup *base) {
         long n=md_fuse_request_result(p->request,&response,sizeof(response));
         if (n<0) return n;
         struct stat st;
-        int error=n!=sizeof(response) ? -EPROTO : md_fuse_view_attributes(v,&response.attr,&st);
+        int error=md_fuse_node_attributes(v,p->parent,n,&response,&st);
         if (!error && !S_ISDIR(st.st_mode)) error=-ENOTDIR;
         if (!error) error=md_file_permissions(&st,X_OK,&p->identity);
         if (error) return error;
@@ -554,7 +563,7 @@ static int view_source(struct md_filesystem *fs,struct md_fuse_mount mount,struc
     struct md_fuse_options options=mount.options;
     struct fuse_view *v=calloc(1,sizeof(*v)); if (!v) return -ENOMEM;
     error=pthread_mutex_init(&v->lock,NULL); if (error) { free(v); return -error; }
-    atomic_init(&v->references,1); atomic_init(&v->no_flush,0); v->root=-1; v->name_epoch=1;
+    atomic_init(&v->references,1); atomic_init(&v->no_flush,0); v->root=-1; v->lease_epoch=1;
     v->type=strdup(mount.type); v->source=strdup(*mount.source ? mount.source : "none");
     if (!v->type || !v->source) { md_fuse_view_release(v); return -ENOMEM; }
     /* A superblock has its own public device identity. Carriers only locate
@@ -608,7 +617,7 @@ int md_fuse_view_source(struct md_filesystem *fs,const struct md_fs_request *q,s
     if (!connection) return -EINVAL;
     struct md_fuse_mount mount;
     int error=md_fuse_mount_parse(q->value,q->value_size,&mount);
-    return error ? error : view_source(fs,mount,connection,NULL,q->actor,md_fs_mount_flags(q->flags),out);
+    return error ? error : view_source(fs,mount,connection,NULL,q->actor,0,out);
 }
 
 int md_fuse_external_source(struct md_filesystem *fs,const char *endpoint,struct md_mount_source *out) {
@@ -630,7 +639,7 @@ struct view_operation {
     char *image_path;
     struct fuse_attr attributes;
     uint64_t image_handle,image_changes;
-    unsigned image_flags;
+    enum md_fuse_image_use image_use;
     int executable,image_opened,access_checked;
     struct md_identity identity;
     unsigned opcode;
@@ -687,7 +696,7 @@ static void operation_abandoned(void *context,int error,const void *data,size_t 
             struct fuse_open_out open; memcpy(&open,data,sizeof(open));
             if ((p->open_flags&O_TRUNC) && !p->truncated) {
                 pthread_mutex_lock(&p->view->lock);
-                p->node->attributes.st_size=0; ++p->node->changes;
+                p->node->attributes.st_size=0; md_fuse_node_changed(p->view,p->node);
                 (void)md_fuse_mapping_resize(p->node->mapping,0);
                 node_event(p->view,p->node,IN_MODIFY,0,NULL,0);
                 named_event(p->view,p->node,p->parent,p->name,IN_MODIFY,0,0);
@@ -705,9 +714,9 @@ static void operation_abandoned(void *context,int error,const void *data,size_t 
             if (!p->entry_registered) forget_node(p->view,&p->identity,0,entry.nodeid,NULL);
         } else if (!p->mutation && p->opcode==FUSE_SETATTR && size==sizeof(struct fuse_attr_out)) {
             struct fuse_attr_out attr; struct stat st; memcpy(&attr,data,size);
-            if (!md_fuse_view_attributes(p->view,&attr.attr,&st)) {
+            if (!md_fuse_node_attributes(p->view,p->node,size,&attr,&st)) {
                 pthread_mutex_lock(&p->view->lock);
-                p->node->attributes=st; ++p->node->changes;
+                p->node->attributes=st; md_fuse_node_changed(p->view,p->node);
                 (void)md_fuse_mapping_resize(p->node->mapping,st.st_size);
                 node_event(p->view,p->node,IN_MODIFY,0,NULL,0);
                 named_event(p->view,p->node,p->parent,p->name,IN_MODIFY,0,0);
@@ -878,9 +887,8 @@ static void mutation_resume(struct view_operation *p,struct md_filesystem *fs,
         if (n==MD_OPERATION_PENDING) goto pending;
         if (n<0) { out->error=n; return; }
         struct fuse_node *node=check_node(p,p->checking-1); struct stat st;
-        out->error=n!=sizeof(result) ? -EPROTO : md_fuse_view_attributes(v,&result.attr,&st);
+        out->error=md_fuse_node_attributes(v,node,n,&result,&st);
         if (out->error) return;
-        if ((st.st_mode&S_IFMT)!=node->type) { out->error=-EIO; return; }
         attributes_store(v,node,&st,0,0,0,0);
         p->checked|=1U<<(p->checking-1); p->checking=0;
         md_fuse_request_release(p->request); p->request=NULL;
@@ -912,10 +920,9 @@ static void mutation_resume(struct view_operation *p,struct md_filesystem *fs,
     if (opcode==FUSE_SETATTR) {
         struct fuse_attr_out attr; struct stat st;
         n=md_fuse_request_result(p->request,&attr,sizeof(attr));
-        out->error=n!=sizeof(attr) ? -EPROTO : md_fuse_view_attributes(v,&attr.attr,&st);
-        if (!out->error && (st.st_mode&S_IFMT)!=p->node->type) out->error=-EIO;
+        out->error=md_fuse_node_attributes(v,p->node,n,&attr,&st);
         if (!out->error) { pthread_mutex_lock(&v->lock);
-            p->node->attributes=st; ++p->node->changes;
+            p->node->attributes=st; md_fuse_node_changed(v,p->node);
             node_event(v,p->node,IN_ATTRIB|(S_ISDIR(p->node->type) ? IN_ISDIR : 0),0,NULL,0);
             named_event(v,p->node,p->parent,p->name,IN_ATTRIB,0,0);
             pthread_mutex_unlock(&v->lock); }
@@ -1028,10 +1035,8 @@ static void operation_attributes(struct view_operation *p,struct md_filesystem *
 }
 static void publish_image(struct view_operation *p,int fd,struct md_fs_result *out,
         const struct md_fs_output *output) {
-    pthread_mutex_lock(&p->view->lock);
-    if (p->image_changes!=p->node->changes) out->error=-EAGAIN;
-    pthread_mutex_unlock(&p->view->lock);
-    if (!out->error && p->base.request.operation==MD_FS_OPEN_IMAGE) {
+    if (fd<0) { out->error=fd; return; }
+    if (p->base.request.operation==MD_FS_OPEN_IMAGE) {
         if (!output->data || output->capacity<sizeof(struct md_image_identity)) out->error=-ERANGE;
         else {
             struct md_image_identity *identity=output->data;
@@ -1056,8 +1061,7 @@ static void operation_resume(struct md_fs_continuation *base,struct md_filesyste
             if (fd==MD_OPERATION_PENDING) *output->continuation=base;
             return;
         }
-        if (!(p->image_flags&FOPEN_DIRECT_IO))
-            out->error=md_fuse_snapshot_store(p->view,p->node,&p->attributes,p->image_changes,fd);
+        fd=md_fuse_snapshot_commit(p->view,p->node,&p->attributes,p->image_changes,p->image_use,fd);
         publish_image(p,fd,out,output);
         return;
     }
@@ -1095,7 +1099,9 @@ static void operation_resume(struct md_fs_continuation *base,struct md_filesyste
             if (p->opcode==FUSE_GETATTR) {
                 struct stat st;
                 if (!p->executable && attributes_cached(p->view,p->node,&st)) {
-                    operation_attributes(p,fs,out,output,&st,NULL); return;
+                    out->error=md_fuse_session_access(p->view->session,&p->identity);
+                    if (!out->error) operation_attributes(p,fs,out,output,&st,NULL);
+                    return;
                 }
                 lease_begin(p->view,&p->epoch,&p->started);
                 input=&getattr; size=sizeof(getattr); capacity=sizeof(struct fuse_attr_out);
@@ -1142,15 +1148,14 @@ static void operation_resume(struct md_fs_continuation *base,struct md_filesyste
     if (n<0) { out->error=n==-ENOSYS && p->opcode==FUSE_ACCESS ? 0 : (int)n; return; }
     if (p->opcode==FUSE_GETATTR || p->opcode==FUSE_SETATTR) {
         struct stat st;
-        out->error=n!=sizeof(response.attr) ? -EPROTO : md_fuse_view_attributes(p->view,&response.attr.attr,&st);
-        if (!out->error && (st.st_mode&S_IFMT)!=p->node->type) out->error=-EIO;
+        out->error=md_fuse_node_attributes(p->view,p->node,n,&response.attr,&st);
         if (!out->error) {
             attributes_store(p->view,p->node,&st,p->opcode==FUSE_GETATTR ? p->epoch : 0,
                 p->started,response.attr.attr_valid,response.attr.attr_valid_nsec);
             if (p->opcode==FUSE_SETATTR) {
                 p->completed=1;
                 pthread_mutex_lock(&p->view->lock);
-                ++p->node->changes;
+                md_fuse_node_changed(p->view,p->node);
                 out->error=md_fuse_mapping_resize(p->node->mapping,st.st_size);
                 pthread_mutex_unlock(&p->view->lock);
                 struct fuse_name *name=md_fuse_name_retain(p->view,p->node,p->parent,p->name);
@@ -1164,7 +1169,7 @@ static void operation_resume(struct md_fs_continuation *base,struct md_filesyste
         if (n!=sizeof(response.open)) out->error=-EPROTO;
         else if (p->opcode==FUSE_OPEN && (p->open_flags&O_TRUNC) && !p->truncated) {
             pthread_mutex_lock(&p->view->lock);
-            p->node->attributes.st_size=0; ++p->node->changes;
+            p->node->attributes.st_size=0; md_fuse_node_changed(p->view,p->node);
             out->error=md_fuse_mapping_resize(p->node->mapping,0);
             node_event(p->view,p->node,IN_MODIFY,0,NULL,0);
             named_event(p->view,p->node,p->parent,p->name,IN_MODIFY,0,0);
@@ -1174,15 +1179,14 @@ static void operation_resume(struct md_fs_continuation *base,struct md_filesyste
         }
         else if (p->executable) {
             p->image_handle=response.open.fh; p->image_opened=1; p->opcode=0;
-            p->image_flags=response.open.open_flags;
-            p->image_changes=md_fuse_snapshot_open(p->view,p->node,p->image_flags);
+            p->image_use=(response.open.open_flags&FOPEN_DIRECT_IO) ? MD_FUSE_UNCACHED : MD_FUSE_IMMUTABLE;
+            p->image_changes=md_fuse_snapshot_open(p->view,p->node,response.open.open_flags);
             md_fuse_request_release(p->request); p->request=NULL;
-            int fd=(p->image_flags&FOPEN_DIRECT_IO) ? -ENOENT
-                : md_fuse_snapshot_get(p->view,p->node,&p->attributes,p->image_changes);
+            int fd=md_fuse_snapshot_get(p->view,p->node,&p->attributes,p->image_changes,p->image_use);
             if (fd>=0) { publish_image(p,fd,out,output); return; }
             if (fd!=-ENOENT) { out->error=fd; return; }
-            out->error=md_fuse_image_new(p->view->session,&p->identity,md_fuse_view_pid(p->view,q->actor),
-                p->node->id,p->image_handle,&p->attributes,&p->image);
+            out->error=md_fuse_image_new(p->view,&p->identity,md_fuse_view_pid(p->view,q->actor),
+                p->node,p->image_handle,&p->attributes,&p->image);
             if (!out->error) operation_resume(base,fs,out,output);
         } else out->error=publish_file(p,out,output,&response.open);
     } else if (p->opcode==FUSE_STATFS) {
@@ -1232,6 +1236,15 @@ int md_fs_fuse_operation(struct md_filesystem *fs,const struct md_fs_request *q,
     }
     pthread_mutex_lock(&v->lock);
     struct fuse_node *n=a->fd<0 ? NULL : node_fd(v,a->fd);
+    if (n && (q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT)) {
+        struct stat st;
+        if (attributes_locked(n,&st)) {
+            pthread_mutex_unlock(&v->lock);
+            out->error=md_fuse_session_admit(v->session,fs->store->identity);
+            if (!out->error) { md_fs_stat_info(&st,&out->info); out->info.mount_id=a->mount->id; }
+            return 1;
+        }
+    }
     struct fuse_node *parent=a->parent<0 ? NULL : node_fd(v,a->parent);
     struct fuse_node *destination=b && b->parent>=0 ? node_fd(v,b->parent) : NULL;
     struct fuse_node *replaced=b && b->fd>=0 ? node_fd(v,b->fd) : NULL;

@@ -81,7 +81,7 @@ long md_epoll_call(long nr,const unsigned long *a) {
                 : md_write_memory(output,f->events,size);
         }
         if (park) parked=f->park;
-        struct md_adapter_input reply=md_guest_buffer_start(MD_BUFFER_EPOLL_WAIT,
+        struct md_adapter_input reply=md_guest_buffer_start(MD_BUFFER_READINESS_WAIT,
             park ? (uintptr_t)&parked : (uintptr_t)copied,result);
         result=reply.value;
         f=reply.buffer;

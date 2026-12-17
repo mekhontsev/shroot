@@ -100,6 +100,9 @@ struct md_entry_channel {
     uintptr_t instruction_pointer;
     _Alignas(64) uint64_t receipt;
     enum md_entry_outcome outcome;
+    /* A control owner can issue a nonblocking probe of an otherwise
+     * interruptible syscall. Publish its decision with the native offer. */
+    unsigned native_interruptible;
     int64_t result;
     uintptr_t result_extra;
     _Alignas(64) struct md_entry_native native;
@@ -140,8 +143,7 @@ struct md_entry_channel {
 };
 static inline int md_entry_view_descriptor(const struct md_entry_channel *c) {
     unsigned lease=atomic_load_explicit(&c->descriptor.descriptor,memory_order_acquire);
-    if (!lease || lease==MD_FD_VIEW_UNTRACKED) return -1;
-    if (lease!=MD_FD_VIEW_RESULT) return (int)(lease-1);
+    if (lease!=MD_FD_VIEW_RESULT) return lease && lease-1<=INT32_MAX ? (int)(lease-1) : -1;
     if (atomic_load_explicit(&c->native.state,memory_order_acquire)!=MD_NATIVE_DONE
             || c->native.number!=SYS_openat || c->native.result<0 || c->native.result>INT32_MAX) return -1;
     return (int)c->native.result;

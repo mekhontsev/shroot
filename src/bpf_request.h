@@ -23,4 +23,13 @@ static inline int md_bpf_element(unsigned command) {
 static inline int md_bpf_program_type(unsigned type) {
     return type==BPF_PROG_TYPE_CGROUP_DEVICE || type==BPF_PROG_TYPE_CGROUP_SKB;
 }
+static inline int md_bpf_name_valid(const char *name) {
+    for (unsigned i=0;i<BPF_OBJ_NAME_LEN;++i) {
+        char c=name[i];
+        if (!c) return 1;
+        if (!((c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9')
+                || c=='_' || c=='.')) return 0;
+    }
+    return 0;
+}
 #endif

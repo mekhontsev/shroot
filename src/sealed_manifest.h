@@ -1,18 +1,21 @@
 #ifndef MD_SEALED_MANIFEST_H
 #define MD_SEALED_MANIFEST_H
+#include "fd_identity.h"
 #include <stddef.h>
-#include <stdint.h>
-#include <sys/stat.h>
 
-struct md_fd_identity { uint64_t device, inode; };
-static inline struct md_fd_identity md_fd_identity(const struct stat *st) {
-    return (struct md_fd_identity){st->st_dev,st->st_ino};
-}
-static inline int md_fd_identity_same(struct md_fd_identity a, struct md_fd_identity b) {
-    return a.device==b.device && a.inode==b.inode;
-}
+/* Empty immutable backing for a logical file. Optional stat belongs to the
+ * returned descriptor. Ordinary duplicates share the OFD; O_PATH does not. */
+int md_sealed_carrier(const char *name,struct stat *);
+int md_sealed_carrier_descriptor(int backing,int flags);
+/* Sparse, immutable zeroes. A writable MAP_PRIVATE needs no shared writer. */
+int md_sealed_zero_backing(const char *name,size_t size);
+
 /* Immutable, bounded metadata on an authenticated private transport. Seals
  * preserve bytes/identity, not their meaning or the sender's authority. */
-int md_sealed_manifest_create(const char *name, const void *, size_t, struct md_fd_identity *);
-int md_sealed_manifest_read(int fd, void *, size_t capacity, size_t *size, struct md_fd_identity *);
+int md_sealed_manifest_create(const char *name,const void *,size_t);
+int md_sealed_manifest_read(int fd,void *,size_t capacity,size_t *size,struct md_fd_identity *);
+/* For variable-length payloads. Validate before allocation; the caller owns
+ * data only on success. Identity belongs to the exact file read. */
+struct md_sealed_payload { void *data; size_t size; struct md_fd_identity identity; };
+int md_sealed_manifest_load(int fd,size_t minimum,size_t maximum,struct md_sealed_payload *);
 #endif

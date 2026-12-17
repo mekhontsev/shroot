@@ -336,4 +336,7 @@ finally:
     log.seek(0)
     print(log.read(), flush=True)
     log.close()
+    # Never let recursive cleanup enter a bind or FUSE mount that failed to detach.
+    bound.rmdir()
+    mount.rmdir()
     shutil.rmtree(work)

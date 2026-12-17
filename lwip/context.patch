@@ -3543,7 +3543,7 @@
  #if LWIP_TCP_SACK_OUT
 --- a/src/core/timeouts.c
 +++ b/src/core/timeouts.c
-@@ -119,21 +119,37 @@
+@@ -119,21 +119,51 @@
  #if LWIP_TIMERS && !LWIP_TIMERS_CUSTOM
  
  /** The one and only timeout list */
@@ -3553,7 +3553,11 @@
 +
 +#include "lwip_context.h"
 +struct md_lwip_timers_state {
-+  struct sys_timeo * state_next_timeout;
++  /* Only the built-in cyclic timers run here, including on-demand TCP.
++   * Reserve their nodes up front: registration cannot report allocation failure. */
++  struct sys_timeo entries[LWIP_ARRAYSIZE(lwip_cyclic_timers)];
++  struct sys_timeo *available;
++  struct sys_timeo *state_next_timeout;
 +  u32_t state_current_timeout_due_time;
 +  int state_tcpip_tcp_timer_active;
 +};
@@ -3564,11 +3568,21 @@
 +#define md_state_current_timeout_due_time (md_lwip_state_local()->state_current_timeout_due_time)
 +#define md_state_tcpip_tcp_timer_active (md_lwip_state_local()->state_tcpip_tcp_timer_active)
 +size_t md_lwip_timers_size(void) { return sizeof(struct md_lwip_timers_state); }
-+void md_lwip_timers_init(void) {
++static void md_timer_release(struct sys_timeo *timer) {
++  struct md_lwip_timers_state *s = md_lwip_state_local();
++  timer->next = s->available;
++  s->available = timer;
 +}
-+
-+
-+
++void md_lwip_timers_init(void) {
++  struct md_lwip_timers_state *s = md_lwip_state_local();
++  for (size_t i = 0; i < LWIP_ARRAYSIZE(s->entries); ++i) {
++    md_timer_release(&s->entries[i]);
++  }
++}
++int md_lwip_timer_due(uint32_t *due) {
++  if (!md_state_next_timeout) return 0;
++  *due = md_state_next_timeout->time; return 1;
++}
  
  #if LWIP_TESTMODE
  struct sys_timeo**
@@ -3586,7 +3600,7 @@
  
  /**
   * Timer callback function that calls tcp_tmr() and reschedules itself.
-@@ -153,7 +169,7 @@
+@@ -153,7 +183,7 @@
      sys_timeout(TCP_TMR_INTERVAL, tcpip_tcp_timer, NULL);
    } else {
      /* disable timer */
@@ -3595,7 +3609,7 @@
    }
  }
  
-@@ -168,9 +184,9 @@
+@@ -168,9 +198,9 @@
    LWIP_ASSERT_CORE_LOCKED();
  
    /* timer is off but needed again? */
@@ -3607,7 +3621,22 @@
      sys_timeout(TCP_TMR_INTERVAL, tcpip_tcp_timer, NULL);
    }
  }
-@@ -202,15 +218,15 @@
+@@ -186,10 +216,11 @@
+   struct sys_timeo *timeout, *t;
+-
++  struct md_lwip_timers_state *s = md_lwip_state_local();
+-  timeout = (struct sys_timeo *)memp_malloc(MEMP_SYS_TIMEOUT);
++  timeout = s->available;
+   if (timeout == NULL) {
+     LWIP_ASSERT("sys_timeout: timeout != NULL, pool MEMP_SYS_TIMEOUT is empty", timeout != NULL);
+     return;
+   }
+-
++  s->available = timeout->next;
++
+   timeout->next = NULL;
+   timeout->h = handler;
+@@ -202,15 +233,15 @@
                               (void *)timeout, abs_time, handler_name, (void *)arg));
  #endif /* LWIP_DEBUG_TIMERNAMES */
  
@@ -3629,7 +3658,7 @@
        if ((t->next == NULL) || TIME_LESS_THAN(timeout->time, t->next->time)) {
          timeout->next = t->next;
          t->next = timeout;
-@@ -241,7 +257,7 @@
+@@ -241,7 +272,7 @@
    cyclic->handler();
  
    now = sys_now();
@@ -3638,7 +3667,7 @@
    if (TIME_LESS_THAN(next_timeout_time, now)) {
      /* timer would immediately expire again -> "overload" -> restart without any correction */
  #if LWIP_DEBUG_TIMERNAMES
-@@ -320,16 +336,16 @@
+@@ -320,20 +351,20 @@
  
    LWIP_ASSERT_CORE_LOCKED();
  
@@ -3658,7 +3687,12 @@
        } else {
          prev_t->next = t->next;
        }
-@@ -365,7 +381,7 @@
+-      memp_free(MEMP_SYS_TIMEOUT, t);
++      md_timer_release(t);
+       return;
+     }
+   }
+@@ -365,7 +396,7 @@
  
      PBUF_CHECK_FREE_OOSEQ();
  
@@ -3667,7 +3701,7 @@
      if (tmptimeout == NULL) {
        return;
      }
-@@ -375,10 +391,10 @@
+@@ -375,10 +406,10 @@
      }
  
      /* Timeout has expired */
@@ -3680,7 +3714,14 @@
  #if LWIP_DEBUG_TIMERNAMES
      if (handler != NULL) {
        LWIP_DEBUGF(TIMERS_DEBUG, ("sct calling h=%s t=%"U32_F" arg=%p\n",
-@@ -407,14 +423,14 @@
+@@ -387,5 +418,5 @@
+ #endif /* LWIP_DEBUG_TIMERNAMES */
+-    memp_free(MEMP_SYS_TIMEOUT, tmptimeout);
++    md_timer_release(tmptimeout);
+     if (handler != NULL) {
+       handler(arg);
+     }
+@@ -407,14 +438,14 @@
    u32_t base;
    struct sys_timeo *t;
  
@@ -3699,7 +3740,7 @@
      t->time = (t->time - base) + now;
    }
  }
-@@ -429,14 +445,14 @@
+@@ -429,14 +460,14 @@
  
    LWIP_ASSERT_CORE_LOCKED();
  

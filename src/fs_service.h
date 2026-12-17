@@ -17,6 +17,8 @@ struct md_fs_work_source {
     struct md_resource_wakeup *wakeup;
     void *context;
     void (*ready)(void *, struct md_filesystem *);
+    /* Optional pair. A negative descriptor disables both notifications and
+     * shared-work retries, without disabling the work queue. */
     int (*notification_fd)(void *);
     int (*notification)(void *, struct md_filesystem *, short);
     /* Revoke shared-memory awake publication and recheck pending work. A true

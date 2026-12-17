@@ -4,8 +4,10 @@
 #include "sealed_manifest.h"
 #include "fs_wire.h"
 #include "event_wait.h"
+#include "test_fd_capacity.h"
+#include "test_fd_count.h"
+#include "test_mount_fault.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -15,16 +17,9 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-void test_mount_allocation_failure_after(int count);
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d); unsigned n=0; struct dirent *e;
-    while ((e=readdir(d))) if (e->d_name[0]!='.') ++n;
-    assert(!closedir(d)); return n;
-}
 static void path(char *out, const char *base, const char *leaf) {
     assert(snprintf(out,PATH_MAX,"%s/%s",base,leaf)<PATH_MAX);
 }
@@ -78,7 +73,7 @@ static void mutate_manifest(struct md_inode_custody_parcel *p, unsigned word, ui
     assert(!fcntl(fd,F_ADD_SEALS,seals)); close(p->fd[0]); p->fd[0]=fd;
 }
 static void failures(struct md_inode_store *s, const char *base) {
-    unsigned before=descriptors(); struct md_inode_lifetime *owner=md_inode_store_lifetime(s);
+    unsigned before=md_test_open_fds(); struct md_inode_lifetime *owner=md_inode_store_lifetime(s);
     struct md_inode_custody_parcel p={0};
     for (unsigned i=0;i<17;++i) {
         assert(!md_inode_custody_export(owner,&p) && p.count==6);
@@ -107,43 +102,37 @@ static void failures(struct md_inode_store *s, const char *base) {
         }
         struct md_inode_lifetime *received=NULL;
         assert(md_inode_custody_import(&p,owner->root,&received)<0 && !p.count && !received);
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     assert(!md_inode_custody_export(owner,&p));
     struct md_inode_lifetime *received=NULL; test_mount_allocation_failure_after(0);
     int r=md_inode_custody_import(&p,owner->root,&received);
     test_mount_allocation_failure_after(-1);
-    assert(r==-ENOMEM && !p.count && !received && descriptors()==before);
+    assert(r==-ENOMEM && !p.count && !received && md_test_open_fds()==before);
     struct md_inode_store *foreign=store(base,"foreign",1);
     assert(!md_inode_custody_export(owner,&p));
     assert(md_inode_custody_import(&p,foreign->lifetime->root,&received)==-ESTALE && !received);
-    md_inode_store_close(foreign); assert(descriptors()==before);
+    md_inode_store_close(foreign); assert(md_test_open_fds()==before);
     /* Exactly four slots allow manifest/root/first lower, then fail midway. */
-    struct rlimit old, limit; assert(!getrlimit(RLIMIT_NOFILE,&old)); limit=old;
-    if (limit.rlim_cur>128) limit.rlim_cur=128;
-    assert(!setrlimit(RLIMIT_NOFILE,&limit)); int fill[128]; unsigned count=0; int fd;
-    while ((fd=fcntl(owner->root,F_DUPFD_CLOEXEC,3))>=0) { assert(count<128); fill[count++]=fd; }
-    assert(errno==EMFILE && count>=4);
-    for (unsigned i=0;i<4;++i) close(fill[--count]);
+    struct md_test_fd_capacity capacity=md_test_fd_slots(4);
     r=md_inode_custody_export(owner,&p);
-    assert(!setrlimit(RLIMIT_NOFILE,&old));
-    while (count) close(fill[--count]);
-    assert(r==-EMFILE && !p.count && descriptors()==before);
+    md_test_fd_restore(capacity);
+    assert(r==-EMFILE && !p.count && md_test_open_fds()==before);
     /* A failed export must not unlock or convert any original description. */
     all_maintenance(base,"upper",1);
     puts("PASS inode custody rollback: malformed identities/rights, wrong store, allocation and partial-FD exhaustion");
 }
 static void local(const char *base) {
-    unsigned before=descriptors(); struct md_inode_store *s=layers(base); failures(s,base);
+    unsigned before=md_test_open_fds(); struct md_inode_store *s=layers(base); failures(s,base);
     struct md_inode_custody_parcel p={0};
     assert(!md_inode_custody_export(s->lifetime,&p));
     int root=openat(s->lifetime->root,".",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(root>=0);
     struct md_inode_lifetime *received=NULL;
     assert(!md_inode_custody_import(&p,root,&received) && !p.count);
     assert(md_inode_lifetime_same(received,s->lifetime));
-    unsigned current=descriptors();
+    unsigned current=md_test_open_fds();
     for (unsigned i=0;i<10000;++i) md_inode_lifetime_release(md_inode_lifetime_retain(received));
-    assert(descriptors()==current);
+    assert(md_test_open_fds()==current);
     relation(received,1,1); relation(received,2,1);
     assert(!md_inode_custody_export(received,&p));
     md_inode_lifetime_release(received); received=NULL; md_inode_store_close(s);
@@ -151,7 +140,7 @@ static void local(const char *base) {
     assert(!md_inode_custody_import(&p,root,&received)); close(root);
     all_maintenance(base,"upper",1);
     md_inode_lifetime_release(received); all_maintenance(base,"upper",0);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS inode custody lifetime: real layered stores, allocation-free pins, forwarding, SQLite teardown and last-owner unlock");
 }
 static void wait_fd(int fd, short events) {
@@ -207,7 +196,7 @@ int test_inode_custody_child(int argc, char **argv) {
     if (argc!=4 || (strcmp(argv[1],"--custody-writer") && strcmp(argv[1],"--custody-reader")
             && strcmp(argv[1],"--custody-prefix"))) return -1;
     alarm(30); int fd=atoi(argv[2]); assert(!fcntl(fd,F_SETFD,FD_CLOEXEC));
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     if (!strcmp(argv[1],"--custody-writer")) {
         struct md_inode_store *s=store(argv[3],"upper",0);
         byte(fd,'r'); assert(receive_byte(fd)=='g');
@@ -229,10 +218,10 @@ int test_inode_custody_child(int argc, char **argv) {
         assert(!md_inode_custody_import(&p,root,&owner)); close(root);
         byte(fd,'r'); assert(receive_byte(fd)=='x'); md_inode_lifetime_release(owner);
     }
-    assert(descriptors()==before); close(fd); return 0;
+    assert(md_test_open_fds()==before); close(fd); return 0;
 }
 static void processes(const char *base) {
-    unsigned before=descriptors(); struct md_inode_store *s=layers(base); md_inode_store_close(s);
+    unsigned before=md_test_open_fds(); struct md_inode_store *s=layers(base); md_inode_store_close(s);
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair));
     pid_t child=start("--custody-writer",pair[1],base); close(pair[1]);
     assert(receive_byte(pair[0])=='r');
@@ -271,11 +260,11 @@ static void processes(const char *base) {
     native_maintenance(base,"moved",0);
     maintenance(base,"renamed-lower",0);
     native_maintenance(base,"middle",0);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS inode custody exec: queued leases after sender exit, root/path replacement, COW/unlink, lower rename and final unlock");
 }
 static void receiver_death(const char *base, unsigned mode) {
-    unsigned before=descriptors(); struct md_inode_store *s=layers(base);
+    unsigned before=md_test_open_fds(); struct md_inode_store *s=layers(base);
     struct md_inode_custody_parcel p={0}; assert(!md_inode_custody_export(s->lifetime,&p));
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair));
     pid_t child=mode==1 ? -1 : start(mode==2 ? "--custody-prefix" : "--custody-reader",pair[1],base);
@@ -285,10 +274,13 @@ static void receiver_death(const char *base, unsigned mode) {
     all_maintenance(base,"upper",1);
     if (child<0) close(pair[1]);
     else { assert(!kill(child,SIGKILL)); reap(child,1); }
-    close(pair[0]); all_maintenance(base,"upper",0); assert(descriptors()==before);
+    close(pair[0]); all_maintenance(base,"upper",0); assert(md_test_open_fds()==before);
 }
 static void bounds(const char *base) {
-    unsigned before=descriptors(); struct md_inode_store *s=store(base,"upper",1);
+    unsigned before=md_test_open_fds();
+    /* The original store, imported lifetime and forwarding parcel coexist. */
+    struct md_test_fd_capacity capacity=md_test_fd_reserve(before+3*MD_INODE_CUSTODY_FDS+64);
+    struct md_inode_store *s=store(base,"upper",1);
     struct md_inode_custody_parcel p={0}; struct md_inode_lifetime *received=NULL;
     assert(!md_inode_custody_export(s->lifetime,&p) && p.count==2);
     assert(!md_inode_custody_import(&p,s->lifetime->root,&received)); md_inode_lifetime_release(received);
@@ -301,14 +293,25 @@ static void bounds(const char *base) {
         int lease=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC), fd=open(objects,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
         assert(lease>=0 && fd>=0 && !flock(lease,LOCK_SH|LOCK_NB));
         unsigned id=MDI_SOURCES-i;
-        s->lifetime->sources[id]=fd; s->lifetime->source_leases[id]=lease;
+        mdi_lifetime_add_source(s->lifetime,id,fd,lease);
+        assert(md_inode_custody_rights(s->lifetime)==2+2*i);
         if (i==1) {
             assert(!md_inode_custody_export(s->lifetime,&p) && p.count==4); received=NULL;
             assert(!md_inode_custody_import(&p,s->lifetime->root,&received));
-            assert(received->sources[255]>=0 && received->sources[1]<0); md_inode_lifetime_release(received);
+            assert(received->sources[255]>=0 && received->sources[1]<0);
+            assert(md_inode_custody_rights(received)==4);
+            md_inode_lifetime_release(received);
         }
     }
     assert(!md_inode_custody_export(s->lifetime,&p) && p.count==512); received=NULL;
+    /* A multi-packet transfer can arrive with nonmonotone local numbers.
+     * Detect a nonadjacent duplicate without losing the valid slot order. */
+    close(p.fd[511]); p.fd[511]=p.fd[2];
+    assert(md_inode_custody_import(&p,s->lifetime->root,&received)==-EPROTO && !received && !p.count);
+    assert(!md_inode_custody_export(s->lifetime,&p) && p.count==512);
+    int replacement=fcntl(p.fd[2],F_DUPFD_CLOEXEC,3);
+    assert(replacement>=0);
+    close(p.fd[2]); p.fd[2]=replacement;
     assert(!md_inode_custody_import(&p,s->lifetime->root,&received));
     for (unsigned i=1;i<MDI_SOURCES;++i) relation(received,i,1);
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair));
@@ -324,19 +327,20 @@ static void bounds(const char *base) {
     for (unsigned i=1;i<MDI_SOURCES;++i) {
         char name[32]; snprintf(name,sizeof(name),"layer-%u",i); native_maintenance(base,name,0);
     }
-    assert(descriptors()==before);
+    md_test_fd_restore(capacity);
+    assert(md_test_open_fds()==before);
     puts("PASS inode custody bounds: empty, sparse and 255-source catalogue without per-pin descriptors");
     puts("PASS inode custody 512-right transfer: bounded packets to exec peer, all leases retained and released");
 }
 static void exclusive(const char *base) {
-    unsigned before=descriptors(); struct md_inode_store *s=store(base,"upper",1); md_inode_store_close(s);
+    unsigned before=md_test_open_fds(); struct md_inode_store *s=store(base,"upper",1); md_inode_store_close(s);
     char name[PATH_MAX]; path(name,base,"upper"); assert(!md_inode_store_open_exclusive(name,&s));
     struct md_inode_custody_parcel p={0}; assert(!md_inode_custody_export(s->lifetime,&p));
     struct md_inode_lifetime *received=NULL; assert(!md_inode_custody_import(&p,s->lifetime->root,&received));
     md_inode_store_close(s); s=NULL;
     assert(md_inode_store_open(name,0,&s)==-EBUSY && !s);
     md_inode_lifetime_release(received); s=store(base,"upper",0); md_inode_store_close(s);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS inode custody preserves original exclusive lock without converting it to shared");
 }
 void test_inode_custody(const char *base) {

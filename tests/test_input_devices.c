@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <linux/joystick.h>
 #include <poll.h>
 #include <stdio.h>
@@ -17,6 +18,12 @@ static void output(void *context,const struct md_input_rumble *command) {
 }
 static struct md_control_file open_device(struct md_input_bus *bus,int joy) {
     struct md_control_file node={0}; assert(!md_input_node(bus,0,joy,&node));
+    struct stat status;
+    assert(!node.ops->stat(node.context,&status) && S_ISCHR(status.st_mode));
+    int path=node.ops->descriptor(node.context,O_PATH);
+    assert(path>=0 && (md_test_status_flags(path)&O_PATH) && !close(path));
+    int version=0;
+    assert(node.ops->ioctl(node.context,NULL,joy ? JSIOCGVERSION : EVIOCGVERSION,0,&version,sizeof(version))==-EBADF);
     struct md_control_file file={node.ops,node.ops->open(node.context,NULL,O_RDWR|O_NONBLOCK)};
     assert(file.context); md_control_file_release(node); return file;
 }
@@ -29,7 +36,61 @@ static long read_events(struct md_control_file file,void *data,size_t size,int c
     if (n>=0) file.ops->read_commit(file.context,commit ? (size_t)n : 0);
     return n;
 }
+static void dense_joystick(void) {
+    struct md_input_bus *bus=NULL;
+    assert(!md_input_bus_new(-1,NULL,NULL,&bus));
+    struct md_input_description desc={.name="Dense controller",.id={BUS_VIRTUAL,1,1,1}};
+    enum { BUTTONS=255, AXES=ABS_CNT };
+    for (unsigned i=0;i<BUTTONS;++i) {
+        unsigned code=BTN_MISC+i; desc.keys[code/8]|=1U<<(code%8);
+    }
+    for (unsigned i=0;i<AXES;++i) {
+        desc.axes[i/8]|=1U<<(i%8);
+        desc.abs[i]=(struct input_absinfo){.minimum=-32767,.maximum=32767,.value=(int)i};
+    }
+    assert(!md_input_add(bus,0,&desc));
+    struct md_control_file joy=open_device(bus,1);
+    unsigned char count;
+    assert(!control(joy,JSIOCGBUTTONS,0,&count) && count==BUTTONS);
+    assert(!control(joy,JSIOCGAXES,0,&count) && count==AXES);
+    int fd=joy.ops->descriptor(joy.context,0); assert(fd>=0);
+    struct pollfd p={fd,POLLIN,0};
+    for (unsigned round=0;round<2;++round) {
+        struct js_event snapshot[BUTTONS+AXES];
+        assert(read_events(joy,snapshot,(UINT64_C(1)<<32)*sizeof(*snapshot),0)==sizeof(snapshot));
+        unsigned received=0;
+        while (received<BUTTONS+AXES) {
+            struct js_event js[13],again[13];
+            long n=read_events(joy,js,sizeof(js),0);
+            assert(n>0 && n%sizeof(*js)==0);
+            assert(read_events(joy,again,sizeof(again),1)==n && !memcmp(js,again,(size_t)n));
+            for (unsigned i=0;i<(unsigned)n/sizeof(*js);++i,++received) {
+                unsigned button=received<BUTTONS, index=button ? received : received-BUTTONS;
+                assert(js[i].type==(JS_EVENT_INIT|(button ? JS_EVENT_BUTTON : JS_EVENT_AXIS)));
+                assert(js[i].number==index && js[i].value==(button ? (round && !index) : (int)index));
+            }
+        }
+        struct js_event extra;
+        assert(read_events(joy,&extra,sizeof(extra),1)==-EAGAIN && !poll(&p,1,0));
+        if (!round) {
+            struct input_event change={.type=EV_KEY,.code=BTN_MISC,.value=1};
+            for (unsigned i=0;i<4*MD_INPUT_QUEUE;++i) assert(!md_input_frame(bus,0,&change,1));
+            /* Overflow drains queued changes and then emits one complete
+             * current-state snapshot, even when it is larger than evdev's ring. */
+            for (unsigned i=0;i<4*MD_INPUT_QUEUE;++i) {
+                assert(read_events(joy,&extra,sizeof(extra),0)==sizeof(extra));
+                if (extra.type&JS_EVENT_INIT) break;
+                assert(extra.type==JS_EVENT_BUTTON && !extra.number && extra.value==1);
+                assert(read_events(joy,&extra,sizeof(extra),1)==sizeof(extra));
+                assert(i+1<4*MD_INPUT_QUEUE);
+            }
+        }
+    }
+    assert(!close(fd));
+    md_control_file_release(joy); md_input_bus_release(bus);
+}
 int main(void) {
+    dense_joystick();
     int wake=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(wake>=0);
     struct md_input_bus *bus=NULL; assert(!md_input_bus_new(wake,output,&outputs,&bus));
     struct md_input_description desc={.name="Test controller",.id={BUS_VIRTUAL,0x4d44,1,1},.rumble=1};
@@ -70,7 +131,7 @@ int main(void) {
     struct input_event play={.type=EV_FF,.code=(uint16_t)effect.id,.value=1};
     assert(first.ops->write(first.context,NULL,&play,sizeof(play),0)==sizeof(play));
     assert(outputs==1 && last.strong==32000 && last.weak==10000 && last.milliseconds==120);
-    md_input_neutralize(bus); assert(outputs==2 && !last.repeats);
+    md_input_neutralize_physical(bus); assert(outputs==2 && !last.repeats);
     assert(control(first,EVIOCGKEY(sizeof(keys)),0,keys)==sizeof(keys) && !(keys[BTN_SOUTH/8]&(1U<<(BTN_SOUTH%8))));
     assert(!control(first,EVIOCGABS(ABS_X),0,&abs) && !abs.value);
     (void)read_events(first,events,sizeof(events),1);
@@ -88,7 +149,9 @@ int main(void) {
     struct md_control_file replacement=open_device(bus,0);
     assert(read_events(replacement,events,sizeof(events),1)==-EAGAIN);
     assert(read_events(joy,js,sizeof(js),1)==-ENODEV);
-    md_input_disconnect(bus);
+    assert(!md_input_add(bus,MD_INPUT_DEVICES-1,&desc));
+    assert(md_input_disconnect(bus)==(1U|(UINT64_C(1)<<(MD_INPUT_DEVICES-1))));
+    assert(!md_input_disconnect(bus));
     assert(read_events(replacement,events,sizeof(events),1)==-ENODEV);
     md_control_file_release(dup); md_control_file_release(second); md_control_file_release(joy);
     md_control_file_release(replacement); md_input_bus_release(bus); close(fd); close(wake);

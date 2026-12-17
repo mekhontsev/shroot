@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "test_network_checksum.h"
+#include "test_resource_allocation.h"
 #include "network_tc.h"
 #include "network_route.h"
 #include "network_internal.h"
@@ -75,11 +77,6 @@ static unsigned dump(struct md_network_namespace *n,const struct md_identity *id
 }
 static int refuse(void *context,const void *data,size_t size) { (void)context; (void)data; assert(size); return -EAGAIN; }
 static void put16(unsigned char *p,unsigned v) { p[0]=v>>8; p[1]=v; }
-static unsigned checksum(const unsigned char *data,size_t size,unsigned seed) {
-    for (size_t i=0;i<size;++i) seed+=(unsigned)data[i]<<((i&1) ? 0 : 8);
-    while (seed>>16) seed=(seed&65535)+(seed>>16);
-    return (~seed)&65535;
-}
 static void packet(unsigned char *frame,unsigned ihl) {
     memset(frame,0,80); memset(frame,0xff,6); put16(frame+12,ETH_P_IP);
     unsigned char *ip=frame+14,*udp=ip+ihl;
@@ -90,10 +87,9 @@ static void packet(unsigned char *frame,unsigned ihl) {
 }
 static void check_packet(const void *frame,unsigned ihl) {
     const unsigned char *ip=(const unsigned char *)frame+14;
-    assert(!checksum(ip,ihl,0));
-    unsigned seed=0;
-    for (unsigned i=12;i<20;i+=2) seed+=(ip[i]<<8)|ip[i+1];
-    assert(!checksum(ip+ihl,13,seed+IPPROTO_UDP+13));
+    assert(check_sum(0,ip,ihl)==65535);
+    unsigned seed=check_sum(IPPROTO_UDP+13,ip+12,8);
+    assert(check_sum(seed,ip+ihl,13)==65535);
 }
 static void packets(struct md_network_namespace *n,const struct md_identity *root,unsigned index) {
     union packet p; struct md_network_message m;
@@ -103,17 +99,17 @@ static void packets(struct md_network_namespace *n,const struct md_identity *roo
         filter(&m,(int)ihl,flags); assert(!ack(n,root,&p));
         struct md_network_interface *link=md_network_interface_find(n,index,NULL);
         unsigned char frame[80],before[80]; packet(frame,ihl); memcpy(before,frame,80);
-        void *copy=NULL;
+        struct md_network_tc_frame *copy=NULL;
         assert(!md_network_tc_egress(link->tc,frame,14+ihl+13,&copy) && copy);
-        check_packet(copy,ihl); assert(!memcmp(frame,before,80)); free(copy);
+        check_packet(copy->data,ihl); assert(!memcmp(frame,before,80)); free(copy);
         put16(frame+14+ihl+2,69);
         assert(!md_network_tc_egress(link->tc,frame,14+ihl+13,&copy) && !copy);
         put16(frame+14+ihl+2,68); put16(frame+14+ihl+6,0);
         assert(!md_network_tc_egress(link->tc,frame,14+ihl+13,&copy) && copy);
-        assert(!memcmp((char *)copy+14+ihl+6,"\0\0",2)); free(copy);
+        assert(!memcmp(copy->data+14+ihl+6,"\0\0",2)); free(copy);
         packet(frame,ihl); put16(frame+20,1); /* Noninitial fragment: header only. */
         assert(!md_network_tc_egress(link->tc,frame,14+ihl+13,&copy) && copy);
-        assert(!memcmp((char *)copy+14+ihl+6,frame+14+ihl+6,2)); free(copy);
+        assert(!memcmp(copy->data+14+ihl+6,frame+14+ihl+6,2)); free(copy);
         packet(frame,ihl);
         assert(md_network_tc_egress(link->tc,frame,14+ihl+12,&copy)==1 && !copy);
     }
@@ -129,7 +125,7 @@ static void branch_delivery(struct md_network_namespace *n,const struct md_ident
         link->master=bridge; link->info.flags|=IFF_UP;
         assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK,0,sockets[i]));
         md_network_ethernet_attach(&receivers[i],n,sockets[i][1],SOCK_RAW,htons(ETH_P_ALL));
-        receivers[i].index=ports[i]; receivers[i].policy=link->policy_id;
+        receivers[i].device=md_network_device_by_index(n,ports[i]);
     }
     union packet p; struct md_network_message m=request(&p,RTM_NEWQDISC,NLM_F_CREATE,ports[0],0x10000,TC_H_ROOT,0);
     qdisc(&m,2); assert(!ack(n,root,&p));
@@ -139,7 +135,10 @@ static void branch_delivery(struct md_network_namespace *n,const struct md_ident
     m=request(&p,RTM_DELQDISC,0,bridge,0x10000,TC_H_ROOT,0); assert(!ack(n,root,&p));
     unsigned char frame[80],received[2048]; packet(frame,20);
     struct md_network_interface *link=md_network_interface_find(n,bridge,NULL); link->info.flags|=IFF_UP;
+    /* Only the modified branch needs an allocation. */
+    allocation_budget=1;
     assert(!md_network_ethernet_transmit(n,link,NULL,frame,47));
+    allocation_budget=-1;
     for (unsigned i=0;i<2;++i) {
         assert(recv(sockets[i][0],received,sizeof(received),0)==(ssize_t)(sizeof(struct md_network_packet)+47));
         if (!i) check_packet(received+sizeof(struct md_network_packet),20);
@@ -168,7 +167,7 @@ void test_network_tc(void) {
     m=request(&p,RTM_NEWTFILTER,NLM_F_CREATE,index,0,0x10000,(2<<16)|htons(ETH_P_IP));
     filter(&m,20,TCA_CSUM_UPDATE_FLAG_IPV4HDR|TCA_CSUM_UPDATE_FLAG_UDP);
     int queue[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,queue));
-    struct md_network_listener observer={.peer=queue[0],.protocol=NETLINK_ROUTE,.groups=RTMGRP_TC};
+    struct md_network_listener observer={.peer=queue[0],.protocol=NETLINK_ROUTE,.groups.mask=RTMGRP_TC};
     n->listeners=&observer;
     assert(call(n,&root,&p,&out,sizeof(out),&publication)==-EAGAIN);
     unsigned char event[2048];
@@ -205,7 +204,7 @@ void test_network_tc(void) {
     md_network_interface_find(n,index,NULL)->info.tx_queue_length=0;
     m=request(&p,RTM_NEWQDISC,NLM_F_CREATE,index,0x10000,TC_H_ROOT,0); qdisc(&m,2);
     assert(!ack(n,&root,&p));
-    unsigned char frame[80]; packet(frame,20); void *copy=NULL;
+    unsigned char frame[80]; packet(frame,20); struct md_network_tc_frame *copy=NULL;
     assert(md_network_tc_egress(md_network_interface_find(n,index,NULL)->tc,frame,47,&copy)==1 && !copy);
     assert(!md_network_interface_remove(n,index)); md_network_namespace_release(n);
     puts("PASS tc: transactional qdisc/filter ownership, notifications, namespace cleanup, IPv4/UDP repair and branch-local copies");

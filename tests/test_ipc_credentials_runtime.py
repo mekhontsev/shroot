@@ -2,7 +2,6 @@
 """Unix IPC identities and stock D-Bus under the selected Android executor."""
 import argparse
 from pathlib import Path
-import shlex
 from fixture_executor import FixtureExecutor
 from test_oci_services import Suite, add_machine_entry_argument
 
@@ -57,21 +56,20 @@ def main():
         command(run + ['--bind-ro', base + '/fixtures', '/fixture', '--', '/fixture/libshroot_guest_ipc_credentials_guest.so'])
         if args.activation:
             suite.upload(args.activation, base + '/fixtures/ipc-dbus')
-            command(['chmod', '700', base + '/fixtures/ipc-dbus'])
-            service = '/usr/share/dbus-1/services/org.shroot.CredentialsFixture.service'
-            content = '[D-BUS Service]\nName=org.shroot.CredentialsFixture\nExec=/fixture/ipc-dbus service\n'
-            command(run + ['--', '/bin/sh', '-c', 'printf %s ' + shlex.quote(content) + ' >' + shlex.quote(service)])
-            try:
-                command(run + ['--bind-ro', base + '/fixtures', '/fixture', '--', '/usr/bin/dbus-run-session', '--', '/fixture/ipc-dbus'])
-            finally:
-                command(run + ['--', '/bin/rm', '-f', service])
+            suite.chmod('700', base + '/fixtures/ipc-dbus')
+            services = base + '/fixtures/dbus-1/services'
+            command(['mkdir', '-p', services])
+            declaration = Path(__file__).with_name('fixtures') / 'org.shroot.CredentialsFixture.service'
+            suite.upload(declaration, services + '/' + declaration.name)
+            command(run + ['--bind-ro', base + '/fixtures', '/fixture', '--env', 'XDG_DATA_HOME=/fixture',
+                           '--', '/usr/bin/dbus-run-session', '--', '/fixture/ipc-dbus'])
         command(run + ['--', '/usr/bin/dbus-run-session', '--', '/usr/bin/dbus-send', '--session', '--print-reply',
                        '--dest=org.freedesktop.DBus', '/', 'org.freedesktop.DBus.ListNames'])
         if args.gdbus:
             command(run + ['--', '/usr/bin/dbus-run-session', '--', '/usr/bin/gdbus', 'call', '--session',
                            '--dest', 'org.freedesktop.DBus', '--object-path', '/org/freedesktop/DBus',
                            '--method', 'org.freedesktop.DBus.ListNames'])
-        command([base + '/libshroot_guest_ipc_credentials_launch.so', run[0], args.store, base + '/fixtures'])
+        command([base + '/libshroot_guest_ipc_credentials_launch.so', base + '/fixtures', *suite.guest(args.store)])
         report['passed'] = True
     finally:
         try:

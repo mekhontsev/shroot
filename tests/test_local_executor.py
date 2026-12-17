@@ -15,6 +15,8 @@ import unittest
 from unittest import mock
 
 from fixture_executor import FixtureExecutor
+from kernel_profile import KernelProfile
+from test_oci_services import Server, Suite
 
 
 class LocalCommands(unittest.TestCase):
@@ -40,6 +42,98 @@ class LocalCommands(unittest.TestCase):
         with mock.patch('executors.local.shutil.which', return_value=None):
             with self.assertRaisesRegex(RuntimeError, 'host utility: taskset'):
                 self.executor.host_tool('taskset')
+
+    def test_background_server_records_entry_once(self):
+        suite = Suite.__new__(Suite)
+        suite.executor = self.executor
+        suite.kernel_profile = KernelProfile('native')
+        evidence = {'completed': 0, 'processes': []}
+        suite.report = {'servers': [], 'machineEntry': evidence}
+        record = 'SVC_RUNTIME_STATS {"completed":7,"unknown":0}'
+        server = Server(suite, ['printf', '%s\\n', record])
+        try:
+            server.completed()
+        finally:
+            server.close()
+        self.assertEqual(evidence, {'completed': 7, 'processes': [{'completed': 7, 'unknown': 0}]})
+        self.assertEqual(suite.report['servers'][0]['log'], record + '\n')
+
+    def test_fixture_labels_identify_at_most_one_launch(self):
+        suite = Suite.__new__(Suite)
+        suite.image = '/image'
+        suite.command = mock.Mock(return_value='{"label":"other","launchId":"a"}\n')
+        self.assertIsNone(suite.fixture_launch('store', 'mine'))
+        suite.command.assert_called_once_with(['/image', 'launches', 'store'], quiet=True)
+        suite.command.return_value += '{"label":"mine","launchId":"b"}\n'
+        self.assertEqual(suite.fixture_launch('store', 'mine')['launchId'], 'b')
+        suite.command.return_value += '{"label":"mine","launchId":"c"}\n'
+        with self.assertRaisesRegex(AssertionError, 'Ambiguous'):
+            suite.fixture_launch('store', 'mine')
+        with self.assertRaises(ValueError):
+            suite.fixture_launch('store', '')
+
+    def test_lazy_evidence_is_local_to_each_case(self):
+        suite = Suite.__new__(Suite)
+        cases = []
+        suite.report = {'cases': cases, 'machineEntry': {'completed': 0, 'processes': []}}
+        record = 'SVC_RUNTIME_STATS {"completed":7,"unknown":0}'
+        suite.record_entry(record)
+        with suite.case('measured'):
+            suite.record_entry(record)
+        with suite.case('unmeasured'):
+            pass
+        self.assertTrue(cases[0]['passed'])
+        self.assertEqual(cases[0]['lazyCompleted'], 7)
+        self.assertFalse(cases[1]['passed'])
+        self.assertEqual(cases[1]['lazyCompleted'], 0)
+
+    def test_guest_directories_release_only_successful_creations(self):
+        suite = Suite.__new__(Suite)
+        suite.report = {}
+        prefix = ['/runner', '--store', 'fixture', '--user', '2000:2000']
+
+        def command(argv, **kwargs):
+            self.assertEqual(argv[:len(prefix) + 1], prefix + ['--'])
+            tool, *paths = argv[len(prefix) + 1:]
+            self.assertIn(tool, ('/bin/mkdir', '/bin/rmdir', '/bin/rm', '/bin/sh'))
+            result = self.executor.execute(shlex.join([Path(tool).name, *paths]))
+            if result['exitCode']:
+                raise RuntimeError(tool)
+
+        suite.command = command
+        root = Path(self.executor.root)
+        (root / 'existing').mkdir()
+        with self.assertRaisesRegex(RuntimeError, '/bin/mkdir'):
+            with suite.guest_directories(prefix, 'owned', 'existing'):
+                self.fail('accepted an existing directory')
+        self.assertTrue((root / 'existing').is_dir())
+        self.assertFalse((root / 'owned').exists())
+        with suite.guest_directories(prefix, 'outer', 'outer/inner'):
+            self.assertTrue((root / 'outer/inner').is_dir())
+        self.assertFalse((root / 'outer').exists())
+        with suite.guest_directories(prefix, 'using path', search_path=True):
+            self.assertTrue((root / 'using path').is_dir())
+        self.assertFalse((root / 'using path').exists())
+        (root / 'existing/retain').touch()
+        with self.assertRaisesRegex(RuntimeError, '/bin/mkdir'):
+            with suite.guest_directories(prefix, 'existing', recursive=True):
+                self.fail('accepted a pre-existing tree')
+        self.assertTrue((root / 'existing/retain').exists())
+        with suite.guest_directories(prefix, 'tree', mode=0o755, recursive=True):
+            self.assertEqual((root / 'tree').stat().st_mode & 0o777, 0o755)
+            (root / 'tree/content').touch()
+        self.assertFalse((root / 'tree').exists())
+
+        with self.assertRaisesRegex(ValueError, 'workload') as error:
+            with suite.guest_directories(prefix, 'busy'):
+                (root / 'busy/content').touch()
+                raise ValueError('workload')
+        self.assertIn('/bin/rmdir', error.exception.__notes__[0])
+        self.assertFalse(suite.report['passed'])
+        self.assertTrue((root / 'busy/content').exists())
+        with self.assertRaisesRegex(RuntimeError, '/bin/rmdir'):
+            with suite.guest_directories(prefix, 'nonempty'):
+                (root / 'nonempty/content').touch()
 
     def test_full_output_and_exit_are_not_replayed(self):
         script = ('from pathlib import Path; import sys; '
@@ -77,6 +171,12 @@ class LocalCommands(unittest.TestCase):
             self.executor.execute('exec sleep 60', 1)
         self.assertFalse(self.executor.active)
         self.assertEqual(self.executor.execute('printf recovered')['output'], 'recovered')
+
+    def test_eof_does_not_finish_command_or_change_timeout(self):
+        with self.assertRaisesRegex(TimeoutError, 'last line'):
+            self.executor.execute('printf "last line"; exec >&- 2>&-; exec sleep 60', 1)
+        self.assertFalse(self.executor.active)
+        self.assertEqual(self.executor.execute('exec >&- 2>&-; exit 23'), dict(exitCode=23, output=''))
 
     def test_parent_exit_reaps_descendants_holding_output(self):
         for status in (0, 7):
@@ -116,8 +216,8 @@ class LocalCommands(unittest.TestCase):
         self.assertFalse(self.executor.active)
 
     def test_completion_setup_failure_reaps_child(self):
-        with mock.patch('executors.local.os.pipe2', side_effect=OSError('pipe failed')):
-            with self.assertRaisesRegex(OSError, 'pipe failed'):
+        with mock.patch('executors.local.open_pidfd', side_effect=OSError('pidfd failed')):
+            with self.assertRaisesRegex(OSError, 'pidfd failed'):
                 self.executor.execute('sleep 60')
         self.assertFalse(self.executor.active)
 

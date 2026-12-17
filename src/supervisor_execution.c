@@ -109,6 +109,7 @@ static void entry_execution_retire(struct thread *t,long result);
 static void entry_execution_native_done(struct thread *t,long result);
 static void entry_io_stopped(struct thread *t);
 static void buffer_control(struct thread *t,const struct supervisor_control_request *control,const struct user_pt_regs *r);
+static void dispatch_buffer(struct thread *t,const struct supervisor_control_request *control,const struct user_pt_regs *r);
 static int resource_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r,unsigned long *cookie);
 static int svc_client_alive(pid_t pid,uintptr_t channel,void *memory);
 static int svc_clients_prepare(struct thread *t);
@@ -150,12 +151,7 @@ static long checkpoint_native_trace(int request, pid_t pid, void *address, void 
 int checkpoint_restricted(pid_t pid) {
     struct thread *t=find_thread(pid);
     if (!t || launch_original_entry) return 1;
-    if (!t->seccomp.guest_filter_count) return 0;
-    /* Do not emulate checkpoints already admitted by every kernel filter.
-     * Portable entry after exec alone does not establish helper admission. */
-    struct md_seccomp_gate gates[FILTER_SERVICE_GATES];
-    filter_service_gates(gates);
-    return !md_seccomp_policy_internal_gates(t->seccomp.policy,gates,FILTER_SERVICE_GATES);
+    return t->seccomp.guest_filter_count && !guest_service_gates_bound(t);
 }
 
 static int checkpoint_marker(uintptr_t pc) {
@@ -259,14 +255,13 @@ int machine_observe(struct thread *t,uintptr_t pc,long number) {
      * eligibility. The common entry checks arguments, policy and ownership on
      * every call; original-context operations retain their Base owners. */
     const struct md_private_memory_access *access=md_memory_private_access(t->memory);
-    unsigned sites=diagnostics ? registry->count : 0;
+    unsigned sites=diagnostics ? registry->count : 0, misses=diagnostics ? registry->deferred_count : 0;
     int published=md_svc_registry_direct(registry,t->pid,access ? access->memory : -1,pc-4,number);
-    if (diagnostics && registry->count>sites) {
-        const struct md_svc_site *site=&registry->sites[registry->count-1];
-        if (site->state==MD_SVC_PUBLISHED)
+    if (diagnostics) {
+        if (registry->count>sites)
             SUPERVISOR_TRACE("PROBE machine-entry pid=%d svc=%#lx nr=%ld publication=%s\n",
                 t->pid,(unsigned long)pc-4,number,published==1 ? "first" : "extended");
-        else SUPERVISOR_TRACE("PROBE machine-entry-unavailable pid=%d svc=%#lx nr=%ld pools=%u\n",
+        else if (registry->deferred_count>misses) SUPERVISOR_TRACE("PROBE machine-entry-unavailable pid=%d svc=%#lx nr=%ld pools=%u\n",
                 t->pid,(unsigned long)pc-4,number,registry->pool_count);
     }
     return published==1 ? 1 : published==-ENOSPC ? -ENOSPC : 0;
@@ -476,7 +471,9 @@ int entry_context(struct thread *t,enum md_execution_context reason) {
 }
 
 static int entry_return_pending(const struct thread *t) {
-    return signal_return_pending(t) || md_debugger_stop_pending(debugger,t->pid);
+    /* A freeze can arrive during classification. A native handoff need
+     * never report back, so checkpoint before releasing the guest frame. */
+    return signal_return_pending(t) || md_debugger_stop_pending(debugger,t->pid) || freezer_requested(t);
 }
 
 int task_stop_pending(const struct thread *t) {
@@ -646,10 +643,11 @@ int entry_require_stop(struct thread *t,enum md_execution_context reason,long re
     return 1;
 }
 
-void entry_effect(struct thread *t,long number,const uint64_t args[6],void (*complete)(struct thread *,long)) {
+static void entry_effect_begin(struct thread *t,long number,const uint64_t args[6],int interruptible,
+        void (*complete)(struct thread *,long)) {
     CHECK(t->entry.control && !t->entry.stop.resume && !t->entry.effect);
     t->entry.effect_cancelled=0;
-    t->entry.waiting=md_execution_native_context(number,args)==MD_CONTEXT_WAIT;
+    t->entry.waiting=interruptible;
     if (t->entry.waiting && task_stop_pending(t)) {
         /* A preparation stop can consume the attach interrupt. Cancel only
          * the unstarted wait, through its owner, before publishing an effect. */
@@ -661,7 +659,17 @@ void entry_effect(struct thread *t,long number,const uint64_t args[6],void (*com
     if (statistics) ++statistics->entry_effects;
     SUPERVISOR_TRACE("PROBE entry-effect pid=%d nr=%ld args=%llu,%llu,%llu,%llu\n",t->pid,number,
         (unsigned long long)args[0],(unsigned long long)args[1],(unsigned long long)args[2],(unsigned long long)args[3]);
-    md_broker_entry_effect(broker,t->entry.control,number,args);
+    md_broker_entry_effect(t->entry.control,number,args,interruptible);
+    if (t->entry.waiting) freezer_park(t);
+}
+
+void entry_effect(struct thread *t,long number,const uint64_t args[6],void (*complete)(struct thread *,long)) {
+    entry_effect_begin(t,number,args,md_execution_native_context(number,args)==MD_CONTEXT_WAIT,complete);
+}
+
+void entry_task_effect(struct thread *t,const struct md_task_call_arguments *call,
+        void (*complete)(struct thread *,long)) {
+    entry_effect_begin(t,call->number,(const uint64_t *)call->value,!!(call->flags&MD_TASK_CALL_INTERRUPTIBLE),complete);
 }
 
 struct md_entry_native *entry_native_journal(const struct thread *t) {
@@ -728,6 +736,7 @@ int entry_wait_begin(struct thread *t,int64_t deadline,void (*complete)(struct t
             *at=t;
         }
         md_broker_entry_wait(t->entry.control);
+        freezer_park(t);
     }
     /* EVENT_WAIT: the retained channel sleeps on its response futex. Provider
      * readiness or a deadline completes it without stopping the guest; an
@@ -917,11 +926,6 @@ void dispatch_complete(struct thread *t,long value) {
     if (completed_event_resume(t)) return;
     execution_sigpipe(t);
     t->phase=IDLE; resume(pid,0);
-}
-
-int uts_access(const struct thread *t,long number) {
-    return number==SYS_uname || md_identity_capable_in(&t->identity,
-        md_uts_namespace_owner(t->resources.uts),CAP_SYS_ADMIN) ? 0 : -EPERM;
 }
 
 void execution_begin(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *r,const char *mask_reason) {
@@ -1326,7 +1330,6 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
         buffer_capture(t,r);
         continuation(t); return;
     }
-    long result=-EINVAL;
     if (t->fs.waiting || t->fs.return_waiting || (t->fs.call && !md_fs_buffer_ack_pending(t->fs.call)
             && !md_fs_buffer_export_pending(t->fs.call)
             && !md_fs_buffer_snapshot_pending(t->fs.call)
@@ -1342,7 +1345,7 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
             && control->command!=MD_BUFFER_READONLY_INSTALL
             && control->command!=MD_BUFFER_SIGNAL_ENABLE && control->command!=MD_BUFFER_TAKE
             && control->command!=MD_BUFFER_RELEASE && control->command!=MD_BUFFER_PROBE && control->command!=MD_BUFFER_UTS
-            && control->command!=MD_BUFFER_IDENTITY
+            && control->command!=MD_BUFFER_IDENTITY && control->command!=MD_BUFFER_IDENTITY_QUERY
             && control->command!=MD_BUFFER_PROCESS_QUERY
             && control->command!=MD_BUFFER_PROCESS_WAIT
             && control->command!=MD_BUFFER_SIGNAL_SEND
@@ -1397,6 +1400,29 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
          * a slot becomes available; cancellation retires its ordinary lease. */
         t->fs.waiting=1; buffer_take(t); return;
     }
+    dispatch_buffer(t,control,r);
+}
+
+void buffer_take(struct thread *t) {
+    retry_clear(t,RETRY_BUFFER);
+    const struct supervisor_control_request *control=&t->fs.request;
+    int start=control->command==MD_BUFFER_PROC_START;
+    int query=md_adapter_buffer_query(control->command);
+    struct md_interception_buffers *pool=md_memory_buffers(t->memory);
+    int error=md_buffers_take_sized(pool,start || query ? 0 : control->args[0],&t->fs.buffer);
+    if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_BUFFER,pool,MD_BUFFER_ORDINARY); return; }
+    t->fs.waiting=0;
+    uintptr_t address=error ? 0 : md_memory_buffer_address(t->memory,&t->fs.buffer);
+    if (!error && !address) { CHECK(!buffer_release(t)); error=-EINVAL; }
+    if (!error && start) { proc_io_begin(t); return; }
+    /* A queued query has already passed admission. Resume just the owning
+     * operation, without capturing or charging the control a second time. */
+    if (!error && query) { dispatch_buffer(t,control,NULL); return; }
+    buffer_reply(t,error ? error : (long)address);
+}
+
+static void dispatch_buffer(struct thread *t,const struct supervisor_control_request *control,
+        const struct user_pt_regs *r) {
     switch (control->command) {
     case MD_FS_BUFFER_RESULT_REPLAY:
     case MD_FS_BUFFER_RESULT_SETTLE:
@@ -1425,7 +1451,7 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
     case MD_BUFFER_EPOLL_CAPTURE_READY:
     case MD_BUFFER_EPOLL_CAPTURE_SENT:
     case MD_BUFFER_EPOLL_CAPTURE_OBSERVED:
-    case MD_BUFFER_EPOLL_WAIT:
+    case MD_BUFFER_READINESS_WAIT:
         readiness_buffer_control(t,control,r); return;
     case MD_FS_BUFFER_IPC_IO_PREPARE:
     case MD_FS_BUFFER_IPC_IO_COPY:
@@ -1494,10 +1520,11 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
         task_buffer_control(t,control); return;
     case MD_BUFFER_UTS:
         domain_buffer_control(t,control); return;
+    case MD_BUFFER_IDENTITY_QUERY:
     case MD_BUFFER_IDENTITY:
         identity_buffer_control(t,control); return;
     }
-    buffer_reply(t,result); adapter_progress();
+    buffer_reply(t,-EINVAL); adapter_progress();
 }
 
 static int resource_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r,unsigned long *cookie) {
@@ -1512,12 +1539,7 @@ static int resource_call(struct thread *t,const struct seccomp_data *call,struct
         memory_begin(t,call,r,MEMORY_DETACH); return 1;
     }
     switch (*cookie) {
-    case MD_INTERCEPT_FD:
-        if (md_clone_call(call->nr) && (md_shm_space_used(t->shm_space) || md_memory_has_policy(t->memory))
-                && !(t->process_op.cloning&CLONE_VM)) {
-            memory_begin(t,call,r,MEMORY_FORK); return 1;
-        }
-        break;
+    case MD_INTERCEPT_FD: break;
     case MD_INTERCEPT_CAPTURE:
         /* A resident request must first recover its genuine kernel carrier;
          * the six-argument channel frame is not that carrier's authority. */
@@ -1639,15 +1661,18 @@ void resume(pid_t pid, int sig) {
             if (md_debugger_event(debugger,pid,PTRACE_EVENT_EXIT,t->close.message)) return;
         }
         if (t->close.terminal==MD_EXIT_FILES) {
-            t->close.terminal=MD_EXIT_REAP;
+            t->close.terminal=MD_EXIT_CONTINUE;
             md_resources_exit_files(&t->resources,&t->close.closed);
             close_event_begin(t,PTRACE_EVENT_EXIT,t->close.message);
             return;
         }
         /* No guest instruction or syscall remains after the exit event. Keep
          * ownership until waitpid reaps it, without resuming adapter/debug steps. */
-        if (retained_depart(t,RETAINED_EXIT)) return;
-        if (tracee_request(t,PTRACE_CONT,NULL,NULL,"continue-exit")) t->kernel_stopped=0;
+        if (task_exit_resumed(t) || retained_depart(t,RETAINED_EXIT)) return;
+        if (tracee_request(t,PTRACE_CONT,NULL,NULL,"continue-exit")) {
+            t->close.terminal=MD_EXIT_REAP;
+            t->kernel_stopped=0;
+        }
         return;
     }
     /* A retained asynchronous signal or carrier can resume through this
@@ -1700,7 +1725,7 @@ void resume(pid_t pid, int sig) {
     }
     CHECK(!md_task_registry_publish(tasks, t->pid, t->tgid, &t->identity, &t->resources));
     enum phase phase = t->phase;
-    if (freezer_enabled && md_cgroup_member_freezing(t->resources.cgroup)) {
+    if (freezer_requested(t)) {
         if (debugger_at_boundary(t)) {
             CHECK(!t->freezer_resume || !sig || !t->freezer_signal || sig==t->freezer_signal);
             t->freezer_resume=1;
@@ -1859,6 +1884,9 @@ unsigned dispatch_policy(struct thread *t) {
         || t->resources.landlock;
     if (filter_selectors_required(t)) policy|=MD_DISPATCH_FILTER_SELECTORS;
     if (md_network_namespace_managed(t->resources.network)) policy|=MD_DISPATCH_NETWORK_SCOPED;
+    else if (t->execution.request.nr==SYS_socketpair && (int)t->execution.request.args[0]==AF_UNIX
+            && t->endpoint[0] && md_fd_origins_sole_owner(t->resources.files))
+        policy|=MD_DISPATCH_PRIVATE_PAIR;
     if (t->execution.request.nr==SYS_socket && t->execution.request.args[0]==AF_NETLINK
             && t->execution.request.args[2]==NETLINK_KOBJECT_UEVENT && md_fs_worker_device_events(filesystem))
         policy|=MD_DISPATCH_DEVICE_EVENTS;
@@ -2130,7 +2158,6 @@ void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct 
         info.seccomp.args[0]=regs.regs[0];
     if (observed && t->resources.files && fd_native_io(t,observed)) return;
     if (fd_close_compact(t,cookie,observed)) return;
-    if (cookie&MD_INTERCEPT_CLOSE) cookie=MD_INTERCEPT_FD;
     /* The kernel admitted this scalar read at the original SVC. Its seccomp
      * observation already identifies the credential; only x0 changes. */
     if (observed && !captured && !native_entry && cookie==MD_INTERCEPT_IDENTITY
@@ -2150,60 +2177,67 @@ void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct 
                 captured ? &regs : NULL)) return;
     if (!captured && !registers(pid, &regs)) return;
     const struct seccomp_data request=syscall_stopped(&regs,observed);
+    execution_admitted(t,status,usage,cookie,&request,&regs);
+}
+
+void execution_admitted(struct thread *t,int status,const struct rusage *usage,unsigned long cookie,
+        const struct seccomp_data *request,struct user_pt_regs *regs) {
+    pid_t pid=t->pid;
+    if (cookie&MD_INTERCEPT_CLOSE) cookie=MD_INTERCEPT_FD;
     /* An owned nonblocking wait may encounter either the baseline
      * waitid observer or a stacked PID selector. Its exit belongs to
      * the same wait owner; do not start a second observation. */
     if ((t->phase==DEBUG_WAIT_ENTRY || t->phase==DEBUG_WAIT_EXIT)
-            && (request.nr==SYS_wait4 || request.nr==SYS_waitid)) {
+            && (request->nr==SYS_wait4 || request->nr==SYS_waitid)) {
         resume(pid,0); return;
     }
     if (cookie==MD_INTERCEPT_SIGNAL && !t->entered) { resume(pid,0); return; }
-    if (t->entered && t->phase==IDLE && regs.pc!=RAW_GATE && regs.pc!=abi.task_return
-            && signal_descriptor_call(t,request.nr,(int)request.args[0])) {
-        int error=signal_control_begin(t,&request,&regs,0,NULL,0,NULL);
-        if (error) return_value(t,&regs,error);
+    if (t->entered && t->phase==IDLE && regs->pc!=RAW_GATE && regs->pc!=abi.task_return
+            && signal_descriptor_call(t,request->nr,(int)request->args[0])) {
+        int error=signal_control_begin(t,request,regs);
+        if (error) return_value(t,regs,error);
         return;
     }
     if (t->signals.host && t->entered && t->phase==IDLE
-            && (cookie==MD_INTERCEPT_SIGNAL || request.nr==SYS_rt_sigtimedwait)) {
-        if (regs.pc==RAW_GATE || regs.pc==abi.task_return) { resume(pid,0); return; }
+            && (cookie==MD_INTERCEPT_SIGNAL || request->nr==SYS_rt_sigtimedwait)) {
+        if (regs->pc==RAW_GATE || regs->pc==abi.task_return) { resume(pid,0); return; }
         /* Kernel admission at this application site is authoritative:
          * ERRNO/TRAP/KILL outrank our selector. Do not re-admit using a
          * policy which a concurrent TSYNC may have published later. */
-        if (signal_native_call(t,request.nr,request.args[1],request.args[2],request.args[3],&regs)) return;
-        if (request.nr==SYS_rt_sigpending) {
-            execution_begin(t,&request,&regs,"signal-query"); return;
+        if (signal_native_call(t,request->nr,request->args[1],request->args[2],request->args[3],regs)) return;
+        if (request->nr==SYS_rt_sigpending) {
+            execution_begin(t,request,regs,"signal-query"); return;
         }
-        if (request.nr==SYS_rt_sigaction) {
-            int error=signal_control_begin(t,&request,&regs,0,NULL,0,NULL);
-            if (error) return_value(t,&regs,error);
+        if (request->nr==SYS_rt_sigaction) {
+            int error=signal_control_begin(t,request,regs);
+            if (error) return_value(t,regs,error);
             return;
         }
-        if (request.nr==SYS_rt_sigtimedwait || request.nr==SYS_signalfd4
-                || request.nr==SYS_read || request.nr==SYS_readv) {
-            int error=signal_control_begin(t,&request,&regs,0,NULL,0,NULL);
-            if (error) return_value(t,&regs,error);
+        if (request->nr==SYS_rt_sigtimedwait || request->nr==SYS_signalfd4
+                || request->nr==SYS_read || request->nr==SYS_readv) {
+            int error=signal_control_begin(t,request,regs);
+            if (error) return_value(t,regs,error);
             return;
-        } else if (request.nr==SYS_ppoll || request.nr==SYS_pselect6
-                || request.nr==SYS_epoll_pwait || request.nr==SYS_epoll_pwait2 || request.nr==SYS_rt_sigsuspend)
+        } else if (request->nr==SYS_ppoll || request->nr==SYS_pselect6
+                || request->nr==SYS_epoll_pwait || request->nr==SYS_epoll_pwait2 || request->nr==SYS_rt_sigsuspend)
             cookie=MD_INTERCEPT_DISPATCH;
-        else cookie=md_seccomp_filter_call(request.nr,request.args[0],request.args[1])
+        else cookie=md_seccomp_filter_call(request->nr,request->args[0],request->args[1])
             ? MD_INTERCEPT_OBSERVE : MD_INTERCEPT_NATIVE;
     }
     if (t->entry.fence_result) {
         int result=t->entry.fence_result; t->entry.fence_result=0;
-        return_value(t,&regs,result); return;
+        return_value(t,regs,result); return;
     }
     if (cookie==MD_INTERCEPT_TASK) {
-        if (t->phase==DISPATCHING && request.instruction_pointer==abi.adapter_native_return
+        if (t->phase==DISPATCHING && request->instruction_pointer==abi.adapter_native_return
                 && t->descriptors.job==MD_FD_DUPLICATE_BEGIN) {
-            fd_begin(t,&request,&regs,MD_INTERCEPT_FD); return;
+            fd_begin(t,request,regs,MD_INTERCEPT_FD); return;
         }
         /* Only an already-owned wait may use the service gate when
          * the application's filter denies ppoll. The original call
          * has passed admission; a direct application ppoll has not. */
-        if (request.instruction_pointer==abi.task_return && request.nr==SYS_ppoll
-                && !request.args[0] && !request.args[1]
+        if (request->instruction_pointer==abi.task_return && request->nr==SYS_ppoll
+                && !request->args[0] && !request->args[1]
                 && (task_parked(t) || t->phase==DEBUG_PARK_EXIT)) {
             /* INTERRUPT can coalesce with this pre-effect seccomp stop.
              * Consume ready work here rather than enter a now-unwoken wait. */
@@ -2214,53 +2248,53 @@ void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct 
         /* All admitted C-native effects share this Base boundary. Restore the
          * application mask only for the kernel operation, then shield cleanup.
          * The resident variant uses the same classification and a journal. */
-        uint64_t args[6]; memcpy(args,request.args,sizeof(args));
-        enum md_execution_context native=md_execution_native_context(request.nr,args);
-        int substituted=t->execution.request.nr==SYS_accept && request.nr==SYS_accept4;
-        if (t->phase==DISPATCHING && request.instruction_pointer==abi.adapter_native_return
+        uint64_t args[6]; memcpy(args,request->args,sizeof(args));
+        enum md_execution_context native=md_execution_native_context(request->nr,args);
+        int substituted=t->execution.request.nr==SYS_accept && request->nr==SYS_accept4;
+        if (t->phase==DISPATCHING && request->instruction_pointer==abi.adapter_native_return
                 && (native==MD_CONTEXT_COUNT || native==MD_CONTEXT_WAIT)
-                && (!substituted || (request.args[0]==t->execution.request.args[0]
-                    && !request.args[3] && !!request.args[1]==!!t->execution.request.args[1]))) {
+                && (!substituted || (request->args[0]==t->execution.request.args[0]
+                    && !request->args[3] && !!request->args[1]==!!t->execution.request.args[1]))) {
             if (!restore_mask(t)) return;
             t->phase=ADAPTER_NATIVE; resume(pid,0);
         }
-        else return_value(t,&regs,-EPERM);
+        else return_value(t,regs,-EPERM);
         return;
     }
-    if (entry_fence_admission(t,&regs,status,usage)) return;
-    if (t->phase==IDLE && (request.nr==SYS_ptrace || request.nr==SYS_wait4
-            || request.nr==SYS_waitid)
-            && debugger_call(t,&request,&regs)) return;
+    if (entry_fence_admission(t,regs,status,usage)) return;
+    if (t->phase==IDLE && (request->nr==SYS_ptrace || request->nr==SYS_wait4
+            || request->nr==SYS_waitid)
+            && debugger_call(t,request,regs)) return;
     if (statistics) {
-        if ((unsigned)request.nr < 512) statistics->calls[request.nr].trace++;
+        if ((unsigned)request->nr < 512) statistics->calls[request->nr].trace++;
         else statistics->unknown++;
     }
-    if (resource_call(t,&request,&regs,&cookie)) return;
+    if (resource_call(t,request,regs,&cookie)) return;
     if (cookie == MD_INTERCEPT_NATIVE) {
         if (t->phase==IDLE && md_debugger_step(debugger,pid)) {
-            t->debug.step_call=1; execution_retain(t,&request,&regs); t->phase=OBSERVING;
+            t->debug.step_call=1; execution_retain(t,request,regs); t->phase=OBSERVING;
         }
-        if (diagnostics && statistics && t->phase == IDLE && (unsigned)request.nr < 512
-                && statistics->calls[request.nr].trace <= 4) {
+        if (diagnostics && statistics && t->phase == IDLE && (unsigned)request->nr < 512
+                && statistics->calls[request->nr].trace <= 4) {
             SUPERVISOR_TRACE("PROBE native arguments pid=%d nr=%llu args=%#llx,%#llx,%#llx,%#llx,%#llx,%#llx\n",
-                pid,regs.regs[8],regs.regs[0],regs.regs[1],regs.regs[2],regs.regs[3],regs.regs[4],regs.regs[5]);
-            execution_retain(t,&request,&regs); t->phase=OBSERVING;
+                pid,regs->regs[8],regs->regs[0],regs->regs[1],regs->regs[2],regs->regs[3],regs->regs[4],regs->regs[5]);
+            execution_retain(t,request,regs); t->phase=OBSERVING;
         }
         resume(pid, 0); return;
     }
     if (cookie == MD_INTERCEPT_EXEC) {
         CHECK(t->phase == DISPATCHING);
         if (!restore_mask(t)) return;
-        t->phase = EXECUTING; fd_begin(t,&request,&regs,0); return;
+        t->phase = EXECUTING; fd_begin(t,request,regs,0); return;
     }
     if (cookie == MD_INTERCEPT_OBSERVE) {
         if (!t->ready || t->phase!=IDLE)
             fprintf(stderr,"guest-runtime: unexpected observation pid=%d ready=%d phase=%d pc=%#llx nr=%d savedPc=%#llx savedNr=%d install=%d\n",
-                pid,t->ready,t->phase,regs.pc,request.nr,t->execution.registers.pc,
+                pid,t->ready,t->phase,regs->pc,request->nr,t->execution.registers.pc,
                 t->execution.request.nr,t->seccomp.install!=NULL);
         CHECK(t->ready && t->phase == IDLE);
-        t->seccomp.length = describe_filter(pid,&request);
-        execution_retain(t,&request,&regs); t->phase = OBSERVING;
+        t->seccomp.length = describe_filter(pid,request);
+        execution_retain(t,request,regs); t->phase = OBSERVING;
         resume(pid, 0); return;
     }
     if (cookie==MD_INTERCEPT_READINESS) cookie=MD_INTERCEPT_DISPATCH;
@@ -2273,12 +2307,12 @@ void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct 
         long raw_event=ptrace(PTRACE_GETEVENTMSG,pid,NULL,&raw_cookie);
         long raw_call=ptrace(PTRACE_GET_SYSCALL_INFO,pid,(void *)sizeof(raw_info),&raw_info);
         fprintf(stderr,"guest-runtime: unexpected TRACE pid=%d cookie=%lu ready=%d phase=%d pc=%#llx nr=%llu adapted=%d rawEvent=%ld/%lu rawCall=%ld/%u/%u/%llu pending=%u\n",
-            pid, cookie, t->ready, t->phase, regs.pc, regs.regs[8], t->execution.request.nr,
+            pid, cookie, t->ready, t->phase, regs->pc, regs->regs[8], t->execution.request.nr,
             raw_event,raw_cookie,raw_call,raw_info.op,raw_info.seccomp.ret_data,
             (unsigned long long)raw_info.seccomp.nr,task_wait.pending_count);
     }
     CHECK(cookie == MD_INTERCEPT_DISPATCH && t->ready && t->phase == IDLE);
-    execution_retain(t,&request,&regs); calls++; t->calls++;
+    execution_retain(t,request,regs); calls++; t->calls++;
     t->debug.step_call=md_debugger_step(debugger,pid);
     if (direct_begin(t)) return;
     if (receive_entry(t)) return;
@@ -2335,8 +2369,7 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
         if (t->phase==IPC_WAITING) { t->io.waking=0; dispatch_with_stack(t); return; }
         if (t->phase==DEBUG_PARK_EXIT) { debugger_park_complete(t,1); return; }
     }
-    if (((t->phase==RESULT_REPLAY_ENTRY) || (t->phase==RESULT_REPLAY_EXIT)) && fs_result_exit(t,pid)) return;
-    if ((t->fs.direct==DIRECT_ADMIT) && fs_direct_exit(t,pid)) return;
+    if (t->phase==RESULT_REPLAY_ENTRY || fs_publication_exit(t)) { fs_result_event(t); return; }
     if (((t->phase==PROCESS_INIT_ENTRY) || (t->phase==PROCESS_INIT_EXIT) || (t->phase==PROCESS_OBSERVING)) && task_process_exit(t,pid)) return;
     if (t->descriptors.running && descriptors_native_exit(t)) return;
     if (interrupted_operation(t)) return;
@@ -2559,7 +2592,10 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
         CHECK(process_vm_readv(pid, &local, 1, &remote, 1, 0) == sizeof(received));
         CHECK(received.magic == MD_INTERCEPTION_MAGIC && received.size == sizeof(received)
             && received.ready == checkpoint && received.copy_end > received.copy_begin);
-        if (abi.magic && (int)regs.regs[0]<0) received.range_fallback=abi.range_fallback;
+        if (abi.magic && (int)regs.regs[0]<0) {
+            received.range_fallback=abi.range_fallback;
+            received.observe_code_writes=abi.observe_code_writes;
+        }
         CHECK(!abi.magic || !memcmp(&abi, &received, sizeof(abi)));
         abi = received;
         checkpoints.begin=abi.code_begin; checkpoints.end=abi.code_end;
@@ -2599,6 +2635,7 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
         if (statistics) regs.regs[0]|=MD_INTERCEPTION_STATISTICS;
         if (md_host_logical_sigsys()) regs.regs[0]|=MD_INTERCEPTION_HOST_POLICY;
         regs.regs[0]|=abi.range_fallback;
+        if (abi.observe_code_writes) regs.regs[0]|=MD_INTERCEPTION_CODE_WRITES;
         if (!set_registers(pid, &regs)) return;
         describe_process(pid, 0);
         SUPERVISOR_TRACE("PROBE guest image ready pid=%d\n", pid); resume(pid, 0);

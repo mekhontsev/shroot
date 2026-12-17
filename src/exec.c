@@ -6,6 +6,7 @@
 #include "file_calls.h"
 #include "linux_abi.h"
 #include "raw.h"
+#include "path_number.h"
 #include "socket_routes.h"
 #include "fs_buffer.h"
 #include "adapter_buffer.h"
@@ -72,14 +73,12 @@ int md_command_take_images(struct md_command *c,int loader,int execfd) {
     }
     return 0;
 }
-int md_command_initial(const struct md_fs *fs, struct md_command *c, const char *path, char *const argv[]) {
-    int error=md_command_arguments(c,path,argv);
-    if (error) return error;
+int md_command_initial(const struct md_fs *fs, struct md_command *c) {
     struct md_command_recipe recipe;
-    error=(int)prepare_retained(fs,AT_FDCWD,path,0,0,&recipe,0);
+    int error=(int)prepare_retained(fs,AT_FDCWD,c->path,0,0,&recipe,0);
     if (!error) error=md_command_apply_recipe(c,&recipe);
     if (!error) error=md_command_take_images(c,recipe.loader,recipe.execfd);
-    if (error) { md_fs_buffer_exec_cancel(); md_command_close(c); }
+    if (error) md_fs_buffer_exec_cancel();
     return error;
 }
 long md_guest_execat(const struct md_fs *fs, int base, const char *program, char *const argv[], char *const env[],
@@ -107,21 +106,16 @@ long md_guest_execat(const struct md_fs *fs, int base, const char *program, char
     const char *invocation = *path && (*path == '/' || base == AT_FDCWD) ? path : identity;
     struct md_command c;
     int loader=0, execfd=0;
+    r=md_command_arguments(&c,invocation,argv);
+    if (r<0) return r;
     if (fs->endpoint[0]) {
-        r=md_command_arguments(&c,invocation,argv);
-        if (r<0) return r;
         struct md_command_recipe recipe;
         r=prepare_retained(fs,base,path,flags,inaccessible,&recipe,prepared);
         if (!r) { loader=recipe.loader; execfd=recipe.execfd; r=md_command_apply_recipe(&c,&recipe); }
         if (r<0) { md_fs_buffer_exec_cancel(); md_command_close(&c); return r; }
     } else {
-        struct md_program input;
-        r=!*path ? md_program_capture(fs,base,identity,&input)
-            : md_program_acquire(fs,base,path,(flags&AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0,&input);
-        if (r<0) return r;
-        r=md_command_prepare(fs,&c,invocation,argv,&input,inaccessible);
-        RAW1(close,input.fd);
-        if (r<0) return r;
+        r=md_command_direct(fs,&c,base,path,(flags&AT_SYMLINK_NOFOLLOW) ? O_NOFOLLOW : 0,inaccessible);
+        if (r<0) { md_command_close(&c); return r; }
         loader=c.interpreter_fd>=0;
         r=md_guest_buffer_control(MD_FS_BUFFER_EXEC_RETAIN,c.fd,c.interpreter_fd);
         md_command_close_images(&c);

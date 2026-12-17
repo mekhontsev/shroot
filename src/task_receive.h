@@ -11,6 +11,8 @@ struct md_task_receive {
     uintptr_t messages, timeout;
     int socket, flags;
     unsigned count, batch, inline_receive, batch_prepared;
+    /* The caller's control space, before adding private ancillary storage. */
+    unsigned accepts_rights;
     /* Adapter owns no allocation/output work when no message was received. */
     unsigned finish_error;
 };
@@ -21,11 +23,11 @@ struct md_task_receive_frame {
     long result;
     int io_completed;
     unsigned cursor, offset, total, count;
-    int descriptors[253];
+    int descriptors[MD_FD_RECEIPT_MAX];
     uint64_t token;
     struct iovec vector;
     struct md_msghdr message;
-    struct { _Alignas(struct md_cmsghdr) char bytes[MD_CMSG_SPACE(253*sizeof(int))]; } control;
+    struct { _Alignas(struct md_cmsghdr) char bytes[MD_CMSG_SPACE(MD_FD_RECEIPT_MAX*sizeof(int))]; } control;
     struct md_fd_capture_frame capture;
     /* Optional entry snapshot; only a completed, owned receive sets prepared. */
     unsigned prepared;

@@ -1,9 +1,10 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
 #include "mount_graph.h"
+#include "sealed_manifest.h"
 #include "fs_mount_internal.h"
 #include "mount_topology.h"
-#include "sealed_manifest.h"
+#include "parcel_rights.h"
 #include "inode_internal.h"
 #include "mount_stream.h"
 #include "fd_bundle.h"
@@ -19,14 +20,15 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { MAGIC=0x4d444d47U, VERSION=18, HEADER=144 };
+enum { MAGIC=0x4d444d47U, VERSION=19, HEADER=144 };
 enum { INODE=1, DETACHED=2, RETIRED=4, LOCKED=8, PROC=16, PARENTLESS=32, ROOT_PROVIDERS=64, HOST_SYSFS=128, HOST_DEVFS=256, HOST_DEVICES=512, HOST_PROCFS=1024 };
 enum { DEVPTS=2048 };
 #define HOST_PROVIDERS (HOST_SYSFS|HOST_DEVFS|HOST_DEVICES|HOST_PROCFS|DEVPTS)
 struct entry { uint32_t parent, flags; struct md_fd_identity source, target, policy, super_policy;
     uint32_t storage, descriptor; uint64_t generation, proc_namespace;
     uint32_t shared, master, unbindable, reserved; struct md_procfs_policy proc_policy; };
-struct storage { struct md_fd_identity root; uint32_t start, count; };
+struct store_key { struct md_fd_identity catalogue; char scope[32]; };
+struct storage { struct store_key key; uint32_t start, count; };
 struct manifest {
     uint32_t magic, version, count, storages;
     struct md_fd_identity root_policy;
@@ -46,7 +48,7 @@ struct md_mount_graph {
     uint64_t revision, observed;
     struct md_fd_identity identity;
 };
-_Static_assert(sizeof(struct entry)==128 && sizeof(struct storage)==24,"mount graph entry layout");
+_Static_assert(sizeof(struct entry)==128 && sizeof(struct storage)==56,"mount graph entry layout");
 _Static_assert(offsetof(struct manifest,entries)==HEADER,"mount graph header layout");
 
 static void manifest_release(struct manifest *m) {
@@ -95,12 +97,11 @@ int md_mount_graph_check_pin(const struct md_mount_namespace *view, int pin) {
 static size_t manifest_size(const struct manifest *m) {
     return HEADER+m->count*sizeof(struct entry)+m->storages*sizeof(struct storage);
 }
-static size_t manifest_bytes(const struct manifest *m, unsigned char *bytes) {
-    size_t n=HEADER+m->count*sizeof(struct entry);
-    memcpy(bytes,m,HEADER);
-    if (m->count) memcpy(bytes+HEADER,m->entries,m->count*sizeof(struct entry));
-    if (m->storages) memcpy(bytes+n,m->storage,m->storages*sizeof(struct storage));
-    return manifest_size(m);
+static int publish_manifest(const struct manifest *m) {
+    /* Described records already occupy their wire offsets. Empty and
+     * unavailable graphs consist solely of the in-struct header. */
+    if (m->allocation) memcpy(m->allocation,m,HEADER);
+    return md_sealed_manifest_create("shroot-mount-graph",m->allocation ? m->allocation : m,manifest_size(m));
 }
 static int manifest_same(const struct manifest *a, const struct manifest *b) {
     return a->count==b->count && a->storages==b->storages
@@ -108,13 +109,48 @@ static int manifest_same(const struct manifest *a, const struct manifest *b) {
         && (!a->count || !memcmp(a->entries,b->entries,a->count*sizeof(struct entry)))
         && (!a->storages || !memcmp(a->storage,b->storage,a->storages*sizeof(struct storage)));
 }
-static unsigned stores(const struct md_view_mount *entries, unsigned size, struct md_inode_lifetime **owners) {
-    unsigned count=0;
+static struct store_key store_key(const struct md_inode_lifetime *owner) {
+    struct store_key key={.catalogue={owner->device,owner->inode}};
+    memcpy(key.scope,owner->scope,sizeof(key.scope));
+    return key;
+}
+static int same_store(const struct store_key *a,const struct store_key *b) {
+    return md_fd_identity_same(a->catalogue,b->catalogue) && !memcmp(a->scope,b->scope,sizeof(a->scope));
+}
+static unsigned store_hash(uint64_t device,uint64_t inode,const char scope[32]) {
+    uint64_t words[4];
+    memcpy(words,scope,sizeof(words));
+    return md_mount_key_hash(words[0]^words[1]^words[2]^words[3],device,inode);
+}
+_Static_assert(MD_FS_MOUNTS_MAX<=UINT16_MAX,"one-based graph indices");
+static unsigned index_capacity(unsigned count) {
+    unsigned capacity=4;
+    while (capacity<2*count) capacity*=2;
+    return capacity;
+}
+/* Preserve first occurrence order, including for different leases on the
+ * same scope. A single shared store needs no hash table initialization. */
+static unsigned stores(const struct md_view_mount *entries,unsigned size,
+        struct md_inode_lifetime **owners,uint16_t *indices) {
+    unsigned count=0,capacity=index_capacity(size);
+    uint16_t slots[capacity];
     for (unsigned i=0;i<size;++i) {
         struct md_inode_lifetime *owner=entries[i].storage;
         if (!owner) continue;
-        unsigned j=0; while (j<count && !md_inode_lifetime_same(owner,owners[j])) ++j;
-        if (j==count) owners[count++]=owner;
+        unsigned id=1;
+        if (!count) owners[count++]=owner;
+        else if (owner!=owners[0] && !md_inode_lifetime_same(owner,owners[0])) {
+            if (count==1) memset(slots,0,sizeof(slots));
+            unsigned at=store_hash(owner->device,owner->inode,owner->scope)&(capacity-1);
+            while ((id=slots[at]) && !md_inode_lifetime_same(owner,owners[id-1]))
+                at=(at+1)&(capacity-1);
+            if (!id) {
+                owners[count++]=owner;
+                id=count;
+                slots[at]=(uint16_t)id;
+            }
+        }
+        if (indices) indices[i]=(uint16_t)id;
     }
     return count;
 }
@@ -125,7 +161,7 @@ unsigned md_mount_graph_capture_rights(struct md_mount_namespace *view) {
     if (!view || (view->tree && view->tree->count>MD_FS_MOUNTS_MAX)) return 0;
     if (md_mount_graph_sync(view)) return 0;
     struct md_inode_lifetime *owners[(view->tree ? view->tree->count : 0)+1];
-    unsigned count=stores(view->tree ? view->tree->mounts : NULL,view->tree ? view->tree->count : 0,owners), rights=2;
+    unsigned count=stores(view->tree ? view->tree->mounts : NULL,view->tree ? view->tree->count : 0,owners,NULL), rights=2;
     for (unsigned i=0;i<count;++i) {
         unsigned n=md_inode_custody_rights(owners[i]);
         if (n!=MD_INODE_CUSTODY_ROOT_FDS) rights+=n;
@@ -147,37 +183,16 @@ void md_mount_graph_close(struct md_mount_graph *graph) {
         free(graph);
     }
 }
-static int compare_fd(const void *a, const void *b) {
-    int x=*(const int *)a, y=*(const int *)b; return (x>y)-(x<y);
-}
 void md_mount_graph_parcel_close(struct md_mount_graph_parcel *p) {
     if (!p) return;
     unsigned count=p->count>MD_MOUNT_GRAPH_FDS ? MD_MOUNT_GRAPH_FDS : p->count;
-    if (p->fd) qsort(p->fd,count,sizeof(int),compare_fd);
-    for (unsigned i=0;p->fd && i<count;++i)
-        if (p->fd[i]>=0 && (!i || p->fd[i]!=p->fd[i-1])) close(p->fd[i]);
+    md_parcel_rights_close(p->fd,count);
     free(p->fd); *p=(struct md_mount_graph_parcel){0};
 }
-static int cloexec(int fd) {
-    int flags=fcntl(fd,F_GETFD);
-    return flags<0 ? -errno : flags&FD_CLOEXEC ? 0 : -EINVAL;
-}
-static int validate_rights(const struct md_mount_graph_parcel *p) {
-    int *sorted=calloc(p->count,sizeof(int));
-    if (!sorted) return -ENOMEM;
-    memcpy(sorted,p->fd,p->count*sizeof(int)); qsort(sorted,p->count,sizeof(int),compare_fd);
-    int r=0;
-    for (unsigned i=0;!r && i<p->count;++i)
-        r=i && sorted[i]==sorted[i-1] ? -EPROTO : cloexec(sorted[i]);
-    free(sorted); return r;
-}
-static int path_object(int fd, struct md_fd_identity expected, struct stat *st, int directory) {
-    int flags=fcntl(fd,F_GETFL);
-    if (flags<0) return -errno;
-    if (!(flags&O_PATH)) return -EPROTO;
-    if (fstat(fd,st)) return -errno;
-    if (directory && !S_ISDIR(st->st_mode)) return -EPROTO;
-    return md_fd_identity_same(md_fd_identity(st),expected) ? 0 : -EPROTO;
+static int path_object(int fd,struct md_fd_identity expected,struct stat *st,int directory) {
+    int r=md_parcel_path(fd,expected,st,-EPROTO);
+    if (!r && directory && !S_ISDIR(st->st_mode)) return -EPROTO;
+    return r;
 }
 static int source_object(int fd,struct md_fd_identity expected,struct stat *st,unsigned flags) {
     if (!(flags&HOST_PROVIDERS)) return path_object(fd,expected,st,0);
@@ -188,6 +203,32 @@ static int source_object(int fd,struct md_fd_identity expected,struct stat *st,u
     if (!md_fd_identity_same(md_fd_identity(st),expected)) return -EPROTO;
     return md_temporary_directory_check(fd);
 }
+/* Store scopes are unique within a catalogue; attached targets are unique within a
+ * parent. Index record numbers without reordering the wire descriptor spans. */
+static int unique_keys(const struct manifest *m,int storage) {
+    unsigned count=storage ? m->storages : m->count;
+    if (count<2) return 1;
+    unsigned capacity=index_capacity(count);
+    uint16_t slots[capacity];
+    memset(slots,0,sizeof(slots));
+    for (unsigned i=0;i<count;++i) {
+        const struct entry *e=storage ? NULL : m->entries+i;
+        if (e && ((e->flags&DETACHED) || m->root==i+1)) continue;
+        unsigned parent=e ? e->parent : 0;
+        struct md_fd_identity key=e ? e->target : m->storage[i].key.catalogue;
+        unsigned hash=e ? md_mount_key_hash(parent,key.device,key.inode)
+            : store_hash(key.device,key.inode,m->storage[i].key.scope);
+        unsigned at=hash&(capacity-1);
+        while (slots[at]) {
+            unsigned j=slots[at]-1;
+            if (storage ? same_store(&m->storage[i].key,&m->storage[j].key)
+                    : parent==m->entries[j].parent && md_fd_identity_same(key,m->entries[j].target)) return 0;
+            at=(at+1)&(capacity-1);
+        }
+        slots[at]=(uint16_t)(i+1);
+    }
+    return 1;
+}
 static int topology(const struct manifest *m) {
     if (m->reserved || m->unbindable>1 || (m->unbindable && (m->shared || m->master))
             || (m->shared && m->shared==m->master)) return -EPROTO;
@@ -195,6 +236,7 @@ static int topology(const struct manifest *m) {
     if (m->root ? (!m->base_descriptor || !m->base_parent) : (m->base_parent || (m->base_flags&DETACHED))) return -EPROTO;
     if (m->base_parent && (m->entries[m->base_parent-1].flags&RETIRED)) return -EPROTO;
     if (m->root && (m->entries[m->root-1].parent || (m->entries[m->root-1].flags&(DETACHED|RETIRED)))) return -EPROTO;
+    if (!unique_keys(m,0)) return -EINVAL;
     unsigned parents[m->count+1], order[m->count+1];
     memset(parents,0,sizeof(parents));
     parents[0]=m->root ? m->base_parent+1 : 0;
@@ -246,41 +288,31 @@ static int parse_manifest(unsigned char *bytes,size_t n,struct manifest *out) {
         if (!(e->flags&HOST_PROVIDERS) && (e->super_policy.device || e->super_policy.inode)) return -EPROTO;
         if (e->parent && (e->parent>out->count || (out->entries[e->parent-1].flags&RETIRED))) return -EPROTO;
         if (e->storage==owners+1) ++owners;
-        for (unsigned j=0;j<i;++j) if (!(e->flags&DETACHED) && !(out->entries[j].flags&DETACHED)
-                && out->root!=i+1 && out->root!=j+1
-                && e->parent==out->entries[j].parent
-                && md_fd_identity_same(e->target,out->entries[j].target)) return -EPROTO;
     }
     if (owners!=out->storages) return -EPROTO;
     for (unsigned i=0;i<owners;++i) {
         const struct storage *s=&out->storage[i];
         if (s->start!=next || s->count<2 || s->count>MD_INODE_CUSTODY_FDS) return -EPROTO;
         next+=s->count;
-        for (unsigned j=0;j<i;++j)
-            if (md_fd_identity_same(s->root,out->storage[j].root)) return -EPROTO;
     }
-    return topology(out) ? -EPROTO : 0;
+    return !unique_keys(out,1) || topology(out) ? -EPROTO : 0;
 }
 static int read_manifest(int fd,struct manifest *out,struct md_fd_identity *id) {
-    struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    if (st.st_size<HEADER || (uint64_t)st.st_size>HEADER+(sizeof(struct entry)+sizeof(struct storage))*MD_FS_MOUNTS_MAX)
-        return -EPROTO;
-    unsigned char *bytes=malloc((size_t)st.st_size);
-    if (!bytes) return -ENOMEM;
-    size_t n=0;
-    int r=md_sealed_manifest_read(fd,bytes,(size_t)st.st_size,&n,id);
-    if (!r) r=parse_manifest(bytes,n,out);
-    if (r) { free(bytes); *out=(struct manifest){0}; }
-    else out->allocation=bytes;
+    struct md_sealed_payload payload;
+    int r=md_sealed_manifest_load(fd,HEADER,
+        HEADER+(sizeof(struct entry)+sizeof(struct storage))*MD_FS_MOUNTS_MAX,&payload);
+    if (r) return r;
+    r=parse_manifest(payload.data,payload.size,out);
+    if (r) { free(payload.data); *out=(struct manifest){0}; }
+    else {
+        out->allocation=payload.data;
+        if (id) *id=payload.identity;
+    }
     return r;
 }
 static struct md_mount_layout layout(struct md_mount_namespace *view) {
     return (struct md_mount_layout){.base=&view->base,.root=view->root,
         .entries=view->tree ? view->tree->mounts : NULL,.count=view->tree ? view->tree->count : 0};
-}
-static int mount_slot(const struct md_mount_namespace *view, const struct md_view_mount *m, unsigned count) {
-    return md_view_mount_slot(view,m,count);
 }
 static int mount_portable(const struct md_view_mount *m) {
     if (m->cgroup || m->sysfs || m->ipc_namespace || m->file.ops) return 0;
@@ -302,7 +334,7 @@ static int check_layout(const struct md_mount_namespace *view,const struct md_mo
         if (!mount_portable(m)) return -EOPNOTSUPP;
         const struct md_view_mount *parent=NULL;
         if (m->parent) {
-            int slot=mount_slot(view,m->parent,l->count);
+            int slot=md_view_mount_slot(view,m->parent,l->count);
             if (slot<0) return -EOPNOTSUPP;
             parent=slot ? &l->entries[slot-1] : l->base;
         }
@@ -332,12 +364,15 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
     if (eligible) return eligible;
     const struct md_view_mount *entries=l->entries;
     unsigned count=l->count;
-    *out=(struct manifest){.magic=MAGIC,.version=VERSION,
+    uint16_t indices[count+1];
+    *out=(struct manifest){.magic=MAGIC,.version=VERSION,.count=count,.storages=stores(entries,count,owners,indices),
         .stream=view->graph->identity,.revision=view->graph->revision};
-    out->allocation=calloc(count ? count : 1,sizeof(struct entry)+sizeof(struct storage));
-    if (!out->allocation) return -ENOMEM;
-    out->entries=out->allocation;
-    out->storage=(struct storage *)(out->entries+count);
+    if (count) {
+        out->allocation=calloc(1,manifest_size(out));
+        if (!out->allocation) return -ENOMEM;
+        out->entries=(struct entry *)((unsigned char *)out->allocation+HEADER);
+        out->storage=(struct storage *)(out->entries+count);
+    }
     int root=md_mount_policy_share(&view->base.policy);
     if (root<0) return root;
     struct stat root_stat;
@@ -346,9 +381,7 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
     if (fstat(view->graph->pin,&root_stat)) return -errno;
     out->pin=md_fd_identity(&root_stat);
     if (fds) { fds[1]=root; fds[2]=view->graph->pin; }
-    out->count=count;
-    if (out->count>MD_FS_MOUNTS_MAX) return -EINVAL;
-    int root_slot=mount_slot(view,l->root,count), base_parent=mount_slot(view,l->base->parent,count);
+    int root_slot=md_view_mount_slot(view,l->root,count), base_parent=md_view_mount_slot(view,l->base->parent,count);
     if (root_slot<0 || base_parent<0) return -EINVAL;
     out->root=(unsigned)root_slot; out->base_parent=(unsigned)base_parent;
     out->shared=md_mount_group_id(l->base->links.shared);
@@ -366,15 +399,7 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
         out->base_descriptor=3;
         out->base_source=md_fd_identity(&l->base->native); out->base_target=md_fd_identity(&l->base->guest);
     }
-    out->storages=stores(entries,count,owners);
     unsigned next=out->base_descriptor ? 5 : 3;
-    for (unsigned i=0;i<count;++i) if (entries[i].id) next+=3+!!super_policy(&entries[i]);
-    for (unsigned i=0;i<out->storages;++i) {
-        out->storage[i]=(struct storage){.root={owners[i]->device,owners[i]->inode},
-            .start=next,.count=md_inode_custody_rights(owners[i])};
-        next+=out->storage[i].count;
-    }
-    next=out->base_descriptor ? 5 : 3;
     for (unsigned i=0;i<count;++i) {
         const struct md_view_mount *m=&entries[i]; struct entry *e=&out->entries[i];
         if (!m->generation) return -EINVAL;
@@ -383,12 +408,11 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
         e->shared=md_mount_group_id(m->links.shared);
         e->master=md_mount_group_id(m->links.master);
         e->unbindable=m->links.unbindable;
-        e->descriptor=next; next+=3+!!super_policy(m);
+        struct md_mount_policy *extra=super_policy(m);
+        e->descriptor=next; next+=3+!!extra;
         if (m->storage) {
             if (!md_view_inode(m)) return -EINVAL;
-            unsigned j=0; while (j<out->storages && !md_inode_lifetime_same(m->storage,owners[j])) ++j;
-            if (j==out->storages) return -ESTALE;
-            e->storage=j+1;
+            e->storage=indices[i];
         }
         e->flags=(md_view_inode(m) ? INODE : 0) | (m->detached ? DETACHED : 0) | (m->locked ? LOCKED : 0);
         if (m->root_providers) e->flags|=ROOT_PROVIDERS;
@@ -402,12 +426,9 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
         if (m->backing==MD_MOUNT_PROC) {
             e->flags|=PROC; e->proc_namespace=md_pid_namespace_inode(m->pid_namespace);
         }
-        if (!md_view_base(view,m->parent)) {
-            unsigned j=0;
-            while (j<count && m->parent!=&view->tree->mounts[j]) ++j;
-            if (j==count || !entries[j].id) return -EINVAL;
-            e->parent=j+1;
-        }
+        int parent=md_view_mount_slot(view,m->parent,count);
+        if (parent<0 || (parent && !entries[parent-1].id)) return -EINVAL;
+        e->parent=(unsigned)parent;
         if (fds) {
             int source=m->devpts ? md_devpts_root(m->devpts) : m->provider ? md_provider_tree_root(m->provider) : md_mount_fd(m->source);
             int r=source_object(source,md_fd_identity(&m->native),&(struct stat){0},e->flags);
@@ -416,22 +437,23 @@ static int describe(struct md_mount_namespace *view, const struct md_mount_layou
             fds[e->descriptor]=source; fds[e->descriptor+1]=md_mount_fd(m->target);
         }
         e->source=md_fd_identity(&m->native); e->target=md_fd_identity(&m->guest);
-        for (unsigned j=0;j<i;++j) if (!(e->flags&DETACHED) && !(out->entries[j].flags&DETACHED)
-                && out->root!=i+1 && out->root!=j+1
-                && e->parent==out->entries[j].parent
-                && md_fd_identity_same(e->target,out->entries[j].target)) return -EINVAL;
         int policy=md_mount_policy_share((struct md_mount_policy *)&m->policy);
         if (policy<0) return policy;
         struct stat st; if (fstat(policy,&st)) return -errno;
         e->policy=md_fd_identity(&st);
         if (fds) fds[e->descriptor+2]=policy;
-        if (super_policy(m)) {
-            int super=md_mount_policy_share(super_policy(m));
+        if (extra) {
+            int super=md_mount_policy_share(extra);
             if (super<0) return super;
             if (fstat(super,&st)) return -errno;
             e->super_policy=md_fd_identity(&st);
             if (fds) fds[e->descriptor+3]=super;
         }
+    }
+    for (unsigned i=0;i<out->storages;++i) {
+        out->storage[i]=(struct storage){.key=store_key(owners[i]),
+            .start=next,.count=md_inode_custody_rights(owners[i])};
+        next+=out->storage[i].count;
     }
     return topology(out);
 }
@@ -531,8 +553,9 @@ static int parcel(const struct manifest *data, int *fds, struct md_inode_lifetim
     }
     return r;
 }
-struct prepared { int manifest; unsigned borrowed; struct md_mount_graph_parcel parcel; struct md_mount_stream_change stream; };
-static int prepare_update(struct md_mount_namespace *view,const struct md_mount_layout *l,struct prepared *out) {
+struct prepared { int manifest; unsigned borrowed; struct md_mount_graph_parcel parcel; };
+static int prepare_update(struct md_mount_namespace *view,const struct md_mount_layout *l,
+        struct prepared *out,struct md_mount_stream_change *stream) {
     struct md_mount_graph *g=view->graph;
     if (g->writer<0) return -EPERM;
     if (g->revision==UINT64_MAX) return -EOVERFLOW;
@@ -551,13 +574,7 @@ static int prepare_update(struct md_mount_namespace *view,const struct md_mount_
     }
     if (r) { manifest_release(&data); return r; }
     data.revision=g->revision+1;
-    size_t size=manifest_size(&data);
-    unsigned char *bytes=malloc(size);
-    if (!bytes) { manifest_release(&data); return -ENOMEM; }
-    manifest_bytes(&data,bytes);
-    struct md_fd_identity id;
-    int fd=md_sealed_manifest_create("shroot-mount-graph",bytes,size,&id);
-    free(bytes);
+    int fd=publish_manifest(&data);
     if (fd<0) { manifest_release(&data); return fd; }
     fds[0]=fd;
     out->manifest=fd;
@@ -566,7 +583,7 @@ static int prepare_update(struct md_mount_namespace *view,const struct md_mount_
      * multi-view update aborts back to it. Only changes need a replay payload. */
     int payload=g->revision && !data.unavailable;
     if (payload) r=parcel(&data,fds,owners,NULL,&out->parcel,&out->borrowed);
-    if (!r) out->stream=(struct md_mount_stream_change){g->reader,g->writer,g->revision,
+    if (!r) *stream=(struct md_mount_stream_change){g->reader,g->writer,g->revision,
         payload ? out->parcel.fd : &out->manifest,payload ? out->parcel.count : 1};
     manifest_release(&data); return r;
 }
@@ -575,15 +592,19 @@ int md_mount_graph_update_many(const struct md_mount_graph_change *changes,unsig
     unsigned used=0;
     for (unsigned i=0;i<count;++i) used+=changes[i].view && changes[i].view->graph;
     if (!used) return 0;
-    struct prepared *p=calloc(used,sizeof(*p));
-    struct md_mount_stream_change *streams=calloc(used,sizeof(*streams));
-    if (!p || !streams) { free(p); free(streams); return -ENOMEM; }
+    struct prepared one={0},*p=&one;
+    struct md_mount_stream_change stream,*streams=&stream;
+    if (used>1) {
+        p=calloc(used,sizeof(*p));
+        if (!p) return -ENOMEM;
+        streams=calloc(used,sizeof(*streams));
+        if (!streams) { free(p); return -ENOMEM; }
+    }
     for (unsigned i=0;i<used;++i) p[i].manifest=-1;
     int r=0; unsigned n=0;
     for (unsigned i=0;i<count && !r;++i) {
         if (!changes[i].view || !changes[i].view->graph) continue;
-        r=prepare_update(changes[i].view,&changes[i].layout,p+n);
-        if (!r) streams[n]=p[n].stream;
+        r=prepare_update(changes[i].view,&changes[i].layout,p+n,streams+n);
         ++n;
     }
     if (!r) r=md_mount_stream_publish_many(streams,used);
@@ -597,7 +618,8 @@ int md_mount_graph_update_many(const struct md_mount_graph_change *changes,unsig
         if (p[i].manifest>=0) close(p[i].manifest);
         release_prepared(&p[i].parcel,p[i].borrowed);
     }
-    free(streams); free(p); return r;
+    if (used>1) { free(streams); free(p); }
+    return r;
 }
 int md_mount_graph_update(struct md_mount_namespace *view,const struct md_mount_layout *layout) {
     const struct md_mount_graph_change change={view,*layout};
@@ -626,9 +648,9 @@ static int export_graph(struct md_mount_namespace *view,int root,int capture,str
     }
     struct manifest data={0},known={0};
     struct md_mount_layout l=layout(view);
-    int fds[6+4*l.count]; struct md_inode_lifetime *owners[l.count+1]; struct md_fd_identity id;
+    int fds[6+4*l.count]; struct md_inode_lifetime *owners[l.count+1];
     r=describe(view,&l,&data,fds,owners);
-    if (!r) r=read_manifest(view->graph->fd,&known,&id);
+    if (!r) r=read_manifest(view->graph->fd,&known,NULL);
     /* A previous transfer could lose a right without a permanent denial.
      * Only the writer can replace that unavailable revision, and only after
      * the entire live layout has passed export validation again. */
@@ -638,7 +660,7 @@ static int export_graph(struct md_mount_namespace *view,int root,int capture,str
         r=md_mount_graph_update(view,&l);
         if (!r) {
             data.revision=view->graph->revision;
-            r=read_manifest(view->graph->fd,&known,&id);
+            r=read_manifest(view->graph->fd,&known,NULL);
         }
     }
     if (!r && !manifest_same(&known,&data)) r=-ESTALE;
@@ -691,8 +713,8 @@ static int same_objects(const struct manifest *old, const struct manifest *next)
                 || !md_fd_identity_same(a->policy,b->policy)
                 || !md_fd_identity_same(a->super_policy,b->super_policy)
                 || !!a->storage!=!!b->storage) return -ESTALE;
-        if (a->storage && !md_fd_identity_same(old->storage[a->storage-1].root,
-                next->storage[b->storage-1].root)) return -ESTALE;
+        if (a->storage && !same_store(&old->storage[a->storage-1].key,
+                &next->storage[b->storage-1].key)) return -ESTALE;
     }
     return 0;
 }
@@ -749,12 +771,11 @@ static int merge_known(struct md_mount_namespace *view,struct md_mount_namespace
     replace_manifest(view->graph,next->graph->fd,next->graph->revision); next->graph->fd=-1;
     return 0;
 }
-static int merge(struct md_mount_namespace *view,struct md_mount_namespace *next) {
-    struct manifest before={0},after={0}; struct md_fd_identity id;
-    int r=read_manifest(view->graph->fd,&before,&id);
-    if (!r) r=read_manifest(next->graph->fd,&after,&id);
+static int merge(struct md_mount_namespace *view,struct md_mount_namespace *next,struct manifest after) {
+    struct manifest before={0};
+    int r=read_manifest(view->graph->fd,&before,NULL);
     if (!r) r=merge_known(view,next,before,after);
-    manifest_release(&before); manifest_release(&after); return r;
+    manifest_release(&before); return r;
 }
 static int import_source(struct md_view_mount *m,struct md_mount_graph_parcel *p,const struct entry *e) {
     if (!(e->flags&HOST_PROVIDERS)) return md_mount_endpoint_take(&m->source,take(p,e->descriptor));
@@ -821,12 +842,14 @@ static int import_known(struct md_mount_graph_parcel *p,struct md_mount_namespac
     struct md_inode_lifetime *owners[data.storages+1];
     memset(owners,0,sizeof(owners));
     for (unsigned i=0;!r && i<data.storages;++i) {
-        const struct storage *s=&data.storage[i]; struct stat st;
-        if (fstat(p->fd[s->start+1],&st)) { r=-errno; break; }
-        if (!md_fd_identity_same(md_fd_identity(&st),s->root)) { r=-EPROTO; break; }
+        const struct storage *s=&data.storage[i];
         struct md_inode_custody_parcel custody={.count=s->count};
         for (unsigned j=0;j<s->count;++j) custody.fd[j]=take(p,s->start+j);
         r=md_inode_custody_import(&custody,custody.fd[1],&owners[i]);
+        if (!r) {
+            struct store_key actual=store_key(owners[i]);
+            if (!same_store(&actual,&s->key)) r=-EPROTO;
+        }
     }
     if (!r && *out) {
         struct manifest known={0};
@@ -852,7 +875,7 @@ static int import_known(struct md_mount_graph_parcel *p,struct md_mount_namespac
     r=md_mount_policy_import(&view->base.policy,p->fd[1]);
     if (!r) take(p,1);
     if (!r) r=md_mount_links_observe(data.shared,data.master,data.unbindable,&view->base.links);
-    if (data.count) {
+    if (!r && data.count) {
         view->tree=md_view_tree_new();
         if (!view->tree) r=-ENOMEM;
     }
@@ -895,7 +918,7 @@ static int import_known(struct md_mount_graph_parcel *p,struct md_mount_namespac
         view->base.root_providers=!!(data.base_flags&ROOT_PROVIDERS);
         view->root=data.root ? &view->tree->mounts[data.root-1] : &view->base;
     }
-    if (!r && *out) r=merge(*out,view);
+    if (!r && *out) r=merge(*out,view,data);
     if (r || *out) md_mount_namespace_release(view);
     else *out=view;
 done:
@@ -904,9 +927,9 @@ done:
 }
 static int import(struct md_mount_graph_parcel *p,struct md_mount_namespace **out) {
     if (!out || !p->fd || !p->count || p->count>MD_MOUNT_GRAPH_FDS) return -EINVAL;
-    int r=validate_rights(p);
-    struct manifest data={0}; struct md_fd_identity id;
-    if (!r) r=read_manifest(p->fd[0],&data,&id);
+    int r=md_parcel_rights_check(p->fd,p->count,-EINVAL);
+    struct manifest data={0};
+    if (!r) r=read_manifest(p->fd[0],&data,NULL);
     if (!r) r=import_known(p,out,data);
     manifest_release(&data); return r;
 }
@@ -917,7 +940,7 @@ int md_mount_graph_import(struct md_mount_graph_parcel *p, struct md_mount_names
 int md_mount_graph_restore(struct md_mount_graph_parcel *p,struct md_fd_identity stream,struct md_mount_namespace **out) {
     if (!p) return -EINVAL;
     struct manifest data={0}; struct md_fd_identity id;
-    int r=!out || !p->fd || p->count<2 || p->count>MD_MOUNT_GRAPH_FDS ? -EPROTO : validate_rights(p);
+    int r=!out || !p->fd || p->count<2 || p->count>MD_MOUNT_GRAPH_FDS ? -EPROTO : md_parcel_rights_check(p->fd,p->count,-EINVAL);
     if (!r) r=read_manifest(p->fd[0],&data,&id);
     unsigned placement=r ? 0 : placement_rights(&data);
     unsigned held=r ? 0 : snapshot_rights(&data,placement)+1, sent=2;

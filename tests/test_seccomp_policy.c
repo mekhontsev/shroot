@@ -169,6 +169,42 @@ static void replies(void) {
     puts("PASS notification replies: kernel commit witness, sender death, cancellation and completion order");
 }
 
+static void capture_budget(struct md_interception_buffers *pool,uintptr_t base) {
+    /* A PC-sensitive policy cannot discard image ranges for portability.
+     * Exhaust the route budget with the ranges, not the guest program. */
+    const unsigned count=BPF_MAXINSNS/4;
+    struct md_seccomp_gate *gates=calloc(count,sizeof(*gates)); assert(gates);
+    for (unsigned i=0;i<count;++i)
+        gates[i]=(struct md_seccomp_gate){(i+1)*0x1000,(i+2)*0x1000,-1,
+            i ? SECCOMP_RET_TRACE|201 : SECCOMP_RET_ALLOW};
+    struct md_seccomp_route route={.gates=gates,.gate_count=count,.entry_first=1,
+        .entry_image=17,.internal_gate_count=count};
+    struct sock_filter code[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES)};
+    struct sock_fprog source={2,code};
+    struct md_seccomp_capture c={0};
+    assert(md_seccomp_capture_prepare(&c,pool,base,NULL,&source,NULL,0,201,&route)==-E2BIG);
+    assert(!c.buffer.pool && !c.policy && !c.program);
+    route.internal_gate_count=1;
+    assert(!md_seccomp_capture_prepare(&c,pool,base,NULL,&source,NULL,0,201,&route));
+    assert(md_seccomp_policy_internal_gates(c.policy,gates,1));
+    assert(!md_seccomp_policy_entry_image(c.policy));
+    const struct md_seccomp_image *image=(const void *)c.program;
+    struct seccomp_data call={.nr=SYS_read,.instruction_pointer=gates[0].first};
+    uint32_t decision;
+    assert(!md_seccomp_program_eval(&image->program,&call,&decision) && decision==SECCOMP_RET_ALLOW);
+    call.instruction_pointer=gates[1].first;
+    assert(!md_seccomp_program_eval(&image->program,&call,&decision) && decision==(SECCOMP_RET_ERRNO|EACCES));
+    struct md_seccomp_policy *child=NULL;
+    struct sock_filter allow=BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+    struct sock_fprog local={1,&allow};
+    assert(!md_seccomp_policy_capture(c.policy,&local,&child));
+    md_seccomp_capture_discard(&c);
+    assert(!md_seccomp_policy_address_independent(child));
+    md_seccomp_policy_release(child);
+    free(gates);
+}
 static void capture(void) {
     struct md_interception_buffers *pool = NULL, *ordinary = NULL, *small = NULL;
     assert(!md_buffers_create_readonly(1, sizeof(struct md_seccomp_image), &pool));
@@ -191,6 +227,7 @@ static void capture(void) {
     const uint32_t calls[] = {SYS_seccomp, SYS_prctl};
     struct md_seccomp_capture c = {0}, blocked = {0};
     uintptr_t base = (uintptr_t)peer;
+    capture_budget(pool,base);
     assert(!md_seccomp_capture_prepare(&c, pool, base, NULL, &source, calls, 2, 201, NULL));
     assert(md_seccomp_capture_prepare(&c, pool, base, NULL, &source, calls, 2, 201, NULL) == -EBUSY);
     assert(md_seccomp_capture_prepare(&blocked, pool, base, NULL, &source, calls, 2, 201, NULL) == -EAGAIN);

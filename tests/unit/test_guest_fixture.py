@@ -1,5 +1,6 @@
 """Shared command transport preserves executor selection and test evidence."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 import shlex
 import sys
@@ -11,10 +12,11 @@ from unittest.mock import Mock, patch
 
 lab = Path(__file__).resolve().parents[1]
 with patch.object(sys, 'path', [str(lab), *sys.path]):
-    from client_fixture import archive_fixture
+    from client_fixture import archive_fixture, guest_libraries
     from executors.local import LocalExecutor
     from fixture_executor import probe_native_capability
     from kernel_profile import KernelProfile
+    from k3s_fixture import prepare_node_state
     from test_oci_services import Server, Suite
     from test_debugger_runtime import outcome
     from test_ipc_credentials_runtime import custody_cases
@@ -27,6 +29,18 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
 
 
 class GuestFixtureTest(unittest.TestCase):
+    def test_android_vdso_is_virtual_but_unresolved_libraries_are_errors(self):
+        loader = Path('/system/bin/linker64')
+        binary = Path('/system/bin/toybox')
+        listing = ('linux-vdso.so.1 => [vdso] (0x1234)\n'
+                   'liblog.so => /system/lib64/liblog.so (0x5678)\n')
+        with patch('client_fixture.elf_details', return_value=f' [Requesting program interpreter: {loader}]'), \
+                patch('client_fixture.subprocess.check_output', return_value=listing) as output:
+            self.assertEqual(list(guest_libraries(binary, 30)), [loader, Path('/system/lib64/liblog.so')])
+            output.return_value = listing + 'libmissing.so => not found\n'
+            with self.assertRaisesRegex(ValueError, 'unresolved dependency: libmissing'):
+                list(guest_libraries(binary, 30))
+
     def test_dynamic_rootfs_keeps_loader_and_library_aliases_without_host_symlinks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -46,6 +60,10 @@ class GuestFixtureTest(unittest.TestCase):
                     patch('client_fixture.subprocess.check_output', return_value=listing):
                 archive_fixture(root, archive, binaries=[(program, 'bin/one'), (program, 'bin/two')])
             with tarfile.open(archive) as tar:
+                for name, mode in (('bin', 0o755), ('etc', 0o755), ('tmp', 0o1777)):
+                    directory_entry = tar.getmember(name)
+                    self.assertTrue(directory_entry.isdir())
+                    self.assertEqual((directory_entry.mode, directory_entry.uid, directory_entry.gid), (mode, 0, 0))
                 entry = tar.getmember('bin/client-guest')
                 self.assertEqual((entry.mode, entry.uid, entry.gid), (0o755, 0, 0))
                 for path, expected in ((loader, b'loader'), (alias, b'library')):
@@ -65,7 +83,7 @@ class GuestFixtureTest(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({'stat', 'poll', 'epoll'},
                          {name.split(':')[1] for name in names if name.startswith('syscall-signal:')})
-        self.assertEqual({'install', 'getpid', 'getuid', 'openat', 'getpgid', 'sigmask', 'skip'},
+        self.assertEqual({'install', 'wait-restart', 'getpid', 'getuid', 'openat', 'getpgid', 'sigmask', 'skip'},
                          {name.split(':')[1] for name in names if name.startswith('seccomp-trace:')})
 
     def test_prebuilt_bundle_relocation_does_not_install_or_modify_its_source(self):
@@ -249,6 +267,41 @@ class GuestFixtureTest(unittest.TestCase):
                 suite.client.call.assert_not_called()
                 self.assertEqual(19, suite.report['commands'][0]['exitCode'])
 
+    def test_scratch_cleanup_never_targets_another_workspace(self):
+        for mode in ('app', 'shell', 'local'):
+            suite = self.suite(mode)
+            suite.finish = Mock()
+            suite.command = Mock()
+            suite.report['passed'] = True
+            suite.base = suite.executor.root = '/test/scratch'
+            suite.finish_scratch()
+            suite.finish.assert_called_once()
+            if mode == 'local':
+                suite.command.assert_not_called()
+                continue
+            suite.command.assert_called_once_with(['rm', '-rf', '--', suite.base], quiet=True)
+            suite.command.reset_mock()
+            suite.base = '/another/fixture'
+            with self.assertRaises(ValueError):
+                suite.finish_scratch()
+            self.assertFalse(suite.report['passed'])
+            suite.finish_scratch()
+            suite.command.assert_not_called()
+
+    def test_partial_node_setup_releases_only_created_paths_in_their_store(self):
+        suite = self.suite()
+        suite.observe = Mock(side_effect=[
+            dict(exitCode=0, output='K3S_STATE_DIR /etc/rancher\nK3S_STATE_DIR /var/lib/cni\n'),
+            dict(exitCode=1, output='K3S_STATE_DIR /var/lib/kubelet\nsetup failed\n')])
+        suite.command = Mock()
+        with self.assertRaisesRegex(AssertionError, 'setup failed'):
+            with ExitStack() as mounts:
+                prepare_node_state(suite, ['/run', '--store', 'server'], mounts)
+                prepare_node_state(suite, ['/run', '--store', 'agent'], mounts)
+        releases = [call.args[0] for call in suite.command.call_args_list]
+        self.assertEqual([(argv[2], argv[argv.index('rmdir') + 1:]) for argv in releases], [
+            ('agent', ['/var/lib/kubelet']), ('server', ['/var/lib/cni', '/etc/rancher'])])
+
     def test_command_requires_the_expected_exit(self):
         suite = self.suite(code=19)
         with self.assertRaises(AssertionError):
@@ -287,6 +340,10 @@ class GuestFixtureTest(unittest.TestCase):
         self.assertTrue(all(call.kwargs == {'timeout': None} for call in server.lines.get.call_args_list))
         server.lines.get.side_effect = [diagnostics, 'ready\n']
         server.ready('ready', timeout=15, exact=True)
+        server.process = Mock()
+        server.process.is_alive.return_value = False
+        server.completed(expected=19)
+        server.process.join.assert_called_once_with(None)
 
     def test_transport_failure_is_not_a_command_result(self):
         suite = self.suite()

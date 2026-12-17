@@ -22,26 +22,18 @@ static int selectors(struct md_fs_context *context, const struct md_received_fds
     if (!result.error && result.position) *out|=1U<<MD_FD_SELECTOR_WATCH;
     return result.error;
 }
-static int native_entry(struct md_fs_context *context,const struct md_received_fds *source,
-        unsigned index,int adapted,struct md_received_info *entry,struct md_received_fds **data) {
-    entry->index=(int)index;
-    int error=selectors(context,source,index,&entry->selectors);
-    if (error || !adapted) return error;
-    struct md_received_fds *payload=NULL;
-    error=md_received_fds_reserve(&payload,1);
-    if (!error) {
-        int copy=fcntl(source->fds[index],F_DUPFD_CLOEXEC,0);
-        if (copy<0) error=-errno; else payload->fds[payload->count++]=copy;
-    }
-    if (!error && source->origins) error=md_received_fds_annotate(payload,source->origins+index,1);
+static int append_fd(struct md_received_fds **data,struct md_received_info *entry,
+        int fd,struct md_fd_object *origin) {
+    if (fd<0) return -EPROTO;
     entry->index=*data ? (int)(*data)->count : 0;
-    if (!error) error=md_received_fds_join(data,&payload);
-    md_received_fds_release(payload); return error;
+    int error=md_received_fds_append(data,fd,origin);
+    if (error) close(fd);
+    return error;
 }
 int md_ipc_received_message(struct md_ipc_capsules **cache, struct md_fs_context *context,
         const struct md_received_fds *source, const int *indices, unsigned count,
         struct md_received_message *out, struct md_received_fds **expanded) {
-    if (!cache || !context || !source || !source->count || !indices || !count || count>253
+    if (!cache || !context || !source || !source->count || !indices || !count || count>MD_FD_RECEIPT_MAX
             || !out || !expanded || *expanded) return -EINVAL;
     for (unsigned i=0;i<count;++i)
         if (indices[i]<1 || (unsigned)indices[i]>=source->count) return -EBADF;
@@ -53,57 +45,66 @@ int md_ipc_received_message(struct md_ipc_capsules **cache, struct md_fs_context
     int adapted=!error;
     if (unrecognized(error)) error=0;
     if (!error && !adapted) {
-        int fds[253];
+        int fds[MD_FD_RECEIPT_MAX];
         for (unsigned i=0;i<count;++i) fds[i]=source->fds[indices[i]];
         error=md_ipc_credentials_native(authority,fds,count);
     }
     struct md_received_message plan={0};
     struct md_received_fds *data=NULL;
+    unsigned native[MD_FD_RECEIPT_MAX],borrowed=0;
     int have_capsule=0;
     for (unsigned i=0;i<count && !error;++i) {
-        int fd=source->fds[indices[i]];
+        unsigned index=(unsigned)indices[i];
+        int fd=source->fds[index];
         plan.first[i]=plan.count;
-        struct md_fs_request q={.actor=context->actor,.peer=context->peer,
-            .operation=MD_FS_IPC,.flags=MD_IPC_MESSAGE_READ,.directory={source->fds[0],fd}};
-        struct md_fs_result result;
-        /* The captured receiving endpoint selects one peer for the entire
-         * vector. An unregistered endpoint has no credential tokens to claim. */
-        int credential=adapted ? md_ipc_credentials_message(authority,&binding,&context->task.identity,
-            context->task.pid_group,&q,&result) : -ENODATA;
-        if (!credential) {
-            struct md_received_fds *sender=NULL;
-            error=plan.count==254 ? -EOVERFLOW : md_received_fds_reserve(&sender,1);
-            if (error) { if (result.fd>=0) close(result.fd); break; }
-            if (result.fd<0) { md_received_fds_release(sender); error=-EPROTO; break; }
-            sender->fds[sender->count++]=result.fd;
-            unsigned index=data ? data->count : 0;
-            error=md_received_fds_join(&data,&sender); md_received_fds_release(sender);
-            if (error) break;
-            plan.entries[plan.count++]=(struct md_received_info){.index=(int)index,.flags=MD_RECEIVED_CREDENTIALS,
-                .credentials={(pid_t)result.position,result.info.uid,result.info.gid}};
-        } else if (!unrecognized(credential)) error=credential;
-        else if (framed) {
-            if (!*cache) error=md_ipc_capsules_new(&binding,cache);
-            struct md_received_fds *payload=NULL;
-            if (!error) error=md_ipc_capsules_receive(*cache,&binding,fd,&payload);
-            if (error==-ENODATA && binding.receive_only) {
-                error=native_entry(context,source,(unsigned)indices[i],adapted,&plan.entries[plan.count++],&data);
+        if (plan.count>=MD_RECEIVED_ENTRIES) { error=-EOVERFLOW; break; }
+        if (adapted) {
+            struct md_fs_request q={.actor=context->actor,.peer=context->peer,
+                .operation=MD_FS_IPC,.flags=MD_IPC_MESSAGE_READ,.directory={source->fds[0],fd}};
+            struct md_fs_result result;
+            int credential=md_ipc_credentials_message(authority,&binding,&context->task.identity,
+                context->task.pid_group,&q,&result);
+            if (!credential) {
+                struct md_received_info *entry=&plan.entries[plan.count++];
+                entry->flags=MD_RECEIVED_CREDENTIALS;
+                entry->credentials=(struct ucred){(pid_t)result.position,result.info.uid,result.info.gid};
+                error=append_fd(&data,entry,result.fd,NULL);
                 continue;
             }
-            if (!error && (have_capsule || count>2)) error=-EPROTO;
-            if (!error && payload->count>254-plan.count) error=-EOVERFLOW;
-            unsigned offset=data ? data->count : 0;
-            for (unsigned j=0;payload && j<payload->count && !error;++j) {
-                struct md_received_info *entry=&plan.entries[plan.count++];
-                entry->index=(int)(offset+j);
-                error=selectors(context,payload,j,&entry->selectors);
-            }
-            if (!error) error=md_received_fds_join(&data,&payload);
-            md_received_fds_release(payload); have_capsule=1;
-        } else {
-            struct md_received_info *entry=&plan.entries[plan.count++];
-            error=native_entry(context,source,(unsigned)indices[i],adapted,entry,&data);
+            if (!unrecognized(credential)) { error=credential; break; }
         }
+        if (framed) {
+            if (!*cache) error=md_ipc_capsules_new(&binding,cache);
+            if (error) break;
+            struct md_received_fds *payload=NULL;
+            error=md_ipc_capsules_receive(*cache,&binding,fd,&payload);
+            if (!error) {
+                if (have_capsule || count>2) error=-EPROTO;
+                if (!error && payload->count>MD_RECEIVED_ENTRIES-plan.count) error=-EOVERFLOW;
+                unsigned offset=data ? data->count : 0;
+                for (unsigned j=0;!error && j<payload->count;++j) {
+                    struct md_received_info *entry=&plan.entries[plan.count++];
+                    entry->index=(int)(offset+j);
+                    error=selectors(context,payload,j,&entry->selectors);
+                }
+                if (!error) error=md_received_fds_join(&data,&payload);
+                md_received_fds_release(payload); have_capsule=1;
+                continue;
+            }
+            if (error!=-ENODATA || !binding.receive_only) break;
+        }
+        if (adapted) native[borrowed++]=plan.count;
+        struct md_received_info *entry=&plan.entries[plan.count++];
+        entry->index=(int)index;
+        error=selectors(context,source,index,&entry->selectors);
+    }
+    /* A registered receiver can still receive an entirely native message.
+     * Only a mixed message needs native rights in the expanded index space. */
+    for (unsigned i=0;data && !error && i<borrowed;++i) {
+        struct md_received_info *entry=&plan.entries[native[i]];
+        unsigned index=(unsigned)entry->index;
+        int copy=fcntl(source->fds[index],F_DUPFD_CLOEXEC,0);
+        error=copy<0 ? -errno : append_fd(&data,entry,copy,source->origins ? source->origins[index] : NULL);
     }
     md_ipc_binding_release(&binding);
     if (error) { md_received_fds_release(data); return error; }

@@ -60,6 +60,10 @@ usable non-loopback addresses. Prepare that resolver through the
 [environment library](library.md), or supply repeated `--dns ADDRESS` options.
 Without a usable resolver, bridge startup fails instead of silently choosing a
 public service. Explicit DNS also works in host/routed modes; none rejects it.
+Use dotted decimal IPv4 without leading zeroes, including in IPv6 literals.
+IPv4-mapped DNS addresses follow the same eligibility and duplicate checks
+as their IPv4 equivalents. The resolver retains the supplied spelling.
+For IPv4 port publication use an IPv4 literal; bracketed listeners are IPv6-only.
 
 External traffic retains the executor's host routing and VPN policy. Guest IPv6
 does not create a host IPv6 uplink. Backing ports and inherited descriptors retain
@@ -151,6 +155,9 @@ are prepared before notifications become visible; notifications precede the
 ACK, as consumers such as networkd correlate them with pending requests.
 Failures before publication roll back all affected namespaces. Once a listener
 can observe a change, a lost ACK cannot roll it back; overflow requests resync.
+Link publication refreshes carriers across veth peers. Address changes update
+the packet interfaces of their own namespace. Routing and filter updates
+invalidate forwarding decisions without rebuilding the sysfs link view.
 The journal exists only for mutations, not queries or data IO. Netlink carriers
 provide kernel readiness and queue options without changing Android interfaces.
 `network_message` supplies common bounded replies and ACKs; `network_generic`
@@ -174,6 +181,10 @@ address semantics; non-kernel destinations are unsupported.
 `network_packet` owns queued datagram framing and translates requested packet
 information and kernel SCM_CREDENTIALS, including ancillary truncation. Protocol
 membership and multicast delivery stay separate from native socketpair carriers.
+Device events use this same queue and filter contract. The publisher stores
+only the group number ahead of each payload; the guest kernel is the fixed
+sender. A short read, `MSG_PEEK` or filter truncation cannot change the group,
+and `FIONREAD` counts only the filtered payload.
 Port identities are unique within each namespace/protocol until the last socket
 description closes. User multicast snapshots sender credentials and PID ancestry
 at enqueue, so delivery after sender exit cannot adopt a reused PID. Receivers
@@ -226,8 +237,9 @@ port translation, never a data OFD. The weak fabric endpoint list unlinks before
 final release. Namespace peers can use identical internal ports. Root-fabric
 explicit binds (including port zero) and listeners reserve real Android ports
 through separate forwarding frontends; automatic outgoing binds do not publish
-a listener. A published zero-port bind selects a host-permitted port within
-the guest's ephemeral range; an explicit port keeps the host's denial.
+a listener. Both a published zero-port bind and a first `listen` without
+`bind` select a host-permitted port within the guest's ephemeral range.
+An explicit port keeps the host's denial.
 Guest backing sockets use ephemeral native ports. Conflicts and
 final release belong to the same endpoint/forwarding owners.
 Reuse options apply to guest bindings and public listeners, not to the
@@ -265,8 +277,10 @@ and addressed TCP/UDP calls. No table/fabric turn spans blocking IO or guest
 copying. TCP connect and accept jobs use the existing completion event
 and interrupt/reap path; cancellation closes an undelivered
 accepted FD. Ordinary stream IO remains native. Shared payload/vector helpers
-serve both Unix ancillary transport and routed message IO; native networking
-does not allocate these routed owners.
+serve both Unix ancillary transport and routed message IO. Native IP sends
+with ancillary data use the same capture without allocating a routed endpoint.
+Unix and IP `sendmmsg` publish only completed entries and stop after a short
+stream write, including when a subsequent entry has zero length.
 
 UDP connect, reconnect and `AF_UNSPEC` disconnect need no interruptible job,
 even on blocking sockets. The native peer change and endpoint update share
@@ -283,10 +297,12 @@ carrier keeps its bound pathname until final close.
 
 `network_connection` owns mediated TCP handshake completion and its readiness
 overlay. The relay retains the actual upstream connect; acceptance by the local
-carrier is not reported as a successful destination handshake. Blocking connects
-wait through the cancellable IO owner, while nonblocking callers use readiness
-and read-once `SO_ERROR`, shared by aliases. Errors returned directly by `connect`
-are consumed there rather than reported again through `SO_ERROR`.
+carrier is not reported as a successful destination handshake. After local
+acceptance a blocking connect observes its own attempt in the supervisor's
+event loop, without a second IO worker. A disconnect wakes the old caller
+without consuming a later attempt's result. Nonblocking callers use readiness
+and read-once `SO_ERROR`, shared by aliases. Errors returned directly by
+`connect` are consumed there rather than reported again through `SO_ERROR`.
 
 Permanent epoll subscriptions retain independent notifications; querying one
 observer never drains their shared wake source. Poll/select temporarily wait on
@@ -315,10 +331,17 @@ IPv4 `IP_PKTINFO` and IPv6 `IPV6_PKTINFO` use logical interface and destination 
 including a missing `msg_name` and truncated ancillary buffers. Send accepts
 local source/interface selection consistent with the supported route; unknown
 interfaces, nonlocal sources and unsupported routing return explicit errors.
-Native TTL/TOS ancillary settings remain available. `SO_BINDTODEVICE` and
-`SO_BINDTOIFINDEX` belong to
-the shared endpoint, retains interface identity through rename, and limits route
-selection and incoming endpoint lookup. Accepted TCP sockets inherit it. An idle
+Native TTL/TOS ancillary settings remain available.
+
+`SO_BINDTODEVICE` and `SO_BINDTOIFINDEX` select an interface in the socket's
+network namespace. Ordinary and raw IP sockets retain the binding across
+descriptor duplication and interface renames. Reusing an index after the
+interface leaves the namespace does not transfer the binding. A numeric
+selection with no live interface also requires an explicit rebind. IPv6
+scope IDs on bound and connected raw sockets retain the same interface
+identity. A per-message destination does not replace the connected peer.
+The binding limits route selection and incoming endpoint lookup.
+Accepted TCP sockets inherit it. An idle
 bound socket can change the binding transactionally, releasing or restoring its
 external port reservation; existing direct/relayed flows reject retargeting with
 `EBUSY`. Bound flows use the existing relay so link deletion/down is checked;
@@ -335,8 +358,10 @@ hop limits. UDP broadcast and multicast share the existing forwarding worker,
 bounded queues and link traversal. Each receiving socket gets an independent
 native datagram queue; reuse-address listeners retain their own subscriptions.
 Filters and counters run once per namespace ingress, not once per subscriber.
+Only sockets with active memberships enter the namespace subscription list.
 Leave, final close, interface replacement and namespace teardown retire the same
-membership owner. Ordinary unicast does not traverse multicast listeners.
+membership owner. Queued packets recheck membership before delivery. Ordinary
+unicast does not traverse multicast listeners.
 `test_network_multicast.py` verifies namespace isolation, fanout, leave/loop,
 ancillary information and unicast replies with Base and lazy entry.
 This is not packet-level isolation: native ephemeral backing ports remain
@@ -446,6 +471,9 @@ device moves fail explicitly; `TUNGETFEATURES` advertises only implemented featu
 This is not Android's VPN service and never opens the host TUN device.
 
 `network_stack` owns a lazy lwIP context for each packet-enabled namespace.
+Creating the first TUN, TAP or VXLAN prepares the context and its interfaces
+before publication. Subsequent additions and incoming moves reserve only
+the new interfaces. A failed operation does not enable packet routing.
 TCP, UDP, ICMP, ARP, IPv6 neighbor discovery, retransmissions and fragment
 reassembly use that context. The pinned upstream source has a focused state
 patch: protocol lists, sequence state, timers and caches are namespace-owned.
@@ -458,8 +486,12 @@ namespace-secret hash of the address/port tuple, independent of idle protocol
 timers. This is connection-admission work, not per-packet or native IO work.
 
 The existing fabric event loop drives bounded packet batches, nonblocking
-channel IO and a monotonic protocol timer. No thread is created per stack or
-connection. Queueing prevents recursive cross-namespace stack entry.
+channel IO and a monotonic protocol timer. Its one-shot deadline remains armed
+across packet batches until the next protocol deadline changes or the event
+is consumed. No thread is created per stack or
+connection. Queueing prevents recursive cross-namespace stack entry. Input admission
+reserves the destination namespace's packet buffer; dispatch transfers it to lwIP
+without copying the payload again.
 `network_stack_channel` connects packet TCP/UDP to the existing endpoint,
 filter/NAT and native-socket forwarding owners. TCP acceptance retains the
 remote handshake result; write acknowledgement follows admitted buffering.
@@ -469,6 +501,9 @@ the packet owner's completion wakes retirement without a delay or HUP spin.
 `network_stack_packet` validates reassembled transport and delivers raw
 observations without a second IP reassembler. Broadcast/multicast UDP enters the
 existing namespace group-delivery owner, including DHCP's zero-source discovery.
+Input policy applies before raw observation of those datagrams. The UDP socket
+receives exactly the payload declared in the transport header; the raw socket
+retains the original IP payload, including any bytes beyond the UDP datagram.
 Legacy ARP get/set/delete ioctls share permanent entries with the static-neighbor
 owner; dynamic entries remain in lwIP. Permanent entries do not require a packet
 stack. Committed static changes invalidate matching dynamic caches; failed
@@ -514,9 +549,11 @@ avoiding namespace reference cycles and duplicate routing policy. Bounded packet
 batches run on the existing fabric reactor, not a new worker. Ordinary socket
 and file reads/writes remain native.
 
-`network_neighbor` owns immutable sorted snapshots of permanent IPv4/IPv6
-neighbors and static VXLAN FDB entries. Lookups use binary search; mutations
-allocate only on the control path and participate in publication rollback.
+`network_neighbor` owns a sorted table of permanent IPv4/IPv6 neighbors and
+static VXLAN FDB entries. Binary search locates both individual keys and an
+interface's entries. The journal retains the previous snapshot until commit.
+Final device close and peer namespace teardown retire the affected range in
+place and notify subscribers without allocating a rollback journal.
 Entries retain interface lifetimes, not reusable names. Dumps, point queries,
 notifications, replacement and deletion use the same snapshot. A zero-MAC FDB
 entry selects one flood destination. Dynamic ARP/NDP resolution remains stack
@@ -561,7 +598,9 @@ accepted payload recreates it with a fresh ID. Namespace-local marks do not cros
 veth boundaries. The established/close-wait timeout sysctls apply to relay
 activity and half-close, not a full emulation of kernel TCP states. Established
 NAT bindings remain unchanged. Cached expiry minima and policy generations keep
-namespace/ruleset walks out of steady payload forwarding.
+namespace/ruleset walks out of steady payload forwarding. The relay tracks
+the earliest possible expiry across listeners and flows. A shorter timeout
+advances the check immediately; extending a lease can trigger one early scan.
 Native unmediated flows, multicast, Android conntrack,
 event multicast, arbitrary record creation and accounting extensions are outside
 this inventory. Replies obey the same bounded netlink transport; overflow fails
@@ -577,7 +616,8 @@ register use and translates the supported expression ABI to typed operations.
 Complete begin/end batches use a private
 snapshot; stale generation, invalid attributes, unsupported operations, encoding
 failure or failed response publication cannot commit a partial batch. Only a
-successful batch advances the generation. Mutation replies and state replacement
+successful batch advances the generation. The same transaction owns tentative
+listener reservations through the final acknowledgment. Mutation replies and state replacement
 share the fabric lock; queries and ordinary data IO never clone the catalogue.
 Rollback preserves individual request acknowledgments; rejected mutation echoes
 and the successful end acknowledgment are not published. Value maps support up
@@ -728,8 +768,11 @@ Revalidation replays the retained mapping between base chains, not before the
 entire hook: early raw rules see wire addresses, later filters see translated
 addresses. Reverse translation uses the corresponding destination/source NAT
 hook priority. A retained flow does not reselect NAT after an allocating rule
-changes; filtering still uses the current ruleset. Removing a publication or
-namespace still closes the flows owned by it. The admission generation
+changes; filtering still uses the current ruleset. A TCP stream accepted by a
+guest server owns both relay legs and survives closing its listening socket.
+UDP clients borrow the published socket, and DNAT flows depend on the
+publication. Removing that frontend closes its dependent flows; namespace
+teardown also retires independent streams in that namespace. The admission generation
 also preserves a binding, including no NAT, when rules change before the first
 payload. This is flow-level conntrack, not emulation of kernel packet queues or
 TCP state tracking.
@@ -792,8 +835,9 @@ keeps its sender carrier while its fanout mappings expire independently.
 Queue exhaustion drops datagrams, never reports a
 fake protocol reply. Per-fabric limits are 512 listeners, 1024 mediated TCP
 streams and 8192 UDP flows, including dormant carriers. Protocol budgets are
-separate: retained UDP reply identities do not consume TCP's larger-buffer
-allowance. Admission never evicts a valid mapping or extends its idle lifetime.
+separate: private unicast UDP carriers require no listener slot, and retained
+UDP reply identities do not consume TCP's larger-buffer allowance. Admission
+never evicts a valid mapping or extends its idle lifetime.
 Native descriptor and allocation limits still apply, and storage is allocated
 only for admitted flows.
 Idle listeners have no polling timer. Weak namespace/event identities avoid

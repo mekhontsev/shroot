@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "guest_identity.h"
-#include <elf.h>
+#include "elf.h"
+#include "exec_image.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -11,10 +12,6 @@
 #include <linux/securebits.h>
 #include <unistd.h>
 
-struct md_exec_image {
-    int fd; uint32_t uid, gid; mode_t mode;
-    struct md_file_capabilities capabilities;
-};
 struct md_identity_groups { atomic_uint references; unsigned count; uint32_t ids[]; };
 static int compare_gid(const void *a, const void *b) {
     uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
@@ -35,17 +32,25 @@ void md_identity_release(struct md_identity *v) {
     release_groups(v);
     md_user_namespace_release(v->user_namespace); v->user_namespace=NULL;
 }
-int md_identity_groups(struct md_identity *v, const uint32_t *ids, unsigned count) {
+static int assign_groups(struct md_identity *v, const uint32_t *ids, unsigned count,
+        const struct md_user_namespace *source) {
     if (count > MD_IDENTITY_GROUPS_MAX) return -EINVAL;
-    for (unsigned i = 0; i < count; i++) if (ids[i] == UINT32_MAX) return -EINVAL;
     struct md_identity_groups *g = count ? malloc(sizeof(*g) + count * sizeof(*ids)) : NULL;
     if (count && !g) return -ENOMEM;
     if (g) {
-        atomic_init(&g->references, 1); g->count = count; memcpy(g->ids, ids, count * sizeof(*ids));
+        atomic_init(&g->references, 1); g->count = count;
+        for (unsigned i=0;i<count;++i) {
+            uint32_t gid=source ? md_user_namespace_into(source,1,ids[i]) : ids[i];
+            if (gid==UINT32_MAX) { free(g); return -EINVAL; }
+            g->ids[i]=gid;
+        }
         qsort(g->ids, count, sizeof(*ids), compare_gid);
     }
     release_groups(v); v->groups = g;
     return 0;
+}
+int md_identity_groups(struct md_identity *v, const uint32_t *ids, unsigned count) {
+    return assign_groups(v,ids,count,NULL);
 }
 unsigned md_identity_group_count(const struct md_identity *v) { return v->groups ? v->groups->count : 0; }
 const uint32_t *md_identity_group_data(const struct md_identity *v) { return v->groups ? v->groups->ids : NULL; }
@@ -67,14 +72,13 @@ int md_identity_may_inspect(const struct md_identity *from, const struct md_iden
         && gid==to->gid.real && gid==to->gid.effective && gid==to->gid.saved
         && from->user_namespace==to->user_namespace && !(to->caps.permitted&~caps);
 }
-int md_identity_setgroups(struct md_identity *v, uint32_t *ids, unsigned count) {
+int md_identity_setgroups_allowed(const struct md_identity *v,unsigned count) {
     if (!md_identity_capable(v,CAP_SETGID) || !md_user_namespace_may_setgroups(v->user_namespace)) return -EPERM;
-    if (count>MD_IDENTITY_GROUPS_MAX) return -EINVAL;
-    for (unsigned i=0;i<count;++i) {
-        ids[i]=md_user_namespace_into(v->user_namespace,1,ids[i]);
-        if (ids[i]==UINT32_MAX) return -EINVAL;
-    }
-    return md_identity_groups(v,ids,count);
+    return count>MD_IDENTITY_GROUPS_MAX ? -EINVAL : 0;
+}
+int md_identity_setgroups(struct md_identity *v,const uint32_t *ids,unsigned count) {
+    int error=md_identity_setgroups_allowed(v,count);
+    return error ? error : assign_groups(v,ids,count,v->user_namespace);
 }
 
 struct md_identity md_identity_new(uint32_t uid, uint32_t gid) {
@@ -99,9 +103,9 @@ uint32_t md_identity_visible_id(const struct md_identity *v, int group, uint32_t
 uint32_t md_identity_root(const struct md_identity *v) {
     return md_user_namespace_into(v->user_namespace,0,0);
 }
-int md_identity_enter_user_namespace(struct md_identity *v) {
+int md_identity_enter_user_namespace(struct md_identity *v,uint64_t creator_nproc) {
     struct md_user_namespace *n=md_user_namespace_new(v->user_namespace,v->uid.effective,v->gid.effective,
-        md_identity_capable(v,CAP_SETFCAP));
+        md_identity_capable(v,CAP_SETFCAP),creator_nproc);
     if (!n) return -errno;
     md_user_namespace_release(v->user_namespace); v->user_namespace=n;
     v->caps=md_identity_new(0,0).caps;
@@ -141,7 +145,7 @@ int md_identity_capset(struct md_identity *v, uint64_t permitted, uint64_t effec
     v->caps.ambient &= permitted & inheritable;
     return 0;
 }
-long md_identity_cap_prctl(struct md_identity *v, unsigned long op, const unsigned long *a) {
+long md_identity_cap_prctl(struct md_identity *v, int op, const unsigned long *a) {
     switch (op) {
     case PR_GET_KEEPCAPS: return !!(v->caps.securebits & SECBIT_KEEP_CAPS);
     case PR_SET_KEEPCAPS:
@@ -299,7 +303,7 @@ uint32_t md_identity_setfsgid(struct md_identity *v, uint32_t id) {
     return md_identity_visible_id(v,1,setfs(&v->gid,md_identity_capable(v,CAP_SETGID),
         md_user_namespace_into(v->user_namespace,1,id)));
 }
-int md_identity_no_new_privs(struct md_identity *value, unsigned enable) {
+int md_identity_no_new_privs(struct md_identity *value, unsigned long enable) {
     if (enable != 1) return -EINVAL;
     value->no_new_privs = 1;
     return 0;
@@ -312,15 +316,16 @@ int md_identity_file_capable(const struct md_identity *id, uint32_t uid, uint32_
         && (cap==CAP_FOWNER || md_user_namespace_from(id->user_namespace,1,gid)!=UINT32_MAX);
 }
 
-static int image_admit(int fd, uint32_t uid, uint32_t gid, mode_t mode,
-        const struct md_file_capabilities *capabilities,int native_elf,struct md_exec_image **out) {
-    *out = NULL;
-    if (uid == UINT32_MAX || gid == UINT32_MAX || !S_ISREG(mode) || (mode & ~(S_IFREG | 07777)))
-        return -EINVAL;
+int md_exec_image_admit(int fd,uint32_t uid,uint32_t gid,mode_t mode,
+        const struct md_file_capabilities *caps,struct md_exec_image **out) {
+    *out=NULL;
+    struct md_exec_image *image;
+    int error=md_exec_image_metadata(uid,gid,mode,caps,&image);
+    if (error) return error;
     int retained = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    if (retained < 0) return -errno;
+    if (retained < 0) { error=-errno; free(image); return error; }
     struct stat st;
-    int error = fstat(retained, &st) ? -errno : 0;
+    if (fstat(retained,&st)) error=-errno;
     if (!error && !S_ISREG(st.st_mode)) error = -EACCES;
     int seals = !error ? fcntl(retained, F_GET_SEALS) : -1;
     const int required = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW;
@@ -328,29 +333,12 @@ static int image_admit(int fd, uint32_t uid, uint32_t gid, mode_t mode,
     /* Scripts cannot obtain set-ID admission. Full ELF/interpreter validation
      * remains the loader's responsibility; this accepts only the native ABI. */
     Elf64_Ehdr header;
-    ssize_t n = !error && native_elf ? pread(retained, &header, sizeof(header), 0) : -1;
-    if (!error && native_elf && (n != sizeof(header) || header.e_ident[EI_MAG0] != ELFMAG0
-            || header.e_ident[EI_MAG1] != ELFMAG1 || header.e_ident[EI_MAG2] != ELFMAG2
-            || header.e_ident[EI_MAG3] != ELFMAG3 || header.e_ident[EI_CLASS] != ELFCLASS64
-            || header.e_ident[EI_DATA] != ELFDATA2LSB || header.e_machine != EM_AARCH64
-            || header.e_ident[EI_VERSION] != EV_CURRENT || header.e_version != EV_CURRENT
-            || header.e_ehsize != sizeof(header) || (header.e_type != ET_EXEC && header.e_type != ET_DYN)))
+    if (!error && (pread(retained,&header,sizeof(header),0)!=sizeof(header) || !md_elf_native_header(&header)))
         error = -ENOEXEC;
-    struct md_exec_image *image = !error ? malloc(sizeof(*image)) : NULL;
-    if (!error && !image) error = -ENOMEM;
-    if (error) { close(retained); return error; }
-    *image = (struct md_exec_image){.fd=retained, .uid=uid, .gid=gid, .mode=mode};
-    if (capabilities) image->capabilities=*capabilities;
+    if (error) { close(retained); free(image); return error; }
+    image->fd=retained;
     *out = image;
     return 0;
-}
-int md_exec_image_admit(int fd,uint32_t uid,uint32_t gid,mode_t mode,
-        const struct md_file_capabilities *caps,struct md_exec_image **out) {
-    return image_admit(fd,uid,gid,mode,caps,1,out);
-}
-int md_exec_image_admit_interpreted(int fd,uint32_t uid,uint32_t gid,mode_t mode,
-        const struct md_file_capabilities *caps,struct md_exec_image **out) {
-    return image_admit(fd,uid,gid,mode,caps,0,out);
 }
 void md_exec_image_release(struct md_exec_image *image) {
     if (image) { close(image->fd); free(image); }

@@ -21,8 +21,10 @@ namespace. Android's hostname and domain name are not modified. The hostname,
 domainname, ostype, osrelease and version proc sysctls use typed control files.
 Each IO selects the caller's current UTS owner, including an FD inherited before
 unshare. Sysctl DAC uses canonical global IDs; namespace CAP_SYS_ADMIN does not
-override that check. Hostname/domainname support partial reads and strict string
-writes; the other fields are read-only.
+override that check. Hostname and domainname support partial reads. A write
+at a valid offset keeps the current prefix and replaces the suffix as one
+update, including when another descriptor writes concurrently. The other
+fields are read-only.
 The same sysctl provider exposes the read-only UID/GID overflow values used by
 namespace consumers; it does not read Android's global sysctl as guest policy.
 
@@ -59,6 +61,17 @@ and native queues do not allocate this subscription or capture an extra FD.
 Task-affine sources use the same flag validation and registration lifetime;
 their native registration executes in the caller and retains `EPOLLEXCLUSIVE`,
 while logical readiness is evaluated in that caller's signal domain.
+A queue received without an authority, or committed to native-only operation
+by export, delegates task-source registration to the kernel. Its native
+signalfd readiness, aliases and kernel errors remain usable; it cannot acquire
+a separate logical-signal supplement. A cold locally owned queue is different:
+registration reserves that supplement even when the current signal mask does
+not select SIGSYS, because an alias can change the mask later.
+When the output cannot hold all ready events, successive waits rotate the
+first source among provider, native and task queues. Within the task queue
+native and logical events take turns. Only a successful copy advances the
+selected registrations or commits their edge and one-shot state. Observing
+an object's lifetime needs no wake FD until a kernel wait watches it.
 As with Linux, exclusive notification means one or more observers, not an exact
 one-worker scheduling guarantee. Suspend-inhibiting `EPOLLWAKEUP` remains unsupported.
 The enclosing descriptor custodian supplies confirmed OFD retirement, including
@@ -99,8 +112,9 @@ Poll vectors borrow contiguous slots from the existing mapped-buffer pool.
 An interrupted caller-context wait collects already-ready virtual events before
 returning EINTR. Collected events are delivered once; if none exist, signal
 delivery retains the kernel-owned temporary mask without a ptrace mask rewrite.
-Mixed poll preserves consumed virtual events across the native readiness probe,
-so simultaneous native readiness cannot erase a provider notification. Its
+Mixed poll and select preserve consumed virtual events across the native
+probe. A pending logical signal prevents sleeping, not the zero-time probe:
+the same call reports every ready descriptor in the vector. The
 nofile check runs during existing buffer admission, outside the application's
 seccomp domain: an internal prlimit must not invoke a guest SIGSYS handler
 inside an unfinished poll adapter. The supervisor queries the current real
@@ -155,7 +169,9 @@ and descriptor transfers. Registration failure, removal, one-shot retirement and
 last close release their charges. The default limits are 128 instances and 8192
 watches per UID; lowering either limit affects new admissions, not live objects.
 Queue capacity (default 16384 events) is captured when an instance is created;
-zero capacity emits overflow notifications. Global-root DAC protects sysctl
+zero capacity emits overflow notifications. The three limits accept the same
+unsigned decimal syntax for scalar and vectored writes; a rejected value
+leaves the limit unchanged. Global-root DAC protects sysctl
 writes, independently of UTS/mount namespaces. Neither ordinary file IO nor
 event delivery takes the quota lock. Host resource exhaustion remains an error.
 
@@ -208,8 +224,9 @@ mount-namespace files and their descendants. Binding a reference to the same or
 an older mount namespace returns EINVAL, preventing reference cycles. Cross-
 supervisor graph export rejects these live providers rather than flattening them
 into native carrier files. Other control-file kinds are not implicitly mountable.
-Process directories retain native entries and add exactly one UID map, GID map
-and setgroups entry, with inode identities matching the corresponding proc files.
+Process directories retain native entries and expose exactly one `uid_map`,
+`gid_map`, `setgroups` and `cgroup` entry each. Their inode identities match
+both path and open-file metadata.
 Enumeration builds a bounded lazy snapshot on that open description; ordinary
 file IO and directory opens that are never enumerated do not allocate it.
 Unmanaged host-process directories retain native handling.
@@ -359,10 +376,12 @@ checks, and native file-data IO is unchanged. Filesystem-option remounts fail
 explicitly; per-mount bind flags retain their separate contract.
 
 Provider trees capture the identities of their retained roots at creation and
-import. Proc traversal reuses the walk's same-FD metadata to recognize a root
-and passes the resolved relative path to that operation's lookup. Other directory
-paths remain live across renames; no mutable pathname or guest permission is
-cached. The same retained identities classify provider filesystem types without
+import. Within one operation, lookup, mount-root recognition and anchor creation
+can share the walk's physical metadata for the same pinned object. Guest-visible
+attributes never replace that identity. A mount crossing or a provider refresh
+that replaces the object requires a fresh observation. Directory paths remain
+live across renames; no mutable pathname or guest permission is cached.
+The same retained identities classify provider filesystem types without
 repeated root stats. A provider also owns traversal of its native lower
 descriptors: their physical proc paths cannot bypass its visibility policy.
 Unowned native proc descriptors retain caller-side delegation.
@@ -393,7 +412,9 @@ accounting was first observed cannot contribute historical CPU usage.
 Admission occurs once per proc view, not on file IO. The shared proc-exec fixture
 checks CPU syntax, boot epoch and rewind through initial and nested proc mounts.
 
-Immutable guest proc text shares one read-only provider: `devices` describes
+The read-only proc catalogue belongs to the guest, not the reading task.
+`cgroups` reports live controller and hierarchy counts, independently of
+the membership shown by `/proc/PID/cgroup`. `devices` describes
 the guest driver families, and `cmdline` contains only a newline because a
 userspace guest does not boot its own kernel. Android boot arguments must not
 drive guest init policy. Both the initial proc view and explicit proc mounts
@@ -545,6 +566,9 @@ sysfs mount. Opens retain native descriptors, offsets and IO; no attribute
 snapshots or per-read proxy is added. Virtual network attributes keep their typed
 provider, live namespace state and existing errors. Node classification is shared
 by metadata and open handling rather than repeated for each dispatch stage.
+For managed device `uevent` attributes, stat, access and `O_PATH` do not open
+the payload for reading. Data operations on a retained control check that the
+device is still present and return `ENODEV` after removal.
 
 Managed bridges expose `brif` membership, each port's `master` and
 `brport/bridge` links, and read-only `brport/state`. The state comes from live
@@ -602,12 +626,15 @@ an open writer promotes its retained backing before unlink, so a later remount
 cannot overlook it. This lease-based check is confined to tmpfs/ramfs stores;
 persistent-file deletion keeps its native fast path.
 
-`fspick` retains a mounted inode/proc/sysfs superblock independently of its
-placement and the original `fsopen` descriptor. It requires a mount root, honors
+`fspick` retains the superblock of an inode-backed mount, proc, sysfs, devpts
+or binfmt_misc independently of its placement and the original `fsopen`
+descriptor. It requires a mount root, honors
 nofollow/empty-path selection, and checks the superblock's user namespace when
 reconfiguring. Read-only provider policy is separate from each mount's flags:
 bind aliases and namespace copies observe it, including already-open typed
-controls. Portable host projections carry the same live sealed policy to peers;
+controls. A new binfmt_misc registry takes its initial policy from its first
+mount; subsequent mounts in that user namespace do not reset it. Portable
+host projections carry the same live sealed policy to peers;
 an imported observer cannot change it. Ordinary inode-backed paths do not acquire
 a provider-policy mapping or an additional syscall. Unsupported filesystem
 options and other reconfiguration providers still fail explicitly.
@@ -743,17 +770,22 @@ through bind aliases and namespace copies. Invalid options leave both parameters
 and policy unchanged. A zero `max` permits the mount but prevents new allocation.
 
 Data, termios, readiness, EOF and terminal sessions remain kernel operations.
-A slave open that may acquire a controlling terminal returns a deferred O_PATH
-pin. The opening guest task completes the open through the existing captured
-path and descriptor-publication turn; the filesystem worker cannot acquire the
-terminal on its behalf. PID namespace terminal group/session ioctls translate
-through the common PID owner; native permission errors are preserved.
+Once the view has checked slave membership and access, a cooperative data
+open without `O_APPEND` can use the retained pin directly in the calling
+task. A cancelled plan emits no open event. Allocating a master stays with
+the view because it must also register the new slave.
+
+Outside that plan, opens that may acquire a controlling terminal or request
+`O_APPEND` finish in the caller. A successful append open in the worker does
+not imply that the description can be transferred. Ordinary non-append
+`O_NOCTTY` opens can return a ready description. PID namespace terminal
+group/session ioctls translate through the common PID owner; native permission
+errors are preserved.
 
 If Android rejects an append open on a pinned native PTY, `file_open` retries
 ordinary write admission and sets the actual OFD's `O_APPEND` flag before
 publication. This fallback requires both character-device and devpts identity;
-regular-file denials are unchanged. Worker and caller-completed opens share it,
-without intercepting terminal reads or writes or changing successful native opens.
+regular-file denials are unchanged. Terminal reads and writes stay native.
 
 This is a private name/membership view over native PTYs, not a kernel devpts
 mount or a separate index allocator. It does not hide already inherited terminal
@@ -827,9 +859,10 @@ removal or controller replacement. The regression covers unprivileged guest
 ownership, denied changes, readonly views and retired FDs. This allows stock
 `user@UID.service` to prepare its delegated subtree without host cgroup access.
 
-`cgroup.events` publishes recursive `populated` transitions through the shared
-typed watch source. Inotify receives IN_MODIFY; poll/epoll receive POLLPRI and
-POLLERR until the open description reads the state. A newly opened description
+`cgroup.events` publishes recursive `populated` transitions. Inotify receives
+IN_MODIFY through the typed watch source. Poll and epoll track the control's
+generation without queueing records: each open description reports POLLPRI and
+POLLERR until it reads the state. A newly opened description
 also starts ready, as kernfs does; dup aliases share that observation, while
 independent opens do not. An unchanged thaw does not manufacture another event.
 Membership, task birth and
@@ -892,13 +925,17 @@ is not a complete resource/security boundary. Ownership delegation is supported,
 full kernel cgroup delegation containment and independent-supervisor hierarchy
 transfer are not implemented.
 
-The v2 freezer parks guest tasks at owned ptrace stops, not application-visible
-SIGSTOP delivery. `cgroup.events` reports frozen only after all affected tasks
-reach their stop; thaw resumes retained continuations and signals. Membership
-changes, fork/clone and nested frozen groups share this owner, including a child
-born into an initially empty frozen group. A generation change wakes the existing
-supervisor loop; inactive freezers do not scan tasks on each syscall. Snap's
-stock freeze/thaw workflow uses this mechanism without touching Android cgroups.
+The v2 freezer prevents return to application code without sending SIGSTOP.
+`cgroup.events` reports frozen when every member is stopped or has an in-flight
+operation with a mandatory return through the supervisor. Such an operation can
+finish while frozen. Its result and pending signals reach the application only
+after thaw. A resident adapter checks for a freeze before handing a native call
+back to the guest: the call itself need not report completion.
+
+Membership changes, fork/clone and nested groups share this rule. An empty
+frozen group still gates new children. Changes to effective freezing wake the
+supervisor; after the last request is cleared or removed, ordinary returns no
+longer query membership. Snap uses these controls without touching Android cgroups.
 
 `cgroup_program` owns launch-local logical BPF program IDs, descriptors and
 cgroup2 device attachments. `namespace_bpf` captures the bounded syscall ABI;

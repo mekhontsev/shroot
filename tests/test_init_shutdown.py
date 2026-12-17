@@ -60,34 +60,33 @@ def main():
     target = '/opt/md-shutdown-' + suite.report['id']
     prefix = [suite.runner, '--store', args.store, '--user', '0:0', '--network', 'routed']
     try:
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        boot = ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
-                '--uts', '--ipc', '--cgroup', '/bin/sh', '-ec', BOOT, 'sh', target]
-        command = prefix + ['--bind', suite.base, target,
-            '--deadline-seconds', '90', '--', '/usr/bin/script', '-q', '-e', '-c',
-            shlex.join(boot), '/dev/null']
-        suite.command([suite.executor.shell, '-c', shlex.join(command) +
-                       ' > ' + shlex.quote(suite.base + '/shutdown.log') + ' 2>&1'], timeout=110, expected=130)
-        archive = args.output / (suite.report['id'] + '-shutdown.log')
-        suite.download(suite.base + '/shutdown.log', archive)
-        log = archive.read_text()
-        service_archive = args.output / (suite.report['id'] + '-service.log')
-        suite.download(suite.base + '/service.log', service_archive)
-        service_log = service_archive.read_text()
-        assert 'PASS shutdown-service-stopped' in service_log, service_log
-        mount = 'opt-' + target.removeprefix('/opt/').replace('-', r'\x2d') + '.mount'
-        assert mount + ': Deactivated successfully.' in log, log
-        assert 'run-udev.mount: Deactivated successfully.' in log, log
-        assert "Couldn't remount submount" not in log, log
-        assert not re.search(r'\.mount: (?:Failed with result|Mount process exited, code=exited, status=[1-9])', log), log
-        if '/system-generators/snapd-generator' in log:
-            assert '/system-generators/snapd-generator succeeded.' in log, log
-        assert len(re.findall(r'mnt-md\\x2dshutdown-\d+\.mount: Deactivated successfully\.', log)) == 32, log
-        assert 'Powering off.' in log, log
+        with suite.guest_directories(prefix, target):
+            boot = ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
+                    '--uts', '--ipc', '--cgroup', '/bin/sh', '-ec', BOOT, 'sh', target]
+            command = prefix + ['--bind', suite.base, target,
+                '--deadline-seconds', '90', '--', '/usr/bin/script', '-q', '-e', '-c',
+                shlex.join(boot), '/dev/null']
+            suite.command([suite.executor.shell, '-c', shlex.join(command) +
+                           ' > ' + shlex.quote(suite.base + '/shutdown.log') + ' 2>&1'], timeout=110, expected=130)
+            archive = args.output / (suite.report['id'] + '-shutdown.log')
+            suite.download(suite.base + '/shutdown.log', archive)
+            log = archive.read_text()
+            service_archive = args.output / (suite.report['id'] + '-service.log')
+            suite.download(suite.base + '/service.log', service_archive)
+            service_log = service_archive.read_text()
+            assert 'PASS shutdown-service-stopped' in service_log, service_log
+            mount = 'opt-' + target.removeprefix('/opt/').replace('-', r'\x2d') + '.mount'
+            assert mount + ': Deactivated successfully.' in log, log
+            assert 'run-udev.mount: Deactivated successfully.' in log, log
+            assert "Couldn't remount submount" not in log, log
+            assert not re.search(r'\.mount: (?:Failed with result|Mount process exited, code=exited, status=[1-9])', log), log
+            if '/system-generators/snapd-generator' in log:
+                assert '/system-generators/snapd-generator succeeded.' in log, log
+            assert len(re.findall(r'mnt-md\\x2dshutdown-\d+\.mount: Deactivated successfully\.', log)) == 32, log
+            assert 'Powering off.' in log, log
         suite.report['passed'] = True
     finally:
         try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
             suite.command(['rm', '-rf', suite.base])
         finally:
             suite.finish()

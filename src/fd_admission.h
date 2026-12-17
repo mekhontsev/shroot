@@ -27,7 +27,7 @@ int md_fd_admission_add(struct md_fd_admission *,struct md_fd_origins *,struct m
  * normal task/worker events while they wait. wake remains owned by that loop. */
 int md_fd_admission_begin(struct md_fd_admission *,struct md_resource_wakeup *);
 /* 0: awaiting exact table completion, 1: all current tables held. The caller
- * must rescan live owners here: a preceding fork/unshare may have completed
+ * must rescan live owners after a wait: fork/unshare may have completed
  * while a table was queued. add remains available until seal, including new
  * tables; prepare then waits for those too. Once no owner is missing, seal
  * captures aliases under the held turns and releases tables without an alias.
@@ -36,7 +36,8 @@ int md_fd_admission_begin(struct md_fd_admission *,struct md_resource_wakeup *);
 int md_fd_admission_prepare(struct md_fd_admission *);
 int md_fd_admission_seal(struct md_fd_admission *);
 /* 1: exact request, 2: all requirements met. Requires a sealed inventory.
- * At 2 the owner commits its reservation BEFORE releasing this admission.
+ * At 2 the owner can release the table turns. Keep the reservation active
+ * until the operation that needs the selectors commits or aborts.
  * Negative errno leaves the transaction cancellable, never committed. */
 int md_fd_admission_next(struct md_fd_admission *,struct md_fd_admission_request *);
 /* The task owner has covered every live member, either by recording an
@@ -48,7 +49,7 @@ int md_fd_admission_observed(struct md_fd_admission *,const struct md_fd_admissi
  * An outstanding task call must have returned or reached terminal cleanup.
  * Other owners and their table turns remain part of the same transaction. */
 int md_fd_admission_retire(struct md_fd_admission *,struct md_fd_selector *);
-/* Retires only owned table turns and metadata. Caller must first finish any
- * in-flight task call and commit/abort its authority reservation. */
+/* Retires only owned table turns and metadata, not the authority reservation.
+ * Caller must first finish any in-flight task call. */
 void md_fd_admission_release(struct md_fd_admission *);
 #endif

@@ -1,9 +1,24 @@
+#define _DEFAULT_SOURCE 1
 #include "directory_record.h"
 #include <assert.h>
+#include <dirent.h>
 #include <limits.h>
 #include <stdio.h>
+#include <sys/stat.h>
+
+static void check_types(void) {
+    const struct { mode_t mode; uint8_t type; } cases[]={
+        {0,DT_UNKNOWN}, {S_IFIFO,DT_FIFO}, {S_IFCHR,DT_CHR}, {S_IFDIR,DT_DIR},
+        {S_IFBLK,DT_BLK}, {S_IFREG,DT_REG}, {S_IFLNK,DT_LNK}, {S_IFSOCK,DT_SOCK}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        assert(md_directory_record_type(cases[i].mode)==cases[i].type);
+        assert(md_directory_record_type(cases[i].mode|07777)==cases[i].type);
+    }
+}
 
 int main(void) {
+    check_types();
     unsigned char bytes[320]; char name[NAME_MAX+1];
     memset(name,'n',sizeof(name));
     const size_t header=offsetof(struct md_directory_entry,name);

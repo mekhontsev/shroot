@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
+#include "test_interrupt_io.h"
 #include "fifo_readiness.h"
 #include "network_connection.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/epoll.h>
@@ -46,6 +48,10 @@ static void connection(void) {
             md_network_connection_complete(c,0);
         }
         errors(f,1); errors(subscription,2);
+        long mask;
+        inject_after=1; injected_error=EINTR;
+        assert(f.ops->poll_wait(f.context,&mask,NULL)==1 && inject_after==1);
+        inject_after=0; injected_error=0;
         injected_events=UINT32_C(0x80000000); inject_after=1;
         assert(poll_value(f)==(long)injected_events && !inject_after);
         injected_events=0; inject_after=1;
@@ -61,6 +67,28 @@ static void connection(void) {
     md_control_file_release(subscription); md_network_connection_free(c);
     close(sockets[0]); close(sockets[1]);
 }
+static void connection_wake(void) {
+    int sockets[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,sockets));
+    struct md_network_connection *c=md_network_connection_new(sockets[0]); assert(c);
+    assert(!md_network_connection_begin(c));
+    struct pollfd wake={.events=POLLIN};
+    assert(md_network_connection_result(c,&wake.fd)==-EINPROGRESS && wake.fd>=0);
+    assert(!poll(&wake,1,0));
+    test_interrupt_write=wake.fd;
+    md_network_connection_complete(c,-ECONNREFUSED);
+    assert(test_interrupt_write<0 && poll(&wake,1,0)==1 && wake.revents==POLLIN);
+    int error;
+    assert(md_network_connection_error(c,&error) && error==ECONNREFUSED);
+    assert(md_network_connection_error(c,&error) && !error);
+    test_interrupt_read=wake.fd;
+    assert(!md_network_connection_begin(c) && test_interrupt_read<0 && !poll(&wake,1,0));
+    md_network_connection_reset(c);
+    assert(poll(&wake,1,0)==1 && wake.revents==POLLIN);
+    assert(!md_network_connection_begin(c) && !poll(&wake,1,0));
+    md_network_connection_complete(c,0);
+    assert(poll(&wake,1,0)==1 && wake.revents==POLLIN);
+    md_network_connection_free(c); close(sockets[0]); close(sockets[1]);
+}
 static void fifo(void) {
     int control=memfd_create("readiness-generations",MFD_CLOEXEC),pipefd[2];
     assert(control>=0 && !ftruncate(control,8) && !pipe2(pipefd,O_CLOEXEC|O_NONBLOCK));
@@ -70,11 +98,19 @@ static void fifo(void) {
     assert(!f.ops->poll_subscribe(f.context,pipefd[0],EPOLLIN,&subscription));
     errors(f,2); errors(subscription,3);
     assert(!poll_value(f));
+    long mask; int wake=-1;
+    assert(!f.ops->poll_wait(f.context,&mask,&wake) && !mask && wake>=0);
+    uint32_t writers=1;
+    assert(pwrite(control,&writers,sizeof(writers),sizeof(writers))==sizeof(writers));
+    assert(f.ops->poll_wait(f.context,&mask,NULL)==1);
+    inject_after=1; injected_error=EINTR;
+    assert(f.ops->poll_wait(f.context,&mask,NULL)==1 && inject_after==1);
+    inject_after=0; injected_error=0;
     assert(write(pipefd[1],"x",1)==1 && (poll_value(f)&EPOLLIN));
     md_control_file_release(subscription); md_fifo_readiness_free(fifo);
     close(pipefd[0]); close(pipefd[1]); close(control);
 }
 void test_control_readiness(void) {
-    connection(); fifo();
+    connection(); connection_wake(); fifo();
     puts("PASS readiness errors: native/completed connect, pending/failure suppression, FIFO and observer propagation");
 }

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "kmsg_device.h"
+#include "event_signal.h"
 #include "file_permissions.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -31,7 +32,7 @@ struct reader {
     struct reader *next;
     struct md_resource_wakeup *wakeup;
     uint64_t sequence;
-    int event;
+    int event,polling;
 };
 static const struct md_control_file_ops operations;
 static void *retain(void *context) {
@@ -41,14 +42,14 @@ static void release(void *context) {
     struct reader *r=context;
     if (atomic_fetch_sub_explicit(&r->references,1,memory_order_acq_rel)!=1) return;
     struct journal *j=r->journal;
-    if (r->event>=0) {
+    if (r->polling || r->wakeup) {
         pthread_mutex_lock(&j->lock);
         struct reader **at=&j->readers;
         while (*at && *at!=r) at=&(*at)->next;
         if (*at) *at=r->next;
         pthread_mutex_unlock(&j->lock);
-        close(r->event);
     }
+    if (r->event>=0) close(r->event);
     md_resource_wakeup_release(r->wakeup);
     if (atomic_fetch_sub_explicit(&j->references,1,memory_order_acq_rel)==1) {
         for (unsigned i=0;i<RECORDS;++i) free(j->records[i]);
@@ -73,34 +74,40 @@ int md_kmsg_device_node(struct md_control_file *out) {
     if (!r) { pthread_mutex_destroy(&j->lock); free(j); return -ENOMEM; }
     *out=(struct md_control_file){&operations,r}; return 0;
 }
-int md_kmsg_device_is_node(struct md_control_file f) {
-    return f.ops==&operations && ((struct reader *)f.context)->event<0;
+/* Under the journal lock, subscribe at the first poll or blocking wait.
+ * Opening a writer or reading a backlog needs no per-append work. */
+static void subscribe(struct reader *r) {
+    if (r->polling || r->wakeup) return;
+    r->next=r->journal->readers;
+    r->journal->readers=r;
 }
-static void notify(struct reader *r) {
-    uint64_t one=1;
-    ssize_t result=write(r->event,&one,sizeof(one)); (void)result;
-    md_resource_wakeup_signal(r->wakeup);
-}
-static void refresh(struct reader *r) {
-    uint64_t value;
-    while (read(r->event,&value,sizeof(value))>0) {}
-    if (r->sequence<r->journal->next) notify(r);
+static void move_cursor(struct reader *r,uint64_t sequence) {
+    uint64_t end=r->journal->next;
+    int was_ready=r->sequence<end;
+    r->sequence=sequence;
+    if (was_ready==(sequence<end)) return;
+    if (sequence<end) {
+        if (r->polling) md_event_signal(r->event);
+        md_resource_wakeup_signal(r->wakeup);
+    } else if (r->polling) md_event_acknowledge(r->event);
 }
 static void *open_device(void *context,const struct md_control_opener *opener,int flags) {
     (void)opener;
     if (flags&O_DIRECTORY) { errno=ENOTDIR; return NULL; }
     struct journal *j=((struct reader *)context)->journal;
     struct reader *r=reader_new(j); if (!r) return NULL;
-    r->event=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
-    if (r->event<0) { int error=errno; release(r); errno=error; return NULL; }
+    if (!(flags&O_PATH)) {
+        r->event=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+        if (r->event<0) { int error=errno; release(r); errno=error; return NULL; }
+    }
     pthread_mutex_lock(&j->lock);
-    r->sequence=j->first; r->next=j->readers; j->readers=r; refresh(r);
+    r->sequence=j->first;
     pthread_mutex_unlock(&j->lock); return r;
 }
 static int metadata(void *context,struct stat *st) {
     (void)context;
     *st=(struct stat){.st_mode=S_IFCHR|0600,.st_nlink=1,.st_ino=11,
-        .st_dev=makedev(0,99),.st_rdev=makedev(1,11),.st_blksize=4096}; return 0;
+        .st_dev=makedev(0,99),.st_rdev=makedev(1,11),.st_blksize=getpagesize()}; return 0;
 }
 static int access_device(void *context,const struct md_identity *id,unsigned mode) {
     struct stat st; metadata(context,&st); return md_file_permissions(&st,mode,id);
@@ -113,20 +120,22 @@ static int descriptor(void *context,int flags) {
 static long read_record(void *context,const struct md_control_actor *actor,void *data,size_t size,int64_t offset) {
     (void)offset; struct reader *r=context; struct journal *j=r->journal;
     pthread_mutex_lock(&j->lock);
-    struct md_resource_wakeup *old=r->wakeup;
-    r->wakeup=md_resource_wakeup_retain(actor ? actor->wakeup : NULL);
-    md_resource_wakeup_release(old);
     long result;
     if (r->sequence<j->first) { r->sequence=j->first; result=-EPIPE; }
-    else if (r->sequence==j->next) result=-EAGAIN;
-    else {
+    else if (r->sequence==j->next) {
+        struct md_resource_wakeup *reader=md_control_read_waiter(actor);
+        if (reader) {
+            subscribe(r);
+            md_resource_wakeup_subscribe(&r->wakeup,reader);
+        }
+        result=-EAGAIN;
+    } else {
         struct record *record=j->records[r->sequence%RECORDS];
         /* Linux consumes the record even for a short buffer or copy fault. */
-        ++r->sequence;
+        move_cursor(r,r->sequence+1);
         result=size<record->size ? -EINVAL : (long)record->size;
         if (result>=0) memcpy(data,record->data,record->size);
     }
-    refresh(r);
     pthread_mutex_unlock(&j->lock); return result;
 }
 static long write_record(void *context,const struct md_control_actor *actor,const void *data,size_t size,int64_t offset) {
@@ -157,7 +166,12 @@ static long write_record(void *context,const struct md_control_actor *actor,cons
     record->data[count++]='\n'; record->size=count;
     free(j->records[j->next%RECORDS]); j->records[j->next%RECORDS]=record;
     if (++j->next-j->first>RECORDS) ++j->first;
-    for (struct reader *p=j->readers;p;p=p->next) notify(p);
+    for (struct reader *p=j->readers;p;p=p->next) {
+        /* An append is an edge even with unread data. A parked reader only
+         * needs a wake when its previously empty cursor becomes readable. */
+        if (p->polling) md_event_signal(p->event);
+        if (p->sequence==j->next-1) md_resource_wakeup_signal(p->wakeup);
+    }
     pthread_mutex_unlock(&j->lock); return (long)size;
 }
 static long seek_record(void *context,const struct md_control_actor *actor,int64_t offset,int whence,
@@ -167,7 +181,7 @@ static long seek_record(void *context,const struct md_control_actor *actor,int64
     if (whence!=SEEK_SET && whence!=SEEK_END && whence!=SEEK_DATA) return -EINVAL;
     struct reader *r=context; struct journal *j=r->journal;
     pthread_mutex_lock(&j->lock);
-    r->sequence=whence==SEEK_END ? j->next : j->first; refresh(r);
+    move_cursor(r,whence==SEEK_END ? j->next : j->first);
     pthread_mutex_unlock(&j->lock); return 0;
 }
 static long poll_device(void *context) {
@@ -177,7 +191,18 @@ static long poll_device(void *context) {
     pthread_mutex_unlock(&j->lock); return result;
 }
 static int readable(void *context) { return !!(poll_device(context)&POLLIN); }
-static int poll_descriptor(void *context,int *out) { *out=((struct reader *)context)->event; return 0; }
+static int poll_descriptor(void *context,int *out) {
+    struct reader *r=context;
+    pthread_mutex_lock(&r->journal->lock);
+    if (!r->polling && r->event>=0) {
+        subscribe(r);
+        r->polling=1;
+        if (r->sequence<r->journal->next) md_event_signal(r->event);
+    }
+    *out=r->event;
+    pthread_mutex_unlock(&r->journal->lock);
+    return 0;
+}
 static const struct md_control_file_ops operations={.retain=retain,.release=release,.stat=metadata,
     .access=access_device,.open=open_device,.descriptor=descriptor,.read=read_record,
     .write=write_record,.seek=seek_record,.filesystem=TMPFS_MAGIC,.readable=readable,

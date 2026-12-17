@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "fs_mount_internal.h"
+#include "host_open.h"
+#include "fs_open_result.h"
 #include "inode_lifetime.h"
 #include "inode_fifo.h"
 #include "mount_graph.h"
@@ -35,6 +37,39 @@ struct md_fs_anchor *md_view_directory_retain(struct md_fs_mounts *tree,const st
     pthread_mutex_unlock(&tree->directory_lock);
     return p;
 }
+static int placement_pin(struct md_mount_namespace *view,struct md_view_mount *mount,int *pin) {
+    *pin=-1;
+    if (!md_mount_graph_foreign(view)) return 0;
+    *pin=md_mount_graph_acquire_pin(view,mount);
+    return *pin<0 ? *pin : 0;
+}
+static void placement_retain(struct md_mount_namespace *view,struct md_view_mount *mount) {
+    md_mount_namespace_retain(view);
+    if (mount) atomic_fetch_add_explicit(&mount->anchors,1,memory_order_relaxed);
+}
+static void placement_release(struct md_mount_namespace *view,struct md_view_mount *mount,int pin) {
+    if (pin>=0) close(pin);
+    if (mount && atomic_fetch_sub_explicit(&mount->anchors,1,memory_order_acq_rel)==1)
+        md_mount_family_retire(view);
+    md_mount_namespace_release(view);
+}
+void md_view_lease_clear(struct md_view_lease *lease) {
+    if (!lease->view) return;
+    placement_release(lease->view,lease->mount,lease->pin);
+    *lease=(struct md_view_lease){0};
+}
+int md_view_lease_set(struct md_view_lease *lease,struct md_mount_namespace *view,struct md_view_mount *mount) {
+    if (!view) { md_view_lease_clear(lease); return 0; }
+    if (!mount) mount=&view->base;
+    if (lease->view==view && lease->mount==mount) return 0;
+    int pin;
+    int r=placement_pin(view,mount,&pin);
+    if (r) return r;
+    placement_retain(view,mount);
+    md_view_lease_clear(lease);
+    *lease=(struct md_view_lease){.view=view,.mount=mount,.pin=pin};
+    return 0;
+}
 static void destroy(struct md_fd_object *object) {
     struct md_fs_anchor *p=(void *)object;
     if (p->indexed_directory) {
@@ -46,18 +81,19 @@ static void destroy(struct md_fd_object *object) {
         pthread_mutex_unlock(&tree->directory_lock);
     }
     if (p->fd>=0) close(p->fd);
-    if (p->mount_pin>=0) close(p->mount_pin);
     if (p->tmpfile_lease>=0) md_temporary_directory_release(p->tmpfile_lease);
     md_inode_fifo_release(p->fifo_custody);
-    if (p->mount && atomic_fetch_sub_explicit(&p->mount->anchors,1,memory_order_acq_rel)==1)
-        md_mount_family_retire(p->view);
-    md_mount_namespace_release(p->view);
+    placement_release(p->view,p->mount,p->mount_pin);
     md_inode_lifetime_release(p->lifetime); free(p->child); free(p);
 }
 static const struct md_fd_object_type type={.destroy=destroy};
 struct md_fd_object *md_fs_anchor_object(struct md_fs_anchor *p) { return p ? &p->object : NULL; }
+struct md_fs_anchor *md_fs_anchor_direct(struct md_fd_object *p) {
+    return p && p->type==&type ? (void *)p : NULL;
+}
 struct md_fs_anchor *md_fs_anchor_from_object(struct md_fd_object *p) {
-    return !p ? NULL : p->type==&type ? (void *)p : p->type->origin ? p->type->origin(p) : NULL;
+    struct md_fs_anchor *anchor=md_fs_anchor_direct(p);
+    return !anchor && p && p->type->origin ? p->type->origin(p) : anchor;
 }
 struct md_fs_anchor *md_fs_anchor_retain(struct md_fs_anchor *p) {
     md_fd_object_retain(md_fs_anchor_object(p)); return p;
@@ -76,6 +112,9 @@ unsigned md_fs_anchor_carrier_kind(const struct md_fd_object *object) {
     return !p->child && !p->endpoint.inode ? p->kind : 0;
 }
 int md_fs_anchor_virtual(const struct md_fs_anchor *p) { return p && p->child; }
+int md_fs_anchor_stored_directory(const struct md_fs_anchor *p) {
+    return p && p->kind==S_IFDIR && p->mount && md_view_inode(p->mount);
+}
 int md_fs_anchor_native_leaf(const struct md_fs_anchor *p,const struct md_inode_store *s,int fd) {
     return p && p->native_leaf && md_inode_lifetime_same(p->lifetime,md_inode_store_lifetime(s))
         && (p->fd>=0 ? fd==p->fd : !md_fs_anchor_check_fd(p,fd));
@@ -133,35 +172,35 @@ int md_fs_anchor_check_fd(const struct md_fs_anchor *p, int fd) {
     return check_fd(p,fd,NULL);
 }
 static struct md_fs_anchor *create(struct md_inode_lifetime *lifetime,
-        struct md_mount_namespace *view, struct md_view_mount *mount, int fd, int pin, dev_t device, ino_t inode) {
+        struct md_mount_namespace *view,struct md_view_mount *mount,int fd,int pin,
+        struct md_fd_identity id,mode_t mode) {
     if (!mount && view) mount=&view->base;
     struct md_fs_anchor *p=calloc(1,sizeof(*p));
     if (!p) return NULL;
     md_fd_object_init(&p->object,&type);
-    p->lifetime=md_inode_lifetime_retain(lifetime); p->view=md_mount_namespace_retain(view);
-    p->mount=mount; p->fd=fd; p->mount_pin=pin; p->device=device; p->inode=inode;
+    p->lifetime=md_inode_lifetime_retain(lifetime); p->view=view;
+    p->mount=mount; p->fd=fd; p->mount_pin=pin;
+    p->device=id.device; p->inode=id.inode; p->kind=mode&S_IFMT;
     p->tmpfile_lease=-1;
-    if (mount) atomic_fetch_add_explicit(&mount->anchors,1,memory_order_relaxed);
+    placement_retain(view,mount);
     return p;
 }
 struct md_fs_anchor *md_view_anchor_new(struct md_inode_lifetime *lifetime,
-        struct md_mount_namespace *view, struct md_view_mount *mount, int fd, dev_t device, ino_t inode) {
+        struct md_mount_namespace *view,struct md_view_mount *mount,int fd,struct md_fd_identity id,mode_t mode) {
     if (!mount && view) mount=&view->base;
-    int pin=-1;
-    if (mount && md_mount_graph_foreign(view)) {
-        pin=md_mount_graph_acquire_pin(view,mount);
-        if (pin<0) { errno=-pin; return NULL; }
-    }
-    struct md_fs_anchor *p=create(lifetime,view,mount,fd,pin,device,inode);
+    int pin;
+    int r=placement_pin(view,mount,&pin);
+    if (r) { errno=-r; return NULL; }
+    struct md_fs_anchor *p=create(lifetime,view,mount,fd,pin,id,mode);
     if (!p && pin>=0) { int error=errno; close(pin); errno=error; }
     return p;
 }
 struct md_fs_anchor *md_view_anchor_import(struct md_inode_lifetime *lifetime,
         struct md_mount_namespace *view, struct md_view_mount *mount, int fd, int pin,
-        dev_t device, ino_t inode) {
+        struct md_fd_identity id,mode_t mode) {
     int r=md_mount_graph_check_pin(view,pin);
     if (r) { errno=-r; return NULL; }
-    return create(lifetime,view,mount,fd,pin,device,inode);
+    return create(lifetime,view,mount,fd,pin,id,mode);
 }
 int md_view_anchor_check_stat(struct md_filesystem *fs,int fd,const struct md_fs_anchor *p,struct stat *physical) {
     if (!md_inode_lifetime_same(md_inode_store_lifetime(fs->store),p->lifetime)) return -ESTALE;
@@ -172,18 +211,20 @@ int md_view_anchor_check(struct md_filesystem *fs, int fd, const struct md_fs_an
 }
 int md_view_anchor_duplicate(struct md_filesystem *fs,struct md_mount_namespace *view,
         struct md_view_mount *mount,int fd,struct md_fs_anchor **out) {
-    struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    return md_view_anchor_pin(fs,view,mount,fd,&st,out);
+    return md_view_anchor_pin(fs,view,mount,fd,NULL,out);
 }
 int md_view_anchor_pin(struct md_filesystem *fs,struct md_mount_namespace *view,
         struct md_view_mount *mount,int fd,const struct stat *st,struct md_fs_anchor **out) {
+    struct stat current;
+    if (!st) {
+        if (fstat(fd,&current)) return -errno;
+        st=&current;
+    }
     int copy=fcntl(fd,F_DUPFD_CLOEXEC,3);
     if (copy<0) return -errno;
     struct md_fs_anchor *origin=md_view_anchor_new(md_inode_store_lifetime(fs->store),
-        view,mount,copy,st->st_dev,st->st_ino);
+        view,mount,copy,md_fd_identity(st),st->st_mode);
     if (!origin) { int error=-errno; close(copy); return error; }
-    origin->kind=st->st_mode&S_IFMT;
     *out=origin; return 0;
 }
 int md_view_anchor_child(struct md_filesystem *fs,struct md_mount_namespace *view,
@@ -192,9 +233,9 @@ int md_view_anchor_child(struct md_filesystem *fs,struct md_mount_namespace *vie
     int copy=fcntl(parent,F_DUPFD_CLOEXEC,3);
     if (copy<0) return -errno;
     struct md_fs_anchor *p=md_view_anchor_new(md_inode_store_lifetime(fs->store),view,mount,copy,
-        metadata->st_dev,metadata->st_ino);
+        md_fd_identity(metadata),S_IFREG);
     if (!p) { int error=-errno; close(copy); return error; }
-    p->child=strdup(name); p->kind=S_IFREG;
+    p->child=strdup(name);
     if (!p->child) { md_fs_anchor_release(p); return -ENOMEM; }
     *out=p; return 0;
 }
@@ -211,19 +252,23 @@ void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespa
     if (!view && mount) r=-EINVAL;
     if (!mount && view) mount=&view->base;
     int transfer=out->open_completion.kind==MD_OPEN_PLAN;
-    struct stat st={0};
+    struct md_fd_identity backing={0};
+    mode_t mode=0;
     if (transfer) {
-        st.st_dev=out->open_completion.backing_device;
-        st.st_ino=out->open_completion.backing_inode;
-        st.st_mode=out->open_completion.mode;
-    } else if (!r && fstat(out->fd,&st)) r=-errno;
+        backing=out->open_completion.backing;
+        mode=out->open_completion.mode;
+    } else if (!r) {
+        struct stat st;
+        if (fstat(out->fd,&st)) r=-errno;
+        else { backing=md_fd_identity(&st); mode=st.st_mode; }
+    }
     int data_path=out->open_completion.kind==MD_OPEN_READY && !(fd_flags&O_PATH)
-        && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode));
+        && (S_ISDIR(mode) || S_ISREG(mode));
     /* A data reopen needs a new application OFD, not a second private pin.
      * A copy-up may have selected a different backing inode. Never borrow
      * a public path description, or carry a typed endpoint across a reopen. */
     int same_source=!r && data_path && source && !source->endpoint.inode
-            && source->view==view && source->mount==mount && source->device==st.st_dev && source->inode==st.st_ino
+            && source->view==view && source->mount==mount && source->device==backing.device && source->inode==backing.inode
             && md_inode_lifetime_same(source->lifetime,md_inode_store_lifetime(fs->store));
     if (same_source && (source->independent_path || (source->fd<0 && output->slot_origin))) {
         *output->origin=md_fs_anchor_retain((struct md_fs_anchor *)source);
@@ -231,30 +276,27 @@ void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespa
     }
     int fd=-1;
     if (!r && transfer) fd=out->fd;
-    else if (!r && !(output->slot_origin && view && data_path && S_ISREG(st.st_mode)
+    else if (!r && !(output->slot_origin && view && data_path && S_ISREG(mode)
             && ((fd_flags&O_CREAT) || same_source)
             && (md_view_inode(mount) || (mount->backing==MD_MOUNT_NATIVE && !mount->provider)))) {
         /* A pending open can return a carrier, not the requested description. */
-        fd=md_view_path_pin(out->fd,st.st_mode,(fd_flags&O_PATH) && out->open_completion.kind==MD_OPEN_READY);
+        fd=md_view_path_pin(out->fd,mode,(fd_flags&O_PATH) && out->open_completion.kind==MD_OPEN_READY);
         if (fd<0) r=-errno;
     }
     struct md_fs_anchor *p=r ? NULL : md_view_anchor_new(md_inode_store_lifetime(fs->store),
-        view,mount,fd,st.st_dev,st.st_ino);
+        view,mount,fd,backing,mode);
     if (!r && !p) r=-errno;
     if (r) {
         if (fd>=0 && !transfer) close(fd);
-        close(out->fd); out->fd=-1; out->error=r;
-        if (out->open_completion.kind==MD_OPEN_PIPE) close(out->open_completion.control);
-        out->open_completion=(struct md_open_completion){0};
+        md_fs_result_release(out); out->error=r;
         return;
     }
-    p->kind=st.st_mode&S_IFMT;
     p->native_leaf=out->open_completion.native_leaf;
     p->dentry=out->open_completion.dentry;
     /* Inode data plans transfer a private lookup pin. Native mount plans
      * can instead duplicate a walker's description of unknown provenance. */
     p->independent_path=(fd>=0 && data_path)
-        || (transfer && !(fd_flags&O_PATH) && S_ISREG(st.st_mode) && md_view_inode(mount));
+        || (transfer && !(fd_flags&O_PATH) && S_ISREG(mode) && md_view_inode(mount));
     if (p->kind==S_IFDIR && fd>=0 && view && view->tree && mount->backing==MD_MOUNT_NATIVE
             && !mount->provider && !mount->file.ops && !mount->cgroup) directory_publish(p);
     *output->origin=p;

@@ -54,14 +54,28 @@ static void bound_route_refresh(void) {
         .source_port=htons(4790),.destination_port=htons(4790),.protocol=IPPROTO_UDP,.state=8};
     struct md_network_flow_path path;
     assert(!md_network_flow_route(n,&packet,0,first,&path));
-    assert(path.destination==n->inode && path.output_binding==first);
+    assert(path.destination==n->inode && md_network_device_matches(path.output_binding,a) && path.output_binding.index==first);
     ++n->fabric->policy_generation;
     assert(!md_network_flow_check(n->fabric,&path,0));
     assert(!md_network_flow_check(n->fabric,&path,1));
     a->info.flags&=~IFF_UP; ++n->fabric->policy_generation;
     assert(md_network_flow_check(n->fabric,&path,0)==-ENETUNREACH);
+    a->info.flags|=IFF_UP;
+    assert(!md_network_interface_move(n,first,n,"renamed"));
+    md_network_links_changed(n->fabric);
+    assert(!md_network_flow_check(n->fabric,&path,0));
+    struct md_network_namespace *child=md_network_namespace_copy(n,NULL);
+    assert(child);
+    assert(!md_network_interface_move(n,first,child,NULL));
+    assert(!md_network_interface_move(child,first,n,NULL));
+    md_network_links_changed(n->fabric);
+    assert(md_network_flow_check(n->fabric,&path,0)==-ENETUNREACH);
+    assert(md_network_flow_check(n->fabric,&path,1)==-ENETUNREACH);
+    assert(!md_network_flow_route(n,&packet,0,first,&path));
+    assert(!md_network_flow_check(n->fabric,&path,0));
+    md_network_namespace_release(child);
     md_network_namespace_release(n);
-    puts("PASS retained routes: bound output survives unrelated topology changes, ordinary re-entry and down rejection");
+    puts("PASS retained routes: bound output survives rename and re-entry but rejects down and replaced links");
 }
 void test_network_model(void) {
     bound_route_refresh();

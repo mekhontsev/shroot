@@ -1,9 +1,14 @@
 #define _GNU_SOURCE
 #include "provider_tree.h"
+#include "private_tree.h"
 #include "directory_record.h"
 #include "fs_mount_internal.h"
 #include "inode_internal.h"
 #include "procfs_view.h"
+#include "network_namespace.h"
+#include "device_tree.h"
+#include "fuse_device.h"
+#include "kmsg_device.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -14,14 +19,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 static _Thread_local unsigned long reads;
 static _Thread_local int mknod_error;
+static _Thread_local unsigned mknods;
 int __real_mknodat(int,const char *,mode_t,dev_t);
 int __wrap_mknodat(int dir,const char *path,mode_t mode,dev_t dev) {
+    ++mknods;
     if (mknod_error) { errno=mknod_error; return -1; }
     return __real_mknodat(dir,path,mode,dev);
 }
@@ -39,7 +47,7 @@ static unsigned scan_projection(struct md_provider_tree *tree,int fd,size_t capa
     char data[4096]; unsigned count=0,seen[1024]={0};
     assert(capacity<=sizeof(data));
     for (;;) {
-        ssize_t n=host ? md_provider_tree_host_getdents(tree,fd,data,capacity)
+        ssize_t n=host ? md_provider_tree_read_directory(tree,fd,"/",MD_PROVIDER_LOWER,data,capacity)
             : md_provider_tree_getdents(tree,fd,data,capacity); assert(n>=0);
         if (!n) break;
         for (size_t at=0;at<(size_t)n;) {
@@ -64,7 +72,7 @@ static void check_eof(struct md_provider_tree *tree,int fd,int host) {
     unsigned long before=reads;
     char data[96];
     for (int i=0;i<3;++i) {
-        ssize_t n=host ? md_provider_tree_host_getdents(tree,fd,data,sizeof(data))
+        ssize_t n=host ? md_provider_tree_read_directory(tree,fd,"/",MD_PROVIDER_LOWER,data,sizeof(data))
             : md_provider_tree_getdents(tree,fd,data,sizeof(data));
         assert(!n);
     }
@@ -89,11 +97,75 @@ static void interleaved_reads(struct md_provider_tree *tree,int fd) {
     assert(reads-before<4096);
     /* A busy projection must not evict a different directory's position. */
     assert(!lseek(peer,0,SEEK_SET) && !lseek(fd,0,SEEK_SET));
-    for (int i=0;i<24;++i) assert(md_provider_tree_host_getdents(tree,peer,data,96)>0);
+    for (int i=0;i<24;++i) assert(md_provider_tree_read_directory(tree,peer,"/",MD_PROVIDER_LOWER,data,96)>0);
     for (int i=0;i<48;++i) assert(md_provider_tree_getdents(tree,fd,data,96)>0);
     before=reads;
-    assert(md_provider_tree_host_getdents(tree,peer,data,96)>0 && reads-before<=6);
+    assert(md_provider_tree_read_directory(tree,peer,"/",MD_PROVIDER_LOWER,data,96)>0 && reads-before<=6);
     assert(!close(peer));
+}
+static void descriptor_budget(struct md_provider_tree *tree,int fd) {
+    /* Each active layer needs one independent cursor, not another dup for DIR. */
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    int a=dup(fd),b=dup(fd);
+    assert(a>=0 && b>a && !close(a) && !close(b));
+    char page[128];
+    struct rlimit limit=saved;
+    limit.rlim_cur=0;
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    assert(md_provider_tree_getdents(tree,fd,page,sizeof(page))==-EMFILE);
+    assert(!lseek(fd,0,SEEK_CUR));
+    limit.rlim_cur=(rlim_t)a+1;
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    assert(md_provider_tree_getdents(tree,fd,page,sizeof(page))==-EMFILE);
+    assert(!lseek(fd,0,SEEK_CUR));
+    assert(md_provider_tree_read_directory(tree,fd,"/",MD_PROVIDER_LOWER,page,sizeof(page))>0);
+    assert(!lseek(fd,0,SEEK_SET));
+    limit.rlim_cur=(rlim_t)b+1;
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    assert(md_provider_tree_getdents(tree,fd,page,sizeof(page))>0);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved) && !lseek(fd,0,SEEK_SET));
+}
+static void typed_directory(int parent) {
+    /* A partial set of controls is not a transferable device tree. */
+    struct md_provider_tree *partial=md_device_tree_new(parent,0); assert(partial);
+    struct md_control_file kmsg;
+    assert(!md_kmsg_device_node(&kmsg) && !md_device_tree_publish(partial,"kmsg",kmsg));
+    md_control_file_release(kmsg);
+    assert(!md_device_tree_portable(partial));
+    md_provider_tree_release(partial);
+    struct md_provider_tree *tree=md_device_tree_new(parent,0); assert(tree);
+    struct md_control_file fuse;
+    struct stat expected;
+    assert(!md_fuse_device_node(&fuse) && !fuse.ops->stat(fuse.context,&expected));
+    assert(!md_device_tree_populate(tree,(struct md_control_file){0}));
+    assert(md_device_tree_portable(tree));
+    md_control_file_release(fuse);
+    struct md_provider_tree *imported=md_device_tree_import(md_provider_tree_root(tree));
+    assert(imported && md_device_tree_portable(imported));
+    md_provider_tree_release(tree); tree=imported;
+    int fd=openat(md_provider_tree_root(tree),".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    struct rlimit saved;
+    assert(fd>=0 && !getrlimit(RLIMIT_NOFILE,&saved));
+    int slot=dup(fd); assert(slot>=0 && !close(slot));
+    struct rlimit limit=saved; limit.rlim_cur=(rlim_t)slot+1;
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    char page[4096];
+    ssize_t n=md_provider_tree_read_directory(tree,fd,"/",MD_PROVIDER_UPPER,page,sizeof(page));
+    assert(!setrlimit(RLIMIT_NOFILE,&saved) && n>0);
+    unsigned seen=0;
+    for (size_t at=0;at<(size_t)n;) {
+        struct md_directory_entry entry;
+        assert(md_directory_record_read(page+at,(size_t)n-at,&entry));
+        if (!strcmp(page+at+offsetof(struct md_directory_entry,name),"fuse")) {
+            assert(entry.type==DT_CHR && entry.inode==expected.st_ino);
+            ++seen;
+        }
+        at+=entry.size;
+    }
+    assert(seen==1 && !close(fd));
+    assert(md_device_tree_remove(tree,"fuse")==1 && !md_device_tree_portable(tree));
+    md_provider_tree_release(tree);
 }
 static void *independent_scan(void *data) {
     struct md_provider_tree *tree=data;
@@ -101,6 +173,18 @@ static void *independent_scan(void *data) {
     assert(scan(tree,fd,96)==1024 && !close(fd)); return NULL;
 }
 static void placeholder(int upper) {
+    const mode_t types[]={S_IFREG,S_IFDIR,S_IFLNK};
+    for (unsigned i=0;i<3;++i) {
+        struct stat st,after;
+        assert(!md_private_carrier(upper,"carrier",types[i],"no-target",&st));
+        assert((st.st_mode&S_IFMT)==types[i]);
+        for (unsigned j=0;j<3;++j) {
+            assert(md_private_carrier(upper,"carrier",types[j],"no-target",&after)==-EEXIST);
+            assert(!fstatat(upper,"carrier",&after,AT_SYMLINK_NOFOLLOW));
+            assert(st.st_ino==after.st_ino && st.st_dev==after.st_dev && st.st_mode==after.st_mode);
+        }
+        assert(!unlinkat(upper,"carrier",types[i]==S_IFDIR ? AT_REMOVEDIR : 0));
+    }
     assert(md_provider_placeholder(upper,"empty",S_IFDIR|0700)==-EINVAL);
     assert(!md_provider_placeholder(upper,"empty",0000));
     struct stat empty;
@@ -145,12 +229,80 @@ static void retained_proc_directories(int parent) {
     }
     md_provider_tree_release(mount.provider);
 }
+static int proc_child(struct md_filesystem *fs,struct md_view_mount *mount,int parent,const char *name) {
+    struct stat st,metadata;
+    assert(!fstat(parent,&st));
+    return md_procfs_step(fs,NULL,mount,parent,&st,name,"",1,0,&metadata,NULL);
+}
+static void network_directories(int parent,int lower) {
+    struct md_view_mount mount={.backing=MD_MOUNT_PROC,
+        .provider=md_procfs_tree_new(parent,lower,&(struct md_procfs_policy){0})};
+    assert(mount.provider);
+    int root=md_provider_tree_root(mount.provider);
+    assert(!mkdirat(root,"sys",0755) && !mkdirat(root,"sys/net",0755));
+    int fd=openat(root,"sys/net",O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+    struct md_inode_store store={0};
+    struct md_task_snapshot task={.network=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE)};
+    struct md_filesystem fs={.store=&store,.actor=&task};
+    assert(fd>=0 && task.network);
+    char data[4096];
+    for (unsigned i=0;i<2;++i) {
+        const char *family=i ? "ipv6" : "ipv4";
+        const char *setting=i ? "forwarding" : "route_localnet";
+        int ip=proc_child(&fs,&mount,fd,family); assert(ip>=0);
+        int conf=proc_child(&fs,&mount,ip,"conf"); assert(conf>=0);
+        assert(proc_child(&fs,&mount,conf,"absent")==-ENOENT);
+        int loop=proc_child(&fs,&mount,conf,"lo"); assert(loop>=0);
+        int control=proc_child(&fs,&mount,loop,setting);
+        assert(control>=0 && !close(control));
+        int dir=openat(loop,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
+        mknod_error=EIO;
+        assert(md_procfs_getdents(&fs,&mount,dir,data,sizeof(data))==-EIO);
+        assert(!lseek(dir,0,SEEK_CUR));
+        mknod_error=0;
+        assert(md_procfs_getdents(&fs,&mount,dir,data,sizeof(data))>0);
+        assert(!lseek(dir,0,SEEK_SET));
+        mknods=0;
+        mknod_error=EIO;
+        assert(md_procfs_getdents(&fs,&mount,dir,data,sizeof(data))>0);
+        int again=proc_child(&fs,&mount,fd,family);
+        assert(again>=0 && !close(again));
+        again=proc_child(&fs,&mount,conf,"lo");
+        assert(again>=0 && !close(again));
+        assert(!mknods);
+        mknod_error=0;
+        assert(!close(dir) && !close(loop) && !close(conf) && !close(ip));
+    }
+    assert(md_procfs_getdents(&fs,&mount,fd,data,sizeof(data))>0);
+    assert(!lseek(fd,0,SEEK_SET));
+    mknods=0;
+    assert(md_procfs_getdents(&fs,&mount,fd,data,sizeof(data))>0 && !mknods);
+    struct md_network_namespace *private=task.network;
+    task.network=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    assert(task.network);
+    int conf=openat(root,"sys/net/ipv4/conf",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(conf>=0 && md_procfs_getdents(&fs,&mount,conf,data,sizeof(data))>0);
+    int eth=proc_child(&fs,&mount,conf,"eth0"); assert(eth>=0 && !close(eth));
+    md_network_namespace_release(task.network);
+    task.network=private;
+    assert(!lseek(conf,0,SEEK_SET));
+    ssize_t n=md_procfs_getdents(&fs,&mount,conf,data,sizeof(data));
+    assert(n>0 && !memmem(data,(size_t)n,"eth0",5));
+    assert(proc_child(&fs,&mount,conf,"eth0")==-ENOENT && !close(conf));
+    fs.actor=NULL;
+    assert(proc_child(&fs,&mount,fd,"ipv4")==-ENOENT);
+    md_network_namespace_release(task.network);
+    assert(!close(fd));
+    md_provider_tree_release(mount.provider);
+}
 void md_test_provider_directory(const char *path) {
     assert(!mkdir(path,0700));
     int parent=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
+    typed_directory(parent);
     retained_proc_directories(parent);
     assert(!mkdirat(parent,"lower",0700));
     int lower=openat(parent,"lower",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(lower>=0);
+    network_directories(parent,lower);
     struct md_provider_tree *tree=md_provider_tree_new(parent,lower,NULL,0,&ops,NULL); assert(tree);
     int upper=md_provider_tree_root(tree);
     placeholder(upper);
@@ -171,6 +323,7 @@ void md_test_provider_directory(const char *path) {
     int fd=openat(upper,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
     char directory[PATH_MAX];
     assert(!md_provider_tree_path(tree,fd,NULL,directory,sizeof(directory)));
+    descriptor_budget(tree,fd);
     touch(upper,"private-only");
     assert(md_provider_tree_step_path(tree,directory,"private-only",1)==-ENOENT);
     assert(md_provider_tree_step_path(tree,directory,"hidden",1)==-ENOENT);

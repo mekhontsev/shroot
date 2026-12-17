@@ -1,44 +1,42 @@
 #define _GNU_SOURCE
+#include "test_interrupt_io.h"
 #include "event_signal.h"
+#include "event_wait.h"
 #include "queue_signal.h"
 #include <assert.h>
 #include <stdio.h>
 #include <sys/eventfd.h>
 
-static int read_interrupt,write_interrupt;
-ssize_t __real_read(int,void *,size_t);
-ssize_t __real_write(int,const void *,size_t);
-ssize_t __wrap_read(int fd,void *data,size_t size) {
-    if (read_interrupt) { read_interrupt=0; errno=EINTR; return -1; }
-    return __real_read(fd,data,size);
-}
-ssize_t __wrap_write(int fd,const void *data,size_t size) {
-    if (write_interrupt) { write_interrupt=0; errno=EINTR; return -1; }
-    return __real_write(fd,data,size);
-}
 int main(void) {
     int fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd>=0);
     assert(!md_event_acknowledge(fd));
-    write_interrupt=1;
-    assert(!md_event_signal(fd) && !write_interrupt);
+    test_interrupt_write=fd;
+    assert(!md_event_signal(fd) && test_interrupt_write<0);
     assert(!md_event_signal(fd));
+    assert(md_event_wait_fd(fd,POLLIN,INT64_MIN)==-ETIMEDOUT);
+    assert(!md_event_wait_fd(fd,POLLIN,INT64_MAX));
+    assert(md_event_wait_fd(-1,POLLIN,md_event_now()+1000000)==-EBADF);
+    struct pollfd optional[]={{.fd=-1,.events=POLLIN},{.fd=fd,.events=POLLIN}};
+    assert(md_event_poll(optional,2)==1 && !optional[0].revents && optional[1].revents==POLLIN);
+    assert(!md_event_wait(optional,2,INT64_MAX));
     uint64_t value=0;
     assert(read(fd,&value,sizeof(value))==sizeof(value) && value==2);
     value=UINT64_MAX-1;
     assert(write(fd,&value,sizeof(value))==sizeof(value));
     assert(!md_event_signal(fd));
-    read_interrupt=1;
-    assert(!md_event_acknowledge(fd) && !read_interrupt);
+    test_interrupt_read=fd;
+    assert(!md_event_acknowledge(fd) && test_interrupt_read<0);
     assert(read(fd,&value,sizeof(value))==-1 && errno==EAGAIN);
     assert(!md_event_acknowledge(fd));
     close(fd);
+    assert(md_event_wait_fd(fd,POLLIN,INT64_MAX)==-EBADF);
     assert(md_event_signal(fd)==-EBADF && md_event_acknowledge(fd)==-EBADF);
     struct md_queue_signal queue;
     assert(!md_queue_signal_open(&queue));
-    write_interrupt=1;
-    assert(!md_queue_signal_send(&queue) && !write_interrupt);
-    read_interrupt=1;
-    assert(!md_queue_signal_acknowledge(&queue) && !read_interrupt);
+    test_interrupt_write=queue.writer;
+    assert(!md_queue_signal_send(&queue) && test_interrupt_write<0);
+    test_interrupt_read=queue.reader;
+    assert(!md_queue_signal_acknowledge(&queue) && test_interrupt_read<0);
     assert(!md_queue_signal_acknowledge(&queue));
     assert(!close(queue.writer)); queue.writer=-1;
     assert(md_queue_signal_acknowledge(&queue)==-EIO);

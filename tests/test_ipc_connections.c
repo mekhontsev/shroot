@@ -104,7 +104,7 @@ void test_ipc_store_cleanup(const char *store) {
 static void user_namespaces(struct md_ipc_credentials *owner) {
     struct md_identity parent=md_identity_new(1000,2000), child=md_identity_copy(&parent);
     uint32_t groups[]={2000,2001,3000};
-    assert(!md_identity_groups(&parent,groups,3) && !md_identity_enter_user_namespace(&child));
+    assert(!md_identity_groups(&parent,groups,3) && !md_identity_enter_user_namespace(&child,UINT64_MAX));
     struct md_user_authority authority={.caps=UINT64_MAX};
     struct md_id_extent users={0,1000,2}, gids={0,2000,2};
     assert(!md_user_namespace_map(child.user_namespace,0,&authority,&authority,&users,1));
@@ -140,7 +140,7 @@ static void user_namespaces(struct md_ipc_credentials *owner) {
     q.attributes.uid=0;
     md_ipc_credentials_execute(owner,&child,NULL,&q,&out,NULL); assert(!out.error && out.fd>=0); close(out.fd);
     struct md_identity unmapped=md_identity_copy(&parent);
-    assert(!md_identity_enter_user_namespace(&unmapped));
+    assert(!md_identity_enter_user_namespace(&unmapped,UINT64_MAX));
     q.flags=MD_IPC_MESSAGE_SENDER;
     md_ipc_credentials_execute(owner,&unmapped,NULL,&q,&out,NULL); assert(!out.error && out.fd>=0);
     int implicit=out.fd;
@@ -229,7 +229,7 @@ static void claimed_pid(struct md_ipc_credentials *owner) {
     assert(out.error==-EPERM && out.fd==-1);
     identity.caps.effective|=UINT64_C(1)<<CAP_SYS_ADMIN;
     struct md_identity nested=md_identity_copy(&identity);
-    assert(!md_identity_enter_user_namespace(&nested));
+    assert(!md_identity_enter_user_namespace(&nested,UINT64_MAX));
     struct md_user_authority authority={.caps=UINT64_MAX};
     struct md_id_extent map={0,0,1};
     assert(!md_user_namespace_map(nested.user_namespace,0,&authority,&authority,&map,1)
@@ -482,6 +482,26 @@ static void transport_connection(struct md_ipc_credentials *server, struct md_ip
     printf("PASS IPC transport connection type=%d early=%d selected=%u: creation-time agreement, unchanged payload and rights\n",
         type,early,expected);
 }
+static void pair_slot_reuse(struct md_ipc_credentials *owner,int type) {
+    int pair[2],keep[2],other[2];
+    uint64_t cookies[2];
+    assert(!socketpair(AF_UNIX,type,0,pair) && !socketpair(AF_UNIX,type,0,other));
+    for (unsigned i=0;i<2;++i) {
+        struct md_ipc_socket_key key;
+        assert(!md_ipc_socket_identify(pair[i],&key));
+        cookies[i]=key.cookie;
+        keep[i]=dup(pair[i]);
+        assert(keep[i]>=0 && dup3(other[i],pair[i],O_CLOEXEC)==pair[i]);
+    }
+    struct md_identity id=md_identity_new(1000,1000);
+    assert(!md_ipc_credentials_pair(owner,&id,NULL,getpid(),cookies));
+    md_identity_release(&id);
+    same(connection(owner,keep[0]),connection(owner,keep[1]),1);
+    for (unsigned i=0;i<2;++i) {
+        unavailable(owner,pair[i],-ENODATA);
+        assert(!close(keep[i]) && !close(other[i]) && !close(pair[i]));
+    }
+}
 static void transport_pair(struct md_ipc_credentials *owner, struct md_ipc_credentials *other,
         int type, enum md_ipc_ancillary_transport expected) {
     int app[2], channel[2];
@@ -648,6 +668,61 @@ static void failed_epoch_reset(const char *directory) {
     assert(!close(pair[0]) && !close(pair[1]) && !close(dir));
     puts("PASS failed IPC epoch reset rolls back, releases the lease and permits a clean retry");
 }
+static void datagram_snapshot(const char *directory,struct md_ipc_credentials *owner) {
+    struct sockaddr_un name={.sun_family=AF_UNIX};
+    snprintf(name.sun_path+1,sizeof(name.sun_path)-1,"md-reload-%d",getpid());
+    int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0);
+    assert(fd>=0 && !bind(fd,(void *)&name,sizeof(name)));
+    assert(!request(owner,MD_IPC_BIND,fd,-1,NULL,0).error);
+    struct md_ipc_binding original={0},current={0};
+    assert(!md_ipc_credentials_bind(owner,fd,&original));
+    int dir=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
+    int ipc=openat(dir,"ipc",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(ipc>=0 && !close(dir));
+    sqlite3 *db=NULL;
+    assert(!md_database_open(ipc,"credentials.db",0,&db));
+    /* A second owner can publish between lookups. Do not retain a snapshot
+     * or truncate an unknown 64-bit transport into a supported format. */
+    assert(sqlite3_exec(db,"UPDATE datagrams SET transport=4294967297",NULL,NULL,NULL)==SQLITE_OK);
+    assert(md_ipc_credentials_bind(owner,fd,&current)==-EPROTO && !current.scope);
+    assert(md_ipc_credentials_destination(owner,&name,sizeof(name),-1,&current)==-EPROTO && !current.scope);
+    assert(sqlite3_exec(db,"UPDATE datagrams SET transport=0",NULL,NULL,NULL)==SQLITE_OK);
+    assert(!md_ipc_credentials_bind(owner,fd,&current));
+    same(original.connection,current.connection,0); md_ipc_binding_release(&current);
+    assert(!md_ipc_credentials_destination(owner,&name,sizeof(name),-1,&current));
+    same(original.connection,current.connection,1); md_ipc_binding_release(&current);
+    md_ipc_binding_release(&original);
+    assert(!sqlite3_close(db) && !close(ipc) && !close(fd));
+    puts("PASS IPC bindings refresh the committed row after errors and reject out-of-range transport");
+}
+static void datagram_names(const char *directory,struct md_ipc_credentials *owner) {
+    int cwd=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(cwd>=0 && !chdir(directory));
+    for (unsigned mode=0;mode<3;++mode) {
+        struct sockaddr_un name={.sun_family=AF_UNIX};
+        char path[sizeof(name.sun_path)+1]={0};
+        memset(path,'d',sizeof(name.sun_path)-(mode==0));
+        memcpy(name.sun_path,path,sizeof(name.sun_path));
+        if (mode==2) {
+            name.sun_path[0]=0;
+            pid_t pid=getpid(); memcpy(name.sun_path+1,&pid,sizeof(pid));
+            name.sun_path[20]=0; name.sun_path[21]=(char)0xfe;
+        }
+        int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0);
+        assert(fd>=0 && !bind(fd,(void *)&name,sizeof(name)));
+        assert(!request(owner,MD_IPC_BIND,fd,-1,NULL,0).error);
+        struct md_ipc_binding bound={0},destination={0};
+        assert(!md_ipc_credentials_bind(owner,fd,&bound) && bound.receive_only);
+        int anchor=mode==2 ? -1 : open(path,O_PATH|O_CLOEXEC);
+        assert(mode==2 || anchor>=0);
+        assert(!md_ipc_credentials_destination(owner,&name,sizeof(name),anchor,&destination));
+        same(bound.connection,destination.connection,1);
+        md_ipc_binding_release(&bound); md_ipc_binding_release(&destination);
+        assert(!close(fd));
+        if (anchor>=0) assert(!close(anchor) && !unlink(path));
+    }
+    assert(!fchdir(cwd) && !close(cwd));
+    puts("PASS full-width datagram names: terminated, unterminated and binary abstract");
+}
 void test_ipc_connections(const char *directory) {
     failed_epoch_reset(directory);
     char foreign_path[PATH_MAX];
@@ -658,7 +733,12 @@ void test_ipc_connections(const char *directory) {
         && !md_ipc_credentials_open(directory,MD_IPC_TRANSPORT_NATIVE,&second)
         && !md_ipc_credentials_open(foreign_path,MD_IPC_TRANSPORT_NATIVE,&foreign));
     const int types[]={SOCK_STREAM,SOCK_DGRAM,SOCK_SEQPACKET};
-    for (unsigned i=0;i<3;++i) paired(first,second,foreign,types[i]);
+    datagram_snapshot(directory,first);
+    datagram_names(directory,first);
+    for (unsigned i=0;i<3;++i) {
+        paired(first,second,foreign,types[i]);
+        pair_slot_reuse(first,types[i]);
+    }
     user_namespaces(first);
     pid_namespaces(first);
     claimed_pid(first);

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "test_fd_flags.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -29,7 +30,9 @@ static void device_receive(int monitor) {
     assert(recvmsg(monitor,&message,MSG_DONTWAIT)==-1 && errno==EAGAIN);
     assert(read(monitor,data,sizeof(data))==-1 && errno==EAGAIN);
     assert(readv(monitor,&input,1)==-1 && errno==EAGAIN);
-    assert(!fcntl(monitor,F_SETFL,fcntl(monitor,F_GETFL)&~O_NONBLOCK));
+    int flags=md_test_status_flags(monitor);
+    assert((flags&O_NONBLOCK) && !fcntl(monitor,F_SETFL,flags&~O_NONBLOCK));
+    assert(!(md_test_status_flags(monitor)&O_NONBLOCK));
     struct sigaction action={.sa_handler=interrupt_receive},previous;
     sigemptyset(&action.sa_mask);
     assert(!sigaction(SIGALRM,&action,&previous));

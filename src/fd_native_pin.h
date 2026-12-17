@@ -5,7 +5,11 @@
 
 /* Native input provenance without retaining its data OFD. This is not a
  * filesystem/mount authority: the worker still resolves guest membership. */
-struct md_fd_object *md_fd_native_pin_new(int fd,const struct md_identity *);
+struct md_fd_object *md_fd_native_pin_new(int fd);
+/* Stable launcher inputs, captured in order before publication. Each
+ * successful slot owns one reference, including aliases of an earlier pipe. */
+struct md_fd_input { struct md_fd_object *pin; dev_t device; ino_t inode; };
+int md_fd_input_capture(int fd,const struct md_identity *,struct md_fd_input *,unsigned slot);
 /* Borrowed O_PATH descriptor, or -1 for another provider. */
 int md_fd_native_pin_descriptor(const struct md_fd_object *);
 #endif

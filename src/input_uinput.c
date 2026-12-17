@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "event_signal.h"
 #include "input_uinput.h"
+#include "input_queue.h"
 #include "event_wait.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -34,6 +35,9 @@ struct md_uinput {
     struct ui_state *handles;
     int wake,stopped;
 };
+struct ui_buffers {
+    struct input_event events[MD_INPUT_QUEUE],frame[MD_INPUT_QUEUE];
+};
 struct ui_state {
     atomic_uint references;
     struct md_uinput *owner;
@@ -41,18 +45,19 @@ struct ui_state {
     pthread_mutex_t lock;
     struct md_input_description description;
     char physical_path[128];
-    int setup,slot,opened,closed,signal[2],signaled,error;
-    unsigned head,count,offered,staged;
+    int setup,slot,closed,error;
+    unsigned staged;
     uint32_t request_id,types,effects;
-    struct input_event events[MD_INPUT_QUEUE],frame[MD_INPUT_QUEUE];
+    struct md_input_queue queue;
     struct ui_request *requests;
+    struct ui_buffers buffers[];
 };
 static const struct md_control_file_ops operations;
+static int ready(const struct ui_state *s) {
+    return s->queue.count || s->error || s->closed;
+}
 static void wake(struct ui_state *s) {
-    if ((s->count || s->error || s->closed) && !s->signaled && s->signal[1]>=0) {
-        char byte=1;
-        if (send(s->signal[1],&byte,1,MSG_DONTWAIT|MSG_NOSIGNAL)==1) s->signaled=1;
-    }
+    md_input_queue_notify(&s->queue,ready(s));
     md_event_signal(s->owner->wake);
 }
 static void *state_retain(void *context) {
@@ -65,31 +70,36 @@ void md_uinput_release(struct md_uinput *u) {
 static void state_release(void *context) {
     struct ui_state *s=context;
     if (atomic_fetch_sub_explicit(&s->references,1,memory_order_acq_rel)!=1) return;
-    if (s->signal[0]>=0) close(s->signal[0]);
-    if (s->signal[1]>=0) close(s->signal[1]);
+    md_input_queue_close(&s->queue);
     pthread_mutex_destroy(&s->lock); md_uinput_release(s->owner); free(s);
 }
 static struct ui_state *state_new(struct md_uinput *u,int opened) {
-    struct ui_state *s=calloc(1,sizeof(*s)); if (!s) return NULL;
-    atomic_init(&s->references,1); s->slot=s->signal[0]=s->signal[1]=-1;
+    struct ui_state *s=calloc(1,sizeof(*s)+(opened ? sizeof(*s->buffers) : 0)); if (!s) return NULL;
+    atomic_init(&s->references,1); s->slot=-1;
     int error=pthread_mutex_init(&s->lock,NULL);
     if (error) { free(s); errno=error; return NULL; }
     atomic_fetch_add_explicit(&u->references,1,memory_order_relaxed); s->owner=u;
-    if (opened && socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0,s->signal)) {
+    if (md_input_queue_init(&s->queue,opened)) {
         int error=errno; state_release(s); errno=error; return NULL;
     }
-    s->opened=opened; s->types=1U<<EV_SYN;
+    s->types=1U<<EV_SYN;
     if (opened) { s->next=u->handles; u->handles=s; }
     return s;
 }
 /* Lifetime lock precedes the per-device lock. Never enter the input bus with
  * the device lock held: evdev feedback takes the reverse data-plane path. */
+static void retire_device(struct ui_state *s) {
+    s->slot=-1; s->staged=0; s->error=0;
+    s->queue.head=s->queue.count=s->queue.offered=0;
+    for (struct ui_request *r=s->requests;r;r=r->next) { r->done=1; r->result=-ENODEV; }
+    wake(s);
+}
 static void destroy_device(struct ui_state *s) {
     struct md_uinput *u=s->owner;
     pthread_mutex_lock(&s->lock);
-    int slot=s->slot; s->slot=-1; s->staged=0;
-    for (struct ui_request *r=s->requests;r;r=r->next) { r->done=1; r->result=-ENODEV; }
-    wake(s); pthread_mutex_unlock(&s->lock);
+    int slot=s->slot;
+    if (slot>=0) retire_device(s);
+    pthread_mutex_unlock(&s->lock);
     if (slot>=0) { u->publisher.remove(u->publisher.context,(unsigned)slot); u->slots[slot]=NULL; }
 }
 void md_uinput_stop(struct md_uinput *u) {
@@ -100,7 +110,7 @@ void md_uinput_stop(struct md_uinput *u) {
         for (unsigned i=MD_INPUT_PHYSICAL;i<MD_INPUT_DEVICES;++i) if (u->slots[i]) destroy_device(u->slots[i]);
         for (struct ui_state *s=u->handles;s;s=s->next) {
             pthread_mutex_lock(&s->lock); s->closed=1; wake(s);
-            shutdown(s->signal[1],SHUT_RDWR); pthread_mutex_unlock(&s->lock);
+            shutdown(s->queue.fd[1],SHUT_RDWR); pthread_mutex_unlock(&s->lock);
         }
         u->publisher=(struct md_uinput_publisher){0};
     }
@@ -153,24 +163,25 @@ static void *open_device(void *context,const struct md_control_opener *opener,in
 }
 static int stat_device(void *context,struct stat *st) {
     (void)context; *st=(struct stat){.st_mode=S_IFCHR|0660,.st_nlink=1,.st_ino=1,
-        .st_dev=makedev(0,99),.st_rdev=makedev(10,223),.st_blksize=4096}; return 0;
+        .st_dev=makedev(0,99),.st_rdev=makedev(10,223),.st_blksize=getpagesize()}; return 0;
 }
 static int access_device(void *context,const struct md_identity *id,unsigned mode) {
     (void)context; (void)id; return mode&1 ? -EACCES : 0;
 }
 static int descriptor(void *context,int flags) {
     struct ui_state *s=((struct ui_handle *)context)->state;
-    int fd=flags&O_PATH ? open("/dev/null",O_PATH|O_CLOEXEC) : fcntl(s->signal[0],F_DUPFD_CLOEXEC,3);
+    int fd=flags&O_PATH ? open("/dev/null",O_PATH|O_CLOEXEC) : fcntl(s->queue.fd[0],F_DUPFD_CLOEXEC,3);
     return fd<0 ? -errno : fd;
 }
 static void enqueue(struct ui_state *s,const struct input_event *event) {
-    if (s->count==MD_INPUT_QUEUE) s->error=-ENOBUFS;
-    else s->events[(s->head+s->count++)%MD_INPUT_QUEUE]=*event;
-    wake(s);
+    struct md_input_queue *q=&s->queue;
+    if (q->count==MD_INPUT_QUEUE) s->error=-ENOBUFS;
+    else s->buffers->events[(q->head+q->count++)%MD_INPUT_QUEUE]=*event;
+    if (!q->notified) wake(s);
 }
 static void output(void *context,const struct input_event *event) {
     struct ui_state *s=context; pthread_mutex_lock(&s->lock);
-    if (!s->closed) enqueue(s,event);
+    if (!s->closed && s->slot>=0) enqueue(s,event);
     pthread_mutex_unlock(&s->lock);
 }
 static long request_resume(struct md_control_pending *base,void *data,size_t size) {
@@ -194,7 +205,7 @@ static long effect(void *context,const struct ff_effect *value,const struct ff_e
     r->pending=(struct md_control_pending){.resume=request_resume,.dispose=request_dispose,.deadline=md_event_now()+30000000000LL};
     r->effect=*value; r->old=*old; r->erase=erase;
     pthread_mutex_lock(&s->lock);
-    int error=s->closed || s->slot<0 ? -ENODEV : s->count==MD_INPUT_QUEUE ? -ENOBUFS : 0;
+    int error=s->closed || s->slot<0 ? -ENODEV : s->queue.count==MD_INPUT_QUEUE ? -ENOBUFS : 0;
     if (!error) {
         do { if (++s->request_id>INT32_MAX) s->request_id=1;
             r->id=s->request_id;
@@ -253,7 +264,7 @@ static long ioctl_call(void *context,const struct md_control_actor *actor,unsign
     if (size!=spec.size || (size && !data)) return -EINVAL;
     pthread_mutex_lock(&u->lock);
     pthread_mutex_lock(&s->lock);
-    if (u->stopped || s->closed || !s->opened) result=-ENODEV;
+    if (u->stopped || s->closed || s->queue.fd[0]<0) result=-ENODEV;
     else if (command==UI_GET_VERSION) *(unsigned *)data=UINPUT_VERSION;
     else if (_IOC_NR(command)==44) {
         if (s->slot<0) result=-ENOENT;
@@ -300,10 +311,13 @@ static long ioctl_call(void *context,const struct md_control_actor *actor,unsign
         if (!(s->types&(1U<<EV_ABS))) memset(d.axes,0,sizeof(d.axes));
         struct md_input_backend backend={.context=s,.retain=state_retain,.release=state_release,
             .output=output,.effect=effect,.effects=s->effects,.physical_path=s->physical_path};
+        /* The bus can issue feedback as soon as add publishes the node. */
+        s->slot=(int)slot;
         pthread_mutex_unlock(&s->lock);
         result=u->publisher.add(u->publisher.context,slot,&d,&backend);
         pthread_mutex_lock(&s->lock);
-        if (!result) { s->slot=(int)slot; u->slots[slot]=s; }
+        if (result) retire_device(s);
+        else u->slots[slot]=s;
         break;
     }
     default: result=-ENOTTY; break;
@@ -312,28 +326,26 @@ static long ioctl_call(void *context,const struct md_control_actor *actor,unsign
 }
 static int readable(void *context) {
     struct ui_state *s=((struct ui_handle *)context)->state;
-    pthread_mutex_lock(&s->lock); int ready=s->count || s->closed || s->error;
-    pthread_mutex_unlock(&s->lock); return ready;
+    pthread_mutex_lock(&s->lock); int result=ready(s);
+    pthread_mutex_unlock(&s->lock); return result;
 }
 static long read_events(void *context,const struct md_control_actor *actor,void *data,size_t size,int64_t offset) {
     (void)actor; (void)offset; struct ui_state *s=((struct ui_handle *)context)->state;
     if (!size) return 0;
     if (size<sizeof(struct input_event)) return -EINVAL;
-    pthread_mutex_lock(&s->lock); long result=s->closed ? -ENODEV : s->error ? s->error : -EAGAIN;
-    if (result==-EAGAIN && s->count) {
-        size_t count=size/sizeof(struct input_event); if (count>s->count) count=s->count;
-        for (size_t i=0;i<count;++i) memcpy((char *)data+i*sizeof(struct input_event),&s->events[(s->head+i)%MD_INPUT_QUEUE],sizeof(struct input_event));
-        s->offered=(unsigned)count; result=(long)(count*sizeof(struct input_event));
-    }
+    pthread_mutex_lock(&s->lock);
+    long result;
+    if (s->closed || s->queue.fd[0]<0) result=-ENODEV;
+    else if (s->error) {
+        result=s->error; s->error=0;
+        md_input_queue_notify(&s->queue,ready(s));
+    } else result=md_input_queue_read(&s->queue,s->buffers->events,MD_INPUT_QUEUE,sizeof(struct input_event),data,size);
     pthread_mutex_unlock(&s->lock); return result;
 }
 static void read_commit(void *context,size_t copied) {
     struct ui_state *s=((struct ui_handle *)context)->state; pthread_mutex_lock(&s->lock);
-    unsigned count=(unsigned)(copied/sizeof(struct input_event)); if (count>s->offered) count=s->offered;
-    s->head=(s->head+count)%MD_INPUT_QUEUE; s->count-=count; s->offered=0;
-    if (!s->count && s->signaled && !s->closed && !s->error) {
-        char byte; (void)recv(s->signal[0],&byte,1,MSG_DONTWAIT); s->signaled=0;
-    }
+    md_input_queue_commit(&s->queue,MD_INPUT_QUEUE,sizeof(struct input_event),copied);
+    md_input_queue_notify(&s->queue,ready(s));
     pthread_mutex_unlock(&s->lock);
 }
 static long write_events(void *context,const struct md_control_actor *actor,const void *data,size_t size,int64_t offset) {
@@ -359,15 +371,16 @@ static long write_events(void *context,const struct md_control_actor *actor,cons
         const struct input_event *events=data;
         for (size_t i=0;i<size/sizeof(*events);++i) {
             if (events[i].type==EV_SYN && events[i].code==SYN_REPORT) {
-                struct input_event frame[MD_INPUT_QUEUE]; unsigned count=s->staged; s->staged=0;
-                memcpy(frame,s->frame,count*sizeof(*frame)); int slot=s->slot;
+                /* The lifetime lock still serializes frame writers. Feedback
+                 * only touches the separate event queue under the state lock. */
+                unsigned count=s->staged; s->staged=0; int slot=s->slot;
                 pthread_mutex_unlock(&s->lock);
-                int error=md_input_frame(u->bus,(unsigned)slot,frame,count);
+                int error=md_input_frame(u->bus,(unsigned)slot,s->buffers->frame,count);
                 pthread_mutex_lock(&s->lock);
                 if (error) { if (!result) result=error; break; }
             } else if (s->staged==MD_INPUT_QUEUE-1) { s->staged=0; if (!result) result=-ENOBUFS; break; }
             else if (events[i].type!=EV_KEY && events[i].type!=EV_ABS) { if (!result) result=-EINVAL; break; }
-            else s->frame[s->staged++]=events[i];
+            else s->buffers->frame[s->staged++]=events[i];
             result+=sizeof(*events);
         }
     }

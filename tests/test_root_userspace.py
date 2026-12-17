@@ -41,8 +41,7 @@ chroot "$root" /bin/sh -ec '
 def attached_store(suite, host, source, kind):
     target = '/mnt/md-store-root-' + suite.report['id']
     prefix = suite.run(host, '--user', '0:0')
-    suite.command(prefix + ['--', '/bin/mkdir', target])
-    try:
+    with suite.guest_directories(prefix, target):
         script = '''
 mount --rbind /dev "$1/dev"
 mount --bind /proc "$1/proc"
@@ -60,8 +59,6 @@ exec nsenter --mount=/proc/self/ns/mnt -- /bin/sh -ec '
             '/bin/sh', '-ec', script, 'store-root', target], timeout=30)
         assert 'STORE_ROOT=' + kind in output.splitlines(), output
         suite.report['cases'].append({'name': kind + '-attached-store-pivot-setns', 'passed': True})
-    finally:
-        suite.command(prefix + ['--', '/bin/rmdir', target])
 
 
 def main():

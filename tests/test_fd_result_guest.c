@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "test_fd_count.h"
+#include "kernel_clone.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,8 +17,10 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -24,14 +28,8 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"result-custody line=%d %s errno=%d\n",__LINE__,#x,errno); exit(1); } } while (0)
 static char directory[PATH_MAX];
 static pthread_barrier_t start;
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); CHECK(d);
-    unsigned n=0;
-    for (struct dirent *e;(e=readdir(d));) if (e->d_name[0]!='.') ++n;
-    CHECK(!closedir(d)); return n;
-}
 static void descriptor_balance(unsigned expected) {
-    unsigned actual=descriptors();
+    unsigned actual=md_test_open_fds();
     if (actual!=expected) {
         fprintf(stderr,"result-custody descriptors expected=%u actual=%u\n",expected,actual);
         DIR *d=opendir("/proc/self/fd"); CHECK(d);
@@ -43,6 +41,122 @@ static void descriptor_balance(unsigned expected) {
         CHECK(!closedir(d));
     }
     CHECK(actual==expected);
+}
+struct pair_creator { int sockets,create,ends[2]; };
+static int stopped_pair_creator(void *context) {
+    struct pair_creator *p=context;
+    if (p->create) {
+        int sockets=p->sockets;
+        if (p->create==3) {
+            size_t page=(size_t)sysconf(_SC_PAGESIZE);
+            char *area=mmap(NULL,2*page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+            if (area==MAP_FAILED || mprotect(area,page,PROT_WRITE)) return 1;
+            int *partial=(int *)(area+page)-1;
+            long r=sockets ? syscall(SYS_socketpair,AF_UNIX,SOCK_STREAM,0,partial)
+                : syscall(SYS_pipe2,partial,0);
+            if (r!=-1 || errno!=EFAULT || munmap(area,2*page)) return 1;
+            syscall(SYS_kill,syscall(SYS_getpid),SIGSTOP);
+            return 2;
+        }
+        /* The caller need only grant write access. Its peer has a separate
+         * address space and can inspect the same output after creator exit. */
+        if (p->create==2 && mprotect(p,sizeof(*p),PROT_WRITE)) return 1;
+        if ((sockets ? syscall(SYS_socketpair,AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,p->ends)
+                     : syscall(SYS_pipe2,p->ends,O_CLOEXEC))<0) {
+            fprintf(stderr,"shared pair creation sockets=%d errno=%d\n",sockets,errno);
+            return 1;
+        }
+    }
+    syscall(SYS_kill,syscall(SYS_getpid),SIGSTOP);
+    return 2;
+}
+static void check_pair_creator_exit(int sockets) {
+    struct pair_creator *p=mmap(NULL,sizeof(*p),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    size_t size=65536;
+    void *stack=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(p!=MAP_FAILED && stack!=MAP_FAILED);
+    int guard[2]; CHECK(!pipe2(guard,O_CLOEXEC));
+    unsigned baseline=md_test_open_fds();
+    for (int create=0;create<=3;++create) {
+        *p=(struct pair_creator){.sockets=sockets,.create=create,.ends={-1,-1}};
+        pid_t child=md_test_clone(stopped_pair_creator,(char *)stack+size,CLONE_FILES|SIGCHLD,p);
+        CHECK(child>0);
+        /* EVENT_WAIT: the exact creator stops before creation or after return.
+         * Its address space dies; its file table survives in this process. */
+        int status;
+        CHECK(waitpid(child,&status,WUNTRACED)==child && WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
+        if (create==3) descriptor_balance(baseline);
+        CHECK(!kill(child,SIGKILL));
+        CHECK(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+        char byte;
+        if (create==1 || create==2) {
+            CHECK(p->ends[0]!=p->ends[1] && fcntl(p->ends[0],F_GETFD)==FD_CLOEXEC && fcntl(p->ends[1],F_GETFD)==FD_CLOEXEC);
+            if (sockets) {
+                for (int i=0;i<2;++i) {
+                    struct ucred peer;
+                    socklen_t len=sizeof(peer);
+                    CHECK(!getsockopt(p->ends[i],SOL_SOCKET,SO_PEERCRED,&peer,&len));
+                    CHECK(len==sizeof(peer) && peer.pid==child && peer.uid==geteuid() && peer.gid==getegid());
+                }
+            } else {
+                struct stat a,b;
+                CHECK(!fstat(p->ends[0],&a) && !fstat(p->ends[1],&b));
+                CHECK(S_ISFIFO(a.st_mode) && S_ISFIFO(b.st_mode) && a.st_dev==b.st_dev && a.st_ino==b.st_ino);
+                CHECK(a.st_uid==geteuid() && b.st_uid==a.st_uid && a.st_gid==getegid() && b.st_gid==a.st_gid);
+            }
+            CHECK(write(p->ends[1],"p",1)==1 && read(p->ends[0],&byte,1)==1 && byte=='p');
+            CHECK(!close(p->ends[0]) && !close(p->ends[1]));
+        } else CHECK(p->ends[0]==-1 && p->ends[1]==-1);
+        CHECK(write(guard[1],"g",1)==1 && read(guard[0],&byte,1)==1 && byte=='g');
+        descriptor_balance(baseline);
+    }
+    CHECK(!close(guard[0]) && !close(guard[1]));
+    CHECK(!munmap(stack,size) && !munmap(p,sizeof(*p)));
+}
+int test_pair_output(void) {
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    char *area=mmap(NULL,2*page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(area!=MAP_FAILED);
+    /* A peer-credential query can establish the table's reusable export
+     * channel. Initialize it without creating either kind of tested pair. */
+    int channel=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
+    struct ucred unused; socklen_t capacity=sizeof(unused);
+    CHECK(channel>=0 && !getsockopt(channel,SOL_SOCKET,SO_PEERCRED,&unused,&capacity) && !close(channel));
+    unsigned baseline=md_test_open_fds();
+    for (int sockets=0;sockets<=1;sockets++) {
+        /* The kernel only writes this result. A second page can reject the
+         * last integer; no descriptor may survive that partial write. */
+        for (int fault=1;fault>=0;--fault) {
+            CHECK(!mprotect(area,page,PROT_WRITE));
+            int *pair=(int *)(area+page)-(fault ? 1 : 2);
+            long r=sockets ? syscall(SYS_socketpair,AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair)
+                : syscall(SYS_pipe2,pair,O_CLOEXEC);
+            if (fault) CHECK(r==-1 && errno==EFAULT);
+            else {
+                CHECK(!r);
+                CHECK(!mprotect(area,page,PROT_READ));
+                CHECK(pair[0]!=pair[1]);
+                CHECK(fcntl(pair[0],F_GETFD)==FD_CLOEXEC && fcntl(pair[1],F_GETFD)==FD_CLOEXEC);
+                if (sockets) {
+                    struct ucred peer;
+                    socklen_t size=sizeof(peer);
+                    CHECK(!getsockopt(pair[0],SOL_SOCKET,SO_PEERCRED,&peer,&size));
+                    CHECK(size==sizeof(peer) && peer.uid==geteuid() && peer.gid==getegid() && peer.pid==getpid());
+                } else {
+                    struct stat st;
+                    CHECK(!fstat(pair[0],&st) && S_ISFIFO(st.st_mode) && st.st_uid==geteuid());
+                }
+                char byte;
+                CHECK(write(pair[1],"x",1)==1 && read(pair[0],&byte,1)==1 && byte=='x');
+                CHECK(!close(pair[0]) && !close(pair[1]));
+            }
+            descriptor_balance(baseline);
+        }
+        check_pair_creator_exit(sockets);
+    }
+    CHECK(!munmap(area,2*page));
+    puts("PASS pair output: write-only buffers, partial faults, credentials, surviving CLONE_FILES peer and descriptor balance");
+    return 0;
 }
 static void cycle(unsigned owner,unsigned round) {
     char path[512],renamed[512],data[64],readback[64]={0};
@@ -95,7 +209,7 @@ int test_parallel_read_guest(const char *base) {
     pthread_t initialized;
     CHECK(!pthread_create(&initialized,NULL,thread_initialize,NULL));
     CHECK(!pthread_join(initialized,NULL));
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     enum { COUNT=32 };
     pthread_t threads[COUNT]; struct parallel_read work[COUNT];
     CHECK(!pthread_barrier_init(&start,NULL,COUNT));
@@ -154,7 +268,7 @@ int test_read_capture_guest(const char *base) {
     /* Initialize Bionic threading and the optional table-owned export channel
      * before checking that repeated fallback IO does not grow the FD table. */
     read_capture_cycle(base);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     for (unsigned i=0;i<8;++i) { read_capture_cycle(base); descriptor_balance(before); }
     puts("PASS read capture: non-leader watch, reused native stream, read/readv/ioctl, EOF and EBADF");
     return 0;
@@ -188,7 +302,7 @@ int test_fd_result_guest(const char *base,int mode) {
         CHECK(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
     }
     cycle(0,0);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     CHECK(!pthread_barrier_init(&start,NULL,4));
     pthread_t threads[4];
     for (uintptr_t i=0;i<4;++i) CHECK(!pthread_create(&threads[i],NULL,thread,(void *)i));

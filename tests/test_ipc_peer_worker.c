@@ -5,7 +5,6 @@
 #include "ipc_origins.h"
 #include "ipc_received.h"
 #include "ipc_capsule.h"
-#include "launch_peer.h"
 #include "fs_wire.h"
 #include "fs_worker.h"
 #include "fs_engine.h"
@@ -16,13 +15,16 @@
 #include "received_fds.h"
 #include "fd_return.h"
 #include "fd_channel.h"
+#include "socket_abi.h"
 #include "test_fd_accounting.h"
+#include "test_fd_capacity.h"
 #include "control_epoll.h"
 #include "descriptor_inode.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
@@ -74,24 +76,8 @@ int __wrap_md_received_fds_annotate(struct md_received_fds *p,struct md_fd_objec
     if (inject) assert(!fail_allocation && result==-ENOMEM);
     return result;
 }
-void md_test_prepare_libc_descriptors(void) {
-    /* Bionic lazily retains a trace_marker FD on mutex contention when tracing
-     * is enabled. Initialize it before measuring the runtime's FD ownership. */
-    pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
-    assert(!pthread_mutex_lock(&mutex));
-    /* EVENT_WAIT: an already expired deadline exercises contention without a delay. */
-    const struct timespec expired={0};
-    assert(pthread_mutex_timedlock(&mutex,&expired)==ETIMEDOUT);
-    assert(!pthread_mutex_unlock(&mutex) && !pthread_mutex_destroy(&mutex));
-}
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned n=0; struct dirent *entry;
-    while ((entry=readdir(dir))) if (entry->d_name[0]!='.') ++n;
-    assert(!closedir(dir)); return n;
-}
 static void descriptor_balance(unsigned before,const char *scenario,unsigned mode,unsigned protected) {
-    unsigned after=descriptors();
+    unsigned after=md_test_open_fds();
     if (after!=before) {
         fprintf(stderr,"FD balance %s mode=%u protected=%u before=%u after=%u\n",scenario,mode,protected,before,after);
         DIR *dir=opendir("/proc/self/fd"); assert(dir);
@@ -150,14 +136,26 @@ static void run(struct md_fs_work *base, struct md_filesystem *fs, int error) {
         struct md_received_message plan;
         unsigned count=w->received->count-1;
         int indices[253];
-        for (unsigned i=0;i<count;++i) indices[i]=(int)i+1;
-        assert(!md_ipc_received_message(&cache,&context,w->received,indices,count,&plan,&data));
-        assert(data && data->count==count && plan.count==count);
+        for (unsigned i=0;i<count;++i) indices[i]=(int)(count-i);
+        /* Leave room for inspection but not a second copy of the message. */
+        struct rlimit saved;
+        assert(!getrlimit(RLIMIT_NOFILE,&saved));
+        struct rlimit limit=saved;
+        rlim_t end=(rlim_t)w->received->fds[count]+17;
+        if (count==253 && end<limit.rlim_cur) limit.rlim_cur=end;
+        assert(!setrlimit(RLIMIT_NOFILE,&limit));
+        int error=md_ipc_received_message(&cache,&context,w->received,indices,count,&plan,&data);
+        assert(!setrlimit(RLIMIT_NOFILE,&saved));
+        if (error) fprintf(stderr,"native datagram inspection: %s\n",strerror(-error));
+        assert(!error);
+        assert(!data && plan.count==count);
         for (unsigned i=0;i<count;++i) {
             struct stat original,delivered;
-            assert(!plan.entries[i].flags && plan.entries[i].index==(int)i
+            assert(!plan.entries[i].flags && plan.entries[i].index==indices[i]
                 && plan.first[i]==i && plan.first[i+1]==i+1);
-            assert(!fstat(w->received->fds[i+1],&original) && !fstat(data->fds[i],&delivered)
+            int fd=-1;
+            assert(!md_received_fds_select(w->received,&plan.entries[i].index,1,&fd,NULL));
+            assert(!fstat(w->received->fds[indices[i]],&original) && !fstat(fd,&delivered)
                 && original.st_dev==delivered.st_dev && original.st_ino==delivered.st_ino);
         }
         md_received_fds_release(data); md_ipc_capsules_free(cache); md_fs_context_end(&context);
@@ -223,8 +221,8 @@ static struct owner owner_new(const char *store) {
     assert(!md_fs_worker_start(store,endpoint,NULL,NULL,NULL,NULL,&o.worker));
     /* Service-loop wakeup ownership is established after startup publication. */
     struct work mark={.operation=DECLARE}; submit(&o,&mark); finish(&o,&mark);
-    unsigned before=descriptors();
-    assert(!md_ipc_peer_service_new(o.worker,&o.service) && descriptors()==before);
+    unsigned before=md_test_open_fds();
+    assert(!md_ipc_peer_service_new(o.worker,&o.service) && md_test_open_fds()==before);
     return o;
 }
 static void pair(struct owner *o, int fd[2]) {
@@ -257,7 +255,7 @@ static void begin(struct owner *o, int app, int ctl, struct result *out, int tak
     assert(out->request && !out->calls);
 }
 static void joined_handshake(const char *store) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct owner owners[]={owner_new(store),owner_new(store)};
     int app[2], ctl[2]; pair(&owners[0],app); control(ctl);
     int data=fcntl(app[1],F_DUPFD_CLOEXEC,0); assert(data>=0);
@@ -283,11 +281,11 @@ static void joined_handshake(const char *store) {
         md_ipc_peer_close(results[i].peer);
     }
     assert(!flock(maintenance,LOCK_EX|LOCK_NB) && !close(maintenance));
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS peer worker admission: two independent workers, supervisor callbacks, no early IO, application EOF, agreement after worker/SQLite teardown");
 }
 static void cancellation(const char *store, unsigned when) {
-    unsigned before=descriptors(); struct owner o=owner_new(store);
+    unsigned before=md_test_open_fds(); struct owner o=owner_new(store);
     int app[2], ctl[2]; pair(&o,app); control(ctl);
     struct result out; struct work barrier;
     if (!when) block(&o,&barrier);
@@ -301,11 +299,11 @@ static void cancellation(const char *store, unsigned when) {
     assert(out.calls==(when==2));
     char byte; assert(!recv(ctl[1],&byte,1,MSG_DONTWAIT) && !recv(app[1],&byte,1,MSG_DONTWAIT));
     close(ctl[1]); close(app[1]); owner_close(&o);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS peer cancellation phase=%u: no cancelled callback, exact socket EOF and descriptor balance\n",when);
 }
 static void failure(const char *store) {
-    unsigned before=descriptors(); struct owner o=owner_new(store);
+    unsigned before=md_test_open_fds(); struct owner o=owner_new(store);
     struct md_ipc_peer_service *failed=NULL;
     fail_allocation=1; assert(md_ipc_peer_service_new(o.worker,&failed)==-ENOMEM && !failed && !fail_allocation);
     for (unsigned mode=0;mode<3;++mode) {
@@ -315,6 +313,8 @@ static void failure(const char *store) {
         control(ctl);
         struct result out={.owner=pthread_self()};
         if (!mode) {
+            assert(md_ipc_peer_begin(o.service,app[0],ctl[0],0,1,ready,&out,&out.request)==-EINVAL && !out.request);
+            assert(md_ipc_peer_begin(o.service,app[0],ctl[0],2,0,ready,&out,&out.request)==-EINVAL && !out.request);
             fail_allocation=1;
             assert(md_ipc_peer_begin(o.service,app[0],ctl[0],1,0,ready,&out,&out.request)==-ENOMEM);
             assert(!out.request && !fail_allocation && fcntl(app[0],F_GETFD)>=0 && fcntl(ctl[0],F_GETFD)>=0);
@@ -331,11 +331,11 @@ static void failure(const char *store) {
         char byte; assert(!recv(ctl[1],&byte,1,MSG_DONTWAIT) && !recv(app[1],&byte,1,MSG_DONTWAIT));
         close(app[1]); close(ctl[1]);
     }
-    owner_close(&o); assert(descriptors()==before);
+    owner_close(&o); assert(md_test_open_fds()==before);
     puts("PASS peer worker allocation rollback and unknown-application rejection: explicit errors, no early descriptor transfer or leaked sockets");
 }
 static void cancel_running(const char *store) {
-    unsigned before=descriptors(); struct owner o=owner_new(store);
+    unsigned before=md_test_open_fds(); struct owner o=owner_new(store);
     int app[2], ctl[2]; pair(&o,app); control(ctl);
     char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/ipc/gate",store);
     int gate=open(path,O_RDWR|O_CLOEXEC),notice=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
@@ -350,12 +350,12 @@ static void cancel_running(const char *store) {
     assert(!out.calls);
     char byte; assert(!recv(ctl[1],&byte,1,MSG_DONTWAIT) && !recv(app[1],&byte,1,MSG_DONTWAIT));
     close(gate); close(notice); close(ctl[1]); close(app[1]); owner_close(&o);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS cancellation during worker metadata admission: nonblocking caller, retained work and no cancelled callback or leaked FD");
 }
 static void burst(const char *store) {
     enum { COUNT=96 };
-    unsigned before=descriptors(); struct owner o=owner_new(store);
+    unsigned before=md_test_open_fds(); struct owner o=owner_new(store);
     int app[2], controls[COUNT]; pair(&o,app);
     struct result results[COUNT]; struct work barrier; block(&o,&barrier);
     for (unsigned i=0;i<COUNT;++i) {
@@ -374,11 +374,11 @@ static void burst(const char *store) {
         char byte; assert(!recv(controls[i],&byte,1,MSG_DONTWAIT)); close(controls[i]);
     }
     close(app[0]); char byte; assert(!recv(app[1],&byte,1,MSG_DONTWAIT)); close(app[1]);
-    owner_close(&o); assert(descriptors()==before);
+    owner_close(&o); assert(md_test_open_fds()==before);
     puts("PASS 96 peer admissions: bounded worker batches, mixed cancellation/take order, one callback per owner and exact FD balance");
 }
 static void shutdown_pending(const char *store, int admitted) {
-    unsigned before=descriptors(); struct owner o=owner_new(store);
+    unsigned before=md_test_open_fds(); struct owner o=owner_new(store);
     int app[2], ctl[2]; pair(&o,app); control(ctl);
     struct result out; struct work barrier;
     if (!admitted) block(&o,&barrier);
@@ -390,14 +390,14 @@ static void shutdown_pending(const char *store, int admitted) {
     close(barrier.fds[0]); close(barrier.fds[1]);
     assert(!out.calls);
     char byte; assert(!recv(ctl[1],&byte,1,MSG_DONTWAIT) && !recv(app[1],&byte,1,MSG_DONTWAIT));
-    close(ctl[1]); close(app[1]); assert(descriptors()==before);
+    close(ctl[1]); close(app[1]); assert(md_test_open_fds()==before);
     printf("PASS peer owner shutdown admitted=%d: undelivered completion, join-before-release and exact FD balance\n",admitted);
 }
 static int worker_failed(void *context, struct md_filesystem *fs, short events) {
     (void)context; (void)fs; return events ? -EIO : 0;
 }
 static void unavailable(const char *store) {
-    unsigned before=descriptors(); struct owner o=owner_new(store);
+    unsigned before=md_test_open_fds(); struct owner o=owner_new(store);
     int app[2], ctl[2]; pair(&o,app); control(ctl);
     int error=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(error>=0);
     md_fs_worker_notifications(o.worker,error,NULL,worker_failed,NULL); pulse(error);
@@ -412,7 +412,7 @@ static void unavailable(const char *store) {
     assert(fcntl(app[0],F_GETFD)>=0 && fcntl(ctl[0],F_GETFD)>=0);
     assert(md_fs_worker_stop(o.worker)==-EIO); md_ipc_peer_service_destroy(o.service);
     close(app[0]); close(app[1]); close(ctl[0]); close(ctl[1]); close(error);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS failed worker rejects new admission without stealing caller descriptors");
 }
 static void metadata_admission(const char *path) {
@@ -551,17 +551,23 @@ static void transfer_prepare(struct transfer_fixture *f) {
         && transport==MD_IPC_TRANSPORT_ORIGINS_V1);
     assert(f->result[0].received->count==2 && !f->result[0].received->origins);
 }
-static void receive_begin(struct transfer_fixture *f) {
-    int fd[]={f->application[1],f->result[0].received->fds[1]};
+static void transfer_sent(struct transfer_fixture *f) {
+    md_fd_message_export_end(f->message,1);
+    md_fd_message_release(f->message); f->message=NULL;
+}
+static void receive_begin(struct transfer_fixture *f, int carrier) {
+    int fd[]={f->application[1],carrier};
     struct md_received_fds *input=captured(fd,2);
     assert(!md_ipc_origins_receive(f->service[1],input,transfer_ready,&f->result[1],&f->result[1].request));
     md_received_fds_release(input);
 }
-static void transfer_exchange(struct transfer_fixture *f) {
-    transfer_prepare(f);
-    md_fd_message_export_end(f->message,1);
-    receive_begin(f); transfer_wait(&f->owner[1],&f->result[1]);
+static void transfer_receive(struct transfer_fixture *f, int carrier) {
+    receive_begin(f,carrier); transfer_wait(&f->owner[1],&f->result[1]);
     assert(!f->result[1].error && !md_ipc_origins_take(&f->result[1].request,&f->result[1].received,NULL));
+}
+static void transfer_exchange(struct transfer_fixture *f) {
+    transfer_prepare(f); transfer_sent(f);
+    transfer_receive(f,f->result[0].received->fds[1]);
 }
 static void transfer_close(struct transfer_fixture *f) {
     for (unsigned i=0;i<2;++i) {
@@ -576,7 +582,7 @@ static void transfer_close(struct transfer_fixture *f) {
     }
 }
 static void transfer_epoll(const char *path,unsigned typed) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct transfer_fixture f={.application={-1,-1},.payload_reader=-1};
     for (unsigned i=0;i<2;++i) {
         f.owner[i]=owner_new(path);
@@ -604,22 +610,21 @@ static void transfer_epoll(const char *path,unsigned typed) {
     assert(md_control_epoll_ctl(q,EPOLL_CTL_ADD,1,objects[0],(struct md_control_file){0},&event,-1)==-EBUSY);
     /* Deliver to another worker/IPC owner with no local origin registry. The
      * capsule must preserve the native OFD, not require the sender's pointer. */
-    md_fd_message_export_end(f.message,1);
+    transfer_sent(&f);
     assert(md_control_epoll_ctl(q,EPOLL_CTL_ADD,1,objects[0],(struct md_control_file){0},&event,-1)==-EOPNOTSUPP);
     close(ep); if (typed) close(fds[2]);
-    receive_begin(&f); transfer_wait(&f.owner[1],&f.result[1]);
-    assert(!f.result[1].error && !md_ipc_origins_take(&f.result[1].request,&f.result[1].received,NULL));
+    transfer_receive(&f,f.result[0].received->fds[1]);
     struct md_received_fds *received=f.result[1].received;
     assert(received->count==count && (!received->origins || !received->origins[0]));
     assert(epoll_wait(received->fds[0],&out,1,0)==1 && out.data.u64==UINT64_MAX && out.events==EPOLLIN);
     if (typed) assert(received->origins && md_descriptor_inode_is(received->origins[1]));
     close(wake); transfer_close(&f);
     md_fd_object_release(objects[1]); md_control_epoll_release(q); md_identity_release(&root);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS native epoll capsule typed=%u: independent receiver, original OFD and exact release\n",typed);
 }
 static void transfer_success(const char *path) {
-    unsigned before=descriptors(); struct transfer_fixture f; transfer_new(&f,path);
+    unsigned before=md_test_open_fds(); struct transfer_fixture f; transfer_new(&f,path);
     int replacement[2]; control(replacement);
     int number=f.application[0]; assert(dup2(replacement[0],number)==number);
     close(replacement[0]);
@@ -628,27 +633,28 @@ static void transfer_success(const char *path) {
      * permitted to choose the actual connection, metadata and send target. */
     struct md_received_fds *prepared=f.result[0].received;
     assert(md_fs_send(prepared->fds[0],"payload",7,&(struct md_fs_rights){.count=1,.fd={prepared->fds[1]}})==7);
+    transfer_sent(&f);
+    md_received_fds_release(prepared); f.result[0].received=NULL;
     char bytes[16]; struct md_fs_rights rights={0};
     assert(md_fs_receive(f.application[1],bytes,sizeof(bytes),&rights)==7
         && !memcmp(bytes,"payload",7) && rights.count==1);
     assert(recv(replacement[1],bytes,sizeof(bytes),MSG_DONTWAIT)<0 && errno==EAGAIN);
-    close(replacement[1]); close(rights.fd[0]);
+    close(replacement[1]);
     owner_close(&f.owner[0]); md_ipc_origins_destroy(f.service[0]); f.service[0]=NULL;
-    receive_begin(&f); transfer_wait(&f.owner[1],&f.result[1]);
-    assert(!f.result[1].error && !md_ipc_origins_take(&f.result[1].request,&f.result[1].received,NULL));
+    transfer_receive(&f,rights.fd[0]);
     struct md_received_fds *first=f.result[1].received;
     assert(first->count==253 && first->origins[0] && first->origins[0]==first->origins[70] && !first->origins[252]);
     assert(read(first->fds[0],bytes,1)==1 && bytes[0]=='y');
     f.result[1]=(struct transfer_result){.owner=pthread_self()};
-    receive_begin(&f); transfer_wait(&f.owner[1],&f.result[1]);
-    assert(!f.result[1].error && !md_ipc_origins_take(&f.result[1].request,&f.result[1].received,NULL));
+    transfer_receive(&f,rights.fd[0]);
+    md_fs_close_rights(&rights);
     assert(lseek(f.result[1].received->fds[70],0,SEEK_CUR)==3);
     assert(read(f.result[1].received->fds[70],bytes,1)==1 && bytes[0]=='l');
-    md_received_fds_release(first); transfer_close(&f); assert(descriptors()==before);
+    md_received_fds_release(first); transfer_close(&f); assert(md_test_open_fds()==before);
     puts("PASS capsule worker: actual captured socket after slot reuse, 253 annotated rights, source shutdown and repeatable shared OFD");
 }
 static void transfer_cancel(const char *path, unsigned kind, unsigned phase) {
-    unsigned before=descriptors(); struct transfer_fixture f; transfer_new(&f,path);
+    unsigned before=md_test_open_fds(); struct transfer_fixture f; transfer_new(&f,path);
     if (kind) transfer_prepare(&f);
     struct owner *o=&f.owner[kind]; struct transfer_result *r=&f.result[kind];
     struct work barrier; int gate=-1, notice=-1;
@@ -659,7 +665,7 @@ static void transfer_cancel(const char *path, unsigned kind, unsigned phase) {
         notice=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(notice>=0);
         struct work w={.operation=LOCK_NOTICE,.fds={notice,-1}}; submit(o,&w); finish(o,&w);
     }
-    if (kind) receive_begin(&f); else prepare_begin(&f);
+    if (kind) receive_begin(&f,f.result[0].received->fds[1]); else prepare_begin(&f);
     if (phase==1) await(notice);
     if (phase==2) block(o,&barrier); /* completed operation, undispatched result */
     if (phase==3) transfer_wait(o,r);
@@ -667,24 +673,24 @@ static void transfer_cancel(const char *path, unsigned kind, unsigned phase) {
     if (phase==1) { assert(!flock(gate,LOCK_UN)); close(gate); close(notice); }
     if (phase==0 || phase==2) unblock(o,&barrier);
     mark(o); assert(r->calls==(phase==3 ? 1 : 0));
-    transfer_close(&f); assert(descriptors()==before);
+    transfer_close(&f); assert(md_test_open_fds()==before);
     printf("PASS capsule cancellation kind=%u phase=%u: no late callback or lost custody\n",kind,phase);
 }
 static void transfer_join(const char *path, unsigned kind) {
-    unsigned before=descriptors(); struct transfer_fixture f; transfer_new(&f,path);
+    unsigned before=md_test_open_fds(); struct transfer_fixture f; transfer_new(&f,path);
     if (kind) transfer_prepare(&f);
-    if (kind) receive_begin(&f); else prepare_begin(&f);
+    if (kind) receive_begin(&f,f.result[0].received->fds[1]); else prepare_begin(&f);
     struct work barrier; block(&f.owner[kind],&barrier);
     pulse(barrier.fds[1]);
     owner_close(&f.owner[kind]);
     assert(!f.result[kind].calls);
     md_ipc_origins_destroy(f.service[kind]); f.service[kind]=NULL; f.result[kind].request=NULL;
     close(barrier.fds[0]); close(barrier.fds[1]);
-    transfer_close(&f); assert(descriptors()==before);
+    transfer_close(&f); assert(md_test_open_fds()==before);
     printf("PASS capsule shutdown kind=%u: join retires undelivered result without callback\n",kind);
 }
 static void transfer_native(const char *path, unsigned mode, unsigned phase) {
-    unsigned before=descriptors(); struct transfer_fixture f; transfer_new(&f,path);
+    unsigned before=md_test_open_fds(); struct transfer_fixture f; transfer_new(&f,path);
     int app[2];
     if (mode==3) assert(!pipe2(app,O_NONBLOCK|O_CLOEXEC));
     else assert(!socketpair(AF_UNIX,(mode==2 ? SOCK_DGRAM : SOCK_STREAM)|SOCK_CLOEXEC|SOCK_NONBLOCK,0,app));
@@ -725,11 +731,11 @@ static void transfer_native(const char *path, unsigned mode, unsigned phase) {
         if (phase==1 || phase==2) unblock(o,&barrier);
         mark(o); assert(r->calls==(phase==3 ? 1 : 0));
     }
-    close(app[1]); transfer_close(&f); assert(descriptors()==before);
+    close(app[1]); transfer_close(&f); assert(md_test_open_fds()==before);
     printf("PASS outgoing native selection mode=%u phase=%u: exact retained vector, no duplicate FD and terminal cleanup\n",mode,phase);
 }
 static void transfer_addressed(const char *path, unsigned mode) {
-    unsigned before=descriptors(); struct owner o=owner_new(path);
+    unsigned before=md_test_open_fds(); struct owner o=owner_new(path);
     struct md_ipc_origins *service=NULL; assert(!md_ipc_origins_new(o.worker,launch_id,&service));
     int app[2];
     if (mode<4) {
@@ -740,8 +746,16 @@ static void transfer_addressed(const char *path, unsigned mode) {
         for (unsigned i=0;i<2;++i) { app[i]=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0); assert(app[i]>=0); }
     }
     char name[80]; snprintf(name,sizeof(name),"/addressed-peer-%d-%u",getpid(),mode);
+    int directory=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(directory>=0);
+    char full_path[sizeof(((struct sockaddr_un *)0)->sun_path)+1]={0};
     struct sockaddr_un peer={.sun_family=AF_UNIX}; socklen_t length;
-    if (mode==1 || mode==5) {
+    if (mode==9) {
+        int n=snprintf(full_path,sizeof(full_path),"/proc/self/fd/%d/%d-",directory,getpid());
+        assert(n>0 && (size_t)n<sizeof(peer.sun_path));
+        memset(full_path+n,'d',sizeof(peer.sun_path)-(size_t)n);
+        memcpy(peer.sun_path,full_path,sizeof(peer.sun_path)); length=sizeof(peer);
+        assert(!bind(app[1],(void *)&peer,length));
+    } else if (mode==1 || mode==5) {
         struct work w={.operation=DATAGRAM_NAME,.fds={app[1],-1},.name=name};
         submit(&o,&w); finish(&o,&w);
         length=sizeof(peer); assert(!getsockname(app[1],(void *)&peer,&length));
@@ -754,22 +768,22 @@ static void transfer_addressed(const char *path, unsigned mode) {
     if (mode>=4) {
         struct work w={.operation=DATAGRAM_BIND,.fds={app[1],-1}};
         submit(&o,&w); finish(&o,&w);
-        if (mode>=7) {
+        if (mode==7 || mode==8) {
             struct sockaddr_un local=peer; local.sun_path[1]='s';
             assert(!bind(app[0],(void *)&local,length));
             w=(struct work){.operation=DATAGRAM_BIND,.fds={app[0],-1}};
             submit(&o,&w); finish(&o,&w);
         }
-        if (mode==6 || mode==8) assert(!connect(app[0],(void *)&peer,length));
+        if (mode==6 || mode==8 || mode==9) assert(!connect(app[0],(void *)&peer,length));
     }
     int other=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0); assert(other>=0);
     struct sockaddr_un alternate=peer; alternate.sun_path[1]='x';
+    if (mode==9) alternate.sun_path[0]=0;
     assert(!bind(other,(void *)&alternate,length));
-    int directory=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(directory>=0);
     int input[]={app[0],directory}; struct md_received_fds *source=captured(input,2);
     struct md_fs_anchor *origins[]={NULL}; struct md_fd_message *message=message_snapshot(origins,1);
     struct md_fs_context task={.peer=getpid(),.task={.identity=md_identity_new(0,0)}};
-    int addressed=mode!=3 && mode!=6 && mode!=8;
+    int addressed=mode!=3 && mode!=6 && mode!=8 && mode!=9;
     struct md_ipc_send_options options={.addressed=addressed,.length=addressed ? length : 0,
         .credentials=1,.claimed={getpid(),1234,2345}};
     memcpy(&options.address,mode==2 ? &alternate : &peer,length);
@@ -780,7 +794,7 @@ static void transfer_addressed(const char *path, unsigned mode) {
     }
     struct transfer_result out={.owner=pthread_self()};
     assert(!md_ipc_origins_send(service,message,source,&task,&options,transfer_ready,&out,&out.request));
-    md_fd_message_release(message); md_received_fds_release(source); md_fs_context_end(&task);
+    md_received_fds_release(source); md_fs_context_end(&task);
     transfer_wait(&o,&out); assert(!out.error);
     assert(md_ipc_origins_take(&out.request,&out.received,NULL)==-EINVAL && out.request && !out.received);
     struct md_ipc_send_address destination={.anchor=-1}; enum md_ipc_ancillary_transport transport;
@@ -799,6 +813,9 @@ static void transfer_addressed(const char *path, unsigned mode) {
     struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=&control,.msg_controllen=CMSG_SPACE(count*sizeof(int)),
         .msg_name=addressed ? &destination.address : NULL,.msg_namelen=addressed ? destination.length : 0};
     assert(sendmsg(out.received->fds[0],&msg,MSG_NOSIGNAL)==1);
+    md_fd_message_export_end(message,1);
+    md_fd_message_release(message);
+    md_received_fds_release(out.received); out.received=NULL;
     struct md_fs_rights received={0};
     assert(md_fs_receive(mode==2 ? other : app[1],&byte,1,&received)==1 && byte=='d' && received.count==count);
     if (framed) {
@@ -819,13 +836,14 @@ static void transfer_addressed(const char *path, unsigned mode) {
             && a.st_dev==b.st_dev && a.st_ino==b.st_ino);
     }
     assert(recv(mode==2 ? app[1] : other,&byte,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
-    md_fs_close_rights(&received); md_received_fds_release(out.received);
+    md_fs_close_rights(&received);
+    if (mode==9) assert(!unlink(full_path));
     close(directory); close(other); close(app[0]); close(app[1]);
     owner_close(&o); md_ipc_origins_destroy(service); descriptor_balance(before,"addressed",mode,0);
     printf("PASS addressed peer mode=%u: resolved destination selects capsule and credentials, exact cleanup\n",mode);
 }
 static void transfer_native_datagram(const char *path) {
-    unsigned before=descriptors(); struct owner o=owner_new(path);
+    unsigned before=md_test_open_fds(); struct owner o=owner_new(path);
     int receiver=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0); assert(receiver>=0);
     struct sockaddr_un address={.sun_family=AF_UNIX};
     snprintf(address.sun_path+1,sizeof(address.sun_path)-1,"md-native-dgram-%d",getpid());
@@ -841,7 +859,7 @@ static void transfer_native_datagram(const char *path) {
     int native[]={directory,pipefd[0],sockets[0],sockets[1]};
     int numbers[254]={receiver};
     for (unsigned pass=0;pass<2;++pass) {
-        unsigned count=pass ? 253 : 4;
+        unsigned count=pass ? 4 : 253;
         for (unsigned i=0;i<count;++i) numbers[i+1]=native[i%4];
         struct md_received_fds *source=captured(numbers,count+1);
         struct work inspect={.operation=NATIVE_DATAGRAM,.received=source};
@@ -854,7 +872,7 @@ static void transfer_native_datagram(const char *path) {
     puts("PASS native datagram rights: ordinary files, pipes, empty and queued sockets, exact cleanup");
 }
 static void transfer_failures(const char *path, unsigned mode) {
-    unsigned before=descriptors(); struct transfer_fixture f; transfer_new(&f,path);
+    unsigned before=md_test_open_fds(); struct transfer_fixture f; transfer_new(&f,path);
     unsigned kind=mode==2 || mode>=4;
     if (kind) transfer_prepare(&f);
     struct work w={.operation=mode==1 ? SEND_FAILURE : mode==2 ? ANNOTATION : ALLOCATION};
@@ -887,32 +905,39 @@ static void transfer_failures(const char *path, unsigned mode) {
         assert(r->error==expected && md_ipc_origins_take(&r->request,&r->received,NULL)==expected && !r->received);
     }
     md_received_fds_release(input);
-    transfer_close(&f); assert(descriptors()==before);
+    transfer_close(&f); assert(md_test_open_fds()==before);
     printf("PASS capsule failure mode=%u: explicit error, unchanged caller custody and exact cleanup\n",mode);
 }
 static void transfer_burst(const char *path) {
-    unsigned before=descriptors(); struct transfer_fixture f; transfer_new(&f,path); transfer_prepare(&f);
+    enum { requests=17, retained=(requests+1)/2 };
+    unsigned before=md_test_open_fds();
+    /* Each even request can retain a full data vector and its origin FDs
+     * before the owner takes the first result. Both workers share our table. */
+    struct md_test_fd_capacity capacity=md_test_fd_reserve(before+2*MD_FD_RECEIPT_MAX*retained);
+    struct transfer_fixture f; transfer_new(&f,path); transfer_prepare(&f);
+    transfer_sent(&f);
     struct work barrier; block(&f.owner[1],&barrier);
-    struct transfer_result out[17]={0};
+    struct transfer_result out[requests]={0};
     int fds[]={f.application[1],f.result[0].received->fds[1]};
     struct md_received_fds *input=captured(fds,2);
-    for (unsigned i=0;i<17;++i) {
+    for (unsigned i=0;i<requests;++i) {
         out[i].owner=pthread_self();
         int r=md_ipc_origins_receive(f.service[1],input,transfer_ready,&out[i],&out[i].request);
         assert(!r && out[i].request);
     }
     md_received_fds_release(input);
-    for (unsigned i=1;i<16;i+=2) md_ipc_origins_cancel(&out[i].request);
+    for (unsigned i=1;i<requests;i+=2) md_ipc_origins_cancel(&out[i].request);
     unblock(&f.owner[1],&barrier); mark(&f.owner[1]);
-    for (unsigned i=0;i<17;++i) {
+    for (unsigned i=0;i<requests;++i) {
         if (i%2) assert(!out[i].calls && !out[i].request);
         else {
-            if (i==16) transfer_wait(&f.owner[1],&out[i]);
+            if (i==requests-1) transfer_wait(&f.owner[1],&out[i]);
             assert(out[i].calls==1 && !out[i].error && !md_ipc_origins_take(&out[i].request,&out[i].received,NULL));
             assert(out[i].received->count==253); md_received_fds_release(out[i].received);
         }
     }
-    transfer_close(&f); assert(descriptors()==before);
+    transfer_close(&f); md_test_fd_restore(capacity);
+    assert(md_test_open_fds()==before);
     puts("PASS capsule burst: bounded admission, mixed cancellation, independent results and exact cleanup");
 }
 static void admission_send(struct md_ipc_origins *service,struct md_received_fds *input,struct transfer_result *out) {
@@ -924,7 +949,7 @@ static void admission_send(struct md_ipc_origins *service,struct md_received_fds
 void md_test_ipc_origin_admission(const char *path) {
     struct md_inode_store *store=NULL; assert(!md_inode_store_open(path,1,&store)); md_inode_store_close(store);
     md_test_prepare_fd_transfer();
-    unsigned before=descriptors(); struct owner o=owner_new(path);
+    unsigned before=md_test_open_fds(); struct owner o=owner_new(path);
     struct md_ipc_origins *service=NULL; assert(!md_ipc_origins_new(o.worker,launch_id,&service));
     struct transfer_result out[21]={0};
     int pair[2]; control(pair);
@@ -986,7 +1011,7 @@ static int vector_receive(void *context) {
     _exit(0);
 }
 static void transfer_publication(const char *path, unsigned mode) {
-    unsigned before=descriptors(); struct transfer_fixture f; transfer_new(&f,path); transfer_exchange(&f);
+    unsigned before=md_test_open_fds(); struct transfer_fixture f; transfer_new(&f,path); transfer_exchange(&f);
     struct md_received_fds *custody=f.result[1].received; f.result[1].received=NULL;
     unsigned count=custody->count; assert(count==253);
     int payload_reader=f.payload_reader; f.payload_reader=-1;
@@ -1052,7 +1077,7 @@ static void transfer_publication(const char *path, unsigned mode) {
             struct stat actual, identity;
             assert(!fstat(installed[i],&actual) && !fstat(md_fs_anchor_fd(origin),&identity));
             assert(actual.st_dev==identity.st_dev && actual.st_ino==identity.st_ino);
-            if (indices[i]%70) assert((fcntl(installed[i],F_GETFL)&O_PATH)==O_PATH);
+            if (indices[i]%70) assert((md_test_status_flags(installed[i])&O_PATH)==O_PATH);
             else assert((fcntl(installed[i],F_GETFL)&(O_PATH|O_ACCMODE))==O_RDWR
                 && lseek(installed[i],0,SEEK_CUR)==2);
         } else {
@@ -1067,7 +1092,7 @@ static void transfer_publication(const char *path, unsigned mode) {
     md_fd_origins_release(files);
     assert(!flock(maintenance,LOCK_EX|LOCK_NB) && !close(maintenance));
     char byte; assert(!read(payload_reader,&byte,1)); close(payload_reader);
-    assert(!munmap(memory,4096) && !munmap(stack,65536) && descriptors()==before);
+    assert(!munmap(memory,4096) && !munmap(stack,65536) && md_test_open_fds()==before);
     printf("PASS imported origin publication mode=%u: protected terminal receiver, %u installed, table ordering, retained store lease and exact release\n",mode,expected);
 }
 
@@ -1088,12 +1113,13 @@ static pid_t exec_child(const char *path, int channel, unsigned role) {
 void md_test_ipc_origin_child(const char *path, int channel, unsigned role) {
     alarm(30); assert(!fcntl(channel,F_SETFD,FD_CLOEXEC));
     if (!role) {
-        unsigned before=descriptors(); struct transfer_fixture f; transfer_new(&f,path); transfer_prepare(&f);
+        unsigned before=md_test_open_fds(); struct transfer_fixture f; transfer_new(&f,path); transfer_prepare(&f);
         assert(md_fs_send(channel,"C",1,&(struct md_fs_rights){.count=2,
             .fd={f.application[1],f.result[0].received->fds[1]}})==1);
+        transfer_sent(&f);
         assert(md_fs_send(channel,"R",1,&(struct md_fs_rights){.count=1,.fd={f.payload_reader}})==1);
         close(f.payload_reader); f.payload_reader=-1;
-        transfer_close(&f); assert(descriptors()==before); close(channel); return;
+        transfer_close(&f); assert(md_test_open_fds()==before); close(channel); return;
     }
     await(channel); char byte; struct md_fs_rights rights={0};
     assert(md_fs_receive(channel,&byte,1,&rights)==1 && byte=='C' && rights.count==2);
@@ -1108,7 +1134,7 @@ void md_test_ipc_origin_child(const char *path, int channel, unsigned role) {
     _exit(0);
 }
 static void transfer_exec(const char *path, unsigned abandoned) {
-    unsigned before=descriptors(); int setup[2]; control(setup);
+    unsigned before=md_test_open_fds(); int setup[2]; control(setup);
     pid_t child=exec_child(path,setup[1],0); close(setup[1]); await(setup[0]); reap_child(child);
     char byte; struct md_fs_rights rights={0};
     assert(md_fs_receive(setup[0],&byte,1,&rights)==1 && byte=='C' && rights.count==2);
@@ -1136,7 +1162,7 @@ static void transfer_exec(const char *path, unsigned abandoned) {
     await(reader); assert(!read(reader,&byte,1)); close(reader);
     int root=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(root>=0);
     assert(!flock(root,LOCK_EX|LOCK_NB)); close(root);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS capsule exec abandoned=%u: dead source, fresh worker, kernel-only custody and final release\n",abandoned);
 }
 static struct inspection_result {
@@ -1151,7 +1177,7 @@ static void inspected_ready(struct md_fs_buffer_request *request, pid_t actor, i
     if (inspected.take && !error) assert(md_fs_buffer_inspect_take(request,&inspected.received)==1);
 }
 static void transfer_inspection(const char *path, unsigned mode) {
-    unsigned before=descriptors(); struct transfer_fixture f;
+    unsigned before=md_test_open_fds(); struct transfer_fixture f;
     transfer_new(&f,path); transfer_prepare(&f);
     struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
     struct md_task_resources resources={.fs=md_domain_new(),.files=md_fd_origins_new(),
@@ -1200,7 +1226,7 @@ static void transfer_inspection(const char *path, unsigned mode) {
     assert(!md_buffers_take(pool,&buffer) && !md_buffer_release(&buffer)); md_buffers_release(pool);
     md_task_registry_destroy(tasks); md_fd_origins_release(resources.files); md_domain_release(resources.fs);
     md_identity_release(&identity); md_resource_wakeup_release(token); close(wake);
-    transfer_close(&f); assert(descriptors()==before);
+    transfer_close(&f); assert(md_test_open_fds()==before);
     int maintenance=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(maintenance>=0);
     assert(!flock(maintenance,LOCK_EX|LOCK_NB)); close(maintenance);
     printf("PASS capsule buffer inspection mode=%u: captured context, cancellation, join and result ownership\n",mode);
@@ -1214,7 +1240,7 @@ void md_test_ipc_origins(const char *path) {
     for (unsigned mode=0;mode<3;++mode)
         for (unsigned phase=0;phase<5;++phase) transfer_native(path,mode,phase);
     transfer_native(path,3,0);
-    for (unsigned mode=0;mode<9;++mode) transfer_addressed(path,mode);
+    for (unsigned mode=0;mode<10;++mode) transfer_addressed(path,mode);
     transfer_native_datagram(path);
     for (unsigned i=0;i<9;++i) transfer_publication(path,i);
     for (unsigned kind=0;kind<2;++kind) {
@@ -1229,7 +1255,7 @@ void md_test_ipc_origins(const char *path) {
 }
 
 static void transfer_guest_send(const char *path, const char *runner, unsigned mode, unsigned protected) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct owner o=owner_new(path); int application[2]; pair(&o,application);
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
@@ -1273,7 +1299,7 @@ static void transfer_guest_send(const char *path, const char *runner, unsigned m
         for (unsigned i=0;i<count;++i) {
             int fd=r.received->fds[i]; struct stat st;
             assert(r.received->origins[i] && !md_fs_anchor_check_fd(md_fs_anchor_from_object(r.received->origins[i]),fd) && !fstat(fd,&st));
-            if (i%2) assert(S_ISDIR(st.st_mode) && (fcntl(fd,F_GETFL)&O_PATH));
+            if (i%2) assert(S_ISDIR(st.st_mode) && (md_test_status_flags(fd)&O_PATH));
             else assert(S_ISREG(st.st_mode) && lseek(fd,0,SEEK_CUR)==1 && pread(fd,&byte,1,1)==1 && byte=='e');
         }
         md_received_fds_release(r.received);
@@ -1295,7 +1321,7 @@ void md_test_ipc_origin_guest(const char *path, const char *runner) {
         /* Filtered and warm-channel batch IO has a separate fixture. The
          * scalar publication contract is the same for every receiver. */
         if ((protected&6) && mode==3) continue;
-        unsigned before=descriptors(); struct transfer_fixture f;
+        unsigned before=md_test_open_fds(); struct transfer_fixture f;
         transfer_new(&f,path); transfer_prepare(&f);
         int rights[2]={f.result[0].received->fds[1],-1}, token=-1;
         unsigned count=1;
@@ -1315,6 +1341,7 @@ void md_test_ipc_origin_guest(const char *path, const char *runner) {
         }
         for (unsigned i=0;i<(mode==3 ? 2U : 1U);++i)
             assert(md_fs_send_fds(f.application[0],"s",1,rights,count)==1);
+        transfer_sent(&f);
         if (token>=0) close(token);
         /* Only the kernel receive queue retains the capsule. The receiving
          * launch has neither the sender worker nor an origin object to borrow. */
@@ -1354,7 +1381,7 @@ void md_test_ipc_origin_guest(const char *path, const char *runner) {
         close(f.application[1]); f.application[1]=-1;
         reap_child(child);
         if (pressure>=0) close(pressure);
-        transfer_close(&f); assert(descriptors()==before);
+        transfer_close(&f); assert(md_test_open_fds()==before);
         int maintenance=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(maintenance>=0);
         assert(!flock(maintenance,LOCK_EX|LOCK_NB)); close(maintenance);
         printf("PASS guest capsule receive mode=%u protected=%u: publication and exact release\n",mode,protected);

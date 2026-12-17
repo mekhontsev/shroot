@@ -1,9 +1,10 @@
 #define _GNU_SOURCE
 #include "../src/cooperative_exchange.h"
 #include "../src/fs_syscall.h"
+#include "../src/proc_control.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <asm/ptrace.h>
-#include <dirent.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -84,6 +85,42 @@ static void string_operands(void) {
     }
 }
 
+static void file_argument_widths(void) {
+    const uint64_t high=UINT64_C(1)<<32;
+    struct md_fs_syscall decoded;
+    struct md_fs_request request;
+    uint64_t args[]={41,22,high|24,high|3,0,0};
+    assert(md_fs_syscall_decode(&decoded,&request,SYS_getdents64,args,4096)==1);
+    assert(request.capacity==24 && decoded.output==args[1]);
+    assert(md_fs_syscall_decode(&decoded,&request,SYS_readlinkat,args,4096)==1);
+    assert(request.capacity==3 && decoded.output==args[2]);
+    args[3]=high;
+    assert(md_fs_syscall_decode(&decoded,&request,SYS_readlinkat,args,4096)==-EINVAL);
+    assert(md_fs_syscall_decode(&decoded,&request,SYS_utimensat,args,4096)==1 && !request.flags);
+    args[3]=high|AT_EMPTY_PATH;
+    assert(md_fs_syscall_decode(&decoded,&request,SYS_newfstatat,args,4096)==1);
+    assert(request.flags==AT_EMPTY_PATH && decoded.output==args[2]);
+    args[2]=high|AT_EMPTY_PATH|AT_STATX_DONT_SYNC;
+    args[3]=high|STATX_BASIC_STATS;
+    assert(md_fs_syscall_decode(&decoded,&request,SYS_statx,args,4096)==1 && request.flags==AT_EMPTY_PATH);
+    args[3]|=STATX__RESERVED;
+    assert(md_fs_syscall_decode(&decoded,&request,SYS_statx,args,4096)==-EINVAL);
+    args[3]=high;
+    args[2]|=AT_STATX_FORCE_SYNC;
+    assert(md_fs_syscall_decode(&decoded,&request,SYS_statx,args,4096)==-EINVAL);
+
+    struct md_proc_io_spec spec;
+    unsigned long io[]={41,0,high|24,0,0,high};
+    assert(!md_proc_io_decode(SYS_getdents64,io,&spec) && md_proc_io_length(&spec,io[2])==24);
+    assert(!md_proc_io_decode(SYS_read,io,&spec) && md_proc_io_length(&spec,io[2])==io[2]);
+    assert(!md_proc_io_decode(SYS_splice,io,&spec) && spec.splice);
+    assert(!md_proc_io_decode(SYS_preadv2,io,&spec) && spec.vector && spec.positional);
+    assert(!md_proc_io_decode(SYS_pwritev2,io,&spec) && spec.writing);
+    io[5]|=16;
+    assert(md_proc_io_decode(SYS_splice,io,&spec)==-EINVAL);
+    assert(md_proc_io_decode(SYS_preadv2,io,&spec)==-EOPNOTSUPP);
+}
+
 static void open_admission(void) {
     char directory[]="native-directory-XXXXXX";
     assert(mkdtemp(directory));
@@ -143,12 +180,6 @@ static void open_admission(void) {
     puts("PASS native open admission: directory NOFOLLOW plans, exact non-directory custody and source flags");
 }
 
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d);
-    unsigned count=0; struct dirent *entry;
-    while ((entry=readdir(d))) if (entry->d_name[0]!='.') ++count;
-    assert(!closedir(d)); return count;
-}
 static void stopped(pid_t child,int signal) {
     int status; assert(waitpid(child,&status,0)==child);
     assert(WIFSTOPPED(status) && WSTOPSIG(status)==signal);
@@ -193,31 +224,31 @@ static void boundary(uintptr_t pc,int kind) {
     }
     pid_t child=fork(); assert(child>=0);
     if (!child) {
-        unsigned before=descriptors();
+        unsigned before=md_test_open_fds();
         assert(!ptrace(PTRACE_TRACEME,0,NULL,NULL));
         assert(!raise(SIGSTOP));
         md_cooperative_native(n);
         unsigned state=atomic_load(&n->state);
         assert(state==MD_NATIVE_DONE || state==MD_NATIVE_CANCELLED);
         if (state==MD_NATIVE_CANCELLED) {
-            assert(n->result==-EINTR && descriptors()==before);
+            assert(n->result==-EINTR && md_test_open_fds()==before);
             assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
         } else if (kind>=7) {
-            assert(descriptors()==before && n->result==(kind==7 ? 0 : 1));
+            assert(md_test_open_fds()==before && n->result==(kind==7 ? 0 : 1));
             if (kind==8) assert(output.data.u64==42 && output.events==EPOLLIN);
             if (kind==10) assert(byte=='s');
         } else if (!kind) {
-            assert(n->result>=0 && descriptors()==before+1);
+            assert(n->result>=0 && md_test_open_fds()==before+1);
             assert(fcntl(n->result,F_GETFD)==FD_CLOEXEC);
             assert(!close(n->result));
         } else if (kind==1) {
-            assert(!n->result && descriptors()==before-1);
+            assert(!n->result && md_test_open_fds()==before-1);
             assert(fcntl(fd,F_GETFD)==-1 && errno==EBADF);
         } else if (kind==2) {
-            assert(!n->result && descriptors()==before && !fcntl(fd,F_GETFD));
-        } else if (kind==3) assert(n->result==-ENOENT && descriptors()==before);
+            assert(!n->result && md_test_open_fds()==before && !fcntl(fd,F_GETFD));
+        } else if (kind==3) assert(n->result==-ENOENT && md_test_open_fds()==before);
         else {
-            assert(n->result>=0 && descriptors()==before+1);
+            assert(n->result>=0 && md_test_open_fds()==before+1);
             assert(fcntl(n->result,F_GETFD)==(kind==4 ? 0 : FD_CLOEXEC));
             if (kind!=4) assert(n->result>=900);
             assert(!close(n->result));
@@ -275,6 +306,18 @@ static void descriptor_lease(void) {
     md_fd_view_publish(&c.descriptor,43,FD_CLOEXEC,S_IFREG);
     uint64_t args[6]={42,F_DUPFD_CLOEXEC,3};
     assert(!md_fd_view_native_mutation(&c.descriptor,SYS_close,args));
+    assert(!md_fd_view_native_poll(&c.descriptor,SYS_ppoll,args));
+    md_fd_view_publish(&c.descriptor,MD_FD_VIEW_NATIVE_POLL,0,0);
+    assert(md_entry_view_descriptor(&c)==-1 && !md_fd_view_native_mutation(&c.descriptor,SYS_close,args));
+    assert(md_fd_view_native_poll(&c.descriptor,SYS_ppoll,args));
+    assert(md_fd_view_native_poll(&c.descriptor,SYS_pselect6,args));
+    assert(!md_fd_view_native_poll(&c.descriptor,SYS_epoll_pwait,args));
+    args[3]=args[5]=1;
+    assert(!md_fd_view_native_poll(&c.descriptor,SYS_ppoll,args));
+    assert(!md_fd_view_native_poll(&c.descriptor,SYS_pselect6,args));
+    args[3]=args[5]=0;
+    md_fd_view_revoke(&c.descriptor);
+    assert(!md_fd_view_native_poll(&c.descriptor,SYS_ppoll,args));
     struct md_fd_absence absent={.source=0,.result=1025,.occupied=UINT64_C(1)<<md_fd_group(1024)};
     md_fd_view_publish_absence(&c.descriptor,&absent);
     assert(md_entry_view_descriptor(&c)==-1 && md_fd_view_native_mutation(&c.descriptor,SYS_close,args));
@@ -509,6 +552,7 @@ int main(void) {
     unsigned count=0;
     descriptor_lease();
     string_operands();
+    file_argument_widths();
     open_admission();
     park_handoff();
     unclaimed_park();

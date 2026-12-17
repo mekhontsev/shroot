@@ -2,7 +2,7 @@
 #define MD_NETWORK_IO_H
 #include "network_endpoint.h"
 #include "ipc_io_host.h"
-#include <poll.h>
+#include "control_event.h"
 struct md_network_io {
     struct md_fd_object *endpoint;
     struct md_identity *identity;
@@ -11,7 +11,7 @@ struct md_network_io {
     struct sockaddr_storage destination;
     socklen_t length;
     int started;
-    struct pollfd connect_wait;
+    struct md_control_observer connect_wait;
 };
 /* Uses the common captured-FD, cancellation and readiness owner. */
 int md_network_io_sending(const struct md_network_io *);

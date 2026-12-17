@@ -5,7 +5,6 @@ Uses private runtime units and API filesystems. Does not reboot the host.
 Probe-only success is not a successful journald or distribution boot.
 """
 import argparse
-import json
 from pathlib import Path
 import shlex
 
@@ -75,28 +74,26 @@ def main():
     prefix = [suite.runner, '--store', args.store, '--user', '0:0', '--network', 'routed']
     if args.diagnostics:
         prefix.append('--diagnostics')
-    created = False
     suite.report['probeOnly'] = args.probe_only
     try:
         suite.upload(args.build / 'libshroot_guest_readiness_guest.so',
                                suite.base + '/readiness')
         suite.chmod('700', suite.base + '/readiness')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        created = True
-        boot = ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc', '--uts',
-                '--ipc', '--cgroup', '/bin/sh', '-ec', prepare_init() + SETUP, 'journal-test', target,
-                'probe' if args.probe_only else 'journal']
-        if args.trace:
-            boot = ['/usr/bin/strace', '-f', '-s', '256', '-e', 'trace=' + TRACE_SYSCALLS,
-                    '-o', target + '/trace.log'] + boot
-        # EVENT_WAIT: PID1 returns after the service job; the deadline cancels
-        # a stalled launch, never substitutes for service readiness.
-        command = prefix + ['--env', 'SHROOT_GUEST_LABEL=' + label,
-                            '--bind', suite.base, target, '--deadline-seconds', '90', '--',
-                            '/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
-        suite.command([suite.executor.shell, '-c', 'log=$1; shift; exec "$@" >"$log" 2>&1',
-                       'journal-boot', suite.base + '/boot.log', *command], timeout=110)
-        assert suite.command(['cat', suite.base + '/result']).strip() == '0'
+        with suite.guest_directories(prefix, target):
+            boot = ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc', '--uts',
+                    '--ipc', '--cgroup', '/bin/sh', '-ec', prepare_init() + SETUP, 'journal-test', target,
+                    'probe' if args.probe_only else 'journal']
+            if args.trace:
+                boot = ['/usr/bin/strace', '-f', '-s', '256', '-e', 'trace=' + TRACE_SYSCALLS,
+                        '-o', target + '/trace.log'] + boot
+            # EVENT_WAIT: PID1 returns after the service job; the deadline cancels
+            # a stalled launch, never substitutes for service readiness.
+            command = prefix + ['--env', 'SHROOT_GUEST_LABEL=' + label,
+                                '--bind', suite.base, target, '--deadline-seconds', '90', '--',
+                                '/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
+            suite.command([suite.executor.shell, '-c', 'log=$1; shift; exec "$@" >"$log" 2>&1',
+                           'journal-boot', suite.base + '/boot.log', *command], timeout=110)
+            assert suite.command(['cat', suite.base + '/result']).strip() == '0'
         suite.report['passed'] = True
     finally:
         try:
@@ -110,13 +107,9 @@ def main():
                                          args.output / (suite.report['id'] + '.trace'))
         finally:
             try:
-                remaining = [json.loads(line) for line in
-                             suite.command(suite.image_command('launches', args.store)).splitlines()
-                             if line.strip()]
+                remaining = suite.launches(args.store)
                 suite.report['launchesAfter'] = remaining
                 assert not any(item['label'] == label for item in remaining), remaining
-                if created:
-                    suite.command(prefix + ['--', '/bin/rmdir', target])
             finally:
                 suite.finish()
 

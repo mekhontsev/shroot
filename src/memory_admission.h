@@ -6,6 +6,10 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 
+static inline int md_mapping_replaces(unsigned flags) {
+    return (flags&(MAP_FIXED|MAP_FIXED_NOREPLACE))==MAP_FIXED;
+}
+
 static inline int md_memory_native_arguments(long number,uint64_t protection,uint64_t flags) {
     if (number==SYS_munmap) return 1;
     /* For remap, argument 2 is the new length. Without FIXED/DONTUNMAP,

@@ -163,6 +163,9 @@ file data. Logical owners follow their own sharing rules: address space,
 `CLONE_FILES`, `CLONE_FS`, namespace membership and `CLONE_SYSVSEM` are distinct.
 Fork, unshare and exec prepare changes before native execution and publish only
 confirmed results. Native rejection preserves prior ownership.
+A private fork of a shared address space orders the copy with mapping
+publication, even when no mappings have been recorded yet. Birth publication,
+not the parent's return from clone, releases the turn.
 
 Native descriptor capture retains one lazily acquired exact-task pidfd per
 supervisor task, shared by IO, readiness, control and filesystem preparation.
@@ -377,7 +380,13 @@ nonblocking tail consumption and return the bytes already copied.
 Epoll publication commits logical ET/ONESHOT state
 only after the caller's copy succeeds; native task events validate the actual
 output buffer before consumption. The mapping turn covers that nonblocking
-publication, never a blocking wait. Parked waits release shared transport slots.
+publication, never a blocking wait. Parked epoll waits use caller-private
+kernel operands. Blocking mediated poll/select waits release their shared
+transport slot before sleeping and reacquire a slot to collect the result.
+Small vectors use the adapter stack. Larger vectors lease a private mapping
+from the caller's address space; provisioning it does not restart the timeout
+or require another free transport slot. Fork inherits published mappings,
+not the parent's active leases; exec starts with none.
 
 Temporary masks for ppoll, pselect6, epoll_pwait/pwait2 and sigsuspend retain
 kernel handler-entry and sigreturn semantics, including nonlocal handler exits.
@@ -417,7 +426,12 @@ FD to the protocol server; protocol bytes and SCM_RIGHTS then travel directly,
 without a stream proxy. X11 still requires its cookie, and independent Wayland
 clients open independent connections. See [shared memory](shared-memory.md).
 
-General guest pathname sockets instead use inode names backed by unique abstract
+An explicit `--socket-host-path` route connects to the host pathname directly.
+In an attached directory the namespace walker instead selects the socket
+object; a retained descriptor keeps that selection stable until the kernel
+consumes the address. Neither mechanism proxies application data.
+
+General guest pathname sockets in the inode store use names backed by unique abstract
 kernel endpoints. Bind publication and peer identity use the filesystem/IPC
 owners; established payloads remain native. Explicit abstract addresses retain
 host namespace semantics. These sockets are not the graphics admission service.

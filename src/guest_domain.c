@@ -9,7 +9,7 @@
 #include <linux/netlink.h>
 #include <linux/openat2.h>
 #include "task_lifetime.h"
-#include <limits.h>
+#include "path_number.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -24,6 +24,19 @@
 #include <unistd.h>
 
 enum { ROOT_SET=1, CWD_SET=2 };
+/* The admitted proc directory and its exact task never change. Private
+ * CLONE_FS copies have independent path state but share this one pin. */
+struct proc_root {
+    atomic_uint refs;
+    int directory;
+    struct md_task_lifetime task;
+};
+static void release_root(struct proc_root *root) {
+    if (!root || atomic_fetch_sub_explicit(&root->refs,1,memory_order_acq_rel)!=1) return;
+    close(root->directory);
+    md_task_lifetime_close(&root->task);
+    free(root);
+}
 struct md_guest_domain {
     atomic_uint refs;
     unsigned owners;
@@ -34,17 +47,18 @@ struct md_guest_domain {
     struct md_fs_anchor *cwd_origin;
     struct md_mount_namespace *mounts;
     struct md_guest_domain *previous, *next;
-    int root, cwd;
-    struct md_task_lifetime root_task;
+    _Atomic(struct proc_root *) restriction;
 };
 struct md_guest_domain *md_domain_new(void) {
     struct md_guest_domain *d = calloc(1, sizeof(*d));
     if (d) {
         atomic_init(&d->refs, 1); atomic_init(&d->path_state, 0);
-        d->owners = 1; d->root = d->cwd = -1;
-        d->root_task.fd=-1;
-        if (pthread_mutex_init(&d->lock, NULL)) { free(d); return NULL; }
-        if (md_resource_queue_init(&d->order)) { pthread_mutex_destroy(&d->lock); free(d); return NULL; }
+        d->owners=1;
+        atomic_init(&d->restriction,NULL);
+        int error=pthread_mutex_init(&d->lock,NULL);
+        if (error) { free(d); errno=error; return NULL; }
+        error=md_resource_queue_init(&d->order);
+        if (error) { pthread_mutex_destroy(&d->lock); free(d); errno=-error; return NULL; }
     }
     return d;
 }
@@ -73,7 +87,7 @@ void md_domain_bind_mounts(struct md_guest_domain *d, struct md_mount_namespace 
     md_mount_namespace_release(old);
 }
 struct md_guest_domain *md_domain_fork(struct md_guest_domain *d, int shared) {
-    if (!d) return NULL;
+    if (!d) { errno=EINVAL; return NULL; }
     if (shared) { d->owners++; md_domain_pin(d); return d; }
     struct md_guest_domain *copy = md_domain_new();
     if (!copy) return NULL;
@@ -83,15 +97,10 @@ struct md_guest_domain *md_domain_fork(struct md_guest_domain *d, int shared) {
     copy->guest_root = d->guest_root;
     copy->cwd_origin=md_fs_anchor_retain(d->cwd_origin);
     atomic_store(&copy->path_state, atomic_load(&d->path_state));
-    if (copy && d->root >= 0) {
-        copy->root = fcntl(d->root, F_DUPFD_CLOEXEC, 0);
-        int lifetime=md_task_lifetime_copy(&copy->root_task,&d->root_task);
-        if (d->cwd >= 0) copy->cwd = fcntl(d->cwd, F_DUPFD_CLOEXEC, 0);
-        if (copy->root < 0 || lifetime || (d->cwd >= 0 && copy->cwd < 0)) {
-            pthread_mutex_unlock(&d->lock);
-            if (view) pthread_mutex_unlock(&view->domains_lock);
-            md_domain_release(copy); return NULL;
-        }
+    struct proc_root *root=atomic_load_explicit(&d->restriction,memory_order_relaxed);
+    if (root) {
+        atomic_fetch_add_explicit(&root->refs,1,memory_order_relaxed);
+        atomic_store_explicit(&copy->restriction,root,memory_order_relaxed);
     }
     pthread_mutex_unlock(&d->lock);
     if (view) { attach(copy,view); pthread_mutex_unlock(&view->domains_lock); }
@@ -107,9 +116,7 @@ void md_domain_pin(struct md_guest_domain *d) {
 void md_domain_unpin(struct md_guest_domain *d) {
     if (!d || atomic_fetch_sub_explicit(&d->refs, 1, memory_order_acq_rel) != 1) return;
     md_domain_bind_mounts(d,NULL);
-    if (d->root >= 0) close(d->root);
-    if (d->cwd >= 0) close(d->cwd);
-    md_task_lifetime_close(&d->root_task);
+    release_root(atomic_load_explicit(&d->restriction,memory_order_acquire));
     md_fs_anchor_release(d->cwd_origin);
     md_resource_queue_destroy(&d->order);
     pthread_mutex_destroy(&d->lock); free(d);
@@ -142,23 +149,30 @@ int md_fs_order_cancel(struct md_fs_order *op) {
 int md_fs_order_complete(struct md_fs_order *op) {
     return order_retired(op,md_resource_order_complete(op ? &op->order : NULL));
 }
+int md_fs_order_release(struct md_fs_order *op) {
+    if (!op) return -EINVAL;
+    return op->fs ? order_retired(op,md_resource_order_release(&op->order)) : 0;
+}
 int md_domain_scoped(const struct md_guest_domain *d) {
     return d && (atomic_load_explicit(&d->path_state, memory_order_acquire) & ROOT_SET);
 }
 void md_domain_paths(struct md_guest_domain *d, struct md_fs_location *out, struct md_fs_anchor **cwd) {
-    *out = (struct md_fs_location){0};
-    *cwd=NULL;
-    if (!d || !atomic_load_explicit(&d->path_state,memory_order_acquire)) return;
+    int requested=(out ? ROOT_SET : 0)|(cwd ? CWD_SET : 0);
+    if (!d || !(atomic_load_explicit(&d->path_state,memory_order_acquire)&requested)) {
+        if (out) *out=(struct md_fs_location){0};
+        if (cwd) *cwd=NULL;
+        return;
+    }
     pthread_mutex_lock(&d->lock);
-    *out = d->guest_root;
-    *cwd=md_fs_anchor_retain(d->cwd_origin);
+    if (out) *out=d->guest_root;
+    if (cwd) *cwd=md_fs_anchor_retain(d->cwd_origin);
     pthread_mutex_unlock(&d->lock);
 }
 int md_domain_set_cwd(struct md_guest_domain *d, struct md_fs_anchor *cwd) {
     if (!d) return -ESRCH;
     struct md_fs_anchor *old=NULL;
     pthread_mutex_lock(&d->lock);
-    int error=d->root>=0 && cwd ? -EPERM : 0;
+    int error=cwd && md_domain_restricted(d) ? -EPERM : 0;
     if (!error) {
         old=d->cwd_origin; d->cwd_origin=md_fs_anchor_retain(cwd);
         int state=atomic_load_explicit(&d->path_state,memory_order_relaxed) & ~CWD_SET;
@@ -170,7 +184,7 @@ int md_domain_set_cwd(struct md_guest_domain *d, struct md_fs_anchor *cwd) {
 int md_domain_set_root(struct md_guest_domain *d, const struct md_fs_location *root) {
     if (!d) return -ESRCH;
     pthread_mutex_lock(&d->lock);
-    int error = d->root >= 0 ? -EPERM : 0;
+    int error=md_domain_restricted(d) ? -EPERM : 0;
     if (!error) {
         d->guest_root = *root;
         int state=atomic_load_explicit(&d->path_state,memory_order_relaxed) & ~ROOT_SET;
@@ -178,14 +192,16 @@ int md_domain_set_root(struct md_guest_domain *d, const struct md_fs_location *r
     }
     pthread_mutex_unlock(&d->lock); return error;
 }
-int md_domain_restricted(const struct md_guest_domain *d) { return d && d->root >= 0; }
+int md_domain_restricted(const struct md_guest_domain *d) {
+    return d && atomic_load_explicit(&d->restriction,memory_order_acquire);
+}
 void md_domain_relocate_root(struct md_guest_domain *d, const struct md_fs_location *old,
         const struct md_fs_location *next, const struct md_fs_anchor *old_cwd,
         struct md_fs_anchor *next_cwd) {
     if (!d) return;
     struct md_fs_anchor *retired=NULL;
     pthread_mutex_lock(&d->lock);
-    if (d->root<0) {
+    if (!md_domain_restricted(d)) {
         int state=atomic_load_explicit(&d->path_state,memory_order_relaxed);
         if (d->guest_root.mount==old->mount && !strcmp(d->guest_root.object,old->object)) {
             d->guest_root=*next; state|=ROOT_SET;
@@ -213,7 +229,7 @@ int md_domain_mount_root_used(struct md_mount_namespace *view, unsigned mount) {
     pthread_mutex_lock(&view->domains_lock);
     for (struct md_guest_domain *d=view->domains;d && !used;d=d->next) {
         pthread_mutex_lock(&d->lock);
-        used=d->root<0 && (d->guest_root.mount==mount || (mount==view->base.id
+        used=!md_domain_restricted(d) && (d->guest_root.mount==mount || (mount==view->base.id
             && !d->guest_root.mount && d->guest_root.object[0]));
         pthread_mutex_unlock(&d->lock);
     }
@@ -236,7 +252,7 @@ const char *md_domain_proc_root_name(const char *path) {
     return *tail ? NULL : result;
 }
 int md_domain_restrict(struct md_guest_domain *d, pid_t pid, const char *path) {
-    if (!d || d->root >= 0 || md_domain_scoped(d)) return -EPERM;
+    if (!d || md_domain_restricted(d) || md_domain_scoped(d)) return -EPERM;
     /* The root contract admits a process-owned proc directory.
      * Other roots fail; no fake success is used for unsupported guest chroot. */
     const char *name=md_domain_proc_root_name(path);
@@ -247,33 +263,31 @@ int md_domain_restrict(struct md_guest_domain *d, pid_t pid, const char *path) {
     if (fd < 0) return -errno;
     struct statfs fs;
     int error = fstatfs(fd, &fs) ? -errno : fs.f_type != PROC_SUPER_MAGIC ? -EXDEV : 0;
-    struct md_task_lifetime task={.fd=-1};
-    if (!error) error=md_task_lifetime_open(&task,pid);
+    if (error) { close(fd); return error; }
+    struct proc_root *root=malloc(sizeof(*root));
+    if (!root) { close(fd); return -ENOMEM; }
+    atomic_init(&root->refs,1);
+    root->directory=fd;
+    root->task=(struct md_task_lifetime){.fd=-1};
+    error=md_task_lifetime_open(&root->task,pid);
     if (!error) {
         pthread_mutex_lock(&d->lock);
-        if (d->root >= 0 || md_domain_scoped(d)) error = -EPERM;
-        else { d->root = fd; d->root_task = task; }
+        if (md_domain_restricted(d) || md_domain_scoped(d)) error = -EPERM;
+        else atomic_store_explicit(&d->restriction,root,memory_order_release);
         pthread_mutex_unlock(&d->lock);
     }
-    if (error) { close(fd); md_task_lifetime_close(&task); }
+    if (error) release_root(root);
     return error;
 }
 static int root_alive(const struct md_guest_domain *d) {
-    return md_task_lifetime_alive(&d->root_task);
+    struct proc_root *root=d ? atomic_load_explicit(&d->restriction,memory_order_acquire) : NULL;
+    return root ? md_task_lifetime_alive(&root->task) : -EINVAL;
 }
 int md_domain_chdir_root(struct md_guest_domain *d) {
-    if (!md_domain_restricted(d)) return -EINVAL;
     int error = root_alive(d);
-    if (error) return error;
-    /* Root is already the admitted guest path. Reopening it in the external
-     * supervisor would incorrectly apply its procfs access to a protected task. */
-    int fd = fcntl(d->root, F_DUPFD_CLOEXEC, 0);
-    if (fd < 0) return -errno;
-    if (d->cwd >= 0) close(d->cwd);
-    d->cwd = fd; return md_domain_set_cwd(d,NULL);
+    return error ? error : md_domain_set_cwd(d,NULL);
 }
 int md_domain_path_error(const struct md_guest_domain *d) {
-    if (!md_domain_restricted(d)) return -EINVAL;
     int error = root_alive(d);
     return error ? error : -EACCES;
 }
@@ -305,8 +319,11 @@ int md_domain_native_call(long nr, const unsigned long a[6]) {
     case SYS_recvfrom: case SYS_sendmmsg:
     case SYS_seccomp: case SYS_getresuid: case SYS_getresgid: return 1;
     case SYS_sendto: return !a[4];
-    case SYS_prctl: return a[0] == PR_SET_DUMPABLE || a[0] == PR_GET_DUMPABLE || a[0] == PR_SET_SECCOMP
-        || a[0] == PR_SET_NO_NEW_PRIVS || a[0] == PR_GET_NO_NEW_PRIVS || a[0] == PR_GET_SECCOMP;
+    case SYS_prctl: {
+        int op=(int)a[0];
+        return op==PR_SET_DUMPABLE || op==PR_GET_DUMPABLE || op==PR_SET_SECCOMP
+            || op==PR_SET_NO_NEW_PRIVS || op==PR_GET_NO_NEW_PRIVS || op==PR_GET_SECCOMP;
+    }
     default: return 0;
     }
 }
@@ -314,32 +331,23 @@ int md_domain_ipc_call(long nr) {
     return nr==SYS_sendmsg || nr==SYS_recvmsg || nr==SYS_sendmmsg
         || nr==SYS_recvmmsg || nr==SYS_socketpair;
 }
-static int caller_group(pid_t caller) {
-    char status[64], line[256]; int group = 0;
-    snprintf(status, sizeof(status), "/proc/%d/status", caller);
-    FILE *file = fopen(status, "re");
-    if (!file) return -errno;
-    while (fgets(line, sizeof(line), file)) if (sscanf(line, "Tgid: %d", &group) == 1) break;
-    fclose(file);
-    return group > 0 ? group : -ESRCH;
+static int matches(const struct stat *held,const char *path) {
+    struct stat expected;
+    return !stat(path,&expected) && held->st_dev==expected.st_dev && held->st_ino==expected.st_ino;
 }
-int md_domain_open_retained(int directory, pid_t caller, const char *path, int flags) {
+int md_domain_open_retained(int directory, pid_t tgid, const char *path, int flags) {
     if (!path[0]) return -ENOENT;
     if (path[0] == '/') return -EACCES;
     /* Read-only capability exercise. Mutations and magic-link traversal need a
      * complete resource policy, not an implicit escape to the host namespace. */
     if ((flags & MD_O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | MD_O_TMPFILE_BIT))) return -ENOTSUP;
-    struct stat held, proc;
+    struct stat held;
     if (fstat(directory, &held)) return -errno;
     if (!S_ISDIR(held.st_mode)) return -ENOTDIR;
     char translated[4096];
-    if (!stat("/proc", &proc) && held.st_dev == proc.st_dev && held.st_ino == proc.st_ino
-            && (!strncmp(path, "self/", 5) || !strcmp(path, "self"))) {
-        /* procfs self is caller-relative, not broker-relative. Tgid comes from
-         * the kernel status of this owned tracee, never from guest metadata. */
-        int group = caller_group(caller);
-        if (group < 0) return group;
-        int length = snprintf(translated, sizeof(translated), "%d%s", group, path + 4);
+    if ((!strncmp(path,"self/",5) || !strcmp(path,"self")) && matches(&held,"/proc")) {
+        if (tgid<=0) return -ESRCH;
+        int length = snprintf(translated, sizeof(translated), "%d%s", tgid, path + 4);
         if (length < 0 || length >= (int)sizeof(translated)) return -ENAMETOOLONG;
         path = translated;
     }
@@ -348,27 +356,18 @@ int md_domain_open_retained(int directory, pid_t caller, const char *path, int f
     return (int)md_host_open_resolved(directory,path,&how);
 }
 int md_domain_proc_fd_query(int directory, const char *path, int flags) {
-    struct stat held, proc;
+    struct stat held;
     const int allowed = O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
         | MD_O_LARGEFILE | O_NOCTTY | O_PATH;
     return !(flags & ~allowed)
         && (!strcmp(path, "self/fd") || !strcmp(path, "self/fd/"))
-        && !fstat(directory, &held) && !stat("/proc", &proc)
-        && held.st_dev == proc.st_dev && held.st_ino == proc.st_ino;
+        && !fstat(directory,&held) && matches(&held,"/proc");
 }
-int md_domain_proc_fd_number(int directory, pid_t caller, const char *path) {
-    if (!path[0]) return -1;
-    unsigned long number = 0;
-    for (const char *p = path; *p; p++) {
-        if (*p < '0' || *p > '9' || number > (INT_MAX - (*p - '0')) / 10UL) return -1;
-        number = number * 10 + (*p - '0');
-    }
+int md_domain_proc_fd_number(int directory, pid_t tgid, const char *path) {
+    int number=md_path_number(path,NULL);
+    if (number<0 || tgid<=0) return -1;
     char native[64];
-    int group = caller_group(caller);
-    if (group < 0) return -1;
-    snprintf(native, sizeof(native), "/proc/%d/fd", group);
-    struct stat held, actual;
-    if (fstat(directory, &held) || stat(native, &actual)
-            || held.st_dev != actual.st_dev || held.st_ino != actual.st_ino) return -1;
-    return (int)number;
+    md_descriptor_directory(native,tgid);
+    struct stat held;
+    return !fstat(directory,&held) && matches(&held,native) ? number : -1;
 }

@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include "file_open_job.h"
+#include "fs_wire.h"
+#include "host_open.h"
 #include "event_wait.h"
 #include "fifo_readiness.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
@@ -22,6 +24,17 @@
 #include <unistd.h>
 
 static int fork_gate=-1;
+static int send_error,receive_error;
+long __real_md_fs_send(int,const void *,size_t,const struct md_fs_rights *);
+long __real_md_fs_receive(int,void *,size_t,struct md_fs_rights *);
+long __wrap_md_fs_send(int fd,const void *data,size_t size,const struct md_fs_rights *rights) {
+    if (send_error) { int error=send_error; send_error=0; return -error; }
+    return __real_md_fs_send(fd,data,size,rights);
+}
+long __wrap_md_fs_receive(int fd,void *data,size_t size,struct md_fs_rights *rights) {
+    if (receive_error) { int error=receive_error; receive_error=0; return -error; }
+    return __real_md_fs_receive(fd,data,size,rights);
+}
 pid_t __real_fork(void);
 pid_t __wrap_fork(void) {
     pid_t child=__real_fork();
@@ -34,17 +47,42 @@ pid_t __wrap_fork(void) {
     }
     return child;
 }
-static int fds(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d);
-    int n=0;
-    while (readdir(d)) ++n;
-    assert(!closedir(d)); return n;
-}
 static long deny_append(void *context,const char *path,int flags) {
     ++*(unsigned *)context;
     if (flags&O_APPEND) return -EACCES;
     int fd=open(path,flags);
     return fd<0 ? -errno : fd;
+}
+static void terminal_delivery(int master,int pin) {
+    int channel[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,channel));
+    for (int append=0;append<=1;++append) {
+        int flags=O_RDWR|O_NOCTTY|O_CLOEXEC|(append ? O_APPEND : 0);
+        struct md_open_completion completion;
+        int offer=md_reopen_file(pin,flags,NULL,&completion);
+        assert(offer>=0);
+        struct md_open_completion received;
+        long sent=md_fs_send_fds(channel[0],&completion,sizeof(completion),&offer,1);
+        if (sent!=sizeof(completion))
+            fprintf(stderr,"PTY send append=%d kind=%d bytes=%ld\n",append,completion.kind,sent);
+        assert(sent==sizeof(completion));
+        assert(!close(offer));
+        int fd=-1;
+        unsigned count=0;
+        long n=md_fs_receive_fds(channel[1],&received,sizeof(received),&fd,1,&count);
+        if (n!=sizeof(received) || count!=1)
+            fprintf(stderr,"PTY delivery append=%d kind=%d bytes=%ld rights=%u\n",append,completion.kind,n,count);
+        assert(n==sizeof(received) && count==1);
+        fd=md_complete_open(fd,flags,received);
+        assert(fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+        int status=fcntl(fd,F_GETFL);
+        assert(status>=0 && !!(status&O_APPEND)==append);
+        assert(write(fd,"d",1)==1);
+        assert(md_event_wait_fd(master,POLLIN,md_event_now()+3000000000LL)>=0);
+        char byte;
+        assert(read(master,&byte,1)==1 && byte=='d' && !close(fd));
+    }
+    assert(!close(channel[0]) && !close(channel[1]));
 }
 static void terminal_append(void) {
     int master=open("/dev/ptmx",O_RDWR|O_NOCTTY|O_CLOEXEC); assert(master>=0);
@@ -52,13 +90,17 @@ static void terminal_append(void) {
     unsigned index; assert(!ioctl(master,TIOCGPTN,&index));
     char name[64]; snprintf(name,sizeof(name),"/dev/pts/%u",index);
     int pin=open(name,O_PATH|O_CLOEXEC); assert(pin>=0);
+    terminal_delivery(master,pin);
     char path[64]; md_descriptor_path(path,0,(unsigned)pin);
     unsigned attempts=0;
     int fd=md_open_pinned_path(path,O_WRONLY|O_APPEND|O_NOCTTY|O_CLOEXEC,deny_append,&attempts);
-    if (fd<0 || attempts!=2 || !(fcntl(fd,F_GETFL)&O_APPEND) || !(fcntl(fd,F_GETFD)&FD_CLOEXEC))
+    int status=fd<0 ? fd : fcntl(fd,F_GETFL);
+    int descriptor=fd<0 ? fd : fcntl(fd,F_GETFD);
+    int valid=attempts==2 && status>=0 && (status&O_APPEND) && descriptor==FD_CLOEXEC;
+    if (!valid)
         fprintf(stderr,"terminal append fd=%d attempts=%u flags=%#x descriptor=%#x\n",
-            fd,attempts,fd<0 ? 0 : fcntl(fd,F_GETFL),fd<0 ? 0 : fcntl(fd,F_GETFD));
-    assert(fd>=0 && attempts==2 && (fcntl(fd,F_GETFL)&O_APPEND) && (fcntl(fd,F_GETFD)&FD_CLOEXEC));
+            fd,attempts,status,descriptor);
+    assert(valid);
     char byte;
     assert(write(fd,"a",1)==1);
     assert(md_event_wait_fd(master,POLLIN,md_event_now()+3000000000LL)>=0);
@@ -173,6 +215,27 @@ static void initial_readiness(void) {
     assert(!close(control) && !close(pin));
     puts("PASS FIFO readiness: initial HUP suppression, writer, data, EOF, no retained reader");
 }
+static void interrupted_delivery(void) {
+    int control,pin=pin_pipe(&control);
+    struct md_open_completion completion={.kind=MD_OPEN_PIPE,.control=control};
+    struct md_open_job job={0};
+    for (int i=0;i<3;++i) {
+        send_error=i==1 ? EINTR : 0;
+        assert(!start(&job,pin,O_RDWR,completion));
+        send_error=0;
+        receive_error=i==0 ? EINTR : i==2 ? EACCES : 0;
+        int result=reap(&job);
+        assert(!receive_error && !job.pid);
+        if (i==2) assert(result==-EACCES);
+        else {
+            assert(result>=0 && fcntl(result,F_GETFD)==FD_CLOEXEC);
+            assert(!close(result));
+        }
+        assert(!start(&job,pin,O_WRONLY|O_NONBLOCK,completion));
+        assert(reap(&job)==-ENXIO);
+    }
+    assert(!close(control) && !close(pin));
+}
 static void interrupted_open(void) {
     int control,pin=pin_pipe(&control);
     uint32_t *generations=mmap(NULL,8,PROT_READ,MAP_SHARED,control,0);
@@ -211,11 +274,12 @@ int main(void) {
     /* A hosting runtime may lazily retain a process-scoped descriptor channel.
      * Establish it before measuring per-operation descriptor conservation. */
     initial_readiness();
-    int before=fds();
-    terminal_append(); assert(fds()==before);
-    initial_readiness(); assert(fds()==before);
-    interrupted_open(); assert(fds()==before);
-    owner_death(0); owner_death(1); assert(fds()==before);
+    unsigned before=md_test_open_fds();
+    terminal_append(); assert(md_test_open_fds()==before);
+    initial_readiness(); assert(md_test_open_fds()==before);
+    interrupted_delivery(); assert(md_test_open_fds()==before);
+    interrupted_open(); assert(md_test_open_fds()==before);
+    owner_death(0); owner_death(1); assert(md_test_open_fds()==before);
     for (unsigned round=0;round<32;++round) {
         if (round==16) missing_close_range();
         int control, pin=pin_pipe(&control);
@@ -241,7 +305,7 @@ int main(void) {
         assert(!md_open_job_cancel(&reader) && reap(&reader)==-ECANCELED);
         assert(!start(&writer,pin,O_WRONLY|O_NONBLOCK,completion));
         assert(reap(&writer)==-ENXIO);
-        assert(!close(control) && !close(pin) && fds()==before);
+        assert(!close(control) && !close(pin) && md_test_open_fds()==before);
     }
     /* A parked helper must not retain an unrelated supervisor pipe writer. */
     int control,pin=pin_pipe(&control),unrelated[2];
@@ -252,8 +316,8 @@ int main(void) {
     assert(md_event_wait_fd(unrelated[0],POLLIN|POLLHUP,md_event_now()+5000000000LL)>=0);
     char byte; assert(read(unrelated[0],&byte,1)==0);
     assert(!md_open_job_cancel(&parked) && reap(&parked)==-ECANCELED);
-    assert(!close(unrelated[0]) && !close(control) && !close(pin) && fds()==before);
-    owner_death(0); owner_death(1); assert(fds()==before);
+    assert(!close(unrelated[0]) && !close(control) && !close(pin) && md_test_open_fds()==before);
+    owner_death(0); owner_death(1); assert(md_test_open_fds()==before);
     puts("PASS deferred open ownership: paired FIFO, ENXIO, EOF, cancellation before/after delivery, owner death, close_range fallback, no inherited FD retention");
     return 0;
 }

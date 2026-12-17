@@ -18,7 +18,7 @@ enum md_proc_file_kind { MD_PROC_FILE_UID_MAP, MD_PROC_FILE_GID_MAP, MD_PROC_FIL
     MD_PROC_FILE_NS_USER, MD_PROC_FILE_NS_MOUNT, MD_PROC_FILE_NS_UTS, MD_PROC_FILE_NS_IPC,
     MD_PROC_FILE_NS_PID, MD_PROC_FILE_NS_PID_CHILDREN, MD_PROC_FILE_NS_NETWORK, MD_PROC_FILE_NS_CGROUP,
     MD_PROC_FILE_NS_DIRECTORY, MD_PROC_FILE_PROCESS_DIRECTORY, MD_PROC_FILE_STATUS, MD_PROC_FILE_STAT, MD_PROC_FILE_LIMITS,
-    MD_PROC_FILE_CGROUP, MD_PROC_FILE_CGROUPS,
+    MD_PROC_FILE_CGROUP,
     MD_PROC_FILE_OOM_SCORE_ADJ, MD_PROC_FILE_OOM_ADJ,
     MD_PROC_FILE_IO, MD_PROC_FILE_WCHAN, MD_PROC_FILE_SYSCALL, MD_PROC_FILE_STACK,
     MD_PROC_FILE_CONTROL };
@@ -33,9 +33,6 @@ static inline int md_proc_file_oom(enum md_proc_file_kind kind) {
 struct md_cgroup_member;
 struct md_cgroup_namespace;
 void md_proc_file_cgroup(struct md_proc_file *,struct md_cgroup_member *);
-static inline int md_proc_file_cgroup_kind(enum md_proc_file_kind kind) {
-    return kind==MD_PROC_FILE_CGROUP || kind==MD_PROC_FILE_CGROUPS;
-}
 int md_proc_file_control_access(const struct md_proc_file *,const struct md_identity *,unsigned);
 struct md_proc_file *md_proc_file_open_control(const struct md_control_file_ops *,void *,
     const struct md_control_opener *,int flags);
@@ -84,7 +81,6 @@ static inline const char *md_proc_file_process_name(enum md_proc_file_kind kind)
 }
 struct md_pid_namespace;
 struct md_process_limits;
-struct md_proc_file;
 void md_proc_file_pid_view(struct md_proc_file *,struct md_pid_namespace *);
 void md_proc_file_process_state(struct md_proc_file *,const struct md_identity *,struct md_pid_namespace *,pid_t tracer,int inspectable,
     const struct md_process_limits *);
@@ -105,7 +101,6 @@ struct md_uts_namespace;
 static inline int md_proc_file_sysctl(enum md_proc_file_kind kind) {
     return kind>=MD_PROC_FILE_HOSTNAME && kind<=MD_PROC_FILE_INOTIFY_QUEUE;
 }
-struct md_proc_file;
 struct md_namespace_reference;
 static inline int md_proc_file_namespace(enum md_proc_file_kind kind) {
     return kind>=MD_PROC_FILE_NS_USER && kind<=MD_PROC_FILE_NS_CGROUP;
@@ -197,8 +192,8 @@ struct md_proc_file_io {
 int md_proc_file_io_begin(struct md_proc_file_io *, struct md_proc_file *,
     enum md_proc_file_operation, int positional, int64_t offset, int whence,
     size_t length, struct md_resource_wakeup *);
-/* Acquire the ready OFD turn before supplying live process state. A new read
- * from zero refreshes its snapshot, including pread without a preceding seek. */
+/* Acquire the ready OFD turn. Return 1 when the caller must supply live
+ * process state for a new snapshot, 0 for other operations, or -errno. */
 int md_proc_file_io_prepare(struct md_proc_file_io *);
 long md_proc_file_io_execute(struct md_proc_file_io *, const struct md_identity *,
     struct md_uts_namespace *,

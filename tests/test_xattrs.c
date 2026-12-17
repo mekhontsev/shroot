@@ -1,5 +1,4 @@
 #define _GNU_SOURCE
-#include "fd_metadata.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -52,7 +51,7 @@ static void proc_identity(const char *path, int nofollow) {
     int fd = open(path, O_PATH | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0));
     assert(fd >= 0);
     char proc[64];
-    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+    snprintf(proc, sizeof(proc), "/proc/thread-self/fd/%d", fd);
     struct stat a, b;
     assert(!fstat(fd, &a) && !stat(proc, &b));
     assert(a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode);
@@ -61,9 +60,8 @@ static void proc_identity(const char *path, int nofollow) {
     ssize_t n = nofollow ? lgetxattr(path, "security.selinux", reference, sizeof(reference))
                          : getxattr(path, "security.selinux", reference, sizeof(reference));
     int error = errno;
-    unsigned long args[] = {0, (unsigned long)"security.selinux", (unsigned long)actual, sizeof(actual), 0};
-    long r = md_fd_xattr(fd, nofollow ? SYS_lgetxattr : SYS_getxattr, args);
-    assert(r == (n < 0 ? -error : n));
+    ssize_t r = getxattr(proc, "security.selinux", actual, sizeof(actual));
+    assert(r == n && (n >= 0 || errno == error));
     if (r > 0)
         assert(!memcmp(reference, actual, (size_t)r));
     close(fd);

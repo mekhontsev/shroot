@@ -7,10 +7,22 @@
 #include <netinet/in.h>
 #include <string.h>
 
-static int unique(uint32_t *values,size_t *count,size_t limit,uint32_t value) {
-    for (size_t i=0;i<*count;++i) if (values[i]==value) return 0;
-    if (*count==limit) return -ENOSPC;
-    values[(*count)++]=value; return 0;
+struct candidate_ports {
+    uint16_t values[MD_FILTER_ELEMENT_MAX];
+    size_t count;
+};
+static int add_ports(struct candidate_ports *ports,unsigned first,unsigned last) {
+    if (first>last) return 0;
+    if (last-first>=MD_FILTER_ELEMENT_MAX) return -ENOSPC;
+    for (unsigned p=first;p<=last;++p) {
+        uint16_t value=htons((uint16_t)p);
+        size_t i=0;
+        while (i<ports->count && ports->values[i]!=value) ++i;
+        if (i<ports->count) continue;
+        if (i==MD_FILTER_ELEMENT_MAX) return -ENOSPC;
+        ports->values[ports->count++]=value;
+    }
+    return 0;
 }
 static int unique_address(struct md_ip_address *values,size_t *count,size_t limit,struct md_ip_address value) {
     for (size_t i=0;i<*count;++i) if (md_ip_equal(values[i],value)) return 0;
@@ -22,13 +34,56 @@ static int all(const unsigned char *bytes,unsigned size,unsigned value) {
     for (unsigned i=0;i<size;++i) if (bytes[i]!=value) return 0;
     return 1;
 }
+/* Tag only complete destination fields. Candidate collection and the
+ * unknown-tuple probe must agree on exactly which lanes are enumerable. */
+static void payload_tags(unsigned char *tags,const struct md_filter_expression *e,unsigned address_size,
+        int unknown_address,int unknown_port) {
+    unsigned offset=address_size==16 ? 24 : 16;
+    if (unknown_port && e->key==NFT_PAYLOAD_TRANSPORT_HEADER && e->aux<=2 && e->aux+e->size>=4)
+        memset(tags+(2-e->aux),PORT,2);
+    if (unknown_address && e->key==NFT_PAYLOAD_NETWORK_HEADER && e->aux<=offset && e->aux+e->size>=offset+address_size)
+        memset(tags+(offset-e->aux),ADDRESS,address_size);
+}
+static unsigned lane_size(const unsigned char *tags,unsigned size,unsigned address_size) {
+    unsigned width=*tags==PORT ? 2 : *tags==ADDRESS ? address_size : 0;
+    return width && width<=size && all(tags,width,*tags) ? width : 0;
+}
+static int outside_map(const struct md_filter_set *s,const unsigned char *tags,unsigned address_size) {
+    if (s->flags&NFT_SET_INTERVAL) return 0;
+    for (unsigned b=0;b<s->key_size;++b)
+        if (lane_size(tags+b,s->key_size-b,address_size)) return 1;
+    return 0;
+}
+static int key_possible(const struct md_filter_set *set,const struct md_filter_element *item,
+        const unsigned char *value,const unsigned char *known) {
+    if (item->end) return 0;
+    /* A range can match even when its lower endpoint does not. */
+    if (set->flags&NFT_SET_INTERVAL) return 1;
+    for (unsigned i=0;i<set->key_size;++i)
+        if (known[i] && value[i]!=item->key[i]) return 0;
+    return 1;
+}
+static int negated_key(const struct md_filter_expression *e) {
+    switch (e->code) {
+    case MD_FILTER_COMPARE: return e->operation==NFT_CMP_NEQ;
+    case MD_FILTER_RANGE: return e->operation==NFT_RANGE_NEQ;
+    case MD_FILTER_LOOKUP: return !!e->operation;
+    case MD_FILTER_TRANSPORT: return !!(e->transport.inversion&MD_FILTER_INVERT_DESTINATION);
+    case MD_FILTER_MULTIPORT: return e->multiport.invert;
+    default: return 0;
+    }
+}
+struct publication_probe {
+    unsigned budget;
+    int positive_only;
+};
 /* Publication reserves a finite superset of possible external destinations.
  * Unknown source/interface/mark predicates must not be sampled with a dummy
  * packet: that would omit valid source-restricted forwards. Actual admission
  * always runs the full evaluator with the real connection coordinates. */
 static int may_translate(struct md_network_filter *f,const struct md_filter_chain *chain,
-        struct md_ip_address address,uint16_t port,unsigned protocol,int unknown_port,unsigned *budget,unsigned depth) {
-    if (depth>16) return -ELOOP;
+        struct md_ip_address address,uint16_t port,unsigned protocol,int unknown_port,struct publication_probe *probe,unsigned depth) {
+    if (depth>MD_FILTER_DEPTH_MAX) return -ELOOP;
     unsigned address_size=md_ip_size(address),destination_offset=address.family==AF_INET6 ? 24 : 16;
     for (size_t i=0;i<f->rule_count;++i) {
         const struct md_filter_rule *r=&f->rules[i];
@@ -36,8 +91,8 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
         unsigned char values[64]={0},known[64]={0},tags[64]={0};
         int possible=1,uncertain=0;
         for (unsigned j=0;j<r->count && possible;++j) {
-            if (!*budget) return -E2BIG;
-            --*budget;
+            if (!probe->budget) return -E2BIG;
+            --probe->budget;
             const struct md_filter_expression *e=&r->expressions[j];
             unsigned char *value=values+e->dst,*k=known+e->dst,*tag=tags+e->dst;
             unsigned size=e->size;
@@ -48,6 +103,12 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
                 memset(value,0,padded); memset(k,0,padded); memset(tag,0,padded);
                 memset(k+size,1,padded-size);
             }
+            /* If exclusions exceeded the candidate bound, an unknown negative
+             * match cannot prove that a later rule is unreachable. */
+            if (probe->positive_only && negated_key(e)) {
+                if (e->code==MD_FILTER_TRANSPORT || e->code==MD_FILTER_MULTIPORT) uncertain|=unknown_port;
+                else uncertain|=!all(known+e->src,size,1);
+            }
             switch (e->code) {
             case MD_FILTER_ICMP_MATCH: possible=protocol==e->key; uncertain=1; break;
             case MD_FILTER_TRANSPORT: {
@@ -55,12 +116,15 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
                 int unrestricted=t->destination[0]==0 && t->destination[1]==UINT16_MAX;
                 possible=protocol==t->protocol && (unknown_port ? unrestricted!=!!(t->inversion&MD_FILTER_INVERT_DESTINATION)
                     : md_filter_port_matches(ntohs(port),t->destination,t->inversion&MD_FILTER_INVERT_DESTINATION));
-                uncertain=1; break;
+                if (t->source[0] || t->source[1]!=UINT16_MAX) uncertain=1;
+                else if (t->inversion&MD_FILTER_INVERT_SOURCE) possible=0;
+                break;
             }
             case MD_FILTER_MULTIPORT: {
                 const struct md_filter_multiport *m=&e->multiport;
                 if (m->direction==1) possible=(unknown_port ? 0 : md_filter_multiport_contains(m,ntohs(port)))!=!!m->invert;
-                uncertain=1; break;
+                else uncertain=1;
+                break;
             }
             case MD_FILTER_IMMEDIATE: memcpy(value,e->value,size); memset(k,1,size); break;
             case MD_FILTER_META:
@@ -88,15 +152,17 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
                 }
                 break;
             case MD_FILTER_PAYLOAD:
+                if (e->key==NFT_PAYLOAD_NETWORK_HEADER && !md_filter_ip_header_fits(e,address.family)) {
+                    possible=0; break;
+                }
+                payload_tags(tag,e,address_size,md_ip_unspecified(address),unknown_port);
                 for (unsigned b=0;b<size;++b) {
                     unsigned offset=e->aux+b;
                     if (e->key==NFT_PAYLOAD_NETWORK_HEADER && offset==(address.family==AF_INET6 ? 6U : 9U)) { value[b]=protocol; k[b]=1; }
                     else if (e->key==NFT_PAYLOAD_NETWORK_HEADER && offset>=destination_offset && offset<destination_offset+address_size) {
                         if (!md_ip_unspecified(address)) { value[b]=address.bytes[offset-destination_offset]; k[b]=1; }
-                        else tag[b]=ADDRESS;
                     } else if (e->key==NFT_PAYLOAD_TRANSPORT_HEADER && offset>=2 && offset<4) {
                         if (!unknown_port) { value[b]=((unsigned char *)&port)[offset-2]; k[b]=1; }
-                        else tag[b]=PORT;
                     }
                 }
                 break;
@@ -146,6 +212,7 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
             case MD_FILTER_DATA_MAP: {
                 struct md_filter_set *s=md_filter_set_find(f,chain->table,NULL,e->target,0);
                 if (!s) return -ENOENT;
+                if (outside_map(s,tags+e->src,address_size)) { possible=0; break; }
                 const struct md_filter_element *selected=NULL;
                 int known_key=all(known+e->src,size,1);
                 if (known_key) {
@@ -154,12 +221,9 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
                 } else if (!(s->flags&NFT_SET_INTERVAL)) {
                     possible=0;
                     for (size_t b=0;b<s->count && !possible;++b) {
-                        if (!*budget) return -E2BIG;
-                        --*budget;
-                        possible=!s->elements[b].end;
-                        for (unsigned k=0;k<size && possible;++k)
-                            if (tags[e->src+k]==PORT
-                                    || (known[e->src+k] && values[e->src+k]!=s->elements[b].key[k])) possible=0;
+                        if (!probe->budget) return -E2BIG;
+                        --probe->budget;
+                        possible=key_possible(s,&s->elements[b],values+e->src,known+e->src);
                     }
                 } else possible=s->count!=0;
                 unsigned padded=(s->data_size+3)&~3U;
@@ -177,36 +241,45 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
             case MD_FILTER_REJECT:
                 if (!uncertain) return 0;
                 possible=0; break;
-            case MD_FILTER_VERDICT_MAP: {
-                struct md_filter_set *s=md_filter_set_find(f,chain->table,NULL,e->target,0);
-                if (!s) return -ENOENT;
-                int known_key=all(known+e->src,size,1);
-                const struct md_filter_element *selected=known_key ? md_filter_set_lookup(s,values+e->src) : NULL;
-                for (size_t b=0;b<s->count;++b) {
-                    if (!*budget) return -E2BIG;
-                    --*budget;
-                    if (s->elements[b].end || (known_key && selected!=s->elements+b)) continue;
-                    struct md_filter_verdict v=s->elements[b].verdict;
-                    if ((int)v.operation!=NFT_JUMP && (int)v.operation!=NFT_GOTO) continue;
+            case MD_FILTER_VERDICT_MAP:
+            case MD_FILTER_VERDICT: {
+                struct md_filter_verdict v={e->operation,e->target};
+                if (e->code==MD_FILTER_VERDICT_MAP) {
+                    struct md_filter_set *s=md_filter_set_find(f,chain->table,NULL,e->target,0);
+                    if (!s) return -ENOENT;
+                    if (outside_map(s,tags+e->src,address_size)) { possible=0; break; }
+                    if (!all(known+e->src,size,1)) {
+                        possible=0;
+                        for (size_t b=0;b<s->count;++b) {
+                            if (!probe->budget) return -E2BIG;
+                            --probe->budget;
+                            if (!key_possible(s,&s->elements[b],values+e->src,known+e->src)) continue;
+                            v=s->elements[b].verdict;
+                            if ((int)v.operation==NFT_CONTINUE || (int)v.operation==NFT_JUMP) possible=1;
+                            if ((int)v.operation!=NFT_JUMP && (int)v.operation!=NFT_GOTO) continue;
+                            struct md_filter_chain *target=md_filter_chain_find(f,chain->table,NULL,v.target,0);
+                            if (!target) return -ENOENT;
+                            int found=may_translate(f,target,address,port,protocol,unknown_port,probe,depth+1);
+                            if (found) return found;
+                        }
+                        uncertain=1; break;
+                    }
+                    const struct md_filter_element *item=md_filter_set_lookup(s,values+e->src);
+                    if (!item) { possible=0; break; }
+                    v=item->verdict;
+                }
+                if ((int)v.operation==NFT_JUMP || (int)v.operation==NFT_GOTO) {
                     struct md_filter_chain *target=md_filter_chain_find(f,chain->table,NULL,v.target,0);
                     if (!target) return -ENOENT;
-                    int found=may_translate(f,target,address,port,protocol,unknown_port,budget,depth+1);
-                    if (found) return found;
-                }
-                uncertain=1; break;
-            }
-            case MD_FILTER_VERDICT:
-                if ((int)e->operation==NFT_JUMP || (int)e->operation==NFT_GOTO) {
-                    struct md_filter_chain *target=md_filter_chain_find(f,0,NULL,e->target,0);
-                    if (!target) return -ENOENT;
-                    int found=may_translate(f,target,address,port,protocol,unknown_port,budget,depth+1);
+                    int found=may_translate(f,target,address,port,protocol,unknown_port,probe,depth+1);
                     if (found) return found;
                     uncertain=1;
-                } else if ((int)e->operation!=NFT_CONTINUE) {
-                    if (!uncertain && (int)e->operation!=NFT_BREAK) return 0;
+                } else if ((int)v.operation!=NFT_CONTINUE) {
+                    if (!uncertain && (int)v.operation!=NFT_BREAK) return 0;
                     possible=0;
                 }
                 break;
+            }
             case MD_FILTER_LIMIT: case MD_FILTER_STATISTIC: uncertain=1; break;
             case MD_FILTER_META_SET: case MD_FILTER_CT_SET: case MD_FILTER_COUNTER: case MD_FILTER_LOG: break;
             }
@@ -215,94 +288,60 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
     return 0;
 }
 static int publication(struct md_network_filter *f,struct md_ip_address address,uint16_t port,unsigned protocol,
-        int unknown_port,unsigned *budget) {
-    for (size_t i=0;i<f->chain_count;++i) if (f->chains[i].nat && md_filter_chain_applies(f,&f->chains[i],address.family)
-            && (f->chains[i].hook==NF_INET_PRE_ROUTING || f->chains[i].hook==NF_INET_LOCAL_OUT)) {
-        int found=may_translate(f,&f->chains[i],address,port,protocol,unknown_port,budget,0);
+        int unknown_port,struct publication_probe *probe) {
+    for (size_t i=0;i<f->chain_count;++i) if (f->chains[i].publication && f->chains[i].hook>=0
+            && md_filter_chain_applies(f,&f->chains[i],address.family)) {
+        int found=may_translate(f,&f->chains[i],address,port,protocol,unknown_port,probe,0);
         if (found) return found;
     }
     return 0;
 }
-static int nat_chains(struct md_network_filter *f,unsigned family,unsigned char reachable[256]) {
-    if (f->chain_count>256) return -E2BIG;
-    for (size_t i=0;i<f->chain_count;++i) {
-        const struct md_filter_chain *c=&f->chains[i];
-        reachable[i]=c->nat && md_filter_chain_applies(f,c,family)
-            && (c->hook==NF_INET_PRE_ROUTING || c->hook==NF_INET_LOCAL_OUT);
-    }
-    for (unsigned changed=1;changed;) {
-        changed=0;
-        for (size_t i=0;i<f->rule_count;++i) {
-            const struct md_filter_rule *r=&f->rules[i];
-            struct md_filter_chain *c=md_filter_chain_find(f,0,NULL,r->chain,0);
-            if (!c || !reachable[c-f->chains]) continue;
-            for (unsigned j=0;j<r->count;++j) for (size_t k=0;k<md_filter_verdict_count(f,&r->expressions[j]);++k) {
-                struct md_filter_verdict v=md_filter_verdict_at(f,&r->expressions[j],k);
-                if ((int)v.operation!=NFT_JUMP && (int)v.operation!=NFT_GOTO) continue;
-                struct md_filter_chain *target=md_filter_chain_find(f,c->table,NULL,v.target,0);
-                if (!target) return -ENOENT;
-                if (!reachable[target-f->chains]) { reachable[target-f->chains]=1; changed=1; }
-            }
-        }
-    }
-    return 0;
-}
-int md_filter_ports(struct md_network_filter *f,struct md_ip_address uplink,struct md_filter_port *ports,size_t limit,size_t *count) {
-    uint32_t candidates[1024];
-    struct md_ip_address addresses[256]={md_ip_any(uplink.family),md_ip_loopback(uplink.family)};
-    unsigned address_size=md_ip_size(uplink),destination_offset=uplink.family==AF_INET6 ? 24 : 16;
-    size_t nc=0,na=2; int dnat=0;
-    *count=0;
-    if (!f) return 0;
-    for (size_t i=0;i<f->rule_count;++i) for (unsigned j=0;j<f->rules[i].count;++j) {
-        const struct md_filter_expression *e=&f->rules[i].expressions[j];
-        if (e->code==MD_FILTER_NAT && e->operation==NFT_NAT_DNAT) dnat=1;
-    }
-    if (!dnat) return 0;
-    unsigned char reachable[256]={0};
-    int error=nat_chains(f,uplink.family,reachable);
-    if (error) return error;
+static int collect_candidates(struct md_network_filter *f,struct md_ip_address uplink,int positive_only,
+        struct candidate_ports *candidates,struct md_ip_address *addresses,size_t *address_count) {
+    unsigned address_size=md_ip_size(uplink);
+    candidates->count=0;
+    *address_count=2;
     for (size_t i=0;i<f->rule_count;++i) {
         const struct md_filter_rule *r=&f->rules[i];
         struct md_filter_chain *chain=md_filter_chain_find(f,0,NULL,r->chain,0);
-        if (!chain || !reachable[chain-f->chains]) continue;
+        if (!chain || !chain->publication || !md_filter_chain_applies(f,chain,uplink.family)) continue;
         unsigned char tags[64]={0};
         for (unsigned j=0;j<r->count;++j) {
             const struct md_filter_expression *e=&r->expressions[j];
             unsigned size=e->size;
-            if (e->code==MD_FILTER_TRANSPORT && !(e->transport.inversion&MD_FILTER_INVERT_DESTINATION)) {
+            /* A negated predicate can terminate evaluation for every tuple
+             * except its keys. Those exceptions can reach a later DNAT. */
+            if (positive_only && negated_key(e)) continue;
+            if (e->code==MD_FILTER_TRANSPORT) {
                 if (!e->transport.destination[0] && e->transport.destination[1]==UINT16_MAX) continue;
-                for (unsigned p=e->transport.destination[0];p<=e->transport.destination[1];++p) {
-                    int error=unique(candidates,&nc,1024,htons((uint16_t)p)); if (error) return error;
-                }
-            } else if (e->code==MD_FILTER_MULTIPORT && e->multiport.direction==1 && !e->multiport.invert) {
+                int error=add_ports(candidates,e->transport.destination[0],e->transport.destination[1]);
+                if (error) return error;
+            } else if (e->code==MD_FILTER_MULTIPORT && e->multiport.direction==1) {
                 const struct md_filter_multiport *m=&e->multiport;
                 for (unsigned k=0;k<m->count;++k) {
                     unsigned first=m->ports[k],last=first;
                     if (m->ranges&(1U<<k)) last=m->ports[++k];
-                    for (unsigned p=first;p<=last;++p) {
-                        int error=unique(candidates,&nc,1024,htons((uint16_t)p)); if (error) return error;
-                    }
+                    int error=add_ports(candidates,first,last);
+                    if (error) return error;
                 }
             } else if (e->code==MD_FILTER_PAYLOAD) {
-                memset(tags+e->dst,0,size);
-                if (e->key==NFT_PAYLOAD_TRANSPORT_HEADER && e->aux<=2 && e->aux+size>=4) {
-                    tags[e->dst+2-e->aux]=1; tags[e->dst+3-e->aux]=1;
-                } else if (e->key==NFT_PAYLOAD_NETWORK_HEADER && e->aux==destination_offset && size==address_size)
-                    memset(tags+e->dst,2,address_size);
-            } else if (e->code==MD_FILTER_COMPARE && e->operation==NFT_CMP_EQ && tags[e->src]==2 && size==address_size) {
-                struct md_ip_address address=md_ip_load(uplink.family,e->value);
-                int error=unique_address(addresses,&na,256,address); if (error) return error;
-            } else if ((e->code==MD_FILTER_COMPARE && e->operation==NFT_CMP_EQ)
-                    || (e->code==MD_FILTER_RANGE && e->operation==NFT_RANGE_EQ)) {
-                if (size!=2 || tags[e->src]!=1 || tags[e->src+1]!=1) continue;
+                if (e->key==NFT_PAYLOAD_NETWORK_HEADER && !md_filter_ip_header_fits(e,uplink.family)) break;
+                memset(tags+e->dst,0,(size+3)&~3U);
+                payload_tags(tags+e->dst,e,address_size,1,1);
+            } else if ((e->code==MD_FILTER_COMPARE && (e->operation==NFT_CMP_EQ || e->operation==NFT_CMP_NEQ))
+                    || e->code==MD_FILTER_RANGE) {
+                if (e->code==MD_FILTER_COMPARE && size==address_size && all(tags+e->src,size,ADDRESS)) {
+                    struct md_ip_address address=md_ip_load(uplink.family,e->value);
+                    int error=unique_address(addresses,address_count,256,address); if (error) return error;
+                    continue;
+                }
+                if (size!=2 || !all(tags+e->src,size,PORT)) continue;
                 uint16_t first,last; memcpy(&first,e->value,2);
                 if (e->code==MD_FILTER_RANGE) memcpy(&last,e->mask,2); else last=first;
-                for (unsigned p=ntohs(first);p<=ntohs(last);++p) {
-                    int error=unique(candidates,&nc,1024,htons((uint16_t)p)); if (error) return error;
-                }
-            } else if (e->code==MD_FILTER_LOOKUP && !e->operation && ((size==2 && tags[e->src]==1 && tags[e->src+1]==1)
-                    || (size==address_size && tags[e->src]==2))) {
+                int error=add_ports(candidates,ntohs(first),ntohs(last));
+                if (error) return error;
+            } else if (e->code==MD_FILTER_LOOKUP && ((size==2 && all(tags+e->src,size,PORT))
+                    || (size==address_size && all(tags+e->src,size,ADDRESS)))) {
                 struct md_filter_set *s=md_filter_set_find(f,0,NULL,e->target,0);
                 if (!s) return -ENOENT;
                 for (size_t k=0;k<s->count;++k) {
@@ -314,58 +353,71 @@ int md_filter_ports(struct md_network_filter *f,struct md_ip_address uplink,stru
                             last=65535;
                             if (k+1<s->count) { memcpy(&item,s->elements[k+1].key,2); last=ntohs(item)-1; }
                         }
-                        if (last-first>=1024) return -ENOSPC;
-                        for (unsigned p=first;p<=last;++p) {
-                            int error=unique(candidates,&nc,1024,htons((uint16_t)p)); if (error) return error;
-                        }
+                        int error=add_ports(candidates,first,last);
+                        if (error) return error;
                     } else if (!(s->flags&NFT_SET_INTERVAL)) {
-                        int error=unique_address(addresses,&na,256,md_ip_load(uplink.family,s->elements[k].key));
+                        int error=unique_address(addresses,address_count,256,md_ip_load(uplink.family,s->elements[k].key));
                         if (error) return error;
                     }
                 }
-            } else if (e->code==MD_FILTER_DATA_MAP) {
+            } else if (e->code==MD_FILTER_DATA_MAP || e->code==MD_FILTER_VERDICT_MAP) {
                 struct md_filter_set *s=md_filter_set_find(f,0,NULL,e->target,0);
                 if (!s) return -ENOENT;
                 /* Concatenated keys retain the origin of each register lane;
                  * values are destinations, not new external listener ports. */
                 for (unsigned b=0;b<size;) {
-                    unsigned width=tags[e->src+b]==1 ? 2 : tags[e->src+b]==2 ? address_size : 0;
-                    if (!width || width>size-b || !all(tags+e->src+b,width,tags[e->src+b])) { ++b; continue; }
+                    unsigned width=lane_size(tags+e->src+b,size-b,address_size);
+                    if (!width) { ++b; continue; }
                     if (s->flags&NFT_SET_INTERVAL) return -EOPNOTSUPP;
                     for (size_t k=0;k<s->count;++k) {
                         if (s->elements[k].end) continue;
                         int error;
                         if (width==2) {
                             uint16_t port; memcpy(&port,s->elements[k].key+b,2);
-                            error=unique(candidates,&nc,1024,port);
-                        } else error=unique_address(addresses,&na,256,md_ip_load(uplink.family,s->elements[k].key+b));
+                            error=add_ports(candidates,ntohs(port),ntohs(port));
+                        } else error=unique_address(addresses,address_count,256,md_ip_load(uplink.family,s->elements[k].key+b));
                         if (error) return error;
                     }
                     b+=width;
                 }
-                memset(tags+e->dst,0,(s->data_size+3)&~3U);
+                if (e->code==MD_FILTER_DATA_MAP) memset(tags+e->dst,0,(s->data_size+3)&~3U);
             } else if (e->code==MD_FILTER_IMMEDIATE || e->code==MD_FILTER_META || e->code==MD_FILTER_CT
-                    || e->code==MD_FILTER_FIB || e->code==MD_FILTER_BITWISE) memset(tags+e->dst,0,size);
+                    || e->code==MD_FILTER_FIB || e->code==MD_FILTER_BITWISE) memset(tags+e->dst,0,(size+3)&~3U);
         }
     }
+    return 0;
+}
+int md_filter_ports(struct md_network_filter *f,struct md_ip_address uplink,struct md_filter_port *ports,size_t limit,size_t *count) {
+    *count=0;
+    if (!f || !f->plan[uplink.family==AF_INET6].has_dnat) return 0;
+    struct candidate_ports candidates;
+    struct md_ip_address addresses[256]={md_ip_any(uplink.family),md_ip_loopback(uplink.family)};
+    size_t na;
+    struct publication_probe probe={.budget=4000000};
+    int error=collect_candidates(f,uplink,0,&candidates,addresses,&na);
+    if (error==-ENOSPC) {
+        probe.positive_only=1;
+        error=collect_candidates(f,uplink,1,&candidates,addresses,&na);
+    }
+    if (error) return error;
     /* Native publication needs a finite listener set. Unbounded port matching
      * cannot silently claim a host-wide packet interception facility. */
-    unsigned budget=4000000;
     for (size_t a=0;a<na;++a) for (unsigned protocol=0;protocol<2;++protocol) {
-        int found=publication(f,addresses[a],0,protocol ? IPPROTO_UDP : IPPROTO_TCP,1,&budget);
+        int found=publication(f,addresses[a],0,protocol ? IPPROTO_UDP : IPPROTO_TCP,1,&probe);
         if (found) return found<0 ? found : -EOPNOTSUPP;
     }
-    for (size_t i=0;i<nc;++i) for (unsigned protocol=0;protocol<2;++protocol) {
+    for (size_t i=0;i<candidates.count;++i) for (unsigned protocol=0;protocol<2;++protocol) {
+        uint16_t port=candidates.values[i];
         int wildcard=0;
         for (size_t a=0;a<na && !wildcard;++a) {
             if (!md_ip_unspecified(addresses[a]) && !md_ip_equal(addresses[a],uplink) && !md_ip_is_loopback(addresses[a])) continue;
             unsigned transport=protocol ? IPPROTO_UDP : IPPROTO_TCP;
-            int found=publication(f,addresses[a],(uint16_t)candidates[i],transport,0,&budget);
+            int found=publication(f,addresses[a],port,transport,0,&probe);
             if (found<0) return found;
             if (!found) continue;
-            if (!candidates[i]) return -EOPNOTSUPP;
+            if (!port) return -EOPNOTSUPP;
             if (*count==limit) return -ENOSPC;
-            ports[(*count)++]=(struct md_filter_port){.address=addresses[a],.port=(uint16_t)candidates[i],.protocol=transport};
+            ports[(*count)++]=(struct md_filter_port){.address=addresses[a],.port=port,.protocol=transport};
             wildcard=md_ip_unspecified(addresses[a]);
         }
     }

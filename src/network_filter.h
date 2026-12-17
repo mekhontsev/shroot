@@ -8,6 +8,15 @@
 /* Namespace-owned ruleset catalogue. Mutations prepare a private snapshot;
  * publication and replacement run under the owning network fabric lock. */
 struct md_network_filter;
+enum { MD_FILTER_OBJECT_MAX=256, MD_FILTER_RULE_MAX=1024, MD_FILTER_ELEMENT_MAX=1024 };
+enum { MD_FILTER_DEPTH_MAX=16 };
+/* Indices refer to one snapshot until the selected objects are removed. */
+struct md_filter_selection { uint64_t bits[(MD_FILTER_RULE_MAX+63)/64]; };
+_Static_assert(MD_FILTER_RULE_MAX>=MD_FILTER_OBJECT_MAX && MD_FILTER_RULE_MAX>=MD_FILTER_ELEMENT_MAX,
+    "filter selection capacity");
+static inline void md_filter_select(struct md_filter_selection *s,size_t i) {
+    s->bits[i/64]|=UINT64_C(1)<<(i%64);
+}
 struct md_network_filter_table {
     uint64_t handle;
     unsigned family;
@@ -75,6 +84,12 @@ struct md_filter_expression {
 static inline int md_filter_set_expression(const struct md_filter_expression *e) {
     return e->code==MD_FILTER_LOOKUP || e->code==MD_FILTER_VERDICT_MAP || e->code==MD_FILTER_DATA_MAP;
 }
+/* The logical packet exposes the fixed IP header for its actual family.
+ * An inet table can contain payload expressions for either family. */
+static inline int md_filter_ip_header_fits(const struct md_filter_expression *e,unsigned family) {
+    unsigned length=family==AF_INET6 ? 40 : 20;
+    return e->aux<length && e->size<=length-e->aux;
+}
 struct md_filter_chain {
     uint64_t table, handle;
     uint32_t id;
@@ -82,6 +97,7 @@ struct md_filter_chain {
     int hook, priority, nat, reroute;
     unsigned policy;
     unsigned counters;
+    unsigned publication; /* Reachable from a DNAT hook in this generation. */
     struct md_filter_counter counter;
     size_t userdata_size;
     unsigned char userdata[256];
@@ -145,8 +161,13 @@ struct md_filter_rewrite {
     int priority;
 };
 struct md_filter_port { struct md_ip_address address; uint16_t port; unsigned protocol; };
+struct md_filter_plan {
+    unsigned mediated_hooks;
+    unsigned has_dnat;
+};
 struct md_network_filter {
     uint32_t generation;
+    struct md_filter_plan plan[2]; /* IPv4, IPv6 */
     uint64_t next_handle;
     struct md_network_filter_table *tables;
     size_t count, capacity;
@@ -163,18 +184,21 @@ struct md_network_filter *md_network_filter_copy(const struct md_network_filter 
 void md_network_filter_free(struct md_network_filter *);
 struct md_network_filter_table *md_network_filter_find(struct md_network_filter *,unsigned,const char *,uint64_t);
 int md_network_filter_add(struct md_network_filter *,unsigned,const char *,const void *,size_t);
-void md_network_filter_delete(struct md_network_filter *,unsigned,const char *,uint64_t);
+void md_filter_tables_delete(struct md_network_filter *,const struct md_filter_selection *);
 int md_filter_reserve(void **,size_t *,size_t,size_t,size_t);
 struct md_filter_chain *md_filter_chain_find(struct md_network_filter *,uint64_t,const char *,uint64_t,uint32_t);
 struct md_filter_set *md_filter_set_find(struct md_network_filter *,uint64_t,const char *,uint64_t,uint32_t);
-size_t md_filter_set_position(const struct md_filter_set *,const void *,unsigned end);
+int md_filter_set_put(struct md_filter_set *,const struct md_filter_element *,int replace);
+int md_filter_element_select(const struct md_filter_set *,const struct md_filter_element *,struct md_filter_selection *);
+void md_filter_elements_delete(struct md_filter_set *,const struct md_filter_selection *);
 const struct md_filter_element *md_filter_set_lookup(const struct md_filter_set *,const void *);
-void md_filter_rule_delete(struct md_network_filter *,size_t);
-void md_filter_chain_delete(struct md_network_filter *,size_t);
-void md_filter_set_delete(struct md_network_filter *,size_t);
-int md_filter_validate(const struct md_network_filter *);
-size_t md_filter_verdict_count(const struct md_network_filter *,const struct md_filter_expression *);
-struct md_filter_verdict md_filter_verdict_at(const struct md_network_filter *,const struct md_filter_expression *,size_t);
+void md_filter_rules_delete(struct md_network_filter *,const struct md_filter_selection *);
+void md_filter_chains_delete(struct md_network_filter *,const struct md_filter_selection *);
+void md_filter_sets_delete(struct md_network_filter *,const struct md_filter_selection *);
+int md_filter_set_referenced(const struct md_network_filter *,uint64_t);
+/* Validate a private candidate and derive routing and publication metadata
+ * before using it for admission or installing it in a namespace. */
+int md_filter_compile(struct md_network_filter *);
 int md_filter_evaluate(struct md_network_filter *,unsigned,struct md_filter_packet *);
 int md_filter_evaluate_transition(struct md_network_filter *,unsigned,struct md_filter_packet *,
     const struct md_filter_rewrite *,int *);

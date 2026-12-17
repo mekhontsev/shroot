@@ -20,8 +20,6 @@ int md_fd_mutation_loan(const struct md_fd_order *,long nr,const unsigned long a
         int *number,struct md_fd_loan **);
 int md_fd_mutation_prepare(struct md_fd_origins *, long nr,
         const unsigned long args[6], struct md_fd_mutation *);
-/* Linux releases a valid slot before reporting close's late IO errors. */
-int md_fd_close_committed(long result);
 int md_fd_mutation_finish(struct md_fd_mutation *, struct md_fd_origins *, long result);
 int md_fd_mutation_finish_closed(struct md_fd_mutation *,struct md_fd_origins *,long result,struct md_fd_closed *);
 int md_fd_mutation_commit(struct md_fd_mutation *,struct md_fd_origins *,long result,struct md_fd_closed *,

@@ -1,5 +1,6 @@
 #ifndef MD_FD_RANGE_H
 #define MD_FD_RANGE_H
+#include <errno.h>
 #include <stdint.h>
 #include <limits.h>
 #include <linux/close_range.h>
@@ -27,6 +28,11 @@ enum {
 };
 /* INT_MAX bounds the number of slots, not the last allocatable index. */
 static inline int md_fd_number_possible(unsigned long number) { return number<INT_MAX; }
+/* Linux releases the slot before reporting late close errors. Retire the
+ * annotation and never try the same number again in a range walk. */
+static inline int md_fd_close_committed(long result) {
+    return !result || result==-EINTR || result==-EIO || result==-ENOSPC || result==-EDQUOT;
+}
 static inline int md_range_mark_flags(unsigned flags) {
     return flags==CLOSE_RANGE_CLOEXEC || flags==(CLOSE_RANGE_CLOEXEC|CLOSE_RANGE_UNSHARE);
 }

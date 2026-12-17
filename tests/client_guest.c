@@ -193,7 +193,32 @@ static int private_loopback(void) {
     return 0;
 }
 
+static int inherited_umask(const char *value) {
+    char *end;
+    unsigned long expected = strtoul(value, &end, 8);
+    if (!*value || *end || expected > 0777) return 1;
+    /* Check creation before the first guest umask() can hide a bad launch. */
+    int fd = open("/tmp/mask-file", O_CREAT | O_EXCL | O_WRONLY, 0666);
+    struct stat file, dir;
+    if (fd < 0 || fstat(fd, &file) || close(fd) || mkdir("/tmp/mask-dir", 0777)
+            || stat("/tmp/mask-dir", &dir) || unlink("/tmp/mask-file") || rmdir("/tmp/mask-dir")) {
+        perror("guest umask fixture");
+        return 1;
+    }
+    mode_t mask = umask(0022);
+    if (mask != expected || (file.st_mode & 0777) != (0666 & ~expected)
+            || (dir.st_mode & 0777) != (0777 & ~expected)) {
+        fprintf(stderr, "expected umask %04lo, got %04o; file %04o, directory %04o\n",
+                expected, mask, file.st_mode & 0777, dir.st_mode & 0777);
+        return 1;
+    }
+    printf("PASS guest umask %04o: file %04o, directory %04o\n",
+           mask, file.st_mode & 0777, dir.st_mode & 0777);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strncmp(argv[1], "umask=", 6)) return inherited_umask(argv[1] + 6);
     if (argc==2 && !strcmp(argv[1],"private-loopback")) return private_loopback();
     if (argc==2 && !strcmp(argv[1],"offline-exec")) {
         if (unshare(CLONE_NEWNET)) { perror("private network"); return 1; }
@@ -320,9 +345,55 @@ int main(int argc, char **argv) {
         if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return 14;
         return WEXITSTATUS(status);
     }
+    if (argc==2 && !strcmp(argv[1],"-l")) {
+        const char *home=getenv("HOME"), *shell=getenv("SHELL"), *user=getenv("USER"), *logname=getenv("LOGNAME");
+        if (!home || strcmp(home,"/tmp") || !shell || strcmp(shell,"/bin/client-guest")
+                || !user || strcmp(user,"override") || !logname || strcmp(logname,"alice")) return 70;
+        char cwd[32];
+        if (!getcwd(cwd,sizeof(cwd)) || strcmp(cwd,home) || getuid()!=1000) return 71;
+        gid_t groups[2];
+        int n=getgroups(2,groups);
+        const char *selection=getenv("TEST_SELECTION");
+        if (!selection) return 74;
+        if (!strcmp(selection,"alice")) {
+            if (getgid()!=100 || n!=2 || groups[0]!=200 || groups[1]!=210) return 72;
+        } else if (strcmp(selection,"alice:17") || getgid()!=17 || n) return 73;
+        puts("PASS login: account shell, home, explicit overrides and guest groups");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "large-env")) {
+        const char *path = getenv("PATH");
+        if (!path || strcmp(path, "/first:/bin")) return 1;
+        unsigned count = 0;
+        for (char **e = environ; *e; ++e) if (!strncmp(*e, "SHROOT_VAR_", 11)) ++count;
+        if (count != 256) return 2;
+        for (unsigned i = 0; i < count; ++i) {
+            char key[24], value[16];
+            snprintf(key, sizeof(key), "SHROOT_VAR_%u", i);
+            snprintf(value, sizeof(value), "%u", i);
+            const char *actual = getenv(key);
+            if (!actual || strcmp(actual, i && i != count - 1 ? value : "last")) return 3;
+        }
+        puts("PASS guest: large environment, last override wins, prefixed PATH");
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "path")) {
         const char *path = getenv("PATH");
         return !path || strcmp(path, argv[2]) ? 40 : 0;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "resolver")) {
+        FILE *file=fopen("/etc/resolv.conf","r");
+        if (!file) { perror("guest resolver"); return 1; }
+        char line[128];
+        for (int i=2;i<argc;++i) {
+            if (!fgets(line,sizeof(line),file) || strncmp(line,"nameserver ",11)
+                    || strncmp(line+11,argv[i],strlen(argv[i])) || strcmp(line+11+strlen(argv[i]),"\n")) {
+                fprintf(stderr,"unexpected nameserver at line %d\n",i-1);
+                fclose(file); return 1;
+            }
+        }
+        int extra=fgetc(file)!=EOF || ferror(file);
+        return fclose(file) || extra;
     }
     if (argc == 3 && !strcmp(argv[1], "readonly-bind")) {
         char path[256], data[16] = {0};

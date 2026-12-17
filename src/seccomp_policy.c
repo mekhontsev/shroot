@@ -114,6 +114,7 @@ int md_seccomp_policy_capture(struct md_seccomp_policy *parent, const struct soc
     p->invariant_allow=md_seccomp_cache_build(&p->cache,&snapshot,parent ? &parent->cache : NULL);
     p->may_trace=parent && parent->may_trace;
     p->may_notify=parent && parent->may_notify;
+    p->uses_ip=parent && parent->uses_ip;
     for (unsigned i=0;i<p->count;++i) {
         if (p->code[i].code==(BPF_LD|BPF_W|BPF_ABS)
                 && (p->code[i].k==offsetof(struct seccomp_data,instruction_pointer)
@@ -131,8 +132,7 @@ int md_seccomp_policy_capture(struct md_seccomp_policy *parent, const struct soc
 int md_seccomp_policy_may_trace(const struct md_seccomp_policy *p) { return p && p->may_trace; }
 int md_seccomp_policy_may_notify(const struct md_seccomp_policy *p) { return p && p->may_notify; }
 int md_seccomp_policy_address_independent(const struct md_seccomp_policy *p) {
-    for (;p;p=p->parent) if (p->uses_ip) return 0;
-    return 1;
+    return !p || !p->uses_ip;
 }
 uint64_t md_seccomp_policy_entry_image(const struct md_seccomp_policy *p) { return p ? p->entry_image : 0; }
 int md_seccomp_policy_internal_gates(const struct md_seccomp_policy *p,

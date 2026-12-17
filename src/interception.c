@@ -77,7 +77,7 @@ extern char md_guest_exported_checkpoint[],md_enter_checkpoint[];
 extern void md_guest_dispatch_entry(void);
 extern void md_guest_exported(void);
 #include "guest_transfer.h"
-extern char md_guest_copy_begin[], md_guest_copy_end[];
+extern char md_guest_copy_begin[], md_guest_copy_end[], md_pair_stored[];
 extern char md_guest_watch_gate[], md_guest_watch_return[];
 extern char md_guest_native_return[];
 extern char md_guest_ipc_wait[];
@@ -138,6 +138,7 @@ static struct md_interception_abi abi = {
     .raw_gate = (uintptr_t)md_raw_return,
     .adapter_native_return=(uintptr_t)md_guest_native_return,
     .copy_begin = (uintptr_t)md_guest_copy_begin, .copy_end = (uintptr_t)md_guest_copy_end,
+    .pair_stored=(uintptr_t)md_pair_stored,
     .watch_gate = (uintptr_t)md_guest_watch_gate,
     .watch_return = (uintptr_t)md_guest_watch_return,
     .watch_completed = (uintptr_t)md_guest_watch_completed,
@@ -184,8 +185,9 @@ static int host_signal_install(int inherited) {
     struct sock_fprog program={code.count,code.code};
     return (int)RAW3(seccomp,SECCOMP_SET_MODE_FILTER,0,&program);
 }
-int md_interception_install(int inherited) {
+int md_interception_install(int inherited,int observe_code_writes) {
     abi.host_policy=md_app_uid_active;
+    abi.observe_code_writes=observe_code_writes;
     abi.filesystem_endpoint=!!md_files.endpoint[0];
     long result=0;
     int listener = -1, capabilities=0;
@@ -223,7 +225,10 @@ int md_interception_install(int inherited) {
         capabilities=(int)reply.capabilities;
         /* Exec inherits the installed program. Reconstruct the same routes
          * without probing again under the new image's policy. */
-        if (inherited) abi.range_fallback=capabilities&(MD_INTERCEPTION_RANGE_MARK|MD_INTERCEPTION_RANGE_ALL);
+        if (inherited) {
+            abi.range_fallback=capabilities&(MD_INTERCEPTION_RANGE_MARK|MD_INTERCEPTION_RANGE_ALL);
+            abi.observe_code_writes=!!(capabilities&MD_INTERCEPTION_CODE_WRITES);
+        }
         result=md_cooperative_routes_init(&abi);
         if (!(capabilities&MD_INTERCEPTION_COOPERATIVE)) md_cooperative_revoke();
     }

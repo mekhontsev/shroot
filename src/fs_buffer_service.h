@@ -106,6 +106,8 @@ int md_fs_buffer_invoke_status(struct md_fs_buffer_service *,pid_t,struct md_gue
     const struct md_fs_request *,struct md_fs_buffer_request **);
 /* Borrowed during completion only; NULL for mapped-buffer requests. */
 const struct md_fs_result *md_fs_buffer_status_result(const struct md_fs_buffer_request *);
+int md_fs_buffer_pair_begin(struct md_fs_buffer_service *,pid_t,struct md_guest_domain *,
+    const uint64_t cookies[2],struct md_fs_buffer_request **);
 /* Inspect an already captured descriptor without a guest buffer or another
  * file-table turn. Accepted submission owns descriptor; failure leaves it with
  * the caller. The ordinary receipt/cancellation owner retains the task context. */

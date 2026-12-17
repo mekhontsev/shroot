@@ -3,7 +3,11 @@
 #define main supervisor_program_main
 #include "../src/supervisor.c"
 #undef main
+#include <limits.h>
 #include "test_capabilities.h"
+#include "test_private_files.h"
+#include "test_fd_count.h"
+#include "test_fd_flags.h"
 #include "notification_id.h"
 #include "../src/supervisor_identity.c"
 #include "../src/supervisor_signals.c"
@@ -29,6 +33,7 @@
 #include "task_pending.h"
 #include "private_tree.h"
 #include "full_device.h"
+#include "readonly_file.h"
 
 /* Use an unallocatable Linux TID when a simulated task can reach a real
  * kernel lookup. Tests of real process access use an owned task instead. */
@@ -54,14 +59,18 @@ static void statistics_record_boundary(void) {
 static void stopped_call_context(void) {
     const unsigned stops[]={PTRACE_SYSCALL_INFO_ENTRY,PTRACE_SYSCALL_INFO_SECCOMP};
     for (unsigned i=0;i<sizeof(stops)/sizeof(*stops);++i) {
-        struct user_pt_regs regs={.pc=0x1004,.regs={7,[8]=SYS_getpid}};
+        struct user_pt_regs regs={.pc=0x1004,.regs={7,[2]=42,[8]=SYS_getpid}};
         struct ptrace_syscall_info info={.op=stops[i],
             .arch=AUDIT_ARCH_AARCH64,.instruction_pointer=regs.pc};
         info.entry.nr=SYS_getpgid; info.entry.args[0]=23;
         struct seccomp_data execution=syscall_stopped(&regs,&info),policy=syscall_policy(&regs,&info);
-        assert(execution.nr==SYS_getpgid && execution.args[0]==7);
-        assert(policy.nr==SYS_getpgid && policy.args[0]==23);
+        assert(execution.nr==SYS_getpgid && execution.args[0]==7 && execution.args[2]==42);
+        assert(policy.nr==SYS_getpgid && policy.args[0]==23 && policy.args[2]==42);
         regs.pc+=4;
+        policy=syscall_policy(&regs,&info);
+        assert(policy.nr==SYS_getpid && policy.args[0]==7);
+        regs.pc=info.instruction_pointer;
+        info.op=PTRACE_SYSCALL_INFO_EXIT;
         policy=syscall_policy(&regs,&info);
         assert(policy.nr==SYS_getpid && policy.args[0]==7);
     }
@@ -87,20 +96,37 @@ static void proc_call_context(void) {
 }
 
 static void filesystem_control_metadata(void) {
+    struct md_filesystem fs={0};
+    struct md_fs_anchor *origin=NULL;
+    struct md_fs_result backing={.fd=memfd_create("control-metadata",MFD_CLOEXEC)};
+    assert(backing.fd>=0);
+    md_view_capture(&fs,NULL,NULL,&backing,&(struct md_fs_output){.origin=&origin});
+    assert(!backing.error && origin);
+    struct md_control_file image=md_readonly_file_new(backing.fd);
+    assert(image.ops && !close(backing.fd));
     struct stat st={.st_mode=S_IFCHR|0666};
-    struct md_control_file control=md_full_device_new(&st,NULL); assert(control.ops);
+    struct md_control_file control=md_full_device_new(&st,origin); assert(control.ops);
+    md_fs_anchor_release(origin);
     struct md_identity identity={0};
     struct md_control_opener opener={.identity=&identity};
     for (unsigned path=0;path<2;++path) {
         struct md_proc_file *file=md_proc_file_open_control(control.ops,control.context,&opener,
             path ? O_PATH : O_RDWR); assert(file);
+        assert(md_proc_file_origin(file)==origin);
         struct md_control_file selected=control;
         assert(!control_file_query(md_proc_file_object(file),MD_FS_FSTAT,&selected));
         assert(!selected.ops && !selected.context);
         assert(control_file_query(md_proc_file_object(file),MD_FS_FDINFO,&selected)==1);
         assert(selected.ops==control.ops && selected.context==control.context);
         md_proc_file_release(file);
+        /* An anonymous reader of the same backing has no filesystem placement. */
+        file=md_proc_file_open_control(image.ops,image.context,&opener,path ? O_PATH : O_RDONLY);
+        assert(file && !md_proc_file_origin(file));
+        assert(control_file_query(md_proc_file_object(file),MD_FS_FSTAT,&selected)==1);
+        assert(selected.ops==image.ops && selected.context==image.context);
+        md_proc_file_release(file);
     }
+    md_control_file_release(image);
     md_control_file_release(control);
     puts("PASS filesystem device metadata: inode-owned stat, retained IO and descriptor information");
 }
@@ -752,6 +778,47 @@ static void private_wait_selection(void) {
     md_debugger_destroy(d);
     puts("PASS private-child wait selection: native admission, exact candidates, ECHILD and event-driven retry");
 }
+static unsigned wait_observation_reaped;
+static void wait_observation_reap(pid_t observer,pid_t child,int native_wait) {
+    assert(observer==getpid() && child==1 && native_wait);
+    ++wait_observation_reaped;
+}
+static void private_wait_observation(void) {
+    struct md_debugger_host host={.wait_children=wait_test_children,.complete=wait_test_complete,
+        .wait=wait_test_run,.wait_admit=wait_test_admit,.reaped=wait_observation_reap};
+    size_t size=(size_t)getpagesize();
+    siginfo_t *output=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(output!=MAP_FAILED);
+    for (unsigned variant=0;variant<4;++variant) for (unsigned nonblock=0;nonblock<2;++nonblock)
+            for (unsigned nowait=0;nowait<2;++nowait) {
+        struct md_debugger *d=md_debugger_create(&host); assert(d);
+        struct seccomp_data call={.nr=SYS_waitid,.args={P_ALL,0,(uintptr_t)output,
+            WEXITED|(nonblock ? WNOHANG : 0)|(nowait ? WNOWAIT : 0)}};
+        wait_test_hidden=1; wait_test_last=2; wait_test_done=0;
+        wait_observation_reaped=0;
+        assert(md_debugger_call(d,getpid(),call)==MD_DEBUG_CALL_HANDLED);
+        assert(wait_test_action==MD_DEBUG_WAIT_PROBE && wait_test_probe.args[1]==1);
+        union md_process_wait result={.info={.si_signo=SIGCHLD,.si_code=CLD_EXITED}};
+        result.info.si_pid=1; result.info.si_status=7;
+        *output=result.info;
+        /* Native completion has consumed child 1. A peer can revoke the
+         * output page before the coordinator reads or translates that result. */
+        int protection=variant==3 ? PROT_READ|PROT_WRITE : variant==2 ? PROT_READ : PROT_NONE;
+        assert(!mprotect(output,size,protection));
+        md_debugger_wait_complete(d,getpid(),0,variant==1 ? &result : NULL);
+        long expected=variant==3 ? 0 : -EFAULT;
+        assert(wait_test_done==1 && wait_test_result==expected);
+        assert(wait_observation_reaped==(!nowait && variant!=0));
+        assert(wait_test_action==MD_DEBUG_WAIT_PROBE && wait_test_probe.args[1]==1);
+        assert(!__real_md_debugger_active(d));
+        md_debugger_wait_resumed(d,getpid(),0);
+        assert(wait_test_done==1 && wait_test_result==expected);
+        assert(!mprotect(output,size,PROT_READ|PROT_WRITE));
+        md_debugger_destroy(d);
+    }
+    assert(!munmap(output,size));
+    puts("PASS waitid result custody: unreadable output and failed translation complete once without probing another child");
+}
 static unsigned group_listen_wakes;
 static pid_t group_listen_group(pid_t pid) { return pid; }
 static pid_t group_listen_parent(pid_t pid) { assert(pid==1); return 123; }
@@ -865,8 +932,34 @@ static void parked_checkpoint_ownership(void) {
     assert(task_checkpoint_borrow(&t,&owned)==-EBUSY && !owned);
     md_task_checkpoint_restore(&checkpoints,t.pid);
     md_task_signal_control_dispose(&owner.control);
+
+    /* A table owner can need a stopped peer before that peer's signalfd
+     * read gets its turn. The read already owns the suspended decoder. */
+    struct md_fd_order preceding={0};
+    t.resources.files=md_fd_origins_new(); assert(t.resources.files);
+    t.phase=SIGNAL_CONTROL; t.ready=t.born=t.initial_stop=t.kernel_stopped=1;
+    assert(md_fd_order_begin(t.resources.files,&preceding,NULL)==1 && !md_fd_order_start(&preceding));
+    assert(!md_task_checkpoint_suspend(&checkpoints,t.pid));
+    request=(struct seccomp_data){.nr=SYS_read,.args={3,(uintptr_t)&page,sizeof(page)}};
+    assert(md_task_signal_descriptor_begin(&owner.control,parked_checkpoint_trace,t.pid,&regs,&request,
+        0x1000,0x1004,NULL,&t.signals.host_blocked,NULL,NULL,scratch,(uintptr_t)scratch,sizeof(scratch))
+        ==MD_SIGNAL_FD_ACQUIRE);
+    owner.started=owner.descriptor_admission=1;
+    assert(!md_fd_order_begin(t.resources.files,&owner.files,NULL));
+    assert(!signal_control_parked(&t) && task_action_borrowable(&t,NULL));
+    assert(!task_checkpoint_borrow(&t,&owned) && !owned);
+    assert(md_task_checkpoint_suspend(&checkpoints,t.pid)==-EBUSY);
+    assert(!md_fd_order_complete(&preceding) && !md_fd_order_start(&owner.files));
+    owner.descriptor_admission=0;
+    assert(!task_action_borrowable(&t,NULL));
+    assert(task_checkpoint_borrow(&t,&owned)==-EBUSY && !owned);
+    assert(md_task_signal_descriptor_admit(&owner.control,NULL)==MD_SIGNAL_FD_RELEASE);
+    assert(!md_fd_order_complete(&owner.files));
+    md_task_checkpoint_restore(&checkpoints,t.pid);
+    md_task_signal_control_dispose(&owner.control);
+    md_fd_origins_release(t.resources.files);
     md_task_checkpoints_clear(&checkpoints); checkpoints=saved;
-    puts("PASS checkpoint borrowing: parked signal owner retained, other double ownership rejected");
+    puts("PASS checkpoint borrowing: parked signal and queued signalfd owners retained, double ownership rejected");
 }
 static long borrowed_trace(int request,pid_t pid,void *address,void *data) {
     assert(pid==123);
@@ -1199,7 +1292,7 @@ static void native_terminal_journal(void) {
     const unsigned starts[]={MD_NATIVE_READY,MD_NATIVE_RUNNING,MD_NATIVE_DONE,MD_NATIVE_DONE};
     for (unsigned i=0;i<4;++i) for (unsigned stop_first=0;stop_first<2;++stop_first) {
         struct md_entry_channel channel={.call.reserved=MD_ENTRY_EFFECT_DONE};
-        md_broker_entry_effect(broker,&channel,SYS_close,(uint64_t[6]){7});
+        md_broker_entry_effect(&channel,SYS_close,(uint64_t[6]){7},1);
         t.entry.control=&channel; t.entry.effect=collect_native_receipt; t.entry.waiting=1;
         const int cancelled=i<2;
         const long expected=i==3 ? 0 : -EINTR;
@@ -1992,7 +2085,9 @@ static void debugger_delivery_mask(void) {
         assert(!kill(pid,SIGKILL));
         assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status));
         uint64_t saved=t.signals.delivery.mask; mask=0;
+        t.signals.wait_view=(struct md_signal_wait_view){.active=1,.saved=original};
         assert(debugger_signal_mask(pid,1,&mask)==-ESRCH);
+        assert(t.signals.wait_view.active && t.signals.wait_view.saved==original);
         assert(t.signals.delivery.mask==saved && t.signals.host_blocked==1);
         md_signal_delivery_clear(&t.signals.delivery);
         thread_index[(unsigned)pid%THREAD_BUCKETS]=NULL;
@@ -2175,15 +2270,77 @@ static void filter_birth_order(void) {
         struct user_pt_regs registers={0}; registers.regs[8]=numbers[i];
         struct seccomp_data call=syscall_description(&registers);
         fd_begin(&t,&call,&registers,MD_INTERCEPT_FD);
-        assert(md_resource_order_state(&t.descriptors.policy_order)==MD_RESOURCE_ORDER_QUEUED);
+        assert(md_resource_order_state(&t.descriptors.image_order)==MD_RESOURCE_ORDER_QUEUED);
         assert(!t.descriptors.order.table && !debugger_at_boundary(&t) && !entry_fence_boundary(&t));
         assert(!memcmp(&t.descriptors.registers,&registers,sizeof(registers)));
         fd_discard(&t);
-        assert(!t.descriptors.policy_order.queue && debugger_at_boundary(&t));
+        assert(!t.descriptors.image_order.queue && debugger_at_boundary(&t));
         assert(!md_resource_order_complete(&install));
         md_fd_origins_release(t.resources.files); md_memory_release(t.memory);
     }
     puts("PASS filter/birth ordering: clone, clone3 and exec wait before FD ownership; cancellation releases the exact turn");
+}
+static void fork_mapping_order(void) {
+    /* Hold the FD table so that no real clone can run. Test both publication
+     * orders in an address space with no optional read-only or policy view. */
+    for (int clone3=0;clone3<=1;++clone3) for (int share=0;share<=1;++share)
+        for (int first=0;first<=1;++first) {
+        struct thread t={.pid=123,.phase=IDLE,.memory=md_memory_new(),.resources.files=md_fd_origins_new()};
+        assert(t.memory && t.resources.files);
+        struct md_interception_memory *peer=md_memory_fork(t.memory,1);
+        assert(peer && !md_memory_readonly_buffers(peer) && !md_memory_has_policy(peer));
+        struct md_fd_order held={0};
+        assert(md_fd_order_begin(t.resources.files,&held,NULL)==1 && !md_fd_order_start(&held));
+        struct md_resource_order map={0};
+        if (first) assert(md_memory_order_begin(peer,&map,NULL)==1 && !md_resource_order_start(&map));
+        t.process_op.cloning=share ? CLONE_VM : 0;
+        struct user_pt_regs regs={.regs={[8]=clone3 ? SYS_clone3 : SYS_clone}};
+        struct seccomp_data call=syscall_description(&regs);
+        fd_begin(&t,&call,&regs,MD_INTERCEPT_FD);
+        if (!first) assert(md_memory_order_begin(peer,&map,NULL)==share);
+        assert(!!t.descriptors.order.table==(!first || share));
+        if (first) {
+            assert(!md_resource_order_complete(&map));
+            fd_start(&t);
+            assert(t.descriptors.order.table);
+        }
+        assert(md_fd_order_state(&t.descriptors.order)==MD_RESOURCE_ORDER_QUEUED);
+        fd_discard(&t);
+        if (!first) {
+            assert(md_resource_order_state(&map)==MD_RESOURCE_ORDER_READY);
+            assert(!md_resource_order_release(&map));
+        }
+        assert(!md_fd_order_complete(&held));
+        md_memory_release(peer); md_memory_release(t.memory); md_fd_origins_release(t.resources.files);
+    }
+    puts("PASS private birth orders address-space publication without a policy view; CLONE_VM shares it directly");
+}
+static void filter_preflight_order(void) {
+    for (unsigned cancel=0;cancel<2;++cancel) {
+        struct thread t={.pid=123,.phase=FILTER_CAPTURE,.memory=md_memory_new()};
+        assert(t.memory);
+        struct md_resource_order previous={0};
+        assert(md_memory_order_begin(t.memory,&previous,NULL)==1);
+        assert(!md_resource_order_start(&previous));
+        t.seccomp.install=calloc(1,sizeof(*t.seccomp.install)); assert(t.seccomp.install);
+        t.seccomp.install->source=-1;
+        assert(!md_memory_order_begin(t.memory,&t.seccomp.install->memory,NULL));
+        filter_install_progress(&t);
+        assert(!t.seccomp.preflight && !t.memory_op.buffer_mapping);
+        assert(md_resource_order_state(&t.seccomp.install->memory)==MD_RESOURCE_ORDER_QUEUED);
+        if (cancel) {
+            filter_install_discard(&t);
+            assert(md_resource_order_state(&previous)==MD_RESOURCE_ORDER_RUNNING);
+            assert(!md_resource_order_complete(&previous));
+        } else {
+            assert(!md_resource_order_complete(&previous));
+            assert(md_resource_order_state(&t.seccomp.install->memory)==MD_RESOURCE_ORDER_READY);
+            filter_install_discard(&t);
+        }
+        assert(!t.seccomp.install && !t.seccomp.preflight);
+        md_memory_release(t.memory);
+    }
+    puts("PASS filter preflight: immutable-buffer preparation waits for memory ownership; cancellation releases its turn");
 }
 static struct md_resource_order filter_replay_waiter;
 static long filter_replay_trace(int request,pid_t pid,void *address,void *data) {
@@ -2495,6 +2652,36 @@ static void memory_observation_routes(void) {
     md_memory_release(t.memory);
     puts("PASS compact memory routes: original/known/cold alias, exact operands, no private stack, retired gate, filter or debugger");
 }
+static void stopped_path_admission(void) {
+    struct thread t={.endpoint="fixture"};
+    const struct { int nr; unsigned operation; } mutations[]={
+        {SYS_unlinkat,MD_FS_UNLINK},{SYS_mkdirat,MD_FS_MKDIR},{SYS_linkat,MD_FS_LINK},
+        {SYS_renameat,MD_FS_RENAME},{SYS_renameat2,MD_FS_RENAME}
+    };
+    int filtered=launch_kernel_filtered, original=launch_original_entry;
+    for (int host=0;host<=1;++host) for (int base=0;base<=host;++base) {
+        launch_kernel_filtered=host;
+        launch_original_entry=base;
+        for (unsigned i=0;i<sizeof(mutations)/sizeof(*mutations);++i) {
+            t.execution.request.nr=mutations[i].nr;
+            assert(direct_path_operation(&t)==mutations[i].operation);
+            t.seccomp.guest_filter_count=1;
+            assert(!direct_path_operation(&t));
+            t.seccomp.guest_filter_count=0; t.debug.step_call=1;
+            assert(!direct_path_operation(&t));
+            t.debug.step_call=0;
+        }
+        t.execution.request.nr=SYS_openat;
+        assert(direct_path_operation(&t)==(host ? 0 : MD_FS_OPEN));
+        t.seccomp.guest_filter_count=1;
+        assert(!direct_path_operation(&t));
+        t.seccomp.guest_filter_count=0;
+        t.execution.request.nr=SYS_newfstatat;
+        assert(!direct_path_operation(&t));
+    }
+    launch_kernel_filtered=filtered; launch_original_entry=original;
+}
+
 static void machine_context_admission(void) {
     struct thread t={.pid=123,.entered=1,.memory=md_memory_new()}; assert(t.memory);
     struct ptrace_syscall_info info={.op=PTRACE_SYSCALL_INFO_SECCOMP,
@@ -2543,33 +2730,40 @@ static void machine_context_admission(void) {
     struct sock_fprog program={1,code};
     assert(!md_seccomp_policy_capture(NULL,&program,&t.seccomp.policy));
     assert(!machine_discovery(&t));
-    assert(!md_seccomp_policy_bind_entry(t.seccomp.policy,r->image,NULL,0));
+    struct md_seccomp_gate gates[FILTER_SERVICE_GATES];
+    filter_service_gates(gates);
+    assert(!md_seccomp_policy_bind_entry(t.seccomp.policy,r->image,gates,FILTER_SERVICE_GATES));
     assert(!machine_discovery(&t));
     struct md_interception_buffers *pool=NULL;
     assert(!md_buffers_create_readonly(1,128,&pool));
     assert(!md_memory_snapshot_publish(t.memory,md_seccomp_policy_identity(t.seccomp.policy),pool,0x200000));
     assert(machine_discovery(&t));
-    /* A captured guest ALLOW chain says nothing about an opaque parent. */
+    /* Host policy still checks the carrier; the guest gate is independent
+     * of both launch entry mode and inherited host filtering. */
     t.execution.request.nr=SYS_openat;
-    assert(filter_chain_captured(&t) && !buffer_result_needs_replay(&t,0));
+    assert(guest_service_gates_bound(&t) && !buffer_result_needs_replay(&t,0));
     machine_entry_requested=0;
-    assert(!machine_entry_admitted() && !machine_discovery(&t) && filter_chain_captured(&t));
+    assert(!machine_entry_admitted() && !machine_discovery(&t) && guest_service_gates_bound(&t));
     machine_entry_requested=1;
     launch_kernel_filtered=1;
     launch_original_entry=1;
-    assert(effective_filter(&t) && !filter_chain_captured(&t) && !machine_discovery(&t));
-    assert(ipc_guest_requires_channel(&t));
+    assert(effective_filter(&t) && guest_service_gates_bound(&t) && !machine_discovery(&t));
+    assert(ipc_requires_broker(&t));
+    assert(!buffer_result_needs_replay(&t,0));
+    struct md_seccomp_policy *bound=t.seccomp.policy;
+    t.seccomp.policy=NULL;
     assert(buffer_result_needs_replay(&t,0) && !buffer_result_needs_replay(&t,1));
     t.execution.request.nr=SYS_getuid;
     assert(!buffer_result_needs_replay(&t,0));
     t.seccomp.guest_filter_count=0;
     assert(effective_filter(&t) && !machine_discovery(&t));
-    assert(!ipc_guest_requires_channel(&t));
+    assert(!ipc_requires_broker(&t));
     launch_original_entry=0;
-    assert(effective_filter(&t) && machine_discovery(&t) && !filter_chain_captured(&t));
+    assert(effective_filter(&t) && machine_discovery(&t) && !guest_service_gates_bound(&t));
     launch_kernel_filtered=0;
     assert(!effective_filter(&t));
     t.seccomp.guest_filter_count=1;
+    t.seccomp.policy=bound;
     assert(machine_discovery(&t));
     const long mapping_calls[]={SYS_mmap,SYS_munmap,SYS_mprotect,SYS_mremap};
     for (unsigned i=0;i<sizeof(mapping_calls)/sizeof(*mapping_calls);++i) {
@@ -2915,6 +3109,39 @@ static void udp_connect_immediate(void) {
     md_identity_release(&identity); md_network_namespace_release(space);
     puts("PASS UDP connect: immediate IPv4/IPv6 connect, reconnect and AF_UNSPEC on blocking and nonblocking sockets");
 }
+static void inet_send_custody(void) {
+    int pair[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
+    int slot=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0); assert(slot>=0);
+    struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    socklen_t length=sizeof(address);
+    assert(!bind(slot,(void *)&address,length) && !getsockname(slot,(void *)&address,&length));
+    assert(!connect(slot,(void *)&address,length));
+    struct md_received_fds *fds=NULL;
+    assert(!md_received_fds_reserve(&fds,1));
+    fds->fds[0]=dup(slot); assert(fds->fds[0]>=0); fds->count=1;
+    assert(dup2(pair[0],slot)==slot);
+    struct md_ipc_io_message *io=calloc(1,sizeof(*io)); assert(io);
+    io->size=1; io->data[0]='i'; io->control_size=MD_CMSG_SPACE(sizeof(int));
+    struct md_cmsghdr *h=(void *)io->control;
+    *h=(struct md_cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,.cmsg_len=MD_CMSG_LEN(sizeof(int))};
+    memcpy(MD_CMSG_DATA(h),&slot,sizeof(slot));
+    struct md_network_io network={.number=SYS_sendmsg,.args={slot,0,MSG_DONTWAIT}};
+    struct md_ipc_io op={0};
+    long result;
+    assert(!md_network_io_progress(&network,&op,&fds,io,&result) && result==1);
+    char byte;
+    assert(recv(fds->fds[0],&byte,1,MSG_DONTWAIT)==1 && byte=='i');
+    md_network_io_release(&network,&op); md_ipc_io_release(&op);
+    /* A stale family hint can never turn an acquired Unix socket into an
+     * IP carrier. Reject it before the kernel can interpret the cmsg. */
+    assert(dup2(slot,fds->fds[0])==fds->fds[0]);
+    network=(struct md_network_io){.number=SYS_sendmsg,.args={slot,0,MSG_DONTWAIT}};
+    assert(!md_network_io_progress(&network,&op,&fds,io,&result) && result==-EBADF);
+    assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    md_network_io_release(&network,&op); md_ipc_io_release(&op);
+    md_received_fds_release(fds); free(io); close(slot); close(pair[0]); close(pair[1]);
+    puts("PASS native IP send: captured socket survives slot reuse and rejects stale family hints");
+}
 static void socket_control_lengths(void) {
     const int families[]={AF_INET,AF_INET6};
     struct md_network_namespace *space=md_network_namespace_new(NULL,MD_NETWORK_ROUTED); assert(space);
@@ -2995,7 +3222,7 @@ static void native_capture_retained(void) {
     struct md_received_fds *received=NULL;
     int result=md_fd_capture_native(child,&process,&file,1,&received);
     assert(result==0 || result==1);
-    assert(process>=0 && (fcntl(process,F_GETFD)&FD_CLOEXEC));
+    assert(process>=0 && fcntl(process,F_GETFD)==FD_CLOEXEC);
     int handle=process, native=result==1;
     if (native) assert(read(received->fds[0],&byte,1)==1 && byte=='a');
     md_received_fds_release(received); received=NULL;
@@ -3064,7 +3291,7 @@ static void native_capture_owner(void) {
     for (unsigned i=0;i<2;++i) {
         struct thread *t=thread(getpid());
         assert(t->descriptor_process==-1);
-        t->descriptor_process=md_task_pidfd_open(getpid(),NULL);
+        t->descriptor_process=md_task_pidfd_open(getpid());
         assert(t->descriptor_process>=0);
         int handle=t->descriptor_process;
         release_thread(t);
@@ -3285,7 +3512,7 @@ static void readiness_admission_order(void) {
     struct md_fd_selector *group=md_fd_selector_new();
     struct md_control_epoll *queue=md_control_epoll_new();
     assert(files && group && queue);
-    struct readiness_owner prior={.loans={{.number=-1},{.number=-1}}},activation={0};
+    struct readiness_owner prior={0},activation={0};
     struct thread t={.pid=123,.phase=DISPATCHING,.readiness=&prior};
     t.resources.files=files; t.execution.request.args[0]=5; t.execution.request.nr=SYS_epoll_pwait;
     assert(md_fd_order_begin(files,&prior.files,NULL)==1);
@@ -3308,7 +3535,7 @@ static void readiness_admission_order(void) {
     md_control_epoll_release(queue); md_fd_selector_release(group); md_fd_origins_release(files);
     puts("PASS supervisor readiness: earlier table turn drains during cold admission");
 }
-static void readiness_deferred_peer(void) {
+static void readiness_deferred_peer_case(enum phase phase,int direct) {
     int saved_fd=fd_ready;
     fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     assert(fd_ready>=0 && !threads);
@@ -3349,8 +3576,11 @@ static void readiness_deferred_peer(void) {
     task_action_discard(&t); retry_clear(&t,RETRY_TASK_ACTION);
     policy_installer=NULL;
     t.descriptors.selector=NULL; t.entry.execution=NULL;
-    /* A peer is already in its adapter. It must install before returning
-     * to the guest, but its file operation may need the held table first. */
+    /* A peer's completed open may still need the very table held by
+     * admission. Only a guaranteed return can carry this obligation. */
+    peer.phase=phase;
+    peer.fs.direct=direct;
+    if (phase!=DISPATCHING || direct) peer.entry.execution=NULL;
     readiness_start(&t);
     assert(!t.action && peer.descriptors.deferred_selector);
     assert(md_fd_selector_has(peer.descriptors.deferred_selector,MD_FD_SELECTOR_EPOLL,4)==1);
@@ -3362,10 +3592,20 @@ static void readiness_deferred_peer(void) {
     md_fd_selector_release(peer.descriptors.deferred_selector);
     md_fd_selector_release(group); md_fd_origins_release(files); md_control_epoll_release(queue);
     close(fd_ready); fd_ready=saved_fd;
-    puts("PASS readiness admission: pending guest receipt protects peer without claiming an installed selector");
+}
+static void readiness_deferred_peer(void) {
+    readiness_deferred_peer_case(DISPATCHING,DIRECT_NONE);
+    readiness_deferred_peer_case(RESULT_REPLAY_EXIT,DIRECT_NONE);
+    readiness_deferred_peer_case(DISPATCHING,DIRECT_ADMIT);
+    struct thread peer={.phase=DISPATCHING};
+    peer.descriptors.selector=md_fd_selector_new();
+    assert(peer.descriptors.selector && !selector_peer_ready(&peer,MD_FD_SELECTOR_EPOLL,4));
+    assert(!peer.descriptors.deferred_selector);
+    md_fd_selector_release(peer.descriptors.selector);
+    puts("PASS readiness admission: adapter receipts and FD publication exits own deferred coverage");
 }
 static void readiness_private_capture_receipt(void) {
-    struct readiness_owner o={.loans={{.number=-1},{.number=-1}},.continuation={.pc=0x1004}};
+    struct readiness_owner o={.continuation={.pc=0x1004}};
     struct thread t={.pid=123,.phase=DISPATCHING,.readiness=&o};
     t.fs.registers=(struct user_pt_regs){.pc=0x2004,.regs={MD_BUFFER_EPOLL_CAPTURE_SENT}};
     thread_index[t.pid%THREAD_BUCKETS]=&t;
@@ -3442,12 +3682,144 @@ static void readiness_wait_retirement(void) {
     close(socket_events); socket_events=previous;
     puts("PASS readiness retirement: unwatch precedes helper event closure after completion or cancellation");
 }
+static void handshake_waits(void) {
+    enum { REPLACED, RESET, REFUSED, CONNECTED, CANCEL };
+    unsigned before=md_test_open_fds();
+    int saved=socket_events;
+    socket_events=epoll_create1(EPOLL_CLOEXEC); assert(socket_events>=0);
+    struct md_network_namespace *space=md_network_namespace_new(NULL,MD_NETWORK_ROUTED); assert(space);
+    struct md_ipc_io_message *message=calloc(1,sizeof(*message)); assert(message);
+    struct md_inet_address peer={.ip=md_ip_loopback(AF_INET),.port=12345};
+    assert(!md_inet_encode(&peer,0,&message->address,&message->address_size));
+    for (int step=REPLACED;step<=CANCEL;++step) {
+        struct receive_owner *in=calloc(1,sizeof(*in)); assert(in);
+        assert(!md_received_fds_reserve(&in->received,1));
+        struct md_fd_object *tcp;
+        assert(!md_network_endpoint_open(space,0,AF_INET,SOCK_STREAM,0,&tcp,&in->received->fds[0]));
+        in->received->count=1;
+        int fd=in->received->fds[0];
+        assert(!md_network_endpoint_connect_begin(tcp));
+        /* Drive the actual post-carrier transition, holding upstream completion
+         * until the supervisor has installed its watch. */
+        struct thread t={.pid=123,.io.receive=in};
+        in->network=(struct md_network_io){.number=SYS_connect,.started=1,.endpoint=md_fd_object_retain(tcp)};
+        in->io=(struct md_ipc_io){.initialized=1,.native_ready=1,.deadline=INT64_MAX};
+        long result=-1;
+        assert(md_network_io_progress(&in->network,&in->io,&in->received,message,&result)==1);
+        assert(!in->io.job.started);
+        assert(!socket_watch(&t));
+        struct epoll_event event;
+        assert(!epoll_wait(socket_events,&event,1,0));
+        if (step==CANCEL) {
+            receive_release(in);
+            assert(md_network_endpoint_connect_result(tcp,NULL)==-EINPROGRESS);
+            md_network_endpoint_connect_complete(tcp,0);
+        } else {
+            if (step==RESET || step==REPLACED) {
+                struct sockaddr reset={.sa_family=AF_UNSPEC};
+                assert(!md_network_endpoint_connected(tcp,fd,&reset,sizeof(reset)));
+            } else md_network_endpoint_connect_complete(tcp,step==REFUSED ? -ECONNREFUSED : 0);
+            /* EVENT_WAIT: delivery of the specific attempt, never a later peer. */
+            assert(epoll_wait(socket_events,&event,1,1000)==1 && event.data.u64==123);
+            if (step==REPLACED) {
+                assert(!md_network_endpoint_connect_begin(tcp));
+                md_network_endpoint_connect_complete(tcp,-ECONNREFUSED);
+            }
+            socket_unwatch(&t);
+            assert(!md_network_io_progress(&in->network,&in->io,&in->received,message,&result));
+            assert(result==(step==CONNECTED ? 0 : step==REFUSED ? -ECONNREFUSED : -ECONNABORTED));
+            int error=-1; socklen_t size=sizeof(error);
+            assert(!md_network_endpoint_sockopt(tcp,fd,NULL,0,SOL_SOCKET,SO_ERROR,&error,&size));
+            assert(error==(step==REPLACED ? ECONNREFUSED : 0));
+            receive_release(in);
+        }
+        assert(!epoll_wait(socket_events,&event,1,0));
+        md_fd_object_release(tcp);
+    }
+    md_network_namespace_release(space); free(message);
+    close(socket_events); socket_events=saved;
+    assert(md_test_open_fds()==before);
+    puts("PASS handshake ownership: disconnect, replacement SO_ERROR, refusal, success and cancelled observer");
+}
+static void readiness_poll_observers(void) {
+    struct md_network_namespace *space=md_network_namespace_new(NULL,MD_NETWORK_ROUTED); assert(space);
+    struct md_fd_origins *files=md_fd_origins_new(); assert(files);
+    struct md_fd_object *tcp[2]; int sockets[2];
+    for (int i=0;i<2;++i) {
+        assert(!md_network_endpoint_open(space,0,AF_INET,SOCK_STREAM,0,&tcp[i],&sockets[i]));
+        struct md_fd_origin_update update;
+        assert(!md_fd_origins_prepare_object(files,tcp[i],0,&update));
+        md_fd_origins_finish(&update,i);
+        assert(!md_network_endpoint_connect_begin(tcp[i]));
+    }
+    md_network_endpoint_connect_complete(tcp[0],0);
+    for (unsigned select=0;select<2;++select) {
+        struct md_poll_frame *f=calloc(1,md_poll_bytes(2)); assert(f);
+        f->total=f->count=2; f->select=select;
+        for (int i=0;i<2;++i) f->items[i]=(struct pollfd){i,POLLIN,0};
+        struct md_poll_wait *p=md_poll_wait_new(2,select);
+        assert(p && !md_poll_wait_load(p,files,f));
+        struct md_epoll_wait wait={.deadline=INT64_MAX};
+        struct md_task_call_arguments call={0};
+        long result=-1;
+        /* Initial nonblocking sample, followed by a blocking caller wait.
+         * Only the pending handshake needs a supervisor wake descriptor. */
+        for (int step=0;step<4;++step) {
+            assert(md_poll_wait_task(p,&wait,f,(uintptr_t)f,step!=0,0,NULL,&call,&result)==1);
+            assert(call.number==(select ? SYS_pselect6 : SYS_ppoll));
+            assert(md_poll_native(f)[0].fd==0 && md_poll_native(f)[1].fd==(step<2 ? -1 : 1));
+            assert(wait.blocking==(step%2));
+            if (step==1) {
+                assert(wait.job.started);
+                md_network_endpoint_connect_complete(tcp[1],0);
+                struct pollfd wake={md_ipc_io_job_event(&wait.job),POLLIN,0};
+                /* EVENT_WAIT: only the pending handshake completes the helper. */
+                assert(poll(&wake,1,1000)==1 && wake.revents==POLLIN);
+                long count;
+                assert(md_ipc_io_job_collect(&wait.job,&count) && count==1);
+            } else assert(!wait.job.started);
+        }
+        assert(wait.job.args[1]==1);
+        md_poll_native(f)[0].revents=POLLIN;
+        if (select) *(unsigned long *)(md_poll_native(f)+2)=1;
+        assert(!md_poll_wait_task(p,&wait,f,(uintptr_t)f,1,1,NULL,&call,&result));
+        assert(result==1 && !md_poll_wait_copy(p,f,0));
+        assert(f->items[0].revents==POLLIN && !f->items[1].revents);
+        md_poll_wait_free(p); free(f);
+        if (!select) {
+            struct sockaddr peer={.sa_family=AF_UNSPEC};
+            assert(!md_network_endpoint_connected(tcp[1],sockets[1],&peer,sizeof(peer)));
+            assert(!md_network_endpoint_connect_begin(tcp[1]));
+        }
+    }
+    md_fd_origins_release(files);
+    for (int i=0;i<2;++i) { close(sockets[i]); md_fd_object_release(tcp[i]); }
+    md_network_namespace_release(space);
+    puts("PASS poll/select: one pending TCP gate, native recheck and no empty observer");
+}
 static void readiness_expired_observer(void) {
+    struct md_epoll_frame frame={.timed=1,.timeout={1,17}};
+    struct md_epoll_wait prior={0};
+    assert(!md_epoll_wait_initialize(&prior,&frame,123));
+    assert(prior.deadline==1000000140);
+    frame.timeout=(struct timespec){0};
+    struct md_epoll_wait probe={0};
+    assert(!md_epoll_wait_initialize(&probe,&frame,0));
+    assert(!md_epoll_wait_remaining(&probe));
+    struct md_epoll_wait large={0};
+    frame.timeout=(struct timespec){1,17};
+    assert(!md_epoll_wait_initialize(&large,&frame,INT64_MAX-1000000020LL));
+    assert(large.deadline==INT64_MAX-3);
+    struct md_epoll_wait saturated={0};
+    assert(!md_epoll_wait_initialize(&saturated,&frame,INT64_MAX-10));
+    assert(md_epoll_wait_remaining(&saturated)==INT64_MAX);
+    struct md_epoll_wait unavailable={0};
+    assert(md_epoll_wait_initialize(&unavailable,&frame,-EIO)==-EIO);
     const long numbers[]={SYS_epoll_pwait,SYS_epoll_pwait2};
     struct md_control_epoll *queue=md_control_epoll_new(); assert(queue);
     assert(md_control_epoll_admit_begin(queue)==1 && !md_control_epoll_admit_finish(queue,1));
     for (unsigned n=0;n<2;++n) for (unsigned scalar=0;scalar<2;++scalar) for (unsigned expired=0;expired<2;++expired) {
-        struct md_epoll_wait wait={.initialized=1,.task_started=1,.blocking=1,
+        struct md_epoll_wait wait={.task_started=1,.blocking=1,
             .deadline=expired ? 0 : INT64_MAX,.scalar_timeout_only=scalar};
         struct md_epoll_frame frame={.capacity=1};
         struct md_task_call_arguments call={0};
@@ -3467,6 +3839,7 @@ static void readiness_timespec_compat(void) {
     for (unsigned scenario=0;scenario<4;++scenario) {
         struct md_epoll_wait wait={.scalar_timeout_only=1};
         struct md_epoll_frame frame={.timed=1,.timeout={120,17},.capacity=2,.output=0x4000,.masked=1,.mask=0x20};
+        assert(!md_epoll_wait_initialize(&wait,&frame,0));
         struct md_task_call_arguments call={0};
         long result=-1;
         assert(md_epoll_wait_task(&wait,NULL,&frame,address,SYS_epoll_pwait2,5,0,0,&call,&result)==1);
@@ -4044,7 +4417,7 @@ static void orphan_loan_retirement(void) {
         assert(files);
         if (ended) md_fd_loan_end(loan);
         struct task_action parent_retirement={.loan=loan,.loan_table=home,.number=14};
-        struct readiness_owner parent_wait={.loans={{.retirement=&parent_retirement,.number=14},{.number=-1}}};
+        struct readiness_owner parent_wait={.loans={{.retirement=&parent_retirement}}};
         struct thread parent_task={.pid=122,.phase=EPOLL_WAIT,.readiness=&parent_wait};
         parent_task.resources.files=home;
         if (copied && !ended) threads=&parent_task;
@@ -4559,7 +4932,7 @@ static void logical_signal_frame(void) {
         signal_frame_interrupts=signal_frame_deliveries=0;
         checkpoints.trace=signal_frame_trace; thread_index[t.pid%THREAD_BUCKETS]=&t;
         assert(signal_control_delivery(&t,SIGALRM,NULL));
-        assert(t.phase==SIGNAL_ENTRY && t.signals.control && !t.signals.control->scratch.pool
+        assert(t.phase==SIGNAL_ENTRY && t.signals.control && !t.signals.frame.scratch.pool
             && signal_query_reads==1 && signal_query_writes==blocked
             && signal_query_mask==(before|(blocked ? MD_SIGNAL_SYS_BIT : 0))
             && signal_frame_interrupts==1 && signal_frame_deliveries==1);
@@ -4589,8 +4962,8 @@ static void native_signal_entry(void) {
         owner->action=(struct md_kernel_action){.handler=0x1234,
             .mask=UINT64_C(1)<<(SIGUSR2-1),.flags=reset ? SA_RESETHAND : 0};
         assert(!md_signal_actions_commit(t.signals.actions,SIGALRM,&owner->action));
-        assert(md_memory_order_begin(t.memory,&owner->memory,NULL)==1);
-        assert(!md_resource_order_start(&owner->memory));
+        assert(md_memory_order_begin(t.memory,&t.signals.frame.memory,NULL)==1);
+        assert(!md_resource_order_start(&t.signals.frame.memory));
         fd_expected_resume=PTRACE_CONT; fd_resume_calls=0;
         checkpoints.trace=fd_resume_trace; thread_index[t.pid%THREAD_BUCKETS]=&t;
         assert(signal_control_event(&t,(PTRACE_EVENT_STOP<<16)|(SIGTRAP<<8)|0x7f));
@@ -4617,14 +4990,16 @@ static void pending_signal_wakeup(void) {
     checkpoints.trace=pending_signal_trace;
     for (unsigned state=0;state<4;++state) for (unsigned held=0;held<4;++held) {
         struct md_signal_entry packet={.pending=1};
-        struct signal_control owner={.returning=state==2,.entry_packet=state==1 ? &packet : NULL};
-        struct thread t={.pid=123,.signals.control=state ? &owner : NULL,
+        struct signal_control owner={.entry_packet=state==1 ? &packet : NULL};
+        struct thread t={.pid=123,.signals.control=state==1 || state==3 ? &owner : NULL,
             .signals.host_blocked=held==1,.kernel_stopped=held==2,.interrupt_pending=held==3};
+        if (state==1 || state==2) signal_frame_publish(&t);
         pending_signal_interrupts=0;
         assert(!signal_pending_wake(&t));
         assert(pending_signal_interrupts==(unsigned)(state!=3 && !held));
         assert(!signal_pending_wake(&t));
         assert(pending_signal_interrupts==(unsigned)(state!=3 && !held));
+        signal_frame_release(&t.signals.frame);
     }
     checkpoints.trace=checkpoint_native_trace;
     puts("PASS pending signal wake: native execution, entry/return packets, borrowed owner and duplicate suppression");
@@ -4656,6 +5031,52 @@ static void signal_wait_preparation(void) {
     }
     puts("PASS signal wait preparation: pending arrival before/after park copy cannot lose its wake");
 }
+static void signal_wait_cancellation(void) {
+    enum { QUEUED_SIGNAL, EMPTY_QUEUE, COMPLETED_WAIT, INTERNAL_WAKE, VIRTUAL_SIGNAL };
+    for (unsigned mode=QUEUED_SIGNAL;mode<=VIRTUAL_SIGNAL;++mode) {
+        struct md_signal_pending *pending=md_signal_pending_new(); assert(pending);
+        struct md_signal_wait_exchange scratch;
+        int blocked=1;
+        struct seccomp_data request={.nr=SYS_rt_sigtimedwait,.args={0x2000,0,0,8}};
+        struct md_signal_operation op;
+        uint64_t set=mode==VIRTUAL_SIGNAL ? MD_SIGNAL_SYS_BIT : UINT64_C(1)<<(SIGUSR2-1);
+        assert(!md_signal_operation_begin(&op,&request,NULL,pending,&blocked,NULL,NULL,
+            &scratch,0x1000,sizeof(scratch)));
+        assert(op.copying && op.transfer.size==sizeof(set));
+        memcpy(op.transfer.data,&set,sizeof(set));
+        assert(md_signal_operation_copy_done(&op,sizeof(set))==MD_SIGNAL_WAIT_RELEASE);
+        assert(!md_signal_operation_park(&op,0x3000));
+        assert(md_signal_operation_copy_done(&op,op.transfer.size)==MD_SIGNAL_WAIT_PARKED);
+        op.scratch=NULL; op.peer=0; op.capacity=0;
+        assert(!md_signal_operation_continue(&op));
+        assert(md_signal_operation_parked(&op) && (op.effect.flags&MD_TASK_CALL_INTERRUPTIBLE));
+        if (mode==INTERNAL_WAKE) md_signal_operation_quiesced(&op);
+        if (mode==VIRTUAL_SIGNAL) {
+            siginfo_t info={.si_signo=SIGSYS,.si_code=SI_TKILL};
+            assert(md_signal_pending_put(pending,MD_SIGNAL_PRIVATE,&info)==1);
+        }
+        int state=mode==COMPLETED_WAIT ? md_signal_operation_effect_done(&op,-EINTR)
+            : md_signal_operation_wait_cancelled(&op);
+        assert(state==MD_SIGNAL_WAIT_ACQUIRE && !op.invoking && !op.wait_native);
+        op.scratch=&scratch; op.peer=0x1000; op.capacity=sizeof(scratch);
+        state=md_signal_operation_continue(&op);
+        if (mode==INTERNAL_WAKE) assert(state==MD_SIGNAL_WAIT_RELEASE && op.wait_native);
+        else if (mode==COMPLETED_WAIT) assert(state==1 && op.result==-EINTR && !op.invoking);
+        else if (mode==VIRTUAL_SIGNAL) {
+            assert(state==MD_SIGNAL_PENDING && !op.pending_wanted);
+            assert(md_signal_operation_pending_done(&op,0,0)==1 && op.result==SIGSYS);
+            assert(!md_signal_pending_has(pending,MD_SIGNAL_PRIVATE));
+        } else {
+            assert(!state && op.invoking && op.effect.number==SYS_rt_sigtimedwait);
+            assert(!op.effect.flags && scratch.set==set && !scratch.timeout.tv_sec && !scratch.timeout.tv_nsec);
+            assert(md_signal_operation_wait_cancelled(&op)==-EINVAL);
+            assert(md_signal_operation_effect_done(&op,mode==QUEUED_SIGNAL ? SIGUSR2 : -EAGAIN)==1);
+            assert(op.result==(mode==QUEUED_SIGNAL ? SIGUSR2 : -EINTR));
+        }
+        md_signal_operation_dispose(&op); md_signal_pending_release(pending);
+    }
+    puts("PASS signal wait cancellation: one nonblocking dequeue, virtual priority, internal wake and completed EINTR");
+}
 static void signal_execution_admission(void) {
     int saved_fd=fd_ready; fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd_ready>=0);
     for (unsigned interrupted=0;interrupted<2;++interrupted) for (unsigned reset=0;reset<2;++reset) {
@@ -4665,12 +5086,11 @@ static void signal_execution_admission(void) {
         struct signal_control *owner=calloc(1,sizeof(*owner)); assert(owner);
         struct md_signal_entry packet={.pending=1};
         t.signals.control=owner; owner->signal=SIGALRM; owner->started=1;
-        owner->entry_packet=&packet; owner->entry_thread=&t;
+        owner->entry_packet=&packet;
+        signal_frame_publish(&t);
         assert(signal_entry_published(&t));
         owner->started=0; assert(!signal_entry_published(&t)); owner->started=1;
-        owner->returning=1; assert(!signal_entry_published(&t)); owner->returning=0;
         t.phase=SIGNAL_CONTROL; assert(!signal_entry_published(&t)); t.phase=SIGNAL_ENTRY;
-        owner->entry_previous=&signal_entries; signal_entries=owner;
         struct md_kernel_action action={.handler=0x1234,.flags=reset ? SA_RESETHAND : 0};
         assert(!md_signal_actions_commit(t.signals.actions,SIGALRM,&action));
         signal_entries_progress();
@@ -4679,7 +5099,6 @@ static void signal_execution_admission(void) {
         /* The handler acknowledges entry after the global scan but before its
          * syscall is admitted. No ptrace stop is needed to retire the packet. */
         atomic_store_explicit(&packet.pending,0,memory_order_release);
-        owner->returning=1; assert(!signal_entry_committed(&t)); owner->returning=0;
         signal_execution_checkpoint(&t);
         assert(!t.signals.control && t.phase==IDLE && !signal_entries);
         assert(!signal_entry_published(&t));
@@ -4705,16 +5124,20 @@ static void signal_execution_admission(void) {
         && failed.signals.wait_view.saved==MD_SIGNAL_SYS_BIT && !failed.signals.control);
     md_signal_actions_release(failed.signals.actions);
     struct thread t={.pid=123,.phase=IDLE,.memory=md_memory_new()};
-    struct signal_control *owner=calloc(1,sizeof(*owner));
-    assert(t.memory && owner);
-    t.signals.control=owner; owner->returning=1; owner->entry_thread=&t;
-    owner->entry_previous=&signal_entries; signal_entries=owner;
-    assert(md_memory_order_begin(t.memory,&owner->memory,NULL)==1);
-    assert(!md_resource_order_start(&owner->memory));
+    assert(t.memory);
+    assert(md_memory_order_begin(t.memory,&t.signals.frame.memory,NULL)==1);
+    assert(!md_resource_order_start(&t.signals.frame.memory));
+    signal_frame_publish(&t);
+    assert(!signal_entry_published(&t) && !signal_entry_committed(&t));
+    struct thread peer={.pid=124};
+    signal_frame_publish(&peer);
     struct md_resource_order next={0};
     assert(!md_memory_order_begin(t.memory,&next,NULL));
     signal_execution_checkpoint(&t);
-    assert(!t.signals.control && !signal_entries && t.phase==IDLE);
+    assert(!t.signals.control && !t.signals.frame.previous && t.phase==IDLE);
+    assert(signal_entries==&peer && !peer.signals.frame.next);
+    signal_control_discard(&peer);
+    assert(!signal_entries);
     assert(!md_resource_order_start(&next) && !md_resource_order_complete(&next));
     signal_execution_checkpoint(&t);
     md_memory_release(t.memory);
@@ -4951,6 +5374,43 @@ static void fd_shared_mutations(void) {
         md_fd_origins_release(t.resources.files);
     }
     puts("PASS shared FD mutations: typed native effects, stable admission ownership and no machine context");
+}
+static void *private_descriptor_reader(void *arg) {
+    int slot=*(const int *)arg;
+    assert(!md_test_private_fd_table());
+    unsigned before=md_test_open_fds();
+    enum { PAIRS=10 };
+    int pair[PAIRS][2];
+    for (unsigned i=0;i<PAIRS;++i) assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair[i]));
+    assert(dup3(pair[0][0],slot,O_CLOEXEC)==slot);
+    assert(md_test_open_fds()==before+2*PAIRS);
+    pid_t local=-1;
+    assert(!md_pid_descriptor_read(slot,&local));
+    pid_t leader=md_pid_descriptor_hint(getpid(),slot);
+    struct md_ipc_inherited capture={0};
+    assert(!md_ipc_inherited_capture(&capture));
+    for (unsigned i=0;i<PAIRS;++i) for (unsigned side=0;side<2;++side) {
+        struct md_ipc_socket_key key;
+        int fd=pair[i][side];
+        assert(!md_ipc_socket_identify(fd,&key));
+        unsigned matched=0;
+        for (unsigned j=0;j<capture.count;++j) matched+=key.cookie==capture.cookies[j];
+        assert(matched==1 && !close(fd));
+    }
+    md_ipc_inherited_release(&capture);
+    assert(md_test_open_fds()==before);
+    assert(!close(slot));
+    assert(!local && leader==getpid());
+    return NULL;
+}
+static void private_descriptor_table(void) {
+    int slot=(int)syscall(SYS_pidfd_open,getpid(),0);
+    assert(slot>=0);
+    pthread_t worker;
+    assert(!pthread_create(&worker,NULL,private_descriptor_reader,&slot));
+    assert(!pthread_join(worker,NULL));
+    pid_t local=0;
+    assert(!md_pid_descriptor_read(slot,&local) && local==getpid() && !close(slot));
 }
 static void pidfd_shared_birth(void) {
     for (unsigned translated=0;translated<2;++translated) for (unsigned failed=0;failed<2;++failed) {
@@ -5242,7 +5702,6 @@ static void readiness_local_duplicate(void) {
         struct md_fd_origins *files=md_fd_origins_new(); assert(files);
         struct md_entry_channel channel={0};
         struct readiness_owner *o=calloc(1,sizeof(*o)); assert(o);
-        for (unsigned n=0;n<READINESS_QUEUES;++n) o->loans[n].number=-1;
         struct thread t={.pid=123,.tgid=123,.readiness=o,.resources.files=files,.memory=md_memory_new(),
             .entry={.control=&channel,.execution=&channel}};
         assert(t.memory && !md_memory_buffers_prepare(t.memory,1,sizeof(struct md_epoll_frame),0,0));
@@ -5259,7 +5718,7 @@ static void readiness_local_duplicate(void) {
         assert(t.entry.effect==readiness_duplicate_done && !t.entry.waiting);
         assert(channel.native.number==SYS_fcntl && channel.native.args[0]==7
             && channel.native.args[1]==F_DUPFD_CLOEXEC && !channel.native.args[2]);
-        assert(o->loans[0].publication.table==files && o->loans[0].number==-1
+        assert(o->loans[0].publication.table==files && readiness_descriptor(o,READINESS_NATIVE_QUEUE)==-1
             && !o->capture.channel && !o->received && !o->loans[0].delivery.files.table);
         channel.native.result=results[i];
         atomic_store(&channel.native.state,i==3 ? MD_NATIVE_READY : MD_NATIVE_DONE);
@@ -5280,7 +5739,7 @@ static void readiness_local_duplicate(void) {
                 t.entry.effect=NULL; t.entry.control=NULL;
             } else assert(!t.entry.effect && !t.entry.control);
             assert(!o->files.table && !o->loans[0].publication.table);
-            assert(o->loans[0].number==(i ? -1 : 14) && o->native_caller==!i);
+            assert(readiness_descriptor(o,READINESS_NATIVE_QUEUE)==(i ? -1 : 14) && o->native_caller==!i);
         }
         readiness_release(&t);
         assert(!t.readiness && !t.entry.effect);
@@ -5342,6 +5801,77 @@ static void interrupted_native_io(void) {
     }
     debug_reply_outcome=MD_ENTRY_NEEDS_STOP; debug_reply_value=RESTART_SIGNAL;
     puts("PASS native IO: kernel decides interruption of unstarted IO, committed data is not retried");
+}
+
+static void freezer_write(struct md_cgroup_view *view,struct md_cgroup_namespace *ns,
+        int root,const struct thread *t,const char *name,const char *value) {
+    int fd=openat(root,name,O_PATH|O_CLOEXEC); assert(fd>=0);
+    const struct md_control_file_ops *ops;
+    void *control;
+    assert(!md_cgroup_open(view,fd,O_WRONLY,&t->identity,ns,NULL,&ops,&control));
+    close(fd);
+    struct md_control_actor actor={.pid=t->pid,.identity=&t->identity,.resources=&t->resources};
+    assert(ops->write(control,&actor,value,1,0)==1);
+    ops->release(control);
+}
+
+static void freezer_entry_return(void) {
+    assert(!freezer && !freezer_enabled && !freezer_generation && !threads && !tasks);
+    char temporary[]="freezer-entry-XXXXXX";
+    assert(mkdtemp(temporary));
+    int parent=open(temporary,O_DIRECTORY|O_RDONLY|O_CLOEXEC); assert(parent>=0);
+    freezer=md_cgroup_member_new(); assert(freezer);
+    struct thread t={.pid=getpid(),.tgid=getpid(),.born=1,.resources.cgroup=freezer};
+    struct md_cgroup_namespace *ns=md_cgroup_namespace_new(freezer,NULL); assert(ns);
+    struct md_cgroup_view *view=md_cgroup_mount(freezer,parent,0,&t.identity,ns,NULL); assert(view);
+    int root=md_cgroup_open_root(view,ns); assert(root>=0);
+    assert(!md_cgroup_mkdir(view,root,"leaf",&t.identity));
+    md_cgroup_member_publish(freezer,t.pid,t.tgid,NULL,NULL);
+    freezer_write(view,ns,root,&t,"leaf/cgroup.procs","0");
+    threads=thread_index[t.pid%THREAD_BUCKETS]=&t;
+    debug_reply_outcome=MD_ENTRY_COMPLETED;
+    for (unsigned path=0;path<3;++path) for (int freeze=1;freeze>=0;--freeze) {
+        struct md_entry_channel channel={.call={.number=SYS_read,.args={7,0x1000,1}}};
+        t.execution.request=entry_request(&channel);
+        if (path==2) {
+            t.entry.control=&channel; t.entry.admission=1;
+        } else {
+            t.phase=DISPATCHING; t.entry.execution=&channel;
+            assert(entry_has_guest_receipt(&t));
+        }
+        /* Freeze after admission, while read classification still owns the
+         * channel. No second generation or unrelated signal can rescue it. */
+        freezer_write(view,ns,root,&t,"leaf/cgroup.freeze",freeze ? "1" : "0");
+        freezer_progress();
+        assert(md_cgroup_member_freezing(freezer)==freeze);
+        assert(freezer_enabled==freeze);
+        uint64_t generation=freezer_generation;
+        freezer_write(view,ns,root,&t,"leaf/cgroup.procs","0");
+        freezer_progress();
+        assert(freezer_generation==generation);
+        debug_stop_reply=&channel; debug_reply_value=path==1;
+        if (path==2) native_continue(&t);
+        else entry_execution_finish(&t,path==1 ? 1 : MD_CALL_NATIVE);
+        assert(!debug_stop_reply && t.phase==IDLE && !t.entry.execution && !t.entry.control);
+        assert(channel.execution_action==(path==1 ? MD_EXECUTION_RESULT : MD_EXECUTION_NATIVE));
+        assert(channel.return_checkpoint==(unsigned)freeze);
+    }
+    /* A vacant frozen destination still matters for clone into cgroup,
+     * but removing it must retire the last launch-wide request. */
+    assert(!md_cgroup_mkdir(view,root,"empty",&t.identity));
+    freezer_write(view,ns,root,&t,"empty/cgroup.freeze","1");
+    freezer_progress();
+    assert(freezer_enabled && !freezer_requested(&t));
+    assert(!md_cgroup_rmdir(view,root,"empty",&t.identity));
+    freezer_progress();
+    assert(!freezer_enabled);
+    debug_reply_outcome=MD_ENTRY_NEEDS_STOP; debug_reply_value=RESTART_SIGNAL;
+    threads=thread_index[t.pid%THREAD_BUCKETS]=NULL;
+    close(root); md_cgroup_release(view); md_cgroup_namespace_release(ns);
+    md_cgroup_member_release(freezer); freezer=NULL;
+    freezer_generation=0;
+    close(parent); assert(!md_private_tree_discard(AT_FDCWD,temporary));
+    puts("PASS freezer: native and completed resident returns observe freeze and thaw");
 }
 
 static void adapter_native_receipts(void) {
@@ -5907,7 +6437,7 @@ static void native_ioctl_route(void) {
 }
 static void readiness_admission_identity(void) {
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
-    struct readiness_owner owner={.loans={{.number=-1},{.number=-1}}};
+    struct readiness_owner owner={0};
     struct thread t={.readiness=&owner};
     struct seccomp_data call={.nr=SYS_epoll_pwait,.args={3,0x1234,8,100,0x4567,8}};
     t.execution.request.nr=call.nr;
@@ -5921,12 +6451,12 @@ static void readiness_admission_identity(void) {
     ++call.nr; assert(!readiness_admission_purpose(&t,&call)); --call.nr;
     owner.done=1; assert(!readiness_admission_purpose(&t,&call)); owner.done=0;
     assert(!md_fd_order_complete(&owner.files));
-    struct task_action retirement={0}; owner.loans[0].retirement=&retirement;
+    struct task_action retirement={.number=-1}; owner.loans[0].retirement=&retirement;
     assert(!readiness_admission_purpose(&t,&call));
     owner.loan_pending=1;
     int saved_split=split_fd_delivery; split_fd_delivery=0;
     assert(readiness_admission_purpose(&t,&call)==MD_FS_BUFFER_EPOLL_LOAN);
-    owner.loans[0].number=9; assert(!readiness_admission_purpose(&t,&call));
+    retirement.number=0; assert(!readiness_admission_purpose(&t,&call));
     split_fd_delivery=1;
     assert(readiness_admission_purpose(&t,&call)==MD_FS_BUFFER_EPOLL_LOAN);
     ++call.args[0]; assert(!readiness_admission_purpose(&t,&call)); --call.args[0];
@@ -6492,7 +7022,7 @@ static void virtual_listener_lifetime(void) {
     errno=0;
     assert(!md_proc_file_reopen(path,&(struct md_control_opener){.identity=&identity},O_RDONLY,NULL) && errno==ENXIO);
     carrier=md_proc_file_descriptor(path);
-    assert(carrier>=0 && (fcntl(carrier,F_GETFL)&O_PATH)); close(carrier);
+    assert(carrier>=0 && (md_test_status_flags(carrier)&O_PATH)); close(carrier);
     md_proc_file_release(path);
     md_fd_origins_release(destination); md_seccomp_notification_release(request);
     md_seccomp_policy_replace(&task,NULL);
@@ -6532,9 +7062,11 @@ static void buffered_io_pressure(void) {
     assert(t.memory && !md_memory_buffers_prepare(t.memory,1,4096,0,0));
     struct md_interception_buffer held={0};
     assert(!md_buffers_take(md_memory_buffers(t.memory),&held));
-    const unsigned commands[]={MD_BUFFER_PROC_START,MD_BUFFER_UTS,MD_BUFFER_SHM_STAT,MD_BUFFER_IPC_PREPARE};
+    const unsigned commands[]={MD_BUFFER_PROC_START,MD_BUFFER_UTS,MD_BUFFER_SHM_STAT,MD_BUFFER_IPC_PREPARE,
+        MD_BUFFER_IDENTITY_QUERY,MD_BUFFER_PROCESS_QUERY,MD_BUFFER_FD_RANGE,MD_BUFFER_CONTROL_IOCTL_LAYOUT};
     for (unsigned i=0;i<sizeof(commands)/sizeof(*commands);++i) {
-        t.fs.request.command=commands[i]; t.fs.request.args[0]=4;
+        t.fs.request.command=commands[i];
+        t.fs.request.args[0]=commands[i]==MD_BUFFER_IDENTITY_QUERY ? _LINUX_CAPABILITY_VERSION_3 : 4;
         buffer_take(&t);
         assert(t.fs.waiting && !t.fs.buffer.pool && !t.proc.io.file && !t.proc.io.turn.queue && !t.io.transport.packet);
         assert(t.retries[RETRY_BUFFER>=RETRY_FD].mask==RETRY_BUFFER);
@@ -6549,22 +7081,53 @@ static void buffered_io_pressure(void) {
     puts("PASS buffered IO pressure: no OFD turn before buffer admission and cancelled continuation stays retired");
 }
 static void signal_buffer_pressure(void) {
-    struct thread t={.pid=123,.phase=SIGNAL_CONTROL,.memory=md_memory_new()};
-    assert(t.memory && !md_memory_buffers_prepare(t.memory,1,4096,0,0));
+    struct thread t={.pid=123,.memory=md_memory_new(),.signals.actions=md_signal_actions_new()};
+    assert(t.memory && t.signals.actions && !md_memory_buffers_prepare(t.memory,1,4096,0,0));
+    assert(!md_signal_actions_commit(t.signals.actions,SIGSYS,
+        &(struct md_kernel_action){.handler=(uintptr_t)SIG_IGN}));
     struct md_interception_buffer held={0};
     assert(!md_buffers_take(md_memory_buffers(t.memory),&held));
-    for (int returning=0;returning<2;++returning) {
-        t.signals.control=calloc(1,sizeof(*t.signals.control)); assert(t.signals.control);
-        t.signals.control->started=t.signals.control->reacquiring=returning;
-        signal_control_progress(&t);
-        assert(!t.signals.control->scratch.pool && !t.signals.control->memory.queue);
+    for (unsigned kind=0;kind<4;++kind) {
+        if (kind==3) {
+            /* A peer installs the handler veneer between our native
+             * observation and admission. Only now is a buffer necessary. */
+            struct md_resource_order peer={0};
+            assert(md_memory_order_begin(t.memory,&peer,NULL)==1);
+            assert(!md_resource_order_start(&peer));
+            t.phase=IDLE;
+            struct signal_control *owner=signal_control_new(&t); assert(owner);
+            owner->signal=SIGALRM;
+            owner->action=(struct md_kernel_action){.handler=0x1234};
+            assert(!md_signal_actions_commit(t.signals.actions,SIGALRM,&owner->action));
+            signal_control_progress(&t);
+            assert(md_resource_order_state(&t.signals.frame.memory)==MD_RESOURCE_ORDER_QUEUED);
+            md_signal_actions_entry_configure(t.signals.actions,0x4321);
+            md_signal_actions_entry_publish(t.signals.actions,SIGALRM);
+            assert(!md_resource_order_complete(&peer));
+            uint64_t wakes;
+            assert(read(fd_ready,&wakes,sizeof(wakes))==sizeof(wakes) && wakes==1);
+            signal_control_progress(&t);
+        } else if (kind==2) {
+            t.phase=IDLE;
+            struct user_pt_regs regs={.regs={[8]=SYS_getpid}};
+            siginfo_t info={.si_signo=SIGSYS,.si_code=SYS_SECCOMP};
+            assert(host_policy_deliver(&t,&regs,&info,0));
+            assert(t.signals.control && t.signals.control->forced.si_signo==SIGSYS);
+        } else {
+            t.phase=SIGNAL_CONTROL;
+            t.signals.control=calloc(1,sizeof(*t.signals.control)); assert(t.signals.control);
+            t.signals.control->started=t.signals.control->reacquiring=kind;
+            signal_control_progress(&t);
+        }
+        assert(t.phase==SIGNAL_CONTROL && !t.signals.frame.scratch.pool && !t.signals.frame.memory.queue);
         struct md_resource_order other={0};
         assert(md_memory_order_begin(t.memory,&other,NULL)==1);
         assert(!md_resource_order_start(&other) && !md_resource_order_complete(&other));
         signal_control_discard(&t);
     }
+    md_signal_actions_release(t.signals.actions);
     assert(!md_buffer_release(&held)); md_memory_release(t.memory);
-    puts("PASS signal buffer pressure: initial and returning waits never hold memory admission while awaiting a pool slot");
+    puts("PASS signal buffer pressure: initial, returning, forced and replaced actions never block mappings");
 }
 static void prepared_input(void) {
     struct thread t={.memory=md_memory_new(),.fs.open.fd=-1,
@@ -6687,7 +7250,6 @@ static void readiness_resident_native(void) {
         *frame=(struct md_poll_frame){.total=1,.count=1,.select=i,.items={{5,POLLIN,0}}};
         owner->poll=md_poll_wait_new(1,i); owner->poll_count=1;
         assert(owner->poll);
-        for (unsigned n=0;n<READINESS_QUEUES;++n) owner->loans[n].number=-1;
         assert(md_fd_order_begin(t.resources.files,&owner->files,NULL)==1
             && !md_fd_order_start(&owner->files));
         t.execution.request.nr=calls[i];
@@ -6731,14 +7293,31 @@ static void readiness_transport_pressure(void) {
     free(owner); md_memory_release(t.memory);
     puts("PASS readiness transport: exact detached result survives capacity wait and reattachment");
 }
+static void readiness_restore_failure(void) {
+    struct md_entry_channel channel={0};
+    struct readiness_owner *o=calloc(1,sizeof(*o)); assert(o);
+    struct thread t={.memory=md_memory_new(),.readiness=o,.entry={.control=&channel,.execution=&channel}};
+    assert(t.memory && !md_memory_buffers_prepare(t.memory,1,64,0,0));
+    o->poll_count=1; o->poll=md_poll_wait_new(1,0);
+    o->detached=calloc(1,offsetof(struct md_epoll_frame,events));
+    assert(o->poll && o->detached);
+    debug_stop_reply=&channel; debug_reply_outcome=MD_ENTRY_COMPLETED; debug_reply_value=-ENOMEM;
+    assert(!readiness_restore(&t,READINESS_RESTORE_WAIT,0));
+    assert(!debug_stop_reply && o->done && !t.fs.buffer.pool && !t.entry.control);
+    assert(buffer_result_finish(&t,0,-ENOMEM)==-ENOMEM && !t.readiness);
+    md_memory_release(t.memory);
+    debug_reply_outcome=MD_ENTRY_NEEDS_STOP; debug_reply_value=RESTART_SIGNAL;
+    puts("PASS readiness transport: permanent restore failure replies once without an output loan");
+}
 static void readiness_publication_eviction(void) {
     fd_ready=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(fd_ready>=0);
     for (int completed=0;completed<2;++completed) for (int queued=0;queued<2;++queued)
             for (int resample=0;resample<2;++resample) {
         if (resample && completed) continue;
         struct md_control_epoll *q=md_control_epoll_new(); assert(q);
+        struct task_action retirement={.number=9};
         struct readiness_owner owner={.queue=md_control_epoll_object(q),.evicting=1,
-            .delivery_claimed=1,.delivery_waiting=queued,.loans={{.number=-1},{.number=9}},
+            .delivery_claimed=1,.delivery_waiting=queued,.loans={[READINESS_TASK_QUEUE]={.retirement=&retirement}},
             .wait={.task_sampled=3,.task_count=completed}};
         struct thread t={.memory=md_memory_new(),.readiness=&owner}; assert(t.memory);
         struct md_resource_order other={0},next={0};
@@ -7509,6 +8088,67 @@ static long debugger_quiesce_trace(int request,pid_t pid,void *address,void *dat
     return 0;
 }
 static struct ptrace_syscall_info debugger_observation;
+static size_t debugger_register_size;
+static unsigned debugger_register_writes;
+static long debugger_register_trace(int request,pid_t pid,void *address,void *data) {
+    assert(pid==123 && (uintptr_t)address==NT_PRSTATUS);
+    assert(request==PTRACE_GETREGSET || request==PTRACE_SETREGSET);
+    struct iovec *io=data;
+    if (request==PTRACE_GETREGSET) {
+        struct user_pt_regs registers={.pc=0x4004,.sp=0x8000,.regs={[7]=17}};
+        assert(io->iov_len<=sizeof(registers));
+        memcpy(io->iov_base,&registers,io->iov_len);
+        if (io->iov_len>debugger_register_size) io->iov_len=debugger_register_size;
+    } else ++debugger_register_writes;
+    return 0;
+}
+static void debugger_register_observations(void) {
+    struct md_debugger_host host={.trace=debugger_register_trace,
+        .group=debugger_test_group,.parent=debugger_test_parent,
+        .attachable=debugger_test_attachable,.observe=debugger_test_observe,.options=debugger_test_options,
+        .resume=debugger_index_resume,.uid=debugger_test_uid,.usage=debugger_test_usage,
+        .complete=debugger_test_complete};
+    const size_t sizes[]={0,sizeof(struct user_pt_regs)-sizeof(uint64_t),sizeof(struct user_pt_regs)};
+    for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);++i) {
+        struct md_debugger *d=md_debugger_create(&host); assert(d);
+        struct seccomp_data call={.nr=SYS_ptrace,.args={PTRACE_SEIZE,123,0,PTRACE_O_TRACESYSGOOD}};
+        assert(md_debugger_call(d,getpid(),call)==MD_DEBUG_CALL_HANDLED && !debugger_result);
+        assert(md_debugger_stop(d,123,(SIGSTOP<<8)|0x7f,NULL,0));
+        debugger_register_size=sizes[i]; debugger_register_writes=0;
+        int expected=sizes[i]==sizeof(struct user_pt_regs) ? 0 : -EIO;
+        struct ptrace_syscall_info info;
+        memset(&info,0xa5,sizeof(info));
+        struct ptrace_syscall_info untouched=info;
+        call=(struct seccomp_data){.nr=SYS_ptrace,.args={PTRACE_GET_SYSCALL_INFO,123,sizeof(info),(uintptr_t)&info}};
+        assert(md_debugger_call(d,getpid(),call)==MD_DEBUG_CALL_HANDLED);
+        assert(debugger_result==(expected ? expected : (long)offsetof(struct ptrace_syscall_info,entry)));
+        if (expected) assert(!memcmp(&info,&untouched,sizeof(info)));
+        else assert(info.op==PTRACE_SYSCALL_INFO_NONE && info.instruction_pointer==0x4004 && info.stack_pointer==0x8000);
+
+        call=(struct seccomp_data){.nr=SYS_ptrace,.args={PTRACE_SYSCALL,123}};
+        assert(md_debugger_call(d,getpid(),call)==MD_DEBUG_CALL_HANDLED && !debugger_result);
+        info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_ENTRY,.entry.nr=SYS_getpid};
+        assert(md_debugger_syscall_observed(d,123,&info));
+        struct user_pt_regs registers={.regs={[7]=91}};
+        struct iovec io={&registers,sizeof(registers)};
+        call=(struct seccomp_data){.nr=SYS_ptrace,.args={PTRACE_SETREGSET,123,NT_PRSTATUS,(uintptr_t)&io}};
+        assert(md_debugger_call(d,getpid(),call)==MD_DEBUG_CALL_HANDLED && debugger_result==expected);
+        assert(debugger_register_writes==!expected);
+
+        /* A caller-requested prefix is valid; only our private observation
+         * needs the whole frame. Do not turn short debugger IO into EIO. */
+        debugger_register_size=sizeof(registers);
+        for (size_t size=0;size<=sizeof(uint64_t);size+=sizeof(uint64_t)) {
+            io=(struct iovec){&registers,size};
+            call.args[0]=PTRACE_GETREGSET;
+            assert(md_debugger_call(d,getpid(),call)==MD_DEBUG_CALL_HANDLED && !debugger_result && io.iov_len==size);
+            call.args[0]=PTRACE_SETREGSET;
+            assert(md_debugger_call(d,getpid(),call)==MD_DEBUG_CALL_HANDLED && !debugger_result && io.iov_len==size);
+        }
+        md_debugger_destroy(d);
+    }
+    puts("PASS debugger register custody: full internal observations, no write after incomplete read, valid guest prefixes");
+}
 static unsigned debugger_observed_queries,debugger_observed_peeks;
 static long debugger_observed_trace(int request,pid_t pid,void *address,void *data) {
     assert(pid==123);
@@ -7747,6 +8387,20 @@ static __attribute__((noinline)) void borrowed_action_terminal(void) {
     puts("PASS borrowed action termination: EXIT/exec/reap replaces synthetic custody, including outer barriers and delayed capture completion");
 }
 static void quiescent_task_ownership(void) {
+    /* A debugger or exit cleanup may still hold EXIT. Only the successful
+     * final continuation removes the task from execution barriers. */
+    struct thread exiting={.pid=123,.terminal_stop=1,.kernel_stopped=1,.born=1,.initial_stop=1,
+        .kernel_resume=PTRACE_CONT,.close.terminal=MD_EXIT_CONTINUE};
+    struct md_task_quiesce *exit_barrier=md_task_quiesce_new(debugger_quiesce_trace); assert(exit_barrier);
+    debugger_interrupts=debugger_continuations=0;
+    assert(!quiesce_task_add(exit_barrier,&exiting,0) && md_task_quiesce_contains(exit_barrier,123));
+    assert(!md_task_quiesce_stop(exit_barrier) && md_task_quiesce_ready(exit_barrier));
+    assert(!md_task_quiesce_release(exit_barrier));
+    exiting.close.terminal=MD_EXIT_REAP; exiting.kernel_stopped=0;
+    assert(!quiesce_task_add(exit_barrier,&exiting,0) && !md_task_quiesce_contains(exit_barrier,123));
+    assert(!md_task_quiesce_stop(exit_barrier) && md_task_quiesce_ready(exit_barrier));
+    assert(!md_task_quiesce_release(exit_barrier) && !debugger_interrupts && !debugger_continuations);
+    md_task_quiesce_destroy(exit_barrier);
     const int continuations[]={PTRACE_CONT,PTRACE_SYSCALL,PTRACE_SINGLESTEP,PTRACE_SYSEMU};
     for (unsigned request=0;request<sizeof(continuations)/sizeof(*continuations);++request)
         for (unsigned mode=0;mode<7;++mode) {
@@ -8815,6 +9469,7 @@ static void repeated_selector_admission(void) {
     puts("PASS selector policy composition: four admissions add only service ranges and preserve original FD decisions");
 }
 static void checkpoint_admission(void) {
+    int inherited=launch_kernel_filtered;
     for (unsigned resident=0;resident<2;++resident) {
     struct thread t={.pid=123,.memory=md_memory_new()}; assert(t.memory);
     assert(checkpoint_restricted(t.pid));
@@ -8834,22 +9489,29 @@ static void checkpoint_admission(void) {
     struct md_seccomp_gate gates[FILTER_SERVICE_GATES];
     filter_service_gates(gates);
     assert(!md_seccomp_policy_bind_entry(parent,resident ? image : 0,gates,FILTER_SERVICE_GATES));
+    t.execution.request.nr=SYS_openat;
     for (unsigned host=0;host<2;++host) {
+        launch_kernel_filtered=host;
         t.signals.host=host; assert(!checkpoint_restricted(t.pid));
+        assert(!buffer_result_needs_replay(&t,0));
     }
     assert(!md_seccomp_policy_capture(parent,&program,&child));
     t.seccomp.policy=child; assert(checkpoint_restricted(t.pid));
+    assert(buffer_result_needs_replay(&t,0));
     assert(!md_seccomp_policy_bind_entry(child,resident ? image+1 : 0,gates,FILTER_SERVICE_GATES));
     assert(!checkpoint_restricted(t.pid));
+    assert(!buffer_result_needs_replay(&t,0));
     assert(!md_seccomp_policy_capture(child,&program,&grandchild));
     ++gates[0].first;
     assert(!md_seccomp_policy_bind_entry(grandchild,resident ? image : 0,gates,FILTER_SERVICE_GATES));
     t.seccomp.policy=grandchild;
     assert(!!md_seccomp_policy_entry_compatible(t.seccomp.policy,image)==resident && checkpoint_restricted(t.pid));
+    assert(buffer_result_needs_replay(&t,0));
     md_seccomp_policy_release(grandchild); md_seccomp_policy_release(child); md_seccomp_policy_release(parent);
     md_memory_release(t.memory); thread_index[t.pid%THREAD_BUCKETS]=NULL;
     }
-    puts("PASS checkpoint admission: stable inherited gates avoid emulation; changed and unbound gates retain it");
+    launch_kernel_filtered=inherited;
+    puts("PASS checkpoint and FD admission: stable service gates, changed and unbound chains");
 }
 static unsigned checkpoint_trace_calls,checkpoint_op,checkpoint_broker_resumes;
 static int checkpoint_broker_observation;
@@ -9595,6 +10257,22 @@ static void descriptor_service_queries(void) {
                     && (queries[i].command==F_GETFD || queries[i].command==F_GETFL));
                 assert((result==SECCOMP_RET_ALLOW)==native);
             }
+        const int options[]={SO_DOMAIN,SO_TYPE,SO_COOKIE,SO_ERROR,SO_PEERCRED};
+        for (unsigned i=0;i<sizeof(options)/sizeof(*options);++i)
+            for (unsigned site=0;site<4;++site) for (unsigned level=0;level<2;++level)
+                for (unsigned high=0;high<2;++high) {
+                    uint64_t extra=(uint64_t)high<<32;
+                    struct seccomp_data call={.nr=SYS_getsockopt,.arch=AUDIT_ARCH_AARCH64,
+                        .instruction_pointer=site==0 ? abi.raw_gate : site==1 ? abi.raw_gate+4
+                            : site==2 ? abi.raw_gate+(UINT64_C(1)<<32) : 0x1000,
+                        .args={17,(level ? IPPROTO_IP : SOL_SOCKET)|extra,options[i]|extra}};
+                    uint32_t result;
+                    assert(!md_seccomp_program_eval(&filter,&call,&result));
+                    int carrier=options[i]==SO_DOMAIN || options[i]==SO_TYPE || options[i]==SO_COOKIE;
+                    uint32_t expected=site ? SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH
+                        : level || !carrier ? SECCOMP_RET_TRACE|MD_INTERCEPT_NATIVE : SECCOMP_RET_ALLOW;
+                    assert(result==expected);
+                }
         const struct { int nr; unsigned command; } mutations[]={
             {SYS_fcntl,F_SETFD},{SYS_fcntl,F_DUPFD},{SYS_fcntl,F_DUPFD_CLOEXEC},
             {SYS_ioctl,FIOCLEX},{SYS_ioctl,FIONCLEX},
@@ -9867,10 +10545,7 @@ static void signal_descriptor_rollback(void) {
     assert(!md_fd_order_start(&owner->files));
     owner->descriptor=md_signal_fd_object(md_signal_fd_new(1)); assert(owner->descriptor);
     assert(!md_fd_origins_prepare_object(t.resources.files,owner->descriptor,0,&owner->publication));
-    owner->loan=calloc(1,sizeof(*owner->loan)); assert(owner->loan);
-    owner->loan->loan_table=md_fd_origins_pin(t.resources.files);
-    owner->loan->loan=md_fd_loan_new(t.resources.files); assert(owner->loan->loan);
-    assert(!md_fd_origins_prepare_custody(&owner->publication,owner->loan->loan,&owner->files));
+    assert(!loan_prepare_custody(&owner->publication,&owner->files,&owner->loan));
     owner->loan->number=17;
     signal_descriptor_selected(&t,-ENOMEM);
     assert(owner->retiring && owner->retire_error==-ENOMEM && !owner->loan && !owner->publication.table);
@@ -9886,6 +10561,121 @@ static void signal_descriptor_rollback(void) {
     signal_control_discard(&t); assert(!t.signals.control && !loan_retirements && !task_action_calls);
     md_fd_origins_release(t.resources.files); close(fd_ready); fd_ready=previous;
     puts("PASS signalfd rollback: exact provisional slot, retained table turn, real flags and shared retirement owner");
+}
+static struct user_pt_regs pair_stop;
+static long pair_exit_trace(int request,pid_t pid,void *address,void *data) {
+    struct iovec *iov=data;
+    assert(request==PTRACE_GETREGSET && pid==123 && (uintptr_t)address==NT_PRSTATUS);
+    assert(iov->iov_len==sizeof(pair_stop));
+    memcpy(iov->iov_base,&pair_stop,sizeof(pair_stop));
+    return 0;
+}
+static void pair_terminal_receipt(void) {
+    struct md_interception_abi saved=abi;
+    abi.native_begin=0x1000; abi.native_call=0x1020; abi.native_end=0x1030; abi.pair_stored=0x2020;
+    struct thread t={.pid=123,.phase=DISPATCHING,.memory=md_memory_new(),.resources.files=md_fd_origins_new()};
+    assert(t.memory && t.resources.files && !thread_index[t.pid%THREAD_BUCKETS]);
+    struct md_fd_origins *peer=md_fd_origins_fork(t.resources.files,1);
+    assert(peer==t.resources.files);
+    assert(!md_memory_buffers_prepare(t.memory,1,sizeof(struct md_pair_receipt),0,0));
+    assert(!md_memory_buffers_mapped(t.memory,0x500000,md_buffers_size(md_memory_buffers(t.memory))));
+    thread_index[t.pid%THREAD_BUCKETS]=&t; checkpoints.trace=pair_exit_trace;
+    enum { ABSENT, RETIRE, PUBLISH };
+    const struct { unsigned state; long result; uintptr_t pc; long x0; int copied,expected; } cases[]={
+        {MD_NATIVE_READY,0,0,0,0,ABSENT},
+        {MD_NATIVE_RUNNING,0,abi.native_call,0,0,ABSENT},
+        {MD_NATIVE_RUNNING,0,abi.native_call+4,-EINVAL,0,ABSENT},
+        {MD_NATIVE_DONE,-EPROTONOSUPPORT,0,0,0,ABSENT},
+        {MD_NATIVE_RUNNING,-EINTR,abi.native_call+4,0,0,RETIRE},
+        {MD_NATIVE_DONE,0,abi.pair_stored-4,0,0,RETIRE},
+        {MD_NATIVE_DONE,0,abi.pair_stored,0,0,PUBLISH},
+        {MD_NATIVE_DONE,0,0,0,1,PUBLISH},
+    };
+    for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        int fds[2];
+        assert(!pipe2(fds,O_CLOEXEC));
+        t.execution.request=(struct seccomp_data){.nr=SYS_pipe2,.args={0,O_CLOEXEC}};
+        t.descriptors.job=MD_FD_PAIR_BEGIN;
+        assert(pair_order(&t)==1 && !md_fd_order_start(&t.descriptors.order));
+        assert(!pair_prepare(&t));
+        struct supervisor_pair *pair=&t.descriptors.pair;
+        struct md_pair_receipt *frame=pair_frame(pair);
+        memcpy(frame->ends,fds,sizeof(fds));
+        frame->create.result=cases[i].result;
+        atomic_store(&frame->create.state,cases[i].state);
+        atomic_store(&frame->delivered,cases[i].copied);
+        pair_stop=(struct user_pt_regs){.pc=cases[i].pc,.regs={cases[i].x0}};
+        fd_pair_terminal(&t);
+        for (unsigned j=0;j<2;++j) {
+            unsigned flags=0;
+            struct md_fd_object *object=md_fd_origins_object(peer,fds[j],&flags);
+            if (cases[i].expected==PUBLISH) {
+                assert(!pair->loans[j] && md_descriptor_inode_is(object) && flags==FD_CLOEXEC);
+                assert(!md_fd_origins_close_range(peer,fds[j],fds[j],0));
+            } else {
+                assert(!object && pair->loans[j]);
+                assert(pair->loans[j]->number==(cases[i].expected==RETIRE ? fds[j] : -1));
+                /* The independent replacement test drives actual retirement. */
+                loan_release_reserved(pair->loans+j);
+            }
+            md_fd_object_release(object);
+            assert(!close(fds[j]));
+        }
+        fd_discard(&t);
+        assert(!pair->buffer.pool && !md_fd_origins_has_loans(peer));
+    }
+    md_memory_release(t.memory); md_fd_origins_release(peer); md_fd_origins_release(t.resources.files);
+    thread_index[t.pid%THREAD_BUCKETS]=NULL; checkpoints.trace=checkpoint_native_trace; abi=saved;
+    puts("PASS pair terminal receipt: reserved, installed, partial copy, delivered before and after acknowledgment");
+}
+static void pair_rollback_custody(void) {
+    pair_terminal_receipt();
+    assert(!loan_retirements && !task_action_calls);
+    int saved=fd_ready; fd_ready=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(fd_ready>=0);
+    struct md_fd_origins *files=md_fd_origins_new(); assert(files);
+    struct md_fd_channel *marker=NULL; assert(!md_fd_channel_new(&marker));
+    for (unsigned replaced=0;replaced<2;++replaced) {
+        int fds[2],guard[2]; assert(!pipe2(fds,O_CLOEXEC) && !pipe2(guard,O_CLOEXEC));
+        struct md_fd_order producer={0},successor={0};
+        struct task_action *slots[2]={0};
+        struct md_fd_origin_update updates[2]={0};
+        assert(md_fd_order_begin(files,&producer,NULL)==1 && !md_fd_order_start(&producer));
+        for (unsigned i=0;i<2;++i) {
+            assert(!md_fd_origins_prepare_channel(files,marker,FD_CLOEXEC,updates+i));
+            assert(!loan_prepare_custody(updates+i,&producer,slots+i));
+            slots[i]->number=fds[i];
+        }
+        /* A mutation already waiting at creator exit precedes both queued
+         * retirements. Replacing just one slot must invalidate only its loan. */
+        assert(!md_fd_order_begin(files,&successor,NULL));
+        for (unsigned i=0;i<2;++i) {
+            loan_discard_custody(updates+i,slots+i);
+            assert(!slots[i] && !updates[i].table);
+        }
+        assert(!md_fd_order_complete(&producer) && !md_fd_order_start(&successor));
+        assert(dup3(guard[0],fds[replaced],O_CLOEXEC)==fds[replaced]);
+        assert(!md_fd_origins_close_range(files,fds[replaced],fds[replaced],0));
+        assert(!md_fd_order_complete(&successor));
+        for (unsigned i=0;i<2;++i) {
+            struct task_action *o=loan_retirements;
+            while (o && o->number!=fds[i]) o=o->next;
+            assert(o && !md_fd_order_start(&o->files));
+            int needed=loan_close_needed(o,&o->files);
+            assert(needed==(i!=replaced));
+            if (needed) {
+                o->native.arguments=(struct md_task_call_arguments){.number=SYS_close,.value={o->number}};
+                assert(!close(o->number) && !loan_close_finish(o,0));
+            }
+            task_action_release(o);
+        }
+        char byte;
+        assert(!loan_retirements && !task_action_calls && !md_fd_origins_has_loans(files));
+        assert(write(guard[1],"r",1)==1 && read(fds[replaced],&byte,1)==1 && byte=='r');
+        assert(fcntl(fds[!replaced],F_GETFD)==-1 && errno==EBADF);
+        assert(!close(guard[0]) && !close(guard[1]) && !close(fds[replaced]));
+    }
+    md_fd_channel_release(marker); md_fd_origins_release(files); close(fd_ready); fd_ready=saved;
+    puts("PASS two provisional FDs: independent rollback after slot replacement, replacement still usable");
 }
 static void signal_frame_records(void) {
     struct md_signal_frame frame={0};
@@ -10194,9 +10984,11 @@ static void descriptor_capture_admission(void) {
 }
 static unsigned deferred_resumes;
 static long deferred_trace(int request,pid_t pid,void *address,void *data) {
-    assert(request==PTRACE_CONT && pid==123 && !address && !data);
+    assert(request==PTRACE_CONT && pid==(deferred_resumes ? 124 : 123) && !address && !data);
     struct thread *t=find_thread(pid); assert(t);
     if (!deferred_resumes++) {
+        struct thread *peer=find_thread(124); assert(peer);
+        peer->memory_op.resume=1; task_continuation_defer(peer);
         t->memory_op.resume=1;
         task_continuation_defer(t);
         /* Nested release cannot recurse through or lose this continuation. */
@@ -10207,20 +10999,24 @@ static long deferred_trace(int request,pid_t pid,void *address,void *data) {
 static void deferred_continuations(void) {
     assert(!task_continuations.lists[0].first && !task_continuations.lists[1].first);
     struct thread t={.pid=123,.terminal_stop=1,.kernel_stopped=1};
+    struct thread peer={.pid=124,.terminal_stop=1,.kernel_stopped=1};
     struct thread unrelated={.pid=456,.resume_lost=1,.memory_op.resume=1};
     struct thread *saved=threads;
     threads=&unrelated;
     int saved_fd=fd_ready; fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd_ready>=0);
     thread_index[t.pid%THREAD_BUCKETS]=&t; checkpoints.trace=deferred_trace;
+    thread_index[peer.pid%THREAD_BUCKETS]=&peer;
     deferred_resumes=0; t.memory_op.resume=1;
     task_continuation_defer(&t); task_continuation_defer(&t);
     task_action_unpark();
     assert(!deferred_resumes && t.memory_op.resume && task_continuations_ready);
     task_continuations_progress();
     assert(deferred_resumes==1 && t.memory_op.resume && t.memory_op.continuation.list);
+    assert(task_exit_resumed(&t) && peer.memory_op.resume && peer.memory_op.continuation.list);
     assert(task_continuations_ready && unrelated.memory_op.resume);
     task_continuations_progress();
     assert(deferred_resumes==2 && !t.memory_op.resume && !t.memory_op.continuation.list);
+    assert(task_exit_resumed(&peer) && !peer.memory_op.resume && !peer.memory_op.continuation.list);
     assert(!task_continuations_ready && unrelated.memory_op.resume);
     task_continuations_progress(); assert(deferred_resumes==2);
     t.memory_op.resume=1; t.memory_op.signal=SIGUSR1;
@@ -10230,6 +11026,7 @@ static void deferred_continuations(void) {
     assert(deferred_resumes==2 && !t.memory_op.resume && !t.memory_op.signal
         && !t.memory_op.notification && !t.memory_op.continuation.list);
     checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
+    thread_index[peer.pid%THREAD_BUCKETS]=NULL;
     threads=saved; close(fd_ready); fd_ready=saved_fd;
     puts("PASS deferred continuations: queued owners only, deduplication, nested release and terminal cancellation");
 }
@@ -10291,14 +11088,26 @@ int main(int argc,char **argv) {
     if (argc==3 && !strcmp(argv[1],"--case")) {
         if (!strcmp(argv[2],"seccomp-notify")) md_test_seccomp_notify();
         else if (!strcmp(argv[2],"signalfd-information")) signalfd_information();
+        else if (!strcmp(argv[2],"pair-rollback")) pair_rollback_custody();
         else if (!strcmp(argv[2],"resident-receive")) resident_receive_admission();
+        else if (!strcmp(argv[2],"freezer-entry")) freezer_entry_return();
+        else if (!strcmp(argv[2],"private-descriptors")) private_descriptor_table();
         else if (!strcmp(argv[2],"epoll-admission")) { readiness_deferred_peer(); readiness_private_capture_receipt(); }
+        else if (!strcmp(argv[2],"fork-mapping")) { filter_birth_order(); fork_mapping_order(); }
+        else if (!strcmp(argv[2],"readiness-transport")) {
+            with_buffer_wakeup(readiness_transport_pressure); readiness_restore_failure();
+        }
         else if (!strcmp(argv[2],"signal-group")) signal_group_resource();
         else if (!strcmp(argv[2],"signal-query")) signal_query_fallback();
         else if (!strcmp(argv[2],"notification-loan")) notification_loans();
         else if (!strcmp(argv[2],"debugger-reparent")) debugger_reparent();
         else if (!strcmp(argv[2],"debugger-release")) borrowed_debugger_release();
+        else if (!strcmp(argv[2],"debugger-registers")) debugger_register_observations();
+        else if (!strcmp(argv[2],"wait-observation")) private_wait_observation();
         else if (!strcmp(argv[2],"udp-connect")) udp_connect_immediate();
+        else if (!strcmp(argv[2],"socket-control")) {
+            socket_control_lengths(); inet_send_custody(); descriptor_service_queries();
+        }
         else return 2;
         return 0;
     }
@@ -10336,7 +11145,7 @@ int main(int argc,char **argv) {
     parked_checkpoint_ownership();
     native_signal_entry();
     signal_execution_admission();
-    pending_signal_wakeup(); signal_wait_preparation();
+    pending_signal_wakeup(); signal_wait_preparation(); signal_wait_cancellation();
     exclusive_signal_entry();
     native_signal_query();
     logical_signal_frame();
@@ -10361,6 +11170,8 @@ int main(int argc,char **argv) {
     group_listen_publication();
     native_terminal_journal();
     debugger_observed_syscalls();
+    debugger_register_observations();
+    private_wait_observation();
     signal_wait_selection();
     pending_queue_scan(); pending_signal_ownership(); debugger_pending_queues(); signalfd_information();
     debug_host_exit();
@@ -10370,14 +11181,18 @@ int main(int argc,char **argv) {
     filter_listener_ownership();
     trace_policy_admission();
     filter_birth_order();
+    fork_mapping_order();
+    filter_preflight_order();
     filter_replay_ownership();
     receive_error_queue();
     nonblocking_socket_admission();
     udp_connect_immediate();
     socket_control_lengths();
+    inet_send_custody();
     resident_receive_admission();
     event_completion();
     lost_stop_delivery();
+    pair_rollback_custody();
     orphan_loan_retirement();
     queued_loan_retirement(); provisional_retirement_identity(); loan_pending_lifecycle(); uncertain_loan_with_survivor();
     resident_loan_retirement();
@@ -10385,6 +11200,7 @@ int main(int argc,char **argv) {
     readiness_local_duplicate();
     readiness_resident_native();
     with_buffer_wakeup(readiness_transport_pressure);
+    readiness_restore_failure();
     signal_shield_ownership();
     typed_transfer_ownership();
     metadata_mask_mutation();
@@ -10398,6 +11214,7 @@ int main(int argc,char **argv) {
     memory_shared_mutations();
     memory_observation_routes();
     entry_revocation_lost_stop();
+    stopped_path_admission();
     machine_context_admission();
     native_alias_routing();
     execution_context_contract();
@@ -10412,7 +11229,8 @@ int main(int argc,char **argv) {
     pair_selector_scope();
     selector_actor_scope();
     duplicate_prepared_admission();
-    fd_shared_mutations(); pidfd_shared_birth(); process_shared_waits(); process_remote_repair(); close_shared_completion();
+    fd_shared_mutations(); private_descriptor_table(); pidfd_shared_birth();
+    process_shared_waits(); process_remote_repair(); close_shared_completion();
     process_signal_admission();
     duplicate_close_transport();
     native_ioctl_route();
@@ -10424,9 +11242,11 @@ int main(int argc,char **argv) {
     for (unsigned mode=0;mode<4;++mode) {
         completed_open(mode,SIGUSR1); completed_open(mode,SIGRTMAX);
     }
+    handshake_waits(); readiness_poll_observers();
     provider_wait_restarts(); provider_wait_boundaries(); wait_admission_wakeup(); readiness_wait_retirement(); readiness_expired_observer(); readiness_timespec_compat(); debugger_wait_cancellation(); debugger_shared_waits();
     process_wait_signal_receipts();
     memory_shared_detach();
+    freezer_entry_return();
     adapter_native_receipts();
     duplicate_entry_receipts();
     mapping_shared_provider();

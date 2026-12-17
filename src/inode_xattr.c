@@ -3,6 +3,7 @@
 #include "inode_xattr.h"
 #include "inode_native.h"
 #include "inode_leaf.h"
+#include "inode_overlay.h"
 #include "fs_operation.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -46,13 +47,12 @@ static int detached_key(struct md_inode_store *s,const struct mdi_node *node,cha
     }
     if (size<0) return -errno;
     key[32]=0;
-    return size==32 && strspn(key,"0123456789abcdef")==32 ? 0 : -EIO;
+    return size==32 && md_hex_id_field(key) ? 0 : -EIO;
 }
 static ssize_t virtual_get(struct md_inode_store *s,const struct mdi_node *node,const char *attribute,void *out,size_t capacity) {
     char identity[33];
-    if (node->native && mdi_overlay_attribute(attribute)) {
-        int key=mdi_overlay_attribute(attribute);
-        if (!key) return -ENODATA;
+    int key=node->native ? mdi_overlay_attribute(attribute) : 0;
+    if (key) {
         char name[32],path[NAME_MAX+96]; native_control(key,name);
         int r=mdi_backing_path(s,node,path,sizeof(path));
         if (r) return r;
@@ -61,9 +61,7 @@ static ssize_t virtual_get(struct md_inode_store *s,const struct mdi_node *node,
     }
     int r=node->native ? detached_key(s,node,identity,0) : 0;
     sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_prepare(s,node->native
-        ? "SELECT value FROM detached_xattrs WHERE identity=?1 AND name=?2"
-        : "SELECT value FROM inode_xattrs WHERE object=?1 AND name=?2",&q);
+    if (!r) r=mdi_query_acquire(s,node->native ? MDI_DETACHED_XATTR_GET : MDI_XATTR_GET,&q);
     if (!r) r=mdi_bind_id(q,1,node->native ? identity : node->id);
     if (!r) r=mdi_sql_error(sqlite3_bind_text(q,2,attribute,-1,SQLITE_STATIC));
     ssize_t size=0;
@@ -78,7 +76,7 @@ static ssize_t virtual_get(struct md_inode_store *s,const struct mdi_node *node,
             else if (capacity && size) memcpy(out,sqlite3_column_blob(q,0),(size_t)size);
         }
     }
-    sqlite3_finalize(q); return r ? r : size;
+    r=mdi_query_release(q,r); return r ? r : size;
 }
 int mdi_xattr_virtual_set(struct md_inode_store *s,const struct mdi_node *node,
         const char *name,const void *value,size_t size) {
@@ -95,16 +93,12 @@ int mdi_xattr_virtual_set(struct md_inode_store *s,const struct mdi_node *node,
     char identity[33];
     int r=node->native ? detached_key(s,node,identity,1) : 0;
     sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_prepare(s,node->native
-        ? "INSERT INTO detached_xattrs(identity,name,value) VALUES(?1,?2,?3) "
-            "ON CONFLICT(identity,name) DO UPDATE SET value=excluded.value"
-        : "INSERT INTO inode_xattrs(object,name,value) VALUES(?1,?2,?3) "
-            "ON CONFLICT(object,name) DO UPDATE SET value=excluded.value",&q);
+    if (!r) r=mdi_query_acquire(s,node->native ? MDI_DETACHED_XATTR_SET : MDI_XATTR_SET,&q);
     if (!r) r=mdi_bind_id(q,1,node->native ? identity : node->id);
     if (!r) r=mdi_sql_error(sqlite3_bind_text(q,2,name,-1,SQLITE_STATIC));
     if (!r && value) r=mdi_sql_error(sqlite3_bind_blob(q,3,value,(int)size,SQLITE_STATIC));
     if (!r) r=mdi_sql_error(mdi_step(s,q));
-    sqlite3_finalize(q); return r;
+    return mdi_query_release(q,r);
 }
 int mdi_xattr_host_private(const char *name) {
     return !strcmp(name,"security.selinux") || mdi_native_private_attribute(name);
@@ -147,8 +141,9 @@ ssize_t mdi_xattr_get(struct md_inode_store *s,const struct mdi_node *node,
     return size<0 ? -errno : size;
 }
 int mdi_xattr_virtual_copy(struct md_inode_store *target,const struct mdi_node *to,
-        struct md_inode_store *source,const struct mdi_node *from) {
+        struct md_inode_store *source,const struct mdi_node *from,enum mdi_xattr_copy mode) {
     if (from->native) {
+        if (mode!=MDI_XATTR_NEW) return -EINVAL;
         for (int key=1;key<=4;++key) {
             ssize_t n=virtual_get(source,from,controls[key-1],NULL,0);
             if (n==-ENODATA) continue;
@@ -163,11 +158,14 @@ int mdi_xattr_virtual_copy(struct md_inode_store *target,const struct mdi_node *
         return 0;
     }
     sqlite3_stmt *q=NULL;
-    int r=mdi_prepare(target,"DELETE FROM inode_xattrs WHERE object=?1",&q);
-    if (!r) r=mdi_bind_id(q,1,to->id);
-    if (!r) r=mdi_sql_error(mdi_step(target,q));
-    sqlite3_finalize(q); q=NULL;
-    if (!r) r=mdi_prepare(source,"SELECT name,value FROM inode_xattrs WHERE object=?1",&q);
+    int r=0;
+    if (mode==MDI_XATTR_REPLACE) {
+        r=mdi_query_acquire(target,MDI_XATTR_CLEAR,&q);
+        if (!r) r=mdi_bind_id(q,1,to->id);
+        if (!r) r=mdi_sql_error(mdi_step(target,q));
+        r=mdi_query_release(q,r); q=NULL;
+    }
+    if (!r) r=mdi_query_acquire(source,MDI_XATTR_VALUES,&q);
     if (!r) r=mdi_bind_id(q,1,from->id);
     while (!r) {
         int next=mdi_step(source,q);
@@ -176,14 +174,28 @@ int mdi_xattr_virtual_copy(struct md_inode_store *target,const struct mdi_node *
         const char *name=(const char *)sqlite3_column_text(q,0);
         int size=sqlite3_column_bytes(q,1);
         if (!name || !mdi_xattr_virtual(name)) { r=-EIO; break; }
+        /* The writer owns the upper's whiteouts and opacity, independently
+         * of the visible attributes inherited from a lower object. */
+        if (mode==MDI_XATTR_COPY_UP && mdi_overlay_private_attribute(name)) continue;
         const void *value=sqlite3_column_type(q,1)==SQLITE_NULL ? NULL : size ? sqlite3_column_blob(q,1) : "";
         r=mdi_xattr_virtual_set(target,to,name,value,(size_t)size);
     }
-    sqlite3_finalize(q); return r;
+    return mdi_query_release(q,r);
+}
+static int set_virtual(struct md_inode_store *s,const struct mdi_node *node,const char *name,
+        const void *value,size_t size) {
+    int r=mdi_xattr_virtual_set(s,node,name,value,size);
+    if (r || !s->overlay || node->native) return r;
+    /* Update a mapped upper in the same transaction. First copy-up instead
+     * publishes the complete guest attribute set, including this change. */
+    struct md_inode_store *upper;
+    struct mdi_node target;
+    int mapped=mdi_overlay_upper(s,node,&upper,&target);
+    if (mapped<0) return mapped;
+    return mapped ? mdi_xattr_virtual_set(upper,&target,name,value,size) : mdi_overlay_touch(s,node);
 }
 static int visible(struct md_inode_store *s,const char *name,int internal) {
-    if (!strcmp(name,"security.selinux") || !strcmp(name,MD_FILE_CAPABILITY_NAME) || !strcmp(name,MD_ACL_ACCESS_NAME)
-            || !strcmp(name,MD_ACL_DEFAULT_NAME)) return 0;
+    if (!strcmp(name,"security.selinux") || !strcmp(name,MD_FILE_CAPABILITY_NAME) || md_acl_kind(name)) return 0;
     if (internal) return 1;
     if (s->lifetime->filesystem_kind==MD_FILESYSTEM_OVERLAY && mdi_overlay_private_attribute(name)) return 0;
     return strncmp(name,"trusted.",8) || !s->identity || md_identity_capable_in(s->identity,NULL,CAP_SYS_ADMIN);
@@ -203,9 +215,8 @@ ssize_t mdi_xattr_names(struct md_inode_store *s,const struct mdi_node *node,
     char identity[33];
     int detached=node->native ? detached_key(s,node,identity,0) : -ENODATA;
     int r=detached && detached!=-ENODATA ? detached : 0;
-    if (!r && (!node->native || !detached)) r=mdi_prepare(s,node->native
-        ? "SELECT name,value IS NOT NULL FROM detached_xattrs WHERE identity=?1"
-        : "SELECT name,value IS NOT NULL FROM inode_xattrs WHERE object=?1",&q);
+    if (!r && (!node->native || !detached))
+        r=mdi_query_acquire(s,node->native ? MDI_DETACHED_XATTR_NAMES : MDI_XATTR_NAMES,&q);
     if (!r && q) r=mdi_bind_id(q,1,node->native ? identity : node->id);
     unsigned replaced=0,present=0;
     size_t length=0;
@@ -219,7 +230,7 @@ ssize_t mdi_xattr_names(struct md_inode_store *s,const struct mdi_node *node,
         if (key) replaced|=1U<<(key-1);
         if (sqlite3_column_int(q,1) && visible(s,name,internal)) r=append(out,capacity,&length,name);
     }
-    sqlite3_finalize(q);
+    r=mdi_query_release(q,r);
     if (!r && node->native) for (int key=1;key<=4;++key) {
         ssize_t n=virtual_get(s,node,controls[key-1],NULL,0);
         if (n>=0) present|=1U<<(key-1);
@@ -253,9 +264,8 @@ void md_inode_xattr_origin(struct md_inode_store *s,const struct md_fs_request *
     if (r) { out->error=r; return; }
     struct mdi_node node;
     if (named) {
-        struct mdi_location loc;
-        r=mdi_walk(s,q->directory[0],q->path[0],q->flags&AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW,0,&loc);
-        if (!r) node=loc.node;
+        r=mdi_walk_node(s,q->directory[0],q->path[0],
+            q->flags&AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW,&node,NULL);
         if (!r && write) r=mdi_write(s);
     } else if (!write && s->identity && !s->overlay && native_leaf) {
         struct stat st;
@@ -295,7 +305,7 @@ void md_inode_xattr_origin(struct md_inode_store *s,const struct md_fs_request *
             else if (size>=0 && set && (flags&XATTR_CREATE)) r=-EEXIST;
             else if (size==-ENODATA && (remove || (flags&XATTR_REPLACE))) r=-ENODATA;
             if (!r && !mdi_overlay_attribute(name) && (!node.native || node.attached)) r=mdi_leaf_promote(s,&node);
-            if (!r) r=mdi_xattr_virtual_set(s,&node,name,remove ? NULL : q->value_size ? q->value : "",q->value_size);
+            if (!r) r=set_virtual(s,&node,name,remove ? NULL : q->value_size ? q->value : "",q->value_size);
         } else if (!r) {
             r=mdi_copy_up(s,&node);
             char target[NAME_MAX+96]; if (!r) r=mdi_backing_path(s,&node,target,sizeof(target));

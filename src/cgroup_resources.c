@@ -112,13 +112,12 @@ int md_cgroup_machine_sets(cpu_set_t *cpus,cpu_set_t *mems) {
     text[strcspn(text,"\n")]=0;
     return parse_set(text,mems);
 }
-int md_cgroup_policy_write(struct md_cgroup_policy *p,unsigned file,char *text,
-        const cpu_set_t *cpus,const cpu_set_t *mems) {
+int md_cgroup_policy_write(struct md_cgroup_policy *p,unsigned file,char *text,const cpu_set_t *allowed) {
     if (file>=MD_CG_RESOURCE_COUNT || !(md_cgroup_resource_controls[file].mode&0200)) return -EACCES;
     if (file==MD_CG_CPUSET_CPUS || file==MD_CG_CPUSET_MEMS) {
         cpu_set_t next,intersection;
         int error=parse_set(text,&next); if (error) return error;
-        CPU_AND(&intersection,&next,file==MD_CG_CPUSET_CPUS ? cpus : mems);
+        CPU_AND(&intersection,&next,allowed);
         if (!CPU_EQUAL(&next,&intersection)) return -EINVAL;
         *(file==MD_CG_CPUSET_CPUS ? &p->cpus : &p->mems)=next; return 0;
     }
@@ -140,7 +139,7 @@ int md_cgroup_policy_write(struct md_cgroup_policy *p,unsigned file,char *text,
     p->values[file]=value; return 0;
 }
 void md_cgroup_resource_text(FILE *stream,const struct md_cgroup_policy *p,unsigned file,
-        const struct md_cgroup_usage *usage,const cpu_set_t *cpus,const cpu_set_t *mems) {
+        const struct md_cgroup_usage *usage,const cpu_set_t *effective) {
     uint64_t value=p->values[file];
     switch (file) {
     case MD_CG_CPU_STAT:
@@ -152,8 +151,8 @@ void md_cgroup_resource_text(FILE *stream,const struct md_cgroup_policy *p,unsig
         fprintf(stream," %" PRIu64 "\n",p->period); return;
     case MD_CG_CPUSET_CPUS: set_text(stream,&p->cpus); return;
     case MD_CG_CPUSET_MEMS: set_text(stream,&p->mems); return;
-    case MD_CG_CPUSET_CPUS_EFFECTIVE: set_text(stream,cpus); return;
-    case MD_CG_CPUSET_MEMS_EFFECTIVE: set_text(stream,mems); return;
+    case MD_CG_CPUSET_CPUS_EFFECTIVE: case MD_CG_CPUSET_MEMS_EFFECTIVE:
+        set_text(stream,effective); return;
     case MD_CG_MEMORY_CURRENT: value=usage->anon+usage->file+usage->shmem; break;
     case MD_CG_MEMORY_PEAK: value=usage->peak; break;
     case MD_CG_MEMORY_SWAP_CURRENT: value=usage->swap; break;

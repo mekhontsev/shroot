@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "sealed_manifest.h"
 #include "proc_sysctl.h"
 #include "uts_namespace.h"
 #include "task_resources.h"
@@ -7,17 +8,13 @@
 #include "mount_policy.h"
 #include "control_event.h"
 #include "inode_watch.h"
-#include "sysctl_value.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
-#include <linux/memfd.h>
 #include <poll.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 const char *md_proc_sysctl_name(enum md_proc_file_kind kind) {
@@ -40,8 +37,7 @@ const char *md_proc_sysctl_name(enum md_proc_file_kind kind) {
 }
 const char *md_proc_sysctl_directory(enum md_proc_file_kind kind) {
     if (kind==MD_PROC_FILE_NR_OPEN) return "sys/fs";
-    return kind>=MD_PROC_FILE_INOTIFY_INSTANCES && kind<=MD_PROC_FILE_INOTIFY_QUEUE
-        ? "sys/fs/inotify" : "sys/kernel";
+    return md_proc_sysctl_inotify(kind) ? "sys/fs/inotify" : "sys/kernel";
 }
 static char *field(struct utsname *names, enum md_proc_file_kind kind) {
     switch (kind) {
@@ -53,11 +49,8 @@ static char *field(struct utsname *names, enum md_proc_file_kind kind) {
     default: return NULL;
     }
 }
-static int inotify_limit(enum md_proc_file_kind kind) {
-    return kind>=MD_PROC_FILE_INOTIFY_INSTANCES && kind<=MD_PROC_FILE_INOTIFY_QUEUE;
-}
 static int writable(enum md_proc_file_kind kind) {
-    return kind<=MD_PROC_FILE_DOMAINNAME || inotify_limit(kind);
+    return kind<=MD_PROC_FILE_DOMAINNAME || md_proc_sysctl_inotify(kind);
 }
 int md_proc_sysctl_access(enum md_proc_file_kind kind, const struct md_identity *id,
         unsigned mode, int effective) {
@@ -72,9 +65,6 @@ int md_proc_sysctl_access(enum md_proc_file_kind kind, const struct md_identity 
 long md_proc_sysctl_read(const struct md_uts_namespace *uts, enum md_proc_file_kind kind,
         void *out, size_t capacity, int64_t offset) {
     if (offset<0) return -EINVAL;
-    struct utsname names;
-    char scalar[16];
-    const char *text;
     if (kind>=MD_PROC_FILE_OVERFLOWUID && kind<=MD_PROC_FILE_INOTIFY_QUEUE) {
         unsigned value=MD_USER_OVERFLOW_ID;
         switch (kind) {
@@ -86,13 +76,12 @@ long md_proc_sysctl_read(const struct md_uts_namespace *uts, enum md_proc_file_k
         case MD_PROC_FILE_INOTIFY_QUEUE: value=md_inode_watch_queue_limit(); break;
         default: break;
         }
-        snprintf(scalar,sizeof(scalar),"%u",value);
-        text=scalar;
-    } else {
-        if (!uts) return -EINVAL;
-        md_uts_namespace_read(uts,&names);
-        text=field(&names,kind);
+        return md_sysctl_read_uint(value,out,capacity,offset);
     }
+    if (!uts) return -EINVAL;
+    struct utsname names;
+    md_uts_namespace_read(uts,&names);
+    const char *text=field(&names,kind);
     if (!text) return -EINVAL;
     size_t length=strlen(text);
     if ((uint64_t)offset>length || !capacity) return 0;
@@ -109,7 +98,7 @@ long md_proc_sysctl_write(struct md_uts_namespace *uts, enum md_proc_file_kind k
     if (!size) return 0;
     int64_t next;
     if (size>INT64_MAX || __builtin_add_overflow(*offset,(int64_t)size,&next)) return -EINVAL;
-    if (inotify_limit(kind)) {
+    if (md_proc_sysctl_inotify(kind)) {
         int error=0;
         if (!*offset) {
             uint32_t value=0;
@@ -121,19 +110,12 @@ long md_proc_sysctl_write(struct md_uts_namespace *uts, enum md_proc_file_kind k
         if (!error) *offset=next;
         return error ? error : (long)size;
     }
-    if (!uts) return -EINVAL;
-    struct utsname names; md_uts_namespace_read(uts,&names);
-    char *text=field(&names,kind);
-    if ((uint64_t)*offset>strlen(text)) return (long)size;
-    size_t position=(size_t)*offset;
-    for (size_t i=0;i<size && position<sizeof(names.nodename)-1;++i) {
-        char c=((const char *)data)[i];
-        if (!c || c=='\n') break;
-        text[position++]=c;
-    }
-    int error=md_uts_namespace_set(uts,kind==MD_PROC_FILE_DOMAINNAME,text,position);
-    if (!error) *offset=next;
-    return error ? error : (long)size;
+    const char *text=data;
+    size_t length=0,limit=md_proc_sysctl_input(kind,size);
+    while (length<limit && text[length] && text[length]!='\n') ++length;
+    int changed=md_uts_namespace_set_suffix(uts,kind==MD_PROC_FILE_DOMAINNAME,*offset,text,length);
+    if (changed>0) *offset=next;
+    return changed<0 ? changed : (long)size;
 }
 
 int md_proc_sysctl_stat(enum md_proc_file_kind kind,struct stat *out) {
@@ -185,11 +167,8 @@ static long write_value(void *context,const struct md_control_actor *actor,const
 static int carrier(struct sysctl_file *f) {
     int current=atomic_load_explicit(&f->carrier,memory_order_acquire);
     if (current>=0) return current;
-    int fd=(int)syscall(SYS_memfd_create,"sysctl",MFD_CLOEXEC|MFD_ALLOW_SEALING);
-    if (fd<0) return -errno;
-    if (fcntl(fd,F_ADD_SEALS,F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE)) {
-        int error=-errno; close(fd); return error;
-    }
+    int fd=md_sealed_carrier("sysctl",NULL);
+    if (fd<0) return fd;
     /* Placements/prototypes need no native file. The open description owns
      * the first published carrier; concurrent captures borrow that same OFD. */
     if (!atomic_compare_exchange_strong_explicit(&f->carrier,&current,fd,
@@ -198,15 +177,7 @@ static int carrier(struct sysctl_file *f) {
     return current;
 }
 static int descriptor(void *context,int flags) {
-    int backing=carrier(context);
-    if (backing<0) return backing;
-    if (!(flags&O_PATH)) {
-        int fd=fcntl(backing,F_DUPFD_CLOEXEC,3);
-        return fd<0 ? -errno : fd;
-    }
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",backing);
-    int fd=open(path,O_PATH|O_CLOEXEC);
-    return fd<0 ? -errno : fd;
+    return md_sealed_carrier_descriptor(carrier(context),flags);
 }
 static struct md_control_file create(enum md_proc_file_kind,struct md_fs_anchor *,struct md_control_event *);
 static void *at(void *context,struct md_fs_anchor *origin) {

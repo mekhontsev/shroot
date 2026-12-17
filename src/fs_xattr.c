@@ -1,12 +1,12 @@
 #define _GNU_SOURCE
 #include "fs_engine.h"
 #include "fs_continuation.h"
+#include "host_open.h"
 #include "posix_acl.h"
 #include "inode_internal.h"
 #include "inode_xattr.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/xattr.h>
@@ -18,8 +18,7 @@ static void selected(struct md_filesystem *fs, const struct md_fs_request *q,
     int list=q->mode==MD_FS_XATTR_LIST, set=q->mode==MD_FS_XATTR_SET;
     int remove=q->mode==MD_FS_XATTR_REMOVE;
     const char *name=q->path[1] ? q->path[1] : "";
-    unsigned acl=!strcmp(name,MD_ACL_ACCESS_NAME) ? MD_ACL_ACCESS
-        : !strcmp(name,MD_ACL_DEFAULT_NAME) ? MD_ACL_DEFAULT : 0;
+    unsigned acl=md_acl_kind(name);
     struct md_fs_request local={.directory={fd,-1},.origin={origin,NULL}};
     if (acl) {
         local.operation=set ? MD_FS_SETACL : remove ? MD_FS_REMOVEACL : MD_FS_GETACL;
@@ -55,7 +54,7 @@ static void selected(struct md_filesystem *fs, const struct md_fs_request *q,
     md_fs_view_execute(fs,&local,out,output);
     if (out->error!=-EXDEV) return;
     *out=(struct md_fs_result){.fd=-1};
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
+    char path[64]; md_descriptor_path(path,0,fd);
     void *data=output ? output->data : NULL;
     size_t capacity=output ? output->capacity : 0;
     ssize_t result;
@@ -85,8 +84,11 @@ static void selected(struct md_filesystem *fs, const struct md_fs_request *q,
 static void opened(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *open,struct md_fs_anchor **origin,struct md_fs_result *out,
         const struct md_fs_output *output) {
-    *out=*open; out->fd=-1;
-    if (out->error) return;
+    if (open->error) {
+        *out=*open; out->fd=-1; out->open_completion=(struct md_open_completion){0};
+        return;
+    }
+    *out=(struct md_fs_result){.fd=-1};
     int fd=open->fd>=0 ? open->fd : md_fs_anchor_fd(*origin);
     selected(fs,q,fd,*origin,out,output);
 }
@@ -126,8 +128,7 @@ static void execute(struct md_filesystem *fs, const struct md_fs_request *q,
         const char *name=q->path[1] ? q->path[1] : "";
         /* Inode-owned attributes need the admitted name, not a transient
          * open. ACL and capability objects retain their typed operations. */
-        if (strcmp(name,MD_ACL_ACCESS_NAME) && strcmp(name,MD_ACL_DEFAULT_NAME)
-                && strcmp(name,MD_FILE_CAPABILITY_NAME)) md_fs_view_execute(fs,q,out,output);
+        if (!md_acl_kind(name) && strcmp(name,MD_FILE_CAPABILITY_NAME)) md_fs_view_execute(fs,q,out,output);
         else md_fs_xattr_path(fs,q,out,output);
         return;
     }
@@ -137,11 +138,11 @@ static void mapped_result(struct md_filesystem *fs,const struct md_fs_request *q
         struct md_fs_result *result,struct md_fs_anchor **origin,struct md_fs_result *out,
         const struct md_fs_output *output) {
     (void)origin;
-    *out=*result; result->fd=-1;
+    *out=*result; result->fd=-1; result->open_completion=(struct md_open_completion){0};
     const struct md_identity *id=fs->store->identity;
     const char *name=q->path[1] ? q->path[1] : "";
     if (!out->error && id && id->user_namespace && q->mode==MD_FS_XATTR_GET && out->size
-            && (!strcmp(name,MD_ACL_ACCESS_NAME) || !strcmp(name,MD_ACL_DEFAULT_NAME))) {
+            && md_acl_kind(name)) {
         if (!output || !md_acl_valid(output->data,out->size)) out->error=-EIO;
         else out->error=md_acl_map(output->data,out->size,id,0);
         if (out->error) out->size=out->position=0;
@@ -151,8 +152,7 @@ void md_fs_xattr(struct md_filesystem *fs, const struct md_fs_request *q,
         struct md_fs_result *out, const struct md_fs_output *output) {
     const struct md_identity *id=fs->store->identity;
     const char *name=q->path[1] ? q->path[1] : "";
-    int mapped_acl=id && id->user_namespace
-        && (!strcmp(name,MD_ACL_ACCESS_NAME) || !strcmp(name,MD_ACL_DEFAULT_NAME));
+    int mapped_acl=id && id->user_namespace && md_acl_kind(name);
     struct md_acl *value=NULL;
     struct md_fs_request local;
     if (mapped_acl && q->mode==MD_FS_XATTR_SET && q->value_size) {

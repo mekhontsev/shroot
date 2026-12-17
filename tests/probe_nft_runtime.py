@@ -331,29 +331,23 @@ def main():
     suite.report['network'] = args.network
     target = '/tmp/md-nft-' + suite.report['id']
     runner = suite.guest(args.store, '--user', '0:0', '--network', args.network)
-    created = False
     try:
         suite.upload(Path(__file__), suite.base + '/probe.py')
-        suite.command(runner + ['--', '/bin/mkdir', target], quiet=True)
-        created = True
-        output = suite.command(runner + ['--bind-ro', suite.base, target, '--deadline-seconds', '180', '--',
-                                        '/usr/bin/python3', target + '/probe.py', '--guest'], quiet=True, timeout=200)
-        reports = [line.removeprefix('NFT_REPORT ') for line in output.splitlines() if line.startswith('NFT_REPORT ')]
-        assert len(reports) == 1, output[-2000:]
-        report = json.loads(reports[0])
-        suite.report['nftables'] = report
-        assert report['passed'], report.get('failure')
+        with suite.guest_directories(runner, target, quiet=True):
+            output = suite.command(runner + ['--bind-ro', suite.base, target, '--deadline-seconds', '180', '--',
+                                            '/usr/bin/python3', target + '/probe.py', '--guest'], quiet=True, timeout=200)
+            reports = [line.removeprefix('NFT_REPORT ') for line in output.splitlines() if line.startswith('NFT_REPORT ')]
+            assert len(reports) == 1, output[-2000:]
+            report = json.loads(reports[0])
+            suite.report['nftables'] = report
+            assert report['passed'], report.get('failure')
         suite.report['passed'] = True
         print('PASS stock nft/iptables-nft: TCP REJECT, catalogue, rollback, verdict maps, chain counters, xt NAT and cleanup')
     finally:
         try:
-            if created:
-                suite.command(runner + ['--', '/bin/rmdir', target], quiet=True)
+            suite.command(['rm', '-rf', suite.base], quiet=True)
         finally:
-            try:
-                suite.command(['rm', '-rf', suite.base], quiet=True)
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 if __name__ == '__main__':

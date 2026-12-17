@@ -90,9 +90,11 @@ Child-notification metadata has a separate lifetime: copied PID mappings and
 credentials survive reaping without retaining process-limit charges, task
 resources or namespace references. See [PID views](namespace-providers.md#pid-and-proc-views).
 Normal file/socket IO does not inspect counters or scan tasks.
-Cached accounting scopes use stable namespace identity values, including their
-generation, rather than owning namespace references. Keeping an accounting
-ceiling must not keep a dead user namespace charged against its ancestor quota.
+Each user namespace captures its creator's soft limit at creation. Its ceiling
+survives an interval with no member tasks, including when a namespace FD keeps
+it alive. The supervisor indexes charges by UID and namespace identity, including
+generation. The last direct or descendant charge retires the counter; counters
+own no namespace references.
 
 `getrlimit`, `setrlimit`, `prlimit64` and typed proc `limits` agree. Foreign target
 authorization uses guest credentials; raising the hard limit requires initial
@@ -317,7 +319,9 @@ Mounted proc aliases share this owner; ordinary users cannot write it.
 `/dev/kmsg` is a private bounded journal, not `/proc/kmsg` or Android kernel logs.
 It supports guest-written records, independent open cursors, shared dup cursors,
 blocking/nonblocking reads, poll, supported seeks and overrun reporting. A short
-buffer consumes its record as on Linux. No host OOM messages or guest OOM kills
+buffer consumes its record as on Linux. Poll subscribers see new appends, not
+extra edges when a read leaves older records queued. Opening a writer does not
+subscribe it to read wakeups. No host OOM messages or guest OOM kills
 are synthesized. A newly imported device tree starts a new journal; independent
 supervisor transfer does not preserve journal contents.
 

@@ -66,11 +66,13 @@ void md_stack_channel_refused(struct md_stack_interface *i,const struct md_filte
     }
 }
 static void flush(struct md_stack_channel *c) {
-    unsigned char data[65536];
+    unsigned char scratch[UINT16_MAX];
     for(unsigned budget=0;c->head && !c->result && budget<16;++budget) {
         struct received *q=c->head;
         size_t size=q->packet->tot_len-q->offset;
-        pbuf_copy_partial(q->packet,data,(u16_t)size,(u16_t)q->offset);
+        const void *data=size ? pbuf_get_contiguous(q->packet,scratch,sizeof(scratch),
+            (u16_t)size,(u16_t)q->offset) : scratch;
+        if(!data) { fail(c,-EIO); break; }
         ssize_t sent=send(c->fd,data,size,MSG_DONTWAIT|MSG_NOSIGNAL);
         if(sent<0) {
             if(errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) fail(c,-errno);
@@ -115,13 +117,14 @@ static void ready(void *context,uint32_t events) {
     struct md_stack_channel *c=context;
     struct md_lwip_context *previous=md_lwip_enter(c->owner->context);
     if(events&EPOLLOUT) flush(c);
-    unsigned char data[65536];
+    unsigned char data[UINT16_MAX];
     for(unsigned budget=0;!c->result && !c->write_closed && budget<16;++budget) {
-        size_t capacity=c->udp ? 65535 : c->tcp ? tcp_sndbuf(c->tcp) : 0;
+        size_t capacity=c->udp ? sizeof(data) : c->tcp ? tcp_sndbuf(c->tcp) : 0;
         if(!capacity) break;
         if(capacity>sizeof(data)) capacity=sizeof(data);
-        if(capacity>65535) capacity=65535;
-        ssize_t bytes=recv(c->fd,data,capacity,MSG_DONTWAIT|MSG_PEEK);
+        /* TCP must retain bytes until lwIP accepts them. UDP consumes one
+         * datagram even when the packet stack drops it under pressure. */
+        ssize_t bytes=recv(c->fd,data,capacity,MSG_DONTWAIT|(c->udp ? 0 : MSG_PEEK));
         if(bytes<0) {
             if(errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) fail(c,-errno);
             break;
@@ -154,8 +157,7 @@ static void ready(void *context,uint32_t events) {
         } else error=tcp_write(c->tcp,data,(u16_t)bytes,TCP_WRITE_FLAG_COPY);
         if(error==ERR_MEM || error==ERR_BUF) { if(c->tcp) c->blocked=1; break; }
         if(error) { fail(c,md_stack_error(error)); break; }
-        ssize_t consumed=recv(c->fd,data,(size_t)bytes,MSG_DONTWAIT);
-        if(consumed!=bytes) { fail(c,-EIO); break; }
+        if(c->tcp && recv(c->fd,data,(size_t)bytes,MSG_DONTWAIT)!=bytes) { fail(c,-EIO); break; }
     }
     if(c->tcp && !c->result) tcp_output(c->tcp);
     interests(c); md_stack_arm(c->owner); md_lwip_leave(previous);
@@ -234,34 +236,26 @@ int md_network_stack_connect(struct md_network_fabric *fabric,const struct md_ne
     if(error) { close(peer); md_network_stack_close(c); return error; }
     *out=c; return peer;
 }
-static struct md_ip_address address(const ip_addr_t *a) {
-    return IP_IS_V6(a) ? md_ip_load(AF_INET6,ip_2_ip6(a)->addr) : md_ip_v4(ip4_addr_get_u32(ip_2_ip4(a)));
-}
 static err_t accept_packet(void *context,struct tcp_pcb *pcb,err_t status) {
     struct md_network_stack *s=context;
+    if(!pcb) return status;
     struct md_stack_interface *i=ip_current_input_netif()->state;
     if(status || !i || i->owner!=s) { tcp_abort(pcb); return ERR_ABRT; }
     int peer;
     struct md_stack_channel *c=new_channel(i,SOCK_STREAM,&peer);
     if(!c) { tcp_abort(pcb); return ERR_ABRT; }
     attach_tcp(c,pcb);
-    struct md_filter_packet p={.source=address(&pcb->remote_ip),.destination=address(&pcb->local_ip),
+    struct md_filter_packet p={.source=md_stack_address(&pcb->remote_ip),.destination=md_stack_address(&pcb->local_ip),
         .source_port=htons(pcb->remote_port),.destination_port=htons(pcb->local_port),.protocol=IPPROTO_TCP,.state=8};
     int error=md_network_forward_packet(s->space,i->index,SOCK_STREAM,&p,peer,c);
     if(error) { close(peer); md_network_stack_close(c); return ERR_ABRT; }
     interests(c); return ERR_OK;
 }
-int md_stack_channel_input(struct md_network_stack *s,struct md_stack_interface *i,struct pbuf *buffer,unsigned protocol) {
-    const ip_addr_t *source=ip_current_src_addr();
-    unsigned header=ip_current_header_tot_len();
-    unsigned minimum=protocol==IPPROTO_TCP ? 20 : 8;
-    if(buffer->tot_len<header+minimum) return 0;
-    unsigned char transport[20]; pbuf_copy_partial(buffer,transport,(u16_t)minimum,(u16_t)header);
-    struct md_filter_packet p={.source=address(source),.destination=address(ip_current_dest_addr()),
-        .protocol=protocol,.state=8};
-    memcpy(&p.source_port,transport,2); memcpy(&p.destination_port,transport+2,2);
-    ip_addr_t local=*ip_current_dest_addr(),remote=*source;
-    u16_t port=ntohs(p.destination_port),remote_port=ntohs(p.source_port);
+int md_stack_channel_input(struct md_stack_interface *i,struct pbuf *buffer,const struct md_stack_transport *t) {
+    struct md_network_stack *s=i->owner;
+    unsigned protocol=t->protocol;
+    ip_addr_t local=*ip_current_dest_addr(),remote=*ip_current_src_addr();
+    u16_t port=ntohs(t->destination_port),remote_port=ntohs(t->source_port);
     for(struct md_stack_channel *c=s->channels;c;c=c->next) {
         if(c->index!=i->index) continue;
         int matches=protocol==IPPROTO_UDP
@@ -271,14 +265,15 @@ int md_stack_channel_input(struct md_network_stack *s,struct md_stack_interface 
                 && ip_addr_cmp(&c->tcp->local_ip,&local) && ip_addr_cmp(&c->tcp->remote_ip,&remote);
         if(!matches) continue;
         struct md_network_rejection rejection={0};
-        unsigned payload=buffer->tot_len-header-(protocol==IPPROTO_TCP ? (transport[12]>>4)*4 : 8);
-        if(c->check_policy && c->check_policy(c->policy_context,c->policy_direction,payload,&rejection)) {
+        if(c->check_policy && c->check_policy(c->policy_context,c->policy_direction,t->payload,&rejection)) {
             md_stack_packet_reject(i,buffer,protocol,rejection);
             pbuf_free(buffer); return 1;
         }
         return 0;
     }
-    if(protocol==IPPROTO_TCP && (transport[13]&0x12)!=0x02) return 0;
+    if(protocol==IPPROTO_TCP && (t->tcp_flags&0x12)!=0x02) return 0;
+    struct md_filter_packet p={.source=md_stack_address(&remote),.destination=md_stack_address(&local),
+        .source_port=t->source_port,.destination_port=t->destination_port,.protocol=protocol,.state=8};
     struct md_network_flow_path path;
     struct md_filter_packet translated=p;
     int type=protocol==IPPROTO_TCP ? SOCK_STREAM : SOCK_DGRAM;

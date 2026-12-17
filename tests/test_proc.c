@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "test_fd_count.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -37,14 +38,6 @@ static void text_link(const char *path, const char *expected) {
     text[n] = 0;
     CHECK(!strcmp(text, expected));
     CHECK(readlink(path, text, 1) == 1 && text[0] == expected[0]);
-}
-static unsigned descriptors(void) {
-    DIR *dir = opendir("/proc/self/fd");
-    CHECK(dir);
-    unsigned count = 0;
-    while (readdir(dir)) ++count;
-    closedir(dir);
-    return count;
 }
 static void file_checks(int fd, const char *original, nlink_t links) {
     for (unsigned i = 0; i < 6; ++i) {
@@ -108,7 +101,7 @@ int main(int argc, char **argv) {
     }
     namespace = argc > 2 && !strcmp(argv[2], "namespace");
     CHECK(mkdir(argv[1], 0700) == 0 && chdir(argv[1]) == 0);
-    unsigned before = descriptors();
+    unsigned before = md_test_open_fds();
     int fd = open("data", O_CREAT | O_EXCL | O_RDWR, 0600);
     CHECK(fd >= 0 && write(fd, "data", 4) == 4);
     char original[4096], path[4096], other[4096], text[4096];
@@ -266,7 +259,7 @@ int main(int argc, char **argv) {
     alias(path, sizeof(path), 0, fd);
     CHECK(open(path, O_RDONLY) == -1 && errno == ENOENT);
     CHECK(stat(path, &st) == -1 && errno == ENOENT);
-    CHECK(descriptors() == before);
+    CHECK(md_test_open_fds() == before);
     puts("PASS proc: deleted inode remains accessible, invalid descriptors fail and no FDs leak");
     return 0;
 }

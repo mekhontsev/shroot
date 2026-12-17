@@ -1,10 +1,11 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
 #include "namespace_internal.h"
+#include "file_calls.h"
 #include "proc_paths.h"
+#include "path_cursor.h"
 #include "proc_control.h"
 #include "proc_file.h"
-#include "fd_metadata.h"
 #include "descriptor_calls.h"
 #include "interception.h"
 #include "native_identity.h"
@@ -20,10 +21,6 @@
 #include "statx_abi.h"
 #include <linux/openat2.h>
 
-static int process_link(enum md_proc_kind kind) {
-    return kind==MD_PROC_FD || kind==MD_PROC_CWD || kind==MD_PROC_ROOT || kind==MD_PROC_EXE;
-}
-
 static long mount_table_open(const struct md_fs *fs,const struct md_proc_path *ref,
         const char *path,int flags,uint64_t proc_namespace) {
     if (*ref->tail) return -ENOTDIR;
@@ -31,7 +28,7 @@ static long mount_table_open(const struct md_fs *fs,const struct md_proc_path *r
     if (!(flags&O_PATH) && ((flags&MD_O_ACCMODE)!=O_RDONLY || (flags&O_TRUNC))) return -EACCES;
     if ((flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) return -EEXIST;
     if (!(flags&O_PATH) && (flags&O_DIRECT)) return -EINVAL;
-    enum md_proc_kind kind=ref->kind==MD_PROC_FOREIGN ? ref->foreign_kind : ref->kind;
+    enum md_proc_kind kind=md_proc_target_kind(ref);
     struct md_fs_request q={.operation=MD_FS_MOUNT_TABLE,.directory={-1,-1},
         .mode=kind==MD_PROC_MOUNTINFO,.flags=(unsigned)flags&(O_PATH|O_CLOEXEC)};
     char selected[PATH_MAX];
@@ -62,19 +59,15 @@ static long fdinfo_open(const struct md_fs *fs,const struct md_proc_path *ref,
     if (flags&O_DIRECTORY) return -ENOTDIR;
     if (!(flags&O_PATH) && ((flags&MD_O_ACCMODE)!=O_RDONLY || (flags&O_TRUNC))) return -EACCES;
     if ((flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) return -EEXIST;
-    char selected[96]="/proc/";
-    md_decimal(selected+md_length(selected),(unsigned)ref->process);
-    md_append(selected,sizeof(selected),"/fdinfo/");
-    md_decimal(selected+md_length(selected),(unsigned)ref->descriptor);
+    char selected[64];
+    md_descriptor_info_path(selected,ref->process,ref->descriptor);
     struct md_fs_request q={.operation=MD_FS_FDINFO,.directory={-1,ref->descriptor},
         .capture={{selected,O_RDONLY|O_CLOEXEC}},
         .mode=md_fd_ordered_flags ? MD_FS_FDINFO_ORDERED_FLAGS : 0,
         .flags=(unsigned)flags&(O_PATH|O_CLOEXEC),.offset=(int64_t)proc_namespace};
-    char target[96]="/proc/";
+    char target[64];
     if (ref->kind==MD_PROC_FOREIGN) {
-        md_decimal(target+md_length(target),(unsigned)ref->process);
-        md_append(target,sizeof(target),"/fd/");
-        md_decimal(target+md_length(target),(unsigned)ref->descriptor);
+        md_descriptor_path(target,ref->process,ref->descriptor);
         q.directory[1]=-1;
         q.capture[1]=(struct md_fs_task_capture){target,O_PATH|O_CLOEXEC};
     }
@@ -105,8 +98,8 @@ long md_namespace_host_open_resolved(const struct md_fs *fs,int base,const char 
     /* Identity selects the virtual proc object; the original dirfd/path pair
      * retains the kernel's relative openat2 scope and symlink checks. */
     struct md_proc_path ref=md_proc_path(identity);
-    enum md_proc_kind kind=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
-    if ((ref.ordinary_link || process_link(kind)) && !*ref.tail
+    enum md_proc_kind kind=md_proc_target_kind(&ref);
+    if ((ref.ordinary_link || md_proc_object_link(kind)) && !*ref.tail
             && ((how->flags&O_NOFOLLOW) || (how->resolve&RESOLVE_NO_SYMLINKS)))
         return md_host_open_resolved(base,path,how);
     if (kind==MD_PROC_MEMORY) {
@@ -129,26 +122,25 @@ long md_namespace_host_open_resolved(const struct md_fs *fs,int base,const char 
         error=md_copy(probe_path+length,sizeof(probe_path)-length,leaf);
         if (error<0) return error;
         struct open_how probe=*how; probe.flags=O_PATH|O_CLOEXEC; probe.mode=0;
-        long checked=md_host_open_resolved(base,probe_path,&probe);
+        int checked=md_host_check_resolved(base,probe_path,&probe);
         if (checked<0) return checked;
-        RAW1(close,checked);
         long result=md_proc_control_open(&ref,(int)how->flags,proc_namespace);
         return result==-EXDEV && (md_proc_native_task(kind) || md_proc_network_control(kind))
             ? md_host_open_resolved(base,path,how) : result;
     }
     if (kind==MD_PROC_MOUNTS || kind==MD_PROC_MOUNTINFO) {
-        long checked=md_host_open_resolved(base,path,how);
+        int checked=md_host_check_resolved(base,path,how);
         if (checked<0) return checked;
-        RAW1(close,checked);
         return mount_table_open(fs,&ref,identity,(int)how->flags,proc_namespace);
     }
     if (kind==MD_PROC_FDINFO) {
-        long checked=md_host_open_resolved(base,path,how);
-        if (checked<0) return checked;
         if (proc_namespace || ref.kind!=MD_PROC_FOREIGN) {
-            RAW1(close,checked);
+            int checked=md_host_check_resolved(base,path,how);
+            if (checked<0) return checked;
             return fdinfo_open(fs,&ref,(int)how->flags,proc_namespace);
         }
+        long checked=md_host_open_resolved(base,path,how);
+        if (checked<0) return checked;
         long result=fdinfo_open(fs,&ref,(int)how->flags,proc_namespace);
         if (result==-EXDEV) return checked;
         RAW1(close,checked);
@@ -156,10 +148,9 @@ long md_namespace_host_open_resolved(const struct md_fs *fs,int base,const char 
     }
     if (kind==MD_PROC_CMDLINE || kind==MD_PROC_AUXV) {
         if (*ref.tail) return -ENOTDIR;
-        long checked=md_host_open_resolved(base,path,how);
+        if (how->flags&O_PATH) return md_host_open_resolved(base,path,how);
+        int checked=md_host_check_resolved(base,path,how);
         if (checked<0) return checked;
-        if (how->flags&O_PATH) return checked;
-        RAW1(close,checked);
         return ref.kind==MD_PROC_FOREIGN
             ? md_proc_image_capture(ref.process,kind,(int)how->flags)
             : md_proc_image_open(fs,kind,(int)how->flags);
@@ -176,7 +167,7 @@ long md_namespace_host_open_resolved(const struct md_fs *fs,int base,const char 
 
 long md_namespace_proc_link_metadata(long nr,const unsigned long *a,const char *path,uint64_t mount) {
     struct md_proc_path ref=md_proc_path(path);
-    enum md_proc_kind kind=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
+    enum md_proc_kind kind=md_proc_target_kind(&ref);
     if (kind>=MD_PROC_NS_USER && kind<=MD_PROC_NS_CGROUP)
         return md_proc_control_link_metadata(&ref,nr,a,mount);
     /* The worker supplies a fully resolved no-follow proc dentry and its
@@ -221,15 +212,11 @@ static long descriptor_path(int base, char *host) {
         if (n < 0) return n;
     } else {
         if (base < 0) return -EBADF;
-        char link[64] = "/proc/thread-self/fd/";
-        md_decimal(link + md_length(link), (unsigned)base);
-        n = RAW4(readlinkat, AT_FDCWD, link, host, PATH_MAX - 1);
+        n=md_host_fd_name(base,host,PATH_MAX);
         /* A missing proc link is not a missing relative pathname. Preserve
          * EBADF for a closed dirfd without probing valid descriptors twice. */
         if (n == -ENOENT && RAW3(fcntl, base, F_GETFD, 0) == -EBADF) return -EBADF;
         if (n < 0) return n;
-        if (n == PATH_MAX - 1) return -ENAMETOOLONG;
-        host[n] = 0;
     }
     return 0;
 }
@@ -257,16 +244,12 @@ long md_namespace_relative_mount(const struct md_fs *fs, int base, char *path) {
 }
 
 static long link_result(const char *text, const unsigned long *a) {
-    if (!a[3]) return -EINVAL;
-    size_t n = md_length(text);
-    if (n > a[3]) n = a[3];
-    long r = md_write_memory((void *)a[2], text, n);
-    return r < 0 ? r : (long)n;
+    return md_file_link_result((void *)a[2],a[3],text,md_length(text));
 }
 static int link_operation(long nr, const unsigned long *a) {
     switch (nr) {
     case SYS_openat: return (a[2] & O_NOFOLLOW) || ((a[2] & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL));
-    case SYS_newfstatat: case SYS_faccessat2: return a[3] & AT_SYMLINK_NOFOLLOW;
+    case SYS_newfstatat: case SYS_faccessat2: case SYS_fchmodat2: return a[3] & AT_SYMLINK_NOFOLLOW;
     case SYS_statx: return a[2] & AT_SYMLINK_NOFOLLOW;
     case SYS_fchownat: return a[4] & AT_SYMLINK_NOFOLLOW;
     case SYS_utimensat: return a[3] & AT_SYMLINK_NOFOLLOW;
@@ -299,7 +282,7 @@ long md_namespace_paths_resolve(const struct md_fs *fs,const struct md_fs_reques
         /* A delegated lookup has not executed the mutation. Resolve its input
          * through the same table-owned capture used by mount operations. */
         struct md_proc_path ref=md_proc_path(out->data);
-        enum md_proc_kind kind=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
+        enum md_proc_kind kind=md_proc_target_kind(&ref);
         int bind_source=(q->operation==MD_FS_MOUNT && index==1 && q->mode==MD_FS_MOUNT_BIND)
             || (q->operation==MD_FS_OPEN_TREE && index==0);
         if (md_proc_control_kind(kind) && !bind_source) return -EOPNOTSUPP;
@@ -309,7 +292,7 @@ long md_namespace_paths_resolve(const struct md_fs *fs,const struct md_fs_reques
         int link_fd=q->operation==MD_FS_LINK && index==0 && (q->flags&AT_SYMLINK_FOLLOW)
             && kind==MD_PROC_FD && ref.tail && !*ref.tail;
         if (link_fd) q->mode=MD_FS_LINK_PROC_FD;
-        if (entries && !link_fd && ((kind!=MD_PROC_FD && kind!=MD_PROC_CWD && kind!=MD_PROC_ROOT)
+        if (entries && !link_fd && (!md_proc_path_anchor(kind)
                 || !ref.tail || !*ref.tail)) return -EOPNOTSUPP;
         int fd=-1;
         if (md_namespace_proc_borrow(&ref,&fd)) {
@@ -317,29 +300,24 @@ long md_namespace_paths_resolve(const struct md_fs *fs,const struct md_fs_reques
             if (control<0) return control;
             if (control && !bind_source && !(q->operation==MD_FS_MOUNT && index==0))
                 return entries ? -ENOTDIR : -EOPNOTSUPP;
-            const char *tail=ref.tail;
-            int trailing=*tail!=0;
-            while (*tail=='/') ++tail;
-            r=md_copy(relative[index],sizeof(relative[index]),*tail ? tail : trailing ? "." : "");
+            r=md_copy(relative[index],sizeof(relative[index]),md_path_relative_tail(ref.tail));
             if (r<0) return r;
-            q->directory[index]=fd; q->path[index]=relative[index];
+            md_namespace_set_operand(q,index,md_namespace_descriptor(fd));
         } else if (ref.kind==MD_PROC_ROOT && ref.process==md_native_tid()) {
             r=md_copy(relative[index],sizeof(relative[index]),*ref.tail ? ref.tail : "/");
             if (r<0) return r;
-            q->directory[index]=AT_FDCWD; q->path[index]=relative[index];
+            md_namespace_set_operand(q,index,md_namespace_descriptor(AT_FDCWD));
         } else {
-            int directory=(entries && !link_fd) || ((kind==MD_PROC_FD || kind==MD_PROC_CWD || kind==MD_PROC_ROOT)
-                && ref.tail && *ref.tail);
-            const char *tail=directory ? ref.tail : "";
-            while (*tail=='/') ++tail;
-            r=md_copy(relative[index],sizeof(relative[index]),directory ? (*tail ? tail : ".") : "");
+            int directory=md_proc_path_anchor(kind) && ref.tail && *ref.tail;
+            r=md_copy(relative[index],sizeof(relative[index]),directory ? md_path_relative_tail(ref.tail) : "");
             if (r<0) return r;
             if (directory) out->data[ref.anchor_length]=0;
             r=md_proc_task_path(out->data,selected[index],sizeof(selected[index]));
             if (r<0) return r;
-            q->directory[index]=-1; q->path[index]=relative[index];
-            q->capture[index]=(struct md_fs_task_capture){selected[index],O_PATH|(directory ? O_DIRECTORY : 0)};
+            md_namespace_set_operand(q,index,(struct md_namespace_operand){
+                .descriptor=-1,.capture={selected[index],O_PATH|(directory ? O_DIRECTORY : 0)}});
         }
+        q->path[index]=relative[index];
         if (q->operation==MD_FS_SOCKET_ADDRESS && !*q->path[index]) q->path[index]=NULL;
     }
 }
@@ -351,7 +329,7 @@ long md_namespace_paths_request(const struct md_fs *fs,struct md_fs_request *q) 
 }
 static long host_readlink(const struct md_fs *fs, const struct md_proc_path *ref,
         const char *path, const unsigned long *a) {
-    if (!a[3]) return -EINVAL;
+    if ((int)a[3]<=0) return -EINVAL;
     char text[PATH_MAX];
     int fd=-1;
     int borrowed=md_namespace_proc_borrow(ref,&fd);
@@ -393,7 +371,8 @@ static long target_call(const struct md_fs *fs, long nr, const unsigned long *a,
     case SYS_setxattr: case SYS_getxattr: case SYS_listxattr: case SYS_removexattr:
         return md_namespace_xattr(fs,nr,operand,"",args);
     case SYS_inotify_add_watch: {
-        struct md_fs_request q={.operation=MD_FS_WATCH_ADD,.directory={(int)a[0],fd},.capture={[1]=operand.capture},.flags=(unsigned)a[2]};
+        struct md_fs_request q={.operation=MD_FS_WATCH_ADD,.directory={(int)a[0],-1},.flags=(unsigned)a[2]};
+        md_namespace_set_operand(&q,1,operand);
         struct md_fs_response out;
         long result=md_namespace_request(fs,&q,&out);
         return result<0 ? result : out.result.position;
@@ -429,7 +408,7 @@ static long reopen_capture(const struct md_fs *fs,const char *anchor,int flags,i
 static long host_call(const struct md_fs *fs, const char *exe, long nr, const unsigned long *a,
                             unsigned path_index, const char *path, uint64_t proc_namespace) {
     struct md_proc_path ref = md_proc_path(path);
-    enum md_proc_kind control=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
+    enum md_proc_kind control=md_proc_target_kind(&ref);
     if (md_proc_task_data_inode(control)
             && ref.tail && !*ref.tail && (nr==SYS_newfstatat || nr==SYS_statx
                 || nr==SYS_faccessat || nr==SYS_faccessat2)) {
@@ -440,7 +419,7 @@ static long host_call(const struct md_fs *fs, const char *exe, long nr, const un
      * Apply the same boundary to local, foreign and ordinary proc aliases. */
     if (ref.tail && !*ref.tail
             && ((ref.ordinary_link && nr==SYS_readlinkat)
-                || ((ref.ordinary_link || process_link(control)) && link_operation(nr,a)))) {
+                || ((ref.ordinary_link || md_proc_object_link(control)) && link_operation(nr,a)))) {
         unsigned long args[6]; memcpy(args,a,sizeof(args)); args[path_index]=(unsigned long)path;
         return native_call(fs,nr,args);
     }
@@ -504,8 +483,8 @@ static long host_call(const struct md_fs *fs, const char *exe, long nr, const un
                     long result=md_proc_control_metadata(&ref,nr,a);
                     return result!=-EXDEV ? result : host_readlink(fs,&ref,path,a);
                 }
-                struct md_fs_request q={.operation=MD_FS_PATH,.mode=MD_FS_PATH_DISPLAY,
-                    .directory={-1,-1},.capture={operand.capture}};
+                struct md_fs_request q={.operation=MD_FS_PATH,.mode=MD_FS_PATH_DISPLAY,.directory={-1,-1}};
+                md_namespace_set_operand(&q,0,operand);
                 struct md_fs_response out;
                 long result=md_namespace_request(fs,&q,&out);
                 return result<0 ? result : link_result(out.data,a);
@@ -532,7 +511,6 @@ static long host_call(const struct md_fs *fs, const char *exe, long nr, const un
                 && ref.foreign_kind!=MD_PROC_AUXV) return -ENOTSUP;
         if (nr!=SYS_openat && nr!=SYS_readlinkat) return -ENOTSUP;
         if (nr==SYS_readlinkat && ref.foreign_kind!=MD_PROC_EXE) return -ENOTSUP;
-        if (nr==SYS_readlinkat && !a[3]) return -EINVAL;
         if (nr==SYS_readlinkat)
             return md_fs_buffer_proc_link(ref.process,(void *)a[2],a[3]);
         if (ref.foreign_kind==MD_PROC_EXE) {
@@ -606,7 +584,7 @@ static long host_call(const struct md_fs *fs, const char *exe, long nr, const un
     int owned=-1;
     int local_image=ref.kind==MD_PROC_EXE && ref.foreign_kind!=MD_PROC_EXE;
     int image=local_image && fs->image && fs->image->executable_object[0];
-    if (image) operand.descriptor=MD_NAMESPACE_EXECUTABLE;
+    if (image) operand.object=fs->image->executable_object;
     else if (!native && local_image) {
         long fd=md_proc_executable_open(fs,exe,O_PATH|O_CLOEXEC|(tail ? O_DIRECTORY : 0));
         if (fd<0) return fd;
@@ -633,7 +611,7 @@ long md_namespace_host_call(const struct md_fs *fs,const char *exe,long nr,const
         /* Borrowing a proc target is an internal FD operation. A closed target
          * is a missing pathname to the caller, not an invalid syscall dirfd. */
         struct md_proc_path ref=md_proc_path(path);
-        if (ref.kind==MD_PROC_FD || (ref.kind==MD_PROC_FOREIGN && ref.foreign_kind==MD_PROC_FD))
+        if (md_proc_target_kind(&ref)==MD_PROC_FD)
             result=-ENOENT;
     }
     return result;

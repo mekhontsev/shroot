@@ -49,6 +49,16 @@ static void success(shroot_job *job) {
         fprintf(stderr, "operation: error=%d exit=%d signal=%d\n", result.error, result.exit_code, result.signal);
     assert(!result.error && !result.exit_code && !result.signal);
 }
+static void failed_output(shroot_context *context) {
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    struct shroot_io io = {-1, fd, -1, NULL};
+    shroot_job *job = NULL;
+    assert(!shroot_storage_format(context, &io, &job));
+    close(fd);
+    struct shroot_result result = wait_job(job, "read-only output");
+    assert(result.error < 0 && result.exit_code == 1 && !result.signal);
+}
 static void execute(shroot_store *store, const char *argument, int expected) {
     const char *argv[] = {"/bin/client-guest", argument, NULL};
     const char *env[] = {"LIBSHROOT_TEST=retained ' value", NULL};
@@ -59,6 +69,25 @@ static void execute(shroot_store *store, const char *argument, int expected) {
     if (result.error || result.exit_code != expected || result.signal)
         fprintf(stderr, "guest: error=%d exit=%d signal=%d\n", result.error, result.exit_code, result.signal);
     assert(!result.error && result.exit_code == expected && !result.signal);
+}
+static void large_environment(shroot_store *store) {
+    enum { count = 256 };
+    char entries[count][32];
+    const char *env[count + 4];
+    for (unsigned i = 0; i < count; ++i) {
+        snprintf(entries[i], sizeof(entries[i]), "SHROOT_VAR_%u=%u", i, i);
+        env[i] = entries[i];
+    }
+    env[count] = "SHROOT_VAR_0=last";
+    env[count + 1] = "SHROOT_VAR_255=last";
+    env[count + 2] = "PATH=/bin";
+    env[count + 3] = NULL;
+    const char *argv[] = {"client-guest", "large-env", NULL};
+    struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv,
+        .environment=env, .path_prefix="/first"};
+    shroot_job *job = NULL;
+    assert(!shroot_launch(store, &options, NULL, &job));
+    success(job);
 }
 static void cancellation(shroot_store *store) {
     int ready[2]; assert(!pipe2(ready, O_CLOEXEC));
@@ -110,6 +139,7 @@ int main(int argc, char **argv) {
     assert(argc == 4);
     shroot_context *context = NULL;
     assert(!shroot_context_open(argv[1], &context));
+    failed_output(context);
     char image[4096], first[4096], second[4096], restored[4096], backup[4096];
     assert(snprintf(image, sizeof(image), "%s/image ' literal", argv[3]) < (int)sizeof(image));
     assert(snprintf(first, sizeof(first), "%s/first", argv[3]) < (int)sizeof(first));
@@ -128,8 +158,10 @@ int main(int argc, char **argv) {
     success(job); success(other);
     assert(!shroot_store_open(context, first, &a));
     assert(!shroot_store_open(context, second, &b));
+    execute(a, "umask=0077", 0);
     execute(a, "spaces ' ; $(false)", 0);
     execute(b, "exit42", 42);
+    large_environment(a);
     const char *missing[] = {"/no-such-program", NULL};
     struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=missing};
     assert(!shroot_launch(a, &options, NULL, &job));

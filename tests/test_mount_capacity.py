@@ -75,19 +75,16 @@ def main():
     prefix = [suite.runner, '--store', args.store, '--user', '0:0']
     try:
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '120', '--',
-                                '/usr/bin/unshare', '--mount', '/usr/bin/python3', target + '/test.py', '--guest'],
-                      timeout=140)
+        with suite.guest_directories(prefix, target):
+            suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '120', '--',
+                                    '/usr/bin/unshare', '--mount', '/usr/bin/python3', target + '/test.py', '--guest'],
+                          timeout=140)
         suite.report['passed'] = True
     finally:
         try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
+            suite.command(['rm', '-rf', suite.base])
         finally:
-            try:
-                suite.command(['rm', '-rf', suite.base])
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 if __name__ == '__main__':

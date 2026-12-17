@@ -98,12 +98,11 @@ enum md_resource_order_state md_resource_order_state(const struct md_resource_or
     return op ? atomic_load_explicit(&op->state,memory_order_acquire) : MD_RESOURCE_ORDER_IDLE;
 }
 int md_resource_order_start(struct md_resource_order *op) {
-    if (!op || !op->queue) return -EINVAL;
-    struct md_resource_queue *q=op->queue;
-    pthread_mutex_lock(&q->lock);
-    int error=md_resource_order_state(op)!=MD_RESOURCE_ORDER_READY ? -EINVAL : 0;
-    if (!error) atomic_store_explicit(&op->state,MD_RESOURCE_ORDER_RUNNING,memory_order_release);
-    pthread_mutex_unlock(&q->lock); return error;
+    /* Only the record's owner can leave READY. The queue publishes that
+     * state with release ordering and does not change it behind the owner. */
+    if (!op || !op->queue || md_resource_order_state(op)!=MD_RESOURCE_ORDER_READY) return -EINVAL;
+    atomic_store_explicit(&op->state,MD_RESOURCE_ORDER_RUNNING,memory_order_release);
+    return 0;
 }
 static int retire(struct md_resource_order *op) {
     struct md_resource_queue *q=op->queue;
@@ -151,5 +150,11 @@ int md_resource_order_complete(struct md_resource_order *op) {
     if (state!=MD_RESOURCE_ORDER_RUNNING && state!=MD_RESOURCE_ORDER_CANCELLING) {
         pthread_mutex_unlock(&q->lock); return -EINVAL;
     }
+    return retire(op);
+}
+int md_resource_order_release(struct md_resource_order *op) {
+    if (!op) return -EINVAL;
+    if (!op->queue) return 0;
+    pthread_mutex_lock(&op->queue->lock);
     return retire(op);
 }

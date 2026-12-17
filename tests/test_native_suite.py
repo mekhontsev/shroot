@@ -114,6 +114,9 @@ def check_profile(build, root, layout, native_reserve, profile, entry, options):
         output = suite.command([*launch, *suite.run(store, '--user', '0:0', '--', '/bin/resource-guest',
                                                    'mount-monitor')])
         assert 'PASS mount monitor:' in output, output
+        output = suite.command([*launch, *suite.run(store, '--user', '1000:100', '--', '/bin/resource-guest',
+                                                   'buffer-directory', '/tmp')])
+        assert 'PASS protected directory copy:' in output, output
         for case, marker in (('buffer-descriptors', 'PASS buffered descriptors:'),
                              ('umask-custody', 'PASS umask custody'),
                              ('proc-metadata-quota', 'PASS proc metadata with queued rights'),

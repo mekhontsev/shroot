@@ -3,7 +3,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
@@ -92,16 +91,20 @@ int md_watch_queue_emit(struct md_watch_queue *q, int wd, uint32_t mask, uint32_
     if (name && (!length || memchr(name, '/', length))) return -EINVAL;
     size_t padded = name ? (length + 1 + 15) & ~(size_t)15 : 0;
     struct inotify_event header = {.wd = wd, .mask = mask, .cookie = cookie, .len = (uint32_t)padded};
-    unsigned char bytes[RECORD_BYTES] = {0};
-    memcpy(bytes, &header, sizeof(header));
-    if (name) memcpy(bytes + sizeof(header), name, length);
     size_t size = sizeof(header) + padded;
-    if (q->tail && q->reserved != q->count && q->tail->size == size && !memcmp(q->tail->bytes, bytes, size)) return 0;
+    if (q->tail && q->reserved!=q->count && q->tail->size==size &&
+            !memcmp(q->tail->bytes,&header,sizeof(header)) &&
+            (!name || !memcmp(q->tail->bytes+sizeof(header),name,length+1))) return 0;
     if (q->count >= q->limit) return overflow(q);
     struct record *r = q->free;
     if (r) q->free = r->next; else r = malloc(sizeof(*r));
     if (!r) return overflow(q);
-    r->size = size; memcpy(r->bytes, bytes, size);
+    r->size=size;
+    memcpy(r->bytes,&header,sizeof(header));
+    if (name) {
+        memcpy(r->bytes+sizeof(header),name,length);
+        memset(r->bytes+sizeof(header)+length,0,padded-length);
+    }
     int result = append(q, r);
     if (result) { r->next = q->free; q->free = r; }
     return result;

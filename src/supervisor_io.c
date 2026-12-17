@@ -73,9 +73,9 @@
 /* Cold, authenticated-origin delivery only. The receive owner retains this
  * storage until the shared kernel receipt completes origin publication. */
 struct receive_publication {
-    struct md_fd_object *origins[253];
-    struct md_fd_origin_update updates[253];
-    int numbers[253];
+    struct md_fd_object *origins[MD_FD_RECEIPT_MAX];
+    struct md_fd_origin_update updates[MD_FD_RECEIPT_MAX];
+    int numbers[MD_FD_RECEIPT_MAX];
 };
 static uint64_t ipc_sequence;
 
@@ -118,15 +118,18 @@ static void control_wait_shared(struct thread *t,long value) {
     else control_interrupted(t,value);
 }
 
+static int receive_event(const struct receive_owner *owner) {
+    const struct md_control_observer *wait=&owner->network.connect_wait;
+    return wait->changes ? wait->wake : md_ipc_io_event(&owner->io,owner->received->fds[0]);
+}
 void receive_release(struct receive_owner *owner) {
     if (!owner) return;
     if (owner->io_waiting && owner->received)
-        epoll_ctl(socket_events,EPOLL_CTL_DEL,md_ipc_io_event(&owner->io,owner->received->fds[0]),NULL);
+        epoll_ctl(socket_events,EPOLL_CTL_DEL,receive_event(owner),NULL);
     if (owner->network.number) md_network_io_release(&owner->network,&owner->io);
     md_ipc_io_release(&owner->io);
     md_fd_capture_cancel(&owner->capture);
-    if (owner->files.table && md_fd_order_cancel(&owner->files)==1)
-        CHECK(!md_fd_order_complete(&owner->files));
+    CHECK(!md_fd_order_release(&owner->files));
     free(owner->publication);
     md_received_fds_release(owner->expanded);
     md_received_fds_release(owner->received); free(owner);
@@ -148,24 +151,25 @@ void outgoing_discard(struct thread *t) {
     else outgoing_release(owner);
 }
 
-void outgoing_release(struct outgoing_owner *owner) {
+static void outgoing_retire(struct outgoing_owner *owner,long result) {
     if (!owner) return;
     if (owner->io_waiting && owner->prepared)
         epoll_ctl(socket_events,EPOLL_CTL_DEL,owner->prepared->fds[0],NULL);
     md_ipc_io_release(&owner->io);
-    /* A terminal send without its result can already have published rights.
-     * Known completion ends this reservation before reaching cleanup. */
-    if (owner->stage==OUTGOING_SEND) md_fd_message_export_end(owner->message,1);
+    /* A send cancelled without its result can already have published rights. */
+    if (owner->stage==OUTGOING_SEND) md_fd_message_export_end(owner->message,result>=0 || result==-ECANCELED);
     md_fd_capture_cancel(&owner->capture);
-    if (owner->files.table && md_fd_order_cancel(&owner->files)==1)
-        CHECK(!md_fd_order_complete(&owner->files));
+    CHECK(!md_fd_order_release(&owner->files));
     md_ipc_origins_cancel(&owner->preparation);
-    if (owner->fs_order.fs && md_fs_order_cancel(&owner->fs_order)==1)
-        CHECK(!md_fs_order_complete(&owner->fs_order));
+    CHECK(!md_fs_order_release(&owner->fs_order));
     md_fs_context_end(&owner->context);
     if (owner->destination.anchor>=0) close(owner->destination.anchor);
     md_fd_message_release(owner->message);
     md_received_fds_release(owner->prepared); free(owner);
+}
+
+void outgoing_release(struct outgoing_owner *owner) {
+    outgoing_retire(owner,-ECANCELED);
 }
 
 void control_publication_finish(struct thread *t,long result) {
@@ -186,12 +190,17 @@ void control_pending_complete(struct thread *t,long result) {
 }
 
 static long shm_control(struct thread *t,unsigned op,const unsigned long a[4]) {
+    if (t->phase!=DISPATCHING) return -EPERM;
+    if (op==MD_SHM_DETACH_ADDRESS || op==MD_SHM_DETACH_SIZE || op==MD_SHM_DETACHED) {
+        if (t->memory_op.action!=MEMORY_DETACH) return -EINVAL;
+        return md_shm_detach(t->shm_space,op,a[0],t->tgid,t->resources.pid_group);
+    }
+    if (op!=MD_SHM_GET && op!=MD_SHM_SET && op!=MD_SHM_REMOVE && op!=MD_SHM_RESIDENCY) return -EINVAL;
     struct md_shm *shm=NULL;
     int r=md_ipc_namespace_memory(t->resources.ipc,&shm);
-    if (!r && t->phase!=DISPATCHING) r=-EPERM;
-    if (op==MD_SHM_STAT || op==MD_SHM_OPEN || op==MD_SHM_ATTACHED || op==MD_SHM_ABORT) r=-EINVAL;
-    struct shmid64_ds info;
-    return r ? r : md_shm_call(shm,t->shm_space,NULL,&t->identity,t->tgid,t->resources.pid_group,op,a,&info);
+    if (!r && op==MD_SHM_RESIDENCY)
+        return md_shm_residency(shm,&t->identity,(int)a[0],(unsigned)a[1],t->pid,shm_residency_fd);
+    return r ? r : md_shm_call(shm,t->shm_space,NULL,&t->identity,t->tgid,t->resources.pid_group,op,a,NULL);
 }
 
 static long ipc_control(struct thread *t,unsigned operation,unsigned long argument) {
@@ -397,17 +406,29 @@ void control_progress(struct thread *t) {
     control_reply(t,result);
 }
 
+static void send_reply(struct thread *t,long value,const siginfo_t *signal,int caller_cleanup) {
+    /* A committed send has no buffer output. Resident frames, mapped control
+     * vectors and sendmmsg's per-entry publication still need their caller. */
+    value=buffer_result_finish(t,0,value);
+    if (t->entry.execution || caller_cleanup || signal || t->execution.request.nr==SYS_sendmmsg)
+        buffer_reply_signal(t,value,signal);
+    else dispatch_complete(t,value);
+    adapter_progress();
+}
+
 static void outgoing_complete(void *context, struct md_task_helper_result result) {
     struct outgoing_owner *owner=context;
     struct thread *t=owner->caller ? find_thread(owner->caller) : NULL;
     CHECK(result.descriptor<0 && !result.received);
-    md_fd_message_export_end(owner->message,owner->stage==OUTGOING_SEND
-        && (result.value>=0 || result.value==-ECANCELED));
-    if (t && t->io.outgoing==owner) {
-        t->io.outgoing=NULL; io_return_context(t,owner->brokered,&owner->continuation);
-        buffer_reply_signal(t,result.value,result.signal.si_signo ? &result.signal : NULL);
-    }
-    outgoing_release(owner);
+    if (!t || t->io.outgoing!=owner) { outgoing_retire(owner,result.value); return; }
+    t->io.outgoing=NULL;
+    io_return_context(t,owner->brokered,&owner->continuation);
+    int committed=owner->stage==OUTGOING_SEND;
+    int caller_cleanup=owner->caller_cleanup;
+    outgoing_retire(owner,result.value);
+    const siginfo_t *signal=result.signal.si_signo ? &result.signal : NULL;
+    if (committed) send_reply(t,result.value,signal,caller_cleanup);
+    else buffer_reply_signal(t,result.value,signal);
 }
 
 static void outgoing_prepared(struct md_ipc_origin_request *request, int error, void *context) {
@@ -421,10 +442,11 @@ static void outgoing_prepared(struct md_ipc_origin_request *request, int error, 
     if (!error) error=md_buffer_span(&t->fs.buffer,&span);
     if (error) { outgoing_complete(owner,(struct md_task_helper_result){.value=error,.descriptor=-1}); return; }
     struct md_task_outgoing_frame *frame=span.data;
-    CHECK(owner->prepared->count>=1 && owner->prepared->count<=254);
+    CHECK(owner->prepared->count>=1 && owner->prepared->count<=MD_TASK_SEND_INPUTS);
     frame->rights=owner->prepared->count-1; frame->transport=transport;
-    owner->brokered=owner->destination.brokered;
-    frame->brokered=owner->brokered;
+    /* Only a receiver with a sender token can recover the guest credentials
+     * when the actual send runs in the IO owner. */
+    owner->brokered=owner->destination.credentials;
     frame->destination=owner->destination;
     frame->destination.anchor=-1; /* Host descriptor numbers never enter guest state. */
     owner->stage=OUTGOING_READY;
@@ -464,9 +486,7 @@ static int reusable_io_channel(struct thread *t) {
     return !error && number>=0;
 }
 
-static int ipc_guest_requires_channel(const struct thread *t) {
-    /* Mandatory channel custody follows guest policy. The host still checks
-     * every native call; its filter alone must not reserve a guest FD. */
+static int ipc_requires_broker(const struct thread *t) {
     return t->seccomp.guest_filter_count!=0;
 }
 
@@ -502,7 +522,6 @@ void outgoing_start(struct thread *t) {
         owner->context.actor=t->pid; owner->context.peer=t->tgid;
         owner->context.authenticated=owner->context.has_identity=1;
         owner->brokered|=reusable_io_channel(t);
-        owner->options.brokered=owner->brokered || t->entry.execution!=NULL || sender_quota;
         error=md_fs_order_complete(&owner->fs_order);
     }
     if (!error && owner->input.count>1)
@@ -542,7 +561,7 @@ static void outgoing_begin(struct thread *t, const struct user_pt_regs *regs) {
     if (!error) { owner=calloc(1,sizeof(*owner)); if (!owner) error=-ENOMEM; }
     if (!error) {
         *owner=(struct outgoing_owner){.caller=t->pid,.input=input,
-            .brokered=ipc_guest_requires_channel(t),
+            .brokered=ipc_requires_broker(t),
             .options=((struct md_task_outgoing_frame *)span.data)->options,.destination={.anchor=-1}};
         if (regs) owner->continuation=*regs;
         error=md_fd_order_begin(t->resources.files,&owner->files,fd_wakeup);
@@ -587,8 +606,7 @@ static void receive_complete(void *context, struct md_task_helper_result result)
     struct receive_owner *owner=context;
     struct thread *t=owner->caller ? find_thread(owner->caller) : NULL;
     CHECK(result.descriptor<0);
-    if (owner->files.table && md_fd_order_cancel(&owner->files)==1)
-        CHECK(!md_fd_order_complete(&owner->files));
+    CHECK(!md_fd_order_release(&owner->files));
     owner->ready=1; owner->received=result.received;
     if (t && t->io.receive==owner) {
         io_return_context(t,owner->brokered,&owner->continuation);
@@ -650,7 +668,7 @@ static void ipc_capture_step(struct thread *t, unsigned command, long value) {
      * application right. Never retry a guest SCM_RIGHTS send over quota. */
     if (error==-ETOOMANYREFS && capture->packet.channel && (!out || out->input.count==1)) {
         int socket=out ? out->input.keep[0] : in->request.socket;
-        error=task_export_private(t,order,&socket,1,ipc_capture_private_finish);
+        error=task_export_retry(t,order,&socket,1,ipc_capture_private_finish);
         if (error==MD_OPERATION_PENDING) {
             md_fd_capture_cancel(capture); return;
         }
@@ -668,12 +686,16 @@ static void ipc_capture_step(struct thread *t, unsigned command, long value) {
 static struct md_ipc_io *socket_operation(struct thread *t) {
     return t->io.outgoing ? &t->io.outgoing->io : &t->io.receive->io;
 }
+static int socket_event(const struct thread *t) {
+    if (t->readiness) return md_ipc_io_job_event(&t->readiness->wait.job);
+    const struct outgoing_owner *out=t->io.outgoing;
+    return out ? md_ipc_io_event(&out->io,out->prepared->fds[0]) : receive_event(t->io.receive);
+}
 
 void socket_unwatch(struct thread *t) {
     if (t->readiness) { readiness_unwatch(t); return; }
     int *watch=t->io.outgoing ? &t->io.outgoing->io_waiting : &t->io.receive->io_waiting;
-    int fd=t->io.outgoing ? t->io.outgoing->prepared->fds[0] : t->io.receive->received->fds[0];
-    if (*watch) { CHECK(!epoll_ctl(socket_events,EPOLL_CTL_DEL,md_ipc_io_event(socket_operation(t),fd),NULL)); *watch=0; }
+    if (*watch) { CHECK(!epoll_ctl(socket_events,EPOLL_CTL_DEL,socket_event(t),NULL)); *watch=0; }
 }
 
 static void socket_complete(struct thread *t, long result) {
@@ -686,8 +708,13 @@ static void socket_complete(struct thread *t, long result) {
         outgoing_complete(t->io.outgoing,(struct md_task_helper_result){.value=result,.descriptor=-1});
     } else {
         struct receive_owner *owner=t->io.receive;
-        if (result==-EPIPE && md_network_io_sending(&owner->network)
-                && !(md_network_io_flags(&owner->network)&MSG_NOSIGNAL)) t->io.socket_sigpipe=1;
+        if (md_network_io_sending(&owner->network)) {
+            if (result==-EPIPE && !(md_network_io_flags(&owner->network)&MSG_NOSIGNAL)) t->io.socket_sigpipe=1;
+            io_return_context(t,owner->brokered,&owner->continuation);
+            t->io.receive=NULL;
+            receive_release(owner);
+            send_reply(t,result,NULL,0); return;
+        }
         if (owner->network.number && (owner->network.number==SYS_accept || owner->network.number==SYS_accept4)
                 && result>=0) {
             int fd=(int)result;
@@ -717,8 +744,7 @@ int socket_watch(struct thread *t) {
     if (*watch) return 0;
     if (socket_events<0) socket_events=epoll_create1(EPOLL_CLOEXEC);
     if (socket_events<0) return -errno;
-    int fd=t->readiness ? md_ipc_io_job_event(&t->readiness->wait.job)
-        : md_ipc_io_event(socket_operation(t),t->io.outgoing ? t->io.outgoing->prepared->fds[0] : t->io.receive->received->fds[0]);
+    int fd=socket_event(t);
     int sending=!t->readiness && (t->io.outgoing || (t->io.receive && !t->io.receive->io.job.started
         && md_network_io_sending(&t->io.receive->network)));
     struct epoll_event event={.events=(sending ? EPOLLOUT : EPOLLIN)|EPOLLONESHOT,.data.u64=(unsigned)t->pid};
@@ -843,7 +869,9 @@ void receive_start(struct thread *t) {
             }
         } else {
             md_fd_object_release(object);
-            if (owner->network.number) error=-EBADF;
+            /* Ancillary sendmsg can also be for an ordinary IP socket.
+             * Only the captured description can authorize native IP IO. */
+            if (owner->network.number && owner->network.number!=SYS_sendmsg) error=-EBADF;
         }
     }
     if (!error) {
@@ -856,7 +884,20 @@ void receive_start(struct thread *t) {
             return;
         }
     }
-    if (!error) owner->brokered|=reusable_io_channel(t);
+    if (!error) {
+        int reuse=reusable_io_channel(t);
+        if (!reuse && !owner->network.number && (owner->brokered ? owner->request.accepts_rights
+                : md_process_nofile_can_reserve(t->resources.process))) {
+            /* A new channel would occupy a rights slot. A private receive
+             * would export its socket and rights only AFTER consuming data,
+             * too late to recover from a reduced sender quota. Snapshot just
+             * the socket before IO, when only that transfer can need a retry. */
+            owner->started=owner->brokered=1;
+            error=task_export_private(t,&owner->files,&owner->request.socket,1,ipc_capture_private_finish);
+            if (error==MD_OPERATION_PENDING) return;
+        }
+        owner->brokered|=reuse;
+    }
     if (!error && owner->brokered) {
         owner->started=1; ipc_capture_step(t,MD_FS_BUFFER_IPC_CAPTURE_READY,0); return;
     }
@@ -871,7 +912,7 @@ static void receive_begin(struct thread *t, const struct user_pt_regs *regs,unsi
     if (!error) { owner=calloc(1,sizeof(*owner)); if (!owner) error=-ENOMEM; }
     if (!error) {
         *owner=(struct receive_owner){.caller=t->pid,
-            .brokered=ipc_guest_requires_channel(t),
+            .brokered=ipc_requires_broker(t),
             .request=((struct md_task_receive_frame *)span.data)->input};
         if (regs) owner->continuation=*regs;
         if (command==MD_BUFFER_NETWORK_DATA) {
@@ -916,7 +957,7 @@ static int receive_return(struct thread *t, const struct md_received_fds *source
         int error=md_received_fds_select(source,indices,count,owner->outgoing,NULL);
         return error ? error : receive_return_begin(t,count,0);
     }
-    struct md_fd_object *origins[253];
+    struct md_fd_object *origins[MD_FD_RECEIPT_MAX];
     int error=md_received_fds_select(source,indices,count,owner->outgoing,origins);
     if (error) return error;
     unsigned known=0;
@@ -978,9 +1019,21 @@ void io_buffer_control(struct thread *t,const struct supervisor_control_request 
             else t->io.receive->continuation=*r;
         }
         ipc_capture_step(t,(unsigned)control->command,(long)control->args[0]); return;
+    case MD_FS_BUFFER_SEND_COMMIT:
+        if (t->io.outgoing) {
+            if (t->io.outgoing->stage!=OUTGOING_READY || !t->fs.buffer.pool
+                    || control->args[0]>1 || control->args[1]) break;
+            t->io.outgoing->caller_cleanup=(int)control->args[0];
+            /* EVENT_WAIT: task-local send and exact helper reaping. No table
+             * turn spans blocking IO; a committed result must never be replayed. */
+            outgoing_send(t,r); return;
+        }
+        /* Network sends borrow the same socket capture as receives. */
+        __attribute__((fallthrough));
     case MD_FS_BUFFER_IPC_RECEIVE:
         if (control->args[0] || control->args[1] || !t->io.receive || !t->io.receive->brokered
-                || t->io.receive->ready || !t->io.receive->received) break;
+                || t->io.receive->ready || !t->io.receive->received
+                || md_network_io_sending(&t->io.receive->network)!=(control->command==MD_FS_BUFFER_SEND_COMMIT)) break;
         if (r) t->io.receive->continuation=*r;
         socket_io_progress(t); return;
     case MD_FS_BUFFER_SEND_PREPARE:
@@ -990,11 +1043,6 @@ void io_buffer_control(struct thread *t,const struct supervisor_control_request 
         /* EVENT_WAIT: source-table turn, exact capture/reaping and worker
          * preparation; cancellation retires the owner without replay. */
         outgoing_begin(t,r); return;
-    case MD_FS_BUFFER_SEND_COMMIT:
-        if (!t->io.outgoing || t->io.outgoing->stage!=OUTGOING_READY || !t->fs.buffer.pool || control->args[0] || control->args[1]) break;
-        /* EVENT_WAIT: task-local send and exact helper reaping. No table turn
-         * spans blocking IO; a committed result must never be replayed. */
-        outgoing_send(t,r); return;
     case MD_FS_BUFFER_TASK_RECEIVE:
         if (t->phase!=DISPATCHING || t->io.receive || !t->fs.buffer.pool || control->args[0] || control->args[1]
                 || (t->execution.request.nr!=SYS_recvmsg && t->execution.request.nr!=SYS_recvmmsg)) break;
@@ -1028,8 +1076,8 @@ void io_buffer_control(struct thread *t,const struct supervisor_control_request 
         if (result) break;
         const struct md_fs_buffer_frame *frame=span.data;
         unsigned count=frame->rights.count;
-        if (!count || count>253) { result=-EINVAL; break; }
-        int indices[253]; memcpy(indices,frame->rights.index,count*sizeof(*indices));
+        if (!count || count>MD_FD_RECEIPT_MAX) { result=-EINVAL; break; }
+        int indices[MD_FD_RECEIPT_MAX]; memcpy(indices,frame->rights.index,count*sizeof(*indices));
         if (frame->rights.source!=MD_RECEIVED_KERNEL && frame->rights.source!=MD_RECEIVED_APPLICATION) {
             result=-EINVAL; break;
         }
@@ -1095,19 +1143,18 @@ void io_buffer_control(struct thread *t,const struct supervisor_control_request 
         break;
     }
     case MD_BUFFER_SHM_STAT: {
+        unsigned command=(unsigned)t->execution.request.args[1]&~IPC_64;
+        size_t size=md_shm_query_size(command);
         if (!t->fs.buffer.pool || t->fs.open.fd>=0 || t->phase!=DISPATCHING || control->args[1]
-                || t->execution.request.nr!=SYS_shmctl
-                || ((unsigned)t->execution.request.args[1]&~IPC_64)!=IPC_STAT
+                || t->execution.request.nr!=SYS_shmctl || !size
                 || control->args[0]!=t->execution.request.args[0]) break;
         struct md_buffer_span span;
         struct md_shm *shm=NULL;
         result=md_ipc_namespace_memory(t->resources.ipc,&shm);
         if (!result) result=md_buffer_span(&t->fs.buffer,&span);
-        if (!result) {
-            unsigned long args[4]={control->args[0],0,0,0};
-            result=md_shm_call(shm,t->shm_space,NULL,&t->identity,t->tgid,t->resources.pid_group,
-                MD_SHM_STAT,args,span.data);
-        }
+        if (!result && span.size<size) result=-EINVAL;
+        if (!result) result=md_shm_query(shm,&t->identity,t->resources.pid_group,
+            (int)control->args[0],command,span.data);
         break;
     }
     }
@@ -1126,7 +1173,7 @@ static struct receive_owner *receive_prepare(struct thread *t,unsigned policy) {
     struct md_msghdr *original=&frame->original;
     struct iovec local={original,sizeof(*original)},remote={(void *)t->execution.request.args[1],local.iov_len};
     if (process_vm_readv(t->pid,&local,1,&remote,1,0)!=(ssize_t)local.iov_len
-            || (int)original->msg_namelen<0 || original->msg_iovlen>8) return 0;
+            || md_socket_invalid_name(original) || original->msg_iovlen>8) return 0;
     size_t capacity=md_task_receive_capacity(original->msg_control ? original->msg_controllen : 0);
     if (!capacity || capacity>2048) return 0;
     local=(struct iovec){frame->vectors,original->msg_iovlen*sizeof(*frame->vectors)};

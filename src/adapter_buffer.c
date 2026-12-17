@@ -46,8 +46,8 @@ int md_adapter_readonly_require(void) {
 long md_adapter_buffer_take(void) {
     return enabled ? md_guest_buffer_control(MD_BUFFER_TAKE,0,0) : -ENOTSUP;
 }
-struct md_adapter_input md_adapter_buffer_begin(unsigned command,unsigned long argument) {
-    return enabled ? md_guest_buffer_start(command,argument,0)
+struct md_adapter_input md_adapter_buffer_begin(unsigned command,unsigned long first,unsigned long second) {
+    return enabled ? md_guest_buffer_start(command,first,second)
         : (struct md_adapter_input){.value=-ENOTSUP};
 }
 long md_adapter_buffer_release(void) {
@@ -55,8 +55,4 @@ long md_adapter_buffer_release(void) {
 }
 long md_adapter_buffer_finish(long copied,long result) {
     return md_guest_buffer_finish(copied,result);
-}
-struct md_adapter_input md_adapter_buffer_start(size_t length) {
-    return enabled ? md_guest_buffer_start(MD_BUFFER_PROC_START,length,0)
-        : (struct md_adapter_input){.value=-ENOTSUP};
 }

@@ -6,11 +6,11 @@ struct md_network_namespace;
 struct md_network_interface;
 struct md_network_message;
 struct md_network_neighbors;
-/* Immutable, sorted control-plane snapshot. Mutations replace one snapshot;
- * the rtnetlink journal retains the old one until publication commits. */
+/* Sorted control-plane snapshot. The rtnetlink journal retains an immutable
+ * copy until publication commits. Exclusive owners may compact in place. */
 struct md_network_neighbors *md_network_neighbors_retain(struct md_network_neighbors *);
 void md_network_neighbors_release(struct md_network_neighbors *);
-int md_network_neighbors_prune(struct md_network_namespace *);
+int md_network_neighbors_remove_link(struct md_network_namespace *,unsigned index,uint32_t groups);
 int md_network_neighbors_control(struct md_network_namespace *,const struct nlmsghdr *,uint32_t,int,struct md_network_message *);
 unsigned md_network_neighbors_notify(struct md_network_namespace *,const struct md_network_neighbors *);
 void md_network_neighbors_commit(struct md_network_namespace *,const struct md_network_neighbors *);

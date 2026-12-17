@@ -491,7 +491,6 @@ def main():
     target = '/tmp/md-docker-probe-' + suite.report['id']
     prefix = suite.guest(args.store, '--user', '0:0')
     observer = None
-    created = False
     try:
         suite.upload(Path(__file__), suite.base + '/probe.py')
         if args.exercise_ports:
@@ -499,63 +498,60 @@ def main():
             observer = Observer(args.ipv6_host)
             suite.upload(Path(__file__).with_name('docker_network_fixture.py'),
                                    suite.base + '/docker_network_fixture.py')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        created = True
-        deadline = 1800 if observer else 900
-        runner = prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', str(deadline), '--']
-        if args.profile in NETWORK_PROFILES or args.rootless_user:
-            runner = prefix + ['--network', 'routed', *runner[len(prefix):]]
-        suite.report['versions'] = suite.command(runner + ['/bin/sh', '-ec',
-            'dockerd --version; docker --version; containerd --version; runc --version'])
-        if args.profile in ROOTLESS_PROFILES and not args.rootless_user:
-            runner += ['/usr/bin/unshare', '--user', '--map-users=0:0:65536',
-                       '--map-groups=0:0:65536', '--mount']
-            # Mounting cgroups in a user namespace requires a cgroup namespace
-            # owned by that user namespace, independently of Docker's setting.
-            if args.cgroup != 'none':
-                runner += ['--cgroup']
-        output = suite.command(runner + ['/usr/bin/python3', target + '/probe.py', '--guest',
-                                        args.profile, args.image, str(int(args.trace)), args.cgroup,
-                                        args.cgroupns, str(int(args.trace_runtime)), str(int(args.no_new_keyring)),
-                                        str(int(args.trace_filesystem)), str(args.create_count),
-                                        str(int(args.trace_network)), observer.address if observer else '',
-                                        args.storage_driver, args.data_root,
-                                        str(int(args.userland_proxy)), str(int(args.internet)), str(int(args.ipv6)),
-                                        str(int(args.internet_ipv6)), ipv6_publish_host, args.rootless_user],
-                               quiet=True, timeout=deadline + 30, raw=True)
-        suite.kernel_profile.observe(output, required=True)
-        reports = [line.removeprefix('DOCKER_REPORT ') for line in output.splitlines()
-                   if line.startswith('DOCKER_REPORT ')]
-        assert len(reports) == 1, output[-2000:]
-        suite.report['probeResult'] = json.loads(reports[0])
-        print(json.dumps({key: value for key, value in suite.report['probeResult'].items()
-                          if key != 'log'}, indent=2), flush=True)
-        if observer:
-            assert suite.report['probeResult'].get('portPublicationPassed'), 'Port matrix failed; see ' + str(suite.output)
-            assert suite.report['probeResult'].get('containerPeerExchangePassed'), suite.report['probeResult']
-            if args.machine_entry:
-                assert any(row.get('filteredCompleted', 0) for row in suite.report['machineEntry']['processes']), \
-                    'No post-filter lazy completions in container workload'
-            assert suite.report['probeResult']['daemonExitCode'] == 0, suite.report['probeResult']
-            assert suite.report['probeResult']['readerDrained'], suite.report['probeResult']
-            if args.internet:
-                assert suite.report['probeResult'].get('internetPassed'), 'External DNS/HTTP failed; local matrix is recorded separately'
-            if args.internet_ipv6:
-                assert suite.report['probeResult'].get('internetIpv6Passed'), 'External IPv6 DNS/HTTPS failed'
-            for item in suite.report['probeResult']['commands']:
-                if suite.report['probeResult'].get('portConflictContainer') in item['command'] and 'run' in item['command']:
-                    continue
-                if item['command'][3:5] == ['image', 'inspect']:
-                    continue
-                assert item.get('exitCode') == 0, item
-            suite.report['passed'] = True
+        with suite.guest_directories(prefix, target):
+            deadline = 1800 if observer else 900
+            runner = prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', str(deadline), '--']
+            if args.profile in NETWORK_PROFILES or args.rootless_user:
+                runner = prefix + ['--network', 'routed', *runner[len(prefix):]]
+            suite.report['versions'] = suite.command(runner + ['/bin/sh', '-ec',
+                'dockerd --version; docker --version; containerd --version; runc --version'])
+            if args.profile in ROOTLESS_PROFILES and not args.rootless_user:
+                runner += ['/usr/bin/unshare', '--user', '--map-users=0:0:65536',
+                           '--map-groups=0:0:65536', '--mount']
+                # Mounting cgroups in a user namespace requires a cgroup namespace
+                # owned by that user namespace, independently of Docker's setting.
+                if args.cgroup != 'none':
+                    runner += ['--cgroup']
+            output = suite.command(runner + ['/usr/bin/python3', target + '/probe.py', '--guest',
+                                            args.profile, args.image, str(int(args.trace)), args.cgroup,
+                                            args.cgroupns, str(int(args.trace_runtime)), str(int(args.no_new_keyring)),
+                                            str(int(args.trace_filesystem)), str(args.create_count),
+                                            str(int(args.trace_network)), observer.address if observer else '',
+                                            args.storage_driver, args.data_root,
+                                            str(int(args.userland_proxy)), str(int(args.internet)), str(int(args.ipv6)),
+                                            str(int(args.internet_ipv6)), ipv6_publish_host, args.rootless_user],
+                                   quiet=True, timeout=deadline + 30, raw=True)
+            suite.kernel_profile.observe(output, required=True)
+            reports = [line.removeprefix('DOCKER_REPORT ') for line in output.splitlines()
+                       if line.startswith('DOCKER_REPORT ')]
+            assert len(reports) == 1, output[-2000:]
+            suite.report['probeResult'] = json.loads(reports[0])
+            print(json.dumps({key: value for key, value in suite.report['probeResult'].items()
+                              if key != 'log'}, indent=2), flush=True)
+            if observer:
+                assert suite.report['probeResult'].get('portPublicationPassed'), 'Port matrix failed; see ' + str(suite.output)
+                assert suite.report['probeResult'].get('containerPeerExchangePassed'), suite.report['probeResult']
+                if args.machine_entry:
+                    assert any(row.get('filteredCompleted', 0) for row in suite.report['machineEntry']['processes']), \
+                        'No post-filter lazy completions in container workload'
+                assert suite.report['probeResult']['daemonExitCode'] == 0, suite.report['probeResult']
+                assert suite.report['probeResult']['readerDrained'], suite.report['probeResult']
+                if args.internet:
+                    assert suite.report['probeResult'].get('internetPassed'), 'External DNS/HTTP failed; local matrix is recorded separately'
+                if args.internet_ipv6:
+                    assert suite.report['probeResult'].get('internetIpv6Passed'), 'External IPv6 DNS/HTTPS failed'
+                for item in suite.report['probeResult']['commands']:
+                    if suite.report['probeResult'].get('portConflictContainer') in item['command'] and 'run' in item['command']:
+                        continue
+                    if item['command'][3:5] == ['image', 'inspect']:
+                        continue
+                    assert item.get('exitCode') == 0, item
+                suite.report['passed'] = True
     finally:
-        if observer:
-            observer.close()
-            suite.report['externalPortChecks'] = observer.records
         try:
-            if created:
-                suite.command(prefix + ['--', '/bin/rmdir', target])
+            if observer:
+                observer.close()
+                suite.report['externalPortChecks'] = observer.records
         finally:
             suite.finish()
 

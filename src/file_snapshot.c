@@ -5,7 +5,6 @@
 #include "inode_store.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <unistd.h>
 
 int md_file_snapshot_flags(unsigned flags) {
@@ -48,12 +47,14 @@ int md_file_snapshot_append(struct md_file_snapshot *s, const void *data, size_t
     }
     return 0;
 }
-int md_file_snapshot_finish(struct md_file_snapshot *s) {
-    if (s->fd<0) return -EBADF;
-    char path[64];
-    snprintf(path,sizeof(path),"/proc/self/fd/%d",s->fd);
-    int fd=open(path,(s->flags&~(O_CREAT|O_EXCL|O_NOFOLLOW))|O_CLOEXEC);
-    int result=fd<0 ? -errno : fd;
+int md_file_snapshot_finish(struct md_file_snapshot *s,const void *data,size_t size) {
+    int result=md_file_snapshot_append(s,data,size);
+    if (!result) {
+        char path[64];
+        md_descriptor_path(path,0,s->fd);
+        int fd=open(path,(s->flags&~(O_CREAT|O_EXCL|O_NOFOLLOW))|O_CLOEXEC);
+        result=fd<0 ? -errno : fd;
+    }
     md_file_snapshot_close(s);
     return result;
 }

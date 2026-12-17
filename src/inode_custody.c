@@ -2,6 +2,7 @@
 #include "linux_abi.h"
 #include "inode_custody.h"
 #include "inode_internal.h"
+#include "parcel_rights.h"
 #include "sealed_manifest.h"
 #include "identity_snapshot.h"
 #include "temporary_directory.h"
@@ -30,18 +31,14 @@ static size_t manifest_size(unsigned count) {
 }
 unsigned md_inode_custody_rights(const struct md_inode_lifetime *owner) {
     unsigned count=2+md_user_namespace_depth(owner->owner)+(owner->scope_lease>=0)+(owner->overlay_identity!=NULL);
-    for (unsigned i=1;i<MDI_SOURCES;++i)
-        if (owner->sources[i]>=0 || owner->source_leases[i]>=0) count+=2;
+    for (unsigned i=1;i<owner->source_limit;++i)
+        if (mdi_source_exportable(owner,i) && (owner->sources[i]>=0 || owner->source_leases[i]>=0)) count+=2;
     return count;
 }
 void md_inode_custody_parcel_close(struct md_inode_custody_parcel *p) {
     if (!p) return;
     unsigned n=p->count>MD_INODE_CUSTODY_FDS ? MD_INODE_CUSTODY_FDS : p->count;
-    for (unsigned i=0;i<n;++i) {
-        if (p->fd[i]<0) continue;
-        for (unsigned j=i+1;j<n;++j) if (p->fd[i]==p->fd[j]) p->fd[j]=-1;
-        close(p->fd[i]); p->fd[i]=-1;
-    }
+    md_parcel_rights_close(p->fd,n);
     p->count=0;
 }
 static int directory(int fd, struct stat *st) {
@@ -103,7 +100,8 @@ int md_inode_custody_export(const struct md_inode_lifetime *owner, struct md_ino
     memcpy(data.scope,owner->scope,sizeof(data.scope));
     int fds[MD_INODE_CUSTODY_FDS]; fds[1]=owner->root;
     if (scoped) fds[2]=owner->scope_lease;
-    for (unsigned i=1;i<MDI_SOURCES;++i) {
+    for (unsigned i=1;i<owner->source_limit;++i) {
+        if (!mdi_source_exportable(owner,i)) continue;
         int objects=owner->sources[i], lease=owner->source_leases[i];
         if (objects<0 && lease<0) continue;
         if (objects<0 || lease<0) return -ESTALE;
@@ -112,8 +110,8 @@ int md_inode_custody_export(const struct md_inode_lifetime *owner, struct md_ino
         if (r) return r;
         fds[start+2*data.count]=objects; fds[start+1+2*data.count]=lease; ++data.count;
     }
-    struct md_inode_custody_parcel candidate={0}; struct md_fd_identity id;
-    int manifest=md_sealed_manifest_create("shroot-inode-custody",&data,manifest_size(data.count),&id);
+    struct md_inode_custody_parcel candidate={0};
+    int manifest=md_sealed_manifest_create("shroot-inode-custody",&data,manifest_size(data.count));
     if (manifest<0) return manifest;
     candidate.fd[candidate.count++]=manifest;
     for (unsigned i=1;i<start+2*data.count;++i) {
@@ -139,14 +137,10 @@ static int take(struct md_inode_custody_parcel *p, unsigned index) {
 }
 static int import(struct md_inode_custody_parcel *p, int expected, struct md_inode_lifetime **out) {
     if (!out || *out || p->count<2 || p->count>MD_INODE_CUSTODY_FDS) return -EINVAL;
-    for (unsigned i=0;i<p->count;++i) {
-        int flags=fcntl(p->fd[i],F_GETFD);
-        if (flags<0) return -errno;
-        if (!(flags&FD_CLOEXEC)) return -EINVAL;
-        for (unsigned j=0;j<i;++j) if (p->fd[i]==p->fd[j]) return -EPROTO;
-    }
-    struct manifest data={0}; struct md_fd_identity id; size_t bytes;
-    int r=md_sealed_manifest_read(p->fd[0],&data,sizeof(data),&bytes,&id);
+    int r=md_parcel_rights_check(p->fd,p->count,-EINVAL);
+    if (r) return r;
+    struct manifest data={0}; size_t bytes;
+    r=md_sealed_manifest_read(p->fd[0],&data,sizeof(data),&bytes,NULL);
     if (r) return r;
     unsigned depth=(data.flags&OWNER_MASK)>>OWNER_SHIFT;
     unsigned kind=(data.flags&KIND_MASK)>>KIND_SHIFT;
@@ -160,7 +154,7 @@ static int import(struct md_inode_custody_parcel *p, int expected, struct md_ino
             || data.count>=MDI_SOURCES || bytes!=manifest_size(data.count)
             || p->count!=start+2*data.count+depth+credentials) return -EPROTO;
     char scope_id[33]; memcpy(scope_id,data.scope,32); scope_id[32]=0;
-    if (strspn(scope_id,"0123456789abcdef")!=32 || scoped!=(strcmp(scope_id,MDI_ROOT)!=0)) return -EPROTO;
+    if (!md_hex_id(scope_id) || scoped!=(strcmp(scope_id,MDI_ROOT)!=0)) return -EPROTO;
     struct stat root, scope;
     r=directory(p->fd[1],&root);
     if (!r && (data.flags&TEMPORARY)) r=md_temporary_directory_check(p->fd[1]);
@@ -172,8 +166,10 @@ static int import(struct md_inode_custody_parcel *p, int expected, struct md_ino
         if (r) return r;
         if (!md_fd_identity_same(actual,data.scope_lease)) return -EPROTO;
     } else if (data.scope_lease.device || data.scope_lease.inode) return -EPROTO;
-    if (fstat(expected,&scope)) return -errno;
-    if (!S_ISDIR(scope.st_mode) || !md_fd_identity_same(data.root,md_fd_identity(&scope))) return -ESTALE;
+    if (expected!=p->fd[1]) {
+        if (fstat(expected,&scope)) return -errno;
+        if (!S_ISDIR(scope.st_mode) || !md_fd_identity_same(data.root,md_fd_identity(&scope))) return -ESTALE;
+    }
     unsigned previous=0;
     for (unsigned i=0;i<data.count;++i) {
         struct entry *e=&data.entries[i], actual={0};
@@ -205,7 +201,8 @@ static int import(struct md_inode_custody_parcel *p, int expected, struct md_ino
     take(p,1);
     for (unsigned i=0;i<data.count;++i) {
         unsigned source=data.entries[i].source;
-        owner->sources[source]=take(p,start+2*i); owner->source_leases[source]=take(p,start+1+2*i);
+        int objects=take(p,start+2*i);
+        mdi_lifetime_add_source(owner,source,objects,take(p,start+1+2*i));
     }
     *out=owner; return 0;
 }

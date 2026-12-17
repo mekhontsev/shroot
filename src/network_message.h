@@ -15,7 +15,10 @@ struct md_network_publication {
     void *context;
     int (*publish)(void *,const void *,size_t);
 };
-int md_network_message_nest(struct md_network_message *,unsigned,size_t *);
+int md_network_message_nest_noflag(struct md_network_message *,unsigned,size_t *);
+static inline int md_network_message_nest(struct md_network_message *o,unsigned type,size_t *offset) {
+    return md_network_message_nest_noflag(o,type|NLA_F_NESTED,offset);
+}
 int md_network_message_end_nest(struct md_network_message *,size_t);
 int md_network_message_begin(struct md_network_message *,const struct nlmsghdr *,uint32_t,
     unsigned,int,const void *,size_t);

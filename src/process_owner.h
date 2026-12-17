@@ -10,8 +10,13 @@ struct md_process_signals {
 };
 long md_process_signals_open(struct md_process_signals *);
 long md_process_signals_restore(const struct md_process_signals *);
-/* Drain pending supervisor signals; return the first cancellation signal or zero. */
-long md_process_signals_read(int fd);
+/* Reserve one signal until process exit, rolling back a failed reservation. */
+int md_process_signal_reserve(int number);
+struct signalfd_siginfo;
+/* One nonblocking batch. Remaining records keep the descriptor readable. */
+int md_process_signal_batch(int fd,struct signalfd_siginfo *records,unsigned capacity);
+/* First cancellation in this batch, zero if none, or a negative error. */
+int md_process_cancellation(int fd);
 long md_process_signal(int pidfd, int signal);
 /* Revalidate wait ownership after pinning the PID; a reused/nonchild PID is
  * never signalled. Works even when host proc enumeration hides the child. */

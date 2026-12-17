@@ -83,16 +83,26 @@ int shroot_library_open(shroot_context *context,const char *path,shroot_library 
 void shroot_library_close(shroot_library *library) {
     if (library) { free(library->path); free(library); }
 }
+/* Worker, protocol and owner count are filled at submission. Build the actual
+ * spawn vector once, including the owner's child-side FD numbers. */
+enum { WORKER_PREFIX=3 };
 void shroot_argument(struct shroot_arguments *args, const char *value) {
     if (args->error) return;
     if (!value) { args->error = -EINVAL; return; }
+    if (!args->values) {
+        args->values=args->local;
+        args->capacity=sizeof(args->local)/sizeof(*args->local);
+        args->count=WORKER_PREFIX;
+    }
     if (args->count + 1 >= args->capacity) {
-        size_t capacity = args->capacity ? args->capacity * 2 : 32;
+        size_t capacity = args->capacity * 2;
         if (capacity <= args->capacity || capacity > SIZE_MAX / sizeof(*args->values)) {
             args->error = -E2BIG; return;
         }
-        const char **values = realloc(args->values, capacity * sizeof(*values));
+        int local=args->values==args->local;
+        const char **values = realloc(local ? NULL : args->values, capacity * sizeof(*values));
         if (!values) { args->error = -ENOMEM; return; }
+        if (local) memcpy(values,args->local,args->count*sizeof(*values));
         args->values = values; args->capacity = capacity;
     }
     args->values[args->count++] = value;
@@ -101,78 +111,89 @@ void shroot_argument(struct shroot_arguments *args, const char *value) {
 void shroot_option(struct shroot_arguments *args, const char *name, const char *value) {
     if (value) { shroot_argument(args, name); shroot_argument(args, value); }
 }
-static int owned_io(int fd, int output, int minimum) {
-    int opened = -1;
-    if (fd < -1) return -EINVAL;
-    if (fd < 0) {
-        opened = open("/dev/null", (output ? O_WRONLY : O_RDONLY) | O_CLOEXEC);
-        if (opened < 0) return -errno;
-        fd = opened;
+void shroot_launch_owners(struct shroot_arguments *args,const int *fds,size_t count) {
+    args->launch=1;
+    if (!count || args->error) return;
+    if (count>INT_MAX-SHROOT_CLIENT_OWNERS) { args->error=-E2BIG; return; }
+    args->owner_names=malloc(count*sizeof(*args->owner_names));
+    if (!args->owner_names) { args->error=-ENOMEM; return; }
+    args->owner_fds=fds; args->owner_fd_count=count;
+    for (size_t i=0;i<count && !args->error;++i) {
+        snprintf(args->owner_names[i],sizeof(*args->owner_names),"%d",SHROOT_CLIENT_OWNERS+(int)i);
+        shroot_option(args,"--owner-fd",args->owner_names[i]);
     }
-    int copy = fcntl(fd, F_DUPFD_CLOEXEC, minimum), r = copy < 0 ? -errno : copy;
-    if (opened >= 0) close(opened);
-    return r;
+}
+struct spawn_fd {
+    int source, flags, owned;
+};
+
+/* All sources must be checked before opening any temporary descriptor.
+ * Otherwise a closed slot can silently become an unrelated source. */
+static int borrow_fd(struct spawn_fd *map, int fd) {
+    map->source = fd;
+    if (fd < 0) return fd == -1 ? 0 : -EINVAL;
+    map->flags = fcntl(fd, F_GETFD);
+    return map->flags < 0 ? -errno : 0;
+}
+
+static int map_fd(posix_spawn_file_actions_t *actions, struct spawn_fd *map, int target, int count) {
+    if (map->source == target && !(map->flags & FD_CLOEXEC)) return 0;
+    if (map->source < 0) {
+        map->source = open("/dev/null", (target ? O_WRONLY : O_RDONLY) | O_CLOEXEC);
+        if (map->source < 0) return -errno;
+        map->owned = 1;
+    }
+    /* Actions run in ascending destination order. Higher sources are still
+     * intact. Avoid dup2(fd, fd) for CLOEXEC across spawn implementations. */
+    if (map->source <= target) {
+        int copy = fcntl(map->source, F_DUPFD_CLOEXEC, count);
+        if (copy < 0) return -errno;
+        if (map->owned) close(map->source);
+        map->source = copy;
+        map->owned = 1;
+    }
+    return -posix_spawn_file_actions_adddup2(actions, map->source, target);
 }
 int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
         const struct shroot_io *io, shroot_job **out) {
     int r = !context || !out ? -EINVAL : args->error;
     if (out) *out = NULL;
-    if (!r && (!args->count || !args->values[0])) r = -EINVAL;
-    if (!r && args->owner_fd_count > INT_MAX - 4) r = -E2BIG;
-    for (size_t i = 0; !r && i < args->owner_fd_count; ++i)
-        if (args->owner_fds[i] < 0 || fcntl(args->owner_fds[i], F_GETFD) < 0) r = -EBADF;
+    if (!r && args->count<=WORKER_PREFIX) r = -EINVAL;
     struct sigaction child_action;
     if (!r && sigaction(SIGCHLD, NULL, &child_action)) r = -errno;
     if (!r && (child_action.sa_handler == SIG_IGN || (child_action.sa_flags & SA_NOCLDWAIT))) r = -ENOTSUP;
     shroot_job *job = r ? NULL : calloc(1, sizeof(*job));
     if (!r && !job) r = -ENOMEM;
-    struct shroot_arguments command = {0};
     char owner_count[32];
-    char (*owner_names)[32] = !r && args->owner_fd_count ? calloc(args->owner_fd_count, 32) : NULL;
-    int *owner_copies = !r && args->owner_fd_count ? malloc(args->owner_fd_count * sizeof(int)) : NULL;
-    if (!r && args->owner_fd_count && (!owner_names || !owner_copies)) r = -ENOMEM;
-    size_t copied = 0;
     if (!r) {
         atomic_init(&job->finished, 0);
         job->process = job->channel = -1;
-        const char *operation=args->values[0];
-        if (!strcmp(operation,"library") && args->count>=3) operation=args->values[2];
-        job->launch = !strcmp(operation, "run") || !strcmp(operation, "exec") || !strcmp(operation, "login");
-        shroot_argument(&command, context->worker);
-        shroot_argument(&command, SHROOT_CLIENT_OPTION);
+        job->launch = args->launch;
         snprintf(owner_count, sizeof(owner_count), "%zu", args->owner_fd_count);
-        shroot_argument(&command, owner_count);
-        for (size_t i = 0; i < args->count; ++i) {
-            if (i == args->owner_argument) for (size_t j = 0; j < args->owner_fd_count; ++j) {
-                snprintf(owner_names[j], 32, "%zu", j + 4);
-                shroot_option(&command, "--owner-fd", owner_names[j]);
-            }
-            shroot_argument(&command, args->values[i]);
-        }
-        r = command.error;
+        args->values[0]=context->worker;
+        args->values[1]=SHROOT_CLIENT_OPTION;
+        args->values[2]=owner_count;
     }
-    int channel[2] = {-1, -1}, descriptors[4] = {-1, -1, -1, -1};
-    /* Capture stdio before allocating sockets: a closed standard descriptor
-     * must not accidentally become the newly allocated control channel. */
-    for (int i = 0; !r && i < 3; ++i) {
-        int fd = io ? i == 0 ? io->input : i == 1 ? io->output : io->error : i;
-        descriptors[i] = owned_io(fd, i != 0, 4 + (int)args->owner_fd_count);
-        if (descriptors[i] < 0) r = descriptors[i];
+    int channel[2] = {-1, -1};
+    int count = r ? 0 : SHROOT_CLIENT_OWNERS + (int)args->owner_fd_count;
+    struct spawn_fd local[SHROOT_CLIENT_OWNERS] = {0};
+    struct spawn_fd *map = count > SHROOT_CLIENT_OWNERS ? calloc(count, sizeof(*map)) : local;
+    if (!map) r = -ENOMEM;
+    if (!r) r = borrow_fd(&map[0], io ? io->input : STDIN_FILENO);
+    if (!r) r = borrow_fd(&map[1], io ? io->output : STDOUT_FILENO);
+    if (!r) r = borrow_fd(&map[2], io ? io->error : STDERR_FILENO);
+    for (int i = SHROOT_CLIENT_OWNERS; !r && i < count; ++i) {
+        int fd = args->owner_fds[i - SHROOT_CLIENT_OWNERS];
+        r = fd < 0 ? -EBADF : borrow_fd(&map[i], fd);
     }
     if (!r && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel)) r = -errno;
-    if (!r && (descriptors[3] = owned_io(channel[1], 1, 4 + (int)args->owner_fd_count)) < 0) r = descriptors[3];
-    for (; !r && copied < args->owner_fd_count; ++copied) {
-        owner_copies[copied] = owned_io(args->owner_fds[copied], 0, 4 + (int)args->owner_fd_count);
-        if (owner_copies[copied] < 0) r = owner_copies[copied];
-    }
+    if (!r) map[SHROOT_CLIENT_FD] = (struct spawn_fd){channel[1], FD_CLOEXEC, 1};
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attributes;
     int actions_open = 0, attributes_open = 0;
     if (!r) { r = -posix_spawn_file_actions_init(&actions); actions_open = !r; }
     if (!r) { r = -posix_spawnattr_init(&attributes); attributes_open = !r; }
-    for (int i = 0; !r && i < 4; ++i) r = -posix_spawn_file_actions_adddup2(&actions, descriptors[i], i);
-    for (size_t i = 0; !r && i < copied; ++i)
-        r = -posix_spawn_file_actions_adddup2(&actions, owner_copies[i], 4 + (int)i);
+    for (int i = 0; !r && i < count; ++i) r = map_fd(&actions, &map[i], i, count);
     sigset_t mask, defaults;
     sigemptyset(&mask); sigemptyset(&defaults);
     const int signals[] = {SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGPIPE};
@@ -181,13 +202,13 @@ int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
     if (!r) r = -posix_spawnattr_setsigdefault(&attributes, &defaults);
     if (!r) r = -posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
     if (!r) r = -posix_spawn(&job->pid, context->worker, &actions, &attributes,
-        (char *const *)command.values, io && io->environment ? io->environment : environ);
+        (char *const *)args->values, io && io->environment ? io->environment : environ);
     if (actions_open) posix_spawn_file_actions_destroy(&actions);
     if (attributes_open) posix_spawnattr_destroy(&attributes);
-    for (int i = 0; i < 4; ++i) if (descriptors[i] >= 0) close(descriptors[i]);
-    for (size_t i = 0; i < copied; ++i) if (owner_copies[i] >= 0) close(owner_copies[i]);
-    free(owner_copies); free(owner_names);
-    if (channel[1] >= 0) close(channel[1]);
+    for (int i = 0; map && i < count; ++i) if (map[i].owned) close(map[i].source);
+    if (map != local) free(map);
+    free(args->owner_names);
+    if (args->values!=args->local) free(args->values);
     if (!r) {
         job->process = syscall(SYS_pidfd_open, job->pid, 0);
         if (job->process < 0) r = -errno;
@@ -206,7 +227,6 @@ int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
             while (waitpid(job->pid, NULL, 0) < 0 && errno == EINTR) {}
         }
     }
-    free(command.values); free(args->values);
     if (r) { if (channel[0] >= 0) close(channel[0]); free(job); return r; }
     job->channel = channel[0]; *out = job; return 0;
 }

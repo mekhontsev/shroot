@@ -43,6 +43,52 @@ static long signal_trace(int request,pid_t pid,void *address,void *data) {
     if (request==PTRACE_SETREGSET) ++register_writes;
     return ptrace(request,pid,address,data);
 }
+static size_t observed_register_size;
+static int observed_register_error;
+static long register_observation(int request,pid_t pid,void *address,void *data) {
+    assert(pid==getpid() && (uintptr_t)address==NT_PRSTATUS);
+    assert(request==PTRACE_GETREGSET || request==PTRACE_SETREGSET);
+    struct iovec *io=data;
+    assert(io->iov_len==sizeof(struct user_pt_regs));
+    if (request==PTRACE_GETREGSET) ++register_reads;
+    else ++register_writes;
+    if (observed_register_error) { errno=observed_register_error; return -1; }
+    if (request==PTRACE_GETREGSET) memset(io->iov_base,0,io->iov_len);
+    io->iov_len=observed_register_size;
+    return 0;
+}
+static void register_observations(void) {
+    const size_t sizes[]={0,sizeof(struct user_pt_regs)-sizeof(uint64_t),sizeof(struct user_pt_regs)};
+    for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);++i) {
+        observed_register_size=sizes[i];
+        int expected=sizes[i]==sizeof(struct user_pt_regs) ? 0 : -EIO;
+        struct md_task_signal_stop stop;
+        md_task_signal_stop_init(&stop,register_observation);
+        register_reads=register_writes=0;
+        assert(md_task_signal_registers(getpid(),&stop)==expected);
+        assert(stop.has_regs==!expected && register_reads==1);
+        observed_register_size=sizeof(struct user_pt_regs);
+        assert(!md_task_signal_registers(getpid(),&stop) && stop.has_regs);
+        assert(!md_task_signal_registers(getpid(),&stop) && register_reads==1+!!expected);
+
+        observed_register_size=sizes[i];
+        struct md_svc_registry registry={0};
+        struct md_svc_machine_thread machine={.draining=1};
+        assert(md_svc_machine_flush(register_observation,&registry,&machine,getpid())==expected);
+        assert(machine.draining==!!expected);
+        assert(md_svc_machine_drain(register_observation,&registry,&machine,getpid(),NULL,0)==expected);
+        assert(!register_writes);
+        machine.syscall_exit=1;
+        assert(md_svc_machine_exit(register_observation,&machine,getpid())==(expected ? expected : 1));
+        assert(machine.syscall_exit==!!expected && register_writes==1);
+    }
+    struct md_task_signal_stop stop;
+    md_task_signal_stop_init(&stop,register_observation);
+    observed_register_error=ESRCH;
+    assert(md_task_signal_registers(getpid(),&stop)==-ESRCH && !stop.has_regs);
+    observed_register_error=0;
+    puts("PASS register observations: no partial snapshot, exact retry/cache and continuation ownership");
+}
 static void handler(int number,siginfo_t *info,void *context) {
     ucontext_t *uc=context;
     char stack;
@@ -318,7 +364,10 @@ int main(int argc,char **argv) {
             if (!strcmp(argv[2],names[i])) selected_group=i+1;
         assert(selected_group);
     } else assert(argc==1);
-    if (selected_case<0 && (!selected_group || selected_group==GROUP_FRAME)) interrupted_native_frame();
+    if (selected_case<0 && (!selected_group || selected_group==GROUP_FRAME)) {
+        register_observations();
+        interrupted_native_frame();
+    }
     if (selected_group==GROUP_FRAME) return 0;
     shared=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(shared!=MAP_FAILED);

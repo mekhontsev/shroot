@@ -94,6 +94,11 @@ static void scenario(int protected) {
     next=(struct rlimit){RLIM_INFINITY,RLIM_INFINITY}; errno=0;
     assert(setrlimit(RLIMIT_NOFILE,&next)==-1 && errno==EPERM);
 
+    char path[]="/tmp/nofile-XXXXXX";
+    int file_fd=mkstemp(path);
+    assert(file_fd>=0 && !close(file_fd));
+    file_fd=open(path,O_RDONLY);
+    assert(file_fd>=0 && !close(file_fd));
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,pair));
     int fds[128], count=0;
     while (count<128) {
@@ -104,7 +109,7 @@ static void scenario(int protected) {
     assert(count && count<128);
     errno=0; assert(eventfd(0,0)==-1 && errno==EMFILE);
     int pipes[2]; errno=0; assert(pipe(pipes)==-1 && errno==EMFILE);
-    errno=0; assert(open("/etc/os-release",O_RDONLY)==-1 && errno==EMFILE);
+    errno=0; assert(open(path,O_RDONLY)==-1 && errno==EMFILE);
     errno=0; assert(socket(AF_UNIX,SOCK_STREAM,0)==-1 && errno==EMFILE);
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
     char byte='x'; struct iovec io={&byte,1};
@@ -112,11 +117,14 @@ static void scenario(int protected) {
     struct cmsghdr *header=CMSG_FIRSTHDR(&message);
     header->cmsg_level=SOL_SOCKET; header->cmsg_type=SCM_RIGHTS; header->cmsg_len=CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(header),&pair[0],sizeof(int));
-    assert(sendmsg(pair[0],&message,0)==1);
+    ssize_t sent=sendmsg(pair[0],&message,0);
+    if (sent!=1) perror("send rights with full file table");
+    assert(sent==1);
     memset(&control,0,sizeof(control));
     assert(recvmsg(pair[1],&message,0)==1 && (message.msg_flags&MSG_CTRUNC));
     for (int i=0;i<count;++i) assert(!close(fds[i]));
     close(pair[0]); close(pair[1]);
+    assert(!unlink(path));
     set_limit(maximum,maximum);
     assert(!getrlimit(RLIMIT_NOFILE,&old) && old.rlim_max==maximum);
     check_limit(maximum,maximum);
@@ -129,6 +137,7 @@ static void foreign(void) {
     assert(!getrlimit(RLIMIT_SIGPENDING,&pending));
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
+        close(ready[0]); close(release[1]);
         assert(!prctl(PR_SET_DUMPABLE,0));
         assert(write(ready[1],"r",1)==1);
         char byte; assert(read(release[0],&byte,1)==1);
@@ -143,6 +152,7 @@ static void foreign(void) {
         errno=0; assert(setrlimit(RLIMIT_NOFILE,&next)==-1 && errno==EPERM);
         _exit(0);
     }
+    close(ready[1]); close(release[0]);
     char byte;
     /* EVENT_WAIT: child has disabled dumpability before the foreign update. */
     assert(read(ready[0],&byte,1)==1);
@@ -153,7 +163,7 @@ static void foreign(void) {
     assert(!syscall(SYS_prlimit64,child,RLIMIT_NOFILE,&next,&old) && old.rlim_cur==256);
     assert(write(release[1],"r",1)==1);
     reaped(child); check_limit(512,512);
-    close(ready[0]); close(ready[1]); close(release[0]); close(release[1]);
+    close(ready[0]); close(release[1]);
     puts("PASS nofile foreign protected process, credentials and fork copy");
 }
 static void denied(void) {

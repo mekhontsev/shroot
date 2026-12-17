@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "linux_abi.h"
 #include "inode_native.h"
+#include "private_tree.h"
+#include "hex_id.h"
 #include "posix_acl.h"
 #include "file_capability.h"
 #include <endian.h>
@@ -25,7 +28,7 @@ static int valid_name(const char *name) {
 }
 static int native_path(char path[NAME_MAX+34],const char *parent,const char *name) {
     if (!valid_name(name)) return -EINVAL;
-    if (parent && (strlen(parent)!=32 || strspn(parent,"0123456789abcdef")!=32)) return -EINVAL;
+    if (parent && !md_hex_id(parent)) return -EINVAL;
     int n=parent ? snprintf(path,NAME_MAX+34,"%s/%s",parent,name)
         : snprintf(path,NAME_MAX+34,"%s",name);
     return n<0 || n>=NAME_MAX+34 ? -ENAMETOOLONG : 0;
@@ -66,11 +69,11 @@ int mdi_native_create_in(int directory,const char *parent,const char *name,int f
 int mdi_native_create(int directory,const char *name,int flags,uint32_t uid,uint32_t gid,mode_t mode) {
     return mdi_native_create_in(directory,NULL,name,flags,uid,gid,mode);
 }
-static void descriptor_path(int fd,char out[64]) { snprintf(out,64,"/proc/self/fd/%d",fd); }
+
 static int change_mode(int fd,mode_t mode) {
     if (!fchmod(fd,mode)) return 0;
     if (errno!=EBADF) return -errno;
-    char path[64]; descriptor_path(fd,path);
+    char path[64]; md_descriptor_path(path,0,fd);
     return chmod(path,mode) ? -errno : 0;
 }
 struct metadata_path { const char *name; bool proc_slot; };
@@ -86,7 +89,7 @@ static ssize_t get(int fd,const struct metadata_path *path,void *record,size_t s
     else {
         n=fgetxattr(fd,MDI_NATIVE_METADATA,record,size);
         if (n<0 && errno==EBADF) {
-            char proc[64]; descriptor_path(fd,proc); n=getxattr(proc,MDI_NATIVE_METADATA,record,size);
+            char proc[64]; md_descriptor_path(proc,0,fd); n=getxattr(proc,MDI_NATIVE_METADATA,record,size);
         }
     }
     return n<0 ? -errno : n;
@@ -97,14 +100,14 @@ static size_t bytes(const struct metadata *record) {
 static int set(int fd,const struct metadata *record) {
     int r=fsetxattr(fd,MDI_NATIVE_METADATA,record,bytes(record),0);
     if (r && errno==EBADF) {
-        char path[64]; descriptor_path(fd,path); r=setxattr(path,MDI_NATIVE_METADATA,record,bytes(record),0);
+        char path[64]; md_descriptor_path(path,0,fd); r=setxattr(path,MDI_NATIVE_METADATA,record,bytes(record),0);
     }
     return r ? -errno : 0;
 }
 static int sync_metadata(int fd) {
     if (!fsync(fd)) return 0;
     if (errno!=EBADF) return -errno;
-    char path[64]; descriptor_path(fd,path);
+    char path[64]; md_descriptor_path(path,0,fd);
     int copy=open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
     if (copy<0) return -errno;
     int r=fsync(copy) ? -errno : 0;
@@ -120,7 +123,7 @@ int mdi_native_prepare(int objects,const char *name,int flags,uint32_t uid,uint3
     /* A crash before publication leaves only an untracked staging backing.
      * After publication, both selector and complete metadata are durable. */
     if (!r && persistent) r=sync_metadata(fd);
-    if (r) { close(fd); unlinkat(objects,name,0); }
+    if (r) md_discard_open_file(objects,name,fd);
     return r ? r : fd;
 }
 static int valid_physical(const struct stat *st) {
@@ -207,10 +210,6 @@ int mdi_native_project_proc(const char *proc_path,struct stat *st) {
     const struct metadata_path path={.name=proc_path,.proc_slot=true};
     return project(-1,&path,st,NULL);
 }
-static int named_path(int objects,const char *backing,char *path,size_t size) {
-    int n=snprintf(path,size,"/proc/self/fd/%d/%s",objects,backing);
-    return n<0 || (size_t)n>=size ? -ENAMETOOLONG : 0;
-}
 static int named_check(int objects,const char *backing,const struct stat *st) {
     struct stat check;
     if (fstatat(objects,backing,&check,AT_SYMLINK_NOFOLLOW)) return -errno;
@@ -220,7 +219,7 @@ static int named_check(int objects,const char *backing,const struct stat *st) {
 int mdi_native_project_named(int objects,const char *backing,struct stat *st,unsigned *acl) {
     /* A metadata lookup must not open the watched leaf, even with O_PATH. */
     char path[NAME_MAX+96]; struct stat logical=*st;
-    int r=named_path(objects,backing,path,sizeof(path));
+    int r=md_descriptor_at(path,sizeof(path),0,objects,backing);
     if (!r) r=project(-1,&(struct metadata_path){.name=path},&logical,acl);
     if (!r) r=named_check(objects,backing,st);
     if (!r) *st=logical;
@@ -229,15 +228,15 @@ int mdi_native_project_named(int objects,const char *backing,struct stat *st,uns
 int mdi_native_stat(int fd,struct stat *st) {
     return fstat(fd,st) ? -errno : mdi_native_project(fd,st,NULL);
 }
-static int metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,int clear_capability,bool persistent) {
+int mdi_native_setattr(int fd,const struct stat *st,uint32_t uid,uint32_t gid,mode_t mode,
+        bool clear_capability,bool persistent) {
     if (uid==UINT32_MAX || gid==UINT32_MAX || (mode&~07777)) return -EINVAL;
-    struct stat st;
-    int r=physical(fd,&st);
+    int r=valid_physical(st);
     if (r) return r;
-    if (!(st.st_mode&S_ISVTX) && mdi_native_eligible(uid,gid,mode))
-        return mode==(st.st_mode&07777) ? 0 : change_mode(fd,mode);
+    if (!(st->st_mode&S_ISVTX) && mdi_native_eligible(uid,gid,mode))
+        return mode==(st->st_mode&07777) ? 0 : change_mode(fd,mode);
     struct metadata_buffer buffer;
-    r=load(fd,NULL,&st,&buffer);
+    r=load(fd,NULL,st,&buffer);
     if (r) return r;
     const struct metadata *old=buffer.record;
     if (le32toh(old->uid)==uid && le32toh(old->gid)==gid && le32toh(old->mode)==mode
@@ -247,10 +246,12 @@ static int metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,int clear_capab
     memcpy(next,old,bytes(old)); next->uid=htole32(uid); next->gid=htole32(gid); next->mode=htole32(mode);
     if (clear_capability) next->cap=0;
     if (next->acl) md_acl_chmod((struct md_acl *)next->data,le32toh(next->acl),mode,0);
-    r=publish(fd,&st,old,next,persistent); free(next); release(&buffer); return r;
+    r=publish(fd,st,old,next,persistent); free(next); release(&buffer); return r;
 }
-int mdi_native_metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,bool persistent) { return metadata(fd,uid,gid,mode,0,persistent); }
-int mdi_native_chown(int fd,uint32_t uid,uint32_t gid,mode_t mode,bool persistent) { return metadata(fd,uid,gid,mode,1,persistent); }
+int mdi_native_metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,bool persistent) {
+    struct stat st;
+    return fstat(fd,&st) ? -errno : mdi_native_setattr(fd,&st,uid,gid,mode,false,persistent);
+}
 static ssize_t attribute(int fd,const struct metadata_path *path,const struct stat *st,int capability,void *out,size_t capacity) {
     if (!(st->st_mode&S_ISVTX)) return -ENODATA;
     struct metadata_buffer buffer;
@@ -268,25 +269,37 @@ ssize_t mdi_native_attribute(int fd,int capability,void *out,size_t capacity) {
     int r=physical(fd,&st);
     return r ? r : attribute(fd,NULL,&st,capability,out,capacity);
 }
+int mdi_native_attributes(int fd,const struct stat *st,mdi_attribute_sink sink,void *context) {
+    int r=valid_physical(st);
+    if (r || !(st->st_mode&S_ISVTX)) return r;
+    struct metadata_buffer buffer;
+    r=load(fd,NULL,st,&buffer);
+    if (r) return r;
+    const struct metadata *p=buffer.record;
+    size_t acl=le32toh(p->acl),cap=le32toh(p->cap);
+    if (acl) r=sink(context,MD_ACL_ACCESS,p->data,acl);
+    if (!r && cap) r=sink(context,MDI_FILE_CAPABILITY,p->data+acl,cap);
+    release(&buffer);
+    return r;
+}
 ssize_t mdi_native_attribute_named(int objects,const char *backing,const struct stat *st,
         int capability,void *out,size_t capacity) {
     int r=valid_physical(st);
     if (r || !(st->st_mode&S_ISVTX)) return r ? r : -ENODATA;
     char path[NAME_MAX+96];
-    r=named_path(objects,backing,path,sizeof(path));
+    r=md_descriptor_at(path,sizeof(path),0,objects,backing);
     if (r) return r;
     ssize_t n=attribute(-1,&(struct metadata_path){.name=path},st,capability,out,capacity);
     r=named_check(objects,backing,st);
     return r ? r : n;
 }
-int mdi_native_attribute_set(int fd,int capability,const void *value,size_t size,mode_t mode,bool persistent) {
+int mdi_native_attribute_set(int fd,const struct stat *st,int capability,const void *value,size_t size,mode_t mode,bool persistent) {
     if ((!value && size) || (mode&~07777)) return -EINVAL;
     if (value && !(capability ? md_file_capability_valid(value,size) : md_acl_valid(value,size))) return -EINVAL;
-    struct stat st;
-    int r=physical(fd,&st);
+    int r=valid_physical(st);
     if (r) return r;
     struct metadata_buffer buffer;
-    r=load(fd,NULL,&st,&buffer);
+    r=load(fd,NULL,st,&buffer);
     if (r) return r;
     const struct metadata *old=buffer.record;
     size_t acl=capability ? le32toh(old->acl) : size,cap=capability ? size : le32toh(old->cap);
@@ -296,6 +309,6 @@ int mdi_native_attribute_set(int fd,int capability,const void *value,size_t size
     *next=*old; next->acl=htole32(acl); next->cap=htole32(cap); next->mode=htole32(mode);
     if (acl) memcpy(next->data,capability ? old->data : value,acl);
     if (cap) memcpy(next->data+acl,capability ? value : old->data+le32toh(old->acl),cap);
-    r=bytes(old)==bytes(next) && !memcmp(old,next,bytes(old)) ? 0 : publish(fd,&st,old,next,persistent);
+    r=bytes(old)==bytes(next) && !memcmp(old,next,bytes(old)) ? 0 : publish(fd,st,old,next,persistent);
     free(next); release(&buffer); return r;
 }

@@ -34,7 +34,7 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
     unsigned long a0=args[0],a1=args[1];
     if (md_identity_transfer_call(nr)) return md_identity_dispatch(nr,args);
     if (nr==SYS_rt_sigpending || (nr==SYS_rt_sigprocmask && !a1)) return md_signal_query_call(nr,args);
-    if (nr==SYS_get_robust_list || (nr==SYS_prctl && a0==PR_GET_CHILD_SUBREAPER))
+    if (nr==SYS_get_robust_list || (nr==SYS_prctl && (int)a0==PR_GET_CHILD_SUBREAPER))
         return md_process_query(nr,args);
     if (nr==SYS_wait4 || nr==SYS_waitid) return md_process_wait_result(nr,args);
     if (nr==SYS_clone3) return md_clone3_prepare(a0,a1);
@@ -79,18 +79,19 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
     if (nr==SYS_ioctl && md_filesystem_ioctl_command((unsigned)a1))
         return fs->endpoint[0] ? md_namespace_call(fs,md_executable,nr,args) : RAW3(ioctl,a0,a1,args[2]);
     if (nr==SYS_uname || nr==SYS_sethostname || nr==SYS_setdomainname) {
-        if (nr!=SYS_uname && a1>=sizeof(((struct utsname *)0)->nodename)) return -EINVAL;
         if (nr==SYS_uname) {
-            struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_UTS,0);
+            struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_UTS,0,0);
             if (!input.buffer) return input.value;
             long result=input.value;
             if (!result) result=md_write_memory((void *)a0,input.buffer,sizeof(struct utsname));
             long released=md_adapter_buffer_release();
             return result ? result : released;
         }
+        unsigned length=(unsigned)a1;
+        if (length>=sizeof(((struct utsname *)0)->nodename)) return -EINVAL;
         long memory=md_adapter_buffer_take();
         if (memory<0) return memory;
-        long result=md_read_memory((void *)memory,(void *)a0,a1);
+        long result=md_read_memory((void *)memory,(void *)a0,length);
         if (!result) result=md_guest_buffer_control(MD_BUFFER_UTS,0,0);
         long released=md_adapter_buffer_release();
         return result ? result : released;
@@ -135,6 +136,7 @@ long md_guest_execute(const struct md_guest_execution *call) {
         return nr==SYS_socket ? md_network_open(args) : md_device_event_call(nr,args);
     if (policy&MD_DISPATCH_NETWORK_DATA) {
         if (nr==SYS_recvmmsg) return md_socket_ancillary_batch(&md_files,args,call->prepared);
+        if (nr==SYS_sendmmsg) return md_socket_send_batch(&md_files,md_executable,args,1);
         return md_network_data_call(nr,args,policy&MD_DISPATCH_LOCAL_INET_OPTION);
     }
     if (policy&MD_DISPATCH_NETWORK_CONTROL) return md_network_call(nr,args);
@@ -143,9 +145,7 @@ long md_guest_execute(const struct md_guest_execution *call) {
         long error=md_socket_offline_error(nr,args);
         if (error) return error;
     }
-    if ((policy&MD_DISPATCH_NETWORK_SCOPED) && nr==SYS_socketpair) {
-        struct md_fs fs=md_files; fs.managed_paths=!!(policy&MD_DISPATCH_PATHS);
-        return md_socket_pair(&fs,args,1);
-    }
+    if (nr==SYS_socketpair) return md_socket_pair(&md_files,args,
+        !!(policy&MD_DISPATCH_NETWORK_SCOPED),!!(policy&MD_DISPATCH_PRIVATE_PAIR));
     return policy&MD_DISPATCH_PATHS ? execute_scoped(call) : execute_files(&md_files,call);
 }

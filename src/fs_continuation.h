@@ -36,7 +36,7 @@ void md_fs_continuation_clear(struct md_fs_continuation *);
 int md_fs_continuation_pending(struct md_fs_continuation *previous,
     struct md_fs_continuation **next,struct md_fs_result *);
 /* Compose a view operation with its next stage. The callback borrows the
- * intermediate result/origin; consume a returned FD by setting it to -1.
+ * intermediate result/origin; move a descriptor and its completion together.
  * Only suspension allocates a chain or copies the outer request. */
 typedef void (*md_fs_next_stage)(struct md_filesystem *,const struct md_fs_request *,
     struct md_fs_result *,struct md_fs_anchor **,struct md_fs_result *,const struct md_fs_output *);

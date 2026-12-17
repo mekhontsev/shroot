@@ -4,7 +4,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
 #include <linux/input.h>
+#include <linux/netlink.h>
 #include <linux/uinput.h>
 #include <poll.h>
 #include <pthread.h>
@@ -12,6 +14,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -26,6 +30,87 @@ static struct input_event receive(int fd) {
     assert(poll(&p,1,10000)==1 && p.revents&POLLIN);
     struct input_event e; assert(read(fd,&e,sizeof(e))==sizeof(e)); return e;
 }
+static int monitor_events(int filtered) {
+    int fd=socket(AF_NETLINK,SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC,NETLINK_KOBJECT_UEVENT);
+    assert(fd>=0);
+    int one=1;
+    struct sockaddr_nl address={.nl_family=AF_NETLINK,.nl_groups=3};
+    assert(!bind(fd,(void *)&address,sizeof(address)));
+    if (!filtered) {
+        assert(!setsockopt(fd,SOL_NETLINK,NETLINK_PKTINFO,&one,sizeof(one)));
+        return fd;
+    }
+    assert(!setsockopt(fd,SOL_SOCKET,SO_PASSCRED,&one,sizeof(one)));
+    /* Select the udev copy and discard everything except its first byte. */
+    struct sock_filter code[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0x6c696275,0,1),
+        BPF_STMT(BPF_RET|BPF_K,1),
+        BPF_STMT(BPF_RET|BPF_K,0),
+    };
+    struct sock_fprog program={.len=sizeof(code)/sizeof(*code),.filter=code};
+    int alias=dup(fd); assert(alias>=0);
+    assert(!setsockopt(alias,SOL_SOCKET,SO_ATTACH_FILTER,&program,sizeof(program)));
+    close(alias);
+    struct sock_filter retained[sizeof(code)/sizeof(*code)];
+    socklen_t count=program.len;
+    assert(!getsockopt(fd,SOL_SOCKET,SO_GET_FILTER,retained,&count));
+    assert(count==program.len && !memcmp(code,retained,sizeof(code)));
+    return fd;
+}
+static void check_unfiltered(int fd) {
+    for (unsigned group=1;group<=2;++group) {
+        int bytes=0;
+        assert(!ioctl(fd,FIONREAD,&bytes) && bytes>40);
+        char first=0;
+        struct iovec vectors[1024]={{&first,1}};
+        struct sockaddr_nl source={0};
+        union { struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof(struct nl_pktinfo))]; } control;
+        struct msghdr message={.msg_name=&source,.msg_namelen=sizeof(source),.msg_iov=vectors,.msg_iovlen=1024,
+            .msg_control=control.data,.msg_controllen=sizeof(control)};
+        assert(recvmsg(fd,&message,MSG_PEEK|MSG_TRUNC)==bytes && (message.msg_flags&MSG_TRUNC));
+        assert(source.nl_family==AF_NETLINK && source.nl_groups==(1U<<(group-1)) && !source.nl_pid);
+        struct cmsghdr *c=CMSG_FIRSTHDR(&message);
+        assert(c && c->cmsg_level==SOL_NETLINK && c->cmsg_type==NETLINK_PKTINFO);
+        assert(c->cmsg_len==CMSG_LEN(sizeof(struct nl_pktinfo)) && ((struct nl_pktinfo *)CMSG_DATA(c))->group==group);
+        char prefix[8];
+        struct iovec parts[]={{prefix,3},{prefix+3,5}};
+        assert(readv(fd,parts,2)==8 && first==prefix[0]);
+        assert(!memcmp(prefix,group==1 ? "add@/dev" : "libudev",sizeof(prefix)));
+    }
+    close(fd);
+}
+static void check_events(int fd) {
+    struct pollfd ready={fd,POLLIN,0};
+    /* EVENT_WAIT: uinput registration publishes both kernel and udev messages. */
+    assert(poll(&ready,1,10000)==1 && (ready.revents&POLLIN));
+    int bytes=-1;
+    assert(!ioctl(fd,FIONREAD,&bytes) && bytes==1);
+    struct sockaddr_nl source={0};
+    socklen_t length=sizeof(source);
+    assert(recvfrom(fd,NULL,0,MSG_PEEK|MSG_TRUNC,(void *)&source,&length)==1);
+    union { struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof(struct ucred))]; } control;
+    char first=0;
+    struct iovec byte={&first,1};
+    struct sockaddr_nl sender={0};
+    struct msghdr message={.msg_name=&sender,.msg_namelen=sizeof(sender),.msg_iov=&byte,.msg_iovlen=1,
+        .msg_control=control.data,.msg_controllen=CMSG_LEN(sizeof(pid_t))};
+    assert(recvmsg(fd,&message,MSG_PEEK)==1 && first=='l');
+    struct cmsghdr *c=CMSG_FIRSTHDR(&message);
+    assert(c && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_CREDENTIALS);
+    assert(c->cmsg_len==CMSG_LEN(sizeof(pid_t)) && (message.msg_flags&MSG_CTRUNC));
+    pid_t pid; memcpy(&pid,CMSG_DATA(c),sizeof(pid));
+    printf("uevent: peek group=%u truncated group=%u sender=%d\n",source.nl_groups,sender.nl_groups,pid);
+    assert(length==sizeof(source) && source.nl_family==AF_NETLINK && source.nl_groups==2 && !source.nl_pid);
+    assert(message.msg_namelen==sizeof(sender) && !memcmp(&source,&sender,sizeof(source)) && !pid);
+    message.msg_controllen=sizeof(control);
+    assert(recvmsg(fd,&message,0)==1 && first=='l' && !(message.msg_flags&(MSG_TRUNC|MSG_CTRUNC)));
+    c=CMSG_FIRSTHDR(&message);
+    assert(c && c->cmsg_len==CMSG_LEN(sizeof(struct ucred)) && c->cmsg_type==SCM_CREDENTIALS);
+    struct ucred credentials; memcpy(&credentials,CMSG_DATA(c),sizeof(credentials));
+    assert(!credentials.pid && !credentials.uid && !credentials.gid);
+    close(fd);
+}
 int main(int argc,char **argv) {
     setbuf(stdout,NULL);
     int ui=open("/dev/uinput",O_RDWR|O_NONBLOCK); assert(ui>=0);
@@ -38,7 +123,11 @@ int main(int argc,char **argv) {
         struct uinput_abs_setup abs={.code=(unsigned short)i,.absinfo={.minimum=-32767,.maximum=32767}};
         assert(!ioctl(ui,UI_ABS_SETUP,&abs));
     }
+    int events=argc==2 && !strcmp(argv[1],"--events");
+    int monitor=events ? monitor_events(1) : -1;
+    int all=events ? monitor_events(0) : -1;
     assert(!ioctl(ui,UI_DEV_CREATE));
+    if (events) { check_events(monitor); check_unfiltered(all); }
     char sysname[32],path[128]; assert(ioctl(ui,UI_GET_SYSNAME(sizeof(sysname)),sysname)>0);
     test_format(path,sizeof(path),"/sys/class/input/%s",sysname);
     DIR *dir=opendir(path); assert(dir); struct dirent *e; int ev=-1;

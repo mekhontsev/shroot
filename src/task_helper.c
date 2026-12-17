@@ -1,8 +1,11 @@
 #define _GNU_SOURCE
 #include "socket_abi.h"
+#include "unix_destination.h"
 #include "linux_abi.h"
 #include <sys/un.h>
 #include "task_helper.h"
+#include "memory_admission.h"
+#include "host_open.h"
 #include "mapping_observation.h"
 #include "fd_channel.h"
 #include "fd_inbox.h"
@@ -53,6 +56,7 @@ struct slot_frame {
     char marker[MD_FD_CHANNEL_MARKER];
 };
 _Static_assert(sizeof(struct slot_frame)<=sizeof(struct md_task_receive_frame),"private send scratch");
+_Static_assert(sizeof(struct sockaddr_un)<=sizeof(struct slot_frame),"publication address scratch");
 #define SLOT_FLAGS (CLONE_VM|CLONE_THREAD|CLONE_SIGHAND|CLONE_FILES)
 struct clear_scan {
     struct md_fd_range_page page;
@@ -66,6 +70,7 @@ struct parcel {
     char path[PATH_MAX];
     struct stat metadata;
 };
+size_t md_task_helper_map_scratch_size(void) { return sizeof(struct parcel); }
 struct helper {
     struct helper *next;
     struct md_task_helpers *manager;
@@ -100,9 +105,10 @@ struct helper {
     uintptr_t send_import;
     uintptr_t send_address;
     int send_anchor;
+    struct md_task_publication *publication;
     uint64_t anchor_token;
     uint64_t send_token;
-    int export_fds[253], endpoint;
+    int export_fds[MD_FD_RECEIPT_MAX], endpoint;
     int rendezvous;
     socklen_t address_length;
     unsigned keep_index, clear_from;
@@ -161,8 +167,7 @@ static int resume(struct helper *m, pid_t pid) {
     return r==-ESRCH ? 0 : (int)r;
 }
 static int registers(struct helper *m, pid_t pid, struct user_pt_regs *r, int write) {
-    struct iovec io={r,sizeof(*r)};
-    return (int)trace(m,write ? PTRACE_SETREGSET : PTRACE_GETREGSET,pid,(void *)NT_PRSTATUS,&io);
+    return md_task_registers_access(m->manager->callbacks.trace,pid,r,write);
 }
 static int call_at(struct helper *m,pid_t pid,uintptr_t entry,long nr,const unsigned long args[6]) {
     struct user_pt_regs r=md_task_registers_entry(entry,m->stack,m->pstate);
@@ -275,7 +280,8 @@ static int finish_close(struct helper *closer) {
     else if (!error) {
         const uint64_t token=1;
         long n;
-        do n=md_fs_send_fds(m->rendezvous,&token,sizeof(token),&m->backing,1);
+        const struct md_task_publication *v=m->publication;
+        do n=md_fs_send_fds(m->rendezvous,&token,sizeof(token),v ? v->fds : &m->backing,v ? v->count : 1);
         while (n==-EINTR);
         if (n==sizeof(token)) m->send_token=token;
         else error=n<0 ? (int)n : -EIO;
@@ -317,8 +323,8 @@ static int slot_receive(struct helper *m,long child) {
         p->messages[i].msg_hdr.msg_iov=(void *)(base+offsetof(struct slot_frame,vectors)+i*sizeof(struct iovec));
         p->messages[i].msg_hdr.msg_iovlen=1;
     }
-    p->messages[1].msg_hdr.msg_control=(void *)(base+offsetof(struct slot_frame,control));
-    p->messages[1].msg_hdr.msg_controllen=sizeof(p->control);
+    p->messages[1].msg_hdr.msg_control=(void *)(m->publication ? m->publication->control : base+offsetof(struct slot_frame,control));
+    p->messages[1].msg_hdr.msg_controllen=m->publication ? m->publication->capacity : sizeof(p->control);
     int *events=m->manager->callbacks.socket_events;
     if (!events) return protocol_error(m,__LINE__);
     if (*events<0) *events=epoll_create1(EPOLL_CLOEXEC);
@@ -337,12 +343,19 @@ static int slot_receipt(struct helper *m) {
     if (md_buffer_span(&m->buffer,&span)) return -EPROTO;
     struct slot_frame *p=(void *)((char *)span.data+m->send_import-m->parcel);
     struct md_msghdr *msg=&p->messages[1].msg_hdr;
-    if (msg->msg_flags&MSG_CTRUNC) return -EMFILE;
-    const struct md_cmsghdr *header=(void *)p->control;
     if (m->closer || p->messages[0].msg_len!=sizeof(p->marker) || p->marker[0]!=1
             || p->messages[0].msg_hdr.msg_flags&(MSG_TRUNC|MSG_CTRUNC)
             || p->messages[1].msg_len!=sizeof(p->token) || p->token!=m->send_token
-            || msg->msg_flags&MSG_TRUNC || msg->msg_controllen!=sizeof(p->control)
+            || msg->msg_flags&MSG_TRUNC) return -EPROTO;
+    if (m->publication) {
+        if (msg->msg_controllen>m->publication->capacity) return -EPROTO;
+        m->publication->used=msg->msg_controllen;
+        m->publication->flags=msg->msg_flags;
+        return 0;
+    }
+    if (msg->msg_flags&MSG_CTRUNC) return -EMFILE;
+    const struct md_cmsghdr *header=(void *)p->control;
+    if (msg->msg_controllen!=sizeof(p->control)
             || header->cmsg_level!=SOL_SOCKET || header->cmsg_type!=SCM_RIGHTS
             || header->cmsg_len!=MD_CMSG_LEN(sizeof(int))) return -EPROTO;
     int fd;
@@ -447,7 +460,7 @@ static int clear_sparse(struct helper *m) {
 }
 static int receive_export(struct helper *m) {
     struct md_task_receive_frame *p=receive_frame(m);
-    if (!p || !p->count || p->count>253) return protocol_error(m,__LINE__);
+    if (!p || !p->count || p->count>MD_FD_RECEIPT_MAX) return protocol_error(m,__LINE__);
     unsigned needed=(m->received ? m->received->count : 0)+p->count;
     if (needed>MD_SOCKET_RECEIVED_FDS*1024U+1) return -EOVERFLOW;
     int error=md_received_fds_reserve(&m->received,needed);
@@ -479,7 +492,7 @@ static int export_next(struct helper *m) {
     struct md_task_receive_frame *p=receive_frame(m);
     if (!p) return protocol_error(m,__LINE__);
     p->count=m->export_count-m->export_offset;
-    if (p->count>253) p->count=253;
+    if (p->count>MD_FD_RECEIPT_MAX) p->count=MD_FD_RECEIPT_MAX;
     memcpy(p->descriptors,m->export_inputs+m->export_offset,p->count*sizeof(int));
     return receive_export(m);
 }
@@ -542,7 +555,12 @@ static int observe(struct helper *m, const struct user_pt_regs *r) {
     int found=md_mapping_observe(m->maps,&m->source,(uintptr_t)address,
         m->request.size,m->request.offset,!!(m->request.flags&MAP_SHARED));
     if (found<0) return found;
-    m->result=found && !m->before ? address : -ECANCELED;
+    if (found && m->before && md_mapping_replaces(m->request.flags)) {
+        /* A preexisting identical VMA is not a receipt. A completed marker
+         * proves return; termination at the original SVC alone does not. */
+        if (r->pc==m->abi.task_return) return -EIO;
+        m->result=address;
+    } else m->result=found && !m->before ? address : -ECANCELED;
     m->observed=1; return 0;
 }
 static int pending_pipe(void *context,const siginfo_t *info) {
@@ -550,6 +568,12 @@ static int pending_pipe(void *context,const siginfo_t *info) {
     *(siginfo_t *)context=*info; return 1;
 }
 static int map_backing(struct helper *m) {
+    /* A newly allocated helper stack can land in a previously empty target.
+     * Check only after the private mapper has acquired its actual stack. */
+    if (md_mapping_replaces(m->request.flags) && md_memory_runtime_intersects(m->memory,m->request.address,m->request.size)) {
+        m->result=-EINVAL;
+        return abort_child(m);
+    }
     if (m->request.address) {
         m->before=md_mapping_observe(m->maps,&m->source,m->request.address,
             m->request.size,m->request.offset,!!(m->request.flags&MAP_SHARED));
@@ -648,12 +672,9 @@ static int advance(struct helper *m, long value) {
             int fd=-1; memcpy(&fd,MD_CMSG_DATA(header),sizeof(fd));
             if (fd<0) return protocol_error(m,__LINE__);
             struct sockaddr_un *a=(void *)((char *)span.data+m->send_address-m->parcel);
-            *a=(struct sockaddr_un){.sun_family=AF_UNIX};
-            int n=snprintf(a->sun_path,sizeof(a->sun_path),"/proc/thread-self/fd/%d",fd);
-            if (n<0 || (unsigned)n>=sizeof(a->sun_path)) return protocol_error(m,__LINE__);
             struct md_msghdr *message=(void *)((char *)span.data+m->send.message-m->parcel);
             message->msg_name=(void *)m->send_address;
-            message->msg_namelen=offsetof(struct sockaddr_un,sun_path)+n+1;
+            message->msg_namelen=md_unix_pinned_address(a,fd);
             if (m->send_inputs->count>1) {
                 p->message.msg_control=(void *)(m->send.token_slot-MD_CMSG_LEN(0));
                 p->message.msg_controllen=MD_CMSG_SPACE((m->send_inputs->count-1)*sizeof(int));
@@ -820,7 +841,7 @@ export_open:
                  * O_PATH needs no data access (unlike SCM_RIGHTS file_receive).
                  * NOFOLLOW was applied to the original lookup, not this alias. */
                 char path[64];
-                snprintf(path,sizeof(path),"/proc/%d/fd/%d",m->child,(int)value);
+                md_descriptor_path(path,m->child,(unsigned)value);
                 m->maps=open(path,m->flags&~O_NOFOLLOW);
                 if (m->maps>=0) { m->result=0; return abort_child(m); }
                 int error=errno;
@@ -920,12 +941,14 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
             && request->kind!=MD_TASK_HELPER_FD_TABLE && request->kind!=MD_TASK_HELPER_EXPORT
             && request->kind!=MD_TASK_HELPER_SEND_CAPTURED && request->kind!=MD_TASK_HELPER_PUBLISH) return -EINVAL;
     int publish=request->kind==MD_TASK_HELPER_PUBLISH;
-    if (publish && (request->publication_fd<0 || request->path || (request->flags&~O_CLOEXEC)
+    if (request->publication && (!publish || !request->publication->fds || !request->publication->count
+            || request->publication->count>MD_FD_RECEIPT_MAX)) return -EINVAL;
+    if (publish && ((!request->publication && request->publication_fd<0) || request->path || (request->flags&~O_CLOEXEC)
             || boundary>=0)) return -EINVAL;
     char directory[64];
     if (request->kind==MD_TASK_HELPER_FD_TABLE) {
         if (request->path || request->flags) return -EINVAL;
-        snprintf(directory,sizeof(directory),"/proc/%d/fd",owner);
+        md_descriptor_directory(directory,owner);
     }
     const char *path=request->kind==MD_TASK_HELPER_MAP ? "/proc/thread-self/maps" : request->path;
     if (request->kind==MD_TASK_HELPER_FD_TABLE) path=directory;
@@ -956,7 +979,7 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
             || request->directory_limit>65536)) return -EINVAL;
     if (request->kind==MD_TASK_HELPER_CAPTURE) {
         struct md_proc_path proc=md_proc_path_for(path,owner,group);
-        enum md_proc_kind kind=proc.kind==MD_PROC_FOREIGN ? proc.foreign_kind : proc.kind;
+        enum md_proc_kind kind=md_proc_target_kind(&proc);
         int fdinfo=kind==MD_PROC_FDINFO && !*proc.tail && request->flags==O_CLOEXEC;
         int mounts=(kind==MD_PROC_MOUNTS || kind==MD_PROC_MOUNTINFO)
             && !*proc.tail && request->flags==O_CLOEXEC;
@@ -1059,13 +1082,17 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
         }
     }
     if (!error && publish) {
-        if (span.size<sizeof(struct slot_frame)) error=-EINVAL;
+        if (span.size<sizeof(struct slot_frame) || (request->publication &&
+                (request->publication->scratch<sizeof(struct slot_frame) || request->publication->scratch>span.size))) error=-EINVAL;
         else {
             m->send_import=m->parcel;
             m->flags=request->flags;
-            m->backing=fcntl(request->publication_fd,F_DUPFD_CLOEXEC,0);
-            if (m->backing<0) error=-errno;
-            else {
+            m->publication=request->publication;
+            if (!m->publication) {
+                m->backing=fcntl(request->publication_fd,F_DUPFD_CLOEXEC,0);
+                if (m->backing<0) error=-errno;
+            }
+            if (!error) {
                 m->rendezvous=md_fd_inbox_listen(span.data,&m->address_length);
                 if (m->rendezvous<0) error=m->rendezvous;
             }
@@ -1338,7 +1365,8 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
         /* A large table_bound probe may own a temporary mapping in the
          * shared VM. Finish its zero-timeout call and unmap before advance
          * observes cancellation, without starting a close or admission. */
-        else if (m->cancelled && m->operation!=CLEAR_BOUND) {
+        else if (m->cancelled && m->operation!=CLEAR_BOUND
+                && !(m->operation==MAP && m->started && m->before && md_mapping_replaces(m->request.flags))) {
             struct user_pt_regs r;
             error=registers(m,pid,&r,0);
             if (!error && m->operation==MAP) error=observe(m,&r);

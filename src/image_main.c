@@ -11,8 +11,6 @@
 #include "image_prepare.h"
 #include "image_export.h"
 #include "launch_registry.h"
-int md_image_launches(const char *store);
-int md_image_applications(const char *store, int roots_only);
 #include "image_files.h"
 #include "image_presentation.h"
 #include "inode_internal.h"
@@ -26,8 +24,10 @@ int md_image_applications(const char *store, int roots_only);
 #include <sys/prctl.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include "client_protocol.h"
-#include "process_owner.h"
+#include "command_output.h"
+#include "fd_cleanup.h"
 
 static int execute(int argc, char **argv) {
     const char *owner = getenv("SHROOT_IMAGE_OWNER_PID");
@@ -38,10 +38,11 @@ static int execute(int argc, char **argv) {
         unsetenv("SHROOT_IMAGE_OWNER_PID");
     }
     if (!md_launch_identity(getuid(),geteuid(),getgid(),getegid())) return -EACCES;
-    umask(0);
+    /* Image operations set exact storage modes. Only the runner inherits the caller's mask. */
+    mode_t caller_mask = umask(0);
     const char *reference = NULL, *pool = NULL, *blobs = NULL;
     int r = -EINVAL;
-    if (argc >= 3 && !strcmp(argv[1], "library")) return md_library_command(argc-2,argv+2);
+    if (argc >= 3 && !strcmp(argv[1], "library")) return md_library_command(caller_mask, argc-2, argv+2);
     if (argc >= 5 && !strcmp(argv[1], "import")
             && (!strcmp(argv[4], "--map-current-user") || !strcmp(argv[4], "--preserve-ownership"))) {
         for (int i=5; i<argc; i+=2) {
@@ -90,9 +91,9 @@ static int execute(int argc, char **argv) {
     else if (argc == 5 && !strcmp(argv[1], "export-tree")) r = md_image_export_tree(argv[2], argv[3], argv[4]);
     else if ((argc == 4 || (argc == 5 && !strcmp(argv[4], "--replace"))) && !strcmp(argv[1], "resolver"))
         r = md_image_resolver(argv[2], argv[3], argc == 5);
-    else if (argc >= 3 && !strcmp(argv[1], "run")) r = md_image_launch(MD_IMAGE_RUN, argc-2, argv+2);
-    else if (argc >= 3 && !strcmp(argv[1], "exec")) r = md_image_launch(MD_IMAGE_EXEC, argc-2, argv+2);
-    else if (argc >= 3 && !strcmp(argv[1], "login")) r = md_image_launch(MD_IMAGE_LOGIN, argc-2, argv+2);
+    else if (argc >= 3 && !strcmp(argv[1], "run")) r = md_image_launch(MD_IMAGE_RUN, caller_mask, argc-2, argv+2);
+    else if (argc >= 3 && !strcmp(argv[1], "exec")) r = md_image_launch(MD_IMAGE_EXEC, caller_mask, argc-2, argv+2);
+    else if (argc >= 3 && !strcmp(argv[1], "login")) r = md_image_launch(MD_IMAGE_LOGIN, caller_mask, argc-2, argv+2);
     else {
         fputs("Usage: image import OCI_LAYOUT NEW_IMAGE (--map-current-user|--preserve-ownership) [--reference TAG] [--layers DIRECTORY] [--blobs DIRECTORY]\n"
         "       image create IMAGE NEW_INSTANCE\n"
@@ -128,15 +129,13 @@ int main(int argc, char **argv) {
         if (argc < 4) return 1;
         char *end; errno = 0;
         unsigned long count = strtoul(argv[2], &end, 10);
-        if (errno || !*argv[2] || *end || count > INT_MAX - 4) return 1;
-        int *keep = malloc((count + 1) * sizeof(*keep));
-        if (!keep) return 1;
-        for (unsigned long i = 0; i <= count; ++i) {
-            keep[i] = SHROOT_CLIENT_FD + (int)i;
-            if (fcntl(keep[i], F_GETFD) < 0) r = -errno;
-        }
-        if (!r) r = fcntl(SHROOT_CLIENT_FD, F_SETFD, FD_CLOEXEC) ? -errno : (int)md_process_close_fds(keep, (unsigned)count + 1);
-        free(keep);
+        if (errno || !*argv[2] || *end || count > INT_MAX - SHROOT_CLIENT_OWNERS) return 1;
+        if (fcntl(SHROOT_CLIENT_FD, F_SETFD, FD_CLOEXEC)) return 1;
+        /* The client packs stdio, control and lifetime descriptors contiguously. */
+        unsigned first = SHROOT_CLIENT_OWNERS + (unsigned)count;
+        for (unsigned fd = SHROOT_CLIENT_OWNERS; fd < first; ++fd)
+            if (fcntl(fd, F_GETFD) < 0) return 1;
+        r = (int)md_close_fds_except(first, NULL, 0, MD_FD_CLEANUP_PROC);
         if (!r) r = client_message(SHROOT_CLIENT_BEGIN, 0);
         if (r) return 1;
         struct shroot_client_message admission;
@@ -150,6 +149,7 @@ int main(int argc, char **argv) {
         argv[2] = argv[0]; argv += 2; argc -= 2;
     }
     r = execute(argc, argv);
+    if (!r) r = md_command_output();
     if (r) fprintf(stderr, "Guest image: %s (errno=%d)\n", strerror(-r), -r);
     if (client && client_message(SHROOT_CLIENT_DONE, r)) return 1;
     return r ? 1 : 0;

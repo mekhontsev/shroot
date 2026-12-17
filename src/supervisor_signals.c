@@ -75,7 +75,7 @@ struct signal_selection {
     int signal,found,suppressed;
 };
 
-struct signal_control *signal_entries;
+static struct thread *signal_entries;
 
 static void signal_mask_record(struct thread *t,uint64_t mask) {
     t->signals.host_blocked=!!(mask&MD_SIGNAL_SYS_BIT);
@@ -183,7 +183,7 @@ int signal_replace_info(struct thread *t,struct md_task_signal_stop *stop,const 
 
 int signal_control_parked(const struct thread *t) {
     const struct signal_control *o=t->signals.control;
-    return t->phase==SIGNAL_CONTROL && o && !o->scratch.pool && !o->memory.queue
+    return t->phase==SIGNAL_CONTROL && o && !t->signals.frame.scratch.pool && !t->signals.frame.memory.queue
         && !o->files.table && (o->resident ? md_signal_operation_parked(&o->control.operation)
             : md_task_signal_control_parked(&o->control));
 }
@@ -391,7 +391,7 @@ static void signal_retired_candidate(void *context,pid_t pid,struct md_task_reti
 
 static int signal_pending_wake(struct thread *t) {
     struct signal_control *owner=t->signals.control;
-    if (owner && !owner->returning && !owner->entry_packet) {
+    if (owner && !owner->entry_packet) {
         if (owner->resident) return md_signal_operation_wake(&owner->control.operation)
             ? signal_resident_interrupt(t) : 0;
         return md_task_signal_control_wake(&owner->control);
@@ -478,34 +478,37 @@ long signal_process_next(struct thread *from,pid_t selector,int signal,pid_t aft
         : selection.found ? -EPERM : after ? 0 : -ESRCH;
 }
 
+static void signal_frame_publish(struct thread *t) {
+    struct signal_frame_turn *frame=&t->signals.frame;
+    CHECK(!frame->previous);
+    frame->next=signal_entries;
+    frame->previous=&signal_entries;
+    if (signal_entries) signal_entries->signals.frame.previous=&frame->next;
+    signal_entries=t;
+}
+
+static void signal_frame_release(struct signal_frame_turn *frame) {
+    if (frame->previous) {
+        *frame->previous=frame->next;
+        if (frame->next) frame->next->signals.frame.previous=frame->previous;
+        frame->previous=NULL; frame->next=NULL;
+    }
+    CHECK(!md_buffer_release(&frame->scratch));
+    CHECK(!md_resource_order_release(&frame->memory));
+}
+
 void signal_control_discard(struct thread *t) {
     retry_clear(t,RETRY_SIGNAL);
     struct signal_control *owner=t->signals.control;
+    if (owner && owner->checkpoint_suspended) md_task_checkpoint_restore(&checkpoints,t->pid);
+    if (owner || t->signals.frame.previous) signal_frame_release(&t->signals.frame);
     if (!owner) return;
-    if (owner->entry_previous) {
-        *owner->entry_previous=owner->entry_next;
-        if (owner->entry_next) owner->entry_next->entry_previous=owner->entry_previous;
-    }
-    if (owner->checkpoint_suspended) md_task_checkpoint_restore(&checkpoints,t->pid);
-    md_buffer_release(&owner->scratch);
-    if (owner->memory.queue && md_resource_order_cancel(&owner->memory)==1)
-        CHECK(!md_resource_order_complete(&owner->memory));
-    if (owner->loan) {
-        struct task_action *loan=owner->loan;
-        if (loan->number>=0 && !cancelling) {
-            md_fd_origins_finish(&owner->publication,loan->number);
-            loan_retire(loan,NULL,NULL,NULL);
-        } else {
-            if (loan->loan) md_fd_loan_end(loan->loan);
-            md_fd_loan_release(loan->loan); md_fd_origins_unpin(loan->loan_table); free(loan);
-        }
-    }
+    loan_discard_custody(&owner->publication,&owner->loan);
     md_fd_origins_finish(&owner->publication,-1);
-    if (owner->files.table && md_fd_order_cancel(&owner->files)==1)
-        CHECK(!md_fd_order_complete(&owner->files));
+    CHECK(!md_fd_order_release(&owner->files));
     md_fd_object_release(owner->descriptor);
     md_task_signal_control_dispose(&owner->control);
-    md_memory_page_release(owner->wait_page);
+    md_wait_storage_release(owner->wait_storage);
     free(owner); t->signals.control=NULL;
 }
 
@@ -537,37 +540,38 @@ static void signal_entry_complete(struct thread *t,int failed) {
 
 int signal_entry_published(const struct thread *t) {
     const struct signal_control *owner=t->signals.control;
-    return t->phase==SIGNAL_ENTRY && owner && owner->started && !owner->returning && owner->entry_packet;
+    return t->phase==SIGNAL_ENTRY && owner && owner->started && owner->entry_packet;
 }
 
-int signal_entry_committed(struct thread *t) {
+static int signal_entry_committed(struct thread *t) {
     struct signal_control *owner=t->signals.control;
-    if (!owner || owner->returning || !owner->entry_packet
+    if (!owner || !owner->entry_packet
             || atomic_load_explicit(&owner->entry_packet->pending,memory_order_acquire)) return 0;
     signal_entry_complete(t,0);
     return 1;
 }
 
 void signal_execution_checkpoint(struct thread *t) {
-    signal_entry_committed(t);
+    if (!t->signals.frame.previous) return;
     /* A subsequent guest entry proves that sigreturn consumed its immutable
      * frame, regardless of whether that entry generated a kernel stop. */
-    if (t->signals.control && t->signals.control->returning) signal_control_discard(t);
+    if (t->signals.control) signal_entry_committed(t);
+    else signal_frame_release(&t->signals.frame);
 }
 
 void signal_entries_progress(void) {
-    for (struct signal_control *owner=signal_entries,*next;owner;owner=next) {
-        next=owner->entry_next;
-        struct thread *t=owner->entry_thread;
+    for (struct thread *t=signal_entries,*next;t;t=next) {
+        struct signal_frame_turn *frame=&t->signals.frame;
+        next=frame->next;
         int committed=signal_entry_committed(t);
         if (md_signal_pending_has(t->signals.pending,MD_SIGNAL_PRIVATE)
                 || md_signal_pending_has(t->signals.pending,MD_SIGNAL_SHARED))
             CHECK(!signal_pending_wake(t));
         if (committed) continue;
         if (!t->kernel_stopped && !t->interrupt_pending) {
-            struct md_resource_queue *queue=owner->memory.queue;
+            struct md_resource_queue *queue=frame->memory.queue;
             pthread_mutex_lock(&queue->lock);
-            int contended=owner->memory.next!=NULL;
+            int contended=frame->memory.next!=NULL;
             pthread_mutex_unlock(&queue->lock);
             if (contended) {
                 /* EVENT_WAIT: only a competing resource mutation needs an
@@ -627,16 +631,15 @@ int signal_entry_call(struct thread *t,const struct seccomp_data *call,unsigned 
         else execution_begin(t,call,NULL,"signal-query");
         return 1;
     }
-    if (cookie!=MD_INTERCEPT_SIGNAL && call->nr!=SYS_rt_sigprocmask
-            && !signal_descriptor_call(t,call->nr,(int)call->args[0])) return 0;
+    int descriptor=signal_descriptor_call(t,call->nr,(int)call->args[0]);
+    if (cookie!=MD_INTERCEPT_SIGNAL && call->nr!=SYS_rt_sigprocmask && !descriptor) return 0;
     /* A new signal FD needs a kernel selector installation. Existing OFDs
      * and reads retain their operation in the ordinary resident driver. */
     if (call->nr==SYS_signalfd4 && (int)call->args[0]<0) {
         CHECK(entry_context(t,MD_CONTEXT_DESCRIPTOR)); return 1;
     }
-    if (call->nr==SYS_rt_sigaction || call->nr==SYS_rt_sigprocmask || call->nr==SYS_rt_sigtimedwait
-            || signal_descriptor_call(t,call->nr,(int)call->args[0])) {
-        int error=signal_control_begin(t,call,NULL,0,NULL,0,NULL);
+    if (descriptor || call->nr==SYS_rt_sigaction || call->nr==SYS_rt_sigprocmask || call->nr==SYS_rt_sigtimedwait) {
+        int error=signal_control_begin(t,call,NULL);
         if (error) entry_complete(t,error);
         return 1;
     }
@@ -685,10 +688,7 @@ static void signal_descriptor_selected(struct thread *t,long error) {
     if ((int)t->execution.request.args[0]<0)
         md_fd_origins_finish(&owner->publication,(int)owner->descriptor_result);
     else md_fd_origins_adopt(&owner->publication,(int)owner->descriptor_result,owner->control.operation.descriptor_flags);
-    if (owner->loan) {
-        md_fd_loan_end(owner->loan->loan); md_fd_loan_release(owner->loan->loan);
-        md_fd_origins_unpin(owner->loan->loan_table); free(owner->loan); owner->loan=NULL;
-    }
+    loan_release_reserved(&owner->loan);
     CHECK(!md_fd_order_complete(&owner->files));
     signal_control_finish(t,MD_SIGNAL_WAIT_ACQUIRE);
 }
@@ -699,7 +699,9 @@ static void signal_copy_done(struct thread *t,int error) {
 }
 
 static void signal_effect_done(struct thread *t,long result) {
-    signal_control_finish(t,md_signal_operation_effect_done(&t->signals.control->control.operation,result));
+    struct md_signal_operation *op=&t->signals.control->control.operation;
+    signal_control_finish(t,t->entry.effect_cancelled ? md_signal_operation_wait_cancelled(op)
+        : md_signal_operation_effect_done(op,result));
 }
 
 static void signal_control_finish(struct thread *t,int ready) {
@@ -728,11 +730,11 @@ static void signal_control_finish(struct thread *t,int ready) {
             return;
         }
         CHECK(op->invoking);
-        entry_effect(t,op->effect.number,(const uint64_t *)op->effect.value,signal_effect_done);
+        entry_task_effect(t,&op->effect,signal_effect_done);
         return;
     }
     if (ready==MD_SIGNAL_FD_ACQUIRE) {
-        CHECK(!md_resource_order_complete(&owner->memory));
+        CHECK(!md_resource_order_complete(&t->signals.frame.memory));
         owner->descriptor_admission=1;
         int error=md_fd_order_begin(t->resources.files,&owner->files,fd_wakeup);
         if (error<0) signal_control_finish(t,error); else signal_control_progress(t);
@@ -768,20 +770,20 @@ static void signal_control_finish(struct thread *t,int ready) {
     }
     if (ready==MD_SIGNAL_WAIT_RELEASE || ready==MD_SIGNAL_WAIT_STORAGE) {
         if (ready==MD_SIGNAL_WAIT_STORAGE) {
-            md_memory_page_publish(owner->wait_page,(uintptr_t)owner->control.operation.effect_result);
-        } else if (!owner->wait_page) {
-            owner->wait_page=md_memory_page_acquire(t->memory);
-            if (!owner->wait_page) { signal_control_finish(t,-ENOMEM); return; }
+            md_wait_storage_publish(owner->wait_storage,(uintptr_t)owner->control.operation.effect_result);
+        } else if (!owner->wait_storage) {
+            owner->wait_storage=md_wait_storage_acquire(t->memory,1);
+            if (!owner->wait_storage) { signal_control_finish(t,-ENOMEM); return; }
         }
-        uintptr_t page=md_memory_page_address(owner->wait_page);
+        uintptr_t page=md_wait_storage_address(owner->wait_storage);
         signal_control_finish(t,owner->resident ? md_signal_operation_park(&owner->control.operation,page)
             : md_task_signal_wait_park(&owner->control,page));
         return;
     }
     if (ready==MD_SIGNAL_WAIT_PARKED) {
-        CHECK(!md_buffer_release(&owner->scratch));
+        CHECK(!md_buffer_release(&t->signals.frame.scratch));
         owner->control.operation.scratch=NULL; owner->control.operation.peer=0; owner->control.operation.capacity=0;
-        CHECK(!md_resource_order_complete(&owner->memory));
+        CHECK(!md_resource_order_complete(&t->signals.frame.memory));
         signal_control_finish(t,owner->resident ? md_signal_operation_continue(&owner->control.operation)
             : md_task_signal_control_continue(&owner->control));
         return;
@@ -850,6 +852,7 @@ static void signal_control_finish(struct thread *t,int ready) {
 void signal_control_progress(struct thread *t) {
     retry_clear(t,RETRY_SIGNAL);
     struct signal_control *owner=t->signals.control;
+    struct signal_frame_turn *turn=&t->signals.frame;
     CHECK(owner && (!owner->started || owner->reacquiring || owner->descriptor_admission));
     if (owner->descriptor_admission) {
         if (md_fd_order_state(&owner->files)!=MD_RESOURCE_ORDER_READY) { retry_wait(t,RETRY_SIGNAL); return; }
@@ -863,17 +866,8 @@ void signal_control_progress(struct thread *t) {
             owner->descriptor=md_signal_fd_object(md_signal_fd_new(md_host_logical_sigsys()));
             error=owner->descriptor ? md_fd_origins_prepare_object(t->resources.files,owner->descriptor,
                 t->execution.request.args[3]&SFD_CLOEXEC ? FD_CLOEXEC : 0,&owner->publication) : -ENOMEM;
-            if (!error && descriptor<0) {
-                owner->loan=calloc(1,sizeof(*owner->loan));
-                if (!owner->loan) error=-ENOMEM;
-                else {
-                    owner->loan->number=-1;
-                    owner->loan->loan_table=md_fd_origins_pin(t->resources.files);
-                    owner->loan->loan=md_fd_loan_new(t->resources.files);
-                    error=owner->loan->loan ? md_fd_origins_prepare_custody(&owner->publication,
-                        owner->loan->loan,&owner->files) : -ENOMEM;
-                }
-            }
+            if (!error && descriptor<0)
+                error=loan_prepare_custody(&owner->publication,&owner->files,&owner->loan);
         }
         signal_control_finish(t,error ? error : owner->resident
             ? md_signal_operation_descriptor_admit(&owner->control.operation,md_signal_fd_from_object(owner->descriptor))
@@ -885,20 +879,23 @@ void signal_control_progress(struct thread *t) {
      * memory queue while awaiting a pool slot would deadlock their completion. */
     int wrapped=owner->signal && md_signal_actions_entry(t->signals.actions,owner->signal);
     int native_frame=owner->signal && !t->signals.wait_view.active && !wrapped;
-    int error=owner->scratch.pool || native_frame ? 0 : md_buffers_take(md_memory_buffers(t->memory),&owner->scratch);
+    int error=turn->scratch.pool || native_frame ? 0 : md_buffers_take(md_memory_buffers(t->memory),&turn->scratch);
+    /* A peer can install a wrapped disposition while a native delivery
+     * waits for admission. Never wait for its newly required slot in line. */
+    if (error && turn->memory.queue) CHECK(!md_resource_order_release(&turn->memory));
     if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_SIGNAL,md_memory_buffers(t->memory),MD_BUFFER_ORDINARY); return; }
     if (error) { signal_control_finish(t,error); return; }
-    if (!owner->memory.queue) {
-        error=md_memory_order_begin(t->memory,&owner->memory,fd_wakeup);
+    if (!turn->memory.queue) {
+        error=md_memory_order_begin(t->memory,&turn->memory,fd_wakeup);
         if (error<0) { signal_control_finish(t,error); return; }
     }
-    enum md_resource_order_state state=md_resource_order_state(&owner->memory);
-    if (state==MD_RESOURCE_ORDER_READY) CHECK(!md_resource_order_start(&owner->memory));
+    enum md_resource_order_state state=md_resource_order_state(&turn->memory);
+    if (state==MD_RESOURCE_ORDER_READY) CHECK(!md_resource_order_start(&turn->memory));
     else if (state!=MD_RESOURCE_ORDER_RUNNING) { retry_wait(t,RETRY_SIGNAL); return; }
     if (owner->reacquiring) {
-        struct md_buffer_span span; CHECK(!md_buffer_span(&owner->scratch,&span));
+        struct md_buffer_span span; CHECK(!md_buffer_span(&turn->scratch,&span));
         owner->control.operation.scratch=span.data;
-        owner->control.operation.peer=md_memory_buffer_address(t->memory,&owner->scratch);
+        owner->control.operation.peer=md_memory_buffer_address(t->memory,&turn->scratch);
         owner->control.operation.capacity=span.size;
         owner->reacquiring=0;
         signal_control_finish(t,owner->resident ? md_signal_operation_continue(&owner->control.operation)
@@ -919,7 +916,7 @@ void signal_control_progress(struct thread *t) {
         }
         t->phase=SIGNAL_ENTRY;
         if (wrapped) {
-            struct md_buffer_span span; CHECK(!md_buffer_span(&owner->scratch,&span));
+            struct md_buffer_span span; CHECK(!md_buffer_span(&turn->scratch,&span));
             struct md_signal_entry *packet=span.data;
             uint64_t saved=owner->entry_mask;
             uint64_t mask=md_signal_view_enter(owner->signal,&owner->action,t->signals.host_blocked,
@@ -929,16 +926,14 @@ void signal_control_progress(struct thread *t) {
             *packet=(struct md_signal_entry){.handler=owner->action.handler,
                 .mask=saved,.pending=1,.info=owner->entry_info};
             siginfo_t transport=owner->entry_info;
-            transport.si_value.sival_ptr=(void *)md_memory_buffer_address(t->memory,&owner->scratch);
+            transport.si_value.sival_ptr=(void *)md_memory_buffer_address(t->memory,&turn->scratch);
             if (!tracee_request(t,PTRACE_SETSIGINFO,NULL,&transport,"signal-entry-packet")) return;
             owner->entry_blocked=t->signals.host_blocked;
             owner->entry_wait_view=t->signals.wait_view;
             signal_mask_record(t,mask);
             t->signals.wait_view.active=0;
-            owner->entry_packet=packet; owner->entry_thread=t;
-            owner->entry_next=signal_entries; owner->entry_previous=&signal_entries;
-            if (signal_entries) signal_entries->entry_previous=&owner->entry_next;
-            signal_entries=owner;
+            owner->entry_packet=packet;
+            signal_frame_publish(t);
             /* The veneer commits before any handler instruction. Keep its
              * ordinary execution channel available; the first shared request
              * retires this packet without requiring an unrelated kernel stop. */
@@ -973,41 +968,42 @@ void signal_control_progress(struct thread *t) {
         return;
     }
     if (owner->resident) {
-        struct md_buffer_span span; CHECK(!md_buffer_span(&owner->scratch,&span));
+        struct md_buffer_span span; CHECK(!md_buffer_span(&turn->scratch,&span));
         signal_control_finish(t,md_signal_operation_begin(&owner->control.operation,&t->execution.request,
             t->signals.actions,t->signals.pending,&t->signals.host_blocked,signal_wait_info,t,
-            span.data,md_memory_buffer_address(t->memory,&owner->scratch),span.size));
+            span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size));
         return;
     }
     int boundary=md_task_checkpoint_suspend(&checkpoints,t->pid);
     if (boundary<0) { signal_control_finish(t,boundary); return; }
     CHECK(!boundary); owner->checkpoint_suspended=1;
-    struct md_buffer_span span; CHECK(!md_buffer_span(&owner->scratch,&span));
+    struct md_buffer_span span; CHECK(!md_buffer_span(&turn->scratch,&span));
     int ready=owner->forced.si_signo
         ? md_task_signal_default_begin(&owner->control,native_trace,t->pid,&t->execution.registers,
             abi.task_call,abi.task_return,t->signals.actions,&t->signals.host_blocked,&owner->action,
-            span.data,md_memory_buffer_address(t->memory,&owner->scratch),span.size)
+            span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size)
         : t->execution.request.nr==SYS_signalfd4 || t->execution.request.nr==SYS_read || t->execution.request.nr==SYS_readv
         ? md_task_signal_descriptor_begin(&owner->control,native_trace,t->pid,&t->execution.registers,
             &t->execution.request,
             abi.task_call,abi.task_return,t->signals.pending,&t->signals.host_blocked,
-            signal_wait_info,t,span.data,md_memory_buffer_address(t->memory,&owner->scratch),span.size)
+            signal_wait_info,t,span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size)
         : t->execution.request.nr==SYS_rt_sigtimedwait
         ? md_task_signal_wait_begin(&owner->control,native_trace,t->pid,&t->execution.registers,
             &t->execution.request,
             abi.task_call,abi.task_return,t->signals.pending,&t->signals.host_blocked,
-            signal_wait_info,t,span.data,md_memory_buffer_address(t->memory,&owner->scratch),span.size)
+            signal_wait_info,t,span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size)
         : md_task_signal_control_begin(&owner->control,native_trace,t->pid,&t->execution.registers,
             &t->execution.request,
             abi.task_call,abi.task_return,t->signals.actions,&t->signals.host_blocked,
-            span.data,md_memory_buffer_address(t->memory,&owner->scratch),span.size);
+            span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size);
     signal_control_finish(t,ready);
 }
 
 static int signal_return_snapshot(struct thread *t,const struct user_pt_regs *observed) {
     if (statistics) ++statistics->signal_frames[0];
     uintptr_t base=md_memory_readonly_base(t->memory);
-    if (!base || t->signals.control || t->signals.return_pending || t->metadata_restart || t->signals.delivery.active
+    if (!base || t->signals.control || t->signals.frame.previous || t->signals.return_pending
+            || t->metadata_restart || t->signals.delivery.active
             || t->debug.options || t->debug.call_active || t->debug.step_call
             || md_debugger_traced(debugger,t->pid)) return 0;
     /* A queued carrier must borrow the restored application's mask, not the
@@ -1021,15 +1017,15 @@ static int signal_return_snapshot(struct thread *t,const struct user_pt_regs *ob
     if (observed) regs=*observed;
     else if (!registers(t->pid,&regs)) return 1;
     if (regs.sp%16) return 0;
-    struct signal_control *owner=calloc(1,sizeof(*owner));
-    if (!owner) return 0;
+    struct signal_frame_turn *turn=&t->signals.frame;
     struct md_buffer_span span;
-    int error=md_buffers_take(md_memory_readonly_buffers(t->memory),&owner->scratch);
-    if (!error) error=md_buffer_span(&owner->scratch,&span);
-    if (!error && span.size<sizeof(struct md_signal_frame)) error=-ENOSPC;
-    if (!error) error=md_memory_order_begin(t->memory,&owner->memory,fd_wakeup);
-    if (error>=0 && md_resource_order_state(&owner->memory)==MD_RESOURCE_ORDER_READY) {
-        CHECK(!md_resource_order_start(&owner->memory));
+    if (md_buffers_take(md_memory_readonly_buffers(t->memory),&turn->scratch)) return 0;
+    /* A snapshot never waits. If a peer owns the mapping, observe syscall
+     * exit instead; no later ready notification is needed by this turn. */
+    if (!md_buffer_span(&turn->scratch,&span) && span.size>=sizeof(struct md_signal_frame)
+            && md_memory_order_begin(t->memory,&turn->memory,NULL)>=0
+            && md_resource_order_state(&turn->memory)==MD_RESOURCE_ORDER_READY) {
+        CHECK(!md_resource_order_start(&turn->memory));
         if (statistics) ++statistics->signal_frames[2];
         struct md_signal_frame *frame=span.data;
         ssize_t copied=md_task_copy_direct(t->pid,regs.sp,frame,sizeof(*frame),0);
@@ -1042,10 +1038,7 @@ static int signal_return_snapshot(struct thread *t,const struct user_pt_regs *ob
             mask&=~MD_SIGNAL_SYS_BIT;
             memcpy(&frame->context.uc_sigmask,&mask,sizeof(mask));
             regs.sp=base+span.offset;
-            owner->returning=1; owner->entry_thread=t;
-            owner->entry_next=signal_entries; owner->entry_previous=&signal_entries;
-            if (signal_entries) signal_entries->entry_previous=&owner->entry_next;
-            signal_entries=owner; t->signals.control=owner;
+            signal_frame_publish(t);
             /* The original syscall has passed kernel seccomp. Its immutable
              * input owns the mapping turn until the next native stop. A
              * competing mapping operation requests an acknowledgement only
@@ -1054,9 +1047,7 @@ static int signal_return_snapshot(struct thread *t,const struct user_pt_regs *ob
             return 1;
         }
     }
-    if (owner->memory.queue && md_resource_order_cancel(&owner->memory)==1)
-        CHECK(!md_resource_order_complete(&owner->memory));
-    md_buffer_release(&owner->scratch); free(owner);
+    signal_frame_release(turn);
     return 0;
 }
 
@@ -1130,21 +1121,27 @@ void signal_native_complete(struct thread *t) {
             || signal_native_mask_commit(t,mask&~MD_SIGNAL_SYS_BIT)) resume(t->pid,0);
 }
 
-int signal_control_begin(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *r,int signal,
-        const struct md_kernel_action *action,uint64_t entry_mask,const siginfo_t *info) {
-    CHECK(!t->signals.control);
+static struct signal_control *signal_control_new(struct thread *t) {
+    CHECK(!t->signals.control && !t->signals.frame.previous);
     struct signal_control *owner=calloc(1,sizeof(*owner));
+    if (owner) { t->signals.control=owner; t->phase=SIGNAL_CONTROL; }
+    return owner;
+}
+
+int signal_control_begin(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *r) {
+    struct signal_control *owner=signal_control_new(t);
     if (!owner) return -ENOMEM;
-    owner->signal=signal;
-    owner->resident=call && !r && entry_pending(t);
-    owner->entry_mask=entry_mask;
-    if (info) owner->entry_info=*info;
-    if (action) owner->action=*action;
-    t->signals.control=owner;
-    if (call) execution_retain(t,call,r);
-    else CHECK(!r);
-    t->phase=SIGNAL_CONTROL;
+    owner->resident=!r && entry_pending(t);
+    execution_retain(t,call,r);
     signal_control_progress(t); return 0;
+}
+
+void signal_control_force(struct thread *t,const struct user_pt_regs *regs,
+        const struct md_kernel_action *action,const siginfo_t *info) {
+    struct signal_control *owner=signal_control_new(t); CHECK(owner);
+    owner->forced=*info; owner->action=*action;
+    execution_capture(t,regs);
+    signal_control_progress(t);
 }
 
 static int signal_frame_native(const struct thread *t) {
@@ -1178,11 +1175,15 @@ static int signal_control_delivery(struct thread *t,int signal,struct md_task_si
         signal_mask_record(t,md_signal_view_enter(signal,&entered,0,NULL,&saved));
         resume(t->pid,signal); return 1;
     }
-    int error=signal_control_begin(t,NULL,NULL,signal,&action,mask,stop && stop->has_info ? &stop->info : NULL);
-    if (error) {
-        fprintf(stderr,"Shroot: signal admission failed: %d\n",error);
+    struct signal_control *owner=signal_control_new(t);
+    if (!owner) {
+        fprintf(stderr,"Shroot: signal admission failed: %d\n",-ENOMEM);
         syscall(SYS_tgkill,t->tgid,t->pid,SIGKILL); resume(t->pid,0);
+        return 1;
     }
+    owner->signal=signal; owner->action=action; owner->entry_mask=mask;
+    if (stop && stop->has_info) owner->entry_info=stop->info;
+    signal_control_progress(t);
     return 1;
 }
 
@@ -1264,11 +1265,11 @@ int signal_control_event(struct thread *t,int status) {
     SUPERVISOR_TRACE("PROBE signal-entry pid=%d phase=%d pc=%#llx signal=%llu\n",t->pid,t->phase,regs.pc,regs.regs[0]);
     CHECK(regs.pc==owner->action.handler && regs.regs[0]==(unsigned)owner->signal);
     struct md_buffer_span span={0};
-    if (owner->scratch.pool) CHECK(!md_buffer_span(&owner->scratch,&span));
+    if (t->signals.frame.scratch.pool) CHECK(!md_buffer_span(&t->signals.frame.scratch,&span));
     int ready=md_task_signal_wait_entry_begin(&owner->control,native_trace,t->pid,&regs,
         abi.task_call,abi.task_return,t->signals.actions,&t->signals.host_blocked,&owner->action,
         &t->signals.wait_view,span.data,
-        owner->scratch.pool ? md_memory_buffer_address(t->memory,&owner->scratch) : 0,span.size);
+        t->signals.frame.scratch.pool ? md_memory_buffer_address(t->memory,&t->signals.frame.scratch) : 0,span.size);
     t->signals.wait_view.active=0;
     signal_control_finish(t,ready); return 1;
 }

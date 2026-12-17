@@ -8,6 +8,7 @@
 #include "test_capabilities.h"
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <limits.h>
 #include <linux/fs.h>
 #include <linux/openat2.h>
@@ -160,6 +161,19 @@ static void dentry_names(void) {
     md_inode_store_close(peer); md_inode_store_close(s); s=store("dentry-names",0);
     CHECK(!md_inode_dentry_path(s,b,alias.dentry,0,text,sizeof(text)) && !strcmp(text,"/moved/c (deleted)"));
     CHECK(md_inode_path(s,b,text,sizeof(text))==-ENOTSUP);
+    CHECK(!mdi_sql(s,"UPDATE dentry_paths SET name=x'630078' WHERE cookie IS NULL AND name=x'63'"));
+    CHECK(sqlite3_changes(s->db)==1);
+    CHECK(md_inode_dentry_path(s,b,alias.dentry,0,text,sizeof(text))==-EIO);
+    CHECK(!mdi_sql(s,"UPDATE dentry_paths SET name=x'63' WHERE name=x'630078'"));
+    int root=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); CHECK(root>=0);
+    CHECK(!mdi_sql(s,"INSERT INTO names(parent,name,object) "
+        "SELECT parent,CAST('..' AS BLOB),object FROM names WHERE name=CAST('moved' AS BLOB)"));
+    CHECK(sqlite3_changes(s->db)==1);
+    CHECK(md_inode_getdents(s,root,text,sizeof(text))==-EIO);
+    CHECK(lseek(root,0,SEEK_CUR)==0);
+    CHECK(!mdi_sql(s,"DELETE FROM names WHERE name=CAST('..' AS BLOB)"));
+    CHECK(md_inode_getdents(s,root,text,sizeof(text))>0);
+    close(root);
     close(a); close(b); close(c); close(other);
     struct md_inode_audit audit; CHECK(!md_inode_audit(s,&audit));
     md_inode_store_close(s);
@@ -372,8 +386,14 @@ static void multiple_stores(void) {
     close(start[0]); for (unsigned i = 0; i < 4; ++i) byte(start[1], 'G'); close(start[1]);
     for (unsigned i = 0; i < 4; ++i) joined(children[i], 0);
     s = store("multiple", 0);
+    struct md_inode_statistics cost={0};
+    md_inode_measure(s,&cost);
     struct md_inode_audit audit; CHECK(md_inode_audit(s, &audit) == 0);
+    md_inode_measure(s,NULL);
     CHECK(audit.names == 1 && audit.detached == 96 && audit.untracked == 0);
+    printf("backing audit: %u detached, %llu prepares\n",(unsigned)audit.detached,(unsigned long long)cost.prepare.calls);
+    fflush(stdout);
+    CHECK(cost.prepare.calls<audit.detached);
     close(retained); md_inode_store_close(s);
     puts("PASS four independent store owners: concurrent open/stat/link/unlink without transient errors");
 }
@@ -402,6 +422,93 @@ static void across_exec(const char *self) {
 static int directory(struct md_inode_store *s, const char *name) {
     int fd = md_inode_open(s, MD_INODE_ROOT, name, O_RDONLY | O_DIRECTORY, 0);
     CHECK(fd >= 0); return fd;
+}
+static void change_owner(struct md_inode_store *s,const char *name,uid_t uid,gid_t gid) {
+    struct md_fs_request q={.operation=MD_FS_CHOWN,.directory={MD_INODE_ROOT,-1},
+        .path={name,NULL},.attributes={.uid=uid,.gid=gid}};
+    CHECK(!md_inode_metadata(s,&q));
+    struct stat st;
+    CHECK(!md_inode_stat(s,MD_INODE_ROOT,name,0,&st) && st.st_uid==uid && st.st_gid==gid);
+}
+struct held_inode {
+    const char *name;
+    int fd;
+    mode_t kind;
+    struct stat original;
+};
+static unsigned check_detached(struct md_inode_store *s,const struct held_inode *held,
+        size_t count,const char *step) {
+    unsigned changed=0;
+    for (size_t i=0;i<count;++i) {
+        const struct stat *original=&held[i].original;
+        struct stat st;
+        CHECK(!md_inode_fstat(s,held[i].fd,&st));
+        CHECK(!st.st_nlink && st.st_dev==original->st_dev && st.st_ino==original->st_ino);
+        CHECK((st.st_mode&S_IFMT)==held[i].kind);
+        if (st.st_uid!=original->st_uid || st.st_gid!=original->st_gid) {
+            fprintf(stderr,"%s after %s: owner %u:%u, expected %u:%u\n",held[i].name,
+                step,st.st_uid,st.st_gid,original->st_uid,original->st_gid);
+            ++changed;
+        }
+    }
+    return changed;
+}
+static void detached_ownership(void) {
+    struct md_inode_store *s=store("detached-ownership",1);
+    struct md_identity admin=md_identity_new(0,0),user=md_identity_new(1000,1001);
+    s->identity=&admin;
+    int top=directory(s,"/");
+    CHECK(!md_inode_import_metadata(s,top,0,0,0755));
+    close(top);
+    CHECK(!md_inode_mkdir(s,-1,"home",0755));
+    change_owner(s,"home",1000,1001);
+    s->identity=&user;
+    CHECK(!md_inode_mkdir(s,-1,"home/p",0755));
+    CHECK(!md_inode_mkdir(s,-1,"home/p/dir",0755));
+    CHECK(!md_inode_symlink(s,"file",-1,"home/p/link"));
+    struct held_inode held[]={
+        {"file",md_inode_create(s,-1,"home/p/file",0644),S_IFREG,{0}},
+        {"link",md_inode_open(s,-1,"home/p/link",O_PATH|O_NOFOLLOW,0),S_IFLNK,{0}},
+        {"dir",directory(s,"home/p/dir"),S_IFDIR,{0}},
+        {"replaced",md_inode_create(s,-1,"home/p/replaced",0644),S_IFREG,{0}},
+    };
+    const size_t count=sizeof(held)/sizeof(*held);
+    for (size_t i=0;i<count;++i) {
+        struct stat *st=&held[i].original;
+        CHECK(held[i].fd>=0 && !md_inode_fstat(s,held[i].fd,st));
+        CHECK((st->st_mode&S_IFMT)==held[i].kind && st->st_nlink);
+        CHECK(st->st_uid==1000 && st->st_gid==1001);
+    }
+    CHECK(!md_inode_unlink(s,-1,"home/p/file",0));
+    CHECK(!md_inode_unlink(s,-1,"home/p/link",0));
+    CHECK(!md_inode_unlink(s,-1,"home/p/dir",AT_REMOVEDIR));
+    int replacement=md_inode_create(s,-1,"home/p/new",0644);
+    CHECK(replacement>=0 && !md_inode_rename(s,-1,"home/p/new",-1,"home/p/replaced",0));
+    unsigned changed=check_detached(s,held,count,"unlink/replace");
+
+    /* The replacement still has a name. Neither it nor a detached inode
+     * inherits a subsequent change of the directory's owner. */
+    s->identity=&admin;
+    change_owner(s,"home/p",2000,2001);
+    struct stat named,opened;
+    CHECK(!md_inode_stat(s,-1,"home/p/replaced",0,&named) && named.st_nlink==1);
+    CHECK(!md_inode_fstat(s,replacement,&opened) && opened.st_ino==named.st_ino);
+    CHECK(named.st_uid==1000 && named.st_gid==1001 && opened.st_uid==1000 && opened.st_gid==1001);
+    changed+=check_detached(s,held,count,"parent chown");
+    close(replacement);
+    CHECK(!md_inode_unlink(s,-1,"home/p/replaced",0));
+    CHECK(!md_inode_unlink(s,-1,"home/p",AT_REMOVEDIR));
+    CHECK(md_inode_stat(s,-1,"home/p",0,&named)==-ENOENT);
+    changed+=check_detached(s,held,count,"parent removal");
+
+    CHECK(!md_inode_mkdir(s,-1,"home/p",0755));
+    change_owner(s,"home/p",3000,3001);
+    changed+=check_detached(s,held,count,"path reuse");
+    for (size_t i=0;i<count;++i) close(held[i].fd);
+    s->identity=NULL; md_identity_release(&user); md_identity_release(&admin);
+    md_inode_store_close(s);
+    CHECK(!changed);
+    puts("PASS detached ownership: file, symlink, directory and rename victim survive parent chown, removal and path reuse");
 }
 static void expected_path(struct md_inode_store *s, int fd, const char *expected) {
     char value[PATH_MAX];
@@ -715,6 +822,19 @@ static void runtime_directories(void) {
     costs=(struct md_inode_statistics){0};
     CHECK(!md_inode_runtime_prepare(s) && !costs.write_admissions && !costs.transaction.calls);
     md_inode_measure(s,NULL);
+    char host[PATH_MAX];
+    struct md_inode_boundary boundary={.path=host,.capacity=sizeof(host)};
+    s->boundary=&boundary;
+    struct stat expected;
+    CHECK(!md_inode_stat(s,-1,"/dev/shm",0,&expected));
+    for (unsigned i=0;i<2;++i) {
+        CHECK(!md_inode_stat(s,-1,"/dev//.//./shm",0,&st));
+        CHECK(st.st_dev==expected.st_dev && st.st_ino==expected.st_ino);
+        CHECK(md_inode_stat(s,-1,"/dev/./shmallow",0,&st)==-EREMOTE);
+        CHECK(!strcmp(host,"/dev/./shmallow"));
+        CHECK(md_inode_stat(s,-1,"/dev/../shm",0,&st)==-EREMOTE);
+    }
+    s->boundary=NULL;
     CHECK(!md_inode_store_reconfigure(s,1));
     CHECK(md_inode_runtime_prepare(s)==-EROFS);
     md_inode_store_close(s);
@@ -967,6 +1087,16 @@ static void prefix_mutations(void) {
     struct md_inode_store *s=store("prefix-mutations",1);
     struct md_identity owner=md_identity_new(0,0);
     s->identity=&owner;
+    /* A suffix containing only separators does not make the last real
+     * name a directory prefix. Entry mutations need the parent and name. */
+    for (int warm=0;warm<2;++warm) {
+        struct stat st;
+        CHECK(!md_inode_mkdir(s,-1,"empty",0700));
+        if (warm) CHECK(md_inode_stat(s,-1,"empty/absent",0,&st)==-ENOENT);
+        CHECK(!md_inode_rename(s,-1,"empty///",-1,"moved",0));
+        if (warm) CHECK(md_inode_stat(s,-1,"moved/absent",0,&st)==-ENOENT);
+        CHECK(!md_inode_unlink(s,-1,"moved///",AT_REMOVEDIR));
+    }
     const char *dirs[]={"a","a/b","a/b/c","other"};
     for (unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);++i) CHECK(!md_inode_mkdir(s,-1,dirs[i],0755));
     int fd=md_inode_create(s,-1,"a/b/c/file",0644); CHECK(fd>=0 && !close(fd));
@@ -1187,6 +1317,21 @@ static void backing_cache(void) {
 static void recent_cache_keys(void) {
     struct md_inode_store *s=store("recent-keys",1), *peer=store("recent-keys",0);
     struct stat st;
+    CHECK(!md_inode_mkdir(s,-1,"child",0700));
+    CHECK(!mdi_begin(peer,0));
+    /* A caller walking in place can borrow both lookup keys from the
+     * previous node. Publishing the result must not change the cache key. */
+    struct mdi_node entry,absent;
+    const char *root=mdi_root(peer);
+    for (unsigned pass=0;pass<2;++pass) {
+        strcpy(entry.id,root);
+        strcpy(entry.backing,"child");
+        CHECK(!mdi_catalogue_lookup(peer,entry.id,entry.backing,&entry));
+        CHECK(entry.kind==S_IFDIR && !strcmp(entry.parent,root));
+        CHECK(mdi_catalogue_lookup(peer,root,entry.backing,&absent)==-ENOENT);
+        CHECK(!mdi_node(peer,entry.parent,&entry) && !strcmp(entry.id,root));
+    }
+    CHECK(!mdi_finish(peer,0));
     for (unsigned i=0;i<160;++i) {
         char name[32]; snprintf(name,sizeof(name),"v%u",i);
         int fd=md_inode_create(s,-1,name,0600); CHECK(fd>=0);
@@ -1204,7 +1349,18 @@ static void recent_cache_keys(void) {
     }
     CHECK(!md_inode_operation_window_begin(s));
     CHECK(!md_inode_stat(s,-1,"v159",0,&st));
+    struct mdi_location previous,current;
+    CHECK(!mdi_begin(s,0));
+    CHECK(!mdi_walk(s,-1,"v159",MDI_FOLLOW,0,&previous));
+    CHECK(!mdi_finish(s,0));
     CHECK(!md_inode_rename(s,-1,"v0",-1,"v159",0));
+    CHECK(!mdi_begin(s,0));
+    CHECK(!mdi_walk(s,-1,"v159",MDI_FOLLOW,0,&current));
+    uint64_t replacement,old;
+    CHECK(!mdi_dentry_capture(s,&current,&replacement) && replacement);
+    CHECK(mdi_dentry_capture(s,&previous,&old)==-ESTALE && !old);
+    CHECK(!mdi_dentry_capture(s,&current,&old) && old==replacement);
+    CHECK(!mdi_finish(s,0));
     CHECK(!md_inode_stat(s,-1,"v159",0,&st) && !st.st_size);
     CHECK(md_inode_stat(s,-1,"v0",0,&st)==-ENOENT);
     CHECK(!md_inode_operation_window_end(s));
@@ -1825,6 +1981,35 @@ static void native_birth_acl(void) {
     close(directory); md_inode_store_close(s); md_identity_release(&ids);
     puts("PASS native birth ACL: default inheritance ignores umask, NAME_MAX staged/ordinary creation, cancellation and hardlink promotion");
 }
+static int reject_route(void *context) {
+    ++*(int *)context;
+    return 1;
+}
+static void fifo_routes(void) {
+    struct md_inode_store *s=store("fifo-routes",1);
+    CHECK(!md_inode_mkfifo(s,-1,"fifo",0600));
+    struct md_inode_store *peer=store("fifo-routes",0);
+    int rejected=0;
+    sqlite3_commit_hook(s->db,reject_route,&rejected);
+    CHECK(md_inode_open(s,-1,"fifo",O_RDWR|O_NONBLOCK,0)<0);
+    sqlite3_commit_hook(s->db,NULL,NULL);
+    CHECK(rejected==1);
+    int a=md_inode_open(peer,-1,"fifo",O_RDWR|O_NONBLOCK,0); CHECK(a>=0);
+    int b=md_inode_open(s,-1,"fifo",O_RDWR|O_NONBLOCK,0); CHECK(b>=0);
+    char ch;
+    CHECK(write(a,"x",1)==1 && read(b,&ch,1)==1 && ch=='x');
+    close(a); md_inode_store_close(peer);
+    struct md_inode_statistics cost={0};
+    md_inode_measure(s,&cost);
+    int c=md_inode_open(s,-1,"fifo",O_RDWR|O_NONBLOCK,0); CHECK(c>=0);
+    int d=md_inode_reopen(s,b,O_RDWR|O_NONBLOCK,0); CHECK(d>=0);
+    md_inode_measure(s,NULL);
+    CHECK(write(c,"y",1)==1 && read(d,&ch,1)==1 && ch=='y');
+    CHECK(!cost.write_admissions);
+    close(c); close(d); close(b);
+    md_inode_store_close(s);
+    puts("PASS FIFO routes: failed commit, peer publication, pin reuse by name and FD without database writes");
+}
 static void native_plans(void) {
     struct md_inode_store *s=store("native-plans",1);
     struct md_open_completion completion;
@@ -1880,7 +2065,7 @@ static void native_plans(void) {
     CHECK(md_inode_plan_open(s,-1,"link",O_RDONLY|O_NOFOLLOW,0,0,&completion,1,NULL)==-ELOOP);
     CHECK(md_inode_plan_open(s,-1,"missing",O_RDONLY,0,0,&completion,1,NULL)==-ENOENT);
     int pin=md_inode_plan_open(s,-1,"link",O_RDONLY|O_CLOEXEC,0,0,&completion,1,NULL);
-    CHECK(pin>=0 && completion.kind==MD_OPEN_PLAN && (fcntl(pin,F_GETFL)&O_PATH));
+    CHECK(pin>=0 && completion.kind==MD_OPEN_PLAN && (md_test_status_flags(pin)&O_PATH));
     CHECK(!md_inode_rename(s,-1,"value",-1,"renamed",0));
     CHECK(!md_inode_unlink(s,-1,"renamed",0));
     fd=md_inode_create(s,-1,"value",0600); CHECK(fd>=0); put(fd,"replacement"); close(fd);
@@ -1889,7 +2074,7 @@ static void native_plans(void) {
     const unsigned writable[]={O_WRONLY,O_RDWR|O_APPEND|O_CREAT,O_WRONLY|O_TRUNC};
     for (unsigned i=0;i<sizeof(writable)/sizeof(*writable);++i) {
         pin=md_inode_plan_open(s,-1,"value",writable[i],0,0,&completion,1,NULL);
-        CHECK(pin>=0 && completion.kind==MD_OPEN_PLAN && (fcntl(pin,F_GETFL)&O_PATH));
+        CHECK(pin>=0 && completion.kind==MD_OPEN_PLAN && (md_test_status_flags(pin)&O_PATH));
         CHECK(!md_inode_stat(s,-1,"value",0,&st) && st.st_size==11+(i==2));
         snprintf(proc,sizeof(proc),"/proc/self/fd/%d",pin);
         fd=open(proc,writable[i]|O_CLOEXEC,0600); CHECK(fd>=0);
@@ -1922,7 +2107,7 @@ static void native_plans(void) {
     pin=md_inode_plan_reopen(copy,selected,O_WRONLY|O_TRUNC,0,&completion,1);
     CHECK(pin>=0 && completion.kind==MD_OPEN_PLAN);
     struct stat physical; CHECK(!fstat(pin,&physical));
-    CHECK(completion.backing_device==(uint64_t)physical.st_dev && completion.backing_inode==(uint64_t)physical.st_ino);
+    CHECK(md_fd_identity_same(completion.backing,md_fd_identity(&physical)));
     close(selected);
     CHECK(!md_inode_stat(copy,-1,"shared",0,&st) && st.st_size==6 && st.st_nlink==2);
     snprintf(proc,sizeof(proc),"/proc/self/fd/%d",pin);
@@ -2031,8 +2216,9 @@ int main(int argc, char **argv) {
         descriptors(); dentry_names(); namespace(); directory_times(); contention(); multiple_stores(); across_exec(argv[0]);
         ++executed;
     }
+    if (!selected || !strcmp(selected,"ownership")) { detached_ownership(); ++executed; }
     if (!selected || !strcmp(selected,"native")) {
-        native_plans(); native_births(); native_birth_custody(); native_birth_recovery(); native_birth_acl();
+        native_plans(); fifo_routes(); native_births(); native_birth_custody(); native_birth_recovery(); native_birth_acl();
         ++executed;
     }
     if (!selected || !strcmp(selected,"paths")) {

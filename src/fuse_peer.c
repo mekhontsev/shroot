@@ -37,7 +37,8 @@ static void *pump(void *arg) {
         if (fds[0].revents&POLLIN) {
             ssize_t n=recv(p->fd,in+got,need-got,MSG_DONTWAIT);
             if (!n) break;
-            if (n<0 && errno!=EAGAIN && errno!=EINTR) { error=-errno; break; }
+            if (n<0 && errno==EINTR) continue;
+            if (n<0 && errno!=EAGAIN) { error=-errno; break; }
             if (n>0) got+=(size_t)n;
             if (got==need) {
                 struct fuse_out_header header;
@@ -50,8 +51,11 @@ static void *pump(void *arg) {
                     got=0; need=sizeof(header);
                 }
             }
+            /* A reset can coexist with complete replies still in the socket.
+             * Drain their headers and bodies before retiring pending work. */
+            if (n>0 && (fds[0].revents&(POLLERR|POLLHUP))) continue;
         }
-        if (fds[0].revents&(POLLERR|POLLNVAL) || ((fds[0].revents&POLLHUP) && !(fds[0].revents&POLLIN))) break;
+        if (fds[0].revents&(POLLERR|POLLNVAL|POLLHUP)) break;
         if (fds[0].revents&POLLOUT) {
             ssize_t n=send(p->fd,out+sent,length-sent,MSG_DONTWAIT|MSG_NOSIGNAL);
             if (n<0 && errno!=EINTR && errno!=EAGAIN) { error=-errno; break; }
@@ -59,7 +63,7 @@ static void *pump(void *arg) {
             if (sent==length) { md_fuse_connection_read_commit(p->connection,length); sent=length=0; }
         }
         if (fds[1].revents) {
-            long n=md_fuse_connection_read(p->connection,out,MD_FUSE_PACKET_MAX);
+            long n=md_fuse_connection_read(p->connection,out,MD_FUSE_PACKET_MAX,NULL);
             if (n==-EAGAIN) continue;
             if (n<=0) { error=n ? (int)n : -EIO; break; }
             length=(size_t)n;

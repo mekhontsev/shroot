@@ -72,7 +72,7 @@ int md_svc_registry_executable(pid_t pid,uintptr_t address,size_t size) {
     }
     close(fd); return cursor==end;
 }
-static struct md_svc_site *head(struct md_svc_registry *r,uintptr_t svc) {
+static const struct md_svc_site *head(const struct md_svc_registry *r,uintptr_t svc) {
     if (r) for (unsigned i=r->count;i;--i)
         if (r->sites[i-1].direct.svc==svc && r->sites[i-1].state==MD_SVC_PUBLISHED)
             return &r->sites[i-1];
@@ -88,29 +88,32 @@ static int reserve_site(struct md_svc_registry *r) {
     if (!sites) return -ENOMEM;
     r->sites=sites; r->capacity=capacity; return 0;
 }
+static int defer_source(struct md_svc_registry *r,uintptr_t svc) {
+    if (r->deferred_count==r->deferred_capacity) {
+        if (r->deferred_capacity>UINT_MAX/2) return -EOVERFLOW;
+        unsigned capacity=r->deferred_capacity ? 2*r->deferred_capacity : 16;
+        uintptr_t *p=realloc(r->deferred,(size_t)capacity*sizeof(*p));
+        if (!p) return -ENOMEM;
+        r->deferred=p; r->deferred_capacity=capacity;
+    }
+    r->deferred[r->deferred_count++]=svc;
+    ++r->mapping_revision;
+    return 0;
+}
 static int extend(struct md_svc_registry *r,pid_t pid,int memory_fd,uintptr_t svc,uint64_t number,
-        struct md_svc_site *previous) {
-    if (!r || r->disabled || (svc&3) || svc<4
+        const struct md_svc_site *previous) {
+    if (!r || r->disabled || (svc&3) || svc<4 || svc>UINTPTR_MAX-4
             || (svc>=r->native_begin && svc<r->native_end)) return 0;
     for (unsigned i=0;i<r->pool_count;++i)
         if (svc-r->pools[i].address<MD_SVC_CODE_BYTES) return 0;
     /* Growth invalidates borrowed site pointers, including the chain head. */
     uintptr_t previous_gate=previous ? previous->direct.gate : 0;
     uint32_t previous_replacement=previous ? previous->replacement : 0;
-    unsigned index=0;
-    while (index<r->count && r->sites[index].direct.svc) ++index;
-    int allocation=index==r->count ? reserve_site(r) : 0;
-    if (allocation) return allocation;
-    struct md_svc_site candidate={.state=MD_SVC_RETIRED,.direct.svc=svc};
-    struct md_svc_site *s=&candidate;
     uint32_t original=UINT32_C(0xd4000001),current;
     if (md_svc_registry_read(pid,svc,&current,4)
             || (current!=original && (!previous_gate || current!=previous_replacement))
-            || !md_svc_registry_executable(pid,svc,4)) {
-        r->sites[index]=candidate;
-        if (index==r->count) ++r->count;
-        return 0;
-    }
+            || !md_svc_registry_executable(pid,svc,4))
+        return previous_gate ? 0 : defer_source(r,svc);
     size_t size=md_svc_direct_signal_size();
     unsigned char code[2048];
     if (size+8>sizeof(code)) return -E2BIG;
@@ -125,17 +128,17 @@ static int extend(struct md_svc_registry *r,pid_t pid,int memory_fd,uintptr_t sv
         int error=md_svc_direct_signal_plan(&context,r->dispatch,exits,code,sizeof(code),&replacement);
         if (!error) error=md_svc_direct_kernel(svc,alias,(void *)(code+size));
         if (error) continue;
+        error=reserve_site(r);
+        if (error) return error;
         error=md_svc_registry_stage(pid,memory_fd,gate,code,size+8);
         if (error) return error;
         /* Publish only after the complete resident gate is visible. The
          * caller is stopped at this exact SVC; no predecessor is rewritten. */
         error=md_svc_registry_write(pid,svc,&replacement,4);
         if (error) return error;
-        s->direct=context;
-        s->original=original; s->replacement=replacement; s->kernel_alias=alias;
-        s->state=MD_SVC_PUBLISHED;
-        r->sites[index]=candidate;
-        if (index==r->count) ++r->count;
+        r->sites[r->count++]=(struct md_svc_site){.direct=context,.original=original,
+            .replacement=replacement,.kernel_alias=alias,.state=MD_SVC_PUBLISHED};
+        if (!previous_gate) ++r->mapping_revision;
         pool->used+=(size+8+15)&~(size_t)15;
         return 1;
     }
@@ -143,7 +146,7 @@ static int extend(struct md_svc_registry *r,pid_t pid,int memory_fd,uintptr_t sv
 }
 int md_svc_registry_direct(struct md_svc_registry *r,pid_t pid,int memory_fd,uintptr_t svc,uint64_t number) {
     if (!r || r->disabled) return 0;
-    struct md_svc_site *s=head(r,svc);
+    const struct md_svc_site *s=head(r,svc);
     if (s) {
         for (unsigned i=0;i<r->count;++i)
             if (r->sites[i].state==MD_SVC_PUBLISHED && r->sites[i].direct.svc==svc
@@ -158,6 +161,7 @@ int md_svc_registry_direct(struct md_svc_registry *r,pid_t pid,int memory_fd,uin
     }
     /* Published retirement is permanent. Failed cold admission is cached only
      * until its mapping changes; repeated calls do not re-read proc maps. */
+    if (md_svc_registry_deferred(r,svc,1)) return 0;
     for (unsigned i=0;i<r->count;++i) if (r->sites[i].direct.svc==svc) return 0;
     return extend(r,pid,memory_fd,svc,number,NULL);
 }
@@ -182,16 +186,13 @@ int md_svc_registry_suspend(struct md_svc_registry *r,pid_t pid,uintptr_t svc) {
 }
 uintptr_t md_svc_registry_replay(const struct md_svc_registry *r,uintptr_t pc) {
     if (r && !r->disabled) {
-        for (unsigned i=r->count;i;--i) {
-            const struct md_svc_site *s=&r->sites[i-1];
-            if (s->state==MD_SVC_PUBLISHED && s->direct.svc+4==pc && s->kernel_alias)
-                return s->kernel_alias;
-        }
+        const struct md_svc_site *s=head(r,pc-4);
+        if (s && s->kernel_alias) return s->kernel_alias;
     }
     return pc-4;
 }
 int md_svc_registry_resume(struct md_svc_registry *r,pid_t pid,uintptr_t svc) {
-    struct md_svc_site *s=head(r,svc);
+    const struct md_svc_site *s=head(r,svc);
     if (!s || r->disabled) return 0;
     uint32_t current;
     int error=md_svc_registry_read(pid,svc,&current,4);
@@ -254,8 +255,7 @@ int md_svc_registry_retire(struct md_svc_registry *r,struct md_svc_site *s,pid_t
     return error;
 }
 int md_svc_registry_resident(const struct md_svc_registry *r) {
-    if (r) for (unsigned i=0;i<r->count;++i) if (r->sites[i].direct.gate) return 1;
-    return 0;
+    return r && r->count;
 }
 static int frame_slots(const struct md_svc_registry *r,pid_t pid,uint64_t *out,int draining) {
     *out=0;
@@ -341,18 +341,16 @@ int md_svc_registry_intersects(const struct md_svc_registry *r,uintptr_t start,s
     return 0;
 }
 int md_svc_registry_deferred(const struct md_svc_registry *r,uintptr_t start,size_t size) {
-    if (r && size) for (unsigned i=0;i<r->count;++i) {
-        const struct md_svc_site *s=&r->sites[i];
-        if (!s->direct.gate && s->direct.svc && s->direct.svc>=start && s->direct.svc-start<size) return 1;
-    }
+    if (r && size) for (unsigned i=0;i<r->deferred_count;++i)
+        if (r->deferred[i]>=start && r->deferred[i]-start<size) return 1;
     return 0;
 }
 void md_svc_registry_mapping_changed(struct md_svc_registry *r,uintptr_t start,size_t size) {
-    if (r && size) for (unsigned i=0;i<r->count;++i) {
-        struct md_svc_site *s=&r->sites[i];
-        /* Never reuse a published gate: peers may still own its continuation.
-         * An unpublished failure has no such identity and can reuse its slot. */
-        if (!s->direct.gate && s->direct.svc>=start && s->direct.svc-start<size) s->direct.svc=0;
+    if (r && size) for (unsigned i=0;i<r->deferred_count;) {
+        uintptr_t svc=r->deferred[i];
+        if (svc>=start && svc-start<size) {
+            r->deferred[i]=r->deferred[--r->deferred_count]; ++r->mapping_revision;
+        } else ++i;
     }
 }
 int md_svc_registry_unpatch(struct md_svc_registry *r,pid_t pid,uintptr_t start,size_t size) {
@@ -479,7 +477,10 @@ int md_svc_registry_client_publish(struct md_svc_registry *r,pid_t pid,int fd,un
     int error=client_memory(pid,fd,base,&next,sizeof(next),1);
     if (!error) error=client_memory(pid,fd,r->frames+MD_SVC_POOL_SIZE
         +offsetof(struct md_svc_payload_state,client_buckets)+bucket*sizeof(base),&base,sizeof(base),1);
-    if (!error) r->client_blocks[r->client_count++]=(struct md_svc_client_mapping){base,bucket};
+    if (!error) {
+        r->client_blocks[r->client_count++]=(struct md_svc_client_mapping){base,bucket};
+        ++r->mapping_revision;
+    }
     return error;
 }
 struct md_svc_registry *md_svc_registry_new(uintptr_t frames,uintptr_t dispatch,uintptr_t checkpoint) {
@@ -498,29 +499,38 @@ struct md_svc_registry *md_svc_registry_copy(const struct md_svc_registry *r) {
     struct md_svc_registry *copy=malloc(sizeof(*copy));
     if (copy) {
         *copy=*r; copy->sites=NULL; copy->capacity=r->count;
+        copy->deferred=NULL; copy->deferred_capacity=r->deferred_count;
         copy->pools=NULL; copy->pool_capacity=r->pool_count;
         copy->client_blocks=NULL; copy->client_capacity=r->client_count;
         if (r->pool_count) {
             copy->pools=malloc(r->pool_count*sizeof(*r->pools));
-            if (!copy->pools) { free(copy); return NULL; }
+            if (!copy->pools) goto failed;
             memcpy(copy->pools,r->pools,r->pool_count*sizeof(*r->pools));
         }
         if (r->client_count) {
             copy->client_blocks=malloc(r->client_count*sizeof(*r->client_blocks));
-            if (!copy->client_blocks) { free(copy->pools); free(copy); return NULL; }
+            if (!copy->client_blocks) goto failed;
             memcpy(copy->client_blocks,r->client_blocks,r->client_count*sizeof(*r->client_blocks));
         }
         if (r->count) {
             copy->sites=malloc(r->count*sizeof(*r->sites));
-            if (!copy->sites) { free(copy->pools); free(copy->client_blocks); free(copy); return NULL; }
+            if (!copy->sites) goto failed;
             memcpy(copy->sites,r->sites,r->count*sizeof(*r->sites));
+        }
+        if (r->deferred_count) {
+            size_t bytes=(size_t)r->deferred_count*sizeof(*r->deferred);
+            copy->deferred=malloc(bytes);
+            if (!copy->deferred) goto failed;
+            memcpy(copy->deferred,r->deferred,bytes);
         }
         copy->clients_dirty=1; copy->frames_dirty=1; copy->identity_known=0;
     }
     return copy;
+failed:
+    md_svc_registry_free(copy); return NULL;
 }
 void md_svc_registry_free(struct md_svc_registry *r) {
-    if (r) { free(r->pools); free(r->client_blocks); free(r->sites); free(r); }
+    if (r) { free(r->pools); free(r->client_blocks); free(r->deferred); free(r->sites); free(r); }
 }
 int md_svc_registry_pool_reserve(struct md_svc_registry *r) {
     if (!r) return -EINVAL;
@@ -539,7 +549,8 @@ int md_svc_registry_pool(struct md_svc_registry *r,uintptr_t address) {
         if (r->pools[i].address==address) return -EEXIST;
     int error=md_svc_registry_pool_reserve(r);
     if (error) return error;
-    r->pools[r->pool_count++]=(struct md_svc_code_pool){.address=address}; return 0;
+    r->pools[r->pool_count++]=(struct md_svc_code_pool){.address=address};
+    ++r->mapping_revision; return 0;
 }
 int md_svc_registry_pool_candidate(const struct md_svc_registry *r,pid_t pid,uintptr_t svc,uintptr_t after,uintptr_t *out) {
     if (!svc || !out || svc>UINTPTR_MAX-0x8000000) return -EINVAL;
@@ -549,16 +560,14 @@ int md_svc_registry_pool_candidate(const struct md_svc_registry *r,pid_t pid,uin
     uintptr_t end=svc+0x8000000-MD_SVC_CODE_BYTES;
     /* A generic syscall wrapper can acquire another number after its first
      * pool fills. Its mismatch branch must also reach the preceding gate. */
-    if (r) for (unsigned i=r->count;i;--i) {
-        const struct md_svc_site *site=&r->sites[i-1];
-        if (site->state!=MD_SVC_PUBLISHED || site->direct.svc!=svc) continue;
+    const struct md_svc_site *site=head(r,svc);
+    if (site) {
         uintptr_t gate=site->direct.gate;
         uintptr_t first=gate>0x8000000 ? gate-0x8000000+MD_SVC_CODE_BYTES : MD_SVC_CODE_BYTES;
         uintptr_t last=gate>UINTPTR_MAX-0x8000000 ? UINTPTR_MAX-MD_SVC_CODE_BYTES
             : gate+0x8000000-MD_SVC_CODE_BYTES;
         if (first>cursor) cursor=first;
         if (last<end) end=last;
-        break;
     }
     if (after>cursor) cursor=after;
     if (cursor>end) return -ENOSPC;

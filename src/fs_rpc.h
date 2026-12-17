@@ -8,6 +8,8 @@ enum md_fs_delivery { MD_FS_NOT_SENT, MD_FS_UNCONFIRMED, MD_FS_REPLIED };
 struct md_fs_response {
     enum md_fs_delivery delivery;
     struct md_fs_result result;
+    /* Only result.size bytes are defined. A callback receives those bytes
+     * instead, except for a host path redirect which stays in data. */
     char data[sizeof(struct md_image_identity)];
 };
 /* For a public result, request.flags carries the caller's O_CLOEXEC bit.
@@ -18,6 +20,8 @@ long md_fs_public_fd(int fd,unsigned flags);
  * custody/publication remains transport-owned; count includes retained results. */
 int md_fs_result_valid(const struct md_fs_request *, const struct md_fs_result *,
         const char *data, size_t capacity, unsigned descriptors);
+int md_fs_deliver_payload(struct md_fs_response *,const void *,
+        int (*deliver)(void *,const void *,size_t),void *);
 /* Guest adapter requests use bootstrap-mapped output and register control.
  * Native host clients use one RPC connection per call, without replay.
  * Return value is transport/protocol status; response.result.error is the remote errno.
@@ -29,7 +33,7 @@ int md_fs_result_valid(const struct md_fs_request *, const struct md_fs_result *
  * descriptor publication; mutations and unconfirmed delivery are never replayed. */
 long md_fs_call(const char *abstract_name, unsigned timeout_ms,
         const struct md_fs_request *, struct md_fs_response *);
-/* WATCH_READ retains queue ownership until the local copy is acknowledged.
+/* WATCH_READ and GETDENTS retain the record until the local copy is acknowledged.
  * A rejected copy consumes nothing; lost acknowledgement is not replayable. */
 long md_fs_call_deliver(const char *, unsigned, const struct md_fs_request *,
         struct md_fs_response *, int (*deliver)(void *, const void *, size_t), void *);

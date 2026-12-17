@@ -96,7 +96,6 @@ int md_fs_mount_overlay(struct md_filesystem *fs, const struct md_fs_request *q,
         if (!r) r=md_inode_overlay_layer(index,scope.store,from.fd,options.user_xattr);
         md_fs_storage_leave(&scope); md_view_location_close(&from);
     }
-    int root=-1;
     if (!r && options.upper) {
         r=md_inode_overlay_prepare_upper(index,writable.store,upper.fd,work.fd,options.user_xattr);
         if (!r) r=md_inode_overlay_activate(index);
@@ -106,16 +105,9 @@ int md_fs_mount_overlay(struct md_filesystem *fs, const struct md_fs_request *q,
     }
     if (!r) r=md_inode_overlay_stash(index,fs->store->identity);
     if (!r) {
-        root=md_inode_open(index,-1,"/",O_PATH|O_DIRECTORY|O_CLOEXEC,0);
-        if (root<0) r=root;
+        int root=md_inode_open(index,-1,"/",O_PATH|O_DIRECTORY|O_CLOEXEC,0);
+        r=md_mount_source_inode(index,root,q->flags&MS_RDONLY,out);
     }
-    if (!r) {
-        *out=(struct md_mount_source){.fd=root,.backing=MD_MOUNT_INODE,
-            .storage=md_inode_lifetime_retain(index->lifetime),
-            .policy=md_fs_mount_flags(q->flags|(options.upper ? 0 : MS_RDONLY))};
-        root=-1;
-    }
-    if (root>=0) close(root);
     md_inode_store_close(index);
     md_fs_storage_leave(&writable); md_view_location_close(&upper); md_view_location_close(&work);
     free(data); return r;

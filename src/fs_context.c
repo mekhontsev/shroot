@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "fs_context.h"
 #include "fs_control.h"
+#include "sealed_manifest.h"
 #include "fs_mount_internal.h"
 #include "fs_storage.h"
 #include "inode_internal.h"
@@ -10,18 +11,13 @@
 #include <linux/mount.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 enum { MOUNTED_INODE = UINT_MAX };
 struct filesystem_context {
     atomic_uint refs;
     struct md_identity opener;
-    struct md_pid_identity *pid;
-    struct md_cgroup_member *cgroup;
-    struct md_cgroup_namespace *cgroup_namespace;
-    struct md_network_namespace *network;
-    struct md_ipc_namespace *ipc;
+    struct md_mount_scope scope;
     struct md_mount_source source;
     struct stat stat;
     unsigned type,flags,flags_mask;
@@ -33,14 +29,21 @@ static void *retain(void *data) {
     struct filesystem_context *c=data;
     atomic_fetch_add_explicit(&c->refs,1,memory_order_relaxed); return c;
 }
+static void release_opener(struct filesystem_context *c) {
+    md_identity_release(&c->opener);
+    md_pid_namespace_release(c->scope.pid);
+    md_cgroup_member_release(c->scope.cgroup);
+    md_cgroup_namespace_release(c->scope.cgroup_namespace);
+    md_network_namespace_release(c->scope.network);
+    md_ipc_namespace_release(c->scope.ipc);
+    c->scope=(struct md_mount_scope){0};
+}
 static void release(void *data) {
     struct filesystem_context *c=data;
     if (atomic_fetch_sub_explicit(&c->refs,1,memory_order_acq_rel)!=1) return;
     md_mount_source_close(&c->source);
-    md_identity_release(&c->opener);
-    md_pid_identity_release(c->pid); md_cgroup_member_release(c->cgroup);
-    md_cgroup_namespace_release(c->cgroup_namespace);
-    md_network_namespace_release(c->network); md_ipc_namespace_release(c->ipc); free(c);
+    if (c->phase==PARAMETERS) release_opener(c);
+    free(c);
 }
 static int stat_context(void *data,struct stat *st) {
     *st=((struct filesystem_context *)data)->stat; return 0;
@@ -72,43 +75,42 @@ static int capable(struct md_filesystem *fs) {
     return fs->mounts && fs->store->identity && md_identity_capable_in(fs->store->identity,
         md_mount_namespace_owner(fs->mounts),CAP_SYS_ADMIN);
 }
-static int publish_context(struct filesystem_context *c,const struct md_fs_request *q,
+static int publish_context(struct filesystem_context *c,const struct md_identity *opener,const struct md_fs_request *q,
         struct md_fs_result *result,const struct md_fs_output *out) {
-    int fd=memfd_create("fscontext",MFD_CLOEXEC|MFD_ALLOW_SEALING);
-    int r=fd<0 ? -errno : fstat(fd,&c->stat) ? -errno : 0;
-    if (!r && fcntl(fd,F_ADD_SEALS,F_SEAL_SEAL|F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK)) r=-errno;
-    c->stat.st_mode=S_IFREG|0600; c->stat.st_uid=c->opener.uid.fs; c->stat.st_gid=c->opener.gid.fs;
-    if (r) { if (fd>=0) close(fd); }
-    else r=md_fs_control_publish(fd,(struct md_control_file){&context_ops,c},NULL,
-        &c->opener,(int)q->flags,result,out);
-    return r;
+    int fd=md_sealed_carrier("fscontext",&c->stat);
+    if (fd<0) return fd;
+    c->stat.st_mode=S_IFREG|0600; c->stat.st_uid=opener->uid.fs; c->stat.st_gid=opener->gid.fs;
+    return md_fs_control_publish(fd,(struct md_control_file){&context_ops,c},NULL,
+        opener,(int)q->flags,result,out);
 }
 static int open_context(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *result,const struct md_fs_output *out) {
     if (!capable(fs)) return -EPERM;
     unsigned type=filesystem_type(q->path[0]);
     if (!type) return -ENODEV;
-    if (type==MD_FS_MOUNT_SYSFS && (!fs->actor || !fs->actor->network)) return -EOPNOTSUPP;
-    if (type==MD_FS_MOUNT_SYSFS && !md_identity_capable_in(fs->store->identity,
-            md_network_namespace_owner(fs->actor->network),CAP_SYS_ADMIN)) return -EPERM;
-    if (type==MD_FS_MOUNT_MQUEUE && (!fs->actor || !fs->actor->ipc)) return -EOPNOTSUPP;
-    if (type==MD_FS_MOUNT_MQUEUE && !md_identity_capable_in(fs->store->identity,
-            md_ipc_namespace_owner(fs->actor->ipc),CAP_SYS_ADMIN)) return -EPERM;
+    struct md_mount_scope scope=md_mount_scope_borrow(fs->actor,type);
+    if ((type==MD_FS_MOUNT_SYSFS && !scope.network) || (type==MD_FS_MOUNT_MQUEUE && !scope.ipc))
+        return -EOPNOTSUPP;
+    if (scope.network && !md_identity_capable_in(fs->store->identity,
+            md_network_namespace_owner(scope.network),CAP_SYS_ADMIN)) return -EPERM;
+    if (scope.ipc && !md_identity_capable_in(fs->store->identity,
+            md_ipc_namespace_owner(scope.ipc),CAP_SYS_ADMIN)) return -EPERM;
     if (!out || !out->control) return -EOPNOTSUPP;
     struct filesystem_context *c=calloc(1,sizeof(*c));
     if (!c) return -ENOMEM;
     atomic_init(&c->refs,1); c->type=type; c->source.fd=-1;
     c->opener=md_identity_copy(fs->store->identity);
-    c->pid=md_pid_identity_retain(fs->actor ? fs->actor->pid : NULL);
-    c->cgroup=md_cgroup_member_retain(fs->actor ? fs->actor->cgroup : NULL);
-    c->cgroup_namespace=md_cgroup_namespace_retain(fs->actor ? fs->actor->cgroup_namespace : NULL);
-    c->network=md_network_namespace_retain(fs->actor ? fs->actor->network : NULL);
-    c->ipc=md_ipc_namespace_retain(fs->actor ? fs->actor->ipc : NULL);
-    int r=publish_context(c,q,result,out);
+    /* A transferred context still creates the opener's filesystem, but must
+     * not keep unrelated namespaces alive until its last duplicate closes. */
+    c->scope=(struct md_mount_scope){.pid=md_pid_namespace_retain(scope.pid),
+        .cgroup=md_cgroup_member_retain(scope.cgroup),
+        .cgroup_namespace=md_cgroup_namespace_retain(scope.cgroup_namespace),
+        .network=md_network_namespace_retain(scope.network),.ipc=md_ipc_namespace_retain(scope.ipc)};
+    int r=publish_context(c,&c->opener,q,result,out);
     release(c);
     return r;
 }
-static unsigned mounted_type(const struct md_view_mount *mount) {
+unsigned md_fs_super_type(const struct md_view_mount *mount) {
     if (mount && mount->devpts) return MD_FS_MOUNT_DEVPTS;
     if (md_view_inode(mount)) {
         enum md_filesystem_kind kind=mount && mount->storage ? mount->storage->filesystem_kind : MD_FILESYSTEM_INODE;
@@ -127,20 +129,19 @@ static int pick_context(struct md_filesystem *fs,const struct md_fs_request *q,
         !(q->mode&AT_SYMLINK_NOFOLLOW),0,MD_VIEW_TASK_PATH,&location)
         : md_view_descriptor(fs,q->directory[0],q->origin[0],&location);
     if (!r) r=md_view_require_root(fs,&location);
-    unsigned type=r ? 0 : mounted_type(location.mount);
+    unsigned type=r ? 0 : md_fs_super_type(location.mount);
     if (!r && !type) r=-EOPNOTSUPP;
     struct filesystem_context *c=r ? NULL : calloc(1,sizeof(*c));
     if (!r && !c) r=-ENOMEM;
     if (!r) {
         atomic_init(&c->refs,1); c->type=type; c->phase=MOUNTED;
-        c->opener=md_identity_copy(fs->store->identity);
         c->source=(struct md_mount_source){.fd=location.fd,.backing=location.mount->backing,
             .storage=md_inode_lifetime_retain(location.mount->storage ? location.mount->storage
                 : md_view_inode(location.mount) ? md_inode_store_lifetime(fs->store) : NULL),
             .devpts=md_devpts_retain(location.mount->devpts),
             .provider=md_provider_tree_retain(location.mount->provider)};
         location.fd=-1;
-        r=publish_context(c,q,result,out);
+        r=publish_context(c,fs->store->identity,q,result,out);
         release(c);
     }
     md_view_location_close(&location); return r;
@@ -160,7 +161,7 @@ int md_fs_super_reconfigure(struct md_filesystem *fs,const struct md_view_mount 
         int r=md_fs_storage_get(fs,mount,&store);
         return r ? r : md_inode_store_reconfigure(store,readonly);
     }
-    if (mounted_type(mount)) {
+    if (md_fs_super_type(mount)) {
         struct md_user_namespace *owner=mount->devpts ? md_devpts_owner(mount->devpts)
             : md_provider_tree_owner(mount->provider);
         if (!md_identity_capable_in(fs->store->identity,
@@ -228,15 +229,17 @@ static int parameter(struct filesystem_context *c,const struct md_fs_request *q)
     if (string) { *at++='='; memcpy(at,value,v); at+=v; }
     *at=0; c->size+=bytes; return 0;
 }
+static void reset_parameters(struct filesystem_context *c) {
+    c->flags=0; c->flags_mask=0; c->size=0; c->options[0]=0;
+}
 static int configure(struct md_filesystem *fs,struct filesystem_context *c,const struct md_fs_request *q) {
     if (c->phase==MOUNTED) {
         if (q->mode==FSCONFIG_CMD_CREATE) return -EBUSY;
         if (q->mode!=FSCONFIG_CMD_RECONFIGURE) return parameter(c,q);
         struct md_view_mount source={.backing=c->source.backing,.storage=c->source.storage,
             .provider=c->source.provider,.devpts=c->source.devpts};
-        if (!mounted_type(&source)) return -EOPNOTSUPP;
         int r=md_fs_super_reconfigure(fs,&source,c->flags_mask ? !!(c->flags&MS_RDONLY) : -1,c->options);
-        if (!r) { c->flags=0; c->flags_mask=0; c->size=0; c->options[0]=0; }
+        if (!r) reset_parameters(c);
         return r;
     }
     if (q->mode==FSCONFIG_CMD_RECONFIGURE) return -EBUSY;
@@ -246,18 +249,12 @@ static int configure(struct md_filesystem *fs,struct filesystem_context *c,const
     int r=md_view_mount_collect(fs);
     if (r) return r;
     const struct md_identity *identity=fs->store->identity;
-    const struct md_task_snapshot *actor=fs->actor;
-    struct md_task_snapshot captured=actor ? *actor : (struct md_task_snapshot){0};
-    captured.pid=c->pid; captured.cgroup=c->cgroup;
-    captured.cgroup_namespace=c->cgroup_namespace;
-    captured.network=c->network;
-    captured.ipc=c->ipc;
-    fs->store->identity=&c->opener; fs->actor=&captured;
+    fs->store->identity=&c->opener;
     struct md_fs_request create={.mode=c->type,.flags=c->flags,
         .value=c->options,.value_size=(unsigned)c->size+1};
-    r=md_mount_source_create(fs,&create,&c->source);
-    if (!r && (c->type==MD_FS_MOUNT_TMPFS || c->type==MD_FS_MOUNT_RAMFS || c->source.provider)) c->source.policy&=~MD_MOUNT_READONLY;
-    fs->store->identity=identity; fs->actor=actor;
+    r=md_mount_source_create(fs,&create,&c->scope,&c->source);
+    fs->store->identity=identity;
+    release_opener(c);
     c->phase=r ? FAILED : CREATED;
     return r;
 }
@@ -273,20 +270,20 @@ static int mount_context(struct md_filesystem *fs,struct filesystem_context *c,c
     if (!out || !out->origin) return -EOPNOTSUPP;
     struct md_mount_source source=c->source;
     source.policy|=md_fs_mount_attributes(attrs);
-    int fd=fcntl(source.fd,F_DUPFD_CLOEXEC,3);
+    int fd=md_view_path_pin(source.fd,S_IFDIR,out->reopens_path);
     if (fd<0) return -errno;
     struct md_view_mount *mount=NULL;
     int r=md_view_attach_source(fs,&source,NULL,&mount);
     if (r) { close(fd); return r; }
     result->fd=fd;
-    md_view_capture(fs,fs->mounts,mount,result,out);
+    md_view_capture_open(fs,fs->mounts,mount,result,out,O_PATH);
     if (result->error) {
         /* Unpublished detached output has no anchor. Normal collection also
          * handles cancellation/EMFILE after a successful worker completion. */
         md_view_mount_collect(fs); return result->error;
     }
     c->phase=MOUNTED;
-    c->size=0; c->options[0]=0; c->flags=0; c->flags_mask=0;
+    reset_parameters(c);
     return 0;
 }
 void md_fs_context_mount(struct md_filesystem *fs,const struct md_fs_request *q,

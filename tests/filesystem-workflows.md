@@ -263,7 +263,9 @@ selected disposable store. See the [debugger contract and measured coverage](../
 
 `test_kernel_contract.py OUTPUT --fixture BUILD/libshroot_guest_kernel_contract.so
 --instance STORE [--build BUILD]` compares normalized observations from the same
-static executable directly under shell and inside Shroot. Cases cover wait and
+static executable natively and inside Shroot under the selected executor.
+Use `--base` or `--machine-entry` to select the guest entry mode. Each case
+has independent scratch directories and entry counters. Cases cover wait and
 ptrace contracts, signal delivery, descriptor lifetime, openat2 and concurrent
 rename confinement. The `debug-wait{4,id}-{signal,restart}` cases compare EINTR
 and SA_RESTART for idle inferiors with SIGCHLD masked. The debugger fixture's
@@ -278,18 +280,39 @@ through SO_ERROR/read/recv, duplicated FDs and a forked peer.
 `rights-watch-fault` checks received inotify descriptors after late message,
 control, source-address and timeout publication faults, with fresh receivers
 that cannot inherit an already installed watch filter.
-`rights-batch-fault` is an unresolved
-comparison: private recvmmsg headers allow later packets to be consumed before
-a user-header fault, without the kernel's deferred socket error. It remains a
-failing default case, not a skipped or expected-pass check. `--case NAME` selects
+`rights-receiver-slots-reset` checks descriptor order after closing all
+nonstandard descriptors except the receiving socket. The batch and pair
+variants offer the same two slots across one recvmmsg or two recvmsg calls.
+`rights-receiver-zero` checks a peek into slot zero and truncation in the
+full table, with more rights queued than the new soft limit. Add `--filtered`
+to these cases to compare nondumpable receivers that deny CLONE_THREAD before
+and after the transfer.
+
+`receive-batch-order` points the second payload at the first header's flags
+and message length, with and without rights. A third variant also overwrites
+the first SCM_RIGHTS number. The later writes must win; the original descriptor
+must still work in its independently identified slot and close cleanly.
+The `receive-batch-order-reset` and `rights-socket-error-reset` cases sweep
+the receiver's FD table after enqueue. Together they distinguish payload
+ordering from kernel-owned partial completion when no transport channel survives.
+
+Private recvmmsg headers and brokered payload copies can discover a fault
+after later messages have been consumed,
+without the kernel's deferred socket error. See the [IPC contract](../ipc-credentials.md#batch-publication-boundary).
+Differences are failures, not expected passes. `--case NAME` selects
 a focused comparison. Native capability gaps are recorded separately from guest
 assertions. Build the `kernel_contract` and `test_elf` CMake fixture targets;
 the latter runs malformed ELF, page-size preflight and actual BSS mapping checks.
 
-`test_sysv_runtime.py OUTPUT --instance STORE [--build BUILD]` compiles the focused
-SysV fixture with the prepared distribution's GCC and checks semaphore/message
-semantics, protected copying, independent launch traffic and owner-death recovery.
-`test_sysv_apps.py` accepts the same arguments and tests stock fakeroot-sysv,
+`test_sysv_runtime.py OUTPUT --instance STORE --build BUILD` checks semaphore
+and message semantics, protected copying, independent launches and owner-death
+recovery. Use the distribution's GCC or pass `--fixture PATH` for a prebuilt
+`test_sysv_guest.c` binary. The `owner-death` case uses the build's native
+`test_launch_registry` helper to stop the exact owner. When testing installed
+helpers without `--build`, supply it with `--registry-helper PATH`.
+`--machine-entry` requires measured Lazy completions in each selected case.
+
+`test_sysv_apps.py OUTPUT --instance STORE [--build BUILD]` tests stock fakeroot-sysv,
 PHP with sysvsem/sysvmsg/pcntl, Symfony Lock and Apache prefork. These packages
 must already be present; the tests do not install software. `--case NAME` selects
 individual workflows. See the [SysV contract](../sysv-ipc.md).
@@ -428,7 +451,10 @@ Configure Shroot with `-DSHROOT_BUILD_TESTS=ON`, then build
 watch_queue watch_read watch_activation`.
 `test_watch_runtime.py BUILD_DIRECTORY` stages immutable production binaries
 through the shared fixture executor, imports a fresh disposable store owned by
-that executor and checks real guest libc inotify calls.
+that executor and checks real guest libc inotify calls. It runs the store
+fixture with `--open-burst` (three batches of 40,000 unrelated opens).
+The component fixture checks the same transitions directly: unrelated IO
+must neither wake the worker nor leave an event for the guest.
 It neither installs an APK nor changes Desktop or access settings.
 `--user 0:0` selects guest root, including the independent watcher/writer
 launches, so newly created regular files exercise native names. The default

@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "linux_abi.h"
 #include "pty_events.h"
+#include "pty_device.h"
+#include "file_open.h"
 #include "fs_anchor.h"
 #include "inode_watch.h"
 #include "watch_source.h"
@@ -12,14 +15,12 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <unistd.h>
 
 enum { BUCKETS=64, NATIVE=1, TRACKED=2 };
 struct terminal {
     struct terminal *next;
-    dev_t device;
-    ino_t inode;
+    struct md_fd_identity backing;
     uint64_t id;
     unsigned references;
     int pin,retired,uncertain;
@@ -39,10 +40,10 @@ struct description {
     struct terminal *terminal;
     int master,published,flags;
 };
-static unsigned bucket(dev_t device,ino_t inode) { return (device^inode)%BUCKETS; }
-static struct terminal *find(struct md_pty_events *p,const struct stat *st) {
-    for (struct terminal *t=p->buckets[bucket(st->st_dev,st->st_ino)];t;t=t->next)
-        if (t->device==st->st_dev && t->inode==st->st_ino && !t->retired) return t;
+static unsigned bucket(struct md_fd_identity id) { return (id.device^id.inode)%BUCKETS; }
+static struct terminal *find(struct md_pty_events *p,struct md_fd_identity id) {
+    for (struct terminal *t=p->buckets[bucket(id)];t;t=t->next)
+        if (md_fd_identity_same(t->backing,id) && !t->retired) return t;
     return NULL;
 }
 void md_pty_events_release(struct md_pty_events *p) {
@@ -65,7 +66,7 @@ static void destroy(struct md_fd_object *object) {
         emit(d,IN_DELETE_SELF);
     } else if (d->published) emit(d,(d->flags&MD_O_ACCMODE)==O_RDONLY ? IN_CLOSE_NOWRITE : IN_CLOSE_WRITE);
     if (!--t->references) {
-        struct terminal **link=&p->buckets[bucket(t->device,t->inode)];
+        struct terminal **link=&p->buckets[bucket(t->backing)];
         while (*link!=t) link=&(*link)->next;
         *link=t->next; close(t->pin); free(t);
     }
@@ -103,7 +104,7 @@ static int admit(struct md_pty_events *p,int pin) {
     if (p->mode) return 0;
     int watch=inotify_init1(IN_CLOEXEC|IN_NONBLOCK);
     if (watch<0) return -errno;
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",pin);
+    char path[64]; md_descriptor_path(path,0,pin);
     int result=inotify_add_watch(watch,path,IN_ALL_EVENTS);
     int error=result<0 ? errno : 0; close(watch);
     if (!error) { p->mode=NATIVE; return 0; }
@@ -113,14 +114,26 @@ static int admit(struct md_pty_events *p,int pin) {
     return r;
 }
 int md_pty_events_open(struct md_pty_events **owner,int fd,struct md_fs_anchor *anchor,
-        int flags,int caller_open,struct md_fd_object **out) {
-    if (!anchor || md_fs_anchor_kind(anchor)!=S_IFCHR || (flags&O_PATH) || *out) return 0;
+        int flags,const struct md_open_completion *completion,struct md_fd_object **out) {
+    if (!anchor || (flags&O_PATH) || *out) return 0;
+    int plan=completion->kind==MD_OPEN_PLAN;
+    if ((plan ? completion->mode : md_fs_anchor_kind(anchor))!=S_IFCHR) return 0;
     if (*owner && (*owner)->mode==NATIVE) return 0;
-    struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    int master=major(st.st_rdev)==5 && minor(st.st_rdev)==2;
-    if (!master && (major(st.st_rdev)<136 || major(st.st_rdev)>143)) return 0;
-    if (master && caller_open) return 0;
+    struct md_fd_identity backing;
+    int master=0;
+    if (plan) {
+        /* The caller has not opened anything yet. Match the retained pin
+         * against a live slave; only publication can emit IN_OPEN. */
+        if (!*owner) return 0;
+        backing=completion->backing;
+    } else {
+        struct stat st;
+        if (fstat(fd,&st)) return -errno;
+        master=md_pty_master(&st);
+        if (!master && !md_pty_slave(&st,NULL)) return 0;
+        if (master && completion->kind==MD_OPEN_CALLER) return 0;
+        backing=md_fd_identity(&st);
+    }
     int pin=-1;
     if (master) {
         unsigned number;
@@ -128,7 +141,9 @@ int md_pty_events_open(struct md_pty_events **owner,int fd,struct md_fs_anchor *
         char path[64]; snprintf(path,sizeof(path),"/dev/pts/%u",number);
         pin=open(path,O_PATH|O_NOFOLLOW|O_CLOEXEC);
         if (pin<0) return -errno;
+        struct stat st;
         if (fstat(pin,&st)) { int error=-errno; close(pin); return error; }
+        backing=md_fd_identity(&st);
     }
     if (!*owner && master) {
         struct md_pty_events *p=calloc(1,sizeof(*p));
@@ -145,13 +160,13 @@ int md_pty_events_open(struct md_pty_events **owner,int fd,struct md_fs_anchor *
     struct description *d=calloc(1,sizeof(*d));
     if (!d) { if (pin>=0) close(pin); return -ENOMEM; }
     pthread_mutex_lock(&p->lock);
-    struct terminal *t=find(p,&st);
+    struct terminal *t=find(p,backing);
     if (master && !t) {
         t=calloc(1,sizeof(*t));
         if (!t) error=-ENOMEM;
         else {
-            unsigned b=bucket(st.st_dev,st.st_ino);
-            *t=(struct terminal){.next=p->buckets[b],.device=st.st_dev,.inode=st.st_ino,
+            unsigned b=bucket(backing);
+            *t=(struct terminal){.next=p->buckets[b],.backing=backing,
                 .id=++p->next_id,.pin=pin};
             p->buckets[b]=t; pin=-1;
         }
@@ -175,7 +190,7 @@ int md_pty_events_watch(struct md_pty_events *p,struct md_inode_store *store,
     struct stat st;
     if (fstat(object,&st)) return -errno;
     pthread_mutex_lock(&p->lock);
-    struct terminal *t=find(p,&st);
+    struct terminal *t=find(p,md_fd_identity(&st));
     int r=t && !t->uncertain
         ? md_inode_watch_add_provider(store,instance,p->source,t->id,st.st_mode,mask) : -EOPNOTSUPP;
     pthread_mutex_unlock(&p->lock);

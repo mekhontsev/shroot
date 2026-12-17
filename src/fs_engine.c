@@ -3,6 +3,7 @@
 #include "full_device.h"
 #include "fs_control.h"
 #include "fs_engine.h"
+#include "fs_open_result.h"
 #include "fs_continuation.h"
 #include "fuse_view.h"
 #include "shm_bridge.h"
@@ -31,6 +32,7 @@
 #include <fcntl.h>
 #include <linux/openat2.h>
 #include <linux/mount.h>
+#include <sys/un.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/inotify.h>
@@ -58,9 +60,11 @@ void md_fs_view_execute(struct md_filesystem *fs, const struct md_fs_request *q,
     for (unsigned i=0;i<2;++i) if (q->origin[i] && q->origin[i]->endpoint.inode) {
         int error=md_fs_anchor_check_fd(q->origin[i],q->directory[i]);
         if (error) { *out=(struct md_fs_result){.fd=-1,.error=error}; return; }
+        if (md_fs_operation_data_inputs(q->operation)&(1U<<i)) continue;
+        int pin=md_fs_anchor_fd(q->origin[i]);
+        if (pin==q->directory[i]) continue;
         if (q!=&logical) { logical=*q; q=&logical; }
-        if (!(md_fs_operation_data_inputs(q->operation)&(1U<<i)))
-            logical.directory[i]=md_fs_anchor_fd(q->origin[i]);
+        logical.directory[i]=pin;
     }
     int native=q->origin[0] && !q->origin[0]->view
         && (!q->path[0] || q->path[0][0]!='/' || (q->resolve&RESOLVE_IN_ROOT));
@@ -94,31 +98,11 @@ static void root_accessed(struct md_filesystem *fs,const struct md_fs_request *q
     if (!error) error=fs->actor ? md_domain_set_root(fs->actor->fs,&root) : -ENOTSUP;
     out->error=error==-EXDEV ? -ENOTSUP : error;
 }
-static void root_opened(struct md_filesystem *fs,const struct md_fs_request *q,
-        struct md_fs_result *opened,struct md_fs_anchor **origin,struct md_fs_result *out,
-        const struct md_fs_output *output) {
-    *out=(struct md_fs_result){.fd=-1,.error=opened->error};
-    if (out->error) return;
-    int fd=*origin ? md_fs_anchor_fd(*origin) : opened->fd;
-    struct md_fs_request access={.operation=MD_FS_ACCESS,.directory={fd,-1},
-        .origin={*origin,NULL},.mode=X_OK,.flags=MD_AT_EACCESS};
-    struct md_fs_request next=*q;
-    next.directory[0]=fd; next.origin[0]=*origin; next.path[0]=NULL;
-    md_fs_view_then(fs,&next,&access,out,output,root_accessed);
-}
-static void change_root(struct md_filesystem *fs, struct md_guest_domain *context,
-        const struct md_fs_request *q, struct md_fs_result *out,const struct md_fs_output *output) {
-    *out = (struct md_fs_result){.fd = -1};
-    if (!context) { out->error = -ENOTSUP; return; }
+static int root_admit(struct md_filesystem *fs,const struct md_fs_request *q) {
+    if (!fs->actor || !fs->actor->fs) return -ENOTSUP;
     if (q->origin[0] && q->origin[0]->view && q->origin[0]->view!=fs->mounts && q->directory[0]!=MD_INODE_ROOT
-            && (!q->path[0] || q->path[0][0]!='/')) { out->error=-ENOTSUP; return; }
-    if (!md_identity_may_chroot(fs->store->identity)) { out->error = -EPERM; return; }
-    struct md_fs_request open = *q;
-    open.operation = MD_FS_OPEN; open.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
-    if (q->directory[0]>=0 && q->path[0] && !*q->path[0]) {
-        open.operation=MD_FS_REOPEN; open.mode=MD_FS_REOPEN_NATIVE;
-    }
-    md_fs_view_then(fs,q,&open,out,output,root_opened);
+            && (!q->path[0] || q->path[0][0]!='/')) return -ENOTSUP;
+    return md_identity_may_chroot(fs->store->identity) ? 0 : -EPERM;
 }
 static int watch_add(struct md_filesystem *fs, int instance, int object,
         const struct md_fs_anchor *origin, unsigned flags) {
@@ -162,7 +146,10 @@ static void watch_opened(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *opened,struct md_fs_anchor **origin,struct md_fs_result *out,
         const struct md_fs_output *output) {
     (void)output;
-    if (opened->error || opened->fd<0) { *out=*opened; return; }
+    if (opened->error || opened->fd<0) {
+        *out=*opened; out->fd=-1; out->open_completion=(struct md_open_completion){0};
+        return;
+    }
     *out=(struct md_fs_result){.fd=-1};
     int wd=watch_add(fs,q->directory[1],opened->fd,*origin,q->flags);
     if (wd<0) out->error=wd; else out->position=wd;
@@ -177,7 +164,7 @@ static void task_accessed(struct md_filesystem *fs,const struct md_fs_request *q
         struct md_fs_result *access,struct md_fs_anchor **unused,struct md_fs_result *out,
         const struct md_fs_output *output) {
     (void)unused;
-    int directory=q->mode==MD_FS_TASK_CHDIR || q->mode==MD_FS_TASK_FCHDIR;
+    int directory=md_fs_task_directory(q->mode);
     *out=(struct md_fs_result){.fd=-1,.error=access->error};
     int fd=q->directory[0];
     if (out->error==-EXDEV) out->error=syscall(SYS_faccessat2,fd,"",directory ? X_OK : W_OK,
@@ -205,23 +192,28 @@ static void task_opened(struct md_filesystem *fs,const struct md_fs_request *q,
         const struct md_fs_output *output) {
     *out=(struct md_fs_result){.fd=-1,.error=opened->error};
     if (out->error) return;
-    int directory=q->mode==MD_FS_TASK_CHDIR || q->mode==MD_FS_TASK_FCHDIR;
+    int root=q->operation==MD_FS_CHROOT;
     /* This stage owns the published origin, not an untrusted supplied FD.
      * Reuse its pin: inspecting a second proc FD can be denied by hidepid. */
     int fd=*origin ? md_fs_anchor_fd(*origin) : opened->fd;
     struct md_fs_request selected={.operation=MD_FS_ACCESS,.directory={fd,-1},
-        .origin={*origin,NULL},.mode=directory ? X_OK : W_OK,.flags=MD_AT_EACCESS};
+        .origin={*origin,NULL},.mode=root || md_fs_task_directory(q->mode) ? X_OK : W_OK,.flags=MD_AT_EACCESS};
     struct md_fs_request next=*q;
     next.directory[0]=fd; next.origin[0]=*origin; next.path[0]=NULL;
-    md_fs_view_then(fs,&next,&selected,out,output,task_accessed);
+    md_fs_view_then(fs,&next,&selected,out,output,root ? root_accessed : task_accessed);
 }
 static void task_path(struct md_filesystem *fs, const struct md_fs_request *q,
         struct md_fs_result *out, const struct md_fs_output *output) {
-    int directory=q->mode==MD_FS_TASK_CHDIR || q->mode==MD_FS_TASK_FCHDIR;
+    int root=q->operation==MD_FS_CHROOT;
+    if (root) {
+        int error=root_admit(fs,q);
+        if (error) { *out=(struct md_fs_result){.fd=-1,.error=error}; return; }
+    }
+    int directory=root || md_fs_task_directory(q->mode);
     struct md_fs_request open=*q;
     open.operation=MD_FS_OPEN; open.mode=0; open.offset=0;
     open.flags=O_PATH|O_CLOEXEC|(directory ? O_DIRECTORY : 0);
-    if (!q->path[0] || !*q->path[0]) {
+    if (q->directory[0]>=0 && (!q->path[0] || !*q->path[0])) {
         open.operation=MD_FS_REOPEN; open.mode=MD_FS_REOPEN_NATIVE;
     }
     md_fs_view_then(fs,q,&open,out,output,task_opened);
@@ -273,6 +265,22 @@ int md_fs_context_begin(struct md_filesystem *fs, int actor, int peer, struct md
 void md_fs_context_end(struct md_fs_context *context) {
     md_task_snapshot_release(&context->task);
     *context=(struct md_fs_context){0};
+}
+int md_fs_context_root(const struct md_fs_context *caller,const struct md_task_snapshot *target,
+        struct md_fs_anchor **origin) {
+    struct md_fs_context context=*caller;
+    context.task=*target;
+    context.task.identity=caller->task.identity;
+    context.task.landlock=caller->task.landlock;
+    struct md_fs_request q={.actor=context.actor,.peer=context.peer,.operation=MD_FS_OPEN,
+        .directory={-1,-1},.path={"/",NULL},.flags=O_PATH|O_DIRECTORY|O_CLOEXEC};
+    struct md_fs_output output={.origin=origin};
+    struct md_fs_result result;
+    md_fs_context_execute(&context,&q,&result,&output);
+    int fd=md_fs_take_ready(&result,-EPROTO);
+    if (fd<0) return fd;
+    close(fd);
+    return *origin ? 0 : -EPROTO;
 }
 struct md_inode_store *md_fs_context_operation_window(const struct md_fs_context *c,const struct md_fs_request *q,int native_plan) {
     if (!c->filesystem || q->control.ops) return NULL;
@@ -380,24 +388,26 @@ static void context_execute(struct md_fs_context *context,
         *out=(struct md_fs_result){.fd=fd<0 ? -1 : fd,.error=fd<0 ? fd : 0};
         return;
     }
-    struct md_identity identity=task->identity;
-    const struct md_identity *previous = fs->store->identity;
-    const struct md_landlock_policy *previous_landlock=fs->store->landlock;
-    int previous_execute=fs->store->image_open;
     if (q->operation == MD_FS_IPC || q->operation==MD_FS_IPC_PEER) {
         struct md_ipc_credentials *ipc=NULL;
         int error=md_fs_ipc_authority(fs,&ipc);
         if (error) *out=(struct md_fs_result){.fd=-1,.error=error};
-        else md_ipc_credentials_execute(ipc, &identity, task->pid_group, q, out, output);
+        else md_ipc_credentials_execute(ipc,&task->identity,task->pid_group,q,out,output);
         return;
     }
     if (context->authenticated && !task->mounts) {
         *out=(struct md_fs_result){.fd=-1,.error=-ENOTSUP};
         return;
     }
-    if (context->has_identity && q->operation == MD_FS_ACCESS)
-        identity=md_identity_access(&identity,!!(q->flags&MD_AT_EACCESS));
-    fs->store->identity = context->has_identity ? &identity : NULL;
+    const struct md_identity *previous=fs->store->identity;
+    const struct md_landlock_policy *previous_landlock=fs->store->landlock;
+    int previous_execute=fs->store->image_open;
+    struct md_identity access;
+    fs->store->identity=context->has_identity ? &task->identity : NULL;
+    if (context->has_identity && q->operation==MD_FS_ACCESS && !(q->flags&MD_AT_EACCESS)) {
+        access=md_identity_access(&task->identity,0);
+        fs->store->identity=&access;
+    }
     unsigned previous_mask=fs->store->creation_mask;
     const char *previous_root=fs->store->root_id;
     struct md_view_object *previous_native_root=fs->native_root;
@@ -426,13 +436,12 @@ static void context_execute(struct md_fs_context *context,
             || q->operation==MD_FS_OPEN_TREE))
         *out=(struct md_fs_result){.fd=-1,.error=-EPERM};
     else if (continuation) continuation->resume(continuation,fs,out,output);
-    else if (q->operation == MD_FS_CHROOT) change_root(fs, task->fs, q, out,output);
-    else if (q->operation==MD_FS_MOUNT)
+    else if (q->operation==MD_FS_CHROOT || q->operation==MD_FS_TASK_PATH) task_path(fs,q,out,output);
+    else if (q->operation==MD_FS_MOUNT || q->operation==MD_FS_OPEN_TREE)
         md_fs_mount_execute(fs,q,out,output);
     else if (q->operation==MD_FS_FSOPEN || q->operation==MD_FS_FSCONFIG || q->operation==MD_FS_FSMOUNT
             || q->operation==MD_FS_FSPICK)
         md_fs_context_mount(fs,q,out,output);
-    else if (q->operation==MD_FS_OPEN_TREE) md_fs_open_tree(fs,q,out,output);
     else if (q->operation==MD_FS_BPF) md_fs_bpf(fs,q,out,output);
     else if (q->operation==MD_FS_LANDLOCK) md_fs_landlock(fs,q,out,output);
     else if (q->operation==MD_FS_FDINFO) md_fs_fdinfo(fs,q,out,output);
@@ -441,12 +450,11 @@ static void context_execute(struct md_fs_context *context,
         int wd=watch_add(fs,q->directory[0],q->directory[1],q->origin[1],q->flags);
         *out=(struct md_fs_result){.fd=-1,.error=wd<0 ? wd : 0,.position=wd<0 ? 0 : wd};
     }
-    else if (q->operation == MD_FS_TASK_PATH) task_path(fs,q,out,output);
     else if (q->operation==MD_FS_XATTR || q->operation==MD_FS_FXATTR) md_fs_xattr(fs,q,out,output);
     else md_fs_view_execute(fs,q,out,output);
     if (out->error==-EXDEV && q->operation==MD_FS_PATH && q->mode==MD_FS_PATH_DISPLAY
             && output && output->data && output->capacity) {
-        int error=md_view_fdpath(q->directory[0],output->data,output->capacity);
+        int error=md_host_fd_name(q->directory[0],output->data,output->capacity);
         /* Anonymous descriptions and native proc/device names retain their
          * kernel spelling. Storage paths still require guest translation. */
         if (!error && (*(char *)output->data!='/' || md_host_path(output->data))) {
@@ -546,10 +554,9 @@ static void object_execute(struct md_fs_context *context, const struct md_fs_req
             : context->filesystem->mounts) ? &origins[i] : NULL};
         struct md_fs_result result;
         context_execute(context,&open,&result,&source,NULL);
-        descriptors[i]=result.fd;
-        error=result.error;
-        if (!error && (result.fd<0 || result.open_completion.kind || result.host_path)) error=-EPROTO;
-        captured.directory[i]=result.fd; captured.origin[i]=origins[i]; captured.object[i]=NULL;
+        descriptors[i]=md_fs_take_ready(&result,-EPROTO);
+        if (descriptors[i]<0) { error=descriptors[i]; break; }
+        captured.directory[i]=descriptors[i]; captured.origin[i]=origins[i]; captured.object[i]=NULL;
     }
     if (!error) context_execute(context,&captured,out,output,NULL);
     else {
@@ -559,6 +566,16 @@ static void object_execute(struct md_fs_context *context, const struct md_fs_req
     for (unsigned i=0;i<2;++i) {
         md_fs_anchor_release(origins[i]);
         if (descriptors[i]>=0) close(descriptors[i]);
+    }
+}
+/* Internal opens retain canonical owners. Translate only caller-visible metadata,
+ * at the same boundary for synchronous and resumed operations. */
+static void visible_metadata(const struct md_identity *id,const struct md_fs_request *q,
+        struct md_fs_result *out) {
+    if ((q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT) && !(q->mode&MD_FS_STAT_CANONICAL)
+            && !out->error && !out->host_path && id && id->user_namespace) {
+        out->info.uid=md_identity_visible_id(id,0,out->info.uid);
+        out->info.gid=md_identity_visible_id(id,1,out->info.gid);
     }
 }
 void md_fs_context_execute(struct md_fs_context *context,
@@ -600,25 +617,14 @@ void md_fs_context_execute(struct md_fs_context *context,
     }
     if (q->object[0] || q->object[1]) object_execute(context,q,out,output);
     else context_execute(context,q,out,output,NULL);
-    /* Internal opens and executable admission keep canonical owners. Only
-     * the caller-facing metadata result belongs to the current user namespace. */
-    if (!out->error && !out->host_path && id && id->user_namespace && !(q->mode&MD_FS_STAT_CANONICAL)
-            && (q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT)) {
-        out->info.uid=md_identity_visible_id(id,0,out->info.uid);
-        out->info.gid=md_identity_visible_id(id,1,out->info.gid);
-    }
+    visible_metadata(id,q,out);
     md_cost_end(cost,begin);
 }
 void md_fs_context_resume(struct md_fs_context *context,struct md_fs_continuation *continuation,
         struct md_fs_result *out,const struct md_fs_output *output) {
     const struct md_fs_request *q=&continuation->request;
     context_execute(context,q,out,output,continuation);
-    const struct md_identity *id=context->has_identity ? &context->task.identity : NULL;
-    if (!out->error && !out->host_path && id && id->user_namespace && !(q->mode&MD_FS_STAT_CANONICAL)
-            && (q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT)) {
-        out->info.uid=md_identity_visible_id(id,0,out->info.uid);
-        out->info.gid=md_identity_visible_id(id,1,out->info.gid);
-    }
+    visible_metadata(context->has_identity ? &context->task.identity : NULL,q,out);
 }
 static void inode_execute(struct md_filesystem *fs,
         const struct md_fs_request *q, struct md_fs_result *out, const struct md_fs_output *output) {
@@ -629,7 +635,13 @@ static void inode_execute(struct md_filesystem *fs,
     size_t capacity = output ? output->capacity : 0;
     const char *a = q->path[0] ? q->path[0] : "", *b = q->path[1] ? q->path[1] : "";
     int first = q->directory[0], second = q->directory[1];
-    int r = -ENOTSUP, local_plan=0; struct stat st;
+    int r = -ENOTSUP; struct stat st;
+    struct md_catalogue_delivery delivery={.completion=&out->open_completion};
+    if (images && s->image_open) delivery.plan=MD_CATALOGUE_IMAGE;
+    else if (output && output->origin) {
+        if (output->native_open_plan) delivery.plan=MD_CATALOGUE_CALLER;
+        else if (images && output->control) delivery.controls=1;
+    }
     switch (q->operation) {
     case MD_FS_GETACL: case MD_FS_SETACL: case MD_FS_REMOVEACL:
         md_inode_acl(s,q,out,output); return;
@@ -643,16 +655,17 @@ static void inode_execute(struct md_filesystem *fs,
         md_inode_xattr_origin(s,q,out,output,md_fs_anchor_native_leaf(q->origin[0],s,first)); return;
     case MD_FS_REOPEN:
         r=md_catalogue_reopen(images,s,first,(int)q->flags,!!(q->mode&MD_FS_REOPEN_MUTABLE),
-            &out->open_completion,output && output->origin && output->native_open_plan);
+            &delivery);
         if (r==-EXDEV && (q->mode&MD_FS_REOPEN_NATIVE) && !(output && output->native_open_plan)) {
             /* A retained native proc pin has no mount provider to enforce
              * guest credentials. Reopening it must use the same admission. */
             if (fstat(first,&st)) { r=-errno; break; }
             char path[PATH_MAX];
-            r=md_procfs_native_metadata(fs,first,&st,path,sizeof(path));
-            if (r>0) r=md_procfs_open_access(fs,path,&st,q->flags);
+            struct stat projected=st;
+            r=md_procfs_native_metadata(fs,first,&projected,path,sizeof(path));
+            if (r>0) r=md_procfs_open_access(fs,path,&projected,q->flags);
             if (r<0) break;
-            r=md_reopen_file(first,(int)q->flags,&out->open_completion);
+            r=md_reopen_file(first,(int)q->flags,&st,&out->open_completion);
             if ((r==-EACCES || r==-EPERM) && !(q->flags&(MD_O_ACCMODE|O_PATH|O_TRUNC|O_DIRECTORY
                     |O_DIRECT|O_ASYNC|O_NOFOLLOW|O_CREAT|O_EXCL))) {
                 struct md_control_file file=md_readonly_file_new(first);
@@ -690,7 +703,7 @@ static void inode_execute(struct md_filesystem *fs,
     case MD_FS_OPEN_IMAGE: {
         if (!data || capacity < sizeof(struct md_image_identity)) { r = -ERANGE; break; }
         struct md_image_identity *identity = data;
-        r = md_catalogue_open_image(images, s, first, a, (int)q->flags, identity);
+        r=md_catalogue_open_image(images,s,first,a,(int)q->flags,identity,&delivery);
         if (r >= 0) out->size = offsetof(struct md_image_identity, path) + strlen(identity->path) + 1;
         goto opened;
     }
@@ -699,12 +712,14 @@ static void inode_execute(struct md_filesystem *fs,
         r = md_catalogue_object_id(images, s, first, data);
         if (!r) out->size = 33;
         break;
-    case MD_FS_OPEN_OBJECT: r = md_catalogue_open_object(images, s, a, (int)q->flags); goto opened;
+    case MD_FS_OPEN_OBJECT: r=md_catalogue_open_object(images,s,a,(int)q->flags,&delivery); goto opened;
     case MD_FS_SOCKET_BIND: {
         struct md_ipc_credentials *ipc=NULL;
+        struct sockaddr_un bound;
+        const char *name=*b ? b : a;
         r=fs->ipc_store ? md_fs_ipc_authority(fs,&ipc) : 0;
-        if (!r) r=md_inode_socket_bind(s,first,a,*b ? b : a,q->mode,second);
-        if (!r && ipc) r=md_ipc_socket_path_publish(ipc,second,*b ? b : a);
+        if (!r) r=md_inode_socket_bind(s,first,a,name,q->mode,second,&bound);
+        if (!r && ipc) r=md_ipc_socket_path_publish(ipc,bound.sun_path+1,name);
         break;
     }
     case MD_FS_SOCKET_ADDRESS: case MD_FS_SOCKET_NAME:
@@ -723,16 +738,11 @@ static void inode_execute(struct md_filesystem *fs,
          * Do not speculate on creation: its publication belongs to the actual
          * opener. Special endpoints decline before effects and retain their
          * deferred FIFO/device completion path. */
-        local_plan=output && output->origin && !output->native_open_plan
-            && !(q->flags&O_CREAT) && md_open_native_plan(q->flags,0);
-        r=md_catalogue_open(images,s,first,a,(int)md_fs_lookup_flags(q),q->mode,q->resolve,
-            &out->open_completion,local_plan || (output && output->origin && output->native_open_plan),
-            output && output->origin && output->native_open_plan ? output->birth : NULL);
-        if (local_plan && r==-EXDEV) {
-            local_plan=0;
-            r=md_catalogue_open(images,s,first,a,(int)md_fs_lookup_flags(q),q->mode,q->resolve,
-                &out->open_completion,0,NULL);
-        }
+        if (delivery.plan==MD_CATALOGUE_CALLER) delivery.birth=output->birth;
+        else if (delivery.plan==MD_CATALOGUE_DIRECT && output && output->origin
+                && !(q->flags&O_CREAT) && md_open_native_plan(q->flags,0))
+            delivery.plan=MD_CATALOGUE_LOCAL;
+        r=md_catalogue_open(images,s,first,a,(int)md_fs_lookup_flags(q),q->mode,q->resolve,&delivery);
         goto opened;
     case MD_FS_MKDIR: r = md_inode_mkdir(s, first, a, q->mode); break;
     case MD_FS_MKNOD:
@@ -842,7 +852,26 @@ opened:
         int flags=(q->operation==MD_FS_OPEN || q->operation==MD_FS_REOPEN
             || q->operation==MD_FS_OPEN_OBJECT) ? (int)q->flags : 0;
         const struct md_fs_anchor *reopened=q->operation==MD_FS_REOPEN ? q->origin[0] : NULL;
-        md_view_capture_open_from(fs,fs->mounts,fs->inode_mount,out,output,flags,reopened);
+        if (delivery.source && output && output->origin) {
+            /* An admitted image replaces bytes, not its inode. Use the same
+             * endpoint distinction as devices for every metadata operation. */
+            struct md_fs_anchor *origin=NULL;
+            out->error=md_view_anchor_pin(fs,fs->mounts,fs->inode_mount,delivery.source->pin,
+                &delivery.source->physical,&origin);
+            if (!out->error) {
+                origin->dentry=out->open_completion.dentry;
+                if (!delivery.controlled) {
+                    if (fstat(out->fd,&st)) out->error=-errno;
+                    else origin->endpoint=md_fd_identity(&st);
+                }
+            }
+            if (out->error) {
+                close(out->fd); out->fd=-1;
+                md_fs_anchor_release(origin);
+                return;
+            }
+            *output->origin=origin;
+        } else md_view_capture_open_from(fs,fs->mounts,fs->inode_mount,out,output,flags,reopened);
         if (!out->error && out->open_completion.kind==MD_OPEN_PIPE && output && output->origin
                 && *output->origin)
             (*output->origin)->fifo_custody=md_inode_fifo_retain(s);
@@ -850,7 +879,7 @@ opened:
             (*output->origin)->dentry=reopened->dentry;
             (*output->origin)->native_leaf=reopened->native_leaf;
         }
-        if (local_plan && !out->error) {
+        if (delivery.plan==MD_CATALOGUE_LOCAL && !out->error && out->open_completion.kind==MD_OPEN_PLAN) {
             int pin=md_fs_anchor_fd(*output->origin);
             unsigned mode=out->open_completion.mode;
             out->open_completion=(struct md_open_completion){0};
@@ -862,12 +891,16 @@ opened:
                 md_fs_anchor_release(*output->origin); *output->origin=NULL;
             }
         }
-        if (!out->error && out->open_completion.kind==MD_OPEN_DEVICE) {
+        if (!out->error && (delivery.controlled || out->open_completion.kind==MD_OPEN_DEVICE)) {
             struct md_open_completion device=out->open_completion;
             struct md_fs_anchor *origin=output && output->origin ? *output->origin : NULL;
             struct md_control_file file={0};
             int fd;
-            if (S_ISCHR(device.mode) && device.device==makedev(1,7)) {
+            if (delivery.controlled) {
+                file=md_readonly_file_take_image(out->fd,origin);
+                out->fd=-1;
+                fd=file.ops ? file.ops->descriptor(file.context,flags) : -errno;
+            } else if (S_ISCHR(device.mode) && device.device==makedev(1,7)) {
                 struct stat st;
                 fd=md_inode_fstat(s,out->fd,&st);
                 if (!fd) {
@@ -882,7 +915,8 @@ opened:
                 if (fstat(fd,&st)) { int error=-errno; close(fd); fd=error; }
                 else origin->endpoint=md_fd_identity(&st);
             }
-            close(out->fd); out->fd=fd<0 ? -1 : fd;
+            if (out->fd>=0) close(out->fd);
+            out->fd=fd<0 ? -1 : fd;
             if (fd>=0 && file.ops) {
                 /* Placement is already captured; publish only IO authority. */
                 struct md_fs_output controlled=output ? *output : (struct md_fs_output){0};

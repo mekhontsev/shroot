@@ -31,10 +31,13 @@ int task_export_from(struct thread *,struct thread *,struct md_fd_order *,const 
     int (*)(struct thread *,struct thread *),void (*)(struct thread *,struct md_task_helper_result));
 int task_export_private(struct thread *,struct md_fd_order *,const int *,unsigned,
     void (*)(struct thread *,struct md_task_helper_result));
+int task_export_retry(struct thread *,struct md_fd_order *,const int *,unsigned,
+    void (*)(struct thread *,struct md_task_helper_result));
 int task_capture_input_sent(struct thread *,struct md_fd_capture *,long,struct md_fd_order *,int,
     void (*)(struct thread *,struct md_task_helper_result));
 
 int buffer_release(struct thread *t);
+int buffer_install_right(struct thread *,const struct md_fd_channel_gate *);
 void adapter_discard(struct thread *t);
 int duplicate_fd(pid_t pid, int descriptor);
 int read_string(pid_t pid, uintptr_t address, char *text, size_t capacity);
@@ -60,15 +63,17 @@ int direct_addfd(const struct thread *t, const struct md_fs_buffer_frame *frame)
 void buffer_complete(struct md_fs_buffer_request *request, pid_t pid, int error);
 int buffer_cleanup(struct thread *t);
 long buffer_result_finish(struct thread *t,long copied,long result);
-void buffer_take(struct thread *t);
 /* Consumes the provider's open result, including on failure. */
 int buffer_stage_rights(struct thread *t,struct md_fs_buffer_open opened);
 void buffer_return_progress(struct thread *t);
 void fs_buffer_control(struct thread *t,const struct supervisor_control_request *control);
 int direct_begin(struct thread *t);
 void file_wait_complete(struct thread *t);
-int fs_result_exit(struct thread *t,pid_t pid);
-int fs_direct_exit(struct thread *t,pid_t pid);
+/* Both ways of publishing a completed open own a syscall-exit stop. */
+static inline int fs_publication_exit(const struct thread *t) {
+    return t->phase==RESULT_REPLAY_EXIT || t->fs.direct==DIRECT_ADMIT;
+}
+void fs_result_event(struct thread *t);
 int fs_wait_exit(struct thread *t,pid_t pid);
 int fs_export_exit(struct thread *t,pid_t pid);
 int fs_checkpoint(struct thread *t,uintptr_t checkpoint);

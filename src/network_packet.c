@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "socket_abi.h"
 #include "network_packet.h"
+#include "socket_calls.h"
+#include "guest_execution.h"
 #include "adapter_buffer.h"
 #include "fs_buffer.h"
 #include "raw.h"
@@ -29,7 +31,7 @@ static long receive_credentials(struct md_network_packet *packet) {
     long released=md_adapter_buffer_release();
     return result ? result : released;
 }
-static long address(void *target,socklen_t capacity,void *length,const struct md_network_packet *packet,int options) {
+static long address(const struct md_msghdr *m,void *length,int header,const struct md_network_packet *packet,int options) {
     struct sockaddr_nl source={.nl_family=AF_NETLINK,.nl_pid=packet->port,
         .nl_groups=packet->group ? 1U<<(packet->group-1) : 0};
     struct sockaddr_in6 ipv6={.sin6_family=AF_INET6};
@@ -41,8 +43,8 @@ static long address(void *target,socklen_t capacity,void *length,const struct md
         : options&MD_NETWORK_PACKET_ETHERNET ? (const void *)&packet->ethernet : (const void *)&source;
     socklen_t size=options&MD_NETWORK_PACKET_IPV4 ? sizeof(ipv4) : options&MD_NETWORK_PACKET_IPV6 ? sizeof(ipv6)
         : options&MD_NETWORK_PACKET_ETHERNET ? sizeof(packet->ethernet) : sizeof(source);
-    long error=md_write_memory(target,value,capacity<size ? capacity : size);
-    return error ? error : md_write_memory(length,&size,sizeof(size));
+    return header ? md_socket_address_result(m->msg_name,m->msg_namelen,length,value,size)
+        : md_socket_address_output(m->msg_name,length,value,size);
 }
 static long control_item(struct md_msghdr *message,size_t *used,int level,int type,const void *data,size_t length) {
     union { struct md_cmsghdr alignment; unsigned char bytes[MD_CMSG_SPACE(sizeof(struct in6_pktinfo))]; } packet={0};
@@ -58,7 +60,7 @@ static long control_item(struct md_msghdr *message,size_t *used,int level,int ty
     *used+=capacity<space ? capacity : space;
     return error;
 }
-long md_network_packet_receive(long nr,const unsigned long *a) {
+long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_prefix prefix) {
     if (nr==SYS_recvmmsg) return -EOPNOTSUPP;
     struct md_msghdr original={0};
     struct iovec scalar={(void *)a[1],a[2]},local[9];
@@ -66,17 +68,18 @@ long md_network_packet_receive(long nr,const unsigned long *a) {
     int flags=0;
     if (nr==SYS_recvmsg) {
         error=md_read_memory(&original,(void *)a[1],sizeof(original)); flags=(int)a[2];
+        if (!error && md_socket_invalid_name(&original)) return -EINVAL;
     } else if (nr==SYS_readv) {
         original.msg_iov=(void *)a[1]; original.msg_iovlen=a[2];
     } else {
         original.msg_iov=&scalar; original.msg_iovlen=1;
         if (nr==SYS_recvfrom) {
             flags=(int)a[3]; original.msg_name=(void *)a[4];
-            if (a[4]) error=md_read_memory(&original.msg_namelen,(void *)a[5],sizeof(original.msg_namelen));
         }
     }
     if (error) return error;
-    if (original.msg_iovlen>1024) return -EMSGSIZE;
+    if (original.msg_iovlen>1024) return nr==SYS_readv ? -EINVAL : -EMSGSIZE;
+    if (nr==SYS_readv && !original.msg_iovlen) return 0;
     size_t bytes=(original.msg_iovlen+1)*sizeof(struct iovec);
     struct iovec *vectors=local;
     if (bytes>sizeof(local)) {
@@ -85,7 +88,7 @@ long md_network_packet_receive(long nr,const unsigned long *a) {
         vectors=(void *)memory;
     }
     struct md_network_packet packet={0};
-    vectors[0]=(struct iovec){&packet,sizeof(packet)};
+    vectors[0]=(struct iovec){&packet,prefix};
     if (nr==SYS_recvmsg || nr==SYS_readv)
         error=md_read_memory(vectors+1,original.msg_iov,original.msg_iovlen*sizeof(struct iovec));
     else vectors[1]=scalar;
@@ -94,6 +97,12 @@ long md_network_packet_receive(long nr,const unsigned long *a) {
         if (vectors[i].iov_len>(size_t)LONG_MAX-total) error=-EINVAL;
         else total+=vectors[i].iov_len;
     }
+    /* read/readv return before consulting an empty buffer's socket. recv*
+     * still consumes a datagram (or reports its size with MSG_TRUNC). */
+    if (!error && !total && (nr==SYS_read || nr==SYS_readv)) {
+        if (vectors!=local) RAW2(munmap,vectors,bytes);
+        return 0;
+    }
     void *head=NULL;
     struct iovec first={0};
     size_t head_size=0,count=original.msg_iovlen+1;
@@ -101,7 +110,9 @@ long md_network_packet_receive(long nr,const unsigned long *a) {
         /* Keep the native 1024-vector ABI. Only its first fragment needs a
          * bounded staging area when the private prefix exhausts that limit. */
         first=vectors[1];
-        head_size=sizeof(packet)+(first.iov_len<MD_NETWORK_PACKET_MAX ? first.iov_len : MD_NETWORK_PACKET_MAX);
+        /* Multicast forwards the original control datagram, which may be
+         * larger than the individual reply packets on the same socket. */
+        head_size=prefix+(first.iov_len<MD_NETWORK_CONTROL_MAX ? first.iov_len : MD_NETWORK_CONTROL_MAX);
         long memory=RAW6(mmap,0,head_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
         if (memory<0) error=memory;
         else {
@@ -113,23 +124,25 @@ long md_network_packet_receive(long nr,const unsigned long *a) {
     struct md_msghdr native={.msg_iov=vectors,.msg_iovlen=count};
     /* The native result retains post-BPF length for PACKET_AUXDATA even when
      * the application buffer truncates it. Its requested return mode is below. */
-    long result=options<0 ? options : RAW3(recvmsg,a[0],&native,flags|MSG_TRUNC);
+    long result=options<0 ? options : flags&MSG_DONTWAIT
+        ? RAW3(recvmsg,a[0],&native,flags|MSG_TRUNC)
+        : md_guest_native_call(SYS_recvmsg,(unsigned long[6]){a[0],(uintptr_t)&native,flags|MSG_TRUNC});
     if (head) {
-        if (result>=(long)sizeof(packet)) {
-            memcpy(&packet,head,sizeof(packet));
+        if (result>=prefix) {
+            memcpy(&packet,head,prefix);
             size_t copied=(size_t)result<head_size ? (size_t)result : head_size;
-            error=md_write_memory(first.iov_base,(char *)head+sizeof(packet),copied-sizeof(packet));
+            error=md_write_memory(first.iov_base,(char *)head+prefix,copied-prefix);
         }
         RAW2(munmap,head,head_size);
     }
     if (vectors!=local) RAW2(munmap,vectors,bytes);
     if (error) return error;
     if (result<0) return result;
-    if (result<(long)sizeof(packet) || packet.group>32) return -EPROTO;
-    result-=sizeof(packet);
+    if (result<prefix || packet.group>32) return -EPROTO;
+    result-=prefix;
     if (original.msg_name) {
         void *length=nr==SYS_recvmsg ? (char *)a[1]+offsetof(struct md_msghdr,msg_namelen) : (void *)a[5];
-        error=address(original.msg_name,original.msg_namelen,length,&packet,(int)options);
+        error=address(&original,length,nr==SYS_recvmsg,&packet,(int)options);
     }
     if (!error && nr==SYS_recvmsg) {
         original.msg_flags=native.msg_flags;
@@ -138,7 +151,7 @@ long md_network_packet_receive(long nr,const unsigned long *a) {
             packet.auxiliary.tp_snaplen=(uint32_t)result;
             error=control_item(&original,&used,SOL_PACKET,PACKET_AUXDATA,&packet.auxiliary,sizeof(packet.auxiliary));
         }
-        if (options&MD_NETWORK_PACKET_IPV4_INFO) {
+        if (!error && (options&MD_NETWORK_PACKET_IPV4_INFO)) {
             struct in_pktinfo info={.ipi_ifindex=(int)packet.ip.interface};
             memcpy(&info.ipi_addr,packet.ip.destination,4);
             info.ipi_spec_dst.s_addr=packet.ip.local4;
@@ -146,7 +159,7 @@ long md_network_packet_receive(long nr,const unsigned long *a) {
         }
         if (!error && (options&MD_NETWORK_PACKET_IPV4_TTL))
             error=control_item(&original,&used,IPPROTO_IP,IP_TTL,&packet.ip.hops,sizeof(packet.ip.hops));
-        if (options&MD_NETWORK_PACKET_IPV6_INFO) {
+        if (!error && (options&MD_NETWORK_PACKET_IPV6_INFO)) {
             struct in6_pktinfo info={.ipi6_ifindex=packet.ip.interface};
             memcpy(&info.ipi6_addr,packet.ip.destination,16);
             error=control_item(&original,&used,IPPROTO_IPV6,IPV6_PKTINFO,&info,sizeof(info));
@@ -157,12 +170,15 @@ long md_network_packet_receive(long nr,const unsigned long *a) {
             struct timeval timestamp={.tv_sec=packet.ip.seconds,.tv_usec=packet.ip.microseconds};
             error=control_item(&original,&used,SOL_SOCKET,SO_TIMESTAMP,&timestamp,sizeof(timestamp));
         }
-        if (options&MD_NETWORK_PACKET_INFO) {
+        if (!error && (options&MD_NETWORK_PACKET_INFO)) {
             struct nl_pktinfo info={.group=packet.group};
             error=control_item(&original,&used,SOL_NETLINK,NETLINK_PKTINFO,&info,sizeof(info));
         }
         if (!error && (options&MD_NETWORK_PACKET_CREDENTIALS)) {
-            error=receive_credentials(&packet);
+            /* Events always come from the guest kernel. Other senders need
+             * namespace translation only if the caller can see their IDs. */
+            if (prefix==MD_PACKET_FULL && original.msg_control && original.msg_controllen-used>MD_CMSG_LEN(0))
+                error=receive_credentials(&packet);
             if (!error) {
                 const struct ucred sender={packet.pid,packet.uid,packet.gid};
                 error=control_item(&original,&used,SOL_SOCKET,SCM_CREDENTIALS,&sender,sizeof(sender));

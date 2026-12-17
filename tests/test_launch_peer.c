@@ -3,8 +3,8 @@
 #include "launch_peer_wire.h"
 #include "fs_wire.h"
 #include "event_wait.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -17,12 +17,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned n=0; struct dirent *entry;
-    while ((entry=readdir(dir))) if (entry->d_name[0]!='.') ++n;
-    assert(!closedir(dir)); return n;
-}
 static void ready(int fd) {
     /* EVENT_WAIT: fixture rendezvous/data readiness; expiry fails the test. */
     assert(!md_event_wait_fd(fd,POLLIN,md_event_now()+5000000000LL));
@@ -45,12 +39,12 @@ static struct md_launch_peer_packet hello(const char *id) {
     memcpy(p.id,id,sizeof(p.id)); return p;
 }
 static void basic(const char *path) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_launch_registration a=registration(path), b=registration(path);
     int listener=md_launch_peer_listen(&b); assert(listener>=0);
-    unsigned current=descriptors();
-    assert(md_launch_peer_listen(&b)==-EADDRINUSE && descriptors()==current);
-    assert(md_launch_peer_connect(&a,"../wrong")==-EINVAL && descriptors()==current);
+    unsigned current=md_test_open_fds();
+    assert(md_launch_peer_listen(&b)==-EADDRINUSE && md_test_open_fds()==current);
+    assert(md_launch_peer_connect(&a,"../wrong")==-EINVAL && md_test_open_fds()==current);
     int client=md_launch_peer_connect(&a,b.id); assert(client>=0);
     int server=accept_peer(listener); char id[33];
     assert(!md_launch_peer_receive(server,id) && !strcmp(id,a.id));
@@ -62,11 +56,11 @@ static void basic(const char *path) {
     assert(send(client,"next",4,MSG_NOSIGNAL)==4 && recv(server,id,sizeof(id),0)==4);
     assert(!memcmp(id,"next",4));
     close(client); close(server); md_launch_unregister(&a); md_launch_unregister(&b);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS launch rendezvous: lazy listener, exact registrations, untouched next packet and no descriptor leaks");
 }
 static void foreign(const char *path) {
-    unsigned before=descriptors(); char moved[PATH_MAX], source[PATH_MAX];
+    unsigned before=md_test_open_fds(); char moved[PATH_MAX], source[PATH_MAX];
     assert(snprintf(source,sizeof(source),"%s/discovery",path)<(int)sizeof(source));
     assert(snprintf(moved,sizeof(moved),"%s/moved",path)<(int)sizeof(moved));
     assert(!mkdir(source,0700));
@@ -87,11 +81,11 @@ static void foreign(const char *path) {
     char records[PATH_MAX];
     assert(snprintf(records,sizeof(records),"%s/launches",source)<(int)sizeof(records)); assert(!rmdir(records));
     assert(snprintf(records,sizeof(records),"%s/launches",moved)<(int)sizeof(records)); assert(!rmdir(records));
-    assert(!rmdir(source) && !rmdir(moved)); assert(descriptors()==before);
+    assert(!rmdir(source) && !rmdir(moved)); assert(md_test_open_fds()==before);
     puts("PASS discovery uses retained store directory across rename, rejects foreign/replaced stores before connect");
 }
 static void malformed(const char *path) {
-    unsigned before=descriptors(); struct md_launch_registration owner=registration(path);
+    unsigned before=md_test_open_fds(); struct md_launch_registration owner=registration(path);
     for (unsigned i=0;i<8;++i) {
         int ctl[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0,ctl));
         char id[33]; memset(id,'x',sizeof(id));
@@ -116,11 +110,11 @@ static void malformed(const char *path) {
         if (ctl[0]>=0) close(ctl[0]);
         close(ctl[1]);
     }
-    md_launch_unregister(&owner); assert(descriptors()==before);
+    md_launch_unregister(&owner); assert(md_test_open_fds()==before);
     puts("PASS discovery malformed/version/ID/EOF rejection, unchanged outputs and unexpected-rights cleanup");
 }
 static void overload(const char *path) {
-    unsigned before=descriptors(); struct md_launch_registration a=registration(path), b=registration(path);
+    unsigned before=md_test_open_fds(); struct md_launch_registration a=registration(path), b=registration(path);
     int listener=md_launch_peer_listen(&b); assert(listener>=0);
     int clients[64], n=0, failure;
     for (;;) {
@@ -138,11 +132,11 @@ static void overload(const char *path) {
     assert(!setrlimit(RLIMIT_NOFILE,&empty));
     assert(md_launch_peer_connect(&a,b.id)==-EMFILE && md_launch_peer_listen(&a)==-EMFILE);
     assert(!setrlimit(RLIMIT_NOFILE,&old));
-    close(listener); md_launch_unregister(&a); md_launch_unregister(&b); assert(descriptors()==before);
+    close(listener); md_launch_unregister(&a); md_launch_unregister(&b); assert(md_test_open_fds()==before);
     puts("PASS discovery bounded backlog, EMFILE, no blocking or automatic replay and exact cleanup");
 }
 static void impostor(const char *path) {
-    unsigned before=descriptors(); struct md_launch_registration a=registration(path), b=registration(path);
+    unsigned before=md_test_open_fds(); struct md_launch_registration a=registration(path), b=registration(path);
     int listener=md_launch_peer_listen(&b); assert(listener>=0);
     struct sockaddr_un addr; socklen_t size=sizeof(addr);
     assert(!getsockname(listener,(struct sockaddr *)&addr,&size)); close(listener);
@@ -159,11 +153,11 @@ static void impostor(const char *path) {
     }
     close(signal[1]); ready(signal[0]); char byte; assert(read(signal[0],&byte,1)==1); close(signal[0]);
     assert(md_launch_peer_connect(&a,b.id)==-EACCES); reaped(child);
-    md_launch_unregister(&a); md_launch_unregister(&b); assert(descriptors()==before);
+    md_launch_unregister(&a); md_launch_unregister(&b); assert(md_test_open_fds()==before);
     puts("PASS endpoint replacement by same-UID process rejected before sending hello; inherited registration rejected");
 }
 static void stale(const char *path) {
-    unsigned before=descriptors(); struct md_launch_registration a=registration(path);
+    unsigned before=md_test_open_fds(); struct md_launch_registration a=registration(path);
     int signal[2]; assert(!pipe2(signal,O_CLOEXEC)); pid_t child=fork(); assert(child>=0);
     if (!child) {
         close(signal[0]); struct md_launch_registration b=registration(path);
@@ -174,11 +168,11 @@ static void stale(const char *path) {
     reaped(child);
     assert(md_launch_peer_connect(&a,id)==-ESRCH);
     assert(md_launch_peer_connect(&a,id)==-ENOENT);
-    md_launch_unregister(&a); assert(descriptors()==before);
+    md_launch_unregister(&a); assert(md_test_open_fds()==before);
     puts("PASS dead launch discovery retires stale record without reconnect or PID guessing");
 }
 static void client_identity(const char *path, int dead) {
-    unsigned before=descriptors(); struct md_launch_registration b=registration(path);
+    unsigned before=md_test_open_fds(); struct md_launch_registration b=registration(path);
     int listener=md_launch_peer_listen(&b); assert(listener>=0);
     struct sockaddr_un addr; socklen_t size=sizeof(addr);
     assert(!getsockname(listener,(struct sockaddr *)&addr,&size));
@@ -204,7 +198,7 @@ static void client_identity(const char *path, int dead) {
     assert(md_launch_peer_verify(&b,server,id)==(dead ? -ESRCH : -EACCES));
     close(server); close(listener);
     if (!dead) reaped(child);
-    md_launch_unregister(&b); assert(descriptors()==before);
+    md_launch_unregister(&b); assert(md_test_open_fds()==before);
     puts(dead ? "PASS queued hello from departed owner rejected before peer admission"
               : "PASS same-UID caller's forged launch ID rejected against actual socket peer");
 }

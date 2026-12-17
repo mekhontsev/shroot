@@ -29,6 +29,7 @@ struct md_user_namespace {
     atomic_uint references;
     struct md_user_namespace *parent;
     struct md_user_namespace_key id;
+    uint64_t creator_nproc;
     int fd, writer;
     struct namespace_page *page;
     struct md_user_charge *accounts, *charge;
@@ -116,11 +117,8 @@ void md_user_charge_release(struct md_user_charge *c,enum md_user_resource resou
 struct md_user_namespace_key md_user_namespace_key(const struct md_user_namespace *n) {
     return n ? n->id : (struct md_user_namespace_key){0};
 }
-static int same_id(struct md_user_namespace_key a, struct md_user_namespace_key b) {
-    return a.device==b.device && a.inode==b.inode && a.generation==b.generation;
-}
 static int same(const struct md_user_namespace *a, const struct md_user_namespace *b) {
-    return a==b || (a && b && same_id(a->id,b->id));
+    return a==b || (a && b && md_user_namespace_key_equal(a->id,b->id));
 }
 int md_user_namespace_same(const struct md_user_namespace *a, const struct md_user_namespace *b) {
     return same(a,b);
@@ -128,18 +126,23 @@ int md_user_namespace_same(const struct md_user_namespace *a, const struct md_us
 static unsigned map_count(const struct id_map *m) {
     return m ? atomic_load_explicit(&m->count,memory_order_acquire) : 0;
 }
-static struct md_user_namespace *allocate(int fd, int writer) {
+static struct md_user_namespace *map_page(int fd, int writer) {
+    if (!writer) {
+        int seals=fcntl(fd,F_GET_SEALS);
+        if (seals<0 || (seals&SEALS)!=SEALS) { errno=EPROTO; return NULL; }
+    }
     struct stat st;
     if (fstat(fd,&st)) return NULL;
+    if (!S_ISREG(st.st_mode) || st.st_size!=sizeof(struct namespace_page)) { errno=EPROTO; return NULL; }
     struct md_user_namespace *n=calloc(1,sizeof(*n));
     if (!n) return NULL;
     n->page=mmap(NULL,sizeof(*n->page),PROT_READ|(writer ? PROT_WRITE : 0),MAP_SHARED,fd,0);
     if (n->page==MAP_FAILED) { int error=errno; free(n); errno=error; return NULL; }
-    atomic_init(&n->references,1); n->fd=fd; n->writer=writer;
+    atomic_init(&n->references,1); n->fd=-1; n->writer=writer;
     n->id=(struct md_user_namespace_key){st.st_dev,st.st_ino,n->page->inode}; return n;
 }
 struct md_user_namespace *md_user_namespace_new(struct md_user_namespace *parent,
-        uint32_t owner, uint32_t group, int creator_setfcap) {
+        uint32_t owner, uint32_t group, int creator_setfcap, uint64_t creator_nproc) {
     if ((parent && parent->page->depth>=MD_USER_NAMESPACE_DEPTH) || owner==UINT32_MAX || group==UINT32_MAX) {
         errno=parent && parent->page->depth>=MD_USER_NAMESPACE_DEPTH ? ENOSPC : EINVAL; return NULL;
     }
@@ -148,11 +151,15 @@ struct md_user_namespace *md_user_namespace_new(struct md_user_namespace *parent
     int fd=memfd_create("shroot-user-namespace",MFD_CLOEXEC|MFD_ALLOW_SEALING);
     if (fd<0) return NULL;
     if (ftruncate(fd,sizeof(struct namespace_page))) { int error=errno; close(fd); errno=error; return NULL; }
-    struct md_user_namespace *n=allocate(fd,1);
+    struct md_user_namespace *n=map_page(fd,1);
     if (!n) { int error=errno; close(fd); errno=error; return NULL; }
-    *n->page=(struct namespace_page){.magic=MAGIC,.version=VERSION,
-        .depth=parent ? parent->page->depth+1 : 1,.owner=owner,.group=group,
-        .creator_setfcap=!!creator_setfcap,.parent=md_user_namespace_key(parent)};
+    n->fd=fd;
+    /* A fresh memfd is already zeroed. Do not fault in unused map extents. */
+    n->page->magic=MAGIC; n->page->version=VERSION;
+    n->page->depth=parent ? parent->page->depth+1 : 1;
+    n->page->owner=owner; n->page->group=group;
+    n->page->creator_setfcap=!!creator_setfcap;
+    n->page->parent=md_user_namespace_key(parent);
     atomic_init(&n->page->groups_allowed,md_user_namespace_groups_allowed(parent));
     for (unsigned i=0;i<MD_USER_RESOURCE_COUNT;++i) atomic_init(n->page->limits+i,INT_MAX);
     atomic_init(&n->page->maps[0].count,0); atomic_init(&n->page->maps[1].count,0);
@@ -162,6 +169,7 @@ struct md_user_namespace *md_user_namespace_new(struct md_user_namespace *parent
     if (fcntl(fd,F_ADD_SEALS,SEALS)) {
         int error=errno; md_user_namespace_release(n); errno=error; return NULL;
     }
+    n->creator_nproc=creator_nproc;
     n->parent=md_user_namespace_retain(parent);
     int error=md_user_charge_acquire(parent,owner,MD_USER_NAMESPACES,&n->charge);
     if (error) { md_user_namespace_release(n); errno=-error; return NULL; }
@@ -173,11 +181,18 @@ struct md_user_namespace *md_user_namespace_retain(struct md_user_namespace *n) 
 }
 uint64_t md_user_namespace_inode(const struct md_user_namespace *n) { return n ? n->page->inode : 1; }
 uint32_t md_user_namespace_creator(const struct md_user_namespace *n) { return n ? n->page->owner : 0; }
+int md_user_namespace_creator_nproc(const struct md_user_namespace *n,uint64_t *out) {
+    if (n && !n->writer) return -EOPNOTSUPP;
+    *out=n ? n->creator_nproc : UINT64_MAX;
+    return 0;
+}
 void md_user_namespace_release(struct md_user_namespace *n) {
     if (!n || atomic_fetch_sub_explicit(&n->references,1,memory_order_acq_rel)!=1) return;
     md_user_charge_release(n->charge,MD_USER_NAMESPACES);
     md_user_namespace_release(n->parent);
-    munmap(n->page,sizeof(*n->page)); close(n->fd); free(n);
+    munmap(n->page,sizeof(*n->page));
+    if (n->fd>=0) close(n->fd);
+    free(n);
 }
 static uint32_t translate(const struct id_map *map, uint32_t id, int reverse) {
     if (!map || id==UINT32_MAX) return UINT32_MAX;
@@ -223,6 +238,18 @@ int md_user_namespace_capable(const struct md_user_namespace *actor, uint32_t ui
 static int overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) {
     return (uint64_t)a+an>b && (uint64_t)b+bn>a;
 }
+static int valid_extents(const struct md_id_extent *ranges,unsigned count) {
+    if (count>MD_USER_MAP_EXTENTS) return 0;
+    for (unsigned i=0;i<count;++i) {
+        const struct md_id_extent *r=ranges+i;
+        if (!r->count || (uint64_t)r->inside+r->count>UINT32_MAX
+                || (uint64_t)r->outside+r->count>UINT32_MAX) return 0;
+        for (unsigned j=0;j<i;++j)
+            if (overlap(r->inside,r->count,ranges[j].inside,ranges[j].count)
+                    || overlap(r->outside,r->count,ranges[j].outside,ranges[j].count)) return 0;
+    }
+    return 1;
+}
 /* Linux maps each extent through one parent extent; adjacent ranges do not
  * permit a single child extent to cross their boundary. */
 static int covered(const struct md_user_namespace *n, int group, uint32_t start, uint32_t count) {
@@ -253,15 +280,7 @@ int md_user_namespace_map(struct md_user_namespace *n, int group,
     int error=md_user_namespace_map_admit(n,group,opener);
     if (error) return error;
     group=!!group;
-    if (!ranges || !count || count>MD_USER_MAP_EXTENTS) return -EINVAL;
-    for (unsigned i=0;i<count;++i) {
-        const struct md_id_extent *r=ranges+i;
-        if (!r->count || (uint64_t)r->inside+r->count>UINT32_MAX
-                || (uint64_t)r->outside+r->count>UINT32_MAX) return -EINVAL;
-        for (unsigned j=0;j<i;++j)
-            if (overlap(r->inside,r->count,ranges[j].inside,ranges[j].count)
-                    || overlap(r->outside,r->count,ranges[j].outside,ranges[j].count)) return -EINVAL;
-    }
+    if (!ranges || !count || !valid_extents(ranges,count)) return -EINVAL;
     unsigned cap=group ? CAP_SETGID : CAP_SETUID;
     int privileged=capable(opener,n->parent,cap) && capable(writer,n->parent,cap);
     if (!privileged && (count!=1 || ranges[0].count!=1 || n->page->owner!=opener->uid
@@ -326,43 +345,37 @@ static int valid_page(const struct md_user_namespace *n, unsigned depth,
     if (p->magic!=MAGIC || p->version!=VERSION || p->depth!=depth
             || p->owner==UINT32_MAX || p->group==UINT32_MAX || p->creator_setfcap>1
             || atomic_load_explicit(&p->groups_allowed,memory_order_acquire)>1
-            || !same_id(p->parent,md_user_namespace_key(parent))) return -EPROTO;
+            || !md_user_namespace_key_equal(p->parent,md_user_namespace_key(parent))) return -EPROTO;
     for (unsigned i=0;i<MD_USER_RESOURCE_COUNT;++i)
         if (md_user_namespace_limit(n,i)>INT_MAX) return -EPROTO;
     for (unsigned group=0;group<2;++group) {
         const struct id_map *m=&p->maps[group];
         unsigned count=map_count(m);
-        if (count>MD_USER_MAP_EXTENTS) return -EPROTO;
+        if (!valid_extents(m->ranges,count)) return -EPROTO;
         for (unsigned i=0;i<count;++i) {
             const struct md_id_extent *r=&m->ranges[i];
-            if (!r->count || (uint64_t)r->inside+r->count>UINT32_MAX
-                    || (uint64_t)r->outside+r->count>UINT32_MAX
-                    || !covered(parent,group,r->outside,r->count)) return -EPROTO;
-            for (unsigned j=0;j<i;++j)
-                if (overlap(r->inside,r->count,m->ranges[j].inside,m->ranges[j].count)
-                        || overlap(r->outside,r->count,m->ranges[j].outside,m->ranges[j].count)) return -EPROTO;
+            if (!covered(parent,group,r->outside,r->count)) return -EPROTO;
         }
     }
     return 0;
 }
-int md_user_namespace_import(const int *fds, unsigned count, struct md_user_namespace **out) {
+int md_user_namespace_import(int *fds, unsigned count, struct md_user_namespace **out) {
     if (!out || *out || count>MD_USER_NAMESPACE_DEPTH || (count && !fds)) return -EINVAL;
     struct md_user_namespace *parent=NULL;
-    int error=0;
-    for (unsigned i=0;!error && i<count;++i) {
-        struct stat st;
-        if (fstat(fds[i],&st)) { error=-errno; break; }
-        int seals=fcntl(fds[i],F_GET_SEALS);
-        if (!S_ISREG(st.st_mode) || st.st_size!=sizeof(struct namespace_page)
-                || seals<0 || (seals&SEALS)!=SEALS) { error=-EPROTO; break; }
-        int fd=fcntl(fds[i],F_DUPFD_CLOEXEC,3);
-        if (fd<0) { error=-errno; break; }
-        struct md_user_namespace *n=allocate(fd,0);
-        if (!n) { error=-errno; close(fd); break; }
-        error=valid_page(n,i+1,parent);
-        if (error) md_user_namespace_release(n);
-        else { n->parent=parent; parent=n; }
+    for (unsigned i=0;i<count;++i) {
+        struct md_user_namespace *n=map_page(fds[i],0);
+        int error=n ? valid_page(n,i+1,parent) : -errno;
+        if (error) {
+            md_user_namespace_release(n);
+            md_user_namespace_release(parent);
+            return error;
+        }
+        n->parent=parent; parent=n;
     }
-    if (error) md_user_namespace_release(parent); else *out=parent;
-    return error;
+    /* Until the whole chain is valid only the mappings belong to us. */
+    for (struct md_user_namespace *n=parent;n;n=n->parent) {
+        n->fd=fds[--count]; fds[count]=-1;
+    }
+    *out=parent;
+    return 0;
 }

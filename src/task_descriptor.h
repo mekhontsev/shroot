@@ -3,9 +3,9 @@
 #include <sys/types.h>
 
 /* Never substitutes the leader for a non-leader. ENOTSUP means the kernel
- * cannot address this task. thread_handle distinguishes exact-thread death
- * from flags-zero group death. The caller retains identity during acquisition. */
-int md_task_pidfd_open(pid_t, int *thread_handle);
+ * cannot address this task. The caller retains identity during acquisition.
+ * Exact liveness uses the thread-only form, never the group fallback. */
+int md_task_pidfd_open(pid_t);
 int md_task_thread_pidfd_open(pid_t);
 int md_task_descriptor_needs_export(int error);
 

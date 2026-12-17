@@ -254,37 +254,35 @@ def main():
     from benchmark_cpu import observe_suite_cpu
     build, store = Path(sys.argv[1]), sys.argv[2]
     suite = Suite(Path('build/nft-results'), build)
-    observer = Observer()
+    observer = None
     target = '/tmp/md-nft-traffic-' + suite.report['id']
     runner = [suite.runner, '--store', store, '--user', '0:0', '--network', 'routed']
-    created = False
     try:
+        observer = Observer()
         suite.upload(Path(__file__), suite.base + '/probe.py')
         suite.upload(Path(__file__).with_name('docker_network_fixture.py'),
                                suite.base + '/docker_network_fixture.py')
-        suite.command(runner + ['--', '/bin/mkdir', target], quiet=True)
-        created = True
-        with observe_suite_cpu(suite) as cpu:
-            suite.report['cpuFrequency'] = cpu
-            output = suite.command(runner + ['--bind-ro', suite.base, target, '--deadline-seconds', '180', '--',
-                                            '/usr/bin/python3', target + '/probe.py', '--guest', observer.address],
-                                   quiet=True, timeout=200)
-        reports = [line.removeprefix('NFT_TRAFFIC_REPORT ') for line in output.splitlines()
-                   if line.startswith('NFT_TRAFFIC_REPORT ')]
-        assert len(reports) == 1, output[-3000:]
-        report = json.loads(reports[0])
-        suite.report['traffic'] = report
-        assert report['passed'], report.get('failure')
+        with suite.guest_directories(runner, target, quiet=True):
+            with observe_suite_cpu(suite) as cpu:
+                suite.report['cpuFrequency'] = cpu
+                output = suite.command(runner + ['--bind-ro', suite.base, target, '--deadline-seconds', '180', '--',
+                                                '/usr/bin/python3', target + '/probe.py', '--guest', observer.address],
+                                       quiet=True, timeout=200)
+            reports = [line.removeprefix('NFT_TRAFFIC_REPORT ') for line in output.splitlines()
+                       if line.startswith('NFT_TRAFFIC_REPORT ')]
+            assert len(reports) == 1, output[-3000:]
+            report = json.loads(reports[0])
+            suite.report['traffic'] = report
+            assert report['passed'], report.get('failure')
         suite.report['passed'] = True
         print('PASS nft traffic:', ', '.join(report['checks']))
         print('TCP round-trip benchmarks:', {key: report[key] for key in ('direct', 'filtered', 'nat')})
         print('UDP addressed round-trip benchmarks:', {key: report[key] for key in ('udpDirect', 'udpFiltered', 'udpNat')})
     finally:
-        observer.close()
-        suite.report['externalChecks'] = observer.records
         try:
-            if created:
-                suite.command(runner + ['--', '/bin/rmdir', target], quiet=True)
+            if observer:
+                observer.close()
+                suite.report['externalChecks'] = observer.records
         finally:
             suite.finish()
 

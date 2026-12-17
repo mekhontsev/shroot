@@ -5,21 +5,47 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/prctl.h>
 #include <sys/select.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-static void epoll_custody(void) {
+static void native_signal_interest(int ep,int alias) {
+    sigset_t set,old;
+    sigemptyset(&set); sigaddset(&set,SIGUSR1);
+    assert(!sigprocmask(SIG_BLOCK,&set,&old));
+    int fd=signalfd(-1,&set,SFD_CLOEXEC|SFD_NONBLOCK);
+    assert(fd>=0);
+    struct epoll_event event={.events=EPOLLIN|EPOLLONESHOT,.data.u64=11},out;
+    assert(epoll_ctl(-1,EPOLL_CTL_ADD,fd,&event)<0 && errno==EBADF);
+    assert(epoll_ctl(fd,EPOLL_CTL_ADD,fd,&event)<0 && errno==EINVAL);
+    assert(!epoll_ctl(ep,EPOLL_CTL_ADD,fd,&event));
+    assert(epoll_ctl(alias,EPOLL_CTL_ADD,fd,&event)<0 && errno==EEXIST);
+    assert(!raise(SIGUSR1));
+    assert(epoll_wait(alias,&out,1,0)==1 && out.events==EPOLLIN && out.data.u64==11);
+    assert(!epoll_wait(ep,&out,1,0));
+    event.data.u64=12;
+    assert(!epoll_ctl(alias,EPOLL_CTL_MOD,fd,&event));
+    assert(epoll_wait(ep,&out,1,0)==1 && out.data.u64==12);
+    struct signalfd_siginfo info;
+    assert(read(fd,&info,sizeof(info))==sizeof(info) && info.ssi_signo==SIGUSR1);
+    assert(!epoll_ctl(ep,EPOLL_CTL_DEL,fd,NULL));
+    assert(epoll_ctl(alias,EPOLL_CTL_DEL,fd,NULL)<0 && errno==ENOENT);
+    assert(!close(fd) && !sigprocmask(SIG_SETMASK,&old,NULL));
+}
+static void epoll_custody(int signal_interest) {
     int fd=eventfd(1,EFD_CLOEXEC|EFD_NONBLOCK),ep=epoll_create1(EPOLL_CLOEXEC);
     assert(fd>=0 && ep>=0);
     int duplicate=fcntl(ep,F_DUPFD_CLOEXEC,0); assert(duplicate>=0);
@@ -48,6 +74,11 @@ static void epoll_custody(void) {
     header->cmsg_len=CMSG_LEN(2*sizeof(int));
     int *rights=(void *)CMSG_DATA(header); rights[0]=ep; rights[1]=duplicate;
     assert(sendmsg(pair[0],&message,MSG_NOSIGNAL)==1);
+    /* The sender's aliases are now native-only, even before receipt. */
+    eventfd_t value;
+    assert(!eventfd_read(fd,&value) && value==1);
+    if (signal_interest) native_signal_interest(ep,duplicate);
+    assert(!eventfd_write(fd,1));
     assert(!close(ep) && !close(duplicate));
     assert(recvmsg(pair[1],&message,MSG_CMSG_CLOEXEC)==1
         && !(message.msg_flags&(MSG_TRUNC|MSG_CTRUNC)));
@@ -61,8 +92,30 @@ static void epoll_custody(void) {
     }
     assert(!epoll_ctl(rights[0],EPOLL_CTL_DEL,fd,NULL));
     assert(!epoll_wait(rights[1],&out,1,0));
+    if (signal_interest) native_signal_interest(rights[0],rights[1]);
     close(rights[0]); close(rights[1]); close(pair[0]); close(pair[1]); close(fd);
     puts("PASS native epoll custody: dup/fork and queued rights after sender aliases close");
+}
+static void restored_signal_interest(int native) {
+    sigset_t set,old;
+    sigemptyset(&set); sigaddset(&set,SIGSYS);
+    assert(!sigprocmask(SIG_BLOCK,&set,&old));
+    int fd=signalfd(-1,&set,SFD_NONBLOCK|SFD_CLOEXEC);
+    assert(fd>=0 && fd<FD_SETSIZE && !raise(SIGSYS));
+    /* A native-only vector must not certify the table while a provider
+     * exists. A subsequent call at the same site selects that provider. */
+    int numbers[]={native,native,fd};
+    for (unsigned i=0;i<sizeof(numbers)/sizeof(*numbers);++i) {
+        int n=numbers[i];
+        struct timespec zero={0};
+        struct pollfd item={n,POLLIN,0};
+        assert(syscall(SYS_ppoll,&item,1,&zero,NULL,8)==1 && item.revents==POLLIN);
+        fd_set read; FD_ZERO(&read); FD_SET(n,&read);
+        assert(syscall(SYS_pselect6,n+1,&read,NULL,NULL,&zero,NULL)==1 && FD_ISSET(n,&read));
+    }
+    struct signalfd_siginfo info;
+    assert(read(fd,&info,sizeof(info))==sizeof(info) && info.ssi_signo==SIGSYS);
+    assert(!close(fd) && !sigprocmask(SIG_SETMASK,&old,NULL));
 }
 static void sandbox(void) {
     struct sock_filter filter[]={
@@ -78,13 +131,17 @@ static void sandbox(void) {
 }
 int main(int argc,char **argv) {
     assert(argc==2);
-    int filtered=atoi(argv[1]);
+    if (!strcmp(argv[1],"custody")) { epoll_custody(1); return 0; }
+    int post=!strncmp(argv[1],"post-",5);
+    const char *mode=argv[1]+(post ? 5 : 0);
+    assert(!strcmp(mode,"0") || !strcmp(mode,"1"));
+    int filtered=atoi(mode);
     int ep=epoll_create1(EPOLL_CLOEXEC),fd=eventfd(1,EFD_CLOEXEC|EFD_NONBLOCK);
     assert(ep>=0 && fd>=0 && fd<FD_SETSIZE);
     struct epoll_event event={.events=EPOLLIN,.data.u64=UINT64_C(0x1020304050607080)},out;
     assert(!epoll_ctl(ep,EPOLL_CTL_ADD,fd,&event));
     if (filtered) sandbox();
-    epoll_custody();
+    epoll_custody(post);
     int pwait2=1;
     struct timespec start,end; assert(!clock_gettime(CLOCK_MONOTONIC,&start));
     for (unsigned i=0;i<10000;++i) {
@@ -105,6 +162,7 @@ int main(int argc,char **argv) {
         assert(syscall(SYS_pselect6,fd+1,&read,NULL,NULL,&zero,NULL)==1 && FD_ISSET(fd,&read));
     }
     assert(!clock_gettime(CLOCK_MONOTONIC,&end));
+    if (post) restored_signal_interest(fd);
     close(fd); close(ep);
     uint64_t ns=(end.tv_sec-start.tv_sec)*UINT64_C(1000000000)+end.tv_nsec-start.tv_nsec;
     printf("PASS native wait fast paths filtered=%d iterations=10000 epoll_pwait2=%s elapsedNs=%llu\n",

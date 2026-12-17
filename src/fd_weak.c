@@ -13,7 +13,8 @@ struct md_fd_weak {
 };
 void md_fd_weak_release(struct md_fd_weak *w) {
     if (!w || atomic_fetch_sub_explicit(&w->references,1,memory_order_acq_rel)!=1) return;
-    close(w->wake); pthread_mutex_destroy(&w->lock); free(w);
+    if (w->wake>=0) close(w->wake);
+    pthread_mutex_destroy(&w->lock); free(w);
 }
 struct md_fd_weak *md_fd_weak_observe(struct md_fd_object *object) {
     if (!object) { errno=EINVAL; return NULL; }
@@ -23,10 +24,7 @@ struct md_fd_weak *md_fd_weak_observe(struct md_fd_object *object) {
         if (!next) return NULL;
         int error=pthread_mutex_init(&next->lock,NULL);
         if (error) { free(next); errno=error; return NULL; }
-        next->wake=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
-        if (next->wake<0) {
-            int saved=errno; pthread_mutex_destroy(&next->lock); free(next); errno=saved; return NULL;
-        }
+        next->wake=-1;
         atomic_init(&next->references,1); next->object=object;
         if (atomic_compare_exchange_strong_explicit(&object->weak,&w,next,memory_order_acq_rel,memory_order_acquire))
             w=next;
@@ -50,13 +48,22 @@ int md_fd_weak_expired(struct md_fd_weak *w) {
     pthread_mutex_unlock(&w->lock);
     return expired;
 }
-int md_fd_weak_descriptor(const struct md_fd_weak *w) { return w ? w->wake : -1; }
+int md_fd_weak_descriptor(struct md_fd_weak *w) {
+    if (!w) { errno=EINVAL; return -1; }
+    pthread_mutex_lock(&w->lock);
+    /* Serialize the first subscription with retirement. A late subscriber
+     * starts readable, even after a previous attempt ran out of descriptors. */
+    if (w->wake<0) w->wake=eventfd(!w->object,EFD_CLOEXEC|EFD_NONBLOCK);
+    int fd=w->wake;
+    pthread_mutex_unlock(&w->lock);
+    return fd;
+}
 void md_fd_weak_retire(struct md_fd_weak *w) {
     pthread_mutex_lock(&w->lock);
     w->object=NULL;
     /* This private eventfd remains owned by the object's weak reference until
      * after publication. Consumers duplicate but never close or drain it. */
-    md_event_signal(w->wake);
+    if (w->wake>=0) md_event_signal(w->wake);
     pthread_mutex_unlock(&w->lock);
     md_fd_weak_release(w);
 }

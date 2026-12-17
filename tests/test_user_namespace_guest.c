@@ -183,6 +183,7 @@ static void parent_mapping(void) {
     int ready[2], release[2]; assert(!pipe(ready) && !pipe(release));
     pid_t child=fork(); assert(child>=0);
     if (!child) {
+        assert(!close(ready[0]) && !close(release[1]));
         assert(!unshare(CLONE_NEWUSER));
         assert(getuid()==65534);
         assert(write(ready[1],"r",1)==1);
@@ -192,6 +193,7 @@ static void parent_mapping(void) {
         assert(!getuid() && !getgid());
         _exit(0);
     }
+    assert(!close(ready[1]) && !close(release[0]));
     char byte, path[128];
     /* EVENT_WAIT: child completed unshare; no timed settling delay. */
     assert(read(ready[0],&byte,1)==1);
@@ -216,7 +218,7 @@ static void parent_mapping(void) {
             before.st_uid,after.st_uid);
     assert(!result && before.st_ino==after.st_ino && !after.st_uid);
     assert(!close(fd));
-    assert(!close(ready[0]) && !close(ready[1]) && !close(release[0]) && !close(release[1]));
+    assert(!close(ready[0]) && !close(release[1]));
 }
 static void receive_proc(void) {
     for (unsigned protected=0;protected<2;++protected) {
@@ -237,7 +239,7 @@ static void receive_proc(void) {
             struct cmsghdr *header=CMSG_FIRSTHDR(&msg);
             assert(header && header->cmsg_level==SOL_SOCKET && header->cmsg_type==SCM_RIGHTS);
             int fd; memcpy(&fd,CMSG_DATA(header),sizeof(fd));
-            assert(fd>100 && (fcntl(fd,F_GETFD)&FD_CLOEXEC));
+            assert(fd>100 && fcntl(fd,F_GETFD)==FD_CLOEXEC);
             char text[64]; assert(read(fd,text,7)==7 && !memcmp(text,"       ",7));
             assert(pread(fd,text,sizeof(text),0)==33 && !memcmp(text,"         0          0 4294967295\n",33));
             assert(write(fd,"x",1)<0 && errno==EBADF);

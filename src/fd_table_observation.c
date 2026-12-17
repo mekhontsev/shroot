@@ -3,6 +3,7 @@
 #include "task_descriptor.h"
 #include "task_status.h"
 #include "directory_record.h"
+#include "path_number.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <stddef.h>
@@ -50,13 +51,8 @@ int md_fd_range_archive_page(struct md_fd_range_archive **owner,unsigned action,
 
 static int entry_number(const char *name) {
     if (!strcmp(name,".") || !strcmp(name,"..")) return -1;
-    unsigned value=0;
-    if (!*name) return -EPROTO;
-    for (;*name;++name) {
-        if (*name<'0' || *name>'9' || value>((unsigned)INT_MAX-(*name-'0'))/10) return -EPROTO;
-        value=value*10+(*name-'0');
-    }
-    return md_fd_number_possible(value) ? (int)value : -EPROTO;
+    int value=md_path_number(name,NULL);
+    return value>=0 && md_fd_number_possible((unsigned)value) ? value : -EPROTO;
 }
 static int64_t range_page(int directory,unsigned first,unsigned last,int64_t cursor,struct md_fd_range_page *page) {
     if (cursor && lseek(directory,cursor,SEEK_SET)<0) return -errno;

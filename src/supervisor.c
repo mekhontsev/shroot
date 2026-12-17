@@ -4,7 +4,6 @@
 #endif
 #include "cgroup.h"
 #include "launch_resources.h"
-#include "descriptor_inode.h"
 #include "elf_admission.h"
 #include "event_signal.h"
 #include "event_wait.h"
@@ -26,7 +25,6 @@
 #include "guest_domain.h"
 #include "guest_execution.h"
 #include "guest_identity.h"
-#include "guest_user.h"
 #include "host_identity.h"
 #include "inode_internal.h"
 #include "inode_store.h"
@@ -55,6 +53,7 @@
 #include "profile.h"
 #include "queue_signal.h"
 #include "raw.h"
+#include "path_number.h"
 #include "resource_order.h"
 #include "seccomp_policy.h"
 #include "signal_actions.h"
@@ -114,6 +113,7 @@ unsigned live, total, images, signals, copy_faults, fstat_failures;
 unsigned calls;
 struct denial denials[64];
 int result, signal_fd;
+int shm_residency_fd=-1;
 static int entry_wake_fd=-1;
 int listener = -1;
 static struct {
@@ -492,18 +492,14 @@ static void cancellation_expired(void) {
 
 static void drain(void) {
     struct signalfd_siginfo signals[8];
-    ssize_t bytes;
-    do { bytes=read(signal_fd,signals,sizeof(signals)); } while (bytes<0 && errno==EINTR);
-    if (bytes<0 && errno==EAGAIN) return;
-    CHECK(bytes>0 && bytes%(ssize_t)sizeof(*signals)==0);
-    /* Bounded level-triggered dispatch: remaining signals keep the FD ready.
-     * Do not append an empty read to every successful notification batch. */
-    for (size_t i=0;i<(size_t)bytes/sizeof(*signals);i++) {
-        struct signalfd_siginfo info=signals[i];
-        if (info.ssi_signo == SIGCHLD) md_task_wait_sigchld(&task_wait,(pid_t)info.ssi_pid);
+    int count=md_process_signal_batch(signal_fd,signals,sizeof(signals)/sizeof(*signals));
+    if (count<0) { errno=-count; CHECK(0); }
+    for (int i=0;i<count;i++) {
+        unsigned signo=signals[i].ssi_signo;
+        if (signo == SIGCHLD) md_task_wait_sigchld(&task_wait,(pid_t)signals[i].ssi_pid);
         else if (!cancelling) {
-            SUPERVISOR_TRACE("PROBE cancelled signal=%u\n", info.ssi_signo);
-            cancel_tree(128 + info.ssi_signo);
+            SUPERVISOR_TRACE("PROBE cancelled signal=%u\n",signo);
+            cancel_tree(128 + signo);
         }
     }
 }
@@ -753,8 +749,14 @@ static void supervisor_sigsys(int signal,siginfo_t *info,void *context) {
 }
 
 int main(int argc, char **argv) {
+    /* A private service descriptor may later occupy a closed standard slot. */
+    int inherited_flags[3];
+    for (int fd=0;fd<3;++fd) {
+        inherited_flags[fd]=fcntl(fd,F_GETFD);
+        CHECK(inherited_flags[fd]>=0 || errno==EBADF);
+    }
 #ifdef MD_KERNEL_TESTING
-    int kernel_profile=md_test_kernel_profile_prepare(argc,argv);
+    int kernel_profile=md_test_kernel_profile_prepare(argc,argv,0);
 #endif
     native_uid=getuid();
     CHECK(argc >= 2 && md_launch_identity(native_uid, geteuid(), getgid(), getegid()));
@@ -769,9 +771,14 @@ int main(int argc, char **argv) {
     while (argument < argc) {
         if (!strcmp(argv[argument], "--diagnostics")) diagnostics = 1;
         else if (!strcmp(argv[argument], "--diagnostics=signals")) signal_diagnostics = 1;
-        else if (!strcmp(argv[argument], "--owner-fd")) {
+        else if (!strcmp(argv[argument], "--owner-fd") || !strcmp(argv[argument],"--residency-fd")) {
+            int residency=!strcmp(argv[argument],"--residency-fd");
             CHECK(argument + 1 < argc);
             CHECK(!md_owner_fds_add(&owners, argv[++argument]));
+            if (residency) {
+                CHECK(shm_residency_fd<0);
+                shm_residency_fd=md_owner_fd(argv[argument]);
+            }
             CHECK(!fcntl(md_owner_fd(argv[argument]), F_SETFD, FD_CLOEXEC));
         }
         else if (!strcmp(argv[argument], "--statistics")) {
@@ -875,19 +882,8 @@ int main(int argc, char **argv) {
         }
     }
     if (selected_groups) {
-        const char *p = selected_groups;
-        uint32_t *groups = malloc(MD_IDENTITY_GROUPS_MAX * sizeof(*groups)); CHECK(groups);
-        unsigned count = 0;
-        while (*p) {
-            CHECK(count < MD_IDENTITY_GROUPS_MAX && *p >= '0' && *p <= '9');
-            uint64_t value = 0;
-            do { value = value * 10 + (unsigned)(*p++ - '0'); CHECK(value < UINT32_MAX); }
-            while (*p >= '0' && *p <= '9');
-            groups[count++] = (uint32_t)value;
-            if (*p) { CHECK(*p++ == ',' && *p); }
-        }
-        CHECK(!md_identity_groups(&launch_identity, groups, count));
-        free(groups);
+        int error=md_guest_groups_parse(&launch_identity,selected_groups);
+        if (error) { errno=-error; perror("Shroot supplementary groups"); return 125; }
     }
     int inherited_no_new_privs = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
     CHECK(inherited_no_new_privs >= 0);
@@ -947,7 +943,13 @@ int main(int argc, char **argv) {
         /* EVENT_WAIT: supervisor's attach acknowledgement; the outer timeout cancels. */
         CHECK(read(channel[1], &byte, 1) == 1 && byte == 'g');
         CHECK(!fcntl(channel[1],F_SETFD,0));
-        execv(argv[argument], argv + argument); _exit(127);
+        char **boot=argv+argument;
+        if (store && machine_entry_admitted()) {
+            /* The initial filter precedes READY. Reuse a consumed supervisor
+             * argument in this child; never consult the guest env on exec. */
+            boot[-1]=boot[0]; boot[0]="--observe-code-writes"; --boot;
+        }
+        execv(boot[0],boot); _exit(127);
     }
     /* Service descriptors aggregate the whole tree. The forked guest and its
      * logical initial limits retain the caller's original soft ceiling. */
@@ -1028,33 +1030,20 @@ int main(int argc, char **argv) {
     /* The launcher's standard streams are already shared with the stopped
      * child. Pin only their identity, so later dumpability/filter changes do
      * not require exporting them merely to inspect metadata. */
+    struct md_fd_input inputs[3]={0};
     for (int fd=0;fd<3;++fd) {
-        int flags=fcntl(fd,F_GETFD);
-        if (flags<0) { CHECK(errno==EBADF); continue; }
-        struct md_fd_object *pin=md_fd_native_pin_new(fd,&thread(leader)->identity);
-        if (!pin) {
-            SUPERVISOR_TRACE("PROBE inherited-fd pin=%d error=%d\n",fd,errno);
+        if (inherited_flags[fd]<0) continue;
+        int error=md_fd_input_capture(fd,&thread(leader)->identity,inputs,(unsigned)fd);
+        if (error) {
+            SUPERVISOR_TRACE("PROBE inherited-fd pin=%d error=%d\n",fd,-error);
             continue;
         }
-        if (md_descriptor_inode_is(pin)) {
-            struct stat current;
-            CHECK(!fstat(md_fd_native_pin_descriptor(pin),&current));
-            for (int previous=0;previous<fd;++previous) {
-                struct md_fd_object *other=md_fd_origins_object(thread(leader)->resources.files,previous,NULL);
-                struct stat prior;
-                int descriptor=md_fd_native_pin_descriptor(other);
-                if (descriptor>=0 && md_descriptor_inode_is(other) && !fstat(descriptor,&prior)
-                        && current.st_dev==prior.st_dev && current.st_ino==prior.st_ino) {
-                    md_fd_object_release(pin); pin=other; break;
-                }
-                md_fd_object_release(other);
-            }
-        }
+        unsigned flags=(unsigned)inherited_flags[fd];
         struct md_fd_origin_update update={0};
-        CHECK(!md_fd_origins_prepare_object(thread(leader)->resources.files,pin,(unsigned)flags,&update));
-        md_fd_origins_adopt(&update,fd,(unsigned)flags);
-        md_fd_object_release(pin);
+        CHECK(!md_fd_origins_prepare_object(thread(leader)->resources.files,inputs[fd].pin,flags,&update));
+        md_fd_origins_adopt(&update,fd,flags);
     }
+    for (int fd=0;fd<3;++fd) md_fd_object_release(inputs[fd].pin);
     thread(leader)->resources.process=md_process_member_new(&thread(leader)->identity,&limits);
     CHECK(thread(leader)->resources.process);
     network_error=md_network_launch_open(&network_profile,launch_identity.user_namespace,&launch_network);

@@ -30,96 +30,100 @@
 static int process_limit_capture(struct thread *t,struct thread *target);
 
 void identity_discard(struct thread *t) {
+    if (!t->identity_transfer.groups) return;
     free(t->identity_transfer.groups);
     memset(&t->identity_transfer,0,sizeof(t->identity_transfer));
 }
 
-static int process_limit_apply(struct thread *t,const struct rlimit *next,struct rlimit *old) {
-    pid_t pid=t->execution.request.nr==SYS_prlimit64 ? (pid_t)t->execution.request.args[0] : 0;
-    if (pid) pid=native_pid(t,pid);
-    else pid=t->pid;
-    struct thread *target=find_thread(pid);
+struct identity_subject {
+    pid_t pid;
+    struct thread *live;
+    const struct md_identity *identity;
+    struct md_process_member *process;
+};
+
+/* Borrow only for this supervisor turn. A native wait may already have
+ * reaped a child whose sender identity is retained for SIGCHLD. */
+static struct identity_subject identity_subject(struct thread *t,pid_t visible) {
+    pid_t pid=visible ? native_pid(t,visible) : t->pid;
+    struct thread *live=pid==t->pid ? t : find_thread(pid);
+    if (live) {
+        if (!live->born) return (struct identity_subject){0};
+        return (struct identity_subject){pid,live,&live->identity,live->resources.process};
+    }
     struct md_task_retired_view retired=md_task_registry_retired(tasks,pid);
-    const struct md_identity *id=target ? &target->identity : retired.identity;
-    if (!id) return -ESRCH;
-    unsigned resource=t->execution.request.args[t->execution.request.nr==SYS_prlimit64 ? 1 : 0];
-    int error=md_process_limit(target ? target->resources.process : retired.process,
-        &t->identity,id,target && target->tgid==t->tgid,resource,next,old,pid);
+    if (!retired.identity || pid_gone(pid)) return (struct identity_subject){0};
+    return (struct identity_subject){pid,NULL,retired.identity,retired.process};
+}
+
+static unsigned limit_resource(const struct seccomp_data *call) {
+    return call->args[call->nr==SYS_prlimit64 ? 1 : 0];
+}
+
+static int process_limit_apply(struct thread *t,const struct rlimit *next,struct rlimit *old) {
+    const struct seccomp_data *call=&t->execution.request;
+    struct identity_subject subject=identity_subject(t,call->nr==SYS_prlimit64 ? (pid_t)call->args[0] : 0);
+    if (!subject.identity) return -ESRCH;
+    struct thread *target=subject.live;
+    unsigned resource=limit_resource(call);
+    int error=md_process_limit(subject.process,&t->identity,subject.identity,
+        target && target->tgid==t->tgid,resource,next,old,subject.pid);
     if (target && !next && resource<RLIM_NLIMITS && resource!=RLIMIT_NOFILE && resource!=RLIMIT_NPROC
             && (error==-EACCES || error==-EPERM)
-            && !md_process_limit_access(&t->identity,id,target->tgid==t->tgid))
+            && !md_process_limit_access(&t->identity,subject.identity,target->tgid==t->tgid))
         error=process_limit_capture(t,target);
     return error;
 }
 
-static long identity_groups(struct thread *t,unsigned operation,unsigned long offset,
-        union md_identity_transfer *p) {
+static long identity_groups(struct thread *t,int query,unsigned long offset,union md_identity_transfer *p) {
     const struct seccomp_data *call=&t->execution.request;
     int setting=call->nr==SYS_setgroups;
     unsigned count=setting ? (unsigned)call->args[0] : md_identity_group_count(&t->identity);
-    if (setting && (!md_identity_capable(&t->identity,CAP_SETGID)
-            || !md_user_namespace_may_setgroups(t->identity.user_namespace))) return -EPERM;
-    if ((int)call->args[0]<0 || (setting && count>MD_IDENTITY_GROUPS_MAX)
-            || (!setting && call->args[0] && (unsigned)call->args[0]<count)) return -EINVAL;
-    if (operation==MD_IDENTITY_PREPARE && !offset) {
-        identity_discard(t);
-        if (setting && count) {
-            t->identity_transfer.groups=malloc((size_t)count*sizeof(uint32_t));
-            if (!t->identity_transfer.groups) return -ENOMEM;
-        }
-        t->identity_transfer.count=count;
-        return count;
+    int initial_read=!setting && !offset;
+    if (offset>=count || query!=initial_read) return -EINVAL;
+    unsigned n=md_identity_group_chunk(count-(unsigned)offset);
+    if (!setting) {
+        const uint32_t *ids=md_identity_group_data(&t->identity)+offset;
+        if (!t->identity.user_namespace) memcpy(p->words,ids,n*sizeof(*ids));
+        else for (unsigned i=0;i<n;++i) p->words[i]=md_identity_visible_id(&t->identity,1,ids[i]);
+        return query ? (long)count : 0;
     }
-    if (count!=t->identity_transfer.count) return -EINVAL;
-    if (operation==MD_IDENTITY_COMMIT && setting && !offset) {
-        if (t->identity_transfer.copied!=count) return -EINVAL;
-        return md_identity_setgroups(&t->identity,t->identity_transfer.groups,count);
+    if (count==n) return md_identity_setgroups(&t->identity,p->words,count);
+    /* Only a list spanning several transfers needs intermediate storage.
+     * A failed copy releases the prefix without changing the task's groups. */
+    struct supervisor_identity_transfer *transfer=&t->identity_transfer;
+    if (offset!=transfer->copied || count>MD_IDENTITY_GROUPS_MAX) return -EINVAL;
+    if (!offset) {
+        transfer->groups=malloc((size_t)count*sizeof(uint32_t));
+        if (!transfer->groups) return -ENOMEM;
     }
-    if (operation!=MD_IDENTITY_TRANSFER || offset>=count) return -EINVAL;
-    unsigned n=count-(unsigned)offset;
-    if (n>MD_IDENTITY_TRANSFER_WORDS) n=MD_IDENTITY_TRANSFER_WORDS;
-    if (setting) {
-        if (!t->identity_transfer.groups || offset!=t->identity_transfer.copied) return -EINVAL;
-        memcpy(t->identity_transfer.groups+offset,p->words,n*sizeof(uint32_t));
-        t->identity_transfer.copied+=n;
-    } else for (unsigned i=0;i<n;++i)
-        p->words[i]=md_identity_visible_id(&t->identity,1,md_identity_group_data(&t->identity)[offset+i]);
-    return 0;
+    memcpy(transfer->groups+offset,p->words,n*sizeof(uint32_t));
+    transfer->copied+=n;
+    return transfer->copied==count ? md_identity_setgroups(&t->identity,transfer->groups,count) : 0;
 }
 
-static long identity_capabilities(struct thread *t,unsigned operation,union md_identity_transfer *p) {
-    uint32_t version=p->capabilities.version;
-    unsigned words=version==_LINUX_CAPABILITY_VERSION_1 ? 1
-        : version==_LINUX_CAPABILITY_VERSION_2 || version==_LINUX_CAPABILITY_VERSION_3 ? 2 : 0;
+static long identity_capabilities(struct thread *t,int query,uint32_t version,int pid,
+        union md_identity_transfer *p) {
+    unsigned words=md_identity_cap_words(version);
     if (!words) return -EINVAL;
-    int setting=t->execution.request.nr==SYS_capset;
-    int pid=p->capabilities.pid;
-    if (pid>0 && t->resources.pid) {
-        pid=native_pid(t,pid);
-        if (!pid) return -ESRCH;
+    if (t->execution.request.nr==SYS_capset) {
+        if (pid && pid!=process_self(t,SYS_gettid)) return -EPERM;
+        if (query) return 0;
+        struct __user_cap_data_struct lo=p->caps[0],hi={0};
+        if (words==2) hi=p->caps[1];
+        return md_identity_capset(&t->identity,lo.permitted|((uint64_t)hi.permitted<<32),
+            lo.effective|((uint64_t)hi.effective<<32),lo.inheritable|((uint64_t)hi.inheritable<<32));
     }
-    if (setting && pid && pid!=t->pid) return -EPERM;
-    if (operation==MD_IDENTITY_COMMIT && setting) {
-        uint32_t v[6]={0};
-        memcpy(v,p->capabilities.data,words*3*sizeof(uint32_t));
-        return md_identity_capset(&t->identity,v[1]|((uint64_t)v[4]<<32),
-            v[0]|((uint64_t)v[3]<<32),v[2]|((uint64_t)v[5]<<32));
+    if (!query || pid<0) return -EINVAL;
+    struct identity_subject subject=identity_subject(t,pid);
+    if (!subject.identity) return -ESRCH;
+    const struct md_capabilities *caps=&subject.identity->caps;
+    for (unsigned i=0;i<words;++i) {
+        p->caps[i].effective=caps->effective>>(32*i);
+        p->caps[i].permitted=caps->permitted>>(32*i);
+        p->caps[i].inheritable=caps->inheritable>>(32*i);
     }
-    if (operation!=MD_IDENTITY_PREPARE) return -EINVAL;
-    struct md_task_snapshot snapshot={0};
-    const struct md_identity *id=&t->identity;
-    int error=0;
-    if (pid && pid!=t->pid) {
-        error=md_task_registry_read(tasks,pid,0,&snapshot);
-        id=&snapshot.identity;
-    }
-    if (!error && !setting) for (unsigned i=0;i<words;++i) {
-        p->capabilities.data[i*3]=id->caps.effective>>(32*i);
-        p->capabilities.data[i*3+1]=id->caps.permitted>>(32*i);
-        p->capabilities.data[i*3+2]=id->caps.inheritable>>(32*i);
-    }
-    md_task_snapshot_release(&snapshot);
-    return error;
+    return 0;
 }
 
 void identity_buffer_control(struct thread *t,const struct supervisor_control_request *control) {
@@ -130,38 +134,41 @@ void identity_buffer_control(struct thread *t,const struct supervisor_control_re
             && md_identity_transfer_call(call->nr) && !md_buffer_span(&t->fs.buffer,&span)
             && span.size>=sizeof(union md_identity_transfer)) {
         union md_identity_transfer *p=span.data;
-        unsigned operation=control->args[0];
-        unsigned long offset=control->args[1];
+        int query=control->command==MD_BUFFER_IDENTITY_QUERY;
         long nr=call->nr;
-        if (nr==SYS_getgroups || nr==SYS_setgroups) result=identity_groups(t,operation,offset,p);
-        else if (offset) result=-EINVAL;
-        else if (nr==SYS_capget || nr==SYS_capset) result=identity_capabilities(t,operation,p);
-        else if ((nr==SYS_getresuid || nr==SYS_getresgid) && operation==MD_IDENTITY_PREPARE) {
+        if (nr==SYS_capget || nr==SYS_capset)
+            result=identity_capabilities(t,query,control->args[0],(int)control->args[1],p);
+        else if (control->args[1]) result=-EINVAL;
+        else if (nr==SYS_getgroups || nr==SYS_setgroups)
+            result=identity_groups(t,query,control->args[0],p);
+        else if (control->args[0]) result=-EINVAL;
+        else if ((nr==SYS_getresuid || nr==SYS_getresgid) && query) {
             int group=nr==SYS_getresgid;
             const struct md_identity_ids *ids=group ? &t->identity.gid : &t->identity.uid;
             p->words[0]=md_identity_visible_id(&t->identity,group,ids->real);
             p->words[1]=md_identity_visible_id(&t->identity,group,ids->effective);
             p->words[2]=md_identity_visible_id(&t->identity,group,ids->saved);
             result=0;
-        } else if ((nr==SYS_getrlimit || nr==SYS_setrlimit || nr==SYS_prlimit64)
-                && operation==MD_IDENTITY_COMMIT) {
-            struct rlimit next=p->limit,old;
-            result=process_limit_apply(t,nr==SYS_setrlimit || (nr==SYS_prlimit64 && call->args[2]) ? &next : NULL,&old);
-            if (result==MD_OPERATION_PENDING) return;
-            if (!result) p->limit=old;
+        } else if (md_identity_limit_call(nr)) {
+            int writing=md_identity_limit_write(nr,call->args[2]);
+            if (writing!=query) {
+                struct rlimit next,old;
+                if (writing) next=p->limit;
+                result=process_limit_apply(t,writing ? &next : NULL,&old);
+                if (result==MD_OPERATION_PENDING) return;
+                if (!result) p->limit=old;
+            }
         }
     }
     buffer_reply(t,result); adapter_progress();
 }
 
 int process_limit_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r) {
-    if (call->instruction_pointer == RAW_GATE) return 0;
-    long nr=call->nr;
-    unsigned resource=call->args[nr==SYS_prlimit64 ? 1 : 0];
-    if (t->phase==IDLE && t->ready
-            && (nr==SYS_prlimit64 || nr==SYS_getrlimit || nr==SYS_setrlimit)
-            && (resource==RLIMIT_NPROC || resource==RLIMIT_NOFILE
-                || (nr==SYS_prlimit64 && call->args[0] && !call->args[2]))) {
+    if (!md_identity_limit_call(call->nr) || call->instruction_pointer==RAW_GATE
+            || t->phase!=IDLE || !t->ready) return 0;
+    unsigned resource=limit_resource(call);
+    if (resource==RLIMIT_NPROC || resource==RLIMIT_NOFILE
+            || (call->nr==SYS_prlimit64 && (pid_t)call->args[0] && !call->args[2])) {
         execution_begin(t,call,r,"process-limit-transfer"); return 1;
     }
     return 0;
@@ -187,31 +194,45 @@ static long guest_auxv(const struct thread *t,const struct seccomp_data *call) {
 int identity_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r, unsigned long cookie) {
     if (call->instruction_pointer == RAW_GATE) return 0;
     long nr = call->nr, value;
-    if (t->entered && t->image.process_image && nr==SYS_prctl && (int)call->args[0]==MD_PR_GET_AUXV) {
-        return_value(t,r,guest_auxv(t,call)); return 1;
-    }
-    if (t->entered && nr==SYS_prctl && call->args[0]==PR_GET_SECCOMP) {
-        return_value(t,r,t->seccomp.guest_filter_count ? SECCOMP_MODE_FILTER : 0); return 1;
-    }
-    if (nr==SYS_prctl && ((int)call->args[0]==PR_GET_DUMPABLE || (int)call->args[0]==PR_SET_DUMPABLE)) {
-        value=(int)call->args[0]==PR_GET_DUMPABLE ? md_process_dumpable(t->resources.access)
-            : md_process_set_dumpable(t->resources.access,call->args[1]);
+    if (nr==SYS_prctl) {
+        int op=(int)call->args[0];
+        switch (op) {
+        case MD_PR_GET_AUXV:
+            if (!t->entered || !t->image.process_image) return 0;
+            value=guest_auxv(t,call); break;
+        case PR_GET_SECCOMP:
+            if (!t->entered) return 0;
+            value=t->seccomp.guest_filter_count ? SECCOMP_MODE_FILTER : 0; break;
+        case PR_GET_DUMPABLE: value=md_process_dumpable(t->resources.access); break;
+        case PR_SET_DUMPABLE: value=md_process_set_dumpable(t->resources.access,call->args[1]); break;
+        case PR_GET_NO_NEW_PRIVS: case PR_SET_NO_NEW_PRIVS:
+            CHECK(t->phase==IDLE && t->ready);
+            if (call->args[2] || call->args[3] || call->args[4]) value=-EINVAL;
+            else if (op==PR_GET_NO_NEW_PRIVS) value=call->args[1] ? -EINVAL : (long)t->identity.no_new_privs;
+            else value=md_identity_no_new_privs(&t->identity,call->args[1]);
+            break;
+        default: {
+            unsigned long args[4]={call->args[1],call->args[2],call->args[3],call->args[4]};
+            value=md_identity_cap_prctl(&t->identity,op,args);
+            if (value==-ENOTSUP) return 0;
+            break;
+        }
+        }
         return_value(t,r,value); return 1;
-    }
-    if (nr == SYS_prctl) {
-        unsigned long args[4] = {call->args[1], call->args[2], call->args[3], call->args[4]};
-        value = md_identity_cap_prctl(&t->identity, call->args[0], args);
-        if (value != -ENOTSUP) { return_value(t, r, value); return 1; }
-    }
-    if (nr == SYS_prctl && (call->args[0] == PR_GET_NO_NEW_PRIVS || call->args[0] == PR_SET_NO_NEW_PRIVS)) {
-        CHECK(t->phase == IDLE && t->ready);
-        if (call->args[2] || call->args[3] || call->args[4]) value = -EINVAL;
-        else if (call->args[0] == PR_GET_NO_NEW_PRIVS) value = call->args[1] ? -EINVAL : t->identity.no_new_privs;
-        else value = md_identity_no_new_privs(&t->identity, call->args[1]);
-        return_value(t, r, value); return 1;
     }
     if (cookie != MD_INTERCEPT_IDENTITY) return 0;
     CHECK(t->ready && t->phase == IDLE);
+    if (nr==SYS_getgroups) {
+        int size=(int)call->args[0];
+        int count=(int)md_identity_group_count(&t->identity);
+        if (size && size<count) { return_value(t,r,-EINVAL); return 1; }
+        if (!size || !count) { return_value(t,r,count); return 1; }
+    } else if (nr==SYS_setgroups) {
+        unsigned count=(unsigned)call->args[0];
+        int error=count ? md_identity_setgroups_allowed(&t->identity,count)
+            : md_identity_setgroups(&t->identity,NULL,0);
+        if (error || !count) { return_value(t,r,error); return 1; }
+    }
     if (md_identity_transfer_call(nr)) { execution_begin(t,call,r,"identity-transfer"); return 1; }
     switch (nr) {
     case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid:
@@ -243,7 +264,7 @@ static int process_limit_capture_allowed(struct thread *caller,struct thread *ta
 
 static void process_limit_captured(struct thread *t,struct md_task_helper_result result) {
     struct rlimit value;
-    unsigned resource=t->execution.request.args[t->execution.request.nr==SYS_prlimit64 ? 1 : 0];
+    unsigned resource=limit_resource(&t->execution.request);
     int error=(int)result.value;
     if (!error) error=(int)md_task_limit_fd(result.descriptor,resource,&value);
     if (result.descriptor>=0) close(result.descriptor);

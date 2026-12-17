@@ -3,7 +3,6 @@
 #include "inode_internal.h"
 #include "inode_overlay.h"
 #include "inode_leaf.h"
-#include "inode_native.h"
 #include "host_open.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -17,20 +16,9 @@ int md_inode_temporary(struct md_inode_store *s) {
     return (int)md_host_temporary(s->objects,".",0600);
 }
 
-int md_inode_object_id(struct md_inode_store *s, int fd, char out[33]) {
-    if (!out) return -EFAULT;
-    int r = mdi_begin(s, 0);
-    if (r) return r;
-    struct mdi_node node;
-    r = mdi_fd(s, fd, &node);
-    if (!r) memcpy(out, node.id, sizeof(node.id));
-    return mdi_finish(s, r);
-}
 int md_inode_open_object(struct md_inode_store *s, const char *id, int flags) {
     if (!id) return -EFAULT;
-    if (strnlen(id, 33) != 32) return -EINVAL;
-    for (unsigned i = 0; i < 32; ++i)
-        if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) return -EINVAL;
+    if (!md_hex_id(id)) return -EINVAL;
     if (flags & O_PATH) flags &= O_PATH | O_CLOEXEC | O_DIRECTORY;
     if (flags & ~(O_PATH | O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NONBLOCK | MD_O_LARGEFILE)) return -EINVAL;
     int r = mdi_begin(s, 0);
@@ -39,13 +27,11 @@ int md_inode_open_object(struct md_inode_store *s, const char *id, int flags) {
     r = mdi_node(s, id, &node);
     if (!r && strcmp(node.scope,s->lifetime->scope)) r=-EXDEV;
     struct stat st;
-    if (!r) r = mdi_backing_stat(s, &node, &st);
+    if (!r) r=mdi_stat(s,&node,&st);
     if (!r && node.kind != S_IFREG) r = -EINVAL;
-    if (!r) r = mdi_open_permission(s, &node, flags,NULL);
+    if (!r) r=mdi_open_permission(s,&node,flags,&st);
     if (!r) r=mdi_landlock_object(s,&node,s->image_open ? MD_LL_EXECUTE : md_landlock_open_access(flags,node.kind));
     int fd = -1;
-    int directory = r ? -1 : mdi_backing_directory(s, &node);
-    if (!r && directory < 0) r = directory;
     if (!r && (fd=mdi_backing_open(s,&node,flags))<0) r=fd;
     r = mdi_finish(s, r);
     if (r && fd >= 0) close(fd);
@@ -139,12 +125,12 @@ ssize_t md_inode_readlink(struct md_inode_store *s, int dirfd, const char *path,
     if (!size) return -EINVAL;
     int r = mdi_begin(s, 0);
     if (r) return r;
-    struct mdi_location loc;
+    struct mdi_node node;
     int empty = path && !*path;
-    r = empty ? (dirfd == MD_INODE_ROOT ? -ENOENT : mdi_fd(s, dirfd, &loc.node))
-        : mdi_walk(s, dirfd, path, MDI_NOFOLLOW, 0, &loc);
+    r = empty ? (dirfd == MD_INODE_ROOT ? -ENOENT : mdi_fd(s, dirfd, &node))
+        : mdi_walk_node(s,dirfd,path,MDI_NOFOLLOW,&node,NULL);
     ssize_t n = -1;
-    if (!r && (n=mdi_readlink(s,&loc.node,out,size,empty))<0) r=(int)n;
+    if (!r && (n=mdi_readlink(s,&node,out,size,empty))<0) r=(int)n;
     r = mdi_finish(s, r);
     return r ? r : n;
 }
@@ -228,8 +214,8 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
                 int discarded=md_inode_birth_discard(birth);
                 return discarded ? discarded : r;
             }
-            *completion=(struct md_open_completion){.kind=MD_OPEN_PLAN,
-                .backing_device=st.st_dev,.backing_inode=st.st_ino,.mode=S_IFREG,.native_leaf=1};
+            *completion=md_open_plan(&st);
+            completion->native_leaf=1;
             return fd;
         }
         if (!r) {
@@ -260,12 +246,12 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     if (!r && image && loc.node.kind != S_IFREG) r = -EACCES;
     int device=!r && (loc.node.kind==S_IFCHR || loc.node.kind==S_IFBLK) && !(flags&O_PATH);
     if (device && s->nodev) r=-EACCES;
-    struct stat observed=pin.physical;
-    if (!r && pin.fd>=0) mdi_stat_project(&loc.node,&observed);
-    /* The pinned lookup already checked backing identity. Reuse only this
-     * operation's observation, never permission metadata from an earlier open. */
-    if (!r) r = image ? mdi_permission(s, &loc.node, X_OK, 0)
-        : mdi_open_permission(s,&loc.node,flags,pin.fd>=0 ? &observed : NULL);
+    /* A native leaf is never cached. Its current lookup already decoded
+     * owner, mode and ACLs, with or without a retained descriptor. */
+    struct stat permissions={0};
+    if (!r && loc.node.native) mdi_stat_project(&loc.node,&permissions);
+    if (!r) r = image ? mdi_permission(s,&loc.node,X_OK,0,loc.node.native ? &permissions : NULL)
+        : mdi_open_permission(s,&loc.node,flags,loc.node.native ? &permissions : NULL);
     if (!r) r=mdi_landlock(s,&loc.node,&loc.parent,image ? MD_LL_EXECUTE : md_landlock_open_access(flags,loc.node.kind));
     /* Decline special endpoints before copy-up or any data-open effect. */
     if (!r && native_plan && !md_open_native_kind(flags,loc.node.kind)) r=-EXDEV;
@@ -282,17 +268,23 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
         r=mdi_write(s);
         if (!r) r=mdi_copy_up(s,&loc.node);
     }
+    if (!r && loc.node.kind==S_IFIFO && !(flags&O_PATH)) {
+        uint64_t dentry=0;
+        if (fd>=0) close(fd);
+        r=mdi_dentry_capture(s,&loc,&dentry);
+        return r ? mdi_finish(s,r) : mdi_fifo_finish(s,&loc.node,flags,dentry,completion);
+    }
     int plan=!r && native_plan;
     struct stat st=pin.physical;
-    if (!r && !plan) r = mdi_backing_stat(s, &loc.node, &st);
-    int directory = r ? -1 : mdi_backing_directory(s, &loc.node);
-    if (!r && directory < 0) r = directory;
-    int deferred = !r && loc.node.kind == S_IFIFO && !(flags & O_PATH);
-    int reopen=!plan && !deferred && !device && !(flags&O_NOFOLLOW);
-    int native_flags = deferred || device || reopen ? O_PATH : flags & ~(O_CREAT | O_EXCL);
-    if (plan) native_flags=O_PATH;
+    int reopen=!plan && !device && !(flags&O_NOFOLLOW);
+    int pin_first=plan || device || reopen;
+    int native_flags=pin_first ? O_PATH : flags & ~(O_CREAT | O_EXCL);
+    /* Verify the selected pin, not a second name lookup. A direct
+     * O_NOFOLLOW data open still needs validation before any effect. */
+    if (!r && !pin_first) r=mdi_backing_stat(s,&loc.node,&st);
     if (!r && image) r=mdi_leaf_promote(s,&loc.node);
     if (!r && fd<0 && (fd=mdi_backing_open(s,&loc.node,native_flags))<0) r=fd;
+    if (!r && pin_first && pin.fd<0) r=mdi_backing_fstat(&loc.node,fd,&st);
     /* Private lookup flags belong to the pin, not the published description. */
     if (!r && reopen) {
         int pin=fd;
@@ -300,7 +292,6 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
         close(pin);
         if (fd<0) r=fd;
     }
-    if (!r && plan && pin.fd<0) r=mdi_backing_fstat(&loc.node,fd,&st);
     if (!r && image) {
         struct stat opened;
         if (fstat(fd, &opened)) r = -errno;
@@ -313,13 +304,7 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     if (!r && (flags&O_DSYNC) && (!plan || s->write_transaction)) s->sync_requested=1;
     r = mdi_finish(s, r);
     if (r) { if (fd >= 0) close(fd); return r; }
-    if (deferred) {
-        int result=mdi_fifo_prepare(s,fd,completion);
-        if (result>=0) completion->dentry=dentry;
-        return result;
-    }
-    if (plan) *completion=(struct md_open_completion){.kind=MD_OPEN_PLAN,
-        .backing_device=st.st_dev,.backing_inode=st.st_ino,.mode=st.st_mode&S_IFMT};
+    if (plan) *completion=md_open_plan(&st);
     completion->native_leaf=loc.node.native;
     if (device) *completion=(struct md_open_completion){.kind=MD_OPEN_DEVICE,
         .device=loc.node.rdev,.mode=loc.node.kind};
@@ -470,58 +455,25 @@ int md_inode_rename(struct md_inode_store *s, int sourcefd, const char *source,
     if (!r && flags == RENAME_EXCHANGE) r = mdi_event(s, NULL, &b.node, NULL, IN_MOVE_SELF, NULL);
     return mdi_commit(s, r);
 }
-static int stat_location(struct md_inode_store *s,const struct mdi_node *node) {
-    struct mdi_stat_location *p=s->stat_location;
-    p->device=node->device; p->inode=node->inode;
-    p->root=!strcmp(node->id,s->lifetime->scope);
-    return p->path && (!p->directory_only || node->kind==S_IFDIR);
-}
-int md_inode_stat(struct md_inode_store *s, int dirfd, const char *path, int flags, struct stat *st) {
-    if (!st) return -EFAULT;
-    if (flags & ~AT_SYMLINK_NOFOLLOW) return -EINVAL;
-    int r = mdi_begin(s, 0);
-    if (r) return r;
-    struct mdi_location loc;
-    r = mdi_walk_stat(s, dirfd, path, flags & AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW, &loc, st);
-    struct mdi_stat_location *p=s->stat_location;
-    if (!r && p && stat_location(s,&loc.node) && mdi_location_path(s,&loc,p->path,PATH_MAX)) p->path[0]=0;
-    return mdi_finish(s, r);
-}
-int md_inode_fstat_origin(struct md_inode_store *s, int fd, struct stat *st, int native_leaf) {
-    if (!st) return -EFAULT;
-    int r = mdi_begin(s, 0);
-    if (r) return r;
-    struct mdi_node node;
-    struct mdi_stat_location *p=s->stat_location;
-    r = mdi_fstat_origin(s, fd, &node, st, native_leaf && (!p || p->directory_only));
-    if (!r && p && stat_location(s,&node) && mdi_node_path(s,&node,p->path,PATH_MAX)) p->path[0]=0;
-    return mdi_finish(s, r);
-}
-int md_inode_fstat(struct md_inode_store *s, int fd, struct stat *st) {
-    return md_inode_fstat_origin(s,fd,st,0);
-}
 int md_inode_list(struct md_inode_store *s, int dirfd, const char *path,
         int (*visit)(const char *, void *), void *context) {
     if (!visit) return -EINVAL;
     int r = mdi_begin(s, 0);
     if (r) return r;
-    struct mdi_location loc;
-    r = mdi_walk(s, dirfd, path, MDI_FOLLOW, 0, &loc);
-    if (!r) r = mdi_access(s, &loc.node, R_OK);
+    struct mdi_node node;
+    r=mdi_walk_node(s,dirfd,path,MDI_FOLLOW,&node,NULL);
+    if (!r) r=mdi_access(s,&node,R_OK);
     sqlite3_stmt *q = NULL;
     if (!r) r = mdi_prepare(s, "SELECT name FROM names WHERE parent=?1 ORDER BY name", &q);
-    if (!r) r = mdi_bind_id(q, 1, loc.node.id);
+    if (!r) r = mdi_bind_id(q, 1, node.id);
     while (!r) {
         int rc = mdi_step(s, q);
         if (rc != SQLITE_ROW) { r = mdi_sql_error(rc); break; }
-        int size = sqlite3_column_bytes(q, 0);
-        if (size <= 0 || size > NAME_MAX) { r = -EIO; break; }
         char name[NAME_MAX+1];
-        memcpy(name, sqlite3_column_blob(q, 0), (size_t)size); name[size] = 0;
-        if (memchr(name, 0, (size_t)size) || mdi_name_valid(name)) { r = -EIO; break; }
-        r = visit(name, context);
+        r=mdi_read_name(q,0,name);
+        if (!r) r=visit(name,context);
     }
     sqlite3_finalize(q);
-    if (!r) r=mdi_leaf_list(s,&loc.node,visit,context);
+    if (!r) r=mdi_leaf_list(s,&node,visit,context);
     return mdi_finish(s, r);
 }

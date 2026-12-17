@@ -1,5 +1,6 @@
 #ifndef MD_PINNED_MOUNT_H
 #define MD_PINNED_MOUNT_H
+#include "descriptor_path.h"
 #include "statx_abi.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -25,7 +26,7 @@ static inline int md_fdinfo_mount_value(const char *field,uint64_t *id) {
  * reopen the target by name, or infer mount equality from dev/ino. */
 static inline int md_fdinfo_mount_id(int fd,uint64_t *id) {
     char path[64];
-    snprintf(path,sizeof(path),"/proc/thread-self/fdinfo/%d",fd);
+    md_descriptor_info_path(path,0,fd);
     int info=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     if (info<0) return -errno;
     struct statfs fs;

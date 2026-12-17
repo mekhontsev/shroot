@@ -1,12 +1,11 @@
 #include "network_control_queue.h"
 #include "network_forward.h"
-#include "network_packet.h"
+#include "packet_carrier.h"
 #include <errno.h>
 #include <linux/netlink.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
-#include <sys/socket.h>
 
 enum { REPLY_PACKET=8192, REPLY_BUDGET=16, QUEUE_BYTES=4*1024*1024 };
 struct md_control_reply {
@@ -14,12 +13,6 @@ struct md_control_reply {
     size_t size, sent;
     unsigned char data[];
 };
-static int send_reply(int peer,const void *data,size_t size) {
-    struct md_network_packet header={0};
-    struct iovec vectors[]={{&header,sizeof(header)},{(void *)data,size}};
-    struct msghdr message={.msg_iov=vectors,.msg_iovlen=2};
-    return sendmsg(peer,&message,MSG_DONTWAIT|MSG_NOSIGNAL)<0 ? -errno : 0;
-}
 void md_network_control_clear(struct md_network_control_queue *q) {
     md_network_event_remove(q->event); q->event=NULL;
     while (q->head) {
@@ -39,7 +32,7 @@ static void ready(void *context,uint32_t events) {
             if (bytes && bytes+next>REPLY_PACKET) break;
             bytes+=next;
         }
-        int error=send_reply(q->peer,p->data+p->sent,bytes);
+        int error=md_packet_reply(q->peer,p->data+p->sent,bytes);
         if (error==-EAGAIN || error==-EWOULDBLOCK) return;
         if (error) { q->error=error; md_network_control_clear(q); return; }
         p->sent+=bytes;
@@ -61,7 +54,7 @@ int md_network_control_publish(struct md_network_control_queue *q,struct md_netw
         if (NLMSG_ALIGN(h->nlmsg_len)>MD_NETWORK_PACKET_MAX) return -EMSGSIZE;
     if (remaining) return -EINVAL;
     if (!q->head && size<=REPLY_PACKET) {
-        int error=send_reply(peer,data,size);
+        int error=md_packet_reply(peer,data,size);
         if (error!=-EAGAIN && error!=-EWOULDBLOCK) return error;
     }
     struct md_control_reply *p=malloc(sizeof(*p)+size);

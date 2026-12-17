@@ -490,20 +490,17 @@ def main():
     prefix = [suite.runner, '--store', args.store, '--user', '0:0']
     try:
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        suite.command(prefix + suite.entry_options + ['--network', 'host', '--bind-ro', suite.base, target,
-                                '--deadline-seconds', '30', '--', '/usr/bin/python3', target + '/test.py', '--host-guest'],
-                      timeout=50)
-        suite.command(prefix + suite.entry_options + ['--network', 'routed', '--bind-ro', suite.base, target, '--deadline-seconds', '60', '--',
-                                '/usr/bin/unshare', '--net', '--mount', '--pid', '--fork',
-                                '/usr/bin/python3', target + '/test.py', '--guest'],
-                      timeout=80)
+        with suite.guest_directories(prefix, target):
+            suite.command(prefix + suite.entry_options + ['--network', 'host', '--bind-ro', suite.base, target,
+                                    '--deadline-seconds', '30', '--', '/usr/bin/python3', target + '/test.py', '--host-guest'],
+                          timeout=50)
+            suite.command(prefix + suite.entry_options + ['--network', 'routed', '--bind-ro', suite.base, target, '--deadline-seconds', '60', '--',
+                                    '/usr/bin/unshare', '--net', '--mount', '--pid', '--fork',
+                                    '/usr/bin/python3', target + '/test.py', '--guest'],
+                          timeout=80)
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

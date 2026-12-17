@@ -222,30 +222,27 @@ def main():
         suite.upload(Path(__file__), suite.base + '/test.py')
         suite.upload(Path(__file__).parent / 'fixtures/setid-probe.c', suite.base + '/probe.c')
         suite.upload(Path(__file__).parent / 'fixtures/setid-library.c', suite.base + '/library.c')
-        suite.command(prefix + ['--', '/bin/mkdir', '-m', '755', target])
-        suite.command(prefix + ['--', '/bin/mkdir', '-m', '755', target + '/trusted', target + '/untrusted'])
-        for name, value in [('trusted', 7), ('untrusted', 99)]:
+        with suite.guest_directories(prefix, target, mode=0o755, recursive=True):
+            suite.command(prefix + ['--', '/bin/mkdir', '-m', '755', target + '/trusted', target + '/untrusted'])
+            for name, value in [('trusted', 7), ('untrusted', 99)]:
+                suite.command(prefix + ['--bind-ro', suite.base, '/mnt', '--', '/usr/bin/cc',
+                    '-shared', '-fPIC', '-O2', '-DSETID_LIBRARY_VALUE=' + str(value), '/mnt/library.c',
+                    '-o', target + '/' + name + '/libsetid-test.so'])
             suite.command(prefix + ['--bind-ro', suite.base, '/mnt', '--', '/usr/bin/cc',
-                '-shared', '-fPIC', '-O2', '-DSETID_LIBRARY_VALUE=' + str(value), '/mnt/library.c',
-                '-o', target + '/' + name + '/libsetid-test.so'])
-        suite.command(prefix + ['--bind-ro', suite.base, '/mnt', '--', '/usr/bin/cc',
-                                '-O2', '-Wall', '-Wextra', '-Werror', '/mnt/probe.c',
-                                '-L' + target + '/trusted', '-lsetid-test',
-                                '-Wl,-rpath,' + target + '/trusted', '-o', target + '/probe'])
-        suite.command(prefix + ['--bind-ro', suite.base, '/mnt', '--deadline-seconds', '90', '--',
-                                '/usr/bin/python3', '/mnt/test.py', '--guest', target], timeout=110)
-        user = suite.guest(args.store, '--user', '1000:1000')
-        output = suite.command(user + ['--', target + '/both'])
-        result, = [json.loads(line) for line in output.splitlines() if line.startswith('{"uid":')]
-        assert result['uid'] == [1000, 0, 0, 0] and result['gid'] == [1000, 2345, 2345, 2345], result
-        assert result['secure'] == 1
-        print('PASS initial stored set-ID entry', flush=True)
+                                    '-O2', '-Wall', '-Wextra', '-Werror', '/mnt/probe.c',
+                                    '-L' + target + '/trusted', '-lsetid-test',
+                                    '-Wl,-rpath,' + target + '/trusted', '-o', target + '/probe'])
+            suite.command(prefix + ['--bind-ro', suite.base, '/mnt', '--deadline-seconds', '90', '--',
+                                    '/usr/bin/python3', '/mnt/test.py', '--guest', target], timeout=110)
+            user = suite.guest(args.store, '--user', '1000:1000')
+            output = suite.command(user + ['--', target + '/both'])
+            result, = [json.loads(line) for line in output.splitlines() if line.startswith('{"uid":')]
+            assert result['uid'] == [1000, 0, 0, 0] and result['gid'] == [1000, 2345, 2345, 2345], result
+            assert result['secure'] == 1
+            print('PASS initial stored set-ID entry', flush=True)
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(prefix + ['--', '/bin/rm', '-rf', target])
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

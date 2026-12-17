@@ -48,7 +48,8 @@ int md_fd_install_complete(struct md_fd_install *,struct md_fd_origin_update *,i
  * locks; return the installed number or a negative pre-installation error. */
 struct seccomp_notif_addfd;
 typedef int (*md_fd_install_effect)(void *,int,const struct seccomp_notif_addfd *);
-int md_fd_install_progress_with(struct md_fd_install *,md_fd_install_effect,void *);
+/* Apply a prepared installation, using its current physical notification. */
+int md_fd_install_apply(struct md_fd_install *,struct md_fd_origin_update *,md_fd_install_effect,void *);
 /* Guest notification ADDFD options. Default remains atomic SEND into a new
  * slot. SETFD replacement returns provider closures in closed, after the turn. */
 int md_fd_install_target(struct md_fd_install *,unsigned flags,unsigned number);

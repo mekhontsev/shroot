@@ -19,13 +19,17 @@ struct md_control_epoll *md_control_epoll_from_object(struct md_fd_object *);
 /* Under the caller's file-table turn: no admitted or preparing virtual wait.
  * Unknown/non-epoll descriptions retain native kernel validation. */
 int md_control_epoll_native_wait(struct md_fd_object *);
+/* An untracked or natively exported queue cannot acquire a task supplement.
+ * Cold local queues must retain it even before the first logical event. */
+int md_control_epoll_task_target(const struct md_control_epoll *,const struct md_fd_object *);
 /* Readiness hint, not an application epoll: collect revalidates providers.
  * -1 before successful virtual admission. Once published, this borrowed FD
  * stays valid until owner release, including after the last interest's DEL.
  * A wake can be stale, and need not yield an application event. */
 int md_control_epoll_descriptor(const struct md_control_epoll *);
-/* Alternate bounded native/virtual collection for small result buffers. */
-int md_control_epoll_turn(struct md_control_epoll *);
+/* Rotate the first source across waits. The task queue is optional. */
+enum md_epoll_source { MD_EPOLL_PROVIDER, MD_EPOLL_HOST, MD_EPOLL_TASK, MD_EPOLL_SOURCE_COUNT };
+enum md_epoll_source md_control_epoll_turn(struct md_control_epoll *,int with_tasks);
 /* Cold activation reservation, before installing selectors in all holders.
  * 1: caller owns the reservation; 0: already admitted; negative: cannot admit.
  * While preparing, newly delivered aliases require the same selector, native
@@ -76,6 +80,9 @@ int md_control_epoll_task_ready(struct md_control_epoll *,const struct md_contro
  * the caller guards that mapping until token translation finishes. Logical
  * delivery commits only after successful output copying. */
 int md_control_epoll_task_delivery_begin(struct md_control_epoll *);
+/* After a native task result, give other registrations' logical readiness
+ * a turn before the next consuming kernel probe, under the same reservation. */
+int md_control_epoll_task_logical_first(const struct md_control_epoll *);
 void md_control_epoll_task_delivery_finish(struct md_control_epoll *,int copied);
 int md_control_epoll_task_collect(struct md_control_epoll *,const struct md_control_actor *,
     const struct epoll_event *native,int count,struct epoll_event *out,int capacity);

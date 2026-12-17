@@ -14,7 +14,6 @@ struct readiness_loan {
     struct md_fd_origin_update publication;
     uint64_t offered;
     struct task_action *retirement;
-    int number;
 };
 
 struct readiness_owner {
@@ -27,8 +26,8 @@ struct readiness_owner {
     struct md_fd_admission_request request;
     struct md_epoll_wait wait;
     struct md_poll_wait *poll;
+    struct md_wait_storage *storage;
     unsigned poll_count,poll_loaded;
-    int64_t poll_started;
     struct user_pt_regs continuation;
     struct epoll_event event;
     struct md_task_call_arguments native_call;
@@ -38,6 +37,7 @@ struct readiness_owner {
     unsigned lending;
     struct md_epoll_task_control *task_control;
     int task_target, task_started, park_pending, loan_pending, restore_completed;
+    int poll_collect;
     int delivery_claimed, delivery_waiting, copy_pending, resample;
     int evicting, parked, finishing, signal_ready, signal_pending;
     long finish_result;

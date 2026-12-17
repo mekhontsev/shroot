@@ -15,24 +15,43 @@ static void release(struct md_fs_storage_cache *cache, struct md_fs_storage_conn
     *at=p->next; --cache->count;
     md_inode_store_close(p->store); free(p);
 }
-static void trim(struct md_fs_storage_cache *cache,unsigned limit) {
-    while (cache->count>limit) {
-        struct md_fs_storage_connections **oldest=NULL;
-        for (struct md_fs_storage_connections **at=&cache->connections; *at; at=&(*at)->next)
-            if ((*at)->store->refs==1) oldest=at;
-        if (!oldest) break;
-        release(cache,oldest);
+static void prune(struct md_fs_storage_cache *cache,unsigned limit) {
+    unsigned active=0;
+    for (struct md_fs_storage_connections **at=&cache->connections; *at;) {
+        struct md_fs_storage_connections *p=*at;
+        if (p->store->refs!=1) ++active;
+        else if (atomic_load_explicit(&p->store->lifetime->refs,memory_order_acquire)==1) {
+            release(cache,at);
+            continue;
+        }
+        at=&p->next;
+    }
+    if (cache->count<=limit || cache->count==active) return;
+    /* A batch of deferred operations may release more than the entire idle
+     * budget. The list is already newest first; pinned stores always stay. */
+    unsigned keep=limit>active ? limit-active : 0;
+    for (struct md_fs_storage_connections **at=&cache->connections; *at;) {
+        struct md_fs_storage_connections *p=*at;
+        if (p->store->refs==1) {
+            if (!keep) { release(cache,at); continue; }
+            --keep;
+        }
+        at=&p->next;
     }
 }
 void md_fs_storage_prune(struct md_fs_storage_cache *cache) {
-    if (!cache) return;
-    for (struct md_fs_storage_connections **at=&cache->connections; *at;) {
-        struct md_fs_storage_connections *p=*at;
-        if (p->store->refs==1 && atomic_load_explicit(&p->store->lifetime->refs,memory_order_acquire)==1)
-            release(cache,at);
-        else at=&p->next;
-    }
-    trim(cache,MD_FS_STORAGE_CACHE_LIMIT);
+    if (cache) prune(cache,MD_FS_STORAGE_CACHE_LIMIT);
+}
+static int reconnect(struct md_fs_storage_cache *cache,struct md_inode_lifetime *storage,
+        struct md_inode_store **out) {
+    prune(cache,MD_FS_STORAGE_CACHE_LIMIT-1);
+    struct md_fs_storage_connections *p=calloc(1,sizeof(*p));
+    if (!p) return -ENOMEM;
+    int r=md_inode_store_reconnect(storage,&p->store);
+    if (r) { free(p); return r; }
+    p->next=cache->connections; cache->connections=p;
+    ++cache->count;
+    *out=p->store; return 0;
 }
 int md_fs_storage_get(struct md_filesystem *fs, const struct md_view_mount *mount,
         struct md_inode_store **out) {
@@ -50,19 +69,13 @@ int md_fs_storage_get(struct md_filesystem *fs, const struct md_view_mount *moun
     for (struct md_fs_storage_connections **at=&fs->storage->connections; *at; at=&(*at)->next) {
         struct md_fs_storage_connections *p=*at;
         if (md_inode_lifetime_same(storage,md_inode_store_lifetime(p->store))) {
-            *at=p->next; p->next=fs->storage->connections; fs->storage->connections=p;
+            if (p!=fs->storage->connections) {
+                *at=p->next; p->next=fs->storage->connections; fs->storage->connections=p;
+            }
             *out=p->store; return 0;
         }
     }
-    md_fs_storage_prune(fs->storage);
-    trim(fs->storage,MD_FS_STORAGE_CACHE_LIMIT-1);
-    struct md_fs_storage_connections *p=calloc(1,sizeof(*p));
-    if (!p) return -ENOMEM;
-    int r=md_inode_store_reconnect(storage,&p->store);
-    if (r) { free(p); return r; }
-    p->next=fs->storage->connections; fs->storage->connections=p;
-    ++fs->storage->count;
-    *out=p->store; return 0;
+    return reconnect(fs->storage,storage,out);
 }
 void md_fs_storage_close(struct md_fs_storage_cache *cache) {
     if (!cache) return;
@@ -70,20 +83,21 @@ void md_fs_storage_close(struct md_fs_storage_cache *cache) {
 }
 int md_fs_storage_readonly(struct md_filesystem *fs,const struct md_view_mount *mount) {
     if (!fs || !fs->store || !md_view_inode(mount)) return -EINVAL;
-    const struct md_inode_lifetime *scope=mount ? mount->storage : NULL;
+    struct md_inode_lifetime *scope=mount ? mount->storage : NULL;
     if (!scope) return md_inode_store_readonly(fs->store);
     int r=md_inode_store_scope_readonly(fs->store,scope);
     if (r!=-EXDEV) return r;
+    if (!fs->storage) return -ENOTSUP;
     r=md_inode_operation_window_pause(fs->store);
     if (r) return r;
     /* Mount tables need only policy, not a connection per overlay projection.
      * Reuse a catalogue's gate and prepared query without evicting IO owners. */
-    if (fs->storage) for (struct md_fs_storage_connections *p=fs->storage->connections;p;p=p->next) {
+    for (struct md_fs_storage_connections *p=fs->storage->connections;p;p=p->next) {
         r=md_inode_store_scope_readonly(p->store,scope);
         if (r!=-EXDEV) return r;
     }
     struct md_inode_store *store;
-    r=md_fs_storage_get(fs,mount,&store);
+    r=reconnect(fs->storage,scope,&store);
     return r ? r : md_inode_store_readonly(store);
 }
 int md_fs_storage_enter(struct md_filesystem *fs, const struct md_view_mount *mount,

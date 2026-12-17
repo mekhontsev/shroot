@@ -15,13 +15,9 @@ static int read_elf(int fd, struct elf_data *data, int loader) {
     if (r < 0) return (int)r;
     if (!S_ISREG(data->st.st_mode) || (data->st.st_mode & (S_ISUID | S_ISGID))) return -EACCES;
     if (RAW4(pread64, fd, h, sizeof(*h), 0) != sizeof(*h)) return -ENOEXEC;
-    if (h->e_ident[0] != 0x7f || h->e_ident[1] != 'E' || h->e_ident[2] != 'L' || h->e_ident[3] != 'F'
-            || h->e_ident[EI_CLASS] != ELFCLASS64 || h->e_ident[EI_DATA] != ELFDATA2LSB
-            || h->e_ident[EI_VERSION] != EV_CURRENT
-            || h->e_machine != EM_AARCH64 || h->e_version != EV_CURRENT
-            || h->e_ehsize != sizeof(*h) || h->e_phentsize != sizeof(Elf64_Phdr)
-            || !h->e_phnum || h->e_phnum > MD_ELF_PHDR_LIMIT
-            || (h->e_type != ET_DYN && (loader || h->e_type != ET_EXEC))) return -ENOEXEC;
+    if (!md_elf_native_header(h) || (loader && h->e_type!=ET_DYN)
+            || h->e_phentsize != sizeof(Elf64_Phdr)
+            || !h->e_phnum || h->e_phnum > MD_ELF_PHDR_LIMIT) return -ENOEXEC;
     size_t size = h->e_phnum * sizeof(Elf64_Phdr);
     if (data->st.st_size < 0 || h->e_phoff > (uint64_t)data->st.st_size
             || size > (uint64_t)data->st.st_size - h->e_phoff
@@ -51,8 +47,10 @@ static int layout(const struct elf_data *data, struct elf_layout *out) {
     uintptr_t alignment = md_page_size;
     for (unsigned i = 0; i < data->header.e_phnum; ++i) {
         const Elf64_Phdr *p = data->ph + i;
-        if (p->p_type != PT_LOAD || !p->p_memsz) continue;
-        if (p->p_filesz > p->p_memsz || p->p_memsz > UINTPTR_MAX - (md_page_size - 1)
+        if (p->p_type != PT_LOAD) continue;
+        if (p->p_filesz > p->p_memsz) return -ENOEXEC;
+        if (!p->p_memsz) continue;
+        if (p->p_memsz > UINTPTR_MAX - (md_page_size - 1)
                 || p->p_vaddr > UINTPTR_MAX - (md_page_size - 1) - p->p_memsz
                 || (p->p_vaddr % md_page_size != p->p_offset % md_page_size)
                 || ((p->p_flags & (PF_W | PF_X)) == (PF_W | PF_X))) return -ENOEXEC;
@@ -75,26 +73,27 @@ static int layout(const struct elf_data *data, struct elf_layout *out) {
     *out = (struct elf_layout){low, high, phdr, alignment};
     return 0;
 }
+static int inspect(int fd,int loader,struct elf_data *data,struct elf_layout *range) {
+    int error=read_elf(fd,data,loader);
+    return error ? error : layout(data,range);
+}
 int md_elf_interpreter(int fd, char interpreter[MD_INTERPRETER_MAX]) {
     struct elf_data data;
     struct elf_layout range;
-    int r = read_elf(fd, &data, 0);
-    if (!r) r = layout(&data, &range);
+    int r = inspect(fd,0,&data,&range);
     if (!r) md_copy(interpreter, MD_INTERPRETER_MAX, data.interpreter);
     return r;
 }
 int md_elf_validate(int fd, int loader) {
     struct elf_data data;
     struct elf_layout range;
-    int r = read_elf(fd, &data, loader);
-    return r ? r : layout(&data, &range);
+    return inspect(fd,loader,&data,&range);
 }
 int md_elf_layout_read(int fd,int loader,struct md_elf_layout *out) {
     if (!out) return -EINVAL;
     struct elf_data data;
     struct elf_layout range;
-    int error=read_elf(fd,&data,loader);
-    if (!error) error=layout(&data,&range);
+    int error=inspect(fd,loader,&data,&range);
     if (error) return error;
     out->header=data.header;
     memcpy(out->segments,data.ph,data.header.e_phnum*sizeof(*data.ph));
@@ -104,8 +103,7 @@ int md_elf_layout_read(int fd,int loader,struct md_elf_layout *out) {
 int md_elf_load(int fd, int loader, struct md_image *image) {
     struct elf_data data;
     struct elf_layout range;
-    int r = read_elf(fd, &data, loader);
-    if (!r) r = layout(&data, &range);
+    int r=inspect(fd,loader,&data,&range);
     if (r) return r;
     uintptr_t low = range.low, high = range.high, phdr = range.phdr;
     int fixed = data.header.e_type == ET_EXEC;

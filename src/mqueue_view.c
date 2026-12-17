@@ -24,7 +24,7 @@ struct md_mqueue_view *md_mqueue_view_new(int parent,const struct md_user_namesp
     v->identity.st_uid=md_user_namespace_into(owner,0,0);
     v->identity.st_gid=md_user_namespace_into(owner,1,0);
     v->identity.st_mode=S_IFDIR|01777;
-    v->identity.st_size=40; v->identity.st_blocks=0; v->identity.st_blksize=4096;
+    v->identity.st_size=40; v->identity.st_blocks=0; v->identity.st_blksize=getpagesize();
     return v;
 failed:;
     int error=errno; md_mqueue_view_free(v); errno=error; return NULL;

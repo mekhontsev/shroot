@@ -403,16 +403,13 @@ def main():
     suite.report['entry'] = 'base' if args.base else 'default'
     try:
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '100', '--',
-                                '/usr/bin/unshare', '--mount', '/usr/bin/python3', target + '/test.py', '--guest'],
-                      timeout=120)
+        with suite.guest_directories(prefix, target):
+            suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '100', '--',
+                                    '/usr/bin/unshare', '--mount', '/usr/bin/python3', target + '/test.py', '--guest'],
+                          timeout=120)
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

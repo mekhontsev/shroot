@@ -30,34 +30,16 @@
 #include <stdio.h>
 #include <limits.h>
 
-struct attrs { const struct rtattr *v[IFLA_MAX+1]; };
-static int attributes(const void *data,size_t size,struct attrs *out,unsigned max) {
-    memset(out,0,sizeof(*out));
-    struct md_netlink_cursor cursor={data,size};
-    struct md_netlink_attribute a; int result;
-    while ((result=md_netlink_attribute_next(&cursor,&a))>0) {
-        unsigned type=a.type;
-        if (type>max || type>=sizeof(out->v)/sizeof(*out->v) || !type) return -EOPNOTSUPP;
-        if (out->v[type]) return -EINVAL;
-        out->v[type]=a.wire;
-    }
-    return result;
+static int link_name(const struct md_netlink_attribute *a,char out[IFNAMSIZ]) {
+    if (!a->size || a->size>IFNAMSIZ) return -EINVAL;
+    size_t length=strnlen(a->data,a->size);
+    if (!length || length>=IFNAMSIZ) return -EINVAL;
+    memcpy(out,a->data,length); out[length]=0; return 0;
 }
-static int number(const struct rtattr *a,uint32_t *out) {
-    if (RTA_PAYLOAD(a)!=sizeof(*out)) return -EINVAL;
-    memcpy(out,RTA_DATA(a),sizeof(*out)); return 0;
-}
-static int string(const struct rtattr *a,char *out,size_t maximum) {
-    size_t size=RTA_PAYLOAD(a);
-    if (!size || size>maximum) return -EINVAL;
-    size_t length=strnlen(RTA_DATA(a),size);
-    if (!length || length>=maximum) return -EINVAL;
-    memcpy(out,RTA_DATA(a),length); out[length]=0; return 0;
-}
-static int kind_is(const struct rtattr *a,const char *name) {
-    size_t size=RTA_PAYLOAD(a),length=strlen(name);
-    return (size==length || (size==length+1 && !((const char *)RTA_DATA(a))[length]))
-        && !memcmp(RTA_DATA(a),name,length);
+static int kind_is(const struct md_netlink_attribute *a,const char *name) {
+    size_t length=strlen(name);
+    return (a->size==length || (a->size==length+1 && !((const char *)a->data)[length]))
+        && !memcmp(a->data,name,length);
 }
 static int link_reply(struct md_network_message *out,const struct nlmsghdr *h,uint32_t port,int dump,
         struct md_network_namespace *n,const struct md_network_interface *link,int family) {
@@ -93,14 +75,14 @@ static int link_reply(struct md_network_message *out,const struct nlmsghdr *h,ui
     }
     if (!error && (link->kind==MD_LINK_VETH || link->kind==MD_LINK_BRIDGE || link->kind==MD_LINK_TUN || link->kind==MD_LINK_TAP || link->kind==MD_LINK_VXLAN)) {
         const char *kind=link->kind==MD_LINK_VETH ? "veth" : link->kind==MD_LINK_BRIDGE ? "bridge" : link->kind==MD_LINK_VXLAN ? "vxlan" : "tun";
-        size_t info=out->size;
+        size_t info;
         /* rtnl_link_fill uses nla_nest_start_noflag for this legacy nest. */
-        error=md_network_message_attribute(out,IFLA_LINKINFO,NULL,0);
+        error=md_network_message_nest_noflag(out,IFLA_LINKINFO,&info);
         if (!error) error=md_network_message_attribute(out,IFLA_INFO_KIND,kind,strlen(kind)+1);
         if (!error && link->kind==MD_LINK_BRIDGE) {
-            size_t data=out->size;
+            size_t data;
             uint32_t stp=0;
-            error=md_network_message_attribute(out,IFLA_INFO_DATA,NULL,0);
+            error=md_network_message_nest_noflag(out,IFLA_INFO_DATA,&data);
             if (!error) error=md_network_message_attribute(out,IFLA_BR_STP_STATE,&stp,sizeof(stp));
             if (!error) error=md_network_message_attribute(out,IFLA_BR_FORWARD_DELAY,&link->bridge_forward_delay,sizeof(uint32_t));
             if (!error) error=md_network_message_end_nest(out,data);
@@ -110,32 +92,132 @@ static int link_reply(struct md_network_message *out,const struct nlmsghdr *h,ui
     }
     return error;
 }
+struct link_settings {
+    struct md_network_target_reference namespace;
+    char name[IFNAMSIZ];
+    unsigned mtu,tx_queue_length;
+    unsigned char address[6];
+    int has_mtu,has_address,has_tx_queue_length;
+};
 struct link_change {
+    struct link_settings local,peer;
     struct md_network_vxlan_config vxlan;
-    const char *name,*peer_name;
-    char name_storage[IFNAMSIZ],peer_storage[IFNAMSIZ];
     enum md_network_link_kind kind;
-    unsigned index,master,mtu,change,flags,tx_queue_length,peer_tx_queue_length,peer_mtu,family;
-    int has_master,has_mtu,has_address,has_tx_queue_length,has_peer_tx_queue_length;
-    struct md_network_target_reference namespace,peer_namespace;
-    int has_peer_mtu,has_peer_address,has_hairpin,has_isolated,has_addrgen;
-    unsigned addrgen;
-    unsigned hairpin,isolated;
+    unsigned index,master,change,flags,family;
+    int has_master,has_hairpin,has_isolated,has_addrgen;
+    unsigned addrgen,hairpin,isolated;
     uint32_t forward_delay;
     int has_forward_delay;
-    unsigned char address[6],peer_address[6];
 };
-static int namespace_reference(const struct rtattr *attribute,unsigned type,struct md_network_target_reference *out) {
+static const char *selected_name(const struct link_settings *s) {
+    return s->name[0] ? s->name : NULL;
+}
+static int namespace_reference(const struct md_netlink_attribute *a,struct md_network_target_reference *out) {
     if (out->kind) return -EINVAL;
-    uint32_t value=0;
-    int error=number(attribute,&value);
-    if (error) return error;
-    enum md_network_target_kind kind=type==IFLA_NET_NS_FD ? MD_NETWORK_TARGET_FD : MD_NETWORK_TARGET_PID;
+    uint32_t value;
+    if (md_netlink_read(a,&value,sizeof(value))) return -EINVAL;
+    enum md_network_target_kind kind=a->type==IFLA_NET_NS_FD ? MD_NETWORK_TARGET_FD : MD_NETWORK_TARGET_PID;
     if ((int)value<0 || (kind==MD_NETWORK_TARGET_PID && !value))
         return kind==MD_NETWORK_TARGET_FD ? -EBADF : -ESRCH;
     *out=(struct md_network_target_reference){kind,(int)value}; return 0;
 }
-static int parse_link(const struct nlmsghdr *h,struct link_change *change,struct attrs *a) {
+static int link_families(struct md_netlink_cursor families,struct link_change *c) {
+    struct md_netlink_attribute family,a;
+    uint64_t seen=0; int error;
+    while ((error=md_netlink_field_next(&families,&family,&seen))>0) {
+        if (family.type!=AF_INET6) return -EOPNOTSUPP;
+        struct md_netlink_cursor inet6={family.data,family.size};
+        uint64_t fields=0;
+        while ((error=md_netlink_field_next(&inet6,&a,&fields))>0) {
+            if (a.type!=IFLA_INET6_ADDR_GEN_MODE) return -EOPNOTSUPP;
+            if (a.size!=1) return -EINVAL;
+            c->addrgen=*(const unsigned char *)a.data;
+            if (c->addrgen>1) return -EOPNOTSUPP;
+            c->has_addrgen=1;
+        }
+        if (error) return error;
+    }
+    return error;
+}
+static int bridge_port(struct md_netlink_cursor cursor,struct link_change *c) {
+    if (c->family!=AF_BRIDGE) return -EOPNOTSUPP;
+    struct md_netlink_attribute a;
+    uint64_t seen=0; int error;
+    while ((error=md_netlink_field_next(&cursor,&a,&seen))>0) {
+        if (a.type!=IFLA_BRPORT_MODE && a.type!=IFLA_BRPORT_ISOLATED) return -EOPNOTSUPP;
+        if (a.size!=1) return -EINVAL;
+        unsigned value=*(const unsigned char *)a.data;
+        if (value>1) return -EINVAL;
+        if (a.type==IFLA_BRPORT_MODE) { c->hairpin=value; c->has_hairpin=1; }
+        else { c->isolated=value; c->has_isolated=1; }
+    }
+    return error;
+}
+static int bridge_settings(struct md_netlink_cursor cursor,struct link_change *c) {
+    struct md_netlink_attribute a;
+    uint64_t seen=0; int error;
+    while ((error=md_netlink_field_next(&cursor,&a,&seen))>0) {
+        uint32_t value;
+        if (md_netlink_read(&a,&value,sizeof(value))) return -EINVAL;
+        if (a.type==IFLA_BR_FORWARD_DELAY) { c->forward_delay=value; c->has_forward_delay=1; }
+        else if (a.type!=IFLA_BR_STP_STATE || value) return -EOPNOTSUPP;
+    }
+    return error;
+}
+/* IFLA_INFO_DATA may precede the kind. A peer can repeat its kind but
+ * cannot introduce another link or another layer of peer attributes. */
+static int link_info(struct md_netlink_cursor cursor,struct link_change *c,struct md_netlink_cursor *details) {
+    struct md_netlink_attribute a,kind={0};
+    uint64_t seen=0; int error;
+    while ((error=md_netlink_field_next(&cursor,&a,&seen))>0) {
+        if (a.type==IFLA_INFO_KIND) kind=a;
+        else if (a.type==IFLA_INFO_DATA && details) *details=(struct md_netlink_cursor){a.data,a.size};
+        else return -EOPNOTSUPP;
+    }
+    if (error) return error;
+    if (!kind.data) return -EINVAL;
+    if (!details) return kind_is(&kind,"veth") ? 0 : -EINVAL;
+    if (kind_is(&kind,"bridge")) c->kind=MD_LINK_BRIDGE;
+    else if (kind_is(&kind,"vxlan")) c->kind=MD_LINK_VXLAN;
+    else if (kind_is(&kind,"veth")) c->kind=MD_LINK_VETH;
+    else return -EOPNOTSUPP;
+    return 0;
+}
+static int link_fields(struct md_netlink_cursor cursor,struct link_settings *s,
+        struct link_change *primary,struct md_netlink_cursor *details,int strict_dump) {
+    struct md_netlink_attribute a;
+    uint64_t seen=0; int error;
+    while ((error=md_netlink_field_next(&cursor,&a,&seen))>0) {
+        if (strict_dump && a.type!=IFLA_EXT_MASK && a.type!=IFLA_MASTER) return -EOPNOTSUPP;
+        struct md_netlink_cursor nested={a.data,a.size};
+        switch (a.type) {
+        case IFLA_IFNAME: error=link_name(&a,s->name); break;
+        case IFLA_MTU: error=md_netlink_read(&a,&s->mtu,sizeof(s->mtu)); s->has_mtu=1; break;
+        case IFLA_TXQLEN:
+            error=md_netlink_read(&a,&s->tx_queue_length,sizeof(s->tx_queue_length));
+            s->has_tx_queue_length=1; break;
+        case IFLA_ADDRESS:
+            error=md_netlink_read(&a,s->address,sizeof(s->address)); s->has_address=1; break;
+        case IFLA_NET_NS_FD: case IFLA_NET_NS_PID:
+            error=namespace_reference(&a,&s->namespace); break;
+        case IFLA_LINKINFO: error=link_info(nested,primary,details); break;
+        default:
+            if (!primary) return -EOPNOTSUPP;
+            switch (a.type) {
+            case IFLA_MASTER:
+                error=md_netlink_read(&a,&primary->master,sizeof(primary->master)); primary->has_master=1; break;
+            case IFLA_EXT_MASK: /* Optional details need not be implemented by the device. */
+                error=a.size==sizeof(uint32_t) ? 0 : -EINVAL; break;
+            case IFLA_AF_SPEC: error=link_families(nested,primary); break;
+            case IFLA_PROTINFO: error=bridge_port(nested,primary); break;
+            default: return -EOPNOTSUPP;
+            }
+        }
+        if (error) return error;
+    }
+    return error;
+}
+static int parse_link(const struct nlmsghdr *h,struct link_change *change,int strict_dump) {
     if (h->nlmsg_len<NLMSG_LENGTH(sizeof(struct ifinfomsg))) return -EINVAL;
     const struct ifinfomsg *m=NLMSG_DATA(h);
     int ipv6_query=h->nlmsg_type==RTM_GETLINK && m->ifi_family==AF_INET6;
@@ -145,132 +227,27 @@ static int parse_link(const struct nlmsghdr *h,struct link_change *change,struct
     int local_query=h->nlmsg_type==RTM_GETLINK && m->ifi_family==AF_UNIX;
     if (m->ifi_index<0 || (m->ifi_family!=AF_UNSPEC && m->ifi_family!=AF_PACKET
             && m->ifi_family!=AF_BRIDGE && !ipv6_query && !ipv6_update && !ipv4_query && !local_query)) return -EINVAL;
-    *change=(struct link_change){.index=(unsigned)m->ifi_index,.change=m->ifi_change,.flags=m->ifi_flags,
-        .family=m->ifi_family};
-    int error=attributes(IFLA_RTA(m),h->nlmsg_len-NLMSG_LENGTH(sizeof(*m)),a,IFLA_MAX);
-    for (unsigned i=1;!error && i<=IFLA_MAX;++i) {
-        const struct rtattr *v=a->v[i]; if (!v) continue;
-        switch (i) {
-        case IFLA_IFNAME:
-            error=string(v,change->name_storage,IFNAMSIZ); change->name=change->name_storage; break;
-        case IFLA_MTU: error=number(v,&change->mtu); change->has_mtu=1; break;
-        case IFLA_TXQLEN: error=number(v,&change->tx_queue_length); change->has_tx_queue_length=1; break;
-        case IFLA_MASTER: error=number(v,&change->master); change->has_master=1; break;
-        case IFLA_ADDRESS:
-            if (RTA_PAYLOAD(v)!=6) error=-EINVAL;
-            else { memcpy(change->address,RTA_DATA(v),6); change->has_address=1; } break;
-        case IFLA_NET_NS_FD: case IFLA_NET_NS_PID:
-            error=namespace_reference(v,i,&change->namespace); break;
-        case IFLA_EXT_MASK: {
-            uint32_t mask; error=number(v,&mask);
-            /* Requests for optional link details do not require a virtual
-             * device to implement those hardware capabilities. */
-            break;
-        }
-        case IFLA_LINKINFO: break;
-        case IFLA_AF_SPEC: {
-            struct attrs families,inet6;
-            error=attributes(RTA_DATA(v),RTA_PAYLOAD(v),&families,IFLA_MAX);
-            for (unsigned j=1;!error && j<=IFLA_MAX;++j) if (families.v[j]) {
-                if (j!=AF_INET6) { error=-EOPNOTSUPP; break; }
-                error=attributes(RTA_DATA(families.v[j]),RTA_PAYLOAD(families.v[j]),&inet6,IFLA_INET6_MAX);
-                for (unsigned k=1;!error && k<=IFLA_INET6_MAX;++k) if (inet6.v[k]) {
-                    if (k!=IFLA_INET6_ADDR_GEN_MODE) error=-EOPNOTSUPP;
-                    else if (RTA_PAYLOAD(inet6.v[k])!=1) error=-EINVAL;
-                    else {
-                        change->has_addrgen=1;
-                        change->addrgen=*(const unsigned char *)RTA_DATA(inet6.v[k]);
-                        if (change->addrgen>1) error=-EOPNOTSUPP;
-                    }
-                }
-            }
-            break;
-        }
-        case IFLA_PROTINFO: {
-            if (m->ifi_family!=AF_BRIDGE) { error=-EOPNOTSUPP; break; }
-            struct attrs port;
-            error=attributes(RTA_DATA(v),RTA_PAYLOAD(v),&port,IFLA_BRPORT_MAX);
-            for (unsigned j=1;!error && j<=IFLA_BRPORT_MAX;++j) if (port.v[j]) {
-                if (j!=IFLA_BRPORT_MODE && j!=IFLA_BRPORT_ISOLATED) error=-EOPNOTSUPP;
-                else if (RTA_PAYLOAD(port.v[j])!=1) error=-EINVAL;
-                else {
-                    unsigned value=*(const unsigned char *)RTA_DATA(port.v[j]);
-                    if (value>1) error=-EINVAL;
-                    else if (j==IFLA_BRPORT_MODE) { change->hairpin=value; change->has_hairpin=1; }
-                    else { change->isolated=value; change->has_isolated=1; }
-                }
-            }
-            break;
-        }
-        default: error=-EOPNOTSUPP;
-        }
-    }
-    if (error || !a->v[IFLA_LINKINFO]) return error;
-    struct attrs info;
-    error=attributes(RTA_DATA(a->v[IFLA_LINKINFO]),RTA_PAYLOAD(a->v[IFLA_LINKINFO]),&info,IFLA_INFO_MAX);
-    if (error || !info.v[IFLA_INFO_KIND]) return error ? error : -EINVAL;
-    for (unsigned i=1;i<=IFLA_INFO_MAX;++i)
-        if (info.v[i] && i!=IFLA_INFO_KIND && i!=IFLA_INFO_DATA) return -EOPNOTSUPP;
-    if (kind_is(info.v[IFLA_INFO_KIND],"bridge")) {
-        change->kind=MD_LINK_BRIDGE;
-        if (!info.v[IFLA_INFO_DATA]) return 0;
-        struct attrs data;
-        error=attributes(RTA_DATA(info.v[IFLA_INFO_DATA]),RTA_PAYLOAD(info.v[IFLA_INFO_DATA]),&data,IFLA_BR_MAX);
-        for (unsigned i=1;!error && i<=IFLA_BR_MAX;++i) if (data.v[i]) {
-            uint32_t value;
-            error=number(data.v[i],&value);
-            if (error) break;
-            if (i==IFLA_BR_FORWARD_DELAY) { change->forward_delay=value; change->has_forward_delay=1; }
-            else if (i!=IFLA_BR_STP_STATE || value) error=-EOPNOTSUPP;
-        }
-        return error;
-    }
-    if (kind_is(info.v[IFLA_INFO_KIND],"vxlan")) {
-        change->kind=MD_LINK_VXLAN;
-        if (!info.v[IFLA_INFO_DATA]) return -EINVAL;
-        return md_network_vxlan_parse(RTA_DATA(info.v[IFLA_INFO_DATA]),RTA_PAYLOAD(info.v[IFLA_INFO_DATA]),&change->vxlan);
-    }
-    if (!kind_is(info.v[IFLA_INFO_KIND],"veth")) return -EOPNOTSUPP;
-    change->kind=MD_LINK_VETH;
-    if (!info.v[IFLA_INFO_DATA] || !RTA_PAYLOAD(info.v[IFLA_INFO_DATA])) return 0;
-    struct attrs data;
-    error=attributes(RTA_DATA(info.v[IFLA_INFO_DATA]),RTA_PAYLOAD(info.v[IFLA_INFO_DATA]),&data,VETH_INFO_MAX);
-    if (error || !data.v[VETH_INFO_PEER]) return error ? error : -EINVAL;
-    const struct rtattr *peer=data.v[VETH_INFO_PEER];
-    if (RTA_PAYLOAD(peer)<sizeof(struct ifinfomsg)) return -EINVAL;
-    const struct ifinfomsg *p=RTA_DATA(peer);
-    if (p->ifi_index || p->ifi_flags || p->ifi_change) return -EOPNOTSUPP;
-    struct attrs peer_attrs;
-    error=attributes(p+1,RTA_PAYLOAD(peer)-sizeof(*p),&peer_attrs,IFLA_MAX);
+    change->index=(unsigned)m->ifi_index; change->change=m->ifi_change;
+    change->flags=m->ifi_flags; change->family=m->ifi_family;
+    struct md_netlink_cursor attrs={IFLA_RTA(m),h->nlmsg_len-NLMSG_LENGTH(sizeof(*m))},data={0};
+    int error=link_fields(attrs,&change->local,change,&data,strict_dump);
     if (error) return error;
-    for (unsigned i=1;i<=IFLA_MAX;++i) if (peer_attrs.v[i]) {
-        if (i==IFLA_TXQLEN) {
-            error=number(peer_attrs.v[i],&change->peer_tx_queue_length);
-            if (error) return error;
-            change->has_peer_tx_queue_length=1;
-        } else if (i==IFLA_MTU) {
-            error=number(peer_attrs.v[i],&change->peer_mtu);
-            if (error) return error;
-            change->has_peer_mtu=1;
-        } else if (i==IFLA_ADDRESS) {
-            if (RTA_PAYLOAD(peer_attrs.v[i])!=6) return -EINVAL;
-            memcpy(change->peer_address,RTA_DATA(peer_attrs.v[i]),6);
-            change->has_peer_address=1;
-        } else if (i==IFLA_NET_NS_FD || i==IFLA_NET_NS_PID) {
-            error=namespace_reference(peer_attrs.v[i],i,&change->peer_namespace);
-            if (error) return error;
-        } else if (i==IFLA_LINKINFO) {
-            struct attrs peer_info;
-            error=attributes(RTA_DATA(peer_attrs.v[i]),RTA_PAYLOAD(peer_attrs.v[i]),&peer_info,IFLA_INFO_MAX);
-            if (error) return error;
-            if (!peer_info.v[IFLA_INFO_KIND] || !kind_is(peer_info.v[IFLA_INFO_KIND],"veth")) return -EINVAL;
-            for (unsigned j=1;j<=IFLA_INFO_MAX;++j)
-                if (peer_info.v[j] && j!=IFLA_INFO_KIND) return -EOPNOTSUPP;
-        } else if (i!=IFLA_IFNAME) return -EOPNOTSUPP;
+    if (change->kind==MD_LINK_BRIDGE) return bridge_settings(data,change);
+    if (change->kind==MD_LINK_VXLAN)
+        return data.data ? md_network_vxlan_parse(data.data,data.size,&change->vxlan) : -EINVAL;
+    if (change->kind!=MD_LINK_VETH || !data.size) return 0;
+    struct md_netlink_attribute peer;
+    uint64_t seen=0;
+    while ((error=md_netlink_field_next(&data,&peer,&seen))>0) {
+        if (peer.type!=VETH_INFO_PEER) return -EOPNOTSUPP;
+        if (peer.size<sizeof(struct ifinfomsg)) return -EINVAL;
+        const struct ifinfomsg *p=peer.data;
+        if (p->ifi_index || p->ifi_flags || p->ifi_change) return -EOPNOTSUPP;
+        struct md_netlink_cursor fields={p+1,peer.size-sizeof(*p)};
+        error=link_fields(fields,&change->peer,NULL,NULL,0);
+        if (error) return error;
     }
-    if (!peer_attrs.v[IFLA_IFNAME]) return 0;
-    change->peer_name=change->peer_storage;
-    return string(peer_attrs.v[IFLA_IFNAME],change->peer_storage,IFNAMSIZ);
+    return error;
 }
 static int automatic_name(struct md_network_namespace *n,const char *kind,const char *avoid,char out[IFNAMSIZ]) {
     for (unsigned i=0;i<UINT16_MAX;++i) {
@@ -279,18 +256,30 @@ static int automatic_name(struct md_network_namespace *n,const char *kind,const 
     }
     return -ENFILE;
 }
+static void link_mtu(struct md_network_interface *link,unsigned mtu) {
+    /* A lower configured IPv6 MTU survives changes to the link ceiling. */
+    if (link->ipv6.mtu==link->info.mtu || link->ipv6.mtu>mtu) link->ipv6.mtu=mtu;
+    link->info.mtu=mtu;
+}
+static int invalid_address(const struct link_settings *s) {
+    return s->has_address && ((s->address[0]&1) || !memcmp(s->address,"\0\0\0\0\0\0",6));
+}
+static void apply_settings(struct md_network_interface *link,const struct link_settings *s) {
+    if (s->has_mtu) link_mtu(link,s->mtu);
+    if (s->has_tx_queue_length) link->info.tx_queue_length=s->tx_queue_length;
+    if (s->has_address) memcpy(link->info.address,s->address,sizeof(s->address));
+}
 static int change_link(struct md_network_namespace *n,const struct nlmsghdr *h,const struct link_change *c,
         struct md_network_namespace *target,struct md_network_namespace *peer_target) {
-    struct md_network_interface *link=md_network_interface_find(n,c->index,c->name);
+    const char *requested=selected_name(&c->local);
+    struct md_network_interface *link=md_network_interface_find(n,c->index,requested);
     if (h->nlmsg_type==RTM_DELLINK) return link ? md_network_interface_remove(n,link->info.index) : -ENODEV;
     const unsigned mutable_flags=IFF_UP|IFF_MULTICAST|IFF_PROMISC|IFF_ALLMULTI|IFF_NOARP;
     if ((c->change&~mutable_flags) && (!link || ((link->info.flags^c->flags)&c->change&~mutable_flags))) return -EOPNOTSUPP;
-    if (c->has_mtu && (c->mtu<68 || c->mtu>65535)) return -EOPNOTSUPP;
-    if (c->has_peer_mtu && (c->peer_mtu<68 || c->peer_mtu>65535)) return -EINVAL;
-    if ((c->has_address && ((c->address[0]&1) || !memcmp(c->address,"\0\0\0\0\0\0",6)))
-            || (c->has_peer_address && ((c->peer_address[0]&1) || !memcmp(c->peer_address,"\0\0\0\0\0\0",6))))
-        return -EADDRNOTAVAIL;
-    if (c->has_address && link && link->kind==MD_LINK_LOOPBACK) return -EOPNOTSUPP;
+    if (c->local.has_mtu && (c->local.mtu<68 || c->local.mtu>65535)) return -EOPNOTSUPP;
+    if (c->peer.has_mtu && (c->peer.mtu<68 || c->peer.mtu>65535)) return -EINVAL;
+    if (invalid_address(&c->local) || invalid_address(&c->peer)) return -EADDRNOTAVAIL;
+    if (c->local.has_address && link && link->kind==MD_LINK_LOOPBACK) return -EOPNOTSUPP;
     if (c->has_master && c->master) {
         struct md_network_interface *master=md_network_interface_find(n,c->master,NULL);
         if (!master || master->kind!=MD_LINK_BRIDGE) return -EINVAL;
@@ -303,15 +292,14 @@ static int change_link(struct md_network_namespace *n,const struct nlmsghdr *h,c
         if (!creating) return -ENODEV;
         if (!c->kind || c->index || target) return -EOPNOTSUPP;
         struct md_network_namespace *peer_space=peer_target ? peer_target : n;
+        const char *name=requested,*peer_name=selected_name(&c->peer);
         char generated[IFNAMSIZ];
-        const char *name=c->name;
         int error=0;
         if (!name) {
-            error=automatic_name(n,c->kind==MD_LINK_VETH ? "veth" : c->kind==MD_LINK_VXLAN ? "vxlan" : "br",peer_space==n ? c->peer_name : NULL,generated);
+            error=automatic_name(n,c->kind==MD_LINK_VETH ? "veth" : c->kind==MD_LINK_VXLAN ? "vxlan" : "br",peer_space==n ? peer_name : NULL,generated);
             if (error) return error;
             name=generated;
         }
-        const char *peer_name=c->peer_name;
         char generated_peer[IFNAMSIZ];
         if (c->kind==MD_LINK_VETH && !peer_name) {
             error=automatic_name(peer_space,"veth",peer_space==n ? name : NULL,generated_peer);
@@ -327,13 +315,10 @@ static int change_link(struct md_network_namespace *n,const struct nlmsghdr *h,c
         if (error) return error;
         if (c->kind==MD_LINK_VETH) {
             error=md_network_interface_add(peer_space,MD_LINK_VETH,peer_name,&peer);
-            if (error) { md_network_interface_remove(n,index); return error; }
+            if (error) return error;
             struct md_network_interface *peer_link=md_network_interface_find(peer_space,peer,NULL);
             peer_link->peer=index;
-            if (c->has_peer_tx_queue_length)
-                peer_link->info.tx_queue_length=c->peer_tx_queue_length;
-            if (c->has_peer_mtu) peer_link->info.mtu=c->peer_mtu;
-            if (c->has_peer_address) memcpy(peer_link->info.address,c->peer_address,6);
+            apply_settings(peer_link,&c->peer);
         }
         link=md_network_interface_find(n,index,NULL); link->peer=peer;
         if (c->kind==MD_LINK_VXLAN) {
@@ -342,13 +327,13 @@ static int change_link(struct md_network_namespace *n,const struct nlmsghdr *h,c
             unsigned mtu=underlay ? underlay->info.mtu : 1500;
             unsigned overhead=c->vxlan.local.family==AF_INET6 ? 70 : 50;
             if(mtu<overhead+68) return -EINVAL;
-            link->info.mtu=mtu-overhead;
+            link_mtu(link,mtu-overhead);
         }
     } else if (peer_target || (c->kind && c->kind!=link->kind)) return -EOPNOTSUPP;
     else if (c->kind==MD_LINK_VXLAN && memcmp(&c->vxlan,&link->vxlan,sizeof(c->vxlan))) return -EOPNOTSUPP;
-    if ((target && target!=n) || (c->name && strcmp(c->name,link->info.name))) {
+    if ((target && target!=n) || (requested && strcmp(requested,link->info.name))) {
         unsigned index=link->info.index;
-        int error=md_network_interface_move(n,index,target ? target : n,c->name);
+        int error=md_network_interface_move(n,index,target ? target : n,requested);
         if (error) return error;
         link=md_network_interface_find(target ? target : n,index,NULL);
     }
@@ -362,31 +347,37 @@ static int change_link(struct md_network_namespace *n,const struct nlmsghdr *h,c
         link->master=c->master; link->hairpin=link->isolated=0;
         ++link->bridge_lifetime;
     }
-    if (c->has_mtu) {
-        if (link->ipv6.mtu==link->info.mtu || link->ipv6.mtu>c->mtu) link->ipv6.mtu=c->mtu;
-        link->info.mtu=c->mtu;
-    }
+    apply_settings(link,&c->local);
     if (c->has_addrgen) link->ipv6.addr_gen_mode=c->addrgen;
-    if (c->has_tx_queue_length) link->info.tx_queue_length=c->tx_queue_length;
-    if (c->has_address) memcpy(link->info.address,c->address,6);
     if (c->has_hairpin) link->hairpin=c->hairpin;
     if (c->has_isolated) link->isolated=c->isolated;
     if (c->has_forward_delay) link->bridge_forward_delay=c->forward_delay;
     struct md_network_namespace *owner=target ? target : n;
     if ((was_up && !(link->info.flags&IFF_UP)) || (had_ipv6_mtu && link->info.mtu<1280))
         md_network_interface_ipv6_flush(owner,link);
-    if (!was_up || (!had_ipv6_mtu && link->info.mtu>=1280)) md_network_interface_up(link);
+    if ((link->info.flags&IFF_UP) && (!was_up || (!had_ipv6_mtu && link->info.mtu>=1280))) {
+        md_network_interface_up(link);
+        if (link->ipv6.use_tempaddr && !link->ipv6.disabled && link->info.mtu>=1280)
+            return md_network_address_refresh(owner,link,md_network_lifetime_now());
+    }
     return 0;
 }
+#define ROUTE_GROUPS (RTMGRP_IPV4_ROUTE|RTMGRP_IPV6_ROUTE)
+#define ADDRESS_GROUPS (RTMGRP_IPV4_IFADDR|RTMGRP_IPV6_IFADDR)
+#define RULE_GROUPS (RTMGRP_IPV4_RULE|(1U<<(RTNLGRP_IPV6_RULE-1)))
 struct topology_checkpoint {
     struct md_network_neighbors *neighbors;
     struct md_network_namespace *space;
     struct md_network_interface *links;
-    unsigned count,route_count,nexthop_count,rule_count;
+    struct md_network_link_mark mark;
+    struct md_network_stack_update stack;
+    struct md_network_vxlan_port *vxlan;
+    unsigned route_count,nexthop_count,rule_count;
     struct md_network_route_entry *routes;
     struct md_network_nexthop *nexthops;
     struct md_network_rule *rules;
-    unsigned char states[256];
+    uint32_t groups;
+    unsigned char states[MD_NETWORK_LINK_MAX];
 };
 static int checkpoint(struct topology_checkpoint *saved,struct md_network_namespace *n) {
     if (!n) return 0;
@@ -403,13 +394,32 @@ static int checkpoint(struct topology_checkpoint *saved,struct md_network_namesp
     if (n->route_count) memcpy(routes,n->routes,n->route_count*sizeof(*routes));
     if (n->nexthop_count) memcpy(nexthops,n->nexthops,n->nexthop_count*sizeof(*nexthops));
     if (n->rule_count) memcpy(rules,n->rules,n->rule_count*sizeof(*rules));
-    *saved=(struct topology_checkpoint){.space=n,.links=links,.count=n->count,
+    *saved=(struct topology_checkpoint){.space=n,.links=links,.mark=md_network_link_mark(n),
         .neighbors=md_network_neighbors_retain(n->neighbors),
         .routes=routes,.route_count=n->route_count,.nexthops=nexthops,.nexthop_count=n->nexthop_count,
-        .rules=rules,.rule_count=n->rule_count};
-    if (n->listeners) for (unsigned i=0;i<n->count;++i)
+        .rules=rules,.rule_count=n->rule_count,.groups=md_network_route_groups(n)};
+    if (saved->groups&RTMGRP_LINK) for (unsigned i=0;i<n->count;++i)
         saved->states[i]=md_network_interface_snapshot(n,&n->links[i]).state;
     return 0;
+}
+static int prepare_links(struct topology_checkpoint *saved) {
+    struct md_network_namespace *n=saved->space;
+    if (!n || n->count<=saved->mark.count) return 0;
+    /* A request appends one link or a veth pair. Only a new VXLAN
+     * needs a port; both ends of a pair may need packet interfaces. */
+    const struct md_network_interface *first=&n->links[saved->mark.count];
+    if (first->kind==MD_LINK_VXLAN) {
+        int error=md_network_vxlan_prepare(n,&first->vxlan,&saved->vxlan);
+        if (error) return error;
+    }
+    return md_network_stack_prepare(n,saved->mark.count,&saved->stack);
+}
+static void finish_links(struct topology_checkpoint *saved,int commit) {
+    struct md_network_namespace *n=saved->space;
+    if (!n) return;
+    md_network_vxlan_finish(saved->vxlan,commit);
+    md_network_stack_finish(&saved->stack,commit);
+    if (commit && n->count<saved->mark.count) md_network_links_prune(n);
 }
 static void checkpoint_finish(struct topology_checkpoint *saved,int commit) {
     struct md_network_namespace *n=saved->space;
@@ -418,7 +428,8 @@ static void checkpoint_finish(struct topology_checkpoint *saved,int commit) {
         md_network_neighbors_release(n->neighbors); n->neighbors=saved->neighbors; saved->neighbors=NULL;
         for (unsigned i=0;i<n->count;++i) md_network_tc_release(n->links[i].tc);
         free(n->links); n->links=saved->links; saved->links=NULL;
-        n->count=n->capacity=saved->count;
+        md_network_link_rewind(n,saved->mark);
+        n->capacity=n->count;
         n->route_count=saved->route_count;
         if (n->route_count) memcpy(n->routes,saved->routes,n->route_count*sizeof(*n->routes));
         n->nexthop_count=saved->nexthop_count;
@@ -426,7 +437,7 @@ static void checkpoint_finish(struct topology_checkpoint *saved,int commit) {
         n->rule_count=saved->rule_count;
         if (n->rule_count) memcpy(n->rules,saved->rules,n->rule_count*sizeof(*n->rules));
     }
-    if (saved->links) for (unsigned i=0;i<saved->count;++i) md_network_tc_release(saved->links[i].tc);
+    if (saved->links) for (unsigned i=0;i<saved->mark.count;++i) md_network_tc_release(saved->links[i].tc);
     free(saved->links);
     free(saved->routes);
     free(saved->nexthops);
@@ -455,20 +466,11 @@ static unsigned notify(struct md_network_namespace *n,const struct md_network_in
     return 0;
 }
 void md_network_route_link_created(struct md_network_namespace *n,unsigned index) {
-    struct md_network_interface *link=md_network_interface_find(n,index,NULL);
-    if (link) notify(n,link,RTM_NEWLINK,NULL,NULL);
-    md_network_forward_changed(n->fabric);
-}
-void md_network_route_link_removed(struct md_network_namespace *n,unsigned index) {
-    struct md_network_interface *link=md_network_interface_find(n,index,NULL);
-    if (!link) return;
-    md_network_tc_notify(n,index,link->tc,NULL);
-    for (unsigned i=0;i<link->address_count;++i) notify(n,link,RTM_DELADDR,&link->addresses[i],NULL);
-    for (unsigned i=0;i<n->route_count;++i)
-        if (n->routes[i].interface==index) notify(n,link,RTM_DELROUTE,NULL,&n->routes[i]);
-    notify(n,link,RTM_DELLINK,NULL,NULL);
-    md_network_interface_remove(n,index);
-    md_network_forward_changed(n->fabric);
+    if (md_network_route_groups(n)&RTMGRP_LINK) {
+        struct md_network_interface *link=md_network_interface_find(n,index,NULL);
+        if (link) notify(n,link,RTM_NEWLINK,NULL,NULL);
+    }
+    md_network_links_changed(n->fabric);
 }
 static int assignment_present(const struct md_network_interface *link,const struct md_network_ip_assignment *a,int identity) {
     for (unsigned i=0;link && i<link->address_count;++i) {
@@ -481,13 +483,16 @@ static int assignment_present(const struct md_network_interface *link,const stru
     return 0;
 }
 static unsigned notify_addresses(struct md_network_namespace *n,const struct md_network_interface *from,
-        const struct md_network_interface *to,int removed) {
+        const struct md_network_interface *to,int removed,uint32_t groups) {
+    if (!(groups&(ADDRESS_GROUPS|ROUTE_GROUPS))) return 0;
     unsigned published=0;
     for (unsigned i=0;i<from->address_count;++i) {
         const struct md_network_ip_assignment *a=&from->addresses[i];
-        if (!assignment_present(to,a,removed))
+        int ipv6=a->address.family==AF_INET6;
+        if ((groups&(ipv6 ? RTMGRP_IPV6_IFADDR : RTMGRP_IPV4_IFADDR)) && !assignment_present(to,a,removed))
             published+=notify(n,from,removed ? RTM_DELADDR : RTM_NEWADDR,a,NULL);
-        if (md_network_address_has_route(a) && md_network_connected_index(from,a)==(int)i
+        if ((groups&(ipv6 ? RTMGRP_IPV6_ROUTE : RTMGRP_IPV4_ROUTE))
+                && md_network_address_has_route(a) && md_network_connected_index(from,a)==(int)i
                 && md_network_connected_index(to,a)<0) {
             struct md_network_route_entry route=md_network_connected_route(from,a);
             published+=notify(n,from,removed ? RTM_DELROUTE : RTM_NEWROUTE,NULL,&route);
@@ -530,34 +535,44 @@ int64_t md_network_route_expire(struct md_network_fabric *fabric,int64_t now) {
     if (fabric->configuration_deadline>now) return fabric->configuration_deadline;
     for (struct md_network_namespace *n=fabric->spaces;n;n=n->next) {
         if (!n->configuration_deadline || n->configuration_deadline>now) continue;
+        uint32_t groups=md_network_route_groups(n);
         for (unsigned i=0;i<n->count;++i) {
             struct md_network_interface *link=&n->links[i];
-            struct md_network_interface before=*link;
+            struct md_network_interface before;
+            if (groups&(ADDRESS_GROUPS|ROUTE_GROUPS)) before=*link;
             md_network_address_refresh(n,link,now);
-            notify_addresses(n,&before,link,1);
-            notify_addresses(n,link,&before,0);
+            if (groups&(ADDRESS_GROUPS|ROUTE_GROUPS)) {
+                notify_addresses(n,&before,link,1,groups);
+                notify_addresses(n,link,&before,0,groups);
+            }
         }
-        for (unsigned i=0;i<n->route_count;) {
+        unsigned kept=0;
+        for (unsigned i=0;i<n->route_count;++i) {
             struct md_network_route_entry *r=&n->routes[i];
-            if (!r->valid_until || r->valid_until>now) { ++i; continue; }
-            notify(n,md_network_interface_find(n,r->interface,NULL),RTM_DELROUTE,NULL,r);
-            memmove(r,r+1,(--n->route_count-i)*sizeof(*r));
+            if (!r->valid_until || r->valid_until>now) {
+                if (kept!=i) n->routes[kept]=*r;
+                ++kept;
+            } else if (groups&ROUTE_GROUPS) {
+                notify(n,md_network_interface_find(n,r->interface,NULL),RTM_DELROUTE,NULL,r);
+            }
         }
+        n->route_count=kept;
         refresh_deadline(n);
+        md_network_stack_changed(n);
     }
     md_network_forward_changed(fabric);
     int64_t next=fabric_deadline(fabric);
     return next ? next : INT64_MAX;
 }
-static unsigned notify_changes(const struct topology_checkpoint *saved) {
+static unsigned notify_rules(const struct topology_checkpoint *saved) {
     struct md_network_namespace *n=saved->space;
-    if (!n || !n->listeners) return 0;
     unsigned published=0;
     for (unsigned pass=0;pass<2;++pass) {
         const struct md_network_rule *from=pass ? n->rules : saved->rules;
         unsigned count=pass ? n->rule_count : saved->rule_count;
         const struct md_network_rule *to=pass ? saved->rules : n->rules;
         unsigned other=pass ? saved->rule_count : n->rule_count;
+        if (count==other && (!count || !memcmp(from,to,count*sizeof(*from)))) break;
         for (unsigned i=0;i<count;++i) {
             unsigned occurrences=0,previous=0;
             for (unsigned j=0;j<=i;++j) occurrences+=!memcmp(&from[j],&from[i],sizeof(*from));
@@ -573,45 +588,93 @@ static unsigned notify_changes(const struct topology_checkpoint *saved) {
             }
         }
     }
+    return published;
+}
+static unsigned notify_nexthop(struct md_network_namespace *n,const struct md_network_nexthop *hop,unsigned type) {
+    union { struct nlmsghdr align; unsigned char bytes[256]; } packet;
+    const struct nlmsghdr request={0};
+    struct md_network_message out={.data=packet.bytes,.capacity=sizeof(packet)};
+    if (md_network_nexthop_reply(&out,&request,0,0,hop)) return 0;
+    packet.align.nlmsg_type=type;
+    return md_network_broadcast(n,RTNLGRP_NEXTHOP,packet.bytes,out.size);
+}
+static unsigned notify_nexthops(const struct topology_checkpoint *saved) {
+    struct md_network_namespace *n=saved->space;
+    unsigned published=0;
     for (unsigned pass=0;pass<2;++pass) {
         const struct md_network_nexthop *from=pass ? n->nexthops : saved->nexthops;
         unsigned count=pass ? n->nexthop_count : saved->nexthop_count;
         const struct md_network_nexthop *to=pass ? saved->nexthops : n->nexthops;
         unsigned other=pass ? saved->nexthop_count : n->nexthop_count;
+        if (count==other && (!count || !memcmp(from,to,count*sizeof(*from)))) break;
         for (unsigned i=0;i<count;++i) {
             unsigned j=0; while (j<other && to[j].id!=from[i].id) ++j;
             if (j<other && (!pass || !memcmp(&to[j],&from[i],sizeof(*from)))) continue;
-            unsigned char packet[256]; const struct nlmsghdr request={0};
-            struct md_network_message out={.data=packet,.capacity=sizeof(packet)};
-            if (!md_network_nexthop_reply(&out,&request,0,0,&from[i])) {
-                ((struct nlmsghdr *)packet)->nlmsg_type=pass ? RTM_NEWNEXTHOP : RTM_DELNEXTHOP;
-                published+=md_network_broadcast(n,RTNLGRP_NEXTHOP,packet,out.size);
-            }
+            published+=notify_nexthop(n,&from[i],pass ? RTM_NEWNEXTHOP : RTM_DELNEXTHOP);
         }
     }
-    for (unsigned i=0;i<saved->count;++i) {
+    return published;
+}
+static unsigned notify_old_link(struct md_network_namespace *n,const struct md_network_interface *old,
+        const struct md_network_interface *now,uint32_t groups) {
+    unsigned published=0;
+    if (groups&RTMGRP_TC) published+=md_network_tc_notify(n,old->info.index,old->tc,now ? now->tc : NULL);
+    published+=notify_addresses(n,old,now,1,groups);
+    if (!now && (groups&RTMGRP_LINK)) published+=notify(n,old,RTM_DELLINK,NULL,NULL);
+    return published;
+}
+void md_network_route_notify_retirement(struct md_network_namespace *n,const struct md_network_interface *link,uint32_t groups) {
+    unsigned index=link->info.index;
+    if (groups&(1U<<(RTNLGRP_NEXTHOP-1))) for (unsigned i=0;i<n->nexthop_count;++i)
+        if (n->nexthops[i].interface==index) notify_nexthop(n,&n->nexthops[i],RTM_DELNEXTHOP);
+    if (groups&ROUTE_GROUPS) for (unsigned i=0;i<n->route_count;++i)
+        if (n->routes[i].interface==index) notify(n,link,RTM_DELROUTE,NULL,&n->routes[i]);
+    notify_old_link(n,link,NULL,groups);
+}
+static unsigned notify_links(const struct topology_checkpoint *saved) {
+    struct md_network_namespace *n=saved->space;
+    uint32_t groups=saved->groups;
+    unsigned published=0;
+    for (unsigned i=0;i<saved->mark.count;++i) {
         const struct md_network_interface *old=&saved->links[i];
         const struct md_network_interface *now=snapshot_link(n->links,n->count,old->info.index);
-        published+=md_network_tc_notify(n,old->info.index,old->tc,now ? now->tc : NULL);
-        published+=notify_addresses(n,old,now,1);
-        if (!now) published+=notify(n,old,RTM_DELLINK,NULL,NULL);
+        published+=notify_old_link(n,old,now,groups);
     }
     for (unsigned i=0;i<n->count;++i) {
         const struct md_network_interface *now=&n->links[i];
-        const struct md_network_interface *old=snapshot_link(saved->links,saved->count,now->info.index);
-        if (!old) published+=md_network_tc_notify(n,now->info.index,NULL,now->tc);
-        int state_changed=old && saved->states[old-saved->links]!=md_network_interface_snapshot(n,now).state;
-        if (!old || memcmp(&old->info,&now->info,sizeof(now->info)) || old->kind!=now->kind
-                || old->peer!=now->peer || old->master!=now->master || state_changed
+        const struct md_network_interface *old=snapshot_link(saved->links,saved->mark.count,now->info.index);
+        if (!old && (groups&RTMGRP_TC)) published+=md_network_tc_notify(n,now->info.index,NULL,now->tc);
+        if ((groups&RTMGRP_LINK) && (!old || memcmp(&old->info,&now->info,sizeof(now->info)) || old->kind!=now->kind
+                || old->peer!=now->peer || old->master!=now->master || old->bridge_forward_delay!=now->bridge_forward_delay
                 || old->hairpin!=now->hairpin || old->isolated!=now->isolated
-                || old->ipv6.addr_gen_mode!=now->ipv6.addr_gen_mode)
+                || old->ipv6.addr_gen_mode!=now->ipv6.addr_gen_mode
+                || saved->states[old-saved->links]!=md_network_interface_snapshot(n,now).state))
             published+=notify(n,now,RTM_NEWLINK,NULL,NULL);
-        published+=notify_addresses(n,now,old,0);
+        published+=notify_addresses(n,now,old,0,groups);
     }
+    return published;
+}
+static unsigned notify_routes(const struct topology_checkpoint *saved) {
+    struct md_network_namespace *n=saved->space;
+    if (saved->route_count==n->route_count && (!n->route_count
+            || !memcmp(saved->routes,n->routes,n->route_count*sizeof(*n->routes)))) return 0;
+    unsigned published=0;
     for (unsigned i=0;i<saved->route_count;++i) if (!route_present(n->routes,n->route_count,&saved->routes[i]))
-        published+=notify(n,snapshot_link(saved->links,saved->count,saved->routes[i].interface),RTM_DELROUTE,NULL,&saved->routes[i]);
+        published+=notify(n,snapshot_link(saved->links,saved->mark.count,saved->routes[i].interface),RTM_DELROUTE,NULL,&saved->routes[i]);
     for (unsigned i=0;i<n->route_count;++i) if (!route_present(saved->routes,saved->route_count,&n->routes[i]))
         published+=notify(n,snapshot_link(n->links,n->count,n->routes[i].interface),RTM_NEWROUTE,NULL,&n->routes[i]);
+    return published;
+}
+static unsigned notify_changes(const struct topology_checkpoint *saved) {
+    /* The fabric lock spans checkpoint through publication. A subscription
+     * only selects work; actual delivery still decides whether rollback is legal. */
+    uint32_t groups=saved->groups;
+    unsigned published=0;
+    if (groups&RULE_GROUPS) published+=notify_rules(saved);
+    if (groups&(1U<<(RTNLGRP_NEXTHOP-1))) published+=notify_nexthops(saved);
+    if (groups&(RTMGRP_LINK|RTMGRP_TC|ADDRESS_GROUPS|ROUTE_GROUPS)) published+=notify_links(saved);
+    if (groups&ROUTE_GROUPS) published+=notify_routes(saved);
+    if (groups&RTMGRP_NEIGH) published+=md_network_neighbors_notify(saved->space,saved->neighbors);
     return published;
 }
 int md_network_route_query(unsigned type) {
@@ -636,6 +699,7 @@ int md_network_route_privacy(struct md_network_namespace *n,uint64_t scope,unsig
     if (!error) {
         if (scope==MD_NET_SCOPE_ALL) n->all6.use_tempaddr=value;
         notify_changes(&saved); refresh_deadline(n); fabric_deadline(n->fabric);
+        md_network_stack_changed(n);
         md_network_forward_changed(n->fabric);
     }
     checkpoint_finish(&saved,!error);
@@ -654,6 +718,7 @@ int md_network_route_disable_ipv6(struct md_network_namespace *n,uint64_t scope,
     }
     if (scope==MD_NET_SCOPE_ALL) n->all6.disabled=disabled;
     notify_changes(&saved); checkpoint_finish(&saved,1);
+    md_network_stack_changed(n);
     refresh_deadline(n); fabric_deadline(n->fabric); return 0;
 }
 static int empty_dump(const struct nlmsghdr *h,int dump) {
@@ -681,15 +746,7 @@ static int strict_query(const struct nlmsghdr *h,int dump) {
     if (h->nlmsg_type==RTM_GETLINK) {
         const struct ifinfomsg *m=NLMSG_DATA(h);
         if (m->__ifi_pad || m->ifi_type || m->ifi_flags || m->ifi_change || (dump && m->ifi_index)) return -EINVAL;
-        /* Non-dump lookup and extension masks use the normal typed parser.
-         * Filters not represented by our link catalogue must not broaden dumps. */
-        if (dump) {
-            struct attrs attrs;
-            int r=attributes(IFLA_RTA(m),h->nlmsg_len-NLMSG_LENGTH(body),&attrs,IFLA_MAX);
-            if (r) return r;
-            for (unsigned i=1;i<=IFLA_MAX;++i)
-                if (attrs.v[i] && i!=IFLA_EXT_MASK && i!=IFLA_MASTER) return -EOPNOTSUPP;
-        }
+        /* link_fields validates strict dump selectors during the typed parse. */
     } else if (dump && h->nlmsg_type==RTM_GETADDR) {
         const struct ifaddrmsg *m=NLMSG_DATA(h);
         if (m->ifa_prefixlen || m->ifa_flags || m->ifa_scope) return -EINVAL;
@@ -733,21 +790,21 @@ long md_network_route(struct md_network_namespace *n,const struct md_identity *i
     }
     if (!query && !md_identity_capable_in(identity,n->owner,CAP_NET_ADMIN)) error=-EPERM;
     struct md_network_message out={.data=data,.capacity=capacity};
-    struct link_change change={0}; struct attrs attrs={0};
-    struct md_network_namespace *target=NULL,*peer_target=NULL;
+    struct link_change change={0};
+    struct md_network_namespace *target=NULL;
     int link=h->nlmsg_type==RTM_GETLINK || h->nlmsg_type==RTM_NEWLINK || h->nlmsg_type==RTM_SETLINK || h->nlmsg_type==RTM_DELLINK;
-    if (!error && link) error=parse_link(h,&change,&attrs);
-    if (!error && link && change.namespace.kind) {
-        error=resolver && resolver->resolve ? resolver->resolve(resolver->context,change.namespace,&target) : -EOPNOTSUPP;
-        if (!error && (!md_identity_capable_in(identity,target->owner,CAP_NET_ADMIN))) error=-EPERM;
+    int address=h->nlmsg_type==RTM_GETADDR || h->nlmsg_type==RTM_NEWADDR || h->nlmsg_type==RTM_DELADDR;
+    if (!error && link) error=parse_link(h,&change,dump && strict);
+    int creating_peer=change.peer.namespace.kind!=MD_NETWORK_TARGET_NONE;
+    if (!error && (creating_peer || change.local.namespace.kind)) {
+        /* A selector belongs only to a move or peer creation. Deletion must
+         * journal the actual peer, never a request-supplied namespace. */
+        if (query || h->nlmsg_type==RTM_DELLINK || !resolver || !resolver->resolve
+                || (creating_peer && (change.local.namespace.kind || h->nlmsg_type!=RTM_NEWLINK || !(h->nlmsg_flags&NLM_F_CREATE)))
+                || (!creating_peer && change.has_master)) error=-EOPNOTSUPP;
+        else error=resolver->resolve(resolver->context,creating_peer ? change.peer.namespace : change.local.namespace,&target);
+        if (!error && !md_identity_capable_in(identity,target->owner,CAP_NET_ADMIN)) error=-EPERM;
         if (!error && target->fabric!=n->fabric) error=-EXDEV;
-        if (!error && (query || change.has_master)) error=-EOPNOTSUPP;
-    }
-    if (!error && link && change.peer_namespace.kind) {
-        error=resolver && resolver->resolve ? resolver->resolve(resolver->context,change.peer_namespace,&peer_target) : -EOPNOTSUPP;
-        if (!error && !md_identity_capable_in(identity,peer_target->owner,CAP_NET_ADMIN)) error=-EPERM;
-        if (!error && peer_target->fabric!=n->fabric) error=-EXDEV;
-        if (!error && (query || target)) error=-EOPNOTSUPP;
     }
     pthread_mutex_lock(&n->fabric->lock);
     /* A link mutation touches its owner and at most one peer/move target.
@@ -755,11 +812,10 @@ long md_network_route(struct md_network_namespace *n,const struct md_identity *i
      * tentative edits invisible until their first notification or response
      * enters the native queue. */
     struct topology_checkpoint saved[2]={0};
-    unsigned next_index=n->fabric->next_index;
     if (!error && !query) {
-        struct md_network_namespace *other=peer_target ? peer_target : target;
+        struct md_network_namespace *other=target;
         if (!other && link) {
-            struct md_network_interface *found=md_network_interface_find(n,change.index,change.name);
+            struct md_network_interface *found=md_network_interface_find(n,change.index,selected_name(&change.local));
             if (found) other=md_network_interface_owner(n->fabric,found->peer);
         }
         error=checkpoint(&saved[0],n);
@@ -773,13 +829,12 @@ long md_network_route(struct md_network_namespace *n,const struct md_identity *i
                             && (change.family!=AF_BRIDGE || n->links[i].master))
                         error=link_reply(&out,h,port,1,n,&n->links[i],change.family);
             } else {
-                struct md_network_interface *found=md_network_interface_find(n,change.index,change.name);
+                struct md_network_interface *found=md_network_interface_find(n,change.index,selected_name(&change.local));
                 error=found && (change.family!=AF_BRIDGE || found->master)
                     ? link_reply(&out,h,port,0,n,found,change.family) : -ENODEV;
             }
-        } else if (link) error=change_link(n,h,&change,target,peer_target);
-        else if (h->nlmsg_type==RTM_GETADDR || h->nlmsg_type==RTM_NEWADDR || h->nlmsg_type==RTM_DELADDR)
-            error=md_network_addresses(n,h,port,dump,&out);
+        } else if (link) error=change_link(n,h,&change,creating_peer ? NULL : target,creating_peer ? target : NULL);
+        else if (address) error=md_network_addresses(n,h,port,dump,&out);
         else if (h->nlmsg_type==RTM_GETROUTE || h->nlmsg_type==RTM_NEWROUTE || h->nlmsg_type==RTM_DELROUTE)
             error=md_network_routes(n,h,port,dump,strict,&out);
         else if (h->nlmsg_type==RTM_GETNEXTHOP || h->nlmsg_type==RTM_NEWNEXTHOP || h->nlmsg_type==RTM_DELNEXTHOP)
@@ -796,12 +851,9 @@ long md_network_route(struct md_network_namespace *n,const struct md_identity *i
         error=md_network_endpoint_policy_update(n,n->filter);
     if (!error && !query && (h->nlmsg_type==RTM_NEWROUTE || h->nlmsg_type==RTM_DELROUTE
             || h->nlmsg_type==RTM_NEWRULE || h->nlmsg_type==RTM_DELRULE
-            || h->nlmsg_type==RTM_NEWNEXTHOP || h->nlmsg_type==RTM_DELNEXTHOP || (link && change.has_mtu)))
+            || h->nlmsg_type==RTM_NEWNEXTHOP || h->nlmsg_type==RTM_DELNEXTHOP || (link && change.local.has_mtu)))
         error=md_network_endpoint_transport_update(n);
-    struct md_network_vxlan_update *vxlan=NULL;
-    if (!query && link) for(unsigned i=0;!error && i<2;++i)
-        if(saved[i].space) error=md_network_neighbors_prune(saved[i].space);
-    if (!error && !query && link) error=md_network_vxlan_prepare(n,&vxlan);
+    if (!query && link) for (unsigned i=0;!error && i<2;++i) error=prepare_links(&saved[i]);
     if (error) out.size=0;
     int encoded=md_network_message_done(&out,original,port,error,dump,options&MD_NETWORK_ROUTE_CAPPED_ACK);
     unsigned published=0;
@@ -809,14 +861,11 @@ long md_network_route(struct md_network_namespace *n,const struct md_identity *i
      * is still pending in network managers. Once any observer can see a change
      * (or queue overflow), a lost ACK cannot roll the topology back. */
     if (!error && !encoded && !query)
-        for (unsigned i=0;i<2;++i) {
-            published+=notify_changes(&saved[i]);
-            if (saved[i].space) published+=md_network_neighbors_notify(saved[i].space,saved[i].neighbors);
-        }
+        for (unsigned i=0;i<2;++i) published+=notify_changes(&saved[i]);
     if (!encoded && out.size && publication)
         encoded=publication->publish(publication->context,out.data,out.size);
     int commit=!error && (!encoded || published);
-    md_network_vxlan_finish(vxlan,commit);
+    if (!query && link) for (unsigned i=0;i<2;++i) finish_links(&saved[i],commit);
     if (commit && !query) {
         for (unsigned i=0;i<2;++i) {
             if (saved[i].space) {
@@ -825,14 +874,15 @@ long md_network_route(struct md_network_namespace *n,const struct md_identity *i
             }
         }
         fabric_deadline(n->fabric);
-        md_network_forward_changed(n->fabric);
+        if (link) md_network_links_changed(n->fabric);
+        else {
+            if (address) md_network_stack_changed(n);
+            md_network_forward_changed(n->fabric);
+        }
     }
     for (unsigned i=0;i<2;++i) checkpoint_finish(&saved[i],commit);
-    if (vxlan && !commit) md_network_stack_changed(n);
-    if (!query && !commit) n->fabric->next_index=next_index;
     pthread_mutex_unlock(&n->fabric->lock);
     md_network_namespace_release(target);
-    md_network_namespace_release(peer_target);
     return encoded ? encoded : (long)out.size;
 }
 static int legacy_request(struct md_network_namespace *n,const struct md_identity *id,struct nlmsghdr *header) {
@@ -911,7 +961,10 @@ int md_network_route_address_ioctl(struct md_network_namespace *n,const struct m
         if(!error) error=md_network_endpoint_transport_update(n);
         if(error) *link=before;
         else {
-            notify_addresses(n,&before,link,1); notify_addresses(n,link,&before,0);
+            uint32_t groups=md_network_route_groups(n);
+            notify_addresses(n,&before,link,1,groups);
+            notify_addresses(n,link,&before,0,groups);
+            md_network_stack_changed(n);
             md_network_forward_changed(n->fabric);
         }
     }

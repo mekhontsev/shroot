@@ -10,6 +10,7 @@
 struct md_ipc_credentials;
 struct ucred;
 struct sockaddr_un;
+#define MD_IPC_PEER_PREFIX "md-guest-peer-"
 struct md_ipc_claim {
     pid_t native;
     int pidfd;
@@ -43,6 +44,17 @@ struct md_ipc_binding {
     int receive_only;
 };
 int md_ipc_credentials_bind(struct md_ipc_credentials *, int socket, struct md_ipc_binding *);
+/* Immutable only while the caller retains this socket. The association with
+ * a peer, unlike its type and cookie, is read at the time of binding. */
+struct md_ipc_socket_key { uint64_t cookie; int type; };
+int md_ipc_socket_cookie(int socket,uint64_t *);
+int md_ipc_socket_identify(int socket,struct md_ipc_socket_key *);
+/* Both cookies come from the same successful AF_UNIX creation, under
+ * its table turn, or from the worker's retained socket descriptions. */
+int md_ipc_credentials_pair(struct md_ipc_credentials *,const struct md_identity *,
+    const struct md_pid_identity *,pid_t,const uint64_t cookies[2]);
+int md_ipc_credentials_bind_key(struct md_ipc_credentials *,const struct md_ipc_socket_key *,
+    struct md_ipc_binding *);
 /* An addressed datagram selects the receiving endpoint, not the sender's
  * connected peer. A pathname anchor names the exact bound inode. */
 int md_ipc_credentials_destination(struct md_ipc_credentials *,const struct sockaddr_un *,
@@ -82,7 +94,7 @@ int md_ipc_credentials_dispatch(struct md_ipc_credentials *);
 /* A bound pathname belongs to the live socket, not the caller's current mount
  * tree. Record its private kernel endpoint once; lookup survives namespace
  * changes, unlink and socket activation without retaining a socket FD. */
-int md_ipc_socket_path_publish(struct md_ipc_credentials *,int socket,const char *path);
+int md_ipc_socket_path_publish(struct md_ipc_credentials *,const char *endpoint,const char *path);
 int md_ipc_socket_path(struct md_ipc_credentials *,const char *endpoint,char *,size_t);
 void md_ipc_credentials_execute(struct md_ipc_credentials *, const struct md_identity *, const struct md_pid_identity *,
     const struct md_fs_request *, struct md_fs_result *, const struct md_fs_output *);

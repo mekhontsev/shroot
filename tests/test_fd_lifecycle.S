@@ -22,7 +22,7 @@ md_lifecycle_bridge_trap:
 .global md_lifecycle_open
 .type md_lifecycle_open, %function
 md_lifecycle_open:
-    mov x4, x1
+    mov w4, w1
     mov x1, x0
     mov x0, #-100
     cbz x4, 1f

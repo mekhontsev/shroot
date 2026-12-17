@@ -39,12 +39,12 @@ separate from successful namespace package-lifecycle checks.
   the next stage's budget. Building the device and proc trees reports completed
   preparation steps, not retries or timer ticks. Teardown joins the worker
   before releasing its state.
-- `fs_client.c` is freestanding: no libc, SQLite, heap, mutex, shared socket or
-  thread-local errno. Invocation-local scratch and raw syscalls permit nested
-  calls from a signal handler. Guest-pointer validation remains the adapter's
-  responsibility before calling this API. Request and reply phases reuse one
-  invocation-local wire buffer after send completes, keeping both full packets
-  off the stack at the same time without a shared scratch area.
+- `fs_client.c` validates replies and delivers payloads for both transports.
+  The freestanding guest uses a mapped frame; native clients reuse one
+  invocation-local wire buffer for request and reply. A copy callback consumes
+  the validated bytes directly, before acknowledging a directory or watch read.
+  Host path redirects stay in the response for the caller. Guest-pointer
+  validation remains the adapter's responsibility.
 - `fs_wire.c` owns bounded packets, native FD transfer, peer checks and deadline
   waits. `fs_rpc.h` is the typed client contract; `fs_wire.h` is the internal
   same-build ARM64 wire format. Unknown versions are rejected, not migrated.
@@ -93,8 +93,11 @@ descriptor dispatch use one ordered virtual-provider selection. `fs_control`
 prepares the carrier before publishing typed behavior and origin: a failed open
 cannot leave a registered control object, and every failure closes its carrier.
 Anonymous Landlock/BPF/fscontext descriptors and proc fdinfo use the same
-publication contract without a mount origin. Providers retain their own access,
-readonly and IO semantics.
+publication contract without a mount origin. `fs_handle` takes ownership of
+each Landlock ruleset, BPF program or map reference, including on failure.
+Duplicates retain the handle; lookup borrows only from a matching logical
+type, never from a carrier name. Filesystem contexts and other providers
+retain their own access, readonly and IO semantics.
 
 `MD_FS_SYNC` carries a validated real data/directory FD and an explicit
 file/data/filesystem barrier mode. Origin metadata still selects the owning
@@ -212,11 +215,22 @@ keeps guest copy/patch tools from trying to reproduce Android labels in Linux.
 Directory reads return bounded Linux getdents64 records. Explicit capacity and
 offset fields are validated, as are returned record boundaries, cookies and names.
 The native directory open-file-description offset supplies shared position across
-dup/fork/exec/SCM_RIGHTS and service restart. Read/seek are serialized by this
-owner; raw kernel directory reads or another service must not operate on that
-same description. Independent opens have independent positions. A provider may
+dup/fork/exec/SCM_RIGHTS and service restart. The filesystem worker admits
+reads and seeks on that description immediately before execution, across
+buffered requests, RPC and notifications. A read awaiting delivery retains
+its turn through acknowledgement. A seek with no conflicting turn executes
+without a reservation. Raw kernel directory reads or another service must not
+operate on that same description. Independent opens have independent positions
+even when the host only supports ordering by inode. A provider may
 skip hidden entries even when it returns no bytes: commit its exact next cookie
 on successful delivery, and restore the original position on read or copy failure.
+
+When a directory cursor needs guest-side FD export, a proven inode-store
+directory can establish a reusable channel. Later seeks and reads work even
+when the FD table fills up. Without that proof and without an existing channel,
+use a one-shot transfer: a cursor may enumerate its own descriptor table and
+must not keep finding a new channel after closing the previous one.
+
 Import is an offline store operation, not a blocking request on this event loop.
 
 The wire contains fixed-width metadata rather than a libc-specific stat layout.

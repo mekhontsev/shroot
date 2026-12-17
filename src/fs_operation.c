@@ -63,7 +63,7 @@ int md_fs_request_validate(const struct md_fs_request *q) {
             descriptors|=1U<<i;
         } else if (q->capture[i].flags) return -EINVAL;
         if (q->object[i]) {
-            if (q->directory[i]!=-1 || q->origin[i] || !md_fs_object_id_valid(q->object[i])
+            if (q->directory[i]!=-1 || q->origin[i] || !md_hex_id(q->object[i])
                     || (md_fs_operation_data_inputs(q->operation)&(1U<<i))) return -EINVAL;
             descriptors|=1U<<i;
         }
@@ -215,7 +215,7 @@ int md_fs_request_validate(const struct md_fs_request *q) {
         return q->directory[1]<0 || !*a || *b || q->mode || q->capacity || q->offset ? -EINVAL : 0;
     if (q->operation==MD_FS_TASK_PATH)
         return (descriptors&2) || (!*a && descriptors!=1) || *b || q->flags || q->capacity
-            || (q->mode!=MD_FS_TASK_CHDIR && q->mode!=MD_FS_TASK_TRUNCATE && q->mode!=MD_FS_TASK_FCHDIR)
+            || (!md_fs_task_directory(q->mode) && q->mode!=MD_FS_TASK_TRUNCATE)
             || (q->mode!=MD_FS_TASK_TRUNCATE && q->offset)
             || (q->mode==MD_FS_TASK_FCHDIR && (q->directory[0]<0 || *a || q->object[0])) ? -EINVAL : 0;
     if (q->operation==MD_FS_MKNOD)
@@ -248,7 +248,7 @@ int md_fs_request_validate(const struct md_fs_request *q) {
         return descriptors != 1 || *a || *b || q->mode || q->offset
             || (q->operation != MD_FS_SETCAP && (q->capacity || q->flags))
             || q->capacity > MD_FILE_CAPABILITY_MAX ? -EINVAL : 0;
-    if ((q->capacity && q->operation != MD_FS_GETDENTS && q->operation != MD_FS_WATCH_READ) || q->capacity > PATH_MAX
+    if ((q->capacity && !md_fs_operation_receipt(q->operation)) || q->capacity > PATH_MAX
             || (q->offset && q->operation != MD_FS_SEEKDIR)) return -EINVAL;
     if (q->operation == MD_FS_REOPEN)
         return descriptors != 1 || *a || *b || (q->mode&~(MD_FS_REOPEN_MUTABLE|MD_FS_REOPEN_NATIVE|MD_FS_REOPEN_EXECUTE)) ? -EINVAL : 0;
@@ -272,7 +272,7 @@ int md_fs_request_validate(const struct md_fs_request *q) {
         return descriptors || !*a || *b || (q->mode&~MD_FS_OBJECT_EXECUTE) ? -EINVAL : 0;
     if (q->operation == MD_FS_OPEN_IMAGE)
         return (descriptors & 2) || !*a || *b || (q->mode&~MD_FS_IMAGE_INTERPRETER) || (q->flags & ~O_NOFOLLOW) ? -EINVAL : 0;
-    if (q->operation == MD_FS_GETDENTS || q->operation == MD_FS_SEEKDIR) {
+    if (md_fs_operation_cursor(q->operation)) {
         if (descriptors != 1 || *a || *b || q->mode) return -EINVAL;
         return q->operation == MD_FS_GETDENTS ? (q->flags ? -EINVAL : 0)
             : (q->flags == SEEK_SET || q->flags == SEEK_CUR ? 0 : -EINVAL);
@@ -280,10 +280,10 @@ int md_fs_request_validate(const struct md_fs_request *q) {
     if (q->operation == MD_FS_SOCKET_BIND)
         return !(descriptors & 2) || !*a || q->flags || (q->mode & ~0777) ? -EINVAL : 0;
     if (q->operation == MD_FS_SOCKET_ADDRESS)
-        return (descriptors & 2) || (!*a && !(descriptors & 1)) || *b || q->flags || q->mode ? -EINVAL : 0;
+        return (descriptors & 2) || (!*a && !(descriptors & 1)) || *b
+            || (q->flags&~MD_FS_SOCKET_PIN) || q->mode ? -EINVAL : 0;
     if (q->operation == MD_FS_SOCKET_NAME)
-        return (descriptors & 2) || !*a || *b || q->flags || q->mode
-            || (q->operation == MD_FS_SOCKET_NAME && descriptors) ? -EINVAL : 0;
+        return descriptors || !*a || *b || q->flags || q->mode ? -EINVAL : 0;
     int binary = q->operation == MD_FS_LINK || q->operation == MD_FS_RENAME;
     int proc_leaf=q->operation==MD_FS_OPEN && (q->flags&(O_PATH|O_NOFOLLOW))==(O_PATH|O_NOFOLLOW);
     if ((!binary && !proc_leaf && (descriptors & 2))

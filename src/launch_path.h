@@ -5,10 +5,12 @@
 #include <errno.h>
 #include <sys/mman.h>
 
+#define MD_GUEST_DEFAULT_PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 /* Startup-only environment storage, released with the exec image. */
 static inline long md_launch_path(const char *prefix, const char *path, char **out) {
     if (!prefix || !*prefix) return -EINVAL;
-    if (!path) path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    if (!path) path = MD_GUEST_DEFAULT_PATH;
     size_t a = md_length(prefix), b = md_length(path);
     if (a > MD_EXEC_BYTES || b > MD_EXEC_BYTES - a || a + b > MD_EXEC_BYTES - 7) return -E2BIG;
     size_t size = a + b + 7;

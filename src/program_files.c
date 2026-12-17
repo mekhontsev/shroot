@@ -1,102 +1,75 @@
 #define _GNU_SOURCE
-#include "program_files.h"
-#include "namespace_internal.h"
-#include "proc_paths.h"
+#include "command.h"
 #include "file_calls.h"
-#include "raw.h"
+#include "host_open.h"
 #include "linux_abi.h"
-#include <fcntl.h>
+#include "proc_paths.h"
+#include "raw.h"
 #include <errno.h>
-#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
-long md_program_open(const struct md_fs *fs, const char *path, int executable) {
-    long fd;
-    if (fs->endpoint[0])
-        fd = md_namespace_open(fs, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
-    else {
-        char host[PATH_MAX];
-        long r = md_fs_resolve(fs, AT_FDCWD, path, MD_PATH_FOLLOW, host);
-        if (r < 0)
-            return r;
-        fd = RAW4(openat, AT_FDCWD, host, O_RDONLY | O_CLOEXEC, 0);
-    }
-    if (fd < 0)
+/* A descriptor supplied by execveat is borrowed. Named images already belong
+ * to this preparation and must not go through this duplication path. */
+static long readable(int fd) {
+    struct stat st;
+    long r=RAW2(fstat,fd,&st);
+    if (r<0) return r;
+    if (S_ISLNK(st.st_mode)) return -ELOOP;
+    if (!S_ISREG(st.st_mode)) return -EACCES;
+    long flags=RAW2(fcntl,fd,F_GETFL);
+    if (flags<0) return flags;
+    /* Do not reopen readable sealed memfds through proc: Android may deny it. */
+    if (!(flags&O_PATH) && (flags&MD_O_ACCMODE)!=O_WRONLY)
         return fd;
-    if (executable) {
-        long r = RAW4(faccessat2, fd, "", X_OK, AT_EMPTY_PATH | MD_AT_EACCESS);
-        if (r < 0) {
-            RAW1(close, fd);
-            return r;
-        }
-    }
+    char link[64]; md_descriptor_path(link,0,(unsigned)fd);
+    return RAW4(openat,AT_FDCWD,link,O_RDONLY|O_CLOEXEC,0);
+}
+
+static long capture(int base, const char *path, struct md_program *program) {
+    long r=md_copy(program->identity.path,sizeof(program->identity.path),path);
+    if (r<0) return r;
+    long pin=RAW3(fcntl,base,F_DUPFD_CLOEXEC,0);
+    if (pin<0) return pin;
+    r=readable((int)pin);
+    if (r!=pin) RAW1(close,pin);
+    return r;
+}
+
+static long acquire(const struct md_fs *fs, int base, const char *path, int flags,
+        struct md_program *program) {
+    const char *exe=fs->image && fs->image->executable_path ? fs->image->executable_path : "";
+    char host[PATH_MAX];
+    long fd=md_file_open_direct(fs,exe,base,path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|flags,0,host);
+    if (fd<0) return fd;
+    struct md_proc_path ref=md_proc_path(path);
+    int r=ref.kind==MD_PROC_EXE && !*ref.tail && *exe
+        ? md_copy(program->identity.path,sizeof(program->identity.path),exe)
+        : md_fs_guest(fs,host,program->identity.path);
+    if (r<0) { RAW1(close,fd); return r; }
     return fd;
 }
-static long program_identity(const struct md_fs *fs, int base, const char *path, char *out) {
-    if (fs->endpoint[0])
-        return md_copy(out, PATH_MAX, path);
-    char host[PATH_MAX];
-    long r = md_fs_resolve(fs, base, path, MD_PATH_FOLLOW, host);
-    return r < 0 ? r : md_fs_guest(fs, host, out);
-}
-static long object_identity(const struct md_fs *fs, struct md_program *program) {
-    memset(program->identity.object, 0, sizeof(program->identity.object));
-    if (!fs->endpoint[0]) return 0;
-    struct md_fs_request q = {.operation = MD_FS_OBJECT_ID, .directory = {program->fd, -1}};
-    struct md_fs_response out;
-    long r = md_fs_call(fs->endpoint, 5000, &q, &out);
-    if (!r) r = out.result.error;
-    if (!r) memcpy(program->identity.object, out.data, sizeof(program->identity.object));
-    return r;
-}
-long md_program_capture(const struct md_fs *fs, int fd, const char *path, struct md_program *program) {
-    *program=(struct md_program){.fd=-1};
-    long r = md_copy(program->identity.path, sizeof(program->identity.path), path);
-    if (r < 0) return r;
-    r = RAW3(fcntl, fd, F_DUPFD_CLOEXEC, 0);
-    if (r >= 0) {
-        program->fd = (int)r;
-        r = object_identity(fs, program);
-        if (r < 0) { RAW1(close, program->fd); program->fd = -1; }
+
+int md_command_direct(const struct md_fs *fs, struct md_command *c, int base,
+        const char *path, int flags, int inaccessible) {
+    if (fs->endpoint[0]) return -EINVAL;
+    struct md_command_recipe recipe={0};
+    struct md_command_images images=MD_COMMAND_IMAGES_EMPTY;
+    enum md_command_file kind=MD_COMMAND_EXECUTABLE;
+    char next[MD_INTERPRETER_MAX];
+    for (;;) {
+        struct md_program current={.fd=-1};
+        long fd=*path ? acquire(fs,base,path,flags,&current) : capture(base,c->path,&current);
+        if (fd<0) { md_command_images_close(&images); return (int)fd; }
+        current.fd=(int)fd;
+        int r=md_command_images_step(&recipe,&images,&current,kind,inaccessible,next,NULL,NULL);
+        if (r<0) return r;
+        if (!r) break;
+        kind=(enum md_command_file)(r-1);
+        path=next; base=AT_FDCWD; flags=0;
     }
-    return r;
-}
-static long acquire(const struct md_fs *fs, int base, const char *path, int flags,
-        struct md_program *program,unsigned mode) {
-    *program=(struct md_program){.fd=-1};
-    memset(program->identity.object, 0, sizeof(program->identity.object));
-    char routed[PATH_MAX];
-    if (fs->endpoint[0]) {
-        long r = md_copy(routed, sizeof(routed), path);
-        if (!r) r = md_namespace_relative_mount(fs, base, routed);
-        if (r < 0) return r;
-        path = routed;
-    }
-    if (fs->endpoint[0] && !md_fs_host_path(fs, path)) {
-        struct md_fs_request q = {.operation = MD_FS_OPEN_IMAGE, .directory = {base, -1},
-            .path = {path, NULL}, .flags = (unsigned)flags,.mode=mode};
-        struct md_fs_response out;
-        long r = md_namespace_request(fs, &q, &out);
-        if (r < 0) return r;
-        memcpy(&program->identity, out.data, out.result.size);
-        program->fd = out.result.fd;
-        return 0;
-    }
-    unsigned long args[6] = {(unsigned long)base, (unsigned long)path, O_RDONLY | O_CLOEXEC | flags};
-    const char *exe = fs->image && fs->image->executable_path ? fs->image->executable_path : "";
-    long r = md_file_call(fs, exe, SYS_openat, args);
-    if (r < 0) return r;
-    program->fd = (int)r;
-    struct md_proc_path ref = md_proc_path(path);
-    r = ref.kind == MD_PROC_EXE && !*ref.tail && *exe
-        ? md_copy(program->identity.path, sizeof(program->identity.path), exe)
-        : program_identity(fs, base, path, program->identity.path);
-    if (!r) r = object_identity(fs, program);
-    if (r < 0) { RAW1(close, program->fd); program->fd = -1; }
-    return r;
-}
-long md_program_acquire(const struct md_fs *fs,int base,const char *path,int flags,struct md_program *program) {
-    return acquire(fs,base,path,flags,program,0);
-}
-long md_program_interpreter(const struct md_fs *fs,const char *path,struct md_program *program) {
-    return acquire(fs,AT_FDCWD,path,0,program,MD_FS_IMAGE_INTERPRETER);
+    c->fd=images.program;
+    c->interpreter_fd=images.loader;
+    c->execfd=images.execfd;
+    return md_command_apply_recipe(c,&recipe);
 }

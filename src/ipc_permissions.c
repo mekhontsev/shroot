@@ -1,6 +1,10 @@
 #include "ipc_permissions.h"
 #include <errno.h>
 
+struct ipc64_perm md_ipc_perm_new(const struct md_identity *id,int key,unsigned flags) {
+    return (struct ipc64_perm){.key=key,.uid=id->uid.effective,.cuid=id->uid.effective,
+        .gid=id->gid.effective,.cgid=id->gid.effective,.mode=flags&0777};
+}
 int md_ipc_perm_access(const struct md_user_namespace *owner, const struct md_identity *id,
         const struct ipc64_perm *p, unsigned mode) {
     if (md_identity_capable_in(id,owner,CAP_IPC_OWNER)) return 0;

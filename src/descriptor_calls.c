@@ -6,7 +6,9 @@
 #include "fd_client.h"
 #include "guest_execution.h"
 #include "fd_filter.h"
+#include "pair_receipt.h"
 #include "fs_buffer.h"
+#include "fs_path_call.h"
 #include "watch_calls.h"
 #include "interception.h"
 #include "proc_control.h"
@@ -81,23 +83,77 @@ long md_descriptor_duplicate(const struct md_fs *fs, long nr, const unsigned lon
     if (buffer) md_adapter_buffer_release();
     return result<0 ? result : released<0 ? released : result;
 }
-long md_descriptor_pair(long nr, const unsigned long *a) {
-    int ends[2]={-1,-1};
-    unsigned long output=a[nr==SYS_pipe2 ? 0 : 3];
-    long result=md_fd_control(MD_FD_PAIR_BEGIN,0,0,0);
+static long pair_identity(const struct md_pair_receipt *shared) {
+    /* A task-local query is cheaper unless each call needs a checkpoint.
+     * Request local cookies only if capture failed before registration. */
+    if (shared->capture_cookies) {
+        long result=md_fd_control(MD_FD_PAIR_IDENTITY,0,0,0);
+        if (result!=MD_PAIR_NEED_COOKIES) return result;
+    }
+    uint64_t cookies[2];
+    for (unsigned i=0;i<2;++i) {
+        unsigned length=sizeof(cookies[i]);
+        long result=RAW5(getsockopt,shared->ends[i],SOL_SOCKET,SO_COOKIE,&cookies[i],&length);
+        if (result<0) return result;
+        if (length!=sizeof(cookies[i]) || !cookies[i]) return -EPROTO;
+    }
+    return md_fd_control(MD_FD_PAIR_IDENTITY,0,cookies[0],cookies[1]);
+}
+long md_pair_create(long nr,const unsigned long *a,struct md_pair_result *pair) {
+    int *output=(int *)a[nr==SYS_pipe2 ? 0 : 3];
+    struct md_pair_receipt *shared=pair->receipt;
+    int *ends=shared ? shared->ends : pair->ends;
+    ends[0]=ends[1]=-1;
+    struct md_entry_native local={0};
+    struct md_entry_native *create=shared ? &shared->create : &local;
+    create->number=nr;
+    create->args[0]=nr==SYS_pipe2 ? (uintptr_t)ends : a[0];
+    create->args[1]=a[1];
+    if (nr==SYS_socketpair) {
+        create->args[2]=a[2];
+        create->args[3]=(uintptr_t)ends;
+    }
+    long result=md_guest_native_record(create);
+    if (result<0) {
+        /* socketpair can put reserved numbers before creation fails. They
+         * are output, not installed FDs. Preserve the kernel's write and
+         * its earlier copy fault without acquiring rollback custody. */
+        if (ends[0]>=0) {
+            long copied=md_write_memory(output,ends,ends[1]>=0 ? sizeof(pair->ends) : sizeof(int));
+            if (copied<0) result=copied;
+        }
+        pair->ends[0]=pair->ends[1]=-1;
+        return result;
+    }
+    if (!shared) return md_write_memory(output,ends,sizeof(pair->ends));
+    memcpy(pair->ends,ends,sizeof(pair->ends));
+    if (pair->identify) {
+        result=pair_identity(shared);
+        if (result<0) return result;
+    }
+    return md_pair_store(output,ends,&shared->delivered);
+}
+void md_pair_cancel(struct md_pair_result *pair) {
+    /* close is itself ordered. Only a sole owner can use its authenticated
+     * kernel result after releasing the creation turn. */
+    if (!pair->receipt && pair->ends[0]>=0) {
+        RAW1(close,pair->ends[0]); RAW1(close,pair->ends[1]);
+        pair->ends[0]=pair->ends[1]=-1;
+    }
+}
+long md_descriptor_pair(long nr,const unsigned long *a,struct md_pair_result *pair) {
+    pair->ends[0]=pair->ends[1]=-1;
+    long result=md_fd_pair_begin(&pair->receipt);
     if (result<0) return result;
-    /* Kernel creation publishes both numbers directly into application memory.
-     * Arm the operations before a file-table peer can observe the output;
-     * a fatal signal must not strand endpoints in a private adapter stack. */
     if (result) result=md_fd_filter_prepare_all((unsigned)result);
-    if (!result) result=md_raw(nr,a[0],a[1],a[2],a[3],a[4],a[5]);
-    long observed=result ? result : md_read_memory(ends,(const void *)output,sizeof(ends));
-    if (observed<0) ends[0]=ends[1]=-1;
-    long published=md_fd_control(MD_FD_PAIR_END,0,ends[0],ends[1]);
-    if (!result && published<0) result=published;
-    /* Concurrent removal of a successful output does not undo the native
-     * syscall. Unknown numbers must never be used to close or annotate FDs. */
-    if (result<0) for (unsigned i=0;i<2;++i) if (ends[i]>=0) RAW1(close,ends[i]);
+    if (!result) result=md_pair_create(nr,a,pair);
+    if (result<0 && pair->receipt && pair->ends[0]>=0) {
+        long rollback=md_fd_control(MD_FD_PAIR_ABORT,0,0,0);
+        return rollback<0 ? rollback : result;
+    }
+    long published=md_fd_control(MD_FD_PAIR_END,0,result<0 ? -1 : pair->ends[0],result<0 ? -1 : pair->ends[1]);
+    if (!result) result=published;
+    if (result<0) md_pair_cancel(pair);
     return result;
 }
 long md_descriptor_metadata(const struct md_fs *fs,int fd, long nr, const unsigned long *a) {
@@ -111,11 +167,9 @@ long md_descriptor_metadata(const struct md_fs *fs,int fd, long nr, const unsign
     }
     if (nr!=SYS_fstat && nr!=SYS_newfstatat && nr!=SYS_statx && nr!=SYS_fchown && nr!=SYS_fchownat
             && nr!=SYS_fchmod && nr!=SYS_fchmodat && nr!=SYS_fchmodat2) return -EOPNOTSUPP;
-    if (nr==SYS_fchownat && (a[4]&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW))) return -EINVAL;
-    if (nr==SYS_fchmodat2 && (a[3]&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW))) return -EINVAL;
-    if (nr==SYS_newfstatat && (a[3]&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT))) return -EINVAL;
-    if (nr==SYS_statx && ((a[2]&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT|AT_STATX_SYNC_TYPE))
-            || (a[2]&AT_STATX_SYNC_TYPE)==AT_STATX_SYNC_TYPE || (a[3]&STATX__RESERVED))) return -EINVAL;
+    if ((nr==SYS_fchownat || nr==SYS_fchmodat2)
+            && ((unsigned)a[nr==SYS_fchownat ? 4 : 3]&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW))) return -EINVAL;
+    if ((nr==SYS_newfstatat || nr==SYS_statx) && md_fs_stat_flags(nr,a[2],a[3])<0) return -EINVAL;
     long memory=md_adapter_buffer_take();
     if (memory<0) return memory;
     struct stat *st=(void *)memory;

@@ -7,14 +7,57 @@
 #include <linux/limits.h>
 #include <sys/stat.h>
 
-static long no_symlinks(int base,const char *path,const struct open_how *how) {
+static long directory_pin(int base,const char *name) {
+    long fd=RAW4(openat,base,name,O_PATH|O_CLOEXEC|O_NOFOLLOW|O_DIRECTORY,0);
+    if (fd==-ENOTDIR) {
+        /* Only refine a failure. Never use a second name lookup to grant an open. */
+        struct stat st;
+        if (!RAW4(newfstatat,base,name,&st,AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode)) return -ELOOP;
+    }
+    return fd;
+}
+enum open_use { RETURN_FD, CHECK_ONLY };
+static long no_link_leaf(int base,const char *name,int slash,const struct open_how *how,enum open_use use) {
+    unsigned flags=how->flags;
+    if ((name[0]=='.' && (!name[1] || (name[1]=='.' && !name[2])))
+            || (!slash && ((flags&O_NOFOLLOW) || (flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL))))
+        return RAW4(openat,base,name,flags,how->mode);
+    if ((flags&O_CREAT) && slash) return -EISDIR;
+    int directory=slash || (flags&O_DIRECTORY);
+    /* Create at the original name atomically. For a transient data open,
+     * NOFOLLOW is also enough: no status flags escape to the caller. */
+    if ((flags&O_CREAT) || (use==CHECK_ONLY && !directory && !(flags&O_PATH)))
+        return RAW4(openat,base,name,flags|O_NOFOLLOW,how->mode);
+    /* A trailing slash requires a directory even for O_PATH|O_NOFOLLOW.
+     * The walk's flags must not become status flags of the returned OFD. */
+    long pin=directory ? directory_pin(base,name)
+        : RAW4(openat,base,name,O_PATH|O_NOFOLLOW|O_CLOEXEC,0);
+    if (pin<0) return pin;
+    long result=0;
+    if (!directory) {
+        struct stat st;
+        result=RAW2(fstat,pin,&st);
+        if (!result && S_ISLNK(st.st_mode)) result=-ELOOP;
+    }
+    if (!result && use==CHECK_ONLY && (flags&O_PATH)) return pin;
+    if (!result) {
+        char path[64];
+        unsigned end=md_descriptor_path(path,0,(unsigned)pin);
+        if (slash) { path[end]='/'; path[end+1]=0; }
+        result=RAW4(openat,AT_FDCWD,path,flags,how->mode);
+    }
+    RAW1(close,pin);
+    return result;
+}
+static long no_symlinks(int base,const char *path,const struct open_how *how,enum open_use use) {
     int directory=-1;
     long result;
     if (*path=='/') {
+        while (*path=='/') ++path;
+        if (!*path) return RAW4(openat,AT_FDCWD,"/",how->flags,how->mode);
         result=RAW4(openat,AT_FDCWD,"/",O_PATH|O_DIRECTORY|O_CLOEXEC,0);
         if (result<0) return result;
         directory=(int)result; base=directory;
-        while (*path=='/') ++path;
     }
     for (;;) {
         const char *end=path;
@@ -25,46 +68,18 @@ static long no_symlinks(int base,const char *path,const struct open_how *how) {
         int slash=*end=='/';
         while (*end=='/') ++end;
         if (!*end) {
-            /* An empty final component denotes the pinned root, not ENOENT.
-             * O_NOFOLLOW enforces the rule at the final atomic open as well. */
-            const char *leaf=length ? name : ".";
-            unsigned flags=how->flags|O_NOFOLLOW|(slash ? O_DIRECTORY : 0);
-            int reject_link=slash || (how->flags&(O_PATH|O_NOFOLLOW))!=(O_PATH|O_NOFOLLOW);
-            result=RAW4(openat,base,leaf,flags,how->mode);
-            if (result>=0 && (flags&O_PATH) && !(flags&O_DIRECTORY) && reject_link) {
-                /* Inspect the retained FD, not a path probe followed by a
-                 * second open: the final name can be replaced concurrently. */
-                struct stat st;
-                long error=RAW2(fstat,result,&st);
-                if (!error && S_ISLNK(st.st_mode)) error=-ELOOP;
-                if (error) { RAW1(close,result); result=error; }
-            } else if (result==-ENOTDIR && (flags&O_DIRECTORY) && reject_link) {
-                /* O_DIRECTORY|O_NOFOLLOW reports ENOTDIR for a symlink.
-                 * Refine that failure only; never reopen a successful path. */
-                long probe=RAW4(openat,base,leaf,O_PATH|O_NOFOLLOW|O_CLOEXEC,0);
-                if (probe>=0) {
-                    struct stat st;
-                    long error=RAW2(fstat,probe,&st); RAW1(close,probe);
-                    if (!error && S_ISLNK(st.st_mode)) result=-ELOOP;
-                }
-            }
+            result=no_link_leaf(base,name,slash,how,use);
             break;
         }
-        result=RAW4(openat,base,name,O_PATH|O_NOFOLLOW|O_CLOEXEC,0);
+        result=directory_pin(base,name);
         if (result<0) break;
-        int next=(int)result;
-        struct stat st;
-        result=RAW2(fstat,next,&st);
-        if (!result && S_ISLNK(st.st_mode)) result=-ELOOP;
-        if (!result && !S_ISDIR(st.st_mode)) result=-ENOTDIR;
-        if (result<0) { RAW1(close,next); break; }
         if (directory>=0) RAW1(close,directory);
-        base=directory=next; path=end;
+        base=directory=(int)result; path=end;
     }
     if (directory>=0) RAW1(close,directory);
     return result;
 }
-long md_host_open_resolved(int base,const char *path,const struct open_how *how) {
+static long resolved(int base,const char *path,const struct open_how *how,enum open_use use) {
     long result=RAW4(openat2,base,path,how,sizeof(*how));
     if (result!=-ENOSYS) return result;
     result=md_open_how_validate(how);
@@ -108,5 +123,16 @@ long md_host_open_resolved(int base,const char *path,const struct open_how *how)
     }
     if (!(how->resolve&RESOLVE_NO_SYMLINKS)
             || (how->resolve&~(RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS))) return -EOPNOTSUPP;
-    return no_symlinks(base,path,how);
+    return no_symlinks(base,path,how,use);
+}
+long md_host_open_resolved(int base,const char *path,const struct open_how *how) {
+    return resolved(base,path,how,RETURN_FD);
+}
+int md_host_check_resolved(int base,const char *path,const struct open_how *how) {
+    struct open_how check=*how;
+    check.flags|=O_CLOEXEC;
+    long fd=resolved(base,path,&check,CHECK_ONLY);
+    if (fd<0) return (int)fd;
+    RAW1(close,fd);
+    return 0;
 }

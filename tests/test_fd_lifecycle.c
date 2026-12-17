@@ -2,6 +2,9 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
+#include "test_fd_count.h"
+#include "test_fd_capacity.h"
 #include <linux/audit.h>
 #include <linux/close_range.h>
 #include <linux/filter.h>
@@ -122,8 +125,12 @@ static void terminal(int protected, enum phase phase, int deny_close) {
     free(stack); assert(!munmap(o,4096));
 }
 enum object_kind { REGULAR, DIRECTORY, SYMLINK };
+static void fixture_path(char *path,size_t size,const char *directory,const char *name) {
+    int n=snprintf(path,size,"%s/%s",directory,name);
+    assert(n>0 && (size_t)n<size);
+}
 static int path_source(const char *directory, enum object_kind kind) {
-    char path[4096]; snprintf(path,sizeof(path),"%s/object",directory);
+    char path[4096]; fixture_path(path,sizeof(path),directory,"object");
     if (kind==DIRECTORY) assert(!mkdir(path,0700));
     else if (kind==SYMLINK) assert(!symlink("absent-target",path));
     else {
@@ -148,13 +155,8 @@ static void path_transfer(const char *directory, enum object_kind kind,
         assert(!close(source) && !close(pipefd[0]));
         assert(!prctl(PR_SET_DUMPABLE,protected_receiver ? 0 : 1));
         if (free_slots>=0) {
-            struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-            assert(limit.rlim_max>=64 && pipefd[1]<64);
-            limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-            int last=-1, next;
-            while ((next=fcntl(pipefd[1],F_DUPFD_CLOEXEC,0))>=0) last=next;
-            assert(errno==EMFILE && last>=0);
-            if (free_slots) assert(!close(last));
+            md_test_fd_limit();
+            md_test_fd_fill_child(pipefd[1],(unsigned)free_slots);
         }
         filter(SYS_socket,SECCOMP_RET_KILL_PROCESS);
         filter(SYS_connect,SECCOMP_RET_KILL_PROCESS);
@@ -173,7 +175,7 @@ static void path_transfer(const char *directory, enum object_kind kind,
             struct stat actual; assert(!fstat(fd,&actual));
             result[1]=actual.st_dev==expected.st_dev && actual.st_ino==expected.st_ino
                 && (actual.st_mode&S_IFMT)==(expected.st_mode&S_IFMT);
-            assert((fcntl(fd,F_GETFL)&O_PATH) && !close(fd));
+            assert((md_test_status_flags(fd)&O_PATH) && fcntl(fd,F_GETFD)==FD_CLOEXEC && !close(fd));
         }
         assert(write(pipefd[1],result,sizeof(result))==sizeof(result));
         _exit(0);
@@ -187,6 +189,7 @@ static void path_transfer(const char *directory, enum object_kind kind,
     if (protected_provider) assert(!prctl(PR_SET_DUMPABLE,saved_dumpable));
     assert(!close(pipefd[0]) && !close(source));
     int expected_denial=protected_provider || free_slots==0;
+    if (!result[0]) assert(result[1]);
     if (free_slots==0) assert(result[0]==EMFILE);
     if (protected_provider && free_slots)
         assert(result[0]==EACCES || result[0]==EPERM || result[0]==ENOENT);
@@ -197,11 +200,6 @@ static void path_transfer(const char *directory, enum object_kind kind,
 union bridge_frame { uint64_t words[8]; char text[64]; };
 extern void md_lifecycle_bridge(union bridge_frame *);
 extern char md_lifecycle_bridge_trap[];
-static unsigned count_low_fds(void) {
-    unsigned count=0;
-    for (int fd=0;fd<64;++fd) if (fcntl(fd,F_GETFD)>=0) ++count;
-    return count;
-}
 static void path_bridge(const char *directory, enum object_kind kind, int protected, int free_slots) {
     int source=path_source(directory,kind);
     struct stat expected; assert(!fstat(source,&expected));
@@ -212,29 +210,25 @@ static void path_bridge(const char *directory, enum object_kind kind, int protec
         assert(!close(source));
         assert(!ptrace(PTRACE_TRACEME,0,0,0)); raise(SIGSTOP);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
-        struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit) && limit.rlim_max>=64);
-        limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-        int last=-1, next;
-        while ((next=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) last=next;
-        assert(errno==EMFILE && last>=0);
-        if (free_slots) assert(!close(last));
+        md_test_fd_limit();
+        md_test_fd_fill_child(STDERR_FILENO,free_slots);
         filter(SYS_socket,SECCOMP_RET_KILL_PROCESS);
         filter(SYS_connect,SECCOMP_RET_KILL_PROCESS);
         filter(SYS_recvmsg,SECCOMP_RET_KILL_PROCESS);
-        unsigned before=count_low_fds();
+        unsigned before=md_test_fd_low_count();
         union bridge_frame frame={.text="open retained O_PATH"};
         md_lifecycle_bridge(&frame);
-        assert(count_low_fds()==before && !strncmp(frame.text,"/proc/",6));
+        assert(md_test_fd_low_count()==before && !strncmp(frame.text,"/proc/",6));
         int fd=open(frame.text,O_PATH|O_CLOEXEC);
         if (!free_slots) assert(fd==-1 && errno==EMFILE);
         else {
-            assert(fd>=0 && count_low_fds()==before+1);
+            assert(fd>=0 && md_test_fd_low_count()==before+1);
             struct stat actual; assert(!fstat(fd,&actual));
             assert(actual.st_dev==expected.st_dev && actual.st_ino==expected.st_ino
                 && (actual.st_mode&S_IFMT)==(expected.st_mode&S_IFMT));
             assert(!close(fd));
         }
-        assert(count_low_fds()==before);
+        assert(md_test_fd_low_count()==before);
         _exit(0);
     }
     int status=wait_child(child); assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
@@ -244,7 +238,7 @@ static void path_bridge(const char *directory, enum object_kind kind, int protec
     struct user_pt_regs registers;
     struct iovec vector={&registers,sizeof(registers)};
     assert(!ptrace(PTRACE_GETREGSET,child,(void *)NT_PRSTATUS,&vector));
-    assert(registers.pc==(uintptr_t)md_lifecycle_bridge_trap);
+    assert(vector.iov_len==sizeof(registers) && registers.pc==(uintptr_t)md_lifecycle_bridge_trap);
     union bridge_frame frame; memcpy(frame.words,registers.regs,sizeof(frame));
     assert(!strcmp(frame.text,"open retained O_PATH"));
     memset(&frame,0,sizeof(frame));
@@ -258,7 +252,7 @@ static void path_bridge(const char *directory, enum object_kind kind, int protec
         kind,protected,free_slots);
 }
 static void reopen_description(const char *directory) {
-    char path[4096]; snprintf(path,sizeof(path),"%s/data",directory);
+    char path[4096]; fixture_path(path,sizeof(path),directory,"data");
     int source=open(path,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); assert(source>=0);
     assert(!unlink(path) && lseek(source,11,SEEK_SET)==11);
     pid_t parent=getpid(), child=fork(); assert(child>=0);
@@ -465,7 +459,7 @@ static int import_fd_from(int endpoint, int discard, pid_t peer) {
             credentials=1;
         }
     }
-    assert(credentials==!!peer && fd>=0 && (fcntl(fd,F_GETFD)&FD_CLOEXEC)); return fd;
+    assert(credentials==!!peer && fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC); return fd;
 }
 static int import_fd(int endpoint, int discard) {
     return import_fd_from(endpoint,discard,0);
@@ -493,7 +487,7 @@ static int epoll_depth(void) {
     return count;
 }
 static void epoll_weak_identity(int compare) {
-    unsigned before=count_low_fds();
+    unsigned before=md_test_open_fds();
     int observer=epoll_create1(EPOLL_CLOEXEC),fd=epoll_create1(EPOLL_CLOEXEC);
     int other=epoll_create1(EPOLL_CLOEXEC); assert(observer>=0 && fd>=0 && other>=0);
     int duplicate=fcntl(fd,F_DUPFD_CLOEXEC,0); assert(duplicate>=0);
@@ -522,7 +516,7 @@ static void epoll_weak_identity(int compare) {
     close(other); close(observer);
     int depth=epoll_depth();
     printf("LIMIT weak epoll observation: valid native depth=%d rejects observer with ELOOP\n",depth);
-    assert(count_low_fds()==before);
+    assert(md_test_open_fds()==before);
 }
 static void reject_forged_peer(int endpoint, pid_t other) {
     char byte='x'; struct iovec vector={&byte,1};
@@ -536,7 +530,7 @@ static void reject_forged_peer(int endpoint, pid_t other) {
     assert(sendmsg(endpoint,&message,MSG_DONTWAIT|MSG_NOSIGNAL)==-1 && errno==EPERM);
 }
 static void queue_retirement(int type) {
-    unsigned before=count_low_fds();
+    unsigned before=md_test_open_fds();
     int sockets[2],pipefd[2];
     assert(!socketpair(AF_UNIX,type|SOCK_CLOEXEC|SOCK_NONBLOCK,0,sockets));
     assert(!pipe2(pipefd,O_CLOEXEC|O_NONBLOCK));
@@ -551,7 +545,7 @@ static void queue_retirement(int type) {
     import_fd(retained,1);
     assert(read(pipefd[0],&byte,1)==0);
     assert(!close(retained) && !close(sockets[1]) && !close(pipefd[0]));
-    assert(count_low_fds()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS socket queue type=%d: peer close/shutdown retain rights; owner discard releases pipe EOF\n",type);
 }
 struct export_sender {
@@ -600,17 +594,13 @@ static void export_owner(int control, int endpoint, const char *path, int cancel
         assert(lseek(source,17,SEEK_SET)==17 && !flock(source,LOCK_EX|LOCK_NB));
     }
     void *stack=malloc(1024*1024); assert(stack);
-    int filled[64],count=0;
+    struct md_test_fd_fill table={0};
     if (full) {
-        struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit) && limit.rlim_max>=64);
-        limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-        int next;
-        while ((next=fcntl(control,F_DUPFD_CLOEXEC,0))>=0) {
-            assert(count<64); filled[count++]=next;
-        }
-        assert(errno==EMFILE && count);
+        md_test_fd_limit();
+        md_test_fd_fill(&table,control);
     }
-    unsigned before=count_low_fds();
+    unsigned (*count_fds)(void)=full ? md_test_fd_low_count : md_test_open_fds;
+    unsigned before=count_fds();
     struct export_sender sender={getpid(),endpoint,source,cancel ? 1 : 32,cancel==3};
     pid_t child=clone(protected_exporter,(char *)stack+1024*1024,CLONE_FILES|SIGCHLD,&sender);
     assert(child>0);
@@ -618,19 +608,19 @@ static void export_owner(int control, int endpoint, const char *path, int cancel
     for (int i=0;i<sender.rounds;++i) {
         if (cancel==3) {
             int status=wait_child(child); assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
-            assert(count_low_fds()==before && fcntl(endpoint,F_GETFD)>=0);
+            assert(count_fds()==before && fcntl(endpoint,F_GETFD)>=0);
             assert(!close(source)); char byte; assert(read(pipefd[0],&byte,1)==0);
             assert(!close(pipefd[0])); control_send(control,300);
             assert(control_receive(control)==300); break;
         }
         sender_stopped(child);
-        assert(count_low_fds()==before);
+        assert(count_fds()==before);
         control_send(control,i);
         assert(control_receive(control)==i);
         if (cancel) {
             assert(!kill(child,SIGKILL));
             int status=wait_child(child); assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
-            assert(fcntl(endpoint,F_GETFD)>=0 && count_low_fds()==before);
+            assert(fcntl(endpoint,F_GETFD)>=0 && count_fds()==before);
             assert(!close(source));
             char byte;
             assert(read(pipefd[0],&byte,1)==-1 && errno==EAGAIN);
@@ -645,9 +635,9 @@ static void export_owner(int control, int endpoint, const char *path, int cancel
     }
     if (!cancel) {
         int status=wait_child(child); assert(WIFEXITED(status) && !WEXITSTATUS(status));
-        assert(count_low_fds()==before && !close(source) && !unlink(path));
+        assert(count_fds()==before && !close(source) && !unlink(path));
     }
-    for (int i=0;i<count;++i) assert(!close(filled[i]));
+    md_test_fd_drain(&table);
     free(stack);
     /* The fixture owner, not the dead sender, owns the infrastructure slot. */
     assert(!syscall(SYS_close_range,endpoint,endpoint,0));
@@ -659,12 +649,12 @@ static void export_owner(int control, int endpoint, const char *path, int cancel
     assert(!close(endpoint)); _exit(0);
 }
 static void owned_export(const char *directory, int cancel, int full) {
-    unsigned before=count_low_fds();
+    unsigned before=md_test_open_fds();
     int channel[2],control[2];
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,channel));
     int passcred=1; assert(!setsockopt(channel[0],SOL_SOCKET,SO_PASSCRED,&passcred,sizeof(passcred)));
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,control));
-    char path[4096]; snprintf(path,sizeof(path),"%s/export-file",directory);
+    char path[4096]; fixture_path(path,sizeof(path),directory,"export-file");
     pid_t parent=getpid(),owner=fork(); assert(owner>=0);
     if (!owner) {
         assert(!prctl(PR_SET_PDEATHSIG,SIGKILL)); if (getppid()!=parent) _exit(99);
@@ -702,7 +692,7 @@ static void owned_export(const char *directory, int cancel, int full) {
     char byte; assert(recv(channel[0],&byte,1,MSG_DONTWAIT)==0);
     assert(!close(channel[0])); control_send(control[0],200);
     int status=wait_child(owner); assert(WIFEXITED(status) && !WEXITSTATUS(status));
-    assert(!close(control[0]) && count_low_fds()==before);
+    assert(!close(control[0]) && md_test_open_fds()==before);
     printf("PASS table-owned export protected=1 cancel=%d full=%d: exact OFD, no per-call FD growth, host-owned cancellation, kernel sender credentials\n",cancel,full);
 }
 static int admission_listener(void) {
@@ -727,9 +717,9 @@ static void readable(int fd) {
     assert(n==1 && (event.revents&POLLIN));
 }
 static void late_export(const char *directory, int slots) {
-    unsigned before=count_low_fds();
+    unsigned before=md_test_open_fds();
     int control[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,control));
-    char path[4096]; snprintf(path,sizeof(path),"%s/late-export",directory);
+    char path[4096]; fixture_path(path,sizeof(path),directory,"late-export");
     pid_t parent=getpid(),child=fork(); assert(child>=0);
     if (!child) {
         assert(!prctl(PR_SET_PDEATHSIG,SIGKILL)); if (getppid()!=parent) _exit(99);
@@ -737,11 +727,8 @@ static void late_export(const char *directory, int slots) {
         int source=open(path,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); assert(source>=0);
         assert(lseek(source,47,SEEK_SET)==47);
         int notify=admission_listener(); export_fd(control[1],notify); assert(!close(notify));
-        struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit) && limit.rlim_max>=64);
-        limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-        int last=-1,next;
-        while ((next=fcntl(control[1],F_DUPFD_CLOEXEC,0))>=0) last=next;
-        assert(errno==EMFILE && last>=0); if (slots) assert(!close(last));
+        md_test_fd_limit();
+        md_test_fd_fill_child(control[1],slots);
         assert(!prctl(PR_SET_DUMPABLE,0));
         filter(SYS_socket,SECCOMP_RET_ERRNO|EPERM);
         filter(SYS_connect,SECCOMP_RET_ERRNO|EPERM);
@@ -750,9 +737,9 @@ static void late_export(const char *directory, int slots) {
         control_send(control[1],source);
         long fd=syscall(SYS_getppid);
         if (!slots) {
-            assert(fd==-1 && errno==EMFILE && count_low_fds()==64);
+            assert(fd==-1 && errno==EMFILE && md_test_fd_low_count()==MD_TEST_FD_LIMIT);
         } else {
-            assert(fd>=0 && count_low_fds()==64 && (fcntl(fd,F_GETFD)&FD_CLOEXEC));
+            assert(fd>=0 && md_test_fd_low_count()==MD_TEST_FD_LIMIT && fcntl(fd,F_GETFD)==FD_CLOEXEC);
             reject_forged_peer(fd,parent);
             export_fd(fd,source); control_send(control[1],100);
             assert(control_receive(control[1])==100);
@@ -790,7 +777,7 @@ static void late_export(const char *directory, int slots) {
     int status=wait_child(child); assert(WIFEXITED(status) && !WEXITSTATUS(status));
     char byte; assert(recv(channel[0],&byte,1,MSG_DONTWAIT)==0);
     assert(!close(channel[0]) && !close(notify) && !close(control[0]) && !unlink(path));
-    assert(count_low_fds()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS late table-owned export protected=1 slots=%d: pidfd_getfd denied, ADDFD admission respects limit, exact OFD\n",slots);
 }
 struct scope_input { pid_t parent; int endpoint, mode; };
@@ -808,17 +795,17 @@ static int scope_child(void *argument) {
     assert(fcntl(input->endpoint,F_GETFD)==-1 && errno==EBADF); _exit(0);
 }
 static void export_scope(int mode) {
-    unsigned before=count_low_fds();
+    unsigned before=md_test_open_fds();
     int channel[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
     struct scope_input input={getpid(),channel[1],mode};
     void *stack=malloc(1024*1024); assert(stack);
     pid_t child=clone(scope_child,(char *)stack+1024*1024,
         SIGCHLD|(mode ? CLONE_FILES : 0),&input); assert(child>0);
     int status=wait_child(child); assert(WIFEXITED(status) && !WEXITSTATUS(status));
-    assert(fcntl(channel[1],F_GETFD)&FD_CLOEXEC);
+    assert(fcntl(channel[1],F_GETFD)==FD_CLOEXEC);
     control_send(channel[1],42); assert(control_receive(channel[0])==42);
     assert(!close(channel[1])); char byte; assert(recv(channel[0],&byte,1,MSG_DONTWAIT)==0);
-    assert(!close(channel[0]) && count_low_fds()==before); free(stack);
+    assert(!close(channel[0]) && md_test_open_fds()==before); free(stack);
     printf("PASS export ownership scope=%s: kernel split/close preserves surviving table\n",
         mode==0 ? "fork" : mode==1 ? "close_range-unshare" : "shared-table-exec");
 }
@@ -826,9 +813,8 @@ static void export_quota(void) {
     pid_t parent=getpid(),child=fork(); assert(child>=0);
     if (!child) {
         assert(!prctl(PR_SET_PDEATHSIG,SIGKILL)); if (getppid()!=parent) _exit(99);
-        unsigned before=count_low_fds();
-        struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit) && limit.rlim_max>=64);
-        limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
+        unsigned before=md_test_open_fds();
+        md_test_fd_limit();
         int channel[2],pipefd[2];
         assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,channel));
         assert(!pipe2(pipefd,O_CLOEXEC|O_NONBLOCK));
@@ -841,7 +827,7 @@ static void export_quota(void) {
         for (unsigned i=0;i<sent;++i) import_fd(channel[0],1);
         assert(read(pipefd[0],&byte,1)==0);
         assert(!close(pipefd[0]) && !close(channel[0]) && !close(channel[1]));
-        assert(count_low_fds()==before);
+        assert(md_test_open_fds()==before);
         printf("PASS export quota: native ETOOMANYREFS after %u rights, cancelled queue releases EOF\n",sent);
         _exit(0);
     }
@@ -871,9 +857,9 @@ static int protected_receiver(void *argument) {
     raise(SIGSTOP); _exit(0);
 }
 static void owned_receive_case(int cancel, int slots) {
-    unsigned before=count_low_fds();
-    struct rlimit saved,limit; assert(!getrlimit(RLIMIT_NOFILE,&saved));
-    limit=saved; limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    unsigned before=md_test_open_fds();
+    /* CLONE_FILES shares slots but not limits. Set both limits before clone. */
+    struct rlimit saved=md_test_fd_limit();
     int channel[2],pipefd[2];
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,channel));
     assert(!pipe2(pipefd,O_CLOEXEC|O_NONBLOCK));
@@ -884,16 +870,15 @@ static void owned_receive_case(int cancel, int slots) {
     pid_t child=clone(protected_receiver,(char *)stack+1024*1024,CLONE_FILES|SIGCHLD,receipt);
     assert(child>0); sender_stopped(child);
     export_fd(channel[0],pipefd[1]); assert(!close(pipefd[1]));
-    int filled[64],count=0,fd;
-    while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) { assert(count<64); filled[count++]=fd; }
-    assert(errno==EMFILE && count);
-    if (slots) assert(!close(filled[--count]));
-    unsigned admitted=count_low_fds(); char byte;
+    struct md_test_fd_fill table={0};
+    md_test_fd_fill(&table,STDERR_FILENO);
+    if (slots) md_test_fd_vacate(&table);
+    unsigned admitted=md_test_fd_low_count(); char byte;
     assert(read(pipefd[0],&byte,1)==-1 && errno==EAGAIN);
     assert(!kill(child,SIGCONT));
     if (cancel==1) {
         int status=wait_child(child); assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
-        assert(!receipt->number && count_low_fds()==admitted);
+        assert(!receipt->number && md_test_fd_low_count()==admitted);
         assert(read(pipefd[0],&byte,1)==-1 && errno==EAGAIN);
         /* The supervisor retains this same receiving endpoint, not merely its
          * peer. Discard needs no allocation in the full shared guest table. */
@@ -902,7 +887,7 @@ static void owned_receive_case(int cancel, int slots) {
         sender_stopped(child);
         assert(receipt->result==1 && receipt->number==slots);
         assert(!!(receipt->flags&MSG_CTRUNC)==!slots);
-        assert(count_low_fds()==admitted+(unsigned)slots);
+        assert(md_test_fd_low_count()==admitted+(unsigned)slots);
         if (cancel==2) assert(!kill(child,SIGKILL));
         else assert(!kill(child,SIGCONT));
         int status=wait_child(child);
@@ -917,11 +902,11 @@ static void owned_receive_case(int cancel, int slots) {
             assert(!close(receipt->fd));
         }
     }
-    assert(read(pipefd[0],&byte,1)==0 && count_low_fds()==admitted);
-    for (int i=0;i<count;++i) assert(!close(filled[i]));
+    assert(read(pipefd[0],&byte,1)==0 && md_test_fd_low_count()==admitted);
+    md_test_fd_drain(&table);
     assert(!close(channel[0]) && !close(channel[1]) && !close(pipefd[0]));
     assert(!munmap(receipt,4096) && !setrlimit(RLIMIT_NOFILE,&saved)); free(stack);
-    assert(count_low_fds()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS table-owned receive cancel=%d slots=%d: retained receive queue, exact published ownership, truncation and pipe EOF\n",cancel,slots);
 }
 static void owned_receive(int cancel, int slots) {

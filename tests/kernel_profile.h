@@ -11,7 +11,7 @@ enum {
 /* Set once before the supervisor starts its workers. */
 extern unsigned md_test_addfd_unsupported;
 enum { MD_TEST_CAPTURE_FD=900 };
-int md_test_kernel_profile_prepare(int argc, char **argv);
+int md_test_kernel_profile_prepare(int argc, char **argv, int default_profile);
 int md_test_kernel_profile_install(int profile);
 
 #endif

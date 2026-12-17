@@ -6,6 +6,7 @@
 #include "event_wait.h"
 #include "task_registry.h"
 #include "device_events.h"
+#include "descriptor_path.h"
 #include "sysfs_view.h"
 #include "mount_graph.h"
 #include "inode_internal.h"
@@ -13,6 +14,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <linux/joystick.h>
 #include <linux/mount.h>
 #include <linux/netlink.h>
@@ -20,11 +22,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/sysmacros.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -37,13 +41,45 @@ static void send_frame(int fd,unsigned type,const void *payload,size_t size) {
     uint32_t header[]={0x4d444750,1,type,0,(uint32_t)size};
     write_all(fd,header,sizeof(header)); if (size) write_all(fd,payload,size);
 }
-static void *serve(void *context) {
-    struct server *s=context;
-    s->connection=accept4(s->listener,NULL,NULL,SOCK_CLOEXEC); assert(s->connection>=0);
+static int input_listener(char *name,size_t size) {
+    int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(fd>=0);
+    int n=snprintf(name,size,"md-input-fixture-%d",getpid());
+    struct sockaddr_un address={.sun_family=AF_UNIX};
+    assert(n>0 && (size_t)n<size && (size_t)n<sizeof(address.sun_path));
+    memcpy(address.sun_path+1,name,n);
+    assert(!bind(fd,(void *)&address,offsetof(struct sockaddr_un,sun_path)+n+1));
+    assert(!listen(fd,1)); return fd;
+}
+void md_test_input_guest(int argc,char **argv) {
+    char name[64];
+    int listener=input_listener(name,sizeof(name));
+    pid_t pid=fork(); assert(pid>=0);
+    if (!pid) {
+        char *args[argc+3];
+        args[0]=argv[0]; args[1]="--gamepad-endpoint"; args[2]=name;
+        memcpy(args+3,argv+1,argc*sizeof(*args));
+        execv(args[0],args); _exit(127);
+    }
+    /* EVENT_WAIT: the supervisor connects before publishing /dev/uinput. */
+    assert(md_event_wait_fd(listener,POLLIN,md_event_now()+30000000000LL)>=0);
+    int connection=accept4(listener,NULL,NULL,SOCK_CLOEXEC); assert(connection>=0);
+    close(listener);
+    send_frame(connection,5,NULL,0);
+    int status;
+    assert(waitpid(pid,&status,0)==pid);
+    close(connection);
+    assert(WIFEXITED(status) && !WEXITSTATUS(status));
+}
+static void add_controller(int fd) {
     struct md_input_description d={.name="Gamepad fixture",.id={.bustype=6,.vendor=0x45e,.product=0xb20},.rumble=1};
     d.keys[BTN_A/8]|=1U<<(BTN_A%8); d.axes[ABS_X/8]|=1U<<(ABS_X%8);
     d.abs[ABS_X]=(struct input_absinfo){.minimum=-32767,.maximum=32767};
-    send_frame(s->connection,1,&d,sizeof(d)); send_frame(s->connection,5,NULL,0);
+    send_frame(fd,1,&d,sizeof(d));
+}
+static void *serve(void *context) {
+    struct server *s=context;
+    s->connection=accept4(s->listener,NULL,NULL,SOCK_CLOEXEC); assert(s->connection>=0);
+    add_controller(s->connection); send_frame(s->connection,5,NULL,0);
     uint64_t one=1; assert(write(s->ready,&one,8)==8); return NULL;
 }
 static int capture(void *context,const struct md_control_file_ops *ops,void *node,const struct md_identity *id,int flags,
@@ -148,7 +184,7 @@ static void initial_devices(struct md_filesystem *fs) {
         .directory={-1,-1},.path={"/dev",NULL}};
     md_fs_execute(fs,&clone,&r,&(struct md_fs_output){.origin=&detached});
     assert(!r.error && r.fd>=0 && detached);
-    assert(fcntl(r.fd,F_GETFL)&O_PATH);
+    assert(md_test_status_flags(r.fd)&O_PATH);
     struct md_fs_request retained={.operation=MD_FS_OPEN,.flags=O_RDONLY,
         .directory={r.fd,-1},.origin={detached,NULL},.path={"shm/sentinel",NULL}};
     int root=r.fd; md_fs_execute(fs,&retained,&r,NULL);
@@ -183,19 +219,53 @@ static void initial_devices(struct md_filesystem *fs) {
     fs->store->identity=NULL; md_identity_release(&identity);
     puts("PASS implicit dev recursive bind, guest shm, nested mounts and graph custody");
 }
+static ssize_t receive_udev(int fd,char *data,size_t size) {
+    uint32_t group=0;
+    struct iovec parts[]={{&group,sizeof(group)},{data,size}};
+    struct msghdr message={.msg_iov=parts,.msg_iovlen=2};
+    ssize_t n=recvmsg(fd,&message,MSG_DONTWAIT);
+    if (n<0) return n;
+    assert(group==2 && n>(ssize_t)sizeof(group) && !(message.msg_flags&MSG_TRUNC));
+    return n-(ssize_t)sizeof(group);
+}
 static struct md_control_file sysfs_trigger(struct md_filesystem *fs,int monitor) {
     const char *path="/sys/class/input/event0/uevent";
     struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
     fs->store->identity=&root;
+    struct md_view_location location;
+    assert(!md_view_walk(fs,AT_FDCWD,NULL,path,1,0,0,&location));
+    char carrier[64]; md_descriptor_path(carrier,0,(unsigned)location.fd);
+    int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    assert(watch>=0 && inotify_add_watch(watch,carrier,IN_OPEN)>=0);
+    md_view_location_close(&location);
     struct md_fs_result st=request(fs,MD_FS_STAT,path,0,NULL,NULL);
-    assert(!st.error && st.info.mode==(S_IFREG|0644) && !st.info.uid && st.info.size==4096);
-    mount_request(fs,MD_FS_MOUNT_REMOUNT,MS_REMOUNT|MS_BIND|MS_RDONLY,"/sys",NULL);
+    int page=getpagesize();
+    assert(!st.error && st.info.mode==(S_IFREG|0644) && !st.info.uid && st.info.size==page);
+    assert(st.info.block_size==(unsigned)page);
+    struct inotify_event event;
+    assert(read(watch,&event,sizeof(event))<0 && errno==EAGAIN);
+    struct md_fs_request access={.operation=MD_FS_ACCESS,.mode=W_OK,.directory={-1,-1},.path={path,NULL}};
+    md_fs_execute(fs,&access,&st,NULL); assert(!st.error);
+    fs->store->identity=&user;
+    md_fs_execute(fs,&access,&st,NULL); assert(st.error==-EACCES);
+    fs->store->identity=&root;
+    assert(read(watch,&event,sizeof(event))<0 && errno==EAGAIN);
     struct md_control_file file={0};
+    struct md_fs_result pin=request(fs,MD_FS_OPEN,path,O_PATH,&file,NULL);
+    struct stat attr;
+    assert(!pin.error && pin.fd>=0 && file.ops && !file.ops->stat(file.context,&attr));
+    assert(attr.st_mode==(S_IFREG|0644) && attr.st_size==page && attr.st_blksize==page);
+    close(pin.fd); md_control_file_release(file); file=(struct md_control_file){0};
+    assert(read(watch,&event,sizeof(event))<0 && errno==EAGAIN);
+    mount_request(fs,MD_FS_MOUNT_REMOUNT,MS_REMOUNT|MS_BIND|MS_RDONLY,"/sys",NULL);
     assert(request(fs,MD_FS_OPEN,path,O_WRONLY,&file,NULL).error==-EROFS && !file.ops);
+    assert(read(watch,&event,sizeof(event))<0 && errno==EAGAIN);
     mount_request(fs,MD_FS_MOUNT_REMOUNT,MS_REMOUNT|MS_BIND|MS_NODEV,"/sys",NULL);
     struct md_fs_result opened=request(fs,MD_FS_OPEN,path,O_RDWR|O_TRUNC,&file,NULL);
     if (opened.error) fprintf(stderr,"uevent open: %d\n",opened.error);
     assert(!opened.error && opened.fd>=0 && file.ops); close(opened.fd);
+    assert(read(watch,&event,sizeof(event))==sizeof(event) && (event.mask&IN_OPEN));
+    close(watch);
     char original[512],after[512],packet[4096];
     struct md_control_actor actor={.identity=&root};
     long bytes=file.ops->read(file.context,&actor,original,sizeof(original),0);
@@ -207,7 +277,7 @@ static struct md_control_file sysfs_trigger(struct md_filesystem *fs,int monitor
     assert(file.ops->write(file.context,&actor,"change\0forged",13,0)==-EINVAL);
     for (unsigned i=0;i<2;++i) {
         assert(file.ops->write(file.context,&actor,"change\n",7,i*7)==7);
-        ssize_t n=recv(monitor,packet,sizeof(packet),MSG_DONTWAIT);
+        ssize_t n=receive_udev(monitor,packet,sizeof(packet));
         assert(n>40 && !memcmp(packet,"libudev",8));
         assert(memmem(packet,(size_t)n,"ACTION=change",14));
         assert(memmem(packet,(size_t)n,"SUBSYSTEM=input",16));
@@ -217,7 +287,7 @@ static struct md_control_file sysfs_trigger(struct md_filesystem *fs,int monitor
     }
     static const char synthetic[]="change 01234567-89ab-cdef-0123-456789abcdef KEY=Value";
     assert(file.ops->write(file.context,&actor,synthetic,sizeof(synthetic),0)==sizeof(synthetic));
-    ssize_t n=recv(monitor,packet,sizeof(packet),MSG_DONTWAIT);
+    ssize_t n=receive_udev(monitor,packet,sizeof(packet));
     static const char uuid[]="SYNTH_UUID=01234567-89ab-cdef-0123-456789abcdef";
     assert(n>0 && memmem(packet,(size_t)n,uuid,sizeof(uuid)));
     assert(memmem(packet,(size_t)n,"SYNTH_ARG_KEY=Value",sizeof("SYNTH_ARG_KEY=Value")));
@@ -227,6 +297,30 @@ static struct md_control_file sysfs_trigger(struct md_filesystem *fs,int monitor
     fs->store->identity=NULL; md_identity_release(&root); md_identity_release(&user);
     return file;
 }
+static void controller_events(int fd,int added) {
+    const char *names[]={"DEVNAME=/dev/input/event0","DEVNAME=/dev/input/js0"};
+    const char *action=added ? "ACTION=add" : "ACTION=remove";
+    for (unsigned i=0;i<2;++i) {
+        /* EVENT_WAIT: both views must report the same lifecycle transition. */
+        long result=md_event_wait_fd(fd,POLLIN,md_event_now()+2000000000LL);
+        if (result) fprintf(stderr,"missing %s %s: %ld\n",action,names[i],result);
+        assert(!result);
+        char notification[4096]; ssize_t n=receive_udev(fd,notification,sizeof(notification));
+        assert(n>40 && !memcmp(notification,"libudev",8));
+        assert(memmem(notification,(size_t)n,action,strlen(action)+1));
+        assert(memmem(notification,(size_t)n,names[i],strlen(names[i])+1));
+    }
+}
+static void controller_gone(struct md_filesystem *fs) {
+    const char *paths[]={"/dev/input/event0","/dev/input/js0","/sys/class/input/input0",
+        "/sys/class/input/event0","/sys/class/input/js0","/sys/devices/virtual/input/input0",
+        "/sys/dev/char/13:64","/sys/dev/char/13:0","/run/udev/data/c13:64","/run/udev/data/c13:0"};
+    for (unsigned i=0;i<sizeof(paths)/sizeof(*paths);++i) {
+        struct md_fs_result r=request(fs,MD_FS_STAT,paths[i],AT_SYMLINK_NOFOLLOW,NULL,NULL);
+        if (r.error!=-ENOENT) fprintf(stderr,"controller not retired: %s (%d)\n",paths[i],r.error);
+        assert(r.error==-ENOENT);
+    }
+}
 void md_test_input_session(const char *path) {
     alarm(30); setbuf(stdout,NULL);
     struct md_inode_store *store=NULL; assert(!md_inode_store_open(path,1,&store));
@@ -235,11 +329,8 @@ void md_test_input_session(const char *path) {
     struct md_fs_storage_cache storage={0};
     struct md_filesystem fs={.store=store,.storage=&storage}; assert(!md_fs_mounts_open(&fs,NULL,0));
     struct server server={.connection=-1,.ready=eventfd(0,EFD_CLOEXEC)};
-    server.listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(server.listener>=0 && server.ready>=0);
-    char name[64]; snprintf(name,sizeof(name),"md-input-fixture-%d",getpid());
-    struct sockaddr_un address={.sun_family=AF_UNIX}; strcpy(address.sun_path+1,name);
-    assert(!bind(server.listener,(void *)&address,offsetof(struct sockaddr_un,sun_path)+strlen(name)+1));
-    assert(!listen(server.listener,1)); assert(!pthread_create(&server.thread,NULL,serve,&server));
+    char name[64]; server.listener=input_listener(name,sizeof(name));
+    assert(server.ready>=0 && !pthread_create(&server.thread,NULL,serve,&server));
     int wake=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(wake>=0);
     struct md_input_launch launch={.endpoint=name,.wake_fd=wake};
     struct md_input_session *session=NULL;
@@ -263,6 +354,14 @@ void md_test_input_session(const char *path) {
     char name_read[128]={0};
     assert(file.ops->ioctl(file.context,NULL,EVIOCGNAME(sizeof(name_read)),0,name_read,sizeof(name_read))>0);
     assert(!strcmp(name_read,"Gamepad fixture"));
+    char physical[128],sys_physical[128]={0};
+    assert(file.ops->ioctl(file.context,NULL,EVIOCGPHYS(sizeof(physical)),0,physical,sizeof(physical))>0);
+    struct md_fs_result physical_file=request(&fs,MD_FS_OPEN,"/sys/class/input/event0/device/phys",O_RDONLY,NULL,NULL);
+    assert(!physical_file.error && physical_file.fd>=0);
+    ssize_t physical_size=read(physical_file.fd,sys_physical,sizeof(sys_physical)-1);
+    assert(physical_size>0 && !close(physical_file.fd) && sys_physical[physical_size-1]=='\n');
+    sys_physical[physical_size-1]=0;
+    assert(!strcmp(physical,sys_physical));
     uint64_t drain; while (read(wake,&drain,8)==8) { }
     struct { uint16_t type,code; int32_t value; } event={EV_KEY,BTN_A,1};
     send_frame(server.connection,3,&event,sizeof(event));
@@ -286,8 +385,9 @@ void md_test_input_session(const char *path) {
         assert(!info.error && info.fd>=0);
         DIR *dir=fdopendir(info.fd); assert(dir);
         struct dirent *entry;
+        errno=0;
         while ((entry=readdir(dir))) assert(!strcmp(entry->d_name,".") || !strcmp(entry->d_name,".."));
-        closedir(dir);
+        assert(!errno && !closedir(dir));
     }
     const char *host_only[]={"/sys/devices/platform","/sys/bus/pci","/sys/class/drm"};
     for (unsigned i=0;i<sizeof(host_only)/sizeof(*host_only);++i) {
@@ -329,27 +429,43 @@ void md_test_input_session(const char *path) {
     assert(!md_device_events_socket(bus,SOCK_RAW|SOCK_NONBLOCK,&monitor,&monitor_fd));
     struct sockaddr_nl address_nl={.nl_family=AF_NETLINK,.nl_groups=2};
     unsigned long args[6]={0};
+    unsigned long membership[6]={0,SOL_NETLINK,NETLINK_ADD_MEMBERSHIP};
+    int group[2]={2,0};
+    assert(md_device_events_call(monitor,SYS_setsockopt,membership,group,sizeof(group),1,getpid())==-EINVAL);
+    assert(!md_device_events_call(monitor,SYS_setsockopt,membership,group,sizeof(group),sizeof(group),getpid()));
+    assert(md_device_events_publish(bus,"change","/devices/test","test",NULL,1)==-EINVAL);
+    assert(md_device_events_publish(bus,"change","/devices/test","test","",SIZE_MAX)==-EMSGSIZE);
+    assert(!md_device_events_publish(bus,"change","/devices/test","test",NULL,0));
+    char first[256];
+    assert(receive_udev(monitor_fd,first,sizeof(first))>0 && !memcmp(first,"libudev",8));
+    union { struct sockaddr_nl nl; struct sockaddr_storage storage; } padded={.nl.nl_family=AF_NETLINK};
+    assert(!md_device_events_call(monitor,SYS_bind,args,&padded,sizeof(padded),sizeof(padded),getpid()));
+    assert(md_device_events_call(monitor,SYS_bind,args,&address_nl,sizeof(address_nl),sizeof(address_nl),getpid())==-EINVAL);
+    address_nl.nl_pid=(uint32_t)getpid();
     assert(!md_device_events_call(monitor,SYS_bind,args,&address_nl,sizeof(address_nl),sizeof(address_nl),getpid()));
     struct md_control_file trigger=sysfs_trigger(&fs,monitor_fd);
     send_frame(server.connection,2,NULL,0);
-    /* EVENT_WAIT: removal is published only after device metadata is retired. */
-    assert(md_event_wait_fd(monitor_fd,POLLIN,md_event_now()+1000000000LL)>=0);
-    char notification[4096]; ssize_t n=recv(monitor_fd,notification,sizeof(notification),0);
-    assert(n>40 && !memcmp(notification,"libudev",8));
-    assert(memmem(notification,(size_t)n,"ACTION=remove",14));
-    assert(memmem(notification,(size_t)n,"DEVNAME=/dev/input/event0",25));
+    controller_events(monitor_fd,0);
+    controller_gone(&fs);
     assert(md_device_events_call(monitor,SYS_getsockname,args,&address_nl,sizeof(address_nl),0,getpid())==sizeof(address_nl));
     assert(address_nl.nl_groups==2 && address_nl.nl_pid==(unsigned)getpid());
-    close(server.connection); close(server.listener); close(server.ready);
-    md_input_session_stop(session); close(wake);
+    add_controller(server.connection);
+    controller_events(monitor_fd,1);
+    assert(!request(&fs,MD_FS_STAT,"/dev/input/event0",0,NULL,NULL).error);
     struct stat retired;
+    assert(trigger.ops->stat(trigger.context,&retired)==-ENODEV);
+    puts("PASS explicit removal and same-slot replacement; disconnecting transport");
+    close(server.connection); close(server.listener); close(server.ready);
+    controller_events(monitor_fd,0);
+    controller_gone(&fs);
+    md_input_session_stop(session); close(wake);
     assert(trigger.ops->stat(trigger.context,&retired)==-ENODEV);
     md_control_file_release(trigger);
     md_provider_tree_release(sysfs);
-    while (recv(monitor_fd,notification,sizeof(notification),MSG_DONTWAIT)>0) {}
-    assert(errno==EAGAIN);
+    char notification[4096];
+    assert(receive_udev(monitor_fd,notification,sizeof(notification))<0 && errno==EAGAIN);
     assert(!md_device_events_publish(bus,"change","/devices/virtual/test","test",NULL,0));
-    n=recv(monitor_fd,notification,sizeof(notification),MSG_DONTWAIT);
+    ssize_t n=receive_udev(monitor_fd,notification,sizeof(notification));
     assert(n>40 && memmem(notification,(size_t)n,"SUBSYSTEM=test",15));
     md_device_events_stop(bus); md_device_events_release(bus);
     close(monitor_fd); md_fd_object_release(monitor);

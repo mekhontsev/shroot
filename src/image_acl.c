@@ -6,11 +6,6 @@
 #include <errno.h>
 #include <stdlib.h>
 
-static int order(const void *a,const void *b) {
-    const struct md_acl_entry *x=a,*y=b;
-    if(x->tag!=y->tag) return x->tag<y->tag ? -1 : 1;
-    return x->id==y->id ? 0 : x->id<y->id ? -1 : 1;
-}
 static int record(struct md_inode_store *s,const char *path,int kind,const void *acl,size_t size) {
     if (size > MD_ACL_MAX || !md_acl_valid(acl,size)) return -EINVAL;
     sqlite3_stmt *q=NULL;
@@ -28,7 +23,7 @@ int md_image_acl_record(struct md_inode_store *s,struct archive_entry *entry,con
     const char *name; const void *value; size_t length;
     archive_entry_xattr_reset(entry);
     while(!archive_entry_xattr_next(entry,&name,&value,&length)) {
-        int kind=md_image_acl_kind(name);
+        int kind=md_acl_kind(name);
         if(kind) {
             if (archive_entry_hardlink(entry)) return -EINVAL;
             int r=record(s,path,kind,value,length);
@@ -58,7 +53,7 @@ int md_image_acl_record(struct md_inode_store *s,struct archive_entry *entry,con
             if(!translated || perm<0 || perm>7 || (named && id<0)) r=-EINVAL;
             else acl->entries[i]=(struct md_acl_entry){translated,perm,named ? (uint32_t)id : UINT32_MAX};
         }
-        if(!r) { qsort(acl->entries,count,8,order); if(!md_acl_valid(acl,size)) r=-EINVAL; }
+        if(!r) md_acl_sort(acl,size);
         if(!r) r=record(s,path,kind,acl,size);
         free(acl);
         if(r) return r;
@@ -72,9 +67,9 @@ int md_image_acls_finish(struct md_inode_store *s) {
         int rc=mdi_step(s,q);
         if(rc==SQLITE_DONE) break;
         if(rc!=SQLITE_ROW) { r=mdi_sql_failure(rc); break; }
-        struct mdi_location loc;
-        r=mdi_walk(s,MD_INODE_ROOT,(const char *)sqlite3_column_text(q,0),MDI_ENTRY,0,&loc);
-        if(!r) r=mdi_acl_store(s,&loc.node,sqlite3_column_int(q,1),sqlite3_column_blob(q,2),sqlite3_column_bytes(q,2));
+        struct mdi_node node;
+        r=mdi_walk_node(s,MD_INODE_ROOT,(const char *)sqlite3_column_text(q,0),MDI_ENTRY,&node,NULL);
+        if(!r) r=mdi_acl_store(s,&node,sqlite3_column_int(q,1),sqlite3_column_blob(q,2),sqlite3_column_bytes(q,2));
     }
     sqlite3_finalize(q); return r;
 }

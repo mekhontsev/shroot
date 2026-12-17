@@ -24,6 +24,16 @@ struct md_task_mapping_request {
 enum md_task_helper_kind { MD_TASK_HELPER_MAP, MD_TASK_HELPER_CAPTURE,
     MD_TASK_HELPER_RECEIVE, MD_TASK_HELPER_FD_TABLE, MD_TASK_HELPER_EXPORT, MD_TASK_HELPER_SEND_CAPTURED,
     MD_TASK_HELPER_PUBLISH };
+/* Borrowed through completion. The kernel writes the visible prefix into
+ * the receiving task's control memory, including native partial copies. */
+struct md_task_publication {
+    const int *fds;
+    unsigned count;
+    uintptr_t control;
+    /* Available scratch prefix of the retained buffer; disjoint from control. */
+    size_t scratch, capacity, used;
+    unsigned flags;
+};
 struct md_task_helper_request {
     enum md_task_helper_kind kind;
     struct md_task_mapping_request mapping;
@@ -37,8 +47,10 @@ struct md_task_helper_request {
     const char *path;
     int flags;
     /* PUBLISH only: the caller holds the destination table turn until
-     * completion. Place one retained OFD without a second free slot. */
+     * completion. A scalar retains its OFD, a vector borrows its ordered
+     * sources through completion. Neither reserves a slot during delivery. */
     int publication_fd;
+    struct md_task_publication *publication;
     int capture_metadata;
     /* A private O_PATH operand needs the selected dentry and mount, not the
      * open description's F_GETFL. Public descriptions keep exact flags. */
@@ -106,6 +118,8 @@ int md_task_helper_owns(struct md_task_helpers *,pid_t owner,pid_t task);
 /* True only while this group's exact private helper is terminating, before
  * its terminal wait event. It cannot execute another application operation. */
 int md_task_helper_retiring(struct md_task_helpers *,pid_t group,pid_t task);
+/* Prefix overwritten by MAP when its caller lends an occupied buffer. */
+size_t md_task_helper_map_scratch_size(void);
 /* Borrows source on entry; accepted operations retain their own description,
  * memory owner, scratch stack and buffer lease. No caller FD is installed.
  * Completion occurs once after helper reaping or a confirmed pre-birth error.

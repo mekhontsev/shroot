@@ -103,7 +103,7 @@ offered calls as follows:
 | --- | --- |
 | Worker | Stat/statx/statfs, directory reads, readlink, mkdir/unlink/rename/link/symlink, access/ownership/mode/timestamp operations, synchronization and path/link/FD xattrs use the existing filesystem dispatcher and checked task-memory copying. |
 | Value | Scalar UID/GID reads use owner-published atomic values with the same user-namespace translation as the ordinary supervisor path. Publication is valid only after the complete namespace-map chain is immutable; an unfinished map retains registry-backed execution. |
-| FD | Existing regular-file/directory `openat` and `openat2`, including O_PATH and writable/append/truncate flags, can use a checked native plan. Known ordinary-file close, dup/dup3, lseek and supported fcntl commands share that protocol and the existing file-table owner. Other open/fsopen calls retain their exact kernel publication carrier. |
+| FD | A checked native plan can open existing regular files and directories (`openat` and `openat2`, including O_PATH and writable/append/truncate flags), or an admitted devpts slave for non-append data IO. Known ordinary-file close, dup/dup3, lseek and supported fcntl commands share that protocol and the existing file-table owner. Other open/fsopen calls retain their exact kernel publication carrier. |
 | Memory | The resident SVC driver can execute private untracked `munmap`/nonfixed `mremap`, ordinary-range `mprotect` and anonymous private `MAP_FIXED` replacement directly in the caller, using a supervisor-published exclusion snapshot. Other mappings use ordered native effects through the common memory owner. Original-context operations retain explicit admission below. |
 | Task | Default route. The guest evaluates the shared interception programs against the published selector inventory, choosing native execution, a direct error or the common owner request. The supervisor retains shared process/resource state and explicitly requests any original context it needs. |
 | Readiness | An unmasked epoll call checks the original guest policy, then the shared native route admits its zero-time probe locally when possible. Native poll/select classification can finish before a terminal kernel wait. Virtual queues retain their readiness owner; an empty infinite-wait probe continues to the real interruptible wait. |
@@ -631,14 +631,17 @@ retains emulated checkpoints. Image-local SVC pool addresses are not this proof.
 
 `interception_memory` publishes the memory admission snapshot only while the
 sole address-space owner is stopped. It excludes retained file/policy ranges,
-shared buffers, resident code, frames and patched source instructions. The
+shared buffers, resident code, frames and pages containing patched or deferred
+source instructions. The
 caller validates alignment, overflow and page-rounded overlap before invoking
 native `munmap`, nonfixed `mremap`, ordinary-range `mprotect` or anonymous private `MAP_FIXED`;
 neither the worker nor supervisor
 is entered for that effect. Protection growth flags and unknown flags decline:
-their effects cannot be bounded by the supplied interval. Discovery still
-uses existing interceptions, including executable protection changes, and
-does not trap previously native read/write-only protection sites.
+their effects cannot be bounded by the supplied interval. Launches that can
+publish SVC gates also observe write-enabling protection changes. Before a
+patched page becomes writable the mapping owner restores its instructions.
+Ordinary pages remain eligible for the resident fast path. Base needs no
+extra write observation. Exec retains the launch's installed selector.
 Unknown policy, SysV attachments, exposure, or an exclusion set exceeding the
 fixed capacity declines acceleration, not the application operation.
 
@@ -648,7 +651,9 @@ cooperative request/continuation object; declined effects retain that ordinary
 route. This changes transport cost, not the exclusion or ownership proof.
 
 The owner reuses the exclusion set while its mappings, buffer placement and
-append-only SVC site/pool counts remain unchanged. Eligibility, sole ownership,
+registry mapping revision remain unchanged. Instructions on the same page
+share one exclusion. An over-capacity snapshot stays disabled until one of
+its inputs changes. Eligibility, sole ownership,
 exposure and registry revocation are still checked at every publication. Fork
 starts a separate snapshot; mapping changes and channel retirement invalidate
 the cached set. This avoids rebuilding an unchanged range list on every resume.
@@ -816,7 +821,17 @@ The base filter resolves eligible native waits and kernel execution-state operat
 before consulting service addresses. This permits the kernel's syscall-number
 allow cache; stacked descriptor/PID selectors and application filters still
 apply. Memory operations with mapping provenance, FD IO and service `gettid`
-are not part of this unconditional path. Blocking epoll is owned from entry to
+are not part of this unconditional path.
+
+An installed readiness selector can outlive the last virtual provider.
+Under an exclusive descriptor-table turn the owner may publish the absence of
+providers across the entire table for its sole resident caller. After guest
+policy admission this permits unmasked ppoll and pselect6 to stay native.
+Classifying only the current vector never grants that permission. The ordinary
+descriptor view lifetime applies: a stop, borrowed execution or a new owner
+request revokes it. Shared tables and temporary masks retain owner admission.
+
+Blocking epoll is owned from entry to
 support the later addition of virtual interests. For an infinite unmasked epoll
 wait, lazy entry first performs a zero-time probe through its kernel entry,
 not the raw adapter gate. An admitted guest policy and current native routing

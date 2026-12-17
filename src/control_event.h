@@ -2,15 +2,30 @@
 #define MD_CONTROL_EVENT_H
 #include <stdint.h>
 
-/* Generation notifications, independently of file contents and read offsets.
- * Each open owns a cursor; dup/fork retain that same cursor through its OFD.
- * Only explicit observation allocates a kernel wakeup descriptor. */
+/* Embed a zero-initialized stream when its owner already serializes access.
+ * The stream outlives its observers. Only watch() allocates a wakeup FD. */
+struct md_control_changes {
+    uint64_t generation;
+    struct md_control_observer *first;
+};
+struct md_control_observer {
+    struct md_control_changes *changes;
+    struct md_control_observer *previous, *next;
+    uint64_t generation;
+    int wake;
+};
+int md_control_changes_publish(struct md_control_changes *);
+void md_control_observer_open(struct md_control_observer *,struct md_control_changes *);
+void md_control_observer_close(struct md_control_observer *);
+int md_control_observer_watch(struct md_control_observer *);
+int md_control_observer_poll(struct md_control_observer *);
+
+/* Independently retained sources supply their own lock. Each open owns one
+ * cursor; dup/fork retain that same cursor through its OFD. */
 struct md_control_event;
 struct md_control_cursor {
     struct md_control_event *source;
-    struct md_control_cursor *previous, *next;
-    uint64_t generation;
-    int wake;
+    struct md_control_observer observer;
 };
 struct md_control_event *md_control_event_new(void);
 struct md_control_event *md_control_event_retain(struct md_control_event *);

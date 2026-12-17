@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_channel.h"
+#include "fs_wire.h"
 #include "fd_inbox.h"
 #include "fd_origins.h"
 #include "notification_addfd.h"
@@ -193,21 +194,13 @@ int md_fd_channel_output_start(struct md_fd_channel *c, struct md_resource_order
     return error ? error : 1;
 }
 int md_fd_channel_output_vector(struct md_fd_channel *c, const int *fds, unsigned count, uint64_t *request) {
-    if (!c || !fds || !count || count>253 || !request) return -EINVAL;
+    if (!c || !fds || !count || count>MD_FD_RECEIPT_MAX || !request) return -EINVAL;
     for (unsigned i=0;i<count;++i) if (fds[i]<0) return -EINVAL;
     if (c->sequence==UINT64_MAX) return -EOVERFLOW;
     uint64_t id=++c->sequence;
-    struct iovec vector={&id,sizeof(id)};
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(253*sizeof(int))]; } control;
-    struct msghdr message={.msg_iov=&vector,.msg_iovlen=1,
-        .msg_control=control.bytes,.msg_controllen=CMSG_SPACE(count*sizeof(int))};
-    memset(&control,0,message.msg_controllen);
-    struct cmsghdr *h=CMSG_FIRSTHDR(&message);
-    h->cmsg_level=SOL_SOCKET; h->cmsg_type=SCM_RIGHTS; h->cmsg_len=CMSG_LEN(count*sizeof(int));
-    memcpy(CMSG_DATA(h),fds,count*sizeof(int));
-    ssize_t n;
-    do n=sendmsg(c->receive,&message,MSG_NOSIGNAL|MSG_DONTWAIT); while (n<0 && errno==EINTR);
-    if (n<0) return -errno;
+    long n;
+    do n=md_fs_send_fds(c->receive,&id,sizeof(id),fds,count); while (n==-EINTR);
+    if (n<0) return (int)n;
     if (n!=sizeof(id)) return -EIO;
     *request=id; return 0;
 }
@@ -273,42 +266,21 @@ void md_fd_channel_input_close(struct md_fd_channel_input *message) {
     for (unsigned i=0;i<message->count;++i) close(message->fd[i]);
     message->count=0;
 }
-struct input_vector { uint64_t request; pid_t peer; unsigned count; int fd[253]; };
+struct input_vector { uint64_t request; pid_t peer; unsigned count; int fd[MD_FD_RECEIPT_MAX]; };
 static void close_vector(struct input_vector *v) {
     for (unsigned i=0;i<v->count;++i) close(v->fd[i]);
     v->count=0;
 }
 static int read_input(struct md_fd_channel *c, struct input_vector *out) {
     if (!c || !out) return -EINVAL;
-    *out=(struct input_vector){0};
-    struct iovec vector={&out->request,sizeof(out->request)};
-    union { struct cmsghdr align;
-        char bytes[CMSG_SPACE(253*sizeof(int))+CMSG_SPACE(sizeof(struct ucred))]; } control;
-    struct msghdr message={.msg_iov=&vector,.msg_iovlen=1,
-        .msg_control=control.bytes,.msg_controllen=sizeof(control)};
-    ssize_t n;
-    do n=recvmsg(c->receive,&message,MSG_DONTWAIT|MSG_CMSG_CLOEXEC); while (n<0 && errno==EINTR);
-    if (n<0) return errno==EAGAIN ? 0 : -errno;
-    if (!n && !message.msg_controllen) return -EPIPE;
-    int invalid=n!=sizeof(out->request) || !out->request || (message.msg_flags&(MSG_TRUNC|MSG_CTRUNC));
-    for (struct cmsghdr *h=CMSG_FIRSTHDR(&message);h;h=CMSG_NXTHDR(&message,h)) {
-        if (h->cmsg_level!=SOL_SOCKET) { invalid=1; continue; }
-        size_t size=h->cmsg_len-CMSG_LEN(0);
-        if (h->cmsg_type==SCM_RIGHTS) {
-            if (size%sizeof(int)) invalid=1;
-            for (size_t i=0;i<size/sizeof(int);++i) {
-                int fd; memcpy(&fd,CMSG_DATA(h)+i*sizeof(fd),sizeof(fd));
-                if (out->count<253) out->fd[out->count++]=fd;
-                else { close(fd); invalid=1; }
-            }
-        } else if (h->cmsg_type==SCM_CREDENTIALS && size==sizeof(struct ucred) && !out->peer) {
-            struct ucred peer; memcpy(&peer,CMSG_DATA(h),sizeof(peer));
-            out->peer=peer.pid;
-            if (peer.pid<=0 || peer.uid!=getuid()) invalid=1;
-        } else invalid=1;
+    long n;
+    do n=md_fs_receive_inputs(c->receive,&out->request,sizeof(out->request),out->fd,
+        MD_FD_RECEIPT_MAX,&out->count,&out->peer); while (n==-EINTR);
+    if (n<0) return n==-EAGAIN ? 0 : (int)n;
+    if (n!=sizeof(out->request) || !out->request || !out->count) {
+        close_vector(out);
+        return -EPROTO;
     }
-    if (!out->peer || !out->count) invalid=1;
-    if (invalid) { close_vector(out); return -EPROTO; }
     return 1;
 }
 static int dispatch_inputs(struct md_fd_channel *c) {
@@ -338,7 +310,7 @@ static void release_capture(struct md_fd_channel_capture *r) {
 }
 int md_fd_channel_capture_vector_begin(struct md_fd_channel *c, pid_t peer, unsigned count,
         int *vector, struct md_fd_channel_capture *r) {
-    if (!c || !r || r->channel || peer<=0 || !count || count>(vector ? 253U : 2U)) return -EINVAL;
+    if (!c || !r || r->channel || peer<=0 || !count || count>(vector ? MD_FD_RECEIPT_MAX : 2U)) return -EINVAL;
     if (c->sequence==UINT64_MAX) return -EOVERFLOW;
     *r=(struct md_fd_channel_capture){.channel=md_fd_channel_retain(c),.request=++c->sequence,
         .peer=peer,.expected=count,.next=c->inputs,.vector=vector};

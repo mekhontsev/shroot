@@ -193,7 +193,6 @@ def main():
     # INIT_PREPARE replaces /run, /tmp and /var/tmp with private mounts.
     target = '/opt/md-systemd-' + suite.report['id']
     prefix = suite.guest(args.store, '--user', '0:0', '--network', 'routed')
-    created = False
     try:
         build = args.build
         suite.upload(build / 'libshroot_guest_notify_guest.so',
@@ -202,23 +201,22 @@ def main():
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             port = str(reservation.getsockname()[1])
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        created = True
-        command = prefix + ['--bind', suite.base, target, '--deadline-seconds', '90', '--']
-        boot = []
-        if args.trace:
-            boot += ['/usr/bin/strace', '-f', '-s', '256', '-e',
-                        'trace=' + TRACE_SYSCALLS,
-                        '-o', target + '/trace.log']
-        # EVENT_WAIT: manager/service completion; the launch deadline kills a
-        # failed fixture instead of treating elapsed time as successful boot.
-        boot += ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
-                    '--uts', '--ipc', '--cgroup', '/bin/sh', '-ec', PREPARE, 'systemd-test', target, port,
-                    '\n'.join(args.property)]
-        command += ['/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
-        suite.command(command, timeout=110)
-        result = suite.command(['cat', suite.base + '/result'])
-        assert 'PASS systemd PID1' in result
+        with suite.guest_directories(prefix, target):
+            command = prefix + ['--bind', suite.base, target, '--deadline-seconds', '90', '--']
+            boot = []
+            if args.trace:
+                boot += ['/usr/bin/strace', '-f', '-s', '256', '-e',
+                            'trace=' + TRACE_SYSCALLS,
+                            '-o', target + '/trace.log']
+            # EVENT_WAIT: manager/service completion; the launch deadline kills a
+            # failed fixture instead of treating elapsed time as successful boot.
+            boot += ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
+                        '--uts', '--ipc', '--cgroup', '/bin/sh', '-ec', PREPARE, 'systemd-test', target, port,
+                        '\n'.join(args.property)]
+            command += ['/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
+            suite.command(command, timeout=110)
+            result = suite.command(['cat', suite.base + '/result'])
+            assert 'PASS systemd PID1' in result
         suite.report['passed'] = True
     finally:
         try:
@@ -229,11 +227,7 @@ def main():
                 suite.download(suite.base + '/trace.log',
                                          args.output / (suite.report['id'] + '.trace'))
         finally:
-            try:
-                if created:
-                    suite.command(prefix + ['--', '/bin/rmdir', target])
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 if __name__ == '__main__':

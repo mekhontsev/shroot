@@ -1,5 +1,5 @@
-# Optional prepared-rootfs workloads reuse production source ownership and the
-# native component fixtures, rather than maintaining another runtime build.
+# Both direct adapter checks and prepared-rootfs workloads exercise the same
+# production sources, with the C runtime supplying the fixture entry point.
 get_target_property(prepared_adapter_sources bootstrap SOURCES)
 list(REMOVE_ITEM prepared_adapter_sources ${src}/freestanding_memory.c)
 add_library(prepared-adapter STATIC EXCLUDE_FROM_ALL ${prepared_adapter_sources})
@@ -25,9 +25,17 @@ prepared_fixture(command-test test_command.c)
 prepared_fixture(sockets-test test_sockets.c)
 target_compile_definitions(prepared_sockets-test PRIVATE MD_SOCKET_DRIVER)
 prepared_fixture(sandbox-native-test test_sandbox.c tests/test_policy_gate.S)
+function(link_guest_adapter target)
+    target_link_libraries(${target} PRIVATE prepared-adapter)
+    target_link_options(${target} PRIVATE -Wl,--gc-sections)
+endfunction()
 foreach(name command-test sockets-test sandbox-native-test)
-    target_link_libraries(prepared_${name} PRIVATE prepared-adapter)
-    target_link_options(prepared_${name} PRIVATE -Wl,--gc-sections)
+    link_guest_adapter(prepared_${name})
+endforeach()
+foreach(name process_context openat2)
+    guest_executable(test_${name} tests/test_${name}.c)
+    guest_host_fixture(test_${name})
+    link_guest_adapter(test_${name})
 endforeach()
 prepared_fixture(lifecycle-test test_lifecycle.c ${src}/process_owner.c ${src}/event_wait.c ${raw})
 prepared_fixture(notification-test test_notification.c)

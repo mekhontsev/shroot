@@ -7,8 +7,8 @@
 #include "proc_file.h"
 #include "proc_sysctl.h"
 #include "uts_namespace.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -19,11 +19,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d);
-    unsigned n=0; while (readdir(d)) ++n;
-    closedir(d); return n;
-}
 static void mutation(struct md_fd_origins *files,long nr,unsigned long a,unsigned long b,
         unsigned long c,long result,int *budget) {
     struct md_fd_order turn={0};
@@ -117,7 +112,7 @@ static void *export_worker(void *context) {
     return NULL;
 }
 static void export_admission(int *budget) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_identity id=md_identity_new(0,0);
     struct md_uts_namespace *uts=md_uts_namespace_new(); assert(uts);
     struct md_control_file provider=md_proc_sysctl_new(MD_PROC_FILE_HOSTNAME,NULL,uts); assert(provider.ops);
@@ -179,11 +174,11 @@ static void export_admission(int *budget) {
     }
     assert(!pthread_join(worker,NULL)); pthread_barrier_destroy(&race.gate);
     md_proc_file_release(source); md_uts_namespace_release(uts); md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS epoll export: rollback, concurrent sends, duplicate rights, lifetime latch and activation races");
 }
 static void target_retirement(int *budget) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_identity id=md_identity_new(0,0);
     struct md_uts_namespace *uts=md_uts_namespace_new(); assert(uts);
     struct md_control_file provider=md_proc_sysctl_new(MD_PROC_FILE_HOSTNAME,NULL,uts); assert(provider.ops);
@@ -224,11 +219,11 @@ static void target_retirement(int *budget) {
     assert(!md_control_epoll_collect(q,&out,1));
     md_fd_origins_release(files); md_fd_weak_release(weak); md_control_epoll_release(q);
     md_uts_namespace_release(uts); md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS watched target custody: dup/fork/exec, queued transfer and automatic final retirement");
 }
 static void staged_admission(int *budget) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_control_epoll *q=md_control_epoll_new(); assert(q);
     struct md_fd_object *object=md_control_epoll_object(q);
     struct md_fd_message *message=capture(&object,1);
@@ -258,7 +253,7 @@ static void staged_admission(int *budget) {
     md_fd_message_export_end(message,1);
     md_fd_message_release(message); md_control_epoll_release(q);
     *budget=-1;
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS staged epoll admission: dynamic alias requirements, export exclusion, rollback and no allocation");
 }
 static void uncertain_aliases(int *budget) {
@@ -294,7 +289,7 @@ static void uncertain_aliases(int *budget) {
     puts("PASS epoll uncertain mutation: close, dup replacement and unknown new aliases invalidate admission without allocation");
 }
 static void uncertain_wakeup(int *budget) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_control_epoll *q=md_control_epoll_new();
     struct md_fd_origins *files=md_fd_origins_new(); assert(q && files);
     struct md_identity id=md_identity_new(0,0);
@@ -322,11 +317,11 @@ static void uncertain_wakeup(int *budget) {
     assert(md_control_epoll_collect(q,&event,1)==-ESTALE);
     md_proc_file_release(source); md_uts_namespace_release(uts); md_identity_release(&id);
     md_fd_origins_release(files); md_control_epoll_release(q); *budget=-1;
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS uncertain epoll wakes retained waiters with an error; observed failed dup preserves admission");
 }
 static void temporary_slots(int *budget) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     for (int mode=0;mode<5;++mode) {
         struct md_fd_origins *files=md_fd_origins_new(); assert(files);
         struct md_fd_loan *loan=md_fd_loan_new(files); assert(loan);
@@ -371,7 +366,7 @@ static void temporary_slots(int *budget) {
         md_fd_loan_release(loan);
         md_fd_origins_release(copy); md_fd_origins_release(shared); md_fd_origins_release(files);
         *budget=-1;
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     puts("PASS operation FD loans: shared ownership, copied-table retirement, explicit dup, close/reuse/exec and uncertain cancellation");
 }
@@ -435,7 +430,7 @@ static void loan_conflicts(int *budget) {
     puts("PASS allocation-free loan conflicts: exact identity, destructive range, copy-on-unshare and stale/reused slots");
 }
 static void loan_inventory(int *budget) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
     struct md_fd_loan *loans[3];
     int numbers[]={23,84,145};
@@ -487,7 +482,7 @@ static void loan_inventory(int *budget) {
         assert(!md_fd_order_complete(&turn)); *budget=-1;
     }
     for (unsigned i=0;i<3;++i) { md_fd_loan_end(loans[i]); md_fd_loan_release(loans[i]); }
-    md_fd_origins_release(files); assert(descriptors()==before);
+    md_fd_origins_release(files); assert(md_test_open_fds()==before);
     puts("PASS independent loan index: sparse ranges, multiple owners, fork allocation rollback and arbitrary retirement order");
 }
 void test_epoll_owner(int *budget) {
@@ -503,7 +498,7 @@ void test_epoll_owner(int *budget) {
     staged_admission(budget);
     export_admission(budget);
     target_retirement(budget);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     for (int limit=0;limit<3;++limit) {
         struct md_fd_origins *files=md_fd_origins_new(); assert(files);
         struct md_fd_origin_update update={0};
@@ -511,15 +506,15 @@ void test_epoll_owner(int *budget) {
         assert(prepare(files,FD_CLOEXEC,&update)==-ENOMEM);
         *budget=0; md_fd_origins_finish(&update,-1); md_fd_origins_release(files);
         *budget=-1;
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
     publish(files,-EMFILE,FD_CLOEXEC,budget);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     publish(files,10,FD_CLOEXEC,budget);
     struct md_fd_object *object=md_fd_origins_object(files,10,NULL); assert(object);
     struct md_control_epoll *q=md_control_epoll_from_object(object); assert(q);
-    assert(md_control_epoll_descriptor(q)==-1 && descriptors()==before);
+    assert(md_control_epoll_descriptor(q)==-1 && md_test_open_fds()==before);
     expect(files,10,object,FD_CLOEXEC);
     mutation(files,SYS_dup,10,0,0,11,budget);
     mutation(files,SYS_dup3,11,12,O_CLOEXEC,12,budget);
@@ -580,6 +575,6 @@ void test_epoll_owner(int *budget) {
     *budget=0; md_fd_origins_exec(files); md_fd_origins_release(files); *budget=-1;
     assert(fcntl(transport,F_GETFD)==-1 && errno==EBADF);
     md_proc_file_release(source); md_uts_namespace_release(uts); md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS shared epoll authority: lazy transport, allocation rollback, dup/fork/unshare/exec, queued transfer and FD reuse");
 }

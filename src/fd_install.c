@@ -72,32 +72,26 @@ int md_fd_install_complete(struct md_fd_install *p,struct md_fd_origin_update *u
     md_fd_object_release(p->origin); p->origin=NULL;
     return result;
 }
-int md_fd_install_progress_with(struct md_fd_install *p,md_fd_install_effect effect,void *context) {
+int md_fd_install_progress(struct md_fd_install *p) {
     struct md_fd_origin_update update={0};
     int result=md_fd_install_prepare(p,&update);
-    if (result) return result;
-    {
-        struct seccomp_notif_addfd add={.id=p->notification,.flags=p->add_flags,
-            .srcfd=p->source,.newfd=p->number,.newfd_flags=p->flags};
-        result=effect ? effect(context,p->listener,&add) : md_notification_addfd(p->listener,&add);
-        if (result==-ENOENT) result=MD_FD_INSTALL_CANCELLED;
-        if (result==-ESRCH) {
-            /* Cancellation after queuing ADDFD reports ESRCH when the receiver
-             * discards that queue. Confirm expiry instead of exposing it as an
-             * open failure after the provider already performed a mutation. */
-            if (md_notification_validate(p->listener,p->notification)==-ENOENT) result=MD_FD_INSTALL_CANCELLED;
-        }
-    }
-    return md_fd_install_complete(p,&update,result);
+    return result ? result : md_fd_install_apply(p,&update,NULL,NULL);
 }
-int md_fd_install_progress(struct md_fd_install *p) {
-    return md_fd_install_progress_with(p,NULL,NULL);
+int md_fd_install_apply(struct md_fd_install *p,struct md_fd_origin_update *update,
+        md_fd_install_effect effect,void *context) {
+    struct seccomp_notif_addfd add={.id=p->notification,.flags=p->add_flags,
+        .srcfd=p->source,.newfd=p->number,.newfd_flags=p->flags};
+    int result=effect ? effect(context,p->listener,&add) : md_notification_addfd(p->listener,&add);
+    /* A discarded queued ADDFD can report ESRCH. Confirm expiry before
+     * deciding that the source was not installed. */
+    if (result==-ENOENT || (result==-ESRCH && md_notification_validate(p->listener,p->notification)==-ENOENT))
+        result=MD_FD_INSTALL_CANCELLED;
+    return md_fd_install_complete(p,update,result);
 }
 int md_fd_install_cancel(struct md_fd_install *p) {
     if (!p) return -EINVAL;
     p->borrowed=NULL;
-    int result=p->files.table ? md_fd_order_cancel(&p->files) : 0;
-    if (result==1) result=md_fd_order_complete(&p->files);
-    if (!p->files.table) { md_fd_object_release(p->origin); p->origin=NULL; }
+    int result=md_fd_order_release(&p->files);
+    md_fd_object_release(p->origin); p->origin=NULL;
     return result;
 }

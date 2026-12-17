@@ -36,38 +36,7 @@ void md_command_images_close(struct md_command_images *images) {
     if (images->execfd>=0) RAW1(close,images->execfd);
     *images=(struct md_command_images)MD_COMMAND_IMAGES_EMPTY;
 }
-static long readable(int input) {
-    struct stat st;
-    long r=RAW2(fstat,input,&st);
-    if (r<0) return r;
-    if (S_ISLNK(st.st_mode)) return -ELOOP;
-    long flags=RAW2(fcntl,input,F_GETFL);
-    if (flags<0) return flags;
-    /* Do not reopen readable sealed memfds through proc: Android may deny it. */
-    if (!(flags&O_PATH) && (flags&MD_O_ACCMODE)!=O_WRONLY)
-        return RAW3(fcntl,input,F_DUPFD_CLOEXEC,0);
-    char path[64]="/proc/thread-self/fd/";
-    md_decimal(path+md_length(path),(unsigned)input);
-    return RAW4(openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC,0);
-}
-int md_command_images_prepare(struct md_command_recipe *recipe, struct md_command_images *images,
-        const struct md_program *first, int inaccessible, md_command_acquire acquire, void *context) {
-    *images=(struct md_command_images)MD_COMMAND_IMAGES_EMPTY;
-    memset(recipe,0,sizeof(*recipe));
-    struct md_program current=*first;
-    long r=readable(first->fd);
-    if (r<0) return (int)r;
-    current.fd=(int)r;
-    enum md_command_file kind=MD_COMMAND_EXECUTABLE;
-    for (;;) {
-        char next[MD_INTERPRETER_MAX];
-        r=md_command_images_step(recipe,images,&current,kind,inaccessible,next,NULL,NULL);
-        if (r<=0) return (int)r;
-        kind=(enum md_command_file)(r-1);
-        r=acquire(context,next,&current,kind);
-        if (r<0) { md_command_images_close(images); return (int)r; }
-    }
-}
+
 int md_command_images_step(struct md_command_recipe *recipe,struct md_command_images *images,
         struct md_program *current,enum md_command_file kind,int inaccessible,char next[MD_INTERPRETER_MAX],
         md_command_format format,void *context) {

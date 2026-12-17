@@ -6,12 +6,14 @@
 #include "network_flow.h"
 #include "network_filter.h"
 #include "network_forward.h"
+#include "network_nft.h"
 #include "network_nft_objects.h"
 #include "network_nft_expression.h"
 #include <assert.h>
 #include <errno.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
+#include <linux/netfilter/nfnetlink.h>
 #include <linux/if.h>
 #include <poll.h>
 #include <stdio.h>
@@ -42,7 +44,20 @@ static void parsing(void) {
     assert(md_network_profile_add(&p,"-p","8080:81/tcp")==-EADDRINUSE);
     assert(md_network_profile_add(&p,"--network","host")==-EEXIST);
     assert(md_network_profile_add(&p,"--dns","127.0.0.53")==-EADDRNOTAVAIL);
+    assert(md_network_profile_add(&p,"--dns","::ffff:127.0.0.53")==-EADDRNOTAVAIL);
+    assert(md_network_profile_add(&p,"--dns","::ffff:e000:1")==-EADDRNOTAVAIL);
+    assert(md_network_profile_add(&p,"--dns","::ffff:0:0")==-EADDRNOTAVAIL);
+    assert(md_network_profile_add(&p,"--dns","010.0.0.53")==-EINVAL);
+    assert(md_network_profile_add(&p,"--dns","::ffff:192.0.02.53")==-EINVAL);
     assert(md_network_profile_add(&p,"--dns","192.0.2.53")==-EEXIST);
+    assert(md_network_profile_add(&p,"--dns","::ffff:c000:235")==-EEXIST);
+    assert(!md_network_profile_add(&p,"--dns","::ffff:192.0.2.54"));
+    assert(md_network_profile_add(&p,"--dns","192.0.2.54")==-EEXIST);
+    assert(md_network_profile_add(&p,"--ip","10.88.0.042")==-EINVAL);
+    assert(md_network_profile_add(&p,"--subnet","010.88.0.0/24")==-EINVAL);
+    assert(md_network_profile_add(&p,"--gateway","10.88.00.1")==-EINVAL);
+    assert(md_network_profile_add(&p,"-p","127.0.0.01:80:80")==-EINVAL);
+    assert(md_network_profile_add(&p,"-p","[::ffff:127.0.0.1]:80:80")==-EADDRNOTAVAIL);
     const char *bad[]={"80","0:80","80:0","65536:80","1:999999999999999",":80","80:",
         "127.0.0.256:80:80","127.0.0:80:80","127.0.0.1.:80:80","1:2/sctp","[:::1]:80:80","-1:80","1:2/udp/extra"};
     for (unsigned i=0;i<sizeof(bad)/sizeof(*bad);++i) assert(md_network_profile_add(&p,"-p",bad[i])<0);
@@ -52,6 +67,7 @@ static void parsing(void) {
     struct md_network_profile copy={0};
     for (unsigned i=0;i<count;i+=2) assert(!md_network_profile_add(&copy,args[i],args[i+1]));
     assert(!md_network_profile_validate(&copy) && copy.count==p.count && copy.dns_count==p.dns_count);
+    assert(copy.dns_count==2 && !strcmp(copy.dns[1],"::ffff:192.0.2.54"));
     assert(copy.ports[0].host==htons(8080) && copy.ports[0].guest==htons(80));
     puts("PASS launch network grammar, conflicts, DNS and argument round trip");
 }
@@ -164,6 +180,52 @@ static void addressing(void) {
     assert(md_network_profile_validate(&p)==-EINVAL);
     puts("PASS launch dual-stack addressing, round trip, routes, automatic endpoints and invalid topology");
 }
+static void publication_ack(struct md_network_namespace *gateway) {
+    /* Submit a second real port rule, asking for an ACK only at batch end:
+     * the port is already reserved when encoding that ACK fails. */
+    int held;
+    struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK),
+        .sin_port=htons(reserve(&held))};
+    struct md_filter_rule rule=gateway->filter->rules[0];
+    unsigned matches=0;
+    for (unsigned i=0;i<rule.count;++i) {
+        struct md_filter_expression *e=&rule.expressions[i];
+        if (e->code==MD_FILTER_COMPARE && e->size==2) {
+            memcpy(e->value,&address.sin_port,2); ++matches;
+        }
+    }
+    assert(matches==1);
+    _Alignas(struct nlmsghdr) unsigned char bytes[4096],reply[128];
+    struct md_network_message out={.data=bytes,.capacity=sizeof(bytes)};
+    const unsigned types[]={NFNL_MSG_BATCH_BEGIN,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,NFNL_MSG_BATCH_END};
+    for (unsigned i=0;i<3;++i) {
+        struct nlmsghdr request={.nlmsg_seq=i+1};
+        struct nfgenmsg nf={.nfgen_family=i==1 ? NFPROTO_INET : AF_UNSPEC,
+            .res_id=i==0 ? htons(NFNL_SUBSYS_NFTABLES) : 0};
+        assert(!md_network_message_begin(&out,&request,0,types[i],0,&nf,sizeof(nf)));
+        out.message->nlmsg_flags=NLM_F_REQUEST|(i==1 ? NLM_F_CREATE : i==2 ? NLM_F_ACK : 0);
+        if (i==1) {
+            assert(!md_network_message_attribute(&out,NFTA_RULE_TABLE,"shroot",7));
+            assert(!md_network_message_attribute(&out,NFTA_RULE_CHAIN,"publish",8));
+            assert(!md_nft_emit_expressions(gateway->filter,&rule,&out));
+        }
+    }
+    struct md_identity root=md_identity_new(0,0);
+    uint32_t generation=gateway->filter->generation;
+    close(held);
+    assert(md_network_nft(gateway,&root,bytes,out.size,43,0,reply,0,NULL)==-EMSGSIZE);
+    assert(gateway->filter->generation==generation);
+    int probe=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+    assert(probe>=0 && !bind(probe,(void *)&address,sizeof(address)));
+    close(probe);
+    assert(md_network_nft(gateway,&root,bytes,out.size,43,0,reply,sizeof(reply),NULL)>0);
+    struct nlmsghdr *ack=(void *)reply;
+    assert(ack->nlmsg_type==NLMSG_ERROR && ack->nlmsg_seq==3 && !((struct nlmsgerr *)NLMSG_DATA(ack))->error);
+    assert(gateway->filter->generation!=generation);
+    probe=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
+    assert(probe>=0 && bind(probe,(void *)&address,sizeof(address))==-1 && errno==EADDRINUSE);
+    close(probe); md_identity_release(&root);
+}
 static void ports(void) {
     int held=-1; unsigned number=reserve(&held);
     char text[64]; snprintf(text,sizeof(text),"127.0.0.1:%u:80/tcp",number);
@@ -208,6 +270,7 @@ static void ports(void) {
     assert(roundtrip.count==rule->count && !memcmp(roundtrip.expressions,rule->expressions,
         rule->count*sizeof(*rule->expressions)));
     free(roundtrip.wire);
+    publication_ack(a.gateway);
     md_network_launch_close(&a);
     assert(!md_network_launch_open(&p,NULL,&b));
     md_network_launch_close(&b);
@@ -285,6 +348,7 @@ static void reserved_publication(void) {
     memcpy(e[6].value,&address.sin_addr.s_addr,4);
     e[7]=(struct md_filter_expression){.code=MD_FILTER_NAT,.operation=NFT_NAT_DNAT,.key=1,.dst=4};
     struct md_network_filter f={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
+    assert(!md_filter_compile(&f));
     struct md_network_port_reservation *reservation=NULL;
     struct md_network_forward_update *update=NULL;
     struct md_inet_address logical={.ip=md_ip_v4(address.sin_addr.s_addr),.port=address.sin_port};
@@ -301,33 +365,35 @@ static void reserved_publication(void) {
     uint16_t port=htons(busy);
     memcpy(rules[1].expressions[5].value,&port,2);
     f.rules=rules; f.rule_count=2;
+    assert(!md_filter_compile(&f));
     struct md_filter_port failed={0};
     assert(md_network_forward_prepare(n,&f,&update,&failed)==-EADDRINUSE && !update);
     assert(failed.port==port && failed.protocol==IPPROTO_TCP);
     port_state(&address,0);
     close(occupied); f.rules=&rule; f.rule_count=1;
+    assert(!md_filter_compile(&f));
     for (unsigned i=0;i<3;++i) {
         assert(!md_network_forward_prepare(n,&f,&update,NULL));
-        md_network_forward_commit(update);
+        md_network_forward_commit(n,update);
         port_state(&address,1);
         assert(!md_network_forward_prepare(n,NULL,&update,NULL));
-        md_network_forward_commit(update);
+        md_network_forward_commit(n,update);
         port_state(&address,0);
     }
     assert(!md_network_forward_prepare(n,&f,&update,NULL));
-    md_network_forward_commit(update);
+    md_network_forward_commit(n,update);
     assert(!md_network_forward_listen(n,&token,4));
     assert(!md_network_forward_prepare(n,NULL,&update,NULL));
-    md_network_forward_commit(update);
+    md_network_forward_commit(n,update);
     port_state(&address,1);
     md_network_forward_endpoint_closed(n,&token);
     /* A guest may reserve a port after NAT publication, then outlive it. */
     assert(!md_network_forward_prepare(n,&f,&update,NULL));
-    md_network_forward_commit(update);
+    md_network_forward_commit(n,update);
     assert(!md_network_forward_bind(n,&token,SOCK_STREAM,&logical,0,&reservation));
     md_network_forward_bound(reservation,1);
     assert(!md_network_forward_prepare(n,NULL,&update,NULL));
-    md_network_forward_commit(update);
+    md_network_forward_commit(n,update);
     port_state(&address,0);
     md_network_forward_endpoint_closed(n,&token);
     pthread_mutex_unlock(&n->fabric->lock);
@@ -347,15 +413,16 @@ static void reserved_publication(void) {
         && udp_address.sin_port);
     e[3].value[0]=IPPROTO_UDP;
     memcpy(e[5].value,&udp_address.sin_port,sizeof(udp_address.sin_port));
+    assert(!md_filter_compile(&f));
     for (unsigned stage=0;stage<5;++stage) {
         pthread_mutex_lock(&n->fabric->lock);
         if (stage==1 || stage==3) {
             assert(!md_network_forward_prepare(n,&f,&update,NULL));
             if (stage==1) md_network_forward_abort(update);
-            else md_network_forward_commit(update);
+            else md_network_forward_commit(n,update);
         } else if (stage==4) {
             assert(!md_network_forward_prepare(n,NULL,&update,NULL));
-            md_network_forward_commit(update);
+            md_network_forward_commit(n,update);
         }
         pthread_mutex_unlock(&n->fabric->lock);
         int probe=socket(AF_INET,SOCK_DGRAM|SOCK_CLOEXEC,0);
@@ -393,6 +460,7 @@ static void loopback_origin(void) {
             {.table=1,.handle=4,.hook=NF_INET_LOCAL_IN,.policy=NF_ACCEPT},
             {.table=1,.handle=5,.hook=NF_INET_POST_ROUTING,.policy=NF_ACCEPT}};
         struct md_network_filter filter={.tables=&table,.count=1,.chains=chains,.chain_count=4};
+        assert(!md_filter_compile(&filter));
         pthread_mutex_lock(&n->fabric->lock);
         n->filter=&filter; md_network_forward_changed(n->fabric);
         pthread_mutex_unlock(&n->fabric->lock);
@@ -401,6 +469,7 @@ static void loopback_origin(void) {
             chains[1].policy=denied==1 ? NF_DROP : NF_ACCEPT;
             chains[2].policy=denied==2 ? NF_DROP : NF_ACCEPT;
             chains[3].policy=denied==3 ? NF_DROP : NF_ACCEPT;
+            assert(!md_filter_compile(&filter));
             md_network_forward_changed(n->fabric);
             pthread_mutex_unlock(&n->fabric->lock);
             int client=socket(AF_INET,type|SOCK_CLOEXEC,0); assert(client>=0);
@@ -466,6 +535,7 @@ static void reject_streams(void) {
             {.code=MD_FILTER_TRANSPORT,.transport={.protocol=IPPROTO_TCP,.source={0,65535},.destination={0,65535}}},
             {.code=MD_FILTER_REJECT,.key=MD_REJECT_TCP}}};
         struct md_network_filter filter={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule};
+        assert(!md_filter_compile(&filter));
         pthread_mutex_lock(&n->fabric->lock);
         n->filter=&filter; md_network_forward_changed(n->fabric);
         pthread_mutex_unlock(&n->fabric->lock);
@@ -476,7 +546,9 @@ static void reject_streams(void) {
         assert(poll(&ready,1,2000)==1);
         int peer=accept4(server,NULL,NULL,SOCK_CLOEXEC); assert(peer>=0);
         pthread_mutex_lock(&n->fabric->lock);
-        filter.rule_count=1; md_network_forward_changed(n->fabric);
+        filter.rule_count=1;
+        assert(!md_filter_compile(&filter));
+        md_network_forward_changed(n->fabric);
         pthread_mutex_unlock(&n->fabric->lock);
         expect_reset(client); close(client); close(peer);
         client=socket(family,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
@@ -505,13 +577,14 @@ static void reject_admission(void) {
         assert(!md_inet_encode(&target,0,&wire,&size));
         struct md_fd_object *endpoint; int fd;
         assert(!md_network_endpoint_open(n,0,target.ip.family,tcp ? SOCK_STREAM : SOCK_DGRAM,0,&endpoint,&fd));
-        assert(!md_network_endpoint_autobind(endpoint,fd,&root,(void *)&wire,size,0));
         const int errors[]={-ENETUNREACH,-ECONNREFUSED,-EHOSTUNREACH,ipv6 ? -EACCES : -EHOSTUNREACH};
         for(unsigned code=0;code<4;++code) {
             pthread_mutex_lock(&n->fabric->lock);
-            n->filter=&filter; rule.expressions[0].aux=code; md_network_forward_changed(n->fabric);
+            rule.expressions[0].aux=code;
+            assert(!md_filter_compile(&filter));
+            n->filter=&filter; md_network_forward_changed(n->fabric);
             pthread_mutex_unlock(&n->fabric->lock);
-            assert(md_network_endpoint_destination(endpoint,(void *)&wire,size,&translated,&length)==errors[code]);
+            assert(md_network_endpoint_prepare(endpoint,fd,(void *)&wire,size,NULL,&translated,&length)==errors[code]);
         }
         pthread_mutex_lock(&n->fabric->lock);
         n->filter=NULL; md_network_forward_changed(n->fabric);
@@ -519,6 +592,36 @@ static void reject_admission(void) {
         close(fd); md_fd_object_release(endpoint); md_network_namespace_release(n); md_identity_release(&root);
     }
     puts("PASS ICMP refusal admission: IPv4/IPv6 TCP/UDP receive typed errors without payload interception");
+}
+static void independent_datagram_budget(void) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_fd_object *sender,*receiver;
+    int from,to;
+    assert(n && !md_network_endpoint_open(n,0,AF_INET,SOCK_DGRAM,0,&sender,&from));
+    assert(!md_network_endpoint_open(n,0,AF_INET,SOCK_DGRAM,0,&receiver,&to));
+    struct sockaddr_in local={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    assert(!md_network_endpoint_bind(receiver,to,&root,(void *)&local,sizeof(local)));
+    struct sockaddr_storage wire,target; socklen_t size,length;
+    assert(!md_network_endpoint_name(receiver,to,0,&wire,&size));
+    pthread_mutex_lock(&n->fabric->lock);
+    for (unsigned i=1;i<=MD_NETWORK_LISTENER_LIMIT;++i) {
+        struct md_inet_address address={.ip=md_ip_loopback(AF_INET)};
+        struct md_network_port_reservation *r;
+        int error=md_network_forward_bind(n,NULL,SOCK_STREAM,&address,0,&r);
+        if (i==MD_NETWORK_LISTENER_LIMIT) assert(error==-ENOSPC && !r);
+        else { assert(!error && r); md_network_forward_bound(r,1); }
+    }
+    pthread_mutex_unlock(&n->fabric->lock);
+    assert(!md_network_endpoint_prepare(sender,from,(void *)&wire,size,NULL,&target,&length));
+    assert(sendto(from,"d",1,0,(void *)&target,length)==1);
+    struct pollfd ready={.fd=to,.events=POLLIN};
+    /* EVENT_WAIT: a full listener table must not block private UDP delivery. */
+    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
+    char ch; assert(read(to,&ch,1)==1 && ch=='d');
+    close(from); md_fd_object_release(sender);
+    close(to); md_fd_object_release(receiver);
+    md_identity_release(&root); md_network_namespace_release(n);
 }
 static void source_nat_ports(void) {
     for (unsigned ipv6=0;ipv6<2;++ipv6) for (unsigned tcp=0;tcp<2;++tcp) for (unsigned snat=0;snat<2;++snat) {
@@ -540,13 +643,14 @@ static void source_nat_ports(void) {
         struct md_network_flow_path paths[2],path;
         struct md_fd_object owners[3]={{0}};
         struct md_inet_address client={.ip=md_ip_loopback(ipv6 ? AF_INET6 : AF_INET),.port=htons(31000)},gateway;
+        assert(!md_filter_compile(&filter));
         pthread_mutex_lock(&n->fabric->lock);
         n->filter=&filter; md_network_forward_changed(n->fabric);
         for (unsigned i=0;i<2;++i) {
             struct md_filter_packet p=original;
             assert(!md_network_flow_route(n,&p,0,0,&paths[i]));
             assert(p.source_port==htons(40000+i));
-            assert(!md_network_forward_route(n,&owners[i],type,&client,&target,&paths[i],&gateway));
+            assert(!md_network_forward_route(n,&owners[i],type,&client,&target,NULL,&paths[i],&gateway));
         }
         struct md_filter_packet p=original;
         assert(md_network_flow_route(n,&p,0,0,&path)==-EADDRNOTAVAIL);
@@ -556,6 +660,7 @@ static void source_nat_ports(void) {
         p=original; p.protocol=tcp ? IPPROTO_UDP : IPPROTO_TCP;
         assert(!md_network_flow_route(n,&p,0,0,&path) && p.source_port==htons(40000));
         rule.expressions[0].nat_port=htons(41000); rule.expressions[0].port_max=htons(41001);
+        assert(!md_filter_compile(&filter));
         md_network_forward_changed(n->fabric);
         for (unsigned i=0;i<2;++i) {
             assert(!md_network_flow_check(n->fabric,&paths[i],0));
@@ -565,13 +670,17 @@ static void source_nat_ports(void) {
         p=original;
         assert(!md_network_flow_route(n,&p,0,0,&path) && p.source_port==htons(41000));
         rule.expressions[0].nat_port=htons(40000); rule.expressions[0].port_max=htons(40001);
+        assert(!md_filter_compile(&filter));
         md_network_forward_changed(n->fabric);
         md_network_forward_endpoint_closed(n,&owners[0]);
         p=original; assert(!md_network_flow_route(n,&p,0,0,&path) && p.source_port==htons(40000));
         struct md_inet_address invalid={0};
-        assert(md_network_forward_route(n,&owners[2],type,&client,&invalid,&path,&gateway)<0);
+        /* Cleanup of the front leg must preserve the target socket error. */
+        assert(socket(AF_UNSPEC,type|SOCK_CLOEXEC|SOCK_NONBLOCK,0)==-1);
+        int expected=-errno;
+        assert(md_network_forward_route(n,&owners[2],type,&client,&invalid,NULL,&path,&gateway)==expected);
         p=original; assert(!md_network_flow_route(n,&p,0,0,&path) && p.source_port==htons(40000));
-        assert(!md_network_forward_route(n,&owners[2],type,&client,&target,&path,&gateway));
+        assert(!md_network_forward_route(n,&owners[2],type,&client,&target,NULL,&path,&gateway));
         p=original; assert(md_network_flow_route(n,&p,0,0,&path)==-EADDRNOTAVAIL);
         md_network_forward_endpoint_closed(n,&owners[1]); md_network_forward_endpoint_closed(n,&owners[2]);
         n->filter=NULL; md_network_forward_changed(n->fabric);
@@ -580,4 +689,7 @@ static void source_nat_ports(void) {
     }
     puts("PASS source NAT ranges: IPv4/IPv6 TCP/UDP, pending connects, collisions, exhaustion, retained bindings, rollback and release");
 }
-void test_network_launch(void) { parsing(); routes(); addressing(); ports(); partial_rollback(); reserved_publication(); loopback_origin(); reject_streams(); reject_admission(); source_nat_ports(); }
+void test_network_launch(void) {
+    parsing(); routes(); addressing(); ports(); partial_rollback(); reserved_publication();
+    loopback_origin(); reject_streams(); reject_admission(); source_nat_ports(); independent_datagram_budget();
+}

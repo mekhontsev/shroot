@@ -85,6 +85,14 @@ attributes preserve their original mount authority and error semantics.
 The input fixture first checks sysfs without an input connection, ordinary inode
 fast-path admission, symlink/rename boundaries, recursive `/dev` composition,
 nested binds, `open_tree`, and explicit nonportable-publication recovery.
+The guest case creates a virtual input device under Base and Lazy. Independent
+subscribers verify both event groups, packet information, short credentials,
+filter truncation and the queued length before consuming the same datagram.
+Removal notifications follow retirement of both device views and sysfs paths,
+including an abrupt transport disconnect and replacement in the same slot.
+Sysfs and evdev report the same physical path. The input-device component
+checks a full 255-button/64-axis joydev snapshot, copy-failure replay, ring
+wrap and snapshot recovery after overflow without persistent readiness.
 The mount-graph suite sends the CPU and device projections to an exec peer,
 closes the publisher, then checks retained shared data, read-only policy and
 exact descriptor balance.
@@ -352,9 +360,11 @@ unlinked directories, requiring exact inode identity and O_NOFOLLOW status.
 
 ## Protected Export And Executable Images
 
-`--case fs-export` exercises the production adapter with a nondumpable caller,
-socket/connect/recvmsg forbidden by real filters, cold EMFILE, repeated exports
-at a full FD table, shared directory offsets and independent opens. Sixteen
+`--case fs-export` exercises the production adapter in Base and Lazy with a
+nondumpable caller, socket/connect/recvmsg forbidden by real filters, cold
+EMFILE, shared directory offsets and independent opens. A store directory
+retains one channel for repeated exports at a full FD table. Rewinding
+`/proc/self/fd` after closing other FDs must not recreate one. Sixteen
 CLONE_FILES callers die at sendmsg; their parent retains exactly its one channel.
 Fork, close_range(UNSHARE), shared-table exec, alias replacement and readmission
 check surviving ownership and exact FD counts. Namespace exec prepares images

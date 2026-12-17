@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "network_endpoint.h"
+#include "network_flow.h"
 #include "network_internal.h"
 #include "network_launch.h"
 #include "network_proc.h"
@@ -7,6 +8,10 @@
 #include "network_route.h"
 #include "network_route_ip.h"
 #include "network_packet.h"
+#include "network_raw4.h"
+#include "network_raw6.h"
+#include "test_network_checksum.h"
+#include "test_resource_allocation.h"
 #include "socket_abi.h"
 #include "guest_identity.h"
 #include <arpa/inet.h>
@@ -32,7 +37,7 @@ static struct sockaddr_storage encode(struct md_inet_address a,unsigned family,s
 }
 static void send_packet(struct md_fd_object *e,int fd,const struct sockaddr_storage *to,socklen_t size) {
     struct sockaddr_storage native; socklen_t length;
-    assert(!md_network_endpoint_destination(e,(const void *)to,size,&native,&length));
+    assert(!md_network_endpoint_prepare(e,fd,(const void *)to,size,NULL,&native,&length));
     assert(sendto(fd,"ping",4,0,(void *)&native,length)==4);
 }
 static struct sockaddr_storage receive_packet(struct md_fd_object *e,int fd,socklen_t *size) {
@@ -57,11 +62,10 @@ static void exchange(int family,int type) {
     assert(!md_inet_decode((void *)&local,size,&destination));
     destination.ip=md_ip_loopback(family);
     struct sockaddr_storage target=encode(destination,family,&size),native;
-    assert(!md_network_endpoint_autobind(client,c,&root,(void *)&target,size,0));
     if (type==SOCK_STREAM) {
         assert(!md_network_endpoint_listen(server,s,4));
         socklen_t length;
-        assert(!md_network_endpoint_destination(client,(void *)&target,size,&native,&length));
+        assert(!md_network_endpoint_prepare(client,c,(void *)&target,size,NULL,&native,&length));
         assert(!connect(c,(void *)&native,length));
         assert(!md_network_endpoint_connected(client,c,(void *)&target,size));
         ready(s); int fd=accept(s,NULL,NULL); assert(fd>=0);
@@ -112,16 +116,16 @@ static void packet_scope(void) {
     destination.port=bound.port;
     destination.scope=0;
     struct sockaddr_storage target=encode(destination,AF_INET6,&size),native;
-    assert(md_network_endpoint_destination(client,(void *)&target,size,&native,&length)==-EINVAL);
+    assert(md_network_endpoint_prepare(client,c,(void *)&target,size,NULL,&native,&length)==-EINVAL);
     struct md_network_packet_info info={.interface=UINT32_MAX,.source=md_ip_any(AF_INET6)};
-    assert(md_network_endpoint_destination_info(client,(void *)&target,size,&info,&native,&length)==-ENODEV);
+    assert(md_network_endpoint_prepare(client,c,(void *)&target,size,&info,&native,&length)==-ENODEV);
     info.interface=index;
     unsigned flags=link->info.flags; link->info.flags&=~IFF_UP;
-    assert(md_network_endpoint_destination_info(client,(void *)&target,size,&info,&native,&length)==-ENETUNREACH);
+    assert(md_network_endpoint_prepare(client,c,(void *)&target,size,&info,&native,&length)==-ENETUNREACH);
     link->info.flags=flags;
     destination.scope=1;
     target=encode(destination,AF_INET6,&size);
-    assert(md_network_endpoint_destination_info(client,(void *)&target,size,&info,&native,&length)==-EINVAL);
+    assert(md_network_endpoint_prepare(client,c,(void *)&target,size,&info,&native,&length)==-EINVAL);
     for (unsigned explicit_scope=0;explicit_scope<2;++explicit_scope) {
         destination.scope=explicit_scope ? index : 0;
         target=encode(destination,AF_INET6,&size);
@@ -129,7 +133,7 @@ static void packet_scope(void) {
         if (explicit_scope) for (unsigned i=0;i<link->address_count;++i)
             if (link->addresses[i].address.family==AF_INET6 && !md_ip_linklocal(link->addresses[i].address))
                 info.source=link->addresses[i].address;
-        assert(!md_network_endpoint_destination_info(client,(void *)&target,size,&info,&native,&length));
+        assert(!md_network_endpoint_prepare(client,c,(void *)&target,size,&info,&native,&length));
         assert(sendto(c,"ping",4,0,(void *)&native,length)==4);
         struct sockaddr_storage peer; length=sizeof(peer); char data[4]; ready(s);
         assert(recvfrom(s,data,sizeof(data),0,(void *)&peer,&length)==4 && !memcmp(data,"ping",4));
@@ -139,6 +143,56 @@ static void packet_scope(void) {
     close(c); close(s); md_fd_object_release(client); md_fd_object_release(server);
     md_identity_release(&root); md_network_namespace_release(n);
     puts("PASS IPv6 packet scope: pktinfo supplies interface, conflicts and invalid/down links rejected");
+}
+static void scoped_binding(void) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_network_namespace *child=md_network_namespace_copy(n,NULL);
+    struct md_identity root=md_identity_new(0,0);
+    unsigned index;
+    assert(!md_network_interface_add(n,MD_LINK_VETH,"scope0",&index));
+    struct md_network_interface *link=md_network_interface_find(n,index,NULL);
+    link->info.flags|=IFF_UP; md_network_interface_up(link);
+    struct md_inet_address address={.ip=link->addresses[0].address,.port=htons(18673),.scope=index};
+    assert(md_ip_linklocal(address.ip));
+    struct md_fd_object *socket; int fd;
+    assert(!md_network_endpoint_open(n,0,AF_INET6,SOCK_DGRAM,0,&socket,&fd));
+    socklen_t size;
+    struct sockaddr_storage wire=encode(address,AF_INET6,&size);
+    assert(!md_network_endpoint_bind(socket,fd,&root,(void *)&wire,size));
+    struct md_network_flow_path path={.destination=n->inode,.input_scope=md_network_device_of(link),
+        .translated={.destination=address.ip,.destination_port=address.port}};
+    struct md_inet_address native; const void *selected=NULL;
+    assert(!md_network_endpoint_resolve(n->fabric,&path,SOCK_DGRAM,&native,&selected) && selected==socket);
+    assert(!md_network_interface_move(n,index,child,NULL));
+    assert(!md_network_interface_move(child,index,n,NULL));
+    assert(md_network_endpoint_resolve(n->fabric,&path,SOCK_DGRAM,&native,&selected)==-ECONNREFUSED);
+    assert(md_network_endpoint_prepare(socket,fd,(void *)&wire,size,NULL,NULL,NULL)==-ENODEV);
+    assert(!md_network_endpoint_device_set(socket,&root,"scope0"));
+    path.input_scope=md_network_device_of(md_network_interface_find(n,index,NULL));
+    assert(!md_network_endpoint_resolve(n->fabric,&path,SOCK_DGRAM,&native,&selected) && selected==socket);
+    struct md_fd_object *client; int source;
+    struct sockaddr_storage target; socklen_t length;
+    assert(!md_network_endpoint_open(n,0,AF_INET6,SOCK_DGRAM,0,&client,&source));
+    assert(!md_network_endpoint_prepare(client,source,(void *)&wire,size,NULL,&target,&length));
+    assert(sendto(source,"a",1,0,(void *)&target,length)==1);
+    char ch; ready(fd); assert(read(fd,&ch,1)==1 && ch=='a');
+    pthread_mutex_lock(&n->fabric->lock);
+    assert(!md_network_interface_move(n,index,child,NULL));
+    assert(!md_network_interface_move(child,index,n,NULL));
+    md_network_links_changed(n->fabric);
+    pthread_mutex_unlock(&n->fabric->lock);
+    /* A fresh addressed send must not reuse an old scoped unicast carrier. */
+    assert(md_network_endpoint_prepare(client,source,(void *)&wire,size,NULL,&target,&length)==-ECONNREFUSED);
+    struct md_fd_object *replacement; int other;
+    assert(!md_network_endpoint_open(n,0,AF_INET6,SOCK_DGRAM,0,&replacement,&other));
+    assert(!md_network_endpoint_bind(replacement,other,&root,(void *)&wire,size));
+    assert(!md_network_endpoint_prepare(client,source,(void *)&wire,size,NULL,&target,&length));
+    assert(sendto(source,"b",1,0,(void *)&target,length)==1);
+    ready(other); assert(read(other,&ch,1)==1 && ch=='b');
+    close(other); md_fd_object_release(replacement);
+    close(source); md_fd_object_release(client);
+    close(fd); md_fd_object_release(socket);
+    md_identity_release(&root); md_network_namespace_release(child); md_network_namespace_release(n);
 }
 static void policy(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
@@ -175,10 +229,23 @@ static void policy(void) {
     assert(!md_network_endpoint_open(n,0,AF_INET6,SOCK_STREAM,0,&endpoint,&fd));
     int only=0; socklen_t size=sizeof(only);
     assert(!getsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&only,&size) && only==1);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_inet_address dest={.ip=md_ip_loopback(AF_INET),.port=htons(18672)};
+    struct sockaddr_storage mapped=encode(dest,AF_INET6,&size);
+    only=0;
+    assert(!setsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&only,sizeof(only)));
+    assert(!md_network_endpoint_prepare(endpoint,fd,(void *)&mapped,size,NULL,NULL,NULL));
     close(fd); md_fd_object_release(endpoint);
     assert(!md_network_parameter_read(child,MD_NET_IPV6_BINDONLY,0,value) && !value[0]);
+    assert(!md_network_endpoint_open(child,0,AF_INET6,SOCK_DGRAM,0,&endpoint,&fd));
+    only=1;
+    assert(!setsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&only,sizeof(only)));
+    assert(md_network_endpoint_prepare(endpoint,fd,(void *)&mapped,size,NULL,NULL,NULL)==-EAFNOSUPPORT);
+    assert(md_network_endpoint_listen(endpoint,fd,1)==-EOPNOTSUPP);
+    struct md_inet_address unbound;
+    assert(!md_inet_name(fd,0,&unbound) && !unbound.port);
+    close(fd); md_fd_object_release(endpoint);
     struct md_control_file file=md_network_proc_new(n,MD_NET_TABLE_IF_INET6);
-    struct md_identity root=md_identity_new(0,0);
     struct md_control_actor actor={.identity=&root}; char text[4096]={0};
     assert(file.ops && file.ops->read(file.context,&actor,text,sizeof(text)-1,0)>0);
     assert(strstr(text,"00000000000000000000000000000001") && strstr(text,"fe80"));
@@ -205,6 +272,7 @@ static void literals(void) {
 }
 static void temporary_addresses(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
     struct md_network_interface *link=md_network_interface_find(n,0,"eth0");
     struct md_ip_address base,target;
     assert(!md_network_profile_ip("fd92:10::1",&base));
@@ -236,8 +304,124 @@ static void temporary_addresses(void) {
     assert(!md_network_address_refresh(n,link,first.valid_until));
     for (unsigned i=0;i<link->address_count;++i) assert(!(link->addresses[i].flags&IFA_F_TEMPORARY));
     pthread_mutex_unlock(&n->fabric->lock);
-    md_network_namespace_release(n);
+    assert(!md_network_route_set_flags(n,&root,"eth0",0));
+    pthread_mutex_lock(&n->fabric->lock);
+    link=md_network_interface_find(n,0,"eth0");
+    value.preferred_until=value.valid_until=0;
+    assert(!md_network_interface_address(link,value,0,0));
+    assert(!md_network_route_privacy(n,link->policy_id,2));
+    for(unsigned j=0;j<link->address_count;++j) assert(!(link->addresses[j].flags&IFA_F_TEMPORARY));
+    pthread_mutex_unlock(&n->fabric->lock);
+    assert(!md_network_route_set_flags(n,&root,"eth0",IFF_UP));
+    pthread_mutex_lock(&n->fabric->lock);
+    link=md_network_interface_find(n,0,"eth0");
+    unsigned children=0;
+    for(unsigned j=0;j<link->address_count;++j) {
+        const struct md_network_ip_assignment *a=&link->addresses[j];
+        if((a->flags&IFA_F_TEMPORARY) && !memcmp(&a->temporary_parent,&base.v6,16)) {
+            ++children;
+            assert(a->regenerate_at && n->configuration_deadline && n->configuration_deadline<=a->regenerate_at);
+        }
+    }
+    assert(children==1);
+    pthread_mutex_unlock(&n->fabric->lock);
+    md_identity_release(&root); md_network_namespace_release(n);
     puts("PASS IPv6 privacy: random addresses, source preference, rotation, deprecation, expiry and template removal");
+}
+static struct ipv6_mreq multicast_group(unsigned id) {
+    struct ipv6_mreq request={0};
+    request.ipv6mr_multiaddr.s6_addr[0]=0xff;
+    request.ipv6mr_multiaddr.s6_addr[1]=2;
+    request.ipv6mr_multiaddr.s6_addr[15]=id;
+    return request;
+}
+static void raw_device_options(int family) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_network_namespace *child=md_network_namespace_copy(n,NULL);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    struct md_fd_object *socket; int fd;
+    assert(!md_network_socket_open(n,&root,family,SOCK_RAW,IPPROTO_UDP,&socket,&fd));
+    unsigned index;
+    assert(!md_network_interface_add(n,MD_LINK_VETH,"test0",&index));
+    unsigned long number[6]={0,SOL_SOCKET,SO_BINDTOIFINDEX},name[6]={0,SOL_SOCKET,SO_BINDTODEVICE};
+    int id=(int)index;
+    char device[IFNAMSIZ]="test0";
+    assert(!md_network_socket_call(socket,&user,SYS_setsockopt,number,&id,sizeof(id),sizeof(id),1,NULL,NULL,NULL));
+    assert(md_network_socket_call(socket,&user,SYS_setsockopt,name,device,sizeof(device),0,1,NULL,NULL,NULL)==-EPERM);
+    int invalid=-1;
+    assert(md_network_socket_call(socket,&root,SYS_setsockopt,number,&invalid,sizeof(invalid),sizeof(invalid),1,NULL,NULL,NULL)==-EINVAL);
+    assert(!md_network_interface_move(n,index,n,"test1"));
+    assert(md_network_socket_call(socket,&user,SYS_getsockopt,name,device,sizeof(device),0,1,NULL,NULL,NULL)==6);
+    assert(!strcmp(device,"test1"));
+    assert(md_network_socket_call(socket,&user,SYS_getsockopt,name,device,6,0,1,NULL,NULL,NULL)==-EINVAL);
+    assert(!md_network_interface_move(n,index,child,NULL));
+    assert(!md_network_interface_move(child,index,n,NULL));
+    assert(md_network_socket_call(socket,&root,SYS_getsockopt,name,device,sizeof(device),0,1,NULL,NULL,NULL)==-ENODEV);
+    if (family==AF_INET6) {
+        unsigned long join[6]={0,IPPROTO_IPV6,IPV6_ADD_MEMBERSHIP};
+        struct ipv6_mreq group=multicast_group(42);
+        assert(md_network_socket_call(socket,&root,SYS_setsockopt,join,&group,sizeof(group),
+            sizeof(group),1,NULL,NULL,NULL)==-ENODEV);
+    }
+    id=0;
+    assert(md_network_socket_call(socket,&user,SYS_setsockopt,number,&id,sizeof(id),sizeof(id),1,NULL,NULL,NULL)==-EPERM);
+    assert(!md_network_socket_call(socket,&root,SYS_setsockopt,name,device,sizeof(device),5,1,NULL,NULL,NULL));
+    assert(md_network_socket_call(socket,&root,SYS_getsockopt,number,&id,sizeof(id),0,1,NULL,NULL,NULL)==sizeof(id));
+    assert(id==(int)index);
+    assert(md_network_socket_call(socket,&root,SYS_getsockopt,name,device,sizeof(device),0,1,NULL,NULL,NULL)==6);
+    close(fd); md_fd_object_release(socket);
+    md_identity_release(&root); md_identity_release(&user);
+    md_network_namespace_release(child); md_network_namespace_release(n);
+}
+static void endpoint_device_lifetime(int family,int type) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_network_namespace *child=md_network_namespace_copy(n,NULL);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_fd_object *socket; int fd;
+    assert(!md_network_endpoint_open(n,0,family,type,0,&socket,&fd));
+    unsigned index;
+    assert(!md_network_interface_add(n,MD_LINK_VETH,"test0",&index));
+    assert(!md_network_endpoint_device_set(socket,&root,"test0"));
+    assert(!md_network_interface_move(n,index,child,NULL));
+    assert(!md_network_interface_move(child,index,n,NULL));
+    char device[IFNAMSIZ]; socklen_t length=sizeof(device);
+    assert(md_network_endpoint_device_get(socket,device,&length)==-ENODEV);
+    socklen_t size;
+    struct sockaddr_storage any=encode((struct md_inet_address){.ip=md_ip_any(family),.port=htons(18671)},family,&size);
+    assert(md_network_endpoint_bind(socket,fd,&root,(void *)&any,size)==-ENODEV);
+    if (family==AF_INET6 && type==SOCK_DGRAM) {
+        struct ipv6_mreq group=multicast_group(42);
+        socklen_t bytes=sizeof(group);
+        assert(md_network_endpoint_sockopt(socket,fd,&root,1,IPPROTO_IPV6,IPV6_ADD_MEMBERSHIP,&group,&bytes)==-ENODEV);
+    }
+    struct sockaddr_storage destination;
+    assert(md_network_endpoint_prepare(socket,fd,(void *)&any,size,NULL,&destination,&length)==-ENODEV);
+    assert(md_network_endpoint_device_set(socket,&root,"missing")==-ENODEV);
+    length=sizeof(device);
+    assert(md_network_endpoint_device_get(socket,device,&length)==-ENODEV);
+    assert(!md_network_endpoint_device_set(socket,&root,"test0"));
+    assert(!md_network_endpoint_device_get(socket,device,&length) && !strcmp(device,"test0"));
+    assert(!md_network_endpoint_bind(socket,fd,&root,(void *)&any,size));
+    if (type==SOCK_STREAM) assert(!md_network_endpoint_listen(socket,fd,1));
+    struct md_fd_object *other; int second;
+    assert(!md_network_endpoint_open(n,0,family,type,0,&other,&second));
+    assert(!md_network_interface_move(n,index,n,"test1"));
+    assert(!md_network_endpoint_device_set(other,&root,"test1"));
+    assert(md_network_endpoint_bind(other,second,&root,(void *)&any,size)==-EADDRINUSE);
+    assert(!md_network_interface_move(n,index,child,NULL));
+    assert(!md_network_interface_move(child,index,n,NULL));
+    assert(!md_network_endpoint_device_set(other,&root,"test1"));
+    assert(!md_network_endpoint_bind(other,second,&root,(void *)&any,size));
+    /* A listener changing devices must respect a non-listening owner too. */
+    assert(md_network_endpoint_device_set(socket,&root,"test1")==-EADDRINUSE);
+    length=sizeof(device);
+    assert(md_network_endpoint_device_get(socket,device,&length)==-ENODEV);
+    if (type==SOCK_STREAM) assert(!md_network_endpoint_listen(other,second,1));
+    close(second); md_fd_object_release(other);
+    assert(!md_network_endpoint_device_set(socket,&root,"test1"));
+    assert(!md_network_endpoint_device_get(socket,device,&length) && !strcmp(device,"test1"));
+    close(fd); md_fd_object_release(socket);
+    md_identity_release(&root); md_network_namespace_release(child); md_network_namespace_release(n);
 }
 static void raw_bindings(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
@@ -271,9 +455,27 @@ static void raw_bindings(void) {
     unsigned char data[sizeof(struct md_network_packet)+8]; unsigned replies=0;
     while (recv(fd,data,sizeof(data),MSG_DONTWAIT)>0) replies+=data[sizeof(struct md_network_packet)]==129;
     assert(replies==1);
+    struct md_fd_object *connected; int peer;
+    assert(!md_network_socket_open(n,&root,AF_INET6,SOCK_RAW,IPPROTO_ICMPV6,&connected,&peer));
+    assert(!md_network_socket_call(connected,&root,SYS_connect,args,&wire,length,length,1,NULL,NULL,NULL));
+    struct sockaddr_in6 remote={.sin6_family=AF_INET6,.sin6_scope_id=UINT32_MAX};
+    assert(md_network_socket_call(connected,&root,SYS_connect,args,&remote,sizeof(remote),sizeof(remote),1,NULL,NULL,NULL)==-ENODEV);
+    assert(md_network_socket_call(connected,&root,SYS_getpeername,args,&remote,sizeof(remote),0,1,NULL,NULL,NULL)==sizeof(remote));
+    assert(remote.sin6_scope_id==index && IN6_ARE_ADDR_EQUAL(&remote.sin6_addr,&local.ip.v6));
+    assert(md_network_socket_call(connected,&root,SYS_write,args,echo,sizeof(echo),sizeof(echo),1,NULL,NULL,NULL)==8);
+    while (recv(peer,data,sizeof(data),MSG_DONTWAIT)>0) {}
     assert(!md_network_interface_move(n,index,child,NULL));
     assert(!md_network_interface_move(child,index,n,NULL));
     assert(md_network_socket_call(socket,&root,SYS_sendto,args,echo,sizeof(echo),sizeof(echo),1,&to,NULL,NULL)==-ENODEV);
+    assert(md_network_socket_call(connected,&root,SYS_write,args,echo,sizeof(echo),sizeof(echo),1,NULL,NULL,NULL)==-ENODEV);
+    /* A per-message destination is a fresh choice, but must not silently
+     * change the interface on which the connected socket receives replies. */
+    assert(md_network_socket_call(connected,&root,SYS_sendto,args,echo,sizeof(echo),sizeof(echo),1,&to,NULL,NULL)==8);
+    assert(recv(peer,data,sizeof(data),MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    assert(!md_network_socket_call(connected,&root,SYS_connect,args,&wire,length,length,1,NULL,NULL,NULL));
+    assert(md_network_socket_call(connected,&root,SYS_write,args,echo,sizeof(echo),sizeof(echo),1,NULL,NULL,NULL)==8);
+    assert(recv(peer,data,sizeof(data),MSG_DONTWAIT)>0);
+    close(peer); md_fd_object_release(connected);
     close(fd); md_fd_object_release(socket); md_identity_release(&root); md_identity_release(&user);
     md_network_namespace_release(child); md_network_namespace_release(n);
     puts("PASS ICMPv6: capability custody, local echo and retired device binding");
@@ -287,11 +489,49 @@ static int hops_received(int fd) {
     assert(c && c->cmsg_level==IPPROTO_IPV6 && c->cmsg_type==IPV6_HOPLIMIT);
     int value; memcpy(&value,CMSG_DATA(c),sizeof(value)); return value;
 }
+static void raw_reply(int family) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_fd_object *socket; int fd;
+    assert(!md_network_socket_open(n,&root,family,SOCK_RAW,IPPROTO_UDP,&socket,&fd));
+    struct md_inet_address from={.ip=md_ip_loopback(family),.port=htons(311)},to={.ip=from.ip,.port=htons(312)};
+    const unsigned char body[]={1,2,3,4,5};
+    for (unsigned i=0;i<2;++i) {
+        size_t bytes=i ? sizeof(body) : 0;
+        pthread_mutex_lock(&n->fabric->lock);
+        struct md_network_interface *link=md_network_local_interface(n,to.ip,1);
+        assert(link);
+        allocation_budget=0;
+        if (family==AF_INET) md_network_raw4_reply(n,link,&from,&to,body,bytes);
+        else md_network_raw6_reply(n,link,&from,&to,body,bytes);
+        allocation_budget=-1;
+        pthread_mutex_unlock(&n->fabric->lock);
+        struct { struct md_network_packet envelope; unsigned char data[64]; } packet;
+        size_t header=family==AF_INET ? 20 : 0;
+        size_t length=sizeof(struct udphdr)+bytes;
+        assert(recv(fd,&packet,sizeof(packet),MSG_DONTWAIT)==(ssize_t)(sizeof(packet.envelope)+header+length));
+        struct udphdr udp; memcpy(&udp,packet.data+header,sizeof(udp));
+        assert(udp.source==from.port && udp.dest==to.port && ntohs(udp.len)==length);
+        assert(!memcmp(packet.data+header+sizeof(udp),body,bytes));
+        if (family==AF_INET) assert(!udp.check && check_sum(0,packet.data,header)==65535);
+        else {
+            unsigned sum=check_sum(IPPROTO_UDP+length,from.ip.bytes,16);
+            sum=check_sum(sum,to.ip.bytes,16);
+            assert(udp.check && check_sum(sum,packet.data,length)==65535);
+        }
+    }
+    close(fd); md_fd_object_release(socket);
+    md_identity_release(&root); md_network_namespace_release(n);
+}
 static void raw_datagrams(int family) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
     struct md_identity root=md_identity_new(0,0);
     struct md_fd_object *raw,*server,*client; int r,s,c;
     assert(!md_network_socket_open(n,&root,family,SOCK_RAW,IPPROTO_UDP,&raw,&r));
+    struct md_fd_object *observer,*other; int copy,unmatched;
+    assert(!md_network_socket_open(n,&root,family,SOCK_RAW,IPPROTO_UDP,&observer,&copy));
+    assert(!md_network_socket_open(n,&root,family,SOCK_RAW,family==AF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6,
+        &other,&unmatched));
     assert(!md_network_endpoint_open(n,0,family,SOCK_DGRAM,0,&server,&s));
     assert(!md_network_endpoint_open(n,0,family,SOCK_DGRAM,0,&client,&c));
     socklen_t size;
@@ -315,16 +555,45 @@ static void raw_datagrams(int family) {
     struct sockaddr_storage peer=receive_packet(server,s,&size);
     struct md_inet_address actual;
     assert(!md_inet_decode((void *)&peer,size,&actual) && md_inet_equal(&actual,&from));
-    unsigned char data[sizeof(struct md_network_packet)+32];
+    unsigned char data[sizeof(struct md_network_packet)+48];
     size_t header=sizeof(struct md_network_packet)+(family==AF_INET ? 20 : 0);
     ready(r); assert(recv(r,data,sizeof(data),0)==(ssize_t)(header+12));
     assert(!memcmp(data+header+8,"ping",4));
+    struct md_network_packet first;
+    memcpy(&first,data,sizeof(first));
+    assert(first.ip.interface && first.ip.hops>0 && first.ip.seconds>0);
+    assert(!memcmp(first.ip.source,from.ip.bytes,md_ip_size(from.ip)));
+    assert(!memcmp(first.ip.destination,to.ip.bytes,md_ip_size(to.ip)));
+    if (family==AF_INET) assert(first.ip.local4==to.ip.v4);
+    struct { struct md_network_packet envelope; unsigned char bytes[32]; } second;
+    assert(recv(copy,&second,sizeof(second),MSG_DONTWAIT)==(ssize_t)(header+12));
+    assert(second.envelope.ip.seconds==first.ip.seconds && second.envelope.ip.microseconds==first.ip.microseconds);
+    assert(!memcmp(second.bytes,data+sizeof(first),header+12-sizeof(first)));
+    assert(recv(unmatched,&second,sizeof(second),MSG_DONTWAIT)==-1 && errno==EAGAIN);
+    close(copy); close(unmatched);
+    md_fd_object_release(observer); md_fd_object_release(other);
     send_packet(server,s,&peer,size);
     peer=receive_packet(client,c,&size);
     assert(!md_inet_decode((void *)&peer,size,&actual) && md_inet_equal(&actual,&to));
     ready(r); assert(recv(r,data,sizeof(data),0)==(ssize_t)(header+12));
     struct udphdr reply; memcpy(&reply,data+header,sizeof(reply));
     assert(reply.source==to.port && reply.dest==from.port && !memcmp(data+header+8,"ping",4));
+    /* A raw sender may include extra IP payload outside the UDP length. */
+    if (family==AF_INET6) {
+        offset=-1;
+        assert(!md_network_socket_call(raw,&root,SYS_setsockopt,args,&offset,sizeof(offset),sizeof(offset),1,NULL,NULL,NULL));
+        unsigned sum=check_sum(IPPROTO_UDP+sizeof(packet),from.ip.bytes,16);
+        sum=check_sum(sum,to.ip.bytes,16);
+        packet.header.check=htons((uint16_t)~check_sum(sum,(const unsigned char *)&packet,sizeof(packet)));
+        if (!packet.header.check) packet.header.check=UINT16_MAX;
+    }
+    unsigned char padded[sizeof(packet)+3];
+    memcpy(padded,&packet,sizeof(packet)); memcpy(padded+sizeof(packet),"pad",3);
+    assert(md_network_socket_call(raw,&root,SYS_sendto,args,padded,sizeof(padded),sizeof(padded),1,
+        &destination,NULL,NULL)==sizeof(padded));
+    ready(s); assert(recv(s,data,sizeof(data),0)==4 && !memcmp(data,"ping",4));
+    ready(r); assert(recv(r,data,sizeof(data),0)==(ssize_t)(header+sizeof(padded)));
+    assert(!memcmp(data+header,padded,sizeof(padded)));
     close(r); close(s); close(c);
     md_fd_object_release(raw); md_fd_object_release(server); md_fd_object_release(client);
     md_identity_release(&root); md_network_namespace_release(n);
@@ -342,7 +611,7 @@ static void transport_policy(void) {
         assert(!md_network_endpoint_open(launch.space,0,AF_INET6,type,0,&client,&fd));
         struct sockaddr_in6 logical={.sin6_family=AF_INET6,.sin6_port=htons(12345)};
         assert(inet_pton(AF_INET6,"2001:db8::1",&logical.sin6_addr)==1);
-        assert(!md_network_endpoint_autobind(client,fd,&root,(void *)&logical,sizeof(logical),0));
+        assert(!md_network_endpoint_prepare(client,fd,(void *)&logical,sizeof(logical),NULL,NULL,NULL));
         int server=socket(AF_INET6,type|SOCK_CLOEXEC,0); assert(server>=0);
         struct sockaddr_in6 native={.sin6_family=AF_INET6,.sin6_addr=IN6ADDR_LOOPBACK_INIT};
         assert(!bind(server,(void *)&native,sizeof(native)));
@@ -372,7 +641,7 @@ static void transport_policy(void) {
             assert(send(fd,"x",1,0)==1 && hops_received(server)==37);
             value=41; size=sizeof(value);
             assert(!md_network_endpoint_sockopt(client,fd,&root,1,IPPROTO_IPV6,IPV6_UNICAST_HOPS,&value,&size));
-            assert(!md_network_endpoint_autobind(client,fd,&root,(void *)&logical,sizeof(logical),0));
+            assert(!md_network_endpoint_prepare(client,fd,(void *)&logical,sizeof(logical),NULL,NULL,NULL));
             assert(send(fd,"x",1,0)==1 && hops_received(server)==41);
             value=-1;
             assert(!md_network_endpoint_sockopt(client,fd,&root,1,IPPROTO_IPV6,IPV6_UNICAST_HOPS,&value,&size));
@@ -394,10 +663,15 @@ static void transport_policy(void) {
 }
 void test_network_ipv6(void) {
     packet_scope();
+    scoped_binding();
     transport_policy();
     literals(); policy(); temporary_addresses(); raw_bindings();
+    raw_device_options(AF_INET); raw_device_options(AF_INET6);
     raw_datagrams(AF_INET); raw_datagrams(AF_INET6);
-    for (unsigned tcp=0;tcp<2;++tcp) for (unsigned v6=0;v6<2;++v6)
+    raw_reply(AF_INET); raw_reply(AF_INET6);
+    for (unsigned tcp=0;tcp<2;++tcp) for (unsigned v6=0;v6<2;++v6) {
+        endpoint_device_lifetime(v6 ? AF_INET6 : AF_INET,tcp ? SOCK_STREAM : SOCK_DGRAM);
         exchange(v6 ? AF_INET6 : AF_INET,tcp ? SOCK_STREAM : SOCK_DGRAM);
+    }
     puts("PASS IPv6: literal grammar, scoped policy, proc, IPv6-only defaults and dual-stack TCP/UDP round trips");
 }

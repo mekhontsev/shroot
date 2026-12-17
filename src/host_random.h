@@ -5,10 +5,8 @@
 #include <stdlib.h>
 #include <sys/random.h>
 
+/* Resource creation must be able to report a host entropy error. */
 static inline int md_random_bytes(void *out,size_t size) {
-#ifdef MD_HAVE_ARC4RANDOM
-    arc4random_buf(out,size);
-#else
     unsigned char *p=out;
     size_t left=size;
     while (left) {
@@ -17,7 +15,17 @@ static inline int md_random_bytes(void *out,size_t size) {
         if (!n) return -EIO;
         p+=n; left-=(size_t)n;
     }
-#endif
+    return 0;
+}
+static inline int md_random_id(char out[33]) {
+    unsigned char data[16];
+    int r=md_random_bytes(data,sizeof(data));
+    if (r) return r;
+    for (size_t i=0;i<sizeof(data);++i) {
+        out[2*i]="0123456789abcdef"[data[i]>>4];
+        out[2*i+1]="0123456789abcdef"[data[i]&15];
+    }
+    out[32]=0;
     return 0;
 }
 static inline int md_random_u32(uint32_t *out) {

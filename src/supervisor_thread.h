@@ -24,6 +24,7 @@
 #include "task_mapping.h"
 #include "supervisor_request.h"
 #include "guest_execution.h"
+#include "interception_memory.h"
 #include <linux/seccomp.h>
 #include <sys/resource.h>
 
@@ -40,7 +41,7 @@ enum phase { IDLE, ALLOCATING, DISPATCHING, EXECUTING, OBSERVING, NATIVE_WAIT, T
     CLONE_ENTRY, CLONE_ADMISSION, FILTER_CAPTURE, SIGNAL_CONTROL, SIGNAL_ENTRY, SIGNAL_NATIVE_EXIT,
     GUEST_NOTIFICATION, FILTER_MAPPING, IMAGE_RELOCATING };
 
-enum memory_action { MEMORY_NONE, MEMORY_KERNEL, MEMORY_DETACH, MEMORY_FORK };
+enum memory_action { MEMORY_NONE, MEMORY_KERNEL, MEMORY_DETACH };
 
 enum retry_kind {
     RETRY_TASK_ACTION=1u<<0, RETRY_MAPPING=1u<<1, RETRY_MEMORY=1u<<2,
@@ -176,6 +177,14 @@ struct supervisor_fs_state {
     int waiting;
 };
 
+/* A published handler entry and a return snapshot are mutually exclusive.
+ * Both pin one mapping turn until the task's next execution checkpoint. */
+struct signal_frame_turn {
+    struct md_resource_order memory;
+    struct md_interception_buffer scratch;
+    struct thread *next, **previous;
+};
+
 struct supervisor_signals_state {
     int retained;
     struct md_signal_delivery delivery;
@@ -184,6 +193,7 @@ struct supervisor_signals_state {
     int return_pending;
     struct md_signal_actions *actions;
     struct signal_control *control;
+    struct signal_frame_turn frame;
     int host;
     int host_blocked;
     int native_query;
@@ -195,11 +205,19 @@ struct supervisor_signals_state {
     struct md_signal_pending *pending;
 };
 
+struct supervisor_pair {
+    struct md_fd_origin_update updates[2];
+    struct task_action *loans[2];
+    struct md_interception_buffer buffer;
+    struct md_fs_buffer_request *identity;
+};
+
 struct supervisor_descriptors_state {
     struct md_fd_capture pidfd_capture;
     struct foreign_duplicate *foreign;
     struct md_fd_selector *selector;
     struct md_fd_selector *fork_selector;
+    struct md_memory_birth fork_memory;
     struct md_fd_selector *deferred_selector;
     enum md_task_call_boundary deferred_boundary;
     pid_t selector_exit;
@@ -208,7 +226,7 @@ struct supervisor_descriptors_state {
     struct md_fs_order fs_order;
     struct md_fs_anchor *origin;
     struct md_fd_mutation mutation;
-    struct md_fd_origin_update pair_updates[2];
+    struct supervisor_pair pair;
     struct md_fd_attempt attempt;
     unsigned marked_read;
     struct md_fd_pending_mark *journal;
@@ -224,7 +242,7 @@ struct supervisor_descriptors_state {
     int duplicate_attempted;
     int duplicate_result;
     struct md_fd_exchange *exchange;
-    struct md_resource_order policy_order;
+    struct md_resource_order image_order;
 };
 
 struct supervisor_io_state {
@@ -276,7 +294,7 @@ struct supervisor_close_state {
     long result;
     int done;
     int errors;
-    enum { MD_EXIT_REAP, MD_EXIT_REPORT, MD_EXIT_FILES } terminal;
+    enum { MD_EXIT_CONTINUE, MD_EXIT_REPORT, MD_EXIT_FILES, MD_EXIT_REAP } terminal;
     unsigned int event;
     unsigned long message;
 };
@@ -387,7 +405,7 @@ struct supervisor_debug_state {
 
 struct supervisor_identity_transfer {
     uint32_t *groups;
-    unsigned count, copied;
+    unsigned copied;
 };
 
 struct thread {
@@ -458,6 +476,10 @@ struct thread {
     struct supervisor_debug_state debug;
     struct supervisor_identity_transfer identity_transfer;
 };
+
+static inline int task_exit_resumed(const struct thread *t) {
+    return t->terminal_stop && t->close.terminal==MD_EXIT_REAP;
+}
 
 static inline void execution_retain(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *regs) {
     t->execution.request=*call;

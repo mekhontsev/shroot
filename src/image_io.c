@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "host_open.h"
 #include "image_io.h"
-#include <mbedtls/sha256.h>
+#include "image_sink.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -19,6 +19,16 @@ int md_image_write(int fd, const void *buffer, size_t size) {
     }
     return 0;
 }
+int md_image_finish_file(int fd, int result) {
+    if (!result && fsync(fd)) result = -errno;
+    if (close(fd) && !result) result = -errno;
+    return result;
+}
+int md_image_save(int directory, const char *name, const char *text) {
+    int fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    return md_image_finish_file(fd, md_image_write(fd, text, strlen(text)));
+}
 int md_image_read(int fd, size_t limit, char **out) {
     *out = NULL;
     struct stat st;
@@ -30,7 +40,7 @@ int md_image_read(int fd, size_t limit, char **out) {
     for (size_t offset = 0; offset < size;) {
         ssize_t n = pread(fd, data + offset, size - offset, (off_t)offset);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { free(data); return n < 0 ? -errno : -ESTALE; }
+        if (n <= 0) { int r = n < 0 ? -errno : -ESTALE; free(data); return r; }
         offset += (size_t)n;
     }
     if (memchr(data, 0, size)) { free(data); return -EBADMSG; }
@@ -52,51 +62,67 @@ int md_image_hash_bytes(const void *data,size_t size,char out[65]) {
     if (mbedtls_sha256(data,size,digest,0)) return -EIO;
     digest_text(digest,out); return 0;
 }
-int md_image_hash(int fd, uint64_t size, char out[65]) {
-    mbedtls_sha256_context hash;
-    mbedtls_sha256_init(&hash);
-    int r = mbedtls_sha256_starts(&hash, 0) ? -EIO : 0;
-    unsigned char buffer[65536], digest[32];
-    uint64_t offset = 0;
-    while (!r && offset < size) {
-        size_t take = size - offset > sizeof(buffer) ? sizeof(buffer) : (size_t)(size - offset);
-        ssize_t n = pread(fd, buffer, take, (off_t)offset);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { r = n < 0 ? -errno : -ESTALE; break; }
-        if (mbedtls_sha256_update(&hash, buffer, (size_t)n)) r = -EIO;
-        offset += (uint64_t)n;
-    }
-    if (!r && mbedtls_sha256_finish(&hash, digest)) r = -EIO;
-    mbedtls_sha256_free(&hash);
-    if (!r) digest_text(digest,out);
+int md_image_sink_begin(struct md_image_sink *s, int fd, uint64_t limit, char digest[65]) {
+    s->fd = fd;
+    s->size = 0;
+    s->limit = limit;
+    s->digest = digest;
+    if (!digest) return 0;
+    mbedtls_sha256_init(&s->hash);
+    return mbedtls_sha256_starts(&s->hash, 0) ? -EIO : 0;
+}
+int md_image_sink_write(struct md_image_sink *s, const void *data, size_t size) {
+    if (size > s->limit - s->size) return -EFBIG;
+    int r = s->fd < 0 ? 0 : md_image_write(s->fd, data, size);
+    if (!r && s->digest && mbedtls_sha256_update(&s->hash, data, size)) r = -EIO;
+    if (!r) s->size += size;
     return r;
 }
-int md_image_snapshot(int fd, int scratch, uint64_t limit, int *out) {
-    *out = -1;
-    struct stat st;
-    int r = fstat(fd, &st) ? -errno : 0;
-    if (!r && (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > limit)) r = -EFBIG;
-    uint64_t size = r ? 0 : (uint64_t)st.st_size;
-    int snapshot = -1;
-    if (!r && (snapshot=(int)md_host_temporary(scratch,".",0600))<0) r=snapshot;
+int md_image_sink_end(struct md_image_sink *s, int result) {
+    if (s->digest) {
+        unsigned char digest[32];
+        if (!result && mbedtls_sha256_finish(&s->hash, digest)) result = -EIO;
+        mbedtls_sha256_free(&s->hash);
+        if (!result) digest_text(digest, s->digest);
+    }
+    return result;
+}
+static int transfer(int fd, uint64_t size, int output, char digest[65]) {
+    struct md_image_sink sink;
+    int r = md_image_sink_begin(&sink, output, size, digest);
     unsigned char buffer[65536];
-    for (uint64_t offset = 0; !r && offset < size;) {
-        size_t take = size - offset > sizeof(buffer) ? sizeof(buffer) : (size_t)(size - offset);
-        ssize_t n = pread(fd, buffer, take, (off_t)offset);
+    while (!r && sink.size < size) {
+        size_t take = size - sink.size > sizeof(buffer) ? sizeof(buffer) : (size_t)(size - sink.size);
+        ssize_t n = pread(fd, buffer, take, (off_t)sink.size);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { r = n < 0 ? -errno : -ESTALE; break; }
-        r = md_image_write(snapshot, buffer, (size_t)n);
-        offset += (uint64_t)n;
+        r = md_image_sink_write(&sink, buffer, (size_t)n);
     }
+    return md_image_sink_end(&sink, r);
+}
+int md_image_hash(int fd, uint64_t size, char out[65]) {
+    return transfer(fd, size, -1, out);
+}
+static int copy_snapshot(int fd, int scratch, const struct stat *before, int *out, char digest[65]) {
+    int snapshot = (int)md_host_temporary(scratch, ".", 0600);
+    if (snapshot < 0) return snapshot;
+    int r = transfer(fd, (uint64_t)before->st_size, snapshot, digest);
     struct stat after;
     if (!r && fstat(fd, &after)) r = -errno;
-    if (!r && (st.st_size != after.st_size || st.st_mtim.tv_sec != after.st_mtim.tv_sec
-            || st.st_mtim.tv_nsec != after.st_mtim.tv_nsec || st.st_ctim.tv_sec != after.st_ctim.tv_sec
-            || st.st_ctim.tv_nsec != after.st_ctim.tv_nsec)) r = -ESTALE;
+    if (!r && (before->st_size != after.st_size || before->st_mtim.tv_sec != after.st_mtim.tv_sec
+            || before->st_mtim.tv_nsec != after.st_mtim.tv_nsec || before->st_ctim.tv_sec != after.st_ctim.tv_sec
+            || before->st_ctim.tv_nsec != after.st_ctim.tv_nsec)) r = -ESTALE;
     if (!r && lseek(snapshot, 0, SEEK_SET) < 0) r = -errno;
-    if (r && snapshot >= 0) close(snapshot);
-    if (!r) *out = snapshot;
+    if (r) close(snapshot);
+    else *out = snapshot;
     return r;
+}
+int md_image_snapshot(int fd, int scratch, uint64_t limit, int *out, char digest[65]) {
+    *out = -1;
+    struct stat st;
+    if (fstat(fd, &st)) return -errno;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > limit) return -EFBIG;
+    return copy_snapshot(fd, scratch, &st, out, digest);
 }
 int md_image_blob(int blobs, int scratch, const char *digest, uint64_t size, int *out) {
     *out = -1;
@@ -108,11 +134,12 @@ int md_image_blob(int blobs, int scratch, const char *digest, uint64_t size, int
     int r = fstat(fd, &st) ? -errno : 0;
     if (!r && (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != size)) r = -EBADMSG;
     /* A blob unpacked into our private archive stage is already a snapshot. */
-    if (!r && scratch<0) { snapshot=fd; fd=-1; }
-    else if (!r) r = md_image_snapshot(fd, scratch, size, &snapshot);
-    if (fd>=0) close(fd);
     char hash[65];
-    if (!r) r = md_image_hash(snapshot, size, hash);
+    if (!r && scratch < 0) {
+        snapshot = fd; fd = -1;
+        r = md_image_hash(snapshot, size, hash);
+    } else if (!r) r = copy_snapshot(fd, scratch, &st, &snapshot, hash);
+    if (fd >= 0) close(fd);
     if (!r && strcmp(hash, digest + 7)) r = -EBADMSG;
     if (r && snapshot >= 0) close(snapshot);
     if (!r) *out = snapshot;

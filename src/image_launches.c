@@ -1,4 +1,5 @@
 #include "launch_registry.h"
+#include "image_presentation.h"
 #include <errno.h>
 #include <stdio.h>
 #include <sqlite3.h>
@@ -12,8 +13,8 @@ static int emit(const char *id, const struct md_launch_info *info, void *context
     sqlite3_bind_text(q, 5, info->program, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(q, 6, info->cwd, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(q, 7, info->label, -1, SQLITE_TRANSIENT);
-    int r = sqlite3_step(q) == SQLITE_ROW ? 0 : -EIO;
-    if (!r) puts((const char *)sqlite3_column_text(q, 0));
+    const char *row = sqlite3_step(q) == SQLITE_ROW ? (const char *)sqlite3_column_text(q, 0) : NULL;
+    int r = row && puts(row) != EOF ? 0 : -EIO;
     sqlite3_reset(q); return r;
 }
 int md_image_launches(const char *store) {

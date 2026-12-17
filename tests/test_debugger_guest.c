@@ -41,10 +41,11 @@
 
 volatile int magic_value = 42;
 static volatile sig_atomic_t suspend_handled;
+static uint64_t suspend_expected;
 static void suspend_handler(int signal,siginfo_t *info,void *context) {
     uint64_t saved;
     memcpy(&saved,&((ucontext_t *)context)->uc_sigmask,sizeof(saved));
-    if (!(saved&(UINT64_C(1)<<(signal-1))) || info->si_code!=SI_QUEUE
+    if (signal!=info->si_signo || saved!=suspend_expected || info->si_code!=SI_QUEUE
             || info->si_value.sival_int!=71 || suspend_handled) _exit(92);
     suspend_handled=1;
 }
@@ -70,14 +71,18 @@ static void syscall_suspend_test(void) {
     const int numbers[]={MD_SIGRTMIN,MD_SIGRTMIN+1,SIGUSR1};
     const int calls[]={SYS_rt_sigsuspend,SYS_ppoll,SYS_pselect6,SYS_epoll_pwait};
     for (unsigned c=0;c<sizeof(calls)/sizeof(*calls);++c)
-    for (unsigned i=0;i<sizeof(numbers)/sizeof(*numbers);++i) for (unsigned continuation=0;continuation<3;++continuation) {
+    for (unsigned i=0;i<sizeof(numbers)/sizeof(*numbers);++i) for (unsigned continuation=0;continuation<4;++continuation) {
         int number=numbers[i];
+        uint64_t blocked=UINT64_C(1)<<(number-1);
+        uint64_t replacement=(UINT64_C(1)<<(SIGUSR2-1))|(UINT64_C(1)<<(SIGSYS-1));
+        if (continuation==3 && i) blocked|=UINT64_C(1)<<(SIGSYS-1);
         pid_t child=fork(); assert(child>=0);
         if (!child) {
             struct md_kernel_action action={.handler=(uintptr_t)suspend_handler,.flags=SA_SIGINFO};
-            uint64_t blocked=UINT64_C(1)<<(number-1),empty=0,actual=0;
+            uint64_t empty=0,actual=0;
+            suspend_expected=continuation==3 ? replacement : blocked;
             assert(!syscall(SYS_rt_sigaction,number,&action,NULL,8));
-            assert(!syscall(SYS_rt_sigprocmask,SIG_BLOCK,&blocked,NULL,8));
+            assert(!syscall(SYS_rt_sigprocmask,SIG_SETMASK,&blocked,NULL,8));
             int queue=calls[c]==SYS_epoll_pwait ? epoll_create1(EPOLL_CLOEXEC) : -1;
             assert(calls[c]!=SYS_epoll_pwait || queue>=0);
             assert(!ptrace(PTRACE_TRACEME,0,0,0));
@@ -89,7 +94,8 @@ static void syscall_suspend_test(void) {
                 : calls[c]==SYS_pselect6 ? syscall(calls[c],0,NULL,NULL,NULL,NULL,&select_mask)
                 : syscall(calls[c],queue,&event,1,-1,&empty,8);
             assert(result==-1 && errno==EINTR && suspend_handled==1);
-            assert(!syscall(SYS_rt_sigprocmask,SIG_SETMASK,NULL,&actual,8) && (actual&blocked));
+            assert(!syscall(SYS_rt_sigprocmask,SIG_SETMASK,NULL,&actual,8));
+            assert(actual==suspend_expected);
             _exit(0);
         }
         assert(WSTOPSIG(stop(child))==SIGSTOP);
@@ -99,7 +105,11 @@ static void syscall_suspend_test(void) {
         int status,delivered=0,suspend_exits=0,injected=0; uint64_t nr=0;
         for (;;) {
             assert(waitpid(child,&status,0)==child);
-            if (WIFEXITED(status)) { assert(!WEXITSTATUS(status)); break; }
+            if (WIFEXITED(status)) {
+                if (WEXITSTATUS(status)) fprintf(stderr,"suspend: call=%d signal=%d continuation=%u exit=%d\n",
+                    calls[c],number,continuation,WEXITSTATUS(status));
+                assert(!WEXITSTATUS(status)); break;
+            }
             assert(WIFSTOPPED(status));
             int signal=WSTOPSIG(status),inject=0;
             if (signal==(SIGTRAP|0x80)) {
@@ -114,6 +124,14 @@ static void syscall_suspend_test(void) {
                         if (continuation==2) {
                             assert(!ptrace(PTRACE_DETACH,child,0,0));
                             exited(child,0); break;
+                        }
+                        if (continuation==3) {
+                            /* A successful debugger write supersedes the
+                             * interrupted wait's pending mask restoration. */
+                            uint64_t mask=0;
+                            assert(!ptrace(PTRACE_GETSIGMASK,child,sizeof(mask),&mask) && mask==blocked);
+                            assert(!ptrace(PTRACE_SETSIGMASK,child,sizeof(mask),&replacement));
+                            assert(!ptrace(PTRACE_GETSIGMASK,child,sizeof(mask),&mask) && mask==replacement);
                         }
                     }
                 }
@@ -131,6 +149,11 @@ static void syscall_suspend_test(void) {
         }
         assert(delivered==(continuation!=2) && suspend_exits==1 && injected==(continuation==1));
     }
+}
+static void seccomp_stop(pid_t child) {
+    int status=stop(child);
+    if ((unsigned)status>>16!=PTRACE_EVENT_SECCOMP) report_unexpected_stop(child,status);
+    assert((unsigned)status>>16==PTRACE_EVENT_SECCOMP);
 }
 static long seccomp_trace_call(int number,uint64_t *visible_number) {
     uint64_t mask=UINT64_MAX;
@@ -180,7 +203,7 @@ static void seccomp_install_trace(void) {
         assert(!ptrace(PTRACE_SETOPTIONS,child,0,PTRACE_O_TRACESECCOMP|PTRACE_O_TRACESYSGOOD));
         assert(!ptrace(PTRACE_CONT,child,0,0));
         for (unsigned i=0;i<2;++i) {
-            assert((unsigned)stop(child)>>16==PTRACE_EVENT_SECCOMP);
+            seccomp_stop(child);
             struct ptrace_syscall_info info={0};
             assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
             assert(info.op==PTRACE_SYSCALL_INFO_SECCOMP && info.seccomp.nr==(unsigned)number
@@ -195,11 +218,110 @@ static void seccomp_install_trace(void) {
     }
     puts("PASS filter installation trace: one event and exit per call with live peers, both APIs and repeated site");
 }
+static volatile sig_atomic_t restart_handled;
+static void restart_handler(int sig) { restart_handled=sig; }
+enum restart_edit { RESTART_PID, RESTART_PID_OPTIONS, RESTART_NUMBER, RESTART_PID_ALLOWED };
+static void seccomp_wait_restart(enum restart_edit edit,int queued) {
+    const int original=edit==RESTART_NUMBER ? SYS_getpgid : SYS_wait4;
+    int gate[2],identity[2]; assert(!pipe(gate) && !pipe(identity));
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        close(gate[1]); close(identity[0]);
+        sigset_t mask; sigemptyset(&mask); sigaddset(&mask,SIGCHLD);
+        assert(!sigprocmask(SIG_SETMASK,&mask,NULL));
+        struct sigaction action={.sa_handler=restart_handler,.sa_flags=SA_RESTART};
+        assert(!sigaction(SIGUSR1,&action,NULL));
+        pid_t target=fork(); assert(target>=0);
+        if (!target) {
+            close(identity[1]);
+            char byte; _exit(read(gate[0],&byte,1)==1 ? 17 : 18);
+        }
+        close(gate[0]);
+        assert(write(identity[1],&target,sizeof(target))==sizeof(target)); close(identity[1]);
+        assert(!ptrace(PTRACE_TRACEME,0,0,0)); raise(SIGSTOP);
+        struct sock_filter code[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,original,0,3),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,UINT32_MAX,0,edit==RESTART_PID_ALLOWED),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|21),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        struct sock_fprog program={sizeof(code)/sizeof(*code),code};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
+        int status;
+        assert(syscall(original,-1L,&status,0L,NULL)==target);
+        assert(restart_handled==SIGUSR1);
+        assert(WIFEXITED(status) && WEXITSTATUS(status)==17);
+        _exit(0);
+    }
+    close(gate[0]); close(identity[1]);
+    pid_t target; assert(read(identity[0],&target,sizeof(target))==sizeof(target)); close(identity[0]);
+    assert(WSTOPSIG(stop(child))==SIGSTOP);
+    assert(!ptrace(PTRACE_SETOPTIONS,child,0,PTRACE_O_TRACESECCOMP|PTRACE_O_TRACESYSGOOD));
+    assert(!ptrace(PTRACE_CONT,child,0,0));
+    for (unsigned attempt=0;attempt<2;++attempt) {
+        seccomp_stop(child);
+        struct ptrace_syscall_info info={0};
+        assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
+        assert(info.op==PTRACE_SYSCALL_INFO_SECCOMP && info.seccomp.nr==(unsigned)original);
+        if ((long)info.seccomp.args[0]!=-1)
+            fprintf(stderr,"wait restart attempt=%u target=%d first=%lld\n",attempt,target,(long long)info.seccomp.args[0]);
+        assert((long)info.seccomp.args[0]==-1);
+        assert(info.seccomp.args[2]==(attempt && edit==RESTART_PID_OPTIONS ? WUNTRACED : 0));
+        if (edit==RESTART_NUMBER) {
+            /* The latched number changes for this attempt only; x8 still
+             * selects the original syscall when the kernel restarts it. */
+            int number=SYS_wait4;
+            struct iovec io={&number,sizeof(number)};
+            assert(!ptrace(PTRACE_SETREGSET,child,NT_ARM_SYSTEM_CALL,&io));
+        } else if (!attempt) {
+            struct user_pt_regs regs; struct iovec io={&regs,sizeof(regs)};
+            assert(!ptrace(PTRACE_GETREGSET,child,NT_PRSTATUS,&io));
+            regs.regs[0]=target;
+            if (edit==RESTART_PID_OPTIONS) regs.regs[2]=WUNTRACED;
+            assert(!ptrace(PTRACE_SETREGSET,child,NT_PRSTATUS,&io));
+        }
+        if (attempt) break;
+        /* The target cannot exit before wait4 is interrupted. */
+        if (queued) assert(!kill(child,SIGUSR1));
+        assert(!ptrace(PTRACE_CONT,child,0,0));
+        if (!queued) {
+            /* EVENT_WAIT: wait4 is the only sleeping operation after the
+             * trace stop. The fixture watchdog bounds a missing entry. */
+            char path[64],text[512];
+            snprintf(path,sizeof(path),"/proc/%d/status",child);
+            for (;;) {
+                int fd=open(path,O_RDONLY); assert(fd>=0);
+                ssize_t n=read(fd,text,sizeof(text)-1); close(fd); assert(n>0); text[n]=0;
+                if (strstr(text,"State:\tS")) break;
+                sched_yield();
+            }
+            assert(!kill(child,SIGUSR1));
+        }
+        assert(WSTOPSIG(stop(child))==SIGUSR1);
+        /* Let even a missed TRACE finish instead of deadlocking the test. */
+        assert(write(gate[1],"x",1)==1); close(gate[1]);
+        assert(!ptrace(PTRACE_CONT,child,0,SIGUSR1));
+    }
+    assert(!ptrace(PTRACE_CONT,child,0,0));
+    exited(child,0);
+    printf("PASS interrupted TRACE wait restart edit=%d queued=%d\n",edit,queued);
+}
 static void seccomp_trace_test(const char *group,int native_control) {
+    if (!group || !strcmp(group,"wait-restart")) {
+        seccomp_wait_restart(RESTART_PID,0);
+        seccomp_wait_restart(RESTART_PID,1);
+        seccomp_wait_restart(RESTART_NUMBER,1);
+        seccomp_wait_restart(RESTART_PID_OPTIONS,0);
+        seccomp_wait_restart(RESTART_PID_ALLOWED,0);
+    }
+    if (group && !strcmp(group,"wait-restart")) return;
     if (!group || !strcmp(group,"install")) seccomp_install_trace();
     if (group && !strcmp(group,"install")) return;
     enum { UNCHANGED, SKIP, DENIED, TRACE_AGAIN, REGISTER_ONLY, NUMBER_ONLY,
-        DETACH, SYSCALL_EXIT, NO_OPTION, NO_TRACER, PC_ONLY, ARGUMENT, ARGUMENT_PC, SYSEMU_AFTER_TRACE, VARIANTS };
+        DETACH, SYSCALL_EXIT, NO_OPTION, NO_TRACER, PC_ONLY, ARGUMENT, ARGUMENT_PC,
+        SYSEMU_AFTER_TRACE, LIVE_ARGUMENT, VARIANTS };
     volatile long *completed=mmap(NULL,sizeof(*completed),PROT_READ|PROT_WRITE,
         MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(completed!=MAP_FAILED);
@@ -210,6 +332,7 @@ static void seccomp_trace_test(const char *group,int native_control) {
     for (unsigned variant=0;variant<VARIANTS;++variant) {
         if (group && strcmp(group,groups[which])) continue;
         int original=calls[which];
+        if (variant==LIVE_ARGUMENT && original!=SYS_getpid) continue;
         if (original==SYS_getpgid && variant!=ARGUMENT && variant!=ARGUMENT_PC) continue;
         if (original==-1 && variant!=UNCHANGED && variant!=SKIP
                 && variant!=NO_OPTION && variant!=NO_TRACER && variant!=SYSCALL_EXIT) continue;
@@ -222,8 +345,9 @@ static void seccomp_trace_test(const char *group,int native_control) {
             struct sock_filter code[]={
                 BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
                 BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,original,0,4),
-                BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
-                BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)AT_FDCWD,1,0),
+                BPF_STMT(BPF_LD|BPF_W|BPF_ABS,variant==LIVE_ARGUMENT ?
+                    offsetof(struct seccomp_data,args[4]) : offsetof(struct seccomp_data,args[0])),
+                BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,variant==LIVE_ARGUMENT ? 0 : (uint32_t)AT_FDCWD,1,0),
                 BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|ERANGE),
                 BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|0x1234),
                 BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getppid,0,1),
@@ -243,7 +367,7 @@ static void seccomp_trace_test(const char *group,int native_control) {
             assert(visible==(uint64_t)(variant==REGISTER_ONLY ? SYS_getppid : original));
             if (variant==SKIP) assert(value==617);
             else if (variant==DENIED) assert(value==-EACCES);
-            else if ((variant==ARGUMENT || variant==ARGUMENT_PC) && *completed==0)
+            else if (variant==LIVE_ARGUMENT || ((variant==ARGUMENT || variant==ARGUMENT_PC) && *completed==0))
                 assert(value==-ERANGE);
             else if (variant==NO_OPTION || variant==NO_TRACER) assert(value==-ENOSYS);
             else if (original==-1) assert(value==-ENOSYS);
@@ -264,7 +388,7 @@ static void seccomp_trace_test(const char *group,int native_control) {
             |(variant==NO_OPTION ? 0 : PTRACE_O_TRACESECCOMP)));
         assert(!ptrace(PTRACE_CONT,child,0,0));
         if (variant==NO_OPTION) { exited(child,0); continue; }
-        assert((unsigned)stop(child)>>16==PTRACE_EVENT_SECCOMP);
+        seccomp_stop(child);
         unsigned long cookie=0; assert(!ptrace(PTRACE_GETEVENTMSG,child,0,&cookie) && cookie==0x1234);
         struct ptrace_syscall_info info={0};
         assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
@@ -280,6 +404,7 @@ static void seccomp_trace_test(const char *group,int native_control) {
         if (variant==SKIP) regs.regs[0]=617;
         if (variant==PC_ONLY || variant==ARGUMENT_PC) regs.pc+=4;
         if (variant==ARGUMENT || variant==ARGUMENT_PC) regs.regs[0]=0;
+        if (variant==LIVE_ARGUMENT) regs.regs[4]=1;
         assert(!ptrace(PTRACE_SETREGSET,child,NT_PRSTATUS,&io));
         io=(struct iovec){&number,sizeof(number)};
         assert(!ptrace(PTRACE_SETREGSET,child,NT_ARM_SYSTEM_CALL,&io));
@@ -348,7 +473,7 @@ static void seccomp_interrupt_test(void) {
         assert(!close(release[0]));
         assert(!ptrace(PTRACE_SEIZE,child,0,PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP));
         assert(write(release[1],"x",1)==1 && !close(release[1]));
-        assert((unsigned)stop(child)>>16==PTRACE_EVENT_SECCOMP);
+        seccomp_stop(child);
         struct ptrace_syscall_info info;
         assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
         assert(info.op==PTRACE_SYSCALL_INFO_SECCOMP && info.seccomp.nr==(unsigned)calls[i]);

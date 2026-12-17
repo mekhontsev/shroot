@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
 #include "proc_file.h"
+#include "procfs_view.h"
 #include "process_oom.h"
 #include "proc_sysctl.h"
 #include "proc_namespace.h"
@@ -150,7 +151,7 @@ struct md_proc_file *md_proc_file_open(struct md_user_namespace *target,
     if (!error && directory && !(flags&O_PATH) && ((flags&MD_O_ACCMODE)!=O_RDONLY || (flags&O_TRUNC))) error=EISDIR;
     if (!error && (flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) error=EEXIST;
     if (!error && !(flags&O_PATH) && (flags&MD_O_ACCMODE)==MD_O_ACCMODE) error=EINVAL;
-    if (!error && !(flags&O_PATH) && (md_proc_file_namespace(kind) || md_proc_file_process(kind) || md_proc_file_cgroup_kind(kind))
+    if (!error && !(flags&O_PATH) && (md_proc_file_namespace(kind) || md_proc_file_process(kind) || kind==MD_PROC_FILE_CGROUP)
             && ((flags&MD_O_ACCMODE)!=O_RDONLY || (flags&O_TRUNC))) error=EACCES;
     if (!error && !(flags&O_PATH) && (flags&MD_O_ACCMODE)!=O_RDONLY && kind==MD_PROC_FILE_SETGROUPS
             && !md_identity_capable_in(opener,target,CAP_SYS_ADMIN)) error=EACCES;
@@ -163,8 +164,7 @@ struct md_proc_file *md_proc_file_open(struct md_user_namespace *target,
     error=md_resource_queue_init(&f->operations);
     if (error) { free(f); errno=-error; return NULL; }
     md_fd_object_init(&f->object,&type);
-    f->target=md_proc_file_sysctl(kind) || md_proc_file_namespace(kind) || directory || md_proc_file_native_content(kind)
-        ? NULL : md_user_namespace_retain(target);
+    f->target=kind<=MD_PROC_FILE_SETGROUPS ? md_user_namespace_retain(target) : NULL;
     f->opener=md_identity_copy(opener); f->kind=kind; atomic_init(&f->flags,flags);
     atomic_init(&f->position,0);
     return f;
@@ -178,10 +178,11 @@ struct md_proc_file *md_proc_file_open_control(const struct md_control_file_ops 
         : (flags&MD_O_ACCMODE)==O_WRONLY ? W_OK : R_OK;
     if (!(flags&O_PATH) && (flags&O_TRUNC)) mode|=W_OK;
     int error=!ops || !context ? -EINVAL : ops->access(context,id,(unsigned)mode);
-    if (!error && (flags&O_NOATIME) && !(flags&O_PATH)) {
-        struct stat st;
-        error=ops->stat(context,&st);
-        if (!error) error=md_file_noatime(&st,id);
+    struct stat metadata;
+    int noatime=(flags&(O_NOATIME|O_PATH))==O_NOATIME;
+    if (!error && noatime) {
+        error=ops->stat(context,&metadata);
+        if (!error) error=md_file_noatime(&metadata,id);
     }
     if (error) { errno=-error; return NULL; }
     if (ops->proc_path && !(flags&O_PATH)) {
@@ -189,10 +190,9 @@ struct md_proc_file *md_proc_file_open_control(const struct md_control_file_ops 
         flags|=MD_O_LARGEFILE;
     }
     const struct md_namespace_reference *ref=ops->namespace_reference ? ops->namespace_reference(context) : NULL;
-    struct stat metadata;
     int directory=0;
     if (ops->io) {
-        error=ops->stat(context,&metadata);
+        if (!noatime) error=ops->stat(context,&metadata);
         if (!error) directory=S_ISDIR(metadata.st_mode);
         if (!error && (flags&O_DIRECTORY) && !directory) error=-ENOTDIR;
         if (!error && directory && !(flags&O_PATH) && ((flags&MD_O_ACCMODE)!=O_RDONLY || (flags&O_TRUNC))) error=-EISDIR;
@@ -308,7 +308,7 @@ void md_proc_file_signal_state(struct md_proc_file *f,const struct md_signal_sta
 struct md_proc_file_node md_proc_file_get_node(const struct md_proc_file *f) { return f->node; }
 enum md_proc_file_kind md_proc_file_kind(const struct md_proc_file *f) { return f->kind; }
 int md_proc_file_filesystem_paths(const struct md_proc_file *f) {
-    return f && f->control && f->control->filesystem_paths;
+    return f && f->control && f->control->filesystem_paths && md_proc_file_origin(f);
 }
 struct anonymous_path {
     atomic_uint references;
@@ -397,16 +397,31 @@ void md_proc_file_place(struct md_proc_file *f,struct md_fs_anchor *placement,co
     f->placement=md_fs_anchor_retain(placement); f->metadata=*metadata;
     md_fs_anchor_release(old);
 }
+/* Only synthetic leaves share the native status pin. Keep their tags
+ * disjoint from the backing inode even for consecutive status inodes. */
+static uint64_t task_inode(enum md_proc_file_kind kind,uint64_t native) {
+    if (md_proc_file_directory(kind) || md_proc_file_native_content(kind)) return native;
+    _Static_assert(MD_PROC_FILE_CONTROL<64,"proc task inode tag width");
+    return UINT64_C(0x8000000000000000)|(native<<6)|(unsigned)kind;
+}
+static mode_t task_mode(enum md_proc_file_kind kind) {
+    if (md_proc_file_directory(kind)) return S_IFDIR|0500;
+    return S_IFREG|(md_proc_file_process(kind) ? md_proc_file_process_mode(kind)
+        : kind==MD_PROC_FILE_CGROUP ? 0444 : 0644);
+}
+static struct stat task_metadata(const struct md_proc_file *f) {
+    return (struct stat){.st_dev=f->node.device,.st_ino=task_inode(f->kind,f->node.inode),
+        .st_mode=task_mode(f->kind),.st_nlink=1,.st_blksize=MD_PROC_INODE_BLKSIZE};
+}
 void md_proc_file_task_metadata(int pid,const struct md_identity *identity,const struct md_process_access *access,enum md_proc_file_kind kind,
         struct md_proc_file_node *node,struct stat *value) {
     *node=(struct md_proc_file_node){.device=value->st_dev,.inode=value->st_ino,.process=pid};
     md_process_file_owner(identity,access,value->st_mode,value->st_uid,&value->st_uid,&value->st_gid);
     if (md_proc_file_directory(kind)) return;
-    if (!md_proc_file_native_content(kind))
-        value->st_ino=((uint64_t)value->st_ino<<2)|((unsigned)kind+1)|UINT64_C(0x8000000000000000);
-    value->st_mode=S_IFREG|(md_proc_file_process(kind) ? md_proc_file_process_mode(kind)
-        : md_proc_file_cgroup_kind(kind) ? 0444 : 0644);
-    value->st_nlink=1; value->st_rdev=0; value->st_size=0; value->st_blocks=0; value->st_blksize=getpagesize();
+    value->st_ino=task_inode(kind,value->st_ino);
+    value->st_mode=task_mode(kind);
+    value->st_nlink=1; value->st_rdev=0; value->st_size=0; value->st_blocks=0;
+    value->st_blksize=MD_PROC_INODE_BLKSIZE;
 }
 int md_proc_file_task_stat(int pid,const struct md_identity *identity,const struct md_process_access *access,enum md_proc_file_kind kind,
         struct md_proc_file_node *node,struct stat *value) {
@@ -449,12 +464,7 @@ static int retained_stat(const struct md_proc_file *f,const struct md_identity *
     if (error && error!=-ENOENT) return error;
     if (!identity || error || current.inode!=f->node.inode || current.device!=f->node.device) {
         if (require_live) return -ESRCH;
-        *st=(struct stat){.st_dev=f->node.device,
-            .st_ino=md_proc_file_directory(f->kind) || md_proc_file_native_content(f->kind) ? f->node.inode
-                : (f->node.inode<<2)|((unsigned)f->kind+1)|UINT64_C(0x8000000000000000),
-            .st_mode=md_proc_file_directory(f->kind) ? S_IFDIR|0500
-                : S_IFREG|(md_proc_file_process(f->kind) ? md_proc_file_process_mode(f->kind) : 0644),
-            .st_nlink=1,.st_blksize=getpagesize()};
+        *st=task_metadata(f);
     }
     return 0;
 }
@@ -483,12 +493,7 @@ static struct md_fs_anchor *task_origin(void *context) { return md_proc_file_ori
 static int task_stat(void *context,struct stat *st) {
     struct md_proc_file *f=context;
     if (f->control) return md_proc_file_control_stat(f,st);
-    if (f->placement) *st=f->metadata;
-    else {
-        *st=(struct stat){.st_dev=f->node.device,.st_ino=f->node.inode,
-            .st_mode=S_IFREG|(md_proc_file_oom(f->kind) ? 0644 : md_proc_file_process_mode(f->kind)),.st_nlink=1};
-        if (!md_proc_file_native_content(f->kind)) st->st_ino=(f->node.inode<<2)|((unsigned)f->kind+1)|UINT64_C(0x8000000000000000);
-    }
+    *st=f->placement ? f->metadata : task_metadata(f);
     return 0;
 }
 static int task_access(void *context,const struct md_identity *id,unsigned mode) {
@@ -785,10 +790,9 @@ long md_proc_file_read_at(struct md_proc_file *f, const struct md_uts_namespace 
     if (offset<0) return -EINVAL;
     if (md_proc_file_directory(f->kind)) return -EISDIR;
     if (md_proc_file_namespace(f->kind)) return -EINVAL;
-    if (md_proc_file_cgroup_kind(f->kind)) {
+    if (f->kind==MD_PROC_FILE_CGROUP) {
         char text[8192];
-        long size=f->kind==MD_PROC_FILE_CGROUP ? md_cgroup_member_text(f->cgroup,cgroup,text,sizeof(text))
-            : md_cgroup_controllers_text(f->cgroup,text,sizeof(text));
+        long size=md_cgroup_member_text(f->cgroup,cgroup,text,sizeof(text));
         return size<0 ? size : (long)slice(out,capacity,(uint64_t)offset,text,(size_t)size);
     }
     if (md_proc_file_process(f->kind)) {
@@ -900,11 +904,12 @@ int md_proc_file_io_prepare(struct md_proc_file_io *io) {
     int error=md_resource_order_start(&io->turn);
     if (error) return error;
     struct md_proc_file *f=io->file;
-    if (io->operation==MD_PROC_FILE_READ && io->length
-            && !(io->positional ? io->offset : f->position) && md_proc_file_process(f->kind)) {
+    if (io->operation!=MD_PROC_FILE_READ || !io->length || !md_proc_file_process(f->kind)) return 0;
+    /* A positional read from zero starts a new snapshot even without seek. */
+    if (!(io->positional ? io->offset : f->position)) {
         free(f->content); f->content=NULL; f->content_size=0;
     }
-    return 0;
+    return !f->content;
 }
 static int directory_append(struct md_proc_file *f,const char *name,unsigned char type,uint64_t inode) {
     size_t length=strlen(name);
@@ -921,7 +926,10 @@ static int directory_append(struct md_proc_file *f,const char *name,unsigned cha
         name,length,inode,(int64_t)(f->directory_size+record),type);
     f->directory_size+=record; return 0;
 }
-static const char *const process_maps[]={"uid_map","gid_map","setgroups"};
+static const struct { const char *name; enum md_proc_file_kind kind; } process_leaves[]={
+    {"uid_map",MD_PROC_FILE_UID_MAP},{"gid_map",MD_PROC_FILE_GID_MAP},
+    {"setgroups",MD_PROC_FILE_SETGROUPS},{"cgroup",MD_PROC_FILE_CGROUP}
+};
 static int process_directory_chunk(struct md_proc_file *f,const char *data,size_t size,uint64_t *status_inode) {
     for (size_t at=0;at<size;) {
         struct md_directory_entry entry;
@@ -929,7 +937,8 @@ static int process_directory_chunk(struct md_proc_file *f,const char *data,size_
         const char *name=data+at+offsetof(struct md_directory_entry,name);
         if (!strcmp(name,"status")) *status_inode=entry.inode;
         int mapped=0;
-        for (unsigned i=0;i<3;++i) mapped|=!strcmp(name,process_maps[i]);
+        for (size_t i=0;i<sizeof(process_leaves)/sizeof(*process_leaves);++i)
+            if (!strcmp(name,process_leaves[i].name)) { mapped=1; break; }
         int error=mapped ? 0 : directory_append(f,name,entry.type,entry.inode);
         if (error) return error;
         at+=entry.size;
@@ -938,8 +947,8 @@ static int process_directory_chunk(struct md_proc_file *f,const char *data,size_
 }
 static int process_directory_end(struct md_proc_file *f,uint64_t status_inode,int error) {
     if (!error && !status_inode) error=-ENOENT;
-    for (unsigned i=0; !error && i<3; ++i) error=directory_append(f,process_maps[i],DT_REG,
-        (status_inode<<2)|(i+1)|UINT64_C(0x8000000000000000));
+    for (size_t i=0;!error && i<sizeof(process_leaves)/sizeof(*process_leaves);++i)
+        error=directory_append(f,process_leaves[i].name,DT_REG,task_inode(process_leaves[i].kind,status_inode));
     if (error) { free(f->directory); f->directory=NULL; f->directory_size=f->directory_capacity=0; }
     return error;
 }
@@ -955,7 +964,7 @@ static int process_directory(struct md_proc_file *f,const char *path) {
     if (fd<0) return -errno;
     struct stat st;
     int r=fstat(fd,&st) ? -errno : st.st_dev!=f->node.device || st.st_ino!=f->node.inode ? -ENOENT : 0;
-    off_t saved=0;
+    off_t saved=-1;
     if (!r && f->backing>=0) {
         saved=lseek(fd,0,SEEK_CUR);
         if (saved<0 || lseek(fd,0,SEEK_SET)<0) r=-errno;
@@ -968,7 +977,7 @@ static int process_directory(struct md_proc_file *f,const char *path) {
         if (!size) break;
         r=process_directory_chunk(f,data,(size_t)size,&status_inode);
     }
-    if (f->backing>=0 && saved>=0 && lseek(fd,saved,SEEK_SET)<0 && !r) r=-errno;
+    if (saved>=0 && lseek(fd,saved,SEEK_SET)<0 && !r) r=-errno;
     close(fd);
     return process_directory_end(f,status_inode,r);
 }
@@ -1058,7 +1067,7 @@ long md_proc_file_io_execute(struct md_proc_file_io *io, const struct md_identit
         return io->result;
     }
     int error=md_proc_file_io_prepare(io);
-    if (error) return error;
+    if (error<0) return error;
     io->executed=1;
     struct md_proc_file *f=io->file;
     io->actor.status_flags=atomic_load_explicit(&f->flags,memory_order_relaxed);
@@ -1150,7 +1159,7 @@ long md_proc_file_io_execute(struct md_proc_file_io *io, const struct md_identit
         if (sysctl && f->control && (md_proc_file_control_access(f,writer,W_OK)==-EROFS))
             return io->result=-EROFS;
         if (!sysctl && (io->offset || io->length>=limit)) return io->result=-EINVAL;
-        size_t required=sysctl && io->length>64 ? 64 : io->length;
+        size_t required=sysctl ? md_proc_sysctl_input(f->kind,io->length) : io->length;
         if (required>capacity || (required && !bytes)) return io->result=-EFAULT;
         int64_t next=io->offset;
         io->result=sysctl ? md_proc_sysctl_write(uts,f->kind,writer,bytes,io->length,&next)

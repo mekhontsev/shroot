@@ -30,7 +30,8 @@ int md_ipc_origins_prepare(struct md_ipc_origins *, struct md_fd_message *,
     struct md_received_fds *, void (*complete)(struct md_ipc_origin_request *, int, void *),
     void *, struct md_ipc_origin_request **);
 /* Transfers the captured task context only on successful admission. Address
- * resolution and credential validation use that snapshot, not a later task. */
+ * resolution, explicit claims and implicit sender identity use that snapshot.
+ * The peer agreement selects the transport, independently of capture method. */
 int md_ipc_origins_send(struct md_ipc_origins *, struct md_fd_message *,
     struct md_received_fds *, struct md_fs_context *, const struct md_ipc_send_options *,
     void (*complete)(struct md_ipc_origin_request *, int, void *), void *,
@@ -47,8 +48,8 @@ int md_ipc_origins_receive(struct md_ipc_origins *, struct md_received_fds *,
  * Completion may take/cancel its own request. */
 int md_ipc_origins_take(struct md_ipc_origin_request **, struct md_received_fds **,
     enum md_ipc_ancillary_transport *);
-/* Addressed/credential sends require destination output, including any owned
- * anchor. They cannot be taken through the descriptor-only interface. */
+/* Use for send results: an addressed send, explicit claim or implicit sender
+ * token requires destination output. On success the caller owns any anchor. */
 int md_ipc_origins_take_send(struct md_ipc_origin_request **, struct md_received_fds **,
     enum md_ipc_ancillary_transport *, struct md_ipc_send_address *);
 /* Clears handle immediately, suppresses callback, pins worker inputs through

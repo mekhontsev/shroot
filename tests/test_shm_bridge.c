@@ -7,7 +7,6 @@
 #include "resource_protocol.h"
 #include "pid_namespace.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -15,11 +14,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d);
-    unsigned n=0; while (readdir(d)) ++n;
-    closedir(d); return n;
-}
 static struct lorie_resource_reply request(struct md_shm_bridge *bridge,int fd,uint32_t id,
         unsigned flags,int error,int out[2]) {
     struct lorie_resource_request q={LORIE_RESOURCE_MAGIC,LORIE_RESOURCE_SHM,id,flags};
@@ -33,7 +27,7 @@ static struct lorie_resource_reply request(struct md_shm_bridge *bridge,int fd,u
 }
 void test_shm_bridge(const char *root) {
     md_test_prepare_fd_transfer();
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_task_snapshot task={.tgid=getpid(),.identity=md_identity_new(1000,1000),
         .ipc=md_ipc_namespace_new(root,1)};
     assert(task.ipc);
@@ -99,6 +93,6 @@ void test_shm_bridge(const char *root) {
     md_shm_space_release(space);
     md_identity_release(&task.identity); md_ipc_namespace_release(original);
     md_pid_identity_release(task.pid_group);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS SHM broker: captured namespace/credentials, readonly export, errors, broker exit and no FD leaks");
 }

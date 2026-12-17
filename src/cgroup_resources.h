@@ -27,10 +27,9 @@ struct md_cgroup_usage {
 struct md_cgroup_task_usage { uint64_t user,system,minor,major; };
 void md_cgroup_policy_init(struct md_cgroup_policy *);
 void md_cgroup_policy_reset(struct md_cgroup_policy *,unsigned);
-int md_cgroup_policy_write(struct md_cgroup_policy *,unsigned,char *,
-    const cpu_set_t *,const cpu_set_t *);
+int md_cgroup_policy_write(struct md_cgroup_policy *,unsigned,char *,const cpu_set_t *allowed);
 void md_cgroup_resource_text(FILE *,const struct md_cgroup_policy *,unsigned,
-    const struct md_cgroup_usage *,const cpu_set_t *,const cpu_set_t *);
+    const struct md_cgroup_usage *,const cpu_set_t *effective);
 int md_cgroup_machine_sets(cpu_set_t *,cpu_set_t *);
 int md_cgroup_task_sample(pid_t,pid_t,struct md_cgroup_task_usage *);
 int md_cgroup_memory_sample(pid_t,pid_t,struct md_cgroup_usage *);

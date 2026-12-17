@@ -44,11 +44,7 @@ static int first(struct md_inode_store *s,char id[33]) {
         int rc=mdi_step(s,q);
         if (rc==SQLITE_DONE) r=-ENOENT;
         else if (rc!=SQLITE_ROW) r=mdi_sql_failure(rc);
-        else {
-            const char *text=(const char *)sqlite3_column_text(q,0);
-            if (!text || sqlite3_column_bytes(q,0)!=32 || strspn(text,"0123456789abcdef")!=32) r=-EIO;
-            else memcpy(id,text,33);
-        }
+        else r=mdi_read_id(q,0,id);
     }
     return mdi_query_release(q,r);
 }

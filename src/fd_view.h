@@ -14,6 +14,7 @@
  * Mutable OFD state stays in the kernel; no offset/status/size is cached. */
 #define MD_FD_VIEW_RESULT UINT32_MAX
 #define MD_FD_VIEW_UNTRACKED (UINT32_MAX-1)
+#define MD_FD_VIEW_NATIVE_POLL (UINT32_MAX-2)
 /* Exact low slots, then one bit per power-of-two interval. A clear bit
  * certifies absence; a set bit never establishes that an FD is tracked. */
 enum { MD_FD_EXACT_SLOTS=32, MD_FD_WIDE_GROUPS=26 };
@@ -46,6 +47,12 @@ static inline void md_fd_view_publish(struct md_fd_view *v,unsigned descriptor,u
 static inline void md_fd_view_publish_absence(struct md_fd_view *v,const struct md_fd_absence *absence) {
     v->absence=*absence;
     atomic_store_explicit(&v->descriptor,MD_FD_VIEW_UNTRACKED,memory_order_release);
+}
+/* This is a property of the entire table, never of the last poll vector.
+ * Temporary signal masks still need their own admission. */
+static inline int md_fd_view_native_poll(const struct md_fd_view *v,long nr,const uint64_t args[6]) {
+    return ((nr==SYS_ppoll && !args[3]) || (nr==SYS_pselect6 && !args[5]))
+        && atomic_load_explicit(&v->descriptor,memory_order_acquire)==MD_FD_VIEW_NATIVE_POLL;
 }
 static inline int md_fd_absent(const struct md_fd_absence *a,int fd) {
     return fd>=0 && (fd==a->source || fd==a->result || !(a->occupied & (UINT64_C(1)<<md_fd_group(fd))));

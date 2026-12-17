@@ -1,17 +1,17 @@
 #ifndef MD_NETWORK_MULTICAST_H
 #define MD_NETWORK_MULTICAST_H
 #include "network_ip.h"
+#include "network_namespace.h"
 
 struct md_network_namespace;
 struct md_network_interface;
 struct md_multicast_group;
 struct md_network_multicast {
-    struct md_network_multicast *next;
-    struct md_network_namespace *space;
+    struct md_network_multicast *next, **previous;
     struct md_multicast_group *groups;
-    unsigned count, output;
-    uint64_t output_policy;
+    unsigned count;
     struct md_ip_address address;
+    struct md_network_device output;
     int hops, loop, all;
 };
 #define MD_NETWORK_MULTICAST_INITIALIZER { .hops=1, .loop=1, .all=1 }
@@ -35,10 +35,10 @@ static inline int md_network_multicast_option(unsigned level,unsigned option) {
 }
 /* Caller owns the fabric turn. Unsupported source filters never reach Android. */
 int md_network_multicast_option_io(struct md_network_namespace *,struct md_network_multicast *,
-    unsigned,unsigned,int,unsigned,unsigned,void *,socklen_t *);
+    unsigned,struct md_network_device,int,unsigned,unsigned,void *,socklen_t *);
 int md_network_multicast_joined(const struct md_network_multicast *,const struct md_network_interface *,struct md_ip_address);
 int md_network_multicast_subscribed(const struct md_network_namespace *,const struct md_network_interface *,struct md_ip_address);
 int md_network_multicast_output(struct md_network_namespace *,const struct md_network_multicast *,unsigned *);
-void md_network_multicast_attach(struct md_network_multicast *,struct md_network_namespace *);
+void md_network_multicast_prune(struct md_network_namespace *);
 void md_network_multicast_destroy(struct md_network_multicast *);
 #endif

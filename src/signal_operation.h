@@ -67,6 +67,7 @@ int md_signal_operation_entry_begin(struct md_signal_operation *,uintptr_t,int,
     void *,uintptr_t,size_t);
 int md_signal_operation_copy_done(struct md_signal_operation *,long);
 int md_signal_operation_effect_done(struct md_signal_operation *,long);
+int md_signal_operation_wait_cancelled(struct md_signal_operation *);
 int md_signal_operation_pending_done(struct md_signal_operation *,int,uint64_t);
 int md_signal_operation_continue(struct md_signal_operation *);
 int md_signal_operation_park(struct md_signal_operation *,uintptr_t);

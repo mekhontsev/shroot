@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/openat2.h>
@@ -20,6 +21,7 @@
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -171,7 +173,7 @@ static void fifos(const char *directory) {
     assert(!fstat(reader,&other) && other.st_ino==st.st_ino && S_ISFIFO(other.st_mode));
     close(writer); assert(read(reader,data,sizeof(data))==0); close(reader);
     int fd=open(path,O_RDWR|O_NONBLOCK|O_CLOEXEC); assert(fd>=0);
-    assert((fcntl(fd,F_GETFD)&FD_CLOEXEC) && (fcntl(fd,F_GETFL)&O_NONBLOCK));
+    assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && (md_test_status_flags(fd)&O_NONBLOCK));
     errno=0; assert(lseek(fd,0,SEEK_SET)==-1 && errno==ESPIPE);
     assert(!link(path,alias) && !rename(path,moved));
     assert(!stat(alias,&other) && other.st_ino==st.st_ino && other.st_nlink==2);
@@ -422,7 +424,192 @@ static void host_identity(const char *self,const char *expected) {
     }
     child_ok(child); puts("PASS launch hostname, protected copy, fork and exec without environment");
 }
+static int shm_index(int id,int last) {
+    struct shmid64_ds st;
+    for (int i=0;i<=last;++i) {
+        int found=ctl(i,SHM_STAT_ANY,&st);
+        if (found==id) return i;
+        assert(found>=0 || errno==EINVAL);
+    }
+    return -1;
+}
+enum { lock_bit=02000, lock_key=0x5a4d10 };
+static void lock_limits(size_t bytes) {
+    struct rlimit limit;
+    assert(!getrlimit(RLIMIT_MEMLOCK,&limit) && bytes<=limit.rlim_max);
+    limit.rlim_cur=bytes;
+    assert(!setrlimit(RLIMIT_MEMLOCK,&limit));
+    struct __user_cap_data_struct caps[2];
+    caps_read(caps);
+    caps[0].effective&=~(1U<<CAP_IPC_LOCK);
+    assert(!caps_write(caps));
+}
+static void shm_lock(void) {
+    size_t page=getpagesize();
+    lock_limits(2*page);
+    int a=get(IPC_PRIVATE,page+1,0600),b=get(IPC_PRIVATE,1,0600);
+    assert(a>=0 && b>=0);
+    assert(ctl(-1,SHM_LOCK,NULL)==-1 && errno==EINVAL);
+    assert(!ctl(a,SHM_UNLOCK,NULL));
+    struct shmid64_ds before=info(a);
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        assert(!ctl(a,SHM_LOCK,(void *)1));
+        _exit(0);
+    }
+    child_ok(child);
+    struct shmid64_ds st=info(a);
+    assert(st.shm_perm.mode==(0600|lock_bit) && !st.shm_nattch);
+    assert(st.shm_ctime==before.shm_ctime && !st.shm_lpid);
+    assert(!ctl(a,SHM_LOCK,NULL));
+    assert(ctl(b,SHM_LOCK,NULL)==-1 && errno==ENOMEM);
+    assert(!(info(b).shm_perm.mode&lock_bit));
+    st.shm_perm.mode=0640;
+    assert(!ctl(a,IPC_SET,&st) && info(a).shm_perm.mode==(0640|lock_bit));
+    char *p=attach(a,NULL,0); assert(p!=MAP_FAILED);
+    p[page]='A';
+    assert(!ctl(a,IPC_RMID,NULL));
+    assert((info(a).shm_perm.mode&lock_bit) && p[page]=='A');
+    assert(ctl(b,SHM_LOCK,NULL)==-1 && errno==ENOMEM);
+    assert(!detach(p));
+    assert(ctl(a,SHM_UNLOCK,NULL)==-1 && errno==EINVAL);
+    for (unsigned i=0;i<12;++i) {
+        assert(!ctl(b,SHM_LOCK,NULL));
+        assert(!ctl(b,SHM_UNLOCK,NULL));
+    }
+    assert(!ctl(b,SHM_LOCK,NULL));
+    lock_limits(0);
+    assert(ctl(b,SHM_LOCK,NULL)==-1 && errno==EPERM);
+    assert(!ctl(b,SHM_UNLOCK,NULL) && !ctl(b,SHM_UNLOCK,NULL));
+    assert(!(info(b).shm_perm.mode&lock_bit) && !ctl(b,IPC_RMID,NULL));
+    puts("PASS SHM_LOCK: child exit, quota, IPC_SET, attached removal, last detach and unlock");
+}
+static void shm_lock_launch(int publish) {
+    lock_limits(getpagesize());
+    int id=get(lock_key,1,publish ? IPC_CREAT|IPC_EXCL|0600 : 0);
+    assert(id>=0);
+    if (publish) {
+        assert(!ctl(id,SHM_LOCK,NULL));
+        assert(info(id).shm_perm.mode&lock_bit);
+    } else {
+        assert(info(id).shm_perm.mode&lock_bit);
+        int next=get(IPC_PRIVATE,1,0600); assert(next>=0);
+        assert(ctl(next,SHM_LOCK,NULL)==-1 && errno==ENOMEM);
+        assert(!ctl(id,SHM_UNLOCK,NULL) && !(info(id).shm_perm.mode&lock_bit));
+        assert(!ctl(next,SHM_LOCK,NULL));
+        assert(!ctl(next,IPC_RMID,NULL) && !ctl(id,IPC_RMID,NULL));
+    }
+    puts(publish ? "PASS publish locked segment" : "PASS independent unlock and recharge");
+}
+static void shm_lock_launches(int argc,char **argv) {
+    assert(argc>=1);
+    char **command=calloc((size_t)argc+2,sizeof(*command)); assert(command);
+    memcpy(command,argv,(size_t)argc*sizeof(*argv));
+    for (int i=0;i<2;++i) {
+        command[argc]=i ? "shm-lock-consume" : "shm-lock-publish";
+        pid_t child=fork(); assert(child>=0);
+        if (!child) { execv(command[0],command); _exit(127); }
+        child_ok(child);
+    }
+    free(command);
+}
+static void shm_inventory(void) {
+    size_t page=getpagesize();
+    struct shminfo64 limits;
+    struct shm_info before,after;
+    assert(ctl(0,IPC_INFO,&limits)>=0);
+    assert(limits.shmmax>=page*2 && limits.shmmin==1 && limits.shmmni>=2 && limits.shmall>=3);
+    assert(ctl(0,SHM_INFO,&before)>=0);
+    int a=get(IPC_PRIVATE,page,0600), b=get(IPC_PRIVATE,page+1,0600);
+    assert(a>=0 && b>=0 && a!=b);
+    int last=ctl(0,SHM_INFO,&after);
+    assert(last>0 && ctl(0,IPC_INFO,&limits)==last);
+    assert(after.used_ids==before.used_ids+2 && after.shm_tot==before.shm_tot+3);
+    int first=shm_index(a,last),second=shm_index(b,last);
+    assert(first>=0 && second>=0 && first!=second);
+    struct shmid64_ds st;
+    assert(ctl(second,SHM_STAT,&st)==b && st.shm_segsz==page+1 && st.shm_cpid==getpid());
+    assert(ctl(second,SHM_STAT_ANY,NULL)==-1 && errno==EFAULT);
+    assert(ctl(0,SHM_INFO,NULL)==-1 && errno==EFAULT);
+    assert(ctl(0,IPC_INFO,NULL)==-1 && errno==EFAULT);
+    assert(!ctl(a,IPC_RMID,NULL));
+    assert(ctl(first,SHM_STAT_ANY,&st)==-1 && errno==EINVAL);
+    assert(ctl(second,SHM_STAT_ANY,&st)==b);
+    int next=get(IPC_PRIVATE,1,0600); assert(next>=0 && next!=a);
+    assert(ctl(second,SHM_STAT,&st)==b && !ctl(next,IPC_RMID,NULL));
+    char *p=attach(b,NULL,0); assert(p!=MAP_FAILED);
+    assert(!ctl(b,IPC_RMID,NULL));
+    assert(ctl(second,SHM_STAT_ANY,&st)==b && st.shm_nattch==1 && (st.shm_perm.mode&01000));
+    assert(!detach(p));
+    assert(ctl(second,SHM_STAT_ANY,&st)==-1 && errno==EINVAL);
+    assert(ctl(0,SHM_INFO,&after)>=0);
+    assert(after.used_ids==before.used_ids && after.shm_tot==before.shm_tot);
+    puts("PASS SysV inventory: stable slots, returned ids, sizes, faults and attached removal");
+}
+static void shm_remap(void) {
+    size_t page=getpagesize();
+    char *window=mmap(NULL,6*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(window!=MAP_FAILED);
+    char *p=window+page;
+    window[0]='L'; p[4*page]='R'; p[0]='A';
+    int wide=get(IPC_PRIVATE,4*page-17,0600), small=get(IPC_PRIVATE,page-1,0600);
+    assert(wide>=0 && small>=0);
+    char *alias=attach(small,NULL,0); assert(alias!=MAP_FAILED);
+    alias[0]='B';
+    assert(!ctl(small,IPC_RMID,NULL));
+    assert(attach(wide,p,0)==MAP_FAILED && errno==EINVAL);
+    struct shmid64_ds untouched=info(wide);
+    assert(!untouched.shm_atime && !untouched.shm_lpid && !untouched.shm_nattch && p[0]=='A');
+    assert(attach(wide,p,SHM_REMAP)==p);
+    assert(!ctl(wide,IPC_RMID,NULL));
+    assert(!p[0] && !p[4*page-1]);
+    p[0]='W'; p[page]='X'; p[2*page]='Y'; p[3*page]='Z';
+    assert(attach(small,NULL,SHM_REMAP)==MAP_FAILED && errno==EINVAL);
+    assert(attach(small,(void *)1,SHM_REMAP|SHM_RND)==MAP_FAILED && errno==EINVAL);
+    assert(attach(small,p+1,SHM_REMAP)==MAP_FAILED && errno==EINVAL);
+    assert(attach(small,p,0)==MAP_FAILED && errno==EINVAL);
+    assert(attach(-1,p,SHM_REMAP)==MAP_FAILED && errno==EINVAL);
+    assert(p[0]=='W' && info(wide).shm_nattch==1 && info(small).shm_nattch==1);
+
+    /* Two attachments can still have the same original base. The first
+     * detach removes only the one with the lowest surviving fragment. */
+    assert(attach(small,p+7,SHM_REMAP|SHM_RND|SHM_RDONLY)==p);
+    assert(p[0]=='B' && p[page]=='X' && info(wide).shm_nattch==1);
+    assert(mprotect(p,page,PROT_READ|PROT_WRITE)==-1 && errno==EACCES);
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        assert(!detach(p) && p[page]=='X');
+        assert(detach(p+page)==-1 && errno==EINVAL);
+        assert(!detach(p));
+        assert(detach(p)==-1 && errno==EINVAL);
+        _exit(0);
+    }
+    child_ok(child);
+    assert(info(small).shm_nattch==2 && info(wide).shm_nattch==1);
+    assert(!detach(p) && p[3*page]=='Z' && info(small).shm_nattch==1);
+    assert(attach(wide,p,SHM_REMAP)==p && p[0]=='W');
+    assert(info(wide).shm_nattch==1);
+
+    assert(attach(small,p+page,SHM_REMAP)==p+page);
+    assert(info(wide).shm_nattch==2 && info(small).shm_nattch==2);
+    assert(p[0]=='W' && p[page]=='B' && p[2*page]=='Y');
+    p[page]='C'; assert(*alias=='C');
+    assert(attach(small,p+page,SHM_REMAP)==p+page);
+    assert(info(small).shm_nattch==2 && p[page]=='C');
+    assert(attach(wide,p,SHM_REMAP)==p);
+    assert(info(wide).shm_nattch==1 && info(small).shm_nattch==1 && p[page]=='X');
+    assert(attach(small,p+3*page,SHM_REMAP)==p+3*page);
+    assert(!detach(p) && p[3*page]=='C');
+    struct shmid64_ds st;
+    assert(ctl(wide,IPC_STAT,&st)==-1 && errno==EINVAL);
+    assert(!detach(alias) && !detach(p+3*page));
+    assert(ctl(small,IPC_STAT,&st)==-1 && errno==EINVAL);
+    assert(window[0]=='L' && p[4*page]=='R' && !munmap(window,6*page));
+    puts("PASS SHM_REMAP: replacement, rounding, conflicts, fragments, fork, aliases and removal");
+}
 static void memory(const char *self) {
+    shm_remap();
+    shm_inventory();
     size_t page=getpagesize();
     int id=get(IPC_PRIVATE,page*3,IPC_CREAT|0600);
     if (id<0) perror("shmget private");
@@ -580,6 +767,12 @@ int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
     assert(argc>=2);
     if (!strcmp(argv[1],"empty-exec")) return 0;
+    if (!strcmp(argv[1],"shm-remap")) { shm_remap(); return 0; }
+    if (!strcmp(argv[1],"shm-inventory")) { shm_inventory(); return 0; }
+    if (!strcmp(argv[1],"shm-lock")) { shm_lock(); return 0; }
+    if (!strcmp(argv[1],"shm-lock-publish")) { shm_lock_launch(1); return 0; }
+    if (!strcmp(argv[1],"shm-lock-consume")) { shm_lock_launch(0); return 0; }
+    if (!strcmp(argv[1],"shm-lock-launches")) { shm_lock_launches(argc-2,argv+2); return 0; }
     if (!strcmp(argv[1],"stack")) { stack_boundary(); return 0; }
     if (!strcmp(argv[1],"mounts")) { mount_identity(); return 0; }
     if (!strcmp(argv[1],"fd-path-exec")) { assert(argc==3); descriptor_path(atoi(argv[2]),"/tmp/md-fd-moved/file"); return 0; }

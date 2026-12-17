@@ -1,13 +1,11 @@
 #ifndef MD_TASK_STOP_H
 #define MD_TASK_STOP_H
+#include "task_registers.h"
 #include <errno.h>
 #include <stddef.h>
 #include <signal.h>
 #include <sys/ptrace.h>
 #include <sys/types.h>
-#include <sys/uio.h>
-#include <asm/ptrace.h>
-#include <elf.h>
 
 /* One collected delivery stop, shared by recovery and policy readers. Discard
  * before resuming; mutations must invalidate or replace the affected snapshot.
@@ -31,8 +29,8 @@ static inline int md_task_signal_info(pid_t pid,struct md_task_signal_stop *s) {
 }
 static inline int md_task_signal_registers(pid_t pid,struct md_task_signal_stop *s) {
     if (!s->has_regs) {
-        struct iovec io={&s->regs,sizeof(s->regs)};
-        if (s->trace(PTRACE_GETREGSET,pid,(void *)NT_PRSTATUS,&io)<0) return -errno;
+        int error=md_task_registers_access(s->trace,pid,&s->regs,0);
+        if (error) return error;
         s->has_regs=1;
     }
     return 0;

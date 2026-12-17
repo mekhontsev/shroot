@@ -3,7 +3,6 @@
 #include "network_internal.h"
 #include "network_endpoint.h"
 #include "network_forward.h"
-#include "network_stack.h"
 #include "network_ethernet.h"
 #include "network_neighbor.h"
 #include "network_message.h"
@@ -22,19 +21,12 @@ struct md_network_vxlan_port {
     struct md_network_event_source *event;
     int fd;
 };
-struct md_network_vxlan_update {
-    struct md_network_namespace *space;
-    struct md_network_vxlan_port *added;
-    int had_stack, packet_enabled;
-};
 int md_network_vxlan_parse(const void *data,size_t size,struct md_network_vxlan_config *config) {
     *config=(struct md_network_vxlan_config){.port=htons(8472),.local=md_ip_any(AF_INET),.remote=md_ip_any(AF_INET)};
     struct md_netlink_cursor cursor={data,size}; struct md_netlink_attribute a;
     uint64_t seen=0; int result,has_id=0,learning=1,local_family=0,remote_family=0;
-    while((result=md_netlink_attribute_next(&cursor,&a))>0) {
-        if(!a.type || a.type>=64) return -EOPNOTSUPP;
-        if(seen&(UINT64_C(1)<<a.type)) return -EINVAL;
-        seen|=UINT64_C(1)<<a.type;
+    while((result=md_netlink_field_next(&cursor,&a,&seen))>0) {
+        if(!a.type) return -EOPNOTSUPP;
         uint32_t value=0;
         if(a.size<=4) memcpy(&value,a.data,a.size);
         switch(a.type) {
@@ -129,58 +121,34 @@ static void close_port(struct md_network_vxlan_port *p) {
     if(p->fd>=0) close(p->fd);
     free(p);
 }
-int md_network_vxlan_prepare(struct md_network_namespace *n,struct md_network_vxlan_update **out) {
+int md_network_vxlan_prepare(struct md_network_namespace *n,const struct md_network_vxlan_config *c,
+        struct md_network_vxlan_port **out) {
     *out=NULL;
-    int present=n->vxlan!=NULL;
-    for(unsigned i=0;!present && i<n->count;++i) present=n->links[i].kind==MD_LINK_VXLAN;
-    if(!present) return 0;
-    struct md_network_vxlan_update *u=calloc(1,sizeof(*u)); if(!u) return -ENOMEM;
-    u->space=n; u->had_stack=n->stack!=NULL;
-    u->packet_enabled=atomic_load_explicit(&n->packet_enabled,memory_order_acquire);
-    int error=0;
-    for(unsigned i=0;!error && i<n->count;++i) {
-        struct md_network_interface *l=&n->links[i];
-        if(l->kind!=MD_LINK_VXLAN) continue;
-        struct md_network_vxlan_config *c=&l->vxlan;
-        struct md_network_interface *underlay=c->link ? md_network_interface_find(n,c->link,NULL) : NULL;
-        if(c->link && (!underlay || underlay->kind==MD_LINK_VXLAN)) { error=-ENODEV; break; }
-        for(unsigned j=0;j<i;++j) {
-            struct md_network_interface *other=&n->links[j];
-            if(other->kind==MD_LINK_VXLAN && c->id==other->vxlan.id && c->port==other->vxlan.port
-                    && c->link==other->vxlan.link && md_ip_equal(c->local,other->vxlan.local)) error=-EEXIST;
-        }
-        if(error) break;
-        struct md_network_vxlan_port *p=n->vxlan;
-        while(p && !matches(p,c)) p=p->next;
-        if(!p) { p=u->added; while(p && !matches(p,c)) p=p->next; }
-        if(p) continue;
-        p=calloc(1,sizeof(*p)); if(!p) { error=-ENOMEM; break; }
-        *p=(struct md_network_vxlan_port){.space=n,.config=*c,.fd=-1};
-        struct md_inet_address local={.ip=c->local,.port=c->port,.scope=md_ip_linklocal(c->local) ? c->link : 0};
-        error=md_network_endpoint_service_open(n,local,c->link,&p->endpoint,&p->fd);
-        if(!error) error=md_network_event_add(n->fabric,p->fd,EPOLLIN,ready,p,&p->event);
-        if(error) { close_port(p); break; }
-        p->next=u->added; u->added=p;
+    if(c->link) {
+        struct md_network_interface *underlay=md_network_interface_find(n,c->link,NULL);
+        if(!underlay || underlay->kind==MD_LINK_VXLAN) return -ENODEV;
     }
-    if(!error) error=md_network_stack_prepare(n);
-    if(error) { md_network_vxlan_finish(u,0); return error; }
-    *out=u; return 0;
+    for(unsigned i=0;i<n->count;++i) {
+        const struct md_network_interface *other=&n->links[i];
+        if(other->kind==MD_LINK_VXLAN && &other->vxlan!=c && c->id==other->vxlan.id
+                && c->port==other->vxlan.port && c->link==other->vxlan.link
+                && md_ip_equal(c->local,other->vxlan.local)) return -EEXIST;
+    }
+    for(struct md_network_vxlan_port *p=n->vxlan;p;p=p->next) if(matches(p,c)) return 0;
+    struct md_network_vxlan_port *p=calloc(1,sizeof(*p)); if(!p) return -ENOMEM;
+    *p=(struct md_network_vxlan_port){.space=n,.config=*c,.fd=-1};
+    struct md_inet_address local={.ip=c->local,.port=c->port,.scope=md_ip_linklocal(c->local) ? c->link : 0};
+    int error=md_network_endpoint_service_open(n,local,c->link,&p->endpoint,&p->fd);
+    if(!error) error=md_network_event_add(n->fabric,p->fd,EPOLLIN,ready,p,&p->event);
+    if(error) { close_port(p); return error; }
+    *out=p; return 0;
 }
-void md_network_vxlan_finish(struct md_network_vxlan_update *u,int commit) {
-    if(!u) return;
-    while(u->added) {
-        struct md_network_vxlan_port *p=u->added; u->added=p->next;
-        if(commit) { p->next=u->space->vxlan; u->space->vxlan=p; }
-        else close_port(p);
-    }
-    if(commit) md_network_vxlan_changed(u->space);
-    if(!commit && !u->had_stack) {
-        md_network_stack_retire(u->space);
-        atomic_store_explicit(&u->space->packet_enabled,u->packet_enabled,memory_order_release);
-    }
-    free(u);
+void md_network_vxlan_finish(struct md_network_vxlan_port *p,int commit) {
+    if(!p) return;
+    if(commit) { p->next=p->space->vxlan; p->space->vxlan=p; }
+    else close_port(p);
 }
-void md_network_vxlan_changed(struct md_network_namespace *n) {
+void md_network_vxlan_prune(struct md_network_namespace *n) {
     for(struct md_network_vxlan_port **at=&n->vxlan;*at;) {
         struct md_network_vxlan_port *p=*at;
         unsigned i=0;

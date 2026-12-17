@@ -21,7 +21,7 @@ def main():
     parser.add_argument("--server")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--diagnostics", action="store_true")
-    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "namespaces", "devpts", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "kernel-smoke", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "rpc", "stores", "durability"), default="all",
+    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "namespaces", "devpts", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "kernel-smoke", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "kmsg", "rpc", "stores", "durability"), default="all",
                         help="Run resource regressions, FD handoff/parcel, terminal RPC custody, native FD lifecycle, or worker transport")
     parser.add_argument("--range-group", choices=("table", "birth", "shared", "publication"),
                         help="Run one independent FD range group in both execution modes")
@@ -229,8 +229,12 @@ def main():
                       "PASS guest " + kind + " namespaces:", patterns=patterns)
 
     def check_mount_flags():
-        check("guest mount flags", guest_run + " --user 0:0 --diagnostics --admit-elf /bin/test --store "
-              + root + "/store --bind /dev /attached --deadline-seconds 90 -- /bin/test mount-flags", "PASS guest mount flags")
+        for entry, mode in enumerate(('base', 'lazy')):
+            check(f"guest mount flags {mode}", guest_run + " --user 0:0 --diagnostics"
+                  + f" --env SHROOT_MACHINE_ENTRY={entry} --env SHROOT_TEST_REPORT_ENTRY=1"
+                  + " --admit-elf /bin/test --store "
+                  + root + "/store --bind /dev /attached --deadline-seconds 90 -- /bin/test mount-flags",
+                  "PASS guest mount flags", entry_mode=mode)
 
     def check_kernel_workflows():
         smoke = args.case == "kernel-smoke"
@@ -299,6 +303,12 @@ def main():
               "PASS xattr-at:")
 
     def check_buffer_descriptors():
+        check("native pair output", executable("resource_guest") + " pair-output", "PASS pair output:")
+        for entry in (0, 1):
+            for network in ("host", "none"):
+                check(f"guest pair output entry={entry} network={network}", guest_run + " --user 0:0"
+                      + f" --network {network} --env SHROOT_MACHINE_ENTRY={entry} --store "
+                      + root + "/store -- /bin/test pair-output", "PASS pair output:")
         check("native parallel reads", executable("resource_guest") + " parallel-read "
               + root + "/native", "PASS parallel read: threads=32 completed=128000")
         for entry in (0, 1):
@@ -352,17 +362,18 @@ def main():
         # An inherited directory has no guest-open origin. Its capture may use
         # permitted native inspection; logical dumpability does not force the
         # helper path. Protected native capture is covered by fs-dispatch.
-        check("native inherited capture terminal control", executable("resource_guest") + " capture-terminal-inherited-native "
-              + root + "/native </dev", "PASS capture terminal ownership")
-        check("guest inherited capture terminal ownership", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test capture-terminal-inherited /tmp </dev", "PASS capture terminal ownership")
+        inherit_dev = executable("resource_guest") + " --inherit-dev "
+        check("native inherited capture terminal control", inherit_dev + executable("resource_guest")
+              + " capture-terminal-inherited-native " + root + "/native", "PASS capture terminal ownership")
+        check("guest inherited capture terminal ownership", inherit_dev + guest_run + " --diagnostics --store " + root
+              + "/store --deadline-seconds 90 -- /bin/test capture-terminal-inherited /tmp", "PASS capture terminal ownership")
         for inherited in (False, True):
-            scenario="native-cwd-inherited" if inherited else "native-cwd"
-            control=" </dev" if inherited else ""
-            check("native cwd control inherited=" + str(inherited), executable("resource_guest") + " "
-                  + scenario + " " + root + "/native" + control, "PASS native cwd")
-            check("guest cwd capture inherited=" + str(inherited), guest_run + " --diagnostics --store " + root
-                  + "/store --deadline-seconds 90 -- /bin/test " + scenario + " /tmp" + control, "PASS native cwd",
+            scenario = "native-cwd-inherited" if inherited else "native-cwd"
+            prefix = inherit_dev if inherited else ""
+            check("native cwd control inherited=" + str(inherited), prefix + executable("resource_guest") + " "
+                  + scenario + " " + root + "/native", "PASS native cwd")
+            check("guest cwd capture inherited=" + str(inherited), prefix + guest_run + " --diagnostics --store " + root
+                  + "/store --deadline-seconds 90 -- /bin/test " + scenario + " /tmp", "PASS native cwd",
                   absent_patterns=() if inherited else (r"PROBE buffer-capture pid=\d+",))
         check("native proc watch full table", executable("resource_guest") + " watch-slots "
               + root + "/native", "PASS watch paths without private FDs")
@@ -370,12 +381,13 @@ def main():
               + "/store --deadline-seconds 90 -- /bin/test watch-slots /tmp", "PASS watch paths without private FDs")
 
     def check_buffers():
-        check("native path invocation", executable("resource_guest") + " path-invocation "
+        check("native path invocation", executable("resource_guest") + " path-invocation-native "
               + root + "/native", "PASS path invocation:")
         for entry in (0, 1):
             patterns = (r"MD_DIRECT status=[1-9]\d* open=0 fallback=0 admit=0 retry=0",
                         r"MD_BROKER cooperativeCompleted=[1-9]\d*",
                         r"MD_BROKER nativeOpen=[1-9]\d*") if entry else (
+                        r"MD_DIRECT status=[1-9]\d*\b",
                         r"MD_BROKER cooperativeCompleted=0\b",)
             check(f"guest path invocation entry={entry}", guest_run + " --statistics --store "
                   + root + f"/store --env SHROOT_MACHINE_ENTRY={entry} --deadline-seconds 90"
@@ -574,9 +586,11 @@ def main():
                   + "/store --deadline-seconds 90 -- /bin/test metadata-export-managed /tmp", "PASS metadata export custody")
         check("native protected export control", executable("resource_guest") + " buffer-export-native "
               + root + "/native", "PASS protected export")
-        check("guest protected export", guest_run + " --env SHROOT_TEST_CAPTURE_FALLBACK=1 --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test buffer-export /tmp", "PASS protected export",
-              patterns=(r"SHROOT_CAPTURE_PROFILE host-only pidfd-getfd=denied descriptors=0,900",))
+        for entry in (0, 1):
+            check(f"guest protected export entry={entry}", guest_run
+                  + f" --env SHROOT_MACHINE_ENTRY={entry} --env SHROOT_TEST_CAPTURE_FALLBACK=1 --diagnostics --store " + root
+                  + "/store --deadline-seconds 90 -- /bin/test buffer-export /tmp", "PASS protected export",
+                  patterns=(r"SHROOT_CAPTURE_PROFILE host-only pidfd-getfd=denied descriptors=0,900",))
 
     def check_returns():
         check("native protected return control", executable("resource_guest") + " buffer-return-native "
@@ -591,8 +605,11 @@ def main():
               + root + "/provider-directory", "PASS provider directory:")
         check("native directory copy", executable("resource_guest") + " buffer-directory "
               + root + "/native", "PASS protected directory copy")
-        check("guest directory copy", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test buffer-directory /tmp", "PASS protected directory copy")
+        for enabled, mode in enumerate(('base', 'lazy')):
+            check(f"guest directory copy {mode}", guest_run + (" --diagnostics" if args.diagnostics else "")
+                  + f" --env SHROOT_MACHINE_ENTRY={enabled} --env SHROOT_TEST_REPORT_ENTRY=1 --store " + root
+                  + "/store --deadline-seconds 90 -- /bin/test buffer-directory /tmp",
+                  "PASS protected directory copy", entry_mode=mode)
 
     def check_origin_guest():
         check("guest capsule send and receive", shlex.join([executable("fs_dispatch"),
@@ -603,6 +620,18 @@ def main():
     def check_ipc_custody(fixture, run):
         for name, argv in custody_cases([fixture, "--custody-native"], run + ["--custody"]):
             check(name, shlex.join(argv), "PASS IPC caller custody")
+
+    def check_device(name, binary, marker, *, launcher=(), arguments=()):
+        source, store = root + "/" + name + "-source", root + "/" + name + "-store"
+        check(name + " fixture directories", shlex.join(["mkdir", "-p", source + "/bin"]))
+        check(name + " fixture image", shlex.join(["cp", executable(binary), source + "/bin/test"]))
+        check(name + " fixture import", shlex.join([executable("service"), "--import", source, store]))
+        for enabled, mode in enumerate(("base", "lazy")):
+            check("guest " + name + " " + mode, shlex.join([
+                *launcher, guest_run, "--user", "0:0", "--store", store,
+                "--env", f"SHROOT_MACHINE_ENTRY={enabled}", "--env", "SHROOT_TEST_REPORT_ENTRY=1",
+                "--deadline-seconds", "60", "--", "/bin/test", *arguments]),
+                marker, entry_mode=mode)
 
     def check_ancillary(origins_only=False):
         fixture = executable("ipc_credentials_guest")
@@ -623,13 +652,24 @@ def main():
         if args.case == "ipc-custody":
             check_ipc_custody(fixture, run)
             return
-        if args.case == "ipc-paths":
-            check("guest socket paths", shlex.join(run + ["--socket-paths"]), "PASS socket paths:")
-            return
+        check("native Unix address output", fixture + " --address-output", "PASS Unix address output")
+        if args.case != "ipc-paths":
+            check("native Unix ancillary span", fixture + " --control-span", "PASS Unix control span")
         for entry in (0, 1):
             claimed = run[:1] + ["--env", f"SHROOT_MACHINE_ENTRY={entry}"] + run[1:]
-            check(f"guest claimed PID entry={entry}", shlex.join(claimed + ["--claimed-process"]),
-                  "PASS claimed process:")
+            check(f"guest socket paths entry={entry}", shlex.join(claimed + ["--socket-paths"]),
+                  "PASS socket paths:")
+            if args.case != "ipc-paths":
+                check(f"guest Unix ancillary span entry={entry}",
+                      shlex.join(claimed + ["--control-span"]), "PASS Unix control span")
+                routed = claimed[:1] + ["--network", "routed"] + claimed[1:]
+                for profile, launch in (("direct", claimed), ("routed", routed)):
+                    check(f"{profile} UDP ancillary, peer address and TCP short send entry={entry}",
+                          shlex.join(launch + ["--nonunix-rights"]), "PASS non-Unix ancillary send")
+                check(f"guest claimed PID entry={entry}", shlex.join(claimed + ["--claimed-process"]),
+                      "PASS claimed process:")
+        if args.case == "ipc-paths":
+            return
         for mode in range(34):
             for guest in (False, True):
                 check(f"filtered socket IO {mode} guest={guest}",
@@ -678,7 +718,11 @@ def main():
         if args.case == "fd-observation":
             names = ("fd_observation", "task_helper_fd")
         if args.case in ("ipc-ancillary", "ipc-origin-guest", "ipc-paths", "ipc-custody"):
-            names = ("bootstrap", "supervisor", "run", "service", "ipc_credentials_guest", "ipc_io_job", "fs_dispatch")
+            names = ("bootstrap", "supervisor", "run", "service", "ipc_credentials_guest")
+            if args.case in ("ipc-ancillary", "ipc-custody"):
+                names += ("ipc_io_job",)
+            if args.case in ("ipc-ancillary", "ipc-origin-guest"):
+                names += ("fs_dispatch",)
         if args.case in ("cgroup", "kernel-baseline"):
             names = ("bootstrap", "supervisor", "run", "service", "resource_guest", "test_task_resources")
         if args.case == "kernel-smoke":
@@ -695,8 +739,16 @@ def main():
             names = ("bootstrap", "supervisor", "run", "service", "jit_memory", "task_quiesce", "test_interception_buffers", "test_svc_patch", "fs_dispatch")
         if args.case == "fs-dispatch":
             names = ("fs_dispatch", "test_interception_buffers")
-        if args.case in ("input-session", "fs-provider"):
+        if args.case == "fs-provider":
             names = ("fs_dispatch",)
+        if args.case in ("input-session", "kmsg"):
+            names = ("bootstrap", "supervisor", "run", "service")
+            if args.case == "input-session":
+                names += ("fs_dispatch",)
+        if args.case in ("all", "input-session"):
+            names += ("test_input_guest",)
+        if args.case in ("all", "kmsg"):
+            names += ("kmsg_guest",)
         if args.case == "rpc":
             names = ("test_rpc",)
         if args.case == "stores":
@@ -841,15 +893,16 @@ def main():
             check("wait fixture image", "cp " + executable("wait_guest") + " " + root + "/wait-source/bin/waits")
             check("wait fixture import", executable("service") + " --import "
                   + root + "/wait-source " + root + "/wait-store")
-            for filtered in range(2):
-                check("native wait control " + str(filtered), executable("wait_guest") + " "
-                      + str(filtered), "PASS native wait fast paths")
+            for mode in ("0", "1", "post-0", "post-1"):
+                filtered = int(mode[-1])
+                check("native wait control " + mode, executable("wait_guest") + " "
+                      + mode, "PASS native wait fast paths")
                 # Only the native control may lack epoll_pwait2. The guest
                 # must complete every iteration, including under guest policy.
-                value = check("guest wait fast paths " + str(filtered), guest_run
+                value = check("guest wait fast paths " + mode, guest_run
                       + " --env SHROOT_MACHINE_ENTRY=1 --env SHROOT_TEST_REPORT_ENTRY=1 --statistics --store "
                       + root + "/wait-store --deadline-seconds 30 " + ("--diagnostics " if args.diagnostics else "")
-                      + "-- /bin/waits " + str(filtered),
+                      + "-- /bin/waits " + mode,
                       f"PASS native wait fast paths filtered={filtered} iterations=10000 epoll_pwait2=ready",
                       entry_mode='lazy')
                 # Count every crossing, not just stops. A constant allow may
@@ -861,7 +914,13 @@ def main():
                 for nr, entries in re.findall(r'MD_ENTRY_SYSCALL nr=(\d+) calls=(\d+)', value['output']):
                     counts[int(nr)] = counts.get(int(nr), 0) + int(entries)
                 assert counts.get(20) == 2, counts  # epoll_create1
-                assert all(not counts.get(nr) for nr in (21, 22, 72, 73)), counts
+                if mode.startswith("post-"):
+                    # The two signalfd registrations require target admission.
+                    # Allow cold site discovery, one table decision and the
+                    # three explicit checks after restoring a provider.
+                    assert all(counts.get(nr, 0) <= 6 for nr in (72, 73)), counts
+                else:
+                    assert all(not counts.get(nr) for nr in (21, 22, 72, 73)), counts
                 assert counts.get(441, 0) <= 1, counts  # cold epoll_pwait2 discovery
                 if filtered:
                     local = [int(n) for n in re.findall(r'"filteredCompleted":(\d+)', value['output'])]
@@ -918,8 +977,10 @@ def main():
                   "PASS shared request buffer ownership")
             check("namespace worker quiescence", executable("fs_dispatch") + " --worker-pause " + root + "/worker-pause",
                   "PASS worker quiescence")
-            check("native private-memory preparation", executable("jit_memory") + " " + root,
-                  "PASS policy matrix and rejected-replacement regressions")
+            native = check("native private-memory preparation", executable("jit_memory") + " " + root,
+                           "PASS policy matrix and rejected-replacement regressions")
+            # The executor, not the Python host, determines the mapping granule.
+            page_size, = re.findall(r"(?m)^uid=\d+ page=([1-9]\d*)\r?$", native["output"])
             check("private-memory fixture directories", "mkdir -p " + root + "/source/tmp " + root + "/source/bin")
             check("private-memory fixture image", "cp " + executable("jit_memory") + " " + root + "/source/bin/test")
             check("private-memory fixture access", "chmod 755 " + root + "/source " + root + "/source/bin " + root + "/source/bin/test")
@@ -933,7 +994,7 @@ def main():
             check("automatic private-file JIT", guest_run + " --diagnostics --user 1000:1000 --store "
                   + root + "/store --deadline-seconds 60 -- /bin/test --automatic",
                   "PASS automatic private-file JIT",
-                  patterns=(r"PROBE memory-repair pid=\d+ address=0x[0-9a-f]+ size=4096 pages=1 result=0",))
+                  patterns=(rf"PROBE memory-repair pid=\d+ address=0x[0-9a-f]+ size={page_size} pages=1 result=0\b",))
             for entry in (0, 1):
                 check(f"private-file JIT with SysV memory entry={entry}",
                       guest_run + " --diagnostics --user 1000:1000 --store "
@@ -983,7 +1044,13 @@ def main():
         if args.case in ("all", "input-session"):
             check("device events and input lifetime", executable("fs_dispatch") + " --input "
                   + root + "/input-store", "PASS input transport, discovery")
+            check_device("uinput", "test_input_guest", "PASS guest uinput:",
+                         launcher=(executable("fs_dispatch"), "--input-guest"), arguments=("--events",))
             if args.case == "input-session":
+                return
+        if args.case in ("all", "kmsg"):
+            check_device("kmsg", "kmsg_guest", "PASS kmsg:")
+            if args.case == "kmsg":
                 return
         if args.case in ("mount-namespace", "restricted-descriptors"):
             check("fixture directories", "mkdir -p " + root + "/source/tmp " + root + "/source/bin " + root + "/source/attached")
@@ -1006,11 +1073,12 @@ def main():
         if args.case == "ipc-origin-guest":
             check_ancillary(origins_only=True)
             return
-        if args.case in ("all", "ipc-ancillary", "ipc-paths", "ipc-custody"):
+        if args.case in ("all", "ipc-ancillary", "ipc-custody"):
             check("native IO interruption and custody", executable("ipc_io_job"),
                   "PASS native IO interruption, completion race and FD custody")
+        if args.case in ("all", "ipc-ancillary", "ipc-paths", "ipc-custody"):
             check_ancillary()
-            if args.case in ("ipc-ancillary", "ipc-paths", "ipc-custody"):
+            if args.case != "all":
                 return
         if args.case == "mount-policy":
             check("shared mount policy", executable("test_mounts") + " --mount-policy " + root + "/policy",
@@ -1098,7 +1166,8 @@ def main():
                 return
         if args.case == "ofd-order":
             check("active OFD ordering", executable("test_task_resources") + " --case ownership",
-                  "PASS resource ownership", patterns=("PASS exact OFD ordering", "PASS conservative inode ordering"))
+                  "PASS resource ownership", patterns=("PASS native and forced-conservative OFD controls",
+                                                      "PASS conservative inode ordering"))
             return
         if args.case == "rpc":
             check("filesystem RPC ownership", executable("test_rpc") + " "

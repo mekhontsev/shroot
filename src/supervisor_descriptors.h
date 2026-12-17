@@ -13,6 +13,7 @@ struct fd_copied_flags {
 void fd_copy_begin(struct thread *,enum md_task_call_boundary);
 int fd_copy_event(struct thread *,int status);
 void fd_discard(struct thread *t);
+void fd_pair_terminal(struct thread *);
 int fd_copy_ordered(struct thread *,const struct md_fd_order *,int);
 int fd_capture_ordered(struct thread *,const struct md_fd_order *,const int *,unsigned,struct md_received_fds **);
 void fd_return(struct thread *t,struct user_pt_regs *regs,long result);

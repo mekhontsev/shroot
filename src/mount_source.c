@@ -10,6 +10,18 @@
 #include <string.h>
 #include <unistd.h>
 
+struct md_mount_scope md_mount_scope_borrow(const struct md_task_snapshot *actor,unsigned type) {
+    struct md_mount_scope scope={0};
+    if (!actor) return scope;
+    switch (type) {
+    case MD_FS_MOUNT_PROC: scope.pid=md_pid_identity_namespace(actor->pid); break;
+    case MD_FS_MOUNT_CGROUP: case MD_FS_MOUNT_CGROUP2:
+        scope.cgroup=actor->cgroup; scope.cgroup_namespace=actor->cgroup_namespace; break;
+    case MD_FS_MOUNT_SYSFS: scope.network=actor->network; break;
+    case MD_FS_MOUNT_MQUEUE: scope.ipc=actor->ipc; break;
+    }
+    return scope;
+}
 int md_mount_source_pin(struct md_mount_endpoint **out,const struct md_mount_source *s) {
     int lease=s->provider ? md_provider_tree_root(s->provider) : s->devpts ? md_devpts_root(s->devpts) : -1;
     /* A prepared path may name the same directory with different status
@@ -29,17 +41,25 @@ void md_mount_source_close(struct md_mount_source *s) {
     md_ipc_namespace_release(s->ipc);
     *s=(struct md_mount_source){.fd=-1};
 }
-static int sysfs_source(struct md_filesystem *fs,const struct md_fs_request *q,
+int md_mount_source_inode(struct md_inode_store *store,int root,int readonly,struct md_mount_source *out) {
+    if (root<0) return root;
+    int r=readonly ? md_inode_store_reconfigure(store,1) : 0;
+    if (r) { close(root); return r; }
+    *out=(struct md_mount_source){.fd=root,.backing=MD_MOUNT_INODE,
+        .storage=md_inode_lifetime_retain(store->lifetime),
+        .policy=store->readonly ? MD_MOUNT_READONLY : 0};
+    return 0;
+}
+static int sysfs_source(struct md_filesystem *fs,const struct md_fs_request *q,struct md_network_namespace *network,
         struct md_mount_source *out) {
     if (q->flags&~MD_FS_MOUNT_FLAGS) return -EOPNOTSUPP;
     if (q->value_size && (q->value_size!=1 || *(const char *)q->value)) return -EOPNOTSUPP;
-    struct md_network_namespace *network=fs->actor ? fs->actor->network : NULL;
     if (!network) return -EOPNOTSUPP;
     if (!md_identity_capable_in(fs->store->identity,md_network_namespace_owner(network),CAP_SYS_ADMIN)) return -EPERM;
     int parent=md_fs_private_mounts_parent(fs->store);
     if (parent<0) return parent;
     struct md_mount_source s={.fd=-1,.backing=MD_MOUNT_SYSFS,
-        .policy=md_fs_mount_flags(q->flags)|MD_MOUNT_NOSUID|MD_MOUNT_NODEV|MD_MOUNT_NOEXEC};
+        .policy=MD_MOUNT_NOSUID|MD_MOUNT_NODEV|MD_MOUNT_NOEXEC};
     s.sysfs=md_sysfs_new(parent,network,fs->store->identity);
     int error=errno; close(parent); errno=error;
     if (!s.sysfs) return -errno;
@@ -54,11 +74,10 @@ static int sysfs_source(struct md_filesystem *fs,const struct md_fs_request *q,
     if (s.fd<0) { int r=-errno; md_mount_source_close(&s); return r; }
     *out=s; return 0;
 }
-static int mqueue_source(struct md_filesystem *fs,const struct md_fs_request *q,
+static int mqueue_source(struct md_filesystem *fs,const struct md_fs_request *q,struct md_ipc_namespace *ipc,
         struct md_mount_source *out) {
     if (q->flags&~MD_FS_MOUNT_FLAGS) return -EOPNOTSUPP;
     if (q->value_size && (q->value_size!=1 || *(const char *)q->value)) return -EOPNOTSUPP;
-    struct md_ipc_namespace *ipc=fs->actor ? fs->actor->ipc : NULL;
     if (!ipc) return -EOPNOTSUPP;
     if (!md_identity_capable_in(fs->store->identity,md_ipc_namespace_owner(ipc),CAP_SYS_ADMIN)) return -EPERM;
     int parent=md_fs_private_mounts_parent(fs->store);
@@ -69,20 +88,20 @@ static int mqueue_source(struct md_filesystem *fs,const struct md_fs_request *q,
     int fd=md_mqueue_open_root(view);
     if (fd<0) return fd;
     *out=(struct md_mount_source){.fd=fd,.backing=MD_MOUNT_MQUEUE,
-        .policy=md_fs_mount_flags(q->flags)|MD_MOUNT_NOSUID|MD_MOUNT_NODEV|MD_MOUNT_NOEXEC,
+        .policy=(q->flags&MS_RDONLY ? MD_MOUNT_READONLY : 0)|MD_MOUNT_NOSUID|MD_MOUNT_NODEV|MD_MOUNT_NOEXEC,
         .ipc=md_ipc_namespace_retain(ipc)};
     return 0;
 }
 int md_mount_source_create(struct md_filesystem *fs,const struct md_fs_request *q,
-        struct md_mount_source *out) {
+        const struct md_mount_scope *scope,struct md_mount_source *out) {
     if (q->mode==MD_FS_MOUNT_BINFMT) {
         if (q->flags&~MD_FS_MOUNT_FLAGS) return -EOPNOTSUPP;
         if (q->value_size && (q->value_size!=1 || *(const char *)q->value)) return -EINVAL;
         int parent=md_fs_private_mounts_parent(fs->store);
         if (parent<0) return parent;
         struct md_mount_source s={.fd=-1,.backing=MD_MOUNT_PROVIDER,
-            .policy=md_fs_mount_flags(q->flags)|MD_MOUNT_NOSUID|MD_MOUNT_NODEV|MD_MOUNT_NOEXEC};
-        int error=md_binfmt_mount(fs->binfmt,parent,fs->store->identity,&s.provider);
+            .policy=MD_MOUNT_NOSUID|MD_MOUNT_NODEV|MD_MOUNT_NOEXEC};
+        int error=md_binfmt_mount(fs->binfmt,parent,fs->store->identity,q->flags&MS_RDONLY,&s.provider);
         close(parent);
         if (!error) {
             s.fd=openat(md_provider_tree_root(s.provider),".",O_PATH|O_DIRECTORY|O_CLOEXEC);
@@ -93,27 +112,28 @@ int md_mount_source_create(struct md_filesystem *fs,const struct md_fs_request *
     }
     if (q->mode==MD_FS_MOUNT_TMPFS || q->mode==MD_FS_MOUNT_RAMFS) return md_fs_mount_temporary(fs,q,out);
     if (q->mode==MD_FS_MOUNT_OVERLAY) return md_fs_mount_overlay(fs,q,out);
-    if (q->mode==MD_FS_MOUNT_SYSFS) return sysfs_source(fs,q,out);
-    if (q->mode==MD_FS_MOUNT_MQUEUE) return mqueue_source(fs,q,out);
+    if (q->mode==MD_FS_MOUNT_SYSFS) return sysfs_source(fs,q,scope->network,out);
+    if (q->mode==MD_FS_MOUNT_MQUEUE) return mqueue_source(fs,q,scope->ipc,out);
     if (q->mode==MD_FS_MOUNT_FUSE) return md_fuse_view_source(fs,q,out);
     int devpts=q->mode==MD_FS_MOUNT_DEVPTS;
     int cgroup=q->mode==MD_FS_MOUNT_CGROUP || q->mode==MD_FS_MOUNT_CGROUP2;
     if (!devpts && !cgroup && q->mode!=MD_FS_MOUNT_PROC) return -ENODEV;
     if (q->flags&~MD_FS_MOUNT_FLAGS) return -ENOTSUP;
-    struct md_pid_namespace *pid=fs->actor ? md_pid_identity_namespace(fs->actor->pid) : NULL;
+    struct md_pid_namespace *pid=scope->pid;
     if (!devpts && !cgroup && !md_identity_capable_in(fs->store->identity,md_pid_namespace_owner(pid),CAP_SYS_ADMIN)) return -EPERM;
-    if (cgroup && (!fs->actor || !fs->actor->cgroup)) return -EOPNOTSUPP;
+    if (cgroup && !scope->cgroup) return -EOPNOTSUPP;
     if (cgroup && !md_identity_capable_in(fs->store->identity,
-            md_cgroup_namespace_owner(fs->actor->cgroup_namespace),CAP_SYS_ADMIN)) return -EPERM;
+            md_cgroup_namespace_owner(scope->cgroup_namespace),CAP_SYS_ADMIN)) return -EPERM;
     struct md_mount_source s={.fd=-1,
         .backing=devpts ? MD_MOUNT_DEVPTS : cgroup ? MD_MOUNT_CGROUP : MD_MOUNT_PROC,
-        .policy=md_fs_mount_flags(q->flags)|MD_MOUNT_NOSUID|MD_MOUNT_NOEXEC|(devpts ? 0 : MD_MOUNT_NODEV)};
+        .policy=MD_MOUNT_NOSUID|MD_MOUNT_NOEXEC|(devpts ? 0 : MD_MOUNT_NODEV)};
+    if (cgroup && (q->flags&MS_RDONLY)) s.policy|=MD_MOUNT_READONLY;
     if (devpts || cgroup) {
         int parent=md_fs_private_mounts_parent(fs->store);
         if (parent<0) return parent;
         if (devpts) s.devpts=md_devpts_new(parent,q->value_size ? q->value : NULL,fs->store->identity);
-        else s.cgroup=md_cgroup_mount(fs->actor->cgroup,parent,q->mode==MD_FS_MOUNT_CGROUP,fs->store->identity,
-            fs->actor->cgroup_namespace,q->value_size ? q->value : NULL);
+        else s.cgroup=md_cgroup_mount(scope->cgroup,parent,q->mode==MD_FS_MOUNT_CGROUP,fs->store->identity,
+            scope->cgroup_namespace,q->value_size ? q->value : NULL);
         int error=errno; close(parent); errno=error;
         if ((devpts && !s.devpts) || (cgroup && !s.cgroup)) return -errno;
         if (devpts) {
@@ -132,7 +152,7 @@ int md_mount_source_create(struct md_filesystem *fs,const struct md_fs_request *
         if (r) { md_mount_source_close(&s); return r; }
     }
     s.fd=devpts ? openat(md_devpts_root(s.devpts),".",O_PATH|O_DIRECTORY|O_CLOEXEC)
-        : cgroup ? md_cgroup_open_root(s.cgroup,fs->actor->cgroup_namespace)
+        : cgroup ? md_cgroup_open_root(s.cgroup,scope->cgroup_namespace)
         : openat(md_provider_tree_root(s.provider),".",O_PATH|O_DIRECTORY|O_CLOEXEC);
     if (s.fd<0) { int r=-errno; md_mount_source_close(&s); return r; }
     *out=s; return 0;

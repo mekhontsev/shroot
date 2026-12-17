@@ -6,7 +6,7 @@
 /* Namespace resource bound, shared by placement, copies and graph transport.
  * Slots have stable addresses; detached slots recycle only after their leases end. */
 #define MD_FS_MOUNTS_MAX 4096
-#include "attachment_option.h"
+#include "launch_options.h"
 struct md_fs_attachment { const char *source, *target; unsigned flags; };
 /* Explicit native files/directories or read-only inode stores, scoped to one launch. No mount syscall, identity
  * change, source creation or persisted configuration is performed here.
@@ -46,11 +46,8 @@ int md_fs_slot_info(struct md_filesystem *,const struct md_fs_anchor *,struct md
  * Hold its table turn throughout. -EREMOTE requires task-affine resolution. */
 int md_fs_slot_stat(struct md_filesystem *,const struct md_fs_anchor *,struct stat *,const char *proc_path);
 int md_fs_base_mount(struct md_filesystem *, int shared_memory, uint64_t *guest);
-int md_fs_mount_change(struct md_filesystem *, struct md_guest_domain *, const struct md_fs_request *);
 void md_fs_mount_execute(struct md_filesystem *,const struct md_fs_request *,
     struct md_fs_result *,const struct md_fs_output *);
-void md_fs_open_tree(struct md_filesystem *,const struct md_fs_request *,
-        struct md_fs_result *,const struct md_fs_output *);
 /* Dispatches the composed view; the ordinary inode engine remains the backend. */
 void md_fs_mounts_execute(struct md_filesystem *, const struct md_fs_request *,
         struct md_fs_result *, const struct md_fs_output *);

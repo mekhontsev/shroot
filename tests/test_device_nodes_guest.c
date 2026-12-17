@@ -125,6 +125,7 @@ int test_device_nodes_guest(void) {
     close(zero);
     assert(!mknod("full",S_IFCHR|0666,makedev(1,7)));
     int full=open("full",O_RDWR|O_NOFOLLOW); assert(full>=0);
+    int full_path=open("full",O_PATH|O_CLOEXEC); assert(full_path>=0);
     struct stat full_st;
     assert(!stat("full",&full_st)); same(full,&full_st); full_io(full);
     int full_copy=dup(full); assert(full_copy>=0); full_io(full_copy); close(full_copy);
@@ -134,6 +135,8 @@ int test_device_nodes_guest(void) {
     full_transfer(full,&full_st);
     assert(!fchmod(full,0600)); assert(!stat("full-alias",&full_st)); same(full,&full_st);
     assert(!unlink("full")); full_io(full);
+    same(full_path,&full_st);
+    close(full_path);
     int canonical=open("/dev/full",O_RDWR|O_NOFOLLOW); assert(canonical>=0);
     full_io(canonical); close(canonical);
     assert(!mknod("unknown",S_IFCHR|0600,makedev(240,123)));

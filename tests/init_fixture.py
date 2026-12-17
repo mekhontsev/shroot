@@ -1,6 +1,5 @@
 """Private API filesystems and a real console for userspace init tests."""
 import shlex
-import json
 from pathlib import Path
 import subprocess
 import threading
@@ -95,11 +94,8 @@ def prepare_init(system=None):
 
 def stop_init_launch(suite, store, label):
     """Cancel only this fixture's registered tree, including detached services."""
-    records = suite.command(suite.image_command('launches', store), quiet=True)
-    owned = [item for line in records.splitlines() if line.strip()
-             for item in [json.loads(line)] if item['label'] == label]
-    assert len(owned) <= 1, owned
-    for launch in owned:
+    launch = suite.fixture_launch(store, label)
+    if launch is not None:
         suite.command(suite.image_command('stop', store, launch['launchId']))
 
 

@@ -19,6 +19,8 @@ struct ip6_addr;
 struct eth_addr;
 enum { MD_LWIP_ARP_GET, MD_LWIP_ARP_SET, MD_LWIP_ARP_DELETE };
 int md_lwip_arp(struct netif *,const struct ip4_addr *,struct eth_addr *,unsigned,int *);
+/* The next absolute sys_now tick wraps; compare only for equality. */
+int md_lwip_timer_due(uint32_t *);
 void md_lwip_neighbor6_forget(struct netif *,const struct ip6_addr *);
 struct md_lwip_context {
     void *modules[MD_LWIP_MODULE_COUNT];

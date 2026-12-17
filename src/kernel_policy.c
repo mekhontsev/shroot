@@ -1,4 +1,5 @@
 #include "kernel_policy.h"
+#include "procfs_view.h"
 #include "namespace_identity.h"
 #include "guest_identity.h"
 #include "fs_anchor.h"
@@ -7,9 +8,7 @@
 #include <errno.h>
 #include <linux/magic.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 
 struct md_kernel_policy {
@@ -50,7 +49,7 @@ static void release(void *context) {
 static int metadata(void *context,struct stat *st) {
     struct policy_file *f=context;
     *st=(struct stat){.st_dev=UINT32_C(0xfff90000),.st_ino=f->policy->inode+f->index,
-        .st_mode=S_IFREG|0644,.st_nlink=1,.st_blksize=4096}; return 0;
+        .st_mode=S_IFREG|0644,.st_nlink=1,.st_blksize=MD_PROC_INODE_BLKSIZE}; return 0;
 }
 static int access_mode(void *context,const struct md_identity *id,unsigned mode) {
     struct policy_file *f=context;
@@ -62,13 +61,8 @@ static int access_mode(void *context,const struct md_identity *id,unsigned mode)
 }
 static long read_value(void *context,const struct md_control_actor *actor,void *out,size_t size,int64_t offset) {
     (void)actor; struct policy_file *f=context;
-    if (offset<0) return -EINVAL;
-    char text[32];
-    int length=snprintf(text,sizeof(text),"%u\n",atomic_load_explicit(&f->policy->values[f->index],memory_order_relaxed));
-    if ((uint64_t)offset>=(unsigned)length) return 0;
-    size_t count=(size_t)length-(size_t)offset;
-    if (count>size) count=size;
-    memcpy(out,text+offset,count); return (long)count;
+    uint32_t value=atomic_load_explicit(&f->policy->values[f->index],memory_order_relaxed);
+    return md_sysctl_read_uint(value,out,size,offset);
 }
 static long write_value(void *context,const struct md_control_actor *actor,const void *data,size_t size,int64_t offset) {
     struct policy_file *f=context;

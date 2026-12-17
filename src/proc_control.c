@@ -4,7 +4,10 @@
 #include "descriptor_capture.h"
 #include "fd_capture.h"
 #include "file_metadata.h"
+#include "file_calls.h"
+#include "fs_path_call.h"
 #include "proc_file.h"
+#include "proc_sysctl.h"
 #include "fd_filter.h"
 #include "descriptor_calls.h"
 #include "adapter_buffer.h"
@@ -12,6 +15,7 @@
 #include "interception.h"
 #include "linux_abi.h"
 #include "raw.h"
+#include "path_number.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -21,7 +25,6 @@
 #include <sys/sysmacros.h>
 #include "statx_abi.h"
 #include <linux/magic.h>
-#include <linux/nsfs.h>
 
 long md_proc_control_known(int fd) {
 #ifdef MD_USE_LIBC
@@ -46,45 +49,47 @@ static long control_request(void *memory,unsigned operation,int process,unsigned
     (void)view; (void)interface; (void)publish; return -ENOTSUP;
 #endif
 }
-static long control_open(unsigned operation,int process,int selector,int flags,uint64_t view,const char *interface) {
+static long control_dispatch(unsigned operation,int process,unsigned selector,unsigned flags,uint64_t view,const char *interface) {
+    int publish=1;
+    if (operation==MD_PROC_FILE_NAMESPACE_QUERY) {
+        publish=md_proc_namespace_returns_fd(selector);
+        flags=publish ? O_CLOEXEC : 0;
+    }
 #ifndef MD_USE_LIBC
     long memory=md_adapter_buffer_take();
     if (memory<0) return memory;
-    long fd=control_request((void *)memory,operation,process,(unsigned)selector,(unsigned)flags,view,interface,1);
+    long result=control_request((void *)memory,operation,process,selector,flags,view,interface,publish);
     long released=md_adapter_buffer_release();
-    if (released<0) { if (fd>=0) RAW1(close,fd); return released; }
-    return fd;
+    if (released<0) { if (publish && result>=0) RAW1(close,result); return released; }
+    return result;
 #else
-    return control_request(NULL,operation,process,(unsigned)selector,(unsigned)flags,view,interface,1);
+    return control_request(NULL,operation,process,selector,flags,view,interface,publish);
 #endif
 }
 long md_proc_control_pidfd(void *memory,int fd,unsigned command) {
     return control_request(memory,MD_PROC_FILE_PIDFD_NAMESPACE,fd,command,O_CLOEXEC,0,NULL,1);
 }
 long md_proc_control_open(const struct md_proc_path *ref, int flags, uint64_t view) {
-    enum md_proc_kind kind=ref->kind==MD_PROC_FOREIGN ? ref->foreign_kind : ref->kind;
-    return control_open(MD_PROC_FILE_OPEN,ref->process,kind,flags,view,
+    enum md_proc_kind kind=md_proc_target_kind(ref);
+    return control_dispatch(MD_PROC_FILE_OPEN,ref->process,kind,flags,view,
         md_proc_network_interface(kind) ? ref->interface : NULL);
 }
 long md_proc_control_reopen(int process, int fd, int flags) {
-    return control_open(MD_PROC_FILE_REOPEN,process,fd,flags,0,NULL);
+    return control_dispatch(MD_PROC_FILE_REOPEN,process,fd,flags,0,NULL);
 }
 long md_proc_control_link_metadata(const struct md_proc_path *ref,long nr,const unsigned long *a,uint64_t mount) {
 #ifdef MD_USE_LIBC
     (void)ref; (void)nr; (void)a; (void)mount; return -ENOTSUP;
 #else
     int process=ref->process, fd=ref->descriptor;
-    enum md_proc_kind kind=ref->kind==MD_PROC_FOREIGN ? ref->foreign_kind : ref->kind;
+    enum md_proc_kind kind=md_proc_target_kind(ref);
     struct md_proc_metadata_request query={.process=process,.descriptor=fd,.kind=kind,.effective=1};
     memcpy(query.interface,ref->interface,sizeof(query.interface));
     int access=nr==SYS_faccessat || nr==SYS_faccessat2;
     if (access) {
         if ((unsigned)a[2]&~7U || (nr==SYS_faccessat2 && (unsigned)a[3]&~(MD_AT_EACCESS|AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW))) return -EINVAL;
         query.access=(uint32_t)a[2]; query.effective=nr==SYS_faccessat2 && (a[3]&MD_AT_EACCESS);
-    } else if (nr==SYS_statx) {
-        if (a[2]&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT|AT_STATX_SYNC_TYPE)
-                || (a[2]&AT_STATX_SYNC_TYPE)==AT_STATX_SYNC_TYPE || (a[3]&STATX__RESERVED)) return -EINVAL;
-    } else if (nr==SYS_newfstatat && (a[3]&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT))) return -EINVAL;
+    } else if ((nr==SYS_statx || nr==SYS_newfstatat) && md_fs_stat_flags(nr,a[2],a[3])<0) return -EINVAL;
     query.nofollow=(nr==SYS_newfstatat || nr==SYS_faccessat2) ? !!(a[3]&AT_SYMLINK_NOFOLLOW)
         : nr==SYS_statx ? !!(a[2]&AT_SYMLINK_NOFOLLOW) : 0;
     long memory=md_adapter_buffer_take();
@@ -109,7 +114,7 @@ long md_proc_control_link_metadata(const struct md_proc_path *ref,long nr,const 
         } else if (nr==SYS_readlinkat) {
             if (!namespace) result=kind==MD_PROC_FD ? -EXDEV : kind==MD_PROC_NONE ? -ENOENT : -EINVAL;
             else if (kind==MD_PROC_NONE && !S_ISLNK(st.st_mode)) result=-EINVAL;
-            else if (!a[3]) result=-EINVAL;
+            else if ((int)a[3]<=0) result=-EINVAL;
             /* A namespace opened through a bind mount has a retained pathname,
              * unlike an anonymous /proc/PID/ns handle. Resolve it in the VFS. */
             else if (metadata.value.mount_id) result=-EXDEV;
@@ -117,9 +122,7 @@ long md_proc_control_link_metadata(const struct md_proc_path *ref,long nr,const 
                 char label[64]; md_copy(label,sizeof(label),md_proc_file_namespace_name(metadata.kind));
                 md_append(label,sizeof(label),":["); md_decimal(label+md_length(label),st.st_ino);
                 md_append(label,sizeof(label),"]");
-                size_t length=md_length(label); if (length>a[3]) length=a[3];
-                result=md_write_memory((void *)a[2],label,length);
-                if (!result) result=(long)length;
+                result=md_file_link_result((void *)a[2],a[3],label,md_length(label));
             }
         }
         else if (nr==SYS_fchdir && md_proc_file_directory(metadata.kind)) result=RAW1(fchdir,fd);
@@ -159,7 +162,7 @@ long md_proc_control_call(long nr, const unsigned long *a, int kind) {
     }
     if (nr==SYS_ioctl) {
         if (!md_proc_file_namespace((enum md_proc_file_kind)kind)) {
-            struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_CONTROL_IOCTL_LAYOUT,0);
+            struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_CONTROL_IOCTL_LAYOUT,0,0);
             if (!input.buffer) return input.value;
             long memory=(long)input.buffer,result=input.value;
             struct md_control_ioctl layout={0};
@@ -217,14 +220,9 @@ long md_proc_control_call(long nr, const unsigned long *a, int kind) {
             }
             return md_adapter_buffer_finish(0,result);
         }
-        long memory=md_adapter_buffer_take();
-        if (memory<0) return memory;
-        int publish=a[1]==NS_GET_USERNS || a[1]==NS_GET_PARENT;
-        long value=control_request((void *)memory,MD_PROC_FILE_NAMESPACE_QUERY,(int)a[0],
-            (unsigned)a[1],publish ? O_CLOEXEC : 0,0,NULL,publish);
-        long released=md_adapter_buffer_release();
-        if (released<0) { if (publish && value>=0) RAW1(close,value); return released; }
-        if (value>=0 && a[1]==NS_GET_OWNER_UID) {
+        unsigned command=(unsigned)a[1];
+        long value=control_dispatch(MD_PROC_FILE_NAMESPACE_QUERY,(int)a[0],command,0,0,NULL);
+        if (value>=0 && command==NS_GET_OWNER_UID) {
             uint32_t uid=(uint32_t)value;
             return md_write_memory((void *)a[2],&uid,sizeof(uid));
         }
@@ -282,7 +280,7 @@ long md_proc_control_call(long nr, const unsigned long *a, int kind) {
     }
     struct iovec vectors[MD_PROC_IO_VECTORS]; unsigned count=1;
     if (spec.seek || spec.command) count=0;
-    else if (!vector) vectors[0]=(struct iovec){(void *)a[1],a[2]};
+    else if (!vector) vectors[0]=(struct iovec){(void *)a[1],md_proc_io_length(&spec,a[2])};
     else {
         if (a[2]>MD_PROC_IO_VECTORS) return -EINVAL;
         count=(unsigned)a[2];
@@ -312,13 +310,14 @@ long md_proc_control_call(long nr, const unsigned long *a, int kind) {
         memory=md_adapter_buffer_take();
         if (memory<0) return memory;
     } else {
-        struct md_adapter_input input=md_adapter_buffer_start(total);
+        struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_PROC_START,total,0);
         if (!input.buffer) return input.value;
         memory=(long)input.buffer; result=input.value;
     }
     size_t copied=0;
+    size_t prefix=sysctl && writing ? md_proc_sysctl_input(kind,total) : total;
     if (writing) for (unsigned i=0;i<count;++i) {
-        if (!sysctl) {
+        if (prefix==total) {
             size_t length=vectors[i].iov_len;
             if (control && length>MD_CONTROL_IO_MAX-copied) length=MD_CONTROL_IO_MAX-copied;
             result=md_read_memory((char *)memory+copied,vectors[i].iov_base,length);
@@ -326,15 +325,14 @@ long md_proc_control_call(long nr, const unsigned long *a, int kind) {
             copied+=length;
             if (control && copied==MD_CONTROL_IO_MAX) break;
         } else {
-            /* The string handler uses at most 64 bytes, but Linux validates
-             * every input vector before publishing a truncated sysctl value. */
+            /* Validate every input vector before publishing a bounded value. */
             char chunk[512];
             for (size_t offset=0;offset<vectors[i].iov_len;) {
                 size_t size=vectors[i].iov_len-offset;
                 if (size>sizeof(chunk)) size=sizeof(chunk);
                 result=md_read_memory(chunk,(char *)vectors[i].iov_base+offset,size);
                 if (result) break;
-                size_t retained=copied<64 ? 64-copied : 0;
+                size_t retained=copied<prefix ? prefix-copied : 0;
                 if (retained>size) retained=size;
                 if (retained) memcpy((char *)memory+copied,chunk,retained);
                 copied+=size; offset+=size;

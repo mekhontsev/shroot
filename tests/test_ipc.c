@@ -224,7 +224,7 @@ static void local(const char *directory) {
 }
 static int shared(const char *key, int create) {
     int fd = shm_open(key, O_RDWR | (create ? O_CREAT | O_EXCL : 0), 0600);
-    CHECK(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
     if (create) CHECK(!ftruncate(fd, 4096));
     return fd;
 }

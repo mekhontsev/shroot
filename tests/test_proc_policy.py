@@ -699,19 +699,16 @@ def main():
                               'done; echo PSI=$available'])
         psi = '1' if 'PSI=1' in host else '0'
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '90', '--',
-                               '/usr/bin/env', 'MD_TEST_PSI=' + psi,
-                               '/usr/bin/python3', target + '/test.py', '--guest-namespace'], timeout=110)
+        with suite.guest_directories(prefix, target):
+            suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '90', '--',
+                                   '/usr/bin/env', 'MD_TEST_PSI=' + psi,
+                                   '/usr/bin/python3', target + '/test.py', '--guest-namespace'], timeout=110)
         suite.report['passed'] = True
     finally:
         try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
+            suite.command(['rm', '-rf', suite.base])
         finally:
-            try:
-                suite.command(['rm', '-rf', suite.base])
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 if __name__ == '__main__':

@@ -3,7 +3,6 @@
 #include "fuse_mapping.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -52,7 +51,7 @@ int md_fuse_mapping_publish(struct md_fuse_mapping **owner,int directory,int ima
         m->writer=(int)md_host_temporary(directory,".",0700);
         if (m->writer<0) error=m->writer;
         if (!error) {
-            char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",m->writer);
+            char path[64]; md_descriptor_path(path,0,m->writer);
             m->reader=open(path,O_RDONLY|O_CLOEXEC);
             if (m->reader<0) error=-errno;
         }
@@ -71,6 +70,10 @@ int md_fuse_mapping_publish(struct md_fuse_mapping **owner,int directory,int ima
     }
     if (error) { if (!*owner) md_fuse_mapping_destroy(m); return error; }
     *owner=m;
+    return md_fuse_mapping_reader(m);
+}
+int md_fuse_mapping_reader(struct md_fuse_mapping *m) {
+    if (m->error) return m->error;
     int fd=fcntl(m->reader,F_DUPFD_CLOEXEC,3);
     return fd<0 ? -errno : fd;
 }

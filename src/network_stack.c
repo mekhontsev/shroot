@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "network_stack_internal.h"
+#include "event_signal.h"
 #include "network_tun.h"
 #include "network_ethernet.h"
 #include "network_neighbor.h"
@@ -7,6 +8,7 @@
 #include <linux/if_arp.h>
 #include <linux/sockios.h>
 #include "lwip/ethip6.h"
+#include "lwip/igmp.h"
 #include "lwip/nd6.h"
 #include "lwip/ip.h"
 #include "lwip/timeouts.h"
@@ -22,10 +24,9 @@
 
 struct md_stack_packet {
     struct md_stack_packet *next;
+    struct pbuf *buffer;
     unsigned index;
     uint64_t policy;
-    size_t size;
-    unsigned char data[];
 };
 int md_stack_error(err_t e) {
     switch(e) {
@@ -80,14 +81,21 @@ int md_network_stack_send_ip(struct md_network_namespace *n,unsigned index,const
     md_stack_arm(n->stack); md_lwip_leave(previous); return md_stack_error(error);
 }
 void md_stack_arm(struct md_network_stack *s) {
-    u32_t delay=sys_timeouts_sleeptime();
+    /* A pending expiration also owns its deadline until timer_ready
+     * consumes it. Packet traffic must not keep rearming a due timer. */
+    uint32_t due=0;
+    int armed=md_lwip_timer_due(&due);
+    if(armed==s->timer_armed && (!armed || due==s->timer_due)) return;
     struct itimerspec timer={0};
-    if(delay!=SYS_TIMEOUTS_SLEEPTIME_INFINITE) {
+    if(armed) {
+        u32_t delay=sys_timeouts_sleeptime();
         timer.it_value.tv_sec=delay/1000;
         timer.it_value.tv_nsec=(delay%1000)*1000000L;
         if(!delay) timer.it_value.tv_nsec=1;
     }
-    timerfd_settime(s->timer,0,&timer,NULL);
+    int result;
+    do { result=timerfd_settime(s->timer,0,&timer,NULL); } while(result<0 && errno==EINTR);
+    if(!result) { s->timer_armed=armed; s->timer_due=due; }
 }
 static err_t output(struct netif *netif,struct pbuf *p) {
     struct md_stack_interface *i=netif->state;
@@ -97,11 +105,12 @@ static err_t output(struct netif *netif,struct pbuf *p) {
     if(i->ethernet && i->noarp && p->tot_len>=14 && pbuf_get_at(p,12)==0x08 && pbuf_get_at(p,13)==0x06)
         return ERR_OK;
     if(md_stack_packet_output(i,p)) return ERR_RTE;
-    void *data=malloc(p->tot_len); if(!data) return ERR_MEM;
-    pbuf_copy_partial(p,data,p->tot_len,0);
-    int error=i->ethernet ? md_network_ethernet_transmit(n,link,NULL,data,p->tot_len)
-        : md_network_tun_output(n,i->index,data,p->tot_len);
-    free(data); return error ? ERR_IF : ERR_OK;
+    struct md_stack_view view;
+    err_t status=md_stack_packet_view(p,0,p->tot_len,&view);
+    if(status) return status;
+    int error=i->ethernet ? md_network_ethernet_transmit(n,link,NULL,view.data,p->tot_len)
+        : md_network_tun_output(n,i->index,view.data,p->tot_len);
+    free(view.copy); return error ? ERR_IF : ERR_OK;
 }
 static err_t output4(struct netif *n,struct pbuf *p,const ip4_addr_t *a) { (void)a; return output(n,p); }
 static err_t output6(struct netif *n,struct pbuf *p,const ip6_addr_t *a) { (void)a; return output(n,p); }
@@ -190,61 +199,123 @@ void md_network_stack_changed(struct md_network_namespace *n) {
             *at=i->next; netif_remove(&i->netif); free(i);
         } else { synchronize(i,link); at=&i->next; }
     }
-    for(unsigned k=0;k<n->count;++k) {
-        struct md_network_interface *link=&n->links[k];
-        if((link->kind!=MD_LINK_TUN && link->kind!=MD_LINK_TAP && link->kind!=MD_LINK_BRIDGE
-                && link->kind!=MD_LINK_VETH && link->kind!=MD_LINK_VXLAN) || md_stack_interface(s,link->info.index)) continue;
-        struct md_stack_interface *i=calloc(1,sizeof(*i)); if(!i) continue;
-        i->owner=s; i->index=link->info.index; i->policy=link->policy_id; i->ethernet=link->kind!=MD_LINK_TUN;
-        if(!netif_add(&i->netif,NULL,NULL,NULL,i,init_interface,i->ethernet ? ethernet_input : ip_input)) { free(i); continue; }
-        i->next=s->interfaces; s->interfaces=i; synchronize(i,link);
-    }
     if(s->interfaces) netif_set_default(&s->interfaces->netif);
     md_stack_channels_changed(s);
     md_stack_arm(s); md_lwip_leave(previous);
 }
-static void ready(void *context,uint32_t events) {
+static void timer_ready(void *context,uint32_t events) {
     (void)events; struct md_network_stack *s=context;
     uint64_t value;
-    while(read(s->event,&value,sizeof(value))>0) {}
-    while(read(s->timer,&value,sizeof(value))>0) {}
+    ssize_t bytes;
+    do { bytes=read(s->timer,&value,sizeof(value)); } while(bytes<0 && errno==EINTR);
+    if(bytes!=sizeof(value)) return; /* Another callback may have rearmed the timer. */
+    s->timer_armed=0;
+    struct md_lwip_context *previous=md_lwip_enter(s->context);
+    sys_check_timeouts(); md_stack_arm(s); md_lwip_leave(previous);
+}
+static void packets_ready(void *context,uint32_t events) {
+    (void)events; struct md_network_stack *s=context;
+    md_event_acknowledge(s->event);
     struct md_lwip_context *previous=md_lwip_enter(s->context);
     for(unsigned budget=0;s->head && budget<64;++budget) {
         struct md_stack_packet *packet=s->head;
-        s->head=packet->next; s->bytes-=packet->size; --s->packets;
+        struct pbuf *p=packet->buffer;
+        s->head=packet->next; s->bytes-=p->tot_len; --s->packets;
         if(!s->head) s->tail=&s->head;
         struct md_stack_interface *i=md_stack_interface(s,packet->index);
-        if(i && i->policy==packet->policy) {
-            struct pbuf *p=pbuf_alloc(PBUF_RAW,(u16_t)packet->size,PBUF_RAM);
-            if(p) {
-                pbuf_take(p,packet->data,(u16_t)packet->size);
-                if(i->netif.input(p,&i->netif)!=ERR_OK) pbuf_free(p);
-            }
-        }
+        if(!i || i->policy!=packet->policy || i->netif.input(p,&i->netif)!=ERR_OK) pbuf_free(p);
         free(packet);
     }
-    if(s->head) { value=1; ssize_t ignored=write(s->event,&value,sizeof(value)); (void)ignored; }
+    if(s->head) md_event_signal(s->event);
     sys_check_timeouts(); md_stack_arm(s); md_lwip_leave(previous);
 }
-int md_network_stack_prepare(struct md_network_namespace *n) {
-    if(n->stack) return 0;
+static void destroy_stack(struct md_network_stack *s) {
+    md_network_event_remove(s->event_source); md_network_event_remove(s->timer_source);
+    md_stack_channels_retire(s);
+    struct md_lwip_context *previous=md_lwip_enter(s->context);
+    while(s->head) { struct md_stack_packet *p=s->head; s->head=p->next; pbuf_free(p->buffer); free(p); }
+    md_lwip_leave(previous);
+    while(s->interfaces) { struct md_stack_interface *i=s->interfaces; s->interfaces=i->next; free(i); }
+    md_lwip_context_free(s->context);
+    if(s->event>=0) close(s->event);
+    if(s->timer>=0) close(s->timer);
+    free(s);
+}
+void md_network_stack_retire(struct md_network_namespace *n) {
+    if(!n->stack) return;
+    destroy_stack(n->stack);
+    n->stack=NULL;
+    atomic_store_explicit(&n->packet_enabled,0,memory_order_release);
+}
+static int new_stack(struct md_network_namespace *n,struct md_network_stack **out) {
     struct md_network_stack *s=calloc(1,sizeof(*s)); if(!s) return -ENOMEM;
     s->space=n; s->tail=&s->head; s->timer=s->event=-1;
     s->context=md_lwip_context_new();
-    int error=s->context ? 0 : -ENOMEM;
+    int error=s->context ? 0 : -errno;
     if(!error) {
         s->context->gateway4=gateway4; s->context->gateway6=gateway6;
         s->context->input=md_stack_packet_input;
         s->event=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
-        s->timer=timerfd_create(CLOCK_MONOTONIC,TFD_NONBLOCK|TFD_CLOEXEC);
-        if(s->event<0 || s->timer<0) error=-errno;
+        if(s->event<0) error=-errno;
     }
-    if(!error) error=md_network_event_add(n->fabric,s->event,EPOLLIN,ready,s,&s->event_source);
-    if(!error) error=md_network_event_add(n->fabric,s->timer,EPOLLIN,ready,s,&s->timer_source);
-    n->stack=s;
-    if(error) { md_network_stack_retire(n); return error; }
-    atomic_store_explicit(&n->packet_enabled,1,memory_order_release);
-    md_network_stack_changed(n); return 0;
+    if(!error) {
+        s->timer=timerfd_create(CLOCK_MONOTONIC,TFD_NONBLOCK|TFD_CLOEXEC);
+        if(s->timer<0) error=-errno;
+    }
+    if(!error) error=md_network_event_add(n->fabric,s->event,EPOLLIN,packets_ready,s,&s->event_source);
+    if(!error) error=md_network_event_add(n->fabric,s->timer,EPOLLIN,timer_ready,s,&s->timer_source);
+    if(error) { destroy_stack(s); return error; }
+    *out=s; return 0;
+}
+void md_network_stack_finish(struct md_network_stack_update *update,int commit) {
+    struct md_network_stack *s=update->stack;
+    if(!s) return;
+    update->stack=NULL;
+    if(!s->space->stack) {
+        if(!commit) { destroy_stack(s); return; }
+        s->space->stack=s;
+        atomic_store_explicit(&s->space->packet_enabled,1,memory_order_release);
+    } else if(!commit) {
+        struct md_lwip_context *previous=md_lwip_enter(s->context);
+        while(s->interfaces!=update->previous) {
+            struct md_stack_interface *i=s->interfaces;
+            s->interfaces=i->next; netif_remove(&i->netif); free(i);
+        }
+        md_lwip_leave(previous);
+    }
+}
+int md_network_stack_prepare(struct md_network_namespace *n,unsigned first,struct md_network_stack_update *update) {
+    *update=(struct md_network_stack_update){0};
+    struct md_network_stack *s=n->stack;
+    if(!s) {
+        while(first<n->count && n->links[first].kind!=MD_LINK_TUN && n->links[first].kind!=MD_LINK_TAP
+                && n->links[first].kind!=MD_LINK_VXLAN) ++first;
+        if(first==n->count) return 0;
+        int error=new_stack(n,&s);
+        if(error) return error;
+        first=0;
+    }
+    /* Registration prepends down interfaces only. Do not apply addresses,
+     * change the default route or retire old channels before publication. */
+    update->stack=s; update->previous=s->interfaces;
+    struct md_lwip_context *previous=md_lwip_enter(s->context);
+    int error=0;
+    for(unsigned k=first;k<n->count;++k) {
+        const struct md_network_interface *link=&n->links[k];
+        if(link->kind==MD_LINK_LOOPBACK || link->kind==MD_LINK_UPLINK) continue;
+        struct md_stack_interface *i=calloc(1,sizeof(*i));
+        if(!i) { error=-ENOMEM; break; }
+        i->owner=s; i->index=link->info.index; i->policy=link->policy_id; i->ethernet=link->kind!=MD_LINK_TUN;
+        if(!netif_add(&i->netif,NULL,NULL,NULL,i,init_interface,i->ethernet ? ethernet_input : ip_input)) {
+            free(i); error=-ENOBUFS; break;
+        }
+        i->next=s->interfaces; s->interfaces=i;
+        /* netif_add ignores igmp_start failure. The all-systems group is mandatory. */
+        if(!netif_igmp_data(&i->netif)) { error=-ENOMEM; break; }
+    }
+    md_lwip_leave(previous);
+    if(error) md_network_stack_finish(update,0);
+    return error;
 }
 int md_network_stack_input(struct md_network_namespace *n,struct md_network_interface *link,const void *data,size_t size) {
     struct md_network_stack *s=n->stack;
@@ -254,12 +325,16 @@ int md_network_stack_input(struct md_network_namespace *n,struct md_network_inte
             && size>=14 && bytes[12]==0x08 && bytes[13]==0x06) return 0;
     if(size>65535) return -EMSGSIZE;
     if(s->packets>=1024 || size>4*1024*1024-s->bytes) return -ENOBUFS;
-    struct md_stack_packet *p=malloc(sizeof(*p)+size); if(!p) return -ENOMEM;
-    *p=(struct md_stack_packet){.size=size,.index=link->info.index,.policy=link->policy_id};
-    memcpy(p->data,data,size);
+    struct md_stack_packet *p=malloc(sizeof(*p)); if(!p) return -ENOMEM;
+    struct md_lwip_context *previous=md_lwip_enter(s->context);
+    struct pbuf *buffer=pbuf_alloc(PBUF_RAW,(u16_t)size,PBUF_RAM);
+    md_lwip_leave(previous);
+    if(!buffer) { free(p); return -ENOMEM; }
+    memcpy(buffer->payload,data,size);
+    *p=(struct md_stack_packet){.buffer=buffer,.index=link->info.index,.policy=link->policy_id};
     int empty=!s->head;
     *s->tail=p; s->tail=&p->next; ++s->packets; s->bytes+=size;
-    if(empty) { uint64_t one=1; ssize_t ignored=write(s->event,&one,sizeof(one)); (void)ignored; }
+    if(empty) md_event_signal(s->event);
     return 0;
 }
 int md_network_stack_arp(struct md_network_namespace *n,unsigned command,struct arpreq *request) {
@@ -309,15 +384,4 @@ void md_network_stack_neighbor_forget(struct md_network_namespace *n,unsigned in
         md_lwip_neighbor6_forget(&i->netif,ip_2_ip6(&address));
     }
     md_stack_arm(n->stack); md_lwip_leave(previous);
-}
-void md_network_stack_retire(struct md_network_namespace *n) {
-    struct md_network_stack *s=n->stack; if(!s) return;
-    md_network_event_remove(s->event_source); md_network_event_remove(s->timer_source);
-    md_stack_channels_retire(s);
-    while(s->head) { struct md_stack_packet *p=s->head; s->head=p->next; free(p); }
-    while(s->interfaces) { struct md_stack_interface *i=s->interfaces; s->interfaces=i->next; free(i); }
-    md_lwip_context_free(s->context);
-    if(s->event>=0) close(s->event);
-    if(s->timer>=0) close(s->timer);
-    free(s); n->stack=NULL;
 }

@@ -26,46 +26,40 @@ def main():
     prefix = suite.guest(args.store, '--user', '0:0')
     if args.diagnostics:
         prefix += ['--diagnostics']
-    created = False
     try:
         suite.upload(args.build / 'libshroot_guest_readiness_guest.so', suite.base + '/readiness')
         suite.chmod('700', suite.base + '/readiness')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        created = True
-        for repetition in range(args.repetitions):
-            for mode in args.mode or MODES:
-                command = [target + '/readiness', '--' + mode]
-                trace = f'trace-{repetition}-{mode}.log'
-                if args.trace:
-                    command = ['/usr/bin/strace', '-f', '-qq', '-o', target + '/' + trace] + command
-                try:
-                    output = suite.command(prefix + ['--statistics', '--bind', suite.base, target, '--deadline-seconds', '20',
-                                                     '--'] + command, timeout=35, expected=0)
-                finally:
+        with suite.guest_directories(prefix, target):
+            for repetition in range(args.repetitions):
+                for mode in args.mode or MODES:
+                    command = [target + '/readiness', '--' + mode]
+                    trace = f'trace-{repetition}-{mode}.log'
                     if args.trace:
-                        path = suite.base + '/' + trace
-                        found = suite.command([suite.executor.shell, '-c',
-                                               '[ ! -f "$1" ] || printf %s "$1"', 'fixture', path], quiet=True)
-                        if found:
-                            artifact = args.build / ('epoll-' + suite.report['id'] + '-' + trace)
-                            suite.download(path, artifact)
-                            suite.report.setdefault('traces', []).append(str(artifact))
-                assert ('PASS poll sandbox' if mode.startswith('poll-sandbox') else 'PASS mixed epoll') in output
-                if mode in ('mixed', 'filtered', 'shared', 'shared-filtered') and args.machine_entry is not False and not args.trace:
-                    stops = re.search(r'MD_EXECUTION_STOP reason=wait calls=(\d+)', output)
-                    assert not stops or int(stops[1]) < 128, output
-                    completed = re.search(r'MD_EXECUTION taskEntries=\d+ completed=(\d+)', output)
-                    assert completed and int(completed[1]) >= 1024, output
+                        command = ['/usr/bin/strace', '-f', '-qq', '-o', target + '/' + trace] + command
+                    try:
+                        output = suite.command(prefix + ['--statistics', '--bind', suite.base, target, '--deadline-seconds', '20',
+                                                         '--'] + command, timeout=35, expected=0)
+                    finally:
+                        if args.trace:
+                            path = suite.base + '/' + trace
+                            found = suite.command([suite.executor.shell, '-c',
+                                                   '[ ! -f "$1" ] || printf %s "$1"', 'fixture', path], quiet=True)
+                            if found:
+                                artifact = args.build / ('epoll-' + suite.report['id'] + '-' + trace)
+                                suite.download(path, artifact)
+                                suite.report.setdefault('traces', []).append(str(artifact))
+                    assert ('PASS poll sandbox' if mode.startswith('poll-sandbox') else 'PASS mixed epoll') in output
+                    if mode in ('mixed', 'filtered', 'shared', 'shared-filtered') and args.machine_entry is not False and not args.trace:
+                        stops = re.search(r'MD_EXECUTION_STOP reason=wait calls=(\d+)', output)
+                        assert not stops or int(stops[1]) < 128, output
+                        completed = re.search(r'MD_EXECUTION taskEntries=\d+ completed=(\d+)', output)
+                        assert completed and int(completed[1]) >= 1024, output
         suite.report['passed'] = True
     finally:
         try:
-            if created:
-                suite.command(prefix + ['--', '/bin/rmdir', target])
+            suite.command(['rm', '-rf', '--', suite.base], quiet=True)
         finally:
-            try:
-                suite.command(['rm', '-rf', '--', suite.base], quiet=True)
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 if __name__ == '__main__':

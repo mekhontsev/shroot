@@ -1,6 +1,7 @@
 #ifndef MD_FILE_OPEN_H
 #define MD_FILE_OPEN_H
 #include "linux_abi.h"
+#include "fd_identity.h"
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -38,15 +39,25 @@ struct md_open_completion {
     uint64_t device;
     unsigned mode; /* Pinned type for deferred opens and native plans. */
     /* MD_OPEN_PLAN only: identity verified on the returned O_PATH pin. */
-    uint64_t backing_device, backing_inode;
+    struct md_fd_identity backing;
     /* Worker-local membership proof, retained only with the opened identity.
      * Attributes and catalogue promotion remain live observations. */
     unsigned native_leaf;
     /* Worker-local, stable catalogue dentry selected by this open. */
     uint64_t dentry;
 };
+static inline struct md_open_completion md_open_plan(const struct stat *physical) {
+    return (struct md_open_completion){.kind=MD_OPEN_PLAN,.mode=physical->st_mode&S_IFMT,
+        .backing=md_fd_identity(physical)};
+}
+int md_open_plan_pin(int fd,const struct stat *physical,struct md_open_completion *);
 int md_open_device(unsigned mode, uint64_t device, int flags, int caller, struct md_open_completion *);
 int md_open_caller_pin(int fd,unsigned mode,struct md_open_completion *);
+/* A controlling terminal belongs to the opener's session. Even a successful
+ * append open in a worker does not imply its PTY description is transferable. */
+static inline int md_open_pty_in_caller(unsigned flags) {
+    return !(flags&O_PATH) && (!(flags&O_NOCTTY) || (flags&O_APPEND));
+}
 /* Enumerate the portable character endpoints; zero marks the end. The returned
  * absolute name and device number also seed launch-private guest metadata. */
 int md_open_device_node(unsigned index,const char **path,uint64_t *device);
@@ -55,8 +66,10 @@ struct md_open_observation { uint32_t initial_reader, writers; };
 int md_complete_open_observed(int, int, struct md_open_completion, struct md_open_observation *);
 int md_complete_open_interruptible(int, int, struct md_open_completion,
     struct md_open_observation *, const atomic_int *);
-/* Reopen one retained native object; FIFO completion remains deferred. */
-int md_reopen_file(int fd, int flags, struct md_open_completion *);
+int md_open_device_in_caller(int fd,int flags,const struct stat *);
+/* Only pass a current physical observation of this pin, never a provider's
+ * projected attributes. Without an observation the owner stats the FD. */
+int md_reopen_file(int fd,int flags,const struct stat *,struct md_open_completion *);
 /* Already authorized regular/directory pin; the caller retains its ownership.
  * Flags and kind were validated by the provider, not inferred from a pathname. */
 int md_open_pinned(int fd, int flags);
@@ -64,8 +77,6 @@ int md_open_pinned(int fd, int flags);
  * capture/cancellation; NULL uses a native open. Never accepts a guest path. */
 typedef long (*md_open_path_call)(void *, const char *, int);
 int md_open_pinned_path(const char *, int, md_open_path_call, void *);
-/* Positive pid selects another process; zero names the calling process. */
-void md_descriptor_path(char path[64], unsigned pid, unsigned fd);
 /* Already admitted non-symlink pin; returns the matching reopen flags. */
 unsigned md_open_plan_path(char path[64], unsigned pid, unsigned fd, unsigned flags, unsigned mode);
 static inline int md_open_endpoint_flags(int flags) {

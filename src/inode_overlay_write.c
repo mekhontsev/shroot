@@ -23,9 +23,7 @@ static int link_info(struct md_inode_store *s,const struct mdi_node *node,char u
     if (!r) {
         int next=mdi_step(s,q);
         if (next==SQLITE_ROW) {
-            const char *id=(const char *)sqlite3_column_text(q,0);
-            if (id && strlen(id)!=32) r=-EIO;
-            else if (id) memcpy(upper,id,33);
+            if (sqlite3_column_type(q,0)!=SQLITE_NULL) r=mdi_read_id(q,0,upper);
             *lower=sqlite3_column_int(q,1);
         } else if (next!=SQLITE_DONE) r=mdi_sql_failure(next);
     }
@@ -59,43 +57,7 @@ int mdi_overlay_touch(struct md_inode_store *s,const struct mdi_node *node) {
     if (!r) r=mdi_sql_error(mdi_step(s,w->touch));
     return mdi_query_release(w->touch,r);
 }
-static int metadata(struct md_inode_store *s,const struct mdi_node *from,struct mdi_node *to) {
-    struct md_inode_store *u=&s->overlay->upper;
-    struct stat st={0};
-    int r=mdi_stat(s,from,&st);
-    if (!r) r=mdi_copy_metadata(u,to,from,&st);
-    if (!r) r=mdi_device_number(u,to,from->rdev);
-    if (!r && from->kind!=S_IFLNK) r=mdi_acl_store(u,to,MD_ACL_ACCESS,NULL,0);
-    if (!r && from->kind==S_IFDIR) r=mdi_acl_store(u,to,MD_ACL_DEFAULT,NULL,0);
-    if (!r) r=mdi_file_capability(u,to,NULL,0);
-    sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_prepare(s,"SELECT type,value FROM inode_acls WHERE object=?1 "
-        "UNION ALL SELECT 4,value FROM file_capabilities WHERE object=?1",&q);
-    if (!r) r=mdi_bind_id(q,1,from->id);
-    while (!r) {
-        int next=mdi_step(s,q);
-        if (next==SQLITE_DONE) break;
-        if (next!=SQLITE_ROW) { r=mdi_sql_failure(next); break; }
-        int type=sqlite3_column_int(q,0);
-        const void *value=sqlite3_column_blob(q,1); size_t size=(size_t)sqlite3_column_bytes(q,1);
-        r=type==4 ? mdi_file_capability(u,to,value,size) : mdi_acl_store(u,to,(unsigned)type,value,size);
-    }
-    sqlite3_finalize(q);
-    if (!r && from->kind!=S_IFREG && (from->device!=to->device || from->inode!=to->inode)) {
-        struct timespec times[2]={st.st_atim,st.st_mtim};
-        if (!r && utimensat(u->objects,to->backing,times,AT_SYMLINK_NOFOLLOW)) r=-errno;
-        if (!r && from->kind==S_IFDIR) {
-            int a=openat(s->objects,from->backing,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-            int b=openat(u->objects,to->backing,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-            if (a<0 || b<0) r=-errno;
-            else r=mdi_overlay_replace_attributes(a,b);
-            if (a>=0) close(a);
-            if (b>=0) close(b);
-        }
-    }
-    if (!r) r=mdi_channel_copy(u,to,s,from);
-    return r;
-}
+
 static int clear_detached_directory(struct md_inode_store *s,const struct mdi_node *old) {
     if (old->kind!=S_IFDIR) return 0;
     sqlite3_stmt *q=NULL;
@@ -174,6 +136,7 @@ static int promote(struct md_inode_store *s,const char *id,struct mdi_node *uppe
             if (!r && node.kind==S_IFDIR && !lower) r=mdi_xattr_virtual_set(u,upper,
                 s->overlay->user_xattr ? "user.overlay.opaque" : "trusted.overlay.opaque","y",1);
         } else r=-EOPNOTSUPP;
+        if (!r) r=mdi_xattr_virtual_copy(u,upper,s,&node,MDI_XATTR_COPY_UP);
         sqlite3_stmt *q=NULL;
         if (!r) r=mdi_prepare(s,"INSERT INTO overlay_links(object,upper,lower) VALUES(?1,?2,0) "
             "ON CONFLICT(object) DO UPDATE SET upper=excluded.upper",&q);
@@ -182,7 +145,7 @@ static int promote(struct md_inode_store *s,const char *id,struct mdi_node *uppe
         if (!r) r=mdi_sql_error(mdi_step(s,q));
         sqlite3_finalize(q);
     } else if (!r && node.kind==S_IFREG) r=mdi_bind_body(s,&node,upper);
-    if (!r) r=metadata(s,&node,upper);
+    if (!r) r=mdi_overlay_metadata(u,upper,s,&node,NULL,MDI_WRITE_UPPER);
     sqlite3_stmt *q=NULL;
     if (!r) r=mdi_prepare(s,"SELECT parent,name FROM names WHERE object=?1",&q);
     if (!r) r=mdi_bind_id(q,1,node.id);
@@ -191,12 +154,10 @@ static int promote(struct md_inode_store *s,const char *id,struct mdi_node *uppe
         if (next==SQLITE_DONE) break;
         if (next!=SQLITE_ROW) { r=mdi_sql_failure(next); break; }
         char parent[33],name[NAME_MAX+1];
-        const char *p=(const char *)sqlite3_column_text(q,0);
-        int size=sqlite3_column_bytes(q,1);
-        if (!p || strlen(p)!=32 || size<1 || size>NAME_MAX) { r=-EIO; break; }
-        memcpy(parent,p,33); memcpy(name,sqlite3_column_blob(q,1),(size_t)size); name[size]=0;
+        r=mdi_read_id(q,0,parent);
+        if (!r) r=mdi_read_name(q,1,name);
         struct mdi_node upper_parent;
-        r=promote(s,parent,&upper_parent,depth+1);
+        if (!r) r=promote(s,parent,&upper_parent,depth+1);
         if (!r) r=set_name(s,&upper_parent,name,upper);
     }
     sqlite3_finalize(q); return r;
@@ -245,9 +206,10 @@ int mdi_overlay_flush(struct md_inode_store *s) {
         int next=mdi_step(s,q);
         if (next==SQLITE_DONE) break;
         if (next!=SQLITE_ROW) { r=mdi_sql_failure(next); break; }
-        const char *id=(const char *)sqlite3_column_text(q,0);
+        char id[33];
+        r=mdi_read_id(q,0,id);
         struct mdi_node upper;
-        r=promote(s,id,&upper,0);
+        if (!r) r=promote(s,id,&upper,0);
     }
     sqlite3_finalize(q); q=NULL;
     if (!r) r=mdi_prepare(s,"SELECT parent,name FROM temp.overlay_names",&q);
@@ -255,11 +217,10 @@ int mdi_overlay_flush(struct md_inode_store *s) {
         int next=mdi_step(s,q);
         if (next==SQLITE_DONE) break;
         if (next!=SQLITE_ROW) { r=mdi_sql_failure(next); break; }
-        const char *parent=(const char *)sqlite3_column_text(q,0);
-        int size=sqlite3_column_bytes(q,1); char name[NAME_MAX+1];
-        if (size<1 || size>NAME_MAX) { r=-EIO; break; }
-        memcpy(name,sqlite3_column_blob(q,1),(size_t)size); name[size]=0;
-        r=sync_name(s,parent,name);
+        char parent[33],name[NAME_MAX+1];
+        r=mdi_read_id(q,0,parent);
+        if (!r) r=mdi_read_name(q,1,name);
+        if (!r) r=sync_name(s,parent,name);
     }
     sqlite3_finalize(q);
     if (!r) r=mdi_sql(s,"DELETE FROM temp.overlay_dirty; DELETE FROM temp.overlay_names; "
@@ -290,9 +251,8 @@ int mdi_overlay_writer_open(struct md_inode_store *s) {
     if (!r) {
         int next=mdi_step(s,q);
         if (next==SQLITE_ROW) {
-            const char *id=(const char *)sqlite3_column_text(q,0);
-            if (!id || strlen(id)!=32) r=-EIO;
-            else { memcpy(scope,id,33); user=sqlite3_column_int(q,1); }
+            r=mdi_read_id(q,0,scope);
+            user=sqlite3_column_int(q,1);
         } else if (next!=SQLITE_DONE) r=mdi_sql_failure(next);
     }
     sqlite3_finalize(q);
@@ -301,20 +261,13 @@ int mdi_overlay_writer_open(struct md_inode_store *s) {
     struct mdi_overlay_writer *w=calloc(1,sizeof(*w));
     if (!w) return -ENOMEM;
     s->overlay=w; w->user_xattr=user;
-    int root=fcntl(s->lifetime->root,F_DUPFD_CLOEXEC,3);
-    if (root<0) r=-errno;
-    struct stat st;
-    if (!r && fstat(root,&st)) r=-errno;
+    r=mdi_lifetime_branch(s->lifetime,&w->upper.lifetime);
     if (!r) {
-        w->upper.lifetime=mdi_lifetime_new(root,&st);
-        if (!w->upper.lifetime) r=-ENOMEM;
-        else {
-            root=-1; w->upper.lifetime->temporary=s->lifetime->temporary;
-            w->upper.db=s->db; w->upper.objects=s->objects;
-            r=mdi_sources_open(&w->upper);
-        }
+        w->upper.db=s->db; w->upper.objects=s->objects;
+        w->upper.connection_owner=s;
+        w->upper.volume=s->volume;
+        r=mdi_sources_open(&w->upper);
     }
-    if (root>=0) close(root);
     if (!r) r=mdi_sql(s,"CREATE TEMP TABLE overlay_dirty(object TEXT PRIMARY KEY); "
         "CREATE TEMP TABLE overlay_names(parent TEXT,name BLOB,PRIMARY KEY(parent,name)); "
         "CREATE TEMP TABLE overlay_journal(flushing INTEGER); INSERT INTO overlay_journal VALUES(0)");

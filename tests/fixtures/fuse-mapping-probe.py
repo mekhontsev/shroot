@@ -5,21 +5,26 @@ import hashlib
 import json
 import mmap
 import os
+import stat
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('path')
     args = parser.parse_args()
-    fd = os.open(args.path, os.O_RDONLY | os.O_CLOEXEC)
+    fd = os.open(args.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
     passed = True
     try:
-        length = min(os.fstat(fd).st_size, 1024 * 1024)
-        if not length:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
             parser.error('the probe needs a nonempty regular file')
-        reference = os.pread(fd, length, 0)
-        if len(reference) != length:
-            raise RuntimeError('short reference read')
+        length = min(info.st_size, 1024 * 1024)
+        reference = bytearray()
+        while len(reference) < length:
+            part = os.pread(fd, length - len(reference), len(reference))
+            if not part:
+                raise RuntimeError('unexpected EOF while reading reference bytes')
+            reference.extend(part)
         for name, flag in (('private', mmap.MAP_PRIVATE), ('shared', mmap.MAP_SHARED)):
             result = {'mapping': name, 'bytes': length, 'passed': False}
             try:

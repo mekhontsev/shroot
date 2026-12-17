@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "seccomp_notify.h"
+#include "fd_selector.h"
 #include "notification_id.h"
 #include "notification_result.h"
 #include "received_fds.h"
@@ -68,12 +69,19 @@ static void cancel_installed(void *context,int listener,uint64_t id,int fd) {
     assert(!md_notification_retire(listener,id,fd));
 }
 enum delivery_cut { CHECKED_INSTALL, RECEIVER_INSTALL, SENDER_EXIT, TARGET_EXIT,
-    LENT_REPLY, LENT_CLOSE, LENT_EXIT };
+    LENT_REPLY, LENT_CLOSE, LENT_EXIT, ADMISSION_EXIT };
+static void release_fixture(struct md_fd_object *object) { (void)object; }
+static const struct md_fd_object_type typed_fixture={.destroy=release_fixture,.selectors=1U<<MD_FD_SELECTOR_EPOLL};
+static int missing_coverage(void *context,unsigned selectors,int number) {
+    (void)context;
+    assert(selectors==typed_fixture.selectors && number>=-1);
+    return 0;
+}
 static void receiver_install(int channel,int target,enum delivery_cut cut) {
     /* EVENT_WAIT: the first wait lends the receiver to the transfer. The
      * second wait returns the listener's reply. The fixture bounds both. */
     assert(syscall(SYS_getppid)==0);
-    if (cut==TARGET_EXIT || cut==LENT_EXIT) return;
+    if (cut==TARGET_EXIT || cut==LENT_EXIT || cut==ADMISSION_EXIT) return;
     if (cut==LENT_REPLY) { assert(syscall(SYS_getppid)==49); return; }
     if (cut==LENT_CLOSE) { assert(syscall(SYS_getppid)==-1 && errno==ENOSYS); return; }
     struct pollfd ready={.fd=channel,.events=POLLIN};
@@ -132,6 +140,7 @@ static void delivery_cut(int fixed,enum delivery_cut stage) {
     struct md_control_file file=md_seccomp_notify_control(q);
     struct md_seccomp_notification_kernel kernel={.listener=listener,.id=physical.id,.borrowed=1,
         .files=md_fd_origins_new(),.receiver_installs=receiver,.wake_checked=receiver ? NULL : cancel_installed,.wait=&cut};
+    if (stage==ADMISSION_EXIT) { kernel.receiver_installs=0; kernel.covered=missing_coverage; }
     struct md_seccomp_notification *request=NULL;
     assert(kernel.files && !md_seccomp_notify_begin_kernel(q,pid,NULL,&physical.data,&kernel,&request));
     struct md_control_pending *p=NULL;
@@ -164,6 +173,12 @@ static void delivery_cut(int fixed,enum delivery_cut stage) {
     }
     struct md_received_fds *source=NULL;
     assert(!md_received_fds_reserve(&source,1)); source->fds[source->count++]=data[0];
+    struct md_fd_object typed,*origin=&typed;
+    if (stage==ADMISSION_EXIT) {
+        md_fd_object_init(&typed,&typed_fixture);
+        assert(!md_received_fds_annotate(source,&origin,1));
+        md_fd_object_release(&typed);
+    }
     struct md_control_actor actor={.descriptor=source,.descriptor_number=data[0]};
     struct seccomp_notif_addfd add={.id=message.id,.srcfd=data[0],.newfd=fixed ? (unsigned)data[0] : 0U,
         .newfd_flags=O_CLOEXEC,.flags=SECCOMP_ADDFD_FLAG_SEND|(fixed ? SECCOMP_ADDFD_FLAG_SETFD : 0)};
@@ -180,15 +195,28 @@ static void delivery_cut(int fixed,enum delivery_cut stage) {
         assert(file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&other)
             ==-EINPROGRESS && !other);
         md_received_fds_release(source); source=NULL;
-        if (stage==SENDER_EXIT) { p->dispose(p); p=NULL; }
+        if (stage==SENDER_EXIT || (stage==ADMISSION_EXIT && fixed)) { p->dispose(p); p=NULL; }
         struct seccomp_notif_addfd transfer={0};
-        assert(md_seccomp_notification_transfer(request,&transfer)==1);
-        assert(transfer.id==message.id && transfer.flags==add.flags && transfer.newfd==add.newfd
-            && transfer.newfd_flags==O_CLOEXEC && fcntl(transfer.srcfd,F_GETFD)==FD_CLOEXEC);
+        if (stage==ADMISSION_EXIT) {
+            unsigned required=0; int number=-2;
+            const struct md_fd_order *turn=md_seccomp_notification_admission(request,&required,&number);
+            assert(turn && turn->table==kernel.files && md_fd_order_state(turn)==MD_RESOURCE_ORDER_RUNNING);
+            assert(required==typed_fixture.selectors && number==(fixed ? data[0] : -1));
+            assert(!md_seccomp_notification_transfer(request,&transfer));
+        } else {
+            assert(md_seccomp_notification_transfer(request,&transfer)==1);
+            assert(transfer.id==message.id && transfer.flags==add.flags && transfer.newfd==add.newfd
+                && transfer.newfd_flags==O_CLOEXEC && fcntl(transfer.srcfd,F_GETFD)==FD_CLOEXEC);
+        }
         struct md_fd_order next={0};
         assert(!md_fd_order_begin(kernel.files,&next,NULL));
-        if (stage==TARGET_EXIT) {
+        if (stage==TARGET_EXIT || stage==ADMISSION_EXIT) {
             int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
+            if (stage==ADMISSION_EXIT && !fixed) {
+                /* Admission succeeded, but no replacement kernel wait exists. */
+                assert(!md_seccomp_notification_rearm(request,0,0));
+                assert(!md_fd_origins_object(kernel.files,0,NULL));
+            }
             md_seccomp_notification_release(request); request=NULL;
             result=-ENOENT;
         } else {
@@ -325,7 +353,7 @@ void md_test_seccomp_notify(void) {
     const struct { enum delivery_cut stage; int fixed; } cases[]={
         {CHECKED_INSTALL,0},{CHECKED_INSTALL,1},{RECEIVER_INSTALL,0},
         {SENDER_EXIT,0},{SENDER_EXIT,1},{TARGET_EXIT,1},
-        {LENT_REPLY,0},{LENT_CLOSE,0},{LENT_EXIT,0}
+        {LENT_REPLY,0},{LENT_CLOSE,0},{LENT_EXIT,0},{ADMISSION_EXIT,0},{ADMISSION_EXIT,1}
     };
     for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
         pid_t driver=fork(); assert(driver>=0);

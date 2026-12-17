@@ -27,7 +27,10 @@ struct filter_install {
 struct guest_notification {
     struct md_task_call call;
     struct md_task_inbox inbox;
-    enum { NOTIFY_WAIT, NOTIFY_IMPORT, NOTIFY_LENDING, NOTIFY_HELD, NOTIFY_REARM } stage;
+    enum { NOTIFY_WAIT, NOTIFY_ADMIT, NOTIFY_IMPORT, NOTIFY_LENDING, NOTIFY_HELD, NOTIFY_REARM } stage;
+    int check_transfer,publication_error;
+    struct seccomp_notif_resp returned;
+    int returned_reply,returned_status;
     struct task_action *borrower;
     struct md_seccomp_notify *queue;
     struct md_seccomp_notification *message;
@@ -43,6 +46,7 @@ extern struct thread *policy_installer;
 struct md_seccomp_policy *admission_policy(const struct thread *t);
 enum { FILTER_SERVICE_GATES=1 };
 void filter_service_gates(struct md_seccomp_gate gates[FILTER_SERVICE_GATES]);
+int guest_service_gates_bound(const struct thread *);
 
 int guest_trace_begin(struct thread *,const struct seccomp_data *,const struct user_pt_regs *,
         const struct seccomp_notif *,enum md_task_call_boundary);

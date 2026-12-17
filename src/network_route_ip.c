@@ -27,19 +27,15 @@ static int ip_attribute(struct md_network_message *o,unsigned type,struct md_ip_
 }
 static int read_ip(const struct md_netlink_attribute *a,unsigned family,struct md_ip_address *out) {
     unsigned size=family==AF_INET6 ? 16 : 4;
-    const struct rtattr *wire=a->wire;
-    if (RTA_PAYLOAD(wire)!=size) return -EINVAL;
-    *out=md_ip_load(family,RTA_DATA(wire)); return 0;
+    if (a->size!=size) return -EINVAL;
+    *out=md_ip_load(family,a->data); return 0;
 }
 static int read_number(const struct md_netlink_attribute *a,uint32_t *out) {
-    const struct rtattr *wire=a->wire;
-    if (RTA_PAYLOAD(wire)!=4) return -EINVAL;
-    memcpy(out,RTA_DATA(wire),4); return 0;
+    return md_netlink_read(a,out,sizeof(*out));
 }
 static int family_supported(unsigned family) { return family==AF_INET || family==AF_INET6; }
 static int metrics_read(const struct md_netlink_attribute *outer,unsigned family,struct md_network_route_metrics *out) {
-    const struct rtattr *wire=outer->wire;
-    struct md_netlink_cursor cursor={RTA_DATA(wire),RTA_PAYLOAD(wire)};
+    struct md_netlink_cursor cursor={outer->data,outer->size};
     struct md_netlink_attribute a; int error;
     while ((error=md_netlink_attribute_next(&cursor,&a))>0) {
         if (a.type!=RTAX_MTU && a.type!=RTAX_HOPLIMIT && a.type!=RTAX_QUICKACK) return -EOPNOTSUPP;
@@ -61,14 +57,15 @@ static int metrics_read(const struct md_netlink_attribute *outer,unsigned family
 }
 static int metrics_reply(struct md_network_message *o,const struct md_network_route_metrics *m) {
     if (!m->present) return 0;
-    struct { struct rtattr attribute; uint32_t value; } values[3];
-    unsigned count=0;
-    const unsigned types[]={RTAX_MTU,RTAX_HOPLIMIT,RTAX_QUICKACK};
-    for (unsigned i=0;i<3;++i) if (m->present&(1U<<types[i])) {
-        values[count].attribute=(struct rtattr){.rta_type=types[i],.rta_len=RTA_LENGTH(4)};
-        values[count++].value=i==0 ? m->mtu : i==1 ? m->hops : 0;
-    }
-    return md_network_message_attribute(o,RTA_METRICS,values,count*sizeof(*values));
+    size_t nest;
+    int error=md_network_message_nest_noflag(o,RTA_METRICS,&nest);
+    if (!error && (m->present&(1U<<RTAX_MTU)))
+        error=md_network_message_attribute(o,RTAX_MTU,&m->mtu,sizeof(m->mtu));
+    if (!error && (m->present&(1U<<RTAX_HOPLIMIT)))
+        error=md_network_message_attribute(o,RTAX_HOPLIMIT,&m->hops,sizeof(m->hops));
+    if (!error && (m->present&(1U<<RTAX_QUICKACK)))
+        error=md_network_message_attribute(o,RTAX_QUICKACK,&(uint32_t){0},sizeof(uint32_t));
+    return error ? error : md_network_message_end_nest(o,nest);
 }
 int md_network_address_reply(struct md_network_message *o,const struct nlmsghdr *h,uint32_t port,int dump,
         const struct md_network_interface *link,const struct md_network_ip_assignment *address) {
@@ -119,26 +116,22 @@ int md_network_addresses(struct md_network_namespace *n,const struct nlmsghdr *h
     struct md_netlink_cursor cursor={IFA_RTA(m),h->nlmsg_len-NLMSG_LENGTH(sizeof(*m))};
     struct md_netlink_attribute a; uint64_t seen=0; int error;
     uint32_t preferred=UINT32_MAX,valid=UINT32_MAX;
-    while ((error=md_netlink_attribute_next(&cursor,&a))>0) {
+    while ((error=md_netlink_field_next(&cursor,&a,&seen))>0) {
         /* Copied rtnetlink records can replace removed attributes with UNSPEC. */
         if (a.type==IFA_UNSPEC) continue;
         if (a.type>IFA_MAX) return -EOPNOTSUPP;
-        if (seen&(UINT64_C(1)<<a.type)) return -EINVAL;
-        seen|=UINT64_C(1)<<a.type;
-        const struct rtattr *wire=a.wire;
         if (a.type==IFA_ADDRESS || a.type==IFA_LOCAL) {
             error=read_ip(&a,m->ifa_family,a.type==IFA_LOCAL ? &local : &peer);
         } else if (a.type==IFA_FLAGS) error=read_number(&a,&value.flags);
         else if (a.type==IFA_RT_PRIORITY) error=read_number(&a,&value.route_metric);
         else if (a.type==IFA_LABEL) {
-            size_t size=RTA_PAYLOAD(wire),length=strlen(link->info.name);
-            error=size!=length+1 || memcmp(RTA_DATA(wire),link->info.name,length+1) ? -EOPNOTSUPP : 0;
+            size_t length=strlen(link->info.name)+1;
+            error=a.size!=length || memcmp(a.data,link->info.name,length) ? -EOPNOTSUPP : 0;
         } else if (a.type==IFA_BROADCAST && m->ifa_family==AF_INET) {
             struct md_ip_address ignored; error=read_ip(&a,AF_INET,&ignored);
         } else if (a.type==IFA_CACHEINFO) {
             struct ifa_cacheinfo cache;
-            if (RTA_PAYLOAD(wire)!=sizeof(cache)) return -EINVAL;
-            memcpy(&cache,RTA_DATA(wire),sizeof(cache));
+            if (md_netlink_read(&a,&cache,sizeof(cache))) return -EINVAL;
             preferred=cache.ifa_prefered; valid=cache.ifa_valid;
             error=!valid || preferred>valid ? -EINVAL : 0;
         } else error=-EOPNOTSUPP;
@@ -180,7 +173,7 @@ struct md_network_route_entry md_network_connected_route(const struct md_network
     return (struct md_network_route_entry){.destination=md_ip_network(md_network_address_destination(a),a->prefix),
         .gateway=md_ip_any(a->address.family),.prefix=a->prefix,.interface=link->info.index,
         .source=md_ip_unspecified(a->peer) ? md_ip_any(a->address.family) : a->address,
-        .metric=a->route_metric ? a->route_metric : a->address.family==AF_INET6 ? 256 : 0,
+        .metric=md_network_connected_metric(a),
         .protocol=RTPROT_KERNEL,.scope=RT_SCOPE_LINK};
 }
 int md_network_address_has_route(const struct md_network_ip_assignment *a) {
@@ -189,7 +182,7 @@ int md_network_address_has_route(const struct md_network_ip_assignment *a) {
 int md_network_connected_index(const struct md_network_interface *link,const struct md_network_ip_assignment *a) {
     for (unsigned i=0;link && i<link->address_count;++i) {
         const struct md_network_ip_assignment *b=&link->addresses[i];
-        if (md_network_address_has_route(b) && a->prefix==b->prefix && a->route_metric==b->route_metric
+        if (md_network_address_has_route(b) && a->prefix==b->prefix && md_network_connected_metric(a)==md_network_connected_metric(b)
                 && md_ip_prefix(md_network_address_destination(a),md_network_address_destination(b),a->prefix)) return (int)i;
     }
     return -1;
@@ -214,10 +207,13 @@ int md_network_route_reply(struct md_network_message *o,const struct nlmsghdr *h
         error=md_network_message_attribute(o,RTA_EXPIRES,&expires,sizeof(expires));
     }
     if (!error && (r->prefix || lookup)) error=ip_attribute(o,RTA_DST,lookup ? *lookup : r->destination);
-    struct md_ip_address source=md_ip_unspecified(r->source)
-        ? md_network_interface_source(link,lookup ? *lookup : r->destination) : r->source;
-    if (!error && (lookup || !md_ip_unspecified(r->source) || (r->protocol==RTPROT_KERNEL && r->destination.family==AF_INET))
-            && !md_ip_unspecified(source)) error=ip_attribute(o,RTA_PREFSRC,source);
+    if (error) return error;
+    struct md_ip_address source=r->source;
+    if (md_ip_unspecified(source)) {
+        if (!lookup && !(r->protocol==RTPROT_KERNEL && r->destination.family==AF_INET)) return 0;
+        source=md_network_interface_source(link,lookup ? *lookup : r->destination);
+    }
+    if (!md_ip_unspecified(source)) error=ip_attribute(o,RTA_PREFSRC,source);
     return error;
 }
 int md_network_routes(struct md_network_namespace *n,const struct nlmsghdr *h,uint32_t port,int dump,int strict,
@@ -241,11 +237,9 @@ int md_network_routes(struct md_network_namespace *n,const struct nlmsghdr *h,ui
                 && !(h->nlmsg_type==RTM_DELROUTE && m->rtm_type==RTN_UNSPEC)) return -EOPNOTSUPP;
         struct md_netlink_cursor cursor={RTM_RTA(m),h->nlmsg_len-NLMSG_LENGTH(sizeof(*m))};
         struct md_netlink_attribute a; int error;
-        while ((error=md_netlink_attribute_next(&cursor,&a))>0) {
+        while ((error=md_netlink_field_next(&cursor,&a,&seen))>0) {
             if (a.type==RTA_UNSPEC && !(query && strict)) continue;
             if (!a.type || a.type>RTA_MAX) return -EOPNOTSUPP;
-            if (seen&(UINT64_C(1)<<a.type)) return -EINVAL;
-            seen|=UINT64_C(1)<<a.type;
             if (query && dump && a.type!=RTA_TABLE && a.type!=RTA_OIF) return -EOPNOTSUPP;
             switch (a.type) {
             case RTA_DST: error=read_ip(&a,m->rtm_family,&value.destination); break;
@@ -256,12 +250,14 @@ int md_network_routes(struct md_network_namespace *n,const struct nlmsghdr *h,ui
             case RTA_OIF: error=read_number(&a,&value.interface); break;
             case RTA_PRIORITY: error=read_number(&a,&value.metric); break;
             case RTA_TABLE: error=read_number(&a,&table); break;
-            case RTA_NH_ID: error=read_number(&a,&value.nexthop); break;
+            case RTA_NH_ID:
+                error=read_number(&a,&value.nexthop);
+                if (!error && !value.nexthop) error=-EINVAL;
+                break;
             case RTA_METRICS: error=metrics_read(&a,m->rtm_family,&value.metrics); break;
             case RTA_PREF: {
-                const struct rtattr *wire=a.wire;
-                if (m->rtm_family!=AF_INET6 || RTA_PAYLOAD(wire)!=1) return -EINVAL;
-                value.preference=*(const unsigned char *)RTA_DATA(wire);
+                if (m->rtm_family!=AF_INET6 || a.size!=1) return -EINVAL;
+                value.preference=*(const unsigned char *)a.data;
                 error=value.preference==0 || value.preference==1 || value.preference==3 ? 0 : -EINVAL;
                 break;
             }
@@ -333,6 +329,7 @@ int md_network_routes(struct md_network_namespace *n,const struct nlmsghdr *h,ui
             const struct md_network_route_entry *r=&n->routes[i];
             if (value.table!=(r->table ? r->table : RT_TABLE_MAIN)) continue;
             if (!md_ip_equal(value.destination,r->destination) || value.prefix!=r->prefix
+                    || (value.nexthop && value.nexthop!=r->nexthop)
                     || (value.interface && value.interface!=r->interface)
                     || (!md_ip_unspecified(value.gateway) && !md_ip_equal(value.gateway,r->gateway))
                     || (!md_ip_unspecified(value.source) && !md_ip_equal(value.source,r->source))

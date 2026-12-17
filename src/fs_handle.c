@@ -1,24 +1,30 @@
 #define _GNU_SOURCE
-#include "bpf_handle.h"
+#include "fs_control.h"
+#include "sealed_manifest.h"
 #include "guest_identity.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <stdatomic.h>
 #include <stdlib.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 struct handle {
     atomic_uint refs;
-    const struct md_bpf_handle_type *type;
+    const struct md_fs_handle_type *type;
     void *object;
     struct stat stat;
 };
-static void *retain(void *data) { struct handle *h=data; atomic_fetch_add(&h->refs,1); return h; }
+static void *retain(void *data) {
+    struct handle *h=data;
+    atomic_fetch_add_explicit(&h->refs,1,memory_order_relaxed);
+    return h;
+}
 static void release(void *data) {
     struct handle *h=data;
-    if (atomic_fetch_sub(&h->refs,1)==1) { h->type->release(h->object); free(h); }
+    if (atomic_fetch_sub_explicit(&h->refs,1,memory_order_acq_rel)==1) {
+        h->type->release(h->object); free(h);
+    }
 }
 static int stat_handle(void *data,struct stat *st) { *st=((struct handle *)data)->stat; return 0; }
 static int access_handle(void *data,const struct md_identity *id,unsigned mode) {
@@ -36,20 +42,21 @@ static long write_handle(void *data,const struct md_control_actor *actor,const v
 static const struct md_control_file_ops ops={.retain=retain,.release=release,
     .access=access_handle,.stat=stat_handle,.read=read_handle,.write=write_handle,
     .filesystem=ANON_INODE_FS_MAGIC,.nonseekable=1};
-void *md_bpf_handle_object(struct md_control_file file,const struct md_bpf_handle_type *type) {
+void *md_fs_handle_object(struct md_control_file file,const struct md_fs_handle_type *type) {
     if (file.ops!=&ops) return NULL;
     struct handle *h=file.context;
     return h->type==type ? h->object : NULL;
 }
-int md_bpf_handle_open(const struct md_bpf_handle_type *type,void *object,const struct md_identity *id,
-        const struct md_control_file_ops **operations,void **context) {
-    struct handle *h=calloc(1,sizeof(*h));
-    if (!h) return -ENOMEM;
-    atomic_init(&h->refs,1); h->type=type; h->object=type->retain(object);
-    int fd=memfd_create("bpf-object",MFD_CLOEXEC|MFD_ALLOW_SEALING);
-    int r=fd<0 ? -errno : fstat(fd,&h->stat) ? -errno : 0;
-    if (!r && fcntl(fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL)) r=-errno;
-    h->stat.st_mode=S_IFREG|0600; h->stat.st_uid=id->uid.fs; h->stat.st_gid=id->gid.fs;
-    if (r) { if (fd>=0) close(fd); release(h); return r; }
-    *operations=&ops; *context=h; return fd;
+int md_fs_handle_publish(const struct md_fs_handle_type *type,void *object,const struct md_identity *id,
+        struct md_fs_result *result,const struct md_fs_output *out) {
+    if (!out || !out->control) { type->release(object); return -EOPNOTSUPP; }
+    struct handle *h=malloc(sizeof(*h));
+    if (!h) { type->release(object); return -ENOMEM; }
+    atomic_init(&h->refs,1); h->type=type; h->object=object;
+    int fd=md_sealed_carrier(type->name,&h->stat);
+    if (fd<0) { release(h); return fd; }
+    h->stat.st_mode=type->kind|0600; h->stat.st_uid=id->uid.fs; h->stat.st_gid=id->gid.fs;
+    int r=md_fs_control_publish(fd,(struct md_control_file){&ops,h},NULL,id,O_RDWR|O_CLOEXEC,result,out);
+    release(h);
+    return r;
 }

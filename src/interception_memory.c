@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "linux_abi.h"
 #include "mapping_reader.h"
 #include "interception_memory.h"
 #include "svc_registry.h"
 #include "memory_admission.h"
+#include "task_stack.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,8 +18,8 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
-struct slot { uintptr_t top; int used; struct slot *next; };
-struct md_memory_page { uintptr_t address; int used; struct md_memory_page *next; };
+struct md_stack_slot { uintptr_t top; int used; struct md_stack_slot *next; };
+struct md_wait_storage { uintptr_t address; size_t size; unsigned leases; struct md_wait_storage *next; };
 struct policy_range { uintptr_t first, end; unsigned restrictions; };
 struct entry_snapshot {
     uint64_t identity;
@@ -50,8 +52,8 @@ struct md_memory_file_range {
 };
 struct md_interception_memory {
     unsigned references;
-    struct slot *slots;
-    struct md_memory_page *pages;
+    struct md_stack_slot *slots;
+    struct md_wait_storage *wait_storage;
     struct md_interception_buffers *buffers;
     uintptr_t buffer_base;
     struct channel_block *channels;
@@ -72,8 +74,8 @@ struct md_interception_memory {
     struct backing_pool *backings;
     struct md_svc_registry *svc;
     struct md_memory_admission *admission;
-    unsigned admission_valid, admission_sites, admission_pools;
-    size_t admission_clients;
+    enum { ADMISSION_STALE, ADMISSION_READY, ADMISSION_TOO_LARGE } admission_state;
+    uint64_t admission_revision;
 };
 static unsigned backing_bucket(dev_t device, ino_t inode) {
     return ((uint64_t)device ^ (uint64_t)inode) % BACKING_BUCKETS;
@@ -107,7 +109,7 @@ static void file_ranges_release(struct md_memory_file_range *ranges, size_t coun
     free(ranges);
 }
 static void files_forget(struct md_interception_memory *s) {
-    s->admission_valid=0;
+    s->admission_state=ADMISSION_STALE;
     file_ranges_release(s->files,s->file_count);
     s->files=NULL; s->file_count=s->file_capacity=0;
 }
@@ -130,7 +132,7 @@ struct md_interception_memory *md_memory_new(void) { return memory_new(NULL); }
 struct md_svc_registry *md_memory_svc(const struct md_interception_memory *s) { return s ? s->svc : NULL; }
 int md_memory_svc_set(struct md_interception_memory *s,struct md_svc_registry *registry) {
     if (!s || s->svc) return -EBUSY;
-    s->svc=registry; s->admission_valid=0; return 0;
+    s->svc=registry; s->admission_state=ADMISSION_STALE; return 0;
 }
 int md_memory_exposure_begin(struct md_interception_memory *s,struct md_interception_memory **lease) {
     if (!lease || *lease) return -EINVAL;
@@ -154,8 +156,17 @@ struct md_interception_memory *md_memory_new_image(struct md_interception_memory
     return memory_new(s->backings);
 }
 int md_memory_sole_owner(const struct md_interception_memory *s) { return s && s->references==1; }
-struct md_interception_memory *md_memory_fork(struct md_interception_memory *s, int shared) {
-    if (shared) {
+struct md_memory_birth md_memory_birth_prepare(struct md_interception_memory *s,int shared) {
+    /* Stack mappings are prepended even outside the mapping turn. Only this
+     * suffix is known to exist before the kernel copies the address space. */
+    return (struct md_memory_birth){.parent=s,.stacks=shared ? NULL : s->slots,.shared=shared};
+}
+struct md_interception_memory *md_memory_fork(struct md_interception_memory *s,int shared) {
+    return md_memory_birth_publish(md_memory_birth_prepare(s,shared));
+}
+struct md_interception_memory *md_memory_birth_publish(struct md_memory_birth birth) {
+    struct md_interception_memory *s=birth.parent;
+    if (birth.shared) {
         if (s->references==UINT_MAX) return NULL;
         if (s->admission) atomic_store_explicit(&s->admission->enabled,0,memory_order_release);
         s->references++; return s;
@@ -163,14 +174,15 @@ struct md_interception_memory *md_memory_fork(struct md_interception_memory *s, 
     struct md_interception_memory *copy = memory_new(s->backings);
     if (!copy) return NULL;
     /* fork inherits mappings, but not other threads or active continuations. */
-    for (struct slot *p = s->slots; p; p = p->next) {
+    for (const struct md_stack_slot *p=birth.stacks;p;p=p->next) {
         if (md_memory_stack_add(copy, p->top)) { md_memory_release(copy); return NULL; }
         md_memory_stack_return(copy, p->top);
     }
-    for (struct md_memory_page *p=s->pages;p;p=p->next) if (p->address) {
-        struct md_memory_page *page=md_memory_page_acquire(copy);
-        if (!page) { md_memory_release(copy); return NULL; }
-        md_memory_page_publish(page,p->address); md_memory_page_release(page);
+    for (struct md_wait_storage *p=s->wait_storage;p;p=p->next) if (p->address) {
+        struct md_wait_storage *entry=malloc(sizeof(*entry));
+        if (!entry) { md_memory_release(copy); return NULL; }
+        *entry=(struct md_wait_storage){.address=p->address,.size=p->size,.next=copy->wait_storage};
+        copy->wait_storage=entry;
     }
     if (s->buffers && !(copy->buffers=md_buffers_retain(s->buffers))) {
         md_memory_release(copy); return NULL;
@@ -213,8 +225,8 @@ struct md_interception_memory *md_memory_fork(struct md_interception_memory *s, 
 void md_memory_release(struct md_interception_memory *s) {
     if (!s || --s->references) return;
     assert(!s->admission);
-    while (s->slots) { struct slot *next = s->slots->next; free(s->slots); s->slots = next; }
-    while (s->pages) { struct md_memory_page *next=s->pages->next; free(s->pages); s->pages=next; }
+    while (s->slots) { struct md_stack_slot *next = s->slots->next; free(s->slots); s->slots = next; }
+    while (s->wait_storage) { struct md_wait_storage *next=s->wait_storage->next; free(s->wait_storage); s->wait_storage=next; }
     md_buffers_release(s->buffers); md_resource_queue_destroy(&s->mappings); free(s->restrictions);
     md_buffers_release(s->readonly_buffers);
     while (s->channels) {
@@ -229,32 +241,56 @@ void md_memory_release(struct md_interception_memory *s) {
     file_ranges_release(s->files,s->file_count); pool_release(s->backings); md_svc_registry_free(s->svc); free(s);
 }
 uintptr_t md_memory_stack_take(struct md_interception_memory *s) {
-    for (struct slot *p = s->slots; p; p = p->next)
+    for (struct md_stack_slot *p = s->slots; p; p = p->next)
         if (!p->used) { p->used = 1; return p->top; }
     return 0;
 }
 int md_memory_stack_add(struct md_interception_memory *s, uintptr_t top) {
-    struct slot *p = malloc(sizeof(*p));
+    struct md_stack_slot *p = malloc(sizeof(*p));
     if (!p) return -ENOMEM;
-    *p = (struct slot){.top = top, .used = 1, .next = s->slots}; s->slots = p;
+    *p = (struct md_stack_slot){.top = top, .used = 1, .next = s->slots}; s->slots = p;
     return 0;
 }
 void md_memory_stack_return(struct md_interception_memory *s, uintptr_t top) {
-    for (struct slot *p = s->slots; p; p = p->next)
+    for (struct md_stack_slot *p = s->slots; p; p = p->next)
         if (p->top == top) { p->used = 0; return; }
 }
-struct md_memory_page *md_memory_page_acquire(struct md_interception_memory *s) {
-    for (struct md_memory_page *p=s->pages;p;p=p->next)
-        if (!p->used) { p->used=1; return p; }
-    struct md_memory_page *p=calloc(1,sizeof(*p));
-    if (p) { p->used=1; p->next=s->pages; s->pages=p; }
-    return p;
+struct md_wait_storage *md_wait_storage_acquire(struct md_interception_memory *s,size_t bytes) {
+    size_t size=(size_t)getpagesize();
+    if (!bytes || bytes>PTRDIFF_MAX) return NULL;
+    while (size<bytes) {
+        if (size>PTRDIFF_MAX/2) return NULL;
+        size*=2;
+    }
+    struct md_wait_storage *fit=NULL,*empty=NULL;
+    for (struct md_wait_storage *p=s->wait_storage;p;p=p->next) {
+        if (p->leases) continue;
+        if (!p->address) empty=p;
+        else if (p->size>=size && (!fit || p->size<fit->size)) {
+            fit=p;
+            if (p->size==size) break;
+        }
+    }
+    if (!fit) {
+        if (!(fit=empty)) {
+            fit=calloc(1,sizeof(*fit));
+            if (!fit) return NULL;
+            fit->next=s->wait_storage; s->wait_storage=fit;
+        }
+        fit->size=size;
+    }
+    fit->leases=1; return fit;
 }
-uintptr_t md_memory_page_address(const struct md_memory_page *p) { return p ? p->address : 0; }
-void md_memory_page_publish(struct md_memory_page *p,uintptr_t address) {
-    assert(p && p->used && !p->address && address); p->address=address;
+struct md_wait_storage *md_wait_storage_retain(struct md_wait_storage *p) {
+    assert(p && p->leases && p->leases<UINT_MAX);
+    ++p->leases; return p;
 }
-void md_memory_page_release(struct md_memory_page *p) { if (p) { assert(p->used); p->used=0; } }
+size_t md_wait_storage_size(const struct md_wait_storage *p) { return p->size; }
+uintptr_t md_wait_storage_address(const struct md_wait_storage *p) { return p ? p->address : 0; }
+void md_wait_storage_publish(struct md_wait_storage *p,uintptr_t address) {
+    assert(p && p->leases && !p->address && address); p->address=address;
+}
+void md_wait_storage_release(struct md_wait_storage *p) { if (p) { assert(p->leases); --p->leases; } }
 int md_memory_buffers_prepare(struct md_interception_memory *s, unsigned slots, size_t capacity,
         size_t clear_prefix, unsigned reserved) {
     if (!s) return -EINVAL;
@@ -276,7 +312,7 @@ int md_memory_readonly_mapped(struct md_interception_memory *s,uintptr_t base,si
     if (!s || !s->readonly_buffers || !base || base%(size_t)getpagesize()
             || size!=md_buffers_size(s->readonly_buffers) || base>UINTPTR_MAX-size) return -EINVAL;
     if (s->readonly_base) return -EALREADY;
-    s->readonly_base=base; s->admission_valid=0; return 0;
+    s->readonly_base=base; s->admission_state=ADMISSION_STALE; return 0;
 }
 uintptr_t md_memory_readonly_base(const struct md_interception_memory *s) {
     return s ? s->readonly_base : 0;
@@ -291,7 +327,7 @@ int md_memory_snapshots_valid(const struct md_interception_memory *s) {
     return s && !s->snapshots_invalid;
 }
 void md_memory_snapshots_invalidate(struct md_interception_memory *s) {
-    if (s) { s->snapshots_invalid=1; s->admission_valid=0; }
+    if (s) { s->snapshots_invalid=1; s->admission_state=ADMISSION_STALE; }
 }
 int md_memory_snapshot_publish(struct md_interception_memory *s,uint64_t identity,
         struct md_interception_buffers *buffers,uintptr_t base) {
@@ -306,7 +342,7 @@ int md_memory_snapshot_publish(struct md_interception_memory *s,uint64_t identit
     struct md_interception_buffers *retained=md_buffers_retain(buffers);
     if (!retained) { free(node); return -ENOMEM; }
     *node=(struct entry_snapshot){identity,base,retained,s->snapshots};
-    s->snapshots=node; s->admission_valid=0;
+    s->snapshots=node; s->admission_state=ADMISSION_STALE;
     return 0;
 }
 static int range_intersects(uintptr_t base,size_t length,uintptr_t first,size_t size) {
@@ -325,17 +361,17 @@ int md_memory_readonly_intersects(const struct md_interception_memory *s,uintptr
 void md_memory_readonly_invalidate(struct md_interception_memory *s,uintptr_t first,size_t size) {
     if (!s) return;
     if (s->readonly_base && range_intersects(s->readonly_base,md_buffers_size(s->readonly_buffers),first,size)) {
-        s->readonly_base=0; s->admission_valid=0;
+        s->readonly_base=0; s->admission_state=ADMISSION_STALE;
     }
     if (md_memory_snapshot_intersects(s,first,size)) {
-        s->snapshots_invalid=1; s->admission_valid=0;
+        s->snapshots_invalid=1; s->admission_state=ADMISSION_STALE;
     }
 }
 int md_memory_buffers_mapped(struct md_interception_memory *s, uintptr_t base, size_t size) {
     if (!s || !s->buffers || !base || base%(size_t)getpagesize()
             || size!=md_buffers_size(s->buffers) || base>UINTPTR_MAX-size) return -EINVAL;
     if (s->buffer_base) return -EALREADY;
-    s->buffer_base=base; s->admission_valid=0; return 0;
+    s->buffer_base=base; s->admission_state=ADMISSION_STALE; return 0;
 }
 uintptr_t md_memory_buffer_address(struct md_interception_memory *s, const struct md_interception_buffer *b) {
     struct md_buffer_span span;
@@ -368,7 +404,7 @@ int md_memory_channels_publish(struct md_interception_memory *s,
     struct md_interception_buffers *retained=md_buffers_retain(buffers);
     if (!retained) { free(node); return -ENOMEM; }
     *node=(struct channel_block){base,retained,s->channels}; s->channels=node;
-    s->admission_valid=0;
+    s->admission_state=ADMISSION_STALE;
     return 0;
 }
 int md_memory_order_begin(struct md_interception_memory *s, struct md_resource_order *order,
@@ -440,6 +476,7 @@ static int admission_range(struct md_memory_admission *p,uintptr_t first,uintptr
     if (first>=end) return 0;
     unsigned at=0;
     while (at<p->count && p->ranges[at].end<first) ++at;
+    if (at<p->count && p->ranges[at].first<=first && end<=p->ranges[at].end) return 0;
     unsigned last=at;
     while (last<p->count && p->ranges[last].first<=end) {
         if (p->ranges[last].first<first) first=p->ranges[last].first;
@@ -452,9 +489,50 @@ static int admission_range(struct md_memory_admission *p,uintptr_t first,uintptr
     p->ranges[at].first=first; p->ranges[at].end=end;
     return 0;
 }
+/* The same resident mappings are excluded from direct guest admission and
+ * checked before a helper may replace a guest range. */
+static inline int runtime_range(struct md_memory_admission *out,uintptr_t first,size_t size,
+        uintptr_t base,size_t length) {
+    if (!base || !length) return 0;
+    return out ? admission_range(out,base,base+length) : range_intersects(base,length,first,size);
+}
+static inline int runtime_ranges(const struct md_interception_memory *s,
+        struct md_memory_admission *out,uintptr_t first,size_t size) {
+    if (s->buffer_base && runtime_range(out,first,size,s->buffer_base,md_buffers_size(s->buffers))) return 1;
+    for (const struct channel_block *block=s->channels;block;block=block->next)
+        if (runtime_range(out,first,size,block->base,md_buffers_size(block->buffers))) return 1;
+    if (s->readonly_base && runtime_range(out,first,size,s->readonly_base,md_buffers_size(s->readonly_buffers))) return 1;
+    for (const struct entry_snapshot *view=s->snapshots;view;view=view->next)
+        if (runtime_range(out,first,size,view->base,md_buffers_size(view->buffers))) return 1;
+    const struct md_svc_registry *r=s->svc;
+    if (!r) return 0;
+    if (runtime_range(out,first,size,r->native_begin,r->native_end-r->native_begin)
+            || runtime_range(out,first,size,r->frames,MD_SVC_POOL_SIZE+MD_SVC_PAYLOAD_SIZE)) return 1;
+    for (unsigned i=0;i<r->pool_count;++i)
+        if (runtime_range(out,first,size,r->pools[i].address,MD_SVC_CODE_BYTES)) return 1;
+    for (size_t i=0;i<r->client_count;++i)
+        if (runtime_range(out,first,size,r->client_blocks[i].address,(size_t)getpagesize())) return 1;
+    return 0;
+}
+int md_memory_runtime_intersects(const struct md_interception_memory *s,uintptr_t first,size_t size) {
+    if (!size) return 0;
+    if (first>UINTPTR_MAX-size || runtime_ranges(s,NULL,first,size)) return 1;
+    size_t page=(size_t)getpagesize();
+    for (const struct md_stack_slot *p=s->slots;p;p=p->next)
+        if (range_intersects(p->top-MD_TASK_STACK_SIZE-page,MD_TASK_STACK_SIZE+2*page,first,size)) return 1;
+    for (const struct md_wait_storage *p=s->wait_storage;p;p=p->next)
+        if (p->address && range_intersects(p->address,p->size,first,size)) return 1;
+    return 0;
+}
+static int admission_source(struct md_memory_admission *p,uintptr_t svc,size_t page) {
+    /* Each native mapping operation covers whole pages. All instructions
+     * on one page therefore impose exactly the same exclusion. */
+    uintptr_t base=svc&~(uintptr_t)(page-1);
+    return base>UINTPTR_MAX-page ? -EOVERFLOW : admission_range(p,base,base+page);
+}
 void md_memory_admission_detach(struct md_interception_memory *s,struct md_memory_admission *p) {
     atomic_store_explicit(&p->enabled,0,memory_order_release);
-    if (s && s->admission==p) { s->admission=NULL; s->admission_valid=0; }
+    if (s && s->admission==p) { s->admission=NULL; s->admission_state=ADMISSION_STALE; }
 }
 void md_memory_admission_publish(struct md_interception_memory *s,struct md_memory_admission *p,int eligible) {
     atomic_store_explicit(&p->enabled,0,memory_order_release);
@@ -462,36 +540,28 @@ void md_memory_admission_publish(struct md_interception_memory *s,struct md_memo
     if (s->admission && s->admission!=p) return;
     const struct md_svc_registry *r=s->svc;
     if (!r || r->disabled) return;
-    /* Resident sites and pools are append-only, including retired gates.
-     * Mapping commits invalidate the other exclusions. Eligibility is never
+    /* The registry versions its source, pool and client ranges. Mapping
+     * commits invalidate the other exclusions. Eligibility is never
      * cached: sharing, exposure and filter fences still revoke each publish. */
-    if (s->admission==p && s->admission_valid
-            && s->admission_sites==r->count && s->admission_pools==r->pool_count
-            && s->admission_clients==r->client_count) {
-        atomic_store_explicit(&p->enabled,1,memory_order_release); return;
+    if (s->admission==p && s->admission_state!=ADMISSION_STALE
+            && s->admission_revision==r->mapping_revision) {
+        if (s->admission_state==ADMISSION_READY)
+            atomic_store_explicit(&p->enabled,1,memory_order_release);
+        return;
     }
-    s->admission_valid=0;
-    s->admission=p; p->count=0;
+    s->admission=p; s->admission_revision=r->mapping_revision;
+    s->admission_state=ADMISSION_TOO_LARGE; p->count=0;
     for (size_t i=0;i<s->ranges;++i)
         if (admission_range(p,s->restrictions[i].first,s->restrictions[i].end)) return;
     for (size_t i=0;i<s->file_count;++i)
         if (admission_range(p,s->files[i].first,s->files[i].end)) return;
-    if (s->buffer_base && admission_range(p,s->buffer_base,s->buffer_base+md_buffers_size(s->buffers))) return;
-    for (const struct channel_block *block=s->channels;block;block=block->next)
-        if (admission_range(p,block->base,block->base+md_buffers_size(block->buffers))) return;
-    if (s->readonly_base && admission_range(p,s->readonly_base,s->readonly_base+md_buffers_size(s->readonly_buffers))) return;
-    for (const struct entry_snapshot *view=s->snapshots;view;view=view->next)
-        if (admission_range(p,view->base,view->base+md_buffers_size(view->buffers))) return;
-    if (admission_range(p,r->native_begin,r->native_end)
-            || admission_range(p,r->frames,r->frames+MD_SVC_POOL_SIZE+MD_SVC_PAYLOAD_SIZE)) return;
-    for (unsigned i=0;i<r->pool_count;++i)
-        if (admission_range(p,r->pools[i].address,r->pools[i].address+MD_SVC_CODE_BYTES)) return;
-    for (size_t i=0;i<r->client_count;++i)
-        if (admission_range(p,r->client_blocks[i].address,r->client_blocks[i].address+(size_t)getpagesize())) return;
+    if (runtime_ranges(s,p,0,0)) return;
+    size_t page=(size_t)getpagesize();
     for (unsigned i=0;i<r->count;++i)
-        if (r->sites[i].direct.gate && admission_range(p,r->sites[i].direct.svc,r->sites[i].direct.svc+4)) return;
-    s->admission_sites=r->count; s->admission_pools=r->pool_count;
-    s->admission_clients=r->client_count; s->admission_valid=1;
+        if (admission_source(p,r->sites[i].direct.svc,page)) return;
+    for (unsigned i=0;i<r->deferred_count;++i)
+        if (admission_source(p,r->deferred[i],page)) return;
+    s->admission_state=ADMISSION_READY;
     atomic_store_explicit(&p->enabled,1,memory_order_release);
 }
 int md_memory_protect_check(const struct md_interception_memory *s, uintptr_t first, size_t length,unsigned protection) {
@@ -538,14 +608,19 @@ static void insert_range(struct md_interception_memory *s, uintptr_t first, size
     s->restrictions[begin]=(struct policy_range){first,end,restrictions};
     s->ranges=s->ranges-(after-begin)+1;
 }
-static int files_reserve(struct md_interception_memory *s, size_t extra) {
-    if (extra>SIZE_MAX/sizeof(*s->files)-s->file_count) return -ENOMEM;
-    size_t needed=s->file_count+extra;
-    if (needed<=s->file_capacity) return 0;
-    size_t capacity=needed<=SIZE_MAX/2/sizeof(*s->files) ? needed*2 : needed;
-    void *files=realloc(s->files,capacity*sizeof(*s->files));
+static int file_ranges_reserve(struct md_memory_file_range **ranges,size_t *capacity,
+        size_t count,size_t extra) {
+    if (extra>SIZE_MAX/sizeof(**ranges)-count) return -ENOMEM;
+    size_t needed=count+extra;
+    if (needed<=*capacity) return 0;
+    size_t next=needed<=SIZE_MAX/2/sizeof(**ranges) ? needed*2 : needed;
+    if (next<8) next=8;
+    void *files=realloc(*ranges,next*sizeof(**ranges));
     if (!files) return -ENOMEM;
-    s->files=files; s->file_capacity=capacity; return 0;
+    *ranges=files; *capacity=next; return 0;
+}
+static int files_reserve(struct md_interception_memory *s, size_t extra) {
+    return file_ranges_reserve(&s->files,&s->file_capacity,s->file_count,extra);
 }
 static void files_remove(struct md_interception_memory *s, uintptr_t first, size_t size) {
     uintptr_t end=first+size;
@@ -575,78 +650,63 @@ static void files_insert(struct md_interception_memory *s, struct md_memory_file
     memmove(s->files+i+1,s->files+i,(s->file_count-i)*sizeof(*s->files));
     r.backing=backing_retain(r.backing); s->files[i]=r; ++s->file_count;
 }
-static int backing_request(const struct md_mapping_change *c,uint64_t offset) {
+static int backing_extent(uint64_t offset,size_t length) {
+    if (offset%(size_t)getpagesize() || length>INT64_MAX
+            || offset>(uint64_t)INT64_MAX-length) return -EINVAL;
+    return 0;
+}
+enum backing_origin { BACKING_DESCRIPTION, BACKING_PIN };
+/* A pin authenticates the inode but cannot itself supply bytes. A readable
+ * description can also be retained privately if an independent open fails.
+ * Only independent descriptions enter the pool, isolated from guest F_SETFL. */
+static int backing_acquire(struct backing_pool *pool,int fd,const struct stat *st,
+        enum backing_origin origin,struct md_memory_backing **out) {
+    if (origin==BACKING_DESCRIPTION) {
+        int flags=fcntl(fd,F_GETFL);
+        if (flags<0) return -errno;
+        if ((flags&O_PATH) || (flags&MD_O_ACCMODE)==O_WRONLY) return 0;
+    }
+    unsigned bucket=backing_bucket(st->st_dev,st->st_ino);
+    for (struct md_memory_backing *b=pool->buckets[bucket];b;b=b->next) {
+        if (b->device!=st->st_dev || b->inode!=st->st_ino) continue;
+        *out=backing_retain(b); return 1;
+    }
+    char path[64]; md_descriptor_path(path,0,fd);
+    int retained=open(path,O_RDONLY|O_CLOEXEC|(origin==BACKING_PIN ? O_NONBLOCK : 0));
+    int indexed=retained>=0;
+    if (retained<0 && origin==BACKING_DESCRIPTION) retained=fcntl(fd,F_DUPFD_CLOEXEC,0);
+    if (retained<0) return -errno;
+    struct md_memory_backing *b=malloc(sizeof(*b));
+    if (!b) { close(retained); return -ENOMEM; }
+    *b=(struct md_memory_backing){.references=1,.fd=retained,.indexed=indexed,
+        .device=st->st_dev,.inode=st->st_ino,.pool=pool_retain(pool),
+        .next=pool->buckets[bucket]};
+    if (indexed) pool->buckets[bucket]=b;
+    *out=b; return 1;
+}
+static int mapping_source(struct md_interception_memory *s,struct md_mapping_change *c,
+        int fd,uint64_t offset,enum backing_origin origin) {
     if (!c->prepared || c->operation!=MD_MAPPING_MAP || c->backing
             || (c->flags&MAP_TYPE)!=MAP_PRIVATE || (c->flags&MAP_ANONYMOUS)) return -EINVAL;
-    if (offset%(size_t)getpagesize() || c->length>INT64_MAX
-            || offset>(uint64_t)INT64_MAX-c->length) return -EINVAL;
-    return 0;
-}
-static int backing_reuse(struct md_interception_memory *s,struct md_mapping_change *c,
-        const struct stat *st,uint64_t offset) {
-    unsigned bucket=backing_bucket(st->st_dev,st->st_ino);
-    for (struct md_memory_backing *b=s->backings->buckets[bucket];b;b=b->next) {
-        if (b->device!=st->st_dev || b->inode!=st->st_ino) continue;
-        int error=files_reserve(s,4);
-        if (error) return error;
-        c->backing=backing_retain(b); c->offset=offset; return 1;
-    }
-    return 0;
-}
-/* Consumes an already admitted description. Capture callers establish its
- * identity and access mode once; publication must not reopen it again. */
-static int backing_adopt(struct md_interception_memory *s,struct md_mapping_change *c,
-        int fd,const struct stat *st,uint64_t offset,int indexed) {
-    int error=files_reserve(s,4);
-    struct md_memory_backing *b=error ? NULL : malloc(sizeof(*b));
-    if (!b) { close(fd); return error ? error : -ENOMEM; }
-    unsigned bucket=backing_bucket(st->st_dev,st->st_ino);
-    *b=(struct md_memory_backing){.references=1,.fd=fd,.indexed=indexed,
-        .device=st->st_dev,.inode=st->st_ino,.pool=pool_retain(s->backings),
-        .next=s->backings->buckets[bucket]};
-    if (indexed) s->backings->buckets[bucket]=b;
-    c->backing=b; c->offset=offset; return 0;
-}
-int md_memory_mapping_pin(struct md_interception_memory *s,struct md_mapping_change *c,int pin,uint64_t offset) {
-    int error=backing_request(c,offset);
-    if (error) return error;
-    struct stat st;
-    if (fstat(pin,&st)) return -errno;
-    if (!S_ISREG(st.st_mode)) return 0;
-    error=backing_reuse(s,c,&st,offset);
-    if (error) return error;
-    /* The authenticated pin, not a guest pathname, selects the inode. Repair
-     * only uses positional reads, so it needs no application OFD state. Denied
-     * access retains exact task-affine capture; mmap itself is never granted
-     * by obtaining this optional source. */
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",pin);
-    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
-    if (fd<0) return -errno;
-    error=backing_adopt(s,c,fd,&st,offset,1);
-    return error ? error : 1;
-}
-int md_memory_mapping_backing(struct md_interception_memory *s, struct md_mapping_change *c, int fd, uint64_t offset) {
-    int error=backing_request(c,offset);
+    int error=backing_extent(offset,c->length);
     if (error) return error;
     struct stat st;
     if (fstat(fd,&st)) return -errno;
     if (!S_ISREG(st.st_mode)) return 0;
-    int flags=fcntl(fd,F_GETFL);
-    if (flags<0) return -errno;
-    if ((flags&O_PATH) || (flags&MD_O_ACCMODE)==O_WRONLY) return 0;
-    error=backing_reuse(s,c,&st,offset);
-    if (error) return error<0 ? error : 0;
-    /* Backings serve positional file reads/mappings only, never application
-     * IO offsets. The pool owns no cached reference: the final mapping or
-     * pending change removes its entry and closes the exact retained file. */
-    /* A pooled source has its own read-only open description. Guest F_SETFL
-     * cannot change another address space's repair source. If native policy
-     * prevents reopening, retain the admitted description without pooling. */
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
-    int retained=open(path,O_RDONLY|O_CLOEXEC), indexed=retained>=0;
-    if (retained<0) retained=fcntl(fd,F_DUPFD_CLOEXEC,0);
-    if (retained<0) return -errno;
-    return backing_adopt(s,c,retained,&st,offset,indexed);
+    struct md_memory_backing *backing;
+    int captured=backing_acquire(s->backings,fd,&st,origin,&backing);
+    if (captured<=0) return captured;
+    error=files_reserve(s,4);
+    if (error) { backing_release(backing); return error; }
+    c->backing=backing; c->offset=offset;
+    return 1;
+}
+int md_memory_mapping_pin(struct md_interception_memory *s,struct md_mapping_change *c,int pin,uint64_t offset) {
+    return mapping_source(s,c,pin,offset,BACKING_PIN);
+}
+int md_memory_mapping_backing(struct md_interception_memory *s,struct md_mapping_change *c,int fd,uint64_t offset) {
+    int result=mapping_source(s,c,fd,offset,BACKING_DESCRIPTION);
+    return result<0 ? result : 0;
 }
 int md_memory_file_view(const struct md_interception_memory *s, uintptr_t first, size_t size,
         int *fd, uint64_t *offset) {
@@ -666,6 +726,52 @@ int md_memory_file_view(const struct md_interception_memory *s, uintptr_t first,
     if (cursor!=end) return 0;
     *fd=backing->fd; *offset=position; return 1;
 }
+/* This is an observation of existing VMAs, not mmap completion. No policy
+ * or runtime mapping changes, even when a file range already covers a VMA. */
+static int image_observe(struct md_interception_memory *s,int maps,
+        struct md_memory_backing *const *sources,unsigned count) {
+    struct md_mapping_reader reader={.fd=maps};
+    struct md_mapping_record v;
+    struct md_memory_file_range *ranges=NULL;
+    size_t used=0,capacity=0;
+    unsigned matched=0;
+    int result;
+    while ((result=md_mapping_next(&reader,&v))>0) {
+        if (v.shared) continue;
+        struct md_memory_backing *source=NULL;
+        for (unsigned i=0;i<count;++i) {
+            if (v.inode!=sources[i]->inode || makedev(v.major,v.minor)!=sources[i]->device) continue;
+            matched|=1u<<i;
+            source=sources[i];
+        }
+        if (!source) continue;
+        if (used && v.first<ranges[used-1].end) { result=-EPROTO; break; }
+        result=backing_extent(v.offset,v.end-v.first);
+        if (!result) result=file_ranges_reserve(&ranges,&capacity,used,1);
+        if (result) break;
+        ranges[used++]=(struct md_memory_file_range){v.first,v.end,v.offset,backing_retain(source)};
+    }
+    if (!result && matched!=(1u<<count)-1) result=-ENOENT;
+    if (!result && !s->file_count) {
+        /* Fresh exec: adopt the already sorted observation without a copy. */
+        free(s->files);
+        s->files=ranges; s->file_count=used; s->file_capacity=capacity;
+        s->admission_state=ADMISSION_STALE;
+        return 0;
+    }
+    /* Each replacement can split one existing interval and add one new
+     * interval. Finish every fallible step before publishing any of them. */
+    if (!result) result=files_reserve(s,2*used);
+    if (!result) {
+        for (size_t i=0;i<used;++i) {
+            files_remove(s,ranges[i].first,ranges[i].end-ranges[i].first);
+            files_insert(s,ranges[i]);
+        }
+        s->admission_state=ADMISSION_STALE;
+    }
+    file_ranges_release(ranges,used);
+    return result;
+}
 int md_memory_image_backings(struct md_interception_memory *s,pid_t pid,const int *fds,unsigned count) {
     if (!fds || !count || count>2) return -EINVAL;
     struct stat identity[2];
@@ -676,31 +782,16 @@ int md_memory_image_backings(struct md_interception_memory *s,pid_t pid,const in
     char path[64]; snprintf(path,sizeof(path),"/proc/%d/maps",pid);
     int maps=open(path,O_RDONLY|O_CLOEXEC);
     if (maps<0) return -errno;
-    struct md_mapping_reader reader={.fd=maps}; struct md_mapping_record v;
-    struct md_memory_backing *backings[2]={0};
-    int error=0, result=0;
-    unsigned captured=0;
-    while (!error && (result=md_mapping_next(&reader,&v))>0) {
-        if (v.shared) continue;
-        for (unsigned i=0;!error && i<count;++i) {
-            if (v.inode!=identity[i].st_ino || makedev(v.major,v.minor)!=identity[i].st_dev) continue;
-            struct md_mapping_change change={0};
-            error=md_memory_mapping_prepare(s,&change,MD_MAPPING_MAP,v.first,v.end-v.first,0,MAP_PRIVATE,0);
-            if (!error && backings[i]) {
-                error=backing_request(&change,v.offset);
-                if (!error) { change.backing=backing_retain(backings[i]); change.offset=v.offset; }
-            } else if (!error) {
-                error=md_memory_mapping_backing(s,&change,fds[i],v.offset);
-                if (!error && !change.backing) error=-EACCES;
-                if (!error) backings[i]=backing_retain(change.backing);
-            }
-            md_memory_mapping_finish(s,&change,error ? error : (long)v.first);
-            if (!error) captured|=1u<<i;
-        }
+    struct md_memory_backing *sources[2]={0};
+    int error=0;
+    for (unsigned i=0;i<count;++i) {
+        int captured=backing_acquire(s->backings,fds[i],identity+i,BACKING_DESCRIPTION,sources+i);
+        if (captured<=0) { error=captured ? captured : -EACCES; break; }
     }
-    if (!error && result<0) error=result;
-    for (unsigned i=0;i<count;++i) backing_release(backings[i]);
-    close(maps); return error ? error : captured==(1u<<count)-1 ? 0 : -ENOENT;
+    if (!error) error=image_observe(s,maps,sources,count);
+    for (unsigned i=0;i<count;++i) backing_release(sources[i]);
+    close(maps);
+    return error;
 }
 static void change_release(struct md_mapping_change *c) {
     backing_release(c->backing); file_ranges_release(c->moving,c->moving_count);
@@ -771,7 +862,7 @@ int md_memory_mapping_prepare(struct md_interception_memory *s, struct md_mappin
 void md_memory_mapping_finish(struct md_interception_memory *s, struct md_mapping_change *c, long result) {
     if (!c->prepared) return;
     if (result>=0) {
-        s->admission_valid=0;
+        s->admission_state=ADMISSION_STALE;
         if (c->operation==MD_MAPPING_UNMAP) {
             md_memory_readonly_invalidate(s,c->address,c->length);
             remove_range(s,c->address,c->length); files_remove(s,c->address,c->length);

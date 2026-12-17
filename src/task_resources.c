@@ -5,14 +5,32 @@
 #include <sched.h>
 #include <linux/sched.h>
 
+static int discard(struct md_task_resources *r,int error) {
+    md_resources_release(r);
+    return error;
+}
 int md_resources_init(struct md_task_resources *r, struct md_mount_namespace *mounts) {
-    *r = (struct md_task_resources){.fs=md_domain_new(), .sem_undo=md_ipc_undo_new(),
-        .mounts=md_mount_namespace_retain(mounts), .files=md_fd_origins_new(), .uts=md_uts_namespace_new(),
-        .ipc=md_ipc_namespace_new(NULL,0), .network=md_network_namespace_new(NULL,0),
-        .cgroup=md_cgroup_member_new(), .access=md_process_access_new(NULL)};
-    if (r->cgroup) r->cgroup_namespace=md_cgroup_namespace_new(r->cgroup,NULL);
-    if (r->fs && r->sem_undo && r->files && r->uts && r->ipc && r->network && r->cgroup_namespace && r->access) { md_domain_bind_mounts(r->fs,mounts); return 0; }
-    md_resources_release(r); return -ENOMEM;
+    *r=(struct md_task_resources){.fs=md_domain_new()};
+    if (!r->fs) return -errno;
+    r->sem_undo=md_ipc_undo_new();
+    if (!r->sem_undo) return discard(r,-errno);
+    r->files=md_fd_origins_new();
+    if (!r->files) return discard(r,-errno);
+    r->uts=md_uts_namespace_new();
+    if (!r->uts) return discard(r,-errno);
+    r->ipc=md_ipc_namespace_new(NULL,0);
+    if (!r->ipc) return discard(r,-errno);
+    r->network=md_network_namespace_new(NULL,MD_NETWORK_NATIVE);
+    if (!r->network) return discard(r,-errno);
+    r->cgroup=md_cgroup_member_new();
+    if (!r->cgroup) return discard(r,-errno);
+    r->cgroup_namespace=md_cgroup_namespace_new(r->cgroup,NULL);
+    if (!r->cgroup_namespace) return discard(r,-errno);
+    r->access=md_process_access_new(NULL);
+    if (!r->access) return discard(r,-errno);
+    r->mounts=md_mount_namespace_retain(mounts);
+    md_domain_bind_mounts(r->fs,mounts);
+    return 0;
 }
 int md_resources_release(struct md_task_resources *r) {
     md_process_access_release(r->access);
@@ -36,40 +54,43 @@ int md_resources_release(struct md_task_resources *r) {
 int md_resources_fork(const struct md_task_resources *r, unsigned long flags,
         struct md_cgroup_member *reservation,struct md_task_resources *out) {
     *out = (struct md_task_resources){.fs=md_domain_fork(r->fs, !!(flags & CLONE_FS))};
-    if (!out->fs) return -ENOMEM;
+    if (!out->fs) return -errno;
     out->access=md_process_access_fork(r->access,!!(flags&CLONE_VM));
-    if ((r->access || !(flags&CLONE_VM)) && !out->access) { md_resources_release(out); return -ENOMEM; }
+    if ((r->access || !(flags&CLONE_VM)) && !out->access) return discard(out,-errno);
     if (r->files) {
-        out->files=md_fd_origins_fork(r->files,!!(flags & CLONE_FILES));
-        if (!out->files) { md_resources_release(out); return -ENOMEM; }
+        out->files=md_fd_origins_fork(r->files,!!(flags&CLONE_FILES));
+        if (!out->files) return discard(out,-errno);
     }
     if (reservation) out->cgroup=md_cgroup_member_retain(reservation);
-    else if (r->cgroup && !(out->cgroup=md_cgroup_member_fork(r->cgroup))) {
-        int error=-errno; md_resources_release(out); return error;
+    else if (r->cgroup) {
+        out->cgroup=md_cgroup_member_fork(r->cgroup);
+        if (!out->cgroup) return discard(out,-errno);
     }
-    out->sem_undo = md_ipc_undo_fork(r->sem_undo, !!(flags & CLONE_SYSVSEM));
-    if (out->sem_undo) {
-        out->mounts=md_mount_namespace_retain(r->mounts);
-        out->uts=md_uts_namespace_retain(r->uts);
-        out->ipc=md_ipc_namespace_retain(r->ipc);
-        out->pid=md_pid_identity_retain(r->pid);
-        out->pid_group=md_pid_identity_retain(r->pid_group);
-        out->pid_children=md_pid_namespace_retain(r->pid_children);
-        out->network=md_network_namespace_retain(r->network);
-        out->cgroup_namespace=md_cgroup_namespace_retain(r->cgroup_namespace);
-        out->landlock=md_landlock_retain(r->landlock);
-        return 0;
-    }
-    md_resources_release(out); return -ENOMEM;
+    out->sem_undo=md_ipc_undo_fork(r->sem_undo,!!(flags&CLONE_SYSVSEM));
+    if (!out->sem_undo) return discard(out,-errno);
+    out->mounts=md_mount_namespace_retain(r->mounts);
+    out->uts=md_uts_namespace_retain(r->uts);
+    out->ipc=md_ipc_namespace_retain(r->ipc);
+    out->pid=md_pid_identity_retain(r->pid);
+    out->pid_group=md_pid_identity_retain(r->pid_group);
+    out->pid_children=md_pid_namespace_retain(r->pid_children);
+    out->network=md_network_namespace_retain(r->network);
+    out->cgroup_namespace=md_cgroup_namespace_retain(r->cgroup_namespace);
+    out->landlock=md_landlock_retain(r->landlock);
+    return 0;
+}
+static int abort_change(struct md_resource_change *change,int error) {
+    md_resources_unshare_finish(NULL,NULL,change,error);
+    return error;
 }
 int md_resources_exec_prepare(const struct md_task_resources *r,struct md_user_namespace *owner,
         struct md_resource_change *change) {
     *change=(struct md_resource_change){0};
     change->next.access=md_process_access_new(owner);
-    if (!change->next.access) return -ENOMEM;
-    change->next.files=r->files ? md_fd_origins_unshare_prepare(r->files) : NULL;
-    if (r->files && !change->next.files) {
-        md_resources_unshare_finish(NULL,NULL,change,-ENOMEM); return -ENOMEM;
+    if (!change->next.access) return -errno;
+    if (r->files) {
+        change->next.files=md_fd_origins_unshare_prepare(r->files);
+        if (!change->next.files) return abort_change(change,-errno);
     }
     return 0;
 }
@@ -112,54 +133,51 @@ int md_resources_unshare_prepare(const struct md_task_resources *r, unsigned lon
     if (flags&CLONE_NEWUSER) {
         if (md_domain_restricted(r->fs) || (!r->mounts && md_domain_scoped(r->fs))) return -EPERM;
         change->identity=md_identity_copy(identity); change->identity_pending=1;
-        int error=md_identity_enter_user_namespace(&change->identity);
-        if (error) { md_resources_unshare_finish(NULL,NULL,change,error); return error; }
+        uint64_t nproc=r->process ? md_process_limits_value(r->process).nproc.rlim_cur : UINT64_MAX;
+        int error=md_identity_enter_user_namespace(&change->identity,nproc);
+        if (error) return abort_change(change,error);
         owner=change->identity.user_namespace;
         change->check_root=r->mounts!=NULL;
         flags|=CLONE_FS;
     }
-    struct md_task_resources next = {0};
-    int error=-ENOMEM;
+    struct md_task_resources *next=&change->next;
     if (flags&CLONE_NEWCGROUP) {
-        next.cgroup_namespace=md_cgroup_namespace_new(r->cgroup,owner);
-        if (!next.cgroup_namespace) { error=-errno; goto failed; }
+        next->cgroup_namespace=md_cgroup_namespace_new(r->cgroup,owner);
+        if (!next->cgroup_namespace) return abort_change(change,-errno);
     }
     if (flags&CLONE_NEWNET) {
-        next.network=md_network_namespace_copy(r->network,owner);
-        if (!next.network) { error=-errno; goto failed; }
+        next->network=md_network_namespace_copy(r->network,owner);
+        if (!next->network) return abort_change(change,-errno);
     }
     if (flags&CLONE_NEWPID) {
-        if (r->pid_children!=md_pid_identity_namespace(r->pid)) { error=-EINVAL; goto failed; }
-        next.pid_children=md_pid_namespace_new(r->pid_children,owner);
-        if (!next.pid_children) { error=-errno; goto failed; }
+        if (r->pid_children!=md_pid_identity_namespace(r->pid)) return abort_change(change,-EINVAL);
+        next->pid_children=md_pid_namespace_new(r->pid_children,owner);
+        if (!next->pid_children) return abort_change(change,-errno);
         change->pid_children_pending=1;
     }
-    if ((flags & CLONE_FS) && !(flags & CLONE_NEWNS) && !change->check_root) {
-        next.fs = md_domain_unshare_prepare(r->fs);
-        if (!next.fs) goto failed;
+    if ((flags&CLONE_FS) && !(flags&CLONE_NEWNS) && !change->check_root) {
+        next->fs=md_domain_unshare_prepare(r->fs);
+        if (!next->fs) return abort_change(change,-errno);
     }
-    if (flags & (CLONE_SYSVSEM|CLONE_NEWIPC)) {
-        next.sem_undo = md_ipc_undo_new();
-        if (!next.sem_undo) goto failed;
+    if (flags&(CLONE_SYSVSEM|CLONE_NEWIPC)) {
+        next->sem_undo=md_ipc_undo_new();
+        if (!next->sem_undo) return abort_change(change,-errno);
     }
-    if ((flags & CLONE_FILES) && r->files) {
-        next.files=md_fd_origins_unshare_prepare(r->files);
-        if (!next.files) goto failed;
+    if ((flags&CLONE_FILES) && r->files) {
+        next->files=md_fd_origins_unshare_prepare(r->files);
+        if (!next->files) return abort_change(change,-errno);
     }
-    if (flags & CLONE_NEWUTS) {
-        next.uts=md_uts_namespace_copy(r->uts,owner);
-        if (!next.uts) goto failed;
+    if (flags&CLONE_NEWUTS) {
+        next->uts=md_uts_namespace_copy(r->uts,owner);
+        if (!next->uts) return abort_change(change,-errno);
     }
-    if (flags & CLONE_NEWIPC) {
-        next.ipc=md_ipc_namespace_copy(r->ipc,owner);
-        if (!next.ipc) goto failed;
+    if (flags&CLONE_NEWIPC) {
+        next->ipc=md_ipc_namespace_copy(r->ipc,owner);
+        if (!next->ipc) return abort_change(change,-errno);
     }
-    change->next=next; change->copy_mounts=!!(flags&CLONE_NEWNS); change->namespaces=creating;
+    change->copy_mounts=!!(flags&CLONE_NEWNS);
+    change->namespaces=creating;
     return 0;
-failed:
-    md_resources_release(&next);
-    md_resources_unshare_finish(NULL,NULL,change,error);
-    return error;
 }
 int md_resources_clone_cgroup_prepare(const struct md_task_resources *r,unsigned long flags,struct md_fs_anchor *origin,
         const struct md_identity *id,struct md_resource_change *change) {
@@ -277,8 +295,7 @@ int md_resources_setns_prepare(const struct md_task_resources *r, const struct m
     *change=(struct md_resource_change){0};
     if (!target || !id || (type && type!=md_namespace_reference_type(target))) return -EINVAL;
     int error=setns_add(r,id,target,change);
-    if (error) md_resources_unshare_finish(NULL,NULL,change,error);
-    return error;
+    return error ? abort_change(change,error) : 0;
 }
 int md_resources_setns_process_flags(unsigned types) {
     if (!types || (types&~(md_resources_namespace_flags(~0UL)|CLONE_NEWTIME))) return -EINVAL;
@@ -301,7 +318,7 @@ int md_resources_setns_process_prepare(const struct md_task_resources *r, const 
         ref=md_namespace_reference_capture(kinds[i],target,user);
         error=setns_add(r,change->identity_pending ? &change->identity : id,&ref,change);
         md_namespace_reference_release(&ref);
-        if (error) { md_resources_unshare_finish(NULL,NULL,change,error); return error; }
+        if (error) return abort_change(change,error);
     }
     return 0;
 }

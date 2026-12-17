@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fuse_transport.h"
+#include "fuse_peer.h"
 #include "resource_order.h"
 #include <assert.h>
 #include <errno.h>
@@ -8,6 +9,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 static struct md_fuse_request *submit(struct md_fuse_connection *c,int no_reply,struct md_resource_wakeup *wake) {
@@ -18,7 +21,7 @@ static struct md_fuse_request *submit(struct md_fuse_connection *c,int no_reply,
 }
 static uint64_t receive(struct md_fuse_connection *c,int commit) {
     unsigned char data[256];
-    long size=md_fuse_connection_read(c,data,sizeof(data));
+    long size=md_fuse_connection_read(c,data,sizeof(data),NULL);
     assert(size==sizeof(struct fuse_in_header)+5);
     struct fuse_in_header h; memcpy(&h,data,sizeof(h));
     assert(h.len==size && h.unique && h.uid==1000 && h.gid==1000 && h.pid==42 && h.nodeid==1);
@@ -38,12 +41,12 @@ static void basics(void) {
     int fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd>=0);
     struct md_resource_wakeup *wake=NULL; assert(!md_resource_wakeup_create(fd,&wake));
     char data[256];
-    assert(md_fuse_connection_read(c,data,sizeof(data))==-EAGAIN);
+    assert(md_fuse_connection_read(c,data,sizeof(data),NULL)==-EAGAIN);
     assert(md_fuse_connection_poll(c)==POLLOUT);
     struct md_fuse_request *a=submit(c,0,wake),*b=submit(c,0,wake);
     assert(md_fuse_connection_poll(c)==(POLLIN|POLLOUT));
     assert(md_fuse_request_result(a,data,sizeof(data))==MD_OPERATION_PENDING);
-    assert(md_fuse_connection_read(c,data,1)==-EINVAL);
+    assert(md_fuse_connection_read(c,data,1,NULL)==-EINVAL);
     uint64_t id=receive(c,0);
     assert(receive(c,0)==id); /* Failed guest copy does not consume a message. */
     assert(reply(c,id,0)>0); /* Reply before the read's acknowledgement. */
@@ -74,7 +77,7 @@ static void basics(void) {
     bad.len=sizeof(bad); bad.unique=0; bad.error=FUSE_NOTIFY_INVAL_INODE;
     assert(md_fuse_connection_write(c,&bad,sizeof(bad))==-EOPNOTSUPP);
     md_fuse_connection_abort(c,-ECONNABORTED);
-    assert(md_fuse_connection_read(c,data,sizeof(data))==-ENODEV);
+    assert(md_fuse_connection_read(c,data,sizeof(data),NULL)==-ENODEV);
     assert(md_fuse_connection_poll(c)==POLLERR);
     assert(md_fuse_connection_error(c)==-ENOTCONN);
     assert(md_fuse_connection_claim(c)==-ENOTCONN);
@@ -202,8 +205,57 @@ static void concurrency(void) {
     md_fuse_connection_release(c); md_fuse_connection_release(stuck);
     md_resource_wakeup_release(wake); close(fd);
 }
+static void cross(pthread_barrier_t *gate) {
+    int status=pthread_barrier_wait(gate); assert(!status || status==PTHREAD_BARRIER_SERIAL_THREAD);
+}
+static int gate_notify(void *context,unsigned op,const void *data,size_t size) {
+    assert(op==FUSE_NOTIFY_INVAL_INODE && size==sizeof(struct fuse_notify_inval_inode_out));
+    struct fuse_notify_inval_inode_out inode;
+    memcpy(&inode,data,size); assert(inode.ino==1 && inode.off<0);
+    cross(context); cross(context); return 0;
+}
+static void peer_final_reply(void) {
+    struct sockaddr_un addr={.sun_family=AF_UNIX};
+    char name[64]; int length=snprintf(name,sizeof(name),"@shroot-test-fuse-%d",getpid());
+    memcpy(addr.sun_path+1,name+1,length-1);
+    int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(listener>=0);
+    assert(!bind(listener,(struct sockaddr *)&addr,offsetof(struct sockaddr_un,sun_path)+length));
+    assert(!listen(listener,1));
+    struct md_fuse_connection *c=NULL; assert(!md_fuse_connection_new(&c));
+    pthread_barrier_t gate; assert(!pthread_barrier_init(&gate,NULL,2));
+    md_fuse_connection_notifications(c,gate_notify,&gate);
+    int event=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(event>=0);
+    struct md_resource_wakeup *wake=NULL; assert(!md_resource_wakeup_create(event,&wake));
+    struct md_fuse_request *first=submit(c,0,wake),*last=submit(c,0,wake);
+    struct md_fuse_peer *peer=NULL; assert(!md_fuse_peer_start(name,c,&peer));
+    int fd=accept4(listener,NULL,NULL,SOCK_CLOEXEC); assert(fd>=0); close(listener);
+    struct fuse_in_header header; char body[5];
+    assert(recv(fd,&header,sizeof(header),MSG_WAITALL)==sizeof(header));
+    assert(recv(fd,body,sizeof(body),MSG_WAITALL)==sizeof(body));
+    assert(recv(fd,body,1,MSG_PEEK)==1); /* Leave the second request unread at close. */
+    struct { struct fuse_out_header header; struct fuse_notify_inval_inode_out inode; } notify={
+        .header={.len=sizeof(notify),.error=FUSE_NOTIFY_INVAL_INODE},.inode={.ino=1,.off=-1}};
+    assert(send(fd,&notify,sizeof(notify),MSG_NOSIGNAL)==sizeof(notify));
+    cross(&gate);
+    struct { struct fuse_out_header h; char data[8]; } frame={
+        .h={.len=sizeof(frame),.unique=header.unique},.data="finish"};
+    assert(send(fd,&frame,sizeof(frame),MSG_NOSIGNAL)==sizeof(frame));
+    close(fd); cross(&gate);
+    while (!md_fuse_request_ready(last)) {
+        struct pollfd p={event,POLLIN,0}; uint64_t count;
+        /* EVENT_WAIT: last request cancelled by peer disconnect. */
+        assert(poll(&p,1,2000)==1 && read(event,&count,sizeof(count))==sizeof(count));
+    }
+    char bytes[8];
+    assert(md_fuse_request_result(first,bytes,sizeof(bytes))==sizeof(bytes) && !strcmp(bytes,"finish"));
+    assert(md_fuse_request_result(last,NULL,0)<0);
+    md_fuse_peer_close(peer); md_fuse_connection_notifications(c,NULL,NULL);
+    md_fuse_request_release(first); md_fuse_request_release(last);
+    md_resource_wakeup_release(wake); close(event); md_fuse_connection_release(c);
+    pthread_barrier_destroy(&gate);
+}
 int main(void) {
-    basics(); cancellation(); late_reply(); terminal_reply(); bounds(); concurrency();
+    basics(); cancellation(); late_reply(); terminal_reply(); bounds(); concurrency(); peer_final_reply();
     puts("FUSE transport: replies, copy acknowledgement, cancellation, bounds, disconnect and concurrency OK");
     return 0;
 }

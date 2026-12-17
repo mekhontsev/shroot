@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <poll.h>
@@ -126,12 +127,12 @@ static void native_ioctls(int patched,int filtered) {
     for (unsigned i=0;i<64;++i) {
         int enabled=i&1;
         assert(!live_ioctl(pipefd[0],FIONBIO,&enabled,0));
-        assert(!!(fcntl(alias,F_GETFL)&O_NONBLOCK)==enabled);
+        assert(!!(md_test_status_flags(alias)&O_NONBLOCK)==enabled);
         assert(live_ioctl(alias,FIONBIO,(void *)1,0)==-EFAULT);
         if (filtered) {
             int denied=!enabled;
             assert(live_ioctl(alias,FIONBIO,&denied,7)==-EACCES);
-            assert(!!(fcntl(pipefd[0],F_GETFL)&O_NONBLOCK)==enabled);
+            assert(!!(md_test_status_flags(pipefd[0])&O_NONBLOCK)==enabled);
         }
     }
     assert(!close(alias) && !close(pipefd[0]) && !close(pipefd[1]));
@@ -157,8 +158,30 @@ static void protection_readmission(int patched,int filtered) {
     for (unsigned i=0;i<32;++i) { assert(invoke()==getuid()); publication_check((uintptr_t)invoke,0); }
     assert(!live_protect(writable,1,PROT_READ|PROT_EXEC));
     assert(invoke()==getuid()); publication_check((uintptr_t)invoke,patched);
+    assert(!live_protect(writable,1,PROT_READ|PROT_WRITE));
+    assert(*(volatile uint32_t *)&deferred[1]==UINT32_C(0xd4000001));
     assert(!live_unmap(writable,page));
-    puts("PASS SVC protection readmission: partial-page protection, first eligible call and patched unmap");
+    puts("PASS SVC protection readmission: first eligible call and original instruction before writable reuse");
+}
+static void partial_page_move(int patched) {
+    size_t page=(size_t)getpagesize();
+    char *source=mmap(NULL,2*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(source!=MAP_FAILED);
+    uint32_t *tail=(void *)(source+page-16);
+    const uint32_t program[]={0xd2800008|(SYS_getuid<<5),0xd4000001,0xd65f03c0};
+    memcpy(tail,program,sizeof(program));
+    __builtin___clear_cache((char *)tail,(char *)tail+sizeof(program));
+    assert(!mprotect(source,page,PROT_READ|PROT_EXEC));
+    long (*invoke)(void)=(void *)tail;
+    assert(invoke()==getuid()); publication_check((uintptr_t)tail,patched);
+    char *dst=source+page;
+    assert(mremap(source,1,1,MREMAP_FIXED|MREMAP_MAYMOVE,dst)==dst);
+    tail=(void *)(dst+page-16);
+    assert(!memcmp(tail,program,sizeof(program)));
+    invoke=(void *)tail;
+    assert(invoke()==getuid());
+    assert(!munmap(dst,page));
+    puts("PASS SVC partial mremap: moved tail retains original instructions and call result");
 }
 static void first_encounter(int patched,int filtered) {
     if (filtered) {
@@ -1268,6 +1291,15 @@ static void distant_sites(int patched,int filtered) {
     puts("PASS SVC distant sites: 24 regions, first-call publication, policy denial and fork");
 }
 int main(int argc,char **argv) {
+    if (argc==3 && !strcmp(argv[1],"partial-move")) {
+        partial_page_move(!strcmp(argv[2],"patched")); return 0;
+    }
+    if (argc==3 && !strcmp(argv[1],"protection-exec")) {
+        char *next[]={argv[0],"protection-readmission",argv[2],NULL};
+        char *env[]={!strcmp(argv[2],"patched") ? "SHROOT_MACHINE_ENTRY=0" : "SHROOT_MACHINE_ENTRY=1",NULL};
+        execve(argv[0],next,env);
+        assert(!"execve of protection fixture failed");
+    }
     if (argc>1 && !strcmp(argv[1],"debugger-rearm")) {
         debugger_rearm(argc>2 && !strcmp(argv[2],"patched"),argc>3); return 0;
     }

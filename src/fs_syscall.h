@@ -51,12 +51,8 @@ static inline int md_fs_syscall_decode(struct md_fs_syscall *s,struct md_fs_requ
         return error ? error : 1;
     }
     case SYS_newfstatat: case SYS_statx: {
-        unsigned flags=(unsigned)a[nr==SYS_statx ? 2 : 3];
-        if (nr==SYS_statx) {
-            if ((flags&AT_STATX_SYNC_TYPE)==AT_STATX_SYNC_TYPE || (a[3]&STATX__RESERVED)) return -EINVAL;
-            flags&=~AT_STATX_SYNC_TYPE;
-        }
-        if (flags&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT)) return -EINVAL;
+        int flags=md_fs_stat_flags(nr,a[2],a[3]);
+        if (flags<0) return flags;
         q->operation=MD_FS_STAT; q->flags=flags;
         q->mode=md_fs_stat_mode(nr,a[3]);
         s->copy=nr==SYS_statx ? MD_FS_COPY_STATX : MD_FS_COPY_STAT;
@@ -78,16 +74,16 @@ static inline int md_fs_syscall_decode(struct md_fs_syscall *s,struct md_fs_requ
         q->mode=(unsigned)a[1];
         q->attributes.uid=(unsigned)a[1]; q->attributes.gid=(unsigned)a[2]; return 1;
     case SYS_utimensat:
-        if (a[3]&~(AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)) return -EINVAL;
+        if ((unsigned)a[3]&~(AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)) return -EINVAL;
         if (!a[1] && (a[3]&AT_SYMLINK_NOFOLLOW)) return -EINVAL;
         q->operation=MD_FS_UTIMENS; q->flags=(unsigned)a[3]; s->times=a[2];
         q->attributes.nanos[0]=q->attributes.nanos[1]=UTIME_NOW; return 1;
     case SYS_getdents64:
-        q->operation=MD_FS_GETDENTS; q->capacity=a[2]>capacity ? capacity : a[2];
+        q->operation=MD_FS_GETDENTS; q->capacity=md_fs_output_capacity(a[2],capacity);
         s->copy=MD_FS_COPY_BYTES; s->output=a[1]; return 1;
     case SYS_readlinkat:
         if ((int)a[3]<=0) return -EINVAL;
-        q->operation=MD_FS_READLINK; q->capacity=a[3]>capacity ? capacity : a[3];
+        q->operation=MD_FS_READLINK; q->capacity=md_fs_output_capacity(a[3],capacity);
         s->copy=MD_FS_COPY_LINK; s->output=a[2]; return 1;
     case SYS_symlinkat:
         q->operation=MD_FS_SYMLINK; q->directory[0]=(int)a[1];

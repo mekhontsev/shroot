@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -34,18 +35,44 @@ static void ready(int fd,int expected) {
     assert(poll(&p,1,0)==expected);
     assert(p.revents==(expected ? POLLIN : 0));
 }
+static void embedded_observers(void) {
+    struct md_control_changes stream={0};
+    struct md_control_observer a,b,c;
+    md_control_observer_open(&a,&stream);
+    md_control_observer_open(&b,&stream);
+    md_control_observer_open(&c,&stream);
+    int aw=md_control_observer_watch(&a),bw=md_control_observer_watch(&b);
+    assert(aw>=0 && bw>=0 && aw!=bw && c.wake==-1);
+    atomic_store(&no_allocation,1);
+    for (unsigned i=0;i<16384;++i) assert(!md_control_changes_publish(&stream));
+    assert(md_control_observer_poll(&a)==1);
+    ready(aw,0); ready(bw,1);
+    assert(md_control_observer_poll(&c)==1 && c.wake==-1);
+    assert(!md_control_changes_publish(&stream));
+    int cw=md_control_observer_watch(&c); assert(cw>=0);
+    md_control_observer_close(&b);
+    ready(aw,1); ready(cw,1);
+    assert(md_control_observer_poll(&a)==1 && !md_control_observer_poll(&a));
+    md_control_observer_close(&c);
+    assert(!md_control_changes_publish(&stream));
+    ready(aw,1);
+    md_control_observer_close(&a);
+    assert(!stream.first);
+    atomic_store(&no_allocation,0);
+}
 static void independent_opens(void) {
+    embedded_observers();
     struct md_control_event *source=md_control_event_new(); assert(source);
     struct md_control_cursor a,b,c;
     md_control_cursor_open(&a,source); md_control_cursor_open(&b,source);
-    assert(a.wake==-1 && b.wake==-1);
+    assert(a.observer.wake==-1 && b.observer.wake==-1);
     assert(!md_control_cursor_poll(&a));
     assert(!md_control_event_publish(source));
     md_control_cursor_open(&c,source);
     int aw=md_control_cursor_watch(&a),bw=md_control_cursor_watch(&b);
     assert(aw>=0 && bw>=0 && aw!=bw && md_control_cursor_watch(&a)==aw);
-    assert(fcntl(aw,F_GETFD)&FD_CLOEXEC);
-    assert(fcntl(aw,F_GETFL)&O_NONBLOCK);
+    assert(fcntl(aw,F_GETFD)==FD_CLOEXEC);
+    assert(md_test_status_flags(aw)&O_NONBLOCK);
     ready(aw,1); ready(bw,1);
     assert(md_control_cursor_poll(&a)==1);
     ready(aw,0); ready(bw,1);

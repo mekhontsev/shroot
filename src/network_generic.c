@@ -2,7 +2,6 @@
 #include "netlink_attributes.h"
 #include <errno.h>
 #include <linux/genetlink.h>
-#include <linux/rtnetlink.h>
 #include <string.h>
 
 static int lookup(const struct nlmsghdr *h,int dump) {
@@ -12,16 +11,13 @@ static int lookup(const struct nlmsghdr *h,int dump) {
     struct md_netlink_cursor cursor={(const char *)g+GENL_HDRLEN,h->nlmsg_len-NLMSG_LENGTH(GENL_HDRLEN)};
     struct md_netlink_attribute a; int result;
     int id=-EINVAL,name=-EINVAL;
-    unsigned seen=0;
-    while ((result=md_netlink_attribute_next(&cursor,&a))>0) {
+    uint64_t seen=0;
+    while ((result=md_netlink_field_next(&cursor,&a,&seen))>0) {
         unsigned type=a.type;
         if (type!=CTRL_ATTR_FAMILY_ID && type!=CTRL_ATTR_FAMILY_NAME) return -EOPNOTSUPP;
-        if (seen&(1U<<type)) return -EINVAL;
-        seen|=1U<<type;
         if (type==CTRL_ATTR_FAMILY_ID) {
             uint16_t value;
-            if (a.size!=sizeof(value)) return -EINVAL;
-            memcpy(&value,a.data,sizeof(value));
+            if (md_netlink_read(&a,&value,sizeof(value))) return -EINVAL;
             id=value==GENL_ID_CTRL ? 0 : -ENOENT;
         } else {
             size_t size=a.size;
@@ -43,23 +39,22 @@ static int describe(struct md_network_message *out,const struct nlmsghdr *h,uint
     if (!error) error=md_network_message_attribute(out,CTRL_ATTR_VERSION,&version,sizeof(version));
     if (!error) error=md_network_message_attribute(out,CTRL_ATTR_HDRSIZE,&zero,sizeof(zero));
     if (!error) error=md_network_message_attribute(out,CTRL_ATTR_MAXATTR,&maximum,sizeof(maximum));
-    /* Fixed family metadata is encoded with the same attribute writer as
-     * route messages; nested lengths exclude their outer netlink header. */
-    union { struct nlmsghdr align; unsigned char bytes[128]; } nested={0};
-    struct md_network_message inner={.data=nested.bytes,.capacity=sizeof(nested),.message=&nested.align,.size=NLMSG_HDRLEN};
+    /* nlctrl encodes both list levels without NLA_F_NESTED. */
+    size_t list,entry;
     uint32_t command=CTRL_CMD_GETFAMILY,flags=GENL_CMD_CAP_DO|GENL_CMD_CAP_DUMP|GENL_CMD_CAP_HASPOL;
-    if (!error) error=md_network_message_attribute(&inner,CTRL_ATTR_OP_ID,&command,sizeof(command));
-    if (!error) error=md_network_message_attribute(&inner,CTRL_ATTR_OP_FLAGS,&flags,sizeof(flags));
-    union { struct nlmsghdr align; unsigned char bytes[144]; } group={0};
-    struct md_network_message outer={.data=group.bytes,.capacity=sizeof(group),.message=&group.align,.size=NLMSG_HDRLEN};
-    if (!error) error=md_network_message_attribute(&outer,1,nested.bytes+NLMSG_HDRLEN,inner.size-NLMSG_HDRLEN);
-    if (!error) error=md_network_message_attribute(out,CTRL_ATTR_OPS,group.bytes+NLMSG_HDRLEN,outer.size-NLMSG_HDRLEN);
-    inner.size=outer.size=NLMSG_HDRLEN;
+    if (!error) error=md_network_message_nest_noflag(out,CTRL_ATTR_OPS,&list);
+    if (!error) error=md_network_message_nest_noflag(out,1,&entry);
+    if (!error) error=md_network_message_attribute(out,CTRL_ATTR_OP_ID,&command,sizeof(command));
+    if (!error) error=md_network_message_attribute(out,CTRL_ATTR_OP_FLAGS,&flags,sizeof(flags));
+    if (!error) error=md_network_message_end_nest(out,entry);
+    if (!error) error=md_network_message_end_nest(out,list);
     uint32_t notify=MD_NETWORK_GENERIC_NOTIFY;
-    if (!error) error=md_network_message_attribute(&inner,CTRL_ATTR_MCAST_GRP_ID,&notify,sizeof(notify));
-    if (!error) error=md_network_message_attribute(&inner,CTRL_ATTR_MCAST_GRP_NAME,"notify",7);
-    if (!error) error=md_network_message_attribute(&outer,1,nested.bytes+NLMSG_HDRLEN,inner.size-NLMSG_HDRLEN);
-    if (!error) error=md_network_message_attribute(out,CTRL_ATTR_MCAST_GROUPS,group.bytes+NLMSG_HDRLEN,outer.size-NLMSG_HDRLEN);
+    if (!error) error=md_network_message_nest_noflag(out,CTRL_ATTR_MCAST_GROUPS,&list);
+    if (!error) error=md_network_message_nest_noflag(out,1,&entry);
+    if (!error) error=md_network_message_attribute(out,CTRL_ATTR_MCAST_GRP_ID,&notify,sizeof(notify));
+    if (!error) error=md_network_message_attribute(out,CTRL_ATTR_MCAST_GRP_NAME,"notify",7);
+    if (!error) error=md_network_message_end_nest(out,entry);
+    if (!error) error=md_network_message_end_nest(out,list);
     return error;
 }
 long md_network_generic(const struct nlmsghdr *h,size_t size,uint32_t port,int capped,void *data,size_t capacity) {

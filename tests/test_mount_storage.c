@@ -6,6 +6,8 @@
 #include "inode_watch.h"
 #include "inode_view.h"
 #include "inode_overlay.h"
+#include "test_fd_accounting.h"
+#include "test_mount_fault.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -19,7 +21,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-void test_mount_allocation_failure_after(int);
 static unsigned policy_reads, policy_connections;
 static int policy_failure;
 int __real_md_inode_store_reconnect(struct md_inode_lifetime *,struct md_inode_store **);
@@ -31,12 +32,6 @@ int __real_md_fs_storage_readonly(struct md_filesystem *,const struct md_view_mo
 int __wrap_md_fs_storage_readonly(struct md_filesystem *fs,const struct md_view_mount *mount) {
     ++policy_reads;
     return policy_failure ? -EIO : __real_md_fs_storage_readonly(fs,mount);
-}
-static unsigned descriptors(void) {
-    DIR *directory=opendir("/proc/self/fd"); assert(directory);
-    unsigned n=0; struct dirent *entry;
-    while ((entry=readdir(directory))) if (entry->d_name[0]!='.') ++n;
-    assert(!closedir(directory)); return n;
 }
 static void put(struct md_inode_store *s, const char *path, const char *text) {
     int fd=md_inode_open(s,-1,path,O_CREAT|O_WRONLY|O_TRUNC,0644); assert(fd>=0);
@@ -69,8 +64,7 @@ static void planned(struct md_filesystem *fs,const char *path,unsigned flags,con
     if (error) { assert(!origin); return; }
     assert(origin && r.open_completion.kind==MD_OPEN_PLAN);
     struct stat st; assert(!fstat(md_fs_anchor_fd(origin),&st));
-    assert(r.open_completion.backing_device==(uint64_t)st.st_dev
-        && r.open_completion.backing_inode==(uint64_t)st.st_ino);
+    assert(md_fd_identity_same(r.open_completion.backing,md_fd_identity(&st)));
     if (flags&O_PATH) {
         char path[64];
         unsigned native=md_open_plan_path(path,0,(unsigned)md_fs_anchor_fd(origin),flags,st.st_mode);
@@ -112,7 +106,7 @@ static void image_aliases(struct md_filesystem *fs) {
     puts("PASS named image lookup: hardlinks and symlinks retain resolved names and per-mount identities");
 }
 static void file_binds(const char *base) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char path[PATH_MAX];
     assert(snprintf(path,sizeof(path),"%s/storage-file-binds",base)<PATH_MAX);
     struct md_inode_store *store=NULL;
@@ -142,18 +136,23 @@ static void file_binds(const char *base) {
     contents(&fs,"/source-alias",NULL,"shared"); contents(&fs,"/recursive",NULL,"shared");
     md_fs_mounts_close(&fs); md_fs_storage_close(&storage);
     md_inode_store_close(store); md_identity_release(&root);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS file binds: hardlink sources, recursive/plain binds, locked siblings and independent policy");
 }
 static void socket_binds(const char *base) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char path[PATH_MAX];
     assert(snprintf(path,sizeof(path),"%s/storage-socket-binds",base)<PATH_MAX);
     struct md_inode_store *store=NULL;
     assert(!md_inode_store_open(path,1,&store));
     struct md_identity root=md_identity_new(0,0); store->identity=&root;
     int server=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(server>=0);
-    assert(!md_inode_socket_bind(store,-1,"/socket","/socket",0600,server));
+    struct sockaddr_un bound,observed;
+    assert(!md_inode_socket_bind(store,-1,"/socket","/socket",0600,server,&bound));
+    socklen_t size=sizeof(observed);
+    assert(!getsockname(server,(void *)&observed,&size));
+    assert(size==offsetof(struct sockaddr_un,sun_path)+1+strlen(bound.sun_path+1)
+        && !memcmp(&bound,&observed,size));
     int pin=md_inode_open(store,-1,"/socket",O_PATH,0); assert(pin>=0);
     assert(md_inode_reopen(store,pin,O_RDONLY,0)==-ENXIO);
     assert(!close(pin));
@@ -162,6 +161,7 @@ static void socket_binds(const char *base) {
     put(store,"/mounted","target"); put(store,"/plain","plain");
     char expected[108];
     assert(!md_inode_socket_address(store,-1,"/socket",expected,sizeof(expected)));
+    assert(!strcmp(expected,bound.sun_path+1));
     struct md_fs_storage_cache storage={0};
     struct md_filesystem fs={.store=store,.storage=&storage};
     assert(!md_fs_mounts_open(&fs,NULL,0));
@@ -191,11 +191,11 @@ static void socket_binds(const char *base) {
     assert(r.error==-ECONNREFUSED);
     md_fs_mounts_close(&fs); md_fs_storage_close(&storage);
     md_inode_store_close(store); md_identity_release(&root);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS socket binds: readonly hardlink mount retains endpoint after unlink and permits connections");
 }
 static void readonly_root(const char *base) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char path[PATH_MAX];
     assert(snprintf(path,sizeof(path),"%s/storage-readonly-root",base)<PATH_MAX);
     struct md_inode_store *store=NULL;
@@ -230,7 +230,7 @@ static void readonly_root(const char *base) {
     assert(r.error==-EROFS);
     md_fs_mounts_close(&fs); md_fs_storage_close(&storage);
     md_inode_store_close(store); md_identity_release(&root);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS readonly root: writable child symlink replacement/unlink preserve target and root policy");
 }
 static int subscribe(struct md_filesystem *fs, int reader, const char *path) {
@@ -246,7 +246,7 @@ static void watches(struct md_filesystem *fs, const char *extra) {
     struct md_inode_store *peers[2];
     for (unsigned i=0;i<2;++i) assert(!md_inode_store_open(extra,0,&peers[i]));
     for (unsigned i=0;i<2;++i) md_inode_store_close(peers[i]);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     int reader=md_inode_watch_create(fs->store,IN_CLOEXEC|IN_NONBLOCK); assert(reader>=0);
     int base=subscribe(fs,reader,"/"), mounted=subscribe(fs,reader,"/volume");
     assert(base!=mounted && subscribe(fs,reader,"/alias")==mounted);
@@ -276,12 +276,12 @@ static void watches(struct md_filesystem *fs, const char *extra) {
     }
     assert(seen==31);
     close(reader); assert(!md_inode_watch_pump(fs->store));
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS mounted-store watches: one instance, independent sources, alias deduplication, external writer and cleanup");
 }
 static void fifo_custody(struct md_filesystem *fs) {
     md_fs_storage_close(fs->storage);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_inode_store *store=NULL;
     assert(!md_fs_storage_get(fs,&fs->mounts->tree->mounts[0],&store));
     assert(!md_inode_mknod(store,-1,"/fifo",S_IFIFO|0600,0));
@@ -307,12 +307,12 @@ static void fifo_custody(struct md_filesystem *fs) {
     for (unsigned side=0;side<2;++side) {
         close(endpoints[side]); md_fs_anchor_release(origins[side]);
     }
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS FIFO custody: cache eviction, independent reconnect, bind aliases and final descriptor cleanup");
 }
 static void storage_cache(struct md_inode_store *main, const char *base) {
     enum { COUNT=MD_FS_STORAGE_CACHE_LIMIT+3 };
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_inode_lifetime *leases[COUNT];
     struct md_fs_storage_cache cache={0};
     struct md_filesystem fs={.store=main,.storage=&cache};
@@ -348,11 +348,11 @@ static void storage_cache(struct md_inode_store *main, const char *base) {
         assert(!md_inode_store_open_exclusive(path,&exclusive));
         md_inode_store_close(exclusive);
     }
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS mounted-store cache: bounded LRU, active scopes, reconnect and maintenance-lease release");
 }
 static void projected_root_window(const char *base) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char path[PATH_MAX];
     assert(snprintf(path,sizeof(path),"%s/projected-root-window",base)<PATH_MAX);
     struct md_inode_store *main=NULL;
@@ -389,12 +389,12 @@ static void projected_root_window(const char *base) {
     }
     md_fs_anchor_release(anchor); md_fs_mounts_close(&fs); md_fs_storage_close(&cache);
     md_inode_store_close(main); md_identity_release(&identity);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS projected root: cold/cached reconnect releases only the outer operation window");
 }
 static void deferred_storage(struct md_inode_store *main,const char *base) {
     enum { COUNT=MD_FS_STORAGE_CACHE_LIMIT*2+3 };
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_fs_storage_cache cache={0};
     struct md_filesystem fs={.store=main,.storage=&cache};
     struct md_inode_lifetime *leases[COUNT];
@@ -436,18 +436,30 @@ static void deferred_storage(struct md_inode_store *main,const char *base) {
         struct md_view_mount mount={.backing=MD_MOUNT_INODE,.storage=leases[i]};
         assert(!md_fs_storage_enter(&fs,&mount,&scopes[i]));
     }
-    for (unsigned i=COUNT;i--;) md_fs_storage_leave(&scopes[i]);
+    /* Leave the oldest connection pinned while the rest become idle at
+     * once. Only the newest idle connections should survive the trim. */
+    for (unsigned i=1;i<COUNT;++i) md_fs_storage_leave(&scopes[i]);
     md_fs_storage_prune(&cache);
     assert(cache.count==MD_FS_STORAGE_CACHE_LIMIT);
+    unsigned reconnects=policy_connections;
+    for (unsigned i=COUNT-MD_FS_STORAGE_CACHE_LIMIT+1;i<COUNT;++i) {
+        struct md_view_mount mount={.backing=MD_MOUNT_INODE,.storage=leases[i]};
+        struct md_inode_store *s=NULL;
+        assert(!md_fs_storage_get(&fs,&mount,&s) && policy_connections==reconnects);
+    }
+    struct md_view_mount oldest={.backing=MD_MOUNT_INODE,.storage=leases[0]};
+    struct md_inode_store *existing=NULL;
+    assert(!md_fs_storage_get(&fs,&oldest,&existing) && existing==scopes[0].store);
+    md_fs_storage_leave(&scopes[0]);
     for (unsigned i=0;i<COUNT;++i) md_inode_lifetime_release(leases[i]);
     md_fs_storage_prune(&cache);
     assert(!cache.count && !cache.connections);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS deferred storage: births and nested scopes exceed idle-cache capacity, publish/cancel/forget and release all connections");
 }
 static void projection_policy(struct md_inode_store *main,const char *base) {
     enum { COUNT=MD_FS_STORAGE_CACHE_LIMIT*2+1 };
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/policy-catalogue",base);
     struct md_inode_store *catalogue=NULL;
     assert(!md_inode_store_open(path,1,&catalogue));
@@ -503,12 +515,12 @@ static void projection_policy(struct md_inode_store *main,const char *base) {
     md_fs_storage_close(&cache);
     for (unsigned i=0;i<COUNT;++i) md_inode_lifetime_release(leases[i]);
     md_inode_store_close(catalogue);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS projection policy: one connection per catalogue, fresh peer/upper remounts, no mount-flag leakage or FD retention");
 }
-static void table_policy(const char *base) {
+void test_mount_table_policy(const char *base) {
     enum { COUNT=MD_FS_STORAGE_CACHE_LIMIT+3, ALIASES=4 };
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/table-policy",base);
     struct md_inode_store *main=NULL,*stores[COUNT];
     struct md_inode_lifetime *leases[COUNT];
@@ -516,6 +528,16 @@ static void table_policy(const char *base) {
     struct md_fs_storage_cache cache={0};
     struct md_filesystem fs={.store=main,.storage=&cache};
     assert(!md_fs_mounts_open(&fs,NULL,0));
+    /* A bind of the selected root's own store shares its superblock, even
+     * when another view has a different per-mount policy. */
+    assert(!md_inode_mkdir(main,-1,"/local",0755));
+    assert(!md_inode_mkdir(main,-1,"/alias",0755));
+    struct md_view_location local;
+    assert(!md_view_walk(&fs,-1,NULL,"/alias",1,0,0,&local));
+    int dir=md_inode_open(main,-1,"/local",O_PATH|O_DIRECTORY,0); assert(dir>=0);
+    struct md_mount_source bind={.fd=dir,.backing=MD_MOUNT_INODE,.policy=MD_MOUNT_READONLY};
+    assert(!md_view_attach_source(&fs,&bind,&local,NULL));
+    close(dir); md_view_location_close(&local);
     for (unsigned i=0;i<COUNT;++i) {
         snprintf(path,sizeof(path),"%s/table-policy-%u",base,i);
         assert(!md_inode_store_open(path,1,&stores[i]));
@@ -544,15 +566,25 @@ static void table_policy(const char *base) {
             md_fs_storage_close(&cache);
             policy_reads=policy_connections=0;
             int fd=md_fs_mount_table(&fs,info,0); assert(fd>=0);
+            if (!info && !pass) assert(!fs.mounts->native_ids);
             assert(policy_reads==COUNT+1 && policy_connections==COUNT);
             assert(cache.count<=MD_FS_STORAGE_CACHE_LIMIT);
             FILE *table=fdopen(fd,"r"); assert(table);
             char *line=NULL; size_t capacity=0;
-            unsigned seen=0,previous=0;
+            unsigned seen=0,previous=0,local_seen=0;
             while (getline(&line,&capacity,table)>=0) {
                 char options[64]; unsigned id=0,i,alias;
                 if (info) assert(sscanf(line,"%u %*u %*s %*s %4095s %63s",&id,path,options)==3);
                 else assert(sscanf(line,"%*s %4095s %*s %63s",path,options)==2);
+                if (!strcmp(path,"/alias")) {
+                    ++local_seen;
+                    assert(!strcmp(options,"ro"));
+                    if (info) {
+                        char *separator=strstr(line," - "); assert(separator);
+                        assert(sscanf(separator+3,"%*s %*s %63s",options)==1 && !strcmp(options,"rw"));
+                    }
+                    continue;
+                }
                 if (sscanf(path,"/policy-%u-%u",&i,&alias)!=2) continue;
                 assert(i<COUNT && alias<ALIASES && seen++==alias*COUNT+i);
                 int ro=(i+pass)%2;
@@ -564,22 +596,22 @@ static void table_policy(const char *base) {
                 }
                 assert(!strcmp(options,ro ? "ro" : "rw"));
             }
-            assert(!ferror(table) && seen==COUNT*ALIASES);
+            assert(!ferror(table) && seen==COUNT*ALIASES && local_seen==1);
             free(line); assert(!fclose(table));
         }
     }
-    unsigned live=descriptors();
+    unsigned live=md_test_open_fds();
     policy_failure=1; assert(md_fs_mount_table(&fs,1,0)==-EIO); policy_failure=0;
-    assert(descriptors()==live);
+    assert(md_test_open_fds()==live);
     md_fs_mounts_close(&fs); md_fs_storage_close(&cache);
     for (unsigned i=0;i<COUNT;++i) md_inode_lifetime_release(leases[i]);
     md_inode_store_close(main);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS table policies: one read/reconnect per superblock, bounded cache, fresh peer remounts and stable alias order");
 }
-static void mixed_graph_custody(const char *base) {
-    unsigned before=descriptors();
-    const char *names[]={"/first","/second","/third","/fourth"};
+static void mixed_graph_custody(const char *base,int projected) {
+    unsigned before=md_test_open_fds();
+    const char *names[]={"/first","/second","/third","/fourth","/reopened"};
     char path[PATH_MAX];
     assert(snprintf(path,sizeof(path),"%s/mixed-main",base)<PATH_MAX);
     struct md_inode_store *main=NULL;
@@ -588,22 +620,32 @@ static void mixed_graph_custody(const char *base) {
     struct md_filesystem sender={.store=main,.storage=&cache};
     assert(!md_fs_mounts_open(&sender,NULL,0));
     unsigned dynamic[2]={0};
-    for (unsigned i=0;i<4;++i) {
+    for (unsigned i=0;i<5;++i) {
         assert(!md_inode_mkdir(main,-1,names[i],0755));
-        assert(snprintf(path,sizeof(path),"%s/mixed-store-%u",base,i)<PATH_MAX);
+        assert(snprintf(path,sizeof(path),"%s/mixed-store-%u",base,i%4)<PATH_MAX);
         struct md_inode_store *store=NULL;
-        assert(!md_inode_store_open(path,1,&store));
-        if (i%2) {
+        if (projected && i%2) {
+            assert(!md_inode_view_create(main,MD_FILESYSTEM_OVERLAY,&store));
+        } else {
+            assert(!md_inode_store_open(path,i<4,&store));
+        }
+        if (i%2 && !projected) {
             assert(snprintf(path,sizeof(path),"%s/mixed-lower-%u",base,i)<PATH_MAX);
             struct md_inode_store *lower=NULL;
             assert(!md_inode_store_open(path,1,&lower));
             put(lower,"/value",names[i]);
             assert(!md_inode_store_seal(lower) && !md_inode_snapshot(lower,store));
             md_inode_store_close(lower);
+        } else if (i<4) {
+            put(store,"/value",names[i]);
+        } else {
+            const struct md_inode_lifetime *first=sender.mounts->tree->mounts[0].storage;
+            assert(first!=store->lifetime && md_inode_lifetime_same(first,store->lifetime));
+        }
+        if (i%2) {
             dynamic[i/2]=md_inode_custody_rights(store->lifetime);
             assert(dynamic[i/2]>MD_INODE_CUSTODY_ROOT_FDS);
         } else {
-            put(store,"/value",names[i]);
             assert(md_inode_custody_rights(store->lifetime)==MD_INODE_CUSTODY_ROOT_FDS);
         }
         struct md_view_location target;
@@ -633,20 +675,29 @@ static void mixed_graph_custody(const char *base) {
     assert(md_mount_graph_restore(&second,again,&receiver.mounts)==-EPROTO);
     assert(!receiver.mounts && !second.fd && !second.count);
     assert(!md_mount_graph_restore(&first,stream,&receiver.mounts));
-    for (unsigned i=0;i<4;++i) {
+    assert(receiver.mounts->tree->mounts[0].storage==receiver.mounts->tree->mounts[4].storage);
+    for (unsigned i=0;i<5;++i) {
         assert(snprintf(path,sizeof(path),"%s/value",names[i])<PATH_MAX);
-        contents(&receiver,path,NULL,names[i]);
+        contents(&receiver,path,NULL,names[i%4]);
     }
     md_fs_mounts_close(&receiver); md_fs_storage_close(&cache); md_inode_store_close(main);
-    assert(descriptors()==before);
-    puts("PASS mixed graph custody: interleaved layered stores, publisher exit and swapped store rejection");
+    assert(md_test_open_fds()==before);
+    puts(projected ? "PASS mixed graph custody: independent overlay scopes of one catalogue"
+        : "PASS mixed graph custody: interleaved layered stores, publisher exit and swapped store rejection");
+}
+void test_mount_graph_stores(const char *base) {
+    md_test_prepare_fd_transfer();
+    mixed_graph_custody(base,0);
+    char scopes[PATH_MAX];
+    assert(snprintf(scopes,sizeof(scopes),"%s/scoped-custody",base)<PATH_MAX && !mkdir(scopes,0700));
+    mixed_graph_custody(scopes,1);
 }
 void test_mount_storage(const char *base) {
-    mixed_graph_custody(base);
+    test_mount_graph_stores(base);
     file_binds(base);
     socket_binds(base);
     readonly_root(base);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char path[PATH_MAX], extra[PATH_MAX], moved[PATH_MAX];
     assert(snprintf(path,sizeof(path),"%s/storage-main",base)<PATH_MAX);
     assert(snprintf(extra,sizeof(extra),"%s/storage-extra",base)<PATH_MAX);
@@ -744,11 +795,11 @@ void test_mount_storage(const char *base) {
     assert(!md_mount_graph_import(&parcel,&received.mounts));
     assert(received.mounts->tree->mounts[0].storage==received.mounts->tree->mounts[1].storage);
     contents(&received,"/alias/value",NULL,"shared");
-    unsigned live=descriptors();
+    unsigned live=md_test_open_fds();
     for (unsigned i=0;i<3;++i) {
         assert(!md_mount_graph_export(copy.mounts,copy.store->lifetime->root,&parcel));
         assert(!md_mount_graph_import(&parcel,&received.mounts));
-        assert(descriptors()==live);
+        assert(md_test_open_fds()==live);
     }
     /* Even an interned graph validates its complete custody, not only IDs. */
     assert(!md_mount_graph_export(copy.mounts,copy.store->lifetime->root,&parcel));
@@ -756,7 +807,7 @@ void test_mount_storage(const char *base) {
     parcel.fd[parcel.count-2]=fcntl(main->lifetime->root,F_DUPFD_CLOEXEC,3);
     assert(parcel.fd[parcel.count-2]>=0);
     assert(md_mount_graph_import(&parcel,&received.mounts)==-EPROTO);
-    assert(descriptors()==live);
+    assert(md_test_open_fds()==live);
     int reached=0;
     for (int n=0;n<16 && !reached;++n) {
         assert(!md_mount_graph_export(copy.mounts,copy.store->lifetime->root,&parcel));
@@ -766,7 +817,7 @@ void test_mount_storage(const char *base) {
         test_mount_allocation_failure_after(-1);
         if (!error) { assert(candidate); md_mount_namespace_release(candidate); reached=1; }
         else assert(error==-ENOMEM && !candidate);
-        assert(!parcel.fd && !parcel.count && descriptors()==live);
+        assert(!parcel.fd && !parcel.count && md_test_open_fds()==live);
     }
     assert(reached);
     mount_call(&fs,MD_FS_MOUNT_UMOUNT,MNT_DETACH,"/alias",NULL);
@@ -824,8 +875,8 @@ void test_mount_storage(const char *base) {
     projected_root_window(base);
     deferred_storage(main,base);
     projection_policy(main,base);
-    table_policy(base);
+    test_mount_table_policy(base);
     main->identity=NULL; md_identity_release(&root); md_inode_store_close(main);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS mounted inode storage: identity, symlinks, bind/copy, policy, portable custody and old dirfd");
 }

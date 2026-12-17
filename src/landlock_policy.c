@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 struct inode_pin { atomic_uint refs; int fd; };
@@ -14,7 +15,6 @@ static void pin_release(struct inode_pin *pin) {
     if (pin && atomic_fetch_sub(&pin->refs,1)==1) { close(pin->fd); free(pin); }
 }
 struct md_landlock_ruleset {
-    atomic_uint refs;
     uint64_t handled;
     size_t count;
     struct rule *rules;
@@ -28,15 +28,11 @@ struct md_landlock_policy {
 struct md_landlock_ruleset *md_landlock_ruleset_new(uint64_t handled) {
     if (!handled || (handled&~MD_LL_ALL)) { errno=handled ? EINVAL : ENOMSG; return NULL; }
     struct md_landlock_ruleset *r=calloc(1,sizeof(*r));
-    if (r) { atomic_init(&r->refs,1); r->handled=handled; }
-    return r;
-}
-struct md_landlock_ruleset *md_landlock_ruleset_retain(struct md_landlock_ruleset *r) {
-    if (r) atomic_fetch_add(&r->refs,1);
+    if (r) r->handled=handled;
     return r;
 }
 void md_landlock_ruleset_release(struct md_landlock_ruleset *r) {
-    if (!r || atomic_fetch_sub(&r->refs,1)!=1) return;
+    if (!r) return;
     for (size_t i=0;i<r->count;++i) {
         md_inode_lifetime_release(r->rules[i].key.store); pin_release(r->rules[i].pin);
     }

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "launch_peer.h"
+#include "hex_id.h"
 #include "launch_peer_wire.h"
 #include "fs_wire.h"
 #include <errno.h>
@@ -23,7 +24,7 @@ static int owner(const struct md_launch_registration *local) {
     close(process); return r;
 }
 static int address(const char *id, struct sockaddr_un *out) {
-    if (!id || strlen(id)!=32 || strspn(id,"0123456789abcdef")!=32) return -EINVAL;
+    if (!md_hex_id(id)) return -EINVAL;
     char name[80];
     snprintf(name,sizeof(name),"shroot.peer.%u.%s",(unsigned)getuid(),id);
     return (int)md_fs_address(name,out);
@@ -89,7 +90,6 @@ int md_launch_peer_receive(int socket, char id[33]) {
     if (!n) return -ECONNRESET;
     if (n!=sizeof(packet) || packet.magic!=MD_LAUNCH_PEER_MAGIC) return -EPROTO;
     if (packet.version!=MD_LAUNCH_PEER_VERSION) return -EPROTONOSUPPORT;
-    char value[33]; memcpy(value,packet.id,32); value[32]=0;
-    if (strspn(value,"0123456789abcdef")!=32) return -EPROTO;
-    memcpy(id,value,sizeof(value)); return 0;
+    if (!md_hex_id_field(packet.id)) return -EPROTO;
+    memcpy(id,packet.id,32); id[32]=0; return 0;
 }

@@ -15,9 +15,11 @@ CPU quotas, cpuset affinity and memory limits are retained policies, not enforce
 controls. `memory.events`/`.local` must remain quiet after the initial read and
 retire on group/controller removal. These tests keep that boundary explicit.
 
-`test_kmsg.py BUILD STORE --machine-entry` (or `--base`) verifies the private
-kernel-message device's record ABI, cursors, poll/blocking delivery, overrun and
-permissions. It does not read host logs or claim OOM observation.
+`test_resources.py BUILD --case kmsg` runs the private journal fixture in Base
+and Lazy using a disposable store. It checks record formatting, cursor sharing,
+edge- and level-triggered readiness, blocking reads, overrun and permissions.
+`test_kmsg.py BUILD STORE --machine-entry` (or `--base`) runs the same C fixture
+in a prepared store. Neither test reads host logs or observes host OOM events.
 `test_proc_policy.py` covers private proc inventories and advisory kernel-policy
 values through original and newly mounted proc views, including denied writers
 and explicitly rejected strict overcommit. Repeat supported fixtures with

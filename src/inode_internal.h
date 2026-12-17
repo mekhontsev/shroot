@@ -1,6 +1,8 @@
 #ifndef MD_INODE_INTERNAL_H
 #define MD_INODE_INTERNAL_H
 #include "inode_store.h"
+#include "inode_xattr.h"
+#include "hex_id.h"
 #include <limits.h>
 #include <sqlite3.h>
 #include "guest_identity.h"
@@ -21,6 +23,7 @@ struct md_inode_boundary {
 };
 
 #define MDI_ROOT "00000000000000000000000000000000"
+#define MDI_COPY_PREFIX ".copy-"
 #define MDI_SOURCES 256
 struct md_inode_lifetime {
     atomic_uint refs;
@@ -32,17 +35,36 @@ struct md_inode_lifetime {
     ino_t inode;
     char scope[33];
     int scope_lease;
+    /* Slot zero denotes the local objects directory. Lower IDs may have gaps. */
+    unsigned source_limit;
+    struct mdi_source_update *source_update;
+    struct mdi_volume { dev_t label, live; } *external;
+    unsigned external_count;
     int sources[MDI_SOURCES], source_leases[MDI_SOURCES];
 };
 /* Consumes the validated root/lease FD only on success. */
 struct md_inode_lifetime *mdi_lifetime_new(int root, const struct stat *);
+/* Consumes the validated directory and its lease in an unused lower slot. */
+void mdi_lifetime_add_source(struct md_inode_lifetime *,unsigned id,int objects,int lease);
+int mdi_source_changing(struct md_inode_store *,unsigned added);
+int mdi_source_retiring(struct md_inode_store *,unsigned id);
+void mdi_sources_finish(struct md_inode_store *,int committed);
+int mdi_source_exportable(const struct md_inode_lifetime *,unsigned id);
+/* Share the catalogue lease, never the source set or view lease. */
+int mdi_lifetime_branch(const struct md_inode_lifetime *,struct md_inode_lifetime **);
+int mdi_store_open_projection(struct md_inode_store *,struct md_inode_store **);
 enum mdi_query { MDI_NODE, MDI_FD, MDI_LOOKUP, MDI_DIRECTORY_NAME, MDI_READDIR,
     MDI_BEGIN_WRITE, MDI_COMMIT, MDI_ROLLBACK, MDI_EVENT, MDI_EVENT_TRIM,
     MDI_EVENT_END, MDI_EVENT_SCAN, MDI_EVENT_BIRTH, MDI_EVENT_NAMES, MDI_BACKING_OBJECT, MDI_FILE_PATH, MDI_ACL,
     MDI_OVERLAY_LINK, MDI_OVERLAY_NATIVE_NAME, MDI_DATA_VERSION, MDI_ADD_NAME, MDI_DELETE_NAME, MDI_REPARENT,
-    MDI_EMPTY, MDI_CREATE_OBJECT, MDI_METADATA, MDI_RESERVE_FIRST, MDI_RESERVE_ADD, MDI_RESERVE_TAKE,
+    MDI_EMPTY, MDI_CREATE_OBJECT, MDI_IMPORT_SHARED, MDI_BIND_BODY, MDI_METADATA,
+    MDI_RESERVE_FIRST, MDI_RESERVE_ADD, MDI_RESERVE_TAKE,
     MDI_DENTRY_CAPTURE, MDI_DENTRY_PATH, MDI_DENTRY_BIRTH,
-    MDI_SUPER_READONLY, MDI_OVERLAY_READONLY, MDI_QUERY_COUNT };
+    MDI_SUPER_READONLY, MDI_OVERLAY_READONLY, MDI_STORED_ATTRIBUTES, MDI_XATTR_NAMES,
+    MDI_DETACHED_XATTR_NAMES, MDI_XATTR_VALUES, MDI_XATTR_CLEAR,
+    MDI_ACL_SET, MDI_ACL_REMOVE, MDI_CAP_GET, MDI_CAP_SET, MDI_CAP_REMOVE,
+    MDI_XATTR_GET, MDI_XATTR_SET, MDI_DETACHED_XATTR_GET, MDI_DETACHED_XATTR_SET,
+    MDI_CHANNEL, MDI_FIFO_DESCRIPTOR, MDI_QUERY_COUNT };
 struct mdi_read_cache;
 struct mdi_path_cache;
 struct mdi_stat_location {
@@ -70,6 +92,11 @@ struct mdi_directory_pins {
 };
 struct md_inode_store {
     unsigned refs;
+    /* Format 17 volume labels, resolved at catalogue admission. */
+    dev_t volume;
+    unsigned char admitted_sources[MDI_SOURCES/8];
+    struct md_inode_store *connection_owner;
+    struct mdi_source_update *source_updates;
     sqlite3 *db;
     int objects, watch_presence, locked, recording, readonly, reflink_unavailable;
     int mount_readonly, super_readonly, super_checked, nodev;
@@ -157,6 +184,9 @@ int mdi_directory_pin(const struct md_inode_store *,const struct mdi_node *);
 int mdi_overlay_native_name(struct md_inode_store *,const struct mdi_node *,const char *);
 int mdi_overlay_publish_leaf(struct md_inode_store *,const struct mdi_node *,const struct mdi_node *,const char *);
 int mdi_bind_body(struct md_inode_store *,const struct mdi_node *,struct mdi_node *);
+enum mdi_overlay_transfer { MDI_INDEX_LAYER, MDI_WRITE_UPPER };
+int mdi_overlay_metadata(struct md_inode_store *,struct mdi_node *,struct md_inode_store *,
+    const struct mdi_node *,const struct stat *,enum mdi_overlay_transfer);
 struct mdi_cache_key {
     enum mdi_query query;
     uint64_t device, inode;
@@ -165,12 +195,13 @@ struct mdi_cache_key {
 struct mdi_path_name { char parent[33], name[NAME_MAX+1]; int ambiguous; };
 int mdi_cache_name_get(struct md_inode_store *, const struct mdi_cache_key *, struct mdi_path_name *);
 void mdi_cache_name_put(struct md_inode_store *, const struct mdi_cache_key *, const struct mdi_path_name *);
-int mdi_cache_number_get(struct md_inode_store *, const struct mdi_cache_key *, uint64_t *);
-void mdi_cache_number_put(struct md_inode_store *, const struct mdi_cache_key *, uint64_t);
+int mdi_cache_dentry_get(struct md_inode_store *, const struct mdi_location *, uint64_t *);
+void mdi_cache_dentry_put(struct md_inode_store *, const struct mdi_location *, uint64_t);
 /* A NULL node stores/reads only the query's result, e.g. catalogue emptiness. */
 int mdi_cache_get(struct md_inode_store *, const struct mdi_cache_key *, struct mdi_node *, int *result);
 void mdi_cache_put(struct md_inode_store *, const struct mdi_cache_key *, const struct mdi_node *, int result);
 void mdi_cache_invalidate(struct md_inode_store *);
+void mdi_cache_rolled_back(struct md_inode_store *);
 void mdi_cache_snapshot(struct md_inode_store *, sqlite3_int64 version);
 enum mdi_dependency_kind { MDI_DEP_OBJECT, MDI_DEP_ENTRY, MDI_DEP_CHILDREN, MDI_DEP_PATH, MDI_DEP_BACKING };
 struct mdi_dependency { unsigned slot; uint64_t version; };
@@ -182,7 +213,8 @@ enum { MDI_PATH_PREFIX_DEPTH=32 };
 /* Only directory prefixes are remembered, never terminal entries, native
  * attributes or authority. Symlinks and constrained walks keep their walker. */
 struct mdi_path_prefix { unsigned count; struct mdi_node nodes[MDI_PATH_PREFIX_DEPTH]; };
-int mdi_path_prefix_get(struct md_inode_store *,const char *,struct mdi_path_prefix *,size_t *);
+struct md_path_cursor;
+int mdi_path_prefix_start(struct md_inode_store *,struct md_path_cursor *,struct mdi_node *,struct mdi_path_prefix *);
 void mdi_path_prefix_put(struct md_inode_store *,const char *,size_t,const struct mdi_path_prefix *);
 void mdi_path_cache_destroy(struct md_inode_store *);
 int mdi_landlock(struct md_inode_store *,const struct mdi_node *,const struct mdi_node *,uint64_t);
@@ -218,13 +250,22 @@ int mdi_write(struct md_inode_store *);
 int mdi_prepare(struct md_inode_store *, const char *, sqlite3_stmt **);
 int mdi_query_acquire(struct md_inode_store *, enum mdi_query, sqlite3_stmt **);
 int mdi_query_release(sqlite3_stmt *, int result);
+int mdi_read_id(sqlite3_stmt *,int column,char out[33]);
+int mdi_column_node(struct md_inode_store *,sqlite3_stmt *,int column,struct mdi_node *);
+/* Returns a positive byte length or a negative error. Borrow until the next step. */
+int mdi_borrow_name(sqlite3_stmt *,int column,const char **);
+int mdi_read_name(sqlite3_stmt *,int column,char out[NAME_MAX+1]);
 int mdi_step(struct md_inode_store *, sqlite3_stmt *);
 int mdi_bind_id(sqlite3_stmt *, int, const char *);
 int mdi_bind_name(sqlite3_stmt *, int, const char *);
 int mdi_finish(struct md_inode_store *, int);
 int mdi_name_valid(const char *);
 int mdi_node(struct md_inode_store *, const char *, struct mdi_node *);
+/* Walk the current transaction without changing the source catalogue. */
+int mdi_visit_nodes(struct md_inode_store *,
+    int (*visit)(struct md_inode_store *,const struct mdi_node *,void *),void *);
 int mdi_super_preserve_writer(struct md_inode_store *,struct mdi_node *);
+int mdi_backing_check_unused(struct md_inode_store *,const char *);
 int mdi_fd(struct md_inode_store *, int, struct mdi_node *);
 /* Unprojected descriptor identity. Cached directory pins supply only device, inode and type. */
 int mdi_fd_identity(struct md_inode_store *, int, struct mdi_node *, struct stat *);
@@ -236,7 +277,6 @@ int mdi_leaf_link(struct md_inode_store *,const struct stat *,const char *link,
 int mdi_observe_regular(struct md_inode_store *s,const struct stat *physical,const char *link,
         uint64_t dentry,int native_birth,char *out,size_t size,uint64_t *logical_inode);
 int mdi_observe_regular_stat(struct md_inode_store *,struct stat *,const char *proc_path,int native_birth);
-int mdi_fd_membership(struct md_inode_store *, int, struct mdi_node *, int *attached);
 int mdi_lookup(struct md_inode_store *, const struct mdi_node *parent, const char *, struct mdi_node *, struct stat *, struct mdi_path_pin *);
 int mdi_catalogue_lookup(struct md_inode_store *, const char *parent, const char *, struct mdi_node *);
 int mdi_stat(struct md_inode_store *, const struct mdi_node *, struct stat *);
@@ -249,9 +289,9 @@ int mdi_fstat_origin(struct md_inode_store *, int, struct mdi_node *, struct sta
 /* Projects the physical stat of this held FD sampled in the same store read scope. */
 int mdi_fstat_observed(struct md_inode_store *,int fd,struct mdi_node *,struct stat *,int native_leaf);
 int mdi_access(struct md_inode_store *, const struct mdi_node *, int);
-int mdi_permission(struct md_inode_store *, const struct mdi_node *, int, int real);
+/* Optional projected attributes belong to this node in this operation only. */
+int mdi_permission(struct md_inode_store *,const struct mdi_node *,int mode,int real,const struct stat *observed);
 int mdi_permission_as(struct md_inode_store *, const struct mdi_node *, int, const struct md_identity *);
-int mdi_permission_stat(struct md_inode_store *, const struct mdi_node *, struct stat *);
 int mdi_open_permission(struct md_inode_store *, const struct mdi_node *, int flags, const struct stat *observed);
 int mdi_sticky(struct md_inode_store *, const struct mdi_location *);
 int mdi_sticky_as(struct md_inode_store *, const struct mdi_location *, const struct md_identity *);
@@ -265,12 +305,18 @@ int mdi_acl_chmod(struct md_inode_store *, const struct mdi_node *, unsigned);
 int mdi_acl_inherit(struct md_inode_store *, const struct mdi_node *, const struct mdi_node *, unsigned);
 void md_inode_acl(struct md_inode_store *, const struct md_fs_request *, struct md_fs_result *, const struct md_fs_output *);
 int mdi_attributes(struct md_inode_store *, const struct mdi_node *, void *, size_t);
+int mdi_stored_attributes(struct md_inode_store *, const struct mdi_node *, mdi_attribute_sink, void *);
+int mdi_replace_stored_attributes(struct md_inode_store *, const struct mdi_node *,
+    struct md_inode_store *, const struct mdi_node *);
 int mdi_xattr_permission(struct md_inode_store *, const struct mdi_node *, const char *, int);
 int mdi_xattr_permission_as(struct md_inode_store *, const struct mdi_node *, const char *, int, const struct md_identity *);
 int mdi_setattr_permission(struct md_inode_store *, const struct mdi_node *, const struct md_fs_request *, const struct md_identity *);
 void md_inode_xattr(struct md_inode_store *, const struct md_fs_request *, struct md_fs_result *, const struct md_fs_output *);
 void md_inode_xattr_origin(struct md_inode_store *, const struct md_fs_request *, struct md_fs_result *, const struct md_fs_output *, int native_leaf);
 int mdi_walk(struct md_inode_store *, int, const char *, enum mdi_follow, int missing, struct mdi_location *);
+/* Existing-object queries may request the selected node, attributes, or both
+ * without materializing a parent/name pair. */
+int mdi_walk_node(struct md_inode_store *, int, const char *, enum mdi_follow, struct mdi_node *, struct stat *);
 int mdi_walk_stat(struct md_inode_store *, int, const char *, enum mdi_follow, struct mdi_location *, struct stat *);
 int mdi_path_step(struct md_inode_store *, const struct mdi_node *, const char *,
         const char *tail, uint64_t resolve, struct mdi_node *, struct stat *, struct mdi_path_pin *);
@@ -291,6 +337,11 @@ int mdi_reparent(struct md_inode_store *, const struct mdi_node *, const char *p
 int mdi_empty(struct md_inode_store *, const struct mdi_node *);
 int mdi_allocate(struct md_inode_store *, mode_t kind, mode_t mode, int flags, const char *target,
         const char *parent, struct mdi_node *, int *fd);
+/* Build an unpublished regular file. The writer borrows the FD; allocation
+ * owns synchronization, registration and close, including failed writes. */
+typedef int (*mdi_fill)(int fd, const void *context);
+int mdi_allocate_filled(struct md_inode_store *,const char *parent,struct mdi_node *,mdi_fill,const void *);
+int mdi_copy_data(int source,int destination,off_t size,void *buffer,size_t capacity);
 int mdi_allocate_root(struct md_inode_store *, struct mdi_node *);
 int mdi_commit(struct md_inode_store *, int);
 /* Publication ownership follows the SQL commit, even if event/sync retirement fails. */
@@ -302,10 +353,20 @@ int mdi_random_id(char [33]);
  * descriptor. Native data IO remains outside the namespace after this point. */
 int mdi_copy_up(struct md_inode_store *, struct mdi_node *);
 int mdi_copy_attributes(int source, int destination);
-int mdi_copy_body(struct md_inode_store *, int source, int destination, const struct stat *);
+int mdi_clone_file(struct md_inode_store *,const char *parent,struct mdi_node *,int source,const struct stat *);
 int mdi_replace_attributes(int source, int destination);
 int mdi_overlay_replace_attributes(int source, int destination);
 int mdi_sources_open(struct md_inode_store *);
+/* Final source mutation in an unpublished scope's writer transaction. */
+int mdi_sources_prune(struct md_inode_store *);
+int mdi_sources_admit(struct md_inode_store *,int repair);
+int mdi_volume_open(struct md_inode_store *);
+int mdi_volume_check_root(struct md_inode_store *,int enroll);
+int mdi_volume_source(struct md_inode_store *,int id,int fd,dev_t label,const struct stat *);
+int mdi_volume_admit(struct md_inode_store *,dev_t label,dev_t live);
+int mdi_volume_label(const struct md_inode_store *,dev_t live,dev_t *);
+int mdi_volume_live(const struct md_inode_store *,dev_t label,dev_t *);
+dev_t mdi_volume_new(const struct md_inode_store *,dev_t live);
 /* Caller owns exclusive maintenance or an unpublished store. No live lower
  * store or ordinary open description may depend on untracked physical bodies. */
 int mdi_discard_untracked_backings(struct md_inode_store *);
@@ -315,8 +376,11 @@ int mdi_import_shared(struct md_inode_store *, int source, const char *backing, 
 int mdi_backing_directory(struct md_inode_store *, const struct mdi_node *);
 int mdi_backing_open(struct md_inode_store *, const struct mdi_node *, int flags);
 int mdi_backing_path(struct md_inode_store *, const struct mdi_node *, char *, size_t);
-int mdi_fifo_prepare(struct md_inode_store *, int, struct md_open_completion *);
+/* Consumes the outermost lookup scope before acquiring any channel lease. */
+int mdi_fifo_finish(struct md_inode_store *,const struct mdi_node *,int flags,uint64_t dentry,
+    struct md_open_completion *);
 int mdi_channel(struct md_inode_store *, const struct mdi_node *, char [33], int *source);
+int mdi_channel_node(struct md_inode_store *,const char channel[33],struct mdi_node *,int *source);
 int mdi_channel_copy(struct md_inode_store *, const struct mdi_node *, struct md_inode_store *, const struct mdi_node *);
 int mdi_fifo_descriptor(struct md_inode_store *, const struct stat *, struct mdi_node *);
 void mdi_fifo_close(struct md_inode_store *);

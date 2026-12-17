@@ -56,7 +56,7 @@ void md_boot(uintptr_t *kernel_stack) {
         check = RAW3(mprotect, memory, md_page_size, PROT_READ | PROT_EXEC);
         RAW2(munmap, memory, md_page_size);
         if (check < 0) md_die("probe executable mappings", check);
-        check = md_interception_install(0);
+        check = md_interception_install(0,0);
         if (check < 0) md_die("probe syscall adapter", check);
         register long number __asm__("x8") = SYS_fstat;
         register long result __asm__("x0") = -1;
@@ -84,6 +84,8 @@ void md_boot(uintptr_t *kernel_stack) {
     }
     int inherited = argc > 1 && md_equal(argv[1], "--resume");
     unsigned root_arg = inherited ? 2 : 1;
+    int observe_code_writes=!inherited && root_arg<argc && md_equal(argv[root_arg],"--observe-code-writes");
+    if (observe_code_writes) ++root_arg;
     int retained_loader=0, retained_execfd=0;
     const char *execfn = NULL;
     const char *object = "";
@@ -107,14 +109,16 @@ void md_boot(uintptr_t *kernel_stack) {
         root_arg += 2;
     }
     const char *cwd = NULL;
-    if (!inherited && argc > 3 && md_equal(argv[root_arg], "--cwd")) {
+    if (!inherited && root_arg+2<argc && md_equal(argv[root_arg], "--cwd")) {
         cwd = argv[root_arg + 1];
         root_arg += 2;
         if (cwd[0] != '/') md_die("guest cwd must be absolute", -EINVAL);
     }
-    while (root_arg < argc && md_socket_route_option_valid(argv[root_arg])) {
+    while (root_arg < argc) {
+        int kind=md_socket_kind(argv[root_arg]);
+        if (kind<0) break;
         if (root_arg + 2 >= argc) md_die("missing socket route", -EINVAL);
-        long result = md_socket_route_add(&connections, argv[root_arg], argv[root_arg + 1], argv[root_arg + 2]);
+        long result = md_socket_route_add(&connections, kind, argv[root_arg + 1], argv[root_arg + 2]);
         if (result < 0) md_die("invalid socket route", result);
         root_arg += 3;
     }
@@ -143,7 +147,7 @@ void md_boot(uintptr_t *kernel_stack) {
             if (md_equal(md_files.root,"/")) md_die("host root is not a guest rootfs", -EINVAL);
         }
     }
-    r = md_interception_install(inherited);
+    r = md_interception_install(inherited,observe_code_writes);
     if (r < 0) md_die("install syscall adapter", r);
     int machine_admitted=!!(r&MD_INTERCEPTION_MACHINE);
     int statistics=!!(r&MD_INTERCEPTION_STATISTICS);
@@ -157,16 +161,16 @@ void md_boot(uintptr_t *kernel_stack) {
     }
     struct md_command command;
     if (!execfn) execfn = argv[root_arg + 1];
+    r=md_command_arguments(&command,argv[root_arg+1],argv+root_arg+1+inherited);
+    if (r<0) md_die("guest arguments",r);
     if (inherited) {
         if (!namespace && *object) md_die("unexpected prepared object identity", -EINVAL);
-        r=md_command_arguments(&command,argv[root_arg+1],argv+root_arg+2);
-        if (r<0) md_die("guest arguments",r);
         memset(command.object, 0, sizeof(command.object));
         md_copy(command.object, sizeof(command.object), object);
         r=md_command_take_images(&command,retained_loader,retained_execfd);
-    } else if (namespace) r=md_command_initial(&md_files,&command,argv[root_arg+1],argv+root_arg+1);
-    else r = md_command_prepare(&md_files, &command, argv[root_arg + 1], argv + root_arg + 1, NULL, 0);
-    if (r < 0) md_die("prepare guest program", r);
+    } else if (namespace) r=md_command_initial(&md_files,&command);
+    else r=md_command_direct(&md_files,&command,AT_FDCWD,command.path,0,0);
+    if (r < 0) { md_command_close(&command); md_die("prepare guest program", r); }
     r = md_copy(md_executable, sizeof(md_executable), command.path);
     if (r < 0) md_die("guest identity", r);
     const char *name = md_executable;

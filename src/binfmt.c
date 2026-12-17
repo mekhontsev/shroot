@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "binfmt.h"
 #include "provider_tree.h"
+#include "private_tree.h"
 #include "fs_engine.h"
+#include "fs_open_result.h"
 #include "fs_continuation.h"
 #include "file_permissions.h"
 #include <errno.h>
@@ -123,7 +125,8 @@ static int opened_access(void *data,const struct md_identity *id,unsigned mode) 
 static void *opened_at(void *data,struct md_fs_anchor *origin) {
     struct opened *f=data,*copy=malloc(sizeof(*copy));
     if (!copy) return NULL;
-    *copy=*f; atomic_init(&copy->refs,1);
+    atomic_init(&copy->refs,1);
+    copy->registration=f->registration;
     copy->view=view_retain(f->view); copy->entry=entry_retain(f->entry);
     copy->origin=md_fs_anchor_retain(origin); return copy;
 }
@@ -131,21 +134,23 @@ static struct md_fs_anchor *opened_origin(void *data) { return ((struct opened *
 static long read_file(struct opened *f,void *data,size_t size,int64_t offset) {
     if (f->registration) return -EINVAL;
     if (offset<0) return -EINVAL;
-    char text[MD_BINFMT_REGISTER_MAX+MD_BINFMT_HEADER*4+128];
     pthread_mutex_lock(&f->view->lock);
-    int n=f->entry ? (f->entry->removed ? -ENOENT : md_binfmt_rule_format(&f->entry->rule,f->entry->enabled,text,sizeof(text)))
-        : snprintf(text,sizeof(text),"%s\n",f->view->enabled ? "enabled" : "disabled");
+    int removed=f->entry && f->entry->removed;
+    int enabled=f->entry ? f->entry->enabled : f->view->enabled;
     pthread_mutex_unlock(&f->view->lock);
+    if (removed) return -ENOENT;
+    /* The open description retains the immutable rule across unregister. */
+    char text[MD_BINFMT_REGISTER_MAX+MD_BINFMT_HEADER*4+128];
+    int n=f->entry ? md_binfmt_rule_format(&f->entry->rule,enabled,text,sizeof(text))
+        : snprintf(text,sizeof(text),"%s\n",enabled ? "enabled" : "disabled");
     if (n<0) return n;
     if ((uint64_t)offset>=(unsigned)n) return 0;
     if (size>(size_t)n-(size_t)offset) size=(size_t)n-(size_t)offset;
     memcpy(data,text+offset,size); return (long)size;
 }
 static int create_node(struct view *v,const char *name,mode_t mode,struct stat *st) {
-    int fd=openat(v->root,name,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
-    if (fd<0) return -errno;
-    int error=fstat(fd,st) ? -errno : 0; close(fd);
-    if (error) { unlinkat(v->root,name,0); return error; }
+    int error=md_private_carrier(v->root,name,S_IFREG,NULL,st);
+    if (error) return error;
     st->st_mode=S_IFREG|mode; st->st_size=0; st->st_blocks=0;
     st->st_uid=md_user_namespace_into(v->owner,0,0);
     st->st_gid=md_user_namespace_into(v->owner,1,0);
@@ -173,12 +178,9 @@ static long change_run(void *data,struct md_fs_context *context,struct md_fs_con
         if (previous) md_fs_context_resume(context,previous,&result,&output);
         else md_fs_context_execute(context,&q,&result,&output);
         md_fs_continuation_pending(previous,pending,&result);
-        if (result.error) return result.error;
-        if (result.host_path || result.open_completion.kind || result.fd<0) {
-            if (result.fd>=0) close(result.fd);
-            return -EOPNOTSUPP;
-        }
-        p->fd=result.fd; p->mount_flags=md_fs_anchor_policy(p->origin);
+        int fd=md_fs_take_ready(&result,-EOPNOTSUPP);
+        if (fd<0) return fd;
+        p->fd=fd; p->mount_flags=md_fs_anchor_policy(p->origin);
         struct stat st;
         if (fstat(p->fd,&st)) return -errno;
         if (!S_ISREG(st.st_mode) || (p->mount_flags&MD_MOUNT_NOEXEC)) return -EACCES;
@@ -240,19 +242,17 @@ static long opened_io(void *data,const struct md_control_actor *actor,unsigned o
 static const struct md_control_file_ops file_ops={.retain=opened_retain,.release=opened_release,
     .stat=opened_stat,.access=opened_access,.io=opened_io,.at=opened_at,.origin=opened_origin,
     .filesystem=BINFMTFS_MAGIC};
-static int control(void *data,int fd,struct md_control_file *out) {
+static int control(void *data,const struct stat *st,struct md_control_file *out) {
     struct view *v=data;
-    struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    if (!S_ISREG(st.st_mode)) return 0;
+    if (!S_ISREG(st->st_mode)) return 0;
     struct opened *f=calloc(1,sizeof(*f));
     if (!f) return -ENOMEM;
     atomic_init(&f->refs,1); f->view=view_retain(v);
     pthread_mutex_lock(&v->lock);
-    if (st.st_dev==v->registration.st_dev && st.st_ino==v->registration.st_ino) f->registration=1;
-    else if (st.st_dev!=v->status.st_dev || st.st_ino!=v->status.st_ino) {
+    if (st->st_dev==v->registration.st_dev && st->st_ino==v->registration.st_ino) f->registration=1;
+    else if (st->st_dev!=v->status.st_dev || st->st_ino!=v->status.st_ino) {
         for (struct md_binfmt_entry *e=v->entries;e;e=e->next)
-            if (st.st_dev==e->stat.st_dev && st.st_ino==e->stat.st_ino) { f->entry=entry_retain(e); break; }
+            if (st->st_dev==e->stat.st_dev && st->st_ino==e->stat.st_ino) { f->entry=entry_retain(e); break; }
         if (!f->entry) { pthread_mutex_unlock(&v->lock); opened_release(f); return -ENOENT; }
     }
     pthread_mutex_unlock(&v->lock);
@@ -260,7 +260,8 @@ static int control(void *data,int fd,struct md_control_file *out) {
 }
 static const struct md_provider_tree_ops tree_ops={.retain=view_retain,.release=view_release,
     .control=control,.filesystem=BINFMTFS_MAGIC,.readonly=1};
-int md_binfmt_mount(struct md_binfmt_registry *r,int parent,const struct md_identity *id,struct md_provider_tree **out) {
+int md_binfmt_mount(struct md_binfmt_registry *r,int parent,const struct md_identity *id,
+        int readonly,struct md_provider_tree **out) {
     if (!r || !id) return -EINVAL;
     if (!md_identity_capable_in(id,id->user_namespace,CAP_SYS_ADMIN)) return -EPERM;
     for (struct registry_mount *m=r->mounts;m;m=m->next)
@@ -279,6 +280,7 @@ int md_binfmt_mount(struct md_binfmt_registry *r,int parent,const struct md_iden
         if (v->root<0) error=-errno;
         else if (!(error=create_node(v,"status",0644,&v->status))) error=create_node(v,"register",0200,&v->registration);
     }
+    if (!error && readonly) error=md_mount_policy_set(md_provider_tree_super_policy(m->provider),MD_MOUNT_READONLY);
     if (!error) {
         md_provider_tree_set_owner(m->provider,id->user_namespace);
         m->view=v; m->next=r->mounts; r->mounts=m;

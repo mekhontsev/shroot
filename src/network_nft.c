@@ -8,7 +8,6 @@
 #include "network_nft_attr.h"
 #include "network_nft_objects.h"
 #include "network_nft_expression.h"
-#include "network_forward.h"
 #include "network_endpoint.h"
 #include "guest_identity.h"
 #include <errno.h>
@@ -78,15 +77,18 @@ static int tables(struct md_network_filter *f,const struct nlmsghdr *h,uint32_t 
         }
         return (h->nlmsg_flags&NLM_F_ECHO) ? emit_table(out,h,port,table,NFT_MSG_NEWTABLE,0,f->generation) : 0;
     }
-    if ((name || handle) && (!family || !md_network_filter_find(f,family,name,handle))) return -ENOENT;
-    if (h->nlmsg_flags&NLM_F_ECHO) {
-        for (size_t i=0;!error && i<f->count;++i) {
-            struct md_network_filter_table *t=&f->tables[i];
-            if ((!family || t->family==family) && (!name || !strcmp(t->name,name)) && (!handle || t->handle==handle))
-                error=emit_table(out,h,port,t,NFT_MSG_DELTABLE,0,f->generation);
-        }
+    if ((name || handle) && !family) return -ENOENT;
+    struct md_filter_selection removed={0};
+    int found=0;
+    for (size_t i=0;!error && i<f->count;++i) {
+        const struct md_network_filter_table *t=&f->tables[i];
+        if ((family && t->family!=family) || (name && strcmp(name,t->name)) || (handle && handle!=t->handle)) continue;
+        found=1;
+        md_filter_select(&removed,i);
+        if (h->nlmsg_flags&NLM_F_ECHO) error=emit_table(out,h,port,t,NFT_MSG_DELTABLE,0,f->generation);
     }
-    if (!error) md_network_filter_delete(f,family,name,handle);
+    if (!found && (name || handle)) return -ENOENT;
+    if (!error && found) md_filter_tables_delete(f,&removed);
     return error;
 }
 static int query(unsigned type) {
@@ -227,15 +229,11 @@ long md_network_nft(struct md_network_namespace *n,const struct md_identity *ide
     if (!error && (remaining || (batch && !ended))) { error=-EINVAL; failed=data; }
     if (!error && batch && !rejected) {
         /* Anonymous sets have the lifetime of their installed lookup rules. */
-        for (size_t i=0;i<next->set_count;) {
-            int used=0;
-            for (size_t j=0;j<next->rule_count && !used;++j)
-                for (unsigned k=0;k<next->rules[j].count;++k) {
-                    const struct md_filter_expression *e=&next->rules[j].expressions[k];
-                    if (md_filter_set_expression(e) && e->target==next->sets[i].handle) used=1;
-                }
-            if (!used && (next->sets[i].flags&NFT_SET_ANONYMOUS)) md_filter_set_delete(next,i); else ++i;
-        }
+        struct md_filter_selection removed={0};
+        for (size_t i=0;i<next->set_count;++i)
+            if ((next->sets[i].flags&NFT_SET_ANONYMOUS) && !md_filter_set_referenced(next,next->sets[i].handle))
+                md_filter_select(&removed,i);
+        md_filter_sets_delete(next,&removed);
         error=md_network_filter_prepare(n,next,&forward,NULL);
         if (error) {
             rejected=1;
@@ -247,21 +245,16 @@ long md_network_nft(struct md_network_namespace *n,const struct md_identity *ide
     /* A batch failure rolls back mutations, not the individual acknowledgments.
      * Callers may wait on every sequence before inspecting the batch result. */
     if (rejected) discard_echoes(&out);
+    int encoded=0;
     if (error) {
         out.size=0;
         /* A malformed outer header cannot be echoed safely. */
-        if (failed->nlmsg_len<sizeof(*failed) || failed->nlmsg_len>size-(size_t)((const char *)failed-(const char *)data)) {
-            md_network_filter_free(next); pthread_mutex_unlock(&n->fabric->lock); return error;
-        }
-        int encoded=md_network_message_done(&out,failed,port,error,0,capped);
-        if (encoded) { md_network_filter_free(next); pthread_mutex_unlock(&n->fabric->lock); return encoded; }
+        if (failed->nlmsg_len<sizeof(*failed) || failed->nlmsg_len>size-(size_t)((const char *)failed-(const char *)data))
+            encoded=error;
+        else encoded=md_network_message_done(&out,failed,port,error,0,capped);
     }
-    long result=publication && out.size ? publication->publish(publication->context,out.data,out.size) : (long)out.size;
-    if (!error && !rejected && result>=0 && batch) {
-        next=md_network_filter_commit(n,next,forward); forward=NULL;
-    }
-    md_network_forward_abort(forward);
-    md_network_filter_free(next);
+    long result=encoded ? encoded : publication && out.size ? publication->publish(publication->context,out.data,out.size) : (long)out.size;
+    if (batch) md_network_filter_finish(n,next,forward,!error && !rejected && result>=0);
     pthread_mutex_unlock(&n->fabric->lock);
     return result;
 }

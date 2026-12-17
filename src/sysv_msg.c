@@ -12,7 +12,7 @@ static int save_process(struct md_ipc *s,struct md_ipc_pending *p,const struct m
         : "UPDATE objects SET info=?2,receive_pids=?3 WHERE id=?1",&q);
     if (!r) {
         sqlite3_bind_int(q,1,p->call.args[0]); sqlite3_bind_blob(q,2,st,sizeof(*st),SQLITE_STATIC);
-        r=md_ipc_pid_bind(q,3,p->process); if (!r) r=md_ipc_sql(sqlite3_step(q));
+        r=md_ipc_pid_bind(q,3,p->process); if (!r) r=md_database_result(md_database_step(q));
     }
     sqlite3_finalize(q); if (!r) s->changed=1; return r;
 }
@@ -21,7 +21,8 @@ static int visible_processes(struct md_ipc *s,struct md_ipc_pending *p,struct ms
     int r=md_ipc_query(s,"SELECT send_pids,receive_pids FROM objects WHERE id=?1",&q);
     if (!r) {
         sqlite3_bind_int(q,1,p->call.args[0]);
-        if (sqlite3_step(q)!=SQLITE_ROW) r=-EIO;
+        int step=md_database_step(q);
+        if (step!=SQLITE_ROW) r=step<0 ? step : -EIO;
         else {
             int sent=md_ipc_pid_visible(q,0,p->process,st->msg_lspid);
             int received=md_ipc_pid_visible(q,1,p->process,st->msg_lrpid);
@@ -37,10 +38,9 @@ static long get(struct md_ipc *s, struct md_ipc_pending *p) {
     struct msqid64_ds st={0};
     if (!r && object) {
         r=md_ipc_load(s,MD_IPC_MSG,object,&st,sizeof(st));
-        if (!r) r=md_ipc_perm_access(s->user_namespace,&p->identity,&st.msg_perm,((flags>>6)|(flags>>3)|flags)&7);
+        if (!r) r=md_ipc_perm_access(s->user_namespace,&p->identity,&st.msg_perm,md_ipc_get_mode(flags));
     } else if (!r) {
-        st.msg_perm=(struct ipc64_perm){.key=key,.uid=p->identity.uid.effective,.cuid=p->identity.uid.effective,
-            .gid=p->identity.gid.effective,.cgid=p->identity.gid.effective,.mode=flags&0777};
+        st.msg_perm=md_ipc_perm_new(&p->identity,key,flags);
         st.msg_qbytes=MD_MSGMNB; st.msg_ctime=time(NULL);
         r=md_ipc_create(s,MD_IPC_MSG,key,&st,sizeof(st),&object);
     }
@@ -57,7 +57,7 @@ static long send(struct md_ipc *s, struct md_ipc_pending *p, struct msqid64_ds *
     if (!r) {
         sqlite3_bind_int(q,1,p->call.args[0]); sqlite3_bind_int64(q,2,type);
         sqlite3_bind_blob(q,3,(char *)p->input+sizeof(type),p->size,SQLITE_STATIC);
-        r=md_ipc_sql(sqlite3_step(q));
+        r=md_database_result(md_database_step(q));
     }
     sqlite3_finalize(q);
     if (!r) {
@@ -82,9 +82,9 @@ static long receive(struct md_ipc *s, struct md_ipc_pending *p, struct msqid64_d
     if (!r) {
         sqlite3_bind_int(q,1,a[0]);
         if (type) sqlite3_bind_int64(q,2,type==LONG_MIN ? LONG_MAX : type<0 ? -type : type);
-        int step=sqlite3_step(q);
+        int step=md_database_step(q);
         if (step==SQLITE_DONE) { sqlite3_finalize(q); return a[4]&IPC_NOWAIT ? -ENOMSG : MD_IPC_WAIT; }
-        if (step!=SQLITE_ROW) r=-EIO;
+        if (step!=SQLITE_ROW) r=step;
         else {
             sequence=sqlite3_column_int64(q,0); type=sqlite3_column_int64(q,1);
             size=sqlite3_column_bytes(q,2); copied=size>a[2] ? a[2] : size;
@@ -96,7 +96,7 @@ static long receive(struct md_ipc *s, struct md_ipc_pending *p, struct msqid64_d
     }
     sqlite3_finalize(q); q=NULL;
     if (!r) r=md_ipc_query(s,"DELETE FROM messages WHERE seq=?1",&q);
-    if (!r) { sqlite3_bind_int64(q,1,sequence); r=md_ipc_sql(sqlite3_step(q)); }
+    if (!r) { sqlite3_bind_int64(q,1,sequence); r=md_database_result(md_database_step(q)); }
     sqlite3_finalize(q);
     if (!r) {
         st->msg_qnum--; st->msg_cbytes-=size; st->msg_rtime=time(NULL); st->msg_lrpid=p->pid;

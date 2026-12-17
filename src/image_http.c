@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "image_http.h"
-#include "image_io.h"
+#include "image_sink.h"
 #include <curl/curl.h>
 #include <curl/header.h>
 #include <errno.h>
@@ -57,8 +57,8 @@ int md_http_query(const char *text,const char *key,const char *value,char **out)
     CURLU *url=parse(text);
     if (!url) return -EINVAL;
     char *entry=NULL;
-    int r=asprintf(&entry,"%s=%s",key,value)<0 ? -ENOMEM : 0;
-    if (!r && curl_url_set(url,CURLUPART_QUERY,entry,CURLU_APPENDQUERY|CURLU_URLENCODE)) r=-EINVAL;
+    if (asprintf(&entry,"%s=%s",key,value)<0) { curl_url_cleanup(url); return -ENOMEM; }
+    int r=curl_url_set(url,CURLUPART_QUERY,entry,CURLU_APPENDQUERY|CURLU_URLENCODE) ? -EINVAL : 0;
     if (!r) r=stringify(url,out);
     free(entry); curl_url_cleanup(url); return r;
 }
@@ -91,15 +91,13 @@ void md_http_close(struct md_http *http) {
     if (!http) return;
     curl_easy_cleanup(http->curl); free(http); curl_global_cleanup();
 }
-struct sink { int fd, error; uint64_t size, limit; };
+struct sink { struct md_image_sink body; int error; };
 static size_t write_body(char *data,size_t size,size_t count,void *opaque) {
     struct sink *sink=opaque;
     if (size && count>SIZE_MAX/size) { sink->error=-EOVERFLOW; return CURL_WRITEFUNC_ERROR; }
     size_t bytes=size*count;
-    if (bytes>sink->limit-sink->size) sink->error=-EFBIG;
-    if (!sink->error) sink->error=md_image_write(sink->fd,data,bytes);
-    if (sink->error) return CURL_WRITEFUNC_ERROR;
-    sink->size+=bytes; return bytes;
+    sink->error=md_image_sink_write(&sink->body,data,bytes);
+    return sink->error ? CURL_WRITEFUNC_ERROR : bytes;
 }
 static int append_header(struct curl_slist **headers,const char *prefix,const char *value) {
     if (!value) return 0;
@@ -125,7 +123,8 @@ static int transfer_error(CURLcode code) {
     }
 }
 int md_http_get(struct md_http *http,const char *text,const char *accept,
-        const char *origin,const char *token,int output,uint64_t limit,struct md_http_response *response) {
+        const char *origin,const char *token,int output,uint64_t limit,struct md_http_response *response,
+        char digest[65]) {
     *response=(struct md_http_response){0};
     if (limit>INT64_MAX || (token && !origin)) return -EINVAL;
     char *url=NULL;
@@ -136,7 +135,8 @@ int md_http_get(struct md_http *http,const char *text,const char *accept,
         struct curl_slist *headers=NULL;
         r=append_header(&headers,"Accept: ",accept);
         if (!r && token && md_http_same_origin(origin,url)) r=append_header(&headers,"Authorization: Bearer ",token);
-        struct sink sink={.fd=output,.limit=limit};
+        struct sink sink={0};
+        if (!r) r=md_image_sink_begin(&sink.body,output,limit,digest);
         CURL *curl=http->curl;
         curl_easy_reset(curl);
 #define SET(option,value) do { if (!r) r=transfer_error(curl_easy_setopt(curl,option,value)); } while (0)
@@ -166,6 +166,7 @@ int md_http_get(struct md_http *http,const char *text,const char *accept,
             if (code!=CURLE_OK && !sink.error)
                 fprintf(stderr,"shroot: HTTPS transfer: %s\n",curl_easy_strerror(code));
         }
+        r=md_image_sink_end(&sink.body,r);
         curl_slist_free_all(headers);
         if (!r) r=transfer_error(curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&response->status));
         long status=response->status;
@@ -195,11 +196,11 @@ int md_http_status_error(long status) {
     if (status==429) return -EAGAIN;
     return -EPROTO;
 }
-int md_http_download(const struct md_http_trust *trust,const char *url,int output,uint64_t limit) {
+int md_http_download(const struct md_http_trust *trust,const char *url,int output,uint64_t limit,char digest[65]) {
     struct md_http *http=NULL;
     struct md_http_response response={0};
     int r=md_http_open(trust,&http);
-    if (!r) r=md_http_get(http,url,NULL,NULL,NULL,output,limit,&response);
+    if (!r) r=md_http_get(http,url,NULL,NULL,NULL,output,limit,&response,digest);
     if (!r && (r=md_http_status_error(response.status)))
         fprintf(stderr,"shroot: archive download: HTTP %ld\n",response.status);
     free(response.challenge);

@@ -80,10 +80,14 @@ int debugger_signal_mask(pid_t pid,int writing,uint64_t *mask) {
         } else native=t->signals.delivery.mask;
     } else if (native_trace(writing ? PTRACE_SETSIGMASK : PTRACE_GETSIGMASK,pid,
             (void *)sizeof(native),&native)<0) return -errno;
+    /* GETSIGMASK reports the mask saved by an interrupted atomic wait.
+     * SETSIGMASK cancels that restoration, but not the pending return stop. */
     if (writing) {
+        t->signals.wait_view.active=0;
         t->signals.handler_mask_known=0;
         if (t->signals.host) t->signals.host_blocked=!!(*mask&MD_SIGNAL_SYS_BIT);
-    } else *mask=t->signals.host ? md_signal_view_mask(native,t->signals.host_blocked) : native;
+    } else if (t->signals.wait_view.active) *mask=t->signals.wait_view.saved;
+    else *mask=t->signals.host ? md_signal_view_mask(native,t->signals.host_blocked) : native;
     return 0;
 }
 
@@ -570,7 +574,7 @@ int debugger_at_boundary(const struct thread *t) {
     /* Re-admission after TRACE is still the selected syscall. Debugger
      * SYSEMU/step/interrupt applies after this owned replay, not to its gate. */
     return t->phase==IDLE && !t->metadata_restart && !t->descriptors.running && !t->descriptors.order.table && !t->descriptors.fs_order.fs
-        && !t->descriptors.policy_order.queue && !t->memory_op.order.queue && !t->memory_op.files.table
+        && !t->descriptors.image_order.queue && !t->memory_op.order.queue && !t->memory_op.files.table
         && !t->signals.delivery.active && t->seccomp.trace.stage!=GUEST_TRACE_REPLAY
         && t->seccomp.trace.stage!=GUEST_TRACE_EXECUTION
         && t->seccomp.trace.stage!=GUEST_TRACE_ADMISSION

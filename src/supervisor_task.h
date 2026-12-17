@@ -2,6 +2,7 @@
 #define MD_SUPERVISOR_TASK_H
 
 #include "supervisor_thread.h"
+#include "cgroup.h"
 
 enum { THREAD_BUCKETS = 257 };
 
@@ -9,6 +10,14 @@ extern struct thread *threads;
 extern int pid_collection_pending;
 extern struct md_cgroup_member *freezer;
 extern int freezer_enabled;
+
+static inline int freezer_requested(const struct thread *t) {
+    return freezer_enabled && md_cgroup_member_freezing(t->resources.cgroup);
+}
+
+static inline void freezer_park(const struct thread *t) {
+    if (freezer_requested(t)) md_cgroup_member_frozen(t->resources.cgroup,1);
+}
 
 void exec_images_release(struct thread *t);
 void exec_images_activate(struct thread *t);

@@ -4,7 +4,7 @@
 #include <linux/if_addr.h>
 #include <linux/if.h>
 #include <string.h>
-#include <sys/random.h>
+#include "host_random.h"
 
 static int64_t limit(int64_t a,int64_t b) { return !a || (b && b<a) ? b : a; }
 static int template(const struct md_network_ip_assignment *a) {
@@ -24,9 +24,8 @@ static int create_temporary(struct md_network_namespace *n,struct md_network_int
         .flags=IFA_F_TEMPORARY|IFA_F_NOPREFIXROUTE,.temporary_parent=p->address.v6};
     uint64_t random;
     for (unsigned attempt=0;attempt<5;++attempt) {
-        ssize_t size;
-        do size=getrandom(&random,sizeof(random),0); while (size<0 && errno==EINTR);
-        if (size!=sizeof(random)) return size<0 ? -errno : -EIO;
+        int error=md_random_bytes(&random,sizeof(random));
+        if (error) return error;
         memcpy(a.address.bytes+8,&random,8);
         a.address.bytes[8]&=~2U;
         if (md_network_interface_has(link,a.address) || md_network_address_duplicate(n,link,a.address)) continue;

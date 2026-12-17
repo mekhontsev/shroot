@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "network_proc.h"
+#include "procfs_view.h"
 #include "network_endpoint.h"
 #include "network_internal.h"
 #include "network_route_ip.h"
@@ -35,7 +36,7 @@ static int metadata(void *context,struct stat *out) {
     const struct md_user_namespace *owner=md_network_namespace_owner(f->network);
     *out=(struct stat){.st_dev=UINT32_C(0xfffc0000)+(unsigned)f->table,
         .st_ino=md_network_namespace_inode(f->network),.st_mode=S_IFREG|0444,
-        .st_nlink=1,.st_blksize=getpagesize(),
+        .st_nlink=1,.st_blksize=MD_PROC_INODE_BLKSIZE,
         .st_uid=md_user_namespace_into(owner,0,0),.st_gid=md_user_namespace_into(owner,1,0)};
     return 0;
 }

@@ -6,6 +6,16 @@
 #define MD_INTERPRETER_MAX PATH_MAX
 struct md_image { uintptr_t base, entry, phdr; unsigned phnum; };
 enum { MD_ELF_PHDR_LIMIT=128 };
+/* The loader additionally validates program headers, mapping and entry.
+ * Borrowed sealed descriptors still have to identify the native ABI. */
+static inline int md_elf_native_header(const Elf64_Ehdr *h) {
+    return h->e_ident[EI_MAG0]==ELFMAG0 && h->e_ident[EI_MAG1]==ELFMAG1
+        && h->e_ident[EI_MAG2]==ELFMAG2 && h->e_ident[EI_MAG3]==ELFMAG3
+        && h->e_ident[EI_CLASS]==ELFCLASS64 && h->e_ident[EI_DATA]==ELFDATA2LSB
+        && h->e_ident[EI_VERSION]==EV_CURRENT && h->e_machine==EM_AARCH64
+        && h->e_version==EV_CURRENT && h->e_ehsize==sizeof(*h)
+        && (h->e_type==ET_EXEC || h->e_type==ET_DYN);
+}
 struct md_elf_layout {
     Elf64_Ehdr header;
     Elf64_Phdr segments[MD_ELF_PHDR_LIMIT];

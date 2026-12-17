@@ -16,11 +16,11 @@ struct interest {
     int fd,wake,lifetime,armed,lifetime_armed,queued,disabled,owned_provider;
 };
 struct task_interest {
-    struct task_interest *next;
+    struct task_interest *next,*previous,*selected_next;
     struct md_fd_weak *identity;
     struct epoll_event event;
     struct md_task_readiness_epoch seen, offered;
-    uint64_t token, domain, collected;
+    uint64_t token, domain;
     int fd, disabled, selected;
 };
 struct md_epoll_task_control {
@@ -33,12 +33,13 @@ struct md_epoll_task_control {
 struct md_control_epoll {
     struct md_fd_object object;
     atomic_uint admission;
-    int events,ready,signalled,next_virtual;
+    int events,ready,signalled;
+    enum md_epoll_source next_source;
     unsigned pending;
     struct interest *first,*head,*tail;
-    int task_events, task_delivery;
-    uint64_t task_token, collection;
-    struct task_interest *tasks;
+    int task_events, task_delivery, offered_native, logical_first;
+    uint64_t task_token;
+    struct task_interest *tasks,*task_tail,*selected,*selected_tail;
     struct md_epoll_task_control *task_control;
 };
 enum { UNCERTAIN=1U<<28, PREPARING=1U<<29, NATIVE=1U<<30, VIRTUAL=1U<<31, EXPORTS=UNCERTAIN-1 };
@@ -162,6 +163,10 @@ int md_control_epoll_native_wait(struct md_fd_object *object) {
     return !md_control_epoll_from_object(object)
         || !(md_fd_object_selectors(object)&(1U<<MD_FD_SELECTOR_EPOLL));
 }
+int md_control_epoll_task_target(const struct md_control_epoll *q,const struct md_fd_object *target) {
+    return target && target->type->task_poll && target->type->task_poll_epoch && q
+        && !(atomic_load_explicit(&q->admission,memory_order_acquire)&NATIVE);
+}
 void md_control_epoll_release(struct md_control_epoll *q) {
     md_fd_object_release(md_control_epoll_object(q));
 }
@@ -169,8 +174,13 @@ int md_control_epoll_descriptor(const struct md_control_epoll *q) {
     if (!q) return -EINVAL;
     return atomic_load_explicit(&q->admission,memory_order_acquire)&VIRTUAL ? q->events : -1;
 }
-int md_control_epoll_turn(struct md_control_epoll *q) {
-    q->next_virtual=!q->next_virtual; return q->next_virtual;
+enum md_epoll_source md_control_epoll_turn(struct md_control_epoll *q,int with_tasks) {
+    enum md_epoll_source first=q->next_source;
+    if (!with_tasks && first==MD_EPOLL_TASK) first=MD_EPOLL_PROVIDER;
+    if (first==MD_EPOLL_PROVIDER && !q->first) first=MD_EPOLL_HOST;
+    q->next_source=first==MD_EPOLL_PROVIDER ? MD_EPOLL_HOST
+        : first==MD_EPOLL_HOST && with_tasks ? MD_EPOLL_TASK : MD_EPOLL_PROVIDER;
+    return first;
 }
 int md_control_epoll_admit_begin(struct md_control_epoll *q) {
     if (!q) return -EINVAL;
@@ -287,7 +297,8 @@ static int control(struct md_control_epoll *q,int operation,int fd,
         if (i->wake<0) error=-errno;
     }
     if (!error) {
-        i->lifetime=fcntl(md_fd_weak_descriptor(i->identity),F_DUPFD_CLOEXEC,3);
+        int expiry=md_fd_weak_descriptor(i->identity);
+        if (expiry>=0) i->lifetime=fcntl(expiry,F_DUPFD_CLOEXEC,3);
         if (i->lifetime<0) error=-errno;
     }
     if (!error) error=transport_open(q);
@@ -331,7 +342,7 @@ int md_control_epoll_collect(struct md_control_epoll *q,struct epoll_event *out,
     if (!out) return -EFAULT;
     unsigned state=atomic_load_explicit(&q->admission,memory_order_acquire);
     if (state&UNCERTAIN) return -ESTALE;
-    if (!(state&VIRTUAL)) return 0;
+    if (!(state&VIRTUAL) || !q->first) return 0;
     int observed=harvest(q);
     if (observed) return observed;
     /* A bounded ready-list turn prevents level-ready entries from appearing
@@ -364,18 +375,28 @@ int md_control_epoll_task_descriptor(const struct md_control_epoll *q) {
 int md_control_epoll_task_control_descriptor(const struct md_epoll_task_control *c) {
     return c ? c->descriptor : -1;
 }
+static void task_append(struct md_control_epoll *q,struct task_interest *i) {
+    i->previous=q->task_tail;
+    i->next=NULL;
+    if (q->task_tail) q->task_tail->next=i; else q->tasks=i;
+    q->task_tail=i;
+}
+static void task_unlink(struct md_control_epoll *q,struct task_interest *i) {
+    if (i->previous) i->previous->next=i->next; else q->tasks=i->next;
+    if (i->next) i->next->previous=i->previous; else q->task_tail=i->previous;
+}
 static void task_remove(struct md_control_epoll *q,struct task_interest *i) {
-    struct task_interest **at=&q->tasks;
-    while (*at && *at!=i) at=&(*at)->next;
-    if (*at) *at=i->next;
+    task_unlink(q,i);
     md_fd_weak_release(i->identity); free(i);
 }
-static void task_reap(struct md_control_epoll *q) {
+static struct task_interest *task_find(struct md_control_epoll *q,int fd,struct md_fd_weak *weak) {
+    struct task_interest *found=NULL;
     for (struct task_interest *i=q->tasks,*next;i;i=next) {
         next=i->next;
-        if (md_fd_weak_expired(i->identity)
-                && (!q->task_control || q->task_control->interest!=i)) task_remove(q,i);
+        if (md_fd_weak_expired(i->identity)) task_remove(q,i);
+        else if (i->fd==fd && i->identity==weak) found=i;
     }
+    return found;
 }
 int md_control_epoll_task_begin(struct md_control_epoll *q,int operation,int fd,
         struct md_fd_object *object,const struct md_control_actor *actor,const struct epoll_event *event,
@@ -394,10 +415,8 @@ int md_control_epoll_task_begin(struct md_control_epoll *q,int operation,int fd,
         if (!cold) return -EINVAL;
     }
     if (q->task_control || q->task_delivery) return -EAGAIN;
-    task_reap(q);
     struct md_fd_weak *weak=atomic_load_explicit(&object->weak,memory_order_acquire);
-    struct task_interest *i=q->tasks;
-    while (i && !(i->fd==fd && i->identity==weak)) i=i->next;
+    struct task_interest *i=task_find(q,fd,weak);
     if (operation==EPOLL_CTL_ADD ? i!=NULL : i==NULL) return operation==EPOLL_CTL_ADD ? -EEXIST : -ENOENT;
     if (operation==EPOLL_CTL_MOD && (i->event.events&EPOLLEXCLUSIVE)) return -EINVAL;
     struct md_epoll_task_control *c=calloc(1,sizeof(*c));
@@ -409,7 +428,7 @@ int md_control_epoll_task_begin(struct md_control_epoll *q,int operation,int fd,
         i->identity=md_fd_weak_observe(object);
         if (!i->identity) { int error=-errno; free(i); free(c); return error; }
         i->fd=fd; i->token=++q->task_token;
-        i->disabled=1; i->next=q->tasks; q->tasks=i;
+        i->disabled=1; task_append(q,i);
     }
     /* Prepare both queues before the native effect, but let only this ctl
      * borrow the new task queue until the caller confirms registration. */
@@ -456,11 +475,11 @@ void md_control_epoll_task_abandon(struct md_epoll_task_control *c) {
     alias_lost(&c->queue->object);
     md_control_epoll_task_finish(c,-ECANCELED);
 }
-static uint32_t task_mask(struct task_interest *i,const struct md_control_actor *actor,
+static long task_mask(struct task_interest *i,const struct md_control_actor *actor,
         struct md_task_readiness_epoch *epoch) {
-    if (i->disabled) return 0;
+    if (i->disabled) return md_fd_weak_expired(i->identity) ? -ESTALE : 0;
     struct md_fd_object *object=md_fd_weak_lock(i->identity);
-    if (!object) return 0;
+    if (!object) return -ESTALE;
     *epoch=object->type->task_poll_epoch(object,actor);
     long mask=epoch->domain==i->domain ? object->type->task_poll(object,actor) : 0;
     md_fd_object_release(object);
@@ -472,14 +491,24 @@ int md_control_epoll_task_ready(struct md_control_epoll *q,const struct md_contr
     if (!q) return 0;
     for (struct task_interest *i=q->tasks;i;i=i->next) {
         struct md_task_readiness_epoch epoch;
-        if (task_mask(i,actor,&epoch)) return 1;
+        if (task_mask(i,actor,&epoch)>0) return 1;
     }
     return 0;
 }
-static void task_deliver(struct task_interest *i,struct epoll_event *out,uint32_t events,
-        struct md_task_readiness_epoch epoch,uint64_t collection) {
+static int task_offer(struct md_control_epoll *q,struct task_interest *i,const struct md_control_actor *actor,
+        struct epoll_event *out,uint32_t native) {
+    if (i->selected) return 0;
+    struct md_task_readiness_epoch epoch={0};
+    long mask=task_mask(i,actor,&epoch);
+    if (mask<0) { task_remove(q,i); return 0; }
+    uint32_t events=native|(uint32_t)mask;
+    if (i->disabled || !events) return 0;
+    if (native) q->offered_native=1;
     *out=(struct epoll_event){.events=events,.data=i->event.data};
-    i->offered=epoch; i->selected=1; i->collected=collection;
+    i->offered=epoch; i->selected=1; i->selected_next=NULL;
+    if (q->selected_tail) q->selected_tail->selected_next=i; else q->selected=i;
+    q->selected_tail=i;
+    return 1;
 }
 int md_control_epoll_task_delivery_begin(struct md_control_epoll *q) {
     if (!q) return -EINVAL;
@@ -487,37 +516,41 @@ int md_control_epoll_task_delivery_begin(struct md_control_epoll *q) {
     if (q->task_control || q->task_delivery) return 0;
     q->task_delivery=1; return 1;
 }
+int md_control_epoll_task_logical_first(const struct md_control_epoll *q) {
+    return q->logical_first && q->tasks && q->tasks->next;
+}
 void md_control_epoll_task_delivery_finish(struct md_control_epoll *q,int copied) {
     if (!q || !q->task_delivery) return;
-    for (struct task_interest *i=q->tasks;i;i=i->next) if (i->selected) {
+    if (copied && q->selected) q->logical_first=q->offered_native;
+    q->offered_native=0;
+    /* No ctl can change the list during delivery. Rotate only the entries
+     * actually copied, in order; a fault must leave the next turn intact. */
+    while (q->selected) {
+        struct task_interest *i=q->selected;
+        q->selected=i->selected_next;
         if (copied) {
             i->seen=i->offered;
             if (i->event.events&EPOLLONESHOT) i->disabled=1;
+            if (i!=q->task_tail) { task_unlink(q,i); task_append(q,i); }
         }
         i->selected=0;
     }
+    q->selected_tail=NULL;
     q->task_delivery=0;
 }
 int md_control_epoll_task_collect(struct md_control_epoll *q,const struct md_control_actor *actor,
         const struct epoll_event *native,int count,struct epoll_event *out,int capacity) {
     if (!q || !q->task_delivery || capacity<0 || count<0 || count>capacity || (count && !native) || (capacity && !out)) return -EINVAL;
     if (atomic_load_explicit(&q->admission,memory_order_acquire)&UNCERTAIN) return -ESTALE;
-    task_reap(q);
-    uint64_t collection=++q->collection;
     int delivered=0;
     for (int n=0;n<count;++n) {
         struct task_interest *i=q->tasks;
         while (i && i->token!=native[n].data.u64) i=i->next;
-        if (!i || i->disabled || i->collected==collection) continue;
-        struct md_task_readiness_epoch epoch={0};
-        uint32_t events=task_mask(i,actor,&epoch)|native[n].events;
-        task_deliver(i,out+delivered++,events,epoch,collection);
+        if (i) delivered+=task_offer(q,i,actor,out+delivered,native[n].events);
     }
-    for (struct task_interest *i=q->tasks;i && delivered<capacity;i=i->next) {
-        if (i->collected==collection) continue;
-        struct md_task_readiness_epoch epoch={0};
-        uint32_t events=task_mask(i,actor,&epoch);
-        if (events) task_deliver(i,out+delivered++,events,epoch,collection);
+    for (struct task_interest *i=q->tasks,*next;i && delivered<capacity;i=next) {
+        next=i->next;
+        delivered+=task_offer(q,i,actor,out+delivered,0);
     }
     return delivered;
 }

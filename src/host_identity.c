@@ -15,10 +15,9 @@ static int configured(struct md_filesystem *fs,char name[MD_HOSTNAME_SIZE]) {
     int r=md_view_walk(fs,MD_INODE_ROOT,NULL,"/etc/hostname",1,0,0,&source);
     if (r) return r==-ENOENT || r==-ENOTDIR || r==-ELOOP ? 0 : r;
     struct stat st;
-    if (fstat(source.fd,&st)) r=-errno;
-    else if (S_ISREG(st.st_mode) && st.st_size>0 && st.st_size<=4096) {
-        struct md_open_completion completion;
-        int fd=md_reopen_file(source.fd,O_RDONLY|O_CLOEXEC,&completion);
+    r=md_view_location_stat(&source,&st);
+    if (!r && S_ISREG(st.st_mode) && st.st_size>0 && st.st_size<=4096) {
+        int fd=md_open_pinned(source.fd,O_RDONLY|O_CLOEXEC);
         if (fd<0) r=fd;
         else {
             char text[4097]; ssize_t n;

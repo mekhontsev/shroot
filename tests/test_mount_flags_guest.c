@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static void remount(const char *path, unsigned long flags) {
@@ -43,7 +44,15 @@ static void nosuid(void) {
     assert(!chmod("/",0755) && !chmod("/bin",0755) && !chmod("/bin/test",0755));
     assert(!mkdir("/alias",0755));
     assert(!mount("/bin","/alias",NULL,MS_BIND,NULL));
-    int retained=open("/alias/test",O_RDONLY); assert(retained>=0);
+    const char *attribute="user.image-source";
+    assert(!setxattr("/bin/test",attribute,"elf",3,0));
+    int retained=open("/alias/test",O_RDONLY);
+    if (retained<0) perror("open admitted ELF through bind");
+    assert(retained>=0);
+    char value[3];
+    assert(fgetxattr(retained,attribute,value,sizeof(value))==3 && !memcmp(value,"elf",3));
+    assert(!removexattr("/bin/test",attribute));
+    assert(fgetxattr(retained,attribute,value,sizeof(value))<0 && errno==ENODATA);
     elevated(-1,0,"/alias/test");
     remount("/alias",MS_NOSUID);
     elevated(-1,1000,"/alias/test");
@@ -77,20 +86,42 @@ static void nodev(void) {
     remount("/attached",0);
     int reopened=open(link,O_RDWR); assert(reopened>=0); close(reopened);
     close(path); close(original); assert(!umount2("/device-alias",0));
+    assert(!rmdir("/device-alias"));
     puts("PASS nodev: path, O_PATH, proc reopen, retained IO and independent bind policy");
 }
+static void denied_writer(const char *file,int flags,int expected) {
+    int fd=open(file,flags,0600), error=errno;
+    if (fd>=0 || error!=expected)
+        fprintf(stderr,"open %s (0x%x): fd=%d errno=%d expected=%d\n",file,flags,fd,error,expected);
+    assert(fd<0 && error==expected);
+}
 static void readonly_creation(const char *root, const char *file, const char *absent) {
+    int pin=open(file,O_PATH|O_CLOEXEC); assert(pin>=0);
+    char link[64]; snprintf(link,sizeof(link),"/proc/self/fd/%d",pin);
+    denied_writer(file,O_WRONLY,EACCES);
     remount(root,MS_RDONLY);
     assert(mkdir(root,0755)<0 && errno==EEXIST);
     assert(symlink("unused",file)<0 && errno==EEXIST);
     assert(mkfifo(file,0600)<0 && errno==EEXIST);
     assert(open(file,O_CREAT|O_EXCL|O_RDONLY,0600)<0 && errno==EEXIST);
-    int fd=open(file,O_CREAT|O_RDONLY,0600); assert(fd>=0); close(fd);
-    assert(open(file,O_WRONLY)<0 && errno==EROFS);
+    denied_writer(file,O_CREAT|O_EXCL|O_WRONLY,EEXIST);
+    denied_writer(file,O_WRONLY,EROFS);
+    denied_writer(file,O_CREAT|O_RDWR,EROFS);
+    denied_writer(link,O_WRONLY,EROFS);
+    int fd=open(file,O_CREAT|O_RDONLY,0600); assert(fd>=0);
+    int other=open(link,O_RDONLY); assert(other>=0);
+    char byte;
+    assert(read(fd,&byte,1)==1 && byte==0x7f);
+    assert(lseek(other,0,SEEK_CUR)==0);
+    assert((fcntl(fd,F_GETFL)&O_ACCMODE)==O_RDONLY);
+    assert((fcntl(other,F_GETFL)&O_ACCMODE)==O_RDONLY);
+    close(fd); close(other);
     assert(open(absent,O_CREAT|O_RDONLY,0600)<0 && errno==EROFS);
     assert(mkdir(absent,0755)<0 && errno==EROFS);
     assert(open(absent,O_RDONLY)<0 && errno==ENOENT);
     remount(root,0);
+    denied_writer(link,O_WRONLY,EACCES);
+    close(pin);
 }
 static void device_remount(void) {
     const char *devices[]={"/dev/fuse","/dev/kmsg"};
@@ -99,6 +130,7 @@ static void device_remount(void) {
         int placeholder=open(target,O_CREAT|O_EXCL|O_WRONLY,0600); assert(placeholder>=0); close(placeholder);
         assert(!mount(devices[i],target,NULL,MS_BIND,NULL));
         int fd=open(target,O_PATH|O_CLOEXEC); assert(fd>=0);
+        struct stat st; assert(!fstat(fd,&st) && st.st_blksize==getpagesize());
         char link[64]; snprintf(link,sizeof(link),"/proc/self/fd/%d",fd);
         const char *copy="/control-copy";
         placeholder=open(copy,O_CREAT|O_EXCL|O_WRONLY,0600); assert(placeholder>=0); close(placeholder);
@@ -234,7 +266,9 @@ static void noexec_transfer(void) {
     struct cmsghdr *header=CMSG_FIRSTHDR(&message);
     header->cmsg_level=SOL_SOCKET; header->cmsg_type=SCM_RIGHTS; header->cmsg_len=CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(header),&fd,sizeof(fd));
-    assert(sendmsg(channel[0],&message,0)==1);
+    ssize_t sent=sendmsg(channel[0],&message,0);
+    if (sent!=1) fprintf(stderr,"noexec send: result=%zd errno=%d\n",sent,errno);
+    assert(sent==1);
     close(fd);
     int detached=umount2("/alias",MNT_DETACH);
     if (detached) perror("noexec detach");
@@ -251,5 +285,6 @@ int test_mount_flags_guest(int argc, char **argv) {
         return 0;
     }
     nosuid(); nodev(); device_remount(); readonly(); noexec(); noexec_transfer();
+    assert(!rmdir("/alias"));
     puts("PASS guest mount flags"); return 0;
 }

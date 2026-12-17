@@ -54,6 +54,33 @@ static long output(struct md_poll_frame *f,const unsigned long *a,long *selected
     }
     return 0;
 }
+/* Only a blocking mixed wait needs private kernel operands. The kernel writes
+ * the results here while the shared transport slot serves another caller. */
+static __attribute__((noinline)) long parked_wait(struct md_poll_frame **frame,unsigned count,int select) {
+    _Alignas(struct md_poll_park) unsigned char local[MD_POLL_PARK_BYTES(MD_POLL_CHUNK,1)];
+    struct md_poll_park *park=count<=MD_POLL_CHUNK ? (void *)local : (void *)(*frame)->park_address;
+    if (!park) {
+        long address=md_guest_buffer_control(MD_BUFFER_READINESS_WAIT,0,MD_POLL_ALLOCATE);
+        if (address<=0) return address ? address : -EPROTO;
+        park=(void *)address;
+    }
+    size_t bytes=MD_POLL_PARK_BYTES(count,select)-sizeof(*park);
+    long result=MD_EPOLL_PARK;
+    do {
+        struct md_poll_frame *f=*frame;
+        if (result==MD_EPOLL_PARK) {
+            park->timeout=f->wait.timeout; park->mask=f->wait.mask;
+            park->signal[0]=(uintptr_t)&park->mask; park->signal[1]=sizeof(park->mask);
+            memcpy(park->native,md_poll_native(f),bytes);
+        } else {
+            memcpy(md_poll_native(f),park->native,bytes);
+        }
+        struct md_adapter_input reply=md_guest_buffer_start(MD_BUFFER_READINESS_WAIT,
+            result==MD_EPOLL_PARK ? (uintptr_t)park : 0,result);
+        result=reply.value; *frame=reply.buffer;
+    } while (result==MD_EPOLL_PARK || result==MD_POLL_COLLECT);
+    return result;
+}
 long md_poll_call(long nr,const unsigned long *a,unsigned long prepared) {
     int select=nr==SYS_pselect6;
     int suspend=nr==SYS_rt_sigsuspend;
@@ -93,6 +120,7 @@ long md_poll_call(long nr,const unsigned long *a,unsigned long prepared) {
         result=input(f,a);
         if (!result) result=md_guest_buffer_control(MD_BUFFER_POLL_LOAD,0,0);
     }
+    if (result==MD_EPOLL_PARK) result=parked_wait(&f,(unsigned)count,select);
     if (result>=0 && result!=MD_EPOLL_NATIVE) {
         long selected=0;
         for (unsigned offset=0;offset<count;offset+=MD_POLL_CHUNK) {

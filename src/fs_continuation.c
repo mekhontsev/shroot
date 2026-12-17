@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "fs_continuation.h"
 #include "fs_engine.h"
+#include "fs_open_result.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -10,13 +11,13 @@
 int md_fs_continuation_pending(struct md_fs_continuation *previous,
         struct md_fs_continuation **next,struct md_fs_result *result) {
     if (previous && previous!=*next) previous->destroy(previous);
+    if (!*next && result->error!=MD_OPERATION_PENDING) return 0;
     if (*next && result->error==MD_OPERATION_PENDING && result->fd<0
             && !result->open_completion.kind && !result->size && !result->host_path)
         return 1;
-    if (*next) {
-        (*next)->destroy(*next); *next=NULL;
-        result->error=-EPROTO;
-    } else if (result->error==MD_OPERATION_PENDING) result->error=-EPROTO;
+    if (*next) { (*next)->destroy(*next); *next=NULL; }
+    md_fs_close_open(result->fd,&result->open_completion);
+    *result=(struct md_fs_result){.fd=-1,.error=-EPROTO};
     return 0;
 }
 
@@ -41,8 +42,8 @@ int md_fs_continuation_capture(struct md_fs_continuation *c,const struct md_fs_r
         lengths[i]=strlen(strings[i])+1;
         if (__builtin_add_overflow(total,lengths[i],&total)) return -EOVERFLOW;
     }
-    char *data=malloc(total ? total : 1);
-    if (!data) return -ENOMEM;
+    char *data=total ? malloc(total) : NULL;
+    if (total && !data) return -ENOMEM;
     c->arguments=data;
     const char **destinations[]={&c->request.path[0],&c->request.path[1],&c->request.object[0],&c->request.object[1]};
     for (unsigned i=0;i<4;++i) {
@@ -82,7 +83,7 @@ static void sequence_finish(struct md_filesystem *fs,const struct md_fs_request 
         struct md_fs_result *result,struct md_fs_anchor *origin,
         struct md_fs_result *out,const struct md_fs_output *output,md_fs_next_stage next) {
     next(fs,q,result,&origin,out,output);
-    if (result->fd>=0) close(result->fd);
+    md_fs_close_open(result->fd,&result->open_completion);
     md_fs_anchor_release(origin);
 }
 static void sequence_resume(struct md_fs_continuation *base,struct md_filesystem *fs,

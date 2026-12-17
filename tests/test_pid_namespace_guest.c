@@ -23,6 +23,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "test_leader_exit.h"
 
 static void reap(pid_t child) {
     int status=0;
@@ -30,18 +31,8 @@ static void reap(pid_t child) {
     if (result!=child || status) fprintf(stderr,"pid wait expected=%d got=%d status=%x errno=%d\n",child,result,status,errno);
     assert(result==child && status==0);
 }
-static void wait_init_leader_exit(void) {
-    /* EVENT_WAIT: leader retirement; the fixture alarm bounds failure. */
-    char text[4096];
-    for (;;) {
-        int fd=open("/proc/self/status",O_RDONLY); assert(fd>=0);
-        ssize_t n=read(fd,text,sizeof(text)-1); close(fd); assert(n>0); text[n]=0;
-        if (strstr(text,"State:\tZ")) return;
-        sched_yield();
-    }
-}
 static void *reboot_thread(void *value) {
-    wait_init_leader_exit();
+    wait_leader_exit();
     syscall(SYS_reboot,LINUX_REBOOT_MAGIC1,LINUX_REBOOT_MAGIC2,*(unsigned *)value,NULL);
     _exit(91);
 }
@@ -404,6 +395,10 @@ static void io_priority_cases(void) {
 static void orphan_cases(void) {
     int value=-1;
     assert(!prctl(PR_GET_CHILD_SUBREAPER,&value) && value==0);
+    unsigned long high=1UL<<32;
+    assert(!syscall(SYS_prctl,high|PR_GET_CHILD_SUBREAPER,&value,0,0,0) && value==0);
+    assert(!syscall(SYS_prctl,high|PR_SET_CHILD_SUBREAPER,1,0,0,0));
+    assert(!prctl(PR_GET_CHILD_SUBREAPER,&value) && value==1);
     assert(!prctl(PR_SET_CHILD_SUBREAPER,0));
     errno=0; assert(prctl(PR_GET_CHILD_SUBREAPER,(void *)1)==-1 && errno==EFAULT);
     int identity[2], gate[2]; assert(!pipe(identity) && !pipe(gate));
@@ -447,18 +442,15 @@ static volatile sig_atomic_t delivered_sender;
 static void signal_sender(int signal,siginfo_t *info,void *context) {
     (void)signal; (void)context; delivered_sender=info->si_pid;
 }
-static void signal_cases(void) {
-    struct sigaction action={.sa_sigaction=signal_sender,.sa_flags=SA_SIGINFO};
-    sigemptyset(&action.sa_mask); assert(!sigaction(SIGUSR1,&action,NULL));
-    sigset_t blocked,saved; sigemptyset(&blocked); sigaddset(&blocked,SIGUSR2);
-    assert(!sigprocmask(SIG_BLOCK,&blocked,&saved));
+static void signal_wait_race(const sigset_t *blocked) {
+    delivered_sender=0;
     int ready[2],gate[2]; assert(!pipe(ready) && !pipe(gate));
     pid_t child=fork(); assert(child>=0);
     if (!child) {
         close(ready[0]); close(gate[1]);
         assert(write(ready[1],"r",1)==1); close(ready[1]);
         siginfo_t info={0}; struct timespec timeout={5,0};
-        assert(sigtimedwait(&blocked,&info,&timeout)==SIGUSR2);
+        assert(sigtimedwait(blocked,&info,&timeout)==SIGUSR2);
         assert(info.si_pid==1 && info.si_uid==getuid() && info.si_code==SI_USER);
         char byte;
         while (read(gate[0],&byte,1)<0) assert(errno==EINTR);
@@ -469,6 +461,15 @@ static void signal_cases(void) {
     assert(!kill(child,SIGUSR2));
     assert(!kill(0,SIGUSR1));
     assert(delivered_sender==1); close(gate[1]); reap(child);
+}
+static void signal_cases(void) {
+    struct sigaction action={.sa_sigaction=signal_sender,.sa_flags=SA_SIGINFO};
+    sigemptyset(&action.sa_mask); assert(!sigaction(SIGUSR1,&action,NULL));
+    sigset_t blocked,saved; sigemptyset(&blocked); sigaddset(&blocked,SIGUSR2);
+    assert(!sigprocmask(SIG_BLOCK,&blocked,&saved));
+    /* A blocked USR2 is queued before the group handler can interrupt the
+     * wait. Race admission against delivery, never retry a failed wait. */
+    for (unsigned i=0;i<8;i++) signal_wait_race(&blocked);
     siginfo_t queued={.si_signo=SIGUSR2,.si_code=SI_QUEUE,.si_pid=64321,.si_uid=getuid()};
     assert(!syscall(SYS_rt_sigqueueinfo,1,SIGUSR2,&queued));
     struct timespec timeout={5,0};
@@ -489,7 +490,7 @@ static void pidfd_transfer(void) {
         struct cmsghdr *cmsg=CMSG_FIRSTHDR(&message);
         assert(cmsg && cmsg->cmsg_level==SOL_SOCKET && cmsg->cmsg_type==SCM_RIGHTS);
         memcpy(&fd,CMSG_DATA(cmsg),sizeof(fd));
-        assert(fcntl(fd,F_GETFD)&FD_CLOEXEC);
+        assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
         assert(!prctl(PR_SET_DUMPABLE,0));
         assert(!syscall(SYS_pidfd_send_signal,fd,SIGKILL,NULL,0));
         assert(!syscall(SYS_pidfd_send_signal,fd,SIGSTOP,NULL,0));
@@ -625,7 +626,7 @@ static int init(void *inherited) {
 static void *exec_worker(void *unused) {
     (void)unused;
     assert(getpid()==1 && syscall(SYS_gettid)>1);
-    wait_init_leader_exit();
+    wait_leader_exit();
     char *args[]={"/bin/test","pid-namespace","exec",NULL};
     execv(args[0],args); perror("PID init nonleader exec"); _exit(90);
 }

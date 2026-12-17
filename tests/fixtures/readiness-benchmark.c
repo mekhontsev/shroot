@@ -165,7 +165,7 @@ int main(int argc,char **argv) {
                     && header->cmsg_level==SOL_SOCKET && header->cmsg_type==SCM_RIGHTS
                     && header->cmsg_len==CMSG_LEN(sizeof(int)));
                 int copy=-1; memcpy(&copy,CMSG_DATA(header),sizeof(copy));
-                assert(copy>=0 && (fcntl(copy,F_GETFD)&FD_CLOEXEC) && !close(copy));
+                assert(copy>=0 && fcntl(copy,F_GETFD)==FD_CLOEXEC && !close(copy));
             } else if (sockets) {
                 char value=0;
                 assert(send(pair[0],"s",1,MSG_DONTWAIT|MSG_NOSIGNAL)==1);

@@ -4,7 +4,6 @@
 #include "host_open.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -12,7 +11,7 @@ int md_mount_pin_create(int root) {
     return (int)md_host_temporary(root,".",0600);
 }
 static int reopen(int source, int flags) {
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",source);
+    char path[64]; md_descriptor_path(path,0,source);
     int fd=open(path,flags|O_CLOEXEC);
     return fd<0 ? -errno : fd;
 }

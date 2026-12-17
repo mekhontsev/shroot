@@ -7,17 +7,15 @@
 #include "inode_schema.h"
 #include "inode_publication.h"
 #include "inode_leaf.h"
-#include "inode_native.h"
 #include "host_open.h"
+#include "host_random.h"
 #include <linux/fs.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 int mdi_sql_error(int rc) {
@@ -57,12 +55,29 @@ int mdi_step(struct md_inode_store *s, sqlite3_stmt *q) {
 void md_inode_measure(struct md_inode_store *s, struct md_inode_statistics *statistics) {
     s->statistics = statistics;
 }
+static int name_component(const char *name,size_t n) {
+    return !(name[0]=='.' && (n==1 || (n==2 && name[1]=='.'))) && !memchr(name,'/',n);
+}
 int mdi_name_valid(const char *name) {
     if (!name) return -EFAULT;
     size_t n = strnlen(name, NAME_MAX+1);
     if (!n) return -ENOENT;
     if (n > NAME_MAX) return -ENAMETOOLONG;
-    if (!strcmp(name, ".") || !strcmp(name, "..") || strchr(name, '/')) return -EINVAL;
+    return name_component(name,n) ? 0 : -EINVAL;
+}
+int mdi_borrow_name(sqlite3_stmt *q,int column,const char **out) {
+    const char *name=sqlite3_column_blob(q,column);
+    int n=sqlite3_column_bytes(q,column);
+    if (!name || n<1 || n>NAME_MAX || memchr(name,0,(size_t)n) || !name_component(name,(size_t)n)) return -EIO;
+    *out=name;
+    return n;
+}
+int mdi_read_name(sqlite3_stmt *q,int column,char out[NAME_MAX+1]) {
+    const char *name;
+    int n=mdi_borrow_name(q,column,&name);
+    if (n<0) return n;
+    memcpy(out,name,(size_t)n);
+    out[n]=0;
     return 0;
 }
 int mdi_bind_name(sqlite3_stmt *q, int slot, const char *name) {
@@ -223,6 +238,11 @@ int md_inode_operation_window_pause(struct md_inode_store *s) {
     if (!r) { s->operation_window_paused=1; s->cache_checked=0; }
     return r;
 }
+static void rolled_back(void *context) {
+    struct md_inode_store *s=context;
+    if (s->source_updates) mdi_sources_finish(s,0);
+    mdi_cache_rolled_back(s);
+}
 static int finish(struct md_inode_store *s, int result, int *committed) {
     if (s->read_depth) {
         if (--s->read_depth) return result;
@@ -235,9 +255,10 @@ static int finish(struct md_inode_store *s, int result, int *committed) {
     if (!mdi_window_retained(s)) s->cache_checked=0;
     if (!result && s->write_transaction && s->overlay) result=mdi_overlay_flush(s);
     if (!result && !sqlite3_get_autocommit(s->db)) result = transaction(s, MDI_COMMIT);
+    if (result && !sqlite3_get_autocommit(s->db)) transaction(s, MDI_ROLLBACK);
+    if (s->source_updates) mdi_sources_finish(s,!result);
     if (!result && committed) *committed=1;
-    if (result) { if (!sqlite3_get_autocommit(s->db)) transaction(s, MDI_ROLLBACK); }
-    else result=mdi_events_committed(s);
+    if (!result) result=mdi_events_committed(s);
     if (!result && s->sync_requested) result=mdi_checkpoint(s);
     s->sync_requested=0;
     s->write_transaction=0;
@@ -270,28 +291,34 @@ int mdi_commit_owned(struct md_inode_store *s,int r,int *committed) {
     return r;
 }
 int mdi_commit(struct md_inode_store *s,int r) { return mdi_commit_owned(s,r,NULL); }
-static int read_id(sqlite3_stmt *q, int column, char out[33]) {
+int mdi_read_id(sqlite3_stmt *q, int column, char out[33]) {
     const char *value = (const char *)sqlite3_column_text(q, column);
-    if (!value || sqlite3_column_bytes(q, column) != 32
-            || strspn(value, "0123456789abcdef") != 32) return -EIO;
+    if (sqlite3_column_bytes(q,column)!=32 || !md_hex_id_field(value)) return -EIO;
     memcpy(out, value, 33);
     return 0;
+}
+int mdi_column_node(struct md_inode_store *s,sqlite3_stmt *q,int column,struct mdi_node *node) {
+    char id[33];
+    int r=mdi_read_id(q,column,id);
+    return r ? r : mdi_node(s,id,node);
 }
 static int read_node(struct md_inode_store *s, sqlite3_stmt *q, struct mdi_node *node) {
     int rc = mdi_step(s, q);
     if (rc != SQLITE_ROW) return rc == SQLITE_DONE ? -ENOENT : mdi_sql_failure(rc);
     struct mdi_node value = {0};
-    int r = read_id(q, 0, value.id);
+    int r = mdi_read_id(q, 0, value.id);
     value.kind = (mode_t)sqlite3_column_int(q, 1);
-    value.device = (dev_t)sqlite3_column_int64(q, 2);
+    dev_t label=(dev_t)sqlite3_column_int64(q,2);
+    if (!r) r=mdi_volume_live(s,label,&value.device);
     value.inode = (ino_t)sqlite3_column_int64(q, 3);
-    if (!r && value.kind == S_IFDIR) r = read_id(q, 4, value.parent);
-    if (!r) r = read_id(q, 7, value.backing);
-    if (!r) r = read_id(q,16,value.scope);
+    if (!r && value.kind == S_IFDIR) r = mdi_read_id(q, 4, value.parent);
+    if (!r) r = mdi_read_id(q, 7, value.backing);
+    if (!r) r = mdi_read_id(q,16,value.scope);
     value.shared = sqlite3_column_int(q, 8);
     value.logical_inode = (ino_t)sqlite3_column_int64(q, 9);
     value.logical_device = (dev_t)sqlite3_column_int64(q, 11);
     value.source = sqlite3_column_int(q, 10);
+    if (!value.source && label!=s->volume) r=-EIO;
     value.mode = sqlite3_column_int(q, 12);
     value.uid = (uint32_t)sqlite3_column_int64(q, 13);
     value.gid = (uint32_t)sqlite3_column_int64(q, 14);
@@ -308,10 +335,23 @@ static int read_node(struct md_inode_store *s, sqlite3_stmt *q, struct mdi_node 
     if (!r) *node = value;
     return r;
 }
+#define NODE_COLUMNS "o.object,o.kind,o.device,o.inode,o.parent,o.name_count,o.directory_count,o.backing,o.shared,o.logical_inode,o.source,o.logical_device,o.mode,o.uid,o.gid,o.acl_mask,o.scope,o.rdev"
+int mdi_visit_nodes(struct md_inode_store *s,
+        int (*visit)(struct md_inode_store *,const struct mdi_node *,void *),void *context) {
+    sqlite3_stmt *q=NULL;
+    int r=mdi_prepare(s,"SELECT " NODE_COLUMNS " FROM objects o",&q);
+    while (!r) {
+        struct mdi_node node;
+        r=read_node(s,q,&node);
+        if (r==-ENOENT) { r=0; break; }
+        if (!r) r=visit(s,&node,context);
+    }
+    sqlite3_finalize(q);
+    return r;
+}
 int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stmt **out) {
     /* Namespace and virtual ownership share one transaction snapshot. Sizes
      * and data timestamps remain properties of the native open description. */
-#define NODE_COLUMNS "o.object,o.kind,o.device,o.inode,o.parent,o.name_count,o.directory_count,o.backing,o.shared,o.logical_inode,o.source,o.logical_device,o.mode,o.uid,o.gid,o.acl_mask,o.scope,o.rdev"
     static const char *const sql[MDI_QUERY_COUNT] = {
         [MDI_NODE] = "SELECT " NODE_COLUMNS " FROM objects o WHERE o.object=?1",
         [MDI_FD] = "SELECT " NODE_COLUMNS " FROM objects o JOIN backings b ON b.object=o.object "
@@ -334,11 +374,31 @@ int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stm
         [MDI_BACKING_OBJECT] = "SELECT b.object,o.kind FROM backings b JOIN objects o ON o.object=b.object "
             "WHERE b.backing=?1 AND b.source=?2 AND b.scope=?3",
         [MDI_FILE_PATH] = "SELECT parent,name,ambiguous FROM file_paths WHERE object=?1",
+        [MDI_CHANNEL] = "SELECT channel,source FROM inode_channels WHERE object=?1",
+        [MDI_FIFO_DESCRIPTOR] = "SELECT c.object,p.owner FROM fifo_pins p JOIN inode_channels c ON c.channel=p.channel "
+            "WHERE p.device=?1 AND p.inode=?2 AND c.scope=?3",
         [MDI_DENTRY_CAPTURE] = "SELECT d.id FROM names n JOIN dentry_paths d ON d.cookie=n.cookie "
             "WHERE n.parent=?1 AND n.name=?2 AND n.object=?3",
         [MDI_DENTRY_PATH] = "SELECT parent,name,cookie IS NULL FROM dentry_paths WHERE id=?1 AND object=?2",
         [MDI_DENTRY_BIRTH] = "SELECT parent,name,cookie IS NULL FROM dentry_paths WHERE object=?2 ORDER BY id LIMIT 1",
         [MDI_ACL] = "SELECT value FROM inode_acls WHERE object=?1 AND type=?2",
+        [MDI_ACL_SET] = "INSERT INTO inode_acls VALUES(?1,?2,?3) ON CONFLICT(object,type) DO UPDATE SET value=excluded.value",
+        [MDI_ACL_REMOVE] = "DELETE FROM inode_acls WHERE object=?1 AND type=?2",
+        [MDI_CAP_GET] = "SELECT value FROM file_capabilities WHERE object=?1",
+        [MDI_CAP_SET] = "INSERT OR REPLACE INTO file_capabilities VALUES(?1,?2)",
+        [MDI_CAP_REMOVE] = "DELETE FROM file_capabilities WHERE object=?1",
+        [MDI_STORED_ATTRIBUTES] = "SELECT type,value FROM inode_acls WHERE object=?1 "
+            "UNION ALL SELECT 4,value FROM file_capabilities WHERE object=?1",
+        [MDI_XATTR_NAMES] = "SELECT name,value IS NOT NULL FROM inode_xattrs WHERE object=?1",
+        [MDI_XATTR_VALUES] = "SELECT name,value FROM inode_xattrs WHERE object=?1",
+        [MDI_XATTR_CLEAR] = "DELETE FROM inode_xattrs WHERE object=?1",
+        [MDI_XATTR_GET] = "SELECT value FROM inode_xattrs WHERE object=?1 AND name=?2",
+        [MDI_XATTR_SET] = "INSERT INTO inode_xattrs(object,name,value) VALUES(?1,?2,?3) "
+            "ON CONFLICT(object,name) DO UPDATE SET value=excluded.value",
+        [MDI_DETACHED_XATTR_GET] = "SELECT value FROM detached_xattrs WHERE identity=?1 AND name=?2",
+        [MDI_DETACHED_XATTR_SET] = "INSERT INTO detached_xattrs(identity,name,value) VALUES(?1,?2,?3) "
+            "ON CONFLICT(identity,name) DO UPDATE SET value=excluded.value",
+        [MDI_DETACHED_XATTR_NAMES] = "SELECT name,value IS NOT NULL FROM detached_xattrs WHERE identity=?1",
         [MDI_OVERLAY_LINK] = "SELECT upper,lower FROM overlay_links WHERE object=?1",
         [MDI_OVERLAY_NATIVE_NAME] = "SELECT 1 FROM overlay_links l JOIN objects u ON u.object=l.upper "
             "WHERE l.object=?1 AND u.backing=?2 AND u.source=0 "
@@ -355,6 +415,9 @@ int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stm
         [MDI_EMPTY] = "SELECT NOT EXISTS(SELECT 1 FROM names WHERE parent=?1)",
         [MDI_CREATE_OBJECT] = "INSERT INTO objects(object,kind,device,inode,parent,backing,logical_inode,logical_device,mode,uid,gid,scope) "
             "VALUES(?1,?2,?3,?4,?5,?1,?4,?3,?6,?7,?8,?9)",
+        [MDI_IMPORT_SHARED] = "INSERT INTO objects(object,kind,device,inode,backing,shared,source,logical_inode,logical_device,scope) "
+            "VALUES(?1,32768,?2,?3,?4,1,?5,?3,?2,?6)",
+        [MDI_BIND_BODY] = "UPDATE objects SET backing=?1,device=?2,inode=?3,shared=0,source=0 WHERE object=?4",
         [MDI_METADATA] = "UPDATE objects SET uid=?1,gid=?2,mode=?3 WHERE object=?4 "
             "AND (uid!=?1 OR gid!=?2 OR mode!=?3)",
         [MDI_RESERVE_FIRST] = "SELECT backing FROM allocation_reserve ORDER BY backing LIMIT 1",
@@ -377,106 +440,71 @@ int mdi_query_release(sqlite3_stmt *q, int result) {
     int clear = mdi_sql_error(sqlite3_clear_bindings(q));
     return result ? result : reset ? reset : clear;
 }
-int mdi_node(struct md_inode_store *s, const char *id, struct mdi_node *node) {
-    /* Callers may select node->parent into that same node. Keep the lookup
-     * key independent of the output overwritten by read_node/cache delivery. */
-    char selected[33];
-    int cacheable=strnlen(id,sizeof(selected))<sizeof(selected);
-    if (cacheable) strcpy(selected,id);
-    const struct mdi_cache_key key={.query=MDI_NODE,.id=selected};
-    int cached;
-    if (cacheable && mdi_cache_get(s,&key,node,&cached)) return cached;
-    sqlite3_stmt *q = NULL;
-    int r = mdi_query_acquire(s, MDI_NODE, &q);
-    if (!r) r = mdi_bind_id(q, 1, id);
-    if (!r) r = read_node(s, q, node);
-    r=mdi_query_release(q,r);
-    if (cacheable) mdi_cache_put(s,&key,node,r);
-    return r;
-}
-int mdi_descriptor_node(struct md_inode_store *s, const struct stat *st,
-        struct mdi_node *node) {
-    if (S_ISFIFO(st->st_mode)) return mdi_fifo_descriptor(s, st, node);
-    const struct mdi_cache_key key={.query=MDI_FD,.device=st->st_dev,.inode=st->st_ino};
-    int cached;
-    if (mdi_cache_get(s,&key,node,&cached)) return cached==-ENOENT ? -EXDEV : cached;
-    sqlite3_stmt *q = NULL;
-    int r = mdi_query_acquire(s, MDI_FD, &q);
-    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 1, (sqlite3_int64)st->st_dev));
-    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 2, (sqlite3_int64)st->st_ino));
-    if (!r) r = read_node(s, q, node);
-    r=mdi_query_release(q,r); mdi_cache_put(s,&key,node,r);
-    return r==-ENOENT ? -EXDEV : r;
-}
-int mdi_directory_pin(const struct md_inode_store *s,const struct mdi_node *node) {
-    const struct mdi_directory_pins *pins=s->directory_pins;
-    if (!pins || node->kind!=S_IFDIR || node->source || !node->attached) return -1;
-    for (unsigned i=0;i<pins->count;++i)
-        if (pins->entries[i].device==node->device && pins->entries[i].inode==node->inode)
-            return pins->entries[i].fd;
-    return -1;
-}
-int mdi_fd_identity(struct md_inode_store *s, int fd, struct mdi_node *node, struct stat *physical) {
-    const struct mdi_directory_pins *pins=s->directory_pins;
-    if (pins) for (unsigned i=0;i<pins->count;++i) if (pins->entries[i].fd==fd) {
-        *physical=(struct stat){.st_dev=pins->entries[i].device,
-            .st_ino=pins->entries[i].inode,.st_mode=S_IFDIR};
-        int r=mdi_descriptor_node(s,physical,node);
-        if (r!=-EXDEV) {
-            if (s->statistics) ++s->statistics->directory_pin_hits;
-            return r ? r : node->kind==S_IFDIR ? 0 : -EIO;
-        }
-        break;
-    }
-    if (fstat(fd,physical)) return -errno;
-    int r=mdi_descriptor_node(s,physical,node);
-    return r==-EXDEV ? mdi_leaf_descriptor(s,fd,physical,node) : r;
-}
-int mdi_fd(struct md_inode_store *s, int fd, struct mdi_node *node) {
-    struct stat physical;
-    return mdi_fd_identity(s,fd,node,&physical);
-}
-static int catalogue_empty(struct md_inode_store *s,const char *parent) {
-    const struct mdi_cache_key key={.query=MDI_EMPTY,.id=parent};
-    int cached;
-    if (mdi_cache_get(s,&key,NULL,&cached)) return cached==-ENOENT;
+static int read_empty(struct md_inode_store *s,const struct mdi_cache_key *key) {
     sqlite3_stmt *q=NULL;
     int r=mdi_query_acquire(s,MDI_EMPTY,&q);
-    if (!r) r=mdi_bind_id(q,1,parent);
+    if (!r) r=mdi_bind_id(q,1,key->id);
     if (!r) {
         int rc=mdi_step(s,q);
         r=rc==SQLITE_ROW ? sqlite3_column_int(q,0) : mdi_sql_failure(rc);
     }
     r=mdi_query_release(q,r);
-    if (r>=0) mdi_cache_put(s,&key,NULL,r ? -ENOENT : 0);
+    if (r>=0) mdi_cache_put(s,key,NULL,r ? -ENOENT : 0);
     return r;
 }
-int mdi_catalogue_lookup(struct md_inode_store *s, const char *parent, const char *name, struct mdi_node *node) {
-    char selected[33];
-    int cacheable=strnlen(parent,sizeof(selected))<sizeof(selected);
-    if (cacheable) strcpy(selected,parent);
-    const struct mdi_cache_key key={.query=MDI_LOOKUP,.id=selected,.name=name};
+static int catalogue_empty(struct md_inode_store *s,const char *parent) {
+    const struct mdi_cache_key key={.query=MDI_EMPTY,.id=parent};
     int cached;
-    if (cacheable && mdi_cache_get(s,&key,node,&cached)) return cached;
-    const struct mdi_cache_key empty_key={.query=MDI_EMPTY,.id=selected};
-    int use_empty=cacheable && s->native_files;
-    int known_empty=use_empty && mdi_cache_get(s,&empty_key,NULL,&cached);
-    if (known_empty && cached==-ENOENT) return -ENOENT;
-    sqlite3_stmt *q = NULL;
-    int r = mdi_query_acquire(s, MDI_LOOKUP, &q);
-    if (!r) r = mdi_bind_id(q, 1, parent);
-    if (!r) r = mdi_bind_name(q, 2, name);
-    if (!r) r = read_node(s, q, node);
+    return mdi_cache_get(s,&key,NULL,&cached) ? cached==-ENOENT : read_empty(s,&key);
+}
+static int select_node(struct md_inode_store *s,const struct mdi_cache_key *key,struct mdi_node *node) {
+    int cached;
+    if (mdi_cache_get(s,key,node,&cached)) return cached;
+    const struct mdi_cache_key empty={.query=MDI_EMPTY,.id=key->id};
+    int check_empty=key->query==MDI_LOOKUP && s->native_files;
+    int known=check_empty && mdi_cache_get(s,&empty,NULL,&cached);
+    if (known && cached==-ENOENT) return -ENOENT;
+
+    /* Keys may be borrowed from the output node. Publish the exact query
+     * before replacing that node, without copying keys on cache hits. */
+    struct mdi_node value;
+    sqlite3_stmt *q=NULL;
+    int r=mdi_query_acquire(s,key->query,&q);
+    if (key->query==MDI_FD) {
+        dev_t label;
+        if (!r && mdi_volume_label(s,key->device,&label)) r=-ENOENT;
+        if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,1,(sqlite3_int64)label));
+        if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,2,(sqlite3_int64)key->inode));
+    } else {
+        if (!r) r=mdi_bind_id(q,1,key->id);
+        if (!r && key->name) r=mdi_bind_name(q,2,key->name);
+    }
+    if (!r) r=read_node(s,q,&value);
     r=mdi_query_release(q,r);
-    if (use_empty) {
-        if (!r) mdi_cache_put(s,&empty_key,NULL,0);
-        else if (r==-ENOENT && !known_empty) {
-            int empty=catalogue_empty(s,parent);
-            if (empty<0) r=empty;
+    if (check_empty && !known) {
+        if (!r) mdi_cache_put(s,&empty,NULL,0);
+        else if (r==-ENOENT) {
+            int absent=read_empty(s,&empty);
+            if (absent<0) r=absent;
         }
     }
-    if (cacheable) mdi_cache_put(s,&key,node,r);
+    mdi_cache_put(s,key,&value,r);
+    if (!r) *node=value;
     return r;
+}
+int mdi_node(struct md_inode_store *s,const char *id,struct mdi_node *node) {
+    const struct mdi_cache_key key={.query=MDI_NODE,.id=id};
+    return select_node(s,&key,node);
+}
+int mdi_descriptor_node(struct md_inode_store *s,const struct stat *st,struct mdi_node *node) {
+    if (S_ISFIFO(st->st_mode)) return mdi_fifo_descriptor(s,st,node);
+    const struct mdi_cache_key key={.query=MDI_FD,.device=st->st_dev,.inode=st->st_ino};
+    int r=select_node(s,&key,node);
+    return r==-ENOENT ? -EXDEV : r;
+}
+int mdi_catalogue_lookup(struct md_inode_store *s,const char *parent,const char *name,struct mdi_node *node) {
+    const struct mdi_cache_key key={.query=MDI_LOOKUP,.id=parent,.name=name};
+    return select_node(s,&key,node);
 }
 int mdi_lookup(struct md_inode_store *s,const struct mdi_node *parent,const char *name,struct mdi_node *node,struct stat *attributes,struct mdi_path_pin *pin) {
     int r=mdi_catalogue_lookup(s,parent->id,name,node);
@@ -516,115 +544,14 @@ int mdi_empty(struct md_inode_store *s, const struct mdi_node *node) {
     if (r==1) { int native=mdi_leaf_list(s,node,not_empty,NULL); r=native<0 ? native : !native; }
     return r;
 }
-static int backing_identity(const struct mdi_node *node, struct stat *st) {
-    mode_t backing = node->kind == S_IFSOCK || node->kind == S_IFIFO
-        || node->kind == S_IFCHR || node->kind == S_IFBLK ? S_IFREG : node->kind;
-    if (st->st_dev != node->device || st->st_ino != node->inode || (st->st_mode & S_IFMT) != backing) return -EIO;
-    st->st_mode = (st->st_mode & ~S_IFMT) | node->kind;
-    if (node->kind == S_IFIFO || node->kind == S_IFCHR || node->kind == S_IFBLK)
-        st->st_size = st->st_blocks = 0;
-    st->st_rdev = node->rdev;
-    return 0;
-}
-int mdi_backing_fstat(const struct mdi_node *node,int fd,struct stat *st) {
-    return fstat(fd,st) ? -errno : backing_identity(node,st);
-}
-int mdi_backing_stat(struct md_inode_store *s, const struct mdi_node *node, struct stat *st) {
-    if (node->descriptor) return mdi_backing_fstat(node,node->descriptor-1,st);
-    int directory = mdi_backing_directory(s, node);
-    return directory < 0 ? directory : fstatat(directory, node->backing, st, AT_SYMLINK_NOFOLLOW) ? -errno : backing_identity(node, st);
-}
-int mdi_fd_membership(struct md_inode_store *s, int fd, struct mdi_node *node, int *attached) {
-    struct stat st;
-    if (fstat(fd, &st)) return -errno;
-    if (s->statistics) s->statistics->membership_queries++;
-    int r = mdi_descriptor_node(s, &st, node);
-    if (r==-EXDEV) r=mdi_leaf_descriptor(s,fd,&st,node);
-    if (!r && (st.st_mode & S_IFMT) != (node->kind == S_IFSOCK ? S_IFREG : node->kind)
-            && !((node->kind == S_IFIFO || node->kind == S_IFCHR || node->kind == S_IFBLK)
-                && S_ISREG(st.st_mode))) r = -EIO;
-    if (!r) *attached = node->attached;
-    return r;
-}
-int mdi_fstat_origin(struct md_inode_store *s, int fd, struct mdi_node *node, struct stat *st, int native_leaf) {
-    if (fstat(fd, st)) return -errno;
-    return mdi_fstat_observed(s,fd,node,st,native_leaf);
-}
-int mdi_fstat_observed(struct md_inode_store *s,int fd,struct mdi_node *node,struct stat *st,int native_leaf) {
-    if (s->statistics) s->statistics->link_count_queries++;
-    int r = mdi_descriptor_node(s, st, node);
-    /* The pipe is the data endpoint. Named FIFO metadata, including times,
-     * belongs to its backing inode just as it does for path-based stat. */
-    if (!r && S_ISFIFO(st->st_mode) && node->kind==S_IFIFO) return mdi_stat(s,node,st);
-    if (r==-EXDEV && native_leaf && S_ISREG(st->st_mode) && st->st_nlink<=1) {
-        /* The retained pin proves membership, not metadata. A catalogue entry
-         * above takes precedence after hardlink/OCI/COW promotion. */
-        unsigned acl=0;
-        r=mdi_native_project(fd,st,&acl);
-        if (!r) *node=(struct mdi_node){.native=1,.descriptor=fd+1,.kind=S_IFREG,
-            .device=st->st_dev,.inode=st->st_ino,.logical_device=st->st_dev,.logical_inode=st->st_ino,
-            .links=st->st_nlink,.attached=!!st->st_nlink,.mode=st->st_mode&07777,.uid=st->st_uid,.gid=st->st_gid,
-            .acl_mask=acl};
-    }
-    if (r==-EXDEV) r=mdi_leaf_descriptor(s,fd,st,node);
-    if (!r && (st->st_mode & S_IFMT) != (node->kind == S_IFSOCK ? S_IFREG : node->kind)
-            && !((node->kind == S_IFIFO || node->kind == S_IFCHR || node->kind == S_IFBLK)
-                && S_ISREG(st->st_mode))) r = -EIO;
-    if (!r) mdi_stat_project(node,st);
-    return r;
-}
-int mdi_fstat(struct md_inode_store *s, int fd, struct mdi_node *node, struct stat *st) {
-    return mdi_fstat_origin(s,fd,node,st,0);
-}
-int mdi_observe_regular_stat(struct md_inode_store *s,struct stat *st,const char *proc_path,int native_birth) {
-    if (!S_ISREG(st->st_mode)) return -EXDEV;
-    int r=mdi_begin(s,0);
-    if (r) return r;
-    struct stat projected=*st;
-    struct mdi_node node;
-    r=mdi_descriptor_node(s,st,&node);
-    if (!r) {
-        /* Regular backings can also carry a non-regular logical object. */
-        if (node.kind!=S_IFREG) r=-EXDEV;
-        else mdi_stat_project(&node,&projected);
-    } else if (r==-EXDEV && native_birth && st->st_nlink<=1) {
-        r=mdi_native_project_proc(proc_path,&projected);
-    }
-    r=mdi_finish(s,r);
-    if (!r) *st=projected;
-    return r;
-}
-void mdi_stat_project(const struct mdi_node *node,struct stat *st) {
-    st->st_mode = (st->st_mode & ~S_IFMT) | node->kind;
-    if (node->kind == S_IFIFO || node->kind == S_IFCHR || node->kind == S_IFBLK)
-        st->st_size = st->st_blocks = 0;
-    st->st_rdev = node->rdev;
-    if (node->mode >= 0) { st->st_mode = node->kind | node->mode; st->st_uid = node->uid; st->st_gid = node->gid; }
-    st->st_nlink = node->links; st->st_ino = node->logical_inode; st->st_dev = node->logical_device;
-}
-int mdi_stat(struct md_inode_store *s, const struct mdi_node *node, struct stat *st) {
-    int r = mdi_backing_stat(s, node, st);
-    if (!r) mdi_stat_project(node,st);
-    return r;
-}
-int mdi_access(struct md_inode_store *s, const struct mdi_node *node, int mode) {
-    if (node->kind != S_IFDIR) return -ENOTDIR;
-    return mdi_permission(s, node, mode, 0);
-}
-int mdi_parent_writable(struct md_inode_store *s, const struct mdi_node *node) {
-    int r = mdi_access(s, node, W_OK | X_OK);
-    struct stat st;
-    if (!r) r = mdi_permission_stat(s, node, &st);
-    if (!r && !node->attached) r = -ENOENT;
-    return r;
-}
 int mdi_register_object(struct md_inode_store *s,const char *id,mode_t kind,int mode,
         uint32_t uid,uint32_t gid,const struct stat *st,const char *parent,struct mdi_node *node) {
     sqlite3_stmt *q=NULL;
     int r=mdi_query_acquire(s,MDI_CREATE_OBJECT,&q);
     if (!r) r=mdi_bind_id(q,1,id);
     if (!r) r=mdi_sql_error(sqlite3_bind_int(q,2,(int)kind));
-    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,3,(sqlite3_int64)st->st_dev));
+    if (!r && st->st_dev!=s->lifetime->device) r=-EXDEV;
+    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,3,(sqlite3_int64)s->volume));
     if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,4,(sqlite3_int64)st->st_ino));
     if (!r) r=kind==S_IFDIR && parent ? mdi_bind_id(q,5,parent) : mdi_sql_error(sqlite3_bind_null(q,5));
     if (!r) r=mdi_sql_error(sqlite3_bind_int(q,6,mode));
@@ -655,7 +582,8 @@ static int make_unopened(struct md_inode_store *s,const char *id,mode_t mode) {
     return r;
 }
 static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_t mode, int flags,
-        const char *target, const char *parent, struct mdi_node *node, int *result_fd) {
+        const char *target, const char *parent, struct mdi_node *node, int *result_fd,
+        mdi_fill fill, const void *context) {
     int unused, *fd=result_fd ? result_fd : &unused;
     if (!result_fd && flags!=O_PATH) return -EINVAL;
     uint32_t uid = s->identity ? s->identity->uid.fs : (uint32_t)geteuid();
@@ -698,6 +626,10 @@ static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_
     } else if (kind == S_IFDIR) {
         if (mkdirat(s->objects, id, native)) return -errno;
     } else if (symlinkat(target, s->objects, id)) return -errno;
+    if (fill) {
+        int r=fill(*fd,context);
+        if (r) return r;
+    }
     struct stat st;
     int r = fstatat(s->objects, id, &st, AT_SYMLINK_NOFOLLOW) ? -errno : 0;
     if (!r && *fd >= 0 && !(flags&O_PATH)) r = mdi_sync(s,*fd);
@@ -712,52 +644,62 @@ static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_
     return r;
 }
 int mdi_random_id(char id[33]) {
-    unsigned char random[16];
-    long n = syscall(SYS_getrandom, random, sizeof(random), 0);
-    if (n != sizeof(random)) return n < 0 ? -errno : -EIO;
-    for (size_t i = 0; i < sizeof(random); ++i) {
-        id[2*i] = "0123456789abcdef"[random[i] >> 4];
-        id[2*i+1] = "0123456789abcdef"[random[i] & 15];
-    }
-    id[32] = 0;
+    int r=md_random_id(id);
+    if (r) return r;
     if (!strcmp(id, MDI_ROOT)) return -EEXIST;
     return 0;
 }
 int mdi_allocate(struct md_inode_store *s, mode_t kind, mode_t mode, int flags, const char *target,
         const char *parent, struct mdi_node *node, int *fd) {
     char id[33]={0};
-    return make_object(s, id, kind, mode, flags, target, parent, node, fd);
+    return make_object(s, id, kind, mode, flags, target, parent, node, fd, NULL, NULL);
+}
+int mdi_allocate_filled(struct md_inode_store *s,const char *parent,struct mdi_node *node,
+        mdi_fill fill,const void *context) {
+    char id[33]={0};
+    int fd=-1;
+    int r=make_object(s,id,S_IFREG,0600,O_RDWR,NULL,parent,node,&fd,fill,context);
+    if (fd>=0 && close(fd) && !r) r=-errno;
+    return r;
 }
 int mdi_allocate_root(struct md_inode_store *s, struct mdi_node *node) {
     int fd;
     char id[33]; memcpy(id,s->lifetime->scope,sizeof(id));
-    return make_object(s,id,S_IFDIR,0700,0,NULL,s->lifetime->scope,node,&fd);
+    return make_object(s,id,S_IFDIR,0700,0,NULL,s->lifetime->scope,node,&fd,NULL,NULL);
 }
-static int store_open(const char *directory, int create, int exclusive, int prepare,
-        struct md_inode_lifetime *retained, struct md_inode_store **out) {
-    if (!out) return -EFAULT;
-    *out = NULL;
-    if (!retained && (!directory || directory[0] != '/')) return -EINVAL;
-    if (create && !retained && mkdir(directory, 0700)) return -errno;
-    int root = retained ? fcntl(retained->root,F_DUPFD_CLOEXEC,3)
-        : open(directory, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+enum store_mode { STORE_OPEN, STORE_CREATE, STORE_INSPECT, STORE_EXCLUSIVE, STORE_PROJECT };
+static int catalogue_open(const char *directory,enum store_mode mode,struct md_inode_lifetime **out) {
+    if (!directory || directory[0]!='/') return -EINVAL;
+    if (mode==STORE_CREATE && mkdir(directory,0700)) return -errno;
+    int root=open(directory,O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if (root < 0) return -errno;
     /* Maintenance must fail before waiting for a live owner's operation gate. */
-    if (exclusive && !retained && flock(root,LOCK_EX|LOCK_NB)) {
+    if (mode==STORE_EXCLUSIVE && flock(root,LOCK_EX|LOCK_NB)) {
         int error=errno==EWOULDBLOCK ? -EBUSY : -errno;
         close(root); return error;
     }
-    struct stat named, opened;
-    if (fstat(root, &opened)) {
-        close(root); return -ESTALE;
-    }
-    int r = create && mkdirat(root, "objects", 0700) ? -errno : 0;
+    struct stat opened;
+    if (fstat(root,&opened) || !opened.st_nlink) { close(root); return -ESTALE; }
+    *out=mdi_lifetime_new(root,&opened);
+    if (!*out) { close(root); return -ENOMEM; }
+    return 0;
+}
+static int store_open(const char *directory,enum store_mode mode,
+        struct md_inode_lifetime *retained,struct md_inode_store **out) {
+    if (!out) return -EFAULT;
+    *out=NULL;
+    const int create=mode==STORE_CREATE,exclusive=mode==STORE_EXCLUSIVE;
+    const int prepare=mode!=STORE_INSPECT && !retained;
     struct md_inode_store *s = calloc(1, sizeof(*s));
-    if (!s) { close(root); return -ENOMEM; }
+    if (!s) return -ENOMEM;
     s->refs=1;
-    s->lifetime = retained ? md_inode_lifetime_retain(retained) : mdi_lifetime_new(root, &opened);
-    if (!s->lifetime) { close(root); free(s); return -ENOMEM; }
-    if (retained) { close(root); root=retained->root; }
+    int r=0;
+    if (retained) s->lifetime=md_inode_lifetime_retain(retained);
+    else r=catalogue_open(directory,mode,&s->lifetime);
+    if (r) { free(s); return r; }
+    int root=s->lifetime->root;
+    s->volume=s->lifetime->device;
+    if (create && mkdirat(root,"objects",0700)) r=-errno;
     s->objects = s->watch_presence = -1;
     if (!r && (s->objects = openat(root, "objects", O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) < 0) r = -errno;
     if (!r) r = store_lock(s);
@@ -769,27 +711,32 @@ static int store_open(const char *directory, int create, int exclusive, int prep
         first=exclusive || !flock(root,LOCK_EX|LOCK_NB);
         if (!first && flock(root,LOCK_SH|LOCK_NB))
             r=errno==EWOULDBLOCK ? -EBUSY : -errno;
-        if (!r && (lstat(directory,&named) || !opened.st_nlink
-                || named.st_dev!=opened.st_dev || named.st_ino!=opened.st_ino)) r=-ESTALE;
+        struct stat named;
+        if (!r && (lstat(directory,&named) || named.st_dev!=s->lifetime->device
+                || named.st_ino!=s->lifetime->inode)) r=-ESTALE;
     }
     if (!r) r = md_database_open(root,"namespace.db",create,&s->db);
+    if (!r) sqlite3_rollback_hook(s->db,rolled_back,s);
     if (!r) r = mdi_sql_error(sqlite3_extended_result_codes(s->db, 1));
     if (!r) r = mdi_sql(s, "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF");
-    if (!r && !create) r=mdi_schema_admit(s,prepare && !retained,exclusive || first,&mdi_schema_current);
+    if (!r && !create) r=mdi_schema_admit(s,prepare,first,&mdi_schema_current);
     if (!r) r=mdi_schema_configure(s,create);
     if (!r && create) {
         r = mdi_schema_begin_create(s);
         struct mdi_node node; int fd;
         char id[33]=MDI_ROOT;
-        if (!r) r = make_object(s, id, S_IFDIR, 0700, 0, NULL, MDI_ROOT, &node, &fd);
+        if (!r) r = make_object(s, id, S_IFDIR, 0700, 0, NULL, MDI_ROOT, &node, &fd, NULL, NULL);
         if (!r) r = mdi_sql(s,"INSERT INTO inode_views(scope,kind) VALUES('" MDI_ROOT "',0)");
         if (!r) r = mdi_sql(s, "COMMIT");
         if (r) mdi_sql(s, "ROLLBACK");
         if (!r) r=mdi_checkpoint(s);
     }
     sqlite3_stmt *q = NULL;
-    if (!r && (create || (prepare && !retained))) r=mdi_schema_indexes(s);
-    if (!r) r=mdi_publication_open(s,create || prepare || retained);
+    if (!r && (create || prepare)) r=mdi_schema_indexes(s);
+    if (!r && !create) r=mdi_volume_open(s);
+    if (!r) r=mdi_volume_check_root(s,create || (prepare && first));
+    if (!r && mode!=STORE_PROJECT) r=mdi_sources_admit(s,prepare && first);
+    if (!r) r=mdi_publication_open(s,mode!=STORE_INSPECT);
     if (!r) r = mdi_prepare(s, "SELECT value FROM properties WHERE key='sealed'", &q);
     if (!r) {
         int rc = mdi_step(s, q);
@@ -801,10 +748,9 @@ static int store_open(const char *directory, int create, int exclusive, int prep
     if (!r && (s->watch_presence = openat(root, "watch.lock",
             O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT | O_EXCL : 0), 0600)) < 0) r = -errno;
     if (!r && create) r = mdi_sync(s,root);
-    if (!r) r = mdi_sources_open(s);
     if (!r) r = md_inode_view_validate(s);
-    if (!r) r = mdi_overlay_writer_open(s);
-    if (!r && (prepare || retained)) mdi_leaf_admit(s);
+    if (!r && mode!=STORE_PROJECT) r=mdi_overlay_writer_open(s);
+    if (!r && mode!=STORE_INSPECT && mode!=STORE_PROJECT) mdi_leaf_admit(s);
     if (!r && first && !exclusive && flock(root,LOCK_SH|LOCK_NB)) r=-errno;
     r = store_unlock(s, r);
     if (!r && exclusive) r=mdi_views_maintain(s);
@@ -812,21 +758,28 @@ static int store_open(const char *directory, int create, int exclusive, int prep
     return r;
 }
 int md_inode_store_open(const char *directory, int create, struct md_inode_store **out) {
-    return store_open(directory, create, 0, 1, NULL, out);
+    return store_open(directory,create ? STORE_CREATE : STORE_OPEN,NULL,out);
 }
 int md_inode_store_open_inspect(const char *directory, struct md_inode_store **out) {
-    return store_open(directory, 0, 0, 0, NULL, out);
+    return store_open(directory,STORE_INSPECT,NULL,out);
 }
 int md_inode_store_open_exclusive(const char *directory, struct md_inode_store **out) {
-    return store_open(directory, 0, 1, 1, NULL, out);
+    return store_open(directory,STORE_EXCLUSIVE,NULL,out);
 }
 int md_inode_store_reconnect(struct md_inode_lifetime *owner, struct md_inode_store **out) {
     if (!owner) return -EINVAL;
-    return store_open(NULL,0,0,0,owner,out);
+    return store_open(NULL,STORE_OPEN,owner,out);
 }
 int md_inode_store_initialize(struct md_inode_lifetime *owner, struct md_inode_store **out) {
     if (!owner) return -EINVAL;
-    return store_open(NULL,1,0,1,owner,out);
+    return store_open(NULL,STORE_CREATE,owner,out);
+}
+int mdi_store_open_projection(struct md_inode_store *base,struct md_inode_store **out) {
+    /* A new scope shares the live catalogue's gate and backing capabilities,
+     * not the parent scope's sources, triggers or writable upper. */
+    int r=store_open(NULL,STORE_PROJECT,base->lifetime,out);
+    if (!r) (*out)->native_files=base->native_files;
+    return r;
 }
 struct md_inode_store *md_inode_store_retain(struct md_inode_store *s) {
     if (s) ++s->refs;
@@ -845,6 +798,7 @@ void md_inode_store_close(struct md_inode_store *s) {
         int r;
         do { r=store_lock(s); } while (r==-EINTR);
         sqlite3_close(s->db);
+        if (s->source_updates) mdi_sources_finish(s,0);
         store_unlock(s,0);
     }
     if (s->objects >= 0) close(s->objects);
@@ -856,94 +810,5 @@ void md_inode_store_close(struct md_inode_store *s) {
 #ifdef MD_INODE_TESTING
 void md_inode_observe(struct md_inode_store *s, void (*observer)(enum md_inode_checkpoint, void *), void *context) {
     s->observe = observer; s->context = context;
-}
-int md_inode_audit(struct md_inode_store *s, struct md_inode_audit *audit) {
-    memset(audit, 0, sizeof(*audit));
-    int r = mdi_begin(s, 0);
-    if (r) return r;
-    sqlite3_stmt *q = NULL;
-    r = mdi_prepare(s, "PRAGMA integrity_check", &q);
-    if (!r && (mdi_step(s, q) != SQLITE_ROW || strcmp((const char *)sqlite3_column_text(q, 0), "ok"))) r = -EIO;
-    sqlite3_finalize(q); q = NULL;
-    if (!r) r = mdi_prepare(s, "PRAGMA foreign_key_check", &q);
-    if (!r && mdi_step(s, q) != SQLITE_DONE) r = -EIO;
-    sqlite3_finalize(q); q = NULL;
-    if (!r) r = mdi_prepare(s, "SELECT 1 FROM objects o WHERE "
-        "name_count!=(SELECT count(*) FROM names WHERE object=o.object) OR "
-        "acl_mask!=(SELECT coalesce(sum(type),0) FROM inode_acls WHERE object=o.object) OR "
-        "directory_count!=(SELECT count(*) FROM names n JOIN objects c ON c.object=n.object "
-            "WHERE n.parent=o.object AND c.kind=16384) LIMIT 1", &q);
-    if (!r && mdi_step(s, q) != SQLITE_DONE) r = -EIO;
-    sqlite3_finalize(q); q = NULL;
-    if (!r) r = mdi_prepare(s, "SELECT 1 FROM objects o LEFT JOIN file_paths p ON p.object=o.object "
-        "WHERE o.kind!=16384 AND o.name_count>0 AND (p.object IS NULL OR "
-        "(p.ambiguous=0 AND (o.name_count!=1 OR NOT EXISTS(SELECT 1 FROM names n "
-        "WHERE n.parent=p.parent AND n.name=p.name AND n.object=o.object)))) LIMIT 1", &q);
-    if (!r && mdi_step(s, q) != SQLITE_DONE) r = -EIO;
-    sqlite3_finalize(q); q = NULL;
-    if (!r) r = mdi_prepare(s, "SELECT object,kind,device,inode,parent,name_count,directory_count,backing,shared,logical_inode,source,logical_device,mode,uid,gid,acl_mask,scope,rdev FROM objects", &q);
-    while (!r) {
-        struct mdi_node node;
-        r = read_node(s, q, &node);
-        if (r == -ENOENT) { r = 0; break; }
-        struct stat st;
-        if (!r) r = mdi_stat(s, &node, &st);
-        if (!r && node.kind == S_IFDIR && st.st_nlink) {
-            int rooted = mdi_ancestor(s, node.scope, node.id);
-            if (rooted != 1) r = rooted < 0 ? rooted : -EIO;
-        }
-        if (!r) { ++audit->objects; audit->detached += !st.st_nlink; }
-    }
-    sqlite3_finalize(q); q = NULL;
-    if (!r) r = mdi_prepare(s, "SELECT n.parent,n.name,n.object,o.parent,o.kind "
-        "FROM names n JOIN objects o ON n.object=o.object", &q);
-    while (!r) {
-        int rc = mdi_step(s, q);
-        if (rc != SQLITE_ROW) { r = mdi_sql_error(rc); break; }
-        char parent[33], object[33];
-        r = read_id(q, 0, parent);
-        if (!r) r = read_id(q, 2, object);
-        int size = sqlite3_column_bytes(q, 1);
-        if (size < 1 || size > NAME_MAX) r = -EIO;
-        if (!r) {
-            char name[NAME_MAX+1]; memcpy(name, sqlite3_column_blob(q, 1), (size_t)size); name[size] = 0;
-            if (memchr(name, 0, (size_t)size) || mdi_name_valid(name)) r = -EIO;
-        }
-        struct mdi_node node;
-        if (!r) r = mdi_node(s, parent, &node);
-        if (!r && node.kind != S_IFDIR) r = -EIO;
-        if (!r && sqlite3_column_int(q, 4) == S_IFDIR) {
-            char owner[33]; r = read_id(q, 3, owner);
-            if (!r && (strcmp(owner, parent) || !strcmp(object, MDI_ROOT))) r = -EIO;
-        }
-        if (!r) ++audit->names;
-    }
-    sqlite3_finalize(q); q = NULL;
-    if (!r) r = mdi_prepare(s, "SELECT n.object FROM names n JOIN objects o ON n.object=o.object "
-        "WHERE o.kind=16384 GROUP BY n.object HAVING count(*)>1", &q);
-    if (!r && mdi_step(s, q) != SQLITE_DONE) r = -EIO;
-    sqlite3_finalize(q);
-    int fd = r ? -1 : openat(s->objects, ".", O_DIRECTORY | O_CLOEXEC);
-    DIR *dir = fd < 0 ? NULL : fdopendir(fd);
-    if (!dir && !r) { r = -errno; if (fd >= 0) close(fd); }
-    while (!r) {
-        errno = 0;
-        struct dirent *entry = readdir(dir);
-        if (!entry) { if (errno) r = -errno; break; }
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        sqlite3_stmt *backing = NULL;
-        r = mdi_prepare(s,"SELECT object FROM backings WHERE backing=?1 AND source=?2 "
-            "UNION ALL SELECT backing FROM allocation_reserve WHERE backing=?1 LIMIT 1",&backing);
-        if (!r) r = mdi_bind_id(backing, 1, entry->d_name);
-        if (!r) r = mdi_sql_error(sqlite3_bind_int(backing, 2, 0));
-        if (!r) {
-            int rc = mdi_step(s, backing);
-            if (rc == SQLITE_DONE) ++audit->untracked;
-            else if (rc != SQLITE_ROW) r = mdi_sql_failure(rc);
-        }
-        sqlite3_finalize(backing);
-    }
-    if (dir) closedir(dir);
-    return mdi_finish(s, r);
 }
 #endif

@@ -188,6 +188,9 @@ class LibraryTest(FixtureWatchdog, unittest.TestCase):
 
     def test_guest_launch_backup_restore_and_resolver(self):
         first = self.install("first")
+        subprocess.run([*self.cli, "--library", self.library, "login", "first", "--user", "alice",
+                        "--", "/bin/client-guest", "umask=0027"],
+                       umask=0o027, check=True, timeout=self.wall_timeout(30))
         self.call("exec", "first", "--env", "LIBSHROOT_TEST=retained ' value", "--",
                   "/bin/client-guest", "spaces ' ; $(false)")
         self.call("exec", "first", "--", "/bin/client-guest", "exit42", code=42)

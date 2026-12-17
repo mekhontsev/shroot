@@ -32,12 +32,16 @@ static inline struct seccomp_data syscall_observation(const struct ptrace_syscal
 
 /* A debugger can change NT_ARM_SYSTEM_CALL independently of x8. Recovered
  * adapter contexts have a different PC and still use their logical frame. */
+static inline int syscall_stop_matches(const struct user_pt_regs *regs,
+        const struct ptrace_syscall_info *info) {
+    return info && (info->op==PTRACE_SYSCALL_INFO_SECCOMP || info->op==PTRACE_SYSCALL_INFO_ENTRY)
+        && regs->pc==info->instruction_pointer;
+}
+
 static inline struct seccomp_data syscall_stopped(const struct user_pt_regs *regs,
         const struct ptrace_syscall_info *info) {
     struct seccomp_data call=syscall_description(regs);
-    if (info && (info->op==PTRACE_SYSCALL_INFO_SECCOMP || info->op==PTRACE_SYSCALL_INFO_ENTRY)
-            && regs->pc==info->instruction_pointer)
-        call.nr=info->seccomp.nr;
+    if (syscall_stop_matches(regs,info)) call.nr=info->seccomp.nr;
     return call;
 }
 
@@ -46,9 +50,7 @@ static inline struct seccomp_data syscall_stopped(const struct user_pt_regs *reg
 static inline struct seccomp_data syscall_policy(const struct user_pt_regs *regs,
         const struct ptrace_syscall_info *info) {
     struct seccomp_data call=syscall_stopped(regs,info);
-    if (info && (info->op==PTRACE_SYSCALL_INFO_SECCOMP || info->op==PTRACE_SYSCALL_INFO_ENTRY)
-            && regs->pc==info->instruction_pointer)
-        call.args[0]=info->seccomp.args[0];
+    if (syscall_stop_matches(regs,info)) call.args[0]=info->seccomp.args[0];
     return call;
 }
 

@@ -5,7 +5,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -49,12 +48,9 @@ struct md_fd_object *md_descriptor_inode_new(const struct md_identity *id, mode_
     node->local=(struct state){.uid=id->uid.fs,.gid=id->gid.fs,.mode=mode};
     return &node->object;
 }
-struct md_fd_object *md_descriptor_inode_inherit(const struct md_identity *id,int pin,mode_t mode) {
-    int copy=fcntl(pin,F_DUPFD_CLOEXEC,3);
-    if (copy<0) return NULL;
+struct md_fd_object *md_descriptor_inode_take_pin(const struct md_identity *id,int pin,mode_t mode) {
     struct md_fd_object *object=md_descriptor_inode_new(id,mode);
-    if (!object) { int error=errno; close(copy); errno=error; return NULL; }
-    ((struct descriptor_inode *)object)->pin=copy;
+    if (object) ((struct descriptor_inode *)object)->pin=pin;
     return object;
 }
 int md_descriptor_inode_pin(const struct md_fd_object *object) {
@@ -151,6 +147,17 @@ static int data_identity(int fd, struct stat *out) {
     if (fstat(fd,out)) return -errno;
     return S_ISFIFO(out->st_mode) ? 0 : -EPROTO;
 }
+static int same_pipe(const struct shared *page,const struct stat *st) {
+    return page->device==(uint64_t)st->st_dev && page->inode==(uint64_t)st->st_ino;
+}
+int md_descriptor_inode_check_alias(const struct md_fd_object *object,int data_fd) {
+    const struct descriptor_inode *node=(const void *)object;
+    if (!md_descriptor_inode_is(object) || !node->shared) return -EINVAL;
+    struct stat st;
+    int r=data_identity(data_fd,&st);
+    if (r) return r;
+    return same_pipe(node->shared,&st) ? 0 : -ESTALE;
+}
 int md_descriptor_inode_export(struct md_fd_object *object, int data_fd, int directory, int *out) {
     if (!md_descriptor_inode_is(object) || !out || *out>=0) return -EINVAL;
     struct descriptor_inode *node=(void *)object; struct stat st;
@@ -171,11 +178,11 @@ int md_descriptor_inode_export(struct md_fd_object *object, int data_fd, int dir
         }
         if (!error) { node->shared=page; node->fd=fd; page=MAP_FAILED; fd=-1; }
     }
-    if (!error && (node->shared->device!=(uint64_t)st.st_dev || node->shared->inode!=(uint64_t)st.st_ino)) error=-ESTALE;
+    if (!error && !same_pipe(node->shared,&st)) error=-ESTALE;
     if (!error) {
         /* Queued custody must not retain the writer's lock description after
          * its process dies. Each participant owns a separate native OFD. */
-        char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",node->fd);
+        char path[64]; md_descriptor_path(path,0,node->fd);
         int result=open(path,O_RDWR|O_CLOEXEC);
         if (result<0) error=-errno; else *out=result;
     }
@@ -192,7 +199,7 @@ int md_descriptor_inode_import(int metadata_fd, int data_fd, struct md_fd_object
     if (!S_ISREG(meta.st_mode) || meta.st_size!=sizeof(struct shared)
             || meta.st_nlink || meta.st_uid!=getuid() || (meta.st_mode&0777)!=0600) return -EPROTO;
     struct descriptor_inode *node=allocate(); if (!node) return -errno;
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",metadata_fd);
+    char path[64]; md_descriptor_path(path,0,metadata_fd);
     /* Independent OFD is essential: an SCM_RIGHTS duplicate shares its lock. */
     node->fd=open(path,O_RDWR|O_CLOEXEC);
     if (node->fd<0) error=-errno;
@@ -201,7 +208,7 @@ int md_descriptor_inode_import(int metadata_fd, int data_fd, struct md_fd_object
         if (node->shared==MAP_FAILED) { node->shared=NULL; error=-errno; }
     }
     if (!error && (node->shared->magic!=MAGIC || node->shared->version!=VERSION || node->shared->reserved
-            || node->shared->device!=(uint64_t)st.st_dev || node->shared->inode!=(uint64_t)st.st_ino)) error=-EPROTO;
+            || !same_pipe(node->shared,&st))) error=-EPROTO;
     if (!error) {
         struct state value;
         error=begin(node,&value);

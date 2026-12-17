@@ -1,21 +1,26 @@
 #define _GNU_SOURCE
 #include "image_layer.h"
+#include "image_export.h"
 #include "image_files.h"
 #include "image_maintenance.h"
 #include "image_publish.h"
 #include "image_backup.h"
 #include "inode_internal.h"
+#include "storage_database.h"
 #include "fs_operation.h"
 #include <archive.h>
 #include <archive_entry.h>
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 
 static int count_work(void *value) { ++*(unsigned long long *)value; return 0; }
 static void entry_cap(struct archive *a,const char *name,const char *link,const char *symlink,unsigned cap) {
@@ -102,10 +107,14 @@ static unsigned long long chain(const char *base,unsigned count,int cycle,int sy
     }
     assert(archive_write_close(a)==ARCHIVE_OK); archive_write_free(a);
     uint64_t bytes=0,entries=0; unsigned long long work=0;
-    sqlite3_progress_handler(s->db,100,count_work,&work);
+    sqlite3_progress_handler(s->db,1,count_work,&work);
+    struct md_inode_statistics stats={0};
+    md_inode_measure(s,&stats);
     int r=md_image_rootfs(s,fd,&bytes,&entries);
     sqlite3_progress_handler(s->db,0,NULL,NULL);
     assert(r==(cycle ? -ENOENT : 0)); close(fd);
+    /* No per-link SQL compilation, including deferred targets and rollback. */
+    assert(stats.prepare.calls && stats.prepare.calls < count);
     if (!cycle) {
         struct stat first,last; char name[32]; snprintf(name,sizeof(name),"link-%u",count);
         assert(!md_inode_stat(s,-1,"link-0",AT_SYMLINK_NOFOLLOW,&first));
@@ -115,7 +124,38 @@ static unsigned long long chain(const char *base,unsigned count,int cycle,int sy
     } else {
         struct stat st; assert(md_inode_stat(s,-1,"link-0",0,&st)==-ENOENT);
     }
-    md_inode_store_close(s); return work*100;
+    md_inode_store_close(s); return work;
+}
+static void literal_tree(const char *base) {
+    char path[PATH_MAX],tar[PATH_MAX];
+    snprintf(path,sizeof(path),"%s/literal",base);
+    snprintf(tar,sizeof(tar),"%s/archive",base);
+    struct md_inode_store *s=NULL;
+    assert(!md_inode_store_open(path,1,&s));
+    for (unsigned attempt=0;attempt<2;++attempt) {
+        int fd=open(tar,O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
+        struct archive *a=archive_write_new(); assert(a);
+        assert(archive_write_set_format_pax_restricted(a)==ARCHIVE_OK);
+        assert(archive_write_add_filter_gzip(a)==ARCHIVE_OK);
+        assert(archive_write_open_fd(a,fd)==ARCHIVE_OK);
+        entry(a,"literal",NULL,NULL);
+        entry(a,".wh.literal",NULL,NULL);
+        if (!attempt) entry(a,"./literal",NULL,NULL);
+        assert(archive_write_close(a)==ARCHIVE_OK); archive_write_free(a);
+        uint64_t bytes=0,entries=0;
+        int r=md_image_rootfs(s,fd,&bytes,&entries);
+        close(fd);
+        struct stat st;
+        if (!attempt) {
+            assert(r<0 && md_inode_stat(s,-1,"literal",0,&st)==-ENOENT);
+            assert(md_inode_stat(s,-1,".wh.literal",0,&st)==-ENOENT);
+        } else {
+            assert(!r && entries==2 && !bytes);
+            assert(!md_inode_stat(s,-1,"literal",0,&st));
+            assert(!md_inode_stat(s,-1,".wh.literal",0,&st));
+        }
+    }
+    md_inode_store_close(s);
 }
 static void dependency_paths(const char *base) {
     for (unsigned test=0;test<3;++test) {
@@ -138,6 +178,8 @@ static void dependency_paths(const char *base) {
         struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
         assert(md_image_rootfs(s,fd,&bytes,&entries)==(test==1 ? -ENOENT : test==2 ? -EPERM : 0));
         assert(!s->directory_sync_batch && stats.sync_directory.calls==(test ? 0 : 1));
+        /* One local file body, independent of hardlink count. */
+        assert(stats.sync_object.calls==(test==1 ? 0 : 1));
         close(fd);
         struct stat st;
         if (test) assert(md_inode_stat(s,-1,"result",0,&st)==-ENOENT);
@@ -193,7 +235,7 @@ static void library_relocation(const char *base) {
     assert(!md_image_publish_begin(instance,&publication));
     assert(!md_inode_store_open(publication.path,1,&b));
     assert(!md_inode_snapshot(a,b)); md_inode_store_close(b); b=NULL;
-    assert(!md_image_publish_commit(&publication)); md_image_publish_close(&publication);
+    assert(!md_image_publish_store(&publication)); md_image_publish_close(&publication);
     assert(!md_inode_store_open(instance,0,&b));
     fd=md_inode_open(b,MD_INODE_ROOT,"/file",O_RDONLY,0); assert(fd>=0);
     struct stat body; assert(!fstat(fd,&body)); close(fd);
@@ -208,6 +250,19 @@ static void library_relocation(const char *base) {
     int lease=open(image,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(lease>=0);
     assert(!flock(lease,LOCK_SH|LOCK_NB));
     assert(md_image_relocate_library(root,target)==-EBUSY); close(lease);
+    /* A path stored with an embedded NUL must not be resolved as its prefix. */
+    int dir=open(instance,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
+    sqlite3 *db=NULL;
+    assert(!md_database_open(dir,"namespace.db",0,&db));
+    assert(sqlite3_exec(db,"UPDATE sources SET path=path||char(0)||'suffix'",NULL,NULL,NULL)==SQLITE_OK);
+    assert(sqlite3_close(db)==SQLITE_OK);
+    assert(md_image_relocate_library(root,target)==-EINVAL);
+    b=NULL;
+    assert(md_inode_store_open_inspect(instance,&b)<0 && !b);
+    assert(!md_database_open(dir,"namespace.db",0,&db));
+    assert(sqlite3_exec(db,"UPDATE sources SET path=substr(path,1,instr(path,char(0))-1)",NULL,NULL,NULL)==SQLITE_OK);
+    assert(sqlite3_close(db)==SQLITE_OK);
+    close(dir);
     char objects[PATH_MAX],external[PATH_MAX];
     assert(snprintf(objects,sizeof(objects),"%s/objects",image)<(int)sizeof(objects));
     assert(snprintf(external,sizeof(external),"%s/external-objects",base)<(int)sizeof(external));
@@ -270,14 +325,87 @@ static void backup_names(const char *base) {
     puts("PASS backup retains UTF-8 and non-UTF-8 names, symlink contents and hardlink identity");
 }
 
+static void export_tree(const char *base) {
+    char source[PATH_MAX],destination[PATH_MAX];
+    assert(snprintf(source,sizeof(source),"%s/export-store",base)<(int)sizeof(source));
+    assert(snprintf(destination,sizeof(destination),"%s/export-data",base)<(int)sizeof(destination));
+    struct md_inode_store *s=NULL;
+    assert(!md_inode_store_open(source,1,&s));
+    assert(!md_inode_mkdir(s,MD_INODE_ROOT,"/data",0700));
+    assert(!md_inode_mkdir(s,MD_INODE_ROOT,"/data/sub",0700));
+    assert(!md_inode_symlink(s,"../namespace.db",MD_INODE_ROOT,"/data/sub/link"));
+    int fd=md_inode_open(s,MD_INODE_ROOT,"/data/namespace.db",O_CREAT|O_RDWR,0600);
+    assert(fd>=0 && write(fd,"ordinary",8)==8); close(fd);
+    fd=md_inode_open(s,MD_INODE_ROOT,"/data/sub/file",O_CREAT|O_RDWR,0600);
+    assert(fd>=0 && !ftruncate(fd,131072)); close(fd);
+    md_inode_store_close(s);
+
+    /* A failed second block must leave the destination available for a retry. */
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        struct rlimit limit;
+        assert(!getrlimit(RLIMIT_FSIZE,&limit));
+        limit.rlim_cur=65536;
+        assert(!setrlimit(RLIMIT_FSIZE,&limit) && signal(SIGXFSZ,SIG_IGN)!=SIG_ERR);
+        _exit(md_image_export_tree(source,"/data",destination)==-EFBIG ? 0 : 1);
+    }
+    int status;
+    assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(access(destination,F_OK)<0 && errno==ENOENT);
+    assert(!md_image_export_tree(source,"/data",destination));
+    int dir=open(destination,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
+    char data[9];
+    fd=openat(dir,"namespace.db",O_RDONLY|O_CLOEXEC);
+    assert(fd>=0 && read(fd,data,sizeof(data))==8 && !memcmp(data,"ordinary",8)); close(fd);
+    struct stat st;
+    assert(!fstatat(dir,"sub/file",&st,0) && st.st_size==131072);
+    assert(fstatat(dir,"sub/link",&st,AT_SYMLINK_NOFOLLOW)<0 && errno==ENOENT);
+    close(dir);
+    puts("PASS data export keeps ordinary namespace.db, skips links and retries after a failed write");
+}
+
+static void replaced_stage(const char *base) {
+    char target[PATH_MAX];
+    snprintf(target,sizeof(target),"%s/export-target",base);
+    struct md_image_publish p;
+    assert(!md_image_publish_begin(target,&p));
+    int parent=dup(p.parent); assert(parent>=0);
+    assert(!renameat(parent,p.temporary,parent,"moved-stage"));
+    assert(!mkdirat(parent,p.temporary,0700));
+    md_image_publish_close(&p);
+    assert(!unlinkat(parent,p.temporary,AT_REMOVEDIR));
+    assert(!unlinkat(parent,"moved-stage",AT_REMOVEDIR));
+    close(parent);
+    snprintf(target,sizeof(target),"%s/.md-image-%032x",base,1);
+    assert(md_image_publish_begin(target,&p)==-EINVAL);
+}
+static void release_unused_source(const char *base) {
+    char image[PATH_MAX],source[PATH_MAX];
+    snprintf(image,sizeof(image),"%s/pruned-image",base);
+    snprintf(source,sizeof(source),"%s/pruned-source",base);
+    struct md_inode_store *s=NULL,*lower=NULL;
+    assert(!md_inode_store_open(image,1,&s) && !md_inode_store_open(source,1,&lower));
+    int id;
+    assert(!mdi_begin(s,1) && !mdi_source_register(s,lower->objects,&id) && id>0);
+    assert(!mdi_sources_open(s) && !mdi_commit(s,0));
+    md_inode_store_close(lower); lower=NULL;
+    assert(md_inode_store_open_exclusive(source,&lower)==-EBUSY);
+    assert(!md_image_layers_finish(s,(struct md_image_owner_policy){0}));
+    assert(!md_inode_store_open_exclusive(source,&lower));
+    md_inode_store_close(lower); md_inode_store_close(s);
+}
 int main(int argc,char **argv) {
     assert(argc==2 && !mkdir(argv[1],0700));
+    release_unused_source(argv[1]);
+    export_tree(argv[1]);
+    replaced_stage(argv[1]);
     backup_names(argv[1]);
     unsigned long long small=chain(argv[1],128,0,0),large=chain(argv[1],512,0,0);
     printf("hardlink SQL work: 128=%llu 512=%llu steps\n",small,large); fflush(stdout);
     assert(large<small*6);
     chain(argv[1],4096,0,1); chain(argv[1],4096,1,0);
     dependency_paths(argv[1]);
+    literal_tree(argv[1]);
     proot_backup(argv[1]);
     metadata_order(argv[1]);
     library_relocation(argv[1]);

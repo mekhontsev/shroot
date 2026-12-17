@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_inbox.h"
+#include "fs_wire.h"
 #include "interception.h"
 #include "raw.h"
 #include "task_call_arguments.h"
@@ -86,8 +87,24 @@ static void join_last_slot(void) {
     assert(md_fd_inbox_joined(listener,getppid(),pair)==-EACCES);
     close(listener);
 }
+static void truncated(unsigned bytes,unsigned rights) {
+    struct sockaddr_un address; socklen_t size;
+    int inbox=md_fd_inbox_listen(&address,&size);
+    int sender=socket(AF_UNIX,MD_INBOX_TYPE,0);
+    assert(inbox>=0 && sender>=0 && !connect(sender,(void *)&address,size));
+    int fd=eventfd(0,EFD_CLOEXEC);
+    int fds[]={fd,fd};
+    assert(fd>=0 && md_fs_send_fds(sender,"ff",bytes,fds,rights)==bytes);
+    assert(md_fd_inbox_take(inbox,getpid())==-EPROTO);
+    /* No installed prefix and no accepted socket may survive rejection. */
+    int next=dup(fd);
+    assert(next==inbox);
+    close(next); close(sender); close(fd);
+}
 int main(void) {
     join_last_slot();
+    truncated(2,1);
+    truncated(1,2);
     receive(MD_GUEST_BUFFER,4096,0,-1);
     receive(MD_GUEST_MAP_IMAGE,0,MD_IMAGE_TAKE_PROGRAM,-1);
     receive(MD_GUEST_MAP_IMAGE,0,MD_IMAGE_TAKE_LOADER,-1);

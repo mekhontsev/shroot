@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "test_ancillary_contract.h"
+#include "test_clock.h"
 #include <asm/ptrace.h>
 #include <assert.h>
 #include <elf.h>
@@ -139,7 +140,7 @@ static void await_native_wait(pid_t parent, int syscall_number) {
     char path[64], bytes[512];
     snprintf(path, sizeof(path), "/proc/%d/syscall", parent);
     int fd = open(path, O_RDONLY); assert(fd >= 0);
-    struct timespec start, now; assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+    uint64_t deadline = md_test_now_ns() + 5000000000ULL;
     // Bounded state observation: prove the parent is inside the kernel wait
     // before TRACEME. Expiry fails the fixture, never substitutes for evidence.
     for (;;) {
@@ -148,7 +149,7 @@ static void await_native_wait(pid_t parent, int syscall_number) {
         bytes[length] = 0;
         int observed;
         if (sscanf(bytes, "%d", &observed) == 1 && observed == syscall_number) break;
-        assert(!clock_gettime(CLOCK_MONOTONIC, &now) && now.tv_sec-start.tv_sec < 5);
+        assert(md_test_now_ns() < deadline);
         sched_yield();
     }
     close(fd);
@@ -316,8 +317,9 @@ static void file_lifetime(void) {
     assert(write(fd, "payload", 7) == 7);
     int linked = !linkat(dir, "file", dir, "alias", 0);
     if (!linked) {
-        fprintf(stderr, "UNAVAILABLE native hardlink errno=%d\n", errno);
-        assert(errno == EACCES || errno == EPERM);
+        int error = errno;
+        assert(error == EACCES || error == EPERM);
+        fprintf(stderr, "UNAVAILABLE native hardlink errno=%d\n", error);
     }
     assert(!rename("old", "new") && !symlink("missing", "old"));
     struct stat first, second;
@@ -334,34 +336,44 @@ static void file_lifetime(void) {
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     cmsg->cmsg_level = SOL_SOCKET; cmsg->cmsg_type = SCM_RIGHTS; cmsg->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
-    assert(sendmsg(pair[0], &msg, 0) == 1); close(fd);
-    memset(&control, 0, sizeof(control)); assert(recvmsg(pair[1], &msg, 0) == 1);
-    cmsg = CMSG_FIRSTHDR(&msg); assert(cmsg && cmsg->cmsg_type == SCM_RIGHTS);
+    assert(sendmsg(pair[0], &msg, 0) == 1 && !close(fd));
+    byte = 0;
+    memset(&control, 0, sizeof(control));
+    assert(recvmsg(pair[1], &msg, 0) == 1 && byte == 'x');
+    assert(!(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)));
+    cmsg = CMSG_FIRSTHDR(&msg);
+    assert(cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS);
+    assert(cmsg->cmsg_len == CMSG_LEN(sizeof(fd)) && !CMSG_NXTHDR(&msg, cmsg));
     memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
+    assert(fcntl(fd, F_GETFD) == 0 && lseek(fd, 0, SEEK_CUR) == 7);
     char data[7]; assert(pread(fd, data, sizeof(data), 0) == 7 && !memcmp(data, "payload", 7));
-    assert(!fstat(fd, &second) && second.st_ino == first.st_ino && second.st_nlink == 0);
-    close(fd); close(dir); close(pair[0]); close(pair[1]);
+    assert(!fstat(fd, &second) && second.st_ino == first.st_ino &&
+           second.st_dev == first.st_dev && second.st_nlink == 0);
+    assert(!close(fd) && !close(dir) && !close(pair[0]) && !close(pair[1]));
     assert(!unlink("old") && !rmdir("new")); puts("OBS dirfd-hardlink-unlink-rights=1");
 }
 static int open_resolved(int dir, const char *path, unsigned long flags) {
     struct open_how how = {.flags = O_RDONLY, .resolve = flags};
     return syscall(SYS_openat2, dir, path, &how, sizeof(how));
 }
+static void check_open_error(const char *name, int fd, int expected) {
+    int error = errno;
+    printf("OBS %s fd=%d errno=%d\n", name, fd, error);
+    assert(fd == -1 && error == expected);
+}
 static void resolution(void) {
     assert(!mkdir("root", 0700));
     int dir = open("root", O_DIRECTORY | O_RDONLY); assert(dir >= 0);
     int fd = openat(dir, "file", O_CREAT | O_EXCL | O_RDWR, 0600); assert(fd >= 0); close(fd);
     assert(!symlinkat("file", dir, "link"));
-    errno = 0; fd = open_resolved(dir, "../outside", RESOLVE_BENEATH);
-    printf("OBS beneath fd=%d errno=%d\n", fd, errno); assert(fd < 0);
-    errno = 0; fd = open_resolved(dir, "link", RESOLVE_NO_SYMLINKS);
-    printf("OBS no-symlinks fd=%d errno=%d\n", fd, errno); assert(fd < 0);
+    check_open_error("beneath", open_resolved(dir, "../outside", RESOLVE_BENEATH), EXDEV);
+    check_open_error("no-symlinks", open_resolved(dir, "link", RESOLVE_NO_SYMLINKS), ELOOP);
     fd = open_resolved(dir, "/file", RESOLVE_IN_ROOT); assert(fd >= 0); close(fd);
     struct { struct open_how how; uint64_t tail; } extended = {.how.flags = O_RDONLY};
     fd = syscall(SYS_openat2, dir, "file", &extended, sizeof(extended)); assert(fd >= 0); close(fd);
-    extended.tail = 1; errno = 0;
+    extended.tail = 1;
     fd = syscall(SYS_openat2, dir, "file", &extended, sizeof(extended));
-    printf("OBS extended fd=%d errno=%d\n", fd, errno); assert(fd < 0);
+    check_open_error("extended", fd, E2BIG);
     assert(!unlinkat(dir, "file", 0) && !unlinkat(dir, "link", 0)); close(dir); assert(!rmdir("root"));
 }
 static pthread_barrier_t barrier;
@@ -462,6 +474,7 @@ int main(int argc, char **argv) {
         struct sock_fprog program={sizeof(instructions)/sizeof(*instructions),instructions};
         assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0) && !prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
         assert(!prctl(PR_SET_DUMPABLE,0));
+        assert(syscall(SYS_clone,CLONE_THREAD,0,0,0,0)==-1 && errno==EPERM);
     }
     // EVENT_WAIT: ptrace stops, pipes and barriers; alarm fails a stuck fixture.
     alarm(20);
@@ -483,5 +496,6 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "resolution-race")) resolution_race();
     else if (!strcmp(argv[1], "proc-owners")) proc_owners();
     else if (!md_test_ancillary_contract(argv[1])) return 2;
+    if (argc==4) assert(syscall(SYS_clone,CLONE_THREAD,0,0,0,0)==-1 && errno==EPERM);
     printf("PASS %s\n", argv[1]); return 0;
 }

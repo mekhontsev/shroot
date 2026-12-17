@@ -28,11 +28,16 @@ static void fresh(void) {
     assert(syscall(SYS_shmget,314,4096,0)<0 && errno==ENOENT);
 }
 static void private_objects(void) {
+    size_t page=getpagesize();
     int sem=syscall(SYS_semget,314,1,IPC_CREAT|IPC_EXCL|0600); assert(sem>=0);
     int msg=syscall(SYS_msgget,314,IPC_CREAT|IPC_EXCL|0600); assert(msg>=0);
-    int shm=syscall(SYS_shmget,314,8192,IPC_CREAT|IPC_EXCL|0600); assert(shm>=0);
+    int shm=syscall(SYS_shmget,314,2*page,IPC_CREAT|IPC_EXCL|0600); assert(shm>=0);
     char *mapping=(void *)syscall(SYS_shmat,shm,NULL,0); assert(mapping!=(void *)-1);
     strcpy(mapping,"private");
+    /* A zero old size requests a second shared mapping, not an empty
+     * source. Both forms of remap are unsupported for SysV attachments. */
+    assert(mremap(mapping,0,page,MREMAP_MAYMOVE)==MAP_FAILED && errno==ENOTSUP);
+    assert(mremap(mapping,2*page,page,MREMAP_MAYMOVE)==MAP_FAILED && errno==ENOTSUP);
     struct { long type; char body[8]; } message={1,"message"}, received={0};
     assert(!syscall(SYS_msgsnd,msg,&message,8,0));
     int ready[2]; assert(!pipe(ready));
@@ -41,7 +46,7 @@ static void private_objects(void) {
         close(ready[0]);
         assert(syscall(SYS_semget,314,1,0)==sem);
         assert(syscall(SYS_msgget,314,0)==msg);
-        assert(syscall(SYS_shmget,314,8192,0)==shm);
+        assert(syscall(SYS_shmget,314,2*page,0)==shm);
         assert(!strcmp(mapping,"private"));
         assert(write(ready[1],"r",1)==1);
         struct sembuf op={.sem_num=0,.sem_op=-1};
@@ -60,7 +65,7 @@ static void private_objects(void) {
     assert(!unshare(CLONE_NEWIPC)); fresh();
     assert(!strcmp(mapping,"private"));
     strcpy(mapping,"retained");
-    assert(!munmap(mapping+4096,4096));
+    assert(!munmap(mapping+page,page));
     child=fork(); assert(child>=0);
     if (!child) { assert(!strcmp(mapping,"retained")); assert(!syscall(SYS_shmdt,mapping)); _exit(0); }
     completed(child);

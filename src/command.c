@@ -2,8 +2,6 @@
 #include "command.h"
 #include "raw.h"
 #include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
 
 int md_command_arguments(struct md_command *c, const char *program, char *const argv[]) {
     c->fd=c->interpreter_fd=c->execfd=-1;
@@ -43,31 +41,7 @@ int md_command_apply_recipe(struct md_command *c, const struct md_command_recipe
     memcpy(c->object,recipe->image.object,sizeof(c->object));
     return 0;
 }
-static long acquire(void *context, const char *path, struct md_program *program, enum md_command_file kind) {
-    if (kind==MD_COMMAND_INTERPRETER) return md_program_interpreter(context,path,program);
-    return md_program_acquire(context,AT_FDCWD,path,0,program);
-}
-int md_command_prepare(const struct md_fs *fs, struct md_command *c, const char *program, char *const argv[],
-        const struct md_program *input, int inaccessible) {
-    int error=md_command_arguments(c,program,argv);
-    if (error) return error;
-    struct md_program first;
-    if (!input) {
-        error=(int)acquire((void *)fs,c->path,&first,MD_COMMAND_EXECUTABLE);
-        if (error) { md_command_close(c); return error; }
-        input=&first;
-    }
-    struct md_command_recipe recipe;
-    struct md_command_images images;
-    error=md_command_images_prepare(&recipe,&images,input,inaccessible,acquire,(void *)fs);
-    if (input==&first) RAW1(close,first.fd);
-    if (!error) {
-        c->fd=images.program; c->interpreter_fd=images.loader;
-        error=md_command_apply_recipe(c,&recipe);
-    }
-    if (error) md_command_close(c);
-    return error;
-}
+
 void md_command_close_images(struct md_command *c) {
     if (c->fd >= 0) RAW1(close, c->fd);
     if (c->interpreter_fd >= 0) RAW1(close, c->interpreter_fd);

@@ -1,9 +1,14 @@
 #ifndef MD_HOST_OPEN_H
 #define MD_HOST_OPEN_H
 #include <linux/openat2.h>
+#include "descriptor_path.h"
+/* Kernel display name, not a replacement for the retained descriptor. */
+int md_host_fd_name(int fd,char *out,size_t size);
 /* Captured local path/how, under the caller's native identity. Native openat2
  * stays first. The fallback never relaxes unsupported resolution constraints. */
 long md_host_open_resolved(int,const char *,const struct open_how *);
+/* Perform the open (including its side effects) but do not return an FD. */
+int md_host_check_resolved(int,const char *,const struct open_how *);
 /* Anonymous private backing, never later linked into a namespace. The caller
  * supplies an owned scratch directory; no process-global temporary path. */
 long md_host_temporary(int,const char *,unsigned);

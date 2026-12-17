@@ -14,20 +14,71 @@ struct participant {
     int stopped, resume, interrupted, synthetic, borrowed, unavailable;
 };
 struct deferred {
-    struct deferred *next;
+    struct deferred *next, *previous, *indexed;
     pid_t pid;
     int status;
     int interrupt;
     struct rusage usage;
 };
-enum { PARTICIPANT_BUCKETS=257 };
+struct event_bucket { struct deferred *first, *last; };
+enum { PARTICIPANT_BUCKETS=257, LINEAR_EVENTS=16 };
 struct md_task_quiesce {
     struct participant *participants;
     struct participant *index[PARTICIPANT_BUCKETS];
     unsigned waiting, borrowed;
     struct deferred *first, *last;
+    struct event_bucket *pending;
+    unsigned queued;
     long (*trace)(int,pid_t,void *,void *);
 };
+static unsigned bucket(pid_t pid) { return (unsigned)pid%PARTICIPANT_BUCKETS; }
+
+/* Participants end at release, but their events can span several barriers.
+ * The global FIFO owns replay; each bucket preserves that same order, even
+ * when a task has both a birth and a terminal stop pending. */
+static struct deferred *pending(const struct md_task_quiesce *q,pid_t pid) {
+    if (!q || !q->first) return NULL;
+    if (!q->pending) {
+        for (struct deferred *d=q->first;d;d=d->next)
+            if (d->pid==pid) return d;
+        return NULL;
+    }
+    for (struct deferred *d=q->pending[bucket(pid)].first;d;d=d->indexed)
+        if (d->pid==pid) return d;
+    return NULL;
+}
+static void index_event(struct md_task_quiesce *q,struct deferred *d) {
+    struct event_bucket *b=&q->pending[bucket(d->pid)];
+    if (b->last) b->last->indexed=d; else b->first=d;
+    b->last=d;
+}
+static void enqueue(struct md_task_quiesce *q,struct deferred *d) {
+    /* No index storage or initialization for small barriers. The FIFO is
+     * authoritative even if allocation of the optional index fails. */
+    if (!q->pending && q->queued==LINEAR_EVENTS) {
+        q->pending=calloc(PARTICIPANT_BUCKETS,sizeof(*q->pending));
+        if (q->pending)
+            for (struct deferred *p=q->first;p;p=p->next) index_event(q,p);
+    }
+    if (q->pending) index_event(q,d);
+    ++q->queued;
+    d->previous=q->last;
+    if (q->last) q->last->next=d; else q->first=d;
+    q->last=d;
+}
+static void discard(struct md_task_quiesce *q,struct deferred *d) {
+    if (q->pending) {
+        struct event_bucket *b=&q->pending[bucket(d->pid)];
+        struct deferred *prev=NULL;
+        for (struct deferred *p=b->first;p!=d;p=p->indexed) prev=p;
+        if (prev) prev->indexed=d->indexed; else b->first=d->indexed;
+        if (b->last==d) b->last=prev;
+    }
+    --q->queued;
+    if (d->previous) d->previous->next=d->next; else q->first=d->next;
+    if (d->next) d->next->previous=d->previous; else q->last=d->previous;
+    free(d);
+}
 struct md_task_quiesce *md_task_quiesce_new(long (*trace)(int,pid_t,void *,void *)) {
     struct md_task_quiesce *q=calloc(1,sizeof(*q));
     if (q) q->trace=trace;
@@ -37,21 +88,32 @@ void md_task_quiesce_destroy(struct md_task_quiesce *q) {
     if (!q) return;
     while (q->participants) { struct participant *p=q->participants; q->participants=p->next; free(p); }
     while (q->first) { struct deferred *d=q->first; q->first=d->next; free(d); }
+    free(q->pending);
     free(q);
 }
 static struct participant *find(struct md_task_quiesce *q,pid_t pid) {
     if (!q) return NULL;
-    for (struct participant *p=q->index[(unsigned)pid%PARTICIPANT_BUCKETS];p;p=p->indexed)
+    for (struct participant *p=q->index[bucket(pid)];p;p=p->indexed)
         if (p->pid==pid) return p;
     return NULL;
+}
+static struct participant *ensure_participant(struct md_task_quiesce *q,pid_t pid) {
+    struct participant *p=find(q,pid);
+    if (p) return p;
+    p=malloc(sizeof(*p));
+    if (!p) return NULL;
+    unsigned slot=bucket(pid);
+    *p=(struct participant){.next=q->participants,.indexed=q->index[slot],.pid=pid,.stopped=1};
+    q->participants=p; q->index[slot]=p;
+    return p;
 }
 int md_task_quiesce_contains(struct md_task_quiesce *q,pid_t pid) {
     return find(q,pid)!=NULL;
 }
 int md_task_quiesce_pending(const struct md_task_quiesce *q,pid_t pid,int *status) {
-    if (q) for (const struct deferred *d=q->first;d;d=d->next)
-        if (d->pid==pid) { if (status) *status=d->status; return 1; }
-    return 0;
+    const struct deferred *d=pending(q,pid);
+    if (d && status) *status=d->status;
+    return d!=NULL;
 }
 int md_task_quiesce_waiting(struct md_task_quiesce *q,pid_t pid) {
     struct participant *p=find(q,pid);
@@ -68,23 +130,17 @@ static void stopped(struct md_task_quiesce *q,struct participant *p,int value) {
     p->stopped=value;
 }
 int md_task_quiesce_add(struct md_task_quiesce *q,pid_t pid,int is_stopped,int request) {
-    struct participant *p=find(q,pid);
-    if (p && p->borrowed) return -EBUSY;
-    if (!p) {
-        p=calloc(1,sizeof(*p)); if (!p) return -ENOMEM;
-        unsigned bucket=(unsigned)pid%PARTICIPANT_BUCKETS;
-        *p=(struct participant){.next=q->participants,.indexed=q->index[bucket],.pid=pid,.stopped=1};
-        q->participants=p; q->index[bucket]=p;
-    }
+    struct participant *p=ensure_participant(q,pid);
+    if (!p) return -ENOMEM;
+    if (p->borrowed) return -EBUSY;
     /* Helper ownership overrides the outer thread's saved continuation. */
     p->resume=request;
-    for (struct deferred *d=q->first;d;d=d->next) if (d->pid==pid) is_stopped=1;
-    stopped(q,p,is_stopped);
+    stopped(q,p,is_stopped || pending(q,pid));
     return 0;
 }
 int md_task_quiesce_stop(struct md_task_quiesce *q) {
     for (struct deferred *d=q->first;d;d=d->next)
-        if (!find(q,d->pid)) { int e=md_task_quiesce_add(q,d->pid,1,0); if (e) return e; }
+        if (!ensure_participant(q,d->pid)) return -ENOMEM;
     for (struct participant *p=q->participants;p;p=p->next) if (!p->stopped && p->resume) {
         if (q->trace(PTRACE_INTERRUPT,p->pid,NULL,NULL)<0) {
             if (errno!=ESRCH) return -errno;
@@ -110,9 +166,9 @@ void md_task_quiesce_describe(const struct md_task_quiesce *q,int fd) {
         dprintf(fd,"Shroot: deferred writer event pid=%d status=%#x\n",d->pid,d->status);
 }
 int md_task_quiesce_event(struct md_task_quiesce *q,int retain_interrupt,pid_t pid,int status,const struct rusage *usage) {
-    struct participant *p=find(q,pid);
-    if (p && p->borrowed) return -EBUSY;
-    if (!p) { int e=md_task_quiesce_add(q,pid,0,0); if (e) return e; p=find(q,pid); }
+    struct participant *p=ensure_participant(q,pid);
+    if (!p) return -ENOMEM;
+    if (p->borrowed) return -EBUSY;
     p->unavailable=0;
     unsigned event=(unsigned)status>>16;
     int interrupt=!p->stopped && p->interrupted && event==PTRACE_EVENT_STOP && WSTOPSIG(status)==SIGTRAP;
@@ -120,9 +176,9 @@ int md_task_quiesce_event(struct md_task_quiesce *q,int retain_interrupt,pid_t p
         stopped(q,p,1); p->synthetic=1; return 0;
     }
     stopped(q,p,1); p->synthetic=0;
-    struct deferred *d=calloc(1,sizeof(*d)); if (!d) return -ENOMEM;
+    struct deferred *d=malloc(sizeof(*d)); if (!d) return -ENOMEM;
     *d=(struct deferred){.pid=pid,.status=status,.interrupt=interrupt}; if (usage) d->usage=*usage;
-    if (q->last) q->last->next=d; else q->first=d; q->last=d;
+    enqueue(q,d);
     if (event==PTRACE_EVENT_CLONE || event==PTRACE_EVENT_FORK || event==PTRACE_EVENT_VFORK) {
         int terminal;
         long child=md_task_birth_read(q->trace,pid,event,&terminal);
@@ -143,11 +199,11 @@ int md_task_quiesce_borrow(struct md_task_quiesce *q,pid_t pid,struct md_task_qu
     if (p->unavailable) return -ESRCH;
     struct md_task_quiesce_stop boundary={.kind=p->synthetic
         ? MD_TASK_QUIESCE_SYNTHETIC : MD_TASK_QUIESCE_HELD};
-    for (struct deferred *d=q->first;d;d=d->next) if (d->pid==pid) {
+    const struct deferred *d=pending(q,pid);
+    if (d) {
         boundary.kind=d->interrupt ? MD_TASK_QUIESCE_INTERRUPT : MD_TASK_QUIESCE_EVENT;
         boundary.status=d->status;
         if (!WIFSTOPPED(d->status)) return -ESRCH;
-        break;
     }
     p->borrowed=1; ++q->borrowed; *out=boundary;
     return 0;
@@ -164,13 +220,8 @@ int md_task_quiesce_terminal(struct md_task_quiesce *q,pid_t pid,int status,cons
     if (!p || !(WIFEXITED(status) || WIFSIGNALED(status)
             || (WIFSTOPPED(status) && (event==PTRACE_EVENT_EXIT || event==PTRACE_EVENT_EXEC)))) return -EINVAL;
     if (p->borrowed) { p->borrowed=0; --q->borrowed; }
-    struct deferred **at=&q->first,*previous=NULL;
-    while (*at) {
-        struct deferred *d=*at;
-        if (d->pid==pid) {
-            *at=d->next; if (q->last==d) q->last=previous; free(d);
-        } else { previous=d; at=&d->next; }
-    }
+    struct deferred *d;
+    while ((d=pending(q,pid))) discard(q,d);
     return md_task_quiesce_event(q,0,pid,status,usage);
 }
 int md_task_quiesce_release(struct md_task_quiesce *q) {
@@ -186,20 +237,19 @@ int md_task_quiesce_release(struct md_task_quiesce *q) {
 }
 pid_t md_task_quiesce_take(struct md_task_quiesce *q,int *status,struct rusage *usage) {
     if (!q || !q->first || q->borrowed) return 0;
-    struct deferred *d=q->first; q->first=d->next; if (!q->first) q->last=NULL;
-    pid_t pid=d->pid; *status=d->status; if (usage) *usage=d->usage; free(d); return pid;
+    struct deferred *d=q->first;
+    pid_t pid=d->pid; *status=d->status; if (usage) *usage=d->usage;
+    discard(q,d); return pid;
 }
 int md_task_quiesce_newborn(struct md_task_quiesce *q,pid_t pid) {
     if (!q) return 0;
     struct participant *p=find(q,pid);
     if (p && p->borrowed) return -EBUSY;
-    struct deferred **at=&q->first,*previous=NULL;
-    while (*at && (*at)->pid!=pid) { previous=*at; at=&(*at)->next; }
-    if (!*at) return 0;
-    struct deferred *d=*at;
+    struct deferred *d=pending(q,pid);
+    if (!d) return 0;
     unsigned event=(unsigned)d->status>>16;
     if (!WIFSTOPPED(d->status) || WSTOPSIG(d->status)!=SIGTRAP
             || (event!=PTRACE_EVENT_STOP && event!=PTRACE_EVENT_EXIT)) return -EPROTO;
-    *at=d->next; if (q->last==d) q->last=previous; free(d);
+    discard(q,d);
     return event==PTRACE_EVENT_EXIT ? MD_TASK_BIRTH_EXIT : MD_TASK_BIRTH_READY;
 }

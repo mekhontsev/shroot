@@ -46,6 +46,7 @@ int md_fd_order_move(struct md_fd_order *from,struct md_fd_order *to);
  * exclusive metadata-neutral operation admitted for unobserved native execution. */
 int md_fd_order_cancel(struct md_fd_order *);
 int md_fd_order_complete(struct md_fd_order *);
+int md_fd_order_release(struct md_fd_order *);
 
 /* A native allocator may hold a number while blocked outside a table
  * turn. Its receipt, not the task or FD number, ends that attempt.
@@ -142,6 +143,8 @@ void md_fd_loan_end(struct md_fd_loan *);
 void md_fd_loan_release(struct md_fd_loan *);
 /* A metadata-free prepared update becomes a native CLOEXEC loan. */
 int md_fd_origins_prepare_loan(struct md_fd_origin_update *,struct md_fd_loan *);
+/* Reserve rollback metadata for an otherwise unannotated application FD. */
+int md_fd_origins_reserve_slot(struct md_fd_origin_update *,unsigned flags);
 /* Provisional application slot, with its real CLOEXEC flag. Its RUNNING turn
  * must remain held until publication or verified native retirement. */
 int md_fd_origins_prepare_custody(struct md_fd_origin_update *,struct md_fd_loan *,const struct md_fd_order *);
@@ -175,8 +178,7 @@ int md_fd_origins_recheck(const struct md_fd_order *,pid_t actor,int number);
 /* Borrow value-only native authority under a RUNNING turn. Unknown,
  * provisional and uncertain slots, including typed objects with path origins,
  * are not native authority. Does not retain an object or capture a data OFD.
- * The regular predicate additionally excludes directory cursors and devices. */
-/* The anchor is borrowed until this running file-table turn completes. No
+ * The anchor is borrowed until this running file-table turn completes. No
  * slot mutation can invalidate it while the caller retains that turn. */
 struct md_fd_native { unsigned kind, flags; struct md_fs_anchor *origin; };
 /* Confirmed slot flags. Only a non-null origin also proves native OFD access. */
@@ -185,13 +187,11 @@ int md_fd_origins_native(const struct md_fd_order *,int number,struct md_fd_nati
 /* Compare a completed kernel observation's provenance, without borrowing a
  * slot or exposing a descriptor. An uncertain or wrapped slot cannot match. */
 int md_fd_origins_matches_native(struct md_fd_origins *,int number,const struct md_fs_anchor *);
-int md_fd_origins_native_regular(const struct md_fd_order *,int number);
-/* Regular data files, metadata-only anonymous pipes and proven kernel IO,
- * never virtual FIFOs or an unclassified slot. */
-int md_fd_origins_native_io(const struct md_fd_order *,int number);
-/* Probe unannotated anonymous kernel descriptions under exclusive stopped-task
- * custody. Cache only IO classification, never filesystem authority or flags. */
-int md_fd_origins_native_anonymous_io(const struct md_fd_order *,pid_t,int number);
+/* Direct IO requires an exclusive running turn and a regular data file,
+ * metadata-only anonymous pipe or proven anonymous kernel description.
+ * Only an unannotated slot can be probed via the stopped actor (0: no probe).
+ * Cache only IO classification, never filesystem authority or flags. */
+int md_fd_origins_native_io(const struct md_fd_order *,pid_t actor,int number);
 /* No published object can supply virtual readiness. Requires a RUNNING turn;
  * counts potential providers, not their mutable current readiness. */
 int md_fd_origins_native_poll(const struct md_fd_order *);

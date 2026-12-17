@@ -194,9 +194,13 @@ static void retired_group(int *budget) {
     assert(md_control_epoll_admit_begin(queue)==1);
     struct md_fd_admission *admit=md_fd_admission_new(md_control_epoll_object(queue),1U<<MD_FD_SELECTOR_EPOLL);
     assert(admit && !md_fd_admission_add(admit,files,a) && !md_fd_admission_add(admit,files,b));
-    assert(!md_fd_admission_begin(admit,NULL) && md_fd_admission_prepare(admit)==1 && !md_fd_admission_seal(admit));
+    assert(!md_fd_admission_begin(admit,NULL) && md_fd_admission_prepare(admit)==1);
+    /* Two groups sharing one slot need no alias vector allocation. */
+    *budget=0;
+    assert(!md_fd_admission_seal(admit));
+    *budget=-1;
     struct md_fd_admission_request request;
-    assert(md_fd_admission_next(admit,&request)==1 && request.group==b);
+    assert(md_fd_admission_next(admit,&request)==1 && request.group==b && request.number==42);
     *budget=0;
     assert(!md_fd_admission_retire(admit,b));
     assert(!md_fd_admission_retire(admit,b));

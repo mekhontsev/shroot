@@ -28,4 +28,5 @@ int md_ipc_io_select(struct md_ipc_io *, struct md_ipc_io_message *, unsigned);
 /* The operation owner pins custody and shared storage across readiness waits. */
 int md_ipc_io_receive(struct md_ipc_io *, struct md_received_fds **, struct md_ipc_io_message *, int flags, long *result);
 int md_ipc_io_send(struct md_ipc_io *, const struct md_received_fds *, struct md_ipc_io_message *, int flags, long *result);
+int md_ipc_io_send_inet(struct md_ipc_io *,const struct md_received_fds *,struct md_ipc_io_message *,int flags,long *result);
 #endif

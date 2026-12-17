@@ -1,23 +1,11 @@
 #define _GNU_SOURCE
 #include "image_presentation.h"
-#include "image_io.h"
+#include "image_files.h"
 #include "inode_internal.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-
-static int read_text(struct md_inode_store *s,const char *path,size_t limit,char **out) {
-    struct stat st;
-    int r=md_inode_stat(s,-1,path,0,&st);
-    if (r) return r;
-    if (!S_ISREG(st.st_mode) || st.st_size<0 || (uint64_t)st.st_size>limit) return -EFBIG;
-    int fd=md_inode_open(s,-1,path,O_RDONLY|O_CLOEXEC|O_NONBLOCK,0);
-    if (fd<0) return fd;
-    r=md_image_read(fd,limit,out); close(fd); return r;
-}
 
 static char *release_value(char *v) {
     v+=strspn(v," \t"); size_t n=strlen(v);
@@ -40,7 +28,13 @@ int md_image_os_info(const char *path) {
     char *text=NULL,*pretty="",*version="",*logo="";
     const char *files[]={"/etc/os-release","/usr/lib/os-release"};
     for (unsigned i=0;i<2;++i) {
-        if (read_text(s,files[i],16384,&text)!=-ENOENT) break;
+        int error = md_image_read_text(s, files[i], 16384, &text);
+        if (error == -ENOENT) continue;
+        if (error && error != -EFBIG && error != -EACCES && error != -EBADMSG && error != -ELOOP) {
+            md_inode_store_close(s);
+            return error;
+        }
+        break;
     }
     char *cursor=text,*line;
     while (cursor && (line=strsep(&cursor,"\n"))) {

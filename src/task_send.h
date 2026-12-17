@@ -5,7 +5,7 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
-enum { MD_TASK_SEND_INPUTS=254 };
+enum { MD_TASK_SEND_INPUTS=1+MD_FD_RECEIPT_MAX }; /* socket, then rights */
 /* keep is the ordered capture input. Final sends borrow retained descriptions;
  * socket selects their private execution slot and token_slot receives rights. */
 struct md_task_send {

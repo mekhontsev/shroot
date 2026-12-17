@@ -4,16 +4,15 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
+#include "namespace_identity.h"
 
 struct md_ipc_namespace *md_ipc_namespace_new(const char *store, int isolated) {
     struct md_ipc_namespace *n=calloc(1,sizeof(*n));
     if (!n) return NULL;
     atomic_init(&n->references,1);
-    if (isolated && (getrandom(&n->id,sizeof(n->id),0)!=sizeof(n->id) || !n->id)) {
-        free(n); return NULL;
-    }
-    if (store && md_ipc_namespace_bind(n,store)) { free(n); return NULL; }
+    int error=isolated ? md_namespace_identity_new(&n->id) : 0;
+    if (!error && store) error=md_ipc_namespace_bind(n,store);
+    if (error) { free(n); errno=-error; return NULL; }
     return n;
 }
 int md_ipc_namespace_bind(struct md_ipc_namespace *n, const char *store) {
@@ -28,7 +27,8 @@ struct md_ipc_namespace *md_ipc_namespace_retain(struct md_ipc_namespace *n) {
 uint64_t md_ipc_namespace_inode(const struct md_ipc_namespace *n) { return n->id ? n->id : 1; }
 const struct md_user_namespace *md_ipc_namespace_owner(const struct md_ipc_namespace *n) { return n->owner; }
 struct md_ipc_namespace *md_ipc_namespace_copy(const struct md_ipc_namespace *n, struct md_user_namespace *owner) {
-    struct md_ipc_namespace *copy=n ? md_ipc_namespace_new(n->store,1) : NULL;
+    if (!n) { errno=EINVAL; return NULL; }
+    struct md_ipc_namespace *copy=md_ipc_namespace_new(n->store,1);
     if (copy) copy->owner=md_user_namespace_retain(owner);
     return copy;
 }

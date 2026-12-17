@@ -73,11 +73,8 @@ int mdi_event(struct md_inode_store *s, const char *parent, const struct mdi_nod
         char entry[NAME_MAX+1]={0};
         if (!r) {
             int rc=mdi_step(s,q);
-            if (rc==SQLITE_ROW) {
-                int size=sqlite3_column_bytes(q,0);
-                if (size<1 || size>NAME_MAX) r=-EIO;
-                else memcpy(entry,sqlite3_column_blob(q,0),(size_t)size);
-            } else if (rc!=SQLITE_DONE) r=mdi_sql_failure(rc);
+            if (rc==SQLITE_ROW) r=mdi_read_name(q,0,entry);
+            else if (rc!=SQLITE_DONE) r=mdi_sql_failure(rc);
         }
         r=mdi_query_release(q,r);
         if (!r && *entry) r=mdi_event(s,node->parent,node,entry,IN_ATTRIB,NULL);

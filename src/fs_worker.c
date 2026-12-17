@@ -366,6 +366,7 @@ int md_fs_worker_start(const char *store, const char *endpoint, const char *admi
     w->stop = w->ready = -1;
     w->notification_fd = -1;
     atomic_init(&w->pause_requested,0);
+    atomic_init(&w->receiver_required,0);
     atomic_init(&w->copy_sequence,0);
     atomic_init(&w->copy_waiting,0);
     atomic_init(&w->tid,0);
@@ -450,8 +451,9 @@ void md_fs_worker_describe(struct md_fs_worker *w,int output) {
     unsigned pending=0,completed=0;
     for (struct md_fs_work *p=w->submitted;p;p=p->next) ++pending;
     for (struct md_fs_work *p=w->completed;p;p=p->next) ++completed;
-    dprintf(output,"Shroot: worker pending=%u completed=%u listener=%d\n",pending,completed,w->notification_fd);
+    int listener=w->notification_fd;
     pthread_mutex_unlock(&w->lock);
+    dprintf(output,"Shroot: worker pending=%u completed=%u listener=%d\n",pending,completed,listener);
 }
 int md_fs_worker_pause_begin(struct md_fs_worker *w, struct md_fs_worker_pause *p) {
     if (!w || !p || p->owner) return -EINVAL;

@@ -2,6 +2,7 @@
 #include "image_library.h"
 #include "image_maintenance.h"
 #include "image_publish.h"
+#include "image_registry.h"
 #include "private_tree.h"
 #include "storage_paths.h"
 #include <errno.h>
@@ -39,18 +40,15 @@ static int exists(sqlite3 *db,const char *text,const char *path) {
     }
     sqlite3_finalize(q); return r;
 }
-static int is_stage(const char *name) {
-    return strlen(name)==42 && !strncmp(name,".md-image-",10) && strspn(name+10,"0123456789abcdef")==32;
-}
 static int directory(struct md_library *lib,const char *group,int (*visit)(int,const char *,void *),void *opaque) {
     int fd=openat(lib->root,group,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if (fd<0) return -errno;
-    int r=md_library_each(fd,visit,opaque);
+    int r=md_directory_each(fd,visit,opaque);
     close(fd); return r;
 }
 static int add_resource(int parent,const char *name,void *opaque) {
     struct graph *g=opaque;
-    if (is_stage(name)) return 0;
+    if (md_image_stage_name(name)) return 0;
     char path[PATH_MAX];
     const char *original=!strncmp(name,".md-remove-",11) ? name+11 : name;
     int r=md_library_path(g->lib,g->group,original,path);
@@ -167,7 +165,7 @@ static int clean_input(int directory,const char *name,void *opaque) {
     int work=!strcmp(group,"work"),names=!strcmp(group,"names");
     if (work) return !strncmp(name,"install-",8) ? md_private_tree_discard(directory,name) : 0;
     int match=names ? !strncmp(name,".publish-",9)
-        : (strlen(name)==64 && strspn(name,"0123456789abcdef")==64) || !strncmp(name,".download-",10);
+        : (strlen(name)==64 && strspn(name,"0123456789abcdef")==64) || md_registry_download_name(name);
     if (!match) return 0;
     struct stat st;
     if (fstatat(directory,name,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
@@ -177,7 +175,7 @@ static int clean_input(int directory,const char *name,void *opaque) {
 static int remove_layer(int directory,const char *name,void *opaque) {
     (void)directory;
     struct md_library *lib=opaque;
-    if (is_stage(name)) return 0;
+    if (md_image_stage_name(name)) return 0;
     char path[PATH_MAX];
     int r=md_library_path(lib,"layers",name,path);
     if (!r) r=exists(lib->json,"SELECT 1 FROM dependency JOIN resource ON resource.path=dependency.owner "

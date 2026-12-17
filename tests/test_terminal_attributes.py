@@ -104,21 +104,15 @@ def main():
     suite = Suite(Path('build/terminal-attributes-results'), args.build, machine_entry=args.machine_entry)
     target = '/tmp/md-terminal-' + suite.report['id']
     prefix = suite.guest(args.store, '--user', '0:0')
-    created = False
     try:
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        created = True
-        suite.upload(Path(__file__), suite.base + '/test.py')
-        result = suite.command(prefix + ['--bind', suite.base, target, '--deadline-seconds', '30',
-                                        '--', '/usr/bin/python3', target + '/test.py', '--guest'])
-        assert 'PASS termios2:' in result
+        with suite.guest_directories(prefix, target):
+            suite.upload(Path(__file__), suite.base + '/test.py')
+            result = suite.command(prefix + ['--bind', suite.base, target, '--deadline-seconds', '30',
+                                            '--', '/usr/bin/python3', target + '/test.py', '--guest'])
+            assert 'PASS termios2:' in result
         suite.report['passed'] = True
     finally:
-        try:
-            if created:
-                suite.command(prefix + ['--', '/bin/rmdir', target])
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

@@ -1,6 +1,7 @@
 #ifndef MD_NETWORK_PACKET_H
 #define MD_NETWORK_PACKET_H
 #include <stdint.h>
+#include <stddef.h>
 #include <linux/if_packet.h>
 #include "pid_namespace.h"
 
@@ -29,6 +30,12 @@ struct md_network_packet {
         } ip;
     };
 };
+/* A device event has a fixed kernel sender. Only its group travels on the queue. */
+enum md_packet_prefix {
+    MD_PACKET_EVENT=sizeof(uint32_t),
+    MD_PACKET_FULL=sizeof(struct md_network_packet)
+};
+_Static_assert(offsetof(struct md_network_packet,group)==0,"group must lead the envelope");
 #define MD_NETWORK_PACKET_MAX 65536
 #define MD_NETWORK_BUFFER_SIZE 65536
 /* Large control batches borrow adjacent adapter slots; ordinary packets and
@@ -49,5 +56,5 @@ enum { MD_NETWORK_PACKET_INFO=1, MD_NETWORK_PACKET_CREDENTIALS=2, MD_NETWORK_PAC
     MD_NETWORK_PACKET_TIMESTAMP=64, MD_NETWORK_PACKET_IPV4=128,
     MD_NETWORK_PACKET_IPV4_INFO=256, MD_NETWORK_PACKET_IPV4_TTL=512,
     MD_NETWORK_PACKET_AUXDATA=1024 };
-long md_network_packet_receive(long,const unsigned long *);
+long md_network_packet_receive(long,const unsigned long *,enum md_packet_prefix);
 #endif

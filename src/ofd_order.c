@@ -115,3 +115,10 @@ int md_ofd_order_complete(struct md_ofd_order *op) {
     if (!op->order.queue) drop(op);
     return result;
 }
+int md_ofd_order_release(struct md_ofd_order *op) {
+    if (!op) return -EINVAL;
+    if (!op->owner) return 0;
+    int result=md_resource_order_release(&op->order);
+    drop(op);
+    return result;
+}

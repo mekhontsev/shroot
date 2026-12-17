@@ -217,27 +217,24 @@ def main():
               *suite.entry_options, '--deadline-seconds', '60']
     try:
         suite.upload(Path(__file__), suite.base + '/fixture.py')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        run = prefix + ['--bind-ro', suite.base, target, '--']
-        for namespace in ([], ['/usr/bin/unshare', '--user', '--map-users=0:0:65536',
-                              '--map-groups=0:0:65536', '--mount']):
-            suite.command(run + namespace + ['/usr/bin/python3', target + '/fixture.py', '--inheritability']
-                          + (['--host-network'] if args.network == 'host' else []))
-            suite.command(run + namespace + ['/usr/bin/python3', target + '/fixture.py', '--guest'])
-        endpoint = target + '.sock'
-        server = Server(suite, run + ['/usr/bin/python3', target + '/fixture.py', '--server', endpoint])
-        try:
-            server.ready('READY anonymous descriptor sender')
-            suite.command(run + ['/usr/bin/python3', target + '/fixture.py', '--client', endpoint])
-            server.completed()
-        finally:
-            server.close()
+        with suite.guest_directories(prefix, target):
+            run = prefix + ['--bind-ro', suite.base, target, '--']
+            for namespace in ([], ['/usr/bin/unshare', '--user', '--map-users=0:0:65536',
+                                  '--map-groups=0:0:65536', '--mount']):
+                suite.command(run + namespace + ['/usr/bin/python3', target + '/fixture.py', '--inheritability']
+                              + (['--host-network'] if args.network == 'host' else []))
+                suite.command(run + namespace + ['/usr/bin/python3', target + '/fixture.py', '--guest'])
+            endpoint = target + '.sock'
+            server = Server(suite, run + ['/usr/bin/python3', target + '/fixture.py', '--server', endpoint])
+            try:
+                server.ready('READY anonymous descriptor sender')
+                suite.command(run + ['/usr/bin/python3', target + '/fixture.py', '--client', endpoint])
+                server.completed()
+            finally:
+                server.close()
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 def transfer(role, path):

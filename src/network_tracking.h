@@ -1,14 +1,11 @@
 #ifndef MD_NETWORK_TRACKING_H
 #define MD_NETWORK_TRACKING_H
-#include <stdint.h>
-struct md_network_fabric;
-struct md_network_namespace;
-struct md_network_flow_path;
+#include "network_flow.h"
 struct md_network_tracking_entry { uint64_t space,id; uint32_t mark; };
-/* TCP relay metadata is independent of its native transport and NAT binding.
- * One entry per traversed namespace; payload activity shares one timestamp. */
+/* Both transports invalidate cached verdicts through revision. TCP also
+ * tracks lifetime per namespace; UDP retains marks in the route itself. */
 struct md_network_tracking {
-    struct md_network_tracking_entry entries[16];
+    struct md_network_tracking_entry entries[MD_NETWORK_FLOW_STEPS];
     unsigned count, missing, half_closed;
     uint64_t revision;
     int64_t activity;

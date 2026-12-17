@@ -7,7 +7,6 @@
 #include <string.h>
 #include <unistd.h>
 
-int md_ipc_sql(int r) { return md_ipc_database_sql(r); }
 int md_ipc_exec(struct md_ipc *s, const char *text) {
     return md_ipc_database_exec(&s->database,text);
 }
@@ -28,16 +27,17 @@ int md_ipc_memory(struct md_ipc_pending *p, uintptr_t address, void *data, size_
 }
 int md_ipc_get(struct md_ipc *s, int kind, int key, int flags, int *id) {
     *id = 0;
+    if (key==IPC_PRIVATE) return 0;
     sqlite3_stmt *q = NULL;
     int r = md_ipc_query(s,"SELECT id FROM objects WHERE kind=?1 AND key=?2 AND key!=0 AND namespace=?3",&q);
     if (!r) {
         sqlite3_bind_int(q,1,kind); sqlite3_bind_int(q,2,key); sqlite3_bind_int64(q,3,s->namespace_id);
-        int step=sqlite3_step(q);
-        if (step==SQLITE_ROW) *id=sqlite3_column_int(q,0); else if (step!=SQLITE_DONE) r=-EIO;
+        int step=md_database_step(q);
+        if (step==SQLITE_ROW) *id=sqlite3_column_int(q,0); else if (step<0) r=step;
     }
     sqlite3_finalize(q);
     if (!r && *id && (flags&(IPC_CREAT|IPC_EXCL))==(IPC_CREAT|IPC_EXCL)) r=-EEXIST;
-    if (!r && !*id && key && !(flags&IPC_CREAT)) r=-ENOENT;
+    if (!r && !*id && !(flags&IPC_CREAT)) r=-ENOENT;
     return r;
 }
 int md_ipc_load(struct md_ipc *s, int kind, int id, void *data, size_t size) {
@@ -45,9 +45,9 @@ int md_ipc_load(struct md_ipc *s, int kind, int id, void *data, size_t size) {
     int r=md_ipc_query(s,"SELECT info FROM objects WHERE id=?1 AND kind=?2 AND namespace=?3",&q);
     if (!r) {
         sqlite3_bind_int(q,1,id); sqlite3_bind_int(q,2,kind); sqlite3_bind_int64(q,3,s->namespace_id);
-        int step=sqlite3_step(q);
-        if (step==SQLITE_DONE) r=-EINVAL;
-        else if (step!=SQLITE_ROW || sqlite3_column_bytes(q,0)!=(int)size) r=-EIO;
+        int step=md_database_step(q);
+        if (step!=SQLITE_ROW) r=step==SQLITE_DONE ? -EINVAL : step;
+        else if (sqlite3_column_bytes(q,0)!=(int)size) r=-EIO;
         else memcpy(data,sqlite3_column_blob(q,0),size);
     }
     sqlite3_finalize(q); return r;
@@ -55,7 +55,7 @@ int md_ipc_load(struct md_ipc *s, int kind, int id, void *data, size_t size) {
 int md_ipc_save(struct md_ipc *s, int id, const void *data, size_t size) {
     sqlite3_stmt *q = NULL;
     int r=md_ipc_query(s,"UPDATE objects SET info=?2 WHERE id=?1",&q);
-    if (!r) { sqlite3_bind_int(q,1,id); sqlite3_bind_blob(q,2,data,size,SQLITE_STATIC); r=md_ipc_sql(sqlite3_step(q)); }
+    if (!r) { sqlite3_bind_int(q,1,id); sqlite3_bind_blob(q,2,data,size,SQLITE_STATIC); r=md_database_result(md_database_step(q)); }
     sqlite3_finalize(q); if (!r) s->changed=1; return r;
 }
 int md_ipc_create(struct md_ipc *s, int kind, int key, const void *data, size_t size, int *id) {
@@ -64,7 +64,7 @@ int md_ipc_create(struct md_ipc *s, int kind, int key, const void *data, size_t 
     if (!r) {
         sqlite3_bind_int(q,1,kind); sqlite3_bind_int(q,2,key); sqlite3_bind_blob(q,3,data,size,SQLITE_STATIC);
         sqlite3_bind_int64(q,4,s->namespace_id);
-        r=md_ipc_sql(sqlite3_step(q));
+        r=md_database_result(md_database_step(q));
     }
     sqlite3_finalize(q);
     if (!r) {
@@ -77,7 +77,7 @@ int md_ipc_create(struct md_ipc *s, int kind, int key, const void *data, size_t 
 int md_ipc_remove(struct md_ipc *s, int id) {
     sqlite3_stmt *q = NULL;
     int r=md_ipc_query(s,"DELETE FROM objects WHERE id=?1",&q);
-    if (!r) { sqlite3_bind_int(q,1,id); r=md_ipc_sql(sqlite3_step(q)); }
+    if (!r) { sqlite3_bind_int(q,1,id); r=md_database_result(md_database_step(q)); }
     sqlite3_finalize(q); if (!r) s->changed=1; return r;
 }
 static int remove_owner(void *context, int64_t owner) {
@@ -85,13 +85,13 @@ static int remove_owner(void *context, int64_t owner) {
     int r=md_ipc_undo_apply(s,owner,0);
     sqlite3_stmt *q=NULL;
     if (!r) r=md_ipc_query(s,"DELETE FROM owners WHERE id=?1",&q);
-    if (!r) { sqlite3_bind_int64(q,1,owner); r=md_ipc_sql(sqlite3_step(q)); }
+    if (!r) { sqlite3_bind_int64(q,1,owner); r=md_database_result(md_database_step(q)); }
     sqlite3_finalize(q);
     if (!r) r=md_ipc_exec(s,"DELETE FROM objects WHERE namespace!=0 AND namespace NOT IN (SELECT namespace FROM owners)");
     return r;
 }
 static int reap(struct md_ipc *s) {
-    return md_ipc_database_reap(&s->database,"SELECT id FROM owners",remove_owner,s);
+    return md_ipc_database_reap(&s->database,remove_owner,s);
 }
 int md_ipc_begin(struct md_ipc *s) {
     int r=md_ipc_database_begin(&s->database);
@@ -102,8 +102,15 @@ int md_ipc_begin(struct md_ipc *s) {
     return r;
 }
 int md_ipc_finish(struct md_ipc *s, int error) {
+    /* A notification requests a recheck, not completion. Peers must acquire
+     * the same gate before observing state. A failed wake can still roll
+     * back here; reporting it after commit would permit duplicate effects. */
+    if (!error && s->changed) {
+        ssize_t n;
+        do { n=pwrite(s->events,"e",1,0); } while (n<0 && errno==EINTR);
+        if (n!=1) error=n<0 ? -errno : -EIO;
+    }
     error=md_ipc_database_commit(&s->database,error);
-    if (!error && s->changed && pwrite(s->events,"e",1,0)!=1) error=-EIO;
     md_ipc_database_unlock(&s->database); return error;
 }
 int md_ipc_open(const char *store, uint64_t namespace_id, struct md_user_namespace *owner, struct md_ipc **out) {
@@ -126,7 +133,6 @@ int md_ipc_open(const char *store, uint64_t namespace_id, struct md_user_namespa
         "CREATE TABLE IF NOT EXISTS waiters(owner INTEGER REFERENCES owners ON DELETE CASCADE,tid INTEGER,object INTEGER REFERENCES objects ON DELETE CASCADE,n INTEGER,zero INTEGER,PRIMARY KEY(owner,tid));"
         "CREATE INDEX IF NOT EXISTS undo_object ON undo(object);"
         "CREATE INDEX IF NOT EXISTS waiters_object ON waiters(object,n,zero);");
-    sqlite3_stmt *q=NULL;
     if (!r) r=md_ipc_exec(s,"BEGIN IMMEDIATE");
     if (!r) r=md_ipc_database_blob_column(&s->database,"sems","pids");
     if (!r) r=md_ipc_database_blob_column(&s->database,"undo","pids");
@@ -134,14 +140,7 @@ int md_ipc_open(const char *store, uint64_t namespace_id, struct md_user_namespa
     if (!r) r=md_ipc_database_blob_column(&s->database,"objects","receive_pids");
     if (!r) r=md_ipc_database_boot(&s->database,"DELETE FROM objects; DELETE FROM owners;");
     if (!r) r=reap(s);
-    if (!r) r=md_ipc_query(s,"INSERT INTO owners VALUES(?1,?2)",&q);
-    if (!r) {
-        sqlite3_bind_int64(q,1,s->database.owner); sqlite3_bind_int64(q,2,s->namespace_id);
-        r=md_ipc_sql(sqlite3_step(q));
-    }
-    sqlite3_finalize(q);
-    if (s->database.handle) r=md_ipc_database_commit(&s->database,r);
-    if (!r) s->database.admitted=1;
+    r=md_ipc_database_admit(&s->database,namespace_id,r,NULL,NULL);
     md_ipc_database_unlock(&s->database);
     if (r) md_ipc_close(s); else *out=s;
     return r;

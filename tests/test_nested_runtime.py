@@ -49,7 +49,7 @@ def check_identity_reads(run, nested_command):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
-    parser.add_argument('--case', choices=('debugger', 'signals', 'nested'), default='debugger')
+    parser.add_argument('--case', choices=('debugger', 'signals', 'mappings', 'nested'), default='debugger')
     parser.add_argument('--diagnostics', action='store_true')
     parser.add_argument('--statistics', action='store_true')
     parser.add_argument('--native-control', action='store_true')
@@ -68,7 +68,7 @@ def main():
         *('syscall-signal:' + group for group in ('stat', 'poll', 'epoll')),
         'syscall-suspend', 'mixed',
         *('seccomp-trace:' + group for group in
-          ('install', 'getpid', 'getuid', 'openat', 'getpgid', 'sigmask', 'skip')),
+          ('install', 'wait-restart', 'getpid', 'getuid', 'openat', 'getpgid', 'sigmask', 'skip')),
         'syscall-emulation', 'seccomp-interrupt', 'pidfd-copy', 'proc-fd', 'proc-thread',
         'service-gates', 'pending-peek', 'owner-exit', 'exitkill', 'exitkill-terminal']
     if args.list_scenarios:
@@ -90,7 +90,16 @@ def main():
     signal_fixtures = {'signal_delivery': [()],
                        'svc_machine_signal': [('--group', name) for name in ('frame', 'alias', 'native', 'kernel')],
                        'signal_checkpoint': [('--checkpoint-borrow',), ('--terminal-race',)]}
-    if args.native_control and args.case == 'signals':
+    def mapping_cases(command, entry):
+        state = 'patched' if entry == '1' else 'original'
+        run([*command, 'protection-readmission', state])
+        run([*command, 'protection-readmission', state, 'filtered'])
+        run([*command, 'protection-exec', state])
+        run([*command, 'partial-move', state])
+
+    if args.native_control and args.case == 'mappings':
+        mapping_cases([build / 'libshroot_guest_test_svc_mapping.so'], '0')
+    elif args.native_control and args.case == 'signals':
         for fixture, cases in signal_fixtures.items():
             for case in cases:
                 run([str(build / f'libshroot_guest_test_{fixture}.so'), *case])
@@ -105,8 +114,12 @@ def main():
     if args.case == 'signals':
         binaries = [(build / f'libshroot_guest_test_{fixture}.so', f'bin/{fixture}')
                     for fixture in signal_fixtures]
+    if args.case == 'mappings':
+        binaries.append((build / 'libshroot_guest_test_svc_mapping.so', 'bin/mapping'))
+        binaries.append((build / 'libshroot_guest_service_runtime.so', 'bin/service'))
     if args.case == 'nested' and args.depth == 2:
         binaries.append((build / 'libshroot_guest_cooperative_guest.so', 'bin/probe'))
+        binaries.append((build / 'libshroot_guest_service_runtime.so', 'bin/service'))
     for name in (('run', 'supervisor', 'service', 'bootstrap') if args.case == 'nested' else ()):
         binary = 'libshroot_guest_' + name + '.so'
         binaries.append((build / binary, 'runtime/' + binary))
@@ -127,6 +140,12 @@ def main():
             if args.case == 'debugger':
                 for scenario in scenarios:
                     run(command + ['--', '/bin/debugger', *scenario.split(':')])
+            elif args.case == 'mappings':
+                mapping_cases(command + ['--', '/bin/mapping'], entry)
+                run(command + ['--', '/bin/service', 'shm-remap'])
+                run(command + ['--', '/bin/service', 'shm-inventory'])
+                for case in ('shm-lock', 'shm-lock-publish', 'shm-lock-consume'):
+                    run(command + ['--', '/bin/service', case])
             elif args.case == 'signals':
                 for fixture, cases in signal_fixtures.items():
                     for case in cases:
@@ -174,6 +193,9 @@ def main():
                 for entries in itertools.product(entries_to_test, repeat=args.depth-1):
                     nested = nested_command(entries)
                     if args.depth == 2:
+                        launches = nested_command(entries, program='/bin/service')
+                        runner = launches.index('/runtime/libshroot_guest_run.so')
+                        run([*launches[:runner], '/bin/service', 'shm-lock-launches', *launches[runner:]])
                         run(nested + ['install-guest-policy'])
                         run(nested_command(entries, inner_options=['--user', '0:0'], program='/bin/probe')
                             + ['--credential-changes'])

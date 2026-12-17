@@ -32,46 +32,70 @@ static int valid(const struct publication *p, ssize_t n) {
         && p->previous_count<MD_MOUNT_GRAPH_FDS
         && (!!p->previous_count==!!p->previous) ? 0 : -EPROTO;
 }
-int md_mount_stream_revision(int reader, uint64_t *revision) {
-    struct publication p;
+static int peek_header(int reader,struct publication *p) {
     /* Deliberately omit ancillary space: a peek never consumes queued rights.
      * Checking an unchanged view needs neither an allocation nor an FD slot. */
-    ssize_t n=recv(reader,&p,sizeof(p),MSG_PEEK|MSG_DONTWAIT|MSG_TRUNC);
-    int r=n<0 ? -errno : valid(&p,n);
+    ssize_t n=recv(reader,p,sizeof(*p),MSG_PEEK|MSG_DONTWAIT|MSG_TRUNC);
+    return n<0 ? -errno : valid(p,n);
+}
+int md_mount_stream_revision(int reader, uint64_t *revision) {
+    struct publication p;
+    int r=peek_header(reader,&p);
     if (!r) *revision=p.sequence;
     return r;
 }
-static int decision_read(int fd, unsigned *out) {
-    struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    if (!S_ISREG(st.st_mode) || st.st_size!=sizeof(struct decision)) return -EPROTO;
+static int decision_read(int fd, int writer, unsigned *out) {
     int seals=fcntl(fd,F_GET_SEALS);
     if (seals<0) return -errno;
     if ((seals&SEALS)!=SEALS) return -EPROTO;
-    struct decision *d=mmap(NULL,sizeof(*d),PROT_READ,MAP_SHARED,fd,0);
-    if (d==MAP_FAILED) return -errno;
-    unsigned state=atomic_load_explicit(&d->state,memory_order_acquire);
-    int r=d->magic!=DECISION_MAGIC || state>2 ? -EPROTO : 0;
-    munmap(d,sizeof(*d));
-    if (!r) *out=state;
-    return r;
+    struct stat st;
+    if (fstat(fd,&st)) return -errno;
+    if (!S_ISREG(st.st_mode) || st.st_size!=sizeof(struct decision)) return -EPROTO;
+    uint32_t magic,state;
+    if (writer) {
+        /* Publishers are serialized. The previous decision cannot change
+         * while its sole writer prepares the next revision. */
+        uint32_t words[2];
+        ssize_t n;
+        do n=pread(fd,words,sizeof(words),0); while (n<0 && errno==EINTR);
+        if (n!=sizeof(words)) return n<0 ? -errno : -EPROTO;
+        magic=words[0]; state=words[1];
+    } else {
+        struct decision *d=mmap(NULL,sizeof(*d),PROT_READ,MAP_SHARED,fd,0);
+        if (d==MAP_FAILED) return -errno;
+        state=atomic_load_explicit(&d->state,memory_order_acquire);
+        magic=d->magic;
+        munmap(d,sizeof(*d));
+    }
+    if (magic!=DECISION_MAGIC || state>2) return -EPROTO;
+    *out=state; return 0;
 }
-static int snapshot(int reader,uint64_t *sequence,uint64_t *revision,int **rights,unsigned *count,int *settled) {
+static int snapshot(int reader,uint64_t *writer_sequence,uint64_t *revision,int **rights,unsigned *count,int *settled) {
     struct publication p={0};
+    /* A single writer checking an ordinary publication needs only its header.
+     * A transactional head still requires the live decision before selecting
+     * either revision, even if the caller does not need the payload. */
+    if (!rights) {
+        int r=peek_header(reader,&p);
+        if (r) return r;
+        if (!p.previous_count) {
+            *writer_sequence=p.sequence; *revision=p.revision; *settled=1; return 0;
+        }
+    }
     unsigned received=0; int parts[3]={-1,-1,-1};
     long n=md_fs_peek_fds(reader,&p,sizeof(p),parts,3,&received);
     int r=n<0 ? (int)n : valid(&p,n);
     if (!r && received!=(p.previous_count ? 3U : 1U)) r=-EPROTO;
     unsigned state=1;
-    if (!r && p.previous_count) r=decision_read(parts[2],&state);
+    if (!r && p.previous_count) r=decision_read(parts[2],writer_sequence!=NULL,&state);
     unsigned selected=state==1 ? 0 : 1;
     unsigned size=selected ? p.previous_count : p.count;
     int *fds=NULL;
     if (!r && rights && !(fds=calloc(size,sizeof(int)))) r=-ENOMEM;
     if (!r && rights) r=md_fd_bundle_peek(parts[selected],size,fds);
-    if (r && rights && selected && received==3) {
+    if (!writer_sequence && r && rights && selected && received==3) {
         unsigned current=0;
-        int checked=decision_read(parts[2],&current);
+        int checked=decision_read(parts[2],0,&current);
         if (!checked && current==1) {
             /* Commit may retire the old bundle after its decision was read.
              * Retry only snapshot selection, never an application operation. */
@@ -83,7 +107,7 @@ static int snapshot(int reader,uint64_t *sequence,uint64_t *revision,int **right
     for (unsigned i=0;i<received;++i) close(parts[i]);
     if (r) free(fds);
     else {
-        if (sequence) *sequence=p.sequence;
+        if (writer_sequence) *writer_sequence=p.sequence;
         if (rights) { *rights=fds; *count=size; }
         *revision=selected ? p.previous : p.revision;
         if (settled) *settled=state!=0;
@@ -133,7 +157,7 @@ static void discard_bundle(int fd) {
 }
 int md_mount_stream_publish_many(const struct md_mount_stream_change *changes,unsigned count) {
     if (!changes || !count) return -EINVAL;
-    struct pending *pending=calloc(count,sizeof(*pending));
+    struct pending one={0},*pending=count==1 ? &one : calloc(count,sizeof(*pending));
     if (!pending) return -ENOMEM;
     for (unsigned i=0;i<count;++i) pending[i].next=pending[i].previous=-1;
     int r=0,fd=-1; struct decision *d=MAP_FAILED;
@@ -164,7 +188,8 @@ int md_mount_stream_publish_many(const struct md_mount_stream_change *changes,un
         if (pending[i].next>=0) close(pending[i].next);
         if (pending[i].previous>=0) close(pending[i].previous);
     }
-    free(pending); return r;
+    if (count>1) free(pending);
+    return r;
 }
 int md_mount_stream_publish(int reader,int writer,uint64_t previous,const int *rights,unsigned count) {
     const struct md_mount_stream_change c={reader,writer,previous,rights,count};

@@ -4,8 +4,8 @@
 #include "fs_wire.h"
 #include "launch_peer.h"
 #include "event_wait.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -31,12 +31,6 @@ void *__wrap_calloc(size_t count, size_t size) {
     if (fail_calloc>0) --fail_calloc;
     return __real_calloc(count,size);
 }
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned n=0; struct dirent *entry;
-    while ((entry=readdir(dir))) if (entry->d_name[0]!='.') ++n;
-    assert(!closedir(dir)); return n;
-}
 static struct md_ipc_credentials *authority(const char *path) {
     struct md_ipc_credentials *s=NULL;
     assert(!md_ipc_credentials_open(path,MD_IPC_TRANSPORT_ORIGINS_V1,&s)); return s;
@@ -52,9 +46,9 @@ static void pair(struct md_ipc_credentials *s, int type, int fd[2]) {
 static void control(int fd[2]) { assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0,fd)); }
 static struct md_ipc_peer *open_peer(struct md_ipc_credentials *s, int app, int ctl, uint64_t caps, uint64_t required) {
     struct md_ipc_peer *p=NULL;
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     assert(!md_ipc_peer_open(s,app,ctl,caps,required,&p) && p);
-    assert(descriptors()==before); return p;
+    assert(md_test_open_fds()==before); return p;
 }
 static uint64_t agreed(struct md_ipc_peer *p, unsigned side) {
     const struct md_ipc_binding *binding=NULL; uint64_t features=UINT64_MAX;
@@ -82,7 +76,7 @@ static void wait_peer(struct md_ipc_peer *p) {
     assert(r==1);
 }
 static void success(struct md_ipc_credentials *s, int type, int unsupported) {
-    unsigned before=descriptors(); int app[2], ctl[2]; pair(s,type,app); control(ctl);
+    unsigned before=md_test_open_fds(); int app[2], ctl[2]; pair(s,type,app); control(ctl);
     struct md_ipc_peer *a=open_peer(s,app[0],ctl[0],MD_IPC_PEER_ORIGINS,0);
     struct md_ipc_peer *b=open_peer(s,app[1],ctl[1],unsupported ? 0 : MD_IPC_PEER_ORIGINS,0);
     const struct md_ipc_binding *binding=NULL; uint64_t features=UINT64_MAX;
@@ -102,11 +96,11 @@ static void success(struct md_ipc_credentials *s, int type, int unsupported) {
     assert(send(ctl[0],"next",4,MSG_NOSIGNAL)==4 && md_ipc_peer_step(b)==1);
     assert(recv(ctl[1],data,sizeof(data),0)==4 && !memcmp(data,"next",4));
     md_ipc_peer_close(a); md_ipc_peer_close(b); close(app[0]); close(app[1]);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS peer agreement type=%d unsupported=%d: exact sides, negotiated features, untouched bytes/rights and bounded progress\n",type,unsupported);
 }
 static void admission(struct md_ipc_credentials *s) {
-    unsigned before=descriptors(); int app[2], ctl[2], native[2];
+    unsigned before=md_test_open_fds(); int app[2], ctl[2], native[2];
     pair(s,SOCK_SEQPACKET,app); control(ctl); control(native);
     struct md_ipc_peer *p=NULL;
     assert(md_ipc_peer_open(s,app[0],ctl[0],0,1,&p)==-EINVAL && !p);
@@ -126,7 +120,7 @@ static void admission(struct md_ipc_credentials *s) {
     close(ctl[0]); close(ctl[1]); close(app[0]); close(app[1]); close(native[0]); close(native[1]);
     int stream[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0,stream));
     assert(md_ipc_peer_open(s,-1,stream[0],1,0,&p)==-EPROTOTYPE && !p);
-    close(stream[0]); close(stream[1]); assert(descriptors()==before);
+    close(stream[0]); close(stream[1]); assert(md_test_open_fds()==before);
     puts("PASS peer admission: native/registered-control rejection, flags, unsupported requests, allocation rollback and no early IO");
 }
 static struct md_ipc_peer_packet offer(struct md_ipc_peer *p, int other) {
@@ -143,7 +137,7 @@ static void failure(struct md_ipc_peer *p, int expected) {
     md_ipc_peer_close(p);
 }
 static void malformed(struct md_ipc_credentials *s) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     for (unsigned case_id=0;case_id<11;++case_id) {
         int app[2], ctl[2]; pair(s,SOCK_STREAM,app); control(ctl);
         struct md_ipc_peer *p=open_peer(s,app[0],ctl[0],1,0);
@@ -169,12 +163,12 @@ static void malformed(struct md_ipc_credentials *s) {
         failure(p,error);
         if (pipefd[0]>=0) { char byte; assert(!read(pipefd[0],&byte,1)); close(pipefd[0]); }
         close(app[0]); close(app[1]); if (ctl[1]>=0) close(ctl[1]);
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     puts("PASS peer malformed/version/side/link/feature/EOF rejection, sticky errors and unexpected-rights cleanup");
 }
 static void truncated(struct md_ipc_credentials *s) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     for (unsigned ancillary=0;ancillary<2;++ancillary) {
         int app[2], ctl[2], pipefd[2]; pair(s,SOCK_STREAM,app); control(ctl);
         assert(!pipe2(pipefd,O_NONBLOCK|O_CLOEXEC));
@@ -189,12 +183,12 @@ static void truncated(struct md_ipc_credentials *s) {
         assert(sendmsg(ctl[1],&msg,MSG_NOSIGNAL)==(ssize_t)io.iov_len && !close(pipefd[1]));
         failure(p,-EPROTO);
         char byte; assert(!read(pipefd[0],&byte,1)); close(pipefd[0]);
-        close(ctl[1]); close(app[0]); close(app[1]); assert(descriptors()==before);
+        close(ctl[1]); close(app[0]); close(app[1]); assert(md_test_open_fds()==before);
     }
     puts("PASS peer packet/control truncation closes every installed or kernel-discarded right");
 }
 static void backpressure(struct md_ipc_credentials *s) {
-    unsigned before=descriptors(); int app[2], ctl[2]; pair(s,SOCK_STREAM,app); control(ctl);
+    unsigned before=md_test_open_fds(); int app[2], ctl[2]; pair(s,SOCK_STREAM,app); control(ctl);
     int size=1024; assert(!setsockopt(ctl[0],SOL_SOCKET,SO_SNDBUF,&size,sizeof(size)));
     struct md_ipc_peer *a=open_peer(s,app[0],ctl[0],1,0);
     unsigned queued=0;
@@ -206,11 +200,11 @@ static void backpressure(struct md_ipc_credentials *s) {
     struct md_ipc_peer *b=open_peer(s,app[1],ctl[1],1,0); handshake(a,b);
     assert(agreed(a,0)==1 && agreed(b,1)==1);
     md_ipc_peer_close(a); md_ipc_peer_close(b); close(app[0]); close(app[1]);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS peer full control queue: nonblocking pending state, readiness resumption and no duplicate offer");
 }
 static void confirmations(struct md_ipc_credentials *s) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     for (unsigned case_id=0;case_id<5;++case_id) {
         int app[2], ctl[2]; pair(s,SOCK_STREAM,app); control(ctl);
         struct md_ipc_peer *p=open_peer(s,app[0],ctl[0],1,0);
@@ -231,7 +225,7 @@ static void confirmations(struct md_ipc_credentials *s) {
         }
         assert(md_fs_send(ctl[1],&packet,sizeof(packet),&(struct md_fs_rights){0})==sizeof(packet));
         failure(p,-EPROTO); close(ctl[1]); close(app[0]); close(app[1]);
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     puts("PASS peer confirmation: nonce/echo binding, changed agreement and duplicate offer rejection");
 }
@@ -253,7 +247,7 @@ static void kernel_lifetime(struct md_ipc_credentials *s) {
     puts("PASS peer pins metadata only: application EOF and cancellation remain kernel-owned");
 }
 static void epoch(const char *path) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_ipc_credentials *s=authority(path); int app[2], ctl[2]; pair(s,SOCK_STREAM,app); control(ctl);
     struct md_ipc_connection old; assert(!md_ipc_credentials_connection(s,app[0],&old));
     struct md_ipc_peer *a=open_peer(s,app[0],ctl[0],1,0), *b=open_peer(s,app[1],ctl[1],1,0);
@@ -270,11 +264,11 @@ static void epoch(const char *path) {
     assert(md_ipc_credentials_open(path,MD_IPC_TRANSPORT_ORIGINS_V1,&denied)==-EBUSY && !denied);
     assert(!close(maintenance));
     s=authority(path); assert(md_ipc_credentials_connection(s,app[0],&current)==-ENODATA);
-    md_ipc_credentials_close(s); close(app[0]); close(app[1]); assert(descriptors()==before);
+    md_ipc_credentials_close(s); close(app[0]); close(app[1]); assert(md_test_open_fds()==before);
     puts("PASS peer epoch survives all SQLite owners, excludes store maintenance, retires on last binding and never retains application sockets");
 }
 static void independent(const char *path, struct md_ipc_credentials *s) {
-    unsigned before=descriptors(); int app[2], ready[2]; pair(s,SOCK_STREAM,app);
+    unsigned before=md_test_open_fds(); int app[2], ready[2]; pair(s,SOCK_STREAM,app);
     assert(!pipe2(ready,O_CLOEXEC));
     struct md_launch_registration registration;
     assert(!md_launch_register(&registration,path,"/peer-client","/",0));
@@ -298,7 +292,7 @@ static void independent(const char *path, struct md_ipc_credentials *s) {
     wait_peer(p); assert(agreed(p,0)==1);
     /* EVENT_WAIT: exact independent peer exit; fixture alarm bounds failure. */
     int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
-    md_ipc_peer_close(p); md_launch_unregister(&registration); assert(descriptors()==before);
+    md_ipc_peer_close(p); md_launch_unregister(&registration); assert(md_test_open_fds()==before);
     puts("PASS independent exec peer discovery, live launch verification and application agreement without inherited control channel");
 }
 int main(int argc, char **argv) {
@@ -328,13 +322,13 @@ int main(int argc, char **argv) {
     assert(argc==2 && !mkdir(argv[1],0700));
     /* EVENT_WAIT: fixture-wide failure bound for child exit and control IO. */
     alarm(45);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     test_launch_peers(argv[1]);
     test_message_routes(argv[1]);
     for (int allocation=0;allocation<2;++allocation) {
         struct md_ipc_credentials *failed=NULL; fail_calloc=allocation;
         assert(md_ipc_credentials_open(argv[1],MD_IPC_TRANSPORT_ORIGINS_V1,&failed)==-ENOMEM && !failed && fail_calloc==-1);
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     struct md_ipc_credentials *s=authority(argv[1]);
     const int types[]={SOCK_STREAM,SOCK_DGRAM,SOCK_SEQPACKET};
@@ -342,7 +336,7 @@ int main(int argc, char **argv) {
     admission(s); malformed(s); truncated(s); backpressure(s); confirmations(s); required(s);
     kernel_lifetime(s); independent(argv[1],s);
     md_ipc_credentials_close(s); epoch(argv[1]);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS private IPC peer negotiation");
     return 0;
 }

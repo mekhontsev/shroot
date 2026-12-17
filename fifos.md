@@ -33,7 +33,11 @@ kernel operations. No daemon, payload proxy, root or SELinux modification is use
 Independent namespace workers sharing the store acquire the same pipe through
 a live owner's proc descriptor. Persisted routes include native device/inode
 identity and a random owner lease protected by a kernel lock; PID existence alone
-does not authorize reuse. Acquired descriptor origins retain channel custody
+does not authorize reuse. A confirmed route can be reused without another
+database write. After an uncertain commit the owner keeps the pin alive and
+checks the route under the store lock before reuse. An overlay releases its
+store lock before acquiring a channel from another store.
+Acquired descriptor origins retain channel custody
 independently of the evictable SQLite connection. Eviction detaches pins, leases
 and canonical-source custody without retaining database connections; final origin
 release retires that custody. Dead leases are ignored. Clean connection closure

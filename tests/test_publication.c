@@ -1,12 +1,13 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
 #include "inode_publication.h"
+#include "inode_leaf.h"
 #include "inode_native.h"
 #include "inode_watch.h"
 #include "inode_overlay.h"
 #include "inode_view.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/filter.h>
@@ -58,13 +59,6 @@ static int setup(const char *path,struct md_inode_store **s,int *directory) {
     assert(!mdi_native_metadata(fd,41,42,0640,true));
     return fd;
 }
-static unsigned descriptors(void) {
-    DIR *directory=opendir("/proc/self/fd"); assert(directory);
-    unsigned count=0;
-    struct dirent *entry;
-    while ((entry=readdir(directory))) if (entry->d_name[0]!='.') ++count;
-    assert(!closedir(directory)); return count;
-}
 static void lookup_filter(void) {
     struct sock_filter code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
@@ -91,7 +85,7 @@ static void pinned_lookup(const char *path,int filtered) {
     int watch=md_inode_watch_create(s,IN_NONBLOCK); assert(watch>=0);
     assert(md_inode_watch_add(s,watch,directory,IN_OPEN|IN_CLOSE)>0);
     if (filtered) lookup_filter();
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_open_completion completion;
     for (unsigned i=0;i<64;++i) {
         int plan=i%2;
@@ -103,7 +97,7 @@ static void pinned_lookup(const char *path,int filtered) {
         assert(md_inode_plan_open(s,-1,"work/file",O_WRONLY,0,0,&completion,plan,NULL)==-EROFS);
         s->readonly=0;
     }
-    unsigned after=descriptors();
+    unsigned after=md_test_open_fds();
     ssize_t queued=md_inode_watch_bytes(s,watch);
     if (after!=before || queued) fprintf(stderr,"pinned lookup descriptors=%u/%u watch-bytes=%zd\n",after,before,queued);
     if (queued>0) {
@@ -198,6 +192,35 @@ static void success(const char *path) {
     assert(!memcmp(memory,"updated!",8));
     munmap(memory,4096); close(pin); close(alias); close(fd); close(directory); close(watch); md_inode_store_close(s);
     puts("PASS in-place promotion retains physical inode, mmap, flock and hardlink/unlinked descriptors; no namespace event for representation change");
+}
+static void renumbered_intent(const char *path) {
+    struct md_inode_store *s;
+    int directory,fd=setup(path,&s,&directory);
+    struct stat physical,logical;
+    assert(!fstat(fd,&physical));
+    dev_t original=physical.st_dev^65536;
+    char *sql=sqlite3_mprintf("UPDATE objects SET device=%lld,logical_device=%lld;"
+        "UPDATE backings SET device=%lld",(long long)original,(long long)original,(long long)original);
+    assert(sql && !mdi_sql(s,sql)); sqlite3_free(sql); md_inode_store_close(s);
+    assert(!md_inode_store_open(path,0,&s));
+    char expected[33],id[33];
+    assert(!mdi_leaf_id(original,physical.st_ino,MDI_ROOT,expected));
+    assert(!md_inode_object_id(s,fd,id) && !strcmp(id,expected));
+    assert(!md_inode_fstat_origin(s,fd,&logical,1) && logical.st_dev==original);
+    md_inode_store_close(s);
+    pid_t pid=fork(); assert(pid>=0);
+    if (!pid) {
+        assert(!md_inode_store_open(path,0,&s));
+        kill_point=MD_PUBLICATION_INTENT; md_inode_observe(s,checkpoint,NULL);
+        (void)promote(s,directory,fd); _exit(97);
+    }
+    int status; assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+    assert(!md_inode_store_open(path,0,&s));
+    assert(!md_inode_object_id(s,fd,id) && !strcmp(id,expected));
+    assert(!md_inode_stat(s,-1,"work/file",0,&logical));
+    assert(logical.st_dev==original && logical.st_ino==physical.st_ino);
+    assert(!mdi_publication_pending(s));
+    close(fd); close(directory); md_inode_store_close(s);
 }
 static void killed(const char *path,int point,int cold) {
     struct md_inode_store *s;
@@ -430,6 +453,7 @@ int main(int argc,char **argv) {
     snprintf(path,sizeof(path),"%s/pinned",argv[1]); pinned_lookup(path,0);
     snprintf(path,sizeof(path),"%s/filtered-pinned",argv[1]); filtered_lookup(path);
     snprintf(path,sizeof(path),"%s/success",argv[1]); success(path);
+    snprintf(path,sizeof(path),"%s/renumbered-intent",argv[1]); renumbered_intent(path);
     snprintf(path,sizeof(path),"%s/overlay-sync",argv[1]); overlay_sync_batch(path);
     const int points[]={MD_PUBLICATION_INTENT,MD_PUBLICATION_MOVED,MD_PUBLICATION_STAGED,MD_PUBLICATION_CATALOGUED};
     for (unsigned i=0;i<sizeof(points)/sizeof(*points);++i) for (int cold=0;cold<2;++cold) {

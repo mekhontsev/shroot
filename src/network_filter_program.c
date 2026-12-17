@@ -38,43 +38,53 @@ static int tcp_predicate(const struct md_network_filter *f,const struct md_filte
     }
     return 0;
 }
-static int validate_chain(const struct md_network_filter *f,size_t chain,unsigned char *state,
-        unsigned char *height,unsigned depth) {
-    if (state[chain]==1 || depth>16) return -ELOOP;
-    if (state[chain]==2) return depth+height[chain]>16 ? -ELOOP : 0;
-    state[chain]=1;
+struct chain_analysis {
+    unsigned contexts;
+    unsigned char visiting, visited, height, observes, dnat[2];
+};
+/* Low bits are NAT hooks, high bits filter hooks. A shared chain needs a
+ * second visit only when another caller brings a new hook context. */
+static int visit_chain(struct md_network_filter *f,struct chain_analysis *graph,size_t chain,
+        unsigned contexts,unsigned depth) {
+    struct chain_analysis *node=graph+chain;
+    if (node->visiting || depth+node->height>MD_FILTER_DEPTH_MAX) return -ELOOP;
+    if (node->visited && !(contexts&~node->contexts)) return 0;
+    node->visiting=1;
+    node->contexts|=contexts;
     const struct md_filter_chain *c=&f->chains[chain];
     for (size_t i=0;i<f->rule_count;++i) if (f->rules[i].chain==c->handle) {
         const struct md_filter_rule *r=&f->rules[i];
         for (unsigned j=0;j<r->count;++j) {
             const struct md_filter_expression *e=&r->expressions[j];
-            for (size_t k=0;k<md_filter_verdict_count(f,e);++k) {
-                struct md_filter_verdict v=md_filter_verdict_at(f,e,k);
+            if (e->code==MD_FILTER_COUNTER || e->code==MD_FILTER_REJECT || e->code==MD_FILTER_LOG)
+                node->observes=1;
+            const struct md_filter_set *map=NULL;
+            if (md_filter_set_expression(e) || e->code==MD_FILTER_IPSET) {
+                map=md_filter_set_find(f,0,NULL,e->target,0);
+                if (!map || (e->code==MD_FILTER_IPSET ? !map->ipset_kind : map->table!=c->table)) return -ENOENT;
+                if (e->code!=MD_FILTER_VERDICT_MAP) continue;
+            } else if (e->code!=MD_FILTER_VERDICT) continue;
+            for (size_t k=0;k<(map ? map->count : 1);++k) {
+                if (map && map->elements[k].end) continue;
+                struct md_filter_verdict v=map ? map->elements[k].verdict
+                    : (struct md_filter_verdict){e->operation,e->target};
+                if (v.operation==NF_DROP) node->observes=1;
                 if ((int)v.operation!=NFT_JUMP && (int)v.operation!=NFT_GOTO) continue;
                 int target=chain_index(f,v.target);
                 if (target<0) return -ENOENT;
                 if (f->chains[target].table!=c->table || f->chains[target].hook>=0) return -EOPNOTSUPP;
-                int error=validate_chain(f,(size_t)target,state,height,depth+1);
+                int error=visit_chain(f,graph,(size_t)target,contexts,depth+1);
                 if (error) return error;
-                if (height[target]+1>height[chain]) height[chain]=height[target]+1;
-            }
-            if (md_filter_set_expression(e)) {
-                int found=0;
-                for (size_t k=0;k<f->set_count;++k)
-                    if (f->sets[k].handle==e->target && f->sets[k].table==c->table) found=1;
-                if (!found) return -ENOENT;
-            }
-            if (e->code==MD_FILTER_IPSET) {
-                int found=0;
-                for (size_t k=0;k<f->set_count;++k)
-                    if (f->sets[k].ipset_kind && f->sets[k].handle==e->target) found=1;
-                if (!found) return -ENOENT;
+                if (graph[target].height+1>node->height) node->height=graph[target].height+1;
             }
         }
     }
-    state[chain]=2; return 0;
+    node->visiting=0;
+    node->visited=1;
+    return 0;
 }
-int md_filter_validate(const struct md_network_filter *f) {
+int md_filter_compile(struct md_network_filter *f) {
+    if (f->chain_count>MD_FILTER_OBJECT_MAX) return -E2BIG;
     for (size_t i=0;i<f->set_count;++i) {
         const struct md_filter_set *s=&f->sets[i];
         for (size_t j=1;j<s->count;++j) {
@@ -83,38 +93,20 @@ int md_filter_validate(const struct md_network_filter *f) {
             if ((s->flags&NFT_SET_INTERVAL) && s->elements[j-1].end==s->elements[j].end) return -EEXIST;
         }
     }
-    unsigned char state[256]={0};
-    unsigned char height[256]={0};
-    unsigned contexts[256]={0};
+    struct chain_analysis graph[MD_FILTER_OBJECT_MAX]={0};
     for (size_t i=0;i<f->chain_count;++i) {
-        int error=validate_chain(f,i,state,height,0);
+        const struct md_filter_chain *c=&f->chains[i];
+        if (c->hook>=NF_INET_NUMHOOKS) return -EOPNOTSUPP;
+        unsigned contexts=c->hook<0 ? 0 : 1U<<(c->hook+(c->nat ? 0 : NF_INET_NUMHOOKS));
+        int error=visit_chain(f,graph,i,contexts,0);
         if (error) return error;
-        if (f->chains[i].hook>=0) contexts[i]=1U<<(f->chains[i].hook
-            +(f->chains[i].nat ? 0 : NF_INET_NUMHOOKS));
     }
-    /* Low bits describe NAT hooks, high bits filter hooks. Regular chains
-     * inherit every calling context, including jumps through verdict maps. */
-    for (unsigned changed=1;changed;) {
-        changed=0;
-        for (size_t i=0;i<f->rule_count;++i) {
-            const struct md_filter_rule *r=&f->rules[i];
-            int source=chain_index(f,r->chain);
-            if (source<0) return -ENOENT;
-            for (unsigned j=0;j<r->count;++j) {
-                const struct md_filter_expression *e=&r->expressions[j];
-                for (size_t k=0;k<md_filter_verdict_count(f,e);++k) {
-                    struct md_filter_verdict v=md_filter_verdict_at(f,e,k);
-                    if ((int)v.operation!=NFT_JUMP && (int)v.operation!=NFT_GOTO) continue;
-                    int target=chain_index(f,v.target);
-                    unsigned added=contexts[source]&~contexts[target];
-                    contexts[target]|=added; changed|=added;
-                }
-            }
-        }
-    }
+    const unsigned dnat_hooks=(1U<<NF_INET_PRE_ROUTING)|(1U<<NF_INET_LOCAL_OUT);
     for (size_t i=0;i<f->rule_count;++i) {
         const struct md_filter_rule *r=&f->rules[i];
-        unsigned context=contexts[chain_index(f,r->chain)];
+        int source=chain_index(f,r->chain);
+        if (source<0) return -ENOENT;
+        unsigned context=graph[source].contexts;
         int limited=0,logged=0;
         for (unsigned j=0;j<r->count;++j) {
             const struct md_filter_expression *e=&r->expressions[j];
@@ -138,9 +130,13 @@ int md_filter_validate(const struct md_network_filter *f) {
              * be cached by the native/relay data path. */
             if (e->code==MD_FILTER_STATISTIC) allowed=(1U<<NF_INET_NUMHOOKS)-1;
             else if (e->code==MD_FILTER_MASQUERADE) allowed=1U<<NF_INET_POST_ROUTING;
-            else if (e->code==MD_FILTER_NAT) allowed=e->operation==NFT_NAT_DNAT
-                ? (1U<<NF_INET_PRE_ROUTING)|(1U<<NF_INET_LOCAL_OUT)
-                : (1U<<NF_INET_POST_ROUTING)|(1U<<NF_INET_LOCAL_IN);
+            else if (e->code==MD_FILTER_NAT) {
+                if (e->operation==NFT_NAT_DNAT) {
+                    allowed=dnat_hooks;
+                    if (!e->family || e->family==AF_INET) graph[source].dnat[0]=1;
+                    if (!e->family || e->family==AF_INET6) graph[source].dnat[1]=1;
+                } else allowed=(1U<<NF_INET_POST_ROUTING)|(1U<<NF_INET_LOCAL_IN);
+            }
             else if (e->code==MD_FILTER_FIB) {
                 if (e->key!=NFT_FIB_RESULT_ADDRTYPE || (e->operation&NFTA_FIB_F_IIF))
                     allowed=(1U<<NF_INET_PRE_ROUTING)|(1U<<NF_INET_LOCAL_IN)|(1U<<NF_INET_FORWARD);
@@ -156,6 +152,21 @@ int md_filter_validate(const struct md_network_filter *f) {
             }
             else continue;
             if (context&~allowed) return -EOPNOTSUPP;
+        }
+    }
+    memset(f->plan,0,sizeof(f->plan));
+    for (size_t i=0;i<f->chain_count;++i) {
+        struct md_filter_chain *c=&f->chains[i];
+        const struct chain_analysis *node=graph+i;
+        c->publication=!!(node->contexts&dnat_hooks);
+        if (!node->contexts) continue;
+        int mediate=node->observes || (c->hook>=0 && (c->policy==NF_DROP || c->counters));
+        unsigned hooks=(node->contexts|(node->contexts>>NF_INET_NUMHOOKS))&((1U<<NF_INET_NUMHOOKS)-1);
+        for (unsigned v6=0;v6<2;++v6) {
+            if (!mediate && !node->dnat[v6]) continue;
+            if (!md_filter_chain_applies(f,c,v6 ? AF_INET6 : AF_INET)) continue;
+            if (mediate) f->plan[v6].mediated_hooks|=hooks;
+            f->plan[v6].has_dnat|=node->dnat[v6];
         }
     }
     return 0;
@@ -210,7 +221,7 @@ static int source_nat(const struct md_filter_expression *e,const unsigned char *
 }
 static int evaluate_chain(struct md_network_filter *f,const struct md_filter_chain *c,
         struct md_filter_packet *p,unsigned depth) {
-    if (depth>16) return -ELOOP;
+    if (depth>MD_FILTER_DEPTH_MAX) return -ELOOP;
     for (size_t i=0;i<f->rule_count;++i) {
         struct md_filter_rule *r=&f->rules[i];
         if (r->chain!=c->handle) continue;
@@ -320,6 +331,7 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
             case MD_FILTER_PAYLOAD: {
                 unsigned char header[40]={0};
                 if (e->key==NFT_PAYLOAD_NETWORK_HEADER) {
+                    if (!md_filter_ip_header_fits(e,p->destination.family)) { match=0; break; }
                     if (p->destination.family==AF_INET6) {
                         header[0]=0x60; header[6]=(unsigned char)p->protocol;
                         memcpy(header+8,p->source.bytes,16); memcpy(header+24,p->destination.bytes,16);
@@ -327,14 +339,13 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
                         header[0]=0x45; header[9]=(unsigned char)p->protocol;
                         memcpy(header+12,p->source.bytes,4); memcpy(header+16,p->destination.bytes,4);
                     }
-                } else if (p->protocol==IPPROTO_TCP || p->protocol==IPPROTO_UDP) {
+                } else if (e->aux>=4 || e->size>4-e->aux) { match=0; break; }
+                else if (p->protocol==IPPROTO_TCP || p->protocol==IPPROTO_UDP) {
                     memcpy(header,&p->source_port,2); memcpy(header+2,&p->destination_port,2);
                 } else {
                     if (e->aux+e->size>p->transport_size) { match=0; break; }
                     memcpy(header,p->transport,p->transport_size);
                 }
-                if (e->aux+e->size>(e->key==NFT_PAYLOAD_NETWORK_HEADER
-                        ? (p->destination.family==AF_INET6 ? 40U : 20U) : 4U)) { match=0; break; }
                 memset(dst,0,(e->size+3)&~3U); memcpy(dst,header+e->aux,e->size); break;
             }
             case MD_FILTER_META:
@@ -461,7 +472,7 @@ int md_filter_evaluate_transition(struct md_network_filter *f,unsigned hook,stru
         size_t count=f ? f->chain_count : 0,selected=count;
         for (size_t i=0;i<count;++i) {
             struct md_filter_chain *c=&f->chains[i];
-            if (!md_filter_chain_applies(f,c,p->destination.family) || c->hook!=(int)hook || (started && (c->priority<previous_priority
+            if (c->hook!=(int)hook || !md_filter_chain_applies(f,c,p->destination.family) || (started && (c->priority<previous_priority
                     || (c->priority==previous_priority && i<=previous_index)))) continue;
             if (selected==count || c->priority<f->chains[selected].priority) selected=i;
         }

@@ -7,6 +7,7 @@
 #include "raw.h"
 #include "task_descriptor.h"
 #include "task_status.h"
+#include "test_fd_capacity.h"
 #include "test_private_files.h"
 #include "test_range_peer.h"
 #include <assert.h>
@@ -31,6 +32,7 @@ static int take_error,close_error,late_close;
 static unsigned close_calls,range_splits,file_splits;
 static unsigned allocations;
 static unsigned interrupt_probes;
+static int interrupt_restore=-1;
 static int observed_fd=-1;
 static int reuse_closed=-1;
 static unsigned observations;
@@ -42,6 +44,7 @@ static int observer_reply;
 static unsigned observed_slots,capacity_queries;
 static struct md_fd_range_archive *archive;
 static unsigned archived_pages,archive_reads,deny_page,deny_load;
+static int interrupt_reload;
 static struct range_peer *resolving;
 static int pending_fd,pending_client,pending_receipt[2];
 static int resolving_stage;
@@ -221,7 +224,12 @@ long md_guest_buffer_control(unsigned op,unsigned long cursor,unsigned long extr
         if (extra==MD_RANGE_APPEND && ++archived_pages==deny_page) return -ENOMEM;
         if (extra==MD_RANGE_LOAD && ++archive_reads==deny_load) {
             memset(page.numbers,0xff,sizeof(page.numbers));
+            interrupt_reload=1;
             return -EIO;
+        }
+        if (extra==MD_RANGE_LOAD && interrupt_reload) {
+            interrupt_reload=0;
+            return -EINTR;
         }
         return md_fd_range_archive_page(&archive,(unsigned)extra,cursor,first,last,&page);
     }
@@ -244,8 +252,8 @@ long md_adapter_buffer_take(void) {
     leases=1; pages=0;
     return (long)&page;
 }
-struct md_adapter_input md_adapter_buffer_begin(unsigned op,unsigned long cursor) {
-    assert(!cursor);
+struct md_adapter_input md_adapter_buffer_begin(unsigned op,unsigned long cursor,unsigned long second) {
+    assert(!cursor && !second);
     long address=md_adapter_buffer_take();
     if (address<0) return (struct md_adapter_input){.value=address};
     return (struct md_adapter_input){md_guest_buffer_control(op,cursor,0),&page};
@@ -266,6 +274,11 @@ long __wrap_md_raw(long nr,long a,long b,long c,long d,long e,long f) {
         resolving=NULL;
     }
     if (nr==SYS_fcntl && a==observed_fd && b==F_GETFD) ++observations;
+    if (nr==SYS_fcntl && a==interrupt_restore && b==F_SETFD && !c) {
+        assert(fcntl((int)a,F_GETFD)==FD_CLOEXEC);
+        interrupt_restore=-1;
+        return -EINTR;
+    }
     if (nr==SYS_fcntl && a==denied && b==command) return -EACCES;
     if (nr==SYS_close && a==denied && close_error) {
         assert(!close_calls++);
@@ -431,9 +444,7 @@ static void shared_split_journal(void) {
     puts("PASS shared split: denial preserves ownership, copied slots include a late publication");
 }
 static void shared_probe_storage(void) {
-    struct rlimit saved;
-    assert(!getrlimit(RLIMIT_NOFILE,&saved));
-    if (saved.rlim_cur<2048) assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){2048,saved.rlim_max}));
+    struct md_test_fd_capacity capacity=md_test_fd_reserve(2048);
     int lo=fcntl(STDERR_FILENO,F_DUPFD,1024),hi=fcntl(STDERR_FILENO,F_DUPFD,1536);
     assert(lo>=1024 && hi>lo+1);
     first=lo; last=hi;
@@ -445,7 +456,8 @@ static void shared_probe_storage(void) {
     if (result) fprintf(stderr,"shared scan under memory pressure: %ld mappings=%u\n",result,allocations);
     assert(!result && !turn && !leases && !allocations);
     assert(fcntl(lo,F_GETFD)==FD_CLOEXEC && fcntl(hi,F_GETFD)==FD_CLOEXEC);
-    assert(!close(lo) && !close(hi) && !setrlimit(RLIMIT_NOFILE,&saved));
+    assert(!close(lo) && !close(hi));
+    md_test_fd_restore(capacity);
     shared=grant_turn=deny_allocation=observed_slots=0;
     puts("PASS shared sparse mark: allocation checks reuse the leased window");
 }
@@ -473,12 +485,17 @@ static void journal_pressure(int ordered) {
         archived_pages=archive_reads=0; deny_page=trial==0 ? 2 : 0;
         deny_load=trial==3 ? 2 : 0;
         denied=trial==1 ? fds[COUNT-3] : -1; command=F_SETFD; deny_detach=trial==2;
-        assert(md_guest_range_mark(first,last,deny_detach ? MD_RANGE_SPLIT_NATIVE : MD_RANGE_KEEP)==expected[trial]);
+        /* Fail a late setter, then interrupt restoration of the first slot.
+         * Neither the original error nor a flag may be lost on rollback. */
+        interrupt_restore=trial==1 ? fds[1] : -1;
+        long result=md_guest_range_mark(first,last,deny_detach ? MD_RANGE_SPLIT_NATIVE : MD_RANGE_KEEP);
+        assert(interrupt_restore==-1 && !interrupt_reload);
         assert(!leases && !archive && !turn && archived_pages>=2 && (trial ? archive_reads>=2 : !archive_reads));
         for (unsigned i=0;i<COUNT;i++) {
             int marked=!(i%3) || (!expected[trial] && i>0 && i<COUNT-1);
             assert(fcntl(fds[i],F_GETFD)==(marked ? FD_CLOEXEC : 0));
         }
+        assert(result==expected[trial]);
     }
     for (unsigned i=0;i<COUNT;i++) assert(!close(fds[i]));
     shared=grant_turn=0;
@@ -489,8 +506,6 @@ static void observed_capacity(void) {
     int leader=(int)syscall(SYS_gettid);
     pthread_t peer; assert(!pthread_create(&peer,NULL,private_thread_capacity,&leader));
     assert(!pthread_join(peer,NULL));
-    assert(md_status_decimal("FDSize:\t1073741824\n","FDSize:")==1073741824);
-    assert(md_status_decimal("FDSize:\t2147483648\n","FDSize:")==-EIO);
     int lo=fcntl(STDERR_FILENO,F_DUPFD,512),hi=fcntl(STDERR_FILENO,F_DUPFD,640);
     assert(lo>=512 && hi>lo+1 && fcntl(lo+1,F_GETFD)==-1 && errno==EBADF);
     long slots=md_task_fd_capacity((int)syscall(SYS_gettid)); assert(slots>hi && slots<=INT_MAX);

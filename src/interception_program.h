@@ -95,13 +95,6 @@ static inline void md_interception_program_build(const struct md_interception_ab
     uintptr_t gate=abi->raw_gate,watch=abi->watch_return,capture=abi->capture_gate;
     uintptr_t task=abi->task_return,abort_task=abi->task_abort_return;
     uintptr_t admit=abi->buffer_admit,native=abi->native_return;
-#define COUNT(name) + 1
-        enum { transport_instructions = 2 * (2 MD_GATE_TRANSPORT_CALLS(COUNT)
-            MD_GATE_FILE_EFFECT_CALLS(COUNT)) };
-#undef COUNT
-#define COUNT_QUERY(name,value) + 5
-        enum { query_instructions = 0 MD_DESCRIPTOR_SERVICE_QUERIES(COUNT_QUERY) };
-#undef COUNT_QUERY
 #define TRACE(n) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 1), \
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_DISPATCH),
 #define OBSERVE(n) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 1), \
@@ -246,7 +239,7 @@ static inline void md_interception_program_build(const struct md_interception_ab
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|MD_INTERCEPT_MEMORY),
             BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_mprotect,0,4),
             BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[2])),
-            BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,PROT_EXEC,0,1),
+            BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,PROT_EXEC|(abi->observe_code_writes ? PROT_WRITE : 0),0,1),
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|MD_INTERCEPT_MEMORY),
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
             NATIVE(getpid) NATIVE(getppid) NATIVE(gettid)
@@ -272,10 +265,8 @@ static inline void md_interception_program_build(const struct md_interception_ab
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|ENOSYS),
             MD_UNAVAILABLE_CALLS(UNAVAILABLE)
 #undef UNAVAILABLE
-            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(gate >> 32), 0, 22 + transport_instructions + query_instructions),
-            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer)),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)gate, 0, 20 + transport_instructions + query_instructions),
+        };
+        const struct sock_filter carrier[]={
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
             /* Already unconditional kernel operations in every domain. The
              * original call enters its adapter after guest policy admission;
@@ -301,6 +292,17 @@ static inline void md_interception_program_build(const struct md_interception_ab
             BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
             MD_DESCRIPTOR_SERVICE_QUERIES(NATIVE_QUERY)
 #undef NATIVE_QUERY
+            /* Immutable properties of the underlying socket. Peer credentials,
+             * pending errors and protocol-specific options keep their owners. */
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getsockopt,0,8),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SOL_SOCKET,0,5),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[2])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SO_DOMAIN,2,0),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SO_TYPE,1,0),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SO_COOKIE,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
             /* Runtime transport validates its native peer identity; guest
              * credential queries use their original SVC, never this gate. */
             NATIVE(getuid) NATIVE(geteuid) NATIVE(getgid) NATIVE(getegid)
@@ -312,7 +314,17 @@ static inline void md_interception_program_build(const struct md_interception_ab
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_EXEC),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 0, 1),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_EXEC),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_NATIVE),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_NATIVE)
+        };
+        enum { carrier_count=sizeof(carrier)/sizeof(*carrier) };
+        _Static_assert(carrier_count+2<=255,"carrier branch capacity");
+        const struct sock_filter site[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)+4),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)(gate>>32),0,carrier_count+2),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)gate,0,carrier_count)
+        };
+        const struct sock_filter guest[]={
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
             TRACE(uname) TRACE(sethostname) TRACE(setdomainname) TRACE(reboot)
 #define IDENTITY(n) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 1), \
@@ -365,7 +377,8 @@ static inline void md_interception_program_build(const struct md_interception_ab
 #undef NATIVE
 #undef DESCRIPTOR
 
-    _Static_assert((sizeof(prefix)+sizeof(wait_tail)+sizeof(flag_read)+sizeof(filter))/sizeof(*filter)
+    _Static_assert((sizeof(prefix)+sizeof(wait_tail)+sizeof(flag_read)+sizeof(filter)
+            +sizeof(site)+sizeof(carrier)+sizeof(guest))/sizeof(*filter)
         +7*(sizeof(waits)/sizeof(*waits)+sizeof(services)/sizeof(*services))
         +MD_SIGNAL_QUERY_INSTRUCTIONS<=MD_INTERCEPTION_PROGRAM_INSTRUCTIONS,"interception filter capacity");
     _Static_assert(5*sizeof(services)/sizeof(*services)<256,"service group branch capacity");
@@ -382,6 +395,9 @@ static inline void md_interception_program_build(const struct md_interception_ab
     if (abi->range_fallback)
         for (unsigned i=0;i<sizeof(flag_read)/sizeof(*flag_read);++i) out->code[used++]=flag_read[i];
     for (unsigned i=0;i<sizeof(filter)/sizeof(*filter);++i) out->code[used++]=filter[i];
+    for (unsigned i=0;i<sizeof(site)/sizeof(*site);++i) out->code[used++]=site[i];
+    for (unsigned i=0;i<carrier_count;++i) out->code[used++]=carrier[i];
+    for (unsigned i=0;i<sizeof(guest)/sizeof(*guest);++i) out->code[used++]=guest[i];
     out->count=used;
 }
 static inline void md_signal_program_build(const struct md_interception_abi *abi,

@@ -2,6 +2,7 @@
 """Offline image boundary checks. No Desktop, network or kernel adaptation."""
 import argparse
 from fixture_executor import FixtureWatchdog, add_external_watchdog
+from executors.local import open_pidfd
 import base64
 import ctypes
 from contextlib import closing, contextmanager
@@ -335,9 +336,7 @@ sys.stdin.read()
             os.close(writer)
             writer = -1
             child = int(owner.stdout.readline())
-            # pidfd_open has the generic Linux syscall number on the ARM64 fixture host.
-            pidfd = ctypes.CDLL(None, use_errno=True).syscall(434, child, 0)
-            self.assertGreaterEqual(pidfd, 0)
+            pidfd = open_pidfd(child)
             self.assertFalse(select.select([pidfd], [], [], 0)[0])
             owner.kill()
             owner.communicate(timeout=self.wall_timeout(10))
@@ -1205,7 +1204,8 @@ sys.stdin.read()
         backup = self.root / 'backup.tar.zst'
         self.command('backup', self.destination, backup)
         restored = self.root / 'restored'
-        self.command('restore', backup, restored)
+        result = self.command('restore', backup, restored)
+        self.assertIn('identity=current', result.stdout)
         body = self.body('hello', restored)
         data = ctypes.create_string_buffer(64)
         libc.getxattr.restype = ctypes.c_ssize_t
@@ -1224,7 +1224,9 @@ sys.stdin.read()
         backup = self.root / 'backup.tar.zst'
         self.command('backup', self.destination, backup)
         restored = self.root / 'restored'
-        self.command('restore', backup, restored)
+        result = self.command('restore', backup, restored)
+        self.assertIn('identity=guest', result.stdout)
+        self.assertEqual(json.loads(self.command('inspect', restored).stdout)['guestUsers'], 1)
         libc.getxattr.restype = ctypes.c_ssize_t
         self.assertEqual(libc.getxattr(os.fsencode(self.body('hello', restored)), private, None, 0), -1)
         self.assertEqual(ctypes.get_errno(), errno.ENODATA)

@@ -153,7 +153,7 @@ static void zombie_image(void) {
             int flags=O_RDONLY|(cloexec ? O_CLOEXEC : 0);
             int fd=resolve ? extended(directory,"cmdline",flags,BENEATH|NO_SYMLINKS)
                 : openat(directory,"cmdline",flags);
-            assert(fd>=0 && !!(fcntl(fd,F_GETFD)&FD_CLOEXEC)==cloexec);
+            assert(fd>=0 && fcntl(fd,F_GETFD)==(cloexec ? FD_CLOEXEC : 0));
             char byte; assert(!read(fd,&byte,1) && !pread(fd,&byte,1,0));
             assert(!lseek(fd,0,SEEK_SET));
             if (retained>=0) close(retained);
@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
     /* Distribution os-release may be an absolute symlink: use passwd instead. */
     if (fd >= 0) close(fd); else assert(errno == EXDEV);
     fd = extended(root, "passwd", O_RDONLY | O_CLOEXEC, BENEATH | NO_XDEV | NO_SYMLINKS);
-    assert(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC)); close(fd);
+    assert(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC); close(fd);
     assert(extended(root, "../bin/sh", O_RDONLY, BENEATH) == -1 && errno == EXDEV);
     assert(extended(root, "/passwd", O_RDONLY, BENEATH) == -1 && errno == EXDEV);
     fd = extended(root, "/passwd", O_RDONLY, IN_ROOT); assert(fd >= 0); close(fd);

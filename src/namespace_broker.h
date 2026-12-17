@@ -46,13 +46,14 @@ int md_broker_entry_progress(struct md_namespace_broker *);
 struct md_fd_absence;
 struct md_fd_order;
 void md_broker_entry_absence(struct md_namespace_broker *,int,struct md_entry_channel *,const struct md_fd_absence *);
+void md_broker_entry_native_poll(struct md_namespace_broker *,int,struct md_entry_channel *);
 void md_broker_entry_close_offer(struct md_namespace_broker *,int,struct md_entry_channel *,struct md_fd_order *,int);
 void md_broker_files_changed(struct md_namespace_broker *,int);
 void md_broker_entry_reply(struct md_namespace_broker *,struct md_entry_channel *,enum md_entry_outcome,long);
 void md_broker_entry_wait(struct md_entry_channel *);
 /* Publish one journaled caller action. The control owner retains its resource
  * turns until MD_ENTRY_EFFECT_DONE; the worker never retires it as an FD call. */
-void md_broker_entry_effect(struct md_namespace_broker *,struct md_entry_channel *,long,const uint64_t [6]);
+void md_broker_entry_effect(struct md_entry_channel *,long,const uint64_t [6],int interruptible);
 struct md_namespace_broker *md_broker_create(struct md_fs_worker *, int statistics,
         void (*delegate)(const struct seccomp_notif *));
 void md_broker_listen(struct md_namespace_broker *, int listener);

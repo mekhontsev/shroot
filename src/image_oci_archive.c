@@ -4,6 +4,7 @@
 #include "image_io.h"
 #include "image_oci.h"
 #include "image_json.h"
+#include "image_tar_reader.h"
 #include <archive.h>
 #include <archive_entry.h>
 #include <errno.h>
@@ -83,7 +84,7 @@ int md_oci_archive_write(int out,int layer,sqlite3 *db,const char *config,int gu
     if (!r && sqlite3_bind_text(q,2,hash,-1,SQLITE_STATIC)!=SQLITE_OK) r=-ENOMEM;
     if (!r && sqlite3_step(q)!=SQLITE_ROW) r=-EINVAL;
     const char *portable=NULL;
-    if (!r && sqlite3_column_bytes(q,0)>8*1024*1024) r=-EFBIG;
+    if (!r && sqlite3_column_bytes(q,0)>(int)MD_IMAGE_JSON_LIMIT) r=-EFBIG;
     if (!r) {
         portable=(const char *)sqlite3_column_text(q,0);
         r=portable ? md_image_config_validate(db,portable) : -ENOMEM;
@@ -138,11 +139,8 @@ int md_oci_archive_open(int fd,int scratch,int *blobs) {
     if (directory<0) return -errno;
     struct archive *ar=archive_read_new();
     int r=ar ? 0 : -ENOMEM;
-    if (!r) {
-        archive_read_support_format_tar(ar); archive_read_support_filter_gzip(ar); archive_read_support_filter_zstd(ar);
-        if (lseek(fd,0,SEEK_SET)<0) r=-errno;
-        else if (archive_read_open_fd(ar,fd,65536)!=ARCHIVE_OK) r=-EBADMSG;
-    }
+    struct md_image_xz *xz=NULL;
+    if (!r) r=md_image_tar_open(ar,fd,0,&xz);
     uint64_t total=0,count=0;
     while (!r) {
         struct archive_entry *entry;
@@ -161,7 +159,7 @@ int md_oci_archive_open(int fd,int scratch,int *blobs) {
         total+=size;
         int parent=scratch;
         if (!strcmp(name,"oci-layout") || !strcmp(name,"index.json")) {
-            if (size>8*1024*1024) { r=-EFBIG; break; }
+            if (size>MD_IMAGE_JSON_LIMIT) { r=-EFBIG; break; }
         } else if (!strncmp(name,BLOBS,sizeof(BLOBS)-1)) {
             name+=sizeof(BLOBS)-1;
             if (strlen(name)!=64 || strspn(name,"0123456789abcdef")!=64) { r=-EINVAL; break; }
@@ -169,15 +167,13 @@ int md_oci_archive_open(int fd,int scratch,int *blobs) {
         } else continue;
         int out=openat(parent,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
         if (out<0) { r=-errno; break; }
-        char buffer[65536];
-        for (int64_t pos=0; !r && pos<size;) {
-            la_ssize_t n=archive_read_data(ar,buffer,sizeof(buffer));
-            if (n<=0 || n>size-pos) r=-EBADMSG;
-            else { r=md_image_write(out,buffer,n); pos+=n; }
-        }
+        r=md_image_tar_copy(ar,out,(uint64_t)size);
         if (close(out) && !r) r=-errno;
     }
-    if (ar) { if (archive_read_close(ar)!=ARCHIVE_OK && !r) r=-EBADMSG; archive_read_free(ar); }
+    if (ar) {
+        int end=md_image_tar_close(ar,xz,0);
+        if (!r) r=end;
+    }
     if (r) close(directory); else *blobs=directory;
     return r;
 }

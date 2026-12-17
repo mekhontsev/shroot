@@ -9,6 +9,10 @@ _Static_assert(offsetof(struct md_directory_entry,name)==19,"Linux getdents64 AB
 
 /* Binary framing only. Each directory owner defines its own cookies and
  * membership; neither inode identity nor ordering is inferred here. */
+static inline uint8_t md_directory_record_type(uint32_t mode) {
+    /* Linux getdents64 d_type is bits 12..15 of st_mode. */
+    return (uint8_t)((mode >> 12) & 0xf);
+}
 static inline size_t md_directory_record_size(size_t length) {
     size_t header=offsetof(struct md_directory_entry,name);
     return length>UINT16_MAX-header-8 ? 0 : (header+length+1+7)&~(size_t)7;

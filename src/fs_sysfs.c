@@ -43,12 +43,12 @@ static int metadata(void *context,int fd,struct stat *out) {
 }
 
 int md_fs_sysfs_operation(struct md_filesystem *fs,struct md_mount_namespace *view,
-        struct md_view_mount *mount,int fd,const struct md_fs_request *q,
+        struct md_view_mount *mount,int fd,const struct stat *selected,const struct md_fs_request *q,
         struct md_fs_result *out,const struct md_fs_output *output) {
     if (!mount || !mount->sysfs) return 0;
     struct selected_node node={.view=mount->sysfs};
     if (fd>=0) {
-        int error=md_sysfs_node(mount->sysfs,fd,&node.value);
+        int error=md_sysfs_node(mount->sysfs,fd,selected,&node.value);
         if (error==-EXDEV) return 0;
         if (error) { out->error=error; return 1; }
     }

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
-#include "inode_store.h"
+#include "inode_internal.h"
+#include "fs_operation.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -68,16 +69,22 @@ static void complete_tree(const char *source_path,const char *destination) {
 }
 static void semantics(void) {
     char srcpath[PATH_MAX],dstpath[PATH_MAX]; int src=source(srcpath);
+    CHECK(!fchmod(src,0755));
     file(src,"a"); CHECK(mkdirat(src,"d",0700)==0); file(src,"d/inside");
     CHECK(fchmodat(src,"d",0555,0)==0 && mkdirat(src,"empty",0700)==0 && symlinkat("a",src,"sym")==0);
     int aliases=linkat(src,"a",src,"b",0)==0;
     if(!aliases) { CHECK(errno==EACCES || errno==EPERM); puts("LIMIT source hard links denied by host policy; physical alias import requires another test host"); }
     else CHECK(linkat(src,"sym",src,"sym2",0)==0);
     struct md_inode_store *s=store(dstpath); struct md_inode_import_result result;
+    struct stat root_before, root_after;
+    CHECK(!md_inode_stat(s,-1,"/",0,&root_before));
     struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
     CHECK(md_inode_import_tree(s,src,&limits,&result)==0);
     CHECK(stats.sync_directory.calls==1 && stats.sync_object.calls>=2);
     CHECK(result.entries==(aliases?7U:5U) && result.bytes==16 && result.aliases==(aliases?2U:0U));
+    CHECK(!md_inode_stat(s,-1,"/",0,&root_after));
+    CHECK(root_before.st_mode==root_after.st_mode && root_before.st_uid==root_after.st_uid
+        && root_before.st_gid==root_after.st_gid);
     imported(s,src,"a"); imported(s,src,"d/inside");
     char target[8]; CHECK(md_inode_readlink(s,-1,"sym",target,sizeof(target))==1 && target[0]=='a');
     struct stat a,b; CHECK(md_inode_stat(s,-1,"a",0,&a)==0 && a.st_nlink==(aliases?2U:1U));
@@ -95,6 +102,82 @@ static void semantics(void) {
     /* Restore only the fixture source after checking imported readonly modes. */
     CHECK(!fchmodat(src,"d",0700,0)); close(src);
     puts("PASS import: data, modes, timestamps, symlinks, native identity, independent source and reopen");
+}
+static void regular_batch(void) {
+    char srcpath[PATH_MAX],dstpath[PATH_MAX]; int src=source(srcpath);
+    enum { count=96 };
+    for (unsigned i=0;i<count;++i) {
+        char name[32]; snprintf(name,sizeof(name),"file-%u",i);
+        file(src,name);
+    }
+    int links=linkat(src,"file-0",src,"alias-0",0)==0;
+    if (!links) CHECK(errno==EPERM || errno==EACCES);
+    for (unsigned i=1;links && i<count;++i) {
+        char name[32]; snprintf(name,sizeof(name),"alias-%u",i);
+        CHECK(!linkat(src,"file-0",src,name,0));
+    }
+    struct md_inode_store *s=store(dstpath); struct md_inode_import_result result;
+    struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
+    CHECK(!md_inode_import_tree(s,src,&limits,&result));
+    CHECK(result.entries==count*(1U+links) && result.bytes==8*count && result.aliases==count*(unsigned)links);
+    printf("Import batch: prepare=%llu sync=%llu aliases=%llu\n",
+        (unsigned long long)stats.prepare.calls,(unsigned long long)stats.sync_object.calls,
+        (unsigned long long)result.aliases);
+    CHECK(stats.prepare.calls && stats.prepare.calls<count);
+    CHECK(stats.sync_object.calls==count && stats.sync_directory.calls==1);
+    CHECK(names(s)==result.entries);
+    md_inode_store_close(s); close(src);
+}
+static void path_boundary(void) {
+    char srcpath[PATH_MAX],dstpath[PATH_MAX],name[NAME_MAX+1];
+    int src=source(srcpath),dir=dup(src); CHECK(dir>=0);
+    memset(name,'x',NAME_MAX); name[NAME_MAX]=0;
+    size_t left=PATH_MAX-1;
+    while (left>NAME_MAX+1U) {
+        CHECK(!mkdirat(dir,name,0700));
+        int next=openat(dir,name,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        CHECK(next>=0); close(dir); dir=next; left-=NAME_MAX+1;
+    }
+    CHECK(left>=2 && left<=NAME_MAX);
+    name[left]=0; file(dir,name);
+    struct md_inode_store *s=store(dstpath); struct md_inode_import_result result;
+    CHECK(md_inode_import_tree(s,src,&limits,&result)==-ENAMETOOLONG && !names(s));
+    CHECK(!unlinkat(dir,name,0));
+    name[left-1]=0; file(dir,name);
+    CHECK(!md_inode_import_tree(s,src,&limits,&result) && result.bytes==8);
+    md_inode_store_close(s); close(dir); close(src);
+    puts("PASS import: exact absolute path limit, rollback and retry");
+}
+static void preserved_acls(void) {
+    char srcpath[PATH_MAX],dstpath[PATH_MAX]; int src=source(srcpath);
+    file(src,"file");
+    const struct { uint32_t version; struct md_acl_entry entries[5]; } acl={2,{
+        {MD_ACL_USER_OBJ,6,UINT32_MAX},{MD_ACL_USER,4,1234},{MD_ACL_GROUP_OBJ,0,UINT32_MAX},
+        {MD_ACL_MASK,4,UINT32_MAX},{MD_ACL_OTHER,0,UINT32_MAX}}};
+    if (fsetxattr(src,MD_ACL_DEFAULT_NAME,&acl,sizeof(acl),0)) {
+        CHECK(errno==ENOTSUP || errno==EPERM || errno==EACCES);
+        puts("LIMIT source filesystem denies native POSIX ACLs");
+        close(src); return;
+    }
+    int fd=openat(src,"file",O_RDONLY|O_CLOEXEC);
+    CHECK(fd>=0 && !fsetxattr(fd,MD_ACL_ACCESS_NAME,&acl,sizeof(acl),0)); close(fd);
+    struct md_inode_store *s=store(dstpath); struct md_inode_import_result result;
+    CHECK(md_inode_import_tree(s,src,&limits,&result)==-ENOTSUP && !names(s));
+    struct md_inode_import_limits preserved=limits; preserved.preserve_ownership=1;
+    CHECK(!md_inode_import_tree(s,src,&preserved,&result) && result.entries==1);
+    for (unsigned kind=MD_ACL_ACCESS;kind<=MD_ACL_DEFAULT;++kind) {
+        fd=md_inode_open(s,-1,kind==MD_ACL_ACCESS ? "file" : "/",O_RDONLY,0);
+        CHECK(fd>=0);
+        unsigned char bytes[sizeof(acl)];
+        struct md_fs_output output={.data=bytes,.capacity=sizeof(bytes)};
+        struct md_fs_request q={.operation=MD_FS_GETACL,.directory={fd,-1},.mode=kind,.capacity=sizeof(bytes)};
+        struct md_fs_result out={0};
+        md_inode_acl(s,&q,&out,&output);
+        CHECK(!out.error && out.size==sizeof(acl) && !memcmp(bytes,&acl,sizeof(acl)));
+        close(fd);
+    }
+    md_inode_store_close(s); close(src);
+    puts("PASS import: access and default ACLs, reject without preservation, retry with ownership");
 }
 static void fifo_import(void) {
     char srcpath[PATH_MAX], dstpath[PATH_MAX]; int src = source(srcpath);
@@ -217,5 +300,6 @@ int main(int argc,char **argv) {
     if(argc==4) complete_tree(argv[2],argv[3]);
     CHECK(mkdir(root,0700)==0);
     semantics(); fifo_import(); failures(); preserved_ownership(); changing_source(); recovery();
+    path_boundary(); regular_batch(); preserved_acls();
     puts("PASS offline import fixture (not execution from the imported namespace)"); return 0;
 }

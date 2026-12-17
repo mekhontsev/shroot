@@ -1,10 +1,10 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "fd_filesystem.h"
 #include <errno.h>
 #include <limits.h>
 #include <linux/magic.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
@@ -23,11 +23,9 @@ int md_fd_filesystem(int fd, struct statfs *out) {
     if (error!=-EACCES && error!=-EPERM) return error;
     struct stat st,anonymous;
     if (fstat(fd,&st) || (st.st_mode&S_IFMT)) return error;
-    char path[64],name[64];
-    snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
-    ssize_t size=readlink(path,name,sizeof(name));
     static const char pidfd[]="anon_inode:[pidfd]";
-    if (size!=sizeof(pidfd)-1 || memcmp(name,pidfd,sizeof(pidfd)-1)) return error;
+    char name[sizeof(pidfd)];
+    if (md_host_fd_name(fd,name,sizeof(name)) || strcmp(name,pidfd)) return error;
     /* Old pidfds share anon_inodefs; newer kernels have a distinct pidfs.
      * Compare actual superblock identities, not uname or an assumed release. */
     int probe=eventfd(0,EFD_CLOEXEC);
@@ -36,7 +34,7 @@ int md_fd_filesystem(int fd, struct statfs *out) {
     if (!result && st.st_dev==anonymous.st_dev) {
         /* This is the same anon_inodefs mount. Older simple_statfs leaves
          * f_fsid zero; backports can publish an ID. Copy the real ABI. */
-        snprintf(path,sizeof(path),"/proc/self/fd/%d",probe);
+        char path[64]; md_descriptor_path(path,0,probe);
         result=syscall(SYS_statfs,path,out);
         close(probe);
         return !result && out->f_type==ANON_INODE_FS_MAGIC ? 0 : error;

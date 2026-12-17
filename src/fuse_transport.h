@@ -21,7 +21,6 @@ int md_fuse_connection_error(struct md_fuse_connection *);
 /* One superblock owns each device connection. Descriptor duplication is not a new connection. */
 int md_fuse_connection_claim(struct md_fuse_connection *);
 int md_fuse_connection_descriptor(struct md_fuse_connection *);
-void md_fuse_connection_reader(struct md_fuse_connection *,struct md_resource_wakeup *);
 long md_fuse_connection_poll(struct md_fuse_connection *);
 /* The mount unregisters before freeing its context. Invocation and removal are
  * serialized by the transport lock; callbacks must not call the transport. */
@@ -49,7 +48,7 @@ void md_fuse_request_release(struct md_fuse_request *);
 /* Reads offer one indivisible packet. Commit follows successful guest copy;
  * failed copies leave the packet available. Descriptor ownership serializes
  * reads. Replies may arrive on another thread while a read is being committed. */
-long md_fuse_connection_read(struct md_fuse_connection *,void *,size_t);
+long md_fuse_connection_read(struct md_fuse_connection *,void *,size_t,struct md_resource_wakeup *reader);
 void md_fuse_connection_read_commit(struct md_fuse_connection *,size_t);
 long md_fuse_connection_write(struct md_fuse_connection *,const void *,size_t);
 #endif

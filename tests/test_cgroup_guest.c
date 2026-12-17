@@ -95,7 +95,7 @@ static int writing(const char *path,const char *text) {
     ssize_t n=write(fd,text,strlen(text)); int error=errno; close(fd); errno=error;
     return (int)n;
 }
-static struct { atomic_ulong count; atomic_uint signals; } *freeze_shared;
+static struct { atomic_ulong count; atomic_uint signals,reads; } *freeze_shared;
 static void freeze_signal(int signal) { (void)signal; ++freeze_shared->signals; }
 static void *freeze_worker(void *unused) {
     (void)unused;
@@ -152,6 +152,7 @@ static void freezer_groups(void) {
     freeze_shared=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(freeze_shared!=MAP_FAILED);
     atomic_init(&freeze_shared->count,0); atomic_init(&freeze_shared->signals,0);
+    atomic_init(&freeze_shared->reads,0);
     int ready[2],finish[2]; assert(!pipe(ready) && !pipe(finish));
     pid_t child=fork(); assert(child>=0);
     if (!child) {
@@ -161,7 +162,11 @@ static void freezer_groups(void) {
         assert(writing("/tmp/cgv2/freezer/leaf/cgroup.procs","0")==1);
         pthread_t worker; assert(!pthread_create(&worker,NULL,freeze_worker,NULL));
         assert(write(ready[1],"x",1)==1);
-        char byte; assert(read(finish[0],&byte,1)==1); _exit(0);
+        for (unsigned i=0;;++i) {
+            unsigned char byte;
+            assert(read(finish[0],&byte,1)==1 && byte==i);
+            ++freeze_shared->reads;
+        }
     }
     close(ready[1]); close(finish[0]);
     char byte; assert(read(ready[0],&byte,1)==1); close(ready[0]);
@@ -170,20 +175,26 @@ static void freezer_groups(void) {
         await_frozen(base,1); await_frozen(leaf,1);
         unsigned long before=freeze_shared->count;
         unsigned signals=freeze_shared->signals;
+        /* Satisfy the read while frozen. Neither returning the byte to user
+         * code nor delivering the signal is allowed until both groups thaw. */
+        unsigned char token=i;
+        assert(write(finish[1],&token,1)==1);
         assert(!kill(child,SIGUSR1));
         /* Negative execution assertion over a real scheduling interval. */
         assert(!poll(NULL,0,100));
-        assert(freeze_shared->count==before && freeze_shared->signals==signals);
+        assert(freeze_shared->count==before && freeze_shared->signals==signals && freeze_shared->reads==i);
         assert(writing("/tmp/cgv2/freezer/leaf/cgroup.freeze","1")==1);
         assert(writing("/tmp/cgv2/freezer/cgroup.freeze","0")==1);
         await_frozen(base,0); await_frozen(leaf,1);
-        assert(!poll(NULL,0,30)); assert(freeze_shared->count==before);
+        assert(!poll(NULL,0,30));
+        assert(freeze_shared->count==before && freeze_shared->signals==signals && freeze_shared->reads==i);
         assert(writing("/tmp/cgv2/freezer/leaf/cgroup.freeze","0")==1);
         await_frozen(leaf,0);
         long long deadline=monotonic_ms()+5000;
-        while (freeze_shared->count==before || freeze_shared->signals==signals) {
+        while (freeze_shared->count==before || freeze_shared->signals==signals || freeze_shared->reads==i) {
             assert(monotonic_ms()<deadline); sched_yield();
         }
+        assert(freeze_shared->reads==i+1);
     }
     int status;
     for (unsigned i=0;i<8;++i) {
@@ -356,13 +367,15 @@ static void population_events(void) {
     struct pollfd fresh={.fd=separate,.events=POLLPRI};
     assert(poll(&fresh,1,0)==1 && (fresh.revents&POLLPRI));
     assert(!epoll_wait(ep,&event,1,0));
-    event_state(separate,0); close(separate);
+    event_state(separate,0);
     assert(writing("/tmp/cgv2/events/cgroup.freeze","0")==1);
     assert(!epoll_wait(ep,&event,1,0));
     assert(writing("/tmp/cgv2/events/leaf/cgroup.procs","0")==1);
     assert(events_read(watch,first,second)==3);
     assert(epoll_wait(ep,&event,1,0)==1 && (event.events&(EPOLLPRI|EPOLLERR))==(EPOLLPRI|EPOLLERR));
     event_state(fd,1);
+    assert(poll(&fresh,1,0)==1 && (fresh.revents&POLLPRI));
+    event_state(separate,1); close(separate);
     assert(writing("/tmp/cgv2/events/sibling/cgroup.procs","0")==1);
     assert(events_read(watch,first,second)==2); event_state(fd,1);
     assert(writing("/tmp/cgv2/cgroup.procs","0")==1);
@@ -570,9 +583,17 @@ static void resource_controllers(void) {
     assert(writing("/tmp/cgv2/resources/memory.max","1")==1);
     assert(writing("/tmp/cgv2/resources/memory.high","max")==3);
     assert(writing("/tmp/cgv2/resources/memory.oom.group","2")<0 && errno==EINVAL);
-    read_text("/tmp/cgv2/cpuset.cpus.effective",text,sizeof(text)); assert(*text && strcmp(text,"\n"));
-    assert(writing("/tmp/cgv2/resources/cpuset.cpus",text)==(ssize_t)strlen(text));
-    assert(writing("/tmp/cgv2/resources/cpuset.cpus","999999")<0 && errno==ERANGE);
+    for (unsigned cpu=0;cpu<2;++cpu) {
+        const char *name=cpu ? "cpus" : "mems";
+        char path[128],inherited[4096];
+        snprintf(path,sizeof(path),"/tmp/cgv2/cpuset.%s.effective",name);
+        read_text(path,inherited,sizeof(inherited)); assert(*inherited && strcmp(inherited,"\n"));
+        snprintf(path,sizeof(path),"%s/cpuset.%s",child,name);
+        assert(writing(path,inherited)==(ssize_t)strlen(inherited));
+        assert(writing(path,"999999")<0 && errno==ERANGE);
+        snprintf(path,sizeof(path),"%s/cpuset.%s.effective",child,name);
+        read_text(path,text,sizeof(text)); assert(!strcmp(text,inherited));
+    }
     assert(writing("/tmp/cgv2/resources/cgroup.subtree_control","+memory")==7);
     assert(writing(root,"-memory -cpu")<0 && errno==EBUSY);
     assert(!access("/tmp/cgv2/resources/cpu.max",F_OK));
@@ -784,7 +805,11 @@ int test_cgroup_guest(int pid_namespace) {
     int copy=dup(fd); assert(copy>=0);
     char alias[64]; snprintf(alias,sizeof(alias),"/proc/self/fd/%d",copy);
     read_text(alias,text,sizeof(text)); assert(strstr(text,pid));
+    char catalogue_path[64];
+    snprintf(catalogue_path,sizeof(catalogue_path),"%s/cgroups",membership_proc);
+    int catalogue=open(catalogue_path,O_RDONLY|O_CLOEXEC); assert(catalogue>=0);
     assert(!mkdir("/tmp/cgv2/zombie",0700) && !mkdir("/tmp/cgv1/zombie",0700));
+    assert(read(catalogue,text,1)==1 && text[0]=='#');
     pid_t child=fork(); assert(child>=0);
     if (!child) {
         read_text("/proc/self/cgroup",text,sizeof(text)); assert(strstr(text,"0::/child\n"));
@@ -800,6 +825,17 @@ int test_cgroup_guest(int pid_namespace) {
     assert(strstr(text,"0::/zombie\n") && strstr(text,"1:devices:/\n"));
     int membership=open(exited_path,O_RDONLY|O_CLOEXEC); assert(membership>=0);
     assert(!rmdir("/tmp/cgv2/zombie") && !rmdir("/tmp/cgv1/zombie"));
+    char reopened_path[64];
+    snprintf(reopened_path,sizeof(reopened_path),"/proc/self/fd/%d",catalogue);
+    int reopened=open(reopened_path,O_RDONLY|O_CLOEXEC); assert(reopened>=0);
+    ssize_t count=read(reopened,text,sizeof(text)-1); assert(count>0); text[count]=0;
+    assert(strstr(text,"devices\t1\t1\t1\n"));
+    close(reopened);
+    count=read(catalogue,text,sizeof(text)-1); assert(count>0); text[count]=0;
+    assert(strstr(text,"devices\t1\t2\t1\n"));
+    count=pread(catalogue,text,sizeof(text)-1,0); assert(count>0); text[count]=0;
+    assert(strstr(text,"devices\t1\t1\t1\n"));
+    close(catalogue);
     read_text(exited_path,text,sizeof(text)); assert(strstr(text,"0::/zombie (deleted)\n"));
     ssize_t length=read(membership,text,sizeof(text)-1); assert(length>=0); text[length]=0;
     assert(strstr(text,"0::/zombie (deleted)\n")); close(membership);

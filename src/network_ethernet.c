@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "network_ethernet.h"
+#include "packet_carrier.h"
 #include "network_tun.h"
 #include "network_stack.h"
 #include "network_internal.h"
@@ -71,34 +72,35 @@ static unsigned packet_type(const struct md_network_interface *link,const struct
 }
 static void deliver(struct md_network_namespace *n,const struct md_network_interface *link,
         const struct md_network_ethernet *sender,const struct ethhdr *frame,size_t size,int outgoing) {
-    struct md_network_packet header={.ethernet={.sll_family=AF_PACKET,.sll_ifindex=(int)link->info.index,
-        .sll_protocol=frame->h_proto,.sll_hatype=link->info.type,.sll_halen=ETH_ALEN,
-        .sll_pkttype=outgoing ? PACKET_OUTGOING : packet_type(link,frame)}};
-    memcpy(header.ethernet.sll_addr,frame->h_source,ETH_ALEN);
+    struct md_network_packet header;
+    int prepared=0;
     for (struct md_network_ethernet *s=n->ethernet;s;s=s->next) {
-        if ((outgoing && s==sender) || !s->protocol || (s->index && (s->index!=link->info.index || s->policy!=link->policy_id))) continue;
+        if ((outgoing && s==sender) || !s->protocol || !md_network_device_matches(s->device,link)) continue;
         if (outgoing ? s->ignore_outgoing || s->protocol!=htons(ETH_P_ALL)
                 : s->protocol!=htons(ETH_P_ALL) && s->protocol!=frame->h_proto) continue;
+        if (!prepared) {
+            header=(struct md_network_packet){.ethernet={.sll_family=AF_PACKET,.sll_ifindex=(int)link->info.index,
+                .sll_protocol=frame->h_proto,.sll_hatype=link->info.type,.sll_halen=ETH_ALEN,
+                .sll_pkttype=outgoing ? PACKET_OUTGOING : packet_type(link,frame)}};
+            memcpy(header.ethernet.sll_addr,frame->h_source,ETH_ALEN);
+            prepared=1;
+        }
         size_t skip=s->type==SOCK_DGRAM ? sizeof(*frame) : 0;
         header.auxiliary=(struct tpacket_auxdata){.tp_status=TP_STATUS_USER,
             .tp_len=(uint32_t)(size-skip),.tp_snaplen=(uint32_t)(size-skip),.tp_net=skip ? 0 : ETH_HLEN};
-        struct iovec vectors[]={{&header,sizeof(header)},{(char *)frame+skip,size-skip}};
-        struct msghdr message={.msg_iov=vectors,.msg_iovlen=2};
-        if (sendmsg(s->peer,&message,MSG_DONTWAIT|MSG_NOSIGNAL)<0 && errno!=ECONNREFUSED) s->overflow=1;
+        const struct md_packet_body body={.data=(const char *)frame+skip,.size=size-skip};
+        md_packet_notify(s->peer,&header,&body,&s->overflow);
     }
 }
-struct frame_copy { struct frame_copy *next; void *frame; };
-struct frame_delivery { const struct md_network_ethernet *sender; size_t size; struct frame_copy *copies; };
+struct frame_delivery { const struct md_network_ethernet *sender; size_t size; struct md_network_tc_frame *copies; };
 static int frame_visit(void *context,struct md_network_namespace *n,struct md_network_interface *link,int outgoing,const void **payload) {
     struct frame_delivery *d=context;
     if (outgoing && link->tc) {
-        void *copy=NULL;
+        struct md_network_tc_frame *copy=NULL;
         int result=md_network_tc_egress(link->tc,*payload,d->size,&copy);
         if (result) return result;
         if (copy) {
-            struct frame_copy *owned=malloc(sizeof(*owned));
-            if (!owned) { free(copy); return -ENOMEM; }
-            *owned=(struct frame_copy){d->copies,copy}; d->copies=owned; *payload=copy;
+            copy->next=d->copies; d->copies=copy; *payload=copy->data;
         }
     }
     const struct ethhdr *frame=*payload;
@@ -123,8 +125,8 @@ static int frame_walk(struct md_network_namespace *space,struct md_network_inter
     int result=ingress ? md_network_link_ingress(space,source,link_local,frame_visit,&delivery,frame)
         : md_network_link_walk(space,source,link_local,frame_visit,&delivery,frame);
     while (delivery.copies) {
-        struct frame_copy *copy=delivery.copies; delivery.copies=copy->next;
-        free(copy->frame); free(copy);
+        struct md_network_tc_frame *copy=delivery.copies;
+        delivery.copies=copy->next; free(copy);
     }
     return result;
 }
@@ -138,14 +140,14 @@ int md_network_ethernet_receive(struct md_network_namespace *space,struct md_net
 }
 static long send_frame(struct md_network_ethernet *s,const void *data,size_t size,const struct md_network_send *destination) {
     if (destination && destination->control_size) return -EOPNOTSUPP;
-    struct sockaddr_ll address={.sll_ifindex=(int)s->index,.sll_protocol=s->protocol};
+    struct sockaddr_ll address={.sll_ifindex=(int)s->device.index,.sll_protocol=s->protocol};
     if (destination && destination->size) {
         if (destination->size<sizeof(address) || destination->size>sizeof(destination->value)) return -EINVAL;
         memcpy(&address,&destination->value,sizeof(address));
         if (address.sll_family!=AF_PACKET || address.sll_ifindex<0) return -EINVAL;
     }
     struct md_network_interface *link=md_network_interface_find(s->space,(unsigned)address.sll_ifindex,NULL);
-    if (!link || ((!destination || !destination->size) && s->index && s->policy!=link->policy_id)) return -ENXIO;
+    if (!link || ((!destination || !destination->size) && !md_network_device_matches(s->device,link))) return -ENXIO;
     if (!(link->info.flags&IFF_UP)) return -ENETDOWN;
     if (size>(size_t)link->info.mtu+(s->type==SOCK_RAW ? ETH_HLEN : 0)) return -EMSGSIZE;
     if (s->type==SOCK_RAW && size<ETH_HLEN) return -EINVAL;
@@ -174,17 +176,17 @@ long md_network_ethernet_call(struct md_network_ethernet *s,long nr,const unsign
         if (size<sizeof(struct sockaddr_ll)) return -EINVAL;
         const struct sockaddr_ll *address=data;
         if (address->sll_family!=AF_PACKET || address->sll_ifindex<0) return -EINVAL;
-        struct md_network_interface *link=md_network_interface_find(s->space,(unsigned)address->sll_ifindex,NULL);
-        if (address->sll_ifindex && !link) return -ENODEV;
-        s->index=(unsigned)address->sll_ifindex; s->policy=link ? link->policy_id : 0;
+        struct md_network_device device=md_network_device_by_index(s->space,(unsigned)address->sll_ifindex);
+        if (device.index && !device.lifetime) return -ENODEV;
+        s->device=device;
         if (address->sll_protocol) s->protocol=address->sll_protocol;
         return 0;
     }
     if (nr==SYS_getsockname) {
         if (capacity<sizeof(struct sockaddr_ll)) return -EINVAL;
-        struct sockaddr_ll address={.sll_family=AF_PACKET,.sll_protocol=s->protocol,.sll_ifindex=(int)s->index};
-        struct md_network_interface *link=md_network_interface_find(s->space,s->index,NULL);
-        if (link && link->policy_id==s->policy) {
+        struct sockaddr_ll address={.sll_family=AF_PACKET,.sll_protocol=s->protocol,.sll_ifindex=(int)s->device.index};
+        struct md_network_interface *link=md_network_interface_find(s->space,s->device.index,NULL);
+        if (link && md_network_device_matches(s->device,link)) {
             address.sll_hatype=link->info.type; address.sll_halen=ETH_ALEN;
             memcpy(address.sll_addr,link->info.address,ETH_ALEN);
         }

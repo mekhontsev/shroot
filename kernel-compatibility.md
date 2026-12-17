@@ -58,8 +58,10 @@ that syscall. With inode ordering, active operations on the same native inode
 share a queue but retain independent descriptors and offsets. This adds no
 work to ordinary data reads/writes or to a synchronous directory operation
 when no asynchronous reservation exists.
-`test_ofd_order` covers exact and forced-conservative admission, aliasing,
-cancellation and FD reuse. The 5.15 profile rejects `F_DUPFD_QUERY` explicitly.
+`test_ofd_order` covers native and forced-conservative admission, aliasing,
+cancellation and FD reuse. `fs_dispatch` checks both comparison modes with a
+queued seek, an outstanding read and independent opens. The 5.15 profile
+rejects `F_DUPFD_QUERY` explicitly.
 
 Native-leaf storage uses baseline openat/fstat/fchmod, user xattrs, proc FD magic
 links and fsync. `inode_native.c` uses the retained proc alias for O_PATH metadata,
@@ -607,8 +609,11 @@ not guest permission decisions.
 
 `host_open.c` keeps native `openat2` when available. Only `ENOSYS` selects
 the fallback. It can walk `RESOLVE_NO_SYMLINKS` paths using pinned no-follow
-components or open the retained directory itself atomically. A scoped
-single-leaf open is possible under restricted no-follow conditions; a walk
+components or open the retained directory itself atomically. For a non-creating
+leaf the fallback reopens a pin only when necessary to preserve the caller's
+status flags. Nonexclusive `O_CREAT` must check and create at the original
+name in one operation; on that fallback `F_GETFL` can include `O_NOFOLLOW`.
+A scoped single-leaf open is possible under restricted no-follow conditions; a walk
 requiring unavailable containment checks fails explicitly. No permission
 denial authorizes a weaker lookup. `file_calls.c` returns `EAGAIN` for an
 otherwise valid guest `RESOLVE_CACHED` request. See `test_host_policy`
@@ -844,12 +849,14 @@ Native `/proc/self/mountinfo` snapshots use its baseline namespace-generation
 `poll(POLLPRI)` notification, with a zero timeout for observation, not a wait.
 The namespace owner retains the source descriptor and invalidates cached native
 entries on change or observation failure. Changes during construction prevent
-reuse; guest mounts and namespace-relative IDs are generated per request.
+reuse. Guest visibility is evaluated per request; the native-ID map belongs
+to the guest namespace, not to the captured rows.
 Each refresh rewinds the retained description and uses a fresh buffered reader;
 libc cannot replay bytes from the preceding snapshot. Cached queries acquire no
 additional descriptor or input buffer.
 `test_native_mounts` covers reuse, invalidation, interrupted/failed observation,
-changes during reading and descriptor release, plus a real kernel-source read.
+changes during reading, escaped paths, incomplete rows and descriptor release,
+plus a real kernel-source read.
 It is included in `test_resources.py --case stores`; no newer kernel primitive
 or startup probe is required.
 Portable attachment graphs use the same baseline memfd interface with immutable
@@ -1316,6 +1323,13 @@ This is an alternative observation fixture, not the guest annotated-return path.
 Production annotated return uses the existing mapped kernel receipt and
 SCM_RIGHTS, including O_PATH, without proc-table capture or ADDFD_SETFD. Filtered
 input capture uses ADDFD only for admission of a table-owned channel.
+On output, a sole table owner receiving one unannotated non-O_PATH right without a reusable channel
+can use the same ADDFD installation as an open result (atomic SEND or a
+confirmed installation and separate reply). Without ADDFD the one-shot
+SCM_RIGHTS receiver handles that case as well as vectors and O_PATH.
+`rights-receiver-zero` checks FD 0 followed by truncation at the descriptor
+limit; `rights-receiver-batch-reset` and `rights-receiver-pair-reset` check
+slot order across messages after a table sweep.
 `fd_channel.c` uses atomic SEND when available. With checked delivery it
 records the installed endpoint before replying and reuses that endpoint
 on retry. The exact gettid notification gate still evaluates application
@@ -1517,7 +1531,7 @@ controls. Release agents and unsupported controller combinations fail explicitly
 Logical cgroup-device BPF uses the userspace ABI available before 5.15, sealed
 memfd carriers and the existing control-FD delivery/ownership contract. It never
 calls host bpf or requires CAP_BPF, native cgroup hooks, BTF or a newer kernel.
-`cgroup_program`, `bpf_map`, `bpf_handle`, `namespace_bpf` and `fs_bpf` own this permissive bookkeeping.
+`cgroup_program`, `bpf_map`, `fs_handle`, `namespace_bpf` and `fs_bpf` own this permissive bookkeeping.
 Hash-map CRUD, key iteration, map-ID lookup and program-held map references use
 the pre-5.15 BPF ABI. Bounded map memory belongs to the launch's cgroup registry;
 descriptor duplication and SCM_RIGHTS use the same sealed control carriers as
@@ -1543,8 +1557,10 @@ existing mount graph. It does not issue these privileged syscalls on the host.
 Context carriers use sealed memfds; mount FDs use O_PATH and the common retained
 origin/ADDFD/SCM_RIGHTS delivery mechanisms. No newer kernel interface is needed.
 `fspick` (5.2) selects a retained mount root, with empty-path and symlink policy,
-for inode, proc and sysfs filesystems. Tmpfs/ramfs/proc/sysfs support readonly
-changes; persistent inode stores deny future writes without revoking existing
+for inode-backed filesystems, proc, sysfs, devpts and binfmt_misc. Read-only
+reconfiguration affects the superblock, not a separate `MOUNT_ATTR_RDONLY`
+placement. A sealed lower-only overlay cannot become writable. Persistent
+inode stores deny future writes without revoking existing
 writable descriptions or shared mappings (see namespace-providers.md).
 It never forwards privileged mount operations to Android. Other filesystem
 reconfiguration is explicitly unsupported.
@@ -1573,6 +1589,13 @@ by the existing catalogue generation, shared within the retained store scope,
 and cleared by cold admission after the last root lease. It adds no kernel
 dependency or ordinary read/write interception. `test_fs_context.c` covers peer
 visibility, retained writers/mappings, cold reset and fail-fast maintenance.
+
+For watched private catalogue files, the watch owner uses the same scoped
+lease mechanism with `F_WRLCK` to check for readers as well as writers after
+the last name disappears. Close events drive rechecks. Unavailable leases
+retain logical deletion timing; no host permission or kernel version is
+required for ordinary file IO. `test_watch_store.c` exercises retained opens,
+rename-over and late registration. See [watch limits](watches.md#limits).
 `test_inode_view.c` covers upper-policy propagation into writable overlays,
 denied upper acquisition/activation and independently scoped overlay remounts.
 Both temporary kinds are disk-backed, not memory-only implementations. The guest
@@ -1690,7 +1713,7 @@ precedence; availability of these syscalls on the host does not change this poli
 | `setxattrat`, `getxattrat`, `listxattrat`, `removexattrat` | 6.13 | `file_calls.c` decodes the versioned guest arguments and dirfd/empty-path selection into the shared xattr provider. `test_resources.py --case xattr` covers store metadata, native attachments, direct execution and original guest seccomp selectors. | No new host syscall is used: existing namespace metadata and legacy native xattr calls serve both ABI generations. Ordinary legacy calls retain their existing worker path. |
 | `open_tree_attr` | 6.15 | `namespace_mount_fd.c` and `fs_mount_change.c` extend the shared tree-open operation with mount attributes committed before FD publication. `test_mount_api.py` covers detached/attached trees, recursive policy, validation and failed-clone cleanup. | The logical mount provider uses baseline descriptor operations, not the new host syscall. Existing mount attribute restrictions, including unsupported ID mapping, remain explicit. |
 | `SO_PEERPIDFD` | 6.5 | `test_proc_root_guest.py`: optional coverage of native peer-pidfd fields in logical fdinfo. | ENOPROTOOPT/EINVAL/ENOSYS skips only this optional acquisition; baseline pidfd_open and fdinfo assertions still run. This is not a runtime prerequisite. |
-| `SO_PASSPIDFD` / `SCM_PIDFD` | 6.5 | `socket_control.h`, `ipc_io_host.c`, `task_receive.c` and `socket_ancillary.c`: receive, custody, CLOEXEC publication and cleanup of kernel-generated pidfds. An authenticated brokered sender carries its original flags-zero pidfd (baseline 5.3), never substitutes the broker's PIDFD. `ipc-ancillary` compares native/guest scalar, batch, peek, truncation, filtered receives and exact sender identity; `test_systemd.py` covers notify and FD-store restart. | The socket option retains native ENOPROTOOPT/EINVAL when unavailable; no synthetic support or startup requirement. The optional pidfd fixture reports that absence; ordinary credential and rights tests still run. Negative pidfd payloads remain errno values, not owned descriptors. |
+| `SO_PASSPIDFD` / `SCM_PIDFD` | 6.5 | `socket_control.h`, `ipc_io_host.c`, `task_receive.c`, `socket_ancillary.c` and `fs_wire.c`: receive, custody, CLOEXEC publication and cleanup of kernel-generated pidfds. An authenticated brokered sender carries its original flags-zero pidfd (baseline 5.3), never substitutes the broker's PIDFD. `ipc-peer` checks cleanup on rejected private packet reads and peeks; `ipc-ancillary` compares native/guest scalar, batch, peek, truncation, filtered receives and exact sender identity; `test_systemd.py` covers notify and FD-store restart. | The socket option retains native ENOPROTOOPT/EINVAL when unavailable; no synthetic support or startup requirement. The optional pidfd fixture reports that absence; ordinary credential and rights tests still run. Negative pidfd payloads remain errno values, not owned descriptors. |
 | `PIDFD_GET_*_NAMESPACE` | 6.11 | `pid_calls.c`, `supervisor_descriptors.c` and `namespace_proc.c`: guest pidfds return retained logical namespace handles through the common FD-publication path. `--case mount-namespace` and systemd directory setup cover the ABI. | No host namespace ioctl is required for managed pidfds. Time namespaces remain EOPNOTSUPP; unowned native pidfds retain native errors. |
 | `STATX_MNT_ID_UNIQUE` | 6.8 | `namespace_proc.c`: distinguishes globally unique mount IDs from the runtime's ordinary mount-ID namespace. | The adapter strips the UNIQUE request and asks for `STATX_MNT_ID` (5.8); returned masks do not claim UNIQUE support. |
 | `PROCMAP_QUERY` | 6.11 | `test_mapping_task.c`: optional binary mapping-observation control, with its own ABI declaration for older build headers. | Production `mapping_observation.c` reads a retained maps file. The fixture records unavailable ioctl access separately and verifies the text path; newer headers cross-check the declared ABI. |

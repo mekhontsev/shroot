@@ -298,7 +298,8 @@ static void descriptor_contracts(void) {
         fd=open("created",O_WRONLY|O_TRUNC); assert(fd>=0);
         assert(!fstat(fd,&st) && !st.st_size && !close(fd));
         assert(!unlink("created"));
-        fd=open("marker",O_PATH|O_CLOEXEC); assert(fd>=0 && (fcntl(fd,F_GETFL)&O_PATH));
+        fd=open("marker",O_PATH|O_CLOEXEC); assert(fd>=0);
+        int path_flags=fcntl(fd,F_GETFL); assert(path_flags>=0 && (path_flags&O_PATH));
         assert(!fstat(fd,&st) && st.st_size==7); assert(!close(fd));
         if (!i) check_retirement(&initial,1);
     }

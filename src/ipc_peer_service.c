@@ -62,7 +62,7 @@ int md_ipc_peer_begin(struct md_ipc_peer_service *s, int application, int contro
         void (*complete)(struct md_ipc_peer_admission *, int, void *), void *context,
         struct md_ipc_peer_admission **out) {
     if (!s || application<0 || control<0 || application==control || !complete || !out || *out
-            || (supported&~(uint64_t)MD_IPC_PEER_ORIGINS) || (required&~supported)) return -EINVAL;
+            || !md_ipc_peer_local_features(supported,required)) return -EINVAL;
     struct md_ipc_peer_admission *r=calloc(1,sizeof(*r));
     if (!r) return -ENOMEM;
     *r=(struct md_ipc_peer_admission){.work={.run=prepare,.complete=prepared},

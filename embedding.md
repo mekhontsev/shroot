@@ -232,7 +232,11 @@ Unix socket owned by the executor UID, not a directory. The provider owns
 authorization and data; see [external FUSE peers](fuse.md) for the wire contract.
 
 The library does not alter its caller's cwd, umask, environment, credentials or
-signal handlers/masks. The application must retain normal child reaping and must
+signal handlers/masks. The first guest program inherits the submitting process's
+umask for both named and path-based launches. Image maintenance and filesystem
+workers use their own mask for storage operations.
+
+The application must retain normal child reaping and must
 not reap library-owned children through another `waitpid` owner. Submission
 rejects `SIGCHLD=SIG_IGN` and `SA_NOCLDWAIT` instead of changing those settings.
 

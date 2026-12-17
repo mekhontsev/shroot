@@ -3,6 +3,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_capacity.h"
+#include "test_fd_flags.h"
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/kcmp.h>
@@ -23,6 +25,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/signalfd.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
@@ -39,6 +42,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include "syscall_catalog.h"
+#include "test_leader_exit.h"
 
 static volatile sig_atomic_t seen, cookie;
 static unsigned char stack[65536];
@@ -145,8 +149,8 @@ static int accept_calls(void) {
                     int accepted=syscall(SYS_accept,server,target,&size,~0UL);
                     if (output==2) assert(accepted==-1 && errno==EFAULT);
                     else {
-                        assert(accepted>=0 && !(fcntl(accepted,F_GETFD)&FD_CLOEXEC)
-                            && !(fcntl(accepted,F_GETFL)&O_NONBLOCK));
+                        assert(accepted>=0 && fcntl(accepted,F_GETFD)==0
+                            && !(md_test_status_flags(accepted)&O_NONBLOCK));
                         if (output) assert(peer.sun_family==AF_UNIX && size==offsetof(struct sockaddr_un,sun_path));
                         assert(write(client,"a",1)==1);
                         char value; assert(read(accepted,&value,1)==1 && value=='a');
@@ -1023,6 +1027,26 @@ static void listener_signal(int signal) {
     assert(signal==SIGUSR1);
     char byte=1; assert(write(listener_signal_fd,&byte,1)==1);
 }
+static void check_received_queue(int fd) {
+    struct epoll_event event;
+    int count=epoll_wait(fd,&event,1,0);
+    assert(count==1 && event.data.u64==73 && (event.events&EPOLLERR));
+    assert(!epoll_wait(fd,&event,1,0));
+}
+struct listener_peer { int socket,done; };
+static int listener_table_peer(void *context) {
+    struct listener_peer *peer=context;
+    int fd;
+    assert(read(peer->socket,&fd,sizeof(fd))==sizeof(fd));
+    check_received_queue(fd);
+    assert(!sethostname("listener-peer",13));
+    assert(write(peer->socket,"x",1)==1);
+    uint64_t one;
+    assert(read(peer->done,&one,sizeof(one))==sizeof(one) && one==1);
+    return 0;
+}
+enum { LISTENER_QUEUE_SEND=23, LISTENER_QUEUE_FIXED, LISTENER_QUEUE_SHARED, LISTENER_QUEUE_SHARED_FIXED,
+    LISTENER_QUEUE_SHARED_SEND, LISTENER_READONLY };
 static int listener_transfer(int mode) {
     pid_t parent=getpid();
     const char *target="/tmp/listener-mount";
@@ -1031,8 +1055,14 @@ static int listener_transfer(int mode) {
     int restarting=mode==8 || mode==10 || mode==21;
     int stat_call=mode==4 || mode==20 || mode==21;
     int last_slot=mode==22;
-    int adding=(mode>=11 && mode<=17) || last_slot, fixed=mode==13 || mode==14 || mode==16;
-    int send=mode==11 || mode==14 || mode==15 || mode==16 || last_slot, protected=mode>=15 && mode<=17;
+    int shared=mode==LISTENER_QUEUE_SHARED || mode==LISTENER_QUEUE_SHARED_FIXED || mode==LISTENER_QUEUE_SHARED_SEND;
+    int queue=shared || mode==LISTENER_QUEUE_SEND || mode==LISTENER_QUEUE_FIXED;
+    int readonly=mode==LISTENER_READONLY;
+    int adding=(mode>=11 && mode<=17) || last_slot || queue || readonly;
+    int fixed=mode==13 || mode==14 || mode==16 || mode==LISTENER_QUEUE_FIXED || mode==LISTENER_QUEUE_SHARED_FIXED;
+    int send=mode==11 || mode==14 || mode==15 || mode==16 || last_slot || readonly
+        || mode==LISTENER_QUEUE_SEND || mode==LISTENER_QUEUE_SHARED_SEND;
+    int protected=mode>=15 && mode<=17;
     int multiple=adding && !send;
     int cold=mode==5 || mode==6 || mode==9 || mode==10;
     if (cold) assert(!mkdir(target,0700) || errno==EEXIST);
@@ -1070,11 +1100,20 @@ static int listener_transfer(int mode) {
         *header=(struct cmsghdr){.cmsg_len=CMSG_LEN(sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
         memcpy(CMSG_DATA(header),&fd,sizeof(fd));
         assert(sendmsg(sockets[1],&message,MSG_NOSIGNAL)==1); close(fd);
+        pid_t holder=-1;
+        struct listener_peer peer={.socket=sockets[1]};
+        if (shared) {
+            peer.done=eventfd(0,EFD_CLOEXEC); assert(peer.done>=0);
+            char *stack=malloc(65536); assert(stack);
+            holder=clone(listener_table_peer,stack+65536,CLONE_FILES|SIGCHLD,&peer);
+            assert(holder>0);
+            free(stack);
+        }
         if (cancel_queued) {
             assert(syscall(SYS_getppid)==-1 && errno==EINTR);
             assert(write(sockets[1],&byte,1)==1 && read(sockets[1],&byte,1)==1);
         }
-        if (!multiple) close(sockets[1]);
+        if (!multiple && !shared) close(sockets[1]);
         if (mode==18) {
             execl("/proc/self/exe","policy","listener-exec-child",NULL);
             perror("listener exec"); _exit(1);
@@ -1084,11 +1123,9 @@ static int listener_transfer(int mode) {
         if (last_slot) {
             assert(!getrlimit(RLIMIT_NOFILE,&original));
             struct rlimit limit=original;
-            if (limit.rlim_cur>64) limit.rlim_cur=64;
+            if (limit.rlim_cur>MD_TEST_FD_LIMIT) limit.rlim_cur=MD_TEST_FD_LIMIT;
             assert(!setrlimit(RLIMIT_NOFILE,&limit));
-            int next;
-            while ((next=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) last=next;
-            assert(errno==EMFILE && last>=0 && !close(last));
+            last=md_test_fd_fill_child(STDERR_FILENO,1);
         }
         struct stat metadata;
         long result=stat_call ? syscall(SYS_newfstatat,AT_FDCWD,"/bin/sh",&metadata,0)
@@ -1099,6 +1136,14 @@ static int listener_transfer(int mode) {
         if (result!=expected || (expected_error && errno!=expected_error))
             fprintf(stderr,"notification result: mode=%d value=%ld expected=%ld errno=%d (%s)\n",mode,result,expected,errno,strerror(errno));
         assert(result==expected && (!expected_error || cold || errno==expected_error));
+        if (shared) {
+            uint64_t one=1;
+            assert(write(peer.done,&one,sizeof(one))==sizeof(one));
+            int status;
+            assert(waitpid(holder,&status,0)==holder && WIFEXITED(status) && !WEXITSTATUS(status));
+            assert(!close(peer.done));
+            if (!multiple) assert(!close(sockets[1]));
+        }
         if (adding) {
             if (last_slot) {
                 assert(result==last && fcntl(last,F_GETFD)==FD_CLOEXEC);
@@ -1112,9 +1157,17 @@ static int listener_transfer(int mode) {
                 assert(write(sockets[1],"x",1)==1 && recv(slots[1],&byte,1,MSG_DONTWAIT)==1 && byte=='x');
                 assert(!close(slots[1]) && !close(sockets[1]));
             }
-            assert(result>=0 && (fcntl((int)result,F_GETFD)&FD_CLOEXEC));
-            assert(!fstat((int)result,&metadata) && metadata.st_uid==123 && metadata.st_gid==456);
-            char bytes[2]; assert(read((int)result,bytes,sizeof(bytes))==sizeof(bytes) && !memcmp(bytes,"cd",2));
+            assert(result>=0 && fcntl((int)result,F_GETFD)==FD_CLOEXEC);
+            if (queue) {
+                check_received_queue((int)result);
+            } else {
+                assert(!fstat((int)result,&metadata));
+                if (readonly) {
+                    assert(metadata.st_size==6 && (fcntl((int)result,F_GETFL)&O_ACCMODE)==O_RDONLY);
+                    assert(write((int)result,"x",1)<0 && errno==EBADF);
+                } else assert(metadata.st_uid==123 && metadata.st_gid==456);
+                char bytes[2]; assert(read((int)result,bytes,sizeof(bytes))==sizeof(bytes) && !memcmp(bytes,"cd",2));
+            }
             assert(!close((int)result));
         }
         if (mode==4 || mode==21) assert(S_ISREG(metadata.st_mode));
@@ -1137,7 +1190,7 @@ static int listener_transfer(int mode) {
     assert(header && header->cmsg_level==SOL_SOCKET && header->cmsg_type==SCM_RIGHTS
         && header->cmsg_len==CMSG_LEN(sizeof(int)));
     int received; memcpy(&received,CMSG_DATA(header),sizeof(received));
-    assert(fcntl(received,F_GETFD)&FD_CLOEXEC);
+    assert(fcntl(received,F_GETFD)==FD_CLOEXEC);
     int listener=dup(received); assert(listener>=0); close(received);
     struct seccomp_notif notification={0};
     if (cancel_queued) {
@@ -1150,7 +1203,7 @@ static int listener_transfer(int mode) {
         assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&notification)<0 && errno==ENOENT);
         assert(!notification.id && write(sockets[0],&byte,1)==1);
     }
-    if (!multiple) close(sockets[0]);
+    if (!multiple && !shared) close(sockets[0]);
     int received_result=ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&notification);
     if (received_result) fprintf(stderr,"notification receive: value=%d errno=%d (%s)\n",received_result,errno,strerror(errno));
     assert(!received_result);
@@ -1171,7 +1224,7 @@ static int listener_transfer(int mode) {
         int fd=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(fd>=0);
         struct seccomp_notif_addfd add={.id=notification.id,.srcfd=(unsigned)fd,.flags=SECCOMP_ADDFD_FLAG_SEND};
         assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add)==-1 && errno==ENOENT);
-        assert(fcntl(fd,F_GETFD)&FD_CLOEXEC);
+        assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
         assert(!close(fd) && !close(listener) && !close(signal_pipe[0]));
         puts("PASS listener target death: stale ADDFD rejected without consuming source");
         return 0;
@@ -1190,22 +1243,44 @@ static int listener_transfer(int mode) {
     struct seccomp_notif_resp reply={.id=notification.id,.val=713};
     if (mode==1 || stat_call || mode==6) { reply.val=0; reply.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE; }
     if (mode==2) { reply.val=0; reply.error=-EACCES; }
-    int source=-1;
+    int source=-1,watched=-1;
     if (adding) {
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
-        source=open("/tmp/listener-addfd",O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600);
-        if (source<0) perror("ADDFD source open");
-        assert(source>=0);
-        int owned=fchown(source,123,456);
-        if (owned) perror("ADDFD source ownership");
-        assert(!owned);
-        assert(write(source,"abcdef",6)==6 && lseek(source,2,SEEK_SET)==2);
+        if (queue) {
+            /* A post-fork queue has never been observed in the receiver. */
+            source=epoll_create1(EPOLL_CLOEXEC);
+            watched=open("/proc/sys/kernel/hostname",O_RDONLY|O_CLOEXEC);
+            struct epoll_event event={.data.u64=73};
+            assert(source>=0 && watched>=0 && !epoll_ctl(source,EPOLL_CTL_ADD,watched,&event));
+            assert(!sethostname("listener",8));
+        } else if (readonly) {
+            int backing=syscall(SYS_memfd_create,"listener-source",MFD_CLOEXEC|MFD_ALLOW_SEALING);
+            assert(backing>=0 && write(backing,"abcdef",6)==6);
+            char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",backing);
+            source=open(path,O_RDONLY|O_CLOEXEC);
+            assert(source>=0 && lseek(source,2,SEEK_SET)==2);
+            assert(lseek(backing,0,SEEK_CUR)==6 && !close(backing));
+        } else {
+            source=open("/tmp/listener-addfd",O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600);
+            if (source<0) perror("ADDFD source open");
+            assert(source>=0);
+            int owned=fchown(source,123,456);
+            if (owned) perror("ADDFD source ownership");
+            assert(!owned);
+            assert(write(source,"abcdef",6)==6 && lseek(source,2,SEEK_SET)==2);
+        }
         struct seccomp_notif_addfd add={.id=notification.id,.srcfd=(unsigned)source,.newfd_flags=O_CLOEXEC,
             .flags=(fixed ? SECCOMP_ADDFD_FLAG_SETFD : 0)|(send ? SECCOMP_ADDFD_FLAG_SEND : 0),
             .newfd=fixed ? 42 : 0};
         int transferred=ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add);
         if (transferred<0) fprintf(stderr,"ADDFD mode=%d errno=%d (%s)\n",mode,errno,strerror(errno));
         assert(transferred>=0 && (!fixed || transferred==42));
+        if (shared) {
+            /* With split delivery the peer uses the slot before the reply. */
+            assert(write(sockets[0],&transferred,sizeof(transferred))==sizeof(transferred));
+            assert(read(sockets[0],&byte,1)==1 && byte=='x');
+            if (!multiple) assert(!close(sockets[0]));
+        }
         if (send) assert(ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&notification.id)==-1 && errno==ENOENT);
         else {
             assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&notification.id));
@@ -1224,7 +1299,8 @@ static int listener_transfer(int mode) {
     if (mode!=3 && (!interrupted || restarting) && !send) assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply));
     close(listener);
     int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
-    if (adding) assert(lseek(source,0,SEEK_CUR)==4 && !close(source));
+    if (queue) assert(!close(watched) && !close(source));
+    else if (adding) assert(lseek(source,0,SEEK_CUR)==4 && !close(source));
     printf("PASS listener mode=%d: FD zero, SCM_RIGHTS, sender close, dup and original-call response\n",mode);
     return 0;
 }
@@ -1544,7 +1620,7 @@ static int signal_descriptors(int filtered) {
     assert(read(fd,info,128)==-1 && errno==EAGAIN);
     sigset_t only; sigemptyset(&only); sigaddset(&only,SIGUSR1);
     assert(signalfd(fd,&only,0)==fd);
-    assert(fcntl(fd,F_GETFL)&O_NONBLOCK);
+    assert(md_test_status_flags(fd)&O_NONBLOCK);
     assert(!raise(SIGSYS));
     assert(read(fd,info,128)==-1 && errno==EAGAIN);
     assert(signalfd(fd,&set,0)==fd);
@@ -1665,11 +1741,22 @@ static int signal_epoll_fault(int filtered) {
     alarm(30);
     sigset_t set; sigemptyset(&set); sigaddset(&set,SIGSYS); sigaddset(&set,SIGUSR1);
     assert(!sigprocmask(SIG_BLOCK,&set,NULL));
-    int fd=signalfd(-1,&set,SFD_NONBLOCK|SFD_CLOEXEC),q=epoll_create1(EPOLL_CLOEXEC);
+    sigset_t initial=set;
+    sigdelset(&initial,SIGSYS);
+    int fd=signalfd(-1,&initial,SFD_NONBLOCK|SFD_CLOEXEC),q=epoll_create1(EPOLL_CLOEXEC);
     assert(fd>=0 && q>=0);
     void *bad=mmap(NULL,4096,PROT_READ,MAP_PRIVATE|MAP_ANONYMOUS,-1,0); assert(bad!=MAP_FAILED);
     struct epoll_event add={.events=EPOLLIN,.data.u64=19},event;
-    assert(!epoll_ctl(q,EPOLL_CTL_ADD,fd,&add));
+    int added=epoll_ctl(q,EPOLL_CTL_ADD,fd,&add);
+    if (added) fprintf(stderr,"signalfd epoll add q=%d fd=%d errno=%d\n",q,fd,errno);
+    assert(!added);
+    /* A cold local queue must follow later mask updates through any alias. */
+    int alias=dup(fd); assert(alias>=0);
+    assert(signalfd(alias,&set,0)==alias && !close(alias));
+    assert(!raise(SIGSYS));
+    assert(epoll_wait(q,&event,1,0)==1 && event.data.u64==19);
+    struct signalfd_siginfo first;
+    assert(read(fd,&first,sizeof(first))==sizeof(first) && first.ssi_signo==SIGSYS);
     if (filtered) {
         struct sock_filter rules[]={
             BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
@@ -1746,6 +1833,34 @@ static int signal_epoll_domains(int after_exec) {
     assert(0); return 1;
 }
 enum { SIGNAL_WAITERS=48 };
+static int signal_wide_deadline(void) {
+    enum { COUNT=1031 };
+    sigset_t set; sigemptyset(&set); sigaddset(&set,SIGSYS);
+    assert(!sigprocmask(SIG_BLOCK,&set,NULL));
+    int fd=signalfd(-1,&set,SFD_CLOEXEC);
+    assert(fd>=0);
+    int high=fcntl(fd,F_DUPFD_CLOEXEC,513); assert(high>=513 && high<FD_SETSIZE);
+    struct pollfd *items=calloc(COUNT,sizeof(*items)); assert(items);
+    for (unsigned i=0;i<COUNT-1;++i) items[i].fd=-1;
+    items[COUNT-1]=(struct pollfd){.fd=fd,.events=POLLIN};
+    uint64_t mask=UINT64_C(1)<<(SIGSYS-1);
+    struct { const uint64_t *mask; size_t size; } signal={&mask,sizeof(mask)};
+    for (int select=1;select>=0;--select) for (int pass=0;pass<2;++pass) {
+        fd_set read; FD_ZERO(&read); FD_SET(high,&read);
+        struct timespec start,end,timeout={0,40000000};
+        assert(!clock_gettime(CLOCK_MONOTONIC,&start));
+        long result=select ? syscall(SYS_pselect6,high+1,&read,NULL,NULL,&timeout,&signal)
+            : syscall(SYS_ppoll,items,COUNT,&timeout,&mask,sizeof(mask));
+        assert(!clock_gettime(CLOCK_MONOTONIC,&end));
+        assert(!result && !timeout.tv_sec && !timeout.tv_nsec);
+        assert((end.tv_sec-start.tv_sec)*INT64_C(1000000000)+end.tv_nsec-start.tv_nsec>=40000000);
+        if (select) assert(!FD_ISSET(high,&read));
+        else assert(!items[COUNT-1].revents);
+    }
+    free(items); close(high); close(fd);
+    puts("PASS wide poll and select: cold and reused storage retain the raw timeout contract");
+    return 0;
+}
 static _Atomic int pressure_stage,pressure_workers[SIGNAL_WAITERS];
 static void signal_pressure_timeout(int signal) {
     (void)signal;
@@ -1757,7 +1872,9 @@ static void signal_pressure_timeout(int signal) {
     written=write(STDERR_FILENO,"\n",1); (void)written;
     _exit(124);
 }
-struct waiting_signal { int descriptor,ready,filtered,synchronized,index; };
+enum pressure_wait { PRESSURE_MIXED, PRESSURE_EPOLL, PRESSURE_POLL, PRESSURE_SELECT,
+    PRESSURE_WIDE_POLL, PRESSURE_WIDE_SELECT };
+struct waiting_signal { int descriptor,ready,filtered,synchronized,index,wake; enum pressure_wait wait; };
 static void *signal_waiter(void *context) {
     struct waiting_signal *w=context;
     atomic_store(&pressure_workers[w->index],'c');
@@ -1765,7 +1882,7 @@ static void *signal_waiter(void *context) {
     int fd=w->descriptor ? signalfd(-1,&set,SFD_CLOEXEC) : -1;
     if (w->descriptor) assert(fd>=0);
     int q=-1;
-    if (w->descriptor==2) {
+    if (w->wait==PRESSURE_EPOLL) {
         q=epoll_create1(EPOLL_CLOEXEC); assert(q>=0);
         struct epoll_event event={.events=EPOLLIN|EPOLLONESHOT,.data.u64=91};
         assert(!epoll_ctl(q,EPOLL_CTL_ADD,fd,&event));
@@ -1783,11 +1900,46 @@ static void *signal_waiter(void *context) {
     }
     atomic_store(&pressure_workers[w->index],'w');
     assert(write(w->ready,"r",1)==1);
+    if (w->wake>=0) {
+        /* Observe a native result first, with an unready logical descriptor
+         * in the same vector. The parent keeps the native FD level-ready. */
+        if (w->wait==PRESSURE_WIDE_POLL) {
+            enum { COUNT=1031 };
+            struct pollfd *items=calloc(COUNT,sizeof(*items)); assert(items);
+            for (unsigned i=1;i<COUNT-1;++i) items[i].fd=-1;
+            items[0]=(struct pollfd){.fd=fd,.events=POLLIN};
+            items[COUNT-1]=(struct pollfd){.fd=w->wake,.events=POLLIN};
+            assert(ppoll(items,COUNT,NULL,&set)==1);
+            for (unsigned i=0;i<COUNT-1;++i) assert(!items[i].revents);
+            assert(items[COUNT-1].revents==POLLIN);
+            free(items);
+        } else if (w->wait==PRESSURE_POLL) {
+            struct pollfd pair[]={{.fd=fd,.events=POLLIN},{.fd=w->wake,.events=POLLIN}};
+            assert(ppoll(pair,2,NULL,&set)==1 && !pair[0].revents && pair[1].revents==POLLIN);
+        } else {
+            fd_set reads;
+            assert(fd<FD_SETSIZE && w->wake<FD_SETSIZE);
+            FD_ZERO(&reads); FD_SET(fd,&reads); FD_SET(w->wake,&reads);
+            assert(pselect((fd>w->wake ? fd : w->wake)+1,&reads,NULL,NULL,NULL,&set)==1);
+            assert(!FD_ISSET(fd,&reads) && FD_ISSET(w->wake,&reads));
+        }
+        assert(write(w->ready,"n",1)==1);
+    }
     if (w->descriptor) {
         if (q>=0) {
             atomic_store(&pressure_workers[w->index],'e');
             struct epoll_event event;
             assert(syscall(SYS_epoll_pwait2,q,&event,1,NULL,&set,8)==1 && event.data.u64==91);
+        } else if (w->wait==PRESSURE_POLL || w->wait==PRESSURE_WIDE_POLL) {
+            atomic_store(&pressure_workers[w->index],'p');
+            struct pollfd item={.fd=fd,.events=POLLIN};
+            assert(ppoll(&item,1,NULL,&set)==1 && item.revents==POLLIN);
+        } else if (w->wait==PRESSURE_SELECT || w->wait==PRESSURE_WIDE_SELECT) {
+            atomic_store(&pressure_workers[w->index],'s');
+            fd_set reads;
+            assert(fd<FD_SETSIZE);
+            FD_ZERO(&reads); FD_SET(fd,&reads);
+            assert(pselect(fd+1,&reads,NULL,NULL,NULL,&set)==1 && FD_ISSET(fd,&reads));
         }
         struct signalfd_siginfo info;
         atomic_store(&pressure_workers[w->index],'r');
@@ -1804,7 +1956,7 @@ static void *signal_waiter(void *context) {
     atomic_store(&pressure_workers[w->index],'d');
     return NULL;
 }
-static int signal_wait_pressure(int filtered,int epoll,int synchronized) {
+static int signal_wait_pressure(int filtered,enum pressure_wait wait,int synchronized) {
     struct sigaction timeout={.sa_handler=signal_pressure_timeout};
     assert(!sigaction(SIGALRM,&timeout,NULL));
     atomic_store(&pressure_stage,'c');
@@ -1815,11 +1967,23 @@ static int signal_wait_pressure(int filtered,int epoll,int synchronized) {
     enum { COUNT=SIGNAL_WAITERS };
     pthread_t workers[COUNT]; struct waiting_signal waiters[COUNT];
     int ready[2]; assert(!pipe(ready));
+    int wake=-1;
+    if (wait!=PRESSURE_MIXED && wait!=PRESSURE_EPOLL) {
+        wake=eventfd(0,EFD_CLOEXEC); assert(wake>=0);
+        if (wait==PRESSURE_WIDE_SELECT) {
+            int high=fcntl(wake,F_DUPFD_CLOEXEC,513); assert(high>=513 && high<FD_SETSIZE);
+            close(wake); wake=high;
+        }
+    }
     for (unsigned i=0;i<COUNT;++i) {
-        waiters[i]=(struct waiting_signal){.descriptor=epoll ? 2 : i%2,.ready=ready[1],
+        waiters[i]=(struct waiting_signal){.descriptor=wait!=PRESSURE_MIXED || i%2,.wait=wait,.wake=wake,.ready=ready[1],
             .filtered=filtered,.synchronized=synchronized,.index=(int)i};
         assert(!pthread_create(workers+i,NULL,signal_waiter,waiters+i));
         char byte; assert(read(ready[0],&byte,1)==1);
+    }
+    if (wake>=0) {
+        assert(!eventfd_write(wake,1));
+        for (unsigned i=0;i<COUNT;++i) { char byte; assert(read(ready[0],&byte,1)==1 && byte=='n'); }
     }
     if (synchronized) {
         atomic_store(&pressure_stage,'f');
@@ -1838,6 +2002,7 @@ static int signal_wait_pressure(int filtered,int epoll,int synchronized) {
     for (unsigned i=0;i<COUNT;++i) assert(!pthread_kill(workers[i],SIGSYS));
     atomic_store(&pressure_stage,'j');
     for (unsigned i=0;i<COUNT;++i) assert(!pthread_join(workers[i],NULL));
+    if (wake>=0) close(wake);
     close(ready[0]); close(ready[1]); alarm(0);
     puts("PASS concurrent signal waits: 48 readers, unrelated file progress and targeted wakeups");
     return 0;
@@ -1981,6 +2146,33 @@ static int protected_creation(void) {
     assert(!unlink(fifo) && !prctl(PR_GET_DUMPABLE));
     puts("PASS protected creation: live umask, resource publication, fork and FIFO");
     return 0;
+}
+struct retired_group { int pipe[2]; pthread_t peer; };
+static void *sync_survivor(void *arg) {
+    struct retired_group *group=arg;
+    assert(syscall(SYS_getppid)>=0);
+    wait_leader_exit();
+    filter_call_flags(SYS_getppid,SECCOMP_RET_ERRNO|EBUSY,SECCOMP_FILTER_FLAG_TSYNC);
+    assert(syscall(SYS_getppid)==-1 && errno==EBUSY);
+    assert(write(group->pipe[1],"x",1)==1);
+    assert(!pthread_join(group->peer,NULL));
+    close(group->pipe[0]); close(group->pipe[1]);
+    puts("PASS TSYNC after leader exit: installer and surviving peer share policy");
+    return NULL;
+}
+static void *sync_peer_after_exit(void *arg) {
+    struct retired_group *group=arg;
+    char byte;
+    assert(read(group->pipe[0],&byte,1)==1 && byte=='x');
+    assert(syscall(SYS_getppid)==-1 && errno==EBUSY);
+    return NULL;
+}
+static int sync_after_exit(void) {
+    static struct retired_group group;
+    assert(!pipe(group.pipe));
+    assert(!pthread_create(&group.peer,NULL,sync_peer_after_exit,&group));
+    pthread_t thread; assert(!pthread_create(&thread,NULL,sync_survivor,&group));
+    pthread_exit(NULL);
 }
 struct sync_test { atomic_int running,ready; atomic_uint calls; int pipe[2],forking; };
 static void *sync_worker(void *arg) {
@@ -2316,17 +2508,23 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "signal-epoll-fault")) return signal_epoll_fault(0);
     if (!strcmp(argv[1], "signal-epoll-fault-filtered")) return signal_epoll_fault(1);
     if (!strcmp(argv[1], "signal-epoll-exec")) return signal_epoll_domains(1);
-    if (!strcmp(argv[1], "signal-wait-pressure")) return signal_wait_pressure(0,0,0);
-    if (!strcmp(argv[1], "signal-wait-pressure-filtered")) return signal_wait_pressure(1,0,0);
-    if (!strcmp(argv[1], "signal-wait-tsync")) return signal_wait_pressure(0,0,1);
-    if (!strcmp(argv[1], "signal-epoll-pressure")) return signal_wait_pressure(0,1,0);
-    if (!strcmp(argv[1], "signal-epoll-pressure-filtered")) return signal_wait_pressure(1,1,0);
-    if (!strcmp(argv[1], "signal-epoll-tsync")) return signal_wait_pressure(0,1,1);
+    if (!strcmp(argv[1], "signal-wait-pressure")) return signal_wait_pressure(0,PRESSURE_MIXED,0);
+    if (!strcmp(argv[1], "signal-wait-pressure-filtered")) return signal_wait_pressure(1,PRESSURE_MIXED,0);
+    if (!strcmp(argv[1], "signal-wait-tsync")) return signal_wait_pressure(0,PRESSURE_MIXED,1);
+    if (!strcmp(argv[1], "signal-epoll-pressure")) return signal_wait_pressure(0,PRESSURE_EPOLL,0);
+    if (!strcmp(argv[1], "signal-epoll-pressure-filtered")) return signal_wait_pressure(1,PRESSURE_EPOLL,0);
+    if (!strcmp(argv[1], "signal-epoll-tsync")) return signal_wait_pressure(0,PRESSURE_EPOLL,1);
+    if (!strcmp(argv[1], "signal-ppoll-pressure")) return signal_wait_pressure(0,PRESSURE_POLL,0);
+    if (!strcmp(argv[1], "signal-pselect-pressure")) return signal_wait_pressure(0,PRESSURE_SELECT,0);
+    if (!strcmp(argv[1], "signal-ppoll-wide")) return signal_wait_pressure(0,PRESSURE_WIDE_POLL,0);
+    if (!strcmp(argv[1], "signal-pselect-wide")) return signal_wait_pressure(0,PRESSURE_WIDE_SELECT,0);
+    if (!strcmp(argv[1], "signal-wide-deadline")) return signal_wide_deadline();
     if (!strcmp(argv[1], "signal-mask-edges")) return signal_mask_edges();
     if (!strcmp(argv[1], "signal-mask-queries")) return signal_mask_queries();
     if (!strcmp(argv[1], "signal-descriptor-interrupt")) return signal_descriptor_interrupt(0);
     if (!strcmp(argv[1], "signal-descriptor-restart")) return signal_descriptor_interrupt(1);
     if (!strcmp(argv[1], "tsync-cold")) return policy_sync(0);
+    if (!strcmp(argv[1], "tsync-after-exit")) return sync_after_exit();
     if (!strcmp(argv[1], "tsync-cold-fork")) return policy_sync(1);
     if (!strcmp(argv[1], "tsync-notification")) return policy_sync_notification(0);
     if (!strcmp(argv[1], "tsync-notification-native")) return policy_sync_notification(1);
@@ -2353,6 +2551,12 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "listener-cold-restart")) return listener_transfer(10);
     if (!strcmp(argv[1], "listener-addfd-send")) return listener_transfer(11);
     if (!strcmp(argv[1], "listener-addfd-last")) return listener_transfer(22);
+    if (!strcmp(argv[1], "listener-addfd-queue")) return listener_transfer(LISTENER_QUEUE_SEND);
+    if (!strcmp(argv[1], "listener-addfd-readonly")) return listener_transfer(LISTENER_READONLY);
+    if (!strcmp(argv[1], "listener-addfd-queue-fixed")) return listener_transfer(LISTENER_QUEUE_FIXED);
+    if (!strcmp(argv[1], "listener-addfd-queue-shared")) return listener_transfer(LISTENER_QUEUE_SHARED);
+    if (!strcmp(argv[1], "listener-addfd-queue-shared-fixed")) return listener_transfer(LISTENER_QUEUE_SHARED_FIXED);
+    if (!strcmp(argv[1], "listener-addfd-queue-shared-send")) return listener_transfer(LISTENER_QUEUE_SHARED_SEND);
     if (!strcmp(argv[1], "listener-addfd")) return listener_transfer(12);
     if (!strcmp(argv[1], "listener-addfd-fixed")) return listener_transfer(13);
     if (!strcmp(argv[1], "listener-addfd-fixed-send")) return listener_transfer(14);

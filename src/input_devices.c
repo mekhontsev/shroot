@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "event_signal.h"
 #include "input_devices.h"
+#include "input_queue.h"
 #include <errno.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <linux/joystick.h>
 #include <asm/ioctl.h>
@@ -36,33 +38,54 @@ struct md_input_bus {
     void (*output)(void *,const struct md_input_rumble *);
     void *context;
 };
+enum { JOY_QUEUE=512 };
+struct joystick_reader {
+    struct js_event queue[JOY_QUEUE];
+    uint8_t axis_map[ABS_CNT];
+    uint16_t button_map[KEY_CNT-BTN_MISC];
+    unsigned axes,buttons;
+};
+_Static_assert(JOY_QUEUE>=UINT8_MAX+ABS_CNT,"complete joydev initial state");
+_Static_assert(sizeof(struct joystick_reader)<=sizeof(struct input_event)*MD_INPUT_QUEUE,
+    "joydev queue fits evdev storage");
+union input_storage { struct input_event ev[MD_INPUT_QUEUE]; struct joystick_reader js; };
 struct input_reader {
     atomic_uint references;
     struct md_input_bus *bus;
     struct input_device *device;
     struct input_reader *next;
-    int joystick,opened,revoked,signal[2],signaled,dropped;
+    int joystick,revoked,dropped;
     clockid_t clock;
-    unsigned head,count,offered;
+    struct md_input_queue queue;
     uint16_t gain;
-    uint8_t axis_map[ABS_CNT];
-    uint16_t button_map[KEY_CNT-BTN_MISC];
-    unsigned axes,buttons;
-    union { struct input_event ev; struct js_event js; } queue[MD_INPUT_QUEUE];
+    union input_storage storage[];
 };
 static const struct md_control_file_ops operations;
 static atomic_uint_fast64_t next_inode=2;
+const char *md_input_physical_path(unsigned slot,const struct md_input_backend *backend,
+        char buffer[MD_INPUT_PHYSICAL_PATH]) {
+    if (backend && backend->physical_path) return backend->physical_path;
+    snprintf(buffer,MD_INPUT_PHYSICAL_PATH,"shroot/gamepad%u",slot);
+    return buffer;
+}
 static int bit(const uint8_t *bits,unsigned n) { return !!(bits[n/8]&(1U<<(n%8))); }
 static void assign(uint8_t *bits,unsigned n,int value) {
     if (value) bits[n/8]|=1U<<(n%8); else bits[n/8]&=~(1U<<(n%8));
 }
+struct md_input_capabilities md_input_capabilities(const struct md_input_description *d) {
+    struct md_input_capabilities caps={0};
+    assign(caps.events,EV_SYN,1);
+    assign(caps.events,EV_KEY,1);
+    assign(caps.events,EV_ABS,1);
+    if (d->rumble) {
+        assign(caps.events,EV_FF,1);
+        assign(caps.feedback,FF_RUMBLE,1);
+        assign(caps.feedback,FF_GAIN,1);
+    }
+    return caps;
+}
 static void wake(struct md_input_bus *bus) {
     if (bus->wake>=0) md_event_signal(bus->wake);
-}
-static void signal_reader(struct input_reader *r) {
-    if (r->signaled || !r->opened) return;
-    char value=1;
-    if (send(r->signal[1],&value,1,MSG_DONTWAIT|MSG_NOSIGNAL)==1) r->signaled=1;
 }
 static void stop_effect(struct input_reader *r,unsigned id) {
     if (r->device->backend.output) {
@@ -72,6 +95,18 @@ static void stop_effect(struct input_reader *r,unsigned id) {
         struct md_input_rumble stop={.device=r->device->slot,.effect=id};
         r->bus->output(r->bus->context,&stop);
     }
+}
+static void release_effects(struct input_device *d,const struct input_reader *owner) {
+    for (unsigned i=0;i<d->effect_count;++i) {
+        struct input_reader *r=d->effects[i].owner;
+        if (!r || (owner && owner!=r)) continue;
+        stop_effect(r,i);
+        memset(&d->effects[i],0,sizeof(d->effects[i]));
+    }
+}
+static void disconnect_reader(struct input_reader *r) {
+    shutdown(r->queue.fd[0],SHUT_RDWR);
+    shutdown(r->queue.fd[1],SHUT_RDWR);
 }
 static void device_release(struct input_device *d) {
     if (!--d->references) { if (d->backend.release) d->backend.release(d->backend.context); free(d); }
@@ -127,12 +162,8 @@ static void remove_locked(struct md_input_bus *bus,unsigned slot) {
     struct input_device *d=bus->devices[slot];
     if (!d) return;
     d->connected=0; d->grab=NULL;
-    for (struct input_reader *r=d->readers;r;r=r->next) {
-        for (unsigned i=0;i<MD_INPUT_EFFECTS;++i) if (d->effects[i].owner==r) stop_effect(r,i);
-        shutdown(r->signal[0],SHUT_RDWR);
-        shutdown(r->signal[1],SHUT_RDWR);
-    }
-    memset(d->effects,0,sizeof(d->effects));
+    release_effects(d,NULL);
+    for (struct input_reader *r=d->readers;r;r=r->next) disconnect_reader(r);
     bus->devices[slot]=NULL; device_release(d);
 }
 int md_input_remove(struct md_input_bus *bus,unsigned slot) {
@@ -142,13 +173,19 @@ int md_input_remove(struct md_input_bus *bus,unsigned slot) {
     if (!error) remove_locked(bus,slot);
     pthread_mutex_unlock(&bus->lock); wake(bus); return error;
 }
-void md_input_disconnect(struct md_input_bus *bus) {
-    if (!bus) return;
+uint64_t md_input_disconnect(struct md_input_bus *bus) {
+    _Static_assert(MD_INPUT_DEVICES<=64,"disconnect mask covers every input slot");
+    if (!bus) return 0;
+    uint64_t removed=0;
     pthread_mutex_lock(&bus->lock);
     bus->closed=1;
-    for (unsigned i=0;i<MD_INPUT_DEVICES;++i) remove_locked(bus,i);
+    for (unsigned i=0;i<MD_INPUT_DEVICES;++i) if (bus->devices[i]) {
+        removed|=UINT64_C(1)<<i;
+        remove_locked(bus,i);
+    }
     bus->output=NULL; bus->context=NULL;
     pthread_mutex_unlock(&bus->lock); wake(bus);
+    return removed;
 }
 int md_input_description(struct md_input_bus *bus,unsigned slot,struct md_input_description *out) {
     if (!bus || slot>=MD_INPUT_DEVICES || !out) return -EINVAL;
@@ -167,35 +204,38 @@ static int16_t axis_value(const struct input_absinfo *a,int value) {
     return (int16_t)scaled;
 }
 static void queue_js(struct input_reader *r,unsigned type,unsigned number,int value,struct timeval time) {
-    unsigned tail=(r->head+r->count)%MD_INPUT_QUEUE;
-    if (r->count==MD_INPUT_QUEUE) { r->dropped=1; return; }
-    r->queue[tail].js=(struct js_event){.time=(uint32_t)((uint64_t)time.tv_sec*1000+time.tv_usec/1000),
+    struct md_input_queue *q=&r->queue;
+    if (q->count==JOY_QUEUE) { r->dropped=1; return; }
+    unsigned tail=(q->head+q->count)%JOY_QUEUE;
+    r->storage->js.queue[tail]=(struct js_event){.time=(uint32_t)((uint64_t)time.tv_sec*1000+time.tv_usec/1000),
         .type=(uint8_t)type,.number=(uint8_t)number,.value=(int16_t)value};
-    r->count++; signal_reader(r);
+    q->count++; md_input_queue_notify(q,1);
 }
 static void initialize_js(struct input_reader *r) {
     struct input_device *d=r->device;
     struct timeval time=timestamp(CLOCK_MONOTONIC);
-    for (unsigned i=0;i<r->buttons;++i) queue_js(r,JS_EVENT_INIT|JS_EVENT_BUTTON,i,bit(d->keys,r->button_map[i]),time);
-    for (unsigned i=0;i<r->axes;++i) {
-        struct input_absinfo *a=&d->description.abs[r->axis_map[i]];
+    for (unsigned i=0;i<r->storage->js.buttons;++i) queue_js(r,JS_EVENT_INIT|JS_EVENT_BUTTON,i,bit(d->keys,r->storage->js.button_map[i]),time);
+    for (unsigned i=0;i<r->storage->js.axes;++i) {
+        struct input_absinfo *a=&d->description.abs[r->storage->js.axis_map[i]];
         queue_js(r,JS_EVENT_INIT|JS_EVENT_AXIS,i,axis_value(a,a->value),time);
     }
 }
 static void queue_event(struct input_reader *r,struct input_event event) {
     if (r->revoked || (r->device->grab && r->device->grab!=r)) return;
-    event.time=timestamp(r->clock);
     if (r->joystick) {
-        if (event.type==EV_KEY) for (unsigned i=0;i<r->buttons;++i)
-            if (r->button_map[i]==event.code) { queue_js(r,JS_EVENT_BUTTON,i,!!event.value,event.time); break; }
-        if (event.type==EV_ABS) for (unsigned i=0;i<r->axes;++i)
-            if (r->axis_map[i]==event.code) {
-                queue_js(r,JS_EVENT_AXIS,i,axis_value(&r->device->description.abs[event.code],event.value),event.time); break;
+        if (event.type==EV_KEY) for (unsigned i=0;i<r->storage->js.buttons;++i)
+            if (r->storage->js.button_map[i]==event.code) { queue_js(r,JS_EVENT_BUTTON,i,!!event.value,timestamp(r->clock)); break; }
+        if (event.type==EV_ABS) for (unsigned i=0;i<r->storage->js.axes;++i)
+            if (r->storage->js.axis_map[i]==event.code) {
+                queue_js(r,JS_EVENT_AXIS,i,axis_value(&r->device->description.abs[event.code],event.value),timestamp(r->clock)); break;
             }
         return;
     }
-    if (r->count==MD_INPUT_QUEUE || r->dropped) { r->dropped=1; return; }
-    r->queue[(r->head+r->count++)%MD_INPUT_QUEUE].ev=event; signal_reader(r);
+    struct md_input_queue *q=&r->queue;
+    if (q->count==MD_INPUT_QUEUE || r->dropped) { r->dropped=1; return; }
+    event.time=timestamp(r->clock);
+    r->storage->ev[(q->head+q->count++)%MD_INPUT_QUEUE]=event;
+    md_input_queue_notify(q,1);
 }
 static int frame_locked(struct input_device *d,const struct input_event *events,size_t count) {
     for (size_t i=0;i<count;++i) {
@@ -223,10 +263,10 @@ int md_input_frame(struct md_input_bus *bus,unsigned slot,const struct input_eve
     int error=bus->devices[slot] ? frame_locked(bus->devices[slot],events,count) : -ENODEV;
     pthread_mutex_unlock(&bus->lock); if (!error && count) wake(bus); return error;
 }
-void md_input_neutralize(struct md_input_bus *bus) {
+void md_input_neutralize_physical(struct md_input_bus *bus) {
     if (!bus) return;
     pthread_mutex_lock(&bus->lock);
-    for (unsigned i=0;i<MD_INPUT_DEVICES;++i) {
+    for (unsigned i=0;i<MD_INPUT_PHYSICAL;++i) {
         struct input_device *d=bus->devices[i]; if (!d) continue;
         for (unsigned key=0;key<KEY_CNT;++key) if (bit(d->keys,key)) {
             struct input_event event={.type=EV_KEY,.code=(uint16_t)key}; frame_locked(d,&event,1);
@@ -236,7 +276,7 @@ void md_input_neutralize(struct md_input_bus *bus) {
             int center=a->minimum<0 && a->maximum>0 ? 0 : a->minimum;
             if (a->value!=center) { struct input_event event={.type=EV_ABS,.code=(uint16_t)axis,.value=center}; frame_locked(d,&event,1); }
         }
-        for (unsigned id=0;id<MD_INPUT_EFFECTS;++id) if (d->effects[id].owner) stop_effect(d->effects[id].owner,id);
+        for (unsigned id=0;id<d->effect_count;++id) if (d->effects[id].owner) stop_effect(d->effects[id].owner,id);
     }
     pthread_mutex_unlock(&bus->lock); wake(bus);
 }
@@ -250,31 +290,31 @@ static void release(void *context) {
     struct md_input_bus *bus=r->bus;
     pthread_mutex_lock(&bus->lock);
     struct input_device *d=r->device;
-    if (r->opened) {
+    if (r->queue.fd[0]>=0) {
         struct input_reader **p=&d->readers; while (*p && *p!=r) p=&(*p)->next;
         if (*p) *p=r->next;
         if (d->grab==r) d->grab=NULL;
-        for (unsigned i=0;i<MD_INPUT_EFFECTS;++i) if (d->effects[i].owner==r) {
-            stop_effect(r,i); memset(&d->effects[i],0,sizeof(d->effects[i]));
-        }
+        release_effects(d,r);
     }
     device_release(d); pthread_mutex_unlock(&bus->lock);
-    if (r->signal[0]>=0) close(r->signal[0]);
-    if (r->signal[1]>=0) close(r->signal[1]);
+    md_input_queue_close(&r->queue);
     free(r); md_input_bus_release(bus);
 }
-static struct input_reader *reader_new(struct md_input_bus *bus,struct input_device *d,int joystick) {
-    struct input_reader *r=calloc(1,sizeof(*r));
+static struct input_reader *reader_new(struct md_input_bus *bus,struct input_device *d,int joystick,int opened) {
+    struct input_reader *r=calloc(1,sizeof(*r)+(opened ? sizeof(*r->storage) : 0));
     if (!r) return NULL;
-    atomic_init(&r->references,1); r->signal[0]=r->signal[1]=-1;
+    if (md_input_queue_init(&r->queue,opened)) {
+        int error=errno; free(r); errno=error; return NULL;
+    }
+    atomic_init(&r->references,1);
     r->bus=md_input_bus_retain(bus); r->device=d; ++d->references;
-    r->joystick=joystick; r->clock=CLOCK_REALTIME; r->gain=65535;
+    r->joystick=joystick; r->clock=joystick ? CLOCK_MONOTONIC : CLOCK_REALTIME; r->gain=65535;
     return r;
 }
 int md_input_node(struct md_input_bus *bus,unsigned slot,int joystick,struct md_control_file *out) {
     if (!bus || slot>=MD_INPUT_DEVICES || !out) return -EINVAL;
     pthread_mutex_lock(&bus->lock);
-    struct input_reader *r=bus->devices[slot] ? reader_new(bus,bus->devices[slot],joystick) : NULL;
+    struct input_reader *r=bus->devices[slot] ? reader_new(bus,bus->devices[slot],joystick,0) : NULL;
     int error=bus->devices[slot] ? r ? 0 : -ENOMEM : -ENODEV;
     pthread_mutex_unlock(&bus->lock);
     if (!error) *out=(struct md_control_file){&operations,r};
@@ -285,20 +325,21 @@ static void *open_reader(void *context,const struct md_control_opener *opener,in
     struct input_reader *node=context; struct md_input_bus *bus=node->bus;
     if (flags&(O_TRUNC|O_DIRECTORY|O_CREAT)) { errno=EINVAL; return NULL; }
     pthread_mutex_lock(&bus->lock);
-    struct input_reader *r=node->device->connected ? reader_new(bus,node->device,node->joystick) : NULL;
-    int error=!node->device->connected ? ENODEV : !r ? ENOMEM : 0;
+    struct input_reader *r=node->device->connected ? reader_new(bus,node->device,node->joystick,1) : NULL;
+    int error=!node->device->connected ? ENODEV : !r ? errno : 0;
     if (r) {
-        if (socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0,r->signal)) error=errno;
-        else {
-            r->opened=1; r->next=r->device->readers; r->device->readers=r;
-            for (unsigned i=0;i<ABS_CNT;++i) if (bit(r->device->description.axes,i)) r->axis_map[r->axes++]=(uint8_t)i;
-            for (unsigned i=BTN_MISC;i<KEY_CNT && r->buttons<255;++i)
-                if (bit(r->device->description.keys,i)) r->button_map[r->buttons++]=(uint16_t)i;
-            if (r->joystick) initialize_js(r);
+        r->next=r->device->readers; r->device->readers=r;
+        if (r->joystick) {
+            struct joystick_reader *js=&r->storage->js;
+            for (unsigned i=0;i<ABS_CNT;++i)
+                if (bit(r->device->description.axes,i)) js->axis_map[js->axes++]=(uint8_t)i;
+            for (unsigned i=BTN_MISC;i<KEY_CNT && js->buttons<UINT8_MAX;++i)
+                if (bit(r->device->description.keys,i)) js->button_map[js->buttons++]=(uint16_t)i;
+            initialize_js(r);
         }
     }
     pthread_mutex_unlock(&bus->lock);
-    if (error) { if (r) release(r); errno=error; return NULL; }
+    if (error) errno=error;
     return r;
 }
 static int access_node(void *context,const struct md_identity *id,unsigned mode) {
@@ -311,19 +352,19 @@ static int stat_node(void *context,struct stat *st) {
     struct input_reader *r=context;
     memset(st,0,sizeof(*st)); st->st_mode=S_IFCHR|0660; st->st_nlink=1;
     st->st_dev=makedev(0,99); st->st_ino=r->device->inode+(r->joystick ? 1 : 0);
-    st->st_rdev=makedev(13,md_input_minor(r->device->slot,r->joystick)); st->st_blksize=4096;
+    st->st_rdev=makedev(13,md_input_minor(r->device->slot,r->joystick)); st->st_blksize=getpagesize();
     return 0;
 }
 static int descriptor(void *context,int flags) {
     struct input_reader *r=context;
     if (flags&O_PATH) { int fd=open("/dev/null",O_PATH|O_CLOEXEC); return fd<0 ? -errno : fd; }
-    if (!r->opened) return -EBADF;
-    int fd=fcntl(r->signal[0],F_DUPFD_CLOEXEC,3); return fd<0 ? -errno : fd;
+    if (r->queue.fd[0]<0) return -EBADF;
+    int fd=fcntl(r->queue.fd[0],F_DUPFD_CLOEXEC,3); return fd<0 ? -errno : fd;
 }
 static int readable(void *context) {
     struct input_reader *r=context;
     pthread_mutex_lock(&r->bus->lock);
-    int ready=r->count || r->revoked || !r->device->connected;
+    int ready=r->queue.count || r->revoked || !r->device->connected;
     pthread_mutex_unlock(&r->bus->lock); return ready;
 }
 static long read_events(void *context,const struct md_control_actor *actor,void *out,size_t size,int64_t offset) {
@@ -334,28 +375,24 @@ static long read_events(void *context,const struct md_control_actor *actor,void 
     pthread_mutex_lock(&r->bus->lock);
     long result=-EAGAIN;
     if (r->revoked || !r->device->connected) result=-ENODEV;
-    else if (r->count) {
-        unsigned count=(unsigned)(size/unit); if (count>r->count) count=r->count;
-        for (unsigned i=0;i<count;++i) memcpy((char *)out+i*unit,&r->queue[(r->head+i)%MD_INPUT_QUEUE],unit);
-        r->offered=count; result=(long)(count*unit);
-    }
+    else if (r->queue.fd[0]<0) result=-EBADF;
+    else if (r->joystick) result=md_input_queue_read(&r->queue,r->storage->js.queue,JOY_QUEUE,unit,out,size);
+    else result=md_input_queue_read(&r->queue,r->storage->ev,MD_INPUT_QUEUE,unit,out,size);
     pthread_mutex_unlock(&r->bus->lock); return result;
 }
 static void read_commit(void *context,size_t copied) {
     struct input_reader *r=context; size_t unit=r->joystick ? sizeof(struct js_event) : sizeof(struct input_event);
     pthread_mutex_lock(&r->bus->lock);
-    unsigned count=(unsigned)(copied/unit); if (count>r->offered) count=r->offered;
-    r->head=(r->head+count)%MD_INPUT_QUEUE; r->count-=count; r->offered=0;
-    if (r->dropped && r->count<MD_INPUT_QUEUE-2) {
+    unsigned capacity=r->joystick ? JOY_QUEUE : MD_INPUT_QUEUE;
+    md_input_queue_commit(&r->queue,capacity,unit,copied);
+    if (r->dropped && r->queue.count<capacity-2) {
         if (!r->joystick) {
             r->dropped=0;
             queue_event(r,(struct input_event){.type=EV_SYN,.code=SYN_DROPPED});
             queue_event(r,(struct input_event){.type=EV_SYN,.code=SYN_REPORT});
-        } else if (!r->count) { r->dropped=0; initialize_js(r); }
+        } else if (!r->queue.count) { r->dropped=0; initialize_js(r); }
     }
-    if (!r->count && r->signaled) {
-        char value; (void)recv(r->signal[0],&value,1,MSG_DONTWAIT); r->signaled=0;
-    }
+    if (!r->queue.count) md_input_queue_notify(&r->queue,0);
     pthread_mutex_unlock(&r->bus->lock);
 }
 static int ioctl_spec(void *context,unsigned command,struct md_control_ioctl *spec) {
@@ -391,15 +428,16 @@ static long bits_result(void *data,size_t size,const uint8_t *bits,size_t count)
 }
 static long ioctl_locked(struct input_reader *r,unsigned command,unsigned long value,void *data,size_t size) {
     struct input_device *d=r->device; struct md_input_description *desc=&d->description;
+    if (r->queue.fd[0]<0) return -EBADF;
     if (!d->connected || r->revoked) return -ENODEV;
     unsigned n=_IOC_NR(command);
     if (r->joystick) {
         switch (command) {
         case JSIOCGVERSION: *(int *)data=JS_VERSION; return 0;
-        case JSIOCGAXES: *(uint8_t *)data=(uint8_t)r->axes; return 0;
-        case JSIOCGBUTTONS: *(uint8_t *)data=(uint8_t)r->buttons; return 0;
-        case JSIOCGAXMAP: memcpy(data,r->axis_map,sizeof(r->axis_map)); return 0;
-        case JSIOCGBTNMAP: memcpy(data,r->button_map,sizeof(r->button_map)); return 0;
+        case JSIOCGAXES: *(uint8_t *)data=(uint8_t)r->storage->js.axes; return 0;
+        case JSIOCGBUTTONS: *(uint8_t *)data=(uint8_t)r->storage->js.buttons; return 0;
+        case JSIOCGAXMAP: memcpy(data,r->storage->js.axis_map,sizeof(r->storage->js.axis_map)); return 0;
+        case JSIOCGBTNMAP: memcpy(data,r->storage->js.button_map,sizeof(r->storage->js.button_map)); return 0;
         default: return string_result(data,size,desc->name);
         }
     }
@@ -419,10 +457,8 @@ static long ioctl_locked(struct input_reader *r,unsigned command,unsigned long v
     case EVIOCREVOKE:
         if (value) return -EINVAL;
         r->revoked=1; if (d->grab==r) d->grab=NULL;
-        for (unsigned i=0;i<MD_INPUT_EFFECTS;++i) if (d->effects[i].owner==r) {
-            stop_effect(r,i); memset(&d->effects[i],0,sizeof(d->effects[i]));
-        }
-        shutdown(r->signal[0],SHUT_RDWR); shutdown(r->signal[1],SHUT_RDWR);
+        release_effects(d,r);
+        disconnect_reader(r);
         wake(r->bus); return 0;
     case EVIOCSFF: {
         struct ff_effect *e=data;
@@ -440,7 +476,10 @@ static long ioctl_locked(struct input_reader *r,unsigned command,unsigned long v
     default: break;
     }
     if (n==6) return string_result(data,size,desc->name);
-    if (n==7) return string_result(data,size,d->backend.physical_path ? d->backend.physical_path : "shroot/gamepad");
+    if (n==7) {
+        char physical[MD_INPUT_PHYSICAL_PATH];
+        return string_result(data,size,md_input_physical_path(d->slot,&d->backend,physical));
+    }
     if (n==8) return string_result(data,size,"");
     if (n==9) return size<sizeof(uint32_t) ? (long)size : (long)sizeof(uint32_t);
     if (n==0x18) return bits_result(data,size,d->keys,sizeof(d->keys));
@@ -450,12 +489,13 @@ static long ioctl_locked(struct input_reader *r,unsigned command,unsigned long v
         memcpy(data,&desc->abs[axis],size); return 0;
     }
     if (n>=0x20 && n<0x20+EV_CNT) {
-        unsigned type=n-0x20; uint8_t bits[(KEY_CNT+7)/8]={0}; size_t count=0;
-        if (!type) { assign(bits,EV_SYN,1); assign(bits,EV_KEY,1); assign(bits,EV_ABS,1); assign(bits,EV_FF,desc->rumble); count=(EV_CNT+7)/8; }
-        else if (type==EV_KEY) return bits_result(data,size,desc->keys,sizeof(desc->keys));
-        else if (type==EV_ABS) return bits_result(data,size,desc->axes,sizeof(desc->axes));
-        else if (type==EV_FF) { if (desc->rumble) { assign(bits,FF_RUMBLE,1); assign(bits,FF_GAIN,1); } count=(FF_CNT+7)/8; }
-        return bits_result(data,size,bits,count);
+        unsigned type=n-0x20;
+        if (type==EV_KEY) return bits_result(data,size,desc->keys,sizeof(desc->keys));
+        if (type==EV_ABS) return bits_result(data,size,desc->axes,sizeof(desc->axes));
+        struct md_input_capabilities caps=md_input_capabilities(desc);
+        if (!type) return bits_result(data,size,caps.events,sizeof(caps.events));
+        if (type==EV_FF) return bits_result(data,size,caps.feedback,sizeof(caps.feedback));
+        return 0;
     }
     return -ENOTTY;
 }

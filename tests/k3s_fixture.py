@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Shared stock-k3s workload, isolated node lifecycle and staged guest driver."""
+from contextlib import ExitStack
 import hashlib
 from datetime import datetime
 import json
@@ -32,22 +33,27 @@ done
 '''
 
 
-def prepare_node_state(suite, store, created):
-    from init_fixture import GUEST_PATH
+def prepare_node_state(suite, prefix, mounts):
     # Prepare only missing mountpoints before an agent's read-only store bind.
     # Track partial success too; cleanup removes only our own empty directories.
-    result = suite.observe(suite.guest(store, '--user', '0:0', '--env', 'PATH=' + GUEST_PATH) + ['--', '/bin/sh', '-ec',
+    result = suite.observe([*prefix, '--', '/bin/sh', '-ec',
         'for path do\n'
         '  if [ ! -d "$path" ]; then\n'
         '    mkdir -- "$path"\n'
         '    printf "K3S_STATE_DIR %s\\n" "$path"\n'
         '  fi\n'
         'done', 'prepare-state', *NODE_STATE_DIRECTORIES])
-    for line in result['output'].splitlines():
-        if line.startswith('K3S_STATE_DIR '):
-            path = line.removeprefix('K3S_STATE_DIR ')
-            assert path in NODE_STATE_DIRECTORIES, line
-            created.append((store, path))
+    created = []
+    try:
+        for line in result['output'].splitlines():
+            if line.startswith('K3S_STATE_DIR '):
+                path = line.removeprefix('K3S_STATE_DIR ')
+                assert path in NODE_STATE_DIRECTORIES, line
+                created.append(path)
+    finally:
+        if created:
+            mounts.callback(suite.command, [*prefix, '--', '/bin/sh', '-ec', 'exec "$@"',
+                                            'k3s', 'rmdir', *reversed(created)])
     assert result['exitCode'] == 0, result
 
 
@@ -669,11 +675,6 @@ def run(args):
     # Retain the fixture identity across distribution mounts and an agent pivot.
     target = '/md-k3s-' + suite.report['id']
     agent_target = target + '-agent'
-    store = None
-    created = False
-    agent_created = False
-    agent_fixture_created = False
-    created_directories = []
     log = suite.output.with_suffix('.log')
     try:
         environment = suite.installed_environment(args.environment, args.store)
@@ -704,55 +705,46 @@ def run(args):
         def node_prefix(node_store):
             return suite.guest(node_store, '--user', '0:0', '--env', 'PATH=' + GUEST_PATH)
 
-        def node_command(node_store, *arguments):
-            return node_prefix(node_store) + ['--', '/bin/sh', '-ec', 'exec "$@"', 'k3s', *arguments]
-
         prefix = node_prefix(store)
-        suite.command(node_command(store, 'mkdir', target))
-        created = True
         attachments = ['--bind-ro', suite.base, target]
-        if agent_store:
-            if agent_store != store:
-                suite.command(node_command(agent_store, 'mkdir', target))
-                agent_fixture_created = True
-            suite.command(node_command(store, 'mkdir', agent_target))
-            agent_created = True
-            attachments += ['--bind-store-ro', agent_store, agent_target]
-        for node_store in dict.fromkeys([store, *([agent_store] if agent_store else [])]):
-            prepare_node_state(suite, node_store, created_directories)
-        # All service state is private. The outer PID namespace retires shims and
-        # workload descendants even if stock k3s deliberately leaves them running.
-        command = prefix + diagnostic_options(args.diagnostics) + ['--statistics', '--network', args.network,
-            *attachments, '--deadline-seconds', '1200', '--', '/bin/sh', '-ec', 'exec "$@"', 'k3s',
-            *guest_command(target + '/test.py', target + '/k3s', args.backend,
-                           args.nodes, agent_target if agent_store else '', args.restart_checks)]
-        try:
-            print('K3s log: ' + suite.base + '/full.log', flush=True)
-            suite.command(['sh', '-c', shlex.join(command) + ' > ' +
-                           shlex.quote(suite.base + '/full.log') + ' 2>&1'], timeout=1230)
-        finally:
-            suite.download(suite.base + '/full.log', log)
-            output = log.read_text()
-            suite.record_entry(output)
-            suite.kernel_profile.observe(output, required=True)
-            reports = [json.loads(line.removeprefix('K3S_REPORT ')) for line in output.splitlines()
-                       if line.startswith('K3S_REPORT ')]
-            suite.report['cases'] = reports
-        assert len(reports) == 1 and reports[0]['passed'], reports
+        with ExitStack() as mounts:
+            targets = [target]
+            if agent_store:
+                targets.append(agent_target)
+                attachments += ['--bind-store-ro', agent_store, agent_target]
+            mounts.enter_context(suite.guest_directories(prefix, *targets, search_path=True))
+            nodes = [prefix]
+            if agent_store and agent_store != store:
+                agent = node_prefix(agent_store)
+                mounts.enter_context(suite.guest_directories(agent, target, search_path=True))
+                nodes.append(agent)
+            for node in nodes:
+                prepare_node_state(suite, node, mounts)
+            # All service state is private. The outer PID namespace retires shims and
+            # workload descendants even if stock k3s deliberately leaves them running.
+            command = prefix + diagnostic_options(args.diagnostics) + ['--statistics', '--network', args.network,
+                *attachments, '--deadline-seconds', '1200', '--', '/bin/sh', '-ec', 'exec "$@"', 'k3s',
+                *guest_command(target + '/test.py', target + '/k3s', args.backend,
+                               args.nodes, agent_target if agent_store else '', args.restart_checks)]
+            try:
+                print('K3s log: ' + suite.base + '/full.log', flush=True)
+                suite.command(['sh', '-c', shlex.join(command) + ' > ' +
+                               shlex.quote(suite.base + '/full.log') + ' 2>&1'], timeout=1230)
+            finally:
+                suite.download(suite.base + '/full.log', log)
+                output = log.read_text()
+                suite.record_entry(output)
+                suite.kernel_profile.observe(output, required=True)
+                reports = [json.loads(line.removeprefix('K3S_REPORT ')) for line in output.splitlines()
+                           if line.startswith('K3S_REPORT ')]
+                suite.report['cases'] = reports
+            assert len(reports) == 1 and reports[0]['passed'], reports
         suite.report['passed'] = True
     except Exception as error:
         suite.report.update(passed=False, failure=repr(error))
         raise
     finally:
         try:
-            for node_store, directory in reversed(created_directories):
-                suite.command(node_command(node_store, 'rmdir', directory))
-            if created:
-                suite.command(node_command(store, 'rmdir', target))
-            if agent_created:
-                suite.command(node_command(store, 'rmdir', agent_target))
-            if agent_fixture_created:
-                suite.command(node_command(agent_store, 'rmdir', target))
             suite.command(['rm', '-rf', suite.base])
         except Exception as error:
             suite.report.update(passed=False, cleanupFailure=repr(error))

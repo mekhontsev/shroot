@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "fs_wire.h"
+#include "socket_control.h"
 #include "raw.h"
-#include "fd_client.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -65,41 +65,62 @@ long md_fs_send_fds(int socket, const void *data, size_t size, const int *fds, u
 long md_fs_receive(int socket, void *data, size_t size, struct md_fs_rights *rights) {
     return md_fs_receive_fds(socket,data,size,rights->fd,MD_FS_MAX_FDS,&rights->count);
 }
-static long receive_fds(int socket, void *data, size_t size, int *fds, unsigned capacity, unsigned *count, int flags) {
+static long receive_fds(int socket,void *data,size_t size,int *fds,unsigned capacity,
+        unsigned *count,int flags,pid_t *sender) {
     if (!count || capacity>MD_FD_RECEIPT_MAX || (capacity && !fds)) return -EINVAL;
     *count=0;
-    _Alignas(struct cmsghdr) char control[CMSG_SPACE(capacity * sizeof(int))];
-    memset(control,0,sizeof(control));
+    _Alignas(struct cmsghdr) char control[CMSG_SPACE(capacity*sizeof(int))+
+        (sender ? CMSG_SPACE(sizeof(struct ucred)) : 0)];
     struct iovec io = {data, size};
     struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1,
         .msg_control = control, .msg_controllen = sizeof(control)};
     long r = RAW3(recvmsg, socket, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT | flags);
     if (r < 0) return r;
+    if (sender && !r && !msg.msg_controllen) return -EPIPE;
+    pid_t peer=0;
     int invalid = msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC);
     size_t offset = 0; unsigned received=0;
     while (offset + sizeof(struct cmsghdr) <= msg.msg_controllen) {
         struct cmsghdr *c = (struct cmsghdr *)(control + offset);
         if (c->cmsg_len < CMSG_LEN(0) || c->cmsg_len > msg.msg_controllen - offset) { invalid = 1; break; }
         size_t n = c->cmsg_len - CMSG_LEN(0);
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-            if (n % sizeof(int)) invalid = 1;
-            for (size_t i = 0; i < n / sizeof(int); ++i) {
-                int fd; memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(fd));
-                if (received < capacity) fds[received++] = fd;
-                else { RAW1(close, fd); invalid = 1; }
-            }
-        } else invalid = 1;
+        int rights=c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS;
+        if (rights) {
+            if (n%sizeof(int)) invalid=1;
+        } else if (sender && !peer && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_CREDENTIALS
+                && n==sizeof(struct ucred)) {
+            struct ucred cred; memcpy(&cred,CMSG_DATA(c),sizeof(cred));
+            if (cred.pid<=0 || cred.uid!=(uid_t)RAW0(getuid)) invalid=1;
+            peer=cred.pid;
+        } else invalid=1;
+        /* Even a rejected control (notably SCM_PIDFD) can install an FD.
+         * Keep parsing after errors so later rights are also retired. */
+        unsigned installed=md_socket_control_fds(c);
+        for (unsigned i=0;i<installed;++i) {
+            int fd; memcpy(&fd,CMSG_DATA(c)+i*sizeof(int),sizeof(fd));
+            if (rights && received<capacity) fds[received++]=fd;
+            else { RAW1(close,fd); invalid=1; }
+        }
         offset += CMSG_ALIGN(c->cmsg_len);
     }
-    if (invalid) { for (unsigned i=0;i<received;++i) RAW1(close,fds[i]); return -EPROTO; }
+    if (invalid || (sender && !peer)) {
+        for (unsigned i=0;i<received;++i) RAW1(close,fds[i]);
+        return -EPROTO;
+    }
+    if (sender) *sender=peer;
     *count=received;
     return r;
 }
 long md_fs_receive_fds(int socket, void *data, size_t size, int *fds, unsigned capacity, unsigned *count) {
-    return receive_fds(socket,data,size,fds,capacity,count,0);
+    return receive_fds(socket,data,size,fds,capacity,count,0,NULL);
+}
+long md_fs_receive_inputs(int socket,void *data,size_t size,int *fds,unsigned capacity,
+        unsigned *count,pid_t *sender) {
+    if (!sender) return -EINVAL;
+    return receive_fds(socket,data,size,fds,capacity,count,0,sender);
 }
 long md_fs_peek_fds(int socket, void *data, size_t size, int *fds, unsigned capacity, unsigned *count) {
-    return receive_fds(socket,data,size,fds,capacity,count,MSG_PEEK);
+    return receive_fds(socket,data,size,fds,capacity,count,MSG_PEEK,NULL);
 }
 static int transferable_right(int fd) {
     int pair[2];
@@ -133,22 +154,4 @@ int md_fs_rights_transferable(const int *fds,unsigned count) {
         if (result!=MD_RIGHTS_TRANSFERABLE) return result;
     }
     return MD_RIGHTS_TRANSFERABLE;
-}
-long md_fs_receive_receipt(int socket, struct md_fd_receipt *receipt, unsigned capacity,
-        struct md_fs_rights *rights, uint64_t exchange) {
-    rights->count=0;
-    if (!capacity || capacity>MD_FS_MAX_FDS) return -EINVAL;
-    int reset=md_fd_receipt_reset(receipt,capacity);
-    if (reset) return reset;
-    long r=md_fd_control(MD_FD_RECEIVE,exchange,0,0);
-    if (r<0) return r;
-    r=RAW3(recvmsg,socket,&receipt->message,MSG_CMSG_CLOEXEC|MSG_DONTWAIT);
-    long end=md_fd_control(MD_FD_RECEIVED,exchange,0,0);
-    int count=md_fd_receipt_read(receipt,capacity,rights->fd);
-    if (count>=0) rights->count=(unsigned)count;
-    if (end<0 || count<0 || (r>=0 && (r!=1 || receipt->byte!=1
-            || (receipt->message.msg_flags&(MSG_TRUNC|MSG_CTRUNC))))) {
-        md_fs_close_rights(rights); return end<0 ? end : count<0 ? count : -EPROTO;
-    }
-    return r;
 }

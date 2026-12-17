@@ -6,11 +6,14 @@ struct md_provider_tree;
  * owns their carrier identities and does not implement device protocols. */
 int md_device_tree_layout(int upper);
 struct md_provider_tree *md_device_tree_new(int parent,int hide_native_input);
-/* Only the stateless FUSE device template is reconstructible. Live input or
- * open-device authorities remain process-local and are never serialized. */
+/* Complete the launch-private tree before its mount becomes visible. */
+int md_device_tree_populate(struct md_provider_tree *,struct md_control_file render);
+/* Stateless device templates can be reconstructed. Live input or open-device
+ * authorities remain process-local and are never serialized. */
 int md_device_tree_matches(const struct md_provider_tree *);
 int md_device_tree_portable(const struct md_provider_tree *);
 struct md_provider_tree *md_device_tree_import(int upper);
+/* Additional live nodes are local to the launching process. */
 int md_device_tree_publish(struct md_provider_tree *,const char *,struct md_control_file);
 /* Returns 1 removed, 0 absent, or -errno. Existing open descriptions survive. */
 int md_device_tree_remove(struct md_provider_tree *,const char *);

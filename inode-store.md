@@ -62,7 +62,9 @@ then restores public mount order. Policy values live only for that snapshot;
 independent remounts are read afresh on the next export.
 They neither enlarge the IO cache nor add a separately invalidated policy cache.
 
-`inode_db.c` owns transactions, allocation, identities and metadata queries;
+`inode_db.c` owns transactions, allocation and catalogue queries;
+`inode_observation.c` matches descriptors to backing objects and projects
+current physical observations into guest attributes;
 `inode_schema.c` owns creation, format/revision admission, metadata upgrades,
 connection journal policy and rebuildable lookup indexes;
 `inode_path.c` resolves paths and reconstructs directory paths;
@@ -169,8 +171,19 @@ This recovery contract is tested with process death and injected errors, not a
 claim of physical power-loss testing. Concurrent preparation reports busy instead
 of racing another owner. Current WAL/revision stores retain shared admission.
 
-Source paths are resolved once against the owning store at admission, then held
-as directory descriptors with the existing device/inode validation and leases.
+Format 17 stores a catalogue-local volume label, not a promise that the host
+will assign the same `st_dev` after reboot. The original root backing binds
+that label to the mounted filesystem. Exclusive admission records the store
+and objects directory inodes and, where available, the directory birth time.
+Source paths resolve to leased directory descriptors. Rebinding an unknown
+external volume requires corroboration from a retained backing or channel;
+an inode number alone does not establish continuity across filesystems.
+File type and live device/inode checks still protect named backings. Descriptor
+lookups use the existing backing index, including for FDs held across copy-up.
+New source leases become transferable on commit and are released on rollback.
+Image and snapshot finalization retain every source referenced by backing history
+or a channel, and release unused leases only after the deletion commits.
+Renumbering does not rekey object rows, backing history or guest-visible IDs.
 Snapshot copying and staged image publication rebase relative paths before commit.
 Offline library relocation refuses shared sources outside the physical library,
 including symlink escapes, and acquires the catalog and every source/store lifetime
@@ -243,14 +256,18 @@ until their last descriptor or origin releases custody.
 The initial root backing owns that lease for the entire view lifetime; selecting
 an upper directory body does not move it. Validation resolves the retained lease
 through backing history, while collection uses its original scope basename.
-Each view has its own bounded lower-source catalogue. Retiring a view releases
-that catalogue instead of consuming source slots in the persistent instance.
+Each view has its own bounded lower-source catalogue. Creation admits a write
+against the parent and retains the catalogue lease, without duplicating parent
+sources or installing its writable overlay journal. Reconnection instead
+restores the selected view and its sources. Retiring a view releases that
+catalogue instead of consuming source slots in the persistent instance.
 Upper/work reservations share the metadata transaction and retained projection
 lease. A dependent view retains its referenced parent metadata; collection
 retires children before parents. Reconnection and object-ID access preserve the
 selected scope, including after sender closure and queued SCM transfer.
-Collection snapshots upper/work and copy-up dependencies once per writer
-transaction. An indexed leaf queue releases only the deleted child's direct
+Collection skips graph construction if every scope is leased. Otherwise it
+snapshots upper/work and copy-up dependencies once per collection and reuses
+the retirement statements. An indexed leaf queue releases only the deleted child's direct
 parents; a busy leaf keeps its dependencies and is not repeatedly retried.
 The temporary graph is discarded before commit. Ordinary file operations do not
 build it. Scaling tests cover long mixed dependency chains and retained children.
@@ -259,7 +276,10 @@ Overlay whiteout/opaque attributes are transactional metadata, including explici
 tombstones that mask native attributes. Ordinary xattr operations and logical
 ACL/capability attributes execute through the same typed inode operation; backing
 FDs do not escape for a second, detached xattr mutation. Overlay views hide private
-control attributes. Directory attributes come from the selected layer.
+control attributes. First copy-up inherits guest logical attributes but leaves
+upper whiteouts and opacity under the writer's control. Further logical changes
+update the merged entry and its upper in one transaction. Directory attributes
+come from the selected layer.
 Character-device `0:0` whiteouts and regular-file whiteout xattrs use the same
 merge policy. They hide lower names and are not exposed by merged enumeration.
 
@@ -383,7 +403,7 @@ the validated leaf by the metadata owner, not supplied by its caller.
 Promotion changes representation,
 not the guest namespace: the enclosing operation owns its logical events.
 Guest mount/superblock read-only policy is separate from sealed-store admission.
-Exec and watch registration can publish a leaf in a writable backing store even
+Exec can publish a leaf in a writable backing store even
 through a read-only guest view. Ordinary mutations still reject that view with
 `EROFS`; sealed sources and inspection handles never admit publication.
 
@@ -394,8 +414,9 @@ Recovery derives these projections from retained directory ownership, not a
 runtime-only writer callback. Open FDs and Landlock keys keep their original
 scope-qualified identity. No second journal or storage revision is needed.
 
-Hardlinks, mixed native/catalogue rename, pathname-based execution and attached
-file-watch registration promote before consuming catalogue identity.
+Hardlinks, mixed native/catalogue rename and pathname-based execution promote
+before consuming catalogue identity. A [file watch](watches.md) follows the
+same identity across promotion without requiring promotion to register.
 `O_PATH|O_NOFOLLOW` delivery reuses an existing stable catalogue source when
 available. Without an application seccomp filter, native leaves retain exact-FD
 transfer: opening a metadata handle neither exports a mutable pathname nor
@@ -625,9 +646,10 @@ Default import maps ownership to the executor and keeps the destination root's
 metadata. Explicit `preserve_ownership` retains source UID/GID/mode, including
 root-directory and set-ID metadata, in the database; the host remains unchanged.
 Neither policy reproduces ctime, sparse extents or physical layout.
-FIFO metadata is preserved without copying pipe data. Other special files,
-set-ID bits without preservation, cross-device traversal
-and xattrs other than the kernel-assigned SELinux label are rejected explicitly.
+FIFO metadata is preserved without copying pipe data. Import accepts valid file
+capabilities and, with ownership preservation, POSIX access and default ACLs.
+Other special files, set-ID bits without preservation, cross-device traversal
+and unsupported extended attributes are rejected explicitly.
 SELinux labels are not copied or changed. Overlapping source/storage trees and
 nonempty destination namespaces are rejected. No fallback clears unsupported
 metadata or claims it was preserved.
@@ -808,7 +830,8 @@ independent of OCI parsing and launch-local directory attachments.
   views and untracked physical allocations under the exclusive store lifetime
   gate. A live owner causes EBUSY before any maintenance; ordinary `prepare`
   and guest syscalls do not perform this scan. Shared source bodies and allocated
-  reserves remain referenced and are retained.
+  reserves remain referenced and are retained. The sweep also reclaims private
+  copy-up files abandoned in the store root before publication into `objects`.
   For a writable store, once only its ordinary namespace remains, maintenance
   follows names from the root and retires unreachable objects. Metadata retirement
   is committed and checkpointed before native bodies are unlinked; an interrupted
@@ -904,12 +927,12 @@ do **not** establish power-loss correctness. No phone reboot or system change
 is involved.
 
 `test_import.c` covers contents, modes, timestamps, symlinks, source independence,
-limits, unsupported metadata, observed source mutation, overlap rejection and
+path and resource limits, ACLs, unsupported metadata, observed source mutation, overlap rejection and
 three additional deterministic import SIGKILL boundaries. It also imports the
 prepared Debian fixture under shell UID 2000 and checks selected files and the
 namespace audit. Both current Android identities deny source hard-link creation:
 the fixture reports that alias-import branch as LIMIT rather than substituting
-copies. It requires another host with native hard-link support. FIFO import
+copies. Use a Linux host with native hard-link support for that branch. FIFO import
 is covered on the Termux host; shell policy blocks creating that source fixture.
 Guest FIFO names and transport use the [named-pipe contract](fifos.md).
 Directory RPC paging, inherited/shared cursors, concurrent readers, lost replies

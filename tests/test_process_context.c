@@ -5,12 +5,14 @@
 #include "socket_routes.h"
 #include "event_wait.h"
 #include "raw.h"
+#include "test_guest_copy.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -51,6 +53,7 @@ static void routed(const struct md_fs *fs, int expected, int other) {
 }
 int main(int argc, char **argv) {
     assert(argc == 2);
+    md_page_size=(size_t)getpagesize();
     assert(!mkdir(argv[1], 0700));
     struct md_process_image images[2] = {0};
     struct md_socket_routes connections[2] = {0};
@@ -67,14 +70,29 @@ int main(int argc, char **argv) {
     snapshot(&fs[1], MD_PROC_AUXV, aux2, sizeof(aux2));
     first[0] = 'F';
     snapshot(&fs[0], MD_PROC_CMDLINE, "First\0a", sizeof("First\0a"));
+    first[sizeof(first)-1] = 'x';
+    snapshot(&fs[0], MD_PROC_CMDLINE, "First", sizeof("First"));
     snapshot(&fs[1], MD_PROC_CMDLINE, "other\0b", sizeof("other\0b"));
+    /* A rewritten title can end just before an unreadable environment page. */
+    md_test_guest_copy_init();
+    char *area=mmap(NULL,2*md_page_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(area!=MAP_FAILED && !mprotect(area+md_page_size,md_page_size,PROT_NONE));
+    char *title=area+md_page_size-sizeof("title");
+    memcpy(title,"title",sizeof("title"));
+    md_proc_image_init(&images[0],title,3,md_page_size,aux1,sizeof(aux1));
+    snapshot(&fs[0],MD_PROC_CMDLINE,"title",sizeof("title"));
+    assert(!md_test_copy_faults);
+    area[md_page_size-1]='x';
+    assert(md_proc_image_open(&fs[0],MD_PROC_CMDLINE,O_RDONLY)==-EFAULT);
+    assert(md_test_copy_faults==1);
+    assert(!munmap(area,2*md_page_size));
     struct md_fs absent = {0};
     assert(md_proc_image_open(&absent, MD_PROC_CMDLINE, O_RDONLY) == -ENOTSUP);
     assert(md_proc_image_open(&fs[0], MD_PROC_CMDLINE, O_WRONLY) == -EACCES);
     char names[2][64];
     int sockets[] = {listener(names[0], 0), listener(names[1], 1)};
     for (unsigned i = 0; i < 2; i++)
-        assert(!md_socket_route_add(&connections[i], "--socket-path", "/same/guest/socket", names[i]));
+        assert(!md_socket_route_add(&connections[i],md_socket_kind("--socket-path"),"/same/guest/socket",names[i]));
     routed(&fs[0], sockets[0], sockets[1]);
     routed(&fs[1], sockets[1], sockets[0]);
     routed(&fs[0], sockets[0], sockets[1]);

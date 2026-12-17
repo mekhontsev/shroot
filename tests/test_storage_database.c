@@ -2,6 +2,8 @@
 #include "storage_database.h"
 #include "private_tree.h"
 #include "test_private_files.h"
+#include "test_fd_count.h"
+#include "test_fd_capacity.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -10,16 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned count=0; struct dirent *entry;
-    while ((entry=readdir(dir))) if (entry->d_name[0]!='.') ++count;
-    assert(!closedir(dir)); return count;
-}
 static void temporary(void) {
     char path[]="database-temporary-XXXXXX"; assert(mkdtemp(path));
     char *absolute=realpath(path,NULL); assert(absolute);
@@ -84,7 +79,7 @@ static void worker_directory(void) {
     assert(!w.result);
 }
 static void retained(const char *journal) {
-    unsigned initial=descriptors();
+    unsigned initial=md_test_open_fds();
     char path[]="storage-database-XXXXXX"; assert(mkdtemp(path));
     int parent=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
     assert(!mkdirat(parent,"original",0700));
@@ -102,7 +97,7 @@ static void retained(const char *journal) {
     execute(first,"COMMIT"); assert(value(second)==2);
     execute(second,"BEGIN IMMEDIATE;UPDATE test SET value=3;ROLLBACK");
     assert(value(first)==2);
-    unsigned live=descriptors(), retained_fds=0;
+    unsigned live=md_test_open_fds(), retained_fds=0;
     for (unsigned round=0;round<32;++round) {
         sqlite3 *peers[2];
         for (unsigned i=0;i<2;++i) {
@@ -113,7 +108,7 @@ static void retained(const char *journal) {
         /* WAL keeps POSIX locks until the last connection closes. Its Unix
          * VFS defers DB close and reuses those FDs; this is a high-water mark,
          * not one retained descriptor per reconnect. */
-        unsigned current=descriptors();
+        unsigned current=md_test_open_fds();
         assert(current>=live && current<=live+2);
         if (!round) retained_fds=current;
         else assert(current==retained_fds);
@@ -128,7 +123,7 @@ static void retained(const char *journal) {
     assert(md_database_open(alias,"../state.db",1,&first)==-EINVAL && !first);
     assert(md_database_open(alias,"missing.db",0,&first)<0 && !first);
     close(alias); close(parent); assert(!md_private_tree_discard(AT_FDCWD,path));
-    assert(descriptors()==initial);
+    assert(md_test_open_fds()==initial);
 }
 struct concurrent { int directory; const char *name; pthread_barrier_t *start; };
 static void *connections(void *context) {
@@ -167,24 +162,14 @@ static void exhausted(void) {
     execute(db,"PRAGMA journal_mode=DELETE;CREATE TABLE test(value);INSERT INTO test VALUES(1)");
     sqlite3_stmt *query=NULL;
     assert(sqlite3_prepare_v2(db,"UPDATE test SET value=2",-1,&query,NULL)==SQLITE_OK);
-    struct rlimit saved; assert(!getrlimit(RLIMIT_NOFILE,&saved));
-    struct rlimit limit=saved; if (limit.rlim_cur>256) limit.rlim_cur=256;
-    assert(!setrlimit(RLIMIT_NOFILE,&limit));
-    int held[256]; unsigned count=0;
-    for (;;) {
-        int fd=open("/dev/null",O_RDONLY|O_CLOEXEC);
-        if (fd<0) { assert(errno==EMFILE); break; }
-        assert(count<256); held[count++]=fd;
-    }
+    struct md_test_fd_capacity capacity=md_test_fd_slots(0);
     sqlite3 *failed=NULL;
     int open_result=md_database_open(root,"unopened.db",1,&failed);
     if (open_result!=-EMFILE || failed)
-        fprintf(stderr,"exhausted database: open=%d handle=%p held=%u limit=%llu\n",
-                open_result,(void *)failed,count,(unsigned long long)limit.rlim_cur);
+        fprintf(stderr,"exhausted database: open=%d handle=%p\n",open_result,(void *)failed);
     assert(open_result==-EMFILE && !failed);
     assert(md_database_step(query)==-EMFILE);
-    while (count) close(held[--count]);
-    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    md_test_fd_restore(capacity);
     assert(md_database_open_readonly(root,"still-missing.db",&failed)==-ENOENT && !failed);
     sqlite3_reset(query);
     assert(value(db)==1);

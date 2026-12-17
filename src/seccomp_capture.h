@@ -21,6 +21,9 @@ struct md_seccomp_capture {
     struct md_seccomp_policy *policy;
     uintptr_t program;
 };
+/* For entry-first image routes with a stable service prefix, only the
+ * image-local suffix is optional. If it exceeds the instruction budget,
+ * retain the prefix without binding the policy to that resident image. */
 int md_seccomp_capture_prepare(struct md_seccomp_capture *,struct md_interception_buffers *,
     uintptr_t peer_base,struct md_seccomp_policy *parent,const struct sock_fprog *local,
     const uint32_t *delegated,size_t count,uint16_t cookie,

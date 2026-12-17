@@ -21,6 +21,7 @@ int machine_discovery(struct thread *t);
 int machine_native_entry(struct thread *t,const struct seccomp_data *call,unsigned long *cookie);
 int cooperative_copying(struct thread *t);
 void cooperative_buffer_release(struct thread *t);
+void buffer_take(struct thread *t);
 void cooperative_routes_publish(struct thread *t);
 void cooperative_memory_publish(struct thread *t,int eligible);
 long cooperative_bind(struct thread *t);
@@ -50,6 +51,8 @@ void restart_boundary(struct thread *t,const struct user_pt_regs *original,uint6
 int entry_require_stop(struct thread *t,enum md_execution_context reason,long result,
     void (*continuation)(struct thread *));
 void entry_effect(struct thread *t,long number,const uint64_t args[6],void (*complete)(struct thread *,long));
+struct md_task_call_arguments;
+void entry_task_effect(struct thread *,const struct md_task_call_arguments *,void (*)(struct thread *,long));
 int entry_effect_observe(struct thread *t);
 struct md_entry_native *entry_native_journal(const struct thread *t);
 void entry_allocation_begin(struct thread *);
@@ -64,7 +67,6 @@ void entry_execution_retry(struct thread *);
 void wait_cancel_entry(struct thread *t,enum phase next);
 void wait_cancel_admitted(struct thread *t,enum phase next);
 void dispatch_complete(struct thread *t,long value);
-int uts_access(const struct thread *t,long number);
 void execution_begin(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *r,const char *mask_reason);
 /* Execute C for the retained, already admitted request, including after its
  * native effect. This cannot decline/replay or acquire initial-call context. */
@@ -86,6 +88,8 @@ int interrupted_operation(struct thread *t);
 int task_stop_pending(const struct thread *t);
 int task_wait_rearm(struct thread *t);
 void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct rusage *usage);
+void execution_admitted(struct thread *,int status,const struct rusage *,unsigned long cookie,
+        const struct seccomp_data *,struct user_pt_regs *);
 void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct rusage *usage);
 void execution_checkpoint_event(struct thread *t,pid_t pid);
 

@@ -406,11 +406,12 @@ The selected prepared store supplies stock D-Bus and a root NSS
 entry. Independent root clients share its bus; a different guest user is rejected.
 `--installed` uses the APK's CLI/bundle instead of staging execution helpers;
 only the test programs are uploaded. `--gdbus` adds a stock GIO client.
-`--custody` adds strict native/guest comparisons for terminal adapter death with
-a surviving CLONE_FILES peer, both ordinary and nondumpable. Guest send/receive
-cases currently expose retained identity or unpublished message descriptors;
-native controls release them. This opt-in reproducer remains a failing ownership
-check, not a passing baseline or evidence of complete ancillary custody.
+`--custody` selects native/guest comparisons for caller termination with
+a surviving CLONE_FILES peer, both ordinary and nondumpable. Send, receive and
+batched receive must complete permitted operations without inheriting denials
+of internal export operations. Each case checks received rights, caller exit
+and the surviving descriptor table. This is separate from the outstanding
+[batch publication boundary](../ipc-credentials.md#batch-publication-boundary).
 For Debian's activation/FD workflow:
 
 ```sh
@@ -418,10 +419,12 @@ sh tests/build-ipc-dbus.sh PREPARED_SYSROOT BUILD/ipc-dbus
 python tests/test_ipc_credentials_runtime.py BUILD DEVICE_STORE --gdbus --activation BUILD/ipc-dbus
 ```
 
-The activation fixture installs/removes only its own service file in the disposable
-store. It checks a stock daemon's GetConnectionUnixUser, service activation and
-usable descriptor delivery in both directions, under guest UID 0 and actual
-UID 2000. No Android Desktop, real elevation or authentication override is used.
+The activation session discovers its service in the read-only fixture directory
+via `XDG_DATA_HOME`, without modifying the distribution's service files.
+It checks a stock daemon's GetConnectionUnixUser, service activation and
+usable descriptor delivery in both directions, under guest UID 0 and the
+launcher's actual UID. No Android Desktop, real elevation or authentication
+override is used.
 
 `test_guest_accounts_runtime.py BUILD DEVICE_STORE [--installed]` uses a disposable
 Debian store with the stock passwd and D-Bus packages. It creates, modifies and

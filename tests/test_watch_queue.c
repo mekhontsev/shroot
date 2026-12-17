@@ -1,7 +1,8 @@
 #define _GNU_SOURCE
-#include "../src/watch_queue.h"
+#include "watch_queue.h"
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -33,6 +34,9 @@ static int reject(void *context, const void *data, size_t size) {
 static void record(const unsigned char *data, int wd, unsigned mask, unsigned cookie,
         const char *name) {
     struct inotify_event e; memcpy(&e, data, sizeof(e));
+    if (e.wd!=wd || e.mask!=mask || e.cookie!=cookie)
+        fprintf(stderr,"inotify: wd=%d mask=%#x cookie=%u, expected wd=%d mask=%#x cookie=%u\n",
+            e.wd,e.mask,e.cookie,wd,mask,cookie);
     CHECK(e.wd == wd && e.mask == mask && e.cookie == cookie);
     CHECK(e.len == (name ? (strlen(name) + 16) & ~(size_t)15 : 0));
     if (name) {
@@ -43,8 +47,8 @@ static void record(const unsigned char *data, int wd, unsigned mask, unsigned co
 static void records(void) {
     struct md_watch_queue *q; int fd;
     CHECK(!md_watch_queue_create(3, IN_NONBLOCK | IN_CLOEXEC, &q, &fd));
-    CHECK(fcntl(fd, F_GETFL) & O_NONBLOCK);
-    CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    CHECK(md_test_status_flags(fd) & O_NONBLOCK);
+    CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
     unsigned char bytes[4096];
     CHECK(!readable(fd) && !md_watch_queue_bytes(q));
     CHECK(!md_watch_queue_emit(q, 9, IN_CREATE, 0, "reserved"));
@@ -84,6 +88,12 @@ static void records(void) {
     CHECK(!md_watch_queue_emit(q, 4, IN_CREATE, 0, name));
     CHECK(md_watch_queue_read(q, fd, bytes, sizeof(bytes), NULL, NULL) == 272);
     record(bytes, 4, IN_CREATE, 0, name);
+    CHECK(!md_watch_queue_emit(q,4,IN_CREATE,0,"filename"));
+    CHECK(!md_watch_queue_emit(q,4,IN_CREATE,0,"file"));
+    CHECK(!md_watch_queue_emit(q,4,IN_CREATE,0,"file"));
+    CHECK(md_watch_queue_read(q,fd,bytes,sizeof(bytes),NULL,NULL)==64);
+    record(bytes,4,IN_CREATE,0,"filename");
+    record(bytes+32,4,IN_CREATE,0,"file");
     for (int i = 0; i < 10000; i++) {
         CHECK(!md_watch_queue_emit(q, i, IN_IGNORED, 0, NULL));
         CHECK(md_watch_queue_read(q, fd, bytes, sizeof(bytes), NULL, NULL) == 16);
@@ -96,7 +106,7 @@ static void records(void) {
 static void descriptors(void) {
     struct md_watch_queue *q; int fd;
     CHECK(!md_watch_queue_create(2, 0, &q, &fd));
-    CHECK(!(fcntl(fd, F_GETFL) & O_NONBLOCK) && !(fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    CHECK(!(md_test_status_flags(fd) & O_NONBLOCK) && fcntl(fd, F_GETFD) == 0);
     int alias = dup(fd); CHECK(alias >= 0);
     int ep = epoll_create1(EPOLL_CLOEXEC); CHECK(ep >= 0);
     struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.fd = fd};
@@ -173,7 +183,7 @@ static void corrupted_marker(void) {
     char byte; CHECK(read(fd, &byte, 1) == 1 && byte == 1);
     unsigned char bytes[64];
     CHECK(md_watch_queue_read(q, fd, bytes, sizeof(bytes), NULL, NULL) == -EIO);
-    CHECK(!(fcntl(fd, F_GETFL) & O_NONBLOCK));
+    CHECK(!(md_test_status_flags(fd) & O_NONBLOCK));
     close(fd); md_watch_queue_destroy(q);
     puts("PASS watch queue: stolen marker fails without blocking or changing guest flags");
 }
@@ -194,8 +204,11 @@ static void limits(void) {
     CHECK(md_watch_queue_create(UINT32_MAX,0,&q,&fd)==-EINVAL);
     puts("PASS watch queue limits: zero produces overflow, INT_MAX is lazy, invalid bound rejected");
 }
+void md_test_watch_source(void);
 int main(void) {
     sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIGPIPE);
     CHECK(!sigprocmask(SIG_BLOCK, &mask, NULL));
-    records(); descriptors(); transferred(); native_control(); corrupted_marker(); limits(); return 0;
+    records(); descriptors(); transferred(); native_control(); corrupted_marker(); limits();
+    md_test_watch_source();
+    return 0;
 }

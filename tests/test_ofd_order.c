@@ -1,25 +1,22 @@
 #define _GNU_SOURCE
 #include "ofd_order.h"
+#include "test_ofd_control.h"
 #include "queue_signal.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
-#include <stddef.h>
+#include "test_fd_flags.h"
 #include <stdio.h>
 #include <poll.h>
 #include <sys/eventfd.h>
-#include <sys/prctl.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 static void queue_signals(void) {
     struct md_queue_signal signal;
     assert(!md_queue_signal_open(&signal));
-    assert(fcntl(signal.reader,F_GETFL)&O_NONBLOCK);
-    assert(fcntl(signal.writer,F_GETFD)&FD_CLOEXEC);
+    assert(md_test_status_flags(signal.reader)&O_NONBLOCK);
+    assert(fcntl(signal.writer,F_GETFD)==FD_CLOEXEC);
     assert(!md_queue_signal_acknowledge(&signal));
     for (unsigned i=0;i<10000;++i) assert(!md_queue_signal_send(&signal));
     struct pollfd ready={signal.reader,POLLIN,0};
@@ -54,12 +51,39 @@ static void queue_signals(void) {
     md_resource_queue_destroy(&queue);
     puts("PASS bounded pipe readiness, saturation, retained wake lifetime and FD reuse");
 }
+static void terminal_order(void) {
+    struct md_resource_queue q; assert(!md_resource_queue_init(&q));
+    struct md_resource_order head={0},middle={0},tail={0};
+    int event=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(event>=0);
+    struct md_resource_wakeup *wake=NULL; assert(!md_resource_wakeup_create(event,&wake));
+    for (unsigned state=0;state<3;++state) {
+        assert(md_resource_order_start(&head)==-EINVAL);
+        assert(md_resource_order_begin(&q,&head,wake)==1);
+        if (state) {
+            assert(!md_resource_order_start(&head));
+            assert(md_resource_order_start(&head)==-EINVAL);
+        }
+        assert(!md_resource_order_begin(&q,&middle,wake));
+        assert(!md_resource_order_begin(&q,&tail,wake));
+        assert(md_resource_order_start(&tail)==-EINVAL);
+        assert(!md_resource_order_release(&middle));
+        if (state==2) assert(md_resource_order_cancel(&head)==1);
+        uint64_t wakes;
+        assert(read(event,&wakes,sizeof(wakes))<0 && errno==EAGAIN);
+        assert(md_resource_order_state(&tail)==MD_RESOURCE_ORDER_QUEUED);
+        assert(!md_resource_order_release(&head) && !md_resource_order_release(&head));
+        assert(read(event,&wakes,sizeof(wakes))==sizeof(wakes) && wakes==1);
+        assert(!md_resource_order_start(&tail) && !md_resource_order_complete(&tail));
+    }
+    md_resource_wakeup_release(wake); close(event); md_resource_queue_destroy(&q);
+}
 static void orders(int coarse) {
     struct md_ofd_orders *q=NULL; assert(!md_ofd_orders_new(&q));
     int fd=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC), other=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     int alias=dup(fd), event=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     assert(fd>=0 && other>=0 && alias>=0 && event>=0);
-    int exact=!coarse && fcntl(fd,1027,fd)==1;
+    int exact=md_test_exact_ofd(fd);
+    if (coarse) assert(!exact);
     struct md_resource_wakeup *wake=NULL; assert(!md_resource_wakeup_create(event,&wake));
     for (unsigned i=0;i<100;++i) {
         struct md_ofd_order a={0}, b={0}, c={0}, d={0};
@@ -109,24 +133,14 @@ static void orders(int coarse) {
 }
 void test_ofd_order(void) {
     queue_signals();
+    terminal_order();
     orders(0);
     fflush(stdout);
     pid_t child=fork(); assert(child>=0);
     if (!child) {
-        struct sock_filter rules[]={
-            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_kcmp,0,1),
-            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_KILL_PROCESS),
-            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_fcntl,0,3),
-            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])),
-            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,1027,0,1),
-            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EINVAL),
-            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
-        };
-        struct sock_fprog filter={sizeof(rules)/sizeof(*rules),rules};
-        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
-        assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&filter));
+        md_test_inode_order();
         orders(1); fflush(stdout); _exit(0);
     }
     int status; assert(waitpid(child,&status,0)==child && !status);
+    puts("PASS native and forced-conservative OFD controls");
 }

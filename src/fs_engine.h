@@ -59,6 +59,8 @@ struct md_fs_context {
 };
 int md_fs_context_begin(struct md_filesystem *, int actor, int peer, struct md_fs_context *);
 void md_fs_context_end(struct md_fs_context *);
+/* Resolve a target task's root in its view under the caller's policy. */
+int md_fs_context_root(const struct md_fs_context *,const struct md_task_snapshot *,struct md_fs_anchor **);
 /* Optional provider-owned operation gate. NULL requires closing any previous
  * window; mount/provider transitions must not inherit another store's lock. */
 struct md_inode_store *md_fs_context_operation_window(const struct md_fs_context *,const struct md_fs_request *,int native_plan);

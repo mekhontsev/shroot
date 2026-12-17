@@ -528,19 +528,16 @@ def main():
     prefix = [suite.runner, '--store', store, '--user', '0:0']
     try:
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        suite.command(prefix + suite.entry_options + ['--network', 'routed', '--bind-ro', suite.base, target,
-                                '--deadline-seconds', '120', '--', '/usr/bin/python3', target + '/test.py', '--guest']
-                      + (['--internet'] if '--internet' in sys.argv else []))
-        suite.command(prefix + suite.entry_options + ['--network', 'routed', '--bind-ro', suite.base, target,
-            '--deadline-seconds', '120', '--', '/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
-            '/usr/bin/python3', target + '/test.py', '--tables'])
+        with suite.guest_directories(prefix, target):
+            suite.command(prefix + suite.entry_options + ['--network', 'routed', '--bind-ro', suite.base, target,
+                                    '--deadline-seconds', '120', '--', '/usr/bin/python3', target + '/test.py', '--guest']
+                          + (['--internet'] if '--internet' in sys.argv else []))
+            suite.command(prefix + suite.entry_options + ['--network', 'routed', '--bind-ro', suite.base, target,
+                '--deadline-seconds', '120', '--', '/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
+                '/usr/bin/python3', target + '/test.py', '--tables'])
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

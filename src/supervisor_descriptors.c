@@ -16,6 +16,7 @@
 #include "fd_filter.h"
 #include "fd_filter_program.h"
 #include "fd_mutation.h"
+#include "fd_numbers.h"
 #include "fd_object.h"
 #include "fd_origins.h"
 #include "fd_table_observation.h"
@@ -35,6 +36,7 @@
 #include "interception.h"
 #include "interception_buffers.h"
 #include "interception_memory.h"
+#include "ipc_credentials.h"
 #include "ipc_pid.h"
 #include "linux_abi.h"
 #include "mount_copy_service.h"
@@ -42,6 +44,7 @@
 #include "network_namespace.h"
 #include "network_packet.h"
 #include "network_route.h"
+#include "pair_receipt.h"
 #include "pid_calls.h"
 #include "pid_descriptor.h"
 #include "pid_namespace.h"
@@ -64,6 +67,7 @@
 #include "supervisor_proc.h"
 #include "supervisor_signals.h"
 #include "supervisor_task.h"
+#include "sysv_shm.h"
 #include "task_helper.h"
 #include "task_registry.h"
 #include "task_resources.h"
@@ -72,7 +76,6 @@
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
-static void fd_policy_release(struct thread *t);
 static int resources_unshare_prepare(struct thread *t,unsigned long flags);
 static void fd_native_start(struct thread *t);
 static void fd_entry_complete(struct thread *t,long result);
@@ -147,8 +150,7 @@ struct foreign_duplicate {
 static void foreign_duplicate_release(struct thread *t) {
     struct foreign_duplicate *copy=t->descriptors.foreign;
     if (!copy) return;
-    if (copy->source.table && md_fd_order_cancel(&copy->source)==1)
-        CHECK(!md_fd_order_complete(&copy->source));
+    CHECK(!md_fd_order_release(&copy->source));
     md_fd_object_release(copy->object);
     md_fd_origins_unpin(copy->files);
     free(copy); t->descriptors.foreign=NULL;
@@ -188,9 +190,13 @@ void fd_return(struct thread *t,struct user_pt_regs *regs,long result) {
     else return_value(t,regs,result);
 }
 
-static void fd_policy_release(struct thread *t) {
-    if (t->descriptors.policy_order.queue && md_resource_order_cancel(&t->descriptors.policy_order)==1)
-        CHECK(!md_resource_order_complete(&t->descriptors.policy_order));
+static void fd_image_release(struct thread *t) {
+    CHECK(!md_resource_order_release(&t->descriptors.image_order));
+}
+
+static void fork_image_discard(struct thread *t) {
+    md_fd_selector_release(t->descriptors.fork_selector); t->descriptors.fork_selector=NULL;
+    t->descriptors.fork_memory=(struct md_memory_birth){0};
 }
 
 static int copy_prepare(struct thread *t,int exec) {
@@ -225,6 +231,68 @@ static void copy_finish(struct thread *t,int committed) {
     if (!copy->count) copy_discard(t);
 }
 
+static struct md_pair_receipt *pair_frame(struct supervisor_pair *pair) {
+    struct md_buffer_span span;
+    CHECK(!md_buffer_span(&pair->buffer,&span) && span.size>=sizeof(struct md_pair_receipt));
+    return span.data;
+}
+
+static void pair_discard(struct supervisor_pair *pair) {
+    md_fs_buffer_cancel(&pair->identity);
+    for (unsigned i=0;i<2;++i) {
+        loan_discard_custody(pair->updates+i,pair->loans+i);
+        md_fd_origins_finish(pair->updates+i,-1);
+    }
+    CHECK(!md_buffer_release(&pair->buffer));
+}
+
+static int pair_publish(struct supervisor_pair *pair,const int ends[2]) {
+    if (!md_fd_numbers_distinct(ends,2)) return -EPROTO;
+    for (unsigned i=0;i<2;++i) {
+        md_fd_origins_release_custody(pair->updates+i);
+        loan_release_reserved(pair->loans+i);
+    }
+    return md_fd_origins_finish_batch(pair->updates,2,ends,2);
+}
+
+/* Terminal inspection precedes retirement of the task's registers and
+ * shared mapping. Never infer installation from two reserved numbers. */
+void fd_pair_terminal(struct thread *t) {
+    struct supervisor_pair *pair=&t->descriptors.pair;
+    struct md_pair_receipt *frame=pair_frame(pair);
+    unsigned state=atomic_load_explicit(&frame->create.state,memory_order_acquire);
+    int delivered=atomic_load_explicit(&frame->delivered,memory_order_acquire);
+    if (state==MD_NATIVE_RUNNING || (state==MD_NATIVE_DONE && !frame->create.result && !delivered)) {
+        struct user_pt_regs regs;
+        if (!registers(t->pid,&regs)) return;
+        if (state==MD_NATIVE_RUNNING) {
+            long result;
+            if (md_native_stopped(state,regs.pc,(long)regs.regs[0],abi.native_begin,abi.native_call,
+                    abi.native_end,&result)!=MD_NATIVE_DONE || result) return;
+        } else delivered=regs.pc==abi.pair_stored;
+    } else if (state!=MD_NATIVE_DONE || frame->create.result) return;
+    if (!md_fd_numbers_distinct(frame->ends,2)) return;
+    if (delivered) CHECK(!pair_publish(pair,frame->ends));
+    else for (unsigned i=0;i<2;++i) pair->loans[i]->number=frame->ends[i];
+}
+
+/* Live failure must retire both slots before returning EFAULT. Once the
+ * first close starts the loans, not the creation journal, own rollback. */
+static void pair_retire_next(struct thread *t,long result) {
+    struct supervisor_pair *pair=&t->descriptors.pair;
+    if (result<0) { cancel_tree(125); return; }
+    for (unsigned i=0;i<2;++i) if (pair->loans[i]) {
+        struct task_action *loan=pair->loans[i];
+        pair->loans[i]=NULL;
+        md_fd_origins_finish(pair->updates+i,loan->number);
+        loan_retire(loan,t,&t->descriptors.order,pair_retire_next);
+        return;
+    }
+    CHECK(!md_fd_order_complete(&t->descriptors.order));
+    t->descriptors.job=0;
+    control_return(t,&t->descriptors.registers,0,0);
+}
+
 void fd_discard(struct thread *t) {
     copy_discard(t);
     t->descriptors.marked_read=0;
@@ -245,17 +313,10 @@ void fd_discard(struct thread *t) {
      * receipt before cancellation admits another mutation of the same slot. */
     task_action_discard(t);
     foreign_duplicate_release(t);
-    /* Fork owns the address-space turn even before kernel admission. Early
-     * quota/allocation failure must retire it just like a completed clone. */
-    if (t->memory_op.action==MEMORY_FORK) {
-        if (md_resource_order_cancel(&t->memory_op.order)==1)
-            CHECK(!md_resource_order_complete(&t->memory_op.order));
-        t->memory_op.action=0;
-    }
     md_process_member_release(t->process_op.reservation); t->process_op.reservation=NULL;
     retry_clear(t,RETRY_FD);
-    md_fd_selector_release(t->descriptors.fork_selector); t->descriptors.fork_selector=NULL;
-    for (unsigned i=0;i<2;++i) md_fd_origins_finish(&t->descriptors.pair_updates[i],-1);
+    fork_image_discard(t);
+    if (t->descriptors.job==MD_FD_PAIR_BEGIN) pair_discard(&t->descriptors.pair);
     md_pid_identity_release(t->process_op.pid_reservation); t->process_op.pid_reservation=NULL;
     md_mount_copy_cancel(&t->descriptors.mount_copy);
     if (t->descriptors.task) {
@@ -266,8 +327,7 @@ void fd_discard(struct thread *t) {
     if (t->descriptors.running && t->descriptors.cwd && t->descriptors.mutation.nr!=SYS_openat)
         CHECK(!md_domain_set_cwd(t->descriptors.fs_order.fs,NULL));
     md_fs_anchor_release(t->descriptors.origin); t->descriptors.origin=NULL;
-    if (t->descriptors.fs_order.fs && md_fs_order_cancel(&t->descriptors.fs_order)==1)
-        CHECK(!md_fs_order_complete(&t->descriptors.fs_order));
+    CHECK(!md_fs_order_release(&t->descriptors.fs_order));
     if (t->descriptors.running) CHECK(!md_fd_mutation_abandon(&t->descriptors.mutation,t->descriptors.order.table));
     else md_fd_mutation_discard(&t->descriptors.mutation);
     if (t->descriptors.order.table) {
@@ -281,7 +341,7 @@ void fd_discard(struct thread *t) {
     t->descriptors.running=0; t->descriptors.job=0; t->descriptors.cwd=0; t->descriptors.capture=0;
     t->descriptors.duplicate_attempted=0; t->descriptors.duplicate_result=-1;
     md_fd_exchange_close(fd_exchanges,t->descriptors.exchange); t->descriptors.exchange=NULL;
-    fd_policy_release(t);
+    fd_image_release(t);
 }
 
 static int duplicate_selectors_ready(struct thread *t) {
@@ -315,20 +375,16 @@ void fd_finish(struct thread *t, long result) {
     if (t->descriptors.job==MD_FD_ATTEMPT_END && nr==SYS_fcntl && result==-EBADF)
         md_fd_mark_replaced(&t->descriptors.order,(int)t->descriptors.mutation.args[0]);
     if (t->descriptors.copied) copy_finish(t,md_clone_call(nr) ? result>0 : !result);
-    if (md_clone_call(nr) && t->memory_op.action==MEMORY_FORK) {
-        CHECK(!md_resource_order_complete(&t->memory_op.order)); t->memory_op.action=0;
-    }
     int exec=nr==SYS_execve || nr==SYS_execveat;
     if (exec || nr==SYS_unshare || (nr==SYS_close_range && (t->descriptors.mutation.args[2]&CLOSE_RANGE_UNSHARE))) {
         CHECK(!md_resources_unshare_finish(&t->resources,&t->identity,&t->resource_change,result));
         if (t->resources.files!=t->descriptors.order.table) md_broker_files_changed(broker,t->pid);
     }
-    if (md_clone_call(nr))
-        CHECK(!md_resources_unshare_finish(&t->resources,&t->identity,&t->resource_change,-ECANCELED));
     if (md_clone_call(nr)) {
+        CHECK(!md_resources_unshare_finish(&t->resources,&t->identity,&t->resource_change,-ECANCELED));
         md_process_member_release(t->process_op.reservation); t->process_op.reservation=NULL;
         md_pid_identity_release(t->process_op.pid_reservation); t->process_op.pid_reservation=NULL;
-        md_fd_selector_release(t->descriptors.fork_selector); t->descriptors.fork_selector=NULL;
+        fork_image_discard(t);
     }
     if (exec && !result) md_fd_origins_exec_collect(t->resources.files,&t->close.closed);
     if (t->descriptors.cwd && nr!=SYS_openat && !result)
@@ -369,7 +425,7 @@ void fd_finish(struct thread *t, long result) {
         t->descriptors.duplicate_result=nr==SYS_close || result<0 ? -1 : (int)result;
     else if (!flag_turn(t)) CHECK(!md_fd_order_complete(&t->descriptors.order));
     t->descriptors.running=0; t->descriptors.cwd=0; t->descriptors.capture=0;
-    fd_policy_release(t);
+    fd_image_release(t);
 }
 
 void mount_copy_complete(struct md_mount_copy_request *request, int actor, int error) {
@@ -398,8 +454,70 @@ static int resources_unshare_prepare(struct thread *t,unsigned long flags) {
     return error;
 }
 
+static int pair_order(struct thread *t) {
+    struct supervisor_pair *pair=&t->descriptors.pair;
+    if (!md_fd_origins_sole_owner(t->resources.files)) {
+        /* Wait for frame capacity before joining the table queue. A holder
+         * of the last available frame can itself be waiting for this table. */
+        struct md_interception_buffers *pool=md_memory_buffers(t->memory);
+        int error=md_buffers_take(pool,&pair->buffer);
+        if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_FD,pool,MD_BUFFER_ORDINARY); return 0; }
+        if (error) return error;
+        *pair_frame(pair)=(struct md_pair_receipt){.ends={-1,-1},
+            .capture_cookies=t->execution.request.nr==SYS_socketpair && checkpoint_restricted(t->pid)};
+        uintptr_t peer=md_memory_buffer_address(t->memory,&pair->buffer);
+        if (!peer) return -EINVAL;
+        t->descriptors.request.args[0]=peer;
+    }
+    return md_fd_order_begin(t->resources.files,&t->descriptors.order,fd_wakeup);
+}
+
+static int pair_register(struct thread *t,const struct md_pair_receipt *frame,uint64_t cookies[2]) {
+    if (t->execution.request.nr!=SYS_socketpair || !t->endpoint[0]) return -EINVAL;
+    if (!cookies[0] && !cookies[1] && frame->capture_cookies) {
+        /* Only the held table turn makes a lookup by number authoritative.
+         * No worker has been submitted if we need the caller's help. */
+        for (unsigned i=0;i<2;++i) {
+            int fd=fd_copy_ordered(t,&t->descriptors.order,frame->ends[i]);
+            if (fd<0) return md_task_descriptor_needs_export(fd) || fd==-EMFILE || fd==-ENFILE
+                ? MD_PAIR_NEED_COOKIES : fd;
+            int error=md_ipc_socket_cookie(fd,cookies+i);
+            close(fd);
+            if (error) return error;
+        }
+    }
+    return md_fs_buffer_pair_begin(buffer_service,t->pid,t->resources.fs,cookies,&t->descriptors.pair.identity);
+}
+
+static int pair_prepare(struct thread *t) {
+    struct supervisor_pair *pair=&t->descriptors.pair;
+    int pipe=t->execution.request.nr==SYS_pipe2;
+    int managed=pipe || md_network_namespace_managed(t->resources.network);
+    struct md_fd_object *inode=pipe ? md_descriptor_inode_new(&t->identity,S_IFIFO|0600)
+        : managed ? md_network_socket_new(t->resources.network) : NULL;
+    if (managed && !inode) return -ENOMEM;
+    unsigned flags=t->execution.request.args[1]&O_CLOEXEC ? FD_CLOEXEC : 0;
+    struct md_fd_object *objects[2]={inode,inode};
+    int error=md_fd_origins_prepare_batch(t->resources.files,objects,flags,2,pair->updates);
+    if (pair->buffer.pool) for (unsigned i=0;i<2 && !error;++i) {
+        if (!inode) error=md_fd_origins_reserve_slot(pair->updates+i,flags);
+        if (!error) error=loan_prepare_custody(pair->updates+i,&t->descriptors.order,pair->loans+i);
+    }
+    if (!error) error=md_fd_object_selectors(inode);
+    md_fd_object_release(inode);
+    return error;
+}
+
 void fd_start(struct thread *t) {
     retry_clear(t,RETRY_FD);
+    if (t->descriptors.job==MD_FD_PAIR_BEGIN && !t->descriptors.order.table) {
+        int ready=pair_order(t);
+        if (ready<0) {
+            pair_discard(&t->descriptors.pair); t->descriptors.job=0;
+            control_return(t,&t->descriptors.registers,ready,0); return;
+        }
+        if (!t->descriptors.order.table) return;
+    }
     if (t->descriptors.foreign) {
         int ready=foreign_duplicate_ready(t);
         if (!ready) { retry_wait(t,RETRY_FD); return; }
@@ -407,9 +525,9 @@ void fd_start(struct thread *t) {
             fd_discard(t); control_return(t,&t->descriptors.registers,ready,0); return;
         }
     }
-    if (!t->descriptors.order.table && t->descriptors.policy_order.queue) {
-        enum md_resource_order_state state=md_resource_order_state(&t->descriptors.policy_order);
-        if (state==MD_RESOURCE_ORDER_READY) CHECK(!md_resource_order_start(&t->descriptors.policy_order));
+    if (!t->descriptors.order.table && t->descriptors.image_order.queue) {
+        enum md_resource_order_state state=md_resource_order_state(&t->descriptors.image_order);
+        if (state==MD_RESOURCE_ORDER_READY) CHECK(!md_resource_order_start(&t->descriptors.image_order));
         else if (state!=MD_RESOURCE_ORDER_RUNNING) { retry_wait(t,RETRY_FD); return; }
         CHECK(md_fd_order_begin(t->resources.files,&t->descriptors.order,fd_wakeup)>=0);
     }
@@ -479,21 +597,13 @@ void fd_start(struct thread *t) {
             }
         }
         if (t->descriptors.job==MD_FD_PAIR_BEGIN) {
-            struct md_fd_object *inode=t->execution.request.nr==SYS_pipe2
-                ? md_descriptor_inode_new(&t->identity,S_IFIFO|0600) : md_network_socket_new(t->resources.network);
-            struct md_fd_object *objects[2]={inode,inode};
-            result=inode ? md_fd_origins_prepare_batch(t->resources.files,objects,
-                t->execution.request.args[1]&O_CLOEXEC ? FD_CLOEXEC : 0,2,t->descriptors.pair_updates) : -ENOMEM;
-            if (!result) result=md_fd_object_selectors(inode);
-            md_fd_object_release(inode);
+            result=pair_prepare(t);
+            if (result<0) pair_discard(&t->descriptors.pair);
         }
         if (t->descriptors.job==MD_FD_INPUT) {
             int bases[2]={(int)t->descriptors.request.args[1],(int)t->descriptors.request.args[2]};
             struct md_fs_anchor *cwd=NULL;
-            if (needs_fs) {
-                struct md_fs_location root;
-                md_domain_paths(t->descriptors.fs_order.fs,&root,&cwd);
-            }
+            if (needs_fs) md_domain_paths(t->descriptors.fs_order.fs,NULL,&cwd);
             result=md_fd_exchange_begin(fd_exchanges,t->pid,t->resources.files,bases,cwd,&t->descriptors.exchange);
             md_fs_anchor_release(cwd);
             if (t->descriptors.fs_order.fs) CHECK(!md_fs_order_complete(&t->descriptors.fs_order));
@@ -655,8 +765,7 @@ static void fd_native_start(struct thread *t) {
     if (!error && t->descriptors.capture) {
         if ((int)call->args[4]==MD_FS_BUFFER_SOURCE) t->descriptors.origin=md_fs_anchor_retain(t->fs.open.origin);
         else if ((int)call->args[4]==AT_FDCWD) {
-            struct md_fs_location root;
-            md_domain_paths(t->descriptors.fs_order.fs,&root,&t->descriptors.origin);
+            md_domain_paths(t->descriptors.fs_order.fs,NULL,&t->descriptors.origin);
         } else t->descriptors.origin=md_fd_origins_get(t->resources.files,(int)call->args[4],NULL);
         struct md_fd_object *object=(int)call->args[4]==MD_FS_BUFFER_SOURCE
             ? md_fs_buffer_open_object(&t->fs.open) : md_fs_anchor_object(t->descriptors.origin);
@@ -677,6 +786,7 @@ static void fd_native_start(struct thread *t) {
             md_resources_unshare_finish(&t->resources,&t->identity,&t->resource_change,-ENOMEM);
             fd_discard(t); fd_return(t,r,-ENOMEM); return;
         }
+        t->descriptors.fork_memory=md_memory_birth_prepare(t->memory,!!(t->process_op.cloning&CLONE_VM));
         execution_retain(t,call,r); t->phase=OBSERVING;
         uintptr_t parent=call->args[2];
         if (t->process_op.clone_prepared) {
@@ -739,6 +849,16 @@ static int range_arm(struct thread *t,const struct seccomp_data *range,int fd) {
     if (!count || numbers[0]!=fd) return -EINVAL;
     return md_fd_journal_prepare(&t->descriptors.journal,numbers,count,
         (unsigned)range->args[0],(unsigned)range->args[1]);
+}
+
+static int image_order_required(const struct thread *t,long nr) {
+    if (!md_clone_call(nr) && nr!=SYS_execve && nr!=SYS_execveat) return 0;
+    if (md_memory_readonly_buffers(t->memory)) return 1;
+    /* A peer can publish the first mapping while a private fork is in flight.
+     * CLONE_VM takes no snapshot and only needs the filter ordering above. */
+    return md_clone_call(nr) && !(t->process_op.cloning&CLONE_VM) && t->memory
+        && (!md_memory_sole_owner(t->memory) || md_memory_has_policy(t->memory)
+            || md_shm_space_used(t->shm_space));
 }
 
 void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *r,unsigned operation) {
@@ -842,11 +962,10 @@ void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user
     }
     t->descriptors.cwd=operation==MD_INTERCEPT_CWD || (t->descriptors.capture && (int)call->args[4]==AT_FDCWD);
     descriptor_retain(t,call,r);
-    if (md_memory_readonly_buffers(t->memory) && !t->memory_op.order.queue
-            && (md_clone_call(nr) || nr==SYS_execve || nr==SYS_execveat)) {
-        CHECK(!t->descriptors.policy_order.queue);
-        CHECK(md_memory_order_begin(t->memory,&t->descriptors.policy_order,fd_wakeup)>=0);
-        /* EVENT_WAIT: filter commit/publication precedes birth or exec. Birth
+    if (image_order_required(t,nr) && !t->memory_op.order.queue) {
+        CHECK(!t->descriptors.image_order.queue);
+        CHECK(md_memory_order_begin(t->memory,&t->descriptors.image_order,fd_wakeup)>=0);
+        /* EVENT_WAIT: mapping and filter publication precede the FD turn. Birth
          * releases at its event, not the later vfork return; the child may exec
          * while its parent is still waiting. Native data IO acquires no turn. */
         fd_start(t); return;
@@ -937,9 +1056,10 @@ int fd_native_classify(struct thread *t,const struct seccomp_data *call,unsigned
             && !call->args[4] && !effective_filter(t)
             && !t->machine.syscall_exit && !t->machine.retry_svc;
         md_fd_object_release(object);
-    } else native=poll ? md_fd_origins_native_poll(&turn) : md_fd_origins_exclusive(&turn)
-        && (md_fd_origins_native_io(&turn,(int)call->args[0])
-            || md_fd_origins_native_anonymous_io(&turn,t->pid,(int)call->args[0]));
+    } else native=poll ? md_fd_origins_native_poll(&turn)
+        : md_fd_origins_native_io(&turn,t->pid,(int)call->args[0]);
+    if (native && poll && entry_pending(t) && md_fd_origins_exclusive(&turn))
+        md_broker_entry_native_poll(broker,t->pid,t->entry.control);
     if (!native && nr==SYS_ppoll) {
         /* Common short vectors need no adapter round trip merely because an
          * unrelated FD has a provider. As in the full poll path, classification
@@ -967,7 +1087,8 @@ int fd_native_io(struct thread *t,const struct ptrace_syscall_info *info) {
          * effect and falls through to owned blocking admission. */
         struct user_pt_regs regs;
         if (!registers(t->pid,&regs)) return 1;
-        execution_retain(t,&call,&regs); t->execution.epoll_started=md_event_now();
+        execution_retain(t,&call,&regs);
+        t->execution.epoll_started=(int)call.args[3]>0 ? md_event_now() : 0;
         regs.regs[3]=0;
         if (set_registers(t->pid,&regs)) { t->phase=EPOLL_PROBE; resume(t->pid,0); }
         return 1;
@@ -1137,29 +1258,53 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
     } else if (operation==MD_FD_INPUT || operation==MD_FD_RECEIVE || operation==MD_FD_USE || operation==MD_FD_PAIR_BEGIN) {
         if ((operation==MD_FD_PAIR_BEGIN && (t->phase!=DISPATCHING
                     || (t->execution.request.nr!=SYS_pipe2 && (t->execution.request.nr!=SYS_socketpair
-                        || !md_network_namespace_managed(t->resources.network)))))
+                        || (int)t->execution.request.args[0]!=AF_UNIX))))
                 || t->descriptors.order.table || (operation==MD_FD_USE || operation==MD_FD_PAIR_BEGIN ? id || control->args[1] || control->args[2]
                 : operation==MD_FD_INPUT ? t->descriptors.exchange!=NULL
                 : !id || id!=md_fd_exchange_id(t->descriptors.exchange))) result=-EINVAL;
         else if (t->resources.files) {
+            if (operation==MD_FD_PAIR_BEGIN && !md_fd_origins_sole_owner(t->resources.files)
+                    && !fd_observe_exit(t,r)) return;
             if (operation==MD_FD_USE && t->execution.request.nr==SYS_close_range
                     && (unsigned)t->execution.request.args[2]==CLOSE_RANGE_CLOEXEC
                     && !fd_observe_exit(t,r)) return;
             if (r) t->descriptors.registers=*r;
             t->descriptors.request=*control; t->descriptors.job=operation;
+            if (operation==MD_FD_PAIR_BEGIN) { fd_start(t); return; }
             if (range_turn(t)) t->descriptors.call=t->execution.request;
             int ready=md_fd_order_begin(t->resources.files,&t->descriptors.order,fd_wakeup);
             if (ready<0) { t->descriptors.job=0; result=ready; }
             else { if (ready) fd_start(t); else retry_wait(t,RETRY_FD); return; }
         }
+    } else if (operation==MD_FD_PAIR_IDENTITY || operation==MD_FD_PAIR_ABORT) {
+        struct supervisor_pair *pair=&t->descriptors.pair;
+        struct md_pair_receipt *frame=pair->buffer.pool ? pair_frame(pair) : NULL;
+        if (id || !frame || t->descriptors.job!=MD_FD_PAIR_BEGIN || pair->identity
+                || md_fd_order_state(&t->descriptors.order)!=MD_RESOURCE_ORDER_RUNNING
+                || atomic_load_explicit(&frame->create.state,memory_order_acquire)!=MD_NATIVE_DONE
+                || frame->create.result || !md_fd_numbers_distinct(frame->ends,2)
+                || atomic_load_explicit(&frame->delivered,memory_order_acquire)) result=-EINVAL;
+        else if (operation==MD_FD_PAIR_IDENTITY) {
+            if (r) t->descriptors.registers=*r;
+            result=pair_register(t,frame,(uint64_t[2]){control->args[1],control->args[2]});
+            if (!result) return;
+        } else {
+            if (r) t->descriptors.registers=*r;
+            for (unsigned i=0;i<2;++i) pair->loans[i]->number=frame->ends[i];
+            CHECK(!md_buffer_release(&pair->buffer));
+            pair_retire_next(t,0); return;
+        }
     } else if (operation==MD_FD_PAIR_END) {
         if (id || t->descriptors.job!=MD_FD_PAIR_BEGIN || md_fd_order_state(&t->descriptors.order)!=MD_RESOURCE_ORDER_RUNNING) result=-EINVAL;
         else {
-            int ends[2]={(int)control->args[1],(int)control->args[2]};
-            if (ends[0]==-1 && ends[1]==-1) {
-                for (unsigned i=0;i<2;++i) md_fd_origins_finish(&t->descriptors.pair_updates[i],-1);
-            } else result=md_fd_origins_finish_batch(t->descriptors.pair_updates,2,ends,2);
-            for (unsigned i=0;i<2;++i) md_fd_origins_finish(&t->descriptors.pair_updates[i],-1);
+            struct supervisor_pair *pair=&t->descriptors.pair;
+            if (pair->buffer.pool) {
+                struct md_pair_receipt *frame=pair_frame(pair);
+                if (atomic_load_explicit(&frame->delivered,memory_order_acquire))
+                    result=pair_publish(pair,frame->ends);
+            } else if ((int)control->args[1]!=-1 || (int)control->args[2]!=-1)
+                result=pair_publish(pair,(int[2]){control->args[1],control->args[2]});
+            pair_discard(pair);
             CHECK(!md_fd_order_complete(&t->descriptors.order)); t->descriptors.job=0;
         }
     } else if (operation==MD_FD_RELEASE) {
@@ -1410,8 +1555,7 @@ void control_input_discard(struct thread *t) {
     md_received_fds_release(t->control.input); t->control.input=NULL;
     md_fd_object_release(t->control.origin); t->control.origin=NULL;
     if (t->fs.descriptor_operation==MD_BUFFER_CONTROL_CAPTURE) {
-        if (md_fd_order_cancel(&t->fs.descriptor_order)==1)
-            CHECK(!md_fd_order_complete(&t->fs.descriptor_order));
+        CHECK(!md_fd_order_release(&t->fs.descriptor_order));
         t->fs.descriptor_operation=0;
     }
 }

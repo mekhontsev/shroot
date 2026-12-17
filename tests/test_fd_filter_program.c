@@ -24,6 +24,23 @@ static void routing_contract(void) {
     assert(!md_interception_routes_init(&routes,&abi));
     const int checkpoints[]={SYS_gettid,SYS_getpid,SYS_getuid,SYS_geteuid,SYS_getgid,SYS_getegid,SYS_getppid};
     struct sock_fprog base={routes.base.count,routes.base.code};
+    for (unsigned writes=0;writes<2;++writes) {
+        struct md_interception_abi launch=abi;
+        launch.observe_code_writes=writes;
+        struct md_interception_program code;
+        md_interception_program_build(&launch,&code);
+        struct sock_fprog kernel={code.count,code.code};
+        for (unsigned prot=0;prot<8;++prot) {
+            struct seccomp_data call={.nr=SYS_mprotect,.arch=AUDIT_ARCH_AARCH64,
+                .instruction_pointer=0x4010000004,.args={0x400000,1,prot}};
+            uint32_t result;
+            assert(!md_seccomp_program_eval(&kernel,&call,&result));
+            assert(result==((prot&PROT_EXEC || (writes && (prot&PROT_WRITE))) ?
+                SECCOMP_RET_TRACE|MD_INTERCEPT_MEMORY : SECCOMP_RET_ALLOW));
+            call.instruction_pointer=abi.raw_gate;
+            assert(!md_seccomp_program_eval(&kernel,&call,&result) && result==SECCOMP_RET_ALLOW);
+        }
+    }
     for (unsigned nr=0;nr<512;++nr) {
         struct seccomp_data call={.nr=nr,.arch=AUDIT_ARCH_AARCH64,
             .instruction_pointer=abi.native_return,.args={3,4,5,(uint64_t)-1,0,8}};

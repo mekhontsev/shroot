@@ -2,6 +2,7 @@
 #include "network_nft_objects.h"
 #include "network_nft_attr.h"
 #include "network_ipset.h"
+#include <linux/netfilter/x_tables.h>
 #include <linux/netfilter/xt_set.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
@@ -58,24 +59,25 @@ static int nat_flags(unsigned flags,int destination,struct md_filter_expression 
     e->nat_flags=flags&random;
     return 0;
 }
+/* Xtables pads the wire record to XT_ALIGN, not the C object itself. */
+static int xt_read(const struct attribute *wire,void *out,size_t size) {
+    if (!wire->data || wire->flags || wire->size!=XT_ALIGN(size)) return -EINVAL;
+    if (out) memcpy(out,wire->data,size);
+    return 0;
+}
 static int nat_range(const struct attribute *wire,unsigned family,unsigned revision,struct nf_nat_range *out) {
     int legacy=!revision && family==NFPROTO_IPV4;
-    size_t size=legacy ? sizeof(struct nf_nat_ipv4_multi_range_compat)
-        : !revision ? sizeof(*out)
-        : revision==1 ? sizeof(*out) : sizeof(struct nf_nat_range2);
-    /* Xtables pads every revision to the guest's 8-byte ABI alignment. */
-    if (!wire->data || wire->flags || wire->size!=((size+7)&~(size_t)7)) return -EINVAL;
     if (legacy) {
         struct nf_nat_ipv4_multi_range_compat info;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (info.rangesize!=1) return -EOPNOTSUPP;
         const struct nf_nat_ipv4_range *r=&info.range[0];
         *out=(struct nf_nat_range){.flags=r->flags,.min_addr.ip=r->min_ip,.max_addr.ip=r->max_ip,
             .min_proto=r->min,.max_proto=r->max};
-    } else if (revision<=1) memcpy(out,wire->data,sizeof(*out));
+    } else if (revision<=1) return xt_read(wire,out,sizeof(*out));
     else {
         struct nf_nat_range2 info;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         *out=(struct nf_nat_range){.flags=info.flags,.min_addr=info.min_addr,.max_addr=info.max_addr,
             .min_proto=info.min_proto,.max_proto=info.max_proto};
     }
@@ -93,16 +95,14 @@ static int target(struct md_network_filter *f,uint64_t table,const struct attrib
     const struct attribute *wire=&a[NFTA_TARGET_INFO];
     if (!strcmp(name,"NFLOG")) {
         struct xt_nflog_info info;
-        if (!wire->data || wire->flags || wire->size!=((sizeof(info)+7)&~(size_t)7)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if ((info.flags&~XT_NFLOG_MASK) || !memchr(info.prefix,0,sizeof(info.prefix))) return -EINVAL;
         e->code=MD_FILTER_LOG; e->log.group=info.group;
         memcpy(e->log.prefix,info.prefix,sizeof(info.prefix)); return 0;
     }
     if (!strcmp(name,"REJECT")) {
         unsigned mode;
-        if (!wire->data || wire->flags || wire->size!=8) return -EINVAL;
-        memcpy(&mode,wire->data,sizeof(mode));
+        if (xt_read(wire,&mode,sizeof(mode))) return -EINVAL;
         e->code=MD_FILTER_REJECT;
         if(table_family(f,table)==NFPROTO_IPV6) {
             static const signed char codes[]={0,1,2,3,4,-1,-1,5,6};
@@ -119,16 +119,14 @@ static int target(struct md_network_filter *f,uint64_t table,const struct attrib
     }
     if (!strcmp(name,"MARK")) {
         struct xt_mark_tginfo2 info;
-        if (!wire->data || wire->flags || wire->size!=sizeof(info)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         e->code=MD_FILTER_META_SET; e->key=NFT_META_MARK; e->constant=1;
         memcpy(e->value,&info.mark,4); memcpy(e->mask,&info.mask,4);
         return 0;
     }
     if (!strcmp(name,"CONNMARK")) {
         struct xt_connmark_tginfo1 info;
-        if (!wire->data || wire->flags || wire->size!=((sizeof(info)+7)&~(size_t)7)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (info.mode>XT_CONNMARK_RESTORE) return -EOPNOTSUPP;
         e->code=info.mode==XT_CONNMARK_RESTORE ? MD_FILTER_META_SET : MD_FILTER_CT_SET;
         e->key=info.mode==XT_CONNMARK_RESTORE ? NFT_META_MARK : NFT_CT_MARK;
@@ -178,8 +176,7 @@ static int compat_match(struct md_network_filter *f,uint64_t table,const struct 
     const struct attribute *wire=&a[NFTA_MATCH_INFO];
     if (!strcmp(name,"statistic")) {
         struct xt_statistic_info info;
-        if (!wire->data || wire->flags || wire->size!=sizeof(info)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (info.mode>XT_STATISTIC_MODE_MAX || (info.flags&~XT_STATISTIC_MASK)) return -EINVAL;
         e->code=MD_FILTER_STATISTIC;
         e->statistic=(struct md_filter_statistic){.mode=info.mode,.invert=!!(info.flags&XT_STATISTIC_INVERT),
@@ -189,8 +186,7 @@ static int compat_match(struct md_network_filter *f,uint64_t table,const struct 
     }
     if (!strcmp(name,"physdev")) {
         struct xt_physdev_info info;
-        if (!wire->data || wire->flags || wire->size!=((sizeof(info)+7)&~(size_t)7)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (!info.bitmask || (info.bitmask&~XT_PHYSDEV_OP_MASK) || (info.invert&~info.bitmask)) return -EINVAL;
         e->code=MD_FILTER_PHYSDEV;
         e->physdev.flags=info.bitmask; e->physdev.invert=info.invert;
@@ -200,8 +196,7 @@ static int compat_match(struct md_network_filter *f,uint64_t table,const struct 
     }
     if (!strcmp(name,"limit")) {
         struct xt_rateinfo info;
-        if (!wire->data || wire->flags || wire->size!=sizeof(info)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         uint64_t cost=(uint64_t)info.avg*(1000000000U/XT_LIMIT_SCALE);
         if (!cost || !info.burst || cost>UINT64_MAX/info.burst) return -ERANGE;
         e->code=MD_FILTER_LIMIT;
@@ -211,8 +206,7 @@ static int compat_match(struct md_network_filter *f,uint64_t table,const struct 
     if (!strcmp(name,"multiport")) {
         struct xt_multiport_v1 info={0};
         size_t size=revision ? sizeof(info) : sizeof(struct xt_multiport);
-        if (!wire->data || wire->flags || wire->size!=((size+7)&~(size_t)7)) return -EINVAL;
-        memcpy(&info,wire->data,size);
+        if (xt_read(wire,&info,size)) return -EINVAL;
         if (!info.count || info.count>XT_MULTI_PORTS || info.flags>XT_MULTIPORT_EITHER || info.invert>1) return -EINVAL;
         struct md_filter_multiport *m=&e->multiport;
         *m=(struct md_filter_multiport){.count=info.count,.direction=info.flags,.invert=info.invert};
@@ -225,16 +219,17 @@ static int compat_match(struct md_network_filter *f,uint64_t table,const struct 
     }
     if (!strcmp(name,"set")) {
         struct xt_set_info info;
-        size_t length=revision==1 ? 8 : revision==3 ? sizeof(struct xt_set_info_match_v3) : sizeof(struct xt_set_info_match_v4);
-        if (!wire->data || wire->flags || wire->size!=length) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
         if (revision==3) {
-            struct xt_set_info_match_v3 v; memcpy(&v,wire->data,sizeof(v));
+            struct xt_set_info_match_v3 v;
+            if (xt_read(wire,&v,sizeof(v))) return -EINVAL;
             if (v.packets.op || v.bytes.op || v.flags) return -EOPNOTSUPP;
+            info=v.match_set;
         } else if (revision==4) {
-            struct xt_set_info_match_v4 v; memcpy(&v,wire->data,sizeof(v));
+            struct xt_set_info_match_v4 v;
+            if (xt_read(wire,&v,sizeof(v))) return -EINVAL;
             if (v.packets.op || v.bytes.op || v.flags) return -EOPNOTSUPP;
-        }
+            info=v.match_set;
+        } else if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (info.dim!=1 || (info.flags&~(IPSET_INV_MATCH|IPSET_DIM_ONE_SRC))) return -EOPNOTSUPP;
         struct md_filter_set *s=md_ipset_find(f,NULL,info.index);
         if (!s) return -ENOENT;
@@ -246,8 +241,8 @@ static int compat_match(struct md_network_filter *f,uint64_t table,const struct 
     }
     if (!strcmp(name,"icmp") || !strcmp(name,"icmp6")) {
         _Static_assert(sizeof(struct ipt_icmp)==4 && sizeof(struct ip6t_icmp)==4,"ICMP match ABI");
-        if (!wire->data || wire->flags || wire->size!=8) return -EINVAL;
-        const unsigned char *info=wire->data;
+        unsigned char info[4];
+        if (xt_read(wire,info,sizeof(info))) return -EINVAL;
         if (info[3]&~IPT_ICMP_INV) return -EINVAL;
         e->code=MD_FILTER_ICMP_MATCH;
         e->key=table_family(f,table)==NFPROTO_IPV4 ? IPPROTO_ICMP : IPPROTO_ICMPV6;
@@ -256,24 +251,21 @@ static int compat_match(struct md_network_filter *f,uint64_t table,const struct 
     }
     if (!strcmp(name,"pkttype")) {
         struct xt_pkttype_info info;
-        if (!wire->data || wire->flags || wire->size!=sizeof(info)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (info.pkttype<0 || info.pkttype>255 || (info.invert!=0 && info.invert!=1)) return -EINVAL;
         e->code=MD_FILTER_PACKET_TYPE; e->key=(unsigned)info.pkttype; e->operation=(unsigned)info.invert;
         return 0;
     }
     if (!strcmp(name,"rpfilter")) {
         struct xt_rpfilter_info info;
-        if (!wire->data || wire->flags || wire->size!=8) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (info.flags&~(XT_RPFILTER_LOOSE|XT_RPFILTER_VALID_MARK|XT_RPFILTER_ACCEPT_LOCAL|XT_RPFILTER_INVERT)) return -EINVAL;
         e->code=MD_FILTER_REVERSE_PATH; e->key=info.flags;
         return 0;
     }
     if (!strcmp(name,"addrtype")) {
         struct xt_addrtype_info_v1 info;
-        if (!wire->data || wire->flags || wire->size!=sizeof(info)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if ((info.flags&~(XT_ADDRTYPE_INVERT_SOURCE|XT_ADDRTYPE_INVERT_DEST))
                 || ((info.source|info.dest)&~(XT_ADDRTYPE_LOCAL|XT_ADDRTYPE_UNICAST))) return -EOPNOTSUPP;
         e->code=MD_FILTER_ADDRESS_TYPE; e->key=info.source; e->aux=info.dest;
@@ -283,23 +275,21 @@ static int compat_match(struct md_network_filter *f,uint64_t table,const struct 
     }
     if (!strcmp(name,"mark") || !strcmp(name,"connmark")) {
         struct xt_mark_mtinfo1 info;
-        if (!wire->data || wire->flags || wire->size!=((sizeof(info)+7)&~(size_t)7)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (info.invert>1) return -EINVAL;
         e->code=!strcmp(name,"connmark") ? MD_FILTER_CONNMARK_MATCH : MD_FILTER_MARK_MATCH;
         e->key=info.mark; e->aux=info.mask; e->operation=info.invert;
         return 0;
     }
     if (!strcmp(name,"comment")) {
-        if (!wire->data || wire->flags || wire->size!=sizeof(struct xt_comment_info)) return -EINVAL;
+        if (xt_read(wire,NULL,sizeof(struct xt_comment_info))) return -EINVAL;
         /* Comments always match; their bytes remain in the rule's wire view. */
         e->code=MD_FILTER_VERDICT; e->operation=NFT_CONTINUE;
         return 0;
     }
     if (!strcmp(name,"conntrack")) {
         struct xt_conntrack_mtinfo3 info;
-        if (!wire->data || wire->flags || wire->size!=((sizeof(info)+7)&~(size_t)7)) return -EINVAL;
-        memcpy(&info,wire->data,sizeof(info));
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         /* NAT aliases are ORed with ordinary state, not an additional AND
          * predicate. Keep status separate from nft's state encoding. */
         unsigned nat=XT_CONNTRACK_STATE_SNAT|XT_CONNTRACK_STATE_DNAT;
@@ -312,17 +302,17 @@ static int compat_match(struct md_network_filter *f,uint64_t table,const struct 
         return 0;
     }
     int tcp=!strcmp(name,"tcp");
-    size_t size=tcp ? sizeof(struct xt_tcp) : sizeof(struct xt_udp);
-    if (!wire->data || wire->flags || wire->size!=((size+7)&~(size_t)7)) return -EINVAL;
     struct md_filter_transport *t=&e->transport;
     unsigned inversion;
     if (tcp) {
-        struct xt_tcp info; memcpy(&info,wire->data,sizeof(info));
+        struct xt_tcp info;
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (info.option || info.flg_mask || info.flg_cmp || (info.invflags&~(XT_TCP_INV_SRCPT|XT_TCP_INV_DSTPT))) return -EOPNOTSUPP;
         memcpy(t->source,info.spts,sizeof(t->source)); memcpy(t->destination,info.dpts,sizeof(t->destination));
         inversion=info.invflags;
     } else {
-        struct xt_udp info; memcpy(&info,wire->data,sizeof(info));
+        struct xt_udp info;
+        if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if (info.invflags&~(XT_UDP_INV_SRCPT|XT_UDP_INV_DSTPT)) return -EOPNOTSUPP;
         memcpy(t->source,info.spts,sizeof(t->source)); memcpy(t->destination,info.dpts,sizeof(t->destination));
         inversion=info.invflags;
@@ -450,8 +440,8 @@ static int expression(struct md_network_filter *f,uint64_t table,
         NUM(NFTA_PAYLOAD_BASE,e->key); NUM(NFTA_PAYLOAD_OFFSET,e->aux); NUM(NFTA_PAYLOAD_LEN,e->size);
         if (e->key==NFT_PAYLOAD_NETWORK_HEADER) {
             unsigned family=table_family(f,table);
-            int v4=(e->aux==9 && e->size==1) || (e->aux>=12 && e->aux<20 && e->size<=20-e->aux);
-            int v6=(e->aux==6 && e->size==1) || (e->aux>=8 && e->aux<40 && e->size<=40-e->aux);
+            int v4=(e->aux==9 && e->size==1) || (e->aux>=12 && md_filter_ip_header_fits(e,AF_INET));
+            int v6=(e->aux==6 && e->size==1) || (e->aux>=8 && md_filter_ip_header_fits(e,AF_INET6));
             if (!(family!=NFPROTO_IPV6 && v4) && !(family!=NFPROTO_IPV4 && v6)) return -EOPNOTSUPP;
         } else if (e->key!=NFT_PAYLOAD_TRANSPORT_HEADER || e->aux>=4 || e->size>4-e->aux) return -EOPNOTSUPP;
         REG(NFTA_PAYLOAD_DREG,e->size,e->dst,1);
@@ -735,16 +725,13 @@ int md_nft_emit_expressions(struct md_network_filter *f,const struct md_filter_r
             if (e->operation) PUT(u32(o,NFTA_LOOKUP_FLAGS,e->operation));
             PUT(md_network_message_end_nest(o,data));
         } else if (e->code==MD_FILTER_VERDICT && ((int)e->operation==NFT_JUMP || (int)e->operation==NFT_GOTO)) {
-            struct md_filter_chain *c=md_filter_chain_find(f,0,NULL,e->target,0);
-            if (!c) return -ENOENT;
-            size_t value=0,verdict=0;
+            struct md_filter_verdict v={e->operation,e->target};
+            size_t value=0;
             PUT(md_network_message_nest(o,NFTA_EXPR_DATA,&data));
             PUT(u32(o,NFTA_IMMEDIATE_DREG,NFT_REG_VERDICT));
             PUT(md_network_message_nest(o,NFTA_IMMEDIATE_DATA,&value));
-            PUT(md_network_message_nest(o,NFTA_DATA_VERDICT,&verdict));
-            PUT(u32(o,NFTA_VERDICT_CODE,e->operation));
-            PUT(md_network_message_attribute(o,NFTA_VERDICT_CHAIN,c->name,strlen(c->name)+1));
-            PUT(md_network_message_end_nest(o,verdict)); PUT(md_network_message_end_nest(o,value));
+            PUT(md_nft_emit_verdict(f,0,&v,o));
+            PUT(md_network_message_end_nest(o,value));
             PUT(md_network_message_end_nest(o,data));
         } else PUT(md_network_message_attribute(o,NFTA_EXPR_DATA|NLA_F_NESTED,a[NFTA_EXPR_DATA].data,a[NFTA_EXPR_DATA].size));
         PUT(md_network_message_end_nest(o,entry)); offset+=NLA_ALIGN(item->nla_len);

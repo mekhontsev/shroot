@@ -6,7 +6,6 @@ Reuses the selected store with private API mounts. Never reboots the host.
 """
 import argparse
 import ctypes
-import json
 import os
 import re
 from pathlib import Path
@@ -311,26 +310,24 @@ def run(args, suite):
     for address in args.dns:
         prefix += ['--dns', address]
     label = 'os-boot-' + suite.report['id']
-    created = False
     try:
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        created = True
-        if args.init == 'openrc':
-            suite.upload(Path(__file__), suite.base + '/observer.py')
-            suite.upload(Path(__file__).with_name('init_fixture.py'),
-                                   suite.base + '/init_fixture.py')
-        program = {'systemd': SYSTEMD, 'openrc': OPENRC, 'runit': RUNIT}[args.init]
-        if args.service_io:
-            suite.upload(Path(__file__).with_name('boot_service_io.py'),
-                                   suite.base + '/boot_service_io.py')
-        probes = {'avahi-daemon.service': 'avahi', 'snap.cups.cupsd.service': 'cups', 'firewalld.service': 'firewalld'}
-        for unit, probe in probes.items():
-            if probe in args.service_io and unit not in args.restart_service:
-                args.restart_service.append(unit)
-        for unit in args.restart_service:
-            probe = probes.get(unit)
-            check_io = f'python3 "$1/boot_service_io.py" {probe}' if probe in args.service_io else ':'
-            checks = f'''
+        with suite.guest_directories(prefix, target):
+            if args.init == 'openrc':
+                suite.upload(Path(__file__), suite.base + '/observer.py')
+                suite.upload(Path(__file__).with_name('init_fixture.py'),
+                                       suite.base + '/init_fixture.py')
+            program = {'systemd': SYSTEMD, 'openrc': OPENRC, 'runit': RUNIT}[args.init]
+            if args.service_io:
+                suite.upload(Path(__file__).with_name('boot_service_io.py'),
+                                       suite.base + '/boot_service_io.py')
+            probes = {'avahi-daemon.service': 'avahi', 'snap.cups.cupsd.service': 'cups', 'firewalld.service': 'firewalld'}
+            for unit, probe in probes.items():
+                if probe in args.service_io and unit not in args.restart_service:
+                    args.restart_service.append(unit)
+            for unit in args.restart_service:
+                probe = probes.get(unit)
+                check_io = f'python3 "$1/boot_service_io.py" {probe}' if probe in args.service_io else ':'
+                checks = f'''
         for cycle in 1 2 3; do
             if ! {check_io} || ! systemctl is-active '{unit}' || ! systemctl stop '{unit}' \
                     || test "$(systemctl show -p Result --value '{unit}')" != success \
@@ -347,21 +344,21 @@ def run(args, suite):
         fi
         echo 'PASS repeated service restart: {unit}'
 '''
-            program = program.replace('        systemctl restart systemd-logind.service',
-                                      checks + '        systemctl restart systemd-logind.service')
-        if args.networkd_ipv6:
-            suite.upload(Path(__file__).with_name('networkd_ipv6_fixture.py'),
-                                   suite.base + '/networkd_ipv6_fixture.py')
-            program = program.replace('        systemctl restart systemd-logind.service',
-                                      '        python3 "$1/networkd_ipv6_fixture.py"\n'
-                                      '        systemctl restart systemd-logind.service')
-        if args.binfmt:
-            # Runtime configuration only; systemd itself orders and starts the
-            # stock mount and service. No manual mount can hide a boot failure.
-            program = '''mkdir -p /run/binfmt.d
+                program = program.replace('        systemctl restart systemd-logind.service',
+                                          checks + '        systemctl restart systemd-logind.service')
+            if args.networkd_ipv6:
+                suite.upload(Path(__file__).with_name('networkd_ipv6_fixture.py'),
+                                       suite.base + '/networkd_ipv6_fixture.py')
+                program = program.replace('        systemctl restart systemd-logind.service',
+                                          '        python3 "$1/networkd_ipv6_fixture.py"\n'
+                                          '        systemctl restart systemd-logind.service')
+            if args.binfmt:
+                # Runtime configuration only; systemd itself orders and starts the
+                # stock mount and service. No manual mount can hide a boot failure.
+                program = '''mkdir -p /run/binfmt.d
 printf ':md-boot:E::mdboot::/bin/true:P\\n' > /run/binfmt.d/md-boot.conf
 ''' + program
-            checks = '''
+                checks = '''
         systemctl is-active proc-sys-fs-binfmt_misc.mount systemd-binfmt.service
         grep -Fx enabled /proc/sys/fs/binfmt_misc/md-boot
         printf 'not an executable\\n' > /tmp/fixture.mdboot
@@ -373,10 +370,10 @@ printf ':md-boot:E::mdboot::/bin/true:P\\n' > /run/binfmt.d/md-boot.conf
         /tmp/fixture.mdboot
         echo 'PASS binfmt boot registration, execution and service lifecycle'
 '''
-            program = program.replace('        systemctl restart systemd-logind.service',
-                                      checks + '        systemctl restart systemd-logind.service')
-        if args.rtkit:
-            checks = '''
+                program = program.replace('        systemctl restart systemd-logind.service',
+                                          checks + '        systemctl restart systemd-logind.service')
+            if args.rtkit:
+                checks = '''
         systemctl start rtkit-daemon.service
         systemctl is-active rtkit-daemon.service
         busctl --system get-property org.freedesktop.RealtimeKit1 /org/freedesktop/RealtimeKit1 org.freedesktop.RealtimeKit1 MaxRealtimePriority
@@ -384,71 +381,63 @@ printf ':md-boot:E::mdboot::/bin/true:P\\n' > /run/binfmt.d/md-boot.conf
         busctl --system call org.freedesktop.RealtimeKit1 /org/freedesktop/RealtimeKit1 org.freedesktop.DBus.Peer Ping
         systemctl stop rtkit-daemon.service
 '''
-            program = program.replace('        systemctl restart systemd-logind.service',
-                                      checks + '        systemctl restart systemd-logind.service')
-        boot = ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
-                '--uts', '--ipc', '--cgroup', '/bin/sh', '-ec', prepare_init() + program, 'boot-test', target,
-                'diagnostic' if args.diagnostic_console else 'normal']
-        if args.drop_capability:
-            boot = ['/usr/bin/setpriv', '--bounding-set=' + ','.join('-' + cap for cap in args.drop_capability),
-                    '--', *boot]
-        if args.trace:
-            boot = ['/usr/bin/strace', '-f', '-s', '256', '-e',
-                    'trace=' + TRACE_SYSCALLS,
-                    '-o', target + '/boot.trace'] + boot
-        # EVENT_WAIT: PTY and PID1 completion, never an elapsed-time boot verdict.
-        command = prefix + diagnostic_options(args.diagnostics) + ['--env', 'SHROOT_GUEST_LABEL=' + label,
-                            '--bind', suite.base, target, '--deadline-seconds', '180', '--',
-                            '/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
-        if args.init == 'systemd':
-            boot_log = suite.command(command, timeout=205)
-        else:
-            server = Server(suite, command)
-            try:
-                manager = 'OpenRC' if args.init == 'openrc' else 'runit'
-                # Either verdict ends observation; only the result file below
-                # can establish success after exact launch cleanup.
-                server.ready(manager + ' stock PID1 boot and service lifecycle', timeout=120)
-            finally:
+                program = program.replace('        systemctl restart systemd-logind.service',
+                                          checks + '        systemctl restart systemd-logind.service')
+            boot = ['/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
+                    '--uts', '--ipc', '--cgroup', '/bin/sh', '-ec', prepare_init() + program, 'boot-test', target,
+                    'diagnostic' if args.diagnostic_console else 'normal']
+            if args.drop_capability:
+                boot = ['/usr/bin/setpriv', '--bounding-set=' + ','.join('-' + cap for cap in args.drop_capability),
+                        '--', *boot]
+            if args.trace:
+                boot = ['/usr/bin/strace', '-f', '-s', '256', '-e',
+                        'trace=' + TRACE_SYSCALLS,
+                        '-o', target + '/boot.trace'] + boot
+            # EVENT_WAIT: PTY and PID1 completion, never an elapsed-time boot verdict.
+            command = prefix + diagnostic_options(args.diagnostics) + ['--env', 'SHROOT_GUEST_LABEL=' + label,
+                                '--bind', suite.base, target, '--deadline-seconds', '180', '--',
+                                '/usr/bin/script', '-q', '-e', '-c', shlex.join(boot), '/dev/null']
+            if args.init == 'systemd':
+                boot_log = suite.command(command, timeout=205)
+            else:
+                server = Server(suite, command)
                 try:
-                    # The registry pins the exact supervisor with pidfd. Closing
-                    # the console alone need not terminate its detached init tree.
-                    def launches():
-                        records = suite.command(suite.image_command('launches', args.store))
-                        return [json.loads(line) for line in records.splitlines() if line.strip()]
-
-                    stop_init_launch(suite, args.store, label)
-                    # EVENT_WAIT: the cancelled launch returns and closes its
-                    # inherited output. The bound is failure, not readiness.
-                    server.process.join(30)
-                    assert not server.process.is_alive(), 'init cancellation did not complete'
-                    assert server.error is None, server.error
-                    remaining = launches()
-                    assert not any(item['label'] == label for item in remaining), remaining
+                    manager = 'OpenRC' if args.init == 'openrc' else 'runit'
+                    # Either verdict ends observation; only the result file below
+                    # can establish success after exact launch cleanup.
+                    server.ready(manager + ' stock PID1 boot and service lifecycle', timeout=120)
                 finally:
-                    server.close()
-            boot_log = ''.join(server.log)
-        suite.report['bootLog'] = boot_log
-        if args.init == 'systemd':
-            check_systemd_boot(boot_log)
-        elif args.init == 'runit':
-            check_runit_boot(boot_log)
-        result = suite.command(['cat', suite.base + '/result'])
-        assert result.strip() == '0', result
+                    try:
+                        # The registry pins the exact supervisor with pidfd. Closing
+                        # the console alone need not terminate its detached init tree.
+                        stop_init_launch(suite, args.store, label)
+                        # EVENT_WAIT: the cancelled launch returns and closes its
+                        # inherited output. The bound is failure, not readiness.
+                        server.process.join(30)
+                        assert not server.process.is_alive(), 'init cancellation did not complete'
+                        assert server.error is None, server.error
+                        remaining = suite.launches(args.store)
+                        assert not any(item['label'] == label for item in remaining), remaining
+                    finally:
+                        server.close()
+                boot_log = ''.join(server.log)
+            suite.report['bootLog'] = boot_log
+            if args.init == 'systemd':
+                check_systemd_boot(boot_log)
+            elif args.init == 'runit':
+                check_runit_boot(boot_log)
+            result = suite.command(['cat', suite.base + '/result'])
+            assert result.strip() == '0', result
     except Exception as error:
         suite.report['failure'] = repr(error)
         raise
     finally:
-        try:
-            for name in ('boot.log', 'services.log', 'stock-services.log', 'journal.log', 'state', 'result'):
-                suite.command([suite.executor.shell, '-c', 'test ! -f "$1" || tail -200 "$1"',
-                               'boot-log', suite.base + '/' + name])
-            if args.trace:
-                suite.download(suite.base + '/boot.trace',
-                                         args.output / (suite.report['id'] + '.trace'))
-        finally:
-            if created:
-                suite.command(prefix + ['--', '/bin/rmdir', target])
+        for name in ('boot.log', 'services.log', 'stock-services.log', 'journal.log', 'state', 'result'):
+            suite.command([suite.executor.shell, '-c', 'test ! -f "$1" || tail -200 "$1"',
+                           'boot-log', suite.base + '/' + name])
+        if args.trace:
+            suite.download(suite.base + '/boot.trace',
+                                     args.output / (suite.report['id'] + '.trace'))
     suite.report['passed'] = True
 
 

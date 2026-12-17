@@ -1,5 +1,4 @@
 #include "bpf_map.h"
-#include "bpf_handle.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -45,10 +44,7 @@ struct md_bpf_map *md_bpf_map_new(struct md_bpf_maps *owner,const struct bpf_map
     if (!info->key_size || !info->value_size || !info->max_entries) { errno=EINVAL; return NULL; }
     if (info->key_size>MD_BPF_MAP_KEY_MAX || info->value_size>MD_BPF_MAP_VALUE_MAX
             || info->max_entries>65536) { errno=E2BIG; return NULL; }
-    if (strnlen(info->name,sizeof(info->name))==sizeof(info->name)) { errno=EINVAL; return NULL; }
-    for (const char *s=info->name;*s;++s)
-        if (!((*s>='a' && *s<='z') || (*s>='A' && *s<='Z') || (*s>='0' && *s<='9')
-                || *s=='_' || *s=='.')) { errno=EINVAL; return NULL; }
+    if (!md_bpf_name_valid(info->name)) { errno=EINVAL; return NULL; }
     struct md_bpf_map *m=calloc(1,sizeof(*m));
     if (!m) return NULL;
     m->owner=owner; m->refs=1; m->info=*info;
@@ -63,10 +59,6 @@ struct md_bpf_map *md_bpf_map_new(struct md_bpf_maps *owner,const struct bpf_map
     }
     pthread_mutex_unlock(&owner->lock);
     if (r) { free(m); errno=r; return NULL; } return m;
-}
-struct md_bpf_map *md_bpf_map_retain(struct md_bpf_map *m) {
-    if (m) { pthread_mutex_lock(&m->owner->lock); ++m->refs; pthread_mutex_unlock(&m->owner->lock); }
-    return m;
 }
 void md_bpf_map_release(struct md_bpf_map *m) {
     if (!m) return;
@@ -131,11 +123,4 @@ int md_bpf_map_element(struct md_bpf_map *m,unsigned command,const void *key,con
         if (!r) memcpy(e->data+m->info.key_size,value,m->info.value_size);
     }
     pthread_mutex_unlock(&m->owner->lock); return r;
-}
-static void *retain(void *m) { return md_bpf_map_retain(m); }
-static void release(void *m) { md_bpf_map_release(m); }
-static const struct md_bpf_handle_type handle_type={retain,release};
-struct md_bpf_map *md_bpf_map_control(struct md_control_file file) { return md_bpf_handle_object(file,&handle_type); }
-int md_bpf_map_open(struct md_bpf_map *m,const struct md_identity *id,const struct md_control_file_ops **ops,void **context) {
-    return md_bpf_handle_open(&handle_type,m,id,ops,context);
 }

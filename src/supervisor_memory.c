@@ -20,6 +20,7 @@
 #include "ipc_namespace.h"
 #include "linux_abi.h"
 #include "memory_replace.h"
+#include "memory_admission.h"
 #include "mount_policy.h"
 #include "namespace_broker.h"
 #include "pid_namespace.h"
@@ -30,11 +31,13 @@
 #include "seccomp_capture.h"
 #include "seccomp_install.h"
 #include "seccomp_policy.h"
+#include "sealed_manifest.h"
 #include "supervisor_actors.h"
 #include "supervisor_debug.h"
 #include "supervisor_descriptors.h"
 #include "supervisor_execution.h"
 #include "supervisor_fs.h"
+#include "supervisor_image.h"
 #include "supervisor_internal.h"
 #include "supervisor_io.h"
 #include "supervisor_memory.h"
@@ -100,8 +103,7 @@ void memory_operation_discard(struct thread *t) {
     retry_clear(t,RETRY_MEMORY_ACCESS); t->memory_op.access_retry=NULL;
     if (t->memory_op.svc_pool) {
         struct svc_pool_mapping *owner=t->memory_op.svc_pool;
-        if (owner->order.queue && md_resource_order_cancel(&owner->order)==1)
-            CHECK(!md_resource_order_complete(&owner->order));
+        CHECK(!md_resource_order_release(&owner->order));
         t->memory_op.svc_pool=NULL; free(owner);
     }
     if (t->memory_op.mapping) {
@@ -110,10 +112,8 @@ void memory_operation_discard(struct thread *t) {
         if (owner->started) CHECK(!md_task_helper_detach(helpers,t->pid));
         else mapping_discard(owner);
     }
-    if (t->memory_op.order.queue && md_resource_order_cancel(&t->memory_op.order)==1)
-        CHECK(!md_resource_order_complete(&t->memory_op.order));
-    if (t->memory_op.files.table && md_fd_order_cancel(&t->memory_op.files)==1)
-        CHECK(!md_fd_order_complete(&t->memory_op.files));
+    CHECK(!md_resource_order_release(&t->memory_op.order));
+    CHECK(!md_fd_order_release(&t->memory_op.files));
     md_memory_mapping_abandon(t->memory,&t->memory_op.change);
     t->memory_op.action=0; t->memory_op.arguments_only=0;
 }
@@ -168,8 +168,7 @@ int svc_pool_begin(struct thread *t,const struct user_pt_regs *regs,int status,c
         }
         md_task_checkpoint_restore(&checkpoints,t->pid);
     }
-    if (owner->order.queue && md_resource_order_cancel(&owner->order)==1)
-        CHECK(!md_resource_order_complete(&owner->order));
+    CHECK(!md_resource_order_release(&owner->order));
     free(owner); return 0;
 }
 
@@ -232,7 +231,6 @@ static void mapping_retire(struct mapping_owner *owner,struct thread *t);
 static int mapping_helper_start(struct thread *t);
 static int mapping_direct_start(struct thread *t);
 static int memory_context(struct thread *t,struct user_pt_regs *regs);
-static int entry_snapshot_change(const struct thread *t,long nr,const __u64 *args);
 static int memory_observation(struct thread *t,const struct ptrace_syscall_info *info,
         struct seccomp_data *observed,int *native_entry);
 static void memory_capture_complete(void *context,struct md_task_helper_result result);
@@ -294,12 +292,18 @@ static void probe_begin(struct thread *t, const struct user_pt_regs *regs) {
 }
 
 static void buffer_mapping_turn_end(struct buffer_mapping *owner) {
-    if (owner->turn.queue && md_resource_order_cancel(&owner->turn)==1)
-        CHECK(!md_resource_order_complete(&owner->turn));
+    CHECK(!md_resource_order_release(&owner->turn));
     md_memory_release(owner->memory); owner->memory=NULL;
 }
 
 static void buffer_mapping_release(struct buffer_mapping *owner) {
+    if (owner->saved_scratch) {
+        struct md_buffer_span span;
+        CHECK(!md_buffer_span(&owner->scratch,&span));
+        memcpy(span.data,owner->saved_scratch,md_task_helper_map_scratch_size());
+        free(owner->saved_scratch);
+    }
+    md_wait_storage_release(owner->storage);
     buffer_mapping_turn_end(owner);
     CHECK(!md_buffer_release(&owner->scratch));
     md_buffers_release(owner->buffers);
@@ -311,9 +315,18 @@ static void buffer_mapping_complete(void *context,struct md_task_helper_result r
     struct buffer_mapping *owner=context;
     struct thread *t=owner->caller ? find_thread(owner->caller) : NULL;
     CHECK(result.descriptor<0 && !result.received);
+    if (owner->storage && result.value>0)
+        md_wait_storage_publish(owner->storage,(uintptr_t)result.value);
     if (t && t->memory_op.buffer_mapping==owner) {
         long error=result.value;
-        if (error>=0 && owner->policy) {
+        if (owner->storage) {
+            void (*ready)(struct thread *,long)=owner->storage_ready;
+            t->memory_op.buffer_mapping=NULL; t->kernel_stopped=1;
+            buffer_capture(t,&owner->continuation);
+            buffer_mapping_release(owner);
+            ready(t,error ? error : -EIO);
+            return;
+        } else if (error>=0 && owner->policy) {
             uintptr_t base=(uintptr_t)error;
             struct md_interception_buffer buffer={0};
             struct md_buffer_span span;
@@ -352,18 +365,32 @@ static void buffer_mapping_complete(void *context,struct md_task_helper_result r
 int buffer_mapping_start(struct thread *t,const struct user_pt_regs *regs,
         struct buffer_mapping *owner) {
     owner->caller=t->pid; owner->continuation=*regs;
-    int error=md_buffers_take(md_memory_buffers(t->memory),&owner->scratch);
+    int error;
+    if (owner->storage) {
+        /* All ordinary slots can be occupied by callers preparing to park.
+         * Borrow only this caller's slot; restore the helper's exact footprint
+         * before the adapter consumes its original poll operands. */
+        struct md_buffer_span span;
+        size_t bytes=md_task_helper_map_scratch_size();
+        error=md_buffer_pin(&t->fs.buffer,&owner->scratch);
+        if (!error) error=md_buffer_span(&owner->scratch,&span);
+        if (!error && span.size<bytes) error=-EINVAL;
+        if (!error && !(owner->saved_scratch=malloc(bytes))) error=-ENOMEM;
+        if (!error) memcpy(owner->saved_scratch,span.data,bytes);
+    } else error=md_buffers_take(md_memory_buffers(t->memory),&owner->scratch);
     if (!error) error=task_observe_exit(t);
     if (!error) {
-        struct md_interception_buffers *buffers=owner->buffers;
+        size_t bytes=owner->storage ? md_wait_storage_size(owner->storage) : md_buffers_size(owner->buffers);
+        int source=owner->storage ? md_sealed_zero_backing("shroot-wait",bytes) : md_buffers_fd(owner->buffers);
         const struct md_task_helper_request request={.kind=MD_TASK_HELPER_MAP,
-            .mapping={.source=md_buffers_fd(buffers),.size=md_buffers_size(buffers),
-                .protection=PROT_READ|((owner->channels || owner->clients) ? PROT_WRITE : 0),
-                .flags=owner->clients ? MAP_PRIVATE : MAP_SHARED}};
+            .mapping={.source=source,.size=bytes,
+                .protection=PROT_READ|((owner->channels || owner->clients || owner->storage) ? PROT_WRITE : 0),
+                .flags=owner->clients || owner->storage ? MAP_PRIVATE : MAP_SHARED}};
         /* The existing private-table mapper needs no application FD slot.
          * Filter admission or channel expansion owns the address-space turn. */
-        error=md_task_helper_begin(helpers,t->pid,t->tgid,regs,&abi,t->memory,&owner->scratch,
+        error=source<0 ? source : md_task_helper_begin(helpers,t->pid,t->tgid,regs,&abi,t->memory,&owner->scratch,
             &request,buffer_mapping_complete,owner);
+        if (owner->storage && source>=0) close(source);
     }
     if (error) {
         buffer_mapping_release(owner);
@@ -401,6 +428,12 @@ void entry_mapping_progress(struct thread *t) {
         retry_wait(t,RETRY_ENTRY_MAPPING); return;
     }
     CHECK(!md_resource_order_start(&owner->turn));
+    if (owner->storage) {
+        t->memory_op.buffer_mapping=NULL;
+        int error=buffer_mapping_start(t,&owner->continuation,owner);
+        if (error) buffer_reply(t,error);
+        return;
+    }
     /* Another expansion or thread exit may already have supplied the space. */
     long result=entry_mapping_space(t,owner->clients,owner->client_bucket);
     t->memory_op.buffer_mapping=NULL;
@@ -414,13 +447,9 @@ void entry_mapping_progress(struct thread *t) {
     if (error) buffer_reply(t,error);
 }
 
-static void entry_mapping_begin(struct thread *t,const struct user_pt_regs *regs,int clients) {
-    long result=entry_mapping_space(t,clients,(unsigned)regs->regs[1]);
-    if (result!=-EAGAIN) { buffer_reply(t,result); return; }
-    struct buffer_mapping *owner=calloc(1,sizeof(*owner));
+static void buffer_mapping_enqueue(struct thread *t,const struct user_pt_regs *regs,struct buffer_mapping *owner) {
     int error=owner ? 0 : -ENOMEM;
     if (!error) {
-        owner->channels=!clients; owner->clients=clients; owner->client_bucket=(unsigned)regs->regs[1];
         owner->caller=t->pid; owner->continuation=*regs;
         owner->memory=md_memory_fork(t->memory,1);
         error=owner->memory ? md_memory_order_begin(owner->memory,&owner->turn,fd_wakeup) : -ENOMEM;
@@ -432,6 +461,23 @@ static void entry_mapping_begin(struct thread *t,const struct user_pt_regs *regs
         t->memory_op.buffer_mapping=owner;
         entry_mapping_progress(t);
     }
+}
+
+void buffer_wait_storage_begin(struct thread *t,const struct user_pt_regs *regs,struct md_wait_storage *storage,
+        void (*ready)(struct thread *,long)) {
+    struct buffer_mapping *owner=calloc(1,sizeof(*owner));
+    if (owner) { owner->storage=md_wait_storage_retain(storage); owner->storage_ready=ready; }
+    buffer_mapping_enqueue(t,regs,owner);
+}
+
+static void entry_mapping_begin(struct thread *t,const struct user_pt_regs *regs,int clients) {
+    long result=entry_mapping_space(t,clients,(unsigned)regs->regs[1]);
+    if (result!=-EAGAIN) { buffer_reply(t,result); return; }
+    struct buffer_mapping *owner=calloc(1,sizeof(*owner));
+    if (owner) {
+        owner->channels=!clients; owner->clients=clients; owner->client_bucket=(unsigned)regs->regs[1];
+    }
+    buffer_mapping_enqueue(t,regs,owner);
 }
 
 static void memory_open_retry(struct thread *t) {
@@ -543,13 +589,9 @@ static void mapping_delivery_release(struct mapping_owner *owner) {
     md_fd_origins_finish(&owner->delivery,-ECANCELED);
     if (owner->loan) {
         CHECK(owner->loan->number<0);
-        md_fd_loan_end(owner->loan->loan);
-        md_fd_loan_release(owner->loan->loan);
-        md_fd_origins_unpin(owner->loan->loan_table);
-        free(owner->loan); owner->loan=NULL;
+        loan_release_reserved(&owner->loan);
     }
-    if (owner->files.table && md_fd_order_cancel(&owner->files)==1)
-        CHECK(!md_fd_order_complete(&owner->files));
+    CHECK(!md_fd_order_release(&owner->files));
 }
 
 static void mapping_guard_release(struct mapping_owner *owner) {
@@ -569,19 +611,26 @@ static void mapping_complete(void *context, struct md_task_helper_result result)
     int guarded=owner==mapping_execution;
     mapping_guard_release(owner);
     mapping_delivery_release(owner);
-    if (owner->file) {
-        md_memory_mapping_finish(owner->memory,&owner->change,value);
-        if (value>=0) CHECK(!md_shm_unmapped(owner->space,(uintptr_t)value,
-            (owner->request.size+md_page_size-1)&~(md_page_size-1),owner->group,owner->process));
-    } else if (value>=0) {
-        unsigned long args[4]={(unsigned long)value};
-        CHECK(!md_shm_call(NULL,owner->space,&owner->pending,NULL,owner->group,owner->process,MD_SHM_ATTACHED,args,NULL));
-    } else CHECK(!md_shm_abort(&owner->pending));
+    /* Confirm the replacement before retiring old fragments. The pending
+     * attachment pins even a removed segment through a self-replacement. */
+    if (value>=0 && md_mapping_replaces(owner->request.flags)) {
+        md_svc_registry_mapping_changed(md_memory_svc(owner->memory),value,owner->change.length);
+        CHECK(!md_shm_unmapped(owner->space,value,owner->change.length,owner->group,owner->process));
+    }
+    md_memory_mapping_finish(owner->memory,&owner->change,value);
+    if (!owner->file) {
+        if (value>=0) {
+            unsigned long args[4]={(unsigned long)value};
+            CHECK(!md_shm_call(NULL,owner->space,&owner->pending,NULL,owner->group,owner->process,MD_SHM_ATTACHED,args,NULL));
+        } else {
+            if (value==-EEXIST && (owner->request.flags&MAP_FIXED_NOREPLACE)) value=-EINVAL;
+            CHECK(!md_shm_abort(&owner->pending));
+        }
+    }
     CHECK(!md_shm_space_release(owner->space));
     md_pid_identity_release(owner->process);
     if (owner->request.source>=0) close(owner->request.source);
-    if (owner->order.queue && md_resource_order_cancel(&owner->order)==1)
-        CHECK(!md_resource_order_complete(&owner->order));
+    CHECK(!md_resource_order_release(&owner->order));
     md_memory_release(owner->memory);
     struct thread *t=owner->caller ? find_thread(owner->caller) : NULL;
     if (t && t->memory_op.mapping==owner) {
@@ -714,13 +763,9 @@ static int mapping_direct_start(struct thread *t) {
         CHECK(stop.kind==MD_TASK_QUIESCE_HELD);
         owner->borrowed=1;
     }
-    struct task_action *loan=calloc(1,sizeof(*loan));
-    if (!loan) return -ENOMEM;
-    owner->loan=loan; loan->number=-1;
-    loan->loan_table=md_fd_origins_pin(t->resources.files);
-    loan->loan=md_fd_loan_new(t->resources.files);
-    int error=loan->loan ? md_fd_origins_prepare(t->resources.files,NULL,FD_CLOEXEC,&owner->delivery) : -ENOMEM;
-    if (!error) error=md_fd_origins_prepare_loan(&owner->delivery,loan->loan);
+    int error=loan_reserve(t->resources.files,&owner->loan);
+    if (!error) error=md_fd_origins_prepare(t->resources.files,NULL,FD_CLOEXEC,&owner->delivery);
+    if (!error) error=md_fd_origins_prepare_loan(&owner->delivery,owner->loan->loan);
     if (!error) error=md_task_mapping_begin(&owner->direct,native_trace,t->pid,
         &owner->continuation,&abi,&owner->request);
     if (error==-ESRCH) t->resume_lost=1;
@@ -742,6 +787,9 @@ static void mapping_admitted(struct thread *t) {
         owner->continuation=t->fs.registers;
         owner->admitted=1;
         error=task_observe_exit(t);
+        if (!error && md_mapping_replaces(owner->request.flags))
+            error=md_svc_registry_unpatch(md_memory_svc(owner->memory),t->pid,
+                owner->request.address,owner->change.length);
         if (!error && direct) owner->guarded=!md_task_mapping_safe(owner->request.source);
     }
     if (!error) error=direct ? mapping_direct_start(t) : mapping_helper_start(t);
@@ -757,11 +805,15 @@ void mapping_start(struct thread *t) {
     if (md_resource_order_state(&owner->order)!=MD_RESOURCE_ORDER_READY) { retry_wait(t,RETRY_MAPPING); return; }
     CHECK(!md_resource_order_start(&owner->order));
     int error=0;
-    if (owner->file) {
+    int replace=md_mapping_replaces(owner->request.flags);
+    if (owner->file || replace) {
         error=md_memory_mapping_prepare(owner->memory,&owner->change,MD_MAPPING_MAP,
             owner->request.address,owner->request.size,0,owner->request.flags,
             (owner->noexec ? MD_MAPPING_NOEXEC : 0)|(owner->readonly ? MD_MAPPING_NOWRITE : 0));
-        if (!error && !owner->noexec) (void)md_memory_mapping_backing(owner->memory,&owner->change,
+        if (!error && replace && (image_layout_intersects(owner->request.address,owner->change.length)
+                || md_memory_runtime_intersects(owner->memory,owner->request.address,owner->change.length)))
+            error=-EINVAL;
+        if (!error && owner->file && !owner->noexec) (void)md_memory_mapping_backing(owner->memory,&owner->change,
             owner->request.source,owner->request.offset);
     }
     if (error) mapping_complete(owner,(struct md_task_helper_result){.value=error,.descriptor=-1});
@@ -829,8 +881,7 @@ static void mapping_begin(struct thread *t) {
     unsigned flags=t->execution.request.args[2];
     uintptr_t address=t->execution.request.args[1];
     if (!file) {
-        if (flags&SHM_RND) address&=~(md_page_size-1);
-        if (!error && ((flags&~(SHM_RDONLY|SHM_RND|SHM_EXEC)) || (address&(md_page_size-1)))) error=-EINVAL;
+        if (!error) error=md_shm_address(&address,flags,md_page_size);
     } else if (!t->proc.file || t->control.mapping_fd<0) error=-EBADF;
     struct mapping_owner *owner=error ? NULL : calloc(1,sizeof(*owner));
     if (!error && !owner) error=-ENOMEM;
@@ -859,7 +910,8 @@ static void mapping_begin(struct thread *t) {
             t->control.mapping_fd=-1;
             if (owner->noexec && (owner->request.protection&PROT_EXEC)) error=-EPERM;
         } else owner->request=(struct md_task_mapping_request){.source=fd,.address=address,
-                .size=md_shm_pending_size(owner->pending),.flags=MAP_SHARED|(address ? MAP_FIXED_NOREPLACE : 0),
+                .size=md_shm_pending_size(owner->pending),
+                .flags=MAP_SHARED|((flags&SHM_REMAP) ? MAP_FIXED : t->execution.request.args[1] ? MAP_FIXED_NOREPLACE : 0),
                 .protection=PROT_READ|((flags&SHM_RDONLY) ? 0 : PROT_WRITE)|((flags&SHM_EXEC) ? PROT_EXEC : 0)};
         fd=-1;
         if (!error) error=md_memory_order_begin(owner->memory,&owner->order,fd_wakeup);
@@ -933,20 +985,27 @@ static void memory_entry_context(struct thread *t) {
     CHECK(entry_context(t,MD_CONTEXT_MEMORY));
 }
 
-static int mapping_can_change_source(long nr,unsigned long flags) {
-    if (nr==SYS_mmap) return (flags&(MAP_FIXED|MAP_FIXED_NOREPLACE))==MAP_FIXED;
-    /* SysV attaches reject SHM_REMAP and use MAP_FIXED_NOREPLACE at an
-     * explicit address. They never change an existing mapping. */
-    return nr==SYS_munmap || nr==SYS_mprotect || nr==SYS_mremap;
+/* Extents of existing mappings that can change, not the syscall's byte
+ * counts. A hint or NOREPLACE cannot destroy code; a fixed remap can
+ * affect both ends, including the last partial page of each. */
+struct mapping_extents { size_t source,target; };
+static struct mapping_extents mapping_mutation(long nr,const __u64 *args) {
+    struct mapping_extents change={0};
+    if (nr==SYS_mprotect || nr==SYS_munmap || nr==SYS_mremap
+            || (nr==SYS_mmap && md_mapping_replaces(args[3])))
+        change.source=mapping_length(args[1]);
+    if (nr==SYS_mremap && (args[3]&MREMAP_FIXED)) change.target=mapping_length(args[2]);
+    return change;
 }
 
-static int memory_entry_mutation(const struct thread *t,const struct seccomp_data *call) {
-    const struct md_svc_registry *machine=md_memory_svc(t->memory);
-    return entry_snapshot_change(t,call->nr,call->args)
-        || (mapping_can_change_source(call->nr,call->args[3])
-            && md_svc_registry_intersects(machine,call->args[0],call->args[1]))
-        || (call->nr==SYS_mremap && (call->args[3]&MREMAP_FIXED)
-            && md_svc_registry_intersects(machine,call->args[4],call->args[2]));
+static int snapshot_overlap(const struct thread *t,const __u64 *args,struct mapping_extents change) {
+    return md_memory_snapshots_valid(t->memory)
+        && ((change.source && md_memory_snapshot_intersects(t->memory,args[0],change.source))
+         || (change.target && md_memory_snapshot_intersects(t->memory,args[4],change.target)));
+}
+
+static int entry_snapshot_change(const struct thread *t,long nr,const __u64 *args) {
+    return snapshot_overlap(t,args,mapping_mutation(nr,args));
 }
 
 void memory_start(struct thread *t) {
@@ -956,7 +1015,6 @@ void memory_start(struct thread *t) {
     else if (state!=MD_RESOURCE_ORDER_RUNNING) { retry_wait(t,RETRY_MEMORY); return; }
     const struct seccomp_data *call=&t->execution.request;
     int shared=entry_pending(t);
-    if (shared && memory_entry_mutation(t,call)) { memory_entry_context(t); return; }
     struct user_pt_regs regs;
     if (!t->memory_op.arguments_only) regs=t->execution.registers;
     if (t->memory_op.action==MEMORY_DETACH) {
@@ -965,18 +1023,20 @@ void memory_start(struct thread *t) {
         if (!save_signal_mask(t,&t->execution.mask,"memory-mask")
                 || !shield(t) || !skip(t->pid)) return;
         dispatch_with_stack(t);
-    } else if (t->memory_op.action==MEMORY_FORK) {
-        t->phase=IDLE;
-        fd_begin(t,call,&regs,MD_INTERCEPT_FD);
     } else {
         long nr=call->nr;
         int error=0, noexec=0;
         struct md_svc_registry *machine=md_memory_svc(t->memory);
-        if (machine && !shared) {
-            if (mapping_can_change_source(nr,call->args[3]))
-                error=md_svc_registry_unpatch(machine,t->pid,call->args[0],call->args[1]);
-            if (!error && nr==SYS_mremap && (call->args[3]&MREMAP_FIXED))
-                error=md_svc_registry_unpatch(machine,t->pid,call->args[4],call->args[2]);
+        struct mapping_extents change=mapping_mutation(nr,call->args);
+        if (shared) {
+            if (snapshot_overlap(t,call->args,change)
+                    || (change.source && md_svc_registry_intersects(machine,call->args[0],change.source))
+                    || (change.target && md_svc_registry_intersects(machine,call->args[4],change.target))) {
+                memory_entry_context(t); return;
+            }
+        } else if (machine) {
+            if (change.source) error=md_svc_registry_unpatch(machine,t->pid,call->args[0],change.source);
+            if (!error && change.target) error=md_svc_registry_unpatch(machine,t->pid,call->args[4],change.target);
         }
         int file=nr==SYS_mmap && !(call->args[3]&MAP_ANONYMOUS);
         struct md_fd_native native={0};
@@ -1022,7 +1082,10 @@ void memory_start(struct thread *t) {
             }
         }
         if (!error && nr==SYS_mprotect) error=md_memory_protect_check(t->memory,call->args[0],call->args[1],call->args[2]);
-        int overlap=md_shm_intersects(t->shm_space,call->args[0],call->args[1]);
+        /* A zero old size duplicates a shared mapping. Both observers need
+         * to classify the source at its start even though no bytes move. */
+        size_t source_length=nr==SYS_mremap && !call->args[1] ? 1 : call->args[1];
+        int overlap=nr!=SYS_mprotect && md_shm_intersects(t->shm_space,call->args[0],source_length);
         if (nr==SYS_mremap && (call->args[3]&MREMAP_FIXED))
             overlap|=md_shm_intersects(t->shm_space,call->args[4],call->args[2]);
         if (!error && overlap && nr==SYS_mremap) error=-ENOTSUP;
@@ -1030,13 +1093,11 @@ void memory_start(struct thread *t) {
         int repair=nr==SYS_mprotect && md_memory_private_access(t->memory)
             && md_memory_file_view(t->memory,call->args[0],call->args[1],&source,&offset);
         if (!error && shared && repair) { memory_entry_context(t); return; }
-        int tracked=nr!=SYS_mprotect && md_memory_mapping_observe(t->memory,call->args[0],
-            nr==SYS_mremap && !call->args[1] ? 1 : call->args[1]);
+        int tracked=nr!=SYS_mprotect && md_memory_mapping_observe(t->memory,call->args[0],source_length);
         if (nr==SYS_mremap && (call->args[3]&MREMAP_FIXED))
             tracked|=md_memory_mapping_observe(t->memory,call->args[4],call->args[2]);
-        int deferred=md_svc_registry_deferred(machine,call->args[0],mapping_length(call->args[1]));
-        if (nr==SYS_mremap && (call->args[3]&MREMAP_FIXED))
-            deferred|=md_svc_registry_deferred(machine,call->args[4],mapping_length(call->args[2]));
+        int deferred=(change.source && md_svc_registry_deferred(machine,call->args[0],change.source))
+            || (change.target && md_svc_registry_deferred(machine,call->args[4],change.target));
         int observe=repair || deferred || (nr!=SYS_mprotect && (file || overlap || tracked));
         SUPERVISOR_TRACE("PROBE memory-plan pid=%d nr=%ld address=%#llx size=%llu protection=%#llx flags=%#llx file=%d tracked=%d repair=%d sole=%d\n",
             t->pid,nr,call->args[0],call->args[1],call->args[2],call->args[3],file,tracked,repair,
@@ -1085,7 +1146,6 @@ void memory_start(struct thread *t) {
 }
 
 void memory_begin(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *regs,enum memory_action action) {
-    if (action!=MEMORY_KERNEL && action!=MEMORY_DETACH && entry_context(t,MD_CONTEXT_MEMORY)) return;
     CHECK(!t->memory_op.order.queue && !t->memory_op.action);
     t->memory_op.arguments_only=!regs;
     CHECK(regs || action==MEMORY_KERNEL || (action==MEMORY_DETACH && entry_pending(t)));
@@ -1095,14 +1155,6 @@ void memory_begin(struct thread *t,const struct seccomp_data *call,const struct 
     /* EVENT_WAIT: address-space publication precedes competing unmap/fork;
      * task exit cancels its queued turn. fd_ready drives progress, not polling. */
     memory_start(t);
-}
-
-static int entry_snapshot_change(const struct thread *t,long nr,const __u64 *args) {
-    if (!md_memory_snapshots_valid(t->memory)) return 0;
-    if (mapping_can_change_source(nr,args[3])
-            && md_memory_snapshot_intersects(t->memory,args[0],args[1])) return 1;
-    return nr==SYS_mremap && (args[3]&MREMAP_FIXED)
-        && md_memory_snapshot_intersects(t->memory,args[4],args[2]);
 }
 
 static int memory_observation(struct thread *t,const struct ptrace_syscall_info *info,
@@ -1198,7 +1250,7 @@ int memory_capture_begin(struct thread *t,const struct user_pt_regs *returned) {
 
 static int entry_fence_adapter_drained(const struct thread *t) {
     return !t->metadata_restart && !t->descriptors.running && !t->descriptors.order.table && !t->descriptors.fs_order.fs
-        && !t->descriptors.policy_order.queue
+        && !t->descriptors.image_order.queue
         && !t->memory_op.order.queue && !t->memory_op.files.table
         && !t->signals.delivery.active && !t->machine.draining && !t->machine.syscall_exit
         && !t->machine.signal_alias && !t->fs.direct && !t->fs.call && !t->fs.waiting

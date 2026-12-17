@@ -3,6 +3,9 @@
 #include "ipc_credentials.h"
 
 enum { MD_IPC_PEER_ORIGINS=1 };
+static inline int md_ipc_peer_local_features(uint64_t supported,uint64_t required) {
+    return !(supported&~(uint64_t)MD_IPC_PEER_ORIGINS) && !(required&~supported);
+}
 /* An explicit private control channel between trusted runtime owners, never
  * an application socket. Does not discover peers, transfer origins or enable
  * carrier framing in the application adapter. One event-loop owner. */

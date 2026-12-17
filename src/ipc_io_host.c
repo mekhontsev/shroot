@@ -111,8 +111,15 @@ int md_ipc_io_select(struct md_ipc_io *op, struct md_ipc_io_message *io, unsigne
     io->size=op->capacity; io->control_size=m->msg_controllen;
     io->address_size=m->msg_namelen; io->flags=m->msg_flags;
     io->address=batch->entries[index].address;
-    io->timeout=batch->timeout;
-    return (int)batch->messages[index].msg_len;
+    /* Once the layouts have been consumed, SELECT can return ordinary
+     * entries in the same inline slots as recvmsg. MSG_TRUNC may report
+     * a datagram larger than the storage actually written. */
+    unsigned length=batch->messages[index].msg_len;
+    size_t copied=length<op->capacity ? length : op->capacity;
+    if (copied && op->capacity<=sizeof(io->data)) memcpy(io->data,op->data,copied);
+    if (io->control_size && op->control_capacity<=sizeof(io->control))
+        memcpy(io->control,op->control,io->control_size);
+    return (int)length;
 }
 int md_ipc_io_prepare(struct md_ipc_io *op, struct md_ipc_io_message *io, int fd, int flags, int sending) {
     if (io->size>INT_MAX || io->control_size>INT_MAX
@@ -287,8 +294,8 @@ int md_ipc_io_receive(struct md_ipc_io *op, struct md_received_fds **custody,
     *result=error ? error : (long)op->done;
     return 0;
 }
-int md_ipc_io_send(struct md_ipc_io *op, const struct md_received_fds *fds,
-        struct md_ipc_io_message *io, int flags, long *result) {
+static int send_payload(struct md_ipc_io *op, const struct md_received_fds *fds,
+        struct md_ipc_io_message *io, int flags, long *result,int inet) {
     if (!fds || !fds->count) { *result=-EINVAL; return 0; }
     int error=admit(op,io,fds->fds[0],flags,1);
     if (error) { *result=error; return 0; }
@@ -299,7 +306,7 @@ int md_ipc_io_send(struct md_ipc_io *op, const struct md_received_fds *fds,
         .msg_control=op->done ? NULL : control,.msg_controllen=op->done ? 0 : op->control_capacity,
         .msg_name=io->address_size ? &io->address : NULL,.msg_namelen=io->address_size};
     unsigned cursor=1;
-    for (struct cmsghdr *h=CMSG_FIRSTHDR(&message);h;h=CMSG_NXTHDR(&message,h)) {
+    for (struct cmsghdr *h=inet ? NULL : CMSG_FIRSTHDR(&message);h;h=CMSG_NXTHDR(&message,h)) {
         size_t offset=(char *)h-control;
         struct md_cmsghdr kernel;
         memcpy(&kernel,h,sizeof(kernel));
@@ -320,4 +327,18 @@ int md_ipc_io_send(struct md_ipc_io *op, const struct md_received_fds *fds,
     if (n<0) { int error=errno; *result=op->done ? (long)op->done : -error; return waiting(op,error); }
     op->done+=(size_t)n; *result=(long)op->done;
     return n>0 && op->stream && op->done<op->capacity && waiting(op,EAGAIN);
+}
+int md_ipc_io_send(struct md_ipc_io *op,const struct md_received_fds *fds,
+        struct md_ipc_io_message *io,int flags,long *result) {
+    return send_payload(op,fds,io,flags,result,0);
+}
+int md_ipc_io_send_inet(struct md_ipc_io *op,const struct md_received_fds *fds,
+        struct md_ipc_io_message *io,int flags,long *result) {
+    if (!fds || fds->count!=1) { *result=-EINVAL; return 0; }
+    int family; socklen_t length=sizeof(family);
+    if (getsockopt(fds->fds[0],SOL_SOCKET,SO_DOMAIN,&family,&length)) { *result=-errno; return 0; }
+    if (family!=AF_INET && family!=AF_INET6) { *result=-EBADF; return 0; }
+    /* IP does not transfer rights or sender identities. Leave ancillary
+     * validation to the actual protocol rather than resolving Unix FDs. */
+    return send_payload(op,fds,io,flags,result,1);
 }

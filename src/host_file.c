@@ -5,14 +5,22 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
+int md_host_fd_name(int fd,char *out,size_t size) {
+    char link[64]; md_descriptor_path(link,0,(unsigned)fd);
+    long n=RAW4(readlinkat,AT_FDCWD,link,out,size);
+    if (n<0) return (int)n;
+    if ((size_t)n>=size) return -ENAMETOOLONG;
+    out[n]=0;
+    return 0;
+}
+
 long md_host_chmod_fd(int fd,unsigned mode) {
     if (fd==AT_FDCWD) return RAW3(fchmodat,fd,".",mode);
     struct stat st;
     long result=RAW2(fstat,fd,&st);
     if (result<0) return result;
     if (S_ISLNK(st.st_mode)) return -EOPNOTSUPP;
-    char path[64]="/proc/self/fd/";
-    md_decimal(path+sizeof("/proc/self/fd/")-1,(unsigned)fd);
+    char path[64]; md_descriptor_path(path,0,(unsigned)fd);
     return RAW3(fchmodat,AT_FDCWD,path,mode);
 }
 

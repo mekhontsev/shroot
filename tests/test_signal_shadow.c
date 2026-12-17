@@ -1331,7 +1331,7 @@ static int transferred_listener(void *opaque) {
     assert(header && header->cmsg_level==SOL_SOCKET && header->cmsg_type==SCM_RIGHTS
         && header->cmsg_len==CMSG_LEN(sizeof(int)));
     int fd; memcpy(&fd,CMSG_DATA(header),sizeof(fd));
-    assert(fcntl(fd,F_GETFD)&FD_CLOEXEC);
+    assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
     notification_listener((void *)(intptr_t)fd);
     assert(!close(fd)); return 0;
 }
@@ -1402,7 +1402,7 @@ static void notification_test(void) {
     else result = denied_call();
     assert(!pthread_join(thread, NULL));
     if (scenario == 41) {
-        assert(result >= 0 && (fcntl(result, F_GETFD) & FD_CLOEXEC));
+        assert(result >= 0 && fcntl(result, F_GETFD) == FD_CLOEXEC);
         char byte; assert(!read(result, &byte, 1)); assert(!close(result));
     } else {
         long expected = scenario == 39 || scenario == 64 ? -ERANGE

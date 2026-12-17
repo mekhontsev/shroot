@@ -14,6 +14,9 @@ struct md_fs_request;
 struct md_fs_result;
 struct md_fs_output;
 struct md_control_file;
+/* procfs inodes use a 1 KiB IO hint. statfs and followed nsfs handles
+ * report the host page size instead. */
+#define MD_PROC_INODE_BLKSIZE 1024
 /* Immutable mount policy, captured once and retained across graph transfers. */
 struct md_procfs_policy { uint32_t hidepid, pidonly, gid, pressure; };
 const struct md_procfs_policy *md_procfs_tree_policy(const struct md_provider_tree *);
@@ -33,7 +36,7 @@ int md_procfs_pressure_probe(int proc_root);
 int md_procfs_kernel_snapshot(int upper,int lower);
 int md_procfs_options(const struct md_view_mount *,const struct md_identity *,char *,size_t);
 int md_procfs_check(struct md_filesystem *,const struct md_view_mount *,const char *path,unsigned minimum);
-int md_procfs_path(const struct md_view_mount *,int,const struct stat *,char *,size_t);
+int md_procfs_path(const struct md_view_mount *,int,const struct stat *,char *,size_t,int *upper);
 /* Descriptive filesystem-relative name, with this proc mount's PID numbers. */
 int md_procfs_guest_path(const struct md_view_mount *,int,char *,size_t);
 int md_procfs_noatime(struct md_filesystem *,int,const char *);

@@ -45,11 +45,6 @@ long md_socket_identity_call(const struct md_fs *fs, unsigned operation, int fd,
     if (r < 0) return r;
     return out.result.position;
 }
-long md_socket_identity_hidden(const struct md_fs *fs, int fd, const struct sockaddr_un *a, unsigned n) {
-    if (n < offsetof(struct sockaddr_un, sun_path)+15 || a->sun_path[0]) return 0;
-    for (unsigned i = 0; i < 14; i++) if (a->sun_path[i+1] != "md-guest-peer-"[i]) return 0;
-    return md_socket_identity_call(fs, MD_IPC_NAME, fd, -1, 0, a, n);
-}
 static int peer_deliver(void *context, const void *data, size_t size) {
     const unsigned long *a=context;
     struct md_ipc_identity id;

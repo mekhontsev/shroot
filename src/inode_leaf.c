@@ -3,7 +3,7 @@
 #include "inode_leaf.h"
 #include "inode_native.h"
 #include "inode_publication.h"
-#include "inode_xattr.h"
+#include "private_tree.h"
 #include "host_open.h"
 #include <errno.h>
 #include <dirent.h>
@@ -51,7 +51,7 @@ static int prepare_backing(struct md_inode_store *s,const struct mdi_node *paren
     if (parent->acl_mask&MD_ACL_DEFAULT) {
         struct mdi_node node={.native=1,.descriptor=fd+1,.kind=S_IFREG,.mode=mode,.uid=uid,.gid=gid};
         int r=mdi_acl_inherit(s,parent,&node,mode);
-        if (r) { close(fd); unlinkat(s->objects,stage,0); return r; }
+        if (r) { md_discard_open_file(s->objects,stage,fd); return r; }
     }
     return fd;
 }
@@ -98,7 +98,7 @@ int mdi_leaf_create(struct md_inode_store *s,const struct mdi_location *loc,int 
     /* Only unpublished native births move out of the backing root. The watch
      * owner uses this exact kernel move cookie to publish CREATE then OPEN. */
     r=publish_stage(s,stage,dir,parent->backing,name);
-    if (r) { close(fd); unlinkat(s->objects,stage,0); }
+    if (r) md_discard_open_file(s->objects,stage,fd);
     return r ? r : fd;
 }
 
@@ -139,8 +139,13 @@ int mdi_leaf_prepare_birth(struct md_inode_store *s,const struct mdi_node *paren
     int pin=openat(s->objects,birth->stage,O_PATH|O_CLOEXEC|O_NOFOLLOW);
     r=pin<0 ? -errno : 0;
     if (!r && birth->catalogue) r=mdi_sync(s,fd);
+    if (r) {
+        if (pin>=0) close(pin);
+        md_discard_open_file(s->objects,birth->stage,fd);
+        birth_release(birth);
+        return r;
+    }
     close(fd);
-    if (r) { if (pin>=0) close(pin); unlinkat(s->objects,birth->stage,0); birth_release(birth); return r; }
     *out=birth; return pin;
 }
 int md_inode_birth_discard(struct md_inode_birth **owner) {
@@ -213,9 +218,9 @@ int md_inode_birth_commit(struct md_inode_birth **owner) {
     return r;
 }
 
-int mdi_leaf_id(const struct stat *st,const char *scope,char out[33]) {
+int mdi_leaf_id(dev_t volume,ino_t inode,const char *scope,char out[33]) {
     static const char hex[]="0123456789abcdef";
-    const uint64_t values[]={(uint64_t)st->st_dev,(uint64_t)st->st_ino};
+    const uint64_t values[]={volume,inode};
     for (unsigned part=0;part<2;++part) for (unsigned i=0;i<16;++i)
         out[part*16+i]=hex[(values[part]>>(60-4*i))&15];
     out[32]=0;
@@ -229,14 +234,15 @@ int mdi_leaf_id(const struct stat *st,const char *scope,char out[33]) {
     }
     return 0;
 }
-static int leaf(int directory,const char *selected,const struct mdi_node *parent,
+static int leaf(struct md_inode_store *s,int directory,const char *selected,const struct mdi_node *parent,
         const char *backing,int descriptor,const struct stat *physical,struct mdi_node *out,struct stat *attributes) {
     if (!S_ISREG(physical->st_mode) || physical->st_nlink>1) return -EXDEV;
+    if (physical->st_dev!=s->lifetime->device) return -EXDEV;
     struct mdi_node node={.native=1,.descriptor=descriptor<0 ? 0 : descriptor+1,
         .kind=S_IFREG,.device=physical->st_dev,.inode=physical->st_ino,
-        .logical_device=physical->st_dev,.logical_inode=physical->st_ino,
+        .logical_device=s->volume,.logical_inode=physical->st_ino,
         .links=physical->st_nlink,.attached=!!physical->st_nlink};
-    int id=mdi_leaf_id(physical,parent->scope,node.id);
+    int id=mdi_leaf_id(s->volume,node.inode,parent->scope,node.id);
     if (id) return id;
     strcpy(node.parent,parent->id); strcpy(node.scope,parent->scope);
     strcpy(node.backing,backing);
@@ -275,25 +281,18 @@ int mdi_leaf_lookup(struct md_inode_store *s,const struct mdi_node *parent,const
     if (pin) {
         int fd=openat(directory,selected,O_PATH|O_NOFOLLOW|O_CLOEXEC);
         if (fd<0) return -errno;
-        int r=fstat(fd,&st) ? -errno : leaf(directory,selected,parent,path,fd,&st,out,attributes);
+        int r=fstat(fd,&st) ? -errno : leaf(s,directory,selected,parent,path,fd,&st,out,attributes);
         if (r) close(fd);
         else *pin=(struct mdi_path_pin){.fd=fd,.physical=st};
         return r;
     }
     if (fstatat(directory,selected,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
-    return leaf(directory,selected,parent,path,-1,&st,out,attributes);
-}
-static int fdpath(int fd,char *out,size_t size) {
-    char proc[64]; snprintf(proc,sizeof(proc),"/proc/self/fd/%d",fd);
-    ssize_t n=readlink(proc,out,size);
-    if (n<0) return -errno;
-    if ((size_t)n>=size) return -ENAMETOOLONG;
-    out[n]=0; return 0;
+    return leaf(s,directory,selected,parent,path,-1,&st,out,attributes);
 }
 int mdi_leaf_link(struct md_inode_store *s,const struct stat *st,const char *path,
         struct mdi_node *directory,char backing[NAME_MAX+34]) {
     char root[PATH_MAX];
-    int r=fdpath(s->objects,root,sizeof(root));
+    int r=md_host_fd_name(s->objects,root,sizeof(root));
     if (r) return r;
     size_t length=strlen(root);
     if (strncmp(path,root,length) || path[length]!='/') return -EXDEV;
@@ -306,7 +305,7 @@ int mdi_leaf_link(struct md_inode_store *s,const struct stat *st,const char *pat
         if (size<sizeof(suffix)-1 || strcmp(relative+size-(sizeof(suffix)-1),suffix)) return -EXDEV;
         size-=sizeof(suffix)-1;
     }
-    if (size<=33 || size>NAME_MAX+33 || relative[32]!='/' || strspn(relative,"0123456789abcdef")!=32)
+    if (size<=33 || size>NAME_MAX+33 || relative[32]!='/' || !md_hex_id_field(relative))
         return -EXDEV;
     char parent[33];
     memcpy(parent,relative,32); parent[32]=0;
@@ -323,8 +322,8 @@ int mdi_leaf_link(struct md_inode_store *s,const struct stat *st,const char *pat
     char id[33];
     if (!r) {
         int next=mdi_step(s,q);
-        if (next==SQLITE_ROW && sqlite3_column_bytes(q,0)==32) memcpy(id,sqlite3_column_text(q,0),33);
-        else r=next==SQLITE_DONE ? -ENOENT : -EIO;
+        if (next==SQLITE_ROW) r=mdi_read_id(q,0,id);
+        else r=next==SQLITE_DONE ? -ENOENT : mdi_sql_failure(next);
     }
     r=mdi_query_release(q,r);
     if (!r) r=mdi_node(s,id,directory);
@@ -345,10 +344,10 @@ int mdi_leaf_descriptor(struct md_inode_store *s,int fd,const struct stat *st,st
     if (!S_ISREG(st->st_mode) || st->st_nlink>1) return -EXDEV;
     char path[PATH_MAX],selected[NAME_MAX+34];
     struct mdi_node directory;
-    int r=fdpath(fd,path,sizeof(path));
+    int r=md_host_fd_name(fd,path,sizeof(path));
     if (!r) r=mdi_leaf_link(s,st,path,&directory,selected);
     if (r) return r;
-    return leaf(s->objects,selected,&directory,selected,fd,st,out,NULL);
+    return leaf(s,s->objects,selected,&directory,selected,fd,st,out,NULL);
 }
 int mdi_leaf_promote(struct md_inode_store *s,struct mdi_node *node) {
     if (!node->native) return 0;
@@ -368,27 +367,49 @@ ssize_t mdi_leaf_attribute(struct md_inode_store *s,const struct mdi_node *node,
     int dir=mdi_backing_directory(s,node);
     return dir<0 ? dir : mdi_native_attribute_named(dir,node->backing,&st,cap,out,size);
 }
+/* Borrow an existing descriptor (including unlinked and unpublished leaves).
+ * A named mutation must still select the object that passed permission checks. */
+static int metadata_pin(struct md_inode_store *s,const struct mdi_node *node,struct stat *st) {
+    int fd=node->descriptor ? node->descriptor-1 : mdi_backing_open(s,node,O_PATH);
+    if (fd<0) return fd;
+    int r=fstat(fd,st) ? -errno : 0;
+    if (!node->descriptor) {
+        if (!r && (st->st_dev!=node->device || st->st_ino!=node->inode)) r=-ESTALE;
+        if (r) close(fd);
+    }
+    return r ? r : fd;
+}
+int mdi_leaf_metadata(struct md_inode_store *s,const struct mdi_node *node,
+        uint32_t uid,uint32_t gid,mode_t mode,int chown) {
+    struct stat st;
+    int fd=metadata_pin(s,node,&st);
+    if (fd<0) return fd;
+    int r=mdi_native_setattr(fd,&st,uid,gid,mode,chown,!s->lifetime->temporary);
+    if (!node->descriptor) close(fd);
+    return r;
+}
+int mdi_leaf_utimens(struct md_inode_store *s,const struct mdi_node *node,const struct timespec times[2]) {
+    struct stat st;
+    int fd=node->descriptor ? node->descriptor-1 : metadata_pin(s,node,&st);
+    if (fd<0) return fd;
+    char path[64];
+    md_descriptor_path(path,0,fd);
+    int r=utimensat(AT_FDCWD,path,times,0) ? -errno : 0;
+    if (!node->descriptor) close(fd);
+    return r;
+}
 int mdi_leaf_attribute_set(struct md_inode_store *s,const struct mdi_node *node,int cap,
         const void *value,size_t size,mode_t mode) {
-    int fd=mdi_backing_open(s,node,O_PATH);
+    struct stat st;
+    int fd=metadata_pin(s,node,&st);
     if (fd<0) return fd;
-    int r=mdi_native_attribute_set(fd,cap,value,size,mode,!s->lifetime->temporary);
-    close(fd); return r;
+    int r=mdi_native_attribute_set(fd,&st,cap,value,size,mode,!s->lifetime->temporary);
+    if (!node->descriptor) close(fd);
+    return r;
 }
 int mdi_leaf_import_attributes(struct md_inode_store *s,const struct mdi_node *node,int fd) {
-    for (int cap=0;cap<2;++cap) {
-        ssize_t size=mdi_native_attribute(fd,cap,NULL,0);
-        if (size==-ENODATA) continue;
-        if (size<0) return (int)size;
-        void *value=malloc((size_t)size);
-        if (!value) return -ENOMEM;
-        ssize_t n=mdi_native_attribute(fd,cap,value,(size_t)size);
-        int r=n!=size ? (n<0 ? (int)n : -ESTALE) : cap ? mdi_file_capability(s,node,value,(size_t)size)
-            : mdi_acl_store(s,node,MD_ACL_ACCESS,value,(size_t)size);
-        free(value); if (r) return r;
-    }
-    struct mdi_node native=*node; native.native=1; native.descriptor=fd+1;
-    return mdi_xattr_virtual_copy(s,node,s,&native);
+    const struct mdi_node native={.native=1,.descriptor=fd+1,.kind=S_IFREG};
+    return mdi_leaf_copy_attributes(s,node,&native);
 }
 int mdi_leaf_list(struct md_inode_store *s,const struct mdi_node *parent,int (*visit)(const char *,void *),void *context) {
     /* Real-permission directories never allocate native guest leaves. They may
@@ -435,7 +456,6 @@ static int materialize_directories(struct md_inode_store *s,const char *sql,cons
         int next=mdi_step(s,q);
         if (next==SQLITE_DONE) break;
         if (next!=SQLITE_ROW) { r=mdi_sql_failure(next); break; }
-        if (sqlite3_column_bytes(q,0)!=32) { r=-EIO; break; }
         if (count==capacity) {
             if (capacity>SIZE_MAX/2/sizeof(*ids)) { r=-ENOMEM; break; }
             size_t size=capacity ? capacity*2 : 16;
@@ -443,7 +463,7 @@ static int materialize_directories(struct md_inode_store *s,const char *sql,cons
             if (!grown) { r=-ENOMEM; break; }
             ids=grown; capacity=size;
         }
-        memcpy(ids[count++],sqlite3_column_text(q,0),33);
+        r=mdi_read_id(q,0,ids[count++]);
     }
     sqlite3_finalize(q);
     /* Promotion temporarily commits its recovery journal. Snapshot directory

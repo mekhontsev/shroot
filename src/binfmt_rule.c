@@ -82,23 +82,27 @@ int md_binfmt_rule_matches(const struct md_binfmt_rule *r,const char *path,const
     return 1;
 }
 int md_binfmt_rule_format(const struct md_binfmt_rule *r,int enabled,char *out,size_t capacity) {
-    char flags[5],magic[MD_BINFMT_HEADER*2+1],mask[MD_BINFMT_HEADER*2+1];
+    char flags[5];
     unsigned n=0;
     if (r->flags&MD_BINFMT_PRESERVE) flags[n++]='P';
     if (r->flags&MD_BINFMT_OPEN) flags[n++]='O';
     if (r->flags&MD_BINFMT_CREDENTIALS) flags[n++]='C';
     if (r->flags&MD_BINFMT_FIXED) flags[n++]='F';
     flags[n]=0;
-    static const char digits[]="0123456789abcdef";
-    for (unsigned i=0;i<r->size;++i) {
-        magic[i*2]=digits[r->magic[i]>>4]; magic[i*2+1]=digits[r->magic[i]&15];
-        mask[i*2]=digits[r->mask[i]>>4]; mask[i*2+1]=digits[r->mask[i]&15];
-    }
-    magic[r->size*2]=mask[r->size*2]=0;
     int written=snprintf(out,capacity,"%s\ninterpreter %s\nflags: %s\n",enabled ? "enabled" : "disabled",r->interpreter,flags);
     if (written<0 || (size_t)written>=capacity) return -ENOSPC;
-    int tail=r->extension ? snprintf(out+written,capacity-(size_t)written,"extension .%s\n",r->magic)
-        : snprintf(out+written,capacity-(size_t)written,"offset %u\nmagic %s\nmask %s\n",r->offset,magic,mask);
+    int tail;
+    if (r->extension) tail=snprintf(out+written,capacity-(size_t)written,"extension .%s\n",r->magic);
+    else {
+        char magic[MD_BINFMT_HEADER*2+1],mask[MD_BINFMT_HEADER*2+1];
+        static const char digits[]="0123456789abcdef";
+        for (unsigned i=0;i<r->size;++i) {
+            magic[i*2]=digits[r->magic[i]>>4]; magic[i*2+1]=digits[r->magic[i]&15];
+            mask[i*2]=digits[r->mask[i]>>4]; mask[i*2+1]=digits[r->mask[i]&15];
+        }
+        magic[r->size*2]=mask[r->size*2]=0;
+        tail=snprintf(out+written,capacity-(size_t)written,"offset %u\nmagic %s\nmask %s\n",r->offset,magic,mask);
+    }
     if (tail<0 || (size_t)tail>=capacity-(size_t)written) return -ENOSPC;
     return written+tail;
 }

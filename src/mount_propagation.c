@@ -50,7 +50,7 @@ int md_mount_family_capture(struct md_mount_namespace *view,struct md_mount_memb
     if (!view || !view->family || !out || out->views || out->count) return -EINVAL;
     struct md_mount_family *f=view->family;
     pthread_mutex_lock(&f->lock);
-    struct md_mount_namespace **views=calloc(f->count,sizeof(*views));
+    struct md_mount_namespace **views=f->count==1 ? &out->single : calloc(f->count,sizeof(*views));
     unsigned count=0;
     if (views) for (struct md_mount_namespace *n=f->first;n;n=n->family_next) {
         unsigned refs=atomic_load_explicit(&n->refs,memory_order_relaxed);
@@ -60,11 +60,12 @@ int md_mount_family_capture(struct md_mount_namespace *view,struct md_mount_memb
     }
     pthread_mutex_unlock(&f->lock);
     if (!views) return -ENOMEM;
-    *out=(struct md_mount_members){views,count}; return 0;
+    out->views=views; out->count=count; return 0;
 }
 void md_mount_members_release(struct md_mount_members *members) {
     for (unsigned i=0;i<members->count;++i) md_mount_namespace_release(members->views[i]);
-    free(members->views); *members=(struct md_mount_members){0};
+    if (members->views!=&members->single) free(members->views);
+    *members=(struct md_mount_members){0};
 }
 void md_mount_family_wakeup(struct md_mount_namespace *view,struct md_resource_wakeup *wake) {
     if (!view || !view->family) return;
@@ -75,19 +76,25 @@ void md_mount_family_wakeup(struct md_mount_namespace *view,struct md_resource_w
     pthread_mutex_unlock(&f->lock);
     md_resource_wakeup_release(old);
 }
-void md_mount_family_retire(struct md_mount_namespace *view) {
-    if (!view || !view->family || !atomic_load_explicit(&view->detached_mounts,memory_order_acquire)) return;
-    struct md_mount_family *f=view->family;
+static void request_collection(struct md_mount_family *f) {
     if (atomic_exchange_explicit(&f->collect,1,memory_order_acq_rel)) return;
     pthread_mutex_lock(&f->lock);
     md_resource_wakeup_signal(f->wakeup);
     pthread_mutex_unlock(&f->lock);
 }
-int md_mount_family_take_collection(struct md_mount_namespace *view) {
+void md_mount_family_retire(struct md_mount_namespace *view) {
+    if (view && view->family && atomic_load_explicit(&view->detached_mounts,memory_order_acquire))
+        request_collection(view->family);
+}
+int md_mount_family_take_collection(struct md_mount_namespace *view,struct md_mount_members *members) {
     if (!view || !view->family) return 0;
     struct md_mount_family *f=view->family;
-    return atomic_load_explicit(&f->collect,memory_order_acquire)
-        && atomic_exchange_explicit(&f->collect,0,memory_order_acq_rel);
+    if (!atomic_load_explicit(&f->collect,memory_order_acquire)
+            || !atomic_exchange_explicit(&f->collect,0,memory_order_acq_rel)) return 0;
+    int r=md_mount_family_capture(view,members);
+    /* A peer may have requested the pass even when this view is empty. */
+    if (r) request_collection(f);
+    return r ? r : 1;
 }
 struct md_mount_group *md_mount_group_retain(struct md_mount_group *g) {
     if (g) atomic_fetch_add_explicit(&g->references,1,memory_order_relaxed);
@@ -153,8 +160,13 @@ struct md_mount_group *md_mount_group_live(const struct md_mount_members *member
     }
     return NULL;
 }
-int md_mount_links_change(const struct md_mount_members *members,const struct md_mount_links *old,
+int md_mount_links_change(struct md_mount_namespace *view,struct md_mount_members *members,const struct md_mount_links *old,
         unsigned propagation,struct md_mount_links *out) {
+    if (!members->views && ((propagation==MS_SLAVE && old->shared)
+            || (propagation==MS_SHARED && !old->shared && old->master))) {
+        int r=md_mount_family_capture(view,members);
+        if (r) return r;
+    }
     struct md_mount_links next={0};
     switch (propagation) {
     case MS_PRIVATE: break;

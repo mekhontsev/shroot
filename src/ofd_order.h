@@ -26,4 +26,5 @@ enum md_resource_order_state md_ofd_order_state(const struct md_ofd_order *);
 int md_ofd_order_start(struct md_ofd_order *);
 int md_ofd_order_cancel(struct md_ofd_order *);
 int md_ofd_order_complete(struct md_ofd_order *);
+int md_ofd_order_release(struct md_ofd_order *);
 #endif

@@ -291,25 +291,21 @@ def main():
     environment = ['--env', 'PATH=' + args.path] if args.path else []
     try:
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(suite.guest(args.store, '--user', '0:0', *environment,
-                                 '--', '/bin/sh', '-ec', 'mkdir "$1"', 'dhcp', target))
-        for entry in (0, 1):
-            suite.command(suite.guest(args.store, '--user', '0:0', '--network', 'bridge',
-                                     '--dns', '10.203.0.1',
-                                     *environment,
-                                     '--env', f'SHROOT_MACHINE_ENTRY={entry}', '--bind-ro', suite.base, target,
-                                     '--deadline-seconds', '80', '--', '/bin/sh', '-ec',
-                                     'mkdir -p /run/dhcpcd /var/lib/dhcpcd; '
-                                     'mount -t tmpfs tmpfs /run/dhcpcd; mount -t tmpfs tmpfs /var/lib/dhcpcd; '
-                                     'exec "$2" "$1/test.py" "$3"', 'dhcp', target, args.python,
-                                     '--guest6' if args.ipv6 else '--guest'), timeout=100)
+        prefix = suite.guest(args.store, '--user', '0:0', *environment)
+        with suite.guest_directories(prefix, target, search_path=True):
+            for entry in (0, 1):
+                suite.command(suite.guest(args.store, '--user', '0:0', '--network', 'bridge',
+                                         '--dns', '10.203.0.1',
+                                         *environment,
+                                         '--env', f'SHROOT_MACHINE_ENTRY={entry}', '--bind-ro', suite.base, target,
+                                         '--deadline-seconds', '80', '--', '/bin/sh', '-ec',
+                                         'mkdir -p /run/dhcpcd /var/lib/dhcpcd; '
+                                         'mount -t tmpfs tmpfs /run/dhcpcd; mount -t tmpfs tmpfs /var/lib/dhcpcd; '
+                                         'exec "$2" "$1/test.py" "$3"', 'dhcp', target, args.python,
+                                         '--guest6' if args.ipv6 else '--guest'), timeout=100)
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(suite.guest(args.store, '--user', '0:0', *environment,
-                                     '--', '/bin/sh', '-ec', 'rmdir "$1"', 'dhcp', target))
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

@@ -8,9 +8,11 @@
 #include "inode_watch.h"
 #include "linux_abi.h"
 #include "image_identity.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <linux/magic.h>
 #include <linux/fs.h>
 #include <stdio.h>
@@ -24,11 +26,19 @@
 #include <unistd.h>
 
 static unsigned requests;
+static _Thread_local size_t written_bytes;
+ssize_t __real_pwrite(int,const void *,size_t,off_t);
+ssize_t __wrap_pwrite(int fd,const void *data,size_t size,off_t offset) {
+    ssize_t n=__real_pwrite(fd,data,size,offset);
+    if (n>0) written_bytes+=(size_t)n;
+    return n;
+}
 static unsigned lookups,getattrs;
 static uint64_t entry_seconds;
 static uint32_t entry_nanos;
 static uint64_t attr_seconds;
 static uint32_t attr_nanos;
+static uint32_t file_atime_nsec;
 static mode_t root_mode=0755,file_mode=0644;
 static unsigned releases;
 static unsigned flushes;
@@ -40,7 +50,7 @@ static int open_error;
 static unsigned write_limit,defer_opcode;
 static unsigned char deferred_reply[512];
 static size_t deferred_size;
-static char contents[32768]="initial contents";
+static char contents[2*65536]="initial contents";
 static size_t content_size=42;
 static struct { char name[256]; uint64_t node; mode_t mode; } entries[16];
 static uint64_t next_node=10;
@@ -62,7 +72,7 @@ static struct fuse_attr attr(uint64_t node) {
 }
 static unsigned serve(struct md_fuse_connection *connection) {
     union { uint64_t align; char data[65536]; } input,output;
-    long n=md_fuse_connection_read(connection,input.data,sizeof(input.data));
+    long n=md_fuse_connection_read(connection,input.data,sizeof(input.data),NULL);
     if (n==-EAGAIN) return 0;
     assert(n>=(long)sizeof(struct fuse_in_header));
     struct fuse_in_header *h=(void *)input.data;
@@ -91,6 +101,7 @@ static unsigned serve(struct md_fuse_connection *connection) {
     case FUSE_GETATTR: {
         ++getattrs;
         struct fuse_attr_out result={.attr=attr(h->nodeid),.attr_valid=attr_seconds,.attr_valid_nsec=attr_nanos};
+        if (h->nodeid==2) result.attr.atimensec=file_atime_nsec;
         memcpy(payload,&result,sizeof(result)); out->len+=sizeof(result); break;
     }
     case FUSE_READLINK: memcpy(payload,"file",4); out->len+=4; break;
@@ -303,7 +314,7 @@ static void command(struct md_proc_file *file,struct md_fs_context *context,
     assert(!md_proc_file_io_offer(&io) && !md_proc_file_io_finish(&io,0));
     assert(position(file)==before);
 }
-static int mapping_flags(struct md_proc_file *file,struct md_fs_context *context,struct md_fuse_connection *connection,unsigned flags) {
+static long mapping_result(struct md_proc_file *file,struct md_fs_context *context,struct md_fuse_connection *connection,unsigned flags) {
     struct md_control_file control=md_proc_file_control(file);
     struct md_control_actor actor={.identity=&context->task.identity};
     struct md_control_pending *pending=NULL;
@@ -316,6 +327,10 @@ static int mapping_flags(struct md_proc_file *file,struct md_fs_context *context
         if (result!=MD_OPERATION_PENDING) break;
     }
     pending->dispose(pending);
+    return result;
+}
+static int mapping_flags(struct md_proc_file *file,struct md_fs_context *context,struct md_fuse_connection *connection,unsigned flags) {
+    long result=mapping_result(file,context,connection,flags);
     if (result<0) fprintf(stderr,"FUSE mapping flags=%u: %ld\n",flags,result);
     assert(result>=0); return (int)result;
 }
@@ -331,8 +346,13 @@ static void shared_mappings(struct md_fs_context *context,struct md_fuse_connect
     }
     long page=sysconf(_SC_PAGESIZE); assert(page>0 && page*2<=(long)sizeof(contents));
     command(files[0],context,connection,MD_CONTROL_TRUNCATE,page*2);
+    written_bytes=0;
     int a=mapping_flags(files[0],context,connection,MAP_SHARED);
+    assert(written_bytes>=(size_t)page*2);
+    written_bytes=0;
     int b=mapping_flags(files[1],context,connection,MAP_SHARED_VALIDATE);
+    if (written_bytes) fprintf(stderr,"FUSE unchanged shared mapping rewrote %zu bytes\n",written_bytes);
+    assert(!written_bytes);
     struct stat first,second;
     assert(!fstat(a,&first) && !fstat(b,&second) && first.st_dev==second.st_dev && first.st_ino==second.st_ino);
     assert((fcntl(a,F_GETFL)&O_ACCMODE)==O_RDONLY);
@@ -361,6 +381,18 @@ static void shared_mappings(struct md_fs_context *context,struct md_fuse_connect
     assert(md_fuse_connection_write(connection,&notification,sizeof(notification))==-EOPNOTSUPP);
     notification.inode.off=-1;
     assert(md_fuse_connection_write(connection,&notification,sizeof(notification))==sizeof(notification));
+    contents[0]='S';
+    written_bytes=0;
+    int fresh=mapping_flags(files[0],context,connection,MAP_SHARED);
+    assert(written_bytes>=(size_t)page*2 && !memcmp(mapped,"Shared",6));
+    close(fresh);
+    written_bytes=0;
+    fresh=mapping_flags(files[1],context,connection,MAP_SHARED);
+    assert(!written_bytes && !memcmp(mapped,"Shared",6));
+    close(fresh);
+    assert(position(files[1])==6 && position(files[0])==0);
+    assert(io(files[0],context,connection,MD_PROC_FILE_WRITE,"s",1,0)==1);
+    assert(!memcmp(mapped,"shared",6));
     command(files[0],context,connection,MD_CONTROL_TRUNCATE,page);
     child=fork(); assert(child>=0);
     if (!child) { volatile char byte=mapped[page]; (void)byte; _exit(1); }
@@ -381,7 +413,7 @@ static void files(struct md_fs_context *context,struct md_fuse_connection *conne
         .path={"/fuse",NULL},.mode=MD_FS_TASK_CHDIR};
     struct md_fs_result opened=run_request(context,connection,&path,(struct md_fs_output){.origin=&origin});
     assert(!opened.error && opened.fd>=0 && origin);
-    assert((fcntl(opened.fd,F_GETFL)&O_PATH)==O_PATH);
+    assert((md_test_status_flags(opened.fd)&O_PATH)==O_PATH);
     close(opened.fd); md_fs_anchor_release(origin);
     struct md_proc_file *file=NULL;
     struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},.path={"/fuse/file",NULL},.flags=O_RDWR};
@@ -487,6 +519,11 @@ static void image_cache(struct md_fs_context *context,struct md_fuse_connection 
     struct md_fs_result r=run_request(context,connection,&q,
         (struct md_fs_output){.control=capture_file,.control_context=&file});
     assert(!r.error && r.fd>=0 && file); close(r.fd);
+    file_atime_nsec=1000000000;
+    assert(mapping_result(file,context,connection,MAP_PRIVATE)==-EPROTO);
+    assert(mapping_result(file,context,connection,MAP_SHARED)==-EPROTO);
+    assert(read_requests==before);
+    file_atime_nsec=0;
     second=mapping(file,context,connection);
     assert(read_requests==before && !fstat(second,&b) && a.st_ino==b.st_ino);
     close(second); md_proc_file_release(file); assert(serve(connection)==FUSE_RELEASE);
@@ -512,34 +549,69 @@ static void image_cache(struct md_fs_context *context,struct md_fuse_connection 
     file_mode=0644; open_flags=0;
     puts("PASS FUSE image cache: exec/mmap inode reuse, invalidation, open flags and immutable old mappings");
 }
-static void image_cache_bounds(void) {
-    struct fuse_view view={.lock=PTHREAD_MUTEX_INITIALIZER};
+static void cache_image(struct fuse_view *v,struct fuse_node *node,const struct fuse_attr *attr,
+        uint64_t generation,int fd) {
+    int copy=fcntl(fd,F_DUPFD_CLOEXEC,3); assert(copy>=0);
+    int result=md_fuse_snapshot_commit(v,node,attr,generation,MD_FUSE_IMMUTABLE,copy);
+    assert(result>=0 && !close(result));
+}
+static void image_cache_bounds(struct md_filesystem *fs) {
+    struct fuse_view view={.lock=PTHREAD_MUTEX_INITIALIZER,.root=md_fs_private_mounts_parent(fs->store)};
+    assert(view.root>=0);
     struct fuse_node nodes[65]={0};
     int fd=memfd_create("fuse-cache-test",MFD_CLOEXEC); assert(fd>=0);
     struct fuse_attr small={.size=1};
-    for (unsigned i=0;i<64;++i) assert(!md_fuse_snapshot_store(&view,nodes+i,&small,0,fd));
+    for (unsigned i=0;i<64;++i) cache_image(&view,nodes+i,&small,0,fd);
     assert(view.images_count==64 && view.images_bytes==64);
-    int retained=md_fuse_snapshot_get(&view,nodes,&small,0); assert(retained>=0);
-    assert(!md_fuse_snapshot_store(&view,nodes+64,&small,0,fd));
+    /* A failed optional cache insertion cannot evict an unrelated inode. */
+    int copy=fcntl(fd,F_DUPFD_CLOEXEC,3); assert(copy>=0);
+    struct rlimit saved; assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    struct rlimit limited=saved; limited.rlim_cur=3;
+    assert(!setrlimit(RLIMIT_NOFILE,&limited));
+    int result=md_fuse_snapshot_commit(&view,nodes+64,&small,0,MD_FUSE_IMMUTABLE,copy);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    assert(result>=0 && !close(result));
+    assert(!nodes[64].snapshot && nodes[0].snapshot && view.images_count==64);
+    int retained=md_fuse_snapshot_get(&view,nodes,&small,0,MD_FUSE_IMMUTABLE); assert(retained>=0);
+    cache_image(&view,nodes+64,&small,0,fd);
     assert(nodes[0].snapshot && !nodes[1].snapshot && nodes[64].snapshot && view.images_count==64);
-    assert(md_fuse_snapshot_get(&view,nodes+1,&small,0)==-ENOENT);
+    assert(md_fuse_snapshot_get(&view,nodes+1,&small,0,MD_FUSE_IMMUTABLE)==-ENOENT);
     assert(md_fuse_snapshot_open(&view,nodes,0)==1);
     assert(!nodes[0].snapshot && view.images_count==63);
-    assert(md_fuse_snapshot_store(&view,nodes,&small,0,fd)==-EAGAIN);
-    assert(md_fuse_snapshot_get(&view,nodes,&small,0)==-EAGAIN);
-    assert(!md_fuse_snapshot_store(&view,nodes,&small,1,fd));
+    copy=fcntl(fd,F_DUPFD_CLOEXEC,3); assert(copy>=0);
+    assert(md_fuse_snapshot_commit(&view,nodes,&small,0,MD_FUSE_IMMUTABLE,copy)==-EAGAIN);
+    assert(fcntl(copy,F_GETFD)<0 && errno==EBADF);
+    assert(md_fuse_snapshot_get(&view,nodes,&small,0,MD_FUSE_IMMUTABLE)==-EAGAIN);
+    cache_image(&view,nodes,&small,1,fd);
     struct fuse_attr changed=small; ++changed.mtime;
-    assert(md_fuse_snapshot_get(&view,nodes,&changed,1)==-ENOENT && !nodes[0].snapshot);
+    assert(md_fuse_snapshot_get(&view,nodes,&changed,1,MD_FUSE_IMMUTABLE)==-ENOENT && !nodes[0].snapshot);
     md_fuse_snapshot_clear(&view);
     struct fuse_attr large={.size=128ULL*1024*1024};
-    for (unsigned i=1;i<=3;++i) assert(!md_fuse_snapshot_store(&view,nodes+i,&large,0,fd));
+    for (unsigned i=1;i<=3;++i) cache_image(&view,nodes+i,&large,0,fd);
     assert(!nodes[1].snapshot && nodes[2].snapshot && nodes[3].snapshot);
     assert(view.images_count==2 && view.images_bytes==256ULL*1024*1024);
-    large.size=view.images_bytes+1;
-    assert(!md_fuse_snapshot_store(&view,nodes+4,&large,0,fd));
+    struct fuse_attr oversized={.size=view.images_bytes+1};
+    cache_image(&view,nodes+4,&oversized,0,fd);
     assert(!nodes[4].snapshot && view.images_count==2);
+    pthread_mutex_lock(&view.lock); md_fuse_node_changed(&view,nodes+3); pthread_mutex_unlock(&view.lock);
+    assert(!nodes[3].snapshot && nodes[2].snapshot && view.images_count==1 && view.images_bytes==large.size);
+    assert(md_fuse_snapshot_get(&view,nodes+3,&large,0,MD_FUSE_SHARED)==-EAGAIN);
     md_fuse_snapshot_clear(&view);
     assert(!view.images_count && !view.images_bytes && !view.images_first && !view.images_last);
+    /* With existing shared backing, only the returned reader needs a new FD. */
+    assert(write(fd,"A",1)==1);
+    int reader=md_fuse_mapping_publish(&nodes[0].mapping,view.root,fd);
+    assert(reader>=0 && !close(reader));
+    copy=fcntl(fd,F_DUPFD_CLOEXEC,3); assert(copy>=0);
+    int spare=fcntl(fd,F_DUPFD_CLOEXEC,3); assert(spare>=0 && !close(spare));
+    limited.rlim_cur=(rlim_t)spare+1;
+    assert(!setrlimit(RLIMIT_NOFILE,&limited));
+    reader=md_fuse_snapshot_commit(&view,nodes,&small,1,MD_FUSE_SHARED,copy);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    char byte;
+    assert(reader>=0 && pread(reader,&byte,1,0)==1 && byte=='A');
+    close(reader); md_fuse_snapshot_clear(&view);
+    md_fuse_mapping_destroy(nodes[0].mapping); close(view.root);
     assert(fcntl(retained,F_GETFD)>=0); close(retained); close(fd);
     pthread_mutex_destroy(&view.lock);
     puts("PASS FUSE image cache: count/byte bounds, LRU, stale publication and retained descriptors");
@@ -556,10 +628,10 @@ static long read_page(struct md_proc_file_io *op,struct md_fs_context *context,
     return result;
 }
 static void paged_reads(struct md_fs_context *context,struct md_fuse_connection *connection) {
-    char saved[sizeof(contents)],data[sizeof(contents)];
+    char saved[32768],data[sizeof(saved)];
     memcpy(saved,contents,sizeof(saved)); size_t saved_size=content_size;
-    for (size_t i=0;i<sizeof(contents);++i) contents[i]=(char)i;
-    content_size=sizeof(contents);
+    for (size_t i=0;i<sizeof(saved);++i) contents[i]=(char)i;
+    content_size=sizeof(saved);
     struct md_proc_file *file=NULL;
     struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},.path={"/fuse/file",NULL},.flags=O_RDONLY};
     struct md_fs_result r=run_request(context,connection,&q,
@@ -609,7 +681,7 @@ static void paged_reads(struct md_fs_context *context,struct md_fuse_connection 
                 assert(md_resource_order_state(&queued.turn)==MD_RESOURCE_ORDER_QUEUED);
                 assert(!read_page(&read,context,connection,data,sizeof(data)));
                 assert(!md_proc_file_io_more(&read) && !md_proc_file_io_finish(&read,0));
-                expected=sizeof(contents);
+                expected=sizeof(saved);
             }
         }
         assert(md_resource_order_state(&queued.turn)==MD_RESOURCE_ORDER_READY);
@@ -626,7 +698,7 @@ static void paged_reads(struct md_fs_context *context,struct md_fuse_connection 
     content_size=42;
     r=run_request(context,connection,&q,(struct md_fs_output){.control=capture_file,.control_context=&file});
     assert(!r.error && r.fd>=0); close(r.fd);
-    content_size=sizeof(contents);
+    content_size=sizeof(saved);
     assert(md_proc_file_io_begin(&end,file,MD_PROC_FILE_READ,1,42,0,7,NULL)==1);
     assert(read_page(&end,context,connection,data,sizeof(data))==7 && !memcmp(data,contents+42,7));
     assert(!md_proc_file_io_finish(&end,7));
@@ -645,7 +717,7 @@ static void paged_reads(struct md_fs_context *context,struct md_fuse_connection 
         read_error=0; assert(!md_proc_file_io_cancel(&end));
     }
     md_proc_file_release(file); assert(serve(connection)==FUSE_RELEASE);
-    memcpy(contents,saved,sizeof(contents)); content_size=saved_size;
+    memcpy(contents,saved,sizeof(saved)); content_size=saved_size;
     puts("PASS FUSE paged reads: one OFD turn, positional IO, EOF, error, copy fault and cancellation");
 }
 static void close_completion(struct md_fs_context *context,struct md_fuse_connection *connection) {
@@ -1009,6 +1081,39 @@ static void attribute_leases(struct md_fs_context *context,struct md_fuse_connec
     before=getattrs;
     assert(!run(context,connection,MD_FS_STAT,"/fuse/file",0,NULL,0).error && getattrs==before);
     assert(!run(context,connection,MD_FS_STAT,"/fuse/file",0,NULL,0).error && getattrs==before);
+    unsigned names=lookups;
+    invalid.inode.ino=1;
+    assert(md_fuse_connection_write(connection,&invalid,sizeof(invalid))==sizeof(invalid));
+    assert(!run(context,connection,MD_FS_STAT,"/fuse/file",0,NULL,0).error);
+    assert(lookups==names && getattrs==before);
+    q=(struct md_fs_request){.operation=MD_FS_MKDIR,.directory={-1,-1},
+        .path={"/fuse/unrelated",NULL},.mode=0700};
+    assert(!run_request(context,connection,&q,(struct md_fs_output){0}).error);
+    names=lookups; before=getattrs;
+    assert(!run(context,connection,MD_FS_STAT,"/fuse/file",0,NULL,0).error);
+    assert(lookups==names && getattrs==before);
+    invalid.inode.ino=2;
+    assert(md_fuse_connection_write(connection,&invalid,sizeof(invalid))==sizeof(invalid));
+    assert(!run(context,connection,MD_FS_STAT,"/fuse/file",0,NULL,0).error);
+    assert(lookups==names && getattrs==before+1);
+    struct md_fs_anchor *origin=NULL;
+    struct md_fs_request open_fd={.operation=MD_FS_OPEN,.directory={-1,-1},.path={"/fuse/file",NULL},.flags=O_PATH};
+    struct md_fs_result pin=run_request(context,connection,&open_fd,(struct md_fs_output){.origin=&origin});
+    assert(!pin.error && pin.fd>=0 && origin);
+    struct md_fs_request stat_fd={.operation=MD_FS_FSTAT,.directory={pin.fd,-1},.origin={origin,NULL}};
+    r=run_request(context,connection,&stat_fd,(struct md_fs_output){0});
+    assert(!r.error && r.info.inode==2);
+    struct rlimit saved; assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    int spare=fcntl(pin.fd,F_DUPFD_CLOEXEC,3); assert(spare>3 && !close(spare));
+    struct rlimit limit=saved; limit.rlim_cur=spare;
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    r=run_request(context,connection,&stat_fd,(struct md_fs_output){0});
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    if (r.error) fprintf(stderr,"FUSE leased fstat without a spare FD: %d\n",r.error);
+    assert(!r.error && r.info.inode==2 && !close(pin.fd));
+    md_fs_anchor_release(origin);
+    q.operation=MD_FS_UNLINK; q.flags=AT_REMOVEDIR;
+    assert(!run_request(context,connection,&q,(struct md_fs_output){0}).error);
     attr_seconds=0; entry_seconds=0;
     assert(md_fuse_connection_write(connection,&invalid,sizeof(invalid))==sizeof(invalid));
     puts("PASS FUSE attribute leases: independent TTL, invalidation, late replies, expiry and overflow");
@@ -1099,10 +1204,33 @@ static void mount_identity(struct md_filesystem *fs) {
     }
     puts("PASS FUSE mount tables preserve subtype and escaped source across bind mounts");
 }
+static void suspended_pair(struct md_fs_context *context,struct md_fuse_connection *connection) {
+    struct md_fs_request unmount={.operation=MD_FS_MOUNT,.mode=MD_FS_MOUNT_UMOUNT,
+        .directory={-1,-1},.path={"/fuse-readonly",NULL}};
+    for (unsigned bind=0;bind<2;++bind) {
+        struct md_fs_request q={.operation=bind ? MD_FS_MOUNT : MD_FS_RENAME,
+            .mode=bind ? MD_FS_MOUNT_BIND : 0,.flags=bind ? MS_BIND : 0,
+            .directory={-1,-1},.path={"/fuse-readonly","/fuse/absent"}};
+        unsigned before=md_test_open_fds();
+        struct md_fs_continuation *pending=NULL;
+        struct md_fs_output output={.continuation=&pending};
+        struct md_fs_result r;
+        md_fs_context_execute(context,&q,&r,&output);
+        assert(r.error==MD_OPERATION_PENDING && pending);
+        /* First path and its parent, plus the active lookup directory. */
+        unsigned held=md_test_open_fds()-before;
+        if (held>3) fprintf(stderr,"suspended %s holds %u FDs\n",bind ? "bind" : "rename",held);
+        assert(held<=3);
+        assert(run_request(context,connection,&unmount,(struct md_fs_output){0}).error==-EBUSY);
+        assert(serve(connection)==FUSE_LOOKUP);
+        struct md_fs_continuation *old=pending; pending=NULL;
+        md_fs_context_resume(context,old,&r,&output);
+        assert(!md_fs_continuation_pending(old,&pending,&r));
+        assert(r.error==(bind ? -ENOENT : -EXDEV) && !pending && md_test_open_fds()==before);
+    }
+}
 void md_test_fuse_filesystem(struct md_filesystem *fs) {
-    image_cache_bounds();
-    extern void md_test_watch_source(void);
-    md_test_watch_source();
+    image_cache_bounds(fs);
     struct md_fs_context context={.filesystem=fs,.has_identity=1,.task={.identity=md_identity_new(0,0)}};
     struct md_fs_request q={.operation=MD_FS_MKDIR,.directory={-1,-1},.path={"/fuse",NULL},.mode=0755};
     struct md_fs_result r; md_fs_context_execute(&context,&q,&r,NULL); assert(!r.error);
@@ -1143,6 +1271,7 @@ void md_test_fuse_filesystem(struct md_filesystem *fs) {
         .directory={-1,-1},.path={"/fuse-readonly","/fuse"}};
     assert(!run_request(&context,connection,&q,(struct md_fs_output){0}).error);
     mount_identity(fs);
+    suspended_pair(&context,connection);
     struct md_fs_anchor *retained=NULL;
     struct md_fs_request capture_path={.operation=MD_FS_TASK_PATH,.directory={-1,-1},
         .path={"/fuse-readonly",NULL},.mode=MD_FS_TASK_CHDIR};

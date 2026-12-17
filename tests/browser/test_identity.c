@@ -41,7 +41,7 @@ static void immutable_admission(void) {
     assert(ftruncate(retained, 0) == -1 && errno == EPERM);
     assert(ftruncate(retained, 8192) == -1 && errno == EPERM);
     assert(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, retained, 0) == MAP_FAILED && errno == EPERM);
-    assert(fcntl(retained, F_GETFD) & FD_CLOEXEC);
+    assert(fcntl(retained, F_GETFD) == FD_CLOEXEC);
     char magic[4]; assert(pread(retained, magic, sizeof(magic), 0) == 4 && !memcmp(magic, ELFMAG, 4));
     assert(!close(retained)); md_exec_image_release(image);
     puts("PASS executable admission: mutable/FUTURE_WRITE rejected, retained image kernel-sealed");
@@ -115,7 +115,7 @@ static void file_capabilities(void) {
     struct md_exec_image *scoped=admit_caps(2000,2000,0755,&caps);
     assert(!md_identity_prepare_exec(&before,scoped,0,&next) && !next.value.caps.permitted && !next.secure);
     user=md_identity_new(2001,2001);
-    user.user_namespace=md_user_namespace_new(NULL,2000,2000,1); assert(user.user_namespace);
+    user.user_namespace=md_user_namespace_new(NULL,2000,2000,1,UINT64_MAX); assert(user.user_namespace);
     struct md_id_extent map={0,2000,10};
     struct md_user_authority root={.caps=MD_CAP_VALID};
     assert(!md_user_namespace_map(user.user_namespace,0,&root,&root,&map,1));
@@ -152,7 +152,7 @@ static void inspection(void) {
     assert(!md_identity_may_inspect(&from,&to,0) && !md_identity_may_inspect(&from,&to,1));
     from.caps.effective=from.caps.permitted;
     assert(md_identity_may_inspect(&from,&to,0) && md_identity_may_inspect(&from,&to,1));
-    from.user_namespace=md_user_namespace_new(NULL,1000,1000,1); assert(from.user_namespace);
+    from.user_namespace=md_user_namespace_new(NULL,1000,1000,1,UINT64_MAX); assert(from.user_namespace);
     assert(!md_identity_may_inspect(&from,&to,0) && !md_identity_may_inspect(&from,&to,1));
     md_identity_release(&from);
     puts("PASS process inspection: real/fs credentials, capability subset and scoped CAP_SYS_PTRACE");

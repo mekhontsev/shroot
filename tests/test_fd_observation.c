@@ -8,7 +8,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/futex.h>
 #include <signal.h>
 #include <sched.h>
 #include <stdio.h>
@@ -72,7 +71,7 @@ static unsigned descriptors(void) {
     for (unsigned i=0;i<LIMIT;++i) count+=present[i];
     assert(!closedir(directory)); return count;
 }
-struct capture { int channel, tid; pid_t owner; };
+struct capture { int channel; pid_t owner; };
 static int capture_directory(void *opaque) {
     struct capture *c=opaque;
     assert(!md_close_fds_except(0,&c->channel,1,MD_FD_CLEANUP_RANGES));
@@ -84,19 +83,8 @@ static int capture_directory(void *opaque) {
 static void export_directory(int channel) {
     /* Same-TGID capture, private file table: the caller acquires no temporary
      * FD. The retained directory refers to the caller, not this short helper. */
-    size_t size=65536;
-    void *stack=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    assert(stack!=MAP_FAILED);
     struct capture c={.channel=channel,.owner=(pid_t)syscall(SYS_gettid)};
-    int flags=CLONE_VM|CLONE_THREAD|CLONE_SIGHAND|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID;
-    assert(md_test_clone(capture_directory,(char *)stack+size,flags,&c,&c.tid,NULL,&c.tid)>0);
-    /* EVENT_WAIT: exact clear-child-tid; fixture alarm fails a missing exit. */
-    int tid;
-    while ((tid=__atomic_load_n(&c.tid,__ATOMIC_ACQUIRE))) {
-        long result=syscall(SYS_futex,&c.tid,FUTEX_WAIT,tid,NULL,NULL,0);
-        assert(!result || (result<0 && (errno==EINTR || errno==EAGAIN)));
-    }
-    assert(!munmap(stack,size));
+    md_test_private_files(capture_directory,&c);
 }
 static int receiver(void *opaque) {
     struct child *c=opaque;

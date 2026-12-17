@@ -4,8 +4,8 @@
 #include "launch_peer.h"
 #include "fs_wire.h"
 #include "event_wait.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -20,12 +20,10 @@
 
 void test_ipc_allocations(int);
 
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned n=0; struct dirent *entry;
-    while ((entry=readdir(dir))) if (entry->d_name[0]!='.') ++n;
-    assert(!closedir(dir)); return n;
-}
+#ifndef SO_PASSPIDFD
+#define SO_PASSPIDFD 76
+#endif
+
 static void ready(int fd) {
     /* EVENT_WAIT: message/control readiness; expiry fails without accepting it. */
     assert(!md_event_wait_fd(fd,POLLIN,md_event_now()+5000000000LL));
@@ -86,7 +84,7 @@ static void bind_publish(struct md_fd_messages *s, struct md_fd_message *p,
     assert(!md_fd_message_route(p,route));
 }
 static void retained(const char *path) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_ipc_credentials *a=authority(path), *b=authority(path);
     int app[2], fd[2], lifetime[2], payload[2]; pair(a,app); carrier(fd,lifetime);
     assert(!pipe2(payload,O_CLOEXEC|O_NONBLOCK));
@@ -108,11 +106,11 @@ static void retained(const char *path) {
     send_route(fd[0],&route,payload[1],253); close(payload[1]);
     assert(md_fs_send(fd[0],"l",1,&(struct md_fs_rights){.count=1,.fd={lifetime[1]}})==1);
     close(lifetime[1]); close(fd[0]);
-    unsigned current=descriptors();
+    unsigned current=md_test_open_fds();
     test_ipc_allocations(0);
     for (unsigned i=0;i<4;++i) {
         assert(!md_fd_message_route_read(fd[1],&destination,&observed));
-        assert(!memcmp(&route,&observed,sizeof(route)) && descriptors()==current);
+        assert(!memcmp(&route,&observed,sizeof(route)) && md_test_open_fds()==current);
         assert(!md_fd_messages_claim(messages,&destination,fd[1],&observed,&claim) && claim==p);
         md_fd_message_release(claim); claim=NULL;
     }
@@ -151,11 +149,11 @@ static void retained(const char *path) {
     md_fd_message_release(claim);
     assert(!flock(maintenance,LOCK_EX|LOCK_NB)); close(maintenance);
     a=authority(path); assert(md_ipc_credentials_connection(a,app[1],&previous)==-ENODATA); md_ipc_credentials_close(a);
-    close(app[0]); close(app[1]); assert(descriptors()==before);
+    close(app[0]); close(app[1]); assert(md_test_open_fds()==before);
     puts("PASS routed message: 253 rights, descriptor-free peek, directional/store/nonce checks, last-pin epoch and payload EOF");
 }
 static void replacement(const char *path) {
-    unsigned before=descriptors(); struct md_ipc_credentials *s=authority(path);
+    unsigned before=md_test_open_fds(); struct md_ipc_credentials *s=authority(path);
     int app[2], fd[2], life[2]; pair(s,app); carrier(fd,life);
     struct md_ipc_binding source=binding(s,app[0]), destination=binding(s,app[1]);
     struct md_fd_messages *messages=NULL; assert(!md_fd_messages_new(&messages));
@@ -172,11 +170,11 @@ static void replacement(const char *path) {
     md_fd_message_release(p); md_fd_message_release(q); md_fd_messages_free(messages);
     close(fd[0]); close(fd[1]); close(app[0]); close(app[1]);
     md_ipc_binding_release(&source); md_ipc_binding_release(&destination); md_ipc_credentials_close(s);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS same carrier republished: stale route cannot select replacement origin vector");
 }
 static void malformed(const char *path) {
-    unsigned before=descriptors(); struct md_ipc_credentials *s=authority(path);
+    unsigned before=md_test_open_fds(); struct md_ipc_credentials *s=authority(path);
     int app[2]; pair(s,app); struct md_ipc_binding destination=binding(s,app[1]);
     for (unsigned i=0;i<12;++i) {
         int fd[2], payload[2];
@@ -205,10 +203,10 @@ static void malformed(const char *path) {
         assert(md_fs_send(fd[0],&packet,bytes,&(struct md_fs_rights){.count=1,.fd={payload[1]}})==(long)bytes);
         close(payload[1]);
         struct md_fd_message_route out, unchanged; memset(&unchanged,0x5a,sizeof(unchanged)); out=unchanged;
-        unsigned current=descriptors();
+        unsigned current=md_test_open_fds();
         for (unsigned peek=0;peek<3;++peek) {
             assert(md_fd_message_route_read(fd[1],&destination,&out)==error && !memcmp(&out,&unchanged,sizeof(out)));
-            assert(descriptors()==current); char byte; assert(read(payload[0],&byte,1)<0 && errno==EAGAIN);
+            assert(md_test_open_fds()==current); char byte; assert(read(payload[0],&byte,1)<0 && errno==EAGAIN);
         }
         close(fd[0]); close(fd[1]); char byte; assert(!read(payload[0],&byte,1)); close(payload[0]);
     }
@@ -216,7 +214,7 @@ static void malformed(const char *path) {
     struct md_fd_message_route out;
     assert(md_fd_message_route_read(fd[0],&destination,&out)==-EPROTOTYPE); close(fd[0]); close(fd[1]);
     close(app[0]); close(app[1]); md_ipc_binding_release(&destination); md_ipc_credentials_close(s);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS routed header rejection: type/version/count/side/link/cookie/launch/length, unchanged outputs and non-consuming descriptor-free errors");
 }
 static pid_t child_start(const char *mode, const char *path, int fd) {
@@ -265,7 +263,7 @@ int test_message_route_child(int argc, char **argv) {
     md_ipc_binding_release(&destination); md_ipc_credentials_close(s); md_launch_unregister(&local); return 0;
 }
 static void independent(const char *path) {
-    unsigned before=descriptors(); struct md_ipc_credentials *s=authority(path);
+    unsigned before=md_test_open_fds(); struct md_ipc_credentials *s=authority(path);
     struct md_launch_registration local;
     assert(!md_launch_register(&local,path,"/message-custodian","/",0));
     int listener=md_launch_peer_listen(&local); assert(listener>=0);
@@ -304,11 +302,11 @@ static void independent(const char *path) {
     assert(read(payload[0],&byte,1)==1 && byte=='z' && !read(payload[0],&byte,1)); close(payload[0]);
     ready(md_fd_messages_fd(messages)); assert(md_fd_messages_dispatch(messages)==1);
     md_fd_message_release(p); md_fd_messages_free(messages); close(listener); md_launch_unregister(&local);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS independent exec routing: dead socket creator, transferred application socket, header-selected live custodian, exact vector and payload EOF");
 }
 static void native_transport(const char *path) {
-    unsigned before=descriptors(); struct md_ipc_credentials *native=NULL;
+    unsigned before=md_test_open_fds(); struct md_ipc_credentials *native=NULL;
     assert(!md_ipc_credentials_open(path,MD_IPC_TRANSPORT_NATIVE,&native));
     int app[2], carrier[2], payload[2]; pair(native,app);
     struct md_ipc_credentials *upgraded=authority(path);
@@ -337,9 +335,33 @@ static void native_transport(const char *path) {
     close(payload[0]); close(carrier[0]); close(carrier[1]); close(app[0]); close(app[1]);
     md_fd_messages_free(messages); md_fd_message_release(message);
     md_ipc_binding_release(&source); md_ipc_binding_release(&destination);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS native transport: no upgrade, carrier sniffing, publication or claim; application packet and FD intact");
 }
+static void unexpected_pidfd(void) {
+    int pair[2],on=1;
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    if (setsockopt(pair[1],SOL_SOCKET,SO_PASSPIDFD,&on,sizeof(on))) {
+        assert(errno==ENOPROTOOPT || errno==EINVAL);
+        close(pair[0]); close(pair[1]);
+        puts("SKIP private PIDFD rejection: no SO_PASSPIDFD");
+        return;
+    }
+    for (unsigned sent=0;sent<2;++sent) {
+        int source=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(source>=0);
+        assert(md_fs_send_fds(pair[0],"f",1,&source,sent)==1);
+        close(source);
+        unsigned before=md_test_open_fds(),count;
+        int fds[8]; char byte;
+        assert(md_fs_peek_fds(pair[1],&byte,1,fds,8,&count)==-EPROTO && !count);
+        assert(md_test_open_fds()==before);
+        assert(md_fs_receive_fds(pair[1],&byte,1,fds,8,&count)==-EPROTO && !count);
+        assert(md_test_open_fds()==before);
+    }
+    close(pair[0]); close(pair[1]);
+    puts("PASS private PIDFD rejection: no retained rights on peek or receive");
+}
 void test_message_routes(const char *path) {
+    unexpected_pidfd();
     retained(path); replacement(path); malformed(path); independent(path); native_transport(path);
 }

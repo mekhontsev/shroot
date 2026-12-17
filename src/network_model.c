@@ -3,9 +3,11 @@
 #include "temporary_directory.h"
 #include "network_vxlan.h"
 #include "network_internal.h"
+#include "network_route.h"
 #include "network_tc.h"
 #include "network_filter.h"
 #include "network_forward.h"
+#include "network_multicast.h"
 #include "network_tun.h"
 #include "network_stack.h"
 #include "network_route_ip.h"
@@ -23,13 +25,14 @@
 #include <string.h>
 
 struct md_network_interface *md_network_interface_find(struct md_network_namespace *n,unsigned index,const char *name) {
+    if (!index && !name) return NULL;
     for (unsigned i=0;i<n->count;++i)
         if ((index && n->links[i].info.index==index) || (!index && name && !strcmp(n->links[i].info.name,name)))
             return &n->links[i];
     return NULL;
 }
 struct md_network_namespace *md_network_interface_owner(struct md_network_fabric *f,unsigned index) {
-    if (index==1) return NULL;
+    if (index<=1) return NULL;
     for (struct md_network_namespace *n=f->spaces;n;n=n->next)
         if (md_network_interface_find(n,index,NULL)) return n;
     return NULL;
@@ -122,19 +125,34 @@ void md_network_interface_up(struct md_network_interface *link) {
         md_network_interface_address(link,(struct md_network_ip_assignment){.address=a,.prefix=64,.scope=RT_SCOPE_LINK,.flags=IFA_F_PERMANENT},0,0);
     }
 }
+static void drop_link_paths(struct md_network_namespace *n,unsigned index,unsigned family) {
+    /* Preserve route tie order and move each surviving record at most once. */
+    unsigned kept=0;
+    for (unsigned i=0;i<n->route_count;++i) {
+        const struct md_network_route_entry *r=&n->routes[i];
+        if (r->interface==index && (!family || r->destination.family==family)) continue;
+        if (kept!=i) n->routes[kept]=*r;
+        ++kept;
+    }
+    n->route_count=kept;
+    kept=0;
+    for (unsigned i=0;i<n->nexthop_count;++i) {
+        const struct md_network_nexthop *h=&n->nexthops[i];
+        if (h->interface==index && (!family || h->gateway.family==family)) continue;
+        if (kept!=i) n->nexthops[kept]=*h;
+        ++kept;
+    }
+    n->nexthop_count=kept;
+}
 void md_network_interface_ipv6_flush(struct md_network_namespace *n,struct md_network_interface *link) {
-    for (unsigned a=0;a<link->address_count;) {
-        if (link->addresses[a].address.family!=AF_INET6) { ++a; continue; }
-        memmove(link->addresses+a,link->addresses+a+1,(--link->address_count-a)*sizeof(*link->addresses));
+    unsigned kept=0;
+    for (unsigned i=0;i<link->address_count;++i) {
+        if (link->addresses[i].address.family==AF_INET6) continue;
+        if (kept!=i) link->addresses[kept]=link->addresses[i];
+        ++kept;
     }
-    for (unsigned r=0;r<n->route_count;) {
-        if (n->routes[r].interface!=link->info.index || n->routes[r].destination.family!=AF_INET6) { ++r; continue; }
-        memmove(n->routes+r,n->routes+r+1,(--n->route_count-r)*sizeof(*n->routes));
-    }
-    for (unsigned i=0;i<n->nexthop_count;) {
-        if (n->nexthops[i].interface!=link->info.index || n->nexthops[i].gateway.family!=AF_INET6) { ++i; continue; }
-        memmove(n->nexthops+i,n->nexthops+i+1,(--n->nexthop_count-i)*sizeof(*n->nexthops));
-    }
+    link->address_count=kept;
+    drop_link_paths(n,link->info.index,AF_INET6);
 }
 static unsigned link_domain(struct md_network_namespace *n,const struct md_network_interface *link) {
     if (link->kind==MD_LINK_LOOPBACK) return 0;
@@ -175,12 +193,12 @@ struct md_network_interface *md_network_route_table(struct md_network_namespace 
             if (table==RT_TABLE_LOCAL && !local) continue;
             if (table==RT_TABLE_MAIN) local=0;
             unsigned bits=local ? md_ip_size(ip)*8 : a->prefix;
-            if ((local || !(a->flags&IFA_F_NOPREFIXROUTE))
-                    && (local || md_ip_prefix(md_network_address_destination(a),ip,bits)) && (!best || bits>prefix)) {
-                best=l; prefix=bits; metric=a->route_metric ? a->route_metric : ip.family==AF_INET6 ? 256 : 0;
-                selected=md_network_connected_route(l,a);
-                if (local) { selected.destination=ip; selected.prefix=bits; selected.table=RT_TABLE_LOCAL; }
-            }
+            if (best && (bits<prefix || (bits==prefix && (local || md_network_connected_metric(a)>=metric)))) continue;
+            if (!local && ((a->flags&IFA_F_NOPREFIXROUTE)
+                    || !md_ip_prefix(md_network_address_destination(a),ip,bits))) continue;
+            selected=md_network_connected_route(l,a);
+            best=l; prefix=bits; metric=selected.metric;
+            if (local) { selected.destination=ip; selected.prefix=bits; selected.table=RT_TABLE_LOCAL; }
         }
     }
     for (unsigned i=0;i<n->route_count;++i) {
@@ -220,11 +238,11 @@ struct md_network_interface *md_network_route_lookup(struct md_network_namespace
     return md_network_policy_route(n,md_ip_any(ip.family),ip,0,output,result,NULL);
 }
 int md_network_interface_reserve(struct md_network_namespace *n,unsigned extra) {
-    if (extra>256-n->count) return -ENOSPC;
+    if (extra>MD_NETWORK_LINK_MAX-n->count) return -ENOSPC;
     if (n->count+extra<=n->capacity) return 0;
     unsigned capacity=n->capacity ? n->capacity*2 : 4;
     if (capacity<n->count+extra) capacity=n->count+extra;
-    if (capacity>256) capacity=256;
+    if (capacity>MD_NETWORK_LINK_MAX) capacity=MD_NETWORK_LINK_MAX;
     void *links=realloc(n->links,capacity*sizeof(*n->links));
     if (!links) return -ENOMEM;
     n->links=links; n->capacity=capacity; return 0;
@@ -241,6 +259,12 @@ int md_network_bridge_forward(const struct md_network_interface *in,const struct
     if (!in) return 1;
     return in->master==out->master && (in!=out || out->hairpin) && !(in->isolated && out->isolated);
 }
+static void assign_policy(struct md_network_namespace *n,struct md_network_interface *link) {
+    link->policy_id=++n->next_policy;
+    link->policy=n->defaults;
+    link->ipv6=n->defaults6;
+    link->ipv6.mtu=link->info.mtu;
+}
 int md_network_interface_add(struct md_network_namespace *n,enum md_network_link_kind kind,const char *name,unsigned *index) {
     if (!valid_name(name)) return -EINVAL;
     if (md_network_interface_find(n,0,name)) return -EEXIST;
@@ -250,12 +274,12 @@ int md_network_interface_add(struct md_network_namespace *n,enum md_network_link
     unsigned id=kind==MD_LINK_LOOPBACK ? 1 : n->fabric->next_index++;
     struct md_network_interface *link=&n->links[n->count++];
     *link=(struct md_network_interface){.kind=kind,.bridge_forward_delay=kind==MD_LINK_BRIDGE ? 1500 : 0,
-        .policy=n->defaults,.ipv6=n->defaults6,.policy_id=++n->next_policy,.info={.index=id,
+        .info={.index=id,
         .flags=kind==MD_LINK_LOOPBACK ? IFF_LOOPBACK : IFF_BROADCAST|IFF_MULTICAST,
         .mtu=kind==MD_LINK_LOOPBACK ? 65536 : 1500,.tx_queue_length=1000,
         .type=kind==MD_LINK_LOOPBACK ? ARPHRD_LOOPBACK : ARPHRD_ETHER,.state=IF_OPER_DOWN}};
     memcpy(link->info.name,name,strlen(name)+1);
-    link->ipv6.mtu=link->info.mtu;
+    assign_policy(n,link);
     if (kind!=MD_LINK_LOOPBACK) {
         link->info.address[0]=2;
         link->info.address[3]=(unsigned char)(id>>16);
@@ -264,29 +288,46 @@ int md_network_interface_add(struct md_network_namespace *n,enum md_network_link
     }
     *index=id; return 0;
 }
-static void remove_one(struct md_network_namespace *n,unsigned index) {
+static int remove_one(struct md_network_namespace *n,unsigned index,uint32_t groups) {
     /* A bound tunnel cannot survive removal or namespace transfer of its
      * underlay. Cascades use the same topology journal as the parent link. */
     for(unsigned i=0;i<n->count;)
-        if(n->links[i].kind==MD_LINK_VXLAN && n->links[i].vxlan.link==index)
-            remove_one(n,n->links[i].info.index);
-        else ++i;
+        if(n->links[i].kind==MD_LINK_VXLAN && n->links[i].vxlan.link==index) {
+            int error=remove_one(n,n->links[i].info.index,groups);
+            if (error) return error;
+        } else ++i;
+    int error=md_network_neighbors_remove_link(n,index,groups);
+    if (error) return error;
     for (unsigned i=0;i<n->count;++i) {
         if (n->links[i].master==index) n->links[i].master=n->links[i].hairpin=n->links[i].isolated=0;
         if (n->links[i].info.index==index) {
+            if (groups) md_network_route_notify_retirement(n,&n->links[i],groups);
             md_network_tc_release(n->links[i].tc);
             memmove(n->links+i,n->links+i+1,(n->count-i-1)*sizeof(*n->links));
             --n->count; --i;
         }
     }
-    for (unsigned i=0;i<n->route_count;) {
-        if (n->routes[i].interface!=index) { ++i; continue; }
-        memmove(n->routes+i,n->routes+i+1,(--n->route_count-i)*sizeof(*n->routes));
-    }
-    for (unsigned i=0;i<n->nexthop_count;) {
-        if (n->nexthops[i].interface!=index) { ++i; continue; }
-        memmove(n->nexthops+i,n->nexthops+i+1,(--n->nexthop_count-i)*sizeof(*n->nexthops));
-    }
+    drop_link_paths(n,index,AF_UNSPEC);
+    return 0;
+}
+void md_network_links_prune(struct md_network_namespace *n) {
+    /* A cached UDP receiver can still be open but bound to a retired link. */
+    ++n->fabric->endpoint_generation;
+    md_network_multicast_prune(n);
+    md_network_tun_prune(n);
+    md_network_vxlan_prune(n);
+}
+void md_network_links_changed(struct md_network_fabric *fabric) {
+    if (!++fabric->link_generation) ++fabric->link_generation;
+    for (struct md_network_namespace *n=fabric->spaces;n;n=n->next)
+        md_network_stack_changed(n);
+    md_network_forward_changed(fabric);
+}
+void md_network_interface_retire(struct md_network_namespace *n,unsigned index) {
+    /* No journal can retain this snapshot under the same fabric lock.
+     * Unlike a staged removal, this cannot allocate or fail. */
+    remove_one(n,index,md_network_route_groups(n));
+    md_network_links_prune(n);
 }
 int md_network_interface_remove(struct md_network_namespace *n,unsigned index) {
     struct md_network_interface *link=md_network_interface_find(n,index,NULL);
@@ -294,9 +335,8 @@ int md_network_interface_remove(struct md_network_namespace *n,unsigned index) {
     if (link->kind==MD_LINK_LOOPBACK || link->kind==MD_LINK_UPLINK) return -EOPNOTSUPP;
     unsigned peer=link->peer;
     struct md_network_namespace *other=md_network_interface_owner(n->fabric,peer);
-    remove_one(n,index);
-    if (other) remove_one(other,peer);
-    return 0;
+    int error=remove_one(n,index,0);
+    return !error && other ? remove_one(other,peer,0) : error;
 }
 int md_network_interface_move(struct md_network_namespace *from,unsigned index,struct md_network_namespace *to,const char *name) {
     if (from->fabric!=to->fabric) return -EXDEV;
@@ -314,11 +354,11 @@ int md_network_interface_move(struct md_network_namespace *from,unsigned index,s
     if (error) return error;
     struct md_network_interface moved=*link;
     moved.tc=NULL;
-    moved.policy=to->defaults;
-    moved.ipv6=to->defaults6;
-    moved.policy_id=++to->next_policy;
+    assign_policy(to,&moved);
     moved.master=moved.hairpin=moved.isolated=0; memcpy(moved.info.name,renamed,IFNAMSIZ);
-    remove_one(from,index); to->links[to->count++]=moved;
+    error=remove_one(from,index,0);
+    if (error) return error;
+    to->links[to->count++]=moved;
     return 0;
 }
 static struct md_network_namespace *create(struct md_user_namespace *owner,enum md_network_mode mode,struct md_network_fabric *fabric) {
@@ -332,7 +372,7 @@ static struct md_network_namespace *create(struct md_user_namespace *owner,enum 
         error=pthread_mutex_init(&fabric->lock,NULL);
         if (error) { free(n); free(fabric); errno=error; return NULL; }
         atomic_init(&fabric->references,1); fabric->next_index=2;
-        fabric->policy_generation=1;
+        fabric->link_generation=fabric->policy_generation=1;
         fabric->endpoints_enabled=mode==MD_NETWORK_ROUTED;
     } else atomic_fetch_add_explicit(&fabric->references,1,memory_order_relaxed);
     n->fabric=fabric; n->mode=mode; n->owner=md_user_namespace_retain(owner);
@@ -396,20 +436,20 @@ void md_network_namespace_release(struct md_network_namespace *n) {
     md_network_forward_retire(n);
     md_network_stack_retire(n);
     md_network_tun_retire(n);
+    int lost_peer=0;
     for (unsigned i=0;i<n->count;++i) {
         struct md_network_namespace *peer=md_network_interface_owner(f,n->links[i].peer);
         if (peer && peer!=n) {
-            remove_one(peer,n->links[i].peer);
-            /* Namespace retirement holds the fabric lock without a journal;
-             * the exclusively owned snapshot is pruned without allocation. */
-            md_network_neighbors_prune(peer);
+            md_network_interface_retire(peer,n->links[i].peer);
+            lost_peer=1;
         }
         md_network_tc_release(n->links[i].tc);
     }
     struct md_network_namespace **at=&f->spaces;
     while (*at && *at!=n) at=&(*at)->next;
     if (*at) *at=n->next;
-    md_network_forward_changed(f);
+    if (lost_peer) md_network_links_changed(f);
+    else md_network_forward_changed(f);
     pthread_mutex_unlock(&f->lock);
     if (atomic_fetch_sub_explicit(&f->references,1,memory_order_acq_rel)==1) {
         md_network_forward_shutdown(f);
@@ -462,18 +502,24 @@ int md_network_link_info(const struct md_network_namespace *n,unsigned index,str
     pthread_mutex_unlock(&n->fabric->lock);
     return link ? 0 : -ENODEV;
 }
-int md_network_link_list(struct md_network_namespace *n,struct md_network_link *out,unsigned capacity) {
-    return md_network_link_snapshot(n,NULL,out,capacity);
+int md_network_link_names(struct md_network_namespace *n,struct md_network_names *out) {
+    if (!md_network_namespace_managed(n)) return -EXDEV;
+    pthread_mutex_lock(&n->fabric->lock);
+    out->count=n->count;
+    for (unsigned i=0;i<n->count;++i)
+        memcpy(out->names[i],n->links[i].info.name,sizeof(out->names[i]));
+    pthread_mutex_unlock(&n->fabric->lock);
+    return 0;
 }
 int md_network_link_snapshot(struct md_network_namespace *n,uint64_t *generation,
         struct md_network_link *out,unsigned capacity) {
     if (!md_network_namespace_managed(n)) return -EXDEV;
     pthread_mutex_lock(&n->fabric->lock);
-    int result=generation && *generation==n->fabric->policy_generation ? 0
+    int result=generation && *generation==n->fabric->link_generation ? 0
         : n->count>capacity ? -ENOSPC : (int)n->count;
     if (result>0) {
         for (unsigned i=0;i<n->count;++i) out[i]=md_network_interface_snapshot(n,&n->links[i]);
-        if (generation) *generation=n->fabric->policy_generation;
+        if (generation) *generation=n->fabric->link_generation;
     }
     pthread_mutex_unlock(&n->fabric->lock); return result;
 }

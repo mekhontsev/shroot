@@ -5,20 +5,13 @@
 #include "cgroup_program.h"
 #include "bpf_request.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <string.h>
-#include <unistd.h>
 
-static int publish(struct md_cgroup_program *p,struct md_bpf_map *m,const struct md_identity *id,
-        struct md_fs_result *result,const struct md_fs_output *out) {
-    if (!out || !out->control) return -EOPNOTSUPP;
-    const struct md_control_file_ops *ops=NULL; void *context=NULL;
-    int fd=p ? md_cgroup_program_open(p,id,&ops,&context) : md_bpf_map_open(m,id,&ops,&context);
-    if (fd<0) return fd;
-    struct md_control_file file={ops,context};
-    int r=md_fs_control_publish(fd,file,NULL,id,O_RDWR|O_CLOEXEC,result,out);
-    md_control_file_release(file); return r;
-}
+static void release_program(void *object) { md_cgroup_program_release(object); }
+static void release_map(void *object) { md_bpf_map_release(object); }
+static const struct md_fs_handle_type program_type={"bpf-object",S_IFREG,release_program};
+static const struct md_fs_handle_type map_type={"bpf-object",S_IFREG,release_map};
+
 void md_fs_bpf(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *result,const struct md_fs_output *out) {
     *result=(struct md_fs_result){.fd=-1};
@@ -54,12 +47,11 @@ void md_fs_bpf(struct md_filesystem *fs,const struct md_fs_request *q,
             }
         } else { p=md_cgroup_program_find(registry,input.id); if (!p) r=-ENOENT; }
         md_cgroup_programs_release(registry);
-        if (!r) r=publish(p,map,id,result,out);
-        md_cgroup_program_release(p);
-        md_bpf_map_release(map);
+        if (!r) r=p ? md_fs_handle_publish(&program_type,p,id,result,out)
+                    : md_fs_handle_publish(&map_type,map,id,result,out);
     } else if (q->mode==BPF_OBJ_GET_INFO_BY_FD) {
-        p=md_cgroup_program_control(q->control);
-        map=md_bpf_map_control(q->control);
+        p=md_fs_handle_object(q->control,&program_type);
+        map=md_fs_handle_object(q->control,&map_type);
         if (!p && !map) r=-EINVAL;
         else if (!out || out->capacity<q->capacity) r=-ENOSPC;
         else {
@@ -71,7 +63,7 @@ void md_fs_bpf(struct md_filesystem *fs,const struct md_fs_request *q,
                 q->capacity-sizeof(info));
         }
     } else if (md_bpf_element(q->mode)) {
-        map=md_bpf_map_control(q->control);
+        map=md_fs_handle_object(q->control,&map_type);
         if (!map) r=-EINVAL;
         else {
             struct bpf_map_info info; md_bpf_map_info(map,&info);
@@ -103,7 +95,7 @@ void md_fs_bpf(struct md_filesystem *fs,const struct md_fs_request *q,
                 }
             }
         } else if (md_view_readonly(mount)) r=-EROFS;
-        else if (!(p=md_cgroup_program_control(q->control))) r=-EINVAL;
+        else if (!(p=md_fs_handle_object(q->control,&program_type))) r=-EINVAL;
         else r=md_cgroup_program_attach(mount->cgroup,q->directory[target],member,id,p,input.flags,q->mode==BPF_PROG_DETACH);
     }
     result->error=r;

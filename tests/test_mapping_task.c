@@ -1,12 +1,12 @@
 #define _GNU_SOURCE
 #include "kernel_clone.h"
+#include "test_fd_count.h"
+#include "test_fd_capacity.h"
 #include <asm/ptrace.h>
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/filter.h>
-#include <linux/futex.h>
 #include <linux/fs.h>
 #include <linux/seccomp.h>
 #include <sched.h>
@@ -49,11 +49,6 @@ __asm__(".text\n.global mapping_mmap\nmapping_mmap:\n"
     "mov x8, #222\nsvc #0\n.global mapping_mmap_return\nmapping_mmap_return:\nret\n"
     ".global mapping_abort_entry\nmapping_abort_entry:\nmov x0, #0\nmov x8, #93\nsvc #0\n"
     ".global mapping_abort_return\nmapping_abort_return:\nbrk #0\n");
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned count=0; while (readdir(dir)) ++count;
-    assert(!closedir(dir)); return count;
-}
 static void send_fd_data(int socket, int fd, const void *data, size_t size) {
     struct iovec io={(void *)data,size};
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
@@ -73,7 +68,9 @@ static int receive_fd_data(int socket, void *data, size_t size) {
     assert(recvmsg(socket,&m,MSG_CMSG_CLOEXEC)==(ssize_t)size && !(m.msg_flags&(MSG_TRUNC|MSG_CTRUNC)));
     struct cmsghdr *h=CMSG_FIRSTHDR(&m);
     assert(h && h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
-    int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd)); return fd;
+    int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd));
+    assert(!CMSG_NXTHDR(&m,h) && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+    return fd;
 }
 static int receive_fd(int socket) {
     char byte=0; int fd=receive_fd_data(socket,&byte,1); assert(byte=='L'); return fd;
@@ -110,10 +107,8 @@ static int mapping_child(void *data) {
     int listener=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_NEW_LISTENER,&program);
     assert(listener>=0); send_fd(m->control,listener); assert(!close(listener));
     if (m->full) {
-        struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-        limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-        while (fcntl(m->control,F_DUPFD_CLOEXEC,0)>=0) {}
-        assert(errno==EMFILE);
+        md_test_fd_limit();
+        md_test_fd_fill(NULL,m->control);
     }
     if (m->killed) {
         struct sock_filter denied[]={
@@ -135,15 +130,6 @@ static int mapping_child(void *data) {
     if (m->thread) { syscall(SYS_exit,0); __builtin_unreachable(); }
     return 0;
 }
-static void wait_thread(int *address) {
-    /* EVENT_WAIT: kernel clear-child-tid; the fixture alarm bounds a missing
-     * terminal event. The caller does not infer exit from elapsed time. */
-    int tid;
-    while ((tid=__atomic_load_n(address,__ATOMIC_ACQUIRE))) {
-        long r=syscall(SYS_futex,address,FUTEX_WAIT,tid,NULL,NULL,0);
-        assert(!r || (r<0 && (errno==EINTR || errno==EAGAIN)));
-    }
-}
 static int dying_caller(void *data) {
     struct mapping *m=data;
     int flags=CLONE_VM|CLONE_THREAD|CLONE_SIGHAND|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID;
@@ -151,9 +137,8 @@ static int dying_caller(void *data) {
     syscall(SYS_exit,0); __builtin_unreachable();
 }
 static void exercise(int full, int protected, int killed, int thread, int caller_exit, int shared) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     int dumpable=prctl(PR_GET_DUMPABLE); assert(dumpable>=0);
-    struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
     int source=memfd_create("mapping-task",MFD_CLOEXEC); assert(source>=0);
     assert(!ftruncate(source,(off_t)page) && pwrite(source,"M",1,0)==1);
@@ -162,33 +147,31 @@ static void exercise(int full, int protected, int killed, int thread, int caller
     void *stack=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     void *caller_stack=caller_exit ? mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0) : NULL;
     assert(address!=MAP_FAILED && stack!=MAP_FAILED && caller_stack!=MAP_FAILED);
-    struct mapping m={.control=sockets[1],.parent=getpid(),.full=full,.protected=protected,
+    struct mapping m={.tid=-1,.caller_tid=-1,.control=sockets[1],.parent=getpid(),.full=full,.protected=protected,
         .killed=killed,.thread=thread,.shared=shared,.address=address,.size=page,.stack=stack};
     struct stat backing; assert(!fstat(source,&backing)); m.device=backing.st_dev; m.inode=backing.st_ino;
-    unsigned caller_fds=descriptors();
-    int fillers[64]; unsigned filled=0;
+    unsigned caller_fds=md_test_open_fds();
+    struct rlimit limit;
+    struct md_test_fd_fill fill={0};
     if (full) {
-        struct rlimit reduced=limit; reduced.rlim_cur=64;
-        assert(!setrlimit(RLIMIT_NOFILE,&reduced));
-        int fd;
-        while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) {
-            assert(filled<64); fillers[filled++]=fd;
-        }
-        assert(errno==EMFILE && filled);
+        limit=md_test_fd_limit();
+        md_test_fd_fill(&fill,STDERR_FILENO);
+        assert(fill.count);
     }
     int flags=CLONE_VM|(thread ? CLONE_THREAD|CLONE_SIGHAND|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID : SIGCHLD);
     pid_t child;
     if (caller_exit) {
         assert(thread);
-        assert(md_test_clone(dying_caller,(char *)caller_stack+65536,flags|CLONE_FILES,
-            &m,&m.caller_tid,NULL,&m.caller_tid)>0);
-        wait_thread(&m.caller_tid);
+        int caller=md_test_clone(dying_caller,(char *)caller_stack+65536,flags|CLONE_FILES,
+            &m,&m.caller_tid,NULL,&m.caller_tid);
+        assert(caller>0);
+        md_test_wait_tid(&m.caller_tid,caller);
         child=__atomic_load_n(&m.tid,__ATOMIC_ACQUIRE); assert(child>0);
     } else child=md_test_clone(mapping_child,(char *)stack+65536,flags,&m,&m.tid,NULL,&m.tid);
     assert(child>0);
     /* Only the fixture runner receives a listener FD. The helper was already
      * cloned with the full table and must release its own inherited copies. */
-    if (full) assert(!close(fillers[--filled]));
+    if (full) md_test_fd_vacate(&fill);
     int listener=receive_fd(sockets[0]);
     struct seccomp_notif request={0};
     /* EVENT_WAIT: exact helper admission, not a timing assumption about mmap. */
@@ -202,14 +185,14 @@ static void exercise(int full, int protected, int killed, int thread, int caller
         assert(waitpid(child,&status,0)==child);
         assert(killed ? WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS : WIFEXITED(status) && !WEXITSTATUS(status));
     } else {
-        wait_thread(&m.tid);
+        md_test_wait_tid(&m.tid,child);
     }
     assert(__atomic_load_n(&m.phase,__ATOMIC_ACQUIRE)==(killed==1 || killed>=3 ? 1 : killed==2 ? 2 : 3));
     assert(!close(listener));
-    while (filled) assert(!close(fillers[--filled]));
-    assert(descriptors()==caller_fds);
+    md_test_fd_drain(&fill);
+    assert(md_test_open_fds()==caller_fds);
     assert(!prctl(PR_SET_DUMPABLE,dumpable));
-    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    if (full) assert(!setrlimit(RLIMIT_NOFILE,&limit));
     assert(!mprotect(address,page,PROT_READ|PROT_WRITE));
     assert(*(char *)address==(killed==1 ? 0 : 'M'));
     *(char *)address='C';
@@ -218,7 +201,7 @@ static void exercise(int full, int protected, int killed, int thread, int caller
     assert(!munmap(address,page) && !munmap(stack,65536));
     if (caller_stack) assert(!munmap(caller_stack,65536));
     assert(!close(sockets[0]) && !close(sockets[1]) && !close(source));
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     printf("PASS private mapping helper thread=%d full=%d protected=%d killed=%d callerExit=%d shared=%d\n",
         thread,full,protected,killed,caller_exit,shared);
 }
@@ -229,7 +212,7 @@ static int policy_child(void *data) {
 static void clone_policy(void) {
     pid_t process=fork(); assert(process>=0);
     if (!process) {
-        unsigned before=descriptors();
+        unsigned before=md_test_open_fds();
         void *stack=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
         assert(stack!=MAP_FAILED && !prctl(PR_SET_DUMPABLE,0));
         struct sock_filter code[]={
@@ -246,12 +229,14 @@ static void clone_policy(void) {
         int tid=0, seen=0;
         unsigned flags=CLONE_VM|CLONE_THREAD|CLONE_SIGHAND|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID;
         assert(md_test_clone(policy_child,(char *)stack+65536,flags,&seen,&tid,NULL,&tid)==-1 && errno==EACCES);
-        assert(!tid && !seen && descriptors()==before);
-        assert(md_test_clone(policy_child,(char *)stack+65536,flags|CLONE_FILES,&seen,&tid,NULL,&tid)>0);
-        wait_thread(&tid); assert(__atomic_load_n(&seen,__ATOMIC_ACQUIRE)==1);
+        assert(!tid && !seen && md_test_open_fds()==before);
+        tid=-1;
+        int child=md_test_clone(policy_child,(char *)stack+65536,flags|CLONE_FILES,&seen,&tid,NULL,&tid);
+        assert(child>0);
+        md_test_wait_tid(&tid,child); assert(__atomic_load_n(&seen,__ATOMIC_ACQUIRE)==1);
         void *bytes=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
         assert(bytes!=MAP_FAILED && !munmap(bytes,4096) && !munmap(stack,65536));
-        assert(descriptors()==before); _exit(0);
+        assert(md_test_open_fds()==before); _exit(0);
     }
     int status;
     /* EVENT_WAIT: isolated application-filter control; outer alarm bounds it. */
@@ -301,7 +286,8 @@ static int mapped_backing(const struct observed_mapping *m, int text) {
             return -errno;
         }
         return q.inode==m->source.inode && q.dev_major==major(m->source.device)
-            && q.dev_minor==minor(m->source.device) && q.vma_offset+m->input-q.vma_start==0
+            && q.dev_minor==minor(m->source.device) && !q.vma_offset && q.vma_start==m->input
+            && q.vma_end>=m->input+(size_t)getpagesize()
             && !!(q.vma_flags&MAPPING_SHARED)==m->source.shared;
     }
     struct md_mapping_source source={m->source.device,m->source.inode};
@@ -328,7 +314,9 @@ int main(void) {
     assert(write(gate[1],"x",1)==1 && !close(gate[1]));
     int runner_status=-1, before_mmap=0, returned_mmap=0, advanced_mmap=0, fatal_returned=0;
     int observed_commits=0,observed_denials=0;
-    struct observed_mapping mappings[64]={0};
+    /* Each exercise waits for waitpid or clear_child_tid before starting
+     * the next one. Release the observation at EXIT, not at final reap. */
+    struct observed_mapping active={0};
     for (;;) {
         int status;
         /* EVENT_WAIT: owned ptrace birth/terminal events, bounded by alarm. */
@@ -336,22 +324,21 @@ int main(void) {
         if (pid<0) { if (errno==EINTR) continue; assert(errno==ECHILD); break; }
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
             if (pid==runner) runner_status=status;
-            for (unsigned i=0;i<64;++i) if (mappings[i].pid==pid) mappings[i]=(struct observed_mapping){0};
+            assert(active.pid!=pid);
             continue;
         }
         assert(WIFSTOPPED(status));
         unsigned event=(unsigned)status>>16;
+        struct observed_mapping *record=active.pid==pid ? &active : NULL;
         if (!event && WSTOPSIG(status)==(SIGTRAP|0x80)) {
             struct ptrace_syscall_info info;
             assert(ptrace(PTRACE_GET_SYSCALL_INFO,pid,sizeof(info),&info)>0);
-            struct observed_mapping *record=NULL;
-            for (unsigned i=0;i<64;++i) if (mappings[i].pid==pid) record=&mappings[i];
             if (info.instruction_pointer==(unsigned long)mapping_mmap_return
                     && (info.op==PTRACE_SYSCALL_INFO_ENTRY ? info.entry.nr==SYS_mmap : record && !record->returned)) {
                 if (info.op==PTRACE_SYSCALL_INFO_ENTRY) {
-                    assert(!record && info.entry.nr==SYS_mmap);
-                    for (unsigned i=0;i<64;++i) if (!mappings[i].pid) { record=&mappings[i]; break; }
-                    assert(record); *record=(struct observed_mapping){.pid=pid,.input=info.entry.args[0]};
+                    assert(!active.pid && info.entry.nr==SYS_mmap);
+                    active=(struct observed_mapping){.pid=pid,.input=info.entry.args[0]};
+                    record=&active;
                     record->maps=receive_fd_data(observations[0],&record->source,sizeof(record->source));
                     int query=mapped_backing(record,0);
                     assert(query==0 || query==-EACCES || query==-EPERM || query==-ENOTTY);
@@ -365,7 +352,7 @@ int main(void) {
                          * publish any userspace acknowledgement. The existing
                          * close filter kills only this thread, not its peers. */
                         struct user_pt_regs regs; struct iovec io={&regs,sizeof(regs)};
-                        assert(!ptrace(PTRACE_GETREGSET,pid,NT_PRSTATUS,&io));
+                        assert(!ptrace(PTRACE_GETREGSET,pid,NT_PRSTATUS,&io) && io.iov_len==sizeof(regs));
                         if (record->source.killed==3) {
                             regs.pc=(unsigned long)mapping_mmap_return-4;
                             regs.regs[8]=SYS_close; regs.regs[0]=0;
@@ -379,20 +366,20 @@ int main(void) {
             assert(!ptrace(PTRACE_SYSCALL,pid,0,0)); continue;
         }
         if (event==PTRACE_EVENT_EXIT) {
-            for (unsigned i=0;i<64;++i) if (mappings[i].pid==pid) {
-                struct observed_mapping *record=&mappings[i];
+            if (record) {
                 int query=mapped_backing(record,0),committed=mapped_backing(record,1);
                 assert(query==committed || query==-EACCES || query==-EPERM || query==-ENOTTY);
+                /* Only mode 1 suppresses mmap itself. Killing a helper after
+                 * the syscall cannot undo a mapping visible to its caller. */
+                assert(committed==(record->source.killed!=1));
                 if (committed) ++observed_commits; else ++observed_denials;
-                assert(!close(record->maps)); record->maps=-1;
+                assert(!close(record->maps));
             }
             struct user_pt_regs regs;
             struct iovec io={&regs,sizeof(regs)};
-            assert(!ptrace(PTRACE_GETREGSET,pid,NT_PRSTATUS,&io));
+            assert(!ptrace(PTRACE_GETREGSET,pid,NT_PRSTATUS,&io) && io.iov_len==sizeof(regs));
             if (regs.pc==(unsigned long)mapping_mmap_return && regs.regs[8]==SYS_mmap) {
                 ++before_mmap;
-                struct observed_mapping *record=NULL;
-                for (unsigned i=0;i<64;++i) if (mappings[i].pid==pid) record=&mappings[i];
                 /* This kernel emits a syscall-exit observation even though a
                  * fatal filter prevented mmap. Its x0 is still the requested
                  * address, indistinguishable from a successful fixed mapping. */
@@ -400,11 +387,12 @@ int main(void) {
                     && regs.regs[0]==record->input && regs.regs[8]==SYS_mmap);
                 fatal_returned+=record->returned;
             }
+            if (record) active=(struct observed_mapping){0};
         }
         int sig=event ? 0 : WSTOPSIG(status);
         assert(!ptrace(event==PTRACE_EVENT_EXIT ? PTRACE_CONT : PTRACE_SYSCALL,pid,0,sig));
     }
-    assert(WIFEXITED(runner_status) && !WEXITSTATUS(runner_status)
+    assert(!active.pid && WIFEXITED(runner_status) && !WEXITSTATUS(runner_status)
         && before_mmap==24 && returned_mmap==advanced_mmap+fatal_returned && advanced_mmap==96);
     assert(observed_commits==96 && observed_denials==24 && !close(observations[0]));
     printf("PASS mapping observation: executed=%d fatal=%d misleadingExitStops=%d\n",

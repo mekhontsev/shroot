@@ -98,8 +98,8 @@ static void metadata(struct md_sysfs *v,struct md_sysfs_node *out,unsigned attri
     st->st_uid=v->uid; st->st_gid=v->gid;
     int directory=attribute==DIRECTORY || attribute==BRIDGE;
     st->st_mode=directory ? S_IFDIR|0755 : attribute==LINK ? S_IFLNK|0777 : S_IFREG|0444;
-    if (attribute!=LINK) st->st_size=directory ? 0 : 4096;
-    st->st_blocks=0; st->st_blksize=4096;
+    st->st_blocks=0; st->st_blksize=getpagesize();
+    if (attribute!=LINK) st->st_size=directory ? 0 : st->st_blksize;
 }
 static int materialize(struct md_sysfs *v,int directory,const struct node *spec,struct md_sysfs_node *out) {
     if (spec->attribute==DIRECTORY || spec->attribute==BRIDGE) {
@@ -295,9 +295,9 @@ static int reconcile_links(struct md_sysfs *v,const struct link_dirs *dirs,
     return 0;
 }
 int md_sysfs_refresh(struct md_sysfs *v) {
-    struct md_network_link snapshot[256];
+    struct md_network_link snapshot[MD_NETWORK_LINK_MAX];
     uint64_t generation=v->generation;
-    int count=md_network_link_snapshot(v->network,&generation,snapshot,256);
+    int count=md_network_link_snapshot(v->network,&generation,snapshot,MD_NETWORK_LINK_MAX);
     if (count<=0) return count;
     /* Only staging must survive an interrupted rename. Acquire both working
      * directories before changing the published tree. */
@@ -339,12 +339,15 @@ failed:;
 }
 int md_sysfs_root(const struct md_sysfs *v) { return v->root; }
 struct md_provider_tree *md_sysfs_provider(const struct md_sysfs *v) { return v->tree; }
-int md_sysfs_node(struct md_sysfs *v,int fd,struct md_sysfs_node *out) {
+int md_sysfs_node(struct md_sysfs *v,int fd,const struct stat *selected,struct md_sysfs_node *out) {
     if (fd<0) return -ENOENT;
+    uint64_t generation=v->generation;
     int error=md_sysfs_refresh(v);
     if (error) return error;
     struct stat st;
-    if (fstat(fd,&st)) return -errno;
+    /* Refresh may have retired the selected dentry since lookup. */
+    if (selected && generation==v->generation) st=*selected;
+    else if (fstat(fd,&st)) return -errno;
     if (st.st_dev!=v->nodes[0].stat.st_dev) return -EXDEV;
     for (unsigned i=0;i<NODE_COUNT;++i)
         if (st.st_ino==v->nodes[i].stat.st_ino) { *out=v->nodes[i]; return 0; }

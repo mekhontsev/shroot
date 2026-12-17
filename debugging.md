@@ -55,6 +55,11 @@ from runtime selectors. The ARM64 syscall-number regset is independent of x8;
 after a guest seccomp trace stop, changes are re-admitted through the common
 policy path with the arguments the resumed syscall will use. Borrowing a stopped
 task preserves the latched operation and the debugger-visible register separately.
+When the syscall number and PC are unchanged and both the execution and
+kernel policy views select TRACE or ALLOW, the supervisor continues the original
+entry. On ARM64 a signal restart then restores the original first argument
+while retaining edits to the other arguments. An internal replay defers
+asynchronous signals until the selected entry has regained its guest context.
 Changed PCs replay through an owned SVC before restoring the selected guest PC
 for policy checks; they do not require executing that address again.
 SYSEMU suppresses the selected syscall before guest filtering. Switching to it
@@ -71,6 +76,10 @@ does not publish a second event, while a later application call at the same site
 receives its own event.
 Interrupting an already stopped
 seized inferior retains a pending stop for its next continuation.
+
+At the exit stop of an interrupted atomic wait, GETSIGMASK reports the
+pre-wait mask. A successful SETSIGMASK replaces it for both signal-frame
+construction and ordinary return. A failed write leaves restoration pending.
 
 PEEKSIGINFO reads private or shared native queues without consuming signals or
 their retained sender metadata. Queue traversal and PID/UID translation reuse
@@ -229,6 +238,9 @@ wake existing waiters without fabricating SIGCHLD. NULL waitid output borrows a
 shared buffer only for the nonblocking probe, so consuming an event remains
 distinguishable from WNOHANG returning no event. Pool exhaustion parks through
 the existing continuation queue; completion/cancellation releases the lease.
+Failure to observe a completed native wait is an error, not an empty queue
+or permission to probe another child. When its result is known, native reaping
+is recorded even if writing the translated output fails; WNOWAIT never reaps.
 Unrelated native waits allocate no candidate list or output buffer.
 
 A debugger may share a descriptor table with its inferior through `CLONE_FILES`,

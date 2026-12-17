@@ -15,7 +15,6 @@ struct fuse_node {
     struct fuse_node *id_next,*fd_next;
     struct fuse_name *names;
     uint64_t id,generation,lookups,changes;
-    uint64_t attributes_epoch;
     int64_t attributes_until;
     mode_t type;
     char carrier_name[32];
@@ -31,7 +30,6 @@ struct fuse_name {
     struct fuse_node *parent,*node;
     unsigned references;
     int detached;
-    uint64_t epoch;
     int64_t valid_until;
     char name[NAME_MAX+1];
 };
@@ -52,18 +50,28 @@ struct fuse_view {
     struct fuse_name *names[NODE_BUCKETS];
     struct md_watch_source *events;
     unsigned rename_cookie;
-    uint64_t name_epoch;
+    uint64_t lease_epoch; /* Fences replies in flight, not unrelated granted leases. */
     struct fuse_snapshot *images_first,*images_last;
     uint64_t images_bytes;
     unsigned images_count;
 };
 uint64_t md_fuse_snapshot_open(struct fuse_view *,struct fuse_node *,unsigned flags);
-int md_fuse_snapshot_get(struct fuse_view *,struct fuse_node *,const struct fuse_attr *,uint64_t changes);
-int md_fuse_snapshot_store(struct fuse_view *,struct fuse_node *,const struct fuse_attr *,uint64_t changes,int fd);
+/* Caller holds the view lock. Invalidate retained bytes and in-flight reads. */
+void md_fuse_node_changed(struct fuse_view *,struct fuse_node *);
+enum md_fuse_image_use { MD_FUSE_IMMUTABLE, MD_FUSE_SHARED, MD_FUSE_UNCACHED };
+/* Both return an owned data descriptor. Commit consumes the fresh image,
+ * including on error. Lookup returns -ENOENT for a cache miss. */
+int md_fuse_snapshot_get(struct fuse_view *,struct fuse_node *,const struct fuse_attr *,uint64_t changes,
+    enum md_fuse_image_use);
+int md_fuse_snapshot_commit(struct fuse_view *,struct fuse_node *,const struct fuse_attr *,uint64_t changes,
+    enum md_fuse_image_use,int fd);
 void md_fuse_snapshot_clear(struct fuse_view *);
 void *md_fuse_view_retain(void *);
 void md_fuse_view_release(void *);
-int md_fuse_view_attributes(struct fuse_view *,const struct fuse_attr *,struct stat *);
+/* Check a GETATTR/SETATTR reply against its retained node, even when the
+ * caller only needs to validate the wire attributes for a cached image. */
+int md_fuse_node_attributes(struct fuse_view *,const struct fuse_node *,long size,
+    const struct fuse_attr_out *,struct stat *);
 uint32_t md_fuse_view_pid(struct fuse_view *,pid_t);
 int md_fuse_node_open(struct fuse_view *,struct fuse_node *,int flags);
 void md_fuse_file_release_remote(struct fuse_view *,uint64_t,int,const struct md_identity *,uint64_t,unsigned);

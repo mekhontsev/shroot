@@ -4,19 +4,14 @@
 #include "inode_internal.h"
 #include "task_registry.h"
 #include "task_resources.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d);
-    unsigned n=0; while (readdir(d)) ++n;
-    closedir(d); return n;
-}
 static struct md_fs_result call(struct md_filesystem *fs, unsigned op, const char *path,
         int fd, struct md_fs_anchor *origin, unsigned flags, void *data, size_t capacity,
         struct md_fs_anchor **capture) {
@@ -27,7 +22,7 @@ static struct md_fs_result call(struct md_filesystem *fs, unsigned op, const cha
     md_fs_execute(fs,&q,&r,&output); return r;
 }
 static void captured_lifetime(struct md_filesystem *fs, const char *parent) {
-    unsigned before=descriptors(), objects=fs->mounts->tree->objects;
+    unsigned before=md_test_open_fds(), objects=fs->mounts->tree->objects;
     char path[PATH_MAX]; test_format(path,sizeof(path),"%s/transient",parent);
     for (unsigned i=0;i<1024;++i) {
         struct md_fs_anchor *origin=NULL;
@@ -36,7 +31,7 @@ static void captured_lifetime(struct md_filesystem *fs, const char *parent) {
         struct md_fs_result r;
         md_fs_execute(fs,&q,&r,&(struct md_fs_output){.origin=&origin});
         assert(!r.error && r.fd>=0 && origin);
-        assert(fs->mounts->tree->objects==objects && descriptors()==before+2);
+        assert(fs->mounts->tree->objects==objects && md_test_open_fds()==before+2);
         assert(!md_fs_anchor_check_fd(origin,md_fs_anchor_fd(origin)));
         assert(!md_fs_anchor_check_fd(origin,r.fd));
         assert(md_fs_anchor_check_fd(origin,md_mount_fd(fs->mounts->tree->mounts[0].source))==-ESTALE);
@@ -47,14 +42,14 @@ static void captured_lifetime(struct md_filesystem *fs, const char *parent) {
         r=call(fs,MD_FS_REOPEN,NULL,fd,origin,O_RDWR,NULL,0,NULL);
         assert(!r.error && r.fd>=0); close(r.fd);
         close(fd); md_fs_anchor_release(origin);
-        assert(fs->mounts->tree->objects==objects && descriptors()==before);
+        assert(fs->mounts->tree->objects==objects && md_test_open_fds()==before);
     }
 }
 static void native_open_plans(struct md_filesystem *fs,const char *parent) {
     char path[PATH_MAX]; test_format(path,sizeof(path),"%s/planned",parent);
     int fd=open(path,O_CREAT|O_WRONLY|O_CLOEXEC,0600); assert(fd>=0);
     assert(write(fd,"plan",4)==4); close(fd);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     for (unsigned flags_index=0;flags_index<3;++flags_index) {
         unsigned flags=flags_index==0 ? O_RDONLY : flags_index==1 ? O_PATH : O_WRONLY|O_TRUNC;
         for (unsigned readonly=0;readonly<2;++readonly) {
@@ -67,11 +62,10 @@ static void native_open_plans(struct md_filesystem *fs,const char *parent) {
             assert(!r.error && r.fd==-1 && origin && r.open_completion.kind==MD_OPEN_PLAN);
             assert(md_fs_anchor_policy(origin)&MD_MOUNT_READONLY ? readonly : !readonly);
             struct stat st; assert(!fstat(md_fs_anchor_fd(origin),&st) && st.st_size==4);
-            assert(r.open_completion.backing_device==(uint64_t)st.st_dev
-                && r.open_completion.backing_inode==(uint64_t)st.st_ino);
+            assert(md_fd_identity_same(r.open_completion.backing,md_fd_identity(&st)));
             /* Admission must not perform O_TRUNC. Cancellation only drops pins. */
             md_fs_anchor_release(origin);
-            assert(descriptors()==before);
+            assert(md_test_open_fds()==before);
         }
     }
     struct md_fs_anchor *origin=NULL;
@@ -103,7 +97,7 @@ static void native_open_plans(struct md_filesystem *fs,const char *parent) {
     assert(!r.error && r.fd>=0 && origin && fcntl(r.fd,F_GETFL)==(O_PATH|O_NOFOLLOW));
     close(r.fd); md_fs_anchor_release(origin);
     assert(!chmod(path,0700) && !rmdir(path));
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS native mount open plans: policy, cancellation, no speculative effects and unlinked identity");
 }
 static void file_aliases(struct md_filesystem *fs, const char *path, int reverse) {
@@ -202,7 +196,7 @@ static void root_aliases(struct md_filesystem *fs) {
     md_fs_anchor_release(origins[0]); md_fs_anchor_release(origins[1]);
 }
 void test_mount_alias(const char *base) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char store[PATH_MAX], host[2][PATH_MAX], files[2][PATH_MAX];
     test_format(store,sizeof(store),"%s/alias-store",base);
     for (unsigned i=0;i<2;++i) {
@@ -222,7 +216,7 @@ void test_mount_alias(const char *base) {
     native_open_plans(&fs,host[0]);
     file_aliases(&fs,files[0],0); file_aliases(&fs,files[0],1); root_aliases(&fs);
     md_fs_mounts_close(&fs); md_inode_store_close(s);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS per-mount native object IDs, readonly aliases, image identity and open-unlinked lifetime");
     puts("PASS ambiguous unannotated FDs fail explicitly; captured roots and copied trees retain exact mount policy");
     puts("PASS captured opens retain no view-lifetime object pins; unlinked origins and FD checks remain valid");

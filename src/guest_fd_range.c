@@ -45,7 +45,9 @@ static long mark_number(struct mark_list *list,size_t index) {
         if (n>block) n=block;
         /* A failed transfer need not preserve the previous page. */
         list->cache=SIZE_MAX;
-        long loaded=md_guest_buffer_control(MD_BUFFER_FD_RANGE,start,MD_RANGE_LOAD);
+        long loaded;
+        do loaded=md_guest_buffer_control(MD_BUFFER_FD_RANGE,start,MD_RANGE_LOAD);
+        while (loaded==-EINTR);
         if (loaded!=(long)n) return loaded<0 ? loaded : -EPROTO;
         list->cache=start;
     }
@@ -74,6 +76,14 @@ static long append(struct mark_list *list,int fd) {
     return 0;
 }
 
+/* These are internal probes or idempotent flag assignments, including
+ * restoration under the same table turn. Never retry a close this way. */
+static long slot_flags(int fd,int command,int flags) {
+    long result;
+    do result=RAW3(fcntl,fd,command,flags); while (result==-EINTR);
+    return result;
+}
+
 static long visit_slot(struct mark_list *list,int fd,int *installed) {
     if (list->operation==CLOSE_INSTALLED) {
         /* Each close is its own ordered mutation. Never retry a number after
@@ -81,14 +91,11 @@ static long visit_slot(struct mark_list *list,int fd,int *installed) {
         long result=RAW1(close,fd);
         if (installed) *installed=result!=-EBADF;
         if (result==-EBADF) return 0;
-        /* Match md_fd_close_committed: only late errors consumed the FD. */
-        if (result && result!=-EINTR && result!=-EIO && result!=-ENOSPC && result!=-EDQUOT)
-            return result;
+        if (!md_fd_close_committed(result)) return result;
         list->committed=1;
         return 0;
     }
-    long flags;
-    do flags=RAW3(fcntl,fd,F_GETFD,0); while (flags==-EINTR);
+    long flags=slot_flags(fd,F_GETFD,0);
     if (installed) {
         *installed=flags>=0;
         if (flags==-EBADF) return 0;
@@ -98,10 +105,7 @@ static long visit_slot(struct mark_list *list,int fd,int *installed) {
     if (list->operation==MARK_JOURNAL) return append(list,fd);
     /* Check setter admission without modifying the shared table. A
      * reservation has no installed file and is not part of this walk. */
-    long result;
-    do result=RAW3(fcntl,fd,F_SETFD,list->operation==MARK_PRIVATE_COPY ? FD_CLOEXEC : 0);
-    while (result==-EINTR);
-    return result;
+    return slot_flags(fd,F_SETFD,list->operation==MARK_PRIVATE_COPY ? FD_CLOEXEC : 0);
 }
 
 static long visit_pages(struct mark_list *list,unsigned *remaining,unsigned last,unsigned *slots,long error) {
@@ -214,11 +218,11 @@ void md_guest_allocation_finish(long fd) {
             long allocated=table_has((unsigned)receipt-1,1);
             enum md_fd_mark_evidence evidence=MD_FD_MARK_UNKNOWN;
             if (!allocated) evidence=MD_FD_MARK_FREE;
-            else if (allocated>0 && RAW2(fcntl,receipt-1,F_GETFD)==-EBADF) evidence=MD_FD_MARK_RESERVED;
+            else if (allocated>0 && slot_flags((int)receipt-1,F_GETFD,0)==-EBADF) evidence=MD_FD_MARK_RESERVED;
             receipt=md_fd_control(MD_FD_MARK_RECHECK,(uint64_t)receipt,evidence,0);
         }
     } else {
-        do receipt=RAW3(fcntl,fd,F_SETFD,FD_CLOEXEC); while (receipt==-EINTR);
+        receipt=slot_flags((int)fd,F_SETFD,FD_CLOEXEC);
         if (receipt==-EBADF) receipt=0;
     }
     long released=md_fd_control(MD_FD_RELEASE,0,0,0);
@@ -244,7 +248,7 @@ static long stage_reservation(struct range_probe *probe,unsigned fd) {
     if (pending && pending!=-EOPNOTSUPP) return pending;
     long allocated=probe_slot(probe,fd,1);
     if (allocated<=0) return allocated<0 ? allocated : 1;
-    long flags=RAW2(fcntl,fd,F_GETFD);
+    long flags=slot_flags((int)fd,F_GETFD,0);
     if (flags==-EBADF) return pending;
     return flags<0 ? flags : 1;
 }
@@ -266,7 +270,7 @@ static long scan_slots(struct mark_list *list,unsigned first,unsigned last,unsig
                 long error=visit_slot(list,(int)at,&installed);
                 if (error) return error;
             } else {
-                long flags=RAW3(fcntl,at,F_GETFD,0);
+                long flags=slot_flags((int)at,F_GETFD,0);
                 if (flags==-EBADF) {
                     long allocated=probe_slot(verify,(unsigned)at,1);
                     if (allocated<0) return allocated;
@@ -274,7 +278,7 @@ static long scan_slots(struct mark_list *list,unsigned first,unsigned last,unsig
                         long staged=stage_reservation(verify,(unsigned)at);
                         if (staged) return staged;
                     } else if (allocated) {
-                        flags=RAW3(fcntl,at,F_GETFD,0);
+                        flags=slot_flags((int)at,F_GETFD,0);
                         if (flags==-EBADF && !--verify->needed) return 0;
                     }
                 }
@@ -381,7 +385,7 @@ long md_guest_range_close(unsigned first,unsigned last,int detach) {
     long initial;
     if (detach) initial=md_guest_buffer_control(MD_BUFFER_FD_RANGE,0,MD_RANGE_ENUMERATE);
     else {
-        struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_FD_RANGE,0);
+        struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_FD_RANGE,0,0);
         if (!input.buffer) return input.value ? input.value : -EPROTO;
         list.window=input.buffer;
         initial=input.value;
@@ -411,7 +415,7 @@ static long split_mark(struct mark_list *list,unsigned first,unsigned last,enum 
 }
 
 static long mark_batch(unsigned first,unsigned last,enum md_range_split split,int *retry) {
-    struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_FD_RANGE,0);
+    struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_FD_RANGE,0,0);
     if (!input.buffer) return input.value ? input.value : -EPROTO;
     struct mark_list list={.capacity=sizeof(list.local)/sizeof(*list.local),.cache=SIZE_MAX,.window=input.buffer};
     list.fds=list.local;
@@ -455,7 +459,7 @@ static long mark_batch(unsigned first,unsigned last,enum md_range_split split,in
     size_t applied=0;
     while (!error && !*retry && applied<list.archived+list.count) {
         long fd=mark_number(&list,applied);
-        error=fd<0 ? fd : RAW3(fcntl,fd,F_SETFD,FD_CLOEXEC);
+        error=fd<0 ? fd : slot_flags((int)fd,F_SETFD,FD_CLOEXEC);
         if (!error) ++applied;
     }
     if (!error && split) error=split_table(split);
@@ -465,7 +469,7 @@ static long mark_batch(unsigned first,unsigned last,enum md_range_split split,in
     }
     if (error) while (applied) {
         long fd=mark_number(&list,--applied);
-        long restored=fd<0 ? fd : RAW3(fcntl,fd,F_SETFD,0);
+        long restored=fd<0 ? fd : slot_flags((int)fd,F_SETFD,0);
         if (restored<0) error=restored;
     }
     if (leased) md_adapter_buffer_release();
@@ -480,13 +484,13 @@ static long mark_batch(unsigned first,unsigned last,enum md_range_split split,in
 long md_guest_range_mark(unsigned first,unsigned last,enum md_range_split split) {
     if (!md_fd_number_possible(first)) return split ? split_table(split) : 0;
     if (first==last && !split) {
-        long result=RAW3(fcntl,(int)first,F_SETFD,FD_CLOEXEC);
+        long result=slot_flags((int)first,F_SETFD,FD_CLOEXEC);
         if (result!=-EBADF) return result;
         result=observed_table_has(NULL,first,1);
         if (result<=0) return result;
         /* Installation or cancellation may have won the race. A free
          * slot needs no mark; a still reserved one can survive exec. */
-        result=RAW3(fcntl,(int)first,F_SETFD,FD_CLOEXEC);
+        result=slot_flags((int)first,F_SETFD,FD_CLOEXEC);
         if (result!=-EBADF) return result;
         result=observed_table_has(NULL,first,1);
         if (result<=0) return result;

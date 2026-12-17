@@ -1,22 +1,55 @@
 #include "received_fds.h"
 #include "fd_object.h"
 #include "socket_control.h"
+#include "ipc_io.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-int md_received_fds_reserve(struct md_received_fds **owner, unsigned needed) {
-    if (!owner || !needed || needed>MD_SOCKET_RECEIVED_FDS*1024U+1) return -EINVAL;
+enum { MAX_FDS=MD_SOCKET_RECEIVED_FDS*MD_IPC_IO_BATCH+1 };
+
+static int grow(struct md_received_fds **owner,unsigned needed,int annotated) {
     struct md_received_fds *p=*owner;
-    int fresh=!p;
+    unsigned capacity=p ? p->capacity : 0;
+    unsigned next=needed>capacity ? needed*2 : capacity;
+    if (next>MAX_FDS) next=MAX_FDS;
+    struct md_fd_object **origins=NULL;
+    /* Prepare annotations before realloc so a failed growth changes neither
+     * the vector nor any of its owned descriptors or references. */
+    if ((annotated || (p && p->origins)) && (!p || !p->origins || next!=capacity)) {
+        origins=calloc(next,sizeof(*origins));
+        if (!origins) return -ENOMEM;
+        if (p && p->origins) memcpy(origins,p->origins,p->count*sizeof(*origins));
+    }
+    if (next!=capacity) {
+        struct md_received_fds *grown=realloc(p,sizeof(*p)+next*sizeof(int));
+        if (!grown) { free(origins); return -ENOMEM; }
+        if (!capacity) { grown->references=1; grown->count=0; grown->origins=NULL; }
+        grown->capacity=next;
+        *owner=p=grown;
+    }
+    if (origins) { free(p->origins); p->origins=origins; }
+    return 0;
+}
+int md_received_fds_reserve(struct md_received_fds **owner, unsigned needed) {
+    if (!owner || !needed || needed>MAX_FDS) return -EINVAL;
+    struct md_received_fds *p=*owner;
     if (p && (p->references!=1 || p->origins)) return -EBUSY;
-    if (p && p->capacity>=needed) return 0;
-    unsigned capacity=needed*2;
-    p=realloc(p,sizeof(*p)+capacity*sizeof(int));
-    if (!p) return -ENOMEM;
-    if (fresh) { p->references=1; p->count=0; p->origins=NULL; }
-    p->capacity=capacity; *owner=p; return 0;
+    return grow(owner,needed,0);
+}
+int md_received_fds_append(struct md_received_fds **owner,int fd,struct md_fd_object *origin) {
+    if (!owner || fd<0) return -EINVAL;
+    struct md_received_fds *p=*owner;
+    if (p && p->references!=1) return -EBUSY;
+    if (p && p->count>=MAX_FDS) return -EOVERFLOW;
+    unsigned index=p ? p->count : 0;
+    int error=grow(owner,index+1,origin!=NULL);
+    if (error) return error;
+    p=*owner;
+    if (origin) p->origins[index]=md_fd_object_retain(origin);
+    p->fds[p->count++]=fd;
+    return 0;
 }
 int md_received_fds_annotate(struct md_received_fds *p, struct md_fd_object *const *origins,
         unsigned count) {
@@ -36,33 +69,19 @@ int md_received_fds_join(struct md_received_fds **owner,struct md_received_fds *
     struct md_received_fds *a=*owner,*b=*tail;
     if ((a && a->references!=1) || b->references!=1) return -EBUSY;
     if (!a) { *owner=b; *tail=NULL; return 0; }
-    unsigned count=a->count+b->count;
-    if (count<a->count || count>MD_SOCKET_RECEIVED_FDS*1024U+1) return -EOVERFLOW;
-    unsigned capacity=count>a->capacity ? count*2 : a->capacity;
-    struct md_fd_object **origins=a->origins;
-    int replace=(a->origins || b->origins) && (!a->origins || capacity!=a->capacity);
-    if (replace) {
-        origins=calloc(capacity,sizeof(*origins));
-        if (!origins) return -ENOMEM;
-        if (a->origins) memcpy(origins,a->origins,a->count*sizeof(*origins));
-    }
-    /* Prepare annotations before realloc: a failed growth leaves both input
-     * vectors and every retained authority unchanged. Neither FD is duplicated. */
-    if (capacity!=a->capacity) {
-        struct md_received_fds *grown=realloc(a,sizeof(*a)+capacity*sizeof(int));
-        if (!grown) { if (replace) free(origins); return -ENOMEM; }
-        a=grown; a->capacity=capacity;
-    }
-    if (replace) { free(a->origins); a->origins=origins; }
-    if (b->origins) memcpy(origins+a->count,b->origins,b->count*sizeof(*origins));
+    if (a->count>MAX_FDS || b->count>MAX_FDS-a->count) return -EOVERFLOW;
+    int error=grow(owner,a->count+b->count,b->origins!=NULL);
+    if (error) return error;
+    a=*owner;
+    if (b->origins) memcpy(a->origins+a->count,b->origins,b->count*sizeof(*a->origins));
     memcpy(a->fds+a->count,b->fds,b->count*sizeof(int));
-    a->count=count;
-    free(b->origins); free(b);
-    *owner=a; *tail=NULL; return 0;
+    a->count+=b->count;
+    free(b->origins); free(b); *tail=NULL;
+    return 0;
 }
 int md_received_fds_select(const struct md_received_fds *p, const int *indices, unsigned count,
         int *fds, struct md_fd_object **origins) {
-    if (!p || !indices || !fds || !count || count>253) return -EINVAL;
+    if (!p || !indices || !fds || !count || count>MD_FD_RECEIPT_MAX) return -EINVAL;
     for (unsigned i=0;i<count;++i) {
         if (indices[i]<0 || (unsigned)indices[i]>=p->count) return -EINVAL;
         if (!origins && p->origins && p->origins[indices[i]]) return -EOPNOTSUPP;

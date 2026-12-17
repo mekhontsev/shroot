@@ -8,8 +8,8 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
-/* Private task owners do not have a guest thread record. Keep raw register
- * access separate from the supervisor's guest lifecycle/ESRCH handling. */
+/* Internal continuations require a complete frame, unlike a debugger's valid
+ * prefix requests. Keep raw access separate from guest lifecycle/ESRCH policy. */
 static inline int md_task_registers_access(long (*trace)(int,pid_t,void *,void *),
         pid_t pid,struct user_pt_regs *regs,int writing) {
     struct iovec io={regs,sizeof(*regs)};

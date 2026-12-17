@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "raw.h"
+#include "path_number.h"
 #include <errno.h>
 
 size_t md_page_size;
@@ -21,12 +22,6 @@ int md_copy(char *out, size_t size, const char *in) {
 int md_append(char *out, size_t size, const char *in) {
     size_t n = md_length(out);
     return md_copy(out + n, size - n, in);
-}
-void md_decimal(char *out, unsigned long value) {
-    char digits[32]; size_t n = 0;
-    do { digits[n++] = (char)('0' + value % 10); value /= 10; } while (value);
-    size_t i = 0; while (n) out[i++] = digits[--n];
-    out[i] = 0;
 }
 void md_error(const char *reason, long error) {
     char code[32]; md_decimal(code, (unsigned long)(error < 0 ? -error : error));

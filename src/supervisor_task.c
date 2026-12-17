@@ -168,8 +168,7 @@ void release_operation(struct thread *t) {
     md_fd_channel_capture_cancel(&op->capture);
     md_fd_channel_release(op->transport); op->transport=NULL;
     if (op->descriptor>=0) { close(op->descriptor); op->descriptor=-1; }
-    if (op->files.table && md_fd_order_cancel(&op->files)==1)
-        CHECK(!md_fd_order_complete(&op->files));
+    CHECK(!md_fd_order_release(&op->files));
     op->waiting=op->checking=0;
 }
 
@@ -366,9 +365,8 @@ int image_enter(struct thread *t,uintptr_t image,uintptr_t address,size_t count,
     SUPERVISOR_TRACE("PROBE entered-image pid=%d uid=%u euid=%u secure=%d\n",t->pid,
         t->identity.uid.real,t->identity.uid.effective,next->secure);
     if (diagnostics) {
-        struct md_fs_location root;
         struct md_fs_anchor *cwd=NULL;
-        md_domain_paths(t->resources.fs,&root,&cwd);
+        md_domain_paths(t->resources.fs,NULL,&cwd);
         SUPERVISOR_TRACE("PROBE image-cwd pid=%d known=%d\n",t->pid,cwd!=NULL);
         md_fs_anchor_release(cwd);
     }
@@ -499,7 +497,7 @@ void task_buffer_control(struct thread *t,const struct supervisor_control_reques
         struct md_process_query *query=span.data;
         const struct seccomp_data *call=&t->execution.request;
         if (call->nr==SYS_get_robust_list) result=robust_query(t,(pid_t)call->args[0],query);
-        else if (call->nr==SYS_prctl && call->args[0]==PR_GET_CHILD_SUBREAPER
+        else if (call->nr==SYS_prctl && (int)call->args[0]==PR_GET_CHILD_SUBREAPER
                 && md_pid_identity_number(t->resources.pid_group,md_pid_identity_namespace(t->resources.pid))==1) {
             query->value[0]=md_pid_identity_subreaper(t->resources.pid_group); result=0;
         }
@@ -578,7 +576,7 @@ static long process_native_result(struct thread *t,long value) {
         t->process_op.inspection_denied=0;
     }
     if (value>0 && nr==SYS_getppid) t->parent=(pid_t)value;
-    if (!value && nr==SYS_prctl && t->execution.request.args[0]==PR_SET_CHILD_SUBREAPER)
+    if (!value && nr==SYS_prctl && (int)t->execution.request.args[0]==PR_SET_CHILD_SUBREAPER)
         md_pid_identity_set_subreaper(t->resources.pid_group,t->execution.request.args[1]!=0);
     if (value>0 && (nr==SYS_getppid || nr==SYS_wait4 || nr==SYS_getpgid || nr==SYS_getsid
             || nr==SYS_setsid || nr==SYS_set_tid_address)) {
@@ -720,7 +718,7 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
         /* Observed waits need PID translation and must survive service
          * quiescence without publishing its EINTR. Unselected host waits
          * remain native; both translated paths share one deadline owner. */
-        int error=signal_control_begin(t,call,r,0,NULL,0,NULL);
+        int error=signal_control_begin(t,call,r);
         if (error) return_value(t,r,error);
         return 1;
     }
@@ -768,11 +766,11 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
     }
     if (nr==SYS_prctl) {
         int init=md_pid_identity_number(t->resources.pid_group,md_pid_identity_namespace(t->resources.pid))==1;
-        if (init && call->args[0]==PR_SET_CHILD_SUBREAPER) {
+        if (init && (int)call->args[0]==PR_SET_CHILD_SUBREAPER) {
             md_pid_identity_set_subreaper(t->resources.pid_group,call->args[1]!=0);
             return_value(t,r,0); return 1;
         }
-        if (init && call->args[0]==PR_GET_CHILD_SUBREAPER) {
+        if (init && (int)call->args[0]==PR_GET_CHILD_SUBREAPER) {
             execution_begin(t,call,r,"pid-subreaper-mask");
             return 1;
         }
@@ -900,22 +898,23 @@ void process_retry(struct thread *t) {
 }
 
 int freezer_parked(const struct thread *t) {
-    return task_parked(t) || t->phase==DEBUG_PARK_EXIT;
+    /* These waits cannot return to application code without a syscall-exit
+     * stop or a mandatory channel receipt. Do not interrupt a native effect. */
+    return task_parked(t) || t->phase==DEBUG_PARK_EXIT || t->phase==NATIVE_WAIT
+        || t->phase==ADAPTER_NATIVE || t->entry.waiting || t->entry.wait.complete
+        || entry_has_guest_receipt(t);
 }
 
 void freezer_progress(void) {
-    uint64_t generation=md_cgroup_freezer_generation(freezer);
-    if (generation==freezer_generation) return;
-    freezer_generation=generation;
-    /* Empty frozen groups may acquire newborn members without another write. */
-    freezer_enabled=1;
+    if (!md_cgroup_freezer_update(freezer,&freezer_generation,&freezer_enabled)) return;
     for (struct thread *t=threads;t;t=t->next) if (t->pid && t->born) {
-        if (md_cgroup_member_freezing(t->resources.cgroup) || t->freezer_resume)
-            SUPERVISOR_TRACE("PROBE freezer-member generation=%llu pid=%d phase=%d freezing=%d stopped=%d listening=%d held=%d boundary=%d delivery=%d memory=%d\n",
-                (unsigned long long)generation,t->pid,t->phase,md_cgroup_member_freezing(t->resources.cgroup),
+        int freezing=md_cgroup_member_freezing(t->resources.cgroup);
+        if (freezing || t->freezer_resume)
+            SUPERVISOR_TRACE("PROBE freezer-member generation=%llu pid=%d phase=%d freezing=%d stopped=%d listening=%d held=%d boundary=%d delivery=%d memory=%d receipt=%d\n",
+                (unsigned long long)freezer_generation,t->pid,t->phase,freezing,
                 t->kernel_stopped,t->listening,t->freezer_resume,debugger_at_boundary(t),t->signals.delivery.active,
-                memory_available(t->pid));
-        if (!md_cgroup_member_freezing(t->resources.cgroup) || t->terminal_stop) {
+                memory_available(t->pid),entry_has_guest_receipt(t));
+        if (!freezing || t->terminal_stop) {
             md_cgroup_member_frozen(t->resources.cgroup,0);
             if (t->freezer_resume) {
                 int sig=t->freezer_signal;
@@ -1167,10 +1166,10 @@ static int publish_birth(struct thread *t,pid_t child,unsigned event) {
     md_fd_selector_release(c->descriptors.selector);
     c->descriptors.selector=t->descriptors.fork_selector; t->descriptors.fork_selector=NULL;
     CHECK(c->descriptors.selector);
+    md_memory_release(c->memory);
+    c->memory=md_memory_birth_publish(t->descriptors.fork_memory); CHECK(c->memory);
     if (t->descriptors.running) fd_finish(t,(long)child);
     c->descriptors.copied=t->descriptors.copied; t->descriptors.copied=NULL;
-    md_memory_release(c->memory);
-    c->memory = md_memory_fork(t->memory, !!(t->process_op.cloning & CLONE_VM)); CHECK(c->memory);
     /* Linux resets robust registration in every new thread, including fork.
      * Only CLONE_VM inherits the private executor's address-space lifetime. */
     if ((t->process_op.cloning&CLONE_VM) && t->memory_actor) {
@@ -1256,6 +1255,7 @@ void task_exit_event(struct thread *t,pid_t pid) {
         }
     }
     /* Resolve the native receipt before retiring the resident frame. */
+    if (t->descriptors.pair.buffer.pool) fd_pair_terminal(t);
     if (t->descriptors.attempt.table) {
         long fd=t->descriptors.job==MD_FD_ATTEMPT_END
             ? (long)t->descriptors.request.args[1] : entry_allocation_terminal(t);

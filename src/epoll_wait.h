@@ -11,12 +11,16 @@
 struct md_epoll_wait {
     struct md_ipc_io_job job;
     struct pollfd sources[2];
-    int64_t deadline;
-    int initialized, scalar_timeout_only, polling_native;
+    int64_t started,deadline;
+    int scalar_timeout_only, polling_native;
     int task_started, virtual_count, blocking;
-    int task_phase, task_sampled, task_count, task_first, task_copied;
+    int task_phase, task_sampled, task_count, task_copied;
+    enum md_epoll_source task_first;
 };
-void md_epoll_wait_initialize(struct md_epoll_wait *,const struct md_epoll_frame *);
+/* Initialize once at admission. An earlier native probe may supply started.
+ * The deadline survives rechecks, transient wakeups and frame replacement. */
+int md_epoll_wait_initialize(struct md_epoll_wait *,const struct md_epoll_frame *,int64_t started);
+int64_t md_epoll_wait_remaining(const struct md_epoll_wait *);
 void md_epoll_wait_cancel(struct md_epoll_wait *);
 /* Start a virtual wake observer only once the queue has a transport. The
  * caller repeats this at kernel entry to cover concurrent cold admission. */
@@ -32,5 +36,9 @@ int md_epoll_wait_task_affine(struct md_epoll_wait *,struct md_control_epoll *,
     struct md_task_call_arguments *,long *result);
 /* Task-affine return values: 0 terminal, 1 native call, 2 adapter copy. */
 int md_epoll_wait_collecting(const struct md_epoll_wait *);
+/* Under the task delivery and mapping turns. Negative error, zero if no
+ * task result was selected, or a request to copy the translated events. */
+int md_epoll_wait_task_offer(struct md_epoll_wait *,struct md_control_epoll *,
+    const struct md_control_actor *,struct md_epoll_frame *,int native_count);
 void md_epoll_wait_resample(struct md_epoll_wait *);
 #endif

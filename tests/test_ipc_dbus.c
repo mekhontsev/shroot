@@ -8,11 +8,14 @@
 #include <stdlib.h>
 #define NAME "org.shroot.CredentialsFixture"
 static GMainLoop *loop;
+static guint owner;
 static void fail(GError *error) { fprintf(stderr,"dbus fixture: %s\n",error?error->message:"failed"); exit(1); }
 static void method(GDBusConnection *bus,const gchar *sender,const gchar *path,const gchar *interface,
         const gchar *name,GVariant *arguments,GDBusMethodInvocation *invocation,gpointer context) {
     (void)path; (void)interface; (void)context;
     if (!strcmp(name,"Quit")) {
+        /* The client exits dbus-run-session on reply, closing the bus. */
+        g_bus_unown_name(owner);
         g_dbus_method_invocation_return_value(invocation,NULL);
         if (!g_dbus_connection_flush_sync(bus,NULL,NULL)) fail(NULL);
         g_main_loop_quit(loop); return;
@@ -44,11 +47,11 @@ int main(int argc,char **argv) {
         GDBusInterfaceVTable callbacks={.method_call=method};
         guint registration=g_dbus_connection_register_object(bus,"/fixture",node->interfaces[0],&callbacks,NULL,NULL,&error);
         if (!registration) fail(error);
-        guint owner=g_bus_own_name_on_connection(bus,NAME,G_BUS_NAME_OWNER_FLAGS_NONE,NULL,NULL,NULL,NULL);
+        owner=g_bus_own_name_on_connection(bus,NAME,G_BUS_NAME_OWNER_FLAGS_NONE,NULL,NULL,NULL,NULL);
         loop=g_main_loop_new(NULL,FALSE);
         /* EVENT_WAIT: activation requests and Quit; the guest launch deadline bounds failure. */
         g_main_loop_run(loop);
-        g_bus_unown_name(owner); g_dbus_connection_unregister_object(bus,registration);
+        g_dbus_connection_unregister_object(bus,registration);
         g_main_loop_unref(loop); g_dbus_node_info_unref(node);
     } else {
         int fd=memfd_create("dbus-fixture",MFD_CLOEXEC); if (fd<0 || write(fd,"guest-fd",8)!=8) fail(NULL);

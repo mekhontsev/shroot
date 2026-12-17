@@ -1,15 +1,18 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 static pid_t launch(char **args, int output) {
     pid_t pid = fork(); assert(pid >= 0);
     if (!pid) {
-        if (output != STDOUT_FILENO) { assert(dup2(output, STDOUT_FILENO) == STDOUT_FILENO); close(output); }
+        if (output == STDOUT_FILENO) assert(!fcntl(output,F_SETFD,0));
+        else { assert(dup2(output, STDOUT_FILENO) == STDOUT_FILENO); close(output); }
         execv(args[0], args);
         perror("launch IPC fixture"); _exit(126);
     }
@@ -23,19 +26,19 @@ static void reap(pid_t pid) {
     assert(WIFEXITED(status) && !WEXITSTATUS(status));
 }
 int main(int argc, char **argv) {
-    assert((argc == 3 || argc == 4) && getuid() == 2000);
+    assert((argc == 3 || argc == 4) && getuid() == geteuid());
     char socket[80], memory[80];
     snprintf(socket, sizeof(socket), "/tmp/md-ipc-%d.sock", getpid());
     snprintf(memory, sizeof(memory), "/md-ipc-%d", getpid());
     char *args[] = {argv[1], "--store", argv[2], "--", "/usr/bin/md-ipc-fixture", "serve", socket, memory, NULL};
-    int pipefd[2]; assert(!pipe(pipefd));
+    int pipefd[2]; assert(!pipe2(pipefd,O_CLOEXEC));
     pid_t server = launch(args, pipefd[1]); close(pipefd[1]);
     struct pollfd p = {pipefd[0], POLLIN, 0};
     // EVENT_WAIT: server publishes readiness after bind/listen/shm setup, not a startup delay.
     assert(poll(&p, 1, 10000) == 1 && (p.revents & POLLIN));
     FILE *stream = fdopen(pipefd[0], "r"); assert(stream);
     char line[256]; assert(fgets(line, sizeof(line), stream));
-    assert(line[0] == 'R' && line[1] == 'E' && line[2] == 'A' && line[3] == 'D' && line[4] == 'Y' && line[5] == '\n');
+    assert(!strcmp(line,"READY\n"));
     if (argc == 4) {
         args[2] = argv[3]; args[5] = "absent";
         reap(launch(args, STDOUT_FILENO));

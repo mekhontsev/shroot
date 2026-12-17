@@ -14,7 +14,7 @@
 #include "network_forward.h"
 #include "network_packet.h"
 #include "network_stack.h"
-#include "socket_filter.h"
+#include "packet_carrier.h"
 #include "network_ethernet.h"
 #include "guest_identity.h"
 #include "fd_selector.h"
@@ -22,7 +22,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <linux/netlink.h>
@@ -33,17 +32,11 @@
 #include <netinet/in.h>
 #include <pthread.h>
 
-static int scoped_ipv6(enum md_network_parameter kind) {
-    return kind==MD_NET_IPV6_FORWARD || kind==MD_NET_IPV6_DISABLE
-        || (kind>=MD_NET_IPV6_DAD && kind<=MD_NET_IPV6_PRIVACY);
-}
-
 int md_network_parameter_scope(struct md_network_namespace *n,enum md_network_parameter kind,
         const char *name,uint64_t *out) {
     if (!md_network_namespace_managed(n)) return -EXDEV;
     *out=0;
-    if ((kind<MD_NET_ROUTE_LOCALNET || kind>MD_NET_ARP_NOTIFY)
-            && !scoped_ipv6(kind)) return name && *name ? -EINVAL : 0;
+    if (!md_network_scoped(kind)) return name && *name ? -EINVAL : 0;
     if (!name || !*name) return -EINVAL;
     if (!strcmp(name,"all")) { *out=MD_NET_SCOPE_ALL; return 0; }
     if (!strcmp(name,"default")) { *out=MD_NET_SCOPE_DEFAULT; return 0; }
@@ -54,7 +47,7 @@ int md_network_parameter_scope(struct md_network_namespace *n,enum md_network_pa
     return *out ? 0 : -ENOENT;
 }
 static uint32_t *scoped_value(struct md_network_namespace *n,enum md_network_parameter kind,uint64_t scope) {
-    if (scoped_ipv6(kind)) {
+    if (md_network_scoped_ipv6(kind)) {
         struct md_network_ipv6_policy *policy=NULL;
         if (scope==MD_NET_SCOPE_ALL) policy=&n->all6;
         else if (scope==MD_NET_SCOPE_DEFAULT) policy=&n->defaults6;
@@ -217,69 +210,73 @@ int md_network_parameter_write(struct md_network_namespace *n,enum md_network_pa
         md_network_forward_changed(n->fabric);
     pthread_mutex_unlock(&n->fabric->lock); return error;
 }
-struct network_socket {
+struct namespace_socket {
     struct md_fd_object object;
     struct md_network_namespace *space;
-    int peer, receiver, family, type, protocol, bound;
-    struct md_socket_filter filter;
-    struct md_network_ethernet ethernet;
-    struct md_network_raw6 raw6;
-    struct md_network_raw4 raw4;
-    int capped_ack;
-    int packet_info, pass_credentials, extended_ack, strict_check;
-    struct md_network_listener listener;
-    struct md_network_control_queue replies;
 };
+struct network_socket {
+    struct namespace_socket owner;
+    int family, type, protocol;
+    struct md_packet_carrier carrier;
+    union {
+        struct md_network_ethernet ethernet;
+        struct md_network_raw6 raw6;
+        struct md_network_raw4 raw4;
+        struct {
+            int capped_ack,extended_ack,strict_check;
+            struct md_network_listener listener;
+            struct md_network_control_queue replies;
+        };
+    };
+};
+/* Private datagram carriers have no raw IP protocol state. */
+static int socket_backend(const struct network_socket *s) {
+    if (s->family==AF_NETLINK || s->family==AF_PACKET || s->type==SOCK_RAW) return s->family;
+    return AF_UNSPEC;
+}
+static void namespace_socket_destroy(struct md_fd_object *object) {
+    struct namespace_socket *s=(void *)object;
+    md_network_namespace_release(s->space); free(s);
+}
 static void socket_destroy(struct md_fd_object *object) {
     struct network_socket *socket=(void *)object;
-    if (socket->family==AF_NETLINK) {
-        pthread_mutex_lock(&socket->space->fabric->lock);
-        struct md_network_listener **at=&socket->space->listeners;
-        while (*at && *at!=&socket->listener) at=&(*at)->next;
-        if (*at) *at=(*at)->next;
-        md_network_control_clear(&socket->replies);
-        pthread_mutex_unlock(&socket->space->fabric->lock);
+    struct md_network_namespace *n=socket->owner.space;
+    int backend=socket_backend(socket);
+    if (backend!=AF_UNSPEC) {
+        pthread_mutex_lock(&n->fabric->lock);
+        if (backend==AF_NETLINK) {
+            struct md_network_listener **at=&n->listeners;
+            while (*at && *at!=&socket->listener) at=&(*at)->next;
+            if (*at) *at=(*at)->next;
+            md_network_control_clear(&socket->replies);
+        } else if (backend==AF_PACKET) md_network_ethernet_detach(&socket->ethernet);
+        else if (backend==AF_INET6) md_network_raw6_detach(&socket->raw6);
+        else md_network_raw4_detach(&socket->raw4);
+        pthread_mutex_unlock(&n->fabric->lock);
     }
-    if (socket->family==AF_PACKET) {
-        pthread_mutex_lock(&socket->space->fabric->lock);
-        md_network_ethernet_detach(&socket->ethernet);
-        pthread_mutex_unlock(&socket->space->fabric->lock);
-    }
-    if (socket->raw6.space) {
-        pthread_mutex_lock(&socket->space->fabric->lock);
-        md_network_raw6_detach(&socket->raw6);
-        pthread_mutex_unlock(&socket->space->fabric->lock);
-    }
-    if (socket->raw4.space) {
-        pthread_mutex_lock(&socket->space->fabric->lock);
-        md_network_raw4_detach(&socket->raw4);
-        pthread_mutex_unlock(&socket->space->fabric->lock);
-    }
-    if (socket->peer>=0) close(socket->peer);
-    if (socket->receiver>=0) close(socket->receiver);
-    md_socket_filter_clear(&socket->filter);
-    md_network_namespace_release(socket->space); free(socket);
+    md_packet_carrier_close(&socket->carrier);
+    namespace_socket_destroy(object);
 }
 static unsigned socket_selectors(const struct md_fd_object *o) {
-    const struct network_socket *s=(const void *)o;
+    const struct namespace_socket *s=(const void *)o;
     /* Routed fabrics have native ordinary sockets. A private fabric may
      * change its packet topology; retain the namespace owner's ioctl check. */
     return s->space->fabric->endpoints_enabled ? 0 : 1U<<MD_FD_SELECTOR_IOCTL;
 }
-static const struct md_fd_object_type socket_type={.destroy=socket_destroy,.selector_mask=socket_selectors};
+static const struct md_fd_object_type socket_type={.destroy=namespace_socket_destroy,.selector_mask=socket_selectors};
 static const struct md_fd_object_type control_type={.destroy=socket_destroy,
     .selectors=1U<<MD_FD_SELECTOR_PROC};
 struct md_fd_object *md_network_socket_new(struct md_network_namespace *n) {
     if (!md_network_namespace_managed(n)) { errno=EINVAL; return NULL; }
-    struct network_socket *s=calloc(1,sizeof(*s)); if (!s) return NULL;
-    md_fd_object_init(&s->object,&socket_type); s->space=md_network_namespace_retain(n); s->peer=s->receiver=-1;
+    struct namespace_socket *s=malloc(sizeof(*s)); if (!s) return NULL;
+    md_fd_object_init(&s->object,&socket_type); s->space=md_network_namespace_retain(n);
     return &s->object;
 }
 int md_network_socket_offline(const struct md_fd_object *object) {
     if (!object) return 0;
     if (object->type==&control_type) return 1;
     if (object->type!=&socket_type) return 0;
-    const struct network_socket *socket=(const void *)object;
+    const struct namespace_socket *socket=(const void *)object;
     return !md_network_endpoint_enabled(socket->space);
 }
 int md_network_socket_control(const struct md_fd_object *object) {
@@ -287,7 +284,7 @@ int md_network_socket_control(const struct md_fd_object *object) {
 }
 struct md_network_namespace *md_network_socket_namespace(const struct md_fd_object *object) {
     if (object && (object->type==&control_type || object->type==&socket_type))
-        return ((const struct network_socket *)object)->space;
+        return ((const struct namespace_socket *)object)->space;
     return md_network_endpoint_namespace(object);
 }
 int md_network_interface_ioctl(unsigned long command) {
@@ -335,65 +332,55 @@ int md_network_socket_open(struct md_network_namespace *n, const struct md_ident
         if (base!=SOCK_DGRAM || protocol) return -EPROTONOSUPPORT;
     } else return -EAFNOSUPPORT;
     struct network_socket *s=calloc(1,sizeof(*s)); if (!s) return -ENOMEM;
-    int pair[2];
-    if (socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair)) { int e=-errno; free(s); return e; }
-    if (fcntl(pair[1],F_SETFL,O_NONBLOCK) || ((type&SOCK_NONBLOCK) && fcntl(pair[0],F_SETFL,O_NONBLOCK))) {
-        int e=-errno; close(pair[0]); close(pair[1]); free(s); return e;
-    }
-    md_fd_object_init(&s->object,&control_type); s->space=md_network_namespace_retain(n);
-    s->peer=pair[1]; s->family=family; s->type=base; s->protocol=protocol;
-    s->receiver=fcntl(pair[0],F_DUPFD_CLOEXEC,3);
-    if (s->receiver<0) {
-        int e=-errno; close(pair[0]); close(pair[1]); md_network_namespace_release(s->space); free(s); return e;
-    }
+    int guest=md_packet_carrier_open(&s->carrier,type,MD_PACKET_FULL);
+    if (guest<0) { free(s); return guest; }
+    md_fd_object_init(&s->owner.object,&control_type); s->owner.space=md_network_namespace_retain(n);
+    s->family=family; s->type=base; s->protocol=protocol;
     if (family==AF_NETLINK) {
-        s->listener.peer=s->peer; s->listener.protocol=protocol;
+        s->listener.peer=s->carrier.peer; s->listener.protocol=protocol;
         pthread_mutex_lock(&n->fabric->lock);
         s->listener.next=n->listeners; n->listeners=&s->listener;
         pthread_mutex_unlock(&n->fabric->lock);
     }
     if (family==AF_PACKET) {
         pthread_mutex_lock(&n->fabric->lock);
-        md_network_ethernet_attach(&s->ethernet,n,s->peer,base,protocol);
+        md_network_ethernet_attach(&s->ethernet,n,s->carrier.peer,base,protocol);
         pthread_mutex_unlock(&n->fabric->lock);
     }
     if (raw6) {
         pthread_mutex_lock(&n->fabric->lock);
-        md_network_raw6_attach(&s->raw6,n,s->peer,protocol);
+        md_network_raw6_attach(&s->raw6,n,s->carrier.peer,protocol);
         pthread_mutex_unlock(&n->fabric->lock);
     }
     if (raw4) {
         pthread_mutex_lock(&n->fabric->lock);
-        md_network_raw4_attach(&s->raw4,n,s->peer,protocol);
+        md_network_raw4_attach(&s->raw4,n,s->carrier.peer,protocol);
         pthread_mutex_unlock(&n->fabric->lock);
     }
-    *out=&s->object; *fd=pair[0]; return 0;
-}
-static int packet_from(int peer,const struct md_network_packet *header,const void *data,size_t size) {
-    struct iovec vector[]={{(void *)header,sizeof(*header)},{(void *)data,size}};
-    struct msghdr message={.msg_iov=vector,.msg_iovlen=2};
-    return sendmsg(peer,&message,MSG_DONTWAIT|MSG_NOSIGNAL)<0 ? -errno : 0;
-}
-static int packet(int peer,unsigned group,const void *data,size_t size) {
-    const struct md_network_packet header={.group=group};
-    return packet_from(peer,&header,data,size);
+    *out=&s->owner.object; *fd=guest; return 0;
 }
 static int publish_response(void *context,const void *data,size_t size) {
     struct network_socket *s=context;
-    return md_network_control_publish(&s->replies,s->space->fabric,s->peer,data,size);
+    return md_network_control_publish(&s->replies,s->owner.space->fabric,s->carrier.peer,data,size);
 }
-void md_network_listener_deliver(struct md_network_listener *s,const void *data,size_t size) {
-    int error=packet(s->peer,0,data,size);
-    if (error && error!=-ECONNREFUSED && !s->no_enobufs) s->overflow=1;
+int md_network_listener_deliver(struct md_network_listener *s,const struct md_network_packet *header,const void *data,size_t size) {
+    const struct md_packet_body body={.data=data,.size=size};
+    return md_packet_notify(s->peer,header,&body,s->no_enobufs ? NULL : &s->overflow);
+}
+uint32_t md_network_route_groups(const struct md_network_namespace *n) {
+    uint32_t groups=0;
+    for (const struct md_network_listener *s=n->listeners;s;s=s->next)
+        if (s->protocol==NETLINK_ROUTE) groups|=s->groups.mask;
+    return groups;
 }
 unsigned md_network_broadcast(struct md_network_namespace *n,unsigned group,const void *data,size_t size) {
+    struct md_network_packet header;
     unsigned published=0;
-    for (struct md_network_listener *s=n->listeners;s;s=s->next)
-        if (s->protocol==NETLINK_ROUTE && (s->groups&(1U<<(group-1)))) {
-            int r=packet(s->peer,group,data,size);
-            if (r && r!=-ECONNREFUSED && !s->no_enobufs) s->overflow=1;
-            if (r!=-ECONNREFUSED) ++published;
-        }
+    for (struct md_network_listener *s=n->listeners;s;s=s->next) {
+        if (s->protocol!=NETLINK_ROUTE || !(s->groups.mask&(1U<<(group-1)))) continue;
+        if (!published) header=(struct md_network_packet){.group=group};
+        if (md_network_listener_deliver(s,&header,data,size)!=-ECONNREFUSED) ++published;
+    }
     return published;
 }
 static uint32_t supported_groups(const struct network_socket *s) {
@@ -408,19 +395,77 @@ static uint32_t supported_groups(const struct network_socket *s) {
 }
 /* Port identity is protocol/namespace scoped and lives with the socket OFD.
  * Dup, fork and SCM_RIGHTS retain it; final release removes its listener. */
+static int port_used(void *context,uint32_t port) {
+    struct network_socket *s=context;
+    for (struct md_network_listener *p=s->owner.space->listeners;p;p=p->next)
+        if (p->protocol==s->protocol && p->port==port) return 1;
+    return 0;
+}
 static int bind_port(struct network_socket *s,uint32_t requested,pid_t pid) {
-    if (s->bound) return requested && requested!=s->listener.port ? -EINVAL : 0;
-    uint32_t port=requested ? requested : (uint32_t)pid;
-    if (!port) port=UINT32_MAX;
-    for (;;) {
-        struct md_network_listener *p=s->space->listeners;
-        while (p && (p==&s->listener || p->protocol!=s->protocol || p->port!=port)) p=p->next;
-        if (!p) break;
-        if (requested) return -EADDRINUSE;
-        port=port==(uint32_t)pid ? UINT32_MAX : port-1;
-        if (!port) return -EADDRINUSE;
+    return md_netlink_bind_port(&s->listener.port,requested,pid,&s->owner.space->netlink_port_cursor,port_used,s);
+}
+static int ensure_port(struct network_socket *s,pid_t pid) {
+    return s->listener.port ? 0 : bind_port(s,0,pid);
+}
+/* The fabric lock guards both SO_ERROR and the equivalent receive-side take. */
+static int take_overflow(struct network_socket *s,int backend) {
+    int *pending;
+    switch (backend) {
+    case AF_NETLINK: pending=&s->listener.overflow; break;
+    case AF_PACKET: pending=&s->ethernet.overflow; break;
+    case AF_INET6: pending=&s->raw6.overflow; break;
+    case AF_INET: pending=&s->raw4.overflow; break;
+    default: return 0;
     }
-    s->listener.port=port; s->bound=1; return 0;
+    int error=*pending ? ENOBUFS : 0;
+    *pending=0;
+    return error;
+}
+/* Under the fabric lock. A numeric selection can precede the interface;
+ * it has no live target until explicitly rebound. */
+int md_network_device_set(struct md_network_namespace *n,const struct md_identity *identity,
+        struct md_network_device *device,const char *name,int index) {
+    if (device->index && (!identity || !md_identity_capable_in(identity,n->owner,CAP_NET_RAW))) return -EPERM;
+    if (!name) {
+        if (index<0) return -EINVAL;
+        *device=md_network_device_by_index(n,(unsigned)index);
+        return 0;
+    }
+    if (strnlen(name,IFNAMSIZ)==IFNAMSIZ) return -EINVAL;
+    struct md_network_interface *link=*name ? md_network_interface_find(n,0,name) : NULL;
+    if (*name && !link) return -ENODEV;
+    *device=md_network_device_of(link);
+    return 0;
+}
+int md_network_device_name(struct md_network_namespace *n,struct md_network_device device,void *data,size_t capacity) {
+    if (!device.index) return 0;
+    if (capacity<IFNAMSIZ) return -EINVAL;
+    struct md_network_interface *link=md_network_interface_find(n,device.index,NULL);
+    if (!md_network_device_matches(device,link)) return -ENODEV;
+    size_t length=strlen(link->info.name)+1;
+    memcpy(data,link->info.name,length);
+    return (int)length;
+}
+static long raw_device_option(struct md_network_namespace *n,const struct md_identity *identity,
+        struct md_network_device *device,int set,unsigned option,void *data,size_t capacity,size_t size) {
+    if (option==SO_BINDTODEVICE) {
+        if (!set) return md_network_device_name(n,*device,data,capacity);
+        char name[IFNAMSIZ];
+        if (size>=sizeof(name)) size=sizeof(name)-1;
+        if (size) memcpy(name,data,size);
+        name[size]=0;
+        return md_network_device_set(n,identity,device,name,0);
+    }
+    int index;
+    if (set) {
+        if (size<sizeof(index)) return -EINVAL;
+        memcpy(&index,data,sizeof(index));
+        return md_network_device_set(n,identity,device,NULL,index);
+    }
+    if (capacity<sizeof(index)) return -EINVAL;
+    index=(int)device->index;
+    memcpy(data,&index,sizeof(index));
+    return sizeof(index);
 }
 long md_network_socket_call(struct md_fd_object *object, const struct md_identity *identity,
         long nr, const unsigned long *a, void *data, size_t capacity, size_t size, pid_t pid,const struct md_network_send *destination,
@@ -429,42 +474,29 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
     struct md_network_namespace *space=md_network_socket_namespace(object);
     if (!space || (!md_network_socket_control(object) && nr!=SYS_ioctl)) return -EBADF;
     if (nr==SYS_writev) nr=SYS_write;
-    struct network_socket *s=(void *)object;
-    if ((nr==SYS_setsockopt || nr==SYS_getsockopt) && a[1]==SOL_SOCKET
-            && (a[2]==SO_ATTACH_FILTER || a[2]==SO_DETACH_FILTER || a[2]==SO_LOCK_FILTER)) {
+    struct network_socket *s=md_network_socket_control(object) ? (void *)object : NULL;
+    int backend=s ? socket_backend(s) : AF_UNSPEC;
+    if (s && md_packet_carrier_option(nr,a,backend==AF_NETLINK)) {
         pthread_mutex_lock(&space->fabric->lock);
-        long result;
-        if (nr==SYS_setsockopt && a[2]==SO_ATTACH_FILTER)
-            result=md_socket_filter_attach(&s->filter,s->receiver,data,size,sizeof(struct md_network_packet));
-        else if (nr==SYS_getsockopt && a[2]==SO_GET_FILTER) {
-            size_t bytes=s->filter.count*sizeof(*s->filter.code);
-            result=bytes>capacity ? -ENOSPC : (long)bytes;
-            if (result>0) memcpy(data,s->filter.code,bytes);
-        } else if (nr==SYS_setsockopt && a[2]==SO_DETACH_FILTER)
-            result=md_socket_filter_detach(&s->filter,s->receiver);
-        else if (nr==SYS_setsockopt)
-            result=setsockopt(s->receiver,SOL_SOCKET,SO_LOCK_FILTER,data,(socklen_t)size) ? -errno : 0;
-        else {
-            socklen_t length=(socklen_t)capacity;
-            result=getsockopt(s->receiver,SOL_SOCKET,(int)a[2],data,&length) ? -errno : (long)length;
-        }
+        long result=md_packet_carrier_sockopt(&s->carrier,nr,a,data,capacity,size);
         pthread_mutex_unlock(&space->fabric->lock); return result;
     }
     if (nr==SYS_read || nr==SYS_readv || nr==SYS_recvfrom || nr==SYS_recvmsg) {
-        pthread_mutex_lock(&s->space->fabric->lock);
-        int result=(s->listener.overflow || s->ethernet.overflow || s->raw6.overflow || s->raw4.overflow) ? -ENOBUFS
-            : s->raw4.space ? md_network_raw4_options(&s->raw4)
-            : s->raw6.space ? md_network_raw6_options(&s->raw6)
-            : s->family==AF_PACKET ? MD_NETWORK_PACKET_ETHERNET | (s->ethernet.auxiliary ? MD_NETWORK_PACKET_AUXDATA : 0)
-            : (s->packet_info ? MD_NETWORK_PACKET_INFO : 0)
-                | (s->pass_credentials ? MD_NETWORK_PACKET_CREDENTIALS : 0);
-        s->listener.overflow=s->ethernet.overflow=s->raw6.overflow=s->raw4.overflow=0;
-        pthread_mutex_unlock(&s->space->fabric->lock);
+        pthread_mutex_lock(&space->fabric->lock);
+        int result=-take_overflow(s,backend);
+        if (!result) switch (backend) {
+        case AF_INET: result=md_network_raw4_options(&s->raw4); break;
+        case AF_INET6: result=md_network_raw6_options(&s->raw6); break;
+        case AF_PACKET: result=MD_NETWORK_PACKET_ETHERNET | (s->ethernet.auxiliary ? MD_NETWORK_PACKET_AUXDATA : 0); break;
+        case AF_NETLINK: result=(int)s->carrier.options; break;
+        }
+        pthread_mutex_unlock(&space->fabric->lock);
         return result;
     }
     if (nr==SYS_ioctl) {
         if (md_network_family_ioctl(a[1])) {
-            unsigned family=md_network_endpoint_is(object) ? md_network_endpoint_family(object) : (unsigned)s->family;
+            unsigned family=s ? (unsigned)s->family : md_network_endpoint_is(object)
+                ? md_network_endpoint_family(object) : AF_UNSPEC;
             size_t bytes=family==AF_INET6 ? (md_network_route_ioctl(a[1]) ? sizeof(struct in6_rtmsg) : sizeof(struct in6_ifreq))
                 : md_network_route_ioctl(a[1]) ? sizeof(struct md_network_route_ioctl) : sizeof(struct ifreq);
             /* A zero-sized request queries the exact socket ABI before guest
@@ -553,22 +585,15 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
     }
     int socket_query=nr==SYS_getsockopt && a[1]==SOL_SOCKET && (a[2]==SO_DOMAIN || a[2]==SO_TYPE
         || a[2]==SO_PROTOCOL || a[2]==SO_ERROR || a[2]==SO_PASSCRED);
-    if (s->raw6.space && !socket_query) {
+    if ((backend==AF_INET || backend==AF_INET6) && !socket_query) {
         pthread_mutex_lock(&space->fabric->lock);
-        int binding=nr==SYS_setsockopt && a[1]==SOL_SOCKET && (a[2]==SO_BINDTODEVICE
-#ifdef SO_BINDTOIFINDEX
-            || a[2]==SO_BINDTOIFINDEX
-#endif
-            );
-        long result=binding && s->raw6.device && !md_identity_capable_in(identity,space->owner,CAP_NET_RAW)
-            ? -EPERM : md_network_raw6_call(&s->raw6,nr,a,data,capacity,size,destination);
-        pthread_mutex_unlock(&space->fabric->lock); return result;
-    }
-    if (s->raw4.space && !socket_query) {
-        pthread_mutex_lock(&space->fabric->lock);
-        int binding=nr==SYS_setsockopt && a[1]==SOL_SOCKET && a[2]==SO_BINDTODEVICE;
-        long result=binding && s->raw4.device && !md_identity_capable_in(identity,space->owner,CAP_NET_RAW)
-            ? -EPERM : md_network_raw4_call(&s->raw4,nr,a,data,capacity,size,destination);
+        long result;
+        if ((nr==SYS_setsockopt || nr==SYS_getsockopt) && a[1]==SOL_SOCKET
+                && (a[2]==SO_BINDTODEVICE || a[2]==SO_BINDTOIFINDEX)) {
+            struct md_network_device *device=backend==AF_INET ? &s->raw4.device : &s->raw6.device;
+            result=raw_device_option(space,identity,device,nr==SYS_setsockopt,a[2],data,capacity,size);
+        } else if (backend==AF_INET6) result=md_network_raw6_call(&s->raw6,nr,a,data,capacity,size,destination);
+        else result=md_network_raw4_call(&s->raw4,nr,a,data,capacity,size,destination);
         pthread_mutex_unlock(&space->fabric->lock); return result;
     }
     if (s->family==AF_PACKET && !(nr==SYS_getsockopt && a[1]==SOL_SOCKET)) {
@@ -580,18 +605,21 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
         if (capacity<sizeof(int)) return -EINVAL;
         int value;
         if (a[1]==SOL_NETLINK && s->family==AF_NETLINK) {
-            pthread_mutex_lock(&s->space->fabric->lock);
+            pthread_mutex_lock(&space->fabric->lock);
             switch (a[2]) {
-            case NETLINK_PKTINFO: value=s->packet_info; break;
             case NETLINK_CAP_ACK: value=s->capped_ack; break;
             case NETLINK_EXT_ACK: value=s->extended_ack; break;
             case NETLINK_GET_STRICT_CHK: value=s->strict_check; break;
             case NETLINK_BROADCAST_ERROR: value=s->listener.broadcast_error; break;
             case NETLINK_NO_ENOBUFS: value=s->listener.no_enobufs; break;
-            case NETLINK_LIST_MEMBERSHIPS: value=(int)s->listener.groups; break;
-            default: pthread_mutex_unlock(&s->space->fabric->lock); return -ENOPROTOOPT;
+            case NETLINK_LIST_MEMBERSHIPS: {
+                unsigned length=s->listener.groups.bytes;
+                if (length) memcpy(data,&s->listener.groups.mask,length);
+                pthread_mutex_unlock(&space->fabric->lock); return length;
             }
-            pthread_mutex_unlock(&s->space->fabric->lock);
+            default: pthread_mutex_unlock(&space->fabric->lock); return -ENOPROTOOPT;
+            }
+            pthread_mutex_unlock(&space->fabric->lock);
             memcpy(data,&value,sizeof(value)); return sizeof(value);
         }
         if (a[1]!=SOL_SOCKET) return -EOPNOTSUPP;
@@ -599,39 +627,26 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
         case SO_DOMAIN: value=s->family; break;
         case SO_TYPE: value=s->type; break;
         case SO_PROTOCOL: value=s->protocol; break;
-        case SO_PASSCRED:
-            pthread_mutex_lock(&s->space->fabric->lock);
-            value=s->pass_credentials;
-            pthread_mutex_unlock(&s->space->fabric->lock); break;
+        case SO_PASSCRED: value=0; break;
         case SO_ERROR:
-            pthread_mutex_lock(&s->space->fabric->lock);
-            value=s->listener.overflow || s->ethernet.overflow || s->raw6.overflow || s->raw4.overflow ? ENOBUFS : 0;
-            s->listener.overflow=s->ethernet.overflow=s->raw6.overflow=s->raw4.overflow=0;
-            pthread_mutex_unlock(&s->space->fabric->lock); break;
+            pthread_mutex_lock(&space->fabric->lock);
+            value=take_overflow(s,backend);
+            pthread_mutex_unlock(&space->fabric->lock); break;
         default: return -EOPNOTSUPP;
         }
         memcpy(data,&value,sizeof(value)); return sizeof(value);
     }
     if (s->family!=AF_NETLINK) return -EOPNOTSUPP;
-    if (nr==SYS_setsockopt && a[1]==SOL_SOCKET && a[2]==SO_PASSCRED) {
-        if (size<sizeof(int)) return -EINVAL;
-        int value; memcpy(&value,data,sizeof(value));
-        pthread_mutex_lock(&s->space->fabric->lock);
-        s->pass_credentials=!!value;
-        pthread_mutex_unlock(&s->space->fabric->lock); return 0;
-    }
     if (nr==SYS_setsockopt && a[1]==SOL_NETLINK) {
         if (size<sizeof(int)) return -EINVAL;
         int value; memcpy(&value,data,sizeof(value));
         int result=0;
-        pthread_mutex_lock(&s->space->fabric->lock);
+        pthread_mutex_lock(&space->fabric->lock);
         if (a[2]==NETLINK_ADD_MEMBERSHIP || a[2]==NETLINK_DROP_MEMBERSHIP) {
             if (value<=0 || value>32) result=-EINVAL;
             else if (!(supported_groups(s)&(1U<<(value-1)))) result=-EOPNOTSUPP;
-            else if (a[2]==NETLINK_ADD_MEMBERSHIP) s->listener.groups|=1U<<(value-1);
-            else s->listener.groups&=~(1U<<(value-1));
-        } else if (a[2]==NETLINK_PKTINFO) s->packet_info=!!value;
-        else if (a[2]==NETLINK_EXT_ACK) s->extended_ack=!!value;
+            else md_netlink_groups_update(&s->listener.groups,value,a[2]==NETLINK_ADD_MEMBERSHIP);
+        } else if (a[2]==NETLINK_EXT_ACK) s->extended_ack=!!value;
         else if (a[2]==NETLINK_CAP_ACK) s->capped_ack=!!value;
         else if (a[2]==NETLINK_GET_STRICT_CHK) s->strict_check=!!value;
         /* Kernel topology producers and netlink_sendmsg both ignore the
@@ -642,7 +657,7 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
             s->listener.no_enobufs=!!value;
         }
         else result=-ENOPROTOOPT;
-        pthread_mutex_unlock(&s->space->fabric->lock);
+        pthread_mutex_unlock(&space->fabric->lock);
         return result;
     }
     if (nr==SYS_connect) {
@@ -654,26 +669,26 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
         /* Only the namespace's kernel catalogue is an addressable peer.
          * Unconnected sends already use this default destination. */
         if (address->nl_pid || address->nl_groups) return -EOPNOTSUPP;
-        pthread_mutex_lock(&s->space->fabric->lock);
-        int error=bind_port(s,0,pid);
-        pthread_mutex_unlock(&s->space->fabric->lock); return error;
+        pthread_mutex_lock(&space->fabric->lock);
+        int error=ensure_port(s,pid);
+        pthread_mutex_unlock(&space->fabric->lock); return error;
     }
     if (nr==SYS_bind) {
         if (size<sizeof(struct sockaddr_nl) || size>sizeof(struct sockaddr_storage)) return -EINVAL;
         const struct sockaddr_nl *address=data;
         if (address->nl_family!=AF_NETLINK) return -EAFNOSUPPORT;
         if (address->nl_groups&~supported_groups(s)) return -EOPNOTSUPP;
-        pthread_mutex_lock(&s->space->fabric->lock);
+        pthread_mutex_lock(&space->fabric->lock);
         int error=bind_port(s,address->nl_pid,pid);
-        if (!error) s->listener.groups=address->nl_groups;
-        pthread_mutex_unlock(&s->space->fabric->lock); return error;
+        if (!error) md_netlink_groups_bind(&s->listener.groups,address->nl_groups);
+        pthread_mutex_unlock(&space->fabric->lock); return error;
     }
     if (nr==SYS_getsockname || nr==SYS_getpeername) {
         if (capacity<sizeof(struct sockaddr_nl)) return -EINVAL;
-        pthread_mutex_lock(&s->space->fabric->lock);
+        pthread_mutex_lock(&space->fabric->lock);
         struct sockaddr_nl address={.nl_family=AF_NETLINK,
-            .nl_pid=nr==SYS_getsockname ? s->listener.port : 0,.nl_groups=nr==SYS_getsockname ? s->listener.groups : 0};
-        pthread_mutex_unlock(&s->space->fabric->lock);
+            .nl_pid=nr==SYS_getsockname ? s->listener.port : 0,.nl_groups=nr==SYS_getsockname ? s->listener.groups.mask : 0};
+        pthread_mutex_unlock(&space->fabric->lock);
         memcpy(data,&address,sizeof(address)); return sizeof(address);
     }
     if (nr==SYS_sendto || nr==SYS_sendmsg || nr==SYS_write) {
@@ -681,13 +696,14 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
         int address_error=md_network_netlink_destination(destination,&groups);
         if (address_error) return address_error;
         if (size<sizeof(struct nlmsghdr)) return -EINVAL;
-        pthread_mutex_lock(&s->space->fabric->lock);
-        int error=bind_port(s,0,pid);
+        pthread_mutex_lock(&space->fabric->lock);
+        int error=ensure_port(s,pid);
         uint32_t port=s->listener.port;
-        pthread_mutex_unlock(&s->space->fabric->lock);
+        int capped_ack=s->capped_ack,strict=s->strict_check;
+        pthread_mutex_unlock(&space->fabric->lock);
         if (error) return error;
         if (groups) {
-            if (!md_identity_capable_in(identity,s->space->owner,CAP_NET_ADMIN)) return -EPERM;
+            if (!md_identity_capable_in(identity,space->owner,CAP_NET_ADMIN)) return -EPERM;
             unsigned group=(unsigned)__builtin_ctz(groups)+1;
             if (!(supported_groups(s)&(1U<<(group-1)))) return -EOPNOTSUPP;
             struct md_network_packet header={.group=group,.port=port,
@@ -697,20 +713,18 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
             /* A multicast destination also addresses the namespace's kernel.
              * User messages keep their source identity and exclude the sender;
              * they must never masquerade as committed topology notifications. */
-            pthread_mutex_lock(&s->space->fabric->lock);
-            for (struct md_network_listener *p=s->space->listeners;p;p=p->next)
-                if (p!=&s->listener && p->protocol==s->protocol && (p->groups&(1U<<(group-1)))) {
-                    int r=packet_from(p->peer,&header,data,size);
-                    if (r && r!=-ECONNREFUSED && !p->no_enobufs) p->overflow=1;
-                }
-            pthread_mutex_unlock(&s->space->fabric->lock);
+            pthread_mutex_lock(&space->fabric->lock);
+            for (struct md_network_listener *p=space->listeners;p;p=p->next)
+                if (p!=&s->listener && p->protocol==s->protocol && (p->groups.mask&(1U<<(group-1))))
+                    md_network_listener_deliver(p,&header,data,size);
+            pthread_mutex_unlock(&space->fabric->lock);
         }
         if (s->protocol==NETLINK_NETFILTER) {
             void *reply=malloc(MD_NETWORK_CONTROL_MAX);
             if (!reply) return -ENOMEM;
             struct md_network_publication publication={.context=s,.publish=publish_response};
-            long result=md_network_nft(s->space,identity,data,size,port,
-                s->capped_ack,reply,MD_NETWORK_CONTROL_MAX,&publication);
+            long result=md_network_nft(space,identity,data,size,port,
+                capped_ack,reply,MD_NETWORK_CONTROL_MAX,&publication);
             free(reply); return result<0 ? result : (long)size;
         }
         const struct nlmsghdr *h=data;
@@ -726,15 +740,15 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
             struct md_network_publication publication={.context=s,.publish=publish_response};
             long result;
             if (s->protocol==NETLINK_GENERIC) {
-                result=md_network_generic(h,h->nlmsg_len,port,s->capped_ack,reply,limit);
+                result=md_network_generic(h,h->nlmsg_len,port,capped_ack,reply,limit);
                 if (result>0) {
-                    pthread_mutex_lock(&s->space->fabric->lock);
+                    pthread_mutex_lock(&space->fabric->lock);
                     result=publish_response(s,reply,(size_t)result);
-                    pthread_mutex_unlock(&s->space->fabric->lock);
+                    pthread_mutex_unlock(&space->fabric->lock);
                 }
-            } else result=md_network_route(s->space,identity,h,h->nlmsg_len,port,
-                (s->capped_ack ? MD_NETWORK_ROUTE_CAPPED_ACK : 0)
-                    | (s->strict_check ? MD_NETWORK_ROUTE_STRICT : 0),resolver,reply,limit,&publication);
+            } else result=md_network_route(space,identity,h,h->nlmsg_len,port,
+                (capped_ack ? MD_NETWORK_ROUTE_CAPPED_ACK : 0)
+                    | (strict ? MD_NETWORK_ROUTE_STRICT : 0),resolver,reply,limit,&publication);
             if (query) free(reply);
             if (result<0) return result;
         }

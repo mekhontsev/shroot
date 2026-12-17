@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "socket_abi.h"
 #include "socket_ancillary.h"
+#include "socket_calls.h"
 #include "socket_control.h"
 #include "socket_payload.h"
 #include "socket_namespace.h"
@@ -21,6 +22,7 @@
 #include <limits.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 
 static struct md_cmsghdr *next_header(const struct md_msghdr *m, const struct md_cmsghdr *h) {
@@ -77,9 +79,10 @@ long md_socket_vectors_open(struct md_socket_vectors *vectors, struct md_msghdr 
 void md_socket_vectors_close(struct md_socket_vectors *vectors) {
     release(vectors->items,vectors->local,vectors->bytes);
 }
-long md_socket_payload_prepare(struct md_ipc_io_message *io, const struct md_msghdr *m, int sending) {
+long md_socket_payload_prepare(struct md_ipc_io_message *io,const struct md_msghdr *m,int sending,size_t *requested) {
     long error=md_socket_payload_layout(io,m);
     if (error) return error;
+    if (requested) *requested=io->size;
     /* Inline messages need no host allocation or intermediate acknowledgement.
      * Admission and IO share the commit; large/batch transfers retain staging. */
     error=md_ipc_io_inline(io) ? 0 : md_guest_buffer_control(MD_FS_BUFFER_IPC_IO_PREPARE,0,0);
@@ -98,26 +101,63 @@ long md_socket_payload_prepare(struct md_ipc_io_message *io, const struct md_msg
     if (md_read_memory(&io->address,m->msg_name,io->address_size)) return -EFAULT;
     return 0;
 }
-long md_socket_payload_scatter(struct md_ipc_io_message *io, struct md_msghdr *m, long result, int batch) {
+long md_socket_payload_scatter(struct md_ipc_io_message *io, struct md_msghdr *m, long result) {
     if (result<0) return result;
     size_t copied=0, remaining=(size_t)result<io->size ? (size_t)result : io->size;
     for (size_t i=0;remaining && i<m->msg_iovlen;++i) {
         struct iovec v=m->msg_iov[i];
         size_t n=v.iov_len<remaining ? v.iov_len : remaining;
-        long error=io_transfer(io,v.iov_base,n,copied,0,1,batch || io->size>sizeof(io->data));
+        long error=io_transfer(io,v.iov_base,n,copied,0,1,io->size>sizeof(io->data));
         if (error) return error;
         copied+=n; remaining-=n;
     }
     if (io->control_size>m->msg_controllen || io->address_size>sizeof(io->address)) return -EPROTO;
-    long error=io_transfer(io,m->msg_control,io->control_size,0,1,1,batch || m->msg_controllen>sizeof(io->control));
+    long error=io_transfer(io,m->msg_control,io->control_size,0,1,1,m->msg_controllen>sizeof(io->control));
     if (error) return error;
     if (m->msg_name && md_write_memory(m->msg_name,&io->address,
             m->msg_namelen<io->address_size ? m->msg_namelen : io->address_size)) return -EFAULT;
     m->msg_controllen=io->control_size; m->msg_namelen=io->address_size; m->msg_flags=io->flags;
     return result;
 }
+/* Snapshot the entire declared span, including padding, before interpreting
+ * any rights. Removing rights only moves later headers towards the start. */
+static long capture_control(struct md_task_outgoing_frame *frame,const struct md_msghdr *original,
+        char *control,size_t capacity,size_t *misc,size_t *credential_offset) {
+    size_t size=original->msg_controllen;
+    if (!size) return 0;
+    if (size>capacity) return -EINVAL;
+    long error=md_read_memory(control,original->msg_control,size);
+    if (error) return error;
+    for (size_t pos=0;size-pos>=sizeof(struct md_cmsghdr);) {
+        struct md_cmsghdr h;
+        memcpy(&h,control+pos,sizeof(h));
+        if (h.cmsg_len<MD_CMSG_LEN(0) || h.cmsg_len>size-pos) return -EINVAL;
+        size_t step=MD_CMSG_ALIGN(h.cmsg_len);
+        if (h.cmsg_level==SOL_SOCKET && h.cmsg_type==SCM_RIGHTS) {
+            size_t count=(h.cmsg_len-MD_CMSG_LEN(0))/sizeof(int);
+            if (count>MD_TASK_SEND_INPUTS-frame->input.count) return -EINVAL;
+            memcpy(frame->input.keep+frame->input.count,control+pos+MD_CMSG_LEN(0),count*sizeof(int));
+            frame->input.count+=count;
+        } else {
+            if (step>capacity-*misc) return -EINVAL;
+            if (pos!=*misc) memmove(control+*misc,control+pos,h.cmsg_len);
+            memset(control+*misc+h.cmsg_len,0,step-h.cmsg_len);
+            if (h.cmsg_level==SOL_SOCKET && h.cmsg_type==SCM_CREDENTIALS) {
+                if (frame->options.credentials || h.cmsg_len!=MD_CMSG_LEN(sizeof(struct ucred))) return -EINVAL;
+                frame->options.credentials=1;
+                *credential_offset=*misc+MD_CMSG_LEN(0);
+                memcpy(&frame->options.claimed,control+*credential_offset,sizeof(struct ucred));
+            }
+            *misc+=step;
+        }
+        if (step>size-pos) break;
+        pos+=step;
+    }
+    return 0;
+}
 static long send_captured(const struct md_msghdr *original, const unsigned long *a,
-        void *control, size_t capacity, const struct iovec *sendto) {
+        void *control,size_t capacity,int mapped,const struct iovec *sendto,
+        const struct sockaddr_un *named,size_t *requested) {
     long address=md_adapter_buffer_take();
     if (address<0) return address;
     struct md_task_outgoing_frame *frame=(void *)address;
@@ -128,37 +168,13 @@ static long send_captured(const struct md_msghdr *original, const unsigned long 
         .token_slot=(uintptr_t)control+MD_CMSG_LEN(0),
         .socket=(int)a[0],.flags=(int)a[2],.count=1,.keep={(int)a[0]}};
     if (sendto) { frame->input.sendto=1; frame->input.payload=*sendto; }
-    long result=frame->options.length>sizeof(frame->options.address) ? -EINVAL :
-        md_read_memory(&frame->options.address,original->msg_name,frame->options.length);
+    long result=0;
+    if (frame->options.length>(named ? sizeof(*named) : sizeof(frame->options.address))) result=-EINVAL;
+    else if (named) memcpy(&frame->options.address,named,frame->options.length);
+    else if (frame->options.length)
+        result=md_read_memory(&frame->options.address,original->msg_name,frame->options.length);
     size_t misc=0, credential_offset=0;
-    /* Copy and normalize once. All non-right headers retain their bytes and
-     * order; the kernel remains responsible for their protocol validation. */
-    for (size_t pos=0;!result && original->msg_controllen-pos>=sizeof(struct md_cmsghdr);) {
-        struct md_cmsghdr h;
-        if (md_read_memory(&h,(char *)original->msg_control+pos,sizeof(h))<0) { result=-EFAULT; break; }
-        if (h.cmsg_len<MD_CMSG_LEN(0) || h.cmsg_len>original->msg_controllen-pos) { result=-EINVAL; break; }
-        if (h.cmsg_level==SOL_SOCKET && h.cmsg_type==SCM_RIGHTS) {
-            size_t count=(h.cmsg_len-MD_CMSG_LEN(0))/sizeof(int);
-            if (count>MD_TASK_SEND_INPUTS-frame->input.count) { result=-EINVAL; break; }
-            result=md_read_memory(frame->input.keep+frame->input.count,
-                (char *)original->msg_control+pos+MD_CMSG_LEN(0),count*sizeof(int));
-            frame->input.count+=count;
-        } else {
-            size_t step=MD_CMSG_ALIGN(h.cmsg_len);
-            if (step>capacity-misc) { result=-EINVAL; break; }
-            result=md_read_memory((char *)control+misc,(char *)original->msg_control+pos,h.cmsg_len);
-            if (result) break;
-            memset((char *)control+misc+h.cmsg_len,0,step-h.cmsg_len);
-            if (h.cmsg_level==SOL_SOCKET && h.cmsg_type==SCM_CREDENTIALS) {
-                if (frame->options.credentials || h.cmsg_len!=MD_CMSG_LEN(sizeof(struct ucred))) { result=-EINVAL; break; }
-                frame->options.credentials=1; credential_offset=misc+MD_CMSG_LEN(0);
-                memcpy(&frame->options.claimed,(char *)control+credential_offset,sizeof(struct ucred));
-            }
-            misc+=step;
-        }
-        if (MD_CMSG_ALIGN(h.cmsg_len)>original->msg_controllen-pos) break;
-        pos+=MD_CMSG_ALIGN(h.cmsg_len);
-    }
+    if (!result) result=capture_control(frame,original,control,capacity,&misc,&credential_offset);
     if (!result) result=md_socket_capture_inputs(md_guest_buffer_control(MD_FS_BUFFER_SEND_PREPARE,0,0),
         &frame->scratch.capture.capture,frame->input.keep,frame->input.count);
     if (!result) {
@@ -166,7 +182,7 @@ static long send_captured(const struct md_msghdr *original, const unsigned long 
         unsigned expected=(frame->transport==MD_IPC_TRANSPORT_ORIGINS_V1 && data ? 1 : data)
             +frame->destination.credentials;
         size_t rights=frame->rights ? MD_CMSG_SPACE(frame->rights*sizeof(int)) : 0;
-        if (frame->rights>253 || frame->rights!=expected || rights>capacity-misc) result=-EPROTO;
+        if (frame->rights>MD_FD_RECEIPT_MAX || frame->rights!=expected || rights>capacity-misc) result=-EPROTO;
         else {
             if (frame->options.credentials) {
                 /* The worker validates the logical claim for both boundaries.
@@ -179,7 +195,7 @@ static long send_captured(const struct md_msghdr *original, const unsigned long 
             /* recvmsg in the private helper fills the initial rights block. */
             frame->message.msg_control=rights+misc ? control : NULL;
             frame->message.msg_controllen=rights+misc;
-            if (frame->brokered && rights) {
+            if (frame->destination.credentials) {
                 struct md_cmsghdr *h=control;
                 memset(control,0,rights);
                 *h=(struct md_cmsghdr){.cmsg_len=MD_CMSG_LEN(frame->rights*sizeof(int)),
@@ -189,93 +205,71 @@ static long send_captured(const struct md_msghdr *original, const unsigned long 
                 frame->message.msg_name=&frame->destination.address;
                 frame->message.msg_namelen=frame->destination.length;
             }
-            if (frame->brokered) {
+            if (frame->destination.credentials) {
                 struct md_socket_vectors vectors;
                 struct md_msghdr view=frame->message;
                 frame->scratch.capture.io.batch_count=0;
                 result=md_socket_vectors_open(&vectors,&view);
                 if (!result) {
-                    result=md_socket_payload_prepare(&frame->scratch.capture.io,&view,1);
+                    result=md_socket_payload_prepare(&frame->scratch.capture.io,&view,1,requested);
                     md_socket_vectors_close(&vectors);
                 }
             }
-            if (!result) result=md_guest_buffer_control(MD_FS_BUFFER_SEND_COMMIT,0,0);
+            /* COMMIT consumes the lease. A mapped control vector still needs
+             * its caller to unmap it after the send. */
+            if (!result) return md_guest_buffer_control(MD_FS_BUFFER_SEND_COMMIT,mapped,0);
         }
     }
     long released=md_adapter_buffer_release();
     return result<0 ? result : released ? released : result;
 }
-long md_socket_ancillary_send(const struct md_fs *fs, const char *exe, const unsigned long *a) {
-    struct md_msghdr m;
-    long r = md_read_memory(&m, (void *)a[1], sizeof(m));
-    if (r < 0 || !fs->endpoint[0] || ((!m.msg_control || !m.msg_controllen) && !m.msg_name))
-        return md_socket_address_call(fs, exe, SYS_sendmsg, a);
-    if (!m.msg_control || !m.msg_controllen) {
-        sa_family_t family;
-        if (m.msg_namelen<sizeof(family) || m.msg_namelen>sizeof(struct sockaddr_storage)
-                || md_read_memory(&family,m.msg_name,sizeof(family)) || family!=AF_UNIX)
-            return md_socket_address_call(fs,exe,SYS_sendmsg,a);
-    }
-    size_t size=MD_CMSG_ALIGN(m.msg_controllen)+MD_CMSG_SPACE(253*sizeof(int));
+long md_socket_ancillary_send(const struct md_msghdr *m,const unsigned long *a,size_t *requested) {
+    size_t size=MD_CMSG_ALIGN(m->msg_controllen)+MD_CMSG_SPACE(MD_FD_RECEIPT_MAX*sizeof(int));
     _Alignas(struct md_cmsghdr) char local[4096];
-    void *storage = size < m.msg_controllen ? NULL : buffer(size,local,sizeof(local));
+    void *storage = size < m->msg_controllen ? NULL : buffer(size,local,sizeof(local));
     if (!storage) return -ENOMEM;
-    r=send_captured(&m,a,storage,size,NULL);
+    long r=send_captured(m,a,storage,size,storage!=local,NULL,NULL,requested);
     release(storage,local,size); return r;
 }
-long md_socket_ancillary_sendto(const struct md_fs *fs, const char *exe, const unsigned long *a) {
-    sa_family_t family;
-    if (!fs->endpoint[0] || !a[4] || a[5]<sizeof(family) || a[5]>sizeof(struct sockaddr_storage)
-            || md_read_memory(&family,(void *)a[4],sizeof(family)) || family!=AF_UNIX)
-        return md_socket_address_call(fs,exe,SYS_sendto,a);
-    struct iovec payload={(void *)a[1],a[2]};
-    struct md_msghdr message={.msg_name=(void *)a[4],.msg_namelen=(unsigned)a[5],.msg_iov=&payload,.msg_iovlen=1};
-    unsigned long args[6]={a[0],(uintptr_t)&message,a[3]};
+long md_socket_ancillary_named(const struct md_msghdr *header,const unsigned long *a,
+        const struct sockaddr_un *name,size_t *requested) {
     /* A brokered datagram to an adapted endpoint carries the original
      * sender's identity. The application still supplies no ancillary data. */
     _Alignas(struct md_cmsghdr) char control[MD_CMSG_SPACE(sizeof(int))];
-    return send_captured(&message,args,control,sizeof(control),&payload);
+    if (header) return send_captured(header,a,control,sizeof(control),0,NULL,name,requested);
+    struct iovec payload={(void *)a[1],a[2]};
+    struct md_msghdr message={.msg_name=(void *)a[4],.msg_namelen=(unsigned)a[5],.msg_iov=&payload,.msg_iovlen=1};
+    unsigned long args[6]={a[0],(uintptr_t)&message,a[3]};
+    return send_captured(&message,args,control,sizeof(control),0,&payload,name,NULL);
 }
-static size_t append(void *out, size_t used, size_t capacity, int type, int level,
-        const void *data, size_t size, int *flags) {
+static void append(struct md_rights_output *output, int type, int level, const void *data, size_t size) {
+    size_t capacity=output->capacity, used=output->used;
     size_t room = used < capacity ? capacity-used : 0;
-    if (room < MD_CMSG_LEN(size)) *flags |= MSG_CTRUNC;
-    if (room < sizeof(struct md_cmsghdr)) return used;
+    if (room < MD_CMSG_LEN(size)) *output->out_flags |= MSG_CTRUNC;
+    if (room < sizeof(struct md_cmsghdr)) return;
     size_t copied = room-MD_CMSG_LEN(0) < size ? room-MD_CMSG_LEN(0) : size;
     struct md_cmsghdr h = {.cmsg_len=MD_CMSG_LEN(copied),.cmsg_level=level,.cmsg_type=type};
     /* Ancillary copy faults leave the payload delivered, with no advance of
      * the control cursor. SCM_RIGHTS has its own per-descriptor commit below. */
-    if (md_write_memory((char *)out+used,&h,sizeof(h)) < 0
-            || md_write_memory((char *)out+used+MD_CMSG_LEN(0),data,copied) < 0) return used;
+    char *start=(char *)output->control+used;
+    if (md_write_memory(start,&h,sizeof(h)) < 0
+            || md_write_memory(start+MD_CMSG_LEN(0),data,copied) < 0) return;
     size_t step = MD_CMSG_SPACE(copied);
-    return used + (step < room ? step : room);
+    output->used+=step < room ? step : room;
 }
-static long publish_rights(enum md_received_source source, void *out, size_t used, size_t capacity,
-        int *fds, const unsigned char *selectors, size_t count, int *flags, unsigned receive_flags) {
-    size_t room=used<capacity?capacity-used:0;
-    if (room<MD_CMSG_LEN(sizeof(int))) { *flags|=MSG_CTRUNC; return used; }
-    size_t delivered=0;
-    long error=md_fs_buffer_publish(source,fds,selectors,(unsigned)count,(char *)out+used,room,receive_flags,flags,&delivered);
-    return error ? error : (long)(used+delivered);
-}
-static long publish(const struct md_fs *fs, int socket, const struct md_msghdr *original,
-        struct md_msghdr m, void *destination, unsigned receive_flags) {
-    size_t capacity=original->msg_control?original->msg_controllen:0;
+static long publish_control(struct md_msghdr m, unsigned receive_flags, struct md_rights_output *output) {
     struct ucred claimed={0}; int have_claim=0, sender=-1;
-    int indices[253]; struct md_received_message plan; unsigned entries=0;
+    int indices[MD_FD_RECEIPT_MAX]; struct md_received_message plan; unsigned entries=0;
     plan.count=0;
     for (struct md_cmsghdr *h=MD_CMSG_FIRSTHDR(&m);h;h=next_header(&m,h)) {
         if (h->cmsg_level!=SOL_SOCKET || h->cmsg_type!=SCM_RIGHTS) continue;
         size_t count=(h->cmsg_len-MD_CMSG_LEN(0))/sizeof(int);
-        if (count>253-entries) return -EPROTO;
+        if (count>MD_FD_RECEIPT_MAX-entries) return -EPROTO;
         memcpy(indices+entries,MD_CMSG_DATA(h),count*sizeof(int)); entries+=count;
     }
     if (entries) {
-        long error=md_fs_buffer_inspect(indices,entries,&plan);
+        long error=md_fs_buffer_inspect(indices,entries,&plan,output);
         if (error) return error;
-        if (plan.count>254 || plan.first[0] || plan.first[entries]!=plan.count) return -EPROTO;
-        for (unsigned i=0;i<entries;++i)
-            if (plan.first[i]>plan.first[i+1] || plan.first[i+1]>plan.count) return -EPROTO;
     }
     /* Identify capabilities before rebuilding headers: the kernel can coalesce
      * ordinary descriptors and the identity descriptor into one SCM_RIGHTS. */
@@ -283,7 +277,7 @@ static long publish(const struct md_fs *fs, int socket, const struct md_msghdr *
         claimed=plan.entries[i].credentials; have_claim=1; sender=plan.entries[i].index;
     }
     unsigned entry=0;
-    void *out=original->msg_control; size_t used=0;
+    void *out=output->control;
     for (struct md_cmsghdr *h=MD_CMSG_FIRSTHDR(&m); h; h=next_header(&m,h)) {
         const void *data=MD_CMSG_DATA(h); size_t n=h->cmsg_len-MD_CMSG_LEN(0);
         if (h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_CREDENTIALS && n==sizeof(claimed)) {
@@ -298,7 +292,7 @@ static long publish(const struct md_fs *fs, int socket, const struct md_msghdr *
         if (h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_PIDFD && n==sizeof(int)) {
             int index; memcpy(&index,data,sizeof(index));
             if (index<0) {
-                used=append(out,used,capacity,SCM_PIDFD,SOL_SOCKET,data,n,&m.msg_flags);
+                append(output,SCM_PIDFD,SOL_SOCKET,data,n);
                 continue;
             }
             const unsigned char selector=0;
@@ -306,49 +300,57 @@ static long publish(const struct md_fs *fs, int socket, const struct md_msghdr *
                 if (sender<0) return -EPROTO;
                 index=sender;
             }
-            long published=publish_rights(have_claim ? MD_RECEIVED_APPLICATION : MD_RECEIVED_KERNEL,
-                out,used,capacity,&index,&selector,1,&m.msg_flags,
-                receive_flags|MSG_CMSG_CLOEXEC);
-            if (published<0) return published;
-            if ((size_t)published>used) {
+            size_t start=output->used;
+            output->flags=receive_flags|MSG_CMSG_CLOEXEC;
+            long result=md_fs_buffer_publish(have_claim ? MD_RECEIVED_APPLICATION : MD_RECEIVED_KERNEL,
+                &index,&selector,1,output);
+            if (result<0) return result;
+            if (output->used>start) {
                 int type=SCM_PIDFD;
-                long error=md_write_memory((char *)out+used+offsetof(struct md_cmsghdr,cmsg_type),&type,sizeof(type));
+                long error=md_write_memory((char *)out+start+offsetof(struct md_cmsghdr,cmsg_type),&type,sizeof(type));
                 if (error) return error;
             }
-            used=(size_t)published;
             continue;
         }
         if (h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS) {
-            size_t count=0; unsigned char selectors[253];
+            size_t count=0; unsigned char selectors[MD_FD_RECEIPT_MAX];
             for (size_t i=0;i<n/sizeof(int);i++,entry++) {
                 for (unsigned j=plan.first[entry];j<plan.first[entry+1];++j) {
                     const struct md_received_info *info=&plan.entries[j];
                     if (info->flags&MD_RECEIVED_CREDENTIALS) continue;
-                    if (count==253 || info->index<0) return -EPROTO;
+                    if (count==MD_FD_RECEIPT_MAX || info->index<0) return -EPROTO;
                     selectors[count]=(unsigned char)info->selectors;
                     indices[count++]=info->index;
                 }
             }
             if (!count) continue;
-            long published=publish_rights(MD_RECEIVED_APPLICATION,out,used,capacity,indices,selectors,count,&m.msg_flags,receive_flags);
-            if (published<0) return published;
-            used=(size_t)published;
+            output->flags=receive_flags;
+            long result=md_fs_buffer_publish(MD_RECEIVED_APPLICATION,indices,selectors,count,output);
+            if (result<0) return result;
             continue;
         }
-        used=append(out,used,capacity,h->cmsg_type,h->cmsg_level,data,n,&m.msg_flags);
+        append(output,h->cmsg_type,h->cmsg_level,data,n);
     }
+    return 0;
+}
+static long publish(const struct md_fs *fs, int socket, const struct md_msghdr *original,
+        struct md_msghdr m, void *destination, unsigned receive_flags, void **lease) {
+    struct md_rights_output output={.control=original->msg_control,
+        .capacity=original->msg_control ? original->msg_controllen : 0,.out_flags=&m.msg_flags,.frame=*lease};
+    long copied=m.msg_controllen ? publish_control(m,receive_flags,&output) : 0;
+    *lease=output.frame;
+    if (copied) return copied;
     struct md_msghdr *target=destination;
-    long copied=0;
     if (original->msg_name) {
         unsigned length=m.msg_namelen;
         copied=length>sizeof(struct sockaddr_storage)?-EPROTO:
-            md_namespace_socket_restore(fs,socket,m.msg_name,&length);
+            md_namespace_socket_restore(fs,socket,m.msg_name,&length,lease);
         if (!copied) copied=md_write_memory(original->msg_name,m.msg_name,
             original->msg_namelen<length?original->msg_namelen:length);
         if (!copied) copied=md_write_memory(&target->msg_namelen,&length,sizeof(length));
     }
     if (!copied) copied=md_write_memory(&target->msg_flags,&m.msg_flags,sizeof(m.msg_flags));
-    if (!copied) copied=md_write_memory(&target->msg_controllen,&used,sizeof(used));
+    if (!copied) copied=md_write_memory(&target->msg_controllen,&output.used,sizeof(output.used));
     return copied;
 }
 static long receive_capture(struct md_task_receive_frame *frame) {
@@ -358,101 +360,222 @@ static long receive_capture(struct md_task_receive_frame *frame) {
 /* Bounded scratch fits in the existing 512 KiB adapter stack. Empty receives
  * then own no mappings to retire after the native result is known. */
 enum { INLINE_RECEIVE_BATCH=128 };
-static long receive_batch_owned(struct md_task_receive_frame *frame, int *accepted) {
-    struct md_task_receive *input=&frame->input;
-    struct md_mmsghdr *messages=(void *)input->messages;
-    struct entry { struct md_socket_vectors vectors; struct md_msghdr view; int opened; };
-    struct entry local[INLINE_RECEIVE_BATCH];
-    size_t size=input->count*sizeof(struct entry);
-    struct entry *entries=buffer(size,local,sizeof(local));
+struct batch_item {
+    struct md_msghdr original;
+    struct md_socket_vectors vectors;
+    int opened;
+    void *buffer;
+    size_t size;
+    struct sockaddr_storage address;
+    _Alignas(struct md_cmsghdr) char local[256];
+};
+static long publish_entry(const struct md_fs *fs,const struct md_task_receive *input,
+        const struct batch_item *item,const struct md_mmsghdr *message,struct md_mmsghdr *target,void **lease) {
+    long error=publish(fs,input->socket,&item->original,message->msg_hdr,&target->msg_hdr,
+        (unsigned)input->flags,lease);
+    return error ? error : md_write_memory(&target->msg_len,&message->msg_len,sizeof(message->msg_len));
+}
+
+/* The private receiver writes payloads in place but returns headers separately.
+ * When publishing entry i, preserve only bytes already written by a later
+ * completed payload. Slot ownership still comes from the private control data. */
+struct payload_range { uintptr_t start,end; };
+static struct payload_range payload_range(const void *p,size_t size) {
+    /* AArch64 address tags are not part of the virtual address. Keep the
+     * original tagged pointer for the actual fault-aware copies. */
+    uintptr_t start=(uintptr_t)p & (UINTPTR_MAX>>8);
+    return (struct payload_range){start,start+size};
+}
+static int overlaps(struct payload_range a,struct payload_range b) {
+    return a.start<b.end && b.start<a.end;
+}
+static struct payload_range payload_bounds(const struct md_mmsghdr *message) {
+    struct payload_range all={UINTPTR_MAX,0};
+    size_t left=message->msg_len;
+    for (size_t i=0;left && i<message->msg_hdr.msg_iovlen;++i) {
+        struct iovec v=message->msg_hdr.msg_iov[i];
+        size_t n=v.iov_len<left ? v.iov_len : left;
+        if (!n) continue;
+        struct payload_range r=payload_range(v.iov_base,n);
+        if (r.start<all.start) all.start=r.start;
+        if (r.end>all.end) all.end=r.end;
+        left-=n;
+    }
+    return all;
+}
+struct batch_output {
+    struct payload_range range;
+    char *saved;
+};
+static long copy_intersections(struct batch_output *out,const struct md_mmsghdr *messages,
+        const struct payload_range *bounds,unsigned count,int restore) {
+    for (unsigned i=0;i<count;++i) {
+        if (!overlaps(bounds[i],out->range)) continue;
+        const struct md_msghdr *m=&messages[i].msg_hdr;
+        size_t left=messages[i].msg_len;
+        for (size_t j=0;left && j<m->msg_iovlen;++j) {
+            struct iovec v=m->msg_iov[j];
+            size_t n=v.iov_len<left ? v.iov_len : left;
+            left-=n;
+            struct payload_range r=payload_range(v.iov_base,n);
+            uintptr_t lo=r.start>out->range.start ? r.start : out->range.start;
+            uintptr_t hi=r.end<out->range.end ? r.end : out->range.end;
+            if (lo>=hi) continue;
+            void *data=(char *)v.iov_base+(lo-r.start);
+            char *saved=out->saved+(lo-out->range.start);
+            long error=restore ? md_write_memory(data,saved,hi-lo) : md_read_memory(saved,data,hi-lo);
+            if (error) return error;
+        }
+    }
+    return 0;
+}
+static __attribute__((noinline)) long publish_private_batch(const struct md_fs *fs,
+        const struct md_task_receive *input,const struct batch_item *items,struct md_mmsghdr *target,
+        void **lease,unsigned completed,long result) {
+    const struct md_mmsghdr *messages=(void *)input->messages;
+    struct payload_range bounds[MD_IPC_IO_BATCH],all={UINTPTR_MAX,0};
+    for (unsigned i=1;i<completed;++i) {
+        bounds[i]=payload_bounds(&messages[i]);
+        if (bounds[i].start<all.start) all.start=bounds[i].start;
+        if (bounds[i].end>all.end) all.end=bounds[i].end;
+    }
+    for (unsigned i=0;i<completed;++i) {
+        const struct md_msghdr *m=&items[i].original;
+        unsigned later=completed-i-1;
+        char header[sizeof(*target)],address[sizeof(struct sockaddr_storage)],local[2048];
+        struct batch_output outputs[3];
+        unsigned count=0;
+        size_t capacity=m->msg_control && messages[i].msg_hdr.msg_controllen ? m->msg_controllen : 0;
+        void *control=NULL;
+        if (later) {
+            struct payload_range r=payload_range(&target[i],sizeof(*target));
+            if (overlaps(all,r)) outputs[count++]=(struct batch_output){r,header};
+            if (m->msg_name && m->msg_namelen) {
+                size_t size=m->msg_namelen<sizeof(address) ? m->msg_namelen : sizeof(address);
+                r=payload_range(m->msg_name,size);
+                if (overlaps(all,r)) outputs[count++]=(struct batch_output){r,address};
+            }
+            if (capacity && overlaps(all,r=payload_range(m->msg_control,capacity))) {
+                control=buffer(capacity,local,sizeof(local));
+                if (!control) return i ? (long)i : -ENOMEM;
+                outputs[count++]=(struct batch_output){r,control};
+            }
+        }
+        long error=0;
+        for (unsigned j=0;!error && j<count;++j)
+            error=copy_intersections(&outputs[j],messages+i+1,bounds+i+1,later,0);
+        if (!error) error=publish_entry(fs,input,items+i,messages+i,target+i,lease);
+        for (unsigned j=0;!error && j<count;++j)
+            error=copy_intersections(&outputs[j],messages+i+1,bounds+i+1,later,1);
+        release(control,local,capacity);
+        if (error) return i ? (long)i : error;
+    }
+    return result;
+}
+static long receive_batch_owned(const struct md_fs *fs, struct md_task_receive input,
+        struct batch_item *items, struct md_mmsghdr *target, void **lease) {
+    struct md_task_receive_frame *frame=*lease;
+    struct md_mmsghdr *messages=(void *)input.messages;
     struct md_ipc_io_message *io=&frame->io;
-    io->timed=input->timeout!=0; io->timeout=(struct timespec){0};
-    long result=!entries ? -ENOMEM : input->timeout
-        ? md_read_memory(&io->timeout,(void *)input->timeout,sizeof(io->timeout)) : 0;
+    frame->io_completed=0;
+    io->batch_count=0;
+    io->timed=input.timeout!=0; io->timeout=(struct timespec){0};
+    long result=input.timeout ? md_read_memory(&io->timeout,(void *)input.timeout,sizeof(io->timeout)) : 0;
     unsigned prepared=0;
-    while (!result && prepared<input->count) {
-        struct entry *entry=&entries[prepared];
-        *entry=(struct entry){0};
-        entry->view=messages[prepared].msg_hdr;
-        result=(int)entry->view.msg_namelen<0 ? -EINVAL
-            : md_socket_vectors_open(&entry->vectors,&entry->view);
-        struct md_ipc_io_layout *layout=&io->layouts[prepared];
+    while (!result && prepared<input.count) {
+        struct batch_item *item=&items[prepared];
+        struct md_msghdr *view=&messages[prepared].msg_hdr;
+        result=md_socket_invalid_name(view) ? -EINVAL : md_socket_vectors_open(&item->vectors,view);
+        struct md_ipc_io_layout *layout=&io->layouts[prepared++];
+        if (!result) {
+            item->opened=1;
+            if (item->vectors.items!=item->vectors.local) input.finish_error=0;
+            result=md_socket_payload_layout(io,view);
+        }
         if (result==-EFAULT || result==-EMSGSIZE || result==-EINVAL) {
             *layout=(struct md_ipc_io_layout){.vector_error=(int)result}; result=0;
-            ++prepared; break;
+            break;
         }
-        if (result) break;
-        entry->opened=1; ++prepared;
-        result=md_socket_payload_layout(io,&entry->view);
         if (!result) *layout=(struct md_ipc_io_layout){.size=io->size,
             .control_size=io->control_size,.address_size=io->address_size};
     }
     if (!result) {
-        io->batch_count=input->count;
-        input->batch_prepared=prepared; input->inline_receive=1;
+        io->batch_count=input.count;
+        input.batch_prepared=prepared; input.inline_receive=1;
     }
-    input->finish_error &= entries==local;
-    for (unsigned i=0;i<prepared;++i)
-        if (entries[i].opened && entries[i].vectors.items!=entries[i].vectors.local)
-            input->finish_error=0;
-    /* Capture still arbitrates descriptor errors and the private-table fallback.
-     * A brokered capture admits the whole layout and starts one native receive. */
+    frame->input=input;
     long captured=receive_capture(frame);
-    if (!captured) { *accepted=1; result=frame->result; }
-    else if (captured!=MD_IPC_TASK_IO) result=captured;
-    else if (!result) {
-        result=frame->io_completed ? frame->result : -EPROTO; *accepted=frame->io_completed;
-        unsigned completed=io->batch_count;
-        if (!frame->io_completed || completed>prepared) result=-EPROTO;
-        else for (unsigned i=0;i<completed;++i) {
+    int brokered=captured==MD_IPC_TASK_IO;
+    if (captured && !brokered) return captured;
+    if (brokered && result) return result;
+    result=frame->result;
+    unsigned completed=0;
+    struct timespec timeout={0};
+    if (brokered) {
+        if (!frame->io_completed || io->batch_count>prepared) return -EPROTO;
+        completed=io->batch_count;
+        timeout=io->timeout;
+    } else {
+        /* A timeout-copy fault does not undo the helper's completed entries. */
+        while (completed<input.count && messages[completed].msg_len!=UINT_MAX) ++completed;
+        if (completed>1) return publish_private_batch(fs,&input,items,target,lease,completed,result);
+    }
+    /* A later payload can overwrite an earlier header. Finish one record
+     * before scattering the next. Publishing rights can retire the lease;
+     * only the captured IO owner, not the mapped frame, spans records. */
+    for (unsigned i=0;i<completed;++i) {
+        struct md_mmsghdr *message=&messages[i];
+        if (brokered) {
+            if (!*lease) {
+                long address=md_adapter_buffer_take();
+                if (address<0) { result=i ? (long)i : address; break; }
+                *lease=(void *)address;
+            }
+            io=&((struct md_task_receive_frame *)*lease)->io;
             io->batch_index=i;
             long length=md_guest_buffer_control(MD_FS_BUFFER_IPC_IO_SELECT,0,0);
-            if (length>=0) length=md_socket_payload_scatter(io,&entries[i].view,length,1);
+            length=md_socket_payload_scatter(io,&message->msg_hdr,length);
             if (length<0) { result=i ? (long)i : length; break; }
-            messages[i].msg_hdr.msg_namelen=entries[i].view.msg_namelen;
-            messages[i].msg_hdr.msg_controllen=entries[i].view.msg_controllen;
-            messages[i].msg_hdr.msg_flags=entries[i].view.msg_flags;
-            messages[i].msg_len=(unsigned)length;
+            message->msg_len=(unsigned)length;
         }
-        if (input->timeout && result>=0 && md_write_memory((void *)input->timeout,&io->timeout,sizeof(io->timeout)))
-            result=-EFAULT;
+        long error=publish_entry(fs,&input,items+i,message,target+i,lease);
+        if (error<0) { result=i ? (long)i : error; break; }
     }
-    for (unsigned i=0;i<prepared;++i) if (entries[i].opened) md_socket_vectors_close(&entries[i].vectors);
-    release(entries,local,size); return result;
+    if (brokered && input.timeout && result>0 && md_write_memory((void *)input.timeout,&timeout,sizeof(timeout)))
+        return -EFAULT;
+    return result;
 }
-static long receive_owned(struct md_task_receive input, int *accepted, int *retained,unsigned long prepared) {
+static long receive_owned(struct md_task_receive input, int *accepted, void **lease,unsigned long prepared) {
     *accepted=0;
     long address=prepared ? (long)prepared : md_adapter_buffer_take();
     if (address<0) return address;
     struct md_task_receive_frame *frame=(void *)address;
+    *lease=frame;
     struct md_msghdr inline_view={0};
     struct iovec inline_vectors[8];
     long result;
-    if (!input.batch && prepared && frame->prepared) {
+    if (prepared && frame->prepared) {
         frame->prepared=0;
         *accepted=1;
-        result=md_socket_payload_scatter(&frame->io,(void *)input.messages,frame->result,0);
-        goto completed;
+        return md_socket_payload_scatter(&frame->io,(void *)input.messages,frame->result);
     }
     frame->io_completed=0;
     frame->io.batch_count=0;
-    if (!input.batch) {
-        inline_view=*(struct md_msghdr *)input.messages;
-        /* Prepare small receives before capture so its completion can also
-         * perform IO. Invalid/large vectors keep the existing admission path. */
-        if (inline_view.msg_iovlen<=sizeof(inline_vectors)/sizeof(*inline_vectors)
-                && !md_read_memory(inline_vectors,inline_view.msg_iov,
-                    inline_view.msg_iovlen*sizeof(*inline_vectors))) {
-            inline_view.msg_iov=inline_vectors;
-            input.inline_receive=!md_socket_payload_layout(&frame->io,&inline_view) && md_ipc_io_inline(&frame->io);
-        }
+    inline_view=*(struct md_msghdr *)input.messages;
+    /* Prepare small receives before capture so its completion can also
+     * perform IO. Invalid/large vectors keep the existing admission path. */
+    if (inline_view.msg_iovlen<=sizeof(inline_vectors)/sizeof(*inline_vectors)
+            && !md_read_memory(inline_vectors,inline_view.msg_iov,
+                inline_view.msg_iovlen*sizeof(*inline_vectors))) {
+        inline_view.msg_iov=inline_vectors;
+        input.inline_receive=!md_socket_payload_layout(&frame->io,&inline_view) && md_ipc_io_inline(&frame->io);
     }
     frame->input=input;
-    result=input.batch ? receive_batch_owned(frame,accepted) : receive_capture(frame);
-    if (!input.batch && result==MD_IPC_TASK_IO) {
+    result=receive_capture(frame);
+    if (result==MD_IPC_TASK_IO) {
         if (frame->io_completed) {
             *accepted=1;
-            result=md_socket_payload_scatter(&frame->io,&inline_view,frame->result,0);
+            result=md_socket_payload_scatter(&frame->io,&inline_view,frame->result);
             struct md_msghdr *m=(void *)input.messages;
             m->msg_namelen=inline_view.msg_namelen; m->msg_controllen=inline_view.msg_controllen;
             m->msg_flags=inline_view.msg_flags;
@@ -463,39 +586,28 @@ static long receive_owned(struct md_task_receive input, int *accepted, int *reta
             frame->io.batch_count=0;
             result=md_socket_vectors_open(&vectors,&view);
             if (!result) {
-                result=md_socket_payload_prepare(&frame->io,&view,0);
+                result=md_socket_payload_prepare(&frame->io,&view,0,NULL);
                 if (!result) {
                     result=md_guest_buffer_control(MD_FS_BUFFER_IPC_RECEIVE,0,0);
                     *accepted=1;
-                    result=md_socket_payload_scatter(&frame->io,&view,result,0);
+                    result=md_socket_payload_scatter(&frame->io,&view,result);
                     m->msg_namelen=view.msg_namelen; m->msg_controllen=view.msg_controllen; m->msg_flags=view.msg_flags;
                 }
                 md_socket_vectors_close(&vectors);
             }
         }
-    } else if (!input.batch && !result) { *accepted=1; result=frame->result; }
-    /* Batch timeout errors may follow committed messages. Retain only when no
-     * ancillary/name publication can need another buffer during outer cleanup. */
-completed:;
-    int terminal=input.batch ? result<0 && ((struct md_mmsghdr *)input.messages)->msg_len==UINT_MAX
-        : result<0 || (!((struct md_msghdr *)input.messages)->msg_controllen
-            && !((struct md_msghdr *)input.messages)->msg_name);
-    if (retained && terminal) {
-        *retained=1; return result;
-    }
-    long released=md_adapter_buffer_release();
-    return result<0 ? result : released ? released : result;
+    } else if (!result) { *accepted=1; result=frame->result; }
+    return result;
 }
-long md_socket_ancillary_receive(const struct md_fs *fs, const char *exe, const unsigned long *a,unsigned long prepared) {
+long md_socket_ancillary_receive(const struct md_fs *fs,const unsigned long *a,unsigned long prepared) {
     struct md_msghdr original;
     struct md_task_receive_frame *frame=(void *)prepared;
     int captured=frame && frame->prepared;
     long r=0;
     if (captured) original=frame->original;
     else r=md_read_memory(&original,(void *)a[1],sizeof(original));
-    if (r < 0 || !fs->endpoint[0])
-        return md_socket_address_call(fs,exe,SYS_recvmsg,a);
-    if ((int)original.msg_namelen<0) return -EINVAL;
+    if (r<0) return md_socket_invoke(SYS_recvmsg,a);
+    if (md_socket_invalid_name(&original)) return -EINVAL;
     size_t capacity=original.msg_control?original.msg_controllen:0;
     size_t size=md_task_receive_capacity(capacity);
     if (!size) return -ENOBUFS;
@@ -506,36 +618,32 @@ long md_socket_ancillary_receive(const struct md_fs *fs, const char *exe, const 
     if (captured) m.msg_iov=frame->vectors;
     struct sockaddr_storage address={0};
     if (original.msg_name) { m.msg_name=&address; m.msg_namelen=sizeof(address); }
-    int accepted=0, retained=0;
+    int accepted=0; void *lease=NULL;
     r=receive_owned((struct md_task_receive){.socket=(int)a[0],.messages=(uintptr_t)&m,
-        .flags=(int)a[2],.count=1,.finish_error=storage==local},&accepted,&retained,prepared);
+        .accepts_rights=md_socket_control_capacity(capacity)!=0,
+        .flags=(int)a[2],.count=1,.finish_error=storage==local},&accepted,&lease,prepared);
     if (accepted && r >= 0) {
-        long error=publish(fs,(int)a[0],&original,m,(void *)a[1],(unsigned)a[2]);
+        long error=publish(fs,(int)a[0],&original,m,(void *)a[1],(unsigned)a[2],&lease);
         if (error < 0) r=error;
     }
     release(storage,local,size);
-    return retained ? md_adapter_buffer_finish(0,r) : r;
+    return lease ? md_adapter_buffer_finish(0,r) : r;
 }
 long md_socket_ancillary_batch(const struct md_fs *fs, const unsigned long *a,unsigned long input_buffer) {
     unsigned count=(unsigned)a[2];
     if (!count || !fs->endpoint[0]) return md_raw(SYS_recvmmsg,a[0],a[1],a[2],a[3],a[4],0);
     if (count > MD_IPC_IO_BATCH) count=MD_IPC_IO_BATCH;
-    struct item {
-        struct md_msghdr original; void *buffer; size_t size;
-        struct sockaddr_storage address;
-        _Alignas(struct md_cmsghdr) char local[256];
-    };
-    size_t size=count*(sizeof(struct item)+sizeof(struct md_mmsghdr));
-    _Alignas(struct md_mmsghdr) char local[INLINE_RECEIVE_BATCH*(sizeof(struct item)+sizeof(struct md_mmsghdr))];
+    size_t size=count*(sizeof(struct batch_item)+sizeof(struct md_mmsghdr));
+    _Alignas(struct md_mmsghdr) char local[INLINE_RECEIVE_BATCH*(sizeof(struct batch_item)+sizeof(struct md_mmsghdr))];
     void *memory=buffer(size,local,sizeof(local));
     if (!memory) return -ENOMEM;
     memset(memory,0,size);
     struct md_mmsghdr *messages=memory;
-    struct item *items=(void *)(messages+count);
+    struct batch_item *items=(void *)(messages+count);
     long error=0; unsigned prepared=0;
-    int finish_error=memory==local;
+    int finish_error=memory==local, accepts_rights=0;
     for (; prepared<count; prepared++) {
-        struct item *item=&items[prepared];
+        struct batch_item *item=&items[prepared];
         messages[prepared].msg_len=UINT_MAX;
         error=md_read_memory(&messages[prepared].msg_hdr,
             (void *)(a[1]+prepared*sizeof(*messages)),sizeof(struct md_msghdr));
@@ -546,8 +654,9 @@ long md_socket_ancillary_batch(const struct md_fs *fs, const unsigned long *a,un
             break;
         }
         item->original=messages[prepared].msg_hdr;
-        if ((int)item->original.msg_namelen<0) { ++prepared; break; }
+        if (md_socket_invalid_name(&item->original)) { ++prepared; break; }
         size_t capacity=item->original.msg_control?item->original.msg_controllen:0;
+        accepts_rights|=md_socket_control_capacity(capacity)!=0;
         item->size=md_task_receive_capacity(capacity);
         if (!item->size) { error=-ENOBUFS; break; }
         item->buffer=buffer(item->size,item->local,sizeof(item->local));
@@ -560,27 +669,22 @@ long md_socket_ancillary_batch(const struct md_fs *fs, const unsigned long *a,un
             messages[prepared].msg_hdr.msg_namelen=sizeof(item->address);
         }
     }
-    /* Keep native timeout/MSG_WAITFORONE handling. A late timeout-copy EFAULT
-     * does not undo receives; msg_len commits each private, writable entry.
-     * User-header faults within a batch still need kernel/publication interlock
-     * (rights-batch-fault), not preflight memory writes or message replay. */
-    int accepted=0, retained=0;
-    long result=prepared ? receive_owned((struct md_task_receive){.socket=(int)a[0],
-        .messages=(uintptr_t)messages,.count=prepared,.batch=1,.flags=(int)a[3],.timeout=a[4],
-        .finish_error=finish_error},
-        &accepted,&retained,input_buffer) : error;
-    unsigned completed=0;
-    while (accepted && completed<prepared && messages[completed].msg_len!=UINT_MAX) ++completed;
-    for (unsigned i=0;i<completed;i++) {
-        void *destination=(void *)(a[1]+(unsigned long)i*sizeof(*messages));
-        struct item *item=&items[i];
-        error=publish(fs,(int)a[0],&item->original,messages[i].msg_hdr,destination,(unsigned)a[3]);
-        if (!error) error=md_write_memory((char *)destination+offsetof(struct md_mmsghdr,msg_len),&messages[i].msg_len,sizeof(unsigned));
-        if (error < 0) {
-            result=i?(long)i:error; break;
+    void *lease=NULL;
+    long result=error;
+    if (prepared) {
+        long address=input_buffer ? (long)input_buffer : md_adapter_buffer_take();
+        if (address<0) result=address;
+        else {
+            lease=(void *)address;
+            result=receive_batch_owned(fs,(struct md_task_receive){.socket=(int)a[0],
+                .messages=(uintptr_t)messages,.count=prepared,.batch=1,.flags=(int)a[3],.timeout=a[4],
+                .finish_error=finish_error,.accepts_rights=accepts_rights},items,(void *)a[1],&lease);
         }
     }
-    for (unsigned i=0;i<count;i++) release(items[i].buffer,items[i].local,items[i].size);
+    for (unsigned i=0;i<count;i++) {
+        if (items[i].opened) md_socket_vectors_close(&items[i].vectors);
+        release(items[i].buffer,items[i].local,items[i].size);
+    }
     release(memory,local,size);
-    return retained ? md_adapter_buffer_finish(0,result) : result;
+    return lease ? md_adapter_buffer_finish(0,result) : result;
 }

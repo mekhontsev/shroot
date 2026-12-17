@@ -84,10 +84,10 @@ int md_fs_landlock_native(struct md_filesystem *fs,const struct md_fs_request *q
 int md_fs_landlock_delegate(struct md_filesystem *fs,const struct md_fs_request *q,const char *path) {
     if (!fs->store->landlock) return 0;
     struct md_proc_path proc=md_proc_path(path);
-    enum md_proc_kind kind=proc.kind==MD_PROC_FOREIGN ? proc.foreign_kind : proc.kind;
+    enum md_proc_kind kind=md_proc_target_kind(&proc);
     /* Magic links are selected by the task provider and rechecked against
      * their actual target; proc-root ancestry must not authorize that target. */
-    if (kind==MD_PROC_FD || kind==MD_PROC_EXE || kind==MD_PROC_ROOT || kind==MD_PROC_CWD) return 0;
+    if (md_proc_object_link(kind)) return 0;
     uint64_t access=requested(q,(q->flags&O_DIRECTORY) ? S_IFDIR : S_IFREG,0);
     if (!access) return 0;
     const char *provider=!strncmp(path,"/dev/",5) || !strcmp(path,"/dev") ? "/dev"
@@ -104,27 +104,22 @@ int md_fs_landlock_delegate(struct md_filesystem *fs,const struct md_fs_request 
     return mdi_finish(s,r);
 }
 
+static void release_rules(void *object) { md_landlock_ruleset_release(object); }
+static const struct md_fs_handle_type rules_type={"landlock-ruleset",0,release_rules};
+
 void md_fs_landlock(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *out,const struct md_fs_output *output) {
     *out=(struct md_fs_result){.fd=-1};
     const struct md_identity *id=fs->store->identity;
     if (!fs->actor || !id) { out->error=-EOPNOTSUPP; return; }
     uint64_t access; memcpy(&access,q->value,sizeof(access));
-    struct md_landlock_ruleset *rules=md_landlock_ruleset_control(q->control);
+    struct md_landlock_ruleset *rules=md_fs_handle_object(q->control,&rules_type);
     int r=0;
     if (q->mode==MD_LL_CREATE) {
         if (!output || !output->control) { out->error=-EOPNOTSUPP; return; }
         rules=md_landlock_ruleset_new(access);
         if (!rules) { out->error=-errno; return; }
-        const struct md_control_file_ops *ops=NULL; void *context=NULL;
-        int fd=md_landlock_ruleset_open(rules,id,&ops,&context);
-        if (fd<0) r=fd;
-        else {
-            struct md_control_file file={ops,context};
-            r=md_fs_control_publish(fd,file,NULL,id,O_RDWR|O_CLOEXEC,out,output);
-            md_control_file_release(file);
-        }
-        md_landlock_ruleset_release(rules);
+        r=md_fs_handle_publish(&rules_type,rules,id,out,output);
     } else if (!rules) r=-EBADFD;
     else if (q->mode==MD_LL_RESTRICT) {
         if (!id->no_new_privs && !md_identity_capable_in(id,id->user_namespace,CAP_SYS_ADMIN)) r=-EPERM;

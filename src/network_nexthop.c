@@ -29,15 +29,14 @@ int md_network_nexthops(struct md_network_namespace *n,const struct nlmsghdr *h,
     struct md_network_nexthop value={.gateway=md_ip_any(m->nh_family),.flags=m->nh_flags,.protocol=m->nh_protocol};
     struct md_netlink_cursor cursor={(const char *)m+NLMSG_ALIGN(sizeof(*m)),h->nlmsg_len-NLMSG_LENGTH(sizeof(*m))};
     struct md_netlink_attribute a; uint64_t seen=0; int error;
-    while ((error=md_netlink_attribute_next(&cursor,&a))>0) {
-        if (a.type!=NHA_ID && a.type!=NHA_OIF && a.type!=NHA_GATEWAY) return -EOPNOTSUPP;
-        if (seen&(UINT64_C(1)<<a.type)) return -EINVAL;
-        seen|=UINT64_C(1)<<a.type;
-        unsigned length=a.type==NHA_GATEWAY ? md_ip_size(value.gateway) : sizeof(uint32_t);
-        const struct rtattr *wire=a.wire;
-        if (RTA_PAYLOAD(wire)!=length) return -EINVAL;
-        if (a.type==NHA_GATEWAY) memcpy(value.gateway.bytes,RTA_DATA(wire),length);
-        else memcpy(a.type==NHA_ID ? &value.id : &value.interface,RTA_DATA(wire),length);
+    while ((error=md_netlink_field_next(&cursor,&a,&seen))>0) {
+        switch (a.type) {
+        case NHA_GATEWAY: error=md_netlink_read(&a,value.gateway.bytes,md_ip_size(value.gateway)); break;
+        case NHA_ID: error=md_netlink_read(&a,&value.id,sizeof(value.id)); break;
+        case NHA_OIF: error=md_netlink_read(&a,&value.interface,sizeof(value.interface)); break;
+        default: return -EOPNOTSUPP;
+        }
+        if (error) return error;
     }
     if (error) return error;
     if (h->nlmsg_type==RTM_GETNEXTHOP) {
@@ -56,10 +55,13 @@ int md_network_nexthops(struct md_network_namespace *n,const struct nlmsghdr *h,
     if (h->nlmsg_type==RTM_DELNEXTHOP) {
         if (at==n->nexthop_count) return -ENOENT;
         memmove(n->nexthops+at,n->nexthops+at+1,(--n->nexthop_count-at)*sizeof(value));
-        for (unsigned i=0;i<n->route_count;) {
-            if (n->routes[i].nexthop!=value.id) { ++i; continue; }
-            memmove(n->routes+i,n->routes+i+1,(--n->route_count-i)*sizeof(*n->routes));
+        unsigned kept=0;
+        for (unsigned i=0;i<n->route_count;++i) {
+            if (n->routes[i].nexthop==value.id) continue;
+            if (kept!=i) n->routes[kept]=n->routes[i];
+            ++kept;
         }
+        n->route_count=kept;
         return 0;
     }
     if (m->nh_family!=AF_INET && m->nh_family!=AF_INET6) return -EINVAL;

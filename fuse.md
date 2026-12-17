@@ -92,8 +92,11 @@ subject to the shared-mapping limits below.
 Positive names and attributes honor the daemon's independent protocol TTLs.
 Names are indexed by parent/name; per-node links retain path and open-description
 identity through rename/unlink. Deadlines start at request submission, and a
-reply crossing a mutation or invalidation cannot renew a stale lease. Zero or
-malformed TTLs do not enable caching. No timer thread or persistent index is used.
+reply crossing a mutation or invalidation cannot renew a stale lease. Already
+granted leases expire on the affected names and inodes, not across the whole
+mount. A stat with valid attributes needs no pending request or extra FD once
+the node is resolved. Zero or malformed TTLs do not enable caching. No timer
+thread or persistent index is used.
 
 Cached metadata never caches an authorization decision: every access uses the
 current credentials, mount policy and daemon connection state. Mutation checks,
@@ -160,8 +163,12 @@ helper thread inside an application's seccomp sandbox.
 
 Read-only MAP_SHARED and MAP_SHARED_VALIDATE use one native backing inode per
 FUSE node, shared across independent opens and fork. Publication revalidates the
-snapshot and mutation epoch. Confirmed guest writes and truncations update the
-same backing, including abandoned operations whose daemon reply arrives later.
+snapshot and mutation epoch. The first shared mapping copies that snapshot into
+the backing; later shared mappings of the same validated cache entry only
+duplicate a read-only descriptor. Eviction or invalidation drops this reuse
+decision without replacing the backing inode. Confirmed guest writes and
+truncations update the same backing, including abandoned operations whose
+daemon reply arrives later.
 Existing mappings therefore observe these writes, truncate faults and zero-filled
 regrowth. Only independently opened O_RDONLY descriptions leave this owner;
 shared PROT_WRITE and later writable mprotect fail. FOPEN_DIRECT_IO shared

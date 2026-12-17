@@ -8,6 +8,13 @@ void md_fs_native_boundary(struct md_filesystem *, const struct md_inode_boundar
         const struct md_fs_request *, struct md_fs_result *, const struct md_fs_output *);
 void md_fs_native_descriptor(struct md_filesystem *, const struct md_fs_request *, struct md_fs_result *,
         const struct md_fs_output *);
+/* Worker-side addressed send: either a logical endpoint name or an owned
+ * native pin. A proc magic link is an operand, never the final host path. */
+struct md_socket_path_wait;
+int md_fs_socket_ready(const struct md_socket_path_wait *);
+void md_fs_socket_cancel(struct md_socket_path_wait *);
+void md_fs_socket_destination(struct md_fs_context *,const char *,struct md_fs_result *,char *,size_t,
+    struct md_socket_path_wait **);
 typedef ssize_t (*md_fs_directory_reader)(void *, int, void *, size_t);
 void md_fs_directory_read(const struct md_fs_request *, struct md_fs_result *,
         const struct md_fs_output *, md_fs_directory_reader, void *);

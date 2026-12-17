@@ -117,6 +117,14 @@ def main():
                                     check=True, text=True, capture_output=True, timeout=wall(30))
             assert json.loads(result.stdout)["format"] == 17
         if args.case in (None, 'cli'):
+            for launch in ([*cli, "run", str(instance)],
+                           [str(runtime / "libshroot_guest_run.so"), "--store", str(instance)]):
+                subprocess.run([*launch, "--", "/bin/client-guest", "umask=0027"],
+                               umask=0o027, check=True, timeout=wall(30))
+            for user in ('alice', 'alice:17'):
+                subprocess.run(cli + ['login', str(instance), '--user', user, '--env', 'USER=override',
+                                      '--env', 'TEST_SELECTION=' + user],
+                               check=True, timeout=wall(30))
             subprocess.run(cli + ["exec", str(instance), "--env", "LIBSHROOT_TEST=retained ' value",
                                   "--cwd", "/", "--hostname", "client-test", "--", "/bin/client-guest",
                                   "spaces ' ; $(false)"], check=True, timeout=wall(30))
@@ -187,6 +195,13 @@ def main():
             assert result.returncode == 42
             limits = resource.getrlimit(resource.RLIMIT_NOFILE)
             for entry in ('0', '1'):
+                mode = ['--env', 'SHROOT_MACHINE_ENTRY=' + entry]
+                guest = ['--', '/bin/client-guest', 'resolver']
+                subprocess.run([*cli, 'exec', str(instance), *mode, '--network', 'bridge',
+                                '--dns', '::ffff:198.51.100.53', '--dns', '2001:db8::53',
+                                *guest, '::ffff:198.51.100.53', '2001:db8::53'], check=True, timeout=wall(30))
+                subprocess.run([str(runtime / 'libshroot_guest_run.so'), '--store', str(instance),
+                                *mode, *guest, '192.0.2.53'], check=True, timeout=wall(30))
                 subprocess.run(cli + ["exec", str(instance), "--network", "routed",
                                       "--env", "SHROOT_MACHINE_ENTRY=" + entry,
                                       "--", "/bin/client-guest", "limits"], check=True, timeout=wall(60),

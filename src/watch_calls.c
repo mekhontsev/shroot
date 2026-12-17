@@ -41,24 +41,24 @@ long md_watch_read_local(const struct md_fs *fs, long nr, const unsigned long *a
     struct md_fs_response out;
     if (nr == SYS_ioctl) {
         r = request(fs, MD_FS_WATCH_BYTES, fd, -1, 0, &out);
+        if (r) return r;
         int bytes = (int)out.result.position;
-        return r ? r : md_write_memory((void *)a[2], &bytes, sizeof(bytes));
+        return md_write_memory((void *)a[2], &bytes, sizeof(bytes));
     }
     if (nr != SYS_read && nr != SYS_readv) return -EINVAL;
-    struct iovec vectors[1024];
     unsigned count = 1;
+    if (nr == SYS_readv) {
+        if (a[2] > MD_WATCH_IOV_MAX) return -EINVAL;
+        count = (unsigned)a[2];
+        if (!count) return 0;
+    }
+    struct iovec vectors[count];
     if (nr == SYS_read) vectors[0] = (struct iovec){(void *)a[1], a[2]};
     else {
-        if (a[2] > 1024) return -EINVAL;
-        count = (unsigned)a[2];
         r = md_read_memory(vectors, (void *)a[1], count * sizeof(*vectors));
         if (r) return r;
-        size_t total = 0;
-        for (unsigned i = 0; i < count; ++i) {
-            if (vectors[i].iov_len > (size_t)PTRDIFF_MAX - total) return -EINVAL;
-            total += vectors[i].iov_len;
-        }
-        if (!total) return 0;
+        r = md_watch_iov_size(vectors, count);
+        if (r <= 0) return r;
     }
     size_t copied = 0;
     for (unsigned i = 0; i < count; ++i) {

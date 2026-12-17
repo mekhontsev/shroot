@@ -24,7 +24,7 @@ struct outgoing_owner {
     struct md_ipc_origin_request *preparation;
     struct md_received_fds *prepared;
     struct md_fd_capture capture;
-    int brokered, io_waiting;
+    int brokered, io_waiting, caller_cleanup;
     struct md_ipc_io io;
 };
 
@@ -37,7 +37,7 @@ struct receive_owner {
     struct md_received_fds *received;
     struct md_received_fds *expanded;
     struct receive_publication *publication;
-    int outgoing[253];
+    int outgoing[MD_FD_RECEIPT_MAX];
     struct md_fd_capture capture;
     int brokered, io_waiting;
     struct md_ipc_io io;

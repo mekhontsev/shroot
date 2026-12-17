@@ -12,8 +12,12 @@ struct md_admission {
     char object[33];
 };
 int md_admission_open(struct md_admission *, const char *endpoint, const char *guest_path);
-/* Takes ownership of source, including on failure. */
-int md_admission_snapshot(struct md_admission *, int source);
+/* Borrow source. Return an owned, sealed and validated native ELF or -errno.
+ * The optional physical observation belongs to the source, not the copy. */
+int md_elf_snapshot(int source,struct stat *physical);
+/* Compare an independently sealed file with a known snapshot of this size.
+ * The reference is borrowed; neither file offset changes. */
+int md_elf_snapshot_check(int candidate,int reference,off_t expected);
 /* Borrow the exact filesystem-selected image; retain immutable content with
  * logical ownership. Interpreted input requires an admitted binfmt rule. */
 int md_exec_image_snapshot(int source, uint32_t uid, uint32_t gid, mode_t mode,

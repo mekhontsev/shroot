@@ -5,10 +5,11 @@
 #include "../src/posix_acl.h"
 #include "../src/interception.h"
 #include "test_syscall_sites.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <dirent.h>
+#include "test_fd_flags.h"
 #include <linux/filter.h>
 #include <linux/close_range.h>
 #include <linux/futex.h>
@@ -943,12 +944,6 @@ static void scalar_process_policy(void) {
     reap(child);
     puts("PASS cooperative identity: task-owned PID/TID publication, fork, threads and guest policy before scalar reads");
 }
-static unsigned live_descriptors(void) {
-    DIR *directory=opendir("/proc/self/fd"); assert(directory);
-    unsigned count=0; struct dirent *entry;
-    while ((entry=readdir(directory))) if (entry->d_name[0]!='.') ++count;
-    assert(!closedir(directory)); return count;
-}
 static pthread_barrier_t native_barrier;
 static struct md_entry_client *native_client;
 static int native_action, native_checks;
@@ -993,7 +988,7 @@ static void *replace_pinned_file(void *unused) {
     barrier(&native_barrier); return NULL;
 }
 static void native_descriptors(void) {
-    unsigned before=live_descriptors();
+    unsigned before=md_test_open_fds();
     int descriptors[192];
     for (unsigned i=0;i<192;++i) {
         int fd=required_call(&client,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)path,O_RDONLY|O_CLOEXEC,0,0,0});
@@ -1015,7 +1010,7 @@ static void native_descriptors(void) {
         assert(!required_call(&client,SYS_fcntl,(uint64_t[]){alias,F_SETFL,O_NONBLOCK,0,0,0}));
         assert(required_call(&client,SYS_fcntl,(uint64_t[]){fd,F_GETFL,0,0,0,0})&O_NONBLOCK);
         assert(!required_call(&client,SYS_fcntl,(uint64_t[]){fd,F_SETFL,0,0,0,0}));
-        assert(!(fcntl(alias,F_GETFL)&O_NONBLOCK));
+        assert(!(md_test_status_flags(alias)&O_NONBLOCK));
         assert(required_call(&client,SYS_lseek,(uint64_t[]){alias,2,SEEK_SET,0,0,0})==2);
         assert(lseek(fd,0,SEEK_CUR)==2);
         assert(required_call(&client,SYS_lseek,(uint64_t[]){fd,-1,SEEK_SET,0,0,0})==-EINVAL);
@@ -1025,7 +1020,7 @@ static void native_descriptors(void) {
         assert(required_call(&client,SYS_close,(uint64_t[]){fd,0,0,0,0,0})==-EBADF);
         assert(!syscall(SYS_close_range,copy,copy,0));
     }
-    assert(live_descriptors()==before);
+    assert(md_test_open_fds()==before);
     int watch=inotify_init1(IN_CLOEXEC|IN_NONBLOCK); assert(watch>=0);
     assert(inotify_add_watch(watch,path,IN_OPEN|IN_CLOSE_NOWRITE)>0);
     int watched=required_call(&client,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)path,O_RDONLY,0,0,0});
@@ -1064,12 +1059,12 @@ static void native_descriptors(void) {
     native_client=&client; native_action=1;
     struct md_entry_call call={.number=SYS_openat,.args={AT_FDCWD,(uintptr_t)path,O_RDONLY|O_CLOEXEC},.cancel=native_checkpoint};
     native_declined(&call);
-    assert(native_checks==1 && live_descriptors()==before);
+    assert(native_checks==1 && md_test_open_fds()==before);
     initial=open(writable,O_WRONLY); assert(initial>=0 && write(initial,"preserved",9)==9 && !close(initial));
     call.args[1]=(uintptr_t)writable; call.args[2]=O_WRONLY|O_TRUNC;
     native_declined(&call);
     assert(!stat(writable,&truncated) && truncated.st_size==9);
-    assert(live_descriptors()==before && !unlink(writable));
+    assert(md_test_open_fds()==before && !unlink(writable));
     writer=required_call(&client,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)writable,O_CREAT|O_RDWR|O_TRUNC,0600,0,0});
     assert(writer>=0 && !fstat(writer,&truncated) && truncated.st_size==0);
     assert(write(writer,"created",7)==7);
@@ -1101,7 +1096,7 @@ static void native_descriptors(void) {
         }
         reap(child);
     }
-    assert(live_descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS native FD plans: 192 live opens, flags, dup, close_range, signal cancellation, replaced/unlinked pin and terminal retirement");
 }
 static void task_completion(void) {
@@ -1124,7 +1119,7 @@ static void task_completion(void) {
     assert(write(pair[1],"s",1)==1 && read(pair[0],&value,1)==1 && value=='s');
     close(pair[0]); close(pair[1]);
     int fd=required_call(local,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)path,O_PATH|O_CLOEXEC,0,0,0});
-    assert(fd>=0 && (fcntl(fd,F_GETFL)&O_PATH) && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+    assert(fd>=0 && (md_test_status_flags(fd)&O_PATH) && fcntl(fd,F_GETFD)==FD_CLOEXEC);
     struct stat st; assert(!fstat(fd,&st) && st.st_size==7); close(fd);
     for (unsigned i=0;i<64;++i) {
         fd=required_call(local,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)"/tmp/entry-once",O_CREAT|O_EXCL|O_RDWR,0600,0,0});
@@ -1197,7 +1192,7 @@ static enum md_entry_outcome signal_at_effect(struct md_entry_call *call,int bef
     }
 }
 static void native_interruptions(void) {
-    unsigned count=live_descriptors();
+    unsigned count=md_test_open_fds();
     for (unsigned before=0;before<2;++before) {
         for (unsigned i=0;i<32;++i) {
             int fd=required_call(&client,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)path,O_RDONLY,0,0,0});
@@ -1211,13 +1206,13 @@ static void native_interruptions(void) {
             call=(struct md_entry_call){.number=SYS_dup,.args={fd}};
             assert(signal_at_effect(&call,before)==MD_ENTRY_COMPLETED && call.result>=0);
             int alias=(int)call.result;
-            assert(live_descriptors()==count+2);
+            assert(md_test_open_fds()==count+2);
             call=(struct md_entry_call){.number=SYS_close,.args={alias}};
             assert(signal_at_effect(&call,before)==MD_ENTRY_COMPLETED && !call.result);
             assert(fcntl(alias,F_GETFD)==-1 && errno==EBADF);
             call=(struct md_entry_call){.number=SYS_close,.args={fd}};
             assert(signal_at_effect(&call,before)==MD_ENTRY_COMPLETED && !call.result);
-            assert(live_descriptors()==count);
+            assert(md_test_open_fds()==count);
         }
     }
     puts("PASS native signal boundaries: no pre-effect EINTR, exactly one seek/dup/close and no FD leaks");
@@ -1240,7 +1235,7 @@ static void *race_birth(void *argument) {
 }
 static void birth_retirement(void) {
     native_client=&client; native_action=2;
-    unsigned before=live_descriptors();
+    unsigned before=md_test_open_fds();
     assert(!pthread_barrier_init(&native_barrier,NULL,2));
     for (unsigned i=0;i<24;++i) {
         struct birth_race race={.remove_parent=i%3==2};
@@ -1267,7 +1262,7 @@ static void birth_retirement(void) {
             }
             assert(!unlink(name));
         }
-        assert(live_descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     assert(!pthread_barrier_destroy(&native_barrier)); native_action=0;
     puts("PASS native birth retirement: exclusive/nonexclusive conflicts, parent removal, real CLOEXEC flags and no provisional FD leaks");
@@ -1303,7 +1298,7 @@ static void concurrent_births(void) {
     puts("PASS catalogue birth concurrency: independent metadata read windows cannot enclose publication");
 }
 static void birth_watches(int acl) {
-    unsigned before=live_descriptors();
+    unsigned before=md_test_open_fds();
     const char *directory="/tmp/entry-birth-watch-dir";
     const char *name="/tmp/entry-birth-watch-dir/value";
     if (!host_births) assert(!mkdir(directory,0700));
@@ -1336,14 +1331,14 @@ static void birth_watches(int acl) {
         assert(read(watch,events,sizeof(events))==-1 && errno==EAGAIN);
         native_action=0;
     }
-    assert(!close(watch) && (host_births || !rmdir(directory)) && live_descriptors()==before);
+    assert(!close(watch) && (host_births || !rmdir(directory)) && md_test_open_fds()==before);
     umask(previous);
     printf("PASS native birth watches: ACL=%d, CREATE/OPEN/CLOSE once, inherited/mode-zero metadata and no events or name on cancellation\n",acl);
 }
 static void native_xattr_pins(void) {
     const char *directory="/tmp/entry-xattr-pins",*name="/tmp/entry-xattr-pins/value";
     const char *alias="/tmp/entry-xattr-pins/alias",*attribute="user.pin";
-    unsigned before=live_descriptors();
+    unsigned before=md_test_open_fds();
     assert(!mkdir(directory,0777) && !chmod(directory,0777));
     default_acl(directory);
     int fd=required_call(&client,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)name,O_CREAT|O_EXCL|O_RDWR,0666,0,0});
@@ -1381,7 +1376,7 @@ static void native_xattr_pins(void) {
     char value[16];
     assert(required_call(&client,SYS_fgetxattr,(uint64_t[]){fd,(uintptr_t)attribute,(uintptr_t)value,sizeof(value),0,0})==5
         && !memcmp(value,"first",5));
-    assert(!close(fd) && !rmdir(directory) && live_descriptors()==before);
+    assert(!close(fd) && !rmdir(directory) && md_test_open_fds()==before);
     puts("PASS native xattr pins: live ACL denial, hidden attributes, hardlink promotion and unlinked descriptor");
 }
 static void native_open_exhaustion(int acl) {
@@ -1918,7 +1913,7 @@ static void filesystem_operations(void) {
     assert(direct6(SYS_statfs,(uintptr_t)path,1,0,0,0,0)==-EFAULT);
     struct open_how how={.flags=O_PATH|O_CLOEXEC,.resolve=RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS};
     pin=direct6(SYS_openat2,base,(uintptr_t)"linked",(uintptr_t)&how,sizeof(how),0,0);
-    assert(pin>=0 && (fcntl(pin,F_GETFL)&O_PATH) && fcntl(pin,F_GETFD)==FD_CLOEXEC);
+    assert(pin>=0 && (md_test_status_flags(pin)&O_PATH) && fcntl(pin,F_GETFD)==FD_CLOEXEC);
     assert(!fstat(pin,&st) && st.st_size==7 && !close(pin));
     assert(direct6(SYS_openat2,base,(uintptr_t)"symlink",(uintptr_t)&how,sizeof(how),0,0)==-ELOOP);
     assert(direct6(SYS_openat2,base,(uintptr_t)"../cooperative-file",(uintptr_t)&how,sizeof(how),0,0)==-EXDEV);

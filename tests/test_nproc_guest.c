@@ -25,7 +25,9 @@ static void *worker(void *unused) {
 static void exhausted(void) { errno=0; assert(fork()==-1 && errno==EAGAIN); }
 static void reaped(pid_t pid) { int status; assert(waitpid(pid,&status,0)==pid && status==0); }
 static void proc_limit(unsigned long soft,unsigned long hard) {
-    FILE *file=fopen("/proc/self/limits","re"); assert(file);
+    FILE *file=fopen("/proc/self/limits","re");
+    if (!file) perror("open /proc/self/limits");
+    assert(file);
     char line[256]; unsigned long a,b; int seen=0;
     while (fgets(line,sizeof(line),file))
         if (sscanf(line,"Max processes %lu %lu",&a,&b)==2) {
@@ -80,19 +82,24 @@ static void exec_quota(const char *program) {
     for (int i=0;i<2;++i) {
         children[i]=fork(); assert(children[i]>=0);
         if (!children[i]) {
+            close(ready[0]); close(release[1]);
             char byte;
             assert(!setgid(23457) && !setuid(23457));
             assert(write(ready[1],"r",1)==1);
+            close(ready[1]);
             assert(read(release[0],&byte,1)==1); _exit(0);
         }
     }
     char byte;
     /* EVENT_WAIT: both children committed their UID before the parent's change. */
+    close(ready[1]); close(release[0]);
     assert(read(ready[0],&byte,1)==1 && read(ready[0],&byte,1)==1);
+    close(ready[0]);
     assert(!setgid(23457) && !setuid(23457));
     char *const argv[]={(char *)program,"--exec-admitted",NULL};
     errno=0; execv(program,argv); assert(errno==EAGAIN);
     assert(write(release[1],"xx",2)==2);
+    close(release[1]);
     reaped(children[0]); reaped(children[1]);
     execv(program,argv); assert(!"exec quota remained charged after wait");
 }

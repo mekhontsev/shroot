@@ -22,6 +22,15 @@ struct md_interception_memory *md_memory_new(void);
 /* Empty post-exec address space, sharing only retained file backing ownership
  * with its launch family. No mappings, private-memory authority or buffers survive. */
 struct md_interception_memory *md_memory_new_image(struct md_interception_memory *);
+/* The parent keeps the address space alive from native admission through
+ * birth publication. Abandoning a failed clone requires no cleanup. */
+struct md_memory_birth {
+    struct md_interception_memory *parent;
+    const struct md_stack_slot *stacks;
+    int shared;
+};
+struct md_memory_birth md_memory_birth_prepare(struct md_interception_memory *,int shared);
+struct md_interception_memory *md_memory_birth_publish(struct md_memory_birth);
 struct md_interception_memory *md_memory_fork(struct md_interception_memory *, int shared);
 int md_memory_sole_owner(const struct md_interception_memory *);
 void md_memory_release(struct md_interception_memory *);
@@ -34,14 +43,16 @@ int md_memory_exposed(const struct md_interception_memory *);
 uintptr_t md_memory_stack_take(struct md_interception_memory *);
 int md_memory_stack_add(struct md_interception_memory *, uintptr_t);
 void md_memory_stack_return(struct md_interception_memory *, uintptr_t);
-/* Reusable private pages for task-affine blocking operations. No shared IO
+/* Reusable private mappings for task-affine blocking operations. No shared IO
  * buffer stays pinned while the kernel waits. Callers serialize pool changes
  * with the mapping turn and return pages only after native access has ended. */
-struct md_memory_page;
-struct md_memory_page *md_memory_page_acquire(struct md_interception_memory *);
-uintptr_t md_memory_page_address(const struct md_memory_page *);
-void md_memory_page_publish(struct md_memory_page *,uintptr_t);
-void md_memory_page_release(struct md_memory_page *);
+struct md_wait_storage;
+struct md_wait_storage *md_wait_storage_acquire(struct md_interception_memory *,size_t bytes);
+struct md_wait_storage *md_wait_storage_retain(struct md_wait_storage *);
+size_t md_wait_storage_size(const struct md_wait_storage *);
+uintptr_t md_wait_storage_address(const struct md_wait_storage *);
+void md_wait_storage_publish(struct md_wait_storage *,uintptr_t);
+void md_wait_storage_release(struct md_wait_storage *);
 int md_memory_buffers_prepare(struct md_interception_memory *, unsigned slots, size_t capacity,
     size_t clear_prefix, unsigned reserved);
 struct md_interception_buffers *md_memory_buffers(struct md_interception_memory *);
@@ -103,6 +114,8 @@ int md_memory_has_policy(const struct md_interception_memory *);
 /* Conservative native-completion admission. Shared owners retain the mapping
  * turn through syscall exit: another thread could replace an unrelated range. */
 int md_memory_mapping_observe(const struct md_interception_memory *,uintptr_t,size_t);
+/* Replacing helper mappings cannot consume their own execution resources. */
+int md_memory_runtime_intersects(const struct md_interception_memory *,uintptr_t,size_t);
 int md_memory_protect_check(const struct md_interception_memory *, uintptr_t, size_t, unsigned protection);
 int md_memory_mapping_prepare(struct md_interception_memory *, struct md_mapping_change *,
     enum md_mapping_operation, uintptr_t, size_t, size_t new_length, unsigned flags, int restrictions);
@@ -115,9 +128,9 @@ int md_memory_mapping_backing(struct md_interception_memory *, struct md_mapping
  * nonregular files, or a negative errno. Denied reopening needs caller capture;
  * native mmap still enforces the application's descriptor access mode. */
 int md_memory_mapping_pin(struct md_interception_memory *,struct md_mapping_change *,int pin,uint64_t offset);
-/* Bootstrap-only import of existing private mappings of this exact open file.
- * The caller has not entered application code or published any patch yet. */
-/* Bootstrap program and optional interpreter; one stopped-task map observation. */
+/* Bootstrap program and optional interpreter, observed together on a stopped
+ * task before application entry. Publish all private file ranges or none;
+ * observation does not replace mappings or change their access policy. */
 int md_memory_image_backings(struct md_interception_memory *, pid_t, const int *fds, unsigned count);
 /* Borrowed under the address-space turn. No pathname lookup or FD-number reuse.
  * Returns 1 for continuous provenance, 0 for an untracked/mixed range. */

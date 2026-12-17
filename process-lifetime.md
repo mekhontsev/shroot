@@ -40,6 +40,14 @@ the guardian remains alive to drain the tree and namespace owner. Worker failure
 wakes the supervisor through an eventfd. Unexpected supervisor death cancels
 its remaining descendants and reports supervision failure.
 
+The runner retains a private request socket for [locked SysV segments](shared-memory.md#locked-segments).
+Only a lock request starts a resident, outside the guardian's tree. It retains
+no application descriptors, guest attachments or launch leases. A single
+reader serves successive requests until all its mappings are released. Each
+request carries its own reply endpoint, so reader death cannot misdeliver an
+acknowledgement to a later request. The runner reaps idle residents while
+active; a still-locked segment can outlive the runner itself.
+
 ## Cancellation
 
 `task_wait.c` owns nonblocking trace-event collection. SIGCHLD and recent TIDs
@@ -225,7 +233,10 @@ borrowable continuation. Ready groups try their indexed leader first, then other
 members. Many adopted private children therefore do not multiply the same blocked
 group's thread traversal. A resumed exit, including a zombie leader awaiting its
 other threads, cannot acknowledge
-a new ptrace interrupt. Retirement must not stop those remaining threads while
+a new ptrace interrupt. Execution barriers exclude such tasks only after
+the final exit continuation succeeds; until then the debugger, file closure
+or retained-memory cleanup can still own the stop. Reaping remains a separate
+lifecycle obligation. Retirement must not stop those remaining threads while
 waiting for that leader's final event. Admitted broker operations also finish
 before this cross-process barrier: a filesystem continuation can require a FUSE
 server among the selected children. If admission races an interrupt and the

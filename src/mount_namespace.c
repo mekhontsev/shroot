@@ -48,28 +48,35 @@ void md_view_mount_lookup_changed(struct md_mount_namespace *view) {
     if (view && view->tree) view->tree->lookup.valid=0;
 }
 static unsigned placement_hash(const struct md_view_mount *parent,const struct stat *st) {
-    uint64_t key=(uint64_t)st->st_ino ^ ((uint64_t)st->st_dev*UINT64_C(0x9e3779b97f4a7c15))
-        ^ (uint64_t)(uintptr_t)parent;
-    key^=key>>33; key*=UINT64_C(0xff51afd7ed558ccd); key^=key>>33;
-    return (unsigned)key&1023;
+    return md_mount_key_hash((uintptr_t)parent,st->st_dev,st->st_ino)&1023;
+}
+static void index_placement(struct md_mount_namespace *view,unsigned i,int append) {
+    struct md_fs_mounts *tree=view->tree;
+    struct md_view_mount *m=md_view_mount_node(view,i);
+    if (!m->source || m->detached) return;
+    uint16_t *link=&tree->lookup.buckets[placement_hash(m->parent,&m->guest)];
+    /* Keep ascending slot precedence in both the reverse build and a leaf append. */
+    if (append) while (*link) link=&tree->lookup.next[*link-1];
+    tree->lookup.next[i]=*link;
+    *link=(uint16_t)(i+1);
+    /* A relocated root has a source FD but is not a child of the base. */
+    int parent=m->parent ? md_view_mount_slot(view,m->parent,tree->count) : -1;
+    if (parent>=0) tree->lookup.children[parent]|=md_inode_mount_bit(m->guest.st_dev,m->guest.st_ino);
+}
+void md_view_mount_append(struct md_mount_namespace *view) {
+    struct md_fs_mounts *tree=view->tree;
+    unsigned slot=++tree->count;
+    if (!tree->lookup.valid || tree->lookup.count!=slot-1) return;
+    tree->lookup.children[slot]=0;
+    index_placement(view,slot,1);
+    tree->lookup.count=slot;
 }
 static void placement_index(struct md_mount_namespace *view) {
     struct md_fs_mounts *tree=view->tree;
     if (tree->lookup.valid && tree->lookup.count==tree->count) return;
     memset(tree->lookup.buckets,0,sizeof(tree->lookup.buckets));
     memset(tree->lookup.children,0,(tree->count+1)*sizeof(*tree->lookup.children));
-    /* Reverse insertion retains ascending slot precedence on collisions.
-     * Topology publication/retirement invalidates this one shared index. */
-    for (unsigned end=tree->count+1;end;--end) {
-        unsigned i=end-1;
-        struct md_view_mount *m=md_view_mount_node(view,i);
-        if (!m->source || m->detached) continue;
-        unsigned hash=placement_hash(m->parent,&m->guest);
-        tree->lookup.next[i]=tree->lookup.buckets[hash];
-        tree->lookup.buckets[hash]=(uint16_t)(i+1);
-        int parent=md_view_mount_slot(view,m->parent,tree->count);
-        if (parent>=0) tree->lookup.children[parent]|=md_inode_mount_bit(m->guest.st_dev,m->guest.st_ino);
-    }
+    for (unsigned end=tree->count+1;end;--end) index_placement(view,end-1,0);
     tree->lookup.count=tree->count; tree->lookup.valid=1;
 }
 uint64_t md_view_mount_children(struct md_mount_namespace *view,const struct md_view_mount *parent) {
@@ -97,12 +104,11 @@ struct md_view_mount *md_view_mount_lookup(struct md_mount_namespace *view,
     }
     return NULL;
 }
-int md_view_mount_vacant(struct md_view_mount *entries,unsigned *count) {
-    for (unsigned i=0;i<*count;++i)
+int md_view_mount_vacant(const struct md_view_mount *entries,unsigned count,unsigned first) {
+    for (unsigned i=first;i<count;++i)
         if (!entries[i].id && entries[i].generation<UINT64_MAX) return (int)i;
-    if (*count>=MD_FS_MOUNTS_MAX) return -ENOSPC;
-    unsigned i=(*count)++;
-    entries[i]=(struct md_view_mount){0}; return (int)i;
+    unsigned slot=first>count ? first : count;
+    return slot<MD_FS_MOUNTS_MAX ? (int)slot : -ENOSPC;
 }
 int md_mount_topology_order(unsigned count, const unsigned *parents, unsigned *order) {
     if (count>MD_FS_MOUNTS_MAX+1 || (count && (!parents || !order))) return -EINVAL;
@@ -158,6 +164,58 @@ int md_mount_id_allocate(unsigned *out) {
         memory_order_relaxed,memory_order_relaxed));
     *out=next; return 0;
 }
+int md_view_ensure(struct md_filesystem *fs) {
+    if (fs->mounts) return 0;
+    fs->mounts=md_mount_namespace_new();
+    return fs->mounts ? 0 : -errno;
+}
+int md_fs_base_mount(struct md_filesystem *fs,int shared_memory,uint64_t *guest) {
+    int r=md_view_ensure(fs);
+    if (!r) *guest=shared_memory ? fs->mounts->shm_id : fs->mounts->base.id;
+    return r;
+}
+
+/* statx, fdinfo and both proc tables must observe the same assignment even
+ * after a table refresh. Native ID zero is never a valid lookup. */
+struct native_id { uint64_t native; unsigned guest; };
+struct md_mount_identity { unsigned count,capacity; struct native_id entries[]; };
+static struct native_id *native_slot(struct md_mount_identity *ids,uint64_t native) {
+    unsigned mask=ids->capacity-1;
+    unsigned at=md_mount_key_hash(0,0,native)&mask;
+    while (ids->entries[at].native && ids->entries[at].native!=native) at=(at+1)&mask;
+    return &ids->entries[at];
+}
+int md_fs_native_mount(struct md_filesystem *fs,uint64_t native,uint64_t *guest) {
+    if (!native) return -EINVAL;
+    int r=md_view_ensure(fs);
+    if (r) return r;
+    struct md_mount_identity *ids=fs->mounts->native_ids;
+    struct native_id *slot=ids ? native_slot(ids,native) : NULL;
+    if (slot && slot->native) { *guest=slot->guest; return 0; }
+    if (ids && ids->count==MD_FS_MOUNTS_MAX) return -ENOSPC;
+    if (!ids || ids->count==ids->capacity/2) {
+        unsigned capacity=ids ? 2*ids->capacity : 16;
+        struct md_mount_identity *next=calloc(1,sizeof(*next)+capacity*sizeof(*slot));
+        if (!next) return -ENOMEM;
+        next->capacity=capacity;
+        if (ids) {
+            for (unsigned i=0;i<ids->capacity;++i) {
+                struct native_id entry=ids->entries[i];
+                if (entry.native) *native_slot(next,entry.native)=entry;
+            }
+            next->count=ids->count;
+            free(ids);
+        }
+        fs->mounts->native_ids=ids=next;
+        slot=native_slot(ids,native);
+    }
+    r=md_mount_id_allocate(&slot->guest);
+    if (r) return r;
+    slot->native=native;
+    ++ids->count;
+    *guest=slot->guest;
+    return 0;
+}
 struct md_mount_namespace *md_mount_namespace_new(void) {
     struct md_mount_namespace *n=calloc(1,sizeof(*n));
     if (n) {
@@ -190,7 +248,7 @@ void md_mount_namespace_set_owner(struct md_mount_namespace *n, struct md_user_n
 }
 int md_mount_namespace_lock_inherited(struct md_mount_namespace *n) {
     struct md_mount_members members={0};
-    int error=md_mount_family_capture(n,&members);
+    int error=0;
     unsigned count=n->tree ? n->tree->count : 0;
     for (unsigned i=0;!error && i<=count;++i) {
         struct md_view_mount *m=md_view_mount_node(n,i);
@@ -198,7 +256,7 @@ int md_mount_namespace_lock_inherited(struct md_mount_namespace *n) {
         m->locked=1; error=md_mount_policy_lock(&m->policy);
         if (!error && m->links.shared) {
             struct md_mount_links links={0};
-            error=md_mount_links_change(&members,&m->links,MS_SLAVE,&links);
+            error=md_mount_links_change(n,&members,&m->links,MS_SLAVE,&links);
             if (!error) { md_mount_links_release(&m->links); m->links=links; }
         }
     }
@@ -310,14 +368,6 @@ int md_view_mount_check_transport(struct md_view_mount *m,const struct md_view_m
     m->transport=r==MD_RIGHTS_TRANSFERABLE ? MD_MOUNT_TRANSFERABLE : MD_MOUNT_LOCAL;
     return r==MD_RIGHTS_TRANSFERABLE ? 0 : -EOPNOTSUPP;
 }
-int md_view_mount_admit(struct md_view_mount *m,const struct stat *source) {
-    if (!m->generation) return -EOVERFLOW;
-    if (source) m->native=*source;
-    else if (fstat(md_mount_fd(m->source),&m->native)) return -errno;
-    if (m->target && m->source==m->target) m->guest=m->native;
-    else if (fstat(md_mount_fd(m->target),&m->guest)) return -errno;
-    return md_mount_id_allocate(&m->id);
-}
 int md_view_mount_clone(struct md_view_mount *out,const struct md_view_mount *source,
         struct md_view_mount *parent,uint64_t generation) {
     *out=(struct md_view_mount){.generation=generation,
@@ -336,8 +386,8 @@ int md_view_mount_clone(struct md_view_mount *out,const struct md_view_mount *so
     atomic_init(&out->anchors,0);
     return generation ? md_mount_id_allocate(&out->id) : -EOVERFLOW;
 }
-void md_view_mount_forget(struct md_fs_mounts *tree, struct md_view_mount *mount) {
-    tree->lookup.valid=0;
+static void forget_objects(struct md_fs_mounts *tree,struct md_view_mount *mount) {
+    if (!tree->objects) return;
     for (unsigned i=0;i<MD_VIEW_BUCKETS;++i) {
         struct md_view_object **p=&tree->by_id[i];
         while (*p) {
@@ -353,6 +403,10 @@ void md_view_mount_forget(struct md_fs_mounts *tree, struct md_view_mount *mount
             close(old->fd); free(old); --tree->objects;
         }
     }
+}
+void md_view_mount_forget(struct md_fs_mounts *tree, struct md_view_mount *mount) {
+    tree->lookup.valid=0;
+    forget_objects(tree,mount);
     md_view_mount_close(mount);
 }
 void md_mount_namespace_release(struct md_mount_namespace *n) {
@@ -360,7 +414,7 @@ void md_mount_namespace_release(struct md_mount_namespace *n) {
     md_mount_family_leave(n);
     struct md_fs_mounts *m=n->tree;
     if (m) {
-        for (unsigned i=0;i<MD_VIEW_BUCKETS;++i) {
+        if (m->objects) for (unsigned i=0;i<MD_VIEW_BUCKETS;++i) {
             struct md_view_object *p=m->table[i];
             while (p) { struct md_view_object *next=p->next; close(p->fd); free(p); p=next; }
         }

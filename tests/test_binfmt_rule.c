@@ -20,6 +20,10 @@ int main(void) {
     assert(md_binfmt_rule_matches(&r,"/a.b/c.exe",NULL,0));
     assert(!md_binfmt_rule_matches(&r,"/a.exe/c",NULL,0));
     assert(!md_binfmt_rule_matches(&r,"/a.EXE",NULL,0));
+    const char expected[]="disabled\ninterpreter /bin/loader\nflags: OC\nextension .exe\n";
+    assert(md_binfmt_rule_format(&r,0,output,sizeof(expected)-1)==-ENOSPC);
+    assert(md_binfmt_rule_format(&r,0,output,sizeof(expected))==(int)sizeof(expected)-1);
+    assert(!strcmp(output,expected));
     const char *bad[]={"",":a:M:256:a::/bin/x:",":a:M:255:ab::/bin/x:",
         ":a:M:-1:a::/bin/x:",":a:M:99999999999:a::/bin/x:",":a:M::a:ab:/bin/x:",
         ":a:M::::/bin/x:",":a:M::\\xg0::/bin/x:",":a:M::\\x0::/bin/x:",

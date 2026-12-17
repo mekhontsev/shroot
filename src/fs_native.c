@@ -6,12 +6,15 @@
 #include "inode_internal.h"
 #include "inode_lifetime.h"
 #include "proc_paths.h"
+#include "path_cursor.h"
+#include "operation_result.h"
 #include "procfs_view.h"
 #include "linux_abi.h"
 #include <linux/magic.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
+#include <stdlib.h>
 #include "pinned_mount.h"
 #include <string.h>
 #include <sys/prctl.h>
@@ -116,9 +119,148 @@ void md_fs_native_descriptor(struct md_filesystem *fs,const struct md_fs_request
     }
 }
 
+/* Only a busy descriptor table suspends a proc lookup. Keep the resolved
+ * link, not the original pathname: its parent can be renamed while queued. */
+struct md_socket_path_wait {
+    struct md_fd_order files;
+    uint64_t generation;
+    char path[];
+};
+int md_fs_socket_ready(const struct md_socket_path_wait *wait) {
+    return md_fd_order_state(&wait->files)==MD_RESOURCE_ORDER_READY;
+}
+void md_fs_socket_cancel(struct md_socket_path_wait *wait) {
+    if (!wait) return;
+    md_fd_order_release(&wait->files);
+    free(wait);
+}
+static int socket_slot(const struct md_task_snapshot *target,struct md_resource_wakeup *wake,
+        const char *path,struct md_socket_path_wait **pending,struct md_fd_order *turn) {
+    if (*pending) {
+        if (target->generation!=(*pending)->generation || target->files!=(*pending)->files.table) return -ESTALE;
+        int error=md_fd_order_move(&(*pending)->files,turn);
+        return error ? error : md_fd_order_start(turn);
+    }
+    int ready=md_fd_order_begin(target->files,turn,wake);
+    if (ready) return ready<0 ? ready : md_fd_order_start(turn);
+    size_t bytes=strlen(path)+1;
+    struct md_socket_path_wait *wait=calloc(1,sizeof(*wait)+bytes);
+    if (!wait) return -ENOMEM;
+    int error=md_fd_order_move(turn,&wait->files);
+    if (error) { free(wait); return error; }
+    wait->generation=target->generation;
+    memcpy(wait->path,path,bytes);
+    *pending=wait;
+    return MD_OPERATION_PENDING;
+}
+
+static int socket_operand(struct md_fs_context *context,const struct md_task_snapshot *target,
+        const struct md_proc_path *ref,char *path,struct md_fs_anchor **origin,int *pin,
+        struct md_socket_path_wait **pending) {
+    const struct md_task_snapshot *actor=&context->task;
+    enum md_proc_kind kind=md_proc_target_kind(ref);
+    int local=target->tgid==actor->tgid && (ref->kind==kind ||
+        md_proc_path_for(path,target->tid,target->tgid).kind==kind);
+    int error=0;
+    struct md_fd_order turn={0};
+    if (md_domain_restricted(target->fs)) error=md_domain_path_error(target->fs);
+    else if (target->tgid!=actor->tgid
+            && !md_process_may_inspect(&actor->identity,&target->identity,1,target->access)) error=-EACCES;
+    else if (kind==MD_PROC_FD && (target->files || *pending)) {
+        error=socket_slot(target,context->filesystem->wakeup,path,pending,&turn);
+        if (!error) {
+            struct md_fd_native slot;
+            if (md_fd_origins_native(&turn,ref->descriptor,&slot)) *origin=md_fs_anchor_retain(slot.origin);
+            else { *origin=md_fd_origins_get(target->files,ref->descriptor,NULL); local=0; }
+        }
+    }
+    /* A foreign proc lookup still requires kernel access. Validate the pin
+     * against the captured mount under the same descriptor-table turn. */
+    if (!error && (!local || (kind==MD_PROC_FD && md_fs_anchor_fd(*origin)<0)
+            || (kind==MD_PROC_CWD && !target->cwd))) {
+        path[ref->anchor_length]=0;
+        *pin=open(path,O_PATH|O_CLOEXEC);
+        if (*pin<0) error=-errno;
+        else if (*origin) error=md_fs_anchor_check_fd(*origin,*pin);
+    }
+    int released=md_fd_order_release(&turn);
+    if (!error && kind!=MD_PROC_FD) {
+        if (kind==MD_PROC_ROOT) error=md_fs_context_root(context,target,origin);
+        else *origin=md_fs_anchor_retain(target->cwd);
+    }
+    return error ? error : released;
+}
+
+static __attribute__((noinline)) void socket_link(struct md_fs_context *context,struct md_fs_request *q,
+        struct md_fs_result *out,const struct md_fs_output *output,struct md_socket_path_wait **pending) {
+    const struct md_task_snapshot *actor=&context->task;
+    char *path=*pending ? (*pending)->path : output->data;
+    struct md_proc_path ref=md_proc_path_for(path,actor->tid,actor->tgid);
+    enum md_proc_kind kind=md_proc_target_kind(&ref);
+    *out=(struct md_fs_result){.fd=-1};
+    if (!md_proc_path_anchor(kind)) goto native;
+    /* Resolve only the suffix in the selected mount. Walking a physical
+     * directory or using an inode-store carrier as a socket loses its name. */
+    const char *tail=md_path_relative_tail(ref.tail);
+    char suffix[PATH_MAX];
+    size_t n=strnlen(tail,sizeof(suffix));
+    if (n==sizeof(suffix)) { out->error=-ENAMETOOLONG; return; }
+    struct md_task_snapshot peer;
+    const struct md_task_snapshot *target=actor;
+    if (ref.process!=actor->tid) {
+        out->error=md_task_registry_probe(context->filesystem->tasks,ref.process,0,&peer);
+        /* Only an initial lookup outside the registry may select a native
+         * task. Never fall back after waiting for a particular file table. */
+        if (out->error==-ESRCH && !*pending) goto native;
+        if (out->error) return;
+        target=&peer;
+    }
+    int pin=-1;
+    struct md_fs_anchor *origin=NULL;
+    memcpy(suffix,tail,n+1);
+    out->error=socket_operand(context,target,&ref,path,&origin,&pin,pending);
+    if (target==&peer) md_task_snapshot_release(&peer);
+    if (!out->error) {
+        q->origin[0]=origin;
+        q->directory[0]=md_fs_anchor_fd(origin);
+        if (q->directory[0]<0) q->directory[0]=pin;
+        q->path[0]=*suffix ? suffix : NULL;
+        md_fs_context_execute(context,q,out,output);
+        if (out->host_path) out->error=-ELOOP;
+        else if (out->error==-EXDEV && pin>=0 && !origin) {
+            out->fd=*suffix ? openat(pin,suffix,O_PATH|O_CLOEXEC) : pin;
+            if (!*suffix) pin=-1;
+            out->error=out->fd<0 ? -errno : 0;
+        }
+    }
+    if (pin>=0) close(pin);
+    md_fs_anchor_release(origin);
+    return;
+native:
+    out->fd=open(path,O_PATH|O_CLOEXEC);
+    out->error=out->fd<0 ? -errno : 0;
+}
+
+void md_fs_socket_destination(struct md_fs_context *context,const char *path,
+        struct md_fs_result *out,char *resolved,size_t capacity,struct md_socket_path_wait **pending) {
+    const struct md_task_snapshot *actor=&context->task;
+    struct md_fs_request q={.operation=MD_FS_SOCKET_ADDRESS,.flags=MD_FS_SOCKET_PIN,
+        .actor=context->actor,.peer=context->peer,.path={path,NULL},.origin={actor->cwd,NULL},
+        .directory={actor->cwd ? md_fs_anchor_fd(actor->cwd) : AT_FDCWD,-1}};
+    struct md_fs_output output={.data=resolved,.capacity=capacity};
+    if (!*pending) {
+        md_fs_context_execute(context,&q,out,&output);
+        if (out->error || !out->host_path) return;
+    }
+    socket_link(context,&q,out,&output,pending);
+    if (*pending && out->error!=MD_OPERATION_PENDING) {
+        md_fs_socket_cancel(*pending); *pending=NULL;
+    }
+}
+
 struct proc_target {
     struct md_fs_anchor *origin;
-    int reuse, fd, caller_slot;
+    int reuse, fd, caller_slot, object_link;
 };
 
 static int task_relative(struct md_filesystem *fs, const char *path,
@@ -146,7 +288,8 @@ static int task_relative(struct md_filesystem *fs, const char *path,
          * check. Protected owners retain observation from the caller. */
         relative=task.tgid==getpid() && prctl(PR_GET_DUMPABLE)!=1;
     }
-    enum md_proc_kind kind=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
+    enum md_proc_kind kind=md_proc_target_kind(&ref);
+    target->object_link=md_proc_object_link(kind) && ref.tail && !*ref.tail;
     if (!error && task.files && kind==MD_PROC_FD && ref.tail && !*ref.tail
             && (q->operation==MD_FS_STAT || q->operation==MD_FS_READLINK)
         && (task.tgid==fs->actor->tgid || (!md_domain_restricted(fs->actor->fs)
@@ -179,13 +322,6 @@ static int task_relative(struct md_filesystem *fs, const char *path,
     return relative;
 }
 
-static int object_link(struct md_filesystem *fs, const char *path) {
-    struct md_proc_path ref=md_proc_path_for(path,fs->actor->tid,fs->actor->tgid);
-    enum md_proc_kind kind=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
-    return (kind==MD_PROC_FD || kind==MD_PROC_CWD || kind==MD_PROC_ROOT || kind==MD_PROC_EXE)
-        && ref.tail && !*ref.tail;
-}
-
 static int follow_target(struct md_filesystem *fs,struct proc_target *target,const char *path,
         struct stat *metadata) {
     const struct md_fs_anchor *origin=target->origin;
@@ -213,7 +349,7 @@ static void native_link(struct md_filesystem *fs, const char *path, int fd, mode
     char text[PATH_MAX];
     ssize_t n=readlinkat(fd,"",text,sizeof(text));
     if (n<0) { out->error=errno==ENOENT && !S_ISLNK(mode) ? -EINVAL : -errno; return; }
-    if (n && text[0]=='/' && object_link(fs,path)) {
+    if (n && text[0]=='/' && target->object_link) {
         /* A native process may hold an object also visible through this guest's
          * bind/store. Preserve that logical name, as the task-affine adapter
          * does; socket/pipe identities need no target open or namespace query. */
@@ -275,7 +411,7 @@ void md_fs_native_boundary(struct md_filesystem *fs, const struct md_inode_bound
                 if (boundary->proc_link_mount) md_fs_info_mount(&out->info,boundary->proc_link_mount,0);
                 else if (!boundary->proc_namespace) mount_error=native_mount_info(fs,fd,q->mode,&out->info);
             }
-        } else if (object_link(fs,boundary->path)) {
+        } else if (target.object_link) {
             out->error=follow_target(fs,&target,boundary->path,&st);
             if (!out->error && target.fd<0) {
                 /* If exceptional metadata needs the live descriptor, the
@@ -301,7 +437,7 @@ void md_fs_native_boundary(struct md_filesystem *fs, const struct md_inode_bound
          * They retain their provider; regular observations cannot block it. */
         int result=output && output->caller_open
             ? md_open_caller_pin(fd,st.st_mode,&out->open_completion)
-            : md_reopen_file(fd,q->flags|O_CLOEXEC,&out->open_completion);
+            : md_reopen_file(fd,q->flags|O_CLOEXEC,&st,&out->open_completion);
         out->error=result<0 ? result : 0;
         if (result>=0) { out->fd=result; md_view_capture_open(fs,NULL,NULL,out,output,q->flags); }
     }
@@ -315,8 +451,7 @@ finished:
     if (!target.reuse && target.fd>=0) close(target.fd);
     md_fs_anchor_release(target.origin);
     if (order.table) {
-        int error=md_fd_order_cancel(&order);
-        if (error==1) error=md_fd_order_complete(&order);
+        int error=md_fd_order_release(&order);
         if (error) out->error=error;
     }
 }

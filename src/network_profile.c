@@ -20,6 +20,8 @@ static int decimal(const char **at,unsigned limit,unsigned *out) {
 static int address(const char **at,uint32_t *out) {
     unsigned char *bytes=(void *)out;
     for (unsigned i=0;i<4;++i) {
+        /* Resolver literals are passed on verbatim. Exclude ambiguous octal spellings. */
+        if (**at=='0' && (*at)[1]>='0' && (*at)[1]<='9') return -EINVAL;
         unsigned value=0;
         int error=decimal(at,255,&value);
         if (error) return error;
@@ -77,7 +79,7 @@ int md_network_profile_option(const char *option) {
         || equal(option,"--subnet") || equal(option,"--ip") || equal(option,"--ip6") || equal(option,"--gateway");
 }
 static int subnet(const char *text,struct md_ip_address *ip,unsigned *prefix) {
-    char literal[46]; unsigned size=0;
+    char literal[INET6_ADDRSTRLEN]; unsigned size=0;
     while (*text && *text!='/' && size<sizeof(literal)-1) literal[size++]=*text++;
     literal[size]=0;
     if (*text++!='/') return -EINVAL;
@@ -90,6 +92,12 @@ static int unicast(struct md_ip_address ip) {
     return !md_ip_unspecified(ip) && !md_ip_is_loopback(ip) && !md_ip_multicast(ip)
         && !md_ip_linklocal(ip) && (ip.family==AF_INET ? ip.bytes[0] && ip.bytes[0]<224
             : !IN6_IS_ADDR_V4MAPPED(&ip.v6));
+}
+int md_network_profile_nameserver(const char *text,struct md_ip_address *ip) {
+    int error=md_network_profile_ip(text,ip);
+    if (error) return error;
+    *ip=md_ip_unmap(*ip);
+    return unicast(*ip) ? 0 : -EADDRNOTAVAIL;
 }
 static struct md_ip_address next_address(struct md_ip_address ip) {
     for (unsigned i=md_ip_size(ip);i && !++ip.bytes[i-1];--i) {}
@@ -141,12 +149,14 @@ static int publication(const char *text,struct md_network_public_port *port) {
     *port=(struct md_network_public_port){.address={.family=AF_INET},.protocol=6,.argument=text};
     int error=0;
     if (*p=='[') {
-        char ip[46]; unsigned size=0; ++p;
+        char ip[INET6_ADDRSTRLEN]; unsigned size=0; ++p;
         while (*p && *p!=']' && size<sizeof(ip)-1) ip[size++]=*p++;
         ip[size]=0;
         if (*p++!=']' || *p++!=':') return -EINVAL;
         error=md_network_profile_ip(ip,&port->address);
         if (error || port->address.family!=AF_INET6) return -EINVAL;
+        /* Published IPv6 listeners are IPV6_V6ONLY. */
+        if (IN6_IS_ADDR_V4MAPPED(&port->address.v6)) return -EADDRNOTAVAIL;
     } else {
         unsigned separators=0;
         for (const char *c=text;*c;++c) if (*c==':') ++separators;
@@ -189,13 +199,13 @@ int md_network_profile_add(struct md_network_profile *p,const char *option,const
     }
     if (equal(option,"--dns")) {
         struct md_ip_address ip;
-        int error=md_network_profile_ip(value,&ip);
+        int error=md_network_profile_nameserver(value,&ip);
         if (error) return error;
-        if (md_ip_unspecified(ip) || md_ip_is_loopback(ip) || md_ip_multicast(ip) || md_ip_linklocal(ip)
-                || (ip.family==AF_INET && (!ip.bytes[0] || ip.bytes[0]>=224))) return -EADDRNOTAVAIL;
         if (p->dns_count==MD_NETWORK_DNS_MAX) return -E2BIG;
         for (unsigned i=0;i<p->dns_count;++i) {
-            struct md_ip_address prior; md_network_profile_ip(p->dns[i],&prior);
+            struct md_ip_address prior;
+            error=md_network_profile_nameserver(p->dns[i],&prior);
+            if (error) return error;
             if (md_ip_equal(ip,prior)) return -EEXIST;
         }
         p->dns[p->dns_count++]=value; return 0;

@@ -150,8 +150,8 @@ static enum md_entry_outcome resume_native(struct md_entry_client *client,struct
     if (!atomic_load_explicit(&c->awake,memory_order_seq_cst)) wake_listener();
     return progress(client,call,0);
 }
-static void native_effect(void *context) {
-    struct md_entry_native *native=context,*frame_native=NULL;
+static void run_native(struct md_entry_native *native,const struct md_entry_channel *control) {
+    struct md_entry_native *frame_native=NULL;
     uintptr_t sp;
     __asm__ volatile("mov %0, sp" : "=r"(sp));
     uintptr_t frames=md_svc_runtime.frames;
@@ -166,14 +166,27 @@ static void native_effect(void *context) {
             /* A nonblocking probe must still produce its admitted result:
              * cancelling it on an already deferred signal can make its owner
              * repeat the same probe without ever reaching signal delivery. */
-            if (md_execution_native_context(native->number,native->args)==MD_CONTEXT_WAIT
-                    && __atomic_load_n((uint64_t *)(frame+MD_SVC_DIRECT_PENDING),__ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n((uint64_t *)(frame+MD_SVC_DIRECT_PENDING),__ATOMIC_ACQUIRE)
+                    && (control ? control->native_interruptible
+                        : md_execution_native_context(native->number,native->args)==MD_CONTEXT_WAIT)) {
                 md_native_cancel_ready(native);
             }
         }
     }
     md_cooperative_native(native);
     if (frame_native) atomic_store_explicit(&frame_native->state,MD_NATIVE_EMPTY,memory_order_release);
+}
+static void native_effect(void *context) {
+    run_native(context,NULL);
+}
+static void control_effect(void *context) {
+    struct md_entry_channel *c=context;
+    run_native(&c->native,c);
+}
+long md_guest_native_record(struct md_entry_native *native) {
+    md_native_offer(native,0);
+    native_effect(native);
+    return native->result;
 }
 enum { POLICY_FALLBACK, POLICY_ALLOW, POLICY_RESULT };
 static int admit(const struct md_entry_channel *c,long number,const uint64_t *args,
@@ -213,9 +226,13 @@ static int native_memory(struct md_entry_client *client,long tid,long number,con
 static enum md_entry_outcome offer_native(struct md_entry_client *client,struct md_entry_call *call) {
     struct md_entry_channel *c=continuation(client,call);
     if (!c) return finish(client,call,MD_ENTRY_UNKNOWN);
-    if (!(call->continuation[CONT_FLAGS]>>CALL_KIND_SHIFT) && md_entry_open(call->number))
-        c->native.args[1]=(uintptr_t)c->native_path;
-    call->effect=native_effect; call->effect_context=&c->native; call->next=resume_native;
+    if (call->continuation[CONT_FLAGS]>>CALL_KIND_SHIFT) {
+        call->effect=control_effect; call->effect_context=c;
+    } else {
+        if (md_entry_open(call->number)) c->native.args[1]=(uintptr_t)c->native_path;
+        call->effect=native_effect; call->effect_context=&c->native;
+    }
+    call->next=resume_native;
     return MD_ENTRY_NATIVE_EFFECT;
 }
 static int resident_client(struct md_entry_client *client) {
@@ -351,7 +368,9 @@ static enum md_entry_outcome invoke_identified(struct md_entry_client *client,lo
          * and unconditional errors from our own interception contract. */
         uint32_t decision;
         if (original_route(c,call,&decision)) goto kernel;
-        if (decision==SECCOMP_RET_ALLOW) {
+        if (decision==SECCOMP_RET_ALLOW
+                || (decision==(SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH) && tid>0
+                    && md_fd_view_native_poll(&c->descriptor,call->number,call->args))) {
             if (c->route_statistics) atomic_fetch_add_explicit(&c->local_native,1,memory_order_relaxed);
             outcome=tid>0 ? admitted_kernel_call(c,call) : kernel_call(call); goto done;
         }

@@ -5,6 +5,8 @@
 #include "kmsg_device.h"
 #include "network_tun.h"
 #include "render_device.h"
+#include "private_tree.h"
+#include "path_number.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
@@ -15,8 +17,18 @@
 #include <string.h>
 #include <unistd.h>
 
-struct node { struct node *next; struct stat identity; struct md_control_file file; };
-struct registry { atomic_uint references; pthread_mutex_t lock; struct node *nodes; int local; };
+struct node { struct node *next; dev_t device; ino_t inode; struct md_control_file file; };
+enum portability { PREPARING, PORTABLE, LOCAL };
+struct registry { atomic_uint references; pthread_mutex_t lock; struct node *nodes; enum portability mode; };
+static const struct device_template {
+    const char *path;
+    int (*create)(struct md_control_file *);
+    int required;
+} templates[]={
+    {"fuse",md_fuse_device_node,1},
+    {"net/tun",md_tun_device_node,0},
+    {"kmsg",md_kmsg_device_node,0}
+};
 static void *retain(void *context) {
     struct registry *r=context; atomic_fetch_add_explicit(&r->references,1,memory_order_relaxed); return r;
 }
@@ -28,26 +40,36 @@ static void release(void *context) {
     }
     pthread_mutex_destroy(&r->lock); free(r);
 }
-static struct node **find(struct registry *r,const struct stat *st) {
+static struct node **find(struct registry *r,dev_t device,ino_t inode) {
     struct node **p=&r->nodes;
-    while (*p && ((*p)->identity.st_dev!=st->st_dev || (*p)->identity.st_ino!=st->st_ino)) p=&(*p)->next;
+    while (*p && ((*p)->device!=device || (*p)->inode!=inode)) p=&(*p)->next;
     return p;
 }
-static int control(void *context,int fd,struct md_control_file *out) {
-    struct registry *r=context; struct stat st;
-    if (fstat(fd,&st)) return -errno;
+static int lookup(struct registry *r,dev_t device,ino_t inode,struct md_control_file *out) {
     pthread_mutex_lock(&r->lock);
-    struct node *n=*find(r,&st);
+    struct node *n=*find(r,device,inode);
     if (n) *out=md_control_file_retain(n->file);
-    pthread_mutex_unlock(&r->lock); return n ? 1 : 0;
+    int found=n!=NULL;
+    pthread_mutex_unlock(&r->lock); return found;
 }
-static const struct md_provider_tree_ops operations={.retain=retain,.release=release,.control=control,.filesystem=TMPFS_MAGIC};
-static struct registry *registry_new(int local) {
+static int control(void *context,const struct stat *st,struct md_control_file *out) {
+    return S_ISREG(st->st_mode) ? lookup(context,st->st_dev,st->st_ino,out) : 0;
+}
+static int entry(void *context,dev_t device,ino_t inode,struct stat *out) {
+    struct md_control_file file;
+    if (!lookup(context,device,inode,&file)) return 0;
+    int error=file.ops->stat(file.context,out);
+    md_control_file_release(file);
+    return error ? error : 1;
+}
+static const struct md_provider_tree_ops operations={.retain=retain,.release=release,
+    .control=control,.entry=entry,.filesystem=TMPFS_MAGIC};
+static struct registry *registry_new(enum portability mode) {
     struct registry *r=calloc(1,sizeof(*r)); if (!r) return NULL;
     atomic_init(&r->references,1);
     int error=pthread_mutex_init(&r->lock,NULL);
     if (error) { free(r); errno=error; return NULL; }
-    r->local=local; return r;
+    r->mode=mode; return r;
 }
 int md_device_tree_layout(int upper) {
     /* devtmpfs itself supplies no fd aliases. Both guest projections must
@@ -60,7 +82,7 @@ int md_device_tree_layout(int upper) {
     return 0;
 }
 struct md_provider_tree *md_device_tree_new(int parent,int hide_native_input) {
-    struct registry *r=registry_new(hide_native_input); if (!r) return NULL;
+    struct registry *r=registry_new(hide_native_input ? LOCAL : PREPARING); if (!r) return NULL;
     int error;
     int lower=open("/dev",O_PATH|O_DIRECTORY|O_CLOEXEC);
     if (lower<0) { error=errno; release(r); errno=error; return NULL; }
@@ -80,47 +102,52 @@ int md_device_tree_portable(const struct md_provider_tree *tree) {
     struct registry *r=md_provider_tree_context((struct md_provider_tree *)tree,&operations);
     if (!r) return 0;
     pthread_mutex_lock(&r->lock);
-    int portable=!r->local && r->nodes;
+    int portable=r->mode==PORTABLE;
     pthread_mutex_unlock(&r->lock); return portable;
 }
-static int import_node(struct registry *r,int upper,const char *path,unsigned render,int required) {
+static void install(struct registry *r,struct node *n,const struct stat *identity) {
+    n->device=identity->st_dev; n->inode=identity->st_ino;
+    n->next=r->nodes; r->nodes=n;
+}
+static int import_node(struct registry *r,int dir,const char *name,const struct device_template *device,unsigned render) {
     struct stat identity;
-    if(fstatat(upper,path,&identity,AT_SYMLINK_NOFOLLOW)) return !required && errno==ENOENT ? 0 : -errno;
-    if(!S_ISREG(identity.st_mode)) return -EPROTO;
-    struct node *n=calloc(1,sizeof(*n)); if(!n) return -ENOMEM;
-    n->identity=identity;
-    int error=render ? md_render_device_restore(render,&n->file)
-        : !strcmp(path,"fuse") ? md_fuse_device_node(&n->file)
-        : !strcmp(path,"kmsg") ? md_kmsg_device_node(&n->file) : md_tun_device_node(&n->file);
-    if(error) { free(n); return error; }
-    n->next=r->nodes; r->nodes=n; return 0;
+    if (fstatat(dir,name,&identity,AT_SYMLINK_NOFOLLOW))
+        return device && !device->required && errno==ENOENT ? 0 : -errno;
+    if (!S_ISREG(identity.st_mode)) return -EPROTO;
+    struct node *n=calloc(1,sizeof(*n)); if (!n) return -ENOMEM;
+    int error=device ? device->create(&n->file) : md_render_device_restore(render,&n->file);
+    if (error) { free(n); return error; }
+    install(r,n,&identity); return 0;
+}
+static int import_render(int dir,const char *name,void *context) {
+    if (strncmp(name,"renderD",7)) return 0;
+    int minor=md_path_number(name+7,NULL);
+    return minor<=0 ? -EPROTO : import_node(context,dir,name,NULL,(unsigned)minor);
 }
 struct md_provider_tree *md_device_tree_import(int upper) {
-    struct registry *r=registry_new(0); if (!r) return NULL;
-    int error=import_node(r,upper,"fuse",0,1);
-    if (!error) error=import_node(r,upper,"kmsg",0,0);
-    const char *directories[]={"net","dri"};
-    for(unsigned d=0;!error && d<2;++d) {
-        struct stat directory;
-        if(fstatat(upper,directories[d],&directory,AT_SYMLINK_NOFOLLOW)) {
-            if(errno!=ENOENT) error=-errno;
-            continue;
-        }
-        if(!S_ISDIR(directory.st_mode)) { error=-EPROTO; break; }
-        if(!d) error=import_node(r,upper,"net/tun",0,0);
-        else for(unsigned minor=128;!error && minor<=191;++minor) {
-            char path[32]; snprintf(path,sizeof(path),"dri/renderD%u",minor);
-            error=import_node(r,upper,path,minor,0);
-        }
-    }
-    int lower=error ? -1 : open("/dev",O_PATH|O_DIRECTORY|O_CLOEXEC);
-    if (!error && lower<0) error=-errno;
-    struct md_provider_tree *tree=error ? NULL : md_provider_tree_import_context(upper,lower,&operations,r);
-    if (!error && !tree) error=-errno;
+    struct registry *r=registry_new(PORTABLE); if (!r) return NULL;
+    int lower=open("/dev",O_PATH|O_DIRECTORY|O_CLOEXEC);
+    struct md_provider_tree *tree=lower<0 ? NULL : md_provider_tree_import_context(upper,lower,&operations,r);
+    int error=tree ? 0 : -errno;
     if (lower>=0) close(lower);
-    release(r); if (error) errno=-error; return tree;
+    if (!error) {
+        struct stat st;
+        if (!fstatat(upper,"net",&st,AT_SYMLINK_NOFOLLOW)) {
+            if (!S_ISDIR(st.st_mode)) error=-EPROTO;
+        } else if (errno!=ENOENT) error=-errno;
+    }
+    for (unsigned i=0;!error && i<sizeof(templates)/sizeof(*templates);++i)
+        error=import_node(r,upper,templates[i].path,&templates[i],0);
+    if (!error) {
+        int dir=openat(upper,"dri",O_DIRECTORY|O_PATH|O_NOFOLLOW|O_CLOEXEC);
+        if (dir>=0) { error=md_directory_each(dir,import_render,r); close(dir); }
+        else if (errno!=ENOENT) error=errno==ENOTDIR ? -EPROTO : -errno;
+    }
+    release(r);
+    if (error) { md_provider_tree_release(tree); errno=-error; return NULL; }
+    return tree;
 }
-int md_device_tree_publish(struct md_provider_tree *tree,const char *path,struct md_control_file file) {
+static int publish(struct md_provider_tree *tree,const char *path,struct md_control_file file,int local) {
     struct registry *r=md_provider_tree_context(tree,&operations);
     if (!r || !file.ops || !path || !*path || *path=='/') return -EINVAL;
     struct node *n=calloc(1,sizeof(*n)); if (!n) return -ENOMEM;
@@ -128,23 +155,37 @@ int md_device_tree_publish(struct md_provider_tree *tree,const char *path,struct
     /* Keep the lock across carrier creation: lookup cannot observe an ordinary
      * file between publication of its name and its typed authority. */
     pthread_mutex_lock(&r->lock);
-    int fd=openat(md_provider_tree_root(tree),path,O_CREAT|O_EXCL|O_RDONLY|O_CLOEXEC|O_NOFOLLOW,0600);
-    int error=fd<0 ? -errno : fstat(fd,&n->identity) ? -errno : 0;
+    struct stat identity;
+    int error=md_private_carrier(md_provider_tree_root(tree),path,S_IFREG,NULL,&identity);
     if (!error) {
-        char render[32]; snprintf(render,sizeof(render),"dri/renderD%u",md_render_device_minor(file));
-        if (!((!strcmp(path,"fuse") && md_fuse_device_is_node(file))
-                || (!strcmp(path,"kmsg") && md_kmsg_device_is_node(file))
-                || (!strcmp(path,"net/tun") && md_tun_device_is_node(file))
-                || (!strcmp(path,render) && md_render_device_is_node(file)))) r->local=1;
-        n->next=r->nodes; r->nodes=n;
-    }
-    if (fd>=0) {
-        close(fd);
-        if (error) unlinkat(md_provider_tree_root(tree),path,0);
+        if (local) r->mode=LOCAL;
+        install(r,n,&identity);
     }
     pthread_mutex_unlock(&r->lock);
     if (error) { md_control_file_release(n->file); free(n); }
     return error;
+}
+int md_device_tree_populate(struct md_provider_tree *tree,struct md_control_file render) {
+    struct registry *r=md_provider_tree_context(tree,&operations);
+    if (!r || (render.ops && !md_render_device_is_node(render))) return -EINVAL;
+    for (unsigned i=0;i<sizeof(templates)/sizeof(*templates);++i) {
+        struct md_control_file file={0};
+        int error=templates[i].create(&file);
+        if (!error) error=publish(tree,templates[i].path,file,0);
+        md_control_file_release(file);
+        if (error) return error;
+    }
+    if (render.ops) {
+        char path[32]; snprintf(path,sizeof(path),"dri/renderD%u",md_render_device_minor(render));
+        if (mkdirat(md_provider_tree_root(tree),"dri",0755)) return -errno;
+        int error=publish(tree,path,render,0);
+        if (error) return error;
+    }
+    if (r->mode==PREPARING) r->mode=PORTABLE;
+    return 0;
+}
+int md_device_tree_publish(struct md_provider_tree *tree,const char *path,struct md_control_file file) {
+    return publish(tree,path,file,1);
 }
 int md_device_tree_remove(struct md_provider_tree *tree,const char *path) {
     struct registry *r=md_provider_tree_context(tree,&operations);
@@ -153,10 +194,10 @@ int md_device_tree_remove(struct md_provider_tree *tree,const char *path) {
     struct stat st; struct node *removed=NULL;
     int error=fstatat(md_provider_tree_root(tree),path,&st,AT_SYMLINK_NOFOLLOW) ? -errno : 0;
     if (!error) {
-        struct node **p=find(r,&st);
+        struct node **p=find(r,st.st_dev,st.st_ino);
         if (!*p) error=-EINVAL;
         else if (unlinkat(md_provider_tree_root(tree),path,0)) error=-errno;
-        else { removed=*p; *p=removed->next; }
+        else { removed=*p; *p=removed->next; r->mode=LOCAL; }
     }
     pthread_mutex_unlock(&r->lock);
     if (removed) { md_control_file_release(removed->file); free(removed); }

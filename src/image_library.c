@@ -13,15 +13,15 @@
 #include "image_launch.h"
 #include "inode_store.h"
 #include "storage_paths.h"
+#include "storage_database.h"
 #include "private_tree.h"
-#include <dirent.h>
+#include "host_random.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -41,12 +41,8 @@ static int uuid_valid(const char *id) {
 }
 static int uuid(char out[37]) {
     unsigned char data[16];
-    for (size_t n=0; n<sizeof(data);) {
-        ssize_t size=getrandom(data+n, sizeof(data)-n, 0);
-        if (size<0 && errno==EINTR) continue;
-        if (size<=0) return size<0 ? -errno : -EIO;
-        n+=(size_t)size;
-    }
+    int r=md_random_bytes(data,sizeof(data));
+    if (r) return r;
     data[6]=(data[6]&15)|64; data[8]=(data[8]&63)|128;
     size_t at=0;
     for (size_t i=0; i<sizeof(data); ++i) {
@@ -71,6 +67,7 @@ int md_library_lock(int root) {
     return fd;
 }
 static void close_library(struct md_library *lib) {
+    sqlite3_finalize(lib->read_record);
     if (lib->json) sqlite3_close(lib->json);
     if (lib->names>=0) close(lib->names);
     if (lib->lock>=0) close(lib->lock);
@@ -95,56 +92,46 @@ static int open_library(const char *path, int create, int locked, struct md_libr
     if (!r && sqlite3_open(":memory:",&lib->json)!=SQLITE_OK) r=-ENOMEM;
     return r;
 }
-int md_library_each(int directory, int (*visit)(int,const char *,void *), void *data) {
-    int scan=openat(directory,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-    if (scan<0) return -errno;
-    DIR *dir=fdopendir(scan);
-    if (!dir) { int r=-errno; close(scan); return r; }
-    int r=0;
-    while (!r) {
-        errno=0;
-        struct dirent *entry=readdir(dir);
-        if (!entry) { if (errno) r=-errno; break; }
-        if (!strcmp(entry->d_name,".") || !strcmp(entry->d_name,"..")) continue;
-        r=visit(directory,entry->d_name,data);
-    }
-    closedir(dir); return r;
-}
-int md_library_read(struct md_library *lib, const char *name, struct md_environment *out) {
+
+static int md_library_read(struct md_library *lib, const char *name, struct md_environment *out) {
     memset(out,0,sizeof(*out));
     if (!valid_name(name)) return -EINVAL;
     char file[70]; snprintf(file,sizeof(file),"%s.json",name);
-    int fd=openat(lib->names,file,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
-    if (fd<0) return -errno;
     char *text=NULL;
-    int r=md_image_read(fd,8*1024*1024,&text);
-    close(fd);
-    if (!r) r=md_json_validate(lib->json,text,strlen(text));
-    sqlite3_stmt *q=NULL;
-    if (!r) r=md_json_query(lib->json,text,
-        "SELECT json_type(?1,'$.format'), json_extract(?1,'$.format')",&q);
-    int version=0;
+    int r=md_json_read_at(lib->json,lib->names,file,&text);
+    if (r) return r;
+    /* Check JSON types before extracting. SQLite represents true as 1 and
+     * an extracted object as TEXT; neither is a valid catalog scalar. */
+    if (!lib->read_record) r=md_database_result(sqlite3_prepare_v2(lib->json,
+        "SELECT json_extract(?1,'$.format'),json_extract(?1,'$.name'),json_extract(?1,'$.id'),"
+        "json_extract(?1,'$.image'),json_extract(?1,'$.source'),json_extract(?1,'$.store'),"
+        "json_type(?1,'$.name')='text' AND json_type(?1,'$.id')='text' "
+        "AND json_type(?1,'$.image')='text' AND json_type(?1,'$.source')='text' "
+        "AND (json_extract(?1,'$.format')=1 OR json_type(?1,'$.store')='text') "
+        "WHERE json_type(?1,'$.format')='integer'",-1,&lib->read_record,NULL));
+    sqlite3_stmt *q=lib->read_record;
+    if (!r) r=md_database_result(sqlite3_bind_text(q,1,text,-1,SQLITE_STATIC));
     if (!r) {
-        if (sqlite3_step(q)!=SQLITE_ROW || sqlite3_column_type(q,0)!=SQLITE_TEXT
-                || strcmp((const char *)sqlite3_column_text(q,0),"integer")) r=-EINVAL;
+        int step=md_database_step(q);
+        if (step!=SQLITE_ROW) r=step<0 ? step : -EINVAL;
+    }
+    if (!r) {
+        sqlite3_int64 version=sqlite3_column_int64(q,0);
+        const char *record=(const char *)sqlite3_column_text(q,1);
+        const char *id=(const char *)sqlite3_column_text(q,2);
+        const char *image=(const char *)sqlite3_column_text(q,3);
+        const char *key=version==1 ? id : (const char *)sqlite3_column_text(q,5);
+        if (version!=1 && version!=2) r=-EPROTONOSUPPORT;
+        else if (!sqlite3_column_int(q,6) || !record || strcmp(record,name) || !uuid_valid(id)
+                || !uuid_valid(key) || !image || strlen(image)>=sizeof(out->image)
+                || (*image && (!strchr("abcdefghijklmnopqrstuvwxyz0123456789",*image)
+                    || strspn(image,"abcdefghijklmnopqrstuvwxyz0123456789-")!=strlen(image)))) r=-EINVAL;
         else {
-            sqlite3_int64 value=sqlite3_column_int64(q,1);
-            if (value!=1 && value!=2) r=-EPROTONOSUPPORT;
-            else version=(int)value;
+            strcpy(out->name,name); strcpy(out->id,id); strcpy(out->key,key); strcpy(out->image,image);
+            r=md_json_copy_text(q,4,&out->source);
         }
     }
-    sqlite3_finalize(q);
-    char *values[5]={0};
-    const char *fields[]={"$.name","$.id","$.image","$.source",version==1 ? "$.id" : "$.store"};
-    for (size_t i=0; !r && i<5; ++i) r=md_json_string(lib->json,text,fields[i],&values[i]);
-    if (!r && (strcmp(values[0],name) || !uuid_valid(values[1]) || !uuid_valid(values[4])
-            || strlen(values[2])>128 || (*values[2] && (!strchr("abcdefghijklmnopqrstuvwxyz0123456789",values[2][0])
-                || strspn(values[2],"abcdefghijklmnopqrstuvwxyz0123456789-")!=strlen(values[2]))))) r=-EINVAL;
-    if (!r) {
-        strcpy(out->name,name); strcpy(out->id,values[1]); strcpy(out->key,values[4]); strcpy(out->image,values[2]);
-        out->source=values[3]; values[3]=NULL;
-    }
-    for (size_t i=0; i<5; ++i) free(values[i]);
+    if (q) { sqlite3_reset(q); sqlite3_clear_bindings(q); }
     free(text); return r;
 }
 struct record_visit { struct md_library *lib; int (*visit)(struct md_library *,const struct md_environment *,void *); void *data; };
@@ -162,20 +149,27 @@ static int visit_record(int directory, const char *name, void *opaque) {
 }
 int md_library_records(struct md_library *lib, int (*visit)(struct md_library *,const struct md_environment *,void *), void *data) {
     struct record_visit state={lib,visit,data};
-    return md_library_each(lib->names,visit_record,&state);
+    return md_directory_each(lib->names,visit_record,&state);
 }
-static int record_json(struct md_library *lib, const struct md_environment *item, int stored, char **out) {
+static int bind_record(sqlite3_stmt *q,const struct md_environment *item,const char *store) {
+    const char *values[]={item->name,item->id,store,item->image,item->source};
+    for (int i=0;i<5;++i) {
+        int r=md_database_result(sqlite3_bind_text(q,i+1,values[i],-1,SQLITE_STATIC));
+        if (r) return r;
+    }
+    return 0;
+}
+static int record_json(struct md_library *lib,const struct md_environment *item,int stored,char **out) {
     *out=NULL;
     char path[PATH_MAX];
-    int r=md_library_path(lib,"instances",item->key,path);
+    int r=stored ? 0 : md_library_path(lib,"instances",item->key,path);
     sqlite3_stmt *q=NULL;
     const char *sql=stored ? "SELECT json_object('format',2,'name',?1,'id',?2,'store',?3,'image',?4,'source',?5)"
         : "SELECT json_object('name',?1,'id',?2,'store',?3,'image',?4,'source',?5)";
-    if (!r && sqlite3_prepare_v2(lib->json,sql,-1,&q,NULL)!=SQLITE_OK) r=-ENOMEM;
-    const char *values[]={item->name,item->id,stored ? item->key : path,item->image,item->source};
-    for (int i=0; !r && i<5; ++i) if (sqlite3_bind_text(q,i+1,values[i],-1,SQLITE_STATIC)!=SQLITE_OK) r=-ENOMEM;
+    if (!r) r=md_database_result(sqlite3_prepare_v2(lib->json,sql,-1,&q,NULL));
+    if (!r) r=bind_record(q,item,stored ? item->key : path);
     if (!r && sqlite3_step(q)!=SQLITE_ROW) r=-EIO;
-    if (!r && !(*out=strdup((const char *)sqlite3_column_text(q,0)))) r=-ENOMEM;
+    if (!r) r=md_json_copy_text(q,0,out);
     sqlite3_finalize(q); return r;
 }
 static int output_record(struct md_library *lib, const struct md_environment *item) {
@@ -184,23 +178,32 @@ static int output_record(struct md_library *lib, const struct md_environment *it
     if (!r && puts(json)==EOF) r=-EIO;
     free(json); return r;
 }
-static int collect_record(struct md_library *lib, const struct md_environment *item, void *opaque) {
-    (void)opaque;
-    char *json=NULL;
-    int r=record_json(lib,item,0,&json);
-    sqlite3_stmt *q=NULL;
-    if (!r) r=md_json_query(lib->json,json,"INSERT INTO records VALUES(json_extract(?1,'$.name'),?1)",&q);
-    if (!r && sqlite3_step(q)!=SQLITE_DONE) r=-EIO;
-    sqlite3_finalize(q); free(json); return r;
+static int collect_record(struct md_library *lib,const struct md_environment *item,void *opaque) {
+    sqlite3_stmt *q=opaque;
+    char path[PATH_MAX];
+    int r=md_library_path(lib,"instances",item->key,path);
+    if (!r) r=bind_record(q,item,path);
+    if (!r) r=md_database_result(sqlite3_step(q));
+    sqlite3_reset(q); sqlite3_clear_bindings(q);
+    return r;
 }
 static int list(struct md_library *lib) {
-    int r=sqlite3_exec(lib->json,"CREATE TABLE records(name TEXT PRIMARY KEY,record TEXT)",NULL,NULL,NULL)==SQLITE_OK ? 0 : -ENOMEM;
-    if (!r) r=md_library_records(lib,collect_record,NULL);
+    int r=md_database_result(sqlite3_exec(lib->json,
+        "CREATE TABLE records(name TEXT PRIMARY KEY,id,store,image,source) WITHOUT ROWID",NULL,NULL,NULL));
     sqlite3_stmt *q=NULL;
-    if (!r && sqlite3_prepare_v2(lib->json,
-            "SELECT json_group_array(json(record)) FROM (SELECT record FROM records ORDER BY name)",-1,&q,NULL)!=SQLITE_OK) r=-ENOMEM;
+    if (!r) r=md_database_result(sqlite3_prepare_v2(lib->json,
+        "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",-1,&q,NULL));
+    if (!r) r=md_library_records(lib,collect_record,q);
+    sqlite3_finalize(q); q=NULL;
+    if (!r) r=md_database_result(sqlite3_prepare_v2(lib->json,
+        "SELECT json_group_array(json_object('name',name,'id',id,'store',store,'image',image,'source',source)) "
+        "FROM (SELECT * FROM records ORDER BY name)",-1,&q,NULL));
     if (!r && sqlite3_step(q)!=SQLITE_ROW) r=-EIO;
-    if (!r && puts((const char *)sqlite3_column_text(q,0))==EOF) r=-EIO;
+    if (!r) {
+        const char *text=(const char *)sqlite3_column_text(q,0);
+        if (!text) r=-ENOMEM;
+        else if (puts(text)==EOF) r=-EIO;
+    }
     sqlite3_finalize(q); return r;
 }
 static int require_new(struct md_library *lib,const char *name) {
@@ -217,13 +220,16 @@ static int publish(struct md_library *lib,const struct md_environment *item) {
     if (!r) r=record_json(lib,item,1,&json);
     int fd=-1;
     if (!r && (fd=openat(lib->names,stage,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600))<0) r=-errno;
-    if (!r) r=md_image_write(fd,json,strlen(json));
-    if (!r && fsync(fd)) r=-errno;
-    if (fd>=0) close(fd);
-    if (!r) r=(int)md_host_rename(lib->names,stage,lib->names,name,RENAME_NOREPLACE);
+    if (fd>=0) {
+        struct stat identity;
+        if (fstat(fd,&identity)) r=md_image_finish_file(fd,-errno);
+        else {
+            r=md_image_finish_file(fd,md_image_write(fd,json,strlen(json)));
+            r=md_publish_closed_file(lib->names,stage,&identity,lib->names,name,r);
+        }
+    }
     /* After rename, a sync failure is an uncertain outcome, never rollback. */
     if (!r && fsync(lib->names)) r=-errno;
-    if (fd>=0) unlinkat(lib->names,stage,0);
     free(json); return r;
 }
 static int prepare_base(const char *path) {
@@ -242,17 +248,14 @@ static int rootfs_snapshot(struct md_library *lib,const struct shroot_install_op
         if (*snapshot<0) r=*snapshot;
         else {
             fprintf(stderr,"shroot: downloading rootfs (SHA-256 %s)\n",options->sha256);
-            r=md_http_download(trust,options->source,*snapshot,MD_IMAGE_MAX_BYTES);
+            r=md_http_download(trust,options->source,*snapshot,MD_IMAGE_MAX_BYTES,digest);
         }
     } else {
         int fd=open(options->source,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
         if (fd<0) r=-errno;
-        else { r=md_image_snapshot(fd,work,MD_IMAGE_MAX_BYTES,snapshot); close(fd); }
+        else { r=md_image_snapshot(fd,work,MD_IMAGE_MAX_BYTES,snapshot,digest); close(fd); }
     }
     close(work);
-    struct stat st;
-    if (!r && fstat(*snapshot,&st)) r=-errno;
-    if (!r) r=md_image_hash(*snapshot,(uint64_t)st.st_size,digest);
     if (!r && options->sha256 && strcasecmp(options->sha256,digest)) {
         fprintf(stderr,"shroot: rootfs SHA-256 mismatch (expected %s, received %s)\n",options->sha256,digest);
         r=-EBADMSG;
@@ -340,7 +343,7 @@ static int remove_environment(struct md_library *lib,const struct md_environment
     if (!r && fsync(lib->names)) r=-errno;
     return r;
 }
-int md_library_command(int argc,char **argv) {
+int md_library_command(mode_t caller_mask, int argc, char **argv) {
     if (argc<2 || !*argv[0]) return -EINVAL;
     const char *operation=argv[1];
     int install_command=!strcmp(operation,"install"),restore=!strcmp(operation,"restore");
@@ -394,7 +397,9 @@ int md_library_command(int argc,char **argv) {
             /* Resolve once under the catalog lock; native runtime admission
              * owns subsequent store lifetime, without a second name lookup. */
             argv[2]=store;
-            r=md_image_launch(!strcmp(operation,"run") ? MD_IMAGE_RUN : !strcmp(operation,"exec") ? MD_IMAGE_EXEC : MD_IMAGE_LOGIN,argc-2,argv+2);
+            enum md_image_command kind = !strcmp(operation,"run") ? MD_IMAGE_RUN :
+                !strcmp(operation,"exec") ? MD_IMAGE_EXEC : MD_IMAGE_LOGIN;
+            r=md_image_launch(kind, caller_mask, argc-2, argv+2);
         } else if (!r) r=-EINVAL;
         free(item.source);
     } else if (!r) r=-EINVAL;

@@ -76,6 +76,8 @@ def main():
                             [*guest, '--env', 'SHROOT_MACHINE_ENTRY=0', '--', '/bin/mapping'],
                             [*guest, '--statistics', '--diagnostics', '--', '/bin/mapping']):
                 patched = 'patched' if '--statistics' in command else 'original'
+                suite.command([*command, 'protection-exec', patched], quiet=True)
+                suite.command([*command, 'partial-move', patched], quiet=True)
                 for policy in ([], ['filtered']):
                     output = suite.command([*command, 'protection-readmission', patched, *policy], quiet=True)
                     assert 'PASS SVC protection readmission:' in output, output

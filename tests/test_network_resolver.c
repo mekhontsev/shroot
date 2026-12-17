@@ -32,7 +32,9 @@ void test_network_resolver(const char *base) {
     struct md_inode_store *store=NULL;
     assert(!md_inode_store_open(path,1,&store));
     assert(!md_inode_mkdir(store,-1,"/etc",0755));
-    const char *original="search shroot.test\nnameserver 127.0.0.53\nnameserver 192.0.2.53\noptions timeout:1\n";
+    const char *original="search shroot.test\nnameserver 127.0.0.53\n"
+        "nameserver ::ffff:7f00:35\nnameserver 010.0.0.53\nnameserver ::ffff:192.0.2.54\n"
+        "nameserver 192.0.2.53\noptions timeout:1\n";
     write_resolver(store,original);
     struct md_fs_storage_cache storage[2]={{0},{0}};
     struct md_filesystem first={.store=store,.storage=&storage[0]},second={.store=store,.storage=&storage[1]};
@@ -40,10 +42,12 @@ void test_network_resolver(const char *base) {
     struct md_network_profile profile={0};
     assert(!md_network_profile_add(&profile,"--network","bridge"));
     assert(!md_network_resolver_prepare(&first,&profile));
-    contents(&first,"search shroot.test\nnameserver 192.0.2.53\noptions timeout:1\n");
+    contents(&first,"search shroot.test\nnameserver ::ffff:192.0.2.54\nnameserver 192.0.2.53\noptions timeout:1\n");
     assert(!md_network_profile_add(&profile,"--dns","198.51.100.53"));
+    assert(!md_network_profile_add(&profile,"--dns","::ffff:192.0.2.53"));
+    assert(!md_network_profile_add(&profile,"--dns","2001:db8::53"));
     assert(!md_network_resolver_prepare(&second,&profile));
-    contents(&second,"nameserver 198.51.100.53\n");
+    contents(&second,"nameserver 198.51.100.53\nnameserver ::ffff:192.0.2.53\nnameserver 2001:db8::53\n");
     int a=open_resolver(&first,O_RDONLY),b=open_resolver(&first,O_RDONLY);
     assert(a>=0 && b>=0);
     char byte; assert(read(a,&byte,1)==1 && lseek(b,0,SEEK_CUR)==0);
@@ -55,10 +59,11 @@ void test_network_resolver(const char *base) {
     md_fs_storage_close(&storage[0]); md_fs_storage_close(&storage[1]);
     assert(!md_fs_mounts_open(&first,NULL,0));
     contents(&first,original);
-    write_resolver(store,"nameserver 127.0.0.53\n");
+    const char *stubs="nameserver 127.0.0.53\nnameserver ::ffff:127.0.0.53\n";
+    write_resolver(store,stubs);
     profile.dns_count=0;
     assert(md_network_resolver_prepare(&first,&profile)==-EDESTADDRREQ);
-    contents(&first,"nameserver 127.0.0.53\n");
+    contents(&first,stubs);
     profile.policy=MD_NETWORK_HOST;
     assert(!md_network_resolver_prepare(&first,&profile));
     md_fs_mounts_close(&first); md_fs_storage_close(&storage[0]); md_inode_store_close(store);

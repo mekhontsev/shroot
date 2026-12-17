@@ -3,6 +3,8 @@
 #include "fs_mount_internal.h"
 #include "fs_wire.h"
 #include "event_wait.h"
+#include "test_fd_count.h"
+#include "test_mount_fault.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -45,12 +47,6 @@ void *__wrap_mmap(void *address, size_t size, int prot, int flags, int fd, off_t
     }
     return __real_mmap(address,size,prot,flags,fd,offset);
 }
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned n=0; struct dirent *entry;
-    while ((entry=readdir(dir))) if (entry->d_name[0]!='.') ++n;
-    assert(!closedir(dir)); return n;
-}
 static void ready(int fd) {
     /* EVENT_WAIT: exact fixture packet; expiry fails without assuming progress. */
     assert(!md_event_wait_fd(fd,POLLIN,md_event_now()+5000000000LL));
@@ -84,22 +80,22 @@ static int receive_policy(int channel) {
     return rights.fd[0];
 }
 static void basics(void) {
-    unsigned before=descriptors(); struct md_mount_policy p={0}, observer={0};
+    unsigned before=md_test_open_fds(); struct md_mount_policy p={0}, observer={0};
     for (unsigned i=0;i<10000;++i) {
         assert(!md_mount_policy_set(&p,i&1) && md_mount_policy_flags(&p)==(i&1));
     }
-    assert(!p.page && descriptors()==before);
+    assert(!p.page && md_test_open_fds()==before);
     assert(md_mount_policy_set(&p,MD_MOUNT_FLAGS+1)==-EINVAL && md_mount_policy_flags(&p)==MD_MOUNT_READONLY);
     fail_memfd=1; assert(md_mount_policy_share(&p)==-ENOSYS); fail_memfd=0;
-    assert(!p.page && md_mount_policy_flags(&p)==MD_MOUNT_READONLY && descriptors()==before);
+    assert(!p.page && md_mount_policy_flags(&p)==MD_MOUNT_READONLY && md_test_open_fds()==before);
     fail_map=1; assert(md_mount_policy_share(&p)==-ENOMEM); fail_map=0;
-    assert(!p.page && md_mount_policy_flags(&p)==MD_MOUNT_READONLY && descriptors()==before);
+    assert(!p.page && md_mount_policy_flags(&p)==MD_MOUNT_READONLY && md_test_open_fds()==before);
     struct rlimit old, limited; assert(!getrlimit(RLIMIT_NOFILE,&old)); limited=old; limited.rlim_cur=0;
     assert(!setrlimit(RLIMIT_NOFILE,&limited)); assert(md_mount_policy_share(&p)==-EMFILE);
     assert(!setrlimit(RLIMIT_NOFILE,&old));
-    assert(!p.page && md_mount_policy_flags(&p)==MD_MOUNT_READONLY && descriptors()==before);
-    int fd=md_mount_policy_share(&p); assert(fd>=0 && descriptors()==before+1);
-    assert(md_mount_policy_share(&p)==fd && descriptors()==before+1);
+    assert(!p.page && md_mount_policy_flags(&p)==MD_MOUNT_READONLY && md_test_open_fds()==before);
+    int fd=md_mount_policy_share(&p); assert(fd>=0 && md_test_open_fds()==before+1);
+    assert(md_mount_policy_share(&p)==fd && md_test_open_fds()==before+1);
     int imported=fcntl(fd,F_DUPFD_CLOEXEC,3); assert(imported>=0);
     fail_map=1; assert(md_mount_policy_import(&observer,imported)==-ENOMEM); fail_map=0;
     assert(!observer.page && fcntl(imported,F_GETFD)>=0);
@@ -123,7 +119,7 @@ static void basics(void) {
     md_mount_policy_close(&p);
     assert(md_mount_policy_flags(&observer)==MD_MOUNT_READONLY);
     md_mount_policy_close(&observer); md_mount_policy_close(&observer);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     assert(!md_mount_policy_set(&p,MD_MOUNT_READONLY) && !md_mount_policy_lock(&p));
     assert(md_mount_policy_set(&p,0)==-EPERM);
     fd=md_mount_policy_share(&p); assert(fd>=0);
@@ -135,7 +131,7 @@ static void basics(void) {
     md_mount_policy_close(&p); md_mount_policy_close(&observer);
     assert(!md_mount_policy_lock(&p) && !md_mount_policy_flags(&p));
     assert(!md_mount_policy_set(&p,MD_MOUNT_READONLY) && !md_mount_policy_set(&p,0));
-    md_mount_policy_close(&p); assert(descriptors()==before);
+    md_mount_policy_close(&p); assert(md_test_open_fds()==before);
     for (unsigned flags=0;flags<=MD_MOUNT_FLAGS;++flags) {
         assert(!md_mount_policy_set(&p,flags) && !md_mount_policy_lock(&p));
         unsigned restrictions=flags&MD_MOUNT_LOCKABLE;
@@ -153,12 +149,12 @@ static void basics(void) {
         int other=fcntl(shared,F_DUPFD_CLOEXEC,3); assert(other>=0);
         assert(!md_mount_policy_import(&observer,other) && md_mount_policy_flags(&observer)==locked);
         md_mount_policy_close(&p); md_mount_policy_close(&observer);
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     puts("PASS mount policy: lazy FD, no-slot reads/updates, writer-only changes, independent observer lifetime and rollback");
 }
 static void malformed(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     for (unsigned i=0;i<8;++i) {
         int fd=memfd_create("bad-policy",MFD_CLOEXEC|MFD_ALLOW_SEALING); assert(fd>=0);
         uint32_t header[5]={0x4d444d50U,5,0,0,0}; size_t bytes=16;
@@ -174,14 +170,14 @@ static void malformed(void) {
         case 7: assert(!fcntl(fd,F_SETFD,0)); break;
         }
         assert(write(fd,header,bytes)==(ssize_t)bytes && !fcntl(fd,F_ADD_SEALS,seals));
-        struct md_mount_policy p={0}; unsigned current=descriptors();
+        struct md_mount_policy p={0}; unsigned current=md_test_open_fds();
         assert(md_mount_policy_import(&p,fd)==(i==7 ? -EINVAL : -EPROTO));
-        assert(!p.page && !p.local && descriptors()==current && fcntl(fd,F_GETFD)>=0);
+        assert(!p.page && !p.local && md_test_open_fds()==current && fcntl(fd,F_GETFD)>=0);
         close(fd);
     }
     int fd=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(fd>=0);
     struct md_mount_policy p={0}; assert(md_mount_policy_import(&p,fd)==-EPROTO); close(fd);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS mount policy import: malformed type/header/size/seals/flags rejected without FD ownership or partial publication");
 }
 static void sealing_rejection(void) {
@@ -197,10 +193,10 @@ static void sealing_rejection(void) {
         struct sock_fprog program={sizeof(code)/sizeof(code[0]),code};
         assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
         assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
-        unsigned before=descriptors(); struct md_mount_policy p={0};
+        unsigned before=md_test_open_fds(); struct md_mount_policy p={0};
         assert(!md_mount_policy_set(&p,MD_MOUNT_READONLY));
         assert(md_mount_policy_share(&p)==-EOPNOTSUPP && !p.page);
-        assert(md_mount_policy_flags(&p)==MD_MOUNT_READONLY && descriptors()==before);
+        assert(md_mount_policy_flags(&p)==MD_MOUNT_READONLY && md_test_open_fds()==before);
         assert(!md_mount_policy_set(&p,0)); md_mount_policy_close(&p); _exit(0);
     }
     reap(child);
@@ -274,7 +270,7 @@ int test_mount_policy_child(int argc, char **argv) {
     md_fs_anchor_release(origin); md_fs_mounts_close(&fs); md_inode_store_close(fs.store); close(fd); return 0;
 }
 static void processes(const char *base) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_filesystem fs=filesystem(base,1);
     struct md_mount_policy *p=&fs.mounts->tree->mounts[0].policy;
     int policy=md_mount_policy_share(p); assert(policy>=0);
@@ -286,17 +282,17 @@ static void processes(const char *base) {
     assert(!md_mount_policy_set(p,0)); send_byte(fds[0],'0'); assert(receive_byte(fds[0])=='0');
     assert(!md_mount_policy_set(p,MD_MOUNT_READONLY)); md_fs_mounts_close(&fs); md_inode_store_close(fs.store);
     send_byte(fds[0],'e'); assert(receive_byte(fds[0])=='e'); close(fds[0]); reap(child);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     channel(fds); child=start("--policy-writer",fds[1],base); close(fds[1]);
     reap(child);
     struct md_mount_policy observer={0}; assert(!md_mount_policy_import(&observer,receive_policy(fds[0])));
     assert(md_mount_policy_flags(&observer)==MD_MOUNT_READONLY);
     assert(md_mount_policy_set(&observer,0)==-EPERM);
-    md_mount_policy_close(&observer); close(fds[0]); assert(descriptors()==before);
+    md_mount_policy_close(&observer); close(fds[0]); assert(md_test_open_fds()==before);
     puts("PASS mount policy exec peers: live engine open/reopen/access/xattr/mountinfo, retained anchors, source view/SQLite release and queued state after writer exit");
 }
 static void base_symlinks(const char *base) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_filesystem fs=filesystem(base,0);
     md_fs_mounts_close(&fs);
     assert(!md_fs_mounts_open(&fs,NULL,0) && !md_mount_namespace_attached(fs.mounts));
@@ -320,7 +316,7 @@ static void base_symlinks(const char *base) {
     md_fs_execute(&fs,&q,&r,NULL); assert(!r.error); close(r.fd);
     md_fs_anchor_release(origin); close(root);
     md_fs_mounts_close(&fs); md_inode_store_close(fs.store);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS mount policy: base-only inode view and retained dirfd enforce nosymfollow without attachments");
 }
 void test_mount_policy(const char *base) {

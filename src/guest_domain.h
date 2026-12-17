@@ -61,6 +61,7 @@ enum md_resource_order_state md_fs_order_state(const struct md_fs_order *);
 int md_fs_order_start(struct md_fs_order *);
 int md_fs_order_cancel(struct md_fs_order *);
 int md_fs_order_complete(struct md_fs_order *);
+int md_fs_order_release(struct md_fs_order *);
 struct md_guest_domain *md_domain_new(void);
 struct md_guest_domain *md_domain_fork(struct md_guest_domain *, int shared);
 struct md_guest_domain *md_domain_unshare_prepare(struct md_guest_domain *);
@@ -70,7 +71,7 @@ void md_domain_release(struct md_guest_domain *);
 void md_domain_pin(struct md_guest_domain *);
 void md_domain_unpin(struct md_guest_domain *);
 int md_domain_scoped(const struct md_guest_domain *);
-/* Snapshot retains cwd provenance; release it separately from this domain. */
+/* Either output can be omitted. Release requested cwd provenance separately. */
 void md_domain_paths(struct md_guest_domain *, struct md_fs_location *, struct md_fs_anchor **cwd);
 int md_domain_set_cwd(struct md_guest_domain *, struct md_fs_anchor *);
 int md_domain_set_root(struct md_guest_domain *, const struct md_fs_location *);
@@ -87,9 +88,9 @@ int md_domain_socket_error(int family, int protocol);
 int md_domain_native_call(long nr, const unsigned long args[6]);
 /* Application ancillary calls retain custody under a restricted filesystem. */
 int md_domain_ipc_call(long nr);
-/* Returns an owned descriptor or a negative errno. No pathname continuation in
- * the tracee: the copied request is resolved beneath the retained resource. */
-int md_domain_open_retained(int directory, pid_t caller, const char *path, int flags);
+/* Resolve beneath the retained resource. Proc self uses the requesting task's
+ * native thread group, not a thread ID or a guest-visible process number. */
+int md_domain_open_retained(int directory, pid_t tgid, const char *path, int flags);
 int md_domain_proc_fd_query(int directory, const char *path, int flags);
-int md_domain_proc_fd_number(int directory, pid_t caller, const char *path);
+int md_domain_proc_fd_number(int directory, pid_t tgid, const char *path);
 #endif

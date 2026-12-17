@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "test_clock.h"
+#include "test_fd_capacity.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -44,12 +46,12 @@ static void atomic_ops(void) {
 static volatile sig_atomic_t signaled;
 static void caught(int sig) { signaled=sig; (void)getuid(); }
 static void wait_total(int id, int command, int expected) {
-    struct timespec start, now; assert(!clock_gettime(CLOCK_MONOTONIC,&start));
+    uint64_t deadline=md_test_now_ns()+5000000000ULL;
     // STATE_POLL: SysV exposes waiter counts but no registration event. Yield
     // only in this native fixture; the deadline fails, never proves blocking.
     for (;;) {
         int count=ctl(id,0,command,0); assert(count>=0); if (count==expected) return;
-        assert(!clock_gettime(CLOCK_MONOTONIC,&now) && now.tv_sec-start.tv_sec<5);
+        assert(md_test_now_ns()<deadline);
         sched_yield();
     }
 }
@@ -182,13 +184,9 @@ static void buffer_slots(void) {
     int shm=shmget(IPC_PRIVATE,4096,0600);
     assert(sem>=0 && msg>=0 && shm>=0);
     assert(!prctl(PR_SET_DUMPABLE,0) && !prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
-    struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-    limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-    int fd;
-    while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) {}
-    assert(errno==EMFILE);
-    /* These kernel calls belonged to the per-request packet transport, not
-     * the SysV ABI. A real filter makes their accidental return fatal. */
+    md_test_fd_limit();
+    md_test_fd_fill(NULL,STDERR_FILENO);
+    /* SysV data operations must not require a separate packet transport. */
     struct sock_filter code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_pread64,4,0),
@@ -241,14 +239,9 @@ static void shm_slots(int denied) {
             assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
             assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
             assert(mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0)==MAP_FAILED && errno==EACCES);
-            struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-            limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-            int last=-1, fd;
-            while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) last=fd;
-            int failure=errno;
-            if (failure!=EMFILE || last<3)
-                fprintf(stderr,"SHM slot setup: protected=%d denied=%d last=%d errno=%d\n",protected,denied,last,failure);
-            assert(failure==EMFILE && last>=3);
+            md_test_fd_limit();
+            int last=md_test_fd_fill_child(STDERR_FILENO,0);
+            assert(last>=3);
             struct shmid_ds info;
             for (unsigned round=0;round<16;++round) {
                 for (unsigned free_slot=0;free_slot<2;++free_slot) {
@@ -268,7 +261,7 @@ static void shm_slots(int denied) {
                     } else assert(fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0)==-1 && errno==EMFILE);
                 }
             }
-            for (int n=0;n<64;++n) assert(fcntl(n,F_GETFD)>=0);
+            assert(md_test_fd_low_count()==MD_TEST_FD_LIMIT);
             assert(!shmctl(id,IPC_RMID,NULL)); _exit(0);
         }
         exited(child);
@@ -315,11 +308,9 @@ static void shm_terminal(void) {
     char *warm=shmat(id,NULL,0); assert(warm!=(void *)-1 && !shmdt(warm));
     void *stack=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(stack!=MAP_FAILED);
-    struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-    struct rlimit reduced=limit; reduced.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&reduced));
-    int filled[64]; unsigned count=0; int fd;
-    while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) { assert(count<64); filled[count++]=fd; }
-    assert(errno==EMFILE);
+    struct rlimit limit=md_test_fd_limit();
+    struct md_test_fd_fill fill={0};
+    md_test_fd_fill(&fill,STDERR_FILENO);
     for (int protected=0;protected<2;++protected) for (int mode=0;mode<5;++mode) {
         struct shm_attempt a={id,mode,protected};
         pid_t child=clone(shm_attempt,(char *)stack+65536,CLONE_VM|CLONE_FILES|SIGCHLD,&a);
@@ -328,7 +319,7 @@ static void shm_terminal(void) {
             int status;
             assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
         } else exited(child);
-        for (int n=0;n<64;++n) assert(fcntl(n,F_GETFD)>=0);
+        assert(md_test_fd_low_count()==MD_TEST_FD_LIMIT);
         assert(fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0)==-1 && errno==EMFILE);
         assert(!prctl(PR_SET_DUMPABLE,1));
         struct shmid_ds info;
@@ -336,7 +327,7 @@ static void shm_terminal(void) {
         char *p=shmat(id,NULL,0); assert(p!=(void *)-1);
         p[0]='T'; assert(!shmdt(p));
     }
-    while (count) assert(!close(filled[--count]));
+    md_test_fd_drain(&fill);
     assert(!setrlimit(RLIMIT_NOFILE,&limit) && !munmap(stack,65536) && !shmctl(id,IPC_RMID,NULL));
 }
 struct shm_parallel { int id, index; };
@@ -440,11 +431,8 @@ static void shm_exec(const char *program) {
 static void wait_slots(void) {
     int id=semget(IPC_PRIVATE,1,0600); assert(id>=0);
     assert(!prctl(PR_SET_DUMPABLE,0));
-    struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-    limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-    int fd;
-    while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) {}
-    assert(errno==EMFILE);
+    md_test_fd_limit();
+    md_test_fd_fill(NULL,STDERR_FILENO);
     void *stack=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(stack!=MAP_FAILED);
     for (unsigned i=0;i<17;++i) {
@@ -455,7 +443,7 @@ static void wait_slots(void) {
             assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
         } else { assert(!ctl(id,0,SETVAL,1)); exited(pid); }
         assert(!ctl(id,0,GETNCNT,0));
-        for (int n=0;n<64;++n) assert(fcntl(n,F_GETFD)>=0);
+        assert(md_test_fd_low_count()==MD_TEST_FD_LIMIT);
         assert(fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0)==-1 && errno==EMFILE);
     }
     struct sembuf op={0,-1,0}; struct timespec bound={0,1000000};
@@ -634,7 +622,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1],"owner")) {
         assert(argc==3); int id=semget(atoi(argv[2]),1,IPC_CREAT|IPC_EXCL|0600); assert(id>=0);
         assert(!ctl(id,0,SETVAL,1)); struct sembuf op={0,-1,SEM_UNDO}; assert(!semop(id,&op,1));
-        printf("SYSV-OWNER %d\n",getppid()); for (;;) pause();
+        puts("SYSV-OWNER"); for (;;) pause();
     } else if (!strcmp(argv[1],"peer")) {
         assert(argc==3); int id=semget(atoi(argv[2]),1,0); assert(id>=0);
         struct sigaction action={.sa_handler=caught}; assert(!sigaction(SIGCHLD,&action,NULL));

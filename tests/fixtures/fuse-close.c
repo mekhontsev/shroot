@@ -259,6 +259,7 @@ int main(int argc,char **argv) {
         assert(poll(&p,1,5000)==1 && read(p.fd,&byte,1)==1);
     }
     assert(atomic_load(&releases)==12);
+    assert(rmdir(work)==-1 && errno==EBUSY);
     assert(write(stopping[1],"x",1)==1); join(daemon);
     assert(!umount(work));
     close(device); close(events[0]); close(events[1]); close(stopping[0]); close(stopping[1]);

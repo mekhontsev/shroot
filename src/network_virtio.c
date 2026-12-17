@@ -1,4 +1,5 @@
 #include "network_virtio.h"
+#include "network_checksum.h"
 #include <errno.h>
 #include <linux/virtio_net.h>
 #include <stdint.h>
@@ -8,14 +9,6 @@
 static unsigned be16(const unsigned char *p) { return (unsigned)p[0]<<8|p[1]; }
 static unsigned field(const unsigned char *p,int le) { return le ? (unsigned)p[1]<<8|p[0] : be16(p); }
 static void put16(unsigned char *p,unsigned value) { p[0]=(unsigned char)(value>>8); p[1]=(unsigned char)value; }
-static uint32_t sum_bytes(uint32_t sum,const unsigned char *p,size_t size) {
-    for(size_t i=0;i<size;i+=2) sum+=(unsigned)p[i]<<8|(i+1<size ? p[i+1] : 0);
-    return sum;
-}
-static unsigned checksum(uint32_t sum) {
-    while(sum>>16) sum=(sum&0xffff)+(sum>>16);
-    return (uint16_t)~sum;
-}
 static int segment(const unsigned char *h,int le,int ethernet,const unsigned char *data,size_t size,
         int (*receive)(void *,const void *,size_t),void *context) {
     unsigned kind=h[1]&~VIRTIO_NET_HDR_GSO_ECN,chunk=field(h+4,le);
@@ -69,15 +62,15 @@ static int segment(const unsigned char *h,int le,int ethernet,const unsigned cha
         uint32_t sum;
         if(v6) {
             put16(packet+ip+4,(unsigned)(total-ip-40));
-            sum=sum_bytes((uint32_t)transport+6,packet+ip+8,32);
+            sum=md_checksum_add((uint32_t)transport+6,packet+ip+8,32);
         } else {
             put16(packet+ip+2,(unsigned)(total-ip)); put16(packet+ip+4,id+number);
             packet[ip+10]=packet[ip+11]=0;
-            put16(packet+ip+10,checksum(sum_bytes(0,packet+ip,tcp-ip)));
-            sum=sum_bytes((uint32_t)transport+6,packet+ip+12,8);
+            put16(packet+ip+10,md_checksum_finish(md_checksum_add(0,packet+ip,tcp-ip)));
+            sum=md_checksum_add((uint32_t)transport+6,packet+ip+12,8);
         }
         packet[tcp+16]=packet[tcp+17]=0;
-        put16(packet+tcp+16,checksum(sum_bytes(sum,packet+tcp,transport)));
+        put16(packet+tcp+16,md_checksum_finish(md_checksum_add(sum,packet+tcp,transport)));
         error=receive(context,packet,total);
         offset+=payload; ++number;
     } while(!error && offset<size-head);
@@ -94,7 +87,7 @@ int md_network_virtio_receive(const unsigned char *h,int le,int ethernet,const v
     unsigned char *copy=malloc(size); if(!copy) return -ENOMEM;
     memcpy(copy,data,size);
     /* The checksum field contains the partial pseudo-header sum. */
-    unsigned check=checksum(sum_bytes(0,copy+start,size-start));
+    unsigned check=md_checksum_finish(md_checksum_add(0,copy+start,size-start));
     if(!check) check=0xffff; /* Match CHECKSUM_PARTIAL completion, including UDP's reserved zero. */
     if((at-start)&1) check=(check>>8)|(check<<8);
     put16(copy+at,check);

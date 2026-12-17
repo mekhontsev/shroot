@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "network_io.h"
+#include "network_connection.h"
 #include "network_transport.h"
 #include "socket_abi.h"
 #include <errno.h>
@@ -11,13 +12,21 @@
 #include <unistd.h>
 
 struct packet_info_ref { void *data; size_t bytes; unsigned family; };
-static int packet_info(void *control,size_t control_size,int flags,int sending,struct packet_info_ref out[2],unsigned *count,
+static int packet_info(void *control,size_t *sizep,int flags,int sending,struct packet_info_ref out[2],unsigned *count,
         struct md_network_packet_info *info) {
     *count=0;
-    size_t offset=0;
+    size_t offset=0,removed=0,control_size=*sizep;
     while (control_size-offset>=sizeof(struct md_cmsghdr)) {
         struct md_cmsghdr *c=(void *)((char *)control+offset);
         if (c->cmsg_len<MD_CMSG_LEN(0) || c->cmsg_len>control_size-offset) return -EINVAL;
+        size_t step=MD_CMSG_ALIGN(c->cmsg_len);
+        if (step>control_size-offset) step=control_size-offset;
+        /* IP ignores Unix-only messages. Never interpret their integers as
+         * descriptors or pass credentials to a private socket carrier. */
+        if (sending && c->cmsg_level==SOL_SOCKET && (c->cmsg_type==SCM_RIGHTS || c->cmsg_type==SCM_CREDENTIALS)) {
+            removed+=step; offset+=step; continue;
+        }
+        if (removed) c=memmove((char *)c-removed,c,step);
         unsigned family=c->cmsg_level==IPPROTO_IP && c->cmsg_type==IP_PKTINFO ? AF_INET
             : c->cmsg_level==IPPROTO_IPV6 && c->cmsg_type==IPV6_PKTINFO ? AF_INET6 : 0;
         if (family) {
@@ -42,9 +51,11 @@ static int packet_info(void *control,size_t control_size,int flags,int sending,s
             }
         } else if (sending && !(c->cmsg_level==IPPROTO_IP && (c->cmsg_type==IP_TTL || c->cmsg_type==IP_TOS))
                 && !(c->cmsg_level==IPPROTO_IPV6 && (c->cmsg_type==IPV6_HOPLIMIT || c->cmsg_type==IPV6_TCLASS))) return -EOPNOTSUPP;
-        size_t step=MD_CMSG_ALIGN(c->cmsg_len);
-        if (step>control_size-offset) break;
         offset+=step;
+    }
+    if (removed) {
+        memmove((char *)control+offset-removed,(char *)control+offset,control_size-offset);
+        *sizep-=removed;
     }
     return 0;
 }
@@ -75,7 +86,7 @@ static int receive_source(struct md_network_io *n,struct md_ipc_io_message *mess
     struct packet_info_ref refs[2]; unsigned count=0;
     struct md_network_packet_info translated;
     int error=md_network_endpoint_source_info(n->endpoint,&message->address,&message->address_size,&translated);
-    if (!error) error=packet_info(control,message->control_size,message->flags,0,refs,&count,&translated);
+    if (!error) error=packet_info(control,&message->control_size,message->flags,0,refs,&count,&translated);
     /* Truncated ancillary fields must not expose backing transport addresses. */
     if (!error) for (unsigned i=0;i<count;++i) write_info(&refs[i],&translated);
     return error;
@@ -89,7 +100,8 @@ int md_network_io_prepare_batch(struct md_ipc_io *io,struct md_ipc_io_message *m
 int md_network_io_select(struct md_network_io *n,struct md_ipc_io *io,struct md_ipc_io_message *message,unsigned index) {
     int result=md_ipc_io_select(io,message,index);
     if (result<0) return result;
-    int error=receive_source(n,message,io->control);
+    void *control=io->control_capacity<=sizeof(message->control) ? message->control : io->control;
+    int error=receive_source(n,message,control);
     return error ? error : result;
 }
 int md_network_io_sending(const struct md_network_io *n) {
@@ -100,6 +112,8 @@ int md_network_io_flags(const struct md_network_io *n) {
 }
 void md_network_io_release(struct md_network_io *n,struct md_ipc_io *io) {
     if (io->job.started) md_ipc_io_interrupt(io);
+    if (n->connect_wait.changes)
+        md_network_connection_unwatch(md_network_endpoint_connection(n->endpoint),&n->connect_wait);
     if ((n->number==SYS_accept || n->number==SYS_accept4) && io->native_ready && io->native_result>=0) {
         close((int)io->native_result); io->native_ready=0;
     }
@@ -110,6 +124,10 @@ int md_network_io_progress(struct md_network_io *n,struct md_ipc_io *io,struct m
         struct md_ipc_io_message *message,long *result) {
     int fd=(*fds)->fds[0];
     long nr=n->number;
+    if (!n->endpoint) {
+        if (nr!=SYS_sendmsg) { *result=-EBADF; return 0; }
+        return md_ipc_io_send_inet(io,*fds,message,md_network_io_flags(n),result);
+    }
     if (nr==SYS_setsockopt || nr==SYS_getsockopt) {
         if (md_network_endpoint_option(n->args[1],n->args[2]) || (md_network_endpoint_local_carrier(n->endpoint)
                 && !(n->args[1]==SOL_SOCKET && n->args[2]==SO_BINDTODEVICE)))
@@ -130,11 +148,7 @@ int md_network_io_progress(struct md_network_io *n,struct md_ipc_io *io,struct m
         return 0;
     }
     if (nr==SYS_listen) {
-        struct md_inet_address any={.ip=md_ip_any(md_network_endpoint_family(n->endpoint))};
-        struct sockaddr_storage wire; socklen_t size;
-        *result=md_inet_encode(&any,0,&wire,&size);
-        if (!*result) *result=md_network_endpoint_autobind(n->endpoint,fd,n->identity,(void *)&wire,size,0);
-        if (!*result) *result=md_network_endpoint_listen(n->endpoint,fd,(int)n->args[1]);
+        *result=md_network_endpoint_listen(n->endpoint,fd,(int)n->args[1]);
         return 0;
     }
     if (nr==SYS_recvmmsg) return md_ipc_io_receive(io,fds,message,md_network_io_flags(n),result);
@@ -145,8 +159,10 @@ int md_network_io_progress(struct md_network_io *n,struct md_ipc_io *io,struct m
             unsigned family=md_network_endpoint_family(n->endpoint);
             struct md_network_packet_info value={.source=md_ip_any(family),.destination=md_ip_any(family)},*info=NULL;
             int error=message->control_size>sizeof(message->control) ? -EMSGSIZE
-                : sending && message->control_size && md_network_endpoint_local_carrier(n->endpoint) ? -EOPNOTSUPP
-                : sending ? packet_info(message->control,message->control_size,message->flags,1,refs,&count,&value) : 0;
+                : sending ? packet_info(message->control,&message->control_size,message->flags,1,refs,&count,&value) : 0;
+            if (!error && sending && message->control_size && md_network_endpoint_local_carrier(n->endpoint))
+                error=-EOPNOTSUPP;
+            if (!error && sending && io->initialized) io->control_capacity=message->control_size;
             if (!error && count) {
                 struct md_network_packet_info address=read_info(refs);
                 value.interface=address.interface; value.source=address.source; value.destination=address.destination;
@@ -155,10 +171,8 @@ int md_network_io_progress(struct md_network_io *n,struct md_ipc_io *io,struct m
             if (!error && sending && info && !message->address_size)
                 error=md_network_endpoint_name(n->endpoint,fd,1,&message->address,&message->address_size);
             if (!error && sending && message->address_size) {
-                error=md_network_endpoint_autobind(n->endpoint,fd,n->identity,
-                    (void *)&message->address,message->address_size,info ? info->interface : 0);
-                if (!error) error=md_network_endpoint_destination_info(n->endpoint,(void *)&message->address,message->address_size,
-                    info,&n->destination,&n->length);
+                error=md_network_endpoint_prepare(n->endpoint,fd,(void *)&message->address,
+                    message->address_size,info,&n->destination,&n->length);
                 if (!error) { message->address=n->destination; message->address_size=n->length; }
                 if (!error && count) write_info(refs,info);
             }
@@ -185,10 +199,8 @@ int md_network_io_progress(struct md_network_io *n,struct md_ipc_io *io,struct m
             if (message->address_size>=sizeof(sa_family_t) && message->address.ss_family==AF_UNSPEC) {
                 n->destination=message->address; n->length=message->address_size;
             } else {
-                error=md_network_endpoint_autobind(n->endpoint,fd,n->identity,
-                    (void *)&message->address,message->address_size,0);
-                if (!error) error=md_network_endpoint_destination(n->endpoint,(void *)&message->address,message->address_size,
-                    &n->destination,&n->length);
+                error=md_network_endpoint_prepare(n->endpoint,fd,(void *)&message->address,
+                    message->address_size,NULL,&n->destination,&n->length);
             }
             /* A datagram peer change has no handshake, even on a blocking
              * socket. An interruptible job would allow a signal to cancel
@@ -218,30 +230,29 @@ int md_network_io_progress(struct md_network_io *n,struct md_ipc_io *io,struct m
         if (error) { *result=error; return 0; }
         n->started=1; return 1;
     }
+    if (n->connect_wait.changes) {
+        *result=md_network_connection_finish(md_network_endpoint_connection(n->endpoint),&n->connect_wait);
+        return *result==-EINPROGRESS;
+    }
     if (!io->native_ready) {
         if (!md_ipc_io_job_collect(&io->job,&io->native_result)) return 1;
         io->native_ready=1;
     }
     *result=io->native_result;
     if (n->number==SYS_connect) {
-        if (n->started==2 && *result>=0) *result=0;
+        io->native_ready=0;
         if (!*result || *result==-EINPROGRESS || *result==-EALREADY) {
             md_network_endpoint_connected(n->endpoint,fd,(void *)&message->address,message->address_size);
-            int wait=-1;
-            int upstream=md_network_endpoint_connect_result(n->endpoint,&wait);
-            if (upstream==-EINPROGRESS && wait>=0 && !io->nonblocking) {
-                /* EVENT_WAIT: actual destination handshake, not local relay
-                 * acceptance. Cancellation retains the common IO job owner. */
-                n->connect_wait=(struct pollfd){.fd=wait,.events=POLLIN};
-                long args[5]={(long)&n->connect_wait,1,0,0,8};
-                int error=md_ipc_io_job_start(&io->job,SYS_ppoll,args);
-                if (error) { *result=error; io->native_ready=0; return 0; }
-                n->started=2; io->native_ready=0; return 1;
-            }
+            /* EVENT_WAIT: after local acceptance only the upstream handshake
+             * is pending. Watch its completion directly until signal or exit. */
+            int upstream=md_network_connection_finish(md_network_endpoint_connection(n->endpoint),
+                io->nonblocking ? NULL : &n->connect_wait);
+            if (upstream==-EINPROGRESS && !io->nonblocking) return 1;
             if (upstream) *result=upstream;
-        } else md_network_endpoint_connect_complete(n->endpoint,(int)*result);
-        md_network_endpoint_connect_reported(n->endpoint,(int)*result);
-        io->native_ready=0;
+        } else {
+            md_network_endpoint_connect_complete(n->endpoint,(int)*result);
+            md_network_endpoint_connect_reported(n->endpoint,(int)*result);
+        }
     }
     return 0;
 }

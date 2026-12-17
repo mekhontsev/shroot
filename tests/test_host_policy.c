@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "launch_identity.h"
+#include "kernel_clone.h"
 #include "../src/linux_abi.h"
 #include <assert.h>
 #include <errno.h>
@@ -47,6 +48,13 @@ long __real_syscall(long nr, ...) {
 static long access_raw(int fd, const char *name, int mode, int flags) {
     return __wrap_md_raw(SYS_faccessat2, fd, (long)name, mode, flags, 0, 0);
 }
+struct local_access { int dir, file; };
+static int private_access(void *arg) {
+    struct local_access *slot=arg;
+    assert(dup3(slot->dir,slot->file,O_CLOEXEC)==slot->file);
+    assert(!access_raw(slot->file,"",X_OK,AT_EMPTY_PATH));
+    return 0;
+}
 static void optional_access(void) {
     assert(md_host_identity_admit(MD_HOST_LINUX,1000,1000,1000,1000));
     returned=0;
@@ -54,7 +62,7 @@ static void optional_access(void) {
     assert(observed[0]==SYS_faccessat2);
     missing_access=1;
     assert(!access_raw(123,"",X_OK,AT_EMPTY_PATH|MD_AT_EACCESS));
-    assert(observed[0]==SYS_faccessat && !strcmp(path,"/proc/self/fd/123"));
+    assert(observed[0]==SYS_faccessat && !strcmp(path,"/proc/thread-self/fd/123"));
     returned=-EACCES;
     assert(__wrap_syscall(SYS_faccessat2,AT_FDCWD,(long)"test",X_OK,MD_AT_EACCESS,0,0)==-1);
     assert(errno==EACCES && observed[0]==SYS_faccessat && !strcmp(path,"test"));
@@ -110,6 +118,8 @@ static void native_access(const char *root) {
     int pin = openat(dir, "dangling", O_PATH | O_NOFOLLOW | O_CLOEXEC); assert(pin >= 0);
     assert(!access_raw(pin, "", F_OK, AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW));
     assert(!access_raw(AT_FDCWD, "", F_OK, AT_EMPTY_PATH));
+    struct local_access slot={dir,file};
+    md_test_private_files(private_access,&slot);
     for (unsigned i = 0; i < 20; ++i) assert(!access_raw(dir, "dangling", F_OK, AT_SYMLINK_NOFOLLOW));
     int next = dup(pin); assert(next == pin + 1); close(next);
     assert(!fchmod(file, 0));
@@ -168,7 +178,7 @@ int main(int argc, char **argv) {
     assert(!__wrap_md_raw(SYS_faccessat2, -100, (long)"test", 1, 512, 0, 0));
     assert(observed[0] == SYS_faccessat && observed[1] == -100 && !strcmp(path, "test"));
     assert(!__wrap_md_raw(SYS_faccessat2, 123, (long)"", 1, 4096 | 512, 0, 0));
-    assert(observed[1] == -100 && !strcmp(path, "/proc/self/fd/123"));
+    assert(observed[1] == -100 && !strcmp(path, "/proc/thread-self/fd/123"));
     assert(__wrap_md_raw(SYS_faccessat2, -1, (long)"", 1, 4096, 0, 0) == -EBADF);
     assert(__wrap_md_raw(SYS_faccessat2, 0, 0, 1, 0, 0, 0) == -EFAULT);
     assert(__wrap_md_raw(SYS_faccessat2, 0, (long)"test", 1, 0x8000, 0, 0) == -EINVAL);

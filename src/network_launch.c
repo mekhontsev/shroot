@@ -2,7 +2,6 @@
 #include "network_internal.h"
 #include "network_filter.h"
 #include "network_filter_update.h"
-#include "network_forward.h"
 #include <errno.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
@@ -61,8 +60,8 @@ static int publications(struct md_network_namespace *gateway,const struct md_net
     struct md_network_filter *filter=md_network_filter_copy(NULL);
     if (!filter) return -ENOMEM;
     int error=md_network_filter_add(filter,NFPROTO_INET,"shroot",NULL,0);
-    if (!error) error=md_filter_reserve((void **)&filter->chains,&filter->chain_capacity,4,sizeof(*filter->chains),256);
-    if (!error) error=md_filter_reserve((void **)&filter->rules,&filter->rule_capacity,profile->count+4,sizeof(*filter->rules),1024);
+    if (!error) error=md_filter_reserve((void **)&filter->chains,&filter->chain_capacity,4,sizeof(*filter->chains),MD_FILTER_OBJECT_MAX);
+    if (!error) error=md_filter_reserve((void **)&filter->rules,&filter->rule_capacity,profile->count+4,sizeof(*filter->rules),MD_FILTER_RULE_MAX);
     if (!error) {
         struct md_filter_chain chain={.table=filter->tables[0].handle,.handle=filter->next_handle++,
             .name="publish",.hook=-1,.policy=NF_ACCEPT};
@@ -136,9 +135,8 @@ static int publications(struct md_network_namespace *gateway,const struct md_net
         fprintf(stderr,"Shroot: cannot publish %s port %u on %s: %s\n",
             failed.protocol==IPPROTO_TCP ? "TCP" : "UDP",(unsigned)ntohs(failed.port),ip ? ip : "?",strerror(-error));
     }
-    if (!error) filter=md_network_filter_commit(gateway,filter,update);
-    else md_network_forward_abort(update);
-    md_network_filter_free(filter); return error;
+    md_network_filter_finish(gateway,filter,update,!error);
+    return error;
 }
 int md_network_launch_open(const struct md_network_profile *profile,struct md_user_namespace *owner,
         struct md_network_launch *launch) {

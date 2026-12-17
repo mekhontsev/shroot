@@ -69,7 +69,7 @@ struct md_interception_abi {
     uintptr_t done_entry, exported_entry;
     uintptr_t export_control, transfer;
     uintptr_t proc_open, proc_open_path, receive_open;
-    uintptr_t raw_gate, copy_begin, copy_end;
+    uintptr_t raw_gate, copy_begin, copy_end, pair_stored;
     uintptr_t watch_gate,watch_return,adapter_native_return;
     uintptr_t enter;
     uintptr_t ipc_wait;
@@ -89,7 +89,7 @@ struct md_interception_abi {
     uintptr_t task_abort_return;
     uintptr_t compare_exchange, exchanged;
     uintptr_t signal_entry, signal_entry_committed, signal_entry_end;
-    unsigned host_policy,filesystem_endpoint,range_fallback;
+    unsigned host_policy,filesystem_endpoint,range_fallback,observe_code_writes;
 };
 long md_guest_buffer_admit(unsigned purpose);
 long md_guest_channel_result(unsigned purpose,long result,int capture);
@@ -100,9 +100,10 @@ void md_cooperative_revoke(void);
 extern uintptr_t md_cooperative_registration;
 
 enum { MD_INTERCEPTION_COOPERATIVE=1, MD_INTERCEPTION_MACHINE=2, MD_INTERCEPTION_STATISTICS=4,
-    MD_INTERCEPTION_HOST_POLICY=8, MD_INTERCEPTION_RANGE_MARK=16, MD_INTERCEPTION_RANGE_ALL=32 };
+    MD_INTERCEPTION_HOST_POLICY=8, MD_INTERCEPTION_RANGE_MARK=16, MD_INTERCEPTION_RANGE_ALL=32,
+    MD_INTERCEPTION_CODE_WRITES=64 };
 /* Returns admitted entry capabilities, or a negative errno. */
-int md_interception_install(int inherited);
+int md_interception_install(int inherited,int observe_code_writes);
 int md_cooperative_routes_init(const struct md_interception_abi *);
 long md_shm_dispatch(long, const unsigned long *);
 long md_ipc_dispatch(long, const unsigned long *);

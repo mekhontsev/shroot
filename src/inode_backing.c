@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
+#include "host_open.h"
 #include "inode_internal.h"
 #include "inode_view.h"
 #include "inode_overlay.h"
@@ -7,10 +8,10 @@
 #include "inode_leaf.h"
 #include "inode_xattr.h"
 #include "storage_paths.h"
+#include "private_tree.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -25,9 +26,8 @@ int mdi_backing_directory(struct md_inode_store *s, const struct mdi_node *node)
 int mdi_backing_path(struct md_inode_store *s,const struct mdi_node *node,char *out,size_t size) {
     int dir=node->descriptor ? node->descriptor-1 : mdi_backing_directory(s,node);
     if (dir<0) return dir;
-    int n=node->descriptor ? snprintf(out,size,"/proc/self/fd/%d",dir)
-        : snprintf(out,size,"/proc/self/fd/%d/%s",dir,node->backing);
-    return n<0 ? -EIO : (size_t)n>=size ? -ERANGE : 0;
+    int error=md_descriptor_at(out,size,0,dir,node->descriptor ? "" : node->backing);
+    return error==-ENAMETOOLONG ? -ERANGE : error;
 }
 int mdi_backing_open(struct md_inode_store *s,const struct mdi_node *node,int flags) {
     int fd;
@@ -43,15 +43,13 @@ int mdi_backing_open(struct md_inode_store *s,const struct mdi_node *node,int fl
 static int descriptor_source(struct md_inode_store *s, int fd, char *out, size_t capacity) {
     struct stat opened, named;
     if (fstat(fd,&opened)) return -errno;
-    char proc[64], path[PATH_MAX];
-    snprintf(proc,sizeof(proc),"/proc/self/fd/%d",fd);
-    ssize_t n=readlink(proc,path,sizeof(path)-1);
-    if (n<0) return -errno;
-    if ((size_t)n==sizeof(path)-1) return -ENAMETOOLONG;
-    path[n]=0;
+    char path[PATH_MAX];
+    int error=md_host_fd_name(fd,path,sizeof(path));
+    if (error) return error;
     const char *name=strrchr(path,'/');
-    if (!name || strlen(++name)!=32 || strspn(name,"0123456789abcdef")!=32) return -EXDEV;
-    for (unsigned i=0;i<MDI_SOURCES;++i) {
+    if (!name || !md_hex_id(name+1)) return -EXDEV;
+    ++name;
+    for (unsigned i=0;i<s->lifetime->source_limit;++i) {
         int directory=i ? s->lifetime->sources[i] : s->objects;
         if (directory<0) continue;
         if (fstatat(directory,name,&named,AT_SYMLINK_NOFOLLOW)) {
@@ -59,8 +57,8 @@ static int descriptor_source(struct md_inode_store *s, int fd, char *out, size_t
             return -errno;
         }
         if (named.st_dev!=opened.st_dev || named.st_ino!=opened.st_ino) continue;
-        int length=snprintf(out,capacity,"/proc/%d/fd/%d/%s",getpid(),directory,name);
-        return length<0 ? -EIO : (size_t)length>=capacity ? -ERANGE : 0;
+        error=md_descriptor_at(out,capacity,getpid(),directory,name);
+        return error==-ENAMETOOLONG ? -ERANGE : error;
     }
     return -EXDEV;
 }
@@ -80,7 +78,9 @@ int md_inode_descriptor_source(struct md_inode_store *s,int fd,char *out,size_t 
     if (r==-EROFS) r=-EXDEV;
     return r ? r : descriptor_source(s,fd,out,capacity);
 }
-int mdi_sources_open(struct md_inode_store *s) {
+int mdi_sources_admit(struct md_inode_store *s,int repair) {
+    unsigned char relabel[MDI_SOURCES/8]={0};
+    int changed=0;
     sqlite3_stmt *q = NULL;
     int r = mdi_prepare(s, "SELECT id,path,device,inode FROM sources WHERE scope=?1", &q);
     if (!r) r=mdi_bind_id(q,1,s->lifetime->scope);
@@ -89,45 +89,94 @@ int mdi_sources_open(struct md_inode_store *s) {
         if (rc == SQLITE_DONE) break;
         if (rc != SQLITE_ROW) { r = mdi_sql_failure(rc); break; }
         int id = sqlite3_column_int(q, 0);
-        const char *path = (const char *)sqlite3_column_text(q, 1);
-        if (id <= 0 || id >= MDI_SOURCES || !path || !*path) { r = -EIO; break; }
-        if (s->lifetime->sources[id] >= 0) continue;
-        int fd = openat(s->lifetime->root, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const char *path = md_storage_source_column(q,1);
+        if (id <= 0 || id >= MDI_SOURCES || !path) { r = -EIO; break; }
+        int pinned=s->lifetime->sources[id]>=0;
+        unsigned mask=1u<<(id%8);
+        if (pinned && (s->admitted_sources[id/8]&mask)) continue;
+        int fd = pinned ? s->lifetime->sources[id] : openat(s->lifetime->root, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) { r = -errno; break; }
-        int lease = openat(fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        int lease = pinned ? s->lifetime->source_leases[id] : openat(fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (lease < 0) r = -errno;
-        if (!r && flock(lease, LOCK_SH | LOCK_NB)) r = errno == EWOULDBLOCK ? -EBUSY : -errno;
+        if (!r && !pinned && flock(lease, LOCK_SH | LOCK_NB)) r = errno == EWOULDBLOCK ? -EBUSY : -errno;
         struct stat st;
         if (!r && fstat(fd, &st)) r = -errno;
-        if (!r && (st.st_dev != (dev_t)sqlite3_column_int64(q, 2) || st.st_ino != (ino_t)sqlite3_column_int64(q, 3)))
+        if (!r && st.st_ino != (ino_t)sqlite3_column_int64(q, 3))
             r = -ESTALE;
-        struct stat named;
-        if (!r && (fstatat(lease, "objects", &named, AT_SYMLINK_NOFOLLOW)
-                || !st.st_nlink || named.st_dev != st.st_dev || named.st_ino != st.st_ino)) r = -ESTALE;
+        if (!r && (!st.st_nlink || md_name_check(lease,"objects",&st))) r=-ESTALE;
+        dev_t label=(dev_t)sqlite3_column_int64(q,2);
+        if (!r) r=mdi_volume_source(s,id,fd,label,&st);
+        if (!r && repair) {
+            dev_t canonical;
+            r=mdi_volume_label(s,st.st_dev,&canonical);
+            if (!r && canonical!=label) {
+                relabel[id/8]|=mask;
+                changed=1;
+            }
+        }
+        if (!r && !pinned) r=mdi_source_changing(s,(unsigned)id);
+        if (!r) s->admitted_sources[id/8]|=mask;
+        if (pinned) continue;
         if (r) { close(fd); if (lease >= 0) close(lease); }
-        else { s->lifetime->sources[id] = fd; s->lifetime->source_leases[id] = lease; }
+        else mdi_lifetime_add_source(s->lifetime,id,fd,lease);
+    }
+    sqlite3_finalize(q); q=NULL;
+    /* Only a corroborated, independently edited source row needs repair.
+     * Do not change objects, backing history, or any intact source row. */
+    if (!r && changed) r=mdi_prepare(s,"UPDATE sources SET device=?1 WHERE scope=?2 AND id=?3",&q);
+    for (unsigned id=1;!r && changed && id<MDI_SOURCES;++id) if (relabel[id/8]&(1u<<(id%8))) {
+        struct stat st; dev_t canonical;
+        r=fstat(s->lifetime->sources[id],&st) ? -errno : mdi_volume_label(s,st.st_dev,&canonical);
+        if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,1,(sqlite3_int64)canonical));
+        if (!r) r=mdi_bind_id(q,2,s->lifetime->scope);
+        if (!r) r=mdi_sql_error(sqlite3_bind_int(q,3,(int)id));
+        if (!r) r=mdi_sql_error(mdi_step(s,q));
+        r=mdi_query_release(q,r);
     }
     sqlite3_finalize(q); return r;
 }
+int mdi_sources_open(struct md_inode_store *s) {
+    return mdi_sources_admit(s,0);
+}
+
+int mdi_sources_prune(struct md_inode_store *s) {
+    if (sqlite3_get_autocommit(s->db)) return -EINVAL;
+    sqlite3_stmt *q=NULL;
+    int r=mdi_prepare(s,"DELETE FROM sources WHERE scope=?1 AND id NOT IN ("
+        "SELECT source FROM backings WHERE scope=?1 AND source>0 UNION ALL "
+        "SELECT source FROM inode_channels WHERE scope=?1 AND source>0) RETURNING id",&q);
+    if (!r) r=mdi_bind_id(q,1,s->lifetime->scope);
+    while (!r) {
+        int next=mdi_step(s,q);
+        if (next==SQLITE_DONE) break;
+        if (next!=SQLITE_ROW) { r=mdi_sql_failure(next); break; }
+        int id=sqlite3_column_int(q,0);
+        r=id>0 && id<MDI_SOURCES ? mdi_source_retiring(s,(unsigned)id) : -EIO;
+    }
+    sqlite3_finalize(q);
+    return r;
+}
 
 int mdi_source_register(struct md_inode_store *s, int objects, int *id) {
-    char directory[PATH_MAX], target[PATH_MAX], path[PATH_MAX];
-    int r=md_storage_directory_path(s->lifetime->root,directory,sizeof(directory));
-    if (!r) r=md_storage_directory_path(objects,target,sizeof(target));
-    if (!r) r=md_storage_relative_path(directory,target,path,sizeof(path));
-    if (r) return r;
+    if (objects==s->objects) { *id=0; return 0; }
     struct stat st;
     if (fstat(objects, &st)) return -errno;
     struct stat local;
     if (fstat(s->objects,&local)) return -errno;
     if (st.st_dev==local.st_dev && st.st_ino==local.st_ino) { *id=0; return 0; }
+    char directory[PATH_MAX], target[PATH_MAX], path[PATH_MAX];
+    int r=md_storage_directory_path(s->lifetime->root,directory,sizeof(directory));
+    if (!r) r=md_storage_directory_path(objects,target,sizeof(target));
+    if (!r) r=md_storage_relative_path(directory,target,path,sizeof(path));
+    if (r) return r;
     sqlite3_stmt *q = NULL;
     r = mdi_prepare(s, "INSERT INTO sources(id,path,device,inode,scope) VALUES("
         "coalesce((SELECT id FROM sources WHERE scope=?4 AND device=?2 AND inode=?3),"
         "(SELECT coalesce(max(id),0)+1 FROM sources WHERE scope=?4)),?1,?2,?3,?4) "
         "ON CONFLICT(scope,device,inode) DO UPDATE SET path=excluded.path RETURNING id", &q);
     if (!r) r = mdi_sql_error(sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC));
-    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 2, (sqlite3_int64)st.st_dev));
+    dev_t label=mdi_volume_new(s,st.st_dev);
+    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 2, (sqlite3_int64)label));
     if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 3, (sqlite3_int64)st.st_ino));
     if (!r) r=mdi_bind_id(q,4,s->lifetime->scope);
     if (!r) {
@@ -135,30 +184,30 @@ int mdi_source_register(struct md_inode_store *s, int objects, int *id) {
         if (rc != SQLITE_ROW) r = mdi_sql_failure(rc);
         else *id = sqlite3_column_int(q, 0);
     }
-    sqlite3_finalize(q); return r;
+    sqlite3_finalize(q); return r ? r : mdi_volume_admit(s,label,st.st_dev);
 }
 
 int mdi_import_shared(struct md_inode_store *s, int source, const char *backing, struct mdi_node *node) {
     if (source < 0 || source >= MDI_SOURCES || (source && s->lifetime->sources[source] < 0)
-            || strlen(backing) != 32 || strspn(backing, "0123456789abcdef") != 32) return -EINVAL;
+            || !md_hex_id(backing)) return -EINVAL;
     struct stat st;
     if (fstatat(source ? s->lifetime->sources[source] : s->objects, backing, &st, AT_SYMLINK_NOFOLLOW)) return -errno;
     if (!S_ISREG(st.st_mode)) return -EINVAL;
     char id[33];
     int r = mdi_random_id(id);
+    dev_t label;
+    if (!r) r=mdi_volume_label(s,st.st_dev,&label);
     sqlite3_stmt *q = NULL;
-    if (!r) r = mdi_prepare(s, "INSERT INTO objects(object,kind,device,inode,backing,shared,source,logical_inode,logical_device,scope) "
-        "VALUES(?1,32768,?2,?3,?4,1,?5,?3,?2,?6)", &q);
+    if (!r) r = mdi_query_acquire(s, MDI_IMPORT_SHARED, &q);
     if (!r) r = mdi_bind_id(q, 1, id);
-    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 2, (sqlite3_int64)st.st_dev));
+    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 2, (sqlite3_int64)label));
     if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 3, (sqlite3_int64)st.st_ino));
     if (!r) r = mdi_bind_id(q, 4, backing);
     if (!r) r = mdi_sql_error(sqlite3_bind_int(q, 5, source));
     if (!r) r = mdi_bind_id(q,6,s->lifetime->scope);
     if (!r) r = mdi_sql_error(mdi_step(s, q));
-    sqlite3_finalize(q);
-    if (!r) r = mdi_node(s, id, node);
-    return r;
+    r=mdi_query_release(q,r);
+    return r ? r : mdi_node(s,id,node);
 }
 
 static int copy_attributes(int source, int destination,int overlay) {
@@ -211,16 +260,11 @@ static int replace_attributes(int source, int destination,int overlay) {
 }
 int mdi_replace_attributes(int source,int destination) { return replace_attributes(source,destination,0); }
 int mdi_overlay_replace_attributes(int source,int destination) { return replace_attributes(source,destination,1); }
-static int copy_bytes(struct md_inode_store *s, int source, int destination, off_t size) {
-    if (!s->reflink_unavailable) {
-        if (!ioctl(destination, FICLONE, source)) return 0;
-        if (errno != EOPNOTSUPP && errno != ENOTTY && errno != EXDEV && errno != EINVAL
-                && errno != EACCES && errno != EPERM) return -errno;
-        if (errno != EXDEV) s->reflink_unavailable = 1;
-    }
-    unsigned char buffer[65536];
+int mdi_copy_data(int source,int destination,off_t size,void *scratch,size_t capacity) {
+    if (!capacity || size<0) return -EINVAL;
+    unsigned char *buffer=scratch;
     for (off_t at = 0; at < size;) {
-        size_t take = (uint64_t)(size-at) > sizeof(buffer) ? sizeof(buffer) : (size_t)(size-at);
+        size_t take = (uint64_t)(size-at) > capacity ? capacity : (size_t)(size-at);
         ssize_t n = pread(source, buffer, take, at);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return n < 0 ? -errno : -ESTALE;
@@ -234,17 +278,50 @@ static int copy_bytes(struct md_inode_store *s, int source, int destination, off
     }
     return 0;
 }
-int mdi_copy_body(struct md_inode_store *s, int source, int destination, const struct stat *before) {
-    int r=copy_bytes(s,source,destination,before->st_size);
+static int copy_bytes(struct md_inode_store *s, int source, int destination, off_t size) {
+    if (!s->reflink_unavailable) {
+        if (!ioctl(destination, FICLONE, source)) return 0;
+        if (errno != EOPNOTSUPP && errno != ENOTTY && errno != EXDEV && errno != EINVAL
+                && errno != EACCES && errno != EPERM) return -errno;
+        if (errno != EXDEV) s->reflink_unavailable = 1;
+    }
+    unsigned char buffer[65536];
+    return mdi_copy_data(source,destination,size,buffer,sizeof(buffer));
+}
+struct backing_copy {
+    struct md_inode_store *store;
+    int source;
+    const struct stat *before;
+};
+static int copy_body(int destination,const void *context) {
+    const struct backing_copy *copy=context;
+    const struct stat *before=copy->before;
+    int source=copy->source;
+    int r=copy_bytes(copy->store,source,destination,before->st_size);
     if (!r) r=mdi_copy_attributes(source,destination);
     struct timespec times[2]={before->st_atim,before->st_mtim};
     if (!r && (fchmod(destination,before->st_mode&01777) || futimens(destination,times))) r=-errno;
-    if (!r) r=mdi_sync(s,destination);
     return r;
+}
+int mdi_clone_file(struct md_inode_store *s,const char *parent,struct mdi_node *node,
+        int source,const struct stat *before) {
+    return mdi_allocate_filled(s,parent,node,copy_body,&(struct backing_copy){s,source,before});
 }
 static int regular_backing(const struct mdi_node *node, const struct stat *st) {
     return node->kind==S_IFREG && S_ISREG(st->st_mode)
         && st->st_dev==node->device && st->st_ino==node->inode;
+}
+static int bind_body(struct md_inode_store *s,struct mdi_node *to,const char *backing,dev_t device,ino_t inode) {
+    sqlite3_stmt *q=NULL;
+    int r=mdi_query_acquire(s,MDI_BIND_BODY,&q);
+    if (!r) r=mdi_bind_id(q,1,backing);
+    if (!r && device!=s->lifetime->device) r=-EXDEV;
+    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,2,(sqlite3_int64)s->volume));
+    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,3,(sqlite3_int64)inode));
+    if (!r) r=mdi_bind_id(q,4,to->id);
+    if (!r) r=mdi_sql_error(mdi_step(s,q));
+    r=mdi_query_release(q,r);
+    return r ? r : mdi_node(s,to->id,to);
 }
 int mdi_copy_up(struct md_inode_store *s, struct mdi_node *node) {
     if (mdi_readonly(s)) return -EROFS;
@@ -254,35 +331,30 @@ int mdi_copy_up(struct md_inode_store *s, struct mdi_node *node) {
     if (node->kind != S_IFREG) return -EIO;
     int directory = mdi_backing_directory(s, node);
     if (directory < 0) return directory;
-    int source = openat(directory, node->backing, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int source = openat(directory, node->backing, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (source < 0) return -errno;
     struct stat before = {0}, after = {0};
     int r = fstat(source, &before) ? -errno : 0;
     if (!r && !regular_backing(node,&before)) r = -ESTALE;
-    char backing[33], temporary[48] = {0};
+    char temporary[sizeof(MDI_COPY_PREFIX)+32]=MDI_COPY_PREFIX;
+    char *backing=temporary+sizeof(MDI_COPY_PREFIX)-1;
     if (!r) r = mdi_random_id(backing);
     int destination = -1;
-    if (!r) snprintf(temporary, sizeof(temporary), ".copy-%s", backing);
     /* Prepare outside the watched backing directory, including the final close.
      * Publication exposes only future application IO to namespace observers. */
     if (!r && (destination = openat(s->lifetime->root, temporary, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0)
         r = -errno;
-    if (!r) r = mdi_copy_body(s,source,destination,&before);
-    if (!r && fstat(destination, &after)) r = -errno;
-    if (destination >= 0) { if (close(destination) && !r) r = -errno; destination = -1; }
-    if (!r && renameat(s->lifetime->root, temporary, s->objects, backing)) r = -errno;
+    if (!r) {
+        r=copy_body(destination,&(struct backing_copy){s,source,&before});
+        if (!r) r=mdi_sync(s,destination);
+        int inspected=fstat(destination,&after);
+        if (inspected && !r) r=-errno;
+        if (close(destination) && !r) r=-errno;
+        if (!inspected) r=md_publish_closed_file(s->lifetime->root,temporary,&after,s->objects,backing,r);
+    }
     if (!r) r=mdi_sync(s,s->objects);
     if (!r) r=mdi_sync(s,s->lifetime->root);
-    if (r && *temporary) unlinkat(s->lifetime->root, temporary, 0);
-    sqlite3_stmt *q = NULL;
-    if (!r) r = mdi_prepare(s, "UPDATE objects SET backing=?1,device=?2,inode=?3,shared=0,source=0 WHERE object=?4", &q);
-    if (!r) r = mdi_bind_id(q, 1, backing);
-    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 2, (sqlite3_int64)after.st_dev));
-    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 3, (sqlite3_int64)after.st_ino));
-    if (!r) r = mdi_bind_id(q, 4, node->id);
-    if (!r) r = mdi_sql_error(mdi_step(s, q));
-    sqlite3_finalize(q);
-    if (!r) r = mdi_node(s, node->id, node);
+    if (!r) r=bind_body(s,node,backing,after.st_dev,after.st_ino);
     close(source);
     /* Both backing names survive a failed/uncertain commit. A preexisting read
      * descriptor keeps its lower snapshot, as with overlayfs copy-up. */
@@ -290,15 +362,9 @@ int mdi_copy_up(struct md_inode_store *s, struct mdi_node *node) {
 }
 int mdi_bind_body(struct md_inode_store *s,const struct mdi_node *from,struct mdi_node *to) {
     if (from->source || from->shared) return -EIO;
-    sqlite3_stmt *q=NULL;
-    int r=mdi_prepare(s,"UPDATE objects SET backing=?1,device=?2,inode=?3,source=0,shared=0 WHERE object=?4",&q);
-    if (!r) r=mdi_bind_id(q,1,from->backing);
-    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,2,(sqlite3_int64)from->device));
-    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,3,(sqlite3_int64)from->inode));
-    if (!r) r=mdi_bind_id(q,4,to->id);
-    if (!r) r=mdi_sql_error(mdi_step(s,q));
-    sqlite3_finalize(q);
-    return r ? r : mdi_node(s,to->id,to);
+    if (!to->source && !to->shared && to->device==from->device && to->inode==from->inode
+            && !strcmp(to->backing,from->backing)) return 0;
+    return bind_body(s,to,from->backing,from->device,from->inode);
 }
 int md_inode_store_seal(struct md_inode_store *s) {
     if (strcmp(s->lifetime->scope,MDI_ROOT)) return -EINVAL;
@@ -306,8 +372,7 @@ int md_inode_store_seal(struct md_inode_store *s) {
     int r = mdi_begin(s, 1);
     if (r) return r;
     r=mdi_leaf_materialize(s);
-    if (!r) r=mdi_views_collect(s);
-    if (!r) r=mdi_views_busy(s);
+    if (!r) r=mdi_views_drain(s);
     if (!r && !s->lifetime->temporary && syncfs(s->objects)) r=-errno;
     if (!r) r = mdi_sql(s, "UPDATE properties SET value=1 WHERE key='sealed'");
     s->sync_requested=1;
@@ -344,7 +409,9 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
     if (device && s->nodev) r=-EACCES;
     struct stat observed;
     int leaf=!r && node.descriptor==original+1;
-    int use_observed=leaf && !(flags&O_PATH);
+    /* Original may still name the lower backing after copy-up. Only
+     * project this observation when it describes the current regular file. */
+    int use_observed=!r && regular_backing(&node,&physical) && (!(flags&O_PATH) || mutable);
     if (use_observed) {
         observed=physical;
         mdi_stat_project(&node,&observed);
@@ -352,10 +419,9 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
     if (!r) r=mdi_open_permission(s,&node,flags,use_observed ? &observed : NULL);
     if (!r) r=mdi_landlock_object(s,&node,s->image_open ? MD_LL_EXECUTE : md_landlock_open_access(flags,node.kind));
     if (!r && mutable && (flags & O_PATH) && s->identity) {
-        struct stat st;
-        r = mdi_stat(s, &node, &st);
-        if (!r && st.st_uid != s->identity->uid.fs
-                && !md_identity_file_capable(s->identity,st.st_uid,st.st_gid,CAP_FOWNER)) r = -EPERM;
+        if (!use_observed) r=mdi_stat(s,&node,&observed);
+        if (!r && observed.st_uid!=s->identity->uid.fs
+                && !md_identity_file_capable(s->identity,observed.st_uid,observed.st_gid,CAP_FOWNER)) r=-EPERM;
     }
     if (!r && native_plan && !md_open_native_kind(flags,node.kind)) r=-EXDEV;
     int copy_up=!r && write && (mutable || node.kind==S_IFREG)
@@ -369,6 +435,7 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
         r=mdi_write(s);
         if (!r) r=mdi_copy_up(s,&node);
     }
+    if (!r && deferred) return mdi_fifo_finish(s,&node,flags,0,completion);
     int fd = -1;
     int directory = r ? -1 : mdi_backing_directory(s, &node);
     if (!r && directory < 0) r = directory;
@@ -376,7 +443,7 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
         /* An old descriptor still resolves to its catalogue object after copy-up.
          * Reopen only the current backing. Keep the catalogue's named pin
          * for O_PATH|O_NOFOLLOW: a proc magic link would lose NOFOLLOW. */
-        int ready=!deferred && !device && !native_plan;
+        int ready=!device && !native_plan;
         if (ready && regular_backing(&node,&physical)
                 && (leaf || (flags&(O_PATH|O_NOFOLLOW))!=(O_PATH|O_NOFOLLOW)))
             fd=md_open_pinned(original,flags);
@@ -395,9 +462,7 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
     if (!r && (flags&O_DSYNC) && (!native_plan || s->write_transaction)) s->sync_requested=1;
     r = mdi_finish(s, r);
     if (r && fd >= 0) close(fd);
-    if (!r && deferred) return mdi_fifo_prepare(s, fd, completion);
-    if (!r && native_plan) *completion=(struct md_open_completion){.kind=MD_OPEN_PLAN,
-        .backing_device=st.st_dev,.backing_inode=st.st_ino,.mode=st.st_mode&S_IFMT};
+    if (!r && native_plan) *completion=md_open_plan(&st);
     if (!r) completion->native_leaf=node.native;
     if (!r && device) *completion=(struct md_open_completion){.kind=MD_OPEN_DEVICE,.device=node.rdev,.mode=node.kind};
     return r ? r : fd;

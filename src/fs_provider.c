@@ -2,6 +2,7 @@
 #include "fs_mount_internal.h"
 #include "startup_progress.h"
 #include "fs_control.h"
+#include "file_permissions.h"
 #include "host_fs_view.h"
 #include "sysfs_uevent.h"
 #include "inode_internal.h"
@@ -23,7 +24,7 @@ int md_fs_provider_mount(struct md_filesystem *fs,struct md_provider_tree *tree,
     md_view_location_close(&location); return error;
 }
 int md_fs_provider_operation(struct md_filesystem *fs,struct md_mount_namespace *view,
-        struct md_view_mount *mount,int fd,const struct md_fs_request *q,
+        struct md_view_mount *mount,int fd,const struct stat *selected,const struct md_fs_request *q,
         struct md_fs_result *out,const struct md_fs_output *output) {
     if (!mount || !mount->provider) return 0;
     switch (q->operation) {
@@ -41,22 +42,33 @@ int md_fs_provider_operation(struct md_filesystem *fs,struct md_mount_namespace 
         if (!out->error && type) ((struct md_fs_statfs *)output->data)->type=type;
         return 1;
     }
-    if (q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT) {
-        struct stat st;
-        int projected=md_host_fs_stat(mount->provider,fd,&st);
-        if (projected<0) { out->error=projected; return 1; }
-        if (projected) {
-            md_fs_stat_info(&st,&out->info); out->info.mount_id=mount->id;
-            return 1;
-        }
+    /* A descriptor request has no walk. Observe its carrier once, separately
+     * from the metadata a typed node presents to the guest. */
+    int query=q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT;
+    struct stat carrier,st;
+    if (query && !selected) {
+        if (fstat(fd,&carrier)) { out->error=-errno; return 1; }
+        selected=&carrier;
     }
     struct md_control_file file={0};
-    int managed=md_provider_tree_control(mount->provider,fd,&file);
-    if (!managed) managed=md_sysfs_uevent(mount->provider,fs->device_events,fd,&file);
+    int opening=q->operation==MD_FS_OPEN || q->operation==MD_FS_REOPEN;
+    int managed=query ? md_host_fs_stat(mount->provider,fd,selected,&st) : 0;
+    if (!managed) managed=md_provider_tree_control(mount->provider,fd,selected,&file);
+    if (!managed) managed=md_sysfs_uevent(mount->provider,fs->device_events,fd,
+        selected,&st,q->flags,opening ? &file : NULL);
     if (managed<0) { out->error=managed; return 1; }
+    if (query) {
+        if (!managed && q->operation==MD_FS_STAT && (q->flags&~AT_SYMLINK_NOFOLLOW)) out->error=-EINVAL;
+        if (file.ops) out->error=file.ops->stat(file.context,&st);
+        if (!out->error) {
+            md_fs_stat_info(managed ? &st : selected,&out->info);
+            md_fs_info_mount(&out->info,mount->id,md_view_same(selected,&mount->native));
+        }
+        md_control_file_release(file);
+        return 1;
+    }
     if (!managed) {
-        int write_open=(q->operation==MD_FS_OPEN || q->operation==MD_FS_REOPEN)
-            && !(q->flags&O_PATH) && (q->flags&(MD_O_ACCMODE|O_TRUNC));
+        int write_open=opening && !(q->flags&O_PATH) && (q->flags&(MD_O_ACCMODE|O_TRUNC));
         int write_xattr=q->operation==MD_FS_XATTR_OBJECT
             && (q->mode==MD_FS_XATTR_SET || q->mode==MD_FS_XATTR_REMOVE);
         if (write_open || write_xattr) {
@@ -68,23 +80,18 @@ int md_fs_provider_operation(struct md_filesystem *fs,struct md_mount_namespace 
     int result=0,handled=1;
     const struct md_identity *id=fs->store->identity;
     switch (q->operation) {
-    case MD_FS_STAT: case MD_FS_FSTAT: {
-        struct stat st; result=file.ops->stat(file.context,&st);
-        if (!result) { md_fs_stat_info(&st,&out->info); out->info.mount_id=mount->id; }
-        break;
-    }
     case MD_FS_ACCESS: {
         if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS) || q->mode&~7U) result=-EINVAL;
         else if ((q->mode&W_OK) && md_view_readonly(mount)) result=-EROFS;
         else {
             struct md_identity actor=md_identity_access(id,!!(q->flags&MD_AT_EACCESS));
-            result=file.ops->access(file.context,&actor,q->mode);
+            result=file.ops ? file.ops->access(file.context,&actor,q->mode) : md_file_permissions(&st,q->mode,&actor);
         }
         break;
     }
     case MD_FS_OPEN: case MD_FS_REOPEN: {
         unsigned flags=q->flags;
-        struct stat st; result=file.ops->stat(file.context,&st);
+        result=file.ops->stat(file.context,&st);
         if (result) break;
         int device=S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode);
         if (!(flags&O_PATH) && device
@@ -98,10 +105,10 @@ int md_fs_provider_operation(struct md_filesystem *fs,struct md_mount_namespace 
                 && !device) { result=-EROFS; break; }
         if (!output || !output->control) { out->requires_control=1; result=-EOPNOTSUPP; break; }
         struct md_fs_anchor *origin=NULL;
-        result=md_view_anchor_duplicate(fs,view,mount,fd,&origin);
+        result=md_view_anchor_pin(fs,view,mount,fd,selected,&origin);
         if (result) break;
-        int carrier=fcntl(fd,F_DUPFD_CLOEXEC,3);
-        result=md_fs_control_publish(carrier<0 ? -errno : carrier,file,origin,id,(int)flags,out,output);
+        int copy=fcntl(fd,F_DUPFD_CLOEXEC,3);
+        result=md_fs_control_publish(copy<0 ? -errno : copy,file,origin,id,(int)flags,out,output);
         md_fs_anchor_release(origin); break;
     }
     case MD_FS_GETCAP: case MD_FS_GETACL: result=-ENODATA; break;

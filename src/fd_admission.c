@@ -9,6 +9,7 @@ struct table {
     struct md_fd_order turn;
     int *aliases;
     unsigned count;
+    int single;
 };
 struct owner {
     struct owner *next;
@@ -78,8 +79,8 @@ int md_fd_admission_seal(struct md_fd_admission *a) {
     for (struct table *t=a->tables;t;t=t->next)
         if (md_fd_order_state(&t->turn)!=MD_RESOURCE_ORDER_RUNNING) return -EBUSY;
     for (struct table *t=a->tables;t;t=t->next) {
-        int error=md_fd_origins_aliases(&t->turn,a->object,NULL,0,&t->count);
-        if (!error && t->count) {
+        int error=md_fd_origins_aliases(&t->turn,a->object,&t->single,1,&t->count);
+        if (error==-ENOSPC) {
             t->aliases=calloc(t->count,sizeof(*t->aliases));
             error=t->aliases ? md_fd_origins_aliases(&t->turn,a->object,t->aliases,t->count,&t->count) : -ENOMEM;
         }
@@ -104,7 +105,7 @@ int md_fd_admission_next(struct md_fd_admission *a,struct md_fd_admission_reques
         struct owner *o=a->current;
         for (;a->number<o->table->count;++a->number,a->kind=0)
             for (;a->kind<MD_FD_SELECTOR_KINDS;++a->kind) if (a->selectors&(1U<<a->kind)) {
-                int fd=o->table->aliases[a->number];
+                int fd=o->table->aliases ? o->table->aliases[a->number] : o->table->single;
                 int ready=md_fd_selector_has(o->group,a->kind,fd);
                 if (ready<0) return a->error=ready;
                 if (ready) continue;
@@ -157,7 +158,7 @@ void md_fd_admission_release(struct md_fd_admission *a) {
     }
     while (a->tables) {
         struct table *t=a->tables; a->tables=t->next;
-        if (t->turn.table && md_fd_order_cancel(&t->turn)==1) md_fd_order_complete(&t->turn);
+        md_fd_order_release(&t->turn);
         md_fd_origins_unpin(t->files); free(t->aliases); free(t);
     }
     md_fd_object_release(a->object); free(a);

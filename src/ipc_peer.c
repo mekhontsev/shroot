@@ -6,7 +6,7 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
+#include "host_random.h"
 #include <unistd.h>
 
 enum { SEND_OFFER, RECEIVE_OFFER, SEND_CONFIRM, RECEIVE_CONFIRM, AGREED };
@@ -23,7 +23,7 @@ void md_ipc_peer_close(struct md_ipc_peer *p) {
 }
 int md_ipc_peer_open(struct md_ipc_credentials *s, int application, int control,
         uint64_t supported, uint64_t required, struct md_ipc_peer **out) {
-    if (!out || *out || (supported&~(uint64_t)MD_IPC_PEER_ORIGINS) || (required&~supported)) return -EINVAL;
+    if (!out || *out || !md_ipc_peer_local_features(supported,required)) return -EINVAL;
     long native_peer=md_fs_private_peer(control);
     if (native_peer<0) return (int)native_peer;
     int error;
@@ -37,7 +37,7 @@ int md_ipc_peer_open(struct md_ipc_credentials *s, int application, int control,
     p->offer=(struct md_ipc_peer_packet){.magic=MD_IPC_PEER_MAGIC,.version=MD_IPC_PEER_VERSION,
         .kind=MD_IPC_PEER_OFFER,.side=p->binding.connection.side,.supported=supported,.required=required};
     memcpy(p->offer.link,p->binding.connection.link,sizeof(p->offer.link));
-    if (!error && getrandom(p->offer.nonce,sizeof(p->offer.nonce),0)!=sizeof(p->offer.nonce)) error=-EIO;
+    if (!error) error=md_random_bytes(p->offer.nonce,sizeof(p->offer.nonce));
     if (error) md_ipc_peer_close(p);
     else { p->fd=control; *out=p; }
     return error;

@@ -32,6 +32,7 @@ static void groups(void) {
     for (unsigned i=0;i<65;i++) input[i]=3000+64-i;
     CHECK(!setgroups(65,input));
     CHECK(getgroups(0,NULL)==65 && getgroups(65,output)==65);
+    CHECK(syscall(SYS_getgroups,1UL<<32,NULL)==65);
     for (unsigned i=0;i<65;i++) CHECK(output[i]==3000+i);
     errno=0; CHECK(getgroups(64,output)==-1 && errno==EINVAL);
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
@@ -63,6 +64,48 @@ static void structured_identity(void) {
     header.version=0;
     errno=0; CHECK(syscall(SYS_capget,&header,caps)==-1 && errno==EINVAL);
     CHECK(header.version==_LINUX_CAPABILITY_VERSION_3);
+    /* A version query never imports the PID, even for an unknown ABI. */
+    uint32_t *version=(void *)(memory+page-sizeof(*version));
+    *version=0;
+    CHECK(!syscall(SYS_capget,version,NULL) && *version==_LINUX_CAPABILITY_VERSION_3);
+    CHECK(!syscall(SYS_capget,version,NULL));
+    errno=0; CHECK(syscall(SYS_capget,version,caps)==-1 && errno==EFAULT);
+    *version=0;
+    errno=0; CHECK(syscall(SYS_capget,version,caps)==-1 && errno==EINVAL);
+    CHECK(*version==_LINUX_CAPABILITY_VERSION_3);
+    *version=0;
+    errno=0; CHECK(syscall(SYS_capset,version,caps)==-1 && errno==EINVAL);
+    CHECK(*version==_LINUX_CAPABILITY_VERSION_3);
+    header.pid=-1;
+    CHECK(!syscall(SYS_capget,&header,NULL));
+    errno=0; CHECK(syscall(SYS_capget,&header,caps)==-1 && errno==EINVAL);
+    header.pid=INT32_MAX;
+    CHECK(!syscall(SYS_capget,&header,NULL));
+    errno=0; CHECK(syscall(SYS_capget,&header,caps)==-1 && errno==ESRCH);
+    /* A zombie still has credentials even though it no longer has a live
+     * descriptor table. Reaping, not exit, ends observation by PID. */
+    pid_t child=fork(); CHECK(child>=0);
+    if (!child) { CHECK(!setuid(1234)); _exit(0); }
+    siginfo_t info;
+    CHECK(!waitid(P_PID,child,&info,WEXITED|WNOWAIT));
+    header.pid=child;
+    CHECK(!syscall(SYS_capget,&header,caps) && !caps[0].effective && !caps[1].effective);
+    child_done(child);
+    struct rlimit child_limit;
+    errno=0; CHECK(syscall(SYS_prlimit64,child,RLIMIT_NPROC,NULL,&child_limit)==-1 && errno==ESRCH);
+    errno=0; CHECK(syscall(SYS_capget,&header,caps)==-1 && errno==ESRCH);
+    header.pid=0;
+    header.version=_LINUX_CAPABILITY_VERSION_1;
+    memset(&caps[1],0xab,sizeof(caps[1]));
+    CHECK(!syscall(SYS_capget,&header,caps) && caps[1].effective==0xabababab);
+    /* prctl takes an int operation followed by unsigned long operands. */
+    unsigned long high=1UL<<32;
+    int nnp=prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0);
+    CHECK(nnp>=0 && syscall(SYS_prctl,high|PR_GET_NO_NEW_PRIVS,0,0,0,0)==nnp);
+    CHECK(syscall(SYS_prctl,high|PR_GET_KEEPCAPS,0,0,0,0)==prctl(PR_GET_KEEPCAPS,0,0,0,0));
+    CHECK(syscall(SYS_prctl,high|PR_GET_SECCOMP,0,0,0,0)==prctl(PR_GET_SECCOMP,0,0,0,0));
+    errno=0; CHECK(syscall(SYS_prctl,PR_SET_NO_NEW_PRIVS,high|1,0,0,0)==-1 && errno==EINVAL);
+    CHECK(prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0)==nnp);
     struct rlimit before,after,next;
     CHECK(!getrlimit(RLIMIT_NPROC,&before)); next=before;
     if (next.rlim_cur>1) --next.rlim_cur;

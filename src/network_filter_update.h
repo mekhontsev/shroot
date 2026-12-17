@@ -6,7 +6,9 @@ struct md_network_forward_update;
 struct md_filter_port;
 /* Fabric lock held. Preparation reserves backing ports without publishing a
  * ruleset. The caller can still fail its reply and abort the prepared update.
- * Commit consumes next/update and returns the replaced catalogue. */
+ * Finish consumes the candidate catalogue and reservations on either
+ * outcome, including a failure before or during preparation. */
 int md_network_filter_prepare(struct md_network_namespace *,struct md_network_filter *,struct md_network_forward_update **,struct md_filter_port *failed);
-struct md_network_filter *md_network_filter_commit(struct md_network_namespace *,struct md_network_filter *,struct md_network_forward_update *);
+void md_network_filter_finish(struct md_network_namespace *,struct md_network_filter *,
+    struct md_network_forward_update *,int commit);
 #endif

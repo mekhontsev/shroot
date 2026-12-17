@@ -7,12 +7,19 @@
 #include "fs_engine.h"
 #include "fs_mounts.h"
 #include "guest_accounts.h"
+#include "elf_admission.h"
+#include "elf.h"
+#include "raw.h"
+#include "test_fd_accounting.h"
 #include "linux_abi.h"
 #include "file_permissions.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/prctl.h>
 #include <linux/securebits.h>
 #include <stdio.h>
@@ -92,7 +99,7 @@ static void capabilities(void) {
     md_identity_exec(&root,&next);
     assert(!(next.caps.permitted&~selected));
     md_identity_release(&next);
-    assert(!md_identity_enter_user_namespace(&user));
+    assert(!md_identity_enter_user_namespace(&user,UINT64_MAX));
     assert(user.caps.effective==MD_CAP_VALID);
     assert(!md_identity_capable_in(&user,NULL,CAP_NET_ADMIN));
     md_identity_release(&root); md_identity_release(&user);
@@ -307,7 +314,35 @@ static void accounts(struct md_inode_store *s) {
     assert(selected.uid.real==123 && selected.gid.real==456 && !md_identity_group_count(&selected));
     md_identity_release(&selected);
     assert(!md_inode_mkdir(s,-1,"/etc",0755));
+    assert(!md_inode_mkdir(s,-1,"/etc/shroot",0755));
+    assert(!md_inode_mknod(s,-1,"/etc/passwd",S_IFIFO|0600,0));
+    account_file(s,"/etc/group","shared:x:200:alice\n");
+    assert(!md_guest_user_resolve(&fs,"1000:shared",&selected));
+    assert(selected.uid.real==1000 && selected.gid.real==200 && !md_identity_group_count(&selected));
+    md_identity_release(&selected);
+    assert(!md_inode_unlink(s,-1,"/etc/group",0));
+    assert(!md_inode_mknod(s,-1,"/etc/shroot/render-node",S_IFIFO|0600,0));
+    struct md_guest_account account;
+    int retained=0;
+    for (unsigned i=0;i<3;++i) {
+        assert(md_guest_account_resolve(&fs,1000,&account)==-EINVAL);
+        md_fs_render_prepare(&fs);
+        assert(!fs.render_device.ops);
+        int current=(int)md_test_open_fds();
+        if (i) {
+            if (current!=retained) fprintf(stderr,"configuration FDs: %d -> %d\n",retained,current);
+            assert(current==retained);
+        } else retained=current;
+    }
+    assert(!md_inode_unlink(s,-1,"/etc/passwd",0));
+    assert(!md_inode_unlink(s,-1,"/etc/shroot/render-node",0));
     account_file(s,"/etc/passwd","root:x:0:0:Root:/root:/bin/sh\nalice:x:1000:100:Alice:/home/alice:/bin/sh\n");
+    assert(!md_inode_mknod(s,-1,"/etc/group",S_IFIFO|0600,0));
+    assert(md_guest_user_resolve(&fs,"alice",&selected)==-EINVAL);
+    assert(!md_guest_user_resolve(&fs,"alice:17",&selected));
+    assert(selected.uid.real==1000 && selected.gid.real==17 && !md_identity_group_count(&selected));
+    md_identity_release(&selected);
+    assert(!md_inode_unlink(s,-1,"/etc/group",0));
     account_file(s,"/etc/group","primary:x:100:\nshared:x:200:alice\nother:x:300:bob,alice\n");
     const char *forms[]={"alice","1000","alice:shared","1000:200","1000:shared","root"};
     for (unsigned i=0;i<sizeof(forms)/sizeof(*forms);i++) {
@@ -322,8 +357,82 @@ static void accounts(struct md_inode_store *s) {
     assert(md_guest_user_resolve(&fs,"alice:missing",&selected)==-ENOENT);
     assert(md_guest_user_resolve(&fs,"4294967295",&selected)==-EINVAL);
     assert(md_guest_user_resolve(&fs,"1000:",&selected)==-EINVAL);
+    selected=md_identity_new(1000,17);
+    const char *ids="1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,4294967294";
+    assert(!md_guest_groups_parse(&selected,ids));
+    char *text=NULL;
+    assert(!md_guest_group_argument(&selected,&text) && !strcmp(text,ids));
+    free(text);
+    const char *bad[]={"1,",",1","1,,2","4294967295","0,-1","3:4","1,5x"};
+    for (unsigned i=0;i<sizeof(bad)/sizeof(*bad);++i) {
+        assert(md_guest_groups_parse(&selected,bad[i])==-EINVAL);
+        assert(md_identity_group_count(&selected)==17 && md_identity_in_group(&selected,UINT32_MAX-1));
+    }
+    assert(!md_guest_groups_parse(&selected,"") && !md_identity_group_count(&selected));
+    md_identity_release(&selected);
+}
+static void snapshot_last_slot(void) {
+    md_page_size=(size_t)getpagesize();
+    struct {
+        Elf64_Ehdr header;
+        Elf64_Phdr load;
+    } elf={
+        .header={.e_type=ET_DYN,.e_machine=EM_AARCH64,.e_version=EV_CURRENT,
+            .e_ehsize=sizeof(Elf64_Ehdr),.e_phoff=sizeof(Elf64_Ehdr),
+            .e_phentsize=sizeof(Elf64_Phdr),.e_phnum=1},
+        .load={.p_type=PT_LOAD,.p_flags=PF_R|PF_X,.p_filesz=sizeof(elf),.p_memsz=sizeof(elf)}
+    };
+    memcpy(elf.header.e_ident,ELFMAG,SELFMAG);
+    elf.header.e_ident[EI_CLASS]=ELFCLASS64;
+    elf.header.e_ident[EI_DATA]=ELFDATA2LSB;
+    elf.header.e_ident[EI_VERSION]=EV_CURRENT;
+    int source=syscall(SYS_memfd_create,"source",MFD_CLOEXEC);
+    assert(source>=0 && write(source,&elf,sizeof(elf))==sizeof(elf));
+    int slot=dup(source);
+    assert(slot>=0 && !close(slot));
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    struct rlimit one={slot+1U,saved.rlim_max};
+    for (int native=1;native>=0;--native) {
+        struct md_exec_image *image=NULL;
+        assert(!setrlimit(RLIMIT_NOFILE,&one));
+        int result=md_exec_image_snapshot(source,0,0,S_IFREG|04755,NULL,native,&image);
+        assert(!setrlimit(RLIMIT_NOFILE,&saved));
+        if (result) fprintf(stderr,"snapshot native=%d: %s\n",native,strerror(-result));
+        assert(!result && image);
+        int copy=md_exec_image_dup(image);
+        md_exec_image_release(image);
+        assert(copy>=0 && fcntl(copy,F_GETFD)==FD_CLOEXEC);
+        assert(!md_elf_snapshot_check(copy,source,sizeof(elf)));
+        assert(pwrite(copy,"x",1,0)<0 && errno==EPERM);
+        assert(!close(copy));
+        int available=dup(source);
+        assert(available==slot && !close(available));
+    }
+    struct md_exec_image *image=NULL;
+    assert(pwrite(source,"#!",2,0)==2);
+    assert(md_exec_image_snapshot(source,0,0,S_IFREG|04755,NULL,1,&image)==-ENOEXEC && !image);
+    assert(lseek(source,0,SEEK_CUR)==sizeof(elf));
+    assert(!close(source));
+}
+static void sealed_image_identity(void) {
+    int a=syscall(SYS_memfd_create,"reference",MFD_CLOEXEC|MFD_ALLOW_SEALING);
+    int b=syscall(SYS_memfd_create,"candidate",MFD_CLOEXEC|MFD_ALLOW_SEALING);
+    assert(a>=0 && b>=0);
+    const int seals=F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL;
+    assert(write(a,"elf",3)==3 && write(b,"elf",3)==3);
+    assert(!fcntl(a,F_ADD_SEALS,seals));
+    assert(md_elf_snapshot_check(b,a,3)==-ESTALE);
+    assert(!fcntl(b,F_ADD_SEALS,seals));
+    assert(!md_elf_snapshot_check(b,a,3));
+    assert(md_elf_snapshot_check(b,a,2)==-ESTALE);
+    assert(lseek(a,0,SEEK_CUR)==3 && lseek(b,0,SEEK_CUR)==3);
+    close(b); close(a);
+    puts("PASS sealed image: independent content, seals, exact size and retained offsets");
 }
 int main(int argc, char **argv) {
+    snapshot_last_slot();
+    sealed_image_identity();
     assert(argc == 2); identities(); capabilities(); file_permissions(); concurrent_snapshots(); umask(0);
     struct md_inode_store *s = NULL;
     assert(!md_inode_store_open(argv[1], 1, &s));

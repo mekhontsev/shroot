@@ -31,7 +31,7 @@ guest_cc() {
         -fuse-ld=lld -std=c17 -O2 -g -Wall -Wextra -Werror -fPIC -nostdlib \
         "$@" -L"$lib" -l:"$libc"
 }
-for source in guest exec execfd exec_policy ipc process_image thread_identity arguments files namespace proc sockets; do
+for source in guest exec execfd exec_policy ipc process_image thread_identity arguments files namespace proc sockets xattrs; do
     name=md-$source-fixture
     if [ "$source" = guest ]; then name=md-fixture; fi
     if [ "$source" = sockets ]; then name=md-socket-fixture; fi
@@ -39,14 +39,13 @@ for source in guest exec execfd exec_policy ipc process_image thread_identity ar
         "$crt/crtn.o" -Wl,--dynamic-linker="$interpreter" -o "$out/$name"
 done
 runtime=$src/../src
-for source in xattrs lifecycle sandbox; do
+for source in lifecycle sandbox; do
     case "$source" in
-        xattrs) helper=$runtime/fd_metadata.c; define= ;;
-        lifecycle) helper=$runtime/event_wait.c; define=-DMD_GUEST_LIFECYCLE ;;
-        sandbox) helper=$runtime/event_wait.c; define=-DMD_GUEST_PROBE ;;
+        lifecycle) define=-DMD_GUEST_LIFECYCLE ;;
+        sandbox) define=-DMD_GUEST_PROBE ;;
     esac
     guest_cc -pie -DMD_NO_START -DMD_USE_LIBC $define "$crt/Scrt1.o" "$crt/crti.o" \
-        "$src/test_$source.c" "$helper" "$runtime/raw.c" "$runtime/memory.c" "$runtime/raw.S" \
+        "$src/test_$source.c" "$runtime/event_wait.c" "$runtime/raw.c" "$runtime/memory.c" "$runtime/raw.S" \
         "$crt/crtn.o" -Wl,--dynamic-linker="$interpreter" -o "$out/md-$source-fixture"
 done
 guest_cc -shared "$src/test_plugin.c" -Wl,-z,defs -o "$out/md-fixture.so"

@@ -49,7 +49,7 @@ uint32_t md_identity_setfsuid(struct md_identity *, uint32_t);
 uint32_t md_identity_setfsgid(struct md_identity *, uint32_t);
 int md_identity_setresuid(struct md_identity *, uint32_t, uint32_t, uint32_t);
 int md_identity_setresgid(struct md_identity *, uint32_t, uint32_t, uint32_t);
-int md_identity_no_new_privs(struct md_identity *, unsigned);
+int md_identity_no_new_privs(struct md_identity *, unsigned long);
 int md_identity_may_chroot(const struct md_identity *);
 int md_identity_capable(const struct md_identity *, unsigned);
 int md_identity_capable_in(const struct md_identity *, const struct md_user_namespace *, unsigned);
@@ -59,11 +59,12 @@ int md_identity_file_capable(const struct md_identity *, uint32_t uid, uint32_t 
 /* Stored IDs are canonical. Only syscall/ABI boundaries translate them. */
 uint32_t md_identity_visible_id(const struct md_identity *, int group, uint32_t);
 uint32_t md_identity_root(const struct md_identity *);
-int md_identity_enter_user_namespace(struct md_identity *);
+int md_identity_enter_user_namespace(struct md_identity *,uint64_t creator_nproc);
 int md_identity_join_user_namespace(struct md_identity *, struct md_user_namespace *);
-int md_identity_setgroups(struct md_identity *, uint32_t *, unsigned);
+int md_identity_setgroups_allowed(const struct md_identity *, unsigned);
+int md_identity_setgroups(struct md_identity *, const uint32_t *, unsigned);
 int md_identity_capset(struct md_identity *, uint64_t, uint64_t, uint64_t);
-long md_identity_cap_prctl(struct md_identity *, unsigned long, const unsigned long *);
+long md_identity_cap_prctl(struct md_identity *, int, const unsigned long *);
 void md_identity_exec(const struct md_identity *, struct md_identity *);
 
 /* Only the filesystem execution owner or explicit launcher supplies the logical owner and mode.
@@ -73,10 +74,6 @@ void md_identity_exec(const struct md_identity *, struct md_identity *);
  * exec preparation binds it to the selected image, never to a second pathname. */
 int md_exec_image_admit(int sealed_fd, uint32_t uid, uint32_t gid, mode_t mode,
     const struct md_file_capabilities *, struct md_exec_image **out);
-/* Filesystem-only binfmt C admission; the handler, not a shebang, authorizes
- * taking credentials from this sealed input instead of the interpreter ELF. */
-int md_exec_image_admit_interpreted(int sealed_fd,uint32_t uid,uint32_t gid,mode_t mode,
-    const struct md_file_capabilities *,struct md_exec_image **out);
 void md_exec_image_release(struct md_exec_image *);
 int md_exec_image_dup(const struct md_exec_image *);
 

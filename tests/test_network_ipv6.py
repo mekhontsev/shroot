@@ -532,44 +532,41 @@ def main():
     suite.entry_options = ['--env', 'SHROOT_MACHINE_ENTRY=' + ('1' if args.entry == 'lazy' else '0')]
     suite.report['entryMode'] = args.entry
     target = '/tmp/md-ipv6-' + suite.report['id']
-    info = suite.installed_environment(args.name, args.store)
     try:
+        info = suite.installed_environment(args.name, args.store)
         suite.upload(Path(__file__), suite.base + '/ipv6.py')
-        suite.command(suite.guest(info['store'], '--user', '0:0', '--', '/bin/mkdir', target))
-        suite.command(suite.guest(info['store'], '--user', '0:0', '--network', 'bridge',
-            '--dns', '2001:db8::53', '--bind-ro', suite.base, target, '--deadline-seconds', '90',
-            '--', '/usr/bin/python3', target + '/ipv6.py', '--guest'), timeout=100)
-        port, tcp, udp = reserve_pair(socket.AF_INET6)
-        tcp.close(); udp.close()
-        options = ['--network', 'bridge', '-p', f'[::1]:{port}:18080/tcp',
-                   '-p', f'[::1]:{port}:18080/udp']
-        server = Server(suite, suite.guest(info['store'], *options, '--deadline-seconds', '45',
-            '--', '/usr/bin/python3', '-u', '-c', SERVER, 'ipv6-', '6'))
-        try:
-            server.ready('NETWORK_READY')
-            exchange(port, b'ipv6-', socket.AF_INET6)
-            with socket.create_connection(('::1', port), timeout=5) as stream:
-                stream.sendall(b'stop'); assert stream.recv(64) == b'ipv6-stop'
-            server.completed()
-        finally:
-            server.close()
-        released(port, socket.AF_INET6)
-        if args.internet:
-            from docker_network_fixture import internet_ipv6
-            internet_ipv6()
-            suite.upload(Path(__file__).with_name('docker_network_fixture.py'),
-                                   suite.base + '/uplink.py')
-            for mode in ('routed', 'bridge'):
-                suite.command(suite.guest(info['store'], '--user', '0:0', '--network', mode,
-                    '--bind-ro', suite.base, target, '--deadline-seconds', '60',
-                    '--', '/usr/bin/python3', target + '/uplink.py', '--internet-ipv6'), timeout=75)
-            suite.report['ipv6InternetModes'] = ['native', 'routed', 'bridge']
+        with suite.guest_directories(suite.guest(info['store'], '--user', '0:0'), target):
+            suite.command(suite.guest(info['store'], '--user', '0:0', '--network', 'bridge',
+                '--dns', '2001:db8::53', '--bind-ro', suite.base, target, '--deadline-seconds', '90',
+                '--', '/usr/bin/python3', target + '/ipv6.py', '--guest'), timeout=100)
+            port, tcp, udp = reserve_pair(socket.AF_INET6)
+            tcp.close(); udp.close()
+            options = ['--network', 'bridge', '-p', f'[::1]:{port}:18080/tcp',
+                       '-p', f'[::1]:{port}:18080/udp']
+            server = Server(suite, suite.guest(info['store'], *options, '--deadline-seconds', '45',
+                '--', '/usr/bin/python3', '-u', '-c', SERVER, 'ipv6-', '6'))
+            try:
+                server.ready('NETWORK_READY')
+                exchange(port, b'ipv6-', socket.AF_INET6)
+                with socket.create_connection(('::1', port), timeout=5) as stream:
+                    stream.sendall(b'stop'); assert stream.recv(64) == b'ipv6-stop'
+                server.completed()
+            finally:
+                server.close()
+            released(port, socket.AF_INET6)
+            if args.internet:
+                from docker_network_fixture import internet_ipv6
+                internet_ipv6()
+                suite.upload(Path(__file__).with_name('docker_network_fixture.py'),
+                                       suite.base + '/uplink.py')
+                for mode in ('routed', 'bridge'):
+                    suite.command(suite.guest(info['store'], '--user', '0:0', '--network', mode,
+                        '--bind-ro', suite.base, target, '--deadline-seconds', '60',
+                        '--', '/usr/bin/python3', target + '/uplink.py', '--internet-ipv6'), timeout=75)
+                suite.report['ipv6InternetModes'] = ['native', 'routed', 'bridge']
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(suite.guest(info['store'], '--user', '0:0', '--', '/bin/rmdir', target))
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

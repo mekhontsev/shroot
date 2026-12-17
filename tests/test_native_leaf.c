@@ -11,9 +11,12 @@
 #include "inode_view.h"
 #include "landlock_policy.h"
 #include "fs_operation.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_capacity.h"
+#include "test_fd_flags.h"
 #include <inttypes.h>
 #include <dirent.h>
 #include <linux/fs.h>
@@ -26,11 +29,12 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
-static int gets,sets,syncs,changes,kill_after,fail_at;
+static int gets,metadata_gets,sets,syncs,changes,kill_after,fail_at;
 static int mknod_error;
 static int delayed_epoll=-1;
 static int epoll_error;
@@ -49,11 +53,14 @@ int __wrap_mknodat(int directory,const char *name,mode_t mode,dev_t device) {
     return __real_mknodat(directory,name,mode,device);
 }
 static unsigned leaf_stats;
+static const char *observed_backing;
+static unsigned backing_stats;
 static int replacement_directory=-1;
 int __real_fstatat(int,const char *,struct stat *,int);
 int __wrap_fstatat(int fd,const char *path,struct stat *st,int flags) {
     const char *name=strrchr(path,'/');
     if (!strcmp(name ? name+1 : path,"stat-observed")) ++leaf_stats;
+    if (observed_backing && !strcmp(path,observed_backing)) ++backing_stats;
     int result=__real_fstatat(fd,path,st,flags);
     if (!result && replacement_directory>=0 && !strcmp(name ? name+1 : path,"stat-race")) {
         assert(!renameat(replacement_directory,"race-replacement",replacement_directory,"stat-race"));
@@ -70,11 +77,15 @@ static int fail(void) {
 }
 ssize_t __real_fgetxattr(int,const char *,void *,size_t);
 ssize_t __wrap_fgetxattr(int fd,const char *name,void *value,size_t size) {
-    ++gets; return __real_fgetxattr(fd,name,value,size);
+    ++gets;
+    /* Count FD requests, not the libc or runtime fallback for O_PATH. */
+    if (!strcmp(name,MDI_NATIVE_METADATA)) ++metadata_gets;
+    return __real_fgetxattr(fd,name,value,size);
 }
 ssize_t __real_getxattr(const char *,const char *,void *,size_t);
 ssize_t __wrap_getxattr(const char *path,const char *name,void *value,size_t size) {
-    ++gets; return __real_getxattr(path,name,value,size);
+    ++gets;
+    return __real_getxattr(path,name,value,size);
 }
 int __real_fsetxattr(int,const char *,const void *,size_t,int);
 int __wrap_fsetxattr(int fd,const char *name,const void *value,size_t size,int flags) {
@@ -91,13 +102,21 @@ int __wrap_fchmod(int fd,mode_t mode) {
     return r;
 }
 int __real_fsync(int);
+static int swap_before_sync=-1;
 int __wrap_fsync(int fd) {
+    if (swap_before_sync>=0) {
+        int dir=swap_before_sync;
+        swap_before_sync=-1;
+        assert(!renameat(dir,"replacement",dir,"staged"));
+        errno=EIO;
+        return -1;
+    }
     ++syncs; if (fail()) return -1;
     int r=__real_fsync(fd);
     if (!r) after_change();
     return r;
 }
-static void reset(void) { gets=sets=syncs=changes=kill_after=fail_at=0; }
+static void reset(void) { gets=metadata_gets=sets=syncs=changes=kill_after=fail_at=0; }
 static void metadata(int fd,uint32_t uid,uint32_t gid,mode_t mode,nlink_t links) {
     struct stat st;
     assert(!mdi_native_stat(fd,&st));
@@ -110,14 +129,14 @@ static void identities(void) {
         struct stat st={.st_dev=(dev_t)bits,.st_ino=(ino_t)~bits};
         char expected[33],actual[33];
         test_format(expected,sizeof(expected),"%016" PRIx64 "%016" PRIx64,(uint64_t)st.st_dev,(uint64_t)st.st_ino);
-        assert(!mdi_leaf_id(&st,MDI_ROOT,actual) && !strcmp(actual,expected));
+        assert(!mdi_leaf_id(st.st_dev,st.st_ino,MDI_ROOT,actual) && !strcmp(actual,expected));
     }
     struct stat st={.st_dev=UINT64_C(0x0123456789abcdef),.st_ino=UINT64_C(0xfedcba9876543210)};
     char id[33];
-    assert(!mdi_leaf_id(&st,"ffffffffffffffffffffffffffffffff",id));
+    assert(!mdi_leaf_id(st.st_dev,st.st_ino,"ffffffffffffffffffffffffffffffff",id));
     assert(!strcmp(id,"fedcba98765432100123456789abcdef"));
-    assert(mdi_leaf_id(&st,"g0000000000000000000000000000000",id)==-EIO);
-    assert(mdi_leaf_id(&st,"",id)==-EIO);
+    assert(mdi_leaf_id(st.st_dev,st.st_ino,"g0000000000000000000000000000000",id)==-EIO);
+    assert(mdi_leaf_id(st.st_dev,st.st_ino,"",id)==-EIO);
     puts("PASS native identity encoding: stable format-17 IDs and scoped projection");
 }
 static void ordinary(int directory) {
@@ -183,22 +202,19 @@ static void pinned_birth(int directory) {
     assert(read(watch,event.bytes,sizeof(event.bytes))<0 && errno==EAGAIN);
     close(watch); assert(!unlinkat(directory,"pinned",0));
     int fd=mdi_native_pin_create(directory,"pinned",0,0,0644);
-    assert(fd>=0 && (fcntl(fd,F_GETFL)&O_PATH) && (fcntl(fd,F_GETFD)&FD_CLOEXEC));
+    assert(fd>=0 && (md_test_status_flags(fd)&O_PATH) && fcntl(fd,F_GETFD)==FD_CLOEXEC);
     metadata(fd,0,0,0644,1);
     close(fd); assert(!unlinkat(directory,"pinned",0));
     pid_t child=fork(); assert(child>=0);
     if (!child) {
-        struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-        limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-        int last=-1,next;
-        while ((next=fcntl(directory,F_DUPFD_CLOEXEC,0))>=0) last=next;
-        assert(errno==EMFILE && last>=0);
+        md_test_fd_limit();
+        int last=md_test_fd_fill_child(directory,0);
         assert(mdi_native_pin_create(directory,"pinned",0,0,0644)==-EMFILE);
         assert(fstatat(directory,"pinned",&st,0)<0 && errno==ENOENT);
-        close(last);
+        assert(!close(last));
         fd=mdi_native_pin_create(directory,"pinned",0,0,0644);
-        assert(fd>=0 && (fcntl(fd,F_GETFL)&O_PATH));
-        close(fd); assert(!unlinkat(directory,"pinned",0)); _exit(0);
+        assert(fd==last && (md_test_status_flags(fd)&O_PATH));
+        assert(!close(fd) && !unlinkat(directory,"pinned",0)); _exit(0);
     }
     int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
     puts("PASS native pin creation: no data open, single-slot capacity, EMFILE cleanup and pre-effect fallback");
@@ -246,6 +262,14 @@ static void interrupted(int directory,int point,int error) {
     close(fd); assert(!unlinkat(directory,name,0));
 }
 static void staged(int directory) {
+    int next=mdi_native_create(directory,"replacement",O_RDWR,0,0,0644);
+    assert(next>=0);
+    swap_before_sync=directory;
+    assert(mdi_native_prepare(directory,"staged",O_RDWR,42,43,0400,true)==-EIO);
+    assert(swap_before_sync<0);
+    metadata(next,0,0,0644,1);
+    assert(!unlinkat(directory,"staged",0));
+    close(next);
     for (int point=1;point<=3;++point) for (int error=0;error<2;++error) {
         reset();
         if (error) {
@@ -274,10 +298,10 @@ static void malformed(int directory) {
     assert(!fchmod(fd,01700));
     struct stat st;
     char id[33],scope[33];
-    assert(!fstat(fd,&st) && !mdi_leaf_id(&st,MDI_ROOT,id));
+    assert(!fstat(fd,&st) && !mdi_leaf_id(st.st_dev,st.st_ino,MDI_ROOT,id));
     strcpy(scope,MDI_ROOT); scope[12]='g';
-    assert(mdi_leaf_id(&st,scope,id)==-EIO);
-    scope[12]=0; assert(mdi_leaf_id(&st,scope,id)==-EIO);
+    assert(mdi_leaf_id(st.st_dev,st.st_ino,scope,id)==-EIO);
+    scope[12]=0; assert(mdi_leaf_id(st.st_dev,st.st_ino,scope,id)==-EIO);
     assert(mdi_native_stat(fd,&st)==-EIO);
     assert(mdi_native_metadata(fd,1,2,0000,true)==-EIO);
     assert(!fsetxattr(fd,MDI_NATIVE_METADATA,"bad",3,0));
@@ -304,14 +328,15 @@ static void metadata_reads(int directory) {
     acl.entries[42]=(struct md_acl_entry){MD_ACL_MASK,4,UINT32_MAX};
     acl.entries[43]=(struct md_acl_entry){MD_ACL_OTHER,4,UINT32_MAX};
     assert(md_acl_valid(&acl,sizeof(acl)));
-    assert(!mdi_native_attribute_set(fd,0,&acl,sizeof(acl),0644,true));
+    struct stat selected;
+    assert(!fstat(fd,&selected) && !mdi_native_attribute_set(fd,&selected,0,&acl,sizeof(acl),0644,true));
     reset(); metadata(fd,42,43,0644,1); assert(gets==3);
     unsigned char actual[sizeof(acl)];
     assert(mdi_native_attribute(path,0,actual,sizeof(actual))==sizeof(actual));
     assert(!memcmp(actual,&acl,sizeof(acl)));
     assert(mdi_native_attribute(fd,0,actual,sizeof(actual)-1)==-ERANGE);
     assert(!mdi_native_metadata(path,44,45,0600,true)); metadata(fd,44,45,0600,1);
-    assert(!mdi_native_attribute_set(fd,0,NULL,0,0600,true));
+    assert(!fstat(fd,&selected) && !mdi_native_attribute_set(fd,&selected,0,NULL,0,0600,true));
     reset(); metadata(path,44,45,0600,1); assert(gets==2);
     assert(mdi_native_attribute(fd,0,NULL,0)==-ENODATA);
     close(path); close(fd); assert(!unlinkat(directory,"metadata-reads",0));
@@ -344,6 +369,18 @@ static int contains(const char *names,ssize_t length,const char *name) {
     for (ssize_t at=0;at<length;at+=(ssize_t)strlen(names+at)+1) if (!strcmp(names+at,name)) return 1;
     return 0;
 }
+static const struct { uint32_t version; struct md_acl_entry entries[5]; } promoted_acl={2,{
+    {MD_ACL_USER_OBJ,6,UINT32_MAX},{MD_ACL_USER,4,1000},{MD_ACL_GROUP_OBJ,0,UINT32_MAX},
+    {MD_ACL_MASK,4,UINT32_MAX},{MD_ACL_OTHER,0,UINT32_MAX}}};
+static const uint32_t promoted_cap[]={0x02000001,1,0,0,0};
+static int check_promoted(void *data,unsigned type,const void *value,size_t size) {
+    unsigned *seen=data;
+    assert(!(*seen&type));
+    if (type==MD_ACL_ACCESS) assert(size==sizeof(promoted_acl) && !memcmp(value,&promoted_acl,size));
+    else assert(type==MDI_FILE_CAPABILITY && size==sizeof(promoted_cap) && !memcmp(value,promoted_cap,size));
+    *seen|=type;
+    return 0;
+}
 static void catalogue(const char *path) {
     struct md_inode_store *s; assert(!md_inode_store_open(path,1,&s));
     int directory=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(directory>=0);
@@ -351,11 +388,20 @@ static void catalogue(const char *path) {
     assert(!mdi_native_metadata(fd,42,43,0640,true));
     assert(!fsetxattr(fd,"user.visible","yes",3,0));
     struct stat physical; assert(!fstat(fd,&physical));
+    assert(!mdi_native_attribute_set(fd,&physical,0,&promoted_acl,sizeof(promoted_acl),0640,true));
+    assert(!fstat(fd,&physical));
+    assert(!mdi_native_attribute_set(fd,&physical,1,promoted_cap,sizeof(promoted_cap),0640,true));
     char marker[256]; ssize_t marker_size=fgetxattr(fd,MDI_NATIVE_METADATA,marker,sizeof(marker));
     assert(marker_size>0);
     struct mdi_node parent,node;
     assert(!mdi_begin(s,0) && !mdi_fd(s,directory,&parent));
+    reset();
     assert(!mdi_publication_promote(s,&parent,"leaf",&physical,&node));
+    unsigned seen=0;
+    assert(!mdi_stored_attributes(s,&node,check_promoted,&seen) && seen==(MD_ACL_ACCESS|MDI_FILE_CAPABILITY));
+    /* One complete record before committing intent, one after the move. */
+    if (metadata_gets>2) fprintf(stderr,"metadata reads during promotion: %d\n",metadata_gets);
+    assert(metadata_gets<=2);
     assert(!mdi_finish(s,0));
     struct stat st; assert(!md_inode_fstat(s,fd,&st));
     assert(st.st_uid==42 && st.st_gid==43 && (st.st_mode&07777)==0640 && st.st_ino==physical.st_ino);
@@ -591,7 +637,8 @@ static void creation_events(struct md_inode_store *s,int dir) {
     assert(sock>=0);
     for (unsigned i=0;i<2;++i) {
         const char *name=i ? "socket-events" : "fifo-events";
-        assert(!(i ? md_inode_socket_bind(s,dir,name,name,0600,sock) : md_inode_mkfifo(s,dir,name,0600)));
+        struct sockaddr_un bound;
+        assert(!(i ? md_inode_socket_bind(s,dir,name,name,0600,sock,&bound) : md_inode_mkfifo(s,dir,name,0600)));
         union { struct inotify_event align; char data[4096]; } events;
         ssize_t count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL);
         assert(count>0 && count==(ssize_t)(sizeof(events.align)+events.align.len));
@@ -693,26 +740,20 @@ static void user_leaves(struct md_inode_store *s) {
     s->identity=original; md_identity_release(&ids); close(dir);
     puts("PASS guest user native birth: umask, zero SQL writes, cold reopen, hardlink promotion and watch ordering");
 }
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned n=0;
-    while (readdir(dir)) ++n;
-    closedir(dir); return n;
-}
 static int match_key(void *context,const struct md_landlock_key *key) {
     return !strcmp(context,key->object);
 }
 static void pinned_rule(struct md_inode_store *s,int dir) {
     int fd=md_inode_create(s,dir,"pinned",0644); assert(fd>=0 && native_node(s,fd));
     struct md_landlock_key key={.store=s->lifetime}; assert(!md_inode_object_id(s,fd,key.object));
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_landlock_ruleset *rules=md_landlock_ruleset_new(MD_LL_FILE); assert(rules);
     assert(!md_landlock_rule_add(rules,&key,MD_LL_READ_FILE,fd));
-    assert(descriptors()==before+1);
+    assert(md_test_open_fds()==before+1);
     assert(!md_landlock_rule_add(rules,&key,MD_LL_WRITE_FILE,fd));
     struct md_landlock_policy *policy=md_landlock_restrict(NULL,rules); assert(policy);
     struct md_landlock_policy *child=md_landlock_restrict(policy,rules); assert(child);
-    assert(descriptors()==before+1);
+    assert(md_test_open_fds()==before+1);
     assert(!md_inode_unlink(s,dir,"pinned",0)); close(fd);
     fd=md_inode_create(s,dir,"pinned",0644); assert(fd>=0);
     char replacement[33]; assert(!md_inode_object_id(s,fd,replacement) && strcmp(key.object,replacement));
@@ -725,8 +766,8 @@ static void pinned_rule(struct md_inode_store *s,int dir) {
     assert(md_landlock_check(child,MD_LL_WRITE_FILE,match_key,replacement,inherited)==-EACCES);
     assert(!md_landlock_check(child,MD_LL_WRITE_FILE,match_key,key.object,inherited));
     md_landlock_ruleset_release(rules); md_landlock_release(policy);
-    assert(descriptors()==before+1);
-    md_landlock_release(child); assert(descriptors()==before);
+    assert(md_test_open_fds()==before+1);
+    md_landlock_release(child); assert(md_test_open_fds()==before);
     close(fd); assert(!md_inode_unlink(s,dir,"pinned",0));
     puts("PASS Landlock native inode pin: unlink/replacement isolation, immutable sharing and final FD release");
 }
@@ -772,6 +813,22 @@ static void stat_observation(struct md_inode_store *s,int dir,const char *path) 
     leaf_stats=0;
     assert(!md_inode_stat(s,dir,"stat-observed",0,&st) && st.st_size==37 && st.st_ino==first.st_ino);
     assert(leaf_stats==1);
+    struct md_fs_request check={.operation=MD_FS_ACCESS,.directory={dir},.path={"stat-observed"},.mode=R_OK};
+    leaf_stats=0;
+    assert(!md_inode_metadata(s,&check));
+    unsigned access_stats=leaf_stats;
+    struct md_fs_request chmod_request=check;
+    chmod_request.operation=MD_FS_CHMOD; chmod_request.mode=0644;
+    leaf_stats=0;
+    assert(!md_inode_metadata(s,&chmod_request));
+    if (access_stats!=1 || leaf_stats!=1)
+        fprintf(stderr,"native metadata observations: access=%u chmod=%u\n",access_stats,leaf_stats);
+    assert(access_stats==1 && leaf_stats==1);
+    leaf_stats=0;
+    int opened=md_inode_open(s,dir,"stat-observed",O_RDONLY,0);
+    assert(opened>=0 && !fstat(opened,&st) && st.st_ino==first.st_ino);
+    close(opened);
+    unsigned open_stats=leaf_stats;
     struct md_inode_store *writer; assert(!md_inode_store_open(path,0,&writer)); writer->identity=s->identity;
     struct md_fs_request change={.operation=MD_FS_CHOWN,.directory={fd},.attributes={.uid=42,.gid=43}};
     assert(!md_inode_metadata(writer,&change));
@@ -784,6 +841,11 @@ static void stat_observation(struct md_inode_store *s,int dir,const char *path) 
     assert(!md_inode_stat(s,dir,"stat-link",AT_SYMLINK_NOFOLLOW,&st) && S_ISLNK(st.st_mode));
     assert(md_inode_stat(s,dir,"stat-observed/",0,&st)==-ENOTDIR);
     struct md_identity user=md_identity_new(1000,1000);
+    s->identity=&user;
+    leaf_stats=0;
+    /* A named private xattr needs a second identity check after capture. */
+    assert(md_inode_metadata(s,&check)==-EACCES && leaf_stats==2);
+    s->identity=writer->identity;
     change=(struct md_fs_request){.operation=MD_FS_CHMOD,.directory={dir},.mode=0700};
     assert(!md_inode_metadata(writer,&change)); s->identity=&user;
     assert(md_inode_stat(s,-1,"/work/stat-observed",0,&st)==-EACCES);
@@ -797,6 +859,23 @@ static void stat_observation(struct md_inode_store *s,int dir,const char *path) 
     assert(!md_inode_stat(s,dir,"stat-old",0,&st) && st.st_ino==first.st_ino && st.st_uid==42);
     assert(!md_inode_link(writer,dir,"stat-observed",dir,"stat-alias",0));
     assert(!md_inode_stat(s,dir,"stat-observed",0,&st) && st.st_nlink==2 && st.st_size==99);
+    struct mdi_node promoted;
+    assert(!mdi_begin(s,0) && !mdi_fd(s,replacement,&promoted) && !mdi_finish(s,0));
+    assert(!promoted.native);
+    observed_backing=promoted.backing;
+    backing_stats=0;
+    opened=md_inode_open_object(s,promoted.id,O_RDONLY);
+    assert(opened>=0 && !fstat(opened,&st) && st.st_size==99);
+    close(opened);
+    unsigned object_stats=backing_stats;
+    backing_stats=0;
+    opened=md_inode_reopen(s,replacement,O_RDONLY,0);
+    assert(opened>=0 && !fstat(opened,&st) && st.st_size==99);
+    close(opened);
+    observed_backing=NULL;
+    if (open_stats!=1 || object_stats!=1 || backing_stats)
+        fprintf(stderr,"named stat calls: leaf=%u object=%u reopen=%u\n",open_stats,object_stats,backing_stats);
+    assert(open_stats==1 && object_stats==1 && !backing_stats);
     assert(!md_inode_unlink(writer,dir,"stat-observed",0));
     assert(md_inode_stat(s,dir,"stat-observed",0,&st)==-ENOENT);
     assert(!md_inode_unlink(writer,dir,"stat-alias",0));
@@ -805,6 +884,31 @@ static void stat_observation(struct md_inode_store *s,int dir,const char *path) 
     puts("PASS stat observation: one leaf lookup, fresh data and foreign metadata/rename/replacement/promotion, symlinks and search permission");
 }
 static void stat_replacement(struct md_inode_store *s,int dir) {
+    int before=md_inode_create(s,dir,"stat-race",0644);
+    int after=md_inode_create(s,dir,"race-replacement",0600);
+    assert(before>=0 && after>=0 && !ftruncate(after,73));
+    replacement_directory=dir;
+    assert(md_inode_open(s,dir,"stat-race",O_WRONLY|O_TRUNC,0)==-EIO);
+    struct stat retained;
+    assert(replacement_directory==-1 && !fstat(after,&retained) && retained.st_size==73);
+    assert(!md_inode_unlink(s,dir,"stat-race",0));
+    close(before); close(after);
+    const unsigned operations[]={MD_FS_CHMOD,MD_FS_CHOWN,MD_FS_UTIMENS};
+    for (unsigned i=0;i<sizeof(operations)/sizeof(operations[0]);++i) {
+        int old=md_inode_create(s,dir,"stat-race",0644);
+        int next=md_inode_create(s,dir,"race-replacement",0600);
+        assert(old>=0 && next>=0);
+        struct md_fs_request q={.operation=operations[i],
+            .directory={dir},.path={"stat-race"},.mode=0400,.attributes={.uid=45,.gid=46,.seconds={1,2}}};
+        replacement_directory=dir;
+        int r=md_inode_metadata(s,&q);
+        assert(replacement_directory==-1 && r==-ESTALE);
+        metadata(next,0,0,0600,1);
+        struct stat st;
+        assert(!fstat(next,&st) && st.st_mtim.tv_sec!=2);
+        assert(!md_inode_unlink(s,dir,"stat-race",0));
+        close(old); close(next);
+    }
     int original=md_inode_create(s,dir,"stat-race",0644);
     int replacement=md_inode_create(s,dir,"race-replacement",0644);
     assert(original>=0 && replacement>=0 && native_node(s,original) && native_node(s,replacement));
@@ -820,12 +924,60 @@ static void stat_replacement(struct md_inode_store *s,int dir) {
     close(original); close(replacement);
     puts("PASS native metadata race: unpinned lookup rejects replacement between stat and private-attribute capture");
 }
+static void watched_leaf(struct md_inode_store *s,int dir,const char *path) {
+    char name[NAME_MAX+1]; memset(name,'w',NAME_MAX); name[NAME_MAX]=0;
+    struct md_inode_store *peer;
+    assert(!md_inode_store_open(path,0,&peer)); peer->identity=s->identity;
+    int watch=md_inode_watch_create(s,IN_NONBLOCK); assert(watch>=0);
+    int other=md_inode_watch_create(s,IN_NONBLOCK); assert(other>=0);
+    unsigned mask=IN_MODIFY|IN_DELETE_SELF|IN_MOVE_SELF;
+    for (unsigned promote=0;promote<2;++promote) {
+        int file=md_inode_create(s,dir,name,0644); assert(file>=0 && native_node(s,file));
+        sqlite3_int64 before=sqlite3_total_changes64(s->db);
+        int wd=md_inode_watch_add_path(s,watch,dir,name,mask); assert(wd>0);
+        int second=md_inode_watch_add(s,other,file,mask); assert(second>0);
+        assert(md_inode_watch_add(s,watch,file,mask|IN_MASK_CREATE)==-EEXIST);
+        assert(sqlite3_total_changes64(s->db)==before && native_node(s,file));
+        assert(!md_inode_rename(peer,dir,name,dir,"renamed-watch",0));
+        struct inotify_event events[4];
+        if (promote) {
+            assert(!md_inode_link(peer,dir,"renamed-watch",dir,"watch-alias",0));
+            assert(!native_node(s,file));
+        } else assert(!md_inode_unlink(peer,dir,"renamed-watch",0));
+        int replacement=md_inode_create(s,dir,name,0644); assert(replacement>=0);
+        assert(write(replacement,"r",1)==1); close(replacement);
+        assert(write(file,"w",1)==1);
+        for (int k=0;k<2;++k) {
+            int reader=k ? other : watch,expected=k ? second : wd;
+            assert(md_inode_watch_read(s,reader,events,sizeof(events),NULL,NULL)==2*sizeof(*events));
+            assert(events[0].wd==expected && events[0].mask==IN_MOVE_SELF);
+            assert(events[1].wd==expected && events[1].mask==IN_MODIFY);
+        }
+        close(file);
+        assert(!md_inode_unlink(peer,dir,name,0));
+        if (promote) {
+            assert(md_inode_watch_add_path(s,watch,dir,"watch-alias",mask)==wd);
+            assert(!md_inode_unlink(peer,dir,"watch-alias",0));
+            assert(!md_inode_unlink(peer,dir,"renamed-watch",0));
+        }
+        for (int k=0;k<2;++k) {
+            int reader=k ? other : watch,expected=k ? second : wd;
+            assert(md_inode_watch_read(s,reader,events,sizeof(events),NULL,NULL)==2*sizeof(*events));
+            assert(events[0].wd==expected && events[0].mask==IN_DELETE_SELF);
+            assert(events[1].wd==expected && events[1].mask==IN_IGNORED);
+        }
+    }
+    close(other); close(watch); assert(!md_inode_watch_pump(s));
+    md_inode_store_close(peer);
+    puts("PASS native watches follow rename, open-unlinked IO and independent hardlink promotion");
+}
 static void hybrid(const char *path) {
     struct md_inode_store *s; assert(!md_inode_store_open(path,1,&s));
     struct md_identity ids=md_identity_new(0,0); s->identity=&ids;
     assert(s->native_files);
     assert(!md_inode_mkdir(s,-1,"work",0755));
     int dir=md_inode_open(s,-1,"work",O_RDONLY|O_DIRECTORY,0); assert(dir>=0);
+    watched_leaf(s,dir,path);
     stat_observation(s,dir,path);
     stat_replacement(s,dir);
     stable_source(s,dir);
@@ -1039,14 +1191,14 @@ static void materialization_cost(const char *path) {
             assert(!md_inode_mkdir(s,-1,name,0755));
         }
         assert(!mdi_begin(s,1));
-        sqlite3_progress_handler(s->db,100,count_sql_work,&work[pass]);
+        sqlite3_progress_handler(s->db,1,count_sql_work,&work[pass]);
         assert(!mdi_leaf_materialize(s));
         sqlite3_progress_handler(s->db,0,NULL,NULL);
         assert(!mdi_commit(s,0));
     }
     /* Count VM work, not elapsed time: four times the directories must not
      * cause a full scope scan and sort for each next directory. */
-    printf("materialization SQL work: 32=%u00 128=%u00 steps\n",work[0],work[1]);
+    printf("materialization SQL work: 32=%u 128=%u steps\n",work[0],work[1]);
     assert(work[0] && work[1]<=work[0]*6);
     md_inode_store_close(s); md_identity_release(&ids);
     puts("PASS directory materialization SQL work grows linearly");

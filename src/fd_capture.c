@@ -4,7 +4,7 @@
 #include <unistd.h>
 
 int md_fd_capture_native(pid_t actor,int *process,const int *numbers,unsigned count,struct md_received_fds **out) {
-    if (!process || !numbers || !count || count>254 || !out || *out) return -EINVAL;
+    if (!process || !numbers || !count || count>MD_FD_CAPTURE_MAX || !out || *out) return -EINVAL;
     struct md_received_fds *received=NULL;
     int error=md_received_fds_reserve(&received,count);
     for (unsigned i=0;!error && i<count;++i) {
@@ -28,7 +28,7 @@ void md_fd_capture_cancel(struct md_fd_capture *c) {
 }
 int md_fd_capture_progress(struct md_fd_capture *c, struct md_fd_origins *files, pid_t group,
         unsigned count, struct md_fd_capture_frame *out) {
-    if (!count || count>254 || c->packet.channel || (c->count && c->count!=count)) return -EINVAL;
+    if (!count || count>MD_FD_CAPTURE_MAX || c->packet.channel || (c->count && c->count!=count)) return -EINVAL;
     int error=0;
     if (!c->result) {
         error=md_received_fds_reserve(&c->result,count);
@@ -50,7 +50,7 @@ int md_fd_capture_progress(struct md_fd_capture *c, struct md_fd_origins *files,
     if (c->endpoint<0) return MD_FD_CAPTURE_ADMIT;
     unsigned n=count-c->offset;
     if (!n) return 0;
-    if (n>253) n=253;
+    if (n>MD_FD_RECEIPT_MAX) n=MD_FD_RECEIPT_MAX;
     error=md_fd_channel_capture_vector_begin(c->channel,group,n,c->result->fds+c->offset,&c->packet);
     if (error) return error;
     out->count=n; out->token=c->packet.request;

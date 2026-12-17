@@ -80,7 +80,7 @@ static int receive_fd(int channel, struct hello *value) {
     CHECK(cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS
         && cmsg->cmsg_len == CMSG_LEN(sizeof(int)) && !CMSG_NXTHDR(&message, cmsg));
     int fd; memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
-    CHECK(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
     return fd;
 }
 static int filter(const int *numbers, unsigned count) {
@@ -123,7 +123,7 @@ static void inject_zero(int listener, uint64_t id) {
     CHECK(!close(fd));
 }
 static void read_zero(int fd) {
-    CHECK(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
     char value = 1; CHECK(read(fd, &value, 1) == 1 && !value);
     CHECK(!close(fd));
 }

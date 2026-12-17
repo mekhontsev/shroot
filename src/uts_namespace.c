@@ -17,36 +17,32 @@ struct md_uts_namespace {
     pthread_mutex_t lock;
     struct md_uts_subscription *subscribers;
 };
-struct md_uts_namespace *md_uts_namespace_new(void) {
+static struct md_uts_namespace *create(const struct md_uts_namespace *source,struct md_user_namespace *owner) {
     struct md_uts_namespace *n=calloc(1,sizeof(*n));
     if (!n) return NULL;
-    if (uname(&n->names)) { free(n); return NULL; }
+    if (source) md_uts_namespace_read(source,&n->names);
+    else if (uname(&n->names)) { int saved=errno; free(n); errno=saved; return NULL; }
     int error=md_namespace_identity_new(&n->inode);
+    if (!error) error=-pthread_mutex_init(&n->lock,NULL);
     if (error) { free(n); errno=-error; return NULL; }
     atomic_init(&n->references,1);
-    pthread_mutex_init(&n->lock,NULL);
+    n->owner=md_user_namespace_retain(owner);
     for (unsigned i=0;i<2;++i) {
-        n->events[i]=md_control_event_new();
+        n->events[i]=source ? md_control_event_retain(source->events[i]) : md_control_event_new();
         if (!n->events[i]) { int saved=errno; md_uts_namespace_release(n); errno=saved; return NULL; }
     }
     return n;
+}
+struct md_uts_namespace *md_uts_namespace_new(void) {
+    return create(NULL,NULL);
 }
 struct md_uts_namespace *md_uts_namespace_retain(struct md_uts_namespace *n) {
     if (n) atomic_fetch_add_explicit(&n->references,1,memory_order_relaxed);
     return n;
 }
 struct md_uts_namespace *md_uts_namespace_copy(const struct md_uts_namespace *n, struct md_user_namespace *owner) {
-    if (!n) return NULL;
-    struct md_uts_namespace *copy=calloc(1,sizeof(*copy));
-    if (copy) {
-        int error=md_namespace_identity_new(&copy->inode);
-        if (error) { free(copy); errno=-error; return NULL; }
-        atomic_init(&copy->references,1); copy->owner=md_user_namespace_retain(owner);
-        pthread_mutex_init(&copy->lock,NULL);
-        md_uts_namespace_read(n,&copy->names);
-        for (unsigned i=0;i<2;++i) copy->events[i]=md_control_event_retain(n->events[i]);
-    }
-    return copy;
+    if (!n) { errno=EINVAL; return NULL; }
+    return create(n,owner);
 }
 void md_uts_namespace_release(struct md_uts_namespace *n) {
     if (n && atomic_fetch_sub_explicit(&n->references,1,memory_order_acq_rel)==1) {
@@ -65,16 +61,28 @@ void md_uts_namespace_read(const struct md_uts_namespace *n, struct utsname *nam
     *names=n->names;
     pthread_mutex_unlock((pthread_mutex_t *)&n->lock);
 }
-int md_uts_namespace_set(struct md_uts_namespace *n, int domain, const void *name, size_t size) {
-    if (!n || size>=sizeof(n->names.nodename)) return -EINVAL;
+int md_uts_namespace_set_suffix(struct md_uts_namespace *n,int domain,uint64_t offset,
+        const void *name,size_t size) {
+    if (!n) return -EINVAL;
     pthread_mutex_lock(&n->lock);
     char *target=domain ? n->names.domainname : n->names.nodename;
-    if (size) memcpy(target,name,size);
-    memset(target+size,0,sizeof(n->names.nodename)-size);
+    if (offset && offset>strlen(target)) {
+        pthread_mutex_unlock(&n->lock); return 0;
+    }
+    size_t available=sizeof(n->names.nodename)-(size_t)offset;
+    if (size>=available) size=available-1;
+    if (size) memcpy(target+offset,name,size);
+    memset(target+offset+size,0,available-size);
     for (struct md_uts_subscription *s=n->subscribers;s;s=s->next)
         md_uts_view_publish(s->view,&n->names);
     pthread_mutex_unlock(&n->lock);
-    return md_control_event_publish(n->events[!!domain]);
+    int error=md_control_event_publish(n->events[!!domain]);
+    return error ? error : 1;
+}
+int md_uts_namespace_set(struct md_uts_namespace *n,int domain,const void *name,size_t size) {
+    if (size>=sizeof(n->names.nodename)) return -EINVAL;
+    int result=md_uts_namespace_set_suffix(n,domain,0,name,size);
+    return result<0 ? result : 0;
 }
 void md_uts_namespace_unsubscribe(struct md_uts_subscription *s) {
     struct md_uts_namespace *n=s->owner;

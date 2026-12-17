@@ -4,6 +4,7 @@
 #include "network_message.h"
 #include <linux/netlink.h>
 struct md_network_fabric;
+struct md_network_interface;
 struct ifreq;
 struct md_network_route_ioctl;
 struct md_network_bridge_ioctl;
@@ -32,7 +33,7 @@ int md_network_route_legacy6(struct md_network_namespace *,const struct md_ident
 /* Device-owner lifecycle, under the fabric lock. Creation has already committed;
  * final close cannot depend on allocating a topology rollback journal. */
 void md_network_route_link_created(struct md_network_namespace *,unsigned);
-void md_network_route_link_removed(struct md_network_namespace *,unsigned);
+void md_network_route_notify_retirement(struct md_network_namespace *,const struct md_network_interface *,uint32_t groups);
 enum { MD_NETWORK_ROUTE_CAPPED_ACK=1, MD_NETWORK_ROUTE_STRICT=2 };
 long md_network_route(struct md_network_namespace *,const struct md_identity *,
     const struct nlmsghdr *,size_t,uint32_t,unsigned options,const struct md_network_target *,void *,size_t,

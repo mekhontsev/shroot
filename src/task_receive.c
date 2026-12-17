@@ -11,7 +11,7 @@ long md_task_receive_collect(struct md_task_receive_frame *frame) {
         frame->descriptors[frame->count++]=frame->input.socket;
         frame->total=1;
     }
-    while (frame->cursor<frame->input.count && frame->count<253) {
+    while (frame->cursor<frame->input.count && frame->count<MD_FD_RECEIPT_MAX) {
         struct md_msghdr *m;
         if (frame->input.batch) {
             struct md_mmsghdr *batch=(void *)frame->input.messages;
@@ -31,7 +31,7 @@ long md_task_receive_collect(struct md_task_receive_frame *frame) {
                 int *fds=(void *)MD_CMSG_DATA(h);
                 for (unsigned i=0;i<n;++i,++visited) {
                     if (visited<frame->offset) continue;
-                    if (frame->count==253) return 1;
+                    if (frame->count==MD_FD_RECEIPT_MAX) return 1;
                     frame->descriptors[frame->count++]=fds[i];
                     fds[i]=(int)frame->total++;
                     ++frame->offset;

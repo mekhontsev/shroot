@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "storage_database.h"
+#include "descriptor_path.h"
+#include "path_number.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -29,20 +31,15 @@ static int leaf(const char *name) {
         && !strchr(name,'/') && strlen(name)<=NAME_MAX;
 }
 /* Connections and their retained directory belong to the calling thread. */
-static const char directory_prefix[]="/proc/thread-self/fd/";
+static const char directory_prefix[]=MD_LOCAL_FD_DIRECTORY "/";
 static int retained_target(const char *path, const char **name) {
     if (!path || strncmp(path,directory_prefix,sizeof(directory_prefix)-1)) return -1;
-    const char *p=path+sizeof(directory_prefix)-1, *first=p;
-    unsigned fd=0;
-    while (*p>='0' && *p<='9') {
-        unsigned digit=(unsigned)(*p++-'0');
-        if (fd>((unsigned)INT_MAX-digit)/10) return -1;
-        fd=fd*10+digit;
-    }
-    if (p==first) return -1;
-    if (!*p) { *name=NULL; return (int)fd; }
-    if (*p++!='/' || !leaf(p)) return -1;
-    *name=p; return (int)fd;
+    const char *p;
+    int fd=md_path_number(path+sizeof(directory_prefix)-1,&p);
+    if (fd<0) return -1;
+    if (!*p) { *name=NULL; return fd; }
+    if (!leaf(p+1)) return -1;
+    *name=p+1; return fd;
 }
 static int retained_path(const char *path,const char **name) {
     int root=retained_target(path,name);

@@ -193,6 +193,12 @@ static void admission_file_waiters(void) {
                     }
                     assert(!close(fd));
                 }
+                /* The first event belongs to the owner. Its acknowledgement
+                 * lets the peer verify its own coverage on a fresh change. */
+                byte_read(go[0]);
+                assert(!sethostname("peer-waiters",12));
+                struct epoll_event out;
+                assert(epoll_wait(ep,&out,1,0)==1 && out.data.u64==42 && (out.events&EPOLLERR));
                 _exit(0);
             }
             byte_read(ready[0]); byte_write(go[1]);
@@ -200,6 +206,7 @@ static void admission_file_waiters(void) {
             assert(!epoll_ctl(ep,EPOLL_CTL_ADD,source,&event));
             assert(!sethostname("file-waiters",12));
             assert(epoll_wait(ep,&out,1,1000)==1 && out.data.u64==42);
+            byte_write(go[1]);
             int status;
             /* EVENT_WAIT: cold selector installation and the peer's queued
              * file/metadata/IPC turn must finish; the launch deadline fails deadlock. */
@@ -578,7 +585,11 @@ static void cold_admission(int protected,int infinite,int reject_first) {
     if (added) fprintf(stderr,"cold admission ADD: errno=%d protected=%d\n",errno,protected);
     assert(!added);
     assert(!sethostname("cold-admission",14));
-    int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    int status;
+    assert(waitpid(child,&status,0)==child);
+    if (status) fprintf(stderr,"cold admission: child status=%#x protected=%d infinite=%d reject=%d\n",
+        status,protected,infinite,reject_first);
+    assert(WIFEXITED(status) && !WEXITSTATUS(status));
     close(ready[0]); close(ready[1]); close(alias); close(ep); close(fd);
     printf("PASS mixed epoll: blocked native wait receives first virtual interest protected=%d infinite=%d\n",
         protected,infinite);
@@ -884,6 +895,77 @@ static void native_wait_capacity(void) {
     close(ready[0]); close(fd);
     puts("PASS mixed epoll: 64 filtered forked native waits leave shared transport available");
 }
+static void check_ready_vector(const int *sources,unsigned count) {
+    struct pollfd all[count];
+    fd_set input;
+    FD_ZERO(&input);
+    int limit=0;
+    for (unsigned i=0;i<count;++i) {
+        int fd=sources[i];
+        assert(fd>=0 && fd<FD_SETSIZE);
+        all[i]=(struct pollfd){fd,POLLIN,0};
+        FD_SET(fd,&input);
+        if (fd>=limit) limit=fd+1;
+    }
+    int ready=poll(all,count,0);
+    struct timeval zero={0};
+    int selected=select(limit,&input,NULL,NULL,&zero);
+    if (ready!=(int)count || selected!=(int)count)
+        fprintf(stderr,"mixed readiness: poll=%d select=%d expected=%u\n",ready,selected,count);
+    assert(ready==(int)count && selected==(int)count);
+    for (unsigned i=0;i<count;++i)
+        assert(all[i].revents==POLLIN && FD_ISSET(sources[i],&input));
+}
+static void ready_rotation(const char *fifo) {
+    sigset_t mask,previous;
+    sigemptyset(&mask); sigaddset(&mask,SIGUSR1); sigaddset(&mask,SIGSYS);
+    assert(!sigprocmask(SIG_BLOCK,&mask,&previous));
+    int ep=epoll_create1(EPOLL_CLOEXEC);
+    int reader=open(fifo,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+    int counter=eventfd(1,EFD_NONBLOCK|EFD_CLOEXEC);
+    sigdelset(&mask,SIGSYS);
+    int user=signalfd(-1,&mask,SFD_NONBLOCK|SFD_CLOEXEC);
+    sigemptyset(&mask); sigaddset(&mask,SIGSYS);
+    int sys=signalfd(-1,&mask,SFD_NONBLOCK|SFD_CLOEXEC);
+    int sources[]={reader,counter,user,sys,dup(sys)};
+    assert(ep>=0);
+    for (unsigned i=0;i<5;++i) {
+        struct epoll_event event={.events=EPOLLIN,.data.u64=i};
+        assert(sources[i]>=0 && !epoll_ctl(ep,EPOLL_CTL_ADD,sources[i],&event));
+    }
+    int writer=open(fifo,O_WRONLY|O_NONBLOCK|O_CLOEXEC);
+    assert(writer>=0);
+    byte_write(writer);
+    assert(!raise(SIGUSR1) && !raise(SIGSYS));
+    /* Poll and select must report all sources, not just the virtual signal. */
+    check_ready_vector(sources,sizeof(sources)/sizeof(*sources));
+    /* No draining, sleeps or new edges. Each ready registration must get a
+     * turn even when another kernel queue alone could fill the buffer. */
+    for (int slots=1;slots<=2;++slots) {
+        unsigned seen=0;
+        for (int turn=0;turn<20 && seen!=31;++turn) {
+            struct epoll_event out[2];
+            int n=epoll_wait(ep,out,slots,0);
+            assert(n>0 && n<=slots);
+            if (n==2) assert(out[0].data.u64!=out[1].data.u64);
+            for (int k=0;k<n;++k) {
+                assert(out[k].events==EPOLLIN && out[k].data.u64<5);
+                seen|=1U<<out[k].data.u64;
+            }
+        }
+        if (seen!=31) fprintf(stderr,"epoll rotation: slots=%d observed=%#x\n",slots,seen);
+        assert(seen==31);
+    }
+    struct signalfd_siginfo info;
+    assert(read(user,&info,sizeof(info))==sizeof(info) && info.ssi_signo==SIGUSR1);
+    assert(read(sys,&info,sizeof(info))==sizeof(info) && info.ssi_signo==SIGSYS);
+    byte_read(reader);
+    uint64_t value; assert(read(counter,&value,sizeof(value))==sizeof(value) && value==1);
+    struct epoll_event out; assert(!epoll_wait(ep,&out,1,0));
+    for (unsigned i=0;i<5;++i) assert(!close(sources[i]));
+    assert(!close(writer) && !close(ep) && !sigprocmask(SIG_SETMASK,&previous,NULL));
+    puts("PASS mixed epoll rotation: FIFO, eventfd, signalfd and alias with bounded output");
+}
 static void exclusive_sources(void) {
     char path[96];
     snprintf(path,sizeof(path),"/tmp/md-exclusive-%ld",(long)getpid());
@@ -922,6 +1004,7 @@ static void exclusive_sources(void) {
     }
     close(alias);
     for (unsigned i=0;i<2;++i) { assert(!epoll_wait(queues[i],&event,1,0)); close(queues[i]); }
+    ready_rotation(path);
     assert(!unlink(path));
 
     sigset_t mask,previous;
@@ -931,7 +1014,9 @@ static void exclusive_sources(void) {
     assert(signal>=0 && ep>=0);
     failed_first_add(ep,signal);
     event=(struct epoll_event){.events=EPOLLIN|EPOLLEXCLUSIVE,.data.u64=UINT64_MAX};
-    assert(!epoll_ctl(ep,EPOLL_CTL_ADD,signal,&event));
+    int added=epoll_ctl(ep,EPOLL_CTL_ADD,signal,&event);
+    if (added) fprintf(stderr,"exclusive signalfd ADD: ep=%d signal=%d errno=%d\n",ep,signal,errno);
+    assert(!added);
     event.events=EPOLLIN;
     assert(epoll_ctl(ep,EPOLL_CTL_MOD,signal,&event)==-1 && errno==EINVAL);
     for (unsigned round=0;round<8;++round) {

@@ -35,7 +35,7 @@ void test_descriptor_inode(void) {
     assert(!md_descriptor_inode_chown(object,&root,42,43));
     value=snapshot(object,&root);
     assert(value.st_uid==42 && value.st_gid==43 && (value.st_mode&07777)==0710);
-    assert(!md_identity_enter_user_namespace(&user));
+    assert(!md_identity_enter_user_namespace(&user,UINT64_MAX));
     assert(md_descriptor_inode_chown(object,&user,0,0)==-EINVAL);
     assert(md_descriptor_inode_chmod(object,&user,0777)==-EPERM);
     value=snapshot(object,&user);

@@ -1,9 +1,10 @@
 #define _GNU_SOURCE
 #include "device_events.h"
+#include "netlink_socket.h"
+#include "packet_carrier.h"
 #include "fd_selector.h"
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <linux/netlink.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -18,8 +19,10 @@ struct subscription {
     struct md_fd_object object;
     struct md_device_events *bus;
     struct subscription *next;
-    int peer,type,bound,error;
-    uint32_t port,groups;
+    struct md_packet_carrier carrier;
+    int type,error;
+    uint32_t port;
+    struct md_netlink_groups groups;
 };
 struct md_device_events {
     atomic_uint references;
@@ -35,7 +38,7 @@ struct udev_header {
 };
 struct md_device_events *md_device_events_new(void) {
     struct md_device_events *b=calloc(1,sizeof(*b)); if (!b) return NULL;
-    atomic_init(&b->references,1); b->next_port=UINT32_MAX;
+    atomic_init(&b->references,1);
     int error=pthread_mutex_init(&b->lock,NULL);
     if (error) { free(b); errno=error; return NULL; }
     return b;
@@ -51,7 +54,7 @@ void md_device_events_release(struct md_device_events *b) {
 void md_device_events_stop(struct md_device_events *b) {
     if (!b) return;
     pthread_mutex_lock(&b->lock); b->stopped=1;
-    for (struct subscription *s=b->subscribers;s;s=s->next) shutdown(s->peer,SHUT_RDWR);
+    for (struct subscription *s=b->subscribers;s;s=s->next) shutdown(s->carrier.peer,SHUT_RDWR);
     pthread_mutex_unlock(&b->lock);
 }
 static void destroy(struct md_fd_object *object) {
@@ -61,7 +64,7 @@ static void destroy(struct md_fd_object *object) {
     while (*p && *p!=s) p=&(*p)->next;
     if (*p) *p=s->next;
     pthread_mutex_unlock(&s->bus->lock);
-    close(s->peer); md_device_events_release(s->bus); free(s);
+    md_packet_carrier_close(&s->carrier); md_device_events_release(s->bus); free(s);
 }
 static const struct md_fd_object_type type={.destroy=destroy,.selectors=1U<<MD_FD_SELECTOR_PROC};
 int md_device_events_is(const struct md_fd_object *object) { return object && object->type==&type; }
@@ -71,16 +74,13 @@ int md_device_events_socket(struct md_device_events *b,int flags,struct md_fd_ob
     int base=flags&15;
     if (base!=SOCK_DGRAM && base!=SOCK_RAW) return -ESOCKTNOSUPPORT;
     struct subscription *s=calloc(1,sizeof(*s)); if (!s) return -ENOMEM;
-    int pair[2];
-    if (socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair)) { int e=-errno; free(s); return e; }
-    if (fcntl(pair[1],F_SETFL,O_NONBLOCK) || ((flags&SOCK_NONBLOCK) && fcntl(pair[0],F_SETFL,O_NONBLOCK))) {
-        int e=-errno; close(pair[0]); close(pair[1]); free(s); return e;
-    }
-    md_fd_object_init(&s->object,&type); s->bus=md_device_events_retain(b); s->peer=pair[1]; s->type=base;
+    int guest=md_packet_carrier_open(&s->carrier,flags,MD_PACKET_EVENT);
+    if (guest<0) { free(s); return guest; }
+    md_fd_object_init(&s->object,&type); s->bus=md_device_events_retain(b); s->type=base;
     pthread_mutex_lock(&b->lock); s->next=b->subscribers; b->subscribers=s;
-    if (b->stopped) shutdown(s->peer,SHUT_RDWR);
+    if (b->stopped) shutdown(s->carrier.peer,SHUT_RDWR);
     pthread_mutex_unlock(&b->lock);
-    *fd=pair[0]; *out=&s->object; return 0;
+    *fd=guest; *out=&s->object; return 0;
 }
 static uint32_t hash(const char *text) {
     /* udev's wire filter is MurmurHash2 with seed zero, not a host ABI hash. */
@@ -95,33 +95,40 @@ static uint32_t hash(const char *text) {
 }
 int md_device_events_publish(struct md_device_events *b,const char *action,const char *path,
         const char *subsystem,const char *properties,size_t size) {
-    if (!b || !action || !path || !subsystem || (size && properties[size-1])) return -EINVAL;
-    char packet[8192],kernel[8192];
+    char packet[8192];
+    if (!b || !action || !path || !subsystem || (size && !properties)) return -EINVAL;
+    if (size>sizeof(packet)-sizeof(struct udev_header)) return -EMSGSIZE;
+    if (size && properties[size-1]) return -EINVAL;
     struct udev_header h={.prefix="libudev",.magic=htonl(0xfeedcafe),.header_size=sizeof(h),
         .offset=sizeof(h),.subsystem=htonl(hash(subsystem)),.tags_hi=UINT32_MAX,.tags_lo=UINT32_MAX};
+    int prefix=snprintf(packet,sizeof(packet),"%s@%s",action,path);
+    if (prefix<0 || (size_t)prefix>=sizeof(packet)) return -EMSGSIZE;
+    char *fields=packet+prefix+1;
+    size_t available=sizeof(packet)-(size_t)prefix-1;
     pthread_mutex_lock(&b->lock);
-    uint64_t sequence=++b->sequence;
-    int n=snprintf(packet+sizeof(h),sizeof(packet)-sizeof(h),"ACTION=%s%cDEVPATH=%s%cSUBSYSTEM=%s%cSEQNUM=%llu%c",
-        action,0,path,0,subsystem,0,(unsigned long long)sequence,0);
-    int prefix=snprintf(kernel,sizeof(kernel),"%s@%s",action,path);
-    if (n<0 || prefix<0 || sizeof(h)+(size_t)n+size>sizeof(packet) || (size_t)prefix+1+n+size>sizeof(kernel)) {
+    int n=snprintf(fields,available,"ACTION=%s%cDEVPATH=%s%cSUBSYSTEM=%s%cSEQNUM=%llu",
+        action,0,path,0,subsystem,0,(unsigned long long)++b->sequence);
+    if (n<0 || (size_t)n+1+size>available || sizeof(h)+(size_t)n+1+size>sizeof(packet)) {
         pthread_mutex_unlock(&b->lock); return -EMSGSIZE;
     }
-    h.size=(uint32_t)n+(uint32_t)size; memcpy(packet,&h,sizeof(h));
-    if (size) memcpy(packet+sizeof(h)+n,properties,size);
-    memcpy(kernel+prefix+1,packet+sizeof(h),h.size);
+    h.size=(uint32_t)n+1+(uint32_t)size;
+    /* Both wire formats share the property list. The private group word
+     * survives payload truncation by the socket filter or the reader. */
+    uint32_t group;
+    struct iovec parts[]={{&group,sizeof(group)},{0},{fields,(size_t)n+1},{(void *)properties,size}};
+    struct msghdr message={.msg_iov=parts,.msg_iovlen=size ? 4 : 3};
     for (struct subscription *s=b->subscribers;s && !b->stopped;s=s->next) {
-        for (unsigned group=1;group<=2;group<<=1) if (s->bound && (s->groups&group)) {
-            const void *data=group==1 ? (void *)kernel : (void *)packet;
-            size_t length=group==1 ? (size_t)prefix+1+h.size : sizeof(h)+h.size;
-            if (send(s->peer,data,length,MSG_DONTWAIT|MSG_NOSIGNAL)<0)
+        for (group=1;group<=2;++group) if (s->groups.mask&(1U<<(group-1))) {
+            parts[1]=group==1 ? (struct iovec){packet,(size_t)prefix+1} : (struct iovec){&h,sizeof(h)};
+            if (sendmsg(s->carrier.peer,&message,MSG_DONTWAIT|MSG_NOSIGNAL)<0)
                 s->error=errno==EAGAIN ? ENOBUFS : errno;
         }
     }
     pthread_mutex_unlock(&b->lock); return 0;
 }
-static int port_used(struct md_device_events *b,uint32_t port) {
-    for (struct subscription *s=b->subscribers;s;s=s->next) if (s->bound && s->port==port) return 1;
+static int port_used(void *registry,uint32_t port) {
+    struct md_device_events *b=registry;
+    for (struct subscription *s=b->subscribers;s;s=s->next) if (s->port==port) return 1;
     return 0;
 }
 long md_device_events_call(struct md_fd_object *object,long nr,const unsigned long *a,
@@ -130,25 +137,27 @@ long md_device_events_call(struct md_fd_object *object,long nr,const unsigned lo
     struct subscription *s=(void *)object; struct md_device_events *b=s->bus;
     long result=-EOPNOTSUPP;
     pthread_mutex_lock(&b->lock);
-    if (nr==SYS_bind) {
+    if (md_packet_carrier_option(nr,a,1))
+        result=md_packet_carrier_sockopt(&s->carrier,nr,a,data,capacity,size);
+    else if (nr==SYS_bind) {
         result=-EINVAL;
-        if (size==sizeof(struct sockaddr_nl)) {
+        if (size>=sizeof(struct sockaddr_nl) && size<=sizeof(struct sockaddr_storage)) {
             const struct sockaddr_nl *address=data;
             if (address->nl_family!=AF_NETLINK) result=-EAFNOSUPPORT;
             else if (address->nl_groups&~3U) result=-EPERM;
-            else if (!s->bound) {
-                uint32_t port=address->nl_pid ? address->nl_pid : (uint32_t)pid;
-                if (!address->nl_pid) while (port_used(b,port)) port=b->next_port--;
-                if (port_used(b,port)) result=-EADDRINUSE;
-                else { s->port=port; s->groups=address->nl_groups; s->bound=1; result=0; }
+            else {
+                result=md_netlink_bind_port(&s->port,address->nl_pid,pid,&b->next_port,port_used,b);
+                if (!result) md_netlink_groups_bind(&s->groups,address->nl_groups);
             }
         }
     } else if (nr==SYS_getsockname && capacity>=sizeof(struct sockaddr_nl)) {
-        struct sockaddr_nl address={.nl_family=AF_NETLINK,.nl_pid=s->port,.nl_groups=s->groups};
+        struct sockaddr_nl address={.nl_family=AF_NETLINK,.nl_pid=s->port,.nl_groups=s->groups.mask};
         memcpy(data,&address,sizeof(address)); result=sizeof(address);
     } else if (nr==SYS_getsockopt && capacity>=4) {
         int value=0; result=sizeof(value);
-        if (a[1]==SOL_NETLINK && a[2]==NETLINK_LIST_MEMBERSHIPS) value=(int)s->groups;
+        if (a[1]==SOL_NETLINK && a[2]==NETLINK_LIST_MEMBERSHIPS) {
+            value=(int)s->groups.mask; result=s->groups.bytes;
+        }
         else if (a[1]!=SOL_SOCKET) result=-ENOPROTOOPT;
         else switch (a[2]) {
         case SO_DOMAIN: value=AF_NETLINK; break;
@@ -158,14 +167,20 @@ long md_device_events_call(struct md_fd_object *object,long nr,const unsigned lo
         default: result=-ENOPROTOOPT; break;
         }
         if (result>0) memcpy(data,&value,4);
-    } else if (nr==SYS_setsockopt && a[1]==SOL_NETLINK && size==4) {
-        int group; memcpy(&group,data,4);
-        if (a[2]==NETLINK_ADD_MEMBERSHIP || a[2]==NETLINK_DROP_MEMBERSHIP) {
+    } else if (nr==SYS_setsockopt && a[1]==SOL_NETLINK) {
+        if (size<sizeof(int)) result=-EINVAL;
+        else if (a[2]!=NETLINK_ADD_MEMBERSHIP && a[2]!=NETLINK_DROP_MEMBERSHIP) result=-ENOPROTOOPT;
+        else {
+            int group; memcpy(&group,data,sizeof(group));
             if (group<1 || group>2) result=-EPERM;
-            else { if (a[2]==NETLINK_ADD_MEMBERSHIP) s->groups|=1U<<(group-1); else s->groups&=~(1U<<(group-1)); result=0; }
-        } else result=-ENOPROTOOPT;
+            else {
+                md_netlink_groups_update(&s->groups,group,a[2]==NETLINK_ADD_MEMBERSHIP);
+                result=0;
+            }
+        }
     } else if (nr==SYS_read || nr==SYS_readv || nr==SYS_recvfrom || nr==SYS_recvmsg) {
-        result=-s->error; s->error=0;
-    } else if (nr==SYS_write || nr==SYS_sendmsg || nr==SYS_sendto) result=-EPERM;
+        result=s->error ? -s->error : (int)s->carrier.options;
+        s->error=0;
+    } else if (nr==SYS_write || nr==SYS_writev || nr==SYS_sendmsg || nr==SYS_sendto) result=-EPERM;
     pthread_mutex_unlock(&b->lock); return result;
 }

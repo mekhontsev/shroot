@@ -54,9 +54,11 @@ static int directory(struct md_inode_store *s, int fd, struct mdi_node *node, in
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0) return -errno;
     if (flags & O_PATH) return -EBADF;
-    int attached = 1;
-    int r = require_attached ? mdi_fd_membership(s, fd, node, &attached) : mdi_fd(s, fd, node);
-    return r ? r : node->kind != S_IFDIR ? -ENOTDIR : attached ? 0 : -ENOENT;
+    if (require_attached && s->statistics) ++s->statistics->membership_queries;
+    int r=mdi_fd(s,fd,node);
+    if (r) return r;
+    if (node->kind!=S_IFDIR) return -ENOTDIR;
+    return require_attached && !node->attached ? -ENOENT : 0;
 }
 static int native_entries(struct md_inode_store *s,const struct mdi_node *node,void *out,
         size_t capacity,size_t *used,int64_t start,int64_t *offset) {
@@ -142,14 +144,13 @@ static ssize_t read_entries(struct md_inode_store *s, int fd, void *out, size_t 
         int rc = mdi_step(s, q);
         if (rc==SQLITE_DONE) { native_start=NATIVE_BASE; break; }
         if (rc != SQLITE_ROW) { r = mdi_sql_failure(rc); break; }
-        int length = sqlite3_column_bytes(q, 1);
-        const char *name = sqlite3_column_blob(q, 1);
-        if (!name || length < 1 || length > NAME_MAX || memchr(name, 0, (size_t)length)
-                || memchr(name, '/', (size_t)length)) { r = -EIO; break; }
+        const char *name;
+        int length=mdi_borrow_name(q,1,&name);
+        if (length<0) { r=length; break; }
         int64_t next = sqlite3_column_int64(q, 0) + 2;
         if (next <= offset || next>=NATIVE_BASE) { r = -EOVERFLOW; break; }
         size_t n = md_directory_record_write((char *)out + used, capacity-used, name, (size_t)length,
-            (uint64_t)sqlite3_column_int64(q, 2), next, (uint8_t)(sqlite3_column_int(q, 3) >> 12));
+            (uint64_t)sqlite3_column_int64(q, 2), next, md_directory_record_type(sqlite3_column_int(q, 3)));
         if (!n) { if (!used) r = -EINVAL; break; }
         used += n; offset = next;
         if (capacity-used<md_directory_record_size(1)) break;

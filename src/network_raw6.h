@@ -1,6 +1,6 @@
 #ifndef MD_NETWORK_RAW6_H
 #define MD_NETWORK_RAW6_H
-#include "network_packet.h"
+#include "network_namespace.h"
 #include "network_multicast.h"
 #include "network_raw_observe.h"
 #include <netinet/icmp6.h>
@@ -16,8 +16,7 @@ struct md_network_raw6 {
     struct in6_addr local, remote;
     int peer, bound, connected, overflow, protocol, checksum, broadcast;
     int unicast_hops, receive_hops, receive_info, timestamp, traffic_class;
-    unsigned device, local_scope, remote_scope;
-    uint64_t device_policy, local_policy;
+    struct md_network_device device, local_scope, remote_scope;
 };
 void md_network_raw6_attach(struct md_network_raw6 *,struct md_network_namespace *,int,int protocol);
 void md_network_raw6_detach(struct md_network_raw6 *);

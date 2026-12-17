@@ -4,51 +4,17 @@
 #include "raw.h"
 #include "fd_cleanup.h"
 #include "directory_record.h"
+#include "path_number.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
-#include <sys/signalfd.h>
 #include <sys/wait.h>
 
 #define MD_GRACE_NS 2000000000LL
 #define MD_REAP_NS 10000000000LL
-static const int watched[] = {SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGQUIT};
 
-long md_process_signals_open(struct md_process_signals *state) {
-    struct md_kernel_action action = {0};
-    uint64_t mask = (1ULL << (SIGCHLD - 1)) | (1ULL << (SIGTERM - 1)) |
-                    (1ULL << (SIGINT - 1)) | (1ULL << (SIGHUP - 1)) | (1ULL << (SIGQUIT - 1));
-    long r = RAW4(rt_sigprocmask, SIG_BLOCK, &mask, &state->previous_mask, 8);
-    if (r < 0) return r;
-    for (unsigned i = 0; i < sizeof(watched) / sizeof(*watched); ++i) {
-        r = RAW4(rt_sigaction, watched[i], &action, &state->previous[i], 8);
-        if (r < 0) return r;
-    }
-    r = RAW4(signalfd4, -1, &mask, 8, SFD_CLOEXEC | SFD_NONBLOCK);
-    if (r >= 0) state->fd = (int)r;
-    return r;
-}
-long md_process_signals_restore(const struct md_process_signals *state) {
-    for (unsigned i = 0; i < sizeof(watched) / sizeof(*watched); ++i) {
-        long r = RAW4(rt_sigaction, watched[i], &state->previous[i], 0, 8);
-        if (r < 0) return r;
-    }
-    return RAW4(rt_sigprocmask, SIG_SETMASK, &state->previous_mask, 0, 8);
-}
-long md_process_signals_read(int fd) {
-    int cancel = 0;
-    for (;;) {
-        struct signalfd_siginfo signal;
-        long n = RAW3(read, fd, &signal, sizeof(signal));
-        if (n == -EINTR) continue;
-        if (n == -EAGAIN) return cancel;
-        if (n != sizeof(signal)) return n < 0 ? n : -EIO;
-        if (signal.ssi_signo != SIGCHLD && !cancel) cancel = signal.ssi_signo;
-    }
-}
 long md_process_signal(int fd, int signal) {
     long r = RAW4(pidfd_send_signal, fd, signal, 0, 0);
     return r == -ESRCH ? 0 : r;
@@ -76,7 +42,8 @@ long md_process_signal_child(int pid, int signal) {
      * With a positive PID and flags zero, neither error proves child ownership. */
     if (fd<0) return fd==-ESRCH || fd==-EINVAL || fd==-ENOENT ? 0 : fd;
     siginfo_t info={0};
-    long r=RAW5(waitid,P_PIDFD,fd,&info,WEXITED|WNOHANG|WNOWAIT|__WALL,0);
+    long r;
+    do { r=RAW5(waitid,P_PIDFD,fd,&info,WEXITED|WNOHANG|WNOWAIT|__WALL,0); } while (r==-EINTR);
     /* __WALL can expose a ptrace stop even with WEXITED. WNOWAIT proves
      * ownership without consuming it; only terminal codes mean no live child. */
     if (!r && (!info.si_pid || (info.si_code!=CLD_EXITED && info.si_code!=CLD_KILLED
@@ -91,11 +58,15 @@ long md_process_signal_child(int pid, int signal) {
  * guest/private-helper membership. Quiescence is established by wait4(ECHILD),
  * never by this best-effort discovery snapshot. */
 long md_process_signal_children(int signal) {
-    long dir = RAW4(openat, AT_FDCWD, "/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    long dir;
+    do { dir=RAW4(openat, AT_FDCWD, "/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0); } while (dir==-EINTR);
     if (dir < 0) return dir;
     char buffer[4096];
     long result = 0, n;
-    while ((n = RAW3(getdents64, dir, buffer, sizeof(buffer))) > 0) {
+    for (;;) {
+        n=RAW3(getdents64,dir,buffer,sizeof(buffer));
+        if (n==-EINTR) continue;
+        if (n<=0) break;
         for (long offset = 0; offset < n;) {
             struct md_directory_entry entry;
             if (!md_directory_record_read(buffer+offset,(size_t)(n-offset),&entry)) {
@@ -104,10 +75,9 @@ long md_process_signal_children(int signal) {
             }
             const char *name=buffer+offset+offsetof(struct md_directory_entry,name);
             offset += entry.size;
-            unsigned long pid = 0;
-            while (*name >= '0' && *name <= '9' && pid <= INT_MAX) pid = pid * 10 + (*name++ - '0');
-            if (*name || !pid || pid > INT_MAX) continue;
-            long r=md_process_signal_child((int)pid,signal);
+            int pid=md_proc_pid(name,NULL);
+            if (!pid) continue;
+            long r=md_process_signal_child(pid,signal);
             if (r==-EACCES || r==-EPERM) continue;
             if (r < 0) { result = r; goto done; }
         }
@@ -120,29 +90,31 @@ done:
 
 long md_process_guard(long owner, const char *bootstrap,
                       char **argv, char **env, const struct md_process_signals *inherited) {
-    struct md_process_signals signals;
+    /* After fork, ppoll and read on the inherited signalfd see this process's
+     * pending signals. No epoll registration or signal state is shared. */
+    const int signal_fd=inherited->fd;
     /* A login shell owns foreground job control inside its inherited PTY session.
      * Headless launches get a private session; neither path changes process ownership. */
-    long tty = RAW4(openat, AT_FDCWD, "/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+    long tty;
+    do { tty=RAW4(openat,AT_FDCWD,"/dev/tty",O_RDWR|O_NOCTTY|O_CLOEXEC,0); } while (tty==-EINTR);
     if (tty >= 0) RAW1(close, tty);
     if ((tty < 0 && RAW0(setsid) < 0) || RAW2(prctl, PR_SET_CHILD_SUBREAPER, 1) < 0 ||
-        RAW2(prctl, PR_SET_PDEATHSIG, SIGTERM) < 0 || md_process_signals_open(&signals) < 0)
+        RAW2(prctl, PR_SET_PDEATHSIG, SIGTERM) < 0)
         return 125;
-    RAW1(close, inherited->fd);
     if (RAW0(getppid) != owner) return 125;
     long guest = RAW5(clone, SIGCHLD, 0, 0, 0, 0);
     if (guest < 0) return 125;
     if (!guest) {
-        RAW1(close, signals.fd);
+        RAW1(close, signal_fd);
         if (md_process_signals_restore(inherited) < 0) RAW1(exit_group, 125);
         md_die("execute namespace guest", RAW3(execve, bootstrap, argv, env));
     }
-    int failed = md_process_close_fds(&signals.fd, 1) < 0;
+    int failed = md_process_close_fds(&signal_fd, 1) < 0;
     int root_status = 125, root_seen = 0, result = failed ? 125 : 0, phase = failed ? 2 : 0;
     int reap_expired = 0;
     int64_t deadline = failed ? md_event_now() + MD_REAP_NS : INT64_MAX;
     for (;;) {
-        long cancel = reap_expired ? 0 : md_process_signals_read(signals.fd);
+        int cancel = reap_expired ? 0 : md_process_cancellation(signal_fd);
         if (cancel && !phase) {
             result = cancel < 0 ? 125 : 128 + cancel;
             phase = 1;
@@ -178,7 +150,7 @@ long md_process_guard(long owner, const char *bootstrap,
                 return 125; /* No ownership proof means no broad kill fallback. */
             }
         }
-        struct pollfd fds[] = {{signals.fd, POLLIN, 0}};
+        struct pollfd fds[] = {{signal_fd, POLLIN, 0}};
         /* EVENT_WAIT: child exits or owner cancellation/death.
          * Grace expiration escalates TERM to KILL; final expiry reports incomplete cleanup. */
         long r = md_event_wait(fds, 1, deadline);

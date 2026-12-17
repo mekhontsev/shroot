@@ -79,12 +79,19 @@ static long poll_value(void *context) {
     }
     return mask;
 }
-static int poll_native(void *context) { return ((struct md_fifo_readiness *)context)->active; }
+static int poll_wait(void *context,long *mask,int *descriptor) {
+    struct md_fifo_readiness *f=context;
+    if (f->active) return 1;
+    *mask=poll_value(f);
+    if (*mask<0) return (int)*mask;
+    if (f->active) return 1;
+    return descriptor ? poll_descriptor(f,descriptor) : 0;
+}
 static int subscribe(void *context,int native,uint32_t events,struct md_control_file *out) {
     return md_control_subscription(md_fifo_readiness_control(context),native,-1,events,out);
 }
 static const struct md_control_file_ops operations={.poll_descriptor=poll_descriptor,.poll=poll_value,
-    .poll_native=poll_native,.poll_subscribe=subscribe};
+    .poll_wait=poll_wait,.poll_subscribe=subscribe};
 struct md_control_file md_fifo_readiness_control(struct md_fifo_readiness *f) {
     return f ? (struct md_control_file){&operations,f} : (struct md_control_file){0};
 }

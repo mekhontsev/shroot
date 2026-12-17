@@ -2,7 +2,7 @@
 #define MD_LANDLOCK_POLICY_H
 #include <stdint.h>
 #include "inode_lifetime.h"
-#include "control_file.h"
+#include <sys/types.h>
 
 enum { MD_LANDLOCK_ABI=1, MD_LANDLOCK_LAYERS=16 };
 #define MD_LL_EXECUTE (1ULL<<0)
@@ -31,7 +31,6 @@ struct md_landlock_scope { uint64_t inherited[MD_LANDLOCK_LAYERS]; char root[33]
 struct md_landlock_ruleset;
 struct md_landlock_policy;
 struct md_landlock_ruleset *md_landlock_ruleset_new(uint64_t handled);
-struct md_landlock_ruleset *md_landlock_ruleset_retain(struct md_landlock_ruleset *);
 void md_landlock_ruleset_release(struct md_landlock_ruleset *);
 /* A nonnegative native FD is borrowed and retained by the immutable rule pin. */
 int md_landlock_rule_add(struct md_landlock_ruleset *,const struct md_landlock_key *,uint64_t,int native_fd);
@@ -46,7 +45,4 @@ int md_landlock_collect(const struct md_landlock_policy *,
     int (*matches)(void *,const struct md_landlock_key *),void *,uint64_t *grants);
 uint64_t md_landlock_open_access(int flags,mode_t kind);
 uint64_t md_landlock_make_access(mode_t kind);
-int md_landlock_ruleset_open(struct md_landlock_ruleset *,const struct md_identity *,
-    const struct md_control_file_ops **,void **);
-struct md_landlock_ruleset *md_landlock_ruleset_control(struct md_control_file);
 #endif

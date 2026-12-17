@@ -55,6 +55,23 @@ static void acknowledge(struct md_control_file ui,int result) {
     u.retval=result; assert(!control(ui,UI_END_FF_UPLOAD,0,&u));
     assert(control(ui,UI_END_FF_UPLOAD,0,&u)==-EINVAL);
 }
+static void check_feedback_queue(struct md_control_file ui,struct md_control_file ev,struct pollfd *poller) {
+    struct input_event gain={.type=EV_FF,.code=FF_GAIN},events[MD_INPUT_QUEUE];
+    for (unsigned i=0;i<=MD_INPUT_QUEUE;++i) {
+        gain.value=(int)i;
+        assert(ev.ops->write(ev.context,NULL,&gain,sizeof(gain),0)==sizeof(gain));
+    }
+    assert(ui.ops->read(ui.context,NULL,events,sizeof(events),0)==-ENOBUFS);
+    assert(ui.ops->read(ui.context,NULL,events,sizeof(events),0)==sizeof(events));
+    for (unsigned i=0;i<MD_INPUT_QUEUE;++i) assert(events[i].code==FF_GAIN && events[i].value==(int)i);
+    ui.ops->read_commit(ui.context,sizeof(events[0]));
+    assert(ui.ops->readable(ui.context) && poll(poller,1,0)==1);
+    assert(ev.ops->write(ev.context,NULL,&gain,sizeof(gain),0)==sizeof(gain));
+    assert(ui.ops->read(ui.context,NULL,events,sizeof(events),0)==sizeof(events));
+    for (unsigned i=0;i<MD_INPUT_QUEUE;++i) assert(events[i].value==(int)i+1);
+    ui.ops->read_commit(ui.context,sizeof(events));
+    assert(!ui.ops->readable(ui.context) && !poll(poller,1,0));
+}
 int main(void) {
     int wake=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(wake>=0);
     struct md_input_bus *bus=NULL; assert(!md_input_bus_new(wake,NULL,NULL,&bus));
@@ -90,6 +107,12 @@ int main(void) {
     struct input_event play={.type=EV_FF,.code=0,.value=1};
     assert(ev.ops->write(ev.context,NULL,&play,sizeof(play),0)==sizeof(play));
     assert(receive(ui).value==1);
+    /* Host focus changes only affect the physical controller provider. */
+    md_input_neutralize_physical(bus);
+    unsigned char keys[(KEY_CNT+7)/8]={0};
+    assert(control(ev,EVIOCGKEY(sizeof(keys)),0,keys)==sizeof(keys));
+    assert(keys[BTN_SOUTH/8]&(1U<<(BTN_SOUTH%8)));
+    assert(!ev.ops->readable(ev.context) && !ui.ops->readable(ui.context));
     pending=upload(ev,0); acknowledge(ui,-EACCES);
     assert(pending->resume(pending,&result,sizeof(result))==-EACCES); pending->dispose(pending);
     pending=upload(ev,0); struct input_event canceled=receive(ui); pending->dispose(pending);
@@ -108,6 +131,18 @@ int main(void) {
     assert(ev.ops->read(ev.context,NULL,&peek,sizeof(peek),0)==-ENODEV);
     md_control_file_release(ev);
     configure(ui); assert(!md_input_node(bus,32,0,&evnode)); ev=open_node(evnode); md_control_file_release(evnode);
+    check_feedback_queue(ui,ev,&poller);
+    pending=upload(ev,-1);
+    assert(ui.ops->read(ui.context,NULL,&peek,sizeof(peek),0)==sizeof(peek) && peek.code==UI_FF_UPLOAD);
+    stale.request_id=(unsigned)peek.value;
+    assert(!control(ui,UI_DEV_DESTROY,0,NULL));
+    assert(!ui.ops->readable(ui.context) && !poll(&poller,1,0));
+    assert(pending->resume(pending,&result,sizeof(result))==-ENODEV);
+    md_control_file_release(ev);
+    configure(ui); assert(!md_input_node(bus,32,0,&evnode)); ev=open_node(evnode); md_control_file_release(evnode);
+    assert(control(ui,UI_BEGIN_FF_UPLOAD,0,&stale)==-EINVAL);
+    pending->dispose(pending);
+    assert(ui.ops->read(ui.context,NULL,&peek,sizeof(peek),0)==-EAGAIN);
     pending=upload(ev,-1); md_control_file_release(ui);
     assert(pending->resume(pending,&result,sizeof(result))==-ENODEV); pending->dispose(pending);
     assert(ev.ops->read(ev.context,NULL,&peek,sizeof(peek),0)==-ENODEV); md_control_file_release(ev);

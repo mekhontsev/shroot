@@ -7,54 +7,166 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static unsigned node_index(const struct md_mount_namespace *view, const struct md_view_mount *mount) {
     return mount==&view->base ? 0 : (unsigned)(mount-view->tree->mounts)+1;
 }
 
-static int detach(struct md_filesystem *fs, const unsigned *removed) {
-    struct md_mount_namespace *view=fs->mounts;
-    struct md_fs_mounts *tree=view->tree;
-    struct md_view_mount base=view->base;
-    unsigned count=tree ? tree->count : 0;
-    struct md_view_mount *next=calloc(count ? count : 1,sizeof(*next));
-    if (!next) return -ENOMEM;
-    if (count) memcpy(next,tree->mounts,count*sizeof(*next));
-    if (removed[0]) { base.detached=1; base.links=(struct md_mount_links){0}; }
-    for (unsigned i=0;i<count;++i) if (removed[i+1]) {
-        next[i].detached=1; next[i].links=(struct md_mount_links){0};
+/* Published layouts borrow the live endpoints. Only the copy of the
+ * affected view is provisional, and only graph readers need such a copy. */
+static int stage_detach(struct md_mount_namespace *view,const unsigned char *removed,
+        struct md_mount_graph_change *change) {
+    unsigned count=view->tree ? view->tree->count : 0;
+    struct md_view_mount *nodes=calloc(count+1,sizeof(*nodes));
+    if (!nodes) return -ENOMEM;
+    nodes[0]=view->base;
+    if (count) memcpy(nodes+1,view->tree->mounts,count*sizeof(*nodes));
+    for (unsigned i=0;i<=count;++i) if (removed[i]) {
+        nodes[i].detached=1;
+        nodes[i].links=(struct md_mount_links){0};
     }
-    struct md_mount_layout layout={.base=&base,.root=view->root,.entries=next,.count=count};
-    /* Foreign readers can derive deletion from the same retained store. They
-     * cannot publish topology, and never gain authority over the owner graph. */
-    int r=md_mount_graph_foreign(view) ? 0 : md_mount_graph_update(view,&layout);
-    if (!r) {
-        md_view_mount_lookup_changed(view);
-        atomic_store_explicit(&view->detached_mounts,1,memory_order_release);
-        view->base.detached=base.detached;
-        if (removed[0]) md_mount_links_release(&view->base.links);
-        for (unsigned i=0;i<count;++i) {
-            tree->mounts[i].detached=next[i].detached;
-            if (removed[i+1]) md_mount_links_release(&tree->mounts[i].links);
-        }
-        md_mount_family_retire(view);
-    }
-    free(next); return r;
+    *change=(struct md_mount_graph_change){view,{nodes,nodes+1,view->root,count}};
+    return 0;
 }
-
-int md_view_mount_detach(struct md_filesystem *fs, const struct md_view_mount *root) {
-    if (md_mount_graph_foreign(fs->mounts)) return -EPERM;
-    unsigned count=fs->mounts->tree ? fs->mounts->tree->count : 0;
-    unsigned removed[count+1], order[count+1];
-    memset(removed,0,sizeof(removed));
-    int r=md_view_topology_order(fs->mounts,order);
+static void commit_detach(struct md_mount_namespace *view,const unsigned char *removed) {
+    unsigned count=view->tree ? view->tree->count : 0;
+    for (unsigned i=0;i<=count;++i) if (removed[i]) {
+        struct md_view_mount *m=md_view_mount_node(view,i);
+        m->detached=1;
+        md_mount_links_release(&m->links);
+    }
+    md_view_mount_lookup_changed(view);
+    atomic_store_explicit(&view->detached_mounts,1,memory_order_release);
+    md_mount_family_retire(view);
+}
+static int detach(struct md_filesystem *fs,const unsigned char *removed) {
+    struct md_mount_namespace *view=fs->mounts;
+    /* A foreign view observes local deletion but cannot publish it. */
+    if (view->graph && !md_mount_graph_foreign(view)) {
+        struct md_mount_graph_change change;
+        int r=stage_detach(view,removed,&change);
+        if (r) return r;
+        r=md_mount_graph_update(view,&change.layout);
+        free(change.layout.base);
+        if (r) return r;
+    }
+    commit_detach(view,removed);
+    return 0;
+}
+static int include_descendants(struct md_mount_namespace *view,unsigned char *removed) {
+    unsigned count=view->tree ? view->tree->count : 0;
+    unsigned order[count+1];
+    int r=md_view_topology_order(view,order);
     if (r) return r;
     for (unsigned n=0;n<=count;++n) {
         unsigned i=order[n];
-        const struct md_view_mount *m=md_view_mount_node(fs->mounts,i);
-        removed[i]=m==root || (m->parent && removed[node_index(fs->mounts,m->parent)]);
+        const struct md_view_mount *m=md_view_mount_node(view,i);
+        if (m->id && m->parent) removed[i]|=removed[node_index(view,m->parent)];
     }
-    return detach(fs,removed);
+    return 0;
+}
+static int detach_branch(struct md_filesystem *fs,const struct md_view_mount *root) {
+    unsigned count=fs->mounts->tree ? fs->mounts->tree->count : 0;
+    int slot=md_view_mount_slot(fs->mounts,root,count);
+    if (slot<0) return slot;
+    unsigned char removed[count+1];
+    memset(removed,0,sizeof(removed));
+    removed[slot]=1;
+    int r=include_descendants(fs->mounts,removed);
+    return r ? r : detach(fs,removed);
+}
+int md_view_mount_detach(struct md_filesystem *fs, const struct md_view_mount *root) {
+    if (md_mount_graph_foreign(fs->mounts)) return -EPERM;
+    return detach_branch(fs,root);
+}
+
+struct removal {
+    unsigned char *removed;
+    int *leases;
+    unsigned held;
+};
+static int in_use(struct md_mount_namespace *view,const struct md_view_mount *mount) {
+    return atomic_load_explicit(&mount->anchors,memory_order_relaxed)
+        || md_domain_mount_root_used(view,mount->id);
+}
+static int select_detach(struct md_mount_namespace *view,const struct md_view_mount *root,
+        int lazy,struct removal *p) {
+    unsigned count=view->tree ? view->tree->count : 0;
+    struct md_mount_group *shared=root->parent->links.shared;
+    for (unsigned i=0;i<=count;++i) {
+        struct md_view_mount *m=md_view_mount_node(view,i);
+        if (!m->id || m->detached || !m->parent) continue;
+        if (m!=root) {
+            if (!md_view_same(&m->guest,&root->guest)) continue;
+            if (m->parent->links.shared!=shared && !md_mount_group_contains(m->parent->links.master,shared)) continue;
+            if (!lazy && md_view_mount_children(view,m)) continue;
+            if (!lazy && in_use(view,m)) return -EBUSY;
+        }
+        if (!p->removed) {
+            p->removed=calloc(count+1,sizeof(*p->removed));
+            if (!p->removed) return -ENOMEM;
+            if (!lazy && view->graph) {
+                p->leases=calloc(count+1,sizeof(*p->leases));
+                if (!p->leases) return -ENOMEM;
+            }
+        }
+        if (p->leases) {
+            int r=md_mount_graph_exclude(view,m,&p->leases[p->held]);
+            if (r) return r;
+            ++p->held;
+        }
+        p->removed[i]=1;
+    }
+    return p->removed ? include_descendants(view,p->removed) : 0;
+}
+static int detach_shared(struct md_filesystem *fs,struct md_view_mount *root,int lazy) {
+    struct md_mount_members members={0};
+    int r=md_mount_family_capture(fs->mounts,&members);
+    if (r) return r;
+    struct removal *pending=calloc(members.count,sizeof(*pending));
+    if (!pending) { md_mount_members_release(&members); return -ENOMEM; }
+    struct md_mount_graph_change *changes=NULL;
+    unsigned changed=0;
+    for (unsigned i=0;!r && i<members.count;++i) {
+        struct md_mount_namespace *view=members.views[i];
+        r=select_detach(view,root,lazy,&pending[i]);
+        if (r || !pending[i].removed || !view->graph) continue;
+        if (!changes) {
+            changes=calloc(members.count,sizeof(*changes));
+            if (!changes) { r=-ENOMEM; break; }
+        }
+        r=stage_detach(view,pending[i].removed,&changes[changed]);
+        if (!r) ++changed;
+    }
+    if (!r && changed) r=md_mount_graph_update_many(changes,changed);
+    if (!r) for (unsigned i=0;i<members.count;++i) if (pending[i].removed) {
+        struct md_mount_namespace *view=members.views[i];
+        commit_detach(view,pending[i].removed);
+        if (view!=fs->mounts) {
+            struct md_filesystem selected=*fs; selected.mounts=view;
+            md_fs_mount_table_changed(&selected);
+        }
+    }
+    /* Hold exclusions until every participating view has committed. */
+    for (unsigned i=0;i<members.count;++i) {
+        struct removal *p=&pending[i];
+        while (p->held) close(p->leases[--p->held]);
+        free(p->leases); free(p->removed);
+    }
+    for (unsigned i=0;i<changed;++i) free(changes[i].layout.base);
+    free(changes); free(pending); md_mount_members_release(&members);
+    return r;
+}
+int md_view_mount_unmount(struct md_filesystem *fs,struct md_view_mount *root,int lazy) {
+    if (!lazy && ((fs->native_root && fs->native_root->mount==root)
+            || in_use(fs->mounts,root) || md_view_mount_children(fs->mounts,root))) return -EBUSY;
+    if (root->parent && root->parent->links.shared) return detach_shared(fs,root,lazy);
+    int lease=-1;
+    int r=lazy ? 0 : md_mount_graph_exclude(fs->mounts,root,&lease);
+    if (!r) r=md_view_mount_detach(fs,root);
+    if (lease>=0) close(lease);
+    return r;
 }
 
 static int finish_snapshot(struct md_fs_storage_scope *scope,int result) {
@@ -105,29 +217,17 @@ int md_view_mount_reconcile_branch(struct md_filesystem *fs,struct md_view_mount
         else if (removed) missing=m;
     }
     r=finish_snapshot(&scope,r);
-    if (!r && missing) {
-        /* Publication and allocation are exceptional: a live branch needs
-         * neither a topology sort nor an array proportional to the tree. */
-        unsigned count=view->tree->count, removed[count+1],order[count+1];
-        memset(removed,0,sizeof(removed));
-        r=md_view_topology_order(view,order);
-        for (unsigned n=0;!r && n<=count;++n) {
-            unsigned i=order[n];
-            const struct md_view_mount *m=md_view_mount_node(view,i);
-            removed[i]=m==missing || (m->parent && removed[node_index(view,m->parent)]);
-        }
-        if (!r) r=detach(fs,removed);
-    }
+    if (!r && missing) r=detach_branch(fs,missing);
     md_cost_end(cost,start);
     return r;
 }
-static int reconcile(struct md_filesystem *fs,const struct md_view_mount *root) {
+static int reconcile(struct md_filesystem *fs,const struct md_view_mount *root,unsigned *order) {
     struct md_mount_namespace *view=fs->mounts;
-    if (!view || !view->tree) return 0;
+    if (!view->tree) return md_view_topology_order(view,order);
     struct md_cost *cost=fs->statistics ? &fs->statistics->mount_reconcile : NULL;
     int64_t start=md_cost_begin(cost);
-    unsigned removed[view->tree->count+1], order[view->tree->count+1], changed=0;
-    unsigned char selected[view->tree->count+1];
+    unsigned changed=0;
+    unsigned char selected[view->tree->count+1],removed[view->tree->count+1];
     memset(removed,0,sizeof(removed));
     memset(selected,0,sizeof(selected));
     int r=md_view_topology_order(view,order);
@@ -144,7 +244,7 @@ static int reconcile(struct md_filesystem *fs,const struct md_view_mount *root) 
              * a store gate across another provider or topology changes. */
             int missing=target_removed(fs,m,&scope);
             if (missing<0) r=missing;
-            else removed[i]=(unsigned)missing;
+            else removed[i]=(unsigned char)missing;
         }
         changed|=removed[i];
     }
@@ -153,11 +253,19 @@ static int reconcile(struct md_filesystem *fs,const struct md_view_mount *root) 
     md_cost_end(cost,start);
     return r;
 }
+int md_view_mount_reconcile_order(struct md_filesystem *fs,unsigned *order) {
+    return reconcile(fs,NULL,order);
+}
+static int reconcile_view(struct md_filesystem *fs,const struct md_view_mount *root) {
+    if (!fs->mounts || !fs->mounts->tree) return 0;
+    unsigned order[fs->mounts->tree->count+1];
+    return reconcile(fs,root,order);
+}
 int md_view_mount_reconcile(struct md_filesystem *fs) {
-    return reconcile(fs,NULL);
+    return reconcile_view(fs,NULL);
 }
 int md_view_mount_reconcile_subtree(struct md_filesystem *fs,struct md_view_mount *root) {
     int r=md_view_mount_reconcile_branch(fs,root);
     if (r || (root && (root->detached || !md_view_mount_children(fs->mounts,root)))) return r;
-    return reconcile(fs,root);
+    return reconcile_view(fs,root);
 }

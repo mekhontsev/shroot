@@ -390,13 +390,11 @@ def main():
     suite = Suite(Path('build/packet-apps/results'), None if args.installed else args.build,
                   machine_entry=False if args.base else None)
     target = '/tmp/md-packet-' + suite.report['id']
-    runner = None
     try:
         store = suite.installed_environment(args.environment, args.store)['store']
         runner = suite.guest(store, '--user', '0:0', '--network', args.network)
         if args.load:
             runner += ['--env', 'MD_PACKET_LOAD=1']
-        suite.command([*runner, '--', '/bin/mkdir', target])
         assets = {'fixture.py': Path(__file__)}
         with tempfile.TemporaryDirectory(prefix='md-packet-vm-') as temporary:
             if args.kind == 'tun':
@@ -416,27 +414,24 @@ def main():
             stage_assets(suite, assets)
         extra = ['--container-image', args.container_image, '--container-cache', args.container_cache,
                  '--container-runroot', args.container_runroot] if args.container_image else []
-        command = [*runner, '--bind-ro', suite.base, target, '--deadline-seconds', '180', '--',
-                   '/usr/bin/python3', target + '/fixture.py', '--guest', '--assets', target,
-                   '--kind', args.kind, *extra]
-        with observe_suite_cpu(suite) if args.load else contextlib.nullcontext() as cpu:
-            output = suite.command(([suite.executor.host_tool('time'), '-p'] if args.load else []) + command, timeout=200)
-        if args.load:
-            suite.report['load'] = dict(cpu=cpu,
-                lifecycle=dict(re.findall(r'^(real|user|sys)\s+(\d+\.\d+)\s*$', output, re.M)),
-                samples=[json.loads(line.removeprefix('PACKET_LOAD ')) for line in output.splitlines()
-                         if line.startswith('PACKET_LOAD ')])
-            assert suite.report['load']['samples'], 'no packet load measurement'
+        with suite.guest_directories(runner, target):
+            command = [*runner, '--bind-ro', suite.base, target, '--deadline-seconds', '180', '--',
+                       '/usr/bin/python3', target + '/fixture.py', '--guest', '--assets', target,
+                       '--kind', args.kind, *extra]
+            with observe_suite_cpu(suite) if args.load else contextlib.nullcontext() as cpu:
+                output = suite.command(([suite.executor.host_tool('time'), '-p'] if args.load else []) + command, timeout=200)
+            if args.load:
+                suite.report['load'] = dict(cpu=cpu,
+                    lifecycle=dict(re.findall(r'^(real|user|sys)\s+(\d+\.\d+)\s*$', output, re.M)),
+                    samples=[json.loads(line.removeprefix('PACKET_LOAD ')) for line in output.splitlines()
+                             if line.startswith('PACKET_LOAD ')])
+                assert suite.report['load']['samples'], 'no packet load measurement'
         suite.report['passed'] = True
     finally:
         try:
-            if runner:
-                suite.command([*runner, '--', '/bin/rm', '-rf', target])
+            suite.command(['rm', '-rf', suite.base])
         finally:
-            try:
-                suite.command(['rm', '-rf', suite.base])
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 def stage_assets(suite, assets):

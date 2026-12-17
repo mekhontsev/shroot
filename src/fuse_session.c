@@ -9,7 +9,6 @@
 #include <sys/stat.h>
 
 struct md_fuse_session {
-    atomic_uint references;
     pthread_mutex_t lock;
     struct md_fuse_connection *connection;
     struct md_fuse_request *init;
@@ -28,7 +27,7 @@ int md_fuse_session_new(struct md_fuse_connection *connection,const struct md_fu
     int initialized=pthread_mutex_init(&s->lock,NULL);
     if (initialized) { free(s); return -initialized; }
     atomic_init(&s->ready,0); atomic_init(&s->max_write,0); atomic_init(&s->flags,0); atomic_init(&s->minor,0);
-    atomic_init(&s->references,1); s->connection=md_fuse_connection_retain(connection);
+    s->connection=md_fuse_connection_retain(connection);
     s->options=*options; s->user_namespace=md_user_namespace_retain(id->user_namespace);
     s->options.uid=md_user_namespace_into(id->user_namespace,0,options->uid);
     s->options.gid=md_user_namespace_into(id->user_namespace,1,options->gid);
@@ -49,15 +48,11 @@ int md_fuse_session_new(struct md_fuse_connection *connection,const struct md_fu
     } else *out=s;
     return error;
 }
-struct md_fuse_session *md_fuse_session_retain(struct md_fuse_session *s) {
-    if (s) atomic_fetch_add_explicit(&s->references,1,memory_order_relaxed);
-    return s;
-}
 void md_fuse_session_abort(struct md_fuse_session *s,int error) {
     if (s) md_fuse_connection_abort(s->connection,error);
 }
-void md_fuse_session_release(struct md_fuse_session *s) {
-    if (!s || atomic_fetch_sub_explicit(&s->references,1,memory_order_acq_rel)!=1) return;
+void md_fuse_session_destroy(struct md_fuse_session *s) {
+    if (!s) return;
     md_fuse_connection_abort(s->connection,-ECONNABORTED);
     md_fuse_request_release(s->init); md_fuse_connection_release(s->connection);
     md_user_namespace_release(s->user_namespace); pthread_mutex_destroy(&s->lock); free(s);
@@ -106,13 +101,15 @@ int md_fuse_session_access(const struct md_fuse_session *s,const struct md_ident
             || id->gid.effective!=s->options.gid || id->gid.saved!=s->options.gid)) return -EACCES;
     return 0;
 }
+int md_fuse_session_admit(struct md_fuse_session *s,const struct md_identity *id) {
+    int ready=md_fuse_session_ready(s);
+    return ready<=0 ? (ready ? ready : -EAGAIN) : md_fuse_session_access(s,id);
+}
 int md_fuse_session_request(struct md_fuse_session *s,const struct md_identity *id,uint32_t pid,
         uint32_t operation,uint64_t node,const void *data,size_t size,size_t capacity,int no_reply,
         struct md_resource_wakeup *wake,struct md_fuse_request **out) {
     *out=NULL;
-    int ready=md_fuse_session_ready(s);
-    if (ready<=0) return ready ? ready : -EAGAIN;
-    int access=md_fuse_session_access(s,id);
+    int access=md_fuse_session_admit(s,id);
     if (access) return access;
     struct fuse_in_header header={.opcode=operation,.nodeid=node,.pid=pid,
         .uid=md_user_namespace_from(s->user_namespace,0,id->uid.fs),

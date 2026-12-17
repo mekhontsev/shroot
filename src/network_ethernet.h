@@ -1,6 +1,6 @@
 #ifndef MD_NETWORK_ETHERNET_H
 #define MD_NETWORK_ETHERNET_H
-#include "network_packet.h"
+#include "network_namespace.h"
 struct md_network_namespace;
 struct md_network_interface;
 struct md_ethernet_membership;
@@ -11,8 +11,7 @@ struct md_network_ethernet {
     struct md_network_namespace *space;
     struct md_ethernet_membership *memberships;
     int peer, type, ignore_outgoing, overflow, auxiliary;
-    unsigned index;
-    uint64_t policy;
+    struct md_network_device device;
     uint16_t protocol;
 };
 void md_network_ethernet_attach(struct md_network_ethernet *,struct md_network_namespace *,int,int,int);

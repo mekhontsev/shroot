@@ -327,13 +327,13 @@ def main():
     suite = Suite(Path('build/podman-results'), args.build, machine_entry=args.machine_entry,
                   kernel_profile=args.kernel_profile, executor=args.executor)
     from docker_network_fixture import Observer
-    observer = Observer(args.ipv6_host) if args.exercise_ports else None
+    observer = None
     target = '/tmp/md-podman-probe-' + suite.report['id']
     runner = suite.guest(args.store, '--user', '0:0', '--network', 'routed')
     if args.diagnostics:
         runner += ['--diagnostics']
-    created = False
     try:
+        observer = Observer(args.ipv6_host) if args.exercise_ports else None
         suite.upload(Path(__file__), suite.base + '/probe.py')
         suite.upload(Path(__file__).with_name('docker_network_fixture.py'),
                                suite.base + '/docker_network_fixture.py')
@@ -341,49 +341,47 @@ def main():
             suite.upload(Path(__file__).with_name('fixtures') / 'nft-capture.py',
                                    suite.base + '/nft')
             suite.chmod('755', suite.base + '/nft')
-        suite.command(runner + ['--', '/bin/mkdir', target]); created = True
-        options = {'directory': '/tmp/md-podman-' + suite.report['id'],
-                   # Podman 4 limits runroot (including "-run") to 50 bytes.
-                   'cache': args.cache or '/tmp/md-pc-' + suite.report['id'],
-                   'storage': args.storage, 'network': args.network, 'image': args.image,
-                   'rootlessUser': args.rootless_user,
-                   'cgroups': args.cgroups,
-                   'internet': args.internet, 'portsImage': args.ports_image,
-                   'ipv6': args.ipv6, 'ipv6Host': args.ipv6_host, 'internetIpv6': args.internet_ipv6,
-                   'ipv6PublishHost': str(args.ipv6_publish_host) if args.ipv6_publish_host is not None else args.ipv6_host,
-                   'trace': args.trace, 'hostLimits': args.host_limits, 'unlimitedPids': args.unlimited_pids,
-                   'execRepeats': args.exec_repeats,
-                   'captureNft': args.capture_nft,
-                   'observer': observer.address if observer else ''}
-        deadline = args.deadline_seconds or (900 if observer else 300)
-        command = runner + ['--bind-ro', suite.base, target, '--deadline-seconds', str(deadline), '--',
-                            '/usr/bin/python3', target + '/probe.py', '--guest', json.dumps(options)]
-        remote_log = suite.base + '/runtime.log'
-        local_log = suite.output.with_suffix('.log')
-        try:
-            suite.command([suite.executor.shell, '-c', shlex.join(command) + ' >' +
-                           shlex.quote(remote_log) + ' 2>&1'], timeout=deadline+20)
-        finally:
-            suite.download(remote_log, local_log, overwrite=True)
-            output = local_log.read_text(errors='replace')
-            suite.record_entry(output)
-            suite.kernel_profile.observe(output, required=True)
-            suite.report['runtimeLog'] = str(local_log)
-        reports = [line.removeprefix('PODMAN_REPORT ') for line in output.splitlines() if line.startswith('PODMAN_REPORT ')]
-        assert len(reports) == 1, output[-2000:]
-        report = json.loads(reports[0]); suite.report['podman'] = report
-        assert report['passed'], report.get('failure', 'container cleanup failed')
-        if args.machine_entry and args.exercise_ports:
-            assert any(row.get('filteredCompleted', 0) for row in suite.report['machineEntry']['processes']), \
-                'No post-filter lazy completions in container workload'
+        with suite.guest_directories(runner, target):
+            options = {'directory': '/tmp/md-podman-' + suite.report['id'],
+                       # Podman 4 limits runroot (including "-run") to 50 bytes.
+                       'cache': args.cache or '/tmp/md-pc-' + suite.report['id'],
+                       'storage': args.storage, 'network': args.network, 'image': args.image,
+                       'rootlessUser': args.rootless_user,
+                       'cgroups': args.cgroups,
+                       'internet': args.internet, 'portsImage': args.ports_image,
+                       'ipv6': args.ipv6, 'ipv6Host': args.ipv6_host, 'internetIpv6': args.internet_ipv6,
+                       'ipv6PublishHost': str(args.ipv6_publish_host) if args.ipv6_publish_host is not None else args.ipv6_host,
+                       'trace': args.trace, 'hostLimits': args.host_limits, 'unlimitedPids': args.unlimited_pids,
+                       'execRepeats': args.exec_repeats,
+                       'captureNft': args.capture_nft,
+                       'observer': observer.address if observer else ''}
+            deadline = args.deadline_seconds or (900 if observer else 300)
+            command = runner + ['--bind-ro', suite.base, target, '--deadline-seconds', str(deadline), '--',
+                                '/usr/bin/python3', target + '/probe.py', '--guest', json.dumps(options)]
+            remote_log = suite.base + '/runtime.log'
+            local_log = suite.output.with_suffix('.log')
+            try:
+                suite.command([suite.executor.shell, '-c', shlex.join(command) + ' >' +
+                               shlex.quote(remote_log) + ' 2>&1'], timeout=deadline+20)
+            finally:
+                suite.download(remote_log, local_log, overwrite=True)
+                output = local_log.read_text(errors='replace')
+                suite.record_entry(output)
+                suite.kernel_profile.observe(output, required=True)
+                suite.report['runtimeLog'] = str(local_log)
+            reports = [line.removeprefix('PODMAN_REPORT ') for line in output.splitlines() if line.startswith('PODMAN_REPORT ')]
+            assert len(reports) == 1, output[-2000:]
+            report = json.loads(reports[0]); suite.report['podman'] = report
+            assert report['passed'], report.get('failure', 'container cleanup failed')
+            if args.machine_entry and args.exercise_ports:
+                assert any(row.get('filteredCompleted', 0) for row in suite.report['machineEntry']['processes']), \
+                    'No post-filter lazy completions in container workload'
         suite.report['passed'] = True
     finally:
-        if observer:
-            observer.close()
-            suite.report['externalPortChecks'] = observer.records
         try:
-            if created:
-                suite.command(runner + ['--', '/bin/rmdir', target])
+            if observer:
+                observer.close()
+                suite.report['externalPortChecks'] = observer.records
         finally:
             suite.finish()
 

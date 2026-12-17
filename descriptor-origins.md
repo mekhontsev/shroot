@@ -18,18 +18,16 @@ ownership. A fork without CLONE_FILES copies annotations; shared owners see one
 table. Registry and in-flight request pins keep it alive without counting as
 task owners. An absent entry means unknown provenance, not EBADF.
 
-`md_fd_origins_native_io` is a positive, allocation-free IO proof under a
-running table turn. It requires the actual ordinary anchor object, not a typed
-object that merely exposes a filesystem origin, or a metadata-only anonymous
-pipe. Virtual FIFOs retain their own data provider. Loan custody and uncertain
-slots decline. The supervisor additionally requires sole task ownership before
-using the proof for native execution; shared-table reuse cannot borrow that
-shortcut. Base and channel ingress share the same classifier and release the
-table turn before IO. It never captures or retains the application's data OFD.
+`md_fd_origins_native_io` requires a running table turn and sole task
+ownership. One allocation-free lookup handles known slots. A regular file
+must carry the actual anchor, not a provider exposing a path origin. Anonymous
+pipes with metadata-only annotations also use native IO. Virtual FIFOs retain
+their data provider. Loan custody and uncertain slots decline. Base and channel
+ingress share the classifier and release the table turn before IO.
 
-Unannotated anonymous kernel descriptors can acquire an IO-only classification
-under exclusive table custody. A temporary O_PATH pin verifies their native
-anonymous-inode identity and type; absent provenance alone is insufficient.
+Only a missing slot can trigger a probe. With the sole task stopped,
+`stat` and `readlink` on its proc FD entry identify anonymous kernel
+descriptors without opening a path pin or retaining the application's data OFD.
 Positive and negative classifications reuse the sparse table without retaining
 data descriptors, fabricating filesystem authority or guessing FD flags. Close,
 replacement and uncertain mutations retire them; exec discards them regardless
@@ -59,6 +57,21 @@ successor is queued. A competing table request either revokes the unused grant
 or waits for the claimed close to finish. Only contention needs an extra
 receipt; other shared closes retain their ordinary ordering. The kernel
 performs the close and supplies its result in every case.
+
+For an annotated `pipe2` or Unix `socketpair` in a privately owned table, the
+kernel writes the numbers into an adapter-owned pair. Origin publication,
+socket identity and error cleanup use those numbers, not a second read of
+the application buffer. Reserved numbers written by a failing syscall are
+output only; they do not authorize a close. Rollback closes installed slots
+after releasing the creation turn. Ordinary IO on the pair stays native.
+
+A shared table can outlive the creator. Its creation turn retains the kernel's
+result separately from application memory. Unix peer identities are registered
+before the adapter delivers both numbers. A surviving holder keeps the delivered
+endpoints even if the creator dies before returning. If delivery faults or the
+creator dies before the second store, rollback retires only the installed slots
+the operation still owns. Neither publication nor rollback rereads the output
+buffer: another thread can overwrite it as soon as it sees the numbers.
 
 ### Origin Capture
 
@@ -367,6 +380,17 @@ supervisor metadata writes. A CLONE_FILES peer can replace that slot even when
 installation and response are separated. Replacement with another open
 description of the same inode is not detected by device/inode validation.
 
+Guest listener ADDFD uses the destination table's ordered publication turn.
+For a private table, the receiver cannot run guest code until its owned
+return. It records the actual installed number and admits any missing
+selectors there, before returning a value or continuing the original call.
+For a shared table another task can use the FD before the reply. All holders
+must therefore have coverage before installation: the requested slot for
+SETFD, or the required selector classes for an unknown destination. A parked
+holder can defer this work only to a guaranteed return before guest execution.
+Neither path needs selector work for an untyped file. The same rules apply
+when the receiver performs the installation on a host without ADDFD.
+
 A split ADDFD followed by a cancelled notification can leave an installed FD
 while the caller receives EINTR. A failed SEND is therefore not proof that no
 descriptor was installed, and rollback cannot blindly close a reusable FD number.
@@ -399,8 +423,17 @@ only then may the closer release its number. The sender queues the retained
 open description after the close completes. The receiver's kernel-written
 receipt, inspected through reaping, publishes the actual result even when
 the caller exits with CLONE_FILES peers. No limit changes, second open or
-persistent channel are needed. O_PATH and vector transfers keep their own
-admission contracts.
+persistent channel are needed. Scalar O_PATH opens retain their own admission
+contract.
+
+Ancillary returns reuse a table channel when available. They never reserve
+a new channel slot: it could displace a descriptor in this or a later
+message. Without a channel, one unannotated non-O_PATH right can use ADDFD
+under an exclusive table turn, retaining the confirmed number (including zero) across
+split replies. Other cold returns use the one-shot handoff for a whole vector,
+including O_PATH. The kernel selects the numbers and reports the installed
+prefix; mapped annotations survive caller exit. Neither direct result needs a
+queued packet or channel token to acknowledge.
 
 In the private bootstrap and helper tables, an unconstrained transfer consumes
 the FD number actually returned by SCM_RIGHTS. Closing the listener before

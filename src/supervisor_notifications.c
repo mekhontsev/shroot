@@ -184,6 +184,7 @@ static int channel_gate(struct thread *t,unsigned purpose,const struct md_fd_cha
     struct md_fd_order *order=NULL;
     switch (purpose) {
     case MD_FS_BUFFER_IMPORT: return md_fd_return_install(&t->fs.returned,gate);
+    case MD_FS_BUFFER_RIGHT_INSTALL: return buffer_install_right(t,gate);
     case MD_FS_BUFFER_EXPORT: return md_fs_buffer_export_install(t->fs.call,gate);
     case MD_FS_BUFFER_IPC_ADMIT:
         if (t->io.outgoing && t->io.outgoing->brokered && t->io.outgoing->stage==OUTGOING_CAPTURE) {

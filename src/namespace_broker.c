@@ -6,6 +6,7 @@
 #include "directory_cursor.h"
 #include "svc_registry.h"
 #include "fs_engine.h"
+#include "fs_open_result.h"
 #include "watch_broker.h"
 #include "watch_calls.h"
 #include "task_descriptor.h"
@@ -328,16 +329,16 @@ void md_broker_entry_wait(struct md_entry_channel *c) {
     if (md_entry_publish_response(c,MD_ENTRY_PARKED))
         syscall(SYS_futex,&c->state,FUTEX_WAKE,1,NULL,NULL,0);
 }
-void md_broker_entry_effect(struct md_namespace_broker *b,struct md_entry_channel *c,long number,const uint64_t args[6]) {
-    (void)b;
+void md_broker_entry_effect(struct md_entry_channel *c,long number,const uint64_t args[6],int interruptible) {
     c->native.number=(int)number;
     memcpy(c->native.args,args,sizeof(c->native.args));
+    c->native_interruptible=interruptible;
     c->native_commit=1;
     md_native_offer(&c->native,0);
     /* Blocking effects produce a later event, not a promised hot control
      * exchange. Publish park intent before letting the caller run, so even
      * an immediate completion owns a wake. Short effects keep batching. */
-    if (md_execution_native_context(number,args)==MD_CONTEXT_WAIT)
+    if (interruptible)
         atomic_store_explicit(&c->control_awake,0,memory_order_seq_cst);
     if (md_entry_publish_response(c,MD_ENTRY_NATIVE))
         syscall(SYS_futex,&c->state,FUTEX_WAKE,1,NULL,NULL,0);
@@ -353,6 +354,13 @@ void md_broker_entry_absence(struct md_namespace_broker *b,int pid,struct md_ent
     struct task *t=find_task(b,pid);
     if (may_publish_view(t,c))
         md_fd_view_publish_absence(&c->descriptor,absence);
+    pthread_mutex_unlock(&b->lock);
+}
+void md_broker_entry_native_poll(struct md_namespace_broker *b,int pid,struct md_entry_channel *c) {
+    if (!b) return;
+    pthread_mutex_lock(&b->lock);
+    if (may_publish_view(find_task(b,pid),c))
+        md_fd_view_publish(&c->descriptor,MD_FD_VIEW_NATIVE_POLL,0,0);
     pthread_mutex_unlock(&b->lock);
 }
 void md_broker_entry_close_offer(struct md_namespace_broker *b,int pid,struct md_entry_channel *c,
@@ -627,10 +635,9 @@ static void execute(struct operation *op,
         if (!op->result.error && op->result.fd>=0 && op->control_descriptor>=0) {
             close(op->result.fd); op->result.fd=op->control_descriptor; op->control_descriptor=-1;
         }
-        if (!op->result.error && op->result.fd>=0 && op->output_origin && !op->output_object)
+        if (!op->result.error && op->output_origin && !op->output_object)
             op->result.error=md_pty_events_open(&op->context.filesystem->pty_events,op->result.fd,
-                op->output_origin,op->request.flags,op->result.open_completion.kind==MD_OPEN_CALLER,
-                &op->output_object);
+                op->output_origin,op->request.flags,&op->result.open_completion,&op->output_object);
     }
 }
 struct md_namespace_broker *md_broker_create(struct md_fs_worker *worker, int statistics,
@@ -667,38 +674,24 @@ static int release_operation(struct operation *op) {
     if (op->directory >= 0) close(op->directory);
     if (op->second_directory>=0) close(op->second_directory);
     op->second_directory=-1;
-    if (op->result.fd >= 0) close(op->result.fd);
+    md_fs_result_release(&op->result);
     if (op->control_descriptor>=0) close(op->control_descriptor);
     op->control_descriptor=-1;
     md_fd_object_release(op->output_object); op->output_object=NULL;
     md_fd_object_release(op->control_input); op->control_input=NULL;
-    if (op->result.open_completion.kind == MD_OPEN_PIPE) close(op->result.open_completion.control);
-    op->directory = op->result.fd = -1;
-    op->result.open_completion = (struct md_open_completion){0};
+    op->directory=-1;
     md_fd_origins_finish(&op->update,-1);
     md_fd_mutation_discard(&op->mutation);
     op->native_plan=0;
     md_fs_anchor_release(op->input_origin); op->input_origin=NULL;
     md_fs_anchor_release(op->second_origin); op->second_origin=NULL;
     md_fs_anchor_release(op->output_origin); op->output_origin=NULL;
-    int error=0;
-    if (op->cursor.owner) {
-        error=md_ofd_order_cancel(&op->cursor);
-        if (error==1) error=md_ofd_order_complete(&op->cursor);
-    }
-    if (op->fs_order.fs) {
-        int retired=md_fs_order_cancel(&op->fs_order);
-        if (retired==1) retired=md_fs_order_complete(&op->fs_order);
-        if (!error) error=retired;
-    }
-    if (op->order.table) {
-        int retired=md_fd_order_cancel(&op->order);
-        if (retired==1) retired=md_fd_order_complete(&op->order);
-        if (!error) error=retired;
-    }
+    int cursor=md_ofd_order_release(&op->cursor);
+    int context=md_fs_order_release(&op->fs_order);
+    int files=md_fd_order_release(&op->order);
     md_fs_context_end(&op->context);
     free(op->value); op->value=NULL;
-    return error;
+    return cursor ? cursor : context ? context : files;
 }
 static int recycle(struct md_namespace_broker *b, struct operation *op) {
     int64_t start=md_cost_begin(b->counts ? &b->retirement : NULL);
@@ -749,7 +742,6 @@ static int prepare_call(struct md_filesystem *fs, struct operation *op, size_t c
             op->owned_open=checked ? OPEN_CHECKPOINT : OPEN_ATOMIC;
         else if (checked || q->data.nr==SYS_fsopen || (q->data.args[2]&(O_CREAT|O_TRUNC))) return 0;
     }
-    if (q->data.nr == SYS_newfstatat && (q->data.args[3] & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT))) return 0;
     uint64_t arguments[6];
     for (unsigned i=0;i<6;++i) arguments[i]=q->data.args[i];
     struct open_how how={0};
@@ -764,7 +756,8 @@ static int prepare_call(struct md_filesystem *fs, struct operation *op, size_t c
         nr=SYS_openat; arguments[2]=how.flags; arguments[3]=how.mode;
     }
     int decoded=md_fs_syscall_decode(&op->syscall,&op->request,nr,arguments,capacity);
-    if (decoded<=0) return decoded;
+    /* Unsupported newfstatat flags stay with the task-affine adapter. */
+    if (decoded<=0) return nr==SYS_newfstatat ? 0 : decoded;
     op->request.actor=(int)q->pid;
     op->request.resolve=how.resolve;
     if (!op->captured_path[0]) op->path[0]=0;
@@ -835,8 +828,7 @@ static int capture(struct operation *op) {
         struct md_fs_anchor **origin=i ? &op->second_origin : &op->input_origin;
         int borrowed=-1;
         if (base==AT_FDCWD && path) {
-            struct md_fs_location root;
-            md_domain_paths(op->fs_order.fs,&root,origin);
+            md_domain_paths(op->fs_order.fs,NULL,origin);
             if (*origin)
                 borrowed=md_fs_anchor_fd(*origin);
             else {
@@ -887,6 +879,9 @@ static void recover(struct operation *op) {
     if (op->task && op->task->pid==(int)op->notification.pid) op->task->recovering=1;
     pthread_mutex_unlock(&op->owner->lock);
 }
+static struct md_fd_object *opened_object(const struct operation *op) {
+    return op->output_object ? op->output_object : md_fs_anchor_object(op->output_origin);
+}
 static int native_offer(struct operation *op) {
     int64_t start=md_cost_begin(op->owner->counts ? &op->owner->native_prepare : NULL);
     struct md_entry_channel *c=op->channel;
@@ -894,7 +889,7 @@ static int native_offer(struct operation *op) {
     c->native_commit=!!op->birth;
     *n=(struct md_entry_native){.number=md_entry_open(op->notification.data.nr) ? SYS_openat : op->notification.data.nr};
     if (n->number==SYS_openat) {
-        int error=md_fd_origins_prepare(op->context.task.files,op->output_origin,
+        int error=md_fd_origins_prepare_object(op->context.task.files,opened_object(op),
             op->request.flags&O_CLOEXEC ? FD_CLOEXEC : 0,&op->update);
         if (error) return error;
         if (op->birth) {
@@ -1015,7 +1010,7 @@ static int reply(struct operation *op, const void *data) {
         int error=op->result.error ? md_notification_result_status(&op->completion,
                 &op->notification.data,op->result.error)
             : md_notification_result_fd(&op->completion,&op->notification.data,op->context.task.files,
-                op->result.fd,op->output_object ? op->output_object : md_fs_anchor_object(op->output_origin),
+                op->result.fd,opened_object(op),
                 op->request.flags&O_CLOEXEC);
         if (error) return error;
         int result=md_notification_result_offer(&op->completion,op->listener,op->notification.id,op->owner->wakeup);
@@ -1034,8 +1029,7 @@ static int reply(struct operation *op, const void *data) {
     }
     if (op->result.open_completion.kind!=MD_OPEN_READY) return 0;
     if (!response.error && op->notification.data.nr == SYS_openat) {
-        int error=md_fd_origins_prepare_object(op->context.task.files,
-            op->output_object ? op->output_object : md_fs_anchor_object(op->output_origin),
+        int error=md_fd_origins_prepare_object(op->context.task.files,opened_object(op),
             op->notification.data.args[2]&O_CLOEXEC ? FD_CLOEXEC : 0,&op->update);
         if (error) {
             response.error=error;

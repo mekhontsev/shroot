@@ -1,16 +1,14 @@
 #define _GNU_SOURCE
+#include "sealed_manifest.h"
 #include "proc_namespace.h"
 #include "task_resources.h"
 #include "fs_anchor.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
-#include <linux/memfd.h>
 #include <sched.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 struct md_namespace_reference md_namespace_reference_capture(enum md_namespace_kind kind,
@@ -132,12 +130,7 @@ static int file_access(void *context,const struct md_identity *id,unsigned mode)
 }
 static int file_descriptor(void *context,int flags) {
     struct namespace_file *f=context;
-    int fd;
-    if (flags&O_PATH) {
-        char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",f->carrier);
-        fd=open(path,O_PATH|O_CLOEXEC);
-    } else fd=fcntl(f->carrier,F_DUPFD_CLOEXEC,3);
-    return fd<0 ? -errno : fd;
+    return md_sealed_carrier_descriptor(f->carrier,flags);
 }
 static void *file_at(void *context,struct md_fs_anchor *origin) {
     struct namespace_file *old=context;
@@ -157,12 +150,9 @@ static const struct md_control_file_ops file_ops={
 struct md_control_file md_namespace_file_new(const struct md_namespace_reference *ref) {
     struct namespace_file *f=calloc(1,sizeof(*f));
     if (!f) return (struct md_control_file){0};
-    f->carrier=(int)syscall(SYS_memfd_create,"namespace",MFD_CLOEXEC|MFD_ALLOW_SEALING);
-    int error=f->carrier<0 ? errno : 0;
-    if (!error && fcntl(f->carrier,F_ADD_SEALS,
-            F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE)) error=errno;
-    if (error) {
-        if (f->carrier>=0) close(f->carrier);
+    f->carrier=md_sealed_carrier("namespace",NULL);
+    if (f->carrier<0) {
+        int error=-f->carrier;
         free(f); errno=error; return (struct md_control_file){0};
     }
     atomic_init(&f->references,1); f->namespace=md_namespace_reference_copy(ref);

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
+#include "inode_endpoint.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -8,14 +9,14 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define SOCKET_PREFIX "md-guest-inode-"
 static int endpoint(struct md_inode_store *s,const struct mdi_node *node, char *out, size_t size) {
-    if (size < sizeof(SOCKET_PREFIX) + 32) return -ENAMETOOLONG;
-    strcpy(out, SOCKET_PREFIX);
-    return mdi_channel(s,node,out+sizeof(SOCKET_PREFIX)-1,NULL);
+    if (size<=MD_INODE_ENDPOINT_LENGTH) return -ENAMETOOLONG;
+    memcpy(out,MD_INODE_ENDPOINT_PREFIX,sizeof(MD_INODE_ENDPOINT_PREFIX)-1);
+    return mdi_channel(s,node,out+sizeof(MD_INODE_ENDPOINT_PREFIX)-1,NULL);
 }
-int md_inode_socket_bind(struct md_inode_store *s, int dirfd, const char *path, const char *name, mode_t mode, int socket) {
-    if (mode & ~0777) return -EINVAL;
+int md_inode_socket_bind(struct md_inode_store *s, int dirfd, const char *path, const char *name,
+        mode_t mode, int socket, struct sockaddr_un *bound) {
+    if (!bound || (mode & ~0777)) return -EINVAL;
     if (!path || !*path || !name || !*name || strlen(name) > sizeof(((struct sockaddr_un *)0)->sun_path))
         return -ENAMETOOLONG;
     int r = mdi_begin(s, 1);
@@ -36,10 +37,12 @@ int md_inode_socket_bind(struct md_inode_store *s, int dirfd, const char *path, 
     sqlite3_finalize(query);
     if (!r) r = mdi_add_name(s, loc.parent.id, loc.name, node.id);
     if (!r) r = mdi_event(s, loc.parent.id, &node, loc.name, IN_CREATE, NULL);
-    struct sockaddr_un address = {.sun_family = AF_UNIX};
-    if (!r) r = endpoint(s,&node, address.sun_path + 1, sizeof(address.sun_path) - 1);
-    if (!r && bind(socket, (struct sockaddr *)&address,
-            (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(address.sun_path + 1)))) r = -errno;
+    if (!r) {
+        *bound=(struct sockaddr_un){.sun_family=AF_UNIX};
+        r=endpoint(s,&node,bound->sun_path+1,sizeof(bound->sun_path)-1);
+    }
+    if (!r && bind(socket,(struct sockaddr *)bound,
+            offsetof(struct sockaddr_un,sun_path)+1+MD_INODE_ENDPOINT_LENGTH)) r=-errno;
     // Binding and committing cannot be atomically undone after a lost reply.
     // A failed/unconfirmed bind is never replayed on the same socket.
     return mdi_commit(s, r);
@@ -48,27 +51,26 @@ int md_inode_socket_address(struct md_inode_store *s, int dirfd, const char *pat
     if (!out) return -EFAULT;
     int r = mdi_begin(s, 0);
     if (r) return r;
-    struct mdi_location loc;
+    struct mdi_node node;
     /* A bind-mounted endpoint is already selected, including after unlink. */
-    r = path && *path ? mdi_walk(s, dirfd, path, MDI_FOLLOW, 0, &loc) : mdi_fd(s, dirfd, &loc.node);
-    if (!r && loc.node.kind != S_IFSOCK) r = -ECONNREFUSED;
+    r = path && *path ? mdi_walk_node(s,dirfd,path,MDI_FOLLOW,&node,NULL) : mdi_fd(s,dirfd,&node);
+    if (!r && node.kind != S_IFSOCK) r = -ECONNREFUSED;
     struct stat st;
-    if (!r) r = mdi_stat(s, &loc.node, &st);
-    if (!r) r = mdi_permission(s, &loc.node, W_OK, 0);
-    if (!r) r = endpoint(s,&loc.node, out, size);
+    if (!r) r=mdi_stat(s,&node,&st);
+    if (!r) r=mdi_permission(s,&node,W_OK,0,&st);
+    if (!r) r=endpoint(s,&node,out,size);
     return mdi_finish(s, r);
 }
 int md_inode_socket_name(struct md_inode_store *s, const char *address, char *out, size_t size) {
     if (!out) return -EFAULT;
-    size_t prefix = sizeof(SOCKET_PREFIX) - 1;
-    if (strncmp(address, SOCKET_PREFIX, prefix) || strlen(address + prefix) != 32
-            || strspn(address + prefix, "0123456789abcdef") != 32) return -ENOENT;
+    const char *channel=md_inode_endpoint_channel(address);
+    if (!channel) return -ENOENT;
     int r = mdi_begin(s, 0);
     if (r) return r;
     sqlite3_stmt *query = NULL;
     r = mdi_prepare(s, "SELECT s.address FROM sockets s JOIN inode_channels c ON c.object=s.object "
         "WHERE c.channel=?1 LIMIT 1", &query);
-    if (!r) r = mdi_bind_id(query, 1, address + prefix);
+    if (!r) r = mdi_bind_id(query,1,channel);
     if (!r) {
         int rc = mdi_step(s, query);
         if (rc != SQLITE_ROW) r = rc == SQLITE_DONE ? -ENOENT : mdi_sql_failure(rc);

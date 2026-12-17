@@ -1,6 +1,6 @@
 #ifndef MD_NETWORK_RAW4_H
 #define MD_NETWORK_RAW4_H
-#include "network_packet.h"
+#include "network_namespace.h"
 #include "network_ip.h"
 #include "network_raw_observe.h"
 struct md_network_namespace;
@@ -12,8 +12,7 @@ struct md_network_raw4 {
     int peer, protocol, connected, bound, overflow;
     int header, broadcast, info, receive_ttl, timestamp, ttl, tos;
     uint32_t local, remote;
-    unsigned device;
-    uint64_t device_policy;
+    struct md_network_device device;
 };
 void md_network_raw4_attach(struct md_network_raw4 *,struct md_network_namespace *,int,int);
 void md_network_raw4_detach(struct md_network_raw4 *);

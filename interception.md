@@ -251,10 +251,11 @@ masked waits retain full kernel admission. Pure native waits publish output dire
 through the kernel, including its pointer validation and event consumption.
 Failed argument reads and unknown authorities retain normal adaptation.
 Adapted calls run on guarded scratch stacks leased by `interception_memory`, the
-address-space owner. CLONE_VM shares it; fork copies private scratch-stack mapping
-metadata without sharing stack leases; exec replaces it. Completed calls return
-their lease. Thread records are reused
-without a fixed thread-count ceiling. Stack leases and ordering records are reused.
+address-space owner. CLONE_VM shares it. A private fork can reuse only stacks
+published before native clone admission; it inherits no active lease. Stacks a
+peer publishes later remain available to that peer. Exec starts with no stacks.
+Completed calls return their lease. Thread records are reused without a fixed
+thread-count ceiling. Stack leases and ordering records are reused.
 Origin-bearing opens and RPC exchanges allocate their own retained state; ordinary
 data IO does not allocate runtime bookkeeping.
 
@@ -329,7 +330,10 @@ Parked signal waits release scratch, memory and file-table turns and can lend
 their exact task boundary to protected proc inspection. Their existing decoder
 suspension remains owned by the wait. A service interrupt rechecks the wait with
 its original deadline; completed signal consumption and genuine application
-interruption retain their ordinary results.
+interruption retain their ordinary results. If an application interruption
+cancels a wait before the native call starts, reacquisition checks for an
+already pending match once, in normal priority order, without sleeping.
+An empty queue returns EINTR. A started wait is never replayed on this basis.
 Zero-time signal probes retain their admitted scratch and memory turn instead
 of preparing a parked wait. A scalar signalfd read with only native signals
 first checks for a ready record under its exact descriptor turn; only an empty
@@ -514,8 +518,11 @@ the common typed request and result contracts.
 
 Open, unlink, rename, link and mkdir can capture their request directly while
 the task is ptrace-stopped, using the same scalar decoder, buffer pool, context
-admission and worker as the task-local path. Status-only calls need no guest
-stack or signal-mask transition. Relative paths retain cwd/dirfd anchors under
+admission and worker as the task-local path. The original stopped call has
+already passed host admission. A status-only result needs no second syscall,
+guest stack or signal-mask transition, in Base or Lazy. An open that must
+publish a descriptor under an inherited filter retains task-local admission.
+Relative paths retain cwd/dirfd anchors under
 the same ordered FS/file-table capture, not a pathname cache. Missing provenance
 declines before worker execution and selects task-local capture.
 Ordinary ADDFD results reuse the stopped syscall: only NT_ARM_SYSTEM_CALL changes
@@ -1015,7 +1022,10 @@ image is not reopened by pathname.
 `--admit-elf /absolute/guest/path` can explicitly select one ordinary ELF for a
 launch-local sealed snapshot and logical set-ID metadata. The filesystem service
 owns the catalogue: path lookup, object reopening, hardlinks and FD metadata agree
-on that admitted object. It does not chmod or replace the stored source.
+on that admitted object. Reads use immutable bytes and independent open
+offsets; extended attributes and mount policy follow the source inode and
+its selected mount, including after descriptor transfer. The catalogue does
+not chmod or replace the stored source.
 
 Initial launch and exec use the same admission contract. The supervisor tracks
 logical IDs, irreversible drops and no_new_privs, publishes auxv/AT_SECURE, and

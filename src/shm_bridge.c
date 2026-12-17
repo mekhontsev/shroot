@@ -65,7 +65,8 @@ int md_shm_bridge_connect(struct md_shm_bridge **out,const struct md_task_snapsh
 }
 int md_shm_bridge_pollfd(const struct md_shm_bridge *b) { return b ? b->epoll : -1; }
 static int dispatch(struct md_shm_bridge *b,struct channel *c) {
-    if (!c->pending) {
+    int retry=c->pending;
+    if (!retry) {
         struct lorie_resource_request q;
         struct md_fs_rights rights={0};
         long n=md_fs_receive(c->fd,&q,sizeof(q),&rights);
@@ -83,12 +84,14 @@ static int dispatch(struct md_shm_bridge *b,struct channel *c) {
     }
     long n=md_fs_send_fds(c->fd,&c->reply,sizeof(c->reply),c->rights,c->reply.error ? 0 : 2);
     if (n==-EINTR || n==-EAGAIN) {
+        if (retry) return 0;
         struct epoll_event event={.events=EPOLLOUT,.data.ptr=c};
         return epoll_ctl(b->epoll,EPOLL_CTL_MOD,c->fd,&event) ? -errno : 0;
     }
     close_rights(c);
     if (n!=sizeof(c->reply)) return -EPIPE;
     c->pending=0;
+    if (!retry) return 0;
     struct epoll_event event={.events=EPOLLIN,.data.ptr=c};
     return epoll_ctl(b->epoll,EPOLL_CTL_MOD,c->fd,&event) ? -errno : 0;
 }

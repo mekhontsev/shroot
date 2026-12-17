@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
 #include "inode_overlay.h"
-#include "inode_native.h"
+#include "inode_leaf.h"
 #include "fs_operation.h"
 #include "linux_abi.h"
 #include "file_permissions.h"
@@ -33,7 +33,7 @@ int md_inode_runtime_prepare(struct md_inode_store *s) {
     return s->write_transaction ? mdi_commit(s,r) : mdi_finish(s,r);
 }
 
-int mdi_permission_stat(struct md_inode_store *s,const struct mdi_node *node,struct stat *st) {
+static int permission_stat(struct md_inode_store *s,const struct mdi_node *node,struct stat *st) {
     if (!s->locked || node->native || node->descriptor
             || node->kind!=S_IFDIR || node->mode<0 || strlen(node->backing)!=32)
         return mdi_stat(s,node,st);
@@ -75,18 +75,19 @@ static int permission_observed(struct md_inode_store *s,const struct mdi_node *n
             mode, MD_AT_EACCESS) ? -errno : 0;
     }
     struct stat st;
-    int error=0;
-    if (observed) st=*observed;
-    else error=mdi_permission_stat(s,node,&st);
-    if (error || !mode) return error;
-    if (md_file_dac_override(&st,mode,identity)) return 0;
+    if (!observed) {
+        int error=permission_stat(s,node,&st);
+        if (error) return error;
+        observed=&st;
+    }
+    if (!mode || md_file_dac_override(observed,mode,identity)) return 0;
     if (node->acl_mask&MD_ACL_ACCESS) return mdi_acl_permission(s,node,identity,mode);
-    return md_file_mode_allows(&st,mode,identity) ? 0 : -EACCES;
+    return md_file_mode_allows(observed,mode,identity) ? 0 : -EACCES;
 }
 int mdi_permission_as(struct md_inode_store *s,const struct mdi_node *node,int mode,const struct md_identity *identity) {
     return permission_observed(s,node,mode,identity,NULL);
 }
-int mdi_permission(struct md_inode_store *s, const struct mdi_node *node, int mode, int real) {
+int mdi_permission(struct md_inode_store *s,const struct mdi_node *node,int mode,int real,const struct stat *observed) {
     struct md_identity ids;
     const struct md_identity *actor=s->identity;
     if (real && actor) {
@@ -97,8 +98,21 @@ int mdi_permission(struct md_inode_store *s, const struct mdi_node *node, int mo
     if (real && !actor) {
         int dir=mdi_backing_directory(s,node);
         r=dir<0 ? dir : syscall(SYS_faccessat2,dir,node->backing,mode,0) ? -errno : 0;
-    } else r=mdi_permission_as(s,node,mode,actor);
+    } else r=permission_observed(s,node,mode,actor,observed);
     return r ? r : mdi_overlay_permission(s,node,mode);
+}
+int mdi_access(struct md_inode_store *s, const struct mdi_node *node, int mode) {
+    if (node->kind != S_IFDIR) return -ENOTDIR;
+    return mdi_permission(s,node,mode,0,NULL);
+}
+int mdi_parent_writable(struct md_inode_store *s, const struct mdi_node *node) {
+    int r = mdi_access(s, node, W_OK | X_OK);
+    struct stat st;
+    /* A guest DAC check already established the backing identity. Native
+     * faccessat2 alone checks access but does not check this identity. */
+    if (!r && !s->identity) r=permission_stat(s,node,&st);
+    if (!r && !node->attached) r = -ENOENT;
+    return r;
 }
 int mdi_open_permission(struct md_inode_store *s,const struct mdi_node *node,int flags,const struct stat *observed) {
     if (flags & O_PATH) return 0;
@@ -107,21 +121,20 @@ int mdi_open_permission(struct md_inode_store *s,const struct mdi_node *node,int
     if (s->image_open && node->kind!=S_IFREG) return -EACCES;
     int access=s->image_open ? X_OK : (flags&MD_O_ACCMODE)==O_WRONLY ? W_OK
         : (flags&MD_O_ACCMODE)==O_RDWR ? R_OK|W_OK : R_OK;
-    int r=permission_observed(s,node,access,s->identity,observed);
-    if (!r) r=mdi_overlay_permission(s,node,access);
-    if (s->image_open) return r;
-    if (!r && (flags & O_NOATIME) && s->identity) {
-        struct stat st;
-        if (observed) st=*observed;
-        else r=mdi_stat(s,node,&st);
-        if (!r) r = md_file_noatime(&st,s->identity);
+    int noatime=!s->image_open && (flags&O_NOATIME) && s->identity;
+    struct stat st;
+    if (noatime && !observed) {
+        int error=mdi_stat(s,node,&st);
+        if (error) return error;
+        observed=&st;
     }
-    return r;
+    int r=mdi_permission(s,node,access,0,observed);
+    return !r && noatime ? md_file_noatime(observed,s->identity) : r;
 }
 int mdi_sticky_as(struct md_inode_store *s, const struct mdi_location *loc, const struct md_identity *identity) {
     if (!identity) return 0;
     struct stat parent, child;
-    int r = mdi_permission_stat(s, &loc->parent, &parent);
+    int r = permission_stat(s, &loc->parent, &parent);
     if (!r && (parent.st_mode & S_ISVTX) && parent.st_uid != identity->uid.fs) {
         r = mdi_stat(s, &loc->node, &child);
         if (!r && child.st_uid != identity->uid.fs
@@ -142,14 +155,15 @@ int mdi_xattr_permission_as(struct md_inode_store *s, const struct mdi_node *nod
     if (!r && !strncmp(name,"trusted.",8)) {
         if (ids && !md_identity_capable_in(ids,NULL,CAP_SYS_ADMIN)) r = write ? -EPERM : -ENODATA;
     } else if (!r && access != F_OK && strncmp(name,"security.",9) && strncmp(name,"system.",7)) {
-        if (!strncmp(name,"user.",5)) {
-            struct stat st;
+        struct stat st;
+        int user=!strncmp(name,"user.",5);
+        if (user) {
             r = mdi_stat(s,node,&st);
             if (!r && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) r = write ? -EPERM : -ENODATA;
             if (!r && write && S_ISDIR(st.st_mode) && (st.st_mode&S_ISVTX) && ids
                     && ids->uid.fs != st.st_uid && !md_identity_file_capable(ids,st.st_uid,st.st_gid,CAP_FOWNER)) r = -EPERM;
         }
-        if (!r) r = mdi_permission_as(s,node,access,ids);
+        if (!r) r=permission_observed(s,node,access,ids,user ? &st : NULL);
     }
     return r;
 }
@@ -157,24 +171,21 @@ int mdi_xattr_permission(struct md_inode_store *s, const struct mdi_node *node, 
     int r=mdi_xattr_permission_as(s,node,name,access,s->identity);
     return r ? r : mdi_overlay_xattr(s,node,name,access);
 }
-int mdi_setattr_permission(struct md_inode_store *s, const struct mdi_node *node,
-        const struct md_fs_request *q, const struct md_identity *ids) {
+static int setattr_observed(struct md_inode_store *s,const struct mdi_node *node,
+        const struct md_fs_request *q,const struct md_identity *ids,const struct stat *st) {
     if (!ids) return 0;
-    struct stat st;
-    int r=mdi_stat(s,node,&st);
-    if (r) return r;
-    int owner=ids->uid.fs==st.st_uid;
-    int owner_cap=md_identity_file_capable(ids,st.st_uid,st.st_gid,CAP_FOWNER);
+    int owner=ids->uid.fs==st->st_uid;
+    int owner_cap=md_identity_file_capable(ids,st->st_uid,st->st_gid,CAP_FOWNER);
     switch (q->operation) {
     case MD_FS_CHMOD:
     case MD_FS_SETACL:
     case MD_FS_REMOVEACL:
         return owner || owner_cap ? 0 : -EPERM;
     case MD_FS_CHOWN: {
-        uint32_t uid=q->attributes.uid==UINT32_MAX ? st.st_uid : q->attributes.uid;
-        uint32_t gid=q->attributes.gid==UINT32_MAX ? st.st_gid : q->attributes.gid;
-        return md_identity_file_capable(ids,st.st_uid,st.st_gid,CAP_CHOWN)
-            || (owner && uid==st.st_uid && (gid==st.st_gid || md_identity_in_group(ids,gid))) ? 0 : -EPERM;
+        uint32_t uid=q->attributes.uid==UINT32_MAX ? st->st_uid : q->attributes.uid;
+        uint32_t gid=q->attributes.gid==UINT32_MAX ? st->st_gid : q->attributes.gid;
+        return md_identity_file_capable(ids,st->st_uid,st->st_gid,CAP_CHOWN)
+            || (owner && uid==st->st_uid && (gid==st->st_gid || md_identity_in_group(ids,gid))) ? 0 : -EPERM;
     }
     case MD_FS_SETCAP:
     case MD_FS_REMOVECAP:
@@ -187,20 +198,22 @@ int mdi_setattr_permission(struct md_inode_store *s, const struct mdi_node *node
             now&=ns==UTIME_NOW; omit&=ns==UTIME_OMIT;
         }
         if (omit || owner || owner_cap) return 0;
-        return now ? mdi_permission_as(s,node,W_OK,ids) : -EPERM;
+        return now ? permission_observed(s,node,W_OK,ids,st) : -EPERM;
     }
     default: return -EINVAL;
     }
 }
+int mdi_setattr_permission(struct md_inode_store *s,const struct mdi_node *node,
+        const struct md_fs_request *q,const struct md_identity *ids) {
+    if (!ids) return 0;
+    struct stat st;
+    int r=mdi_stat(s,node,&st);
+    return r ? r : setattr_observed(s,node,q,ids,&st);
+}
 static int metadata(struct md_inode_store *s,const struct mdi_node *node,uint32_t uid,uint32_t gid,
         mode_t mode,int update_backing) {
     if (uid == UINT32_MAX || gid == UINT32_MAX || (mode & ~07777)) return -EINVAL;
-    if (node->native) {
-        int fd=mdi_backing_open(s,node,O_PATH);
-        if (fd<0) return fd;
-        int r=mdi_native_metadata(fd,uid,gid,mode,!s->lifetime->temporary);
-        close(fd); return r;
-    }
+    if (node->native) return mdi_leaf_metadata(s,node,uid,gid,mode,0);
     sqlite3_stmt *q = NULL;
     int r = mdi_query_acquire(s, MDI_METADATA, &q);
     if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 1, uid));
@@ -245,15 +258,19 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     struct mdi_node node;
     struct stat st = {0};
     if (q->path[0] && *q->path[0]) {
-        struct mdi_location loc;
-        r = mdi_walk(s, q->directory[0], q->path[0], q->flags & AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW, 0, &loc);
-        if (!r) node = loc.node;
-    } else r = mdi_fd(s, q->directory[0], &node);
-    if (!r) r = mdi_stat(s, &node, &st);
+        r=mdi_walk_node(s,q->directory[0],q->path[0],
+            q->flags&AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW,&node,&st);
+    } else {
+        r=mdi_fd_identity(s,q->directory[0],&node,&st);
+        /* Native leaves are pinned by this FD. A catalogue FD may still
+         * refer to an older backing after copy-up or to a FIFO endpoint. */
+        if (!r && node.native) mdi_stat_project(&node,&st);
+        else if (!r) r=mdi_stat(s,&node,&st);
+    }
     if (!r && q->operation == MD_FS_ACCESS)
-        return mdi_finish(s, mdi_permission(s, &node, (int)q->mode, !(q->flags & MD_AT_EACCESS)));
+        return mdi_finish(s,mdi_permission(s,&node,(int)q->mode,!(q->flags&MD_AT_EACCESS),&st));
     const struct md_identity *ids = s->identity;
-    if (!r) r=mdi_setattr_permission(s,&node,q,ids);
+    if (!r) r=setattr_observed(s,&node,q,ids,&st);
     if (!r && q->operation==MD_FS_UTIMENS && q->attributes.nanos[0]==UTIME_OMIT
             && q->attributes.nanos[1]==UTIME_OMIT) return mdi_finish(s,0);
     if (!r && !node.native) r=mdi_write(s);
@@ -283,11 +300,8 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     if (!r) r = mdi_copy_up(s, &node);
     int dir = r ? -1 : mdi_backing_directory(s, &node);
     if (!r && dir < 0) r = dir;
-    if (!r && node.native && q->operation==MD_FS_CHOWN) {
-        int fd=mdi_backing_open(s,&node,O_PATH);
-        r=fd<0 ? fd : mdi_native_chown(fd,uid,gid,mode,!s->lifetime->temporary);
-        if (fd>=0) close(fd);
-    } else if (!r && (ids || node.native) && q->operation != MD_FS_UTIMENS) r = mdi_metadata(s, &node, uid, gid, mode);
+    if (!r && node.native && q->operation==MD_FS_CHOWN) r=mdi_leaf_metadata(s,&node,uid,gid,mode,1);
+    else if (!r && (ids || node.native) && q->operation != MD_FS_UTIMENS) r = mdi_metadata(s, &node, uid, gid, mode);
     else if (!r && q->operation == MD_FS_CHMOD) {
         if (node.kind == S_IFLNK) r = -EOPNOTSUPP;
         else if (q->mode & 06000) r = -ENOTSUP;
@@ -295,10 +309,8 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     } else if (!r && q->operation == MD_FS_CHOWN) {
         if (fchownat(dir, node.backing, q->attributes.uid, q->attributes.gid, AT_SYMLINK_NOFOLLOW)) r = -errno;
     } else if (!r && q->operation == MD_FS_UTIMENS) {
-        if (node.descriptor) {
-            char path[64]; r=mdi_backing_path(s,&node,path,sizeof(path));
-            if (!r && utimensat(AT_FDCWD,path,times,0)) r=-errno;
-        } else if (utimensat(dir, node.backing, times, AT_SYMLINK_NOFOLLOW)) r = -errno;
+        if (node.native) r=mdi_leaf_utimens(s,&node,times);
+        else if (utimensat(dir, node.backing, times, AT_SYMLINK_NOFOLLOW)) r = -errno;
     }
     if (!r && q->operation == MD_FS_CHOWN && !node.native) r = mdi_file_capability(s, &node, NULL, 0);
     if (!r && q->operation == MD_FS_CHMOD) r = mdi_acl_chmod(s,&node,mode);

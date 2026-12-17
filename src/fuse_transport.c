@@ -112,12 +112,6 @@ int md_fuse_connection_claim(struct md_fuse_connection *c) {
     pthread_mutex_unlock(&c->lock); return error;
 }
 int md_fuse_connection_descriptor(struct md_fuse_connection *c) { return c->event; }
-void md_fuse_connection_reader(struct md_fuse_connection *c,struct md_resource_wakeup *reader) {
-    pthread_mutex_lock(&c->lock);
-    struct md_resource_wakeup *old=c->reader;
-    c->reader=md_resource_wakeup_retain(reader);
-    pthread_mutex_unlock(&c->lock); md_resource_wakeup_release(old);
-}
 long md_fuse_connection_poll(struct md_fuse_connection *c) {
     pthread_mutex_lock(&c->lock);
     long events=c->error ? POLLERR : POLLOUT|(c->first ? POLLIN : 0);
@@ -208,11 +202,12 @@ void md_fuse_request_retire(struct md_fuse_request *r,
         void (*callback)(void *,int,const void *,size_t),void *context) {
     observe_completion(r,callback,context,0);
 }
-long md_fuse_connection_read(struct md_fuse_connection *c,void *data,size_t size) {
+long md_fuse_connection_read(struct md_fuse_connection *c,void *data,size_t size,struct md_resource_wakeup *reader) {
     pthread_mutex_lock(&c->lock);
     struct md_fuse_request *r=c->first;
     long result=c->error ? -ENODEV : !r ? -EAGAIN :
         size<r->input_size ? -EINVAL : !data ? -EFAULT : (long)r->input_size;
+    if (result==-EAGAIN) md_resource_wakeup_subscribe(&c->reader,reader);
     if (result>0) { memcpy(data,r->data,r->input_size); c->offered=r; }
     pthread_mutex_unlock(&c->lock); return result;
 }

@@ -34,8 +34,7 @@ int md_image_resolver(const char *path, const char *text, int replace) {
     int fd = !r ? md_inode_create(s, -1, temporary, 0644) : -1;
     if (!r && fd < 0) r = fd;
     if (!r) r = md_image_write(fd, text, strlen(text));
-    if (!r && fsync(fd)) r = -errno;
-    if (fd >= 0) close(fd);
+    if (fd >= 0) r = md_image_finish_file(fd, r);
     if (!r) r = md_inode_rename(s, -1, temporary, -1, "/etc/resolv.conf", 0);
     if (r && fd >= 0) md_inode_unlink(s, -1, temporary, 0);
     if (!r) puts("Resolver configuration written");

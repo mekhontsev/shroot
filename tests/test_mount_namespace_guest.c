@@ -4,6 +4,7 @@
 #include <asm/termbits.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <inttypes.h>
 #include <limits.h>
 #include <linux/fs.h>
@@ -676,7 +677,7 @@ void test_mount_monitor_guest(void) {
     assert(table>=0 && alias>=0 && inner>=0 && outer>=0 && priority>=0);
     check_table_descriptor(table,"mountinfo",0);
     check_table_descriptor(alias,"mounts",0);
-    assert(fcntl(alias,F_GETFL)&O_NONBLOCK);
+    assert(md_test_status_flags(alias)&O_NONBLOCK);
     assert(open("/proc/self/mounts",O_RDONLY|O_DIRECT)<0 && errno==EINVAL);
     int copy=dup(table);
     assert(copy>=0 && !fcntl(copy,F_GETFD));

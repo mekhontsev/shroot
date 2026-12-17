@@ -337,6 +337,12 @@ resolution handles guest/native symlinks, dirfds, `..` across the boundary and
 openat2 scopes. Cross-view link/rename returns EXDEV; removing a mount root is
 EBUSY. Native permission/SELinux failures remain failures.
 
+Pathname Unix sockets in a directory attachment support discovery, client
+connections and addressed datagrams. Read-only does not disable IPC or grant
+permission to connect. Each lookup selects the current directory entry;
+an established connection keeps its peer. To expose just one service without
+mounting its directory, use a [socket route](library.md#connect-to-a-host-unix-socket).
+
 `--bind-create HOST GUEST` and `--bind-ro-create HOST GUEST` additionally create
 an absent guest mountpoint of the source's type under an existing parent. The latter is read-only
 from its first publication. Neither option creates or broadens access to the

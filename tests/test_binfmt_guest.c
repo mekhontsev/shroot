@@ -66,7 +66,7 @@ int main(int argc,char **argv) {
         assert(geteuid()==euid);
         int fd=(int)getauxval(AT_EXECFD);
         if (opened) {
-            assert(fd>=3 && !(fcntl(fd,F_GETFD)&FD_CLOEXEC));
+            assert(fd>=3 && fcntl(fd,F_GETFD)==0);
             char bytes[4]; assert(read(fd,bytes,4)==4 && !memcmp(bytes,"MD!\n",4));
             struct stat st; assert(!fstat(fd,&st) && st.st_uid==0 && S_ISREG(st.st_mode));
             close(fd);
@@ -76,11 +76,17 @@ int main(int argc,char **argv) {
     char directory[]="/tmp/md-binfmt-XXXXXX";
     assert(mkdtemp(directory) && !chmod(directory,0755) && !chdir(directory));
     assert(!mkdir("rules",0755) && !mkdir("alias",0755));
-    if (mount("binfmt_misc","rules","binfmt_misc",0,NULL)) { perror("mount binfmt_misc"); abort(); }
     int context=(int)syscall(SYS_fsopen,"binfmt_misc",FSOPEN_CLOEXEC); assert(context>=0);
+    assert(!syscall(SYS_fsconfig,context,FSCONFIG_SET_FLAG,"ro",NULL,0));
     assert(!syscall(SYS_fsconfig,context,FSCONFIG_CMD_CREATE,NULL,NULL,0));
     int tree=(int)syscall(SYS_fsmount,context,FSMOUNT_CLOEXEC,0); assert(tree>=0);
     assert(!syscall(SYS_move_mount,tree,"",AT_FDCWD,"alias",MOVE_MOUNT_F_EMPTY_PATH));
+    assert(access("alias",W_OK)<0 && errno==EROFS);
+    if (mount("binfmt_misc","rules","binfmt_misc",0,NULL)) { perror("mount binfmt_misc"); abort(); }
+    assert(access("rules",W_OK)<0 && errno==EROFS);
+    assert(!syscall(SYS_fsconfig,context,FSCONFIG_SET_FLAG,"rw",NULL,0));
+    assert(!syscall(SYS_fsconfig,context,FSCONFIG_CMD_RECONFIGURE,NULL,NULL,0));
+    assert(!access("alias",W_OK));
     close(tree); close(context);
     struct statfs fs; assert(!statfs("rules",&fs) && fs.f_type==0x42494e4d);
     assert(!access("rules",W_OK));
@@ -97,6 +103,9 @@ int main(int argc,char **argv) {
     snprintf(registration,sizeof(registration),":fixture:M::MD!::%s:P",interpreter);
     put("rules/register",registration);
     assert(!access("alias/fixture",F_OK));
+    int retained=open("rules/fixture",O_RDONLY|O_CLOEXEC); assert(retained>=0);
+    char state[64];
+    assert(pread(retained,state,sizeof(state),0)>=8 && !memcmp(state,"enabled\n",8));
     int registration_fd=open("rules/register",O_WRONLY|O_CLOEXEC); assert(registration_fd>=0);
     assert(write(registration_fd,registration,strlen(registration))<0 && errno==EEXIST);
     close(registration_fd);
@@ -105,6 +114,7 @@ int main(int argc,char **argv) {
     put("rules/register",registration); run(payload,0,0,0,0,0,-1);
     put("rules/newest","-1"); run(payload,1,0,0,0,0,-1);
     put("alias/fixture","0\n"); run(payload,1,0,0,ENOEXEC,0,-1);
+    assert(pread(retained,state,sizeof(state),0)>=9 && !memcmp(state,"disabled\n",9));
     put("rules/fixture","1"); put("rules/status","0"); run(payload,1,0,0,ENOEXEC,0,-1);
     put("rules/status","1"); run(payload,1,0,0,0,0,-1);
     pid_t namespace_child=fork(); assert(namespace_child>=0);
@@ -130,6 +140,8 @@ int main(int argc,char **argv) {
     put("rules/fixture","-1");
     snprintf(registration,sizeof(registration),":fixture:E::bin::%s:O",interpreter);
     put("rules/register",registration); run(payload,0,1,0,0,0,-1);
+    assert(pread(retained,state,sizeof(state),0)<0 && errno==ENOENT);
+    assert(!close(retained));
     assert(!rename("payload.bin","payload.raw") && !symlink("payload.raw","payload.bin"));
     run(payload,0,1,0,0,0,-1);
     assert(!symlink("payload.bin","alias.raw"));

@@ -80,6 +80,15 @@ void filter_service_gates(struct md_seccomp_gate gates[FILTER_SERVICE_GATES]) {
     gates[0]=(struct md_seccomp_gate){abi.code_begin,abi.code_end,-1,SECCOMP_RET_ALLOW};
 }
 
+int guest_service_gates_bound(const struct thread *t) {
+    /* A portable entry view alone does not establish this image's service
+     * gates. Host policy independently checks the actual carrier syscall. */
+    if (!t->seccomp.policy) return 0;
+    struct md_seccomp_gate gates[FILTER_SERVICE_GATES];
+    filter_service_gates(gates);
+    return md_seccomp_policy_internal_gates(t->seccomp.policy,gates,FILTER_SERVICE_GATES);
+}
+
 static struct md_seccomp_route filter_service_route(const struct md_seccomp_gate *gates,size_t count,uint64_t image) {
     /* Size fallback removes resident ranges, never admission before guest BPF:
      * an implicit BPF exit cannot be intercepted by a return epilogue. */
@@ -167,6 +176,29 @@ int guest_trace_recheck(struct thread *t,const struct seccomp_data *call) {
     return matches;
 }
 
+static int trace_decision_complete(struct thread *t,const struct seccomp_data *call) {
+    /* TRACE has already been delivered. Only ALLOW likewise needs no
+     * further action; even LOG must go through ordinary admission. */
+    uint32_t action=guest_trace_decision(t,call)&SECCOMP_RET_ACTION_FULL;
+    return action==SECCOMP_RET_TRACE || action==SECCOMP_RET_ALLOW;
+}
+
+static int guest_trace_can_continue(struct thread *t,const struct seccomp_data *execution) {
+    if (t->seccomp.trace.boundary!=MD_TASK_CALL_SECCOMP) return 0;
+    const struct seccomp_data *entry=&t->seccomp.trace.call;
+    if (execution->nr!=entry->nr || execution->arch!=entry->arch
+            || execution->instruction_pointer!=entry->instruction_pointer) return 0;
+    if (!memcmp(execution->args,entry->args,sizeof(entry->args))) return 1;
+    if (!trace_decision_complete(t,execution)) return 0;
+    /* A fresh SVC would lose orig_x0 on restart. The kernel rechecks
+     * orig_x0 with live x1..x5. Only mixed edits can make this a third
+     * policy input, different from both the entry and execution. */
+    if (execution->args[0]==entry->args[0]) return 1;
+    struct seccomp_data policy=*execution;
+    policy.args[0]=entry->args[0];
+    return !memcmp(policy.args,entry->args,sizeof(entry->args)) || trace_decision_complete(t,&policy);
+}
+
 int guest_trace_resume(struct thread *t,int signal) {
     if (t->seccomp.trace.stage!=GUEST_TRACE_STOPPED) return 0;
     struct user_pt_regs regs;
@@ -183,14 +215,18 @@ int guest_trace_resume(struct thread *t,int signal) {
     struct seccomp_data call=syscall_description(&regs);
     call.nr=number;
     /* Policy must check the operands that the resumed guest will execute. */
-    if (t->seccomp.trace.boundary==MD_TASK_CALL_SECCOMP
-            && !memcmp(&call,&t->seccomp.trace.call,sizeof(call))) {
-        /* The original kernel admission is still intact. Resume its shared
-         * dispatcher directly; no duplicate SVC or syscall-entry stop. */
-        t->seccomp.trace.stage=GUEST_TRACE_ADMISSION;
-        execution_seccomp_event(t,t->pid,(PTRACE_EVENT_SECCOMP<<16)|(SIGTRAP<<8)|0x7f,&t->usage);
+    if (guest_trace_can_continue(t,&call)) {
+        /* Dispatch the validated execution operands, not another observation
+         * of the policy stop (which can still report orig_x0). */
+        t->seccomp.trace.call=call;
+        t->seccomp.trace.stage=GUEST_TRACE_DISPATCH;
+        execution_admitted(t,(PTRACE_EVENT_SECCOMP<<16)|(SIGTRAP<<8)|0x7f,&t->usage,
+            guest_notification_route(t,&call),&call,&regs);
         return 1;
     }
+    /* The borrowed instruction is not an application signal boundary. Restore
+     * the mask at its entry, before the kernel executes the selected call. */
+    if (!save_signal_mask(t,&t->execution.mask,"trace-replay-mask") || !shield(t)) return 1;
     t->seccomp.trace.call=call;
     t->seccomp.trace.visible_number=regs.regs[8];
     regs.regs[8]=number;
@@ -255,6 +291,7 @@ int guest_trace_syscall(struct thread *t,const struct ptrace_syscall_info *info,
         memcpy(call.args,info->entry.args,sizeof(call.args));
         int matches=info->instruction_pointer==abi.task_return
             && !memcmp(&call,&t->seccomp.trace.call,sizeof(call));
+        if (!restore_mask(t)) return 1;
         t->seccomp.trace.stage=matches ? GUEST_TRACE_ADMISSION : GUEST_TRACE_NONE;
         if (matches) {
             /* The kernel latched the syscall number on entry. x8 remains an
@@ -295,8 +332,29 @@ void guest_notification_discard(struct thread *t) {
 
 static void guest_notification_wake_checked(void *wait,int descriptor,uint64_t id,int fd) {
     if (md_notification_retire(descriptor,id,fd)>=0) return;
-    int error=md_task_call_interrupt(wait);
+    struct thread *t=wait;
+    int error=md_task_call_interrupt(&t->seccomp.notification->call);
     CHECK(!error || error==-ESRCH);
+}
+
+static int notification_fd_covered(void *wait,unsigned selectors,int number) {
+    struct thread *t=wait;
+    for (unsigned kind=0;kind<MD_FD_SELECTOR_KINDS;++kind) if (selectors&(1U<<kind)) {
+        int ready=selector_table_has(t,kind,number);
+        if (!ready) t->seccomp.notification->check_transfer=1;
+        if (ready<=0) return ready;
+    }
+    return 1;
+}
+static void notification_fd_installed(void *wait,unsigned selectors,int number) {
+    struct thread *t=wait;
+    for (unsigned kind=0;kind<MD_FD_SELECTOR_KINDS;++kind) if (selectors&(1U<<kind)) {
+        int ready=md_fd_selector_has(t->descriptors.selector,kind,number);
+        if (!ready) ready=selector_defer(t,kind,number);
+        /* Installation is irreversible. Report failure at the owned return,
+         * outside the listener lock, before any guest instruction can run. */
+        if (ready<0) { t->seccomp.notification->publication_error=ready; return; }
+    }
 }
 
 static int guest_notification_publish(struct thread *t,const struct seccomp_notif *q) {
@@ -304,7 +362,8 @@ static int guest_notification_publish(struct thread *t,const struct seccomp_noti
     struct md_seccomp_notification_kernel kernel={.listener=listener,.id=q->id,.borrowed=1,
         .receiver_installs=fd_inbox_required(),
         .files=t->resources.files,.identity=&t->identity,
-        .wake_checked=split_fd_delivery ? guest_notification_wake_checked : NULL,.wait=&n->call};
+        .wake_checked=split_fd_delivery ? guest_notification_wake_checked : NULL,
+        .covered=notification_fd_covered,.installed=notification_fd_installed,.wait=t};
     int error=md_seccomp_notify_begin_kernel(n->queue,t->pid,t->resources.pid,&n->original,&kernel,&n->message);
     SUPERVISOR_TRACE("PROBE guest-notification pid=%d nr=%d result=%d\n",t->pid,n->original.nr,error);
     md_seccomp_notify_release(n->queue); n->queue=NULL;
@@ -430,13 +489,42 @@ void guest_notification_return(struct thread *t,struct task_action *owner) {
     if (n->stage==NOTIFY_HELD && !t->terminal_stop && !t->resume_lost) notification_rearm(t);
 }
 
+static void notification_admit(struct thread *t,long result) {
+    struct guest_notification *n=t->seccomp.notification;
+    unsigned selectors; int number;
+    const struct md_fd_order *turn=md_seccomp_notification_admission(n->message,&selectors,&number);
+    if (!result && turn) {
+        struct user_pt_regs saved;
+        if (!registers(t->pid,&saved)) return;
+        result=selector_prepare_publication(t,turn,selectors,number,MD_TASK_CALL_EXIT,&saved,notification_admit);
+        if (result>0) return;
+    }
+    struct seccomp_notif_addfd add;
+    if (!result && md_seccomp_notification_transfer(n->message,&add)) {
+        n->stage=NOTIFY_IMPORT;
+        result=md_task_inbox_begin(&n->inbox,t->tgid,t->memory,t->resources.files,&add,&n->call);
+        if (!result) { t->kernel_stopped=0; return; }
+        if (result<0) { CHECK(result==-ESRCH); t->resume_lost=1; return; }
+    } else n->inbox.result=(int)result;
+    notification_rearm(t);
+}
+
 static int guest_notification_transfer(struct thread *t,int status) {
     struct guest_notification *n=t->seccomp.notification;
     struct seccomp_notif_addfd add;
-    if (n->stage==NOTIFY_REARM || n->stage==NOTIFY_HELD || (n->stage==NOTIFY_WAIT &&
-            (!fd_inbox_required() || !md_seccomp_notification_transfer(n->message,&add)))) return 0;
+    if (n->stage==NOTIFY_REARM || n->stage==NOTIFY_HELD || n->stage==NOTIFY_ADMIT) return 0;
+    unsigned selectors; int number;
+    int admit=n->stage==NOTIFY_WAIT && n->check_transfer
+        && md_seccomp_notification_admission(n->message,&selectors,&number);
+    if (n->stage==NOTIFY_WAIT && !admit &&
+            (!fd_inbox_required() || !md_seccomp_notification_transfer(n->message,&add))) return 0;
     int ready=md_task_call_collect(&n->call,status);
-    if (ready>0 && n->stage==NOTIFY_LENDING) {
+    if (ready>0 && admit) {
+        n->check_transfer=0;
+        n->stage=NOTIFY_ADMIT;
+        notification_admit(t,0);
+        return 1;
+    } else if (ready>0 && n->stage==NOTIFY_LENDING) {
         /* This is the carrier's own syscall exit, not an interrupted
          * application operation. Its checkpoint remains suspended. */
         n->stage=NOTIFY_HELD;
@@ -455,6 +543,15 @@ static int guest_notification_transfer(struct thread *t,int status) {
     return 1;
 }
 
+static int notification_returned(struct thread *,int replied,struct seccomp_notif_resp response);
+static void notification_return_selected(struct thread *t,long result) {
+    struct guest_notification *n=t->seccomp.notification;
+    if (selector_synchronize(t,n->call.boundary,result,notification_return_selected)) return;
+    int status=n->returned_status;
+    n->stage=NOTIFY_WAIT;
+    if (!notification_returned(t,n->returned_reply,n->returned))
+        execution_seccomp_event(t,t->pid,status,&t->usage);
+}
 int guest_notification_event(struct thread *t,int status) {
     struct guest_notification *n=t->seccomp.notification;
     if (!n || n->promoting) return 0;
@@ -465,7 +562,7 @@ int guest_notification_event(struct thread *t,int status) {
     if (guest_notification_transfer(t,status)) return 1;
     SUPERVISOR_TRACE("PROBE guest-notification-event pid=%d phase=%d status=%x stage=%u\n",
         t->pid,t->phase,status,n->call.stage);
-    struct seccomp_notif_resp response;
+    struct seccomp_notif_resp response={0};
     /* A queued reply belongs to the exit of the rebound wait. Its private
      * entry has not yet reached the kernel notification boundary. */
     int replied=n->message && n->stage!=NOTIFY_REARM
@@ -484,6 +581,17 @@ int guest_notification_event(struct thread *t,int status) {
         CHECK(ready==-ESRCH); t->resume_lost=1; return 1;
     }
     if (!ready) { t->kernel_stopped=0; return 1; }
+    if (t->descriptors.deferred_selector || n->publication_error) {
+        n->returned_status=status; n->returned_reply=replied; n->returned=response;
+        n->stage=NOTIFY_ADMIT;
+        notification_return_selected(t,n->publication_error);
+        return 1;
+    }
+    return notification_returned(t,replied,response);
+}
+static int notification_returned(struct thread *t,int replied,struct seccomp_notif_resp response) {
+    struct guest_notification *n=t->seccomp.notification;
+    int continuing=replied>0 && (response.flags&SECCOMP_USER_NOTIF_FLAG_CONTINUE);
     if (continuing && !n->continuing_native && !n->host_signal.si_signo
             && guest_notification_route(t,&t->execution.request)==MD_INTERCEPT_NATIVE) {
         struct md_task_call_arguments args={.number=n->original.nr,.flags=MD_TASK_CALL_INTERRUPTIBLE};
@@ -538,11 +646,8 @@ static int host_policy_deliver(struct thread *t,struct user_pt_regs *regs,const 
     struct md_kernel_action current;
     CHECK(!md_signal_actions_read(t->signals.actions,SIGSYS,&current));
     if (t->signals.host_blocked || current.handler==(uintptr_t)SIG_IGN) {
-        struct signal_control *owner=calloc(1,sizeof(*owner)); CHECK(owner);
-        owner->forced=*info; owner->action=current;
-        t->signals.control=owner; execution_capture(t,regs); t->phase=SIGNAL_CONTROL;
-        CHECK(md_memory_order_begin(t->memory,&owner->memory,fd_wakeup)>=0);
-        signal_control_progress(t); return 1;
+        signal_control_force(t,regs,&current,info);
+        return 1;
     }
     if (deferred) {
         CHECK(!md_signal_delivery_seccomp(&t->signals.delivery,info));
@@ -751,22 +856,11 @@ void filter_install_discard(struct thread *t) {
     if (install->checkpoint_suspended) md_task_checkpoint_restore(&checkpoints,t->pid);
     md_seccomp_capture_discard(&install->capture);
     if (install->virtual_listener && install->source>=0) close(install->source);
-    if (install->loan) {
-        struct task_action *loan=install->loan;
-        if (loan->number>=0 && !cancelling) {
-            md_fd_origins_finish(&install->listener,loan->number);
-            loan_retire(loan,NULL,NULL,NULL);
-        } else {
-            if (loan->loan && md_fd_loan_active_in(loan->loan,loan->loan_table)) md_fd_loan_end(loan->loan);
-            md_fd_loan_release(loan->loan); md_fd_origins_unpin(loan->loan_table); free(loan);
-        }
-    }
+    loan_discard_custody(&install->listener,&install->loan);
     md_fd_origins_abandon(&install->listener);
-    if (install->files.table && md_fd_order_cancel(&install->files)==1)
-        CHECK(!md_fd_order_complete(&install->files));
+    CHECK(!md_fd_order_release(&install->files));
     md_buffer_release(&install->scratch);
-    if (install->memory.queue && md_resource_order_cancel(&install->memory)==1)
-        CHECK(!md_resource_order_complete(&install->memory));
+    CHECK(!md_resource_order_release(&install->memory));
     free(install); t->seccomp.install=NULL;
 }
 
@@ -774,8 +868,7 @@ static void filter_install_retired(struct thread *t,long result) {
     CHECK(!result);
     long error=t->seccomp.install->error;
     int completed=t->seccomp.install->native_completed;
-    filter_entry_rearm(t);
-    filter_install_discard(t); t->phase=IDLE;
+    filter_entry_complete(t);
     struct user_pt_regs original=t->execution.registers;
     if (completed) {
         original.regs[0]=error;
@@ -852,16 +945,7 @@ static int filter_listener_prepare(struct thread *t) {
         }
     }
     md_fd_object_release(object);
-    if (!error) {
-        struct task_action *loan=calloc(1,sizeof(*loan));
-        if (!loan) error=-ENOMEM;
-        else {
-            install->loan=loan; loan->number=-1;
-            loan->loan_table=md_fd_origins_pin(t->resources.files);
-            loan->loan=md_fd_loan_new(t->resources.files);
-            error=loan->loan ? md_fd_origins_prepare_custody(&install->listener,loan->loan,&install->files) : -ENOMEM;
-        }
-    }
+    if (!error) error=loan_prepare_custody(&install->listener,&install->files,&install->loan);
     return error;
 }
 
@@ -986,6 +1070,28 @@ static void filter_listener_selected(struct thread *t,long error) {
     else filter_install_progress(t);
 }
 
+static int filter_capture_prepare(struct thread *t,uintptr_t base) {
+    struct filter_install *install=t->seccomp.install;
+    const struct md_svc_registry *registry=md_memory_svc(t->memory);
+    size_t pools=registry ? registry->pool_count : 0;
+    struct md_seccomp_gate service[FILTER_SERVICE_GATES];
+    size_t count=FILTER_SERVICE_GATES+pools;
+    struct md_seccomp_gate *gates=pools ? malloc(count*sizeof(*gates)) : service;
+    if (!gates) return -ENOMEM;
+    filter_service_gates(gates);
+    for (size_t i=0;i<pools;++i) {
+        uintptr_t address=registry->pools[i].address;
+        gates[FILTER_SERVICE_GATES+i]=(struct md_seccomp_gate){address,
+            address+MD_SVC_CODE_BYTES,-1,SECCOMP_RET_TRACE|MD_INTERCEPT_TASK};
+    }
+    const struct md_seccomp_route route=filter_service_route(gates,count,registry ? registry->image : 0);
+    const struct sock_fprog program={install->program.len,install->code};
+    int error=md_seccomp_capture_prepare(&install->capture,md_memory_readonly_buffers(t->memory),
+        base,t->seccomp.policy,&program,NULL,0,MD_INTERCEPT_TASK,&route);
+    if (pools) free(gates);
+    return error;
+}
+
 void filter_install_progress(struct thread *t) {
     retry_clear(t,RETRY_FILTER);
     struct filter_install *install=t->seccomp.install;
@@ -993,7 +1099,8 @@ void filter_install_progress(struct thread *t) {
     enum md_resource_order_state state=md_resource_order_state(&install->memory);
     if (state==MD_RESOURCE_ORDER_READY) CHECK(!md_resource_order_start(&install->memory));
     else if (state!=MD_RESOURCE_ORDER_RUNNING) { retry_wait(t,RETRY_FILTER); return; }
-    if (!md_memory_readonly_base(t->memory) || !t->entry.registration_revoked
+    uintptr_t base=md_memory_readonly_base(t->memory);
+    if (!base || !t->entry.registration_revoked
             || (filter_selectors_required(t)
                 && md_fd_selector_has_mask(t->descriptors.selector,MD_FD_SANDBOX_SELECTORS,-1)!=1)) {
         t->seccomp.preflight=1;
@@ -1001,7 +1108,6 @@ void filter_install_progress(struct thread *t) {
                 && shield(t) && skip(t->pid)) dispatch_with_stack(t);
         return;
     }
-    if (!md_memory_readonly_base(t->memory)) { filter_install_fail(t,-EFAULT); return; }
     while (install->stage<2) {
         void *data=install->stage ? (void *)install->code : (void *)&install->program;
         uintptr_t address=install->stage ? (uintptr_t)install->program.filter : t->execution.request.args[2];
@@ -1032,29 +1138,7 @@ void filter_install_progress(struct thread *t) {
         ++install->stage;
     }
     if (install->stage==2) {
-        struct sock_fprog program={install->program.len,install->code};
-        struct md_svc_registry *registry=md_memory_svc(t->memory);
-        size_t capacity=FILTER_SERVICE_GATES+(registry ? registry->pool_count : 0);
-        struct md_seccomp_gate *gates=calloc(capacity,sizeof(*gates));
-        if (!gates) { filter_install_fail(t,-ENOMEM); return; }
-        filter_service_gates(gates);
-        size_t gate_count=FILTER_SERVICE_GATES;
-        if (registry) {
-            for (unsigned i=0;i<registry->pool_count;++i)
-                gates[gate_count++]=(struct md_seccomp_gate){registry->pools[i].address,
-                    registry->pools[i].address+MD_SVC_CODE_BYTES,-1,SECCOMP_RET_TRACE|MD_INTERCEPT_TASK};
-        }
-        const struct md_seccomp_route route=filter_service_route(gates,gate_count,registry ? registry->image : 0);
-        int error=md_seccomp_capture_prepare(&install->capture,md_memory_readonly_buffers(t->memory),
-            md_memory_readonly_base(t->memory),t->seccomp.policy,&program,
-            NULL,0,MD_INTERCEPT_TASK,&route);
-        if (error==-E2BIG && registry) {
-            const struct md_seccomp_route fallback=filter_service_route(gates,FILTER_SERVICE_GATES,0);
-            error=md_seccomp_capture_prepare(&install->capture,md_memory_readonly_buffers(t->memory),
-                md_memory_readonly_base(t->memory),t->seccomp.policy,&program,
-                NULL,0,MD_INTERCEPT_TASK,&fallback);
-        }
-        free(gates);
+        int error=filter_capture_prepare(t,base);
         if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_FILTER,md_memory_readonly_buffers(t->memory),MD_BUFFER_ORDINARY); return; }
         if (error) { filter_install_fail(t,error); return; }
         ++install->stage;
@@ -1145,9 +1229,7 @@ int filter_observed(struct thread *t,const struct user_pt_regs *regs) {
         if (install->virtual_listener && install->loan) {
             CHECK(install->admitted && result==install->loan->number);
             md_fd_origins_release_custody(&install->listener);
-            md_fd_loan_end(install->loan->loan);
-            md_fd_loan_release(install->loan->loan);
-            md_fd_origins_unpin(install->loan->loan_table); free(install->loan); install->loan=NULL;
+            loan_release_reserved(&install->loan);
         }
         int complete=md_seccomp_capture_complete(&t->seccomp.install->capture,flags,result,&published);
         CHECK(complete>=0);

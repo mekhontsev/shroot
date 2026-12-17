@@ -45,9 +45,10 @@ Descriptor duplication, close and descriptor-flag changes execute in the kernel
 with ordered supervisor observation, not filesystem emulation. The client has
 no SQLite, libc, mutable process-global cwd, FD cache or shared client lock.
 
-`program_files.c` supplies the same program-open/identity boundary to initial
-launch and exec preparation. Both the stock loader and target program are opened
-from the selected backend. The stock interpreter owns linking/TLS/dlopen. Exec carries the
+Initial launch and exec use the same image inspector in `command_image.c`.
+The managed filesystem worker acquires the program and loader in `exec_prepare.c`;
+`program_files.c` owns direct-rootfs acquisition. The stock interpreter owns
+linking/TLS/dlopen. Exec carries the
 endpoint in bootstrap arguments, not environment variables, and retains one
 seccomp filter and the real kernel cwd/descriptors.
 Image acquisition checks execute permission, not guest read permission: the
@@ -104,8 +105,9 @@ its separate provenance requirements.
   `fchmodat2` retains `AT_EMPTY_PATH` and `AT_SYMLINK_NOFOLLOW`, using the
   selected backing FD and the same guest metadata model. Native host fallbacks
   keep kernel permission errors and syscall availability.
-- Path xattrs use the retained inode through `fd_metadata.c`, shared with chmod.
-  The proc magic link selects that FD's object, including an O_PATH/no-follow
+- Path xattrs use the retained inode. A local native pin is addressed through
+  `/proc/thread-self/fd`, since the calling thread may have its own FD table.
+  The magic link selects that FD's object, including an O_PATH/no-follow
   symlink inode; it does not resolve the guest symlink text a second time.
   Ordinary attributes retain kernel-owned binary values and native checks.
   Stored objects additionally check guest ownership, mode and ACL permissions

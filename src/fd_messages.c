@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
 #include "fd_messages.h"
+#include "hex_id.h"
 #include "fd_receipt.h"
 #include "ipc_scope.h"
 #include <errno.h>
@@ -8,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
-#include <sys/random.h>
+#include "host_random.h"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -85,16 +86,15 @@ int md_fd_message_export_begin(struct md_fd_message *p) {
 }
 int md_fd_message_bind(struct md_fd_message *p, const struct md_ipc_binding *source, const char *id) {
     if (!p || !source || !source->scope || source->connection.side>1
-            || !id || strlen(id)!=32 || strspn(id,"0123456789abcdef")!=32) return -EINVAL;
+            || !md_hex_id(id)) return -EINVAL;
     if (p->published || p->source.scope) return -ESTALE;
     if (source->transport!=MD_IPC_TRANSPORT_ORIGINS_V1) return -ENOTSUP;
     struct md_fd_message_route route={.magic=MD_FD_ROUTE_MAGIC,.version=MD_FD_ROUTE_VERSION,
         .count=p->count,.side=source->connection.side^1};
     memcpy(route.link,source->connection.link,sizeof(route.link));
     memcpy(route.launch,id,sizeof(route.launch));
-    ssize_t n=getrandom(route.nonce,sizeof(route.nonce),0);
-    if (n!=sizeof(route.nonce)) return n<0 ? -errno : -EIO;
-    int r=md_ipc_binding_copy(&p->source,source);
+    int r=md_random_bytes(route.nonce,sizeof(route.nonce));
+    if (!r) r=md_ipc_binding_copy(&p->source,source);
     if (!r) p->route=route;
     return r;
 }
@@ -221,8 +221,7 @@ int md_fd_message_route_read(int carrier, const struct md_ipc_binding *destinati
     if (n!=sizeof(route) || route.magic!=MD_FD_ROUTE_MAGIC
             || !route.count || route.count>MD_FD_RECEIPT_MAX || route.side>1) return -EPROTO;
     if (route.version!=MD_FD_ROUTE_VERSION) return -EPROTONOSUPPORT;
-    char id[33]; memcpy(id,route.launch,32); id[32]=0;
-    if (strspn(id,"0123456789abcdef")!=32) return -EPROTO;
+    if (!md_hex_id_field(route.launch)) return -EPROTO;
     if (route.cookie!=cookie || route.side!=destination->connection.side
             || memcmp(route.link,destination->connection.link,sizeof(route.link))) return -EXDEV;
     *out=route; return 0;

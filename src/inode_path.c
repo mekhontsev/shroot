@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
+#include "path_cursor.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/openat2.h>
@@ -11,8 +12,8 @@ int mdi_host_boundary(struct md_inode_store *s, const char *parent, const char *
     if (!s->boundary || strcmp(mdi_root(s),s->lifetime->scope)
             || strcmp(parent,s->lifetime->scope)) return 0;
     if (strcmp(name,"proc") && strcmp(name,"dev")) return 0;
-    const char *next=tail; while (*next=='/') ++next;
-    if (!strcmp(name,"dev") && !strncmp(next,"shm",3) && (!next[3] || next[3]=='/')) return 0;
+    const char *next=md_path_skip_slashes(tail);
+    if (!strcmp(name,"dev") && md_path_dev_shm(next)) return 0;
     s->boundary->mount_root=!*next;
     s->boundary->native_directory=!strcmp(name,"dev");
     if ((resolve&RESOLVE_NO_XDEV) || (*next && !s->boundary->native_directory
@@ -40,31 +41,40 @@ int mdi_path_step(struct md_inode_store *s, const struct mdi_node *current,
     if (!r && s->mount_boundary && md_inode_mount_contains(s->mount_boundary,next->device,next->inode)) return -EXDEV;
     return !r && attributes ? mdi_stat(s,next,attributes) : r;
 }
-static int walk_from(struct md_inode_store *,const struct mdi_node *,const char *,enum mdi_follow,int,uint64_t,
-        struct mdi_location *,struct stat *,struct mdi_path_pin *);
-static int walk(struct md_inode_store *,int,const char *,enum mdi_follow,int,uint64_t,
-        struct mdi_location *,struct stat *,struct mdi_path_pin *);
+struct walk_result {
+    struct mdi_location *location;
+    struct mdi_node *node;
+    struct stat *attributes;
+    struct mdi_path_pin *pin;
+};
+static int walk_from(struct md_inode_store *,const struct mdi_node *,const char *,size_t,enum mdi_follow,int,uint64_t,
+        const struct walk_result *);
+static int walk(struct md_inode_store *,int,const char *,enum mdi_follow,int,uint64_t,const struct walk_result *);
 int mdi_walk(struct md_inode_store *s, int dirfd, const char *path,
         enum mdi_follow follow, int missing, struct mdi_location *out) {
     return mdi_walk_resolved(s, dirfd, path, follow, missing, 0, out);
 }
 int mdi_walk_resolved(struct md_inode_store *s, int dirfd, const char *path,
         enum mdi_follow follow, int missing, uint64_t resolve, struct mdi_location *out) {
-    return walk(s,dirfd,path,follow,missing,resolve,out,NULL,NULL);
+    return walk(s,dirfd,path,follow,missing,resolve,&(struct walk_result){.location=out});
 }
 int mdi_walk_pinned(struct md_inode_store *s,int dirfd,const char *path,
         enum mdi_follow follow,int missing,uint64_t resolve,struct mdi_location *out,struct mdi_path_pin *pin,int regular_error) {
     *pin=(struct mdi_path_pin){.fd=-1,.regular_error=regular_error};
-    int r=walk(s,dirfd,path,follow,missing,resolve,out,NULL,pin);
+    int r=walk(s,dirfd,path,follow,missing,resolve,&(struct walk_result){.location=out,.pin=pin});
     if (r && pin->fd>=0) { close(pin->fd); pin->fd=-1; }
     return r;
 }
+int mdi_walk_node(struct md_inode_store *s,int dirfd,const char *path,
+        enum mdi_follow follow,struct mdi_node *node,struct stat *attributes) {
+    return walk(s,dirfd,path,follow,0,0,&(struct walk_result){.node=node,.attributes=attributes});
+}
 int mdi_walk_stat(struct md_inode_store *s,int dirfd,const char *path,
         enum mdi_follow follow,struct mdi_location *out,struct stat *attributes) {
-    return walk(s,dirfd,path,follow,0,0,out,attributes,NULL);
+    return walk(s,dirfd,path,follow,0,0,&(struct walk_result){.location=out,.attributes=attributes});
 }
 static int walk(struct md_inode_store *s,int dirfd,const char *path,
-        enum mdi_follow follow,int missing,uint64_t resolve,struct mdi_location *out,struct stat *attributes,struct mdi_path_pin *pin) {
+        enum mdi_follow follow,int missing,uint64_t resolve,const struct walk_result *result) {
     if (resolve & ~(RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS |
             RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV | RESOLVE_CACHED)) return -EINVAL;
     if ((resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT)) == (RESOLVE_BENEATH | RESOLVE_IN_ROOT))
@@ -93,51 +103,48 @@ static int walk(struct md_inode_store *s,int dirfd,const char *path,
         local=(struct mdi_directory_pins){.count=1,.entries={{dirfd,base.device,base.inode}}};
         s->directory_pins=&local;
     }
-    r=walk_from(s,&base,path,follow,missing,resolve,out,attributes,pin);
-    if (!r) out->parent_descriptor=mdi_directory_pin(s,&out->parent)+1;
+    r=walk_from(s,&base,path,length,follow,missing,resolve,result);
+    if (!r && result->location)
+        result->location->parent_descriptor=mdi_directory_pin(s,&result->location->parent)+1;
     s->directory_pins=previous;
     return r;
 }
-static int walk_from(struct md_inode_store *s,const struct mdi_node *boundary,const char *path,
-        enum mdi_follow follow,int missing,uint64_t resolve,struct mdi_location *out,struct stat *attributes,struct mdi_path_pin *pin) {
-    char todo[PATH_MAX];
-    const char *cursor=path;
+static int walk_from(struct md_inode_store *s,const struct mdi_node *boundary,const char *path,size_t length,
+        enum mdi_follow follow,int missing,uint64_t resolve,const struct walk_result *result) {
+    struct mdi_location *out=result->location;
+    struct stat *attributes=result->attributes;
+    char scratch[PATH_MAX];
+    struct md_path_cursor cursor={path,path+length};
     struct mdi_node current=*boundary;
     int r;
     struct mdi_path_prefix prefix;
-    prefix.count=1;
-    prefix.nodes[0]=current;
-    int remember=!resolve && !current.native && !current.descriptor;
+    prefix.count=0;
     size_t prefix_length=0;
-    if (remember) {
-        r=mdi_path_prefix_get(s,path,&prefix,&prefix_length);
+    if (!resolve && !current.native && !current.descriptor) {
+        r=mdi_path_prefix_start(s,&cursor,&current,&prefix);
         if (r) return r;
-        current=prefix.nodes[prefix.count-1];
-        cursor=path+prefix_length;
     }
     unsigned links = 0;
-    memset(out, 0, sizeof(*out));
+    if (out) memset(out,0,sizeof(*out));
     for (;;) {
-        const char *start = cursor; while (*start == '/') ++start;
-        if (!*start) {
-            out->node = out->parent = current;
-            out->exists = out->special = 1;
-            out->trailing = 1;
+        char name[NAME_MAX+1];
+        int count=md_path_take(&cursor,name);
+        if (count<0) return count;
+        if (!count) {
+            if (out) {
+                out->node=out->parent=current;
+                out->exists=out->special=out->trailing=1;
+            }
+            if (result->node) *result->node=current;
             return attributes ? mdi_stat(s,&current,attributes) : 0;
         }
-        const char *end = start; while (*end && *end != '/') ++end;
-        size_t size = (size_t)(end-start);
-        if (size > NAME_MAX) return -ENAMETOOLONG;
-        char name[NAME_MAX+1]; memcpy(name, start, size); name[size] = 0;
-        int slash = *end == '/';
-        cursor=end;
-        const char *rest = cursor; while (*rest == '/') ++rest;
-        int last = !*rest;
+        int slash = *cursor.tail == '/';
+        int last = !*md_path_skip_slashes(cursor.tail);
         struct mdi_node next;
         int special = !strcmp(name, ".") || !strcmp(name, "..");
-        if (remember && (last || special)) {
+        if (prefix.count && (last || special)) {
             mdi_path_prefix_put(s,path,prefix_length,&prefix);
-            remember=0;
+            prefix.count=0;
         }
         if (!strcmp(name,"..") && (resolve&(RESOLVE_BENEATH|RESOLVE_IN_ROOT))
                 && !strcmp(current.id,boundary->id)) {
@@ -147,12 +154,12 @@ static int walk_from(struct md_inode_store *s,const struct mdi_node *boundary,co
             if (!r && last && attributes) r=mdi_stat(s,&next,attributes);
         } else {
             struct mdi_path_pin directory={.fd=-1,.regular_error=-ENOTDIR};
-            struct mdi_path_pin *selection=!last || (slash && follow!=MDI_ENTRY) ? &directory : pin;
-            r=mdi_path_step(s,&current,name,cursor,resolve,&next,last ? attributes : NULL,selection);
+            struct mdi_path_pin *selection=!last || (slash && follow!=MDI_ENTRY) ? &directory : result->pin;
+            r=mdi_path_step(s,&current,name,cursor.tail,resolve,&next,last ? attributes : NULL,selection);
         }
         /* Preserve the first unresolved component for dependency-driven import.
          * Ordinary callers still accept only an absent terminal component. */
-        if (r == -ENOENT && !special) {
+        if (r == -ENOENT && !special && out) {
             out->parent = current; strcpy(out->name, name);
             out->trailing = slash;
             return last && missing ? 0 : r;
@@ -160,20 +167,15 @@ static int walk_from(struct md_inode_store *s,const struct mdi_node *boundary,co
         if (r) return r;
         if (next.kind == S_IFLNK && (!last || follow == MDI_FOLLOW
                 || (follow == MDI_NOFOLLOW && slash))) {
-            if (remember) mdi_path_prefix_put(s,path,prefix_length,&prefix);
-            remember=0;
+            if (prefix.count) mdi_path_prefix_put(s,path,prefix_length,&prefix);
+            prefix.count=0;
             if (resolve & RESOLVE_NO_SYMLINKS) return -ELOOP;
-            if (++links > 40) return -ELOOP;
-            char target[PATH_MAX];
-            ssize_t n = readlinkat(s->objects, next.backing, target, sizeof(target));
+            if (++links > MD_PATH_LINK_MAX) return -ELOOP;
+            size_t space=md_path_link_space(&cursor,scratch);
+            ssize_t n = readlinkat(s->objects, next.backing, scratch, space);
             if (n < 0) return -errno;
-            size_t rest_length = strlen(cursor);
-            if (!n) return -ENOENT;
-            if ((size_t)n + rest_length >= sizeof(target)) return -ENAMETOOLONG;
-            memcpy(target+n, cursor, rest_length+1);
-            strcpy(todo, target);
-            cursor=todo;
-            if (target[0] == '/') {
+            if ((r=md_path_link_finish(&cursor,scratch,n))) return r;
+            if (*cursor.tail == '/') {
                 if (resolve & RESOLVE_BENEATH) return -EXDEV;
                 if (resolve & RESOLVE_IN_ROOT) current = *boundary;
                 else if ((r = mdi_node(s, mdi_root(s), &current))) return r;
@@ -183,16 +185,19 @@ static int walk_from(struct md_inode_store *s,const struct mdi_node *boundary,co
         }
         if ((!last || (slash && follow != MDI_ENTRY)) && next.kind != S_IFDIR) return -ENOTDIR;
         if (last) {
-            out->parent = current; out->node = next; strcpy(out->name, name);
-            out->exists = 1; out->special = special; out->trailing = slash;
+            if (out) {
+                out->parent=current; out->node=next; strcpy(out->name,name);
+                out->exists=1; out->special=special; out->trailing=slash;
+            }
+            if (result->node) *result->node=next;
             return 0;
         }
-        if (remember) {
+        if (prefix.count) {
             if (next.native || next.descriptor || prefix.count==MDI_PATH_PREFIX_DEPTH) {
-                mdi_path_prefix_put(s,path,prefix_length,&prefix); remember=0;
+                mdi_path_prefix_put(s,path,prefix_length,&prefix); prefix.count=0;
             } else {
                 prefix.nodes[prefix.count++]=next;
-                prefix_length=(size_t)(end-path);
+                prefix_length=(size_t)(cursor.tail-path);
             }
         }
         current = next;
@@ -234,16 +239,10 @@ static int path_name(struct md_inode_store *s, const struct mdi_node *node, stru
         int rc=mdi_step(s,q);
         if (rc!=SQLITE_ROW) r=rc==SQLITE_DONE ? (directory ? -ENOENT : -ENOTSUP) : mdi_sql_failure(rc);
         else {
-            int column=directory ? 0 : 1;
-            int length=sqlite3_column_bytes(q,column);
-            if (length<1 || length>NAME_MAX || (!directory && sqlite3_column_bytes(q,0)!=32)) r=-EIO;
-            else {
-                memcpy(name->parent,directory ? (const void *)node->parent : sqlite3_column_text(q,0),32);
-                name->parent[32]=0;
-                memcpy(name->name,sqlite3_column_blob(q,column),length); name->name[length]=0;
-                name->ambiguous=directory ? 0 : sqlite3_column_int(q,2);
-                if (memchr(name->name,0,length) || mdi_name_valid(name->name)) r=-EIO;
-            }
+            if (directory) memcpy(name->parent,node->parent,33);
+            else r=mdi_read_id(q,0,name->parent);
+            if (!r) r=mdi_read_name(q,directory ? 0 : 1,name->name);
+            name->ambiguous=directory ? 0 : sqlite3_column_int(q,2);
         }
     }
     r=mdi_query_release(q,r);
@@ -252,25 +251,29 @@ static int path_name(struct md_inode_store *s, const struct mdi_node *node, stru
 }
 static int directory_path(struct md_inode_store *s, struct mdi_node node, char *out, size_t size) {
     int r = node.kind == S_IFDIR ? 0 : -ENOTDIR;
-    char path[PATH_MAX] = "";
+    char path[PATH_MAX];
+    char *p=path+sizeof(path)-1;
+    *p=0;
     while (!r && strcmp(node.id, mdi_root(s))) {
         if (!strcmp(node.id, s->lifetime->scope)) return -ENOENT;
         struct mdi_path_name name;
         r=path_name(s,&node,&name);
         if (!r) {
-            size_t n=strlen(name.name), old=strlen(path);
-            if (old+n+1>=sizeof(path)) r=-ENAMETOOLONG;
+            size_t n=strlen(name.name);
+            if (n>=(size_t)(p-path)) r=-ENAMETOOLONG;
             else {
-                memmove(path+n+1,path,old+1); path[0]='/';
-                memcpy(path+1,name.name,n);
+                p-=n;
+                memcpy(p,name.name,n);
+                *--p='/';
             }
         }
         if (!r) r = mdi_node(s, node.parent, &node);
     }
     if (!r) {
-        if (!*path) strcpy(path, "/");
-        if (strlen(path) >= size) r = -ERANGE;
-        else strcpy(out, path);
+        if (!*p) *--p='/';
+        size_t bytes=(size_t)(path+sizeof(path)-p);
+        if (bytes>size) r = -ERANGE;
+        else memcpy(out,p,bytes);
     }
     return r;
 }
@@ -307,8 +310,8 @@ int md_inode_path(struct md_inode_store *s, int dirfd, char *out, size_t size) {
 int mdi_dentry_capture(struct md_inode_store *s,const struct mdi_location *loc,uint64_t *id) {
     *id=0;
     if (loc->node.native || loc->node.kind==S_IFDIR) return 0;
-    const struct mdi_cache_key key={.query=MDI_DENTRY_CAPTURE,.id=loc->parent.id,.name=loc->name};
-    if (mdi_cache_number_get(s,&key,id)) return 0;
+    int cached=mdi_cache_dentry_get(s,loc,id);
+    if (cached) return cached<0 ? cached : 0;
     sqlite3_stmt *q=NULL;
     int r=mdi_query_acquire(s,MDI_DENTRY_CAPTURE,&q);
     if (!r) r=mdi_bind_id(q,1,loc->parent.id);
@@ -320,7 +323,7 @@ int mdi_dentry_capture(struct md_inode_store *s,const struct mdi_location *loc,u
         else *id=(uint64_t)sqlite3_column_int64(q,0);
     }
     r=mdi_query_release(q,r);
-    if (!r) mdi_cache_number_put(s,&key,*id);
+    if (!r) mdi_cache_dentry_put(s,loc,*id);
     return r;
 }
 int mdi_dentry_move(struct md_inode_store *s,uint64_t id,const char *parent,const char *name) {
@@ -369,13 +372,9 @@ static int dentry_path(struct md_inode_store *s,const struct mdi_node *node,uint
         int next=mdi_step(s,q);
         if (next!=SQLITE_ROW) r=next==SQLITE_DONE ? -ESTALE : mdi_sql_failure(next);
         else {
-            const char *p=(const char *)sqlite3_column_text(q,0);
-            int length=sqlite3_column_bytes(q,1);
-            if (!p || strlen(p)!=32 || length<1 || length>NAME_MAX) r=-EIO;
-            else {
-                memcpy(parent,p,33); memcpy(loc.name,sqlite3_column_blob(q,1),(size_t)length);
-                loc.name[length]=0; deleted=sqlite3_column_int(q,2);
-            }
+            r=mdi_read_id(q,0,parent);
+            if (!r) r=mdi_read_name(q,1,loc.name);
+            deleted=sqlite3_column_int(q,2);
         }
     }
     r=mdi_query_release(q,r);

@@ -17,7 +17,8 @@ struct md_mount_copy_request {
     struct md_mount_namespace *source, *copy;
     struct md_guest_domain *fs;
     struct md_user_namespace *owner;
-    int actor, cancelled, error, copy_mounts, check_root, joining;
+    enum { PENDING, DELIVERING, RETIRED } state; /* supervisor only */
+    int actor, error, copy_mounts, check_root, joining;
 };
 static void dispose(struct md_mount_copy_request *r) {
     if (r->previous) {
@@ -33,19 +34,17 @@ static void dispose(struct md_mount_copy_request *r) {
 static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
     struct md_mount_copy_request *r=(void *)work;
     if (error) { r->error=error; return; }
+    struct md_filesystem owner=*fs;
+    owner.mounts=r->source;
     if (r->joining) {
-        struct md_filesystem target=*fs;
-        target.mounts=r->source;
-        if (!error) error=md_fs_mounts_join_context(&target,r->fs);
-        if (!error) r->copy=md_mount_namespace_retain(r->source);
-        r->error=error; return;
+        r->error=md_fs_mounts_join_context(&owner,r->fs);
+        if (!r->error) { r->copy=r->source; r->source=NULL; }
+        return;
     }
     struct md_fs_location root, copied;
     struct md_fs_anchor *cwd=NULL, *next=NULL;
-    md_domain_paths(r->fs,&root,&cwd);
-    struct md_filesystem owner=*fs;
-    owner.mounts=r->source;
-    if (!error && r->check_root) {
+    md_domain_paths(r->fs,&root,r->copy_mounts ? &cwd : NULL);
+    if (r->check_root) {
         int initial=md_fs_root_is_mount_root(&owner,&root);
         if (initial<=0) error=initial ? initial : -EPERM;
     }
@@ -54,23 +53,26 @@ static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
         if (!error && md_mount_namespace_owner(r->source)!=r->owner)
             error=md_mount_namespace_lock_inherited(r->copy);
         if (!error) md_mount_namespace_set_owner(r->copy,r->owner);
+        if (!error) error=md_fs_mounts_copy_cwd(r->source,r->copy,cwd,&next);
+        if (!error) error=md_domain_set_root(r->fs,&copied);
+        if (!error) error=md_domain_set_cwd(r->fs,next);
+        if (!error) md_domain_bind_mounts(r->fs,r->copy);
     }
-    if (!error && r->copy_mounts) error=md_fs_mounts_copy_cwd(r->source,r->copy,cwd,&next);
-    if (!error && r->copy_mounts) error=md_domain_set_root(r->fs,&copied);
-    if (!error && r->copy_mounts) error=md_domain_set_cwd(r->fs,next);
-    if (!error && r->copy_mounts) md_domain_bind_mounts(r->fs,r->copy);
     md_fs_anchor_release(next); md_fs_anchor_release(cwd);
     r->error=error;
 }
 static int complete(struct md_fs_work *work) {
     struct md_mount_copy_request *r=(void *)work;
-    if (!r->cancelled) r->service->complete(r,r->actor,r->error);
+    if (r->state==PENDING) {
+        r->state=DELIVERING;
+        r->service->complete(r,r->actor,r->error);
+    }
     dispose(r); return 0;
 }
 static int submit(struct md_mount_copy_request *r,struct md_mount_copy_request **out) {
     struct md_mount_copy_service *s=r->service;
     r->work=(struct md_fs_work){.run=run,.complete=complete};
-    int error=r->fs ? md_fs_worker_submit(s->worker,&r->work) : -ENOMEM;
+    int error=r->fs ? md_fs_worker_submit(s->worker,&r->work) : -errno;
     if (error) { dispose(r); return error; }
     r->next=s->requests; r->previous=&s->requests;
     if (r->next) r->next->previous=&r->next;
@@ -96,7 +98,7 @@ int md_mount_copy_submit(struct md_mount_copy_service *s, int actor,
     return submit(r,out);
 }
 void md_mount_copy_cancel(struct md_mount_copy_request **owner) {
-    if (owner && *owner) { (*owner)->cancelled=1; *owner=NULL; }
+    if (owner && *owner) { (*owner)->state=RETIRED; *owner=NULL; }
 }
 int md_mount_join_submit(struct md_mount_copy_service *s, int actor,
         struct md_mount_namespace *target, struct md_mount_copy_request **out) {
@@ -109,7 +111,8 @@ int md_mount_join_submit(struct md_mount_copy_service *s, int actor,
 }
 int md_mount_copy_take(struct md_mount_copy_request *r,
         struct md_mount_namespace **view, struct md_guest_domain **fs) {
-    if (!r || r->error || r->cancelled || ((r->copy_mounts || r->joining) && !r->copy) || !view || *view || !fs || *fs) return -EINVAL;
+    if (!r || r->state!=DELIVERING || r->error || !view || *view || !fs || *fs) return -EINVAL;
+    r->state=RETIRED;
     *view=r->copy; r->copy=NULL; *fs=r->fs; r->fs=NULL; return 0;
 }
 void md_mount_copy_service_destroy(struct md_mount_copy_service *s) {

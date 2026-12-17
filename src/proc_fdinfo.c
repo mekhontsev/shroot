@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include <limits.h>
 #include "proc_fdinfo.h"
 #include "proc_file.h"
@@ -316,7 +317,7 @@ void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
     int fd=-1;
     if (!result->error) {
         if (q->flags&O_PATH) {
-            char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",f->fd);
+            char path[64]; md_descriptor_path(path,0,f->fd);
             fd=open(path,O_CLOEXEC|O_PATH);
         } else fd=fcntl(f->fd,F_DUPFD_CLOEXEC,0);
         if (fd<0 || fstat(fd,&f->stat)) result->error=-errno;

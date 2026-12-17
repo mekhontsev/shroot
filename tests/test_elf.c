@@ -10,12 +10,20 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-static unsigned char bytes[32768];
+static unsigned char *bytes;
+static size_t image_size;
 static int descriptor;
 static Elf64_Ehdr *header;
 static Elf64_Phdr *segments;
+static void page_size(size_t page) {
+    assert(page && !(page&(page-1)) && page<=SIZE_MAX/2);
+    md_page_size=page;
+    image_size=2*page;
+    free(bytes); bytes=malloc(image_size); assert(bytes);
+    assert(!ftruncate(descriptor,(off_t)image_size));
+}
 static void seed(void) {
-    memset(bytes, 0, sizeof(bytes));
+    memset(bytes, 0, image_size);
     header = (void *)bytes;
     *header = (Elf64_Ehdr){.e_type = ET_DYN, .e_machine = EM_AARCH64, .e_version = EV_CURRENT,
         .e_entry = 256, .e_phoff = sizeof(*header), .e_ehsize = sizeof(*header),
@@ -34,7 +42,7 @@ static void seed(void) {
         .p_filesz = md_page_size, .p_memsz = md_page_size};
 }
 static void check(int error, int loader) {
-    assert(pwrite(descriptor, bytes, sizeof(bytes), 0) == sizeof(bytes));
+    assert(pwrite(descriptor,bytes,image_size,0)==(ssize_t)image_size);
     int r = md_elf_validate(descriptor, loader);
     if (r != error) fprintf(stderr, "ELF page=%zu: expected=%d actual=%d\n", md_page_size, error, r);
     assert(r == error);
@@ -59,8 +67,8 @@ static void check(int error, int loader) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     descriptor = open(argv[1], O_CREAT | O_EXCL | O_RDWR, 0700); assert(descriptor >= 0);
-    for (size_t page = 4096; page <= 16384; page *= 4) {
-        md_page_size = page;
+    for (size_t page = 4096; page <= 65536; page *= 4) {
+        page_size(page);
         seed(); check(0, 0);
         char path[MD_INTERPRETER_MAX]; assert(!md_elf_interpreter(descriptor, path));
         assert(!strcmp(path, "/opt/another-libc/loader.so"));
@@ -72,6 +80,8 @@ int main(int argc, char **argv) {
         seed(); segments[0].p_flags |= PF_W; check(-ENOEXEC, 0);
         seed(); segments[2].p_vaddr = 0; check(-ENOEXEC, 0);
         seed(); segments[2].p_filesz++; check(-ENOEXEC, 0);
+        seed(); segments[2].p_memsz=0; check(-ENOEXEC,0);
+        segments[2].p_filesz=0; check(0,0);
         seed(); segments[2].p_offset++; check(-ENOEXEC, 0);
         seed(); header->e_entry = page; check(-ENOEXEC, 0);
         seed(); header->e_type = ET_EXEC; check(0, 0); check(-ENOEXEC, 1);
@@ -90,7 +100,7 @@ int main(int argc, char **argv) {
         segments[0].p_align = UINT64_C(1) << 63; check(-ENOEXEC, 0);
         seed(); segments[2] = segments[1]; check(-ENOEXEC, 0);
         seed(); bytes[512 + segments[1].p_filesz - 1] = 'x'; check(-ENOEXEC, 0);
-        seed(); header->e_phoff = sizeof(bytes) - sizeof(Elf64_Phdr); check(-ENOEXEC, 0);
+        seed(); header->e_phoff = image_size - sizeof(Elf64_Phdr); check(-ENOEXEC, 0);
         seed(); segments[0].p_align = 3 * page; check(-ENOEXEC, 0);
         seed(); segments[2].p_align = 2 * page;
         segments[2].p_vaddr += page; check(-ENOEXEC, 0);
@@ -99,7 +109,7 @@ int main(int argc, char **argv) {
         seed(); header->e_phnum = 1; segments[0].p_offset = page;
         check(0, 0);
     }
-    md_page_size = (size_t)sysconf(_SC_PAGESIZE);
+    page_size((size_t)sysconf(_SC_PAGESIZE));
     seed(); segments[0].p_align = 2 * 1024 * 1024; check(0, 0);
     struct md_image aligned;
     assert(!md_elf_load(descriptor, 0, &aligned));
@@ -123,7 +133,7 @@ int main(int argc, char **argv) {
     assert(md_elf_load(descriptor, 0, &image) == -EEXIST);
     assert(owned[0] == 0x5a && owned[md_page_size] == 0xa5);
     assert(!munmap(owned, 2 * md_page_size));
-    close(descriptor); assert(!unlink(argv[1]));
-    puts("PASS ELF preflight: generic interpreter, ABI, segments, entry and malformed ranges at 4/16 KiB alignment");
+    free(bytes); close(descriptor); assert(!unlink(argv[1]));
+    puts("PASS ELF preflight: generic interpreter, ABI, segments, entry and malformed ranges at 4/16/64 KiB alignment");
     return 0;
 }

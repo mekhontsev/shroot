@@ -90,7 +90,7 @@ def main():
                 + directory + "/store -- /bin/watch churn")
         command("timeout 60 " + executable('watch_launch') + " "
                 + shlex.quote(runner_path) + " " + directory + "/store --user " + shlex.quote(args.user))
-        command("timeout 30 " + executable('watch_store') + " " + directory + "/store-unit")
+        command("timeout 30 " + executable('watch_store') + " " + directory + "/store-unit --open-burst")
         for entry in (0, 1):
             command("timeout 60 " + shlex.quote(runner_path) + " --user 0:0"
                     + f" --env SHROOT_MACHINE_ENTRY={entry} --store " + directory

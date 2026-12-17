@@ -94,6 +94,11 @@ static void domain_path_call(struct thread *t,const struct seccomp_data *call,st
         sizeof(t->metadata.path),MD_TRANSFER_STRING,domain_path_finish);
 }
 
+static int uts_write_access(const struct thread *t) {
+    return md_identity_capable_in(&t->identity,md_uts_namespace_owner(t->resources.uts),CAP_SYS_ADMIN)
+        ? 0 : -EPERM;
+}
+
 void domain_buffer_control(struct thread *t,const struct supervisor_control_request *control) {
     long result=-EINVAL;
     switch (control->command) {
@@ -106,8 +111,9 @@ void domain_buffer_control(struct thread *t,const struct supervisor_control_requ
         if (!result && !t->resources.uts) result=-ENOTSUP;
         if (!result && nr==SYS_uname) md_uts_namespace_read(t->resources.uts,span.data);
         else if (!result) {
-            result=uts_access(t,nr);
-            if (!result) result=md_uts_namespace_set(t->resources.uts,nr==SYS_setdomainname,span.data,t->execution.request.args[1]);
+            result=uts_write_access(t);
+            if (!result) result=md_uts_namespace_set(t->resources.uts,nr==SYS_setdomainname,
+                span.data,(unsigned)t->execution.request.args[1]);
         }
         break;
     }
@@ -322,7 +328,7 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
         return 1;
     }
     if (nr==SYS_sethostname || nr==SYS_setdomainname) {
-        int error=uts_access(t,nr);
+        int error=uts_write_access(t);
         if (error) {
             return_value(t,r,error); return 1;
         }

@@ -175,7 +175,7 @@ static void refused_connect(struct md_network_namespace *n,const struct md_inet_
     /* Registration before connect must remain valid when mediation starts. */
     assert(!md_control_epoll_ctl(queue,EPOLL_CTL_ADD,fd,object,provider,&event,fd));
     pthread_mutex_lock(&n->fabric->lock);
-    assert(!md_network_forward_route(n,object,SOCK_STREAM,&client,target,&path,&gateway));
+    assert(!md_network_forward_route(n,object,SOCK_STREAM,&client,target,NULL,&path,&gateway));
     assert(md_inet_connect(fd,&gateway,0)==-1 && errno==EINPROGRESS);
     /* Forwarder cannot process either leg under this lock. Native writability
      * must not leak through the still-pending destination handshake. */
@@ -224,7 +224,7 @@ static void forwarded_connect(unsigned family) {
     struct md_network_flow_path path={.original={.source=client.ip,.protocol=IPPROTO_TCP}};
     pthread_mutex_lock(&n->fabric->lock);
     for (unsigned i=0;i<4;++i)
-        assert(md_network_forward_route(n,NULL,SOCK_STREAM,&client,&bad,&path,&gateway)==expected);
+        assert(md_network_forward_route(n,NULL,SOCK_STREAM,&client,&bad,NULL,&path,&gateway)==expected);
     pthread_mutex_unlock(&n->fabric->lock);
 
     struct md_inet_address target={.ip=md_ip_loopback(family)};
@@ -242,7 +242,7 @@ static void forwarded_connect(unsigned family) {
         .destination=target.ip,.destination_port=target.port,.protocol=IPPROTO_TCP};
     path.translated=path.original;
     pthread_mutex_lock(&n->fabric->lock);
-    assert(!md_network_forward_route(n,NULL,SOCK_STREAM,&client,&target,&path,&gateway));
+    assert(!md_network_forward_route(n,NULL,SOCK_STREAM,&client,&target,NULL,&path,&gateway));
     pthread_mutex_unlock(&n->fabric->lock);
     /* EVENT_WAIT: the real upstream is connected before the guest sees its
      * local relay; both directions must retain that exact connection. */
@@ -321,8 +321,7 @@ static void datagram_handoff(unsigned family) {
         endpoint_option(objects[i],fds[i],SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
     }
     assert(!md_network_endpoint_bind(objects[0],fds[0],&identity,(void *)&wire,length));
-    assert(!md_network_endpoint_autobind(objects[1],fds[1],&identity,(void *)&wire,length,0));
-    assert(!md_network_endpoint_destination(objects[1],(void *)&wire,length,&native,&native_size));
+    assert(!md_network_endpoint_prepare(objects[1],fds[1],(void *)&wire,length,NULL,&native,&native_size));
     assert(!connect(fds[1],(void *)&native,native_size));
     assert(!md_network_endpoint_connected(objects[1],fds[1],(void *)&wire,length));
     for (unsigned round=0;round<3;++round) {
@@ -338,12 +337,12 @@ static void datagram_handoff(unsigned family) {
         assert(!md_network_endpoint_source(objects[receiver],&peer,&peer_size));
         if (!round) {
             assert(!md_network_endpoint_bind(objects[2],fds[2],&identity,(void *)&wire,length));
-            assert(!md_network_endpoint_destination(objects[2],(void *)&peer,peer_size,&native,&native_size));
+            assert(!md_network_endpoint_prepare(objects[2],fds[2],(void *)&peer,peer_size,NULL,&native,&native_size));
             assert(!connect(fds[2],(void *)&native,native_size));
             assert(!md_network_endpoint_connected(objects[2],fds[2],(void *)&peer,peer_size));
         }
         unsigned sender=round<2 ? 2 : 0;
-        assert(!md_network_endpoint_destination(objects[sender],(void *)&peer,peer_size,&native,&native_size));
+        assert(!md_network_endpoint_prepare(objects[sender],fds[sender],(void *)&peer,peer_size,NULL,&native,&native_size));
         assert(sendto(fds[sender],"r",1,0,(void *)&native,native_size)==1);
         if (round==1) { close(fds[2]); md_fd_object_release(objects[2]); }
         ready=(struct pollfd){.fd=fds[1],.events=POLLIN};
@@ -472,8 +471,7 @@ static void published_datagram_disconnect(unsigned family,int wildcard,int fixed
         assert(handoff_received(fd,endpoint,&peers[0],"before"));
         if (managed) {
             assert(!md_inet_encode(&peers[0],0,&wire,&size));
-            assert(!md_network_endpoint_autobind(endpoint,fd,&identity,(void *)&wire,size,0));
-            assert(!md_network_endpoint_destination(endpoint,(void *)&wire,size,&native,&native_size));
+            assert(!md_network_endpoint_prepare(endpoint,fd,(void *)&wire,size,NULL,&native,&native_size));
             assert(!md_network_endpoint_datagram_connect(endpoint,fd,(void *)&wire,size,(void *)&native,native_size));
         } else assert(!md_inet_connect(fd,&peers[0],0));
         struct md_inet_address observed=datagram_local(endpoint,fd);
@@ -545,7 +543,7 @@ static int published_datagram_handoff(unsigned family,int early_close) {
         assert(!md_network_endpoint_bind(worker,reply,&identity,(void *)&wire,size));
     }
     assert(!md_inet_encode(&client,0,&peer,&peer_size));
-    assert(!md_network_endpoint_destination(worker,(void *)&peer,peer_size,&native,&native_size));
+    assert(!md_network_endpoint_prepare(worker,reply,(void *)&peer,peer_size,NULL,&native,&native_size));
     assert(!connect(reply,(void *)&native,native_size));
     assert(!md_network_endpoint_connected(worker,reply,(void *)&peer,peer_size));
     int delivered;
@@ -611,8 +609,7 @@ static void datagram_namespace_retirement(unsigned family,int bound) {
         assert(!md_network_endpoint_bind(server,peer,&identity,(void *)&wire,length));
         if (!round) {
             if (bound) endpoint_option(client,fd,SOL_SOCKET,SO_BINDTOIFINDEX,&indices[0],sizeof(indices[0]));
-            assert(!md_network_endpoint_autobind(client,fd,&identity,(void *)&wire,length,0));
-            assert(!md_network_endpoint_destination(client,(void *)&wire,length,&native,&size));
+            assert(!md_network_endpoint_prepare(client,fd,(void *)&wire,length,NULL,&native,&size));
             assert(!connect(fd,(void *)&native,size));
             assert(!md_network_endpoint_connected(client,fd,(void *)&wire,length));
         }
@@ -621,7 +618,7 @@ static void datagram_namespace_retirement(unsigned family,int bound) {
         if (round && bound) {
             /* EVENT_WAIT: replacement must not receive traffic bound to the deleted link. */
             assert(!poll(&ready,1,200));
-            assert(md_network_endpoint_destination(client,(void *)&wire,length,&native,&size)==-ENODEV);
+            assert(md_network_endpoint_prepare(client,fd,(void *)&wire,length,NULL,&native,&size)==-ENODEV);
             close(peer); md_fd_object_release(server); md_network_namespace_release(child);
             break;
         }
@@ -632,7 +629,7 @@ static void datagram_namespace_retirement(unsigned family,int bound) {
         char byte;
         assert(recvfrom(peer,&byte,1,0,(void *)&source,&source_size)==1 && byte=='q');
         assert(!md_network_endpoint_source(server,&source,&source_size));
-        assert(!md_network_endpoint_destination(server,(void *)&source,source_size,&native,&size));
+        assert(!md_network_endpoint_prepare(server,peer,(void *)&source,source_size,NULL,&native,&size));
         assert(sendto(peer,"a",1,0,(void *)&native,size)==1);
         ready=(struct pollfd){.fd=fd,.events=POLLIN};
         assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
@@ -705,8 +702,7 @@ static void datagram_idle(void) {
             }
             assert(!md_inet_encode(&local,0,&wire,&length));
         }
-        assert(!md_network_endpoint_autobind(pairs[i].objects[1],pairs[i].fds[1],&identity,(void *)&wire,length,0));
-        assert(!md_network_endpoint_destination(pairs[i].objects[1],(void *)&wire,length,&native,&native_size));
+        assert(!md_network_endpoint_prepare(pairs[i].objects[1],pairs[i].fds[1],(void *)&wire,length,NULL,&native,&native_size));
         assert(!connect(pairs[i].fds[1],(void *)&native,native_size));
         assert(!md_network_endpoint_connected(pairs[i].objects[1],pairs[i].fds[1],(void *)&wire,length));
     }
@@ -734,7 +730,7 @@ static void datagram_idle(void) {
             if (pairs[i].group) { assert(!connection_count(pairs[i].space)); continue; }
             if (!round || !pairs[i].connected) {
                 assert(!md_network_endpoint_source(pairs[i].objects[0],&peer,&peer_size));
-                assert(!md_network_endpoint_destination(pairs[i].objects[0],(void *)&peer,peer_size,&native,&native_size));
+                assert(!md_network_endpoint_prepare(pairs[i].objects[0],pairs[i].fds[0],(void *)&peer,peer_size,NULL,&native,&native_size));
                 if (pairs[i].connected) {
                     assert(!connect(pairs[i].fds[0],(void *)&native,native_size));
                     assert(!md_network_endpoint_connected(pairs[i].objects[0],pairs[i].fds[0],(void *)&peer,peer_size));
@@ -789,10 +785,10 @@ int __wrap_md_inet_bind(int fd,const struct md_inet_address *address,unsigned fa
     }
     return __real_md_inet_bind(fd,address,family);
 }
-static void published_automatic_port(unsigned family,int type) {
+static void published_automatic_port(unsigned family,int type,int implicit) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
     struct md_identity identity=md_identity_new(0,0);
-    struct md_inet_address address={.ip=md_ip_loopback(family)};
+    struct md_inet_address address={.ip=implicit ? md_ip_any(family) : md_ip_loopback(family)};
     int sample=socket(family,type|SOCK_CLOEXEC,0);
     assert(n && sample>=0 && !md_inet_bind(sample,&address,0) && !md_inet_name(sample,0,&address));
     close(sample);
@@ -809,13 +805,20 @@ static void published_automatic_port(unsigned family,int type) {
         assert(md_network_endpoint_bind(o,fd,&identity,(void *)&wire,size)==-port_policy.denial);
         address.port=0; port_policy.attempts=0;
         assert(!md_inet_encode(&address,0,&wire,&size));
-        int error=md_network_endpoint_bind(o,fd,&identity,(void *)&wire,size);
-        assert(port_policy.attempts==2);
-        if (i<2) assert(error==(i ? -EADDRINUSE : -port_policy.denial));
-        else {
+        int error=implicit ? md_network_endpoint_listen(o,fd,1)
+            : md_network_endpoint_bind(o,fd,&identity,(void *)&wire,size);
+        if (i<2) {
+            assert(error==(i ? -EADDRINUSE : -port_policy.denial));
+            struct md_inet_address local;
+            assert(!md_inet_name(fd,0,&local) && !local.port);
+            assert(!md_network_endpoint_name(o,fd,0,&wire,&size));
+            assert(!md_inet_decode((void *)&wire,size,&local) && !local.port);
+        } else {
             assert(!error && !md_network_endpoint_name(o,fd,0,&wire,&size));
             assert(!md_inet_decode((void *)&wire,size,&address) && ntohs(address.port)==allowed);
         }
+        /* A successful public listen binds a separate native acceptor. */
+        assert(port_policy.attempts==(implicit && !error ? 3U : 2U));
         port_policy.denial=0;
         close(fd); md_fd_object_release(o);
     }
@@ -852,6 +855,85 @@ static void published_datagram_options(unsigned family) {
     for (unsigned i=1;i<3;++i) { close(fds[i]); md_fd_object_release(objects[i]); }
     md_identity_release(&identity); md_network_namespace_release(n);
     printf("PASS IPv%u published UDP options: native reuse, all owners, dynamic updates, bind rollback and retirement\n",family==AF_INET ? 4 : 6);
+}
+static int only_tcp(void *context,const struct md_connection *entry) {
+    uint64_t *id=context;
+    assert(!*id && entry->original.protocol==IPPROTO_TCP && entry->id);
+    *id=entry->id; return 0;
+}
+static uint64_t stream_id(struct md_network_namespace *n) {
+    uint64_t id=0;
+    pthread_mutex_lock(&n->fabric->lock);
+    assert(!md_network_forward_connections(n,only_tcp,&id));
+    pthread_mutex_unlock(&n->fabric->lock);
+    assert(id); return id;
+}
+static void stream_byte(int from,int to,char byte) {
+    assert(send(from,&byte,1,MSG_NOSIGNAL)==1);
+    struct pollfd ready={.fd=to,.events=POLLIN};
+    /* EVENT_WAIT: payload delivery, not merely a successful local write. */
+    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
+    char value; assert(read(to,&value,1)==1 && value==byte);
+}
+static void published_stream(struct md_network_namespace *n,const struct md_identity *identity,
+        unsigned family,size_t retained_udp) {
+    struct md_fd_object *stream=NULL; int listener=-1;
+    assert(!md_network_endpoint_open(n,0,family,SOCK_STREAM,0,&stream,&listener));
+    struct md_inet_address stream_address={.ip=md_ip_loopback(family)};
+    struct sockaddr_storage stream_wire; socklen_t stream_size;
+    assert(!md_inet_encode(&stream_address,0,&stream_wire,&stream_size));
+    assert(!md_network_endpoint_bind(stream,listener,identity,(void *)&stream_wire,stream_size));
+    assert(!md_network_endpoint_name(stream,listener,0,&stream_wire,&stream_size));
+    assert(!md_network_endpoint_listen(stream,listener,1));
+    int stream_client=socket(family,SOCK_STREAM|SOCK_CLOEXEC,0); assert(stream_client>=0);
+    assert(!connect(stream_client,(void *)&stream_wire,stream_size));
+    struct pollfd ready={.fd=listener,.events=POLLIN};
+    /* EVENT_WAIT: TCP admission still works with all UDP tuples retained. */
+    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
+    int accepted=accept4(listener,NULL,NULL,SOCK_CLOEXEC); assert(accepted>=0);
+    struct md_fd_object *connection;
+    assert(!md_network_endpoint_accept(stream,accepted,&connection));
+    close(listener); md_fd_object_release(stream);
+    stream_byte(stream_client,accepted,'q');
+    stream_byte(accepted,stream_client,'t');
+    /* Keep both ends live across the failed ACK and its retry. Otherwise TCP
+     * EOF can independently retire the stream between the two snapshots. */
+    assert(connection_count(n)>=retained_udp+1);
+    forget_connections(n,identity,family);
+    stream_byte(accepted,stream_client,'s');
+    uint64_t id=stream_id(n);
+    /* Both a new timeout on a live stream and the transition to CLOSE_WAIT
+     * can advance the next expiry. The stream survives but its ID must not. */
+    assert(!md_network_parameter_write(n,MD_NET_CT_TCP_ESTABLISHED,0,(uint32_t[]){4,0}));
+    atomic_fetch_add_explicit(&retained_at,5000,memory_order_relaxed);
+    stream_byte(accepted,stream_client,'e');
+    uint64_t next=stream_id(n);
+    assert(next!=id);
+    assert(!md_network_parameter_write(n,MD_NET_CT_TCP_CLOSE_WAIT,0,(uint32_t[]){1,0}));
+    assert(!shutdown(stream_client,SHUT_WR));
+    ready=(struct pollfd){.fd=accepted,.events=POLLIN};
+    /* EVENT_WAIT: the forwarded FIN proves the half-close was processed. */
+    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
+    char byte; assert(read(accepted,&byte,1)==0);
+    atomic_fetch_add_explicit(&retained_at,2000,memory_order_relaxed);
+    stream_byte(accepted,stream_client,'h');
+    assert(stream_id(n)!=next);
+    close(accepted); md_fd_object_release(connection); close(stream_client);
+}
+static void published_exchange(int client,int server,const struct sockaddr_storage *wire,socklen_t length,unsigned index) {
+    assert(sendto(client,"b",1,0,(const void *)wire,length)==1);
+    struct pollfd ready={.fd=server,.events=POLLIN};
+    /* EVENT_WAIT: this exact datagram and its reply, not a capacity retry. */
+    int count=poll(&ready,1,2000);
+    if (count!=1) fprintf(stderr,"UDP publication burst family=%u index=%u\n",wire->ss_family,index);
+    assert(count==1 && (ready.revents&POLLIN));
+    struct sockaddr_storage peer; socklen_t size=sizeof(peer);
+    char byte;
+    assert(recvfrom(server,&byte,1,0,(void *)&peer,&size)==1 && byte=='b');
+    assert(sendto(server,"r",1,0,(void *)&peer,size)==1);
+    ready=(struct pollfd){.fd=client,.events=POLLIN};
+    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
+    assert(read(client,&byte,1)==1 && byte=='r');
 }
 static void published_datagram_reuse(unsigned family) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
@@ -911,50 +993,11 @@ static void published_datagram_reuse(unsigned family) {
     atomic_store_explicit(&retained_at,__real_md_network_lifetime_now(),memory_order_relaxed);
     for (unsigned i=0;i<sizeof(clients)/sizeof(*clients);++i) {
         clients[i]=socket(family,SOCK_DGRAM|SOCK_CLOEXEC,0); assert(clients[i]>=0);
-        assert(sendto(clients[i],"b",1,0,(void *)&wire,length)==1);
-        struct pollfd ready={.fd=fds[1],.events=POLLIN};
-        /* EVENT_WAIT: this exact datagram and its reply, not a capacity retry. */
-        int count=poll(&ready,1,2000);
-        if(count!=1) fprintf(stderr,"UDP publication burst family=%u index=%u\n",family,i);
-        assert(count==1 && (ready.revents&POLLIN));
-        char byte; peer_size=sizeof(peer);
-        assert(recvfrom(fds[1],&byte,1,0,(void *)&peer,&peer_size)==1 && byte=='b');
-        assert(sendto(fds[1],"r",1,0,(void *)&peer,peer_size)==1);
-        ready=(struct pollfd){.fd=clients[i],.events=POLLIN};
-        assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
-        assert(read(clients[i],&byte,1)==1 && byte=='r');
+        published_exchange(clients[i],fds[1],&wire,length,i);
     }
-    struct md_fd_object *stream=NULL; int listener=-1;
-    assert(!md_network_endpoint_open(n,0,family,SOCK_STREAM,0,&stream,&listener));
-    struct md_inet_address stream_address={.ip=md_ip_loopback(family)};
-    struct sockaddr_storage stream_wire; socklen_t stream_size;
-    assert(!md_inet_encode(&stream_address,0,&stream_wire,&stream_size));
-    assert(!md_network_endpoint_bind(stream,listener,&identity,(void *)&stream_wire,stream_size));
-    assert(!md_network_endpoint_name(stream,listener,0,&stream_wire,&stream_size));
-    assert(!md_network_endpoint_listen(stream,listener,1));
-    int stream_client=socket(family,SOCK_STREAM|SOCK_CLOEXEC,0); assert(stream_client>=0);
-    assert(!connect(stream_client,(void *)&stream_wire,stream_size));
-    struct pollfd ready={.fd=listener,.events=POLLIN};
-    /* EVENT_WAIT: TCP admission still works with all UDP tuples retained. */
-    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
-    int accepted=accept4(listener,NULL,NULL,SOCK_CLOEXEC); assert(accepted>=0);
-    assert(write(accepted,"t",1)==1);
-    ready=(struct pollfd){.fd=stream_client,.events=POLLIN};
-    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
-    char byte; assert(read(stream_client,&byte,1)==1 && byte=='t');
-    close(accepted); close(stream_client); close(listener); md_fd_object_release(stream);
-    assert(connection_count(n)>1024);
-    forget_connections(n,&identity,family);
-    assert(sendto(clients[0],"b",1,0,(void *)&wire,length)==1);
-    ready=(struct pollfd){.fd=fds[1],.events=POLLIN};
-    /* EVENT_WAIT: a flushed tuple reconnects through the retained UDP carrier. */
-    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
-    peer_size=sizeof(peer);
-    assert(recvfrom(fds[1],&byte,1,0,(void *)&peer,&peer_size)==1 && byte=='b');
-    assert(sendto(fds[1],"r",1,0,(void *)&peer,peer_size)==1);
-    ready=(struct pollfd){.fd=clients[0],.events=POLLIN};
-    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
-    assert(read(clients[0],&byte,1)==1 && byte=='r');
+    published_stream(n,&identity,family,sizeof(clients)/sizeof(*clients));
+    /* A flushed tuple reconnects through the retained UDP carrier. */
+    published_exchange(clients[0],fds[1],&wire,length,0);
     for (unsigned i=0;i<sizeof(clients)/sizeof(*clients);++i) close(clients[i]);
     for (unsigned i=1;i<3;++i) { close(fds[i]); md_fd_object_release(objects[i]); }
     client=socket(family,SOCK_DGRAM|SOCK_CLOEXEC,0);
@@ -1013,9 +1056,8 @@ static void multicast(unsigned family,int collision_option) {
         endpoint_option(objects[4],fds[4],IPPROTO_IP,IP_MULTICAST_IF,&request,sizeof(request));
     } else endpoint_option(objects[4],fds[4],IPPROTO_IPV6,IPV6_MULTICAST_IF,&index,sizeof(index));
     assert(!md_inet_encode(&group,0,&wire,&length));
-    assert(!md_network_endpoint_autobind(objects[4],fds[4],&identity,(void *)&wire,length,0));
     struct sockaddr_storage target; socklen_t target_size;
-    assert(!md_network_endpoint_destination(objects[4],(void *)&wire,length,&target,&target_size));
+    assert(!md_network_endpoint_prepare(objects[4],fds[4],(void *)&wire,length,NULL,&target,&target_size));
     assert(!connect(fds[4],(void *)&target,target_size));
     assert(!md_network_endpoint_connected(objects[4],fds[4],(void *)&wire,length));
     for (unsigned round=0;round<2;++round) {
@@ -1062,7 +1104,43 @@ static void multicast(unsigned family,int collision_option) {
     printf("PASS IPv%u UDP multicast: reuse, fanout, leave, loop policy, source metadata and namespace isolation\n",family==AF_INET ? 4 : 6);
 }
 
+static void multicast_retirement(int family) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_fd_object *socket; int fd;
+    assert(!md_network_endpoint_open(n,0,family,SOCK_DGRAM,0,&socket,&fd));
+    unsigned first,second;
+    assert(!md_network_interface_add(n,MD_LINK_BRIDGE,"first",&first));
+    assert(!md_network_interface_add(n,MD_LINK_BRIDGE,"second",&second));
+    unsigned level=family==AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+    struct group_req req={.gr_interface=first};
+    struct md_inet_address address={.ip=md_ip_v4(htonl(0xeffa00eb))};
+    if (family==AF_INET6) {
+        address.ip=md_ip_any(AF_INET6);
+        address.ip.bytes[0]=0xff; address.ip.bytes[1]=2; address.ip.bytes[15]=42;
+    }
+    socklen_t size;
+    assert(!md_inet_encode(&address,family,&req.gr_group,&size));
+    endpoint_option(socket,fd,level,MCAST_JOIN_GROUP,&req,sizeof(req));
+    req.gr_interface=second;
+    endpoint_option(socket,fd,level,MCAST_JOIN_GROUP,&req,sizeof(req));
+    pthread_mutex_lock(&n->fabric->lock);
+    md_network_interface_retire(n,first);
+    assert(md_network_multicast_subscribed(n,md_network_interface_find(n,second,NULL),address.ip));
+    pthread_mutex_unlock(&n->fabric->lock);
+    endpoint_option(socket,fd,level,MCAST_LEAVE_GROUP,&req,sizeof(req));
+    /* No stale subscription should still be removable by a wildcard leave. */
+    req.gr_interface=0; size=sizeof(req);
+    assert(md_network_endpoint_sockopt(socket,fd,&root,1,level,MCAST_LEAVE_GROUP,&req,&size)==-EADDRNOTAVAIL);
+    req.gr_interface=second;
+    endpoint_option(socket,fd,level,MCAST_JOIN_GROUP,&req,sizeof(req));
+    close(fd); md_fd_object_release(socket);
+    assert(!md_network_multicast_subscribed(n,md_network_interface_find(n,second,NULL),address.ip));
+    md_identity_release(&root); md_network_namespace_release(n);
+}
 void test_network_multicast(void) {
+    multicast_retirement(AF_INET);
+    multicast_retirement(AF_INET6);
     multicast(AF_INET6,SO_REUSEADDR);
     multicast(AF_INET,SO_REUSEADDR);
     multicast(AF_INET6,SO_REUSEPORT);
@@ -1136,7 +1214,7 @@ static void device_binding(void) {
     assert(md_network_endpoint_resolve(n->fabric,&path,SOCK_DGRAM,&native,&selected)==-ECONNREFUSED);
     struct sockaddr_storage destination;
     any.sin_addr.s_addr=htonl(0x0a020001);
-    assert(md_network_endpoint_destination(one,(void *)&any,sizeof(any),&destination,&length)==-ENETUNREACH);
+    assert(md_network_endpoint_prepare(one,f,(void *)&any,sizeof(any),NULL,&destination,&length)==-ENETUNREACH);
     assert(!md_network_interface_move(n,first,n,"renamed"));
     length=sizeof(name);
     assert(!md_network_endpoint_device_get(one,name,&length) && !strcmp(name,"renamed"));
@@ -1144,7 +1222,7 @@ static void device_binding(void) {
     assert(!md_network_interface_add(n,MD_LINK_BRIDGE,"renamed",&first));
     length=sizeof(name);
     assert(md_network_endpoint_device_get(one,name,&length)==-ENODEV);
-    assert(md_network_endpoint_destination(one,(void *)&any,sizeof(any),&destination,&length)==-ENODEV);
+    assert(md_network_endpoint_prepare(one,f,(void *)&any,sizeof(any),NULL,&destination,&length)==-ENODEV);
     close(f); close(s); md_fd_object_release(one); md_fd_object_release(two);
     md_identity_release(&root); md_identity_release(&user); md_network_namespace_release(n);
     puts("PASS socket device binding: shared endpoint identity, permissions, routing, ingress, rename and removal");
@@ -1268,8 +1346,7 @@ static void unspecified_destination(unsigned family,int type) {
         struct md_fd_object *client; int fd;
         assert(!md_network_endpoint_open(spaces[i],0,family,type,0,&client,&fd));
         assert(!md_inet_encode(&target,family,&wire,&length));
-        assert(!md_network_endpoint_autobind(client,fd,&identity,(void *)&wire,length,0));
-        int error=md_network_endpoint_destination(client,(void *)&wire,length,&native,&size);
+        int error=md_network_endpoint_prepare(client,fd,(void *)&wire,length,NULL,&native,&size);
         if (error) fprintf(stderr,"unspecified destination family=%u type=%d namespace=%u: %d\n",family,type,i,error);
         assert(!error);
         assert(!connect(fd,(void *)&native,size));
@@ -1294,8 +1371,12 @@ static void unspecified_destination(unsigned family,int type) {
 }
 
 void test_network_endpoint(void) {
-    published_automatic_port(AF_INET,SOCK_STREAM); published_automatic_port(AF_INET6,SOCK_STREAM);
-    published_automatic_port(AF_INET,SOCK_DGRAM); published_automatic_port(AF_INET6,SOCK_DGRAM);
+    for (unsigned v6=0;v6<2;++v6) {
+        unsigned family=v6 ? AF_INET6 : AF_INET;
+        published_automatic_port(family,SOCK_STREAM,0);
+        published_automatic_port(family,SOCK_STREAM,1);
+        published_automatic_port(family,SOCK_DGRAM,0);
+    }
     unspecified_destination(AF_INET,SOCK_STREAM); unspecified_destination(AF_INET6,SOCK_STREAM);
     unspecified_destination(AF_INET,SOCK_DGRAM); unspecified_destination(AF_INET6,SOCK_DGRAM);
     forwarded_connect(AF_INET);
@@ -1391,7 +1472,7 @@ void test_network_endpoint(void) {
     assert(!md_network_endpoint_source(first,&logical,&length));
     assert(!memcmp(&logical,&internet,sizeof(internet)));
     struct sockaddr_in remote={.sin_family=AF_INET,.sin_port=htons(443),.sin_addr.s_addr=htonl(0x01010101)};
-    assert(md_network_endpoint_destination(first,(void *)&remote,sizeof(remote),&logical,&length)==-ENETUNREACH);
+    assert(md_network_endpoint_prepare(first,f,(void *)&remote,sizeof(remote),NULL,&logical,&length)==-ENETUNREACH);
     unsigned bridge,inside,outside;
     assert(!md_network_interface_add(root,MD_LINK_BRIDGE,"forward-bridge",&bridge));
     assert(!md_network_interface_add(root,MD_LINK_VETH,"forward-out",&outside));
@@ -1404,20 +1485,20 @@ void test_network_endpoint(void) {
     md_network_interface_find(root,bridge,NULL)->info.flags|=IFF_UP;
     a->routes[a->route_count++]=(struct md_network_route_entry){.destination=md_ip_any(AF_INET),
         .gateway=md_ip_any(AF_INET),.interface=inside};
-    assert(!md_network_endpoint_destination(first,(void *)&remote,sizeof(remote),&logical,&length));
+    assert(!md_network_endpoint_prepare(first,f,(void *)&remote,sizeof(remote),NULL,&logical,&length));
     uint32_t filter[2]={1};
     uint64_t scope;
     assert(!md_network_parameter_scope(root,MD_NET_RP_FILTER,"forward-bridge",&scope));
     assert(!md_network_parameter_write(root,MD_NET_RP_FILTER,scope,filter));
-    assert(md_network_endpoint_destination(first,(void *)&remote,sizeof(remote),&logical,&length)==-ENETUNREACH);
+    assert(md_network_endpoint_prepare(first,f,(void *)&remote,sizeof(remote),NULL,&logical,&length)==-ENETUNREACH);
     filter[0]=2;
     assert(!md_network_parameter_write(root,MD_NET_RP_FILTER,scope,filter));
-    assert(!md_network_endpoint_destination(first,(void *)&remote,sizeof(remote),&logical,&length));
+    assert(!md_network_endpoint_prepare(first,f,(void *)&remote,sizeof(remote),NULL,&logical,&length));
     struct md_network_interface *gateway=md_network_interface_find(root,bridge,NULL);
     test_network_v4(gateway,htonl(0x0a580001),16);
     filter[0]=1;
     assert(!md_network_parameter_write(root,MD_NET_RP_FILTER,scope,filter));
-    assert(!md_network_endpoint_destination(first,(void *)&remote,sizeof(remote),&logical,&length));
+    assert(!md_network_endpoint_prepare(first,f,(void *)&remote,sizeof(remote),NULL,&logical,&length));
     assert(md_network_ingress(root,gateway,md_ip_v4(htonl(INADDR_LOOPBACK)),md_ip_v4(remote.sin_addr.s_addr),0)==-ENETUNREACH);
     filter[0]=2;
     assert(!md_network_parameter_write(root,MD_NET_RP_FILTER,scope,filter));
@@ -1426,14 +1507,14 @@ void test_network_endpoint(void) {
     assert(!md_network_ingress(root,gateway,md_ip_v4(htonl(INADDR_LOOPBACK)),md_ip_v4(remote.sin_addr.s_addr),0));
     uint32_t forward[2]={0};
     assert(!md_network_parameter_write(root,MD_NET_IPV4_FORWARD,0,forward));
-    assert(md_network_endpoint_destination(first,(void *)&remote,sizeof(remote),&logical,&length)==-ENETUNREACH);
+    assert(md_network_endpoint_prepare(first,f,(void *)&remote,sizeof(remote),NULL,&logical,&length)==-ENETUNREACH);
     struct md_fd_object *host=NULL; int hostfd=-1;
     assert(!md_network_endpoint_open(root,0,AF_INET,SOCK_STREAM,0,&host,&hostfd));
-    assert(!md_network_endpoint_destination(host,(void *)&remote,sizeof(remote),&logical,&length));
+    assert(!md_network_endpoint_prepare(host,hostfd,(void *)&remote,sizeof(remote),NULL,&logical,&length));
     close(hostfd); md_fd_object_release(host);
     forward[0]=1;
     assert(!md_network_parameter_write(root,MD_NET_IPV4_FORWARD,0,forward));
-    assert(!md_network_endpoint_destination(first,(void *)&remote,sizeof(remote),&logical,&length));
+    assert(!md_network_endpoint_prepare(first,f,(void *)&remote,sizeof(remote),NULL,&logical,&length));
     /* Retaining provenance does not retain the application's OFD. */
     close(f); close(s); close(c);
     assert(fcntl(f,F_GETFD)==-1 && errno==EBADF);

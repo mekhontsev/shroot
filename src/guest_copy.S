@@ -65,6 +65,23 @@ md_read_string:
     mov x0, #0
     ret
 .size md_read_string, .-md_read_string
+.balign 4
+.global md_pair_store
+.type md_pair_store, %function
+md_pair_store:
+    /* A fault on the second word leaves a prefix, never a delivered pair.
+     * At terminal stop only the instruction at md_pair_stored is between
+     * the final output store and its shared receipt. */
+    ldp w9, w10, [x1]
+    mov w11, #1
+    str w9, [x0]
+    str w10, [x0, #4]
+.global md_pair_stored
+md_pair_stored:
+    stlr w11, [x2]
+    mov x0, #0
+    ret
+.size md_pair_store, .-md_pair_store
 .global md_guest_copy_end
 md_guest_copy_end:
 .section .note.GNU-stack,"",%progbits

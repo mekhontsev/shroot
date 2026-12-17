@@ -9,8 +9,9 @@
 #include "cooperative_channel.h"
 #include "memory_admission.h"
 #include "svc_registry.h"
+#include "test_fd_capacity.h"
+#include "test_fd_flags.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -27,21 +28,16 @@
 #include <unistd.h>
 
 static int fail_allocation;
-static unsigned allocations;
+static unsigned allocations, fail_at;
 static int md_test_allocation_requested(void) {
     ++allocations;
-    if (fail_allocation) errno=ENOMEM;
-    return fail_allocation;
+    if (!fail_allocation && (!fail_at || allocations!=fail_at)) return 0;
+    errno=ENOMEM;
+    return 1;
 }
 #define MD_TEST_WRAP_REALLOC
 #include "test_allocation.h"
 #include "test_fd_accounting.h"
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d);
-    unsigned n=0; struct dirent *e;
-    while ((e=readdir(d))) if (strcmp(e->d_name,".") && strcmp(e->d_name,"..")) ++n;
-    assert(!closedir(d)); return n;
-}
 struct scope_probe { unsigned acquired, released; int failure; };
 static int scope_acquire(void *owner) {
     struct scope_probe *p=owner; ++p->acquired; return p->failure;
@@ -100,7 +96,7 @@ static void slots(void) {
     struct md_interception_buffers *p=NULL;
     assert(!md_buffers_create(3,8193,8193,0,&p));
     int fd=md_buffers_fd(p), seals=F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL;
-    assert((fcntl(fd,F_GETFD)&FD_CLOEXEC) && fcntl(fd,F_GET_SEALS)==seals);
+    assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && fcntl(fd,F_GET_SEALS)==seals);
     assert(ftruncate(fd,1)==-1 && errno==EPERM);
     struct md_interception_buffer a={0},b={0},c={0},extra={0},retained={0};
     struct md_buffer_span av,bv,cv;
@@ -272,13 +268,12 @@ static void failures(void) {
     fail_allocation=1;
     assert(md_buffers_create(1,4096,4096,0,&p)==-ENOMEM && !p);
     fail_allocation=0;
-    struct rlimit saved; assert(!getrlimit(RLIMIT_NOFILE,&saved) && saved.rlim_max>=64);
-    struct rlimit limit=saved; limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-    int fds[64],n=0,fd;
-    while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) { assert(n<64); fds[n++]=fd; }
-    assert(errno==EMFILE && n);
+    struct rlimit saved=md_test_fd_limit();
+    struct md_test_fd_fill fill={0};
+    md_test_fd_fill(&fill,STDERR_FILENO);
+    assert(fill.count);
     assert(md_buffers_create(1,4096,4096,0,&p)==-EMFILE && !p);
-    for (int i=0;i<n;++i) assert(!close(fds[i]));
+    md_test_fd_drain(&fill);
     assert(!setrlimit(RLIMIT_NOFILE,&saved));
     puts("PASS request buffers: invalid sizes, allocation failure and exhausted provider FD table leave no pool");
 }
@@ -297,6 +292,8 @@ static void address_spaces(void) {
     assert(md_memory_buffers_mapped(parent,0x40000001,size)==-EINVAL);
     assert(md_memory_buffers_mapped(parent,0x40000000,size+1)==-EINVAL);
     assert(!md_memory_buffers_mapped(parent,0x40000000,size));
+    assert(md_memory_runtime_intersects(parent,0x40000000+size-1,1));
+    assert(!md_memory_runtime_intersects(parent,0x40000000+size,1));
     assert(md_memory_buffers_mapped(parent,0x40000000,size)==-EALREADY);
     struct md_interception_memory *open1=NULL,*open2=NULL;
     assert(!md_memory_exposed(parent));
@@ -475,10 +472,39 @@ static void native_memory_admission(void) {
     assert(!md_memory_admission_allows(&p,r->native_begin,page,page));
     assert(!md_memory_admission_allows(&p,r->frames,page,page));
     assert(!md_memory_admission_allows(&p,r->pools[0].address,page,page));
+    assert(md_memory_runtime_intersects(m,r->native_begin,page));
+    assert(md_memory_runtime_intersects(m,r->frames,page));
+    assert(md_memory_runtime_intersects(m,r->pools[0].address,page));
+    /* A guest patch must retire but is not a private adapter mapping. */
+    assert(!md_memory_runtime_intersects(m,base+4*page,page));
+    void *region=mmap(NULL,3*page,PROT_READ,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(region!=MAP_FAILED);
+    uintptr_t misses[]={(uintptr_t)region,(uintptr_t)region+2*page};
+    assert(!md_svc_registry_direct(r,getpid(),-1,misses[0],SYS_gettid));
+    assert(md_svc_registry_deferred(r,misses[0],page));
+    md_memory_admission_publish(m,&p,1);
+    assert(!md_memory_admission_allows(&p,misses[0],page,page));
+    assert(md_memory_admission_allows(&p,misses[1],page,page));
+    md_svc_registry_mapping_changed(r,misses[0],page);
+    assert(!md_svc_registry_direct(r,getpid(),-1,misses[1],SYS_gettid));
+    md_memory_admission_publish(m,&p,1);
+    assert(md_memory_admission_allows(&p,misses[0],page,page));
+    assert(!md_memory_admission_allows(&p,misses[1],page,page));
+    /* A page of independently rejected instructions covers one page, not
+     * a reason to route unrelated memory operations through the supervisor. */
+    for (unsigned i=1;i<=MD_MEMORY_ADMISSION_RANGES;++i)
+        assert(!md_svc_registry_direct(r,getpid(),-1,misses[1]+i*8,SYS_gettid));
+    md_memory_admission_publish(m,&p,1);
+    assert(md_memory_admission_allows(&p,misses[0]+page,page,page));
+    assert(!md_memory_admission_allows(&p,misses[1],page,page));
+    md_svc_registry_mapping_changed(r,misses[1],page);
     md_memory_admission_publish(m,&p,0); assert(!atomic_load(&p.enabled));
     md_memory_admission_publish(m,&p,1); assert(atomic_load(&p.enabled));
+    assert(md_memory_admission_allows(&p,misses[1],page,page));
+    assert(!munmap(region,3*page));
     r->sites[r->count++].direct=(struct md_svc_direct_context){
         .svc=base+8*page,.gate=r->pools[0].address+2048};
+    ++r->mapping_revision;
     md_memory_admission_publish(m,&p,1);
     assert(!md_memory_admission_allows(&p,base+8*page,page,page));
     assert(!md_svc_registry_pool(r,base+20000*page));
@@ -512,6 +538,12 @@ static void native_memory_admission(void) {
         md_memory_mapping_finish(m,&change,base+2*i*page);
     }
     md_memory_admission_publish(m,&p,1); assert(!atomic_load(&p.enabled));
+    md_memory_admission_publish(m,&p,1); assert(!atomic_load(&p.enabled));
+    assert(!md_memory_mapping_prepare(m,&change,MD_MAPPING_UNMAP,base,2*(MD_MEMORY_ADMISSION_RANGES+1)*page,0,0,0));
+    md_memory_mapping_finish(m,&change,0);
+    md_memory_admission_publish(m,&p,1);
+    assert(md_memory_admission_allows(&p,base,page,page));
+    assert(!md_memory_admission_allows(&p,base+4*page,page,page));
     md_memory_admission_detach(m,&p); md_memory_release(m);
     puts("PASS native memory admission: rounded ranges, cached exclusions, mapping/site invalidation, revocation, fork and bounded fallback");
 }
@@ -522,9 +554,9 @@ static void file_views(void) {
     struct md_mapping_change c={0}; int source=-1; uint64_t offset=0;
     assert(!md_memory_mapping_prepare(m,&c,MD_MAPPING_MAP,0,3*p,0,MAP_PRIVATE,0));
     assert(!md_memory_mapping_backing(m,&c,fd,p));
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     md_memory_mapping_finish(m,&c,-ENOMEM);
-    assert(descriptors()+1==before && !md_memory_has_policy(m));
+    assert(md_test_open_fds()+1==before && !md_memory_has_policy(m));
     assert(!md_memory_mapping_prepare(m,&c,MD_MAPPING_MAP,0,3*p,0,MAP_PRIVATE,0));
     fail_allocation=1;
     assert(md_memory_mapping_backing(m,&c,fd,p)==-ENOMEM && !c.backing);
@@ -537,10 +569,10 @@ static void file_views(void) {
     assert(md_memory_mapping_observe(m,base-p,p+1));
     assert(md_memory_mapping_observe(m,base+2*p,p));
     assert(!md_memory_mapping_observe(m,base+3*p,p));
-    assert((fcntl(source,F_GETFD)&FD_CLOEXEC) && !close(fd));
+    assert(fcntl(source,F_GETFD)==FD_CLOEXEC && !close(fd));
     fail_allocation=0;
     struct md_interception_memory *copy=md_memory_fork(m,0); assert(copy);
-    before=descriptors();
+    before=md_test_open_fds();
     assert(!md_memory_mapping_prepare(m,&c,MD_MAPPING_UNMAP,base+p,p,0,0,0));
     fail_allocation=1; md_memory_mapping_finish(m,&c,0); fail_allocation=0;
     assert(!md_memory_file_view(m,base,3*p,&source,&offset));
@@ -549,7 +581,7 @@ static void file_views(void) {
     assert(md_memory_file_view(m,base,p,&source,&offset)==1 && offset==p);
     assert(md_memory_file_view(m,base+2*p,p,&source,&offset)==1 && offset==3*p);
     assert(md_memory_file_view(copy,base,3*p,&source,&offset)==1 && offset==p);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     assert(!md_memory_mapping_prepare(m,&c,MD_MAPPING_REMAP,base+2*p,p,2*p,MREMAP_MAYMOVE,0));
     fail_allocation=1; md_memory_mapping_finish(m,&c,(long)(base+10*p)); fail_allocation=0;
     assert(!md_memory_file_view(m,base+2*p,p,&source,&offset));
@@ -579,14 +611,14 @@ static void file_view_failures(void) {
     int fd=memfd_create("mapping-failures",MFD_CLOEXEC); assert(fd>=0 && !ftruncate(fd,8*p));
     struct md_interception_memory *m=md_memory_new(); assert(m);
     struct md_mapping_change c={0}; int source=-1; uint64_t offset=0;
-    unsigned empty=descriptors();
+    unsigned empty=md_test_open_fds();
     for (unsigned i=0;i<2;++i) {
         assert(!md_memory_mapping_prepare(m,&c,MD_MAPPING_MAP,0,p,0,MAP_PRIVATE,0));
         assert(!md_memory_mapping_backing(m,&c,fd,i*p));
         md_memory_mapping_finish(m,&c,(long)(base+i*p));
     }
     assert(md_memory_file_view(m,base,2*p,&source,&offset)==1 && offset==0);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     fail_allocation=1;
     assert(!md_memory_fork(m,0));
     fail_allocation=0;
@@ -601,7 +633,7 @@ static void file_view_failures(void) {
     assert(!md_memory_protect_check(pressure,base+10*p,p,PROT_EXEC));
     assert(md_memory_protect_check(pressure,base+30*p,p,PROT_EXEC)==-EACCES);
     md_memory_release(pressure);
-    assert(descriptors()==before && md_memory_file_view(m,base,2*p,&source,&offset)==1);
+    assert(md_test_open_fds()==before && md_memory_file_view(m,base,2*p,&source,&offset)==1);
     assert(!md_memory_mapping_prepare(m,&c,MD_MAPPING_REMAP,base,2*p,2*p,MREMAP_MAYMOVE,0));
     fail_allocation=1; md_memory_mapping_finish(m,&c,(long)(base+10*p)); fail_allocation=0;
     assert(md_memory_file_view(m,base+10*p,2*p,&source,&offset)==1 && !offset);
@@ -613,12 +645,12 @@ static void file_view_failures(void) {
     md_memory_mapping_abandon(m,&c);
     assert(!md_memory_file_view(m,base+10*p,p,&source,&offset));
     assert(!md_memory_protect_check(m,base+10*p,p,PROT_EXEC));
-    assert(descriptors()==empty);
+    assert(md_test_open_fds()==empty);
     md_memory_release(m); close(fd);
     puts("PASS private mapping failures: shared same-file backing, failed fork/move/capture and unknown publication retain no unsafe provenance");
 }
 static void file_backing_lifetime(void) {
-    unsigned initial=descriptors();
+    unsigned initial=md_test_open_fds();
     size_t page=(size_t)getpagesize();
     uintptr_t base=0x100000;
     char path[]=".md-mapping-backing-XXXXXX";
@@ -630,7 +662,7 @@ static void file_backing_lifetime(void) {
     struct md_interception_memory *root=md_memory_new(); assert(root);
     struct md_interception_memory *images[32];
     int source=-1, shared=-1; uint64_t offset=0;
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     for (unsigned i=0;i<32;++i) {
         images[i]=md_memory_new_image(root); assert(images[i]);
         assert(!md_memory_file_view(images[i],base,page,&source,&offset));
@@ -642,32 +674,33 @@ static void file_backing_lifetime(void) {
         }
         assert(md_memory_file_view(images[i],base,8*page,&source,&offset) && !offset);
         if (!i) shared=source;
-        assert(source==shared && descriptors()==before+1);
+        assert(source==shared && md_test_open_fds()==before+1);
     }
     struct md_mapping_change failed={0};
     assert(!md_memory_mapping_prepare(root,&failed,MD_MAPPING_MAP,0,page,0,MAP_PRIVATE,0));
     assert(!md_memory_mapping_backing(root,&failed,other,0));
-    assert(descriptors()==before+2);
+    assert(md_test_open_fds()==before+2);
     md_memory_mapping_finish(root,&failed,-ENOMEM);
-    assert(descriptors()==before+1);
+    assert(md_test_open_fds()==before+1);
     struct md_interception_memory *child=md_memory_fork(images[0],0); assert(child);
-    assert(!fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_APPEND|O_NONBLOCK));
-    assert((fcntl(shared,F_GETFL)&(O_ACCMODE|O_APPEND|O_NONBLOCK))==O_RDONLY);
+    assert(!fcntl(fd,F_SETFL,md_test_status_flags(fd)|O_APPEND|O_NONBLOCK));
+    assert((md_test_status_flags(fd)&(O_APPEND|O_NONBLOCK))==(O_APPEND|O_NONBLOCK));
+    assert((md_test_status_flags(shared)&(O_ACCMODE|O_APPEND|O_NONBLOCK))==O_RDONLY);
     md_memory_release(root); close(fd); close(reopened); close(other);
     for (unsigned i=0;i<32;++i) md_memory_release(images[i]);
     assert(md_memory_file_view(child,base,8*page,&source,&offset) && source==shared);
-    assert(descriptors()==initial+1);
+    assert(md_test_open_fds()==initial+1);
     struct md_mapping_change remove={0};
     assert(!md_memory_mapping_prepare(child,&remove,MD_MAPPING_UNMAP,base,8*page,0,0,0));
     md_memory_mapping_finish(child,&remove,0);
     assert(!md_memory_file_view(child,base,page,&source,&offset));
-    assert(descriptors()==initial);
+    assert(md_test_open_fds()==initial);
     md_memory_release(child);
-    assert(descriptors()==initial);
+    assert(md_test_open_fds()==initial);
     puts("PASS file backing ownership: independent opens, 32 exec images, 256 mappings, fork, failed mmap and final unmap retain exactly one FD per file");
 }
 static void image_backings(void) {
-    unsigned initial=descriptors();
+    unsigned initial=md_test_open_fds();
     size_t page=(size_t)getpagesize();
     int files[2];
     void *segments[2][3];
@@ -683,17 +716,52 @@ static void image_backings(void) {
         }
     }
     struct md_interception_memory *image=md_memory_new(); assert(image);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     assert(md_memory_image_backings(image,getpid(),files,0)==-EINVAL);
     assert(md_memory_image_backings(image,getpid(),files,3)==-EINVAL);
     int invalid[]={files[0],-1};
     assert(md_memory_image_backings(image,getpid(),invalid,2)==-EBADF);
+    uintptr_t first=(uintptr_t)segments[0][0];
+    struct md_mapping_change change={0};
+    assert(!md_memory_mapping_prepare(image,&change,MD_MAPPING_MAP,0,page,0,MAP_PRIVATE,
+        MD_MAPPING_NOEXEC|MD_MAPPING_NOWRITE));
+    md_memory_mapping_finish(image,&change,(long)first);
+    assert(md_memory_protect_check(image,first,page,PROT_EXEC)==-EACCES);
+    int missing=memfd_create("unmapped-interpreter",MFD_CLOEXEC); assert(missing>=0);
+    int incomplete[]={files[0],missing};
+    assert(md_memory_image_backings(image,getpid(),incomplete,2)==-ENOENT);
+    close(missing);
+    int fd; uint64_t position;
+    assert(md_memory_protect_check(image,first,page,PROT_EXEC)==-EACCES);
+    assert(!md_memory_file_view(image,first,page,&fd,&position));
+    assert(md_test_open_fds()==before);
     fail_allocation=1;
     assert(md_memory_image_backings(image,getpid(),files,2)==-ENOMEM);
     fail_allocation=0;
-    assert(descriptors()==before);
-    assert(!md_memory_image_backings(image,getpid(),files,2));
-    assert(descriptors()==before+2);
+    assert(md_test_open_fds()==before);
+    int aliases[]={files[0],files[0]};
+    assert(!md_memory_image_backings(image,getpid(),aliases,2));
+    assert(md_test_open_fds()==before+1);
+    assert(md_memory_file_view(image,first,page,&fd,&position) && !position);
+    int original=fd;
+    /* Fail each allocation in turn while adding the interpreter. Neither
+     * the previous image nor a partial second file may change on failure. */
+    for (unsigned nth=1;;++nth) {
+        fail_at=allocations+nth;
+        int result=md_memory_image_backings(image,getpid(),files,2);
+        unsigned attempted=allocations;
+        unsigned target=fail_at;
+        fail_at=0;
+        if (!result) { assert(attempted<target); break; }
+        assert(result==-ENOMEM && attempted>=target);
+        assert(md_test_open_fds()==before+1);
+        assert(md_memory_file_view(image,first,page,&fd,&position) && fd==original && !position);
+        assert(!md_memory_file_view(image,(uintptr_t)segments[1][0],page,&fd,&position));
+        assert(md_memory_protect_check(image,first,page,PROT_EXEC)==-EACCES);
+    }
+    assert(md_test_open_fds()==before+2);
+    assert(md_memory_protect_check(image,first,page,PROT_EXEC)==-EACCES);
+    assert(md_memory_protect_check(image,first,page,PROT_WRITE)==-EACCES);
     for (unsigned i=0;i<2;++i) {
         int source=-1; uint64_t offset;
         for (unsigned j=0;j<2;++j) {
@@ -707,16 +775,16 @@ static void image_backings(void) {
         for (unsigned j=0;j<3;++j) assert(!munmap(segments[i][j],page));
     }
     md_memory_release(image);
-    assert(descriptors()==initial);
-    puts("PASS ELF backing admission: one observation, two identities, protected private segments, shared exclusion and allocation failure");
+    assert(md_test_open_fds()==initial);
+    puts("PASS ELF backing admission: one observation, two identities, protected private segments, shared exclusion and allocation failure rollback");
 }
 static void memory_access_lifetime(void) {
     struct md_interception_memory *parent=md_memory_new(); assert(parent);
     int fd=memfd_create("memory-access-lifetime",MFD_CLOEXEC); assert(fd>=0);
     struct md_private_memory_access inputs={fd,fd,-1};
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     assert(md_memory_private_access_set(parent,&inputs)==-EBADF);
-    assert(!md_memory_private_access(parent) && descriptors()==before);
+    assert(!md_memory_private_access(parent) && md_test_open_fds()==before);
     inputs.pagemap=fd;
     assert(!md_memory_private_access_set(parent,&inputs));
     assert(md_memory_private_access_set(parent,&inputs)==-EALREADY);
@@ -727,7 +795,7 @@ static void memory_access_lifetime(void) {
     int retained[]={access->maps,access->memory,access->pagemap};
     close(fd);
     md_memory_release(parent);
-    for (unsigned i=0;i<3;++i) assert(fcntl(retained[i],F_GETFD)&FD_CLOEXEC);
+    for (unsigned i=0;i<3;++i) assert(fcntl(retained[i],F_GETFD)==FD_CLOEXEC);
     md_memory_release(shared);
     for (unsigned i=0;i<3;++i) assert(fcntl(retained[i],F_GETFD)==-1 && errno==EBADF);
     md_memory_release(child);
@@ -736,23 +804,22 @@ static void memory_access_lifetime(void) {
 static void memory_access_capture(void) {
     struct md_interception_memory *m=md_memory_new(); assert(m);
     assert(md_memory_private_access_capture(m,0)==-EINVAL);
-    struct rlimit saved; assert(!getrlimit(RLIMIT_NOFILE,&saved) && saved.rlim_max>=64);
-    struct rlimit limit=saved; limit.rlim_cur=64; assert(!setrlimit(RLIMIT_NOFILE,&limit));
-    int fds[64], n=0, fd;
-    while ((fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0))>=0) { assert(n<64); fds[n++]=fd; }
-    assert(errno==EMFILE && n>=4);
+    struct rlimit saved=md_test_fd_limit();
+    struct md_test_fd_fill fill={0};
+    md_test_fd_fill(&fill,STDERR_FILENO);
+    assert(fill.count>=4);
     for (unsigned available=0;available<4;++available) {
         int error=md_memory_private_access_capture(m,getpid());
         if (error!=-EMFILE) fprintf(stderr,"capture with %u free descriptors: %d\n",available,error);
         assert(error==-EMFILE && !md_memory_private_access(m));
-        assert(!close(fds[--n]));
+        md_test_fd_vacate(&fill);
     }
     /* The directory plus its three children fit exactly. Neither a failed
      * attempt nor the runtime's own mapping should consume a caller slot. */
     fail_allocation=1;
     assert(!md_memory_private_access_capture(m,getpid()));
     fail_allocation=0;
-    for (int i=0;i<n;++i) assert(!close(fds[i]));
+    md_test_fd_drain(&fill);
     assert(!setrlimit(RLIMIT_NOFILE,&saved));
     assert(md_memory_private_access_capture(m,getpid())==-EALREADY);
     unsigned char *memory=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -837,18 +904,21 @@ static void memory_access_protected_child(enum mm_departure departure,const char
     md_memory_release(m); close(parent[1]); close(child[0]); assert(!munmap(memory,4096));
 }
 int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--image-backings")) { image_backings(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"--memory-admission")) { native_memory_admission(); return 0; }
     if (argc==4 && !strcmp(argv[1],"--mm-replaced")) {
         char byte=1;
         /* EVENT_WAIT: keep the new image alive until the old mm has been read. */
         return !(write(atoi(argv[3]),&byte,1)==1 && read(atoi(argv[2]),&byte,1)==1);
     }
+    md_test_prepare_libc_descriptors();
     md_test_prepare_fd_transfer();
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     execution_windows(); slots(); slot_wakeup(); spans(); channels(); filter_payload(); owner_lifetime(); failures(); address_spaces(); payload_reuse(); mapping_policy(); native_memory_admission(); file_views(); file_view_failures();
     file_backing_lifetime(); image_backings(); memory_access_lifetime(); memory_access_capture();
     for (enum mm_departure d=CHILD_EXIT;d<=THREAD_EXEC;++d) memory_access_protected_child(d,argv[0]);
     puts("PASS private-memory capture: independent parent COW and exact old-mm EOF after exit, SIGKILL and exec");
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS shared request buffer ownership");
     return 0;
 }

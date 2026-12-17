@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
 #include "file_open.h"
+#include "pty_device.h"
+#include "host_open.h"
 #include "interruptible_call.h"
 #include <errno.h>
 #include <limits.h>
@@ -42,6 +44,11 @@ int md_open_caller_pin(int fd,unsigned mode,struct md_open_completion *completio
     if (pin>=0) *completion=(struct md_open_completion){.kind=MD_OPEN_CALLER,.mode=mode&S_IFMT};
     return (int)pin;
 }
+int md_open_plan_pin(int fd,const struct stat *physical,struct md_open_completion *completion) {
+    long pin=C(fcntl,fd,F_DUPFD_CLOEXEC,3,0,0,0);
+    if (pin>=0) *completion=md_open_plan(physical);
+    return (int)pin;
+}
 int md_open_device(unsigned mode,uint64_t device,int flags,int caller,struct md_open_completion *completion) {
     *completion=(struct md_open_completion){0};
     if (!S_ISCHR(mode)) return -ENXIO;
@@ -58,36 +65,20 @@ int md_open_device(unsigned mode,uint64_t device,int flags,int caller,struct md_
             completion->kind=MD_OPEN_CALLER; return (int)fd;
         }
         struct md_open_completion opened;
-        if (!r) r=md_reopen_file((int)fd,md_open_endpoint_flags(flags),&opened);
+        if (!r) r=md_reopen_file((int)fd,md_open_endpoint_flags(flags),&st,&opened);
         C(close,fd,0,0,0,0,0);
         return (int)r;
     }
     return -ENXIO;
 }
 
-static char *decimal(char *path, unsigned n) {
-    unsigned digits = 0;
-    char reversed[16];
-    do { reversed[digits++] = (char)('0' + n % 10); n /= 10; } while (n);
-    while (digits) *path++ = reversed[--digits];
-    return path;
-}
-void md_descriptor_path(char path[64], unsigned pid, unsigned fd) {
-    const char *prefix="/proc/";
-    while (*prefix) *path++=*prefix++;
-    if (pid) path=decimal(path,pid);
-    else { prefix="self"; while (*prefix) *path++=*prefix++; }
-    prefix="/fd/"; while (*prefix) *path++=*prefix++;
-    *decimal(path,fd)=0;
-}
 unsigned md_open_plan_path(char path[64],unsigned pid,unsigned fd,unsigned flags,unsigned mode) {
-    md_descriptor_path(path,pid,fd);
+    unsigned length=md_descriptor_path(path,pid,fd);
     if (flags&O_PATH) flags&=O_PATH|O_CLOEXEC|O_DIRECTORY|O_NOFOLLOW;
     if ((flags&O_NOFOLLOW) && S_ISDIR(mode)) {
-        char *end=path; while (*end) ++end;
         /* The trailing slash follows the private magic link, not an extra
          * '.' lookup requiring search permission on the admitted directory. */
-        *end++='/'; *end=0;
+        path[length]='/'; path[length+1]=0;
         return flags&~(O_CREAT|O_EXCL);
     }
     return md_open_endpoint_flags(flags);
@@ -121,7 +112,7 @@ int md_open_pinned_path(const char *path,int flags,md_open_path_call opener,void
     return (int)result;
 }
 static int open_pinned(int fd,int flags,unsigned mode) {
-    char path[64]; md_descriptor_path(path,0,(unsigned)fd);
+    char path[64];
     if ((flags&(O_PATH|O_NOFOLLOW))==(O_PATH|O_NOFOLLOW)) {
         /* O_PATH has no offset or mutable status flags. An exact pin can be
          * duplicated without losing NOFOLLOW to the procfs magic link. */
@@ -142,45 +133,44 @@ static int open_pinned(int fd,int flags,unsigned mode) {
             return (int)C(openat,AT_FDCWD,path,flags|O_CLOEXEC,0,0,0);
         }
     }
+    md_descriptor_path(path,0,(unsigned)fd);
     return md_open_pinned_path(path,md_open_endpoint_flags(flags)|O_CLOEXEC,NULL,NULL);
 }
 int md_open_pinned(int fd,int flags) { return open_pinned(fd,flags,0); }
-int md_reopen_file(int fd, int flags, struct md_open_completion *completion) {
+int md_open_device_in_caller(int fd,int flags,const struct stat *st) {
+    if ((flags&O_PATH) || !S_ISCHR(st->st_mode)) return 0;
+    /* /dev/tty resolves the opener's terminal even with O_NOCTTY. */
+    if (major(st->st_rdev)==5 && !minor(st->st_rdev)) return 1;
+    if (!md_open_pty_in_caller(flags)) return 0;
+    if (!md_pty_slave(st,NULL) && !((flags&O_APPEND) && md_pty_master(st))) return 0;
+    return native_terminal(fd,st);
+}
+int md_reopen_file(int fd,int flags,const struct stat *st,struct md_open_completion *completion) {
     *completion=(struct md_open_completion){0};
     if (flags & ~(O_PATH|O_CLOEXEC|O_NONBLOCK|O_DIRECTORY|MD_O_LARGEFILE|MD_O_ACCMODE
             |O_APPEND|O_TRUNC|O_NOFOLLOW|O_SYNC|O_DSYNC|O_DIRECT|O_NOCTTY|O_NOATIME)) return -EINVAL;
     if ((flags&MD_O_ACCMODE)==MD_O_ACCMODE || ((flags&O_TRUNC) && !(flags&MD_O_ACCMODE))) return -EINVAL;
     if (flags&O_PATH) flags&=O_PATH|O_CLOEXEC|O_DIRECTORY|O_NOFOLLOW;
-    struct stat st;
-    long error=C(fstat,fd,&st,0,0,0,0);
-    if (error) return (int)error;
-    if ((flags&O_DIRECTORY) && !S_ISDIR(st.st_mode)) return -ENOTDIR;
-    int caller=!(flags&O_PATH) && S_ISCHR(st.st_mode) && major(st.st_rdev)==5 && minor(st.st_rdev)==0;
-    if (!caller && !(flags&O_PATH) && (flags&O_APPEND) && native_terminal(fd,&st)) {
-        char path[64]; md_descriptor_path(path,0,(unsigned)fd);
-        long opened=native_open(NULL,path,md_open_endpoint_flags(flags)|O_CLOEXEC);
-        if (opened!=-EACCES && opened!=-EPERM) return (int)opened;
-        caller=1;
+    struct stat observed;
+    if (!st) {
+        long error=C(fstat,fd,&observed,0,0,0,0);
+        if (error) return (int)error;
+        st=&observed;
     }
-    if (caller) {
-        /* /dev/tty resolves the opener's controlling terminal, even with
-         * O_NOCTTY. Provider/bind aliases must not open it in the worker. */
-        /* PTY append also belongs to the receiver: Android can reject the
-         * transfer of an append OFD even when its own open/fcntl are allowed. */
-        return md_open_caller_pin(fd,st.st_mode,completion);
-    }
-    if (S_ISFIFO(st.st_mode) && !(flags&O_PATH)) {
+    if ((flags&O_DIRECTORY) && !S_ISDIR(st->st_mode)) return -ENOTDIR;
+    if (md_open_device_in_caller(fd,flags,st)) return md_open_caller_pin(fd,st->st_mode,completion);
+    if (S_ISFIFO(st->st_mode) && !(flags&O_PATH)) {
         long pin=C(fcntl,fd,F_DUPFD_CLOEXEC,3,0,0,0);
         if (pin>=0) completion->kind=MD_OPEN_FIFO;
         return (int)pin;
     }
-    if (S_ISLNK(st.st_mode)) {
+    if (S_ISLNK(st->st_mode)) {
         if (!(flags&O_PATH)) return -ELOOP;
         /* Reopening a selected link does not traverse its target. NOFOLLOW
          * belongs to pathname lookup, not to this retained-object boundary. */
         if (flags&O_NOFOLLOW) return (int)C(fcntl,fd,F_DUPFD_CLOEXEC,3,0,0,0);
     }
-    return open_pinned(fd,flags,st.st_mode);
+    return open_pinned(fd,flags,st->st_mode);
 }
 static long interruptible_open(void *context,const char *path,int flags) {
     const atomic_int *cancelled=context;

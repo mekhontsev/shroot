@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "network_nft.h"
+#include "network_nflog.h"
 #include "network_filter.h"
 #include "network_ipset.h"
 #include <linux/netfilter/ipset/ip_set.h>
@@ -18,6 +19,7 @@
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
 #include <linux/netfilter/nfnetlink.h>
+#include <linux/netfilter/nfnetlink_log.h>
 #include <linux/netfilter/nfnetlink_conntrack.h>
 #include <linux/netfilter/nf_tables_compat.h>
 #include <linux/netfilter/nf_nat.h>
@@ -70,17 +72,21 @@ static long run(struct md_network_namespace *n,const struct md_identity *identit
     memset(reply,0,sizeof(*reply));
     return md_network_nft(n,identity,o->data,o->size,43,0,reply->data,sizeof(reply->data),publication);
 }
-static int result(struct md_network_namespace *n,const struct md_identity *identity,const struct md_network_message *o) {
-    struct packet reply;
-    long length=run(n,identity,o,&reply,NULL);
+static int result_at(struct md_network_namespace *n,const struct md_identity *identity,
+        const struct md_network_message *o,uint32_t port) {
+    struct packet reply={0};
+    long length=md_network_nft(n,identity,o->data,o->size,port,0,reply.data,sizeof(reply.data),NULL);
     assert(length>0);
     for (struct nlmsghdr *h=(void *)reply.data;NLMSG_OK(h,length);h=NLMSG_NEXT(h,length)) {
-        assert(h->nlmsg_type==NLMSG_ERROR && h->nlmsg_pid==43);
+        assert(h->nlmsg_type==NLMSG_ERROR && h->nlmsg_pid==port);
         int error=((struct nlmsgerr *)NLMSG_DATA(h))->error;
         if (error) return error;
     }
     assert(!length);
     return 0;
+}
+static int result(struct md_network_namespace *n,const struct md_identity *identity,const struct md_network_message *o) {
+    return result_at(n,identity,o,43);
 }
 static int fail_publish(void *context,const void *data,size_t size) {
     (void)context; (void)data; assert(size); return -EAGAIN;
@@ -88,6 +94,144 @@ static int fail_publish(void *context,const void *data,size_t size) {
 static void attribute_u32(struct md_network_message *o,unsigned type,uint32_t value) {
     value=htonl(value);
     assert(!md_network_message_attribute(o,type,&value,sizeof(value)));
+}
+static void log_command(struct md_network_message *o,uint16_t group,uint8_t command,int mode) {
+    o->size=0;
+    struct nlmsghdr *h=add(o,(NFNL_SUBSYS_ULOG<<8)|NFULNL_MSG_CONFIG,NLM_F_ACK,AF_UNSPEC);
+    ((struct nfgenmsg *)NLMSG_DATA(h))->res_id=htons(group);
+    if (command) assert(!md_network_message_attribute(o,NFULA_CFG_CMD,&command,sizeof(command)));
+    if (mode>=0) {
+        struct nfulnl_msg_config_mode cfg={.copy_mode=mode};
+        assert(!md_network_message_attribute(o,NFULA_CFG_MODE,&cfg,sizeof(cfg)));
+    }
+}
+static void emit_log(struct md_network_namespace *n,uint16_t group) {
+    struct md_filter_packet p={.destination=md_ip_loopback(AF_INET),.hook=NF_INET_LOCAL_OUT};
+    struct md_filter_log log={.group=group,.prefix="metadata"};
+    pthread_mutex_lock(&n->fabric->lock);
+    md_network_nflog_emit(n,&p,&log);
+    pthread_mutex_unlock(&n->fabric->lock);
+}
+static void log_delivery(struct md_network_namespace *n,int fd,uint16_t group,int expected) {
+    emit_log(n,group);
+    struct { struct md_network_packet envelope; struct packet payload; } received;
+    ssize_t size=recv(fd,&received,sizeof(received),MSG_DONTWAIT);
+    if (!expected) { assert(size==-1 && errno==EAGAIN); return; }
+    assert(size>=(ssize_t)(sizeof(received.envelope)+NLMSG_LENGTH(sizeof(struct nfgenmsg))));
+    struct nlmsghdr *h=(void *)received.payload.data;
+    assert(h->nlmsg_type==((NFNL_SUBSYS_ULOG<<8)|NFULNL_MSG_PACKET));
+    assert(h->nlmsg_len==size-sizeof(received.envelope) && h->nlmsg_pid==43);
+    assert(ntohs(((struct nfgenmsg *)NLMSG_DATA(h))->res_id)==group);
+}
+static void log_subscriptions(void) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_fd_object *socket[2]; int fd[2];
+    for (unsigned i=0;i<2;++i) {
+        struct sockaddr_nl addr={.nl_family=AF_NETLINK,.nl_pid=43+i};
+        unsigned long args[6]={0};
+        assert(!md_network_socket_open(n,&root,AF_NETLINK,SOCK_RAW,NETLINK_NETFILTER,&socket[i],&fd[i]));
+        assert(!md_network_socket_call(socket[i],&root,SYS_bind,args,&addr,sizeof(addr),sizeof(addr),43+i,NULL,NULL,NULL));
+    }
+    struct packet request,reply;
+    struct md_network_message o={.data=request.data,.capacity=sizeof(request.data)};
+    const struct md_network_publication reject={.publish=fail_publish};
+    log_command(&o,0,NFULNL_CFG_CMD_BIND,NFULNL_COPY_META);
+    assert(run(n,&root,&o,&reply,&reject)==-EAGAIN);
+    assert(!result(n,&root,&o));
+    assert(result_at(n,&root,&o,44)==-EBUSY);
+    for (unsigned i=1;i<16;++i) {
+        log_command(&o,i==15 ? UINT16_MAX : i,NFULNL_CFG_CMD_BIND,NFULNL_COPY_NONE);
+        assert(!result(n,&root,&o));
+    }
+    log_command(&o,16,NFULNL_CFG_CMD_BIND,-1);
+    assert(result(n,&root,&o)==-ENOSPC);
+    log_command(&o,0,NFULNL_CFG_CMD_UNBIND,-1);
+    assert(result_at(n,&root,&o,44)==-EPERM);
+    assert(run(n,&root,&o,&reply,&reject)==-EAGAIN);
+    log_delivery(n,fd[0],0,1);
+    assert(!result(n,&root,&o));
+    log_delivery(n,fd[0],0,0);
+    log_delivery(n,fd[0],UINT16_MAX,0);
+    log_command(&o,UINT16_MAX,NFULNL_CFG_CMD_NONE,NFULNL_COPY_META);
+    assert(!result(n,&root,&o));
+    log_command(&o,0,NFULNL_CFG_CMD_BIND,-1);
+    assert(!result(n,&root,&o));
+    log_delivery(n,fd[0],0,0);
+    log_delivery(n,fd[0],UINT16_MAX,1);
+    /* A full carrier reports one pending error, not a failed configuration. */
+    struct md_network_listener *owner=n->listeners;
+    while (owner && owner->port!=43) owner=owner->next;
+    assert(owner);
+    int limit=4096;
+    assert(!setsockopt(owner->peer,SOL_SOCKET,SO_SNDBUF,&limit,sizeof(limit)));
+    while (send(owner->peer,"x",1,MSG_DONTWAIT)==1) {}
+    assert(errno==EAGAIN);
+    unsigned long query[6]={0,SOL_SOCKET,SO_ERROR},set[6]={0,SOL_NETLINK,NETLINK_NO_ENOBUFS};
+    for (int suppress=0;suppress<2;++suppress) {
+        assert(!md_network_socket_call(socket[0],&root,SYS_setsockopt,set,&suppress,sizeof(int),sizeof(int),43,NULL,NULL,NULL));
+        emit_log(n,UINT16_MAX);
+        for (int i=0;i<2;++i) {
+            int pending=-1;
+            assert(md_network_socket_call(socket[0],&root,SYS_getsockopt,query,&pending,sizeof(int),0,43,NULL,NULL,NULL)==sizeof(int));
+            assert(pending==(!suppress && !i ? ENOBUFS : 0));
+        }
+    }
+    close(fd[0]); md_fd_object_release(socket[0]);
+    assert(!result_at(n,&root,&o,44));
+    close(fd[1]); md_fd_object_release(socket[1]);
+    md_identity_release(&root); md_network_namespace_release(n);
+}
+static void rule_removal(void) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_network_filter *f=n->filter=md_network_filter_copy(NULL);
+    assert(f && !md_network_filter_add(f,NFPROTO_INET,"bulk",NULL,0));
+    assert(!md_network_filter_add(f,NFPROTO_IPV4,"bulk",NULL,0));
+    f->chains=calloc(3,sizeof(*f->chains));
+    f->rules=calloc(9,sizeof(*f->rules));
+    assert(f->chains && f->rules);
+    f->chain_capacity=f->chain_count=3;
+    f->rule_capacity=f->rule_count=9;
+    for (unsigned i=0;i<3;++i) {
+        f->chains[i]=(struct md_filter_chain){.table=f->tables[i==2].handle,.handle=f->next_handle++,.hook=-1};
+        strcpy(f->chains[i].name,i==1 ? "out" : "in");
+    }
+    for (unsigned i=0;i<9;++i) {
+        struct md_filter_rule *r=&f->rules[i];
+        r->chain=f->chains[i%3].handle; r->handle=f->next_handle++;
+        r->count=1; r->expressions[0].code=MD_FILTER_COUNTER;
+        r->expressions[0].counter.bytes=i;
+        r->wire_size=1; r->wire=malloc(1);
+        assert(r->wire); *(unsigned char *)r->wire=i;
+    }
+    struct packet wire,reply;
+    struct md_network_message o={.data=wire.data,.capacity=sizeof(wire.data)};
+    begin(&o,0);
+    add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_DELRULE,NLM_F_ACK,NFPROTO_INET);
+    assert(!md_network_message_attribute(&o,NFTA_RULE_TABLE,"bulk",5));
+    assert(!md_network_message_attribute(&o,NFTA_RULE_CHAIN,"in",3));
+    end(&o);
+    struct md_network_publication reject={.publish=fail_publish};
+    assert(run(n,&root,&o,&reply,&reject)==-EAGAIN && n->filter==f && f->rule_count==9);
+    assert(!result(n,&root,&o) && n->filter->rule_count==6);
+    const unsigned char expected[]={1,2,4,5,7,8};
+    for (unsigned i=0;i<6;++i) {
+        const struct md_filter_rule *r=&n->filter->rules[i];
+        assert(r->expressions[0].counter.bytes==expected[i] && *(unsigned char *)r->wire==expected[i]);
+    }
+    o.size=0; begin(&o,0); table(&o,NFT_MSG_DELTABLE,0,NFPROTO_INET,NULL); end(&o);
+    assert(!result(n,&root,&o));
+    f=n->filter;
+    assert(f->count==1 && f->tables[0].family==NFPROTO_IPV4 && f->chain_count==1 && f->rule_count==3);
+    for (unsigned i=0;i<3;++i) assert(*(unsigned char *)f->rules[i].wire==3*i+2);
+    o.size=0; begin(&o,0);
+    add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_DELCHAIN,NLM_F_ACK,NFPROTO_IPV4);
+    assert(!md_network_message_attribute(&o,NFTA_CHAIN_TABLE,"bulk",5));
+    assert(!md_network_message_attribute(&o,NFTA_CHAIN_NAME,"in",3));
+    end(&o);
+    assert(!result(n,&root,&o) && !n->filter->chain_count && !n->filter->rule_count);
+    md_identity_release(&root); md_network_namespace_release(n);
 }
 static void object_echoes(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
@@ -273,7 +417,7 @@ static void data_maps(void) {
         struct md_filter_chain chain={.handle=3,.table=1,.hook=NF_INET_PRE_ROUTING,.nat=1,.policy=NF_ACCEPT};
         n->filter->chains=&chain; n->filter->chain_count=1;
         n->filter->rules=&rule; n->filter->rule_count=1;
-        assert(!md_filter_validate(n->filter));
+        assert(!md_filter_compile(n->filter));
         struct md_filter_packet packet={.destination=md_ip_loopback(destination.family),.destination_port=port,
             .source=md_ip_loopback(destination.family),.protocol=IPPROTO_TCP,.state=8};
         assert(!md_filter_evaluate(n->filter,NF_INET_PRE_ROUTING,&packet));
@@ -365,6 +509,7 @@ static void reverse_policy(void) {
     struct md_network_filter_table table={.handle=1,.family=NFPROTO_IPV4};
     struct md_filter_chain chain={.table=1,.handle=2,.hook=NF_INET_LOCAL_IN,.policy=NF_DROP};
     struct md_network_filter filter={.tables=&table,.count=1,.chains=&chain,.chain_count=1};
+    assert(!md_filter_compile(&filter));
     n->filter=&filter;
     struct md_filter_packet packet={.destination=md_ip_v4(htonl(0xc0000201)),.destination_port=htons(53),
         .source_port=htons(32800),.protocol=IPPROTO_UDP,.state=8};
@@ -373,11 +518,79 @@ static void reverse_policy(void) {
     assert(!md_network_flow_check(n->fabric,&path,0));
     assert(md_network_flow_check(n->fabric,&path,1)==-EACCES);
     chain.policy=NF_ACCEPT;
+    assert(!md_filter_compile(&filter));
     assert(!md_network_flow_route(n,&packet,0,0,&path) && !path.mediated);
     assert(!md_network_flow_check(n->fabric,&path,1));
     n->filter=NULL;
     md_network_namespace_release(n);
     puts("PASS nft reply policy: outbound native bypass requires both directions to allow IO");
+}
+static void shared_reply_policy(void) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    assert(n);
+    /* Leaf first: FORWARD reaches it before the reply hook adds a second
+     * calling context through the same intermediate chain. */
+    struct md_network_filter_table table={.handle=1,.family=NFPROTO_INET};
+    struct md_filter_chain chains[]={
+        {.table=1,.handle=2,.hook=-1},
+        {.table=1,.handle=3,.hook=-1},
+        {.table=1,.handle=4,.hook=NF_INET_FORWARD,.policy=NF_ACCEPT},
+        {.table=1,.handle=5,.hook=NF_INET_LOCAL_IN,.policy=NF_ACCEPT}};
+    struct md_filter_element item={.key={IPPROTO_UDP},.verdict={NFT_JUMP,3}};
+    struct md_filter_set set={.table=1,.handle=6,.flags=NFT_SET_MAP,.key_size=1,
+        .data_type=NFT_DATA_VERDICT,.elements=&item,.count=1};
+    struct md_filter_rule rules[]={
+        {.chain=2,.count=1,.expressions={{.code=MD_FILTER_COUNTER}}},
+        {.chain=3,.count=1,.expressions={{.code=MD_FILTER_VERDICT,.operation=NFT_GOTO,.target=2}}},
+        {.chain=4,.count=1,.expressions={{.code=MD_FILTER_VERDICT,.operation=NFT_JUMP,.target=3}}},
+        {.chain=5,.count=2,.expressions={{.code=MD_FILTER_META,.key=NFT_META_L4PROTO,.size=1},
+            {.code=MD_FILTER_VERDICT_MAP,.target=6,.size=1}}}};
+    struct md_network_filter f={.tables=&table,.count=1,.chains=chains,.chain_count=4,
+        .rules=rules,.rule_count=4,.sets=&set,.set_count=1};
+    struct md_filter_packet p={.destination=md_ip_v4(htonl(0xc0000201)),.destination_port=htons(53),
+        .source_port=htons(32800),.protocol=IPPROTO_UDP,.state=8};
+    struct md_network_flow_path path;
+    assert(!md_filter_compile(&f));
+    n->filter=&f;
+    assert(!md_network_flow_route(n,&p,0,0,&path) && path.mediated);
+    table.family=NFPROTO_IPV6;
+    assert(!md_filter_compile(&f));
+    assert(!md_network_flow_route(n,&p,0,0,&path) && !path.mediated);
+    table.family=NFPROTO_IPV4;
+    item.verdict=(struct md_filter_verdict){NF_DROP,0};
+    assert(!md_filter_compile(&f));
+    assert(!md_network_flow_route(n,&p,0,0,&path) && path.mediated);
+    assert(md_network_flow_check(n->fabric,&path,1)==-EACCES);
+    set.count=0;
+    assert(!md_filter_compile(&f));
+    assert(!md_network_flow_route(n,&p,0,0,&path) && !path.mediated);
+    assert(!md_network_flow_check(n->fabric,&path,1));
+    n->filter=NULL;
+    md_network_namespace_release(n);
+}
+static void chain_depth(void) {
+    struct md_network_filter_table table={.handle=1,.family=NFPROTO_INET};
+    struct md_filter_chain chains[18];
+    struct md_filter_rule *rules=calloc(17,sizeof(*rules));
+    assert(rules);
+    for (unsigned i=0;i<18;++i) {
+        chains[i]=(struct md_filter_chain){.table=1,.handle=2+i,.hook=-1,.policy=NF_ACCEPT};
+        if (!i) continue;
+        rules[i-1].chain=chains[i].handle;
+        rules[i-1].count=1;
+        rules[i-1].expressions[0]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,
+            .operation=NFT_JUMP,.target=chains[i-1].handle};
+    }
+    struct md_network_filter f={.tables=&table,.count=1,.chains=chains,.chain_count=17,
+        .rules=rules,.rule_count=16};
+    chains[16].hook=NF_INET_LOCAL_IN;
+    assert(!md_filter_compile(&f));
+    struct md_filter_packet packet={.destination=md_ip_loopback(AF_INET)};
+    assert(!md_filter_evaluate(&f,NF_INET_LOCAL_IN,&packet));
+    chains[16].hook=-1; chains[17].hook=NF_INET_LOCAL_IN;
+    ++f.chain_count; ++f.rule_count;
+    assert(md_filter_compile(&f)==-ELOOP);
+    free(rules);
 }
 static void nat_hook_order(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
@@ -400,6 +613,7 @@ static void nat_hook_order(void) {
     }
     struct md_network_filter_table table={.handle=1,.family=NFPROTO_IPV4};
     struct md_network_filter f={.tables=&table,.count=1,.chains=chains,.chain_count=4,.rules=rules,.rule_count=4};
+    assert(!md_filter_compile(&f));
     n->filter=&f;
     for (unsigned transport=0;transport<2;++transport) {
         struct md_filter_packet p={.source=md_ip_v4(private),.destination=md_ip_v4(htonl(0xc0000201)),.source_port=htons(32000),
@@ -414,20 +628,22 @@ static void nat_hook_order(void) {
         memcpy(rules[1].expressions[1].value,&private,4);
         /* Even removal of the allocating NAT chain retains this connection's mapping. */
         chains[0].hook=-1;
+        assert(!md_filter_compile(&f));
         ++n->fabric->policy_generation;
         assert(!md_network_flow_check(n->fabric,&path,0));
         assert(!md_network_flow_check(n->fabric,&path,1));
         struct md_filter_accounting accounting={0};
         assert(!md_network_flow_accounting(n->fabric,&path,0,1,&accounting));
         free(accounting.cells);
-        chains[0].hook=NF_INET_POST_ROUTING;
         /* Adding NAT after admission cannot retarget the first payload either. */
         chains[0].hook=chains[3].hook=-1;
+        assert(!md_filter_compile(&f));
         p=(struct md_filter_packet){.source=md_ip_v4(private),.destination=md_ip_v4(htonl(0xc0000201)),
             .source_port=htons(32000),.destination_port=htons(80),
             .protocol=transport ? IPPROTO_UDP : IPPROTO_TCP,.state=8};
         assert(!md_network_flow_route(n,&p,0,0,&path) && !p.snat);
         chains[0].hook=chains[3].hook=NF_INET_POST_ROUTING;
+        assert(!md_filter_compile(&f));
         memcpy(rules[3].expressions[1].value,&private,4);
         ++n->fabric->policy_generation;
         accounting=(struct md_filter_accounting){0};
@@ -471,7 +687,7 @@ static void native_fib_publication(void) {
         memcpy(rules[2].expressions[0].value,target.bytes,md_ip_size(target));
         struct md_network_filter_table table={.handle=1,.family=NFPROTO_INET};
         struct md_network_filter f={.tables=&table,.count=1,.chains=chains,.chain_count=3,.rules=rules,.rule_count=5};
-        assert(!md_filter_validate(&f));
+        assert(!md_filter_compile(&f));
         n->filter=&f;
         struct md_filter_packet original={.source=source,.destination=host,.source_port=htons(32000),
             .destination_port=htons(18080),.protocol=IPPROTO_TCP,.state=8},p=original;
@@ -526,7 +742,7 @@ static void local_output_publication(void) {
         memcpy(rule.expressions[2].value,target.bytes,md_ip_size(target));
         struct md_network_filter_table table={.family=NFPROTO_INET};
         struct md_network_filter filter={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
-        assert(!md_filter_validate(&filter));
+        assert(!md_filter_compile(&filter));
         n->filter=&filter;
         for (unsigned scoped=0;scoped<2;++scoped) {
             p=original;
@@ -613,6 +829,7 @@ static void native_disjoint_update(void) {
                 if (effects[i]==MD_FILTER_COUNTER) {
                     struct md_filter_packet fresh=packet;
                     struct md_network_flow_path successor;
+                    assert(!md_filter_compile(&filter));
                     n->filter=&filter;
                     assert(!md_network_flow_route(n,&fresh,0,0,&successor) && successor.mediated);
                     n->filter=NULL;
@@ -653,12 +870,12 @@ static void program(void) {
     e[5]=(struct md_filter_expression){.code=MD_FILTER_IMMEDIATE,.dst=8,.size=2};
     uint16_t translated=htons(39282); memcpy(e[5].value,&translated,2);
     e[6]=(struct md_filter_expression){.code=MD_FILTER_NAT,.operation=NFT_NAT_DNAT,.key=1,.aux=1,.src=8,.dst=4};
-    assert(!md_filter_validate(&f));
+    assert(!md_filter_compile(&f));
     struct md_filter_port ports[4]; size_t count=0;
     assert(!md_filter_ports(&f,md_ip_v4(htonl(0x0a000264)),ports,4,&count) && count==2);
     assert(!ports[0].address.v4 && ports[0].port==port && !ports[1].address.v4 && ports[1].port==port);
     chains[0].hook=NF_INET_LOCAL_OUT;
-    assert(!md_filter_validate(&f));
+    assert(!md_filter_compile(&f));
     assert(!md_filter_ports(&f,md_ip_v4(htonl(0x0a000264)),ports,4,&count) && count==2);
     assert(!ports[0].address.v4 && ports[0].port==port && !ports[1].address.v4 && ports[1].port==port);
     chains[0].hook=NF_INET_PRE_ROUTING;
@@ -668,18 +885,19 @@ static void program(void) {
     assert(packet.dnat && packet.destination.v4==destination && packet.destination_port==translated);
     packet.source=md_ip_v4(htonl(0x7f000001)); packet.dnat=0; packet.destination_port=port;
     assert(!md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&packet) && !packet.dnat);
-    chains[0].nat=0; assert(md_filter_validate(&f)==-EOPNOTSUPP);
+    chains[0].nat=0; assert(md_filter_compile(&f)==-EOPNOTSUPP);
     chains[0].nat=1; chains[0].hook=NF_INET_POST_ROUTING;
-    assert(md_filter_validate(&f)==-EOPNOTSUPP);
+    assert(md_filter_compile(&f)==-EOPNOTSUPP);
     chains[0].hook=NF_INET_PRE_ROUTING;
     e[3].code=MD_FILTER_IMMEDIATE;
+    assert(!md_filter_compile(&f));
     assert(md_filter_ports(&f,md_ip_any(AF_INET),ports,4,&count)==-EOPNOTSUPP);
     rules[1].expressions[0]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NFT_JUMP,.target=3};
-    assert(md_filter_validate(&f)==-ELOOP);
+    assert(md_filter_compile(&f)==-ELOOP);
     rules[1].count=0;
     chains[0].nat=0;
     rules[0].expressions[0].operation=NFT_GOTO;
-    assert(!md_filter_validate(&f));
+    assert(!md_filter_compile(&f));
     chains[0].policy=NF_DROP;
     assert(md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&packet)==-EACCES);
     chains[0].policy=NF_ACCEPT;
@@ -712,16 +930,16 @@ static void fib_hook_validation(void) {
             chains[0].nat=nat; chains[0].hook=hook;
             int valid=i<2 || j==1 ? hook==NF_INET_PRE_ROUTING || hook==NF_INET_LOCAL_IN || hook==NF_INET_FORWARD
                 : j==2 ? hook==NF_INET_LOCAL_OUT || hook==NF_INET_POST_ROUTING || hook==NF_INET_FORWARD : 1;
-            assert(md_filter_validate(&f)==(valid ? 0 : -EOPNOTSUPP));
+            assert(md_filter_compile(&f)==(valid ? 0 : -EOPNOTSUPP));
         }
     }
     chains[0].hook=NF_INET_PRE_ROUTING; chains[0].nat=0;
     e->key=NFT_FIB_RESULT_OIF; e->operation=NFTA_FIB_F_SADDR|NFTA_FIB_F_IIF;
-    assert(!md_filter_validate(&f));
+    assert(!md_filter_compile(&f));
     f.rule_count=3;
-    assert(md_filter_validate(&f)==-EOPNOTSUPP);
+    assert(md_filter_compile(&f)==-EOPNOTSUPP);
     rules[2].count=0;
-    assert(!md_filter_validate(&f));
+    assert(!md_filter_compile(&f));
     puts("PASS nft fib hook validation: all hooks, filter/NAT, inherited jump/goto and shared-chain rejection");
 }
 static void verdict_maps(void) {
@@ -741,7 +959,7 @@ static void verdict_maps(void) {
             {.code=MD_FILTER_VERDICT,.operation=NFT_RETURN}}}};
     struct md_network_filter f={.tables=&table,.count=1,.chains=chains,.chain_count=2,
         .rules=rules,.rule_count=2,.sets=&set,.set_count=1};
-    assert(!md_filter_validate(&f));
+    assert(!md_filter_compile(&f));
     struct md_filter_accounting accounting={0};
     struct md_filter_packet p={.destination=md_ip_any(AF_INET),.input_name="lo",.state=8,.accounting=&accounting};
     assert(!md_filter_evaluate(&f,NF_INET_LOCAL_IN,&p) && accounting.count==1);
@@ -752,11 +970,169 @@ static void verdict_maps(void) {
     assert(md_filter_evaluate(&f,NF_INET_LOCAL_IN,&p)==-EACCES && !accounting.count);
     strcpy(p.input_name,"missing"); assert(!md_filter_evaluate(&f,NF_INET_LOCAL_IN,&p));
     rules[1].expressions[1]=(struct md_filter_expression){.code=MD_FILTER_VERDICT_MAP,.target=4,.size=16};
-    assert(md_filter_validate(&f)==-ELOOP);
+    assert(md_filter_compile(&f)==-ELOOP);
     rules[1].expressions[1]=(struct md_filter_expression){.code=MD_FILTER_MASQUERADE};
-    assert(md_filter_validate(&f)==-EOPNOTSUPP);
+    assert(md_filter_compile(&f)==-EOPNOTSUPP);
     free(accounting.cells);
     puts("PASS verdict maps: return, denial, miss, cycle and transitive NAT rejection; explicit counter accounting");
+}
+static void verdict_map_ports(void) {
+    struct md_network_filter_table table={.handle=1,.family=NFPROTO_INET};
+    struct md_filter_chain chains[]={
+        {.table=1,.handle=2,.nat=1,.hook=NF_INET_PRE_ROUTING,.policy=NF_ACCEPT},
+        {.table=1,.handle=3,.hook=-1}};
+    struct md_filter_element elements[]={
+        {.key={IPPROTO_TCP},.verdict={NFT_JUMP,3}},
+        {.key={IPPROTO_UDP},.verdict={NF_DROP,0}}};
+    uint16_t port=htons(42810),other=htons(42811);
+    memcpy(elements[0].key+4,&port,2); memcpy(elements[1].key+4,&other,2);
+    struct md_filter_set set={.table=1,.handle=4,.flags=NFT_SET_MAP,.key_size=8,
+        .data_type=NFT_DATA_VERDICT,.elements=elements,.count=2};
+    struct md_filter_rule rules[]={
+        {.chain=2,.count=3,.expressions={
+            {.code=MD_FILTER_META,.key=NFT_META_L4PROTO,.size=1},
+            {.code=MD_FILTER_PAYLOAD,.key=NFT_PAYLOAD_TRANSPORT_HEADER,.aux=2,.dst=4,.size=2},
+            {.code=MD_FILTER_VERDICT_MAP,.target=4,.size=8}}},
+        {.chain=3,.count=1,.expressions={{.code=MD_FILTER_NAT,.operation=NFT_NAT_DNAT,
+            .constant=1,.aux=1,.nat_port=htons(8080)}}}};
+    struct md_network_filter f={.tables=&table,.count=1,.chains=chains,.chain_count=2,
+        .rules=rules,.rule_count=2,.sets=&set,.set_count=1};
+    assert(!md_filter_compile(&f));
+    for (unsigned v6=0;v6<2;++v6) {
+        struct md_ip_address ip=md_ip_loopback(v6 ? AF_INET6 : AF_INET);
+        struct md_filter_packet p={.destination=ip,.destination_port=port,.protocol=IPPROTO_TCP,.state=8};
+        assert(!md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&p) && p.dnat && p.destination_port==htons(8080));
+        p.protocol=IPPROTO_UDP; p.destination_port=other; p.dnat=0;
+        assert(md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&p)==-EACCES && !p.dnat);
+        struct md_filter_port ports[4]; size_t count;
+        assert(!md_filter_ports(&f,ip,ports,4,&count));
+        assert(count==1 && ports[0].protocol==IPPROTO_TCP && ports[0].port==port);
+        assert(md_ip_unspecified(ports[0].address) && ports[0].address.family==ip.family);
+    }
+    struct md_ip_address ip=md_ip_loopback(AF_INET);
+    /* A source-dependent key must not discard the known protocol and
+     * destination when testing the alternative map verdicts. */
+    struct md_filter_expression *payload=&rules[0].expressions[1];
+    payload->aux=0; payload->size=4;
+    uint16_t source=htons(18499);
+    for (unsigned i=0;i<2;++i) {
+        memcpy(elements[i].key+4,&source,2);
+        memcpy(elements[i].key+6,i ? &other : &port,2);
+    }
+    struct md_filter_port ports[4]; size_t count;
+    assert(!md_filter_compile(&f));
+    struct md_filter_packet p={.destination=ip,.destination_port=port,.source_port=source,
+        .protocol=IPPROTO_TCP,.state=8};
+    assert(!md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&p) && p.dnat);
+    assert(!md_filter_ports(&f,ip,ports,4,&count));
+    assert(count==1 && ports[0].protocol==IPPROTO_TCP && ports[0].port==port);
+    payload->aux=2; payload->size=2;
+    memcpy(elements[0].key+4,&port,2);
+    memset(elements[0].key+6,0,2);
+    rules[0].expressions[0]=(struct md_filter_expression){.code=MD_FILTER_PAYLOAD,
+        .key=NFT_PAYLOAD_NETWORK_HEADER,.aux=16,.size=4};
+    set.count=1;
+    memcpy(elements[0].key,ip.bytes,4);
+    assert(!md_filter_compile(&f));
+    assert(!md_filter_ports(&f,md_ip_any(AF_INET),ports,4,&count) && count==2);
+    for (size_t i=0;i<count;++i)
+        assert(md_ip_equal(ports[i].address,ip) && ports[i].port==port);
+    /* A high byte plus register padding is not a finite destination port. */
+    rules[0].expressions[1].size=1;
+    elements[0].key[5]=0;
+    assert(!md_filter_compile(&f));
+    p=(struct md_filter_packet){.destination=ip,.destination_port=port,.protocol=IPPROTO_TCP,.state=8};
+    assert(!md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&p) && p.dnat);
+    assert(md_filter_ports(&f,ip,ports,4,&count)==-EOPNOTSUPP);
+    /* In an inet table the IPv6 destination lies beyond the IPv4 header. */
+    rules[0].expressions[0].aux=24; rules[0].expressions[0].size=16;
+    payload->dst=16; payload->size=2;
+    set.key_size=rules[0].expressions[2].size=20;
+    struct md_ip_address ip6=md_ip_loopback(AF_INET6);
+    memcpy(elements[0].key,ip6.bytes,16); memcpy(elements[0].key+16,&port,2);
+    assert(!md_filter_compile(&f));
+    assert(!md_filter_ports(&f,ip6,ports,4,&count) && count==2);
+    p.destination_port=port; p.dnat=0;
+    assert(!md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&p) && !p.dnat);
+    assert(!md_filter_ports(&f,ip,ports,4,&count) && !count);
+}
+static void excluded_ports(void) {
+    struct md_network_filter_table table={.handle=1,.family=NFPROTO_INET};
+    struct md_filter_chain chain={.table=1,.handle=2,.nat=1,.hook=NF_INET_PRE_ROUTING,.policy=NF_ACCEPT};
+    struct md_filter_rule rules[]={
+        {.chain=2,.count=3,.expressions={
+            {.code=MD_FILTER_PAYLOAD,.key=NFT_PAYLOAD_TRANSPORT_HEADER,.aux=2,.size=2},
+            {.code=MD_FILTER_COMPARE,.operation=NFT_CMP_NEQ,.size=2},
+            {.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT}}},
+        {.chain=2,.count=1,.expressions={{.code=MD_FILTER_NAT,.operation=NFT_NAT_DNAT,
+            .constant=1,.aux=1,.nat_port=htons(8080)}}}};
+    struct md_network_filter f={.tables=&table,.count=1,.chains=&chain,.chain_count=1,
+        .rules=rules,.rule_count=2};
+    uint16_t port=htons(42810);
+    struct md_filter_element item={0};
+    memcpy(item.key,&port,2);
+    struct md_filter_set set={.table=1,.handle=3,.key_size=2,.elements=&item,.count=1};
+    f.sets=&set; f.set_count=1;
+    struct md_ip_address ip=md_ip_loopback(AF_INET);
+    struct md_filter_port ports[4]; size_t count;
+    struct md_filter_expression *test=&rules[0].expressions[1];
+    struct md_filter_expression nat=rules[1].expressions[0];
+    rules[1].count=3;
+    rules[1].expressions[0]=(struct md_filter_expression){.code=MD_FILTER_META,.key=NFT_META_L4PROTO,.size=1};
+    rules[1].expressions[1]=(struct md_filter_expression){.code=MD_FILTER_COMPARE,.operation=NFT_CMP_EQ,
+        .size=1,.value={IPPROTO_TCP}};
+    rules[1].expressions[2]=nat;
+    const struct md_filter_expression cases[]={
+        {.code=MD_FILTER_COMPARE,.operation=NFT_CMP_NEQ,.size=2},
+        {.code=MD_FILTER_RANGE,.operation=NFT_RANGE_NEQ,.size=2},
+        {.code=MD_FILTER_LOOKUP,.target=3,.operation=1,.size=2},
+        {.code=MD_FILTER_TRANSPORT,.transport={.protocol=IPPROTO_TCP,.source={0,65535},
+            .destination={42810,42810},.inversion=MD_FILTER_INVERT_DESTINATION}},
+        {.code=MD_FILTER_MULTIPORT,.multiport={.direction=1,.count=1,.invert=1,.ports={42810}}}};
+    for (size_t variant=0;variant<sizeof(cases)/sizeof(*cases);++variant) {
+        *test=cases[variant];
+        memcpy(test->value,&port,2); memcpy(test->mask,&port,2);
+        assert(!md_filter_compile(&f));
+        for (unsigned i=0;i<2;++i) {
+            struct md_filter_packet p={.destination=ip,.destination_port=htons(42810+i),
+                .protocol=IPPROTO_TCP,.state=8};
+            assert(!md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&p) && p.dnat==!i);
+        }
+        assert(!md_filter_ports(&f,ip,ports,4,&count) && count==1);
+        assert(ports[0].port==port && ports[0].protocol==IPPROTO_TCP);
+    }
+    /* A large exclusion is not itself a request for thousands of listeners. */
+    *test=cases[1];
+    uint16_t first=htons(40000),last=htons(45000);
+    memcpy(test->value,&first,2); memcpy(test->mask,&last,2);
+    rules[1].expressions[0]=rules[0].expressions[0];
+    rules[1].expressions[1]=(struct md_filter_expression){.code=MD_FILTER_COMPARE,.operation=NFT_CMP_EQ,.size=2};
+    memcpy(rules[1].expressions[1].value,&port,2);
+    assert(!md_filter_compile(&f));
+    assert(!md_filter_ports(&f,ip,ports,4,&count) && count==2);
+    assert(ports[0].port==port && ports[1].port==port);
+    rules[1].count=1; rules[1].expressions[0]=nat;
+    assert(!md_filter_compile(&f));
+    assert(md_filter_ports(&f,ip,ports,4,&count)==-EOPNOTSUPP);
+}
+static void publication_families(void) {
+    struct md_network_filter_table tables[]={{.handle=1,.family=NFPROTO_IPV4},{.handle=2,.family=NFPROTO_IPV6}};
+    struct md_filter_chain chains[]={
+        {.table=1,.handle=3,.nat=1,.hook=NF_INET_PRE_ROUTING,.policy=NF_ACCEPT},
+        {.table=2,.handle=4,.nat=1,.hook=NF_INET_PRE_ROUTING,.policy=NF_ACCEPT}};
+    struct md_filter_rule rules[]={
+        {.chain=3,.count=2,.expressions={{.code=MD_FILTER_TRANSPORT,
+            .transport={.protocol=IPPROTO_TCP,.source={0,65535},.destination={2000,4000}}},
+            {.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT}}},
+        {.chain=4,.count=2,.expressions={{.code=MD_FILTER_TRANSPORT,
+            .transport={.protocol=IPPROTO_TCP,.source={0,65535},.destination={42810,42810}}},
+            {.code=MD_FILTER_NAT,.operation=NFT_NAT_DNAT,.constant=1,.aux=1,.nat_port=htons(8080)}}}};
+    struct md_network_filter f={.tables=tables,.count=2,.chains=chains,.chain_count=2,.rules=rules,.rule_count=2};
+    struct md_filter_port ports[2]; size_t count;
+    assert(!md_filter_compile(&f));
+    assert(!md_filter_ports(&f,md_ip_any(AF_INET6),ports,2,&count) && count==1);
+    assert(ports[0].port==htons(42810));
+    assert(!md_filter_ports(&f,md_ip_any(AF_INET),ports,2,&count) && !count);
 }
 static void interval_sets(void) {
     struct md_network_filter *f=md_network_filter_copy(NULL); assert(f);
@@ -796,7 +1172,7 @@ static void interval_sets(void) {
         assert(!md_nft_objects(f,o.message,43,&out));
         assert(md_nft_objects(f,o.message,43,&out)==-EEXIST);
     }
-    assert(!md_filter_validate(f) && s->count==6);
+    assert(!md_filter_compile(f) && s->count==6);
     for (unsigned value=0;value<256;++value) {
         unsigned char key[16]={(unsigned char)value};
         int expected=(value>=0x10 && value<0x30) || value>=0x40;
@@ -805,7 +1181,7 @@ static void interval_sets(void) {
         assert(!!md_filter_set_lookup(s,key)==expected);
     }
     s->elements[4].end=0;
-    assert(md_filter_validate(f)==-EEXIST); s->elements[4].end=1;
+    assert(md_filter_compile(f)==-EEXIST); s->elements[4].end=1;
     o.size=out.size=0;
     add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_GETSETELEM,NLM_F_DUMP,NFPROTO_IPV6);
     assert(!md_network_message_attribute(&o,NFTA_SET_ELEM_LIST_TABLE,"intervals",10));
@@ -815,9 +1191,12 @@ static void interval_sets(void) {
     dump->nlmsg_type=(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWSETELEM; dump->nlmsg_flags=NLM_F_CREATE;
     s->count=0;
     o.size=0; assert(!md_nft_objects(f,dump,43,&o));
-    assert(s->count==6 && !md_filter_validate(f));
+    assert(s->count==6 && !md_filter_compile(f));
     unsigned char boundary[16]={0x20};
     assert(md_filter_set_lookup(s,boundary)==s->elements+3);
+    dump->nlmsg_type=(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_DELSETELEM;
+    assert(!md_nft_objects(f,dump,43,&o) && !s->count);
+    assert(md_nft_objects(f,dump,43,&o)==-ENOENT);
     md_network_filter_free(f);
     puts("PASS nft interval sets: sorted insertion, boundaries, adjacent ranges, sentinel, IPv6 maximum, overlap rejection and dump roundtrip");
 }
@@ -901,6 +1280,7 @@ static void compat_transport(void) {
             assert(!md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&p) && !p.dnat);
         }
         struct md_filter_port ports[4]; size_t count=0;
+        assert(!md_filter_compile(&f));
         int error=md_filter_ports(&f,md_ip_any(AF_INET),ports,4,&count);
         if (invert&2) assert(error==-EOPNOTSUPP);
         else {
@@ -953,6 +1333,7 @@ static void compat_multiport(void) {
             assert(!md_filter_evaluate(&f,NF_INET_LOCAL_OUT,&packet) && packet.dnat==(unsigned)expected);
         }
         struct md_filter_port ports[8]; size_t count=0;
+        assert(!md_filter_compile(&f));
         int error=md_filter_ports(&f,md_ip_any(AF_INET),ports,8,&count);
         if (direction==1 && !invert) assert(!error && count==6);
         else assert(error==-EOPNOTSUPP);
@@ -990,7 +1371,7 @@ static void compat_statistic(void) {
         rule.expressions[1]=(struct md_filter_expression){.code=MD_FILTER_NAT,.operation=NFT_NAT_DNAT,
             .constant=1,.family=family,.aux=1,.nat_port=htons(5000)};
         rule.count=2;
-        assert(!md_filter_validate(&f));
+        assert(!md_filter_compile(&f));
         unsigned matches=0;
         for (unsigned i=0;i<256;++i) {
             struct md_filter_packet packet={.destination=md_ip_any(family),.protocol=IPPROTO_TCP,.state=8};
@@ -1023,7 +1404,7 @@ static void compat_statistic(void) {
         assert(published==1 && ports[0].port==htons(8080) && ports[0].protocol==IPPROTO_TCP);
         /* Packet-varying filter policy cannot use the NAT admission cache. */
         rule.count=2; chain.nat=0;
-        assert(md_filter_validate(&f)==-EOPNOTSUPP);
+        assert(md_filter_compile(&f)==-EOPNOTSUPP);
         free(rule.wire); rule=(struct md_filter_rule){.chain=2};
         assert(parse_statistic(&f,&rule,&info,sizeof(info)-1)==-EINVAL);
         info.flags=2;
@@ -1168,7 +1549,7 @@ static void nft_source_port_range(void) {
         struct md_filter_rule parsed={.chain=2};
         assert(!md_nft_expressions(&f,1,&parsed,list+1,list->nla_len-sizeof(*list)));
         assert(parsed.count==3 && !memcmp(parsed.expressions,typed.expressions,3*sizeof(*typed.expressions)));
-        f.rules=&parsed; f.rule_count=1; assert(!md_filter_validate(&f));
+        f.rules=&parsed; f.rule_count=1; assert(!md_filter_compile(&f));
         for (unsigned tcp=0;tcp<2;++tcp) for (unsigned port=39999;port<=40002;++port) {
             struct md_filter_packet p={.source=md_ip_loopback(ipv6 ? AF_INET6 : AF_INET),
                 .destination=md_ip_loopback(ipv6 ? AF_INET6 : AF_INET),.source_port=htons(port),
@@ -1431,6 +1812,7 @@ static void packet_route_matches(void) {
     struct md_filter_chain chain={.table=1,.handle=2,.hook=NF_INET_PRE_ROUTING,.policy=NF_DROP};
     struct md_filter_rule rule={.chain=2};
     struct md_network_filter f={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
+    assert(!md_filter_compile(&f));
     n->filter=&f;
     for (unsigned kind=0;kind<2;++kind) for (unsigned flags=0;flags<(kind ? 16U : 2U);++flags) {
         const char *name=kind ? "rpfilter" : "pkttype";
@@ -1496,6 +1878,7 @@ static void scoped_reverse_path(void) {
     struct md_filter_rule rule={.chain=2,.count=2,.expressions={
         {.code=MD_FILTER_REVERSE_PATH}, {.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT}}};
     struct md_network_filter f={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
+    assert(!md_filter_compile(&f));
     n->filter=&f;
     for (unsigned flags=0;flags<16;++flags) for (unsigned own=0;own<2;++own) {
         rule.expressions[0].key=flags;
@@ -1533,7 +1916,7 @@ static void compat_icmp(void) {
         assert(!md_network_message_end_nest(&o,entry));
         assert(!md_nft_expressions(&f,1,&rule,o.data+start,o.size-start));
         rule.expressions[rule.count++]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT};
-        assert(!md_filter_validate(&f));
+        assert(!md_filter_compile(&f));
         for (unsigned type=0;type<256;++type) for (unsigned code=0;code<5;++code) {
             struct md_filter_packet p={.source=md_ip_loopback(ipv6 ? AF_INET6 : AF_INET),
                 .destination=md_ip_loopback(ipv6 ? AF_INET6 : AF_INET),.protocol=protocol,
@@ -1580,27 +1963,27 @@ static void reject_tcp(void) {
         assert(!md_network_message_end_nest(&out,data));
         assert(!md_network_message_end_nest(&out,entry));
         assert(!md_nft_expressions(&f,1,&rule,out.data+start,out.size-start));
-        assert(rule.count==2 && rule.expressions[1].code==MD_FILTER_REJECT && !md_filter_validate(&f));
+        assert(rule.count==2 && rule.expressions[1].code==MD_FILTER_REJECT && !md_filter_compile(&f));
         struct md_filter_packet packet={.destination=md_ip_any(ipv6 ? AF_INET6 : AF_INET),.protocol=IPPROTO_TCP};
         assert(md_filter_evaluate(&f,NF_INET_LOCAL_IN,&packet)==-ECONNREFUSED);
         packet.protocol=IPPROTO_UDP;
         assert(!md_filter_evaluate(&f,NF_INET_LOCAL_IN,&packet));
         chain.hook=NF_INET_PRE_ROUTING;
-        assert(md_filter_validate(&f)==-EOPNOTSUPP);
+        assert(md_filter_compile(&f)==-EOPNOTSUPP);
         chain.hook=NF_INET_LOCAL_IN;
         rule.expressions[0].transport.protocol=IPPROTO_UDP;
-        assert(md_filter_validate(&f)==-EOPNOTSUPP);
+        assert(md_filter_compile(&f)==-EOPNOTSUPP);
         rule.count=3;
         rule.expressions[2]=rule.expressions[1];
         rule.expressions[1]=(struct md_filter_expression){.code=MD_FILTER_COMPARE,
             .operation=NFT_CMP_EQ,.size=1,.value={IPPROTO_TCP}};
         rule.expressions[0]=(struct md_filter_expression){.code=MD_FILTER_META,.key=NFT_META_L4PROTO,.size=1};
-        assert(!md_filter_validate(&f));
+        assert(!md_filter_compile(&f));
         rule.expressions[0]=(struct md_filter_expression){.code=MD_FILTER_PAYLOAD,
             .key=NFT_PAYLOAD_NETWORK_HEADER,.aux=ipv6 ? 6 : 9,.size=1};
-        assert(!md_filter_validate(&f));
+        assert(!md_filter_compile(&f));
         table.family=NFPROTO_INET;
-        assert(md_filter_validate(&f)==-EOPNOTSUPP);
+        assert(md_filter_compile(&f)==-EOPNOTSUPP);
         table.family=ipv6 ? NFPROTO_IPV6 : NFPROTO_IPV4;
         free(rule.wire);
         struct md_filter_rule unsupported={0};
@@ -1658,12 +2041,14 @@ static void ordered_comparisons(void) {
         rule.expressions[0].aux=unknown ? 0 : 2;
         uint16_t value=htons(port); memcpy(rule.expressions[3].value,&value,2);
         struct md_filter_port ports[4]; size_t count=0;
+        assert(!md_filter_compile(&f));
         assert(!md_filter_ports(&f,md_ip_loopback(AF_INET),ports,4,&count));
         assert(count==(unknown || port>=1024 ? 2U : 0U));
         for(size_t i=0;i<count;++i) assert(ports[i].port==value);
     }
     rule.expressions[3].operation=NFT_CMP_GTE;
     struct md_filter_port ports[4]; size_t count=0;
+    assert(!md_filter_compile(&f));
     assert(md_filter_ports(&f,md_ip_loopback(AF_INET),ports,4,&count)==-EOPNOTSUPP);
     puts("PASS nft comparisons: six operators, unsigned 1/2/4/16-byte order, wire roundtrip and conservative NAT publication");
 }
@@ -1709,7 +2094,7 @@ static void reject_icmp(void) {
             int error=md_nft_expressions(&f,1,&rule,out.data+start,out.size-start);
             assert(error==(valid ? 0 : -EOPNOTSUPP));
             if(valid) {
-                assert(rule.count==1 && !md_filter_validate(&f));
+                assert(rule.count==1 && !md_filter_compile(&f));
                 for(unsigned v6=0;v6<2;++v6) for(unsigned tcp=0;tcp<2;++tcp) {
                     struct md_filter_packet packet={.destination=md_ip_any(v6 ? AF_INET6 : AF_INET),
                         .protocol=tcp ? IPPROTO_TCP : IPPROTO_UDP};
@@ -1731,7 +2116,7 @@ static void reject_icmp(void) {
                     /* A later accepted evaluation must not retain stale refusal metadata. */
                     assert(!md_filter_evaluate(NULL,NF_INET_LOCAL_IN,&packet) && !packet.rejection.type);
                 }
-                chain.hook=NF_INET_PRE_ROUTING; assert(md_filter_validate(&f)==-EOPNOTSUPP);
+                chain.hook=NF_INET_PRE_ROUTING; assert(md_filter_compile(&f)==-EOPNOTSUPP);
                 chain.hook=NF_INET_LOCAL_IN;
                 free(rule.wire); rule=(struct md_filter_rule){.chain=2};
             }
@@ -1893,9 +2278,7 @@ static void ipset_create_request(struct md_network_message *o,const char *name,u
     attribute_u32(o,IPSET_ATTR_MAXELEM,1024);
     assert(!md_network_message_end_nest(o,data));
 }
-static void ipset_element_request(struct md_network_message *o,unsigned command,const char *name,
-        struct md_ip_address address,unsigned prefix,int exclude) {
-    ipset_request(o,command,name);
+static void ipset_data(struct md_network_message *o,struct md_ip_address address,unsigned prefix,int exclude) {
     size_t data,ip;
     assert(!md_network_message_nest(o,IPSET_ATTR_DATA,&data));
     assert(!md_network_message_nest(o,IPSET_ATTR_IP,&ip));
@@ -1906,6 +2289,41 @@ static void ipset_element_request(struct md_network_message *o,unsigned command,
     assert(!md_network_message_attribute(o,IPSET_ATTR_CIDR,&cidr,1));
     if (exclude) attribute_u32(o,IPSET_ATTR_CADT_FLAGS,IPSET_FLAG_NOMATCH);
     assert(!md_network_message_end_nest(o,data));
+}
+static void ipset_element_request(struct md_network_message *o,unsigned command,const char *name,
+        struct md_ip_address address,unsigned prefix,int exclude) {
+    ipset_request(o,command,name);
+    ipset_data(o,address,prefix,exclude);
+}
+static void ipset_batch(void) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct packet wire;
+    struct md_network_message o={.data=wire.data,.capacity=sizeof(wire.data)};
+    ipset_create_request(&o,"batch",AF_INET,0);
+    assert(!result(n,&root,&o));
+    size_t list;
+    ipset_request(&o,IPSET_CMD_ADD,"batch");
+    assert(!md_network_message_nest(&o,IPSET_ATTR_ADT,&list));
+    for (unsigned i=1;i<=130;++i) ipset_data(&o,md_ip_v4(htonl(i)),32,0);
+    assert(!md_network_message_end_nest(&o,list));
+    assert(!result(n,&root,&o));
+    struct md_filter_set *s=md_ipset_find(n->filter,"batch",0);
+    assert(s && s->count==130);
+    uint32_t generation=n->filter->generation;
+    ipset_request(&o,IPSET_CMD_DEL,"batch");
+    assert(!md_network_message_nest(&o,IPSET_ATTR_ADT,&list));
+    for (int i=130;i>0;i-=2) ipset_data(&o,md_ip_v4(htonl(i)),32,0);
+    ipset_data(&o,md_ip_v4(htonl(64)),32,0);
+    assert(!md_network_message_end_nest(&o,list));
+    assert(result(n,&root,&o)==-IPSET_ERR_EXIST);
+    assert(n->filter->generation==generation && md_ipset_find(n->filter,"batch",0)->count==130);
+    o.message->nlmsg_flags&=~NLM_F_EXCL;
+    assert(!result(n,&root,&o));
+    s=md_ipset_find(n->filter,"batch",0);
+    assert(s && s->count==65);
+    for (unsigned i=1;i<=130;++i) assert(md_ipset_matches(s,md_ip_v4(htonl(i)))==(int)(i%2));
+    md_identity_release(&root); md_network_namespace_release(n);
 }
 static void ipsets(void) {
     for (unsigned v6=0;v6<2;++v6) {
@@ -1954,7 +2372,7 @@ static void ipsets(void) {
         f->rules[0]=(struct md_filter_rule){.chain=f->chains[0].handle,.count=2};
         f->rules[0].expressions[0]=(struct md_filter_expression){.code=MD_FILTER_IPSET,.key=1,.target=handle};
         f->rules[0].expressions[1]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NF_DROP};
-        assert(!md_filter_validate(f));
+        assert(!md_filter_compile(f));
         struct md_filter_packet packet={.source=address,.destination=md_ip_loopback(address.family),.protocol=IPPROTO_TCP};
         assert(md_filter_evaluate(f,NF_INET_LOCAL_OUT,&packet)<0);
         ipset_request(&o,IPSET_CMD_DESTROY,"members");
@@ -2011,6 +2429,7 @@ static void tracking_namespace_marks(void) {
     unsigned mark=123,mask=UINT32_MAX;
     memcpy(rule.expressions[0].value,&mark,4); memcpy(rule.expressions[0].mask,&mask,4);
     struct md_network_filter filter={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
+    assert(!md_filter_compile(&filter));
     n->filter=&filter;
     struct md_filter_packet packet={.source=md_ip_loopback(AF_INET),.destination=md_ip_loopback(AF_INET),
         .protocol=IPPROTO_TCP,.state=8};
@@ -2021,7 +2440,56 @@ static void tracking_namespace_marks(void) {
     assert(!path.translated.ctmark);
     assert(!md_network_flow_group_input(n,md_network_interface_find(n,1,NULL),&path));
     assert(path.translated.ctmark==mark);
+    /* A policy change must replay each namespace's own connection mark,
+     * including on paths without the TCP lifetime tracker. */
+    struct md_filter_chain input={.handle=1,.hook=NF_INET_LOCAL_IN,.policy=NF_ACCEPT};
+    struct md_filter_rule reject={.chain=1,.count=2,.expressions={
+        {.code=MD_FILTER_CONNMARK_MATCH,.aux=UINT32_MAX,.operation=1},
+        {.code=MD_FILTER_VERDICT,.operation=NF_DROP}}};
+    struct md_network_filter candidate={.tables=&table,.count=1,.chains=&input,.chain_count=1,
+        .rules=&reject,.rule_count=1};
+    assert(!md_filter_compile(&candidate));
+    assert(!md_network_flow_admits(child,&candidate,&path));
+    child->filter=&candidate;
+    assert(md_network_flow_check(n->fabric,&path,0)==-ENETUNREACH);
+    struct md_network_interface *loop=md_network_interface_find(child,1,NULL);
+    assert(loop);
+    loop->info.flags|=IFF_UP;
+    md_network_interface_up(loop);
+    assert(!md_network_flow_check(n->fabric,&path,0));
+    assert(!md_network_flow_check(n->fabric,&path,1));
+    assert(path.translated.ctmark==mark);
+    reject.expressions[0].operation=0;
+    assert(!md_filter_compile(&candidate));
+    assert(md_network_flow_check(n->fabric,&path,0)==-EACCES);
+    assert(md_network_flow_admits(child,&candidate,&path)==-EBUSY);
+    /* A change in the middle invalidates the opposite cached direction
+     * even if the mark visible at the destination stays the same. */
+    reject.count=1;
+    reject.expressions[0]=rule.expressions[0];
+    unsigned middle=321;
+    memcpy(reject.expressions[0].value,&middle,sizeof(middle));
+    assert(!md_filter_compile(&candidate));
+    struct md_filter_accounting accounting={0};
+    struct md_network_tracking tracking={0};
+    assert(!md_network_flow_tracked(n->fabric,&path,0,0,&accounting,&tracking));
+    assert(tracking.revision && path.translated.ctmark==mark);
+    uint64_t revision=tracking.revision;
+    assert(!md_network_flow_tracked(n->fabric,&path,0,0,&accounting,&tracking));
+    assert(tracking.revision==revision);
+    uint64_t serial=0;
+    md_network_tracking_init(&tracking,n->fabric,&path,&serial,1000);
+    assert(md_network_tracking_find(&tracking,child->inode)->mark==middle);
+    assert(md_network_tracking_find(&tracking,n->inode)->mark==mark);
+    reject.expressions[0]=rule.expressions[0];
+    assert(!md_network_flow_tracked(n->fabric,&path,0,0,&accounting,&tracking));
+    assert(tracking.revision && md_network_tracking_find(&tracking,child->inode)->mark==mark);
     n->filter=NULL;
+    md_network_tracking_forget(&tracking,n->fabric,md_network_tracking_find(&tracking,n->inode));
+    assert(!md_network_flow_tracked(n->fabric,&path,1,0,&accounting,&tracking));
+    assert(!path.translated.ctmark && md_network_tracking_find(&tracking,child->inode)->mark==mark);
+    free(accounting.cells);
+    child->filter=NULL;
     md_network_namespace_release(child); md_network_namespace_release(n);
 }
 static void native_namespace_admission(void) {
@@ -2054,8 +2522,8 @@ static void native_namespace_admission(void) {
 static void module_catalogue(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
     assert(n);
-    struct md_control_file files[]={md_proc_static_new(MD_PROC_MODULES,NULL,NULL,n),
-        md_proc_static_new(MD_PROC_MODULES,NULL,NULL,NULL)};
+    struct md_control_file files[]={md_proc_catalogue_new(MD_PROC_MODULES,NULL,NULL,n,NULL),
+        md_proc_catalogue_new(MD_PROC_MODULES,NULL,NULL,NULL,NULL)};
     for (unsigned i=0;i<2;++i) {
         struct md_control_file *file=&files[i]; char buffer[512]={0};
         assert(file->ops);
@@ -2108,12 +2576,15 @@ static void control_queue(void) {
     free(data); close(pair[0]); close(pair[1]); md_network_namespace_release(n);
 }
 void test_network_nft(void) {
+    log_subscriptions();
+    rule_removal();
     object_echoes();
     tracking_lifetime();
     tracking_namespace_marks();
     native_namespace_admission();
     module_catalogue();
     control_queue();
+    ipset_batch();
     ipsets();
     conntrack_queries();
     native_mark_updates();
@@ -2143,9 +2614,14 @@ void test_network_nft(void) {
     program();
     fib_hook_validation();
     verdict_maps();
+    verdict_map_ports();
+    excluded_ports();
+    publication_families();
     interval_sets();
     policy_counters();
     reverse_policy();
+    shared_reply_policy();
+    chain_depth();
     nat_hook_order();
     native_fib_publication();
     local_output_publication();

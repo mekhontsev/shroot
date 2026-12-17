@@ -35,4 +35,5 @@ int md_network_profile_family(const struct md_network_profile *,unsigned,struct 
 unsigned md_network_profile_arguments(const struct md_network_profile *, char **);
 int md_network_profile_ipv4(const char *, uint32_t *);
 int md_network_profile_ip(const char *,struct md_ip_address *);
+int md_network_profile_nameserver(const char *,struct md_ip_address *);
 #endif

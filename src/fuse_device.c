@@ -54,7 +54,7 @@ static void *open_device(void *context,const struct md_control_opener *opener,in
 static int stat_device(void *context,struct stat *st) {
     (void)context;
     *st=(struct stat){.st_mode=S_IFCHR|0666,.st_nlink=1,.st_ino=229,
-        .st_dev=makedev(0,99),.st_rdev=makedev(10,229),.st_blksize=4096}; return 0;
+        .st_dev=makedev(0,99),.st_rdev=makedev(10,229),.st_blksize=getpagesize()}; return 0;
 }
 static int access_device(void *context,const struct md_identity *id,unsigned mode) {
     (void)context; (void)id; return mode&X_OK ? -EACCES : 0;
@@ -68,8 +68,7 @@ static int descriptor(void *context,int flags) {
 static long read_device(void *context,const struct md_control_actor *actor,void *data,size_t size,int64_t offset) {
     (void)offset; struct device *d=context;
     if (!d->connection) return -EBADF;
-    md_fuse_connection_reader(d->connection,actor ? actor->wakeup : NULL);
-    return md_fuse_connection_read(d->connection,data,size);
+    return md_fuse_connection_read(d->connection,data,size,md_control_read_waiter(actor));
 }
 static void read_commit(void *context,size_t size) {
     struct device *d=context;

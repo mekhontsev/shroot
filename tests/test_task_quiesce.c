@@ -39,6 +39,46 @@ static long trace(int op,pid_t pid,void *address,void *data) {
     ++resumes; resumed=pid; request=op; return 0;
 }
 static int stop(int signal,unsigned event) { return (int)(event<<16)|(signal<<8)|0x7f; }
+
+static void deferred_replay(struct md_task_quiesce *q,int count,int stride) {
+    enum { FIRST=100 };
+    const int child=FIRST+stride,replaced=FIRST+2*stride,last=FIRST+count-1;
+    const int initial=stop(SIGTRAP,PTRACE_EVENT_STOP),signal=stop(SIGUSR2,0);
+    int before=interrupts,continued=resumes,status;
+    for (int pid=FIRST;pid<=last;++pid) {
+        struct rusage usage={.ru_maxrss=pid};
+        assert(!md_task_quiesce_event(q,0,pid,pid==child ? initial : signal,&usage));
+    }
+    /* A second event must not hide an earlier one, even across release. */
+    assert(!md_task_quiesce_event(q,0,child,stop(SIGTRAP,PTRACE_EVENT_EXIT),NULL));
+    assert(!md_task_quiesce_event(q,0,replaced,stop(SIGUSR1,0),NULL));
+    assert(!md_task_quiesce_release(q));
+    for (int pid=last;pid>=FIRST;--pid) {
+        assert(!md_task_quiesce_contains(q,pid));
+        assert(md_task_quiesce_pending(q,pid,&status) && status==(pid==child ? initial : signal));
+        if (pid%2) assert(!md_task_quiesce_add(q,pid,0,PTRACE_CONT));
+    }
+    assert(!md_task_quiesce_stop(q) && md_task_quiesce_ready(q) && interrupts==before);
+    struct md_task_quiesce_stop boundary;
+    assert(!md_task_quiesce_borrow(q,replaced,&boundary));
+    assert(boundary.kind==MD_TASK_QUIESCE_EVENT && boundary.status==signal);
+    struct rusage final={.ru_maxrss=12345};
+    assert(!md_task_quiesce_terminal(q,replaced,SIGKILL,&final));
+    assert(!md_task_quiesce_release(q) && resumes==continued);
+    assert(md_task_quiesce_newborn(q,child)==MD_TASK_BIRTH_READY);
+    assert(md_task_quiesce_pending(q,child,&status) && status==stop(SIGTRAP,PTRACE_EVENT_EXIT));
+    assert(md_task_quiesce_newborn(q,child)==MD_TASK_BIRTH_EXIT);
+    assert(!md_task_quiesce_pending(q,child,NULL));
+    assert(md_task_quiesce_newborn(q,FIRST)==-EPROTO);
+    struct rusage usage;
+    for (int pid=FIRST;pid<=last;++pid) if (pid!=child && pid!=replaced) {
+        assert(md_task_quiesce_take(q,&status,&usage)==pid && status==signal && usage.ru_maxrss==pid);
+        assert(!md_task_quiesce_pending(q,pid,NULL));
+    }
+    assert(md_task_quiesce_take(q,&status,&usage)==replaced && status==SIGKILL && usage.ru_maxrss==final.ru_maxrss);
+    assert(!md_task_quiesce_pending(q,replaced,NULL) && !md_task_quiesce_take(q,&status,NULL));
+}
+
 int main(void) {
     struct md_task_quiesce *q=md_task_quiesce_new(trace); assert(q);
     assert(!md_task_quiesce_add(q,1,0,PTRACE_SYSCALL));
@@ -220,6 +260,9 @@ int main(void) {
         assert(!md_task_quiesce_release(q) && resumes==start+COUNT);
         assert(!md_task_quiesce_take(q,&status,NULL));
     }
+    deferred_replay(q,4,1);
+    deferred_replay(q,1024,257);
+    deferred_replay(q,4,1);
     md_task_quiesce_destroy(q);
     puts("PASS task quiescence: exact resume, deferred signals/rusage, nested replay, both birth orders and private helper ownership");
     return 0;

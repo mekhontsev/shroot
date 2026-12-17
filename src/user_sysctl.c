@@ -1,4 +1,5 @@
 #include "user_sysctl.h"
+#include "procfs_view.h"
 #include "guest_identity.h"
 #include "fs_mounts.h"
 #include "mount_policy.h"
@@ -7,9 +8,7 @@
 #include <limits.h>
 #include <linux/magic.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 
 struct user_sysctl {
@@ -30,7 +29,7 @@ static struct md_fs_anchor *origin(void *context) { return ((struct user_sysctl 
 static int metadata(void *context,struct stat *out) {
     struct user_sysctl *f=context;
     *out=(struct stat){.st_dev=UINT32_C(0xfffc0000),.st_ino=md_user_namespace_inode(f->space),
-        .st_mode=S_IFREG|0644,.st_nlink=1,.st_blksize=getpagesize(),
+        .st_mode=S_IFREG|0644,.st_nlink=1,.st_blksize=MD_PROC_INODE_BLKSIZE,
         .st_uid=md_user_namespace_into(f->space,0,0),.st_gid=md_user_namespace_into(f->space,1,0)};
     return 0;
 }
@@ -46,12 +45,7 @@ static long read_value(void *context,const struct md_control_actor *actor,void *
     (void)actor;
     struct user_sysctl *f=context;
     if (offset<0) return -EINVAL;
-    char text[32];
-    int count=snprintf(text,sizeof(text),"%u\n",md_user_namespace_limit(f->space,MD_USER_NAMESPACES));
-    if ((uint64_t)offset>=(unsigned)count) return 0;
-    size_t n=(size_t)count-(size_t)offset;
-    if (n>size) n=size;
-    memcpy(out,text+offset,n); return (long)n;
+    return md_sysctl_read_uint(md_user_namespace_limit(f->space,MD_USER_NAMESPACES),out,size,offset);
 }
 static long write_value(void *context,const struct md_control_actor *actor,const void *data,size_t size,int64_t offset) {
     struct user_sysctl *f=context;

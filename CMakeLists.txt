@@ -63,7 +63,8 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(test_client_worker PRIVATE -std=c17 -Wall -Wextra -Werror -UNDEBUG)
     set_target_properties(test_client_worker PROPERTIES OUTPUT_NAME libshroot_guest_image.so
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/client-fixture")
-    add_test(NAME client COMMAND test_client "${CMAKE_CURRENT_BINARY_DIR}/client-fixture")
+    add_dependencies(test_client test_client_worker shroot-cli)
+    add_test(NAME client COMMAND test_client "$<TARGET_FILE_DIR:test_client_worker>" "$<TARGET_FILE:shroot-cli>")
 endif()
 if(NOT SHROOT_BUILD_RUNTIME)
     include(cmake/Bundle.cmake)
@@ -105,8 +106,9 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(identity ${src}/guest_identity.c ${src}/process_access.c ${src}/user_namespace.c ${src}/namespace_identity.c ${src}/pid_namespace.c ${src}/process_limits.c ${src}/process_oom.c ${src}/task_status.c)
 set(raw ${src}/raw.c ${src}/memory.c ${src}/raw.S)
 set(wire ${src}/fs_wire.c ${src}/fd_inbox.c ${src}/event_wait.c)
-add_library(guest-raw STATIC ${raw} ${src}/host_file.c ${src}/fd_cleanup.c)
-set_source_files_properties(${src}/host_file.c ${src}/fd_cleanup.c PROPERTIES
+set(host_files ${src}/descriptor_path.c ${src}/host_file.c ${src}/fd_cleanup.c ${src}/process_signals.c)
+add_library(guest-raw STATIC ${raw} ${host_files})
+set_source_files_properties(${host_files} PROPERTIES
     COMPILE_OPTIONS "-ffreestanding;-fno-builtin;-fno-stack-protector;-mgeneral-regs-only")
 target_compile_definitions(guest-raw PRIVATE MD_NO_START MD_USE_LIBC)
 target_compile_options(guest-raw PRIVATE -O2 -Wall -Wextra -Werror ${shroot_archive_code})
@@ -130,10 +132,10 @@ target_compile_options(guest-interruptible PRIVATE -std=c17 -O2 -Wall -Wextra -W
 set(fifo_descriptions ${src}/fifo_description.c ${src}/fifo_readiness.c)
 set(pty_descriptions ${src}/pty_events.c)
 set(origins ${src}/fs_anchor.c ${src}/fs_origin_transfer.c ${src}/inode_lifetime.c ${src}/inode_custody.c ${src}/sealed_manifest.c ${src}/ipc_scope.c ${src}/mount_policy.c ${src}/mount_graph.c ${src}/resource_order.c ${src}/ofd_order.c ${src}/fd_origins.c ${src}/fd_channel.c ${src}/fd_mutation.c ${src}/fd_delivery.c ${src}/fd_table_observation.c ${src}/fd_return.c ${src}/fd_exchange.c ${src}/received_fds.c ${src}/fd_messages.c ${src}/task_descriptor.c ${src}/task_lifetime.c)
-list(APPEND origins ${src}/native_mounts.c ${src}/devpts_view.c ${src}/cgroup.c ${src}/cgroup_resources.c ${src}/cgroup_program.c ${src}/bpf_map.c ${src}/bpf_handle.c ${src}/sysfs_view.c ${src}/network_namespace.c ${src}/socket_filter.c ${src}/network_model.c ${src}/network_route.c ${src}/network_message.c ${src}/network_generic.c ${src}/network_endpoint.c ${src}/network_sysctl.c ${src}/network_proc.c
-    ${src}/ipc_namespace.c ${src}/mqueue_view.c ${src}/landlock_policy.c ${src}/landlock_file.c
-    ${src}/mount_stream.c ${src}/mount_pin.c ${src}/mount_propagation.c ${src}/temporary_directory.c ${src}/private_tree.c ${src}/fs_bind_tmpfile.c
-    ${src}/provider_tree.c ${src}/host_fs_view.c ${src}/device_events.c ${src}/identity_snapshot.c ${src}/proc_sysctl.c ${src}/user_sysctl.c ${src}/proc_static.c ${src}/kernel_policy.c ${src}/uts_namespace.c ${src}/control_event.c)
+list(APPEND origins ${src}/native_mounts.c ${src}/devpts_view.c ${src}/cgroup.c ${src}/cgroup_resources.c ${src}/cgroup_program.c ${src}/bpf_map.c ${src}/sysfs_view.c ${src}/network_namespace.c ${src}/socket_filter.c ${src}/network_model.c ${src}/network_route.c ${src}/network_message.c ${src}/network_generic.c ${src}/network_endpoint.c ${src}/network_sysctl.c ${src}/network_proc.c
+    ${src}/packet_carrier.c ${src}/ipc_namespace.c ${src}/mqueue_view.c ${src}/landlock_policy.c
+    ${src}/mount_stream.c ${src}/mount_pin.c ${src}/mount_propagation.c ${src}/parcel_rights.c ${src}/temporary_directory.c ${src}/private_tree.c ${src}/private_stage.c ${src}/fs_bind_tmpfile.c
+    ${src}/provider_tree.c ${src}/host_fs_view.c ${src}/device_events.c ${src}/identity_snapshot.c ${src}/sysctl_value.c ${src}/proc_sysctl.c ${src}/user_sysctl.c ${src}/proc_static.c ${src}/kernel_policy.c ${src}/uts_namespace.c ${src}/control_event.c)
 list(APPEND origins ${fifo_descriptions} ${src}/descriptor_inode.c ${src}/fd_native_pin.c ${src}/network_ethernet.c ${src}/network_raw6.c ${src}/network_raw4.c ${src}/network_nexthop.c ${src}/network_autoconf.c ${src}/network_multicast.c ${src}/network_link.c ${src}/network_tc.c)
 list(APPEND origins ${pty_descriptions} ${src}/proc_file.c ${src}/proc_namespace.c ${src}/procfs_policy.c)
 list(APPEND origins ${src}/device_tree.c ${src}/kmsg_device.c ${src}/fuse_device.c ${src}/fuse_transport.c ${src}/fuse_session.c)
@@ -146,14 +148,16 @@ list(APPEND origins ${src}/network_tun.c ${src}/network_virtio.c ${src}/network_
 list(APPEND origins ${src}/network_neighbor.c ${src}/network_vxlan.c)
 set(mounts ${src}/fs_mounts.c ${src}/fs_mount_path.c ${src}/fs_mount_operations.c ${src}/fs_mount_table.c ${src}/fs_mount_change.c ${src}/fs_mount_lifecycle.c ${src}/fs_temporary.c ${src}/fs_overlay.c ${src}/fs_storage.c)
 list(APPEND mounts ${src}/binfmt.c ${src}/binfmt_rule.c ${src}/proc_paths.c ${src}/procfs_view.c ${src}/proc_fdinfo.c ${src}/fs_proc.c ${src}/fs_cgroup.c ${src}/fs_bpf.c ${src}/fs_sysfs.c ${src}/fs_mqueue.c ${src}/fs_mount_file.c ${src}/mount_source.c ${src}/fs_context.c
-    ${src}/fs_landlock.c ${src}/fs_provider.c ${src}/fs_control.c ${src}/fs_mount_propagation.c)
-set(inodes ${src}/inode_store.c ${src}/inode_db.c ${src}/inode_schema.c ${src}/inode_super.c ${src}/inode_cache.c ${src}/inode_events.c ${src}/inode_watch.c ${src}/watch_queue.c ${src}/watch_source.c ${src}/inode_path.c ${src}/inode_path_cache.c
-    ${src}/inode_directory.c ${src}/inode_import.c ${src}/inode_socket.c ${src}/inode_backing.c ${src}/storage_paths.c ${src}/inode_snapshot.c ${src}/inode_view.c ${src}/inode_maintenance.c ${src}/inode_fifo.c ${src}/inode_channel.c ${src}/file_open.c
+    ${src}/fs_landlock.c ${src}/fs_provider.c ${src}/fs_control.c ${src}/fs_handle.c ${src}/fs_mount_propagation.c)
+set(inodes ${src}/inode_store.c ${src}/inode_db.c ${src}/inode_schema.c ${src}/inode_super.c ${src}/inode_cache.c
+    ${src}/inode_events.c ${src}/inode_watch.c ${src}/watch_queue.c ${src}/watch_source.c
+    ${src}/inode_path.c ${src}/inode_path_cache.c ${src}/inode_observation.c
+    ${src}/inode_directory.c ${src}/inode_import.c ${src}/inode_socket.c ${src}/inode_backing.c ${src}/inode_volume.c ${src}/storage_paths.c ${src}/inode_snapshot.c ${src}/inode_view.c ${src}/inode_maintenance.c ${src}/inode_fifo.c ${src}/inode_channel.c ${src}/file_open.c
     ${identity} ${src}/task_registry.c ${src}/task_status.c ${src}/guest_domain.c ${src}/host_open.c ${src}/mount_namespace.c ${origins} ${src}/inode_metadata.c ${src}/inode_xattr.c ${src}/inode_capability.c ${src}/inode_acl.c ${src}/posix_acl.c
     ${src}/inode_overlay_policy.c ${src}/inode_landlock.c ${src}/inode_transient.c ${src}/inode_overlay.c ${src}/inode_overlay_write.c
     ${src}/inode_overlay_native.c)
 list(APPEND inodes ${src}/inode_reserve.c ${src}/inode_durability.c ${src}/inode_publication.c ${src}/inode_native.c ${src}/inode_leaf.c)
-set(namespace_engine ${src}/fs_engine.c ${src}/fs_native.c ${src}/host_open.c ${src}/fs_xattr.c ${src}/fs_operation.c ${src}/task_status.c ${src}/ipc_credentials.c ${src}/ipc_peer.c)
+set(namespace_engine ${src}/fs_engine.c ${src}/fs_native.c ${src}/host_open.c ${src}/fs_xattr.c ${src}/fs_operation.c ${src}/task_status.c ${src}/ipc_credentials.c)
 list(APPEND namespace_engine ${src}/fs_devices.c ${src}/full_device.c ${src}/fs_continuation.c ${src}/readonly_file.c ${src}/fd_filesystem.c)
 list(APPEND namespace_engine ${src}/fs_render.c)
 list(APPEND namespace_engine ${src}/fuse_view.c ${src}/fuse_peer.c ${src}/fuse_file.c ${src}/fuse_xattr.c ${src}/fuse_image.c ${src}/fuse_mapping.c ${src}/fuse_snapshot.c)
@@ -162,6 +166,9 @@ list(APPEND namespace_engine ${src}/shm_bridge.c ${src}/ipc_namespace_memory.c $
 set(ipc ${src}/sysv_ipc.c ${src}/sysv_ipc_db.c ${src}/sysv_sem.c ${src}/sysv_msg.c ${src}/sysv_ipc_transport.c ${src}/ipc_storage.c ${src}/ipc_database.c ${src}/ipc_permissions.c)
 set(capsules ${src}/ipc_capsule.c ${src}/fd_bundle.c ${src}/ipc_received.c ${src}/descriptor_parcel.c)
 
+function(guest_compile name code)
+    target_compile_options(${name} PRIVATE -std=c17 -O2 -Wall -Wextra -Werror ${code} -fno-builtin)
+endfunction()
 function(guest_executable name)
     cmake_parse_arguments(guest "HOST_LIBC" "" "" ${ARGN})
     set(code ${shroot_native_code})
@@ -174,7 +181,7 @@ function(guest_executable name)
     endif()
     add_executable(${name} ${guest_UNPARSED_ARGUMENTS})
     set_target_properties(${name} PROPERTIES OUTPUT_NAME libshroot_guest_${name}.so)
-    target_compile_options(${name} PRIVATE -std=c17 -O2 -Wall -Wextra -Werror ${code} -fno-builtin)
+    guest_compile(${name} "${code}")
     target_link_options(${name} PRIVATE ${link} -Wl,-z,noexecstack
         -Wl,-z,relro,-z,now -Wl,-z,max-page-size=16384)
     target_link_libraries(${name} PRIVATE guest-parcels guest-objects guest-svc guest-interruptible guest-seccomp Threads::Threads)
@@ -202,7 +209,7 @@ endfunction()
 guest_executable(bootstrap ${src}/bootstrap.c ${src}/elf.c ${src}/exec.c ${src}/command.c ${src}/command_image.c
     ${src}/interception.c ${src}/interception_entry.S ${src}/buffer_admission.S ${src}/checkpoint_entry.S ${src}/clone_call.c ${src}/fd_client.c ${src}/watch_calls.c ${src}/fd_filter.c ${src}/shm_calls.c ${src}/ipc_calls.c ${src}/pid_filter.c ${src}/pid_calls.c ${src}/terminal_calls.c
     ${src}/file_calls.c ${src}/fs.c ${src}/proc_paths.c ${src}/proc_image.c ${src}/proc_control.c ${src}/program_files.c ${src}/task_status.c
-    ${src}/namespace.c ${src}/namespace_proc.c ${src}/namespace_mount.c ${src}/namespace_mount_fd.c ${src}/namespace_bpf.c ${src}/namespace_landlock.c ${src}/socket_calls.c ${src}/socket_namespace.c ${src}/socket_identity.c ${src}/socket_ancillary.c ${src}/socket_routes.c ${src}/fd_metadata.c
+    ${src}/namespace.c ${src}/namespace_proc.c ${src}/namespace_mount.c ${src}/namespace_mount_fd.c ${src}/namespace_bpf.c ${src}/namespace_landlock.c ${src}/socket_calls.c ${src}/socket_namespace.c ${src}/socket_identity.c ${src}/socket_ancillary.c ${src}/socket_routes.c
     ${src}/task_receive.c ${src}/fs_client.c ${src}/fs_buffer_client.c ${src}/adapter_buffer.c ${src}/file_open.c ${wire} ${src}/raw.c ${src}/raw.S)
 target_sources(bootstrap PRIVATE ${src}/guest_execution.c ${src}/guest_fd_range.c ${src}/guest_transfer.c ${src}/identity_transfer.c ${src}/signal_calls.c ${src}/descriptor_calls.c ${src}/epoll_calls.c ${src}/descriptor_capture.c ${src}/freestanding_memory.c)
 target_sources(bootstrap PRIVATE ${src}/host_open.c ${src}/fd_cleanup.c)
@@ -220,13 +227,13 @@ target_sources(bootstrap PRIVATE ${src}/bootstrap_relocate.c)
 set_property(TARGET bootstrap PROPERTY LINK_OPTIONS -static-pie -nostdlib
     -Wl,-z,defs -Wl,-z,noexecstack -Wl,-z,max-page-size=16384)
 
-guest_executable(supervisor ${src}/supervisor.c ${src}/arguments.c ${src}/task_resources.c ${src}/launch_registry.c ${src}/launch_peer.c ${src}/process_owner.c ${src}/interception_memory.c ${src}/interception_buffers.c ${src}/guest_domain.c
+guest_executable(supervisor ${src}/supervisor.c ${src}/arguments.c ${src}/task_resources.c ${src}/launch_registry.c ${src}/process_owner.c ${src}/interception_memory.c ${src}/interception_buffers.c ${src}/guest_domain.c
     ${src}/mount_copy_service.c ${src}/uts_namespace.c ${src}/ipc_namespace_services.c
     ${src}/fd_selector.c ${src}/sysv_shm.c ${src}/guest_debugger.c ${src}/process_image_view.c ${src}/fd_install.c ${src}/pid_descriptor.c
     ${src}/task_helper.c ${src}/task_quiesce.c ${src}/private_memory.c ${src}/mapping_observation.c ${src}/memory_replace.c ${src}/fd_capture.c ${src}/ipc_io_host.c ${src}/ipc_io_job.c ${src}/network_io.c
     ${ipc}
     ${identity} ${src}/guest_accounts.c ${src}/elf_admission.c ${src}/elf.c ${src}/fs_client.c ${wire} ${raw}
-    ${src}/fs_worker.c ${src}/fs_service.c ${src}/ipc_peer_service.c ${src}/ipc_origins.c ${src}/fs_buffer_service.c ${src}/file_open_job.c ${src}/file_snapshot.c ${src}/command_image.c ${src}/exec_prepare.c ${namespace_engine} ${src}/image_catalogue.c ${inodes} ${mounts}
+    ${src}/fs_worker.c ${src}/fs_service.c ${src}/ipc_origins.c ${src}/fs_buffer_service.c ${src}/file_open_job.c ${src}/file_snapshot.c ${src}/command_image.c ${src}/exec_prepare.c ${namespace_engine} ${src}/image_catalogue.c ${inodes} ${mounts}
     ${src}/namespace_broker.c ${src}/entry_wakeup.c ${src}/notification_result.c ${src}/watch_broker.c ${src}/proc_paths.c)
 target_compile_definitions(supervisor PRIVATE MD_NO_START MD_USE_LIBC)
 set(supervisor_owners
@@ -256,7 +263,7 @@ target_link_libraries(supervisor PRIVATE guest-database guest-sha256 m)
 
 guest_executable(run ${src}/namespace_run.c ${src}/process_owner.c ${src}/launch_environment.c ${src}/socket_routes.c ${src}/network_profile.c ${src}/event_wait.c ${raw})
 guest_freestanding(run)
-target_sources(run PRIVATE ${src}/arguments.c ${src}/freestanding_memory.c)
+target_sources(run PRIVATE ${src}/arguments.c ${src}/freestanding_memory.c ${src}/shm_residency.c ${src}/fs_wire.c)
 
 
 guest_executable(service ${src}/service_main.c ${src}/process_owner.c ${src}/fs_service.c ${namespace_engine} ${src}/image_catalogue.c
@@ -269,8 +276,8 @@ include(cmake/ImageHttp.cmake)
 add_library(shroot-image-http STATIC ${src}/image_http.c)
 target_compile_options(shroot-image-http PRIVATE -std=c17 -O2 -Wall -Wextra -Werror)
 target_compile_definitions(shroot-image-http PRIVATE SHROOT_VERSION="${SHROOT_VERSION}")
-target_link_libraries(shroot-image-http PRIVATE CURL::libcurl_static)
-guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/process_owner.c ${src}/image_io.c ${src}/image_json.c ${src}/launch_registry.c ${src}/image_launches.c ${src}/image_applications.c ${src}/image_files.c
+target_link_libraries(shroot-image-http PRIVATE CURL::libcurl_static guest-sha256)
+guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/arguments.c ${src}/process_owner.c ${src}/image_io.c ${src}/image_json.c ${src}/launch_registry.c ${src}/image_launches.c ${src}/image_applications.c ${src}/image_files.c
     ${src}/image_presentation.c ${src}/image_tar_reader.c
     ${src}/image_import.c ${src}/image_library.c ${src}/image_library_gc.c ${src}/image_registry.c ${src}/image_oci.c ${src}/image_oci_archive.c ${src}/image_layer.c ${src}/image_pool.c ${src}/image_backup.c ${src}/image_maintenance.c ${src}/image_relocate.c
     ${src}/image_acl.c ${src}/image_publish.c ${src}/image_launch.c ${src}/image_prepare.c ${src}/image_export.c ${src}/guest_accounts.c ${src}/socket_routes.c ${inodes}
@@ -307,12 +314,13 @@ endforeach()
 
 if(SHROOT_BUILD_TESTS)
     add_subdirectory(tests/lwip_audit)
+    include(tests/StoreFixtures.cmake)
     add_test(NAME digest_symbols COMMAND "${CMAKE_COMMAND}" -DNM=${CMAKE_NM}
         -DARCHIVE=$<TARGET_FILE:guest-sha256> -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AuditDigest.cmake")
     guest_executable(test_image_registry tests/test_image_registry.c ${src}/image_registry.c
-        ${src}/image_io.c ${src}/image_json.c ${src}/image_oci.c)
+        ${src}/image_io.c ${src}/image_json.c ${src}/image_oci.c ${src}/image_tar_reader.c ${src}/private_tree.c)
     target_compile_options(test_image_registry PRIVATE -iquote ${src} -UNDEBUG)
-    target_link_libraries(test_image_registry PRIVATE guest-database guest-sha256 archive_static shroot-image-http m)
+    target_link_libraries(test_image_registry PRIVATE guest-database guest-sha256 archive_static liblzma shroot-image-http m)
     add_test(NAME image_registry COMMAND test_image_registry)
     guest_executable(test_database tests/test_storage_provider.c tests/test_storage_database.c ${src}/private_tree.c)
     target_include_directories(test_database PRIVATE ${src})
@@ -374,8 +382,7 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(supervisor_state tests/test_supervisor_state.c ${src}/buffer_admission.S ${supervisor_state_sources})
     target_sources(supervisor_state PRIVATE tests/test_seccomp_notify.c)
     target_compile_definitions(supervisor_state PRIVATE MD_NO_START MD_USE_LIBC)
-    guest_host_policy(supervisor_state)
-    target_compile_options(supervisor_state PRIVATE -iquote ${src} -UNDEBUG)
+    guest_host_fixture(supervisor_state)
     target_link_libraries(supervisor_state PRIVATE guest-database guest-sha256 m)
     target_link_options(supervisor_state PRIVATE -Wl,--wrap=md_fs_buffer_adopt
         -Wl,--wrap=md_task_wait_ready -Wl,--wrap=md_debugger_active
@@ -402,14 +409,18 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(test_svc_mapping tests/test_svc_mapping.c)
     target_compile_options(test_svc_mapping PRIVATE -UNDEBUG)
     guest_executable(fuse_transport tests/test_fuse_transport.c
-        ${src}/fuse_transport.c ${src}/resource_order.c)
+        ${src}/fuse_transport.c ${src}/fuse_peer.c ${src}/resource_order.c)
     target_compile_options(fuse_transport PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_socket_routes tests/test_socket_routes.c ${src}/socket_routes.c ${raw})
+    guest_executable(host_sockets tests/test_host_sockets.c)
+    guest_executable(test_paths tests/test_paths.c ${src}/fs.c ${src}/proc_paths.c ${src}/file_open.c ${raw})
+    target_compile_definitions(test_paths PRIVATE MD_NO_START MD_USE_LIBC)
+    target_compile_options(test_paths PRIVATE -iquote ${src} -UNDEBUG)
     target_compile_definitions(test_socket_routes PRIVATE MD_NO_START MD_USE_LIBC)
     target_compile_options(test_socket_routes PRIVATE -iquote ${src} -UNDEBUG)
-    guest_executable(test_image_arguments tests/test_image_arguments.c ${src}/image_json.c)
+    guest_executable(test_image_arguments tests/test_image_arguments.c ${src}/image_json.c ${src}/image_io.c)
     target_compile_options(test_image_arguments PRIVATE -iquote ${src} -UNDEBUG)
-    target_link_libraries(test_image_arguments PRIVATE guest-database)
+    target_link_libraries(test_image_arguments PRIVATE guest-database guest-sha256)
     guest_executable(test_argument_vector tests/test_argument_vector.c ${src}/arguments.c ${raw})
     target_compile_definitions(test_argument_vector PRIVATE MD_NO_START MD_USE_LIBC)
     target_compile_options(test_argument_vector PRIVATE -iquote ${src} -UNDEBUG)
@@ -427,6 +438,9 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(wait_guest PRIVATE -UNDEBUG)
     guest_executable(test_process_limits tests/test_process_limits.c ${src}/process_owner.c ${src}/event_wait.c ${identity})
     target_compile_options(test_process_limits PRIVATE -iquote ${src} -UNDEBUG)
+    guest_executable(test_task_status tests/test_task_status.c ${src}/task_status.c)
+    target_compile_options(test_task_status PRIVATE -iquote ${src} -UNDEBUG)
+    target_link_options(test_task_status PRIVATE -Wl,--wrap=md_raw)
     guest_executable(test_guardian tests/test_guardian.c ${src}/process_owner.c ${src}/event_wait.c)
     target_compile_options(test_guardian PRIVATE -iquote ${src} -UNDEBUG)
     target_link_options(test_guardian PRIVATE -Wl,--wrap=md_event_wait)
@@ -440,9 +454,8 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(readiness_guest PRIVATE -UNDEBUG)
     guest_executable(notify_guest tests/test_notify_guest.c)
     target_compile_options(notify_guest PRIVATE -UNDEBUG)
-    guest_executable(event_signal tests/test_event_signal.c)
+    guest_executable(event_signal tests/test_event_signal.c ${src}/event_wait.c)
     target_compile_options(event_signal PRIVATE -iquote ${src} -UNDEBUG)
-    target_link_options(event_signal PRIVATE -Wl,--wrap=read -Wl,--wrap=write)
     guest_executable(file_metadata tests/test_file_metadata.c)
     target_compile_options(file_metadata PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(pending tests/test_pending.c ${src}/pending.c)
@@ -476,11 +489,10 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(clone3_guest PRIVATE -UNDEBUG)
     guest_executable(kernel_baseline tests/test_kernel_baseline.c tests/kernel_profile.c ${src}/task_descriptor.c ${src}/task_lifetime.c ${src}/fd_filesystem.c)
     target_compile_options(kernel_baseline PRIVATE -iquote ${src} -UNDEBUG)
-    guest_executable(test_task_resources tests/test_task_resources.c tests/test_fd_origins.c tests/test_task_receive.c tests/test_ofd_order.c ${src}/task_registry.c ${src}/task_status.c
-        ${src}/task_resources.c ${src}/uts_namespace.c ${src}/ipc_namespace_services.c ${src}/sysv_shm.c ${src}/guest_domain.c ${src}/host_open.c ${src}/mount_namespace.c ${origins} ${identity} ${ipc}
-        ${src}/task_receive.c ${src}/event_wait.c ${src}/process_owner.c ${raw})
-    target_compile_definitions(test_task_resources PRIVATE MD_NO_START MD_USE_LIBC)
-    target_sources(test_task_resources PRIVATE tests/test_user_namespace.c ${src}/fd_selector.c)
+    store_fixture(test_task_resources fixture-descriptors tests/test_task_resources.c tests/test_fd_origins.c
+        tests/test_task_receive.c tests/test_ofd_order.c ${src}/task_resources.c ${src}/ipc_namespace_services.c
+        ${src}/sysv_shm.c ${ipc} ${src}/task_receive.c ${src}/event_wait.c ${src}/process_owner.c)
+    target_sources(test_task_resources PRIVATE tests/test_resource_allocation.c tests/test_user_namespace.c ${src}/fd_selector.c)
     target_sources(test_task_resources PRIVATE tests/test_control_poll.c tests/test_epoll_owner.c tests/test_fd_admission.c ${src}/control_epoll.c ${src}/fd_admission.c)
     target_sources(test_task_resources PRIVATE tests/test_fd_admission_live.c ${src}/task_call.c ${src}/task_filter.c ${src}/task_quiesce.c ${src}/task_birth.c ${src}/fd_filter_program.c)
     target_sources(test_task_resources PRIVATE tests/test_task_mapping.c ${src}/task_mapping.c)
@@ -491,12 +503,14 @@ if(SHROOT_BUILD_TESTS)
     target_sources(test_task_resources PRIVATE tests/test_network_launch.c tests/test_network_loopback.c)
     target_sources(test_task_resources PRIVATE tests/test_network_ipv6.c)
     target_sources(test_task_resources PRIVATE tests/test_network_tun.c)
-    target_compile_options(test_task_resources PRIVATE -iquote ${src} -UNDEBUG)
-    target_sources(test_task_resources PRIVATE tests/test_ipc_database.c tests/test_storage_database.c)
+    target_sources(test_task_resources PRIVATE tests/test_ipc_database.c tests/test_storage_database.c ${src}/shm_residency.c)
     target_sources(test_task_resources PRIVATE tests/test_shm_bridge.c ${src}/shm_bridge.c ${src}/ipc_namespace_memory.c)
-    target_link_libraries(test_task_resources PRIVATE guest-database m)
     target_link_options(test_task_resources PRIVATE -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=getrandom -Wl,--wrap=md_inet_bind -Wl,--wrap=socket)
-    target_link_options(test_task_resources PRIVATE -Wl,--wrap=md_network_lifetime_now)
+    target_link_options(test_task_resources PRIVATE -Wl,--wrap=md_network_lifetime_now -Wl,--wrap=timerfd_settime)
+    foreach(target IN ITEMS event_signal control_event test_task_resources)
+        target_sources(${target} PRIVATE tests/test_interrupt_io.c)
+        target_link_options(${target} PRIVATE -Wl,--wrap=read -Wl,--wrap=write)
+    endforeach()
     guest_executable(resource_guest tests/test_resource_guest.c tests/test_mount_namespace_guest.c tests/test_mount_flags_guest.c tests/test_uts_namespace_guest.c tests/test_ipc_namespace_guest.c tests/test_user_namespace_guest.c)
     target_compile_options(resource_guest PRIVATE -iquote ${src} -UNDEBUG)
     target_sources(resource_guest PRIVATE tests/test_tmpfs_guest.c tests/test_namespace_handles_guest.c tests/test_overlay_guest.c)
@@ -516,42 +530,42 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(test_open_job tests/test_open_job.c ${src}/fifo_readiness.c ${src}/file_open_job.c ${src}/file_open.c ${wire} ${raw})
     target_compile_definitions(test_open_job PRIVATE MD_NO_START MD_USE_LIBC)
     target_compile_options(test_open_job PRIVATE -iquote ${src} -UNDEBUG)
-    target_link_options(test_open_job PRIVATE -Wl,--wrap=fork)
+    target_link_options(test_open_job PRIVATE -Wl,--wrap=fork,--wrap=md_fs_send,--wrap=md_fs_receive)
     guest_executable(fd_lifecycle tests/test_fd_lifecycle.c tests/test_fd_lifecycle.S)
     target_compile_options(fd_lifecycle PRIVATE -UNDEBUG)
     guest_executable(mapping_task tests/test_mapping_task.c ${src}/mapping_observation.c)
     target_compile_options(mapping_task PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_mapping_reader tests/test_mapping_reader.c ${src}/mapping_observation.c)
     target_compile_options(test_mapping_reader PRIVATE -iquote ${src} -UNDEBUG)
-    guest_executable(test_task_memory tests/test_task_memory.c)
+    guest_executable(test_task_memory tests/test_task_memory.c ${src}/process_image_view.c)
     target_compile_options(test_task_memory PRIVATE -iquote ${src} -UNDEBUG)
     target_link_options(test_task_memory PRIVATE -Wl,--wrap=process_vm_readv)
     guest_executable(test_received_fds tests/test_received_fds.c ${src}/received_fds.c)
     target_compile_options(test_received_fds PRIVATE -iquote ${src} -UNDEBUG)
     target_link_options(test_received_fds PRIVATE -Wl,--wrap=calloc -Wl,--wrap=realloc)
-    guest_executable(test_netlink_attributes tests/test_netlink_attributes.c)
+    guest_executable(test_netlink_attributes tests/test_netlink_attributes.c
+        ${src}/network_message.c ${src}/network_generic.c)
     target_compile_options(test_netlink_attributes PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_directory_record tests/test_directory_record.c)
     target_compile_options(test_directory_record PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(pidfd_table tests/test_pidfd_table.c)
-    target_compile_options(pidfd_table PRIVATE -UNDEBUG)
-    guest_executable(fd_observation tests/test_fd_observation.c ${origins} ${src}/mount_namespace.c ${identity})
+    target_compile_options(pidfd_table PRIVATE -iquote ${src} -UNDEBUG)
+    store_fixture(fd_observation fixture-descriptors tests/test_fd_observation.c)
     guest_executable(test_fd_range tests/test_fd_range.c ${src}/fd_table_observation.c ${src}/task_descriptor.c ${src}/task_status.c ${src}/guest_fd_range.c)
     target_compile_options(test_fd_range PRIVATE -iquote ${src} -UNDEBUG)
     target_link_options(test_fd_range PRIVATE -Wl,--wrap=md_raw)
+    guest_executable(test_pair_receipt tests/test_pair_receipt.c ${src}/descriptor_calls.c ${src}/socket_calls.c)
+    target_compile_options(test_pair_receipt PRIVATE -iquote ${src} -UNDEBUG -ffunction-sections -fdata-sections)
+    target_link_options(test_pair_receipt PRIVATE -Wl,--gc-sections)
     guest_executable(test_fd_inbox tests/test_fd_inbox.c ${src}/fd_inbox_client.c)
     target_compile_options(test_fd_inbox PRIVATE -iquote ${src} -UNDEBUG)
     target_link_options(test_fd_inbox PRIVATE -Wl,--wrap=md_raw)
-    target_compile_options(fd_observation PRIVATE -iquote ${src} -UNDEBUG)
-    target_link_libraries(fd_observation PRIVATE guest-database m)
-    guest_executable(task_helper_fd tests/test_task_helper_fd.c ${src}/task_helper.c ${src}/task_quiesce.c ${src}/task_checkpoint.c ${src}/task_wait.c
+    store_fixture(task_helper_fd fixture-descriptors tests/test_task_helper_fd.c ${src}/task_helper.c ${src}/task_quiesce.c ${src}/task_checkpoint.c ${src}/task_wait.c
         ${src}/fd_inbox_client.c ${src}/buffer_admission.S
         ${src}/task_call.c ${src}/task_birth.c
-        ${src}/mapping_observation.c ${src}/interception_memory.c ${src}/interception_buffers.c ${src}/proc_paths.c
-        ${origins} ${src}/mount_namespace.c ${identity} ${raw})
-    target_compile_options(task_helper_fd PRIVATE -iquote ${src} -UNDEBUG)
-    target_compile_definitions(task_helper_fd PRIVATE MD_NO_START MD_USE_LIBC)
-    target_link_libraries(task_helper_fd PRIVATE guest-database m)
+        ${src}/mapping_observation.c ${src}/interception_memory.c ${src}/interception_buffers.c ${src}/proc_paths.c)
+    guest_executable(test_adapter_buffer tests/test_adapter_buffer.c ${src}/adapter_buffer.c)
+    target_compile_options(test_adapter_buffer PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_interception_memory tests/test_interception_memory.c ${src}/interception_memory.c ${src}/interception_buffers.c ${src}/resource_order.c)
     target_compile_options(test_interception_memory PRIVATE -iquote ${src} -UNDEBUG)
     target_link_options(test_interception_memory PRIVATE -Wl,--wrap=malloc)
@@ -559,13 +573,10 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(test_interception_buffers PRIVATE -iquote ${src} -UNDEBUG)
     target_link_libraries(test_interception_buffers PRIVATE guest-parcels)
     target_link_options(test_interception_buffers PRIVATE -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=realloc)
-    guest_executable(fs_dispatch tests/test_fs_dispatch.c tests/test_ipc_peer_worker.c tests/test_namespace_broker.c tests/test_fd_lifecycle.S
+    store_fixture(fs_dispatch fixture-namespace tests/test_fs_dispatch.c tests/test_ipc_peer_worker.c tests/test_namespace_broker.c tests/test_fd_lifecycle.S
         ${src}/namespace_broker.c ${src}/entry_wakeup.c ${src}/notification_result.c ${src}/watch_broker.c ${src}/fd_install.c
-        ${src}/interception_buffers.c ${src}/fs_buffer_service.c ${src}/file_open_job.c ${src}/task_wait.c ${src}/file_snapshot.c ${src}/command_image.c ${src}/exec_prepare.c ${src}/proc_paths.c
-        ${src}/fs_worker.c ${src}/fs_service.c ${src}/ipc_peer_service.c ${src}/ipc_origins.c ${src}/launch_registry.c ${src}/launch_peer.c ${namespace_engine} ${mounts} ${inodes}
-        ${src}/image_catalogue.c ${src}/elf_admission.c ${src}/elf.c ${src}/fs_client.c ${wire} ${raw})
-    target_compile_definitions(fs_dispatch PRIVATE MD_NO_START MD_USE_LIBC)
-    target_compile_options(fs_dispatch PRIVATE -iquote ${src} -UNDEBUG)
+        ${src}/interception_buffers.c ${src}/fs_buffer_service.c ${src}/file_open_job.c ${src}/task_wait.c ${src}/file_snapshot.c ${src}/command_image.c ${src}/exec_prepare.c
+        ${src}/fs_worker.c ${src}/fs_service.c ${src}/ipc_peer_service.c ${src}/ipc_peer.c ${src}/ipc_origins.c)
     target_sources(fs_dispatch PRIVATE ${capsules})
     target_sources(fs_dispatch PRIVATE ${src}/control_epoll.c)
     target_sources(fs_dispatch PRIVATE ${src}/input_session.c ${src}/input_devices.c ${src}/input_uinput.c)
@@ -576,36 +587,22 @@ if(SHROOT_BUILD_TESTS)
     target_sources(fs_dispatch PRIVATE tests/test_provider_directory.c)
     target_link_options(fs_dispatch PRIVATE -Wl,--wrap=readdir -Wl,--wrap=mknodat)
     target_sources(fs_dispatch PRIVATE tests/test_fuse_filesystem.c)
-    target_sources(fs_dispatch PRIVATE tests/test_watch_source.c)
     target_sources(fs_dispatch PRIVATE tests/test_notification_result.c)
     target_sources(fs_dispatch PRIVATE tests/test_broker_identity.c)
     target_link_options(fs_dispatch PRIVATE -Wl,--wrap=realloc)
     target_sources(fs_dispatch PRIVATE tests/test_mount_copy_service.c ${src}/mount_copy_service.c
         tests/test_fs_deferred.c)
-    target_link_libraries(fs_dispatch PRIVATE guest-database guest-sha256 m)
     target_link_options(fs_dispatch PRIVATE -Wl,--wrap=calloc -Wl,--wrap=flock -Wl,--wrap=md_fs_send_fds -Wl,--wrap=md_received_fds_annotate -Wl,--wrap=process_vm_writev -Wl,--wrap=ioctl -Wl,--wrap=md_fd_order_begin)
-    target_link_options(fs_dispatch PRIVATE -Wl,--wrap=md_fs_context_execute -Wl,--wrap=write -Wl,--wrap=read)
+    target_link_options(fs_dispatch PRIVATE -Wl,--wrap=md_fs_context_execute -Wl,--wrap=write -Wl,--wrap=read -Wl,--wrap=pwrite)
     target_link_options(fs_dispatch PRIVATE -Wl,--wrap=md_fs_listener_bind -Wl,--wrap=md_event_wait_fd
         -Wl,--wrap=md_device_tree_new -Wl,--wrap=md_fuse_device_node -Wl,--wrap=md_inode_open)
-    guest_executable(fd_handoff tests/test_fd_handoff.c tests/test_ipc_connections.c
-        ${origins} ${src}/fd_install.c ${src}/mount_namespace.c ${src}/ipc_credentials.c ${identity})
-    target_compile_options(fd_handoff PRIVATE -iquote ${src} -UNDEBUG)
+    store_fixture(fd_handoff fixture-descriptors tests/test_fd_handoff.c tests/test_ipc_connections.c
+        ${src}/fd_install.c ${src}/ipc_credentials.c)
     target_link_options(fd_handoff PRIVATE -Wl,--wrap=md_fs_peek_fds)
-    target_link_libraries(fd_handoff PRIVATE guest-database m)
-    guest_executable(test_ipc_peer tests/test_ipc_peer.c tests/test_launch_peer.c
-        tests/test_message_route.c ${origins} ${src}/mount_namespace.c
-        ${src}/launch_registry.c ${src}/launch_peer.c ${src}/event_wait.c ${src}/ipc_peer.c ${src}/ipc_credentials.c
-        ${identity} ${wire} ${raw})
-    target_compile_definitions(test_ipc_peer PRIVATE MD_NO_START MD_USE_LIBC)
-    target_compile_options(test_ipc_peer PRIVATE -iquote ${src} -UNDEBUG)
-    target_link_libraries(test_ipc_peer PRIVATE guest-database m)
+    store_fixture(test_ipc_peer fixture-descriptors tests/test_ipc_peer.c tests/test_launch_peer.c
+        tests/test_message_route.c ${src}/launch_registry.c ${src}/launch_peer.c
+        ${src}/ipc_peer.c ${src}/ipc_credentials.c ${wire})
     target_link_options(test_ipc_peer PRIVATE -Wl,--wrap=calloc)
-    # Portable origins may rejoin named FIFO channels in their retained store.
-    # Exercise the real inode owner in descriptor-only fixtures as well.
-    foreach(name test_task_resources fd_observation task_helper_fd fd_handoff test_ipc_peer)
-        target_sources(${name} PRIVATE ${inodes} ${raw})
-        target_compile_definitions(${name} PRIVATE MD_NO_START MD_USE_LIBC)
-    endforeach()
     guest_executable(root_guest tests/test_root_guest.c)
     target_compile_options(root_guest PRIVATE -UNDEBUG)
     guest_executable(kernel_contract tests/test_kernel_contract.c
@@ -632,45 +629,38 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(test_launch_registry PRIVATE -iquote ${src} -UNDEBUG)
     get_target_property(image_test_sources image SOURCES)
     list(REMOVE_ITEM image_test_sources ${src}/image_main.c)
-    guest_executable(test_image_layer tests/test_image_layer.c ${src}/image_files.c ${image_test_sources})
-    target_compile_options(test_image_layer PRIVATE -iquote ${src} -UNDEBUG)
+    guest_executable(test_image_layer tests/test_image_layer.c ${image_test_sources})
+    guest_host_fixture(test_image_layer)
     target_compile_definitions(test_image_layer PRIVATE MD_INODE_TESTING MD_NO_START MD_USE_LIBC)
-    target_include_directories(test_image_layer PRIVATE ${guest_archive_SOURCE_DIR}/libarchive)
+    target_include_directories(test_image_layer PRIVATE include ${guest_archive_SOURCE_DIR}/libarchive)
     target_link_libraries(test_image_layer PRIVATE guest-database guest-sha256 archive_static liblzma shroot-image-http m)
-    foreach(name inodes schema publication native_leaf durability import rpc snapshot mounts credentials)
-        guest_executable(test_${name} tests/test_${name}.c ${inodes})
-        target_compile_options(test_${name} PRIVATE -iquote ${src} -UNDEBUG)
-        target_compile_definitions(test_${name} PRIVATE MD_INODE_TESTING)
-        target_link_libraries(test_${name} PRIVATE guest-database m)
+    foreach(name inodes schema publication native_leaf durability import snapshot)
+        store_fixture(test_${name} fixture-inodes tests/test_${name}.c)
     endforeach()
     target_link_options(test_durability PRIVATE -Wl,--wrap=fsync -Wl,--wrap=fdatasync -Wl,--wrap=syncfs)
     target_link_options(test_schema PRIVATE -Wl,--wrap=mdi_schema_admit -Wl,--wrap=flock)
+    target_link_options(test_snapshot PRIVATE -Wl,--wrap=mdi_random_id -Wl,--wrap=fsync)
     target_link_options(test_publication PRIVATE -Wl,--wrap=md_host_rename -Wl,--wrap=fsync)
     target_link_options(test_native_leaf PRIVATE -Wl,--wrap=fgetxattr -Wl,--wrap=getxattr -Wl,--wrap=fsetxattr -Wl,--wrap=fchmod -Wl,--wrap=fsync -Wl,--wrap=fstatat -Wl,--wrap=mknodat)
     target_link_options(test_native_leaf PRIVATE -Wl,--wrap=epoll_wait)
-    target_sources(test_native_leaf PRIVATE ${src}/landlock_policy.c)
     guest_executable(durability_guest tests/test_durability_guest.c)
     target_compile_options(durability_guest PRIVATE -UNDEBUG)
-    target_sources(test_credentials PRIVATE ${src}/guest_accounts.c ${namespace_engine} ${mounts}
-        ${src}/image_catalogue.c ${src}/elf_admission.c ${src}/elf.c ${src}/fs_client.c ${wire} ${raw})
-    target_compile_definitions(test_credentials PRIVATE MD_NO_START MD_USE_LIBC)
-    target_sources(test_rpc PRIVATE ${src}/fs_client.c ${src}/fs_service.c ${namespace_engine} ${mounts}
-        ${src}/image_catalogue.c ${src}/elf_admission.c ${identity} ${src}/elf.c ${wire} ${raw})
-    target_compile_definitions(test_rpc PRIVATE MD_FS_TESTING MD_NO_START MD_USE_LIBC)
+    store_fixture(test_credentials fixture-namespace-hooks tests/test_credentials.c ${src}/guest_accounts.c)
+    guest_executable(test_rpc tests/test_rpc.c ${src}/fs_service.c ${fixture_namespace_sources})
+    guest_host_fixture(test_rpc)
+    target_compile_definitions(test_rpc PRIVATE MD_INODE_TESTING MD_FS_TESTING MD_NO_START MD_USE_LIBC)
+    target_link_libraries(test_rpc PRIVATE guest-database guest-sha256 m)
     target_link_options(test_rpc PRIVATE -Wl,--wrap=md_fs_peer)
-    target_sources(test_mounts PRIVATE tests/test_mount_copy.c tests/test_fs_anchor.c tests/test_user_namespace_fs.c tests/test_mount_alias.c tests/test_mount_policy.c tests/test_mount_graph.c tests/test_inode_custody.c tests/test_origin_transfer.c ${namespace_engine} ${mounts} ${src}/image_catalogue.c
-        ${src}/elf_admission.c ${identity} ${src}/elf.c ${src}/fs_client.c ${wire} ${raw})
-    target_compile_definitions(test_mounts PRIVATE MD_NO_START MD_USE_LIBC)
+    store_fixture(test_mounts fixture-namespace-hooks tests/test_mounts.c tests/test_mount_copy.c
+        tests/test_fs_anchor.c tests/test_user_namespace_fs.c tests/test_mount_alias.c tests/test_mount_policy.c
+        tests/test_mount_graph.c tests/test_inode_custody.c tests/test_origin_transfer.c)
     target_sources(test_mounts PRIVATE tests/test_path_walk.c)
     target_sources(test_mounts PRIVATE tests/test_fs_control.c)
-    foreach(name credentials rpc mounts)
-        target_link_libraries(test_${name} PRIVATE guest-sha256)
-    endforeach()
     target_sources(test_mounts PRIVATE tests/test_network_resolver.c ${src}/network_resolver.c tests/test_host_identity.c ${src}/host_identity.c)
     target_sources(test_mounts PRIVATE tests/test_mount_storage.c tests/test_transient_store.c tests/test_inode_view.c tests/test_fs_context.c)
     target_sources(test_mounts PRIVATE ${capsules})
-    target_link_libraries(test_mounts PRIVATE guest-sha256)
-    target_link_options(test_mounts PRIVATE -Wl,--wrap=memfd_create -Wl,--wrap=mmap -Wl,--wrap=calloc)
+    target_link_options(test_mounts PRIVATE -Wl,--wrap=memfd_create -Wl,--wrap=mmap
+        -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=realloc)
     target_link_options(test_mounts PRIVATE -Wl,--wrap=md_inode_store_reconnect -Wl,--wrap=md_fs_storage_readonly)
     target_link_options(test_mounts PRIVATE -Wl,--wrap=md_fs_rights_transferable)
     target_link_options(test_mounts PRIVATE -Wl,--wrap=mdi_lookup -Wl,--wrap=send)
@@ -696,42 +686,30 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(service_runtime PRIVATE -UNDEBUG)
     guest_executable(ipc_credentials_guest tests/test_ipc_credentials_guest.c)
     target_compile_options(ipc_credentials_guest PRIVATE -UNDEBUG)
+    guest_executable(kmsg_guest tests/test_kmsg_guest.c)
+    target_compile_options(kmsg_guest PRIVATE -UNDEBUG)
     guest_executable(ipc_io_job tests/test_ipc_io_job.c ${src}/ipc_io_job.c ${src}/event_wait.c ${raw})
     target_compile_options(ipc_io_job PRIVATE -iquote ${src} -UNDEBUG)
     target_compile_definitions(ipc_io_job PRIVATE MD_NO_START MD_USE_LIBC)
     guest_executable(ipc_credentials_launch tests/test_ipc_credentials_launch.c)
     target_compile_options(watch_guest PRIVATE -UNDEBUG)
     guest_executable(watch_launch tests/test_watch_launch.c)
-    guest_executable(watch_store tests/test_watch_store.c ${inodes})
-    target_compile_options(watch_store PRIVATE -iquote ${src})
-    target_compile_definitions(watch_store PRIVATE MD_INODE_TESTING)
-    target_link_libraries(watch_store PRIVATE guest-database m)
-    guest_executable(watch_queue tests/test_watch_queue.c ${src}/watch_queue.c)
+    store_fixture(watch_store fixture-inodes tests/test_watch_store.c)
+    target_link_options(watch_store PRIVATE -Wl,--wrap=inotify_add_watch -Wl,--wrap=mdi_backing_check_unused)
+    guest_executable(watch_queue tests/test_watch_queue.c tests/test_watch_source.c
+        ${src}/watch_queue.c ${src}/watch_source.c)
+    target_compile_options(watch_queue PRIVATE -iquote ${src} -UNDEBUG)
+    target_link_options(watch_queue PRIVATE -Wl,--wrap=write)
     guest_executable(watch_read tests/test_watch_read.c
         tests/test_watch_read.S ${src}/watch_queue.c ${src}/event_wait.c ${raw})
     target_compile_definitions(watch_read PRIVATE MD_NO_START MD_USE_LIBC)
     guest_executable(watch_activation tests/test_watch_activation.c ${src}/event_wait.c ${raw})
     target_compile_definitions(watch_activation PRIVATE MD_NO_START MD_USE_LIBC)
-    guest_executable(benchmark_namespace tests/benchmark_namespace.c
-        ${namespace_engine} ${src}/image_catalogue.c ${src}/elf_admission.c ${mounts}
-        ${identity} ${src}/elf.c ${src}/fs_client.c ${inodes} ${wire} ${raw})
-    target_compile_options(benchmark_namespace PRIVATE -iquote ${src})
-    target_compile_definitions(benchmark_namespace PRIVATE MD_NO_START MD_USE_LIBC)
-    target_compile_options(benchmark_namespace PRIVATE -UNDEBUG)
-    target_link_libraries(benchmark_namespace PRIVATE guest-database guest-sha256 m)
+    store_fixture(benchmark_namespace fixture-namespace tests/benchmark_namespace.c)
     guest_executable(benchmark_file_batch tests/benchmark_file_batch.c ${inodes})
-    target_compile_options(benchmark_file_batch PRIVATE -iquote ${src} -UNDEBUG)
+    guest_host_fixture(benchmark_file_batch)
     target_link_libraries(benchmark_file_batch PRIVATE guest-database m)
     target_link_options(benchmark_file_batch PRIVATE -Wl,--wrap=fgetxattr -Wl,--wrap=getxattr -Wl,--wrap=fsync)
-    get_property(fixtures DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-    list(REMOVE_ITEM fixtures bootstrap supervisor run service image)
-    foreach(fixture IN LISTS fixtures)
-        get_target_property(fixture_sources ${fixture} SOURCES)
-        list(FIND fixture_sources ${src}/inode_store.c owns_engine)
-        if(NOT owns_engine EQUAL -1 OR fixture STREQUAL "supervisor_state")
-            guest_host_fixture(${fixture})
-        endif()
-    endforeach()
     include(tests/PreparedFixtures.cmake)
     include(tests/NativeChecks.cmake)
 endif()

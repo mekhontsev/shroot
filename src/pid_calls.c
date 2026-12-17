@@ -11,7 +11,7 @@
 #include <sys/ioctl.h>
 
 long md_process_query(long nr,const unsigned long *a) {
-    struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_PROCESS_QUERY,0);
+    struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_PROCESS_QUERY,0,0);
     if (!input.buffer) return input.value;
     const struct md_process_query *p=input.buffer;
     long result=input.value;

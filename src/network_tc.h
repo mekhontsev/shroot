@@ -10,7 +10,12 @@ void md_network_tc_release(struct md_network_tc *);
 int md_network_tc_request(unsigned);
 int md_network_tc_control(struct md_network_namespace *,const struct nlmsghdr *,uint32_t,int,struct md_network_message *);
 unsigned md_network_tc_notify(struct md_network_namespace *,unsigned,const struct md_network_tc *,const struct md_network_tc *);
-/* Ethernet egress only. Zero passes, one drops, negative is an allocation error.
- * A non-NULL copy belongs to the caller; the borrowed input is never changed. */
-int md_network_tc_egress(struct md_network_tc *,const void *,size_t,void **copy);
+/* Each modified branch owns one frame until the link walk finishes. */
+struct md_network_tc_frame {
+    struct md_network_tc_frame *next;
+    unsigned char data[];
+};
+/* Zero passes, one drops, negative is an allocation error. The caller owns
+ * a non-NULL copy; the borrowed input is never changed. */
+int md_network_tc_egress(struct md_network_tc *,const void *,size_t,struct md_network_tc_frame **copy);
 #endif

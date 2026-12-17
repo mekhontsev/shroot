@@ -1,5 +1,6 @@
 #include "client_internal.h"
-#include "attachment_option.h"
+#include "launch_options.h"
+#include "file_query.h"
 #include "install_source.h"
 #include <errno.h>
 #include <stdio.h>
@@ -43,21 +44,24 @@ STORE_ARGUMENT(shroot_stop, "stop")
 #undef STORE_ARGUMENT
 int shroot_query_files(shroot_store *store,enum shroot_file_query op,unsigned limit,
         const struct shroot_file_group *groups,size_t count,const struct shroot_io *io,shroot_job **out) {
-    if (!store || !groups || !count || count>64 || !limit || limit>131072 || (unsigned)op>SHROOT_LIST_DIRECTORIES) {
+    int error = !store || !groups ? -EINVAL : md_file_query_limits(op, limit, count);
+    if (error) {
         if (out) *out=NULL;
-        return -EINVAL;
+        return error;
     }
     struct shroot_arguments args={0};
     char bound[16]; snprintf(bound,sizeof(bound),"%u",limit);
     shroot_argument(&args,"files"); shroot_argument(&args,store->path);
     shroot_argument(&args,op==SHROOT_READ_FILES ? "read" : "list"); shroot_argument(&args,bound);
+    size_t remaining = MD_FILE_ARGUMENTS - (count - 1);
     for (size_t i=0;i<count && !args.error;++i) {
         if (!groups[i].paths || !groups[i].count) { args.error=-EINVAL; break; }
+        if (groups[i].count > remaining) { args.error=-E2BIG; break; }
+        remaining -= groups[i].count;
         if (i) shroot_argument(&args,"--next");
         for (size_t j=0;j<groups[i].count && !args.error;++j) {
             const char *path=groups[i].paths[j];
             if (!path || path[0]!='/') args.error=-EINVAL;
-            else if (args.count>=4100) args.error=-E2BIG;
             else shroot_argument(&args,path);
         }
     }
@@ -139,9 +143,7 @@ static int launch_command(shroot_context *context, const char *library, const ch
     if (library) { shroot_argument(&args,"library"); shroot_argument(&args,library); }
     shroot_argument(&args, launch->kind == SHROOT_RUN ? "run" : launch->kind == SHROOT_EXEC ? "exec" : "login");
     shroot_argument(&args, selector);
-    args.owner_argument = args.count;
-    args.owner_fds = launch->owner_fds;
-    args.owner_fd_count = launch->owner_fd_count;
+    shroot_launch_owners(&args,launch->owner_fds,launch->owner_fd_count);
     shroot_option(&args, "--user", launch->user);
     shroot_option(&args, "--cwd", launch->cwd);
     shroot_option(&args, "--entrypoint", launch->entrypoint);
@@ -164,9 +166,8 @@ static int launch_command(shroot_context *context, const char *library, const ch
     }
     for (size_t i = 0; i < launch->route_count; ++i) {
         const struct shroot_socket_route *route = &launch->routes[i];
-        const char *names[] = {"--socket-path", "--socket-abstract", "--socket-resource-path", "--socket-resource-abstract"};
-        if (route->kind < SHROOT_SOCKET_PATH || route->kind > SHROOT_SOCKET_RESOURCE_ABSTRACT) { args.error = -EINVAL; break; }
-        shroot_argument(&args, names[route->kind]);
+        if ((unsigned)route->kind>=MD_SOCKET_KINDS) { args.error = -EINVAL; break; }
+        shroot_argument(&args, md_socket_options[route->kind].option);
         shroot_argument(&args, route->source); shroot_argument(&args, route->target);
     }
     if (launch->flags & SHROOT_STATISTICS) shroot_argument(&args, "--statistics");

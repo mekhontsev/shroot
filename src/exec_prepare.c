@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "exec_prepare.h"
+#include "host_open.h"
 #include "binfmt.h"
 #include "fs_engine.h"
+#include "fs_open_result.h"
 #include "fs_continuation.h"
 #include "elf_admission.h"
 #include "mount_policy.h"
@@ -39,14 +41,14 @@ static long acquire_at(struct md_fs_context *context, int base, const struct md_
     program->mount_flags=md_fs_anchor_policy(resolved);
     if (image_origin && !result.error) *image_origin=resolved;
     else md_fs_anchor_release(resolved);
-    if (result.error) return result.error;
+    if (result.error) { md_fs_result_release(&result); return result.error; }
     if (result.host_path) {
         char native[PATH_MAX];
         int error=md_copy(native,sizeof(native),(char *)&program->identity);
         memset(&program->identity,0,sizeof(program->identity));
         if (error) return error;
         struct md_proc_path proc=md_proc_path(native);
-        enum md_proc_kind kind=proc.kind==MD_PROC_FOREIGN ? proc.foreign_kind : proc.kind;
+        enum md_proc_kind kind=md_proc_target_kind(&proc);
         if (kind==MD_PROC_EXE && !*proc.tail) {
             if (flags&O_NOFOLLOW) return -ELOOP;
             md_copy(program->identity.path,sizeof(program->identity.path),native);
@@ -65,15 +67,13 @@ static long acquire_at(struct md_fs_context *context, int base, const struct md_
         }
         int fd=open(native,O_RDONLY|O_CLOEXEC|O_NONBLOCK|flags);
         if (fd<0) return -errno;
-        result.fd=fd;
+        result.fd=fd; result.host_path=0;
         error=md_copy(program->identity.path,sizeof(program->identity.path),path);
         if (error) { close(fd); return error; }
     }
-    if (result.fd<0 || result.open_completion.kind) {
-        if (result.fd>=0) close(result.fd);
-        return -EPROTO;
-    }
-    program->fd=result.fd;
+    int ready=md_fs_take_ready(&result,-EPROTO);
+    if (ready<0) return ready;
+    program->fd=ready;
     if (object) {
         memcpy(program->identity.object,object,sizeof(program->identity.object));
         md_copy(program->identity.path,sizeof(program->identity.path),path);
@@ -104,15 +104,10 @@ static int acquire_fd(struct md_fs_context *context,int fd,const struct md_fs_an
         }
     }
     if (!error && (result.fd<0 || result.host_path || result.open_completion.kind)) error=-EPROTO;
-    if (!error) error=md_copy(program->identity.path,sizeof(program->identity.path),path);
-    if (!error && !*image_origin) {
-        char link[64]; snprintf(link,sizeof(link),"/proc/self/fd/%d",fd);
-        ssize_t n=readlink(link,program->identity.path,sizeof(program->identity.path)-1);
-        if (n<0) error=-errno;
-        else program->identity.path[n]=0;
-    }
+    if (!error) error=*image_origin ? md_copy(program->identity.path,sizeof(program->identity.path),path)
+        : md_host_fd_name(fd,program->identity.path,sizeof(program->identity.path));
     if (error) {
-        if (result.fd>=0) close(result.fd);
+        md_fs_result_release(&result);
         md_fs_anchor_release(*image_origin); *image_origin=NULL;
         return error;
     }
@@ -241,11 +236,9 @@ static long acquire(struct md_exec_preparation *p,struct md_fs_context *context,
         execute(context,&q,&result,&output,&p->pending);
         program->mount_flags=md_fs_anchor_policy(origin);
         md_fs_anchor_release(origin);
-        if (result.error || result.host_path || result.open_completion.kind || result.fd<0) {
-            if (result.fd>=0) close(result.fd);
-            return result.error ? result.error : -EOPNOTSUPP;
-        }
-        program->fd=result.fd; return 0;
+        int ready=md_fs_take_ready(&result,-EOPNOTSUPP);
+        if (ready<0) return ready;
+        program->fd=ready; return 0;
     }
     return acquire_at(context,*path=='/' ? -1 : md_fs_anchor_fd(cwd),
         *path=='/' ? NULL : cwd,path,0,NULL,program,image_origin,&p->pending);

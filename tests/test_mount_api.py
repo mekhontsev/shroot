@@ -1203,23 +1203,20 @@ def main():
     try:
         suite.upload(Path(__file__), suite.base + '/test.py')
         suite.command([suite.executor.host_tool('ln'), '-s', 'test.py', suite.base + '/linked.py'])
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '30', '--',
-                              '/usr/bin/unshare', '--mount', '/usr/bin/python3',
-                              target + '/test.py', '--guest-root'], timeout=45)
-        command = prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '100', '--',
-                            '/usr/bin/unshare', '--user', '--map-users=0:0:65536', '--map-groups=0:0:65536',
-                            '--mount', '--pid', '--fork', '/usr/bin/python3', target + '/test.py', '--guest']
-        suite.command(command, timeout=120)
+        with suite.guest_directories(prefix, target):
+            suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '30', '--',
+                                  '/usr/bin/unshare', '--mount', '/usr/bin/python3',
+                                  target + '/test.py', '--guest-root'], timeout=45)
+            command = prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '100', '--',
+                                '/usr/bin/unshare', '--user', '--map-users=0:0:65536', '--map-groups=0:0:65536',
+                                '--mount', '--pid', '--fork', '/usr/bin/python3', target + '/test.py', '--guest']
+            suite.command(command, timeout=120)
         suite.report['passed'] = True
     finally:
         try:
-            suite.command(prefix + ['--', '/bin/rmdir', target])
+            suite.command(['rm', '-rf', suite.base])
         finally:
-            try:
-                suite.command(['rm', '-rf', suite.base])
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 if __name__ == '__main__':

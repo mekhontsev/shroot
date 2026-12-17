@@ -10,6 +10,18 @@ struct md_view_mount;
 int md_fs_control_publish(int carrier,struct md_control_file file,struct md_fs_anchor *,
     const struct md_identity *,int flags,struct md_fs_result *,const struct md_fs_output *);
 
+/* Opaque anonymous files. Static type identity distinguishes objects even
+ * when they share the same carrier name, mode and operations. */
+struct md_fs_handle_type {
+    const char *name;
+    mode_t kind;
+    void (*release)(void *);
+};
+/* Consumes one owned object on every path. Lookup borrows from file. */
+int md_fs_handle_publish(const struct md_fs_handle_type *,void *object,const struct md_identity *,
+    struct md_fs_result *,const struct md_fs_output *);
+void *md_fs_handle_object(struct md_control_file,const struct md_fs_handle_type *);
+
 typedef int (*md_fs_control_opener)(void *,int fd,int flags,const struct md_identity *,
     struct md_fs_anchor *,struct md_control_file *);
 struct stat;

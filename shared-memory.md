@@ -20,7 +20,10 @@ sealable regular file as a read-only controlled description. It is not a copy:
 reads, stat, seals and shared mappings observe the original backing. Each reopen
 has an independent offset, while dup and same-tree SCM_RIGHTS retain the same
 description. Independent-supervisor transfer is not provided by this view.
-The guest carrier is O_PATH; unadapted writes cannot acquire provider write access.
+For a data open, the guest receives a separate empty, sealed file. It can be
+passed as an ordinary descriptor, including through notification ADDFD,
+without exposing a writable handle to the data. A metadata-only open uses
+`O_PATH`.
 Unsupported open modes do not silently enter this fallback.
 
 `task_mapping` maps eligible controlled backings in the stopped requesting task,
@@ -95,7 +98,10 @@ Only confirmed mappings enter the attachment model. A helper opens its own maps
 file and transfers it before mmap; terminal loss of acknowledgement is reconciled
 against the backing device/inode, offset and complete shared range while the
 helper remains at PTRACE_EVENT_EXIT. A register resembling a successful fixed
-mmap is not a commit receipt. Uninspectable terminal state is a runtime failure,
+mmap is not a commit receipt. When a fixed replacement already has identical
+backing, cancellation lets an admitted mapper reach its completion marker;
+neither an apparent syscall exit nor unchanged maps prove replacement.
+Uninspectable terminal state is a runtime failure,
 not inferred success. Normal returns do not scan maps.
 
 Independent launches using the same store's initial namespace can attach to keyed
@@ -112,8 +118,8 @@ store's host access boundary, not a kernel IPC namespace or isolation boundary.
 ## Operations
 
 Supported calls are shmget (private/keyed, create/exclusive), shmat
-(read-only/read-write, SHM_RND, SHM_EXEC subject to native execution policy),
-shmdt and shmctl IPC_STAT/IPC_SET/IPC_RMID. Permissions use guest credentials;
+(read-only/read-write, SHM_RND, SHM_REMAP, SHM_EXEC subject to native execution
+policy), shmdt and shmctl IPC_STAT/IPC_SET/IPC_RMID. Permissions use guest credentials;
 CAP_IPC_OWNER bypasses access checks but does not grant host authority or ownership
 changes. Protected memory is copied in the guest task with EFAULT semantics.
 
@@ -124,10 +130,20 @@ attachments, rather than on individual threads. Calls with no intersecting attac
 natively; successful replacement/unmapping updates the same attachment owner.
 Partial unmaps retain surviving fragments. shmdt removes those fragments without
 unmapping an unrelated mapping inserted in a hole. Fragment counts do not model
-every VMA split, such as those caused by mprotect.
+every VMA split, such as those caused by mprotect. SHM_REMAP replaces the
+page-rounded extent at a nonzero address; the private runtime mappings cannot
+be replaced. When two attachments retain the same original base, shmdt removes
+only the attachment with the lowest surviving fragment at a time.
 
-SHM_REMAP, huge-page selection, locking/statistics
-commands and mremap involving an attached segment are not implemented. These
+IPC_INFO and SHM_INFO return the highest live slot in the IPC namespace (zero
+when empty). Slots are stable and may be sparse. SHM_STAT returns the segment
+ID and metadata after a read permission check; SHM_STAT_ANY omits that check,
+not the namespace boundary. SHM_INFO counts page-rounded segment sizes and
+samples residency in the backing files' page cache without reading their
+contents. This query scales with the total number of pages, not just the
+number of segments; ordinary stat and attach do not inspect page residency.
+
+Huge-page selection and mremap involving an attached segment are not implemented. These
 operations fail explicitly; POSIX semaphores and shared memory are separate APIs.
 Application filters and native policy can deny helper creation, close_range,
 maps inspection, descriptor transfer or mmap. Such denials remain errors; the
@@ -182,8 +198,43 @@ SQLite work, Binder copy or X11 stream proxy. These mechanisms are available on
 Linux 5.4. The renderer remains app-UID; no host SysV support, root or new
 persistent storage family is required.
 
+## Locked segments
+
+`SHM_LOCK` and `SHM_UNLOCK` operate on a segment, not a particular attachment.
+The owner, creator or a caller with CAP_IPC_LOCK in the IPC owner's user
+namespace can change residency. Locking does not require shmat, change
+`shm_nattch` or grant permission to access the bytes. The original locker pays
+the page-rounded charge even after an ownership change. An unprivileged caller
+with a zero MEMLOCK limit gets EPERM; exceeding the budget gives ENOMEM.
+Repeated locking does not add another charge. A later authorized launch can
+unlock the segment. IPC_RMID retains the lock until the last attachment retires.
+
+The store accounts for the caller's real guest UID across launches and limits
+their combined reservations to the executor's MEMLOCK ceiling. A guest
+capability cannot override host limits. Unlike kernel shmem's lazy residency,
+the disk-backed implementation maps and locks the whole segment with native
+`mlock` before reporting success. Large or sparse segments can therefore
+require substantial memory and time up front.
+
+One [resident](process-lifetime.md#owners) per locking launch holds its active
+mappings outside the guest tree. The IPC gate serializes publication, quota
+checks and release. A database reservation alone never sets SHM_LOCKED:
+an exclusive file lease witnesses the live mapping. Unlinking the lease wakes
+the resident via inotify; the releaser waits for unmap before reusing the
+quota. The resident exits when it holds no more mappings. Host termination of
+the resident loses its locks, not the segment bytes. A new lock request can
+reacquire residency; ordinary reads and writes never contact the resident.
+
 ## Checks
 
+The `shm-remap` and `shm-inventory` cases of `test_service_runtime.c` also
+run against native ARM64 Linux. They check replacement of the head, middle
+and tail, same-segment replacement, failed attach metadata, detach across
+fork, enumeration, return values and EFAULT.
+The `shm-lock` and paired publish/consume cases check limits, attached
+removal, repeated acquisition and independent launches. The IPC database
+fixture also measures native VmLck, rejects a denied mlock, kills a holder
+and reuses quota after an exported attachment closes.
 `test_service_runtime.c` checks bytes shared across fork and independent launches,
 store separation, permissions, read-only faults, fork/exec/exit, IPC_RMID, partial
 munmap and unrelated mappings in holes. `test_oci_services.py` runs stock PostgreSQL

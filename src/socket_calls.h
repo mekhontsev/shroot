@@ -19,7 +19,10 @@ static inline int md_socket_wait_call(long nr, unsigned long arg2, unsigned long
     }
 }
 long md_socket_invoke(long, const unsigned long *);
+long md_socket_send_batch(const struct md_fs *,const char *,const unsigned long *,int routed);
+long md_socket_address_output(void *target,void *length_address,const void *data,socklen_t size);
+long md_socket_address_result(void *target,socklen_t capacity,void *length_address,const void *data,socklen_t size);
 long md_socket_call(const struct md_fs *, const char *, long, const unsigned long *,unsigned long);
-long md_socket_pair(const struct md_fs *, const unsigned long *, int offline);
+long md_socket_pair(const struct md_fs *, const unsigned long *, int offline,int private_table);
 long md_socket_offline_error(long nr, const unsigned long *);
 #endif

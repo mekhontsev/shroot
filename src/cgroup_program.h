@@ -1,6 +1,6 @@
 #ifndef MD_CGROUP_PROGRAM_H
 #define MD_CGROUP_PROGRAM_H
-#include "control_file.h"
+#include <stddef.h>
 #include "bpf_request.h"
 #include "bpf_map.h"
 
@@ -14,7 +14,7 @@ struct md_cgroup_programs *md_cgroup_programs_retain(struct md_cgroup_programs *
 void md_cgroup_programs_release(struct md_cgroup_programs *);
 struct md_bpf_maps *md_cgroup_program_maps(struct md_cgroup_programs *,int);
 struct md_cgroup_program *md_cgroup_program_new(struct md_cgroup_programs *,
-    unsigned,const struct bpf_insn *,unsigned,const char *);
+    unsigned,const void *,unsigned,const char *);
 struct md_cgroup_program *md_cgroup_program_retain(struct md_cgroup_program *);
 void md_cgroup_program_release(struct md_cgroup_program *);
 struct md_cgroup_program *md_cgroup_program_find(struct md_cgroup_programs *,uint32_t);
@@ -24,7 +24,4 @@ int md_cgroup_program_belongs(const struct md_cgroup_program *,const struct md_c
 void md_cgroup_program_info(const struct md_cgroup_program *,struct bpf_prog_info *);
 void md_cgroup_program_map_ids(const struct md_cgroup_program *,uint32_t *);
 size_t md_cgroup_program_instructions(const struct md_cgroup_program *,void *,size_t);
-struct md_cgroup_program *md_cgroup_program_control(struct md_control_file);
-int md_cgroup_program_open(struct md_cgroup_program *,const struct md_identity *,
-    const struct md_control_file_ops **,void **);
 #endif

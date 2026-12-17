@@ -72,7 +72,7 @@ def main():
     parser.add_argument('--qemu', type=Path, help='x86-64 ELF fixture, built from fixtures/binfmt-x86_64.S; requires guest qemu-x86_64')
     args = parser.parse_args()
     suite = Suite(args.build, args.build)
-    target = '/opt/md-binfmt-fixture'
+    target = '/tmp/md-binfmt-' + suite.report['id']
     try:
         info = suite.installed_environment(args.name, args.store)
         suite.report['environment'] = info
@@ -84,22 +84,21 @@ def main():
         if args.qemu:
             suite.upload(args.qemu, suite.base + '/foreign-elf')
             suite.chmod('755', suite.base + '/foreign-elf')
-        suite.command(suite.guest(info['store'], '--user', '0:0', '--', '/bin/mkdir', '-p', target))
-        for mode in (0, 1):
-            output = suite.command(suite.guest(info['store'], '--user', '0:0',
-                '--env', 'SHROOT_MACHINE_ENTRY=' + str(mode), '--bind-ro', suite.base, target,
-                '--deadline-seconds', '60', '--', target + '/libshroot_guest_binfmt_guest.so'), timeout=90)
-            assert 'PASS binfmt_misc' in output
-            if args.systemd:
-                suite.command(suite.guest(info['store'], '--user', '0:0',
-                    '--env', 'SHROOT_MACHINE_ENTRY=' + str(mode), '--deadline-seconds', '90',
-                    '--', '/usr/bin/python3', '-c', SYSTEMD), timeout=100)
-            if args.qemu:
-                suite.command(suite.guest(info['store'], '--user', '0:0',
+        with suite.guest_directories(suite.guest(info['store'], '--user', '0:0'), target):
+            for mode in (0, 1):
+                output = suite.command(suite.guest(info['store'], '--user', '0:0',
                     '--env', 'SHROOT_MACHINE_ENTRY=' + str(mode), '--bind-ro', suite.base, target,
-                    '--deadline-seconds', '90', '--', '/usr/bin/python3', '-c', QEMU,
-                    target + '/foreign-elf'), timeout=100)
-        suite.command(suite.guest(info['store'], '--user', '0:0', '--', '/bin/rmdir', target))
+                    '--deadline-seconds', '60', '--', target + '/libshroot_guest_binfmt_guest.so'), timeout=90)
+                assert 'PASS binfmt_misc' in output
+                if args.systemd:
+                    suite.command(suite.guest(info['store'], '--user', '0:0',
+                        '--env', 'SHROOT_MACHINE_ENTRY=' + str(mode), '--deadline-seconds', '90',
+                        '--', '/usr/bin/python3', '-c', SYSTEMD), timeout=100)
+                if args.qemu:
+                    suite.command(suite.guest(info['store'], '--user', '0:0',
+                        '--env', 'SHROOT_MACHINE_ENTRY=' + str(mode), '--bind-ro', suite.base, target,
+                        '--deadline-seconds', '90', '--', '/usr/bin/python3', '-c', QEMU,
+                        target + '/foreign-elf'), timeout=100)
         suite.report['passed'] = True
     finally:
         suite.finish()

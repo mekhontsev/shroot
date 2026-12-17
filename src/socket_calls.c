@@ -1,9 +1,12 @@
 #define _GNU_SOURCE
 #include "socket_abi.h"
 #include "socket_calls.h"
+#include "network_calls.h"
 #include "file_calls.h"
+#include "host_open.h"
 #include "socket_routes.h"
 #include "socket_namespace.h"
+#include "unix_destination.h"
 #include "socket_identity.h"
 #include "ipc_credentials.h"
 #include "socket_ancillary.h"
@@ -42,9 +45,32 @@ long md_socket_invoke(long nr, const unsigned long *a) {
         return md_guest_native_call(nr,a);
     return md_raw(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
+/* Linux copies payload before the recvfrom address. Validate its in/out
+ * length here, not before waiting for a datagram. */
+long md_socket_address_result(void *target,socklen_t capacity,void *length_address,const void *data,socklen_t size) {
+    if ((int)capacity<0) return -EINVAL;
+    socklen_t bytes=capacity<size ? capacity : size;
+    long error=bytes ? md_write_memory(target,data,bytes) : 0;
+    return error ? error : md_write_memory(length_address,&size,sizeof(size));
+}
+long md_socket_address_output(void *target,void *length_address,const void *data,socklen_t size) {
+    socklen_t capacity;
+    long error=md_read_memory(&capacity,length_address,sizeof(capacity));
+    return error ? error : md_socket_address_result(target,capacity,length_address,data,size);
+}
 static long connect_native(int fd,const void *address,unsigned length) {
     const unsigned long args[6]={(unsigned long)fd,(uintptr_t)address,length};
     return md_socket_invoke(SYS_connect,args);
+}
+struct native_connect { int fd,attempted; long result; };
+static void connect_held(void *context,const char *path) {
+    struct native_connect *c=context;
+    struct sockaddr_un to={.sun_family=AF_UNIX};
+    size_t n=md_length(path);
+    c->attempted=1;
+    if (n>=sizeof(to.sun_path)) { c->result=-ENAMETOOLONG; return; }
+    memcpy(to.sun_path,path,n+1);
+    c->result=connect_native(c->fd,&to,offsetof(struct sockaddr_un,sun_path)+n+1);
 }
 static long resource_connect(const struct md_fs *fs,int fd,const struct sockaddr_un *address,unsigned length) {
     if (!fs->endpoint[0]) return -ENOTSUP;
@@ -67,14 +93,17 @@ static long resource_connect(const struct md_fs *fs,int fd,const struct sockaddr
     }
     RAW1(close,channel); return r;
 }
-long md_socket_pair(const struct md_fs *fs, const unsigned long *a, int offline) {
+long md_socket_pair(const struct md_fs *fs, const unsigned long *a, int offline,int private_table) {
     if (offline && (int)a[0]!=AF_UNIX) return -EAFNOSUPPORT;
-    long r=offline ? md_descriptor_pair(SYS_socketpair,a) : md_socket_invoke(SYS_socketpair,a);
-    if (r<0 || (int)a[0]!=AF_UNIX || !fs->endpoint[0]) return r;
-    int pair[2]={-1,-1};
-    r=md_read_memory(pair,(void *)a[3],sizeof(pair));
-    if (!r) r=md_socket_identity_call(fs,MD_IPC_PAIR,pair[0],pair[1],0,NULL,0);
-    if (r<0) { RAW1(close,pair[0]); RAW1(close,pair[1]); }
+    int identify=(int)a[0]==AF_UNIX && fs->endpoint[0];
+    if (!offline && !identify) return md_socket_invoke(SYS_socketpair,a);
+    struct md_pair_result pair={.ends={-1,-1},.identify=identify};
+    long r=offline || !private_table ? md_descriptor_pair(SYS_socketpair,a,&pair) : md_pair_create(SYS_socketpair,a,&pair);
+    if (r<0) { md_pair_cancel(&pair); return r; }
+    if (!identify || pair.receipt) return r;
+    if (pair.ends[0]<0 || pair.ends[1]<0) return -EFAULT;
+    r=md_socket_identity_call(fs,MD_IPC_PAIR,pair.ends[0],pair.ends[1],0,NULL,0);
+    if (r<0) md_pair_cancel(&pair);
     return r;
 }
 long md_socket_offline_error(long nr, const unsigned long *a) {
@@ -101,116 +130,50 @@ static long connect_socket(const struct md_fs *fs, int fd, const struct sockaddr
     }
     return result;
 }
-static int message_remaining(uintptr_t pointer, unsigned sent) {
-    // import_iovec limits the kernel's iterator even for a larger user vector.
-    if (md_page_size && sent == ((unsigned)INT_MAX & ~(md_page_size - 1))) return 0;
-    struct md_msghdr message;
-    if (md_read_memory(&message, (void *)pointer, sizeof(message)) < 0) return 1;
-    // The successful send already validated the iovecs. A concurrent change
-    // must not turn a completed message into an error or trigger a replay.
-    if (message.msg_iovlen > 1024) return 1;
-    size_t remaining = sent;
-    for (size_t i = 0; i < message.msg_iovlen;) {
-        struct iovec vectors[8];
-        size_t n = message.msg_iovlen - i;
-        if (n > 8) n = 8;
-        uintptr_t address = (uintptr_t)message.msg_iov + i * sizeof(*vectors);
-        if (address < (uintptr_t)message.msg_iov
-                || md_read_memory(vectors, (void *)address, n * sizeof(*vectors)) < 0) return 1;
-        for (size_t j = 0; j < n; ++j) {
-            if (vectors[j].iov_len > remaining) return 1;
-            remaining -= vectors[j].iov_len;
-        }
-        i += n;
-    }
-    return 0;
-}
-static long send_batch(const struct md_fs *fs, const char *exe, const unsigned long *a) {
-    unsigned count = (unsigned)a[2];
-    if (!count) return md_socket_invoke(SYS_sendmmsg,a);
-    if (count > 1024) count = 1024; // Linux caps the vector at UIO_MAXIOV.
-    for (unsigned i = 0; i < count; ++i) {
-        uintptr_t offset = i * sizeof(struct md_mmsghdr), pointer = a[1] + offset;
-        long r = -EFAULT;
-        if (pointer >= a[1] && pointer <= UINTPTR_MAX - sizeof(struct md_mmsghdr)) {
-            unsigned long args[6] = {a[0], pointer, a[3]};
-            r = md_socket_call(fs, exe, SYS_sendmsg, args,0);
-            if (r >= 0) {
-                unsigned length = (unsigned)r;
-                r = md_write_memory((void *)(pointer + offsetof(struct md_mmsghdr, msg_len)),
-                    &length, sizeof(length));
-                if (!r && i + 1 < count && message_remaining(pointer, length)) return i + 1;
-            }
-        }
-        // Match the kernel's partial-success contract, including a failed length
-        // write after sending the current message. Never replay that message.
-        if (r < 0) return i ? (long)i : r;
-    }
-    return count;
-}
-long md_socket_address_call(const struct md_fs *fs, const char *exe, long nr, const unsigned long *a) {
-    unsigned long accepted[6];
-    if (nr==SYS_accept) {
-        /* Android permits accept4, but may reject the equivalent legacy call.
-         * Admission has already evaluated the application's original syscall. */
-        accepted[0]=a[0]; accepted[1]=a[1]; accepted[2]=a[2];
-        accepted[3]=accepted[4]=accepted[5]=0;
-        a=accepted; nr=SYS_accept4;
-    }
-    if (md_socket_payload_native(nr,a[4])) return md_socket_invoke(nr,a);
-    /* recvmsg's ancillary adapter owns the complete receive/publication order,
-     * including names. Its native fallback must not add a getsockopt syscall. */
-    if (nr == SYS_recvmsg) return md_socket_invoke(nr,a);
-    if (nr == SYS_getsockopt) return md_socket_identity_option(fs, a);
-    if (nr == SYS_socketpair) {
-        return md_socket_pair(fs,a,0);
-    }
-    if (nr == SYS_listen) {
-        long family = domain((int)a[0]);
-        if (family != AF_UNIX || !fs->endpoint[0]) return md_socket_invoke(nr, a);
-        long r = md_socket_identity_call(fs, MD_IPC_LISTEN_BEGIN, (int)a[0], -1, 0, NULL, 0);
-        if (r < 0) return r;
-        r = md_socket_invoke(nr, a);
-        long published = md_socket_identity_call(fs, MD_IPC_LISTEN_END, (int)a[0], -1, r, NULL, 0);
-        return r < 0 ? r : published;
-    }
-    if (nr == SYS_getsockname || nr == SYS_getpeername || nr == SYS_accept || nr == SYS_accept4
-            || nr == SYS_recvfrom) {
-        if ((nr == SYS_accept || nr == SYS_accept4) && !a[1]) return md_socket_invoke(nr, a);
-        long family = domain((int)a[0]);
-        if (family < 0) return family;
-        return fs->endpoint[0] && family == AF_UNIX ? md_namespace_socket_output(fs, nr, a) : md_socket_invoke(nr, a);
-    }
-    if (nr == SYS_sendmmsg) {
-        return fs->endpoint[0] ? send_batch(fs, exe, a) : md_socket_invoke(nr, a);
-    }
+static long input_address(const struct md_fs *fs,const char *exe,long nr,const unsigned long *a,
+        struct md_msghdr *message,size_t *requested) {
     unsigned address_index = nr == SYS_sendto ? 4 : 1;
     unsigned length_index = address_index + 1;
     const void *pointer = (void *)a[address_index];
     unsigned length = (unsigned)a[length_index];
-    struct md_msghdr message;
     if (nr == SYS_sendmsg) {
-        long r = md_read_memory(&message, (void *)a[1], sizeof(message));
+        long r = md_read_memory(message, (void *)a[1], sizeof(*message));
         if (r < 0) return r;
-        pointer = message.msg_name;
-        length = message.msg_namelen;
+        if (fs->endpoint[0] && message->msg_controllen && message->msg_control) {
+            /* A hint selects the capture shape only. The IO owner verifies
+             * the retained description before interpreting any control data. */
+            long family=domain((int)a[0]);
+            if (family==AF_INET || family==AF_INET6) return md_network_send_message(a,message,requested);
+            return md_socket_ancillary_send(message,a,requested);
+        }
+        pointer = message->msg_name;
+        length = message->msg_namelen;
     }
     if (!pointer || length < sizeof(sa_family_t) || length > sizeof(struct sockaddr_storage))
         return md_socket_invoke(nr,a);
-    sa_family_t family;
-    long r = md_read_memory(&family, pointer, sizeof(family));
+    struct sockaddr_un address={0};
+    size_t bytes=length<=sizeof(address) ? length : sizeof(address.sun_family);
+    long r=md_read_memory(&address,pointer,bytes);
+    if (r==-EFAULT && bytes>sizeof(address.sun_family)) {
+        /* An unreadable tail in a foreign address still belongs to the kernel,
+         * including its descriptor/argument error ordering. */
+        if (!md_read_memory(&address.sun_family,pointer,sizeof(address.sun_family))
+                && address.sun_family!=AF_UNIX) return md_socket_invoke(nr,a);
+    }
     if (r < 0) return r;
-    if (family != AF_UNIX) return md_socket_invoke(nr,a);
+    if (address.sun_family != AF_UNIX) return md_socket_invoke(nr,a);
     if (length > sizeof(struct sockaddr_un)) return -EINVAL;
-    struct sockaddr_un address;
-    r = md_read_memory(&address, pointer, length);
-    if (r < 0) return r;
+    if (fs->endpoint[0]) {
+        if (nr==SYS_sendto) return md_socket_ancillary_named(NULL,a,&address,NULL);
+        if (nr==SYS_sendmsg) return message->msg_controllen ? -EFAULT
+            : md_socket_ancillary_named(message,a,&address,requested);
+    }
     int route=nr==SYS_connect ? md_socket_route_apply(fs->connections,&address,&length) : 0;
     if (route) {
         r = domain((int)a[0]);
         if (r < 0) return r;
         if (r != AF_UNIX) return md_socket_invoke(nr, a);
-        return route==2 ? resource_connect(fs,(int)a[0],&address,length) : connect_native(a[0],&address,length);
+        return route==MD_SOCKET_RESOURCE_HELLO ? resource_connect(fs,(int)a[0],&address,length) : connect_native(a[0],&address,length);
     }
     /* Abstract addresses are binary names, including every supplied zero byte.
      * Family-only bind is the kernel's autobind request. Neither is a pathname. */
@@ -225,45 +188,126 @@ long md_socket_address_call(const struct md_fs *fs, const char *exe, long nr, co
     path[size] = 0;
     if (nr == SYS_bind)
         return fs->endpoint[0] ? md_namespace_socket_bind(fs, (int)a[0], path) : -ENOTSUP;
-    long fd = -1;
-    int namespace_address=0;
-    if (fs->endpoint[0] && (!md_fs_host_path(fs, path) || md_proc_path(path).kind)) {
-        r = md_namespace_socket_address(fs, path, &address, &length);
-        /* An inherited native directory has no inode-store address. The file
-         * owner still validates the proc alias and pins its selected target. */
-        if (r<0 && (r!=-EXDEV || !md_proc_path(path).kind)) return r;
-        namespace_address=!r;
+    if (fs->endpoint[0]) {
+        /* Only connect reaches this point for managed sockets. An inherited
+         * native directory may still require a proc pin in the caller. */
+        int host=md_fs_host_path(fs,path);
+        if (!host || md_proc_path(path).kind) {
+            struct native_connect native={.fd=(int)a[0]};
+            struct md_fs_pin_action action={connect_held,&native};
+            r=md_namespace_socket_address(fs,path,&action,&address,&length);
+            if (native.attempted) return native.result;
+            if (!r) return length ? connect_socket(fs,(int)a[0],&address,length) : -EPROTO;
+            if (r!=-EXDEV || (!host && !md_proc_path(path).kind)) return r;
+        }
     }
-    if (!namespace_address) {
-    unsigned long open_args[6] = {(unsigned long)AT_FDCWD, (unsigned long)path,
-                                  O_PATH | O_CLOEXEC, 0, 0, 0};
-    fd = md_file_call(fs, exe, SYS_openat, open_args);
-    if (fd < 0) return fd;
-    /* Keep the inode alive for the entire kernel call. Path permissions were
-     * checked by the file adapter; the kernel still checks socket access/type. */
-    md_copy(address.sun_path, sizeof(address.sun_path), "/proc/thread-self/fd/");
-    md_decimal(address.sun_path + md_length(address.sun_path), (unsigned)fd);
-    length = (unsigned)(offsetof(struct sockaddr_un, sun_path) + md_length(address.sun_path) + 1);
-    }
+    unsigned long open_args[6]={(unsigned long)AT_FDCWD,(unsigned long)path,O_PATH|O_CLOEXEC};
+    long fd=md_file_call(fs,exe,SYS_openat,open_args);
+    if (fd<0) return fd;
+    /* Pin the checked object until the kernel completes the socket call. */
+    length=md_unix_pinned_address(&address,(int)fd);
     unsigned long args[6];
     memcpy(args, a, sizeof(args));
     if (nr == SYS_sendmsg) {
-        message.msg_name = &address;
-        message.msg_namelen = length;
-        args[1] = (unsigned long)&message;
+        message->msg_name = &address;
+        message->msg_namelen = length;
+        args[1] = (unsigned long)message;
     } else {
         args[address_index] = (unsigned long)&address;
         args[length_index] = length;
     }
-    r = nr == SYS_connect && fd < 0 ? connect_socket(fs, (int)a[0], &address, length) : md_socket_invoke(nr,args);
-    if (fd >= 0) RAW1(close, fd);
+    r = md_socket_invoke(nr,args);
+    RAW1(close, fd);
     return r;
 }
+static int message_remaining(const struct md_msghdr *message, unsigned sent) {
+    // import_iovec limits the kernel's iterator even for a larger user vector.
+    if (md_page_size && sent == ((unsigned)INT_MAX & ~(md_page_size - 1))) return 0;
+    // The successful send already validated the iovecs. A concurrent change
+    // must not turn a completed message into an error or trigger a replay.
+    if (message->msg_iovlen > 1024) return 1;
+    size_t remaining = sent;
+    for (size_t i = 0; i < message->msg_iovlen;) {
+        struct iovec vectors[8];
+        size_t n = message->msg_iovlen - i;
+        if (n > 8) n = 8;
+        uintptr_t address = (uintptr_t)message->msg_iov + i * sizeof(*vectors);
+        if (address < (uintptr_t)message->msg_iov
+                || md_read_memory(vectors, (void *)address, n * sizeof(*vectors)) < 0) return 1;
+        for (size_t j = 0; j < n; ++j) {
+            if (vectors[j].iov_len > remaining) return 1;
+            remaining -= vectors[j].iov_len;
+        }
+        i += n;
+    }
+    return 0;
+}
+long md_socket_send_batch(const struct md_fs *fs,const char *exe,const unsigned long *a,int routed) {
+    unsigned count = (unsigned)a[2];
+    if (!count) return md_socket_invoke(SYS_sendmmsg,a);
+    if (count > 1024) count = 1024; // Linux caps the vector at UIO_MAXIOV.
+    for (unsigned i = 0; i < count; ++i) {
+        uintptr_t offset = i * sizeof(struct md_mmsghdr), pointer = a[1] + offset;
+        long r = -EFAULT;
+        if (pointer >= a[1] && pointer <= UINTPTR_MAX - sizeof(struct md_mmsghdr)) {
+            unsigned long args[6] = {a[0], pointer, a[3]};
+            struct md_msghdr message;
+            size_t requested=SIZE_MAX;
+            r=routed ? md_network_send_message(args,NULL,&requested)
+                : input_address(fs,exe,SYS_sendmsg,args,&message,&requested);
+            if (r >= 0) {
+                unsigned length = (unsigned)r;
+                r = md_write_memory((void *)(pointer + offsetof(struct md_mmsghdr, msg_len)),
+                    &length, sizeof(length));
+                /* A staged payload already has an exact size. Only a native
+                 * iterator needs the original vectors to check a short send. */
+                if (!r && i+1<count && (requested!=SIZE_MAX ? length<requested : message_remaining(&message,length)))
+                    return i+1;
+            }
+        }
+        // Match the kernel's partial-success contract, including a failed length
+        // write after sending the current message. Never replay that message.
+        if (r < 0) return i ? (long)i : r;
+    }
+    return count;
+}
+static long address_call(const struct md_fs *fs, const char *exe, long nr, const unsigned long *a) {
+    unsigned long accepted[6];
+    if (nr==SYS_accept) {
+        /* Android permits accept4, but may reject the equivalent legacy call.
+         * Admission has already evaluated the application's original syscall. */
+        accepted[0]=a[0]; accepted[1]=a[1]; accepted[2]=a[2];
+        accepted[3]=accepted[4]=accepted[5]=0;
+        a=accepted; nr=SYS_accept4;
+    }
+    if (md_socket_payload_native(nr,a[4])) return md_socket_invoke(nr,a);
+    if (nr == SYS_getsockopt) return md_socket_identity_option(fs, a);
+    if (nr == SYS_listen) {
+        if (!fs->endpoint[0] || domain((int)a[0])!=AF_UNIX) return md_socket_invoke(nr,a);
+        long r = md_socket_identity_call(fs, MD_IPC_LISTEN_BEGIN, (int)a[0], -1, 0, NULL, 0);
+        if (r < 0) return r;
+        r = md_socket_invoke(nr, a);
+        long published = md_socket_identity_call(fs, MD_IPC_LISTEN_END, (int)a[0], -1, r, NULL, 0);
+        return r < 0 ? r : published;
+    }
+    if (nr == SYS_getsockname || nr == SYS_getpeername || nr == SYS_accept4
+            || nr == SYS_recvfrom) {
+        if (!fs->endpoint[0] || (nr == SYS_accept4 && !a[1]))
+            return md_socket_invoke(nr, a);
+        long family = domain((int)a[0]);
+        if (family < 0) return family;
+        return family == AF_UNIX ? md_namespace_socket_output(fs, nr, a) : md_socket_invoke(nr, a);
+    }
+    if (nr == SYS_sendmmsg) {
+        return fs->endpoint[0] ? md_socket_send_batch(fs,exe,a,0) : md_socket_invoke(nr,a);
+    }
+    struct md_msghdr message;
+    return input_address(fs,exe,nr,a,&message,NULL);
+}
 long md_socket_call(const struct md_fs *fs, const char *exe, long nr, const unsigned long *a,unsigned long prepared) {
-    long r = nr == SYS_sendmsg ? md_socket_ancillary_send(fs, exe, a)
-        : nr == SYS_sendto ? md_socket_ancillary_sendto(fs,exe,a)
-        : nr == SYS_recvmsg ? md_socket_ancillary_receive(fs, exe, a,prepared)
-        : md_socket_address_call(fs, exe, nr, a);
+    if (nr==SYS_recvmsg)
+        return fs->endpoint[0] ? md_socket_ancillary_receive(fs,a,prepared) : md_socket_invoke(nr,a);
+    long r=address_call(fs,exe,nr,a);
     if (!r && nr==SYS_bind && fs->endpoint[0] && domain((int)a[0])==AF_UNIX) {
         long error=md_socket_identity_call(fs,MD_IPC_BIND,(int)a[0],-1,0,NULL,0);
         if (error<0) r=error;

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "image_tar_reader.h"
 #include "image_io.h"
+#include "image_sink.h"
 #include <errno.h>
 #include <lzma.h>
 #include <stdio.h>
@@ -46,6 +47,27 @@ static la_ssize_t xz_read(struct archive *ar, void *opaque, const void **data) {
 }
 
 void md_image_rootfs_formats(void) { puts("tar\ngzip\nzstd\nxz"); }
+
+static int copy_data(struct archive *ar, int fd, uint64_t limit, int exact, char digest[65]) {
+    struct md_image_sink sink;
+    int r = md_image_sink_begin(&sink, fd, limit, digest);
+    unsigned char buffer[65536];
+    while (!r) {
+        la_ssize_t n = archive_read_data(ar, buffer, sizeof(buffer));
+        if (n < 0) { r = -EBADMSG; break; }
+        if (!n) break;
+        if (exact && (uint64_t)n > limit - sink.size) { r = -EBADMSG; break; }
+        r = md_image_sink_write(&sink, buffer, (size_t)n);
+    }
+    if (!r && exact && sink.size != limit) r = -EBADMSG;
+    return md_image_sink_end(&sink, r);
+}
+int md_image_tar_copy(struct archive *ar, int fd, uint64_t size) {
+    return copy_data(ar, fd, size, 1, NULL);
+}
+int md_image_tar_inflate(struct archive *ar, int fd, char digest[65]) {
+    return copy_data(ar, fd, MD_IMAGE_MAX_BYTES, 0, digest);
+}
 
 int md_image_tar_open(struct archive *ar, int fd, int rootfs, struct md_image_xz **out) {
     static const unsigned char magic[] = {0xfd, '7', 'z', 'X', 'Z', 0};

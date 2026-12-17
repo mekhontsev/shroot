@@ -1,4 +1,5 @@
 #include "network_tc.h"
+#include "network_checksum.h"
 #include "network_internal.h"
 #include "netlink_attributes.h"
 #include <arpa/inet.h>
@@ -45,17 +46,13 @@ static int attrs(const void *data,size_t size,struct md_netlink_attribute *v,uns
     struct md_netlink_cursor cursor={data,size};
     struct md_netlink_attribute a; int r;
     while ((r=md_netlink_attribute_next(&cursor,&a))>0) {
-        if (!a.type || a.type>max || !(allowed&(UINT64_C(1)<<a.type))) return -EOPNOTSUPP;
+        if (!a.type || a.type>max || a.type>=64 || !(allowed&(UINT64_C(1)<<a.type))) return -EOPNOTSUPP;
         if (a.flags&~NLA_F_NESTED || v[a.type].data) return -EINVAL;
         v[a.type]=a;
     }
     return r;
 }
 #define BIT(n) (UINT64_C(1)<<(n))
-static int value(struct md_netlink_attribute a,void *out,size_t size) {
-    if (!a.data || a.size!=size) return -EINVAL;
-    memcpy(out,a.data,size); return 0;
-}
 static int kind(struct md_netlink_attribute a,const char *name) {
     return a.data && a.size==strlen(name)+1 && !memcmp(a.data,name,a.size);
 }
@@ -66,7 +63,7 @@ static int parse_action(struct md_netlink_attribute a,struct tc_csum *out) {
     r=attrs(list[1].data,list[1].size,act,TCA_ACT_MAX,BIT(TCA_ACT_KIND)|BIT(TCA_ACT_OPTIONS));
     if (r || !kind(act[TCA_ACT_KIND],"csum")) return r ? r : -EOPNOTSUPP;
     r=attrs(act[TCA_ACT_OPTIONS].data,act[TCA_ACT_OPTIONS].size,opt,TCA_CSUM_MAX,BIT(TCA_CSUM_PARMS));
-    if (!r) r=value(opt[TCA_CSUM_PARMS],out,sizeof(*out));
+    if (!r) r=md_netlink_read(&opt[TCA_CSUM_PARMS],out,sizeof(*out));
     if (r) return r;
     if (out->index || out->capab || out->refcnt || out->bindcnt
             || (out->action!=TC_ACT_PIPE && out->action!=TC_ACT_OK)
@@ -88,7 +85,7 @@ static int parse_filter(struct md_netlink_attribute options,struct filter *f) {
     f->selector.count=sel.nkeys;
     memcpy(f->selector.keys,(const char *)a.data+sizeof(sel),sel.nkeys*sizeof(struct tc_u32_key));
     for (unsigned i=0;i<sel.nkeys;++i) if (f->selector.keys[i].offmask) return -EOPNOTSUPP;
-    if (v[TCA_U32_FLAGS].data) r=value(v[TCA_U32_FLAGS],&f->flags,sizeof(f->flags));
+    if (v[TCA_U32_FLAGS].data) r=md_netlink_read(&v[TCA_U32_FLAGS],&f->flags,sizeof(f->flags));
     if (r || (f->flags&~TCA_CLS_FLAGS_SKIP_HW)) return r ? r : -EOPNOTSUPP;
     return parse_action(v[TCA_U32_ACT],&f->action);
 }
@@ -149,7 +146,7 @@ int md_network_tc_control(struct md_network_namespace *n,const struct nlmsghdr *
         v,TCA_MAX,BIT(TCA_KIND)|BIT(TCA_OPTIONS)|BIT(TCA_CHAIN));
     if (r) return r;
     if (v[TCA_CHAIN].data) {
-        uint32_t chain=0; r=value(v[TCA_CHAIN],&chain,sizeof(chain));
+        uint32_t chain=0; r=md_netlink_read(&v[TCA_CHAIN],&chain,sizeof(chain));
         if (r || chain || !filter) return r ? r : -EOPNOTSUPP;
     }
     if (v[TCA_KIND].data && !kind(v[TCA_KIND],filter ? "u32" : "htb")) return -EOPNOTSUPP;
@@ -194,13 +191,14 @@ int md_network_tc_control(struct md_network_namespace *n,const struct nlmsghdr *
     if (!filter) {
         struct md_netlink_attribute opt[TCA_HTB_MAX+1]={0};
         r=attrs(v[TCA_OPTIONS].data,v[TCA_OPTIONS].size,opt,TCA_HTB_MAX,BIT(TCA_HTB_INIT)|BIT(TCA_HTB_DIRECT_QLEN));
-        if (!r) r=value(opt[TCA_HTB_INIT],&next->htb,sizeof(next->htb));
+        if (!r) r=md_netlink_read(&opt[TCA_HTB_INIT],&next->htb,sizeof(next->htb));
         if (!r && (next->htb.version!=TC_HTB_PROTOVER || !next->htb.rate2quantum
                 || next->htb.defcls>0xffff || next->htb.debug || next->htb.direct_pkts)) r=-EOPNOTSUPP;
         if (!r && old) next->htb.direct_pkts=old->htb.direct_pkts;
         next->handle=m.tcm_handle ? m.tcm_handle : old ? old->handle : 0x10000;
         if (!old) next->direct_qlen=link->info.tx_queue_length;
-        if (!r && opt[TCA_HTB_DIRECT_QLEN].data) r=value(opt[TCA_HTB_DIRECT_QLEN],&next->direct_qlen,4);
+        if (!r && opt[TCA_HTB_DIRECT_QLEN].data)
+            r=md_netlink_read(&opt[TCA_HTB_DIRECT_QLEN],&next->direct_qlen,sizeof(next->direct_qlen));
     } else if (remove) {
         unsigned removed=0;
         for (unsigned i=0;i<next->count;) {
@@ -264,14 +262,6 @@ unsigned md_network_tc_notify(struct md_network_namespace *n,unsigned index,
 }
 static unsigned be16(const unsigned char *p) { return ((unsigned)p[0]<<8)|p[1]; }
 static void put16(unsigned char *p,unsigned v) { p[0]=(unsigned char)(v>>8); p[1]=(unsigned char)v; }
-static uint32_t sum(const unsigned char *p,size_t size,uint32_t total) {
-    while (size>=2) { total+=be16(p); p+=2; size-=2; }
-    return size ? total+((unsigned)*p<<8) : total;
-}
-static unsigned folded(uint32_t total) {
-    while (total>>16) total=(total&0xffff)+(total>>16);
-    return (~total)&0xffff;
-}
 static int matches(const struct filter *f,const unsigned char *frame,size_t size) {
     for (unsigned i=0;i<f->selector.count;++i) {
         const struct tc_u32_key *key=&f->selector.keys[i];
@@ -282,7 +272,7 @@ static int matches(const struct filter *f,const unsigned char *frame,size_t size
     }
     return 1;
 }
-static int egress(const struct md_network_tc *tc,const void *data,size_t size,void **copy) {
+static int egress(const struct md_network_tc *tc,const void *data,size_t size,struct md_network_tc_frame **copy) {
     *copy=NULL;
     if (!tc) return 0;
     if (!tc->direct_qlen) return 1;
@@ -304,22 +294,26 @@ static int egress(const struct md_network_tc *tc,const void *data,size_t size,vo
     /* IPv4 UDP checksum zero means deliberately disabled, not partial. */
     udp=udp && be16(ip+ihl+6);
     if (!(flags&TCA_CSUM_UPDATE_FLAG_IPV4HDR) && !udp) return 0;
-    unsigned char *frame=malloc(size);
-    if (!frame) return -ENOMEM;
+    if (size>SIZE_MAX-sizeof(struct md_network_tc_frame)) return -EOVERFLOW;
+    struct md_network_tc_frame *owned=malloc(sizeof(*owned)+size);
+    if (!owned) return -ENOMEM;
+    owned->next=NULL;
+    unsigned char *frame=owned->data;
     memcpy(frame,data,size); unsigned char *v4=frame+ETH_HLEN;
     if (flags&TCA_CSUM_UPDATE_FLAG_IPV4HDR) {
-        put16(v4+10,0); put16(v4+10,folded(sum(v4,ihl,0)));
+        put16(v4+10,0); put16(v4+10,md_checksum_finish(md_checksum_add(0,v4,ihl)));
     }
     if (udp) {
         unsigned char *u=v4+ihl; put16(u+6,0);
         if (be16(u+4)==length) {
-            unsigned check=folded(sum(u,length,sum(v4+12,8,IPPROTO_UDP+length)));
+            uint32_t seed=md_checksum_add(IPPROTO_UDP+length,v4+12,8);
+            unsigned check=md_checksum_finish(md_checksum_add(seed,u,length));
             put16(u+6,check ? check : 0xffff);
         }
     }
-    *copy=frame; return 0;
+    *copy=owned; return 0;
 }
-int md_network_tc_egress(struct md_network_tc *tc,const void *data,size_t size,void **copy) {
+int md_network_tc_egress(struct md_network_tc *tc,const void *data,size_t size,struct md_network_tc_frame **copy) {
     int result=egress(tc,data,size,copy);
     if (tc && !result) ++tc->htb.direct_pkts;
     return result;

@@ -232,8 +232,7 @@ static void retained_creation_finish(struct retained_memory *m,long error) {
     if (error) md_task_retained_discard(&m->retained);
     if (m->checkpoint_suspended) md_task_checkpoint_restore(&checkpoints,t->pid);
     m->checkpoint_suspended=0; m->creator=NULL; retained_creation=NULL;
-    if (m->order.queue && md_resource_order_cancel(&m->order)==1)
-        CHECK(!md_resource_order_complete(&m->order));
+    CHECK(!md_resource_order_release(&m->order));
     if (retained_barrier) CHECK(!md_task_quiesce_release(retained_barrier));
     m->error=error; m->ready=!error;
     retained_replace_finish(m,!error);
@@ -434,8 +433,7 @@ static void retained_retirement_finish(int completed) {
     if (r->borrowed) CHECK(!md_task_quiesce_return(retained_barrier,t->pid));
     if (r->broker_borrowed) md_broker_native_return(broker,t->pid);
     CHECK(!md_buffer_release(&r->buffer));
-    if (r->order.queue && md_resource_order_cancel(&r->order)==1)
-        CHECK(!md_resource_order_complete(&r->order));
+    CHECK(!md_resource_order_release(&r->order));
     if (r->memory && (completed || !r->memory->notice_committed)) private_notice_end(r->memory,1);
     CHECK(!md_task_quiesce_release(retained_barrier));
     if (r->synthetic) t->kernel_stopped=0;
@@ -794,7 +792,7 @@ void retained_destroy(void) {
         struct retained_retirement *r=retained_retirement;
         if (r->borrowed) md_task_quiesce_return(retained_barrier,r->actor->pid);
         md_buffer_release(&r->buffer);
-        if (r->order.queue && md_resource_order_cancel(&r->order)==1) md_resource_order_complete(&r->order);
+        md_resource_order_release(&r->order);
         free(r); retained_retirement=NULL;
     }
     md_task_quiesce_destroy(retained_barrier); retained_barrier=NULL;
@@ -802,7 +800,7 @@ void retained_destroy(void) {
         struct retained_memory *m=retained_memories; retained_memories=m->next;
         md_task_retained_discard(&m->retained);
         md_task_wait_untrack(&task_wait,&m->wait);
-        if (m->order.queue && md_resource_order_cancel(&m->order)==1) md_resource_order_complete(&m->order);
+        md_resource_order_release(&m->order);
         free(m);
     }
     retained_creation=NULL; notice_owners=NULL; child_sends_released=0;

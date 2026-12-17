@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "fs_mount_internal.h"
 #include "inode_internal.h"
 #include "native_mounts.h"
@@ -21,40 +22,6 @@
 #include <sys/sysmacros.h>
 #include <termios.h>
 #include <unistd.h>
-
-struct md_mount_identity { uint64_t native[4096]; unsigned guest[4096], count; };
-static int ensure_view(struct md_filesystem *fs) {
-    if (!fs->mounts) {
-        fs->mounts=md_mount_namespace_new();
-        if (!fs->mounts) return -errno;
-    }
-    return 0;
-}
-int md_fs_base_mount(struct md_filesystem *fs, int shared_memory, uint64_t *guest) {
-    int r=ensure_view(fs);
-    if (!r) *guest=shared_memory ? fs->mounts->shm_id : fs->mounts->base.id;
-    return r;
-}
-int md_fs_native_mount(struct md_filesystem *fs, uint64_t native, uint64_t *guest) {
-    if (!native) return -EINVAL;
-    int r=ensure_view(fs);
-    if (r) return r;
-    if (!fs->mounts->native_ids) {
-        fs->mounts->native_ids=calloc(1,sizeof(*fs->mounts->native_ids));
-        if (!fs->mounts->native_ids) return -ENOMEM;
-    }
-    struct md_mount_identity *ids=fs->mounts->native_ids;
-    unsigned i;
-    for (i=0; i<ids->count; ++i) if (ids->native[i]==native) break;
-    if (i==ids->count) {
-        if (i==sizeof(ids->native)/sizeof(ids->native[0])) return -ENOSPC;
-        r=md_mount_id_allocate(&ids->guest[i]);
-        if (r) return r;
-        ids->native[ids->count++]=native;
-    }
-    *guest=ids->guest[i];
-    return 0;
-}
 
 struct table_path {
     const struct md_view_mount *mount;
@@ -110,55 +77,23 @@ static int native_covered(const struct md_filesystem *fs,const struct table_path
     }
     return 0;
 }
-static int native_path(char *path) {
-    char *out=path;
-    for (const char *in=path;*in;++in) {
-        unsigned char c=*in;
-        if (c=='\\') {
-            if (in[1]<'0' || in[1]>'3' || in[2]<'0' || in[2]>'7' || in[3]<'0' || in[3]>'7') return -EPROTO;
-            c=(unsigned char)((in[1]-'0')*64+(in[2]-'0')*8+in[3]-'0');
-            if (!c) return -EPROTO;
-            in+=3;
-        }
-        *out++=(char)c;
+/* Only the native projection is cached. Guest overmounts and IDs belong to
+ * the selected view and can change without a native mountinfo event. */
+static int native_entries(struct md_filesystem *fs,FILE *out,unsigned info,unsigned *dev_id,
+        const struct table_path *paths,unsigned count,const struct md_native_mount *rows,size_t size) {
+    for (size_t i=0;i<size;++i) {
+        const struct md_native_mount *m=&rows[i];
+        if (native_covered(fs,paths,count,m->path)) continue;
+        if (!info) { fputs(m->mounts,out); continue; }
+        uint64_t id,owner=fs->mounts->base.id;
+        int r=md_fs_native_mount(fs,m->id,&id);
+        int dev=!strcmp(m->path,"/dev");
+        if (!r && !dev && strcmp(m->path,"/proc")) r=md_fs_native_mount(fs,m->parent,&owner);
+        if (r) return r;
+        if (dev) *dev_id=(unsigned)id;
+        fprintf(out,"%llu %llu %s",(unsigned long long)id,(unsigned long long)owner,m->info);
     }
-    *out=0; return 0;
-}
-
-/* Native mounts retain kernel IO and authority, but IDs identify instances in
- * the selected view, as for logical mounts. statx uses this same map. */
-static int native_entries(struct md_filesystem *fs, FILE *out, unsigned info, unsigned *dev_id,
-        const struct table_path *paths,unsigned count,const char *bytes,size_t size) {
-    int r=0;
-    FILE *in=fmemopen((void *)bytes,size,"r");
-    if (!in) return -errno;
-    char *line=NULL; size_t capacity=0;
-    while (!r && getline(&line,&capacity,in)>=0) {
-        unsigned long long raw, parent; int rest=0;
-        char device[64], root[PATH_MAX], path[PATH_MAX], options[1024];
-        if (sscanf(line,"%llu %llu %n%63s %4095s %4095s %1023s",
-                &raw,&parent,&rest,device,root,path,options)!=6) { r=-EPROTO; break; }
-        char decoded[PATH_MAX]; strcpy(decoded,path);
-        r=native_path(decoded);
-        if (r) break;
-        /* Initial native providers are not placements below a guest overmount.
-         * Do not advertise hidden host children as movable guest mounts. */
-        if (native_covered(fs,paths,count,decoded)) continue;
-        uint64_t id, owner=fs->mounts->base.id;
-        r=md_fs_native_mount(fs,raw,&id);
-        if (!r && strcmp(path,"/dev") && strcmp(path,"/proc"))
-            r=md_fs_native_mount(fs,parent,&owner);
-        if (r) break;
-        if (!strcmp(path,"/dev")) *dev_id=(unsigned)id;
-        if (info) fprintf(out,"%llu %llu %s",(unsigned long long)id,(unsigned long long)owner,line+rest);
-        else {
-            char type[128], source[PATH_MAX], *separator=strstr(line," - ");
-            if (!separator || sscanf(separator+3,"%127s %4095s",type,source)!=2) { r=-EPROTO; break; }
-            fprintf(out,"%s %s %s %s 0 0\n",source,path,type,options);
-        }
-    }
-    if (!r && ferror(in)) r=-EIO;
-    free(line); fclose(in); return r;
+    return 0;
 }
 
 static void escaped(FILE *stream, const char *text) {
@@ -207,24 +142,32 @@ static int storage_order(const void *left,const void *right) {
     if (a->inode!=b->inode) return (a->inode>b->inode)-(a->inode<b->inode);
     return strcmp(a->scope,b->scope);
 }
-static int policies_capture(struct md_filesystem *fs,struct table_path *paths,unsigned count) {
+static const struct md_inode_lifetime *table_store(struct md_filesystem *fs,const struct md_view_mount *m) {
+    if (!md_view_inode(m) || (m && (m->devpts || m->provider))) return NULL;
+    return m && m->storage ? m->storage : md_inode_store_lifetime(fs->store);
+}
+static int policies_capture(struct md_filesystem *fs,struct table_path *paths,unsigned count,
+        const struct md_view_mount *selected,int root_readonly) {
+    const struct md_inode_lifetime *root=table_store(fs,selected);
+    int ordered=1,grouped=1;
     for (unsigned i=0;i<count;++i) {
-        const struct md_view_mount *m=paths[i].mount;
-        if (!m->devpts && !m->provider && md_view_inode(m))
-            paths[i].storage=m->storage ? m->storage : md_inode_store_lifetime(fs->store);
+        paths[i].storage=table_store(fs,paths[i].mount);
+        if (i && ordered && path_order(&paths[i-1],&paths[i])>0) ordered=0;
+        if (i && grouped && storage_order(&paths[i-1],&paths[i])>0) grouped=0;
     }
     /* Read each scope once, keeping scopes from one catalogue adjacent. Bind
      * aliases must not churn the bounded connection cache. No policy survives
      * this snapshot: a peer's remount is observed on the next export. */
-    if (count>1) qsort(paths,count,sizeof(*paths),storage_order);
+    if (!grouped) qsort(paths,count,sizeof(*paths),storage_order);
     for (unsigned i=0;i<count;++i) {
         struct table_path *p=&paths[i];
-        p->readonly=i && p->storage && !storage_order(p,&paths[i-1])
-            ? paths[i-1].readonly : super_readonly(fs,p->mount);
+        if (i && p->storage && !storage_order(p,&paths[i-1])) p->readonly=paths[i-1].readonly;
+        else if (p->storage && md_inode_lifetime_same(p->storage,root)) p->readonly=root_readonly;
+        else p->readonly=super_readonly(fs,p->mount);
         if (p->readonly<0) return p->readonly;
     }
     /* Public IDs, unlike reusable slots, preserve namespace insertion order. */
-    if (count>1) qsort(paths,count,sizeof(*paths),path_order);
+    if (!ordered || !grouped) qsort(paths,count,sizeof(*paths),path_order);
     return 0;
 }
 static const char *filesystem_type(struct md_filesystem *fs,const struct md_view_mount *mount,dev_t device) {
@@ -276,9 +219,9 @@ static int filesystem_options(struct md_filesystem *fs,const struct md_view_moun
 }
 int md_fs_mount_table(struct md_filesystem *fs, unsigned info, unsigned flags) {
     if (info>1 || (flags&~(O_PATH|O_CLOEXEC))) return -EINVAL;
-    int r=ensure_view(fs);
+    int r=md_view_ensure(fs);
     if (!r) r=md_view_mount_reconcile(fs);
-    const char *native=NULL; size_t native_size=0;
+    const struct md_native_mount *native=NULL; size_t native_size=0;
     if (!r) r=md_native_mounts_read(&fs->mounts->native_mounts,&native,&native_size);
     if (r) return r;
     int fd=md_inode_temporary(fs->store);
@@ -286,8 +229,6 @@ int md_fs_mount_table(struct md_filesystem *fs, unsigned info, unsigned flags) {
     FILE *stream=fdopen(fd,"w+");
     if (!stream) { int error=-errno; close(fd); return error; }
     struct md_mount_members members={0};
-    r=md_mount_family_capture(fs->mounts,&members);
-    if (r) { fclose(stream); return r; }
     struct stat root;
     int root_fd=md_view_root_fd(fs);
     r=root_fd<0 ? root_fd : fstat(root_fd,&root) ? -errno : 0;
@@ -296,9 +237,18 @@ int md_fs_mount_table(struct md_filesystem *fs, unsigned info, unsigned flags) {
     struct table_path *paths=NULL; unsigned count=0;
     if (!r) r=paths_capture(fs,selected,&paths,&count);
     unsigned dev_id=fs->mounts->base.id;
-    int readonly=super_readonly(fs,selected);
+    /* Only local master links need a family snapshot to resolve live peers.
+     * The mounts format does not report propagation at all. */
+    if (!r && info) for (unsigned i=0;i<=count;++i) {
+        const struct md_view_mount *m=i ? paths[i-1].mount : selected;
+        if (m && m->links.master && !md_mount_links_foreign(&m->links)) {
+            r=md_mount_family_capture(fs->mounts,&members);
+            break;
+        }
+    }
+    int readonly=r ? 0 : super_readonly(fs,selected);
     if (!r && readonly<0) r=readonly;
-    if (!r) r=policies_capture(fs,paths,count);
+    if (!r && count) r=policies_capture(fs,paths,count,selected,readonly);
     if (!r) {
         if (!md_view_base(fs->mounts,selected)) {
             const struct md_view_mount *m=selected;
@@ -329,7 +279,7 @@ int md_fs_mount_table(struct md_filesystem *fs, unsigned info, unsigned flags) {
     if (!r && (fflush(stream) || ferror(stream))) r=-EIO;
     int readable=-1;
     if (!r) {
-        char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
+        char path[64]; md_descriptor_path(path,0,fd);
         readable=open(path,(int)flags|O_CLOEXEC);
         if (readable<0) r=-errno;
     }
@@ -634,7 +584,7 @@ void md_fs_mount_table_open(struct md_filesystem *fs,const struct md_fs_request 
     /* The caller opens this proc inode before delegation. Never substitute
      * the caller's mount view for another task, or read Android's mount table. */
     char path[PATH_MAX];
-    int error=md_view_fdpath(q->directory[0],path,sizeof(path));
+    int error=md_host_fd_name(q->directory[0],path,sizeof(path));
     struct md_proc_path proc=md_proc_path_for(error ? "" : path,0,0);
     if (!error && (proc.kind!=MD_PROC_FOREIGN || *proc.tail
             || proc.foreign_kind!=(q->mode ? MD_PROC_MOUNTINFO : MD_PROC_MOUNTS))) error=-EINVAL;

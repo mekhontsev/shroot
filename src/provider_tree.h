@@ -29,7 +29,10 @@ struct md_provider_tree_ops {
     void *(*retain)(void *);
     void (*release)(void *);
     /* Return 1 with an owned control, 0 for an ordinary node, or -errno. */
-    int (*control)(void *,int fd,struct md_control_file *);
+    int (*control)(void *,const struct stat *,struct md_control_file *);
+    /* Only providers whose private regular carriers change type or inode
+     * need to project readdir metadata. This does not open a control. */
+    int (*entry)(void *,dev_t,ino_t,struct stat *);
     unsigned long filesystem;
     /* Optional lower-tree projection, including ancestor directories. Upper
      * nodes remain independently visible. Called only for path discovery. */
@@ -64,12 +67,21 @@ int md_provider_tree_root_matches(const struct md_provider_tree *,const struct s
 int md_provider_tree_step_path(struct md_provider_tree *,const char *directory,const char *,int host);
 int md_provider_tree_lookup(struct md_provider_tree *,int directory,const struct stat *,const char *,
     const struct md_control_actor *,struct md_provider_lookup **);
-/* Optional metadata must describe this same retained FD. Root identities are
- * stable for the tree's lifetime; other paths are resolved on demand. */
-int md_provider_tree_path(struct md_provider_tree *,int fd,const struct stat *,char *,size_t);
+/* Optional metadata must describe this same retained FD. The path and its
+ * optional private-layer classification come from a single live lookup. */
+int md_provider_tree_resolve(struct md_provider_tree *,int fd,const struct stat *,char *,size_t,int *upper);
+static inline int md_provider_tree_path(struct md_provider_tree *tree,int fd,const struct stat *st,char *out,size_t size) {
+    return md_provider_tree_resolve(tree,fd,st,out,size,NULL);
+}
 ssize_t md_provider_tree_getdents(struct md_provider_tree *,int fd,void *,size_t);
-ssize_t md_provider_tree_host_getdents(struct md_provider_tree *,int fd,void *,size_t);
-int md_provider_tree_control(struct md_provider_tree *,int fd,struct md_control_file *);
+enum md_provider_layers { MD_PROVIDER_MERGED, MD_PROVIDER_UPPER, MD_PROVIDER_LOWER };
+/* The canonical directory belongs to this fd and this operation, as for step_path. */
+ssize_t md_provider_tree_read_directory(struct md_provider_tree *,int fd,const char *directory,
+    enum md_provider_layers,void *,size_t);
+int md_provider_tree_control(struct md_provider_tree *,int fd,const struct stat *,struct md_control_file *);
+/* Resolve a private carrier once. A lower or unrelated object returns 0;
+ * an upper object returns 1, optionally with its current relative path. */
+int md_provider_tree_upper(struct md_provider_tree *,int fd,const struct stat *,char *,size_t);
 int md_provider_tree_private(struct md_provider_tree *,int fd);
 int md_provider_tree_readonly(struct md_provider_tree *,int fd);
 unsigned long md_provider_tree_filesystem(struct md_provider_tree *);

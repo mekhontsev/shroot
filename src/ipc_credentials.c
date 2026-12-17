@@ -1,13 +1,19 @@
 #define _GNU_SOURCE
 #include "ipc_credentials.h"
+#include "ipc_socket_name.h"
+#include "descriptor_path.h"
+#include "path_number.h"
+#include "host_random.h"
+#include "socket_abi.h"
+#include "inode_endpoint.h"
 #include "fd_messages.h"
 #include "fd_bundle.h"
 #include "ipc_scope.h"
 #include "storage_database.h"
+#include "sealed_manifest.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/memfd.h>
 #include <limits.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
@@ -15,15 +21,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+enum lookup { NATIVE, PEER, CONNECTION, DESTINATION_NAME, DESTINATION_INODE, LOOKUP_COUNT };
 struct md_ipc_credentials {
     sqlite3 *db;
+    sqlite3_stmt *queries[LOOKUP_COUNT];
     struct md_ipc_scope *scope;
     int gate, directory;
     enum md_ipc_ancillary_transport offer;
@@ -36,6 +43,45 @@ static int statement(struct md_ipc_credentials *s, const char *text, sqlite3_stm
 static int execute(struct md_ipc_credentials *s, const char *text) {
     return md_database_error(s->db,sqlite3_exec(s->db, text, NULL, NULL, NULL));
 }
+/* One worker per connection. Reuse the program, never its results or read
+ * transaction: every lookup resets before releasing the metadata gate. */
+static int lookup(struct md_ipc_credentials *s,enum lookup slot,sqlite3_stmt **q) {
+    static const char *const queries[LOOKUP_COUNT]={
+        [NATIVE]="SELECT 1 FROM native_sockets WHERE cookie=?1",
+        [PEER]="SELECT peer,valid FROM connections WHERE cookie=?1",
+        [CONNECTION]=("SELECT link,transport,valid,side,0 FROM connections WHERE cookie=?1 "
+            "UNION ALL SELECT link,transport,1,1,1 FROM datagrams WHERE cookie=?1 LIMIT 1"),
+        [DESTINATION_NAME]="SELECT link,transport FROM datagrams WHERE name=?1",
+        [DESTINATION_INODE]="SELECT link,transport FROM datagrams WHERE device=?1 AND inode=?2",
+    };
+    if (!s->queries[slot]) {
+        int r=statement(s,queries[slot],&s->queries[slot]);
+        if (r) return r;
+    }
+    *q=s->queries[slot];
+    return 0;
+}
+static int cookie_row(struct md_ipc_credentials *s,enum lookup slot,uint64_t key,sqlite3_stmt **q) {
+    int r=lookup(s,slot,q);
+    if (!r) r=sql(sqlite3_bind_int64(*q,1,(sqlite3_int64)key));
+    if (r) return r;
+    int step=md_database_step(*q);
+    return step==SQLITE_ROW ? 0 : step==SQLITE_DONE ? -ENODATA : step;
+}
+static int read_transport(sqlite3_stmt *q,int column,enum md_ipc_ancillary_transport *out) {
+    if (sqlite3_column_type(q,column)!=SQLITE_INTEGER) return -EPROTO;
+    sqlite3_int64 value=sqlite3_column_int64(q,column);
+    if (value!=MD_IPC_TRANSPORT_NATIVE && value!=MD_IPC_TRANSPORT_ORIGINS_V1) return -EPROTO;
+    *out=(enum md_ipc_ancillary_transport)value;
+    return 0;
+}
+static int read_route(sqlite3_stmt *q,int column,struct md_ipc_connection *connection,
+        enum md_ipc_ancillary_transport *transport) {
+    if (sqlite3_column_type(q,column)!=SQLITE_BLOB
+            || sqlite3_column_bytes(q,column)!=sizeof(connection->link)) return -EPROTO;
+    memcpy(connection->link,sqlite3_column_blob(q,column),sizeof(connection->link));
+    return read_transport(q,column+1,transport);
+}
 void md_ipc_credentials_close(struct md_ipc_credentials *s) {
     if (!s) return;
     if (s->scope) {
@@ -43,6 +89,7 @@ void md_ipc_credentials_close(struct md_ipc_credentials *s) {
         s->scope->local_messages=NULL;
         md_fd_messages_free(messages);
     }
+    for (unsigned i=0;i<LOOKUP_COUNT;++i) sqlite3_finalize(s->queries[i]);
     if (s->db) sqlite3_close(s->db);
     if (s->directory>=0) close(s->directory);
     md_ipc_scope_release(s->scope);
@@ -110,7 +157,12 @@ int md_ipc_credentials_open(const char *store, enum md_ipc_ancillary_transport o
     if (r) md_ipc_credentials_close(s); else *out=s;
     return r;
 }
-static int socket_key(int fd, uint64_t *cookie, int *socket_type) {
+int md_ipc_socket_cookie(int fd,uint64_t *cookie) {
+    socklen_t size=sizeof(*cookie);
+    if (getsockopt(fd,SOL_SOCKET,SO_COOKIE,cookie,&size)) return -errno;
+    return size==sizeof(*cookie) && *cookie ? 0 : -EPROTO;
+}
+int md_ipc_socket_identify(int fd,struct md_ipc_socket_key *out) {
     int domain = 0, type = 0;
     socklen_t n = sizeof(domain);
     if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &n)) return -errno;
@@ -120,26 +172,15 @@ static int socket_key(int fd, uint64_t *cookie, int *socket_type) {
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n)) return -errno;
     if (n!=sizeof(type)) return -EPROTO;
     if (type != SOCK_STREAM && type != SOCK_SEQPACKET && type != SOCK_DGRAM) return -EPROTOTYPE;
-    n = sizeof(*cookie);
-    if (getsockopt(fd, SOL_SOCKET, SO_COOKIE, cookie, &n)) return -errno;
-    if (n!=sizeof(*cookie)) return -EPROTO;
-    if (socket_type) *socket_type=type;
+    uint64_t cookie;
+    int error=md_ipc_socket_cookie(fd,&cookie);
+    if (error) return error;
+    *out=(struct md_ipc_socket_key){.cookie=cookie,.type=type};
     return 0;
 }
-static int private_path_endpoint(const char *name) {
-    static const char prefix[]="md-guest-inode-";
-    return !strncmp(name,prefix,sizeof(prefix)-1) && strlen(name+sizeof(prefix)-1)==32
-        && strspn(name+sizeof(prefix)-1,"0123456789abcdef")==32;
-}
-int md_ipc_socket_path_publish(struct md_ipc_credentials *s,int fd,const char *path) {
-    struct sockaddr_un address={0}; socklen_t size=sizeof(address);
-    if (!s || !path || !*path || strlen(path)>sizeof(address.sun_path)) return -EINVAL;
-    if (getsockname(fd,(void *)&address,&size)) return -errno;
-    size_t head=offsetof(struct sockaddr_un,sun_path);
-    if (address.sun_family!=AF_UNIX || size<=head+1 || size>=sizeof(address) || address.sun_path[0]) return -EINVAL;
-    address.sun_path[size-head]=0;
-    const char *endpoint=address.sun_path+1;
-    if (!private_path_endpoint(endpoint)) return -EINVAL;
+int md_ipc_socket_path_publish(struct md_ipc_credentials *s,const char *endpoint,const char *path) {
+    if (!s || !path || !*path || strlen(path)>sizeof(((struct sockaddr_un *)0)->sun_path)
+            || !md_inode_endpoint_channel(endpoint)) return -EINVAL;
     sqlite3_stmt *q=NULL;
     int r=statement(s,"INSERT INTO socket_paths(endpoint,path) VALUES(?1,?2)",&q);
     if (!r) r=sql(sqlite3_bind_text(q,1,endpoint,-1,SQLITE_STATIC));
@@ -149,7 +190,7 @@ int md_ipc_socket_path_publish(struct md_ipc_credentials *s,int fd,const char *p
 }
 int md_ipc_socket_path(struct md_ipc_credentials *s,const char *endpoint,char *out,size_t size) {
     if (!s || !endpoint || !out) return -EINVAL;
-    if (!private_path_endpoint(endpoint)) return -ENOENT;
+    if (!md_inode_endpoint_channel(endpoint)) return -ENOENT;
     sqlite3_stmt *q=NULL;
     int r=statement(s,"SELECT path FROM socket_paths WHERE endpoint=?1",&q);
     if (!r) r=sql(sqlite3_bind_text(q,1,endpoint,-1,SQLITE_STATIC));
@@ -173,18 +214,16 @@ static int optional_socket_key(int fd, uint64_t *cookie) {
     int flags=fcntl(fd,F_GETFL);
     if (flags<0) return -errno;
     if (flags&O_PATH) return 0;
-    int r=socket_key(fd,cookie,NULL);
+    struct md_ipc_socket_key key;
+    int r=md_ipc_socket_identify(fd,&key);
+    if (!r) *cookie=key.cookie;
     return r==-EAFNOSUPPORT || r==-EPROTOTYPE ? 0 : r ? r : 1;
 }
 static int native_socket(struct md_ipc_credentials *s, uint64_t cookie) {
     sqlite3_stmt *q=NULL;
-    int r=statement(s,"SELECT 1 FROM native_sockets WHERE cookie=?1",&q);
-    if (!r) {
-        sqlite3_bind_int64(q,1,(sqlite3_int64)cookie);
-        int step=sqlite3_step(q);
-        r=step==SQLITE_ROW ? 1 : step==SQLITE_DONE ? 0 : -EIO;
-    }
-    sqlite3_finalize(q); return r;
+    int r=cookie_row(s,NATIVE,cookie,&q);
+    if (q) sqlite3_reset(q);
+    return r==-ENODATA ? 0 : r ? r : 1;
 }
 static int expose(struct md_ipc_credentials *s, const uint64_t *keys, unsigned count, int inherited) {
     if (!count) return 0;
@@ -214,8 +253,8 @@ static int expose(struct md_ipc_credentials *s, const uint64_t *keys, unsigned c
     flock(s->gate,LOCK_UN); return r;
 }
 int md_ipc_credentials_native(struct md_ipc_credentials *s, const int *fds, unsigned count) {
-    if (!s || (count && !fds) || count>253) return -EINVAL;
-    uint64_t keys[253]; unsigned n=0;
+    if (!s || (count && !fds) || count>MD_FD_RECEIPT_MAX) return -EINVAL;
+    uint64_t keys[MD_FD_RECEIPT_MAX]; unsigned n=0;
     for (unsigned i=0;i<count;++i) {
         int r=optional_socket_key(fds[i],&keys[n]);
         if (r<0) return r;
@@ -225,24 +264,29 @@ int md_ipc_credentials_native(struct md_ipc_credentials *s, const int *fds, unsi
 }
 int md_ipc_inherited_capture(struct md_ipc_inherited *out) {
     if (!out || out->cookies || out->count) return -EINVAL;
-    DIR *dir=opendir("/proc/self/fd");
+    DIR *dir=opendir(MD_LOCAL_FD_DIRECTORY);
     if (!dir) return -errno;
     struct md_ipc_inherited found={0}; int r=0;
+    size_t capacity=0;
     for (;;) {
         errno=0; struct dirent *entry=readdir(dir);
         if (!entry) { if (errno) r=-errno; break; }
-        char *end; long fd=strtol(entry->d_name,&end,10);
-        if (*end || fd<0 || fd>INT_MAX || fd==dirfd(dir)) continue;
-        int flags=fcntl((int)fd,F_GETFD);
+        int fd=md_path_number(entry->d_name,NULL);
+        if (fd<0 || fd==dirfd(dir)) continue;
+        int flags=fcntl(fd,F_GETFD);
         if (flags<0) { r=-errno; break; }
         if (flags&FD_CLOEXEC) continue;
         uint64_t cookie;
-        r=optional_socket_key((int)fd,&cookie);
+        r=optional_socket_key(fd,&cookie);
         if (r<0) break;
         if (!r) continue;
-        uint64_t *more=realloc(found.cookies,(found.count+1)*sizeof(*more));
-        if (!more) { r=-ENOMEM; break; }
-        found.cookies=more; found.cookies[found.count++]=cookie; r=0;
+        if (found.count==capacity) {
+            capacity=capacity ? 2*capacity : 8;
+            uint64_t *more=realloc(found.cookies,capacity*sizeof(*more));
+            if (!more) { r=-ENOMEM; break; }
+            found.cookies=more;
+        }
+        found.cookies[found.count++]=cookie; r=0;
     }
     closedir(dir);
     if (r) free(found.cookies); else *out=found;
@@ -256,20 +300,20 @@ void md_ipc_inherited_release(struct md_ipc_inherited *inherited) {
     free(inherited->cookies); *inherited=(struct md_ipc_inherited){0};
 }
 static int address(int fd, int peer, struct sockaddr_un *out, int *size) {
-    socklen_t n = sizeof(*out);
-    memset(out, 0, sizeof(*out));
-    if ((peer ? getpeername(fd, (void *)out, &n) : getsockname(fd, (void *)out, &n))) return -errno;
-    if (out->sun_family != AF_UNIX || n > sizeof(*out) || n < offsetof(struct sockaddr_un, sun_path)) return -EINVAL;
+    socklen_t n;
+    int error=md_ipc_socket_name(fd,peer,out,&n);
+    if (error) return error;
     *size = (int)n - offsetof(struct sockaddr_un, sun_path); return 0;
 }
 static int decode_name(const char *hex, struct sockaddr_un *a, int *size) {
     *a = (struct sockaddr_un){.sun_family=AF_UNIX};
     size_t n = hex ? strlen(hex) : 0;
     if (!n || n % 2 || n > 2 * sizeof(a->sun_path)) return -EINVAL;
+    static const char digits[]="0123456789abcdef";
     for (size_t i = 0; i < n / 2; ++i) {
-        const char *hi = strchr("0123456789abcdef", hex[2*i]), *lo = strchr("0123456789abcdef", hex[2*i+1]);
+        const char *hi = strchr(digits, hex[2*i]), *lo = strchr(digits, hex[2*i+1]);
         if (!hi || !lo) return -EINVAL;
-        a->sun_path[i] = (char)(((hi - "0123456789abcdef") << 4) | (lo - "0123456789abcdef"));
+        a->sun_path[i] = (char)(((hi - digits) << 4) | (lo - digits));
     }
     *size = (int)n/2; return 0;
 }
@@ -397,11 +441,13 @@ static int connect_begin(struct md_ipc_credentials *s, const struct md_fs_reques
         if (step != SQLITE_ROW) r = -EIO;
         else if (!sqlite3_column_int(q, 2)) r = -EAGAIN;
         else {
-            r = blob_copy(q, 0, &peer, &peer_size); revision = sqlite3_column_int64(q, 1);
-            int offered=sqlite3_column_int(q,3);
-            if (sqlite3_column_type(q,3)!=SQLITE_INTEGER || offered<0 || offered>MD_IPC_TRANSPORT_ORIGINS_V1)
-                r=-EPROTONOSUPPORT;
-            else if ((unsigned)offered==s->offer) transport=s->offer;
+            enum md_ipc_ancillary_transport offered;
+            if (read_transport(q,3,&offered)) r=-EPROTONOSUPPORT;
+            else {
+                if (offered==s->offer) transport=s->offer;
+                revision=sqlite3_column_int64(q,1);
+                r=blob_copy(q,0,&peer,&peer_size);
+            }
         }
     }
     sqlite3_finalize(q);
@@ -422,18 +468,17 @@ static int connect_begin(struct md_ipc_credentials *s, const struct md_fs_reques
         /* A private transport name identifies this exact connecting socket to
          * accept(), without payload framing, PID guesses or netlink privilege.
          * The address adapter hides this implementation name from the guest. */
-        unsigned char random[16];
-        if (getrandom(random, sizeof(random), 0) != sizeof(random)) r = -EIO;
+        static const char prefix[]=MD_IPC_PEER_PREFIX;
+        r=md_random_id(local.sun_path+sizeof(prefix));
         if (!r) {
-            memcpy(local.sun_path + 1, "md-guest-peer-", 14);
-            for (unsigned i = 0; i < sizeof(random); i++) snprintf(local.sun_path + 15 + 2*i, 3, "%02x", random[i]);
-            local_size = 47;
+            memcpy(local.sun_path+1,prefix,sizeof(prefix)-1);
+            local_size=sizeof(prefix)+32;
             if (bind(req->directory[0], (void *)&local, (socklen_t)(offsetof(struct sockaddr_un, sun_path)+local_size))) r = -errno;
             else hidden = 1;
         }
     }
     struct md_ipc_connection connection={0};
-    if (!r && getrandom(connection.link, sizeof(connection.link), 0) != sizeof(connection.link)) r = -EIO;
+    if (!r) r=md_random_bytes(connection.link,sizeof(connection.link));
     if (!r) r = save_connection(s, key, &local, local_size, self, bytes, peer, peer_size,
         &endpoint, size, revision, hidden, 2, &connection, transport);
     if (!r) result->position = 1;
@@ -480,8 +525,9 @@ static int accept_peer(struct md_ipc_credentials *s, int fd, uint64_t key) {
     struct ucred actual; socklen_t actual_size=sizeof(actual);
     if (!r && getsockopt(fd,SOL_SOCKET,SO_PEERCRED,&actual,&actual_size)) r=-errno;
     if (r) return r;
+    if (actual_size!=sizeof(actual)) return -ESTALE;
     sqlite3_stmt *q = NULL;
-    r = statement(s, "SELECT identity,link,side,valid,transport,EXISTS(SELECT 1 FROM endpoints "
+    r = statement(s, "SELECT identity,link,transport,valid,side,EXISTS(SELECT 1 FROM endpoints "
         "WHERE endpoints.name=connections.endpoint AND endpoints.revision=connections.revision AND ready=1) "
         "FROM connections WHERE name=?1 AND endpoint=?2 AND valid>=0", &q);
     void *id = NULL; size_t bytes = 0;
@@ -497,17 +543,14 @@ static int accept_peer(struct md_ipc_credentials *s, int fd, uint64_t key) {
             if (r) break;
             if (((const struct md_ipc_identity *)candidate)->pid!=actual.pid) continue;
             if (id) { r=-ESTALE; break; }
-            if (sqlite3_column_int(q,3)!=1 && sqlite3_column_int(q,3)!=2) { r=-ESTALE; break; }
-            if (sqlite3_column_int(q,3)==2 && !sqlite3_column_int(q,5)) { r=-ESTALE; break; }
-            if (sqlite3_column_bytes(q, 1) != sizeof(connection.link)
-                    || sqlite3_column_type(q, 2)!=SQLITE_INTEGER
-                    || sqlite3_column_int(q, 2)!=0
-                    || sqlite3_column_type(q,4)!=SQLITE_INTEGER
-                    || (unsigned)sqlite3_column_int(q,4)>MD_IPC_TRANSPORT_ORIGINS_V1) { r=-EPROTO; break; }
-            r=blob_copy(q,0,&id,&bytes);
+            sqlite3_int64 valid=sqlite3_column_int64(q,3);
+            if (valid!=1 && !(valid==2 && sqlite3_column_int(q,5))) { r=-ESTALE; break; }
+            if (sqlite3_column_type(q,4)!=SQLITE_INTEGER || sqlite3_column_int64(q,4)!=0) { r=-EPROTO; break; }
+            r=read_route(q,1,&connection,&transport);
             if (!r) {
-                memcpy(connection.link,sqlite3_column_blob(q,1),sizeof(connection.link));
-                transport=(enum md_ipc_ancillary_transport)sqlite3_column_int(q,4);
+                id=malloc(candidate_bytes);
+                if (!id) { r=-ENOMEM; break; }
+                memcpy(id,candidate,candidate_bytes); bytes=candidate_bytes;
             }
         }
         if (!r && step!=SQLITE_DONE) r=-EIO;
@@ -519,16 +562,13 @@ static int accept_peer(struct md_ipc_credentials *s, int fd, uint64_t key) {
 static int peer_snapshot(struct md_ipc_credentials *s, const struct md_identity *viewer, const struct md_pid_identity *process, const struct md_fs_request *req,
         uint64_t key, struct md_fs_result *result, const struct md_fs_output *output) {
     sqlite3_stmt *q = NULL;
-    int r = statement(s, "SELECT peer,valid FROM connections WHERE cookie=?1", &q);
+    int r=cookie_row(s,PEER,key,&q);
     const void *id = NULL; size_t bytes = 0;
     if (!r) {
-        sqlite3_bind_int64(q, 1, (sqlite3_int64)key);
-        int step = sqlite3_step(q);
-        if (step == SQLITE_ROW) {
-            if (sqlite3_column_int(q, 1) < 0) r = -ENODATA;
-            else if (sqlite3_column_int(q, 1) != 1) r = -ESTALE;
-            else r = blob_view(q, 0, &id, &bytes);
-        } else r = step == SQLITE_DONE ? -ENODATA : -EIO;
+        sqlite3_int64 valid=sqlite3_column_int64(q,1);
+        if (valid<0) r=-ENODATA;
+        else if (valid!=1) r=-ESTALE;
+        else r=blob_view(q,0,&id,&bytes);
     }
     if (!r) r=peer_matches(req->directory[0],id);
     const struct snapshot *saved=id;
@@ -540,7 +580,7 @@ static int peer_snapshot(struct md_ipc_credentials *s, const struct md_identity 
         *visible=saved->ids;
         int pid=md_pid_numbers_visible(saved->groups+saved->ids.group_count,
             saved->process_count*sizeof(struct md_pid_number_value),md_pid_identity_namespace(process),saved->ids.pid);
-        if (pid<0) { sqlite3_finalize(q); return pid; }
+        if (pid<0) { sqlite3_reset(q); return pid; }
         visible->pid=pid;
         uint32_t *groups=(void *)(visible+1);
         if (req->mode) memcpy(groups,saved->groups,saved->ids.group_count*sizeof(uint32_t));
@@ -552,64 +592,63 @@ static int peer_snapshot(struct md_ipc_credentials *s, const struct md_identity 
                 groups[i]=md_identity_visible_id(viewer,1,groups[i]);
         }
     }
-    sqlite3_finalize(q); return r;
+    if (q) sqlite3_reset(q);
+    return r;
 }
 static int connection_key(struct md_ipc_credentials *s, uint64_t key, struct md_ipc_connection *out,
         enum md_ipc_ancillary_transport *transport, int *receive_only) {
     sqlite3_stmt *q = NULL;
     struct md_ipc_connection connection={0};
-    int r = statement(s, "SELECT link,valid,side,transport,0 FROM connections WHERE cookie=?1 "
-        "UNION ALL SELECT link,1,1,transport,1 FROM datagrams WHERE cookie=?1 LIMIT 1", &q);
+    int r=cookie_row(s,CONNECTION,key,&q);
     enum md_ipc_ancillary_transport selected=MD_IPC_TRANSPORT_NATIVE;
     int endpoint=0;
     if (!r) {
-        sqlite3_bind_int64(q, 1, (sqlite3_int64)key);
-        int step = sqlite3_step(q);
-        if (step != SQLITE_ROW) r = step == SQLITE_DONE ? -ENODATA : -EIO;
-        else if (sqlite3_column_int(q, 1) != 1) r = -ESTALE;
-        else if (sqlite3_column_bytes(q, 0) != sizeof(connection.link)
-                || sqlite3_column_type(q, 2)!=SQLITE_INTEGER
-                || (unsigned)sqlite3_column_int(q, 2)>1
-                || sqlite3_column_type(q,3)!=SQLITE_INTEGER
-                || (unsigned)sqlite3_column_int(q,3)>MD_IPC_TRANSPORT_ORIGINS_V1) r = -EPROTO;
-        else {
-            memcpy(connection.link, sqlite3_column_blob(q, 0), sizeof(connection.link));
-            connection.side=(unsigned)sqlite3_column_int(q, 2);
-            selected=(enum md_ipc_ancillary_transport)sqlite3_column_int(q,3);
-            endpoint=sqlite3_column_int(q,4);
-        }
+        if (sqlite3_column_int64(q,2)!=1) r=-ESTALE;
+        else if (sqlite3_column_type(q,3)!=SQLITE_INTEGER || (uint64_t)sqlite3_column_int64(q,3)>1)
+            r=-EPROTO;
+        else r=read_route(q,0,&connection,&selected);
     }
-    sqlite3_finalize(q);
     if (!r) {
+        connection.side=(unsigned)sqlite3_column_int(q,3);
+        endpoint=sqlite3_column_int(q,4);
         *out=connection;
         if (transport) *transport=selected;
         if (receive_only) *receive_only=endpoint;
     }
+    if (q) sqlite3_reset(q);
     return r;
 }
-static int connection_snapshot(struct md_ipc_credentials *s, int fd, struct md_ipc_connection *out,
+static int connection_snapshot(struct md_ipc_credentials *s, uint64_t key, struct md_ipc_connection *out,
         enum md_ipc_ancillary_transport *transport, int *receive_only) {
-    if (!s) return -ENOTSUP;
-    if (!out) return -EINVAL;
-    uint64_t key;
-    int r=socket_key(fd,&key,NULL);
     /* EVENT_WAIT: metadata gate release; interruption returns an error without
      * publishing a connection or running any application IO. */
-    if (!r && flock(s->gate,LOCK_EX)) r=-errno;
-    if (r) return r;
-    r=connection_key(s,key,out,transport,receive_only);
+    if (flock(s->gate,LOCK_EX)) return -errno;
+    int r=connection_key(s,key,out,transport,receive_only);
     flock(s->gate,LOCK_UN);
     return r;
 }
 int md_ipc_credentials_connection(struct md_ipc_credentials *s, int fd, struct md_ipc_connection *out) {
-    return connection_snapshot(s,fd,out,NULL,NULL);
+    if (!s) return -ENOTSUP;
+    if (!out) return -EINVAL;
+    struct md_ipc_socket_key key;
+    int r=md_ipc_socket_identify(fd,&key);
+    return r ? r : connection_snapshot(s,key.cookie,out,NULL,NULL);
 }
 int md_ipc_credentials_bind(struct md_ipc_credentials *s, int fd, struct md_ipc_binding *out) {
     if (!out || out->scope) return -EINVAL;
+    if (!s) return -ENOTSUP;
+    struct md_ipc_socket_key key;
+    int r=md_ipc_socket_identify(fd,&key);
+    return r ? r : md_ipc_credentials_bind_key(s,&key,out);
+}
+int md_ipc_credentials_bind_key(struct md_ipc_credentials *s,const struct md_ipc_socket_key *key,
+        struct md_ipc_binding *out) {
+    if (!s) return -ENOTSUP;
+    if (!key || !key->type || !out || out->scope) return -EINVAL;
     struct md_ipc_connection connection;
     enum md_ipc_ancillary_transport transport;
     int receive_only=0;
-    int r=connection_snapshot(s,fd,&connection,&transport,&receive_only);
+    int r=connection_snapshot(s,key->cookie,&connection,&transport,&receive_only);
     if (!r) {
         atomic_fetch_add_explicit(&s->scope->refs,1,memory_order_relaxed);
         *out=(struct md_ipc_binding){.connection=connection,.scope=s->scope,.transport=transport,
@@ -628,10 +667,14 @@ static int datagram_bind(struct md_ipc_credentials *s,int fd,uint64_t key) {
     r=address(fd,0,&name,&length);
     if (r || !length) return r ? r : -EINVAL;
     struct stat st={0};
-    if (name.sun_path[0] && (length>=(int)sizeof(name.sun_path) || stat(name.sun_path,&st)))
-        return length>=(int)sizeof(name.sun_path) ? -ENAMETOOLONG : -errno;
+    if (name.sun_path[0]) {
+        char path[sizeof(name.sun_path)+1];
+        memcpy(path,name.sun_path,length); path[length]=0;
+        if (stat(path,&st)) return -errno;
+    }
     unsigned char link[16];
-    if (getrandom(link,sizeof(link),0)!=sizeof(link)) return -EIO;
+    r=md_random_bytes(link,sizeof(link));
+    if (r) return r;
     sqlite3_stmt *q=NULL;
     r=statement(s,"INSERT INTO datagrams VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(name) DO UPDATE SET "
         "cookie=excluded.cookie,device=excluded.device,inode=excluded.inode,link=excluded.link,transport=excluded.transport",&q);
@@ -654,24 +697,28 @@ int md_ipc_credentials_destination(struct md_ipc_credentials *s,const struct soc
      * performed while this gate is held; interruption fails preparation. */
     if (flock(s->gate,LOCK_EX)) return -errno;
     sqlite3_stmt *q=NULL;
-    int r=statement(s,anchor>=0
-        ? "SELECT link,transport FROM datagrams WHERE device=?1 AND inode=?2"
-        : "SELECT link,transport FROM datagrams WHERE name=?1",&q);
-    struct md_ipc_connection route={0}; int transport=0;
-    if (!r) {
-        if (anchor>=0) { sqlite3_bind_int64(q,1,st.st_dev); sqlite3_bind_int64(q,2,st.st_ino); }
-        else sqlite3_bind_blob(q,1,name->sun_path,(int)(length - offsetof(struct sockaddr_un,sun_path)),SQLITE_STATIC);
-        int step=sqlite3_step(q);
-        if (step!=SQLITE_ROW) r=step==SQLITE_DONE ? -ENODATA : -EIO;
-        else if (sqlite3_column_bytes(q,0)!=sizeof(route.link)
-                || (unsigned)(transport=sqlite3_column_int(q,1))>MD_IPC_TRANSPORT_ORIGINS_V1) r=-EPROTO;
-        else memcpy(route.link,sqlite3_column_blob(q,0),sizeof(route.link));
+    int r=lookup(s,anchor>=0 ? DESTINATION_INODE : DESTINATION_NAME,&q);
+    struct md_ipc_connection route={0};
+    enum md_ipc_ancillary_transport transport;
+    if (!r && anchor>=0) {
+        r=sql(sqlite3_bind_int64(q,1,st.st_dev));
+        if (!r) r=sql(sqlite3_bind_int64(q,2,st.st_ino));
+    } else if (!r) {
+        r=sql(sqlite3_bind_blob(q,1,name->sun_path,(int)(length - offsetof(struct sockaddr_un,sun_path)),SQLITE_STATIC));
     }
-    sqlite3_finalize(q); flock(s->gate,LOCK_UN);
+    if (!r) {
+        int step=md_database_step(q);
+        r=step==SQLITE_ROW ? read_route(q,0,&route,&transport) : step==SQLITE_DONE ? -ENODATA : step;
+    }
+    if (q) {
+        sqlite3_reset(q);
+        if (anchor<0) sqlite3_clear_bindings(q);
+    }
+    flock(s->gate,LOCK_UN);
     if (!r) {
         atomic_fetch_add_explicit(&s->scope->refs,1,memory_order_relaxed);
         *out=(struct md_ipc_binding){.connection=route,.scope=s->scope,
-            .transport=(unsigned)transport==s->offer ? s->offer : MD_IPC_TRANSPORT_NATIVE};
+            .transport=transport==s->offer ? s->offer : MD_IPC_TRANSPORT_NATIVE};
     }
     return r;
 }
@@ -722,18 +769,17 @@ static int message_record(struct md_ipc_credentials *s, const struct md_identity
     int r=0;
     sqlite3_stmt *q=NULL;
     struct message_token token = {.magic=MESSAGE_MAGIC};
-    struct stat st;
     int fd = -1;
     struct stat sender_stat;
     if (fstat(sender,&sender_stat)) return -errno;
     if (req->flags == MD_IPC_MESSAGE_CREATE || req->flags == MD_IPC_MESSAGE_SENDER) {
-        if (getrandom(token.nonce, sizeof(token.nonce), 0) != sizeof(token.nonce)) return -EIO;
+        int error=md_random_bytes(token.nonce,sizeof(token.nonce));
+        if (error) return error;
         token.sender_device=sender_stat.st_dev; token.sender_inode=sender_stat.st_ino;
-        fd = (int)syscall(SYS_memfd_create, "guest-ipc-message", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-        if (fd < 0) return -errno;
-        if (write(fd, &token, sizeof(token)) != sizeof(token)) r = -EIO;
-        if (!r && fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) r = -errno;
-        if (!r && fstat(fd, &st)) r = -errno;
+        fd=md_sealed_manifest_create("guest-ipc-message",&token,sizeof(token));
+        if (fd<0) return fd;
+        struct stat st;
+        if (fstat(fd,&st)) r=-errno;
         if (!r) r = statement(s, "INSERT INTO messages VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", &q);
         if (!r) {
             sqlite3_bind_blob(q, 1, token.nonce, sizeof(token.nonce), SQLITE_STATIC);
@@ -746,17 +792,16 @@ static int message_record(struct md_ipc_credentials *s, const struct md_identity
         }
         if (!r) out->fd = fd; else close(fd);
     } else {
-        fd = req->directory[1];
-        int seals = fcntl(fd, F_GET_SEALS), required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
-        if (seals < 0 || (seals & required) != required || fstat(fd, &st) || st.st_size != sizeof(token)
-                || pread(fd, &token, sizeof(token), 0) != sizeof(token) || token.magic != MESSAGE_MAGIC) return -ENODATA;
+        struct md_fd_identity identity; size_t size;
+        if (md_sealed_manifest_read(req->directory[1],&token,sizeof(token),&size,&identity)
+                || size!=sizeof(token) || token.magic!=MESSAGE_MAGIC) return -ENODATA;
         if (token.sender_device!=(uint64_t)sender_stat.st_dev || token.sender_inode!=(uint64_t)sender_stat.st_ino)
             return -EXDEV;
         r = statement(s, "SELECT pid,uid,gid,process FROM messages WHERE nonce=?1 AND link=?2 AND device=?3 AND inode=?4 AND side=?5", &q);
         if (!r) {
             sqlite3_bind_blob(q, 1, token.nonce, sizeof(token.nonce), SQLITE_STATIC);
             sqlite3_bind_blob(q, 2, connection.link, sizeof(connection.link), SQLITE_STATIC);
-            sqlite3_bind_int64(q, 3, st.st_dev); sqlite3_bind_int64(q, 4, st.st_ino);
+            sqlite3_bind_int64(q, 3, identity.device); sqlite3_bind_int64(q, 4, identity.inode);
             sqlite3_bind_int(q, 5, (int)(connection.side^1));
             int step = sqlite3_step(q);
             if (step != SQLITE_ROW) r = step == SQLITE_DONE ? -ENODATA : -EIO;
@@ -775,7 +820,9 @@ static int message_record(struct md_ipc_credentials *s, const struct md_identity
 static int message_identity(struct md_ipc_credentials *s,const struct md_identity *id,const struct md_pid_identity *process,
         const struct md_fs_request *req,struct md_ipc_connection connection,struct md_fs_result *out) {
     if (req->flags!=MD_IPC_MESSAGE_READ) {
-        struct md_ipc_claim claim={.native=req->peer,.uid=id->uid.effective,.gid=id->gid.effective};
+        /* Automatic SCM_CREDENTIALS carries real IDs at send time. SO_PEERCRED
+         * instead captures effective IDs when the connection is established. */
+        struct md_ipc_claim claim={.native=req->peer,.uid=id->uid.real,.gid=id->gid.real};
         if (req->flags==MD_IPC_MESSAGE_CREATE) {
             struct ucred requested={(pid_t)req->offset,req->attributes.uid,req->attributes.gid};
             int error=md_ipc_credentials_claim(id,process,req->peer,&requested,&claim);
@@ -821,30 +868,68 @@ int md_ipc_credentials_message(struct md_ipc_credentials *s,const struct md_ipc_
     int error=message_identity(s,id,process,request,binding->connection,out);
     flock(s->gate,LOCK_UN); return error;
 }
+int md_ipc_credentials_pair(struct md_ipc_credentials *s,const struct md_identity *identity,
+        const struct md_pid_identity *process,pid_t peer,const uint64_t cookies[2]) {
+    if (!s) return -ENOTSUP;
+    if (!cookies[0] || !cookies[1] || cookies[0]==cookies[1]) return -EINVAL;
+    size_t bytes=0;
+    struct snapshot *self=snapshot(identity,process,peer,&bytes);
+    if (!self) return -ENOMEM;
+    /* EVENT_WAIT: one credential write transaction publishes both sides. */
+    int error=flock(s->gate,LOCK_EX) ? -errno : 0;
+    if (!error) {
+        error=execute(s,"BEGIN IMMEDIATE");
+        if (!error) {
+            int native=native_socket(s,cookies[0]);
+            if (!native) native=native_socket(s,cookies[1]);
+            if (native<0) error=native;
+            if (!native) {
+                struct md_ipc_connection connection={0};
+                error=md_random_bytes(connection.link,sizeof(connection.link));
+                for (unsigned i=0;i<2 && !error;++i) {
+                    connection.side=i;
+                    error=save_connection(s,cookies[i],NULL,0,self,bytes,self,bytes,NULL,0,0,0,1,&connection,s->offer);
+                }
+            }
+            if (!error) error=execute(s,"COMMIT");
+            if (error) execute(s,"ROLLBACK");
+        }
+        flock(s->gate,LOCK_UN);
+    }
+    free(self);
+    return error;
+}
 void md_ipc_credentials_execute(struct md_ipc_credentials *s, const struct md_identity *identity, const struct md_pid_identity *process,
         const struct md_fs_request *q, struct md_fs_result *out, const struct md_fs_output *output) {
     *out = (struct md_fs_result){.fd=-1};
     if (!s) { out->error = -ENOTSUP; return; }
-    uint64_t key;
-    int type;
-    int r = socket_key(q->directory[0], &key, &type);
+    struct md_ipc_socket_key socket;
+    int r=md_ipc_socket_identify(q->directory[0],&socket);
+    if (r) { out->error=r; return; }
+    uint64_t key=socket.cookie;
+    if (q->operation==MD_FS_IPC && q->flags==MD_IPC_PAIR) {
+        struct md_ipc_socket_key other;
+        r=md_ipc_socket_identify(q->directory[1],&other);
+        out->error=r ? r : md_ipc_credentials_pair(s,identity,process,q->peer,
+            (uint64_t[2]){key,other.cookie});
+        return;
+    }
     /* Datagram peers are registered at bind; connection-oriented endpoints
      * at listen/connect. The other half has no credential state to update. */
-    if (!r && q->operation==MD_FS_IPC && ((q->flags==MD_IPC_BIND && type!=SOCK_DGRAM)
-            || (q->flags==MD_IPC_CONNECT_BEGIN && type==SOCK_DGRAM))) return;
-    if (!r && flock(s->gate, LOCK_EX)) r = -errno;
-    if (r) { out->error = r; return; }
+    if (q->operation==MD_FS_IPC && ((q->flags==MD_IPC_BIND && socket.type!=SOCK_DGRAM)
+            || (q->flags==MD_IPC_CONNECT_BEGIN && socket.type==SOCK_DGRAM))) return;
+    if (flock(s->gate, LOCK_EX)) { out->error=-errno; return; }
     if (q->operation==MD_FS_IPC_PEER) {
         out->error=peer_snapshot(s,identity,process,q,key,out,output);
         flock(s->gate,LOCK_UN); return;
     }
     size_t bytes = 0;
     struct snapshot *self = NULL;
-    if (q->flags == MD_IPC_LISTEN_BEGIN || q->flags == MD_IPC_CONNECT_BEGIN || q->flags == MD_IPC_PAIR) {
+    if (q->flags == MD_IPC_LISTEN_BEGIN || q->flags == MD_IPC_CONNECT_BEGIN) {
         self = snapshot(identity, process, q->peer, &bytes);
         if (!self) r = -ENOMEM;
     }
-    int transaction=q->flags==MD_IPC_CONNECT_BEGIN || q->flags==MD_IPC_ACCEPT || q->flags==MD_IPC_PAIR;
+    int transaction=q->flags==MD_IPC_CONNECT_BEGIN || q->flags==MD_IPC_ACCEPT;
     if (!r && transaction) r=execute(s,"BEGIN IMMEDIATE");
     if (!r) switch (q->flags) {
     case MD_IPC_BIND: r=datagram_bind(s,q->directory[0],key); break;
@@ -852,21 +937,6 @@ void md_ipc_credentials_execute(struct md_ipc_credentials *s, const struct md_id
     case MD_IPC_CONNECT_BEGIN: r = connect_begin(s, q, key, self, bytes, out); break;
     case MD_IPC_CONNECT_END: r = connect_end(s, q, key); break;
     case MD_IPC_ACCEPT: r = accept_peer(s, q->directory[0], key); break;
-    case MD_IPC_PAIR: {
-        uint64_t other;
-        struct md_ipc_connection connection={0};
-        r = socket_key(q->directory[1], &other,NULL);
-        if (!r) {
-            int native=native_socket(s,key);
-            if (!native) native=native_socket(s,other);
-            if (native) { r=native<0 ? native : 0; break; }
-        }
-        if (!r && getrandom(connection.link, sizeof(connection.link), 0) != sizeof(connection.link)) r = -EIO;
-        if (!r) r = save_connection(s, key, NULL, 0, self, bytes, self, bytes, NULL, 0, 0, 0, 1, &connection,s->offer);
-        connection.side=1;
-        if (!r) r = save_connection(s, other, NULL, 0, self, bytes, self, bytes, NULL, 0, 0, 0, 1, &connection,s->offer);
-        break;
-    }
     case MD_IPC_MESSAGE_CREATE: case MD_IPC_MESSAGE_SENDER: case MD_IPC_MESSAGE_READ: {
         struct md_ipc_connection connection;
         r=connection_key(s,key,&connection,NULL,NULL);

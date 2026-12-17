@@ -1,16 +1,11 @@
 #define _GNU_SOURCE
 #include "device_tree.h"
-#include "fuse_device.h"
-#include "kmsg_device.h"
-#include "network_tun.h"
-#include "render_device.h"
 #include "fs_mount_internal.h"
 #include "inode_lifetime.h"
 #include "inode_internal.h"
 #include "startup_progress.h"
 #include "file_open.h"
 #include <errno.h>
-#include <stdio.h>
 #include <unistd.h>
 
 static int portable_nodes(struct md_filesystem *fs,struct md_provider_tree *dev,int parent,
@@ -93,24 +88,8 @@ int md_fs_devices_prepare(struct md_filesystem *fs,int hide_native_input,const s
             error=md_devpts_inherit_terminal(pts.devpts,fd,login->uid.fs,login->gid.fs);
     }
     close(parent);
-    struct md_control_file fuse={0};
     if (!error) md_startup_enter(progress,"device controls");
-    if (!error) error=md_fuse_device_node(&fuse);
-    if (!error) error=md_device_tree_publish(dev,"fuse",fuse);
-    md_control_file_release(fuse);
-    struct md_control_file tun={0};
-    if (!error) error=md_tun_device_node(&tun);
-    if (!error) error=md_device_tree_publish(dev,"net/tun",tun);
-    md_control_file_release(tun);
-    struct md_control_file kmsg={0};
-    if (!error) error=md_kmsg_device_node(&kmsg);
-    if (!error) error=md_device_tree_publish(dev,"kmsg",kmsg);
-    md_control_file_release(kmsg);
-    if (!error && fs->render_device.ops) {
-        char path[32]; snprintf(path,sizeof(path),"dri/renderD%u",md_render_device_minor(fs->render_device));
-        if (mkdirat(md_provider_tree_root(dev),"dri",0755)) error=-errno;
-        if (!error) error=md_device_tree_publish(dev,path,fs->render_device);
-    }
+    if (!error) error=md_device_tree_populate(dev,fs->render_device);
     /* /dev/shm keeps its inode namespace, independently of device discovery. */
     struct md_view_location shm={.fd=-1,.parent=-1};
     if (!error) md_startup_enter(progress,"device mounts");

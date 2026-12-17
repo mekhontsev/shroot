@@ -34,6 +34,13 @@ int md_resource_wakeup_create(int eventfd, struct md_resource_wakeup **);
 int md_resource_wakeup_create_pipe(int reader, int writer, struct md_resource_wakeup **);
 struct md_resource_wakeup *md_resource_wakeup_retain(struct md_resource_wakeup *);
 void md_resource_wakeup_release(struct md_resource_wakeup *);
+/* Under the source lock, remember the loop serving blocked readers. A
+ * synchronous probe neither subscribes nor displaces a parked reader. */
+static inline void md_resource_wakeup_subscribe(struct md_resource_wakeup **slot,struct md_resource_wakeup *reader) {
+    if (!reader || *slot==reader) return;
+    md_resource_wakeup_release(*slot);
+    *slot=md_resource_wakeup_retain(reader);
+}
 /* Publication must precede the signal. Safe even after the original loop exits. */
 int md_resource_wakeup_signal(struct md_resource_wakeup *);
 /* No allocation, blocking wait or event-loop callback. Returns 1 ready, 0 queued.
@@ -53,4 +60,7 @@ int md_resource_order_move(struct md_resource_order *from,struct md_resource_ord
  * its record pointer. Publication precedes completion. */
 int md_resource_order_cancel(struct md_resource_order *);
 int md_resource_order_complete(struct md_resource_order *);
+/* Terminal cleanup only: no outstanding effect can still publish a result.
+ * Retire any owned turn directly; an idle record is already released. */
+int md_resource_order_release(struct md_resource_order *);
 #endif

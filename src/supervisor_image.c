@@ -24,6 +24,12 @@ static struct {
     struct image_segment *segments;
 } bootstrap_layout;
 
+int image_layout_intersects(uintptr_t address,size_t size) {
+    uintptr_t base=bootstrap_layout.base;
+    return base && size && address<base+bootstrap_layout.size
+        && (address>=base || size>base-address);
+}
+
 struct bootstrap_move {
     struct user_pt_regs initial;
     uintptr_t source,allocation;

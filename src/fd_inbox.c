@@ -134,18 +134,19 @@ int md_fd_inbox_receive(int inbox,pid_t sender,struct md_fd_receipt *receipt) {
      * the installed FD: the receive itself can consume a slot. */
     md_fd_inbox_close(inbox);
     if (socket<0) return socket;
-    int result,fd;
+    int fd;
     md_fd_receipt_reset(receipt,1);
     long n;
     do n=RAW3(recvmsg,socket,&receipt->message,MSG_DONTWAIT|MSG_CMSG_CLOEXEC); while (n==-EINTR);
-    int count=md_fd_receipt_read(receipt,1,&fd);
-    if (n==1 && count==1 && receipt->byte=='f') result=fd;
-    else {
-        if (count==1) { md_fd_inbox_close(fd); md_fd_receipt_reset(receipt,1); }
-        result=n<0 ? (int)n : (receipt->message.msg_flags&MSG_CTRUNC) ? -EMFILE : -EPROTO;
+    int error=md_fd_receipt_one(receipt,&fd);
+    if (n<0) error=(int)n;
+    else if (!error && (n!=1 || receipt->byte!='f')) error=-EPROTO;
+    if (error && fd>=0) {
+        md_fd_inbox_close(fd);
+        md_fd_receipt_reset(receipt,1);
     }
     md_fd_inbox_close(socket);
-    return result;
+    return error ? error : fd;
 }
 int md_fd_inbox_take(int inbox,pid_t sender) {
     _Alignas(struct md_fd_receipt) unsigned char storage[offsetof(struct md_fd_receipt,control)+MD_CMSG_SPACE(sizeof(int))];

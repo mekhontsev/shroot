@@ -198,6 +198,9 @@ int quiesce_event(struct md_task_quiesce *barrier,pid_t pid,int status,const str
 }
 
 int quiesce_task_add(struct md_task_quiesce *barrier,struct thread *t,int stopped) {
+    /* A continued EXIT needs reaping, not quiescence. INTERRUPT can succeed
+     * on a zombie leader without a stop until its live peers have exited. */
+    if (task_exit_resumed(t)) return 0;
     /* A vfork parent is kernel-suspended until its child releases the mm;
      * TRACEVFORKDONE then stops it before any userspace continuation.
      * Waiting for another INTERRUPT can deadlock the child's own continuation.
@@ -236,8 +239,7 @@ static void task_action_release(struct task_action *owner) {
     md_fd_selector_release(owner->group);
     md_fd_selector_release(owner->selected_group);
     md_process_member_release(owner->capture_capacity);
-    if (owner->files.table && md_fd_order_cancel(&owner->files)==1)
-        CHECK(!md_fd_order_complete(&owner->files));
+    CHECK(!md_fd_order_release(&owner->files));
     if (owner->loan) {
         struct task_action **link=&loan_retirements;
         while (*link && *link!=owner) link=&(*link)->next;
@@ -555,7 +557,6 @@ int task_export_from(struct thread *t,struct thread *actor,struct md_fd_order *t
     if (!capture) return -ENOMEM;
     capture->authorize=authorize;
     capture->complete=complete;
-    capture->reserve_transfer=t==actor;
     capture->export_count=count;
     memcpy(capture->export_numbers,numbers,count*sizeof(*numbers));
     int result=task_capture_begin(t,actor,capture,turn);
@@ -565,16 +566,25 @@ int task_export_from(struct thread *t,struct thread *actor,struct md_fd_order *t
 
 int task_export_private(struct thread *t,struct md_fd_order *turn,const int *numbers,unsigned count,
         void (*complete)(struct thread *,struct md_task_helper_result)) {
-    /* The caller has already observed ETOOMANYREFS on its private channel. */
     return task_export_from(t,t,turn,numbers,count,same_actor,complete);
 }
+
+int task_export_retry(struct thread *t,struct md_fd_order *turn,const int *numbers,unsigned count,
+        void (*complete)(struct thread *,struct md_task_helper_result)) {
+    /* Only a prior ETOOMANYREFS on the internal channel establishes that
+     * the private snapshot needs transfer capacity from the outset. */
+    int error=task_export_private(t,turn,numbers,count,complete);
+    if (error==MD_OPERATION_PENDING) t->capture->reserve_transfer=1;
+    return error;
+}
+
 int task_capture_input_sent(struct thread *t,struct md_fd_capture *capture,long sent,
         struct md_fd_order *turn,int number,void (*complete)(struct thread *,struct md_task_helper_result)) {
     int error=md_fd_capture_sent(capture,sent);
     if (error!=-ETOOMANYREFS || !capture->packet.channel || capture->count!=1) return error;
     /* This is an internal reference, not a caller's SCM_RIGHTS send. Keep
      * the original turn through the private snapshot and its continuation. */
-    error=task_export_private(t,turn,&number,1,complete);
+    error=task_export_retry(t,turn,&number,1,complete);
     if (error==MD_OPERATION_PENDING) {
         t->capture->resume_turn=turn;
         md_fd_capture_cancel(capture);
@@ -717,11 +727,17 @@ static void export_returned(struct task_action *owner) {
 }
 
 int task_checkpoint_borrow(struct thread *actor,int *owned) {
-    /* A parked signal wait already owns checkpoint decoding, but its native
-     * call can be restoring a SYSEMU entry when interrupted. The decoder's
-     * suspended snapshot predates that call; the live resume owns skip state. */
-    if (signal_control_parked(actor) && actor->signals.control->checkpoint_suspended)
-        return actor->kernel_resume==PTRACE_SYSEMU;
+    if (actor->seccomp.notification && actor->seccomp.notification->checkpoint_suspended
+            && actor->seccomp.notification->stage==NOTIFY_ADMIT) return 0;
+    const struct signal_control *control=actor->signals.control;
+    if (actor->phase==SIGNAL_CONTROL && control && control->checkpoint_suspended) {
+        /* FD admission retains the original stopped boundary. The preceding
+         * table owner can borrow it without taking over the signal decoder. */
+        if (actor->kernel_stopped && control->descriptor_admission) return 0;
+        /* A parked native wait may instead be restoring a SYSEMU entry.
+         * The suspended snapshot predates that call; the live resume owns skip. */
+        if (signal_control_parked(actor)) return actor->kernel_resume==PTRACE_SYSEMU;
+    }
     int boundary=md_task_checkpoint_suspend(&checkpoints,actor->pid);
     if (boundary>=0) *owned=1;
     return boundary;
@@ -859,13 +875,17 @@ static void task_action_call_start(struct task_action *owner) {
 static int selector_peer_ready(struct thread *peer,unsigned kind,int number) {
     int ready=md_fd_selector_has(peer->descriptors.selector,kind,number);
     if (ready) return ready;
-    if (!peer->process_op.vfork_child && peer->phase!=ADAPTER_NATIVE && !entry_has_guest_receipt(peer)) return 0;
+    if (!peer->process_op.vfork_child && peer->phase!=ADAPTER_NATIVE
+            && !fs_publication_exit(peer) && !guest_notification_parked(peer) && !entry_has_guest_receipt(peer)) return 0;
     /* Each path owns a return before this task can run guest code.
      * Leave the in-flight effect (including any reserved FD) undisturbed;
      * the exit consumes this bounded requirement before resuming the task. */
+    return selector_defer(peer,kind,number);
+}
+int selector_defer(struct thread *peer,unsigned kind,int number) {
     if (!peer->descriptors.deferred_selector) peer->descriptors.deferred_selector=md_fd_selector_new();
     if (!peer->descriptors.deferred_selector) return -ENOMEM;
-    ready=md_fd_selector_has(peer->descriptors.deferred_selector,kind,number);
+    int ready=md_fd_selector_has(peer->descriptors.deferred_selector,kind,number);
     if (ready<0) return ready;
     if (!ready) {
         int error=md_fd_selector_mark(peer->descriptors.deferred_selector,kind,number);
@@ -879,12 +899,12 @@ static int selector_table_request(unsigned kind,int number) {
      * protects publication into the shared table before a number exists. */
     return number>=0 || kind==MD_FD_SELECTOR_IOCTL;
 }
-int selector_has(struct thread *t,unsigned kind,int number) {
+static int selector_covered(struct thread *t,unsigned kind,int number,int table) {
     /* Plain-directory launches already refer every driver command to its
      * domain owner, including after a restricted proc-root transition. */
     if (kind==MD_FD_SELECTOR_IOCTL && !t->endpoint[0]) return 1;
     int ready=md_fd_selector_has(t->descriptors.selector,kind,number);
-    if (ready<=0 || !selector_table_request(kind,number) || md_fd_origins_sole_owner(t->resources.files)) return ready;
+    if (ready<=0 || !table || md_fd_origins_sole_owner(t->resources.files)) return ready;
     for (struct thread *peer=threads;peer;peer=peer->next)
         if (peer->pid && peer->born && peer->resources.files==t->resources.files
                 && peer->descriptors.selector!=t->descriptors.selector) {
@@ -893,20 +913,33 @@ int selector_has(struct thread *t,unsigned kind,int number) {
         }
     return 1;
 }
+int selector_table_has(struct thread *t,unsigned kind,int number) {
+    return selector_covered(t,kind,number,1);
+}
+int selector_has(struct thread *t,unsigned kind,int number) {
+    return selector_covered(t,kind,number,selector_table_request(kind,number));
+}
 
 int selector_prepare(struct thread *t,unsigned required,int number,
         enum md_task_call_boundary boundary,const struct user_pt_regs *continuation,
         void (*complete)(struct thread *,long)) {
+    return selector_prepare_publication(t,NULL,required,number,boundary,continuation,complete);
+}
+int selector_prepare_publication(struct thread *t,const struct md_fd_order *turn,unsigned required,int number,
+        enum md_task_call_boundary boundary,const struct user_pt_regs *continuation,
+        void (*complete)(struct thread *,long)) {
+    if (turn && (turn->table!=t->resources.files || md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING))
+        return -EINVAL;
     for (unsigned kind=0;kind<MD_FD_SELECTOR_KINDS;++kind) {
         if (!(required&(1U<<kind))) continue;
-        int ready=selector_has(t,kind,number);
+        int ready=turn ? selector_table_has(t,kind,number) : selector_has(t,kind,number);
         if (ready<0) return ready;
         if (ready) continue;
         struct task_action *action=task_action_new(t);
         if (!action) return -ENOMEM;
         action->continuation=*continuation; action->boundary=boundary;
         action->kind=(enum md_fd_selector_kind)kind; action->number=number;
-        action->complete=complete;
+        action->publication=turn; action->complete=complete;
         task_action_start(t); return 1;
     }
     return 0;
@@ -1008,6 +1041,7 @@ static struct thread *selector_actor(struct thread *holder,struct thread *reques
 }
 
 static const struct md_fd_order *selector_table_turn(const struct thread *t) {
+    if (t->action->publication) return t->action->publication;
     const struct md_fd_order *turns[]={&t->descriptors.order,&t->fs.returned.files,
         t->signals.control ? &t->signals.control->files : NULL,
         t->seccomp.install ? &t->seccomp.install->files : NULL,
@@ -1066,7 +1100,7 @@ void task_action_start(struct thread *t) {
                 return;
             }
             for (struct thread *peer=threads;peer;peer=peer->next)
-                if (peer->pid && peer!=actor && peer->tgid==actor->tgid
+                if (peer->pid && peer!=actor && peer->tgid==actor->tgid && !task_exit_resumed(peer)
                         && !guest_notification_parked(peer)
                         && !task_action_borrowable(peer,t)) { retry_wait(t,RETRY_TASK_ACTION); return; }
         }
@@ -1095,7 +1129,7 @@ void task_action_start(struct thread *t) {
     /* The request may already own this turn for dup or received publication.
      * Otherwise acquire it before freezing the set of CLONE_FILES holders.
      * A copied table inherits only filters captured before its kernel clone. */
-    int table_request=selector_table_request(owner->kind,owner->number);
+    int table_request=owner->publication || selector_table_request(owner->kind,owner->number);
     if (!owner->selected_group && table_request && selector_table_turn(t)==&owner->files) {
         if (!owner->files.table) {
             int ready=md_fd_order_begin(t->resources.files,&owner->files,fd_wakeup);
@@ -1161,27 +1195,37 @@ void pid_filter_begin(struct thread *t,const struct user_pt_regs *continuation,
     task_action_start(t);
 }
 
-static void selector_deferred_complete(struct thread *t,long result) {
-    if (result<0) {
-        fprintf(stderr,"Shroot: cannot admit resumed shared file table: %s\n",strerror((int)-result));
-        cancel_tree(125); return;
-    }
+static int selector_return_failed(const struct thread *t,int error) {
+    fprintf(stderr,"Shroot: cannot resume pid=%d after FD publication: %s\n",t->pid,strerror(-error));
+    cancel_tree(125);
+    return 1;
+}
+
+int selector_synchronize(struct thread *t,enum md_task_call_boundary boundary,long result,
+        void (*retry)(struct thread *,long)) {
+    if (result<0) return selector_return_failed(t,(int)result);
     enum md_fd_selector_kind kind; int number;
     int missing=md_fd_selector_missing(t->descriptors.deferred_selector,t->descriptors.selector,&kind,&number);
-    if (missing<0) { selector_deferred_complete(t,missing); return; }
+    if (missing<0) return selector_return_failed(t,missing);
     if (!missing) {
         md_fd_selector_release(t->descriptors.deferred_selector); t->descriptors.deferred_selector=NULL;
-        resume(t->pid,0); return;
+        return 0;
     }
     struct user_pt_regs saved;
-    if (!registers(t->pid,&saved)) return;
+    if (!registers(t->pid,&saved)) return 1;
     struct task_action *owner=task_action_new(t);
-    if (!owner) { selector_deferred_complete(t,-ENOMEM); return; }
-    owner->continuation=saved; owner->boundary=t->descriptors.deferred_boundary;
+    if (!owner) return selector_return_failed(t,-ENOMEM);
+    owner->continuation=saved; owner->boundary=boundary;
     owner->kind=kind; owner->number=number;
     owner->selected_group=md_fd_selector_fork(t->descriptors.selector,1);
-    owner->complete=selector_deferred_complete;
+    owner->complete=retry;
     task_action_start(t);
+    return 1;
+}
+
+static void selector_deferred_complete(struct thread *t,long result) {
+    if (!selector_synchronize(t,t->descriptors.deferred_boundary,result,selector_deferred_complete))
+        resume(t->pid,0);
 }
 
 void selector_resume(struct thread *t,enum phase next,enum md_task_call_boundary boundary) {
@@ -1299,6 +1343,45 @@ static void loan_start(struct task_action *owner) {
     task_action_call_start(owner);
 }
 
+int loan_reserve(struct md_fd_origins *table,struct task_action **slot) {
+    CHECK(table && !*slot);
+    struct task_action *owner=calloc(1,sizeof(*owner));
+    if (!owner) return -ENOMEM;
+    owner->loan=md_fd_loan_new(table);
+    if (!owner->loan) { free(owner); return -ENOMEM; }
+    owner->loan_table=md_fd_origins_pin(table);
+    owner->number=-1; *slot=owner;
+    return 0;
+}
+
+void loan_release_reserved(struct task_action **slot) {
+    struct task_action *owner=*slot;
+    if (!owner) return;
+    *slot=NULL;
+    md_fd_loan_end(owner->loan);
+    md_fd_loan_release(owner->loan);
+    md_fd_origins_unpin(owner->loan_table);
+    free(owner);
+}
+
+int loan_prepare_custody(struct md_fd_origin_update *update,struct md_fd_order *turn,struct task_action **slot) {
+    int error=loan_reserve(turn->table,slot);
+    if (!error) {
+        error=md_fd_origins_prepare_custody(update,(*slot)->loan,turn);
+        if (error) loan_release_reserved(slot);
+    }
+    return error;
+}
+
+void loan_discard_custody(struct md_fd_origin_update *update,struct task_action **slot) {
+    struct task_action *owner=*slot;
+    if (owner && owner->number>=0 && !cancelling) {
+        *slot=NULL;
+        md_fd_origins_finish(update,owner->number);
+        loan_retire(owner,NULL,NULL,NULL);
+    } else loan_release_reserved(slot);
+}
+
 /* Both gates observe syscall exit and retire custody on owner death. Keep
  * the slot (including zero) across cancellation; replay only its reply. */
 void loan_publish(struct task_action *owner,const struct md_fd_order *turn,int source,uint64_t id,
@@ -1378,8 +1461,7 @@ int task_group_listen(struct thread *t) {
     /* A freeze request may have been observed before the group-stop
      * acknowledgement. LISTEN is now quiescent without another cgroup
      * generation change; publish it through the common member owner. */
-    if (freezer_enabled && md_cgroup_member_freezing(t->resources.cgroup))
-        md_cgroup_member_frozen(t->resources.cgroup,1);
+    freezer_park(t);
     md_debugger_child_changed(debugger,t->pid);
     return 0;
 }
@@ -1594,7 +1676,7 @@ static int fd_loan_evict(struct thread *mutator,struct md_fd_loan *loan,int numb
             retry_wait(mutator,RETRY_FD); return 0;
         }
         struct task_action *retirement=owned->retirement;
-        owned->retirement=NULL; owned->number=-1;
+        owned->retirement=NULL;
         retirement->loan_waiter=p->pid;
         loan_retire(retirement,mutator,&mutator->descriptors.order,fd_loan_closed);
         return 0;

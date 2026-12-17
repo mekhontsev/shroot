@@ -55,9 +55,10 @@ acquired references.
 
 Mount IDs identify instances, not attachment indexes. Root, shared-memory,
 attachment and admitted native mounts use one allocator per owner process; IDs
-are not reused, and exhaustion fails explicitly. statx and mount-table publication
-use the same mapping. Copies have distinct IDs and independent lazy native-ID
-maps. The object cache is not copied: rebasing a selected native root needs
+are not reused, and exhaustion fails explicitly. `statx`, `fdinfo` and
+`mountinfo` share a namespace's lazily populated native-ID map. Copies have
+distinct IDs and independent maps. Reading `/proc/mounts` needs no ID assignment.
+The object cache is not copied: rebasing a selected native root needs
 one object pin, not one FD per inherited mount or previously opened file.
 Placement pins do not retain application data descriptions, FIFO readers or
 writers, or their flock/OFD locks.
@@ -66,6 +67,12 @@ view-lifetime object pin. Explicit object/image IDs and root locations register
 lazily; anonymous transports still register because they carry no anchor.
 Closing ordinary captured opens therefore releases their last backing pin even
 while the mount view remains alive.
+
+The worker decodes native mount paths once per host mount-table generation
+and retains their escaped form for output. Each guest read applies its own
+root, overmounts and live policies. Aliases of the same catalogue and scope
+share one superblock policy read per snapshot, not their per-mount flags:
+a read-only bind can still report a writable superblock in `mountinfo`.
 
 Guest clone/unshare with `CLONE_NEWNS` prepares the candidate asynchronously on
 the filesystem worker, under the caller's file-table and FS-context turns.
@@ -79,8 +86,9 @@ CAP_SYS_ADMIN controls admission; it grants no host capability.
 Mount views support directory/file bind mounts, recursive bind,
 readonly remount, private propagation, move and normal/lazy unmount. Placement
 uses stable slots and a validated acyclic parent graph, independently of slot
-allocation order. Recursive preparation acquires the complete subtree before
-publication. Move preserves mount IDs and open anchors. Lazy detach removes
+allocation order. Local attachment prepares only the additions, in parent-first
+order. Recursive preparation acquires the complete subtree before publication.
+Move preserves mount IDs and open anchors. Lazy detach removes
 lookup visibility while retained descriptors still address the old objects.
 Path crossings use a worker-owned index keyed by parent mount and covered
 device/inode once a tree exceeds eight attachments. Tiny trees retain the short
@@ -89,14 +97,25 @@ and is invalidated by placement, detachment, retirement and foreign graph merge.
 Copies/imports rebuild it from their own rebased pointers; failed topology
 publication leaves the old lookup authoritative. Mounted-root stacks are walked
 iteratively with the graph's node bound, not recursively on the C stack.
+An in-flight operation owns its resolved path descriptors. A placement lease
+keeps their mount slots live across provider waits and collection without
+duplicating those descriptors. When `..` crosses a mount, the lookup holds
+the covered directory; the parent provider's root needs its own path pin.
+
 Normal unmount rejects retained anchors, child mounts or roots belonging to
 any FS context in the namespace, including prepared fork/unshare candidates.
 Exported origins hold shared OFD range locks through queued rights, import and
 forwarding. A normal unmount retains an exclusive nonblocking range lease through
 publication, excluding a concurrent foreign-origin acquisition. Conflicts return
 EBUSY without a wait, root escalation or a helper process. Lazy detach permits
-existing references. Detached entries are collected during later mount admission
-when no origin, selected root or child placement retains them. Collection drops
+existing references. Shared unmount selects affected branches in each view,
+publishes all exported layouts together and only then commits local changes.
+An error before publication leaves the old placements visible everywhere.
+
+Last release schedules collection on the filesystem worker. Requests coalesce
+across the family; a failed collection leaves a pass pending. Mount admission
+also collects detached entries when no origin, selected root or child
+placement retains them. Collection drops
 their object-cache records, policies and backing custody before slot reuse.
 A slot generation prevents stale snapshots from referring to its replacement.
 Nonrecursive topology changes check the selected operands' ancestry, not every
@@ -144,6 +163,10 @@ the relocated base and remap its parents. Recursive bind, child-busy checks and
 retirement traverse the base and attachments in one topological order. Computing
 that order takes linear time, including child-before-parent slot layouts: a
 stable pass-number sort preserves the former scan order and rejects cycles.
+Namespace copying and cleanup reuse the order validated during target
+reconciliation. A copy excludes mount-namespace files and their descendants
+in one parent-first pass, then assigns fresh IDs in slot order. Retained
+roots and working directories must map to a live slot in the copy.
 Returning to the base preserves its explicit root identity for subsequent pivots; mountinfo
 publishes the selected root once and the relocated base at its covered path.
 Ephemeral and layered mounts use the filesystem backends described below.
@@ -152,13 +175,15 @@ The descriptor mount API separates three owners: a `fs_context` configuration,
 a `mount_source` prepared filesystem, and a graph placement. Legacy mount uses
 the same source factory and attachment transaction. Typed control input is
 retained under the descriptor-table turn before worker submission, so close or
-FD reuse cannot retarget a configuration operation. CREATE captures provider
-resources using the opener's credentials and PID/cgroup/network ownership. Parameters,
-created, mounted and failed phases reject invalid ordering. Ordinary filesystem
-requests acquire no new owner or probe.
+FD reuse cannot retarget a configuration operation. The context retains the
+opener's credentials and only the selected provider's inputs: PID namespace
+for proc, membership and cgroup namespace for cgroup, network namespace for
+sysfs, or IPC namespace for mqueue. CREATE resolves paths in the configuring
+task's view. Once creation succeeds or fails permanently, the context releases
+its opener references. Ordinary filesystem requests acquire no new owner or probe.
 
-`fsmount` publishes a detached, parentless graph root and returns its existing
-O_PATH origin through the shared FD delivery path. `move_mount` attaches that
+`fsmount` publishes a detached, parentless graph root and returns an O_PATH
+description without leaking lookup flags from the private pin. `move_mount` attaches that
 same instance in its creating mount view without changing its mount ID or
 retargeting earlier descriptors. Detached roots are included in namespace
 copies and graph custody; graph validation distinguishes a parentless root
@@ -167,8 +192,11 @@ normal collection. Context FD close releases prepared source custody directly;
 failed delivery/cancellation uses the existing result owner. Native `fsopen`
 and host mount privilege are not used. Filesystem contexts use nonseekable
 control-file IO, while cgroup controls retain their existing cursor semantics.
-Reconfiguration, typed binary/path/FD parameters, cross-view placement and
-unimplemented attributes are not silently accepted.
+For reconfigurable filesystems, `fsconfig` sets superblock read-only policy
+and `fsmount` sets placement flags. Reconfiguring the superblock as writable
+does not undo a read-only placement. Legacy mount applies MS_RDONLY to both.
+Unsupported reconfiguration, typed binary/path/FD parameters, cross-view
+placement and unimplemented attributes fail explicitly.
 
 Provider trees and devpts retain their own read-only directory lease. A mount
 uses a separate O_PATH pin, preserving an already prepared path's status
@@ -301,8 +329,9 @@ Local pin sharing does not reduce the per-placement rights in the parcel.
 Native aliases remain separate mount entries;
 nested mounts retain their exact covered dentry and parent. Replacement of an
 old source pathname cannot redirect the imported graph. Mounted inode stores
-append deduplicated `inode_custody` parcels; their exact spans and root identities
-belong to the sealed graph. Even a repeated import validates all backing rights
+append one `inode_custody` parcel per catalogue and scope. The sealed graph binds
+each span to both identifiers: aliases share custody, but two overlays in the
+same catalogue cannot exchange their contents. Even a repeated import validates all backing rights
 before reusing a known view. Forwarding retains those original leases.
 
 Creating or using a local mount does not require socket access. When exporting
@@ -352,7 +381,11 @@ a complete new revision, queues its immutable FD bundle and
 then consumes the old head to expose the new one atomically. The bundle never
 contains its own topology stream, avoiding SCM_RIGHTS reference cycles. Death
 before commit preserves the old head; after writer exit readers retain the last
-committed revision. Only that owner may publish. A foreign worker checks the
+committed revision. Only that owner may publish. For an ordinary single-graph
+update it checks the previous header without receiving its descriptors. A
+multi-graph transaction shares one commit decision; a concurrent reader
+observes it atomically before choosing the old or the new snapshot.
+A foreign worker checks the
 revision at operation admission; unchanged revisions require no allocation or
 FD slot. Changed revisions are fully validated before merging into its local
 tree. Old snapshots cannot roll back a newer view. Retired entries carry no

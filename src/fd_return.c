@@ -9,11 +9,8 @@ static int release(struct md_fd_return *r) {
     int error=md_fd_channel_output_end(r->channel,&r->channel_order,r->request);
     md_fd_delivery_dispose(&r->delivery);
     md_fd_channel_release(r->channel);
-    if (r->files.table && md_fd_order_cancel(&r->files)==1) {
-        int ended=md_fd_order_complete(&r->files);
-        if (!error) error=ended;
-    }
-    *r=(struct md_fd_return){0}; return error;
+    int ended=md_fd_order_release(&r->files);
+    *r=(struct md_fd_return){0}; return error ? error : ended;
 }
 int md_fd_return_begin(struct md_fd_return *r, struct md_fd_origins *files, int source,
         struct md_fd_object *origin, unsigned flags, struct md_fd_receipt *receipt,
@@ -32,7 +29,7 @@ int md_fd_return_begin(struct md_fd_return *r, struct md_fd_origins *files, int 
 int md_fd_return_vector_begin(struct md_fd_return *r, struct md_fd_origins *files,
         const int *sources, unsigned count, const struct md_fd_return_publication *publication,
         struct md_resource_wakeup *wake) {
-    if (!r || !files || !sources || !count || count>253) return -EINVAL;
+    if (!r || !files || !sources || !count || count>MD_FD_RECEIPT_MAX) return -EINVAL;
     if (r->files.table || r->delivery.capacity) return -EBUSY;
     for (unsigned i=0;i<count;++i) if (sources[i]<0) return -EBADF;
     int error=0;
@@ -54,7 +51,7 @@ int md_fd_return_vector_begin(struct md_fd_return *r, struct md_fd_origins *file
 }
 int md_fd_return_progress(struct md_fd_return *r, struct md_resource_wakeup *wake) {
     if (!r || !r->files.table) return -EINVAL;
-    if (r->offered) return -EALREADY;
+    if (r->state!=MD_FD_RETURN_PENDING) return -EALREADY;
     int error=0;
     if (md_fd_order_state(&r->files)==MD_RESOURCE_ORDER_READY) {
         error=md_fd_order_start(&r->files);
@@ -69,7 +66,6 @@ int md_fd_return_progress(struct md_fd_return *r, struct md_resource_wakeup *wak
             if (error) return error;
             r->checking=1;
         }
-        if (!error && !r->channel) error=md_fd_channel_new(&r->channel);
         if (error) return error;
     }
     if (r->checking) return MD_FD_RETURN_CHECK;
@@ -80,7 +76,19 @@ int md_fd_return_progress(struct md_fd_return *r, struct md_resource_wakeup *wak
     if (!error) error=r->vector ? md_fd_channel_output_vector(r->channel,r->vector,r->count,&r->request)
         : md_fd_channel_output_send(r->channel,r->source,&r->request);
     if (error) return error;
-    r->offered=1; return MD_FD_RETURN_READY;
+    r->state=MD_FD_RETURN_QUEUED; return MD_FD_RETURN_READY;
+}
+int md_fd_return_try_single(struct md_fd_return *r) {
+    /* Installation precedes copying the FD word. A terminal stop between
+     * them must not strand an unpublished FD in a surviving peer's table. */
+    if (!r->admission || r->state!=MD_FD_RETURN_PENDING || r->endpoint>=0
+            || r->count!=1 || r->delivery.capacity || !md_fd_origins_exclusive(&r->files)) return 0;
+    /* ADDFD cannot install O_PATH. Keep that exact open description on
+     * the kernel SCM_RIGHTS path. */
+    int flags=fcntl(r->vector[0],F_GETFL);
+    if (flags<0 || (flags&O_PATH)) return 0;
+    r->state=MD_FD_RETURN_SINGLE;
+    return 1;
 }
 int md_fd_return_observed(struct md_fd_return *r, const struct md_fd_channel_observation *observation) {
     if (!r || !r->checking || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING) return -EINVAL;
@@ -90,12 +98,17 @@ int md_fd_return_observed(struct md_fd_return *r, const struct md_fd_channel_obs
     return 0;
 }
 int md_fd_return_install(struct md_fd_return *r,const struct md_fd_channel_gate *gate) {
-    if (!r || !r->admission || r->offered || !r->channel
+    if (!r || !r->admission || r->vector || r->state!=MD_FD_RETURN_PENDING
             || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING) return -EPERM;
+    if (!r->channel) {
+        if (!gate) return -ENODATA;
+        int error=md_fd_channel_new(&r->channel);
+        if (error) return error;
+    }
     return md_fd_channel_admit(r->channel,r->files.table,&r->endpoint,&r->confirmed,gate);
 }
 int md_fd_return_take_slot(struct md_fd_return *r,struct md_fd_order *files,struct md_fd_origin_update *update) {
-    if (!r->admission || r->offered || r->confirmed || r->endpoint<0 || r->vector
+    if (!r->admission || r->state!=MD_FD_RETURN_PENDING || r->confirmed || r->endpoint<0 || r->vector
             || r->delivery.capacity!=1 || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING)
         return -EINVAL;
     int error=md_fd_order_move(&r->files,files);
@@ -107,7 +120,10 @@ int md_fd_return_take_slot(struct md_fd_return *r,struct md_fd_order *files,stru
 int md_fd_return_finish(struct md_fd_return *r, long received, uint64_t token) {
     if (!r || !r->files.table || received < -4095) return -EINVAL;
     int result=received<0 ? (int)received : -EPROTO;
-    if (md_fd_settled_needs_publication(r->offered,r->delivery.capacity)) {
+    if (r->state==MD_FD_RETURN_DIRECT || (r->state==MD_FD_RETURN_SINGLE && r->confirmed)) {
+        /* Kernel installation has already settled, without a channel packet. */
+        if (!received) result=0;
+    } else if (md_fd_settled_needs_publication(r->state==MD_FD_RETURN_QUEUED,r->delivery.capacity)) {
         int count=md_fd_delivery_publish(&r->delivery);
         if (count<0) result=count;
         else if (count) {
@@ -118,7 +134,7 @@ int md_fd_return_finish(struct md_fd_return *r, long received, uint64_t token) {
             else if (received==(long)sizeof(uint64_t) && token==r->request) result=0;
         } else if (received==(long)sizeof(uint64_t) && token==r->request
                 && (r->vector || (r->delivery.receipt->message.msg_flags&MSG_CTRUNC))) result=r->vector ? 0 : -EMFILE;
-    } else if (r->offered && r->vector) {
+    } else if (r->state==MD_FD_RETURN_QUEUED && r->vector) {
         if (received==(long)sizeof(uint64_t) && token==r->request) result=0;
     }
     int error=release(r);
@@ -127,7 +143,7 @@ int md_fd_return_finish(struct md_fd_return *r, long received, uint64_t token) {
 int md_fd_return_cancel(struct md_fd_return *r) {
     if (!r) return -EINVAL;
     int error=0;
-    if (md_fd_settled_needs_publication(r->offered,r->delivery.capacity)) {
+    if (md_fd_settled_needs_publication(r->state==MD_FD_RETURN_QUEUED,r->delivery.capacity)) {
         int count=md_fd_delivery_publish(&r->delivery);
         if (count<0) error=count;
     }

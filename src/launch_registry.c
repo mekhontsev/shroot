@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "host_open.h"
+#include "host_random.h"
+#include "hex_id.h"
+#include "private_tree.h"
 #include "launch_registry.h"
 #include <dirent.h>
 #include <errno.h>
@@ -9,14 +12,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/fs.h>
 #include <unistd.h>
 
-static int valid(const char *id) {
-    return id && strlen(id) == 32 && strspn(id, "0123456789abcdef") == 32;
+/* The registration outlives stdio setup. Do not retain a vacant stream slot. */
+static int retain(int *fd) {
+    if (*fd < 0) return -errno;
+    if (*fd > STDERR_FILENO) return 0;
+    int copy = fcntl(*fd, F_DUPFD_CLOEXEC, STDERR_FILENO+1);
+    if (copy < 0) return -errno;
+    close(*fd); *fd = copy;
+    return 0;
 }
 static int directory(const char *store, int create) {
     int root = open(store, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -34,33 +42,38 @@ int md_launch_register(struct md_launch_registration *owner, const char *store,
     int fd = directory(store, 1);
     if (fd < 0) return fd;
     owner->directory = fd;
-    unsigned char random[16];
-    if (getrandom(random, sizeof(random), 0) != sizeof(random)) { md_launch_unregister(owner); return -EIO; }
-    for (unsigned i = 0; i < sizeof(random); ++i) {
-        owner->id[i*2] = "0123456789abcdef"[random[i] >> 4];
-        owner->id[i*2+1] = "0123456789abcdef"[random[i] & 15];
-    }
-    owner->id[32] = 0;
+    int r = retain(&owner->directory);
+    if (!r) r = md_random_id(owner->id);
+    if (r) { md_launch_unregister(owner); return r; }
+    fd = owner->directory;
     char temporary[40]; snprintf(temporary, sizeof(temporary), ".%s", owner->id);
     owner->record = openat(fd, temporary, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    int r = owner->record < 0 ? -errno : 0;
+    r = retain(&owner->record);
     if (!r && flock(owner->record, LOCK_EX | LOCK_NB)) r = -errno;
     struct md_launch_info info = {.version=1, .executor_uid=getuid(), .guest_uid=guest_uid,
         .pid=getpid(), .descriptor=owner->record};
     strcpy(info.program, program); strcpy(info.cwd, cwd);
     const char *label = getenv("SHROOT_GUEST_LABEL");
     if (label && strlen(label) < sizeof(info.label)) strcpy(info.label, label);
-    if (!r && write(owner->record, &info, sizeof(info)) != sizeof(info)) r = -EIO;
+    if (!r) {
+        ssize_t n=write(owner->record,&info,sizeof(info));
+        if (n!=sizeof(info)) r=n<0 ? -errno : -EIO;
+    }
+    if (!r && !md_name_retained(fd,temporary,owner->record)) r = -ESTALE;
     if (!r) r=(int)md_host_rename(fd,temporary,fd,owner->id,RENAME_NOREPLACE);
     if (r) {
-        if (owner->record >= 0) { unlinkat(fd, temporary, 0); close(owner->record); owner->record = -1; }
+        if (owner->record >= 0) {
+            if (md_name_retained(fd,temporary,owner->record)) unlinkat(fd, temporary, 0);
+            close(owner->record); owner->record = -1;
+        }
         md_launch_unregister(owner);
     }
     return r;
 }
 void md_launch_unregister(struct md_launch_registration *owner) {
     if (owner->record >= 0) {
-        unlinkat(owner->directory, owner->id, 0);
+        if (md_name_retained(owner->directory, owner->id, owner->record))
+            unlinkat(owner->directory, owner->id, 0);
         close(owner->record); owner->record = -1;
     }
     if (owner->directory >= 0) { close(owner->directory); owner->directory = -1; }
@@ -76,9 +89,7 @@ static int acquire(int dir, const char *id, struct md_launch_info *info) {
     if (!r && (!S_ISREG(record.st_mode) || record.st_uid != getuid())) r = -EACCES;
     if (!r && !flock(fd, LOCK_EX | LOCK_NB)) {
         // No live owner retains this record. Stale discovery is never a PID kill request.
-        struct stat named;
-        if (!fstatat(dir, id, &named, AT_SYMLINK_NOFOLLOW)
-                && record.st_dev == named.st_dev && record.st_ino == named.st_ino) unlinkat(dir, id, 0);
+        if (!md_name_check(dir, id, &record)) unlinkat(dir, id, 0);
         r = -ESRCH;
     } else if (!r && errno != EWOULDBLOCK) r = -errno;
     if (!r && (record.st_size != sizeof(*info) || pread(fd, info, sizeof(*info), 0) != sizeof(*info))) r = -EIO;
@@ -90,7 +101,7 @@ static int acquire(int dir, const char *id, struct md_launch_info *info) {
         r = errno == EINVAL || errno == ENOENT ? -ESRCH : -errno; /* Positive discovery PID no longer names a process. */
     char path[96];
     if (!r) {
-        snprintf(path, sizeof(path), "/proc/%d/fd/%d", info->pid, info->descriptor);
+        md_descriptor_path(path,info->pid,info->descriptor);
         if (stat(path, &live)) r = errno == ENOENT ? -ESRCH : -errno;
         else if (record.st_dev != live.st_dev || record.st_ino != live.st_ino) r = -ESRCH;
     }
@@ -99,7 +110,7 @@ static int acquire(int dir, const char *id, struct md_launch_info *info) {
     return r ? r : process;
 }
 int md_launch_acquire(const struct md_launch_registration *local, const char *id, struct md_launch_info *info) {
-    if (!local || local->directory<0 || !valid(id) || !info) return -EINVAL;
+    if (!local || local->directory<0 || !md_hex_id(id) || !info) return -EINVAL;
     return acquire(local->directory,id,info);
 }
 int md_launch_list(const char *store, md_launch_visitor visit, void *context) {
@@ -114,7 +125,7 @@ int md_launch_list(const char *store, md_launch_visitor visit, void *context) {
         struct dirent *entry = readdir(dir);
         if (!entry) { if (errno) r = -errno; break; }
         if (entry->d_name[0] == '.') continue;
-        if (!valid(entry->d_name) || ++count > 4096) { r = -E2BIG; break; }
+        if (!md_hex_id(entry->d_name) || ++count > 4096) { r = -E2BIG; break; }
         struct md_launch_info info;
         int process = acquire(fd, entry->d_name, &info);
         if (process == -ESRCH || process == -ENOENT) continue;
@@ -126,7 +137,7 @@ int md_launch_list(const char *store, md_launch_visitor visit, void *context) {
     closedir(dir); return r;
 }
 int md_launch_stop(const char *store, const char *id) {
-    if (!valid(id)) return -EINVAL;
+    if (!md_hex_id(id)) return -EINVAL;
     int dir = directory(store, 0);
     if (dir < 0) return dir;
     struct md_launch_info info;

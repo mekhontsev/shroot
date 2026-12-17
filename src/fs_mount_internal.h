@@ -12,7 +12,7 @@
 #include "mqueue_view.h"
 #include "mount_source.h"
 #include "proc_namespace.h"
-#include "sealed_manifest.h"
+#include "fd_identity.h"
 #include <limits.h>
 #include <errno.h>
 #include <stdatomic.h>
@@ -62,9 +62,9 @@ int md_fs_cgroup_operation(struct md_filesystem *,struct md_mount_namespace *,
 int md_fs_mount_file_operation(struct md_filesystem *,struct md_mount_namespace *,
     struct md_view_mount *,int,const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
 int md_fs_sysfs_operation(struct md_filesystem *,struct md_mount_namespace *,struct md_view_mount *,
-    int,const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
+    int,const struct stat *,const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
 int md_fs_provider_operation(struct md_filesystem *,struct md_mount_namespace *,struct md_view_mount *,
-    int,const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
+    int,const struct stat *,const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
 int md_fs_mqueue_operation(struct md_filesystem *,struct md_mount_namespace *,struct md_view_mount *,
     int,const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
 static inline const struct md_mount_namespace *md_view_file_namespace(struct md_control_file file) {
@@ -144,6 +144,8 @@ struct md_fs_mounts {
 };
 _Static_assert(MD_FS_MOUNTS_MAX+1<=UINT16_MAX,"mount lookup slots");
 void md_view_mount_lookup_changed(struct md_mount_namespace *);
+/* Publish one prepared leaf in mounts[count] without changing any existing slot. */
+void md_view_mount_append(struct md_mount_namespace *);
 uint64_t md_view_mount_children(struct md_mount_namespace *,const struct md_view_mount *parent);
 struct md_view_mount *md_view_mount_lookup(struct md_mount_namespace *,
     const struct md_view_mount *parent,const struct stat *);
@@ -161,7 +163,7 @@ static inline int md_view_mount_slot(const struct md_mount_namespace *view,const
     if (address<first || (address-first)%sizeof(*m) || (address-first)/sizeof(*m)>=count) return -ESTALE;
     return (int)((address-first)/sizeof(*m))+1;
 }
-int md_view_mount_vacant(struct md_view_mount *,unsigned *count);
+int md_view_mount_vacant(const struct md_view_mount *,unsigned count,unsigned first);
 static inline struct md_view_mount *md_view_mount_node(struct md_mount_namespace *view, unsigned node) {
     return node ? &view->tree->mounts[node-1] : &view->base;
 }
@@ -170,14 +172,27 @@ static inline struct md_view_mount *md_view_mount_node(struct md_mount_namespace
 void md_view_mount_forget(struct md_fs_mounts *, struct md_view_mount *);
 struct md_view_location {
     int parent, fd, boundary, implicit_devices;
-    /* A native name operation can retain the parent and attributes without a
-     * child FD. The snapshot is specific to this operation, never an FD grant. */
+    /* Physical metadata of this operation's selected FD, not projected inode
+     * metadata. A native name operation can retain it without a child FD. */
     struct stat captured_metadata;
     int metadata_captured;
     struct md_mount_namespace *view;
     struct md_view_mount *mount;
     char name[NAME_MAX+1];
 };
+static inline int md_view_location_stat(const struct md_view_location *p,struct stat *st) {
+    if (p->metadata_captured) { *st=p->captured_metadata; return 0; }
+    return fstat(p->fd,st) ? -errno : 0;
+}
+/* The operation already owns its path FDs. Only the placement must remain
+ * live across suspension or collection. A zero-initialized lease is empty. */
+struct md_view_lease {
+    struct md_mount_namespace *view;
+    struct md_view_mount *mount;
+    int pin;
+};
+int md_view_lease_set(struct md_view_lease *,struct md_mount_namespace *,struct md_view_mount *);
+void md_view_lease_clear(struct md_view_lease *);
 struct md_fs_anchor {
     struct md_fd_object object;
     struct md_inode_lifetime *lifetime;
@@ -221,6 +236,9 @@ int md_view_pivot_roots_prepare(struct md_filesystem *,const struct md_fs_anchor
     const struct md_fs_anchor *to,struct md_view_pivot_roots *);
 void md_view_pivot_roots_finish(struct md_filesystem *,struct md_view_pivot_roots *,int error);
 int md_view_record(struct md_filesystem *, int fd, struct md_view_mount *, struct md_view_object **);
+/* Physical identity from this exact FD, never a pre-open path observation. */
+int md_view_record_stat(struct md_filesystem *,int fd,struct md_view_mount *,
+    const struct stat *,struct md_view_object **);
 /* Worker-borrowed registry entry, not proof of a named dentry. */
 struct md_view_object *md_view_recorded(struct md_fs_mounts *,const struct stat *,const struct md_view_mount *);
 int md_view_backing_contains(struct md_filesystem *,const struct md_view_mount *,int root,int object);
@@ -254,6 +272,9 @@ int md_view_mount_collect_detached(struct md_filesystem *);
  * Detachment preserves mount identities and retained origins until collection;
  * ordinary file data IO does not scan or reconstruct the mount tree. */
 int md_view_mount_reconcile(struct md_filesystem *);
+/* Detachment changes visibility but never moves slots or parent links.
+ * The caller may reuse the verified order through the same worker turn. */
+int md_view_mount_reconcile_order(struct md_filesystem *,unsigned *order);
 /* Revalidate only the selected placement's ancestry. A missing ancestor
  * detaches its complete subtree, including retained foreign origins. */
 int md_view_mount_reconcile_branch(struct md_filesystem *,struct md_view_mount *);
@@ -261,6 +282,7 @@ int md_view_mount_reconcile_branch(struct md_filesystem *,struct md_view_mount *
  * descendants. Namespace snapshots and copies still reconcile all mounts. */
 int md_view_mount_reconcile_subtree(struct md_filesystem *,struct md_view_mount *);
 int md_view_mount_detach(struct md_filesystem *, const struct md_view_mount *);
+int md_view_mount_unmount(struct md_filesystem *,struct md_view_mount *,int lazy);
 struct md_view_object *md_view_object(struct md_filesystem *, const char *id);
 /* Internal lookup opt-in: report task-owned proc traversal to the adapter
  * before executing an operation. Never admitted as an openat2 resolve flag. */
@@ -296,17 +318,18 @@ struct md_fs_task_input *md_view_walk_task_input(struct md_view_walk_pending *);
 int md_view_walk_resume(struct md_filesystem *,struct md_view_walk_pending *,struct md_view_location *,struct md_view_observer *);
 void md_view_walk_destroy(struct md_view_walk_pending *);
 void md_view_location_close(struct md_view_location *);
-int md_view_fdpath(int fd, char *, size_t);
 int md_mount_id_allocate(unsigned *);
+int md_view_ensure(struct md_filesystem *);
 int md_view_anchor_check(struct md_filesystem *, int fd, const struct md_fs_anchor *);
 struct md_fs_anchor *md_view_directory_retain(struct md_fs_mounts *,const struct md_view_mount *,
         const struct stat *);
 int md_view_anchor_check_stat(struct md_filesystem *,int fd,const struct md_fs_anchor *,struct stat *physical);
-/* Consumes a validated O_PATH descriptor only on success; retains the owners. */
+/* Consumes the pin only on success. Identity and type come from the same
+ * observation, including when a table slot owns the only live descriptor. */
 struct md_fs_anchor *md_view_anchor_new(struct md_inode_lifetime *, struct md_mount_namespace *,
-        struct md_view_mount *, int fd, dev_t, ino_t);
+        struct md_view_mount *, int fd, struct md_fd_identity, mode_t);
 struct md_fs_anchor *md_view_anchor_import(struct md_inode_lifetime *, struct md_mount_namespace *,
-        struct md_view_mount *, int fd, int pin, dev_t, ino_t);
+        struct md_view_mount *, int fd, int pin, struct md_fd_identity, mode_t);
 /* Retains an already selected provider descriptor; does not resolve its name. */
 int md_view_anchor_duplicate(struct md_filesystem *,struct md_mount_namespace *,struct md_view_mount *,
         int fd,struct md_fs_anchor **);

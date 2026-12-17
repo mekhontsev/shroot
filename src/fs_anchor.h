@@ -11,6 +11,8 @@ struct md_fs_info;
 struct md_mount_namespace;
 struct md_mount_namespace *md_fs_anchor_view(const struct md_fs_anchor *);
 struct md_fd_object *md_fs_anchor_object(struct md_fs_anchor *);
+/* The object itself is an anchor; do not consult a provider's path origin. */
+struct md_fs_anchor *md_fs_anchor_direct(struct md_fd_object *);
 struct md_fs_anchor *md_fs_anchor_from_object(struct md_fd_object *);
 struct md_fs_anchor *md_fs_anchor_retain(struct md_fs_anchor *);
 void md_fs_anchor_release(struct md_fs_anchor *);
@@ -27,6 +29,8 @@ unsigned md_fs_anchor_kind(const struct md_fs_anchor *);
 unsigned md_fs_anchor_carrier_kind(const struct md_fd_object *);
 /* Provider-only child: the pin identifies its parent, not a data inode. */
 int md_fs_anchor_virtual(const struct md_fs_anchor *);
+/* An inode-store directory cannot enumerate the caller's live FD table. */
+int md_fs_anchor_stored_directory(const struct md_fs_anchor *);
 struct md_inode_store;
 int md_fs_anchor_native_leaf(const struct md_fs_anchor *,const struct md_inode_store *,int fd);
 /* Live mount policy under the caller's already retained provenance. */

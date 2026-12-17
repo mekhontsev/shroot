@@ -12,12 +12,12 @@ struct md_command {
 };
 int md_command_arguments(struct md_command *, const char *, char *const []);
 int md_command_apply_recipe(struct md_command *, const struct md_command_recipe *);
-/* Initial managed entry uses the same worker preparation as guest exec. */
-int md_command_initial(const struct md_fs *, struct md_command *, const char *, char *const []);
+/* Prepare after md_command_arguments. The caller closes the command on
+ * either outcome; an empty direct path borrows base rather than consuming it. */
+int md_command_initial(const struct md_fs *, struct md_command *);
+int md_command_direct(const struct md_fs *, struct md_command *, int base,
+    const char *path, int flags, int inaccessible);
 int md_command_take_images(struct md_command *,int loader,int execfd);
-/* Borrows input (NULL selects the path); success owns both prepared images. */
-int md_command_prepare(const struct md_fs *, struct md_command *, const char *, char *const [],
-    const struct md_program *input, int inaccessible);
 void md_command_close_images(struct md_command *);
 void md_command_close(struct md_command *);
 #endif

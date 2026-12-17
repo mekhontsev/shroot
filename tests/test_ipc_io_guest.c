@@ -1,21 +1,13 @@
 /* Included by the credential fixture to share native/guest launch coverage. */
+#include "test_fd_count.h"
 #include <sys/time.h>
 #include <sys/timerfd.h>
-#include <dirent.h>
 #ifndef SO_PASSPIDFD
 #define SO_PASSPIDFD 76
 #endif
 #ifndef SCM_PIDFD
 #define SCM_PIDFD 0x04
 #endif
-
-static unsigned io_fd_count(void) {
-    DIR *directory=opendir("/proc/self/fd"); CHECK(directory);
-    unsigned count=0;
-    for (struct dirent *entry;(entry=readdir(directory));)
-        if (entry->d_name[0]!='.') ++count;
-    CHECK(!closedir(directory)); return count;
-}
 
 static void io_filter(void) {
     struct sock_filter code[]={
@@ -60,7 +52,12 @@ static void io_batch_inputs(unsigned mode) {
         messages[1].msg_hdr.msg_namelen=(socklen_t)-1;
     }
     io_filter(); CHECK(!prctl(PR_SET_DUMPABLE,0));
+    /* No source requested: the length field is neither validated nor replaced. */
+    struct msghdr unnamed={.msg_namelen=(socklen_t)-1};
+    CHECK(recvmsg(sockets[1],&unnamed,MSG_PEEK|MSG_TRUNC)==1 && unnamed.msg_namelen==(socklen_t)-1);
+    messages[0].msg_hdr.msg_namelen=(socklen_t)-1;
     CHECK(recvmmsg(sockets[1],messages,3,MSG_DONTWAIT,NULL)==1 && bytes[0]=='x' && !bytes[1] && !bytes[2]);
+    CHECK(messages[0].msg_hdr.msg_namelen==(socklen_t)-1);
     int alias=dup(sockets[1]); CHECK(alias>=0);
     struct pollfd ready={.fd=alias}; CHECK(poll(&ready,1,0)==1 && (ready.revents&POLLERR));
     int error=0; socklen_t size=sizeof(error);
@@ -89,7 +86,7 @@ static void io_inline_boundary(void) {
         struct cmsghdr *h=CMSG_FIRSTHDR(&m);
         CHECK(h && h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
         int delivered; memcpy(&delivered,CMSG_DATA(h),sizeof(int));
-        CHECK(fcntl(delivered,F_GETFD)&FD_CLOEXEC);
+        CHECK(fcntl(delivered,F_GETFD)==FD_CLOEXEC);
         CHECK(!close(delivered));
         char byte; CHECK(read(pipefd[0],&byte,1)==0 && !close(pipefd[0]));
     }
@@ -106,7 +103,7 @@ static void io_pidfd(unsigned filtered) {
     int self=(int)syscall(SYS_pidfd_open,getpid(),0); CHECK(self>=0);
     struct stat identity; CHECK(!fstat(self,&identity));
     CHECK(!close(self));
-    unsigned before=io_fd_count();
+    unsigned before=md_test_open_fds();
     for (unsigned pass=0;pass<8;++pass) {
         int pipes[2]; CHECK(!pipe2(pipes,O_CLOEXEC|O_NONBLOCK));
         union { struct cmsghdr align; char bytes[2048]; } control={0};
@@ -148,7 +145,7 @@ static void io_pidfd(unsigned filtered) {
                     } else if (h->cmsg_type==SCM_PIDFD) {
                         int fd; CHECK(h->cmsg_len==CMSG_LEN(sizeof(fd)));
                         memcpy(&fd,CMSG_DATA(h),sizeof(fd));
-                        CHECK(fd>=0 && (fcntl(fd,F_GETFD)&FD_CLOEXEC));
+                        CHECK(fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC);
                         CHECK(!syscall(SYS_pidfd_send_signal,fd,0,NULL,0));
                         /* Compare the kernel PID object, not merely a live PIDFD.
                          * This does not need permission to inspect proc fdinfo. */
@@ -163,7 +160,7 @@ static void io_pidfd(unsigned filtered) {
             if (!peek) break;
         }
         CHECK(read(pipes[0],&byte,1)==0 && !close(pipes[0]));
-        unsigned after=io_fd_count();
+        unsigned after=md_test_open_fds();
         /* First publication may acquire the runtime's retained import channel. */
         if (!pass) before=after;
         else {
@@ -205,7 +202,7 @@ static void io_ready_rights(unsigned filtered) {
         CHECK(header && header->cmsg_level==SOL_SOCKET && header->cmsg_type==SCM_RIGHTS
             && header->cmsg_len==CMSG_LEN(sizeof(int)));
         int fd; memcpy(&fd,CMSG_DATA(header),sizeof(fd));
-        CHECK(fd>=0 && (fcntl(fd,F_GETFD)&FD_CLOEXEC));
+        CHECK(fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC);
         char byte; CHECK(read(fd,&byte,1)==0 && !close(fd));
     }
     done(child); CHECK(!close(pair[0]) && !close(sync[1]));
@@ -296,7 +293,7 @@ static void io_contract(unsigned mode) {
             CHECK(messages[i].msg_len==1 && bytes[i]=='a'+i);
             struct cmsghdr *h=CMSG_FIRSTHDR(&messages[i].msg_hdr);
             CHECK(h && h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
-            int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd)); CHECK(fcntl(fd,F_GETFD)&FD_CLOEXEC); CHECK(!close(fd));
+            int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd)); CHECK(fcntl(fd,F_GETFD)==FD_CLOEXEC); CHECK(!close(fd));
         }
         if (mode>=22) {
             int alias=dup(pair[1]); CHECK(alias>=0);

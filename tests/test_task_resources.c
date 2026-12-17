@@ -9,7 +9,7 @@
 #include "test_fd_accounting.h"
 #include <assert.h>
 #include "uts_view.h"
-#include <dirent.h>
+#include "proc_sysctl.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -56,6 +56,42 @@ static void *uts_read_concurrent(void *opaque) {
     assert(observed==2);
     return NULL;
 }
+enum { UTS_WRITE_ROUNDS=1024 };
+struct uts_writers {
+    pthread_barrier_t start;
+    struct md_uts_namespace *ns;
+    struct md_identity writer;
+};
+static void together(pthread_barrier_t *barrier) {
+    int r=pthread_barrier_wait(barrier);
+    assert(!r || r==PTHREAD_BARRIER_SERIAL_THREAD);
+}
+static void *uts_suffix(void *opaque) {
+    struct uts_writers *w=opaque;
+    for (unsigned i=0;i<UTS_WRITE_ROUNDS;++i) {
+        int64_t offset=1;
+        together(&w->start);
+        assert(md_proc_sysctl_write(w->ns,MD_PROC_FILE_HOSTNAME,&w->writer,"x",1,&offset)==1 && offset==2);
+        together(&w->start);
+    }
+    return NULL;
+}
+static void uts_overlapping_writes(struct md_uts_namespace *ns) {
+    struct uts_writers w={.ns=ns,.writer=md_identity_new(0,0)};
+    assert(!pthread_barrier_init(&w.start,NULL,2));
+    pthread_t thread; assert(!pthread_create(&thread,NULL,uts_suffix,&w));
+    for (unsigned i=0;i<UTS_WRITE_ROUNDS;++i) {
+        assert(!md_uts_namespace_set(ns,0,"aa",2));
+        together(&w.start);
+        assert(!md_uts_namespace_set(ns,0,"bb",2));
+        together(&w.start);
+        struct utsname names; md_uts_namespace_read(ns,&names);
+        /* Either ordering is valid. The suffix cannot restore an old prefix. */
+        assert(!strcmp(names.nodename,"bb") || !strcmp(names.nodename,"bx"));
+    }
+    assert(!pthread_join(thread,NULL) && !pthread_barrier_destroy(&w.start));
+    md_identity_release(&w.writer);
+}
 static void uts_publication(void) {
     struct md_uts_namespace *ns=md_uts_namespace_new(); assert(ns);
     struct uts_reader reader={0}; struct md_uts_subscription subscription={0};
@@ -72,8 +108,34 @@ static void uts_publication(void) {
     }
     atomic_store(&reader.done,1); assert(!pthread_join(thread,NULL));
     assert(!pthread_barrier_destroy(&reader.published));
-    md_uts_namespace_unsubscribe(&subscription); md_uts_namespace_release(ns);
+    md_uts_namespace_unsubscribe(&subscription);
+    uts_overlapping_writes(ns);
+    md_uts_namespace_release(ns);
     puts("PASS UTS publication: concurrent atomic snapshots never mix namespace generations");
+}
+static void namespace_process_limit(void) {
+    struct md_task_resources r;
+    assert(!md_resources_init(&r,NULL));
+    struct md_identity creator=md_identity_new(1000,1000), current=md_identity_copy(&creator);
+    struct md_process_limits limits={.nproc={1,4}};
+    r.process=md_process_member_new(&creator,&limits); assert(r.process);
+    struct md_resource_change change;
+    assert(!md_resources_unshare_prepare(&r,CLONE_NEWUSER,&current,&change));
+    /* A concurrent prlimit can complete between preparation and publication.
+     * The creator's ceiling belongs to the namespace, not to its first task. */
+    struct rlimit raised={4,4};
+    assert(!md_process_limit(r.process,&creator,&creator,1,RLIMIT_NPROC,&raised,NULL,0));
+    assert(!md_resources_unshare_finish(&r,&current,&change,0));
+    for (int visit=0;visit<2;++visit) {
+        assert(!md_process_member_identity(r.process,&current));
+        struct md_process_member *child=NULL;
+        assert(md_process_member_fork(r.process,&current,0,&child)==-EAGAIN && !child);
+        assert(!md_process_member_identity(r.process,&creator));
+        assert(!md_process_member_fork(r.process,&creator,0,&child));
+        md_process_member_release(child);
+    }
+    md_identity_release(&current); md_identity_release(&creator);
+    assert(!md_resources_release(&r));
 }
 static void process_access(void) {
     assert(md_resources_setns_process_flags(0)==-EINVAL);
@@ -95,7 +157,7 @@ static void process_access(void) {
     assert(!md_process_may_inspect(&user,&user,0,parent.access));
     assert(md_process_may_inspect(&root,&user,0,parent.access));
     struct md_identity nested=md_identity_copy(&user);
-    assert(!md_identity_enter_user_namespace(&nested));
+    assert(!md_identity_enter_user_namespace(&nested,UINT64_MAX));
     assert(!md_process_may_inspect(&nested,&nested,0,parent.access));
     struct md_process_access *nested_mm=md_process_access_new(nested.user_namespace); assert(nested_mm);
     assert(!md_process_set_dumpable(nested_mm,0));
@@ -134,12 +196,6 @@ static void process_access(void) {
     md_identity_release(&user); md_identity_release(&root);
     puts("PASS mm access: shared threads, private fork/exec, credential commits and retained snapshots");
 }
-static int descriptors(void) {
-    DIR *dir = opendir("/proc/self/fd"); assert(dir);
-    int count = 0;
-    while (readdir(dir)) count++;
-    closedir(dir); return count;
-}
 static void status_signal_handler(int signal) { (void)signal; }
 static void signal_dispositions(void) {
     struct sigaction handled={.sa_handler=status_signal_handler},ignored={.sa_handler=SIG_IGN},saved[2];
@@ -171,7 +227,21 @@ static void retained_proc_query(void) {
         assert(!md_domain_proc_fd_query(proc,"self/fd",value|O_TMPFILE));
         assert(!md_domain_proc_fd_query(proc,"self/fd",value|(1U<<31)));
     }
-    assert(!close(proc) && !close(other));
+    int files=openat(proc,"self/fd",O_PATH|O_DIRECTORY|O_CLOEXEC);
+    assert(files>=0);
+    assert(md_domain_proc_fd_number(files,getpid(),"0")==0);
+    assert(md_domain_proc_fd_number(files,getpid(),"00")==-1);
+    assert(md_domain_proc_fd_number(files,getpid(),"0/")==-1);
+    assert(md_domain_proc_fd_number(files,getpid(),"2147483648")==-1);
+    assert(md_domain_proc_fd_number(proc,getpid(),"42")==-1);
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    struct rlimit full=saved; full.rlim_cur=0;
+    assert(!setrlimit(RLIMIT_NOFILE,&full));
+    int number=md_domain_proc_fd_number(files,getpid(),"42");
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    assert(number==42);
+    assert(!close(files) && !close(proc) && !close(other));
 }
 struct root_thread {
     pthread_mutex_t mutex;
@@ -202,10 +272,13 @@ static void nonleader_root(void) {
         assert(state.tid!=getpid());
         struct md_guest_domain *root=md_domain_new(); assert(root);
         assert(!md_domain_restrict(root,state.tid,"/proc/self/fdinfo"));
+        unsigned retained=md_test_open_fds();
         assert(!md_domain_chdir_root(root));
         struct md_guest_domain *copy=md_domain_fork(root,0); assert(copy);
+        assert(md_test_open_fds()==retained);
         md_domain_release(root);
         assert(!md_domain_chdir_root(copy));
+        assert(md_test_open_fds()==retained);
         assert(md_domain_path_error(copy)==-EACCES);
         md_domain_release(copy);
         state.release=1; assert(!pthread_cond_signal(&state.condition));
@@ -405,7 +478,7 @@ static void *read_mask(void *argument) {
     return NULL;
 }
 static void live_umask_snapshot(void) {
-    int before=descriptors();
+    unsigned before=md_test_open_fds();
     pid_t zombie=fork(); assert(zombie>=0);
     if (!zombie) _exit(0);
     siginfo_t death={0};
@@ -430,7 +503,7 @@ static void live_umask_snapshot(void) {
     /* EVENT_WAIT: join every reader before changing the shared kernel umask. */
     for (unsigned i=0;i<8;++i) assert(!pthread_join(readers[i],NULL));
     assert(!pthread_barrier_destroy(&start));
-    assert(descriptors()==before+1);
+    assert(md_test_open_fds()==before+1);
     for (unsigned mask=0;mask<=0777;mask+=7) {
         umask(mask); assert(md_task_snapshot_umask(&first)==mask);
     }
@@ -439,9 +512,9 @@ static void live_umask_snapshot(void) {
     assert(!md_task_registry_publish(registry,state.tid,getpid(),&id,NULL));
     assert(!md_task_registry_read(registry,state.tid,0,&second));
     assert(first.owner!=second.owner && md_task_snapshot_umask(&second)==0071);
-    assert(descriptors()==before+2);
+    assert(md_test_open_fds()==before+2);
     md_task_snapshot_release(&first);
-    assert(descriptors()==before+1);
+    assert(md_test_open_fds()==before+1);
     state.release=1; assert(!pthread_cond_signal(&state.condition));
     assert(!pthread_mutex_unlock(&state.mutex));
     /* EVENT_WAIT: join observes clear_child_tid, which can precede exit_fs.
@@ -461,9 +534,9 @@ static void live_umask_snapshot(void) {
     assert(exited_mask==-ESRCH);
     md_task_registry_retire(registry,state.tid,0,&id);
     md_task_registry_destroy(registry);
-    assert(descriptors()==before+1);
+    assert(md_test_open_fds()==before+1);
     md_task_snapshot_release(&second);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     umask(saved); md_identity_release(&id);
     assert(!pthread_cond_destroy(&state.condition));
     assert(!pthread_mutex_destroy(&state.mutex));
@@ -487,7 +560,7 @@ static void *read_snapshots(void *argument) {
     return NULL;
 }
 static void resource_generations(void) {
-    int before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_task_registry *registry=md_task_registry_create(); assert(registry);
     struct md_task_resources task[2];
     struct md_identity id[2]={md_identity_new(101,101),md_identity_new(102,102)};
@@ -529,26 +602,26 @@ static void resource_generations(void) {
     }
     assert(first.identity.uid.fs==101 && second.identity.uid.fs==102);
     md_task_snapshot_release(&first); md_task_snapshot_release(&second);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS task generations: atomic resource/identity publication, fresh roots, reuse and retained lifetime");
 }
 static void ipc_mount_lifetime(void) {
     char path[]="md-mqueue-owner-XXXXXX";
     assert(mkdtemp(path));
     int parent=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
-    int before=descriptors();
+    unsigned before=md_test_open_fds();
     for (unsigned i=0;i<40;++i) {
         struct md_identity id=md_identity_new(0,0);
         struct md_task_resources task; assert(!md_resources_init(&task,NULL));
         struct md_task_registry *registry=md_task_registry_create(); assert(registry);
-        int baseline=descriptors();
+        unsigned baseline=md_test_open_fds();
         struct md_mqueue_view *view=md_ipc_namespace_queues(task.ipc,parent); assert(view);
         assert(view==md_ipc_namespace_queues(task.ipc,parent));
         int root=md_mqueue_open_root(view); assert(root>=0);
         struct stat original;
         assert(!fstat(root,&original) && S_ISDIR(original.st_mode));
         assert(!close(root));
-        assert(descriptors()==baseline+1); /* Only the private storage lease. */
+        assert(md_test_open_fds()==baseline+1); /* Only the private storage lease. */
         assert(!md_ipc_namespace_active(task.ipc));
         assert(!md_task_registry_publish(registry,getpid(),getpid(),&id,&task));
         struct md_task_snapshot snapshot;
@@ -561,6 +634,7 @@ static void ipc_mount_lifetime(void) {
         root=md_mqueue_open_root(view); assert(root>=0);
         struct stat st;
         assert(!md_mqueue_stat(view,root,&st) && st.st_size==40);
+        assert(st.st_blksize==getpagesize());
         assert(st.st_dev==original.st_dev && st.st_ino==original.st_ino);
         if (!i) {
             int storage=openat(root,"..",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(storage>=0);
@@ -573,7 +647,7 @@ static void ipc_mount_lifetime(void) {
         assert(!close(root));
         md_task_snapshot_release(&snapshot);
         md_identity_release(&id);
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     close(parent);
     assert(!rmdir(path));
@@ -628,6 +702,7 @@ void test_network_tun(void);
 void test_task_registry_exit(void);
 void test_task_mapping(void);
 static void ownership(void) {
+    md_test_prepare_libc_descriptors();
     md_test_prepare_fd_transfer();
     struct md_identity identity=md_identity_new(0,0);
     struct md_task_resources r; assert(!md_resources_init(&r,NULL));
@@ -684,8 +759,9 @@ static void ownership(void) {
     assert(md_resources_unshare_finish(&r,NULL,&change,0)==-EINVAL);
     assert(md_resources_unshare_prepare(&r, 1UL << 63,NULL,&change) == -EINVAL);
     assert(!md_resources_release(&r));
-    int before = descriptors();
+    unsigned before = md_test_open_fds();
     retained_proc_query();
+    namespace_process_limit();
     process_access();
     file_table_snapshot();
     live_umask_snapshot();
@@ -697,7 +773,7 @@ static void ownership(void) {
     pid_resource_transaction();
     network_resource_transaction();
     ipc_mount_lifetime();
-    assert(descriptors() == before);
+    assert(md_test_open_fds() == before);
     test_fd_origins();
     test_ofd_order();
     test_user_namespace();

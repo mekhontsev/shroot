@@ -1,9 +1,9 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "process_image_view.h"
 #include "proc_paths.h"
 #include "control_file.h"
 #include "program_files.h"
-#include "arguments.h"
 #include "process_arguments.h"
 #include "task_memory.h"
 #include <errno.h>
@@ -52,7 +52,7 @@ static int image_descriptor(void *context,int flags) {
     struct md_process_executable *image=context;
     int fd;
     if (flags&O_PATH) {
-        char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",image->fd);
+        char path[64]; md_descriptor_path(path,0,image->fd);
         fd=open(path,O_PATH|O_CLOEXEC);
     } else fd=fcntl(image->fd,F_DUPFD_CLOEXEC,0);
     return fd<0 ? -errno : fd;
@@ -142,29 +142,19 @@ ssize_t md_process_image_snapshot(pid_t pid, uintptr_t image, int memory, unsign
     struct md_process_image *view=malloc(sizeof(*view));
     if (!view) return -ENOMEM;
     int r=copy(pid,image,view,sizeof(*view),memory);
-    if (!r && (view->argument_bytes>MD_EXEC_BYTES || view->environment_bytes>MD_EXEC_BYTES
-            || view->auxv_bytes>sizeof(view->auxv) || view->executable_object[32])) r=-EPROTO;
-    size_t capacity=0,size=0;
-    size_t page_size=(size_t)sysconf(_SC_PAGESIZE);
-    if (!r) {
-        capacity=view->argument_bytes+view->environment_bytes;
-        if (capacity>page_size) {
-            capacity=view->argument_bytes>page_size ? view->argument_bytes : page_size;
-        }
-    }
-    char *bytes=r ? NULL : malloc(capacity ? capacity : 1);
-    if (!r && !bytes) r=-ENOMEM;
-    if (!r) {
-        struct argument_source source={pid,memory};
-        while (size<capacity) {
-            size_t count=capacity-size;
-            if (count>4096) count=4096;
-            long n=md_process_arguments_read(view,page_size,read_arguments,&source,bytes+size,count,size);
-            if (n<=0) { r=(int)n; break; }
-            size+=(size_t)n;
-        }
-    }
+    if (!r && (view->auxv_bytes>sizeof(view->auxv) || view->executable_object[32])) r=-EPROTO;
+    struct argument_source source={pid,memory};
+    struct md_image_stream snapshot={.read=read_arguments,.context=&source};
+    if (!r) r=md_process_arguments_begin(&snapshot,view,(size_t)sysconf(_SC_PAGESIZE));
     free(view);
+    size_t size=0;
+    char *bytes=r ? NULL : malloc(snapshot.remaining ? snapshot.remaining : 1);
+    if (!r && !bytes) r=-ENOMEM;
+    while (!r && snapshot.remaining) {
+        long n=md_image_stream_read(&snapshot,bytes+size,snapshot.remaining);
+        if (n<=0) { r=(int)n; break; }
+        size+=(size_t)n;
+    }
     if (r) {
         free(bytes);
         if (!empty_cmdline(pid,r)) return 0;

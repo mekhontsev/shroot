@@ -7,6 +7,7 @@ enum { MD_FS_SOCKET_PIN=1 };
 #include "file_metadata.h"
 #include "file_open.h"
 #include "fs_anchor.h"
+#include "hex_id.h"
 #include "ipc_identity.h"
 #include "control_file.h"
 
@@ -57,8 +58,17 @@ enum { MD_FS_REOPEN_MUTABLE=1, MD_FS_REOPEN_NATIVE=2, MD_FS_REOPEN_EXECUTE=4 };
 enum { MD_FS_OBJECT_EXECUTE=1 };
 enum { MD_FS_IMAGE_INTERPRETER=1 };
 enum md_fs_task_path { MD_FS_TASK_CHDIR=1, MD_FS_TASK_TRUNCATE, MD_FS_TASK_FCHDIR };
+static inline int md_fs_task_directory(unsigned mode) {
+    return mode==MD_FS_TASK_CHDIR || mode==MD_FS_TASK_FCHDIR;
+}
 static inline int md_fs_operation_slot_open(unsigned operation) {
     return operation==MD_FS_OPEN || operation==MD_FS_CREATE || operation==MD_FS_REOPEN;
+}
+static inline int md_fs_operation_cursor(unsigned operation) {
+    return operation==MD_FS_GETDENTS || operation==MD_FS_SEEKDIR;
+}
+static inline int md_fs_operation_receipt(unsigned operation) {
+    return operation==MD_FS_GETDENTS || operation==MD_FS_WATCH_READ;
 }
 static inline int md_fs_operation_has_origin(unsigned operation) {
     return md_fs_operation_slot_open(operation)
@@ -92,6 +102,12 @@ struct md_fs_task_capture { const char *path; unsigned flags; };
 /* Paths and descriptors are borrowed. Transports resolve AT_FDCWD to a captured
  * descriptor before entering the engine. Root is explicit (-1), never the
  * namespace owner's cwd. No guest pointers enter here. */
+/* A synchronous caller may consume a retained proc link without allocating
+ * a slot in its own file table. Never serialized or invoked by the worker. */
+struct md_fs_pin_action {
+    void (*use)(void *,const char *);
+    void *context;
+};
 struct md_fs_request {
     int actor, peer;
     uint32_t operation, flags, mode;
@@ -106,6 +122,7 @@ struct md_fs_request {
     /* Adapter-only kernel path selection, captured in a private task table.
      * Transports resolve it before worker execution; never an OFD substitute. */
     struct md_fs_task_capture capture[2];
+    const struct md_fs_pin_action *on_pin;
     /* Optional trusted provenance for the already captured base descriptors.
      * RPC peers cannot supply pointers or claim another task's mount view. */
     const struct md_fs_anchor *origin[2];
@@ -130,12 +147,6 @@ static inline unsigned md_fs_lookup_flags(const struct md_fs_request *q) {
 /* Validated, adapter-owned strings; descriptor capture remains transport-owned. */
 int md_fs_request_validate(const struct md_fs_request *);
 const char *md_fs_operation_name(unsigned);
-static inline int md_fs_object_id_valid(const char *id) {
-    if (!id) return 0;
-    for (unsigned i=0;i<32;++i)
-        if (!((id[i]>='0' && id[i]<='9') || (id[i]>='a' && id[i]<='f'))) return 0;
-    return !id[32];
-}
 /* Linux ARM64 statfs output. libc field names differ; the syscall ABI does not. */
 struct md_fs_statfs {
     uint64_t type, block_size, blocks, free_blocks, available_blocks, files, free_files;
@@ -177,8 +188,8 @@ struct md_fs_output {
     /* A live FD table slot supplies the file itself; its placement need
      * not own a second open description. Independent consumers leave zero. */
     int slot_origin;
-    /* Opt-in: a checked existing regular file may return one owned O_PATH
-     * anchor instead of a data FD. Completion is explicitly MD_OPEN_PLAN. */
+    /* Opt-in: an admitted provider may return one owned O_PATH anchor for
+     * a single caller open instead of a data FD. No speculative data opens. */
     int native_open_plan;
     /* A path result is a private pin; the recipient opens its own O_PATH
      * description with the request's publication flags. */

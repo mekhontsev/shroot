@@ -3,10 +3,12 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/mount.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
 #include <sys/xattr.h>
@@ -32,9 +34,32 @@ static void no_attribute(const char *path, const char *name) {
     for (ssize_t at=0; at<n; at+=(ssize_t)strlen(value+at)+1)
         assert(strcmp(value+at,name));
 }
+static void readonly_upper(void) {
+    const char *path="/tmp/overlay/merged";
+    int context=(int)syscall(SYS_fsopen,"overlay",FSOPEN_CLOEXEC); assert(context>=0);
+    const char *keys[]={"lowerdir","upperdir","workdir"};
+    const char *dirs[]={"/tmp/overlay/lower","/tmp/overlay/writable","/tmp/overlay/work"};
+    for (unsigned i=0;i<3;++i)
+        assert(!syscall(SYS_fsconfig,context,FSCONFIG_SET_STRING,keys[i],dirs[i],0));
+    assert(!syscall(SYS_fsconfig,context,FSCONFIG_SET_FLAG,"userxattr",NULL,0));
+    assert(!syscall(SYS_fsconfig,context,FSCONFIG_SET_FLAG,"ro",NULL,0));
+    assert(!syscall(SYS_fsconfig,context,FSCONFIG_CMD_CREATE,NULL,NULL,0));
+    int tree=(int)syscall(SYS_fsmount,context,FSMOUNT_CLOEXEC,0);
+    assert(tree>=0 && fcntl(tree,F_GETFL)==O_PATH);
+    assert(!syscall(SYS_move_mount,tree,"",AT_FDCWD,path,MOVE_MOUNT_F_EMPTY_PATH));
+    assert(mkdirat(tree,"allowed",0700)<0 && errno==EROFS);
+    assert(!access(dirs[1],W_OK));
+    assert(!syscall(SYS_fsconfig,context,FSCONFIG_SET_FLAG,"rw",NULL,0));
+    assert(!syscall(SYS_fsconfig,context,FSCONFIG_CMD_RECONFIGURE,NULL,NULL,0));
+    assert(!mkdirat(tree,"allowed",0700));
+    assert(!rmdir("/tmp/overlay/merged/allowed"));
+    close(tree); close(context);
+    assert(!umount2(path,0));
+}
 static void writable(void) {
     directory("/tmp/overlay/writable"); directory("/tmp/overlay/work");
     directory("/tmp/overlay/second");
+    readonly_upper();
     const char *options="lowerdir=/tmp/overlay/lower,upperdir=/tmp/overlay/writable,workdir=/tmp/overlay/work,userxattr";
     int mounted=mount("overlay","/tmp/overlay/merged","overlay",0,options);
     if (mounted) perror("writable overlay mount");

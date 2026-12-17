@@ -13,6 +13,7 @@
 #include "fd_filter.h"
 #include "task_registry.h"
 #include "task_resources.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -26,6 +27,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,51 +36,51 @@ static int publish(struct md_user_namespace *target, int group, struct md_user_n
     struct md_user_authority actor={ns,uid,gid,caps};
     return md_user_namespace_map(target,group,&actor,&actor,ranges,count);
 }
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d);
-    unsigned count=0;
-    struct dirent *entry;
-    while ((entry=readdir(d))) if (entry->d_name[0]!='.') ++count;
-    closedir(d); return count;
-}
 struct limit_race { pthread_barrier_t *barrier; struct md_user_namespace *space; int error; };
 static void *limit_thread(void *data) {
     struct limit_race *r=data;
     /* EVENT_WAIT: all creators contend for one quota, then retain their charge
      * until the main thread has checked admission. The test alarm bounds it. */
     pthread_barrier_wait(r->barrier);
-    r->space=md_user_namespace_new(NULL,12345,12345,0); r->error=errno;
+    r->space=md_user_namespace_new(NULL,12345,12345,0,UINT64_MAX); r->error=errno;
     pthread_barrier_wait(r->barrier);
     pthread_barrier_wait(r->barrier);
     md_user_namespace_release(r->space); return NULL;
 }
 static void namespace_limits(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     assert(!md_user_namespace_set_limit(NULL,MD_USER_NAMESPACES,2));
-    struct md_user_namespace *a=md_user_namespace_new(NULL,0,0,1); assert(a);
+    struct md_user_namespace *a=md_user_namespace_new(NULL,0,0,1,UINT64_MAX); assert(a);
     struct md_id_extent map={0,0,10000};
     assert(!publish(a,0,NULL,0,0,UINT64_MAX,&map,1));
     assert(!publish(a,1,NULL,0,0,UINT64_MAX,&map,1));
     assert(!md_user_namespace_set_limit(a,MD_USER_NAMESPACES,1));
-    struct md_user_namespace *b=md_user_namespace_new(a,1000,1000,1); assert(b);
+    struct md_user_namespace *b=md_user_namespace_new(a,1000,1000,1,UINT64_MAX); assert(b);
     assert(md_user_namespace_limit(b,MD_USER_NAMESPACES)==INT_MAX);
-    assert(!md_user_namespace_new(a,1000,1000,1) && errno==ENOSPC);
+    assert(!md_user_namespace_new(a,1000,1000,1,UINT64_MAX) && errno==ENOSPC);
     /* Another UID still charges the same creator of the ancestor. */
-    assert(!md_user_namespace_new(a,2000,2000,1) && errno==ENOSPC);
+    assert(!md_user_namespace_new(a,2000,2000,1,UINT64_MAX) && errno==ENOSPC);
     assert(!md_user_namespace_set_limit(NULL,MD_USER_NAMESPACES,3));
-    struct md_user_namespace *c=md_user_namespace_new(a,2000,2000,1); assert(c);
+    struct md_user_namespace *c=md_user_namespace_new(a,2000,2000,1,UINT64_MAX); assert(c);
     md_user_namespace_release(c);
     int fds[2]; assert(md_user_namespace_export(b,fds,2)==2);
     struct md_user_namespace *copy=NULL;
-    assert(!md_user_namespace_import(fds,2,&copy)); close(fds[0]); close(fds[1]);
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    struct rlimit full=saved; full.rlim_cur=0;
+    assert(!setrlimit(RLIMIT_NOFILE,&full));
+    int imported=md_user_namespace_import(fds,2,&copy);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    assert(!imported && copy);
+    assert(fds[0]==-1 && fds[1]==-1);
     assert(!md_user_namespace_set_limit(b,MD_USER_NAMESPACES,7) && md_user_namespace_limit(copy,MD_USER_NAMESPACES)==7);
     assert(md_user_namespace_set_limit(copy,MD_USER_NAMESPACES,0)==-EPERM);
     md_user_namespace_release(copy);
     struct md_control_file control=md_user_sysctl_new(b,NULL); assert(control.ops);
     md_user_namespace_release(b);
-    assert(!md_user_namespace_new(a,1000,1000,1) && errno==ENOSPC);
+    assert(!md_user_namespace_new(a,1000,1000,1,UINT64_MAX) && errno==ENOSPC);
     md_control_file_release(control);
-    b=md_user_namespace_new(a,1000,1000,1); assert(b);
+    b=md_user_namespace_new(a,1000,1000,1,UINT64_MAX); assert(b);
     md_user_namespace_release(b); md_user_namespace_release(a);
     assert(md_user_namespace_set_limit(NULL,MD_USER_NAMESPACES,UINT32_MAX)==-EINVAL);
     assert(!md_user_namespace_set_limit(NULL,MD_USER_NAMESPACES,4));
@@ -101,11 +103,11 @@ static void namespace_limits(void) {
         assert(!pthread_barrier_destroy(&barrier));
     }
     assert(!md_user_namespace_set_limit(NULL,MD_USER_NAMESPACES,INT_MAX));
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
 }
 static void resource_limits(void) {
-    unsigned before=descriptors();
-    struct md_user_namespace *space=md_user_namespace_new(NULL,1000,1000,0); assert(space);
+    unsigned before=md_test_open_fds();
+    struct md_user_namespace *space=md_user_namespace_new(NULL,1000,1000,0,UINT64_MAX); assert(space);
     assert(!md_user_namespace_set_limit(NULL,MD_USER_INOTIFY_INSTANCES,2));
     assert(!md_user_namespace_set_limit(NULL,MD_USER_INOTIFY_WATCHES,1));
     struct md_user_charge *a=NULL,*b=NULL,*c=NULL;
@@ -129,24 +131,31 @@ static void resource_limits(void) {
     md_user_charge_release(c,MD_USER_INOTIFY_WATCHES);
     assert(!md_user_namespace_set_limit(NULL,MD_USER_INOTIFY_INSTANCES,MD_USER_DEFAULT_INOTIFY_INSTANCES));
     assert(!md_user_namespace_set_limit(NULL,MD_USER_INOTIFY_WATCHES,MD_USER_DEFAULT_INOTIFY_WATCHES));
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
 }
 static void credential_snapshot(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_identity id=md_identity_new(2000,2000),copy={0};
     const uint32_t groups[]={3000,2000,1000};
     assert(!md_identity_groups(&id,groups,3));
-    assert(!md_identity_enter_user_namespace(&id));
+    assert(!md_identity_enter_user_namespace(&id,UINT64_MAX));
     int fd=md_identity_snapshot_export(&id); assert(fd>=0);
     assert(md_identity_snapshot_import(fd,NULL,&copy)==-EPROTO && !copy.user_namespace && !copy.groups);
     assert(!md_identity_snapshot_import(fd,id.user_namespace,&copy));
     assert(copy.uid.fs==2000 && md_identity_group_count(&copy)==3 && md_identity_in_group(&copy,3000));
     assert(copy.caps.effective==id.caps.effective && md_user_namespace_same(copy.user_namespace,id.user_namespace));
     assert(pwrite(fd,"x",1,0)<0 && errno==EPERM);
-    unsigned char data[128]; struct md_fd_identity token; size_t size=0;
-    assert(!md_sealed_manifest_read(fd,data,sizeof(data),&size,&token) && size==108);
+    unsigned char data[128]; size_t size=0;
+    assert(!md_sealed_manifest_read(fd,data,sizeof(data),&size,NULL) && size==108);
+    struct md_sealed_payload payload={0};
+    assert(md_sealed_manifest_load(fd,1,size-1,&payload)==-EPROTO && !payload.data);
+    assert(md_sealed_manifest_load(fd,size+1,sizeof(data),&payload)==-EPROTO && !payload.data);
+    assert(!md_sealed_manifest_load(fd,size,size,&payload));
+    struct stat st; assert(!fstat(fd,&st));
+    assert(md_fd_identity_same(payload.identity,md_fd_identity(&st)));
+    assert(payload.size==size && !memcmp(data,payload.data,size)); free(payload.data);
     close(fd);
-    for (unsigned test=0;test<6;++test) {
+    for (unsigned test=0;test<7;++test) {
         unsigned char bad[128]; memcpy(bad,data,size);
         size_t length=size;
         if (test==0) bad[0]=99;
@@ -155,7 +164,8 @@ static void credential_snapshot(void) {
         if (test==3) bad[88]=255,bad[89]=255;
         if (test==4) memset(bad+16,255,4);
         if (test==5) length=8;
-        int broken=md_sealed_manifest_create("bad-credentials",bad,length,&token); assert(broken>=0);
+        if (test==6) bad[48+(MD_CAP_LAST+1)/8]|=1U<<((MD_CAP_LAST+1)%8);
+        int broken=md_sealed_manifest_create("bad-credentials",bad,length); assert(broken>=0);
         struct md_identity rejected={0};
         assert(md_identity_snapshot_import(broken,id.user_namespace,&rejected)==-EPROTO);
         assert(!rejected.groups && !rejected.user_namespace); close(broken);
@@ -163,30 +173,33 @@ static void credential_snapshot(void) {
     md_identity_release(&id);
     assert(md_identity_capable(&copy,CAP_SYS_ADMIN) && !md_identity_capable_in(&copy,NULL,CAP_SYS_ADMIN));
     md_identity_release(&copy);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
 }
 static void custody(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     const uint64_t caps=UINT64_MAX;
     for (unsigned iteration=0;iteration<16;++iteration) {
-        struct md_user_namespace *outer=md_user_namespace_new(NULL,0,0,1); assert(outer);
+        struct md_user_namespace *outer=md_user_namespace_new(NULL,0,0,1,UINT64_MAX); assert(outer);
         struct md_id_extent map={0,0,10000};
         assert(!publish(outer,0,NULL,0,0,caps,&map,1));
         assert(!publish(outer,1,NULL,0,0,caps,&map,1));
-        struct md_user_namespace *inner=md_user_namespace_new(outer,1000,1000,1); assert(inner);
+        struct md_user_namespace *inner=md_user_namespace_new(outer,1000,1000,1,UINT64_MAX); assert(inner);
         int fds[MD_USER_NAMESPACE_DEPTH];
         assert(md_user_namespace_export(inner,fds,1)==-ERANGE);
         assert(md_user_namespace_export(inner,fds,MD_USER_NAMESPACE_DEPTH)==2);
         struct md_user_namespace *copy=NULL;
         int reversed[]={fds[1],fds[0]};
         assert(md_user_namespace_import(reversed,2,&copy)==-EPROTO && !copy);
-        assert(!md_user_namespace_import(fds,2,&copy));
+        int wrong_child[]={fds[0],fds[0]};
+        assert(md_user_namespace_import(wrong_child,2,&copy)==-EPROTO && !copy);
+        assert(wrong_child[0]==fds[0] && wrong_child[1]==fds[0]);
         for (unsigned i=0;i<2;++i) {
             char byte=0;
             assert(pwrite(fds[i],&byte,1,0)<0 && errno==EPERM);
             assert(mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED,fds[i],0)==MAP_FAILED);
-            close(fds[i]);
         }
+        assert(!md_user_namespace_import(fds,2,&copy));
+        assert(fds[0]==-1 && fds[1]==-1);
         assert(md_user_namespace_contains(inner,copy) && md_user_namespace_contains(copy,inner));
         assert(md_user_namespace_contains(outer,copy));
         assert(md_user_namespace_capable(inner,1000,caps,copy,CAP_DAC_OVERRIDE));
@@ -203,7 +216,7 @@ static void custody(void) {
         md_user_namespace_release(inner); md_user_namespace_release(outer);
         assert(md_user_namespace_into(copy,0,9)==1009);
         md_user_namespace_release(copy);
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
 }
 static void dense_selector_growth(void) {
@@ -371,7 +384,7 @@ static void selectors(void) {
 }
 static void ordered_io(void) {
     struct md_identity id=md_identity_new(2000,2000);
-    assert(!md_identity_enter_user_namespace(&id));
+    assert(!md_identity_enter_user_namespace(&id,UINT64_MAX));
     struct md_proc_file *file=md_proc_file_open(id.user_namespace,MD_PROC_FILE_UID_MAP,&id,O_RDWR);
     assert(file);
     int event=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(event>=0);
@@ -430,7 +443,7 @@ static void ordered_io(void) {
 }
 static void descriptor_lifetime(void) {
     struct md_identity id=md_identity_new(2000,2000);
-    assert(!md_identity_enter_user_namespace(&id));
+    assert(!md_identity_enter_user_namespace(&id,UINT64_MAX));
     struct md_proc_file *file=md_proc_file_open(id.user_namespace,MD_PROC_FILE_UID_MAP,&id,O_RDWR);
     assert(file);
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
@@ -470,7 +483,7 @@ static void descriptor_lifetime(void) {
 }
 static void proc_files(void) {
     struct md_identity id=md_identity_new(2000,2000);
-    assert(!md_identity_enter_user_namespace(&id));
+    assert(!md_identity_enter_user_namespace(&id,UINT64_MAX));
     assert(md_identity_setgroups(&id,NULL,0)==-EPERM);
     struct md_proc_file *uid=md_proc_file_open(id.user_namespace,MD_PROC_FILE_UID_MAP,&id,O_RDWR);
     struct md_proc_file *gid=md_proc_file_open(id.user_namespace,MD_PROC_FILE_GID_MAP,&id,O_RDWR);
@@ -505,7 +518,7 @@ static void proc_files(void) {
     md_proc_file_release(groups);
 
     struct md_identity parent=md_identity_new(0,0);
-    struct md_user_namespace *child=md_user_namespace_new(NULL,0,0,1); assert(child);
+    struct md_user_namespace *child=md_user_namespace_new(NULL,0,0,1,UINT64_MAX); assert(child);
     uid=md_proc_file_open(child,MD_PROC_FILE_UID_MAP,&parent,O_WRONLY);
     gid=md_proc_file_open(child,MD_PROC_FILE_GID_MAP,&parent,O_RDWR);
     groups=md_proc_file_open(child,MD_PROC_FILE_SETGROUPS,&parent,O_PATH);
@@ -632,8 +645,32 @@ static void process_reopen_permissions(struct md_task_registry *tasks,const stru
     md_proc_file_release(reader);
     assert(!process_leaf_fds(&native,O_RDONLY));
 }
+static void process_leaf_identity(void) {
+    const enum md_proc_file_kind kinds[]={MD_PROC_FILE_UID_MAP,MD_PROC_FILE_GID_MAP,
+        MD_PROC_FILE_SETGROUPS,MD_PROC_FILE_CGROUP};
+    struct md_identity id=md_identity_new(1234,1235);
+    struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
+    ino_t seen[2*sizeof(kinds)/sizeof(*kinds)];
+    unsigned count=0;
+    for (unsigned task=0;task<2;++task) for (unsigned i=0;i<sizeof(kinds)/sizeof(*kinds);++i) {
+        /* Adjacent native status inodes must not alias through a leaf tag. */
+        struct stat st={.st_dev=10,.st_ino=0x1fe + task,.st_mode=S_IFREG|0444},retired;
+        struct md_proc_file_node node;
+        md_proc_file_task_metadata(100+task,&id,NULL,kinds[i],&node,&st);
+        for (unsigned j=0;j<count;++j) assert(st.st_ino!=seen[j]);
+        seen[count++]=st.st_ino;
+        struct md_proc_file *file=md_proc_file_open(NULL,kinds[i],&id,O_RDONLY); assert(file);
+        md_proc_file_node(file,node);
+        assert(!md_proc_file_retained_stat(file,tasks,0,&retired));
+        assert(st.st_ino==retired.st_ino && st.st_dev==retired.st_dev && st.st_mode==retired.st_mode);
+        assert(md_proc_file_retained_stat(file,tasks,1,&retired)==-ESRCH);
+        md_proc_file_release(file);
+    }
+    md_task_registry_destroy(tasks);
+    md_identity_release(&id);
+}
 static void process_backing(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_identity id=md_identity_new(1234,1235);
     struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
     struct md_task_resources resources={.access=md_process_access_new(id.user_namespace)};
@@ -719,8 +756,9 @@ static void process_backing(void) {
                 id.no_new_privs=pass!=0;
                 int64_t offset=pass==1 ? 1 : 0;
                 assert(md_proc_file_io_begin(&io,file,MD_PROC_FILE_READ,1,offset,0,sizeof(text)-1,wake)==1);
-                assert(!md_proc_file_io_prepare(&io));
-                md_proc_file_process_state(file,&id,NULL,0,1,NULL);
+                int refresh=md_proc_file_io_prepare(&io);
+                assert(refresh==(pass!=1));
+                if (refresh) md_proc_file_process_state(file,&id,NULL,0,1,NULL);
                 size=md_proc_file_io_execute(&io,&id,NULL,text,sizeof(text)-1,4096);
                 assert(size>0); text[size]=0;
                 assert(strstr(text,pass==2 ? "Umask:\t0071\n" : "Umask:\t0027\n"));
@@ -734,7 +772,7 @@ static void process_backing(void) {
             struct md_proc_syscall_view view={.number=SYS_read,.args={3,0x1234,128},
                 .stack=0x5000,.instruction=0x6004};
             assert(md_proc_file_io_begin(&io,file,MD_PROC_FILE_READ,1,0,0,sizeof(text)-1,NULL)==1);
-            assert(!md_proc_file_io_prepare(&io));
+            assert(md_proc_file_io_prepare(&io)==1);
             md_proc_file_process_state(file,&id,NULL,0,1,NULL);
             md_proc_file_syscall_state(file,&view);
             size=md_proc_file_io_execute(&io,&id,NULL,text,sizeof(text)-1,4096);
@@ -742,7 +780,7 @@ static void process_backing(void) {
             assert(!strcmp(text,"63 0x3 0x1234 0x80 0x0 0x0 0x0 0x5000 0x6004\n"));
             assert(!md_proc_file_io_offer(&io) && !md_proc_file_io_finish(&io,size));
             assert(md_proc_file_io_begin(&io,file,MD_PROC_FILE_READ,1,0,0,sizeof(text)-1,NULL)==1);
-            assert(!md_proc_file_io_prepare(&io));
+            assert(md_proc_file_io_prepare(&io)==1);
             md_proc_file_process_state(file,&id,NULL,0,0,NULL);
             assert(md_proc_file_io_execute(&io,&id,NULL,text,sizeof(text)-1,4096)==-EPERM);
             assert(!md_proc_file_io_finish(&io,-EPERM));
@@ -752,7 +790,7 @@ static void process_backing(void) {
     }
     md_task_registry_destroy(tasks);
     md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
 }
 static void process_retirement(void) {
     struct md_identity id=md_identity_new(getuid(),getgid());
@@ -790,7 +828,7 @@ static void process_retirement(void) {
     md_identity_release(&id);
 }
 static void process_directory_backing(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_identity id=md_identity_new(0,0);
     for (unsigned path_only=0;path_only<2;++path_only) {
         int flags=O_DIRECTORY|(path_only ? O_PATH : O_RDONLY);
@@ -805,7 +843,7 @@ static void process_directory_backing(void) {
         struct stat observed; assert(!fstat(published,&observed));
         assert(observed.st_ino==native.st_ino && observed.st_dev==native.st_dev);
         assert((fcntl(published,F_GETFL)&(O_PATH|O_ACCMODE))==(flags&(O_PATH|O_ACCMODE)));
-        assert(fcntl(published,F_GETFD)&FD_CLOEXEC);
+        assert(fcntl(published,F_GETFD)==FD_CLOEXEC);
         int child=openat(published,"stat",O_RDONLY|O_CLOEXEC); assert(child>=0); close(child);
         close(published);
         struct md_control_opener opener={.identity=&id};
@@ -815,9 +853,10 @@ static void process_directory_backing(void) {
         md_proc_file_release(copy);
     }
     md_identity_release(&id);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
 }
 void test_user_namespace(void) {
+    process_leaf_identity();
     process_directory_backing();
     namespace_limits();
     resource_limits();
@@ -831,7 +870,7 @@ void test_user_namespace(void) {
     process_retirement();
     const uint64_t caps=(UINT64_C(1)<<CAP_SETUID)|(UINT64_C(1)<<CAP_SETGID)|(UINT64_C(1)<<CAP_SETFCAP)
         |(UINT64_C(1)<<CAP_SYS_ADMIN);
-    struct md_user_namespace *n=md_user_namespace_new(NULL,2000,2000,0); assert(n);
+    struct md_user_namespace *n=md_user_namespace_new(NULL,2000,2000,0,UINT64_MAX); assert(n);
     assert(md_user_namespace_from(n,0,2000)==UINT32_MAX);
     struct md_id_extent uid={0,2000,1}, gid={0,2000,1};
     assert(publish(n,0,n,2000,2000,caps,&uid,1)==0);
@@ -845,7 +884,7 @@ void test_user_namespace(void) {
     assert(md_user_namespace_setgroups(n,0)==-EPERM);
     assert(md_user_namespace_capable(NULL,2000,0,n,CAP_SYS_ADMIN));
     assert(!md_user_namespace_capable(n,2000,UINT64_MAX,NULL,CAP_SYS_ADMIN));
-    struct md_user_namespace *child=md_user_namespace_new(n,2000,2000,1); assert(child);
+    struct md_user_namespace *child=md_user_namespace_new(n,2000,2000,1,UINT64_MAX); assert(child);
     assert(!md_user_namespace_groups_allowed(child));
     struct md_id_extent nested={100,0,1};
     assert(!publish(child,0,n,2000,2000,caps,&nested,1));
@@ -855,14 +894,14 @@ void test_user_namespace(void) {
     md_user_namespace_release(n);
     assert(md_user_namespace_into(child,0,100)==2000); md_user_namespace_release(child);
 
-    n=md_user_namespace_new(NULL,0,0,1); assert(n);
+    n=md_user_namespace_new(NULL,0,0,1,UINT64_MAX); assert(n);
     struct md_id_extent ranges[]={{10,100,10},{30,200,5},{0,0,1}};
     assert(!publish(n,0,NULL,0,0,caps,ranges,3));
     assert(!publish(n,1,NULL,0,0,caps,ranges,3));
     assert(md_user_namespace_into(n,0,19)==109 && md_user_namespace_into(n,0,20)==UINT32_MAX);
     struct md_id_extent copy[3]; assert(md_user_namespace_extents(n,0,copy,2)==-ERANGE);
     assert(md_user_namespace_extents(n,0,copy,3)==3 && copy[1].outside==200);
-    child=md_user_namespace_new(n,0,0,1); assert(child);
+    child=md_user_namespace_new(n,0,0,1,UINT64_MAX); assert(child);
     struct md_id_extent invalid={0,19,2};
     assert(publish(child,0,n,0,0,caps,&invalid,1)==-EPERM);
     invalid=(struct md_id_extent){UINT32_MAX,0,1};
@@ -889,7 +928,7 @@ void test_user_namespace(void) {
     assert(!md_identity_view_read(&view,SYS_getpid,&observed));
     assert(!md_identity_view_read(&view,SYS_gettid,&observed));
     assert(md_identity_view_read(&view,SYS_getuid,&observed) && observed==2000);
-    assert(!md_identity_enter_user_namespace(&identity));
+    assert(!md_identity_enter_user_namespace(&identity,UINT64_MAX));
     md_identity_view_publish(&view,&identity);
     assert(!md_identity_view_read(&view,SYS_getuid,&observed));
     assert(!md_identity_view_read(&view,SYS_getgid,&observed));

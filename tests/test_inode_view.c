@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/inotify.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static unsigned views(struct md_inode_store *s) {
@@ -32,6 +33,43 @@ static void collect(struct md_inode_store *s) {
     assert(!mdi_commit(s,0));
 }
 static int count_collection_work(void *value) { ++*(unsigned long long *)value; return 0; }
+static void independent_sources(const char *base) {
+    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/source-base",base);
+    struct md_inode_store *s=NULL,*view=NULL;
+    assert(!md_inode_store_open(path,1,&s));
+    assert(!mdi_begin(s,1));
+    for (int i=1;i<=10;++i) {
+        struct md_inode_store *source=NULL;
+        snprintf(path,sizeof(path),"%s/source-%d",base,i);
+        assert(!md_inode_store_open(path,1,&source));
+        int id;
+        assert(!mdi_source_register(s,source->objects,&id) && id==i);
+        md_inode_store_close(source);
+    }
+    assert(!mdi_sources_open(s) && !mdi_commit(s,0));
+    /* A fresh view needs no copies of the 20 source and lease descriptors. */
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    int slots[16];
+    for (int i=0;i<16;++i) {
+        slots[i]=fcntl(s->objects,F_DUPFD_CLOEXEC,3);
+        assert(slots[i]>=0);
+    }
+    assert(!setrlimit(RLIMIT_NOFILE,&(struct rlimit){slots[15]+1,saved.rlim_max}));
+    for (int i=0;i<16;++i) close(slots[i]);
+    int r=md_inode_view_create(s,MD_FILESYSTEM_OVERLAY,&view);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    if (r) fprintf(stderr,"view with 16 available descriptors: %d\n",r);
+    assert(!r && view);
+    for (int i=1;i<=10;++i) {
+        assert(fcntl(s->lifetime->sources[i],F_GETFD)>=0 && fcntl(s->lifetime->source_leases[i],F_GETFD)>=0);
+        assert(view->lifetime->sources[i]<0 && view->lifetime->source_leases[i]<0);
+    }
+    md_inode_store_close(s);
+    int fd=md_inode_create(view,-1,"independent",0600); assert(fd>=0);
+    close(fd); md_inode_store_close(view);
+    puts("PASS view creation: descriptor budget independent of parent sources and leases");
+}
 static unsigned long long dependent_views(const char *base,unsigned count) {
     char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/dependencies-%u",base,count);
     struct md_inode_store *s=NULL; assert(!md_inode_store_open(path,1,&s));
@@ -50,16 +88,22 @@ static unsigned long long dependent_views(const char *base,unsigned count) {
     assert(!mdi_commit(s,0));
     for (unsigned i=0;i+1<count;++i) md_inode_store_close(children[i]);
     unsigned long long work=0;
-    sqlite3_progress_handler(s->db,100,count_collection_work,&work);
+    sqlite3_progress_handler(s->db,1,count_collection_work,&work);
     collect(s);
     sqlite3_progress_handler(s->db,0,NULL,NULL);
     assert(views(s)==count+1); /* A leased descendant retains every ancestor. */
     md_inode_store_close(children[count-1]); free(children);
-    sqlite3_progress_handler(s->db,100,count_collection_work,&work);
+    struct md_inode_statistics stats={0};
+    md_inode_measure(s,&stats);
+    sqlite3_progress_handler(s->db,1,count_collection_work,&work);
     collect(s);
     sqlite3_progress_handler(s->db,0,NULL,NULL);
+    md_inode_measure(s,NULL);
+    printf("view collection: %u scopes, %llu prepares\n",count,(unsigned long long)stats.prepare.calls);
+    fflush(stdout);
+    assert(stats.prepare.calls<count);
     assert(views(s)==1);
-    md_inode_store_close(s); return work*100;
+    md_inode_store_close(s); return work;
 }
 static void text(int fd, const char *expected) {
     char data[32]; ssize_t n=pread(fd,data,sizeof(data),0);
@@ -324,6 +368,46 @@ static void snapshot_aliases(struct md_inode_store *s, const char *base) {
     collect(s); assert(views(s)==1);
     for (unsigned i=1;i<MDI_SOURCES;++i) assert(s->lifetime->sources[i]<0);
 }
+static void overlay_batch(const char *base) {
+    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/batch",base);
+    struct md_inode_store *s=NULL,*view=NULL;
+    assert(!md_inode_store_open(path,1,&s));
+    assert(!md_inode_mkdir(s,-1,"/layer",0751));
+    int dir=md_inode_open(s,-1,"/layer",O_RDONLY|O_DIRECTORY,0); assert(dir>=0);
+    enum { files=96 };
+    for (unsigned i=0;i<files;++i) {
+        char name[32]; snprintf(name,sizeof(name),"file-%u",i);
+        int fd=md_inode_create(s,dir,name,0640); assert(fd>=0);
+        assert(write(fd,&i,sizeof(i))==sizeof(i));
+        close(fd);
+    }
+    assert(!fsetxattr(dir,"user.batch","layer",5,0));
+    struct timespec times[2]={{100,0},{200,0}};
+    assert(!futimens(dir,times));
+    int root=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(root>=0);
+    assert(!md_inode_view_create(s,MD_FILESYSTEM_OVERLAY,&view));
+    struct md_inode_statistics cost={0};
+    md_inode_measure(view,&cost);
+    assert(!md_inode_overlay_layer(view,s,root,1));
+    md_inode_measure(view,NULL);
+    printf("overlay batch: %u files, %llu prepares\n",files,(unsigned long long)cost.prepare.calls);
+    fflush(stdout);
+    assert(cost.prepare.calls<files);
+    int copy=md_inode_open(view,-1,"/layer",O_RDONLY|O_DIRECTORY,0); assert(copy>=0);
+    char value[8];
+    assert(fgetxattr(copy,"user.batch",value,sizeof(value))==5 && !memcmp(value,"layer",5));
+    struct stat st;
+    assert(!md_inode_fstat(view,copy,&st) && (st.st_mode&07777)==0751 && st.st_mtime==200);
+    for (unsigned i=0;i<files;++i) {
+        char name[32]; snprintf(name,sizeof(name),"file-%u",i);
+        int fd=md_inode_open(view,copy,name,O_RDONLY,0); assert(fd>=0);
+        unsigned data;
+        assert(read(fd,&data,sizeof(data))==sizeof(data) && data==i);
+        close(fd);
+    }
+    close(copy); close(root); close(dir);
+    md_inode_store_close(view); md_inode_store_close(s);
+}
 static void merge_views(struct md_inode_store *s) {
     assert(!md_inode_mkdir(s,-1,"/lower-dir",0700));
     assert(!md_inode_mkdir(s,-1,"/upper-dir",0700));
@@ -378,14 +462,41 @@ static void merge_views(struct md_inode_store *s) {
     close(lower); close(upper); close(work);
     collect(s); assert(views(s)==1);
 }
+static int update_virtual(struct md_inode_store *s,int fd,const char *path,const char *name,const char *value) {
+    struct md_fs_request q={.operation=path ? MD_FS_XATTR : MD_FS_XATTR_OBJECT,
+        .directory={fd,-1},.path={path,name},.mode=value ? MD_FS_XATTR_SET : MD_FS_XATTR_REMOVE,
+        .value=value,.value_size=value ? strlen(value) : 0};
+    struct md_fs_result result={.fd=-1};
+    md_inode_xattr(s,&q,&result,NULL);
+    return result.error;
+}
+static void set_virtual(struct md_inode_store *s,int fd,const char *path,const char *name,const char *value) {
+    int r=update_virtual(s,fd,path,name,value);
+    if (r) fprintf(stderr,"set %s failed: %d\n",name,r);
+    assert(!r);
+}
+static void check_virtual(struct md_inode_store *s,int dir,const char *path,const char *name,const char *value) {
+    char bytes[16];
+    struct md_fs_request q={.operation=MD_FS_XATTR,.directory={dir,-1},.path={path,name},
+        .mode=MD_FS_XATTR_GET,.capacity=sizeof(bytes)};
+    struct md_fs_output output={.data=bytes,.capacity=sizeof(bytes)};
+    struct md_fs_result result={.fd=-1};
+    md_inode_xattr(s,&q,&result,&output);
+    if (result.error!=(value ? 0 : -ENODATA))
+        fprintf(stderr,"get %s:%s expected %s, error %d\n",path,name,value ? value : "absent",result.error);
+    if (!value) assert(result.error==-ENODATA);
+    else assert(!result.error && result.size==strlen(value) && !memcmp(bytes,value,result.size));
+}
 static void writable_view(struct md_inode_store *s) {
     assert(!md_inode_mkdir(s,-1,"/wl",0700) && !md_inode_mkdir(s,-1,"/wu",0700)
         && !md_inode_mkdir(s,-1,"/ww",0700) && !md_inode_mkdir(s,-1,"/wl/d",0700));
-    const char *files[]={"/wl/file","/wl/d/entry"};
-    for (unsigned i=0;i<2;++i) {
+    const char *files[]={"/wl/file","/wl/d/entry","/wl/attr"};
+    for (unsigned i=0;i<3;++i) {
         int fd=md_inode_open(s,-1,files[i],O_CREAT|O_RDWR,0600); assert(fd>=0);
         assert(write(fd,"lower",5)==5); close(fd);
     }
+    set_virtual(s,-1,"/wl/file","trusted.keep","inherited");
+    set_virtual(s,-1,"/wl/attr","user.shroot.custom","seed");
     int lower=md_inode_open(s,-1,"/wl",O_RDONLY|O_DIRECTORY,0);
     int upper=md_inode_open(s,-1,"/wu",O_RDONLY|O_DIRECTORY,0);
     int work=md_inode_open(s,-1,"/ww",O_RDONLY|O_DIRECTORY,0);
@@ -396,6 +507,33 @@ static void writable_view(struct md_inode_store *s) {
     assert(!md_inode_overlay_prepare_upper(view,s,upper,work,1));
     assert(!md_inode_overlay_activate(view));
     int root=md_inode_open(view,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(root>=0);
+    check_virtual(view,-1,"/attr","user.shroot.custom","seed");
+    set_virtual(view,-1,"/attr","trusted.change","first");
+    check_virtual(s,upper,"attr","trusted.change","first");
+    check_virtual(s,upper,"attr","user.shroot.custom","seed");
+    int attr=md_inode_open(view,-1,"/attr",O_RDONLY,0); assert(attr>=0);
+    set_virtual(view,attr,NULL,"trusted.change","second");
+    set_virtual(view,attr,NULL,"user.shroot.custom",NULL);
+    close(attr);
+    check_virtual(s,upper,"attr","trusted.change","second");
+    check_virtual(s,upper,"attr","user.shroot.custom",NULL);
+    check_virtual(s,lower,"attr","trusted.change",NULL);
+    check_virtual(s,lower,"attr","user.shroot.custom","seed");
+    assert(!mdi_sql(view,"CREATE TEMP TRIGGER reject_attr BEFORE INSERT ON main.inode_xattrs "
+        "WHEN NEW.name='trusted.change' AND (SELECT scope FROM objects WHERE object=NEW.object)='" MDI_ROOT "' "
+        "BEGIN SELECT RAISE(ABORT,'fixture'); END"));
+    assert(update_virtual(view,-1,"/attr","trusted.change","failed")==-EIO);
+    assert(!mdi_sql(view,"DROP TRIGGER temp.reject_attr"));
+    check_virtual(view,-1,"/attr","trusted.change","second");
+    check_virtual(s,upper,"attr","trusted.change","second");
+    struct md_identity creator=md_identity_new(0,0);
+    view->identity=&creator;
+    int fresh=md_inode_create(view,-1,"born",0644); assert(fresh>=0);
+    struct mdi_node node;
+    assert(!mdi_begin(view,0) && !mdi_fd(view,fresh,&node) && node.native && !mdi_finish(view,0));
+    set_virtual(view,fresh,NULL,"user.shroot.custom","created");
+    close(fresh); view->identity=NULL; md_identity_release(&creator);
+    check_virtual(s,upper,"born","user.shroot.custom","created");
     int watcher=md_inode_watch_create(s,IN_NONBLOCK); assert(watcher>=0);
     assert(md_inode_watch_add(s,watcher,upper,IN_CREATE|IN_DELETE)>0);
     int old=md_inode_open(view,-1,"/file",O_RDONLY,0); assert(old>=0);
@@ -416,6 +554,8 @@ static void writable_view(struct md_inode_store *s) {
     assert(!md_inode_unlink(view,-1,"/d/entry",0));
     assert(!md_inode_unlink(view,-1,"/d",AT_REMOVEDIR));
     assert(!md_inode_mkdir(view,-1,"/d",0700));
+    set_virtual(view,-1,"/d","trusted.directory","");
+    check_virtual(s,upper,"d","user.overlay.opaque","y");
     assert(!md_inode_mkdir(view,-1,"/newdir",0700));
     fd=md_inode_open(view,-1,"/newdir/value",O_CREAT|O_RDWR,0600); assert(fd>=0);
     assert(write(fd,"new",3)==3); close(fd);
@@ -456,6 +596,12 @@ static void writable_view(struct md_inode_store *s) {
     assert(!md_inode_overlay_activate(view));
     assert(md_inode_open(view,-1,"/file",O_RDONLY,0)==-ENOENT);
     assert(md_inode_open(view,-1,"/d/entry",O_RDONLY,0)==-ENOENT);
+    check_virtual(view,-1,"/attr","trusted.change","second");
+    check_virtual(view,-1,"/attr","user.shroot.custom",NULL);
+    check_virtual(view,-1,"/moved","trusted.keep","inherited");
+    check_virtual(view,-1,"/born","user.shroot.custom","created");
+    check_virtual(view,-1,"/d","trusted.directory","");
+    check_virtual(view,-1,"/d","user.overlay.opaque",NULL);
     fd=md_inode_open(view,-1,"/moved",O_RDONLY,0); assert(fd>=0); text(fd,"upper"); close(fd);
     fd=md_inode_open(view,-1,"/renamed/value",O_RDONLY,0); assert(fd>=0); text(fd,"new"); close(fd);
     fd=md_inode_open(s,lower,"file",O_RDONLY,0); assert(fd>=0); text(fd,"lower"); close(fd);
@@ -497,7 +643,8 @@ static void channel_views(struct md_inode_store *s,const char *base) {
     assert(!md_inode_mkfifo(source,-1,"/fifo",0600));
     int fifo=md_inode_open(source,-1,"/fifo",O_RDWR|O_NONBLOCK,0); assert(fifo>=0);
     int socket_fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0); assert(socket_fd>=0);
-    assert(!md_inode_socket_bind(source,-1,"/socket","/socket",0600,socket_fd));
+    struct sockaddr_un bound;
+    assert(!md_inode_socket_bind(source,-1,"/socket","/socket",0600,socket_fd,&bound));
     int root=md_inode_open(source,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(root>=0);
     assert(!md_inode_mkdir(s,-1,"/cu",0700) && !md_inode_mkdir(s,-1,"/cw",0700));
     int upper=md_inode_open(s,-1,"/cu",O_RDONLY|O_DIRECTORY,0);
@@ -505,7 +652,10 @@ static void channel_views(struct md_inode_store *s,const char *base) {
     assert(!md_inode_view_create(s,MD_FILESYSTEM_OVERLAY,&view));
     assert(!md_inode_overlay_layer(view,source,root,1));
     assert(!md_inode_overlay_prepare_upper(view,s,upper,work,1) && !md_inode_overlay_activate(view));
+    assert(!md_inode_operation_window_begin(view));
     int other=md_inode_open(view,-1,"/fifo",O_RDWR|O_NONBLOCK,0); assert(other>=0);
+    assert(view->operation_window_paused && !view->locked);
+    assert(!md_inode_operation_window_end(view));
     assert(write(fifo,"one",3)==3);
     char data[16]; assert(read(other,data,sizeof(data))==3 && !memcmp(data,"one",3));
     struct stat a,b;
@@ -522,7 +672,7 @@ static void channel_views(struct md_inode_store *s,const char *base) {
     int created=md_inode_open(view,-1,"/created",O_RDWR|O_NONBLOCK,0); assert(created>=0);
     int keeper=md_inode_open(s,upper,"created",O_RDWR|O_NONBLOCK,0); assert(keeper>=0);
     int retained=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0); assert(retained>=0);
-    assert(!md_inode_socket_bind(view,-1,"/created-socket","/created-socket",0600,retained));
+    assert(!md_inode_socket_bind(view,-1,"/created-socket","/created-socket",0600,retained,&bound));
     socket_message(s,"/cu/created-socket",retained);
     close(other); md_inode_store_close(view); view=NULL; collect(s);
     assert(!md_inode_view_create(s,MD_FILESYSTEM_OVERLAY,&view));
@@ -542,6 +692,8 @@ static void channel_views(struct md_inode_store *s,const char *base) {
     puts("PASS overlay channels: foreign FIFO and socket identity, upper links, new channels and remount");
 }
 void test_inode_view(const char *base) {
+    overlay_batch(base);
+    independent_sources(base);
     unsigned long long small=dependent_views(base,32),large=dependent_views(base,128);
     printf("view collection SQL work: 32=%llu 128=%llu steps\n",small,large); fflush(stdout);
     assert(large<small*6);

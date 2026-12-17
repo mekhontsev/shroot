@@ -3,11 +3,15 @@
 #include "namespace.h"
 #include "fs_rpc.h"
 
-/* Adapter-only operand, resolved to the retained image object before transport. */
-enum { MD_NAMESPACE_EXECUTABLE=-3 };
-struct md_namespace_operand { int descriptor; struct md_fs_task_capture capture; };
+/* Keep retained objects separate from the entire range of guest dirfd values. */
+struct md_namespace_operand { int descriptor; struct md_fs_task_capture capture; const char *object; };
 static inline struct md_namespace_operand md_namespace_descriptor(int fd) {
     return (struct md_namespace_operand){.descriptor=fd};
+}
+static inline void md_namespace_set_operand(struct md_fs_request *q,unsigned i,struct md_namespace_operand operand) {
+    q->directory[i]=operand.descriptor;
+    q->capture[i]=operand.capture;
+    q->object[i]=operand.object;
 }
 
 /* Paths are adapter-owned; other syscall pointers are validated when used. */
@@ -16,7 +20,6 @@ long md_namespace_open_result(struct md_fs_result *, int flags);
 long md_namespace_creation_mode(const struct md_fs *, unsigned);
 long md_namespace_relative_mount(const struct md_fs *, int, char *);
 long md_namespace_native_descriptor(int);
-long md_namespace_inspect(const struct md_fs *, struct md_namespace_operand, const char *, int, unsigned, struct md_fs_response *);
 long md_namespace_native_statx(const struct md_fs *, const unsigned long *);
 struct md_statx;
 long md_namespace_native_statx_result(const struct md_fs *, const unsigned long *, struct md_statx *);

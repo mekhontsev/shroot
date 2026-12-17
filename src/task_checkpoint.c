@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "task_checkpoint.h"
 #include "task_stop.h"
+#include "task_registers.h"
 #include <asm/ptrace.h>
 #include <elf.h>
 #include <errno.h>
@@ -50,8 +51,7 @@ static int trace(struct md_task_checkpoints *m,int request,pid_t pid,void *addre
     return forward(m,find(m,pid,0),request,pid,address,data)<0 ? -errno : 0;
 }
 static int regs(struct md_task_checkpoints *m,pid_t pid,int request,struct user_pt_regs *r) {
-    struct iovec io={r,sizeof(*r)};
-    return trace(m,request,pid,(void *)NT_PRSTATUS,&io);
+    return md_task_registers_access(m->trace,pid,r,request==PTRACE_SETREGSET);
 }
 static void forget(struct md_task_checkpoints *m,pid_t pid) {
     struct md_task_checkpoint **at=&m->buckets[(unsigned)pid%MD_TASK_CHECKPOINT_BUCKETS];

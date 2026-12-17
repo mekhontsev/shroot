@@ -33,6 +33,10 @@ void md_fs_observe(void (*fn)(enum md_fs_checkpoint, const struct md_fs_packet *
 #define OBSERVE(stage, packet) ((void)0)
 #endif
 
+enum {
+    POLL_LISTENER, POLL_STOP, POLL_WORK, POLL_NOTIFICATION, POLL_WATCH,
+    POLL_EXCHANGE, POLL_CURSOR, POLL_IPC, POLL_SHM, BASE, SLOTS=32
+};
 int md_fs_listener_bind(const char *name) {
     struct sockaddr_un address;
     long length = md_fs_address(name, &address); if (length < 0) return (int)length;
@@ -44,7 +48,7 @@ int md_fs_listener_bind(const char *name) {
     return fd;
 }
 int md_fs_listener_activate(int fd) {
-    return listen(fd,32) ? -errno : 0;
+    return listen(fd,SLOTS) ? -errno : 0;
 }
 int md_fs_listen(const char *name) {
     int fd=md_fs_listener_bind(name);
@@ -139,8 +143,7 @@ static int directory_finish(struct peer *peer, int copied) {
         error=md_directory_seek_exact(peer->directory_fd,peer->directory_position);
     peer->directory_reserved=0;
     if (peer->cursor.owner) {
-        int ended=md_ofd_order_cancel(&peer->cursor);
-        if (ended==1) ended=md_ofd_order_complete(&peer->cursor);
+        int ended=md_ofd_order_release(&peer->cursor);
         if (!error) error=ended;
     }
     if (peer->directory_fd>=0) close(peer->directory_fd);
@@ -206,7 +209,7 @@ static int continuation_progress(struct peer *peer) {
         int error=directory_finish(peer,0); if (!peer->reply.error) peer->reply.error=error;
     }
     /* Directory requests offered their FD-free exchange at admission. */
-    if (peer->exchange && operation!=MD_FS_GETDENTS && operation!=MD_FS_SEEKDIR) {
+    if (peer->exchange && !md_fs_operation_cursor(operation)) {
         int error=md_fd_exchange_offer(peer->exchange,origin,peer->output.count);
         if (error) peer->reply.error=error;
     }
@@ -262,7 +265,7 @@ static int service_request(struct md_filesystem *fs,struct pollfd *fd,
     if (!reply->error) {
         OBSERVE(MD_FS_BEFORE_DISPATCH, &packet);
         struct md_fs_anchor *origin=NULL;
-        if (packet.operation==MD_FS_GETDENTS || packet.operation==MD_FS_SEEKDIR) {
+        if (md_fs_operation_cursor(packet.operation)) {
             peer->directory_fd=input.fd[0]; input.count=0;
             peer->directory=(struct md_fs_request){.actor=packet.actor,.peer=peer->context.peer,
                 .operation=packet.operation,.directory={peer->directory_fd,-1},
@@ -394,14 +397,13 @@ static void close_peer(struct md_inode_store *s, struct pollfd *fd, struct peer 
     md_fd_exchange_release(peer->exchange); peer->exchange=NULL;
     OBSERVE(MD_FS_CONNECTION_CLOSED, NULL);
 }
-enum { SLOTS = 32, BASE = 9 };
 struct md_fs_service {
     struct md_filesystem *fs;
     const struct md_fs_work_source *work;
     struct md_ofd_orders *owned_cursors;
     struct md_resource_wakeup *cursor_wake, *previous_wakeup;
     struct md_fs_statistics *previous_statistics;
-    unsigned timeout_ms;
+    unsigned timeout_ms, peer_limit;
     int paused, shared_ready;
     struct pollfd control[2], fds[BASE+SLOTS];
     struct peer peers[SLOTS];
@@ -409,34 +411,33 @@ struct md_fs_service {
 int md_fs_service_open(struct md_filesystem *fs, int listener, int stop_fd,
         unsigned timeout_ms, struct md_fs_statistics *statistics, const struct md_fs_work_source *work,
         struct md_fs_service **out) {
-    struct md_inode_store *s = fs->store;
-    if (!s || listener < 0 || stop_fd < 0 || !timeout_ms || timeout_ms > 60000) return -EINVAL;
+    if (!fs || !fs->store || !out || listener<0 || stop_fd<0 || !timeout_ms || timeout_ms>60000) return -EINVAL;
+    if (work && (work->fd<0 || !work->wakeup || !work->ready
+            || !!work->notification_fd!=!!work->notification)) return -EINVAL;
     /* Fixed capacity, allocated once per service, never per request. */
     struct md_fs_service *service=calloc(1,sizeof(*service));
     if (!service) return -ENOMEM;
     service->fs=fs; service->work=work; service->timeout_ms=timeout_ms;
-    const struct pollfd initial[BASE] = {{.fd = listener, .events = POLLIN}, {.fd = stop_fd, .events = POLLIN},
-        {.fd = work ? work->fd : -1, .events = POLLIN}, {.fd = -1, .events = POLLIN},
-        {.fd = -1}, {.fd = md_fd_exchanges_pollfd(fs->exchanges), .events = POLLIN}, {.fd=-1,.events=POLLIN},
-        {.fd=-1,.events=POLLIN}, {.fd=-1,.events=POLLIN}};
     struct pollfd *fds=service->fds;
-    memcpy(fds,initial,sizeof(initial));
+    for (unsigned i=0;i<BASE;++i) fds[i]=(struct pollfd){.fd=-1,.events=POLLIN};
+    fds[POLL_LISTENER].fd=listener;
+    fds[POLL_STOP].fd=stop_fd;
+    fds[POLL_WORK].fd=work ? work->fd : -1;
+    fds[POLL_EXCHANGE].fd=md_fd_exchanges_pollfd(fs->exchanges);
     struct md_ofd_orders *owned=NULL;
     struct md_resource_wakeup *cursor_wake=NULL;
     int error=fs->cursors ? 0 : md_ofd_orders_new(&owned);
     if (!error && owned) fs->cursors=owned;
     if (!error && !work) {
-        fds[6].fd=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
-        if (fds[6].fd<0) error=-errno;
+        fds[POLL_CURSOR].fd=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+        if (fds[POLL_CURSOR].fd<0) error=-errno;
     }
-    if (!error && work) {
-        cursor_wake=md_resource_wakeup_retain(work->wakeup);
-        if (!cursor_wake) error=-EINVAL;
-    } else if (!error) error=md_resource_wakeup_create(fds[6].fd,&cursor_wake);
+    if (!error && work) cursor_wake=md_resource_wakeup_retain(work->wakeup);
+    else if (!error) error=md_resource_wakeup_create(fds[POLL_CURSOR].fd,&cursor_wake);
     if (!error) error=md_fs_listener_activate(listener);
     if (error) {
         md_resource_wakeup_release(cursor_wake);
-        if (fds[6].fd>=0) close(fds[6].fd);
+        if (fds[POLL_CURSOR].fd>=0) close(fds[POLL_CURSOR].fd);
         if (owned) { fs->cursors=NULL; md_ofd_orders_release(owned); }
         free(service); return error;
     }
@@ -446,7 +447,6 @@ int md_fs_service_open(struct md_filesystem *fs, int listener, int stop_fd,
     fs->wakeup=cursor_wake;
     md_mount_family_wakeup(fs->mounts,cursor_wake);
     fs->statistics=statistics;
-    for (unsigned i = BASE; i < BASE+SLOTS; ++i) fds[i].fd = -1;
     *out=service; return 0;
 }
 int md_fs_service_prepare(struct md_fs_service *service,struct md_fs_service_poll *wait) {
@@ -458,7 +458,7 @@ int md_fs_service_prepare(struct md_fs_service *service,struct md_fs_service_pol
     service->paused=work && work->paused && work->paused(work->context);
     if (service->paused) {
         if (work->prepare_wait) work->prepare_wait(work->context);
-        service->control[0]=(struct pollfd){fds[1].fd,POLLIN,0};
+        service->control[0]=(struct pollfd){fds[POLL_STOP].fd,POLLIN,0};
         service->control[1]=(struct pollfd){work->fd,POLLIN,0};
         *wait=(struct md_fs_service_poll){service->control,2,INT64_MAX};
         return 0;
@@ -468,8 +468,10 @@ int md_fs_service_prepare(struct md_fs_service *service,struct md_fs_service_pol
     long now=-1;
     int64_t nearest=INT64_MAX;
     int expired_watch=0;
-    unsigned active=0;
-    for (unsigned i=0;i<SLOTS;++i) if (fds[BASE+i].fd>=0) {
+    /* Peers own continuations and cursor turns: keep their addresses stable,
+     * but omit all unused trailing slots from the poll and dispatch loops. */
+    unsigned active=0,limit=0;
+    for (unsigned i=0;i<service->peer_limit;++i) if (fds[BASE+i].fd>=0) {
         if (now<0 && peers[i].deadline!=INT64_MAX) {
             now=md_event_now(); if (now<0) return (int)now;
         }
@@ -484,33 +486,37 @@ int md_fs_service_prepare(struct md_fs_service *service,struct md_fs_service_pol
             }
             if (fds[BASE+i].fd>=0 && peers[i].deadline<nearest) nearest=peers[i].deadline;
         }
-        active+=fds[BASE+i].fd>=0;
+        if (fds[BASE+i].fd>=0) { ++active; limit=i+1; }
     }
-    fds[0].events=active<SLOTS ? POLLIN : 0;
-    if (expired_watch && work && work->notification) {
+    service->peer_limit=limit;
+    fds[POLL_LISTENER].events=active<SLOTS ? POLLIN : 0;
+    /* A worker can run before a listener is attached or after its HUP.
+     * Only a live notification source can consume broker retries. */
+    fds[POLL_NOTIFICATION].fd=work && work->notification_fd ? work->notification_fd(work->context) : -1;
+    if (expired_watch && fds[POLL_NOTIFICATION].fd>=0) {
         error=work->notification(work->context,fs,0);
         if (error) return error;
     }
-    fds[3].fd=work && work->notification_fd ? work->notification_fd(work->context) : -1;
-    fds[4]=(struct pollfd){.fd=md_inode_watch_pollfd(s),.events=POLLIN};
-    fds[7].fd=md_ipc_credentials_pollfd(fs->ipc);
-    fds[8].fd=md_shm_bridge_pollfd(fs->shm_bridge);
-    service->shared_ready=work && work->prepare_wait && work->prepare_wait(work->context);
-    *wait=(struct md_fs_service_poll){fds,BASE+SLOTS,service->shared_ready ? 0 : nearest};
+    fds[POLL_WATCH]=(struct pollfd){.fd=md_inode_watch_pollfd(s),.events=POLLIN};
+    fds[POLL_IPC].fd=md_ipc_credentials_pollfd(fs->ipc);
+    fds[POLL_SHM].fd=md_shm_bridge_pollfd(fs->shm_bridge);
+    service->shared_ready=fds[POLL_NOTIFICATION].fd>=0 && work->prepare_wait && work->prepare_wait(work->context);
+    *wait=(struct md_fs_service_poll){fds,BASE+limit,service->shared_ready ? 0 : nearest};
     return 0;
 }
 static int accept_peer(struct md_fs_service *service) {
     struct pollfd *fds=service->fds;
     unsigned slot=0;
-    while (slot<SLOTS && fds[BASE+slot].fd>=0) ++slot;
+    while (slot<service->peer_limit && fds[BASE+slot].fd>=0) ++slot;
     if (slot==SLOTS) return 0;
-    int fd=accept4(fds[0].fd,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK);
+    int fd=accept4(fds[POLL_LISTENER].fd,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK);
     if (fd<0) return errno==EAGAIN || errno==EINTR ? 0 : -errno;
     pid_t process;
     if (md_fs_peer(fd,&process)) { close(fd); return 0; }
     long now=md_event_now();
     if (now<0) { close(fd); return (int)now; }
     fds[BASE+slot]=(struct pollfd){.fd=fd,.events=POLLIN};
+    if (slot==service->peer_limit) ++service->peer_limit;
     struct peer *peer=&service->peers[slot];
     peer->phase=REQUEST; peer->process=process;
     peer->watch_reader=peer->directory_fd=-1;
@@ -530,40 +536,40 @@ int md_fs_service_dispatch(struct md_fs_service *service) {
         if (service->control[1].revents) work->ready(work->context,fs);
         return 0;
     }
-    if (fds[1].revents) return 1;
+    if (fds[POLL_STOP].revents) return 1;
     int error=0;
-    if (fds[8].revents) {
+    if (fds[POLL_SHM].revents) {
         error=md_shm_bridge_dispatch(fs->shm_bridge);
         if (error) return error;
     }
-    if (fds[7].revents) {
+    if (fds[POLL_IPC].revents) {
         int retired=md_ipc_credentials_dispatch(fs->ipc);
         if (retired<0) return retired;
     }
-    if (fds[6].revents) {
-        error=md_event_acknowledge(fds[6].fd);
+    if (fds[POLL_CURSOR].revents) {
+        error=md_event_acknowledge(fds[POLL_CURSOR].fd);
         if (error) return error;
     }
-    if (fds[5].revents) {
+    if (fds[POLL_EXCHANGE].revents) {
         error=md_fd_exchanges_drain(fs->exchanges);
         if (error) return error;
     }
     int serviced_request=0;
-    if (fds[4].revents) {
+    if (fds[POLL_WATCH].revents) {
         error=md_inode_watch_pump(s);
         if (error) return error;
     }
-    if (work && fds[2].revents) work->ready(work->context,fs);
-    if (work && fds[3].revents) {
-        error=work->notification(work->context,fs,fds[3].revents);
+    if (work && fds[POLL_WORK].revents) work->ready(work->context,fs);
+    if (work && fds[POLL_NOTIFICATION].revents) {
+        error=work->notification(work->context,fs,fds[POLL_NOTIFICATION].revents);
         if (error) return error;
     }
-    if (fds[0].revents & (POLLNVAL|POLLERR|POLLHUP)) return -EIO;
-    for (unsigned i=BASE;i<BASE+SLOTS;++i) if (fds[i].fd>=0 && fds[i].revents) {
+    if (fds[POLL_LISTENER].revents & (POLLNVAL|POLLERR|POLLHUP)) return -EIO;
+    for (unsigned i=BASE;i<BASE+service->peer_limit;++i) if (fds[i].fd>=0 && fds[i].revents) {
         serviced_request|=peers[i-BASE].phase==REQUEST || peers[i-BASE].phase==ACKNOWLEDGE;
         if (service_peer(fs,&fds[i],&peers[i-BASE],service->cursor_wake)) close_peer(s,&fds[i],&peers[i-BASE]);
     }
-    if (fds[0].revents & POLLIN) {
+    if (fds[POLL_LISTENER].revents & POLLIN) {
         /* Level-triggered: a backlog stays readable. Give the admitted peer
          * a readiness turn before authenticating the next connection. */
         error=accept_peer(service);
@@ -572,8 +578,8 @@ int md_fs_service_dispatch(struct md_fs_service *service) {
     /* Event-driven retry on watch readiness or cancellation. Namespace
      * commits signal the native journal watch; unrelated stat/open traffic
      * must not rescan every pending reader. */
-    if (work && work->notification && fds[3].fd>=0
-            && (service->shared_ready || fds[4].revents || fds[2].revents || serviced_request))
+    if (fds[POLL_NOTIFICATION].fd>=0
+            && (service->shared_ready || fds[POLL_WATCH].revents || fds[POLL_WORK].revents || serviced_request))
         return work->notification(work->context,fs,0);
     return 0;
 }
@@ -581,12 +587,12 @@ void md_fs_service_close(struct md_fs_service *service) {
     if (!service) return;
     struct md_filesystem *fs=service->fs;
     struct pollfd *fds=service->fds;
-    for (unsigned i = BASE; i < BASE+SLOTS; ++i)
+    for (unsigned i=BASE;i<BASE+service->peer_limit;++i)
         if (fds[i].fd >= 0) close_peer(fs->store, &fds[i], &service->peers[i-BASE]);
     md_shm_bridge_close(fs->shm_bridge); fs->shm_bridge=NULL;
     md_mount_family_wakeup(fs->mounts,NULL);
     md_resource_wakeup_release(service->cursor_wake);
-    if (fds[6].fd>=0) close(fds[6].fd);
+    if (fds[POLL_CURSOR].fd>=0) close(fds[POLL_CURSOR].fd);
     if (service->owned_cursors) { fs->cursors=NULL; md_ofd_orders_release(service->owned_cursors); }
     fs->statistics=service->previous_statistics;
     fs->wakeup=service->previous_wakeup;

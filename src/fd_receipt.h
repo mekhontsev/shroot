@@ -1,13 +1,13 @@
 #ifndef MD_FD_RECEIPT_H
 #define MD_FD_RECEIPT_H
 #include "socket_abi.h"
+#include "fd_numbers.h"
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
 
-enum { MD_FD_RECEIPT_MAX=253 };
 /* Kernel recvmsg output in a retained shared mapping. Pointer fields belong to
  * the receiving task; the supervisor reads only lengths and control bytes,
  * after syscall completion or the task's terminal event. */
@@ -45,11 +45,24 @@ static inline int md_fd_receipt_read(const struct md_fd_receipt *r, unsigned cap
     if (bytes%sizeof(int) || bytes>capacity*sizeof(int) || length>MD_CMSG_SPACE(bytes)) return -EPROTO;
     unsigned count=bytes/sizeof(int);
     const int *numbers=(const void *)MD_CMSG_DATA(c);
-    for (unsigned i=0;i<count;++i) {
-        if (numbers[i]<0) return -EPROTO;
-        for (unsigned j=0;j<i;++j) if (numbers[i]==numbers[j]) return -EPROTO;
+    if (!count) return 0;
+    if (count==1) {
+        int fd=numbers[0];
+        if (fd<0) return -EPROTO;
+        *fds=fd;
+        return 1;
     }
-    memcpy(fds,MD_CMSG_DATA(c),bytes);
+    if (!md_fd_numbers_distinct(numbers,count)) return -EPROTO;
+    memcpy(fds,numbers,bytes);
     return (int)count;
+}
+/* Private single-right packets are indivisible. A rejected packet may
+ * still have installed a right; the receiving table must retire it. */
+static inline int md_fd_receipt_one(const struct md_fd_receipt *r,int *fd) {
+    *fd=-1;
+    int count=md_fd_receipt_read(r,1,fd);
+    if (!count && (r->message.msg_flags&MSG_CTRUNC)) return -EMFILE;
+    if (count!=1 || (r->message.msg_flags&(MSG_TRUNC|MSG_CTRUNC))) return -EPROTO;
+    return 0;
 }
 #endif

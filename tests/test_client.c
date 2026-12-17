@@ -54,9 +54,10 @@ static void arguments(shroot_context *context, const char *directory) {
     const char *gateways[] = {"192.0.2.1", "2001:db8::1", NULL};
     struct shroot_bind binds[] = {{SHROOT_BIND_READONLY, "/host a", "/guest a"},
         {SHROOT_BIND_READONLY_CREATE, "/host b", "/guest b"}};
-    struct shroot_socket_route route = {SHROOT_SOCKET_RESOURCE_ABSTRACT, "source", "target"};
+    struct shroot_socket_route routes[] = {{SHROOT_SOCKET_RESOURCE_ABSTRACT, "source", "target"},
+        {SHROOT_SOCKET_HOST_PATH,"/guest/service","/host/service"}};
     struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv, .environment=overrides,
-        .binds=binds, .bind_count=2, .routes=&route, .route_count=1,
+        .binds=binds, .bind_count=2, .routes=routes, .route_count=2,
         .subnets=subnets, .gateways=gateways};
     shroot_job *job = NULL;
     assert(!shroot_launch(store, &options, &io, &job));
@@ -66,6 +67,7 @@ static void arguments(shroot_context *context, const char *directory) {
     assert(strstr(output, "--bind-ro\n/host a\n/guest a\n"));
     assert(strstr(output, "--bind-ro-create\n/host b\n/guest b\n"));
     assert(strstr(output, "--socket-resource-abstract\nsource\ntarget\n"));
+    assert(strstr(output, "--socket-host-path\n/guest/service\n/host/service\n"));
     assert(strstr(output, "--subnet\n192.0.2.0/24\n--subnet\n2001:db8::/64\n"));
     assert(strstr(output, "--gateway\n192.0.2.1\n--gateway\n2001:db8::1\n"));
     assert(strstr(output, "--\n/bin/program\nspaces ' ; $(false)\n\n"));
@@ -221,8 +223,41 @@ static void closed_stdio(shroot_context *context) {
     }
     int status; assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
 }
+static void closed_borrowed_fd(shroot_context *context) {
+    /* A copy of stdin would occupy this very slot before stdout is mapped. */
+    int vacant = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 4);
+    assert(vacant >= 4 && !close(vacant));
+    struct shroot_io io = {STDIN_FILENO, vacant, -1, NULL};
+    shroot_job *job = NULL;
+    int r = shroot_storage_format(context, &io, &job);
+    if (job) wait_job(job);
+    assert(r == -EBADF && !job);
+}
+static void cli_closed_owner(const char *runtime, const char *cli) {
+    pid_t child = fork(); assert(child >= 0);
+    if (!child) {
+        close(3);
+        assert(!setenv("SHROOT_TEST_MODE", "launch", 1));
+        execl(cli, cli, "--runtime", runtime, "exec", "./", "--owner-fd", "3", "--", "test", (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 125);
+}
+static void cli_failed_output(const char *cli) {
+    pid_t child = fork(); assert(child >= 0);
+    if (!child) {
+        int fd = open("/dev/null", O_RDONLY);
+        assert(fd >= 0 && dup2(fd, STDOUT_FILENO) == STDOUT_FILENO);
+        if (fd != STDOUT_FILENO) close(fd);
+        execl(cli, cli, "--version", (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 125);
+}
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 3);
     shroot_context *context = NULL;
     assert(!shroot_context_open(argv[1], &context));
     assert(shroot_version() && *shroot_version());
@@ -236,6 +271,8 @@ int main(int argc, char **argv) {
     assert(!setenv("SHROOT_CLIENT_PARENT", "retained", 1));
     modes(context); arguments(context, argv[1]); cancellation(context); early_cancel(context);
     closed_stdio(context); retained_peer(context);
+    closed_borrowed_fd(context); cli_closed_owner(argv[1], argv[2]);
+    cli_failed_output(argv[2]);
     pthread_t threads[4];
     for (int i = 0; i < 4; ++i) assert(!pthread_create(&threads[i], NULL, concurrent, context));
     for (int i = 0; i < 4; ++i) assert(!pthread_join(threads[i], NULL));

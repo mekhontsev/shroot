@@ -11,7 +11,7 @@
 
 enum md_dispatch_policy { MD_DISPATCH_PATHS=1, MD_DISPATCH_NETWORK_SCOPED=2, MD_DISPATCH_OFFLINE_SOCKET=4,
     MD_DISPATCH_NETWORK_CONTROL=8, MD_DISPATCH_NETWORK_DATA=16, MD_DISPATCH_DEVICE_EVENTS=32,
-    MD_DISPATCH_FILTER_SELECTORS=64, MD_DISPATCH_LOCAL_INET_OPTION=128 };
+    MD_DISPATCH_FILTER_SELECTORS=64, MD_DISPATCH_LOCAL_INET_OPTION=128, MD_DISPATCH_PRIVATE_PAIR=256 };
 enum md_execution_action { MD_EXECUTION_RESULT, MD_EXECUTION_GUEST,
     MD_EXECUTION_CONTEXT, MD_EXECUTION_NATIVE, MD_EXECUTION_TRANSFER };
 /* A context request precedes effects. The resident frame restores the original
@@ -51,6 +51,9 @@ long md_guest_execute(const struct md_guest_execution *);
  * boundary only after its C owner has released its temporary resources. */
 enum call_restart { RESTART_SIGNAL=-4105, RESTART_PREPARATION=-4106 };
 long md_guest_native_call(long,const unsigned long [6]);
+struct md_entry_native;
+/* Nonblocking effect whose resource owner supplies the journal. */
+long md_guest_native_record(struct md_entry_native *);
 
 #define MD_WATCH_TASK_AFFINE (-INT64_C(0x4000000000000000))
 #define MD_WATCH_WAIT (MD_WATCH_TASK_AFFINE + 1)

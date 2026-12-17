@@ -56,6 +56,32 @@ static void append(struct md_fd_object *origin) {
     assert(fcntl(last,F_GETFD)==-1 && errno==EBADF);
     assert(!origin || atomic_load(&origin->references)==1);
 }
+static void append_one(struct md_fd_object *origin) {
+    struct md_received_fds *a=NULL;
+    int first=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(first>=0);
+    for (int fail=0;fail<2;++fail) {
+        budget=fail;
+        assert(md_received_fds_append(&a,first,origin)==-ENOMEM && !a);
+        assert(fcntl(first,F_GETFD)>=0 && atomic_load(&origin->references)==1);
+    }
+    budget=-1;
+    assert(!md_received_fds_append(&a,first,NULL) && !a->origins);
+    struct md_received_fds *pin=md_received_fds_retain(a);
+    int next=dup(first); assert(next>=0);
+    assert(md_received_fds_append(&a,next,origin)==-EBUSY && pin==a);
+    md_received_fds_release(pin);
+    unsigned before=allocations;
+    for (unsigned i=1;i<253;++i) {
+        int fd=i==1 ? next : dup(first);
+        assert(!md_received_fds_append(&a,fd,i%2 ? origin : NULL));
+        assert(a->fds[i]==fd && a->origins[i]==(i%2 ? origin : NULL));
+    }
+    assert(allocations-before<=15 && a->count==253 && !a->origins[0]);
+    assert(atomic_load(&origin->references)==127);
+    md_received_fds_release(a);
+    assert(atomic_load(&origin->references)==1);
+    assert(fcntl(next,F_GETFD)==-1 && errno==EBADF);
+}
 static void rollback(struct md_fd_object *origin) {
     for (int fail=0;fail<2;++fail) {
         struct md_received_fds *a=vector(1,origin),*b=vector(4,origin),*old=a;
@@ -84,7 +110,7 @@ int main(void) {
     assert(md_socket_control_capacity(CMSG_SPACE(253*sizeof(int))+CMSG_SPACE(sizeof(int)))==254);
     assert(md_socket_control_capacity(SIZE_MAX)==254);
     struct md_fd_object origin; md_fd_object_init(&origin,&type);
-    append(NULL); append(&origin); rollback(&origin);
+    append(NULL); append(&origin); append_one(&origin); rollback(&origin);
     for (unsigned annotated=0;annotated<2;++annotated) {
         struct md_received_fds *a=vector(1,annotated ? &origin : NULL),*b=vector(1,annotated ? NULL : &origin);
         struct md_received_fds *pin=md_received_fds_retain(a),*tail=b;

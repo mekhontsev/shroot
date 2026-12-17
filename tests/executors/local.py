@@ -15,6 +15,19 @@ import time
 from fixture_executor import deadline_seconds
 
 
+def open_pidfd(pid):
+    if hasattr(os, 'pidfd_open'):
+        return os.pidfd_open(pid)
+    # Termux Python may omit this binding even when the kernel supports it.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.pidfd_open(pid, 0) if hasattr(libc, 'pidfd_open') else libc.syscall(434, pid, 0)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
 def host_identity():
     status = Path('/proc/self/status').read_text().splitlines()
     fields = dict(line.split(':', 1) for line in status if ':' in line)
@@ -82,70 +95,60 @@ class LocalExecutor:
                 env=dict(os.environ, TMPDIR=self.root), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
             self.active.add(process)
-        output, pending = [], ''
+        output, pending = [], []
         decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
 
         def accept(text, final=False):
-            nonlocal pending
             output.append(text)
             if on_line is not None:
-                pending += text
-                while '\n' in pending:
-                    line, pending = pending.split('\n', 1)
-                    on_line(line + '\n')
+                lines = text.split('\n')
+                if len(lines) > 1:
+                    lines[0] = ''.join(pending) + lines[0]
+                    pending.clear()
+                    for line in lines[:-1]:
+                        on_line(line + '\n')
+                if lines[-1]:
+                    pending.append(lines[-1])
                 if final and pending:
-                    on_line(pending)
-                    pending = ''
+                    on_line(''.join(pending))
 
-        # EOF alone does not imply command lifetime: a failed command can leave
-        # descendants holding stdout. Observe its exact child exit independently.
-        completed = ()
-
-        def reap():
-            process.wait()
-            os.write(completed[1], b'x')
-
-        reaper = threading.Thread(target=reap)
+        # A command may close stdout early or leave a descendant holding it.
+        # Do not reap the leader until we have finished signalling its group.
+        completed = -1
+        exited = False
         try:
-            completed = os.pipe2(os.O_CLOEXEC)
-            reaper.start()
+            completed = open_pidfd(process.pid)
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                selector.register(completed[0], selectors.EVENT_READ)
-                while True:
-                    remaining = None if deadline is None else max(0, deadline - time.monotonic())
-                    # EVENT_WAIT: child exit or output; external cancellation also wakes this wait.
-                    events = selector.select(remaining)
-                    if not events and deadline is not None and time.monotonic() >= deadline:
+                selector.register(completed, selectors.EVENT_READ)
+                while selector.get_map():
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
                         raise TimeoutError('Fixture command timed out: ' + shlex.join(argv)
                                            + '\n' + ''.join(output)[-8192:])
-                    eof = False
-                    for key, _ in events:
-                        if key.fd == completed[0]:
-                            selector.unregister(completed[0])
+                    # EVENT_WAIT: observe both child exit and output EOF, or cancel at the deadline.
+                    for key, _ in selector.select(remaining):
+                        if key.fd == completed:
+                            selector.unregister(completed)
                             self._signal(process, signal.SIGKILL)
+                            exited = True
                         else:
                             chunk = os.read(process.stdout.fileno(), 65536)
                             accept(decoder.decode(chunk, final=not chunk), final=not chunk)
-                            eof = not chunk
-                    if eof:
-                        break
-            status = process.wait(timeout=None if deadline is None else max(0, deadline - time.monotonic()))
-            # Match the shell/app receipt contract, including native SIGSYS probes.
-            return dict(exitCode=status if status >= 0 else 128 - status, output=''.join(output))
+                            if not chunk:
+                                selector.unregister(process.stdout)
         finally:
-            # A failed fixture may leave descendants holding output pipes. Only
-            # this invocation's private process group is eligible for cleanup.
             with self.lock:
-                self._signal(process, signal.SIGKILL)
-                process.wait()
+                if not exited:
+                    self._signal(process, signal.SIGKILL)
+                status = process.wait()
+                if completed >= 0:
+                    os.close(completed)
+                process.stdout.close()
                 self.active.discard(process)
                 self.lock.notify_all()
-            if reaper.ident is not None:
-                reaper.join()
-            for fd in completed:
-                os.close(fd)
-            process.stdout.close()
+        # Match the shell/app receipt contract, including native SIGSYS probes.
+        return dict(exitCode=status if status >= 0 else 128 - status, output=''.join(output))
 
     @staticmethod
     def _signal(process, number):

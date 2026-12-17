@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
 #include "network_tun.h"
+#include "event_signal.h"
 #include "control_ioctl.h"
 #include "network_internal.h"
 #include "network_route.h"
+#include "network_forward.h"
 #include "network_stack.h"
 #include "network_ethernet.h"
 #include "network_virtio.h"
@@ -33,7 +35,7 @@ struct queue {
     struct queue *next;
     struct packet *head, **tail;
     size_t packets, bytes;
-    int event, detached, offered;
+    int event, polling, detached, offered;
     struct md_resource_wakeup *reader;
 };
 struct md_network_tun {
@@ -48,10 +50,16 @@ static struct md_network_tun *find(struct md_network_namespace *n,unsigned index
     for (struct md_network_tun *t=n->tunnels;t;t=t->next) if(t->index==index) return t;
     return NULL;
 }
-static void signal_queue(struct queue *q) {
-    uint64_t one=1;
-    if(q->event>=0) { ssize_t result=write(q->event,&one,sizeof(one)); (void)result; }
-    md_resource_wakeup_signal(q->reader);
+static int queue_ready(const struct queue *q) {
+    return !q->tunnel || q->detached || q->head;
+}
+/* A shared level, not a notification consumed by the first poller. Only
+ * queue transitions and the first subscription touch the carrier. */
+static void queue_changed(struct queue *q) {
+    if(queue_ready(q)) {
+        if(q->polling) md_event_signal(q->event);
+        md_resource_wakeup_signal(q->reader);
+    } else if(q->polling) md_event_acknowledge(q->event);
 }
 static void clear_packets(struct queue *q) {
     while(q->head) { struct packet *p=q->head; q->head=p->next; free(p); }
@@ -63,11 +71,11 @@ static void remove_tunnel(struct md_network_namespace *n,struct md_network_tun *
     if(*at) *at=t->next;
     while(t->queues) {
         struct queue *q=t->queues; t->queues=q->next;
-        q->next=NULL; q->tunnel=NULL; clear_packets(q); signal_queue(q);
+        q->next=NULL; q->tunnel=NULL; clear_packets(q); queue_changed(q);
     }
     free(t);
 }
-void md_network_tun_changed(struct md_network_namespace *n) {
+void md_network_tun_prune(struct md_network_namespace *n) {
     struct md_network_tun *t=n->tunnels;
     while(t) {
         struct md_network_tun *next=t->next;
@@ -97,8 +105,10 @@ static void release(void *context) {
             struct queue **at=&t->queues;
             while(*at && *at!=q) at=&(*at)->next;
             if(*at) *at=q->next;
-            if(!t->queues && !t->persist) md_network_route_link_removed(n,t->index);
-            else md_network_route_link_created(n,t->index);
+            if(!t->queues && !t->persist) {
+                md_network_interface_retire(n,t->index);
+                md_network_links_changed(n->fabric);
+            } else md_network_route_link_created(n,t->index);
         }
         pthread_mutex_unlock(&n->fabric->lock);
     }
@@ -114,9 +124,6 @@ int md_tun_device_node(struct md_control_file *out) {
     struct queue *q=new_queue(); if(!q) return -ENOMEM;
     *out=(struct md_control_file){&operations,q}; return 0;
 }
-int md_tun_device_is_node(struct md_control_file f) {
-    return f.ops==&operations && !((struct queue *)f.context)->space;
-}
 static void *open_device(void *context,const struct md_control_opener *opener,int flags) {
     (void)context;
     if(!opener || !opener->network) { errno=ENXIO; return NULL; }
@@ -130,7 +137,7 @@ static void *open_device(void *context,const struct md_control_opener *opener,in
 static int metadata(void *context,struct stat *st) {
     (void)context;
     *st=(struct stat){.st_mode=S_IFCHR|0666,.st_nlink=1,.st_ino=200,
-        .st_dev=makedev(0,99),.st_rdev=makedev(10,200),.st_blksize=4096}; return 0;
+        .st_dev=makedev(0,99),.st_rdev=makedev(10,200),.st_blksize=getpagesize()}; return 0;
 }
 static int access_device(void *context,const struct md_identity *id,unsigned mode) {
     (void)context; (void)id; return mode&X_OK ? -EACCES : 0;
@@ -144,10 +151,8 @@ static long read_packet(void *context,const struct md_control_actor *actor,void 
     (void)offset; struct queue *q=context; struct md_network_namespace *n=q->space;
     if(!n) return -EBADFD;
     pthread_mutex_lock(&n->fabric->lock);
-    struct md_resource_wakeup *old=q->reader;
-    q->reader=md_resource_wakeup_retain(actor ? actor->wakeup : NULL);
-    md_resource_wakeup_release(old);
     long result=!q->tunnel || q->detached ? -EBADFD : !size ? 0 : !q->head ? -EAGAIN : 0;
+    if(result==-EAGAIN) md_resource_wakeup_subscribe(&q->reader,md_control_read_waiter(actor));
     if(!result && size && q->head) {
         struct md_network_tun *t=q->tunnel;
         size_t pi_size=t->flags&IFF_NO_PI ? 0 : sizeof(struct tun_pi);
@@ -177,7 +182,7 @@ static void read_commit(void *context,size_t copied) {
         q->bytes-=p->size; --q->packets; free(p);
         if(!q->head) {
             q->tail=&q->head;
-            uint64_t value; while(read(q->event,&value,sizeof(value))>0) {}
+            queue_changed(q);
         }
     }
     q->offered=0; pthread_mutex_unlock(&q->space->fabric->lock);
@@ -196,7 +201,7 @@ int md_network_tun_output(struct md_network_namespace *n,unsigned index,const vo
     *p=(struct packet){.size=size};
     int empty=!q->head;
     memcpy(p->data,data,size); *q->tail=p; q->tail=&p->next;
-    ++q->packets; q->bytes+=p->size; if(empty) signal_queue(q); return 0;
+    ++q->packets; q->bytes+=p->size; if(empty) queue_changed(q); return 0;
 }
 static int ingress(void *context,const void *data,size_t size) {
     struct queue *q=context;
@@ -266,17 +271,24 @@ static int set_interface(struct queue *q,const struct md_identity *id,struct ifr
         }
     } else {
         if(!admin) return -EPERM;
-        error=md_network_stack_prepare(n); if(error) return error;
         t=calloc(1,sizeof(*t)); if(!t) return -ENOMEM;
+        struct md_network_link_mark mark=md_network_link_mark(n);
         error=md_network_interface_add(n,flags&IFF_TAP ? MD_LINK_TAP : MD_LINK_TUN,request->ifr_name,&t->index);
         if(error) { free(t); return error; }
+        struct md_network_stack_update update;
+        error=md_network_stack_prepare(n,mark.count,&update);
+        if(error) {
+            md_network_link_rewind(n,mark);
+            free(t); return error;
+        }
         t->flags=flags&(IFF_TUN|IFF_TAP|IFF_NO_PI|IFF_MULTI_QUEUE|IFF_ONE_QUEUE|IFF_VNET_HDR);
         t->vnet_size=sizeof(struct virtio_net_hdr); t->sndbuf=INT_MAX;
         t->uid=t->gid=UINT32_MAX; t->carrier=1; t->next=n->tunnels; n->tunnels=t;
-        link=md_network_interface_find(n,t->index,NULL); link->info.tx_queue_length=500;
+        link=&n->links[mark.count]; link->info.tx_queue_length=500;
         if(flags&IFF_TUN) { link->info.type=ARPHRD_NONE; link->info.flags=IFF_POINTOPOINT|IFF_NOARP|IFF_MULTICAST; }
+        md_network_stack_finish(&update,1);
     }
-    q->tunnel=t; q->next=t->queues; t->queues=q; signal_queue(q);
+    q->tunnel=t; q->next=t->queues; t->queues=q; queue_changed(q);
     request->ifr_flags=(short)t->flags;
     md_network_route_link_created(n,t->index);
     return 0;
@@ -335,7 +347,7 @@ static long ioctl_locked(struct queue *q,const struct md_control_actor *actor,un
         int detach=flags==IFF_DETACH_QUEUE;
         if(detach==q->detached) return -EINVAL;
         q->detached=detach; if(detach) clear_packets(q);
-        signal_queue(q); md_network_route_link_created(n,t->index); return 0;
+        queue_changed(q); md_network_route_link_created(n,t->index); return 0;
     }
     if(!md_identity_capable_in(actor->identity,n->owner,CAP_NET_ADMIN)) return -EPERM;
     switch(command) {
@@ -348,6 +360,7 @@ static long ioctl_locked(struct queue *q,const struct md_control_actor *actor,un
     case TUNSETNOCSUM: return 0;
     case TUNSETCARRIER:
         if(*(int *)data!=0 && *(int *)data!=1) return -EINVAL;
+        if(t->carrier==(unsigned)*(int *)data) return 0;
         t->carrier=*(int *)data; md_network_route_link_created(n,t->index); return 0;
     default: return -EINVAL;
     }
@@ -363,11 +376,21 @@ static long poll_queue(void *context) {
     struct queue *q=context; if(!q->space) return POLLERR;
     pthread_mutex_lock(&q->space->fabric->lock);
     long mask=!q->tunnel || q->detached ? POLLERR : POLLOUT|POLLWRNORM|(q->head ? POLLIN|POLLRDNORM : 0);
-    uint64_t value; while(read(q->event,&value,sizeof(value))>0) {}
     pthread_mutex_unlock(&q->space->fabric->lock); return mask;
 }
 static int readable(void *context) { return !!(poll_queue(context)&(POLLIN|POLLERR)); }
-static int poll_descriptor(void *context,int *fd) { *fd=((struct queue *)context)->event; return 0; }
+static int poll_descriptor(void *context,int *fd) {
+    struct queue *q=context;
+    *fd=q->event;
+    if(!q->space) return 0;
+    pthread_mutex_lock(&q->space->fabric->lock);
+    if(!q->polling) {
+        q->polling=1;
+        if(queue_ready(q)) md_event_signal(q->event);
+    }
+    pthread_mutex_unlock(&q->space->fabric->lock);
+    return 0;
+}
 static const struct md_control_file_ops operations={.retain=retain,.release=release,.stat=metadata,
     .access=access_device,.open=open_device,.descriptor=descriptor,.nonseekable=1,.filesystem=TMPFS_MAGIC,
     .read=read_packet,.read_commit=read_commit,.write=write_packet,.ioctl_spec=ioctl_spec,.ioctl=ioctl_call,

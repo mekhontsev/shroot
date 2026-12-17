@@ -26,4 +26,7 @@ const struct md_user_namespace *md_uts_namespace_owner(const struct md_uts_names
 void md_uts_namespace_release(struct md_uts_namespace *);
 void md_uts_namespace_read(const struct md_uts_namespace *, struct utsname *);
 int md_uts_namespace_set(struct md_uts_namespace *, int domain, const void *, size_t);
+/* Keep the current prefix and replace the suffix as one update. Returns one
+ * for a publication, zero for an offset past the current name, or -errno. */
+int md_uts_namespace_set_suffix(struct md_uts_namespace *,int domain,uint64_t offset,const void *,size_t);
 #endif

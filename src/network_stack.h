@@ -13,7 +13,15 @@ struct md_filter_packet;
 struct md_network_nat_ports;
 /* Packet stacks are lazy and namespace-owned. All calls hold the fabric lock;
  * no ordinary file/socket payload is sent through this interface. */
-int md_network_stack_prepare(struct md_network_namespace *);
+/* New devices and incoming moves append links. Stage only the appended
+ * suffix, or all packet links on first activation. Keep the fabric lock
+ * through finish; synchronize the committed topology via links_changed. */
+struct md_network_stack_update {
+    struct md_network_stack *stack;
+    struct md_stack_interface *previous;
+};
+int md_network_stack_prepare(struct md_network_namespace *,unsigned first,struct md_network_stack_update *);
+void md_network_stack_finish(struct md_network_stack_update *,int commit);
 int md_network_stack_input(struct md_network_namespace *,struct md_network_interface *,const void *,size_t);
 int md_network_stack_has_link(struct md_network_namespace *,unsigned);
 int md_network_stack_send_ip(struct md_network_namespace *,unsigned,const void *,size_t);

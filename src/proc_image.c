@@ -11,6 +11,7 @@
 #include "proc_control.h"
 #include "native_identity.h"
 #include "raw.h"
+#include "path_number.h"
 #include "arguments.h"
 #include "process_arguments.h"
 #include "namespace_internal.h"
@@ -62,33 +63,10 @@ static long append_bytes(int fd, const void *data, size_t size) {
     }
     return 0;
 }
-struct image_snapshot {
-    const struct md_process_image *image;
-    enum md_proc_kind kind;
-    size_t offset;
-};
-static long read_arguments(void *context,uintptr_t address,void *out,size_t size) {
+static long read_image(void *context,uintptr_t address,void *out,size_t size) {
     (void)context;
     long error=md_read_memory(out,(const void *)address,size);
     return error<0 ? error : (long)size;
-}
-static long snapshot_bytes(void *context, void *out, size_t capacity) {
-    struct image_snapshot *s=context;
-    const struct md_process_image *image=s->image;
-    if (s->kind==MD_PROC_CMDLINE) {
-        long n=md_process_arguments_read(image,md_page_size,read_arguments,NULL,out,capacity,s->offset);
-        if (n>0) s->offset+=(size_t)n;
-        return n;
-    }
-    const void *data=image->auxv;
-    size_t size=image->auxv_bytes;
-    size_t n=size-s->offset;
-    if (n>capacity) n=capacity;
-    if (!n) return 0;
-    long error=md_read_memory(out,(const char *)data+s->offset,n);
-    if (error<0) return error;
-    s->offset+=n;
-    return (long)n;
 }
 long md_proc_image_capture(int process,enum md_proc_kind kind,int flags) {
     long fd=RAW5(prctl,MD_GUEST_PROC_IMAGE,process,kind,(unsigned)flags,0);
@@ -101,10 +79,18 @@ long md_proc_image_open(const struct md_fs *fs, enum md_proc_kind kind, int flag
     if (flags & O_DIRECTORY) return -ENOTDIR;
     if ((flags & MD_O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) return -EACCES;
     if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;
-    struct image_snapshot snapshot={.image=image,.kind=kind};
+    struct md_image_stream snapshot={.read=read_image};
+    if (kind==MD_PROC_CMDLINE) {
+        int error=md_process_arguments_begin(&snapshot,image,md_page_size);
+        if (error) return error;
+    } else if (kind==MD_PROC_AUXV) {
+        snapshot.next=(uintptr_t)image->auxv;
+        snapshot.remaining=image->auxv_bytes;
+        if (snapshot.remaining>sizeof(image->auxv)) return -EPROTO;
+    } else return -ENOTSUP;
     if (fs->endpoint[0]) {
 #ifndef MD_USE_LIBC
-        return md_fs_buffer_snapshot((unsigned)(flags&~(O_CREAT|O_EXCL|O_NOFOLLOW)),snapshot_bytes,&snapshot);
+        return md_fs_buffer_snapshot((unsigned)(flags&~(O_CREAT|O_EXCL|O_NOFOLLOW)),md_image_stream_read,&snapshot);
 #else
         return -ENOTSUP;
 #endif
@@ -114,13 +100,12 @@ long md_proc_image_open(const struct md_fs *fs, enum md_proc_kind kind, int flag
     long r = 0;
     char bytes[4096];
     while (!r) {
-        long size=snapshot_bytes(&snapshot,bytes,sizeof(bytes));
+        long size=md_image_stream_read(&snapshot,bytes,sizeof(bytes));
         if (size<=0) { r=size; break; }
         r=append_bytes((int)fd,bytes,(size_t)size);
     }
     if (!r) {
-        char path[64] = "/proc/thread-self/fd/";
-        md_decimal(path + md_length(path), (unsigned)fd);
+        char path[64]; md_descriptor_path(path,0,(unsigned)fd);
         r = RAW4(openat, AT_FDCWD, path, flags & ~(O_CREAT | O_EXCL | O_NOFOLLOW), 0);
     }
     RAW1(close, fd);

@@ -349,6 +349,13 @@ class RegistryTest(unittest.TestCase):
         self.install(code=1)
         self.assertLess(len(self.requests), 20)
 
+    def test_mismatched_layer_count_stops_before_downloading_layers(self):
+        self.index = self.document
+        self.index["layers"] *= 2
+        self.install(code=1)
+        self.assertFalse(any(self.layer_digest in path for _, path, _ in self.requests))
+        self.assertFalse(list((self.library / "names").iterdir()))
+
     def test_platform_ambiguity_size_and_schema_rejected(self):
         valid = json.loads(json.dumps(self.index))
         for change in ("architecture", "duplicate", "size", "schema", "object"):
@@ -396,6 +403,28 @@ class RegistryTest(unittest.TestCase):
         self.install()
         self.assertFalse(list((self.library / "work").iterdir()))
         self.assertFalse(list((self.library / "cache").glob(".download-*")))
+
+    def test_replaced_download_is_not_published_or_rolled_back(self):
+        self.redirect = False
+        self.pause_payload = True
+        cache = self.library / "cache"
+        args = ["install", self.ref, "--name", "test", "--ca-file", str(self.cert)]
+        with subprocess.Popen(self.cli + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                self.assertTrue(self.payload_entered.wait(self.watchdog.wall_timeout(10)))
+                stage, = cache.glob(".download-*")
+                stage.rename(self.root / "moved")
+                stage.write_bytes(b"replacement")
+                self.payload_release.set()
+                process.communicate(timeout=self.watchdog.wall_timeout(10))
+                self.assertNotEqual(process.returncode, 0)
+                self.assertFalse((cache / self.layer_digest[7:]).exists())
+                self.assertEqual(stage.read_bytes(), b"replacement")
+            finally:
+                self.payload_release.set()
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
 
 
 if __name__ == "__main__":

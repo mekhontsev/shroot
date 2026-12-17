@@ -17,15 +17,19 @@ static int walk(struct md_network_namespace *space,struct md_network_interface *
         if (n->count>(SIZE_MAX/sizeof(struct hop)-capacity)/2) return -EOVERFLOW;
         capacity+=2*n->count;
     }
-    struct hop *queue=calloc(capacity,sizeof(*queue));
+    /* Reserve the whole walk before the first delivery. Each queued hop is
+     * fully initialized, and nested walks must have independent storage. */
+    struct hop local[8];
+    struct hop *queue=capacity<=sizeof(local)/sizeof(*local) ? local : malloc(capacity*sizeof(*queue));
     if (!queue) return -ENOMEM;
     size_t count=0;
+    int error=0;
     enqueue(queue,&count,space,source,outgoing,payload);
     for (size_t at=0;at<count;++at) {
         struct hop hop=queue[at];
         struct md_network_interface *link=hop.link;
         int result=visitor(context,hop.space,link,hop.outgoing,&hop.payload);
-        if (result<0) { free(queue); return result; }
+        if (result<0) { error=result; break; }
         if (result) continue;
         if (hop.outgoing && link->kind==MD_LINK_LOOPBACK) enqueue(queue,&count,hop.space,link,0,hop.payload);
         else if (hop.outgoing && link->kind==MD_LINK_VETH) {
@@ -46,7 +50,8 @@ static int walk(struct md_network_namespace *space,struct md_network_interface *
                 }
         }
     }
-    free(queue); return 0;
+    if (queue!=local) free(queue);
+    return error;
 }
 int md_network_link_walk(struct md_network_namespace *space,struct md_network_interface *source,int link_local,
         md_network_link_visitor visitor,void *context,const void *payload) { return walk(space,source,link_local,visitor,context,payload,1); }

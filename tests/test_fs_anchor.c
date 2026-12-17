@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "test_format.h"
+#include "host_open.h"
 #include "fs_mount_internal.h"
 #include "inode_internal.h"
 #include "fd_messages.h"
@@ -7,10 +8,12 @@
 #include "fs_wire.h"
 #include "mount_graph.h"
 #include "statx_abi.h"
+#include "test_fd_count.h"
+#include "test_fd_capacity.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <linux/filter.h>
 #include <linux/openat2.h>
 #include <linux/seccomp.h>
@@ -20,17 +23,10 @@
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned n=0; struct dirent *entry;
-    while ((entry=readdir(dir))) if (strcmp(entry->d_name,".") && strcmp(entry->d_name,"..")) ++n;
-    closedir(dir); return n;
-}
 static struct md_fs_result request(struct md_filesystem *fs, const struct md_fs_anchor *origin,
         int fd, unsigned op, const char *path, unsigned flags, uint64_t resolve, struct md_fs_anchor **capture) {
     struct md_fs_request q={.operation=op,.directory={fd,-1},.origin={origin,NULL},
@@ -108,20 +104,15 @@ static void data_anchor_reopen(struct md_filesystem *fs,const char *guest,unsign
     char path[64]; md_descriptor_path(path,0,(unsigned)first.fd);
     for (int limited=0;limited<=one_slot;++limited) {
         int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC); assert(watch>=0);
-        unsigned before=descriptors();
-        struct rlimit original,limit;
-        if (limited) {
-            assert(!getrlimit(RLIMIT_NOFILE,&original));
-            int free_slot=dup(first.fd); assert(free_slot>=0 && !close(free_slot));
-            limit=original; limit.rlim_cur=(rlim_t)free_slot+1;
-            assert(!setrlimit(RLIMIT_NOFILE,&limit));
-        }
+        unsigned before=md_test_open_fds();
+        struct md_test_fd_capacity capacity;
+        if (limited) capacity=md_test_fd_slots(1);
         struct md_fs_result second=request(fs,origin,first.fd,MD_FS_REOPEN,NULL,O_RDONLY,0,&next);
-        if (limited) assert(!setrlimit(RLIMIT_NOFILE,&original));
+        if (limited) md_test_fd_restore(capacity);
         if (second.error) fprintf(stderr,"data reopen %s one-slot=%d: %d\n",guest,limited,second.error);
         assert(!second.error && second.fd>=0 && next);
         assert(inotify_add_watch(watch,path,IN_CLOSE)>=0);
-        unsigned added=descriptors()-before;
+        unsigned added=md_test_open_fds()-before;
         md_fs_anchor_release(next); next=NULL;
         unsigned extra=close_event(watch);
         if (extra) fprintf(stderr,"data reopen %s origin release: mask=%#x\n",guest,extra);
@@ -133,18 +124,10 @@ static void data_anchor_reopen(struct md_filesystem *fs,const char *guest,unsign
     md_fs_anchor_release(origin); assert(!close(first.fd));
 }
 static void capture_failure(struct md_filesystem *fs) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     int stream[2]; assert(!pipe2(stream,O_CLOEXEC));
     int pin=stream[0], control=stream[1];
-    struct rlimit original; assert(!getrlimit(RLIMIT_NOFILE,&original));
-    struct rlimit limited=original; if (limited.rlim_cur>256) limited.rlim_cur=256;
-    assert(!setrlimit(RLIMIT_NOFILE,&limited));
-    int held[256]; unsigned count=0;
-    for (;;) {
-        int fd=open("/dev/null",O_RDONLY|O_CLOEXEC);
-        if (fd<0) { assert(errno==EMFILE); break; }
-        assert(count<256); held[count++]=fd;
-    }
+    struct md_test_fd_capacity capacity=md_test_fd_slots(0);
     struct md_fs_anchor *p=NULL;
     struct md_fs_output output={.origin=&p};
     struct md_fs_result out={.fd=pin,.open_completion={.kind=MD_OPEN_PIPE,.control=control}};
@@ -152,12 +135,11 @@ static void capture_failure(struct md_filesystem *fs) {
     assert(out.error==-EMFILE && out.fd==-1 && !p && out.open_completion.kind==MD_OPEN_READY);
     assert(fcntl(pin,F_GETFD)<0 && errno==EBADF);
     assert(fcntl(control,F_GETFD)<0 && errno==EBADF);
-    while (count) close(held[--count]);
-    assert(!setrlimit(RLIMIT_NOFILE,&original));
-    assert(descriptors()==before);
+    md_test_fd_restore(capacity);
+    assert(md_test_open_fds()==before);
 }
 static void backing_sources(struct md_inode_store *s) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     int created=md_inode_create(s,-1,"/source-file",0600); assert(created>=0); close(created);
     assert(!md_inode_mkdir(s,-1,"/source-dir",0700));
     assert(!md_inode_symlink(s,"missing-target",-1,"/source-link"));
@@ -180,18 +162,18 @@ static void backing_sources(struct md_inode_store *s) {
     }
     int native=open("/dev/null",O_PATH|O_NOFOLLOW|O_CLOEXEC); assert(native>=0);
     char source[96]; assert(md_inode_descriptor_source(s,native,source,sizeof(source),1)==-EXDEV);
-    close(native); assert(descriptors()==before);
+    close(native); assert(md_test_open_fds()==before);
     puts("PASS backing-source lease preserves object/type/status after guest rename and unlink, without descriptor allocation");
 }
 static void pinned_opens(struct md_filesystem *fs) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     int fd=md_inode_create(fs->store,-1,"/pinned-open",0600); assert(fd>=0);
     assert(write(fd,"value",5)==5 && !close(fd));
     struct md_fs_anchor *origin=NULL;
     struct md_fs_result r=request(fs,NULL,-1,MD_FS_OPEN,"/pinned-open",O_RDONLY,0,&origin);
     assert(!r.error && r.fd>=0 && origin && r.open_completion.kind==MD_OPEN_READY);
     assert(!md_fs_anchor_check_fd(origin,r.fd));
-    assert((fcntl(md_fs_anchor_fd(origin),F_GETFL)&O_PATH) && !(fcntl(r.fd,F_GETFL)&O_PATH));
+    assert((md_test_status_flags(md_fs_anchor_fd(origin))&O_PATH) && !(md_test_status_flags(r.fd)&O_PATH));
     assert(!md_inode_unlink(fs->store,-1,"/pinned-open",0));
     char data[5]; assert(read(r.fd,data,5)==5 && !memcmp(data,"value",5));
     int probe=md_open_pinned(md_fs_anchor_fd(origin),O_RDONLY);
@@ -203,26 +185,16 @@ static void pinned_opens(struct md_filesystem *fs) {
     assert((fcntl(r.fd,F_GETFL)&O_ACCMODE)==O_WRONLY && write(r.fd,"value",5)==5);
     close(r.fd); md_fs_anchor_release(origin); origin=NULL;
     r=request(fs,NULL,-1,MD_FS_OPEN,"/pinned-open",O_WRONLY|O_APPEND,0,&origin);
-    assert(!r.error && r.fd>=0 && origin && (fcntl(r.fd,F_GETFL)&O_APPEND));
+    assert(!r.error && r.fd>=0 && origin && (md_test_status_flags(r.fd)&O_APPEND));
     assert(write(r.fd,"!",1)==1); close(r.fd); md_fs_anchor_release(origin); origin=NULL;
-    struct rlimit original; assert(!getrlimit(RLIMIT_NOFILE,&original));
-    struct rlimit limited=original; if (limited.rlim_cur>256) limited.rlim_cur=256;
-    assert(!setrlimit(RLIMIT_NOFILE,&limited));
-    int held[256]; unsigned count=0;
-    for (;;) {
-        fd=open("/dev/null",O_RDONLY|O_CLOEXEC);
-        if (fd<0) { assert(errno==EMFILE); break; }
-        assert(count<256); held[count++]=fd;
-    }
-    assert(count); close(held[--count]);
+    struct md_test_fd_capacity capacity=md_test_fd_slots(1);
     r=request(fs,NULL,-1,MD_FS_OPEN,"/pinned-open",O_WRONLY|O_TRUNC,0,&origin);
     assert(r.error==-EMFILE && r.fd==-1 && !origin);
     fd=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(fd>=0); close(fd);
-    while (count) close(held[--count]);
-    assert(!setrlimit(RLIMIT_NOFILE,&original));
+    md_test_fd_restore(capacity);
     struct stat st; assert(!md_inode_stat(fs->store,-1,"/pinned-open",0,&st) && st.st_size==6);
     assert(!md_inode_unlink(fs->store,-1,"/pinned-open",0));
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS shared pinned open: one identity, independent data OFD, write/append/truncate, open-unlinked and pre-effect EMFILE cleanup");
 }
 static void directory_identity(struct md_filesystem *fs) {
@@ -296,6 +268,36 @@ static void base_file_mount_probe(struct md_filesystem *fs) {
     }
     assert(!close(fd) && !md_inode_unlink(fs->store,-1,path,0));
 }
+static void anchor_open_costs(struct md_filesystem *fs,struct md_fs_anchor *base) {
+    struct md_inode_store *s=fs->store;
+    int fd=md_fs_anchor_fd(base);
+    struct md_inode_statistics costs[2][3]={0};
+    for (unsigned annotated=0;annotated<2;++annotated) {
+        /* Compare like cache states: cold, only the parent known, then both names warm. */
+        for (unsigned phase=0;phase<3;++phase) {
+            if (phase<2) mdi_cache_invalidate(s);
+            if (phase==1) {
+                struct stat known;
+                assert(!md_inode_fstat(s,fd,&known));
+            }
+            struct md_inode_statistics *cost=&costs[annotated][phase];
+            md_inode_measure(s,cost);
+            struct md_fs_result opened=request(fs,annotated ? base : NULL,fd,
+                MD_FS_OPEN,"mnt",O_PATH|O_DIRECTORY,0,NULL);
+            md_inode_measure(s,NULL);
+            assert(!opened.error && opened.fd>=0 && !close(opened.fd));
+            assert(!!cost->directory_pin_hits==annotated);
+            printf("anchor open annotated=%u phase=%u: steps=%llu transactions=%llu pins=%llu\n",
+                annotated,phase,(unsigned long long)cost->step.calls,
+                (unsigned long long)cost->transaction.calls,(unsigned long long)cost->directory_pin_hits);
+        }
+    }
+    for (unsigned phase=0;phase<3;++phase) {
+        assert(costs[0][phase].step.calls==costs[1][phase].step.calls);
+        assert(costs[0][phase].transaction.calls==costs[1][phase].transaction.calls);
+        if (phase) assert(costs[0][phase].step.calls<costs[0][phase-1].step.calls);
+    }
+}
 static void empty_views(struct md_inode_store *s) {
     struct md_filesystem fs={.store=s}, copy={.store=s};
     struct md_fs_location root={0}, selected;
@@ -305,21 +307,7 @@ static void empty_views(struct md_inode_store *s) {
     directory_identity(&fs);
     assert(!md_fs_mounts_copy(&fs,&root,&copy.mounts,&selected));
     struct md_fs_anchor *base=anchor(&fs,"/"), *fifo=NULL, *second=NULL;
-    struct md_inode_statistics costs[2]={0};
-    for (unsigned annotated=0; annotated<2; ++annotated) {
-        md_inode_measure(s,&costs[annotated]);
-        struct md_fs_result opened=request(&fs,annotated ? base : NULL,md_fs_anchor_fd(base),
-            MD_FS_OPEN,"mnt",O_PATH|O_DIRECTORY,0,NULL);
-        assert(!opened.error && opened.fd>=0); close(opened.fd);
-        md_inode_measure(s,NULL);
-        printf("anchor open annotated=%u: steps=%llu transactions=%llu pins=%llu\n",annotated,
-            (unsigned long long)costs[annotated].step.calls,
-            (unsigned long long)costs[annotated].transaction.calls,
-            (unsigned long long)costs[annotated].directory_pin_hits);
-    }
-    assert(costs[0].step.calls==costs[1].step.calls
-        && costs[0].transaction.calls==costs[1].transaction.calls);
-    assert(!costs[0].directory_pin_hits && costs[1].directory_pin_hits);
+    anchor_open_costs(&fs,base);
     struct md_fs_anchor *directory=anchor(&fs,"/mnt");
     for (unsigned selected=0;selected<2;++selected) {
         struct md_filesystem owner=fs;
@@ -365,7 +353,7 @@ static void empty_views(struct md_inode_store *s) {
     md_fs_anchor_release(base); md_fs_mounts_close(&copy); md_fs_mounts_close(&fs);
 }
 static void store_custody(const char *base) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char lower[PATH_MAX], upper[PATH_MAX], moved[PATH_MAX], host[PATH_MAX], file[PATH_MAX];
     test_format(lower,sizeof(lower),"%s/custody-lower",base);
     test_format(upper,sizeof(upper),"%s/custody-upper",base);
@@ -392,8 +380,8 @@ static void store_custody(const char *base) {
     struct md_fd_order turn={0};
     assert(md_fd_order_begin(source,&turn,NULL)==1 && !md_fd_order_start(&turn));
     struct md_fd_message *message=NULL;
-    unsigned captured=descriptors();
-    assert(!md_fd_message_capture(source,fds,3,&message) && descriptors()==captured);
+    unsigned captured=md_test_open_fds();
+    assert(!md_fd_message_capture(source,fds,3,&message) && md_test_open_fds()==captured);
     assert(!md_fd_order_complete(&turn));
     md_fd_origins_release(source);
     for (unsigned i=0;i<3;++i) md_fs_anchor_release(pins[i]);
@@ -444,7 +432,7 @@ static void store_custody(const char *base) {
     /* Dropping the final message origin releases existing locks, not a timeout. */
     assert(!md_inode_store_open_exclusive(moved,&probe)); md_inode_store_close(probe); probe=NULL;
     assert(!md_inode_store_open_exclusive(lower,&probe)); md_inode_store_close(probe);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS message backing custody: source connection exit, layer locks, no extra descriptors for pins, reopen after rename, readonly origins, copy-up/unlink and foreign-store rejection");
 }
 void test_fs_mount_transport(const char *base) {
@@ -474,16 +462,12 @@ void test_fs_mount_transport(const char *base) {
             if (mounted) fprintf(stderr,"local mount with transport policy %u: %d\n",variant,mounted);
             assert(!mounted);
             if (!variant) {
-                struct rlimit saved,limit; assert(!getrlimit(RLIMIT_NOFILE,&saved));
-                int first=dup(fs.store->objects), second=dup(fs.store->objects);
-                assert(first>=0 && second>first && !close(first) && !close(second));
-                limit=saved; limit.rlim_cur=(rlim_t)first;
-                assert(!setrlimit(RLIMIT_NOFILE,&limit));
+                int held[2];
+                struct md_test_fd_capacity capacity=md_test_fd_hold(held,2);
                 assert(md_mount_graph_check_export(fs.mounts)==-EMFILE);
-                limit.rlim_cur=(rlim_t)second+1;
-                assert(!setrlimit(RLIMIT_NOFILE,&limit));
+                assert(!close(held[0]) && !close(held[1]));
                 int check=md_mount_graph_check_export(fs.mounts);
-                assert(!setrlimit(RLIMIT_NOFILE,&saved));
+                md_test_fd_restore(capacity);
                 if (check) fprintf(stderr,"graph with two free slots: %d\n",check);
                 assert(!check);
             }
@@ -528,7 +512,7 @@ void test_fs_anchor(const char *base) {
     store_custody(base);
     test_fs_mount_transport(base);
     test_fs_data_reopen(base);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char store[PATH_MAX],host[2][PATH_MAX],path[PATH_MAX],next[PATH_MAX];
     test_format(store,sizeof(store),"%s/anchor-store",base);
     for (unsigned i=0; i<2; ++i) {
@@ -651,7 +635,7 @@ void test_fs_anchor(const char *base) {
     md_fs_anchor_release(shared); md_fs_anchor_release(old_child); md_fs_anchor_release(old_root); md_fs_anchor_release(new);
     md_fs_anchor_release(file); md_fs_mounts_close(&current);
     empty_views(s); backing_sources(s); md_inode_store_close(s);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS explicit path origins across copied views, readonly policy, nested mounts and absolute/relative links");
     puts("PASS origin-aware openat2, cross-view link/rename rejection and root-context restoration");
     puts("PASS captured FD identity, reopen, reused-number rejection, flock/OFD release and source-view lifetime");

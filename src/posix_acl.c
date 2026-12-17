@@ -1,10 +1,15 @@
 #include "posix_acl.h"
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* Linux's xattr representation is little-endian, like the supported ARM64 ABI. */
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ACL byte order");
 _Static_assert(sizeof(struct md_acl_entry)==8, "ACL entry ABI");
+unsigned md_acl_kind(const char *name) {
+    return !strcmp(name,MD_ACL_ACCESS_NAME) ? MD_ACL_ACCESS :
+        !strcmp(name,MD_ACL_DEFAULT_NAME) ? MD_ACL_DEFAULT : 0;
+}
 static size_t count(size_t size) { return (size-4)/8; }
 int md_acl_valid(const void *data, size_t size) {
     if (!data || size<4 || size>MD_ACL_MAX || (size-4)%8) return 0;
@@ -40,6 +45,14 @@ static int entry_order(const void *left, const void *right) {
     return a->tag!=b->tag ? (a->tag>b->tag ? 1 : -1)
         : (a->id>b->id)-(a->id<b->id);
 }
+void md_acl_sort(struct md_acl *acl,size_t size) {
+    size_t n=count(size);
+    for (size_t i=1;i<n;++i) {
+        if (entry_order(&acl->entries[i-1],&acl->entries[i])<=0) continue;
+        qsort(acl->entries,n,sizeof(*acl->entries),entry_order);
+        break;
+    }
+}
 int md_acl_map(struct md_acl *acl, size_t size, const struct md_identity *id, int into) {
     if (!id || !id->user_namespace) return 0;
     size_t n=count(size);
@@ -57,7 +70,7 @@ int md_acl_map(struct md_acl *acl, size_t size, const struct md_identity *id, in
     }
     /* Disjoint map extents can reverse numeric order. Storage validation and
      * callers still receive ordered named entries; unmapped read IDs may alias. */
-    qsort(acl->entries,n,sizeof(*acl->entries),entry_order);
+    md_acl_sort(acl,size);
     return 0;
 }
 unsigned md_acl_mode(const struct md_acl *acl,size_t size,unsigned mode) {

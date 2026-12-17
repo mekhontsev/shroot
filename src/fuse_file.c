@@ -120,7 +120,7 @@ static long write_advance(struct file_io *io) {
         long result=md_fuse_request_result(io->request,&reply,sizeof(reply));
         if (result<0) return result;
         struct stat st;
-        int error=result!=sizeof(reply) ? -EPROTO : md_fuse_view_attributes(f->view,&reply.attr,&st);
+        int error=md_fuse_node_attributes(f->view,f->node,result,&reply,&st);
         if (error) return error;
         io->offset=st.st_size;
         md_fuse_request_release(io->request); io->request=NULL; io->append_query=0;
@@ -143,7 +143,7 @@ static long io_resume(struct md_control_pending *base,void *data,size_t capacity
         struct fuse_attr_out reply; struct stat st;
         long n=md_fuse_request_result(io->request,&reply,sizeof(reply));
         if (n<0) return n;
-        int error=n!=sizeof(reply) ? -EPROTO : md_fuse_view_attributes(io->file->view,&reply.attr,&st);
+        int error=md_fuse_node_attributes(io->file->view,io->file->node,n,&reply,&st);
         if (error) return error;
         if (io->offset>=st.st_size) return 0;
         if (io->length>(uint64_t)(st.st_size-io->offset)) io->length=(size_t)(st.st_size-io->offset);
@@ -167,12 +167,12 @@ static long io_resume(struct md_control_pending *base,void *data,size_t capacity
         if (n!=MD_OPERATION_PENDING) io->completed=1;
         if (io->command!=MD_CONTROL_TRUNCATE) return n==-ENOSYS ? 0 : n>0 ? -EPROTO : n;
         if (n<0) return n;
-        int error=n!=sizeof(result) ? -EPROTO : md_fuse_view_attributes(io->file->view,&result.attr,&st);
+        int error=md_fuse_node_attributes(io->file->view,io->file->node,n,&result,&st);
         if (error) return error;
         pthread_mutex_lock(&io->file->view->lock);
         io->file->node->attributes=st;
         io->file->node->attributes_until=0;
-        ++io->file->node->changes;
+        md_fuse_node_changed(io->file->view,io->file->node);
         error=md_fuse_mapping_resize(io->file->node->mapping,st.st_size);
         pthread_mutex_unlock(&io->file->view->lock);
         md_fuse_file_event(io->file->view,io->file->node,io->file->name,IN_MODIFY); return error;
@@ -181,7 +181,7 @@ static long io_resume(struct md_control_pending *base,void *data,size_t capacity
         struct fuse_attr_out result; struct stat st;
         long n=md_fuse_request_result(io->request,&result,sizeof(result));
         if (n<0) return n;
-        int error=n!=sizeof(result) ? -EPROTO : md_fuse_view_attributes(io->file->view,&result.attr,&st);
+        int error=md_fuse_node_attributes(io->file->view,io->file->node,n,&result,&st);
         if (error) return error;
         if (!S_ISREG(st.st_mode)) return -EINVAL;
         pthread_mutex_lock(&io->file->view->lock);
@@ -199,7 +199,7 @@ static long io_resume(struct md_control_pending *base,void *data,size_t capacity
         if (n!=sizeof(result) || result.size>io->length) return -EPROTO;
         struct fuse_view *v=io->file->view;
         pthread_mutex_lock(&v->lock);
-        if (result.size) ++io->file->node->changes;
+        if (result.size) md_fuse_node_changed(v,io->file->node);
         if (result.size && io->file->node->attributes.st_size<io->offset+(int64_t)result.size)
             io->file->node->attributes.st_size=io->offset+result.size;
         int error=result.size ? md_fuse_mapping_write(io->file->node->mapping,
@@ -257,14 +257,33 @@ static void io_destroy(struct md_control_pending *base) {
     if (io->base.retired) io->base.retired(&io->base,-ECANCELED);
     io_free(io);
 }
+static struct file_io *io_new(struct fuse_file *f,size_t payload) {
+    struct file_io *io=calloc(1,sizeof(*io)+payload);
+    if (io) {
+        io->base=(struct md_control_pending){.resume=io_resume,.dispose=io_destroy,.deadline=INT64_MAX};
+        io->file=file_retain(f);
+    }
+    return io;
+}
+static void io_capture_actor(struct file_io *io,const struct md_control_actor *actor) {
+    io->identity=md_identity_copy(actor->identity);
+    io->pid=md_fuse_view_pid(io->file->view,actor->pid);
+    io->wakeup=md_resource_wakeup_retain(actor->wakeup);
+}
+static long begin_mutation(struct file_io *io,const struct md_control_actor *actor,struct md_control_pending **out) {
+    io->base.abandon=io_destroy;
+    io_capture_actor(io,actor);
+    long error=write_advance(io);
+    if (error && error!=MD_OPERATION_PENDING) { io_destroy(&io->base); return error; }
+    *out=&io->base; return MD_OPERATION_PENDING;
+}
 static long file_flush(void *context,const struct md_control_actor *actor,struct md_control_pending **out) {
     struct fuse_file *f=context;
     if (!f->opened || S_ISDIR(f->node->type)
             || atomic_load_explicit(&f->view->no_flush,memory_order_relaxed)) return 0;
     if (!actor || !actor->identity) return -EINVAL;
-    struct file_io *io=calloc(1,sizeof(*io)); if (!io) return -ENOMEM;
-    io->base=(struct md_control_pending){.resume=io_resume,.dispose=io_destroy,.deadline=INT64_MAX};
-    io->file=file_retain(f); io->flush=1;
+    struct file_io *io=io_new(f,0); if (!io) return -ENOMEM;
+    io->flush=1;
     struct fuse_flush_in in={.fh=f->handle};
     int error=md_fuse_session_request(f->view->session,actor->identity,md_fuse_view_pid(f->view,actor->pid),
         FUSE_FLUSH,f->node->id,&in,sizeof(in),0,0,actor->wakeup,&io->request);
@@ -277,9 +296,8 @@ static long file_seek(void *context,const struct md_control_actor *actor,int64_t
     if (whence==SEEK_SET || whence==SEEK_CUR) return -ENOSYS;
     if (whence!=SEEK_END || S_ISDIR(f->node->type)) return -EINVAL;
     if (!actor || !actor->identity || !f->opened) return -EBADF;
-    struct file_io *io=calloc(1,sizeof(*io)); if (!io) return -ENOMEM;
-    io->base=(struct md_control_pending){.resume=io_resume,.dispose=io_destroy,.deadline=INT64_MAX};
-    io->file=file_retain(f); io->offset=offset;
+    struct file_io *io=io_new(f,0); if (!io) return -ENOMEM;
+    io->offset=offset;
     struct fuse_getattr_in in={.getattr_flags=FUSE_GETATTR_FH,.fh=f->handle};
     int error=md_fuse_session_request(f->view->session,actor->identity,md_fuse_view_pid(f->view,actor->pid),
         FUSE_GETATTR,f->node->id,&in,sizeof(in),sizeof(struct fuse_attr_out),0,actor->wakeup,&io->request);
@@ -291,30 +309,18 @@ static long file_command(void *context,const struct md_control_actor *actor,unsi
     struct fuse_file *f=context;
     if (!actor || !actor->identity || !f->opened) return -EBADF;
     int directory=S_ISDIR(f->node->type);
-    union { struct fuse_setattr_in truncate; struct fuse_fsync_in sync; } input={0};
-    unsigned opcode; size_t size,capacity=0;
     if (command==MD_CONTROL_TRUNCATE) {
         if (directory || value<0 || (f->flags&MD_O_ACCMODE)==O_RDONLY) return -EINVAL;
         if (md_fs_anchor_policy(f->origin)&MD_MOUNT_READONLY) return -EROFS;
-        input.truncate=(struct fuse_setattr_in){.valid=FATTR_SIZE|FATTR_FH,.fh=f->handle,.size=value};
-        opcode=FUSE_SETATTR; size=sizeof(input.truncate); capacity=sizeof(struct fuse_attr_out);
-    } else if (command==MD_CONTROL_SYNC || command==MD_CONTROL_DATASYNC) {
-        input.sync=(struct fuse_fsync_in){.fh=f->handle,.fsync_flags=command==MD_CONTROL_DATASYNC};
-        opcode=directory ? FUSE_FSYNCDIR : FUSE_FSYNC; size=sizeof(input.sync);
-    } else return -EINVAL;
-    struct file_io *io=calloc(1,sizeof(*io)); if (!io) return -ENOMEM;
-    io->base=(struct md_control_pending){.resume=io_resume,.dispose=io_destroy,.deadline=INT64_MAX};
-    io->file=file_retain(f); io->command=command;
+    } else if (command!=MD_CONTROL_SYNC && command!=MD_CONTROL_DATASYNC) return -EINVAL;
+    struct file_io *io=io_new(f,0); if (!io) return -ENOMEM;
+    io->command=command;
     if (command==MD_CONTROL_TRUNCATE) {
-        io->base.abandon=io_destroy;
-        io->identity=md_identity_copy(actor->identity); io->offset=value;
-        io->pid=md_fuse_view_pid(f->view,actor->pid); io->wakeup=md_resource_wakeup_retain(actor->wakeup);
-        int error=(int)write_advance(io);
-        if (error && error!=MD_OPERATION_PENDING) { io_destroy(&io->base); return error; }
-        *out=&io->base; return MD_OPERATION_PENDING;
+        io->offset=value; return begin_mutation(io,actor,out);
     }
+    struct fuse_fsync_in input={.fh=f->handle,.fsync_flags=command==MD_CONTROL_DATASYNC};
     int error=md_fuse_session_request(f->view->session,actor->identity,md_fuse_view_pid(f->view,actor->pid),
-        opcode,f->node->id,&input,size,capacity,0,actor->wakeup,&io->request);
+        directory ? FUSE_FSYNCDIR : FUSE_FSYNC,f->node->id,&input,sizeof(input),0,0,actor->wakeup,&io->request);
     if (error) { io_destroy(&io->base); return error; }
     *out=&io->base; return MD_OPERATION_PENDING;
 }
@@ -327,20 +333,14 @@ static long file_io(void *context,const struct md_control_actor *actor,unsigned 
     uint32_t max=operation==MD_CONTROL_WRITE ? md_fuse_session_write_size(f->view->session)
         : md_fuse_session_read_size(f->view->session);
     if (size>max) size=max;
-    struct file_io *io=calloc(1,sizeof(*io)+(operation==MD_CONTROL_WRITE ? sizeof(struct fuse_write_in)+size : 0));
+    struct file_io *io=io_new(f,operation==MD_CONTROL_WRITE ? sizeof(struct fuse_write_in)+size : 0);
     if (!io) return -ENOMEM;
-    io->base=(struct md_control_pending){.resume=io_resume,.dispose=io_destroy,.deadline=INT64_MAX};
-    io->file=file_retain(f); io->operation=operation; io->offset=offset;
+    io->operation=operation; io->offset=offset;
     io->length=size;
     io->flags=(f->flags&~(O_APPEND|O_NONBLOCK|O_NOATIME))|(actor->status_flags&(O_APPEND|O_NONBLOCK|O_NOATIME));
     if (operation==MD_CONTROL_WRITE) {
-        io->base.abandon=io_destroy;
-        io->identity=md_identity_copy(actor->identity);
-        io->pid=md_fuse_view_pid(f->view,actor->pid); io->wakeup=md_resource_wakeup_retain(actor->wakeup);
         memcpy(io->bytes+sizeof(struct fuse_write_in),data,size);
-        int error=(int)write_advance(io);
-        if (error && error!=MD_OPERATION_PENDING) { io_destroy(&io->base); return error; }
-        *out=&io->base; return MD_OPERATION_PENDING;
+        return begin_mutation(io,actor,out);
     }
     if (operation==MD_CONTROL_READ && S_ISREG(f->node->type) && !(f->open_flags&FOPEN_DIRECT_IO)) {
         pthread_mutex_lock(&f->view->lock);
@@ -351,8 +351,7 @@ static long file_io(void *context,const struct md_control_actor *actor,unsigned 
     if (io->read_query) {
         /* Stale size is only a hint to revalidate, never evidence of EOF.
          * Normal reads need no extra request; direct-IO daemons own their EOF. */
-        io->identity=md_identity_copy(actor->identity); io->pid=md_fuse_view_pid(f->view,actor->pid);
-        io->wakeup=md_resource_wakeup_retain(actor->wakeup);
+        io_capture_actor(io,actor);
         struct fuse_getattr_in in={.getattr_flags=FUSE_GETATTR_FH,.fh=f->handle};
         error=md_fuse_session_request(f->view->session,actor->identity,io->pid,FUSE_GETATTR,
             f->node->id,&in,sizeof(in),sizeof(struct fuse_attr_out),0,actor->wakeup,&io->request);
@@ -370,17 +369,8 @@ struct file_mapping {
     struct md_fuse_image *image;
     uint32_t pid;
     uint64_t changes;
-    int shared;
+    enum md_fuse_image_use use;
 };
-static long mapping_publish(struct file_mapping *p,int fd) {
-    struct fuse_file *f=p->file;
-    pthread_mutex_lock(&f->view->lock);
-    int result=p->changes!=f->node->changes ? -EAGAIN
-        : p->shared ? md_fuse_mapping_publish(&f->node->mapping,f->view->root,fd) : fd;
-    pthread_mutex_unlock(&f->view->lock);
-    if (result!=fd) close(fd);
-    return result;
-}
 static long mapping_resume(struct md_control_pending *base,void *data,size_t size) {
     (void)data; (void)size;
     struct file_mapping *p=(void *)base;
@@ -388,23 +378,18 @@ static long mapping_resume(struct md_control_pending *base,void *data,size_t siz
     if (p->attributes) {
         struct fuse_attr_out reply;
         long result=md_fuse_request_result(p->attributes,&reply,sizeof(reply));
-        if (result<0) return result;
-        if (result!=sizeof(reply)) return -EPROTO;
+        int error=md_fuse_node_attributes(f->view,f->node,result,&reply,NULL);
+        if (error) return error;
         md_fuse_request_release(p->attributes); p->attributes=NULL;
         p->attr=reply.attr;
-        int fd=(f->open_flags&FOPEN_DIRECT_IO) ? -ENOENT
-            : md_fuse_snapshot_get(f->view,f->node,&p->attr,p->changes);
-        if (fd>=0) return mapping_publish(p,fd);
+        int fd=md_fuse_snapshot_get(f->view,f->node,&p->attr,p->changes,p->use);
         if (fd!=-ENOENT) return fd;
-        int error=md_fuse_image_new(f->view->session,&p->identity,p->pid,f->node->id,f->handle,&p->attr,&p->image);
+        error=md_fuse_image_new(f->view,&p->identity,p->pid,f->node,f->handle,&p->attr,&p->image);
         if (error) return error;
     }
     int fd=md_fuse_image_advance(p->image,p->wake);
     if (fd<0) return fd;
-    int error=(f->open_flags&FOPEN_DIRECT_IO) ? 0
-        : md_fuse_snapshot_store(f->view,f->node,&p->attr,p->changes,fd);
-    if (error) { close(fd); return error; }
-    return mapping_publish(p,fd);
+    return md_fuse_snapshot_commit(f->view,f->node,&p->attr,p->changes,p->use,fd);
 }
 static void mapping_destroy(struct md_control_pending *base) {
     struct file_mapping *p=(void *)base;
@@ -428,7 +413,8 @@ static long file_mapping(void *context,const struct md_control_actor *actor,unsi
     p->base=(struct md_control_pending){.resume=mapping_resume,.dispose=mapping_destroy,
         .deadline=INT64_MAX,.retry_preparation=1};
     p->file=file_retain(f); p->identity=md_identity_copy(actor->identity);
-    p->shared=type!=MAP_PRIVATE;
+    p->use=type!=MAP_PRIVATE ? MD_FUSE_SHARED :
+        (f->open_flags&FOPEN_DIRECT_IO) ? MD_FUSE_UNCACHED : MD_FUSE_IMMUTABLE;
     pthread_mutex_lock(&f->view->lock); p->changes=f->node->changes; pthread_mutex_unlock(&f->view->lock);
     p->pid=md_fuse_view_pid(f->view,actor->pid); p->wake=md_resource_wakeup_retain(actor->wakeup);
     struct fuse_getattr_in in={.getattr_flags=FUSE_GETATTR_FH,.fh=f->handle};

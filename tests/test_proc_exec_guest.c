@@ -18,6 +18,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__aarch64__) && !defined(SYS_fchmodat2)
+#define SYS_fchmodat2 452
+#endif
+
 extern char **environ;
 static int exec_shared_child(void *context) {
     execve("/proc/self/exe",context,environ);
@@ -77,6 +81,7 @@ static void image_links(const char *proc,pid_t process,int extended) {
                     (unsigned long long)source.st_dev,(unsigned long long)source.st_ino);
             assert(!error && S_ISLNK(retained.st_mode)
                 && retained.st_dev==source.st_dev && retained.st_ino==source.st_ino);
+            assert(fcntl(leaf,F_GETFL)==(O_PATH|O_NOFOLLOW) && fcntl(leaf,F_GETFD)==FD_CLOEXEC);
             assert(readlinkat(leaf,"",copy,sizeof(copy))==size && !memcmp(copy,text,(size_t)size));
             close(leaf);
             errno=0;
@@ -101,6 +106,17 @@ static void image_links(const char *proc,pid_t process,int extended) {
 }
 static void image_metadata(const char *proc) {
     image_links(proc,getpid(),1);
+    const char *suffixes[]={"","/","/comm"};
+    for (unsigned i=0;i<sizeof(suffixes)/sizeof(*suffixes);++i) {
+        char path[256];
+        snprintf(path,sizeof(path),"%s/%d%s",proc,getpid(),suffixes[i]);
+        struct open_how how={.flags=O_PATH|O_CLOEXEC,.resolve=RESOLVE_NO_SYMLINKS};
+        int fd=syscall(SYS_openat2,AT_FDCWD,path,&how,sizeof(how));
+        int status=fd<0 ? -errno : fcntl(fd,F_GETFL);
+        if (status!=O_PATH) fprintf(stderr,"proc path %s status=%#x expected O_PATH\n",path,status);
+        assert(status==O_PATH && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+        assert(!close(fd));
+    }
     const char *regular[]={"cmdline","auxv","mountinfo","comm"};
     for (unsigned i=0;i<sizeof(regular)/sizeof(*regular);++i) {
         char path[256],bytes[64];
@@ -128,9 +144,12 @@ static void image_metadata(const char *proc) {
             errno=0; assert(read(fd,bytes,sizeof(bytes))==-1 && errno==EBADF); close(fd);
             struct open_how how={.flags=O_PATH|O_CLOEXEC,.resolve=RESOLVE_NO_SYMLINKS};
             fd=syscall(SYS_openat2,AT_FDCWD,path,&how,sizeof(how)); assert(fd>=0);
+            assert(fcntl(fd,F_GETFL)==O_PATH && fcntl(fd,F_GETFD)==FD_CLOEXEC);
             assert(!fstat(fd,&opened) && opened.st_ino==st.st_ino); close(fd);
             how.flags=O_RDONLY|O_CLOEXEC;
             fd=syscall(SYS_openat2,AT_FDCWD,path,&how,sizeof(how)); assert(fd>=0);
+            int status=fcntl(fd,F_GETFL);
+            assert(status>=0 && !(status&(O_ACCMODE|O_NOFOLLOW|O_DIRECTORY|O_PATH)));
             assert(read(fd,bytes,sizeof(bytes))>0); close(fd);
             errno=0;
             ssize_t n=readlink(path,bytes,sizeof(bytes));
@@ -217,6 +236,33 @@ static void execute(const char *path,int base,int protected) {
     assert(waitpid(child,&status,0)==child);
     assert(WIFEXITED(status) && WEXITSTATUS(status)==37);
 }
+static void proc_link_mode(const char *proc,const char *directory,int expected) {
+    char file[256],alias[256];
+    snprintf(file,sizeof(file),"%s/proc-mode",directory);
+    int fd=open(file,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    assert(fd>=0 && !fchmod(fd,0600));
+    for (unsigned i=0;i<2;++i) {
+        if (i) snprintf(alias,sizeof(alias),"%s/%d/fd/%d",proc,getpid(),fd);
+        else snprintf(alias,sizeof(alias),"%s/self/fd/%d",proc,fd);
+        errno=0;
+        long result=syscall(SYS_fchmodat2,AT_FDCWD,alias,0640,AT_SYMLINK_NOFOLLOW);
+        int error=errno;
+        struct stat st; assert(!fstat(fd,&st));
+        if (result!=-1 || error!=expected || (st.st_mode&0777)!=0600)
+            fprintf(stderr,"proc link chmod %s result=%ld error=%d target=%o\n",alias,result,error,st.st_mode);
+        assert(result==-1 && error==expected && (st.st_mode&0777)==0600);
+        int pin=open(alias,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+        assert(pin>=0 && !fstat(pin,&st) && S_ISLNK(st.st_mode));
+        errno=0;
+        result=syscall(SYS_fchmodat2,pin,"",0640,AT_EMPTY_PATH);
+        error=errno;
+        if (result!=-1 || error!=expected)
+            fprintf(stderr,"proc link FD chmod %s result=%ld error=%d\n",alias,result,error);
+        assert(result==-1 && error==expected && !fstat(fd,&st) && (st.st_mode&0777)==0600);
+        assert(!close(pin));
+    }
+    assert(!close(fd) && !unlink(file));
+}
 static void exercise(const char *proc,const char *directory,int native) {
     int root=open("/",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(root>=0);
     for (unsigned scope=0;scope<2;++scope) {
@@ -236,6 +282,7 @@ static void exercise(const char *proc,const char *directory,int native) {
     }
     close(root);
     puts("PASS scoped proc root opens retain mount-crossing policy");
+    if (!native) proc_link_mode(proc,directory,EOPNOTSUPP);
     image_metadata(proc);
     signal_wait_metadata(proc);
     char path[256],alias[256];
@@ -371,6 +418,8 @@ int test_proc_exec_guest(int argc, char **argv) {
             assert(!mkdir(proc,0700));
             assert(!mount("proc",proc,"proc",MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL));
             exercise(proc,argv[3],0);
+            assert(!mount(NULL,proc,NULL,MS_BIND|MS_REMOUNT|MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL));
+            proc_link_mode(proc,argv[3],EROFS);
             assert(!umount(proc) && !rmdir(proc)); _exit(0);
         }
         int status=0; assert(waitpid(child,&status,0)==child && !status);

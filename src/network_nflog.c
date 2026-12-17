@@ -7,6 +7,10 @@
 
 /* Log subscriptions belong to the control socket. No worker, timer, Android
  * netfilter socket or observer on ordinary application IO is needed. */
+static struct md_network_log_subscription *subscription(struct md_network_listener *s,unsigned group) {
+    for (unsigned i=0;i<s->log_count;++i) if (s->logs[i].group==group) return &s->logs[i];
+    return NULL;
+}
 long md_network_nflog(struct md_network_namespace *n,const struct md_identity *identity,const void *data,size_t size,
         uint32_t port,int capped,void *reply,size_t capacity,const struct md_network_publication *publication) {
     const struct nlmsghdr *h=data;
@@ -47,19 +51,19 @@ long md_network_nflog(struct md_network_namespace *n,const struct md_identity *i
         uint64_t value; error=number(&a[k],&value,0);
     }
     struct md_network_listener *self=NULL,*owner=NULL;
-    unsigned slot=16,owned=16;
+    struct md_network_log_subscription *entry=NULL;
     if (!error) {
         for (struct md_network_listener *s=n->listeners;s;s=s->next) if (s->protocol==NETLINK_NETFILTER) {
             if (s->port==port) self=s;
-            for (unsigned k=0;k<16;++k) if (s->logs[k]==group+1) { owner=s; owned=k; }
+            if (!owner && (entry=subscription(s,group))) owner=s;
+            if (self && owner) break;
         }
         if (!self) error=-ENOENT;
-        else for (unsigned k=0;k<16;++k) if (!self->logs[k]) { slot=k; break; }
     }
     if (!error) switch (command) {
     case NFULNL_CFG_CMD_BIND:
         if (owner) error=-EBUSY;
-        else if (slot==16) error=-ENOSPC;
+        else if (self->log_count==sizeof(self->logs)/sizeof(*self->logs)) error=-ENOSPC;
         break;
     case NFULNL_CFG_CMD_UNBIND:
         if (!owner) error=-ENOENT;
@@ -75,20 +79,23 @@ long md_network_nflog(struct md_network_namespace *n,const struct md_identity *i
     int encoded=md_network_message_done(&out,h,port,error,0,capped);
     long result=encoded ? encoded : publication && out.size ? publication->publish(publication->context,out.data,out.size) : (long)out.size;
     if (!error && result>=0) {
-        if (command==NFULNL_CFG_CMD_BIND) { self->logs[slot]=group+1; owned=slot; }
-        else if (command==NFULNL_CFG_CMD_UNBIND) { self->logs[owned]=0; self->log_metadata&=~(1U<<owned); }
-        if (metadata>=0 && owned<16 && command!=NFULNL_CFG_CMD_UNBIND) {
-            self->log_metadata&=~(1U<<owned);
-            if (metadata) self->log_metadata|=1U<<owned;
-        }
+        if (command==NFULNL_CFG_CMD_BIND)
+            self->logs[self->log_count++]=(struct md_network_log_subscription){.group=group,.metadata=metadata>0};
+        else if (command==NFULNL_CFG_CMD_UNBIND)
+            *entry=self->logs[--self->log_count];
+        else if (command==NFULNL_CFG_CMD_NONE && metadata>=0)
+            entry->metadata=metadata;
     }
     pthread_mutex_unlock(&n->fabric->lock); return result;
 }
 void md_network_nflog_emit(struct md_network_namespace *n,const struct md_filter_packet *p,const struct md_filter_log *log) {
-    struct md_network_listener *owner=NULL;
-    for (struct md_network_listener *s=n->listeners;s && !owner;s=s->next)
-        if (s->protocol==NETLINK_NETFILTER) for (unsigned k=0;k<16;++k)
-            if (s->logs[k]==log->group+1 && (s->log_metadata&(1U<<k))) { owner=s; break; }
+    struct md_network_listener *owner=n->listeners;
+    for (;owner;owner=owner->next) {
+        struct md_network_log_subscription *entry=subscription(owner,log->group);
+        if (!entry) continue;
+        if (!entry->metadata) return;
+        break;
+    }
     if (!owner) return;
     unsigned char bytes[256];
     struct md_network_message out={.data=bytes,.capacity=sizeof(bytes)};
@@ -101,5 +108,5 @@ void md_network_nflog_emit(struct md_network_namespace *n,const struct md_filter
     const unsigned types[]={NFULA_MARK,NFULA_IFINDEX_INDEV,NFULA_IFINDEX_OUTDEV};
     const uint32_t values[]={htonl(p->mark),htonl(p->input),htonl(p->output)};
     for (unsigned i=0;!error && i<3;++i) error=md_network_message_attribute(&out,types[i],values+i,4);
-    if (!error) md_network_listener_deliver(owner,out.data,out.size);
+    if (!error) md_network_listener_deliver(owner,NULL,out.data,out.size);
 }

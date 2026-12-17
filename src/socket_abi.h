@@ -5,6 +5,9 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
+/* Maximum application descriptors across all SCM_RIGHTS in one message. */
+enum { MD_FD_RECEIPT_MAX=253 };
+
 /* AArch64 syscall buffers, not libc's narrower POSIX length fields. These
  * layouts also describe messages injected into a guest by a task helper. */
 struct md_msghdr {
@@ -18,6 +21,9 @@ struct md_msghdr {
     uint32_t reserved1;
 };
 struct md_mmsghdr { struct md_msghdr msg_hdr; uint32_t msg_len, reserved; };
+static inline int md_socket_invalid_name(const struct md_msghdr *m) {
+    return m->msg_name && (int32_t)m->msg_namelen<0;
+}
 struct md_cmsghdr { uint64_t cmsg_len; int32_t cmsg_level, cmsg_type; };
 _Static_assert(sizeof(struct md_msghdr)==56, "AArch64 msghdr size");
 _Static_assert(offsetof(struct md_msghdr,msg_iovlen)==24, "AArch64 vector count offset");

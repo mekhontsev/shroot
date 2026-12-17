@@ -7,6 +7,7 @@ Services bind loopback, use private instances and leave no running processes.
 """
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
@@ -73,7 +74,7 @@ class Server:
 
     def completed(self, expected=0, timeout=30):
         # EVENT_WAIT: supervised command completion; timeout is a test failure.
-        self.process.join(timeout)
+        self.process.join(self.suite.wall_timeout(timeout))
         assert not self.process.is_alive(), 'server did not exit after shutdown'
         assert self.error is None, self.error
         assert self.result['exitCode'] == expected, self.result
@@ -90,9 +91,11 @@ class Server:
                 self.executor.execute(shlex.join(['rmdir', self.executor.root]))
         finally:
             self.executor.close()
-            self.suite.report['servers'].append({'command': self.command, 'log': ''.join(self.log),
+            output = ''.join(self.log)
+            self.suite.report['servers'].append({'command': self.command, 'log': output,
                                                 'result': self.result, 'error': self.error})
-        self.suite.kernel_profile.observe(''.join(self.log), required=True)
+        self.suite.record_entry(output)
+        self.suite.kernel_profile.observe(output, required=True)
 
 
 def add_machine_entry_argument(parser):
@@ -196,9 +199,21 @@ class Suite(FixtureWatchdog):
         # inspection by an APK which may carry an older schema revision.
         self.command(self.image_command('prepare', store), quiet=True)
         info = json.loads(self.command(self.image_command('inspect', store), quiet=True))
-        info.update(name=name, store=store, launches=[json.loads(line) for line in
-                    self.command(self.image_command('launches', store), quiet=True).splitlines() if line])
+        info.update(name=name, store=store, launches=self.launches(store))
         return info
+
+    def launches(self, store):
+        records = self.command(self.image_command('launches', store), quiet=True)
+        return [json.loads(line) for line in records.splitlines() if line.strip()]
+
+    def fixture_launch(self, store, label):
+        """A missing fixture may have exited; an ambiguous label is never a target."""
+        if not label:
+            raise ValueError('Missing fixture label')
+        owned = [item for item in self.launches(store) if item['label'] == label]
+        if len(owned) > 1:
+            raise AssertionError(f'Ambiguous fixture label: {owned}')
+        return owned[0] if owned else None
 
     @property
     def client(self):
@@ -292,6 +307,56 @@ class Suite(FixtureWatchdog):
     def guest(self, store, *options):
         return [self.runner, '--store', store, *self.entry_options, *options]
 
+    @contextmanager
+    def guest_directories(self, prefix, path, *others, quiet=False, search_path=False,
+                          mode=None, recursive=False):
+        """Own only directories created by this fixture, under the same guest identity."""
+        command = [*prefix, '--']
+        if search_path:
+            command += ['/bin/sh', '-ec', 'exec "$@"', 'fixture']
+        tools = '' if search_path else '/bin/'
+        create = [*command, tools + 'mkdir']
+        if mode is not None:
+            create += ['-m', format(mode, 'o')]
+        remove = [tools + 'rm', '-rf', '--'] if recursive else [tools + 'rmdir']
+        owned = []
+        primary = None
+        try:
+            for target in (path, *others):
+                self.command([*create, target], quiet=quiet)
+                owned.append(target)
+            yield
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            if owned:
+                try:
+                    self.command([*command, *remove, *reversed(owned)], quiet=quiet)
+                except Exception as cleanup:
+                    self.report.update(passed=False, guestDirectoryFailure=repr(cleanup))
+                    if primary is None:
+                        raise
+                    primary.add_note(f'Guest directory cleanup: {cleanup}')
+
+    @contextmanager
+    def case(self, name):
+        """Record one workload without crediting setup or another case for its entry coverage."""
+        case = {'name': name, 'passed': False}
+        self.report['cases'].append(case)
+        evidence = self.report.get('machineEntry')
+        before = evidence['completed'] if evidence is not None else 0
+        try:
+            yield case
+            if evidence is not None:
+                case['lazyCompleted'] = evidence['completed'] - before
+                if not case['lazyCompleted']:
+                    raise AssertionError('No completed lazy SVC calls in this case')
+            case['passed'] = True
+        except Exception as error:
+            case['error'] = repr(error)
+        print(name, case, flush=True)
+
     def record_entry(self, output):
         evidence = self.report.get('machineEntry')
         if evidence is None:
@@ -305,6 +370,23 @@ class Suite(FixtureWatchdog):
                 record = json.loads(line.removeprefix('SHROOT_ENTRY_ADMISSION '))
                 if record not in evidence.setdefault('admission', []):
                     evidence['admission'].append(record)
+
+    def finish_scratch(self):
+        """Release one-shot staging only. A failed transport may still have live users."""
+        try:
+            if self.executor.mode != 'local':
+                if self.report['passed']:
+                    if self.base != self.executor.root:
+                        raise ValueError('Staging directory does not belong to this executor')
+                    self.command(['rm', '-rf', '--', self.base], quiet=True)
+                    self.report['workspaceRemoved'] = True
+                else:
+                    self.report['workspaceRetained'] = self.base
+        except Exception as error:
+            self.report.update(passed=False, workspaceFailure=repr(error))
+            raise
+        finally:
+            self.finish()
 
     def finish(self):
         coverage_error = None
@@ -854,19 +936,13 @@ def main():
             store = getattr(args, name + '_instance')
             if not layout and not store:
                 continue
-            result = {'name': name, 'passed': False}
-            suite.report['cases'].append(result)
-            try:
+            with suite.case(name):
                 if layout:
                     store = suite.prepare(name, layout)
                 else:
                     info = json.loads(suite.command(suite.image_command('inspect', store), quiet=True))
                     suite.report['images'].append({'name': name, 'instance': store, 'inspection': info})
                 test(suite, store, args.controls)
-                result['passed'] = True
-            except Exception as error:
-                result['error'] = repr(error)
-                print('FAIL', name, repr(error), flush=True)
         suite.report['passed'] = all(item['passed'] for item in suite.report['cases'])
     finally:
         suite.finish()

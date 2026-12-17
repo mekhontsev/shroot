@@ -22,6 +22,7 @@ struct task_action {
     struct md_fd_selector *selected_group;
     void (*complete)(struct thread *,long);
     struct md_fd_order files;
+    const struct md_fd_order *publication;
     pid_t rejected_group, rejected_task;
     int borrowed, remote, synthetic, checkpoint_suspended, abandoned_stop;
     /* The requester closes through its resident journal when available;
@@ -69,10 +70,14 @@ void task_continuation_discard(struct thread *t);
 void task_continuations_progress(void);
 int task_checkpoint_borrow(struct thread *actor,int *owned);
 int selector_has(struct thread *t,unsigned kind,int number);
+int selector_table_has(struct thread *,unsigned kind,int number);
+int selector_defer(struct thread *,unsigned kind,int number);
 /* Admit one missing selector at a time before publishing a typed descriptor.
  * The caller retains its table turn and invokes this again on completion.
  * 0: ready, 1: continuation owns progress, negative: admission failed. */
 int selector_prepare(struct thread *,unsigned required,int number,
+        enum md_task_call_boundary,const struct user_pt_regs *,void (*complete)(struct thread *,long));
+int selector_prepare_publication(struct thread *,const struct md_fd_order *,unsigned required,int number,
         enum md_task_call_boundary,const struct user_pt_regs *,void (*complete)(struct thread *,long));
 int task_parked(const struct thread *t);
 int task_continuation_available(const struct thread *t);
@@ -83,8 +88,19 @@ void task_action_start(struct thread *t);
 void selector_describe_pending(const struct thread *t);
 void pid_filter_begin(struct thread *t,const struct user_pt_regs *continuation,
         void (*complete)(struct thread *,long));
+/* At an owned return, drain deferred table coverage before continuing.
+ * Zero: ready. Otherwise retry owns the continuation or cleanup has begun. */
+int selector_synchronize(struct thread *,enum md_task_call_boundary,long result,
+        void (*retry)(struct thread *,long));
 void selector_resume(struct thread *t,enum phase next,enum md_task_call_boundary boundary);
 void task_action_schedule(void);
+/* Reserve rollback before an FD-producing effect. Release only an unused
+ * reservation or one whose slot has passed to the application. An installed
+ * slot still owned by an operation must go through loan_retire instead. */
+int loan_reserve(struct md_fd_origins *,struct task_action **);
+void loan_release_reserved(struct task_action **);
+int loan_prepare_custody(struct md_fd_origin_update *,struct md_fd_order *,struct task_action **);
+void loan_discard_custody(struct md_fd_origin_update *,struct task_action **);
 void loan_publish(struct task_action *,const struct md_fd_order *,int source,uint64_t notification,
         struct md_fd_origin_update *publish);
 void loan_retire(struct task_action *owner,struct thread *requester,

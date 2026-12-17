@@ -1,5 +1,7 @@
 #include "socket_abi.h"
+#include "socket_control.h"
 #include "fs_buffer.h"
+#include "file_calls.h"
 #include "adapter_buffer.h"
 #include "fs_wire.h"
 #include "interception.h"
@@ -21,7 +23,7 @@ long md_guest_channel_result(unsigned purpose,long result,int capture) {
     return result;
 }
 
-static long admit_channel(unsigned purpose) {
+static long admit_transfer(unsigned purpose) {
     return md_guest_channel_result(purpose,md_guest_buffer_admit(purpose),purpose==MD_FS_BUFFER_EXPORT);
 }
 extern long md_guest_open_anchor(int, const char *, int, unsigned, int);
@@ -54,7 +56,7 @@ long md_adapter_receive_fd(struct md_fs_buffer_frame *frame, unsigned flags, uns
     receipt->vector=(struct iovec){&frame->receive.token,sizeof(frame->receive.token)};
     long result=check_channels(frame,md_guest_buffer_control(begin,0,0));
     if (!result && frame->receive.number<0) {
-        result=admit_channel(MD_FS_BUFFER_IMPORT);
+        result=admit_transfer(MD_FS_BUFFER_IMPORT);
         if (result>=0) result=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_READY,0,0);
         else if (result==-EMFILE) {
             long error=md_fd_filter_before_allocation(frame->reply.result.selectors);
@@ -73,20 +75,19 @@ static long receive_result(struct md_fs_buffer_frame *frame, const struct md_fs_
     out->result=frame->reply.result;
     const void *data=md_fs_operation_value(q->operation) ? (const void *)frame->value : frame->reply.data;
     size_t capacity=md_fs_operation_value(q->operation) ? sizeof(frame->value) : sizeof(out->data);
-    if (out->result.size<=sizeof(out->data))
-        memcpy(out->data,data,out->result.size);
     unsigned transfer=frame->transfer;
     unsigned descriptors=transfer!=MD_FS_BUFFER_NO_FD;
     if (out->delivery!=MD_FS_REPLIED || out->result.fd!=-1 || out->result.open_completion.kind
             || transfer>MD_FS_BUFFER_CHECKED_ADDFD
+            || (q->on_pin && descriptors && transfer!=MD_FS_BUFFER_ANCHOR)
             || !md_fs_result_valid(q,&out->result,data,capacity,descriptors)) result=-EPROTO;
     else if (transfer==MD_FS_BUFFER_TASK_PATH) {
         if (q->operation!=MD_FS_TASK_PATH || frame->source[sizeof(frame->source)-1]
                 || !md_prefix(frame->source,"/proc/")) result=-EPROTO;
-        else if (q->mode==MD_FS_TASK_CHDIR) out->result.error=(int)RAW1(chdir,frame->source);
-        else if (q->mode==MD_FS_TASK_FCHDIR) {
+        else if (md_fs_task_directory(q->mode)) {
             long changed=RAW1(chdir,frame->source);
-            long completed=md_guest_buffer_control(MD_FS_BUFFER_TASK_DONE,(unsigned long)changed,0);
+            long completed=q->mode==MD_FS_TASK_FCHDIR
+                ? md_guest_buffer_control(MD_FS_BUFFER_TASK_DONE,(unsigned long)changed,0) : 0;
             out->result.error=(int)(completed ? completed : changed);
         }
         else if (q->mode==MD_FS_TASK_TRUNCATE) out->result.error=(int)RAW2(truncate,frame->source,q->offset);
@@ -109,7 +110,11 @@ static long receive_result(struct md_fs_buffer_frame *frame, const struct md_fs_
         else if (transfer==MD_FS_BUFFER_ANCHOR
                 && (!(frame->source_flags&O_PATH)
                     || (frame->source_flags&~(O_PATH|O_CLOEXEC|O_DIRECTORY|O_NOFOLLOW)))) result=-EPROTO;
-        else {
+        else if (q->on_pin) {
+            if (transfer!=MD_FS_BUFFER_ANCHOR || frame->source_verify || q->operation!=MD_FS_SOCKET_ADDRESS)
+                result=-EPROTO;
+            else q->on_pin->use(q->on_pin->context,frame->source);
+        } else {
             long fd=md_open_pinned_path(frame->source,frame->source_flags,open_anchor,NULL);
             if (fd>=0 && frame->source_verify) {
                 struct stat st;
@@ -125,22 +130,18 @@ static long receive_result(struct md_fs_buffer_frame *frame, const struct md_fs_
         result=md_fd_filter_arm_mask(out->result.selectors,out->result.fd);
         if (result) { RAW1(close,out->result.fd); out->result.fd=-1; }
     }
-    if ((q->operation==MD_FS_WATCH_READ || q->operation==MD_FS_GETDENTS)
-            && !out->result.error && !out->result.host_path) {
-        int copied=result ? (int)result : deliver ? deliver(context,out->data,out->result.size) : 0;
-        long committed=md_guest_buffer_control(MD_FS_BUFFER_ACK,(unsigned long)(long)copied,0);
+    if (!result && !out->result.error && (out->result.size || deliver))
+        result=md_fs_deliver_payload(out,data,deliver,context);
+    if (md_fs_operation_receipt(q->operation) && !out->result.error && !out->result.host_path) {
+        long committed=md_guest_buffer_control(MD_FS_BUFFER_ACK,(unsigned long)result,0);
         if (committed) out->delivery=MD_FS_UNCONFIRMED;
-        result=copied ? copied : committed;
-    }
-    if (!result && !out->result.error && !out->result.host_path && md_fs_operation_value(q->operation)) {
-        if (deliver) result=deliver(context,data,out->result.size);
-        else if (out->result.size>sizeof(out->data)) result=-EOVERFLOW;
+        if (!result) result=committed;
     }
     return result;
 }
 long md_guest_buffer_result(unsigned flags,unsigned mode,struct md_fs_buffer_frame *frame) {
     struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},.flags=flags,.mode=mode};
-    struct md_fs_response out={0};
+    struct md_fs_response out;
     long result=receive_result(frame,&q,&out,NULL,NULL);
     if (result) return result;
     if (out.result.error) return out.result.error;
@@ -172,7 +173,7 @@ static long exchange(const struct md_fs_request *q, struct md_fs_response *out,
         }
         frame->input.object[i][0]=0;
         if (q->object[i]) {
-            if (!md_fs_object_id_valid(q->object[i])) { result=-EINVAL; break; }
+            if (!md_hex_id(q->object[i])) { result=-EINVAL; break; }
             memcpy(frame->input.object[i],q->object[i],33);
         }
         if (!q->path[i]) continue;
@@ -199,7 +200,7 @@ static long exchange(const struct md_fs_request *q, struct md_fs_response *out,
              * numeric operand of the original request. */
             for (unsigned i=0;i<2;++i)
                 if (mask&(1U<<i)) rights.fd[rights.count++]=frame->input.base[i];
-            if (fd<0) fd=admit_channel(MD_FS_BUFFER_EXPORT);
+            if (fd<0) fd=admit_transfer(MD_FS_BUFFER_EXPORT);
             sent=fd<0 ? fd : md_fs_send((int)fd,&request,sizeof(request),&rights);
             if (sent>=0) sent=sent==sizeof(request) ? 0 : -EIO;
         }
@@ -210,19 +211,15 @@ static long exchange(const struct md_fs_request *q, struct md_fs_response *out,
     long released=prepared ? 0 : md_adapter_buffer_release();
     return result ? result : released;
 }
-long md_fs_buffer_proc_link(int process, void *out, size_t capacity) {
-    if (process<=0 || !capacity) return -EINVAL;
+long md_fs_buffer_proc_link(int process, void *out, int capacity) {
+    if (process<=0 || capacity<=0) return -EINVAL;
     long address=md_adapter_buffer_take();
     if (address<0) return address;
     struct md_fs_buffer_frame *frame=(void *)address;
     long result=md_guest_buffer_control(MD_FS_BUFFER_PROC_LINK,(unsigned)process,0);
     if (result>=0) {
         if (result>=PATH_MAX || (size_t)result>=sizeof(frame->reply.data)) result=-EPROTO;
-        else {
-            size_t count=(size_t)result<capacity ? (size_t)result : capacity;
-            long error=md_write_memory(out,frame->reply.data,count);
-            result=error<0 ? error : (long)count;
-        }
+        else result=md_file_link_result(out,capacity,frame->reply.data,(size_t)result);
     }
     long released=md_adapter_buffer_release();
     return result<0 ? result : released ? released : result;
@@ -241,7 +238,7 @@ long md_fs_buffer_snapshot(unsigned flags, long (*produce)(void *, void *, size_
         frame->snapshot.size=(size_t)size;
         result=md_guest_buffer_control(MD_FS_BUFFER_SNAPSHOT_APPEND,0,0);
     }
-    struct md_fs_response out={0};
+    struct md_fs_response out;
     if (!result) result=md_guest_buffer_control(MD_FS_BUFFER_SNAPSHOT_FINISH,0,0);
     if (!result) {
         struct md_fs_request q={.operation=MD_FS_TEMPORARY,.directory={-1,-1},.flags=flags};
@@ -256,36 +253,98 @@ long md_fs_buffer_call(const struct md_fs_request *q, struct md_fs_response *out
     if (!md_fs_buffer_accepts(q)) return -EINVAL;
     return exchange(q,out,deliver,context,MD_FS_BUFFER_CALL,NULL,0);
 }
-long md_fs_buffer_inspect(const int *indices, unsigned count, struct md_received_message *out) {
-    if (!count || count>253) return -EINVAL;
+static long rights_frame(struct md_rights_output *out) {
+    if (out->frame) return 0;
     long address=md_adapter_buffer_take();
     if (address<0) return address;
-    struct md_fs_buffer_frame *frame=(void *)address;
-    frame->rights.count=count; memcpy(frame->rights.index,indices,count*sizeof(int));
-    long result=md_guest_buffer_control(MD_FS_BUFFER_RECEIVED_INSPECT,0,0);
-    if (!result) memcpy(out,&frame->received_message,sizeof(*out));
-    long released=md_adapter_buffer_release();
-    return result ? result : released;
+    out->frame=(void *)address;
+    return 0;
 }
+long md_fs_buffer_inspect(const int *indices, unsigned count, struct md_received_message *plan,
+        struct md_rights_output *out) {
+    if (!count || count>MD_FD_RECEIPT_MAX) return -EINVAL;
+    long result=rights_frame(out);
+    if (result) return result;
+    struct md_fs_buffer_frame *frame=out->frame;
+    frame->rights.count=count; memcpy(frame->rights.index,indices,count*sizeof(int));
+    result=md_guest_buffer_control(MD_FS_BUFFER_RECEIVED_INSPECT,0,0);
+    if (result) return result;
+    /* A second control record may outlive this frame. Snapshot the used
+     * ranges only, before handing it to the first publication. */
+    unsigned n=frame->received_message.count;
+    if (n>MD_RECEIVED_ENTRIES) return -EPROTO;
+    plan->count=n;
+    memcpy(plan->first,frame->received_message.first,(count+1)*sizeof(*plan->first));
+    memcpy(plan->entries,frame->received_message.entries,n*sizeof(*plan->entries));
+    if (plan->first[0] || plan->first[count]!=n) return -EPROTO;
+    for (unsigned i=0;i<count;++i)
+        if (plan->first[i]>plan->first[i+1]) return -EPROTO;
+    return 0;
+}
+static long receive_rights(struct md_fs_buffer_frame *frame, struct md_msghdr *message, unsigned flags) {
+    flags&=MSG_CMSG_CLOEXEC;
+    if (frame->receive.number>=0)
+        return RAW3(recvmsg,frame->receive.number,message,MSG_DONTWAIT|flags);
+    frame->receive.control=(uintptr_t)message->msg_control;
+    frame->receive.capacity=message->msg_controllen;
+    frame->receive.flags=flags;
+    long result=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_READY,0,0);
+    if (result<0) return result;
+    message->msg_controllen=frame->receive.capacity;
+    message->msg_flags=frame->receive.flags;
+    return 0;
+}
+/* The descriptor words commit before the header, and
+ * only a complete header advances the control cursor. */
+static long write_rights(void *control,size_t capacity,int *numbers,unsigned count,size_t *used) {
+    size_t bytes=count*sizeof(int);
+    struct md_cmsghdr h={.cmsg_len=MD_CMSG_LEN(bytes),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
+    char *start=control;
+    *used=0;
+    long error=md_write_memory(start+MD_CMSG_LEN(0),numbers,bytes);
+    if (error) return error;
+    if (!md_write_memory(start+offsetof(struct md_cmsghdr,cmsg_level),&h.cmsg_level,sizeof(h.cmsg_level))
+            && !md_write_memory(start+offsetof(struct md_cmsghdr,cmsg_type),&h.cmsg_type,sizeof(h.cmsg_type))
+            && !md_write_memory(start,&h.cmsg_len,sizeof(h.cmsg_len))) {
+        size_t space=MD_CMSG_SPACE(bytes);
+        *used=space<capacity ? space : capacity;
+    }
+    return 0;
+}
+
+static long publish_one(void *control,size_t capacity,int *out_flags,size_t *used) {
+    long installed=admit_transfer(MD_FS_BUFFER_RIGHT_INSTALL);
+    if (installed<0) return installed;
+    int number=(int)installed;
+    /* The table turn excludes reuse until RIGHTS_DONE. Before the word
+     * reaches the caller this exact installation is ours to retire. A
+     * later header fault does not retract a published descriptor. */
+    long error=write_rights(control,capacity,&number,1,used);
+    if (!error) return 0;
+    long closed=RAW1(close,number);
+    if (closed<0) return closed;
+    if (error!=-EFAULT) return error;
+    *out_flags|=MSG_CTRUNC;
+    return 0;
+}
+
 static long publish_mapped(struct md_fs_buffer_frame *frame, unsigned count, const unsigned char *selectors,
         void *control, size_t capacity, unsigned flags, int *out_flags, size_t *used) {
     struct md_fd_receipt *receipt=(void *)frame->receipt;
-    size_t fit=capacity>MD_CMSG_LEN(0) ? (capacity-MD_CMSG_LEN(0))/sizeof(int) : 0;
     unsigned writable=0;
     int numbers[MD_FD_RECEIPT_MAX];
-    unsigned candidate=fit<count ? (unsigned)fit : count;
     void *words=(char *)control+MD_CMSG_LEN(0);
     /* Match static partial-control faults without changing unused output. The
      * shared receipt, never preflight bytes, owns the installed prefix even if
      * another thread remaps the destination or the caller dies during copying. */
-    if (!md_write_memory(words,words,candidate*sizeof(int))) writable=candidate;
-    while (writable<candidate) {
+    if (!md_write_memory(words,words,count*sizeof(int))) writable=count;
+    while (writable<count) {
         void *slot=(char *)control+MD_CMSG_LEN(0)+writable*sizeof(int);
         if (md_write_memory(slot,slot,sizeof(int))) break;
         ++writable;
     }
     receipt->message.msg_controllen=writable ? MD_CMSG_LEN(writable*sizeof(int)) : 0;
-    long received=RAW3(recvmsg,frame->receive.number,&receipt->message,MSG_DONTWAIT|(flags&MSG_CMSG_CLOEXEC));
+    long received=receive_rights(frame,&receipt->message,flags);
     if (received<0) return received;
     int delivered=md_fd_receipt_read(receipt,count,numbers);
     if (delivered<0) return delivered;
@@ -294,20 +353,22 @@ static long publish_mapped(struct md_fs_buffer_frame *frame, unsigned count, con
         if (selectors[i]) error=md_fd_filter_arm_mask(selectors[i],numbers[i]);
     *used=0;
     if (delivered && !error) {
-        struct md_cmsghdr h={.cmsg_len=MD_CMSG_LEN((unsigned)delivered*sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
-        if (!md_write_memory((char *)control+MD_CMSG_LEN(0),numbers,(unsigned)delivered*sizeof(int))
-                && !md_write_memory((char *)control+offsetof(struct md_cmsghdr,cmsg_level),&h.cmsg_level,sizeof(h.cmsg_level))
-                && !md_write_memory((char *)control+offsetof(struct md_cmsghdr,cmsg_type),&h.cmsg_type,sizeof(h.cmsg_type))
-                && !md_write_memory(control,&h.cmsg_len,sizeof(h.cmsg_len))) {
-            size_t n=MD_CMSG_SPACE((unsigned)delivered*sizeof(int)); *used=n<capacity ? n : capacity;
-        }
+        error=write_rights(control,capacity,numbers,(unsigned)delivered,used);
+        if (error==-EFAULT) error=0; /* Already installed in the kernel receipt. */
     }
     if ((unsigned)delivered<count) *out_flags|=MSG_CTRUNC;
     return error ? error : received;
 }
-long md_fs_buffer_publish(enum md_received_source source, const int *indices, const unsigned char *selectors, unsigned count, void *control, size_t capacity,
-        unsigned flags, int *out_flags, size_t *used) {
-    if (!count || count>253) return -EINVAL;
+long md_fs_buffer_publish(enum md_received_source source, const int *indices, const unsigned char *selectors,
+        unsigned count, struct md_rights_output *out) {
+    if (!count || count>MD_FD_RECEIPT_MAX) return -EINVAL;
+    size_t capacity=out->capacity-out->used;
+    /* Only offer the visible prefix. Unpublished rights stay in receive
+     * custody; they need no channel capacity, slot selectors or receipt. */
+    unsigned fit=md_socket_control_capacity(capacity);
+    if (count>fit) { *out->out_flags|=MSG_CTRUNC; count=fit; }
+    if (!count) return 0;
+    void *control=(char *)out->control+out->used;
     int has_selectors=0;
     for (unsigned i=0;i<count;++i) has_selectors|=selectors[i];
     unsigned requirements=(unsigned)has_selectors;
@@ -316,21 +377,20 @@ long md_fs_buffer_publish(enum md_received_source source, const int *indices, co
         if (ready<0) return ready;
         if (ready) has_selectors=0;
     }
-    long address=md_adapter_buffer_take();
-    if (address<0) return address;
-    struct md_fs_buffer_frame *frame=(void *)address;
+    long acquired=rights_frame(out);
+    if (acquired) return acquired;
+    struct md_fs_buffer_frame *frame=out->frame;
     frame->rights.count=count; frame->rights.source=source;
     memcpy(frame->rights.index,indices,count*sizeof(int));
     frame->receive.token=0; frame->receive.number=-1; frame->receive.mapped=0;
+    frame->receive.flags=out->flags;
     struct md_fd_receipt *receipt=(void *)frame->receipt;
     long initialized=md_fd_receipt_reset(receipt,count);
-    if (initialized) { md_adapter_buffer_release(); return initialized; }
+    if (initialized) return initialized;
     receipt->vector=(struct iovec){&frame->receive.token,sizeof(frame->receive.token)};
     long result=check_channels(frame,md_guest_buffer_control(MD_FS_BUFFER_RECEIVED_RIGHTS,0,0));
-    if (!result && frame->receive.number<0) {
-        result=admit_channel(MD_FS_BUFFER_IMPORT);
-        if (result>=0) result=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_READY,0,0);
-    }
+    int single=result==MD_FS_BUFFER_RIGHT_INSTALL;
+    if (single) result=0;
     /* Prepared sandbox filters need neither a limit query nor a free-slot
      * scan. Otherwise the table turn spans selector preparation and kernel
      * copy; only descriptors that can fit are armed, never speculative FDs. */
@@ -338,9 +398,8 @@ long md_fs_buffer_publish(enum md_received_source source, const int *indices, co
     if (!result && has_selectors) {
         struct rlimit limit;
         result=RAW4(prlimit64,0,RLIMIT_NOFILE,NULL,&limit);
-        size_t fit=capacity>MD_CMSG_LEN(0) ? (capacity-MD_CMSG_LEN(0))/sizeof(int) : 0;
         unsigned next=0;
-        for (unsigned fd=0;!result && next<count && next<fit && fd<limit.rlim_cur && fd<INT_MAX;++fd) {
+        for (unsigned fd=0;!result && next<count && fd<limit.rlim_cur && fd<INT_MAX;++fd) {
             long occupied=RAW2(fcntl,fd,F_GETFD);
             if (occupied==-EBADF) {
                 if (selectors[next]) result=md_fd_filter_arm_mask(selectors[next],(int)fd);
@@ -350,14 +409,19 @@ long md_fs_buffer_publish(enum md_received_source source, const int *indices, co
     }
     struct iovec vector={&frame->receive.token,sizeof(frame->receive.token)};
     struct md_msghdr message={.msg_iov=&vector,.msg_iovlen=1,.msg_control=control,.msg_controllen=capacity};
-    if (!result) result=frame->receive.mapped
-        ? publish_mapped(frame,count,selectors,control,capacity,flags,out_flags,used)
-        : RAW3(recvmsg,frame->receive.number,&message,MSG_DONTWAIT|(flags&MSG_CMSG_CLOEXEC));
-    long finished=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_DONE,(unsigned long)result,0);
-    if (result>=0 && !finished && !frame->receive.mapped) { *used=message.msg_controllen; *out_flags|=message.msg_flags&MSG_CTRUNC; }
-    else if (result==-EMFILE) { *used=0; *out_flags|=MSG_CTRUNC; finished=0; }
-    long released=md_adapter_buffer_release();
-    return finished ? finished : released;
+    size_t delivered=0;
+    int mapped=frame->receive.mapped;
+    if (!result) result=single ? publish_one(control,capacity,out->out_flags,&delivered)
+        : mapped
+        ? publish_mapped(frame,count,selectors,control,capacity,out->flags,out->out_flags,&delivered)
+        : receive_rights(frame,&message,out->flags);
+    out->frame=NULL;
+    long finished=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_DONE,(unsigned long)result,MD_BUFFER_RELEASE);
+    if (result>=0 && !finished) {
+        if (single || mapped) out->used+=delivered;
+        else { out->used+=message.msg_controllen; *out->out_flags|=message.msg_flags&MSG_CTRUNC; }
+    } else if (result==-EMFILE && finished==-EMFILE) { *out->out_flags|=MSG_CTRUNC; finished=0; }
+    return finished;
 }
 long md_fs_buffer_exec_prepare(const struct md_fs_request *q, struct md_command_recipe *recipe,
         unsigned long prepared) {

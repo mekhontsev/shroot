@@ -19,12 +19,12 @@ struct direct_path { struct direct_path *next; struct md_network_flow_path path;
 struct md_network_endpoint {
     struct md_fd_object object;
     struct md_network_namespace *space;
-    struct md_network_endpoint *next;
+    struct md_network_endpoint *next, **previous;
     int type, protocol, bound, fixed_port, connected, accepted, v6only, local_carrier;
     int reuse_address, reuse_port, priority, nodelay;
     unsigned family;
     int published, publication_requested, listening, backlog;
-    unsigned device;
+    struct md_network_device device;
     uint32_t mark;
     struct md_ip_address source, binding;
     struct md_inet_address local, native, peer;
@@ -37,29 +37,52 @@ struct md_network_endpoint {
     struct md_network_connection *connection;
 };
 static void endpoint_changed(struct md_network_endpoint *e) {
-    if (e->type==SOCK_DGRAM) ++e->space->fabric->endpoint_generation;
+    if (e->type==SOCK_DGRAM && e->bound) ++e->space->fabric->endpoint_generation;
+}
+static void unlink_endpoint(struct md_network_endpoint *e) {
+    *e->previous=e->next;
+    if (e->next) e->next->previous=e->previous;
+}
+/* Newest bind wins among otherwise equivalent address-reuse candidates.
+ * The namespace's own UDP services first enter this list at successful bind. */
+static void move_to_front(struct md_network_endpoint *e) {
+    struct md_network_endpoint **head=&e->space->fabric->endpoints;
+    if (*head==e) return;
+    if (e->previous) unlink_endpoint(e);
+    e->previous=head; e->next=*head;
+    if (e->next) e->next->previous=&e->next;
+    *head=e;
+}
+static void attach_guest(struct md_network_endpoint *e) {
+    md_network_namespace_retain(e->space);
+    move_to_front(e);
+}
+static void clear_direct(struct md_network_endpoint *e) {
+    while (e->direct) { struct direct_path *p=e->direct; e->direct=p->next; free(p); }
+    e->direct_count=0;
+}
+static void free_endpoint(struct md_network_endpoint *e) {
+    clear_direct(e);
+    md_network_connection_free(e->connection);
+    free(e);
 }
 static void detach(struct md_network_endpoint *e) {
     struct md_network_fabric *f=e->space->fabric;
     /* The forwarder may still have queued replies from a departing worker.
      * Let it validate those against the live binding under the fabric lock. */
     md_network_forward_endpoint_closed(e->space,e);
-    struct md_network_endpoint **at=&f->endpoints;
-    while (*at && *at!=e) at=&(*at)->next;
-    if (*at) *at=e->next;
+    unlink_endpoint(e);
     if (e->local_carrier && e->bound && !e->accepted)
         md_loopback_unbind(f,e->inode,e->native);
     endpoint_changed(e);
-    while (e->direct) { struct direct_path *p=e->direct; e->direct=p->next; free(p); }
     for (unsigned i=0;i<2;++i) md_network_multicast_destroy(&e->multicast[i]);
-    md_network_connection_free(e->connection);
 }
 static void destroy(struct md_fd_object *object) {
     struct md_network_endpoint *e=(void *)object;
     pthread_mutex_lock(&e->space->fabric->lock);
     detach(e);
     pthread_mutex_unlock(&e->space->fabric->lock);
-    md_network_namespace_release(e->space); free(e);
+    md_network_namespace_release(e->space); free_endpoint(e);
 }
 static int direct_path(struct md_network_endpoint *e,const struct md_network_flow_path *path) {
     for (struct direct_path *p=e->direct;p;p=p->next)
@@ -112,8 +135,8 @@ int md_network_endpoint_transport_update(struct md_network_namespace *n) {
         if (e->space!=n || !e->connected || e->peer.ip.family!=AF_INET6) continue;
         struct md_network_route_entry route={0};
         struct md_network_interface *link=md_network_policy_route(n,e->source,e->peer.ip,e->mark,
-            e->device ? e->device : e->peer.scope,&route,NULL);
-        if (!link) continue;
+            e->device.index ? e->device.index : e->peer.scope,&route,NULL);
+        if (!link || !md_network_device_matches(e->device,link)) continue;
         struct md_network_transport_policy policy=md_network_route_transport(link,&route);
         if (policy.mtu!=e->transport.route.mtu || policy.hops!=e->transport.route.hops) return -EBUSY;
     }
@@ -135,22 +158,15 @@ int md_network_endpoint_enabled(const struct md_network_namespace *n) {
 unsigned md_network_endpoint_family(const struct md_fd_object *o) {
     return md_network_endpoint_is(o) ? ((const struct md_network_endpoint *)o)->family : AF_UNSPEC;
 }
-static struct md_network_endpoint *create_locked(struct md_network_namespace *n,unsigned family,int type,int protocol) {
+static struct md_network_endpoint *create(struct md_network_namespace *n,unsigned family,int type,int protocol) {
     struct md_network_endpoint *e=calloc(1,sizeof(*e));
     if (!e) return NULL;
     md_fd_object_init(&e->object,&endpoint_type);
     e->space=n; e->type=type; e->protocol=protocol;
     e->transport=(struct md_network_transport)MD_NETWORK_TRANSPORT_INITIALIZER;
     e->family=family; e->binding=e->source=e->local.ip=e->native.ip=e->peer.ip=md_ip_any(family);
-    for (unsigned i=0;i<2;++i) md_network_multicast_attach(&e->multicast[i],n);
-    e->next=n->fabric->endpoints; n->fabric->endpoints=e;
+    for (unsigned i=0;i<2;++i) e->multicast[i]=(struct md_network_multicast)MD_NETWORK_MULTICAST_INITIALIZER;
     return e;
-}
-static struct md_network_endpoint *create(struct md_network_namespace *n,unsigned family,int type,int protocol) {
-    pthread_mutex_lock(&n->fabric->lock);
-    struct md_network_endpoint *e=create_locked(n,family,type,protocol);
-    if (e) md_network_namespace_retain(n);
-    pthread_mutex_unlock(&n->fabric->lock); return e;
 }
 int md_network_endpoint_open(struct md_network_namespace *n,uint32_t uid,int family,int type,int protocol,
         struct md_fd_object **out,int *fd) {
@@ -167,11 +183,12 @@ int md_network_endpoint_open(struct md_network_namespace *n,uint32_t uid,int fam
         native=socket(AF_UNIX,type|SOCK_CLOEXEC,0);
         e->local_carrier=native>=0;
     }
-    if (native<0) { int error=-errno; md_fd_object_release(&e->object); return error; }
     struct stat st;
-    if (fstat(native,&st)) { int error=-errno; close(native); md_fd_object_release(&e->object); return error; }
-    if (base==SOCK_STREAM && !e->local_carrier && !(e->connection=md_network_connection_new(native))) {
-        int error=-errno; close(native); md_fd_object_release(&e->object); return error;
+    if (native<0 || fstat(native,&st) || (base==SOCK_STREAM && !e->local_carrier
+            && !(e->connection=md_network_connection_new(native)))) {
+        int error=-errno;
+        if (native>=0) close(native);
+        free_endpoint(e); return error;
     }
     pthread_mutex_lock(&n->fabric->lock);
     e->inode=st.st_ino; e->uid=uid;
@@ -187,8 +204,9 @@ int md_network_endpoint_open(struct md_network_namespace *n,uint32_t uid,int fam
             if (setsockopt(native,IPPROTO_TCP,options[i],&value,sizeof(value))) error=-errno;
         }
     }
+    if (!error) attach_guest(e);
     pthread_mutex_unlock(&n->fabric->lock);
-    if (error) { close(native); md_fd_object_release(&e->object); return error; }
+    if (error) { close(native); free_endpoint(e); return error; }
     *out=&e->object; *fd=native; return 0;
 }
 static int address(struct md_network_endpoint *e,const struct sockaddr *a,socklen_t length,struct md_inet_address *out) {
@@ -196,23 +214,24 @@ static int address(struct md_network_endpoint *e,const struct sockaddr *a,sockle
     if (!error && out->ip.family!=e->family && (e->family!=AF_INET6 || e->v6only)) error=-EAFNOSUPPORT;
     return error;
 }
-static struct md_network_interface *local_interface(struct md_network_namespace *n,struct md_ip_address ip,int up) {
-    /* Logical peers resolve the live catalogue directly. arp_notify needs no
-     * gratuitous packet: there is no neighbor cache to invalidate on link or
-     * address changes, and no announcement is sent onto Android's network. */
-    return md_network_local_interface(n,ip,up);
+static int publishable(const struct md_network_namespace *n,struct md_ip_address ip,
+        const struct md_network_interface *device,const struct md_network_interface *local) {
+    if (n->mode!=MD_NETWORK_ROUTED || md_ip_multicast(ip)) return 0;
+    if (device && device->kind!=MD_LINK_UPLINK && device->kind!=MD_LINK_LOOPBACK) return 0;
+    return md_ip_unspecified(ip) || md_ip_is_loopback(ip) || (local && local->kind==MD_LINK_UPLINK);
 }
 static int matches(const struct md_network_endpoint *e,struct md_ip_address ip) {
     if (e->local.ip.family==ip.family) return md_ip_unspecified(e->local.ip) || md_ip_unspecified(ip) || md_ip_equal(e->local.ip,ip);
     return e->family==AF_INET6 && !e->v6only && md_ip_unspecified(e->local.ip);
 }
-static int conflicts(struct md_network_endpoint *e,const struct md_inet_address *a,int listening) {
+static int conflicts(struct md_network_endpoint *e,const struct md_inet_address *a,
+        struct md_network_device device,int listening) {
     for (struct md_network_endpoint *other=e->space->fabric->endpoints;other;other=other->next)
         if (other!=e && other->space==e->space && other->type==e->type && other->bound && !other->accepted
                 && (!listening || other->listening)
-                && (!other->device || !e->device || other->device==e->device)
-                && (!a->scope || !other->local.scope || a->scope==other->local.scope)
-                && other->local.port==a->port && (matches(other,a->ip)
+                && other->local.port==a->port
+                && (!other->device.index || !device.index || md_network_device_equal(other->device,device))
+                && (matches(other,a->ip)
                     || (e->family==AF_INET6 && !e->v6only && md_ip_unspecified(a->ip)))
                 && !(e->reuse_port && other->reuse_port && e->uid==other->uid)
                 && !(e->reuse_address && other->reuse_address && !other->listening)) return 1;
@@ -228,39 +247,34 @@ static int direct_endpoint_active(struct md_network_endpoint *e) {
 }
 static int device_set(struct md_fd_object *o,const struct md_identity *identity,const char *name,int selected) {
     if (!md_network_endpoint_is(o)) return -EBADF;
-    if (name && strnlen(name,IFNAMSIZ)==IFNAMSIZ) return -EINVAL;
     struct md_network_endpoint *e=(void *)o;
     struct md_network_namespace *n=e->space;
     pthread_mutex_lock(&n->fabric->lock);
-    struct md_network_interface *link=name ? (name[0] ? md_network_interface_find(n,0,name) : NULL)
-        : selected>0 ? md_network_interface_find(n,(unsigned)selected,NULL) : NULL;
-    unsigned index=name ? (link ? link->info.index : 0) : (unsigned)selected;
-    int error=name && name[0] && !link ? -ENODEV : 0;
-    if (!error && e->device && !md_identity_capable_in(identity,n->owner,CAP_NET_RAW)) error=-EPERM;
-    if (!error && !name && selected<0) error=-EINVAL;
+    struct md_network_device next=e->device;
+    int error=md_network_device_set(n,identity,&next,name,selected);
+    int changed=!md_network_device_equal(e->device,next);
     /* Existing native streams cannot be retargeted in place. An idle bound
      * socket can change its publication without replacing the guest's OFD. */
-    if (!error && e->device!=index && (direct_endpoint_active(e)
+    if (!error && changed && ((e->bound && direct_endpoint_active(e))
             || md_network_forward_endpoint_active(n,e))) error=-EBUSY;
-    unsigned previous=e->device;
-    if (!error && previous!=index) {
-        e->device=index;
-        if (e->bound && conflicts(e,&e->local,e->listening)) error=-EADDRINUSE;
-        struct md_network_interface *local=local_interface(n,e->local.ip,0);
-        int publish=e->bound && e->publication_requested && n->mode==MD_NETWORK_ROUTED
-            && (!index || (link && (link->kind==MD_LINK_LOOPBACK || link->kind==MD_LINK_UPLINK)))
-            && (md_ip_unspecified(e->local.ip) || md_ip_is_loopback(e->local.ip)
-                || (local && local->kind==MD_LINK_UPLINK));
+    if (!error && changed) {
+        struct md_inet_address local=e->local;
+        if (local.scope || md_ip_linklocal(local.ip)) local.scope=next.index;
+        if (e->bound && conflicts(e,&local,next,0)) error=-EADDRINUSE;
+        int publish=0;
+        if (!error && e->bound && e->publication_requested) {
+            struct md_network_interface *link=next.index ? md_network_interface_find(n,next.index,NULL) : NULL;
+            publish=(!next.index || link) && publishable(n,local.ip,link,md_network_local_interface(n,local.ip,0));
+        }
         struct md_network_port_reservation *reservation=NULL;
         if (!error && publish && !e->published) {
-            error=md_network_forward_bind(n,e,e->type,&e->local,e->v6only,&reservation);
+            error=md_network_forward_bind(n,e,e->type,&local,e->v6only,&reservation);
             if (!error && e->listening) error=md_network_forward_listen(n,e,e->backlog);
         }
         md_network_forward_bound(reservation,!error);
-        if (error) e->device=previous;
-        else {
+        if (!error) {
             if (e->published && !publish) md_network_forward_endpoint_closed(n,e);
-            e->published=publish;
+            e->device=next; e->local=local; e->published=publish;
             endpoint_changed(e);
         }
     }
@@ -271,37 +285,38 @@ int md_network_endpoint_device_set(struct md_fd_object *o,const struct md_identi
 }
 int md_network_endpoint_device_get(struct md_fd_object *o,char *name,socklen_t *length) {
     if (!md_network_endpoint_is(o)) return -EBADF;
+    if ((int)*length<0) return -EINVAL;
     struct md_network_endpoint *e=(void *)o;
     pthread_mutex_lock(&e->space->fabric->lock);
-    int error=0;
-    if ((int)*length<0) error=-EINVAL;
-    else if (!e->device) *length=0;
-    else if (*length<IFNAMSIZ) error=-EINVAL;
-    else {
-        struct md_network_interface *link=md_network_interface_find(e->space,e->device,NULL);
-        if (!link) error=-ENODEV;
-        else { *length=strlen(link->info.name)+1; memcpy(name,link->info.name,*length); }
-    }
-    pthread_mutex_unlock(&e->space->fabric->lock); return error;
+    int result=md_network_device_name(e->space,e->device,name,*length);
+    pthread_mutex_unlock(&e->space->fabric->lock);
+    if (result<0) return result;
+    *length=(socklen_t)result;
+    return 0;
 }
-static int device_admits(const void *endpoint,unsigned interface) {
-    const struct md_network_endpoint *e=endpoint;
-    unsigned index=e ? (e->device ? e->device : e->local.scope) : 0;
+static int device_admits(const struct md_network_endpoint *e,unsigned interface) {
+    unsigned index=e->device.index;
     if (!index) return 0;
     struct md_network_interface *link=md_network_interface_find(e->space,index,NULL);
-    return link && (link->info.flags&IFF_UP) && index==interface ? 0 : -ENETUNREACH;
+    return link && (link->info.flags&IFF_UP) && index==interface
+        && md_network_device_matches(e->device,link) ? 0 : -ENETUNREACH;
 }
 const struct md_network_multicast *md_network_endpoint_multicast(const void *object,unsigned family) {
     return md_network_endpoint_is(object) ? &((const struct md_network_endpoint *)object)->multicast[family==AF_INET6] : NULL;
 }
+int md_network_endpoint_group_member(struct md_network_namespace *n,struct md_network_interface *link,
+        const struct md_filter_packet *p,int joined,const void *endpoint) {
+    const struct md_network_endpoint *e=endpoint;
+    if (e->space!=n || e->type!=SOCK_DGRAM || !e->bound || e->local.port!=p->destination_port
+            || !matches(e,p->destination) || device_admits(e,link->info.index)
+            || (e->connected && (!md_ip_equal(e->peer.ip,p->source) || e->peer.port!=p->source_port))) return 0;
+    const struct md_network_multicast *m=&e->multicast[p->destination.family==AF_INET6];
+    return !md_ip_multicast(p->destination) || (m->all && joined) || md_network_multicast_joined(m,link,p->destination);
+}
 const void *md_network_endpoint_group_next(struct md_network_namespace *n,struct md_network_interface *link,
         const struct md_filter_packet *p,int joined,const void *after,struct md_inet_address *native) {
     for (struct md_network_endpoint *e=after ? ((const struct md_network_endpoint *)after)->next : n->fabric->endpoints;e;e=e->next) {
-        if (e->space!=n || e->type!=SOCK_DGRAM || !e->bound || e->local.port!=p->destination_port
-                || !matches(e,p->destination) || device_admits(e,link->info.index)
-                || (e->connected && (!md_ip_equal(e->peer.ip,p->source) || e->peer.port!=p->source_port))) continue;
-        const struct md_network_multicast *m=&e->multicast[p->destination.family==AF_INET6];
-        if (md_ip_multicast(p->destination) && !md_network_multicast_joined(m,link,p->destination) && !(m->all && joined)) continue;
+        if (!md_network_endpoint_group_member(n,link,p,joined,e)) continue;
         *native=e->native; native->ip=md_ip_loopback(p->destination.family); return e;
     }
     return NULL;
@@ -309,26 +324,26 @@ const void *md_network_endpoint_group_next(struct md_network_namespace *n,struct
 static int bind_locked(struct md_network_endpoint *e,int fd,struct md_inet_address logical,int external,int privileged) {
     struct md_network_namespace *n=e->space;
     int error=0;
-    if (md_ip_linklocal(logical.ip) && !logical.scope) logical.scope=e->device;
+    if (md_ip_linklocal(logical.ip) && !logical.scope) logical.scope=e->device.index;
+    struct md_network_interface *local=md_ip_unspecified(logical.ip) || md_ip_multicast(logical.ip) ? NULL
+        : md_network_local_interface(n,logical.ip,0);
     if (e->bound) error=-EINVAL;
     else if (e->local_carrier && !md_ip_unspecified(logical.ip) && !md_ip_is_loopback(logical.ip)) error=-EADDRNOTAVAIL;
-    else if (!md_ip_unspecified(logical.ip) && !md_ip_multicast(logical.ip) && !local_interface(n,logical.ip,0)) error=-EADDRNOTAVAIL;
-    else if (md_ip_linklocal(logical.ip) && !logical.scope && !e->device) error=-EINVAL;
+    else if (!md_ip_unspecified(logical.ip) && !md_ip_multicast(logical.ip) && !local) error=-EADDRNOTAVAIL;
+    else if (md_ip_linklocal(logical.ip) && !logical.scope && !e->device.index) error=-EINVAL;
     else if (logical.port && ntohs(logical.port)<n->unprivileged_port
             && !privileged) error=-EACCES;
-    else if (logical.port && conflicts(e,&logical,0)) error=-EADDRINUSE;
     struct md_inet_address native=logical;
     struct md_network_port_reservation *reservation=NULL;
-    unsigned selected=e->device ? e->device : logical.scope;
+    unsigned selected=e->device.index ? e->device.index : logical.scope;
     struct md_network_interface *device=selected ? md_network_interface_find(n,selected,NULL) : NULL;
-    if (!error && selected && !device) error=-ENODEV;
-    if (!error && e->device && logical.scope && e->device!=logical.scope) error=-EINVAL;
+    if (!error && selected && (!device || !md_network_device_matches(e->device,device))) error=-ENODEV;
+    if (!error && e->device.index && logical.scope && e->device.index!=logical.scope) error=-EINVAL;
     if (!error && md_ip_linklocal(logical.ip) && device && !md_network_interface_has(device,logical.ip)) error=-EADDRNOTAVAIL;
-    struct md_network_interface *bound_link=logical.scope ? device : local_interface(n,logical.ip,0);
-    int internal=!md_ip_unspecified(logical.ip) && !md_ip_is_loopback(logical.ip)
-        && bound_link && bound_link->kind!=MD_LINK_UPLINK;
-    if (device && device->kind!=MD_LINK_UPLINK && device->kind!=MD_LINK_LOOPBACK) internal=1;
-    int published=external && n->mode==MD_NETWORK_ROUTED && !internal && !md_ip_multicast(logical.ip);
+    /* A scoped IPv6 bind selects the same live device as SO_BINDTODEVICE. */
+    struct md_network_device binding=md_network_device_of(device);
+    if (!error && logical.port && conflicts(e,&logical,binding,0)) error=-EADDRINUSE;
+    int published=external && publishable(n,logical.ip,device,logical.scope ? device : local);
     if (!error) {
         native.ip=md_ip_is_loopback(logical.ip) ? md_ip_loopback(e->family) : md_ip_any(e->family);
         native.scope=0;
@@ -345,7 +360,7 @@ static int bind_locked(struct md_network_endpoint *e,int fd,struct md_inet_addre
             if (automatic) {
                 logical.port=htons((uint16_t)n->next_port++);
                 if (n->next_port>n->local_ports[1]) n->next_port=n->local_ports[0];
-                if (conflicts(e,&logical,0)) continue;
+                if (conflicts(e,&logical,binding,0)) continue;
             }
             if (published) {
                 error=md_network_forward_bind(n,e,e->type,&logical,e->v6only,&reservation);
@@ -356,7 +371,7 @@ static int bind_locked(struct md_network_endpoint *e,int fd,struct md_inet_addre
                     error=md_network_forward_bind(n,e,e->type,&logical,e->v6only,&reservation);
                     if (error) break;
                     unsigned port=ntohs(logical.port);
-                    if (port<n->local_ports[0] || port>n->local_ports[1] || conflicts(e,&logical,0)) {
+                    if (port<n->local_ports[0] || port>n->local_ports[1] || conflicts(e,&logical,binding,0)) {
                         md_network_forward_bound(reservation,0); reservation=NULL;
                         error=-EADDRINUSE; continue;
                     }
@@ -377,11 +392,9 @@ static int bind_locked(struct md_network_endpoint *e,int fd,struct md_inet_addre
             if (!e->local_carrier && md_inet_name(fd,0,&native)) error=-errno;
             else {
                 e->local=logical; e->binding=logical.ip; e->native=native; e->bound=1;
-                e->fixed_port=!automatic;
+                e->device=binding; e->fixed_port=!automatic;
                 e->published=published; e->publication_requested=external;
-                struct md_network_endpoint **at=&n->fabric->endpoints;
-                while (*at && *at!=e) at=&(*at)->next;
-                if (*at) { *at=e->next; e->next=n->fabric->endpoints; n->fabric->endpoints=e; }
+                move_to_front(e);
                 endpoint_changed(e);
             }
         }
@@ -389,42 +402,45 @@ static int bind_locked(struct md_network_endpoint *e,int fd,struct md_inet_addre
     md_network_forward_bound(reservation,!error);
     return error;
 }
-static int bind_endpoint(struct md_fd_object *o,int fd,const struct md_identity *identity,
-        const struct sockaddr *a,socklen_t length,int external) {
-    if (!md_network_endpoint_is(o)) return -EBADF;
-    struct md_network_endpoint *e=(void *)o;
-    struct md_inet_address logical;
-    int v6only=e->v6only;
-    if (!e->local_carrier && e->family==AF_INET6) {
-        socklen_t size=sizeof(v6only);
-        if (getsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&v6only,&size)) return -errno;
-    }
-    struct md_network_namespace *n=e->space;
-    pthread_mutex_lock(&n->fabric->lock);
-    e->v6only=v6only;
-    int error=address(e,a,length,&logical);
-    if (!error) error=bind_locked(e,fd,logical,external,md_identity_capable_in(identity,n->owner,CAP_NET_BIND_SERVICE));
-    pthread_mutex_unlock(&n->fabric->lock); return error;
+/* IPV6_V6ONLY is a native option until a socket is bound. Refresh it before
+ * validating the first destination, including implicit bind and listen. */
+static int binding_options(struct md_network_endpoint *e,int fd) {
+    if (e->bound || e->local_carrier || e->family!=AF_INET6) return 0;
+    socklen_t size=sizeof(e->v6only);
+    return getsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&e->v6only,&size) ? -errno : 0;
+}
+static int autobind_locked(struct md_network_endpoint *e,int fd,int publish) {
+    if (e->bound) return 0;
+    return bind_locked(e,fd,(struct md_inet_address){.ip=md_ip_any(e->family)},publish,0);
 }
 int md_network_endpoint_bind(struct md_fd_object *o,int fd,const struct md_identity *identity,
         const struct sockaddr *a,socklen_t length) {
-    return bind_endpoint(o,fd,identity,a,length,1);
+    if (!md_network_endpoint_is(o)) return -EBADF;
+    struct md_network_endpoint *e=(void *)o;
+    struct md_inet_address logical;
+    struct md_network_namespace *n=e->space;
+    pthread_mutex_lock(&n->fabric->lock);
+    int error=binding_options(e,fd);
+    if (!error) error=address(e,a,length,&logical);
+    if (!error) error=bind_locked(e,fd,logical,1,md_identity_capable_in(identity,n->owner,CAP_NET_BIND_SERVICE));
+    pthread_mutex_unlock(&n->fabric->lock); return error;
 }
 int md_network_endpoint_listen(struct md_fd_object *o,int fd,int backlog) {
     if (!md_network_endpoint_is(o)) return -EBADF;
     struct md_network_endpoint *e=(void *)o;
+    if (e->type!=SOCK_STREAM) return -EOPNOTSUPP;
     pthread_mutex_lock(&e->space->fabric->lock);
+    int error=binding_options(e,fd);
+    if (!error) error=autobind_locked(e,fd,1);
+    if (error) { pthread_mutex_unlock(&e->space->fabric->lock); return error; }
     struct md_network_port_reservation *reservation=NULL;
-    int conflict=conflicts(e,&e->local,1);
-    struct md_network_interface *link=local_interface(e->space,e->local.ip,0);
-    int external=e->space->mode==MD_NETWORK_ROUTED && (md_ip_unspecified(e->local.ip)
-        || md_ip_is_loopback(e->local.ip) || (link && link->kind==MD_LINK_UPLINK));
-    if (e->device) {
-        struct md_network_interface *device=md_network_interface_find(e->space,e->device,NULL);
-        external=external && device && (device->kind==MD_LINK_UPLINK || device->kind==MD_LINK_LOOPBACK);
-    }
-    int error=conflict ? -EADDRINUSE : external ? md_network_forward_bind(e->space,e,e->type,&e->local,e->v6only,&reservation) : 0;
-    if (!error) error=listen(fd,backlog) ? -errno : md_network_forward_listen(e->space,e,backlog);
+    struct md_network_interface *device=md_network_interface_find(e->space,e->device.index,NULL);
+    int external=e->published || publishable(e->space,e->local.ip,device,md_network_local_interface(e->space,e->local.ip,0));
+    if (!md_network_device_matches(e->device,device)) error=-ENODEV;
+    else if (conflicts(e,&e->local,e->device,1)) error=-EADDRINUSE;
+    else if (external && !e->published) error=md_network_forward_bind(e->space,e,e->type,&e->local,e->v6only,&reservation);
+    if (!error && listen(fd,backlog)) error=-errno;
+    if (!error && external) error=md_network_forward_listen(e->space,e,backlog);
     if (!error) { e->listening=e->publication_requested=1; e->backlog=backlog; e->published=external; }
     md_network_forward_bound(reservation,!error);
     pthread_mutex_unlock(&e->space->fabric->lock); return error;
@@ -503,22 +519,18 @@ int md_network_endpoint_resolve(struct md_network_fabric *f,struct md_network_fl
         if (receives(e,path,type)) {
             if (device_admits(e,md_network_flow_input(path))) { excluded=1; continue; }
             unsigned candidate=(e->connected ? 8 : 0)+(!md_ip_unspecified(e->local.ip) ? 4 : 0)
-                +(e->device ? 2 : 0)+(e->family==logical.ip.family ? 1 : 0);
+                +(e->device.index ? 2 : 0)+(e->family==logical.ip.family ? 1 : 0);
             uint64_t hash=e->reuse_port ? reuse_score(e,&path->translated) : 0;
             if (!best || candidate>specificity || (candidate==specificity && e->reuse_port && best->reuse_port && hash>score)) {
                 best=e; specificity=candidate; score=hash;
             }
         }
     if (best) {
-        if (best->device) path->mediated=1;
+        if (best->device.index) path->mediated=1;
         if (endpoint) *endpoint=best;
         *native=best->native; native->ip=md_ip_loopback(logical.ip.family); return 0;
     }
     return !excluded && n->mode==MD_NETWORK_ROUTED && md_ip_is_loopback(logical.ip) ? 0 : -ECONNREFUSED;
-}
-int md_network_endpoint_destination(struct md_fd_object *o,const struct sockaddr *a,socklen_t length,
-        struct sockaddr_storage *out,socklen_t *out_length) {
-    return md_network_endpoint_destination_info(o,a,length,NULL,out,out_length);
 }
 static struct md_ip_address socket_destination(struct md_network_endpoint *e,struct md_ip_address source,
         struct md_ip_address destination,unsigned output) {
@@ -532,7 +544,7 @@ static struct md_ip_address socket_destination(struct md_network_endpoint *e,str
     }
     return md_ip_loopback(source.family==AF_INET ? AF_INET : AF_INET6);
 }
-static int destination_locked(struct md_network_endpoint *e,struct md_inet_address logical,
+static int destination_locked(struct md_network_endpoint *e,int fd,struct md_inet_address logical,
         struct md_network_packet_info *info,struct sockaddr_storage *out,socklen_t *out_length) {
     struct md_network_namespace *n=e->space;
     int error=0;
@@ -541,33 +553,54 @@ static int destination_locked(struct md_network_endpoint *e,struct md_inet_addre
     local.ip=e->binding;
     int multicast=md_ip_multicast(logical.ip);
     if (multicast && md_ip_multicast(local.ip)) local.ip=md_ip_any(logical.ip.family);
-    unsigned selected=e->device ? e->device : md_ip_linklocal(logical.ip) ? logical.scope : 0;
+    unsigned selected=e->device.index ? e->device.index : md_ip_linklocal(logical.ip) ? logical.scope : 0;
     if (multicast && !selected) selected=logical.scope;
-    if (e->device && logical.scope && e->device!=logical.scope) error=-EINVAL;
+    if (e->device.index && logical.scope && e->device.index!=logical.scope) error=-EINVAL;
     if (info) {
         struct md_network_interface *link=info->interface ? md_network_interface_find(n,info->interface,NULL) : NULL;
         if (info->interface && !link) error=-ENODEV;
-        else if (selected && info->interface && selected!=info->interface) error=-EINVAL;
-        else if (!md_ip_unspecified(info->source) && !local_interface(n,info->source,0)) error=-EADDRNOTAVAIL;
-        else if (link && !md_ip_unspecified(info->source) && local_interface(n,info->source,0)!=link) error=-EINVAL;
-        if (!error && !md_ip_unspecified(info->source)) local.ip=info->source;
+        else if (info->interface && ((selected && selected!=info->interface)
+                || (logical.scope && logical.scope!=info->interface))) error=-EINVAL;
+        else if (!md_ip_unspecified(info->source)) {
+            struct md_network_interface *source=md_network_local_interface(n,info->source,0);
+            if (!source) error=-EADDRNOTAVAIL;
+            else if (link && source!=link) error=-EINVAL;
+            else local.ip=info->source;
+        }
     }
     if (!error && info && info->interface) selected=info->interface;
     if (!error && multicast && !selected)
         error=md_network_multicast_output(n,&e->multicast[logical.ip.family==AF_INET6],&selected);
     /* Per-message packet info supplies the scope before destination validation. */
     struct md_network_interface *device=selected ? md_network_interface_find(n,selected,NULL) : NULL;
-    if (!error && selected && !device) error=-ENODEV;
+    if (!error && selected && (!device || !md_network_device_matches(e->device,device))) error=-ENODEV;
     if (!error && md_ip_linklocal(logical.ip) && !selected) error=-EINVAL;
     if (!error && device && !(device->info.flags&IFF_UP)) error=-ENETUNREACH;
+    if (error) return error;
     logical.ip=socket_destination(e,local.ip,logical.ip,selected);
     if (e->local_carrier && !md_ip_is_loopback(logical.ip)) return -ENETUNREACH;
-    if (!error && selected) md_network_policy_route(n,local.ip,logical.ip,e->mark,selected,NULL,&error);
-    if (!error && multicast && e->type==SOCK_DGRAM) {
+    struct md_network_route_entry entry={0};
+    struct md_network_interface *route=NULL;
+    if (fd>=0 || selected)
+        route=md_network_policy_route(n,local.ip,logical.ip,e->mark,selected,&entry,selected ? &error : NULL);
+    if (error) return error;
+    if (fd>=0) {
+        if (!e->local_carrier && e->family==AF_INET6 && route) {
+            error=md_network_transport_apply(&e->transport,fd,e->type,md_network_route_transport(route,&entry));
+            if (error) return error;
+        }
+        error=autobind_locked(e,fd,0);
+        if (error) return error;
+        e->source=md_network_route_source(n,route,&entry,logical.ip);
+        local.port=e->local.port;
+    }
+    if (!out) return 0;
+    if (multicast && e->type==SOCK_DGRAM) {
         struct md_filter_packet packet={.source=local.ip,.source_port=local.port,
             .destination=logical.ip,.destination_port=logical.port,.protocol=e->protocol,.state=8,.mark=e->mark};
         error=md_network_forward_group(n,e,&e->native,&packet,selected,info && info->hops_set ? info->hops : -1,&native);
-    } else if (!error && (e->local_carrier || !md_network_forward_destination(n,e,e->type,&local,&logical,&native))) {
+    } else if (e->local_carrier || !md_network_forward_destination(n,e,e->type,&local,&logical,
+            md_network_device_of(device),&native)) {
         struct md_filter_packet packet={.source=local.ip,.source_port=local.port,
             .destination=logical.ip,.destination_port=logical.port,.protocol=e->protocol,.state=8,.mark=e->mark};
         struct md_network_flow_path path;
@@ -588,10 +621,10 @@ static int destination_locked(struct md_network_endpoint *e,struct md_inet_addre
         /* A private datagram's queued source must outlive the sending socket.
          * The existing bounded flow owner retains both logical directions. */
         if (!error && e->type==SOCK_DGRAM && path.destination) path.mediated=1;
-        if (!error && e->device) path.mediated=1;
+        if (!error && e->device.index) path.mediated=1;
         if (!error && path.mediated) {
             struct md_inet_address target=native;
-            error=md_network_forward_route(n,e,e->type,&e->native,&target,&path,&native);
+            error=md_network_forward_route(n,e,e->type,&e->native,&target,receiver,&path,&native);
         } else if (!error) error=direct_path(e,&path);
     }
     if (!error) {
@@ -600,14 +633,15 @@ static int destination_locked(struct md_network_endpoint *e,struct md_inet_addre
     }
     return error;
 }
-int md_network_endpoint_destination_info(struct md_fd_object *o,const struct sockaddr *a,socklen_t length,
+int md_network_endpoint_prepare(struct md_fd_object *o,int fd,const struct sockaddr *a,socklen_t length,
         struct md_network_packet_info *info,struct sockaddr_storage *out,socklen_t *out_length) {
     if (!md_network_endpoint_is(o)) return -EBADF;
     struct md_network_endpoint *e=(void *)o;
     struct md_inet_address logical;
-    int error=address(e,a,length,&logical); if (error) return error;
     pthread_mutex_lock(&e->space->fabric->lock);
-    error=destination_locked(e,logical,info,out,out_length);
+    int error=binding_options(e,fd);
+    if (!error) error=address(e,a,length,&logical);
+    if (!error) error=destination_locked(e,fd,logical,info,out,out_length);
     pthread_mutex_unlock(&e->space->fabric->lock); return error;
 }
 static struct md_ip_address source_address(struct md_network_namespace *n,struct md_ip_address target) {
@@ -619,9 +653,9 @@ int md_network_endpoint_service_open(struct md_network_namespace *n,struct md_in
         struct md_fd_object **out,int *fd) {
     *out=NULL; *fd=-1;
     if (local.ip.family!=AF_INET && local.ip.family!=AF_INET6) return -EAFNOSUPPORT;
-    struct md_network_endpoint *e=create_locked(n,local.ip.family,SOCK_DGRAM,IPPROTO_UDP);
+    struct md_network_endpoint *e=create(n,local.ip.family,SOCK_DGRAM,IPPROTO_UDP);
     if (!e) return -ENOMEM;
-    e->device=device; e->v6only=local.ip.family==AF_INET6;
+    e->device=md_network_device_by_index(n,device); e->v6only=local.ip.family==AF_INET6;
     int native=socket(e->family,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
     int error=native<0 ? -errno : 0;
     if (!error && e->v6only && setsockopt(native,IPPROTO_IPV6,IPV6_V6ONLY,&e->v6only,sizeof(e->v6only))) error=-errno;
@@ -629,7 +663,7 @@ int md_network_endpoint_service_open(struct md_network_namespace *n,struct md_in
     if (!error && fstat(native,&st)) error=-errno;
     if (!error) { e->inode=st.st_ino; error=bind_locked(e,native,local,1,1); }
     if (error) {
-        detach(e); free(e);
+        free_endpoint(e);
         if (native>=0) close(native);
         return error;
     }
@@ -638,47 +672,11 @@ int md_network_endpoint_service_open(struct md_network_namespace *n,struct md_in
 void md_network_endpoint_service_close(struct md_fd_object *object) {
     if (!object) return;
     struct md_network_endpoint *e=(void *)object;
-    detach(e); free(e);
+    detach(e); free_endpoint(e);
 }
 int md_network_endpoint_service_destination(struct md_fd_object *object,struct md_inet_address target,
         struct sockaddr_storage *out,socklen_t *size) {
-    return destination_locked((void *)object,target,NULL,out,size);
-}
-int md_network_endpoint_autobind(struct md_fd_object *o,int fd,const struct md_identity *identity,
-        const struct sockaddr *a,socklen_t length,unsigned output) {
-    if (!md_network_endpoint_is(o)) return -EBADF;
-    struct md_network_endpoint *e=(void *)o;
-    struct md_inet_address target;
-    int error=address(e,a,length,&target); if (error) return error;
-    pthread_mutex_lock(&e->space->fabric->lock);
-    if (!output && md_ip_multicast(target.ip) && !e->device && !target.scope)
-        error=md_network_multicast_output(e->space,&e->multicast[target.ip.family==AF_INET6],&output);
-    if (error) { pthread_mutex_unlock(&e->space->fabric->lock); return error; }
-    if (output && ((e->device && output!=e->device) || (target.scope && output!=target.scope))) {
-        pthread_mutex_unlock(&e->space->fabric->lock); return -EINVAL;
-    }
-    int bound=e->bound;
-    target.ip=socket_destination(e,e->binding,target.ip,output ? output : e->device);
-    struct md_network_route_entry entry={0};
-    struct md_network_interface *route=md_network_policy_route(e->space,e->binding,target.ip,e->mark,
-        output ? output : e->device ? e->device : target.scope,&entry,NULL);
-    e->source=md_network_route_source(e->space,route,&entry,target.ip);
-    if (!e->local_carrier && e->family==AF_INET6 && route) error=md_network_transport_apply(&e->transport,fd,e->type,
-        md_network_route_transport(route,&entry));
-    pthread_mutex_unlock(&e->space->fabric->lock);
-    if (error) return error;
-    if (!bound) {
-        struct md_inet_address any={.ip=md_ip_any(e->family)};
-        struct sockaddr_storage native; socklen_t size;
-        error=md_inet_encode(&any,e->family,&native,&size);
-        if (!error) error=bind_endpoint(o,fd,identity,(void *)&native,size,0);
-        /* Another operation on the same OFD may have completed autobind. */
-        if (error==-EINVAL) {
-            pthread_mutex_lock(&e->space->fabric->lock); bound=e->bound; pthread_mutex_unlock(&e->space->fabric->lock);
-            if (bound) error=0;
-        }
-    }
-    return error;
+    return destination_locked((void *)object,-1,target,NULL,out,size);
 }
 int md_network_endpoint_sockopt(struct md_fd_object *o,int fd,const struct md_identity *identity,int writing,unsigned level,unsigned option,
         void *buffer,socklen_t *size) {
@@ -719,7 +717,7 @@ int md_network_endpoint_sockopt(struct md_fd_object *o,int fd,const struct md_id
             }
         } else { if (*size>sizeof(e->mark)) *size=sizeof(e->mark); memcpy(buffer,&e->mark,*size); }
     } else if (level==SOL_SOCKET && (option==SO_BINDTOIFINDEX || option==SO_PRIORITY)) {
-        int value=option==SO_PRIORITY ? e->priority : (int)e->device;
+        int value=option==SO_PRIORITY ? e->priority : (int)e->device.index;
         if (writing) {
             if (*size<sizeof(value)) error=-EINVAL;
             else {
@@ -756,7 +754,7 @@ int md_network_endpoint_sockopt(struct md_fd_object *o,int fd,const struct md_id
                     if (error) {
                         *setting=previous;
                         md_network_forward_reuse(e->space,e);
-                    } else endpoint_changed(e);
+                    } else if (option==SO_REUSEPORT) endpoint_changed(e);
                 }
             }
         } else { if (*size>sizeof(int)) *size=sizeof(int); memcpy(buffer,setting,*size); }
@@ -795,19 +793,22 @@ void md_network_endpoint_transport(const void *object,struct md_network_transpor
     out->user_hops=e->transport.user_hops;
     out->user_mss=e->transport.user_mss;
 }
+struct md_network_connection *md_network_endpoint_connection(const void *o) {
+    return md_network_endpoint_is(o) ? ((const struct md_network_endpoint *)o)->connection : NULL;
+}
 int md_network_endpoint_connect_begin(const void *o) {
-    return md_network_endpoint_is(o) ? md_network_connection_begin(((const struct md_network_endpoint *)o)->connection) : 0;
+    return md_network_connection_begin(md_network_endpoint_connection(o));
 }
 void md_network_endpoint_connect_complete(const void *o,int result) {
-    if (md_network_endpoint_is(o)) md_network_connection_complete(((const struct md_network_endpoint *)o)->connection,result);
+    md_network_connection_complete(md_network_endpoint_connection(o),result);
 }
 int md_network_endpoint_connect_result(struct md_fd_object *o,int *wait) {
-    return md_network_connection_result(md_network_endpoint_is(o) ? ((struct md_network_endpoint *)o)->connection : NULL,wait);
+    return md_network_connection_result(md_network_endpoint_connection(o),wait);
 }
 void md_network_endpoint_connect_reported(struct md_fd_object *o,int result) {
-    if (result>=0 || result==-EINPROGRESS || result==-EALREADY || !md_network_endpoint_is(o)) return;
+    if (result>=0 || result==-EINPROGRESS || result==-EALREADY) return;
     int error;
-    md_network_connection_error(((struct md_network_endpoint *)o)->connection,&error);
+    md_network_connection_error(md_network_endpoint_connection(o),&error);
 }
 static int change_peer(struct md_fd_object *o,int fd,const struct sockaddr *a,socklen_t length,
         const struct sockaddr *datagram,socklen_t size) {
@@ -815,8 +816,9 @@ static int change_peer(struct md_fd_object *o,int fd,const struct sockaddr *a,so
     struct md_network_endpoint *e=(void *)o;
     struct md_inet_address peer={.ip=md_ip_any(e->family)},native;
     int disconnect=length>=sizeof(sa_family_t) && a->sa_family==AF_UNSPEC;
-    int error=disconnect ? 0 : address(e,a,length,&peer); if (error) return error;
     pthread_mutex_lock(&e->space->fabric->lock);
+    int error=disconnect ? 0 : address(e,a,length,&peer);
+    if (error) goto done;
     /* A UDP peer change never waits for a handshake. Keep the kernel change
      * and route publication indivisible to the forwarder. TCP gets here only
      * after the caller has performed the potentially blocking operation. */
@@ -830,18 +832,18 @@ static int change_peer(struct md_fd_object *o,int fd,const struct sockaddr *a,so
         if (md_inet_bind(fd,&native,e->family) || md_inet_name(fd,0,&native)) error=-errno;
     }
     if (disconnect) md_network_forward_endpoint_disconnected(e->space,e,!native.port);
-    else peer.ip=socket_destination(e,e->binding,peer.ip,e->device);
+    else peer.ip=socket_destination(e,e->binding,peer.ip,e->device.index);
     e->peer=peer; e->connected=!disconnect; e->native=native;
-    endpoint_changed(e);
     if (disconnect) {
+        endpoint_changed(e);
         md_network_connection_reset(e->connection);
-        while (e->direct) { struct direct_path *p=e->direct; e->direct=p->next; free(p); }
-        e->direct_count=0;
+        clear_direct(e);
         e->source=md_ip_any(e->family);
         e->local.ip=e->binding;
         if (!native.port) { e->bound=e->fixed_port=0; e->local.port=0; e->published=e->publication_requested=0; }
     } else {
         if (!e->bound) { e->local=native; e->local.ip=e->binding; e->bound=1; }
+        endpoint_changed(e);
         /* Like Linux, an assigned UDP source survives reconnect until an
          * AF_UNSPEC disconnect resets it to the original binding. */
         if (md_ip_unspecified(e->local.ip)) e->local.ip=source_address(e->space,peer.ip);
@@ -880,12 +882,13 @@ int md_network_endpoint_source_info(struct md_fd_object *o,struct sockaddr_stora
     struct md_network_endpoint *e=(void *)o;
     struct md_inet_address decoded,*a=&decoded;
     if (e->local_carrier) {
-        int error=md_loopback_source(e->space->fabric,address,*length,a);
-        if (error) return error;
-        if (md_ip_unspecified(a->ip)) a->ip=md_ip_loopback(e->family==AF_INET ? AF_INET : a->ip.family);
         pthread_mutex_lock(&e->space->fabric->lock);
+        int directory=e->space->fabric->loopback_directory-1;
         struct md_ip_address local=e->local.ip;
         pthread_mutex_unlock(&e->space->fabric->lock);
+        int error=md_loopback_source(directory,address,*length,a);
+        if (error) return error;
+        if (md_ip_unspecified(a->ip)) a->ip=md_ip_loopback(e->family==AF_INET ? AF_INET : a->ip.family);
         if (md_ip_unspecified(local)) local=md_ip_loopback(a->ip.family);
         if (info) *info=(struct md_network_packet_info){.interface=1,.source=local,.destination=local};
         return md_inet_encode(a,e->family,address,length);
@@ -918,7 +921,7 @@ int md_network_endpoint_source_info(struct md_fd_object *o,struct sockaddr_stora
     if (md_ip_unspecified(local)) local=source_address(e->space,a->ip);
     struct md_network_interface *link=input ? md_network_interface_find(e->space,input,NULL)
         : e->local.scope ? md_network_interface_find(e->space,e->local.scope,NULL)
-        : local_interface(e->space,local,0);
+        : md_network_local_interface(e->space,local,0);
     if (md_ip_linklocal(a->ip)) a->scope=link ? link->info.index : 0;
     if (info) {
         *info=(struct md_network_packet_info){.interface=link ? link->info.index : 0,
@@ -952,17 +955,18 @@ int md_network_endpoint_accept(struct md_fd_object *o,int fd,struct md_fd_object
     error=md_inet_decode((void *)&peer,length,&e->peer);
     if (!error && e->family==AF_INET6 && !e->local_carrier) {
         struct md_network_route_entry route={0};
-        struct md_network_interface *link=md_network_policy_route(e->space,e->local.ip,e->peer.ip,e->mark,e->device,&route,NULL);
+        struct md_network_interface *link=md_network_policy_route(e->space,e->local.ip,e->peer.ip,e->mark,e->device.index,&route,NULL);
         if (link) error=md_network_transport_apply(&e->transport,fd,e->type,md_network_route_transport(link,&route));
     }
     for (struct md_network_endpoint *client=parent->space->fabric->endpoints;client && !error;client=client->next)
-        if (client!=e && client->type==SOCK_STREAM)
+        if (client->type==SOCK_STREAM)
             for (struct direct_path *p=client->direct;p && !error;p=p->next)
                 if (p->path.destination==parent->space->inode
                         && md_ip_equal(p->path.original.source,e->peer.ip) && p->path.original.source_port==e->peer.port
                         && p->path.translated.destination_port==e->local.port) error=direct_path(e,&p->path);
+    if (!error) attach_guest(e);
     pthread_mutex_unlock(&parent->space->fabric->lock);
-    if (error) { md_fd_object_release(&e->object); return error; }
+    if (error) { free_endpoint(e); return error; }
     *out=&e->object; return 0;
 }
 static int inode_order(const void *left,const void *right) {

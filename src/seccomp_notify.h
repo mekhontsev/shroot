@@ -10,6 +10,7 @@ struct md_seccomp_notify;
 struct md_seccomp_notification;
 struct md_pid_identity;
 struct md_fd_origins;
+struct md_fd_order;
 struct md_seccomp_notify *md_seccomp_notify_new(struct md_resource_wakeup *);
 struct md_seccomp_notify *md_seccomp_notify_retain(struct md_seccomp_notify *);
 void md_seccomp_notify_release(struct md_seccomp_notify *);
@@ -33,6 +34,11 @@ struct md_seccomp_notification_kernel {
     /* A borrowed wait can lend the waiting task to install a right when
      * the host has no notification FD operation. */
     int receiver_installs;
+    /* Check destination coverage under its table turn before installation. */
+    int (*covered)(void *,unsigned selectors,int number);
+    /* A receiver with a private table owns its return until it has applied
+     * the confirmed slot's requirements. Never invoked on a failed install. */
+    void (*installed)(void *,unsigned selectors,int number);
     /* Captured target table and close credentials, not the listener's opener. */
     struct md_fd_origins *files;
     const struct md_identity *identity;
@@ -51,6 +57,7 @@ int md_seccomp_notification_result(struct md_seccomp_notification *,struct secco
  * A concurrent reply is delivered once, on attachment of the next wait. */
 int md_seccomp_notification_lend(struct md_seccomp_notification *);
 int md_seccomp_notification_transfer(struct md_seccomp_notification *,struct seccomp_notif_addfd *);
+const struct md_fd_order *md_seccomp_notification_admission(struct md_seccomp_notification *,unsigned *,int *);
 /* Rebind only the physical wait, preserving the public ID. If this loan
  * installed a file, acknowledge its exact result before waking the sender. */
 int md_seccomp_notification_rearm(struct md_seccomp_notification *,int result,uint64_t next_wait);

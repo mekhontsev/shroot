@@ -122,7 +122,11 @@ static int chains(struct md_network_filter *f,const struct nlmsghdr *h,uint32_t 
             for (size_t j=0;j<f->sets[i].count;++j)
                 if (f->sets[i].elements[j].verdict.target==existing->handle) return -EBUSY;
         if (h->nlmsg_flags&NLM_F_ECHO) error=emit_chain(f,existing,h,port,o,NFT_MSG_DELCHAIN,0);
-        if (!error) md_filter_chain_delete(f,(size_t)(existing-f->chains));
+        if (!error) {
+            struct md_filter_selection removed={0};
+            md_filter_select(&removed,(size_t)(existing-f->chains));
+            md_filter_chains_delete(f,&removed);
+        }
         return error;
     }
     if (!name || (h->nlmsg_flags&NLM_F_REPLACE)) return -EOPNOTSUPP;
@@ -167,7 +171,7 @@ static int chains(struct md_network_filter *f,const struct nlmsghdr *h,uint32_t 
     if (error) return error;
     if (existing) *existing=c;
     else {
-        error=md_filter_reserve((void **)&f->chains,&f->chain_capacity,f->chain_count+1,sizeof(c),256);
+        error=md_filter_reserve((void **)&f->chains,&f->chain_capacity,f->chain_count+1,sizeof(c),MD_FILTER_OBJECT_MAX);
         if (error) return error;
         if (f->next_handle==UINT64_MAX) return -ENOSPC;
         c.handle=f->next_handle++; f->chains[f->chain_count++]=c;
@@ -209,17 +213,22 @@ static int rules(struct md_network_filter *f,const struct nlmsghdr *h,uint32_t p
     if ((name || id) && !c) return -ENOENT;
     if (query || operation==NFT_MSG_DELRULE) {
         unsigned found=0;
-        if (f) for (size_t i=0;!error && i<f->rule_count;) {
+        struct md_filter_selection removed={0};
+        if (f) for (size_t i=0;!error && i<f->rule_count;++i) {
             struct md_filter_rule *r=&f->rules[i];
-            struct md_filter_chain *chain=md_filter_chain_find(f,0,NULL,r->chain,0);
-            if (!chain || !selected(h,owner(f,chain->table),t) || (c && chain!=c) || (handle && r->handle!=handle)) { ++i; continue; }
+            if ((handle && r->handle!=handle) || (c && c->handle!=r->chain)) continue;
+            if (!c) {
+                struct md_filter_chain *chain=md_filter_chain_find(f,0,NULL,r->chain,0);
+                if (!chain || !selected(h,owner(f,chain->table),t)) continue;
+            }
             ++found;
-            if (query) { error=emit_rule(f,r,h,port,o,NFT_MSG_NEWRULE,dump); ++i; }
+            if (query) error=emit_rule(f,r,h,port,o,NFT_MSG_NEWRULE,dump);
             else {
                 if (h->nlmsg_flags&NLM_F_ECHO) error=emit_rule(f,r,h,port,o,NFT_MSG_DELRULE,0);
-                if (!error) md_filter_rule_delete(f,i);
+                md_filter_select(&removed,i);
             }
         }
+        if (!error && !query && found) md_filter_rules_delete(f,&removed);
         return error ? error : !found && handle ? -ENOENT : 0;
     }
     if (!c || !a[NFTA_RULE_EXPRESSIONS].data || (a[NFTA_RULE_EXPRESSIONS].flags&~NLA_F_NESTED)) return -EINVAL;
@@ -257,7 +266,7 @@ static int rules(struct md_network_filter *f,const struct nlmsghdr *h,uint32_t p
     if (h->nlmsg_flags&NLM_F_REPLACE) {
         r.handle=f->rules[index].handle; free(f->rules[index].wire); f->rules[index]=r;
     } else {
-        error=md_filter_reserve((void **)&f->rules,&f->rule_capacity,f->rule_count+1,sizeof(r),1024);
+        error=md_filter_reserve((void **)&f->rules,&f->rule_capacity,f->rule_count+1,sizeof(r),MD_FILTER_RULE_MAX);
         if (!error && f->next_handle==UINT64_MAX) error=-ENOSPC;
         if (error) { free(r.wire); return error; }
         r.handle=f->next_handle++;
@@ -306,12 +315,13 @@ static int sets(struct md_network_filter *f,const struct nlmsghdr *h,uint32_t po
     struct md_filter_set *s=md_filter_set_find(f,t->handle,name,handle,(uint32_t)id);
     if (operation==NFT_MSG_DELSET) {
         if (!s) return -ENOENT;
-        for (size_t i=0;i<f->rule_count;++i) for (unsigned j=0;j<f->rules[i].count;++j) {
-            const struct md_filter_expression *e=&f->rules[i].expressions[j];
-            if (md_filter_set_expression(e) && e->target==s->handle) return -EBUSY;
-        }
+        if (md_filter_set_referenced(f,s->handle)) return -EBUSY;
         if (h->nlmsg_flags&NLM_F_ECHO) error=emit_set(f,s,h,port,o,NFT_MSG_DELSET,0);
-        if (!error) md_filter_set_delete(f,(size_t)(s-f->sets));
+        if (!error) {
+            struct md_filter_selection removed={0};
+            md_filter_select(&removed,(size_t)(s-f->sets));
+            md_filter_sets_delete(f,&removed);
+        }
         return error;
     }
     if (!name || handle || (h->nlmsg_flags&NLM_F_REPLACE)) return -EINVAL;
@@ -345,14 +355,14 @@ static int sets(struct md_network_filter *f,const struct nlmsghdr *h,uint32_t po
         error=nested(&a[NFTA_SET_DESC],BIT(NFTA_SET_DESC_SIZE),b,NFTA_SET_DESC_MAX+1);
         if (!error) error=number(&b[NFTA_SET_DESC_SIZE],&hint,0);
         if (error) return error;
-        if (hint>1024) return -ENOSPC;
+        if (hint>MD_FILTER_ELEMENT_MAX) return -ENOSPC;
     }
     uint64_t policy=0;
     error=number(&a[NFTA_SET_POLICY],&policy,0); if (error) return error;
     if (policy>1) return -EOPNOTSUPP;
     if (value.flags&NFT_SET_ANONYMOUS) snprintf(value.name,sizeof(value.name),"__set%llu",(unsigned long long)f->next_handle);
     else memcpy(value.name,name,strlen(name)+1);
-    error=md_filter_reserve((void **)&f->sets,&f->set_capacity,f->set_count+1,sizeof(value),256);
+    error=md_filter_reserve((void **)&f->sets,&f->set_capacity,f->set_count+1,sizeof(value),MD_FILTER_OBJECT_MAX);
     if (error) return error;
     if (f->next_handle==UINT64_MAX) return -ENOSPC;
     value.handle=f->next_handle++; f->sets[f->set_count++]=value;
@@ -409,6 +419,7 @@ static int elements(struct md_network_filter *f,const struct nlmsghdr *h,uint32_
     if (list->flags&~NLA_F_NESTED) return -EINVAL;
     if (!list->data && operation==NFT_MSG_DELSETELEM) { s->count=0; return 0; }
     if (!list->data) return -EINVAL;
+    struct md_filter_selection removed={0};
     struct md_netlink_cursor cursor={list->data,list->size};
     struct md_netlink_attribute item; int result;
     while ((result=md_netlink_attribute_next(&cursor,&item))>0) {
@@ -427,7 +438,12 @@ static int elements(struct md_network_filter *f,const struct nlmsghdr *h,uint32_
         memcpy(element.key,key[NFTA_DATA_VALUE].data,s->key_size);
         /* Deletion selects only the key. Clients may echo the old value,
          * which neither participates in matching nor acquires verdict edges. */
-        if (operation!=NFT_MSG_DELSETELEM && (s->flags&NFT_SET_MAP) && !element.end) {
+        if (operation==NFT_MSG_DELSETELEM) {
+            error=md_filter_element_select(s,&element,&removed);
+            if (error) return error;
+            continue;
+        }
+        if ((s->flags&NFT_SET_MAP) && !element.end) {
             if (s->data_size) {
                 struct attribute value[NFTA_DATA_MAX+1];
                 error=nested(&b[NFTA_SET_ELEM_DATA],BIT(NFTA_DATA_VALUE),value,NFTA_DATA_MAX+1);
@@ -436,23 +452,11 @@ static int elements(struct md_network_filter *f,const struct nlmsghdr *h,uint32_
                 if (!error) memcpy(element.data,value[NFTA_DATA_VALUE].data,s->data_size);
             } else error=md_nft_verdict(f,s->table,&b[NFTA_SET_ELEM_DATA],&element.verdict);
             if (error) return error;
-        } else if (operation!=NFT_MSG_DELSETELEM && b[NFTA_SET_ELEM_DATA].data) return -EINVAL;
-        size_t index=md_filter_set_position(s,element.key,element.end);
-        int found=index<s->count && s->elements[index].end==element.end
-            && !memcmp(element.key,s->elements[index].key,s->key_size);
-        if (operation==NFT_MSG_DELSETELEM) {
-            if (!found) return -ENOENT;
-            memmove(s->elements+index,s->elements+index+1,(s->count-index-1)*sizeof(*s->elements)); --s->count;
-        } else if (found) {
-            if (h->nlmsg_flags&NLM_F_EXCL) return -EEXIST;
-            s->elements[index]=element;
-        } else {
-            error=md_filter_reserve((void **)&s->elements,&s->capacity,s->count+1,sizeof(*s->elements),1024);
-            if (error) return error;
-            memmove(s->elements+index+1,s->elements+index,(s->count-index)*sizeof(*s->elements));
-            s->elements[index]=element; ++s->count;
-        }
+        } else if (b[NFTA_SET_ELEM_DATA].data) return -EINVAL;
+        error=md_filter_set_put(s,&element,!(h->nlmsg_flags&NLM_F_EXCL));
+        if (error) return error;
     }
+    if (!result && operation==NFT_MSG_DELSETELEM) md_filter_elements_delete(s,&removed);
     return result;
 }
 int md_nft_objects(struct md_network_filter *f,const struct nlmsghdr *h,uint32_t port,struct md_network_message *o) {

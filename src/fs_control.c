@@ -26,7 +26,9 @@ int md_fs_control_publish(int carrier,struct md_control_file file,struct md_fs_a
 static int control_open(struct md_filesystem *fs,struct md_mount_namespace *view,struct md_view_mount *mount,
         int fd,int flags,md_fs_control_opener open,void *context,struct md_fs_result *out,const struct md_fs_output *output) {
     struct md_fs_anchor *origin=NULL;
-    int error=md_view_anchor_duplicate(fs,view,mount,fd,&origin);
+    struct stat st;
+    if (fstat(fd,&st)) return -errno;
+    int error=md_view_anchor_pin(fs,view,mount,fd,&st,&origin);
     if (error) return error;
     struct md_control_file file={0};
     const struct md_identity *identity=fs->store->identity;
@@ -35,7 +37,7 @@ static int control_open(struct md_filesystem *fs,struct md_mount_namespace *view
     if (!error) {
         int native_flags=flags&~(O_CREAT|O_EXCL|O_TRUNC);
         if (file.ops) native_flags&=~O_NOATIME;
-        int carrier=md_reopen_file(fd,native_flags|O_CLOEXEC,&out->open_completion);
+        int carrier=md_reopen_file(fd,native_flags|O_CLOEXEC,&st,&out->open_completion);
         error=md_fs_control_publish(carrier,file,origin,identity,flags,out,output);
     }
     md_control_file_release(file);

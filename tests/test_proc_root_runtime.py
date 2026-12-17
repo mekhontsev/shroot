@@ -21,22 +21,19 @@ def main():
     try:
         suite.upload(Path(__file__).with_name('test_proc_root_guest.py'), suite.base + '/probe.py')
         suite.upload(Path(__file__).with_name('test_fd_selector_guest.py'), suite.base + '/selectors.py')
-        suite.command(base + ['--', '/bin/mkdir', target])
-        suite.command(base + ['--bind-ro', suite.base, target, '--deadline-seconds', '60', '--',
-                              '/usr/bin/python3', target + '/selectors.py'])
-        for wrapper in ([], ['/usr/bin/unshare', '--pid', '--fork', '--mount-proc']):
-            output = suite.command(base + ['--bind-ro', suite.base, target, '--deadline-seconds', '90',
-                                           '--'] + wrapper + ['/usr/bin/python3', '-X', 'faulthandler', target + '/probe.py'])
-            assert 'PASS foreign proc root: namespace, chroot, suffix' in output, output
+        with suite.guest_directories(base, target):
+            suite.command(base + ['--bind-ro', suite.base, target, '--deadline-seconds', '60', '--',
+                                  '/usr/bin/python3', target + '/selectors.py'])
+            for wrapper in ([], ['/usr/bin/unshare', '--pid', '--fork', '--mount-proc']):
+                output = suite.command(base + ['--bind-ro', suite.base, target, '--deadline-seconds', '90',
+                                               '--'] + wrapper + ['/usr/bin/python3', '-X', 'faulthandler', target + '/probe.py'])
+                assert 'PASS foreign proc root: namespace, chroot, suffix' in output, output
         suite.report['passed'] = True
     finally:
         try:
-            suite.command(base + ['--', '/bin/rmdir', target])
+            suite.command(['rm', '-rf', suite.base], quiet=True)
         finally:
-            try:
-                suite.command(['rm', '-rf', suite.base], quiet=True)
-            finally:
-                suite.finish()
+            suite.finish()
 
 
 if __name__ == '__main__':

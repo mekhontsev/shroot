@@ -17,22 +17,24 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+enum { POOLED_IOVECS = 8, MAX_PENDING_READS = 1024 };
 struct watch_read {
     struct watch_read *next;
-    struct seccomp_notif q;
-    int listener, reader, vector_count, vector;
+    uint64_t id;
+    pid_t pid;
+    int listener, reader, vector_count, vector, vectored;
     size_t copied;
-    struct iovec vectors[1024];
     struct md_fs_worker *worker;
+    struct iovec vectors[];
 };
 struct md_watch_broker {
     struct md_fs_worker *worker;
     struct watch_read *pending, **tail, *free;
-    unsigned allocated;
+    unsigned active;
     char output[65536];
 };
 static int valid(struct watch_read *r) {
-    return !md_notification_validate(r->listener,r->q.id);
+    return !md_notification_validate(r->listener,r->id);
 }
 static int reply(int listener, uint64_t id, long result, int flags) {
     struct seccomp_notif_resp response = {.id = id, .flags = flags,
@@ -43,15 +45,31 @@ static int reply(int listener, uint64_t id, long result, int flags) {
 static int deliver(void *context, const void *data, size_t size) {
     struct watch_read *r = context;
     if (!size) return valid(r) ? 0 : -ECANCELED;
-    ssize_t n=md_fs_worker_copy_to_task(r->worker,r->q.pid,r->listener,r->q.id,
+    ssize_t n=md_fs_worker_copy_to_task(r->worker,r->pid,r->listener,r->id,
         (uintptr_t)r->vectors[r->vector].iov_base,data,size);
     if (n==-EPERM || n==-EACCES) return -EACCES;
     if (n==-ECANCELED) return -ECANCELED;
     return n == (ssize_t)size ? 0 : -EFAULT;
 }
+static struct watch_read *acquire(struct md_watch_broker *b, int count) {
+    if (b->active >= MAX_PENDING_READS) return NULL;
+    struct watch_read *r;
+    if (count <= POOLED_IOVECS && b->free) {
+        r = b->free; b->free = r->next;
+    } else {
+        int capacity = count > POOLED_IOVECS ? count : POOLED_IOVECS;
+        r = malloc(sizeof(*r) + capacity * sizeof(r->vectors[0]));
+        if (!r) return NULL;
+    }
+    ++b->active;
+    r->vector_count = count;
+    return r;
+}
 static void recycle(struct md_watch_broker *b, struct watch_read *r) {
     close(r->reader); r->reader = -1;
-    r->next = b->free; b->free = r;
+    --b->active;
+    if (r->vector_count > POOLED_IOVECS) free(r);
+    else { r->next = b->free; b->free = r; }
 }
 /* 1 completed, 0 waiting, negative service error. Kernel inotify uses legacy
  * readv: a record must fit within one iovec, not the sum of their lengths. */
@@ -59,7 +77,7 @@ static int run(struct md_watch_broker *b, struct md_inode_store *s, struct watch
     if (!valid(r)) return 1;
     long result = 0;
     while (r->vector < r->vector_count) {
-        if (r->q.data.nr == SYS_readv && !r->vectors[r->vector].iov_len) { r->vector++; continue; }
+        if (r->vectored && !r->vectors[r->vector].iov_len) { r->vector++; continue; }
         size_t capacity = r->vectors[r->vector].iov_len;
         if (capacity > sizeof(b->output)) capacity = sizeof(b->output);
         result = md_inode_watch_read(s, r->reader, b->output, capacity, deliver, r);
@@ -76,7 +94,7 @@ static int run(struct md_watch_broker *b, struct md_inode_store *s, struct watch
     }
     if (r->copied) result = (long)r->copied;
     else if (result == -EACCES) result = MD_WATCH_TASK_AFFINE;
-    int error = reply(r->listener, r->q.id, result, 0);
+    int error = reply(r->listener, r->id, result, 0);
     return error ? error : 1;
 }
 struct md_watch_broker *md_watch_broker_create(struct md_fs_worker *worker) {
@@ -111,20 +129,20 @@ int md_watch_broker_submit(struct md_watch_broker *b, struct md_inode_store *s, 
         close(reader);
         return reply(listener, q->id, result, 0);
     }
-    struct watch_read *r = b->free;
-    if (r) b->free = r->next;
-    else if (b->allocated < 1024) { r = calloc(1, sizeof(*r)); if (r) b->allocated++; }
+    int vectored = q->data.nr == SYS_readv;
+    if (vectored && q->data.args[2] > MD_WATCH_IOV_MAX) {
+        close(reader); return reply(listener, q->id, -EINVAL, 0);
+    }
+    struct watch_read *r = acquire(b, vectored ? (int)q->data.args[2] : 1);
     if (!r) { close(reader); return reply(listener, q->id, -ENOMEM, 0); }
-    r->reader = reader; r->listener = listener; r->q = *q;
+    r->reader = reader; r->listener = listener; r->id = q->id;
+    r->pid = q->pid; r->vectored = vectored;
     r->worker=b->worker;
     r->vector = 0; r->copied = 0;
     int error = 0;
-    if (q->data.nr == SYS_read) {
-        r->vector_count = 1;
+    if (!vectored) {
         r->vectors[0] = (struct iovec){(void *)q->data.args[1], q->data.args[2]};
-    } else if (q->data.args[2] > 1024) error = -EINVAL;
-    else {
-        r->vector_count = (int)q->data.args[2];
+    } else {
         size_t bytes = (size_t)r->vector_count * sizeof(struct iovec);
         struct iovec local = {r->vectors, bytes}, remote = {(void *)q->data.args[1], bytes};
         if (bytes) {
@@ -132,12 +150,11 @@ int md_watch_broker_submit(struct md_watch_broker *b, struct md_inode_store *s, 
             if (copied != (ssize_t)bytes)
                 error = copied < 0 && (errno == EPERM || errno == EACCES) ? -EACCES : -EFAULT;
         }
-        size_t total = 0;
-        for (int i = 0; !error && i < r->vector_count; ++i) {
-            if (r->vectors[i].iov_len > (size_t)SSIZE_MAX - total) error = -EINVAL;
-            else total += r->vectors[i].iov_len;
+        if (!error) {
+            ssize_t total = md_watch_iov_size(r->vectors, r->vector_count);
+            if (total < 0) error = (int)total;
+            else if (!total) r->vector = r->vector_count;
         }
-        if (!error && !total) r->vector_count = 0;
     }
     if (error) { recycle(b, r); return reply(listener, q->id, error == -EACCES ? MD_WATCH_TASK_AFFINE : error, 0); }
     int done = run(b, s, r);
@@ -152,10 +169,14 @@ int md_watch_broker_progress(struct md_watch_broker *b, struct md_inode_store *s
     while (*link) {
         struct watch_read *r = *link;
         int done = run(b, s, r);
-        if (done) { *link = r->next; recycle(b, r); if (done < 0) return done; }
+        if (done) {
+            *link = r->next;
+            if (!*link) b->tail = link;
+            recycle(b, r);
+            if (done < 0) return done;
+        }
         else link = &r->next;
     }
-    b->tail = link;
     return 0;
 }
 void md_watch_broker_destroy(struct md_watch_broker *b) {

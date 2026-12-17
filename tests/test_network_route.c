@@ -158,7 +158,7 @@ static void route_metrics(void) {
     assert(!md_network_endpoint_open(n,0,AF_INET6,SOCK_DGRAM,0,&socket,&fd));
     struct sockaddr_in6 address={.sin6_family=AF_INET6,.sin6_port=htons(12345)};
     memcpy(&address.sin6_addr,destination.bytes,16);
-    assert(!md_network_endpoint_autobind(socket,fd,&root,(void *)&address,sizeof(address),0));
+    assert(!md_network_endpoint_prepare(socket,fd,(void *)&address,sizeof(address),NULL,NULL,NULL));
     assert(!md_network_endpoint_connected(socket,fd,(void *)&address,sizeof(address)));
     assert(!ack(n,&root,h,NULL));
     mtu=1280; memcpy(RTA_DATA(mtu_attribute),&mtu,4);
@@ -431,7 +431,7 @@ static void policy_routes(unsigned family) {
     assert(n->rule_count==original);
     int queue[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,queue));
     unsigned group=family==AF_INET6 ? RTNLGRP_IPV6_RULE : RTNLGRP_IPV4_RULE;
-    struct md_network_listener observer={.peer=queue[0],.protocol=NETLINK_ROUTE,.groups=1U<<(group-1)};
+    struct md_network_listener observer={.peer=queue[0],.protocol=NETLINK_ROUTE,.groups.mask=1U<<(group-1)};
     n->listeners=&observer;
     assert(md_network_route(n,&root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),&refusal)==-EAGAIN);
     assert(n->rule_count==original+1);
@@ -486,6 +486,32 @@ static void policy_routes(unsigned family) {
     n->listeners=NULL; close(queue[0]); close(queue[1]);
     md_identity_release(&root); md_identity_release(&user); md_network_namespace_release(n);
 }
+static int reject_before_activation(void *context,const void *data,size_t size) {
+    assert(!md_network_endpoint_enabled(context));
+    return reject_response(NULL,data,size);
+}
+static void packet_pair(struct md_network_namespace *n,const struct md_identity *root,unsigned live) {
+    struct packet p,reply;
+    struct nlmsghdr *h=request(&p,RTM_NEWLINK,NLM_F_CREATE|NLM_F_EXCL);
+    attr(h,IFLA_IFNAME,"pair0",6);
+    struct rtattr *info=attr(h,IFLA_LINKINFO,NULL,0);
+    attr(h,IFLA_INFO_KIND,"veth",5);
+    info->rta_len=(char *)h+h->nlmsg_len-(char *)info;
+    struct md_network_publication refusal={.publish=reject_response};
+    unsigned first=n->fabric->next_index;
+    uint64_t policy=n->next_policy;
+    assert(md_network_route(n,root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),&refusal)==-EAGAIN);
+    assert(!md_network_interface_find(n,0,"pair0") && md_network_stack_has_link(n,live));
+    assert(!md_network_stack_has_link(n,first) && !md_network_stack_has_link(n,first+1));
+    assert(n->fabric->next_index==first && n->next_policy==policy);
+    assert(!ack(n,root,h,NULL));
+    assert(md_network_stack_has_link(n,first) && md_network_stack_has_link(n,first+1));
+    h=request(&p,RTM_DELLINK,0);
+    ((struct ifinfomsg *)NLMSG_DATA(h))->ifi_index=(int)first;
+    assert(!ack(n,root,h,NULL));
+    assert(!md_network_stack_has_link(n,first) && !md_network_stack_has_link(n,first+1));
+    assert(md_network_stack_has_link(n,live));
+}
 static void vxlan_neighbors(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE);
     struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
@@ -497,24 +523,38 @@ static void vxlan_neighbors(void) {
     test_network_v4(underlay,local.v4,24);
     struct packet p,reply;
     struct nlmsghdr *h=request(&p,RTM_NEWLINK,NLM_F_CREATE|NLM_F_EXCL);
-    attr(h,IFLA_IFNAME,"vx0",4);
+    struct rtattr *name=attr(h,IFLA_IFNAME,"vx0",4);
     struct rtattr *info=attr(h,IFLA_LINKINFO,NULL,0);
     attr(h,IFLA_INFO_KIND,"vxlan",6);
     struct rtattr *data=attr(h,IFLA_INFO_DATA,NULL,0);
     uint32_t vni=71; uint16_t port=htons(4789); unsigned char learning=0;
-    attr(h,IFLA_VXLAN_ID,&vni,4); attr(h,IFLA_VXLAN_PORT,&port,2);
+    struct rtattr *id=attr(h,IFLA_VXLAN_ID,&vni,4); attr(h,IFLA_VXLAN_PORT,&port,2);
     attr(h,IFLA_VXLAN_LINK,&uplink,4); attr(h,IFLA_VXLAN_LOCAL,local.bytes,4);
     attr(h,IFLA_VXLAN_LEARNING,&learning,1);
     data->rta_len=(char *)h+h->nlmsg_len-(char *)data;
     info->rta_len=(char *)h+h->nlmsg_len-(char *)info;
     assert(ack(n,&user,h,NULL)==-EPERM && !n->vxlan);
-    struct md_network_publication refusal={.publish=reject_response};
+    struct md_network_publication refusal={.publish=reject_before_activation,.context=n};
     assert(md_network_route(n,&root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),&refusal)==-EAGAIN);
     assert(!n->vxlan && !n->stack && !atomic_load(&n->packet_enabled) && !md_network_interface_find(n,0,"vx0"));
+    refusal=(struct md_network_publication){.publish=reject_response};
     assert(!ack(n,&root,h,NULL));
     struct md_network_interface *link=md_network_interface_find(n,0,"vx0");
     assert(link && n->vxlan && link->kind==MD_LINK_VXLAN && link->vxlan.id==vni && link->info.mtu==1450);
+    assert(link->ipv6.mtu==link->info.mtu);
     unsigned index=link->info.index;
+    assert(md_network_stack_has_link(n,uplink) && md_network_stack_has_link(n,index));
+    packet_pair(n,&root,index);
+    struct md_network_vxlan_port *shared=n->vxlan;
+    memcpy(RTA_DATA(name),"vx1",4);
+    assert(ack(n,&root,h,NULL)==-EEXIST);
+    uint32_t other=vni+1;
+    memcpy(RTA_DATA(id),&other,sizeof(other));
+    assert(!ack(n,&root,h,NULL) && n->vxlan==shared);
+    h=request(&p,RTM_DELLINK,0);
+    attr(h,IFLA_IFNAME,"vx1",4);
+    assert(!ack(n,&root,h,NULL) && n->vxlan==shared && md_network_stack_has_link(n,index));
+    link=md_network_interface_find(n,index,NULL);
     unsigned char mac[6]={2,0,0,0,0,9},observed[6];
     for(unsigned family=0;family<3;++family) {
         unsigned af=family==0 ? AF_INET : family==1 ? AF_INET6 : AF_BRIDGE;
@@ -563,6 +603,10 @@ static void vxlan_neighbors(void) {
     assert(length>0);
     for(struct nlmsghdr *message=(void *)reply.bytes;NLMSG_OK(message,length);message=NLMSG_NEXT(message,length))
         assert(message->nlmsg_type!=RTM_NEWNEIGH);
+    uint32_t zero=0;
+    attr(h,NDA_IFINDEX,&zero,sizeof(zero));
+    attr(h,NDA_IFINDEX,&zero,sizeof(zero));
+    assert(ack(n,&root,h,NULL)==-EINVAL);
     md_identity_release(&root); md_identity_release(&user); md_network_namespace_release(n);
     puts("PASS VXLAN/neighbors: control-plane authority, failed publication rollback, indexed IPv4/IPv6/FDB and socket retirement");
 }
@@ -576,11 +620,27 @@ static void neighbor_ioctl(void) {
     memcpy(&arp.arp_pa,&address,sizeof(address));
     const unsigned char mac[6]={2,1,2,3,4,5}; memcpy(arp.arp_ha.sa_data,mac,6);
     assert(!md_network_stack_arp(n,SIOCSARP,&arp) && !n->stack);
+    /* Insert on both sides, replace in the middle, then remove the middle. */
+    const unsigned char keys[]={7,1,6,3,5,4,2};
+    for (unsigned i=0;i<sizeof(keys);++i) {
+        address.sin_addr.s_addr=htonl(0xc0000200+keys[i]);
+        memcpy(&arp.arp_pa,&address,sizeof(address));
+        arp.arp_ha.sa_data[5]=keys[i];
+        assert(!md_network_stack_arp(n,SIOCSARP,&arp));
+    }
+    memcpy(arp.arp_ha.sa_data,mac,6);
+    assert(!md_network_stack_arp(n,SIOCSARP,&arp));
     memset(arp.arp_ha.sa_data,0,6);
     assert(!md_network_stack_arp(n,SIOCGARP,&arp) && (arp.arp_flags&ATF_PERM)
         && !memcmp(arp.arp_ha.sa_data,mac,6));
     assert(!md_network_stack_arp(n,SIOCDARP,&arp) && !n->stack);
     assert(md_network_stack_arp(n,SIOCGARP,&arp)==-ENXIO);
+    for (unsigned i=1;i<=7;++i) {
+        if (i==2) continue;
+        address.sin_addr.s_addr=htonl(0xc0000200+i);
+        memcpy(&arp.arp_pa,&address,sizeof(address));
+        assert(!md_network_stack_arp(n,SIOCGARP,&arp) && arp.arp_ha.sa_data[5]==(char)i);
+    }
     md_network_namespace_release(n);
     puts("PASS static neighbors: ioctl and netlink share one catalog without requiring a packet stack");
 }
@@ -608,8 +668,14 @@ static void link_flags(void) {
     assert((link->info.flags&(IFF_UP|IFF_PROMISC))==IFF_UP);
     m->ifi_flags=0;
     unsigned mtu=1400;
-    attr(h,IFLA_MTU,&mtu,sizeof(mtu));
+    struct rtattr *limit=attr(h,IFLA_MTU,&mtu,sizeof(mtu));
     assert(!ack(n,&root,h,NULL) && link->info.mtu==mtu && (link->info.flags&IFF_UP));
+    assert(link->ipv6.mtu==mtu);
+    link->ipv6.mtu=1300;
+    mtu=1480; memcpy(RTA_DATA(limit),&mtu,sizeof(mtu));
+    assert(!ack(n,&root,h,NULL) && link->ipv6.mtu==1300);
+    mtu=1280; memcpy(RTA_DATA(limit),&mtu,sizeof(mtu));
+    assert(!ack(n,&root,h,NULL) && link->ipv6.mtu==mtu);
     md_network_namespace_release(n); md_identity_release(&root); md_identity_release(&user);
     puts("PASS link flags: TAP UP/NOARP, permissions, masked/unmasked state and attribute-only preservation");
 }
@@ -630,7 +696,7 @@ static void sysfs_no_directory_pins(int root) {
     }
     assert(!closedir(fds));
 }
-static void sysfs_refresh_budget(struct md_sysfs *view,unsigned index) {
+static void sysfs_refresh_budget(struct md_network_namespace *n,struct md_sysfs *view,unsigned index) {
     int root=md_sysfs_root(view);
     sysfs_no_directory_pins(root);
     /* Fail first while acquiring the pair, then while staging a new veth.
@@ -657,11 +723,64 @@ static void sysfs_refresh_budget(struct md_sysfs *view,unsigned index) {
     struct md_sysfs_node node;
     limit.rlim_cur=0;
     assert(!setrlimit(RLIMIT_NOFILE,&limit));
-    int error=md_sysfs_node(view,fd,&node);
+    int error=md_sysfs_node(view,fd,NULL,&node);
     assert(!setrlimit(RLIMIT_NOFILE,&saved));
     assert(!error && node.interface==index && S_ISREG(node.stat.st_mode));
+    assert(node.stat.st_blksize==getpagesize() && node.stat.st_size==getpagesize());
+    /* Forwarding policy invalidates flows but changes no link in sysfs. */
+    uint32_t forwarding[2]={!n->ipv4_forward};
+    assert(!md_network_parameter_write(n,MD_NET_IPV4_FORWARD,MD_NET_SCOPE_ALL,forwarding));
+    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    error=md_sysfs_refresh(view);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    assert(!error);
+    forwarding[0]=!forwarding[0];
+    assert(!md_network_parameter_write(n,MD_NET_IPV4_FORWARD,MD_NET_SCOPE_ALL,forwarding));
     assert(!close(fd));
     puts("PASS sysfs directory retirement, refresh retry and unchanged lookup without free descriptors");
+}
+static void peer_deletion(const struct md_identity *root) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE);
+    struct md_network_namespace *peer=md_network_namespace_copy(n,NULL);
+    unsigned index,peer_index;
+    assert(!md_network_interface_add(n,MD_LINK_VETH,"local",&index));
+    assert(!md_network_interface_add(peer,MD_LINK_VETH,"other",&peer_index));
+    struct md_network_interface *other=md_network_interface_find(peer,peer_index,NULL);
+    other->peer=index;
+    md_network_interface_find(n,index,NULL)->peer=peer_index;
+    struct md_ip_address ip=md_ip_v4(htonl(0xc00002aa));
+    unsigned char mac[6]={2,1,2,3,4,5};
+    assert(md_network_neighbor_arp(peer,other,SIOCSARP,ip,mac,1)==1);
+    struct packet p,reply;
+    struct nlmsghdr *h=request(&p,RTM_DELLINK,0);
+    ((struct ifinfomsg *)NLMSG_DATA(h))->ifi_index=index;
+    struct md_network_publication refusal={.publish=reject_response};
+    /* A namespace selector for a move must not displace the real peer
+     * from the rollback journal of a delete. */
+    unsigned length=h->nlmsg_len,fd=7;
+    struct md_network_target self={.context=n,.resolve=resolve};
+    attr(h,IFLA_NET_NS_FD,&fd,sizeof(fd));
+    assert(md_network_route(n,root,h,h->nlmsg_len,91,0,&self,reply.bytes,sizeof(reply),&refusal)==-EAGAIN);
+    assert(md_network_interface_find(n,index,NULL) && md_network_interface_find(peer,peer_index,NULL));
+    assert(ack(n,root,h,&self)==-EOPNOTSUPP);
+    h->nlmsg_len=length;
+    assert(md_network_route(n,root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),&refusal)==-EAGAIN);
+    other=md_network_interface_find(peer,peer_index,NULL);
+    assert(other && md_network_neighbor_mac(peer,other,ip,mac));
+
+    /* Once the peer has received the deletion, a lost ACK cannot undo it. */
+    int updates[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,updates));
+    struct md_network_listener listener={.peer=updates[0],.protocol=NETLINK_ROUTE,.groups.mask=RTMGRP_NEIGH};
+    assert(!peer->listeners); peer->listeners=&listener;
+    assert(md_network_route(n,root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),&refusal)==-EAGAIN);
+    assert(!md_network_interface_find(n,index,NULL) && !md_network_interface_find(peer,peer_index,NULL));
+    assert(recv(updates[1],reply.bytes,sizeof(reply),MSG_DONTWAIT)>
+        (ssize_t)(sizeof(struct md_network_packet)+NLMSG_LENGTH(sizeof(struct ndmsg))));
+    const struct nlmsghdr *event=(const void *)(reply.bytes+sizeof(struct md_network_packet));
+    assert(event->nlmsg_type==RTM_DELNEIGH && ((struct ndmsg *)NLMSG_DATA(event))->ndm_ifindex==(int)peer_index);
+    assert(recv(updates[1],reply.bytes,sizeof(reply),MSG_DONTWAIT)<0 && errno==EAGAIN);
+    peer->listeners=NULL; close(updates[0]); close(updates[1]);
+    md_network_namespace_release(peer); md_network_namespace_release(n);
 }
 void test_network_route(void) {
     link_flags();
@@ -725,14 +844,25 @@ void test_network_route(void) {
     info->rta_len=(char *)h+h->nlmsg_len-(char *)info;
     assert(!ack(n,&root,h,NULL) && n->count==5);
     unsigned endpoint=md_network_interface_find(n,0,"veth-guest")->info.index;
-    sysfs_refresh_budget(sysfs,endpoint);
+    sysfs_refresh_budget(n,sysfs,endpoint);
     assert(md_network_interface_find(n,endpoint,NULL)->info.tx_queue_length==77);
     struct md_fd_object *socket=md_network_socket_new(n);
     assert(socket && md_network_interface_ioctl(SIOCGIFHWADDR) && md_network_interface_ioctl(SIOCSIFHWADDR));
     struct md_network_bridge_ioctl br={.name="br-test",.args={BRCTL_SET_BRIDGE_FORWARD_DELAY,0}};
     unsigned long bridge_io[6]={0,SIOCDEVPRIVATE};
+    int updates[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,updates));
+    struct md_network_listener listener={.peer=updates[0],.protocol=NETLINK_ROUTE,.groups.mask=RTMGRP_LINK};
+    assert(!n->listeners); n->listeners=&listener;
     assert(md_network_socket_call(socket,&user,SYS_ioctl,bridge_io,&br,sizeof(br),sizeof(br),1,NULL,NULL,NULL)==-EPERM);
     assert(!md_network_socket_call(socket,&root,SYS_ioctl,bridge_io,&br,sizeof(br),sizeof(br),1,NULL,NULL,NULL));
+    struct packet event;
+    assert(recv(updates[1],event.bytes,sizeof(event),MSG_DONTWAIT)>
+        (ssize_t)(sizeof(struct md_network_packet)+NLMSG_LENGTH(sizeof(struct ifinfomsg))));
+    const struct nlmsghdr *update=(const void *)(event.bytes+sizeof(struct md_network_packet));
+    assert(update->nlmsg_type==RTM_NEWLINK && ((struct ifinfomsg *)NLMSG_DATA(update))->ifi_index==(int)bridge);
+    assert(!md_network_socket_call(socket,&root,SYS_ioctl,bridge_io,&br,sizeof(br),sizeof(br),1,NULL,NULL,NULL));
+    assert(recv(updates[1],event.bytes,sizeof(event),MSG_DONTWAIT)<0 && errno==EAGAIN);
+    n->listeners=NULL; close(updates[0]); close(updates[1]);
     br.args[0]=BRCTL_GET_BRIDGE_INFO;
     assert(!md_network_socket_call(socket,&user,SYS_ioctl,bridge_io,&br,sizeof(br),sizeof(br),1,NULL,NULL,NULL));
     assert(!br.info.forward_delay && !br.info.stp_enabled);
@@ -824,9 +954,11 @@ void test_network_route(void) {
     assert(sysctl.ops->read(sysctl.context,&actor,value,sizeof(value),0)==2 && !memcmp(value,"2\n",2));
     assert(!ack(n,&root,h,&target));
     assert(!md_network_interface_find(n,endpoint,NULL));
-    assert(md_network_interface_find(child,endpoint,NULL));
+    const struct md_network_interface *moved=md_network_interface_find(child,endpoint,NULL);
+    assert(moved && moved->info.mtu==1400 && moved->ipv6.mtu==moved->info.mtu);
     assert(sysctl.ops->read(sysctl.context,&actor,value,sizeof(value),0)==-ENODEV);
     assert(!md_network_interface_move(child,endpoint,n,"veth-guest"));
+    assert(md_network_interface_find(n,endpoint,NULL)->ipv6.mtu==1400);
     assert(sysctl.ops->read(sysctl.context,&actor,value,sizeof(value),0)==-ENODEV);
     assert(sysctl.ops->write(sysctl.context,&actor,"1",1,0)==-ENODEV);
     struct md_control_file reopened=md_network_sysctl_new(n,MD_NET_RP_FILTER,"veth-guest",NULL);
@@ -1051,6 +1183,8 @@ void test_network_route(void) {
     assert(generated && direct && generated->peer==direct->info.index && direct->peer==generated->info.index);
     assert(generated->master==bridge);
     assert(direct->info.mtu==peer_mtu && !memcmp(direct->info.address,peer_mac,sizeof(peer_mac)));
+    assert(direct->ipv6.mtu==peer_mtu);
+    assert(generated->info.mtu==1500 && generated->ipv6.mtu==generated->info.mtu);
     unsigned generated_index=generated->info.index;
     assert(ack(n,&root,h,&target)==-EEXIST);
     assert(n->count==before+1 && child->count==child_before+1);
@@ -1214,11 +1348,34 @@ void test_network_route(void) {
     assert(fstatat(md_sysfs_root(sysfs),"class/net/br-test",&bridge_node,0)==-1 && errno==ENOENT);
     md_sysfs_release(sysfs);
     md_network_namespace_release(child); md_network_namespace_release(n);
+    peer_deletion(&root);
     md_identity_release(&root); md_identity_release(&user);
     puts("PASS route netlink: permissions, bridge/veth, namespace handles, atomic rejection and multipart dumps");
 }
 
+static void connected_metrics(unsigned family) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE);
+    struct md_ip_address dst;
+    assert(n && !md_network_profile_ip(family==AF_INET ? "192.0.2.42" : "2001:db8::42",&dst));
+    unsigned index[2];
+    for (unsigned i=0;i<2;++i) {
+        assert(!md_network_interface_add(n,MD_LINK_VETH,i ? "b" : "a",&index[i]));
+        struct md_network_interface *link=md_network_interface_find(n,index[i],NULL);
+        link->info.flags|=IFF_UP;
+        struct md_network_ip_assignment a={.address=dst,.prefix=family==AF_INET ? 24 : 64,
+            .route_metric=i ? 100 : 200,.flags=IFA_F_PERMANENT};
+        a.address.bytes[md_ip_size(dst)-1]=i+1;
+        assert(!md_network_interface_address(link,a,0,1));
+    }
+    struct md_network_route_entry route;
+    assert(md_network_route_find(n,dst,&route) && route.interface==index[1] && route.metric==100);
+    assert(md_network_route_lookup(n,dst,index[0],&route) && route.metric==200);
+    md_network_interface_find(n,index[0],NULL)->addresses[0].route_metric=100;
+    assert(md_network_route_find(n,dst,&route) && route.interface==index[0]);
+    md_network_namespace_release(n);
+}
 void test_network_route_lifetimes(void) {
+    connected_metrics(AF_INET); connected_metrics(AF_INET6);
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
     struct md_identity root=md_identity_new(0,0);
     struct packet p,reply;
@@ -1249,18 +1406,32 @@ void test_network_route_lifetimes(void) {
     h=request(&p,RTM_NEWNEXTHOP,NLM_F_CREATE|NLM_F_EXCL);
     h->nlmsg_len=NLMSG_LENGTH(sizeof(struct nhmsg));
     *(struct nhmsg *)NLMSG_DATA(h)=(struct nhmsg){.nh_family=AF_INET6,.nh_protocol=RTPROT_RA};
-    attr(h,NHA_ID,&id,4); attr(h,NHA_OIF,&index,4); attr(h,NHA_GATEWAY,gateway.bytes,16);
+    struct rtattr *next_id=attr(h,NHA_ID,&id,4);
+    attr(h,NHA_OIF,&index,4); attr(h,NHA_GATEWAY,gateway.bytes,16);
     assert(md_network_route(n,&root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),&refusal)==-EAGAIN);
     assert(!n->nexthop_count);
     assert(!ack(n,&root,h,NULL) && n->nexthop_count==1);
     assert(ack(n,&root,h,NULL)==-EEXIST);
+    uint32_t other=id+1;
+    memcpy(RTA_DATA(next_id),&other,sizeof(other));
+    assert(!ack(n,&root,h,NULL) && n->nexthop_count==2);
     h=request(&p,RTM_NEWROUTE,NLM_F_CREATE|NLM_F_EXCL);
     h->nlmsg_len=NLMSG_LENGTH(sizeof(struct rtmsg));
     *(struct rtmsg *)NLMSG_DATA(h)=(struct rtmsg){.rtm_family=AF_INET6,.rtm_dst_len=64,
         .rtm_table=RT_TABLE_MAIN,.rtm_type=RTN_UNICAST,.rtm_protocol=RTPROT_RA};
     uint32_t seconds=45;
-    attr(h,RTA_DST,destination.bytes,16); attr(h,RTA_NH_ID,&id,4); attr(h,RTA_EXPIRES,&seconds,4);
+    attr(h,RTA_DST,destination.bytes,16);
+    struct rtattr *via=attr(h,RTA_NH_ID,&id,4);
+    attr(h,RTA_EXPIRES,&seconds,4);
     assert(!ack(n,&root,h,NULL));
+    /* Two IDs can name the same gateway. Only one owns this route. */
+    h->nlmsg_type=RTM_DELROUTE; h->nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK;
+    memcpy(RTA_DATA(via),&other,sizeof(other));
+    assert(ack(n,&root,h,NULL)==-ESRCH);
+    memset(RTA_DATA(via),0,sizeof(id));
+    assert(ack(n,&root,h,NULL)==-EINVAL);
+    h=request(&p,RTM_DELNEXTHOP,0); h->nlmsg_len=NLMSG_LENGTH(sizeof(struct nhmsg));
+    attr(h,NHA_ID,&other,4); assert(!ack(n,&root,h,NULL) && n->nexthop_count==1);
     pthread_mutex_lock(&n->fabric->lock);
     struct md_network_interface *link=md_network_interface_find(n,index,NULL);
     struct md_network_ip_assignment *a=NULL;
@@ -1281,7 +1452,7 @@ void test_network_route_lifetimes(void) {
     attr(h,NHA_ID,&id,4); assert(!ack(n,&root,h,NULL) && !n->nexthop_count);
     assert(ack(n,&root,h,NULL)==-ENOENT);
     int queue[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,queue));
-    struct md_network_listener observer={.peer=queue[0],.protocol=NETLINK_ROUTE,.groups=RTMGRP_IPV6_IFADDR};
+    struct md_network_listener observer={.peer=queue[0],.protocol=NETLINK_ROUTE,.groups.mask=RTMGRP_IPV6_IFADDR};
     n->listeners=&observer;
     h=request(&p,RTM_NEWADDR,NLM_F_CREATE|NLM_F_EXCL); h->nlmsg_len=NLMSG_LENGTH(sizeof(struct ifaddrmsg));
     *(struct ifaddrmsg *)NLMSG_DATA(h)=(struct ifaddrmsg){.ifa_family=AF_INET6,.ifa_prefixlen=64,.ifa_index=index};
@@ -1289,7 +1460,7 @@ void test_network_route_lifetimes(void) {
     struct md_network_publication lost_ack={.context=&queue[1],.publish=reject_after_notification};
     assert(md_network_route(n,&root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),&lost_ack)==-EAGAIN);
     assert(md_network_interface_has(md_network_interface_find(n,index,NULL),address));
-    observer.groups=RTMGRP_IPV6_ROUTE|RTMGRP_IPV6_IFADDR;
+    md_netlink_groups_bind(&observer.groups,RTMGRP_IPV6_ROUTE|RTMGRP_IPV6_IFADDR);
     h->nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|NLM_F_REPLACE;
     ((struct ifaddrmsg *)NLMSG_DATA(h))->ifa_prefixlen=80;
     assert(!ack(n,&root,h,NULL));

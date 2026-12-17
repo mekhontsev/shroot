@@ -35,6 +35,7 @@
 #include "private_memory.h"
 #include "proc_control.h"
 #include "proc_file.h"
+#include "procfs_view.h"
 #include "proc_namespace.h"
 #include "proc_paths.h"
 #include "proc_static.h"
@@ -66,6 +67,7 @@
 #include <linux/nsfs.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+static struct proc_owner proc_selected_owner(pid_t pid,struct thread *t);
 static int proc_node_stat(struct proc_owner target, enum md_proc_file_kind kind,
         struct md_proc_file_node *node, struct stat *value);
 static void proc_metadata_value(struct md_proc_metadata_result *out,const struct stat *st,
@@ -137,7 +139,7 @@ static int proc_snapshot_collect(struct thread *t,const struct md_proc_open_requ
 
 /* Consumes the snapshot FD, retaining it through destination publication. */
 static int proc_snapshot_install(struct thread *t,const struct seccomp_notif *q,int fd) {
-    struct md_fd_object *pin=md_fd_native_pin_new(fd,NULL);
+    struct md_fd_object *pin=md_fd_native_pin_new(fd);
     struct md_notification_result *r=&t->proc.delivery;
     int error=pin ? md_notification_result_fd(r,&q->data,t->resources.files,
         fd,pin,(unsigned)q->data.args[3]&O_CLOEXEC) : -errno;
@@ -155,7 +157,7 @@ void proc_image_request(struct thread *t,const struct seccomp_notif *q) {
         return;
     }
     struct thread *target=find_thread((pid_t)q->data.args[1]);
-    struct proc_owner owner=proc_owner((pid_t)q->data.args[1]);
+    struct proc_owner owner=proc_selected_owner((pid_t)q->data.args[1],target);
     const struct md_private_memory_access *access=target ? md_memory_private_access(target->memory) : NULL;
     /* Cmdline is public; auxv still requires the guest's ptrace authority. */
     int allowed=!md_domain_restricted(t->resources.fs)
@@ -175,12 +177,10 @@ void proc_image_request(struct thread *t,const struct seccomp_notif *q) {
     } else {
         struct md_file_snapshot snapshot={.fd=-1};
         error=md_file_snapshot_begin_direct(&snapshot,direct_root,(unsigned)q->data.args[3]);
-        if (!error) error=md_file_snapshot_append(&snapshot,bytes,(size_t)size);
         if (!error) {
-            int fd=md_file_snapshot_finish(&snapshot);
+            int fd=md_file_snapshot_finish(&snapshot,bytes,(size_t)size);
             error=fd<0 ? fd : proc_snapshot_install(t,q,fd);
         }
-        md_file_snapshot_close(&snapshot);
     }
     free(bytes);
     SUPERVISOR_TRACE("PROBE proc-image caller=%d target=%d kind=%llu image=%#lx memory=%d size=%zd error=%d\n",
@@ -214,12 +214,14 @@ struct md_proc_file *proc_file_capture(struct thread *t, int fd) {
     return file;
 }
 
-struct proc_owner proc_owner(pid_t pid) {
-    struct thread *t=find_thread(pid);
+static struct proc_owner proc_selected_owner(pid_t pid,struct thread *t) {
     if (t && t->born) return (struct proc_owner){pid,&t->identity,&t->resources,
         md_pid_identity_namespace(t->resources.pid),t->resources.cgroup,t->resources.process};
     struct md_task_retired_view retired=md_task_registry_retired(tasks,pid);
     return (struct proc_owner){pid,retired.identity,NULL,md_pid_identity_namespace(retired.pid),retired.cgroup,retired.process};
+}
+struct proc_owner proc_owner(pid_t pid) {
+    return proc_selected_owner(pid,find_thread(pid));
 }
 
 static int proc_node_stat(struct proc_owner target, enum md_proc_file_kind kind,
@@ -260,15 +262,15 @@ static struct md_control_file proc_control_view(struct thread *t,enum md_proc_ki
         return md_network_proc_new(target->resources.network,(enum md_network_table)(kind-MD_PROC_NET_TCP));
     }
     if (kind==MD_PROC_MAX_USER_NAMESPACES) return md_user_sysctl_new(t->identity.user_namespace,NULL);
-    if (md_proc_static(kind)) return md_proc_static_new(kind,t->identity.user_namespace,NULL,t->resources.network);
-    return md_network_sysctl_new(t->resources.network,
-        (enum md_network_parameter)(kind-MD_PROC_NET_UNPRIVILEGED_PORT),interface,NULL);
+    if (md_proc_catalogue(kind)) return md_proc_catalogue_new(kind,t->identity.user_namespace,NULL,
+        t->resources.network,t->resources.cgroup);
+    return md_network_sysctl_new(t->resources.network,md_proc_network_parameter(kind),interface,NULL);
 }
 
 static int proc_node_metadata(struct thread *t, const struct md_proc_metadata_request *q, struct md_proc_metadata_result *out) {
     *out=(struct md_proc_metadata_result){0};
     struct stat st={0}, *value=&st;
-    if (md_proc_network_control(q->kind) || q->kind==MD_PROC_MAX_USER_NAMESPACES || md_proc_static(q->kind)) {
+    if (md_proc_network_control(q->kind) || q->kind==MD_PROC_MAX_USER_NAMESPACES || md_proc_catalogue(q->kind)) {
         if (!memchr(q->interface,0,sizeof(q->interface))) return -EINVAL;
         struct md_control_file view=proc_control_view(t,q->kind,q->process,q->interface);
         if (!view.ops) return -errno;
@@ -283,7 +285,7 @@ static int proc_node_metadata(struct thread *t, const struct md_proc_metadata_re
         }
         md_control_file_release(view); return error;
     }
-    struct proc_owner target=proc_owner(q->process);
+    struct proc_owner target;
     struct md_proc_file *file=NULL;
     struct md_proc_file_node node={0};
     enum md_proc_file_kind kind;
@@ -305,6 +307,7 @@ static int proc_node_metadata(struct thread *t, const struct md_proc_metadata_re
     } else if (q->kind) {
         if (!md_proc_control_kind(q->kind)) return -EINVAL;
         if (q->kind==MD_PROC_NS_UNSUPPORTED) return -ENOENT;
+        target=proc_owner(q->process);
         if (!target.identity) return md_proc_native_task(q->kind) ? -EXDEV : -ENOENT;
         kind=(enum md_proc_file_kind)(q->kind-MD_PROC_UID_MAP);
     } else {
@@ -342,12 +345,12 @@ static int proc_node_metadata(struct thread *t, const struct md_proc_metadata_re
     else if (sysctl || target.identity) error=proc_node_stat(target,kind,&current,value);
     if (!error && namespace) {
         if (q->nofollow || (file && (md_proc_file_flags(file)&(O_NOFOLLOW|O_PATH))==(O_NOFOLLOW|O_PATH))) {
-            value->st_mode=S_IFLNK|0777;
+            value->st_mode=S_IFLNK|0777; value->st_blksize=MD_PROC_INODE_BLKSIZE;
             if (target.identity) md_process_file_owner(target.identity,target.resources ? target.resources->access : NULL,
                 value->st_mode,getuid(),&value->st_uid,&value->st_gid);
         }
         if (q->access&(W_OK|X_OK)) error=-EACCES;
-    } else if (!error) error=(md_proc_file_process(kind) || md_proc_file_cgroup_kind(kind)) && (q->access&(W_OK|X_OK)) ? -EACCES
+    } else if (!error) error=(md_proc_file_process(kind) || kind==MD_PROC_FILE_CGROUP) && (q->access&(W_OK|X_OK)) ? -EACCES
         : sysctl ? md_proc_sysctl_access(kind,&t->identity,q->access,q->effective)
         : md_proc_file_task_access(&t->identity,value,q->access,q->effective);
     if (!error) {
@@ -410,14 +413,14 @@ int control_file_capture(pid_t actor,const char *path,struct md_fd_object **out)
     struct thread *t=find_thread(actor);
     if (!t) return -ESRCH;
     struct md_proc_path selected=md_proc_path_for(path,t->pid,t->tgid);
-    enum md_proc_kind kind=selected.kind==MD_PROC_FOREIGN ? selected.foreign_kind : selected.kind;
+    enum md_proc_kind kind=md_proc_target_kind(&selected);
     if (kind!=MD_PROC_FD && !md_proc_control_kind(kind)) return 0;
     if (*selected.tail && kind!=MD_PROC_FD) return -ENOTDIR;
     struct thread *target=find_thread(selected.process);
     if (!target || !target->born) return kind==MD_PROC_FD ? 0 : -ENOENT;
+    if (target!=t && !proc_allowed(t->pid,target->pid)) return -EACCES;
     struct md_proc_file *file=NULL;
     if (kind==MD_PROC_FD) {
-        if (target!=t && !proc_allowed(t->pid,target->pid)) return -EACCES;
         struct md_fd_object *object=md_fd_origins_object(target->resources.files,selected.descriptor,NULL);
         if (!object) return 0;
         file=md_proc_file_from_object(object);
@@ -430,12 +433,11 @@ int control_file_capture(pid_t actor,const char *path,struct md_fd_object **out)
         if (*selected.tail && control_mount_path(file)) { md_proc_file_release(file); return 0; }
         if (*selected.tail) { md_proc_file_release(file); return -ENOTDIR; }
     } else {
-        if (target!=t && !proc_allowed(t->pid,target->pid)) return -EACCES;
         enum md_proc_file_kind type=(enum md_proc_file_kind)(kind-MD_PROC_UID_MAP);
         if (kind==MD_PROC_NS_UNSUPPORTED) return -ENOENT;
         if (!md_proc_file_namespace(type) && !md_proc_file_sysctl(type)) return -EOPNOTSUPP;
         struct md_proc_file_node node={0}; struct stat st;
-        int error=proc_node_stat(proc_owner(target->pid),type,&node,&st);
+        int error=proc_node_stat(proc_selected_owner(target->pid,target),type,&node,&st);
         if (error) return error;
         if (md_proc_file_sysctl(type)) {
             struct md_control_file control=md_proc_sysctl_new(type,NULL,t->resources.uts);
@@ -444,10 +446,10 @@ int control_file_capture(pid_t actor,const char *path,struct md_fd_object **out)
                 &(struct md_control_opener){.identity=&t->identity,.network=t->resources.network},O_PATH);
             md_control_file_release(control);
         } else {
-        struct md_namespace_reference ref=md_namespace_reference_capture(
-            (enum md_namespace_kind)(type-MD_PROC_FILE_NS_USER),&target->resources,target->identity.user_namespace);
-        file=md_proc_file_open_namespace(&ref,&t->identity,O_PATH);
-        md_namespace_reference_release(&ref);
+            struct md_namespace_reference ref=md_namespace_reference_capture(
+                (enum md_namespace_kind)(type-MD_PROC_FILE_NS_USER),&target->resources,target->identity.user_namespace);
+            file=md_proc_file_open_namespace(&ref,&t->identity,O_PATH);
+            md_namespace_reference_release(&ref);
         }
         if (!file) return -errno;
         md_proc_file_node(file,node);
@@ -466,7 +468,7 @@ int executable_capture(pid_t actor,struct md_program *image) {
     if (!t) return -ESRCH;
     struct md_proc_path selected=md_proc_path_for(image->identity.path,t->pid,t->tgid);
     SUPERVISOR_TRACE("PROBE exec-proc capture actor=%d path=%s target=%d\n",actor,image->identity.path,selected.process);
-    enum md_proc_kind kind=selected.kind==MD_PROC_FOREIGN ? selected.foreign_kind : selected.kind;
+    enum md_proc_kind kind=md_proc_target_kind(&selected);
     if (kind!=MD_PROC_EXE || *selected.tail || image->fd>=0) return -EINVAL;
     struct thread *target=find_thread(selected.process);
     if (!target || !target->born) return -ENOENT;
@@ -510,23 +512,23 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
     unsigned operation=(unsigned)q->operation;
     if (t->phase!=DISPATCHING
             || (q->view && operation!=MD_PROC_FILE_OPEN)) reply.error=-EPERM;
+    else if ((operation==MD_PROC_FILE_PIDFD_NAMESPACE || operation==MD_PROC_FILE_NAMESPACE_QUERY)
+            && (t->execution.request.nr!=SYS_ioctl || (int)t->execution.request.args[0]!=q->process
+                || (unsigned)t->execution.request.args[1]!=q->selector)) reply.error=-EPERM;
     else if (operation==MD_PROC_FILE_PIDFD_NAMESPACE) {
-        if (!t->proc.file || t->execution.request.nr!=SYS_ioctl
-                || (int)t->execution.request.args[0]!=q->process || t->execution.request.args[1]!=q->selector
-                || !md_pidfd_namespace_command((unsigned)q->selector) || q->flags!=O_CLOEXEC) reply.error=-EPERM;
+        if (!t->proc.file || !md_pidfd_namespace_command(q->selector) || q->flags!=O_CLOEXEC) reply.error=-EPERM;
         else reply.error=proc_file_publish(t,t->proc.file);
         if (!reply.error) return;
     } else if (operation==MD_PROC_FILE_NAMESPACE_QUERY) {
         const struct md_namespace_reference *ref=md_proc_file_namespace_reference(t->proc.file);
-        unsigned command=(unsigned)q->selector;
-        if (!ref || t->execution.request.nr!=SYS_ioctl || (int)t->execution.request.args[0]!=q->process
-                || t->execution.request.args[1]!=command
-                || q->flags!=((command==NS_GET_PARENT || command==NS_GET_USERNS) ? O_CLOEXEC : 0U)) reply.error=-EPERM;
+        unsigned command=q->selector;
+        int publish=md_proc_namespace_returns_fd(command);
+        if (!ref || q->flags!=(publish ? O_CLOEXEC : 0U)) reply.error=-EPERM;
         else if (command==NS_GET_NSTYPE) reply.val=md_namespace_reference_type(ref);
         else if (command==NS_GET_OWNER_UID) {
             if (ref->kind!=MD_NAMESPACE_USER) reply.error=-EINVAL;
             else reply.val=md_identity_visible_id(&t->identity,0,md_user_namespace_creator(ref->value.user));
-        } else if (command==NS_GET_PARENT || command==NS_GET_USERNS) {
+        } else if (publish) {
             struct md_namespace_reference related={0};
             reply.error=md_namespace_reference_related(ref,t->identity.user_namespace,
                 md_pid_identity_namespace(t->resources.pid),command==NS_GET_PARENT,&related);
@@ -542,7 +544,7 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
         }
         else reply.error=-ENOTTY;
     } else if (operation==MD_PROC_FILE_OPEN && (md_proc_network_control(q->selector)
-            || q->selector==MD_PROC_MAX_USER_NAMESPACES || md_proc_static(q->selector))) {
+            || q->selector==MD_PROC_MAX_USER_NAMESPACES || md_proc_catalogue(q->selector))) {
         int flags=(int)q->flags;
         char interface[16]={0};
         if (md_proc_network_interface(q->selector)) {
@@ -584,7 +586,7 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
         md_proc_file_release(file);
     } else if (operation==MD_PROC_FILE_OPEN || operation==MD_PROC_FILE_REOPEN) {
         struct thread *target=find_thread((pid_t)q->process);
-        struct proc_owner selected=proc_owner((pid_t)q->process);
+        struct proc_owner selected=proc_selected_owner((pid_t)q->process,target);
         enum md_proc_kind kind=(enum md_proc_kind)q->selector;
         int flags=(int)q->flags;
         struct md_proc_file *source=operation==MD_PROC_FILE_REOPEN && target
@@ -597,7 +599,6 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
         else if (!selected.identity) reply.error=operation==MD_PROC_FILE_OPEN && md_proc_native_task(kind) ? -EXDEV : -ENOENT;
         else if (!source && kind==MD_PROC_NS_UNSUPPORTED) reply.error=-ENOENT;
         else if ((!source && !md_proc_control_kind(kind)) || t->proc.image_fd>=0) reply.error=-EINVAL;
-        else if (source && target!=t && !proc_allowed(t->pid,target->pid)) reply.error=-EACCES;
         else if (md_proc_file_filesystem_paths(source)) reply.error=-EXDEV;
         else {
             struct md_proc_file_node node={0}; struct stat st;
@@ -607,7 +608,7 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
             int sysctl=md_proc_file_sysctl(file_kind);
             int namespace=md_proc_file_namespace(file_kind);
             int control=source && file_kind==MD_PROC_FILE_CONTROL;
-            struct proc_owner owner=sysctl ? proc_owner(t->pid) : source ? proc_owner(previous.process) : selected;
+            struct proc_owner owner=sysctl ? proc_selected_owner(t->pid,t) : selected;
             int retained=source && !control && !namespace && !sysctl;
             int error=control ? md_proc_file_control_stat(source,&st) : namespace && source ? 0
                 : retained ? md_proc_file_retained_stat(source,tasks,1,&st) : !owner.identity ? -ESRCH
@@ -647,7 +648,7 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
             } else if (!error) file=md_proc_file_open(selected.identity->user_namespace,file_kind,&t->identity,flags);
             if (file && !source) {
                 md_proc_file_node(file,node); md_proc_file_pid_view(file,view);
-                if (md_proc_file_cgroup_kind(file_kind)) md_proc_file_cgroup(file,selected.cgroup);
+                if (file_kind==MD_PROC_FILE_CGROUP) md_proc_file_cgroup(file,selected.cgroup);
             }
             md_pid_namespace_release(view);
             int fd=error ? error : !file ? -errno : 0;
@@ -683,6 +684,47 @@ static int proc_retained_syscall(const struct thread *target,struct md_proc_sysc
     return 1;
 }
 
+static void proc_read_snapshot(struct thread *t,enum md_proc_file_kind kind,pid_t pid) {
+    struct md_proc_file *file=t->proc.io.file;
+    struct thread *target=find_thread(pid);
+    struct proc_owner owner=proc_selected_owner(pid,target);
+    if (owner.identity) {
+        struct md_process_limits limits;
+        int needs_limits=kind==MD_PROC_FILE_LIMITS && owner.process;
+        if (needs_limits) limits=md_process_limits_value(owner.process);
+        pid_t tracer=kind==MD_PROC_FILE_STATUS ? md_debugger_owner(debugger,pid) : 0;
+        md_proc_file_process_state(file,owner.identity,owner.pid_namespace,tracer,
+            !md_proc_file_inspection(kind) || proc_allowed(t->pid,pid),needs_limits ? &limits : NULL);
+    }
+    if (kind==MD_PROC_FILE_SYSCALL) {
+        struct md_proc_syscall_view view;
+        /* A task-affine wait can execute a different syscall on behalf of
+         * the retained application call. No ptrace or new stop is needed
+         * to publish that already-owned boundary. */
+        int known=proc_retained_syscall(target,&view);
+        md_proc_file_syscall_state(file,known ? &view : NULL);
+    } else if (kind==MD_PROC_FILE_STATUS) {
+        md_proc_file_seccomp(file,target && target->entered ? target->seccomp.guest_filter_count : -1);
+        struct md_signal_status view={0};
+        if (target && target->signals.shielded) {
+            view.blocked_known=UINT64_MAX; view.blocked=target->execution.mask;
+        }
+        if (target && target->signals.host) {
+            view.known=MD_SIGNAL_SYS_BIT;
+            view.blocked=md_signal_view_mask(view.blocked,target->signals.host_blocked);
+            view.pending=md_signal_pending_has(target->signals.pending,MD_SIGNAL_PRIVATE) ? MD_SIGNAL_SYS_BIT : 0;
+            view.shared_pending=md_signal_pending_has(target->signals.pending,MD_SIGNAL_SHARED) ? MD_SIGNAL_SYS_BIT : 0;
+            struct md_kernel_action action;
+            if (!md_signal_actions_read(target->signals.actions,SIGSYS,&action)) {
+                view.ignored=action.handler==(uintptr_t)SIG_IGN ? MD_SIGNAL_SYS_BIT : 0;
+                view.caught=action.handler!=(uintptr_t)SIG_IGN && action.handler!=(uintptr_t)SIG_DFL
+                    ? MD_SIGNAL_SYS_BIT : 0;
+            } else view.known=0;
+        }
+        md_proc_file_signal_state(file,&view);
+    }
+}
+
 void proc_io_progress(struct thread *t) {
     retry_clear(t,RETRY_PROC_IO);
     if (t->proc.waiting==2) {
@@ -701,52 +743,21 @@ void proc_io_progress(struct thread *t) {
     struct md_buffer_span span;
     long result=md_buffer_span(&t->fs.buffer,&span);
     if (!result) result=md_proc_file_io_prepare(&t->proc.io);
-    if (!result) {
-        struct md_proc_file_node node=md_proc_file_get_node(t->proc.io.file);
-        struct proc_owner owner=proc_owner(node.process);
+    if (result>=0) {
+        enum md_proc_file_kind kind=md_proc_file_kind(t->proc.io.file);
         t->proc.io.tasks=tasks;
-        t->proc.io.oom=md_proc_file_oom(md_proc_file_kind(t->proc.io.file))
-            ? md_process_member_oom(owner.process) : NULL;
-        struct md_process_limits limits=owner.process ? md_process_limits_value(owner.process) : (struct md_process_limits){0};
-        if (owner.identity) md_proc_file_process_state(t->proc.io.file,owner.identity,owner.pid_namespace,
-            md_debugger_owner(debugger,owner.pid),!md_proc_file_inspection(md_proc_file_kind(t->proc.io.file))
-                || proc_allowed(t->pid,owner.pid),owner.process ? &limits : NULL);
-        if (md_proc_file_kind(t->proc.io.file)==MD_PROC_FILE_SYSCALL) {
-            struct thread *target=find_thread(node.process);
-            struct md_proc_syscall_view view;
-            /* A task-affine wait can execute a different syscall on behalf of
-             * the retained application call. No ptrace or new stop is needed
-             * to publish that already-owned boundary. */
-            int known=proc_retained_syscall(target,&view);
-            md_proc_file_syscall_state(t->proc.io.file,known ? &view : NULL);
-        }
-        if (md_proc_file_kind(t->proc.io.file)==MD_PROC_FILE_STATUS) {
-            struct thread *target=find_thread(node.process);
-            md_proc_file_seccomp(t->proc.io.file,target && target->entered ? target->seccomp.guest_filter_count : -1);
-            struct md_signal_status view={0};
-            if (target && target->signals.shielded) {
-                view.blocked_known=UINT64_MAX; view.blocked=target->execution.mask;
-            }
-            if (target && target->signals.host) {
-                view.known=MD_SIGNAL_SYS_BIT;
-                view.blocked=md_signal_view_mask(view.blocked,target->signals.host_blocked);
-                view.pending=md_signal_pending_has(target->signals.pending,MD_SIGNAL_PRIVATE) ? MD_SIGNAL_SYS_BIT : 0;
-                view.shared_pending=md_signal_pending_has(target->signals.pending,MD_SIGNAL_SHARED) ? MD_SIGNAL_SYS_BIT : 0;
-                struct md_kernel_action action;
-                if (!md_signal_actions_read(target->signals.actions,SIGSYS,&action)) {
-                    view.ignored=action.handler==(uintptr_t)SIG_IGN ? MD_SIGNAL_SYS_BIT : 0;
-                    view.caught=action.handler!=(uintptr_t)SIG_IGN && action.handler!=(uintptr_t)SIG_DFL
-                        ? MD_SIGNAL_SYS_BIT : 0;
-                } else view.known=0;
-            }
-            md_proc_file_signal_state(t->proc.io.file,&view);
+        if (result) proc_read_snapshot(t,kind,md_proc_file_get_node(t->proc.io.file).process);
+        if (md_proc_file_oom(kind)) {
+            pid_t pid=md_proc_file_get_node(t->proc.io.file).process;
+            t->proc.io.oom=md_process_member_oom(proc_owner(pid).process);
         }
         t->proc.io.actor=(struct md_control_actor){.pid=t->pid,.identity=&t->identity,.resources=&t->resources,
+            .read_nowait=t->execution.request.nr==SYS_splice && (t->execution.request.args[5]&SPLICE_F_NONBLOCK),
             .filesystem=filesystem,.submit=md_fs_worker_control};
         result=md_proc_file_io_execute(&t->proc.io,&t->identity,t->resources.uts,span.data,span.size,(size_t)getpagesize());
         if (result>0 && t->proc.io.oom && t->proc.io.operation==MD_PROC_FILE_WRITE) {
-            struct thread *target=find_thread(node.process);
-            int minimum=md_proc_file_kind(t->proc.io.file)==MD_PROC_FILE_OOM_SCORE_ADJ
+            struct thread *target=find_thread(md_proc_file_get_node(t->proc.io.file).process);
+            int minimum=kind==MD_PROC_FILE_OOM_SCORE_ADJ
                 && md_identity_capable_in(&t->identity,NULL,CAP_SYS_RESOURCE);
             /* This uncommon policy mutation follows shared-mm process groups.
              * vfork borrows memory, not its parent's OOM policy. No syscall
@@ -768,8 +779,7 @@ void proc_io_progress(struct thread *t) {
         retry_wait(t,RETRY_PROC_IO); control_park(t); return;
     }
     if (result==-EAGAIN && t->proc.io.operation==MD_PROC_FILE_READ && !t->proc.io.positional
-            && !(t->execution.request.nr==SYS_splice && (t->execution.request.args[5]&SPLICE_F_NONBLOCK))
-            && !(md_proc_file_flags(t->proc.file)&O_NONBLOCK) && file.ops && file.ops->readable) {
+            && file.ops && file.ops->readable && md_control_read_waiter(&t->proc.io.actor)) {
         CHECK(!md_proc_file_io_cancel(&t->proc.io));
         /* EVENT_WAIT: provider publishes readable/terminal state and signals
          * fd_ready. Exit or signal cancels this retained OFD, not a reused FD.
@@ -795,7 +805,7 @@ void proc_io_begin(struct thread *t) {
     struct md_proc_io_spec spec;
     int result=md_proc_io_decode(t->execution.request.nr,args,&spec);
     if (!result && spec.splice) spec.writing=t->proc.splice_write;
-    if (!result && ((!spec.seek && !spec.command && !spec.vector && !spec.splice && length!=args[2])
+    if (!result && ((!spec.seek && !spec.command && !spec.vector && !spec.splice && length!=md_proc_io_length(&spec,args[2]))
             || (spec.command && length) || (spec.splice && length>args[4]) || length>PTRDIFF_MAX
             || (t->fs.request.command==MD_BUFFER_PROC_START && (spec.writing || spec.splice))))
         result=-EINVAL;
@@ -953,14 +963,15 @@ void proc_lookup_start(struct thread *t) {
     }
     if (file && nr==SYS_fcntl) {
         long result=0;
-        if (args[1]==F_SETFL && (args[2]&O_NOATIME)
+        int command=(int)args[1];
+        if (command==F_SETFL && (args[2]&O_NOATIME)
                 && !(md_proc_file_flags(file)&(O_NOATIME|O_PATH))) {
             struct stat st;
             result=md_proc_file_control(file).ops && !md_proc_file_task(md_proc_file_kind(file)) ? md_proc_file_control_stat(file,&st)
                 : md_proc_file_retained_stat(file,tasks,0,&st);
             if (!result) result=md_file_noatime(&st,&t->identity);
         }
-        int handled=result ? 1 : md_proc_file_fcntl(file,(int)args[1],args[2],&result);
+        int handled=result ? 1 : md_proc_file_fcntl(file,command,args[2],&result);
         md_proc_file_release(file);
         if (handled) return_value(t,regs,result); else native_continue(t);
         return;

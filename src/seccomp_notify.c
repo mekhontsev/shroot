@@ -38,8 +38,8 @@ struct md_seccomp_notify {
     atomic_uint references;
     pthread_mutex_t lock;
     struct md_resource_wakeup *wakeup;
-    struct md_control_event *events;
-    struct md_control_cursor cursor;
+    struct md_control_changes events;
+    struct md_control_observer observer;
     struct md_seccomp_notification *first,*last,*ready_first,*ready_last;
     struct md_seccomp_notification **index;
     size_t capacity,count;
@@ -61,7 +61,8 @@ struct addfd {
     struct md_fd_origin_update update;
     struct md_control_pending *closing;
     long result;
-    int completed,detached;
+    int completed,detached,admitting,private_receipt;
+    unsigned selectors;
 };
 static void notification_destroy(struct md_seccomp_notification *n) {
     md_fd_origins_unpin(n->kernel.files);
@@ -69,7 +70,7 @@ static void notification_destroy(struct md_seccomp_notification *n) {
     md_seccomp_notify_release(n->owner); free(n);
 }
 static void changed(struct md_seccomp_notify *q) {
-    md_control_event_publish(q->events);
+    md_control_changes_publish(&q->events);
     md_resource_wakeup_signal(q->wakeup);
 }
 struct md_seccomp_notify *md_seccomp_notify_new(struct md_resource_wakeup *wakeup) {
@@ -77,11 +78,9 @@ struct md_seccomp_notify *md_seccomp_notify_new(struct md_resource_wakeup *wakeu
     if (!q) return NULL;
     int error=pthread_mutex_init(&q->lock,NULL);
     if (error) { free(q); errno=error; return NULL; }
-    q->events=md_control_event_new();
-    if (!q->events) { pthread_mutex_destroy(&q->lock); free(q); return NULL; }
     atomic_init(&q->references,1);
     q->wakeup=md_resource_wakeup_retain(wakeup); q->active=1;
-    md_control_cursor_open(&q->cursor,q->events);
+    md_control_observer_open(&q->observer,&q->events);
     return q;
 }
 struct md_seccomp_notify *md_seccomp_notify_retain(struct md_seccomp_notify *q) {
@@ -90,7 +89,7 @@ struct md_seccomp_notify *md_seccomp_notify_retain(struct md_seccomp_notify *q) 
 }
 void md_seccomp_notify_release(struct md_seccomp_notify *q) {
     if (!q || atomic_fetch_sub_explicit(&q->references,1,memory_order_acq_rel)!=1) return;
-    md_control_cursor_close(&q->cursor); md_control_event_release(q->events);
+    md_control_observer_close(&q->observer);
     md_resource_wakeup_release(q->wakeup);
     pthread_mutex_destroy(&q->lock); free(q->index); free(q);
 }
@@ -207,7 +206,6 @@ int md_seccomp_notification_result(struct md_seccomp_notification *n,struct secc
 void md_seccomp_notification_release(struct md_seccomp_notification *n) {
     if (!n) return;
     struct md_seccomp_notify *q=n->owner;
-    if (n->kernel.receiver_installs) md_seccomp_notification_rearm(n,-ENOENT,0);
     pthread_mutex_lock(&q->lock);
     cancel(n);
     n->lent=0;
@@ -217,6 +215,13 @@ void md_seccomp_notification_release(struct md_seccomp_notification *n) {
     while (*slot!=n) slot=&(*slot)->indexed_next;
     *slot=n->indexed_next; n->indexed_next=NULL; --q->count;
     n->next=n->previous=NULL;
+    /* No further request can find this ID. Keep the receiver's reference
+     * until any borrowed transfer has released its prepared table turn. */
+    if (n->transfer) {
+        pthread_mutex_unlock(&q->lock);
+        md_seccomp_notification_rearm(n,-ENOENT,0);
+        pthread_mutex_lock(&q->lock);
+    }
     int retired=!--n->references; changed(q);
     pthread_mutex_unlock(&q->lock);
     if (retired) notification_destroy(n);
@@ -299,7 +304,8 @@ static struct md_control_actor addfd_actor(struct addfd *a) {
     return (struct md_control_actor){.pid=(int)n->message.pid,.identity=&n->identity,.wakeup=n->owner->wakeup};
 }
 static int addfd_effect(void *context,int listener,const struct seccomp_notif_addfd *input) {
-    struct md_seccomp_notification *n=context;
+    struct addfd *a=context;
+    struct md_seccomp_notification *n=a->message;
     struct md_seccomp_notify *q=n->owner;
     struct seccomp_notif_addfd add=*input;
     int send=!!(add.flags&SECCOMP_ADDFD_FLAG_SEND);
@@ -310,6 +316,7 @@ static int addfd_effect(void *context,int listener,const struct seccomp_notif_ad
      * awaiting table admission or disposing a replaced provider. */
     pthread_mutex_lock(&q->lock);
     int fd=n->state==SENT ? md_notification_addfd(listener,&add) : -ENOENT;
+    if (fd>=0 && a->private_receipt) n->kernel.installed(n->kernel.wait,a->selectors,fd);
     if (fd>=0 && send) {
         struct seccomp_notif_resp response={.id=n->message.id,.val=fd};
         reply(n,&response);
@@ -343,11 +350,23 @@ static int rearm_wait(struct md_seccomp_notification *n,uint64_t id) {
     changed(n->owner);
     return result;
 }
-static int transfer_begin(struct addfd *a) {
+static int addfd_progress(struct addfd *a) {
     struct md_seccomp_notification *n=a->message;
     struct md_seccomp_notify *q=n->owner;
     int result=md_fd_install_prepare(&a->install,&a->update);
     if (result) return result;
+    a->selectors=md_fd_object_selectors(a->install.origin);
+    a->private_receipt=a->selectors && n->kernel.installed && md_fd_origins_exclusive(&a->install.files);
+    if (a->selectors && !a->private_receipt && n->kernel.covered) {
+        int number=a->install.add_flags&SECCOMP_ADDFD_FLAG_SETFD ? (int)a->install.number : -1;
+        pthread_mutex_lock(&q->lock);
+        result=n->state==SENT ? n->kernel.covered(n->kernel.wait,a->selectors,number) : -ENOENT;
+        pthread_mutex_unlock(&q->lock);
+        if (result<0) return md_fd_install_complete(&a->install,&a->update,result);
+        a->admitting=!result;
+    }
+    if (!a->admitting && !n->kernel.receiver_installs)
+        return md_fd_install_apply(&a->install,&a->update,addfd_effect,a);
     pthread_mutex_lock(&q->lock);
     /* Winning SEND against this exact kernel wait gives the receiver its
      * turn. No file has been published yet. Hold the source and reservation
@@ -356,6 +375,20 @@ static int transfer_begin(struct addfd *a) {
     else if (!(result=lend_wait(n))) n->transfer=a;
     pthread_mutex_unlock(&q->lock);
     return result ? md_fd_install_complete(&a->install,&a->update,result) : MD_FD_INSTALL_WAIT;
+}
+const struct md_fd_order *md_seccomp_notification_admission(struct md_seccomp_notification *n,
+        unsigned *selectors,int *number) {
+    if (!n) return NULL;
+    pthread_mutex_lock(&n->owner->lock);
+    struct addfd *a=n->transfer;
+    const struct md_fd_order *turn=NULL;
+    if (a && a->admitting) {
+        *selectors=a->selectors;
+        *number=a->install.add_flags&SECCOMP_ADDFD_FLAG_SETFD ? (int)a->install.number : -1;
+        turn=&a->install.files;
+    }
+    pthread_mutex_unlock(&n->owner->lock);
+    return turn;
 }
 int md_seccomp_notification_transfer(struct md_seccomp_notification *n,struct seccomp_notif_addfd *out) {
     if (!n || !n->kernel.receiver_installs) return 0;
@@ -379,8 +412,7 @@ static long addfd_resume(struct md_control_pending *pending,void *data,size_t si
         if (transferring) return MD_OPERATION_PENDING;
     }
     if (!a->completed) {
-        long result=n->kernel.receiver_installs ? transfer_begin(a)
-            : md_fd_install_progress_with(&a->install,addfd_effect,n);
+        long result=addfd_progress(a);
         if (result==MD_FD_INSTALL_WAIT) {
             pthread_mutex_lock(&q->lock);
             int live=n->state==SENT || n->transfer==a;
@@ -403,7 +435,7 @@ static long addfd_resume(struct md_control_pending *pending,void *data,size_t si
 }
 static void addfd_dispose(struct md_control_pending *pending) {
     struct addfd *a=(void *)pending;
-    if (a->message->kernel.receiver_installs) {
+    if (a->message->kernel.receiver_installs || a->admitting) {
         pthread_mutex_lock(&a->message->owner->lock);
         int held=a->message->transfer==a;
         if (held) a->detached=1;
@@ -435,14 +467,23 @@ int md_seccomp_notification_rearm(struct md_seccomp_notification *n,int result,u
         pthread_mutex_unlock(&q->lock);
         return error;
     }
+    if (a->admitting && !n->kernel.receiver_installs && !next_wait) result=-ENOENT;
+    int direct=a->admitting && !n->kernel.receiver_installs && result>=0;
+    if (direct) n->kernel.id=a->install.notification=next_wait;
+    if (result>=0 && next_wait && a->private_receipt && n->kernel.receiver_installs)
+        n->kernel.installed(n->kernel.wait,a->selectors,result);
     pthread_mutex_unlock(&q->lock);
-    md_fd_install_complete(&a->install,&a->update,result);
+    if (direct) {
+        result=md_fd_install_apply(&a->install,&a->update,addfd_effect,a);
+        if (result==MD_FD_INSTALL_CANCELLED) result=-ENOENT;
+    } else md_fd_install_complete(&a->install,&a->update,result);
     pthread_mutex_lock(&q->lock);
     n->transfer=NULL;
     a->completed=1; a->result=result;
-    if (result>=0 && (a->install.add_flags&SECCOMP_ADDFD_FLAG_SEND))
+    if (!direct && result>=0 && n->state==SENT && (a->install.add_flags&SECCOMP_ADDFD_FLAG_SEND))
         reply(n,&(struct seccomp_notif_resp){.id=n->message.id,.val=result});
-    int error=rearm_wait(n,next_wait);
+    int sent=direct && result>=0 && (a->install.add_flags&SECCOMP_ADDFD_FLAG_SEND);
+    int error=rearm_wait(n,sent ? 0 : next_wait);
     int detached=a->detached;
     pthread_mutex_unlock(&q->lock);
     if (detached) addfd_dispose(&a->pending);
@@ -524,7 +565,7 @@ static long ioctl_call(void *context,const struct md_control_actor *actor,unsign
 static long poll_state(void *context) {
     struct md_seccomp_notify *q=context;
     pthread_mutex_lock(&q->lock);
-    int error=md_control_cursor_poll(&q->cursor);
+    int error=md_control_observer_poll(&q->observer);
     long mask=(q->queued ? POLLIN|POLLRDNORM : 0)|(q->sent ? POLLOUT|POLLWRNORM : 0)
         |(!q->active || q->closed ? POLLHUP : 0);
     pthread_mutex_unlock(&q->lock);
@@ -532,7 +573,9 @@ static long poll_state(void *context) {
 }
 static int poll_descriptor(void *context,int *descriptor) {
     struct md_seccomp_notify *q=context;
-    int fd=md_control_cursor_watch(&q->cursor);
+    pthread_mutex_lock(&q->lock);
+    int fd=md_control_observer_watch(&q->observer);
+    pthread_mutex_unlock(&q->lock);
     if (fd<0) return fd;
     *descriptor=fd; return 0;
 }

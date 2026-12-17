@@ -30,6 +30,10 @@ static inline struct md_ip_address md_ip_load(unsigned family,const void *bytes)
     struct md_ip_address a=md_ip_any(family);
     memcpy(a.bytes,bytes,md_ip_size(a)); return a;
 }
+/* Normalize endpoints only, never interface addresses or subnet literals. */
+static inline struct md_ip_address md_ip_unmap(struct md_ip_address a) {
+    return a.family==AF_INET6 && IN6_IS_ADDR_V4MAPPED(&a.v6) ? md_ip_load(AF_INET,a.bytes+12) : a;
+}
 static inline int md_ip_equal(struct md_ip_address a,struct md_ip_address b) {
     return a.family==b.family && (a.family==AF_INET ? a.v4==b.v4
         : !((a.words[0]^b.words[0])|(a.words[1]^b.words[1])|(a.words[2]^b.words[2])|(a.words[3]^b.words[3])));

@@ -47,9 +47,8 @@ int mdi_landlock_object(struct md_inode_store *s,const struct mdi_node *node,uin
     if (!r) {
         int rc=mdi_step(s,q);
         if (rc==SQLITE_ROW) {
-            const char *value=(const char *)sqlite3_column_text(q,0);
-            if (!value || strlen(value)!=32) r=-EIO;
-            else { memcpy(id,value,33); found=1; }
+            r=mdi_read_id(q,0,id);
+            found=!r;
             if (!r) { rc=mdi_step(s,q); if (rc==SQLITE_ROW) found=0; else if (rc!=SQLITE_DONE) r=mdi_sql_failure(rc); }
         } else if (rc!=SQLITE_DONE) r=mdi_sql_failure(rc);
     }

@@ -64,6 +64,9 @@ long md_fs_receive_reply(int socket,unsigned timeout_ms,
  * truncation/malformed control and publishes count only on success. */
 long md_fs_send_fds(int socket, const void *, size_t, const int *, unsigned count);
 long md_fs_receive_fds(int socket, void *, size_t, int *, unsigned capacity, unsigned *count);
+/* Capture channel: also require one kernel credential from this executor.
+ * The request owner checks the sender PID against the reserved table turn. */
+long md_fs_receive_inputs(int socket, void *, size_t, int *, unsigned capacity, unsigned *count, pid_t *sender);
 /* Same bounded parser and ownership as receive; leaves the packet queued.
  * Only for a selected private transport, never arbitrary application FDs. */
 long md_fs_peek_fds(int socket, void *, size_t, int *, unsigned capacity, unsigned *count);
@@ -71,8 +74,6 @@ long md_fs_peek_fds(int socket, void *, size_t, int *, unsigned capacity, unsign
  * FD exhaustion can strip a right too. Negative results are setup/IO errors. */
 enum { MD_RIGHTS_DENIED, MD_RIGHTS_TRANSFERABLE, MD_RIGHTS_STRIPPED };
 int md_fs_rights_transferable(const int *, unsigned count);
-long md_fs_receive_receipt(int socket, struct md_fd_receipt *, unsigned capacity,
-        struct md_fs_rights *, uint64_t exchange);
 void md_fs_close_rights(struct md_fs_rights *);
 long md_fs_address(const char *, struct sockaddr_un *);
 /* Check the peer UID; optionally return the PID from the same credentials. */

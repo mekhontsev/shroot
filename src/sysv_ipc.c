@@ -1,11 +1,11 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "sysv_ipc_internal.h"
 #include "interception.h"
 #include "event_wait.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
@@ -33,7 +33,7 @@ static int unregister(struct md_ipc *s, struct md_ipc_pending *p) {
     sqlite3_stmt *q=NULL;
     int r=md_ipc_query(s,"DELETE FROM waiters WHERE owner=?1 AND tid=?2",&q);
     if (!r) {
-        sqlite3_bind_int64(q,1,s->database.owner); sqlite3_bind_int(q,2,p->tid); r=md_ipc_sql(sqlite3_step(q));
+        sqlite3_bind_int64(q,1,s->database.owner); sqlite3_bind_int(q,2,p->tid); r=md_database_result(md_database_step(q));
     }
     sqlite3_finalize(q); if (!r) p->registered=0; return r;
 }
@@ -54,7 +54,7 @@ int md_ipc_cancel(struct md_ipc *s, struct md_ipc_pending **pending) {
 static int watcher(struct md_ipc *s, struct md_ipc_pending *p) {
     p->watcher=inotify_init1(IN_CLOEXEC|IN_NONBLOCK);
     if (p->watcher<0) return -errno;
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",s->database.directory);
+    char path[64]; md_descriptor_path(path,0,s->database.directory);
     /* Events include committed metadata and closed owner leases. A killed
      * supervisor therefore wakes peers to reap SEM_UNDO without polling. */
     return inotify_add_watch(p->watcher,path,IN_MODIFY|IN_CLOSE_WRITE|IN_DELETE)<0 ? -errno : 0;
@@ -100,7 +100,7 @@ static int register_wait(struct md_ipc *s, struct md_ipc_pending *p) {
     if (!r) {
         sqlite3_bind_int64(q,1,s->database.owner); sqlite3_bind_int(q,2,p->tid);
         sqlite3_bind_int(q,3,p->call.args[0]); sqlite3_bind_int(q,4,p->number); sqlite3_bind_int(q,5,p->zero);
-        r=md_ipc_sql(sqlite3_step(q));
+        r=md_database_result(md_database_step(q));
     }
     sqlite3_finalize(q); if (!r) p->registered=1; return r;
 }
@@ -115,26 +115,22 @@ long md_ipc_call(struct md_ipc *s, struct md_ipc_pending **pending, struct md_ip
         p->tid=tid; p->pid=tgid; p->undo=undo->id;
         p->process=md_pid_identity_retain(process);
         r=prepare(p);
-        if (!r && (p->call.nr==SYS_semop || p->call.nr==SYS_semtimedop)) {
-            const struct sembuf *ops=p->input;
-            for (size_t i=0; i<p->size/sizeof(*ops); i++)
-                if (ops[i].sem_flg&SEM_UNDO) undo->used=1;
-        }
     }
     p->transport=transport;
     long result=r;
     for (; !r;) {
         if (p->watcher>=0) {
             char events[4096];
-            while (read(p->watcher,events,sizeof(events))>0) {}
-            if (errno!=EAGAIN) { result=-errno; break; }
+            ssize_t n;
+            do { n=read(p->watcher,events,sizeof(events)); } while (n>0 || (n<0 && errno==EINTR));
+            if (!n || errno!=EAGAIN) { result=n<0 ? -errno : -EIO; break; }
         }
         r=md_ipc_begin(s); if (r) { result=r; break; }
         r=md_ipc_exec(s,"SAVEPOINT operation"); int before=s->changed;
         long nr=p->call.nr;
         result=r ? r : nr==SYS_semget || nr==SYS_semctl || nr==SYS_semop || nr==SYS_semtimedop
             ? md_ipc_sem(s,p) : md_ipc_msg(s,p);
-        if (result<0) {
+        if (!r && result<0) {
             r=md_ipc_exec(s,"ROLLBACK TO operation"); s->changed=before;
         }
         if (!r) r=md_ipc_exec(s,"RELEASE operation");
@@ -142,8 +138,11 @@ long md_ipc_call(struct md_ipc *s, struct md_ipc_pending **pending, struct md_ip
             int64_t now=md_event_now();
             if (now<0) result=now; else if (now>=p->deadline) result=-EAGAIN;
         }
+        int registered=p->registered;
         if (!r) r=result==MD_IPC_WAIT ? register_wait(s,p) : unregister(s,p);
-        r=md_ipc_finish(s,r); if (r) { result=r; break; }
+        r=md_ipc_finish(s,r);
+        if (r) { p->registered=registered; result=r; break; }
+        if (!result && p->uses_undo) undo->used=1;
         if (result!=MD_IPC_WAIT) break;
         p->blocked=1;
         if (p->watcher>=0) return result;

@@ -153,21 +153,17 @@ def main():
     args = parser.parse_args()
     suite = Suite(args.output or args.build, args.build, machine_entry=args.machine_entry, kernel_profile=args.kernel_profile)
     target = '/tmp/md-ipset-' + suite.report['id']
-    created = False
     prefix = None
     try:
         store = suite.installed_environment(args.environment, args.store)['store']
         prefix = suite.guest(store, '--user', '0:0')
         suite.upload(Path(__file__), suite.base + '/test.py')
-        suite.command(prefix + ['--', '/bin/mkdir', target])
-        created = True
-        suite.command(prefix + ['--bind-ro', suite.base, target, '--network', 'routed', '--deadline-seconds', '180', '--',
-                               '/usr/bin/python3', target + '/test.py', '--guest'], timeout=200)
+        with suite.guest_directories(prefix, target):
+            suite.command(prefix + ['--bind-ro', suite.base, target, '--network', 'routed', '--deadline-seconds', '180', '--',
+                                   '/usr/bin/python3', target + '/test.py', '--guest'], timeout=200)
         suite.report['passed'] = True
     finally:
         try:
-            if created:
-                suite.command(prefix + ['--', '/bin/rmdir', target])
             suite.command(['rm', '-rf', suite.base])
         finally:
             suite.finish()

@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include "host_open.h"
 #include "raw.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,12 +16,20 @@
 
 static int unavailable;
 static int native_oracle;
+static unsigned path_opens,path_stats;
+static int reopen_error;
 static int race_directory=-1,race_fd=-1,raced;
 static int temporary_error,entropy_error,entropy_calls,collision;
 static int chmod_error;
 static char temporary_name[45];
 long __real_md_raw(long,long,long,long,long,long,long);
 long __wrap_md_raw(long nr,long a,long b,long c,long d,long e,long f) {
+    if (nr==SYS_openat) {
+        ++path_opens;
+        if (reopen_error && !strncmp((const char *)b,MD_LOCAL_FD_DIRECTORY "/",sizeof(MD_LOCAL_FD_DIRECTORY)))
+            return -reopen_error;
+    }
+    if (nr==SYS_fstat || nr==SYS_newfstatat) ++path_stats;
     if (chmod_error && nr==SYS_fchmodat) return -chmod_error;
     if (temporary_error && nr==SYS_openat && (c&O_TMPFILE)==O_TMPFILE) return -temporary_error;
     if (temporary_error && nr==SYS_getrandom) {
@@ -52,7 +62,7 @@ static void temporary(int directory) {
         temporary_error=errors[i]; entropy_calls=0; collision=!!i;
         long fd=md_host_temporary(directory,".",0600); assert(fd>=0);
         struct stat st; assert(!fstat(fd,&st) && S_ISREG(st.st_mode) && !st.st_nlink);
-        assert(fcntl(fd,F_GETFD)&FD_CLOEXEC);
+        assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);
         assert(write(fd,"data",4)==4);
         char path[64],data[4]; snprintf(path,sizeof(path),"/proc/self/fd/%ld",fd);
         int reader=open(path,O_RDONLY|O_CLOEXEC);
@@ -74,13 +84,12 @@ static void compare(int directory,const char *path,unsigned flags) {
         native=md_host_open_resolved(directory,path,&how);
         assert(native!=-ENOSYS);
     } else if (!strcmp(path,"linkdir/file") || !strcmp(path,"linkdir/")
-            || ((!strcmp(path,"linkfile") || !strcmp(path,"linkdir"))
-                && (flags&(O_PATH|O_NOFOLLOW))!=(O_PATH|O_NOFOLLOW))) {
+            || ((!strcmp(path,"linkfile") || !strcmp(path,"linkdir")) && !(flags&O_NOFOLLOW))) {
         native=-ELOOP;
     } else {
-        /* These fixture paths have no intermediate symlinks. openat with
-         * NOFOLLOW is an independent oracle when Android denies openat2. */
-        native=openat(directory,path,flags|O_CLOEXEC|O_NOFOLLOW);
+        /* Remaining paths are known non-links or explicitly request NOFOLLOW.
+         * Preserve the caller's flags in the independent openat control. */
+        native=openat(directory,path,flags|O_CLOEXEC);
         if (native<0) native=-errno;
     }
     unavailable=1;
@@ -88,11 +97,60 @@ static void compare(int directory,const char *path,unsigned flags) {
     if ((native<0 || fallback<0) && native!=fallback)
         fprintf(stderr,"host open path=%s flags=%#x native=%ld fallback=%ld\n",path,flags,native,fallback);
     assert(native>=0 ? fallback>=0 : native==fallback);
+    assert(md_host_check_resolved(directory,path,&how)==(fallback<0 ? fallback : 0));
     if (native>=0) {
         struct stat a,b; assert(!fstat(native,&a) && !fstat(fallback,&b));
         assert(a.st_dev==b.st_dev && a.st_ino==b.st_ino && a.st_mode==b.st_mode);
+        int expected=fcntl(native,F_GETFL),actual=fcntl(fallback,F_GETFL);
+        if (expected!=actual)
+            fprintf(stderr,"host open path=%s flags=%#x expected status=%#x got=%#x\n",path,flags,expected,actual);
+        assert(expected>=0 && expected==actual);
+        assert(fcntl(fallback,F_GETFD)==FD_CLOEXEC);
         close(native); close(fallback);
     }
+}
+static void walk_cost(int directory) {
+    unsigned before=md_test_open_fds();
+    struct open_how how={.flags=O_PATH|O_NOFOLLOW|O_CLOEXEC,.resolve=RESOLVE_NO_SYMLINKS};
+    path_opens=path_stats=0;
+    long fd=md_host_open_resolved(directory,"dir/../dir/file",&how);
+    assert(fd>=0 && !close(fd));
+    assert(path_opens==4 && !path_stats);
+    how.flags=O_RDONLY;
+    reopen_error=EACCES;
+    assert(md_host_open_resolved(directory,"dir/file",&how)==-EACCES);
+    path_opens=path_stats=0;
+    assert(!md_host_check_resolved(directory,"dir/file",&how));
+    assert(path_opens==2 && !path_stats);
+    how.flags=O_PATH;
+    path_opens=path_stats=0;
+    assert(!md_host_check_resolved(directory,"dir/file",&how));
+    assert(path_opens==2 && path_stats==1);
+    assert(md_host_check_resolved(directory,"linkfile",&how)==-ELOOP);
+    reopen_error=0;
+    assert(md_test_open_fds()==before);
+}
+static void create_leaf(int directory) {
+    struct open_how how={.flags=O_WRONLY|O_CREAT|O_EXCL,.mode=0600,.resolve=RESOLVE_NO_SYMLINKS};
+    unsigned before=md_test_open_fds();
+    unavailable=1;
+    path_opens=path_stats=0;
+    int fd=md_host_open_resolved(directory,"new",&how);
+    assert(fd>=0 && path_opens==1 && !path_stats);
+    assert(fcntl(fd,F_GETFD)==0 && !(md_test_status_flags(fd)&O_NOFOLLOW));
+    assert(write(fd,"abc",3)==3 && !close(fd));
+    assert(md_host_open_resolved(directory,"new",&how)==-EEXIST);
+    assert(md_host_open_resolved(directory,"linkfile",&how)==-EEXIST);
+    how.flags=O_WRONLY|O_CREAT|O_TRUNC;
+    assert(md_host_open_resolved(directory,"linkfile",&how)==-ELOOP);
+    assert(md_host_open_resolved(directory,"new/",&how)==-EISDIR);
+    path_opens=path_stats=0;
+    fd=md_host_open_resolved(directory,"new",&how);
+    assert(fd>=0 && path_opens==1 && !path_stats);
+    struct stat st;
+    assert(!fstat(fd,&st) && !st.st_size && !close(fd));
+    assert(!unlinkat(directory,"new",0));
+    assert(md_test_open_fds()==before);
 }
 static void retained_mode(int directory) {
     int fd=openat(directory,"dir/file",O_PATH|O_CLOEXEC); assert(fd>=0);
@@ -126,19 +184,22 @@ int main(void) {
     int file=openat(directory,"dir/file",O_CREAT|O_WRONLY|O_CLOEXEC,0600); assert(file>=0); close(file);
     assert(!symlinkat("dir",directory,"linkdir") && !symlinkat("dir/file",directory,"linkfile"));
     retained_mode(directory);
-    const char *paths[]={"", ".", "./", "dir", "dir/", "dir//file", "dir/../dir/file",
+    const char *paths[]={"", ".", "./", "/", "///", "dir", "dir/", "dir//file", "dir/../dir/file",
         "missing/file", "dir/file/child", "linkdir/file", "linkfile", "linkdir/", "linkdir"};
-    const unsigned flags[]={O_RDONLY,O_DIRECTORY,O_PATH,O_PATH|O_NOFOLLOW,O_PATH|O_DIRECTORY};
+    const unsigned flags[]={O_RDONLY,O_RDONLY|O_NOFOLLOW,O_DIRECTORY,O_DIRECTORY|O_NOFOLLOW,O_PATH,O_PATH|O_NOFOLLOW,
+        O_PATH|O_DIRECTORY,O_PATH|O_DIRECTORY|O_NOFOLLOW,O_NONBLOCK};
     for (unsigned i=0;i<sizeof(paths)/sizeof(*paths);++i)
         for (unsigned j=0;j<sizeof(flags)/sizeof(*flags);++j) compare(directory,paths[i],flags[j]);
     char memory[64]; snprintf(memory,sizeof(memory),"/proc/%d/mem",getpid());
     compare(AT_FDCWD,memory,O_RDONLY|O_DIRECTORY);
     compare(-1,"dir/file",O_RDONLY);
+    walk_cost(directory);
+    create_leaf(directory);
     struct open_how unsupported={.flags=O_RDONLY,.resolve=RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS};
     assert(md_host_open_resolved(directory,"dir/file",&unsupported)==-EOPNOTSUPP);
     struct open_how leaf={.flags=O_RDONLY|O_DIRECTORY|O_NOFOLLOW,.resolve=RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS};
     long named=md_host_open_resolved(directory,"./dir",&leaf);
-    assert(named>=0 && (fcntl(named,F_GETFL)&O_NOFOLLOW)); close(named);
+    assert(named>=0 && (md_test_status_flags(named)&O_NOFOLLOW)); close(named);
     leaf.flags=O_RDONLY|O_NOFOLLOW;
     assert(md_host_open_resolved(directory,"linkfile",&leaf)==-ELOOP);
     leaf.flags=O_RDONLY;
@@ -173,6 +234,7 @@ int main(void) {
     assert(file>=0 && raced);
     struct stat retained,current;
     assert(!fstat(file,&retained) && S_ISREG(retained.st_mode));
+    assert(fcntl(file,F_GETFL)==O_PATH);
     assert(!fstatat(directory,"race",&current,AT_SYMLINK_NOFOLLOW) && S_ISLNK(current.st_mode));
     close(file); race_directory=-1;
     assert(md_host_open_resolved(directory,"race",&no_links)==-ELOOP);

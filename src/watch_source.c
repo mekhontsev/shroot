@@ -117,6 +117,9 @@ static int interested(struct md_watch_listener *p,uint64_t object,unsigned mask,
                 && ((mask&i->mask&IN_ALL_EVENTS) || (mask&(IN_DELETE_SELF|IN_IGNORED)))) return 1;
     return 0;
 }
+static int pending(const struct md_watch_listener *p) {
+    return p->first || p->overflow || p->unmount;
+}
 void md_watch_source_emit(struct md_watch_source *s,uint64_t object,unsigned mask,unsigned cookie,
         const char *name,int unlinked) {
     if (!s || (!(mask&IN_UNMOUNT) && !atomic_load_explicit(&s->listeners,memory_order_acquire))) return;
@@ -125,9 +128,16 @@ void md_watch_source_emit(struct md_watch_source *s,uint64_t object,unsigned mas
     uint64_t sequence=++s->sequence;
     if (mask&IN_UNMOUNT) s->ended=1;
     for (struct md_watch_listener *p=s->first;p;p=p->next) {
-        if (mask&IN_UNMOUNT) { p->unmount=sequence; md_event_signal(p->event); continue; }
-        if (!interested(p,object,mask,unlinked)) continue;
+        /* Under the source lock one marker covers the entire nonempty queue,
+         * including an overflow followed by the terminal unmount. */
+        if (mask&IN_UNMOUNT) {
+            if (!pending(p)) md_event_signal(p->event);
+            p->unmount=sequence;
+            continue;
+        }
         if (p->overflow) continue;
+        if (!interested(p,object,mask,unlinked)) continue;
+        int wake=!pending(p);
         struct record *r=p->count<EVENT_LIMIT ? malloc(sizeof(*r)) : NULL;
         if (!r) p->overflow=1;
         else {
@@ -136,7 +146,7 @@ void md_watch_source_emit(struct md_watch_source *s,uint64_t object,unsigned mas
             if (p->last) p->last->next=r; else p->first=r;
             p->last=r; ++p->count;
         }
-        md_event_signal(p->event);
+        if (wake) md_event_signal(p->event);
     }
     pthread_mutex_unlock(&s->lock);
 }
@@ -154,6 +164,6 @@ int md_watch_listener_next(struct md_watch_listener *p,struct md_watch_event *ou
         *out=(struct md_watch_event){.mask=IN_UNMOUNT,.sequence=p->unmount};
         p->unmount=0; found=1;
     }
-    if (found && !p->first && !p->overflow && !p->unmount) md_event_acknowledge(p->event);
+    if (found && !pending(p)) md_event_acknowledge(p->event);
     pthread_mutex_unlock(&p->source->lock); return found;
 }

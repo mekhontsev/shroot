@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "test_network_checksum.h"
 #include "network_tun.h"
 #include "network_stack_internal.h"
 #include "network_endpoint.h"
@@ -7,8 +8,12 @@
 #include "guest_identity.h"
 #include "network_packet.h"
 #include "network_virtio.h"
+#include "lwip/igmp.h"
 #include "lwip/priv/tcp_priv.h"
+#include "lwip/timeouts.h"
 #include "test_network_fixture.h"
+#include "test_interrupt_io.h"
+#include "test_resource_allocation.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +26,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 struct cable {
@@ -60,6 +66,106 @@ static struct md_control_file open_tun(struct md_network_namespace *n,struct md_
     struct md_control_opener opener={.identity=id,.network=n};
     struct md_control_file f={.ops=node.ops,.context=node.ops->open(node.context,&opener,O_RDWR|O_NONBLOCK)};
     assert(f.context); md_control_file_release(node); return f;
+}
+static _Thread_local unsigned timer_sets;
+int __real_timerfd_settime(int,int,const struct itimerspec *,struct itimerspec *);
+int __wrap_timerfd_settime(int fd,int flags,const struct itimerspec *next,struct itimerspec *previous) {
+    ++timer_sets;
+    return __real_timerfd_settime(fd,flags,next,previous);
+}
+static void timeout_signal(void *context) {
+    assert(!eventfd_write(*(int *)context,1));
+}
+static void packet_batch(void) {
+    struct md_identity root=md_identity_new(0,0);
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE);
+    struct md_control_file f=open_tun(n,&root);
+    struct ifreq req={.ifr_flags=IFF_TUN|IFF_NO_PI};
+    assert(!control(f,&root,TUNSETIFF,0,&req));
+    struct pollfd timer={.fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC),.events=POLLIN};
+    assert(timer.fd>=0);
+    const unsigned char packet[64]={0x45,[3]=64,[8]=32,[9]=17};
+    pthread_mutex_lock(&n->fabric->lock);
+    unsigned index=md_network_interface_find(n,0,req.ifr_name)->info.index;
+    struct md_network_interface *link=md_network_interface_find(n,index,NULL);
+    size_t initial_bytes=n->stack->context->bytes;
+    struct md_lwip_context *caller=md_lwip_current;
+    n->stack->context->bytes=MD_LWIP_MEMORY_LIMIT;
+    int error=md_network_stack_input(n,link,packet,sizeof(packet));
+    assert(error==-ENOMEM && !n->stack->packets && !n->stack->bytes);
+    assert(n->stack->context->bytes==MD_LWIP_MEMORY_LIMIT && md_lwip_current==caller);
+    n->stack->context->bytes=initial_bytes;
+    assert(!md_network_stack_input(n,link,packet,sizeof(packet)));
+    assert(n->stack->packets==1 && n->stack->bytes==sizeof(packet));
+    assert(n->stack->context->bytes>initial_bytes && md_lwip_current==caller);
+    struct md_lwip_context *previous=md_lwip_enter(n->stack->context);
+    sys_timeout(0,timeout_signal,&timer.fd);
+    md_stack_arm(n->stack);
+    timer_sets=0;
+    for (unsigned i=0;i<8;++i) assert(!md_network_stack_send_ip(n,index,packet,sizeof(packet)));
+    assert(!timer_sets);
+    struct md_stack_interface *i=md_stack_interface(n->stack,index);
+    struct pbuf *head=pbuf_alloc(PBUF_RAW,13,PBUF_RAM),*tail=pbuf_alloc(PBUF_RAW,sizeof(packet)-13,PBUF_RAM);
+    assert(head && tail);
+    pbuf_cat(head,tail);
+    assert(!pbuf_take(head,packet,sizeof(packet)));
+    ip4_addr_t ip={0};
+    assert(!i->netif.output(&i->netif,head,&ip));
+    memset(head->payload,0,head->len);
+    pbuf_free(head);
+    md_lwip_leave(previous);
+    pthread_mutex_unlock(&n->fabric->lock);
+    /* EVENT_WAIT: a due protocol timer survives intervening packet output. */
+    assert(poll(&timer,1,5000)==1 && timer.revents==POLLIN);
+    struct pollfd hint={.events=POLLIN};
+    assert(!f.ops->poll_descriptor(f.context,&hint.fd));
+    for (unsigned k=0;k<9;++k) {
+        unsigned char actual[sizeof(packet)];
+        assert(poll(&hint,1,0)==1 && hint.revents==POLLIN);
+        assert(f.ops->read(f.context,NULL,actual,sizeof(actual),0)==sizeof(actual));
+        assert(!memcmp(packet,actual,sizeof(packet)));
+        f.ops->read_commit(f.context,sizeof(actual));
+    }
+    assert(!poll(&hint,1,0));
+    close(timer.fd);
+    md_control_file_release(f); md_network_namespace_release(n); md_identity_release(&root);
+}
+static void queue_wakeup(void) {
+    struct md_identity root=md_identity_new(0,0);
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE);
+    struct md_control_file f=open_tun(n,&root);
+    struct ifreq req={.ifr_flags=IFF_TUN|IFF_NO_PI};
+    assert(!control(f,&root,TUNSETIFF,0,&req));
+    unsigned index=md_network_interface_find(n,0,req.ifr_name)->info.index;
+    struct pollfd hint={.events=POLLIN},reader={.events=POLLIN,.fd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC)};
+    struct md_control_actor actor={.identity=&root,.status_flags=O_NONBLOCK};
+    assert(!md_resource_wakeup_create(reader.fd,&actor.wakeup));
+    assert(!f.ops->poll_descriptor(f.context,&hint.fd) && hint.fd>=0);
+    assert(!(f.ops->poll(f.context)&POLLIN) && !poll(&hint,1,0));
+    for (unsigned i=0;i<3;++i) {
+        unsigned char byte=0;
+        if (i==2) actor.status_flags=0;
+        assert(f.ops->read(f.context,&actor,&byte,1,0)==-EAGAIN);
+        if (i==2) test_interrupt_write=hint.fd;
+        pthread_mutex_lock(&n->fabric->lock);
+        assert(!md_network_tun_output(n,index,"p",1));
+        if (i==1) assert(!md_network_tun_output(n,index,"q",1));
+        pthread_mutex_unlock(&n->fabric->lock);
+        assert(test_interrupt_write<0 && poll(&hint,1,0)==1 && hint.revents==POLLIN);
+        assert(poll(&reader,1,0)==(i==2));
+        assert(f.ops->poll(f.context)&POLLIN);
+        assert(f.ops->read(f.context,&actor,&byte,1,0)==1 && byte=='p');
+        if (i==1) {
+            f.ops->read_commit(f.context,1);
+            assert(poll(&hint,1,0)==1 && hint.revents==POLLIN);
+            assert(f.ops->read(f.context,&actor,&byte,1,0)==1 && byte=='q');
+        }
+        if (i==2) test_interrupt_read=hint.fd;
+        f.ops->read_commit(f.context,1);
+        assert(test_interrupt_read<0 && !poll(&hint,1,0));
+    }
+    md_resource_wakeup_release(actor.wakeup); close(reader.fd);
+    md_control_file_release(f); md_network_namespace_release(n); md_identity_release(&root);
 }
 static void packet_contract(void) {
     struct md_identity root=md_identity_new(0,0);
@@ -150,11 +256,6 @@ static void virtio_header(void) {
 struct segment_check { size_t copied, payload; unsigned packets; int ipv6, ethernet, le; };
 static unsigned get16(const unsigned char *p) { return (unsigned)p[0]*256+p[1]; }
 static void put16(unsigned char *p,unsigned value) { p[0]=(unsigned char)(value>>8); p[1]=(unsigned char)value; }
-static unsigned check_sum(unsigned sum,const unsigned char *p,size_t size) {
-    for(size_t i=0;i<size;i+=2) sum+=(unsigned)p[i]*256+(i+1<size ? p[i+1] : 0);
-    while(sum>>16) sum=(sum&0xffff)+(sum>>16);
-    return sum;
-}
 static int check_segment(void *context,const void *data,size_t size) {
     struct segment_check *c=context; const unsigned char *p=data;
     size_t ip=c->ethernet ? 14 : 0,tcp=ip+(c->ipv6 ? 40 : 20),head=tcp+20;
@@ -258,10 +359,25 @@ static void group_packets(void) {
             memcpy(packet+16,group.ip.bytes,4);
             put16(packet+10,~check_sum(0,packet,20));
         }
-        put16(packet+udp,1068); put16(packet+udp+2,1067); put16(packet+udp+4,12);
-        memcpy(packet+udp+8,"DHCP",4);
-        if(v6) put16(packet+udp+6,~check_sum(check_sum(12+IPPROTO_UDP,packet+8,32),packet+udp,12));
-        assert(f.ops->write(f.context,NULL,packet,size,0)==(long)size);
+        struct md_fd_object *observer; int raw;
+        assert(!md_network_socket_open(n,&root,family,SOCK_RAW,IPPROTO_UDP,&observer,&raw));
+        struct md_network_filter_table table={.handle=1,.family=NFPROTO_INET};
+        struct md_filter_chain chain={.table=1,.handle=2,.hook=NF_INET_LOCAL_IN,.policy=NF_ACCEPT};
+        struct md_filter_rule rule={.chain=2,.count=2,.expressions={
+            {.code=MD_FILTER_TRANSPORT,.transport={.protocol=IPPROTO_UDP,.source={1069,1069},.destination={1067,1067}}},
+            {.code=MD_FILTER_VERDICT,.operation=NF_DROP}}};
+        struct md_network_filter filter={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
+        assert(!md_filter_compile(&filter));
+        pthread_mutex_lock(&n->fabric->lock);
+        n->filter=&filter; md_network_forward_changed(n->fabric);
+        pthread_mutex_unlock(&n->fabric->lock);
+        put16(packet+udp+2,1067); put16(packet+udp+4,12);
+        for(unsigned j=0;j<2;++j) {
+            put16(packet+udp,1069-j); memcpy(packet+udp+8,j ? "DHCP" : "deny",4);
+            put16(packet+udp+6,0);
+            if(v6) put16(packet+udp+6,~check_sum(check_sum(12+IPPROTO_UDP,packet+8,32),packet+udp,12));
+            assert(f.ops->write(f.context,NULL,packet,size,0)==(long)size);
+        }
         struct pollfd ready={.fd=fd,.events=POLLIN};
         /* EVENT_WAIT: group packet is delivered to the ordinary UDP endpoint. */
         assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
@@ -270,6 +386,16 @@ static void group_packets(void) {
         struct md_network_packet_info info;
         assert(!md_network_endpoint_source_info(endpoint,&address,&length,&info));
         assert(info.interface==index && md_ip_equal(info.destination,group.ip) && info.hops==32);
+        ready.fd=raw;
+        /* EVENT_WAIT: the permitted packet follows the denied packet on the same input queue. */
+        assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
+        unsigned char record[sizeof(struct md_network_packet)+sizeof(packet)];
+        size_t length_raw=sizeof(struct md_network_packet)+(v6 ? 0 : udp)+12;
+        assert(recv(raw,record,sizeof(record),0)==(ssize_t)length_raw && !memcmp(record+length_raw-4,"DHCP",4));
+        pthread_mutex_lock(&n->fabric->lock);
+        n->filter=NULL; md_network_forward_changed(n->fabric);
+        pthread_mutex_unlock(&n->fabric->lock);
+        close(raw); md_fd_object_release(observer);
         close(fd); md_fd_object_release(endpoint); md_control_file_release(f);
         md_network_namespace_release(n); md_identity_release(&root);
     }
@@ -284,7 +410,7 @@ static void arp_control(void) {
     assert(!md_network_route_set_flags(n,&root,req.ifr_name,IFF_UP));
     struct md_network_interface *link=md_network_interface_find(n,0,req.ifr_name);
     pthread_mutex_lock(&n->fabric->lock);
-    test_network_v4(link,htonl(0xc6336401),24); md_network_forward_changed(n->fabric);
+    test_network_v4(link,htonl(0xc6336401),24); md_network_links_changed(n->fabric);
     pthread_mutex_unlock(&n->fabric->lock);
     struct md_fd_object *endpoint; int fd;
     assert(!md_network_endpoint_open(n,0,AF_INET,SOCK_DGRAM,0,&endpoint,&fd));
@@ -313,6 +439,63 @@ static void arp_control(void) {
     md_network_namespace_release(n); md_identity_release(&root); md_identity_release(&user);
     puts("PASS packet ARP ioctls: namespace-owned cache, dynamic/permanent entries, readback, permissions and deletion");
 }
+static void retiring_neighbor(int tap) {
+    struct md_identity root=md_identity_new(0,0);
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE),*peer=NULL;
+    struct md_control_file f={0};
+    unsigned index;
+    if (tap) {
+        f=open_tun(n,&root);
+        struct ifreq req={.ifr_name="net0",.ifr_flags=IFF_TAP|IFF_NO_PI};
+        assert(!control(f,&root,TUNSETIFF,0,&req));
+        index=md_network_interface_find(n,0,"net0")->info.index;
+    } else {
+        unsigned other;
+        peer=md_network_namespace_copy(n,NULL);
+        assert(!md_network_interface_add(n,MD_LINK_VETH,"net0",&index));
+        assert(!md_network_interface_add(peer,MD_LINK_VETH,"other",&other));
+        md_network_interface_find(n,index,NULL)->peer=other;
+        md_network_interface_find(peer,other,NULL)->peer=index;
+    }
+    test_network_v4(md_network_interface_find(n,index,NULL),htonl(0xc0000201),24);
+    struct arpreq arp={.arp_dev="net0",.arp_ha={.sa_family=ARPHRD_ETHER,.sa_data={2,0,0,0,0,7}},
+        .arp_flags=ATF_COM|ATF_PERM};
+    struct sockaddr_in ip={.sin_family=AF_INET,.sin_addr.s_addr=htonl(0xc0000202)};
+    memcpy(&arp.arp_pa,&ip,sizeof(ip));
+    assert(!md_network_stack_arp(n,SIOCSARP,&arp));
+    int updates[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,updates));
+    struct md_network_listener listener={.peer=updates[0],.protocol=NETLINK_ROUTE,
+        .groups.mask=RTMGRP_NEIGH|RTMGRP_LINK|RTMGRP_IPV4_IFADDR|RTMGRP_IPV4_ROUTE};
+    pthread_mutex_lock(&n->fabric->lock);
+    assert(!n->listeners); n->listeners=&listener;
+    pthread_mutex_unlock(&n->fabric->lock);
+    assert(!md_network_stack_arp(n,SIOCSARP,&arp));
+    struct { struct md_network_packet packet; struct nlmsghdr h; struct ndmsg m; } event;
+    assert(recv(updates[1],&event,sizeof(event),MSG_DONTWAIT)<0 && errno==EAGAIN);
+    if (tap) md_control_file_release(f);
+    else md_network_namespace_release(peer);
+    assert(!md_network_interface_find(n,index,NULL));
+    uint32_t expected=listener.groups.mask;
+    ssize_t size;
+    while ((size=recv(updates[1],&event,sizeof(event),MSG_DONTWAIT))>=0) {
+        assert(size==sizeof(event));
+        unsigned group=event.packet.group;
+        assert(group && group<=32 && (expected&(1U<<(group-1))));
+        expected&=~(1U<<(group-1));
+        if (group==RTNLGRP_NEIGH) {
+            assert(event.h.nlmsg_type==RTM_DELNEIGH);
+            assert(event.m.ndm_family==AF_INET && event.m.ndm_ifindex==(int)index);
+        } else if (group==RTNLGRP_LINK) assert(event.h.nlmsg_type==RTM_DELLINK);
+        else if (group==RTNLGRP_IPV4_IFADDR) assert(event.h.nlmsg_type==RTM_DELADDR);
+        else assert(event.h.nlmsg_type==RTM_DELROUTE);
+    }
+    assert(!expected && errno==EAGAIN);
+    pthread_mutex_lock(&n->fabric->lock);
+    n->listeners=NULL;
+    pthread_mutex_unlock(&n->fabric->lock);
+    close(updates[0]); close(updates[1]);
+    md_network_namespace_release(n); md_identity_release(&root);
+}
 static void noarp_packets(void) {
     struct md_identity root=md_identity_new(0,0);
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE);
@@ -326,8 +509,8 @@ static void noarp_packets(void) {
     struct md_ip_address local={.family=AF_INET6,.bytes={0xfd,0x42,[15]=1}},remote=local;
     remote.bytes[15]=2;
     assert(!md_network_interface_address(link,(struct md_network_ip_assignment){.address=local,.prefix=64,.flags=IFA_F_PERMANENT},0,0));
-    assert(!md_network_stack_prepare(n));
-    md_network_forward_changed(n->fabric);
+    assert(md_network_stack_has_link(n,link->info.index));
+    md_network_links_changed(n->fabric);
     unsigned index=link->info.index;
     unsigned char mac[6]; memcpy(mac,link->info.address,6);
     pthread_mutex_unlock(&n->fabric->lock);
@@ -361,13 +544,51 @@ static void noarp_packets(void) {
     md_control_file_release(f); md_network_namespace_release(n); md_identity_release(&root);
     puts("PASS NOARP packet output: IPv4/IPv6 unicast uses the link address without neighbor discovery");
 }
+static unsigned attach_with_pressure(struct md_network_namespace *n,struct md_control_file f,
+                                     struct md_identity *root,const char *name,int flags,unsigned existing) {
+    struct md_network_link_mark mark=md_network_link_mark(n);
+    struct md_network_stack *stack=n->stack;
+    for (int budget=0;;++budget) {
+        assert(budget<128);
+        struct ifreq req={.ifr_flags=flags|IFF_NO_PI};
+        strcpy(req.ifr_name,name);
+        allocation_budget=budget;
+        int error=control(f,root,TUNSETIFF,0,&req);
+        allocation_budget=-1;
+        if (existing) assert(md_network_stack_has_link(n,existing));
+        struct md_network_interface *link=md_network_interface_find(n,0,name);
+        if (!error) {
+            assert(link && md_network_stack_has_link(n,link->info.index));
+            pthread_mutex_lock(&n->fabric->lock);
+            struct md_stack_interface *i=md_stack_interface(n->stack,link->info.index);
+            assert(i && netif_igmp_data(&i->netif));
+            pthread_mutex_unlock(&n->fabric->lock);
+            return link->info.index;
+        }
+        assert(error==-ENOMEM && !link && n->stack==stack);
+        assert(existing || !md_network_endpoint_enabled(n));
+        assert(n->count==mark.count && n->next_policy==mark.next_policy && n->fabric->next_index==mark.next_index);
+    }
+}
+static void attach_failure(void) {
+    struct md_identity root=md_identity_new(0,0);
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE);
+    struct md_control_file a=open_tun(n,&root),b=open_tun(n,&root);
+    unsigned first=attach_with_pressure(n,a,&root,"first",IFF_TUN,0);
+    attach_with_pressure(n,b,&root,"next",IFF_TAP,first);
+    md_control_file_release(b); md_control_file_release(a);
+    md_network_namespace_release(n); md_identity_release(&root);
+}
 static void lifecycle(void) {
     struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE);
     struct md_control_file f=open_tun(n,&root);
     unsigned char data[32];
     assert(f.ops->read(f.context,NULL,data,sizeof(data),0)==-EBADFD);
-    struct ifreq req={.ifr_name="tap%d",.ifr_flags=IFF_TAP|IFF_NO_PI|IFF_MULTI_QUEUE};
+    struct ifreq req={.ifr_name="bad/name",.ifr_flags=IFF_TAP};
+    assert(control(f,&root,TUNSETIFF,0,&req)==-EINVAL);
+    assert(!n->stack && !md_network_endpoint_enabled(n));
+    req=(struct ifreq){.ifr_name="tap%d",.ifr_flags=IFF_TAP|IFF_NO_PI|IFF_MULTI_QUEUE};
     assert(control(f,&user,TUNSETIFF,0,&req)==-EPERM);
     assert(!control(f,&root,TUNSETIFF,0,&req));
     assert(!strcmp(req.ifr_name,"tap0"));
@@ -397,11 +618,15 @@ static void lifecycle(void) {
     req.ifr_flags=IFF_TAP|IFF_MULTI_QUEUE|IFF_VNET_HDR;
     assert(!control(second,&user,TUNSETIFF,0,&req));
     assert(req.ifr_flags==(IFF_TAP|IFF_NO_PI|IFF_MULTI_QUEUE));
+    struct pollfd hint={.events=POLLIN};
+    assert(!second.ops->poll_descriptor(second.context,&hint.fd) && !poll(&hint,1,0));
     req.ifr_flags=IFF_DETACH_QUEUE;
     assert(!control(second,&user,TUNSETQUEUE,0,&req));
+    assert(poll(&hint,1,0)==1 && (second.ops->poll(second.context)&POLLERR));
     assert(second.ops->read(second.context,NULL,data,sizeof(data),0)==-EBADFD);
     req.ifr_flags=IFF_ATTACH_QUEUE;
     assert(!control(second,&user,TUNSETQUEUE,0,&req));
+    assert(!poll(&hint,1,0) && !(second.ops->poll(second.context)&POLLERR));
     md_control_file_release(second); md_control_file_release(f);
     assert(md_network_interface_find(n,0,"tap0"));
     f=open_tun(n,&root); req.ifr_flags=IFF_TAP|IFF_MULTI_QUEUE|IFF_VNET_HDR;
@@ -426,13 +651,13 @@ static void retiring_destination(void) {
     link->info.flags|=IFF_UP;
     struct md_ip_address local=md_ip_v4(htonl(0x0a170001)),remote=md_ip_v4(htonl(0x0a170002));
     assert(!md_network_interface_address(link,(struct md_network_ip_assignment){.address=local,.prefix=24,.flags=IFA_F_PERMANENT},0,0));
-    md_network_forward_changed(parent->fabric);
+    md_network_links_changed(parent->fabric);
     struct md_network_flow_path path={.packet_space=child->inode,.packet_output=link->info.index,
         .original={.source=local,.destination=remote,.source_port=htons(32000),.destination_port=htons(1234),.protocol=IPPROTO_TCP}};
     path.translated=path.original;
     struct md_inet_address client={.ip=local,.port=path.original.source_port};
     struct md_inet_address target={.ip=remote,.port=path.original.destination_port},destination;
-    assert(!md_network_forward_route(parent,endpoint,SOCK_STREAM,&client,&target,&path,&destination));
+    assert(!md_network_forward_route(parent,endpoint,SOCK_STREAM,&client,&target,NULL,&path,&destination));
     assert(md_network_endpoint_connect_result(endpoint,NULL)==-EINPROGRESS);
     pthread_mutex_unlock(&parent->fabric->lock);
     /* The caller has not connected its carrier yet. Retiring the destination
@@ -456,6 +681,7 @@ static void echo_udp(void *context,struct udp_pcb *pcb,struct pbuf *p,const ip_a
     (void)context;
     assert(udp_sendto(pcb,p,address,port)==ERR_OK); pbuf_free(p);
 }
+enum { ECHO_ROUNDS=8, ECHO_SIZE=8192, LARGE_DATAGRAM=48*1024 };
 struct native_echo { int fd, type; pthread_t thread; };
 static void *native_echo_run(void *context) {
     struct native_echo *s=context;
@@ -466,14 +692,16 @@ static void *native_echo_run(void *context) {
         assert(poll(&ready,1,5000)==1);
         fd=accept(fd,NULL,NULL); assert(fd>=0);
     }
-    unsigned char data[8192];
+    unsigned char data[LARGE_DATAGRAM];
     size_t total=0;
-    while(total<8*sizeof(data)) {
+    size_t expected=ECHO_ROUNDS*ECHO_SIZE+(s->type==SOCK_DGRAM ? LARGE_DATAGRAM : 0);
+    while(total<expected) {
         struct pollfd ready={.fd=fd,.events=POLLIN};
         /* EVENT_WAIT: packet-stack payload reaches an ordinary socket. */
         assert(poll(&ready,1,5000)==1);
         struct sockaddr_storage peer; socklen_t size=sizeof(peer);
-        ssize_t bytes=recvfrom(fd,data,sizeof(data),0,(void *)&peer,&size); assert(bytes>0);
+        ssize_t bytes=recvfrom(fd,data,s->type==SOCK_STREAM ? ECHO_SIZE : sizeof(data),0,(void *)&peer,&size);
+        assert(bytes>0);
         ssize_t sent=s->type==SOCK_STREAM ? send(fd,data,(size_t)bytes,MSG_NOSIGNAL)
             : sendto(fd,data,(size_t)bytes,MSG_NOSIGNAL,(void *)&peer,size);
         assert(sent==bytes); total+=(size_t)bytes;
@@ -498,17 +726,66 @@ static void cable_setup(struct cable *cable,struct md_identity *root,struct md_n
         assert(!md_network_interface_address(link,(struct md_network_ip_assignment){.address=addresses[k],.prefix=ipv6 ? 64 : 24,.flags=IFA_F_PERMANENT},0,0));
         spaces[k]->routes[spaces[k]->route_count++]=(struct md_network_route_entry){.destination=md_ip_network(addresses[k],ipv6 ? 64 : 24),
             .prefix=ipv6 ? 64 : 24,.gateway=md_ip_any(addresses[k].family),.interface=link->info.index};
-        md_network_forward_changed(spaces[k]->fabric);
+        md_network_links_changed(spaces[k]->fabric);
         /* Configuration after link-up must update both IP families. */
         link->info.mtu=1280;
-        md_network_forward_changed(spaces[k]->fabric);
+        md_network_links_changed(spaces[k]->fabric);
         pthread_mutex_unlock(&spaces[k]->fabric->lock);
     }
 }
+static void cable_release(struct cable *cable,struct md_network_namespace *spaces[2]) {
+    close(cable->stop);
+    for(unsigned i=0;i<2;++i) { md_control_file_release(cable->tun[i]); md_network_namespace_release(spaces[i]); }
+}
 static void cable_close(struct cable *cable,struct md_network_namespace *spaces[2]) {
     uint64_t stop=1; assert(write(cable->stop,&stop,sizeof(stop))==sizeof(stop));
-    assert(!pthread_join(cable->thread,NULL)); close(cable->stop);
-    for(unsigned i=0;i<2;++i) { md_control_file_release(cable->tun[i]); md_network_namespace_release(spaces[i]); }
+    assert(!pthread_join(cable->thread,NULL));
+    cable_release(cable,spaces);
+}
+static void udp_lengths(int v6) {
+    struct md_identity root=md_identity_new(0,0);
+    struct md_network_namespace *spaces[2]; struct md_ip_address addresses[2];
+    struct cable cable={0}; cable_setup(&cable,&root,spaces,addresses,0,v6);
+    struct md_fd_object *endpoint,*observer; int fd,raw;
+    int family=addresses[1].family;
+    assert(!md_network_endpoint_open(spaces[1],0,family,SOCK_DGRAM,0,&endpoint,&fd));
+    assert(!md_network_socket_open(spaces[1],&root,family,SOCK_RAW,IPPROTO_UDP,&observer,&raw));
+    struct md_inet_address target={.ip=addresses[1],.port=htons(4068)};
+    struct sockaddr_storage address; socklen_t length;
+    assert(!md_inet_encode(&target,0,&address,&length));
+    assert(!md_network_endpoint_bind(endpoint,fd,&root,(void *)&address,length));
+    unsigned char packet[64]={0},data[sizeof(struct md_network_packet)+sizeof(packet)];
+    unsigned header=v6 ? 40 : 20,size=header+16;
+    packet[0]=v6 ? 0x60 : 0x45; packet[v6 ? 6 : 9]=IPPROTO_UDP; packet[v6 ? 7 : 8]=32;
+    put16(packet+(v6 ? 4 : 2),v6 ? 16 : size);
+    memcpy(packet+(v6 ? 8 : 12),addresses[0].bytes,v6 ? 16 : 4);
+    memcpy(packet+(v6 ? 24 : 16),addresses[1].bytes,v6 ? 16 : 4);
+    if(!v6) put16(packet+10,~check_sum(0,packet,header));
+    unsigned char *udp=packet+header;
+    put16(udp,4067); put16(udp+2,4068); memcpy(udp+8,"DATArest",8);
+    for(unsigned payload=0;payload<=8;payload+=4) {
+        put16(udp+4,payload+8);
+        if(v6) {
+            put16(udp+6,0);
+            unsigned sum=check_sum(payload+8+IPPROTO_UDP,packet+8,32);
+            put16(udp+6,~check_sum(sum,udp,payload+8));
+        }
+        struct md_control_file tun=cable.tun[1];
+        assert(tun.ops->write(tun.context,NULL,packet,size,0)==(long)size);
+        struct pollfd ready={.fd=raw,.events=POLLIN};
+        /* EVENT_WAIT: raw IP keeps any bytes beyond the UDP datagram. */
+        assert(poll(&ready,1,2000)==1);
+        unsigned skip=v6 ? header : 0;
+        assert(recv(raw,data,sizeof(data),0)==(ssize_t)(sizeof(struct md_network_packet)+size-skip));
+        assert(!memcmp(data+sizeof(struct md_network_packet),packet+skip,size-skip));
+        ready.fd=fd;
+        /* EVENT_WAIT: the UDP socket gets exactly the declared payload, even when empty. */
+        assert(poll(&ready,1,2000)==1);
+        assert(recv(fd,data,sizeof(data),0)==(ssize_t)payload && !memcmp(data,udp+8,payload));
+    }
+    close(raw); md_fd_object_release(observer); close(fd); md_fd_object_release(endpoint);
+    cable_release(&cable,spaces); md_identity_release(&root);
+    printf("PASS TUN IPv%u UDP and raw datagram lengths\n",v6 ? 6 : 4);
 }
 static void tcp_retained_ports(int ipv6) {
     struct md_identity root=md_identity_new(0,0);
@@ -596,7 +873,7 @@ static void transfer(int tap,int ipv6,int type,int native_server) {
         lo->info.flags|=IFF_UP;
         assert(!md_network_interface_address(lo,(struct md_network_ip_assignment){
             .address=target,.prefix=ipv6 ? 128 : 32,.flags=IFA_F_PERMANENT},0,0));
-        md_network_forward_changed(server->fabric);
+        md_network_links_changed(server->fabric);
         pthread_mutex_unlock(&server->fabric->lock);
         pthread_mutex_lock(&client->fabric->lock);
         struct md_network_route_entry route=client->routes[client->route_count-1];
@@ -640,24 +917,26 @@ static void transfer(int tap,int ipv6,int type,int native_server) {
     struct md_inet_address target={.ip=addresses[1],.port=htons(40000)};
     struct sockaddr_storage logical,native; socklen_t size,length;
     assert(!md_inet_encode(&target,0,&logical,&size));
-    assert(!md_network_endpoint_autobind(endpoint,fd,&root,(void *)&logical,size,0));
-    assert(!md_network_endpoint_destination(endpoint,(void *)&logical,size,&native,&length));
+    assert(!md_network_endpoint_prepare(endpoint,fd,(void *)&logical,size,NULL,&native,&length));
     assert(!connect(fd,(void *)&native,length));
     assert(!md_network_endpoint_connected(endpoint,fd,(void *)&logical,size));
-    unsigned char sent[8192],received[8192]; memset(sent,0x6b,sizeof(sent));
+    unsigned char sent[LARGE_DATAGRAM],received[LARGE_DATAGRAM];
+    for(size_t j=0;j<sizeof(sent);++j) sent[j]=(unsigned char)(j^(j>>8));
     int fin=0;
-    for(unsigned round=0;round<8;++round) {
-        assert(send(fd,sent,sizeof(sent),MSG_NOSIGNAL)==sizeof(sent));
+    /* Include a reassembled chain with more than 32 KiB after its first fragment. */
+    for(unsigned round=0;round<ECHO_ROUNDS+(type==SOCK_DGRAM);++round) {
+        size_t bytes_sent=round<ECHO_ROUNDS ? ECHO_SIZE : LARGE_DATAGRAM;
+        assert(send(fd,sent,bytes_sent,MSG_NOSIGNAL)==(ssize_t)bytes_sent);
         size_t count=0;
-        while(count<sizeof(received)) {
+        while(count<bytes_sent) {
             struct pollfd ready={.fd=fd,.events=POLLIN};
             /* EVENT_WAIT: real packet response, not a local carrier handshake. */
             assert(poll(&ready,1,5000)==1);
-            ssize_t bytes=recv(fd,received+count,sizeof(received)-count,0);
+            ssize_t bytes=recv(fd,received+count,bytes_sent-count,type==SOCK_DGRAM ? MSG_TRUNC : 0);
             assert(bytes>0); count+=(size_t)bytes;
-            if(type==SOCK_DGRAM) assert(count==sizeof(received));
+            if(type==SOCK_DGRAM) assert(count==bytes_sent);
         }
-        assert(!memcmp(sent,received,sizeof(sent)));
+        assert(!memcmp(sent,received,bytes_sent));
         if(type==SOCK_STREAM) { if(raw>=0) fin|=tcp_observed(raw,ipv6); }
         else {
             unsigned char packet[sizeof(struct md_network_packet)+20+8+sizeof(sent)];
@@ -665,8 +944,8 @@ static void transfer(int tap,int ipv6,int type,int native_server) {
             /* EVENT_WAIT: reassembled transport is also delivered to raw observers. */
             assert(poll(&ready,1,5000)==1);
             size_t header=sizeof(struct md_network_packet)+(ipv6 ? 0 : 20)+8;
-            assert(recv(raw,packet,sizeof(packet),0)==(ssize_t)(header+sizeof(sent)));
-            assert(!memcmp(packet+header,sent,sizeof(sent)));
+            assert(recv(raw,packet,sizeof(packet),MSG_TRUNC)==(ssize_t)(header+bytes_sent));
+            assert(!memcmp(packet+header,sent,bytes_sent));
         }
     }
     if(type==SOCK_DGRAM && native_server) {
@@ -679,10 +958,11 @@ static void transfer(int tap,int ipv6,int type,int native_server) {
             {.code=MD_FILTER_TRANSPORT,.transport={.protocol=IPPROTO_UDP,.source={0,65535},.destination={0,65535}}},
             {.code=MD_FILTER_REJECT,.key=MD_REJECT_ICMPX,.aux=3}}};
         struct md_network_filter filter={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
+        assert(!md_filter_compile(&filter));
         pthread_mutex_lock(&server->fabric->lock);
         server->filter=&filter; md_network_forward_changed(server->fabric);
         pthread_mutex_unlock(&server->fabric->lock);
-        assert(send(fd,sent,sizeof(sent),MSG_NOSIGNAL)==sizeof(sent));
+        assert(send(fd,sent,ECHO_SIZE,MSG_NOSIGNAL)==ECHO_SIZE);
         for(unsigned packets=0;;++packets) {
             struct pollfd error_ready={.fd=error_fd,.events=POLLIN};
             /* EVENT_WAIT: changed policy refuses an established packet flow. */
@@ -758,6 +1038,7 @@ static void packet_reject(int tap,int ipv6) {
         .transport={.protocol=IPPROTO_UDP,.source={0,65535},.destination={0,65535}}},
         {.code=MD_FILTER_REJECT,.key=MD_REJECT_ICMPX,.aux=3}}};
     struct md_network_filter filter={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
+    assert(!md_filter_compile(&filter));
     pthread_mutex_lock(&spaces[1]->fabric->lock);
     spaces[1]->filter=&filter; md_network_forward_changed(spaces[1]->fabric);
     pthread_mutex_unlock(&spaces[1]->fabric->lock);
@@ -775,6 +1056,7 @@ static void packet_reject(int tap,int ipv6) {
             .transport={.protocol=protocol,.source={0,65535},.destination={0,65535}}}
             : (struct md_filter_expression){.code=MD_FILTER_ICMP_MATCH,.key=protocol,
                 .value={icmp_type,0,0,0}};
+        assert(!md_filter_compile(&filter));
         md_network_forward_changed(spaces[1]->fabric);
         pthread_mutex_unlock(&spaces[1]->fabric->lock);
         unsigned char packet[1240]={0}; unsigned header=ipv6 ? 40 : 24;
@@ -827,6 +1109,7 @@ static void packet_reject(int tap,int ipv6) {
     pthread_mutex_lock(&spaces[1]->fabric->lock);
     rule.expressions[0]=(struct md_filter_expression){.code=MD_FILTER_TRANSPORT,
         .transport={.protocol=IPPROTO_TCP,.source={0,65535},.destination={0,65535}}};
+    assert(!md_filter_compile(&filter));
     md_network_forward_changed(spaces[1]->fabric);
     pthread_mutex_unlock(&spaces[1]->fabric->lock);
     struct md_fd_object *endpoint; int fd;
@@ -834,8 +1117,7 @@ static void packet_reject(int tap,int ipv6) {
     struct md_inet_address target={.ip=addresses[1],.port=htons(32123)};
     struct sockaddr_storage logical,native; socklen_t size,length;
     assert(!md_inet_encode(&target,0,&logical,&size));
-    assert(!md_network_endpoint_autobind(endpoint,fd,&root,(void *)&logical,size,0));
-    assert(!md_network_endpoint_destination(endpoint,(void *)&logical,size,&native,&length));
+    assert(!md_network_endpoint_prepare(endpoint,fd,(void *)&logical,size,NULL,&native,&length));
     int connected=connect(fd,(void *)&native,length);
     assert(!connected || errno==EINPROGRESS);
     assert(!md_network_endpoint_connected(endpoint,fd,(void *)&logical,size));
@@ -856,8 +1138,11 @@ static void packet_reject(int tap,int ipv6) {
     printf("PASS %s IPv%u ICMP rejection: TCP/UDP/echo, checksum, bounded quote, IPv4 options and pending socket error\n",tap ? "TAP" : "TUN",ipv6 ? 6 : 4);
 }
 void test_network_tun(void) {
-    lifecycle(); packet_contract(); virtio_header(); virtio_packets(); group_packets(); arp_control(); noarp_packets(); retiring_destination();
-    for(int v6=0;v6<2;++v6) tcp_retained_ports(v6);
+    retiring_neighbor(0); retiring_neighbor(1);
+    queue_wakeup(); packet_batch();
+    lifecycle(); attach_failure();
+    packet_contract(); virtio_header(); virtio_packets(); group_packets(); arp_control(); noarp_packets(); retiring_destination();
+    for(int v6=0;v6<2;++v6) { udp_lengths(v6); tcp_retained_ports(v6); }
     for(int server=0;server<3;++server) for(int tap=0;tap<2;++tap) for(int v6=0;v6<2;++v6) for(int tcp=0;tcp<2;++tcp)
         transfer(tap,v6,tcp ? SOCK_STREAM : SOCK_DGRAM,server);
     for(int tap=0;tap<2;++tap) for(int v6=0;v6<2;++v6) raw_echo(tap,v6);

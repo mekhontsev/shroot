@@ -23,15 +23,14 @@ def main():
         suite.upload(Path(__file__).with_name('test_native_reads_guest.py'), suite.base + '/probe.py')
         suite.command([suite.executor.shell, '-c',
                        'printf "native data" > "$1/target"; ln -s target "$1/link"', 'fixture', suite.base])
-        suite.command(base + ['--', '/bin/mkdir', target])
-        suite.command(base + ['--', '/bin/mkdir', target + '-alias'])
-        command = shlex.join(base + ['--bind-ro', suite.base, target, '--', '/usr/bin/python3', target + '/probe.py'])
-        suite.command([suite.executor.shell, '-c', 'exec 3< "$1/target"\n' + command + ' "$$" ' + shlex.quote(target)
-                       + ' ' + shlex.quote(target + '-alias'),
-                       'fixture', suite.base])
-        workloads = []
-        if args.metadata:
-            workloads.append(('metadata', '''import os, time
+        with suite.guest_directories(base, target, target + '-alias'):
+            command = shlex.join(base + ['--bind-ro', suite.base, target, '--', '/usr/bin/python3', target + '/probe.py'])
+            suite.command([suite.executor.shell, '-c', 'exec 3< "$1/target"\n' + command + ' "$$" ' + shlex.quote(target)
+                           + ' ' + shlex.quote(target + '-alias'),
+                           'fixture', suite.base])
+            workloads = []
+            if args.metadata:
+                workloads.append(('metadata', '''import os, time
 names = sorted(os.listdir('/usr/bin'))[:128]
 paths = ['/usr/bin/' + name for name in names]
 links = [path for path in paths if os.path.islink(path)]
@@ -45,8 +44,8 @@ for _ in range(3):
             size += len(os.readlink(path))
     print('metadata_seconds=%.6f paths=%d links=%d checksum=%d' % (time.monotonic()-start, len(paths), len(links), size), flush=True)
 '''))
-        if args.lsof:
-            code = '''import itertools, os, socket, subprocess, time
+            if args.lsof:
+                code = '''import itertools, os, socket, subprocess, time
 with socket.socket() as listener:
     listener.bind(('127.0.0.1', 0))
     listener.listen()
@@ -63,22 +62,19 @@ with socket.socket() as listener:
         assert {'u' + str(os.getuid()), 'R' + str(os.getppid())} <= fields, (owner, fields)
         print('lsof_seconds=%.6f' % elapsed, flush=True)
 '''
-            workloads.append(('lsof', code))
-        for name, code in workloads:
-            candidates = [('installed', ['shroot', *base[1:]])] if args.compare_installed else []
-            candidates.append(('candidate', base + (['--statistics'] if args.profile else [])))
-            for candidate, runner in candidates:
-                print(candidate.upper() + ' ' + name, flush=True)
-                with observe_suite_cpu(suite) as cpu:
-                    output = suite.command(runner + ['--', '/usr/bin/python3', '-c', code])
-                suite.report.setdefault('measurements', []).append(
-                    dict(workload=name, candidate=candidate, cpu=cpu, output=output))
+                workloads.append(('lsof', code))
+            for name, code in workloads:
+                candidates = [('installed', ['shroot', *base[1:]])] if args.compare_installed else []
+                candidates.append(('candidate', base + (['--statistics'] if args.profile else [])))
+                for candidate, runner in candidates:
+                    print(candidate.upper() + ' ' + name, flush=True)
+                    with observe_suite_cpu(suite) as cpu:
+                        output = suite.command(runner + ['--', '/usr/bin/python3', '-c', code])
+                    suite.report.setdefault('measurements', []).append(
+                        dict(workload=name, candidate=candidate, cpu=cpu, output=output))
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(base + ['--', '/bin/rmdir', target, target + '-alias'])
-        finally:
-            suite.finish()
+        suite.finish()
 
 
 if __name__ == '__main__':

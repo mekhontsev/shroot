@@ -34,7 +34,13 @@ static void content(int fd, const char *expected) {
 static void overflow_ids(void) {
     const char *paths[]={"/proc/sys/kernel/overflowuid","/proc/sys/kernel/overflowgid"};
     for (unsigned i=0;i<2;++i) {
-        int fd=open(paths[i],O_RDONLY|O_CLOEXEC); assert(fd>=0);
+        int fd=open(paths[i],O_RDONLY|O_CLOEXEC);
+        if (fd<0) {
+            int error=errno;
+            fprintf(stderr,"%s: uid=%u dumpable=%d: %s\n",paths[i],getuid(),
+                prctl(PR_GET_DUMPABLE,0,0,0,0),strerror(error));
+        }
+        assert(fd>=0);
         content(fd,"65534\n");
         struct stat a,b;
         assert(!stat(paths[i],&a) && !fstat(fd,&b) && a.st_ino==b.st_ino && a.st_dev==b.st_dev);
@@ -106,6 +112,12 @@ static void proc_files(void) {
         close(domain); _exit(0);
     }
     completed(child); names_are("parent","outer"); content(fd,"parent\n");
+    /* A fresh imported fixture may have a private root. The unmapped user
+     * must be able to reach proc before testing sysctl DAC. */
+    struct stat root; assert(!stat("/",&root));
+    mode_t mode=root.st_mode&07777;
+    mode_t searchable=mode|S_IXGRP|S_IXOTH;
+    if (mode!=searchable) assert(!chmod("/",searchable));
     child=fork(); assert(child>=0);
     if (!child) {
         assert(!setuid(1000));
@@ -117,7 +129,9 @@ static void proc_files(void) {
         assert(open(path,O_WRONLY)<0 && errno==EACCES);
         content(fd,"scoped-capability\n"); _exit(0);
     }
-    completed(child); content(fd,"parent\n"); close(fd);
+    completed(child);
+    if (mode!=searchable) assert(!chmod("/",mode));
+    content(fd,"parent\n"); close(fd);
 }
 static int isolated(void *executable) {
     names_are("parent","outer");
@@ -139,6 +153,14 @@ int test_uts_namespace_guest(int argc, char **argv) {
     if (argc==3) { names_are("child","inner"); return 0; }
     struct utsname before; assert(!uname(&before));
     assert(!strcmp(before.nodename,"launch-name"));
+    /* Both syscalls take an int length, not an unsigned long. */
+    const unsigned long high=1UL<<32;
+    assert(!syscall(SYS_sethostname,"host!",high|4));
+    assert(!syscall(SYS_setdomainname,"domain!",high|6));
+    names_are("host","domain");
+    assert(syscall(SYS_sethostname,1,high-1)<0 && errno==EINVAL);
+    assert(syscall(SYS_setdomainname,1,high|65)<0 && errno==EINVAL);
+    names_are("host","domain");
     assert(!sethostname("parent",6) && !setdomainname("outer",5));
     proc_files();
     pid_t child=fork(); assert(child>=0);

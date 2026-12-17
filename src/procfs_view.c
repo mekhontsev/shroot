@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "host_open.h"
 #include "linux_abi.h"
 #include "file_permissions.h"
 #include "procfs_view.h"
@@ -8,9 +9,9 @@
 #include "fs_continuation.h"
 #include "inode_internal.h"
 #include "proc_paths.h"
+#include "path_number.h"
 #include "proc_sysctl.h"
 #include "kernel_policy.h"
-#include "proc_static.h"
 #include "network_namespace.h"
 #include <dirent.h>
 #include <errno.h>
@@ -177,10 +178,10 @@ struct md_provider_tree *md_procfs_new(int parent,const char *text,const struct 
     if (!error && (mkdirat(root,"sys/vm",0755) || mkdirat(root,"sys/kernel/keys",0755))) error=errno;
     for (unsigned i=0;!error && i<MD_KERNEL_POLICY_COUNT;++i)
         error=-md_provider_placeholder(root,md_kernel_policy_specs[i].path,0600);
-    const char *files[]={"sys/user/max_user_namespaces","devices","cmdline","filesystems","swaps","diskstats","modules"};
+    if (!error) error=-md_provider_placeholder(root,"sys/user/max_user_namespaces",0600);
     if (!error) md_startup_enter(progress,"proc catalogue");
-    for (size_t i=0;!error && i<sizeof(files)/sizeof(*files);++i)
-        error=-md_provider_placeholder(root,files[i],0600);
+    for (size_t i=0;!error && i<MD_PROC_CATALOGUE_COUNT;++i)
+        error=-md_provider_placeholder(root,md_proc_catalogue_names[i],0600);
     /* Host-global nodes have inert, inaccessible private attachment points.
      * Container runtimes may open O_PATH before covering them with a mount. */
     if (!error) md_startup_enter(progress,"proc attachment points");
@@ -192,27 +193,19 @@ struct md_provider_tree *md_procfs_new(int parent,const char *text,const struct 
     if (error) { md_provider_tree_release(tree); errno=error; return NULL; }
     return tree;
 }
-int md_procfs_path(const struct md_view_mount *mount,int fd,const struct stat *metadata,char *out,size_t size) {
-    if (!mount->provider) return md_view_fdpath(fd,out,size);
+int md_procfs_path(const struct md_view_mount *mount,int fd,const struct stat *metadata,char *out,size_t size,int *upper) {
+    if (!mount->provider) {
+        if (upper) *upper=0;
+        return md_host_fd_name(fd,out,size);
+    }
     if (size<6) return -ENAMETOOLONG;
     memcpy(out,"/proc",5);
-    int result=md_provider_tree_path(mount->provider,fd,metadata,out+5,size-5);
+    int result=md_provider_tree_resolve(mount->provider,fd,metadata,out+5,size-5,upper);
     if (!result && !strcmp(out,"/proc/")) out[5]=0;
     return result;
 }
 
-static pid_t decimal(const char *name,const char **end) {
-    unsigned long value=0;
-    const char *p=name;
-    if (*p<'0' || *p>'9' || (*p=='0' && p[1])) return 0;
-    while (*p>='0' && *p<='9') {
-        value=value*10+(unsigned)(*p++-'0');
-        if (value>INT_MAX) return 0;
-    }
-    if (end) *end=p;
-    else if (*p) return 0;
-    return (pid_t)value;
-}
+
 static pid_t visible(const struct md_view_mount *mount,pid_t native) {
     if (!mount->pid_namespace) return native;
     struct md_pid_identity *id=md_pid_namespace_find(mount->pid_namespace,native);
@@ -221,19 +214,19 @@ static pid_t visible(const struct md_view_mount *mount,pid_t native) {
 }
 int md_procfs_guest_path(const struct md_view_mount *mount,int fd,char *out,size_t size) {
     char path[PATH_MAX];
-    int error=md_procfs_path(mount,fd,NULL,path,sizeof(path));
+    int error=md_procfs_path(mount,fd,NULL,path,sizeof(path),NULL);
     if (error) return error;
     if (strncmp(path,"/proc",5) || (path[5] && path[5]!='/')) return -EXDEV;
     const char *relative=path[5] ? path+5 : "/", *tail;
-    pid_t native=decimal(relative+1,&tail);
+    pid_t native=md_proc_pid(relative+1,&tail);
     int length;
-    if (!native || (*tail && *tail!='/')) length=snprintf(out,size,"%s",relative);
+    if (!native) length=snprintf(out,size,"%s",relative);
     else {
         pid_t pid=visible(mount,native);
         if (!pid) return -ENOENT;
         const char *end;
-        pid_t thread=!strncmp(tail,"/task/",6) ? decimal(tail+6,&end) : 0;
-        if (thread && (!*end || *end=='/')) {
+        pid_t thread=!strncmp(tail,"/task/",6) ? md_proc_pid(tail+6,&end) : 0;
+        if (thread) {
             thread=visible(mount,thread);
             if (!thread) return -ENOENT;
             length=snprintf(out,size,"/%d/task/%d%s",pid,thread,end);
@@ -272,8 +265,8 @@ int md_procfs_check(struct md_filesystem *fs,const struct md_view_mount *mount,c
     const struct md_procfs_policy *p=policy(mount);
     if (!p || !p->hidepid || strncmp(path,"/proc/",6)) return 0;
     const char *end;
-    pid_t native=decimal(path+6,&end);
-    if (!native || (*end && *end!='/')) return 0;
+    pid_t native=md_proc_pid(path+6,&end);
+    if (!native) return 0;
     int r=permitted(fs,p,native,minimum);
     return r<0 ? r : r ? 0 : p->hidepid==1 ? -EPERM : -ENOENT;
 }
@@ -282,28 +275,20 @@ static pid_t directory(const char *path) {
     if (!strcmp(path,"/proc")) return -1;
     if (strncmp(path,"/proc/",6)) return 0;
     const char *end;
-    pid_t pid=decimal(path+6,&end);
+    pid_t pid=md_proc_pid(path+6,&end);
     return pid && !strcmp(end,"/task") ? pid : 0;
 }
-static int process_directory(const char *path) {
-    if (strncmp(path,"/proc/",6)) return 0;
+/* Consume a task directory without copying its parent into another PATH_MAX
+ * buffer. The paths in this provider have already been resolved. */
+static const char *task_suffix(const char *path) {
     const char *end;
-    if (!decimal(path+6,&end)) return 0;
-    if (!*end) return 1;
-    return !strncmp(end,"/task/",6) && decimal(end+6,&end) && !*end;
+    if (strncmp(path,"/proc/",6) || !md_proc_pid(path+6,&end)) return NULL;
+    if (!strncmp(end,"/task/",6) && !md_proc_pid(end+6,&end)) return NULL;
+    return end;
 }
-static const char *process_leaf(const char *path) {
-    const char *leaf=strrchr(path,'/');
-    if (!leaf || leaf==path) return NULL;
-    char parent[PATH_MAX];
-    size_t size=(size_t)(leaf-path);
-    if (size>=sizeof(parent)) return NULL;
-    memcpy(parent,path,size); parent[size]=0;
-    return process_directory(parent) ? leaf+1 : NULL;
-}
-static int memory_access(struct md_filesystem *fs,const char *path,int directory) {
-    const char *leaf=process_leaf(path);
-    if (!leaf) return 0;
+static int memory_access(struct md_filesystem *fs,const char *path,const char *leaf,int directory) {
+    if (!leaf || !*leaf) return 0;
+    ++leaf;
     int protected=directory ? !strcmp(leaf,"map_files")
         : !strcmp(leaf,"maps") || !strcmp(leaf,"smaps") || !strcmp(leaf,"smaps_rollup")
             || !strcmp(leaf,"numa_maps") || !strcmp(leaf,"environ") || !strcmp(leaf,"pagemap")
@@ -314,7 +299,7 @@ static int memory_access(struct md_filesystem *fs,const char *path,int directory
     return allowed<0 ? allowed : allowed ? 0 : -EACCES;
 }
 int md_procfs_content_access(struct md_filesystem *fs,const char *path) {
-    return memory_access(fs,path,0);
+    return memory_access(fs,path,task_suffix(path),0);
 }
 static pthread_once_t native_proc_once=PTHREAD_ONCE_INIT;
 static dev_t native_proc_device;
@@ -331,7 +316,7 @@ int md_procfs_native_metadata(struct md_filesystem *fs,int fd,struct stat *st,ch
     pthread_once(&native_proc_once,native_proc_identity);
     if (native_proc_error) return native_proc_error;
     if (st->st_dev!=native_proc_device) return 0;
-    int error=md_view_fdpath(fd,path,capacity);
+    int error=md_host_fd_name(fd,path,capacity);
     if (!error) error=md_procfs_ownership(fs,path,st);
     return error ? error : 1;
 }
@@ -384,34 +369,35 @@ int md_procfs_open_access(struct md_filesystem *fs,const char *path,const struct
     int error=md_procfs_task_access(fs,path,st,mode,1);
     return error ? error : md_procfs_content_access(fs,path);
 }
-static int control(const char *path,const char *name) {
+static ino_t catalogue_inode(const char *name) {
+    for (unsigned i=0;i<MD_PROC_CATALOGUE_COUNT;++i)
+        if (!strcmp(name,md_proc_catalogue_names[i])) return (ino_t)i+1;
+    return 0;
+}
+static int control(const char *path,const char *name,const char *suffix) {
     /* Memory opens publish exposure before another process can retain the FD.
      * They need caller-side admission even through an explicitly mounted proc. */
-    if (process_directory(path))
+    if (suffix && !*suffix)
         return !strcmp(name,"uid_map") || !strcmp(name,"gid_map")
             || !strcmp(name,"setgroups") || !strcmp(name,"exe") || !strcmp(name,"cmdline")
             || !strcmp(name,"auxv") || !strcmp(name,"mem")
             || !strcmp(name,"root") || !strcmp(name,"cwd") || !strcmp(name,"mounts")
             || !strcmp(name,"mountinfo") || !strcmp(name,"cgroup")
-            || !strcmp(name,"oom_score_adj") || !strcmp(name,"oom_adj");
-    const char *last=strrchr(path,'/');
-    if (last && (!strcmp(last,"/fd") || !strcmp(last,"/fdinfo") || !strcmp(last,"/ns") || !strcmp(last,"/net"))) {
-        char parent[PATH_MAX];
-        size_t size=(size_t)(last-path);
-        memcpy(parent,path,size); parent[size]=0;
+            || !strcmp(name,"oom_score_adj") || !strcmp(name,"oom_adj")
+            || !strcmp(name,"status") || !strcmp(name,"stat") || !strcmp(name,"limits")
+            || !strcmp(name,"io") || !strcmp(name,"wchan") || !strcmp(name,"syscall") || !strcmp(name,"stack");
+    if (suffix && (!strcmp(suffix,"/fd") || !strcmp(suffix,"/fdinfo") || !strcmp(suffix,"/ns") || !strcmp(suffix,"/net"))) {
         /* Walk these directories inside the selected proc mount. Only their
          * entries need caller-side FD/control resolution; delegating the
          * whole suffix would lose openat2's traversal boundary. */
-        if (process_directory(parent)) {
-            if (!strcmp(last,"/net")) {
-                char child[PATH_MAX];
-                int n=snprintf(child,sizeof(child),"%s/%s",path,name);
-                if (n<=0 || (size_t)n>=sizeof(child)) return 0;
-                struct md_proc_path ref=md_proc_path_for(child,0,0);
-                return md_proc_network_table(ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind);
-            }
-            return strcmp(name,".") && strcmp(name,"..");
+        if (!strcmp(suffix,"/net")) {
+            char child[PATH_MAX];
+            int n=snprintf(child,sizeof(child),"%s/%s",path,name);
+            if (n<=0 || (size_t)n>=sizeof(child)) return 0;
+            struct md_proc_path ref=md_proc_path_for(child,0,0);
+            return md_proc_network_table(md_proc_target_kind(&ref));
         }
+        return strcmp(name,".") && strcmp(name,"..");
     }
     if (!strncmp(path,"/proc/sys/",10)) {
         /* Only virtual controls cross the adapter boundary. Ordinary sysctl
@@ -421,7 +407,7 @@ static int control(const char *path,const char *name) {
         return n>0 && (size_t)n<sizeof(child)
             && md_proc_path_for(child,0,0).kind!=MD_PROC_NONE;
     }
-    return !strcmp(path,"/proc") && (!strcmp(name,"cgroups") || md_proc_static_inode(name));
+    return !strcmp(path,"/proc") && catalogue_inode(name);
 }
 static int kernel_global(const char *name) {
     /* A mounted guest proc has no host reboot, raw kernel memory, kernel log,
@@ -435,101 +421,134 @@ static int kernel_global(const char *name) {
 int md_procfs_masked(const char *path) {
     return !strncmp(path,"/proc/",6) && kernel_global(path+6);
 }
-static int omitted(const struct md_view_mount *mount,const struct md_procfs_policy *p,const char *name) {
+static int omitted(const struct md_view_mount *mount,const struct md_procfs_policy *p,const char *name,pid_t pid) {
     return (!mount->provider && kernel_global(name)) || (p && !p->pressure && !strcmp(name,"pressure"))
-        || (p && p->pidonly && !decimal(name,NULL)
+        || (p && p->pidonly && !pid
         && strcmp(name,".") && strcmp(name,"..") && strcmp(name,"self") && strcmp(name,"thread-self"));
 }
-static const char network_conf[]="/proc/sys/net/ipv4/conf";
-static const char network_conf6[]="/proc/sys/net/ipv6/conf";
+static const char network_root[]="/proc/sys/net";
 static int host_network(struct md_filesystem *fs,const char *path) {
-    static const char root[]="/proc/sys/net";
-    return (!fs->actor || !md_network_namespace_managed(fs->actor->network))
-        && !strncmp(path,root,sizeof(root)-1) && (!path[sizeof(root)-1] || path[sizeof(root)-1]=='/');
+    return !strncmp(path,network_root,sizeof(network_root)-1)
+        && (!path[sizeof(network_root)-1] || path[sizeof(network_root)-1]=='/')
+        && (!fs->actor || !md_network_namespace_managed(fs->actor->network));
 }
-static const char *const network_ipv4_names[]={"ip_unprivileged_port_start","ping_group_range",
-    "ip_local_port_range","ip_forward","tcp_keepalive_time","tcp_keepalive_intvl","tcp_keepalive_probes"};
-static const char *const network_conf4_names[]={"route_localnet","rp_filter","src_valid_mark","arp_notify"};
-static const char *const network_conf6_names[]={"forwarding","disable_ipv6","accept_dad","accept_ra",
-    "autoconf","mtu","hop_limit","addr_gen_mode","use_tempaddr"};
-static int network_directory(struct md_filesystem *fs,const char *path) {
-    if (!fs->actor || !md_network_namespace_managed(fs->actor->network)) return 0;
-    if (!strcmp(path,"/proc/sys/net")) return 5;
-    if (!strcmp(path,"/proc/sys/net/bridge")) return 3;
-    if (!strcmp(path,"/proc/sys/net/ipv6")) return 8;
-    size_t length=sizeof(network_conf)-1;
-    if (!strcmp(path,network_conf6)) return 6;
-    if (!strncmp(path,network_conf6,length) && path[length]=='/') return 7;
-    return !strcmp(path,network_conf) ? 1 : !strncmp(path,network_conf,length) && path[length]=='/' ? 2 : 0;
+enum network_directory { NET_NONE, NET_ROOT, NET_GLOBAL, NET_LINKS, NET_INTERFACE };
+struct network_view {
+    enum network_directory directory;
+    const struct md_proc_net_branch *branch;
+    struct md_network_namespace *space;
+    const char *interface;
+};
+static struct network_view network_view(struct md_filesystem *fs,const char *path) {
+    struct network_view v={0};
+    if (strncmp(path,network_root,sizeof(network_root)-1) || !fs->actor
+            || !md_network_namespace_managed(fs->actor->network)) return v;
+    v.space=fs->actor->network;
+    const char *p=path+sizeof(network_root)-1;
+    if (!*p) { v.directory=NET_ROOT; return v; }
+    if (*p++!='/') return v;
+    for (const struct md_proc_net_branch *b=md_proc_net_branches;b->name;++b) {
+        size_t n=strlen(b->name);
+        if (strncmp(p,b->name,n) || (p[n] && p[n]!='/')) continue;
+        v.branch=b; p+=n;
+        if (!*p) v.directory=NET_GLOBAL;
+        else if (b->interface && !strcmp(p,"/conf")) v.directory=NET_LINKS;
+        else if (b->interface && !strncmp(p,"/conf/",6) && !strchr(p+6,'/')) {
+            v.directory=NET_INTERFACE; v.interface=p+6;
+        }
+        break;
+    }
+    return v;
 }
-static int network_entry(struct md_filesystem *fs,const char *path,const char *name) {
-    if (!strcmp(name,".") || !strcmp(name,"..")) return 1;
-    int directory=network_directory(fs,path);
-    if (!directory) return 1;
-    if (directory==5) return 1;
-    if (directory==8) return !strcmp(name,"conf") || !strcmp(name,"bindv6only");
-    if (directory==3) return !strcmp(name,"bridge-nf-call-iptables") || !strcmp(name,"bridge-nf-call-ip6tables");
+static int network_scope(const struct network_view *v,const char *name) {
     uint64_t scope;
-    int ipv6=directory==6 || directory==7;
-    const char *interface=directory==1 || directory==6 ? name : path+sizeof(network_conf);
-    int r=md_network_parameter_scope(fs->actor->network,ipv6 ? MD_NET_IPV6_FORWARD : MD_NET_ROUTE_LOCALNET,interface,&scope);
-    if (r) return r==-ENOENT ? 0 : r;
-    if (directory==1 || directory==6) return 1;
-    const char *const *names=ipv6 ? network_conf6_names : network_conf4_names;
-    size_t count=ipv6 ? sizeof(network_conf6_names)/sizeof(*names) : sizeof(network_conf4_names)/sizeof(*names);
-    for (size_t i=0;i<count;++i) if (!strcmp(name,names[i])) return 1;
-    return 0;
+    return md_network_parameter_scope(v->space,v->branch->interface->parameter,name,&scope);
 }
-static int network_file(int root,const char *path) {
-    int error=md_provider_placeholder(root,path,0600);
+/* A positive type selects a private carrier. Unrelated subtrees retain their
+ * read-through view. The carrier never owns a link lifetime or control value. */
+static int network_child(const struct network_view *v,const char *name) {
+    if (!strcmp(name,".") || !strcmp(name,"..")) return 0;
+    if (v->directory==NET_ROOT) {
+        for (const struct md_proc_net_branch *b=md_proc_net_branches;b->name;++b)
+            if (!strcmp(name,b->name)) return DT_DIR;
+        return 0;
+    }
+    if (v->directory==NET_LINKS) {
+        int error=network_scope(v,name);
+        return error ? error : DT_DIR;
+    }
+    if (v->directory==NET_INTERFACE) {
+        int error=network_scope(v,v->interface);
+        if (error) return error;
+    } else if (v->branch->interface && !strcmp(name,"conf")) return DT_DIR;
+    const struct md_proc_net_leaf *leaf=v->directory==NET_INTERFACE ? v->branch->interface : v->branch->global;
+    for (;leaf->name;++leaf) if (!strcmp(leaf->name,name)) return DT_REG;
+    return -ENOENT;
+}
+static int create_node(int root,const char *child,int type) {
+    int error=type==DT_DIR ? (mkdirat(root,child,0755) ? -errno : 0)
+        : md_provider_placeholder(root,child,0600);
     return error==-EEXIST ? 0 : error;
 }
-static int network_bridge_nodes(const struct md_view_mount *mount) {
-    if (!mount->provider) return 0;
-    int root=md_provider_tree_root(mount->provider);
-    if (mkdirat(root,"sys/net/bridge",0755) && errno!=EEXIST) return -errno;
-    int error=network_file(root,"sys/net/bridge/bridge-nf-call-iptables");
-    return error ? error : network_file(root,"sys/net/bridge/bridge-nf-call-ip6tables");
-}
-static int network_tracking_nodes(const struct md_view_mount *mount) {
-    if (!mount->provider) return 0;
-    int root=md_provider_tree_root(mount->provider);
-    if (mkdirat(root,"sys/net/netfilter",0755) && errno!=EEXIST) return -errno;
-    int error=network_file(root,"sys/net/netfilter/nf_conntrack_tcp_timeout_established");
-    return error ? error : network_file(root,"sys/net/netfilter/nf_conntrack_tcp_timeout_close_wait");
-}
-static int network_nodes(const struct md_view_mount *mount,const char *interface,int ipv6) {
-    if (!mount->provider) return -EOPNOTSUPP;
-    int root=md_provider_tree_root(mount->provider);
-    const char *dirs[]={"sys/net",ipv6 ? "sys/net/ipv6" : "sys/net/ipv4",
-        ipv6 ? "sys/net/ipv6/conf" : "sys/net/ipv4/conf"};
-    for (unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);++i)
-        if (mkdirat(root,dirs[i],0755) && errno!=EEXIST) return -errno;
-    const char *const ipv6_names[]={"bindv6only"};
-    const char *const *globals=ipv6 ? ipv6_names : network_ipv4_names;
-    size_t globals_count=ipv6 ? sizeof(ipv6_names)/sizeof(*ipv6_names)
-        : sizeof(network_ipv4_names)/sizeof(*network_ipv4_names);
-    for (size_t i=0;i<globals_count;++i) {
-        char path[96];
-        snprintf(path,sizeof(path),"sys/net/ipv%d/%s",ipv6 ? 6 : 4,globals[i]);
-        int error=network_file(root,path);
-        if (error) return error;
+/* Lookup opens the requested carrier directly. Readdir prepares just its
+ * immediate children. A partial failure leaves each completed node reusable,
+ * including when the same upper tree is imported by another worker. */
+static int network_node(int root,const char *path,const char *name,int type,int lookup) {
+    char child[96];
+    int n=snprintf(child,sizeof(child),"%s/%s",path+6,name);
+    if (n<0 || (size_t)n>=sizeof(child)) return -ENAMETOOLONG;
+    const int flags=O_PATH|O_CLOEXEC|O_NOFOLLOW|(type==DT_DIR ? O_DIRECTORY : 0);
+    if (lookup) {
+        int fd=openat(root,child,flags);
+        if (fd>=0) return fd;
+    } else {
+        struct stat st;
+        if (!fstatat(root,child,&st,AT_SYMLINK_NOFOLLOW)) return 0;
     }
-    if (!interface) return 0;
-    char path[96];
-    snprintf(path,sizeof(path),"sys/net/ipv%d/conf/%s",ipv6 ? 6 : 4,interface);
-    if (mkdirat(root,path,0755) && errno!=EEXIST) return -errno;
-    const char *const *names=ipv6 ? network_conf6_names : network_conf4_names;
-    size_t count=ipv6 ? sizeof(network_conf6_names)/sizeof(*names) : sizeof(network_conf4_names)/sizeof(*names);
-    for (size_t i=0;i<count;++i) {
-        snprintf(path,sizeof(path),"sys/net/ipv%d/conf/%s/%s",ipv6 ? 6 : 4,interface,names[i]);
-        int error=network_file(root,path);
-        if (error) return error;
+    if (errno!=ENOENT) return -errno;
+    int error=create_node(root,child,type);
+    if (error==-ENOENT) {
+        /* A directory retained from a native view may lack its private parents. */
+        for (char *p=child;*p;++p) if (*p=='/') {
+            *p=0;
+            error=create_node(root,child,DT_DIR);
+            if (error) return error;
+            *p='/';
+        }
+        error=create_node(root,child,type);
     }
+    if (error || !lookup) return error;
+    int fd=openat(root,child,flags);
+    return fd<0 ? -errno : fd;
+}
+static int network_children(const struct network_view *v,int root,const char *path,struct md_network_names *links) {
+    int error=0;
+    if (v->directory==NET_ROOT) {
+        for (const struct md_proc_net_branch *b=md_proc_net_branches;!error && b->name;++b)
+            error=network_node(root,path,b->name,DT_DIR,0);
+    } else if (v->directory==NET_LINKS) {
+        error=md_network_link_names(v->space,links);
+        if (!error) error=network_node(root,path,"all",DT_DIR,0);
+        if (!error) error=network_node(root,path,"default",DT_DIR,0);
+        for (unsigned i=0;!error && i<links->count;++i)
+            error=network_node(root,path,links->names[i],DT_DIR,0);
+    } else {
+        const struct md_proc_net_leaf *leaf=v->branch->global;
+        if (v->directory==NET_INTERFACE) {
+            error=network_scope(v,v->interface);
+            leaf=v->branch->interface;
+        } else if (v->branch->interface) error=network_node(root,path,"conf",DT_DIR,0);
+        for (;!error && leaf->name;++leaf) error=network_node(root,path,leaf->name,DT_REG,0);
+    }
+    return error;
+}
+static int network_link_visible(const struct md_network_names *links,const char *name) {
+    if (!strcmp(name,".") || !strcmp(name,"..") || !strcmp(name,"all") || !strcmp(name,"default")) return 1;
+    for (unsigned i=0;i<links->count;++i) if (!strcmp(name,links->names[i])) return 1;
     return 0;
 }
 static int magic_link(enum md_proc_kind kind) {
-    return kind==MD_PROC_FD || kind==MD_PROC_ROOT || kind==MD_PROC_CWD || kind==MD_PROC_EXE
+    return md_proc_object_link(kind)
         || (kind>=MD_PROC_NS_USER && kind<=MD_PROC_NS_CGROUP) || kind==MD_PROC_NS_UNSUPPORTED;
 }
 struct proc_lookup {
@@ -555,72 +574,55 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
         const struct stat *parent,const char *name,const char *tail,int follow_final,uint64_t resolve,
         struct stat *metadata,struct md_provider_lookup **pending) {
     char path[PATH_MAX], mapped[32];
-    int r=md_procfs_path(mount,fd,parent,path,sizeof(path));
+    int r=md_procfs_path(mount,fd,parent,path,sizeof(path),NULL);
     if (r) return r;
     if (md_procfs_masked(path)) return -EACCES;
-    if (network_directory(fs,path)) {
-        r=network_entry(fs,path,name);
-        if (r<=0) return r ? r : -ENOENT;
-        int directory=network_directory(fs,path);
-        if ((directory==1 || directory==6) && strcmp(name,".") && strcmp(name,"..")) {
-            r=network_nodes(mount,name,directory==6);
-            if (r) return r;
-        } else if (network_directory(fs,path)==5 && !strcmp(name,"bridge")) {
-            r=network_bridge_nodes(mount);
-            if (r) return r;
-        } else if (directory==5 && (!strcmp(name,"ipv4") || !strcmp(name,"ipv6"))) {
-            r=network_nodes(mount,NULL,!strcmp(name,"ipv6"));
-            if (r) return r;
-        } else if (directory==5 && !strcmp(name,"netfilter")) {
-            r=network_tracking_nodes(mount);
-            if (r) return r;
-        }
-    } else if (!strcmp(path,"/proc/sys/net/ipv4") && !strcmp(name,"conf")
-            && fs->actor && md_network_namespace_managed(fs->actor->network)) {
-        r=network_nodes(mount,NULL,0);
-        if (r) return r;
-    }
+    struct network_view net=network_view(fs,path);
+    int carrier=net.directory ? network_child(&net,name) : 0;
+    if (carrier<0) return carrier;
     r=md_procfs_check(fs,mount,path,1);
     if (r) return r;
+    const char *suffix=task_suffix(path);
     if (strcmp(name,".") && strcmp(name,"..")) {
-        r=memory_access(fs,path,1);
+        r=memory_access(fs,path,suffix,1);
         if (r) return r;
     }
     pid_t group=directory(path);
     int no_links=md_view_nosymfollow(mount) || (resolve&RESOLVE_NO_SYMLINKS);
     const struct md_procfs_policy *p=policy(mount);
-    if (group==-1 && omitted(mount,p,name)) return -ENOENT;
+    pid_t selected_pid=group ? md_proc_pid(name,NULL) : 0;
+    if (group==-1 && omitted(mount,p,name,selected_pid)) return -ENOENT;
     if (group==-1 && !strcmp(name,"self")) {
         if (follow_final || *tail) {
             if (no_links) return -ELOOP;
             if (!fs->actor) return -ESRCH;
             pid_t native=fs->actor->tgid;
             if (!native || !visible(mount,native)) return -ENOENT;
+            selected_pid=native;
             snprintf(mapped,sizeof(mapped),"%d",native); name=mapped;
         }
-    } else if (group && mount->pid_namespace && decimal(name,NULL)) {
-        struct md_pid_identity *id=md_pid_namespace_lookup(mount->pid_namespace,decimal(name,NULL));
+    } else if (selected_pid && mount->pid_namespace) {
+        struct md_pid_identity *id=md_pid_namespace_lookup(mount->pid_namespace,selected_pid);
         pid_t native=md_pid_identity_native(id);
         if (group>0 && md_pid_identity_group(id)!=group) native=0;
         md_pid_identity_release(id);
         if (!native) return -ENOENT;
+        selected_pid=native;
         snprintf(mapped,sizeof(mapped),"%d",native); name=mapped;
     }
-    if (group && p && p->hidepid==4 && decimal(name,NULL)) {
-        int allowed=permitted(fs,p,decimal(name,NULL),1);
+    if (selected_pid && p && p->hidepid==4) {
+        int allowed=permitted(fs,p,selected_pid,1);
         if (allowed<=0) return allowed ? allowed : -ENOENT;
     }
     struct md_inode_boundary *boundary=fs->store->boundary;
-    int content=process_directory(path) && (!strcmp(name,"status") || !strcmp(name,"stat") || !strcmp(name,"limits")
-        || !strcmp(name,"io") || !strcmp(name,"wchan") || !strcmp(name,"syscall") || !strcmp(name,"stack"));
-    if ((control(path,name) || content) && boundary && boundary->path) {
+    if (boundary && boundary->path && control(path,name,suffix)) {
         boundary->proc_namespace=md_pid_namespace_inode(mount->pid_namespace);
         int n=snprintf(boundary->path,boundary->capacity,"%s/%s%s",path,name,tail);
         if (n<0 || (size_t)n>=boundary->capacity) return -ENAMETOOLONG;
         /* Namespace-owned controls stay on the worker so their open
          * descriptions can retain the selected mount's live policy. */
         struct md_proc_path selected=md_proc_path_for(boundary->path,0,0);
-        enum md_proc_kind kind=selected.kind==MD_PROC_FOREIGN ? selected.foreign_kind : selected.kind;
+        enum md_proc_kind kind=md_proc_target_kind(&selected);
         if (md_proc_file_task((enum md_proc_file_kind)(kind-MD_PROC_UID_MAP))) {
             if (*tail) return -ENOTDIR;
             md_fs_anchor_release(boundary->proc_entry); boundary->proc_entry=NULL;
@@ -643,7 +645,7 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
         if (link_inode && boundary->proc_link_descriptor) {
             int captured=(int)(boundary->proc_link_descriptor-1);
             char actual[PATH_MAX];
-            int error=md_view_fdpath(captured,actual,sizeof(actual));
+            int error=md_host_fd_name(captured,actual,sizeof(actual));
             if (error) return error;
             struct stat st;
             if (fstat(captured,&st)) return -errno;
@@ -652,12 +654,14 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
             if (copy>=0) *metadata=st;
             return copy<0 ? -errno : copy;
         }
-        if (!link_inode && !sysctl && kind!=MD_PROC_MAX_USER_NAMESPACES && !md_proc_static(kind) && kind!=MD_PROC_KERNEL_POLICY
+        if (!link_inode && !sysctl && kind!=MD_PROC_MAX_USER_NAMESPACES && !md_proc_catalogue(kind) && kind!=MD_PROC_KERNEL_POLICY
                 && (!fs->actor || !md_network_namespace_managed(fs->actor->network)
                 || !md_proc_network_sysctl(kind))) return -EREMOTE;
     }
     int next;
-    if (mount->provider) {
+    if (carrier && mount->provider) {
+        next=network_node(md_provider_tree_root(mount->provider),path,name,carrier,1);
+    } else if (mount->provider) {
         int host=host_network(fs,path) || (!strcmp(path,"/proc/sys") && !strcmp(name,"net")
             && host_network(fs,"/proc/sys/net"));
         next=md_provider_tree_step_path(mount->provider,path[5] ? path+5 : "/",name,host);
@@ -670,7 +674,7 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
     /* hidepid can conceal a process/thread directory itself. Once its parent
      * is admitted, a missing child is not an inspection denial: retrying it
      * inside the target could wait on the caller of this very lookup. */
-    int hidden_task=next==-ENOENT && group && decimal(name,NULL);
+    int hidden_task=next==-ENOENT && selected_pid;
     if ((hidden_task || next==-EPERM || next==-EACCES) && fs->actor
             && boundary && strcmp(name,"..")) {
         char target[PATH_MAX];
@@ -678,8 +682,8 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
             : snprintf(target,sizeof(target),"%s/%s",path,name);
         if (n<0 || (size_t)n>=sizeof(target)) return -ENAMETOOLONG;
         const char *end;
-        pid_t native=!strncmp(target,"/proc/",6) ? decimal(target+6,&end) : 0;
-        if (!native || (*end && *end!='/')) return next;
+        pid_t native=!strncmp(target,"/proc/",6) ? md_proc_pid(target+6,&end) : 0;
+        if (!native) return next;
         struct md_task_credentials task;
         int error=md_task_registry_credentials(fs->tasks,native,&task);
         if (error) return error==-ESRCH ? next : error;
@@ -707,16 +711,16 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
 ssize_t md_procfs_readlink(struct md_filesystem *fs,const struct md_view_mount *mount,
         int fd,void *data,size_t capacity) {
     char path[PATH_MAX], value[64];
-    int r=md_procfs_path(mount,fd,NULL,path,sizeof(path));
+    int r=md_procfs_path(mount,fd,NULL,path,sizeof(path),NULL);
     if (r) return r;
     char *leaf=strrchr(path,'/');
     if (leaf) {
-        *leaf=0; r=memory_access(fs,path,1); *leaf='/';
+        *leaf=0; r=memory_access(fs,path,task_suffix(path),1); *leaf='/';
         if (r) return r;
     }
     if (strcmp(path,"/proc/self") && strcmp(path,"/proc/thread-self")) {
         struct md_proc_path ref=md_proc_path_for(path,0,0);
-        enum md_proc_kind kind=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
+        enum md_proc_kind kind=md_proc_target_kind(&ref);
         struct md_inode_boundary *boundary=fs->store->boundary;
         if (magic_link(kind) && boundary && boundary->path) {
             /* The link inode retains this mount for stat/open(NO_FOLLOW).
@@ -732,23 +736,27 @@ ssize_t md_procfs_readlink(struct md_filesystem *fs,const struct md_view_mount *
     if (!fs->actor) return -ESRCH;
     pid_t group=visible(mount,fs->actor->tgid);
     if (!group) return -ENOENT;
-    int n=!strcmp(path,"/proc/self") ? snprintf(value,sizeof(value),"%d",group)
-        : snprintf(value,sizeof(value),"%d/task/%d",group,
-            visible(mount,fs->actor->tid));
+    int n;
+    if (!strcmp(path,"/proc/self")) n=snprintf(value,sizeof(value),"%d",group);
+    else {
+        pid_t thread=visible(mount,fs->actor->tid);
+        if (!thread) return -ENOENT;
+        n=snprintf(value,sizeof(value),"%d/task/%d",group,thread);
+    }
     size_t bytes=(size_t)n<capacity ? (size_t)n : capacity;
     memcpy(data,value,bytes); return (ssize_t)bytes;
 }
 ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *mount,int fd,void *data,size_t capacity) {
     char path[PATH_MAX];
-    int error=md_procfs_path(mount,fd,NULL,path,sizeof(path));
+    int error=md_procfs_path(mount,fd,NULL,path,sizeof(path),NULL);
     if (error) return error;
     if (md_procfs_masked(path)) return -EACCES;
     error=md_procfs_check(fs,mount,path,1);
     if (error) return error;
-    error=memory_access(fs,path,1);
+    error=memory_access(fs,path,task_suffix(path),1);
     if (error) return error;
     struct md_proc_path ref=md_proc_path_for(path,0,0);
-    enum md_proc_kind kind=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
+    enum md_proc_kind kind=md_proc_target_kind(&ref);
     struct md_task_credentials task;
     if (kind==MD_PROC_NS_DIRECTORY && !md_task_registry_credentials(fs->tasks,ref.process,&task)) {
         md_task_credentials_release(&task);
@@ -766,30 +774,18 @@ ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *
     struct md_provider_tree *entries=ref.process ? NULL : mount->provider;
     const struct md_procfs_policy *p=policy(mount);
     pid_t group=directory(path);
-    int net=network_directory(fs,path);
-    if (!strcmp(path,"/proc/sys/net") && fs->actor && md_network_namespace_managed(fs->actor->network)) {
-        if (mount->provider) {
-            error=network_nodes(mount,NULL,0);
-            if (!error) error=network_nodes(mount,NULL,1);
-            if (error) return error;
-        }
-        error=network_bridge_nodes(mount);
-        if (!error) error=network_tracking_nodes(mount);
+    struct network_view net=network_view(fs,path);
+    struct md_network_names links;
+    enum md_provider_layers layers=MD_PROVIDER_MERGED;
+    if (entries && net.directory) {
+        error=network_children(&net,md_provider_tree_root(entries),path,&links);
         if (error) return error;
-    }
-    if (net==1 || net==6) {
-        struct md_network_link links[256];
-        int count=md_network_link_list(fs->actor->network,links,256);
-        if (count<0) return count;
-        for (int i=-2;i<count;++i) {
-            error=network_nodes(mount,i==-2 ? "all" : i==-1 ? "default" : links[i].name,net==6);
-            if (error) return error;
-        }
-    }
-    if ((!group || (group>0 && !mount->pid_namespace)) && !net) {
-        ssize_t n=entries ? (host_network(fs,path)
-            ? md_provider_tree_host_getdents(entries,fd,data,capacity)
-            : md_provider_tree_getdents(entries,fd,data,capacity))
+        if (net.directory!=NET_ROOT) layers=MD_PROVIDER_UPPER;
+    } else if (entries && host_network(fs,path)) layers=MD_PROVIDER_LOWER;
+    else if (!entries && net.directory==NET_LINKS) return -EOPNOTSUPP;
+    const char *relative=path[5] ? path+5 : "/";
+    if ((!group || (group>0 && !mount->pid_namespace)) && net.directory!=NET_LINKS) {
+        ssize_t n=entries ? md_provider_tree_read_directory(entries,fd,relative,layers,data,capacity)
             : syscall(SYS_getdents64,fd,data,capacity);
         if (n<0 && !entries) n=-errno;
         struct md_inode_boundary *boundary=fs->store->boundary;
@@ -811,7 +807,7 @@ ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *
         off_t cursor=lseek(fd,0,SEEK_CUR);
         if (cursor<0) return -errno;
         size_t size=capacity<sizeof(input) ? capacity : sizeof(input);
-        ssize_t n=entries ? md_provider_tree_getdents(entries,fd,input,size)
+        ssize_t n=entries ? md_provider_tree_read_directory(entries,fd,relative,layers,input,size)
             : syscall(SYS_getdents64,fd,input,size);
         if (n<0) return entries ? n : -errno;
         if (!n) return n;
@@ -821,8 +817,8 @@ ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *
             if (!md_directory_record_read(input+read,(size_t)n-read,&entry)) return -EIO;
             size_t length=entry.size;
             char mapped[32]; const char *name=input+read+offsetof(struct md_directory_entry,name);
-            pid_t native=decimal(name,NULL), number=native;
-            if (!net && native && mount->pid_namespace) {
+            pid_t native=group ? md_proc_pid(name,NULL) : 0, number=native;
+            if (native && mount->pid_namespace) {
                 number=0;
                 struct md_pid_identity *id=md_pid_namespace_find(mount->pid_namespace,native);
                 if (md_pid_identity_group(id)==(group>0 ? group : native))
@@ -832,10 +828,11 @@ ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *
                     snprintf(mapped,sizeof(mapped),"%d",number); name=mapped;
                 }
             }
-            int allowed=net ? network_entry(fs,path,name) : native && number ? permitted(fs,p,native,2) : 1;
+            int allowed=net.directory==NET_LINKS ? network_link_visible(&links,name)
+                : native && number ? permitted(fs,p,native,2) : 1;
             if (allowed<0) return allowed;
-            if (allowed && (!native || number) && !(group==-1 && omitted(mount,p,name))) {
-                ino_t inode=group==-1 && !native ? md_proc_static_inode(name) : 0;
+            if (allowed && (!native || number) && !(group==-1 && omitted(mount,p,name,number))) {
+                ino_t inode=group==-1 && !native ? catalogue_inode(name) : 0;
                 size_t record=md_directory_record_write((char *)data+written,capacity-written,
                     name,strlen(name),inode ? (uint64_t)inode : entry.inode,entry.next,entry.type);
                 if (!record) {

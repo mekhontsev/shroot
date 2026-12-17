@@ -119,13 +119,8 @@ int md_fs_mount_temporary(struct md_filesystem *fs, const struct md_fs_request *
         if (root<0) r=root;
     }
     if (!r) r=md_inode_import_metadata(store,root,options.uid,options.gid,options.mode);
-    if (!r && (q->flags&MS_RDONLY)) r=md_inode_store_reconfigure(store,1);
-    if (!r) {
-        *out=(struct md_mount_source){.fd=root,.backing=MD_MOUNT_INODE,
-            .storage=md_inode_lifetime_retain(store->lifetime),.policy=md_fs_mount_flags(q->flags)};
-        root=-1;
-    }
-    if (root>=0) close(root);
+    if (!r) r=md_mount_source_inode(store,root,q->flags&MS_RDONLY,out);
+    else if (root>=0) close(root);
     md_inode_store_close(store);
     return r;
 }

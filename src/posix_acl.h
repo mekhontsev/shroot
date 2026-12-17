@@ -12,6 +12,8 @@ enum { MD_ACL_USER_OBJ=1, MD_ACL_USER=2, MD_ACL_GROUP_OBJ=4,
     MD_ACL_GROUP=8, MD_ACL_MASK=16, MD_ACL_OTHER=32 };
 struct md_acl_entry { uint16_t tag, permissions; uint32_t id; };
 struct md_acl { uint32_t version; struct md_acl_entry entries[]; };
+unsigned md_acl_kind(const char *name);
+void md_acl_sort(struct md_acl *,size_t);
 int md_acl_valid(const void *, size_t);
 /* Canonical storage IDs and caller-facing xattr IDs. Input must be a validated
  * ACL; an invalid mapping leaves the complete value unchanged. */

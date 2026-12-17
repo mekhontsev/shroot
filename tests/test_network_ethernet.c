@@ -67,7 +67,7 @@ static void isolated_bridge(void) {
     assert(!md_network_endpoint_bind(server,serverfd,&root,(void *)&address,sizeof(address)));
     assert(!md_network_endpoint_listen(server,serverfd,1));
     struct sockaddr_storage destination; socklen_t length;
-    assert(!md_network_endpoint_destination(client,(void *)&address,sizeof(address),&destination,&length));
+    assert(!md_network_endpoint_prepare(client,clientfd,(void *)&address,sizeof(address),NULL,&destination,&length));
     struct md_filter_packet packet={.source=md_ip_v4(htonl(0x0a070002)),.destination=md_ip_v4(address.sin_addr.s_addr),.protocol=IPPROTO_TCP};
     struct md_network_flow_path path;
     assert(!md_network_flow_route(a,&packet,0,0,&path) && !path.mediated && path.destination==b->inode);

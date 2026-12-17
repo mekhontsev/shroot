@@ -19,8 +19,7 @@
 #include <unistd.h>
 
 static int regs(md_svc_trace_fn trace,pid_t pid,int operation,struct user_pt_regs *r) {
-    struct iovec io={r,sizeof(*r)};
-    return trace(operation,pid,(void *)NT_PRSTATUS,&io)<0 ? -errno : 0;
+    return md_task_registers_access(trace,pid,r,operation==PTRACE_SETREGSET);
 }
 static int memory(void *opaque,uintptr_t at,void *data,size_t size,int write) {
     pid_t pid=(pid_t)(intptr_t)opaque;

@@ -213,10 +213,12 @@ static void native_limits(struct md_identity *root,struct md_identity *user) {
         assert(!getrlimit(resource,&expected[resource]));
     pid_t child=fork(); assert(child>=0);
     if (!child) {
+        close(ready[0]); close(release[1]);
         assert(!prctl(PR_SET_DUMPABLE,0));
         assert(write(ready[1],"r",1)==1);
         char byte; assert(read(release[0],&byte,1)==1); _exit(0);
     }
+    close(ready[1]); close(release[0]);
     char byte; assert(read(ready[0],&byte,1)==1);
     for (unsigned resource=0;resource<RLIM_NLIMITS;++resource) {
         struct rlimit actual;
@@ -236,7 +238,7 @@ static void native_limits(struct md_identity *root,struct md_identity *user) {
     assert(write(release[1],"r",1)==1);
     int status; assert(waitpid(child,&status,0)==child && !status);
     assert(md_process_limit(m,root,root,0,RLIMIT_SIGPENDING,NULL,&value,child)==-ESRCH);
-    close(ready[0]); close(ready[1]); close(release[0]); close(release[1]);
+    close(ready[0]); close(release[1]);
     md_process_member_release(m);
     puts("PASS native limits: host admission, all resources, guest permissions and disappearance");
 }
@@ -352,7 +354,7 @@ int main(int argc,char **argv) {
     p=member(&user,&limit); assert(p);
     assert(!md_process_member_fork(p,&user,0,&a));
     struct md_identity nested=md_identity_copy(&user);
-    nested.user_namespace=md_user_namespace_new(NULL,1000,1000,0); assert(nested.user_namespace);
+    nested.user_namespace=md_user_namespace_new(NULL,1000,1000,0,3); assert(nested.user_namespace);
     nested.caps.effective=MD_CAP_VALID;
     assert(!md_process_member_identity(a,&nested));
     limit=(struct rlimit){10,10};
@@ -368,7 +370,7 @@ int main(int argc,char **argv) {
     assert(!md_user_namespace_set_limit(NULL,MD_USER_NAMESPACES,1));
     for (unsigned i=0;i<8;++i) {
         nested=md_identity_copy(&user);
-        assert(!md_identity_enter_user_namespace(&nested));
+        assert(!md_identity_enter_user_namespace(&nested,3));
         assert(!md_process_member_fork(p,&user,0,&a));
         assert(!md_process_member_identity(a,&nested));
         md_process_member_release(a); md_identity_release(&nested);

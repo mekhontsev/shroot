@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "task_call.h"
 #include "task_stop.h"
+#include "task_registers.h"
 #include "syscall_result.h"
 #include "interception.h"
 #include "signal_protocol.h"
@@ -32,8 +33,7 @@ static int trace(struct md_task_call *f,int request,void *address,void *data) {
     return f->trace(request,f->actor,address,data)<0 ? -errno : 0;
 }
 static int regs(struct md_task_call *f,int request,struct user_pt_regs *r) {
-    struct iovec span={r,sizeof(*r)};
-    return trace(f,request,(void *)NT_PRSTATUS,&span);
+    return md_task_registers_access(f->trace,f->actor,r,request==PTRACE_SETREGSET);
 }
 static int info(struct md_task_call *f,struct ptrace_syscall_info *out) {
     memset(out,0,sizeof(*out));

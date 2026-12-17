@@ -13,7 +13,8 @@ tests/build.sh build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 ```
 
 In Termux, set up the [native Android build](../README.md#build) and append
-`-C cmake/TermuxHost.cmake` to the command above.
+`-C cmake/TermuxHost.cmake` to the command above. Export `ANDROID_NDK_HOME`
+for standalone fixture scripts as well; they use the same target profile.
 
 For a configured test build, select just the work you need:
 
@@ -165,17 +166,21 @@ providers, including `/dev/fd`, instead of exposing their physical carriers.
 TRACE controls include filter
 installation with live peers through both APIs: each original call must publish
 one event and exit even when admission requires internal preparation.
-`--native-control` also executes
-these scenarios directly on the host. `--case signals` reuses the signal-delivery
+`--scenario seccomp-trace:wait-restart` checks interrupted waits after
+the tracer edits the PID, wait options or syscall number.
+`--native-control` also executes the selected scenarios directly on the host.
+An inherited Android filter can deliver SIGSYS instead of a native TRACE
+for syscall -1 (`skip`); the guest still has to pass that case.
+`--case signals` reuses the signal-delivery
 and machine-context fixtures under Base and lazy entry, including ignored signals
 and interrupts during native signal-frame construction. Machine-context groups
 (`frame`, `alias`, `native`, `kernel`) retain all 77 alias cases and the native
 frame controls. CTest registers
-`nested_debugger_*`, `nested_signals_*` and `nested_nested`; these supplement, not
+`nested_debugger_*`, `nested_signals_*`, `nested_mappings_*` and `nested_nested`; these supplement, not
 replace, ordinary runtime and ELF tests. Debugger and signal names separate Base
 (`0`) from lazy (`1`) so a failed variant can be repeated independently.
 Debugger TRACE cases also accept `--scenario seccomp-trace:openat` (or
-`install`, `getpid`, `getuid`, `getpgid`, `sigmask`, `skip`); signal interruption
+`install`, `wait-restart`, `getpid`, `getuid`, `getpgid`, `sigmask`, `skip`); signal interruption
 accepts `syscall-signal:stat`, `:poll` and `:epoll`. The recursive driver runs
 all groups with the same assertions, variants and 32 signal iterations per syscall.
 CTest discovers these scenario names from the runner and registers each separately,

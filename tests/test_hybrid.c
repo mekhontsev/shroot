@@ -248,7 +248,7 @@ static void application_signal(int signal, siginfo_t *info, void *context) {
     caught++;
 }
 static void read_zero(int fd) {
-    CHECK(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
     char zero = 1; CHECK(read(fd, &zero, 1) == 1 && !zero); close(fd);
 }
 static void mixed_child(void) {

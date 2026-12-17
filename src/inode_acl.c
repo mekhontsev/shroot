@@ -2,6 +2,7 @@
 #include "inode_internal.h"
 #include "inode_overlay.h"
 #include "inode_leaf.h"
+#include "inode_native.h"
 #include "fs_operation.h"
 #include <errno.h>
 #include <stdlib.h>
@@ -50,14 +51,12 @@ int mdi_acl_store(struct md_inode_store *s,const struct mdi_node *node,unsigned 
     if(type==MD_ACL_DEFAULT && node->kind!=S_IFDIR) return value ? -EACCES : 0;
     if(node->native) return mdi_leaf_attribute_set(s,node,0,value,value ? size : 0,node->mode);
     sqlite3_stmt *q=NULL;
-    int r=mdi_prepare(s,value ? "INSERT INTO inode_acls VALUES(?1,?2,?3) ON CONFLICT(object,type) DO UPDATE SET value=excluded.value"
-        : "DELETE FROM inode_acls WHERE object=?1 AND type=?2",&q);
+    int r=mdi_query_acquire(s,value ? MDI_ACL_SET : MDI_ACL_REMOVE,&q);
     if(!r) r=mdi_bind_id(q,1,node->id);
     if(!r) r=mdi_sql_error(sqlite3_bind_int(q,2,type));
     if(!r && value) r=mdi_sql_error(sqlite3_bind_blob(q,3,value,size,SQLITE_STATIC));
     if(!r) r=mdi_sql_error(mdi_step(s,q));
-    sqlite3_finalize(q);
-    return r;
+    return mdi_query_release(q,r);
 }
 int mdi_acl_permission(struct md_inode_store *s,const struct mdi_node *node,const struct md_identity *ids,unsigned mode) {
     if(node->native) {
@@ -145,6 +144,48 @@ void md_inode_acl(struct md_inode_store *s,const struct md_fs_request *request,s
     if(r) out->size=out->position=0;
     out->error=r;
 }
+int mdi_stored_attributes(struct md_inode_store *s,const struct mdi_node *node,mdi_attribute_sink sink,void *context) {
+    sqlite3_stmt *q=NULL;
+    int r=mdi_query_acquire(s,MDI_STORED_ATTRIBUTES,&q);
+    if (!r) r=mdi_bind_id(q,1,node->id);
+    while (!r) {
+        int rc=mdi_step(s,q);
+        if (rc==SQLITE_DONE) break;
+        if (rc!=SQLITE_ROW) { r=mdi_sql_failure(rc); break; }
+        unsigned type=(unsigned)sqlite3_column_int(q,0);
+        const void *value=sqlite3_column_blob(q,1);
+        size_t size=(size_t)sqlite3_column_bytes(q,1);
+        if (type==MDI_FILE_CAPABILITY ? !md_file_capability_valid(value,size) : !md_acl_valid(value,size))
+            r=-EIO;
+        else r=sink(context,type,value,size);
+    }
+    return mdi_query_release(q,r);
+}
+struct attribute_target { struct md_inode_store *store; const struct mdi_node *node; };
+static int copy_attribute(void *context,unsigned type,const void *value,size_t size) {
+    const struct attribute_target *to=context;
+    return type==MDI_FILE_CAPABILITY ? mdi_file_capability(to->store,to->node,value,size)
+        : mdi_acl_store(to->store,to->node,type,value,size);
+}
+int mdi_leaf_copy_attributes(struct md_inode_store *s,const struct mdi_node *to,const struct mdi_node *from) {
+    struct attribute_target destination={s,to};
+    int r;
+    if (from->native) {
+        struct stat st;
+        int fd=from->descriptor-1;
+        r=mdi_backing_fstat(to,fd,&st);
+        if (!r) r=mdi_native_attributes(fd,&st,copy_attribute,&destination);
+    } else r=mdi_stored_attributes(s,from,copy_attribute,&destination);
+    return r ? r : mdi_xattr_virtual_copy(s,to,s,from,MDI_XATTR_NEW);
+}
+int mdi_replace_stored_attributes(struct md_inode_store *target,const struct mdi_node *to,
+        struct md_inode_store *source,const struct mdi_node *from) {
+    struct attribute_target destination={target,to};
+    int r=to->kind==S_IFLNK ? 0 : mdi_acl_store(target,to,MD_ACL_ACCESS,NULL,0);
+    if (!r && to->kind==S_IFDIR) r=mdi_acl_store(target,to,MD_ACL_DEFAULT,NULL,0);
+    if (!r) r=mdi_file_capability(target,to,NULL,0);
+    return r ? r : mdi_stored_attributes(source,from,copy_attribute,&destination);
+}
 int mdi_attributes(struct md_inode_store *s,const struct mdi_node *node,void *data,size_t capacity) {
     int r=0;
     sqlite3_stmt *q=NULL;
@@ -153,11 +194,11 @@ int mdi_attributes(struct md_inode_store *s,const struct mdi_node *node,void *da
         ssize_t n=mdi_leaf_attribute(s,node,1,NULL,0);
         cap=n>=0; if(n<0 && n!=-ENODATA) r=(int)n;
     } else {
-        r=mdi_prepare(s,"SELECT 1 FROM file_capabilities WHERE object=?1",&q);
+        r=mdi_query_acquire(s,MDI_CAP_GET,&q);
         if(!r) r=mdi_bind_id(q,1,node->id);
         if(!r) { int rc=mdi_step(s,q); cap=rc==SQLITE_ROW; if(rc!=SQLITE_ROW && rc!=SQLITE_DONE) r=mdi_sql_failure(rc); }
     }
-    sqlite3_finalize(q);
+    r=mdi_query_release(q,r);
     const char *names[]={MD_FILE_CAPABILITY_NAME,MD_ACL_ACCESS_NAME,MD_ACL_DEFAULT_NAME};
     unsigned bits=r ? 0 : (unsigned)cap|(node->acl_mask<<1); size_t length=0;
     for(unsigned i=0;!r && i<3;i++) if(bits&(1U<<i)) {

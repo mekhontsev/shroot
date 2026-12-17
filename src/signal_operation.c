@@ -147,7 +147,7 @@ static int wait_progress(struct md_signal_operation *c) {
                     || c->wait_timeout.tv_nsec>=1000000000) return finished(c,-EINVAL);
             int pending=md_signal_pending_peek(c->pending_owner,&c->selected);
             if (!(c->wait_set&MD_SIGNAL_SYS_BIT) || !pending) {
-                if (pending && !*c->blocked) {
+                if (c->wait_interrupt || (pending && !*c->blocked)) {
                     c->wait_interrupt=1;
                     return wait_probe(c,c->wait_set);
                 }
@@ -165,6 +165,7 @@ static int wait_progress(struct md_signal_operation *c) {
             }
             /* Linux checks the private queue before the shared queue, then gives
              * synchronous signal numbers priority within each queue. */
+            c->wait_interrupt=0;
             const uint64_t preceding=(UINT64_C(1)<<(SIGSEGV-1))|(UINT64_C(1)<<(SIGBUS-1))
                 |(UINT64_C(1)<<(SIGILL-1))|(UINT64_C(1)<<(SIGTRAP-1))|(UINT64_C(1)<<(SIGFPE-1));
             int directed=c->selected.scope==MD_SIGNAL_PRIVATE;
@@ -363,6 +364,17 @@ int md_signal_operation_wake(struct md_signal_operation *c) {
 }
 int md_signal_operation_parked(const struct md_signal_operation *c) {
     return c && c->waiting && c->stage==WAIT_NATIVE && c->invoking && !c->copying;
+}
+int md_signal_operation_wait_cancelled(struct md_signal_operation *c) {
+    if (!md_signal_operation_parked(c)) return -EINVAL;
+    /* No dequeue took place. A matching signal may already precede the
+     * interrupt. On reacquisition perform the usual priority selection
+     * without sleeping; internal wakeups instead retain their deadline. */
+    c->invoking=0;
+    c->wait_native=0;
+    c->wait_interrupt=!c->wait_woken;
+    c->stage=WAIT_PROBE;
+    return MD_SIGNAL_WAIT_ACQUIRE;
 }
 void md_signal_operation_quiesced(struct md_signal_operation *c) {
     if (md_signal_operation_parked(c)) c->wait_woken=1;

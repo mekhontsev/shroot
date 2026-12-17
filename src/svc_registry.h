@@ -33,8 +33,13 @@ struct md_svc_registry {
     uint64_t filter_completed_start;
     pid_t sole_owner;
     unsigned identity_known;
+    /* Code is append-only, including retired gates with live continuations.
+     * Unpublished misses instead follow the lifetime of their source mapping. */
     struct md_svc_site *sites;
     unsigned capacity;
+    uintptr_t *deferred;
+    unsigned deferred_count, deferred_capacity;
+    uint64_t mapping_revision;
     struct md_svc_client_mapping *client_blocks;
     size_t client_count, client_capacity;
 };

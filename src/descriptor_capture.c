@@ -30,8 +30,8 @@ long md_descriptor_capture_inputs(long state,struct md_fd_capture_frame *f,const
             if (flags>=0) o->flags=(unsigned)flags;
             state=md_guest_buffer_control(p->observed,0,0);
         } else if (state==MD_FD_CAPTURE_SEND) {
-            if (!f->count || f->count>253 || f->offset>count || f->count>count-f->offset) return -EPROTO;
-            _Alignas(struct md_cmsghdr) char control[MD_CMSG_SPACE(253*sizeof(int))];
+            if (!f->count || f->count>MD_FD_RECEIPT_MAX || f->offset>count || f->count>count-f->offset) return -EPROTO;
+            _Alignas(struct md_cmsghdr) char control[MD_CMSG_SPACE(MD_FD_RECEIPT_MAX*sizeof(int))];
             struct iovec data={&f->token,sizeof(f->token)};
             struct md_msghdr m={.msg_iov=&data,.msg_iovlen=1,.msg_control=control,
                 .msg_controllen=MD_CMSG_SPACE(f->count*sizeof(int))};

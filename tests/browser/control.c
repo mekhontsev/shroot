@@ -1,9 +1,10 @@
 #define _GNU_SOURCE
 #include "../kernel_clone.h"
+#include "../test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "../test_fd_flags.h"
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -94,13 +95,8 @@ static void broker_files(void) {
     assert(md_test_clone(broker_private_files, (char *)stack + stack_size,
         CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID,
         &context, NULL, NULL, &tid) > 0);
-    /* EVENT_WAIT: kernel clears/wakes child TID after thread exit; runner bounds failure. */
-    int live;
-    while ((live = __atomic_load_n(&tid, __ATOMIC_ACQUIRE))) {
-        long r = syscall(SYS_futex, &tid, FUTEX_WAIT, live, NULL, NULL, 0);
-        assert(!r || errno == EAGAIN || errno == EINTR);
-    }
-    munmap(stack, stack_size);
+    md_test_wait_tid(&tid, 0);
+    assert(!munmap(stack, stack_size));
     assert(getcwd(after, sizeof(after)) && !strcmp(cwd, after));
     assert(!fstat(context.descriptor, &st) && st.st_ino == parent.st_ino);
     close(context.descriptor);
@@ -498,7 +494,7 @@ static void helper_client(int retained) {
     struct stat st; assert(!fstat(fd, &st) && S_ISREG(st.st_mode));
     if (retained) {
         int copy = openat(proc, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        assert(copy >= 0 && (fcntl(copy, F_GETFD) & FD_CLOEXEC));
+        assert(copy >= 0 && fcntl(copy, F_GETFD) == FD_CLOEXEC);
         assert(!fstatat(copy, "self/task/", &st, 0) && st.st_nlink == 3);
         int descriptors = openat(copy, "self/fd/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         assert(descriptors >= 0);
@@ -656,7 +652,7 @@ static void catalogue(void) {
     assert(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, a, 0) == MAP_FAILED && errno == EPERM);
     assert(open(path, O_WRONLY | O_TRUNC) == -1 && errno == EACCES);
     int opaque = open(path, O_PATH | O_CLOEXEC);
-    assert(opaque >= 0 && (fcntl(opaque, F_GETFL) & O_PATH));
+    assert(opaque >= 0 && (md_test_status_flags(opaque) & O_PATH));
     assert(read(opaque, first, 1) == -1 && errno == EBADF);
     assert(!close(opaque));
     char alias[128]; snprintf(alias, sizeof(alias), "/tmp/md-admitted-alias-%d", getpid());
@@ -771,13 +767,6 @@ static void kernel_policy(void) {
     assert(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 && prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0);
     puts("PASS native kernel policy retains full-width arguments, domain restrictions and application filters");
 }
-static unsigned open_descriptors(void) {
-    DIR *directory = opendir("/proc/self/fd"); assert(directory);
-    unsigned count = 0; struct dirent *entry;
-    while ((entry = readdir(directory))) if (entry->d_name[0] != '.') count++;
-    assert(!closedir(directory));
-    return count;
-}
 static void prepared_exec_failure(void) {
     int marker = open("/dev/null", O_RDONLY | O_CLOEXEC); assert(marker >= 0);
     assert(!close(marker));
@@ -791,13 +780,13 @@ static void prepared_exec_failure(void) {
     assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
     assert(!syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &policy));
     char *args[] = {"true", NULL}; extern char **environ;
-    unsigned descriptors = open_descriptors();
+    unsigned descriptors = md_test_open_fds();
     for (unsigned i = 0; i < 64; i++) {
         /* Original execveat is admitted; bootstrap execve fails after both ELF
          * descriptors have been prepared and made inheritable. */
         assert(syscall(SYS_execveat, AT_FDCWD, "/bin/true", args, environ, 0) == -1 && errno == EKEYREJECTED);
         int fd = open("/dev/null", O_RDONLY | O_CLOEXEC); assert(fd == marker);
-        assert(!close(fd) && open_descriptors() == descriptors);
+        assert(!close(fd) && md_test_open_fds() == descriptors);
     }
     filter[1].k = SYS_fstat; filter[2].k = SECCOMP_RET_ERRNO | EIO;
     assert(!syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &policy));

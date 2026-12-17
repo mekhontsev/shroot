@@ -58,7 +58,7 @@ static int proc_task_apply(struct md_filesystem *fs,struct md_fs_anchor *origin,
             node.generation=target->generation;
             md_proc_file_node(file,node);
             md_proc_file_pid_view(file,origin->mount->pid_namespace);
-            md_proc_file_cgroup(file,target->cgroup);
+            if (kind==MD_PROC_FILE_CGROUP) md_proc_file_cgroup(file,target->cgroup);
             md_proc_file_place(file,origin,&st);
             if (backing>=0) error=md_proc_file_backing(file,backing,metadata);
             if (!error && directory) error=md_proc_file_directory_snapshot(file,directory,directory_size);
@@ -92,18 +92,19 @@ struct proc_capture {
     int native_directory;
     char path[PATH_MAX];
 };
-static void proc_native_metadata(struct md_filesystem *fs,struct md_fs_anchor *origin,
+static void proc_native_metadata(struct md_filesystem *fs,const struct md_view_mount *mount,
         const char *path,const struct stat *metadata,const struct md_fs_request *q,struct md_fs_result *out) {
     struct stat st=*metadata;
     int error=md_procfs_ownership(fs,path,&st);
     if (!error && q->operation==MD_FS_ACCESS) {
         error=(q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) ? -EINVAL
-            : (q->mode&W_OK) && md_view_readonly(origin->mount) ? -EROFS
+            : (q->mode&W_OK) && md_view_readonly(mount) ? -EROFS
             : md_procfs_task_access(fs,path,&st,q->mode,!!(q->flags&MD_AT_EACCESS));
     }
     *out=(struct md_fs_result){.fd=-1,.error=error};
     if (!error && q->operation!=MD_FS_ACCESS) {
-        md_fs_stat_info(&st,&out->info); md_fs_anchor_mount_info(origin,&out->info);
+        md_fs_stat_info(&st,&out->info);
+        md_fs_info_mount(&out->info,mount->id,md_view_same(metadata,&mount->native));
     }
 }
 static int proc_capture_ready(struct md_fs_continuation *base) {
@@ -133,7 +134,7 @@ static void proc_capture_resume(struct md_fs_continuation *base,struct md_filesy
         }
         if (base->request.operation==MD_FS_ACCESS || base->request.operation==MD_FS_STAT
                 || base->request.operation==MD_FS_FSTAT) {
-            proc_native_metadata(fs,capture->origin,capture->path,st,&base->request,out);
+            proc_native_metadata(fs,capture->origin->mount,capture->path,st,&base->request,out);
             return;
         }
         *out=(struct md_fs_result){.fd=capture->input.descriptor};
@@ -177,7 +178,7 @@ int md_fs_proc_capture_open(struct md_filesystem *fs,struct md_mount_namespace *
     else if (fstat(fd,&st)) return 0;
     if (!S_ISDIR(st.st_mode)) return 0;
     char path[PATH_MAX];
-    if (md_procfs_path(mount,fd,&st,path,sizeof(path))) return 0;
+    if (md_procfs_path(mount,fd,&st,path,sizeof(path),NULL)) return 0;
     struct md_proc_path ref=md_proc_path_for(path,0,0);
     struct md_task_snapshot target={0};
     if (!ref.process || md_task_registry_proc(fs->tasks,ref.process,&target)) return 0;
@@ -198,7 +199,7 @@ int md_fs_proc_capture_open(struct md_filesystem *fs,struct md_mount_namespace *
 int md_fs_proc_task(struct md_filesystem *fs,struct md_fs_anchor *origin,const char *path,
         const struct md_fs_request *q,struct md_fs_result *out,const struct md_fs_output *output) {
     struct md_proc_path ref=md_proc_path_for(path,0,0);
-    enum md_proc_kind selected=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
+    enum md_proc_kind selected=md_proc_target_kind(&ref);
     enum md_proc_file_kind kind=(enum md_proc_file_kind)(selected-MD_PROC_UID_MAP);
     if (!md_proc_file_task(kind) || !fs->actor) return 0;
     if (q->operation==MD_FS_WATCH_PATH && md_proc_native_task(selected)) return 0;
@@ -274,18 +275,17 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
         struct md_fs_result *out,const struct md_fs_output *output) {
     if (!mount || mount->backing!=MD_MOUNT_PROC || fd<0 || !fs->actor) return 0;
     char path[PATH_MAX];
-    int r=md_procfs_path(mount,fd,metadata,path,sizeof(path));
+    int upper;
+    int r=md_procfs_path(mount,fd,metadata,path,sizeof(path),&upper);
     if (r) { out->error=r; return 1; }
     struct md_proc_path ref=md_proc_path_for(path,0,0);
     enum md_proc_file_kind kind=(enum md_proc_file_kind)(ref.kind-MD_PROC_UID_MAP);
     int task_path=ref.process && !strncmp(path,"/proc/",6) && path[6]>='0' && path[6]<='9';
     int sysctl=md_proc_file_sysctl(kind);
     int user_control=ref.kind==MD_PROC_MAX_USER_NAMESPACES;
-    int catalogue=md_proc_static(ref.kind);
-    if (mount->provider && (!strcmp(path,"/proc/uptime") || !strcmp(path,"/proc/stat"))) {
-        int fallback=md_provider_tree_private(mount->provider,fd);
-        if (fallback<0) { out->error=fallback; return 1; }
-        if (fallback) { catalogue=1; ref.kind=!strcmp(path,"/proc/uptime") ? MD_PROC_UPTIME : MD_PROC_SYSTEM_STAT; }
+    int catalogue=md_proc_catalogue(ref.kind);
+    if (upper && (!strcmp(path,"/proc/uptime") || !strcmp(path,"/proc/stat"))) {
+        catalogue=1; ref.kind=!strcmp(path,"/proc/uptime") ? MD_PROC_UPTIME : MD_PROC_SYSTEM_STAT;
     }
     int kernel_policy=ref.kind==MD_PROC_KERNEL_POLICY;
     if (q->operation==MD_FS_STATFS) {
@@ -301,9 +301,11 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
             r=-EACCES; break;
         case MD_FS_STAT: case MD_FS_FSTAT: {
             struct stat st;
-            r=fstat(fd,&st) ? -errno : 0;
+            if (metadata) st=*metadata;
+            else if (fstat(fd,&st)) r=-errno;
             if (!r) {
                 st.st_mode&=S_IFMT;
+                st.st_blksize=MD_PROC_INODE_BLKSIZE;
                 st.st_uid=st.st_gid=0;
                 md_fs_stat_info(&st,&out->info); out->info.mount_id=mount->id;
             }
@@ -320,44 +322,42 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
         if (r) out->error=r;
         return 1;
     }
-    if (!strcmp(path,"/proc/version") && mount->provider) {
-        int snapshot=md_provider_tree_private(mount->provider,fd);
-        if (snapshot<0) { out->error=snapshot; return 1; }
-        if (snapshot) {
-            switch (q->operation) {
-            case MD_FS_PATH: case MD_FS_OBJECT_ID: return 0;
-            case MD_FS_STAT: case MD_FS_FSTAT: {
-                struct stat st;
-                r=fstat(fd,&st) ? -errno : 0;
-                if (!r) {
-                    st.st_uid=st.st_gid=0; st.st_mode=S_IFREG|0444;
-                    st.st_size=st.st_blocks=0;
-                    md_fs_stat_info(&st,&out->info); out->info.mount_id=mount->id;
-                }
-                break;
+    if (upper && !strcmp(path,"/proc/version")) {
+        switch (q->operation) {
+        case MD_FS_PATH: case MD_FS_OBJECT_ID: return 0;
+        case MD_FS_STAT: case MD_FS_FSTAT: {
+            struct stat st;
+            if (metadata) st=*metadata;
+            else if (fstat(fd,&st)) r=-errno;
+            if (!r) {
+                st.st_uid=st.st_gid=0; st.st_mode=S_IFREG|0444;
+                st.st_blksize=MD_PROC_INODE_BLKSIZE;
+                st.st_size=st.st_blocks=0;
+                md_fs_stat_info(&st,&out->info); out->info.mount_id=mount->id;
             }
-            case MD_FS_OPEN: case MD_FS_REOPEN:
-                if (q->flags&O_PATH) return 0;
-                if (!(q->flags&(MD_O_ACCMODE|O_TRUNC))) {
-                    if (!(q->flags&O_NOATIME)) return 0;
-                    struct stat st={.st_uid=0,.st_gid=0,.st_mode=S_IFREG|0444};
-                    r=md_file_noatime(&st,fs->store->identity);
-                    if (!r) return 0;
-                    break;
-                }
-                r=md_view_readonly(mount) ? -EROFS : -EACCES; break;
-            case MD_FS_ACCESS:
-                r=(q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) || (q->mode&~7U) ? -EINVAL
-                    : (q->mode&W_OK) && md_view_readonly(mount) ? -EROFS
-                    : q->mode&(W_OK|X_OK) ? -EACCES : 0;
-                break;
-            case MD_FS_READLINK: r=-EINVAL; break;
-            case MD_FS_GETCAP: case MD_FS_GETACL: r=-ENODATA; break;
-            default: return 0;
-            }
-            if (r) out->error=r;
-            return 1;
+            break;
         }
+        case MD_FS_OPEN: case MD_FS_REOPEN:
+            if (q->flags&O_PATH) return 0;
+            if (!(q->flags&(MD_O_ACCMODE|O_TRUNC))) {
+                if (!(q->flags&O_NOATIME)) return 0;
+                struct stat st={.st_uid=0,.st_gid=0,.st_mode=S_IFREG|0444};
+                r=md_file_noatime(&st,fs->store->identity);
+                if (!r) return 0;
+                break;
+            }
+            r=md_view_readonly(mount) ? -EROFS : -EACCES; break;
+        case MD_FS_ACCESS:
+            r=(q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) || (q->mode&~7U) ? -EINVAL
+                : (q->mode&W_OK) && md_view_readonly(mount) ? -EROFS
+                : q->mode&(W_OK|X_OK) ? -EACCES : 0;
+            break;
+        case MD_FS_READLINK: r=-EINVAL; break;
+        case MD_FS_GETCAP: case MD_FS_GETACL: r=-ENODATA; break;
+        default: return 0;
+        }
+        if (r) out->error=r;
+        return 1;
     }
     if (q->operation!=MD_FS_PATH && q->operation!=MD_FS_OBJECT_ID) {
         unsigned minimum=q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT
@@ -367,15 +367,14 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
     }
     int network=md_network_namespace_managed(fs->actor->network);
     int network_control=network && md_proc_network_sysctl(ref.kind);
-    enum md_proc_kind selected=ref.kind==MD_PROC_FOREIGN ? ref.foreign_kind : ref.kind;
+    enum md_proc_kind selected=md_proc_target_kind(&ref);
     if (selected==MD_PROC_PROCESS_DIRECTORY && (q->operation==MD_FS_OPEN || q->operation==MD_FS_REOPEN
             || q->operation==MD_FS_ACCESS)) {
         struct md_fs_anchor *origin=NULL;
         if (q->origin[0] && q->origin[0]->view==view && q->origin[0]->mount==mount
                 && q->origin[0]->fd==fd)
             origin=md_fs_anchor_retain((struct md_fs_anchor *)q->origin[0]);
-        else r=metadata ? md_view_anchor_pin(fs,view,mount,fd,metadata,&origin)
-            : md_view_anchor_duplicate(fs,view,mount,fd,&origin);
+        else r=md_view_anchor_pin(fs,view,mount,fd,metadata,&origin);
         int handled=r ? 1 : md_fs_proc_task(fs,origin,path,q,out,output);
         md_fs_anchor_release(origin);
         if (r) out->error=r;
@@ -394,29 +393,28 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
         return 1;
     }
     if (task_path && (q->operation==MD_FS_ACCESS || q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT)) {
-        struct md_fs_anchor *origin=NULL;
-        if (q->origin[0] && q->origin[0]->view==view && q->origin[0]->mount==mount && q->origin[0]->fd==fd)
-            origin=md_fs_anchor_retain((struct md_fs_anchor *)q->origin[0]);
-        else r=metadata ? md_view_anchor_pin(fs,view,mount,fd,metadata,&origin)
-            : md_view_anchor_duplicate(fs,view,mount,fd,&origin);
+        /* Synchronous metadata borrows the walk's pin. Only a deferred
+         * observation must retain an origin beyond this operation. */
         struct stat st;
-        if (!r) {
-            if (metadata) st=*metadata;
-            else if (fstat(fd,&st)) r=-errno;
+        if (metadata || !fstat(fd,&st)) {
+            proc_native_metadata(fs,mount,path,metadata ? metadata : &st,q,out);
+            return 1;
         }
+        r=-errno;
         *out=(struct md_fs_result){.fd=-1,.error=r};
-        if (!r) proc_native_metadata(fs,origin,path,&st,q,out);
-        else if (origin && md_fs_anchor_kind(origin)==S_IFDIR && (r==-EACCES || r==-EPERM || r==-ENOENT)) {
+        const struct md_fs_anchor *origin=q->origin[0];
+        if (origin && origin->view==view && origin->mount==mount && origin->fd==fd
+                && md_fs_anchor_kind(origin)==S_IFDIR && (r==-EACCES || r==-EPERM || r==-ENOENT)) {
             struct md_task_snapshot target={0};
             if (!md_task_registry_proc(fs->tasks,ref.process,&target)) {
                 int inspect=target.tgid==fs->actor->tgid || (fs->store->identity
                     && md_identity_capable_in(fs->store->identity,target.identity.user_namespace,CAP_SYS_PTRACE));
-                if (inspect) proc_capture_begin(origin,&target,MD_PROC_FILE_PROCESS_DIRECTORY,path,
+                if (inspect) proc_capture_begin((struct md_fs_anchor *)origin,&target,MD_PROC_FILE_PROCESS_DIRECTORY,path,
                     O_PATH|O_DIRECTORY|O_CLOEXEC,q,out,output);
                 md_task_snapshot_release(&target);
             }
         }
-        md_fs_anchor_release(origin); return 1;
+        return 1;
     }
     if (task_path && (q->operation==MD_FS_OPEN || q->operation==MD_FS_REOPEN) && !(q->flags&O_PATH)) {
         struct stat st;
@@ -432,27 +430,23 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
         r=md_procfs_noatime(fs,fd,path);
         if (r) { out->error=r; return 1; }
     }
-    if (!sysctl && !network_control && !user_control && !catalogue && !kernel_policy && (q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT)
-            && mount->provider) {
-        int private=md_provider_tree_private(mount->provider,fd);
-        if (private<0) { out->error=private; return 1; }
-        if (private) {
-            struct stat st;
-            int netdir=network && !strncmp(path,"/proc/sys/net",13)
-                && (!path[13] || path[13]=='/');
-            r=(netdir ? fstat(fd,&st) : stat(path,&st)) ? -errno : 0;
-            if (!r && netdir) {
-                st.st_uid=md_user_namespace_into(md_network_namespace_owner(fs->actor->network),0,0);
-                st.st_gid=md_user_namespace_into(md_network_namespace_owner(fs->actor->network),1,0);
-                st.st_mode=S_IFDIR|0555;
-            }
-            if (!r) { md_fs_stat_info(&st,&out->info); out->info.mount_id=mount->id; }
-            else out->error=r;
-            return 1;
+    if (upper && !sysctl && !network_control && !user_control && !catalogue && !kernel_policy
+            && (q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT)) {
+        struct stat st;
+        int netdir=network && !strncmp(path,"/proc/sys/net",13) && (!path[13] || path[13]=='/');
+        if (netdir && metadata) st=*metadata;
+        else if (netdir ? fstat(fd,&st) : stat(path,&st)) r=-errno;
+        if (!r && netdir) {
+            st.st_uid=md_user_namespace_into(md_network_namespace_owner(fs->actor->network),0,0);
+            st.st_gid=md_user_namespace_into(md_network_namespace_owner(fs->actor->network),1,0);
+            st.st_mode=S_IFDIR|0555;
+            st.st_blksize=MD_PROC_INODE_BLKSIZE;
         }
+        if (!r) { md_fs_stat_info(&st,&out->info); out->info.mount_id=mount->id; }
+        else out->error=r;
+        return 1;
     }
-    if (!sysctl && !user_control && !catalogue && !kernel_policy && (!md_proc_network_sysctl(ref.kind)
-            || !md_network_namespace_managed(fs->actor->network))) return 0;
+    if (!sysctl && !user_control && !catalogue && !kernel_policy && !network_control) return 0;
     if (q->operation==MD_FS_PATH || q->operation==MD_FS_OBJECT_ID) return 0;
     /* Metadata/access do not need an open description or its carrier memfd. */
     if (sysctl && (q->operation==MD_FS_STAT || q->operation==MD_FS_FSTAT)) {
@@ -471,7 +465,7 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
     }
     struct md_fs_anchor *origin=NULL;
     if (q->operation==MD_FS_OPEN || q->operation==MD_FS_REOPEN)
-        r=md_view_anchor_duplicate(fs,view,mount,fd,&origin);
+        r=md_view_anchor_pin(fs,view,mount,fd,metadata,&origin);
     struct md_control_file file={0};
     if (!r && kernel_policy) {
         struct md_kernel_policy *policy=md_task_registry_kernel_policy(fs->tasks);
@@ -482,11 +476,12 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
     } else if (!r) {
         file=sysctl ? md_proc_sysctl_new(kind,origin,fs->actor->uts)
             : md_proc_host_sample(ref.kind) ? md_proc_host_sample_new(ref.kind,fs->store->identity->user_namespace,origin,fd,
-                fs->actor ? fs->actor->cgroup : NULL)
-            : catalogue ? md_proc_static_new(ref.kind,fs->store->identity->user_namespace,origin,fs->actor->network)
+                fs->actor->cgroup)
+            : catalogue ? md_proc_catalogue_new(ref.kind,fs->store->identity->user_namespace,origin,
+                fs->actor->network,fs->actor->cgroup)
             : user_control ? md_user_sysctl_new(fs->store->identity->user_namespace,origin)
             : md_network_sysctl_new(fs->actor->network,
-            (enum md_network_parameter)(ref.kind-MD_PROC_NET_UNPRIVILEGED_PORT),ref.interface,origin);
+                md_proc_network_parameter(ref.kind),ref.interface,origin);
         if (!file.ops) r=-errno;
     }
     const struct md_identity *id=fs->store->identity;

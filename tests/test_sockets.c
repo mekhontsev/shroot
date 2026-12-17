@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include <dirent.h>
+#include "test_fd_count.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -18,6 +18,8 @@
 #ifdef MD_SOCKET_DRIVER
 #include "socket_calls.h"
 #include "raw.h"
+#include "test_fd_accounting.h"
+#include "test_guest_copy.h"
 static int use_adapter;
 static struct md_fs test_fs;
 static long socket_input(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
@@ -35,12 +37,6 @@ static long socket_input(long nr, long a0, long a1, long a2, long a3, long a4, l
 #endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s errno=%d\n", __FILE__, __LINE__, #x, errno); exit(1); } } while (0)
-static unsigned descriptors(void) {
-    DIR *d = opendir("/proc/self/fd"); CHECK(d);
-    unsigned n = 0;
-    while (readdir(d)) ++n;
-    closedir(d); return n;
-}
 static void readable(int fd) {
     struct pollfd p = {fd, POLLIN, 0};
     /* EVENT_WAIT: socket data or connection; ten seconds is a fixture failure bound. */
@@ -160,8 +156,14 @@ static void errors(const char *base, int guest) {
     struct sockaddr_un addr; socklen_t length = address(&addr, base, "absent");
     int fd = socket(AF_UNIX, SOCK_STREAM, 0); CHECK(fd >= 0);
     CHECK(connect(fd, (struct sockaddr *)&addr, length) == -1 && errno == ENOENT);
-    CHECK(syscall(SYS_connect, fd, (void *)1, sizeof(addr)) == -1 && errno == EFAULT);
-    CHECK(syscall(SYS_sendmsg, fd, (void *)1, 0) == -1 && errno == EFAULT);
+    CHECK(connect(fd, (struct sockaddr *)1, sizeof(addr)) == -1 && errno == EFAULT);
+#ifdef MD_SOCKET_DRIVER
+    sig_atomic_t faults=md_test_copy_faults;
+#endif
+    CHECK(sendmsg(fd, (struct msghdr *)1, 0) == -1 && errno == EFAULT);
+#ifdef MD_SOCKET_DRIVER
+    if (use_adapter) CHECK(md_test_copy_faults==faults+1);
+#endif
     CHECK(connect(fd, (struct sockaddr *)&addr, sizeof(addr) + 1) == -1 && errno == EINVAL);
     CHECK(svc_connect(-1, &addr, length) == -EBADF);
     char private_path[64];
@@ -190,22 +192,25 @@ static void errors(const char *base, int guest) {
     puts("PASS sockets: native permission/type failures, invalid pointers and backend socket creation semantics");
 }
 static int client(const char *base, const char *files, int stream, int packet, int datagram, pid_t creator, int guest) {
+#ifdef MD_SOCKET_DRIVER
+    md_test_prepare_fd_transfer();
+#endif
     /* Namespace rights delivery admits one reusable CLOEXEC table channel.
      * Qualify that cold admission separately from per-operation FD balance. */
-    unsigned cold=descriptors();
+    unsigned cold=md_test_open_fds();
     connection(base, "s", stream, SOCK_STREAM, creator);
-    unsigned before = descriptors();
+    unsigned before = md_test_open_fds();
     CHECK(before==cold+(guest==2));
     for (unsigned i=0;i<16;++i) {
         connection(base, "s", stream, SOCK_STREAM, creator);
         connection(base, "p", packet, SOCK_SEQPACKET, creator);
         datagrams(base, datagram, guest);
-        CHECK(descriptors()==before);
+        CHECK(md_test_open_fds()==before);
     }
     puts("PASS sockets: stream/seqpacket/datagram, SCM_RIGHTS, credentials and shared mmap");
     native_addresses();
     errors(files, guest);
-    CHECK(descriptors() == before);
+    CHECK(md_test_open_fds() == before);
     puts("PASS sockets: descriptor counts unchanged after success and failure");
     return 0;
 }
@@ -285,6 +290,7 @@ static int driver(int argc, char **argv) {
         use_adapter = !strcmp(mode, "adapter");
         CHECK(realpath(root, test_fs.root));
         if (use_adapter) {
+            md_test_guest_copy_init();
             connection("/md-sockets-adapter", "s", fds[0], SOCK_STREAM, creator);
             puts("PASS sockets: explicit adapter resolves guest-root path to pinned native socket");
         }
@@ -317,17 +323,17 @@ static int driver(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "routed-client")) {
         int listener = atoi(argv[2]); pid_t creator = (pid_t)atoi(argv[3]);
-        unsigned cold=descriptors();
+        unsigned cold=md_test_open_fds();
         connection("/tmp/virtual-display", "s", listener, SOCK_STREAM, creator);
-        unsigned before=descriptors(); CHECK(before==cold+1);
+        unsigned before=md_test_open_fds(); CHECK(before==cold+1);
         for (unsigned i = 0; i < 16; i++) {
             connection("/tmp/virtual-display", "s", listener, SOCK_STREAM, creator);
             connection("@/tmp/virtual-display", "s", listener, SOCK_STREAM, creator);
-            CHECK(descriptors()==before);
+            CHECK(md_test_open_fds()==before);
         }
         struct stat st;
         CHECK(stat("/tmp/virtual-display/s", &st) == -1 && errno == ENOENT);
-        CHECK(descriptors() == before);
+        CHECK(md_test_open_fds() == before);
         puts("PASS socket routes: independent connections, shell/exec/env-i, credentials, SCM_RIGHTS and shared mmap");
         return 0;
     }

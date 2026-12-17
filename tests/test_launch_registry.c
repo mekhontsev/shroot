@@ -17,6 +17,18 @@ static int visit(const char *id, const struct md_launch_info *info, void *contex
     assert(!strcmp(info->program, "/bin/fixture"));
     ++*(int *)context; return 0;
 }
+static void replaced_registration(const char *store) {
+    struct md_launch_registration owner;
+    assert(!md_launch_register(&owner,store,"/bin/fixture","/work",1234));
+    int dir=dup(owner.directory);
+    assert(dir>=0 && !renameat(dir,owner.id,dir,"moved"));
+    int replacement=openat(dir,owner.id,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
+    assert(replacement>=0);
+    md_launch_unregister(&owner);
+    assert(!unlinkat(dir,owner.id,0));
+    assert(!unlinkat(dir,"moved",0));
+    close(replacement); close(dir);
+}
 static void *stale_process_candidate(void *opaque) {
     const char *store=opaque;
     struct md_launch_registration owner;
@@ -39,8 +51,13 @@ static pid_t launch(const char *store, char id[33]) {
     pid_t pid = fork(); assert(pid >= 0);
     if (!pid) {
         close(ready[0]);
+        close(STDIN_FILENO);
+        close(STDOUT_FILENO);
         struct md_launch_registration owner;
         assert(!md_launch_register(&owner, store, "/bin/fixture", "/work", 1234));
+        assert(owner.directory > STDERR_FILENO && owner.record > STDERR_FILENO);
+        assert(fcntl(STDIN_FILENO,F_GETFD)<0 && errno==EBADF);
+        assert(fcntl(STDOUT_FILENO,F_GETFD)<0 && errno==EBADF);
         assert(write(ready[1], owner.id, 33) == 33);
         // EVENT_WAIT: test termination signal; alarm bounds a broken parent.
         alarm(30); for (;;) pause();
@@ -88,6 +105,7 @@ int main(int argc, char **argv) {
     pthread_t candidate;
     assert(!pthread_create(&candidate,NULL,stale_process_candidate,store));
     assert(!pthread_join(candidate,NULL));
+    replaced_registration(store);
     char records[4096]; snprintf(records, sizeof(records), "%s/launches", store);
     assert(!rmdir(records)); assert(!rmdir(store));
     puts("PASS launch ownership, exact cancellation, independent owner and stale recovery");

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -42,17 +43,28 @@ int main(int argc, char **argv) {
     assert(!symlinkat("program", directory, "alias"));
     struct md_command command;
     char *args[] = {"custom-argv-zero", "argument", NULL};
-    int status = md_command_prepare(&md_files, &command, "/alias", args, NULL, 0);
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE, &saved));
+    int slot = dup(directory), last = dup(directory);
+    assert(slot >= 0 && last > slot);
+    assert(!close(slot) && !close(last));
+    struct rlimit limit = saved;
+    limit.rlim_cur = last+1;
+    assert(!setrlimit(RLIMIT_NOFILE, &limit));
+    assert(!md_command_arguments(&command,"/alias",args));
+    int status = md_command_direct(&md_files,&command,AT_FDCWD,command.path,0,0);
+    assert(!setrlimit(RLIMIT_NOFILE, &saved));
     if (status) fprintf(stderr, "prepare: %s (%d)\n", strerror(-status), status);
     assert(!status);
     assert(command.fd >= 0 && command.interpreter_fd >= 0 && command.fd != command.interpreter_fd);
     assert(!strcmp(command.path, "/program") && command.args.count == 2);
     assert(!strcmp(command.args.values[0], args[0]) && !strcmp(command.args.values[1], args[1]));
     assert(fcntl(command.fd, F_GETFD) == FD_CLOEXEC && fcntl(command.interpreter_fd, F_GETFD) == FD_CLOEXEC);
-    struct md_program relative;
-    assert(!md_program_acquire(&md_files, directory, "alias", 0, &relative));
-    assert(!strcmp(relative.identity.path, "/program"));
-    assert(!close(relative.fd));
+    struct md_command relative;
+    assert(!md_command_arguments(&relative,"alias",args));
+    assert(!md_command_direct(&md_files,&relative,directory,"alias",0,0));
+    assert(!strcmp(relative.path, "/program"));
+    md_command_close(&relative);
     assert(!unlinkat(directory, "loader", 0));
     int replacement = openat(directory, "loader", O_WRONLY | O_CREAT | O_EXCL, 0700);
     assert(replacement >= 0 && write(replacement, "invalid", 7) == 7 && !close(replacement));
@@ -61,17 +73,29 @@ int main(int argc, char **argv) {
     md_command_close(&command); md_command_close(&command);
     assert(fcntl(program, F_GETFD) == -1 && errno == EBADF);
     assert(fcntl(loader, F_GETFD) == -1 && errno == EBADF);
-    assert(md_command_prepare(&md_files, &command, "/program", args, NULL, 0) == -ENOEXEC);
+    assert(!md_command_arguments(&command,"/program",args));
+    assert(md_command_direct(&md_files,&command,AT_FDCWD,command.path,0,0) == -ENOEXEC);
     assert(command.fd == -1 && command.interpreter_fd == -1);
+    md_command_close(&command);
     assert(!unlinkat(directory, "loader", 0)); image(directory, "loader", 0);
+    assert(!mkfifoat(directory,"pipe",0700));
+    assert(!md_command_arguments(&command,"/pipe",args));
+    assert(md_command_direct(&md_files,&command,AT_FDCWD,command.path,0,0)==-EACCES);
+    md_command_close(&command);
+    assert(!unlinkat(directory,"pipe",0));
     program = openat(directory, "program", O_RDONLY | O_CLOEXEC); assert(program >= 0);
+    int pin = openat(directory, "program", O_PATH | O_CLOEXEC); assert(pin >= 0);
     assert(!unlinkat(directory, "program", 0));
-    struct md_program input;
-    assert(!md_program_capture(&md_files, program, "/dev/fd/123", &input));
-    assert(!md_command_prepare(&md_files, &command, "/dev/fd/123", args, &input, 0));
-    assert(!close(input.fd));
-    assert(!strcmp(command.path, "/dev/fd/123") && fcntl(program, F_GETFD) == FD_CLOEXEC);
-    md_command_close(&command); assert(!close(program));
+    int inputs[]={program,pin};
+    for (unsigned i=0;i<2;++i) {
+        int input=inputs[i];
+        assert(!md_command_arguments(&command,"/dev/fd/123",args));
+        assert(!md_command_direct(&md_files,&command,input,"",0,0));
+        assert(command.fd>=0 && command.fd!=input && command.interpreter_fd>=0);
+        assert(!strcmp(command.path, "/dev/fd/123"));
+        md_command_close(&command);
+        assert(fcntl(input,F_GETFD)==FD_CLOEXEC && !close(input));
+    }
     assert(!unlinkat(directory, "alias", 0) && !unlinkat(directory, "loader", 0));
     assert(!close(directory) && !rmdir(argv[1]));
     puts("PASS prepared command: pinned loader replacement, borrowed/unlinked ELF, argv, identity and descriptor cleanup");

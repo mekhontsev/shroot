@@ -11,7 +11,8 @@ void md_fd_weak_release(struct md_fd_weak *);
  * whose destructor is in progress. Independent of descriptor-number reuse. */
 struct md_fd_object *md_fd_weak_lock(struct md_fd_weak *);
 int md_fd_weak_expired(struct md_fd_weak *);
-/* Borrowed nonblocking CLOEXEC eventfd, readable after final strong release.
- * Consumers must not read it: expiration remains level-ready for all observers. */
-int md_fd_weak_descriptor(const struct md_fd_weak *);
+/* Only waiting observers need an FD. Returns a borrowed nonblocking CLOEXEC
+ * eventfd or -1 with errno; failure does not invalidate the weak reference.
+ * Never drain it: expiration remains level-ready for all observers. */
+int md_fd_weak_descriptor(struct md_fd_weak *);
 #endif

@@ -9,7 +9,7 @@
 #endif
 /* Linux may supply a pidfd in addition to the 253 application rights. Both
  * kinds transfer ownership; opaque ancillary bytes never do. */
-enum { MD_SOCKET_RECEIVED_FDS=254 };
+enum { MD_SOCKET_RECEIVED_FDS=MD_FD_RECEIPT_MAX+1 };
 /* Every transferred descriptor occupies an int after at least one header.
  * Multiple headers and non-FD controls can only reduce this upper bound. */
 static inline unsigned md_socket_control_capacity(size_t bytes) {

@@ -6,6 +6,9 @@ struct md_guest_account {
     char name[1025], home[PATH_MAX], shell[PATH_MAX];
 };
 struct md_filesystem;
+/* Numeric launch identity does not require opening the image. */
+int md_guest_user_parse(const char *, uint32_t *uid, uint32_t *gid);
+int md_guest_groups_parse(struct md_identity *, const char *);
 /* Resolve only the selected guest's account files, never Android's accounts. */
 int md_guest_user_resolve(struct md_filesystem *, const char *, struct md_identity *);
 int md_guest_group_argument(const struct md_identity *, char **);

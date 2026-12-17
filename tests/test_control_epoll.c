@@ -5,15 +5,14 @@
 #include "event_signal.h"
 #include "fd_weak.h"
 #include "test_fd_accounting.h"
+#include "test_fd_capacity.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -57,12 +56,6 @@ static int ctl(struct md_control_epoll *q,int op,int fd,struct sample *s,uint32_
     struct epoll_event e={.events=events,.data.u64=data};
     return md_control_epoll_ctl(q,op,fd,&s->identity,(struct md_control_file){&ops,s},&e,-1);
 }
-static unsigned descriptors(void) {
-    DIR *d=opendir("/proc/self/fd"); assert(d);
-    unsigned n=0;
-    for (struct dirent *e;(e=readdir(d));) if (e->d_name[0]!='.') ++n;
-    closedir(d); return n;
-}
 static void empty(struct md_control_epoll *q) {
     struct epoll_event e;
     assert(!md_control_epoll_collect(q,&e,1));
@@ -70,7 +63,7 @@ static void empty(struct md_control_epoll *q) {
     assert(!poll(&p,1,0));
 }
 static void identities(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_control_event *source=md_control_event_new(); assert(source);
     struct sample *a=sample(source,0),*b=sample(source,0);
     struct md_control_epoll *q=md_control_epoll_new(); assert(q);
@@ -99,7 +92,7 @@ static void identities(void) {
     assert(md_control_epoll_collect(q,out,4)==1 && out[0].data.u64==UINT64_MAX);
     release(b); b=NULL; empty(q);
     md_control_epoll_release(q); release(a); release(b); md_control_event_release(source);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS virtual epoll identity: duplicate data, dup consumption, FD reuse and final retirement");
 }
 static void policies(void) {
@@ -135,7 +128,7 @@ static void policies(void) {
     puts("PASS virtual epoll level/edge/oneshot, fair bounded results and failed rearm");
 }
 static void mixed(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     int native=epoll_create1(EPOLL_CLOEXEC),counter=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
     assert(native>=0 && counter>=0);
     /* Existing kernel registrations are never imported or reidentified by data. */
@@ -161,11 +154,11 @@ static void mixed(void) {
     control_no_allocation(0);
     md_control_epoll_release(q); release(s); md_control_event_release(source);
     close(native); close(counter);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS mixed native/virtual epoll: existing equal data, 100000 rounds without allocation or FD leak");
 }
 static void exclusive(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_control_event *source=md_control_event_new(); assert(source);
     struct sample *s=sample(source,0);
     s->level=1;
@@ -206,29 +199,29 @@ static void exclusive(void) {
     release(s);
     for (unsigned i=0;i<3;++i) { empty(q[i]); md_control_epoll_release(q[i]); }
     md_control_event_release(source);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS exclusive epoll: masks, ADD/MOD/DEL, mixed observers, data and retirement");
 }
 static void subscription_lifetime(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_control_event *source=md_control_event_new(); assert(source);
     struct sample *s=sample(source,0);
     struct md_control_file provider={&ops,s},subscription={0};
     int sockets[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,sockets));
-    unsigned acquired=descriptors();
+    unsigned acquired=md_test_open_fds();
     control_fail_allocation(1);
     assert(md_control_subscription(provider,sockets[0],-1,EPOLLIN|EPOLLEXCLUSIVE,&subscription)==-ENOMEM);
     control_fail_allocation(0);
-    assert(descriptors()==acquired && !subscription.ops);
+    assert(md_test_open_fds()==acquired && !subscription.ops);
     assert(md_control_subscription(provider,sockets[0],-1,EPOLLPRI|EPOLLEXCLUSIVE,&subscription)==-EINVAL);
-    assert(descriptors()==acquired && !subscription.ops);
+    assert(md_test_open_fds()==acquired && !subscription.ops);
     assert(!md_control_subscription(provider,sockets[0],-1,EPOLLIN|EPOLLEXCLUSIVE,&subscription));
     close(sockets[0]);
     char byte;
     assert(recv(sockets[1],&byte,1,MSG_DONTWAIT)==0);
     md_control_file_release(subscription); close(sockets[1]);
     release(s); md_control_event_release(source);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS layered subscription rollback and native socket final-close semantics");
 }
 static void batch_retirement(void) {
@@ -258,7 +251,7 @@ static void batch_retirement(void) {
     puts("PASS virtual epoll multi-batch readiness and queued subscription retirement");
 }
 static void admission_failure(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     control_fail_allocation(1);
     assert(!md_control_epoll_new() && errno==ENOMEM);
     control_fail_allocation(0);
@@ -275,21 +268,20 @@ static void admission_failure(void) {
     assert(!atomic_load(&s->identity.weak));
     assert(md_control_epoll_descriptor(q)==-1);
     unsigned references=atomic_load(&s->identity.references);
+    /* One slot fits the source duplicate, but not the first lifetime wake.
+     * The same token must remain usable after the limit is restored. */
+    int descriptor;
+    assert(!wake(s,&descriptor) && descriptor>=0);
+    struct md_test_fd_capacity first=md_test_fd_slots(1);
+    assert(ctl(q,EPOLL_CTL_ADD,9,s,EPOLLIN,9)==-EMFILE);
+    md_test_fd_restore(first);
+    assert(atomic_load(&s->identity.references)==references && md_control_epoll_descriptor(q)==-1);
     s->error=-EIO;
     assert(ctl(q,EPOLL_CTL_ADD,9,s,EPOLLIN,9)==-EIO);
     s->error=0; assert(atomic_load(&s->identity.references)==references); empty(q);
     assert(md_control_epoll_descriptor(q)==-1);
-    struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-    /* Exhaust only this fixture's descriptor table, retaining the hard limit. */
-    struct rlimit small=limit;
-    if (small.rlim_cur>256) small.rlim_cur=256;
-    assert(!setrlimit(RLIMIT_NOFILE,&small));
-    int held[256],count=0;
-    while (count<256) {
-        int fd=open("/dev/null",O_RDONLY|O_CLOEXEC);
-        if (fd<0) { assert(errno==EMFILE); break; }
-        held[count++]=fd;
-    }
+    int held[4];
+    struct md_test_fd_capacity capacity=md_test_fd_hold(held,4);
     struct md_control_epoll *metadata=md_control_epoll_new();
     assert(metadata && md_control_epoll_descriptor(metadata)==-1);
     md_control_epoll_release(metadata);
@@ -298,20 +290,19 @@ static void admission_failure(void) {
     for (unsigned available=0;available<4;++available) {
         assert(ctl(q,EPOLL_CTL_ADD,9,s,EPOLLIN,9)==-EMFILE);
         assert(atomic_load(&s->identity.references)==references);
-        assert(md_control_epoll_descriptor(q)==-1 && count>0);
-        assert(!close(held[--count]));
+        assert(md_control_epoll_descriptor(q)==-1);
+        assert(!close(held[available]));
     }
     assert(!ctl(q,EPOLL_CTL_ADD,9,s,EPOLLIN,9));
-    while (count) close(held[--count]);
-    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    md_test_fd_restore(capacity);
     struct epoll_event out;
     assert(md_control_epoll_collect(q,&out,1)==1 && out.data.u64==9);
     md_control_epoll_release(q); release(s); md_control_event_release(source);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS virtual epoll admission: ENOMEM, provider failure and EMFILE rollback/recovery");
 }
 static void retired_oneshot(void) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_control_event *source=md_control_event_new(); assert(source);
     struct sample *s=sample(source,EPOLLIN);
     struct md_control_epoll *q=md_control_epoll_new(); assert(q);
@@ -329,7 +320,7 @@ static void retired_oneshot(void) {
      * fabricate an application HUP or rearm the one-shot subscription. */
     empty(q);
     md_fd_weak_release(weak); md_control_epoll_release(q); md_control_event_release(source);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS final release wakes one-shot retirement without a fabricated event");
 }
 struct task_sample { struct md_fd_object object; uint64_t revision; uint32_t mask; };
@@ -341,6 +332,37 @@ static struct md_task_readiness_epoch task_epoch(struct md_fd_object *object,con
     return (struct md_task_readiness_epoch){.domain=actor->pid,.pending=((struct task_sample *)object)->revision};
 }
 static const struct md_fd_object_type task_type={.destroy=task_destroy,.task_poll=task_poll,.task_poll_epoch=task_epoch};
+static void task_target_admission(void) {
+    unsigned before=md_test_open_fds();
+    struct md_fd_object target={.type=&task_type};
+    assert(!md_control_epoll_task_target(NULL,&target));
+    for (unsigned escaped=0;escaped<2;++escaped) {
+        struct md_control_epoll *q=md_control_epoll_new(); assert(q);
+        struct md_fd_object *object=md_control_epoll_object(q);
+        assert(!md_control_epoll_task_target(q,NULL));
+        assert(!md_control_epoll_task_target(q,object));
+        assert(md_control_epoll_native_wait(object));
+        assert(md_control_epoll_task_target(q,&target));
+        assert(!object->type->export_begin(object));
+        assert(md_control_epoll_task_target(q,&target));
+        assert(md_control_epoll_admit_begin(q)==-EBUSY);
+        object->type->export_end(object,escaped);
+        assert(md_control_epoll_task_target(q,&target)==!escaped);
+        if (escaped) assert(md_control_epoll_admit_begin(q)==-EOPNOTSUPP);
+        else {
+            assert(md_control_epoll_admit_begin(q)==1);
+            assert(md_control_epoll_task_target(q,&target));
+            assert(!md_control_epoll_admit_finish(q,0));
+            assert(md_control_epoll_task_target(q,&target));
+            assert(md_control_epoll_admit_begin(q)==1);
+            assert(!md_control_epoll_admit_finish(q,1));
+            assert(md_control_epoll_task_target(q,&target));
+        }
+        md_control_epoll_release(q);
+    }
+    assert(md_test_open_fds()==before);
+    puts("PASS task epoll admission: unknown, cold, export-pending, cancelled, native-only and active queues");
+}
 static int task_collect(struct md_control_epoll *q,const struct md_control_actor *actor,
         const struct epoll_event *native,int count,struct epoll_event *out,int capacity) {
     assert(md_control_epoll_task_delivery_begin(q)==1);
@@ -348,8 +370,46 @@ static int task_collect(struct md_control_epoll *q,const struct md_control_actor
     md_control_epoll_task_delivery_finish(q,1);
     return result;
 }
+static void task_rotation(void) {
+    unsigned before=md_test_open_fds();
+    struct md_control_epoll *q=md_control_epoll_new(); assert(q);
+    struct task_sample *s=calloc(1,sizeof(*s)); assert(s);
+    md_fd_object_init(&s->object,&task_type); s->mask=EPOLLIN;
+    struct md_control_actor actor={.pid=17,.status_flags=1};
+    struct epoll_event event={.events=EPOLLIN},native,out[2];
+    struct md_epoll_task_control *op=NULL;
+    assert(md_control_epoll_admit_begin(q)==1);
+    for (int fd=0;fd<3;++fd) {
+        event.data.u64=fd;
+        assert(!md_control_epoll_task_begin(q,EPOLL_CTL_ADD,fd,&s->object,&actor,&event,&native,&op));
+        assert(!md_control_epoll_task_finish(op,0));
+    }
+    control_no_allocation(1);
+    for (int slots=1;slots<=2;++slots) {
+        unsigned seen=0;
+        for (int n=0;n<3;++n) {
+            assert(md_control_epoll_task_delivery_begin(q)==1);
+            assert(md_control_epoll_task_collect(q,&actor,NULL,0,out,slots)==slots);
+            uint64_t first=out[0].data.u64;
+            md_control_epoll_task_delivery_finish(q,0);
+            assert(task_collect(q,&actor,NULL,0,out,slots)==slots && out[0].data.u64==first);
+            if (slots==2) assert(out[0].data.u64!=out[1].data.u64);
+            for (int k=0;k<slots;++k) {
+                assert(out[k].events==EPOLLIN && out[k].data.u64<3);
+                seen|=1U<<out[k].data.u64;
+            }
+        }
+        assert(seen==7);
+    }
+    control_no_allocation(0);
+    md_fd_object_release(&s->object);
+    assert(!task_collect(q,&actor,NULL,0,out,2));
+    md_control_epoll_release(q);
+    assert(md_test_open_fds()==before);
+    puts("PASS task epoll: fair level rotation across aliases, short output and cancelled copies");
+}
 static void task_affinity(uint32_t policy) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     struct md_control_epoll *q=md_control_epoll_new(); assert(q);
     struct task_sample *s=calloc(1,sizeof(*s)); assert(s);
     md_fd_object_init(&s->object,&task_type); s->mask=EPOLLIN; s->revision=1;
@@ -416,7 +476,7 @@ static void task_affinity(uint32_t policy) {
     assert(!task_collect(q,&actor,&returned,1,out,4));
     md_fd_object_release(&s->object);
     assert(!task_collect(q,&actor,NULL,0,out,4));
-    md_control_epoll_release(q); assert(descriptors()==before);
+    md_control_epoll_release(q); assert(md_test_open_fds()==before);
     puts("PASS task epoll: caller domain, edge/one-shot state, internal token isolation, reservation rollback and stale events");
 }
 void test_control_epoll(void) {
@@ -435,4 +495,5 @@ void test_control_epoll(void) {
     md_control_epoll_release(q);
     identities(); policies(); mixed(); exclusive(); subscription_lifetime();
     batch_retirement(); admission_failure(); retired_oneshot(); task_affinity(0); task_affinity(EPOLLEXCLUSIVE);
+    task_target_admission(); task_rotation();
 }

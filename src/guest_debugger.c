@@ -2,6 +2,7 @@
 #include "guest_debugger.h"
 #include "pid_calls.h"
 #include "task_pending.h"
+#include "task_registers.h"
 #include "resource_abi.h"
 #include <elf.h>
 #include <errno.h>
@@ -542,8 +543,7 @@ static long regset(struct md_debugger *d,pid_t caller, struct inferior *p, int o
     if (!r && syscall_registers && op==PTRACE_SETREGSET) {
         memcpy(&written_marker,(char *)bytes+marker,sizeof(written_marker));
         struct user_pt_regs current;
-        struct iovec saved={&current,sizeof(current)};
-        r=(int)request(d,PTRACE_GETREGSET,p->pid,NT_PRSTATUS,&saved);
+        r=d->host.trace ? md_task_registers_access(d->host.trace,p->pid,&current,0) : -ENOSYS;
         if (!r) memcpy((char *)bytes+marker,&current.regs[7],sizeof(uint64_t));
     }
     if (!r) r=(int)request(d,op,p->pid,note,&local);
@@ -670,8 +670,7 @@ static long control(struct md_debugger *d, pid_t caller, const struct seccomp_da
             info.op=PTRACE_SYSCALL_INFO_NONE;
         if (info.op==PTRACE_SYSCALL_INFO_NONE) {
             struct user_pt_regs registers;
-            struct iovec io={&registers,sizeof(registers)};
-            int error=(int)request(d,PTRACE_GETREGSET,pid,NT_PRSTATUS,&io);
+            int error=d->host.trace ? md_task_registers_access(d->host.trace,pid,&registers,0) : -ENOSYS;
             if (error) return error;
             info.arch=AUDIT_ARCH_AARCH64;
             info.instruction_pointer=registers.pc; info.stack_pointer=registers.sp;
@@ -792,7 +791,10 @@ void md_debugger_wait_complete(struct md_debugger *d,pid_t pid,long value,const 
         int error=0;
         if (captured) info=captured->info;
         else error=transfer(pid,w->call.args[2],&info,sizeof(info),0);
-        if (!error) {
+        /* A failed observation is not an empty wait. The native operation may
+         * already have consumed an event; never probe another child on its behalf. */
+        if (error) value=error;
+        else {
             result=info.si_pid!=0;
             if (result) {
                 pid_t reaped=info.si_pid;
@@ -800,7 +802,7 @@ void md_debugger_wait_complete(struct md_debugger *d,pid_t pid,long value,const 
                 info.si_pid=visible(d,pid,reaped);
                 int error=w->call.args[2] ? transfer(pid,w->call.args[2],&info,sizeof(info),1) : 0;
                 if (error) value=error;
-                else if (!(wait_options(&w->call)&WNOWAIT) && (info.si_code==CLD_EXITED
+                if (!(wait_options(&w->call)&WNOWAIT) && (info.si_code==CLD_EXITED
                         || info.si_code==CLD_KILLED || info.si_code==CLD_DUMPED)
                         && d->host.reaped) d->host.reaped(pid,reaped,1);
             }

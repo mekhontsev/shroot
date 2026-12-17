@@ -2,6 +2,7 @@
 #include "image_pool.h"
 #include "image_io.h"
 #include "image_publish.h"
+#include "image_tar_reader.h"
 #include <archive.h>
 #include <archive_entry.h>
 #include <errno.h>
@@ -51,22 +52,13 @@ static int extract(int fd, int objects) {
         char name[33]; md_image_pool_name(index, name);
         int out = openat(objects, name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (out < 0) { r = -errno; break; }
-        unsigned char buffer[65536];
-        uint64_t total = 0;
-        while (!r) {
-            la_ssize_t n = archive_read_data(ar, buffer, sizeof(buffer));
-            if (n < 0) { r = -EBADMSG; break; }
-            if (!n) break;
-            if ((uint64_t)n > (uint64_t)size-total) { r = -EBADMSG; break; }
-            r = md_image_write(out, buffer, (size_t)n); total += (uint64_t)n;
-        }
-        if (!r && total != (uint64_t)size) r = -EBADMSG;
+        r = md_image_tar_copy(ar, out, (uint64_t)size);
         struct timespec times[2] = {{archive_entry_mtime(entry), archive_entry_mtime_nsec(entry)},
             {archive_entry_mtime(entry), archive_entry_mtime_nsec(entry)}};
         if (!r && (fchmod(out, 0600 | ((archive_entry_perm(entry) & 0111) ? 0100 : 0))
-                || futimens(out, times) || fsync(out))) r = -errno;
-        if (close(out) && !r) r = -errno;
-        bytes += total;
+                || futimens(out, times))) r = -errno;
+        r = md_image_finish_file(out, r);
+        bytes += (uint64_t)size;
     }
     if (archive_read_close(ar) != ARCHIVE_OK && !r) r = -EBADMSG;
     archive_read_free(ar);
@@ -91,7 +83,7 @@ int md_image_pool_open(const char *directory, const char *diff_id, int fd, struc
     if (!r && (fsync(objects) || fsync(root))) r = -errno;
     if (objects >= 0) close(objects);
     if (root >= 0) close(root);
-    if (!r) r = md_image_publish_commit(&p);
+    if (!r) r = md_image_publish_data(&p);
     md_image_publish_close(&p);
     /* Concurrent builders publish identical provenance, not interchangeable
      * inode identities. Adopt the winner before recording any namespace link. */

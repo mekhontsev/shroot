@@ -9,13 +9,12 @@
 #include <unistd.h>
 
 int md_task_lifetime_open(struct md_task_lifetime *out, pid_t tid) {
-    if (!out || out->fd>=0) return -EINVAL;
-    int exact=0, fd=md_task_pidfd_open(tid,&exact), fallback=0;
+    if (!out || out->fd>=0 || tid<=0) return -EINVAL;
+    int fd=md_task_thread_pidfd_open(tid), fallback=0;
     /* A flags-zero pidfd reports group death, not leader-thread death. */
-    if (fd==-ENOTSUP || (fd>=0 && !exact)) {
-        if (fd>=0) close(fd);
+    if (fd==-EINVAL || fd==-ENOTSUP) {
         char path[64]; snprintf(path,sizeof(path),"/proc/%d/stat",tid);
-        fd=open(path,O_RDONLY|O_CLOEXEC);
+        do { fd=open(path,O_RDONLY|O_CLOEXEC); } while (fd<0 && errno==EINTR);
         if (fd<0) return -errno;
         fallback=1;
     }
@@ -24,13 +23,6 @@ int md_task_lifetime_open(struct md_task_lifetime *out, pid_t tid) {
     int error=md_task_lifetime_alive(out);
     if (error) md_task_lifetime_close(out);
     return error;
-}
-int md_task_lifetime_copy(struct md_task_lifetime *out, const struct md_task_lifetime *source) {
-    if (!out || out->fd>=0 || !source || source->fd<0) return -EINVAL;
-    int fd=fcntl(source->fd,F_DUPFD_CLOEXEC,0);
-    if (fd<0) return -errno;
-    *out=(struct md_task_lifetime){fd,source->proc_stat};
-    return 0;
 }
 int md_task_lifetime_alive(const struct md_task_lifetime *task) {
     if (!task || task->fd<0) return -EINVAL;

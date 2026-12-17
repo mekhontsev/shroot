@@ -3,6 +3,9 @@
 #include "fd_channel.h"
 #include "fd_origins.h"
 #include "received_fds.h"
+#include "socket_abi.h"
+
+enum { MD_FD_CAPTURE_MAX=1+MD_FD_RECEIPT_MAX }; /* endpoint and its inputs */
 
 enum { MD_FD_CAPTURE_SEND=1, MD_FD_CAPTURE_ADMIT, MD_FD_CAPTURE_CHECK };
 struct md_fd_capture_frame {

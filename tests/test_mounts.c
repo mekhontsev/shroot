@@ -10,8 +10,8 @@
 #include "task_resources.h"
 #include "mount_instance.h"
 #include "native_mounts.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/filter.h>
@@ -35,6 +35,8 @@ void test_host_identity(const char *base);
 void test_fs_control(const char *base);
 void test_path_walk(const char *base);
 void test_mount_storage(const char *base);
+void test_mount_graph_stores(const char *base);
+void test_mount_table_policy(const char *base);
 void test_transient_store(const char *base);
 void test_fs_context(const char *base);
 void test_inode_view(const char *base);
@@ -69,12 +71,6 @@ static int opened(struct md_filesystem *fs, const char *path, unsigned flags) {
 static int rejected(void *context, const void *data, size_t size) {
     (void)context; (void)data; (void)size; return -EFAULT;
 }
-static unsigned descriptors(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    unsigned count=0; struct dirent *entry;
-    while ((entry=readdir(dir))) if (strcmp(entry->d_name,".") && strcmp(entry->d_name,"..")) ++count;
-    closedir(dir); return count;
-}
 static void launch_file_mounts(const char *base) {
     const char *targets[]={"/proc/stat","/proc/loadavg","/proc/vmstat","/proc/uptime","/rw","/ro"};
     char store[PATH_MAX],host[6][PATH_MAX],replacement[PATH_MAX];
@@ -95,7 +91,7 @@ static void launch_file_mounts(const char *base) {
         entries[i]=(struct md_fs_attachment){host[i],targets[i],i<4 ? 0U :
             MD_FS_ATTACHMENT_CREATE|(i==5 ? MD_FS_ATTACHMENT_READONLY : 0)};
     }
-    unsigned fds=descriptors();
+    unsigned fds=md_test_open_fds();
     assert(!md_fs_mounts_open(&fs,entries,6));
     unsigned count=fs.mounts->tree->count;
     assert(!md_fs_proc_prepare(&fs) && fs.mounts->tree->count==count);
@@ -137,7 +133,7 @@ static void launch_file_mounts(const char *base) {
     mismatch=(struct md_fs_attachment){replacement,"/rw",0};
     assert(md_fs_mounts_open(&fs,&mismatch,1)==-EOPNOTSUPP && !fs.mounts);
     md_fs_storage_close(&storage);
-    assert(descriptors()==fds);
+    assert(md_test_open_fds()==fds);
     for (int i=0;i<6;++i) close(writers[i]);
     md_inode_store_close(s);
     puts("PASS launch file mounts: explicit proc metrics, live contents, pinned inode, creation and readonly policy");
@@ -313,18 +309,35 @@ static void nested_mounts(const char *base) {
     assert(md_fs_mounts_open(&fs,reversed,2)==-EBUSY && !fs.mounts);
     struct md_fs_attachment overlapping[]={{source[0],"/tree",0},{source[0],"/tree/renamed",1}};
     assert(md_fs_mounts_open(&fs,overlapping,2)==-EXDEV && !fs.mounts);
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
+    /* A punctuation suffix sorts before '/' in byte order but is not a child.
+     * The earliest conflicting entry, not lexical order, decides the error. */
+    test_format(path,sizeof(path),"%s!",source[0]);
+    test_format(moved,sizeof(moved),"%s/renamed",source[0]);
+    assert(!mkdir(path,0700) && !md_inode_mkdir(s,-1,"/tree!",0700));
+    assert(!md_inode_mkdir(s,-1,"/other",0700));
+    struct md_fs_attachment neighbors[]={
+        {source[0],"/other",0},{path,"/tree!",0},{source[1],"/tree/child",0},{moved,"/tree",0}};
+    assert(!md_fs_mounts_open(&fs,neighbors,3));
+    md_fs_mounts_close(&fs);
+    assert(md_fs_mounts_open(&fs,neighbors,4)==-EXDEV && !fs.mounts);
+    neighbors[0].target="/tree/child"; neighbors[0].source=source[1];
+    neighbors[2].target="/other"; neighbors[2].source=source[0];
+    assert(md_fs_mounts_open(&fs,neighbors,4)==-EBUSY && !fs.mounts);
+    neighbors[0].source=moved; neighbors[2].source=source[1]; neighbors[3].source=source[0];
+    assert(md_fs_mounts_open(&fs,neighbors,4)==-EXDEV && !fs.mounts);
+    assert(md_test_open_fds()==before);
     struct md_fs_attachment invalid[]={
         {NULL,"/tree",0},{source[0],NULL,0},{"/no-such-mount-source","/tree",0},
         {source[0],"/absent",0},{source[0],"/",0}};
     for (unsigned i=0; i<sizeof(invalid)/sizeof(invalid[0]); ++i) {
         assert(md_fs_mounts_open(&fs,&invalid[i],1)<0 && !fs.mounts);
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     for (unsigned i=0; i<8; ++i) {
         assert(md_fs_mounts_open(&fs,reversed,2)==-EBUSY && !fs.mounts);
         assert(md_fs_mounts_open(&fs,overlapping,2)==-EXDEV && !fs.mounts);
-        assert(descriptors()==before);
+        assert(md_test_open_fds()==before);
     }
     struct md_view_mount partial={.generation=17};
     assert(!md_mount_endpoint_take(&partial.source,open(source[0],O_PATH|O_CLOEXEC)));
@@ -335,14 +348,14 @@ static void nested_mounts(const char *base) {
     int reused=open(source[0],O_PATH|O_CLOEXEC); assert(reused>=0);
     md_view_mount_close(&partial);
     assert(fcntl(reused,F_GETFD)>=0); close(reused);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     md_inode_store_close(s);
     puts("PASS nested mount topology, independent readonly, parent IDs, retained covered FDs and rename");
     puts("PASS native roots, root-clamped traversal, absolute symlinks and nested mount visibility");
     puts("PASS failed mount-tree construction releases partial resources without descriptor leaks");
 }
 static void task_mount_views(const char *base) {
-    unsigned before=descriptors();
+    unsigned before=md_test_open_fds();
     char store[PATH_MAX],host[PATH_MAX],path[PATH_MAX],bytes[8192];
     test_format(store,sizeof(store),"%s/task-store",base);
     test_format(host,sizeof(host),"%s/task-source",base); assert(!mkdir(host,0700));
@@ -429,7 +442,7 @@ static void task_mount_views(const char *base) {
         md_task_snapshot_release(&snapshots[i]);
     }
     md_identity_release(&ids); md_inode_store_close(s);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS task-selected mount views, readonly policy, authenticated snapshots, stale roots and retained lifetime");
 }
 static void empty_path_utimens_error(unsigned error) {
@@ -446,7 +459,7 @@ static void empty_path_utimens_error(unsigned error) {
 static void native_timestamps(const char *base,const char *host,const char *store) {
     pid_t child=fork(); assert(child>=0);
     if (!child) {
-        unsigned before=descriptors();
+        unsigned before=md_test_open_fds();
         char source[PATH_MAX],link[PATH_MAX];
         test_format(source,sizeof(source),"%s/time-source",base);
         test_format(link,sizeof(link),"%s/time-link",host);
@@ -483,7 +496,7 @@ static void native_timestamps(const char *base,const char *host,const char *stor
         md_fs_execute(&fs,&q,&r,NULL);
         assert(r.error==-EPERM && !fstat(fd,&st) && st.st_mtim.tv_nsec==42);
         close(fd); md_fs_mounts_close(&fs); md_inode_store_close(fs.store);
-        assert(descriptors()==before); _exit(0);
+        assert(md_test_open_fds()==before); _exit(0);
     }
     int status;
     /* EVENT_WAIT: isolated timestamp policy completes; the runner bounds failure. */
@@ -533,68 +546,11 @@ static void native_attributes(const char *base) {
     puts("PASS host bind attributes: filtered size, exact buffer, path/FD parity and untouched host labels");
     native_timestamps(base,host,store);
 }
-int main(int argc, char **argv) {
-    if (argc==3 && !strcmp(argv[1],"--mount-lifetimes")) {
-        assert(!mkdir(argv[2],0700));
-        test_mount_publication(argv[2]);
-        test_mount_copy(argv[2]);
-        return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--mount-transport")) {
-        assert(!mkdir(argv[2],0700)); test_fs_mount_transport(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--data-reopen")) {
-        assert(!mkdir(argv[2],0700)); test_fs_data_reopen(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--fs-anchor")) {
-        assert(!mkdir(argv[2],0700)); test_fs_anchor(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--fs-control")) {
-        assert(!mkdir(argv[2],0700)); test_fs_control(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--provider-tables")) {
-        assert(!mkdir(argv[2],0700)); provider_mount_tables(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--native-attributes")) {
-        assert(!mkdir(argv[2],0700)); native_attributes(argv[2]); return 0;
-    }
-    int transient=test_transient_store_child(argc,argv);
-    if (transient>=0) return transient;
-    if (argc==3 && !strcmp(argv[1],"--transient-store")) {
-        assert(!mkdir(argv[2],0700)); test_transient_store(argv[2]); test_inode_view(argv[2]); test_fs_context(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--mount-storage")) {
-        assert(!mkdir(argv[2],0700)); test_mount_storage(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--path-walk")) {
-        assert(!mkdir(argv[2],0700)); test_path_walk(argv[2]); return 0;
-    }
-    setvbuf(stdout,NULL,_IONBF,0);
-    int child=test_mount_policy_child(argc,argv);
-    if (child>=0) return child;
-    child=test_mount_graph_child(argc,argv);
-    if (child>=0) return child;
-    child=test_inode_custody_child(argc,argv);
-    if (child>=0) return child;
-    child=test_origin_transfer_child(argc,argv);
-    if (child>=0) return child;
-    if (argc==3 && !strcmp(argv[1],"--origin-transfer")) {
-        assert(!mkdir(argv[2],0700)); test_origin_transfer(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--inode-custody")) {
-        assert(!mkdir(argv[2],0700)); test_inode_custody(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--mount-graph")) {
-        assert(!mkdir(argv[2],0700)); test_mount_graph(argv[2]); return 0;
-    }
-    if (argc==3 && !strcmp(argv[1],"--mount-policy")) {
-        assert(!mkdir(argv[2],0700)); test_mount_policy(argv[2]); return 0;
-    }
-    assert(argc == 2 && argv[1][0] == '/'); assert(!mkdir(argv[1], 0700));
-    char path[4096], host[4096], readonly[4096], store[4096];
-    assert(test_format(host, sizeof(host), "%s/host", argv[1]) < (int)sizeof(host));
-    assert(test_format(readonly, sizeof(readonly), "%s/readonly", argv[1]) < (int)sizeof(readonly));
-    assert(test_format(store, sizeof(store), "%s/store", argv[1]) < (int)sizeof(store));
+static void native_attachments(const char *base) {
+    char path[PATH_MAX],host[PATH_MAX],readonly[PATH_MAX],store[PATH_MAX];
+    test_format(host,sizeof(host),"%s/host",base);
+    test_format(readonly,sizeof(readonly),"%s/readonly",base);
+    test_format(store,sizeof(store),"%s/store",base);
     assert(!mkdir(host, 0700) && !mkdir(readonly, 0700));
     struct md_inode_store *s = NULL; assert(!md_inode_store_open(store, 1, &s));
     assert(!md_inode_mkdir(s, -1, "/volume", 0700));
@@ -637,8 +593,11 @@ int main(int argc, char **argv) {
             struct md_fs_result metadata;
             md_fs_execute(&fs,&query,&metadata,NULL);
             assert(!metadata.error && S_ISREG(metadata.info.mode) && !metadata.info.links);
+            query.operation=MD_FS_WATCH_CONTAINS;
+            md_fs_execute(&fs,&query,&metadata,NULL);
+            assert(!metadata.error && !metadata.position && metadata.fd==-1);
             assert(write(temporary.fd,"temporary",9)==9);
-            assert(fcntl(temporary.fd,F_GETFD)&FD_CLOEXEC);
+            assert(fcntl(temporary.fd,F_GETFD)==FD_CLOEXEC);
             close(temporary.fd);
             md_fs_anchor_release(origin);
         }
@@ -695,7 +654,7 @@ int main(int argc, char **argv) {
     /* Establish the mount object's ordinary cache entry before lease counts. */
     int ro_directory=opened(&fs,"/readonly",O_PATH|O_DIRECTORY); close(ro_directory);
     unsigned metadata_ops[]={MD_FS_CHMOD,MD_FS_CHOWN,MD_FS_UTIMENS};
-    unsigned before_metadata=descriptors();
+    unsigned before_metadata=md_test_open_fds();
     for (unsigned i=0;i<sizeof(metadata_ops)/sizeof(*metadata_ops);++i) {
         struct md_fs_request metadata={.operation=metadata_ops[i],.directory={-1,-1},
             .path={"/volume/file",NULL},.mode=0640,
@@ -703,7 +662,7 @@ int main(int argc, char **argv) {
         md_fs_execute(&fs,&metadata,&result,NULL); assert(!result.error && result.fd==-1);
         metadata.path[0]="/readonly/file";
         md_fs_execute(&fs,&metadata,&result,NULL); assert(result.error==-EROFS && result.fd==-1);
-        assert(descriptors()==before_metadata);
+        assert(md_test_open_fds()==before_metadata);
     }
     assert(!fstat(fd,&st) && (st.st_mode&0777)==0640 && st.st_mtim.tv_nsec==42);
     struct md_fs_statfs by_path;
@@ -711,7 +670,7 @@ int main(int argc, char **argv) {
     result=call(&fs,MD_FS_STATFS,-1,"/readonly/file",0,0,&by_path,sizeof(by_path));
     assert(!result.error && result.fd==-1 && result.size==sizeof(by_path) && !fstatfs(ro,&by_fd));
     assert(by_path.type==(uint64_t)by_fd.f_type && by_path.block_size==(uint64_t)by_fd.f_bsize);
-    assert(descriptors()==before_metadata);
+    assert(md_test_open_fds()==before_metadata);
     for (unsigned iteration=0;iteration<16;++iteration)
       for (unsigned kind=MD_FS_TASK_CHDIR;kind<=MD_FS_TASK_TRUNCATE;++kind) {
         for (unsigned ro_target=0;ro_target<2;++ro_target) {
@@ -729,7 +688,7 @@ int main(int argc, char **argv) {
                 assert(!fstat(result.fd,&st) && (kind==MD_FS_TASK_CHDIR ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)));
                 assert(!close(result.fd)); md_fs_anchor_release(origin);
             }
-            assert(descriptors()==before_metadata);
+            assert(md_test_open_fds()==before_metadata);
         }
     }
     struct md_fs_request permission={.operation=MD_FS_XATTR_OBJECT,.directory={ro,-1},
@@ -752,7 +711,7 @@ int main(int argc, char **argv) {
         md_fs_execute(&fs,&attr,&result,&output); assert(result.error==-EROFS && result.fd==-1);
         attr.mode=MD_FS_XATTR_SET; attr.capacity=attr.value_size=5; attr.value="value";
         md_fs_execute(&fs,&attr,&result,&output); assert(result.error==-EROFS && result.fd==-1);
-        assert(descriptors()==before_metadata);
+        assert(md_test_open_fds()==before_metadata);
     }
     result = call(&fs, MD_FS_REOPEN, ro, NULL, O_PATH | O_CLOEXEC, 1, NULL, 0); assert(result.error == -EROFS);
     assert(!unlink(path));
@@ -835,25 +794,63 @@ int main(int argc, char **argv) {
     puts("PASS native attachments, cross-boundary symlinks/dirfds, readonly retained FDs, mount identity and directory publication");
     puts("PASS host-boundary symlinks, guest shared memory, resolution constraints and guest mount tables");
     puts("PASS scoped roots, retained attachments and filtered mount tables");
-    nested_mounts(argv[1]);
-    provider_mount_tables(argv[1]);
-    test_path_walk(argv[1]);
-    task_mount_views(argv[1]);
-    native_attributes(argv[1]);
-    test_mount_copy(argv[1]);
-    test_network_resolver(argv[1]);
-    test_host_identity(argv[1]);
-    test_fs_control(argv[1]);
-    test_mount_storage(argv[1]);
-    test_transient_store(argv[1]);
-    test_fs_context(argv[1]);
-    test_inode_view(argv[1]);
-    test_fs_anchor(argv[1]);
-    test_user_namespace_fs(argv[1]);
-    test_mount_alias(argv[1]);
-    test_mount_policy(argv[1]);
-    test_mount_graph(argv[1]);
-    test_inode_custody(argv[1]);
-    test_origin_transfer(argv[1]);
+}
+
+int main(int argc,char **argv) {
+    setvbuf(stdout,NULL,_IONBF,0);
+    static int (*const children[])(int,char **)={test_transient_store_child,test_mount_policy_child,
+        test_mount_graph_child,test_inode_custody_child,test_origin_transfer_child};
+    for (unsigned i=0;i<sizeof(children)/sizeof(*children);++i) {
+        int result=children[i](argc,argv);
+        if (result>=0) return result;
+    }
+    /* Every fixture owns a fresh root in both the aggregate and focused
+     * runs. Subcases already exercised by their parent run separately only
+     * when selected explicitly. */
+    static const struct {
+        const char *option;
+        void (*run)(const char *);
+        int focused_only;
+    } cases[]={
+        {NULL,native_attachments,0},
+        {NULL,nested_mounts,0},
+        {"--provider-tables",provider_mount_tables,0},
+        {"--path-walk",test_path_walk,0},
+        {NULL,task_mount_views,0},
+        {"--native-attributes",native_attributes,0},
+        {"--mount-lifetimes",test_mount_publication,1},
+        {"--mount-lifetimes",test_mount_copy,0},
+        {"--network-resolver",test_network_resolver,0},
+        {NULL,test_host_identity,0},
+        {"--fs-control",test_fs_control,0},
+        {"--mount-storage",test_mount_storage,0},
+        {"--mount-graph-stores",test_mount_graph_stores,1},
+        {"--mount-table-policy",test_mount_table_policy,1},
+        {"--transient-store",test_transient_store,0},
+        {"--transient-store",test_fs_context,0},
+        {"--transient-store",test_inode_view,0},
+        {"--mount-transport",test_fs_mount_transport,1},
+        {"--data-reopen",test_fs_data_reopen,1},
+        {"--fs-anchor",test_fs_anchor,0},
+        {NULL,test_user_namespace_fs,0},
+        {NULL,test_mount_alias,0},
+        {"--mount-policy",test_mount_policy,0},
+        {"--mount-graph",test_mount_graph,0},
+        {"--inode-custody",test_inode_custody,0},
+        {"--origin-transfer",test_origin_transfer,0},
+    };
+    assert(argc==2 || argc==3);
+    const char *root=argv[argc-1];
+    assert(root[0]=='/' && !mkdir(root,0700));
+    unsigned ran=0;
+    for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        if (argc==3 ? !cases[i].option || strcmp(cases[i].option,argv[1]) : cases[i].focused_only) continue;
+        char path[PATH_MAX];
+        test_format(path,sizeof(path),"%s/%u",root,i);
+        assert(!mkdir(path,0700));
+        cases[i].run(path);
+        ++ran;
+    }
+    assert(ran);
     return 0;
 }

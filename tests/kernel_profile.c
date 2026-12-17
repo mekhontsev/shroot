@@ -296,20 +296,23 @@ int md_test_kernel_profile_install(int profile) {
     return 0;
 }
 
-int md_test_kernel_profile_prepare(int argc,char **argv) {
+int md_test_kernel_profile_prepare(int argc,char **argv,int default_profile) {
     const char *value=getenv("SHROOT_TEST_KERNEL_PROFILE");
-    int profile=value ? -EINVAL : 0;
-    for (unsigned i=0;value && i<COUNT(ceilings);++i)
-        if (!strcmp(value,ceilings[i].name)) profile=ceilings[i].flag;
-    unsetenv("SHROOT_TEST_KERNEL_PROFILE");
-    if (profile<0) {
-        fputs("Unknown test kernel profile\n",stderr); exit(125);
-    }
     const char *capture=getenv("SHROOT_TEST_CAPTURE_FALLBACK");
+    int profile=capture ? 0 : default_profile;
+    if (value) {
+        profile=!strcmp(value,"native") ? 0 : -EINVAL;
+        for (unsigned i=0;i<COUNT(ceilings);++i)
+            if (!strcmp(value,ceilings[i].name)) { profile=ceilings[i].flag; break; }
+        if (profile<0) {
+            fputs("Unknown test kernel profile\n",stderr); exit(125);
+        }
+    }
     if (capture && strcmp(capture,"1")) {
         fputs("Unknown test capture profile\n",stderr); exit(125);
     }
     if (capture) profile|=MD_TEST_PROFILE_CAPTURE;
+    unsetenv("SHROOT_TEST_KERNEL_PROFILE");
     unsetenv("SHROOT_TEST_CAPTURE_FALLBACK");
     if (argc==2 && !strcmp(argv[1],"--test-kernel-profile")) {
         int error=profile ? md_test_kernel_profile_install(profile) : -EINVAL;

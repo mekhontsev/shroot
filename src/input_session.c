@@ -124,17 +124,17 @@ static int publish_nodes(struct md_input_session *s,unsigned slot,const struct m
     }
     snprintf(path,sizeof(path),"%s/name",base); if ((error=text_file(sys,path,"%s\n",d->name))) return error;
     snprintf(path,sizeof(path),"%s/phys",base);
-    if ((error=backend ? text_file(sys,path,"%s\n",backend->physical_path) : text_file(sys,path,"shroot/gamepad%u\n",slot))) return error;
+    char physical[MD_INPUT_PHYSICAL_PATH];
+    if ((error=text_file(sys,path,"%s\n",md_input_physical_path(slot,backend,physical)))) return error;
     snprintf(path,sizeof(path),"%s/uniq",base); if ((error=text_file(sys,path,"\n"))) return error;
     snprintf(path,sizeof(path),"%s/subsystem",base); if ((error=link_file(sys,"../../../../class/input",path))) return error;
     snprintf(path,sizeof(path),"%s/uevent",base);
     if ((error=text_file(sys,path,"PRODUCT=%x/%x/%x/%x\nNAME=\"%s\"\n",d->id.bustype,d->id.vendor,d->id.product,d->id.version,d->name))) return error;
-    uint8_t ev[8]={0},ff[16]={0},zero[8]={0};
-    ev[0]=(1U<<EV_SYN)|(1U<<EV_KEY)|(1U<<EV_ABS);
-    if (d->rumble) { ev[EV_FF/8]|=1U<<(EV_FF%8); ff[FF_RUMBLE/8]|=1U<<(FF_RUMBLE%8); ff[FF_GAIN/8]|=1U<<(FF_GAIN%8); }
+    struct md_input_capabilities features=md_input_capabilities(d);
+    const uint8_t zero[8]={0};
     struct { const char *name; const uint8_t *bits; size_t size; } caps[]={
-        {"ev",ev,sizeof(ev)},{"key",d->keys,sizeof(d->keys)},{"abs",d->axes,sizeof(d->axes)},
-        {"ff",ff,sizeof(ff)},{"rel",zero,sizeof(zero)},{"msc",zero,sizeof(zero)},
+        {"ev",features.events,sizeof(features.events)},{"key",d->keys,sizeof(d->keys)},{"abs",d->axes,sizeof(d->axes)},
+        {"ff",features.feedback,sizeof(features.feedback)},{"rel",zero,sizeof(zero)},{"msc",zero,sizeof(zero)},
         {"led",zero,sizeof(zero)},{"snd",zero,sizeof(zero)},{"sw",zero,sizeof(zero)}};
     for (unsigned i=0;i<sizeof(caps)/sizeof(*caps);++i) {
         char bits[256]={0}; bitmap(caps[i].bits,caps[i].size,bits,sizeof(bits));
@@ -167,20 +167,20 @@ static int publish_nodes(struct md_input_session *s,unsigned slot,const struct m
     for (unsigned j=0;j<2;++j) if ((error=emit(s,slot,j,"add"))) return error;
     return 0;
 }
-static void unpublish(struct md_input_session *s,unsigned slot) {
-    md_input_remove(s->bus,slot);
+static void retire_nodes(struct md_input_session *s,unsigned slot,int notify) {
     int sys=md_provider_tree_root(s->sys),udev=md_provider_tree_root(s->udev);
+    unsigned removed=0;
     char base[128],path[256]; snprintf(base,sizeof(base),"devices/virtual/input/input%u",slot);
     for (unsigned j=0;j<2;++j) {
         char node[32]; snprintf(node,sizeof(node),"%s%u",j ? "js" : "event",slot);
-        snprintf(path,sizeof(path),"input/%s",node); int removed=md_device_tree_remove(s->dev,path);
+        snprintf(path,sizeof(path),"input/%s",node);
+        if (md_device_tree_remove(s->dev,path)>0) removed|=1U<<j;
         snprintf(path,sizeof(path),"class/input/%s",node); unlinkat(sys,path,0);
         snprintf(path,sizeof(path),"dev/char/13:%u",md_input_minor(slot,(int)j)); unlinkat(sys,path,0);
         snprintf(path,sizeof(path),"data/c13:%u",md_input_minor(slot,(int)j)); unlinkat(udev,path,0);
         const char *files[]={"dev","uevent","device","subsystem"};
         for (unsigned i=0;i<4;++i) { snprintf(path,sizeof(path),"%s/%s/%s",base,node,files[i]); unlinkat(sys,path,0); }
         snprintf(path,sizeof(path),"%s/%s",base,node); unlinkat(sys,path,AT_REMOVEDIR);
-        if (removed>0) emit(s,slot,j,"remove");
     }
     const char *files[]={"id/bustype","id/vendor","id/product","id/version","name","phys","uniq","uevent","properties","subsystem",
         "capabilities/ev","capabilities/key","capabilities/abs","capabilities/ff","capabilities/rel",
@@ -190,16 +190,25 @@ static void unpublish(struct md_input_session *s,unsigned slot) {
     snprintf(path,sizeof(path),"%s/capabilities",base); unlinkat(sys,path,AT_REMOVEDIR);
     unlinkat(sys,base,AT_REMOVEDIR);
     snprintf(path,sizeof(path),"class/input/input%u",slot); unlinkat(sys,path,0);
+    /* A reader awakened by the first remove must see the whole device gone,
+     * including the sibling node and the parent input directory. */
+    if (notify) for (unsigned j=0;j<2;++j) if (removed&(1U<<j)) emit(s,slot,j,"remove");
+}
+static void unpublish(void *context,unsigned slot) {
+    struct md_input_session *s=context;
+    if (!md_input_remove(s->bus,slot)) retire_nodes(s,slot,1);
 }
 static int publish(void *context,unsigned slot,const struct md_input_description *d,const struct md_input_backend *backend) {
     struct md_input_session *s=context;
     int error=md_input_add_backend(s->bus,slot,d,backend);
     if (error) return error;
     error=publish_nodes(s,slot,d,backend);
-    if (error) unpublish(s,slot);
+    if (error) {
+        md_input_remove(s->bus,slot);
+        retire_nodes(s,slot,0);
+    }
     return error;
 }
-static void remove_virtual(void *context,unsigned slot) { unpublish(context,slot); }
 static int packet(struct md_input_session *s,const struct header *h,const unsigned char *payload,int *ready) {
     if (h->magic!=MAGIC || h->version!=VERSION || h->slot>=MD_INPUT_PHYSICAL) return -EPROTO;
     switch (h->type) {
@@ -208,7 +217,7 @@ static int packet(struct md_input_session *s,const struct header *h,const unsign
         struct md_input_description d; memcpy(&d,payload,sizeof(d)); return publish(s,h->slot,&d,NULL);
     }
     case REMOVE: if (h->size) return -EPROTO; unpublish(s,h->slot); return 0;
-    case NEUTRAL: if (h->size) return -EPROTO; md_input_neutralize(s->bus); return 0;
+    case NEUTRAL: if (h->size) return -EPROTO; md_input_neutralize_physical(s->bus); return 0;
     case READY: if (h->size || *ready) return -EPROTO; *ready=1; md_event_signal(s->ready); return 0;
     case FRAME: {
         if (!*ready || h->size%8 || h->size/8>MD_INPUT_QUEUE-1) return -EPROTO;
@@ -222,6 +231,15 @@ static int packet(struct md_input_session *s,const struct header *h,const unsign
     }
     default: return -EPROTO;
     }
+}
+static void disconnect_input(struct md_input_session *s) {
+    md_uinput_stop(s->uinput);
+    uint64_t removed=md_input_disconnect(s->bus);
+    while (removed) {
+        retire_nodes(s,(unsigned)__builtin_ctzll(removed),1);
+        removed&=removed-1;
+    }
+    if (s->socket>=0) close(s->socket);
 }
 static void *transport(void *context) {
     struct md_input_session *s=context;
@@ -257,8 +275,7 @@ static void *transport(void *context) {
             used=0; goal=sizeof(h);
         }
     }
-    md_uinput_stop(s->uinput);
-    md_input_disconnect(s->bus);
+    disconnect_input(s);
     if (!ready && !error) error=-ENOTCONN;
     atomic_store(&s->error,error); md_event_signal(s->ready); return NULL;
 }
@@ -295,7 +312,7 @@ int md_input_session_start(struct md_filesystem *fs,const struct md_input_launch
     for (unsigned i=0;i<sizeof(dirs)/sizeof(*dirs) && !error;++i)
         error=directory(md_provider_tree_root(s->sys),dirs[i]);
     if (error) goto failed;
-    struct md_uinput_publisher publisher={.context=s,.add=publish,.remove=remove_virtual};
+    struct md_uinput_publisher publisher={.context=s,.add=publish,.remove=unpublish};
     error=md_uinput_new(s->bus,launch->wake_fd,&publisher,&s->uinput);
     struct md_control_file uinput={0};
     if (!error) error=md_uinput_node(s->uinput,&uinput);
@@ -333,13 +350,11 @@ void md_input_session_stop(struct md_input_session *s) {
     atomic_store(&s->stopping,1);
     if (s->wake>=0) md_event_signal(s->wake);
     if (s->started) pthread_join(s->thread,NULL);
-    md_uinput_stop(s->uinput);
-    md_input_disconnect(s->bus);
+    else disconnect_input(s);
     md_provider_tree_release(s->dev); md_provider_tree_release(s->sys); md_provider_tree_release(s->udev);
     md_uinput_release(s->uinput);
     md_input_bus_release(s->bus);
     md_device_events_release(s->events);
-    if (s->socket>=0) close(s->socket);
     if (s->wake>=0) close(s->wake);
     if (s->ready>=0) close(s->ready);
     pthread_mutex_destroy(&s->lock); free(s);

@@ -1,9 +1,11 @@
 #include "fd_origins.h"
+#include "fd_numbers.h"
 #include "fd_range.h"
 #include "fd_channel.h"
 #include "fd_selector.h"
 #include "fd_view.h"
 #include "descriptor_inode.h"
+#include "host_open.h"
 #include "operation_result.h"
 #include "task_descriptor.h"
 #include <errno.h>
@@ -14,7 +16,6 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -149,8 +150,10 @@ long md_fd_closed_next(struct md_fd_closed *closed,const struct md_control_actor
 struct md_fd_origins *md_fd_origins_new(void) {
     struct md_fd_origins *t=calloc(1,sizeof(*t));
     if (!t) return NULL;
-    if (pthread_mutex_init(&t->lock,NULL)) { free(t); return NULL; }
-    if (md_resource_queue_init(&t->order)) { pthread_mutex_destroy(&t->lock); free(t); return NULL; }
+    int error=pthread_mutex_init(&t->lock,NULL);
+    if (error) { free(t); errno=error; return NULL; }
+    error=md_resource_queue_init(&t->order);
+    if (error) { pthread_mutex_destroy(&t->lock); free(t); errno=-error; return NULL; }
     atomic_init(&t->refs,1); atomic_init(&t->loans,0); t->owners=1; t->generation=1;
     return t;
 }
@@ -412,8 +415,12 @@ void md_fd_marks_finish(const struct md_fd_order *turn,int commit) {
     }
     pthread_mutex_unlock(&t->lock);
 }
+static int ensure_buckets(struct md_fd_origins *t) {
+    if (!t->buckets) t->buckets=calloc(BUCKETS,sizeof(*t->buckets));
+    return !!t->buckets;
+}
 struct md_fd_origins *md_fd_origins_fork(struct md_fd_origins *t, int shared) {
-    if (!t) return NULL;
+    if (!t) { errno=EINVAL; return NULL; }
     if (shared) { ++t->owners; return md_fd_origins_pin(t); }
     struct md_fd_origins *copy=md_fd_origins_new();
     if (!copy) return NULL;
@@ -421,8 +428,7 @@ struct md_fd_origins *md_fd_origins_fork(struct md_fd_origins *t, int shared) {
     pthread_mutex_lock(&t->lock);
     if (t->buckets) for (unsigned i=0;i<BUCKETS && !error;++i) {
         for (struct md_fd_origin_entry *p=t->buckets[i];p;p=p->next) {
-            if (!copy->buckets) copy->buckets=calloc(BUCKETS,sizeof(*copy->buckets));
-            struct md_fd_origin_entry *entry=copy->buckets ? malloc(sizeof(*entry)) : NULL;
+            struct md_fd_origin_entry *entry=ensure_buckets(copy) ? malloc(sizeof(*entry)) : NULL;
             if (!entry) { error=-ENOMEM; break; }
             *entry=*p; entry->object=md_fd_object_retain(p->object);
             entry->channel=md_fd_channel_retain(p->channel);
@@ -435,7 +441,7 @@ struct md_fd_origins *md_fd_origins_fork(struct md_fd_origins *t, int shared) {
         }
     }
     pthread_mutex_unlock(&t->lock);
-    if (error) { md_fd_origins_release(copy); return NULL; }
+    if (error) { md_fd_origins_release(copy); errno=-error; return NULL; }
     return copy;
 }
 struct md_fd_origins *md_fd_origins_unshare_prepare(struct md_fd_origins *t) {
@@ -528,21 +534,18 @@ int md_fd_origins_validate(const struct md_fd_order *turn,uint64_t generation) {
     int error=t->generation==UINT64_MAX ? -EOVERFLOW : t->generation!=generation ? -EAGAIN : 0;
     pthread_mutex_unlock(&t->lock); return error;
 }
-static int describe_locked(struct md_fd_origins *t,int fd,struct md_fd_native *out) {
-    struct md_fd_origin_entry *e=t->buckets ? *slot(t,fd) : NULL;
-    int known=e && e->object && !e->uncertain && !e->loan && !e->channel && !e->native_io;
-    if (known) {
-        struct md_fs_anchor *origin=md_fs_anchor_from_object(e->object);
-        if (origin && (md_fs_anchor_object(origin)!=e->object || md_fd_object_selectors(e->object))) origin=NULL;
-        *out=(struct md_fd_native){.kind=origin ? md_fs_anchor_kind(origin) : 0,.flags=e->flags,.origin=origin};
-    }
-    return known;
+static int describe_entry(const struct md_fd_origin_entry *e,struct md_fd_native *out) {
+    if (!e || !e->object || e->uncertain || e->loan || e->channel || e->native_io) return 0;
+    struct md_fs_anchor *origin=md_fs_anchor_direct(e->object);
+    if (origin && md_fd_object_selectors(e->object)) origin=NULL;
+    *out=(struct md_fd_native){.kind=md_fs_anchor_kind(origin),.flags=e->flags,.origin=origin};
+    return 1;
 }
 int md_fd_origins_describe(const struct md_fd_order *turn,int fd,struct md_fd_native *out) {
     if (!turn || !turn->table || !out || fd<0 || md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING) return 0;
     struct md_fd_origins *t=turn->table;
     pthread_mutex_lock(&t->lock);
-    int known=describe_locked(t,fd,out);
+    int known=describe_entry(existing(t,fd),out);
     pthread_mutex_unlock(&t->lock); return known;
 }
 int md_fd_origins_matches_native(struct md_fd_origins *t,int fd,const struct md_fs_anchor *origin) {
@@ -552,7 +555,7 @@ int md_fd_origins_matches_native(struct md_fd_origins *t,int fd,const struct md_
     /* Only a pin held since the observation excludes inode reuse. A new
      * annotation can establish its own identity, not continuity with a
      * pinless predecessor. Dup and fork retain the exact annotation. */
-    int match=describe_locked(t,fd,&slot) && (slot.origin==origin
+    int match=describe_entry(existing(t,fd),&slot) && (slot.origin==origin
         || (md_fs_anchor_fd(origin)>=0 && md_fs_anchor_same(slot.origin,origin)));
     pthread_mutex_unlock(&t->lock); return match;
 }
@@ -562,40 +565,29 @@ int md_fd_origins_native(const struct md_fd_order *turn,int fd,struct md_fd_nati
     if (out) *out=slot;
     return 1;
 }
-int md_fd_origins_native_regular(const struct md_fd_order *turn,int fd) {
-    struct md_fd_native native;
-    return md_fd_origins_native(turn,fd,&native) && native.kind==S_IFREG;
-}
-int md_fd_origins_native_io(const struct md_fd_order *turn,int fd) {
-    if (md_fd_origins_native_regular(turn,fd)) return 1;
-    if (!turn || !turn->table || fd<0 || md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING) return 0;
-    struct md_fd_origins *t=turn->table;
-    pthread_mutex_lock(&t->lock);
-    struct md_fd_origin_entry *e=t->buckets ? *slot(t,fd) : NULL;
+static int native_data(const struct md_fd_origin_entry *e) {
+    if (e->native_io) return e->native_io>0;
     /* Anonymous-pipe ownership supplies metadata only. Byte transfer, EOF,
      * blocking and restart semantics belong entirely to its native OFD. */
-    int native=e && !e->uncertain && !e->loan && !e->channel
-        && (e->native_io>0 || md_descriptor_inode_is(e->object));
-    pthread_mutex_unlock(&t->lock);
-    return native;
+    struct md_fd_native slot;
+    return describe_entry(e,&slot) && (slot.kind==S_IFREG || md_descriptor_inode_is(e->object));
 }
-int md_fd_origins_native_anonymous_io(const struct md_fd_order *turn,pid_t actor,int fd) {
+int md_fd_origins_native_io(const struct md_fd_order *turn,pid_t actor,int fd) {
     if (fd<0 || !md_fd_origins_exclusive(turn)) return 0;
     struct md_fd_origins *t=turn->table;
     pthread_mutex_lock(&t->lock);
-    struct md_fd_origin_entry *e=t->buckets ? *slot(t,fd) : NULL;
-    int found=!!e,native=e && e->native_io>0;
+    struct md_fd_origin_entry *e=existing(t,fd);
+    int found=!!e,native=e && native_data(e);
     pthread_mutex_unlock(&t->lock);
-    if (found) return native;
+    if (found || actor<=0) return native;
     /* The sole owner is stopped for both observations. Opening even an
      * O_PATH pin here can emit inotify events on an ordinary file. */
     struct stat st;
     if (md_task_descriptor_stat(actor,fd,&st)) return 0;
-    native=0;
     if (!(st.st_mode&S_IFMT)) {
         char path[64],name[32];
         static const char prefix[]="anon_inode:";
-        snprintf(path,sizeof(path),"/proc/%d/fd/%d",actor,fd);
+        md_descriptor_path(path,actor,fd);
         ssize_t size=readlink(path,name,sizeof(name));
         native=size>=(ssize_t)sizeof(prefix)-1 && !memcmp(name,prefix,sizeof(prefix)-1);
     }
@@ -603,10 +595,10 @@ int md_fd_origins_native_anonymous_io(const struct md_fd_order *turn,pid_t actor
     if (!e) return native;
     e->fd=fd; e->native_io=native ? 1 : -1;
     pthread_mutex_lock(&t->lock);
-    if (!t->buckets) t->buckets=calloc(BUCKETS,sizeof(*t->buckets));
-    if (t->buckets && !*slot(t,fd)) {
+    if (ensure_buckets(t)) {
         struct md_fd_origin_entry **p=slot(t,fd);
-        entry_link(t,e); e->next=*p; *p=e; e=NULL;
+        if (!*p) { entry_link(t,e); *p=e; e=NULL; }
+        else native=native_data(*p);
     }
     pthread_mutex_unlock(&t->lock);
     free(e);
@@ -725,22 +717,35 @@ int md_fd_origins_aliases(const struct md_fd_order *turn,const struct md_fd_obje
     if (!turn || !turn->table || !object || !count || (capacity && !numbers)) return -EINVAL;
     if (md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING) return -EBUSY;
     struct md_fd_origins *t=turn->table;
-    unsigned found=0; int error=0;
+    unsigned found=0;
+    int number=-1;
     pthread_mutex_lock(&t->lock);
     if (t->buckets) for (unsigned i=0;i<BUCKETS;++i)
         for (struct md_fd_origin_entry *e=t->buckets[i];e;e=e->next) if (e->object==object) {
-            if (e->uncertain) error=-ESTALE;
+            if (e->uncertain) { pthread_mutex_unlock(&t->lock); return -ESTALE; }
+            number=e->fd;
             ++found;
         }
-    if (!error && numbers && found>capacity) error=-ENOSPC;
-    if (!error && numbers) {
+    *count=found;
+    int error=numbers && found>capacity ? -ENOSPC : 0;
+    if (!error && numbers && found==1) *numbers=number;
+    if (!error && numbers && found>1) {
         unsigned n=0;
-        if (t->buckets) for (unsigned i=0;i<BUCKETS;++i)
+        for (unsigned i=0;i<BUCKETS;++i)
             for (struct md_fd_origin_entry *e=t->buckets[i];e;e=e->next)
                 if (e->object==object) numbers[n++]=e->fd;
     }
-    if (error!=-ESTALE) *count=found;
     pthread_mutex_unlock(&t->lock); return error;
+}
+static struct md_fd_origin_entry *prepare_entry(struct md_fd_origins *t,unsigned flags) {
+    struct md_fd_origin_entry *entry=calloc(1,sizeof(*entry));
+    if (!entry) return NULL;
+    pthread_mutex_lock(&t->lock);
+    int ready=ensure_buckets(t);
+    pthread_mutex_unlock(&t->lock);
+    if (!ready) { free(entry); return NULL; }
+    entry->flags=flags;
+    return entry;
 }
 static int prepare(struct md_fd_origins *t, struct md_fd_object *origin, struct md_fd_channel *channel, unsigned flags,
         struct md_fd_origin_update *out) {
@@ -748,14 +753,9 @@ static int prepare(struct md_fd_origins *t, struct md_fd_object *origin, struct 
     if (!t || (flags & ~FD_CLOEXEC)) return -EINVAL;
     struct md_fd_origin_entry *entry=NULL;
     if (origin || channel) {
-        entry=calloc(1,sizeof(*entry));
+        entry=prepare_entry(t,flags);
         if (!entry) return -ENOMEM;
-        pthread_mutex_lock(&t->lock);
-        if (!t->buckets) t->buckets=calloc(BUCKETS,sizeof(*t->buckets));
-        int ready=!!t->buckets;
-        pthread_mutex_unlock(&t->lock);
-        if (!ready) { free(entry); return -ENOMEM; }
-        entry->object=md_fd_object_retain(origin); entry->flags=flags;
+        entry->object=md_fd_object_retain(origin);
         entry->channel=md_fd_channel_retain(channel);
     }
     out->table=md_fd_origins_pin(t); out->entry=entry; return 0;
@@ -773,19 +773,17 @@ int md_fd_origins_prepare_channel(struct md_fd_origins *t, struct md_fd_channel 
     if (!channel) { *out=(struct md_fd_origin_update){0}; return -EINVAL; }
     return prepare(t,NULL,channel,flags,out);
 }
+int md_fd_origins_reserve_slot(struct md_fd_origin_update *update,unsigned flags) {
+    if (!update || !update->table || update->entry || (flags&~FD_CLOEXEC)) return -EINVAL;
+    update->entry=prepare_entry(update->table,flags);
+    return update->entry ? 0 : -ENOMEM;
+}
 static int prepare_loan(struct md_fd_origin_update *update,struct md_fd_loan *loan,int temporary) {
     if (!update || !loan || update->table!=loan->home
             || !atomic_load_explicit(&loan->active,memory_order_acquire)) return -EINVAL;
     if (temporary && !update->entry) {
-        struct md_fd_origin_entry *entry=calloc(1,sizeof(*entry));
-        if (!entry) return -ENOMEM;
-        struct md_fd_origins *table=update->table;
-        pthread_mutex_lock(&table->lock);
-        if (!table->buckets) table->buckets=calloc(BUCKETS,sizeof(*table->buckets));
-        int ready=!!table->buckets;
-        pthread_mutex_unlock(&table->lock);
-        if (!ready) { free(entry); return -ENOMEM; }
-        entry->flags=FD_CLOEXEC; update->entry=entry;
+        int error=md_fd_origins_reserve_slot(update,FD_CLOEXEC);
+        if (error) return error;
     }
     if (!update->entry || update->entry->loan
             || (temporary && !(update->entry->flags&FD_CLOEXEC))) return -EINVAL;
@@ -805,6 +803,9 @@ void md_fd_origins_release_custody(struct md_fd_origin_update *update) {
     if (!update || !update->entry || !update->entry->loan) return;
     md_fd_loan_release(update->entry->loan->owner);
     free(update->entry->loan); update->entry->loan=NULL;
+    if (!update->entry->object && !update->entry->channel) {
+        free(update->entry); update->entry=NULL;
+    }
 }
 int md_fd_origins_has_loans(struct md_fd_origins *t) {
     return t && atomic_load_explicit(&t->loans,memory_order_acquire)!=0;
@@ -1013,10 +1014,7 @@ int md_fd_origins_finish_batch(struct md_fd_origin_update *updates, unsigned cou
     struct md_fd_origins *t=updates[0].table;
     if (!t) return -EINVAL;
     for (unsigned i=0;i<count;++i) if (updates[i].table!=t) return -EINVAL;
-    for (unsigned i=0;i<received;++i) {
-        if (fds[i]<0) return -EPROTO;
-        for (unsigned j=0;j<i;++j) if (fds[i]==fds[j]) return -EPROTO;
-    }
+    if (!md_fd_numbers_distinct(fds,received)) return -EPROTO;
     struct md_fd_origin_entry *retired=NULL;
     pthread_mutex_lock(&t->lock);
     for (unsigned i=0;i<count;++i) {
@@ -1154,6 +1152,10 @@ int md_fd_order_cancel(struct md_fd_order *op) {
 }
 int md_fd_order_complete(struct md_fd_order *op) {
     return retired(op,md_resource_order_complete(op ? &op->order : NULL));
+}
+int md_fd_order_release(struct md_fd_order *op) {
+    if (!op) return -EINVAL;
+    return op->table ? retired(op,md_resource_order_release(&op->order)) : 0;
 }
 int md_fd_close_ticket_detach(struct md_fd_close_ticket *binding) {
     if (!binding->table) return 0;

@@ -3,6 +3,7 @@
 #include "network_filter.h"
 #include "network_internal.h"
 
+enum { MD_NETWORK_FLOW_STEPS=16 };
 struct md_network_flow_step {
     uint64_t space;
     unsigned hook, bridge_ingress, bridge_egress, ctmark;
@@ -11,11 +12,12 @@ struct md_network_flow_step {
 };
 struct md_network_flow_path {
     struct md_filter_packet original, translated;
-    struct md_network_flow_step steps[16];
-    unsigned count, mediated, output_binding;
+    struct md_network_flow_step steps[MD_NETWORK_FLOW_STEPS];
+    unsigned count, mediated;
+    struct md_network_device output_binding;
     /* IPv6 local delivery retains route scope for socket lookup/pktinfo even
      * while netfilter observes the loopback input device. */
-    unsigned input_scope;
+    struct md_network_device input_scope;
     struct md_network_rejection rejection[2];
     uint64_t destination, generation;
     uint64_t packet_space;
@@ -27,7 +29,7 @@ struct md_network_flow_path {
     struct md_network_transport_policy transport;
 };
 static inline unsigned md_network_flow_input(const struct md_network_flow_path *path) {
-    return path->input_scope ? path->input_scope : path->translated.input;
+    return path->input_scope.index ? path->input_scope.index : path->translated.input;
 }
 /* A connection-setup snapshot, never retained or consulted by payload IO. */
 struct md_network_nat_ports { uint64_t used[1024]; };

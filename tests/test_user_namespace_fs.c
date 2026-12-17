@@ -21,7 +21,7 @@ void test_user_namespace_fs(const char *base) {
     assert(!md_inode_import_metadata(store,outside,9000,9000,0600)); close(outside);
 
     struct md_identity actor=md_identity_new(1000,2000);
-    assert(!md_identity_enter_user_namespace(&actor));
+    assert(!md_identity_enter_user_namespace(&actor,UINT64_MAX));
     struct md_user_authority parent={.caps=UINT64_MAX};
     struct md_id_extent users[]={{0,1000,1},{1,5000,1},{2,4000,1}};
     struct md_id_extent groups[]={{0,2000,1},{1,6000,1},{2,3000,1}};

@@ -1,10 +1,15 @@
 #define _GNU_SOURCE
 #include "ipc_origins.h"
+#include "ipc_socket_name.h"
+#include "unix_destination.h"
+#include "hex_id.h"
 #include "ipc_capsule.h"
 #include "descriptor_inode.h"
 #include "fd_receipt.h"
 #include "fs_worker.h"
 #include "fs_engine.h"
+#include "fs_native.h"
+#include "operation_result.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -32,12 +37,14 @@ struct md_ipc_origin_request {
     struct md_received_fds *source, *result;
     void (*complete)(struct md_ipc_origin_request *, int, void *);
     void *context;
-    int kind, error, implicit_credentials;
+    int kind, error, sending;
     enum origin_phase phase;
     enum md_ipc_ancillary_transport transport;
     struct md_fs_context task;
     struct md_ipc_send_options options;
     struct md_ipc_send_address destination;
+    struct md_ipc_socket_key socket;
+    struct md_socket_path_wait *path_wait;
     atomic_int cancelled;
 };
 static void unlink_request(struct md_ipc_origin_request *r) {
@@ -50,6 +57,7 @@ static void dispose(struct md_ipc_origin_request *r) {
     unlink_request(r);
     md_fd_message_release(r->message);
     md_received_fds_release(r->source);
+    md_fs_socket_cancel(r->path_wait);
     md_fs_context_end(&r->task);
     if (r->destination.anchor>=0) close(r->destination.anchor);
     md_received_fds_release(r->result); free(r);
@@ -62,8 +70,7 @@ static void retire(struct md_ipc_origin_request *r) {
     if (admitted && s->waiting) promote(s);
 }
 int md_ipc_origins_new(struct md_fs_worker *worker, const char *launch, struct md_ipc_origins **out) {
-    if (!worker || !launch || strlen(launch)!=32 || strspn(launch,"0123456789abcdef")!=32
-            || !out || *out) return -EINVAL;
+    if (!worker || !md_hex_id(launch) || !out || *out) return -EINVAL;
     struct md_ipc_origins *s=calloc(1,sizeof(*s));
     if (!s) return -ENOMEM;
     s->worker=worker; s->tail=&s->waiting;
@@ -90,45 +97,58 @@ static int prepare(struct md_ipc_origin_request *r, const struct md_ipc_binding 
     else md_received_fds_release(result);
     return error;
 }
+static __attribute__((noinline)) int pathname(struct md_ipc_origin_request *r) {
+    const struct md_ipc_send_options *o=&r->options;
+    const struct sockaddr_un *a=(const void *)&o->address;
+    if (md_domain_restricted(r->task.task.fs)) return md_domain_path_error(r->task.task.fs);
+    char path[sizeof(a->sun_path)+1], resolved[PATH_MAX];
+    size_t size=o->length - offsetof(struct sockaddr_un,sun_path);
+    memcpy(path,a->sun_path,size); path[size]=0;
+    struct md_fs_result result;
+    md_fs_socket_destination(&r->task,path,&result,resolved,sizeof(resolved),&r->path_wait);
+    if (result.error) return result.error;
+    if (result.fd>=0) { r->destination.anchor=result.fd; return 0; }
+    struct sockaddr_un *to=(void *)&r->destination.address;
+    return md_unix_endpoint(to,&r->destination.length,resolved,result.size);
+}
 static int address(struct md_ipc_origin_request *r) {
     const struct md_ipc_send_options *o=&r->options;
+    if (!o->addressed) return 0;
     r->destination.address=o->address; r->destination.length=o->length;
-    if (!o->addressed || o->length<offsetof(struct sockaddr_un,sun_path)
-            || o->address.ss_family!=AF_UNIX) return 0;
+    if (o->length<=offsetof(struct sockaddr_un,sun_path) || o->address.ss_family!=AF_UNIX) return 0;
     if (o->length>sizeof(struct sockaddr_un)) return -EINVAL;
     const struct sockaddr_un *a=(const void *)&o->address;
-    if (o->length==offsetof(struct sockaddr_un,sun_path) || !a->sun_path[0]) return 0;
-    if (md_domain_restricted(r->task.task.fs)) return md_domain_path_error(r->task.task.fs);
-    int family=0; socklen_t size=sizeof(family);
-    if (getsockopt(r->source->fds[0],SOL_SOCKET,SO_DOMAIN,&family,&size)) return -errno;
-    if (family!=AF_UNIX) return 0;
-    char path[sizeof(a->sun_path)+1], resolved[PATH_MAX];
-    size=o->length - offsetof(struct sockaddr_un,sun_path);
-    memcpy(path,a->sun_path,size); path[size]=0;
-    struct md_fs_anchor *cwd=r->task.task.cwd;
-    struct md_fs_request q={.operation=MD_FS_SOCKET_ADDRESS,.flags=MD_FS_SOCKET_PIN,.actor=r->task.actor,.peer=r->task.peer,
-        .directory={cwd ? md_fs_anchor_fd(cwd) : AT_FDCWD,-1},.origin={cwd,NULL},.path={path,NULL}};
-    struct md_fs_result result;
-    struct md_fs_output output={.data=resolved,.capacity=sizeof(resolved)};
-    md_fs_context_execute(&r->task,&q,&result,&output);
-    if (result.error) return result.error;
-    if (result.host_path) {
-        result.fd=open(resolved,O_PATH|O_CLOEXEC);
-        if (result.fd<0) return -errno;
+    return r->socket.type && a->sun_path[0] ? pathname(r) : 0;
+}
+/* An explicit datagram destination may override a connected peer. Only an
+ * exact address match can reuse that peer's capsule and credentials. */
+static int datagram_binding(const struct md_ipc_origin_request *r,struct md_ipc_credentials *authority,
+        struct md_ipc_binding *binding) {
+    const struct md_ipc_send_address *to=&r->destination;
+    struct sockaddr_un peer;
+    socklen_t length=sizeof(peer);
+    int connected=binding->scope && !binding->receive_only;
+    if (connected && (!r->options.addressed || !to->length)) return 0;
+    const struct sockaddr_un *name;
+    if (r->options.addressed) {
+        name=(const void *)&to->address;
+        if (connected && to->anchor<0 && !md_ipc_socket_name(r->source->fds[0],1,&peer,&length)
+                && length==to->length && !memcmp(&peer,name,length)) return 0;
+        length=to->length;
+    } else {
+        name=&peer;
+        if (md_ipc_socket_name(r->source->fds[0],1,&peer,&length)) length=0;
     }
-    if (result.fd>=0) { r->destination.anchor=result.fd; return 0; }
-    if (result.size<2 || result.size>sizeof(a->sun_path) || resolved[result.size-1]) return -EPROTO;
-    struct sockaddr_un *to=(void *)&r->destination.address;
-    memset(to,0,sizeof(*to)); to->sun_family=AF_UNIX;
-    memcpy(to->sun_path+1,resolved,result.size-1);
-    r->destination.length=offsetof(struct sockaddr_un,sun_path)+result.size;
-    return 0;
+    if (binding->scope) md_ipc_binding_release(binding);
+    if (length<=offsetof(struct sockaddr_un,sun_path) || length>sizeof(*name)
+            || name->sun_family!=AF_UNIX) return 0;
+    int error=md_ipc_credentials_destination(authority,name,length,to->anchor,binding);
+    return error==-ENODATA ? 0 : error;
 }
 static int credentials(struct md_ipc_origin_request *r, struct md_ipc_credentials *authority,
         const struct md_ipc_binding *binding) {
-    if (!r->options.credentials) return 0;
     struct md_fs_request q={.operation=MD_FS_IPC,
-        .flags=r->implicit_credentials ? MD_IPC_MESSAGE_SENDER : MD_IPC_MESSAGE_CREATE,
+        .flags=r->options.credentials ? MD_IPC_MESSAGE_CREATE : MD_IPC_MESSAGE_SENDER,
         .actor=r->task.actor,.peer=r->task.peer,.directory={r->source->fds[0],-1},
         .offset=r->options.claimed.pid,
         .attributes={.uid=r->options.claimed.uid,.gid=r->options.claimed.gid}};
@@ -153,58 +173,38 @@ static int credentials(struct md_ipc_origin_request *r, struct md_ipc_credential
     } else close(result.fd);
     return error;
 }
+static int path_ready(struct md_fs_work *work) {
+    struct md_ipc_origin_request *r=(void *)work;
+    return atomic_load(&r->cancelled) ? -ECANCELED : md_fs_socket_ready(r->path_wait);
+}
 static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
     struct md_ipc_origin_request *r=(struct md_ipc_origin_request *)work;
     struct md_ipc_origins *s=r->service;
     r->task.filesystem=fs;
     if (!error && atomic_load_explicit(&r->cancelled,memory_order_relaxed)) error=-ECANCELED;
     struct md_ipc_credentials *authority=NULL; struct md_ipc_binding binding={0};
-    if (!error) error=md_fs_ipc_authority(fs,&authority);
-    if (!error) error=md_ipc_credentials_bind(authority,r->source->fds[0],&binding);
-    if (r->kind==PREPARE && (error==-ENODATA || error==-ENOTSUP
-            || error==-EAFNOSUPPORT || error==-EPROTOTYPE)) error=0;
-    if (!error && r->kind==PREPARE) error=address(r);
-    /* A datagram destination can override a connected peer. It must not carry
-     * that peer's capsule or identity capability to a different receiver. */
+    if (!error && !r->path_wait) {
+        error=md_ipc_socket_identify(r->source->fds[0],&r->socket);
+        if (r->kind==PREPARE && (error==-EAFNOSUPPORT || error==-EPROTOTYPE)) error=0;
+    }
+    if (!error && r->kind==PREPARE) {
+        error=address(r);
+        if (error==MD_OPERATION_PENDING) {
+            if (r->path_wait) work->await=path_ready;
+            else r->error=-EPROTO;
+            return;
+        }
+    }
+    if (!error && r->socket.type) {
+        error=md_fs_ipc_authority(fs,&authority);
+        if (!error) error=md_ipc_credentials_bind_key(authority,&r->socket,&binding);
+        if (r->kind==PREPARE) {
+            if (error==-ENODATA || error==-ENOTSUP) error=0;
+            if (!error && r->socket.type==SOCK_DGRAM) error=datagram_binding(r,authority,&binding);
+        }
+    }
     int bound=binding.scope!=NULL && (r->kind==RECEIVE || !binding.receive_only);
-    if (!error && r->kind==PREPARE && r->options.addressed && r->options.length && bound) {
-        int type=0; socklen_t length=sizeof(type);
-        if (getsockopt(r->source->fds[0],SOL_SOCKET,SO_TYPE,&type,&length)) error=-errno;
-        if (!error && type==SOCK_DGRAM) {
-            struct sockaddr_storage peer={0}; length=sizeof(peer);
-            if (r->destination.anchor>=0) {
-                bound=0;
-            } else if (getpeername(r->source->fds[0],(void *)&peer,&length)
-                    || length!=r->destination.length || memcmp(&peer,&r->destination.address,length)) bound=0;
-        }
-    }
-    if (!error && r->kind==PREPARE && !bound) {
-        int type=0; socklen_t size=sizeof(type);
-        if (getsockopt(r->source->fds[0],SOL_SOCKET,SO_TYPE,&type,&size)) error=-errno;
-        if (!error && type==SOCK_DGRAM) {
-            struct sockaddr_un peer={0}; socklen_t length=sizeof(peer);
-            if (r->options.addressed) {
-                length=r->destination.length;
-                if (length<=sizeof(peer)) memcpy(&peer,&r->destination.address,length);
-            } else if (getpeername(r->source->fds[0],(void *)&peer,&length)) length=0;
-            if (length>offsetof(struct sockaddr_un,sun_path) && length<=sizeof(peer) && peer.sun_family==AF_UNIX) {
-                md_ipc_binding_release(&binding);
-                error=md_ipc_credentials_destination(authority,&peer,length,r->destination.anchor,&binding);
-                if (error==-ENODATA) error=0;
-                else if (!error) bound=1;
-            }
-        }
-    }
     r->transport=bound ? binding.transport : MD_IPC_TRANSPORT_NATIVE;
-    if (!error && r->kind==PREPARE && r->options.brokered && bound) {
-        /* Only authenticated receivers can recover the original sender from
-         * its capability. Native peers need task-affine kernel credentials. */
-        r->destination.brokered=1;
-        if (!r->options.credentials) {
-            r->options.credentials=1;
-            r->implicit_credentials=1;
-        }
-    }
     int framed=r->transport==MD_IPC_TRANSPORT_ORIGINS_V1;
     if (!error && r->kind==PREPARE) error=md_fd_message_export_begin(r->message);
     if (!error && !framed && r->kind==PREPARE && r->message) {
@@ -215,20 +215,20 @@ static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
                     && !md_fd_message_exports_native(r->message,i)) { error=-EOPNOTSUPP; break; }
     }
     if (!error && r->kind==RECEIVE && !framed) error=-ENOTSUP;
-    if (!error && r->kind==PREPARE && !bound && r->source->count>1) {
-        int family=0; socklen_t size=sizeof(family);
-        if (getsockopt(r->source->fds[0],SOL_SOCKET,SO_DOMAIN,&family,&size)) error=-errno;
-        else if (family==AF_UNIX) error=md_ipc_credentials_native(authority,
-            r->source->fds+1,r->source->count-1);
-    }
-    if (!error && framed && !s->capsules) error=md_ipc_capsules_new(&binding,&s->capsules);
+    if (!error && r->kind==PREPARE && !bound && r->socket.type && r->source->count>1)
+        error=md_ipc_credentials_native(authority,r->source->fds+1,r->source->count-1);
     if (!error && atomic_load_explicit(&r->cancelled,memory_order_relaxed)) error=-ECANCELED;
-    if (!error && framed) {
-        if (r->kind==RECEIVE) error=md_ipc_capsules_receive(s->capsules,&binding,r->source->fds[1],&r->result);
-        else if (r->source->count>1) error=prepare(r,&binding);
+    if (!error && framed && r->source->count>1) {
+        if (!s->capsules) error=md_ipc_capsules_new(&binding,&s->capsules);
+        if (!error) error=r->kind==RECEIVE
+            ? md_ipc_capsules_receive(s->capsules,&binding,r->source->fds[1],&r->result)
+            : prepare(r,&binding);
     }
-    if (!error && r->kind==PREPARE && bound) error=credentials(r,authority,&binding);
-    if (!error && r->kind==PREPARE && !bound && r->options.credentials) {
+    /* A peer agreement, not the method used to capture descriptors, decides
+     * whether this send can carry the task's identity. Descriptor-only
+     * preparation has no sending task and never creates an identity record. */
+    if (!error && r->sending && bound) error=credentials(r,authority,&binding);
+    if (!error && r->sending && !bound && r->options.credentials) {
         struct md_ipc_claim claim;
         error=md_ipc_credentials_claim(&r->task.task.identity,r->task.task.pid_group,
             r->task.peer,&r->options.claimed,&claim);
@@ -283,7 +283,7 @@ static int begin(struct md_ipc_origins *s, int kind, struct md_fd_message *messa
     struct md_ipc_origin_request *r=calloc(1,sizeof(*r));
     if (!r) return -ENOMEM;
     *r=(struct md_ipc_origin_request){.work={.run=run,.complete=completed},
-        .service=s,.kind=kind,.complete=complete,.context=context,
+        .service=s,.kind=kind,.sending=options!=NULL,.complete=complete,.context=context,
         .source=md_received_fds_retain(source),.message=md_fd_message_retain(message),
         .destination={.anchor=-1}};
     if (task) r->task=*task;
@@ -325,7 +325,7 @@ int md_ipc_origins_take_send(struct md_ipc_origin_request **owner, struct md_rec
     if (!owner || !*owner || !out || *out) return -EINVAL;
     struct md_ipc_origin_request *r=*owner;
     if (r->phase!=READY) return -EAGAIN;
-    if (!destination && (r->options.addressed || r->options.credentials)) return -EINVAL;
+    if (!destination && (r->options.addressed || r->options.credentials || r->destination.credentials)) return -EINVAL;
     int error=r->error;
     if (!error) {
         *out=r->result; r->result=NULL; if (transport) *transport=r->transport;
@@ -341,5 +341,6 @@ void md_ipc_origins_cancel(struct md_ipc_origin_request **owner) {
     if (!owner || !*owner) return;
     struct md_ipc_origin_request *r=*owner; *owner=NULL;
     atomic_store_explicit(&r->cancelled,1,memory_order_relaxed);
-    if (r->phase!=SUBMITTED) retire(r);
+    if (r->phase==SUBMITTED) md_fs_worker_wake(r->service->worker);
+    else retire(r);
 }

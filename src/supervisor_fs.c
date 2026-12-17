@@ -25,7 +25,6 @@
 #include "guest_debugger.h"
 #include "guest_domain.h"
 #include "guest_execution.h"
-#include "supervisor_domain.h"
 #include "guest_identity.h"
 #include "interception.h"
 #include "interception_buffers.h"
@@ -76,6 +75,10 @@ struct buffer_publication {
     pid_t caller;
     struct md_fd_order files;
     struct md_fd_origin_update update;
+    struct md_task_publication vector;
+    struct md_fd_delivery delivery;
+    struct md_interception_buffer output;
+    struct receive_owner *detached_receive;
 };
 static void load_path(struct thread *t);
 static void export_reply(struct thread *t, long endpoint, uint64_t token);
@@ -133,7 +136,13 @@ void adapter_discard(struct thread *t) {
     md_fd_capture_cancel(&t->descriptors.pidfd_capture);
     memory_operation_discard(t);
     if (t->fs.publication) {
-        t->fs.publication->caller=0;
+        struct buffer_publication *p=t->fs.publication;
+        p->caller=0;
+        if (p->vector.count) {
+            CHECK(!md_fd_order_move(&t->fs.returned.files,&p->files));
+            p->detached_receive=t->io.receive;
+            t->io.receive=NULL;
+        }
         t->fs.publication=NULL;
         CHECK(!md_task_helper_detach(helpers,t->pid));
     }
@@ -401,19 +410,28 @@ void retained_start(struct thread *t) {
     t->phase=PROC_OPENING; resume(t->pid,0);
 }
 
+static int install_borrowed(struct md_fd_order *files,uint64_t id,int source,unsigned flags) {
+    struct md_fd_install install={0};
+    CHECK(!md_fd_install_borrow(&install,files,listener,id,source,NULL,flags));
+    if (split_fd_delivery) CHECK(!md_fd_install_target(&install,0,0));
+    int result=md_fd_install_progress(&install);
+    CHECK(!install.retire_error && result!=MD_FD_INSTALL_WAIT);
+    return result;
+}
+
 void retained_result(struct thread *t, const struct seccomp_notif *q) {
     struct metadata_operation *op = &t->metadata;
     int fd = -1;
     if (!op->error && op->step==METADATA_CAPTURE) {
         int flags = q->data.nr == SYS_openat ? (int)q->data.args[2] : O_PATH;
         if (q->data.nr == SYS_newfstatat) {
-            if (q->data.args[3] & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT)) op->error = -ENOTSUP;
+            if ((unsigned)q->data.args[3] & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT)) op->error = -ENOTSUP;
             if (q->data.args[3] & AT_SYMLINK_NOFOLLOW) flags |= O_NOFOLLOW;
         }
-        if (!op->error && q->data.nr==SYS_newfstatat && !q->data.args[3]) {
+        if (!op->error && q->data.nr==SYS_newfstatat && !(unsigned)q->data.args[3]) {
             /* A verified retained caller-FD directory selects task-affine
              * metadata directly. No openat2 magic-link failure is required. */
-            int target=md_domain_proc_fd_number(op->descriptor,t->pid,op->path);
+            int target=md_domain_proc_fd_number(op->descriptor,t->tgid,op->path);
             if (target>=0) { retained_begin(t,q,METADATA_PROC_STAT,target); return; }
         }
         if (!op->error && q->data.nr == SYS_openat
@@ -423,7 +441,7 @@ void retained_result(struct thread *t, const struct seccomp_notif *q) {
             retained_begin(t,q,METADATA_PROC_OPEN,(int)q->data.args[0]); return;
         }
         if (!op->error) {
-            fd = md_domain_open_retained(op->descriptor, t->pid, op->path, flags);
+            fd = md_domain_open_retained(op->descriptor, t->tgid, op->path, flags);
         }
         if (fd < 0 && !op->error) op->error = fd;
         if (!op->error && q->data.nr == SYS_newfstatat && fstat(fd, &op->value)) op->error = -errno;
@@ -435,11 +453,7 @@ void retained_result(struct thread *t, const struct seccomp_notif *q) {
         q->data.args[q->data.nr == SYS_openat ? 2 : 3]);
     if (!op->error && q->data.nr == SYS_openat) {
         if (fd_inbox_required()) { retained_begin(t,q,METADATA_RECEIVE,fd); return; }
-        struct md_fd_install install={0};
-        CHECK(!md_fd_install_borrow(&install,&op->files,listener,q->id,fd,NULL,q->data.args[2]&O_CLOEXEC));
-        if (split_fd_delivery) CHECK(!md_fd_install_target(&install,0,0));
-        int result=md_fd_install_progress(&install);
-        CHECK(!install.retire_error && result!=MD_FD_INSTALL_WAIT);
+        int result=install_borrowed(&op->files,q->id,fd,q->data.args[2]&O_CLOEXEC);
         close(fd); fd=-1;
         if (result>=0 || result==MD_FD_INSTALL_CANCELLED) {
             if (result>=0 && split_fd_delivery) {
@@ -543,7 +557,7 @@ void external_stat(void) {
 void buffer_reply_signal(struct thread *t, long result, const siginfo_t *signal) {
     uintptr_t extra=t->fs.request.args[0];
     if (t->fs.request.command==MD_BUFFER_PROC_START || t->fs.request.command==MD_BUFFER_EPOLL_BEGIN
-            || t->fs.request.command==MD_BUFFER_EPOLL_WAIT
+            || t->fs.request.command==MD_BUFFER_READINESS_WAIT
             || md_adapter_buffer_query(t->fs.request.command))
         extra=md_memory_buffer_address(t->memory,&t->fs.buffer);
     if (t->entry.control) {
@@ -663,9 +677,10 @@ int direct_addfd(const struct thread *t, const struct md_fs_buffer_frame *frame)
 }
 
 static int buffer_result_needs_replay(const struct thread *t,int direct) {
-    /* A captured suffix can admit its own gate, never an unknown prefix. */
-    return !direct && effective_filter(t) && !filter_chain_captured(t)
-        && md_broker_filesystem_call(t->execution.request.nr);
+    /* An open may have completed before TSYNC. Publish through the owned
+     * carrier when available, never present it as a new guest open. */
+    return !direct && effective_filter(t) && md_broker_filesystem_call(t->execution.request.nr)
+        && !guest_service_gates_bound(t);
 }
 
 static void buffer_result_begin(struct thread *t,int direct) {
@@ -740,6 +755,11 @@ static void file_wait_shared(struct thread *t,long result) {
 
 void buffer_complete(struct md_fs_buffer_request *request, pid_t pid, int error) {
     struct thread *t=find_thread(pid);
+    if (t && t->descriptors.pair.identity==request) {
+        t->descriptors.pair.identity=NULL;
+        control_return(t,&t->descriptors.registers,error==-ENOTSUP ? 0 : error,0);
+        return;
+    }
     if (t && t->proc.snapshot==request) {
         proc_snapshot_complete(t,request,error); return;
     }
@@ -866,38 +886,39 @@ long buffer_result_finish(struct thread *t,long copied,long result) {
     return result<0 ? result : completed.released<0 ? completed.released : result;
 }
 
-void buffer_take(struct thread *t) {
-    retry_clear(t,RETRY_BUFFER);
-    int start=t->fs.request.command==MD_BUFFER_PROC_START;
-    int query=md_adapter_buffer_query(t->fs.request.command);
-    int error=md_buffers_take_sized(md_memory_buffers(t->memory),start || query ? 0 : t->fs.request.args[0],&t->fs.buffer);
-    if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_BUFFER,md_memory_buffers(t->memory),MD_BUFFER_ORDINARY); return; }
-    t->fs.waiting=0;
-    uintptr_t address=error ? 0 : md_memory_buffer_address(t->memory,&t->fs.buffer);
-    if (!error && !address) { CHECK(!buffer_release(t)); error=-EINVAL; }
-    if (!error && start) { proc_io_begin(t); return; }
-    if (!error && query) {
-        if (t->fs.request.command==MD_BUFFER_UTS) domain_buffer_control(t,&t->fs.request);
-        else if (t->fs.request.command==MD_BUFFER_PROCESS_QUERY) task_buffer_control(t,&t->fs.request);
-        else if (t->fs.request.command==MD_BUFFER_CONTROL_IOCTL_LAYOUT || t->fs.request.command==MD_BUFFER_FD_RANGE)
-            descriptors_buffer_control(t,&t->fs.request);
-        else io_buffer_control(t,&t->fs.request,NULL);
-        return;
-    }
-    buffer_reply(t,error ? error : (long)address);
-}
-
 int buffer_stage_rights(struct thread *t,struct md_fs_buffer_open opened) {
     struct md_buffer_span span;
     int error=t->fs.open.fd>=0 ? -EBUSY : md_buffer_span(&t->fs.buffer,&span);
     if (!error && span.size<sizeof(struct md_fs_buffer_frame)) error=-EINVAL;
     if (error) { md_fs_buffer_open_release(&opened); return error; }
     struct md_fs_buffer_frame *frame=span.data;
-    frame->reply=(struct md_fs_response){.delivery=MD_FS_REPLIED,.result={.fd=-1,
-        .selectors=md_fd_object_selectors(md_fs_buffer_open_object(&opened))}};
+    frame->reply.delivery=MD_FS_REPLIED;
+    frame->reply.result=(struct md_fs_result){.fd=-1,
+        .selectors=md_fd_object_selectors(md_fs_buffer_open_object(&opened))};
     frame->transfer=MD_FS_BUFFER_RIGHTS;
     t->fs.open=opened;
     return 0;
+}
+
+int buffer_install_right(struct thread *t,const struct md_fd_channel_gate *gate) {
+    struct md_fd_return *r=&t->fs.returned;
+    if (r->state!=MD_FD_RETURN_SINGLE || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING)
+        return -EPERM;
+    if (!gate) return r->confirmed ? r->number : -ENODATA;
+    if (!r->confirmed) {
+        struct md_buffer_span span;
+        if (md_buffer_span(&t->fs.buffer,&span)) return -EINVAL;
+        const struct md_fs_buffer_frame *frame=span.data;
+        int result=install_borrowed(&r->files,gate->notification,r->vector[0],
+            frame->receive.flags&MSG_CMSG_CLOEXEC ? O_CLOEXEC : 0);
+        if (result==MD_FD_INSTALL_CANCELLED) return 0;
+        if (result<0) return result;
+        r->number=result; r->confirmed=1;
+        if (!gate->checked) return result;
+    }
+    /* A split reply can expire after installation. Never install again. */
+    CHECK(md_notification_retire(listener,gate->notification,r->number)>=0);
+    return r->number;
 }
 
 void buffer_return_progress(struct thread *t) {
@@ -914,9 +935,11 @@ void buffer_return_progress(struct thread *t) {
             frame->channel.observation=(struct md_fd_channel_observation){0};
             result=MD_FS_BUFFER_CHANNEL_CHECK;
         } else {
-            frame->receive.number=t->fs.returned.endpoint;
-            frame->receive.mapped=t->fs.returned.delivery.receipt!=NULL;
-            result=0;
+            struct md_fd_return *r=&t->fs.returned;
+            frame->receive.number=r->endpoint;
+            frame->receive.mapped=r->delivery.receipt!=NULL;
+            result=result==MD_FD_RETURN_ADMIT && !fd_inbox_required() && md_fd_return_try_single(r)
+                ? MD_FS_BUFFER_RIGHT_INSTALL : 0;
         }
     }
     t->fs.return_waiting=0;
@@ -950,6 +973,73 @@ static void publication_complete(void *context,struct md_task_helper_result resu
         buffer_reply(t,result.value);
     }
     free(p);
+    adapter_progress();
+}
+
+static void vector_complete(void *context,struct md_task_helper_result result) {
+    struct buffer_publication *p=context;
+    struct thread *t=p->caller ? find_thread(p->caller) : NULL;
+    struct md_buffer_span span;
+    CHECK(!md_buffer_span(&p->output,&span));
+    struct md_fs_buffer_frame *frame=span.data;
+    if (!result.value) {
+        frame->receive.capacity=p->vector.used;
+        frame->receive.flags=p->vector.flags;
+        if (p->delivery.receipt) {
+            p->delivery.receipt->message.msg_controllen=p->vector.used;
+            p->delivery.receipt->message.msg_flags=p->vector.flags;
+            int installed=md_fd_delivery_publish(&p->delivery);
+            if (installed<0) result.value=installed;
+        }
+    }
+    md_fd_delivery_dispose(&p->delivery);
+    CHECK(!md_buffer_release(&p->output));
+    if (t && t->fs.publication==p) {
+        t->fs.publication=NULL;
+        t->kernel_stopped=1;
+        buffer_reply(t,result.value);
+    } else {
+        CHECK(!md_fd_order_complete(&p->files));
+        receive_release(p->detached_receive);
+    }
+    free(p);
+    adapter_progress();
+}
+
+static void publish_vector(struct thread *t) {
+    if (entry_require_stop(t,MD_CONTEXT_DESCRIPTOR,0,publish_vector)) return;
+    struct md_fd_return *r=&t->fs.returned;
+    struct buffer_publication *p=calloc(1,sizeof(*p));
+    struct md_buffer_span span;
+    int error=p ? md_buffer_pin(&t->fs.buffer,&p->output) : -ENOMEM;
+    if (!error) error=md_buffer_span(&p->output,&span);
+    if (!error) error=task_observe_exit(t);
+    if (!error) {
+        struct md_fs_buffer_frame *frame=span.data;
+        size_t limit=r->delivery.receipt ? MD_CMSG_LEN(r->count*sizeof(int)) : MD_CMSG_SPACE(r->count*sizeof(int));
+        p->caller=t->pid;
+        p->vector=(struct md_task_publication){.fds=r->vector,.count=r->count,
+            .scratch=sizeof(frame->input),
+            .capacity=frame->receive.capacity<limit ? frame->receive.capacity : limit,
+            .control=r->delivery.receipt ? md_memory_buffer_address(t->memory,&t->fs.buffer)
+                +offsetof(struct md_fs_buffer_frame,receipt)+offsetof(struct md_fd_receipt,control)
+                : frame->receive.control};
+        struct md_task_helper_request request={.kind=MD_TASK_HELPER_PUBLISH,.publication=&p->vector,
+            .flags=frame->receive.flags&MSG_CMSG_CLOEXEC ? O_CLOEXEC : 0};
+        error=md_task_helper_begin(helpers,t->pid,t->tgid,&t->fs.registers,&abi,
+            t->memory,&p->output,&request,vector_complete,p);
+    }
+    if (!error) {
+        r->state=MD_FD_RETURN_DIRECT;
+        p->delivery=r->delivery;
+        r->delivery=(struct md_fd_delivery){0};
+        t->fs.publication=p;
+        t->kernel_stopped=0;
+        return;
+    }
+    if (p) CHECK(!md_buffer_release(&p->output));
+    free(p);
+    buffer_reply(t,error);
     adapter_progress();
 }
 
@@ -1079,7 +1169,7 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
             int numbers[2]; unsigned count=0;
             struct md_fd_order *turn=md_fs_buffer_export_sources(t->fs.call,numbers,&count);
             if (turn) {
-                error=task_export_private(t,turn,numbers,count,fs_export_received);
+                error=task_export_retry(t,turn,numbers,count,fs_export_received);
                 if (error==MD_OPERATION_PENDING) return;
             }
         }
@@ -1126,15 +1216,26 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
          * terminal cleanup publishes the exact receipt and drains queued rights. */
         buffer_return_progress(t); return;
     }
-    case MD_FS_BUFFER_RIGHTS_READY:
-        if (!t->fs.returned.files.table || t->fs.returned.endpoint<0 || t->fs.returned.offered
-                || control->args[0] || control->args[1]) break;
-        t->fs.return_waiting=1; buffer_return_progress(t); return;
-    case MD_FS_BUFFER_RIGHTS_DONE: {
-        if (!t->fs.buffer.pool || control->args[1] || (long)control->args[0]<-4095) break;
+    case MD_FS_BUFFER_RIGHTS_READY: {
         const struct md_fd_return *r=&t->fs.returned;
+        if (!r->files.table || r->state!=MD_FD_RETURN_PENDING || t->fs.publication
+                || control->args[0] || control->args[1]) break;
+        if (r->endpoint<0) {
+            if (!r->admission || !r->vector || !t->io.receive) break;
+            publish_vector(t); return;
+        }
+        t->fs.return_waiting=1; buffer_return_progress(t); return;
+    }
+    case MD_FS_BUFFER_RIGHTS_DONE: {
+        if (!t->fs.buffer.pool || (long)control->args[0]<-4095) break;
+        const struct md_fd_return *r=&t->fs.returned;
+        /* A receive owns this buffer just for publication. Scalar opens
+         * still need the same frame to settle the filesystem operation. */
+        int release=control->args[1]==MD_BUFFER_RELEASE;
+        if ((control->args[1] && !release) || (release && !t->io.receive)
+                || (r->files.table && release!=!!r->vector)) break;
         if ((long)control->args[0]==-EMFILE && fd_inbox_required() && r->admission
-                && r->endpoint>=0 && !r->confirmed && !r->offered && !r->vector
+                && r->endpoint>=0 && !r->confirmed && r->state==MD_FD_RETURN_PENDING && !r->vector
                 && !(t->fs.open.flags&O_PATH)) {
             publish_last_slot(t); return;
         }
@@ -1144,32 +1245,40 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
         const struct md_fs_buffer_frame *frame=span.data;
         result=!t->fs.returned.files.table && (long)control->args[0]<0 ? (long)control->args[0]
             : md_fd_return_finish(&t->fs.returned,(long)control->args[0],frame->receive.token);
-        t->fs.rights_delivered=1;
+        if (release) {
+            long error=buffer_cleanup(t);
+            if (error && (!result || result==-EMFILE)) result=error;
+        } else t->fs.rights_delivered=1;
         break;
     }
     }
     buffer_reply(t,result); adapter_progress();
 }
 
-int direct_begin(struct thread *t) {
-    long nr=t->execution.request.nr;
-    int status=nr!=SYS_openat;
-    if (!t->endpoint[0] || t->fs.direct || t->fs.buffer.pool || effective_filter(t)
-            || t->debug.options || t->debug.call_active || t->debug.step_call
-            || (status ? nr!=SYS_unlinkat && nr!=SYS_renameat && nr!=SYS_renameat2
-                && nr!=SYS_linkat && nr!=SYS_mkdirat : nr!=SYS_openat)) return 0;
-    unsigned long args[6];
-    for (unsigned i=0;i<6;++i) args[i]=t->execution.request.args[i];
-    struct md_fs_request q={.directory={-1,-1}};
-    unsigned paths=md_fs_path_call(&q,nr,args);
+static unsigned direct_path_operation(const struct thread *t) {
+    unsigned operation=md_fs_path_operation(t->execution.request.nr);
+    /* TRACE admitted the original call. A scalar result needs no further
+     * kernel admission; publishing an FD can require a different syscall. */
+    if (!operation || !t->endpoint[0] || t->fs.direct || t->fs.buffer.pool
+            || t->seccomp.guest_filter_count || (operation==MD_FS_OPEN && launch_kernel_filtered)
+            || t->debug.options || t->debug.call_active || t->debug.step_call) return 0;
+    return operation;
+}
+
+/* Keep both PATH_MAX buffers off the stack of unrelated stops. */
+__attribute__((noinline)) static int direct_capture(struct thread *t,unsigned operation) {
+    const struct seccomp_data *call=&t->execution.request;
+    struct md_fs_request q={.operation=operation,.directory={-1,-1}};
+    unsigned paths=md_fs_path_parameters(&q,call->nr,call->args[2],call->args[3],call->args[4]);
     CHECK(paths);
+    int status=q.operation!=MD_FS_OPEN;
     char captured[2][PATH_MAX];
     for (unsigned i=0;i<paths;++i) {
         char *path=captured[i];
-        if (read_string(t->pid,args[i ? 3 : 1],path,PATH_MAX)) return 0;
+        if (read_string(t->pid,call->args[i ? 3 : 1],path,PATH_MAX)) return 0;
         q.path[i]=path; q.directory[i]=-1;
         if (*path!='/') {
-            int base=(int)args[i ? 2 : 0];
+            int base=(int)call->args[i ? 2 : 0];
             if (base<0 && base!=AT_FDCWD) return 0;
             q.directory[i]=base;
         }
@@ -1193,11 +1302,11 @@ int direct_begin(struct thread *t) {
         memcpy(frame->input.path[0],q.path[0],frame->input.length[0]);
         frame->input.flags=q.flags; frame->input.mode=q.mode; frame->input.attributes=q.attributes;
         error=md_fs_buffer_invoke(buffer_service,t->pid,t->resources.fs,q.operation,&t->fs.buffer,&t->fs.call);
+        if (!error) { t->fs.direct_flags=q.flags; t->fs.direct_mode=q.mode; }
     }
     if (error) { CHECK(!buffer_release(t)); return 0; }
     if (status && !skip(t->pid)) { md_fs_buffer_cancel(&t->fs.call); return 1; }
     t->fs.direct=status ? DIRECT_STATUS : DIRECT_OPEN; t->phase=DISPATCHING;
-    t->fs.direct_flags=q.flags; t->fs.direct_mode=q.mode;
     buffer_capture(t,&t->execution.registers); t->fs.request.args[0]=q.operation;
     if (statistics) {
         if (status) ++statistics->direct_status;
@@ -1206,6 +1315,11 @@ int direct_begin(struct thread *t) {
     /* EVENT_WAIT: worker completion or task death owns the captured request.
      * No guest instruction runs before completion; mutations are never replayed. */
     adapter_progress(); return 1;
+}
+
+int direct_begin(struct thread *t) {
+    unsigned operation=direct_path_operation(t);
+    return operation && direct_capture(t,operation);
 }
 
 static void direct_status_complete(struct thread *t,const struct md_fs_result *result,int error) {
@@ -1296,64 +1410,54 @@ void file_wait_complete(struct thread *t) {
     }
 }
 
-int fs_result_exit(struct thread *t,pid_t pid) {
-    if (t->phase==RESULT_REPLAY_ENTRY) {
-        /* The gate supplies SVC, never an instruction from a patched
-         * application page. Restore the original context before kernel
-         * seccomp so IP- and argument-dependent rules see that call. */
-        struct user_pt_regs scratch;
-        if (!set_registers(pid,buffer_replay_visible(t,&scratch))) return 1;
-        t->phase=RESULT_REPLAY_EXIT; resume(pid,0); return 1;
-    }
-    if (t->phase==RESULT_REPLAY_EXIT) {
-        long value;
-        int delivered=md_broker_result_finish(broker,pid,&value);
-        CHECK(delivered>=0);
-        if (!delivered) {
-            struct user_pt_regs regs;
-            if (!registers(pid,&regs)) return 1;
-            value=(long)regs.regs[0];
+static void fs_result_complete(struct thread *t,long status) {
+    /* The notification can queue behind a table owner admitting this peer.
+     * Drain its requirements here, before returning to either continuation. */
+    if (t->descriptors.deferred_selector
+            && selector_synchronize(t,MD_TASK_CALL_EXIT,status,fs_result_complete)) return;
+    pid_t pid=t->pid;
+    int direct=t->fs.direct==DIRECT_ADMIT;
+    long value;
+    int delivered=md_broker_result_finish(broker,pid,&value);
+    CHECK(delivered>=0);
+    if (!delivered || (direct && delivered==MD_RESULT_INSTALLED)) {
+        struct user_pt_regs regs;
+        if (!registers(pid,&regs)) return;
+        if (!delivered) value=(long)regs.regs[0];
+        else if ((long)regs.regs[0]!=value) {
+            regs.regs[0]=value;
+            if (!set_registers(pid,&regs)) return;
         }
+    }
+    if (!direct) {
         if (!delivered && md_syscall_restarting(value)) {
-            /* Group stops can cancel admission despite the signal
-             * shield. Keep the completed open, replace only its expired
-             * notification, and reapply the original kernel policy. */
+            /* A group stop cancelled admission. Keep the completed open
+             * and replace only its expired notification. */
             buffer_result_begin(t,0);
-            buffer_result_replay(t); return 1;
+            buffer_result_replay(t); return;
         }
-        t->phase=DISPATCHING; buffer_reply(t,value); return 1;
+        t->phase=DISPATCHING; buffer_reply(t,value); return;
     }
-    return 0;
+    if (value==-EINTR || md_syscall_restarting(value)) {
+        if (statistics) ++statistics->direct_retry;
+        /* Retry only the cancelled publication under the signal shield. */
+        buffer_result_begin(t,0);
+        t->fs.direct=DIRECT_PREPARE_RESULT;
+        if (save_signal_mask(t,&t->execution.mask,"direct-retry-mask")
+                && shield(t) && skip(pid)) dispatch_with_stack(t);
+        return;
+    }
+    CHECK(!buffer_cleanup(t)); t->fs.direct=DIRECT_NONE;
+    t->phase=IDLE; resume(pid,0);
 }
 
-int fs_direct_exit(struct thread *t,pid_t pid) {
-    if (t->fs.direct==DIRECT_ADMIT) {
-        long value;
-        int delivered=md_broker_result_finish(broker,pid,&value);
-        CHECK(delivered>=0);
-        if (!delivered || delivered==MD_RESULT_INSTALLED) {
-            struct user_pt_regs regs;
-            if (!registers(pid,&regs)) return 1;
-            if (!delivered) value=(long)regs.regs[0];
-            else if ((long)regs.regs[0]!=value) {
-                regs.regs[0]=value;
-                if (!set_registers(pid,&regs)) return 1;
-            }
-        }
-        if (value==-EINTR || md_syscall_restarting(value)) {
-            if (statistics) ++statistics->direct_retry;
-            /* The mutation is complete. Retry only its cancelled FD
-             * admission under the existing task-affine signal shield. */
-            buffer_result_begin(t,0);
-            t->fs.direct=DIRECT_PREPARE_RESULT;
-            if (save_signal_mask(t,&t->execution.mask,"direct-retry-mask")
-                    && shield(t) && skip(pid)) dispatch_with_stack(t);
-            return 1;
-        }
-        CHECK(!buffer_cleanup(t)); t->fs.direct=DIRECT_NONE;
-        t->phase=IDLE; resume(pid,0); return 1;
-    }
-    return 0;
+void fs_result_event(struct thread *t) {
+    if (t->phase!=RESULT_REPLAY_ENTRY) { fs_result_complete(t,0); return; }
+    /* Restore the original context before kernel seccomp so IP- and
+     * argument-dependent rules see the guest call. */
+    struct user_pt_regs scratch;
+    if (!set_registers(t->pid,buffer_replay_visible(t,&scratch))) return;
+    t->phase=RESULT_REPLAY_EXIT; resume(t->pid,0);
 }
 
 int fs_wait_exit(struct thread *t,pid_t pid) {

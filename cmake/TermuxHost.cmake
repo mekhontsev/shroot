@@ -12,8 +12,9 @@ if(NOT EXISTS "${arm64}/libc.a" OR NOT EXISTS "${arm64}/${ANDROID_PLATFORM_LEVEL
     message(FATAL_ERROR "Missing NDK static runtime for ARM64 API ${ANDROID_PLATFORM_LEVEL}")
 endif()
 file(GLOB unwind "${roots}/../lib/clang/*/lib/linux/aarch64/libunwind.a")
-if(NOT unwind)
-    message(FATAL_ERROR "Missing NDK ARM64 libunwind.a")
+list(LENGTH unwind count)
+if(NOT count EQUAL 1)
+    message(FATAL_ERROR "Expected one NDK ARM64 libunwind.a")
 endif()
 get_filename_component(unwind_dir "${unwind}" DIRECTORY)
 set(CMAKE_SYSROOT "${roots}" CACHE PATH "Android target sysroot")
@@ -23,3 +24,16 @@ endforeach()
 foreach(kind EXE SHARED)
     set(CMAKE_${kind}_LINKER_FLAGS "-fno-termux-rpath -L\"${unwind_dir}\"" CACHE STRING "Android link flags")
 endforeach()
+
+# The standalone fixture drivers use the same target files without configuring
+# the project. Preserve the compiler argument boundaries, including spaces.
+if(CMAKE_SCRIPT_MODE_FILE)
+    separate_arguments(link_flags UNIX_COMMAND "${CMAKE_EXE_LINKER_FLAGS}")
+    math(EXPR last "${CMAKE_ARGC} - 1")
+    foreach(index RANGE 5 ${last})
+        string(REPLACE ";" "\\;" arg "${CMAKE_ARGV${index}}")
+        list(APPEND args "${arg}")
+    endforeach()
+    execute_process(COMMAND "${CMAKE_ARGV4}" "${CMAKE_C_FLAGS}" "--sysroot=${CMAKE_SYSROOT}"
+        ${link_flags} ${args} COMMAND_ERROR_IS_FATAL ANY)
+endif()

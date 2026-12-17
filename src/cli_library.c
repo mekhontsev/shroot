@@ -95,7 +95,7 @@ static int install_options(int argc, char **argv, struct shroot_install_options 
     return error ? -EINVAL : 0;
 }
 
-int cli_library_submit(shroot_context *context, const char *selected, int argc,
+int cli_library_submit(const struct cli_context *cli, const char *selected, int argc,
                        char **argv, shroot_job **job) {
     if (!cli_named_command(argc, argv)) return -EINVAL;
     const char *op = argv[0];
@@ -115,7 +115,7 @@ int cli_library_submit(shroot_context *context, const char *selected, int argc,
         selected = path;
     }
     shroot_library *library = NULL;
-    if ((r = shroot_library_open(context, selected, &library))) return r;
+    if ((r = shroot_library_open(cli->runtime, selected, &library))) return r;
     if (init) r = shroot_library_initialize(library, NULL, job);
     else if (list) r = shroot_library_list(library, NULL, job);
     else if (install) r = shroot_environment_install(library, &options, NULL, job);
@@ -128,7 +128,7 @@ int cli_library_submit(shroot_context *context, const char *selected, int argc,
     else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--replace"))) && !strcmp(op, "resolver"))
         r = shroot_environment_resolver(library, argv[1], argv[2], argc == 4, NULL, job);
     else if (argc >= 2 && (!strcmp(op, "run") || !strcmp(op, "exec") || !strcmp(op, "login")))
-        r = cli_launch(NULL, library, argv[1], !strcmp(op, "run") ? SHROOT_RUN :
+        r = cli_launch(cli, NULL, library, argv[1], !strcmp(op, "run") ? SHROOT_RUN :
                        !strcmp(op, "exec") ? SHROOT_EXEC : SHROOT_LOGIN, argc-2, argv+2, job);
     else r = -EINVAL;
     shroot_library_close(library);

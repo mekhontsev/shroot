@@ -11,56 +11,66 @@
 #include <string.h>
 #include <unistd.h>
 
-int md_network_resolver_prepare(struct md_filesystem *fs,const struct md_network_profile *profile) {
-    if (!profile || (!profile->dns_count && profile->policy!=MD_NETWORK_BRIDGE)) return 0;
+static const char resolver[]="/etc/resolv.conf";
+
+static int installed_resolver(struct md_filesystem *fs) {
+    struct md_view_location source;
+    int error=md_view_walk(fs,MD_INODE_ROOT,NULL,resolver,1,0,0,&source);
+    if (error) return error;
+    struct stat st;
+    error=md_view_location_stat(&source,&st);
+    if (!error && !S_ISREG(st.st_mode)) error=-EINVAL;
+    int fd=error ? error : md_open_pinned(source.fd,O_RDONLY|O_CLOEXEC);
+    md_view_location_close(&source);
+    if (fd<0) return fd;
     char contents[16384];
-    size_t size=0;
-    if (profile->dns_count) {
-        for (unsigned i=0;i<profile->dns_count;++i)
-            size+=(size_t)snprintf(contents+size,sizeof(contents)-size,"nameserver %s\n",profile->dns[i]);
-    } else {
-        struct md_view_location source;
-        int error=md_view_walk(fs,MD_INODE_ROOT,NULL,"/etc/resolv.conf",1,0,0,&source);
-        if (error) return error;
-        struct stat st;
-        if (fstat(source.fd,&st)) error=-errno;
-        else if (!S_ISREG(st.st_mode)) error=-EINVAL;
-        struct md_open_completion completion;
-        int fd=error ? error : md_reopen_file(source.fd,O_RDONLY|O_CLOEXEC,&completion);
-        md_view_location_close(&source);
-        if (fd<0) return fd;
-        char original[sizeof(contents)];
-        ssize_t n;
-        do { n=pread(fd,original,sizeof(original)-1,0); } while (n<0 && errno==EINTR);
-        error=n<0 ? -errno : n==(ssize_t)sizeof(original)-1 ? -E2BIG : 0;
-        close(fd);
-        if (error) return error;
-        original[n]=0;
-        unsigned servers=0;
-        for (char *line=original;*line;) {
-            char *end=strchr(line,'\n');
-            size_t length=end ? (size_t)(end-line)+1 : strlen(line);
-            char *word=line;
-            while (*word==' ' || *word=='\t') ++word;
-            int keep=1;
-            if (!strncmp(word,"nameserver",10) && (word[10]==' ' || word[10]=='\t')) {
-                word+=10;
-                while (*word==' ' || *word=='\t') ++word;
-                char ip[46]; size_t count=strcspn(word," \t\r\n#;");
-                keep=count && count<sizeof(ip);
-                if (keep) {
-                    memcpy(ip,word,count); ip[count]=0;
-                    struct md_network_profile check={0};
-                    keep=!md_network_profile_add(&check,"--dns",ip);
-                }
-                if (keep) ++servers;
-            }
-            if (keep) { memcpy(contents+size,line,length); size+=length; }
-            line+=length;
+    ssize_t n;
+    do { n=pread(fd,contents,sizeof(contents),0); } while (n<0 && errno==EINTR);
+    error=n<0 ? -errno : n==(ssize_t)sizeof(contents) ? -E2BIG : 0;
+    close(fd);
+    if (error) return error;
+    contents[n]=0;
+
+    /* Only delete lines. Preserve the exact spelling and order of everything else. */
+    char *out=contents;
+    unsigned servers=0;
+    for (char *line=contents;*line;) {
+        char *end=strchr(line,'\n');
+        size_t length=end ? (size_t)(end-line)+1 : strlen(line);
+        char *word=line+strspn(line," \t");
+        int keep=1;
+        if (!strncmp(word,"nameserver",10) && (word[10]==' ' || word[10]=='\t')) {
+            word+=10;
+            word+=strspn(word," \t");
+            size_t count=strcspn(word," \t\r\n#;");
+            char delimiter=word[count];
+            word[count]=0;
+            struct md_ip_address ip;
+            keep=count<INET6_ADDRSTRLEN && !md_network_profile_nameserver(word,&ip);
+            word[count]=delimiter;
+            if (keep) ++servers;
         }
-        /* A loopback stub in a different launch cannot serve this namespace.
-         * Never silently fall back to a public third-party DNS service. */
-        if (!servers) return -EDESTADDRREQ;
+        if (keep) {
+            if (out!=line) memmove(out,line,length);
+            out+=length;
+        }
+        line+=length;
     }
-    return md_fs_mount_contents(fs,"/etc/resolv.conf",contents,size);
+    /* Never substitute a public DNS service for an unusable local stub. */
+    if (!servers) return -EDESTADDRREQ;
+    return md_fs_mount_contents(fs,resolver,contents,(size_t)(out-contents));
+}
+
+int md_network_resolver_prepare(struct md_filesystem *fs,const struct md_network_profile *profile) {
+    if (!profile) return 0;
+    if (!profile->dns_count) return profile->policy==MD_NETWORK_BRIDGE ? installed_resolver(fs) : 0;
+    if (profile->dns_count>MD_NETWORK_DNS_MAX) return -EINVAL;
+    char contents[MD_NETWORK_DNS_MAX*(sizeof("nameserver ")-1+INET6_ADDRSTRLEN)+1];
+    size_t size=0;
+    for (unsigned i=0;i<profile->dns_count;++i) {
+        int n=snprintf(contents+size,sizeof(contents)-size,"nameserver %s\n",profile->dns[i]);
+        if (n<0 || (size_t)n>=sizeof(contents)-size) return -E2BIG;
+        size+=(size_t)n;
+    }
+    return md_fs_mount_contents(fs,resolver,contents,size);
 }

@@ -3,6 +3,7 @@
 #include "network_internal.h"
 #include "network_endpoint.h"
 #include "guest_identity.h"
+#include "kernel_clone.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +11,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -34,6 +36,14 @@ static int native_bind_error(const char *parent,int type) {
     assert(!error || error==-EACCES || error==-EPERM);
     return error;
 }
+struct carrier_lookup { const char *path; int directory,other,error; };
+static int private_lookup(void *data) {
+    struct carrier_lookup *c=data;
+    struct stat st;
+    assert(dup3(c->other,c->directory,O_CLOEXEC)==c->directory);
+    c->error=stat(c->path,&st) ? errno : 0;
+    return 0;
+}
 static void local_pair(struct md_network_namespace *n,int family,int type,int expected) {
     struct md_identity user=md_identity_new(1000,1000);
     struct md_fd_object *server=NULL,*client=NULL,*accepted=NULL;
@@ -50,15 +60,21 @@ static void local_pair(struct md_network_namespace *n,int family,int type,int ex
     assert(error==expected);
     if (error) {
         close(other); md_fd_object_release(client);
-        close(fd); md_fd_object_release(server);
+        close(fd); md_fd_object_release(server); md_identity_release(&user);
         printf("PASS private loopback preserves native bind denial: family=%d type=%d errno=%d\n",family,type,-error);
         return;
     }
     assert(!md_network_endpoint_name(server,fd,0,&guest,&length));
     if (type==SOCK_STREAM) assert(!md_network_endpoint_listen(server,fd,1));
-    assert(!md_network_endpoint_autobind(client,other,&user,(void *)&guest,length,0));
-    assert(!md_network_endpoint_destination(client,(void *)&guest,length,&native,&size));
-    assert(native.ss_family==AF_UNIX && !connect(other,(void *)&native,size));
+    assert(!md_network_endpoint_prepare(client,other,(void *)&guest,length,NULL,&native,&size));
+    assert(native.ss_family==AF_UNIX);
+    /* A carrier path is relative to the caller's directory slot, not the
+     * thread-group leader's table. The client's socket is not a directory. */
+    struct carrier_lookup lookup={.path=((struct sockaddr_un *)&native)->sun_path,
+        .directory=n->fabric->loopback_directory-1,.other=other};
+    md_test_private_files(private_lookup,&lookup);
+    assert(lookup.error==ENOTDIR);
+    assert(!connect(other,(void *)&native,size));
     assert(!md_network_endpoint_connected(client,other,(void *)&guest,length));
     assert(write(other,"x",1)==1);
     struct sockaddr_storage name; socklen_t namesize;
@@ -82,7 +98,7 @@ static void local_pair(struct md_network_namespace *n,int family,int type,int ex
     assert(byte=='x' && !md_inet_decode((void *)&source,size,&reported) && md_inet_equal(&from,&reported));
     assert(!md_network_profile_ip(family==AF_INET ? "192.0.2.1" : "2001:db8::1",&target.ip));
     assert(!md_inet_encode(&target,family,&guest,&length));
-    assert(md_network_endpoint_destination(server,(void *)&guest,length,&native,&size)==-ENETUNREACH);
+    assert(md_network_endpoint_prepare(server,fd,(void *)&guest,length,NULL,&native,&size)==-ENETUNREACH);
     if (other>=0) { close(other); md_fd_object_release(client); }
     close(fd); md_fd_object_release(server); md_identity_release(&user);
 }

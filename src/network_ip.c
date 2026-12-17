@@ -13,10 +13,9 @@ int md_inet_decode(const struct sockaddr *address,socklen_t length,struct md_ine
     } else if (address->sa_family==AF_INET6) {
         if (length<sizeof(struct sockaddr_in6)) return -EINVAL;
         struct sockaddr_in6 a; memcpy(&a,address,sizeof(a));
-        out->ip.v6=a.sin6_addr; out->port=a.sin6_port; out->scope=a.sin6_scope_id;
-        if (IN6_IS_ADDR_V4MAPPED(&a.sin6_addr)) {
-            out->ip=md_ip_load(AF_INET,a.sin6_addr.s6_addr+12); out->scope=0;
-        }
+        out->ip=md_ip_unmap(md_ip_load(AF_INET6,&a.sin6_addr));
+        out->port=a.sin6_port;
+        if (out->ip.family==AF_INET6) out->scope=a.sin6_scope_id;
     } else return -EAFNOSUPPORT;
     return 0;
 }
@@ -29,11 +28,8 @@ int md_inet_encode(const struct md_inet_address *a,unsigned family,struct sockad
         memcpy(out,&native,sizeof(native)); *length=sizeof(native);
     } else if (family==AF_INET6) {
         struct sockaddr_in6 native={.sin6_family=AF_INET6,.sin6_port=a->port,.sin6_scope_id=a->scope};
-        if (a->ip.family==AF_INET6) native.sin6_addr=a->ip.v6;
-        else if (a->ip.family==AF_INET) {
-            native.sin6_addr.s6_addr[10]=native.sin6_addr.s6_addr[11]=0xff;
-            memcpy(native.sin6_addr.s6_addr+12,&a->ip.v4,4);
-        } else return -EAFNOSUPPORT;
+        if (a->ip.family!=AF_INET6 && a->ip.family!=AF_INET) return -EAFNOSUPPORT;
+        native.sin6_addr=md_ip_in6(a->ip);
         memcpy(out,&native,sizeof(native)); *length=sizeof(native);
     } else return -EAFNOSUPPORT;
     return 0;

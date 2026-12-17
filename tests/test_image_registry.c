@@ -1,4 +1,6 @@
 #include "image_registry.h"
+#include "image_oci.h"
+#include "image_sink.h"
 #include "image_io.h"
 #include <mbedtls/md.h>
 #include <assert.h>
@@ -6,7 +8,40 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void check_stream(void) {
+    struct md_image_sink sink;
+    char digest[65]="untouched";
+    assert(!md_image_sink_begin(&sink,-1,3,digest));
+    assert(!md_image_sink_write(&sink,"ab",2));
+    int r=md_image_sink_write(&sink,"cd",2);
+    assert(r==-EFBIG && sink.size==2);
+    assert(md_image_sink_end(&sink,r)==-EFBIG && !strcmp(digest,"untouched"));
+    assert(!md_image_sink_begin(&sink,-1,3,digest));
+    assert(!md_image_sink_write(&sink,"ab",2));
+    assert(!md_image_sink_write(&sink,"c",1));
+    assert(!md_image_sink_end(&sink,0));
+    assert(!strcmp(digest,"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+}
+static void check_descriptor(void) {
+    sqlite3 *db=NULL;
+    assert(sqlite3_open(":memory:",&db)==SQLITE_OK);
+    const char *prefix="{\"schemaVersion\":2,\"config\":{"
+        "\"digest\":\"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\","
+        "\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"size\":";
+    const char *values[]={"1","true","false","null","1.5","-1","\"1\""};
+    for (size_t i=0;i<sizeof(values)/sizeof(*values);++i) {
+        char *manifest=sqlite3_mprintf("%s%s}}",prefix,values[i]); assert(manifest);
+        struct md_image_descriptor d;
+        int r=md_image_config_descriptor(db,manifest,&d);
+        assert(i ? r==-EINVAL : !r && d.size==1);
+        md_image_descriptor_free(&d);
+        sqlite3_free(manifest);
+    }
+    assert(sqlite3_close(db)==SQLITE_OK);
+}
 int main(void) {
+    check_stream();
+    check_descriptor();
     struct md_oci_reference ref;
     assert(!md_oci_reference_parse("alpine",&ref));
     assert(!strcmp(ref.origin,"https://registry-1.docker.io"));

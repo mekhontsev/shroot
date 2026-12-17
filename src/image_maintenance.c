@@ -4,6 +4,7 @@
 #include "image_publish.h"
 #include "private_tree.h"
 #include "storage_database.h"
+#include "storage_paths.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -36,13 +37,13 @@ int md_image_remove(const char *directory, int layer) {
     if (!r && flock(root, LOCK_EX | LOCK_NB)) r = errno == EWOULDBLOCK ? -EBUSY : -errno;
     int parent = -1;
     if (!r && (parent = openat(root, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) r = -errno;
-    struct stat opened, named;
-    if (!r && (fstat(root, &opened) || fstatat(parent, resumed ? tomb : name, &named, AT_SYMLINK_NOFOLLOW)
-            || opened.st_dev != named.st_dev || opened.st_ino != named.st_ino)) r = -ESTALE;
+    struct stat opened;
+    if (!r && fstat(root,&opened)) r=-errno;
+    if (!r && !resumed && md_name_check(parent,name,&opened)) r=-ESTALE;
     if (!r) {
         if (!resumed) r=(int)md_host_rename(parent,name,parent,tomb,RENAME_NOREPLACE);
         if (!r && fsync(parent)) r = -errno;
-        if (!r) r = md_private_tree_discard(parent, tomb);
+        if (!r) r = md_private_tree_retire(parent,tomb,root,&opened);
         if (!r && fsync(parent)) r = -errno;
     }
     if (parent >= 0) close(parent);
@@ -63,9 +64,8 @@ int md_image_source_visit(const char *directory, int (*visit)(const char *,void 
     if (!r) r=md_database_error(db,sqlite3_prepare_v2(db,"SELECT DISTINCT path FROM sources",-1,&q,NULL));
     int step=SQLITE_DONE;
     while (!r && (step=md_database_step(q))==SQLITE_ROW) {
-        const char *path=(const char *)sqlite3_column_text(q,0);
-        r=sqlite3_column_type(q,0)==SQLITE_TEXT && path && *path && strlen(path)==(size_t)sqlite3_column_bytes(q,0)
-            ? visit(path,opaque) : -EINVAL;
+        const char *path=md_storage_source_column(q,0);
+        r=path ? visit(path,opaque) : -EINVAL;
     }
     if (!r && step!=SQLITE_DONE) r=step<0 ? step : -EIO;
     sqlite3_finalize(q);

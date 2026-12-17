@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include "test_filter_count.h"
+#include "test_fd_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
+#include <limits.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <stddef.h>
@@ -122,15 +124,8 @@ static int guest_filters(FILE *status) {
     CHECK(!ferror(status) && count>=0);
     return count;
 }
-static unsigned descriptor_count(void) {
-    DIR *directory=opendir("/proc/self/fd"); CHECK(directory);
-    unsigned count=0;
-    for (struct dirent *entry;(entry=readdir(directory));)
-        if (entry->d_name[0]!='.') ++count;
-    CHECK(!closedir(directory)); return count;
-}
 static int receive_filtered(void) {
-    unsigned before=descriptor_count();
+    unsigned before=md_test_open_fds();
     int sockets[2],pipefd[2];
     CHECK(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,sockets) && !pipe2(pipefd,O_NONBLOCK|O_CLOEXEC));
     pid_t sender=fork(); CHECK(sender>=0);
@@ -209,7 +204,7 @@ static int receive_filtered(void) {
     CHECK(channels==1 && !close(sockets[1]));
     CHECK(read(pipefd[0],&byte,1)==0 && !close(pipefd[0]));
     CHECK(!fclose(guest));
-    CHECK(descriptor_count()==before+channels);
+    CHECK(md_test_open_fds()==before+channels);
     printf("PASS sandboxed receive: denied peek, watch FD %d reused, filters %d/%d/%d, guest=1, inotify events and pipe EOF\n",
         watch_slot,installed,observed[0],observed[1]);
     return 0;
@@ -279,6 +274,18 @@ static void limit_write(int fd,unsigned value) {
     char text[32]; int n=snprintf(text,sizeof(text),"%u\n",value);
     CHECK(pwrite(fd,text,n,0)==n && limit_read(fd)==value);
 }
+static void limit_input(int fd,unsigned original) {
+    char text[129]; memset(text,' ',sizeof(text));
+    text[126]='7'; text[127]='\n';
+    CHECK(pwrite(fd,text,128,0)==128 && limit_read(fd)==7);
+    struct iovec vectors[]={{text,64},{text+64,64}};
+    text[126]='8';
+    CHECK(pwritev(fd,vectors,2,0)==128 && limit_read(fd)==8);
+    text[127]='x';
+    CHECK(pwritev(fd,vectors,2,0)==-1 && errno==EINVAL && limit_read(fd)==8);
+    CHECK(pwrite(fd,text,sizeof(text),0)==-1 && errno==E2BIG && limit_read(fd)==8);
+    limit_write(fd,original);
+}
 static int quotas(void) {
     CHECK(!getuid());
     const char *names[]={"max_user_instances","max_user_watches","max_queued_events"};
@@ -288,6 +295,7 @@ static int quotas(void) {
         limits[i]=open(path,O_RDWR|O_CLOEXEC); CHECK(limits[i]>=0);
         struct stat st; CHECK(!fstat(limits[i],&st) && (st.st_mode&0777)==0644);
         saved[i]=limit_read(limits[i]);
+        limit_input(limits[i],saved[i]);
         const char *bad[]={"-1","2147483648","1x","1 2"," "};
         for (unsigned n=0;n<sizeof(bad)/sizeof(*bad);++n)
             CHECK(pwrite(limits[i],bad[n],strlen(bad[n]),0)==-1 && errno==EINVAL);
@@ -349,9 +357,9 @@ int main(int argc, char **argv) {
         one(fd, IN_CREATE, "protected");
         CHECK(prctl(PR_GET_DUMPABLE) == 0);
         int nonblocking=0;
-        CHECK(!ioctl(fd,FIONBIO,&nonblocking) && !(fcntl(fd,F_GETFL)&O_NONBLOCK));
+        CHECK(!ioctl(fd,FIONBIO,&nonblocking) && !(md_test_status_flags(fd)&O_NONBLOCK));
         nonblocking=1;
-        CHECK(!ioctl(fd,FIONBIO,&nonblocking) && (fcntl(fd,F_GETFL)&O_NONBLOCK));
+        CHECK(!ioctl(fd,FIONBIO,&nonblocking) && (md_test_status_flags(fd)&O_NONBLOCK));
         int bytes = -1; CHECK(!ioctl(fd, FIONREAD, &bytes) && !bytes);
         bytes=-1;
         CHECK(!syscall(SYS_ioctl,fd,(UINT64_C(1)<<32)|FIONREAD,&bytes) && !bytes);
@@ -385,7 +393,7 @@ int main(int argc, char **argv) {
     CHECK(argc == 2);
     CHECK(!mkdir(argv[1], 0700)); CHECK(!chdir(argv[1]));
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC); CHECK(fd >= 0);
-    CHECK(fcntl(fd, F_GETFL) & O_NONBLOCK); CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    CHECK(md_test_status_flags(fd) & O_NONBLOCK); CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
     int wd = inotify_add_watch(fd, ".", IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_UNMOUNT); CHECK(wd > 0);
     errno = 0; CHECK(read(fd, buffer.bytes, 0) == -1 && errno == EAGAIN);
     create("one");
@@ -426,7 +434,7 @@ int main(int argc, char **argv) {
     CHECK(!close(fd));
     puts("PASS dup/fcntl lifetime, explicit removal and one-shot"); fflush(stdout);
     fd = inotify_init1(IN_NONBLOCK); CHECK(fd >= 0);
-    CHECK(!(fcntl(fd, F_GETFD) & FD_CLOEXEC));
+    CHECK(fcntl(fd, F_GETFD) == 0);
     wd = inotify_add_watch(fd, "one", IN_MODIFY | IN_CLOSE_WRITE); CHECK(wd > 0);
     copy = open("one", O_WRONLY); CHECK(copy >= 0); CHECK(write(copy, "x", 1) == 1);
     one(fd, IN_MODIFY, NULL); CHECK(!close(copy)); one(fd, IN_CLOSE_WRITE, NULL);
@@ -472,6 +480,14 @@ int main(int argc, char **argv) {
     CHECK(!strcmp(buffer.align.name, "vector-a") && !strcmp(((struct inotify_event *)(buffer.bytes+32))->name, "vector-b"));
     create("partial-vector"); CHECK(readv(fd, vectors, 2) == 32);
     CHECK(!strcmp(buffer.align.name, "partial-vector"));
+    struct iovec *many = calloc(IOV_MAX, sizeof(*many)); CHECK(many);
+    create("last-vector");
+    CHECK(syscall(SYS_readv, fd, NULL, 0) == 0);
+    CHECK(readv(fd, many, IOV_MAX) == 0);
+    CHECK(syscall(SYS_readv, fd, many, IOV_MAX + 1) == -1 && errno == EINVAL);
+    many[IOV_MAX - 1] = (struct iovec){buffer.bytes, 32};
+    CHECK(readv(fd, many, IOV_MAX) == 32 && !strcmp(buffer.align.name, "last-vector"));
+    free(many);
     CHECK(!close(fd));
     puts("PASS blocking fork writer, EINTR/SA_RESTART and partial readv"); fflush(stdout);
     fd = inotify_init1(0); CHECK(fd >= 0);

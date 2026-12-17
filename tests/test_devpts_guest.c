@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "test_fd_flags.h"
 #include <poll.h>
 #include <sched.h>
 #include <stdio.h>
@@ -23,12 +24,20 @@
 static unsigned entries(const char *path) {
     DIR *dir=opendir(path);
     if (!dir) fprintf(stderr,"devpts opendir %s: %s\n",path,strerror(errno));
-    assert(dir); unsigned count=0;
+    assert(dir); unsigned count=0,masters=0;
+    errno=0;
     for (struct dirent *e;(e=readdir(dir));) {
-        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..") || !strcmp(e->d_name,"ptmx")) continue;
+        if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) {
+            assert(e->d_type==DT_DIR);
+            continue;
+        }
+        assert(e->d_type==DT_CHR);
+        if (!strcmp(e->d_name,"ptmx")) { ++masters; continue; }
+        assert(e->d_name[0] && !e->d_name[strspn(e->d_name,"0123456789")]);
         ++count;
     }
-    closedir(dir); return count;
+    assert(!errno && !closedir(dir) && masters==1);
+    return count;
 }
 static void watch_event(int fd,int wd,unsigned mask) {
     struct pollfd pollfd={.fd=fd,.events=POLLIN};
@@ -48,18 +57,23 @@ static void watch_empty(int fd) {
 static void watches(const char *root,int private) {
     char path[96]; snprintf(path,sizeof(path),"%s/ptmx",root);
     int master=open(private ? path : "/dev/ptmx",O_RDWR|O_NOCTTY|O_CLOEXEC); assert(master>=0);
-    int unlocked=0; assert(!ioctl(master,TIOCSPTLCK,&unlocked));
     unsigned index; assert(!ioctl(master,TIOCGPTN,&index));
     snprintf(path,sizeof(path),"%s/%u",root,index);
     int watch=inotify_init1(IN_CLOEXEC|IN_NONBLOCK); assert(watch>=0);
     int wd=inotify_add_watch(watch,path,IN_OPEN|IN_CLOSE|IN_DELETE_SELF);
     if (wd<0) perror("PTY inotify_add_watch");
     assert(wd>=0);
+    /* Membership and permissions pass, but the kernel rejects the data
+     * open until the master unlocks its peer. No description was published. */
+    assert(open(path,O_RDWR|O_NOCTTY|O_CLOEXEC)==-1 && errno==EIO);
+    watch_empty(watch);
+    int unlocked=0; assert(!ioctl(master,TIOCSPTLCK,&unlocked));
     if (private) {
         pid_t denied=fork(); assert(denied>=0);
         if (!denied) {
             assert(!setresgid(1234,1234,1234) && !setresuid(1234,1234,1234));
             assert(inotify_add_watch(watch,path,IN_CLOSE)==-1 && errno==EACCES);
+            assert(open(path,O_RDWR|O_NOCTTY)==-1 && errno==EACCES);
             assert(open(path,O_WRONLY|O_APPEND|O_NOCTTY)==-1 && errno==EACCES);
             _exit(0);
         }
@@ -73,9 +87,10 @@ static void watches(const char *root,int private) {
     for (int variant=0;variant<8;++variant) {
         int caller=variant&1,append=variant&2;
         int slave=open(variant&4 ? alias : path,O_RDWR|O_CLOEXEC|(caller ? 0 : O_NOCTTY)|(append ? O_APPEND : 0));
-        if (slave<0) fprintf(stderr,"PTY open %s caller=%d: %s\n",path,caller,strerror(errno));
+        if (slave<0) fprintf(stderr,"PTY open %s caller=%d append=%d: %s\n",
+            variant&4 ? alias : path,caller,!!append,strerror(errno));
         assert(slave>=0);
-        assert(!!(fcntl(slave,F_GETFL)&O_APPEND)==!!append);
+        assert(!!(md_test_status_flags(slave)&O_APPEND)==!!append);
         if (append) {
             char byte;
             assert(write(slave,"a",1)==1);
@@ -165,6 +180,27 @@ static void limits(void) {
     }
     assert(!rmdir(path));
 }
+static void readonly_layers(void) {
+    const char *path="/tmp/pts-policy", *node="/tmp/pts-policy/ptmx";
+    assert(!mkdir(path,0700));
+    for (unsigned local=0;local<2;++local) {
+        int context=(int)syscall(SYS_fsopen,"devpts",FSOPEN_CLOEXEC); assert(context>=0);
+        assert(!syscall(SYS_fsconfig,context,FSCONFIG_SET_FLAG,"ro",NULL,0));
+        assert(!syscall(SYS_fsconfig,context,FSCONFIG_CMD_CREATE,NULL,NULL,0));
+        int tree=(int)syscall(SYS_fsmount,context,FSMOUNT_CLOEXEC,local ? MOUNT_ATTR_RDONLY : 0);
+        assert(tree>=0);
+        assert(!syscall(SYS_move_mount,tree,"",AT_FDCWD,path,MOVE_MOUNT_F_EMPTY_PATH));
+        assert(chmod(node,0666)<0 && errno==EROFS);
+        assert(!syscall(SYS_fsconfig,context,FSCONFIG_SET_FLAG,"rw",NULL,0));
+        assert(!syscall(SYS_fsconfig,context,FSCONFIG_CMD_RECONFIGURE,NULL,NULL,0));
+        if (local) assert(chmod(node,0666)<0 && errno==EROFS);
+        else assert(!chmod(node,0666));
+        assert(fcntl(tree,F_GETFL)==O_PATH);
+        close(tree); close(context);
+        assert(!umount(path));
+    }
+    assert(!rmdir(path));
+}
 static void reconfigure(void) {
     const char *path="/tmp/pts-remount",*alias="/tmp/pts-remount-alias";
     assert(!mkdir(path,0700) && !mkdir(alias,0700));
@@ -247,7 +283,7 @@ static void peer_transfer(int master,int slave) {
         int received; memcpy(&received,CMSG_DATA(c),sizeof(received));
         int peer=ioctl(received,TIOCGPTPEER,O_RDWR|O_NOCTTY|O_NONBLOCK);
         if (peer<0) perror("TIOCGPTPEER");
-        assert(peer>=0 && !(fcntl(peer,F_GETFD)&FD_CLOEXEC) && (fcntl(peer,F_GETFL)&O_NONBLOCK));
+        assert(peer>=0 && fcntl(peer,F_GETFD)==0 && (md_test_status_flags(peer)&O_NONBLOCK));
         struct stat st; assert(!fstat(peer,&st) && !st.st_uid && !st.st_gid && (st.st_mode&0777)==0600);
         assert(!fchown(peer,1234,5678) && !fchmod(peer,0620));
         assert(!fstat(peer,&st) && st.st_uid==1234 && st.st_gid==5678 && (st.st_mode&0777)==0620);
@@ -283,6 +319,7 @@ int test_devpts_guest(int pid_namespace) {
     assert(!mount("devpts","/tmp/pts-b","devpts",MS_NOSUID|MS_NOEXEC,"newinstance,ptmxmode=0666,mode=600"));
     assert(!entries("/tmp/pts-a") && !entries("/tmp/pts-b"));
     limits();
+    readonly_layers();
     reconfigure();
     watches("/tmp/pts-a",1);
     watches("/dev/pts",0);
@@ -299,7 +336,7 @@ int test_devpts_guest(int pid_namespace) {
     int slave=open(path,O_RDWR|O_NOCTTY|O_CLOEXEC); assert(slave>=0);
     assert(!chmod(path,0600) && !fstat(slave,&st) && (st.st_mode&0777)==0600);
     int peer=ioctl(master,TIOCGPTPEER,O_RDWR|O_NOCTTY|O_CLOEXEC);
-    assert(peer>=0 && (fcntl(peer,F_GETFD)&FD_CLOEXEC));
+    assert(peer>=0 && fcntl(peer,F_GETFD)==FD_CLOEXEC);
     assert(!fstat(peer,&st) && (st.st_mode&0777)==0600); close(peer);
     peer_transfer(master,slave);
     struct termios term; assert(!tcgetattr(slave,&term)); cfmakeraw(&term); assert(!tcsetattr(slave,TCSANOW,&term));
