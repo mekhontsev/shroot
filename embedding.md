@@ -113,11 +113,19 @@ kernel, UID, capabilities and page size. Android cross builds do not execute
 Android tests on the CI host. A successful build is not evidence for an untested
 device, kernel or page size.
 
-The workflow retains test logs and versioned production archives with SHA-256
-checksums and source commit/run identifiers. Branch builds do not publish releases.
-A stable `vX.Y.Z` tag matching `VERSION` on the history of `main` publishes the
-three checked bundles and their checksums from that same run. ARM64 Linux execution in CI and physical device
-qualification are separate evidence from local Android runs.
+Only successful pushes to the tip of `develop` update the rolling
+[development prerelease](https://github.com/mekhontsev/shroot/releases/tag/development).
+It publishes the tested production bundles, their SHA-256 checksums and
+`BUILD.txt` with the version, commit and CI run. The download names are fixed:
+`shroot-development-linux-aarch64.tar.gz`, `shroot-development-android-aarch64.tar.gz`
+and `shroot-termux-aarch64.deb`.
+
+The CLI and runtime metadata identify development builds by run number and
+short commit ID. A build on a released version sorts after it in Termux
+(`+dev.RUN.gSHA`); a build preparing a new version sorts before that release
+(`-dev.RUN.gSHA`, packaged as `~dev.RUN.gSHA`). Neither changes the client ABI.
+Only a matching `vX.Y.Z` tag on the history of `main` publishes a numbered
+release. Both channels use the artifacts from the same run that checked them.
 
 ### SQLite Provider
 

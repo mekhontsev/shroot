@@ -46,6 +46,12 @@ curl -fLO "$url/$pkg" && curl -fLO "$url/$pkg.sha256" &&
 No root, extra APK or APT repository is needed. Environments stay in
 `$PREFIX/var/lib/shroot` across package upgrades. Continue with [Get Started](#get-started).
 
+To test a fix before the next release, use the
+[development prerelease](https://github.com/mekhontsev/shroot/releases/tag/development).
+In the commands above, set `url` to
+`https://github.com/mekhontsev/shroot/releases/download/development`.
+Check `shroot --version` when reporting results.
+
 ## Install On ARM64 Linux
 
 Download the `linux-aarch64.tar.gz` bundle and its matching `.sha256` file
