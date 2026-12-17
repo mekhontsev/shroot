@@ -124,6 +124,9 @@ The CLI and runtime metadata identify development builds by run number and
 short commit ID. A build on a released version sorts after it in Termux
 (`+dev.RUN.gSHA`); a build preparing a new version sorts before that release
 (`-dev.RUN.gSHA`, packaged as `~dev.RUN.gSHA`). Neither changes the client ABI.
+An embedding build can identify its pinned development source without a CI
+run number using `-DSHROOT_VERSION_SUFFIX=+dev.gSHA` (replace SHA with the
+short Shroot commit ID).
 Only a matching `vX.Y.Z` tag on the history of `main` publishes a numbered
 release. Both channels use the artifacts from the same run that checked them.
 

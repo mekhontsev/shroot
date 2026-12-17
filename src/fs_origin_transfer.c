@@ -255,7 +255,7 @@ static struct cached_view *find(struct cached_view *p, struct md_fd_identity id)
 static int check_span(const struct span *s, unsigned max, unsigned *next, struct md_fs_origin_parcel *p, int graph) {
     if (s->start!=*next || !s->count || s->count>max || s->count>p->count-*next) return -EPROTO;
     if (!graph) {
-        struct md_fd_identity observed;
+        struct md_fd_identity observed={0};
         int r=identity(p->fd[*next],&observed);
         if (r) return r;
         if (!md_fd_identity_same(observed,s->identity)) return -EPROTO;

@@ -876,7 +876,8 @@ int main(int argc,char **argv) {
     guard_recovery();
     lazy_stack_guards();
     revoked_frames();
-    struct md_svc_registry empty={.disabled=1,.sites=(struct md_svc_site[1]){0}};
+    struct md_svc_site site={0};
+    struct md_svc_registry empty={.disabled=1,.sites=&site};
     assert(!md_svc_registry_resident(NULL) && !md_svc_registry_resident(&empty));
     struct md_svc_registry registry={.frames=0x800000,.pool_count=1,.count=2,
         .pools=(struct md_svc_code_pool[]){{.address=0x40000,.used=0x1000}},

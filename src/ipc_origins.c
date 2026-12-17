@@ -126,18 +126,21 @@ static int datagram_binding(const struct md_ipc_origin_request *r,struct md_ipc_
         struct md_ipc_binding *binding) {
     const struct md_ipc_send_address *to=&r->destination;
     struct sockaddr_un peer;
-    socklen_t length=sizeof(peer);
+    socklen_t length;
     int connected=binding->scope && !binding->receive_only;
     if (connected && (!r->options.addressed || !to->length)) return 0;
     const struct sockaddr_un *name;
     if (r->options.addressed) {
         name=(const void *)&to->address;
-        if (connected && to->anchor<0 && !md_ipc_socket_name(r->source->fds[0],1,&peer,&length)
-                && length==to->length && !memcmp(&peer,name,length)) return 0;
         length=to->length;
+        if (connected && to->anchor<0) {
+            int n=md_ipc_socket_name(r->source->fds[0],1,&peer);
+            if (n>0 && (socklen_t)n==length && !memcmp(&peer,name,length)) return 0;
+        }
     } else {
         name=&peer;
-        if (md_ipc_socket_name(r->source->fds[0],1,&peer,&length)) length=0;
+        int n=md_ipc_socket_name(r->source->fds[0],1,&peer);
+        length=n>0 ? (socklen_t)n : 0;
     }
     if (binding->scope) md_ipc_binding_release(binding);
     if (length<=offsetof(struct sockaddr_un,sun_path) || length>sizeof(*name)

@@ -726,10 +726,13 @@ static void range_kill_waiter(struct range_peer *p) {
     assert(waitpid(p->pid,&status,0)==p->pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
     free(p->stack);
 }
+static _Noreturn void range_wait_for_kill(void) {
+    /* EVENT_WAIT: the other table owner terminates us after its observation. */
+    for (;;) pause();
+}
 static int range_hold_accept(void *arg) {
     range_accept_child(arg);
-    /* EVENT_WAIT: the parent kills the allocator after observing its socket. */
-    for (;;) pause();
+    range_wait_for_kill();
 }
 static void range_wait_published(int reserved) {
     int type=0,result;
@@ -766,8 +769,7 @@ static int range_writer_child(void *arg) {
     const struct range_writer *w=arg;
     assert(!syscall(SYS_close_range,w->first,w->last,CLOSE_RANGE_CLOEXEC));
     put(w->done);
-    /* EVENT_WAIT: the other table owner terminates us even if the mark won. */
-    for (;;) pause();
+    range_wait_for_kill();
 }
 static int range_info_marked(int info) {
     char data[256];

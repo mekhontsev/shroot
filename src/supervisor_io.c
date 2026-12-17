@@ -886,7 +886,7 @@ void receive_start(struct thread *t) {
     }
     if (!error) {
         int reuse=reusable_io_channel(t);
-        if (!reuse && !owner->network.number && (owner->brokered ? owner->request.accepts_rights
+        if (!reuse && !owner->network.number && (owner->brokered ? owner->request.accepts_rights!=0
                 : md_process_nofile_can_reserve(t->resources.process))) {
             /* A new channel would occupy a rights slot. A private receive
              * would export its socket and rights only AFTER consuming data,

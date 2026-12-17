@@ -457,7 +457,7 @@ static uint64_t native_descriptor_mount(struct md_filesystem *fs,int fd) {
     q.mode=MD_FS_STAT_MOUNT;
     md_fs_native_descriptor(fs,&q,&out,NULL);
     assert(!out.error);
-    uint64_t native,expected;
+    uint64_t native=0,expected;
     assert(!md_fdinfo_mount_id(fd,&native) && native);
     assert(!md_fs_native_mount(fs,native,&expected));
     struct md_statx host,guest;

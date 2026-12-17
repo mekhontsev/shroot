@@ -7299,8 +7299,10 @@ static void readiness_restore_failure(void) {
     struct thread t={.memory=md_memory_new(),.readiness=o,.entry={.control=&channel,.execution=&channel}};
     assert(t.memory && !md_memory_buffers_prepare(t.memory,1,64,0,0));
     o->poll_count=1; o->poll=md_poll_wait_new(1,0);
-    o->detached=calloc(1,offsetof(struct md_epoll_frame,events));
-    assert(o->poll && o->detached);
+    struct md_epoll_frame frame={0};
+    assert(o->poll && !readiness_detach(&t,&frame));
+    struct md_buffer_span span;
+    assert(!readiness_frame(&t,&span) && span.size==offsetof(struct md_epoll_frame,events));
     debug_stop_reply=&channel; debug_reply_outcome=MD_ENTRY_COMPLETED; debug_reply_value=-ENOMEM;
     assert(!readiness_restore(&t,READINESS_RESTORE_WAIT,0));
     assert(!debug_stop_reply && o->done && !t.fs.buffer.pool && !t.entry.control);

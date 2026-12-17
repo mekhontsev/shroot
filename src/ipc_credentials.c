@@ -300,10 +300,10 @@ void md_ipc_inherited_release(struct md_ipc_inherited *inherited) {
     free(inherited->cookies); *inherited=(struct md_ipc_inherited){0};
 }
 static int address(int fd, int peer, struct sockaddr_un *out, int *size) {
-    socklen_t n;
-    int error=md_ipc_socket_name(fd,peer,out,&n);
-    if (error) return error;
-    *size = (int)n - offsetof(struct sockaddr_un, sun_path); return 0;
+    int n=md_ipc_socket_name(fd,peer,out);
+    if (n<0) return n;
+    *size=n-(int)offsetof(struct sockaddr_un,sun_path);
+    return 0;
 }
 static int decode_name(const char *hex, struct sockaddr_un *a, int *size) {
     *a = (struct sockaddr_un){.sun_family=AF_UNIX};
