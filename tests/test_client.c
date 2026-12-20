@@ -52,22 +52,41 @@ static void arguments(shroot_context *context, const char *directory) {
     const char *overrides[] = {"VALUE=quotes ' \" $()", NULL};
     const char *subnets[] = {"192.0.2.0/24", "2001:db8::/64", NULL};
     const char *gateways[] = {"192.0.2.1", "2001:db8::1", NULL};
-    struct shroot_bind binds[] = {{SHROOT_BIND_READONLY, "/host a", "/guest a"},
-        {SHROOT_BIND_READONLY_CREATE, "/host b", "/guest b"}};
-    struct shroot_socket_route routes[] = {{SHROOT_SOCKET_RESOURCE_ABSTRACT, "source", "target"},
-        {SHROOT_SOCKET_HOST_PATH,"/guest/service","/host/service"}};
+    struct shroot_bind binds[] = {
+        {SHROOT_BIND, "/host", "/guest"},
+        {SHROOT_BIND_READONLY, "/host a", "/guest a"},
+        {SHROOT_BIND_CREATE, "/new", "/created"},
+        {SHROOT_BIND_STORE_READONLY, "/store", "/mounted"},
+        {SHROOT_BIND_READONLY_CREATE, "/host b", "/guest b"},
+        {SHROOT_BIND_FUSE, "/peer", "/files"},
+        {SHROOT_BIND_FUSE_READONLY, "/provider", "/readonly"}};
+    struct shroot_socket_route routes[] = {
+        {SHROOT_SOCKET_PATH, "/guest/sock", "/abstract"},
+        {SHROOT_SOCKET_ABSTRACT, "/guest/sock", "host"},
+        {SHROOT_SOCKET_RESOURCE_PATH, "/resources", "graphics"},
+        {SHROOT_SOCKET_RESOURCE_ABSTRACT, "source", "target"},
+        {SHROOT_SOCKET_HOST_PATH, "/guest/service", "/host/service"}};
     struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv, .environment=overrides,
-        .binds=binds, .bind_count=2, .routes=routes, .route_count=2,
+        .binds=binds, .bind_count=sizeof(binds)/sizeof(*binds),
+        .routes=routes, .route_count=sizeof(routes)/sizeof(*routes),
         .subnets=subnets, .gateways=gateways};
     shroot_job *job = NULL;
     assert(!shroot_launch(store, &options, &io, &job));
     assert(!wait_job(job).error);
     rewind(file); char output[4096] = {0}; assert(fread(output, 1, sizeof(output)-1, file) > 0);
     assert(strstr(output, "--env\nVALUE=quotes ' \" $()\n"));
-    assert(strstr(output, "--bind-ro\n/host a\n/guest a\n"));
-    assert(strstr(output, "--bind-ro-create\n/host b\n/guest b\n"));
-    assert(strstr(output, "--socket-resource-abstract\nsource\ntarget\n"));
-    assert(strstr(output, "--socket-host-path\n/guest/service\n/host/service\n"));
+    assert(strstr(output, "--bind\n/host\n/guest\n"
+                          "--bind-ro\n/host a\n/guest a\n"
+                          "--bind-create\n/new\n/created\n"
+                          "--bind-store-ro\n/store\n/mounted\n"
+                          "--bind-ro-create\n/host b\n/guest b\n"
+                          "--bind-fuse\n/peer\n/files\n"
+                          "--bind-fuse-ro\n/provider\n/readonly\n"));
+    assert(strstr(output, "--socket-path\n/guest/sock\n/abstract\n"
+                          "--socket-abstract\n/guest/sock\nhost\n"
+                          "--socket-resource-path\n/resources\ngraphics\n"
+                          "--socket-resource-abstract\nsource\ntarget\n"
+                          "--socket-host-path\n/guest/service\n/host/service\n"));
     assert(strstr(output, "--subnet\n192.0.2.0/24\n--subnet\n2001:db8::/64\n"));
     assert(strstr(output, "--gateway\n192.0.2.1\n--gateway\n2001:db8::1\n"));
     assert(strstr(output, "--\n/bin/program\nspaces ' ; $(false)\n\n"));
@@ -144,7 +163,7 @@ static void cancellation(shroot_context *context) {
     struct pollfd fd = {ready[0], POLLIN, 0};
     /* EVENT_WAIT: worker fixture explicitly announces entry before cancellation. */
     assert(poll(&fd, 1, 5000) == 1);
-    char data[6]; assert(read(ready[0], data, 6) == 6); close(ready[0]);
+    char data[6]; assert(read(ready[0], data, 6) == 6 && !memcmp(data,"ready\n",6)); close(ready[0]);
     struct shroot_result result;
     assert(shroot_job_wait(job, 1, &result) == -EAGAIN);
     struct wait_context waiting = {.job=job};
@@ -207,6 +226,10 @@ static void early_cancel(shroot_context *context) {
     sigemptyset(&ignored.sa_mask);
     assert(!sigaction(SIGCHLD, &ignored, &previous));
     shroot_job *job = NULL;
+    assert(shroot_storage_format(context, NULL, &job) == -ENOTSUP && !job);
+    struct sigaction automatic = {.sa_handler=SIG_DFL, .sa_flags=SA_NOCLDWAIT};
+    sigemptyset(&automatic.sa_mask);
+    assert(!sigaction(SIGCHLD, &automatic, NULL));
     assert(shroot_storage_format(context, NULL, &job) == -ENOTSUP && !job);
     assert(!sigaction(SIGCHLD, &previous, NULL));
 }

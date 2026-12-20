@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "test_directory_entries.h"
+#include "test_fd_count.h"
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -62,7 +64,8 @@ static int owner_sockets_absent(char **cookies) {
         struct dirent *entry=readdir(dir);
         if (!entry) { valid=!errno; break; }
         if (entry->d_name[0]=='.') continue;
-        int fd=atoi(entry->d_name);
+        int fd=md_test_fd_number(entry->d_name);
+        if (fd<0) { valid=0; break; }
         unsigned long long cookie=0;
         socklen_t size=sizeof(cookie);
         if (getsockopt(fd,SOL_SOCKET,SO_COOKIE,&cookie,&size)) {
@@ -73,6 +76,27 @@ static int owner_sockets_absent(char **cookies) {
         if (fd==STDIN_FILENO && cookie==control) seen=1;
     }
     return !closedir(dir) && valid && seen;
+}
+
+static int hold_tree(char **cookies) {
+    if (cookies && !owner_sockets_absent(cookies)) return 41;
+    int started[2];
+    if (pipe2(started,O_CLOEXEC)) return 10;
+    pid_t child=fork();
+    if (child<0) return 10;
+    if (!child) {
+        if (close(started[0])) return 11;
+        if (cookies && !owner_sockets_absent(cookies)) return 41;
+        if (write(started[1],"+",1)!=1 || close(started[1])) return 11;
+    } else {
+        if (close(started[1])) return 11;
+        /* EVENT_WAIT: only announce a live tree once the child ran its checks.
+         * Early child exit gives EOF; the harness bounds startup. */
+        char mark;
+        if (read(started[0],&mark,1)!=1 || mark!='+' || close(started[0])) return 11;
+        if (write(STDOUT_FILENO,"ready\n",6)!=6) return 11;
+    }
+    for (;;) pause();
 }
 
 enum test_policy { PERMIT, DENY_PRIORITY, DENY_PRIORITY_AND_TAGGED_IDS };
@@ -217,6 +241,17 @@ static int inherited_umask(const char *value) {
     return 0;
 }
 
+static int check_read_only_token(int directory) {
+    int fd=openat(directory,"token",O_RDWR);
+    if (fd<0 && errno==EROFS) return 0;
+    if (fd<0) perror("read-only open");
+    else {
+        close(fd);
+        fputs("read-only mount admitted a writer\n",stderr);
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strncmp(argv[1], "umask=", 6)) return inherited_umask(argv[1] + 6);
     if (argc==2 && !strcmp(argv[1],"private-loopback")) return private_loopback();
@@ -305,21 +340,24 @@ int main(int argc, char **argv) {
     }
     if (argc==2 && !strcmp(argv[1],"external-folders")) {
         const char *rw="/mnt/android/Work",*ro="/mnt/android/Read only";
-        int wd=open(rw,O_RDONLY|O_DIRECTORY),rd=open(ro,O_RDONLY|O_DIRECTORY);
-        if (wd<0 || rd<0) { perror("open mount roots"); return 1; }
-        DIR *names=fdopendir(dup(rd));
-        if (!names) { perror("read directory"); return 1; }
-        int found=0;
-        struct dirent *entry;
-        while ((entry=readdir(names))) found+=!strcmp(entry->d_name,"token");
-        if (closedir(names) || found!=1) { fprintf(stderr,"expected token once, found %d\n",found); return 1; }
+        int wd=open(rw,O_RDONLY|O_DIRECTORY);
+        DIR *names=opendir(ro);
+        if (wd<0 || !names) { perror("open mount roots"); return 1; }
+        if (!md_test_directory_exact(names,(const char *[]){"token",NULL})) return 1;
+        int rd=dirfd(names);
         int a=openat(wd,"token",O_RDWR),b=openat(rd,"token",O_RDONLY);
         char data[9];
-        if (a<0 || b<0 || pread(b,data,9,0)!=9 || memcmp(data,"read-only",9)
-                || pwrite(a,"updated",7,0)!=7) { perror("folder IO"); return 1; }
-        if (openat(rd,"token",O_RDWR)>=0 || errno!=EROFS) { perror("read-only open"); return 1; }
-        if (!mount(NULL,ro,NULL,MS_REMOUNT|MS_BIND|MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL)) return 1;
-        if (close(a) || close(b) || close(rd) || close(wd) || umount(ro)) { perror("unmount"); return 1; }
+        if (a<0 || b<0 || pwrite(a,"new-value",9,0)!=9
+                || pread(a,data,9,0)!=9 || memcmp(data,"new-value",9)
+                || pread(b,data,9,0)!=9 || memcmp(data,"read-only",9)) {
+            fprintf(stderr,"unexpected external folder IO, errno=%d\n",errno); return 1;
+        }
+        if (check_read_only_token(rd)) return 1;
+        if (!mount(NULL,ro,NULL,MS_REMOUNT|MS_BIND|MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL) || errno!=EPERM) {
+            perror("unlock read-only mount"); return 1;
+        }
+        if (check_read_only_token(rd)) return 1;
+        if (close(a) || close(b) || closedir(names) || close(wd) || umount(ro)) { perror("unmount"); return 1; }
         if (!access("/mnt/android/Read only/token",F_OK) || errno!=ENOENT || access("/mnt/android/Work/token",F_OK)) return 1;
         puts("PASS external FUSE: independent mounts, data, locked ro and ordinary umount"); return 0;
     }
@@ -487,12 +525,8 @@ int main(int argc, char **argv) {
         puts("PASS guest limits: inherited soft/hard, raised soft, independent service budget");
         return 0;
     }
-    if ((argc == 2 && !strcmp(argv[1], "hold")) || (argc == 5 && !strcmp(argv[1], "hold-owner"))) {
-        if (argc==5 && !owner_sockets_absent(argv+2)) return 41;
-        if (fork() < 0) return 10;
-        if (write(1, "ready\n", 6) != 6) return 11;
-        for (;;) pause();
-    }
+    if (argc == 2 && !strcmp(argv[1], "hold")) return hold_tree(NULL);
+    if (argc == 5 && !strcmp(argv[1], "hold-owner")) return hold_tree(argv+2);
     if (argc == 2 && !strcmp(argv[1], "exit42")) return 42;
     if (argc != 2 || strcmp(argv[1], "spaces ' ; $(false)")) return 1;
     const char *value = getenv("LIBSHROOT_TEST");

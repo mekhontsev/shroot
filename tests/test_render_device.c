@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "render_device.h"
 #include "control_ioctl.h"
+#include "private_tree.h"
+#include "test_close_fault.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include "../src/drm_abi.h"
 #include <errno.h>
@@ -9,6 +12,7 @@
 #include <linux/dma-heap.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
@@ -58,7 +62,42 @@ static void closed(void) {
     for (int i=0;i<count;++i) assert(fcntl(descriptors[i],F_GETFD)==-1 && errno==EBADF);
     count=0; calls=0;
 }
+enum file_fault { NONE, SHORT, INTERRUPT, NO_PROGRESS, CLOSE_ERROR, BOTH_ERRORS };
+static enum file_fault fault;
+ssize_t __real_write(int,const void *,size_t);
+ssize_t __wrap_write(int fd,const void *data,size_t size) {
+    enum file_fault current=fault;
+    fault=NONE;
+    if (current==SHORT) return __real_write(fd,data,1);
+    if (current==INTERRUPT) { errno=EINTR; return -1; }
+    if (current==NO_PROGRESS) return 0;
+    if (current==CLOSE_ERROR || current==BOTH_ERRORS) md_test_close_fd=fd;
+    if (current==BOTH_ERRORS) { errno=ENOSPC; return -1; }
+    return __real_write(fd,data,size);
+}
+static void sysfs(struct md_control_file file,enum file_fault inject,int expected) {
+    char name[]="render-sysfs-XXXXXX";
+    assert(mkdtemp(name));
+    int root=openat(AT_FDCWD,name,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+    assert(root>=0);
+    const char *dirs[]={"bus","class","devices","dev","dev/char"};
+    for (unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);++i) assert(!mkdirat(root,dirs[i],0700));
+    fault=inject;
+    int error=md_render_device_sysfs(file,root);
+    assert(md_test_close_fd<0 && !fault);
+    if (!error) {
+        const char text[]="MODALIAS=platform:shroot-gpu\n";
+        char data[sizeof(text)];
+        int fd=openat(root,"dev/char/226:128/device/uevent",O_RDONLY|O_CLOEXEC);
+        assert(fd>=0 && read(fd,data,sizeof(data))==sizeof(text)-1);
+        assert(!memcmp(data,text,sizeof(text)-1) && !close(fd));
+    }
+    assert(!close(root) && !md_private_tree_discard(AT_FDCWD,name));
+    if (error!=expected) fprintf(stderr,"sysfs fault %d: got %d expected %d\n",inject,error,expected);
+    assert(error==expected);
+}
 int main(void) {
+    md_test_prepare_fd_export();
     for (failure=1;failure<=5;++failure) {
         struct md_control_file f={0};
         assert(md_render_device_admit(&f,0)<0 && !f.ops);
@@ -68,15 +107,24 @@ int main(void) {
     failure=0;
     struct md_control_file f={0};
     assert(md_render_device_admit(&f,1)==0 && calls==5 && md_render_device_is_node(f));
+    sysfs(f,NONE,0);
+    sysfs(f,CLOSE_ERROR,-EIO);
+    sysfs(f,SHORT,0);
+    sysfs(f,INTERRUPT,0);
+    sysfs(f,NO_PROGRESS,-EIO);
+    sysfs(f,BOTH_ERRORS,-ENOSPC);
     struct stat st;
     assert(!f.ops->stat(f.context,&st) && S_ISCHR(st.st_mode) && st.st_rdev==makedev(226,128));
     struct md_control_ioctl spec;
     assert(!f.ops->ioctl_spec(f.context,DRM_IOCTL_VERSION,&spec));
     long size=md_control_ioctl_size(&spec);
     assert(size>(long)sizeof(struct drm_version) && size<=MD_CONTROL_IOCTL_MAX);
-    unsigned char data[512]={0};
+    _Alignas(struct drm_version) unsigned char data[512]={0};
+    assert(size<=(long)sizeof(data));
     struct drm_version *version=(void *)data;
     version->name=(char *)1; version->name_len=SIZE_MAX;
+    assert(f.ops->ioctl(f.context,NULL,DRM_IOCTL_VERSION,1,data,(size_t)size-1)==-EINVAL);
+    assert(f.ops->ioctl(f.context,NULL,DRM_IOCTL_GET_CAP,1,data,(size_t)size)==-ENOTTY);
     assert(!f.ops->ioctl(f.context,NULL,DRM_IOCTL_VERSION,1,data,(size_t)size));
     assert(version->version_major==1 && version->name==(char *)1 && version->name_len==6);
     assert(!memcmp(data+sizeof(*version),"shroot",6));

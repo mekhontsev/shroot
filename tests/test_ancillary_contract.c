@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -791,11 +792,15 @@ static void rights_error_consumers(unsigned publication) {
 static void watch_receive_fault(unsigned mode) {
     int sockets[2]; assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,sockets));
     char name[32]; snprintf(name,sizeof(name),"received-watch-%u",mode);
+    /* Preserve the single-byte datagram and cold receiver. The registration
+     * belongs to the sender, independently of the transferred queue. */
+    int *wd=mmap(NULL,sizeof(*wd),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    assert(wd!=MAP_FAILED);
     pid_t sender=fork(); assert(sender>=0);
     if (!sender) {
         assert(!close(sockets[1]));
         int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC); assert(watch>=0);
-        assert(inotify_add_watch(watch,".",IN_CREATE)>=0);
+        *wd=inotify_add_watch(watch,".",IN_CREATE); assert(*wd>0);
         int file=open(name,O_CREAT|O_EXCL|O_WRONLY,0600); assert(file>=0 && !close(file));
         if (mode==2) {
             struct sockaddr_un address={.sun_family=AF_UNIX};
@@ -832,12 +837,12 @@ static void watch_receive_fault(unsigned mode) {
     struct pollfd wait={.fd=received,.events=POLLIN};
     /* EVENT_WAIT: queued inotify event; expiry fails the fixture. */
     assert(poll(&wait,1,5000)==1 && (wait.revents&POLLIN));
-    union { struct inotify_event align; char bytes[128]; } event={0};
-    ssize_t n=read(received,event.bytes,sizeof(event.bytes));
-    assert(n>=(ssize_t)sizeof(struct inotify_event) && n==(ssize_t)(sizeof(event.align)+event.align.len));
-    assert(event.align.mask==IN_CREATE && event.align.len && !strcmp(event.align.name,name));
-    assert(read(received,event.bytes,sizeof(event.bytes))==-1 && errno==EAGAIN);
+    char event[128];
+    ssize_t n=read(received,event,sizeof(event));
     int status; assert(waitpid(sender,&status,0)==sender && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(md_test_watch_named(event,n,*wd,IN_CREATE,name));
+    assert(read(received,event,sizeof(event))==-1 && errno==EAGAIN);
+    assert(!munmap(wd,sizeof(*wd)));
     assert(!close(received) && !close(sockets[1]) && !munmap(memory,2*page) && !unlink(name));
     printf("OBS rights-watch-fault mode=%u result=%ld errno=%d event=IN_CREATE cloexec=1\n",mode,result,error);
 }

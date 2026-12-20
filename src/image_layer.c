@@ -237,7 +237,7 @@ static int entry_file(struct layer_writer *writer, struct archive *ar, struct ar
                     || (st.st_mode & 07777) != (0600 | ((archive_entry_perm(entry) & 0111) ? 0100 : 0))
                     || st.st_mtim.tv_sec != archive_entry_mtime(entry)
                     || st.st_mtim.tv_nsec != archive_entry_mtime_nsec(entry)) r = -ESTALE;
-            if (!r) r = mdi_import_shared(s, source, backing, &node);
+            if (!r) r = mdi_import_shared(s, source, backing, md_fd_identity(&st), &node);
             /* Reapplying a layer can replace one name while a hardlink retains
              * its previous inode. Equal provenance must not merge those objects. */
             if (r == -EEXIST) { shared = 0; r = 0; }

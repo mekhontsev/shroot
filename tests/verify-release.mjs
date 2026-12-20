@@ -1,4 +1,5 @@
 import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 
 // Debian 12 archive primary key: https://ftp-master.debian.org/keys.html
@@ -8,6 +9,19 @@ export const archiveSuites = {
   // The selected trixie Release is signed by this still-active archive key.
   trixie: {version: 12, fingerprint: archiveFingerprint},
 };
+export const indexName = 'main/binary-arm64/Packages.xz';
+export function sha256(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
+
+export function verifyIndex(release, index) {
+  const hashes = /^SHA256:\n((?:[ \t]+[^\n]*\n?)+)/m.exec(release.toString())?.[1];
+  const record = hashes?.split('\n').map(line => line.trim().split(/\s+/))
+    .find(fields => fields[2] === indexName);
+  if (!record) throw new Error('Release has no SHA256 for ARM64 package index');
+  if (index.length !== Number(record[1]) || sha256(index) !== record[0])
+    throw new Error('Package index integrity mismatch');
+  return record[0];
+}
+
 export function verifyRelease(keyring, home, signature, release, suite = 'bookworm') {
   const expected = archiveSuites[suite]?.fingerprint;
   if (!expected) throw new Error('Unsupported Debian suite');

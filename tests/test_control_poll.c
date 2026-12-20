@@ -3,7 +3,7 @@
 #include "proc_sysctl.h"
 #include "task_resources.h"
 #include "uts_namespace.h"
-#include "control_epoll.h"
+#include "test_epoll_delivery.h"
 #include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
@@ -46,20 +46,20 @@ static void epoll_sysctl(void) {
     struct epoll_event events[4];
     assert(!interest(q,10,a,0,100));
     assert(!interest(q,11,b,EPOLLPRI,101));
-    assert(!md_control_epoll_collect(q,events,4));
+    assert(!md_test_epoll_collect(q,events,4));
     assert(!md_uts_namespace_set(uts,0,"epoll-test",10));
     char text[64]={0};
     assert(md_proc_file_read_at(a,uts,NULL,text,sizeof(text),0)==11);
     assert(!strcmp(text,"epoll-test\n"));
-    assert(md_control_epoll_collect(q,events,4)==2);
+    assert(md_test_epoll_collect(q,events,4)==2);
     for (int i=0;i<2;++i) assert((events[i].data.u64==100 && events[i].events==EPOLLERR)
         || (events[i].data.u64==101 && events[i].events==(EPOLLERR|EPOLLPRI)));
-    assert(!md_control_epoll_collect(q,events,4));
+    assert(!md_test_epoll_collect(q,events,4));
     /* Constant sysctls have poll semantics without a notification transport. */
     assert(!interest(q,12,constant,EPOLLIN|EPOLLET,102));
-    assert(md_control_epoll_collect(q,events,4)==1 && events[0].data.u64==102
+    assert(md_test_epoll_collect(q,events,4)==1 && events[0].data.u64==102
         && events[0].events==EPOLLIN);
-    assert(!md_control_epoll_collect(q,events,4));
+    assert(!md_test_epoll_collect(q,events,4));
     md_control_epoll_release(q);
     md_proc_file_release(a); md_proc_file_release(b); md_proc_file_release(constant);
     md_uts_namespace_release(uts); md_identity_release(&id);

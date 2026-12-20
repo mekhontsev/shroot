@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "event_wait.h"
 #include "process_owner.h"
+#include "test_child.h"
 #include <assert.h>
 #include <errno.h>
 #include <signal.h>
@@ -82,10 +83,16 @@ int main(int argc, char **argv) {
     }
     char mark;
     assert(!close(ready[1]) && read(ready[0], &mark, 1) == 1 && mark == 'r');
-    assert(!close(ready[0]) && !kill(guard, SIGTERM));
+    assert(!close(ready[0]));
+    pid_t owned = guard, invalid = -1;
     int status;
-    assert(waitpid(guard, &status, 0) == guard);
+    assert(md_test_wait_child(&invalid, &status, WNOHANG) == -1 && errno == ECHILD);
+    assert(!md_test_wait_child(&owned, &status, WNOHANG) && owned == guard);
+    assert(!kill(guard, SIGTERM));
+    assert(md_test_wait_child(&owned, &status, 0) == guard && !owned);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGTERM);
+    owned = guard;
+    assert(md_test_wait_child(&owned, &status, WNOHANG) == -1 && errno == ECHILD && !owned);
     assert(!md_process_cancellation(inherited.fd));
     assert(!close(inherited.fd) && !md_process_signals_restore(&inherited));
     puts("PASS guardian: final reap distinguishes completed cancellation from a live child");

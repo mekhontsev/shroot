@@ -15,6 +15,7 @@ def main():
     try:
         store = suite.prepare('astra-arm64', args.layout)
         suite.command(suite.run(store, '--env', 'LC_ALL=C', '--', '/bin/bash', '-ec', '''
+set -o pipefail
 cat /etc/os-release
 test "$(id -u)" = 0
 test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.28'

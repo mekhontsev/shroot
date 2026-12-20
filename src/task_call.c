@@ -222,7 +222,7 @@ int md_task_call_again(struct md_task_call *f,const struct md_task_call_argument
         if (error) return error;
     }
     f->arguments=*arguments; f->stage=CALL_ENTRY; f->effect=MD_EFFECT_UNSTARTED;
-    f->interrupt_requested=0; f->interrupted_entry=0;
+    f->interrupt_requested=0; f->interrupted_entry=0; f->service_interrupt=0;
     if (collected) return invoke(f);
     if (f->boundary==MD_TASK_CALL_ENTRY || f->boundary==MD_TASK_CALL_SECCOMP) {
         return replace_entry(f);
@@ -437,10 +437,14 @@ static int task_call_event(struct md_task_call *f,int status,int collect) {
         if (error) return error;
         mask=blocked;
     }
-    if (!interruptible && md_syscall_restarting(f->result)) {
+    int service_interrupt=f->service_interrupt && !f->interrupt_requested;
+    f->service_interrupt=0;
+    if ((!interruptible || service_interrupt) && md_syscall_restarting(f->result)) {
         /* EVENT_WAIT: let the kernel restore orig_x0/restart_block and stop at
          * the restarted entry. A group stop must not complete the injection
-         * with an internal ERESTART result or repeat a completed side effect. */
+         * with an internal ERESTART result or repeat a completed side effect.
+         * A service stop must not send an admitted operation back to its
+         * listener either. calling() restores the real mask at re-entry. */
         if (f->result==-516) f->active_number=SYS_restart_syscall;
         f->stage=CALL_ENTRY;
         return trace(f,PTRACE_SYSCALL,NULL,NULL);

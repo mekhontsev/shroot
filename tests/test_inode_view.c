@@ -6,6 +6,7 @@
 #include "inode_xattr.h"
 #include "inode_watch.h"
 #include "fs_operation.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -120,9 +122,9 @@ static int watched(struct md_inode_store *s,int watcher,const char *name,unsigne
     if (size==-EAGAIN) return 0;
     assert(size>=0); int found=0;
     for (size_t at=0;at<(size_t)size;) {
-        const struct inotify_event *e=(const void *)(data+at);
-        if ((e->mask&mask) && e->len && !strcmp(e->name,name)) ++found;
-        at+=sizeof(*e)+e->len;
+        struct md_test_watch_event e;
+        assert(md_test_watch_next(data,(size_t)size,&at,&e));
+        if ((e.mask&mask) && *e.name && !strcmp(e.name,name)) ++found;
     }
     return found;
 }
@@ -241,12 +243,15 @@ static void overlay_credentials(struct md_inode_store *s) {
         assert(!md_inode_mkdir(s,-1,dirs[i],0755));
         owned_metadata(s,dirs[i],1000,1000,i ? 0700 : 0755);
     }
-    const char *files[]={"/policy-lower/secret","/policy-lower/owned","/policy-lower/group"};
-    for (unsigned i=0;i<3;++i) {
+    const char *files[]={"/policy-lower/secret","/policy-lower/owned","/policy-lower/group",
+        "/policy-lower/restrict","/policy-lower/private"};
+    for (unsigned i=0;i<sizeof(files)/sizeof(files[0]);++i) {
         int fd=md_inode_open(s,-1,files[i],O_CREAT|O_RDWR,0600); assert(fd>=0); close(fd);
     }
     owned_metadata(s,files[1],1000,1000,0666);
     owned_metadata(s,files[2],0,2345,0040);
+    owned_metadata(s,files[3],1000,1000,0600);
+    assert(!md_inode_mkdir(s,-1,"/policy-lower/locked",0555));
     assert(!md_inode_mkdir(s,-1,"/policy-upper/sticky",01777));
     owned_metadata(s,"/policy-upper/sticky",0,0,01777);
     int sticky=md_inode_open(s,-1,"/policy-upper/sticky/victim",O_CREAT|O_RDWR,0644);
@@ -292,8 +297,16 @@ static void overlay_credentials(struct md_inode_store *s) {
     assert(md_inode_open(view,-1,"/group",O_RDONLY,0)==-EACCES);
     view->identity=&root;
     struct md_inode_custody_parcel parcel={0};
-    assert(!md_inode_custody_export(view->lifetime,&parcel) && parcel.count==4);
     struct md_inode_lifetime *lifetime=NULL;
+    unsigned before=md_test_open_fds();
+    assert(!md_inode_custody_export(view->lifetime,&parcel) && parcel.count==4);
+    /* A valid sealed store manifest is not a credential snapshot. */
+    assert(!close(parcel.fd[3]));
+    parcel.fd[3]=fcntl(parcel.fd[0],F_DUPFD_CLOEXEC,3);
+    assert(parcel.fd[3]>=0);
+    assert(md_inode_custody_import(&parcel,s->lifetime->root,&lifetime)==-EPROTO);
+    assert(!parcel.count && !lifetime && md_test_open_fds()==before);
+    assert(!md_inode_custody_export(view->lifetime,&parcel) && parcel.count==4);
     assert(!md_inode_custody_import(&parcel,s->lifetime->root,&lifetime));
     assert(lifetime->overlay_identity && lifetime->overlay_identity->uid.fs==1000
         && md_identity_in_group(lifetime->overlay_identity,2345));
@@ -302,6 +315,30 @@ static void overlay_credentials(struct md_inode_store *s) {
     md_inode_lifetime_release(lifetime);
     view->identity=&root;
     assert(md_inode_open(view,-1,"/secret",O_RDONLY,0)==-EACCES);
+    /* A freshly allocated upper directory starts private to the mounter.
+     * Its copied owner and mode govern publication of the very first child. */
+    int created=md_inode_mkdir(view,-1,"/locked/new",0700);
+    if (created!=-EACCES) fprintf(stderr,"first child in read-only lower directory: %d\n",created);
+    assert(created==-EACCES);
+    assert(md_inode_stat(view,-1,"/locked/new",0,&state)==-ENOENT);
+    assert(md_inode_stat(s,upper,"locked",0,&state)==-ENOENT);
+    /* A namespace operation can require the same lower read as a writable open.
+     * The caller is root, but the saved mount identity cannot copy this body. */
+    int link_result=md_inode_link(view,-1,"/secret",-1,"/secret-link",0);
+    int move_result=md_inode_rename(view,-1,"/private",-1,"/secret-moved",0);
+    assert(link_result==-EACCES && move_result==-EACCES);
+    assert(!md_inode_stat(view,-1,"/secret",0,&state) && state.st_nlink==1);
+    assert(!md_inode_stat(view,-1,"/private",0,&state) && state.st_nlink==1);
+    assert(md_inode_stat(s,upper,"private",0,&state)==-ENOENT);
+    assert(md_inode_stat(view,-1,"/secret-link",0,&state)==-ENOENT);
+    assert(md_inode_stat(view,-1,"/secret-moved",0,&state)==-ENOENT);
+    assert(md_inode_stat(s,upper,"secret",0,&state)==-ENOENT);
+    assert(md_inode_stat(s,upper,"secret-link",0,&state)==-ENOENT);
+    assert(md_inode_stat(s,upper,"secret-moved",0,&state)==-ENOENT);
+    change=(struct md_fs_request){.operation=MD_FS_CHMOD,.directory={-1,-1},.path={"/restrict",NULL},.mode=0};
+    assert(!md_inode_metadata(view,&change));
+    assert(!md_inode_stat(s,upper,"restrict",0,&state) && !(state.st_mode&0777));
+    assert(!md_inode_stat(s,lower,"restrict",0,&state) && (state.st_mode&0777)==0600);
     fd=md_inode_open(view,-1,"/group",O_RDONLY,0); assert(fd>=0); close(fd);
     owned_metadata(s,dirs[1],0,0,0700);
     assert(md_inode_open(view,-1,"/denied",O_CREAT|O_RDWR,0600)==-EACCES);
@@ -331,6 +368,8 @@ static void snapshot_aliases(struct md_inode_store *s, const char *base) {
     assert(!md_inode_store_open(path,1,&a));
     int file=md_inode_open(a,-1,"/file",O_CREAT|O_WRONLY,0600); assert(file>=0);
     assert(write(file,"shared",6)==6); close(file);
+    file=md_inode_open(a,-1,"/restricted",O_CREAT|O_WRONLY,0000); assert(file>=0);
+    assert(write(file,"secret",6)==6); close(file);
     assert(!md_inode_store_seal(a));
     snprintf(path,sizeof(path),"%s/shared-snapshot",base);
     assert(!md_inode_store_open(path,1,&b) && !md_inode_snapshot(a,b));
@@ -351,7 +390,12 @@ static void snapshot_aliases(struct md_inode_store *s, const char *base) {
     assert(ar>=0 && br>=0 && cr>=0);
     assert(!md_inode_view_create(s,MD_FILESYSTEM_OVERLAY,&view));
     assert(!md_inode_overlay_layer(view,a,ar,1));
-    assert(!md_inode_overlay_layer(view,b,br,1));
+    int layered=md_inode_overlay_layer(view,b,br,1);
+    if (layered) fprintf(stderr,"shared lower with unreadable body: %d\n",layered);
+    assert(!layered);
+    struct stat restricted;
+    assert(!md_inode_stat(view,-1,"/restricted",0,&restricted));
+    assert(!(restricted.st_mode&0777) && restricted.st_size==6);
     file=md_inode_open(view,-1,"/file",O_RDONLY,0); assert(file>=0);
     int original=md_inode_open(a,-1,"/file",O_RDONLY,0); assert(original>=0);
     struct stat first,second;
@@ -364,6 +408,28 @@ static void snapshot_aliases(struct md_inode_store *s, const char *base) {
     assert(!md_inode_fstat(view,file,&first) && !md_inode_fstat(view,distinct,&second));
     assert(first.st_uid!=4242 && second.st_uid==4242 && second.st_gid==4343);
     close(file); close(original); close(distinct); close(ar); close(br); close(cr);
+    /* Different metadata requires a real copy. Compare with the kernel's
+     * permission to read the source, independently of logical mode bits. */
+    struct md_inode_store *d=NULL;
+    snprintf(path,sizeof(path),"%s/shared-private",base);
+    assert(!md_inode_store_open(path,1,&d) && !md_inode_snapshot(a,d));
+    assert(!md_inode_rename(d,-1,"/restricted",-1,"/private",0));
+    owned_metadata(d,"/private",4242,4343,0644);
+    assert(!md_inode_store_seal(d));
+    int dr=md_inode_open(d,-1,"/",O_RDONLY|O_DIRECTORY,0); assert(dr>=0);
+    assert(!mdi_begin(a,0) && !mdi_catalogue_lookup(a,mdi_root(a),"restricted",&node));
+    assert(!mdi_finish(a,0));
+    int control=openat(a->objects,node.backing,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    int expected=control<0 ? -errno : 0;
+    assert(!expected || expected==-EACCES);
+    if (control>=0) close(control);
+    assert(md_inode_overlay_layer(view,d,dr,1)==expected);
+    assert(md_inode_stat(view,-1,"/private",0,&second)==(expected ? -ENOENT : 0));
+    if (!expected) assert(second.st_uid==4242 && second.st_size==6);
+    assert(!md_inode_stat(view,-1,"/restricted",0,&second) && second.st_ino==restricted.st_ino
+        && !(second.st_mode&0777) && second.st_size==6);
+    printf("PASS snapshot aliases: unreadable identity shared, distinct copy host result=%d\n",expected);
+    close(dr); md_inode_store_close(d);
     md_inode_store_close(view); md_inode_store_close(a); md_inode_store_close(b); md_inode_store_close(c);
     collect(s); assert(views(s)==1);
     for (unsigned i=1;i<MDI_SOURCES;++i) assert(s->lifetime->sources[i]<0);
@@ -711,7 +777,7 @@ void test_inode_view(const char *base) {
     assert(views(s)==2 && md_inode_store_seal(s)==-EBUSY);
     assert(!mdi_begin(view,1));
     struct mdi_node projected;
-    assert(!mdi_import_shared(view,0,lower.backing,&projected));
+    assert(!mdi_import_shared(view,0,lower.backing,mdi_physical_id(&lower),&projected));
     assert(!mdi_add_name(view,mdi_root(view),"file",projected.id));
     assert(!mdi_commit(view,0));
     assert(strcmp(projected.id,lower.id) && !strcmp(projected.scope,view->lifetime->scope));

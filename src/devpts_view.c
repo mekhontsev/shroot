@@ -242,7 +242,7 @@ int md_devpts_open(struct md_devpts *p,int fd,const struct stat *physical,int fl
         const struct md_identity *id,int native_plan,struct md_open_completion *completion) {
     /* A slave already has a stable endpoint. Master allocation must publish
      * membership, and append may require more than a single caller open. */
-    if (native_plan && ((flags&(O_PATH|O_APPEND)) || !md_pty_slave(physical,NULL))) return -EXDEV;
+    if (native_plan && ((flags&(O_PATH|O_APPEND)) || !md_pty_slave(physical,NULL))) return MD_OPEN_PLAN_DECLINED;
     struct stat st=*physical;
     int r=md_devpts_project(p,&st); if (r) return r;
     if (!(flags&O_PATH)) {

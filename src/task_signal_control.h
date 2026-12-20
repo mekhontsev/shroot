@@ -20,17 +20,20 @@ struct md_task_signal_control {
     struct md_task_call native;
     int restoring, restore_ready;
 };
-/* Signal action exchange. Returns 1 complete, 0 resumed,
- * negative infrastructure failure; syscall errors are in result. */
+/* Service the shared signal operation at a stopped syscall. Return 1 when
+ * complete, 0 when resumed, or a coordination request from signal_operation.h.
+ * Infrastructure errors are negative; syscall errors are in the result. */
 int md_task_signal_control_begin(struct md_task_signal_control *,
     long (*trace)(int,pid_t,void *,void *),pid_t,const struct user_pt_regs *,const struct seccomp_data *,
-    uintptr_t call,uintptr_t returned,
-    struct md_signal_actions *,int *blocked,void *scratch,uintptr_t peer,size_t capacity);
+    uintptr_t call,uintptr_t returned,struct md_signal_actions *,struct md_signal_pending *,int *blocked,
+    void (*translate)(void *,siginfo_t *),void *,void *scratch,uintptr_t peer,size_t capacity);
 int md_task_signal_control_event(struct md_task_signal_control *,int status);
 /* RELEASE requests private wait storage; STORAGE publishes a newly allocated
  * page. PARKED relinquishes scratch and the mapping turn until ACQUIRE. */
 int md_task_signal_wait_park(struct md_task_signal_control *,uintptr_t page);
 int md_task_signal_control_continue(struct md_task_signal_control *);
+int md_task_signal_start_wait(struct md_task_signal_control *,int interrupted);
+void md_task_signal_stop_requested(struct md_task_signal_control *);
 int md_task_signal_control_wake(struct md_task_signal_control *);
 int md_task_signal_control_parked(const struct md_task_signal_control *);
 /* An enclosing barrier already issued its interrupt. Recheck the wait after
@@ -38,19 +41,9 @@ int md_task_signal_control_parked(const struct md_task_signal_control *);
 void md_task_signal_control_quiesced(struct md_task_signal_control *);
 int md_task_signal_descriptor_changed(struct md_task_signal_control *,const struct md_signal_fd *);
 void md_task_signal_control_dispose(struct md_task_signal_control *);
-int md_task_signal_descriptor_begin(struct md_task_signal_control *,
-    long (*trace)(int,pid_t,void *,void *),pid_t,const struct user_pt_regs *,const struct seccomp_data *,
-    uintptr_t call,uintptr_t returned,struct md_signal_pending *,int *blocked,
-    void (*translate)(void *,siginfo_t *),void *,void *scratch,uintptr_t peer,size_t capacity);
 /* The caller pins metadata under its FD turn. No table turn spans a wait. */
 int md_task_signal_descriptor_admit(struct md_task_signal_control *,struct md_signal_fd *);
 struct md_task_call *md_task_signal_control_call(struct md_task_signal_control *);
-/* Task-affine sigtimedwait with native queue priorities and a selected logical
- * pending queue. Consumption precedes output copy; waits release admission. */
-int md_task_signal_wait_begin(struct md_task_signal_control *,
-    long (*trace)(int,pid_t,void *,void *),pid_t,const struct user_pt_regs *,const struct seccomp_data *,
-    uintptr_t call,uintptr_t returned,struct md_signal_pending *,int *blocked,void (*translate)(void *,siginfo_t *),void *,
-    void *scratch,uintptr_t peer,size_t capacity);
 /* An interrupted atomic wait retains the kernel's native saved-mask restore.
  * Called at its frame-commit stop, before any handler instruction.
  * On completion next_mask is the handler mask, previous is its disposition. */

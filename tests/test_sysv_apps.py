@@ -108,7 +108,7 @@ DocumentRoot /var/www/html
     write_script(suite, store, '/tmp/md-sysv-apache.conf', config)
     write_script(suite, store, '/var/www/html/sysv.txt', marker)
     program = ['/usr/sbin/apache2', '-DFOREGROUND', '-f', '/tmp/md-sysv-apache.conf']
-    command = ([suite.runner, '--diagnostics', '--store', store, '--', *program]
+    command = (suite.guest(store, '--diagnostics', '--', *program)
                if diagnostics else suite.run(store, '--', *program))
     server = Server(suite, command)
     try:

@@ -27,7 +27,7 @@ void md_fd_capture_cancel(struct md_fd_capture *c) {
     *c=(struct md_fd_capture){0};
 }
 int md_fd_capture_progress(struct md_fd_capture *c, struct md_fd_origins *files, pid_t group,
-        unsigned count, struct md_fd_capture_frame *out) {
+        unsigned count,enum md_fd_capture_mode mode,struct md_fd_capture_frame *out) {
     if (!count || count>MD_FD_CAPTURE_MAX || c->packet.channel || (c->count && c->count!=count)) return -EINVAL;
     int error=0;
     if (!c->result) {
@@ -45,13 +45,14 @@ int md_fd_capture_progress(struct md_fd_capture *c, struct md_fd_origins *files,
         if (!error && !c->channel) error=md_fd_channel_new(&c->channel);
         if (error) return error;
     }
-    *out=(struct md_fd_capture_frame){.endpoint=c->endpoint,.offset=c->offset};
+    unsigned offset=c->result->count;
+    *out=(struct md_fd_capture_frame){.endpoint=c->endpoint,.offset=offset};
     if (c->checking) return MD_FD_CAPTURE_CHECK;
     if (c->endpoint<0) return MD_FD_CAPTURE_ADMIT;
-    unsigned n=count-c->offset;
+    if (c->result->truncated) return 0;
+    unsigned n=md_fd_capture_chunk(count-offset);
     if (!n) return 0;
-    if (n>MD_FD_RECEIPT_MAX) n=MD_FD_RECEIPT_MAX;
-    error=md_fd_channel_capture_vector_begin(c->channel,group,n,c->result->fds+c->offset,&c->packet);
+    error=md_fd_channel_capture_vector_begin(c->channel,group,n,c->result,mode,&c->packet);
     if (error) return error;
     out->count=n; out->token=c->packet.request;
     return MD_FD_CAPTURE_SEND;
@@ -66,17 +67,14 @@ int md_fd_capture_admit(struct md_fd_capture *c,struct md_fd_origins *files,cons
     if (!c->channel || c->checking || c->packet.channel) return -EPERM;
     return md_fd_channel_admit_input(&c->channel,files,&c->endpoint,&c->confirmed,gate,NULL);
 }
-int md_fd_capture_sent(struct md_fd_capture *c, long sent) {
+int md_fd_capture_sent(struct md_fd_capture *c,long sent) {
     if (sent<0) return (int)sent;
     if (!c->packet.channel) return -EINVAL;
-    unsigned count=c->packet.expected;
     if (sent!=sizeof(uint64_t)) return -EPROTO;
-    int error=md_fd_channel_capture_vector_finish(&c->packet);
-    if (!error) { c->offset+=count; c->result->count=c->offset; }
-    return error;
+    return md_fd_channel_capture_vector_finish(&c->packet);
 }
 struct md_received_fds *md_fd_capture_take(struct md_fd_capture *c) {
-    if (c->offset!=c->count || c->packet.channel) return NULL;
+    if (!c->result || (!c->result->truncated && c->result->count!=c->count) || c->packet.channel) return NULL;
     struct md_received_fds *result=c->result; c->result=NULL;
     md_fd_capture_cancel(c); return result;
 }

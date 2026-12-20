@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
 #include "file_open.h"
+#include "open_request.h"
 #include "pty_device.h"
 #include "host_open.h"
 #include "interruptible_call.h"
@@ -41,7 +42,7 @@ int md_open_device_node(unsigned index,const char **path,uint64_t *device) {
 }
 int md_open_caller_pin(int fd,unsigned mode,struct md_open_completion *completion) {
     long pin=C(fcntl,fd,F_DUPFD_CLOEXEC,3,0,0,0);
-    if (pin>=0) *completion=(struct md_open_completion){.kind=MD_OPEN_CALLER,.mode=mode&S_IFMT};
+    if (pin>=0) *completion=md_open_caller(mode);
     return (int)pin;
 }
 int md_open_plan_pin(int fd,const struct stat *physical,struct md_open_completion *completion) {
@@ -74,7 +75,7 @@ int md_open_device(unsigned mode,uint64_t device,int flags,int caller,struct md_
 
 unsigned md_open_plan_path(char path[64],unsigned pid,unsigned fd,unsigned flags,unsigned mode) {
     unsigned length=md_descriptor_path(path,pid,fd);
-    if (flags&O_PATH) flags&=O_PATH|O_CLOEXEC|O_DIRECTORY|O_NOFOLLOW;
+    flags=md_open_effective_flags(flags);
     if ((flags&O_NOFOLLOW) && S_ISDIR(mode)) {
         /* The trailing slash follows the private magic link, not an extra
          * '.' lookup requiring search permission on the admitted directory. */
@@ -150,7 +151,7 @@ int md_reopen_file(int fd,int flags,const struct stat *st,struct md_open_complet
     if (flags & ~(O_PATH|O_CLOEXEC|O_NONBLOCK|O_DIRECTORY|MD_O_LARGEFILE|MD_O_ACCMODE
             |O_APPEND|O_TRUNC|O_NOFOLLOW|O_SYNC|O_DSYNC|O_DIRECT|O_NOCTTY|O_NOATIME)) return -EINVAL;
     if ((flags&MD_O_ACCMODE)==MD_O_ACCMODE || ((flags&O_TRUNC) && !(flags&MD_O_ACCMODE))) return -EINVAL;
-    if (flags&O_PATH) flags&=O_PATH|O_CLOEXEC|O_DIRECTORY|O_NOFOLLOW;
+    flags=md_open_effective_flags(flags);
     struct stat observed;
     if (!st) {
         long error=C(fstat,fd,&observed,0,0,0,0);
@@ -170,6 +171,8 @@ int md_reopen_file(int fd,int flags,const struct stat *st,struct md_open_complet
          * belongs to pathname lookup, not to this retained-object boundary. */
         if (flags&O_NOFOLLOW) return (int)C(fcntl,fd,F_DUPFD_CLOEXEC,3,0,0,0);
     }
+    if (S_ISREG(st->st_mode) && (flags&(O_NOFOLLOW|O_PATH))==O_NOFOLLOW)
+        completion->pinned_nofollow=1;
     return open_pinned(fd,flags,st->st_mode);
 }
 static long interruptible_open(void *context,const char *path,int flags) {

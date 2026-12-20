@@ -11,9 +11,6 @@ set(CMAKE_INSTALL_PREFIX "${prefix}" CACHE PATH "Termux installation prefix")
 set(SHROOT_DEFAULT_LIBRARY "${prefix}/var/lib/shroot" CACHE STRING "Termux CLI library")
 set(CPACK_GENERATOR DEB CACHE STRING "Termux package format")
 set(SHROOT_TERMUX_PACKAGE ON CACHE INTERNAL "Building the Termux distribution")
-set(CPACK_INSTALL_DEFAULT_DIRECTORY_PERMISSIONS
-    OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
-    CACHE STRING "Package directory permissions independent of the build user's umask")
 set(CPACK_DEBIAN_PACKAGE_SECTION utils CACHE STRING "Termux package section")
 set(CPACK_PACKAGING_INSTALL_PREFIX "${prefix}" CACHE STRING "Target path inside the package")
 set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE aarch64 CACHE STRING "Termux package architecture")

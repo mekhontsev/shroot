@@ -118,34 +118,35 @@ static long io(void *context,const struct md_control_actor *actor,unsigned opera
     (void)context; (void)actor; (void)operation; (void)data; (void)size; (void)offset; (void)pending;
     return -EINVAL;
 }
-static const char *const version_strings[]={"shroot","20261019","Shroot KGSL buffer discovery"};
+static const char name[]="shroot",date[]="20261019",desc[]="Shroot KGSL buffer discovery";
+static const char *const version_strings[]={name,date,desc};
+#define VERSION_FIELD(member) {offsetof(struct drm_version,member), \
+    offsetof(struct drm_version,member##_len),sizeof(member)-1,MD_CONTROL_OUT}
+static const struct md_control_ioctl version_layout={
+    .size=sizeof(struct drm_version),
+    .direction=MD_CONTROL_IN|MD_CONTROL_OUT|MD_CONTROL_INDIRECT,
+    .fields=sizeof(version_strings)/sizeof(*version_strings),
+    .field={VERSION_FIELD(name),VERSION_FIELD(date),VERSION_FIELD(desc)}
+};
+#undef VERSION_FIELD
 static int ioctl_spec(void *context,unsigned command,struct md_control_ioctl *out) {
     (void)context;
     if (command!=DRM_IOCTL_VERSION) return -ENOTTY;
-    *out=(struct md_control_ioctl){.size=sizeof(struct drm_version),
-        .direction=MD_CONTROL_IN|MD_CONTROL_OUT|MD_CONTROL_INDIRECT,.fields=3,
-        .field={
-            {offsetof(struct drm_version,name),offsetof(struct drm_version,name_len),0,MD_CONTROL_OUT},
-            {offsetof(struct drm_version,date),offsetof(struct drm_version,date_len),0,MD_CONTROL_OUT},
-            {offsetof(struct drm_version,desc),offsetof(struct drm_version,desc_len),0,MD_CONTROL_OUT},
-        }};
-    for (unsigned i=0;i<out->fields;++i) out->field[i].capacity=(unsigned)strlen(version_strings[i]);
+    *out=version_layout;
     return 0;
 }
 static long ioctl_device(void *context,const struct md_control_actor *actor,unsigned command,
         unsigned long argument,void *data,size_t size) {
-    (void)actor; (void)argument;
-    struct md_control_ioctl spec;
-    int error=ioctl_spec(context,command,&spec);
-    if (error) return error;
-    if (md_control_ioctl_size(&spec)!=(long)size) return -EINVAL;
+    (void)context; (void)actor; (void)argument;
+    if (command!=DRM_IOCTL_VERSION) return -ENOTTY;
+    if (size!=(size_t)md_control_ioctl_size(&version_layout)) return -EINVAL;
     struct drm_version *v=data;
     v->version_major=1; v->version_minor=0; v->version_patchlevel=0;
-    size_t offset=spec.size;
-    for (unsigned i=0;i<spec.fields;++i) {
-        size_t length=spec.field[i].capacity;
+    size_t offset=version_layout.size;
+    for (unsigned i=0;i<version_layout.fields;++i) {
+        size_t length=version_layout.field[i].capacity;
         memcpy((char *)data+offset,version_strings[i],length);
-        memcpy((char *)data+spec.field[i].length,&length,sizeof(length));
+        memcpy((char *)data+version_layout.field[i].length,&length,sizeof(length));
         offset+=length;
     }
     return 0;

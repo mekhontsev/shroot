@@ -3,7 +3,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include "test_fd_flags.h"
+#include "test_one_fd.h"
 #include <poll.h>
 #include <sched.h>
 #include <stdio.h>
@@ -43,7 +45,10 @@ static void watch_event(int fd,int wd,unsigned mask) {
     struct pollfd pollfd={.fd=fd,.events=POLLIN};
     /* EVENT_WAIT: the exact terminal operation must produce its event;
      * timeout fails instead of assuming observation caught up. */
-    assert(poll(&pollfd,1,3000)==1 && (pollfd.revents&POLLIN));
+    int ready=poll(&pollfd,1,3000);
+    if (ready!=1 || !(pollfd.revents&POLLIN))
+        fprintf(stderr,"PTY waiting for wd=%d mask=%x: poll=%d revents=%x\n",wd,mask,ready,pollfd.revents);
+    assert(ready==1 && (pollfd.revents&POLLIN));
     struct inotify_event event;
     assert(read(fd,&event,sizeof(event))==sizeof(event));
     if (event.wd!=wd || event.mask!=mask)
@@ -52,7 +57,9 @@ static void watch_event(int fd,int wd,unsigned mask) {
 }
 static void watch_empty(int fd) {
     struct inotify_event event;
-    assert(read(fd,&event,sizeof(event))==-1 && errno==EAGAIN);
+    ssize_t n=read(fd,&event,sizeof(event));
+    if (n==sizeof(event)) fprintf(stderr,"unexpected PTY event wd=%d mask=%x\n",event.wd,event.mask);
+    assert(n==-1 && errno==EAGAIN);
 }
 static void watches(const char *root,int private) {
     char path[96]; snprintf(path,sizeof(path),"%s/ptmx",root);
@@ -118,6 +125,24 @@ static void watches(const char *root,int private) {
     assert(write(pipefd[1],"x",1)==1); close(pipefd[1]);
     int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
     watch_event(watch,wd,IN_CLOSE_NOWRITE); watch_empty(watch);
+    /* A slave may need tracked lifetime events and native data events.
+     * Updating the interest must not allocate a second guest watch. */
+    int mixed=inotify_add_watch(watch,path,IN_MODIFY|IN_MASK_ADD);
+    if (mixed<0) assert(errno==EACCES || errno==EPERM);
+    else {
+        assert(mixed==wd);
+        slave=ioctl(master,TIOCGPTPEER,O_RDWR|O_CLOEXEC|O_NOCTTY); assert(slave>=0);
+        watch_event(watch,wd,IN_OPEN);
+        assert(write(slave,"x",1)==1);
+        watch_event(watch,wd,IN_MODIFY);
+        close(slave); watch_event(watch,wd,IN_CLOSE_WRITE); watch_empty(watch);
+        assert(inotify_add_watch(watch,path,IN_CLOSE|IN_MASK_CREATE)==-1 && errno==EEXIST);
+        assert(inotify_add_watch(watch,path,IN_OPEN)==wd);
+        slave=open(path,O_RDWR|O_CLOEXEC|O_NOCTTY); assert(slave>=0);
+        watch_event(watch,wd,IN_OPEN);
+        assert(write(slave,"y",1)==1);
+        close(slave); watch_empty(watch);
+    }
     assert(!inotify_rm_watch(watch,wd)); watch_event(watch,wd,IN_IGNORED);
     wd=inotify_add_watch(watch,path,IN_OPEN|IN_ONESHOT); assert(wd>=0);
     slave=open(path,O_RDWR|O_NOCTTY|O_CLOEXEC); assert(slave>=0);
@@ -275,12 +300,7 @@ static void peer_transfer(int master,int slave) {
         assert(!unshare(CLONE_NEWNS));
         assert(!umount2("/tmp/pts-a",MNT_DETACH));
         assert(!mount("devpts","/tmp/pts-a","devpts",0,"newinstance,ptmxmode=0666"));
-        char byte; struct iovec iov={&byte,1};
-        union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control;
-        struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control)};
-        assert(recvmsg(sockets[1],&msg,MSG_CMSG_CLOEXEC)==1 && !(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC)));
-        struct cmsghdr *c=CMSG_FIRSTHDR(&msg); assert(c && c->cmsg_type==SCM_RIGHTS);
-        int received; memcpy(&received,CMSG_DATA(c),sizeof(received));
+        int received=md_test_receive_fd(sockets[1],MSG_CMSG_CLOEXEC);
         int peer=ioctl(received,TIOCGPTPEER,O_RDWR|O_NOCTTY|O_NONBLOCK);
         if (peer<0) perror("TIOCGPTPEER");
         assert(peer>=0 && fcntl(peer,F_GETFD)==0 && (md_test_status_flags(peer)&O_NONBLOCK));
@@ -291,18 +311,15 @@ static void peer_transfer(int master,int slave) {
         close(peer); close(received); close(sockets[1]); _exit(0);
     }
     close(sockets[1]);
-    char byte=0; struct iovec iov={&byte,1};
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-    struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control)};
-    struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
-    c->cmsg_level=SOL_SOCKET; c->cmsg_type=SCM_RIGHTS; c->cmsg_len=CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(c),&master,sizeof(master)); assert(sendmsg(sockets[0],&msg,0)==1);
+    md_test_send_fd(sockets[0],master,0);
     int status;
     /* EVENT_WAIT: peer metadata after namespace replacement; alarm bounds failure. */
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
     struct stat st; assert(!fstat(slave,&st) && st.st_uid==1234 && st.st_gid==5678 && (st.st_mode&0777)==0620);
     assert(!fchown(slave,0,0) && !fchmod(slave,0600)); close(sockets[0]);
 }
+void test_terminal_arguments(int slave);
+void test_terminal_setters(int terminal);
 int test_devpts_guest(int pid_namespace) {
     alarm(45);
     if (pid_namespace) {
@@ -339,6 +356,7 @@ int test_devpts_guest(int pid_namespace) {
     assert(peer>=0 && fcntl(peer,F_GETFD)==FD_CLOEXEC);
     assert(!fstat(peer,&st) && (st.st_mode&0777)==0600); close(peer);
     peer_transfer(master,slave);
+    test_terminal_arguments(slave);
     struct termios term; assert(!tcgetattr(slave,&term)); cfmakeraw(&term); assert(!tcsetattr(slave,TCSANOW,&term));
     char byte;
     assert(write(master,"x",1)==1 && read(slave,&byte,1)==1 && byte=='x');
@@ -352,6 +370,12 @@ int test_devpts_guest(int pid_namespace) {
         int terminal=via_peer ? ioctl(master,TIOCGPTPEER,O_RDWR|O_CLOEXEC) : open(path,O_RDWR|O_CLOEXEC);
         assert(terminal>=0); close(master);
         pid_t foreground=0; assert(!ioctl(terminal,TIOCGPGRP,&foreground) && foreground==getpgrp());
+        test_terminal_setters(terminal);
+        pid_t missing=INT_MAX,zero=0;
+        assert(ioctl(terminal,TIOCSPGRP,(void *)1)==-1 && errno==EFAULT);
+        assert(ioctl(terminal,TIOCSPGRP,&missing)==-1 && errno==ESRCH);
+        assert(ioctl(terminal,TIOCSPGRP,&zero)==-1 && errno==ESRCH);
+        assert(!ioctl(terminal,TIOCGPGRP,&foreground) && foreground==getpgrp());
         assert(!ioctl(terminal,TIOCSPGRP,&foreground));
         int controlling=open("/dev/tty",O_RDWR|O_CLOEXEC);
         if (controlling<0) perror("open controlling tty");

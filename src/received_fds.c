@@ -25,7 +25,7 @@ static int grow(struct md_received_fds **owner,unsigned needed,int annotated) {
     if (next!=capacity) {
         struct md_received_fds *grown=realloc(p,sizeof(*p)+next*sizeof(int));
         if (!grown) { free(origins); return -ENOMEM; }
-        if (!capacity) { grown->references=1; grown->count=0; grown->origins=NULL; }
+        if (!capacity) { grown->references=1; grown->count=0; grown->truncated=0; grown->origins=NULL; }
         grown->capacity=next;
         *owner=p=grown;
     }
@@ -35,13 +35,13 @@ static int grow(struct md_received_fds **owner,unsigned needed,int annotated) {
 int md_received_fds_reserve(struct md_received_fds **owner, unsigned needed) {
     if (!owner || !needed || needed>MAX_FDS) return -EINVAL;
     struct md_received_fds *p=*owner;
-    if (p && (p->references!=1 || p->origins)) return -EBUSY;
+    if (p && (p->references!=1 || p->origins || p->truncated)) return -EBUSY;
     return grow(owner,needed,0);
 }
 int md_received_fds_append(struct md_received_fds **owner,int fd,struct md_fd_object *origin) {
     if (!owner || fd<0) return -EINVAL;
     struct md_received_fds *p=*owner;
-    if (p && p->references!=1) return -EBUSY;
+    if (p && (p->references!=1 || p->truncated)) return -EBUSY;
     if (p && p->count>=MAX_FDS) return -EOVERFLOW;
     unsigned index=p ? p->count : 0;
     int error=grow(owner,index+1,origin!=NULL);
@@ -64,10 +64,20 @@ int md_received_fds_annotate(struct md_received_fds *p, struct md_fd_object *con
     p->origins=next;
     return 0;
 }
+int md_received_fds_identify(struct md_received_fds *p,unsigned index,struct md_fd_object *origin) {
+    if (!p || index>=p->count || !origin) return -EINVAL;
+    if (!p->origins) {
+        p->origins=calloc(p->capacity,sizeof(*p->origins));
+        if (!p->origins) return -ENOMEM;
+    }
+    if (p->origins[index]) return p->origins[index]==origin ? 0 : -ESTALE;
+    p->origins[index]=md_fd_object_retain(origin);
+    return 0;
+}
 int md_received_fds_join(struct md_received_fds **owner,struct md_received_fds **tail) {
     if (!owner || !tail || owner==tail || !*tail || *owner==*tail) return -EINVAL;
     struct md_received_fds *a=*owner,*b=*tail;
-    if ((a && a->references!=1) || b->references!=1) return -EBUSY;
+    if ((a && (a->references!=1 || a->truncated)) || b->references!=1 || b->truncated) return -EBUSY;
     if (!a) { *owner=b; *tail=NULL; return 0; }
     if (a->count>MAX_FDS || b->count>MAX_FDS-a->count) return -EOVERFLOW;
     int error=grow(owner,a->count+b->count,b->origins!=NULL);
@@ -77,6 +87,15 @@ int md_received_fds_join(struct md_received_fds **owner,struct md_received_fds *
     memcpy(a->fds+a->count,b->fds,b->count*sizeof(int));
     a->count+=b->count;
     free(b->origins); free(b); *tail=NULL;
+    return 0;
+}
+int md_received_fds_take_raw(struct md_received_fds *p,int *fds,unsigned count) {
+    if (!fds || !count) return -EINVAL;
+    if (!p || p->truncated || p->count!=count) return -EPROTO;
+    if (p->references!=1) return -EBUSY;
+    if (p->origins) return -EOPNOTSUPP;
+    memcpy(fds,p->fds,count*sizeof(*fds));
+    p->count=0;
     return 0;
 }
 int md_received_fds_select(const struct md_received_fds *p, const int *indices, unsigned count,

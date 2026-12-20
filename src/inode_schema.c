@@ -55,13 +55,14 @@ const struct mdi_schema_plan mdi_schema_current = {revisions,sizeof(revisions)/s
 int md_inode_store_revision(void) { return 1 + (int)mdi_schema_current.count; }
 
 int mdi_schema_indexes(struct md_inode_store *s) {
-    /* Foreign-key checks run per removed parent. All child lookups must be
-     * indexed; otherwise collecting a view repeatedly scans the whole store.
+    /* Index foreign-key children for collection and physical inodes for
+     * reserve claims across scopes. Neither should scan unrelated records.
      * This is cold admission work, not part of retained worker reconnects. */
     int r=mdi_sql(s,"BEGIN IMMEDIATE;"
         "CREATE INDEX IF NOT EXISTS objects_parent ON objects(parent);"
         "CREATE INDEX IF NOT EXISTS objects_backing ON objects(backing);"
         "CREATE INDEX IF NOT EXISTS backings_object ON backings(object);"
+        "CREATE INDEX IF NOT EXISTS backings_inode ON backings(inode);"
         "CREATE INDEX IF NOT EXISTS inode_views_upper ON inode_views(upper);"
         "CREATE INDEX IF NOT EXISTS inode_views_work ON inode_views(work);"
         "CREATE INDEX IF NOT EXISTS overlay_origins_object ON overlay_origins(object);"

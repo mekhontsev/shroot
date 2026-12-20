@@ -287,6 +287,8 @@ XZ is decoded in process with a 128 MiB decoder memory limit; no external tool o
 intermediate tar is required. `shroot rootfs-formats` lists the supported formats.
 Archive input is copied into a private bounded
 snapshot before parsing; observed source mutation rejects publication.
+Rootfs and OCI layers preserve the bytes of PAX paths and link targets.
+The host locale does not select an encoding or merge distinct Unicode spellings.
 
 `backup` requires exclusive store ownership. It writes a zstd-compressed OCI image archive with a
 single flattened PAX tar layer. The archive includes lower file bodies and the
@@ -338,7 +340,8 @@ openat2 scopes. Cross-view link/rename returns EXDEV; removing a mount root is
 EBUSY. Native permission/SELinux failures remain failures.
 
 Pathname Unix sockets in a directory attachment support discovery, client
-connections and addressed datagrams. Read-only does not disable IPC or grant
+connections and addressed datagrams, but not creating a server with `bind(2)`.
+Read-only does not disable IPC or grant
 permission to connect. Each lookup selects the current directory entry;
 an established connection keeps its peer. To expose just one service without
 mounting its directory, use a [socket route](library.md#connect-to-a-host-unix-socket).
@@ -361,6 +364,9 @@ the file format and must update the bound object in place.
 policy for another admitted inode store. It retains that store's lifetime and
 dependency leases; the existing mounted-store cache supplies scoped database
 connections. It neither exposes the backing metadata directory nor copies data.
+Use this option to read another store's guest files. A plain `--bind` of the
+physical store directory hides [private backing attributes](filesystem-service.md)
+and cannot preserve the metadata view required to reopen that store.
 Startup and named-user resolution use that same cache, and failed attachment
 construction releases every pending source and lease. No storage-format change
 or additional ordinary syscall path is involved.
@@ -401,9 +407,7 @@ Detached mounts occupy their slots until retained descriptions and children
 release them. Exhaustion returns ENOSPC; it does not discard a live mount.
 Final release closes the view after its worker, tasks, registry and requests
 have relinquished their references; capacity exhaustion is explicit.
-Pathname socket creation/address translation in an attached directory is not
-implemented. Existing guest-store sockets and explicit graphics routes remain
-separate supported paths. Native host hardlinks require the host's permission;
+Native host hardlinks require the host's permission;
 the inode store's logical hardlink emulation does not apply to host volumes.
 Guest mount operations, logical OverlayFS and the supported proc/devpts/sysfs,
 mqueue and cgroup providers compose into this same namespace-owned view.

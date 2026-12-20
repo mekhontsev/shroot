@@ -20,11 +20,12 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static int device,events[2],stopping[2],release_events[2];
-static atomic_int delay_flush,flush_error;
-static atomic_uint flushes,releases;
+static atomic_int delay_flush,flush_error,lookup_error,attribute_error;
+static atomic_uint flushes,releases,failed_lookups,failed_attributes,failed_changes;
 static _Atomic(const char *) stage="startup";
 static void begin_stage(const char *name) {
     stage=name;
@@ -66,14 +67,27 @@ static void *serve(void *unused) {
             response(h.unique,0,&out,sizeof(out)); break;
         }
         case FUSE_LOOKUP: {
+            if (!strcmp((char *)input+sizeof(h),"lookup-error")) {
+                atomic_fetch_add(&failed_lookups,1);
+                response(h.unique,-atomic_load(&lookup_error),NULL,0); break;
+            }
             assert(!strcmp((char *)input+sizeof(h),"file"));
             struct fuse_entry_out out={.nodeid=2,.generation=1,.attr=attributes(2)};
             response(h.unique,0,&out,sizeof(out)); break;
         }
         case FUSE_GETATTR: {
+            int error=atomic_load(&attribute_error);
+            if (h.nodeid==2 && error) {
+                atomic_fetch_add(&failed_attributes,1);
+                response(h.unique,-error,NULL,0); break;
+            }
             struct fuse_attr_out out={.attr=attributes(h.nodeid)};
             response(h.unique,0,&out,sizeof(out)); break;
         }
+        case FUSE_SETATTR:
+            assert(h.nodeid==2);
+            atomic_fetch_add(&failed_changes,1);
+            response(h.unique,-EXDEV,NULL,0); break;
         case FUSE_OPEN: {
             struct fuse_open_out out={.fh=42}; response(h.unique,0,&out,sizeof(out)); break;
         }
@@ -89,6 +103,44 @@ static void *serve(void *unused) {
         default: response(h.unique,-ENOSYS,NULL,0); break;
         }
     }
+}
+static void lookup_errors(const char *work,int expected) {
+    char path[256];
+    snprintf(path,sizeof(path),"%s/lookup-error",work);
+    atomic_store(&lookup_error,expected);
+    unsigned before=atomic_load(&failed_lookups);
+    struct stat st;
+    char link[64];
+    char *args[]={path,NULL};
+    assert(stat(path,&st)==-1);
+    int status=errno;
+    assert(open(path,O_RDONLY)==-1);
+    int opened=errno;
+    assert(readlink(path,link,sizeof(link))==-1);
+    int link_error=errno;
+    assert(getxattr(path,"user.lookup",NULL,0)==-1);
+    int attr_error=errno;
+    assert(execve(path,args,environ)==-1);
+    int executed=errno;
+    unsigned lookups=atomic_load(&failed_lookups)-before;
+    fprintf(stderr,"FUSE lookup: expected=%d stat=%d open=%d readlink=%d xattr=%d exec=%d requests=%u\n",
+        expected,status,opened,link_error,attr_error,executed,lookups);
+    assert(status==expected && opened==expected && link_error==expected &&
+        attr_error==expected && executed==expected);
+    assert(lookups==5);
+}
+static void descriptor_error(int fd,int expected) {
+    struct stat st;
+    unsigned before=atomic_load(&failed_attributes);
+    atomic_store(&attribute_error,expected);
+    int result=fstat(fd,&st),error=result<0 ? errno : 0;
+    int attr=fgetxattr(fd,"user.lookup",NULL,0),attr_error=attr<0 ? errno : 0;
+    atomic_store(&attribute_error,0);
+    unsigned requests=atomic_load(&failed_attributes)-before;
+    fprintf(stderr,"FUSE descriptor: expected=%d stat=%d xattr=%d requests=%u\n",
+        expected,error,attr_error,requests);
+    assert(result==-1 && error==expected && attr==-1 && attr_error==expected && requests==2);
+    assert(!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_ino==2);
 }
 static uint64_t pending_flush(void) {
     struct pollfd p={events[0],POLLIN,0};
@@ -184,8 +236,16 @@ int main(int argc,char **argv) {
     char options[128]; snprintf(options,sizeof(options),"fd=%d,rootmode=40000,user_id=0,group_id=0",device);
     assert(!mount("close-test",work,"fuse",MS_NOSUID|MS_NODEV,options));
     pthread_t daemon; assert(!pthread_create(&daemon,NULL,serve,NULL));
+    lookup_errors(work,EREMOTE);
+    lookup_errors(work,EINPROGRESS);
+    lookup_errors(work,EXDEV);
     char path[256]; snprintf(path,sizeof(path),"%s/file",work);
     int fd=open(path,O_RDONLY); assert(fd>=0);
+    int changed=fchmod(fd,0600),change_error=changed<0 ? errno : 0;
+    fprintf(stderr,"FUSE chmod: errno=%d requests=%u\n",change_error,atomic_load(&failed_changes));
+    assert(changed==-1 && change_error==EXDEV && atomic_load(&failed_changes)==1);
+    descriptor_error(fd,EREMOTE);
+    descriptor_error(fd,EXDEV);
     begin_stage("alias-close");
     int alias=dup(fd); assert(alias>=0);
     atomic_store(&flush_error,-EIO); errno=0;

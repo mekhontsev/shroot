@@ -83,7 +83,7 @@ static int walk_operand(struct md_filesystem *fs, const struct md_fs_request *q,
     } else if (!*q->path[index]) r=descriptor_operand(fs,q,index,out);
     else if (pending) r=md_view_walk_async(fs,q->directory[index],q->origin[index],q->path[index],follow,0,resolve,out,NULL,pending);
     else r=md_view_walk(fs,q->directory[index],q->origin[index],q->path[index],follow,0,resolve,out);
-    if (r==-EREMOTE && fs->store->boundary) fs->store->boundary->operand=index;
+    if (r==MD_FS_HOST_PATH && fs->store->boundary) fs->store->boundary->operand=index;
     /* Legacy mount targets follow mounts above a retained dentry, including
      * proc-FD links and cwd after pivot_root(".", "."). FD-based mount APIs
      * instead name the selected mount itself, even when another covers it. */
@@ -947,8 +947,7 @@ static void mount_execute(struct md_filesystem *fs,const struct md_fs_request *q
     struct mount_operation local={.locations={{.fd=-1,.parent=-1},{.fd=-1,.parent=-1}}};
     struct mount_operation *p=pending ? pending : &local;
     int clone=q->operation==MD_FS_OPEN_TREE;
-    unsigned count=!clone && (q->mode==MD_FS_MOUNT_BIND || q->mode==MD_FS_MOUNT_MOVE
-        || q->mode==MD_FS_MOUNT_MOVE_FD || q->mode==MD_FS_MOUNT_PIVOT) ? 2 : 1;
+    unsigned count=md_fs_has_second_path(q) ? 2 : 1;
     for (;p->index<count;++p->index) {
         unsigned i=p->index;
         /* Resolve borrowed sources synchronously after collection. Typed

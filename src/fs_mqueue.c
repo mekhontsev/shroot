@@ -34,12 +34,8 @@ int md_fs_mqueue_operation(struct md_filesystem *fs,struct md_mount_namespace *v
     case MD_FS_ACCESS: {
         struct stat st;
         if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) r=-EINVAL;
-        else if ((q->mode&W_OK) && md_view_readonly(mount)) r=-EROFS;
         else r=md_mqueue_stat(queues,fd,&st);
-        if (!r) {
-            struct md_identity actor=md_identity_access(id,!!(q->flags&MD_AT_EACCESS));
-            r=md_file_permissions(&st,q->mode,&actor);
-        }
+        if (!r) r=md_view_access_attributes(mount,&st,id,q);
         break;
     }
     case MD_FS_OPEN: case MD_FS_REOPEN: {

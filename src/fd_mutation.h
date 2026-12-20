@@ -12,6 +12,8 @@ struct md_fd_mutation {
 /* These argument combinations cannot mutate any slot. Leave the observed
  * return value to the kernel and its policy, including for invalid requests. */
 int md_fd_mutation_impossible(long nr,unsigned first,unsigned second,unsigned flags);
+/* Slot-local reads and writes of FD_CLOEXEC, not OFD status flags. */
+int md_fd_flags_operation(long nr,unsigned command);
 /* Cold admission for a mutation that can remove or change an operation-owned
  * slot in this exact table. 1 retains the conflicting loan; 0 does not require
  * rendezvous. Copy-on-unshare/exec affect another table, not its live waiters.

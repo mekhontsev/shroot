@@ -5,6 +5,10 @@ private `MD_AT_COOPERATIVE` auxiliary vector. The default lazy SVC frontend and
 focused protocol fixtures use this internal versioned contract. Stock programs
 need no hooks: observed, eligible syscall sites enter the same provider.
 `--env SHROOT_MACHINE_ENTRY=0` selects Base without removing the shared handler.
+An explicit ABI call does not rewrite a syscall site. Under a known launch
+policy it can register a channel in either mode, even when Base must preserve
+the original SVC locations. A guest-installed filter still requires an
+admitted policy snapshot; Base does not register fresh filtered callers.
 
 - [Call Contract](#call-contract)
 - [Stop Ownership](#stop-ownership)
@@ -448,8 +452,11 @@ to that runtime stack; ordinary Base adapters retain identity-based lookup.
 
 Provider, adapted socket and SysV IPC waits retain their exact channel request. Readiness
 completes it through the response futex, without a synthetic kernel poll or a
-ptrace wakeup. Only finite deadlines enter the ordered timer list; checking the
-next deadline and removing a completed wait are constant-time operations.
+ptrace wakeup. Resident waits and stopped provider calls share one ordered list
+of finite deadlines. The supervisor checks it both before sleeping and during
+continuous task progress. A provider result already available at expiry wins
+over the timeout. Finding the next deadline and removing a completed wait
+take constant time.
 Signals cancel the admitted operation through the same owner as Base; a real
 restart or generated SIGPIPE acquires the completed original frame before kernel
 delivery. Partial IO and committed ancillary transfers are never replayed.
@@ -554,8 +561,12 @@ signal. None of these checks adds work to an uninterrupted native data syscall.
 
 A resident epoll wait in a shared file table duplicates its native queue in the
 caller under the existing table turn. The exact journal receipt publishes an
-ordinary temporary loan before that turn is released. No export to the
-supervisor and import back into the same process is needed. Cancellation and
+temporary loan before that turn is released. An uninterrupted wait needs no
+export to the supervisor. If another task displaces that loan, preserve the
+queue from the loan itself under the mutator's turn. The application number
+may already name a different queue. The close owns the turn until the wait
+has left the kernel, even if the mutator exits. A new wait cannot inherit the
+old close receipt. Cancellation and
 terminal cleanup reconcile the same receipt used by loan retirement; an unknown
 allocation never authorizes closing a guessed slot. Exclusive tables retain the
 no-duplicate path. Base and unavailable service gates retain descriptor capture;
@@ -587,10 +598,11 @@ Resident proc-provider IO exchanges its buffers and results through the channel.
 Provider/OFD admission parks on its channel; task-affine operations request
 context only at their concrete effect boundary. A completion racing that
 checkpoint is retained and delivered exactly once.
-The handoff retains an explicit context reason and a kernel continuation. This
-promotion is distinct from an unstarted BEGIN's context fallback. The caller enters the
-matching internal checkpoint, whose continuation resumes that request exactly
-once. It does not resubmit the original guest syscall. Buffer/FD waits remain
+The handoff retains the original control kind, context reason and kernel
+continuation across intermediate effects. An unstarted BEGIN can transfer
+admission to a stopped caller. An admitted FD or buffer control instead
+matches its checkpoint against the retained command and arguments, then
+resumes once under the original ownership. Buffer/FD waits remain
 event driven, and task death cancels their existing ownership. Refreshing a
 task's policy or execution view does not release a held kernel stop; only an
 actual resume does so.
@@ -793,6 +805,11 @@ Decoder progress also releases that state and the broker's recorded stop when
 replaying an event retained by a barrier. This wakes already-published requests
 without lending a running task as a stopped actor; borrowed helper execution
 retains its separate stop ownership.
+When a barrier interrupts a decoder-managed continuation, release resumes
+the logical request in its current scope. Completing a native result can
+replace the PC and retire the old replay stage while the task is stopped.
+The previous kernel resume mode alone cannot identify the next decoder;
+explicit debugger and syscall-step requests retain their own modes.
 Marker decoding uses the PC and seccomp cookie from `PTRACE_GET_SYSCALL_INFO`;
 it does not read the full register set merely to identify a known site.
 Stop decoding hands each exact observation to its consumer once, without another
@@ -1295,6 +1312,9 @@ mode, including after capability probes with invalid programs or flags.
 Once a fence starts releasing held events it cannot admit another installer.
 A request queued by a released peer gets a new drain and deadline; it cannot
 inherit the successful drain or timeout of the previous fence.
+Only a successful check of the revoked entries establishes that they are idle.
+Cancelling the last waiter or failing to read the slots establishes nothing.
+Rearming entry invalidates the result even if the old fence is still releasing peers.
 Already admitted operations complete before kernel
 filter installation. Revocation disables discovery immediately and retains
 unfinished admission/code writes if a task's stop is lost to exit or exec.
@@ -1313,8 +1333,19 @@ its completion owner across TSYNC; filter installation does not wait for the
 application event that may itself depend on the installer. Logical dumpability
 does not revoke runtime memory access. At a terminal task stop, the same context decoder
 releases that task's frame without touching live peers. New public admissions
-remain held through filter commit or failure. Native sleeping threads are not
-interrupted. Registration remains disabled until publication completes.
+remain held through filter commit or failure. A direct, unselected kernel
+wait has no adapter journal. At TSYNC only, an idle caller observed sleeping
+without a pending SIGSYS can stay in that wait: kernel TSYNC governs its next
+native call and the group barrier holds its next supervised event. An interrupt
+could restart the admitted call under the new filter. Native and brokered
+transfers with an owned completion stop keep that stop, including when a pipe
+reuses a watch descriptor number. A non-consuming watch peek belongs to the
+already admitted read: its completion resumes that read without authorizing
+a subsequent one. A tracing stop or pending
+denial retains ordinary stop collection and old-policy capture. If neither
+task status nor task stat supplies the required observation, installation fails
+before the barrier interrupts any peer. Registration remains disabled until
+publication completes.
 Successful installation maps an immutable original-policy view through the
 existing private-table mapping helper. Views share retained ancestors and belong
 to the address-space owner. Fork retains them; exec creates a new owner.

@@ -114,8 +114,12 @@ these boundaries.
 Terminal native-wait coverage runs the same fixture natively, under Base and
 under lazy entry. It checks original PC/SP and arguments at signal delivery,
 EINTR, SA_RESTART, nonlocal handler exit, subsequent frame reuse and an already
-blocked read across TSYNC. The admitted read must finish while the next read
-obeys the new denial. Planner checks also collide a claim with an active native
+blocked read across TSYNC. The fixture checks a cold direct read, a site
+discovered by reading a managed descriptor, and a pipe that reuses a closed
+watch descriptor's number. The admitted read must finish while the next
+read obeys the new denial. A concurrent writer checks byte order and the
+remaining queue length without requiring one particular scheduling order.
+Planner checks also collide a claim with an active native
 journal, then verify policy draining and fork cleanup. The resource wait fixture
 requires repeated filtered poll/select to complete without per-call stops.
 
@@ -176,10 +180,10 @@ repair then handles a later NONE/R to RX transition if Android rejects the
 ptrace-created COW page. Failure to retain the initial provenance leaves Base
 entry selected; no writable-text permission is silently substituted.
 
-Before an application filter commits, machine admission
-is revoked. The existing cold task barrier, scoped to the affected address
-space, recovers resident entries or requests their return checkpoint. Peers
-then run to complete admitted calls under the old filter.
+Before an application filter commits, machine admission is revoked and active
+entries drain under the old policy. The address-space entry fence is distinct
+from the thread-group barrier that orders TSYNC publication. Already admitted
+native waits can finish after publication without a second admission.
 After successful installation, a read-only policy view and owned kernel gates
 allow eligible entries to rearm. Original nr/args/IP admission precedes effects;
 ERRNO can complete locally, while other non-ALLOW actions retain original-site
@@ -199,11 +203,11 @@ five seconds rejects the transition with EBUSY; it is not applied and
 entry remains revoked. Failure to establish the initial task barrier retains
 the supervisor's fail-closed cancellation behavior.
 
-Application-filter preflight requires the complete common descriptor-selector
-set. The first published PROC selector is not evidence that the remaining
-epoll/poll selectors are ready: concurrent local filter installs could otherwise
-make their later TSYNC preparation fail. The adapter and supervisor share the
-same selector mask. This preparation remains outside ordinary syscall paths.
+Only a thread-local installation that can split a live group's policy chain
+requires the complete descriptor-selector set in advance. The first PROC
+selector alone cannot establish epoll/poll coverage. Single-threaded and
+synchronized installations retain selective descriptor interception; an
+ordinary read on a native FD need not produce a discovery stop.
 
 The integrated mapping fixture compares native, Base and lazy entry across
 repeated NONE/R to RX changes of the initial ELF text and a fork child.
@@ -283,9 +287,9 @@ change. Neither should be presented as the other.
 
 ## Regression Commands
 
-Build with `SHROOT_BUILD_TESTS=ON`. Tests use the normal native artifacts,
-not an alternative proof build. They run through the configured MagicDesk MCP
-connection under the selected executor and retain exact receipts in `build/`.
+Build with `SHROOT_BUILD_TESTS=ON`. Tests use the normal native artifacts.
+The local executor keeps the caller's UID; `--executor app` and
+`--executor shell` use the configured Android integration. Reports live in `build/`.
 
 ```sh
 cmake --build BUILD -j4
@@ -293,6 +297,9 @@ python tests/audit_svc_payload.py BUILD
 python tests/test_cooperative_runtime.py BUILD --base
 python tests/test_cooperative_runtime.py BUILD --machine-entry
 python tests/test_svc_direct_signal.py BUILD
+python tests/test_nested_runtime.py BUILD --case waits --native-control
+python tests/test_nested_runtime.py BUILD --case waits --depth 2
+python tests/build_svc_go.py go1.27.2.linux-arm64.tar.gz STOCK_GO --build BUILD
 python tests/test_svc_patch.py BUILD STOCK_GO --rounds 5
 python tests/test_svc_libc.py BUILD STOCK_LIBC_PROBE --checks-only --signal-storm
 ```
@@ -300,10 +307,15 @@ python tests/test_svc_libc.py BUILD STOCK_LIBC_PROBE --checks-only --signal-stor
 The SVC runner's `--section` selects `entry`, `channels`, `filters`, `protected`, `images`,
 `mappings` or `programs` for focused diagnosis. Omit it for the complete suite;
 section runs retain the same assertions and record their scope in the report.
+Only the full suite and `programs` need `STOCK_GO`. For example:
+`python tests/test_svc_patch.py BUILD --section channels`.
 Use `--diagnostics` to retain supervisor traces for integrated guests. These
 instrumented runs diagnose ownership, not ordinary-launch performance.
 
-`build_svc_go.py` builds stock Go/cgo fixtures; run the same SVC suite with
+`build_svc_go.py` verifies the stock Go archive. For pure Go, `--build` runs
+the compiler in a disposable Shroot store without a distribution. Omit it
+only when the host can run the Linux toolchain directly. For cgo, pass
+`--cgo-store STORE` with a Linux C toolchain. Run the same SVC suite with
 each artifact. `build_svc_glibc.py` compiles a small test program against a stock
 sysroot. The libc runner also accepts a stock musl probe.
 Use its `--dynamic-loader`, `--dynamic-libc`, `--interpreter` and
@@ -318,8 +330,10 @@ Use its `--dynamic-loader`, `--dynamic-libc`, `--interpreter` and
 | Stock libc | ABI/contracts, 256 retired thread owners, optional asynchronous/blocked signal storms, dynamic loader variants |
 | Payload audit | Actual bootstrap driver has no hidden relocations; object bytes equal linked bytes |
 
-The live filter races require 24 transitions and nonzero resident drains;
-a successful filter install alone is not sufficient. Dumpability races retain
+Each filter race requires 24 confirmed TSYNC commits. The live Lazy race
+also requires 24 entry transitions and nonzero resident drains. Base has no
+resident entries; an already filtered Base launch needs no entry revocation.
+Dumpability races retain
 direct entry with zero admission fences while checking guest protection state.
 
 ### Performance Controls

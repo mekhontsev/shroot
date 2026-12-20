@@ -2,6 +2,7 @@
 #define MD_SUPERVISOR_DESCRIPTORS_H
 
 #include "supervisor_thread.h"
+#include "task_helper.h"
 
 struct fd_copied_flags {
     struct md_task_call call;
@@ -16,6 +17,9 @@ void fd_discard(struct thread *t);
 void fd_pair_terminal(struct thread *);
 int fd_copy_ordered(struct thread *,const struct md_fd_order *,int);
 int fd_capture_ordered(struct thread *,const struct md_fd_order *,const int *,unsigned,struct md_received_fds **);
+/* The caller holds the destination table turn through the final receipt. */
+int fd_publish_slot(struct thread *,const struct user_pt_regs *,int source,unsigned flags,
+    md_task_helper_complete,void *);
 void fd_return(struct thread *t,struct user_pt_regs *regs,long result);
 void fd_finish(struct thread *t, long result);
 void mount_copy_complete(struct md_mount_copy_request *request, int actor, int error);
@@ -35,7 +39,6 @@ void control_input_discard(struct thread *t);
 void buffer_descriptor_start(struct thread *t);
 void buffer_descriptor_begin(struct thread *t,const struct supervisor_control_request *control);
 void descriptors_buffer_control(struct thread *t,const struct supervisor_control_request *control);
-int network_descriptor_call(long nr);
 int descriptor_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r, unsigned long cookie);
 int fd_capture_valid(const struct thread *t,const struct seccomp_data *call);
 int descriptors_native_exit(struct thread *t);

@@ -4,22 +4,35 @@
 #include <stdint.h>
 #include <sys/types.h>
 struct md_inode_store;
+struct md_fd_object;
 struct md_watch_source;
 /* Launch-local global sysctl, sampled by each newly created instance. */
 unsigned md_inode_watch_queue_limit(void);
 int md_inode_watch_set_queue_limit(unsigned);
 /* Namespace-worker owned. Descriptors are borrowed; identity is verified from
  * the retained kernel object, never a guest descriptor number. */
-int md_inode_watch_create(struct md_inode_store *, int flags);
+/* Opening may also return an owned descriptor annotation. Lookup borrows
+ * the same annotation while the worker holds the received reader. */
+int md_inode_watch_open(struct md_inode_store *, int flags, struct md_fd_object **);
+static inline int md_inode_watch_create(struct md_inode_store *s, int flags) {
+    return md_inode_watch_open(s,flags,NULL);
+}
+struct md_fd_object *md_inode_watch_object(struct md_inode_store *, int instance);
 int md_inode_watch_add(struct md_inode_store *, int instance, int object, unsigned mask);
+/* Install the shared native subscription on a retained object descriptor. */
+int md_inode_watch_native_pin(int native,int object,unsigned lookup);
 int md_inode_watch_add_path(struct md_inode_store *,int instance,int directory,const char *path,unsigned mask);
 int md_inode_watch_add_native(struct md_inode_store *,int instance,int parent,const char *name,unsigned mask);
 int md_inode_watch_add_from(struct md_inode_store *owner, struct md_inode_store *source,
         int instance, int object, unsigned mask);
 int md_inode_watch_add_provider(struct md_inode_store *,int instance,struct md_watch_source *,
         uint64_t object,unsigned mode,unsigned mask);
+int md_inode_watch_add_backed_provider(struct md_inode_store *,int instance,struct md_watch_source *,
+        uint64_t object,unsigned mode,unsigned mask,int carrier,unsigned provider_events);
 int md_inode_watch_remove(struct md_inode_store *, int instance, int wd);
-int md_inode_watch_contains(struct md_inode_store *, int instance);
+static inline int md_inode_watch_contains(struct md_inode_store *s, int instance) {
+    return md_inode_watch_object(s,instance)!=NULL;
+}
 ssize_t md_inode_watch_bytes(struct md_inode_store *, int instance);
 ssize_t md_inode_watch_reserve(struct md_inode_store *, int instance, void *, size_t);
 int md_inode_watch_complete(struct md_inode_store *, int instance, int delivered);

@@ -2,12 +2,12 @@
 #include "fs_service.h"
 #include "image_catalogue.h"
 #include "launch_identity.h"
+#include "launch_options.h"
+#include "linux_abi.h"
 #include "process_owner.h"
 #include "raw.h"
 #include <errno.h>
-#include <stdlib.h>
 #include <stdio.h>
-#include <stdint.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -36,6 +36,15 @@ static int import(const char *source, const char *destination, int preserve_owne
     return 0;
 }
 
+static int service_channel(const char *text, int direction) {
+    int fd = md_owner_fd(text);
+    if (fd < 0) return fd;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & O_PATH)) return -EBADF;
+    int mode = flags & MD_O_ACCMODE;
+    return mode == direction || mode == O_RDWR ? fd : -EBADF;
+}
+
 int main(int argc, char **argv) {
     if (!md_launch_identity(getuid(), geteuid(), getgid(), getegid()))
         return 2;
@@ -50,11 +59,11 @@ int main(int argc, char **argv) {
         return import(argv[2], argv[3], argc == 5);
     }
     if (argc != 5 && argc != 6) return 2;
-    char *end;
-    long ready = strtol(argv[3], &end, 10);
-    if (*end || ready < 3 || ready > INT32_MAX) return 2;
-    long stop = strtol(argv[4], &end, 10);
-    if (*end || stop < 3 || stop > INT32_MAX || stop == ready) return 2;
+    /* A missing inherited channel must not alias a subsequently opened
+     * store, listener or poll descriptor. */
+    int ready = service_channel(argv[3], O_WRONLY);
+    int stop = service_channel(argv[4], O_RDONLY);
+    if (ready < 0 || stop < 0 || stop == ready) return 2;
     /* Dedicated service process. Every creation request carries its already-masked mode. */
     umask(0);
     struct md_inode_store *store = NULL;
@@ -73,8 +82,9 @@ int main(int argc, char **argv) {
     struct md_filesystem fs={.store=store,.images=images};
     struct md_fs_service *service=NULL;
     if (!error) error=md_fs_service_open(&fs,listener,stop,5000,statistics ? &filesystem : NULL,NULL,&service);
-    if (write(ready, &error, sizeof(error)) != sizeof(error))
-        error = -EPIPE;
+    ssize_t sent;
+    do { sent = write(ready, &error, sizeof(error)); } while (sent < 0 && errno == EINTR);
+    if (sent != sizeof(error)) error = -EPIPE;
     close(ready);
     if (!error && statistics) md_inode_measure(store, &database);
     if (!error)

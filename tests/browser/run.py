@@ -8,7 +8,7 @@ import sys
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fixture_executor import FixtureExecutor
+from fixture_executor import FixtureExecutor, bounded_command, guest_command
 from test_oci_services import add_machine_entry_argument
 
 
@@ -72,20 +72,20 @@ def main():
         report["installed"] = args.installed
         runner = ((executor.libraries + '/libshroot_guest_run.so' if args.executor == 'app' else 'shroot')
                   if args.installed else executor.native_path(remote + "/libshroot_guest_run.so"))
-        baseline = [runner, "--store", args.store, *(['--user', args.user] if args.user else []), "--"]
+        prefix = guest_command(runner, args.store, *(['--user', args.user] if args.user else []))
+        baseline = [*prefix, "--"]
         if args.expect_artifact:
             command(shlex.join(baseline + ["/usr/bin/test", "!", "-e", args.expect_artifact]))
         # EVENT_WAIT: owned tracee events; outer deadline bounds cancellation.
         # Neither deadline is a startup settling delay or evidence of readiness.
-        launch = shlex.join(["timeout", "-k", "5", str(args.deadline_seconds + 10), runner,
-                             "--diagnostics",
-                             *(['--statistics'] if args.machine_entry else []),
-                             *([] if args.machine_entry is None else
-                               ['--env', 'SHROOT_MACHINE_ENTRY=' + str(int(args.machine_entry))]),
-                             "--deadline-seconds", str(args.deadline_seconds),
-                             *(["--user", args.user] if args.user else []),
-                             *(["--admit-elf", args.admit_elf] if args.admit_elf else []),
-                             "--store", args.store, "--"] + args.program)
+        argv = [*prefix, "--diagnostics", "--deadline-seconds", str(args.deadline_seconds)]
+        if args.machine_entry is not None:
+            argv += ['--env', 'SHROOT_MACHINE_ENTRY=' + str(int(args.machine_entry))]
+            if args.machine_entry:
+                argv.append('--statistics')
+        if args.admit_elf:
+            argv += ['--admit-elf', args.admit_elf]
+        launch = bounded_command(executor, [*argv, '--', *args.program], args.deadline_seconds + 10, kill_after=5)
         log = remote + "/browser.log"
         result = command(launch + " >" + shlex.quote(log) + " 2>&1", check=False)
         local_log = args.build / ("browser-" + tag + ".log")

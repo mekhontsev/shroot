@@ -7,8 +7,10 @@
 #include "pid_namespace.h"
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 enum { CHANNELS=1024 };
@@ -36,8 +38,12 @@ static void retire(struct md_shm_bridge *b,struct channel *c) {
     while (*p!=c) p=&(*p)->next;
     *p=c->next; --b->count; free(c);
 }
-int md_shm_bridge_connect(struct md_shm_bridge **out,const struct md_task_snapshot *task) {
+int md_shm_bridge_connect(struct md_shm_bridge **out,const struct md_task_snapshot *task,int stream) {
     if (!task || !task->ipc) return -ENOTSUP;
+    int type=0;
+    socklen_t size=sizeof(type);
+    if (getsockopt(stream,SOL_SOCKET,SO_TYPE,&type,&size)) return -errno;
+    if (type!=SOCK_STREAM) return -EPROTOTYPE;
     struct md_shm_bridge *b=*out;
     if (!b) {
         b=calloc(1,sizeof(*b));
@@ -62,6 +68,20 @@ int md_shm_bridge_connect(struct md_shm_bridge **out,const struct md_task_snapsh
     c->namespace=md_ipc_namespace_retain(task->ipc); c->process=md_pid_identity_retain(task->pid_group); c->pid=task->tgid;
     c->next=b->channels; b->channels=c; ++b->count;
     return pair[1];
+}
+int md_shm_bridge_hello(int stream,int channel,const void *address,unsigned length) {
+    /* A table peer could replace the caller's slot before kernel entry.
+     * Success alone does not establish the peer of the retained stream. */
+    struct sockaddr_un peer;
+    socklen_t n=sizeof(peer);
+    if (getpeername(stream,(void *)&peer,&n)) return -errno;
+    if (n!=length || n>sizeof(peer) || memcmp(&peer,address,n)) return -ESTALE;
+    char hello=LORIE_RESOURCE_HELLO;
+    long sent;
+    do { sent=md_fs_send_fds(stream,&hello,1,&channel,1); } while (sent==-EINTR);
+    if (sent==1) return 0;
+    shutdown(stream,SHUT_RDWR);
+    return sent<0 ? (int)sent : -EIO;
 }
 int md_shm_bridge_pollfd(const struct md_shm_bridge *b) { return b ? b->epoll : -1; }
 static int dispatch(struct md_shm_bridge *b,struct channel *c) {

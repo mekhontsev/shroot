@@ -2,6 +2,7 @@
 #define MD_SIGNAL_ENTRY_H
 #define MD_SIGNAL_CONTEXT_MASK 40
 #define MD_SIGNAL_INFO_PACKET 24
+#define MD_SIGNAL_ENTRY_PENDING 16
 #define MD_SIGNAL_ENTRY_INFO 32
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -43,7 +44,9 @@ struct md_signal_entry {
     uint64_t reserved;
     siginfo_t info;
 };
-_Static_assert(offsetof(struct md_signal_entry,pending)==16,"signal entry acknowledgement");
+_Static_assert(offsetof(struct md_signal_entry,handler)==0 && offsetof(struct md_signal_entry,mask)==8,
+    "signal entry handler and mask pair");
+_Static_assert(offsetof(struct md_signal_entry,pending)==MD_SIGNAL_ENTRY_PENDING,"signal entry acknowledgement");
 _Static_assert(offsetof(struct md_signal_entry,info)==MD_SIGNAL_ENTRY_INFO,"signal entry information");
 _Static_assert(offsetof(siginfo_t,si_value)==MD_SIGNAL_INFO_PACKET,"signal packet transport");
 _Static_assert(sizeof(siginfo_t)==128,"signal information size");

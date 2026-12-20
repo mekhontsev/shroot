@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "test_watch_record.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -73,19 +74,18 @@ int main(void) {
     assert(!fstatat(dir, "other", &st, 0) && st.st_ino == value_inode);
     assert(!unlinkat(dir, "value", 0) && !unlinkat(dir, "other", 0));
     // Events were queued synchronously by the completed filesystem operations; no settling delay.
-    char buffer[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    char buffer[4096];
     ssize_t n = read(events, buffer, sizeof(buffer));
     assert(n > 0);
-    int creates = 0, deletes = 0;
-    for (ssize_t at = 0; at < n;) {
-        struct inotify_event *event = (struct inotify_event *)(buffer + at);
-        assert(at + (ssize_t)sizeof(*event) <= n);
-        assert(at + (ssize_t)sizeof(*event) + event->len <= n);
-        creates += !!(event->mask & IN_CREATE);
-        deletes += !!(event->mask & IN_DELETE);
-        at += sizeof(*event) + event->len;
+    const char *names[] = {"other", "value", "other"};
+    size_t at = 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+        struct md_test_watch_event event;
+        assert(md_test_watch_next(buffer, (size_t)n, &at, &event));
+        assert(event.wd == watch && !event.cookie);
+        assert(event.mask == (i ? IN_DELETE : IN_CREATE) && !strcmp(event.name, names[i]));
     }
-    assert(creates == 1 && deletes == 2);
+    assert(at == (size_t)n);
     assert(!inotify_rm_watch(events, watch));
     close(events); close(other); close(fd);
     assert(!unlinkat(dir, "link", 0));

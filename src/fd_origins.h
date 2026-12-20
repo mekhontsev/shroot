@@ -48,6 +48,14 @@ int md_fd_order_cancel(struct md_fd_order *);
 int md_fd_order_complete(struct md_fd_order *);
 int md_fd_order_release(struct md_fd_order *);
 
+/* A result still needing task-local setup keeps the original table turn.
+ * The number is authoritative only while that turn is held. */
+struct md_fd_activation {
+    struct md_fd_order files;
+    int number;
+};
+int md_fd_activation_take(struct md_fd_activation *,struct md_fd_order *,int number);
+
 /* A native allocator may hold a number while blocked outside a table
  * turn. Its receipt, not the task or FD number, ends that attempt.
  * A positive finish requests F_SETFD: the installed bit remains owned by
@@ -164,7 +172,7 @@ int md_fd_origins_loan_matches(const struct md_fd_order *,int number,const struc
 int md_fd_origins_has_loans(struct md_fd_origins *);
 /* Supervisor-only snapshot for omitting a peer walk, not a mutation turn. */
 int md_fd_origins_sole_owner(const struct md_fd_origins *);
-/* Supervisor task ownership, queried under a running table turn. A sole
+/* A supervisor or broker turn excludes new sharers, not peer exit. A sole
  * sleeping owner cannot create another CLONE_FILES holder or replace a slot. */
 int md_fd_origins_exclusive(const struct md_fd_order *);
 /* Admit an unobserved native close only in an exclusive table with no slot
@@ -181,7 +189,8 @@ int md_fd_origins_recheck(const struct md_fd_order *,pid_t actor,int number);
  * The anchor is borrowed until this running file-table turn completes. No
  * slot mutation can invalidate it while the caller retains that turn. */
 struct md_fd_native { unsigned kind, flags; struct md_fs_anchor *origin; };
-/* Confirmed slot flags. Only a non-null origin also proves native OFD access. */
+/* Confirmed slot flags. A non-null origin also proves carrier identity, not
+ * permission to discard status projection on F_GETFL or duplication. */
 int md_fd_origins_describe(const struct md_fd_order *,int number,struct md_fd_native *);
 int md_fd_origins_native(const struct md_fd_order *,int number,struct md_fd_native *);
 /* Compare a completed kernel observation's provenance, without borrowing a

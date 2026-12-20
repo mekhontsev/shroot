@@ -47,13 +47,48 @@ static int park_queues(struct md_epoll_wait *w,struct md_control_epoll *q,struct
     if (error) { *out=error; return 0; }
     return 1;
 }
+enum { TASK_QUEUE=1, NATIVE_QUEUE, QUEUES_WAIT, TASK_READ, TASK_WRITE, PROVIDER_WRITE, PROVIDER_LAST };
+static int task_output(struct md_epoll_wait *w,struct md_epoll_frame *frame,int count,int reading) {
+    w->offered=count;
+    frame->copy_count=count; frame->copy_offset=w->delivered; frame->copy_read=reading;
+    return 2;
+}
+int md_epoll_wait_provider_offer(struct md_epoll_wait *w,struct md_control_epoll *q,
+        struct md_epoll_frame *frame,int capacity,int last) {
+    if (capacity<=0 || capacity>MD_EPOLL_EVENTS-w->delivered) return -EINVAL;
+    int count=md_control_epoll_collect(q,&w->delivery,frame->events,capacity);
+    if (count<=0) return count;
+    w->task_phase=last || count==frame->capacity-w->delivered ? PROVIDER_LAST : PROVIDER_WRITE;
+    w->blocking=0;
+    return task_output(w,frame,count,0);
+}
+int md_epoll_wait_final_copy(const struct md_epoll_wait *w) {
+    return w->task_phase==PROVIDER_LAST;
+}
+/* A short copy consumes only whole events. A fault after another source
+ * succeeded must return the already published prefix, not its errno. */
+static int finish_copy(struct md_epoll_wait *w,struct md_control_epoll *q,long value,long *out) {
+    if (value>w->offered || !value) value=-EPROTO;
+    int copied=value>0 ? (int)value : 0;
+    if (w->task_phase==TASK_WRITE) {
+        md_control_epoll_task_delivery_finish(q,copied); w->task_copied=1;
+    } else md_control_epoll_finish(q,&w->delivery,copied);
+    w->delivered+=copied;
+    int done=copied<w->offered || w->task_phase==PROVIDER_LAST;
+    w->task_phase=0; w->offered=0;
+    if (done) *out=w->delivered ? w->delivered : value;
+    return done;
+}
 int md_epoll_wait_task(struct md_epoll_wait *w,struct md_control_epoll *q,
         struct md_epoll_frame *frame,uintptr_t address,long number,int descriptor,
         int completed,long native_result,struct md_task_call_arguments *call,long *out) {
     int capacity=frame->capacity;
     if (capacity<=0 || capacity>MD_EPOLL_EVENTS) { *out=-EINVAL; return 0; }
     int sampled=0;
-    if (completed && w->polling_native) {
+    if (completed && w->offered) {
+        if (finish_copy(w,q,native_result,out)) return 0;
+        if (w->delivered==capacity) { *out=w->delivered; return 0; }
+    } else if (completed && w->polling_native) {
         md_epoll_wait_cancel(w);
         w->polling_native=0;
         if (native_result<0) { *out=native_result; return 0; }
@@ -62,38 +97,32 @@ int md_epoll_wait_task(struct md_epoll_wait *w,struct md_control_epoll *q,
         w->blocking=0;
     } else if (completed) {
         md_epoll_wait_cancel(w);
-        if (native_result<0) { *out=w->virtual_count ? w->virtual_count : native_result; return 0; }
-        if (native_result>capacity-w->virtual_count) { *out=-EPROTO; return 0; }
-        if (frame->native_output && native_result>0) { *out=native_result; return 0; }
-        frame->native_output=0;
-        int count=w->virtual_count+(int)native_result;
-        if (q && !w->virtual_count && count<capacity) {
-            int n=md_control_epoll_collect(q,frame->events+count,capacity-count);
-            if (n<0 && !count) { *out=n; return 0; }
-            if (n>0) count+=n;
+        if (native_result<0) { *out=w->delivered ? w->delivered : native_result; return 0; }
+        if (native_result>capacity-w->delivered) { *out=-EPROTO; return 0; }
+        if (w->delivered) { *out=w->delivered+native_result; return 0; }
+        w->delivered=(int)native_result;
+        if (md_control_epoll_descriptor(q)>=0 && w->delivered<capacity) {
+            int n=md_epoll_wait_provider_offer(w,q,frame,capacity-w->delivered,1);
+            if (n>0) return n;
+            if (n<0 && !w->delivered) { *out=n; return 0; }
         }
-        if (count) { *out=count; return 0; }
-        w->blocking=1; w->virtual_count=0; sampled=1;
+        if (w->delivered) { *out=w->delivered; return 0; }
+        w->blocking=1; sampled=1;
     } else if (!w->task_started) {
         w->task_started=1;
         if (md_control_epoll_descriptor(q)<0) w->blocking=1;
         else if (md_control_epoll_turn(q,0)==MD_EPOLL_PROVIDER) {
-            int n=md_control_epoll_collect(q,frame->events,(capacity+1)/2);
-            if (n<0 || n==capacity) { *out=n; return 0; }
-            w->virtual_count=n;
+            int n=md_epoll_wait_provider_offer(w,q,frame,(capacity+1)/2,0);
+            if (n<0) { *out=n; return 0; }
+            if (n) return n;
         }
     }
     int64_t remaining=w->blocking ? md_epoll_wait_remaining(w) : 0;
     if (remaining<0 || (sampled && !remaining)) { *out=remaining; return 0; }
     w->blocking=remaining!=0;
     frame->timeout=(struct timespec){remaining/1000000000LL,remaining%1000000000LL};
-    int count=capacity-w->virtual_count;
-    /* With no virtual transport, the kernel owns output validation and event
-     * consumption together. Copying a staged native result afterwards would
-     * lose a one-shot event when the application's pointer faults. Cold virtual
-     * admission can interrupt this wait but cannot invent a native result. */
-    frame->native_output=md_control_epoll_descriptor(q)<0;
-    if (md_control_epoll_descriptor(q)>=0 && !w->virtual_count && count>1) count=(capacity+1)/2;
+    int count=capacity-w->delivered;
+    if (md_control_epoll_descriptor(q)>=0 && !w->delivered && count>1) count=(capacity+1)/2;
     if (w->scalar_timeout_only && number==SYS_epoll_pwait2) {
         if (remaining && remaining!=INT64_MAX && sampled) {
             w->polling_native=1;
@@ -109,32 +138,26 @@ int md_epoll_wait_task(struct md_epoll_wait *w,struct md_control_epoll *q,
         : remaining==INT64_MAX ? (unsigned long)-1
         : remaining/1000000>=INT_MAX ? INT_MAX : (unsigned long)((remaining+999999)/1000000);
     *call=(struct md_task_call_arguments){.number=number,.value={(unsigned long)descriptor,
-        frame->native_output ? frame->output
-            : address+offsetof(struct md_epoll_frame,events)+w->virtual_count*sizeof(struct epoll_event),
+        frame->output+w->delivered*sizeof(struct epoll_event),
         (unsigned long)count,timeout,frame->masked ? address+offsetof(struct md_epoll_frame,mask) : 0,8}};
     int error=md_epoll_wait_observe(w,q);
     if (error) { *out=error; return 0; }
     return 1;
 }
-enum { TASK_QUEUE=1, NATIVE_QUEUE, QUEUES_WAIT, TASK_READ, TASK_WRITE, VIRTUAL_WRITE };
 int md_epoll_wait_collecting(const struct md_epoll_wait *w) {
     return w->task_phase==TASK_QUEUE || w->task_phase==TASK_READ || w->task_phase==TASK_WRITE;
 }
 void md_epoll_wait_resample(struct md_epoll_wait *w) {
     w->task_phase=QUEUES_WAIT;
-    w->task_sampled=0; w->task_count=0;
-}
-static int task_output(struct md_epoll_wait *w,struct md_epoll_frame *frame,int count,int reading) {
-    frame->copy_count=count; frame->copy_offset=w->task_count; frame->copy_read=reading;
-    return 2;
+    w->task_sampled=0; w->delivered=0;
 }
 int md_epoll_wait_task_offer(struct md_epoll_wait *w,struct md_control_epoll *q,
         const struct md_control_actor *actor,struct md_epoll_frame *frame,int native_count) {
-    if (frame->capacity<=w->task_count || frame->capacity>MD_EPOLL_EVENTS
-            || native_count>frame->capacity-w->task_count) return -EPROTO;
+    if (frame->capacity<=w->delivered || frame->capacity>MD_EPOLL_EVENTS
+            || native_count>frame->capacity-w->delivered) return -EPROTO;
     /* A consuming kernel read validated exactly its returned output slice. */
     int count=md_control_epoll_task_collect(q,actor,frame->task_events,native_count,
-        frame->events,native_count ? native_count : frame->capacity-w->task_count);
+        frame->events,native_count ? native_count : frame->capacity-w->delivered);
     if (count<=0) return count;
     w->task_phase=TASK_WRITE;
     return task_output(w,frame,count,0);
@@ -145,55 +168,50 @@ int md_epoll_wait_task_affine(struct md_epoll_wait *w,struct md_control_epoll *q
         struct md_task_call_arguments *call,long *out) {
     int capacity=frame->capacity;
     if (capacity<=0 || capacity>MD_EPOLL_EVENTS) { *out=-EINVAL; return 0; }
-    frame->native_output=1;
     w->task_copied=0;
     if (completed) {
         md_epoll_wait_cancel(w);
-        if (w->task_phase==TASK_WRITE || w->task_phase==VIRTUAL_WRITE) {
-            if (w->task_phase==TASK_WRITE) {
-                md_control_epoll_task_delivery_finish(q,!value); w->task_copied=1;
-            }
-            if (value<0) { *out=w->task_count ? w->task_count : value; return 0; }
-            w->task_count+=frame->copy_count;
+        if (w->offered && w->task_phase!=TASK_READ) {
+            if (finish_copy(w,q,value,out)) return 0;
         } else if (value<0) {
-            *out=w->task_count ? w->task_count : value; return 0;
+            *out=w->delivered ? w->delivered : value; return 0;
         } else if (w->task_phase==QUEUES_WAIT) {
-            w->task_sampled=w->task_count=0;
+            w->task_sampled=w->delivered=0;
         } else {
-            if (value>capacity-w->task_count) { *out=-EPROTO; return 0; }
+            if (value>capacity-w->delivered) { *out=-EPROTO; return 0; }
             if (w->task_phase==TASK_QUEUE && value>0) {
                 w->task_phase=TASK_READ;
                 return task_output(w,frame,(int)value,1);
             }
             if (w->task_phase==TASK_QUEUE || w->task_phase==TASK_READ) {
-                int native=w->task_phase==TASK_READ ? frame->copy_count : 0;
+                int native=w->task_phase==TASK_READ ? w->offered : 0;
+                w->offered=0;
                 value=md_epoll_wait_task_offer(w,q,actor,frame,native);
-                if (value<0) { *out=w->task_count ? w->task_count : value; return 0; }
+                if (value<0) { *out=w->delivered ? w->delivered : value; return 0; }
                 if (value) return (int)value;
-                md_control_epoll_task_delivery_finish(q,1); w->task_copied=1;
+                md_control_epoll_task_delivery_finish(q,0); w->task_copied=1;
             }
-            w->task_count+=(int)value;
+            w->delivered+=(int)value;
         }
     }
     if (!w->task_sampled) w->task_first=md_control_epoll_turn(q,1);
-    while (w->task_count<capacity && w->task_sampled<MD_EPOLL_SOURCE_COUNT) {
+    while (w->delivered<capacity && w->task_sampled<MD_EPOLL_SOURCE_COUNT) {
         enum md_epoll_source next=(w->task_first+w->task_sampled++)%MD_EPOLL_SOURCE_COUNT;
         w->blocking=0;
         if (next==MD_EPOLL_PROVIDER) {
-            int count=md_control_epoll_collect(q,frame->events,capacity-w->task_count);
-            if (count<0) { *out=w->task_count ? w->task_count : count; return 0; }
-            if (!count) continue;
-            w->task_phase=VIRTUAL_WRITE;
-            return task_output(w,frame,count,0);
+            int n=md_epoll_wait_provider_offer(w,q,frame,capacity-w->delivered,0);
+            if (n<0) { *out=w->delivered ? w->delivered : n; return 0; }
+            if (n) return n;
+            continue;
         }
         w->task_phase=next==MD_EPOLL_TASK ? TASK_QUEUE : NATIVE_QUEUE;
         *call=(struct md_task_call_arguments){.number=SYS_epoll_pwait,.value={
             next==MD_EPOLL_TASK ? task_descriptor : descriptor,
-            frame->output+w->task_count*sizeof(struct epoll_event),
-            capacity-w->task_count,0,frame->masked ? address+offsetof(struct md_epoll_frame,mask) : 0,8}};
+            frame->output+w->delivered*sizeof(struct epoll_event),
+            capacity-w->delivered,0,frame->masked ? address+offsetof(struct md_epoll_frame,mask) : 0,8}};
         return 1;
     }
-    if (w->task_count) { *out=w->task_count; return 0; }
+    if (w->delivered) { *out=w->delivered; return 0; }
     int64_t remaining=md_epoll_wait_remaining(w);
     if (remaining<=0) { *out=remaining; return 0; }
     w->task_phase=QUEUES_WAIT;

@@ -22,9 +22,15 @@ static int host_path(const struct md_fs *fs, size_t root, const char *path, size
     memcpy(out+root, path, length+1);
     return 0;
 }
-int md_fs_resolve(const struct md_fs *fs, int dirfd, const char *path, int follow, char *out) {
+static int entry_name(const char *p) {
+    if (*p=='.' && (!p[1] || (p[1]=='.' && !p[2]))) return 0;
+    for (;*p;++p) if (*p=='/') return 0;
+    return 1;
+}
+int md_fs_resolve(const struct md_fs *fs, int dirfd, const char *path, int mode, char *out) {
     if (!path) return -EFAULT;
     if (!*path) return -ENOENT;
+    int follow=mode&~MD_PATH_AT;
     // Host procfs/devfs have kernel-defined magic links, not guest symlinks.
     if (md_host_path(path)) {
         struct md_proc_path ref = md_proc_path(path);
@@ -45,7 +51,14 @@ int md_fs_resolve(const struct md_fs *fs, int dirfd, const char *path, int follo
             r=md_host_fd_name(dirfd,out,PATH_MAX);
             if (r < 0) return (int)r;
         }
-        if ((r = md_fs_guest(fs, out, scratch)) || (r = md_append(scratch, sizeof(scratch), "/"))
+        if ((r = md_fs_guest(fs, out, scratch))) return (int)r;
+        /* A no-follow leaf needs neither a second walk of the parent nor
+         * space for its absolute spelling. Root and host mounts still need
+         * namespace selection; slash and parent steps need the full walker. */
+        if ((mode&MD_PATH_AT) && dirfd!=AT_FDCWD && follow!=MD_PATH_FOLLOW && scratch[1]
+                && !md_host_path(scratch) && entry_name(path))
+            return md_copy(out,NAME_MAX+1,path);
+        if ((r = md_append(scratch, sizeof(scratch), "/"))
                 || (r = md_append(scratch, sizeof(scratch), path))) return (int)r;
         path = scratch;
     }

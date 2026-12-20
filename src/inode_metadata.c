@@ -101,6 +101,13 @@ int mdi_permission(struct md_inode_store *s,const struct mdi_node *node,int mode
     } else r=permission_observed(s,node,mode,actor,observed);
     return r ? r : mdi_overlay_permission(s,node,mode);
 }
+int mdi_access_probe(struct md_inode_store *s,const struct mdi_node *node,const struct md_fs_request *q,
+        const struct stat *observed,int mount_readonly) {
+    int writes=md_file_access_writes_storage(node->kind,q->mode);
+    if (writes && (s->readonly || s->super_readonly)) return -EROFS;
+    int r=mdi_permission(s,node,q->mode,!(q->flags&MD_AT_EACCESS),observed);
+    return !r && writes && mount_readonly ? -EROFS : r;
+}
 int mdi_access(struct md_inode_store *s, const struct mdi_node *node, int mode) {
     if (node->kind != S_IFDIR) return -ENOTDIR;
     return mdi_permission(s,node,mode,0,NULL);
@@ -268,7 +275,7 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
         else if (!r) r=mdi_stat(s,&node,&st);
     }
     if (!r && q->operation == MD_FS_ACCESS)
-        return mdi_finish(s,mdi_permission(s,&node,(int)q->mode,!(q->flags&MD_AT_EACCESS),&st));
+        return mdi_finish(s,mdi_access_probe(s,&node,q,&st,s->mount_readonly));
     const struct md_identity *ids = s->identity;
     if (!r) r=setattr_observed(s,&node,q,ids,&st);
     if (!r && q->operation==MD_FS_UTIMENS && q->attributes.nanos[0]==UTIME_OMIT

@@ -19,9 +19,12 @@
 #include <linux/seccomp.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/mount.h>
+#include <sys/vfs.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -123,6 +126,67 @@ static void data_anchor_reopen(struct md_filesystem *fs,const char *guest,unsign
     }
     md_fs_anchor_release(origin); assert(!close(first.fd));
 }
+static void directory_policy(struct md_filesystem *fs,const char *base) {
+    char name[PATH_MAX]; test_format(name,sizeof(name),"%s/native-policy",base);
+    assert(!mkdir(name,0700));
+    int fd=open(name,O_PATH|O_CLOEXEC|O_DIRECTORY); assert(fd>=0);
+    int control=openat(fd,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(control>=0 && !close(control));
+    struct md_fs_anchor *origin=NULL;
+    assert(!md_view_anchor_duplicate(fs,NULL,NULL,fd,&origin));
+    struct md_fs_request q={.operation=MD_FS_REOPEN,.mode=MD_FS_REOPEN_NATIVE,
+        .directory={fd,-1},.flags=O_RDONLY|O_DIRECTORY|O_CLOEXEC};
+    struct md_fs_result r;
+    assert(!fs->store->landlock);
+    struct md_landlock_policy *policy=NULL;
+    uint64_t handled[]={MD_LL_WRITE_FILE,MD_LL_READ_DIR,MD_LL_EXECUTE};
+    for (unsigned i=0;i<sizeof(handled)/sizeof(*handled);++i) {
+        struct md_landlock_ruleset *set=md_landlock_ruleset_new(handled[i]); assert(set);
+        struct md_landlock_policy *next=md_landlock_restrict(policy,set); assert(next);
+        md_landlock_ruleset_release(set);
+        fs->store->landlock=next;
+        md_landlock_release(policy); policy=next;
+        for (int retained=0;retained<=1;++retained) {
+            q.origin[0]=retained ? origin : NULL;
+            md_fs_view_execute(fs,&q,&r,NULL);
+            if (!i) assert(!r.error && r.fd>=0 && !close(r.fd));
+            else assert(r.error==-EACCES && r.fd==-1);
+        }
+    }
+    q.flags=O_PATH|O_CLOEXEC|O_DIRECTORY;
+    md_fs_view_execute(fs,&q,&r,NULL);
+    assert(!r.error && r.fd>=0 && !close(r.fd));
+    fs->store->landlock=NULL;
+    md_landlock_release(policy);
+    md_fs_anchor_release(origin);
+    assert(!close(fd) && !rmdir(name));
+}
+static void inherited_directory(struct md_filesystem *fs) {
+    unsigned before=md_test_open_fds();
+    int flags=O_PATH|O_CLOEXEC|O_DIRECTORY;
+    int fd=open("/dev",flags); assert(fd>=0);
+    struct md_fs_anchor *origin=NULL;
+    for (unsigned i=0;i<2;++i) {
+        struct md_fs_anchor *next=NULL;
+        struct md_fs_request q={.operation=MD_FS_REOPEN,.mode=MD_FS_REOPEN_NATIVE,
+            .directory={fd,-1},.origin={origin,NULL},.flags=flags};
+        struct md_fs_output capture={.origin=&next};
+        struct md_fs_result r;
+        md_fs_execute(fs,&q,&r,&capture);
+        assert(!r.error && r.fd>=0 && next);
+        assert(!close(fd)); md_fs_anchor_release(origin);
+        fd=r.fd; origin=next;
+        char path[PATH_MAX];
+        struct md_fs_request display={.operation=MD_FS_PATH,.mode=MD_FS_PATH_DISPLAY,
+            .directory={fd,-1},.origin={origin,NULL}};
+        struct md_fs_output text={.data=path,.capacity=sizeof(path)};
+        md_fs_execute(fs,&display,&r,&text);
+        assert(!r.error && r.size==sizeof("/dev") && !strcmp(path,"/dev"));
+        assert(!origin->view && !origin->mount);
+    }
+    md_fs_anchor_release(origin); assert(!close(fd));
+    assert(md_test_open_fds()==before);
+}
 static void capture_failure(struct md_filesystem *fs) {
     unsigned before=md_test_open_fds();
     int stream[2]; assert(!pipe2(stream,O_CLOEXEC));
@@ -187,12 +251,15 @@ static void pinned_opens(struct md_filesystem *fs) {
     r=request(fs,NULL,-1,MD_FS_OPEN,"/pinned-open",O_WRONLY|O_APPEND,0,&origin);
     assert(!r.error && r.fd>=0 && origin && (md_test_status_flags(r.fd)&O_APPEND));
     assert(write(r.fd,"!",1)==1); close(r.fd); md_fs_anchor_release(origin); origin=NULL;
+    struct stat st; assert(!md_inode_stat(fs->store,-1,"/pinned-open",0,&st) && st.st_size==6);
     struct md_test_fd_capacity capacity=md_test_fd_slots(1);
     r=request(fs,NULL,-1,MD_FS_OPEN,"/pinned-open",O_WRONLY|O_TRUNC,0,&origin);
     assert(r.error==-EMFILE && r.fd==-1 && !origin);
     fd=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(fd>=0); close(fd);
     md_test_fd_restore(capacity);
-    struct stat st; assert(!md_inode_stat(fs->store,-1,"/pinned-open",0,&st) && st.st_size==6);
+    int status=md_inode_stat(fs->store,-1,"/pinned-open",0,&st);
+    if (status || st.st_size!=6) fprintf(stderr,"pinned-open after EMFILE: status=%d size=%lld\n",status,(long long)st.st_size);
+    assert(!status && st.st_size==6);
     assert(!md_inode_unlink(fs->store,-1,"/pinned-open",0));
     assert(md_test_open_fds()==before);
     puts("PASS shared pinned open: one identity, independent data OFD, write/append/truncate, open-unlinked and pre-effect EMFILE cleanup");
@@ -298,6 +365,33 @@ static void anchor_open_costs(struct md_filesystem *fs,struct md_fs_anchor *base
         if (phase) assert(costs[0][phase].step.calls<costs[0][phase-1].step.calls);
     }
 }
+static void descriptor_filesystem(struct md_filesystem *fs,const struct md_fs_anchor *base) {
+    int proc=open("/proc/self/fd",O_PATH|O_CLOEXEC|O_DIRECTORY);
+    struct statfs native;
+    assert(proc>=0 && !syscall(SYS_fstatfs,proc,&native));
+    struct md_fs_anchor *inherited=NULL;
+    assert(!md_view_anchor_duplicate(fs,NULL,NULL,proc,&inherited));
+    unsigned old=md_mount_policy_flags(&fs->mounts->base.policy);
+    assert(!md_mount_policy_set(&fs->mounts->base.policy,old|MD_MOUNT_READONLY));
+    for (unsigned annotated=0;annotated<=1;++annotated) {
+        struct md_fs_request q={.operation=MD_FS_STATFS,.directory={md_fs_anchor_fd(base),-1},
+            .origin={annotated ? base : NULL,NULL}};
+        struct md_fs_statfs info;
+        struct md_fs_output output={.data=&info,.capacity=sizeof(info)};
+        struct md_fs_result r;
+        md_fs_execute(fs,&q,&r,&output);
+        assert(!r.error && r.size==sizeof(info) && (info.flags&MS_RDONLY));
+        q.directory[0]=proc; q.origin[0]=annotated ? inherited : NULL;
+        md_fs_execute(fs,&q,&r,&output);
+        assert(!r.error && r.size==sizeof(info) && info.type==(uint64_t)native.f_type);
+        if (info.flags!=(uint64_t)native.f_flags)
+            fprintf(stderr,"inherited statfs annotated=%u: flags=%#llx native=%#llx\n",
+                annotated,(unsigned long long)info.flags,(unsigned long long)native.f_flags);
+        assert(info.flags==(uint64_t)native.f_flags);
+    }
+    assert(!md_mount_policy_set(&fs->mounts->base.policy,old));
+    md_fs_anchor_release(inherited); assert(!close(proc));
+}
 static void empty_views(struct md_inode_store *s) {
     struct md_filesystem fs={.store=s}, copy={.store=s};
     struct md_fs_location root={0}, selected;
@@ -307,6 +401,7 @@ static void empty_views(struct md_inode_store *s) {
     directory_identity(&fs);
     assert(!md_fs_mounts_copy(&fs,&root,&copy.mounts,&selected));
     struct md_fs_anchor *base=anchor(&fs,"/"), *fifo=NULL, *second=NULL;
+    descriptor_filesystem(&fs,base);
     anchor_open_costs(&fs,base);
     struct md_fs_anchor *directory=anchor(&fs,"/mnt");
     for (unsigned selected=0;selected<2;++selected) {
@@ -349,6 +444,7 @@ static void empty_views(struct md_inode_store *s) {
     assert(write(writer,"x",1)==1); char byte; assert(read(reader,&byte,1)==1 && byte=='x');
     close(writer); assert(read(reader,&byte,1)==0); close(reader);
     md_fs_anchor_release(second); md_fs_anchor_release(fifo);
+    inherited_directory(&fs);
     capture_failure(&fs);
     md_fs_anchor_release(base); md_fs_mounts_close(&copy); md_fs_mounts_close(&fs);
 }
@@ -435,6 +531,69 @@ static void store_custody(const char *base) {
     assert(md_test_open_fds()==before);
     puts("PASS message backing custody: source connection exit, layer locks, no extra descriptors for pins, reopen after rename, readonly origins, copy-up/unlink and foreign-store rejection");
 }
+static void deny_call(unsigned nr) {
+    struct sock_filter rules[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,nr,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+    struct sock_fprog program={sizeof(rules)/sizeof(*rules),rules};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
+}
+static void proc_directory_handoff(const char *base) {
+    int fd=open("/proc/self/fd",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
+    char data[4096];
+    assert(syscall(SYS_getdents64,fd,data,32)>0);
+    off_t position=lseek(fd,0,SEEK_CUR); assert(position>0);
+    pid_t worker=fork(); assert(worker>=0);
+    if (!worker) {
+        char store[PATH_MAX]; test_format(store,sizeof(store),"%s/proc-dir",base);
+        struct md_filesystem fs={0}; assert(!md_inode_store_open(store,1,&fs.store));
+        struct md_fs_request q={.operation=MD_FS_GETDENTS,.directory={fd,-1},.capacity=sizeof(data)};
+        struct md_fs_output output={.data=data,.capacity=sizeof(data)};
+        struct md_fs_result r;
+        deny_call(SYS_getdents64);
+        md_fs_execute(&fs,&q,&r,&output);
+        if (!r.host_fd) fprintf(stderr,"proc directory handoff: error=%d path=%u\n",r.error,r.host_path);
+        assert(r.host_fd && r.error==-EXDEV && !r.host_path && !r.size);
+        md_inode_store_close(fs.store); _exit(0);
+    }
+    int status;
+    assert(waitpid(worker,&status,0)==worker && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(lseek(fd,0,SEEK_CUR)==position);
+    assert(syscall(SYS_getdents64,fd,data,sizeof(data))>0);
+    assert(!close(fd));
+}
+static void check_export_capacity(struct md_mount_namespace *mounts,const char *path) {
+    /* NOFILE also limits rights in flight for the entire real UID. A first
+     * directory transfer can retain a mount snapshot. Require a second one
+     * to pass at the same limit, without warming the graph under test. */
+    int probe=open(path,O_DIRECTORY|O_PATH|O_CLOEXEC); assert(probe>=0);
+    int pins[]={probe,probe};
+    struct rlimit saved=md_test_fd_limit(),limit=saved;
+    limit.rlim_cur=MD_TEST_FD_LIMIT;
+    int admission;
+    while ((admission=md_fs_rights_transferable(pins,2))==-ETOOMANYREFS) {
+        assert(limit.rlim_cur<saved.rlim_cur && limit.rlim_cur<=INT_MAX/2);
+        limit.rlim_cur*=2;
+        if (limit.rlim_cur>saved.rlim_cur) limit.rlim_cur=saved.rlim_cur;
+        assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    }
+    assert(admission==MD_RIGHTS_TRANSFERABLE);
+    int *held=calloc(limit.rlim_cur,sizeof(*held)); assert(held);
+    unsigned n=0;
+    md_test_fd_fill_bounded(probe,limit.rlim_cur,held,&n);
+    assert(n>=2);
+    assert(md_mount_graph_check_export(mounts)==-EMFILE);
+    assert(!close(held[--n]) && !close(held[--n]));
+    int check=md_mount_graph_check_export(mounts);
+    if (check) fprintf(stderr,"graph with two free slots: %d\n",check);
+    assert(!check);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    while (n) assert(!close(held[--n]));
+    free(held); assert(!close(probe));
+}
 void test_fs_mount_transport(const char *base) {
     char host[PATH_MAX],inner[PATH_MAX],store[PATH_MAX],point[PATH_MAX];
     test_format(host,sizeof(host),"%s/transport-source",base); assert(!mkdir(host,0700));
@@ -446,31 +605,12 @@ void test_fs_mount_transport(const char *base) {
         if (!child) {
             struct md_filesystem fs={0}; assert(!md_inode_store_open(store,1,&fs.store));
             assert(!md_inode_mkdir(fs.store,-1,"/host",0700));
-            if (variant) {
-                unsigned nr=variant==1 ? SYS_socketpair : SYS_sendmsg;
-                struct sock_filter rules[]={
-                    BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-                    BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,nr,0,1),
-                    BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
-                    BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
-                struct sock_fprog program={sizeof(rules)/sizeof(*rules),rules};
-                assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
-                assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
-            }
+            if (variant) deny_call(variant==1 ? SYS_socketpair : SYS_sendmsg);
             struct md_fs_attachment attachments[]={{host,"/host",0},{inner,"/host/inner",0}};
             int mounted=md_fs_mounts_open(&fs,attachments,2);
             if (mounted) fprintf(stderr,"local mount with transport policy %u: %d\n",variant,mounted);
             assert(!mounted);
-            if (!variant) {
-                int held[2];
-                struct md_test_fd_capacity capacity=md_test_fd_hold(held,2);
-                assert(md_mount_graph_check_export(fs.mounts)==-EMFILE);
-                assert(!close(held[0]) && !close(held[1]));
-                int check=md_mount_graph_check_export(fs.mounts);
-                md_test_fd_restore(capacity);
-                if (check) fprintf(stderr,"graph with two free slots: %d\n",check);
-                assert(!check);
-            }
+            if (!variant) check_export_capacity(fs.mounts,host);
             struct md_mount_graph_parcel parcel={0};
             int result=md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&parcel);
             int expected=variant==1 ? -EACCES : variant==2 ? -EOPNOTSUPP : 0;
@@ -509,6 +649,16 @@ void test_fs_data_reopen(const char *base) {
     puts("PASS data reopens: single descriptor, independent guest close and retained origin");
 }
 void test_fs_anchor(const char *base) {
+    /* A native O_PATH|O_NOFOLLOW object can require exact descriptor
+     * transfer even if a plain SCM_RIGHTS exchange needed no channel. */
+    int pin=open("/dev/null",O_PATH|O_NOFOLLOW|O_CLOEXEC);
+    assert(pin>=0 && !close(pin));
+    char probe[PATH_MAX];
+    test_format(probe,sizeof(probe),"%s/probe",base);
+    contents(probe);
+    pin=open(probe,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+    assert(pin>=0 && !close(pin) && !unlink(probe));
+    proc_directory_handoff(base);
     store_custody(base);
     test_fs_mount_transport(base);
     test_fs_data_reopen(base);
@@ -547,6 +697,7 @@ void test_fs_anchor(const char *base) {
     struct md_filesystem original={.store=s}, current={.store=s};
     struct md_fs_attachment entries[]={{host[0],"/mnt",0},{host[1],"/mnt/child",1}};
     assert(!md_fs_mounts_open(&original,entries,2));
+    directory_policy(&original,base);
     struct md_fs_location root={0},rebased;
     assert(!md_fs_mounts_copy(&original,&root,&current.mounts,&rebased));
     assert(!md_mount_policy_set(&current.mounts->tree->mounts[0].policy,MD_MOUNT_READONLY));

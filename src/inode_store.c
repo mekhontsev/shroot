@@ -4,6 +4,7 @@
 #include "inode_overlay.h"
 #include "inode_leaf.h"
 #include "host_open.h"
+#include "open_request.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -171,11 +172,11 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
         struct md_inode_birth **birth) {
     *completion = (struct md_open_completion){0};
     if (birth && (!native_plan || *birth)) return -EINVAL;
-    if (native_plan && !md_open_native_plan(flags,birth!=NULL)) return -EXDEV;
+    if (native_plan && !md_open_native_plan(flags,1)) return MD_OPEN_PLAN_DECLINED;
     if (flags & ~(MD_O_ACCMODE | O_CLOEXEC | O_APPEND | O_TRUNC | O_NOFOLLOW | O_DIRECTORY | O_PATH
             | O_CREAT | O_EXCL | O_NONBLOCK | O_NOCTTY | O_NOATIME | MD_O_LARGEFILE | O_SYNC | O_DSYNC | O_DIRECT)) return -ENOTSUP;
     if ((flags & MD_O_ACCMODE) == MD_O_ACCMODE) return -EINVAL;
-    if (flags & O_PATH) flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    flags=md_open_effective_flags(flags);
     int create = flags & O_CREAT;
     if (create && (flags & O_DIRECTORY)) return -EINVAL;
     if (create && (mode & ~(s->identity ? 07777 : 01777))) return -ENOTSUP;
@@ -199,24 +200,22 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     if (!r && create && loc.trailing) r = -EISDIR;
     if (!r && exclusive && loc.exists) r = -EEXIST;
     if (!r && !loc.exists) {
-        if (native_plan && !birth) return mdi_finish(s,-EXDEV);
+        if (native_plan && !birth) return mdi_finish(s,MD_OPEN_PLAN_DECLINED);
         r=birth_permission(s,&loc,flags);
         if (native_plan) {
             if (!r) {
-                fd=mdi_leaf_prepare_birth(s,&loc.parent,loc.name,flags,mode,birth);
-                r=fd<0 ? (fd==-EOPNOTSUPP ? -EXDEV : fd) : 0;
+                r=mdi_leaf_prepare_birth(s,&loc.parent,loc.name,flags,mode,birth,&pin);
+                if (r==-EOPNOTSUPP) r=MD_OPEN_PLAN_DECLINED;
             }
-            struct stat st;
-            if (!r && fstat(fd,&st)) r=-errno;
             r=mdi_finish(s,r);
             if (r) {
-                if (fd>=0) close(fd);
                 int discarded=md_inode_birth_discard(birth);
+                if (pin.fd>=0) close(pin.fd);
                 return discarded ? discarded : r;
             }
-            *completion=md_open_plan(&st);
+            *completion=md_open_plan(&pin.physical);
             completion->native_leaf=1;
-            return fd;
+            return pin.fd;
         }
         if (!r) {
             fd=mdi_leaf_create(s,&loc,flags,mode);
@@ -239,11 +238,9 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
         return r ? r : fd;
     }
     if (!r && (flags & O_DIRECTORY) && loc.node.kind != S_IFDIR) r = -ENOTDIR;
-    if (!r && loc.node.kind == S_IFLNK && !(flags & O_PATH)) r = -ELOOP;
-    if (!r && loc.node.kind == S_IFSOCK && !(flags & O_PATH)) r = -ENXIO;
+    if (!r) r=md_open_inode_type(loc.node.kind,flags,image!=NULL);
     if (!r && loc.node.kind == S_IFDIR && (flags & (O_WRONLY | O_RDWR | O_TRUNC | O_CREAT))) r = -EISDIR;
     if (!r && loc.node.kind==S_IFREG && mdi_readonly(s) && (flags&(O_WRONLY|O_RDWR|O_TRUNC))) r=-EROFS;
-    if (!r && image && loc.node.kind != S_IFREG) r = -EACCES;
     int device=!r && (loc.node.kind==S_IFCHR || loc.node.kind==S_IFBLK) && !(flags&O_PATH);
     if (device && s->nodev) r=-EACCES;
     /* A native leaf is never cached. Its current lookup already decoded
@@ -254,7 +251,7 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
         : mdi_open_permission(s,&loc.node,flags,loc.node.native ? &permissions : NULL);
     if (!r) r=mdi_landlock(s,&loc.node,&loc.parent,image ? MD_LL_EXECUTE : md_landlock_open_access(flags,loc.node.kind));
     /* Decline special endpoints before copy-up or any data-open effect. */
-    if (!r && native_plan && !md_open_native_kind(flags,loc.node.kind)) r=-EXDEV;
+    if (!r && native_plan && !md_open_native_kind(flags,loc.node.kind)) r=MD_OPEN_PLAN_DECLINED;
     int copy_up=!r && !device && (flags&(O_WRONLY|O_RDWR|O_TRUNC))
         && (loc.node.shared || (s->overlay && !loc.node.native));
     if (!r && s->read_depth>1 && (copy_up || image || (loc.node.kind==S_IFIFO && !(flags&O_PATH)))) {
@@ -278,13 +275,15 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     struct stat st=pin.physical;
     int reopen=!plan && !device && !(flags&O_NOFOLLOW);
     int pin_first=plan || device || reopen;
-    int native_flags=pin_first ? O_PATH : flags & ~(O_CREAT | O_EXCL);
     /* Verify the selected pin, not a second name lookup. A direct
      * O_NOFOLLOW data open still needs validation before any effect. */
     if (!r && !pin_first) r=mdi_backing_stat(s,&loc.node,&st);
     if (!r && image) r=mdi_leaf_promote(s,&loc.node);
-    if (!r && fd<0 && (fd=mdi_backing_open(s,&loc.node,native_flags))<0) r=fd;
-    if (!r && pin_first && pin.fd<0) r=mdi_backing_fstat(&loc.node,fd,&st);
+    if (!r && fd<0) {
+        fd=pin_first ? mdi_backing_pin(s,&loc.node,&st)
+            : mdi_backing_open(s,&loc.node,flags & ~(O_CREAT | O_EXCL));
+        if (fd<0) r=fd;
+    }
     /* Private lookup flags belong to the pin, not the published description. */
     if (!r && reopen) {
         int pin=fd;
@@ -305,6 +304,8 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     r = mdi_finish(s, r);
     if (r) { if (fd >= 0) close(fd); return r; }
     if (plan) *completion=md_open_plan(&st);
+    if (loc.node.descriptor && loc.node.kind==S_IFREG && (flags&(O_NOFOLLOW|O_PATH))==O_NOFOLLOW)
+        completion->pinned_nofollow=1;
     completion->native_leaf=loc.node.native;
     if (device) *completion=(struct md_open_completion){.kind=MD_OPEN_DEVICE,
         .device=loc.node.rdev,.mode=loc.node.kind};
@@ -320,7 +321,7 @@ int md_inode_link(struct md_inode_store *s, int sourcefd, const char *source,
     r = mdi_walk(s, sourcefd, source, flags & AT_SYMLINK_FOLLOW ? MDI_FOLLOW : MDI_NOFOLLOW, 0, &a);
     if (!r) {
         r = mdi_walk(s, targetfd, target, MDI_ENTRY, 1, &b);
-        if (r==-EREMOTE && s->boundary) s->boundary->operand=1;
+        if (r==MD_FS_HOST_PATH && s->boundary) s->boundary->operand=1;
     }
     if (!r && a.node.kind == S_IFDIR) r = -EPERM;
     if (!r && b.exists) r = -EEXIST;
@@ -378,7 +379,7 @@ int md_inode_rename(struct md_inode_store *s, int sourcefd, const char *source,
     r = mdi_walk(s, sourcefd, source, MDI_ENTRY, 0, &a);
     if (!r) {
         r = mdi_walk(s, targetfd, target, MDI_ENTRY, 1, &b);
-        if (r==-EREMOTE && s->boundary) s->boundary->operand=1;
+        if (r==MD_FS_HOST_PATH && s->boundary) s->boundary->operand=1;
     }
     if (!r && (a.special || b.special)) r = -EBUSY;
     if (!r && a.trailing && a.node.kind != S_IFDIR) r = -ENOTDIR;

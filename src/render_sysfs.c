@@ -1,9 +1,9 @@
 #define _GNU_SOURCE
 #include "render_device.h"
+#include "file_write.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <string.h>
 #include <unistd.h>
 
 int md_render_device_sysfs(struct md_control_file file,int root) {
@@ -35,13 +35,12 @@ int md_render_device_sysfs(struct md_control_file file,int root) {
     for (unsigned i=0;i<sizeof(files)/sizeof(*files);++i) {
         char path[128],contents[128];
         snprintf(path,sizeof(path),files[i][0],number);
-        snprintf(contents,sizeof(contents),files[i][1],number,number);
+        int size=snprintf(contents,sizeof(contents),files[i][1],number,number);
+        if (size<0 || (size_t)size>=sizeof(contents)) return -EOVERFLOW;
         int fd=openat(root,path,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0444);
         if (fd<0) return -errno;
-        size_t size=strlen(contents);
-        ssize_t written=write(fd,contents,size);
-        int error=written<0 ? -errno : (size_t)written!=size ? -EIO : 0;
-        close(fd); if (error) return error;
+        int error=md_file_write_close(fd,contents,(size_t)size);
+        if (error) return error;
     }
     return 0;
 }

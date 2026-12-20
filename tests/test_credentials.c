@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "task_registry.h"
 #include "test_registry_peer.h"
+#include "test_directory_record.h"
 #include "task_resources.h"
 #include "inode_internal.h"
 #include "fs_operation.h"
@@ -236,15 +237,15 @@ static void root_context(struct md_inode_store *s) {
     struct stat st; assert(!md_inode_fstat(s,root,&st));
     char bytes[4096];
     out=root_call(&fs,123,MD_FS_GETDENTS,root,NULL,0,bytes,sizeof(bytes));
-    assert(!out.error); unsigned dots=0;
+    assert(!out.error && out.size<=sizeof(bytes)); unsigned dots=0;
     for(size_t p=0;p<out.size;) {
-        struct md_directory_entry *entry=(void *)(bytes+p);
-        if(!strcmp(entry->name,".") || !strcmp(entry->name,"..")) {
-            assert(entry->inode==st.st_ino); dots++;
-        }
-        p+=entry->size;
+        struct md_directory_entry entry;
+        const char *name=md_test_directory_record(bytes+p,out.size-p,&entry); assert(name);
+        unsigned bit=!strcmp(name,".") ? 1 : !strcmp(name,"..") ? 2 : 0;
+        if (bit) { assert(entry.inode==st.st_ino && !(dots&bit)); dots|=bit; }
+        p+=entry.size;
     }
-    assert(dots==2);
+    assert(dots==3);
     assert(!md_inode_rename(s,-1,"/jail",-1,"/moved-jail",0));
     out=root_call(&fs,123,MD_FS_PATH,root,NULL,0,bytes,sizeof(bytes));
     assert(!out.error && !strcmp(bytes,"/"));

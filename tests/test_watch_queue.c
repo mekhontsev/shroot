@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "watch_queue.h"
+#include "test_watch_record.h"
 #include <errno.h>
 #include <fcntl.h>
 #include "test_fd_flags.h"
@@ -40,9 +41,49 @@ static void record(const unsigned char *data, int wd, unsigned mask, unsigned co
     CHECK(e.wd == wd && e.mask == mask && e.cookie == cookie);
     CHECK(e.len == (name ? (strlen(name) + 16) & ~(size_t)15 : 0));
     if (name) {
-        CHECK(!strcmp((const char *)data + sizeof(e), name));
+        CHECK(!memcmp(data + sizeof(e), name, strlen(name) + 1));
         for (size_t i = strlen(name); i < e.len; i++) CHECK(!data[sizeof(e) + i]);
     }
+}
+static void framing(void) {
+    unsigned char storage[1 + 16 + NAME_MAX + 1 + 16] = {0};
+    unsigned char *data = storage + 1;
+    struct inotify_event h = {.wd = 9, .mask = IN_CREATE, .len = 16};
+    struct md_test_watch_event e;
+    memcpy(data, &h, sizeof(h));
+    memcpy(data + 16, "x", 2);
+    struct inotify_event tail = {.wd = 9, .mask = IN_IGNORED};
+    memcpy(data + 32, &tail, sizeof(tail));
+    for (size_t n = 0; n < 32; ++n) CHECK(!md_test_watch_single(data, n, &e));
+    CHECK(!md_test_watch_single(data, 48, &e));
+    CHECK(md_test_watch_named(data, 32, 9, IN_CREATE, "x"));
+    CHECK(!md_test_watch_named(data, 32, 8, IN_CREATE, "x"));
+    CHECK(!md_test_watch_named(data, -EAGAIN, 9, IN_CREATE, "x"));
+    CHECK(!md_test_watch_named(data, 32, 9, IN_DELETE, "x"));
+    CHECK(!md_test_watch_named(data, 32, 9, IN_CREATE, "other"));
+    size_t at = 0;
+    CHECK(md_test_watch_next(data, 48, &at, &e) && at == 32 && !strcmp(e.name, "x"));
+    CHECK(md_test_watch_next(data, 48, &at, &e) && at == 48 && !*e.name && e.mask == IN_IGNORED);
+    CHECK(!md_test_watch_next(data, 48, &at, &e) && at == 48);
+    data[31] = 1;
+    CHECK(!md_test_watch_single(data, 32, &e));
+    memset(data + 16, 'x', 16);
+    at = 0;
+    CHECK(!md_test_watch_next(data, 48, &at, &e) && !at);
+    memset(data + 16, 0, 32);
+    CHECK(!md_test_watch_single(data, 32, &e));
+    data[16] = '/';
+    CHECK(!md_test_watch_single(data, 32, &e));
+    data[16] = 'x';
+    const uint32_t bad[] = {1, 15, 17, 32, NAME_MAX + 17, UINT32_MAX};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        h.len = bad[i]; memcpy(data, &h, sizeof(h));
+        CHECK(!md_test_watch_next(data, sizeof(storage) - 1, &at, &e) && !at);
+    }
+    h.len = NAME_MAX + 1; memcpy(data, &h, sizeof(h));
+    memset(data + 16, 0xff, NAME_MAX);
+    CHECK(md_test_watch_single(data, 16 + NAME_MAX + 1, &e) && strlen(e.name) == NAME_MAX);
+    puts("PASS watch ABI: bounded names, padding, adjacent events and malformed frames");
 }
 static void records(void) {
     struct md_watch_queue *q; int fd;
@@ -208,7 +249,7 @@ void md_test_watch_source(void);
 int main(void) {
     sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIGPIPE);
     CHECK(!sigprocmask(SIG_BLOCK, &mask, NULL));
-    records(); descriptors(); transferred(); native_control(); corrupted_marker(); limits();
+    framing(); records(); descriptors(); transferred(); native_control(); corrupted_marker(); limits();
     md_test_watch_source();
     return 0;
 }

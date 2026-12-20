@@ -101,6 +101,22 @@ static void rollback(struct md_fd_object *origin) {
         assert(atomic_load(&origin->references)==1);
     }
 }
+static void identify(struct md_fd_object *origin) {
+    struct md_fd_object other; md_fd_object_init(&other,&type);
+    struct md_received_fds *p=vector(2,NULL), *pin=md_received_fds_retain(p);
+    int number=p->fds[1]; budget=0;
+    assert(md_received_fds_identify(p,1,origin)==-ENOMEM && !p->origins && p->fds[1]==number);
+    budget=-1;
+    assert(!md_received_fds_identify(p,1,origin));
+    assert(!md_received_fds_identify(p,1,origin) && atomic_load(&origin->references)==2);
+    assert(md_received_fds_identify(p,1,&other)==-ESTALE && atomic_load(&other.references)==1);
+    assert(!p->origins[0] && p->origins[1]==origin && p->fds[1]==number);
+    md_received_fds_release(p);
+    assert(fcntl(number,F_GETFD)>=0);
+    md_received_fds_release(pin);
+    assert(atomic_load(&origin->references)==1 && fcntl(number,F_GETFD)==-1 && errno==EBADF);
+    md_fd_object_release(&other);
+}
 int main(void) {
     assert(!md_socket_control_capacity(0));
     assert(!md_socket_control_capacity(CMSG_LEN(0)));
@@ -126,6 +142,7 @@ int main(void) {
         assert(a->origins[annotated ? 0 : 1]==&origin && !a->origins[annotated ? 1 : 0]);
         md_received_fds_release(a);
     }
-    md_fd_object_release(&origin); assert(destroyed==1);
+    identify(&origin);
+    md_fd_object_release(&origin); assert(destroyed==2);
     puts("PASS received FD accumulation: bounded geometric growth, mixed origins, exclusive transfer and allocation rollback");
 }

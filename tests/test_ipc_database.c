@@ -322,10 +322,11 @@ static void attachment_lifetime(const char *root) {
     assert(child && md_shm_space_used(child));
     assert(!md_shm_unmapped(space,address[0],3*page,getpid(),NULL));
     assert(!md_shm_space_used(peer) && md_shm_space_used(child));
-    assert(!md_shm_space_release(child));
+    assert(!md_shm_space_release(&child) && !child && !md_shm_space_release(&child));
     assert(!md_shm_call(s,space,NULL,&user,getpid(),NULL,MD_SHM_STAT,open_args,&info) && !info.shm_nattch);
     assert(!md_shm_call(s,space,NULL,&user,getpid(),NULL,MD_SHM_REMOVE,open_args,NULL));
-    assert(!md_shm_space_release(peer) && !md_shm_space_release(space));
+    assert(!md_shm_space_release(&peer) && !peer && space);
+    assert(!md_shm_space_release(&space) && !space);
     md_shm_close(s);
     md_identity_release(&user); md_identity_release(&other);
     assert(md_test_open_fds()==before);
@@ -487,7 +488,7 @@ static void exported_shm(const char *root) {
     assert(info.shm_nattch==1);
     assert(!kill(child,SIGKILL)); int status; assert(waitpid(child,&status,0)==child && WIFSIGNALED(status));
     assert(md_shm_call(s,space,&pending,&user,getpid(),NULL,MD_SHM_STAT,a,&info)==-EINVAL);
-    md_shm_space_release(space); md_shm_close(s); md_shm_close(foreign);
+    assert(!md_shm_space_release(&space)); md_shm_close(s); md_shm_close(foreign);
     md_identity_release(&user); md_identity_release(&other);
     assert(md_test_open_fds()==before);
     puts("PASS shared-memory exports: namespace, permissions, readonly FD, RMID, creator exit, dup lifetime, cleanup");

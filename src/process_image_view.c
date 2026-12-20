@@ -18,11 +18,20 @@
 
 struct md_process_executable { atomic_uint references; int fd; };
 struct md_process_executable *md_process_executable_new(int fd) {
-    struct md_process_executable *image=malloc(sizeof(*image));
-    if (!image) return NULL;
     int retained=fcntl(fd,F_DUPFD_CLOEXEC,0);
-    if (retained<0) { int error=errno; free(image); errno=error; return NULL; }
-    atomic_init(&image->references,1); image->fd=retained; return image;
+    return retained<0 ? NULL : md_process_executable_take(retained);
+}
+struct md_process_executable *md_process_executable_take(int fd) {
+    struct md_process_executable *image=malloc(sizeof(*image));
+    if (!image) {
+        if (fd>=0) close(fd);
+        errno=ENOMEM;
+        return NULL;
+    }
+    atomic_init(&image->references,1); image->fd=fd; return image;
+}
+int md_process_executable_pin(const struct md_process_executable *image) {
+    return image ? image->fd : -ENOENT;
 }
 struct md_process_executable *md_process_executable_retain(struct md_process_executable *image) {
     if (image) atomic_fetch_add_explicit(&image->references,1,memory_order_relaxed);
@@ -30,7 +39,8 @@ struct md_process_executable *md_process_executable_retain(struct md_process_exe
 }
 void md_process_executable_release(struct md_process_executable *image) {
     if (!image || atomic_fetch_sub_explicit(&image->references,1,memory_order_acq_rel)!=1) return;
-    close(image->fd); free(image);
+    if (image->fd>=0) close(image->fd);
+    free(image);
 }
 static void *image_retain(void *image) { return md_process_executable_retain(image); }
 static void image_release(void *image) { md_process_executable_release(image); }

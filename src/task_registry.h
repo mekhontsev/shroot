@@ -44,12 +44,19 @@ void md_task_registry_forget(struct md_task_registry *, pid_t tid);
 /* The supervisor is the sole writer. Exit drops live resources but preserves
  * proc observations in the existing entry until wait/reaping. No exit allocation. */
 void md_task_registry_retire(struct md_task_registry *,pid_t,pid_t parent,const struct md_identity *);
+struct md_reaped_sender {
+    uid_t uid;
+    unsigned count;
+    int reboot_signal;
+    const struct md_pid_number_value *numbers;
+};
 struct md_task_retired_view {
     const struct md_identity *identity;
     struct md_pid_identity *pid;
     struct md_cgroup_member *cgroup;
     struct md_process_member *process;
     pid_t parent;
+    const struct md_reaped_sender *sender;
 };
 /* Borrowed on the writer thread, only until its next registry mutation. */
 struct md_task_retired_view md_task_registry_retired(const struct md_task_registry *,pid_t);
@@ -65,8 +72,8 @@ void md_task_registry_reap(struct md_task_registry *,pid_t);
 void md_task_registry_reap_deferred(struct md_task_registry *,pid_t);
 int md_task_registry_signal_origin(const struct md_task_registry *,const siginfo_t *,struct md_signal_origin *);
 void md_task_registry_collect(struct md_task_registry *,int (*gone)(pid_t));
-/* Quota pressure may collect kernel-reaped charges while a wait still retains
- * the identity for translation. This does not retire that observation. */
+/* A native reap can precede wait result or SIGCHLD translation. Under quota
+ * pressure keep the sender values, not the resources of a confirmed dead task. */
 void md_task_registry_collect_limits(struct md_task_registry *,int (*gone)(pid_t));
 /* peer==0 is a kernel-notification/internal caller. RPC callers must own the
  * TID's thread group; the supervisor may request on behalf of its tracee. */

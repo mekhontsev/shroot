@@ -4,6 +4,7 @@
 #include "file_open.h"
 #include "file_permissions.h"
 #include "fs_anchor.h"
+#include "host_open.h"
 #include "sealed_manifest.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -86,8 +87,7 @@ struct md_control_file md_readonly_file_new(int fd) {
     struct stat st;
     int flags=fcntl(fd,F_GETFL);
     if (flags<0 || fstat(fd,&st)) return (struct md_control_file){0};
-    if ((flags&O_PATH) || (flags&MD_O_ACCMODE)==O_WRONLY || !S_ISREG(st.st_mode)
-            || st.st_nlink || fcntl(fd,F_GET_SEALS)<0) {
+    if ((flags&O_PATH) || (flags&MD_O_ACCMODE)==O_WRONLY || !md_host_anonymous_file(fd,&st)) {
         errno=EACCES;
         return (struct md_control_file){0};
     }

@@ -10,7 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -109,11 +112,22 @@ static void protected_image(int argc,char **argv,int other_user,int inspect_allo
     if (inspect_allowed) {
         char elf[4];
         assert(fd>=0 && read(fd,elf,sizeof(elf))==sizeof(elf) && !memcmp(elf,"\177ELF",sizeof(elf)));
+        struct stat expected,opened,observed;
+        assert(!stat("/proc/self/exe",&expected) && !fstat(fd,&opened) && !stat(path,&observed));
+        assert(expected.st_dev==opened.st_dev && expected.st_ino==opened.st_ino);
+        assert(expected.st_dev==observed.st_dev && expected.st_ino==observed.st_ino);
         close(fd);
-    } else assert(fd==-1 && errno==EACCES);
-    char executable[4096];
+    } else {
+        assert(fd==-1 && errno==EACCES);
+        struct stat st;
+        assert(stat(path,&st)==-1 && errno==EACCES);
+    }
+    char executable[4096],self[4096];
     ssize_t size=readlink(path,executable,sizeof(executable));
-    if (inspect_allowed) assert(size>0);
+    if (inspect_allowed) {
+        assert(size>0 && readlink("/proc/self/exe",self,sizeof(self))==size);
+        assert(!memcmp(executable,self,(size_t)size));
+    }
     else assert(size==-1 && errno==EACCES);
     if (other_user) assert(!seteuid(0));
     assert(write(finish[1],"!",1)==1);
@@ -121,6 +135,98 @@ static void protected_image(int argc,char **argv,int other_user,int inspect_allo
     close(ready[0]); close(finish[1]);
     puts(inspect_allowed ? "PASS protected process image: privileged inspection retains auxv/exe access"
         : "PASS protected process image: self exe and live cmdline readable; foreign auxv/exe stay denied");
+}
+static void foreign_executable(void) {
+    const char *path="/bin/process-image";
+    struct stat expected,opened;
+    assert(!stat(path,&expected) && !stat("/proc/self/exe",&opened));
+    assert(expected.st_dev!=opened.st_dev || expected.st_ino!=opened.st_ino);
+    int ready[2],done[2]; assert(!pipe(ready) && !pipe(done));
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        close(ready[0]); close(done[1]);
+        char output[16],input[16];
+        snprintf(output,sizeof(output),"%d",ready[1]);
+        snprintf(input,sizeof(input),"%d",done[0]);
+        execl(path,path,"wait-image",output,input,NULL);
+        _exit(1);
+    }
+    close(ready[1]); close(done[0]);
+    char name[64],byte;
+    assert(read(ready[0],&byte,1)==1);
+    snprintf(name,sizeof(name),"/proc/%d/exe",child);
+    int fd=open(name,O_RDONLY|O_CLOEXEC);
+    assert(fd>=0 && !stat(name,&opened));
+    assert(expected.st_dev==opened.st_dev && expected.st_ino==opened.st_ino);
+    assert(write(done[1],"!",1)==1);
+    int status; assert(waitpid(child,&status,0)==child && !status);
+    close(ready[0]); close(done[1]);
+    assert(!fstat(fd,&opened) && !close(fd));
+    assert(expected.st_dev==opened.st_dev && expected.st_ino==opened.st_ino);
+}
+static void anonymous_executable(void) {
+    int from=open("/proc/self/exe",O_RDONLY|O_CLOEXEC);
+    int fd=memfd_create("image-test",MFD_CLOEXEC|MFD_ALLOW_SEALING);
+    assert(from>=0 && fd>=0);
+    char bytes[16384]; ssize_t n;
+    while ((n=read(from,bytes,sizeof(bytes)))>0) assert(write(fd,bytes,n)==n);
+    assert(n==0 && !close(from));
+    assert(!fcntl(fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL));
+    char *args[]={"process-image","anonymous",NULL};
+    syscall(SYS_execveat,fd,"",args,environ,AT_EMPTY_PATH);
+    perror("anonymous image"); assert(0);
+}
+static void retained_executable(void) {
+    const char *path="/tmp/fixture-image";
+    struct stat expected,observed;
+    assert(!stat(path,&expected) && !stat("/proc/self/exe",&observed));
+    assert(observed.st_dev==expected.st_dev && observed.st_ino==expected.st_ino);
+    assert(!syscall(SYS_renameat2,AT_FDCWD,path,AT_FDCWD,"/tmp/moved-image",1 /* RENAME_NOREPLACE */));
+    int replaced=open(path,O_WRONLY|O_CREAT|O_EXCL,0700);
+    assert(replaced>=0 && !fchmod(replaced,0600) && !close(replaced));
+    int proc=open("/proc/self",O_PATH|O_CLOEXEC|O_DIRECTORY);
+    assert(proc>=0);
+    for (int removed=0;removed<2;++removed) {
+        if (removed) assert(!unlink("/tmp/moved-image"));
+        mode_t mode=removed ? 0700 : 0711;
+        assert(!fchmodat(AT_FDCWD,"/proc/self/exe",mode,0));
+        assert(!stat(path,&observed) && (observed.st_mode&0777)==0600);
+        assert(open("/proc/self/exe",O_WRONLY|O_TRUNC)==-1 && errno==ETXTBSY);
+        assert(truncate("/proc/self/exe",0)==-1 && errno==ETXTBSY);
+        int image=open("/proc/self/exe",O_RDONLY|O_CLOEXEC);
+        assert(image>=0 && fcntl(image,F_GETFD)==FD_CLOEXEC && !fstat(image,&observed));
+        assert((observed.st_mode&0777)==mode);
+        assert(observed.st_dev==expected.st_dev && observed.st_ino==expected.st_ino);
+        int again=openat(proc,"exe",O_RDONLY);
+        assert(again>=0 && !fcntl(again,F_GETFD));
+        char magic[SELFMAG];
+        assert(read(image,magic,SELFMAG)==SELFMAG && !memcmp(magic,ELFMAG,SELFMAG));
+        assert(read(again,magic,SELFMAG)==SELFMAG && !memcmp(magic,ELFMAG,SELFMAG));
+        assert(!close(again));
+        int pin=openat(proc,"exe",O_PATH|O_CLOEXEC);
+        assert(pin>=0 && (fcntl(pin,F_GETFL)&O_PATH) && !fstat(pin,&observed));
+        assert(observed.st_dev==expected.st_dev && observed.st_ino==expected.st_ino && !close(pin));
+        assert(!close(image) && !stat("/proc/self/exe",&observed));
+        assert(observed.st_dev==expected.st_dev && observed.st_ino==expected.st_ino);
+        char target[4096];
+        const char *name=removed ? "/tmp/moved-image (deleted)" : "/tmp/moved-image";
+        assert(readlink("/proc/self/exe",target,sizeof(target))==(ssize_t)strlen(name));
+        assert(!memcmp(target,name,strlen(name)));
+        struct rlimit saved;
+        assert(!getrlimit(RLIMIT_NOFILE,&saved));
+        struct rlimit full=saved; full.rlim_cur=0;
+        assert(!setrlimit(RLIMIT_NOFILE,&full));
+        assert(openat(proc,"exe",O_RDONLY)==-1 && errno==EMFILE);
+        assert(!fstatat(proc,"exe",&observed,0));
+        assert(observed.st_dev==expected.st_dev && observed.st_ino==expected.st_ino);
+        assert(readlinkat(proc,"exe",target,sizeof(target))==(ssize_t)strlen(name));
+        assert(!memcmp(target,name,strlen(name)));
+        assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    }
+    assert(!close(proc));
+    foreign_executable();
+    assert(!unlink(path));
+    anonymous_executable();
 }
 static void title_snapshot(const char *path,const char *expected,size_t size) {
     int fd=open(path,O_RDONLY|O_CLOEXEC); assert(fd>=0);
@@ -206,6 +312,39 @@ static void process_title(int argc,char **argv) {
 }
 int main(int argc, char **argv) {
     md_test_native_probe(argc,argv);
+    if (argc==4 && !strcmp(argv[1],"wait-image")) {
+        char byte;
+        assert(write(atoi(argv[2]),"!",1)==1 && read(atoi(argv[3]),&byte,1)==1);
+        return 0;
+    }
+    if (argc==2 && !strcmp(argv[1],"reexec-retained")) {
+        execl("/proc/self/exe","process-image","retained",NULL);
+        assert(0);
+    }
+    if (argc==2 && !strcmp(argv[1],"retained")) { retained_executable(); return 0; }
+    if (argc==2 && (!strcmp(argv[1],"anonymous") || !strcmp(argv[1],"anonymous-again"))) {
+        char target[256];
+        ssize_t n=readlink("/proc/self/exe",target,sizeof(target)-1);
+        assert(n>0); target[n]=0;
+        assert(strstr(target,"memfd:image-test"));
+        int image=open("/proc/self/exe",O_RDONLY|O_CLOEXEC);
+        if (image<0) perror("open anonymous executable");
+        assert(image>=0);
+        int seals=fcntl(image,F_GET_SEALS);
+        assert(seals>=0 && (seals&F_SEAL_WRITE));
+        int second=open("/proc/self/exe",O_RDONLY);
+        assert(second>=0 && !fcntl(second,F_GETFD) && fcntl(image,F_GETFD)==FD_CLOEXEC);
+        char magic[SELFMAG];
+        assert(read(image,magic,sizeof(magic))==SELFMAG && !memcmp(magic,ELFMAG,SELFMAG));
+        assert(read(second,magic,sizeof(magic))==SELFMAG && !memcmp(magic,ELFMAG,SELFMAG));
+        assert(!close(second) && !close(image));
+        if (!strcmp(argv[1],"anonymous")) {
+            execl("/proc/self/exe","process-image","anonymous-again",NULL);
+            perror("anonymous reexec"); assert(0);
+        }
+        puts("PASS executable identity: reexec, replacement, unlink, foreign exit and anonymous image");
+        return 0;
+    }
     if (argc==2 && !strcmp(argv[1],"zombie")) { zombie_image(); return 0; }
     if (argc==2 && !strcmp(argv[1],"title")) { process_title(argc,argv); return 0; }
     if (argc==2 && (!strcmp(argv[1],"protected") || !strcmp(argv[1],"protected-other-user")
@@ -230,10 +369,18 @@ int main(int argc, char **argv) {
     int fd = openat(proc, "auxv", O_RDONLY); assert(fd >= 0);
     Elf64_auxv_t aux[128];
     ssize_t n = read(fd, aux, sizeof(aux));
-    assert(n > 0 && n % sizeof(*aux) == 0);
+    assert(n > 0 && n % sizeof(*aux) == 0 && !read(fd, aux, 1));
     int headers = 0, entry = 0;
     for (size_t i = 0; i < (size_t)n / sizeof(*aux); ++i) {
-        assert(aux[i].a_un.a_val == getauxval(aux[i].a_type));
+        assert((aux[i].a_type == AT_NULL) == (i + 1 == (size_t)n / sizeof(*aux)));
+        unsigned long type = aux[i].a_type;
+        if (type == AT_HWCAP || type == AT_HWCAP2) {
+            /* The loader may mask CPU features it cannot use. The raw
+             * entry fixture compares every bit before libc edits auxv. */
+            errno = 0;
+            unsigned long available = getauxval(type);
+            assert(!errno && !(available & ~aux[i].a_un.a_val));
+        } else assert(aux[i].a_un.a_val == getauxval(type));
         headers |= aux[i].a_type == AT_PHDR; entry |= aux[i].a_type == AT_ENTRY;
     }
     assert(headers && entry); close(fd);

@@ -3,6 +3,9 @@
 #include "fd_bundle.h"
 #include "fs_wire.h"
 #include "storage_database.h"
+#include "test_child.h"
+#include "test_format.h"
+#include "test_one_fd.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,7 +14,6 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -53,26 +55,8 @@ static int token(struct md_ipc_credentials *owner, int fd) {
 static void token_check(struct md_ipc_credentials *owner, int fd, int value, pid_t pid, int error) {
     struct md_fs_result out=request(owner,MD_IPC_MESSAGE_READ,fd,value,NULL,0);
     assert(out.error==error);
-    if (!error) { assert(out.fd>=0 && out.position==pid && !out.info.uid && !out.info.gid); close(out.fd); }
+    if (!error) { assert(out.fd>=0 && out.position==pid && !out.info.uid && !out.info.gid); assert(!close(out.fd)); }
     else assert(out.fd==-1);
-}
-static void send_token(int socket, int value) {
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-    control.align=(struct cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,.cmsg_len=CMSG_LEN(sizeof(int))};
-    memcpy(CMSG_DATA(&control.align),&value,sizeof(value));
-    char byte='t'; struct iovec io={&byte,1};
-    struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control)};
-    assert(sendmsg(socket,&msg,MSG_NOSIGNAL|MSG_DONTWAIT)==1);
-}
-static int receive_token(int socket) {
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-    char byte; struct iovec io={&byte,1};
-    struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control)};
-    assert(recvmsg(socket,&msg,MSG_DONTWAIT|MSG_CMSG_CLOEXEC)==1 && byte=='t'
-        && !(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC)));
-    struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
-    assert(h && h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
-    int fd; memcpy(&fd,CMSG_DATA(h),sizeof(fd)); return fd;
 }
 static int observed_right=-1;
 static unsigned rights_peeks;
@@ -84,18 +68,23 @@ long __wrap_md_fs_peek_fds(int fd,void *data,size_t size,int *fds,unsigned capac
 static void unrelated_right(struct md_ipc_credentials *owner,int receiver,int payload) {
     int pair[2];
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
-    send_token(pair[0],payload);
+    md_test_send_fd(pair[0],payload,MSG_DONTWAIT);
     observed_right=pair[1]; rights_peeks=0;
     token_check(owner,receiver,pair[1],0,-ENODATA);
     observed_right=-1;
     assert(!rights_peeks && "non-bundle classification must not import SCM_RIGHTS");
-    int original=receive_token(pair[1]);
+    int offset=0;
+    assert(!setsockopt(pair[1],SOL_SOCKET,SO_PEEK_OFF,&offset,sizeof(offset)));
+    token_check(owner,receiver,pair[1],0,-ENODATA);
+    char peek;
+    assert(recv(pair[1],&peek,1,MSG_DONTWAIT|MSG_PEEK)==1 && peek==MD_TEST_FD_BYTE);
+    int original=md_test_receive_fd(pair[1],MSG_DONTWAIT|MSG_CMSG_CLOEXEC);
     struct stat a,b;
     assert(!fstat(original,&a) && !fstat(payload,&b) && a.st_dev==b.st_dev && a.st_ino==b.st_ino);
     assert(!close(original) && !close(pair[0]) && !close(pair[1]));
 }
 void test_ipc_store_cleanup(const char *store) {
-    char path[PATH_MAX]; assert(snprintf(path,sizeof(path),"%s/ipc",store)<(int)sizeof(path));
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/ipc",store);
     int dir=open(path,O_RDONLY|O_CLOEXEC|O_DIRECTORY); assert(dir>=0);
     const char *files[]={"credentials.db","credentials.db-wal","credentials.db-shm","gate","live"};
     for (unsigned i=0;i<sizeof(files)/sizeof(*files);++i) assert(!unlinkat(dir,files[i],0) || errno==ENOENT);
@@ -129,16 +118,16 @@ static void user_namespaces(struct md_ipc_credentials *owner) {
     q.flags=MD_IPC_MESSAGE_READ; q.directory[0]=pair[1]; q.directory[1]=token;
     md_ipc_credentials_execute(owner,&parent,NULL,&q,&out,NULL);
     assert(!out.error && out.info.uid==1000 && out.info.gid==2000);
-    close(out.fd);
+    assert(!close(out.fd));
     md_ipc_credentials_execute(owner,&child,NULL,&q,&out,NULL);
     assert(!out.error && !out.info.uid && !out.info.gid);
-    close(out.fd);
+    assert(!close(out.fd));
     q.flags=MD_IPC_MESSAGE_CREATE; q.directory[0]=pair[0]; q.attributes.uid=2;
     md_ipc_credentials_execute(owner,&child,NULL,&q,&out,NULL); assert(out.error==-EINVAL && out.fd==-1);
     q.attributes.uid=1; child.caps.effective=0;
     md_ipc_credentials_execute(owner,&child,NULL,&q,&out,NULL); assert(out.error==-EPERM && out.fd==-1);
     q.attributes.uid=0;
-    md_ipc_credentials_execute(owner,&child,NULL,&q,&out,NULL); assert(!out.error && out.fd>=0); close(out.fd);
+    md_ipc_credentials_execute(owner,&child,NULL,&q,&out,NULL); assert(!out.error && out.fd>=0); assert(!close(out.fd));
     struct md_identity unmapped=md_identity_copy(&parent);
     assert(!md_identity_enter_user_namespace(&unmapped,UINT64_MAX));
     q.flags=MD_IPC_MESSAGE_SENDER;
@@ -147,10 +136,10 @@ static void user_namespaces(struct md_ipc_credentials *owner) {
     q.flags=MD_IPC_MESSAGE_READ; q.directory[0]=pair[1]; q.directory[1]=implicit;
     md_ipc_credentials_execute(owner,&parent,NULL,&q,&out,NULL);
     assert(!out.error && out.info.uid==1000 && out.info.gid==2000);
-    close(out.fd);
+    assert(!close(out.fd));
     md_ipc_credentials_execute(owner,&unmapped,NULL,&q,&out,NULL);
     assert(!out.error && out.info.uid==65534 && out.info.gid==65534);
-    close(out.fd);
+    assert(!close(out.fd));
     close(implicit); md_identity_release(&unmapped);
     close(token); close(pair[0]); close(pair[1]);
     md_identity_release(&parent); md_identity_release(&child);
@@ -175,7 +164,10 @@ static void pid_namespaces(struct md_ipc_credentials *owner) {
         .directory={pair[0],pair[1]},.peer=getpid()};
     struct md_fs_result out;
     md_ipc_credentials_execute(owner,&identity,sender,&q,&out,NULL); assert(!out.error);
-    q.flags=MD_IPC_MESSAGE_CREATE; q.offset=getpid();
+    /* A real number in the parent namespace, not allocated in the child's.
+     * The native PID could itself coincide with a published child number. */
+    assert(!md_pid_namespace_lookup(child,expected[0]));
+    q.flags=MD_IPC_MESSAGE_CREATE; q.offset=expected[0];
     md_ipc_credentials_execute(owner,&identity,sender,&q,&out,NULL);
     assert(out.error==-ESRCH && out.fd==-1);
     q.offset=expected[1];
@@ -195,7 +187,7 @@ static void pid_namespaces(struct md_ipc_credentials *owner) {
         q.directory[0]=pair[1]; q.directory[1]=token;
         md_ipc_credentials_execute(owner,&identity,viewers[i],&q,&out,NULL);
         assert(!out.error && out.position==expected[i]);
-        close(out.fd);
+        assert(!close(out.fd));
     }
     close(token); close(pair[0]); close(pair[1]);
     md_pid_identity_release(sender);
@@ -256,7 +248,7 @@ static void claimed_pid(struct md_ipc_credentials *owner) {
         md_ipc_credentials_execute(owner,&identity,i ? NULL : sender,&q,&out,NULL);
         assert(!out.error && out.position==(i ? child : logical) && out.fd>=0);
         struct pollfd p={out.fd,POLLIN,0}; assert(poll(&p,1,0)==1 && (p.revents&POLLIN));
-        close(out.fd);
+        assert(!close(out.fd));
     }
     close(token); close(pair[0]); close(pair[1]);
     md_pid_identity_release(subject); md_pid_identity_release(sender);
@@ -274,8 +266,8 @@ static void paired(struct md_ipc_credentials *first, struct md_ipc_credentials *
     same(a,b,1); unavailable(foreign,sockets[1],-ENODATA);
     int alias=fcntl(sockets[0],F_DUPFD_CLOEXEC,0); assert(alias>=0);
     same(a,connection(second,alias),0);
-    send_token(native[0],sockets[1]);
-    int imported=receive_token(native[1]); same(b,connection(first,imported),0);
+    md_test_send_fd(native[0],sockets[1],MSG_DONTWAIT);
+    int imported=md_test_receive_fd(native[1],MSG_DONTWAIT|MSG_CMSG_CLOEXEC); same(b,connection(first,imported),0);
     unrelated_right(second,sockets[1],imported);
     for (unsigned i=0;i<2;++i) {
         int value=token(first,sockets[i]);
@@ -294,8 +286,7 @@ static void paired(struct md_ipc_credentials *first, struct md_ipc_credentials *
 static int listener(int type, unsigned number, struct sockaddr_un *address, char *encoded, socklen_t *size) {
     int fd=socket(AF_UNIX,type|SOCK_CLOEXEC,0); assert(fd>=0);
     *address=(struct sockaddr_un){.sun_family=AF_UNIX};
-    int n=snprintf(address->sun_path+1,sizeof(address->sun_path)-1,"md-connection-%d-%u",getpid(),number);
-    assert(n>0 && n<(int)sizeof(address->sun_path)-1);
+    int n=test_format(address->sun_path+1,sizeof(address->sun_path)-1,"md-connection-%d-%u",getpid(),number);
     *size=(socklen_t)(offsetof(struct sockaddr_un,sun_path)+1+n);
     for (int i=0;i<=n;++i) {
         unsigned c=(unsigned char)address->sun_path[i];
@@ -309,6 +300,23 @@ static void listening(struct md_ipc_credentials *owner, int fd) {
     assert(!listen(fd,4));
     assert(!request(owner,MD_IPC_LISTEN_END,fd,-1,NULL,0).error);
 }
+static void accept_nonparticipants(struct md_ipc_credentials *owner) {
+    int p[2]; assert(!pipe(p));
+    assert(!request(owner,MD_IPC_ACCEPT,p[0],-1,NULL,0).error);
+    assert(request(owner,MD_IPC_CONNECT_BEGIN,p[0],-1,NULL,0).error==-ENOTSOCK);
+    assert(!close(p[0]) && !close(p[1]));
+    int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0); assert(fd>=0);
+    assert(!request(owner,MD_IPC_ACCEPT,fd,-1,NULL,0).error);
+    unavailable(owner,fd,-ENODATA);
+    assert(!close(fd));
+    struct sockaddr_un address; socklen_t size; char name[217];
+    fd=listener(SOCK_STREAM,199,&address,name,&size);
+    listening(owner,fd);
+    assert(!request(owner,MD_IPC_ACCEPT,fd,-1,NULL,0).error);
+    unavailable(owner,fd,-ENODATA);
+    assert(!close(fd));
+    assert(request(owner,MD_IPC_ACCEPT,-1,-1,NULL,0).error==-EBADF);
+}
 static void independent(const char *store, struct md_ipc_credentials *first,
         struct md_ipc_credentials *second, int type, unsigned number,
         enum md_ipc_ancillary_transport offer, enum md_ipc_ancillary_transport expected) {
@@ -318,7 +326,7 @@ static void independent(const char *store, struct md_ipc_credentials *first,
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,control));
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==parent);
+        md_test_follow_parent(parent);
         assert(!close(fd) && !close(control[0]));
         md_ipc_credentials_close(first); md_ipc_credentials_close(second);
         struct md_ipc_credentials *owner=NULL;
@@ -330,7 +338,7 @@ static void independent(const char *store, struct md_ipc_credentials *first,
         assert(!request(owner,MD_IPC_CONNECT_END,client,-1,NULL,0).error);
         struct md_ipc_connection key=connection(owner,client);
         selected(owner,client,expected);
-        int value=token(owner,client); send_token(client,value); assert(!close(value));
+        int value=token(owner,client); md_test_send_fd(client,value,MSG_DONTWAIT); assert(!close(value));
         assert(send(control[1],&key,sizeof(key),MSG_NOSIGNAL)==sizeof(key));
         assert(!close(client) && !close(control[1]));
         md_ipc_credentials_close(owner); _exit(0);
@@ -345,8 +353,11 @@ static void independent(const char *store, struct md_ipc_credentials *first,
     unavailable(second,peer,-ENODATA);
     assert(!request(second,MD_IPC_ACCEPT,peer,-1,NULL,0).error);
     same(offered,connection(first,peer),1);
-    selected(second,peer,expected);
-    int value=receive_token(peer); token_check(first,peer,value,child,0);
+    int alias=dup(peer); assert(alias>=0);
+    assert(!request(first,MD_IPC_ACCEPT,alias,-1,NULL,0).error);
+    same(offered,connection(second,alias),1);
+    selected(second,alias,expected); assert(!close(alias));
+    int value=md_test_receive_fd(peer,MSG_DONTWAIT|MSG_CMSG_CLOEXEC); token_check(first,peer,value,child,0);
     assert(!close(value) && !close(peer) && !close(fd) && !close(control[0]));
     printf("PASS IPC independent worker type=%d transport=%u: send before accept, sender exit, shared association and queued credentials\n",type,expected);
 }
@@ -375,7 +386,7 @@ static void native_listener_reuse(struct md_ipc_credentials *owner) {
     assert(!begun.error && begun.position==1 && !close(fd));
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==parent);
+        md_test_follow_parent(parent);
         assert(!close(client) && !close(control[0]));
         md_ipc_credentials_close(owner);
         int native=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(native>=0);
@@ -430,6 +441,28 @@ static void queued_name_reuse(struct md_ipc_credentials *owner, int different) {
     if (different) assert(!close(next_fd));
     printf("PASS IPC queued name reuse different=%d: distinct endpoints resolved, ambiguous connection rejected\n",different);
 }
+static void reversed_names(struct md_ipc_credentials *owner) {
+    struct sockaddr_un address, local; socklen_t size, local_size; char name[217], unused[217];
+    /* Leave a completed client's record, then reuse both names in the
+     * opposite direction. A name match must not change a known socket's side. */
+    for (unsigned i=0;i<2;++i) {
+        int fd=listener(SOCK_STREAM,210+i,&address,name,&size); listening(owner,fd);
+        int client=listener(SOCK_STREAM,211-i,&local,unused,&local_size);
+        struct md_fs_result begun=request(owner,MD_IPC_CONNECT_BEGIN,client,-1,name,0);
+        assert(!begun.error && begun.position==1 && !connect(client,(void *)&address,size));
+        if (i) {
+            assert(!request(owner,MD_IPC_ACCEPT,client,-1,NULL,0).error);
+            unavailable(owner,client,-ESTALE);
+        }
+        assert(!request(owner,MD_IPC_CONNECT_END,client,-1,NULL,0).error);
+        int peer=accept4(fd,NULL,NULL,SOCK_CLOEXEC); assert(peer>=0);
+        if (i) {
+            assert(!request(owner,MD_IPC_ACCEPT,peer,-1,NULL,0).error);
+            same(connection(owner,client),connection(owner,peer),1);
+        }
+        assert(!close(peer) && !close(client) && !close(fd));
+    }
+}
 static void accepted_early(struct md_ipc_credentials *owner, struct md_ipc_credentials *other) {
     struct sockaddr_un address; socklen_t size; char name[217];
     int fd=listener(SOCK_STREAM,5,&address,name,&size); listening(owner,fd);
@@ -439,10 +472,10 @@ static void accepted_early(struct md_ipc_credentials *owner, struct md_ipc_crede
     int peer=accept4(fd,NULL,NULL,SOCK_CLOEXEC); assert(peer>=0);
     assert(!request(owner,MD_IPC_ACCEPT,peer,-1,NULL,0).error);
     unavailable(other,client,-ESTALE);
-    int value=token(owner,peer); send_token(peer,value); assert(!close(value));
+    int value=token(owner,peer); md_test_send_fd(peer,value,MSG_DONTWAIT); assert(!close(value));
     assert(!request(other,MD_IPC_CONNECT_END,client,-1,NULL,0).error);
     same(connection(owner,peer),connection(other,client),1);
-    value=receive_token(client); token_check(other,client,value,getpid(),0);
+    value=md_test_receive_fd(client,MSG_DONTWAIT|MSG_CMSG_CLOEXEC); token_check(other,client,value,getpid(),0);
     assert(!close(value) && !close(client) && !close(peer) && !close(fd));
     fd=listener(SOCK_STREAM,6,&address,name,&size); listening(owner,fd);
     client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
@@ -461,6 +494,15 @@ static void transport_connection(struct md_ipc_credentials *server, struct md_ip
     int client=socket(AF_UNIX,type|SOCK_CLOEXEC,0); assert(client>=0);
     struct md_fs_result begun=request(client_owner,MD_IPC_CONNECT_BEGIN,client,-1,name,0);
     assert(!begun.error && begun.position==1);
+    struct sockaddr_un private_name={0}; socklen_t private_size=sizeof(private_name);
+    assert(!getsockname(client,(void *)&private_name,&private_size));
+    assert(private_size>offsetof(struct sockaddr_un,sun_path)+1 && private_size<sizeof(private_name));
+    assert(!private_name.sun_path[0]);
+    char visible[2]={'x','y'};
+    assert(md_ipc_visible_name(accept_owner,private_name.sun_path+1,visible,0)==-ERANGE);
+    assert(visible[0]=='x' && visible[1]=='y');
+    assert(!md_ipc_visible_name(accept_owner,private_name.sun_path+1,visible,1));
+    assert(!visible[0] && visible[1]=='y');
     struct md_ipc_binding absent={0};
     assert(md_ipc_credentials_bind(client_owner,client,&absent)==-ESTALE && !absent.scope);
     assert(!connect(client,(void *)&address,size));
@@ -475,10 +517,13 @@ static void transport_connection(struct md_ipc_credentials *server, struct md_ip
     selected(client_owner,client,expected);
     same(connection(server,client),connection(client_owner,peer),1);
     int pipefd[2]; assert(!pipe2(pipefd,O_CLOEXEC|O_NONBLOCK));
-    send_token(client,pipefd[1]); assert(!close(pipefd[1]));
-    int value=receive_token(peer); assert(write(value,"r",1)==1 && !close(value));
+    md_test_send_fd(client,pipefd[1],MSG_DONTWAIT); assert(!close(pipefd[1]));
+    int value=md_test_receive_fd(peer,MSG_DONTWAIT|MSG_CMSG_CLOEXEC); assert(write(value,"r",1)==1 && !close(value));
     char byte; assert(read(pipefd[0],&byte,1)==1 && byte=='r' && !read(pipefd[0],&byte,1));
     assert(!close(pipefd[0]) && !close(client) && !close(peer) && !close(fd));
+    visible[0]='x';
+    assert(!md_ipc_visible_name(accept_owner,private_name.sun_path+1,visible,1));
+    assert(!visible[0] && visible[1]=='y');
     printf("PASS IPC transport connection type=%d early=%d selected=%u: creation-time agreement, unchanged payload and rights\n",
         type,early,expected);
 }
@@ -508,8 +553,12 @@ static void transport_pair(struct md_ipc_credentials *owner, struct md_ipc_crede
     assert(!socketpair(AF_UNIX,type|SOCK_CLOEXEC,0,app)
         && !socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
     assert(!request(owner,MD_IPC_PAIR,app[0],app[1],NULL,0).error);
+    /* A different worker may bind first. Its own offer must not change
+     * the creator's selection, even for an unframed guest agreement. */
+    selected(other,app[1],expected);
+    assert(md_ipc_credentials_export(owner,&app[0],1)==-EXDEV);
     struct md_ipc_connection before=connection(owner,app[0]);
-    for (unsigned i=0;i<2;++i) selected(other,app[i],expected);
+    selected(other,app[0],expected);
     assert(request(other,MD_IPC_PAIR,app[0],app[1],NULL,0).error==-EALREADY);
     same(before,connection(other,app[0]),0); selected(other,app[0],expected);
     /* The first row is new, but the second conflicts. Neither row may change. */
@@ -517,8 +566,8 @@ static void transport_pair(struct md_ipc_credentials *owner, struct md_ipc_crede
     unavailable(owner,channel[0],-ENODATA);
     same(before,connection(other,app[1]),1); selected(other,app[1],expected);
     int alias=fcntl(app[1],F_DUPFD_CLOEXEC,0); assert(alias>=0);
-    send_token(channel[0],alias); assert(!close(alias) && !close(app[1]));
-    int imported=receive_token(channel[1]); selected(other,imported,expected);
+    md_test_send_fd(channel[0],alias,MSG_DONTWAIT); assert(!close(alias) && !close(app[1]));
+    int imported=md_test_receive_fd(channel[1],MSG_DONTWAIT|MSG_CMSG_CLOEXEC); selected(other,imported,expected);
     same(before,connection(other,imported),1);
     assert(!close(imported) && !close(app[0]) && !close(channel[0]) && !close(channel[1]));
     printf("PASS IPC transport pair type=%d selected=%u: immutable aliases, SCM transfer and atomic rollback\n",type,expected);
@@ -580,12 +629,19 @@ static void exposure(const char *store) {
         assert(!pipe2(pipefd,O_CLOEXEC));
         assert(!request(owner,MD_IPC_PAIR,framed[0],framed[1],NULL,0).error);
         int batch[]={raw[0],pipefd[0],framed[1]};
-        assert(md_ipc_credentials_native(other,batch,3)==-EXDEV);
+        assert(md_ipc_credentials_import(other,batch,3)==-EXDEV);
         /* Rejected batches publish no partial exposure. */
         assert(!request(other,MD_IPC_PAIR,raw[0],raw[1],NULL,0).error);
         selected(owner,raw[0],MD_IPC_TRANSPORT_ORIGINS_V1);
         int alias=dup(framed[0]); assert(alias>=0);
-        assert(md_ipc_credentials_native(owner,&alias,1)==-EXDEV);
+        assert(md_ipc_credentials_import(owner,&alias,1)==-EXDEV);
+        /* Binding one side excludes export of either side. A mixed outgoing
+         * batch must roll back both the native latch and the pair selection. */
+        int mixed[]={alias,raw[1]};
+        assert(md_ipc_credentials_export(other,mixed,2)==-EXDEV);
+        assert(md_ipc_credentials_import(owner,&alias,1)==-EXDEV);
+        selected(owner,framed[1],MD_IPC_TRANSPORT_ORIGINS_V1);
+        assert(md_ipc_credentials_export(other,&alias,1)==-EXDEV);
         assert(write(framed[0],"q",1)==1);
         char byte; assert(read(framed[1],&byte,1)==1 && byte=='q');
         assert(!close(alias));
@@ -593,9 +649,19 @@ static void exposure(const char *store) {
 
         assert(!socketpair(AF_UNIX,types[t]|SOCK_CLOEXEC,0,raw));
         alias=dup(raw[0]); assert(alias>=0);
-        assert(!md_ipc_credentials_native(other,&alias,1));
+        assert(!md_ipc_credentials_import(other,&alias,1));
         assert(!request(owner,MD_IPC_PAIR,raw[0],raw[1],NULL,0).error);
         unavailable(owner,raw[0],-ENODATA); unavailable(other,raw[1],-ENODATA);
+        assert(!close(alias) && !close(raw[0]) && !close(raw[1]));
+
+        assert(!socketpair(AF_UNIX,types[t]|SOCK_CLOEXEC,0,raw));
+        assert(!request(owner,MD_IPC_PAIR,raw[0],raw[1],NULL,0).error);
+        alias=dup(raw[0]); assert(alias>=0);
+        int fresh[]={alias,raw[1],raw[0]};
+        assert(!md_ipc_credentials_export(other,fresh,3));
+        unavailable(owner,raw[0],-ENODATA); unavailable(other,raw[1],-ENODATA);
+        assert(!md_ipc_credentials_import(other,raw,2));
+        assert(!md_ipc_credentials_export(owner,&alias,1));
         assert(!close(alias) && !close(raw[0]) && !close(raw[1]));
     }
     for (unsigned exported_listener=0;exported_listener<2;++exported_listener) {
@@ -603,7 +669,7 @@ static void exposure(const char *store) {
         int fd=listener(SOCK_STREAM,170+exported_listener,&address,name,&size);
         int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
         int exported=exported_listener ? fd : client;
-        assert(!md_ipc_credentials_native(other,&exported,1));
+        assert(!md_ipc_credentials_import(other,&exported,1));
         listening(owner,fd);
         struct md_fs_result begun=request(owner,MD_IPC_CONNECT_BEGIN,client,-1,name,0);
         assert(!begun.error && !begun.position);
@@ -615,10 +681,12 @@ static void exposure(const char *store) {
     }
     struct sockaddr_un address; socklen_t size; char name[217];
     int fd=listener(SOCK_STREAM,175,&address,name,&size); listening(owner,fd);
-    assert(md_ipc_credentials_native(other,&fd,1)==-EXDEV);
+    assert(md_ipc_credentials_import(other,&fd,1)==-EXDEV);
+    assert(md_ipc_credentials_export(other,&fd,1)==-EXDEV);
     int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(client>=0);
     assert(!request(owner,MD_IPC_CONNECT_BEGIN,client,-1,name,0).error);
-    assert(md_ipc_credentials_native(other,&client,1)==-EXDEV);
+    assert(md_ipc_credentials_import(other,&client,1)==-EXDEV);
+    assert(md_ipc_credentials_export(other,&client,1)==-EXDEV);
     assert(!connect(client,(void *)&address,size));
     assert(!request(owner,MD_IPC_CONNECT_END,client,-1,NULL,0).error);
     int peer=accept4(fd,NULL,NULL,SOCK_CLOEXEC); assert(peer>=0);
@@ -630,7 +698,8 @@ static void exposure(const char *store) {
     assert(!md_ipc_credentials_inherit(other,&inherited));
     md_ipc_inherited_release(&inherited);
     selected(other,client,MD_IPC_TRANSPORT_ORIGINS_V1);
-    assert(!request(owner,MD_IPC_CONNECT_BEGIN,raw,-1,name,0).position);
+    struct md_fs_result inherited_client=request(owner,MD_IPC_CONNECT_BEGIN,raw,-1,name,0);
+    assert(!inherited_client.error && !inherited_client.position);
     assert(!close(raw) && !close(peer) && !close(client) && !close(fd));
     md_ipc_credentials_close(other); md_ipc_credentials_close(owner);
     puts("PASS IPC native boundary: atomic export rejection, aliases, native-only future connect/listen/pair, inheritance and adapted launch preservation");
@@ -670,11 +739,12 @@ static void failed_epoch_reset(const char *directory) {
 }
 static void datagram_snapshot(const char *directory,struct md_ipc_credentials *owner) {
     struct sockaddr_un name={.sun_family=AF_UNIX};
-    snprintf(name.sun_path+1,sizeof(name.sun_path)-1,"md-reload-%d",getpid());
+    test_format(name.sun_path+1,sizeof(name.sun_path)-1,"md-reload-%d",getpid());
     int fd=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0);
     assert(fd>=0 && !bind(fd,(void *)&name,sizeof(name)));
-    assert(!request(owner,MD_IPC_BIND,fd,-1,NULL,0).error);
     struct md_ipc_binding original={0},current={0};
+    assert(md_ipc_credentials_destination(owner,&name,sizeof(name),-1,&current)==-ENODATA && !current.scope);
+    assert(!request(owner,MD_IPC_BIND,fd,-1,NULL,0).error);
     assert(!md_ipc_credentials_bind(owner,fd,&original));
     int dir=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
     int ipc=openat(dir,"ipc",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(ipc>=0 && !close(dir));
@@ -685,14 +755,20 @@ static void datagram_snapshot(const char *directory,struct md_ipc_credentials *o
     assert(sqlite3_exec(db,"UPDATE datagrams SET transport=4294967297",NULL,NULL,NULL)==SQLITE_OK);
     assert(md_ipc_credentials_bind(owner,fd,&current)==-EPROTO && !current.scope);
     assert(md_ipc_credentials_destination(owner,&name,sizeof(name),-1,&current)==-EPROTO && !current.scope);
-    assert(sqlite3_exec(db,"UPDATE datagrams SET transport=0",NULL,NULL,NULL)==SQLITE_OK);
+    assert(sqlite3_exec(db,"UPDATE datagrams SET transport=0,link=CAST(link||x'00' AS BLOB)",
+        NULL,NULL,NULL)==SQLITE_OK);
+    assert(md_ipc_credentials_bind(owner,fd,&current)==-EPROTO && !current.scope);
+    assert(md_ipc_credentials_destination(owner,&name,sizeof(name),-1,&current)==-EPROTO && !current.scope);
+    assert(sqlite3_exec(db,"UPDATE datagrams SET link=substr(link,1,length(link)-1)",NULL,NULL,NULL)==SQLITE_OK);
     assert(!md_ipc_credentials_bind(owner,fd,&current));
+    assert(current.transport==MD_IPC_TRANSPORT_NATIVE && current.receive_only);
     same(original.connection,current.connection,0); md_ipc_binding_release(&current);
     assert(!md_ipc_credentials_destination(owner,&name,sizeof(name),-1,&current));
+    assert(current.transport==MD_IPC_TRANSPORT_NATIVE && !current.receive_only);
     same(original.connection,current.connection,1); md_ipc_binding_release(&current);
     md_ipc_binding_release(&original);
     assert(!sqlite3_close(db) && !close(ipc) && !close(fd));
-    puts("PASS IPC bindings refresh the committed row after errors and reject out-of-range transport");
+    puts("PASS IPC bindings reject missing rows, malformed links and out-of-range transport, then refresh");
 }
 static void datagram_names(const char *directory,struct md_ipc_credentials *owner) {
     int cwd=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -726,8 +802,8 @@ static void datagram_names(const char *directory,struct md_ipc_credentials *owne
 void test_ipc_connections(const char *directory) {
     failed_epoch_reset(directory);
     char foreign_path[PATH_MAX];
-    assert(snprintf(foreign_path,sizeof(foreign_path),"%s/foreign",directory)<(int)sizeof(foreign_path)
-        && !mkdir(foreign_path,0700));
+    test_format(foreign_path,sizeof(foreign_path),"%s/foreign",directory);
+    assert(!mkdir(foreign_path,0700));
     struct md_ipc_credentials *first=NULL, *second=NULL, *foreign=NULL;
     assert(!md_ipc_credentials_open(directory,MD_IPC_TRANSPORT_NATIVE,&first)
         && !md_ipc_credentials_open(directory,MD_IPC_TRANSPORT_NATIVE,&second)
@@ -742,10 +818,12 @@ void test_ipc_connections(const char *directory) {
     user_namespaces(first);
     pid_namespaces(first);
     claimed_pid(first);
+    reversed_names(first);
     independent(directory,first,second,SOCK_STREAM,1,MD_IPC_TRANSPORT_NATIVE,MD_IPC_TRANSPORT_NATIVE);
     independent(directory,first,second,SOCK_SEQPACKET,2,MD_IPC_TRANSPORT_NATIVE,MD_IPC_TRANSPORT_NATIVE);
     admission(first,3,0,0); admission(first,4,1,1);
     accepted_early(first,second);
+    accept_nonparticipants(first);
     native_listener_reuse(first);
     queued_name_reuse(first,0); queued_name_reuse(first,1);
     transports(directory,first);

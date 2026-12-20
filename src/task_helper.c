@@ -8,6 +8,7 @@
 #include "host_open.h"
 #include "mapping_observation.h"
 #include "fd_channel.h"
+#include "fd_capture.h"
 #include "fd_inbox.h"
 #include "fs_wire.h"
 #include "fd_cleanup.h"
@@ -108,7 +109,7 @@ struct helper {
     struct md_task_publication *publication;
     uint64_t anchor_token;
     uint64_t send_token;
-    int export_fds[MD_FD_RECEIPT_MAX], endpoint;
+    int endpoint;
     int rendezvous;
     socklen_t address_length;
     unsigned keep_index, clear_from;
@@ -124,7 +125,8 @@ struct helper {
     int notification_result, receiving_private;
     struct md_private_fd_delivery delivery;
     void *completion;
-    unsigned export_count, export_offset;
+    unsigned export_count;
+    int outgoing_rights;
     int export_inputs[];
 };
 static int io_helper(const struct helper *m) {
@@ -458,23 +460,25 @@ static int clear_sparse(struct helper *m) {
     clear_release(m);
     return cleared(m);
 }
-static int receive_export(struct helper *m) {
-    struct md_task_receive_frame *p=receive_frame(m);
-    if (!p || !p->count || p->count>MD_FD_RECEIPT_MAX) return protocol_error(m,__LINE__);
-    unsigned needed=(m->received ? m->received->count : 0)+p->count;
+static int send_export(struct helper *m,struct md_task_receive_frame *p,const int *fds,unsigned count) {
+    if (!count || count>MD_FD_RECEIPT_MAX) return protocol_error(m,__LINE__);
+    unsigned offset=m->received ? m->received->count : 0;
+    unsigned needed=offset+count;
     if (needed>MD_SOCKET_RECEIVED_FDS*1024U+1) return -EOVERFLOW;
-    int error=md_received_fds_reserve(&m->received,needed);
+    /* Export reserves its entire vector before cloning the table. */
+    int error=m->export_count ? 0 : md_received_fds_reserve(&m->received,needed);
     if (error) { m->result=error; return abort_child(m); }
-    error=md_fd_channel_capture_vector_begin(m->channel,m->group,p->count,m->export_fds,&m->capture);
+    error=md_fd_channel_capture_vector_begin(m->channel,m->group,count,m->received,
+        m->outgoing_rights ? MD_FD_CAPTURE_OUTGOING : MD_FD_CAPTURE_EXACT,&m->capture);
     if (error) { m->result=error; return abort_child(m); }
     p->token=m->capture.request;
     p->vector=(struct iovec){(void *)(m->parcel+offsetof(struct md_task_receive_frame,token)),sizeof(p->token)};
     p->message=(struct md_msghdr){.msg_iov=(void *)(m->parcel+offsetof(struct md_task_receive_frame,vector)),.msg_iovlen=1,
-        .msg_control=(void *)(m->parcel+offsetof(struct md_task_receive_frame,control)),.msg_controllen=MD_CMSG_SPACE(p->count*sizeof(int))};
-    memset(&p->control,0,p->message.msg_controllen);
+        .msg_control=(void *)(m->parcel+offsetof(struct md_task_receive_frame,control)),.msg_controllen=MD_CMSG_SPACE(count*sizeof(int))};
+    memset(&p->control,0,MD_CMSG_SPACE(count*sizeof(int)));
     struct md_cmsghdr *header=(void *)p->control.bytes;
-    *header=(struct md_cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,.cmsg_len=MD_CMSG_LEN(p->count*sizeof(int))};
-    memcpy(MD_CMSG_DATA(header),p->descriptors,p->count*sizeof(int));
+    *header=(struct md_cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,.cmsg_len=MD_CMSG_LEN(count*sizeof(int))};
+    memcpy(MD_CMSG_DATA(header),fds,count*sizeof(int));
     m->operation=RECEIVE_EXPORT;
     unsigned long args[6]={m->endpoint,m->parcel+offsetof(struct md_task_receive_frame,message),MSG_NOSIGNAL|MSG_DONTWAIT};
     return call(m,m->child,SYS_sendmsg,args);
@@ -486,15 +490,14 @@ static int receive_collect(struct helper *m) {
     return error ? error : resume(m,m->child);
 }
 static int export_next(struct helper *m) {
-    if (m->export_offset==m->export_count) {
+    unsigned offset=m->received->count;
+    if (offset==m->export_count || m->received->truncated) {
         m->result=0; m->observed=1; return abort_child(m);
     }
     struct md_task_receive_frame *p=receive_frame(m);
     if (!p) return protocol_error(m,__LINE__);
-    p->count=m->export_count-m->export_offset;
-    if (p->count>MD_FD_RECEIPT_MAX) p->count=MD_FD_RECEIPT_MAX;
-    memcpy(p->descriptors,m->export_inputs+m->export_offset,p->count*sizeof(int));
-    return receive_export(m);
+    unsigned count=md_fd_capture_chunk(m->export_count-offset);
+    return send_export(m,p,m->export_inputs+offset,count);
 }
 static int child_begin(struct helper *m) {
     if (m->receiver) {
@@ -780,19 +783,17 @@ static int advance(struct helper *m, long value) {
         }
         case RECEIVE_EXPORT: {
             if (value!=sizeof(uint64_t)) return protocol_error(m,__LINE__);
-            struct md_task_receive_frame *p=receive_frame(m);
-            if (!p) return protocol_error(m,__LINE__);
             int error=md_fd_channel_capture_vector_finish(&m->capture);
             if (error) { m->result=error; return abort_child(m); }
-            memcpy(m->received->fds+m->received->count,m->export_fds,p->count*sizeof(int));
-            m->received->count+=p->count;
-            if (m->kind==MD_TASK_HELPER_EXPORT) {
-                m->export_offset+=p->count; return export_next(m);
-            }
+            if (m->kind==MD_TASK_HELPER_EXPORT) return export_next(m);
             return receive_collect(m);
         }
         case RECEIVE_COLLECT:
-            if (value==1) return receive_export(m);
+            if (value==1) {
+                struct md_task_receive_frame *p=receive_frame(m);
+                if (!p) return protocol_error(m,__LINE__);
+                return send_export(m,p,p->descriptors,p->count);
+            }
             if (value) return protocol_error(m,__LINE__);
             m->result=0; m->observed=1;
             return abort_child(m);
@@ -1014,11 +1015,10 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
     }
     if (exporting) {
         m->export_count=exporting;
+        m->outgoing_rights=request->outgoing_rights;
         memcpy(m->export_inputs,request->descriptors,exporting*sizeof(int));
         m->send.count=exporting;
         memcpy(m->send.keep,m->export_inputs,exporting*sizeof(int));
-    }
-    if (exporting) {
         m->captured=request->captured;
         for (unsigned i=0;i<m->send.count;++i) {
             if (m->send.keep[i]<0) { free(m); return -EBADF; }
@@ -1354,12 +1354,8 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
         if (!error) error=resume(m,pid);
     } else if (child && event==PTRACE_EVENT_STOP) {
         if (sig!=SIGTRAP) {
-            /* EVENT_WAIT: a private helper shares its caller's job control.
-             * Preserve the group stop until CONT or cancellation instead of
-             * repeatedly rearming an interrupt against the stopped group. */
-            error=(int)trace(m,PTRACE_LISTEN,pid,NULL,NULL);
+            error=md_task_private_stop(m->manager->callbacks.trace,pid,sig);
             if (!error) m->child_stopped=0;
-            else if (error==-ESRCH) error=0;
         } else if (!m->operation) error=child_begin(m);
         else if (m->operation==SLOT_HELD) error=slot_close(m);
         /* A large table_bound probe may own a temporary mapping in the

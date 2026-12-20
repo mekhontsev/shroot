@@ -3,6 +3,7 @@
 #include "image_export.h"
 #include "image_files.h"
 #include "image_maintenance.h"
+#include "image_pool.h"
 #include "image_publish.h"
 #include "image_backup.h"
 #include "inode_internal.h"
@@ -295,6 +296,64 @@ static void library_relocation(const char *base) {
     puts("PASS relocated library backup and independent restore publish regular archives and directory stores");
 }
 
+/* Emit plain POSIX extended headers independently of the writer's locale
+ * and its automatic hdrcharset=BINARY fallback. */
+static void pax_member(int fd, char type, const char *path, const char *link) {
+    char record[3][512]={{0}};
+    int n=snprintf(record[1],512,"%zu path=%s\n",strlen(path)+9,path);
+    assert(n>=10 && n<100);
+    if (link) {
+        int extra=snprintf(record[1]+n,512-n,"%zu linkpath=%s\n",strlen(link)+13,link);
+        assert(extra>=10 && extra<100);
+        n+=extra;
+    }
+    for (int i=0;i<=2;i+=2) {
+        char *h=record[i];
+        strcpy(h,i ? "fallback" : "PaxHeader");
+        strcpy(h+100,"0000600");
+        snprintf(h+124,12,"%011o",i ? 0 : (unsigned)n);
+        memset(h+148,' ',8);
+        h[156]=i ? type : 'x';
+        memcpy(h+257,"ustar\0" "00",8);
+        unsigned sum=0;
+        for (int j=0;j<512;++j) sum+=(unsigned char)h[j];
+        snprintf(h+148,7,"%06o",sum);
+    }
+    assert(write(fd,record,sizeof(record))==sizeof(record));
+}
+static void pax_names(const char *base) {
+    const char composed[]="caf\xc3\xa9", decomposed[]="cafe\xcc\x81";
+    char path[PATH_MAX];
+    snprintf(path,sizeof(path),"%s/archive",base);
+    int fd=open(path,O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600); assert(fd>=0);
+    pax_member(fd,'0',composed,NULL);
+    pax_member(fd,'0',decomposed,NULL);
+    pax_member(fd,'1',"hard",composed);
+    pax_member(fd,'2',"sym",decomposed);
+    assert(write(fd,(char[1024]){0},1024)==1024);
+    for (int layer=0;layer<=1;++layer) {
+        snprintf(path,sizeof(path),"%s/pax-%d",base,layer);
+        struct md_inode_store *s=NULL;
+        assert(!md_inode_store_open(path,1,&s));
+        uint64_t bytes=0,entries=0;
+        if (layer) {
+            struct md_image_pool pool;
+            const char id[]="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            assert(!md_image_pool_open(base,id,fd,&pool));
+            assert(!md_image_layer_shared(s,fd,pool.objects,&bytes,&entries));
+            md_image_pool_close(&pool);
+        } else assert(!md_image_rootfs(s,fd,&bytes,&entries));
+        assert(entries==4);
+        struct stat a,b,ref;
+        assert(!md_inode_stat(s,MD_INODE_ROOT,composed,0,&a));
+        assert(!md_inode_stat(s,MD_INODE_ROOT,decomposed,0,&b) && a.st_ino!=b.st_ino);
+        assert(!md_inode_stat(s,MD_INODE_ROOT,"hard",0,&ref) && ref.st_ino==a.st_ino);
+        assert(!md_inode_stat(s,MD_INODE_ROOT,"sym",0,&ref) && ref.st_ino==b.st_ino);
+        md_inode_store_close(s);
+    }
+    close(fd);
+    puts("PASS rootfs and shared OCI preserve distinct PAX path and link bytes");
+}
 static void backup_names(const char *base) {
     /* Linux filenames and link targets are bytes, not text in the host locale. */
     const char file[]="/F\xc5\x91tan\xc3\xba.pem", alias[]="/z\xff", link[]="/cert";
@@ -396,6 +455,7 @@ static void release_unused_source(const char *base) {
 }
 int main(int argc,char **argv) {
     assert(argc==2 && !mkdir(argv[1],0700));
+    pax_names(argv[1]);
     release_unused_source(argv[1]);
     export_tree(argv[1]);
     replaced_stage(argv[1]);

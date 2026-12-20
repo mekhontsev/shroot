@@ -44,7 +44,8 @@ int main(int argc,char **argv) {
     int mixed=!strcmp(argv[1],"epoll-signalfd-ready");
     int sparse=!strcmp(argv[1],"select-sparse");
     int vector=mixed || !strcmp(argv[1],"epoll-vector-ready");
-    int blocking=vector || !strcmp(argv[1],"epoll-ready");
+    int fifo=!strcmp(argv[1],"epoll-fifo-ready");
+    int blocking=vector || fifo || !strcmp(argv[1],"epoll-ready");
     int idle=!strcmp(argv[1],"idle"),epoll=blocking || !strcmp(argv[1],"epoll");
     int cycle=!strcmp(argv[1],"file-cycle"),opening=!strcmp(argv[1],"file-open");
     int files=cycle || opening || !strcmp(argv[1],"file-stat");
@@ -56,7 +57,8 @@ int main(int argc,char **argv) {
     int bytes=!strcmp(argv[1],"fd-bytes");
     int identity=!strcmp(argv[1],"identity"),uts=!strcmp(argv[1],"uname");
     int process=!strcmp(argv[1],"process-identity");
-    int rights=!strcmp(argv[1],"socket-rights");
+    int fresh=!strcmp(argv[1],"socket-rights-cycle");
+    int rights=fresh || !strcmp(argv[1],"socket-rights");
     int messages=!strcmp(argv[1],"ipc-nowait"),sockets=rights || !strcmp(argv[1],"socket-nowait");
     assert(files || memory || idle || epoll || sparse || duplicate || metadata || flags || control || bytes || range
         || identity || process || uts || messages || sockets || !strcmp(argv[1],"poll"));
@@ -65,15 +67,18 @@ int main(int argc,char **argv) {
     assert(files || range || blocks==1);
     char directory[]="/tmp/md-readiness-XXXXXX";
     int dir=-1;
-    if (files || bytes) {
+    if (files || bytes || fifo) {
         assert(mkdtemp(directory));
         dir=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
-        if (!cycle) {
+        if (fifo) assert(!mkfifoat(dir,"file",0600));
+        else if (!cycle) {
             int file=openat(dir,"file",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
             assert(file>=0 && !close(file));
         }
     }
-    int fd=eventfd(idle ? 0 : 1,EFD_CLOEXEC|EFD_NONBLOCK); assert(fd>=0);
+    int fd=fifo ? openat(dir,"file",O_RDONLY|O_NONBLOCK|O_CLOEXEC)
+        : eventfd(idle ? 0 : 1,EFD_CLOEXEC|EFD_NONBLOCK);
+    assert(fd>=0);
     if (bytes) {
         assert(!close(fd));
         fd=openat(dir,"file",O_RDWR|O_CLOEXEC); assert(fd>=0);
@@ -88,6 +93,11 @@ int main(int argc,char **argv) {
     }
     struct epoll_event event={.events=EPOLLIN,.data.u64=42},received[32];
     if (!bytes) assert(!epoll_ctl(queue,EPOLL_CTL_ADD,fd,&event));
+    int writer=-1;
+    if (fifo) {
+        writer=openat(dir,"file",O_WRONLY|O_NONBLOCK|O_CLOEXEC);
+        assert(writer>=0 && write(writer,"x",1)==1);
+    }
     int signals=-1;
     sigset_t saved;
     if (vector) {
@@ -110,7 +120,7 @@ int main(int argc,char **argv) {
     uid_t uid=getuid(),euid=geteuid(); gid_t gid=getgid(),egid=getegid();
     int message_queue=-1,pair[2]={-1,-1};
     if (messages) { message_queue=msgget(IPC_PRIVATE,IPC_CREAT|0600); assert(message_queue>=0); }
-    if (sockets) assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
+    if (sockets && !fresh) assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
     if (getenv("MD_BENCH_FILTER")) {
         struct sock_filter instruction=BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
         struct sock_fprog filter={.len=1,.filter=&instruction};
@@ -148,6 +158,7 @@ int main(int argc,char **argv) {
                 assert(msgrcv(message_queue,&received_message,1,1,IPC_NOWAIT)==1
                     && received_message.type==1 && received_message.data=='m');
             } else if (rights) {
+                if (fresh) assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
                 char value='r'; struct iovec vector={&value,1};
                 union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0},reply={0};
                 struct msghdr send_message={.msg_iov=&vector,.msg_iovlen=1,
@@ -166,6 +177,7 @@ int main(int argc,char **argv) {
                     && header->cmsg_len==CMSG_LEN(sizeof(int)));
                 int copy=-1; memcpy(&copy,CMSG_DATA(header),sizeof(copy));
                 assert(copy>=0 && fcntl(copy,F_GETFD)==FD_CLOEXEC && !close(copy));
+                if (fresh) assert(!close(pair[0]) && !close(pair[1]));
             } else if (sockets) {
                 char value=0;
                 assert(send(pair[0],"s",1,MSG_DONTWAIT|MSG_NOSIGNAL)==1);
@@ -232,11 +244,12 @@ int main(int argc,char **argv) {
         assert(!close(signals) && !sigprocmask(SIG_SETMASK,&saved,NULL));
     }
     if (sparse) assert(!close(high) && !close(provider));
+    if (fifo) assert(!close(writer));
     if (range) assert(!close(first) && !close(last));
     assert(!close(queue) && !close(fd));
     if (messages) assert(!msgctl(message_queue,IPC_RMID,NULL));
-    if (sockets) assert(!close(pair[0]) && !close(pair[1]));
-    if (files || bytes) {
+    if (sockets && !fresh) assert(!close(pair[0]) && !close(pair[1]));
+    if (files || bytes || fifo) {
         if (!cycle) assert(!unlinkat(dir,"file",0));
         assert(!close(dir) && !rmdir(directory));
     }

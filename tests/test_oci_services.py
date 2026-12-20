@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from kernel_profile import KernelProfile
-from fixture_executor import FixtureExecutor, FixtureWatchdog, probe_native_capability, bounded_shell
+from fixture_executor import FixtureExecutor, FixtureWatchdog, probe_native_capability, bounded_command, guest_command
 
 NAMES = ('nginx', 'redis', 'postgres', 'python', 'node', 'caddy', 'mariadb',
          'httpd', 'memcached', 'java', 'php', 'ruby', 'dotnet')
@@ -38,7 +38,7 @@ class Server:
         self.error = None
         self.timeout = suite.wall_timeout(timeout)
         argv = [suite.executor.native_path(argv[0]), *argv[1:]]
-        self.command = suite.kernel_profile.shell(bounded_shell(self.executor, shlex.join(argv), self.timeout))
+        self.command = suite.kernel_profile.shell(bounded_command(self.executor, argv, self.timeout))
         self.process = threading.Thread(target=self.execute)
         self.process.start()
 
@@ -108,7 +108,9 @@ def add_machine_entry_argument(parser):
 
 class Suite(FixtureWatchdog):
     def __init__(self, output, build=None, machine_entry=None, kernel_profile=None, session=None, executor=None,
-                 *, external_watchdog=False):
+                 *, external_watchdog=False, native_only=False):
+        if native_only and (build or session is not None or machine_entry is not None):
+            raise ValueError('Native-only fixtures do not launch a guest runtime')
         if session is not None:
             selected = session.get('executor', {}).get('mode', 'shell')
             if executor is not None and executor != selected:
@@ -124,7 +126,7 @@ class Suite(FixtureWatchdog):
         if external_watchdog and selected != 'local':
             raise ValueError('An external watchdog requires local custody of the process tree')
         self.external_watchdog = external_watchdog
-        if selected == 'local' and not build and session is None:
+        if not native_only and selected == 'local' and not build and session is None:
             raise ValueError('Local suites require --build pointing to the native runtime bundle')
         output.mkdir(parents=True, exist_ok=True)
         self.executor = FixtureExecutor.connect(output, selected, 'oci-services')
@@ -144,6 +146,9 @@ class Suite(FixtureWatchdog):
         self.report['consoleId'] = self.console
         self.runner = None
         self.image = None
+        if native_only:
+            self.report['entryMode'] = 'native'
+            return
         try:
             if session is not None:
                 assert build is None, 'Use the retained session build, not a second runtime'
@@ -173,16 +178,29 @@ class Suite(FixtureWatchdog):
             self.finish()
             raise
 
+    def stage_file(self, source, target, *, expected=None):
+        with source.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if expected is not None and digest != expected:
+            raise ValueError(f'Unexpected SHA-256 for {source}: {digest}; expected {expected}')
+        receipt = self.upload(source, target)
+        # LocalExecutor hashes the destination after copying. Remote upload
+        # receipts need not describe the bytes readable by the executor.
+        actual = (receipt['sha256'] if self.executor.mode == 'local' else
+                  self.command(['sha256sum', target], quiet=True).split()[0])
+        assert actual == digest, (target, actual, digest)
+        return digest
+
+    def stage_binary(self, source, target, mode='700'):
+        digest = self.stage_file(source, target)
+        self.chmod(mode, target)
+        return digest
+
     def stage_runtime(self, build, directory):
         hashes = {}
         for target in ('bootstrap', 'supervisor', 'run', 'image'):
             filename = 'libshroot_guest_' + target + '.so'
-            with (build / filename).open('rb') as source:
-                hashes[filename] = hashlib.file_digest(source, 'sha256').hexdigest()
-            self.upload(build / filename, directory + '/' + filename)
-            actual = self.command(['sha256sum', directory + '/' + filename], quiet=True).split()[0]
-            assert actual == hashes[filename], (filename, actual, hashes[filename])
-            self.chmod('700', directory + '/' + filename)
+            hashes[filename] = self.stage_binary(build / filename, directory + '/' + filename)
         return hashes
 
     def image_command(self, *args):
@@ -230,10 +248,7 @@ class Suite(FixtureWatchdog):
     def observe(self, argv, quiet=False, timeout=180, raw=False):
         timeout = self.wall_timeout(timeout)
         argv = [self.executor.native_path(argv[0]), *argv[1:]]
-        # Built-in shell functions retain their selected identity and FPATH.
-        shell = getattr(self.executor, 'command_shell', shlex.quote(self.executor.shell))
-        text = shell + ' -c ' + shlex.quote(shlex.join(list(map(str, argv))))
-        text = bounded_shell(self.executor, text, timeout, kill_after=15)
+        text = bounded_command(self.executor, argv, timeout, kill_after=15)
         text = self.kernel_profile.shell(text)
         stream = timeout is None and not quiet
         if stream:
@@ -305,7 +320,7 @@ class Suite(FixtureWatchdog):
         return self.image_command('run', store, *self.entry_options, *options)
 
     def guest(self, store, *options):
-        return [self.runner, '--store', store, *self.entry_options, *options]
+        return guest_command(self.runner, store, *self.entry_options, *options)
 
     @contextmanager
     def guest_directories(self, prefix, path, *others, quiet=False, search_path=False,
@@ -340,7 +355,7 @@ class Suite(FixtureWatchdog):
                     primary.add_note(f'Guest directory cleanup: {cleanup}')
 
     @contextmanager
-    def case(self, name):
+    def case(self, name, *, fail_fast=False):
         """Record one workload without crediting setup or another case for its entry coverage."""
         case = {'name': name, 'passed': False}
         self.report['cases'].append(case)
@@ -355,6 +370,8 @@ class Suite(FixtureWatchdog):
             case['passed'] = True
         except Exception as error:
             case['error'] = repr(error)
+            if fail_fast:
+                raise
         print(name, case, flush=True)
 
     def record_entry(self, output):

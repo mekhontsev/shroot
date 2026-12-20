@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "bootstrap.h"
+#include "host_open.h"
 #include "raw.h"
+#include "test_host_fifo.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -33,6 +35,14 @@ static void image(int directory, const char *name, int interpreted) {
     }
     int fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL, 0700); assert(fd >= 0);
     assert(write(fd, bytes, sizeof(bytes)) == sizeof(bytes) && !close(fd));
+}
+static void reject_nonregular(int base,const char *path) {
+    struct md_command command;
+    char *args[]={"nonregular",NULL};
+    assert(!md_command_arguments(&command,*path ? path : "/dev/fd/123",args));
+    assert(md_command_direct(&md_files,&command,base,path,0,0)==-EACCES);
+    assert(command.fd==-1 && command.interpreter_fd==-1 && command.execfd==-1);
+    md_command_close(&command);
 }
 int main(int argc, char **argv) {
     md_page_size = (size_t)sysconf(_SC_PAGESIZE);
@@ -78,14 +88,24 @@ int main(int argc, char **argv) {
     assert(command.fd == -1 && command.interpreter_fd == -1);
     md_command_close(&command);
     assert(!unlinkat(directory, "loader", 0)); image(directory, "loader", 0);
-    assert(!mkfifoat(directory,"pipe",0700));
-    assert(!md_command_arguments(&command,"/pipe",args));
-    assert(md_command_direct(&md_files,&command,AT_FDCWD,command.path,0,0)==-EACCES);
-    md_command_close(&command);
-    assert(!unlinkat(directory,"pipe",0));
+    reject_nonregular(AT_FDCWD,"/");
+    int channel[2];
+    assert(!pipe2(channel,O_CLOEXEC) && !close(channel[1]));
+    reject_nonregular(channel[0],"");
+    assert(fcntl(channel[0],F_GETFD)==FD_CLOEXEC && !close(channel[0]));
+    if (md_test_host_fifo(directory,"pipe",0700)) {
+        reject_nonregular(AT_FDCWD,"/pipe");
+        assert(!unlinkat(directory,"pipe",0));
+    }
     program = openat(directory, "program", O_RDONLY | O_CLOEXEC); assert(program >= 0);
     int pin = openat(directory, "program", O_PATH | O_CLOEXEC); assert(pin >= 0);
+    assert(!md_host_anonymous_file(program,NULL));
+    int sealable=fcntl(program,F_GET_SEALS)>=0;
     assert(!unlinkat(directory, "program", 0));
+    struct stat unlinked;
+    assert(!fstat(program,&unlinked) && !unlinked.st_nlink);
+    assert(md_host_anonymous_file(program,&unlinked)==sealable);
+    assert(!md_host_anonymous_file(pin,NULL));
     int inputs[]={program,pin};
     for (unsigned i=0;i<2;++i) {
         int input=inputs[i];

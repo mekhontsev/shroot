@@ -3,8 +3,7 @@
 #include "socket_calls.h"
 #include <linux/ipc.h>
 
-enum md_execution_context md_execution_dispatch_context(const struct md_guest_execution *call) {
-    long nr=call->number;
+enum md_execution_context md_execution_dispatch_context(long nr) {
     /* These operations consume architectural state rather than six syscall
      * arguments. Both frontends can select that boundary before an exchange. */
     if (nr==SYS_execve || nr==SYS_execveat) return MD_CONTEXT_EXEC;

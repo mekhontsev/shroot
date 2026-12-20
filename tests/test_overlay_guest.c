@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include <assert.h>
-#include <dirent.h>
+#include "test_directory_entries.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/mount.h>
@@ -186,6 +186,8 @@ void test_overlay_guest(void) {
     struct statfs info; assert(!fstatfs(root,&info) && info.f_type==0x794c7630);
     assert(mount(NULL,"/tmp/overlay/merged",NULL,MS_REMOUNT|MS_BIND,NULL)<0 && errno==EROFS);
     assert(!fstatfs(root,&info) && (info.f_flags&MS_RDONLY));
+    assert(!faccessat(root,"null",W_OK,0));
+    assert(faccessat(root,"common",W_OK,0)<0 && errno==EROFS);
     no_attribute("/tmp/overlay/merged/sub","user.lower-only");
     no_attribute("/tmp/overlay/merged/not-whiteout","user.overlay.whiteout");
     no_attribute("/tmp/overlay/merged/opaque","user.overlay.opaque");
@@ -193,13 +195,9 @@ void test_overlay_guest(void) {
     assert(getxattr("/tmp/overlay/merged/sub","user.top",attr,sizeof(attr))==5 && !memcmp(attr,"upper",5));
     assert(openat(root,"common",O_WRONLY)<0 && errno==EROFS);
     DIR *entries=fdopendir(dup(root)); assert(entries);
-    unsigned common=0, count=0;
-    for (struct dirent *e; (e=readdir(entries));) {
-        common+=!strcmp(e->d_name,"common"); ++count;
-        assert(strcmp(e->d_name,"deleted") && strcmp(e->d_name,"covered"));
-        assert(strcmp(e->d_name,"device-deleted") && strcmp(e->d_name,"absent-whiteout"));
-    }
-    assert(common==1 && count==10); closedir(entries);
+    assert(md_test_directory_exact(entries,(const char *[]){".","..","common","null","not-whiteout",
+        "sub","original","alias","symlink","opaque",NULL}));
+    assert(!closedir(entries));
     assert(!umount2("/tmp/overlay/merged",MNT_DETACH));
     contents(root,"common","high"); contents(root,"alias","shared body");
     contents(AT_FDCWD,"/tmp/overlay/merged/covered","base");

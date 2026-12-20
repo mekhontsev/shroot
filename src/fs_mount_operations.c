@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "host_open.h"
+#include "open_request.h"
 #include "fs_mount_internal.h"
 #include "fs_native.h"
 #include "file_permissions.h"
@@ -31,20 +32,16 @@ static void inode(struct md_filesystem *, struct md_mount_namespace *, struct md
 static int writable(unsigned flags) {
     return !(flags & O_PATH) && (flags & (MD_O_ACCMODE | O_TRUNC | O_CREAT));
 }
-static int special(mode_t mode) {
-    return S_ISCHR(mode) || S_ISBLK(mode) || S_ISFIFO(mode) || S_ISSOCK(mode);
-}
-static int readonly_data(const struct md_view_mount *mount,int fd) {
-    if (!md_view_readonly(mount)) return 0;
-    struct stat st;
-    if (fstat(fd,&st)) return -errno;
-    return special(st.st_mode) ? 0 : -EROFS;
-}
-static int native_access(const struct md_view_mount *mount,int fd,const struct md_fs_request *q) {
+static int native_access(const struct md_view_mount *mount,int fd,mode_t kind,const struct md_fs_request *q) {
     if (q->flags & ~(AT_SYMLINK_NOFOLLOW | MD_AT_EACCESS) || q->mode & ~(R_OK | W_OK | X_OK)) return -EINVAL;
-    int error=(q->mode&W_OK) ? readonly_data(mount,fd) : 0;
-    if (error) return error;
-    return syscall(SYS_faccessat2,fd,"",q->mode,AT_EMPTY_PATH|q->flags) ? -errno : 0;
+    if (syscall(SYS_faccessat2,fd,"",q->mode,AT_EMPTY_PATH|q->flags)) return -errno;
+    if (!(q->mode&W_OK) || !md_view_readonly(mount)) return 0;
+    if (!(kind&S_IFMT)) {
+        struct stat st;
+        if (fstat(fd,&st)) return -errno;
+        kind=st.st_mode;
+    }
+    return md_file_special(kind) ? 0 : -EROFS;
 }
 static int native_utimens(int dir,const char *name,const struct timespec times[2],int flags) {
     if (!utimensat(dir,name,times,flags)) return 0;
@@ -90,7 +87,7 @@ static int reopen(struct md_filesystem *fs,struct md_mount_namespace *view,
     if (mutable && md_view_readonly(p->mount)) return -EROFS;
     struct stat st;
     if (fstat(p->fd,&st)) return -errno;
-    if (md_view_readonly(p->mount) && writable(flags) && !special(st.st_mode)) return -EROFS;
+    if (md_view_readonly(p->mount) && writable(flags) && !md_file_special(st.st_mode)) return -EROFS;
     int error=device_open(p->mount,flags,st.st_mode);
     return error ? error : reopen_admitted(fs,view,p->fd,p->mount,&st,flags,q,out,output);
 }
@@ -164,12 +161,10 @@ static int devpts_operation(struct md_filesystem *fs,struct md_mount_namespace *
     }
     case MD_FS_ACCESS:
         if (!id || (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS))) r=-EINVAL;
-        else if ((q->mode&W_OK) && md_view_readonly(mount) && !special(physical->st_mode)) r=-EROFS;
         else {
-            struct md_identity actor=md_identity_access(id,!!(q->flags&MD_AT_EACCESS));
             struct stat st=*physical;
             r=md_devpts_project(mount->devpts,&st);
-            if (!r) r=md_file_permissions(&st,q->mode,&actor);
+            if (!r) r=md_view_access_attributes(mount,&st,id,q);
         }
         break;
     case MD_FS_CHMOD:
@@ -177,7 +172,7 @@ static int devpts_operation(struct md_filesystem *fs,struct md_mount_namespace *
     case MD_FS_CHOWN:
         r=md_view_readonly(mount) ? -EROFS : md_devpts_chown(mount->devpts,fd,q->attributes.uid,q->attributes.gid,id); break;
     case MD_FS_OPEN: case MD_FS_REOPEN: {
-        if (writable(q->flags) && md_view_readonly(mount) && !special(physical->st_mode)) { r=-EROFS; break; }
+        if (writable(q->flags) && md_view_readonly(mount) && !md_file_special(physical->st_mode)) { r=-EROFS; break; }
         if (!(q->flags&O_PATH) && (q->flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) { r=-EEXIST; break; }
         r=device_open(mount,q->flags,physical->st_mode); if (r) break;
         r=md_devpts_open(mount->devpts,fd,physical,q->flags,id,output && output->native_open_plan,
@@ -288,7 +283,8 @@ static int descriptor(struct md_filesystem *fs, const struct md_fs_request *q,
     } else r=md_view_identity(fs,q->directory[0],&p);
     if (r == -EXDEV) return 0;
     if (r) { out->error = r; return 1; }
-    if (!md_view_inode(p->mount) && (r=md_fs_landlock_native(fs,q,p->mount,q->directory[0]))) {
+    if (!md_view_inode(p->mount) && (r=md_fs_landlock_native(fs,q,p->mount,q->directory[0],
+            origin ? origin->kind : p->identity.st_mode))) {
         out->error=r; return 1;
     }
     if (q->operation==MD_FS_CHMOD && S_ISLNK(origin ? origin->kind : p->identity.st_mode)) {
@@ -326,16 +322,18 @@ static int descriptor(struct md_filesystem *fs, const struct md_fs_request *q,
         else if ((out->fd=fcntl(q->directory[0],F_DUPFD_CLOEXEC,0))<0) r=-errno;
         break;
     case MD_FS_CHMOD: case MD_FS_CHOWN: case MD_FS_UTIMENS:
+    case MD_FS_SYNC: case MD_FS_IOCTL:
+        /* Task-side operations must use the original description. Do not
+         * infer this handoff from an errno returned by a provider. */
+        if (md_view_readonly(p->mount) && q->operation!=MD_FS_SYNC
+                && (q->operation!=MD_FS_IOCTL || md_filesystem_ioctl_writes(q->mode))) r=-EROFS;
+        else { out->host_fd=1; r=-EXDEV; }
+        break;
     case MD_FS_SETCAP: case MD_FS_REMOVECAP: case MD_FS_SETACL: case MD_FS_REMOVEACL:
-        /* Real directory attachments retain host ownership and kernel checks.
-         * The adapter handles EXDEV through the same readonly-aware reopen. */
         r = md_view_readonly(p->mount) ? -EROFS : -EXDEV; break;
     case MD_FS_GETCAP: case MD_FS_GETACL: r = -EXDEV; break;
-    case MD_FS_SYNC: r=-EXDEV; break;
-    case MD_FS_IOCTL:
-        r=md_view_readonly(p->mount) && md_filesystem_ioctl_writes(q->mode) ? -EROFS : -EXDEV; break;
     case MD_FS_ACCESS:
-        r=native_access(p->mount,p->fd,q);
+        r=native_access(p->mount,p->fd,origin ? origin->kind : p->identity.st_mode,q);
         break;
     case MD_FS_XATTR_OBJECT:
         r = md_view_readonly(p->mount) && (q->mode==MD_FS_XATTR_SET || q->mode==MD_FS_XATTR_REMOVE)
@@ -378,11 +376,7 @@ static int descriptor(struct md_filesystem *fs, const struct md_fs_request *q,
             if (!r) out->size = strlen(data)+1;
         }
         break;
-    case MD_FS_SEEKDIR: {
-        off_t pos = lseek(q->directory[0], q->offset, (int)q->flags);
-        if (pos < 0) r = -errno; else out->position = pos;
-        break;
-    }
+    case MD_FS_SEEKDIR: md_fs_directory_seek(q,out); break;
     case MD_FS_GETDENTS: {
         struct directory_context context={&owner,p->mount};
         md_fs_directory_read(q,out,output,directory_entries,&context);
@@ -501,16 +495,10 @@ static void inode_selected(struct md_filesystem *fs, const struct md_fs_request 
             if ((out->error=md_view_location_stat(a,&st))) return;
             if (S_ISDIR(st.st_mode)) { out->error=-EISDIR; return; }
         }
-        if (q->operation==MD_FS_OPEN_IMAGE) {
-            if (!output || !output->data || output->capacity<sizeof(struct md_image_identity)) {
-                out->error=-ERANGE; return;
-            }
-            struct stat st;
-            if ((out->error=md_view_location_stat(a,&st))) return;
-            if (!S_ISREG(st.st_mode)) { out->error=-EACCES; return; }
-            local.operation=MD_FS_ACCESS; local.flags=MD_AT_EACCESS; local.mode=X_OK;
-            inode(fs,a->view,a->mount,&local,out,NULL);
-            if (out->error) return;
+        /* Reopen checks the logical type and X_OK on the selected source. */
+        if (q->operation==MD_FS_OPEN_IMAGE
+                && (!output || !output->data || output->capacity<sizeof(struct md_image_identity))) {
+            out->error=-ERANGE; return;
         }
         local.operation=MD_FS_REOPEN; local.flags=flags&~(O_CREAT|O_EXCL); local.mode=0;
     }
@@ -535,13 +523,14 @@ static void inode_selected(struct md_filesystem *fs, const struct md_fs_request 
         if (output->origin) { md_fs_anchor_release(*output->origin); *output->origin=NULL; }
     }
 }
-static void native(struct md_filesystem *fs, const struct md_fs_request *q,
+/* Return one only for a lost create race, before any open effect. */
+static int native(struct md_filesystem *fs, const struct md_fs_request *q,
         struct md_view_location *a, struct md_view_location *b,
         struct md_fs_result *out, const struct md_fs_output *output) {
-    int policy=md_fs_landlock_native(fs,q,a->mount,a->fd);
-    if (policy) { out->error=policy; return; }
+    int policy=md_fs_landlock_native(fs,q,a->mount,a->fd,a->metadata_captured ? a->captured_metadata.st_mode : 0);
+    if (policy) { out->error=policy; return 0; }
     if (virtual_operation(fs,a->view,a->mount,a->fd,a->parent,a->name,
-            a->metadata_captured ? &a->captured_metadata : NULL,q,out,output)) return;
+            a->metadata_captured ? &a->captured_metadata : NULL,q,out,output)) return 0;
     int r = 0;
     struct md_filesystem owner=*fs; owner.mounts=a->view;
     void *data = output ? output->data : NULL;
@@ -551,7 +540,7 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
         /* The walk owns a close-on-exec pin already. */
         if (!(q->flags&MD_FS_SOCKET_PIN)) r=-EOPNOTSUPP;
         else if (a->fd<0) r=-EBADF;
-        else { out->fd=a->fd; a->fd=-1; }
+        else out->fd=md_view_location_take_fd(a);
         break;
     case MD_FS_CHMOD:
         r=(int)md_host_chmod_fd(a->fd,q->mode);
@@ -570,7 +559,7 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
         break;
     }
     case MD_FS_ACCESS:
-        r=native_access(a->mount,a->fd,q);
+        r=native_access(a->mount,a->fd,a->metadata_captured ? a->captured_metadata.st_mode : 0,q);
         break;
     case MD_FS_CREATE: case MD_FS_OPEN: case MD_FS_OPEN_IMAGE: {
         int flags = q->operation == MD_FS_CREATE ? O_RDWR | O_CREAT | O_EXCL
@@ -579,7 +568,6 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
                 | O_CREAT | O_EXCL | O_NONBLOCK | O_NOCTTY | MD_O_LARGEFILE | O_SYNC | O_DSYNC | O_DIRECT | O_NOATIME | MD_O_TMPFILE_BIT)) { r = -ENOTSUP; break; }
         if ((flags & MD_O_ACCMODE) == MD_O_ACCMODE) { r = -EINVAL; break; }
         if (q->operation == MD_FS_OPEN_IMAGE && (!data || capacity < sizeof(struct md_image_identity))) { r = -ERANGE; break; }
-        if (flags & O_PATH) flags &= O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC;
         if (((flags & O_TRUNC) && !(flags & MD_O_ACCMODE))
                 || ((flags & O_CREAT) && (flags & O_DIRECTORY))) { r = -EINVAL; break; }
         if ((flags & O_CREAT) && (q->mode & ~01777)) { r = -ENOTSUP; break; }
@@ -588,7 +576,7 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
         if (a->fd>=0 && (r=device_open(a->mount,flags,existing.st_mode))) break;
         if (flags&MD_O_TMPFILE_BIT) {
             if (!(flags&O_DIRECTORY) || !(flags&MD_O_ACCMODE)) { r=-EINVAL; break; }
-            if (output && output->native_open_plan) { r=-EXDEV; break; }
+            if (output && output->native_open_plan) { r=MD_OPEN_PLAN_DECLINED; break; }
             int lease=-1;
             if (!(flags&O_EXCL) && (!output || !output->origin || a->mount->backing!=MD_MOUNT_NATIVE)) {
                 r=-EOPNOTSUPP; break;
@@ -606,42 +594,44 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
             /* The walker pins the exact native object and its mount policy.
              * Data-open effects belong to the caller, just as for inode plans.
              * No creation, typed endpoint or provider operation is speculative. */
-            if (a->fd<0 || !md_open_native_kind(flags,existing.st_mode)) { r=-EXDEV; break; }
+            if (a->fd<0 || !md_open_native_kind(flags,existing.st_mode)) { r=MD_OPEN_PLAN_DECLINED; break; }
             if ((flags&O_CREAT) && S_ISDIR(existing.st_mode)) { r=-EISDIR; break; }
-            int pin=md_open_plan_pin(a->fd,&existing,&out->open_completion);
-            if (pin<0) { r=pin; break; }
-            out->fd=pin;
+            out->open_completion=md_open_plan(&existing);
+            out->fd=md_view_location_take_fd(a);
             md_view_capture(fs,a->view,a->mount,out,output);
             break;
         }
-        int fifo = a->fd >= 0 && S_ISFIFO(existing.st_mode);
-        if (fifo && q->operation == MD_FS_OPEN_IMAGE) { r = -EACCES; break; }
-        if (fifo && (flags & O_CREAT) && (flags & O_EXCL)) { r = -EEXIST; break; }
-        if (fifo && (flags & O_DIRECTORY)) { r = -ENOTDIR; break; }
-        int deferred = fifo && !(flags & O_PATH);
-        /* Proc entries can use namespace-visible PIDs. The walker has already
-         * selected their native inode; replaying parent/name selects another
-         * process when the logical and native PID numbers differ. */
-        int selected=a->fd>=0 && (!strcmp(a->name,".") || a->mount->backing==MD_MOUNT_PROC || a->mount->provider);
-        if (selected && !(flags&O_PATH) && (flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) { r=-EEXIST; break; }
-        if (selected && !(flags&O_PATH) && (flags&O_CREAT) && S_ISDIR(existing.st_mode)) { r=-EISDIR; break; }
-        int caller=a->fd>=0 && ((output && output->caller_open && md_open_native_kind(flags,existing.st_mode))
-            || (!selected && S_ISCHR(existing.st_mode) && md_open_device_in_caller(a->fd,flags,&existing)));
-        int fd=caller ? md_open_caller_pin(a->fd,existing.st_mode,&out->open_completion)
-            : selected ? reopen_admitted(fs,a->view,a->fd,a->mount,&existing,
-                (flags&~(O_CREAT|O_EXCL))|O_CLOEXEC,q,out,output)
-            : deferred ? fcntl(a->fd, F_DUPFD_CLOEXEC, 3)
-            : openat(a->parent, a->name, flags | O_NOFOLLOW | O_CLOEXEC, q->mode&~q->attributes.creation_mask);
+        int fd;
+        if (a->fd<0) {
+            if (!(flags&O_CREAT)) { r=-ENOENT; break; }
+            /* An unobserved winner may be a symlink, device or blocking FIFO.
+             * Never open it under the authorization for an absent name. */
+            fd=openat(a->parent,a->name,flags|O_EXCL|O_CLOEXEC,q->mode&~q->attributes.creation_mask);
+            if (fd<0) {
+                r=-errno;
+                if (r==-EEXIST && !(flags&O_EXCL)) return 1;
+                break;
+            }
+        } else {
+            if ((flags&O_CREAT) && S_ISDIR(existing.st_mode)) { r=-EISDIR; break; }
+            if (q->operation==MD_FS_OPEN_IMAGE && (r=md_open_image_type(existing.st_mode))) break;
+            /* Only the walk's pin still identifies the checked object. */
+            if (output && output->caller_open && md_open_native_kind(flags,existing.st_mode)) {
+                out->open_completion=md_open_caller(existing.st_mode);
+                fd=md_view_location_take_fd(a);
+            } else fd=reopen_admitted(fs,a->view,a->fd,a->mount,&existing,
+                (flags&~(O_CREAT|O_EXCL))|O_CLOEXEC,q,out,output);
+            if (fd<0) { r=fd; break; }
+        }
         /* Captured opens retain mount identity in their lifetime-bound anchor.
          * Only anonymous transports and explicit object/image IDs need a
          * view-lifetime registry pin. Image admission records its ID below. */
         int named=q->operation!=MD_FS_OPEN_IMAGE && (!output || !output->origin);
-        r=(selected || caller) && fd<0 ? fd : record(&owner,fd,a->mount,out,named);
-        if (!r && deferred) out->open_completion.kind = MD_OPEN_FIFO;
+        r=record(&owner,fd,a->mount,out,named);
         if (!r && q->operation == MD_FS_OPEN_IMAGE) {
             struct stat st;
             if (fstat(fd, &st)) r = -errno;
-            else if (!S_ISREG(st.st_mode)) r = -EACCES;
+            else r=md_open_image_type(st.st_mode);
             struct md_view_object *object;
             if (!r) r=md_view_record_stat(&owner,fd,a->mount,&st,&object);
             struct md_image_identity *identity = data;
@@ -650,7 +640,7 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
             if (!r) { memcpy(identity->object, object->id, sizeof(identity->object)); out->size = offsetof(struct md_image_identity, path)+strlen(identity->path)+1; }
             if (r) { close(out->fd); out->fd = -1; }
         }
-        if (!r) md_view_capture_open(fs,a->view,a->mount,out,output,flags);
+        if (!r) md_view_capture_selected(fs,a,out,output,flags);
         break;
     }
     case MD_FS_STAT:
@@ -699,6 +689,7 @@ static void native(struct md_filesystem *fs, const struct md_fs_request *q,
     default: r = -EOPNOTSUPP; break;
     }
     if (r) out->error = r;
+    return 0;
 }
 static int local_inode_view(struct md_filesystem *fs, const struct md_fs_request *q) {
     /* Temporary-file support belongs to the selected filesystem. The inode
@@ -719,7 +710,7 @@ static int local_inode_execute(struct md_filesystem *fs,const struct md_fs_reque
         struct md_fs_result *out,const struct md_fs_output *output) {
     const struct md_fs_anchor *p=q->origin[0];
     if (q->operation==MD_FS_FSTAT && !(q->mode&~(MD_FS_STAT_CANONICAL|MD_FS_STAT_MOUNT_ROOT))
-            && p && p->fd<0 && p->kind==S_IFREG && !p->child && !p->endpoint.inode
+            && md_view_regular_slot(p)
             && md_view_inode(p->mount) && !q->origin[1] && (!q->path[0] || !*q->path[0]) && !q->control.ops
             && !fs->images && !fs->selected_store && !fs->store->stat_location) {
         /* A regular file in the base view cannot be its root. Check and
@@ -757,7 +748,7 @@ struct path_operation {
     struct md_view_walk_pending *walk;
     struct md_view_location first;
     struct md_view_lease lease;
-    unsigned operand;
+    unsigned operand,create_raced;
 };
 struct observation {
     struct md_filesystem *fs;
@@ -802,11 +793,14 @@ static int observe_inode(void *context,struct md_inode_store *store,struct md_vi
         if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) return -EINVAL;
         if ((q->mode&X_OK) && node->kind==S_IFREG
                 && (md_mount_policy_flags(&mount->policy)&MD_MOUNT_NOEXEC)) return -EACCES;
-        if (physical->st_dev!=node->device || physical->st_ino!=node->inode)
-            return mdi_permission(store,node,q->mode,!(q->flags&MD_AT_EACCESS),NULL);
-        struct stat st=*physical;
-        mdi_stat_project(node,&st);
-        return mdi_permission(store,node,q->mode,!(q->flags&MD_AT_EACCESS),&st);
+        struct stat st;
+        const struct stat *observed=NULL;
+        if (physical->st_dev==node->device && physical->st_ino==node->inode) {
+            st=*physical;
+            mdi_stat_project(node,&st);
+            observed=&st;
+        }
+        return mdi_access_probe(store,node,q,observed,(q->mode&W_OK) && md_view_readonly(mount));
     }
     default: return -EINVAL;
     }
@@ -829,7 +823,7 @@ static void path_resume(struct md_fs_continuation *base,struct md_filesystem *fs
 }
 static int path_suspend(const struct md_fs_request *q,const struct md_fs_output *output,
         struct path_operation *resume,struct md_view_walk_pending *walk,
-        struct md_view_location *a,unsigned operand) {
+        struct md_view_location *a,unsigned operand,unsigned create_raced) {
     int error=0;
     struct path_operation *p=resume;
     if (!p) {
@@ -851,7 +845,7 @@ static int path_suspend(const struct md_fs_request *q,const struct md_fs_output 
         if (p && !resume) path_destroy(&p->base);
         md_view_walk_destroy(walk); return error;
     }
-    p->first=*a; p->walk=walk; p->operand=operand;
+    p->first=*a; p->walk=walk; p->operand=operand; p->create_raced=create_raced;
     p->base.task_input=md_view_walk_task_input(walk);
     *a=(struct md_view_location){.fd=-1,.parent=-1};
     *output->continuation=&p->base;
@@ -860,6 +854,7 @@ static int path_suspend(const struct md_fs_request *q,const struct md_fs_output 
 static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request *q,
         struct md_fs_result *out, const struct md_fs_output *output,struct path_operation *resume) {
     *out = (struct md_fs_result){.fd=-1};
+    unsigned create_raced=resume && resume->create_raced;
     if (resume) goto paths;
     int fd_link=q->operation==MD_FS_LINK && q->path[0] && !*q->path[0];
     if (fd_link) {
@@ -919,7 +914,7 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
          * Readonly admission can precede its walk; a child mount may still be
          * writable. Resolve that rejection before applying the base policy. */
         if (!guard.crossed && (out->error!=-EXDEV
-                && !(out->error==-EREMOTE && md_mount_namespace_managed_paths(fs->mounts))
+                && !(out->error==MD_FS_HOST_PATH && md_mount_namespace_managed_paths(fs->mounts))
                 && !(out->error==-EROFS && guard.filter))) return;
         *out=(struct md_fs_result){.fd=-1};
     }
@@ -942,7 +937,7 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
             struct stat st;
             if (fstat(p->fd, &st)) { out->error = -errno; return; }
             if (!S_ISREG(st.st_mode)) { out->error = -EINVAL; return; }
-            int policy=md_fs_landlock_native(fs,q,p->mount,p->fd);
+            int policy=md_fs_landlock_native(fs,q,p->mount,p->fd,st.st_mode);
             if (policy) { out->error=policy; return; }
             int fd=reopen_admitted(fs,fs->mounts,p->fd,p->mount,&st,(int)q->flags,q,out,output);
             if (fd < 0) out->error = fd; else out->fd = fd;
@@ -975,7 +970,8 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
             int known=md_inode_object_id(fs->store,q->directory[0],inode);
             /* An unannotated inode cannot choose a bind alias. A native
              * provider FD remains task-owned across pivot_root, however. */
-            out->error=known==-EXDEV ? -EXDEV : known ? known : -ENOENT;
+            out->error=known ? known : -ENOENT;
+            if (known==-EXDEV) out->host_fd=md_fs_descriptor_fallback(q);
             return;
         }
         const struct md_fs_anchor *origin=q->origin[0];
@@ -1051,7 +1047,7 @@ paths:;
     /* Only providers that can return a pin without opening the endpoint
      * may handle plans. They must decline before any data-open effect. */
     if (!r && output && output->native_open_plan && !md_view_inode(a.mount)
-            && a.mount->backing!=MD_MOUNT_NATIVE && !a.mount->devpts) r=-EXDEV;
+            && a.mount->backing!=MD_MOUNT_NATIVE && !a.mount->devpts) r=MD_OPEN_PLAN_DECLINED;
     if (!r && pair) {
         operand=1;
         struct md_view_observer *destination=dentry ? &observer : NULL;
@@ -1060,7 +1056,7 @@ paths:;
                 &b,destination,output && output->continuation ? &pending : NULL);
         if (r==MD_OPERATION_PENDING) goto suspended;
         md_view_walk_destroy(pending); pending=NULL;
-        if (r==-EREMOTE && fs->store->boundary) fs->store->boundary->operand=1;
+        if (r==MD_FS_HOST_PATH && fs->store->boundary) fs->store->boundary->operand=1;
     }
     if (!r && pair && (a.view != b.view || a.mount != b.mount)) r = -EXDEV;
     if (!r && a.fd>=0 && exclusive) r=-EEXIST;
@@ -1077,7 +1073,7 @@ paths:;
                         a.metadata_captured ? &a.captured_metadata : NULL,&stat,&result,NULL))
                 result_stat(&result,a.fd,a.mount);
             if (result.error) r=result.error;
-            else if (special(result.info.mode)) r=0;
+            else if (md_file_special(result.info.mode)) r=0;
         }
     }
     if (!r && (q->operation == MD_FS_UNLINK || q->operation == MD_FS_RENAME)
@@ -1102,8 +1098,14 @@ paths:;
         if (!out->error) out->size=strlen(output->data)+1;
     } else if (!r && a.mount && a.mount->provider && md_fs_fuse_operation(fs,q,&a,pair ? &b : NULL,out,output)) {
         /* The provider retains the exact resolved objects before suspension. */
-    } else if (!r && !md_view_inode(a.mount)) native(fs, q, &a, &b, out, output);
-    else if (!r && ((q->operation==MD_FS_OPEN_IMAGE && !md_view_base(a.view,a.mount))
+    } else if (!r && !md_view_inode(a.mount)) {
+        if (native(fs,q,&a,&b,out,output)) {
+            md_view_location_close(&a);
+            if (create_raced) { out->error=-EAGAIN; return; }
+            create_raced=1;
+            goto paths;
+        }
+    } else if (!r && ((q->operation==MD_FS_OPEN_IMAGE && !md_view_base(a.view,a.mount))
             || (a.fd>=0 && (selected_directory_open(q,&a)
                 || (!strcmp(a.name,".") && selected_operation(q->operation)))))) {
         inode_selected(fs,q,&a,out,output);
@@ -1117,7 +1119,7 @@ paths:;
     md_view_location_close(&a); md_view_location_close(&b);
     return;
 suspended:
-    out->error=path_suspend(q,output,resume,pending,&a,operand);
+    out->error=path_suspend(q,output,resume,pending,&a,operand,create_raced);
     md_view_location_close(&a); md_view_location_close(&b);
 }
 void md_fs_mounts_execute(struct md_filesystem *fs,const struct md_fs_request *q,

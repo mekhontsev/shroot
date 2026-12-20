@@ -685,6 +685,17 @@ void test_mount_monitor_guest(void) {
     assert(read(copy,&first,1)==1 && pread(table,&again,1,0)==1 && first==again);
     check_table_descriptor(copy,"mountinfo",1);
     check_table_descriptor(table,"mountinfo",1);
+    /* A second open of the same proc inode has a different cursor. A
+     * retained fdinfo must not silently switch to that description. */
+    char name[64];
+    snprintf(name,sizeof(name),"/proc/self/fdinfo/%d",copy);
+    int held=open(name,O_RDONLY|O_CLOEXEC);
+    assert(held>=0 && pread(held,&again,1,0)==1);
+    int fresh=open("/proc/self/mountinfo",O_RDONLY|O_CLOEXEC);
+    assert(fresh>=0 && dup2(fresh,copy)==copy && !close(fresh));
+    assert(pread(held,&again,1,0)==-1 && errno==ESTALE);
+    assert(!close(held));
+    check_table_descriptor(copy,"mountinfo",0);
     close(copy);
     /* A mount monitor drains the initial readable edge, then registers its
      * epoll descriptor in the service manager's own event loop. */

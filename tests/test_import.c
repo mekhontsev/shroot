@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
 #include "fs_operation.h"
+#include "test_host_fifo.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -181,11 +182,7 @@ static void preserved_acls(void) {
 }
 static void fifo_import(void) {
     char srcpath[PATH_MAX], dstpath[PATH_MAX]; int src = source(srcpath);
-    if (mkfifoat(src, "pipe", 0640)) {
-        CHECK(errno == EACCES || errno == EPERM);
-        puts("LIMIT host policy denies native FIFO source creation; guest FIFO is tested separately");
-        close(src); return;
-    }
+    if (!md_test_host_fifo(src,"pipe",0640)) { close(src); return; }
     CHECK(!fchmodat(src, "pipe", 0640, 0));
     struct md_inode_store *s = store(dstpath); struct md_inode_import_result result;
     int error = md_inode_import_tree(s, src, &limits, &result);

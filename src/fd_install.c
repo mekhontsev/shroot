@@ -67,7 +67,7 @@ int md_fd_install_prepare(struct md_fd_install *p,struct md_fd_origin_update *up
 int md_fd_install_complete(struct md_fd_install *p,struct md_fd_origin_update *update,int result) {
     if (p->add_flags&SECCOMP_ADDFD_FLAG_SETFD) md_fd_origins_finish_closed(update,result,&p->closed);
     else md_fd_origins_finish(update,result);
-    p->retire_error=p->borrowed ? 0 : md_fd_order_complete(&p->files);
+    p->retire_error=p->borrowed || (result>=0 && p->retain_order) ? 0 : md_fd_order_complete(&p->files);
     p->borrowed=NULL;
     md_fd_object_release(p->origin); p->origin=NULL;
     return result;

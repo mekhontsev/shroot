@@ -8,7 +8,7 @@ struct md_exec_preparation;
 struct md_exec_image;
 enum { MD_EXEC_INACCESSIBLE=1, MD_EXEC_OBJECT=2, MD_EXEC_TRACED=4 };
 /* Worker-only preparation under an already captured task/mount context.
- * EREMOTE selects an owned proc-image request after namespace resolution.
+ * MD_EXEC_CAPTURE_PROC selects an owned proc-image request after namespace resolution.
  * The supervisor authorizes/captures that image before worker continuation.
  * Ordinary exec leaves this optional allocation NULL. */
 int md_fs_command_prepare(struct md_fs_context *, const struct md_fs_request *,

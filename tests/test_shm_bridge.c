@@ -39,11 +39,12 @@ void test_shm_bridge(const char *root) {
     int id=(int)md_shm_call(s,space,&pending,&task.identity,task.tgid,task.pid_group,MD_SHM_GET,a,NULL); assert(id>0);
     struct md_shm_bridge *bridge=NULL;
     assert(md_shm_bridge_pollfd(bridge)==-1);
-    int channel=md_shm_bridge_connect(&bridge,&task); assert(channel>=0);
+    int stream=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); assert(stream>=0);
+    int channel=md_shm_bridge_connect(&bridge,&task,stream); assert(channel>=0);
     assert(md_shm_bridge_pollfd(bridge)>=0);
     struct md_ipc_namespace *original=task.ipc;
     task.ipc=md_ipc_namespace_copy(original,NULL); assert(task.ipc);
-    int foreign=md_shm_bridge_connect(&bridge,&task); assert(foreign>=0);
+    int foreign=md_shm_bridge_connect(&bridge,&task,stream); assert(foreign>=0);
     int rights[2]={-1,-1};
     request(bridge,foreign,id,0,-EINVAL,rights);
     /* Admission captured the old namespace, even after the creator switches. */
@@ -54,13 +55,13 @@ void test_shm_bridge(const char *root) {
     request(bridge,channel,UINT32_MAX,0,-EINVAL,rights);
     task.identity.uid=(struct md_identity_ids){1001,1001,1001,1001};
     md_ipc_namespace_release(task.ipc); task.ipc=original;
-    int denied=md_shm_bridge_connect(&bridge,&task); assert(denied>=0);
+    int denied=md_shm_bridge_connect(&bridge,&task,stream); assert(denied>=0);
     request(bridge,denied,id,0,-EACCES,rights);
     assert(request(bridge,channel,id,LORIE_RESOURCE_READONLY,0,rights).size==4096);
     assert((fcntl(rights[0],F_GETFL)&O_ACCMODE)==O_RDONLY);
     char bytes[7]={0}; assert(pread(rights[0],bytes,6,0)==6 && !strcmp(bytes,"bridge"));
     for (unsigned i=0;i<4;++i) {
-        int bad=md_shm_bridge_connect(&bridge,&task); assert(bad>=0);
+        int bad=md_shm_bridge_connect(&bridge,&task,stream); assert(bad>=0);
         struct lorie_resource_request q={LORIE_RESOURCE_MAGIC,LORIE_RESOURCE_SHM,id,0};
         if (i==0) q.magic=0;
         int extra=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(extra>=0);
@@ -76,7 +77,8 @@ void test_shm_bridge(const char *root) {
         }
     }
     /* A successful response's queued rights must disappear on peer close too. */
-    int abandoned=md_shm_bridge_connect(&bridge,&task); assert(abandoned>=0);
+    int abandoned=md_shm_bridge_connect(&bridge,&task,stream); assert(abandoned>=0);
+    close(stream);
     struct lorie_resource_request q={LORIE_RESOURCE_MAGIC,LORIE_RESOURCE_SHM,id,0};
     /* Use the admission that retained the authorized identity. */
     assert(md_fs_send_fds(channel,&q,sizeof(q),NULL,0)==sizeof(q));
@@ -90,7 +92,7 @@ void test_shm_bridge(const char *root) {
     assert(pread(rights[0],bytes,6,0)==6);
     close(rights[0]); close(rights[1]);
     close(foreign); close(denied);
-    md_shm_space_release(space);
+    assert(!md_shm_space_release(&space));
     md_identity_release(&task.identity); md_ipc_namespace_release(original);
     md_pid_identity_release(task.pid_group);
     assert(md_test_open_fds()==before);

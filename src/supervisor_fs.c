@@ -39,6 +39,7 @@
 #include "proc_paths.h"
 #include "process_image_view.h"
 #include "process_limits.h"
+#include "task_status.h"
 #include "queue_signal.h"
 #include "received_fds.h"
 #include "resource_order.h"
@@ -63,7 +64,6 @@
 #include "sysv_ipc.h"
 #include "task_descriptor.h"
 #include "task_helper.h"
-#include "task_memory.h"
 #include "task_registry.h"
 #include <linux/audit.h>
 #include <stdlib.h>
@@ -73,6 +73,7 @@
 struct buffer_completion { long value, released; };
 struct buffer_publication {
     pid_t caller;
+    int activate;
     struct md_fd_order files;
     struct md_fd_origin_update update;
     struct md_task_publication vector;
@@ -105,6 +106,14 @@ int buffer_release(struct thread *t) {
     return error;
 }
 
+static void buffer_publication_release(struct thread *t) {
+    if (t->fs.result_active) {
+        CHECK(md_broker_result_finish(broker,t->pid,NULL,NULL)>=0);
+        t->fs.result_active=0;
+    }
+    if (t->fs.activation.files.table) CHECK(!md_fd_order_complete(&t->fs.activation.files));
+}
+
 void adapter_discard(struct thread *t) {
     transfer_discard(t);
     entry_wait_end(t);
@@ -120,7 +129,7 @@ void adapter_discard(struct thread *t) {
     close_detach(t);
     task_action_discard(t);
     readiness_release(t);
-    if (t->control.pending) { t->control.pending->dispose(t->control.pending); t->control.pending=NULL; }
+    if (t->control.pending) control_pending_complete(t,-ECANCELED);
     control_publication_finish(t,-ECANCELED);
     t->control.done=0;
     t->execution.wait_resume=IDLE;
@@ -149,7 +158,7 @@ void adapter_discard(struct thread *t) {
     CHECK(!md_fd_return_cancel(&t->fs.returned));
     receive_discard(t);
     t->fs.return_waiting=0;
-    CHECK(md_broker_result_finish(broker,t->pid,NULL)>=0);
+    buffer_publication_release(t);
     proc_image_finish(t,-ECANCELED);
     if (t->control.mapping_fd>=0) { close(t->control.mapping_fd); t->control.mapping_fd=-1; }
     md_fs_buffer_cancel(&t->fs.call);
@@ -171,14 +180,10 @@ int duplicate_fd(pid_t pid, int descriptor) {
     return t ? md_task_descriptor_copy(pid,descriptor,&t->descriptor_process) : -ESRCH;
 }
 
-int read_string(pid_t pid, uintptr_t address, char *text, size_t capacity) {
-    ssize_t size=md_task_read_string(pid,address,text,capacity,md_page_size);
-    return size<0 ? (int)size : 0;
-}
-
 void export_begin(struct thread *t, const struct seccomp_notif *q) {
     CHECK(t->phase == IDLE || t->phase == DISPATCHING);
-    t->metadata = (struct metadata_operation){.previous = t->phase, .request = *q,
+    t->notification=*q;
+    t->metadata = (struct metadata_operation){.previous = t->phase,
         .channel = -1, .descriptor = -1, .installed_fd = -1,
         .output_size = q->data.nr == SYS_openat ? 0 : sizeof(struct stat),
         .output = q->data.args[q->data.nr == SYS_newfstatat ? 2 : 1]};
@@ -189,18 +194,18 @@ void export_begin(struct thread *t, const struct seccomp_notif *q) {
 void export_start(struct thread *t,const struct user_pt_regs *observed) {
     struct metadata_operation *op = &t->metadata;
     op->mask_shielded=t->signals.shielded;
-    CHECK(md_notification_validate(listener,op->request.id)==-ENOENT);
+    CHECK(md_notification_validate(listener,t->notification.id)==-ENOENT);
     if (t->metadata_restart && op->previous==IDLE) op->saved=t->metadata_restart->saved;
     else if (observed) op->saved=*observed;
     else if (!registers(t->pid, &op->saved)) return;
-    op->saved.pc = op->request.data.instruction_pointer;
-    op->saved.regs[8] = op->request.data.nr;
-    for (unsigned i = 0; i < 6; i++) op->saved.regs[i] = op->request.data.args[i];
+    op->saved.pc = t->notification.data.instruction_pointer;
+    op->saved.regs[8] = t->notification.data.nr;
+    for (unsigned i = 0; i < 6; i++) op->saved.regs[i] = t->notification.data.args[i];
     if (!save_signal_mask(t,&op->mask,"get-mask")
             || !shield(t)) return;
     struct user_pt_regs regs = op->saved;
     regs.pc = EXPORT; regs.regs[30] = abi.exported_entry;
-    regs.regs[0] = op->request.data.args[0];
+    regs.regs[0] = t->notification.data.args[0];
     if (!set_registers(t->pid, &regs)) return;
     t->phase = EXPORTING; resume(t->pid, 0);
 }
@@ -223,7 +228,7 @@ static void export_path_complete(struct thread *t,int error) {
 static void load_path(struct thread *t) {
     struct metadata_operation *op=&t->metadata;
     if (op->error) { replay(t); return; }
-    transfer_begin(t,&op->saved,op->request.data.args[1],op->path,sizeof(op->path),
+    transfer_begin(t,&op->saved,t->notification.data.args[1],t->path_buffer,sizeof(t->path_buffer),
         MD_TRANSFER_STRING,export_path_complete);
 }
 
@@ -316,7 +321,7 @@ static void export_stat_begin(struct thread *t) {
      * worker receipts as other captured requests: never synchronously wait for
      * the worker while the supervisor may own its quiescence barrier. */
     if (!error && t->endpoint[0] && (t->phase==PROC_OPENING
-            || op->request.data.instruction_pointer!=RAW_GATE)) {
+            || t->notification.data.instruction_pointer!=RAW_GATE)) {
         error=md_fs_buffer_stat_begin(buffer_service,t->pid,t->resources.fs,op->descriptor,&op->stat_call);
         if (!error) { op->descriptor=-1; return; }
     }
@@ -349,10 +354,10 @@ static void export_finish(struct thread *t) {
     }
     if (op->step==METADATA_PROC_STAT && op->error==-EBADF) op->error=-ENOENT;
     md_fd_channel_input_close(&input);
-    if (!op->error && (op->request.data.nr==SYS_fstat || t->phase==PROC_OPENING)) {
+    if (!op->error && (t->notification.data.nr==SYS_fstat || t->phase==PROC_OPENING)) {
         export_stat_begin(t); return;
     }
-    if (op->request.data.nr == SYS_fstat || t->phase == PROC_OPENING) replay(t); else load_path(t);
+    if (t->notification.data.nr == SYS_fstat || t->phase == PROC_OPENING) replay(t); else load_path(t);
 }
 
 static void export_store_complete(struct thread *t,int error) {
@@ -388,23 +393,23 @@ static void retained_begin(struct thread *t,const struct seccomp_notif *q,enum m
         release_operation(t);
         op->descriptor=fd;
     } else op->proc_directory=fd;
-    op->step=step; op->request=*q;
+    op->step=step; t->notification=*q;
     t->phase=PROC_CANCEL;
     tracee_request(t,PTRACE_INTERRUPT,NULL,NULL,"interrupt-retained-result");
 }
 
 void retained_start(struct thread *t) {
     struct metadata_operation *op=&t->metadata;
-    CHECK(md_notification_validate(listener,op->request.id)==-ENOENT);
+    CHECK(md_notification_validate(listener,t->notification.id)==-ENOENT);
     struct user_pt_regs regs=op->saved;
     regs.regs[30]=abi.exported_entry;
     if (op->step==METADATA_RECEIVE) {
         regs.pc=abi.receive_open;
-        regs.regs[0]=op->request.data.args[2];
+        regs.regs[0]=t->notification.data.args[2];
     } else {
         regs.pc=op->step==METADATA_PROC_OPEN ? abi.proc_open : EXPORT;
         regs.regs[0]=op->proc_directory;
-        if (op->step==METADATA_PROC_OPEN) regs.regs[1]=op->request.data.args[2];
+        if (op->step==METADATA_PROC_OPEN) regs.regs[1]=t->notification.data.args[2];
     }
     if (!set_registers(t->pid,&regs)) return;
     t->phase=PROC_OPENING; resume(t->pid,0);
@@ -431,17 +436,17 @@ void retained_result(struct thread *t, const struct seccomp_notif *q) {
         if (!op->error && q->data.nr==SYS_newfstatat && !(unsigned)q->data.args[3]) {
             /* A verified retained caller-FD directory selects task-affine
              * metadata directly. No openat2 magic-link failure is required. */
-            int target=md_domain_proc_fd_number(op->descriptor,t->tgid,op->path);
+            int target=md_domain_proc_fd_number(op->descriptor,t->tgid,t->path_buffer);
             if (target>=0) { retained_begin(t,q,METADATA_PROC_STAT,target); return; }
         }
         if (!op->error && q->data.nr == SYS_openat
-                && md_domain_proc_fd_query(op->descriptor, op->path, flags)) {
+                && md_domain_proc_fd_query(op->descriptor, t->path_buffer, flags)) {
             /* Self access belongs to the caller, including O_PATH results
              * which cannot be delivered through notification ADDFD. */
             retained_begin(t,q,METADATA_PROC_OPEN,(int)q->data.args[0]); return;
         }
         if (!op->error) {
-            fd = md_domain_open_retained(op->descriptor, t->tgid, op->path, flags);
+            fd = md_domain_open_retained(op->descriptor, t->tgid, t->path_buffer, flags);
         }
         if (fd < 0 && !op->error) op->error = fd;
         if (!op->error && q->data.nr == SYS_newfstatat && fstat(fd, &op->value)) op->error = -errno;
@@ -449,7 +454,7 @@ void retained_result(struct thread *t, const struct seccomp_notif *q) {
     retained_calls++;
     if (op->error) retained_errors++;
     SUPERVISOR_TRACE("PROBE retained pid=%d nr=%d fd=%llu path=%s result=%d flags=%#llx\n",
-        t->pid, q->data.nr, q->data.args[0], op->path, op->error,
+        t->pid, q->data.nr, q->data.args[0], op->error ? "<error>" : t->path_buffer, op->error,
         q->data.args[q->data.nr == SYS_openat ? 2 : 3]);
     if (!op->error && q->data.nr == SYS_openat) {
         if (fd_inbox_required()) { retained_begin(t,q,METADATA_RECEIVE,fd); return; }
@@ -469,13 +474,6 @@ void retained_result(struct thread *t, const struct seccomp_notif *q) {
     struct seccomp_notif_resp reply = {.id = q->id, .error = op->error};
     CHECK(!ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, &reply) || errno == ENOENT);
     t->phase = EXPORT_RETURN;
-}
-
-void delegate_begin(struct thread *t, const struct seccomp_notif *q) {
-    CHECK(t->phase == IDLE);
-    t->metadata = (struct metadata_operation){.request = *q, .descriptor = -1, .channel = -1, .installed_fd = -1};
-    t->phase = DELEGATE_CANCEL;
-    tracee_request(t, PTRACE_INTERRUPT, NULL, NULL, "interrupt-delegation");
 }
 
 static int bootstrap_inbox_required;
@@ -599,7 +597,8 @@ static int capture_foreign_start(struct thread *t,struct capture_owner *owner) {
 void capture_complete(void *context, struct md_task_helper_result result) {
     struct capture_owner *owner=context;
     struct thread *t=owner->caller ? find_thread(owner->caller) : NULL;
-    if (t && t->capture==owner && owner->resume_turn)
+    if (t && t->capture!=owner) t=NULL;
+    if (t && owner->resume_turn)
         CHECK(!md_fd_order_move(&owner->source,owner->resume_turn));
     if (owner->source.table) CHECK(!md_fd_order_complete(&owner->source));
     if (owner->export_count && !result.value && (!result.received || result.received->count!=owner->export_count))
@@ -607,14 +606,14 @@ void capture_complete(void *context, struct md_task_helper_result result) {
     SUPERVISOR_TRACE("PROBE capture-complete caller=%d subject=%d path=%s flags=%#x metadata=%d directory=%zu value=%ld fd=%d\n",
         owner->caller,owner->subject.task,owner->target.path ? owner->target.path : "(fd)",owner->target.flags,owner->metadata,
         owner->directory_limit,result.value,result.descriptor);
-    if (t && t->capture==owner && !owner->foreign
+    if (t && !owner->foreign
             && (result.value==-ENOENT || result.value==-EACCES || result.value==-EPERM)) {
         t->kernel_stopped=1;
         int retry=capture_foreign_start(t,owner);
         if (retry>0) return;
         if (retry<0) result.value=retry;
     }
-    if (t && t->capture==owner) { t->capture=NULL; t->kernel_stopped=1; }
+    if (t) { t->capture=NULL; t->kernel_stopped=1; }
     if (owner->complete) {
         if (t) owner->complete(t,result);
         else {
@@ -673,7 +672,7 @@ static void capture_start(struct thread *t, struct md_fs_buffer_request *request
 
 int direct_addfd(const struct thread *t, const struct md_fs_buffer_frame *frame) {
     return !t->broker_event.held && (t->fs.direct==DIRECT_OPEN || t->fs.direct==DIRECT_PREPARE_RESULT) && frame->transfer==MD_FS_BUFFER_ADDFD
-        && !frame->reply.result.selectors && t->fs.open.completion.kind==MD_OPEN_READY;
+        && !t->fs.open.selectors && t->fs.open.completion.kind==MD_OPEN_READY;
 }
 
 static int buffer_result_needs_replay(const struct thread *t,int direct) {
@@ -698,12 +697,23 @@ static void buffer_result_begin(struct thread *t,int direct) {
     else call.args[0]=MD_FS_BUFFER_RESULT_ADMIT;
     unsigned flags=direct ? t->execution.request.args[2] : t->fs.open.flags;
     int checked=md_broker_result_begin(broker,t->pid,&call,t->resources.files,
-        t->fs.open.fd,md_fs_buffer_open_object(&t->fs.open),flags&O_CLOEXEC);
+        t->fs.open.fd,md_fs_buffer_open_object(&t->fs.open),flags&O_CLOEXEC,t->fs.open.selectors);
     CHECK(checked>=0);
+    t->fs.result_active=1;
     if (checked && !direct && !replay) {
         struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
         ((struct md_fs_buffer_frame *)span.data)->transfer=MD_FS_BUFFER_CHECKED_ADDFD;
     }
+}
+
+/* ADDFD_SEND may resume the adapter before broker publication completes.
+ * Collect the turn under the broker lock at the existing selector checkpoint
+ * (or replay exit), never by reading a broker-owned record concurrently. */
+int buffer_result_take(struct thread *t,long *value) {
+    int delivered=md_broker_result_finish(broker,t->pid,value,&t->fs.activation);
+    CHECK(delivered>=0);
+    t->fs.result_active=0;
+    return delivered;
 }
 
 static void buffer_replay_request(const struct thread *t,uintptr_t pc,struct user_pt_regs *regs) {
@@ -854,7 +864,7 @@ int buffer_cleanup(struct thread *t) {
         outgoing_release(t->io.outgoing); t->io.outgoing=NULL;
     }
     md_fs_buffer_cancel(&t->fs.call);
-    CHECK(md_broker_result_finish(broker,t->pid,NULL)>=0);
+    buffer_publication_release(t);
     md_fs_buffer_open_release(&t->fs.open);
     t->fs.result_replay=0;
     md_ipc_transport_close(&t->io.transport);
@@ -877,6 +887,7 @@ static struct buffer_completion buffer_finish(struct thread *t,long copied) {
 }
 
 long buffer_result_finish(struct thread *t,long copied,long result) {
+    if (t->readiness) result=readiness_output_finish(t,result);
     control_publication_finish(t,result);
     int delivered=t->proc.io.file && (t->proc.io.operation==MD_PROC_FILE_READ || t->proc.io.operation==MD_PROC_FILE_GETDENTS)
         && (t->proc.io.transferred || (copied>0 && copied<=t->proc.io.result && t->proc.io.offered));
@@ -894,7 +905,7 @@ int buffer_stage_rights(struct thread *t,struct md_fs_buffer_open opened) {
     struct md_fs_buffer_frame *frame=span.data;
     frame->reply.delivery=MD_FS_REPLIED;
     frame->reply.result=(struct md_fs_result){.fd=-1,
-        .selectors=md_fd_object_selectors(md_fs_buffer_open_object(&opened))};
+        .selectors=md_fs_buffer_open_selectors(&opened)};
     frame->transfer=MD_FS_BUFFER_RIGHTS;
     t->fs.open=opened;
     return 0;
@@ -965,7 +976,9 @@ static void publication_complete(void *context,struct md_task_helper_result resu
     struct buffer_publication *p=context;
     struct thread *t=p->caller ? find_thread(p->caller) : NULL;
     md_fd_origins_finish(&p->update,(int)result.value);
-    CHECK(!md_fd_order_complete(&p->files));
+    if (t && t->fs.publication==p && p->activate && result.value>=0)
+        CHECK(!md_fd_activation_take(&t->fs.activation,&p->files,(int)result.value));
+    else CHECK(!md_fd_order_complete(&p->files));
     if (t && t->fs.publication==p) {
         t->fs.publication=NULL;
         t->kernel_stopped=1;
@@ -1046,21 +1059,17 @@ static void publish_vector(struct thread *t) {
 static void publish_last_slot(struct thread *t) {
     if (entry_require_stop(t,MD_CONTEXT_DESCRIPTOR,0,publish_last_slot)) return;
     struct buffer_publication *p=calloc(1,sizeof(*p));
-    struct md_interception_buffer scratch={0};
-    int error=p ? task_observe_exit(t) : -ENOMEM;
-    if (!error) error=md_buffers_take(md_memory_buffers(t->memory),&scratch);
-    if (!error) error=md_fd_return_take_slot(&t->fs.returned,&p->files,&p->update);
+    int error=-ENOMEM;
+    if (p) {
+        p->activate=t->fs.returned.activation!=NULL;
+        error=md_fd_return_take_slot(&t->fs.returned,&p->files,&p->update);
+    }
     if (!error) {
         p->caller=t->pid;
-        struct md_task_helper_request request={.kind=MD_TASK_HELPER_PUBLISH,
-            .publication_fd=t->fs.open.fd,.flags=t->fs.open.flags&O_CLOEXEC};
-        error=md_task_helper_begin(helpers,t->pid,t->tgid,&t->fs.registers,&abi,
-            t->memory,&scratch,&request,publication_complete,p);
+        error=fd_publish_slot(t,&t->fs.registers,t->fs.open.fd,t->fs.open.flags,publication_complete,p);
     }
-    CHECK(!md_buffer_release(&scratch));
     if (!error) {
         t->fs.publication=p;
-        t->kernel_stopped=0;
         return;
     }
     if (p && p->files.table) {
@@ -1102,7 +1111,19 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
          * cancellation ends the wait; no polling or guest retry is required. */
         return;
     case MD_FS_BUFFER_CALL:
-        if (!t->fs.buffer.pool || t->fs.open.fd>=0 || control->args[1]) break;
+        if (!t->fs.buffer.pool || t->fs.open.fd>=0) break;
+        if (control->args[1]) {
+            if (control->args[1]!=MD_FS_BUFFER_CHECK_CAPACITY || !md_fs_operation_slot_open(control->args[0])) break;
+            rlim_t limit=md_process_native_nofile(t->resources.process);
+            if (!limit) { result=-EMFILE; break; }
+            if (!md_task_fd_headroom(t->pid,limit)) {
+                struct md_buffer_span span;
+                CHECK(!md_buffer_span(&t->fs.buffer,&span));
+                struct md_fs_buffer_frame *frame=span.data;
+                frame->open_limit=limit>INT_MAX ? INT_MAX : (unsigned)limit;
+                result=MD_FS_BUFFER_CHECK_CAPACITY; break;
+            }
+        }
         result=md_fs_buffer_begin(buffer_service,t->pid,t->resources.fs,(unsigned)control->args[0],&t->fs.buffer,&t->fs.call);
         if (!result) {
             /* EVENT_WAIT: filesystem context admission and exact worker
@@ -1121,7 +1142,10 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
         if (!result) { adapter_progress(); return; }
         break;
     case MD_FS_BUFFER_EXEC_RETAIN:
-        result=exec_images_retain(t,(int)control->args[0],(int)control->args[1]); break;
+        if (buffer_service || t->phase!=DISPATCHING || !t->entered
+                || (t->execution.request.nr!=SYS_execve && t->execution.request.nr!=SYS_execveat)
+                || t->image.images[0]>=0 || t->image.images[1]>=0 || t->image.images[2]>=0) break;
+        buffer_descriptor_begin(t,control); return;
     case MD_FS_BUFFER_EXEC_CANCEL:
         if (control->args[0] || control->args[1] || (t->phase!=DISPATCHING && (t->phase!=IDLE || t->entered))) break;
         exec_images_release(t); result=0; break;
@@ -1165,11 +1189,14 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
     case MD_FS_BUFFER_SENT: {
         if (control->args[1] || (long)control->args[0]>0 || (long)control->args[0]<-4095) break;
         int error=(int)control->args[0];
-        if (error==-ETOOMANYREFS) {
+        if (error==-ETOOMANYREFS || error==-EMFILE) {
             int numbers[2]; unsigned count=0;
             struct md_fd_order *turn=md_fs_buffer_export_sources(t->fs.call,numbers,&count);
             if (turn) {
-                error=task_export_retry(t,turn,numbers,count,fs_export_received);
+                /* The transport needs a slot, not the operation itself.
+                 * Snapshot the same table turn without consuming guest FDs. */
+                error=error==-EMFILE ? task_export_private(t,turn,numbers,count,fs_export_received)
+                    : task_export_retry(t,turn,numbers,count,fs_export_received);
                 if (error==MD_OPERATION_PENDING) return;
             }
         }
@@ -1194,7 +1221,7 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
     case MD_FS_BUFFER_RIGHTS_BEGIN: {
         if (!t->fs.buffer.pool || control->args[0] || control->args[1] || t->fs.rights_delivered) break;
         if (t->phase==PROC_OPENING && t->metadata.step==METADATA_RECEIVE && t->metadata.descriptor>=0) {
-            struct md_fs_buffer_open opened={.fd=t->metadata.descriptor,.flags=t->metadata.request.data.args[2]};
+            struct md_fs_buffer_open opened={.fd=t->metadata.descriptor,.flags=t->notification.data.args[2]};
             t->metadata.descriptor=-1;
             result=buffer_stage_rights(t,opened);
             if (result) break;
@@ -1207,10 +1234,11 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
         if (frame->transfer!=MD_FS_BUFFER_RIGHTS) { result=-EINVAL; break; }
         int flags=t->fs.open.flags&O_CLOEXEC ? FD_CLOEXEC : 0;
         struct md_fd_object *object=md_fs_buffer_open_object(&t->fs.open);
-        frame->reply.result.selectors=md_fd_object_selectors(object);
+        frame->reply.result.selectors=md_fs_buffer_open_selectors(&t->fs.open);
         result=md_fd_return_begin(&t->fs.returned,t->resources.files,t->fs.open.fd,
             object,flags,(void *)frame->receipt,fd_wakeup);
         if (result) break;
+        if (t->fs.open.selectors) t->fs.returned.activation=&t->fs.activation;
         t->fs.return_waiting=1;
         /* EVENT_WAIT: destination table and shared channel become available;
          * terminal cleanup publishes the exact receipt and drains queued rights. */
@@ -1260,7 +1288,9 @@ static unsigned direct_path_operation(const struct thread *t) {
     /* TRACE admitted the original call. A scalar result needs no further
      * kernel admission; publishing an FD can require a different syscall. */
     if (!operation || !t->endpoint[0] || t->fs.direct || t->fs.buffer.pool
-            || t->seccomp.guest_filter_count || (operation==MD_FS_OPEN && launch_kernel_filtered)
+            || t->seccomp.guest_filter_count || (operation==MD_FS_OPEN
+                && (launch_entry.kernel_filtered || (md_open_effectful(t->execution.request.args[2])
+                    && !md_task_fd_headroom(t->pid,md_process_native_nofile(t->resources.process)))))
             || t->debug.options || t->debug.call_active || t->debug.step_call) return 0;
     return operation;
 }
@@ -1268,6 +1298,9 @@ static unsigned direct_path_operation(const struct thread *t) {
 /* Keep both PATH_MAX buffers off the stack of unrelated stops. */
 __attribute__((noinline)) static int direct_capture(struct thread *t,unsigned operation) {
     const struct seccomp_data *call=&t->execution.request;
+    if (!md_fs_name_flags_valid(call->nr,call->args[2],call->args[4])) {
+        return_scalar(t,-EINVAL); return 1;
+    }
     struct md_fs_request q={.operation=operation,.directory={-1,-1}};
     unsigned paths=md_fs_path_parameters(&q,call->nr,call->args[2],call->args[3],call->args[4]);
     CHECK(paths);
@@ -1276,6 +1309,9 @@ __attribute__((noinline)) static int direct_capture(struct thread *t,unsigned op
     for (unsigned i=0;i<paths;++i) {
         char *path=captured[i];
         if (read_string(t->pid,call->args[i ? 3 : 1],path,PATH_MAX)) return 0;
+        if (!*path && (i || !md_fs_empty_path_operand(call->nr,call->args[4]))) {
+            return_scalar(t,-ENOENT); return 1;
+        }
         q.path[i]=path; q.directory[i]=-1;
         if (*path!='/') {
             int base=(int)call->args[i ? 2 : 0];
@@ -1418,8 +1454,7 @@ static void fs_result_complete(struct thread *t,long status) {
     pid_t pid=t->pid;
     int direct=t->fs.direct==DIRECT_ADMIT;
     long value;
-    int delivered=md_broker_result_finish(broker,pid,&value);
-    CHECK(delivered>=0);
+    int delivered=buffer_result_take(t,&value);
     if (!delivered || (direct && delivered==MD_RESULT_INSTALLED)) {
         struct user_pt_regs regs;
         if (!registers(pid,&regs)) return;

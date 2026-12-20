@@ -4,6 +4,7 @@
 #include "inode_view.h"
 #include "fs_operation.h"
 #include "watch_source.h"
+#include "test_watch_record.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -42,12 +43,16 @@ static void crash(enum md_inode_checkpoint stage, void *context) {
     (void)context;
     if (stage == MD_NAMESPACE_STAGED) kill(getpid(), SIGKILL);
 }
+static void check_record(const void *bytes, size_t size, int wd, unsigned mask, const char *name) {
+    struct md_test_watch_event e;
+    CHECK(md_test_watch_single(bytes,size,&e));
+    CHECK(e.wd==wd && e.mask==mask && !e.cookie && !strcmp(e.name,name ? name : ""));
+}
 static void expect_record(int reader, struct md_inode_store *s, int wd, unsigned mask, const char *name) {
-    union { struct inotify_event align; char bytes[1024]; } bytes;
-    ssize_t n=md_inode_watch_read(s,reader,bytes.bytes,sizeof(bytes.bytes),NULL,NULL);
-    CHECK(n==(ssize_t)(sizeof(bytes.align)+bytes.align.len));
-    CHECK(bytes.align.wd==wd && bytes.align.mask==mask);
-    CHECK(name ? bytes.align.len && !strcmp(bytes.align.name,name) : !bytes.align.len);
+    char bytes[1024];
+    ssize_t n=md_inode_watch_read(s,reader,bytes,sizeof(bytes),NULL,NULL);
+    CHECK(n>0);
+    check_record(bytes,(size_t)n,wd,mask,name);
 }
 static void physical_create(int parent,const char *name) {
     int fd=openat(parent,name,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600); CHECK(fd>=0); close(fd);
@@ -71,15 +76,16 @@ static void directory_timestamps(const char *base) {
     CHECK(!md_inode_metadata(writer,&(struct md_fs_request){.operation=MD_FS_UTIMENS,
         .directory={MD_INODE_ROOT},.path={"/dir"},
         .attributes={.seconds={1000000000,1000000001}}}));
-    union { struct inotify_event align; char bytes[1024]; } bytes;
-    ssize_t n=md_inode_watch_read(s,reader,bytes.bytes,sizeof(bytes.bytes),NULL,NULL);
+    char bytes[1024];
+    ssize_t n=md_inode_watch_read(s,reader,bytes,sizeof(bytes),NULL,NULL);
+    CHECK(n>0);
     unsigned seen=0;
-    for (ssize_t offset=0;offset<n;) {
-        struct inotify_event *e=(void *)(bytes.bytes+offset);
-        CHECK(e->mask==(IN_ATTRIB|IN_ISDIR));
-        if (e->wd==wd) { CHECK(!e->len && !(seen&1)); seen|=1; }
-        else { CHECK(e->wd==root_wd && e->len && !strcmp(e->name,"dir") && !(seen&2)); seen|=2; }
-        offset+=sizeof(*e)+e->len;
+    for (size_t offset=0;offset<(size_t)n;) {
+        struct md_test_watch_event e;
+        CHECK(md_test_watch_next(bytes,(size_t)n,&offset,&e));
+        CHECK(e.mask==(IN_ATTRIB|IN_ISDIR) && !e.cookie);
+        if (e.wd==wd) { CHECK(!*e.name && !(seen&1)); seen|=1; }
+        else { CHECK(e.wd==root_wd && !strcmp(e.name,"dir") && !(seen&2)); seen|=2; }
     }
     CHECK(seen==3 && md_inode_watch_read(s,reader,path,sizeof(path),NULL,NULL)==-EAGAIN);
     close(reader); close(root); close(dir); md_inode_store_close(writer); md_inode_store_close(s);
@@ -190,11 +196,10 @@ static void native_transitions(const char *base,int burst) {
     logical_create(writer,"/before-oneshot");
     logical_wd=md_inode_watch_add(s,reader,root,IN_CREATE|IN_ONESHOT); CHECK(logical_wd>0);
     logical_create(writer,"/oneshot");
-    union { struct inotify_event align; char bytes[1024]; } bytes;
-    ssize_t n=md_inode_watch_read(s,reader,bytes.bytes,sizeof(bytes.bytes),NULL,NULL); CHECK(n==48);
-    CHECK(bytes.align.wd==logical_wd && bytes.align.mask==IN_CREATE && !strcmp(bytes.align.name,"oneshot"));
-    struct inotify_event *ignored=(void *)(bytes.bytes+32);
-    CHECK(ignored->wd==logical_wd && ignored->mask==IN_IGNORED);
+    char bytes[1024];
+    CHECK(md_inode_watch_read(s,reader,bytes,sizeof(bytes),NULL,NULL)==48);
+    check_record(bytes,32,logical_wd,IN_CREATE,"oneshot");
+    check_record(bytes+32,16,logical_wd,IN_IGNORED,NULL);
     uint64_t steps=stats.step.calls, transactions=stats.transaction.calls;
     physical_create(native,"after-oneshot"); expect_record(reader,s,native_wd,IN_CREATE,"after-oneshot");
     CHECK(stats.step.calls==steps && stats.transaction.calls==transactions);
@@ -384,13 +389,11 @@ static void collected_view_journal(const char *base) {
     CHECK(!mdi_begin(writer,1));
     CHECK(!mdi_views_collect(writer));
     CHECK(!mdi_commit(writer,0));
-    union { struct inotify_event align; char bytes[1024]; } bytes;
-    ssize_t length=md_inode_watch_read(s,reader,bytes.bytes,sizeof(bytes.bytes),NULL,NULL);
-    CHECK(length==64);
-    const struct inotify_event *first=(void *)bytes.bytes,*second=(void *)(bytes.bytes+32);
-    CHECK(first->wd==wd && first->mask==IN_CREATE && !strcmp(first->name,"before"));
-    CHECK(second->wd==wd && second->mask==IN_CREATE && !strcmp(second->name,"after"));
-    CHECK(md_inode_watch_read(s,reader,bytes.bytes,sizeof(bytes.bytes),NULL,NULL)==-EAGAIN);
+    char bytes[1024];
+    CHECK(md_inode_watch_read(s,reader,bytes,sizeof(bytes),NULL,NULL)==64);
+    check_record(bytes,32,wd,IN_CREATE,"before");
+    check_record(bytes+32,32,wd,IN_CREATE,"after");
+    CHECK(md_inode_watch_read(s,reader,bytes,sizeof(bytes),NULL,NULL)==-EAGAIN);
     close(reader); close(root); md_inode_store_close(writer); md_inode_store_close(s);
     puts("PASS overlay collection retains journal continuity without unrelated overflow");
 }
@@ -410,8 +413,7 @@ int main(int argc, char **argv) {
     CHECK(!md_inode_watch_pump(s)); CHECK(count(s) == 1);
     char bytes[1024];
     CHECK(md_inode_watch_read(s, reader, bytes, sizeof(bytes), NULL, NULL) == 32);
-    struct inotify_event *e = (void *)bytes;
-    CHECK(e->wd == wd && e->mask == IN_CREATE);
+    check_record(bytes,32,wd,IN_CREATE,"observed");
     CHECK(!md_inode_watch_pump(s));
     struct pollfd ready={.fd=md_inode_watch_pollfd(s),.events=POLLIN};
     CHECK(!poll(&ready,1,0));
@@ -421,8 +423,7 @@ int main(int argc, char **argv) {
     /* EVENT_WAIT: committed WAL event; the timeout fails missing wakeup. */
     CHECK(poll(&ready,1,5000)==1 && (ready.revents&POLLIN));
     CHECK(md_inode_watch_read(s,reader,bytes,sizeof(bytes),NULL,NULL)==32);
-    e=(void *)bytes;
-    CHECK(e->wd==wd && e->mask==IN_CREATE && !strcmp(e->name,"alias"));
+    check_record(bytes,32,wd,IN_CREATE,"alias");
     pid_t pid = fork(); CHECK(pid >= 0);
     if (!pid) {
         struct md_inode_store *other;
@@ -443,15 +444,15 @@ int main(int argc, char **argv) {
     CHECK(count(s) == 3);
     puts("PASS kernel last-reader lifetime releases subscriptions and disables journal production");
     reader = md_inode_watch_create(s, IN_NONBLOCK); CHECK(reader >= 0);
-    CHECK(md_inode_watch_add(s, reader, root, IN_CREATE) > 0);
+    wd = md_inode_watch_add(s, reader, root, IN_CREATE); CHECK(wd > 0);
     CHECK(!mdi_begin(writer, 1));
     CHECK(!mdi_sql(writer, "INSERT INTO events(sequence,parent,object,name,mask,cookie) "
         "SELECT sequence+70000,parent,object,name,mask,cookie FROM events ORDER BY sequence LIMIT 1"));
     CHECK(!mdi_finish(writer, 0));
     CHECK(!md_inode_watch_pump(s));
     CHECK(md_inode_watch_read(s, reader, bytes, sizeof(bytes), NULL, NULL) == 48);
-    e = (void *)bytes;
-    CHECK(e->wd == -1 && e->mask == IN_Q_OVERFLOW);
+    check_record(bytes,16,-1,IN_Q_OVERFLOW,NULL);
+    check_record(bytes+16,32,wd,IN_CREATE,"observed");
     puts("PASS a missing journal range publishes IN_Q_OVERFLOW");
     close(reader); close(root);
     CHECK(!md_inode_watch_pump(s));

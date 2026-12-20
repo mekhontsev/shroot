@@ -102,8 +102,11 @@ The worker wakes on source readiness. An explicit read, read reservation or
 was not reported ready: records can precede the readiness notification in a
 layered runtime. Idle workers do not poll for these records.
 
-`watch_calls.c` activates FD-class seccomp selectors before returning a watch or
-ordinary duplicate. The shared ancillary publisher prepares each received alias
+The watch owner publishes a typed descriptor that requires a watch selector.
+Duplication, including `pidfd_getfd`, takes this requirement from the source
+description. On SCM_RIGHTS receive, the worker recognizes a native watch carrier
+from its kernel identity and retains the same annotation for subsequent copies.
+The annotation does not hold a reader open. The shared ancillary publisher prepares each received alias
 before copying its FD number to the caller, even when a later header, address
 or timeout write fails. It does not reparse caller-controlled output or use the
 syscall return value as proof of descriptor delivery. Vector admission prepares
@@ -133,7 +136,7 @@ exemptions, while unrelated syscall numbers retain cacheable native ALLOW.
 A caller-local `fstat` is only a fast rejection of ordinary non-socket FDs.
 If an application filter denies it, the filesystem owner classifies the captured
 descriptor instead; an optional inspection cannot veto an otherwise permitted
-dup/read. Application filter decisions on the actual operation remain effective.
+read. Application filter decisions on the actual operation remain effective.
 Selector bookkeeping and descriptor-kind queries use the register-only FD
 control channel, independently of application `prctl` policy. Stable service
 gates admit later selectors even when an application forbids its own seccomp

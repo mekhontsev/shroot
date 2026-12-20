@@ -43,7 +43,7 @@ void md_fs_mount_table_changed(struct md_filesystem *);
 int md_fs_native_mount(struct md_filesystem *, uint64_t native, uint64_t *guest);
 int md_fs_slot_info(struct md_filesystem *,const struct md_fs_anchor *,struct md_fs_info *,uint64_t *native_inode);
 /* Project a successful stat of the authenticated proc fd link in place.
- * Hold its table turn throughout. -EREMOTE requires task-affine resolution. */
+ * Hold its table turn throughout. MD_FS_HOST_PATH requires task-affine resolution. */
 int md_fs_slot_stat(struct md_filesystem *,const struct md_fs_anchor *,struct stat *,const char *proc_path);
 int md_fs_base_mount(struct md_filesystem *, int shared_memory, uint64_t *guest);
 void md_fs_mount_execute(struct md_filesystem *,const struct md_fs_request *,

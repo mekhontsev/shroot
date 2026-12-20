@@ -25,6 +25,7 @@
 #include <sys/file.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -34,6 +35,8 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include "test_seized_child.h"
+#include "test_wait_signal.h"
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -457,6 +460,36 @@ static void seccomp_trace_test(const char *group,int native_control) {
     }
     assert(tested && !munmap((void *)completed,sizeof(*completed)));
 }
+static void signal_wait_interrupt_test(void) {
+    for (int queued=0;queued<2;++queued) {
+        pid_t child=md_test_fork_seized(PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
+        if (!child) {
+            uint64_t set=UINT64_C(1)<<(SIGUSR1-1);
+            assert(!syscall(SYS_rt_sigprocmask,SIG_BLOCK,&set,NULL,8));
+            assert(!raise(SIGSTOP));
+            struct timespec limit={2,0};
+            long result=syscall(SYS_rt_sigtimedwait,&set,NULL,&limit,8);
+            assert(queued ? result==SIGUSR1 : result==-1 && errno==EINTR);
+            _exit(0);
+        }
+        assert(WSTOPSIG(stop(child))==SIGSTOP);
+        struct ptrace_syscall_info info;
+        do {
+            assert(!ptrace(PTRACE_SYSCALL,child,0,0));
+            assert(WSTOPSIG(stop(child))==(SIGTRAP|0x80));
+            assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
+        } while (info.op!=PTRACE_SYSCALL_INFO_ENTRY || info.entry.nr!=SYS_rt_sigtimedwait);
+        if (queued) assert(!kill(child,SIGUSR1));
+        assert(!ptrace(PTRACE_INTERRUPT,child,0,0));
+        assert(!ptrace(PTRACE_SYSCALL,child,0,0));
+        int status=stop(child);
+        assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
+        assert(WSTOPSIG(status)==(SIGTRAP|0x80) && info.op==PTRACE_SYSCALL_INFO_EXIT);
+        assert(info.exit.rval==(queued ? SIGUSR1 : -EINTR));
+        assert(!ptrace(PTRACE_DETACH,child,0,0));
+        exited(child,0);
+    }
+}
 static void seccomp_interrupt_test(void) {
     const int calls[]={SYS_getpid,SYS_getuid,SYS_openat};
     for (unsigned i=0;i<sizeof(calls)/sizeof(*calls);++i) {
@@ -649,7 +682,94 @@ static void *pidfd_notified_peer(void *unused) {
     assert(seccomp_trace_call(SYS_getpid,&number)==617);
     return NULL;
 }
+static void pidfd_copy_watch(int foreign) {
+    char directory[]="/tmp/pidfd-watch-XXXXXX";
+    assert(mkdtemp(directory));
+    int channel[2];
+    if (foreign) assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
+    pid_t child=foreign ? fork() : 0;
+    assert(child>=0);
+    struct { int fd,wd; } original;
+    if (!child) {
+        original.fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC); assert(original.fd>=0);
+        original.wd=inotify_add_watch(original.fd,directory,IN_CREATE); assert(original.wd>0);
+        if (foreign) {
+            assert(!close(channel[1]) && write(channel[0],&original,sizeof(original))==sizeof(original));
+            char byte;
+            assert(read(channel[0],&byte,1)==1);
+            _exit(0);
+        }
+    } else assert(!close(channel[0]) && read(channel[1],&original,sizeof(original))==sizeof(original));
+    int target=syscall(SYS_pidfd_open,child ? child : getpid(),0);
+    assert(target>=0);
+    int copy=syscall(SYS_pidfd_getfd,target,original.fd,0);
+    assert(copy>=0 && fcntl(copy,F_GETFD)==FD_CLOEXEC);
+    if (foreign) {
+        assert(write(channel[1],"x",1)==1 && !close(channel[1]));
+        exited(child,0);
+    } else assert(!close(original.fd));
+    assert(!close(target));
+    char path[128];
+    snprintf(path,sizeof(path),"%s/item",directory);
+    int fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600); assert(fd>=0 && !close(fd));
+    struct pollfd p={copy,POLLIN,0};
+    /* EVENT_WAIT: publication must wake the alias after the original closes. */
+    assert(poll(&p,1,5000)==1 && (p.revents&POLLIN));
+    int bytes=0;
+    assert(!ioctl(copy,FIONREAD,&bytes) && bytes>=(int)sizeof(struct inotify_event));
+    char record[256];
+    assert(read(copy,record,sizeof(record))==bytes);
+    assert(md_test_watch_named(record,bytes,original.wd,IN_CREATE,"item"));
+    assert(!close(copy) && !unlink(path) && !rmdir(directory));
+    printf("PASS pidfd_getfd watch delivery foreign=%d\n",foreign);
+}
+static void pidfd_copy_read(void) {
+    int data[2]; assert(!pipe2(data,O_CLOEXEC));
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        /* Reuse a proc slot for ordinary IO. The observer must see the
+         * application's read exit, never the interruption used to copy an FD. */
+        int fd=open("/proc/self/status",O_RDONLY|O_CLOEXEC);
+        assert(fd>=0 && dup3(data[0],fd,O_CLOEXEC)==fd);
+        struct sock_filter code[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_read,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|17),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        struct sock_fprog program={sizeof(code)/sizeof(*code),code};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
+        assert(!ptrace(PTRACE_TRACEME,0,0,0) && !raise(SIGSTOP));
+        char byte;
+        /* EVENT_WAIT: the tracer must obtain the writer before releasing
+         * this read. The fixture deadline bounds a missing handoff. */
+        assert(read(fd,&byte,1)==1 && byte=='w');
+        _exit(0);
+    }
+    assert(!close(data[0]) && !close(data[1]));
+    assert(WSTOPSIG(stop(child))==SIGSTOP);
+    int target=syscall(SYS_pidfd_open,child,0); assert(target>=0);
+    assert(!ptrace(PTRACE_SETOPTIONS,child,0,PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP));
+    assert(!ptrace(PTRACE_CONT,child,0,0));
+    seccomp_stop(child);
+    struct ptrace_syscall_info info;
+    assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
+    assert(info.op==PTRACE_SYSCALL_INFO_SECCOMP && info.seccomp.nr==SYS_read);
+    assert(!ptrace(PTRACE_SYSCALL,child,0,0));
+    int writer=syscall(SYS_pidfd_getfd,target,data[1],0);
+    assert(writer>=0 && write(writer,"w",1)==1 && !close(writer) && !close(target));
+    assert(WSTOPSIG(stop(child))==(SIGTRAP|0x80));
+    assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
+    if (info.op!=PTRACE_SYSCALL_INFO_EXIT || info.exit.rval!=1)
+        fprintf(stderr,"copied writer: stop=%u value=%lld\n",info.op,(long long)info.exit.rval);
+    assert(info.op==PTRACE_SYSCALL_INFO_EXIT && info.exit.rval==1);
+    assert(!ptrace(PTRACE_CONT,child,0,0));
+    exited(child,0);
+}
 static void pidfd_copy_test(void) {
+    pidfd_copy_read();
+    pidfd_copy_watch(1);
+    pidfd_copy_watch(0);
     pidfd_copy_position();
     pidfd_copy_stopped();
     for (unsigned self=0;self<2;++self) for (unsigned query=0;query<3;++query) {
@@ -1572,23 +1692,7 @@ static void syscall_signal_test(const char *group) {
                 signals,active,(unsigned long long)nr);
     assert(signals==expected && active && nr==SYS_exit_group);
 }
-static volatile sig_atomic_t wait_signal_seen,wait_signal_output=-1;
-static void wait_signal_handler(int signal) {
-    (void)signal;
-    int saved=errno;
-    ++wait_signal_seen;
-    if (wait_signal_output>=0 && write(wait_signal_output,"r",1)!=1) _exit(90);
-    errno=saved;
-}
-static long wait_signal_call(pid_t child,int id,int options) {
-    return id ? syscall(SYS_waitid,P_PID,child,NULL,options|WEXITED,NULL)
-        : syscall(SYS_wait4,child,NULL,options,NULL);
-}
 static void wait_signal_test(void) {
-    struct sigaction saved,action={.sa_handler=wait_signal_handler};
-    sigset_t set,previous; sigemptyset(&set); sigaddset(&set,SIGUSR1);
-    assert(!sigprocmask(SIG_UNBLOCK,&set,&previous));
-    assert(!sigaction(SIGUSR1,NULL,&saved));
     for (unsigned traced=0;traced<2;++traced)
         for (unsigned id=0;id<2;++id) for (unsigned restart=0;restart<2;++restart) {
         int release[2]; assert(!pipe(release));
@@ -1601,27 +1705,9 @@ static void wait_signal_test(void) {
         close(release[0]);
         if (traced) { stop(child); assert(!ptrace(PTRACE_CONT,child,0,0)); }
         for (unsigned i=0;i<64;++i) assert(!wait_signal_call(child,id,WNOHANG));
-        wait_signal_seen=0; wait_signal_output=restart ? release[1] : -1;
-        action.sa_flags=restart ? SA_RESTART : 0;
-        assert(!sigaction(SIGUSR1,&action,NULL));
-        struct sigevent event={.sigev_notify=SIGEV_SIGNAL,.sigev_signo=SIGUSR1};
-        timer_t timer; assert(!timer_create(CLOCK_MONOTONIC,&event,&timer));
-        struct itimerspec when={.it_value={.tv_nsec=20000000}};
-        assert(!timer_settime(timer,0,&when,NULL));
-        /* EVENT_WAIT: SIGUSR1 interrupts the wait; SA_RESTART's handler
-         * releases the child. The outer fixture runner bounds either failure. */
-        long result=wait_signal_call(child,id,0);
-        if (!restart) {
-            assert(result==-1 && errno==EINTR && wait_signal_seen==1);
-            assert(write(release[1],"r",1)==1);
-            result=wait_signal_call(child,id,0);
-        }
-        assert(result==(id ? 0 : child) && wait_signal_seen==1);
-        assert(!timer_delete(timer)); close(release[1]); wait_signal_output=-1;
-        assert(wait_signal_call(child,id,WNOHANG)==-1 && errno==ECHILD);
+        test_wait_signal(child,release[1],id,restart);
+        close(release[1]);
     }
-    assert(!sigaction(SIGUSR1,&saved,NULL));
-    assert(!sigprocmask(SIG_SETMASK,&previous,NULL));
 }
 static void kill_stopped_test(void) {
     struct sigaction action={.sa_handler=child_signal,.sa_flags=SA_RESTART};
@@ -2038,6 +2124,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "attach")) attach_test(0, 0);
     else if (!strcmp(argv[1], "seccomp-trace")) seccomp_trace_test(argc>2 ? argv[2] : NULL,native_control);
     else if (!strcmp(argv[1], "seccomp-interrupt")) seccomp_interrupt_test();
+    else if (!strcmp(argv[1], "signal-wait-interrupt")) signal_wait_interrupt_test();
     else if (!strcmp(argv[1], "pidfd-copy")) pidfd_copy_test();
     else if (!strcmp(argv[1], "proc-fd")) proc_fd_test();
     else if (!strcmp(argv[1], "proc-thread")) proc_thread_test();

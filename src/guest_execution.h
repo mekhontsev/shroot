@@ -11,6 +11,7 @@
 
 enum md_dispatch_policy { MD_DISPATCH_PATHS=1, MD_DISPATCH_NETWORK_SCOPED=2, MD_DISPATCH_OFFLINE_SOCKET=4,
     MD_DISPATCH_NETWORK_CONTROL=8, MD_DISPATCH_NETWORK_DATA=16, MD_DISPATCH_DEVICE_EVENTS=32,
+    MD_DISPATCH_NETWORK_ADAPTER=MD_DISPATCH_NETWORK_CONTROL|MD_DISPATCH_NETWORK_DATA|MD_DISPATCH_DEVICE_EVENTS,
     MD_DISPATCH_FILTER_SELECTORS=64, MD_DISPATCH_LOCAL_INET_OPTION=128, MD_DISPATCH_PRIVATE_PAIR=256 };
 enum md_execution_action { MD_EXECUTION_RESULT, MD_EXECUTION_GUEST,
     MD_EXECUTION_CONTEXT, MD_EXECUTION_NATIVE, MD_EXECUTION_TRANSFER };
@@ -24,10 +25,9 @@ enum md_execution_context { MD_CONTEXT_PROCESS, MD_CONTEXT_BIRTH,
 /* Native-effect requirements, not an ingress admission policy. WAIT selects
  * the signal-aware native journal; it does not imply a ptrace stop. */
 enum md_execution_context md_execution_native_context(long,const uint64_t [6]);
-/* Remaining C-adapter continuation requirements. Resource owners make their
- * own explicit stop requests before this adapter is selected. */
-struct md_guest_execution;
-enum md_execution_context md_execution_dispatch_context(const struct md_guest_execution *);
+/* Original register context is a property of the operation, before any
+ * buffer acquisition, descriptor lookup or resource-specific dispatch. */
+enum md_execution_context md_execution_dispatch_context(long number);
 
 /* An admitted operation, independent of the ingress register ABI. The owner
  * retains the typed control OFD and prepared input until execution completes;
@@ -45,6 +45,7 @@ _Static_assert(offsetof(struct md_guest_execution,policy)==MD_EXECUTION_POLICY_O
     && offsetof(struct md_guest_execution,control)==MD_EXECUTION_CONTROL_OFFSET
     && offsetof(struct md_guest_execution,prepared)==MD_EXECUTION_PREPARED_OFFSET
     && sizeof(struct md_guest_execution)==MD_EXECUTION_SIZE,"stopped entry execution layout");
+_Static_assert((MD_EXECUTION_SIZE+sizeof(uintptr_t))%16==0,"stopped entry stack including saved LR");
 long md_guest_execute(const struct md_guest_execution *);
 /* Internal effects of an admitted C operation use the resident journal or
  * the existing Base gate. A cancelled effect requests the original restart

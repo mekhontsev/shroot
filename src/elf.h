@@ -16,6 +16,10 @@ static inline int md_elf_native_header(const Elf64_Ehdr *h) {
         && h->e_version==EV_CURRENT && h->e_ehsize==sizeof(*h)
         && (h->e_type==ET_EXEC || h->e_type==ET_DYN);
 }
+/* Page boundaries of a validated, nonempty PT_LOAD. A segment with no
+ * file bytes is entirely anonymous, even when p_vaddr is not aligned. */
+struct md_elf_pages { uintptr_t start,file_end,end; };
+struct md_elf_pages md_elf_segment_pages(const Elf64_Phdr *);
 struct md_elf_layout {
     Elf64_Ehdr header;
     Elf64_Phdr segments[MD_ELF_PHDR_LIMIT];

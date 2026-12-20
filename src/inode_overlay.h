@@ -17,6 +17,10 @@ int md_inode_overlay_activate(struct md_inode_store *);
 /* Call once before publishing a mount. Retained independently of the caller. */
 int md_inode_overlay_stash(struct md_inode_store *, const struct md_identity *);
 struct mdi_node;
+/* Both layer assembly and first upper publication allocate non-regular
+ * carriers locally. The caller owns any returned creation descriptor. */
+int mdi_overlay_allocate_special(struct md_inode_store *dst,const char *parent,
+    struct md_inode_store *src,const struct mdi_node *from,struct mdi_node *to,int *fd);
 int mdi_overlay_writer_open(struct md_inode_store *);
 void mdi_overlay_writer_close(struct md_inode_store *);
 int mdi_overlay_flush(struct md_inode_store *);

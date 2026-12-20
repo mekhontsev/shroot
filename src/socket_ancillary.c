@@ -67,7 +67,7 @@ static long io_transfer(struct md_ipc_io_message *io, void *memory, size_t size,
     return 0;
 }
 long md_socket_vectors_open(struct md_socket_vectors *vectors, struct md_msghdr *m) {
-    if (m->msg_iovlen>1024) return -EMSGSIZE;
+    if (m->msg_iovlen>MD_UIO_MAXIOV) return -EMSGSIZE;
     vectors->bytes=m->msg_iovlen*sizeof(struct iovec);
     vectors->items=buffer(vectors->bytes,vectors->local,sizeof(vectors->local));
     if (!vectors->items) return -ENOMEM;
@@ -333,7 +333,7 @@ static long publish_control(struct md_msghdr m, unsigned receive_flags, struct m
     }
     return 0;
 }
-static long publish(const struct md_fs *fs, int socket, const struct md_msghdr *original,
+static long publish(const struct md_fs *fs, const struct md_msghdr *original,
         struct md_msghdr m, void *destination, unsigned receive_flags, void **lease) {
     struct md_rights_output output={.control=original->msg_control,
         .capacity=original->msg_control ? original->msg_controllen : 0,.out_flags=&m.msg_flags,.frame=*lease};
@@ -343,11 +343,9 @@ static long publish(const struct md_fs *fs, int socket, const struct md_msghdr *
     struct md_msghdr *target=destination;
     if (original->msg_name) {
         unsigned length=m.msg_namelen;
-        copied=length>sizeof(struct sockaddr_storage)?-EPROTO:
-            md_namespace_socket_restore(fs,socket,m.msg_name,&length,lease);
-        if (!copied) copied=md_write_memory(original->msg_name,m.msg_name,
-            original->msg_namelen<length?original->msg_namelen:length);
-        if (!copied) copied=md_write_memory(&target->msg_namelen,&length,sizeof(length));
+        copied=md_namespace_socket_restore(fs,m.msg_name,&length,lease);
+        if (!copied) copied=md_socket_address_result(original->msg_name,original->msg_namelen,
+            &target->msg_namelen,m.msg_name,length);
     }
     if (!copied) copied=md_write_memory(&target->msg_flags,&m.msg_flags,sizeof(m.msg_flags));
     if (!copied) copied=md_write_memory(&target->msg_controllen,&output.used,sizeof(output.used));
@@ -371,7 +369,7 @@ struct batch_item {
 };
 static long publish_entry(const struct md_fs *fs,const struct md_task_receive *input,
         const struct batch_item *item,const struct md_mmsghdr *message,struct md_mmsghdr *target,void **lease) {
-    long error=publish(fs,input->socket,&item->original,message->msg_hdr,&target->msg_hdr,
+    long error=publish(fs,&item->original,message->msg_hdr,&target->msg_hdr,
         (unsigned)input->flags,lease);
     return error ? error : md_write_memory(&target->msg_len,&message->msg_len,sizeof(message->msg_len));
 }
@@ -623,7 +621,7 @@ long md_socket_ancillary_receive(const struct md_fs *fs,const unsigned long *a,u
         .accepts_rights=md_socket_control_capacity(capacity)!=0,
         .flags=(int)a[2],.count=1,.finish_error=storage==local},&accepted,&lease,prepared);
     if (accepted && r >= 0) {
-        long error=publish(fs,(int)a[0],&original,m,(void *)a[1],(unsigned)a[2],&lease);
+        long error=publish(fs,&original,m,(void *)a[1],(unsigned)a[2],&lease);
         if (error < 0) r=error;
     }
     release(storage,local,size);

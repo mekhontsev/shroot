@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "image_prepare.h"
 #include "image_io.h"
+#include "file_write.h"
 #include "inode_internal.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -33,7 +34,7 @@ int md_image_resolver(const char *path, const char *text, int replace) {
     snprintf(temporary, sizeof(temporary), "/etc/.shroot-resolv-%ld", (long)getpid());
     int fd = !r ? md_inode_create(s, -1, temporary, 0644) : -1;
     if (!r && fd < 0) r = fd;
-    if (!r) r = md_image_write(fd, text, strlen(text));
+    if (!r) r = md_file_write_all(fd, text, strlen(text));
     if (fd >= 0) r = md_image_finish_file(fd, r);
     if (!r) r = md_inode_rename(s, -1, temporary, -1, "/etc/resolv.conf", 0);
     if (r && fd >= 0) md_inode_unlink(s, -1, temporary, 0);

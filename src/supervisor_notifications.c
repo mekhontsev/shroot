@@ -88,10 +88,16 @@ void buffer_admission_yield(struct thread *t) {
     t->fs.admission_pending=0;
 }
 
+void delegate_begin(struct thread *t,const struct seccomp_notif *q) {
+    CHECK(t->phase==IDLE);
+    t->notification=*q;
+    t->phase=DELEGATE_CANCEL;
+    tracee_request(t,PTRACE_INTERRUPT,NULL,NULL,"interrupt-delegation");
+}
+
 void notification_release(struct thread *t) {
-    /* No operation was admitted. A signal or lazy-entry retry must discard
-     * both metadata export and typed descriptor discovery before re-entry. */
-    release_operation(t);
+    /* No export has started at the cancellation stop. Only proc discovery
+     * can already own a reference before the call is admitted. */
     md_proc_file_release(t->proc.file); t->proc.file=NULL;
 }
 
@@ -114,7 +120,7 @@ void notification_interrupted(struct thread *t) {
      * retire the request before the handler can replace its register context.
      * The kernel retains EINTR/SA_RESTART and the pending interrupt is harmless
      * in IDLE. Never execute the cancelled call in a signal handler's frame. */
-    CHECK(md_notification_validate(listener,t->metadata.request.id)==-ENOENT);
+    CHECK(md_notification_validate(listener,t->notification.id)==-ENOENT);
     notification_release(t);
     t->phase=IDLE;
     if (t->metadata_restart) t->metadata_restart->stage=METADATA_ENTRY;
@@ -156,7 +162,7 @@ static _Noreturn void notification_conflict(struct thread *t,const char *reason,
         t->metadata_restart ? (int)t->metadata_restart->stage : -1,error);
     if (request) describe_notification_call(t,"incoming",request->id,&request->data);
     if (t->phase==DELEGATE_CANCEL || t->phase==EXPORT_CANCEL || t->phase==PROC_CANCEL)
-        describe_notification_call(t,"admission",t->metadata.request.id,&t->metadata.request.data);
+        describe_notification_call(t,"admission",t->notification.id,&t->notification.data);
     const struct md_broker_completion *results[]={t->broker_completion,incoming};
     for (unsigned i=0;i<2;++i) if (results[i]) {
         const struct md_broker_completion *r=results[i];
@@ -287,7 +293,7 @@ void handle_notification(const struct seccomp_notif *request) {
          * a peer. The kernel restarts this SVC without a delivery stop here.
          * The pending INTERRUPT still owns admission; replace only its token,
          * never start another export or replay a filesystem operation. */
-        struct seccomp_notif previous=t->metadata.request,next=q;
+        struct seccomp_notif previous=t->notification,next=q;
         previous.data=notification_identity(t,&previous.data);
         next.data=notification_identity(t,&next.data);
         int error=md_notification_rebind(listener,&previous,&next);
@@ -295,7 +301,7 @@ void handle_notification(const struct seccomp_notif *request) {
             errno=-error;
             notification_conflict(t,"notification-rebind",&q,NULL,__LINE__);
         }
-        t->metadata.request=q;
+        t->notification=q;
         if (statistics) ++statistics->notification_rebounds;
         SUPERVISOR_TRACE("PROBE notification rebound pid=%d phase=%d nr=%d\n",t->pid,t->phase,q.data.nr);
         return;
@@ -410,7 +416,7 @@ void handle_notification(const struct seccomp_notif *request) {
     }
     if (t->phase == EXPORT_NOTIFY) {
         struct metadata_operation *op = &t->metadata;
-        CHECK(q.id != op->request.id && !memcmp(&q.data, &op->request.data, sizeof(q.data)));
+        CHECK(q.id != t->notification.id && !memcmp(&q.data, &t->notification.data, sizeof(q.data)));
         if (q.data.nr != SYS_fstat) { retained_result(t, &q); return; }
         struct seccomp_notif_resp reply = {.id = q.id, .error = op->error};
         CHECK(!ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, &reply));
@@ -621,7 +627,10 @@ int interrupted_metadata_event(struct thread *t,int status,const struct rusage *
     if (retained<0) return 1;
     t->signals.retained=retained;
     restart->requeued_signal=t->signals.retained;
-    if (copied!=sizeof(instruction))
+    if (transfer_denied(copied))
+        transfer_via_task(t,&regs,regs.pc,&restart->instruction,sizeof(restart->instruction),
+            MD_TRANSFER_READ,metadata_instruction_complete);
+    else if (copied!=sizeof(instruction))
         transfer_begin(t,&regs,regs.pc,&restart->instruction,sizeof(restart->instruction),
             MD_TRANSFER_READ,metadata_instruction_complete);
     else metadata_restart_retry(t);
@@ -708,8 +717,8 @@ int completed_notification_event(struct thread *t,int status,const struct rusage
              * original worker publishes its retained result. Its pending stop
              * has executed nothing; retire only that exact duplicate request
              * and use this stop for the completed operation, never replay it. */
-            if (!notification_same_call(t,&t->metadata.request.data,&result->call))
-                notification_conflict(t,"completed-notification-stop",&t->metadata.request,NULL,__LINE__);
+            if (!notification_same_call(t,&t->notification.data,&result->call))
+                notification_conflict(t,"completed-notification-stop",&t->notification,NULL,__LINE__);
             notification_interrupted(t);
             if (statistics) ++statistics->notification_readmissions_retired;
         }

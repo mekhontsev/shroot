@@ -8,16 +8,22 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 
+long md_descriptor_capture_validate(const int *numbers,unsigned count) {
+    /* A missing input may be the first free slot. Admission would turn
+     * that input into the channel and export the channel to itself. */
+    for (unsigned i=0;i<count;++i) {
+        long valid=RAW2(fcntl,numbers[i],F_GETFD);
+        if (valid<0) return valid;
+    }
+    return 0;
+}
+
 long md_descriptor_capture_inputs(long state,struct md_fd_capture_frame *f,const int *numbers,unsigned count,
         const struct md_descriptor_capture_protocol *p) {
     while (state>0 && state!=p->complete) {
         if (state==MD_FD_CAPTURE_ADMIT) {
-            /* Admission must not turn an invalid source slot into the channel.
-             * The caller's table turn covers validation and exact export. */
-            for (unsigned i=0;i<count;++i) {
-                long valid=RAW2(fcntl,numbers[i],F_GETFD);
-                if (valid<0) return md_guest_buffer_control(p->sent,valid,0);
-            }
+            long valid=md_descriptor_capture_validate(numbers,count);
+            if (valid<0) return md_guest_buffer_control(p->sent,valid,0);
             long fd=p->replay ? md_guest_buffer_replay(p->replay) : md_guest_buffer_admit(p->admit);
             fd=md_guest_channel_result(p->admit,fd,1);
             if (fd<0) return md_guest_buffer_control(p->sent,fd,0);

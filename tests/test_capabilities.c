@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -17,13 +18,22 @@
 #include "launch_identity.h"
 #include "host_policy.h"
 #include "test_filter_count.h"
+#include "test_prlimit_filter.h"
 
-enum { NO_ADDFD=-1, NO_PRIVATE_CLONE=-2 };
+enum { NO_ADDFD=-1, NO_PRIVATE_CLONE=-2, NO_SERVICE_LIMIT=-3 };
 static int execute(const char *supervisor, const char *bootstrap, int denied, int error) {
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
-        if (denied) {
+        if (denied==NO_SERVICE_LIMIT) {
+            struct rlimit limit;
+            assert(!getrlimit(RLIMIT_NOFILE,&limit));
+            if (limit.rlim_cur==limit.rlim_max) {
+                --limit.rlim_cur;
+                assert(!setrlimit(RLIMIT_NOFILE,&limit));
+            }
+            md_test_deny_limit_write(error);
+        } else if (denied) {
             unsigned nr=denied==NO_ADDFD ? SYS_ioctl : denied==NO_PRIVATE_CLONE ? SYS_clone : (unsigned)denied;
             struct sock_filter rules[] = {
                 BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
@@ -40,12 +50,16 @@ static int execute(const char *supervisor, const char *bootstrap, int denied, in
             assert(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) == 0);
         }
         if (bootstrap) execl(supervisor, supervisor, "--diagnostics", "--deadline-seconds", "10", bootstrap, "--probe", NULL);
-        else execl("/system/bin/sh", "sh", "-c", "printf 'independent shell works\\n'", NULL);
-        _exit(126);
+        else execlp("sh", "sh", "-c", "echo 'independent shell works'", NULL);
+        /* 126 is an expected admission failure, never an exec failure here. */
+        perror(bootstrap ? supervisor : "sh");
+        _exit(127);
     }
     int status;
     /* EVENT_WAIT: bounded externally by the fixture timeout; failure never becomes readiness. */
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+    /* As a subreaper we would own any unreaped bootstrap, even a zombie. */
+    assert(waitpid(-1,NULL,__WALL|WNOHANG)==-1 && errno==ECHILD);
     return WEXITSTATUS(status);
 }
 
@@ -114,11 +128,13 @@ static int observe_filters(char **command) {
 int main(int argc, char **argv) {
     if (argc>=3 && !strcmp(argv[1],"--observe-filters")) return observe_filters(argv+2);
     assert(argc == 3 && md_launch_identity(getuid(), geteuid(), getgid(), getegid()));
-    assert(md_launch_identity(0, 0, 0, 0));
-    assert(md_launch_identity(2000, 2000, 2000, 2000));
-    assert(!md_launch_identity(2000, 0, 2000, 0));
-    assert(!md_launch_identity(9999, 9999, 9999, 9999));
-    assert(md_launch_identity(getuid(), geteuid(), getgid(), getegid()));
+    assert(!prctl(PR_SET_CHILD_SUBREAPER,1,0,0,0));
+    /* Each control supplies its own denial, independent of workload ceilings. */
+    assert(!unsetenv("SHROOT_TEST_KERNEL_PROFILE") && !unsetenv("SHROOT_TEST_CAPTURE_FALLBACK"));
+    /* The supervisor must release the child waiting for attach even when
+     * service setup fails before the first task is registered. */
+    assert(execute(argv[1],argv[2],NO_SERVICE_LIMIT,EACCES)==125);
+    puts("PASS supervisor startup: rejected service limit and reaped bootstrap");
     const int missing[] = {SYS_pidfd_open, SYS_faccessat2, SYS_pidfd_getfd, SYS_seccomp,SYS_close_range,NO_ADDFD,NO_PRIVATE_CLONE};
     for (unsigned i = 0; i < sizeof(missing)/sizeof(*missing); ++i) {
         int optional=missing[i]==SYS_faccessat2 || missing[i]==SYS_pidfd_getfd

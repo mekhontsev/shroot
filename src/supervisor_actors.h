@@ -39,7 +39,7 @@ struct task_action {
     struct md_fd_origins *loan_table;
     struct md_fd_order *loan_turn;
     struct task_action *next;
-    pid_t loan_waiter;
+    struct thread *loan_waiter;
     struct md_broker_retirement retirement;
     int broker_borrowed;
     struct md_task_quiesce *outer_barrier;

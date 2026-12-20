@@ -30,11 +30,7 @@ int md_fs_mount_file_operation(struct md_filesystem *fs,struct md_mount_namespac
         }
         break;
     case MD_FS_ACCESS:
-        if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) r=-EINVAL;
-        else {
-            struct md_identity actor=md_identity_access(id,!!(q->flags&MD_AT_EACCESS));
-            r=file.ops->access(file.context,&actor,q->mode);
-        }
+        r=md_fs_control_access(file,mount,id,q);
         break;
     case MD_FS_OPEN: case MD_FS_REOPEN: {
         if (!(q->flags&O_PATH) && (q->flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) { r=-EEXIST; break; }

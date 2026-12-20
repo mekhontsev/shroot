@@ -4,7 +4,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 spec = importlib.util.spec_from_file_location('benchmark_cpu',
@@ -68,9 +70,18 @@ class BenchmarkCpuTest(unittest.TestCase):
         self.assertIsNone(data['scaling_cur_freq'])
         self.assertEqual({}, cpu.parse_snapshot(''))
 
+    def test_unknown_policy_membership_is_not_evidence_of_continuity(self):
+        for cpus in ('-', ''):
+            with self.subTest(cpus=cpus):
+                data = interval(snapshot(cpus=cpus), snapshot((110, 230), cpus=cpus))
+                self.assertEqual('unavailable', data['status'])
+                self.assertNotIn('residencyWeightedKhz', data)
+
     def test_invalid_snapshot_is_explicitly_unavailable(self):
         for invalid in ('broken output', 'policy0\tscaling_cur_freq\t0\n',
                         'policy0\tstats/time_in_state\t1000 -1\n',
+                        f'policy0\tstats/time_in_state\t1000 {2**64}\n',
+                        f'policy0\tstats/time_in_state\t{2**64} 1\n',
                         'policy0\tstats/time_in_state\t0 10\n',
                         'policy0\tstats/time_in_state\t1000 1\n' * 2):
             with self.subTest(invalid=invalid):
@@ -128,6 +139,57 @@ class BenchmarkCpuTest(unittest.TestCase):
                                     timeout=5, check=True)
             data = cpu.parse_snapshot(result.stdout)['policy0']
             self.assertEqual({'1000000': 7, '2000000': 8}, data['stats/time_in_state'])
+
+
+class HostConditions(unittest.TestCase):
+    def test_suite_observation_uses_the_selected_executor_shell(self):
+        for shell in ('/bin/sh', '/system/bin/sh', '/native/bin/sh'):
+            suite = SimpleNamespace(executor=SimpleNamespace(shell=shell),
+                                    command=mock.Mock(return_value=''))
+            with cpu.observe_suite_cpu(suite):
+                pass
+            self.assertEqual(suite.command.call_count, 2)
+            for call in suite.command.call_args_list:
+                self.assertEqual(call.args[0][:2], [shell, '-c'])
+
+    def test_mixed_snapshot(self):
+        output = ('policy0\trelated_cpus\t0 1\n'
+                  'policy0\tscaling_cur_freq\t883200\n'
+                  'policy0\tstats/time_in_state\t883200 123\n'
+                  'battery:battery\ttemp\t390\n'
+                  'battery:battery\tstatus\tCharging\n'
+                  'battery:battery\tcapacity\t-\n')
+        result = cpu.snapshot(lambda command: output)
+        self.assertEqual(result['status'], 'available')
+        self.assertEqual(set(result['policies']), {'policy0'})
+        self.assertEqual(result['policies'], cpu.parse_snapshot(output))
+        self.assertEqual(result['batteries']['battery'],
+                         dict(temp='390', status='Charging', capacity=None))
+
+    def test_denied_observation(self):
+        def denied(command):
+            raise PermissionError('host sysfs denied')
+        result = cpu.snapshot(denied)
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertEqual(result['policies'], {})
+
+    def test_battery_only(self):
+        result = cpu.snapshot(lambda command: 'battery:main\tcapacity\t77\n')
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertEqual(result['policies'], {})
+        self.assertEqual(result['batteries'], {'main': {'capacity': '77'}})
+
+    def test_only_bracket_reads(self):
+        calls = []
+        def read(command):
+            calls.append(command)
+            return ''
+        with cpu.observe_cpu(read) as result:
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn('after', result)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result['policies'], {})
+        self.assertEqual(result['after']['batteries'], {})
 
 
 if __name__ == '__main__':

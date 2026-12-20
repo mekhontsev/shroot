@@ -8,6 +8,9 @@
 struct md_fd_channel;
 struct md_fd_return {
     struct md_fd_order files;
+    /* Optional destination of a successful scalar receipt's table turn.
+     * The channel is released independently, including on cancellation. */
+    struct md_fd_activation *activation;
     struct md_resource_order channel_order;
     struct md_fd_channel *channel;
     struct md_fd_delivery delivery;

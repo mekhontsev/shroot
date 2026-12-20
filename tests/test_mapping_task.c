@@ -27,6 +27,7 @@
 #include <sys/uio.h>
 #include <sys/user.h>
 #include <sys/wait.h>
+#include "test_seized_child.h"
 #include <elf.h>
 #include <unistd.h>
 #include "mapping_observation.h"
@@ -297,21 +298,13 @@ static int mapped_backing(const struct observed_mapping *m, int text) {
 int main(void) {
     setbuf(stdout,NULL); alarm(30);
     int observations[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,observations));
-    int gate[2]; assert(!pipe2(gate,O_CLOEXEC));
-    pid_t runner=fork(); assert(runner>=0);
+    pid_t runner=md_test_fork_seized(PTRACE_O_TRACECLONE|PTRACE_O_TRACEFORK|PTRACE_O_TRACEEXIT
+        |PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
     if (!runner) {
         assert(!close(observations[0])); observation_socket=observations[1];
-        char ready;
-        assert(!close(gate[1]));
-        /* EVENT_WAIT: attach acknowledgement; the outer alarm fails a stall. */
-        assert(read(gate[0],&ready,1)==1 && !close(gate[0]));
         cases(); _exit(0);
     }
     assert(!close(observations[1]));
-    assert(!close(gate[0]));
-    assert(!ptrace(PTRACE_SEIZE,runner,0,PTRACE_O_TRACECLONE|PTRACE_O_TRACEFORK|PTRACE_O_TRACEEXIT
-        |PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL));
-    assert(write(gate[1],"x",1)==1 && !close(gate[1]));
     int runner_status=-1, before_mmap=0, returned_mmap=0, advanced_mmap=0, fatal_returned=0;
     int observed_commits=0,observed_denials=0;
     /* Each exercise waits for waitpid or clear_child_tid before starting

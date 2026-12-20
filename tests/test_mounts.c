@@ -10,7 +10,7 @@
 #include "task_resources.h"
 #include "mount_instance.h"
 #include "native_mounts.h"
-#include "test_fd_count.h"
+#include "test_fd_accounting.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
@@ -70,6 +71,19 @@ static int opened(struct md_filesystem *fs, const char *path, unsigned flags) {
 }
 static int rejected(void *context, const void *data, size_t size) {
     (void)context; (void)data; (void)size; return -EFAULT;
+}
+/* Negative visibility assertions need the entire table, including any
+ * host-dependent suffix. Consume the read-only snapshot on success. */
+static char *table_text(int fd) {
+    int flags=fcntl(fd,F_GETFL);
+    assert(flags>=0 && (flags&O_ACCMODE)==O_RDONLY);
+    FILE *stream=fdopen(fd,"r"); assert(stream);
+    char *text=NULL;
+    size_t capacity=0;
+    ssize_t n=getdelim(&text,&capacity,0,stream);
+    assert(n>0 && text[n-1]=='\n' && feof(stream) && !ferror(stream));
+    assert(!fseek(stream,0,SEEK_SET) && !fclose(stream));
+    return text;
 }
 static void launch_file_mounts(const char *base) {
     const char *targets[]={"/proc/stat","/proc/loadavg","/proc/vmstat","/proc/uptime","/rw","/ro"};
@@ -248,12 +262,19 @@ static void nested_mounts(const char *base) {
     assert(ids[0]!=ids[1] && ids[1]!=ids[2] && ids[0]!=ids[2]);
     uint64_t root_id; assert(!md_fs_base_mount(&fs,0,&root_id));
     struct md_fs_result r=call(&fs,MD_FS_MOUNT_TABLE,-1,NULL,O_RDONLY,1,NULL,0); assert(!r.error);
-    ssize_t count=read(r.fd,bytes,sizeof(bytes)-1); assert(count>0); bytes[count]=0; close(r.fd);
+    char *table=table_text(r.fd);
     for (unsigned i=0; i<3; ++i) {
-        char line[80]; test_format(line,sizeof(line),"%llu %llu ",ids[i],i ? ids[i-1] : (unsigned long long)root_id);
-        assert(strstr(bytes,line));
+        unsigned matched=0;
+        for (const char *line=table;*line;line=strchr(line,'\n')+1) {
+            unsigned long long id,parent;
+            assert(sscanf(line,"%llu %llu %*s %*s %4095s",&id,&parent,path)==3);
+            if (id!=ids[i]) continue;
+            assert(parent==(i ? ids[i-1] : root_id) && !strcmp(path,names[i]));
+            ++matched;
+        }
+        assert(matched==1);
     }
-    assert(!strstr(bytes,base));
+    assert(!strstr(table,base)); free(table);
     /* A descriptor opened before a covering mount keeps its original view. */
     r=call(&fs,MD_FS_OPEN,covered,"marker",O_RDONLY,0,NULL,0); assert(r.error==-ENOENT);
     r=call(&fs,MD_FS_OPEN,covered,"./marker",O_RDONLY,0,NULL,0); assert(r.error==-ENOENT);
@@ -286,19 +307,21 @@ static void nested_mounts(const char *base) {
     r=call(&fs,MD_FS_PATH,covered,NULL,0,0,bytes,sizeof(bytes)); assert(r.error==-ENOENT);
     r=call(&fs,MD_FS_OPEN,-1,"/proc/self/status",O_RDONLY,0,bytes,sizeof(bytes)); assert(r.error==-ENOENT && !r.host_path);
     r=call(&fs,MD_FS_MOUNT_TABLE,-1,NULL,O_RDONLY,1,NULL,0); assert(!r.error);
-    count=read(r.fd,bytes,sizeof(bytes)-1); assert(count>0); bytes[count]=0; close(r.fd);
+    table=table_text(r.fd);
     /* A readonly bind does not change its backing superblock. */
-    assert(strstr(bytes," / ro - none attachment rw") && strstr(bytes," /child rw - none attachment rw"));
-    assert(!strstr(bytes,"/tree") && !strstr(bytes,"/proc") && !strstr(bytes,base));
+    assert(strstr(table," / ro - none attachment rw") && strstr(table," /child rw - none attachment rw"));
+    assert(!strstr(table,"/tree") && !strstr(table,"/proc") && !strstr(table,base));
+    free(table);
     /* Path prefixes belong to one export, not the lifetime of the mount view. */
     test_format(path,sizeof(path),"%s/child",source[1]);
     test_format(moved,sizeof(moved),"%s/renamed-child",source[1]);
     assert(!renameat(AT_FDCWD,path,AT_FDCWD,moved));
     for (unsigned info=0;info<2;++info) {
         r=call(&fs,MD_FS_MOUNT_TABLE,-1,NULL,O_RDONLY,info,NULL,0); assert(!r.error);
-        count=read(r.fd,bytes,sizeof(bytes)-1); assert(count>0); bytes[count]=0; close(r.fd);
-        assert(strstr(bytes," /renamed-child ") && !strstr(bytes," /child "));
-        assert(!strstr(bytes,"/tree") && !strstr(bytes,base));
+        table=table_text(r.fd);
+        assert(strstr(table," /renamed-child ") && !strstr(table," /child "));
+        assert(!strstr(table,"/tree") && !strstr(table,base));
+        free(table);
     }
     assert(!renameat(AT_FDCWD,moved,AT_FDCWD,path));
     md_task_registry_destroy(fs.tasks); fs.tasks=NULL;
@@ -392,9 +415,10 @@ static void task_mount_views(const char *base) {
         md_fs_execute(&fs,&q,&out,NULL); assert(out.error==-ENOENT);
         q.operation=MD_FS_MOUNT_TABLE; q.flags=O_RDONLY; q.mode=1;
         md_fs_execute(&fs,&q,&out,NULL); assert(!out.error);
-        ssize_t size=read(out.fd,bytes,sizeof(bytes)-1); assert(size>0); bytes[size]=0; close(out.fd);
-        assert(strstr(bytes,i ? "/right ro" : "/left rw"));
-        assert(!strstr(bytes,i ? "/left " : "/right "));
+        char *table=table_text(out.fd);
+        assert(strstr(table,i ? "/right ro" : "/left rw"));
+        assert(!strstr(table,i ? "/left " : "/right "));
+        free(table);
         assert(fs.mounts==views[0].mounts && !fs.native_root && !s->root_id);
     }
     q.actor=123; q.peer=test_unrelated_peer(120); q.operation=MD_FS_OPEN; q.path[0]="/left/value"; q.flags=O_RDONLY; q.mode=0;
@@ -639,13 +663,21 @@ static void native_attachments(const char *base) {
     int wd = md_inode_watch_add(s, watch, directory, IN_CREATE | IN_MOVED_FROM | IN_MOVED_TO); assert(wd > 0);
     int observed = opened(&fs, "/volume/observed", O_CREAT | O_WRONLY); close(observed);
     assert(!renameat(directory, "observed", directory, "renamed"));
-    char events[4096]; ssize_t event_bytes = md_inode_watch_read(s, watch, events, sizeof(events), NULL, NULL);
-    assert(event_bytes > 0); unsigned mask = 0;
-    for (size_t at = 0; at < (size_t)event_bytes;) {
-        struct inotify_event *event = (void *)(events+at);
-        assert(event->wd == wd); mask |= event->mask; at += sizeof(*event)+event->len;
+    _Alignas(struct inotify_event) char events[4096];
+    ssize_t event_bytes=md_inode_watch_read(s,watch,events,sizeof(events),NULL,NULL);
+    assert(event_bytes>0);
+    const unsigned masks[]={IN_CREATE,IN_MOVED_FROM,IN_MOVED_TO};
+    size_t at=0;
+    unsigned cookie=0;
+    for (unsigned i=0;i<3;++i) {
+        struct md_test_watch_event event;
+        assert(md_test_watch_next(events,(size_t)event_bytes,&at,&event));
+        assert(event.wd==wd && event.mask==masks[i]);
+        assert(!strcmp(event.name,i==2 ? "renamed" : "observed"));
+        if (i==1) { cookie=event.cookie; assert(cookie); }
+        else assert(event.cookie==cookie);
     }
-    assert((mask & (IN_CREATE | IN_MOVED_FROM | IN_MOVED_TO)) == (IN_CREATE | IN_MOVED_FROM | IN_MOVED_TO));
+    assert(at==(size_t)event_bytes);
     close(watch);
     result = call(&fs, MD_FS_OPEN, -1, "/readonly/new", O_CREAT | O_RDWR, 0600, NULL, 0); assert(result.error == -EROFS);
     test_format(path, sizeof(path), "%s/file", readonly);
@@ -756,15 +788,13 @@ static void native_attachments(const char *base) {
         for (unsigned info=0; info<2; ++info) {
             result=call(view,MD_FS_MOUNT_TABLE,-1,NULL,O_RDONLY,info,bytes,sizeof(bytes));
             assert(!result.error && result.fd>=0);
-            ssize_t count=read(result.fd,bytes,sizeof(bytes)-1); assert(count>0);
-            bytes[count]=0;
+            char *table=table_text(result.fd);
             const char *type=md_native_mounts_type(view->mounts->native_mounts,s->lifetime->device);
-            assert(type && strstr(bytes,type) && strstr(bytes,"guest:") && !strstr(bytes,"guestfs"));
-            assert(strstr(bytes,"/proc") && strstr(bytes,"/dev/shm"));
-            assert(!strstr(bytes,store) && !strstr(bytes,host));
-            if (attached) assert(strstr(bytes,"/readonly") && strstr(bytes,"/volume"));
-            assert((fcntl(result.fd,F_GETFL)&O_ACCMODE)==O_RDONLY);
-            assert(lseek(result.fd,0,SEEK_SET)==0); close(result.fd);
+            assert(type && strstr(table,type) && strstr(table,"guest:") && !strstr(table,"guestfs"));
+            assert(strstr(table,"/proc") && strstr(table,"/dev/shm"));
+            assert(!strstr(table,store) && !strstr(table,host));
+            if (attached) assert(strstr(table,"/readonly") && strstr(table,"/volume"));
+            free(table);
         }
         md_fs_mounts_close(&plain);
     }
@@ -784,9 +814,9 @@ static void native_attachments(const char *base) {
     result=call(&fs,MD_FS_OPEN,directory,"renamed",O_RDONLY,0,NULL,0);
     assert(!result.error); close(result.fd);
     result=call(&fs,MD_FS_MOUNT_TABLE,-1,NULL,O_RDONLY,1,NULL,0); assert(!result.error);
-    ssize_t count=read(result.fd,bytes,sizeof(bytes)-1); assert(count>0); bytes[count]=0;
-    assert(strstr(bytes,"guest:") && !strstr(bytes,"guestfs") && !strstr(bytes,"/proc") && !strstr(bytes,"/volume") && !strstr(bytes,"/readonly"));
-    close(result.fd);
+    char *table=table_text(result.fd);
+    assert(strstr(table,"guest:") && !strstr(table,"guestfs") && !strstr(table,"/proc") && !strstr(table,"/volume") && !strstr(table,"/readonly"));
+    free(table);
     md_task_registry_destroy(fs.tasks); fs.tasks=NULL;
     md_identity_release(&identity); md_domain_release(context);
     close(fd); close(directory);
@@ -812,11 +842,11 @@ int main(int argc,char **argv) {
         void (*run)(const char *);
         int focused_only;
     } cases[]={
-        {NULL,native_attachments,0},
-        {NULL,nested_mounts,0},
+        {"--native-attachments",native_attachments,0},
+        {"--nested-mounts",nested_mounts,0},
         {"--provider-tables",provider_mount_tables,0},
         {"--path-walk",test_path_walk,0},
-        {NULL,task_mount_views,0},
+        {"--task-views",task_mount_views,0},
         {"--native-attributes",native_attributes,0},
         {"--mount-lifetimes",test_mount_publication,1},
         {"--mount-lifetimes",test_mount_copy,0},
@@ -833,7 +863,7 @@ int main(int argc,char **argv) {
         {"--data-reopen",test_fs_data_reopen,1},
         {"--fs-anchor",test_fs_anchor,0},
         {NULL,test_user_namespace_fs,0},
-        {NULL,test_mount_alias,0},
+        {"--mount-alias",test_mount_alias,0},
         {"--mount-policy",test_mount_policy,0},
         {"--mount-graph",test_mount_graph,0},
         {"--inode-custody",test_inode_custody,0},
@@ -842,13 +872,20 @@ int main(int argc,char **argv) {
     assert(argc==2 || argc==3);
     const char *root=argv[argc-1];
     assert(root[0]=='/' && !mkdir(root,0700));
+    md_test_prepare_fd_transfer();
     unsigned ran=0;
     for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
         if (argc==3 ? !cases[i].option || strcmp(cases[i].option,argv[1]) : cases[i].focused_only) continue;
         char path[PATH_MAX];
         test_format(path,sizeof(path),"%s/%u",root,i);
         assert(!mkdir(path,0700));
+        unsigned before=md_test_open_fds();
         cases[i].run(path);
+        unsigned after=md_test_open_fds();
+        if (before!=after) fprintf(stderr,"mount fixture %u (%s): FDs %u -> %u\n",
+            i,cases[i].option ? cases[i].option : path,before,after);
+        if (before!=after) md_test_dump_fds();
+        assert(after==before);
         ++ran;
     }
     assert(ran);

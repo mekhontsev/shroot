@@ -10,7 +10,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 
-static int interrupts, resumes, request, interrupt_error;
+static int interrupts, resumes, listens, request, interrupt_error;
 static pid_t resumed, newborn;
 static unsigned birth_event=PTRACE_EVENT_CLONE;
 static long birth_number=SYS_clone;
@@ -35,6 +35,7 @@ static long trace(int op,pid_t pid,void *address,void *data) {
         if (interrupt_error) { errno=interrupt_error; return -1; }
         return 0;
     }
+    if (op==PTRACE_LISTEN) { assert(pid==5 && !address && !data); ++listens; return 0; }
     assert(op==PTRACE_CONT || op==PTRACE_SYSCALL || op==PTRACE_SINGLESTEP);
     ++resumes; resumed=pid; request=op; return 0;
 }
@@ -147,6 +148,11 @@ int main(void) {
         assert(md_task_quiesce_take(q,&status,NULL)==4 && status==stop(SIGTRAP,PTRACE_EVENT_CLONE));
         assert(!md_task_quiesce_take(q,&status,NULL));
     }
+    int before=resumes;
+    assert(!md_task_quiesce_event(q,0,5,stop(SIGTSTP,PTRACE_EVENT_STOP),NULL));
+    assert(md_task_quiesce_newborn(q,5)==MD_TASK_BIRTH_PENDING);
+    assert(listens==1 && !md_task_quiesce_pending(q,5,NULL));
+    assert(!md_task_quiesce_release(q) && resumes==before);
     const unsigned births[]={PTRACE_EVENT_CLONE,PTRACE_EVENT_FORK,PTRACE_EVENT_VFORK};
     const long numbers[]={SYS_clone,SYS_clone3};
     terminal_birth=1;

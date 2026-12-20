@@ -32,7 +32,8 @@ static void queue_signals(void) {
     assert(md_resource_order_begin(&queue,&first,wake)==1 && !md_resource_order_start(&first));
     assert(!md_resource_order_begin(&queue,&second,wake));
     assert(!md_resource_order_move(&first,&retained));
-    assert(!first.queue && md_resource_order_state(&retained)==MD_RESOURCE_ORDER_RUNNING);
+    assert(!first.queue && md_resource_order_state(&first)==MD_RESOURCE_ORDER_IDLE);
+    assert(md_resource_order_state(&retained)==MD_RESOURCE_ORDER_RUNNING);
     assert(md_resource_order_move(&second,&retained)==-EBUSY);
     assert(md_resource_order_state(&second)==MD_RESOURCE_ORDER_QUEUED);
     md_resource_wakeup_release(wake);
@@ -66,14 +67,25 @@ static void terminal_order(void) {
         assert(!md_resource_order_begin(&q,&middle,wake));
         assert(!md_resource_order_begin(&q,&tail,wake));
         assert(md_resource_order_start(&tail)==-EINVAL);
-        assert(!md_resource_order_release(&middle));
+        /* Transfer a queued turn between two live neighbors. Reusing the
+         * vacated record must neither steal its place nor signal the tail. */
+        struct md_resource_order moved={0};
+        assert(!md_resource_order_move(&middle,&moved));
+        assert(md_resource_order_state(&middle)==MD_RESOURCE_ORDER_IDLE);
+        assert(md_resource_order_state(&moved)==MD_RESOURCE_ORDER_QUEUED);
+        assert(!md_resource_order_begin(&q,&middle,wake));
+        assert(!md_resource_order_release(&moved));
         if (state==2) assert(md_resource_order_cancel(&head)==1);
         uint64_t wakes;
         assert(read(event,&wakes,sizeof(wakes))<0 && errno==EAGAIN);
         assert(md_resource_order_state(&tail)==MD_RESOURCE_ORDER_QUEUED);
         assert(!md_resource_order_release(&head) && !md_resource_order_release(&head));
         assert(read(event,&wakes,sizeof(wakes))==sizeof(wakes) && wakes==1);
+        assert(md_resource_order_state(&middle)==MD_RESOURCE_ORDER_QUEUED);
         assert(!md_resource_order_start(&tail) && !md_resource_order_complete(&tail));
+        assert(read(event,&wakes,sizeof(wakes))==sizeof(wakes) && wakes==1);
+        assert(md_resource_order_state(&middle)==MD_RESOURCE_ORDER_READY);
+        assert(!md_resource_order_cancel(&middle));
     }
     md_resource_wakeup_release(wake); close(event); md_resource_queue_destroy(&q);
 }

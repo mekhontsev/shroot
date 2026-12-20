@@ -71,7 +71,8 @@ int md_debugger_exec(struct md_debugger *, pid_t, pid_t);
 int md_debugger_birth(struct md_debugger *, pid_t, pid_t, unsigned);
 int md_debugger_event(struct md_debugger *, pid_t, unsigned, unsigned long);
 int md_debugger_seccomp(struct md_debugger *,pid_t,const struct seccomp_data *,uintptr_t,unsigned);
-void md_debugger_exit(struct md_debugger *, pid_t, int);
+/* Consume the same terminal parent observation used to retire the task. */
+void md_debugger_exit(struct md_debugger *, pid_t, int status, pid_t parent);
 /* Native child group-stop/continue changed wait eligibility. Wake existing
  * waits only; the kernel owns the corresponding SIGCHLD notification. */
 void md_debugger_child_changed(struct md_debugger *,pid_t);

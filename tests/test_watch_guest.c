@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "test_filter_count.h"
 #include "test_fd_count.h"
+#include "test_watch_record.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,21 +29,24 @@
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "watch line=%d %s errno=%d\n", __LINE__, #x, errno); exit(1); } } while (0)
-static union { struct inotify_event align; char bytes[65536]; } buffer;
+static char buffer[65536];
 static ssize_t events(int fd) {
     struct pollfd p = {fd, POLLIN, 0};
     /* EVENT_WAIT: actual inotify readability; expiry fails the fixture. */
     CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLIN));
-    ssize_t n = read(fd, buffer.bytes, sizeof(buffer.bytes));
+    ssize_t n = read(fd, buffer, sizeof(buffer));
     CHECK(n > 0); return n;
 }
-static struct inotify_event *one(int fd, unsigned mask, const char *name) {
-    ssize_t n = events(fd);
-    struct inotify_event *e = &buffer.align;
-    CHECK(n == (ssize_t)(sizeof(*e) + e->len));
-    CHECK(e->mask == mask);
-    CHECK(name ? e->len && !strcmp(name, e->name) : !e->len);
-    return e;
+static int single(const void *data, size_t size, unsigned mask, const char *name) {
+    struct md_test_watch_event e;
+    CHECK(md_test_watch_single(data, size, &e));
+    CHECK(e.mask == mask && !e.cookie && !strcmp(e.name, name ? name : ""));
+    CHECK(mask == IN_Q_OVERFLOW ? e.wd == -1 : e.wd > 0);
+    return e.wd;
+}
+static int one(int fd, unsigned mask, const char *name) {
+    size_t n = (size_t)events(fd);
+    return single(buffer, n, mask, name);
 }
 static void create(const char *name) {
     int fd = open(name, O_CREAT | O_EXCL | O_RDWR, 0600); CHECK(fd >= 0); CHECK(!close(fd));
@@ -73,18 +77,21 @@ static int exec_watch(int fd, int round, int expected) {
     CHECK(0); return 1;
 }
 static volatile sig_atomic_t interrupted;
-static int signal_writer = -1;
+static volatile sig_atomic_t signal_writer = -1;
 static void signal_handler(int number) {
+    int saved = errno;
     (void)number; interrupted++;
     if (signal_writer >= 0 && write(signal_writer, "x", 1) != 1) _exit(1);
+    errno = saved;
 }
-struct reader { int fd; char name[16]; };
+struct reader { int fd, wd; char name[16]; };
 static void *read_thread(void *context) {
     struct reader *r = context;
     char event[32]; CHECK(read(r->fd, event, sizeof(event)) == 32);
-    struct inotify_event *e = (void *)event;
-    CHECK(e->mask == IN_CREATE && strlen(e->name) < sizeof(r->name));
-    strcpy(r->name, e->name); return NULL;
+    struct md_test_watch_event e;
+    CHECK(md_test_watch_single(event, sizeof(event), &e));
+    CHECK(e.wd == r->wd && e.mask == IN_CREATE && !e.cookie && strlen(e.name) < sizeof(r->name));
+    strcpy(r->name, e.name); return NULL;
 }
 static void transfer_fds(int socket, const int *fds, unsigned count, char value) {
     CHECK(count && count<=3);
@@ -117,12 +124,45 @@ static void receive_fds(int socket, int *fds, unsigned count, int batch, char ex
 static int receive_fd(int socket, int batch) {
     int fd; receive_fds(socket,&fd,1,batch,1); return fd;
 }
-static int guest_filters(FILE *status) {
-    char line[256]; int count=-1;
-    CHECK(!fseek(status,0,SEEK_SET));
-    while (fgets(line,sizeof(line),status) && sscanf(line,"Seccomp_filters: %d",&count)!=1) {}
-    CHECK(!ferror(status) && count>=0);
-    return count;
+static int copy_received_watch(void) {
+    char directory[]="/tmp/received-watch-XXXXXX";
+    CHECK(mkdtemp(directory) && !chdir(directory));
+    int pair[2]; CHECK(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    pid_t child=fork(); CHECK(child>=0);
+    if (!child) {
+        int rights[2]; CHECK(!close(pair[1]) && !socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,rights));
+        int watch=inotify_init1(IN_NONBLOCK);
+        CHECK(watch>=0 && inotify_add_watch(watch,".",IN_CREATE)>0);
+        transfer(rights[0],watch); CHECK(!close(watch));
+        int received=receive_fd(rights[1],0);
+        CHECK(!close(rights[0]) && !close(rights[1]) && write(pair[0],&received,sizeof(received))==sizeof(received));
+        char done; CHECK(read(pair[0],&done,1)==1);
+        _exit(0);
+    }
+    int received=-1, status;
+    CHECK(!close(pair[0]) && read(pair[1],&received,sizeof(received))==sizeof(received));
+    int process=syscall(SYS_pidfd_open,child,0); CHECK(process>=0);
+    int copy=syscall(SYS_pidfd_getfd,process,received,0); CHECK(copy>=0);
+    CHECK(write(pair[1],"x",1)==1 && waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    create("item"); one(copy,IN_CREATE,"item");
+    CHECK(!close(copy) && !close(process) && !close(pair[1]) && !unlink("item") && !chdir("/") && !rmdir(directory));
+    puts("PASS pidfd copy of received inotify description after sender exit"); return 0;
+}
+static int guest_filters(int status) {
+    /* A stdio seek within a buffered proc snapshot need not read the FD again. */
+    CHECK(lseek(status,0,SEEK_SET)==0);
+    size_t used=0;
+    for (;;) {
+        ssize_t n=read(status,buffer+used,sizeof(buffer)-1-used);
+        CHECK(n>0); used+=(size_t)n;
+        buffer[used]=0;
+        const char *line=strstr(buffer,"\nSeccomp_filters:");
+        if (line && strchr(line+1,'\n')) {
+            int count=-1;
+            CHECK(sscanf(line,"\nSeccomp_filters: %d",&count)==1 && count>=0);
+            return count;
+        }
+    }
 }
 static int receive_filtered(void) {
     unsigned before=md_test_open_fds();
@@ -139,7 +179,7 @@ static int receive_filtered(void) {
     }
     CHECK(!close(sockets[0]) && !close(pipefd[1]));
     int status; CHECK(waitpid(sender,&status,0)==sender && WIFEXITED(status) && !WEXITSTATUS(status));
-    FILE *guest=fopen("/proc/self/status","r"); CHECK(guest && guest_filters(guest)==0);
+    int guest=open("/proc/self/status",O_RDONLY|O_CLOEXEC); CHECK(guest>=0 && guest_filters(guest)==0);
     struct sock_filter code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_seccomp,0,1),
@@ -168,45 +208,36 @@ static int receive_filtered(void) {
     CHECK(fds[0]==-1 && fds[1]==-1 && fds[2]==-1);
     for (unsigned i=0;i<1024;++i) CHECK(fcntl((int)i,F_GETFD)==previous[i]);
     CHECK(guest_filters(guest)==1 && filters()==installed);
-    int watch_slot=-1, observed[2];
+    int slots[3],observed[2];
+    unsigned available=0;
+    for (int i=0;i<1024 && available<3;++i)
+        if (previous[i]<0) slots[available++]=i;
+    CHECK(available==3);
     for (int round=0;round<2;++round) {
         receive_fds(sockets[1],fds,3,round,(char)(round+1));
-        CHECK(fds[0]!=fds[1] && fds[0]!=fds[2] && fds[1]!=fds[2]);
+        /* Neither cold delivery nor reuse may take an application slot. */
+        for (unsigned i=0;i<3;++i) CHECK(fds[i]==slots[i]);
         observed[round]=filters();
         if (!round) {
             /* Only the inotify FD may need a selector at its destination. */
             CHECK(observed[0]==installed || observed[0]==installed+1);
-            watch_slot=fds[1];
-        } else {
-            if (fds[1]!=watch_slot || observed[1]!=observed[0])
-                fprintf(stderr,"repeated receive: watch FD %d -> %d, filters %d -> %d\n",
-                    watch_slot,fds[1],observed[0],observed[1]);
-            CHECK(fds[1]==watch_slot && observed[1]==observed[0]);
-        }
+        } else CHECK(observed[1]==observed[0]);
         CHECK(guest_filters(guest)==1);
-        CHECK(read(fds[1],buffer.bytes,sizeof(buffer.bytes))==-1 && errno==EAGAIN);
+        CHECK(read(fds[1],buffer,sizeof(buffer))==-1 && errno==EAGAIN);
         create("/tmp/received-event");
         one(fds[1],IN_CREATE,"received-event"); CHECK(!unlink("/tmp/received-event"));
         CHECK(write(fds[0],"a",1)==1 && write(fds[2],"b",1)==1);
         char payload[2]; CHECK(read(pipefd[0],payload,sizeof(payload))==2 && !memcmp(payload,"ab",2));
         for (unsigned i=0;i<3;++i) CHECK(!close(fds[i]));
         CHECK(filters()==observed[round]);
+        for (unsigned i=0;i<1024;++i) CHECK(fcntl((int)i,F_GETFD)==previous[i]);
     }
-    unsigned channels=0;
-    for (unsigned i=0;i<1024;++i) {
-        int flags=fcntl((int)i,F_GETFD);
-        if (flags==previous[i]) continue;
-        CHECK(previous[i]<0 && flags==FD_CLOEXEC);
-        int type=0; socklen_t size=sizeof(type);
-        CHECK(!getsockopt((int)i,SOL_SOCKET,SO_TYPE,&type,&size) && type==SOCK_SEQPACKET);
-        ++channels;
-    }
-    CHECK(channels==1 && !close(sockets[1]));
+    CHECK(!close(sockets[1]));
     CHECK(read(pipefd[0],&byte,1)==0 && !close(pipefd[0]));
-    CHECK(!fclose(guest));
-    CHECK(md_test_open_fds()==before+channels);
+    CHECK(!close(guest));
+    CHECK(md_test_open_fds()==before);
     printf("PASS sandboxed receive: denied peek, watch FD %d reused, filters %d/%d/%d, guest=1, inotify events and pipe EOF\n",
-        watch_slot,installed,observed[0],observed[1]);
+        slots[1],installed,observed[0],observed[1]);
     return 0;
 }
 static int shared(const char *mode, const char *directory) {
@@ -226,11 +257,12 @@ static int shared(const char *mode, const char *directory) {
     while (seen < 4) {
         ssize_t n = events(fd);
         for (size_t pos = 0; pos < (size_t)n;) {
-            struct inotify_event *e = (void *)(buffer.bytes + pos);
-            CHECK(seen < 4 && e->wd == wd && e->mask == masks[seen] && !strcmp(e->name, names[seen]));
-            if (seen == 1) { cookie = e->cookie; CHECK(cookie); }
-            if (seen == 2) CHECK(e->cookie == cookie);
-            seen++; pos += sizeof(*e) + e->len;
+            struct md_test_watch_event e;
+            CHECK(md_test_watch_next(buffer, (size_t)n, &pos, &e));
+            CHECK(seen < 4 && e.wd == wd && e.mask == masks[seen] && !strcmp(e.name, names[seen]));
+            if (seen == 1) { cookie = e.cookie; CHECK(cookie); }
+            else CHECK(e.cookie == (seen == 2 ? cookie : 0));
+            seen++;
         }
     }
     CHECK(!close(fd)); puts("PASS independent launch journal"); fflush(stdout);
@@ -239,14 +271,14 @@ static int shared(const char *mode, const char *directory) {
 static void describe_data(int fd, const char *phase) {
     printf("PHASE %s\n", phase);
     for (;;) {
-        ssize_t size = read(fd, buffer.bytes, sizeof(buffer.bytes));
+        ssize_t size = read(fd, buffer, sizeof(buffer));
         if (size < 0 && errno == EAGAIN) break;
         CHECK(size > 0);
         for (size_t pos = 0; pos < (size_t)size;) {
-            struct inotify_event *e = (void *)(buffer.bytes + pos);
-            CHECK(!(e->mask & IN_Q_OVERFLOW));
-            printf("EVENT mask=%x name=%s\n", e->mask, e->len ? e->name : "-");
-            pos += sizeof(*e) + e->len;
+            struct md_test_watch_event e;
+            CHECK(md_test_watch_next(buffer, (size_t)size, &pos, &e));
+            CHECK(!(e.mask & IN_Q_OVERFLOW));
+            printf("EVENT mask=%x name=%s\n", e.mask, *e.name ? e.name : "-");
         }
     }
 }
@@ -267,8 +299,8 @@ static int alias_history(const char *directory) {
 }
 static unsigned limit_read(int fd) {
     char text[32]={0}; CHECK(pread(fd,text,sizeof(text)-1,0)>0);
-    char *end; unsigned long value=strtoul(text,&end,10);
-    CHECK(end!=text && *end=='\n' && !end[1]); return (unsigned)value;
+    errno=0; char *end; unsigned long value=strtoul(text,&end,10);
+    CHECK(!errno && value<=INT_MAX && end!=text && *end=='\n' && !end[1]); return (unsigned)value;
 }
 static void limit_write(int fd,unsigned value) {
     char text[32]; int n=snprintf(text,sizeof(text),"%u\n",value);
@@ -338,6 +370,7 @@ static int quotas(void) {
     return 0;
 }
 int main(int argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"copy-received")) return copy_received_watch();
     if (argc==2 && !strcmp(argv[1],"quotas")) return quotas();
     if (argc == 2 && !strcmp(argv[1], "receive-filtered")) return receive_filtered();
     if (argc == 3 && !strcmp(argv[1], "aliases")) return alias_history(argv[2]);
@@ -364,8 +397,9 @@ int main(int argc, char **argv) {
         bytes=-1;
         CHECK(!syscall(SYS_ioctl,fd,(UINT64_C(1)<<32)|FIONREAD,&bytes) && !bytes);
         create("vector");
-        struct iovec v = {buffer.bytes, sizeof(buffer.bytes)};
-        CHECK(readv(fd, &v, 1) == 32 && !strcmp(buffer.align.name, "vector"));
+        struct iovec v = {buffer, sizeof(buffer)};
+        CHECK(readv(fd, &v, 1) == 32);
+        single(buffer, 32, IN_CREATE, "vector");
         CHECK(!close(fd)); puts("PASS protected read/readv/ioctl without changing dumpability"); return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "churn")) {
@@ -395,25 +429,27 @@ int main(int argc, char **argv) {
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC); CHECK(fd >= 0);
     CHECK(md_test_status_flags(fd) & O_NONBLOCK); CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
     int wd = inotify_add_watch(fd, ".", IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_UNMOUNT); CHECK(wd > 0);
-    errno = 0; CHECK(read(fd, buffer.bytes, 0) == -1 && errno == EAGAIN);
+    errno = 0; CHECK(read(fd, buffer, 0) == -1 && errno == EAGAIN);
     create("one");
     struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 5000) == 1);
     int available = 0; CHECK(!ioctl(fd, FIONREAD, &available) && available >= 32);
     int sink = open("/dev/null", O_WRONLY); CHECK(sink >= 0);
     CHECK(sendfile(sink, fd, NULL, 1) == -1 && errno == EINVAL); CHECK(!close(sink));
-    errno = 0; CHECK(read(fd, buffer.bytes, 1) == -1 && errno == EINVAL);
-    struct iovec vectors[] = {{buffer.bytes, 8}, {buffer.bytes + 8, 64}};
+    errno = 0; CHECK(read(fd, buffer, 1) == -1 && errno == EINVAL);
+    struct iovec vectors[] = {{buffer, 8}, {buffer + 8, 64}};
     errno = 0; CHECK(readv(fd, vectors, 2) == -1 && errno == EINVAL);
-    errno = 0; CHECK(syscall(SYS_read, fd, (void *)1, sizeof(buffer.bytes)) == -1 && errno == EFAULT);
-    CHECK(one(fd, IN_CREATE, "one")->wd == wd);
+    errno = 0; CHECK(syscall(SYS_read, fd, (void *)1, sizeof(buffer)) == -1 && errno == EFAULT);
+    CHECK(one(fd, IN_CREATE, "one") == wd);
     CHECK(!ioctl(fd, FIONREAD, &available) && !available);
     CHECK(!link("one", "two")); one(fd, IN_CREATE, "two");
     CHECK(!rename("two", "three"));
     ssize_t n = events(fd);
-    struct inotify_event *a = &buffer.align, *b = (void *)(buffer.bytes + sizeof(*a) + a->len);
-    CHECK(n == (ssize_t)(2 * sizeof(*a) + a->len + b->len));
-    CHECK(a->mask == IN_MOVED_FROM && b->mask == IN_MOVED_TO && a->cookie && a->cookie == b->cookie);
-    CHECK(!strcmp(a->name, "two") && !strcmp(b->name, "three"));
+    size_t at = 0;
+    struct md_test_watch_event a, b;
+    CHECK(md_test_watch_next(buffer, (size_t)n, &at, &a));
+    CHECK(md_test_watch_next(buffer, (size_t)n, &at, &b) && at == (size_t)n);
+    CHECK(a.wd == wd && b.wd == wd && a.mask == IN_MOVED_FROM && b.mask == IN_MOVED_TO);
+    CHECK(a.cookie && a.cookie == b.cookie && !strcmp(a.name, "two") && !strcmp(b.name, "three"));
     CHECK(!unlink("three")); one(fd, IN_DELETE, "three");
     CHECK(!mkdir("dir", 0700)); one(fd, IN_CREATE | IN_ISDIR, "dir");
     CHECK(!rmdir("dir")); one(fd, IN_DELETE | IN_ISDIR, "dir");
@@ -428,8 +464,8 @@ int main(int argc, char **argv) {
     CHECK(!inotify_rm_watch(fd, wd)); one(fd, IN_IGNORED, NULL);
     wd = inotify_add_watch(fd, ".", IN_CREATE | IN_ONESHOT); CHECK(wd > 0);
     create("oneshot"); n = events(fd);
-    a = &buffer.align; b = (void *)(buffer.bytes + sizeof(*a) + a->len);
-    CHECK(n == (ssize_t)(2 * sizeof(*a) + a->len) && a->mask == IN_CREATE && b->mask == IN_IGNORED && b->wd == wd);
+    CHECK(n == 48 && single(buffer, 32, IN_CREATE, "oneshot") == wd);
+    CHECK(single(buffer + 32, 16, IN_IGNORED, NULL) == wd);
     CHECK(inotify_rm_watch(fd, wd) == -1 && errno == EINVAL);
     CHECK(!close(fd));
     puts("PASS dup/fcntl lifetime, explicit removal and one-shot"); fflush(stdout);
@@ -453,13 +489,13 @@ int main(int argc, char **argv) {
         create("fork"); _exit(0);
     }
     close(barrier[0]); CHECK(write(barrier[1], "x", 1) == 1); close(barrier[1]);
-    CHECK(read(fd, buffer.bytes, sizeof(buffer.bytes)) >= 32);
-    CHECK(buffer.align.mask == IN_CREATE && !strcmp(buffer.align.name, "fork"));
+    CHECK(read(fd, buffer, sizeof(buffer)) == 32);
+    CHECK(single(buffer, 32, IN_CREATE, "fork") == wd);
     int status; CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
     struct sigaction action = {.sa_handler = signal_handler}; sigemptyset(&action.sa_mask);
     CHECK(!sigaction(SIGALRM, &action, NULL));
     /* Failure/cancellation bound for an intentionally empty blocking read. */
-    alarm(1); CHECK(read(fd, buffer.bytes, sizeof(buffer.bytes)) == -1 && errno == EINTR);
+    alarm(1); CHECK(read(fd, buffer, sizeof(buffer)) == -1 && errno == EINTR);
     CHECK(interrupted == 1); alarm(0);
     action.sa_flags = SA_RESTART; CHECK(!sigaction(SIGALRM, &action, NULL));
     CHECK(!pipe(barrier)); child = fork(); CHECK(child >= 0);
@@ -470,35 +506,39 @@ int main(int argc, char **argv) {
     close(barrier[0]); signal_writer = barrier[1];
     /* EVENT_WAIT: the delivered signal releases the writer, then SA_RESTART
      * must complete this same blocking read. Runner deadline bounds failure. */
-    alarm(1); CHECK(read(fd, buffer.bytes, sizeof(buffer.bytes)) == 32);
-    CHECK(interrupted == 2 && buffer.align.mask == IN_CREATE && !strcmp(buffer.align.name, "restarted"));
+    alarm(1); CHECK(read(fd, buffer, sizeof(buffer)) == 32);
+    CHECK(interrupted == 2 && single(buffer, 32, IN_CREATE, "restarted") == wd);
     signal_writer = -1; close(barrier[1]); alarm(0);
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
     create("vector-a"); create("vector-b");
-    vectors[0] = (struct iovec){buffer.bytes, 32}; vectors[1] = (struct iovec){buffer.bytes + 32, 32};
+    vectors[0] = (struct iovec){buffer, 32}; vectors[1] = (struct iovec){buffer + 32, 32};
     CHECK(readv(fd, vectors, 2) == 64);
-    CHECK(!strcmp(buffer.align.name, "vector-a") && !strcmp(((struct inotify_event *)(buffer.bytes+32))->name, "vector-b"));
+    CHECK(single(buffer, 32, IN_CREATE, "vector-a") == wd);
+    CHECK(single(buffer + 32, 32, IN_CREATE, "vector-b") == wd);
     create("partial-vector"); CHECK(readv(fd, vectors, 2) == 32);
-    CHECK(!strcmp(buffer.align.name, "partial-vector"));
+    CHECK(single(buffer, 32, IN_CREATE, "partial-vector") == wd);
     struct iovec *many = calloc(IOV_MAX, sizeof(*many)); CHECK(many);
     create("last-vector");
     CHECK(syscall(SYS_readv, fd, NULL, 0) == 0);
     CHECK(readv(fd, many, IOV_MAX) == 0);
+    CHECK(syscall(SYS_readv, fd, many, (UINT64_C(1)<<32) | IOV_MAX) == 0);
     CHECK(syscall(SYS_readv, fd, many, IOV_MAX + 1) == -1 && errno == EINVAL);
-    many[IOV_MAX - 1] = (struct iovec){buffer.bytes, 32};
-    CHECK(readv(fd, many, IOV_MAX) == 32 && !strcmp(buffer.align.name, "last-vector"));
+    many[IOV_MAX - 1] = (struct iovec){buffer, 32};
+    CHECK(readv(fd, many, IOV_MAX) == 32);
+    CHECK(single(buffer, 32, IN_CREATE, "last-vector") == wd);
     free(many);
     CHECK(!close(fd));
     puts("PASS blocking fork writer, EINTR/SA_RESTART and partial readv"); fflush(stdout);
     fd = inotify_init1(0); CHECK(fd >= 0);
-    CHECK(inotify_add_watch(fd, ".", IN_CREATE) > 0);
-    struct reader readers[2] = {{.fd = fd}, {.fd = fd}};
+    wd = inotify_add_watch(fd, ".", IN_CREATE); CHECK(wd > 0);
+    struct reader readers[2] = {{.fd = fd, .wd = wd}, {.fd = fd, .wd = wd}};
     pthread_t threads[2];
     CHECK(!pthread_create(&threads[0], NULL, read_thread, &readers[0]));
     CHECK(!pthread_create(&threads[1], NULL, read_thread, &readers[1]));
     create("thread-a"); create("thread-b");
     CHECK(!pthread_join(threads[0], NULL) && !pthread_join(threads[1], NULL));
-    CHECK(strcmp(readers[0].name, readers[1].name));
+    CHECK((!strcmp(readers[0].name, "thread-a") && !strcmp(readers[1].name, "thread-b"))
+        || (!strcmp(readers[0].name, "thread-b") && !strcmp(readers[1].name, "thread-a")));
     CHECK(!close(fd));
     puts("PASS concurrent readers consume each event once"); fflush(stdout);
     fd = inotify_init1(IN_NONBLOCK); CHECK(fd >= 0);
@@ -523,7 +563,7 @@ int main(int argc, char **argv) {
     CHECK(!close(barrier[0]) && write(barrier[1], "ab", 2) == 2);
     available = -1;
     CHECK(!ioctl(copy, FIONREAD, &available) && available == 2);
-    CHECK(read(copy, buffer.bytes, 2) == 2 && !memcmp(buffer.bytes, "ab", 2));
+    CHECK(read(copy, buffer, 2) == 2 && !memcmp(buffer, "ab", 2));
     CHECK(!close(barrier[1]));
     CHECK(!close(ordinary) && !close(copy) && !close(fd));
     puts("PASS queued SCM_RIGHTS lifetime, descriptor reuse and unrelated native reads"); fflush(stdout);

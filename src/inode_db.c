@@ -9,6 +9,7 @@
 #include "inode_leaf.h"
 #include "host_open.h"
 #include "host_random.h"
+#include "private_tree.h"
 #include <linux/fs.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -325,9 +326,7 @@ static int read_node(struct md_inode_store *s, sqlite3_stmt *q, struct mdi_node 
     value.acl_mask = (unsigned)sqlite3_column_int(q, 15);
     value.rdev = (dev_t)sqlite3_column_int64(q, 17);
     if (value.source < 0 || value.source >= MDI_SOURCES) r = -EIO;
-    if (!r && value.kind != S_IFDIR && value.kind != S_IFREG && value.kind != S_IFLNK
-            && value.kind != S_IFSOCK && value.kind != S_IFIFO
-            && value.kind != S_IFCHR && value.kind != S_IFBLK) r = -EIO;
+    if (!r && !mdi_backing_kind(value.kind)) r=-EIO;
     sqlite3_int64 names = sqlite3_column_int64(q, 5), children = sqlite3_column_int64(q, 6);
     if (names < 0 || children < 0 || children > INT64_MAX - 2) r = -EIO;
     value.attached = names != 0 || (value.kind==S_IFDIR && !strcmp(value.id,value.parent));
@@ -422,7 +421,10 @@ int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stm
             "AND (uid!=?1 OR gid!=?2 OR mode!=?3)",
         [MDI_RESERVE_FIRST] = "SELECT backing FROM allocation_reserve ORDER BY backing LIMIT 1",
         [MDI_RESERVE_ADD] = "INSERT INTO allocation_reserve(backing) VALUES(?1)",
-        [MDI_RESERVE_TAKE] = "DELETE FROM allocation_reserve WHERE backing=?1"
+        /* Reserve names are store-wide. A live or historical backing in
+         * any scope precludes reuse, even if its own name has disappeared. */
+        [MDI_RESERVE_TAKE] = "DELETE FROM allocation_reserve WHERE backing=?1 AND NOT EXISTS("
+            "SELECT 1 FROM backings WHERE device=?2 AND inode=?3)"
     };
 #undef NODE_COLUMNS
     int result = 0;
@@ -496,11 +498,14 @@ int mdi_node(struct md_inode_store *s,const char *id,struct mdi_node *node) {
     const struct mdi_cache_key key={.query=MDI_NODE,.id=id};
     return select_node(s,&key,node);
 }
-int mdi_descriptor_node(struct md_inode_store *s,const struct stat *st,struct mdi_node *node) {
-    if (S_ISFIFO(st->st_mode)) return mdi_fifo_descriptor(s,st,node);
-    const struct mdi_cache_key key={.query=MDI_FD,.device=st->st_dev,.inode=st->st_ino};
+int mdi_backing_node(struct md_inode_store *s,struct md_fd_identity id,struct mdi_node *node) {
+    const struct mdi_cache_key key={.query=MDI_FD,.device=id.device,.inode=id.inode};
     int r=select_node(s,&key,node);
     return r==-ENOENT ? -EXDEV : r;
+}
+int mdi_descriptor_node(struct md_inode_store *s,const struct stat *st,struct mdi_node *node) {
+    if (S_ISFIFO(st->st_mode)) return mdi_fifo_descriptor(s,st,node);
+    return mdi_backing_node(s,md_fd_identity(st),node);
 }
 int mdi_catalogue_lookup(struct md_inode_store *s,const char *parent,const char *name,struct mdi_node *node) {
     const struct mdi_cache_key key={.query=MDI_LOOKUP,.id=parent,.name=name};
@@ -562,17 +567,18 @@ int mdi_register_object(struct md_inode_store *s,const char *id,mode_t kind,int 
     r=mdi_query_release(q,r);
     return r ? r : mdi_node(s,id,node);
 }
-static int make_unopened(struct md_inode_store *s,const char *id,mode_t mode) {
+static int make_unopened(struct md_inode_store *s,const char *id,mode_t mode,struct stat *st) {
     char stage[33];
     int r=s->recording ? mdi_random_id(stage) : 0;
     if (r) return r;
     if (!s->recording) memcpy(stage,id,33);
     int data=openat(s->objects,stage,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC|O_NOFOLLOW,mode);
     if (data<0) return -errno;
-    r=mdi_sync(s,data);
+    r=fstat(data,st) ? -errno : mdi_sync(s,data);
     if (close(data) && !r) r=-errno;
     /* Preparation has no catalogue identity. Publish only its final name,
      * under the existing watch gate, without synthesizing a guest data open. */
+    if (!r && s->recording) r=md_name_check(s->objects,stage,st);
     if (!r && s->recording) r=mdi_watch_marker(s,"publication-v1.begin");
     if (!r && s->recording) {
         r=(int)md_host_rename(s->objects,stage,s->objects,id,RENAME_NOREPLACE);
@@ -585,7 +591,8 @@ static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_
         const char *target, const char *parent, struct mdi_node *node, int *result_fd,
         mdi_fill fill, const void *context) {
     int unused, *fd=result_fd ? result_fd : &unused;
-    if (!result_fd && flags!=O_PATH) return -EINVAL;
+    mode_t physical=mdi_backing_kind(kind);
+    if (!physical || (!result_fd && flags!=O_PATH)) return -EINVAL;
     uint32_t uid = s->identity ? s->identity->uid.fs : (uint32_t)geteuid();
     uint32_t gid = s->identity ? s->identity->gid.fs : (uint32_t)getegid();
     struct mdi_node p={0};
@@ -608,20 +615,18 @@ static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_
      * only while the store's existing watch-presence gate excludes observers. */
     int reserved=kind==S_IFREG && !(flags&O_PATH) && s->identity && !s->lifetime->temporary && !s->recording;
     if (!reserved && !*id) { int r=mdi_random_id(id); if (r) return r; }
+    struct stat st;
     if (reserved) {
-        *fd=mdi_reserve_file(s,id,flags,native);
+        *fd=mdi_reserve_file(s,id,flags,native,&st);
         if (*fd<0) return *fd;
-    } else if (kind == S_IFREG || kind == S_IFSOCK || kind == S_IFIFO || kind == S_IFCHR || kind == S_IFBLK) {
+    } else if (physical==S_IFREG) {
         if (flags&O_PATH) {
-            int r=make_unopened(s,id,native);
+            int r=make_unopened(s,id,native,&st);
             if (r) return r;
-            if (result_fd) {
-                *fd=openat(s->objects,id,O_PATH|O_CLOEXEC|O_NOFOLLOW);
-                if (*fd<0) return -errno;
-            }
         } else {
-            *fd=openat(s->objects,id,O_CREAT|O_EXCL|flags|O_CLOEXEC|O_NOFOLLOW,native);
+            *fd=openat(s->objects,id,O_CREAT|O_EXCL|flags|O_CLOEXEC,native);
             if (*fd<0) return -errno;
+            if (fstat(*fd,&st)) return -errno;
         }
     } else if (kind == S_IFDIR) {
         if (mkdirat(s->objects, id, native)) return -errno;
@@ -630,11 +635,17 @@ static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_
         int r=fill(*fd,context);
         if (r) return r;
     }
-    struct stat st;
-    int r = fstatat(s->objects, id, &st, AT_SYMLINK_NOFOLLOW) ? -errno : 0;
-    if (!r && *fd >= 0 && !(flags&O_PATH)) r = mdi_sync(s,*fd);
+    int r=0;
+    if (*fd>=0) r=mdi_sync(s,*fd);
     if (!r && !reserved) r = mdi_sync(s,s->objects);
     if (!r) r = checkpoint(s, MD_OBJECT_SYNCED);
+    if (!r && physical!=S_IFREG) {
+        if (fstatat(s->objects,id,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
+        else if ((st.st_mode&S_IFMT)!=physical) r=-ESTALE;
+    } else if (!r && (flags&O_PATH) && result_fd) {
+        *fd=mdi_open_created(s,id,O_PATH,&st);
+        if (*fd<0) return *fd;
+    } else if (!r) r=md_name_check(s->objects,id,&st);
     if (!r) r=mdi_register_object(s,id,kind,s->identity || kind==S_IFIFO || kind==S_IFCHR
         || kind==S_IFBLK ? (int)(mode&07777) : -1,uid,gid,&st,parent,node);
     if (!r && (p.acl_mask&MD_ACL_DEFAULT) && kind!=S_IFLNK) {

@@ -45,7 +45,7 @@ int md_procfs_ownership(struct md_filesystem *,const char *,struct stat *);
  * another filesystem, or negative errno; non-proc metadata stays unchanged. */
 int md_procfs_native_metadata(struct md_filesystem *,int,struct stat *,char *,size_t);
 int md_procfs_content_access(struct md_filesystem *,const char *);
-int md_procfs_task_access(struct md_filesystem *,const char *,const struct stat *,unsigned mode,int effective);
+int md_procfs_task_access(struct md_filesystem *,const char *,const struct stat *,unsigned mode);
 /* Metadata has already been projected to guest ownership exactly once. */
 int md_procfs_open_access(struct md_filesystem *,const char *,const struct stat *,unsigned flags);
 int md_procfs_masked(const char *path);

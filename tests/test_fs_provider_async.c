@@ -1,8 +1,11 @@
 #define _GNU_SOURCE
 #include "fs_mount_internal.h"
 #include "fs_continuation.h"
+#include "exec_prepare.h"
+#include "test_fd_count.h"
 #include "procfs_view.h"
 #include "proc_file.h"
+#include "directory_record.h"
 #include "task_resources.h"
 #include "inode_internal.h"
 #include <assert.h>
@@ -29,6 +32,7 @@ static int ready(struct md_provider_lookup *p) {
 static int complete(struct md_provider_lookup *base) {
     struct lookup *p=(void *)base;
     assert(ready(base) && !p->done); p->done=1; ++calls.completed;
+    if (!strcmp(p->name,"remote-error")) return -EREMOTE;
     if (base->task_input) {
         if (p->input.error) return p->input.error;
         int fd=p->input.descriptor; p->input.descriptor=-1; return fd;
@@ -78,6 +82,50 @@ static void proc_capture_admission(void) {
     md_task_registry_destroy(tasks); md_identity_release(&root);
     puts("PASS proc capture admission: denied native observation requests task context only with guest authority");
 }
+static long proc_page(struct md_proc_file *file,struct md_task_registry *tasks,
+        void *bytes,size_t size,int reject) {
+    struct md_proc_file_io io={0};
+    assert(md_proc_file_io_begin(&io,file,MD_PROC_FILE_GETDENTS,0,0,0,size,NULL)==1);
+    io.tasks=tasks;
+    long result=md_proc_file_io_execute(&io,NULL,NULL,bytes,size,(size_t)getpagesize());
+    if (result>0) assert(!md_proc_file_io_offer(&io));
+    assert(!md_proc_file_io_finish(&io,reject ? -EFAULT : result));
+    return result;
+}
+static void proc_seek(struct md_proc_file *file,int64_t offset) {
+    struct md_proc_file_io io={0};
+    assert(md_proc_file_io_begin(&io,file,MD_PROC_FILE_SEEK,0,offset,SEEK_SET,0,NULL)==1);
+    assert(md_proc_file_io_execute(&io,NULL,NULL,NULL,0,(size_t)getpagesize())==offset);
+    assert(!md_proc_file_io_finish(&io,0));
+}
+static void proc_pages(struct md_proc_file *source,struct md_proc_file *copy,struct md_task_registry *tasks) {
+    char bulk[16384],page[512];
+    long size=proc_page(source,tasks,bulk,sizeof(bulk),0);
+    assert(size>0 && size<=(long)sizeof(bulk) && md_proc_file_position(source)==size);
+    assert(!proc_page(source,tasks,page,sizeof(page),0) && !md_proc_file_position(copy));
+    for (long at=0;at<size;) {
+        struct md_directory_entry entry;
+        assert(md_directory_record_read(bulk+at,(size_t)(size-at),&entry));
+        assert(entry.size<=sizeof(page) && entry.next==at+entry.size);
+        assert(proc_page(copy,tasks,page,entry.size,1)==entry.size);
+        assert(md_proc_file_position(copy)==at);
+        assert(proc_page(copy,tasks,page,entry.size,0)==entry.size);
+        assert(!memcmp(page,bulk+at,entry.size));
+        at=entry.next;
+    }
+    assert(md_proc_file_position(source)==size && md_proc_file_position(copy)==size);
+    const long invalid[]={8,size-8};
+    for (size_t i=0;i<sizeof(invalid)/sizeof(*invalid);++i) {
+        proc_seek(copy,invalid[i]);
+        long result=proc_page(copy,tasks,page,sizeof(page),0);
+        if (result!=-EINVAL) fprintf(stderr,"proc: offset=%ld size=%ld result=%ld\n",invalid[i],size,result);
+        assert(result==-EINVAL && md_proc_file_position(copy)==invalid[i]);
+    }
+    proc_seek(copy,0);
+    assert(proc_page(copy,tasks,page,24,0)==24 && !memcmp(page,bulk,24));
+    proc_seek(copy,size+8);
+    assert(!proc_page(copy,tasks,page,sizeof(page),0));
+}
 static void captured_proc_identity(enum md_proc_file_kind kind,int snapshot) {
     const pid_t number=INT_MAX;
     struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
@@ -104,6 +152,7 @@ static void captured_proc_identity(enum md_proc_file_kind kind,int snapshot) {
         char entries[16384];
         ssize_t size=syscall(SYS_getdents64,fd,entries,sizeof(entries)); assert(size>0);
         assert(md_proc_file_directory_snapshot(file,entries,1)==-EIO);
+        assert(md_proc_file_directory_snapshot(file,entries,(size_t)size-1)==-EIO);
         assert(!md_proc_file_directory_snapshot(file,entries,(size_t)size));
     }
     close(fd);
@@ -114,9 +163,11 @@ static void captured_proc_identity(enum md_proc_file_kind kind,int snapshot) {
     assert(!md_proc_file_retained_stat(file,tasks,1,&st) && st.st_uid==1234 && st.st_ino==inode);
     struct md_control_opener opener={.identity=&before};
     struct md_proc_file *reopened=md_proc_file_reopen(file,&opener,flags,&st); assert(reopened);
+    if (snapshot) proc_pages(file,reopened,tasks);
     md_proc_file_release(file); file=reopened;
     assert(md_proc_file_get_node(file).generation==generation);
     if (directory) {
+        proc_seek(file,0);
         struct md_proc_file_io io={0};
         char entries[16384];
         assert(md_proc_file_io_begin(&io,file,MD_PROC_FILE_GETDENTS,0,0,0,sizeof(entries),NULL)>=0);
@@ -185,14 +236,14 @@ static struct md_fs_result run(struct md_filesystem *fs,const char *path,unsigne
 }
 static unsigned descriptors_for(int fd) {
     struct stat expected; assert(!fstat(fd,&expected));
-    DIR *d=opendir("/proc/self/fd"); assert(d);
+    DIR *d=opendir("/proc/thread-self/fd"); assert(d);
     unsigned count=0;
-    for (struct dirent *e;(e=readdir(d));) {
-        if (e->d_name[0]=='.') continue;
-        struct stat st;
-        if (!fstat(atoi(e->d_name),&st) && md_view_same(&st,&expected)) ++count;
+    for (int current;(current=md_test_fd_next(d))>=0;) {
+        if (current==dirfd(d)) continue;
+        struct stat st; assert(!fstat(current,&st));
+        if (md_view_same(&st,&expected)) ++count;
     }
-    closedir(d); return count;
+    assert(!closedir(d)); return count;
 }
 static struct md_fs_continuation *after_crossing(struct md_fs_context *context,const struct md_fs_request *q) {
     struct md_fs_continuation *pending=NULL;
@@ -251,6 +302,55 @@ static void suspended_mounts(struct md_filesystem *fs,struct md_view_mount *prov
     close(source.fd);
     assert(parent_pinned && source_pinned);
     puts("PASS suspended mount crossings: provider root pin, rename creation, detached source and cancellation");
+}
+static void suspended_exec(struct md_filesystem *fs,const char *path,int cancel) {
+    struct md_fs_context context={.filesystem=fs};
+    struct md_fs_request q={.operation=MD_FS_OPEN_IMAGE,.directory={-1,-1},.path={path,NULL}};
+    struct md_command_recipe recipe={0};
+    struct md_command_images images=MD_COMMAND_IMAGES_EMPTY;
+    struct md_exec_preparation *owner=NULL;
+    struct md_fs_anchor *origin=NULL,*binary=NULL;
+    struct md_exec_image *setid=NULL;
+    struct md_program *proc=NULL;
+    unsigned before=md_test_open_fds(),admitted=calls.admitted;
+    int error=md_fs_command_prepare(&context,&q,&proc,&recipe,&images,&origin,&binary,&setid,&owner);
+    if (error!=MD_OPERATION_PENDING) fprintf(stderr,"exec %s did not suspend: %d\n",path,error);
+    assert(error==MD_OPERATION_PENDING && owner && !md_exec_preparation_ready(owner));
+    if (cancel) md_exec_preparation_destroy(owner);
+    else {
+        calls.ready=1;
+        assert(md_exec_preparation_ready(owner)>0);
+        error=md_fs_command_prepare(&context,&q,&proc,&recipe,&images,&origin,&binary,&setid,&owner);
+        if (error!=-EREMOTE || proc) fprintf(stderr,"exec %s: error=%d proc=%d\n",path,error,!!proc);
+        assert(error==-EREMOTE && !owner);
+    }
+    assert(!proc && !origin && !binary && !setid && !recipe.redirects);
+    assert(images.program<0 && images.loader<0 && images.execfd<0);
+    assert(calls.admitted==admitted+1 && calls.completed+calls.cancelled==calls.admitted);
+    assert(md_test_open_fds()==before);
+}
+static void provider_errors(struct md_filesystem *fs) {
+    static const char script[]="#!/deferred/remote-error\n";
+    int fd=md_inode_open(fs->store,MD_INODE_ROOT,"/script",O_CREAT|O_EXCL|O_WRONLY,0755);
+    assert(fd>=0 && write(fd,script,sizeof(script)-1)==sizeof(script)-1 && !close(fd));
+    suspended_exec(fs,"/script",1);
+    suspended_exec(fs,"/script",0);
+    suspended_exec(fs,"/deferred/remote-error",0);
+
+    struct md_fs_context context={.filesystem=fs};
+    struct md_fs_request q={.operation=MD_FS_STAT,.directory={-1,-1},.path={"/deferred/remote-error",NULL}};
+    struct md_fs_result r;
+    struct md_fs_continuation *pending=NULL;
+    char previous[PATH_MAX]="/proc/self/exe";
+    struct md_fs_output output={.continuation=&pending,.data=previous,.capacity=sizeof(previous)};
+    md_fs_context_execute(&context,&q,&r,&output);
+    assert(r.error==MD_OPERATION_PENDING && pending);
+    struct md_fs_continuation *old=pending;
+    calls.ready=1;
+    md_fs_context_resume(&context,old,&r,&output);
+    assert(!md_fs_continuation_pending(old,&pending,&r));
+    assert(r.error==-EREMOTE && !r.host_path && !r.size && r.fd<0);
+    puts("PASS provider errors: suspended exec, interpreter cancellation and stale path buffer");
 }
 static void continuation_descriptors(struct md_filesystem *fs) {
     int fd=open("/proc/self",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
@@ -312,6 +412,8 @@ void md_test_fs_provider_async(struct md_filesystem *fs) {
     assert(fcntl(fd,F_GETFD)==-1 && errno==EBADF);
     assert(calls.cancelled==2 && calls.completed+calls.cancelled==calls.admitted);
     suspended_mounts(fs,provider,root);
+    calls.capture=0;
+    provider_errors(fs);
     md_provider_tree_release(tree);
     puts("PASS asynchronous path walk: exact-stage resume, symlinks, errors, cancellation and unrelated progress");
     puts("PASS task-affine lookup: metadata receipt, chained suspension, captured FD cancellation and exact ownership");

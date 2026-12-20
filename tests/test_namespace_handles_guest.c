@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
+#include "socket_abi.h"
+#include "test_directory_entries.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
@@ -49,7 +50,7 @@ static void directory_handles(void) {
     assert(!lseek(copy,0,SEEK_SET)); close(copy);
     DIR *dir=fdopendir(fd); assert(dir);
     unsigned seen=0, count=0; ino_t inodes[10];
-    for (struct dirent *e;(e=readdir(dir));) {
+    for (struct dirent *e;(e=md_test_directory_next(dir));) {
         assert(count<10);
         for (unsigned i=0;i<count;++i) assert(inodes[i]!=e->d_ino);
         inodes[count]=e->d_ino;
@@ -63,7 +64,7 @@ static void directory_handles(void) {
         assert(ioctl(ns,NS_GET_NSTYPE)>0); close(ns);
     }
     assert(count==10 && seen==255);
-    rewinddir(dir); assert(readdir(dir)); closedir(dir);
+    rewinddir(dir); assert(md_test_directory_next(dir) && !closedir(dir));
     int saved=open(".",O_RDONLY|O_DIRECTORY); assert(saved>=0);
     assert(!chdir("/proc/self/ns"));
     fd=open("user",O_RDONLY|O_CLOEXEC); assert(fd>=0 && ioctl(fd,NS_GET_NSTYPE)==CLONE_NEWUSER); close(fd);
@@ -98,7 +99,7 @@ static void process_directory(void) {
     DIR *dir=fdopendir(fd); assert(dir);
     unsigned seen=0; int native=0;
     const char *names[]={"uid_map","gid_map","setgroups","cgroup"};
-    for (struct dirent *e;(e=readdir(dir));) {
+    for (struct dirent *e;(e=md_test_directory_next(dir));) {
         native+=!strcmp(e->d_name,"status");
         for (unsigned i=0;i<sizeof(names)/sizeof(*names);++i) if (!strcmp(e->d_name,names[i])) {
             assert(!(seen&(1U<<i)) && e->d_type==DT_REG); seen|=1U<<i;
@@ -117,11 +118,11 @@ static void process_directory(void) {
     assert(seen==15 && native==1);
     rewinddir(dir);
     assert(syscall(SYS_getdents64,fd,bytes,(1UL<<32)|1)<0 && errno==EINVAL);
-    assert(!lseek(fd,0,SEEK_CUR) && readdir(dir));
+    assert(!lseek(fd,0,SEEK_CUR) && md_test_directory_next(dir));
     int saved=open(".",O_RDONLY|O_DIRECTORY); assert(saved>=0);
     assert(!fchdir(fd));
     int file=open("uid_map",O_RDONLY); assert(file>=0); close(file);
-    assert(!fchdir(saved)); close(saved); closedir(dir);
+    assert(!fchdir(saved) && !close(saved) && !closedir(dir));
     puts("PASS proc process directory: native entries, map discovery, identity, relative opens and fault-safe shared cursor");
 }
 static void controller_catalogue(void) {
@@ -137,7 +138,7 @@ static void controller_catalogue(void) {
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
     DIR *dir=opendir("/proc"); assert(dir);
     unsigned seen=0;
-    for (struct dirent *e;(e=readdir(dir));) if (!strcmp(e->d_name,"cgroups")) {
+    for (struct dirent *e;(e=md_test_directory_next(dir));) if (!strcmp(e->d_name,"cgroups")) {
         assert(e->d_ino==controllers.st_ino && e->d_type==DT_REG && !seen);
         int fd=openat(dirfd(dir),e->d_name,O_RDONLY|O_CLOEXEC); assert(fd>=0);
         struct stat st; assert(!fstat(fd,&st));
@@ -150,8 +151,7 @@ static void controller_catalogue(void) {
         assert(strstr(text,"#subsys_name\t") && strstr(text,"\npids\t"));
         close(fd); ++seen;
     }
-    assert(seen==1);
-    closedir(dir);
+    assert(seen==1 && !closedir(dir));
 }
 static void retained_proc(void) {
     int parent=open("/proc/self/stat",O_RDONLY|O_CLOEXEC); assert(parent>=0);
@@ -708,6 +708,44 @@ static void raw_device_binding(int family) {
     assert(!getsockopt(fd,SOL_SOCKET,SO_BINDTODEVICE,name,&size) && !size);
     close(copy); close(fd);
 }
+static void network_argument_widths(int route) {
+    const unsigned long high=1UL<<32;
+    int pair[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    int enabled=1,domain=-1,available=-1;
+    socklen_t size=sizeof(domain);
+    long denied=syscall(SYS_setsockopt,high|pair[0],high|SOL_SOCKET,high|SO_PASSCRED,
+        &enabled,high|sizeof(enabled));
+    int refusal=errno;
+    int monitor=syscall(SYS_socket,high|AF_NETLINK,high|SOCK_DGRAM|SOCK_CLOEXEC,high|NETLINK_KOBJECT_UEVENT);
+    long get=syscall(SYS_getsockopt,high|route,high|SOL_SOCKET,high|SO_DOMAIN,&domain,&size);
+    long set=syscall(SYS_setsockopt,route,high|SOL_NETLINK,high|NETLINK_PKTINFO,&enabled,high|sizeof(enabled));
+    long query=syscall(SYS_ioctl,route,high|FIONREAD,&available);
+    if (denied!=-1 || refusal!=EOPNOTSUPP || monitor<0 || get || set || query)
+        fprintf(stderr,"network widths: offline=%ld/%d monitor=%d get=%ld set=%ld ioctl=%ld\n",
+            denied,refusal,monitor,get,set,query);
+    assert(denied==-1 && refusal==EOPNOTSUPP);
+    struct sockaddr_un unnamed={.sun_family=AF_UNIX};
+    assert(syscall(SYS_sendto,pair[0],"x",1,0,&unnamed,high)==1);
+    char byte;
+    assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==1 && byte=='x');
+    assert(monitor>=0 && fcntl(monitor,F_GETFD)==FD_CLOEXEC);
+    assert(!get && domain==AF_NETLINK && size==sizeof(domain));
+    assert(!query && !available && !set);
+    int info=0; size=sizeof(info);
+    assert(!getsockopt(route,SOL_NETLINK,NETLINK_PKTINFO,&info,&size) && info==1);
+    info=0;
+    assert(!setsockopt(route,SOL_NETLINK,NETLINK_PKTINFO,&info,sizeof(info)));
+    int protocol=0; size=sizeof(protocol);
+    assert(!getsockopt(monitor,SOL_SOCKET,SO_PROTOCOL,&protocol,&size) && protocol==NETLINK_KOBJECT_UEVENT);
+    /* A rejected length must not trigger a guest memory access. */
+    const void *fault=(const void *)1;
+    assert(syscall(SYS_bind,monitor,fault,sizeof(struct sockaddr_storage)+1)<0 && errno==EINVAL);
+    assert(syscall(SYS_connect,route,fault,UINT32_MAX)<0 && errno==EINVAL);
+    assert(syscall(SYS_setsockopt,route,SOL_NETLINK,NETLINK_PKTINFO,fault,UINT32_MAX)<0 && errno==EINVAL);
+    struct sockaddr_nl address={.nl_family=AF_NETLINK};
+    assert(!syscall(SYS_bind,monitor,&address,high|sizeof(address)));
+    assert(!close(monitor) && !close(pair[0]) && !close(pair[1]));
+}
 static void offline_network(void) {
     int host=open("/proc/self/ns/net",O_RDONLY|O_CLOEXEC); assert(host>=0);
     struct stat before,after; assert(!fstat(host,&before));
@@ -719,6 +757,7 @@ static void offline_network(void) {
     assert(!stat("/proc/self/ns/net",&after) && before.st_ino!=after.st_ino);
     assert(socket(AF_INET,SOCK_STREAM,0)<0 && errno==EPROTONOSUPPORT);
     int route=socket(AF_NETLINK,SOCK_RAW|SOCK_CLOEXEC,NETLINK_ROUTE); assert(route>=0);
+    network_argument_widths(route);
     netlink_option_buffers(route);
     socklen_t short_option=1;
     int option=-1;
@@ -793,13 +832,19 @@ static void offline_network(void) {
     struct { struct nlmsghdr header; struct ifinfomsg link; } up={
         .header={.nlmsg_len=sizeof(up),.nlmsg_type=RTM_NEWLINK,.nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK},
         .link={.ifi_index=1,.ifi_flags=IFF_UP,.ifi_change=IFF_UP}};
-    assert(sendto(route,&up,sizeof(up),0,(void *)&padded,sizeof(padded))==sizeof(up));
+    const unsigned long high=1UL<<32;
+    assert(syscall(SYS_sendto,route,&up,sizeof(up),high,&padded,high|sizeof(padded))==sizeof(up));
     struct { struct nlmsghdr header; struct nlmsgerr result; } ack;
     assert(recv(route,&ack,sizeof(ack),0)==sizeof(ack) && !ack.result.error);
     struct iovec empty[2]={0};
+    assert(syscall(SYS_writev,route,NULL,1025UL)==-1 && errno==EINVAL);
+    assert(syscall(SYS_writev,route,empty,UINT64_C(0x100000002))==0);
+    struct md_msghdr oversized={.msg_iov=empty,.msg_iovlen=UINT64_C(0x100000002)};
+    assert(syscall(SYS_sendmsg,route,&oversized,0)==-1 && errno==EMSGSIZE);
     assert(!read(monitor,packet,0));
     assert(!syscall(SYS_readv,monitor,NULL,0));
     assert(!readv(monitor,empty,2));
+    assert(!syscall(SYS_readv,monitor,empty,UINT64_C(0x100000002)));
     assert(syscall(SYS_readv,monitor,NULL,1025)<0 && errno==EINVAL);
     assert(recv(monitor,packet,1,MSG_PEEK)==1);
     const size_t capacities[]={CMSG_SPACE(sizeof(struct nl_pktinfo)),CMSG_SPACE(sizeof(struct nl_pktinfo)),0,8,16,19,CMSG_SPACE(sizeof(struct nl_pktinfo))};
@@ -867,6 +912,8 @@ static void offline_network(void) {
     int control=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0); assert(control>=0);
     struct ifreq interface={0}; memcpy(interface.ifr_name,"lo",3);
     assert(!ioctl(control,SIOCGIFINDEX,&interface) && interface.ifr_ifindex==1);
+    interface.ifr_ifindex=0;
+    assert(!syscall(SYS_ioctl,control,(1UL<<32)|SIOCGIFINDEX,&interface) && interface.ifr_ifindex==1);
     memcpy(interface.ifr_name,"wlan0",6);
     assert(ioctl(control,SIOCGIFINDEX,&interface)<0 && errno==ENODEV); close(control);
     int local[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,local));

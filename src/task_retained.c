@@ -262,7 +262,9 @@ int md_task_retained_event(struct md_task_retained *r,pid_t pid,int status) {
             r->error=error;
         } else {
             if (r->stage==BIRTH) {
-                if (event!=PTRACE_EVENT_STOP || WSTOPSIG(status)!=SIGTRAP) return -EAGAIN;
+                if (event!=PTRACE_EVENT_STOP) return -EAGAIN;
+                int ready=md_task_private_stop(r->parent.trace,pid,WSTOPSIG(status));
+                if (ready!=MD_TASK_BIRTH_READY) return ready;
             } else if (event!=PTRACE_EVENT_SECCOMP && event!=MD_TASK_CHECKPOINT_EVENT) return -EAGAIN;
             r->error=actor_event(r,event);
         }

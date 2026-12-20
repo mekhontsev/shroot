@@ -70,13 +70,13 @@ static int notification_copy_mode(enum mode mode) {
     return mode == NOTIFICATION_COPY || mode == FILTER_RACE || notification_signal_mode(mode);
 }
 static void cleanup(void) {
-    if (!group) return;
-    kill(-group, SIGKILL);
-    for (unsigned i = 0; i < member_count; ++i) if (members[i]) kill(members[i], SIGKILL);
+    if (!member_count) return;
+    if (group > 0) kill(-group, SIGKILL);
+    for (unsigned i = 0; i < member_count; ++i) kill(members[i], SIGKILL);
     /* EVENT_WAIT: reap owned tracees after cancellation; the runner's outer
      * deadline bounds a kernel wait that cannot complete. */
     while (waitpid(-1, NULL, __WALL) > 0 || errno == EINTR) { }
-    group = 0;
+    group = 0; member_count = 0;
 }
 static void failed(const char *expression, unsigned line) {
     fprintf(stderr, "FAIL %s line=%u: %s errno=%d\n", stage, line, expression, errno);
@@ -85,17 +85,22 @@ static void failed(const char *expression, unsigned line) {
 }
 #define CHECK(x) do { if (!(x)) failed(#x, __LINE__); } while (0)
 static void member(pid_t pid) {
+    CHECK(pid > 0);
     for (unsigned i = 0; i < member_count; ++i) if (members[i] == pid) return;
     CHECK(member_count < sizeof(members) / sizeof(*members));
     members[member_count++] = pid;
 }
-static void forget(pid_t pid) {
-    for (unsigned i = 0; i < member_count; ++i) if (members[i] == pid) { members[i] = 0; return; }
-    CHECK(0);
-}
-static int living(void) {
-    for (unsigned i = 0; i < member_count; ++i) if (members[i]) return 1;
-    return 0;
+static pid_t trace_wait(int *status) {
+    pid_t pid;
+    do { pid = waitpid(-1, status, __WALL | WNOHANG); } while (pid < 0 && errno == EINTR);
+    if (pid > 0 && (WIFEXITED(*status) || WIFSIGNALED(*status))) {
+        if (group == pid) group = 0;
+        unsigned i = 0;
+        while (i < member_count && members[i] != pid) ++i;
+        CHECK(i < member_count);
+        members[i] = members[--member_count];
+    }
+    return pid;
 }
 static void ready(int fd) {
     /* EVENT_WAIT: explicit fixture IPC readiness; expiry fails, never settles. */
@@ -108,9 +113,9 @@ static void drain_signals(void) {
 }
 static pid_t trace_event(int *status, int64_t deadline) {
     for (;;) {
-        pid_t pid = waitpid(-1, status, __WALL | WNOHANG);
+        pid_t pid = trace_wait(status);
         if (pid > 0) return pid;
-        CHECK(pid == 0 || errno == EINTR);
+        CHECK(pid == 0);
         /* EVENT_WAIT: SIGCHLD announces ptrace stop/exit. No timed state poll. */
         CHECK(md_event_wait_fd(signal_fd, POLLIN, deadline) >= 0);
         drain_signals();
@@ -636,9 +641,10 @@ static void notification(int listener, struct counts *counts, enum mode mode, pi
 static void second_tracer(pid_t target) {
     pid_t child = fork(); CHECK(child >= 0);
     if (!child) {
-        group = 0; errno = 0;
+        group = 0; member_count = 0; errno = 0;
         _exit(ptrace(PTRACE_SEIZE, target, 0, 0) == -1 && errno == EPERM ? 0 : 94);
     }
+    member(child);
     int status;
     CHECK(trace_event(&status, md_event_now() + 5000000000LL) == child);
     CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
@@ -681,9 +687,8 @@ static void run(enum mode mode, const char *name) {
     int listener = take_listener(channel[0]);
     struct counts counts = {0};
     int64_t deadline = md_event_now() + 10000000000LL;
-    while (living()) {
-        pid_t pid = waitpid(-1, &status, __WALL | WNOHANG);
-        if (pid < 0 && errno == EINTR) continue;
+    while (member_count) {
+        pid_t pid = trace_wait(&status);
         CHECK(pid >= 0);
         if (!pid) {
             struct pollfd events[] = {{signal_fd, POLLIN, 0}, {listener, POLLIN, 0}};
@@ -700,7 +705,7 @@ static void run(enum mode mode, const char *name) {
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
             if (mode == KILL_CONTROL) CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS);
             else CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
-            forget(pid); counts.exits++; continue;
+            counts.exits++; continue;
         }
         CHECK(WIFSTOPPED(status)); member(pid);
         unsigned event = (unsigned)status >> 16;
@@ -771,7 +776,7 @@ static void run(enum mode mode, const char *name) {
         else if (!event && signal == SIGCHLD) resume(pid, SIGCHLD);
         else CHECK(0);
     }
-    close(retained); if (listener >= 0) close(listener); group = 0;
+    close(retained); if (listener >= 0) close(listener);
     if (mode == FILTER_RACE) { close(control_pipe[1]); close(ack_pipe[0]); }
     printf("COUNTS %s: trace=%u notifications=%u guestSIGSYS=%u fork=%u exec=%u exits=%u copies=%u faults=%u entries=%u returns=%u async=%u fds=%u cancelled=%u\n",
         name, counts.trace, counts.notifications, counts.signals, counts.forks, counts.execs, counts.exits,

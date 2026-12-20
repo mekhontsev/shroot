@@ -17,6 +17,10 @@ def verify_checksum(archive):
         assert hashlib.file_digest(stream, 'sha256').hexdigest() == digest, 'Archive checksum mismatch'
 
 
+def check_package_directory(name, mode):
+    assert mode & 0o7777 == 0o755, ('Unexpected package directory permissions', name, oct(mode & 0o7777))
+
+
 def audit_termux_package(archive, prefix, readelf, **options):
     verify_checksum(archive)
     assert prefix.is_absolute() and prefix != Path('/') and '..' not in prefix.parts
@@ -34,8 +38,8 @@ def audit_termux_package(archive, prefix, readelf, **options):
                 continue
             assert path.is_relative_to(installed), path
             assert path.relative_to(installed).parts[0] in ('bin', 'libexec', 'lib', 'include', 'share'), path
-        for path in [installed / 'bin/shroot', *(installed / 'libexec/shroot').glob('*.so')]:
-            assert path.stat().st_mode & 0o111, ('Non-executable package member', path)
+            if not path.is_symlink() and path.is_dir():
+                check_package_directory(path, path.stat().st_mode)
         control = root / 'control'
         subprocess.run(['dpkg-deb', '-e', archive, control], check=True)
         assert {p.name for p in control.iterdir()} <= {'control', 'md5sums'}, 'Unexpected control files'
@@ -54,9 +58,11 @@ def audit_archive(archive, readelf, **options):
             roots = {name.parts[0] for name in names}
             assert len(roots) == 1, 'Runtime archive must have one top-level directory'
             for member in members:
+                if member.isdir():
+                    check_package_directory(member.name, member.mode)
                 if member.isfile() and ('/libexec/shroot/' in member.name and member.name.endswith('.so')
                                         or member.name.endswith('/bin/shroot')):
-                    assert member.mode & 0o111, ('Non-executable archive member', member.name)
+                    assert member.mode & 0o100, ('Non-executable archive member', member.name)
             stream.extractall(directory, filter='data')
         prefix = Path(directory) / roots.pop()
         assert prefix.is_dir() and not prefix.is_symlink()

@@ -37,6 +37,7 @@
 #include "supervisor_notifications.h"
 #include "supervisor_proc.h"
 #include "supervisor_readiness.h"
+#include "supervisor_robust.h"
 #include "supervisor_seccomp.h"
 #include "supervisor_signals.h"
 #include "supervisor_task.h"
@@ -86,8 +87,16 @@ static void signal_mask_record(struct thread *t,uint64_t mask) {
 uid_t process_signal_uid(struct thread *observer,pid_t sender,uid_t fallback) {
     /* PTRACE_SETSIGINFO may supply an arbitrary sender UID. Only the actual
      * executor credential is a kernel identity needing guest substitution. */
-    const struct md_identity *identity=fallback==native_uid ? proc_owner(sender).identity : NULL;
-    return md_identity_visible_id(&observer->identity,0,identity ? identity->uid.real : fallback);
+    if (fallback==native_uid) {
+        const struct thread *live=find_thread(sender);
+        if (live && live->born) fallback=live->identity.uid.real;
+        else {
+            struct md_task_retired_view retired=md_task_registry_retired(tasks,sender);
+            if (retired.identity) fallback=retired.identity->uid.real;
+            else if (retired.sender) fallback=retired.sender->uid;
+        }
+    }
+    return md_identity_visible_id(&observer->identity,0,fallback);
 }
 
 void signal_origin_capture(void *context,const siginfo_t *info,struct md_signal_origin *out) {
@@ -201,7 +210,7 @@ static int signal_resident_interrupt(struct thread *t) {
     return 0;
 }
 
-int signal_identity_allowed(const struct thread *from,const struct md_identity *identity,pid_t group,int signal) {
+static int signal_identity_allowed(const struct thread *from,const struct md_identity *identity,pid_t group,int signal) {
     return from->tgid==group || from->identity.uid.real==identity->uid.real
         || from->identity.uid.real==identity->uid.saved
         || from->identity.uid.effective==identity->uid.real
@@ -282,8 +291,8 @@ int signal_retain_stopped(struct thread *t,const siginfo_t *info) {
     return tracee_stop_valid(t,retained,"retain-signal") ? retained : -ESRCH;
 }
 
-static void signal_deliver(pid_t pid,int sig,int restored,struct md_task_signal_stop *stop) {
-    struct thread *t=thread(pid);
+static void signal_deliver(struct thread *t,int sig,int restored,struct md_task_signal_stop *stop) {
+    pid_t pid=t->pid;
     struct md_task_signal_stop local;
     if (!stop) { md_task_signal_stop_init(&local,native_trace); stop=&local; }
     if (signal_logical_receive(t,sig,stop)) return;
@@ -336,12 +345,14 @@ static void signal_deliver(pid_t pid,int sig,int restored,struct md_task_signal_
 void deliver_signal(pid_t pid,int sig,int restored,struct md_task_signal_stop *stop) {
     struct md_task_signal_stop local;
     if (!stop) { md_task_signal_stop_init(&local,native_trace); stop=&local; }
-    if (!signal_debugger_admit(thread(pid),sig,stop)) signal_deliver(pid,sig,restored,stop);
+    struct thread *t=find_thread(pid);
+    if (t && !signal_debugger_admit(t,sig,stop)) signal_deliver(t,sig,restored,stop);
 }
 
 void resume_signal(pid_t pid,int sig,const struct md_signal_origin *origin,int delivery_stop) {
     /* Debugger release has already passed ordinary signal admission. */
-    struct thread *t=thread(pid);
+    struct thread *t=find_thread(pid);
+    if (!t) return;
     struct task_action *owner=task_remote_action(t);
     if (owner) {
         /* Explicit debugger commands wait at admission. Only tracer exit
@@ -363,7 +374,7 @@ void resume_signal(pid_t pid,int sig,const struct md_signal_origin *origin,int d
     if (debugger_resume_entry(t,sig)) return;
     if (!delivery_stop) { resume(pid,sig); return; }
     if (origin && origin->valid) t->signals.origin=*origin;
-    signal_deliver(pid,sig,1,NULL);
+    signal_deliver(t,sig,1,NULL);
     t->signals.origin.valid=0;
 }
 
@@ -429,21 +440,88 @@ int signal_logical_enqueue(struct thread *to,enum md_signal_scope scope,const si
     return 0;
 }
 
-long signal_logical_send(struct thread *from,const struct seccomp_data *call,const siginfo_t *supplied) {
-    long nr=call->nr;
-    int directed=nr==SYS_tgkill || nr==SYS_tkill || nr==SYS_rt_tgsigqueueinfo;
-    int index=nr==SYS_tgkill || nr==SYS_rt_tgsigqueueinfo;
-    pid_t pid=native_pid(from,(pid_t)call->args[index]);
+static int child_send_defer(struct thread *t,const struct seccomp_data *call,
+        const struct user_pt_regs *regs,pid_t group) {
+    if (retained_child_send_begin(t,group)) return 0;
+    execution_retain(t,call,regs);
+    return 1;
+}
+
+/* Resolve each positive guest number once. A retired recipient has no live
+ * thread, but its credentials still govern native delivery until reaping. */
+static int signal_target(struct thread *from,struct seccomp_data *native,int paired,struct thread **target) {
+    pid_t tid=(pid_t)native->args[paired],pid=native_pid(from,tid);
+    if (!pid) return -ESRCH;
     struct thread *to=find_thread(pid);
-    if (!to || !to->born || !to->signals.host) return -ESRCH;
-    if (index && to->tgid!=native_pid(from,(pid_t)call->args[0])) return -ESRCH;
-    if (!signal_allowed(from,to,SIGSYS)) return -EPERM;
-    if (supplied && (supplied->si_code>=0 || supplied->si_code==SI_TKILL) && pid!=from->pid) return -EPERM;
-    if (init_signal_suppressed(from,to,SIGSYS)) return 0;
-    siginfo_t info=supplied ? *supplied : (siginfo_t){.si_signo=SIGSYS,.si_code=directed ? SI_TKILL : SI_USER};
-    if (!supplied) { info.si_pid=from->tgid; info.si_uid=native_uid; }
+    if (paired) {
+        pid_t group=(pid_t)native->args[0];
+        group=group==tid ? pid : native_pid(from,group);
+        if (!group || (to && to->tgid!=group)) return -ESRCH;
+        native->args[0]=group;
+    }
+    native->args[paired]=pid;
+    *target=to;
+    int signal=(int)native->args[paired+1];
+    if (to && !to->born) return -ESRCH;
+    const struct md_identity *identity=to ? &to->identity : md_task_registry_retired(tasks,pid).identity;
+    if (!identity) return -ESRCH;
+    if (signal<0 || signal>=NSIG) return -EINVAL;
+    return signal_identity_allowed(from,identity,to ? to->tgid : pid,signal) ? 0 : -EPERM;
+}
+
+int signal_send_begin(struct thread *from,const struct seccomp_data *call,
+        struct user_pt_regs *r,struct seccomp_data *native) {
+    int nr=call->nr;
+    if (nr==SYS_pidfd_send_signal || (nr==SYS_kill && (pid_t)call->args[0]<=0)) {
+        if ((int)call->args[1]==SIGCHLD && child_send_defer(from,call,r,-1)) return 1;
+        execution_begin(from,call,r,nr==SYS_kill ? "pid-group-signal-mask" : "pidfd-signal-mask");
+        return 1;
+    }
+    int paired=nr==SYS_tgkill || nr==SYS_rt_tgsigqueueinfo;
+    int queued=nr==SYS_rt_sigqueueinfo || nr==SYS_rt_tgsigqueueinfo;
+    if ((pid_t)call->args[0]<=0 || (paired && (pid_t)call->args[1]<=0)) {
+        /* No recipient is addressable. Let the kernel check queued payloads
+         * before rejecting the numbers, including a possible EFAULT. */
+        if (queued) native_continue(from);
+        else return_value(from,r,-EINVAL);
+        return 1;
+    }
+    int signal=(int)call->args[paired+1];
+    struct thread *to=NULL;
+    int error=signal_target(from,native,paired,&to);
+    int logical=!error && to && to->signals.host && signal==SIGSYS;
+    int suppressed=!error && to && init_signal_suppressed(from,to,signal);
+    if (queued && (error || logical || suppressed)) {
+        from->signals.queue_error=error;
+        execution_begin(from,call,r,"signal-queue-mask");
+        return 1;
+    }
+    if (error || suppressed) { return_value(from,r,error); return 1; }
+    if (to && signal==SIGCHLD && child_send_defer(from,call,r,to->tgid)) return 1;
+    if (!logical) return 0;
+    int directed=nr!=SYS_kill;
+    siginfo_t info={.si_signo=SIGSYS,.si_code=directed ? SI_TKILL : SI_USER};
+    info.si_pid=from->tgid; info.si_uid=native_uid;
+    return_value(from,r,signal_logical_enqueue(to,directed ? MD_SIGNAL_PRIVATE : MD_SIGNAL_SHARED,&info));
+    return 1;
+}
+
+static long signal_queue_finish(struct thread *from,const struct seccomp_data *call,const siginfo_t *supplied) {
+    int paired=call->nr==SYS_rt_tgsigqueueinfo;
+    if ((supplied->si_code>=0 || supplied->si_code==SI_TKILL)
+            && (pid_t)call->args[paired]!=process_self(from,SYS_gettid)) return -EPERM;
+    /* A rejected send may fault while reading siginfo, but never becomes
+     * deliverable. Only a logical send needs fresh authority after capture. */
+    if (from->signals.queue_error) return from->signals.queue_error;
+    if ((int)call->args[paired+1]!=SIGSYS) return 0;
+    struct seccomp_data native=*call;
+    struct thread *to=NULL;
+    int error=signal_target(from,&native,paired,&to);
+    if (error) return error;
+    if (!to || !to->signals.host) return -ESRCH;
+    siginfo_t info=*supplied;
     info.si_signo=SIGSYS;
-    return signal_logical_enqueue(to,directed ? MD_SIGNAL_PRIVATE : MD_SIGNAL_SHARED,&info);
+    return signal_logical_enqueue(to,paired ? MD_SIGNAL_PRIVATE : MD_SIGNAL_SHARED,&info);
 }
 
 long signal_process_next(struct thread *from,pid_t selector,int signal,pid_t after) {
@@ -784,8 +862,9 @@ static void signal_control_finish(struct thread *t,int ready) {
         CHECK(!md_buffer_release(&t->signals.frame.scratch));
         owner->control.operation.scratch=NULL; owner->control.operation.peer=0; owner->control.operation.capacity=0;
         CHECK(!md_resource_order_complete(&t->signals.frame.memory));
-        signal_control_finish(t,owner->resident ? md_signal_operation_continue(&owner->control.operation)
-            : md_task_signal_control_continue(&owner->control));
+        int interrupted=task_stop_pending(t);
+        signal_control_finish(t,owner->resident ? md_signal_operation_start_wait(&owner->control.operation,interrupted)
+            : md_task_signal_start_wait(&owner->control,interrupted));
         return;
     }
     if (ready==MD_SIGNAL_WAIT_ACQUIRE) {
@@ -912,7 +991,7 @@ void signal_control_progress(struct thread *t) {
              * kernel must select that new action at the retained delivery stop. */
             int signal=owner->signal;
             signal_control_discard(t); t->phase=IDLE;
-            signal_deliver(t->pid,signal,1,NULL); return;
+            signal_deliver(t,signal,1,NULL); return;
         }
         t->phase=SIGNAL_ENTRY;
         if (wrapped) {
@@ -967,35 +1046,24 @@ void signal_control_progress(struct thread *t) {
         } else t->kernel_stopped=0;
         return;
     }
+    struct md_buffer_span span; CHECK(!md_buffer_span(&turn->scratch,&span));
+    uintptr_t peer=md_memory_buffer_address(t->memory,&turn->scratch);
     if (owner->resident) {
-        struct md_buffer_span span; CHECK(!md_buffer_span(&turn->scratch,&span));
         signal_control_finish(t,md_signal_operation_begin(&owner->control.operation,&t->execution.request,
             t->signals.actions,t->signals.pending,&t->signals.host_blocked,signal_wait_info,t,
-            span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size));
+            span.data,peer,span.size));
         return;
     }
     int boundary=md_task_checkpoint_suspend(&checkpoints,t->pid);
     if (boundary<0) { signal_control_finish(t,boundary); return; }
     CHECK(!boundary); owner->checkpoint_suspended=1;
-    struct md_buffer_span span; CHECK(!md_buffer_span(&turn->scratch,&span));
     int ready=owner->forced.si_signo
         ? md_task_signal_default_begin(&owner->control,native_trace,t->pid,&t->execution.registers,
             abi.task_call,abi.task_return,t->signals.actions,&t->signals.host_blocked,&owner->action,
-            span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size)
-        : t->execution.request.nr==SYS_signalfd4 || t->execution.request.nr==SYS_read || t->execution.request.nr==SYS_readv
-        ? md_task_signal_descriptor_begin(&owner->control,native_trace,t->pid,&t->execution.registers,
-            &t->execution.request,
-            abi.task_call,abi.task_return,t->signals.pending,&t->signals.host_blocked,
-            signal_wait_info,t,span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size)
-        : t->execution.request.nr==SYS_rt_sigtimedwait
-        ? md_task_signal_wait_begin(&owner->control,native_trace,t->pid,&t->execution.registers,
-            &t->execution.request,
-            abi.task_call,abi.task_return,t->signals.pending,&t->signals.host_blocked,
-            signal_wait_info,t,span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size)
+            span.data,peer,span.size)
         : md_task_signal_control_begin(&owner->control,native_trace,t->pid,&t->execution.registers,
-            &t->execution.request,
-            abi.task_call,abi.task_return,t->signals.actions,&t->signals.host_blocked,
-            span.data,md_memory_buffer_address(t->memory,&turn->scratch),span.size);
+            &t->execution.request,abi.task_call,abi.task_return,t->signals.actions,t->signals.pending,
+            &t->signals.host_blocked,signal_wait_info,t,span.data,peer,span.size);
     signal_control_finish(t,ready);
 }
 
@@ -1317,12 +1385,10 @@ void signals_buffer_control(struct thread *t,const struct supervisor_control_req
     }
     case MD_BUFFER_SIGNAL_SEND: {
         const struct seccomp_data *call=&t->execution.request;
-        int index=call->nr==SYS_rt_tgsigqueueinfo;
         if (t->phase!=DISPATCHING || control->args[0] || control->args[1] || !t->fs.buffer.pool
-                || (call->nr!=SYS_rt_sigqueueinfo && call->nr!=SYS_rt_tgsigqueueinfo)
-                || (int)call->args[index+1]!=SIGSYS) break;
+                || (call->nr!=SYS_rt_sigqueueinfo && call->nr!=SYS_rt_tgsigqueueinfo)) break;
         struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
-        result=signal_logical_send(t,call,span.data);
+        result=signal_queue_finish(t,call,span.data);
         break;
     }
     case MD_BUFFER_SIGNAL_ENABLE: {
@@ -1405,7 +1471,7 @@ void signals_event(struct thread *t,pid_t pid,int sig,struct md_task_signal_stop
                 }
             }
             if (i == 64 || denials[i].count > 4) {
-                signal_deliver(pid,sig,restored_signal,signal_stop); return;
+                signal_deliver(t,sig,restored_signal,signal_stop); return;
             }
         }
         SUPERVISOR_SIGNAL_TRACE("PROBE signal pid=%d signal=%d code=%d pc=%#llx nr=%llu phase=%d adapted=%d address=%p\n",
@@ -1420,5 +1486,5 @@ void signals_event(struct thread *t,pid_t pid,int sig,struct md_task_signal_stop
         if (sig == SIGSYS)
             SUPERVISOR_SIGNAL_TRACE("PROBE application SIGSYS syscall=%d cookie=%d call=%p\n", info.si_syscall, info.si_errno, info.si_call_addr);
     }
-    signal_deliver(pid,sig,restored_signal,signal_stop);
+    signal_deliver(t,sig,restored_signal,signal_stop);
 }

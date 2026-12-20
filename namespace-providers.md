@@ -55,9 +55,11 @@ Exclusive ADD applies the kernel's source-wakeup policy; invalid event masks and
 MOD of an exclusive interest return `EINVAL`, and DEL permits a fresh ADD.
 For layered TCP/FIFO readiness, `control_subscription` owns an independent kernel
 registration on a cold-captured original descriptor, not on the internal epoll
-transport. It retains no data FD and revalidates the provider after each wake;
-TCP handshake completion has a separate notification gate. Ordinary interests
-and native queues do not allocate this subscription or capture an extra FD.
+transport. It retains no data FD and revalidates the provider after each wake.
+FIFO poll callers can share a wake source, but each epoll interest maintains
+its own edge history across delivery faults and retries. TCP handshake
+completion has a separate notification gate. Native queues do not allocate
+this subscription or capture an extra FD.
 Task-affine sources use the same flag validation and registration lifetime;
 their native registration executes in the caller and retains `EPOLLEXCLUSIVE`,
 while logical readiness is evaluated in that caller's signal domain.
@@ -101,8 +103,11 @@ retains the address-space turn until copying completes; logical ET/ONESHOT state
 commits only on acknowledgement. Blocking waits release that turn and shared
 transport capacity. These registrations follow the target's sighand wait domain,
 not a supervisor-side poll of another task's signals.
-Other virtual providers still use a staged result buffer; transactional rollback
-after a fault copying that provider buffer is not implemented.
+In mixed queues the kernel still writes native events directly to the caller.
+Provider events commit edge and one-shot delivery only for complete output
+records. A fault after a nonempty prefix returns its length; undelivered
+registrations remain eligible if still ready. A concurrent MOD or DEL
+invalidates the old offer without changing its replacement.
 
 Zero-time native epoll probes retain kernel handling. Lazy entry can complete an
 infinite unmasked wait with an immediate filtered probe; an empty result enters
@@ -286,6 +291,13 @@ orphans. The guest-visible subreaper setting is independent of that requirement.
 Admission fails explicitly if the required native operation is denied. The last
 live thread of PID 1 closes the namespace and terminates its descendants;
 another child cannot silently recreate PID 1 in that namespace.
+
+Single-target signal delivery distinguishes invalid IDs from missing tasks.
+Queued signals retain payload validation even if delivery is denied. A logical
+send rechecks the recipient after reading the payload, not on the uninterrupted
+direct path. Ordinary and debugger-assisted waits translate explicit groups
+alike, including negative `wait4` selectors. Group waits use the live process
+group, which may change after the debugger attaches.
 
 `reboot` is admitted by the PID namespace owner with guest `CAP_SYS_BOOT`,
 validated magic values and the four namespace commands. HALT/POWER_OFF end the
@@ -507,6 +519,11 @@ The typed read-only provider shares offsets across dup and preserves positional
 reads. Native capture enforces access to foreign targets; typed provider metadata
 and the target's native identity remain separate.
 
+An open proc FD directory keeps its kernel cursor when its task exits. Seeking
+and reading the descriptor's name do not require a successful getattr on the
+departed task. An identity-only check can compare the pinned mount and inode
+from fdinfo; it does not supply missing stat data or revive directory entries.
+
 Following a supervised task's proc-FD link retains the selected object's logical
 origin after the common process-inspection check. Directory captures preserve
 their mount and provider, including when the path continues below that FD;
@@ -617,6 +634,12 @@ Atime flags in legacy and descriptor mount APIs are compatibility hints: timesta
 follow the backing filesystem, not a new per-mount IO observer. Memory accounting
 and strict timestamp policy are not provided. Nosuid, nodev and noexec are per-mount policies, independently retained
 by aliases and frozen by less-privileged namespace copies.
+For `access(W_OK)` and `faccessat2`, a read-only bind denies an otherwise
+permitted write to a file or directory with EROFS. An already denied probe
+keeps its permission error. The selected mount matters even for a retained
+descriptor or a cached FUSE lookup. Use the guest-visible node type: writes
+to devices, pipes and sockets address endpoints, not mounted storage.
+This exception does not grant access or bypass a host or provider denial.
 Existing-name creation errors precede readonly rejection: mkdir on an existing
 directory returns EEXIST, and a read-only O_CREAT open can select an existing
 file without gaining write authority.
@@ -800,17 +823,21 @@ the devpts root in the initial user namespace: its directory lease retains share
 metadata, not terminal data FDs. A slave-only bind or a devpts instance owned
 by another user namespace remains local.
 
-`pty_events` supplements native inotify only when the executor cannot watch
-its own allocated PTYs. Successful descriptor publication and final retained
+`pty_events` checks a private PTY pair once using the same pinned subscription
+and event mask as the native watch backend. Native observation must ignore
+`O_PATH` pins and report opening and closing a `TIOCGPTPEER` slave.
+If that contract is unavailable, successful descriptor publication and final retained
 open-description release supply OPEN/CLOSE events; the last master retires the
 slave watch. O_PATH and failed publications do not produce data-open events.
 Dup, fork, exec and exit use the shared descriptor lifetime. The observer retains
 only inode pins, never master/slave data FDs, and does not intercept terminal IO.
 Guest devpts read permissions apply to both native and supplemental watches.
-The native path remains selected when its initial capability probe succeeds.
+When the probe succeeds, the kernel supplies all events.
 
 The supplement covers OPEN, CLOSE and DELETE_SELF for launch-owned PTYs, not
-inherited host terminals or ACCESS/MODIFY events. An unobserved alias change or
+inherited host terminals. Additional interests such as ACCESS/MODIFY require
+native observation of the slave and share the same watch descriptor and quota.
+An unobserved alias change or
 SCM_RIGHTS export invalidates the local observation with IN_IGNORED rather than
 fabricating final-close events. Export keeps native descriptor behavior and
 ordinary portable provenance where the mount permits it. No polling or promise

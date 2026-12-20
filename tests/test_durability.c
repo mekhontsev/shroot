@@ -2,6 +2,9 @@
 #include "inode_internal.h"
 #include "inode_native.h"
 #include "inode_watch.h"
+#include "inode_view.h"
+#include "host_open.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,9 +15,13 @@
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <unistd.h>
 
 static int fail_fd=-1, failures, sync_calls;
+static struct md_inode_store *replace_on_sync;
+static char replacement_name[33];
+static int replace_while_filling(int,const void *);
 static struct {
     sqlite3_file *file;
     const sqlite3_io_methods *original;
@@ -30,7 +37,13 @@ static int fail_sync(int fd) {
     if (fail) { ++failures; errno=EIO; }
     return fail;
 }
-int __wrap_fsync(int fd) { return fail_sync(fd) ? -1 : __real_fsync(fd); }
+int __wrap_fsync(int fd) {
+    if (replace_on_sync) {
+        assert(fd!=replace_on_sync->objects && !replace_while_filling(fd,replace_on_sync));
+        replace_on_sync=NULL;
+    }
+    return fail_sync(fd) ? -1 : __real_fsync(fd);
+}
 int __wrap_fdatasync(int fd) { return fail_sync(fd) ? -1 : __real_fdatasync(fd); }
 int __wrap_syncfs(int fd) { return fail_sync(fd) ? -1 : __real_syncfs(fd); }
 static int fail_database_sync(sqlite3_file *file,int flags) {
@@ -195,16 +208,15 @@ static void reserve_failures(const char *path) {
     char events[4096]; ssize_t size=md_inode_watch_read(s,reader,events,sizeof(events),NULL,NULL);
     assert(size>0);
     unsigned created=0,opened=0,closed=0;
-    for (ssize_t i=0;i<size;) {
-        struct inotify_event *event=(void *)(events+i);
-        assert((size_t)(size-i)>=sizeof(*event) && event->len<=(size_t)(size-i)-sizeof(*event));
-        int expected=event->wd==wd && event->len>=sizeof("watched") && !memcmp(event->name,"watched",sizeof("watched"));
-        if (!expected) fprintf(stderr,"reserve watch: expected wd=%d name=watched; wd=%d mask=%#x name=%.*s; bytes after add=%zd create=%zd close=%zd\n",
-            wd,event->wd,event->mask,(int)event->len,event->name,after_add,after_create,size);
+    for (size_t i=0;i<(size_t)size;) {
+        struct md_test_watch_event event;
+        assert(md_test_watch_next(events,(size_t)size,&i,&event));
+        int expected=event.wd==wd && !event.cookie && !strcmp(event.name,"watched");
+        if (!expected) fprintf(stderr,"reserve watch: expected wd=%d name=watched; wd=%d mask=%#x name=%s; bytes after add=%zd create=%zd close=%zd\n",
+            wd,event.wd,event.mask,event.name,after_add,after_create,size);
         assert(expected);
-        assert(!(event->mask&(IN_MODIFY|IN_ATTRIB)));
-        created+=!!(event->mask&IN_CREATE); opened+=!!(event->mask&IN_OPEN); closed+=!!(event->mask&IN_CLOSE_WRITE);
-        i+=sizeof(*event)+event->len;
+        assert(!(event.mask&(IN_MODIFY|IN_ATTRIB)));
+        created+=!!(event.mask&IN_CREATE); opened+=!!(event.mask&IN_OPEN); closed+=!!(event.mask&IN_CLOSE_WRITE);
     }
     assert(created==1 && opened==1 && closed==1);
     close(root); close(reader); assert(!md_inode_watch_pump(s));
@@ -213,6 +225,120 @@ static void reserve_failures(const char *path) {
     assert(!md_inode_audit(s,&a) && a.untracked==0 && a.names==names+1);
     md_inode_store_close(s);
     puts("PASS reserve failures, batched directory sync, clean directory watch events and exclusive orphan cleanup");
+}
+static int replace_while_filling(int fd,const void *context) {
+    const struct md_inode_store *s=context;
+    char path[PATH_MAX];
+    assert(!md_host_fd_name(fd,path,sizeof(path)));
+    const char *name=strrchr(path,'/');
+    assert(name && strlen(name+1)==32);
+    ++name;
+    strcpy(replacement_name,name);
+    assert(!renameat(s->objects,name,s->objects,"moved"));
+    int other=openat(s->objects,name,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
+    assert(other>=0 && write(other,"other",5)==5 && !close(other));
+    assert(write(fd,"original",8)==8);
+    return 0;
+}
+static void check_replaced_pair(struct md_inode_store *s) {
+    char buf[8];
+    int fd=openat(s->objects,"moved",O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    assert(fd>=0 && read(fd,buf,sizeof(buf))==8 && !memcmp(buf,"original",8));
+    close(fd);
+    fd=openat(s->objects,replacement_name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    assert(fd>=0 && read(fd,buf,sizeof(buf))==5 && !memcmp(buf,"other",5));
+    close(fd);
+}
+static void replaced_during_fill(const char *path,int reserved) {
+    struct md_inode_store *s;
+    assert(!md_inode_store_open(path,1,&s));
+    if (reserved) s->identity=&identity;
+    assert(!mdi_begin(s,1));
+    struct mdi_node node;
+    int r=mdi_allocate_filled(s,NULL,&node,replace_while_filling,s);
+    assert(r==-ESTALE && mdi_commit(s,r)==r);
+    assert(scalar(s,"SELECT count(*) FROM objects")==1);
+    assert(!scalar(s,"SELECT count(*) FROM allocation_reserve"));
+    check_replaced_pair(s);
+    md_inode_store_close(s);
+}
+static void replaced_during_sync(const char *path,int device,int watched) {
+    struct md_inode_store *s;
+    assert(!md_inode_store_open(path,1,&s));
+    s->identity=&identity;
+    int reader=-1;
+    if (watched) {
+        reader=md_inode_watch_create(s,IN_NONBLOCK);
+        int root=md_inode_open(s,-1,"/",O_PATH|O_DIRECTORY,0);
+        assert(reader>=0 && root>=0 && md_inode_watch_add(s,reader,root,IN_CREATE)>0);
+        close(root);
+    }
+    unsigned before=md_test_open_fds();
+    replace_on_sync=s;
+    int r=device ? md_inode_device_pin(s,-1,"node",S_IFCHR|0600,0) : md_inode_mkfifo(s,-1,"node",0600);
+    assert(!replace_on_sync && r==-ESTALE && md_test_open_fds()==before);
+    assert(scalar(s,"SELECT count(*) FROM objects")==1);
+    check_replaced_pair(s);
+    if (watched) {
+        assert(!md_inode_watch_bytes(s,reader));
+        close(reader);
+    }
+    md_inode_store_close(s);
+}
+static void reserve_identity(const char *path) {
+    struct md_inode_store *s;
+    assert(!md_inode_store_open(path,1,&s));
+    struct md_inode_store *view=NULL;
+    assert(!md_inode_view_create(s,MD_FILESYSTEM_OVERLAY,&view));
+    /* Physical root permissions select catalogue births in both scopes. */
+    s->identity=view->identity=&identity;
+    int live=md_inode_create(s,-1,"live",0700);
+    assert(live>=0 && write(live,"keep",4)==4 && !fchmod(live,0700));
+    assert(!fsetxattr(live,"user.keep","yes",3,0));
+    assert(!mdi_begin(s,0));
+    struct mdi_node node;
+    assert(!mdi_catalogue_lookup(s,MDI_ROOT,"live",&node));
+    sqlite3_stmt *q=NULL;
+    char id[33];
+    assert(!mdi_query_acquire(s,MDI_RESERVE_FIRST,&q));
+    assert(mdi_step(s,q)==SQLITE_ROW && !mdi_read_id(q,0,id));
+    assert(!mdi_query_release(q,0) && !mdi_finish(s,0));
+    unsigned before=md_test_open_fds();
+    int dir=s->objects;
+    assert(!renameat(dir,id,dir,"spare"));
+    assert(!symlinkat(node.backing,dir,id));
+    assert(md_inode_create(s,-1,"symlink",0600)==-EIO);
+    struct stat st;
+    assert(!fstat(live,&st) && (st.st_mode&0777)==0700);
+    assert(!unlinkat(dir,id,0));
+    /* A real regular file, even one with exactly one link, can already
+     * belong to an open object. A late SQL error cannot undo truncation. */
+    assert(!renameat(dir,node.backing,dir,id));
+    assert(md_inode_create(s,-1,"collision",0600)==-EIO);
+    assert(md_inode_create(view,-1,"collision",0600)==-EIO);
+    char buf[4];
+    assert(pread(live,buf,sizeof(buf),0)==4 && !memcmp(buf,"keep",4));
+    assert(!fstat(live,&st) && (st.st_mode&0777)==0700);
+    assert(fgetxattr(live,"user.keep",buf,sizeof(buf))==3 && !memcmp(buf,"yes",3));
+    assert(!renameat(dir,id,dir,node.backing) && !renameat(dir,"spare",dir,id));
+    assert(md_test_open_fds()==before);
+    assert(md_inode_stat(s,-1,"symlink",0,&st)==-ENOENT);
+    assert(md_inode_stat(s,-1,"collision",0,&st)==-ENOENT);
+    assert(md_inode_stat(view,-1,"collision",0,&st)==-ENOENT);
+    /* A lost WAL claim may have left dirty data and restrictive host mode.
+     * Reusing it for a readonly caller must not publish the reset handle. */
+    int stale=openat(dir,id,O_RDWR|O_CLOEXEC);
+    assert(stale>=0 && write(stale,"lost",4)==4 && !fchmod(stale,0));
+    assert(!close(stale));
+    int fresh=md_inode_open(view,-1,"fresh",O_CREAT|O_RDONLY|O_NOFOLLOW,0700);
+    assert(fresh>=0 && !fstat(fresh,&st) && !st.st_size);
+    assert((fcntl(fresh,F_GETFL)&(O_ACCMODE|O_NOFOLLOW))==(O_RDONLY|O_NOFOLLOW));
+    assert((st.st_mode&0777)==0700 && write(fresh,"x",1)<0 && errno==EBADF);
+    close(fresh); close(live);
+    md_inode_store_close(view);
+    audit(s);
+    md_inode_store_close(s);
+    puts("PASS reserve rejects symlink and live backing substitution before changing metadata or data");
 }
 static void recovery(const char *path,int durable) {
     struct md_inode_store *s;
@@ -348,6 +474,13 @@ int main(int argc,char **argv) {
     snprintf(path,sizeof(path),"%s/barriers",argv[1]); barriers(path);
     snprintf(path,sizeof(path),"%s/batch",argv[1]); publication_batch(path);
     snprintf(path,sizeof(path),"%s/reserve",argv[1]); reserve_failures(path);
+    snprintf(path,sizeof(path),"%s/direct-fill",argv[1]); replaced_during_fill(path,0);
+    snprintf(path,sizeof(path),"%s/reserve-fill",argv[1]); replaced_during_fill(path,1);
+    for (int watched=0;watched<2;++watched) {
+        snprintf(path,sizeof(path),"%s/fifo-sync-%d",argv[1],watched); replaced_during_sync(path,0,watched);
+        snprintf(path,sizeof(path),"%s/device-sync-%d",argv[1],watched); replaced_during_sync(path,1,watched);
+    }
+    snprintf(path,sizeof(path),"%s/identity",argv[1]); reserve_identity(path);
     snprintf(path,sizeof(path),"%s/lost",argv[1]); recovery(path,0);
     snprintf(path,sizeof(path),"%s/durable",argv[1]); recovery(path,1);
     puts("PASS modeled WAL loss: reserved-body reset and durable hardlink/rename/unlink frontier (not a physical power-cut test)");

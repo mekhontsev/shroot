@@ -1,8 +1,8 @@
 #define _GNU_SOURCE
 #include "event_wait.h"
 #include "raw.h"
+#include "test_directory_entries.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -109,7 +109,6 @@ int main(int argc, char **argv) {
 #else
 #include "process_owner.h"
 static int known[128], count;
-static int track(int fd) { assert(fd >= 0 && count < 128); known[count++] = fd; return fd; }
 static void cleanup(void) {
     for (int i = 0; i < count; ++i) md_process_signal(known[i], SIGKILL);
     for (int i = 0; i < count; ++i) {
@@ -125,6 +124,27 @@ static void failure(const char *what, int line) {
 static void wait_failure(void) { failure("event wait", __LINE__); }
 #undef assert
 #define assert(x) ((x) ? (void)0 : failure(#x, __LINE__))
+static int track(int fd) {
+    assert(fd >= 0 && count < (int)(sizeof(known) / sizeof(*known)));
+    known[count++] = fd;
+    return fd;
+}
+static pid_t fork_tracked(int *fd) {
+    assert(count < (int)(sizeof(known) / sizeof(*known)));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) { count = 0; return 0; }
+    long result = RAW2(pidfd_open, pid, 0);
+    if (result < 0) {
+        /* Still our unreaped child; no pidfd exists for normal cleanup. */
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        errno = (int)-result;
+        failure("pidfd_open after fork", __LINE__);
+    }
+    *fd = track((int)result);
+    return pid;
+}
 struct run { pid_t pid; int fd, socket, guard, supervisor, root, middle, leaf; };
 static pid_t parent_of(pid_t pid) {
     char path[64], line[512]; int parent = 0;
@@ -155,7 +175,7 @@ static void check_guardian(pid_t parent, pid_t guard) {
     int children = 0;
     /* The child is held alive by the root fixture handshake; no concurrent reap. */
     struct dirent *entry;
-    while ((entry = readdir(proc))) {
+    while ((entry = md_test_directory_next(proc))) {
         char *end;
         long pid = strtol(entry->d_name, &end, 10);
         if (*end || pid <= 0 || pid > INT32_MAX) continue;
@@ -172,8 +192,7 @@ static void check_guardian(pid_t parent, pid_t guard) {
         }
         fclose(f);
     }
-    closedir(proc);
-    assert(children == 1);
+    assert(!closedir(proc) && children == 1);
 }
 static void alive(int fd) {
     struct pollfd item = {fd, POLLIN, 0};
@@ -182,8 +201,8 @@ static void alive(int fd) {
 static struct run start(const char *runner, const char *store, int mode, const char *environment) {
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == 0);
-    pid_t pid = fork();
-    assert(pid >= 0);
+    int fd;
+    pid_t pid = fork_tracked(&fd);
     if (!pid) {
         close(sockets[0]);
         assert(fcntl(sockets[1], F_SETFD, 0) == 0);
@@ -194,7 +213,7 @@ static struct run start(const char *runner, const char *store, int mode, const c
         _exit(126);
     }
     close(sockets[1]);
-    struct run run = {.pid = pid, .fd = track(RAW2(pidfd_open, pid, 0)), .socket = sockets[0]};
+    struct run run = {.pid = pid, .fd = fd, .socket = sockets[0]};
     struct message data = receive(run.socket, &run.root);
     assert(data.kind == 'R');
     run.supervisor = track(RAW2(pidfd_open, data.guard, 0));
@@ -231,10 +250,9 @@ static void finished(struct run *run, int expected) {
 }
 static void bad_launch(const char *runner, const char *store,
                        const char *program, int expected) {
-    pid_t pid = fork();
-    assert(pid >= 0);
+    int fd, status;
+    pid_t pid = fork_tracked(&fd);
     if (!pid) { execl(runner, runner, "--store", store, "--", program, NULL); _exit(126); }
-    int fd = track(RAW2(pidfd_open, pid, 0)), status;
     ready(fd, POLLIN);
     assert(waitpid(pid, &status, 0) == pid && md_process_status(status) == expected);
 }
@@ -245,10 +263,9 @@ int main(int argc, char **argv) {
     sigset_t mask;
     sigemptyset(&mask); sigaddset(&mask, SIGUSR1);
     assert(sigprocmask(SIG_BLOCK, &mask, NULL) == 0);
-    pid_t sentinel = fork();
-    assert(sentinel >= 0);
+    int sentinel_fd;
+    pid_t sentinel = fork_tracked(&sentinel_fd);
     if (!sentinel) { for (;;) pause(); }
-    int sentinel_fd = track(RAW2(pidfd_open, sentinel, 0));
     struct run first = start(argv[1], argv[2], 0, "first");
     struct run second = start(argv[1], argv[3], 0, "second");
     assert(send(first.socket, "g", 1, MSG_NOSIGNAL) == 1);

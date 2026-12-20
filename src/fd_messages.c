@@ -22,10 +22,10 @@ struct md_fd_message {
     struct md_fd_message_route route;
     uint64_t cookie;
     atomic_uint references;
-    unsigned count, published;
-    unsigned export_prepared;
-    uint64_t native_exports[(MD_FD_RECEIPT_MAX+63)/64];
+    unsigned count;
     int monitor;
+    unsigned char published, truncated, export_prepared;
+    uint64_t native_exports[(MD_FD_RECEIPT_MAX+63)/64];
     struct md_fd_object *origins[];
 };
 struct md_fd_messages {
@@ -60,14 +60,25 @@ void md_fd_message_release(struct md_fd_message *p) {
     free(p);
 }
 unsigned md_fd_message_count(const struct md_fd_message *p) { return p ? p->count : 0; }
+int md_fd_message_truncate(struct md_fd_message *p,unsigned retained) {
+    if (!p || p->truncated || retained>=p->count) return -EINVAL;
+    if (p->source.scope || p->published || p->export_prepared || atomic_load(&p->references)!=1) return -EBUSY;
+    while (p->count>retained) md_fd_object_release(p->origins[--p->count]);
+    p->truncated=1;
+    return 0;
+}
+int md_fd_message_truncated(const struct md_fd_message *p) { return p && p->truncated; }
 struct md_fd_object *const *md_fd_message_origins(const struct md_fd_message *p) { return p ? p->origins : NULL; }
 int md_fd_message_exports_native(const struct md_fd_message *p, unsigned index) {
-    return p && index<p->count && !!(p->native_exports[index/64]&(UINT64_C(1)<<(index%64)));
+    if (!p || index>=p->count) return 0;
+    return (p->origins[index] && p->origins[index]->type->rediscoverable)
+        || (p->native_exports[index/64]&(UINT64_C(1)<<(index%64)));
 }
 void md_fd_message_export_end(struct md_fd_message *p, int escaped) {
     if (!p || !p->export_prepared) return;
     for (unsigned i=0;i<p->count;++i)
-        if (md_fd_message_exports_native(p,i)) p->origins[i]->type->export_end(p->origins[i],escaped);
+        if (p->native_exports[i/64]&(UINT64_C(1)<<(i%64)))
+            p->origins[i]->type->export_end(p->origins[i],escaped);
     memset(p->native_exports,0,sizeof(p->native_exports)); p->export_prepared=0;
 }
 int md_fd_message_export_begin(struct md_fd_message *p) {
@@ -113,22 +124,11 @@ static struct md_fd_message **slot(struct md_fd_messages *s, uint64_t cookie) {
     while (*p && (*p)->cookie!=cookie) p=&(*p)->next;
     return p;
 }
-static int carrier_cookie(int fd, uint64_t *cookie) {
-    int value; socklen_t size=sizeof(value);
-    if (getsockopt(fd,SOL_SOCKET,SO_DOMAIN,&value,&size)) return -errno;
-    if (value!=AF_UNIX) return -EAFNOSUPPORT;
-    size=sizeof(value);
-    if (getsockopt(fd,SOL_SOCKET,SO_TYPE,&value,&size)) return -errno;
-    if (value!=SOCK_SEQPACKET) return -EPROTOTYPE;
-    size=sizeof(*cookie);
-    if (getsockopt(fd,SOL_SOCKET,SO_COOKIE,cookie,&size)) return -errno;
-    return size==sizeof(*cookie) && *cookie ? 0 : -EPROTO;
-}
 int md_fd_message_issue(struct md_fd_message *p, int carrier) {
     if (!p || !p->source.scope) return -EINVAL;
     if (p->published) return -ESTALE;
     uint64_t cookie;
-    int error=carrier_cookie(carrier,&cookie);
+    int error=md_ipc_carrier_cookie(carrier,&cookie);
     if (!error) { p->route.cookie=cookie; p->published=1; }
     return error;
 }
@@ -165,7 +165,7 @@ int md_fd_messages_publish(struct md_fd_messages *s, struct md_fd_message *p,
     if (p->source.scope && (p->route.side!=destination->side
             || memcmp(p->route.link,destination->link,sizeof(destination->link)))) return -EXDEV;
     uint64_t cookie;
-    int error=carrier_cookie(carrier,&cookie);
+    int error=md_ipc_carrier_cookie(carrier,&cookie);
     return error ? error : register_local(s,p,destination,cookie,reader);
 }
 int md_fd_messages_hold_issued(struct md_fd_messages *s, struct md_fd_message *p, int reader) {
@@ -199,7 +199,7 @@ int md_fd_messages_find(struct md_fd_messages *s, const struct md_ipc_connection
     if (!destination || destination->side>1 || !out || *out) return -EINVAL;
     if (!s) return -ENODATA;
     uint64_t cookie;
-    int error=carrier_cookie(carrier,&cookie);
+    int error=md_ipc_carrier_cookie(carrier,&cookie);
     if (error) return error==-ENOTSOCK || error==-EAFNOSUPPORT || error==-EPROTOTYPE ? -ENODATA : error;
     struct md_fd_message *p=*slot(s,cookie);
     if (!p) return -ENODATA;
@@ -212,7 +212,7 @@ int md_fd_message_route_read(int carrier, const struct md_ipc_binding *destinati
     if (!destination || !destination->scope || destination->connection.side>1 || !out) return -EINVAL;
     if (destination->transport!=MD_IPC_TRANSPORT_ORIGINS_V1) return -ENOTSUP;
     uint64_t cookie;
-    int r=carrier_cookie(carrier,&cookie);
+    int r=md_ipc_carrier_cookie(carrier,&cookie);
     if (r) return r;
     struct md_fd_message_route route;
     ssize_t n=recv(carrier,&route,sizeof(route),MSG_PEEK|MSG_DONTWAIT|MSG_TRUNC);

@@ -63,7 +63,7 @@ static int domain_path_apply(struct thread *t, long nr, const char *path) {
 
 void domain_path_finish(struct thread *t, int error) {
     long nr=t->execution.request.nr;
-    if (!error) error = domain_path_apply(t,nr,t->metadata.path);
+    if (!error) error = domain_path_apply(t,nr,t->path_buffer);
     if (entry_pending(t)) { entry_complete(t,error); return; }
     struct user_pt_regs r = t->execution.registers;
     r.regs[0] = (uint64_t)error;
@@ -75,23 +75,21 @@ static void domain_path_call(struct thread *t,const struct seccomp_data *call,st
     if (guest_root_path(t,call->nr)) {
         execution_begin(t,call,r,"root-path-mask"); return;
     }
-    char path[4096];
-    int error = read_string(t->pid,call->args[0],path,sizeof(path));
-    if (error != -EPERM && error != -EACCES) {
-        if (!error) error = domain_path_apply(t,call->nr,path);
+    int error=read_string(t->pid,call->args[0],t->path_buffer,sizeof(t->path_buffer));
+    if (!transfer_denied(error)) {
+        if (!error) error=domain_path_apply(t,call->nr,t->path_buffer);
         return_value(t, r, error); return;
     }
     CHECK(t->ready && t->phase == IDLE);
     execution_retain(t,call,r);
-    if (entry_pending(t)) {
-        transfer_begin(t,NULL,call->args[0],t->metadata.path,sizeof(t->metadata.path),
-            MD_TRANSFER_STRING,domain_path_finish);
-        return;
+    const struct user_pt_regs *saved=NULL;
+    if (!entry_pending(t)) {
+        if (!save_signal_mask(t,&t->execution.mask,"get-mask")
+                || !shield(t) || !skip(t->pid)) return;
+        saved=&t->execution.registers;
     }
-    if (!save_signal_mask(t,&t->execution.mask,"get-mask")
-            || !shield(t) || !skip(t->pid)) return;
-    transfer_begin(t,&t->execution.registers,t->execution.request.args[0],t->metadata.path,
-        sizeof(t->metadata.path),MD_TRANSFER_STRING,domain_path_finish);
+    transfer_via_task(t,saved,t->execution.request.args[0],t->path_buffer,
+        sizeof(t->path_buffer),MD_TRANSFER_STRING,domain_path_finish);
 }
 
 static int uts_write_access(const struct thread *t) {
@@ -148,7 +146,54 @@ void setns_prepared(struct thread *t,long error) {
     setns_complete(t,error);
 }
 
+struct md_device_events *domain_socket_events(const struct seccomp_data *call) {
+    if (call->nr!=SYS_socket || (int)call->args[0]!=AF_NETLINK
+            || (int)call->args[2]!=NETLINK_KOBJECT_UEVENT) return NULL;
+    return md_fs_worker_device_events(filesystem);
+}
+
+/* Decode only the adapter's copy. Policy, debugger and restart state retain
+ * the original registers. Output lengths are pointers, unlike input lengths. */
+void domain_network_arguments(const struct seccomp_data *call,unsigned long a[6]) {
+    memcpy(a,call->args,sizeof(call->args));
+    a[0]=(unsigned)a[0];
+    switch (call->nr) {
+    case SYS_socket:
+    case SYS_setsockopt:
+    case SYS_getsockopt:
+        a[1]=(unsigned)a[1]; a[2]=(unsigned)a[2];
+        if (call->nr==SYS_setsockopt) a[4]=(unsigned)a[4];
+        break;
+    case SYS_ioctl:
+    case SYS_listen:
+        a[1]=(unsigned)a[1]; break;
+    case SYS_bind:
+    case SYS_connect:
+    case SYS_sendmsg:
+    case SYS_recvmsg:
+        a[2]=(unsigned)a[2]; break;
+    case SYS_sendto:
+    case SYS_recvfrom:
+    case SYS_accept4:
+        a[3]=(unsigned)a[3];
+        if (call->nr==SYS_sendto) a[5]=(unsigned)a[5];
+        break;
+    case SYS_sendmmsg:
+    case SYS_recvmmsg:
+        a[2]=(unsigned)a[2]; a[3]=(unsigned)a[3]; break;
+    }
+}
+
+static int network_descriptor_call(long nr) {
+    return nr==SYS_bind || nr==SYS_connect || nr==SYS_listen || nr==SYS_accept || nr==SYS_accept4
+        || nr==SYS_setsockopt || nr==SYS_getsockopt || nr==SYS_getsockname || nr==SYS_getpeername
+        || nr==SYS_ioctl || nr==SYS_read || nr==SYS_readv || nr==SYS_write || nr==SYS_writev
+        || nr==SYS_sendto || nr==SYS_sendmsg || nr==SYS_sendmmsg
+        || nr==SYS_recvfrom || nr==SYS_recvmsg || nr==SYS_recvmmsg;
+}
+
 unsigned domain_descriptor_policy(struct thread *t,const struct seccomp_data *call) {
+    if (call->nr==SYS_socket) return domain_socket_events(call) ? MD_DISPATCH_DEVICE_EVENTS : 0;
     if (!network_descriptor_call(call->nr)) return 0;
     struct md_fd_object *object=md_fd_origins_object(t->resources.files,(int)call->args[0],NULL);
     unsigned policy=0;
@@ -165,11 +210,8 @@ unsigned domain_descriptor_policy(struct thread *t,const struct seccomp_data *ca
     md_fd_object_release(object);
     return policy;
 }
-static int descriptor_network_owner(unsigned policy) {
-    return policy&(MD_DISPATCH_NETWORK_CONTROL|MD_DISPATCH_NETWORK_DATA|MD_DISPATCH_DEVICE_EVENTS);
-}
 int domain_ioctl(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r,unsigned policy) {
-    if (descriptor_network_owner(policy)) { execution_begin(t,call,r,"network-call-mask"); return 1; }
+    if (policy&MD_DISPATCH_NETWORK_ADAPTER) { execution_begin(t,call,r,"network-call-mask"); return 1; }
     if (policy&MD_DISPATCH_OFFLINE_SOCKET) { return_value(t,r,-ENOTTY); return 1; }
     unsigned command=(unsigned)call->args[1];
     if (md_terminal_identity_command(command) || md_terminal_attributes_command(command)
@@ -266,16 +308,14 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
          * Keep blocking IO at its original PC/mask so signals and a debugger
          * interrupt do not wait for an internal adapter to finish reading. */
         if (native_payload) { native_continue(t); return 1; }
-        int devices=nr==SYS_socket && call->args[0]==AF_NETLINK && call->args[2]==NETLINK_KOBJECT_UEVENT
-            && md_fs_worker_device_events(filesystem);
         if (nr==SYS_ioctl) {
             if (domain_ioctl(t,call,r,policy)) return 1;
-        } else if (descriptor_network_owner(policy) || devices || (nr==SYS_socket && md_network_namespace_managed(t->resources.network))) {
+        } else if ((policy&MD_DISPATCH_NETWORK_ADAPTER) || (nr==SYS_socket && md_network_namespace_managed(t->resources.network))) {
             execution_begin(t,call,r,"network-call-mask");
             return 1;
         }
         if ((policy&MD_DISPATCH_OFFLINE_SOCKET) && (nr==SYS_bind || nr==SYS_connect || nr==SYS_listen
-                || (nr==SYS_setsockopt && call->args[1]==SOL_SOCKET && call->args[2]==SO_PASSCRED))) {
+                || (nr==SYS_setsockopt && (int)call->args[1]==SOL_SOCKET && (int)call->args[2]==SO_PASSCRED))) {
             return_value(t,r,-EOPNOTSUPP); return 1;
         }
     }
@@ -349,7 +389,7 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
     if (cookie==MD_INTERCEPT_PROC || cookie==MD_INTERCEPT_WATCH) return 0;
     if (t->phase==PROC_OPENING && t->metadata.step==METADATA_PROC_OPEN && cookie==MD_INTERCEPT_NATIVE
             && nr==SYS_openat && (int)call->args[0]==t->metadata.proc_directory
-            && call->args[1]==abi.proc_open_path && call->args[2]==t->metadata.request.data.args[2]
+            && call->args[1]==abi.proc_open_path && call->args[2]==t->notification.data.args[2]
             && !call->args[3]
             && md_fd_order_state(&t->metadata.files)==MD_RESOURCE_ORDER_RUNNING) {
         resume(t->pid,0); return 1;

@@ -1027,8 +1027,7 @@ static void operation_attributes(struct view_operation *p,struct md_filesystem *
             operation_resume(&p->base,fs,out,output);
         }
     } else if (q->operation==MD_FS_ACCESS) {
-        struct md_identity identity=md_identity_access(fs->store->identity,!!(q->flags&MD_AT_EACCESS));
-        out->error=md_file_permissions(st,q->mode,&identity);
+        out->error=md_view_access_attributes(p->origin->mount,st,&p->identity,q);
     } else {
         md_fs_stat_info(st,&out->info); out->info.mount_id=p->origin->mount->id;
     }
@@ -1118,9 +1117,7 @@ static void operation_resume(struct md_fs_continuation *base,struct md_filesyste
                     return;
                 }
             }
-            struct md_identity identity=md_identity_access(fs->store->identity,
-                q->operation!=MD_FS_ACCESS || !!(q->flags&MD_AT_EACCESS));
-            out->error=md_fuse_session_request(p->view->session,&identity,md_fuse_view_pid(p->view,q->actor),
+            out->error=md_fuse_session_request(p->view->session,&p->identity,md_fuse_view_pid(p->view,q->actor),
                 p->opcode,p->node->id,input,size,capacity,0,fs->wakeup,&p->request);
             if (out->error) return;
         }
@@ -1141,11 +1138,14 @@ static void operation_resume(struct md_fs_continuation *base,struct md_filesyste
     union { struct fuse_attr_out attr; struct fuse_statfs_out statfs; struct fuse_open_out open; char link[PATH_MAX]; } response;
     long n=md_fuse_request_result(p->request,&response,sizeof(response));
     if (n==MD_OPERATION_PENDING) { out->error=n; *output->continuation=base; return; }
-    if (p->executable && p->opcode==FUSE_ACCESS && (n==0 || n==-ENOSYS)) {
-        p->access_checked=1; md_fuse_request_release(p->request); p->request=NULL;
-        operation_resume(base,fs,out,output); return;
+    if (p->opcode==FUSE_ACCESS && (n==0 || n==-ENOSYS)) {
+        if (p->executable) {
+            p->access_checked=1; md_fuse_request_release(p->request); p->request=NULL;
+            operation_resume(base,fs,out,output);
+        } else out->error=md_view_access_result(p->origin->mount,p->node->type,q->mode,0);
+        return;
     }
-    if (n<0) { out->error=n==-ENOSYS && p->opcode==FUSE_ACCESS ? 0 : (int)n; return; }
+    if (n<0) { out->error=(int)n; return; }
     if (p->opcode==FUSE_GETATTR || p->opcode==FUSE_SETATTR) {
         struct stat st;
         out->error=md_fuse_node_attributes(p->view,p->node,n,&response.attr,&st);
@@ -1212,6 +1212,7 @@ int md_fs_fuse_operation(struct md_filesystem *fs,const struct md_fs_request *q,
     struct fuse_view *v=a->mount ? md_provider_tree_context(a->mount->provider,&view_ops) : NULL;
     if (!v) return 0;
     if (q->operation==MD_FS_PATH || q->operation==MD_FS_REALPATH || q->operation==MD_FS_OBJECT_ID) return 0;
+    if (!fs->store->identity) { out->error=-EACCES; return 1; }
     if (q->operation!=MD_FS_STAT && q->operation!=MD_FS_FSTAT && q->operation!=MD_FS_STATFS
             && q->operation!=MD_FS_READLINK && q->operation!=MD_FS_ACCESS
             && q->operation!=MD_FS_OPEN && q->operation!=MD_FS_REOPEN && q->operation!=MD_FS_CREATE

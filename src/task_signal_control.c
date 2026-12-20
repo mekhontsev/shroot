@@ -2,8 +2,6 @@
 #include "task_signal_control.h"
 #include "task_pending.h"
 #include <errno.h>
-#include <string.h>
-#include <sys/syscall.h>
 
 static int restore(struct md_task_signal_control *c,int ready) {
     if (!c->native.stage) return ready;
@@ -55,37 +53,14 @@ static int initialize(struct md_task_signal_control *c,long (*trace)(int,pid_t,v
         .boundary=MD_TASK_CALL_SECCOMP,.call=call,.returned=returned};
     return 0;
 }
-int md_task_signal_wait_begin(struct md_task_signal_control *c,
-        long (*trace)(int,pid_t,void *,void *),pid_t pid,const struct user_pt_regs *r,
-        const struct seccomp_data *request,uintptr_t call,uintptr_t returned,
-        struct md_signal_pending *pending,int *blocked,void (*translate)(void *,siginfo_t *),
-        void *context,void *scratch,uintptr_t peer,size_t capacity) {
-    if (!request || request->nr!=SYS_rt_sigtimedwait
-            || capacity<sizeof(struct md_task_copy_scratch)+sizeof(siginfo_t)) return -EINVAL;
-    int error=initialize(c,trace,pid,r,call,returned);
-    return error ? error : advance(c,md_signal_operation_begin(&c->operation,request,NULL,pending,
-        blocked,translate,context,scratch,peer,capacity));
-}
-int md_task_signal_descriptor_begin(struct md_task_signal_control *c,
-        long (*trace)(int,pid_t,void *,void *),pid_t pid,const struct user_pt_regs *r,
-        const struct seccomp_data *request,uintptr_t call,uintptr_t returned,
-        struct md_signal_pending *pending,int *blocked,void (*translate)(void *,siginfo_t *),
-        void *context,void *scratch,uintptr_t peer,size_t capacity) {
-    if (!request || (request->nr!=SYS_signalfd4 && request->nr!=SYS_read && request->nr!=SYS_readv)
-            || capacity<sizeof(struct md_task_copy_scratch)+sizeof(siginfo_t)) return -EINVAL;
-    int error=initialize(c,trace,pid,r,call,returned);
-    return error ? error : advance(c,md_signal_operation_begin(&c->operation,request,NULL,pending,
-        blocked,translate,context,scratch,peer,capacity));
-}
 int md_task_signal_control_begin(struct md_task_signal_control *c,
         long (*trace)(int,pid_t,void *,void *),pid_t pid,const struct user_pt_regs *r,
         const struct seccomp_data *request,uintptr_t call,uintptr_t returned,
-        struct md_signal_actions *actions,int *blocked,void *scratch,uintptr_t peer,size_t capacity) {
-    if (!request || request->nr!=SYS_rt_sigaction
-            || capacity<sizeof(struct md_task_copy_scratch)+sizeof(struct md_kernel_action)) return -EINVAL;
+        struct md_signal_actions *actions,struct md_signal_pending *pending,int *blocked,
+        void (*translate)(void *,siginfo_t *),void *context,void *scratch,uintptr_t peer,size_t capacity) {
     int error=initialize(c,trace,pid,r,call,returned);
-    return error ? error : advance(c,md_signal_operation_begin(&c->operation,request,actions,NULL,
-        blocked,NULL,NULL,scratch,peer,capacity));
+    return error ? error : advance(c,md_signal_operation_begin(&c->operation,request,actions,pending,
+        blocked,translate,context,scratch,peer,capacity));
 }
 int md_task_signal_default_begin(struct md_task_signal_control *c,
         long (*trace)(int,pid_t,void *,void *),pid_t pid,const struct user_pt_regs *r,
@@ -124,6 +99,8 @@ int md_task_signal_control_event(struct md_task_signal_control *c,int status) {
         int result=md_task_call_collect(&c->native,status);
         if (result!=1) return result;
         c->boundary=c->native.boundary;
+        if (c->native.interrupted_entry && md_signal_operation_parked(&c->operation))
+            return advance(c,md_signal_operation_wait_cancelled(&c->operation));
         return advance(c,md_signal_operation_effect_done(&c->operation,c->native.result));
     }
     return -EINVAL;
@@ -133,6 +110,14 @@ int md_task_signal_wait_park(struct md_task_signal_control *c,uintptr_t page) {
 }
 int md_task_signal_control_continue(struct md_task_signal_control *c) {
     return c ? advance(c,md_signal_operation_continue(&c->operation)) : -EINVAL;
+}
+int md_task_signal_start_wait(struct md_task_signal_control *c,int interrupted) {
+    return c ? advance(c,md_signal_operation_start_wait(&c->operation,interrupted)) : -EINVAL;
+}
+void md_task_signal_stop_requested(struct md_task_signal_control *c) {
+    /* The debugger owns the interrupt. Keep its demand if the kernel reports
+     * that stop before the borrowed syscall enters, without a second wake. */
+    if (md_signal_operation_parked(&c->operation)) c->native.interrupt_requested=1;
 }
 int md_task_signal_descriptor_admit(struct md_task_signal_control *c,struct md_signal_fd *file) {
     return c ? advance(c,md_signal_operation_descriptor_admit(&c->operation,file)) : -EINVAL;

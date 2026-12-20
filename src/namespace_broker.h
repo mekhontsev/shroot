@@ -70,7 +70,6 @@ struct md_entry_native;
 /* Only the supervisor reads/changes stopped registers. The worker retains
  * resource ownership until the native journal has an authoritative result. */
 void md_broker_native_observer(struct md_namespace_broker *,int (*)(pid_t,struct md_entry_native *,int terminal));
-struct md_fd_order;
 struct md_fd_loan;
 /* Failed publication transfers an exact provisional slot to the existing
  * supervisor retirement owner. The worker retains the table turn and payload
@@ -137,9 +136,11 @@ struct md_fd_object;
  * syscall with its complete original IP/argument context. Returns 1 when
  * the caller must reconcile a possibly interrupted reply at its checkpoint. */
 int md_broker_result_begin(struct md_namespace_broker *, int pid, const struct seccomp_data *,
-        struct md_fd_origins *, int source, struct md_fd_object *, unsigned flags);
-/* Retire one result: md_notification_result_outcome or a cleanup error. */
-int md_broker_result_finish(struct md_namespace_broker *, int pid, long *value);
+        struct md_fd_origins *, int source, struct md_fd_object *, unsigned flags,unsigned selectors);
+struct md_fd_activation;
+/* A live adapter takes the table turn of an installed selector-bearing FD
+ * even when value is NULL. Only cancellation passes a NULL activation. */
+int md_broker_result_finish(struct md_namespace_broker *, int pid, long *value,struct md_fd_activation *);
 /* Reconcile a failed internal admission without retiring or retrying it. */
 long md_broker_result_interrupted(struct md_namespace_broker *, int pid, long error);
 void md_broker_destroy(struct md_namespace_broker *);

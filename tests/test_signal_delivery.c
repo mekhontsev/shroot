@@ -17,6 +17,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include "test_seized_child.h"
 #include <asm/ptrace.h>
 #include <unistd.h>
 #include "trace_stop_diagnostic.h"
@@ -152,15 +153,12 @@ static void check_pending(pid_t pid,unsigned expected) {
 }
 static void deferred_stop(int inject,unsigned pending,int race) {
     fprintf(stderr,"signal delivery: deferred stop inject=%d pending=%u race=%d\n",inject,pending,race);
-    int channel[2]; assert(!pipe(channel));
-    pid_t pid=fork(); assert(pid>=0);
+    pid_t pid=md_test_fork_seized(0,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        close(channel[1]);
         uint64_t mask=UINT64_C(1)<<(SIGURG-1),inherited=0;
         for (unsigned i=0;i<pending;++i) mask|=UINT64_C(1)<<(blocked_signals[i]-1);
         assert(!syscall(SYS_rt_sigprocmask,SIG_BLOCK,&mask,&inherited,8));
         mask|=inherited;
-        char byte; assert(read(channel[0],&byte,1)==1);
         for (unsigned i=0;i<pending;++i) assert(!syscall(SYS_tkill,syscall(SYS_gettid),blocked_signals[i]));
         assert(!syscall(SYS_tkill,syscall(SYS_gettid),SIGSTOP));
         uint64_t observed=0;
@@ -173,9 +171,6 @@ static void deferred_stop(int inject,unsigned pending,int race) {
         }
         _exit(0);
     }
-    close(channel[0]);
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)PTRACE_O_EXITKILL));
-    assert(write(channel[1],"s",1)==1); close(channel[1]);
     int status; assert(waitpid(pid,&status,0)==pid && status==((SIGSTOP<<8)|0x7f));
     if (pending) check_pending(pid,pending);
     siginfo_t original; assert(!ptrace(PTRACE_GETSIGINFO,pid,NULL,&original));

@@ -40,7 +40,7 @@ md_guest_signal_entry:
     ldp x10, x11, [x9, #(MD_SIGNAL_ENTRY_INFO+\offset)]
     stp x10, x11, [x1, #\offset]
 .endr
-    add x9, x9, #16
+    add x9, x9, #MD_SIGNAL_ENTRY_PENDING
     stlr wzr, [x9]
 md_guest_signal_entry_committed:
     br x17

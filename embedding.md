@@ -80,7 +80,9 @@ cpack --config build-release/CPackConfig.cmake -B artifacts
 
 CPack produces a stripped, versioned `tar.gz` and SHA-256 checksum for the selected host platform.
 Only the Shroot install component is included, not fixture executables or source
-caches. Client-only archives have a `-client` filename suffix and no execution
+caches. Shipped payload directories have mode `0755` regardless of the packager's
+umask. This does not change permissions of installed stores. Client-only
+archives have a `-client` filename suffix and no execution
 engine. A third-party shared SQLite remains the integrator's packaging obligation.
 The `bundle_*` tests install and relocate the default static-dependency package,
 audit its ELF dependencies and execute the shared native client/CLI workflow.
@@ -236,6 +238,12 @@ directory to the final guest `PATH`, preserving image and user overrides.
 It does not expose host paths or authorize commands by itself. Integrators own
 their authorization and can supply ordinary attachments, environment values
 and lifetime descriptors through this common launch contract.
+
+For [Unix sockets](library.md#connect-to-a-host-unix-socket), a
+`shroot_socket_route` maps a **guest source** to a **host target**.
+`SHROOT_SOCKET_HOST_PATH` selects a filesystem socket; the other kinds
+target abstract names. A `shroot_bind` goes the other way: attach a
+**host source** at a **guest target** when the client needs directory lookup.
 
 A `shroot_bind` with kind `SHROOT_BIND_FUSE` or `SHROOT_BIND_FUSE_READONLY`
 attaches a host-provided filesystem at its guest target. Its source names a

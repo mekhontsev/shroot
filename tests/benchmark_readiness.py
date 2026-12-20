@@ -12,7 +12,7 @@ from fixture_executor import FixtureExecutor
 
 CONTROL_WORKLOADS = ('fd-dup', 'fd-dup-floor', 'fd-stat', 'fd-flags', 'fd-ioctl', 'fd-bytes', 'fd-range',
                      'identity', 'process-identity', 'uname', 'ipc-nowait', 'socket-nowait', 'socket-rights',
-                     'epoll-vector-ready', 'epoll-signalfd-ready', 'select-sparse')
+                     'socket-rights-cycle', 'epoll-vector-ready', 'epoll-signalfd-ready', 'epoll-fifo-ready', 'select-sparse')
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

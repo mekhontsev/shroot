@@ -936,14 +936,19 @@ descriptor contract. It snapshots only live tracked endpoints belonging to the
 selected logical network namespace. Logical addresses, ports and guest owner IDs
 come from the endpoint model; the matching native socket inode supplies kernel
 state and queue counters. This is not a dump of Android's host sockets. The
-IPv4 and IPv6 tables project their corresponding live endpoint families.
-When host policy denies the native tables, owned endpoints remain visible with
-their managed bind/listen/connect state. Native queue, timer and retry counters
-are then zero; TCP shutdown substates are not observed. This fallback requires
-neither retained socket descriptions nor interception of ordinary stream IO.
+socket family selects the table, so an IPv4-mapped IPv6 socket appears only
+in `tcp6` or `udp6`, even when routing uses its IPv4 address.
+
+Private Unix loopback carriers have no native IP row. They use the managed
+bind/listen/connect state, as do IP sockets when host policy conceals the
+native table. For these entries queue, timer and retry counters are zero
+and TCP shutdown substates are not observed. A snapshot with no matching IP
+carrier does not open a host table. Neither path retains socket descriptions
+or intercepts ordinary stream IO for observation.
 Unowned terminal entries such as TIME_WAIT sockets are not synthesized.
 An open retains its selected namespace across setns; dup shares the offset,
-and reading from offset zero refreshes the snapshot. Unmanaged host networking
+and reading from offset zero refreshes the snapshot. A failed refresh leaves
+the previous snapshot intact for nonzero offsets. Unmanaged host networking
 keeps the native proc path and its permission failures.
 
 ## Namespace-Owned Sysfs

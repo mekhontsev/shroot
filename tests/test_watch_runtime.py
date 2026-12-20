@@ -21,6 +21,8 @@ def main():
     KernelProfile.add_argument(parser)
     FixtureExecutor.add_argument(parser)
     args = parser.parse_args()
+    if args.gio and not args.userspace:
+        parser.error("--gio requires --userspace")
     profile = KernelProfile(args.kernel_profile)
     tag = uuid.uuid4().hex
     executor = FixtureExecutor.connect(args.build, args.executor, 'watch')
@@ -46,7 +48,9 @@ def main():
     try:
         command("mkdir -p " + directory + "/rootfs/bin " + directory + "/rootfs/tmp")
         controls = ("watch_queue", "watch_read", "watch_activation")
-        binaries = ["bootstrap", "supervisor", "run", "service", "capabilities", "watch_guest", "watch_launch", "watch_store", *controls]
+        binaries = ["bootstrap", "supervisor", "run", "service", "capabilities", "watch_launch", "watch_store", *controls]
+        if not args.rootfs:
+            binaries.append("watch_guest")
         if args.contracts:
             binaries.extend(("test_inodes", "test_import", "test_rpc"))
         for name in binaries:
@@ -59,15 +63,14 @@ def main():
         runner = shlex.join([runner_path, '--user', args.user])
         if args.rootfs:
             report["uploads"].append(executor.upload(args.rootfs, directory + "/rootfs.tar.gz"))
-            command("tar -xzf " + directory + "/rootfs.tar.gz -C " + directory + "/rootfs")
+            command("tar -xpzf " + directory + "/rootfs.tar.gz -C " + directory + "/rootfs")
         if args.userspace:
             report["uploads"].append(executor.upload(args.userspace, directory + "/userspace.tar.gz"))
-            command("tar -xzf " + directory + "/userspace.tar.gz -C " + directory + "/rootfs")
+            command("tar -xpzf " + directory + "/userspace.tar.gz -C " + directory + "/rootfs")
         if args.gio:
-            assert args.userspace, "--gio requires --userspace"
             report["uploads"].append(executor.upload(args.gio, directory + "/rootfs/bin/watch-gio"))
             command("chmod 755 " + directory + "/rootfs/bin/watch-gio")
-        command('chmod 755 ' + directory + '/rootfs ' + directory + '/rootfs/bin; chmod 1777 '
+        command('chmod 755 ' + directory + '/rootfs ' + directory + '/rootfs/bin && chmod 1777 '
                 + directory + '/rootfs/tmp')
         for name in controls:
             command("timeout 60 " + executable(name))
@@ -84,6 +87,8 @@ def main():
         command("timeout 60 " + observe + runner + " --store "
                 + directory + "/store -- /bin/watch protected-all /tmp/protected-all")
         for entry in (0, 1):
+            command("timeout 60 " + runner + f" --env SHROOT_MACHINE_ENTRY={entry} --store "
+                    + directory + "/store -- /bin/watch copy-received")
             command("timeout 60 " + observe + runner + f" --env SHROOT_MACHINE_ENTRY={entry} --store "
                     + directory + "/store -- /bin/watch receive-filtered")
         command("timeout 60 " + observe + runner + " --store "

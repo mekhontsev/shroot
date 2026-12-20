@@ -23,8 +23,8 @@
 enum { BUCKETS=61 };
 struct md_fd_loan {
     atomic_uint refs;
-    atomic_int active;
-    const struct md_fd_origins *home;
+    /* Only the operation pins this table. Copied slots may outlive it. */
+    _Atomic(const struct md_fd_origins *) home;
 };
 struct md_fd_loan_slot {
     struct md_fd_loan_slot *next,*previous;
@@ -55,7 +55,7 @@ struct md_fd_pending_mark {
 };
 struct md_fd_origins {
     atomic_uint refs;
-    unsigned owners;
+    atomic_uint owners;
     pthread_mutex_t lock;
     struct md_fd_origin_entry **buckets;
     struct md_resource_queue order;
@@ -99,7 +99,7 @@ static void entry_unlink(struct md_fd_origins *t,struct md_fd_origin_entry *e) {
 struct md_fd_loan *md_fd_loan_new(struct md_fd_origins *home) {
     if (!home) { errno=EINVAL; return NULL; }
     struct md_fd_loan *loan=calloc(1,sizeof(*loan));
-    if (loan) { atomic_init(&loan->refs,1); atomic_init(&loan->active,1); loan->home=home; }
+    if (loan) { atomic_init(&loan->refs,1); atomic_init(&loan->home,home); }
     return loan;
 }
 static struct md_fd_loan *loan_retain(struct md_fd_loan *loan) {
@@ -107,10 +107,10 @@ static struct md_fd_loan *loan_retain(struct md_fd_loan *loan) {
     return loan;
 }
 void md_fd_loan_end(struct md_fd_loan *loan) {
-    if (loan) atomic_store_explicit(&loan->active,0,memory_order_release);
+    if (loan) atomic_store_explicit(&loan->home,NULL,memory_order_release);
 }
 int md_fd_loan_active_in(const struct md_fd_loan *loan,const struct md_fd_origins *table) {
-    return loan && loan->home==table && atomic_load_explicit(&loan->active,memory_order_acquire);
+    return loan && table && atomic_load_explicit(&loan->home,memory_order_acquire)==table;
 }
 void md_fd_loan_release(struct md_fd_loan *loan) {
     if (loan && atomic_fetch_sub_explicit(&loan->refs,1,memory_order_acq_rel)==1) free(loan);
@@ -154,7 +154,8 @@ struct md_fd_origins *md_fd_origins_new(void) {
     if (error) { free(t); errno=error; return NULL; }
     error=md_resource_queue_init(&t->order);
     if (error) { pthread_mutex_destroy(&t->lock); free(t); errno=-error; return NULL; }
-    atomic_init(&t->refs,1); atomic_init(&t->loans,0); t->owners=1; t->generation=1;
+    atomic_init(&t->refs,1); atomic_init(&t->owners,1); atomic_init(&t->loans,0);
+    t->generation=1;
     return t;
 }
 struct md_fd_origins *md_fd_origins_pin(struct md_fd_origins *t) {
@@ -171,8 +172,16 @@ void md_fd_origins_unpin(struct md_fd_origins *t) {
     if (t->buckets) for (unsigned i=0;i<BUCKETS;++i) dispose(t->buckets[i]);
     free(t->buckets); md_resource_queue_destroy(&t->order); pthread_mutex_destroy(&t->lock); free(t);
 }
+/* Only the supervisor changes task ownership. A broker turn excludes new
+ * sharers but can overlap a peer's exit. Pins, not this count, protect memory. */
+static void change_owners(struct md_fd_origins *t,int delta) {
+    unsigned owners=atomic_load_explicit(&t->owners,memory_order_relaxed);
+    atomic_store_explicit(&t->owners,owners+delta,memory_order_relaxed);
+}
 void md_fd_origins_release(struct md_fd_origins *t) {
-    if (t) { --t->owners; md_fd_origins_unpin(t); }
+    if (!t) return;
+    change_owners(t,-1);
+    md_fd_origins_unpin(t);
 }
 
 /* Each committed mark separates native calls already admitted from future
@@ -421,7 +430,10 @@ static int ensure_buckets(struct md_fd_origins *t) {
 }
 struct md_fd_origins *md_fd_origins_fork(struct md_fd_origins *t, int shared) {
     if (!t) { errno=EINVAL; return NULL; }
-    if (shared) { ++t->owners; return md_fd_origins_pin(t); }
+    if (shared) {
+        change_owners(t,1);
+        return md_fd_origins_pin(t);
+    }
     struct md_fd_origins *copy=md_fd_origins_new();
     if (!copy) return NULL;
     int error=0;
@@ -445,7 +457,7 @@ struct md_fd_origins *md_fd_origins_fork(struct md_fd_origins *t, int shared) {
     return copy;
 }
 struct md_fd_origins *md_fd_origins_unshare_prepare(struct md_fd_origins *t) {
-    return md_fd_origins_fork(t,t && t->owners==1);
+    return md_fd_origins_fork(t,md_fd_origins_sole_owner(t));
 }
 static struct md_fd_origin_entry **slot(struct md_fd_origins *t, int fd) {
     struct md_fd_origin_entry **p=&t->buckets[(unsigned)fd%BUCKETS];
@@ -537,7 +549,6 @@ int md_fd_origins_validate(const struct md_fd_order *turn,uint64_t generation) {
 static int describe_entry(const struct md_fd_origin_entry *e,struct md_fd_native *out) {
     if (!e || !e->object || e->uncertain || e->loan || e->channel || e->native_io) return 0;
     struct md_fs_anchor *origin=md_fs_anchor_direct(e->object);
-    if (origin && md_fd_object_selectors(e->object)) origin=NULL;
     *out=(struct md_fd_native){.kind=md_fs_anchor_kind(origin),.flags=e->flags,.origin=origin};
     return 1;
 }
@@ -556,7 +567,8 @@ int md_fd_origins_matches_native(struct md_fd_origins *t,int fd,const struct md_
      * annotation can establish its own identity, not continuity with a
      * pinless predecessor. Dup and fork retain the exact annotation. */
     int match=describe_entry(existing(t,fd),&slot) && (slot.origin==origin
-        || (md_fs_anchor_fd(origin)>=0 && md_fs_anchor_same(slot.origin,origin)));
+        || (md_fs_anchor_fd(origin)>=0 && md_fs_anchor_same(slot.origin,origin)
+            && md_fs_anchor_status_flags(origin)==md_fs_anchor_status_flags(slot.origin)));
     pthread_mutex_unlock(&t->lock); return match;
 }
 int md_fd_origins_native(const struct md_fd_order *turn,int fd,struct md_fd_native *out) {
@@ -779,8 +791,7 @@ int md_fd_origins_reserve_slot(struct md_fd_origin_update *update,unsigned flags
     return update->entry ? 0 : -ENOMEM;
 }
 static int prepare_loan(struct md_fd_origin_update *update,struct md_fd_loan *loan,int temporary) {
-    if (!update || !loan || update->table!=loan->home
-            || !atomic_load_explicit(&loan->active,memory_order_acquire)) return -EINVAL;
+    if (!update || !md_fd_loan_active_in(loan,update->table)) return -EINVAL;
     if (temporary && !update->entry) {
         int error=md_fd_origins_reserve_slot(update,FD_CLOEXEC);
         if (error) return error;
@@ -811,7 +822,7 @@ int md_fd_origins_has_loans(struct md_fd_origins *t) {
     return t && atomic_load_explicit(&t->loans,memory_order_acquire)!=0;
 }
 int md_fd_origins_sole_owner(const struct md_fd_origins *t) {
-    return t && t->owners==1;
+    return t && atomic_load_explicit(&t->owners,memory_order_relaxed)==1;
 }
 int md_fd_origins_exclusive(const struct md_fd_order *turn) {
     return turn && md_fd_order_state(turn)==MD_RESOURCE_ORDER_RUNNING
@@ -1119,7 +1130,7 @@ void md_fd_origins_exec_collect(struct md_fd_origins *t,struct md_fd_closed *clo
 }
 void md_fd_origins_exec(struct md_fd_origins *t) { md_fd_origins_exec_collect(t,NULL); }
 void md_fd_origins_exit_collect(struct md_fd_origins *t,struct md_fd_closed *closed) {
-    if (t && t->owners==1) remove_entries(t,0,UINT_MAX,RETIRE_CLOSE,0,-1,closed);
+    if (md_fd_origins_sole_owner(t)) remove_entries(t,0,UINT_MAX,RETIRE_CLOSE,0,-1,closed);
 }
 
 int md_fd_order_begin(struct md_fd_origins *t, struct md_fd_order *op, struct md_resource_wakeup *wake) {
@@ -1141,6 +1152,12 @@ int md_fd_order_move(struct md_fd_order *from,struct md_fd_order *to) {
     if (to->table) return -EBUSY;
     int error=md_resource_order_move(&from->order,&to->order);
     if (!error) { to->table=from->table; from->table=NULL; }
+    return error;
+}
+int md_fd_activation_take(struct md_fd_activation *a,struct md_fd_order *from,int number) {
+    if (!a || number<0 || md_fd_order_state(from)!=MD_RESOURCE_ORDER_RUNNING) return -EINVAL;
+    int error=md_fd_order_move(from,&a->files);
+    if (!error) a->number=number;
     return error;
 }
 static int retired(struct md_fd_order *op, int result) {

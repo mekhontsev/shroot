@@ -5,7 +5,7 @@
 #include "network_route_ip.h"
 #include "network_conntrack.h"
 #include "network_proc.h"
-#include "control_epoll.h"
+#include "test_epoll_delivery.h"
 #include "fd_selector.h"
 #include "test_network_fixture.h"
 #include "guest_identity.h"
@@ -61,9 +61,9 @@ static void connection_rearm(struct md_control_epoll *queues[2],struct md_fd_obj
     assert(captured>=0);
     assert(!md_control_epoll_ctl(queue,EPOLL_CTL_ADD,fd,object,provider,&event,captured));
     close(captured);
-    assert(md_control_epoll_collect(queue,&observed,1)==1);
+    assert(md_test_epoll_collect(queue,&observed,1)==1);
     assert(observed.events==EPOLLOUT && observed.data.u64==43);
-    assert(!md_control_epoll_collect(queue,&observed,1));
+    assert(!md_test_epoll_collect(queue,&observed,1));
 
     /* No capture on MOD. A future read edge and an already readable rearm
      * must both work after the original write-only one-shot fired. */
@@ -72,18 +72,18 @@ static void connection_rearm(struct md_control_epoll *queues[2],struct md_fd_obj
         ++event.data.u64;
         assert(!md_control_epoll_ctl(queue,EPOLL_CTL_MOD,fd,object,provider,&event,-1));
         if (!i) {
-            assert(!md_control_epoll_collect(queue,&observed,1));
+            assert(!md_test_epoll_collect(queue,&observed,1));
             assert(write(peer,"y",1)==1);
         }
         struct pollfd source={.fd=md_control_epoll_descriptor(queue),.events=POLLIN};
         /* EVENT_WAIT: a missed edge or rearm fails on timeout. */
         assert(poll(&source,1,2000)==1 && source.revents==POLLIN);
-        assert(md_control_epoll_collect(queue,&observed,1)==1);
+        assert(md_test_epoll_collect(queue,&observed,1)==1);
         assert(observed.events==EPOLLIN && observed.data.u64==event.data.u64);
-        assert(!md_control_epoll_collect(queue,&observed,1));
+        assert(!md_test_epoll_collect(queue,&observed,1));
         assert(!poll(&source,1,0));
         /* Rearming this one-shot must neither consume nor replay the sibling's edge. */
-        assert(md_control_epoll_collect(queues[1],&observed,1)==(i ? 0 : 1));
+        assert(md_test_epoll_collect(queues[1],&observed,1)==(i ? 0 : 1));
         if (!i) assert(observed.events==EPOLLIN && observed.data.u64==42);
     }
     char byte;
@@ -117,13 +117,13 @@ static void connection_observers(struct md_network_namespace *n,unsigned family,
          * readable. Both independent observers must then report that edge. */
         assert(poll(&received,1,2000)==1 && received.revents==POLLIN);
         for (unsigned i=0;i<2;++i) {
-            assert(md_control_epoll_collect(queues[i],&observed,1)==1);
+            assert(md_test_epoll_collect(queues[i],&observed,1)==1);
             assert(observed.events==EPOLLIN && observed.data.u64==42);
         }
         char byte;
         assert(read(fd,&byte,1)==1 && byte=='x');
         for (unsigned i=0;i<2;++i) {
-            assert(md_control_epoll_collect(queues[i],&observed,1)==0);
+            assert(md_test_epoll_collect(queues[i],&observed,1)==0);
             struct pollfd source={.fd=md_control_epoll_descriptor(queues[i]),.events=POLLIN};
             int count=poll(&source,1,0);
             if (count!=0) {
@@ -134,7 +134,7 @@ static void connection_observers(struct md_network_namespace *n,unsigned family,
                 long mask=provider.ops->poll(provider.context);
                 /* Distinguish a single stale wake from a self-renewing one. */
                 struct epoll_event extra={0};
-                int collected=md_control_epoll_collect(queues[i],&extra,1);
+                int collected=md_test_epoll_collect(queues[i],&extra,1);
                 struct pollfd again={.fd=source.fd,.events=POLLIN};
                 int pending=poll(&again,1,0);
                 if (pending<0) pending=-errno;
@@ -155,7 +155,7 @@ static void connection_observers(struct md_network_namespace *n,unsigned family,
     char byte;
     assert(recv(peer,&byte,1,MSG_DONTWAIT)==0);
     for (unsigned i=0;i<2;++i) {
-        assert(!md_control_epoll_collect(queues[i],&observed,1));
+        assert(!md_test_epoll_collect(queues[i],&observed,1));
         md_control_epoll_release(queues[i]);
     }
     close(peer); close(server);
@@ -180,12 +180,12 @@ static void refused_connect(struct md_network_namespace *n,const struct md_inet_
     /* Forwarder cannot process either leg under this lock. Native writability
      * must not leak through the still-pending destination handshake. */
     assert(provider.ops->poll(provider.context)==0);
-    assert(md_control_epoll_collect(queue,&observed,1)==0);
+    assert(md_test_epoll_collect(queue,&observed,1)==0);
     pthread_mutex_unlock(&n->fabric->lock);
     struct timespec start,now;
     assert(!clock_gettime(CLOCK_MONOTONIC,&start));
     for (;;) {
-        int count=md_control_epoll_collect(queue,&observed,1);
+        int count=md_test_epoll_collect(queue,&observed,1);
         assert(count>=0);
         if (count) break;
         assert(!clock_gettime(CLOCK_MONOTONIC,&now));
@@ -1429,15 +1429,15 @@ void test_network_endpoint(void) {
     assert(!getsockname(s,(void *)&real_b,&length) && real_a.sin_port!=real_b.sin_port);
     assert(!md_network_endpoint_listen(first,f,1));
     assert(!md_network_endpoint_listen(second,s,1));
-    struct md_network_endpoint_info *entries=NULL;
-    size_t count=0;
-    assert(!md_network_endpoint_snapshot(a,IPPROTO_TCP,&entries,&count));
+    struct md_network_endpoint_table snapshot;
+    assert(!md_network_endpoint_snapshot(a,AF_INET,IPPROTO_TCP,&snapshot));
+    struct md_network_endpoint_info *entries=snapshot.items;
     struct stat st,other;
     assert(!fstat(f,&st) && !fstat(s,&other));
-    assert(count==1 && entries[0].inode==st.st_ino && entries[0].uid==1000
+    assert(snapshot.count==1 && snapshot.native_count==1 && entries[0].inode==st.st_ino && entries[0].uid==1000
         && entries[0].local.port==htons(80) && entries[0].state==TCP_LISTEN);
     free(entries);
-    struct md_control_file table=md_network_proc_new(a,MD_NET_TABLE_TCP);
+    struct md_control_file table=md_network_proc_new(a,MD_PROC_NET_TCP);
     assert(table.ops);
     struct md_control_actor actor={.identity=&identity};
     char text[4096]={0};
@@ -1451,13 +1451,13 @@ void test_network_endpoint(void) {
     void *reopened=table.ops->open(table.context,&(struct md_control_opener){.identity=&identity},O_RDONLY);
     assert(reopened && reopened!=table.context);
     table.ops->release(reopened); md_control_file_release(table);
-    table=md_network_proc_new(a,MD_NET_TABLE_TCP6);
+    table=md_network_proc_new(a,MD_PROC_NET_TCP6);
     assert(table.ops);
     bytes=table.ops->read(table.context,&actor,text,sizeof(text)-1,0);
     assert(bytes>0); text[bytes]=0;
     assert(strchr(text,'\n')==text+bytes-1);
     md_control_file_release(table);
-    table=md_network_proc_new(offline,MD_NET_TABLE_TCP6);
+    table=md_network_proc_new(offline,MD_PROC_NET_TCP6);
     assert(table.ops);
     bytes=table.ops->read(table.context,&actor,text,sizeof(text)-1,0);
     assert(bytes>0); text[bytes]=0;

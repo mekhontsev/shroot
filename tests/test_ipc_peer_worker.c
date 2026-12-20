@@ -21,7 +21,6 @@
 #include "control_epoll.h"
 #include "descriptor_inode.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include "test_fd_flags.h"
@@ -80,15 +79,7 @@ static void descriptor_balance(unsigned before,const char *scenario,unsigned mod
     unsigned after=md_test_open_fds();
     if (after!=before) {
         fprintf(stderr,"FD balance %s mode=%u protected=%u before=%u after=%u\n",scenario,mode,protected,before,after);
-        DIR *dir=opendir("/proc/self/fd"); assert(dir);
-        struct dirent *entry;
-        while ((entry=readdir(dir))) if (entry->d_name[0]!='.') {
-            char target[PATH_MAX];
-            ssize_t size=readlinkat(dirfd(dir),entry->d_name,target,sizeof(target)-1);
-            if (size>=0) { target[size]=0; fprintf(stderr,"FD %s %s%s\n",entry->d_name,target,
-                atoi(entry->d_name)==dirfd(dir) ? " (diagnostic directory)" : ""); }
-        }
-        closedir(dir);
+        md_test_dump_fds();
     }
     assert(after==before);
 }
@@ -135,6 +126,9 @@ static void run(struct md_fs_work *base, struct md_filesystem *fs, int error) {
         struct md_received_fds *data=NULL;
         struct md_received_message plan;
         unsigned count=w->received->count-1;
+        plan.entries[count].index=-2;
+        if (count<MD_FD_RECEIPT_MAX) plan.first[count+1]=37;
+        plan.truncated=1;
         int indices[253];
         for (unsigned i=0;i<count;++i) indices[i]=(int)(count-i);
         /* Leave room for inspection but not a second copy of the message. */
@@ -148,7 +142,9 @@ static void run(struct md_fs_work *base, struct md_filesystem *fs, int error) {
         assert(!setrlimit(RLIMIT_NOFILE,&saved));
         if (error) fprintf(stderr,"native datagram inspection: %s\n",strerror(-error));
         assert(!error);
-        assert(!data && plan.count==count);
+        assert(!data && plan.count==count && !plan.truncated);
+        assert(plan.entries[count].index==-2);
+        if (count<MD_FD_RECEIPT_MAX) assert(plan.first[count+1]==37);
         for (unsigned i=0;i<count;++i) {
             struct stat original,delivered;
             assert(!plan.entries[i].flags && plan.entries[i].index==indices[i]
@@ -689,6 +685,25 @@ static void transfer_join(const char *path, unsigned kind) {
     transfer_close(&f); assert(md_test_open_fds()==before);
     printf("PASS capsule shutdown kind=%u: join retires undelivered result without callback\n",kind);
 }
+static void native_short_capture(struct transfer_fixture *f) {
+    /* A native receiver has no carrier for an authenticated truncation flag.
+     * Reject before publication, without affecting a later complete send. */
+    for (unsigned count=0;count<=1;++count) {
+        struct md_fd_message *message=object_snapshot((struct md_fd_object *[]){NULL,NULL},2);
+        assert(!md_fd_message_truncate(message,count));
+        struct md_received_fds *source=captured(f->capture->fds,count+1);
+        struct transfer_result result={.owner=pthread_self()};
+        assert(md_ipc_origins_prepare(f->service[0],message,source,transfer_ready,
+            &result,&result.request)==-EINVAL && !result.request);
+        source->truncated=1;
+        assert(!md_ipc_origins_prepare(f->service[0],message,source,transfer_ready,&result,&result.request));
+        md_received_fds_release(source);
+        md_fd_message_release(message);
+        transfer_wait(&f->owner[0],&result);
+        assert(result.error==-EACCES && md_ipc_origins_take(&result.request,&result.received,NULL)==-EACCES);
+        assert(!result.received && !result.request);
+    }
+}
 static void transfer_native(const char *path, unsigned mode, unsigned phase) {
     unsigned before=md_test_open_fds(); struct transfer_fixture f; transfer_new(&f,path);
     int app[2];
@@ -700,6 +715,7 @@ static void transfer_native(const char *path, unsigned mode, unsigned phase) {
     }
     close(f.capture->fds[0]); f.capture->fds[0]=fcntl(app[0],F_DUPFD_CLOEXEC,0);
     assert(f.capture->fds[0]>=0); close(app[0]);
+    if (!phase && mode!=3) native_short_capture(&f);
     struct md_received_fds *original=f.capture;
     int numbers[254]; memcpy(numbers,original->fds,sizeof(numbers));
     struct owner *o=&f.owner[0]; struct transfer_result *r=&f.result[0];
@@ -842,6 +858,23 @@ static void transfer_addressed(const char *path, unsigned mode) {
     owner_close(&o); md_ipc_origins_destroy(service); descriptor_balance(before,"addressed",mode,0);
     printf("PASS addressed peer mode=%u: resolved destination selects capsule and credentials, exact cleanup\n",mode);
 }
+static void inspect_datagram(struct owner *o,int receiver,const int *fds,unsigned count) {
+    int numbers[1+MD_FD_RECEIPT_MAX]={receiver};
+    assert(count && count<=MD_FD_RECEIPT_MAX);
+    memcpy(numbers+1,fds,count*sizeof(*fds));
+    struct md_received_fds *source=captured(numbers,count+1);
+    struct work inspect={.operation=NATIVE_DATAGRAM,.received=source};
+    submit(o,&inspect); finish(o,&inspect); md_received_fds_release(source);
+}
+static int packet_error(struct owner *o,int receiver) {
+    int pair[2]; control(pair);
+    assert(write(pair[0],"x",1)==1 && !close(pair[1]));
+    if (o) inspect_datagram(o,receiver,pair,1);
+    int error; socklen_t size=sizeof(error);
+    assert(!getsockopt(pair[0],SOL_SOCKET,SO_ERROR,&error,&size) && size==sizeof(error));
+    assert(!close(pair[0]));
+    return error;
+}
 static void transfer_native_datagram(const char *path) {
     unsigned before=md_test_open_fds(); struct owner o=owner_new(path);
     int receiver=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0); assert(receiver>=0);
@@ -850,24 +883,44 @@ static void transfer_native_datagram(const char *path) {
     assert(!bind(receiver,(void *)&address,sizeof(address)));
     struct work bound={.operation=DATAGRAM_BIND,.fds={receiver,-1}};
     submit(&o,&bound); finish(&o,&bound);
-    int sockets[2],pipefd[2];
-    assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0,sockets));
+    int pipefd[2];
     assert(!pipe2(pipefd,O_NONBLOCK|O_CLOEXEC));
     int directory=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(directory>=0);
+    int anchor=open(path,O_PATH|O_CLOEXEC); assert(anchor>=0);
+    inspect_datagram(&o,receiver,&anchor,1);
+    assert(!close(anchor));
+    int expected=packet_error(NULL,receiver);
+    assert(packet_error(&o,receiver)==expected);
+    int listener=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0); assert(listener>=0);
+    inspect_datagram(&o,receiver,&listener,1);
+    assert(!bind(listener,(void *)&address,sizeof(address)) && !listen(listener,1));
+    inspect_datagram(&o,receiver,&listener,1);
+    int client=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
+    assert(client>=0 && !connect(client,(void *)&address,sizeof(address)));
+    inspect_datagram(&o,receiver,&listener,1);
+    int peer=accept4(listener,NULL,NULL,SOCK_CLOEXEC);
+    assert(peer>=0 && !close(peer) && !close(client) && !close(listener));
     const char bytes[]="native queued data";
-    assert(write(sockets[0],bytes,sizeof(bytes))==sizeof(bytes));
-    int native[]={directory,pipefd[0],sockets[0],sockets[1]};
-    int numbers[254]={receiver};
-    for (unsigned pass=0;pass<2;++pass) {
-        unsigned count=pass ? 4 : 253;
-        for (unsigned i=0;i<count;++i) numbers[i+1]=native[i%4];
-        struct md_received_fds *source=captured(numbers,count+1);
-        struct work inspect={.operation=NATIVE_DATAGRAM,.received=source};
-        submit(&o,&inspect); finish(&o,&inspect); md_received_fds_release(source);
+    const int types[]={SOCK_STREAM,SOCK_SEQPACKET,SOCK_DGRAM};
+    for (unsigned i=0;i<3;++i) {
+        int sockets[2];
+        assert(!socketpair(AF_UNIX,types[i]|SOCK_CLOEXEC|SOCK_NONBLOCK,0,sockets));
+        assert(write(sockets[0],bytes,sizeof(bytes))==sizeof(bytes));
+        int native[]={directory,pipefd[0],sockets[0],sockets[1]};
+        if (!i) {
+            int full[MD_FD_RECEIPT_MAX];
+            for (unsigned j=0;j<MD_FD_RECEIPT_MAX;++j) full[j]=native[j%4];
+            inspect_datagram(&o,receiver,full,MD_FD_RECEIPT_MAX);
+        }
+        int offset=1;
+        assert(!setsockopt(sockets[1],SOL_SOCKET,SO_PEEK_OFF,&offset,sizeof(offset)));
+        inspect_datagram(&o,receiver,native,4);
+        char out[sizeof(bytes)];
+        assert(recv(sockets[1],out,1,MSG_PEEK)==1 && out[0]==bytes[offset]);
+        assert(read(sockets[1],out,sizeof(out))==sizeof(out) && !memcmp(out,bytes,sizeof(out)));
+        assert(!close(sockets[0]) && !close(sockets[1]));
     }
-    char out[sizeof(bytes)];
-    assert(read(sockets[1],out,sizeof(out))==sizeof(out) && !memcmp(out,bytes,sizeof(out)));
-    close(directory); close(pipefd[0]); close(pipefd[1]); close(sockets[0]); close(sockets[1]); close(receiver);
+    close(directory); close(pipefd[0]); close(pipefd[1]); close(receiver);
     owner_close(&o); descriptor_balance(before,"native datagram",0,0);
     puts("PASS native datagram rights: ordinary files, pipes, empty and queued sockets, exact cleanup");
 }

@@ -2,6 +2,7 @@
 """Run prepared userspace through the shared Android executor fixtures."""
 import argparse
 from fixture_executor import FILTER_OBSERVER, FixtureExecutor, filter_observer_prefix
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -20,14 +21,22 @@ def main():
     parser.add_argument("--output", type=Path)
     FixtureExecutor.add_argument(parser, android_only=True)
     args = parser.parse_args()
-    manifest = json.loads((args.build / "manifest.json").read_text())
-    archive = args.build / Path(next(p["file"] for p in manifest["packages"] if p["name"] == "gzip")).name
-    with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(archive)]))) as package:
-        package_links = [member for member in package.getmembers() if member.islnk()]
-        uncompress = next(member for member in package.getmembers() if member.name.endswith("/uncompress"))
-        gunzip = next(member for member in package.getmembers() if member.name.endswith("/gunzip"))
     if args.executor == 'app' and args.native_build is None:
         parser.error('--executor app requires --native-build matching the installed fixture APK')
+    metadata = (args.build / "manifest.json").read_bytes()
+    manifest = json.loads(metadata)
+    if args.packages:
+        gzip = next(p for p in manifest["packages"] if p["name"] == "gzip")
+        archive = args.build / Path(gzip["file"]).name
+        with archive.open('rb') as source:
+            if hashlib.file_digest(source, 'sha256').hexdigest() != gzip['sha256']:
+                parser.error('gzip package differs from the prepared manifest')
+        with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(archive)]))) as package:
+            package_links = any(member.islnk() for member in package.getmembers())
+            uncompress = next(member for member in package.getmembers() if member.name.endswith("/uncompress"))
+            gunzip = next(member for member in package.getmembers() if member.name.endswith("/gunzip"))
+            if not (uncompress.islnk() or uncompress.issym()):
+                parser.error('gzip archive does not declare the expected uncompress link')
     output = args.output or args.build / ('results-' + args.executor)
     executor = FixtureExecutor.connect(output, args.executor, 'prepared', config=args.config, server=args.server)
     root = executor.root
@@ -37,10 +46,12 @@ def main():
     def command(value):
         return executor.execute(value, 210, capture=True)
 
-    def check(name, value, code=0, contains=None, limitation=False):
+    def check(name, value, code=0, contains=None, limitation=False, exact=None):
         result = command(value)
         fragments = [] if contains is None else contains if isinstance(contains, list) else [contains]
         ok = result["exitCode"] == code and all(fragment in result["output"] for fragment in fragments)
+        if exact is not None:
+            ok = ok and result["output"].splitlines() == [exact]
         results["checks"].append({"name": name, "passed": ok, "limitation": limitation, "command": value,
                                   "exitCode": result["exitCode"], "output": result["output"],
                                   "fixtureLimitations": [line[6:] for line in result["output"].splitlines()
@@ -52,7 +63,12 @@ def main():
 
     try:
         executor.upload(args.build / "bundle.tar.gz", root + "/bundle.tar.gz")
-        check("extract without package installation", "tar -xzf " + root + "/bundle.tar.gz -C " + root)
+        check("extract without package installation", "tar -xpzf " + root + "/bundle.tar.gz -C " + root)
+        check("bundle matches prepared manifest", "sha256sum " + root + "/manifest.json",
+              contains=hashlib.sha256(metadata).hexdigest())
+        if args.packages:
+            check("bundle matches gzip package", "sha256sum " + root + "/rootfs/tmp/md-hardlinks.deb",
+                  contains=gzip['sha256'])
         if args.executor == 'app':
             # Android executes immutable APK ELF files, not writable imported copies.
             for target in ['libshroot_guest_' + name + '.so' for name in ('supervisor', 'bootstrap', 'run', 'service', 'image')] + \
@@ -66,7 +82,7 @@ def main():
                 check('admit immutable ' + target, shlex.join(['ln', '-sf', executor.native_path(remote), remote]))
         launch = ("env PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp TMPDIR=/tmp LANG=C "
                   + root + "/libshroot_guest_supervisor.so " + root + "/libshroot_guest_bootstrap.so " + root + "/rootfs ")
-        check("selected Android identity", "id -u", contains=str(executor.uid) + '\n')
+        check("selected Android identity", "id -u", exact=str(executor.uid))
         check("kernel identity", "uname -a", contains="aarch64")
         check("page size observation", "getconf PAGE_SIZE")
         check("prepared executable and loader ownership", "timeout 30 " + root
@@ -188,10 +204,9 @@ def main():
             two = shlex.quote("/tmp/md-gzip/" + uncompress.name.removeprefix("./"))
             identity = ('a=$(/usr/bin/stat -c %d:%i ' + one + '); b=$(/usr/bin/stat -c %d:%i ' + two + '); test "$a" = "$b"'
                 if uncompress.islnk() else 'test -L ' + two + '; test "$(readlink ' + two + ')" = ' + shlex.quote(uncompress.linkname))
-            assert uncompress.islnk() or uncompress.issym()
             check("namespace archive preserves declared link type", "timeout 30 " + namespace + "/bin/dash -c "
                   + shlex.quote("set -eu; test -f " + one + "; " + identity))
-        check("Debian identity", "timeout 20 " + launch + "/usr/bin/id -u", contains=str(executor.uid) + '\n')
+        check("Debian identity", "timeout 20 " + launch + "/usr/bin/id -u", exact=str(executor.uid))
         check("Debian shell and child cat", "timeout 20 " + launch + "/bin/dash -c "
               + shlex.quote("/bin/cat /etc/md-guest-fixture"), contains="guest-value\n")
         check("pipeline and fork/exec", "timeout 20 " + launch + "/bin/dash -c "
@@ -210,7 +225,8 @@ def main():
         check("filesystem service transport, native FD transfer and failure boundaries", "timeout 60 " + launch
               + "/usr/bin/md-rpc-fixture /tmp/md-fs-service",
               contains=["PASS nested signal-handler RPC during pending outer call; errno unchanged",
-                        "PASS directory RPC: paging, shared dup/fork/exec cursor, service restart, cookies and concurrent readers",
+                        "PASS directory RPC: paging, shared dup/fork/exec cursor, service restart and cookies",
+                        "PASS eight RPC readers: one shared cursor, all entries delivered exactly once",
                         "PASS server death after commit is UNCONFIRMED, no replay; namespace recovered",
                         "PASS filesystem service fixture (explicit RPC, not guest syscall integration)"])
         check("statx translation inside coreutils", "timeout 20 " + launch

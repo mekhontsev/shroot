@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -60,6 +61,9 @@ static void planned(struct md_filesystem *fs,const char *path,unsigned flags,con
     struct md_fs_result r=call(fs,(struct md_fs_request){.operation=MD_FS_OPEN,
         .directory={-1,-1},.path={path,NULL},.flags=flags},
         &(struct md_fs_output){.origin=&origin,.native_open_plan=1});
+    if (r.error!=error || r.fd>=0)
+        fprintf(stderr,"planned %s flags=%#x: expected %d, got %d fd=%d kind=%d\n",
+            path,flags,error,r.error,r.fd,r.open_completion.kind);
     assert(r.error==error && r.fd<0);
     if (error) { assert(!origin); return; }
     assert(origin && r.open_completion.kind==MD_OPEN_PLAN);
@@ -87,9 +91,20 @@ static void mount_call(struct md_filesystem *fs, unsigned mode, unsigned flags,
     if (r.error) fprintf(stderr,"storage mount %s: %d\n",target,r.error);
     assert(!r.error);
 }
+static void reject_image(struct md_filesystem *fs,const char *path,int expected) {
+    struct md_image_identity image;
+    struct md_fs_anchor *origin=NULL;
+    struct md_fs_result r=call(fs,(struct md_fs_request){.operation=MD_FS_OPEN_IMAGE,
+        .directory={-1,-1},.path={path,NULL},.flags=O_NOFOLLOW},
+        &(struct md_fs_output){.data=&image,.capacity=sizeof(image),.origin=&origin});
+    if (r.error!=-expected) fprintf(stderr,"image %s: %d, expected %d\n",path,r.error,-expected);
+    assert(r.error==-expected && r.fd<0 && !origin);
+}
 static void image_aliases(struct md_filesystem *fs) {
     const char *paths[]={"/volume/program","/volume/dir/program-alias","/volume/program-link",
         "/alias/program","/alias/dir/program-alias","/alias/program-link"};
+    reject_image(fs,"/alias/value",EACCES);
+    reject_image(fs,"/volume/dir",EACCES);
     char ids[2][33];
     for (unsigned i=0;i<6;++i) {
         struct md_image_identity image;
@@ -101,6 +116,14 @@ static void image_aliases(struct md_filesystem *fs) {
         if (i%3==0) memcpy(ids[i/3],image.object,sizeof(image.object));
         else assert(!strcmp(ids[i/3],image.object));
         close(r.fd);
+        if (i%3==2) reject_image(fs,paths[i],ELOOP);
+        else {
+            r=call(fs,(struct md_fs_request){.operation=MD_FS_OPEN_IMAGE,
+                .directory={-1,-1},.path={paths[i],NULL},.flags=O_NOFOLLOW},
+                &(struct md_fs_output){.data=&image,.capacity=sizeof(image)});
+            assert(!r.error && r.fd>=0 && !strcmp(image.object,ids[i/3]));
+            close(r.fd);
+        }
     }
     assert(strcmp(ids[0],ids[1]));
     puts("PASS named image lookup: hardlinks and symlinks retain resolved names and per-mount identities");
@@ -165,10 +188,12 @@ static void socket_binds(const char *base) {
     struct md_fs_storage_cache storage={0};
     struct md_filesystem fs={.store=store,.storage=&storage};
     assert(!md_fs_mounts_open(&fs,NULL,0));
+    reject_image(&fs,"/socket",EACCES);
     mount_call(&fs,MD_FS_MOUNT_BIND,MS_BIND|MS_REC,"/mounted","/socket-alias");
     mount_call(&fs,MD_FS_MOUNT_REMOUNT,MS_REMOUNT|MS_BIND|MS_RDONLY,"/mounted",NULL);
     assert(!md_inode_unlink(store,-1,"/socket",0));
     assert(!md_inode_unlink(store,-1,"/socket-alias",0));
+    reject_image(&fs,"/mounted",EACCES);
     char endpoint[108];
     struct md_fs_output output={.data=endpoint,.capacity=sizeof(endpoint)};
     struct md_fs_result r=call(&fs,(struct md_fs_request){.operation=MD_FS_SOCKET_ADDRESS,
@@ -260,21 +285,23 @@ static void watches(struct md_filesystem *fs, const char *extra) {
     union { struct inotify_event align; char bytes[4096]; } events;
     ssize_t n=md_inode_watch_read(fs->store,reader,events.bytes,sizeof(events.bytes),NULL,NULL);
     assert(n>0);
-    unsigned seen=0, cookie=0;
+    const unsigned masks[]={IN_CREATE,IN_MOVED_FROM,IN_MOVED_TO,IN_DELETE};
+    unsigned index=0, cookie=0, base_seen=0;
     for (size_t at=0;at<(size_t)n;) {
-        struct inotify_event *e=(void *)(events.bytes+at);
-        assert(e->len && e->wd>0);
-        if (e->wd==base) { assert(e->mask==IN_CREATE && !strcmp(e->name,"watch-base")); seen|=1; }
-        else {
-            assert(e->wd==mounted);
-            if (e->mask==IN_CREATE) { assert(!strcmp(e->name,"watch-new")); seen|=2; }
-            else if (e->mask==IN_MOVED_FROM) { cookie=e->cookie; assert(cookie); seen|=4; }
-            else if (e->mask==IN_MOVED_TO) { assert(e->cookie==cookie); seen|=8; }
-            else { assert(e->mask==IN_DELETE && !strcmp(e->name,"watch-moved")); seen|=16; }
+        struct md_test_watch_event e;
+        assert(md_test_watch_next(events.bytes,(size_t)n,&at,&e));
+        if (e.wd==base) {
+            assert(!base_seen && e.mask==IN_CREATE && !e.cookie && !strcmp(e.name,"watch-base"));
+            base_seen=1;
+        } else {
+            assert(index<4 && e.wd==mounted && e.mask==masks[index]);
+            assert(!strcmp(e.name,index<2 ? "watch-new" : "watch-moved"));
+            if (index==1) { cookie=e.cookie; assert(cookie); }
+            else assert(e.cookie==(index==2 ? cookie : 0));
+            ++index;
         }
-        at+=sizeof(*e)+e->len;
     }
-    assert(seen==31);
+    assert(base_seen && index==4);
     close(reader); assert(!md_inode_watch_pump(fs->store));
     assert(md_test_open_fds()==before);
     puts("PASS mounted-store watches: one instance, independent sources, alias deduplication, external writer and cleanup");
@@ -285,6 +312,7 @@ static void fifo_custody(struct md_filesystem *fs) {
     struct md_inode_store *store=NULL;
     assert(!md_fs_storage_get(fs,&fs->mounts->tree->mounts[0],&store));
     assert(!md_inode_mknod(store,-1,"/fifo",S_IFIFO|0600,0));
+    reject_image(fs,"/alias/fifo",EACCES);
     struct md_fs_anchor *origins[2]={0};
     int endpoints[2];
     for (unsigned side=0;side<2;++side) {
@@ -741,8 +769,8 @@ void test_mount_storage(const char *base) {
     planned(&fs,"/alias/dir",O_PATH|O_DIRECTORY,NULL,0);
     planned(&fs,"/alias/dir",O_PATH|O_NOFOLLOW,NULL,0);
     planned(&fs,"/alias/dir",O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,NULL,0);
-    planned(&fs,"/alias/value",O_PATH|O_NOFOLLOW,NULL,-EXDEV);
-    planned(&fs,"/alias/program-link",O_PATH|O_NOFOLLOW,NULL,-EXDEV);
+    planned(&fs,"/alias/value",O_PATH|O_NOFOLLOW,NULL,MD_OPEN_PLAN_DECLINED);
+    planned(&fs,"/alias/program-link",O_PATH|O_NOFOLLOW,NULL,MD_OPEN_PLAN_DECLINED);
     planned(&fs,"/alias/dir",O_WRONLY,NULL,-EISDIR);
     planned(&fs,"/alias/value",O_CREAT|O_EXCL|O_WRONLY,NULL,-EEXIST);
     struct md_identity user=md_identity_new(2000,2000); main->identity=&user;

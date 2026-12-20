@@ -13,6 +13,7 @@
 #include "fd_messages.h"
 #include "fs_mount_internal.h"
 #include "test_fd_count.h"
+#include "test_one_fd.h"
 #include <assert.h>
 #include <dirent.h>
 #include <elf.h>
@@ -38,6 +39,7 @@
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include "test_seized_child.h"
 #include <unistd.h>
 
 extern char helper_call[],helper_return[],helper_abort[],helper_inbox[],helper_clear[],caller_ready[];
@@ -131,28 +133,10 @@ static void captured(void *context) {
     }
     md_fd_origins_release(c->files); c->files=NULL;
 }
-static void transfer_listener(int socket, int fd) {
-    char byte=1; struct iovec io={&byte,1};
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-    control.align=(struct cmsghdr){.cmsg_len=CMSG_LEN(sizeof(int)),.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS};
-    memcpy(CMSG_DATA(&control.align),&fd,sizeof(fd));
-    struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control)};
-    assert(sendmsg(socket,&msg,MSG_NOSIGNAL)==1);
-}
-static int accept_listener(int socket) {
-    char byte; struct iovec io={&byte,1};
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-    struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control)};
-    /* EVENT_WAIT: child publishes its filter listener; alarm fails a stall. */
-    assert(recvmsg(socket,&msg,MSG_CMSG_CLOEXEC)==1 && !(msg.msg_flags&(MSG_CTRUNC|MSG_TRUNC)));
-    struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
-    assert(c && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS && c->cmsg_len==CMSG_LEN(sizeof(int)));
-    int fd; memcpy(&fd,CMSG_DATA(c),sizeof(fd)); return fd;
-}
 static void native_control_fault(void) {
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
     unsigned before=md_test_open_fds();
-    transfer_listener(pair[0],pair[0]);
+    md_test_send_fd(pair[0],pair[0],0);
     char byte; struct iovec io={&byte,1};
     struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=(void *)4096,
         .msg_controllen=CMSG_SPACE(sizeof(int))};
@@ -178,10 +162,6 @@ static int mutate(void *context) {
 }
 static void actor(int socket, int writer, int file, int path, int replacement, int protected,
         enum scenario scenario, struct snapshot *snapshot, int sending) {
-    assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-    char start;
-    /* EVENT_WAIT: parent seizes before protected state; alarm bounds setup. */
-    assert(read(socket,&start,1)==1);
     pid_t sibling=-1;
     void *sibling_stack=NULL;
     if (replacement>=0) {
@@ -203,7 +183,7 @@ static void actor(int socket, int writer, int file, int path, int replacement, i
     struct sock_fprog program={sizeof(code)/sizeof(*code),code};
     assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     int listener=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_NEW_LISTENER,&program);
-    assert(listener>=0); transfer_listener(socket,listener);
+    assert(listener>=0); md_test_send_fd(socket,listener,0);
     /* Capture may retain only its requested inputs, not install caller slots.
      * The pipe also checks that helper teardown releases inherited writers. */
     int keep[]={STDERR_FILENO,writer,socket,file,path,replacement};
@@ -471,12 +451,12 @@ static void exercise_request(int protected, enum scenario scenario, unsigned exp
     assert(!md_memory_buffers_mapped(memory,(uintptr_t)mapping,size));
     assert(!md_memory_stack_add(memory,top)); md_memory_stack_return(memory,top);
     struct md_interception_buffer buffer={0}; assert(!md_buffers_take(pool,&buffer));
-    pid_t child=fork(); assert(child>=0);
+    pid_t child=md_test_fork_seized(PTRACE_O_TRACECLONE|PTRACE_O_TRACEEXIT|PTRACE_O_TRACESYSGOOD
+        |PTRACE_O_TRACESECCOMP,MD_TEST_TRACE_RUNNING);
     if (!child) actor(sockets[1],pipes[1],file,path,replacement,protected,scenario,snapshot,sending);
-    assert(!ptrace(PTRACE_SEIZE,child,0,PTRACE_O_TRACECLONE|PTRACE_O_TRACEEXIT|PTRACE_O_EXITKILL|PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP));
-    assert(write(sockets[0],"S",1)==1);
-    int listener=accept_listener(sockets[0]);
     int status=wait_child(child); assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP && !(status>>16));
+    /* The actor publishes before its stop. Keep the peer as an identity reference. */
+    int listener=md_test_receive_fd(sockets[0],MSG_CMSG_CLOEXEC|MSG_DONTWAIT);
     struct user_pt_regs saved=registers(child); assert(saved.pc==(uintptr_t)caller_ready);
     struct md_task_wait wait={0};
     int socket_events=-1;

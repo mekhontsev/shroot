@@ -10,8 +10,22 @@ import socket
 import stat
 import struct
 import tempfile
+import traceback
 
 libc = ctypes.CDLL(None, use_errno=True)
+
+
+def fail_child():
+    try:
+        traceback.print_exc()
+    finally:
+        os._exit(1)
+
+
+def reap_pending(pid):
+    if pid is not None:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
 
 
 def native(call, *args):
@@ -140,13 +154,16 @@ def signal_identity():
                 os.setuid(2345)
                 rejects(errno.EPERM, os.kill, child, 0)
             except BaseException:
-                os._exit(1)
+                fail_child()
             os._exit(0)
         assert os.waitpid(denied, 0)[1] == 0
         os.kill(child, signal.SIGTERM)
-        assert os.waitpid(child, 0)[1] == signal.SIGTERM
+        _, status = os.waitpid(child, 0)
+        child = None
+        assert status == signal.SIGTERM, status
     finally:
         os.close(ready)
+        reap_pending(child)
 
 
 def foreign_descriptors():
@@ -212,9 +229,7 @@ def foreign_descriptors():
                     native(libc.prctl, 4, 0, 0, 0, 0)
                     inspect()
                 except BaseException:
-                    import traceback
-                    traceback.print_exc()
-                    os._exit(1)
+                    fail_child()
                 os._exit(0)
             assert os.waitpid(reader, 0)[1] == 0
             denied = os.fork()
@@ -226,9 +241,7 @@ def foreign_descriptors():
                         rejects(errno.EACCES, os.stat, name)
                         rejects(errno.EACCES, os.readlink, name)
                 except BaseException:
-                    import traceback
-                    traceback.print_exc()
-                    os._exit(1)
+                    fail_child()
                 os._exit(0)
             assert os.waitpid(denied, 0)[1] == 0
             reused = f'/proc/{pid}/fd/{stream.fileno()}'
@@ -240,13 +253,12 @@ def foreign_descriptors():
             assert os.stat(reused).st_ino == os.fstat(sock.fileno()).st_ino
             assert stat.S_ISSOCK(os.stat(reused).st_mode)
             os.write(done, b'Q')
-            assert os.waitpid(pid, 0)[1] == 0
-            old_pid, pid = pid, None
+            old_pid, status = os.waitpid(pid, 0)
+            pid = None
+            assert status == 0, status
             rejects(errno.ENOENT, os.stat, f'/proc/{old_pid}/fd/{sock.fileno()}')
         finally:
-            if pid is not None:
-                os.kill(pid, 9)
-                os.waitpid(pid, 0)
+            reap_pending(pid)
             stream.close()
             sock.close()
             for fd in (pipe, writer, namespace, done, acknowledged):
@@ -266,9 +278,7 @@ def main():
             native(libc.prctl, 4, 0, 0, 0, 0)
             descriptor_info()
         except BaseException:
-            import traceback
-            traceback.print_exc()
-            os._exit(1)
+            fail_child()
         os._exit(0)
     assert os.waitpid(protected_info, 0)[1] == 0
     root = tempfile.mkdtemp(prefix='proc-root-')
@@ -305,9 +315,7 @@ def main():
             os.write(notify, b'M')
             assert os.read(release, 1) == b'Q'
         except BaseException:
-            import traceback
-            traceback.print_exc()
-            os._exit(1)
+            fail_child()
         os._exit(0)
     os.close(notify)
     os.close(release)
@@ -353,7 +361,7 @@ def main():
                 status_identity(pid, 0, 0)
                 rejects(errno.EACCES, os.open, path, os.O_PATH | os.O_DIRECTORY)
             except BaseException:
-                os._exit(1)
+                fail_child()
             os._exit(0)
         assert os.waitpid(denied, 0)[1] == 0
         capable = os.fork()
@@ -374,9 +382,7 @@ def main():
                 native(libc.capset, header, data)
                 rejects(errno.EACCES, os.open, path, os.O_PATH | os.O_DIRECTORY)
             except BaseException:
-                import traceback
-                traceback.print_exc()
-                os._exit(1)
+                fail_child()
             os._exit(0)
         assert os.waitpid(capable, 0)[1] == 0
         print('PASS foreign proc root: non-root capabilities authorize access; dropping SYS_PTRACE revokes it', flush=True)
@@ -388,9 +394,7 @@ def main():
                 assert readat(protected_fd, 'mounted/private') == b'private mount'
                 os.close(protected_fd)
             except BaseException:
-                import traceback
-                traceback.print_exc()
-                os._exit(1)
+                fail_child()
             os._exit(0)
         assert os.waitpid(protected, 0)[1] == 0
         table_path = f'/proc/{pid}/mountinfo'
@@ -422,8 +426,9 @@ def main():
         updated = os.read(table, 65536)
         assert b' /extra ' in updated, updated
         os.write(done, b'Q')
-        assert os.waitpid(pid, 0)[1] == 0
+        _, status = os.waitpid(pid, 0)
         pid = None
+        assert status == 0, status
         rejects(errno.ENOENT, os.open, path, os.O_RDONLY | os.O_DIRECTORY)
         assert readat(duplicate, 'mounted/private') == b'private mount'
         os.lseek(table, 0, os.SEEK_SET)
@@ -431,9 +436,7 @@ def main():
         print('PASS foreign mount tables: target namespace/root, openat2, poll changes and retained lifetime', flush=True)
         print('PASS foreign proc root: namespace, chroot, suffix, retained FD, protected reader, exit and denied identity', flush=True)
     finally:
-        if pid is not None:
-            os.kill(pid, 9)
-            os.waitpid(pid, 0)
+        reap_pending(pid)
         for number in (fd, duplicate, table, ready, done):
             if number >= 0:
                 os.close(number)

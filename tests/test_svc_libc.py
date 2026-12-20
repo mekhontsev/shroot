@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Verify stock libc contracts and compare native, Base and lazy entry."""
 import argparse
-import hashlib
 import json
 import statistics
 from pathlib import Path
 from benchmark_cpu import observe_suite_cpu
+from test_cooperative_libc import native_libc_abi, native_libc_launch
 from test_oci_services import Suite
 from test_svc_patch import records
 from audit_svc_payload import audit
@@ -34,11 +34,12 @@ def main():
         parser.error('--signal-rounds must be positive')
     if args.rounds<1:
         parser.error('--rounds must be positive')
+    payload = audit(args.build)
     suite = Suite(Path('build/svc-libc-results'), args.build)
     suite.report['hashes'] = {}
     suite.report['samples'] = []
     suite.report['entryEvidence'] = []
-    suite.report['payloadAudit'] = audit(args.build)
+    suite.report['payloadAudit'] = payload
     suite.report['condition'] = args.condition
     suite.report['sandbox'] = args.sandbox
     suite.report['cpuMask'] = args.cpu_mask
@@ -55,21 +56,20 @@ def main():
                       (args.dynamic_libc, root + '/lib/' + args.dynamic_libc.name)]
             files += [(extra, root + '/lib/' + extra.name) for extra in args.dynamic_extra]
         for source, target in files:
-            digest = hashlib.sha256(source.read_bytes()).hexdigest()
-            suite.upload(source, target)
-            assert suite.command(['sha256sum', target], quiet=True).split()[0] == digest
-            suite.chmod('700', target)
-            suite.report['hashes'][str(source)] = digest
+            suite.report['hashes'][str(source)] = suite.stage_binary(source, target)
         suite.command([suite.base + '/signals'])
         suite.command([suite.base + '/service', '--import', root, suite.base + '/store'])
-        guest = [suite.runner, '--store', suite.base + '/store', '--user', '0:0',
-                 '--env', 'MD_BENCH_WARMUP=1']
-        if args.threaded: guest += ['--env', 'MD_LIBC_THREADED=1']
-        guest += ['--']
+        environment = ['MD_BENCH_WARMUP=1']
+        if args.threaded:
+            environment.append('MD_LIBC_THREADED=1')
+        control = native_libc_launch(suite, root + '/bin/stock', native, environment=environment,
+                                     loader=root + '/lib/' + args.interpreter if args.dynamic_loader else None)
+        guest = [suite.runner, '--store', suite.base + '/store', '--user', '0:0']
+        for setting in environment:
+            guest += ['--env', setting]
         launches = {
-            'native': ['env', 'MD_BENCH_WARMUP=1', *(['MD_LIBC_THREADED=1'] if args.threaded else []), root + '/bin/stock', native],
-            'base': [*guest[:-1], '--env', 'SHROOT_MACHINE_ENTRY=0', '--', '/bin/stock', '/tmp'],
-            'machine': [*guest[:-1], '--statistics', '--', '/bin/stock', '/tmp'],
+            'base': [*guest, '--env', 'SHROOT_MACHINE_ENTRY=0', '--', '/bin/stock', '/tmp'],
+            'machine': [*guest, '--statistics', '--', '/bin/stock', '/tmp'],
         }
         if args.baseline_build:
             baseline = suite.base + '/baseline'
@@ -82,14 +82,12 @@ def main():
             items = records(output, 'SVC_RUNTIME_STATS ')
             assert items and not any(item['unknown'] for item in items), output
             return max(items, key=lambda item: item['completed'])
-        if args.dynamic_loader:
-            at = launches['native'].index(root + '/bin/stock')
-            launches['native'][at:at] = [root + '/lib/' + args.interpreter, '--library-path', root + '/lib']
+        native_available = native_libc_abi(suite, control, checks_only=args.checks_only)
+        if native_available:
+            print('libc contracts native PASS', flush=True)
         for name, command in launches.items():
-            # Full guest contracts include privileged fsopen(tmpfs), which is
-            # intentionally unavailable to the native shell UID control.
-            output = suite.command([*command, 'abi' if name == 'native' else 'check'], quiet=True)
-            assert ('ABI: absent provider' if name == 'native' else 'signal longjmp, fork/exec and seccomp') in output
+            output = suite.command([*command, 'check'], quiet=True)
+            assert 'signal longjmp, fork/exec and seccomp' in output
             if name == 'machine':
                 evidence = machine_evidence(output)
                 assert evidence['completed'] > 0
@@ -101,6 +99,8 @@ def main():
         assert evidence['completed'] >= 8190
         suite.report['churnEvidence'] = evidence
         print('libc thread churn PASS', evidence, flush=True)
+        if native_available:
+            launches = {'native': control, **launches}
         if args.signal_storm:
             for signal_round in range(args.signal_rounds):
                 for scenario in ('signal-storm', 'signal-blocked'):
@@ -147,9 +147,8 @@ def main():
                 }
             print(suite.report['mediansMs'], flush=True)
         suite.report['passed'] = True
-        suite.command(['rm', '-rf', suite.base])
     finally:
-        suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

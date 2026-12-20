@@ -15,7 +15,9 @@ void md_fs_buffer_admission(struct md_fs_buffer_service *, int (*)(pid_t));
 void md_fs_buffer_restricted(struct md_fs_buffer_service *, int (*)(pid_t));
 /* Supervisor-thread acquisition under the request's file-table turn. The task
  * owner retains its pidfd; standalone services use a request-scoped handle. */
-void md_fs_buffer_descriptor_capture(struct md_fs_buffer_service *, int (*)(pid_t,int));
+struct md_fd_order;
+typedef int (*md_fs_descriptor_capture)(pid_t,const struct md_fd_order *,int);
+void md_fs_buffer_descriptor_capture(struct md_fs_buffer_service *,md_fs_descriptor_capture);
 struct md_fs_buffer_request;
 /* A queued file-table turn has not dispatched worker or task-affine work.
  * The supervisor may borrow its stopped caller without advancing the request. */
@@ -24,7 +26,7 @@ struct md_fs_anchor;
 struct md_fd_object;
 struct md_fs_task_capture;
 struct md_fs_buffer_open {
-    int fd; unsigned flags, task_path; struct md_fs_anchor *origin;
+    int fd; unsigned flags, task_path, selectors; struct md_fs_anchor *origin;
     unsigned source_parent; /* Retained named-source directory FD + 1, or zero. */
     struct md_fd_object *object;
     struct md_open_completion completion;
@@ -33,6 +35,7 @@ struct md_fs_buffer_open {
 int md_fs_buffer_open_take(struct md_fs_buffer_request *, struct md_fs_buffer_open *);
 void md_fs_buffer_open_release(struct md_fs_buffer_open *);
 struct md_fd_object *md_fs_buffer_open_object(const struct md_fs_buffer_open *);
+unsigned md_fs_buffer_open_selectors(struct md_fs_buffer_open *);
 /* A successful watch/directory read retains its request through copy
  * acknowledgement. Only directory reads retain their exact OFD turn;
  * no filesystem or file-table turn is held across copying. */
@@ -44,7 +47,6 @@ int md_fs_buffer_export_pending(const struct md_fs_buffer_request *);
 struct md_fd_channel_gate;
 int md_fs_buffer_export_install(struct md_fs_buffer_request *,const struct md_fd_channel_gate *);
 int md_fs_buffer_export_sent(struct md_fs_buffer_request *, int error);
-struct md_fd_order;
 struct md_received_fds;
 struct md_fd_order *md_fs_buffer_export_sources(struct md_fs_buffer_request *,int numbers[2],unsigned *count);
 void md_fs_buffer_export_received(struct md_fs_buffer_request *,int error,struct md_received_fds *);
@@ -113,10 +115,15 @@ int md_fs_buffer_pair_begin(struct md_fs_buffer_service *,pid_t,struct md_guest_
  * the caller. The ordinary receipt/cancellation owner retains the task context. */
 int md_fs_buffer_stat_begin(struct md_fs_buffer_service *,pid_t,struct md_guest_domain *,
     int descriptor,struct md_fs_buffer_request **);
-/* Copies owned bytes, then creates a read-only snapshot on the worker. No guest
- * buffer/table turn is retained; completion uses open_take and normal cancellation. */
+/* Snapshots use captured task identity, never guest path or descriptor inputs.
+ * The worker consumes an owned copy or one chunk at a time from a pinned frame.
+ * Both hand the finished description to the ordinary publication owner. */
 int md_fs_buffer_snapshot_copy(struct md_fs_buffer_service *,pid_t,struct md_guest_domain *,
     unsigned flags,const void *,size_t,struct md_fs_buffer_request **);
+int md_fs_buffer_snapshot_begin(struct md_fs_buffer_service *, pid_t, struct md_guest_domain *,
+        const struct md_interception_buffer *, unsigned flags, struct md_fs_buffer_request **);
+int md_fs_buffer_snapshot_pending(const struct md_fs_buffer_request *);
+int md_fs_buffer_snapshot_advance(struct md_fs_buffer_request *, int finish);
 /* Continue delivery of an already executed open. On accepted submission, moves
  * opened into the request; no path lookup or mutation is repeated. */
 int md_fs_buffer_adopt(struct md_fs_buffer_service *,pid_t,struct md_guest_domain *,unsigned operation,unsigned flags,
@@ -135,13 +142,9 @@ struct md_exec_image;
 int md_fs_buffer_exec_take(struct md_fs_buffer_request *, int descriptors[3], unsigned *mount_flags, int *anonymous,
     struct md_fs_anchor **origin,struct md_fs_anchor **execfd_origin,struct md_exec_image **);
 struct md_landlock_policy *md_fs_buffer_landlock_take(struct md_fs_buffer_request *);
-int md_fs_buffer_snapshot_begin(struct md_fs_buffer_service *, pid_t, struct md_guest_domain *,
-        const struct md_interception_buffer *, unsigned flags, struct md_fs_buffer_request **);
-int md_fs_buffer_snapshot_pending(const struct md_fs_buffer_request *);
-int md_fs_buffer_snapshot_advance(struct md_fs_buffer_request *, int finish);
-/* A descriptor-based cwd change retains both resource turns until adapter
- * acknowledgement, not ambiguous terminal registers. Only its original
- * descriptor may enter this continuation. A pre-entry denial can also finish. */
+/* Cwd publication retains the FS turn through the adapter acknowledgement;
+ * only the captured cwd may enter task_start. A resource connect holds the
+ * stream and grant instead, never a table or FS turn across the wait. */
 int md_fs_buffer_task_pending(const struct md_fs_buffer_request *);
 int md_fs_buffer_task_start(struct md_fs_buffer_request *);
 int md_fs_buffer_task_finish(struct md_fs_buffer_request **, long result);

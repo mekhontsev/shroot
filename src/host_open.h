@@ -4,6 +4,10 @@
 #include "descriptor_path.h"
 /* Kernel display name, not a replacement for the retained descriptor. */
 int md_host_fd_name(int fd,char *out,size_t size);
+struct stat;
+/* Unlinked alone is insufficient: require a seal-capable regular file.
+ * The optional observation must belong to this same retained descriptor. */
+int md_host_anonymous_file(int fd,const struct stat *observed);
 /* Captured local path/how, under the caller's native identity. Native openat2
  * stays first. The fallback never relaxes unsupported resolution constraints. */
 long md_host_open_resolved(int,const char *,const struct open_how *);

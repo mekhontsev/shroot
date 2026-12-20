@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
 #include "file_snapshot.h"
+#include "file_write.h"
 #include "host_open.h"
 #include "inode_store.h"
 #include <errno.h>
@@ -13,9 +14,10 @@ int md_file_snapshot_flags(unsigned flags) {
     if ((flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) return -EEXIST;
     return 0;
 }
-void md_file_snapshot_close(struct md_file_snapshot *s) {
-    if (s->fd>=0) close(s->fd);
+int md_file_snapshot_close(struct md_file_snapshot *s) {
+    int fd=s->fd;
     s->fd=-1;
+    return fd>=0 && close(fd) ? -errno : 0;
 }
 int md_file_snapshot_begin(struct md_file_snapshot *s, struct md_inode_store *store, unsigned flags) {
     if (s->fd>=0) return -EBUSY;
@@ -39,13 +41,7 @@ int md_file_snapshot_begin_direct(struct md_file_snapshot *s,const char *directo
 }
 int md_file_snapshot_append(struct md_file_snapshot *s, const void *data, size_t size) {
     if (s->fd<0) return -EBADF;
-    while (size) {
-        ssize_t n=write(s->fd,data,size);
-        if (n<0 && errno==EINTR) continue;
-        if (n<=0) return n ? -errno : -EIO;
-        data=(const char *)data+n; size-=(size_t)n;
-    }
-    return 0;
+    return md_file_write_all(s->fd,data,size);
 }
 int md_file_snapshot_finish(struct md_file_snapshot *s,const void *data,size_t size) {
     int result=md_file_snapshot_append(s,data,size);
@@ -55,6 +51,10 @@ int md_file_snapshot_finish(struct md_file_snapshot *s,const void *data,size_t s
         int fd=open(path,(s->flags&~(O_CREAT|O_EXCL|O_NOFOLLOW))|O_CLOEXEC);
         result=fd<0 ? -errno : fd;
     }
-    md_file_snapshot_close(s);
+    int error=md_file_snapshot_close(s);
+    if (error && result>=0) {
+        close(result);
+        return error;
+    }
     return result;
 }

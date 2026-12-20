@@ -40,11 +40,14 @@ enum md_fs_mount_operation { MD_FS_MOUNT_BIND=1, MD_FS_MOUNT_REMOUNT,
     MD_FS_MOUNT_BINFMT };
 enum { MD_FS_VALUE_MAX=65536, MD_FS_OUTPUT_MAX=MD_IPC_IDENTITY_MAX };
 enum md_fs_xattr { MD_FS_XATTR_GET=1, MD_FS_XATTR_SET, MD_FS_XATTR_LIST, MD_FS_XATTR_REMOVE };
-static inline int md_fs_operation_value(unsigned operation) {
+static inline int md_fs_operation_value_input(unsigned operation) {
     return operation==MD_FS_XATTR || operation==MD_FS_FXATTR || operation==MD_FS_XATTR_OBJECT
-        || operation==MD_FS_GETACL || operation==MD_FS_SETACL || operation==MD_FS_IPC_PEER
-        || operation==MD_FS_MOUNT || operation==MD_FS_OPEN_TREE || operation==MD_FS_FSCONFIG
-        || operation==MD_FS_BPF || operation==MD_FS_LANDLOCK;
+        || operation==MD_FS_SETACL || operation==MD_FS_MOUNT || operation==MD_FS_OPEN_TREE || operation==MD_FS_FSCONFIG
+        || operation==MD_FS_BPF || operation==MD_FS_LANDLOCK || operation==MD_FS_SHM_CHANNEL;
+}
+/* The shared value frame also carries output-only ACL and peer snapshots. */
+static inline int md_fs_operation_value(unsigned operation) {
+    return md_fs_operation_value_input(operation) || operation==MD_FS_GETACL || operation==MD_FS_IPC_PEER;
 }
 /* The view knows its root independently of any host mount-ID lookup. */
 enum { MD_FS_STAT_MOUNT_ID = 1, MD_FS_STAT_CANONICAL = 2, MD_FS_STAT_MOUNT_ROOT = 4,
@@ -83,7 +86,8 @@ static inline unsigned md_fs_operation_data_inputs(unsigned operation) {
     switch (operation) {
     case MD_FS_SOCKET_BIND: case MD_FS_WATCH_PATH: case MD_FS_FDINFO:
     case MD_FS_FSCONFIG: return 2;
-    case MD_FS_FXATTR: case MD_FS_IPC_PEER: case MD_FS_SYNC: case MD_FS_IOCTL: return 1;
+    case MD_FS_FXATTR: case MD_FS_IPC_PEER: case MD_FS_SYNC: case MD_FS_IOCTL:
+    case MD_FS_SHM_CHANNEL: return 1;
     case MD_FS_GETDENTS: case MD_FS_SEEKDIR:
     case MD_FS_WATCH_ADD: case MD_FS_WATCH_REMOVE: case MD_FS_WATCH_BYTES:
     case MD_FS_WATCH_CONTAINS: case MD_FS_WATCH_READ: return 1;
@@ -144,6 +148,27 @@ struct md_fs_request {
 static inline unsigned md_fs_lookup_flags(const struct md_fs_request *q) {
     return q->flags|q->lookup_flags;
 }
+/* A second string (e.g. an xattr name or symlink payload) need not select
+ * another object. Only these requests resolve two independent path bases. */
+static inline int md_fs_has_second_path(const struct md_fs_request *q) {
+    return q->operation==MD_FS_LINK || q->operation==MD_FS_RENAME
+        || (q->operation==MD_FS_MOUNT && (q->mode==MD_FS_MOUNT_BIND
+            || q->mode==MD_FS_MOUNT_PIVOT || q->mode==MD_FS_MOUNT_MOVE
+            || q->mode==MD_FS_MOUNT_MOVE_FD));
+}
+/* Only operations on the supplied description can return to its owner.
+ * The directory FD of a named lookup is never the object being queried. */
+static inline int md_fs_descriptor_fallback(const struct md_fs_request *q) {
+    if ((q->path[0] && *q->path[0]) || q->object[0]) return 0;
+    switch (q->operation) {
+    case MD_FS_FSTAT: case MD_FS_STATFS: case MD_FS_GETDENTS: case MD_FS_SEEKDIR: case MD_FS_READLINK:
+    case MD_FS_ACCESS: case MD_FS_CHMOD: case MD_FS_CHOWN: case MD_FS_UTIMENS:
+    case MD_FS_SYNC: case MD_FS_IOCTL:
+        return 1;
+    case MD_FS_PATH: return q->mode==MD_FS_PATH_DISPLAY;
+    default: return 0;
+    }
+}
 /* Validated, adapter-owned strings; descriptor capture remains transport-owned. */
 int md_fs_request_validate(const struct md_fs_request *);
 const char *md_fs_operation_name(unsigned);
@@ -157,6 +182,7 @@ _Static_assert(sizeof(struct md_fs_statfs)==120,"ARM64 statfs layout");
 struct md_fs_result {
     int error, fd;
     unsigned host_path; /* Unexecuted native lookup: 1=first operand, 2=second. */
+    unsigned host_fd; /* Unclaimed descriptor, not a provider's terminal EXDEV. */
     uint64_t proc_namespace; /* Mount-owned PID view, only with host_path. */
     struct md_open_completion open_completion;
     size_t size;
@@ -185,11 +211,14 @@ struct md_fs_output {
     /* Optional owned path anchor from a successful file open/reopen. No origin
      * allocation occurs when omitted; caller releases a returned anchor. */
     struct md_fs_anchor **origin;
+    /* Optional retained annotation for a non-path descriptor. */
+    struct md_fd_object **object;
     /* A live FD table slot supplies the file itself; its placement need
      * not own a second open description. Independent consumers leave zero. */
     int slot_origin;
     /* Opt-in: an admitted provider may return one owned O_PATH anchor for
-     * a single caller open instead of a data FD. No speculative data opens. */
+     * a single caller open instead of a data FD. Only MD_OPEN_PLAN_DECLINED
+     * permits retry without a plan, before any data-open effect. */
     int native_open_plan;
     /* A path result is a private pin; the recipient opens its own O_PATH
      * description with the request's publication flags. */

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "exec_prepare.h"
 #include "host_open.h"
+#include "open_request.h"
 #include "binfmt.h"
 #include "fs_engine.h"
 #include "fs_open_result.h"
@@ -25,9 +26,9 @@ static void execute(struct md_fs_context *context,const struct md_fs_request *q,
     else md_fs_context_execute(context,q,result,output);
     md_fs_continuation_pending(previous,pending,result);
 }
-static long acquire_at(struct md_fs_context *context, int base, const struct md_fs_anchor *origin,
+static int acquire_at(struct md_fs_context *context, int base, const struct md_fs_anchor *origin,
         const char *path, unsigned flags, const char *object, struct md_program *program,
-        struct md_fs_anchor **image_origin,struct md_fs_continuation **pending) {
+        struct md_fs_anchor **image_origin,struct md_fs_continuation **pending,struct md_program **capture) {
     memset(program,0,sizeof(*program)); program->fd=-1;
     struct md_fs_request q={.actor=context->actor,.peer=context->peer,
         .operation=object ? MD_FS_OPEN_OBJECT : MD_FS_OPEN_IMAGE,
@@ -51,8 +52,13 @@ static long acquire_at(struct md_fs_context *context, int base, const struct md_
         enum md_proc_kind kind=md_proc_target_kind(&proc);
         if (kind==MD_PROC_EXE && !*proc.tail) {
             if (flags&O_NOFOLLOW) return -ELOOP;
-            md_copy(program->identity.path,sizeof(program->identity.path),native);
-            return -EREMOTE;
+            /* Only the initial named operand can request task-side capture. */
+            if (!capture) return -EREMOTE;
+            *capture=calloc(1,sizeof(**capture));
+            if (!*capture) return -ENOMEM;
+            (*capture)->fd=-1;
+            md_copy((*capture)->identity.path,sizeof((*capture)->identity.path),native);
+            return MD_EXEC_CAPTURE_PROC;
         }
         /* Never select the bootstrap or a supervisor FD for a guest magic link. */
         if (kind!=MD_PROC_NONE) return -ENOTSUP;
@@ -86,19 +92,19 @@ static int acquire_fd(struct md_fs_context *context,int fd,const struct md_fs_an
     *program=(struct md_program){.fd=-1};
     struct stat st;
     if (fstat(fd,&st)) return -errno;
-    if (S_ISLNK(st.st_mode)) return -ELOOP;
-    if (!S_ISREG(st.st_mode)) return -EACCES;
+    int error=md_open_image_type(st.st_mode);
+    if (error) return error;
     struct md_fs_request q={.actor=context->actor,.peer=context->peer,.operation=MD_FS_REOPEN,
         .directory={fd,-1},.origin={origin,NULL},.flags=O_RDONLY|O_CLOEXEC,
         .mode=MD_FS_REOPEN_EXECUTE};
     struct md_fs_result result;
     struct md_fs_output output={.origin=image_origin};
     execute(context,&q,&result,&output,pending);
-    int error=result.error;
+    error=result.error;
     if (error==-EXDEV && !origin) {
         /* Only anonymous kernel images may bypass the managed filesystem.
          * Ordinary unlinked files still retain logical permissions and origin. */
-        if (!st.st_nlink && fcntl(fd,F_GET_SEALS)>=0) {
+        if (md_host_anonymous_file(fd,&st)) {
             result.fd=fcntl(fd,F_DUPFD_CLOEXEC,0);
             error=result.fd<0 ? -errno : 0;
         }
@@ -208,7 +214,7 @@ void md_exec_preparation_destroy(struct md_exec_preparation *p) {
 int md_exec_preparation_ready(struct md_exec_preparation *p) {
     return p && p->pending ? p->pending->ready(p->pending) : -EINVAL;
 }
-static long acquire(struct md_exec_preparation *p,struct md_fs_context *context,
+static int acquire(struct md_exec_preparation *p,struct md_fs_context *context,
         struct md_program *program,struct md_fs_anchor **image_origin,unsigned mode) {
     if (p->format) {
         const struct md_program *fixed=md_binfmt_entry_program(p->format);
@@ -241,38 +247,29 @@ static long acquire(struct md_exec_preparation *p,struct md_fs_context *context,
         program->fd=ready; return 0;
     }
     return acquire_at(context,*path=='/' ? -1 : md_fs_anchor_fd(cwd),
-        *path=='/' ? NULL : cwd,path,0,NULL,program,image_origin,&p->pending);
+        *path=='/' ? NULL : cwd,path,0,NULL,program,image_origin,&p->pending,NULL);
 }
 static int acquire_first(struct md_exec_preparation *p,struct md_fs_context *context,
         const struct md_fs_request *q,struct md_program **proc_image,struct md_program *first,
-        struct md_fs_anchor **origin) {
-    int error;
+        struct md_fs_anchor **origin,const char *name) {
     if (*proc_image) {
         if ((*proc_image)->fd>=0) {
-            error=acquire_fd(context,(*proc_image)->fd,(*proc_image)->origin,
+            int error=acquire_fd(context,(*proc_image)->fd,(*proc_image)->origin,
                 (*proc_image)->identity.path,first,origin,&p->pending);
             /* Proc exec retains the admitted image's logical name. Its sealed
              * carrier is not a pathname for the loader's $ORIGIN lookup. */
             if (!error) first->identity=(*proc_image)->identity;
-        }
-        else if ((*proc_image)->identity.object[0]) {
-            error=(int)acquire_at(context,-1,NULL,(*proc_image)->identity.path,0,
-                (*proc_image)->identity.object,first,origin,&p->pending);
-        } else error=-EPROTO;
-    } else if (!*q->path[0]) {
-        char path[64]; snprintf(path,sizeof(path),"/dev/fd/%lld",(long long)q->offset);
-        error=acquire_fd(context,q->directory[0],q->origin[0],path,first,origin,&p->pending);
-    } else {
-        error=(int)acquire_at(context,q->directory[0],q->origin[0],q->path[0],q->flags,
-            q->mode&MD_EXEC_OBJECT ? q->path[1] : NULL,first,origin,&p->pending);
-        if (error==-EREMOTE) {
-            *proc_image=malloc(sizeof(**proc_image));
-            if (!*proc_image) return -ENOMEM;
-            **proc_image=*first; first->fd=-1;
             return error;
         }
+        if (!(*proc_image)->identity.object[0]) return -EPROTO;
+        return acquire_at(context,-1,NULL,(*proc_image)->identity.path,0,
+            (*proc_image)->identity.object,first,origin,&p->pending,NULL);
     }
-    return error;
+    if (!*q->path[0])
+        return acquire_fd(context,q->directory[0],q->origin[0],name,first,origin,&p->pending);
+    const char *object=q->mode&MD_EXEC_OBJECT ? q->path[1] : NULL;
+    return acquire_at(context,q->directory[0],q->origin[0],name,q->flags,object,
+        first,origin,&p->pending,object ? NULL : proc_image);
 }
 struct format_selection { struct md_exec_preparation *preparation; const char *path; };
 static int select_format(void *data,const struct md_program *program,const void *header,size_t size,char *next) {
@@ -314,16 +311,19 @@ int md_fs_command_prepare(struct md_fs_context *context, const struct md_fs_requ
     while (!p->prepared) {
         struct md_program current={.fd=-1};
         struct md_fs_anchor *origin=NULL;
-        error=p->first ? acquire_first(p,context,q,proc_image,&current,&origin)
-            : (int)acquire(p,context,&current,&origin,q->mode);
+        const char *name=p->first ? q->path[0] : p->path;
+        char descriptor_path[64];
+        if (p->first && !*name) {
+            snprintf(descriptor_path,sizeof(descriptor_path),"/dev/fd/%lld",(long long)q->offset);
+            name=descriptor_path;
+        }
+        error=p->first ? acquire_first(p,context,q,proc_image,&current,&origin,name)
+            : acquire(p,context,&current,&origin,q->mode);
         if (!error) {
             if (p->kind==MD_COMMAND_EXECUTABLE) {
                 md_fs_anchor_release(p->origin); p->origin=origin; origin=NULL;
             }
-            char descriptor_path[64];
-            snprintf(descriptor_path,sizeof(descriptor_path),"/dev/fd/%lld",(long long)q->offset);
-            const char *name=p->first ? (q->mode&MD_EXEC_OBJECT ? current.identity.path
-                : *q->path[0] ? q->path[0] : descriptor_path) : p->path;
+            if (p->first && (q->mode&MD_EXEC_OBJECT)) name=current.identity.path;
             struct format_selection selection={p,name};
             p->first=0;
             error=md_command_images_step(&p->recipe,&p->images,&current,p->kind,

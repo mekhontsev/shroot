@@ -18,7 +18,4 @@ long md_fd_pair_begin(struct md_pair_receipt **receipt) {
     *receipt=reply.selectors<0 ? NULL : (void *)reply.generation;
     return reply.selectors;
 }
-struct md_fd_observation md_fd_observe(int fd) {
-    return enabled ? md_guest_fd_control(MD_FD_SELECTORS,0,fd,0) : (struct md_fd_observation){0};
-}
 #endif

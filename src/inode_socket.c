@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
-#include "inode_endpoint.h"
+#include "socket_endpoint.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>

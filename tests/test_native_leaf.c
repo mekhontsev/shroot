@@ -6,12 +6,14 @@
 #include "inode_xattr.h"
 #include "inode_leaf.h"
 #include "inode_watch.h"
+#include "host_open.h"
 #include "watch_source.h"
 #include "inode_overlay.h"
 #include "inode_view.h"
 #include "landlock_policy.h"
 #include "fs_operation.h"
 #include "test_fd_count.h"
+#include "test_directory_record.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +28,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -54,14 +57,32 @@ int __wrap_mknodat(int directory,const char *name,mode_t mode,dev_t device) {
 }
 static unsigned leaf_stats;
 static const char *observed_backing;
+static const char *missing_backing;
+static int swap_observed;
 static unsigned backing_stats;
 static int replacement_directory=-1;
+static int stale_directory=-1;
 int __real_fstatat(int,const char *,struct stat *,int);
 int __wrap_fstatat(int fd,const char *path,struct stat *st,int flags) {
+    if (missing_backing && !strcmp(path,missing_backing)) {
+        missing_backing=NULL;
+        errno=ENOENT;
+        return -1;
+    }
+    if (fd==stale_directory && fd>=0) {
+        stale_directory=-1;
+        errno=ESTALE;
+        return -1;
+    }
     const char *name=strrchr(path,'/');
     if (!strcmp(name ? name+1 : path,"stat-observed")) ++leaf_stats;
     if (observed_backing && !strcmp(path,observed_backing)) ++backing_stats;
     int result=__real_fstatat(fd,path,st,flags);
+    if (!result && swap_observed && observed_backing && !strcmp(path,observed_backing)) {
+        swap_observed=0;
+        assert(!renameat(fd,path,fd,"held-source"));
+        assert(!renameat(fd,"replacement",fd,path));
+    }
     if (!result && replacement_directory>=0 && !strcmp(name ? name+1 : path,"stat-race")) {
         assert(!renameat(replacement_directory,"race-replacement",replacement_directory,"stat-race"));
         replacement_directory=-1;
@@ -103,6 +124,20 @@ int __wrap_fchmod(int fd,mode_t mode) {
 }
 int __real_fsync(int);
 static int swap_before_sync=-1;
+static int swap_after_sync=-1;
+static char swapped_name[33];
+static void replace_stage(int objects,int fd,int keep) {
+    char path[PATH_MAX];
+    assert(!md_host_fd_name(fd,path,sizeof(path)));
+    const char *name=strrchr(path,'/');
+    assert(name && strlen(name+1)==32);
+    strcpy(swapped_name,name+1);
+    struct stat pinned,named;
+    assert(!fstat(fd,&pinned) && !fstatat(objects,swapped_name,&named,AT_SYMLINK_NOFOLLOW));
+    assert(md_fd_identity_same(md_fd_identity(&pinned),md_fd_identity(&named)));
+    if (keep) assert(!renameat(objects,swapped_name,objects,"retained"));
+    assert(!renameat(objects,"replacement",objects,swapped_name));
+}
 int __wrap_fsync(int fd) {
     if (swap_before_sync>=0) {
         int dir=swap_before_sync;
@@ -113,6 +148,10 @@ int __wrap_fsync(int fd) {
     }
     ++syncs; if (fail()) return -1;
     int r=__real_fsync(fd);
+    if (!r && swap_after_sync>=0) {
+        replace_stage(swap_after_sync,fd,0);
+        swap_after_sync=-1;
+    }
     if (!r) after_change();
     return r;
 }
@@ -163,6 +202,24 @@ static void ordinary(int directory) {
     assert(mdi_native_create(directory,"ordinary",O_PATH,0,0,0644)==-EINVAL);
     puts("PASS 1024 native create/stat/chmod/rename/unlink cycles: zero metadata xattr calls and zero sync barriers");
 }
+static void dump_events(const void *data,ssize_t size) {
+    for (size_t pos=0;size>0 && pos<(size_t)size;) {
+        struct md_test_watch_event e;
+        if (!md_test_watch_next(data,(size_t)size,&pos,&e)) {
+            fprintf(stderr,"  invalid watch record at %zu/%zd\n",pos,size);
+            break;
+        }
+        fprintf(stderr,"  wd=%d mask=%x name=%s\n",e.wd,e.mask,e.name);
+    }
+}
+static void expect_create(const void *data,ssize_t size,int wd,const char *name) {
+    int matched=md_test_watch_named(data,size,wd,IN_CREATE,name);
+    if (!matched) {
+        fprintf(stderr,"expected CREATE wd=%d name=%s, got %zd bytes\n",wd,name,size);
+        dump_events(data,size);
+    }
+    assert(matched);
+}
 static void pinned_birth(int directory) {
     assert(mdi_native_pin_create(directory,"../escape",0,0,0600)==-EINVAL);
     assert(mdi_native_pin_create(directory,"pinned",42,0,0600)==-EOPNOTSUPP);
@@ -176,10 +233,10 @@ static void pinned_birth(int directory) {
     mknod_error=0;
     int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC); assert(watch>=0);
     char proc[64]; test_format(proc,sizeof(proc),"/proc/self/fd/%d",directory);
-    assert(inotify_add_watch(watch,proc,IN_CREATE|IN_OPEN|IN_CLOSE)>0);
-    union { struct inotify_event align; char bytes[1024]; } event;
-    ssize_t size=read(watch,event.bytes,sizeof(event.bytes));
-    if (size>0) fprintf(stderr,"register watch: mask=%x bytes=%zd\n",event.align.mask,size);
+    int wd=inotify_add_watch(watch,proc,IN_CREATE|IN_OPEN|IN_CLOSE); assert(wd>0);
+    char event[1024];
+    ssize_t size=read(watch,event,sizeof(event));
+    if (size>0) dump_events(event,size);
     assert(size==-1 && errno==EAGAIN);
     int created=mdi_native_mknod_in(directory,NULL,"pinned",0,0,0644);
     if (created==-EOPNOTSUPP) {
@@ -187,19 +244,10 @@ static void pinned_birth(int directory) {
         puts("SKIP native pin creation: host mknodat regular-file policy; preparation fallback retained"); return;
     }
     assert(!created);
-    size=read(watch,event.bytes,sizeof(event.bytes));
-    if (size>0 && (size!=(ssize_t)(sizeof(event.align)+event.align.len) || event.align.mask!=IN_CREATE)) {
-        for (size_t pos=0;pos+sizeof(event.align)<=(size_t)size;) {
-            struct inotify_event *e=(void *)(event.bytes+pos);
-            if (e->len>(size_t)size-pos-sizeof(*e)) break;
-            fprintf(stderr,"pinned birth: mask=%x name=%.*s\n",e->mask,(int)e->len,e->name);
-            pos+=sizeof(*e)+e->len;
-        }
-    }
-    assert(size==(ssize_t)(sizeof(event.align)+event.align.len) && event.align.mask==IN_CREATE);
-    assert(event.align.len && !strcmp(event.align.name,"pinned"));
+    size=read(watch,event,sizeof(event));
+    expect_create(event,size,wd,"pinned");
     assert(mdi_native_pin_create(directory,"pinned",0,0,0600)==-EEXIST);
-    assert(read(watch,event.bytes,sizeof(event.bytes))<0 && errno==EAGAIN);
+    assert(read(watch,event,sizeof(event))<0 && errno==EAGAIN);
     close(watch); assert(!unlinkat(directory,"pinned",0));
     int fd=mdi_native_pin_create(directory,"pinned",0,0,0644);
     assert(fd>=0 && (md_test_status_flags(fd)&O_PATH) && fcntl(fd,F_GETFD)==FD_CLOEXEC);
@@ -342,27 +390,32 @@ static void metadata_reads(int directory) {
     close(path); close(fd); assert(!unlinkat(directory,"metadata-reads",0));
     puts("PASS sparse metadata: one complete read, O_PATH, large ACL spill, live changes and removal");
 }
+static void expect_cycles(const void *data,size_t size,int wd,const char *before,
+        const char *after,unsigned rounds) {
+    const unsigned masks[]={IN_CREATE,IN_MOVED_FROM,IN_MOVED_TO,IN_DELETE};
+    size_t at=0;
+    for (unsigned round=0;round<rounds;++round) {
+        unsigned cookie=0;
+        for (unsigned i=0;i<4;++i) {
+            struct md_test_watch_event e;
+            assert(md_test_watch_next(data,size,&at,&e));
+            assert(e.wd==wd && e.mask==masks[i] && !strcmp(e.name,i<2 ? before : after));
+            if (i==1) { cookie=e.cookie; assert(cookie); }
+            else assert(e.cookie==(i==2 ? cookie : 0));
+        }
+    }
+    assert(at==size);
+}
 static void watch(int directory) {
     int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC); assert(watch>=0);
     char path[64]; test_format(path,sizeof(path),"/proc/self/fd/%d",directory);
-    assert(inotify_add_watch(watch,path,IN_CREATE|IN_MOVED_FROM|IN_MOVED_TO|IN_DELETE)>=0);
+    int wd=inotify_add_watch(watch,path,IN_CREATE|IN_MOVED_FROM|IN_MOVED_TO|IN_DELETE); assert(wd>0);
     int fd=mdi_native_create(directory,"before",O_RDWR,0,0,0644); assert(fd>=0);
     assert(!renameat(directory,"before",directory,"after"));
     assert(!unlinkat(directory,"after",0)); close(fd);
     unsigned char events[4096] __attribute__((aligned(8)));
     ssize_t size=read(watch,events,sizeof(events)); assert(size>0);
-    const unsigned masks[]={IN_CREATE,IN_MOVED_FROM,IN_MOVED_TO,IN_DELETE};
-    const char *names[]={"before","before","after","after"};
-    size_t at=0; uint32_t cookie=0;
-    for (unsigned i=0;i<4;++i) {
-        assert(at+sizeof(struct inotify_event)<=(size_t)size);
-        const struct inotify_event *event=(const void *)(events+at);
-        assert(event->mask==masks[i] && !strcmp(event->name,names[i]));
-        if (i==1) { cookie=event->cookie; assert(cookie); }
-        if (i==2) assert(event->cookie==cookie);
-        at+=sizeof(*event)+event->len;
-    }
-    assert(at==(size_t)size); close(watch);
+    expect_cycles(events,(size_t)size,wd,"before","after",1); close(watch);
     puts("PASS native namespace emits CREATE, paired MOVE and DELETE without a logical event journal");
 }
 static int contains(const char *names,ssize_t length,const char *name) {
@@ -567,22 +620,17 @@ static void stable_source(struct md_inode_store *s,int dir) {
     puts("PASS O_PATH source discovery leaves native files unchanged; catalogue sources survive rename/unlink");
 }
 static void expect_empty_creation_watch(struct md_inode_store *s,int observer,const char *name,const char *step) {
-    union { struct inotify_event align; char data[4096]; } events;
-    ssize_t count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL);
+    char events[4096];
+    ssize_t count=md_inode_watch_read(s,observer,events,sizeof(events),NULL,NULL);
     if (count!=-EAGAIN) {
         fprintf(stderr,"%s after %s: unexpected watch read %zd\n",name,step,count);
-        for (size_t pos=0;count>0 && pos+sizeof(events.align)<=(size_t)count;) {
-            struct inotify_event *e=(void *)(events.data+pos);
-            if (e->len>(size_t)count-pos-sizeof(*e)) break;
-            fprintf(stderr,"  wd=%d mask=%x name=%.*s\n",e->wd,e->mask,(int)e->len,e->name);
-            pos+=sizeof(*e)+e->len;
-        }
+        dump_events(events,count);
     }
     assert(count==-EAGAIN);
 }
 static void creation_events(struct md_inode_store *s,int dir) {
     int observer=md_inode_watch_create(s,IN_NONBLOCK); assert(observer>=0);
-    assert(md_inode_watch_add(s,observer,dir,IN_CREATE|IN_OPEN|IN_CLOSE_WRITE)>0);
+    int wd=md_inode_watch_add(s,observer,dir,IN_CREATE|IN_OPEN|IN_CLOSE_WRITE); assert(wd>0);
     expect_empty_creation_watch(s,observer,"directory","watch registration");
     struct stat missing;
     assert(md_inode_stat(s,dir,"absent-events",0,&missing)==-ENOENT);
@@ -596,10 +644,11 @@ static void creation_events(struct md_inode_store *s,int dir) {
         ssize_t count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL); assert(count>0);
         unsigned n=0; const unsigned expected[]={IN_CREATE,IN_OPEN,IN_CLOSE_WRITE};
         for (size_t at=0;at<(size_t)count;) {
-            struct inotify_event *e=(void *)(events.data+at); at+=sizeof(*e)+e->len;
-            if (n>=3 || e->mask!=expected[n] || !e->len || strcmp(e->name,name))
-                fprintf(stderr,"creation events variant=%u index=%u mask=%x name=%s\n",variant,n,e->mask,e->len ? e->name : "");
-            assert(n<3 && e->mask==expected[n] && e->len && !strcmp(e->name,name)); ++n;
+            struct md_test_watch_event e;
+            assert(md_test_watch_next(events.data,(size_t)count,&at,&e));
+            if (n>=3 || e.wd!=wd || e.mask!=expected[n] || strcmp(e.name,name))
+                fprintf(stderr,"creation events variant=%u index=%u wd=%d mask=%x name=%s\n",variant,n,e.wd,e.mask,e.name);
+            assert(n<3 && e.wd==wd && e.mask==expected[n] && !e.cookie && !strcmp(e.name,name)); ++n;
         }
         assert(n==3);
         struct stat observed;
@@ -620,15 +669,7 @@ static void creation_events(struct md_inode_store *s,int dir) {
         assert(!md_inode_mknod(s,dir,name,S_IFREG|(variant==1 ? 0400 : 0644),0));
         s->native_files=1;
         count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL);
-        if (count!=(ssize_t)(sizeof(events.align)+events.align.len)) {
-            fprintf(stderr,"mknod events variant=%u bytes=%zd\n",variant,count);
-            for (size_t at=0;count>0 && at<(size_t)count;) {
-                struct inotify_event *e=(void *)(events.data+at); at+=sizeof(*e)+e->len;
-                fprintf(stderr,"mknod event mask=%x name=%s\n",e->mask,e->len ? e->name : "");
-            }
-        }
-        assert(count==(ssize_t)(sizeof(events.align)+events.align.len));
-        assert(events.align.mask==IN_CREATE && events.align.len && !strcmp(events.align.name,name));
+        expect_create(events.data,count,wd,name);
         expect_empty_creation_watch(s,observer,name,"mknod");
         assert(!md_inode_unlink(s,dir,name,0));
         expect_empty_creation_watch(s,observer,name,"unlink after mknod");
@@ -641,8 +682,7 @@ static void creation_events(struct md_inode_store *s,int dir) {
         assert(!(i ? md_inode_socket_bind(s,dir,name,name,0600,sock,&bound) : md_inode_mkfifo(s,dir,name,0600)));
         union { struct inotify_event align; char data[4096]; } events;
         ssize_t count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL);
-        assert(count>0 && count==(ssize_t)(sizeof(events.align)+events.align.len));
-        assert(events.align.mask==IN_CREATE && events.align.len && !strcmp(events.align.name,name));
+        expect_create(events.data,count,wd,name);
         assert(!md_inode_unlink(s,dir,name,0));
         assert(md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL)==-EAGAIN);
     }
@@ -666,8 +706,8 @@ static void delayed_readiness(struct md_inode_store *s,int dir) {
             n=md_inode_watch_reserve(s,w,out.data,sizeof(out)); assert(n>0);
             assert(!md_inode_watch_complete(s,w,1));
         }
-        assert(delayed_epoll==-1 && n>0 && (size_t)n==sizeof(out.event)+out.event.len);
-        assert(out.event.wd==wd && out.event.mask==IN_CREATE && out.event.len && !strcmp(out.event.name,"delayed"));
+        assert(delayed_epoll==-1);
+        expect_create(out.data,n,wd,"delayed");
         assert(md_inode_watch_read(s,w,out.data,sizeof(out),NULL,NULL)==-EAGAIN);
         assert(!md_inode_unlink(s,dir,"delayed",0));
     }
@@ -678,8 +718,8 @@ static void delayed_readiness(struct md_inode_store *s,int dir) {
     md_watch_source_emit(provider,42,IN_CREATE,0,"provider",0);
     delayed_epoll=md_inode_watch_pollfd(s);
     ssize_t n=md_inode_watch_read(s,w,out.data,sizeof(out),NULL,NULL);
-    assert(delayed_epoll==-1 && n>0 && (size_t)n==sizeof(out.event)+out.event.len);
-    assert(out.event.wd==p && out.event.mask==IN_CREATE && out.event.len && !strcmp(out.event.name,"provider"));
+    assert(delayed_epoll==-1);
+    expect_create(out.data,n,p,"provider");
     assert(md_inode_watch_read(s,w,out.data,sizeof(out),NULL,NULL)==-EAGAIN);
     md_watch_source_release(provider);
     close(w);
@@ -1012,28 +1052,19 @@ static void hybrid(const char *path) {
     assert(scalar(s,"SELECT count(*) FROM objects")==objects && scalar(s,"SELECT count(*) FROM names")==names);
     union { struct inotify_event align; char data[32768]; } events;
     ssize_t count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL); assert(count>0);
-    unsigned n=0,cookie=0;
-    for (size_t at=0;at<(size_t)count;) {
-        struct inotify_event *e=(void *)(events.data+at); at+=sizeof(*e)+e->len;
-        const unsigned masks[]={IN_CREATE,IN_MOVED_FROM,IN_MOVED_TO,IN_DELETE};
-        assert(e->wd==wd && e->mask==masks[n%4]);
-        assert(!strcmp(e->name,n%4<2 ? "a" : "b"));
-        if (n%4==1) { cookie=e->cookie; assert(cookie); }
-        if (n%4==2) assert(e->cookie==cookie);
-        ++n;
-    }
-    assert(n==128*4);
+    expect_cycles(events.data,(size_t)count,wd,"a","b",128);
     puts("PASS production native create/rename/unlink: zero catalogue writes, stable detached FD and exact native watch cookies");
     int ordered=md_inode_create(s,dir,"ordered",0644); assert(ordered>=0);
     assert(!md_inode_link(s,dir,"ordered",dir,"ordered-alias",0));
     assert(!md_inode_unlink(s,dir,"ordered",0));
     assert(!md_inode_unlink(s,dir,"ordered-alias",0)); close(ordered);
     count=md_inode_watch_read(s,observer,events.data,sizeof(events.data),NULL,NULL); assert(count>0);
-    n=0;
+    unsigned n=0;
     for (size_t at=0;at<(size_t)count;) {
-        struct inotify_event *e=(void *)(events.data+at); at+=sizeof(*e)+e->len;
-        assert(n<4 && e->mask==(n<2 ? IN_CREATE : IN_DELETE));
-        assert(!strcmp(e->name,n%2 ? "ordered-alias" : "ordered")); ++n;
+        struct md_test_watch_event e;
+        assert(md_test_watch_next(events.data,(size_t)count,&at,&e));
+        assert(n<4 && e.wd==wd && !e.cookie && e.mask==(n<2 ? IN_CREATE : IN_DELETE));
+        assert(!strcmp(e.name,n%2 ? "ordered-alias" : "ordered")); ++n;
     }
     assert(n==4);
     puts("PASS native and catalogue events retain mutation order across in-place promotion");
@@ -1065,10 +1096,13 @@ static void hybrid(const char *path) {
     assert(!md_inode_store_reconnect(s->lifetime,&cold)); cold->identity=&ids;
     unsigned found=0;
     while ((count=md_inode_getdents(cold,duplicate,data,sizeof(data)))>0) {
+        assert((size_t)count<=sizeof(data));
         for (size_t at=0;at<(size_t)count;) {
-            struct md_directory_entry *e=(void *)(data+at); at+=e->size;
-            unsigned bit=!strcmp(e->name,".") ? 1 : !strcmp(e->name,"..") ? 2 : !strcmp(e->name,"link") ? 4
-                : !strcmp(e->name,"regular") ? 8 : !strcmp(e->name,"moved (deleted)") ? 16 : 0;
+            struct md_directory_entry entry;
+            const char *name=md_test_directory_record(data+at,(size_t)count-at,&entry); assert(name);
+            at+=entry.size;
+            unsigned bit=!strcmp(name,".") ? 1 : !strcmp(name,"..") ? 2 : !strcmp(name,"link") ? 4
+                : !strcmp(name,"regular") ? 8 : !strcmp(name,"moved (deleted)") ? 16 : 0;
             assert(bit && !(found&bit)); found|=bit;
         }
     }
@@ -1107,6 +1141,71 @@ static void block_birth_marker(enum md_inode_checkpoint point,void *context) {
     assert(s->event_sequence>0);
     char name[64]; test_format(name,sizeof(name),"events.%" PRId64,(int64_t)s->event_sequence);
     assert(!mkdirat(s->lifetime->root,name,0700));
+}
+static void birth_substitution(const char *path) {
+    struct md_inode_store *s;
+    assert(!md_inode_store_open(path,1,&s));
+    assert(!md_inode_mkdir(s,-1,"physical",0700));
+    struct md_identity ids=md_identity_new(0,0); s->identity=&ids;
+    assert(!md_inode_mkdir(s,-1,"virtual",0700));
+    const char *parents[]={"physical","virtual"};
+    enum { CANCEL, COMMIT, PREPARE, DIRECT };
+    for (unsigned i=0;i<2;++i) {
+        int dir=md_inode_open(s,-1,parents[i],O_RDONLY|O_DIRECTORY,0);
+        struct mdi_node parent;
+        assert(dir>=0 && !mdi_fd(s,dir,&parent) && (parent.mode<0)==!i);
+        unsigned before=md_test_open_fds();
+        struct md_inode_birth *pending=NULL;
+        int kept=md_inode_plan_open(s,dir,"retry",O_CREAT|O_RDWR,0600,0,
+            &(struct md_open_completion){0},1,&pending);
+        assert(kept>=0 && pending);
+        stale_directory=s->objects;
+        assert(md_inode_birth_discard(&pending)==-ESTALE && pending && stale_directory<0);
+        assert(!md_inode_birth_discard(&pending) && !pending);
+        struct stat discarded;
+        assert(!fstat(kept,&discarded) && !discarded.st_nlink);
+        close(kept);
+        for (unsigned op=CANCEL;op<=(i ? DIRECT : PREPARE);++op) {
+            char name[16]; test_format(name,sizeof(name),"born-%u",op);
+            int other=openat(s->objects,"replacement",O_RDWR|O_EXCL|O_CREAT|O_CLOEXEC,0600);
+            assert(other>=0 && write(other,"other",5)==5);
+            if (op>=PREPARE) swap_after_sync=s->objects;
+            struct md_inode_birth *birth=NULL;
+            struct md_open_completion plan;
+            int pin=op==DIRECT ? md_inode_create(s,dir,name,0400)
+                : md_inode_plan_open(s,dir,name,O_CREAT|O_EXCL|O_RDWR,op==PREPARE ? 0400 : 0600,0,&plan,1,&birth);
+            assert(swap_after_sync<0);
+            if (op>=PREPARE) {
+                assert(pin==-ESTALE && !birth);
+            } else {
+                assert(pin>=0 && birth && plan.kind==MD_OPEN_PLAN);
+                int data=md_open_pinned(pin,O_RDWR);
+                assert(data>=0 && write(data,"mine",4)==4);
+                replace_stage(s->objects,pin,op==COMMIT);
+                if (op==COMMIT) assert(md_inode_birth_commit(&birth)==-ESTALE && birth);
+                close(data);
+                assert(!md_inode_birth_discard(&birth) && !birth);
+                struct stat retained;
+                assert(!fstat(pin,&retained) && retained.st_size==4 && retained.st_nlink==(op==COMMIT));
+                assert(md_fd_identity_same(plan.backing,md_fd_identity(&retained)));
+                if (op==COMMIT) assert(!unlinkat(s->objects,"retained",0));
+                close(pin);
+            }
+            struct stat st,original;
+            assert(md_inode_stat(s,dir,name,AT_SYMLINK_NOFOLLOW,&st)==-ENOENT);
+            assert(!fstat(other,&original));
+            assert(!fstatat(s->objects,swapped_name,&st,AT_SYMLINK_NOFOLLOW));
+            assert(md_fd_identity_same(md_fd_identity(&st),md_fd_identity(&original)));
+            char bytes[5];
+            assert(st.st_size==5 && pread(other,bytes,5,0)==5 && !memcmp(bytes,"other",5));
+            assert(!unlinkat(s->objects,swapped_name,0));
+            close(other);
+        }
+        assert(md_test_open_fds()==before);
+        close(dir);
+    }
+    md_inode_store_close(s); md_identity_release(&ids);
+    puts("PASS staged identity: neither publish nor remove a replacement after preparation, sync or cancellation");
 }
 static void catalogue_births(const char *path) {
     struct md_inode_store *s; assert(!md_inode_store_open(path,1,&s));
@@ -1240,18 +1339,92 @@ static void overlay_events(struct md_inode_store *base,int upper,struct md_inode
     for (unsigned i=0;i<2;++i) {
         union { struct inotify_event align; char data[4096]; } events;
         ssize_t count=md_inode_watch_read(stores[i],observers[i],events.data,sizeof(events.data),NULL,NULL); assert(count>0);
-        const unsigned masks[]={IN_CREATE,IN_MOVED_FROM,IN_MOVED_TO,IN_DELETE};
-        const char *names[]={"before","before","after","after"}; unsigned n=0,cookie=0;
-        for (size_t at=0;at<(size_t)count;) {
-            struct inotify_event *e=(void *)(events.data+at); at+=sizeof(*e)+e->len;
-            assert(n<4 && e->wd==watches[i] && e->mask==masks[n] && e->len && !strcmp(e->name,names[n]));
-            if (n==1) { cookie=e->cookie; assert(cookie); }
-            else assert(e->cookie==(n==2 ? cookie : 0));
-            ++n;
-        }
-        assert(n==4 && md_inode_watch_bytes(stores[i],observers[i])==0); close(observers[i]);
+        expect_cycles(events.data,(size_t)count,watches[i],"before","after",1);
+        assert(md_inode_watch_bytes(stores[i],observers[i])==0); close(observers[i]);
     }
     puts("PASS upper and merged native watchers retain exact create/rename/unlink events and paired cookies");
+}
+static void lose_parent_stat(enum md_inode_checkpoint point,void *context) {
+    if (point==MD_NAMESPACE_STAGED) missing_backing=context;
+}
+static void overlay_publication(struct md_inode_store *base,struct md_inode_store *view,int root) {
+    unsigned work[2]={0};
+    for (unsigned i=0;i<32;++i) {
+        char name[32]; test_format(name,sizeof(name),"link-%u",i);
+        unsigned steps=0;
+        if (i==1 || i==31) sqlite3_progress_handler(view->db,1,count_sql_work,&steps);
+        assert(!md_inode_link(view,root,"cow",root,name,0));
+        if (i==1 || i==31) {
+            sqlite3_progress_handler(view->db,0,NULL,NULL);
+            work[i==31]=steps;
+        }
+    }
+    struct stat a,b;
+    assert(!md_inode_stat(base,-1,"upper/cow",0,&a) && a.st_nlink==33);
+    assert(!md_inode_stat(base,-1,"upper/link-31",0,&b) && b.st_ino==a.st_ino);
+    assert(!md_inode_stat(base,-1,"lower/cow",0,&b) && b.st_nlink==1);
+    for (unsigned i=0;i<32;++i) {
+        char name[32]; test_format(name,sizeof(name),"link-%u",i);
+        assert(!md_inode_unlink(view,root,name,0));
+    }
+    assert(!md_inode_stat(base,-1,"upper/cow",0,&a) && a.st_nlink==1);
+    struct mdi_node parent;
+    assert(!mdi_fd(view,root,&parent));
+    md_inode_observe(view,lose_parent_stat,parent.backing);
+    int result=md_inode_unlink(view,root,"file",0);
+    md_inode_observe(view,NULL,NULL);
+    fprintf(stderr,"overlay link SQL steps: second=%u last=%u; lost parent: %d\n",work[0],work[1],result);
+    assert(!missing_backing && result==-ENOENT);
+    contents(view,"file","upper");
+    contents(base,"upper/file","upper");
+    contents(base,"lower/file","lower");
+    md_inode_observe(view,lose_parent_stat,parent.backing);
+    result=md_inode_link(view,root,"cow",root,"unpublished",0);
+    md_inode_observe(view,NULL,NULL);
+    assert(!missing_backing && result==-ENOENT);
+    assert(md_inode_stat(view,root,"unpublished",0,&b)==-ENOENT);
+    assert(md_inode_stat(base,-1,"upper/unpublished",0,&b)==-ENOENT);
+    int retained=md_inode_open(view,root,"cow",O_RDONLY,0);
+    struct mdi_node node;
+    assert(retained>=0 && !mdi_fd(view,retained,&node));
+    assert(!renameat(view->objects,node.backing,view->objects,"retained-cow"));
+    int other=openat(view->objects,node.backing,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
+    assert(other>=0 && write(other,"other",5)==5);
+    result=md_inode_link(view,root,"cow",root,"substitute",0);
+    assert(!renameat(view->objects,"retained-cow",view->objects,node.backing));
+    char data[5];
+    assert(pread(retained,data,5,0)==5 && !memcmp(data,"upper",5));
+    assert(pread(other,data,5,0)==5 && !memcmp(data,"other",5));
+    close(retained); close(other);
+    assert(result==-EIO);
+    assert(md_inode_stat(view,root,"substitute",0,&b)==-ENOENT);
+    assert(md_inode_stat(base,-1,"upper/substitute",0,&b)==-ENOENT);
+    assert(work[0] && work[1]<=2*work[0]);
+    puts("PASS overlay publication: bounded link work and parent lookup failure rolls back both names");
+}
+static void overlay_source(struct md_inode_store *view,struct md_inode_store *base,int lower) {
+    int retained=md_inode_open(base,lower,"file",O_RDONLY,0);
+    struct mdi_node node;
+    assert(retained>=0 && !mdi_fd(base,retained,&node) && !node.native);
+    int other=openat(base->objects,"replacement",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
+    assert(other>=0 && write(other,"foreign",7)==7);
+    /* Switch names immediately after the source has supplied its metadata.
+     * The merged entry must never acquire the replacement's identity. */
+    observed_backing=node.backing;
+    backing_stats=0; swap_observed=1;
+    int result=md_inode_overlay_layer(view,base,lower,1);
+    observed_backing=NULL;
+    assert(!result && !swap_observed);
+    struct stat st;
+    int lookup=md_inode_stat(view,-1,"file",0,&st);
+    assert(!renameat(base->objects,"held-source",base->objects,node.backing));
+    printf("overlay source observations=%u replaced lookup=%d\n",backing_stats,lookup);
+    assert(lookup==-EIO && backing_stats==1);
+    contents(view,"file","lower");
+    char data[7];
+    assert(pread(retained,data,5,0)==5 && !memcmp(data,"lower",5));
+    assert(pread(other,data,7,0)==7 && !memcmp(data,"foreign",7));
+    close(retained); close(other);
 }
 static void overlays(const char *path) {
     struct md_inode_store *s,*view=NULL; assert(!md_inode_store_open(path,1,&s));
@@ -1277,17 +1450,24 @@ static void overlays(const char *path) {
     int fd=md_inode_create(s,dirs[0],"cow",0644); assert(fd>=0 && native_node(s,fd));
     assert(write(fd,"lower",5)==5); close(fd);
     assert(!md_inode_mkdir(s,dirs[0],"nested",0755));
+    assert(!md_inode_symlink(s,"nested/file",dirs[0],"lower-link"));
     fd=md_inode_create(s,dirs[0],"nested/file",0644); assert(fd>=0 && native_node(s,fd));
     assert(write(fd,"nested",6)==6); close(fd);
     assert(!md_inode_view_create(s,MD_FILESYSTEM_OVERLAY,&view));
-    layer_error=md_inode_overlay_layer(view,s,dirs[0],1);
-    if (layer_error) fprintf(stderr,"overlay nested lower materialization: %d\n",layer_error);
-    assert(!layer_error);
+    overlay_source(view,s,dirs[0]);
     assert(!md_inode_overlay_prepare_upper(view,s,dirs[1],dirs[2],1));
     assert(!md_inode_overlay_activate(view) && !md_inode_overlay_stash(view,&ids));
     assert(native_node(s,unrelated));
     view->identity=&ids;
     contents(view,"nested/file","nested");
+    char target[32];
+    assert(md_inode_readlink(view,-1,"lower-link",target,sizeof(target))==11 && !memcmp(target,"nested/file",11));
+    assert(!md_inode_link(view,-1,"lower-link",-1,"second-link",0));
+    assert(md_inode_readlink(s,dirs[1],"second-link",target,sizeof(target))==11 && !memcmp(target,"nested/file",11));
+    struct stat alias;
+    assert(!md_inode_stat(s,dirs[1],"lower-link",AT_SYMLINK_NOFOLLOW,&alias)
+        && S_ISLNK(alias.st_mode) && alias.st_nlink==2);
+    assert(!md_inode_stat(s,dirs[0],"lower-link",AT_SYMLINK_NOFOLLOW,&alias) && alias.st_nlink==1);
     struct md_inode_store *peer=NULL;
     assert(!md_inode_store_reconnect(view->lifetime,&peer)); peer->identity=&ids;
     contents(peer,"file","upper"); md_inode_store_close(peer);
@@ -1298,6 +1478,7 @@ static void overlays(const char *path) {
     fd=md_inode_open(view,-1,"cow",O_RDWR,0); assert(fd>=0);
     assert(pwrite(fd,"upper",5,0)==5); close(fd);
     contents(view,"cow","upper"); contents(s,"lower/cow","lower"); contents(s,"upper/cow","upper");
+    overlay_publication(s,view,root);
     int native=md_inode_create(view,-1,"native",0644); assert(native>=0 && native_node(view,native));
     assert(write(native,"new",3)==3);
     contents(s,"upper/native","new");
@@ -1354,6 +1535,7 @@ int main(int argc,char **argv) {
     test_format(store,sizeof(store),"%s/detached-attributes",argv[1]); detached_attributes(store);
     test_format(store,sizeof(store),"%s/hybrid",argv[1]); hybrid(store);
     test_format(store,sizeof(store),"%s/births",argv[1]); catalogue_births(store);
+    test_format(store,sizeof(store),"%s/substitution",argv[1]); birth_substitution(store);
     test_format(store,sizeof(store),"%s/materialization",argv[1]); materialization_cost(store);
     test_format(store,sizeof(store),"%s/sealed",argv[1]); sealing(store);
     test_format(store,sizeof(store),"%s/overlay",argv[1]); overlays(store);

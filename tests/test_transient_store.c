@@ -4,9 +4,9 @@
 #include "temporary_directory.h"
 #include "fs_wire.h"
 #include "test_fd_count.h"
+#include "test_host_fifo.h"
 #include "test_mount_fault.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -19,7 +19,7 @@
 static unsigned entries(int parent) {
     int fd=openat(parent,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
     DIR *d=fdopendir(fd); assert(d); unsigned count=0; struct dirent *entry;
-    while ((entry=readdir(d)))
+    while ((entry=md_test_directory_next(d)))
         if (strcmp(entry->d_name,".") && strcmp(entry->d_name,"..")) ++count;
     assert(!closedir(d)); return count;
 }
@@ -40,12 +40,20 @@ static void temporary_recovery(int parent) {
         unsigned char saved[64];
         ssize_t size=pread(marker,saved,sizeof(saved),0);
         assert(size>1 && size<(ssize_t)sizeof(saved));
-        if (!variant) assert(!unlinkat(root,MD_TEMPORARY_DIRECTORY_MARKER,0));
+        int expected=-ESTALE;
+        if (!variant) {
+            assert(!unlinkat(root,MD_TEMPORARY_DIRECTORY_MARKER,0));
+            expected=-ENOENT;
+        }
         else if (variant==1) assert(!ftruncate(marker,0));
         else if (variant==2) assert(!ftruncate(marker,size-1));
         else if (variant==5) {
             assert(!unlinkat(root,MD_TEMPORARY_DIRECTORY_MARKER,0));
-            assert(!mkfifoat(root,MD_TEMPORARY_DIRECTORY_MARKER,0600));
+            if (md_test_host_fifo(root,MD_TEMPORARY_DIRECTORY_MARKER,0600)) expected=-ESPIPE;
+            else {
+                assert(!symlinkat("../unrelated",root,MD_TEMPORARY_DIRECTORY_MARKER));
+                expected=-ELOOP;
+            }
         }
         else {
             if (variant==3) memset(saved,0,(size_t)size);
@@ -53,7 +61,7 @@ static void temporary_recovery(int parent) {
             assert(pwrite(marker,saved,(size_t)size,0)==size);
         }
         assert(!fchmod(marker,0400) && !close(marker));
-        assert(md_temporary_directory_check(root)==(!variant ? -ENOENT : variant==5 ? -ESPIPE : -ESTALE));
+        assert(md_temporary_directory_check(root)==expected);
         /* A damaged marker never revokes a live lease, including one retained
          * while admitting a different provider. Final close models lost owners. */
         assert(!md_temporary_directory_collect(parent) && entries(parent)==3);

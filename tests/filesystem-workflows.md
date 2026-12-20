@@ -171,9 +171,11 @@ is not a substitute for the selected shell executor. Signals fail even negative
 import tests. On-device shell import and launch checks use the MCP runner below.
 
 `fetch_oci_fixture.py REPOSITORY REFERENCE NEW_DIRECTORY` downloads a public
-Docker Hub ARM64 image into a local OCI layout. It is a development fixture,
-not an installed registry client. Preserve the returned manifest digest for
-reproducible inputs. Run independent Alpine and Debian layouts through actual
+ARM64 image into a local OCI layout. It is a development fixture, not an
+installed registry client. A tag selects the current image; a `sha256:`
+reference pins the exact index or manifest. Preserve the returned ARM64 manifest
+digest for reproducible inputs. Use `--resume` to reuse verified blobs.
+Run independent Alpine and Debian layouts through actual
 shell UID 2000:
 
 ```sh
@@ -392,8 +394,9 @@ Docker Engine inside the VM, including container/volume reuse and shutdown.
 authentication claim. `test_gentoo_runtime.py` checks stage3 userspace and GCC;
 `--packages` adds repository synchronization and a GNU hello source-build,
 installation and removal without disabling Portage's sandbox FEATURES.
-`test_rootfs_oci_fixture.py` checks conversion digests, exact unfiltered tar content
-and hardlinks without running an image. `test_oci.py` checks logical device import/backup,
+`unit/test_image_fixtures.py` checks input verification, retries, conversion
+digests, exact unfiltered tar content and hardlinks without running an image.
+`test_oci.py` checks logical device import/backup,
 lower-layer replacement, guest SHM, strict path/metadata handling and concurrent
 inspection while another participant writes the same store.
 Its helper-owner-death control needs a native FIFO: hosts denying native mkfifo
@@ -505,6 +508,8 @@ commands and results; a timeout is a failure, not completion evidence.
 
 `build-watch-libc-fixture.sh glibc|musl SYSROOT OUTPUT` builds the same guest
 fixture with that userspace's libc. Pass its `rootfs.tar.gz` as `--rootfs`.
+The archive supplies both `/bin/watch` and its matching loader; without
+`--rootfs` the runner stages the native build's watch executable.
 Use `--contracts` with the additional CMake targets `test_inodes test_import
 test_rpc` for namespace/import/RPC regressions under the same shell identity.
 Host-policy exclusions in the import fixture remain reported as LIMIT.

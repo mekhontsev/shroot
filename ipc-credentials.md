@@ -22,6 +22,13 @@ Bind stores its original socket name independently of the resolved dentry;
 getsockname and accepted peer addresses preserve that name. Closed or reused
 directory descriptors cannot select a previously held directory.
 
+Output translation uses the address already returned by the kernel, never
+the current occupant of an application FD number. Exact generated names are
+resolved by the live IPC owner independently of the caller's root; a private
+peer becomes an unnamed address. Names outside these generated forms need
+no namespace lookup. A syntactic match without a registered name also remains
+unchanged; embedded and trailing zeros are significant.
+
 Socket-name output shares the address-copy contract with network sockets:
 the kernel operation completes before the caller's address length is read.
 An address-copy error does not put consumed data or a connection back in
@@ -38,8 +45,10 @@ kernel credentials and native SCM_RIGHTS; this routing does not create a
 guest identity agreement.
 
 `ipc_credentials` is a lazy, store-scoped metadata authority owned by each
-namespace worker. Workers sharing a store serialize metadata operations with a
-kernel file lock. They never hold this lock across guest connect, accept or IO.
+namespace worker. Workers sharing a store serialize multi-step metadata changes
+with a kernel file lock. Name projection reads one SQLite snapshot, with no FD
+capture or file-lock round trip. Workers never hold the metadata lock across
+guest connect, accept or IO.
 `<store>/ipc` is transient state, separate from image/inode metadata. A shared
 live-owner lease makes the first owner replace stale socket metadata in one
 SQLite transaction. Other owners open the existing database without creating
@@ -53,6 +62,11 @@ host-application startup, and ordinary filesystem calls do not open this databas
 
 Kernel `SO_COOKIE` identifies a socket across dup, fork and SCM_RIGHTS. Listen,
 connect and socketpair capture effective guest UID/GID and supplementary groups.
+A listener registration uses the socket type and exact address bytes. Stream
+and seqpacket listeners can use the same abstract name without sharing
+credentials. An accepted socket has its listener's local address, but cannot
+register as that listener. A successful repeat listen updates the identity
+for future clients without changing established connections.
 SO_PEERCRED and SO_PEERGROUPS read copied connection snapshots, not the peer's
 current credentials. A later credential drop, peer exit or FD transfer does not
 rewrite them. Native peer PID is checked before publishing a snapshot.
@@ -93,12 +107,17 @@ are not cleared by ordinary filesystem requests.
 For a connection to a registered guest listener, an otherwise unnamed client
 gets a private abstract transport address. Accept resolves that exact connection
 without netlink permissions or guessing by PID. The address adapter hides this
-implementation name. Existing user-bound names are preserved. Connect preparation
-and completion validate the listener revision and actual peer PID. Accept selects
-by the peer name, destination address and kernel peer PID. Unresolved candidates
+implementation name. Existing user-bound names are preserved. When accept
+already returns the kernel peer address, an unnamed Unix peer needs no
+registration. This decision uses the transport address before projection,
+not the guest-visible length. With no address output, the worker checks the
+captured description; a nonparticipant needs no credential write transaction.
+Connect preparation and completion validate the listener revision and actual
+peer PID. Accept matches a new socket by peer name, destination address and
+kernel peer PID. A known cookie keeps its connection side and state, even
+before connect completion or when observed through another descriptor. Unresolved candidates
 survive name reuse; two indistinguishable queued connections fail with ESTALE
-instead of selecting the newest record. Already accepted connections retain
-their cookie-bound snapshots. Link indexing bounds registration lookups without
+instead of selecting the newest record. Link indexing bounds registration lookups without
 adding work to ordinary data IO. An ambiguous snapshot does not replay a
 successful connection or invent an identity.
 
@@ -122,9 +141,15 @@ An IPC authority has one immutable runtime-owner offer: `NATIVE` or
 received descriptors. Listen publication records the offer alongside its
 revision; connect preparation selects `ORIGINS_V1` only when both declarations
 match. Otherwise it selects `NATIVE`. The selection becomes usable with the
-confirmed connection, before the client can send its first message. Socketpair
-publishes both sides with one selection in one transaction. A conflicting
-second insertion rolls back the first instead of leaving a half-pair.
+confirmed connection, before the client can send its first message.
+
+A socketpair publishes both peer identities and the creator's offer in one
+transaction. The first request for a guest binding on either end commits both
+ends to that offer. Alternatively, exporting either end to a native consumer
+before the first binding commits both ends to kernel-only ancillary IO. These
+decisions use the same metadata gate, including across launchers and aliases.
+Neither changes the peer credentials. Ordinary payload IO does not select a
+format. A conflicting second insertion rolls back the first.
 
 Accept inherits the candidate's selection, including when it runs before the
 client publishes connect completion or after the client exits. A pending
@@ -141,6 +166,16 @@ pathname resolution retains the existing socket inode or native path anchor.
 Connected and addressed sends share this lookup. An unknown destination keeps
 native transport; a registered receiver also accepts ordinary native rights.
 Recognized capsules still require their destination binding and authentication.
+The receiver's registration alone does not identify a sender. Raw socket
+rights arriving here keep their native-only status through a later connect or
+listen, independently of any authenticated capabilities in the same message.
+
+When native rights and private packets can coexist, the receiver classifies
+each retained descriptor before inspecting its queue. Only a readable Unix
+seqpacket socket without a pending error or an active `SO_PEEK_OFF` cursor
+is a candidate. Even `MSG_PEEK` can consume a socket error or advance that
+cursor. Readiness alone does not authenticate a packet, and a pending accept
+is not a packet. Agreed packet-only connections need no such classification.
 
 `md_ipc_binding` captures this selection with the directional identity under the
 same metadata gate and retains it after SQLite closes. Unregistered, pending,
@@ -156,12 +191,15 @@ peeking at a candidate carrier or transferring ownership of caller descriptors.
 Self-contained capsules authenticate an immutable kernel queue with the store
 epoch key and exact directional connection, without a live source owner.
 
-Production filesystem owners declare `ORIGINS_V1`. Outgoing ancillary messages
-and the receive adapter handle creation-time bindings through the shared buffered
-worker. Inherited native sockets and sockets exported through a native connection
-are latched native-only by cookie. Exporting an already adapted socket to such a
-consumer fails with EXDEV before sending. This prevents an unadapted process from
-receiving private capsule framing. Sender-independent capsule
+Production filesystem owners declare `ORIGINS_V1`. The shared buffered worker
+handles ancillary messages in both directions. Inherited native sockets and
+sockets exported through a native connection are latched native-only by cookie.
+An adapted connection cannot be exported even if its queue is empty: a sender
+may already hold a binding. This includes `NATIVE` agreements, which still
+support private identity tokens. Such an export fails with EXDEV before sending,
+leaving the other descriptors in the batch unchanged. Once admitted, exposure
+survives failure or cancellation of the actual send. An incoming descriptor
+cannot change a pair's selection. Sender-independent capsule
 coverage is described in [process resources](mount-views.md#self-contained-origin-custody).
 `--case fd-messages` covers 29 transport scenarios across stream,
 seqpacket and paired datagram sockets: mixed offers, both publication orders,
@@ -319,6 +357,17 @@ captured-send helper accepts either result without looking up original guest FD
 numbers. Its private SCM_RIGHTS import supports O_PATH and up to 253 rights;
 partial import is an error before any application send.
 
+The host can allow an open but discard that right and all following rights
+on receipt. When capturing an outgoing vector for an ORIGINS_V1 peer, keep
+the delivered prefix (possibly empty) and authenticate its truncation with
+the message. The receiver observes `MSG_CTRUNC`, including on a peek. The
+application socket itself is mandatory. A native peer cannot consume this
+marker, so a truncated capture fails with EACCES before payload IO.
+Only a complete envelope with the right sender and token can carry this
+result. A full private FD table is a local error, not guest truncation;
+release any failed prefix before dispatching the next receipt. Private
+imports still require every descriptor.
+
 Unix ancillary sends and addressed Unix sends use one outgoing owner for
 this complete path. Source metadata and actual descriptors are captured under
 the same file-table turn, which ends at helper clone rather than after IO.
@@ -331,6 +380,9 @@ cannot silently downgrade an agreed format. For IPv4 and IPv6, a native
 socket-family hint selects single-socket capture instead of a Unix rights
 vector. The IO owner verifies the captured description before sending, so
 reuse of a guest FD cannot send unprocessed control data to a Unix peer.
+For an ordinary IP socket, if neither direct copying nor a reusable channel
+is available, a private table supplies that reference without occupying a
+caller slot for a message that cannot transfer rights.
 The IP protocol, not the Unix credential or rights owner, validates the message.
 The mapped adapter validates the selected native/capsule format and normalizes
 split rights headers. Its buffer release cancels any prepared but unused result.
@@ -496,7 +548,11 @@ MSG_PEEK does not consume identity metadata; truncation closes unpublished FDs.
 
 Send and receive first capture the exact open descriptions under the table
 turn. Without thread pidfds, a live leader sharing that table can supply them
-without installing a descriptor in the application. If native capture is
+without installing a descriptor in the application. A sender can reuse an
+admitted channel. Otherwise an export uses a private table, preserving the
+sender's in-flight quota without consuming a slot in its application table.
+Single-socket identity queries without an existing channel use a one-shot
+transfer when native capture is unavailable. If native capture is
 unavailable, unfiltered receive with neither an admitted channel nor a reduced
 descriptor limit runs in a same-process private-table helper. Its socket is captured
 under the destination table turn; the turn ends at clone, before blocking IO.

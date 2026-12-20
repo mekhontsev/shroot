@@ -25,6 +25,7 @@
 #include "supervisor_request.h"
 #include "guest_execution.h"
 #include "interception_memory.h"
+#include <limits.h>
 #include <linux/seccomp.h>
 #include <sys/resource.h>
 
@@ -56,7 +57,6 @@ enum retry_kind {
 enum metadata_step { METADATA_CAPTURE, METADATA_PROC_STAT, METADATA_PROC_OPEN, METADATA_RECEIVE };
 struct metadata_operation {
     enum phase previous;
-    struct seccomp_notif request;
     struct user_pt_regs saved, returned;
     uint64_t mask;
     int mask_shielded;
@@ -71,7 +71,6 @@ struct metadata_operation {
     int proc_directory;
     size_t copied, output_size;
     uintptr_t output;
-    char path[4096];
     struct stat value;
 };
 
@@ -81,15 +80,15 @@ struct retry_owner {
     unsigned mask;
 };
 
+enum robust_stage { ROBUST_IDLE, ROBUST_REGISTERING, ROBUST_CLEANUP, ROBUST_COMPLETED, ROBUST_REPLAY };
 struct supervisor_robust_state {
+    struct retained_memory *children, *departing;
+    struct md_pending_node wait;
     uint64_t retirement_blocked;
     uintptr_t head;
     uintptr_t registering_head;
     uint32_t tid;
-    int registering;
-    int terminal;
-    int replay;
-    int mm_departure;
+    enum robust_stage stage;
     int status;
     struct rusage usage;
     struct user_pt_regs registers;
@@ -132,18 +131,15 @@ struct supervisor_entry_state {
     unsigned int route_flags;
     struct md_entry_channel *control;
     struct md_entry_channel *execution;
-    int admission;
+    /* Unlike channel->call.reserved, this survives intermediate effects. */
+    enum { ENTRY_ORDINARY, ENTRY_ADMISSION, ENTRY_DESCRIPTOR } origin;
     int completing_buffer;
     int kernel_context;
     struct {
         enum md_execution_context reason;
         void (*resume)(struct thread *);
     } stop;
-    struct {
-        struct thread *next, **previous;
-        int64_t deadline;
-        void (*complete)(struct thread *, long);
-    } wait;
+    void (*wait_complete)(struct thread *, long);
     void (*effect)(struct thread *, long);
     int effect_cancelled;
     int waiting;
@@ -164,7 +160,8 @@ struct supervisor_fs_state {
     unsigned int direct_flags;
     unsigned int direct_mode;
     struct md_fs_buffer_open open;
-    int result_replay;
+    int result_replay, result_active;
+    struct md_fd_activation activation;
     struct user_pt_regs registers;
     struct supervisor_control_request request;
     struct md_fd_order descriptor_order;
@@ -197,6 +194,7 @@ struct supervisor_signals_state {
     int host;
     int host_blocked;
     int native_query;
+    int queue_error;
     uint64_t handler_mask;
     int handler_mask_known;
     struct md_signal_wait_view wait_view;
@@ -228,7 +226,10 @@ struct supervisor_descriptors_state {
     struct md_fd_mutation mutation;
     struct supervisor_pair pair;
     struct md_fd_attempt attempt;
-    unsigned marked_read;
+    struct {
+        pid_t waiter;
+        int number;
+    } eviction;
     struct md_fd_pending_mark *journal;
     struct fd_copied_flags *copied;
     struct user_pt_regs registers;
@@ -241,6 +242,7 @@ struct supervisor_descriptors_state {
     unsigned int job;
     int duplicate_attempted;
     int duplicate_result;
+    unsigned flag_query;
     struct md_fd_exchange *exchange;
     struct md_resource_order image_order;
 };
@@ -410,8 +412,16 @@ struct supervisor_identity_transfer {
 
 struct thread {
     struct thread *next;
+    union {
+        struct thread **previous;
+        struct thread *spare;
+    };
     struct thread *indexed;
     struct retry_owner retries[2];
+    struct {
+        struct thread *next, **previous;
+        int64_t deadline;
+    } timer;
     struct md_interception_memory *memory;
     struct retained_memory *memory_actor;
     struct md_svc_machine_thread machine;
@@ -439,6 +449,8 @@ struct thread {
     enum phase phase;
     unsigned int calls;
     char endpoint[108];
+    /* A cancelled notification may be rebound without starting an export. */
+    struct seccomp_notif notification;
     struct metadata_operation metadata;
     struct md_task_resources resources;
     struct md_resource_change resource_change;
@@ -454,7 +466,8 @@ struct thread {
     int freezer_signal;
     int terminal_observation;
     struct rusage usage;
-    int watch_wait;
+    enum watch_operation { WATCH_BROKER_IO, WATCH_READY_PEEK, WATCH_NATIVE_IO } watch_op;
+    int watch_waking;
     struct md_shm_space *shm_space;
     struct md_task_wait_member wait_member;
 
@@ -475,7 +488,15 @@ struct thread {
     struct supervisor_image_state image;
     struct supervisor_debug_state debug;
     struct supervisor_identity_transfer identity_transfer;
+    /* Only valid after a successful string transfer for the current call. */
+    char path_buffer[PATH_MAX];
 };
+
+/* The guest call is admitted and the supervisor owns its next stop. A
+ * watch peek has not consumed an event, but it belongs to that same read. */
+static inline int task_native_wait_admitted(const struct thread *t) {
+    return t->phase==NATIVE_WAIT || t->phase==ADAPTER_NATIVE || t->phase==WATCH_READ;
+}
 
 static inline int task_exit_resumed(const struct thread *t) {
     return t->terminal_stop && t->close.terminal==MD_EXIT_REAP;

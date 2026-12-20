@@ -21,6 +21,7 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/ptrace.h>
 #include <sys/mman.h>
 #include <stdatomic.h>
@@ -322,12 +323,12 @@ static unsigned events_read(int fd,int first,int second) {
     if (n<0) { assert(errno==EAGAIN); return 0; }
     unsigned found=0;
     for (size_t at=0;at<(size_t)n;) {
-        struct inotify_event *event=(void *)(buffer.data+at);
-        assert(event->wd==first || event->wd==second);
-        if (event->mask&IN_MODIFY) found|=event->wd==first ? 1 : 2;
-        if (event->mask&IN_DELETE_SELF) found|=4;
-        if (event->mask&IN_IGNORED) found|=8;
-        at+=sizeof(*event)+event->len;
+        struct md_test_watch_event event;
+        assert(md_test_watch_next(buffer.data,(size_t)n,&at,&event));
+        assert(!event.cookie && !*event.name && (event.wd==first || event.wd==second));
+        if (event.mask&IN_MODIFY) found|=event.wd==first ? 1 : 2;
+        if (event.mask&IN_DELETE_SELF) found|=4;
+        if (event.mask&IN_IGNORED) found|=8;
     }
     return found;
 }

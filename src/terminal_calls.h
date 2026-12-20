@@ -12,5 +12,6 @@ static inline int md_terminal_attributes_command(unsigned command) {
     return MD_TERMINAL_ATTRIBUTE_COMMANDS(MATCH) 0;
 #undef MATCH
 }
+long md_terminal_identity(const unsigned long *);
 long md_terminal_attributes(const unsigned long *);
 #endif

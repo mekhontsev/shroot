@@ -28,6 +28,7 @@
 #include <sys/epoll.h>
 #include <sys/sem.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/utsname.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -987,6 +988,18 @@ static void *replace_pinned_file(void *unused) {
     assert(!required_call(&local,SYS_unlinkat,(uint64_t[]){AT_FDCWD,(uintptr_t)"/tmp/entry-old",0,0,0,0}));
     barrier(&native_barrier); return NULL;
 }
+static void expect_watch_sequence(int watch,int wd,const char *name,const unsigned *masks,size_t count) {
+    char events[1024];
+    ssize_t bytes=read(watch,events,sizeof(events));
+    assert(bytes>0);
+    size_t at=0;
+    for (size_t i=0;i<count;++i) {
+        struct md_test_watch_event event;
+        assert(md_test_watch_next(events,(size_t)bytes,&at,&event));
+        assert(event.wd==wd && event.mask==masks[i] && !event.cookie && !strcmp(event.name,name));
+    }
+    assert(at==(size_t)bytes && read(watch,events,sizeof(events))==-1 && errno==EAGAIN);
+}
 static void native_descriptors(void) {
     unsigned before=md_test_open_fds();
     int descriptors[192];
@@ -1022,37 +1035,23 @@ static void native_descriptors(void) {
     }
     assert(md_test_open_fds()==before);
     int watch=inotify_init1(IN_CLOEXEC|IN_NONBLOCK); assert(watch>=0);
-    assert(inotify_add_watch(watch,path,IN_OPEN|IN_CLOSE_NOWRITE)>0);
+    int wd=inotify_add_watch(watch,path,IN_OPEN|IN_CLOSE_NOWRITE); assert(wd>0);
     int watched=required_call(&client,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)path,O_RDONLY,0,0,0});
     assert(watched>=0 && !required_call(&client,SYS_close,(uint64_t[]){watched,0,0,0,0,0}));
-    char events[1024] __attribute__((aligned(8))); ssize_t bytes=read(watch,events,sizeof(events));
-    assert(bytes>0); unsigned opens=0,closes=0;
-    for (size_t at=0;at<(size_t)bytes;) {
-        struct inotify_event *e=(void *)(events+at);
-        opens+=!!(e->mask&IN_OPEN); closes+=!!(e->mask&IN_CLOSE_NOWRITE);
-        at+=sizeof(*e)+e->len;
-    }
-    assert(opens==1 && closes==1);
-    assert(read(watch,events,sizeof(events))==-1 && errno==EAGAIN && !close(watch));
+    expect_watch_sequence(watch,wd,"",(unsigned[]){IN_OPEN,IN_CLOSE_NOWRITE},2);
+    assert(!close(watch));
     puts("PASS native FD watches: exactly one open and one close event");
     const char *writable="/tmp/entry-writable";
     int initial=open(writable,O_CREAT|O_EXCL|O_RDWR,0600); assert(initial>=0);
     assert(write(initial,"old",3)==3 && !close(initial));
     watch=inotify_init1(IN_CLOEXEC|IN_NONBLOCK); assert(watch>=0);
-    assert(inotify_add_watch(watch,writable,IN_OPEN|IN_CLOSE_WRITE|IN_MODIFY)>0);
+    wd=inotify_add_watch(watch,writable,IN_OPEN|IN_CLOSE_WRITE|IN_MODIFY); assert(wd>0);
     int writer=required_call(&client,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)writable,O_RDWR|O_APPEND|O_CREAT,0600,0,0});
     assert(writer>=0 && (fcntl(writer,F_GETFL)&(O_ACCMODE|O_APPEND))==(O_RDWR|O_APPEND));
     assert(write(writer,"!",1)==1);
     assert(!required_call(&client,SYS_close,(uint64_t[]){writer,0,0,0,0,0}));
-    bytes=read(watch,events,sizeof(events)); assert(bytes>0); opens=closes=0;
-    unsigned modifications=0;
-    for (size_t at=0;at<(size_t)bytes;) {
-        struct inotify_event *e=(void *)(events+at);
-        opens+=!!(e->mask&IN_OPEN); closes+=!!(e->mask&IN_CLOSE_WRITE);
-        modifications+=!!(e->mask&IN_MODIFY); at+=sizeof(*e)+e->len;
-    }
-    assert(opens==1 && closes==1 && modifications==1);
-    assert(read(watch,events,sizeof(events))==-1 && errno==EAGAIN && !close(watch));
+    expect_watch_sequence(watch,wd,"",(unsigned[]){IN_OPEN,IN_MODIFY,IN_CLOSE_WRITE},3);
+    assert(!close(watch));
     writer=required_call(&client,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)writable,O_WRONLY|O_TRUNC,0,0,0});
     struct stat truncated; assert(writer>=0 && !fstat(writer,&truncated) && !truncated.st_size);
     assert(!required_call(&client,SYS_close,(uint64_t[]){writer,0,0,0,0,0}));
@@ -1305,29 +1304,20 @@ static void birth_watches(int acl) {
     if (acl) default_acl(directory);
     mode_t previous=umask(0077);
     int watch=inotify_init1(IN_CLOEXEC|IN_NONBLOCK); assert(watch>=0);
-    assert(inotify_add_watch(watch,directory,IN_CREATE|IN_OPEN|IN_CLOSE_WRITE|IN_MOVED_TO)>0);
+    int wd=inotify_add_watch(watch,directory,IN_CREATE|IN_OPEN|IN_CLOSE_WRITE|IN_MOVED_TO); assert(wd>0);
     for (unsigned mode=0;mode<=0666;mode+=0666) {
         int fd=required_call(&client,SYS_openat,(uint64_t[]){AT_FDCWD,(uintptr_t)name,O_CREAT|O_EXCL|O_RDWR,mode,0,0});
         struct stat st;
         assert(fd>=0 && !fstat(fd,&st) && (st.st_mode&0777)==(mode ? (acl ? 0640 : 0600) : 0));
         assert(!required_call(&client,SYS_close,(uint64_t[]){fd,0,0,0,0,0}));
-        char events[1024] __attribute__((aligned(8)));
-        ssize_t bytes=read(watch,events,sizeof(events)); assert(bytes>0);
-        unsigned count=0;
-        const unsigned expected[]={IN_CREATE,IN_OPEN,IN_CLOSE_WRITE};
-        for (size_t at=0;at<(size_t)bytes;) {
-            struct inotify_event *event=(void *)(events+at);
-            assert(count<3 && event->mask==expected[count++] && event->len
-                && !strcmp(event->name,"value"));
-            at+=sizeof(*event)+event->len;
-        }
-        assert(count==3 && read(watch,events,sizeof(events))==-1 && errno==EAGAIN);
+        expect_watch_sequence(watch,wd,"value",(unsigned[]){IN_CREATE,IN_OPEN,IN_CLOSE_WRITE},3);
         assert(!unlink(name));
         native_client=&client; native_action=1;
         struct md_entry_call call={.number=SYS_openat,
             .args={AT_FDCWD,(uintptr_t)name,O_CREAT|O_EXCL|O_RDWR,mode},.cancel=native_checkpoint};
         native_declined(&call);
         assert(stat(name,&st)==-1 && errno==ENOENT);
+        char events[1024];
         assert(read(watch,events,sizeof(events))==-1 && errno==EAGAIN);
         native_action=0;
     }
@@ -1631,13 +1621,16 @@ static void *signal_peer(void *unused) {
     return NULL;
 }
 static void interrupted(void) {
+    sig_atomic_t before=signals;
     pthread_t peer; signal_target=pthread_self(); atomic_store(&signalling,1);
     assert(!pthread_create(&peer,NULL,signal_peer,NULL));
-    for (unsigned i=0;i<1000;++i) {
+    /* EVENT_WAIT: fast metadata calls can finish before the sender runs.
+     * Keep the workload live until delivery; the fixture alarm bounds loss. */
+    for (unsigned i=0;i<1000 || signals==before;++i) {
         struct stat st; long result;
         assert(stat_try(&client,&st,&result)==MD_ENTRY_COMPLETED && !result && st.st_size==7);
     }
-    atomic_store(&signalling,0); assert(!pthread_join(peer,NULL)); assert(signals>1);
+    atomic_store(&signalling,0); assert(!pthread_join(peer,NULL)); assert(signals>before);
     puts("PASS cooperative entry: in-flight signals, nested native fallback and original stack/output ownership");
 }
 static sigjmp_buf escape;

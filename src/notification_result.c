@@ -90,6 +90,7 @@ int md_notification_result_offer(struct md_notification_result *r,int listener,u
     if (error) return error;
     if (r->source>=0) error=md_fd_install_begin(&r->install,r->files,listener,notification,
         r->source,r->origin,r->flags,wakeup);
+    if (!error && r->source>=0) r->install.retain_order=r->retain_order;
     if (!error && r->source>=0 && r->checked_install) error=md_fd_install_target(&r->install,0,0);
     if (error) return error;
     r->listener=listener; r->notification=notification; r->pending=1;

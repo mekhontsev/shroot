@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "test_fd_set.h"
 #include <assert.h>
 #include <errno.h>
 #include <dirent.h>
@@ -57,15 +58,15 @@ static void *churn_thread(void *unused) {
     return unused;
 }
 static pthread_t storm_target;
+static uintptr_t storm_stack_base;
+static size_t storm_stack_size;
 static int storm_done;
 static unsigned storm_realtime_sent;
 static volatile sig_atomic_t storm_signals[3];
 static void storm_handler(int number,siginfo_t *info,void *context) {
     ucontext_t *uc=context;
-    /* The lazy-entry laboratory reserves this private stack range. A signal
-     * handler must never observe it in place of the interrupted guest stack. */
     uintptr_t sp=uc->uc_mcontext.sp;
-    if (sp>=UINT64_C(0x2100000000) && sp<UINT64_C(0x2100400000)) _exit(88);
+    if (sp<=storm_stack_base || sp-storm_stack_base>storm_stack_size) _exit(88);
     if (info->si_code!=SI_TKILL || (number!=SIGUSR1 && number!=SIGTRAP && number!=SIGRTMAX)) _exit(89);
     ++storm_signals[number==SIGRTMAX ? 2 : number==SIGTRAP];
 }
@@ -80,6 +81,15 @@ static void *storm_sender(void *unused) {
     return unused;
 }
 static void signal_storm(int blocked_trap) {
+    /* The interrupted context belongs to this thread, wherever the runtime
+     * placed its private frames. Query libc before installing the handler. */
+    pthread_attr_t attr;
+    void *base;
+    storm_target=pthread_self();
+    assert(!pthread_getattr_np(storm_target,&attr));
+    assert(!pthread_attr_getstack(&attr,&base,&storm_stack_size) && storm_stack_size);
+    assert(!pthread_attr_destroy(&attr));
+    storm_stack_base=(uintptr_t)base;
     struct sigaction action={.sa_sigaction=storm_handler,.sa_flags=SA_SIGINFO|SA_RESTART};
     sigemptyset(&action.sa_mask); sigaddset(&action.sa_mask,SIGUSR1); sigaddset(&action.sa_mask,SIGTRAP);
     sigaddset(&action.sa_mask,SIGRTMAX);
@@ -89,7 +99,6 @@ static void signal_storm(int blocked_trap) {
     sigset_t trap,previous;
     sigemptyset(&trap); sigaddset(&trap,SIGTRAP);
     if (blocked_trap) assert(!pthread_sigmask(SIG_BLOCK,&trap,&previous));
-    storm_target=pthread_self();
     pthread_t sender; assert(!pthread_create(&sender,NULL,storm_sender,NULL));
     for (unsigned i=0;i<256;++i) churn_thread(NULL);
     __atomic_store_n(&storm_done,1,__ATOMIC_RELEASE);
@@ -176,37 +185,30 @@ static void *cancelled_regular_open(void *disabled) {
     pthread_cleanup_pop(0);
     return disabled;
 }
-struct fd_set_observation { unsigned count, numbers; };
-static struct fd_set_observation observe_fds(void) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
-    struct fd_set_observation state={0};
-    struct dirent *entry;
-    while ((entry=readdir(dir))) {
-        if (entry->d_name[0]=='.') continue;
-        int fd=atoi(entry->d_name);
-        if (fd==dirfd(dir)) continue;
-        ++state.count; state.numbers^=(unsigned)fd;
-    }
-    assert(!closedir(dir)); return state;
+static struct md_test_fd_set observe_fds(void) {
+    DIR *dir=opendir("/proc/thread-self/fd"); assert(dir);
+    struct md_test_fd_set state=md_test_fd_snapshot(dir,1);
+    assert(!closedir(dir));
+    return state;
 }
-static unsigned descriptor_count(void) {
-    return observe_fds().count;
-}
-struct fd_channel_observation { struct fd_set_observation table; int fd; uint64_t cookie; };
+struct fd_channel_observation { struct md_test_fd_set table; int fd; uint64_t cookie; };
 static void check_retirement(struct fd_channel_observation *initial,int first) {
-    struct fd_set_observation now=observe_fds();
-    if (now.count!=initial->table.count) {
-        /* The first open or typed result can admit one persistent channel.
-         * Derive its actual slot; another FD may have occupied the lowest one. */
-        assert(first && initial->fd<0 && now.count==initial->table.count+1);
-        initial->fd=(int)(now.numbers^initial->table.numbers);
+    struct md_test_fd_set now=observe_fds();
+    /* Every original slot must survive. The first open or typed result
+     * may add one persistent channel at any position in the table. */
+    int added;
+    if (md_test_fd_additions(initial->table,now,&added,1)) {
+        assert(first && initial->fd<0);
+        initial->fd=added;
         int type=0; socklen_t len=sizeof(type);
         assert(fcntl(initial->fd,F_GETFD)==FD_CLOEXEC);
         assert(!getsockopt(initial->fd,SOL_SOCKET,SO_TYPE,&type,&len) && type==SOCK_SEQPACKET);
         len=sizeof(initial->cookie);
-        assert(!getsockopt(initial->fd,SOL_SOCKET,SO_COOKIE,&initial->cookie,&len) && initial->cookie);
-        initial->table=now;
-    } else assert(now.numbers==initial->table.numbers);
+        assert(!getsockopt(initial->fd,SOL_SOCKET,SO_COOKIE,&initial->cookie,&len)
+            && len==sizeof(initial->cookie) && initial->cookie);
+    }
+    free(initial->table.numbers);
+    initial->table=now;
     if (initial->fd>=0) {
         uint64_t cookie=0; socklen_t len=sizeof(cookie);
         assert(!getsockopt(initial->fd,SOL_SOCKET,SO_COOKIE,&cookie,&len) && cookie==initial->cookie);
@@ -245,7 +247,7 @@ static void *fifo_signalled_open(void *context) {
     return NULL;
 }
 static void fifo_signals(void) {
-    unsigned before=descriptor_count();
+    struct fd_channel_observation before={.table=observe_fds(),.fd=-1};
     assert(!mkfifo(fifo_path,0600));
     for (unsigned round=0;round<8;++round) for (int restart=0;restart<2;++restart) {
         struct sigaction action={.sa_sigaction=fifo_signal,.sa_flags=SA_SIGINFO|(restart ? SA_RESTART : 0)},old;
@@ -280,7 +282,9 @@ static void fifo_signals(void) {
         assert(!sem_destroy(&fifo_progress));
         assert(!pthread_barrier_destroy(&barrier)); assert(!sigaction(SIGUSR1,&old,NULL));
     }
-    assert(!unlink(fifo_path) && descriptor_count()==before);
+    assert(!unlink(fifo_path));
+    check_retirement(&before,0);
+    free(before.table.numbers);
     puts("PASS " MD_LIBC_NAME " FIFO signals: EINTR, SA_RESTART, completed endpoint and exact FD retirement");
 }
 static void descriptor_contracts(void) {
@@ -304,6 +308,13 @@ static void descriptor_contracts(void) {
         if (!i) check_retirement(&initial,1);
     }
     check_retirement(&initial,0);
+    /* Ordinary opens can finish with native plans, and the host may trap
+     * fsopen. An invalid dirfd exercises the original openat carrier without
+     * depending on the backing filesystem's support for unnamed inodes. */
+    for (unsigned i=0;i<8;++i) {
+        assert(openat(-1,".",O_TMPFILE|O_RDWR|O_CLOEXEC,0600)==-1 && errno==EBADF);
+    }
+    check_retirement(&initial,0);
     for (unsigned i=0;i<128;++i) {
         int fd=syscall(SYS_fsopen,"tmpfs",1);
         assert(fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC && !close(fd));
@@ -311,6 +322,7 @@ static void descriptor_contracts(void) {
         if (!i) check_retirement(&initial,1);
     }
     check_retirement(&initial,0);
+    free(initial.table.numbers);
     puts("PASS " MD_LIBC_NAME " FD: exclusive creation, CLOEXEC, O_PATH and exact descriptor retirement");
 }
 static void relative_contracts(void) {
@@ -339,7 +351,8 @@ static void relative_contracts(void) {
     puts("PASS " MD_LIBC_NAME " paths: live dirfd replacement, cwd changes and renamed anchors");
 }
 static void pending_cancel_contracts(void) {
-    unsigned descriptors=descriptor_count(),cleaned=cancellations_cleaned;
+    struct fd_channel_observation descriptors={.table=observe_fds(),.fd=-1};
+    unsigned cleaned=cancellations_cleaned;
     for (unsigned i=0;i<16;++i) for (unsigned disabled=0;disabled<2;++disabled) {
         void *context=disabled ? &descriptors : NULL, *result=NULL;
         pthread_t thread;
@@ -347,8 +360,9 @@ static void pending_cancel_contracts(void) {
         assert(!pthread_join(thread,&result));
         assert(result==(disabled ? context : PTHREAD_CANCELED));
         struct stat intact; assert(!stat("marker",&intact) && intact.st_size==7);
-        assert(descriptor_count()==descriptors);
+        check_retirement(&descriptors,0);
     }
+    free(descriptors.table.numbers);
     assert(cancellations_cleaned==cleaned+16);
     puts("PASS " MD_LIBC_NAME " cancellation: pending regular open cannot truncate; disabled cancellation preserves success");
 }
@@ -375,7 +389,8 @@ static void contracts(const char *executable) {
         assert(!pthread_barrier_destroy(&barrier)); close(channel[0]); close(channel[1]);
     }
     pending_cancel_contracts();
-    unsigned descriptors=descriptor_count(),cleaned=cancellations_cleaned;
+    struct fd_channel_observation descriptors={.table=observe_fds(),.fd=-1};
+    unsigned cleaned=cancellations_cleaned;
     assert(!mkfifo("cancel-fifo",0600));
     for (unsigned i=0;i<16;++i) {
         assert(!pthread_barrier_init(&barrier,NULL,2));
@@ -388,7 +403,8 @@ static void contracts(const char *executable) {
         assert(!pthread_barrier_destroy(&barrier));
     }
     assert(!unlink("cancel-fifo"));
-    assert(descriptor_count()==descriptors);
+    check_retirement(&descriptors,0);
+    free(descriptors.table.numbers);
     assert(cancellations_cleaned==cleaned+16);
     puts("PASS " MD_LIBC_NAME " cancellation: FIFO open retires pending descriptors without leaks");
     fifo_signals();
@@ -418,9 +434,13 @@ static void contracts(const char *executable) {
     reap(child);
     puts("PASS " MD_LIBC_NAME ": real libc metadata, threads, cancellation, signal longjmp, fork/exec and seccomp");
 }
-static void filtered_check(void) {
+static void filtered_check(int truncated) {
     struct stat st,initial;
-    int fd=open("marker",O_RDONLY); assert(fd>=0 && fd!=191);
+    int fd=open("marker",truncated ? O_RDWR : O_RDONLY); assert(fd>=0 && fd!=191);
+    if (truncated) {
+        /* At EOF pread need not touch the invalid destination. */
+        assert(!fstat(fd,&st) && !st.st_size && write(fd,"payload",7)==7);
+    }
     assert(dup2(fd,191)==191);
     memset(&initial,0xa5,sizeof(initial)); st=initial;
     assert(syscall(SYS_fstat,191,&st)==-1 && errno==EACCES);
@@ -446,9 +466,10 @@ static void filtered_benchmark(void) {
     struct sock_fprog program={sizeof(instructions)/sizeof(*instructions),instructions};
     assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
-    filtered_check();
+    filtered_check(0);
 }
 int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--probe-startup")) return 0;
     alarm(90); assert(argc>=3); setbuf(stdout,NULL);
     if (!strcmp(argv[2],"prepare")) {
         assert(!chown("/",0,0) && !chmod("/",0755));
@@ -578,7 +599,7 @@ int main(int argc,char **argv) {
     } else abort();
     uint64_t elapsed=now()-begin;
     assert(!getrusage(RUSAGE_SELF,&after));
-    if (argc==5) filtered_check();
+    if (argc==5) filtered_check(!strcmp(argv[2],"opens-truncate"));
     if (links) assert(!unlink("link"));
     assert(!unlink("marker"));
     long user=(after.ru_utime.tv_sec-before.ru_utime.tv_sec)*1000000L+after.ru_utime.tv_usec-before.ru_utime.tv_usec;

@@ -727,6 +727,15 @@ A guest O_PATH description is not such a private reference: sharing it would
 delay the guest's final close. Other calls allocate no anchor; RPC clients cannot serialize pointers
 or claim a view. The transport must obtain provenance from trusted task resources.
 
+A native attachment opens an existing object through the walk's retained
+descriptor, not a second lookup of its name. A plan can take that descriptor
+directly. A completed regular-file or directory open can reuse the walk's
+private path descriptor as its anchor when the opened object matches.
+Creation at a missing name is exclusive at the host boundary. If a competing
+creator wins a nonexclusive request, the worker repeats the guest walk once
+so the new object gets its own symlink, mount and access checks. A second
+collision returns `EAGAIN`. No completed open or truncation is repeated.
+
 Relative paths, relative symlinks and `..` follow the origin's tree and policy,
 even when the task selects a copied tree. Absolute paths and absolute symlinks
 start at the task's current root. `RESOLVE_IN_ROOT` instead keeps the captured

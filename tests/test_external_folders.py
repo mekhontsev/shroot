@@ -78,10 +78,12 @@ def main():
                 server.contents = bytearray(b"read-only")
                 threading.Thread(target=server.serve_forever,daemon=True).start()
             try:
-                for _ in range(2):
+                for entry in ("0", "1"):
+                    rw.contents = bytearray(b"old-value")
                     cli("exec","folders","--bind-fuse",tmp/"rw","/mnt/android/Work",
-                        "--bind-fuse-ro",tmp/"ro","/mnt/android/Read only","--","/bin/client-guest","external-folders")
-                    assert rw.contents.startswith(b"updated") and ro.contents == b"read-only"
+                        "--bind-fuse-ro",tmp/"ro","/mnt/android/Read only",
+                        "--env", "SHROOT_MACHINE_ENTRY=" + entry, "--","/bin/client-guest","external-folders")
+                    assert rw.contents == b"new-value" and ro.contents == b"read-only"
             finally:
                 rw.shutdown()
                 ro.shutdown()

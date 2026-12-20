@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "../kernel_clone.h"
 #include "../test_fd_count.h"
+#include "../test_directory_record.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -107,9 +108,11 @@ static void broker_files(void) {
     puts("PASS broker paths, guard pages, CLOEXEC, hardlinks, unlinked identity and task-private FD/cwd");
 }
 static void directory_entry(int fd, const char *name) {
-    struct { uint64_t inode; int64_t offset; unsigned short length; unsigned char type; char name[256]; } entry;
-    assert(syscall(SYS_getdents64, fd, &entry, 24) == 24);
-    assert(entry.length == 24 && !strcmp(entry.name, name));
+    char data[24];
+    assert(syscall(SYS_getdents64, fd, data, sizeof(data)) == 24);
+    struct md_directory_entry entry;
+    const char *actual=md_test_directory_record(data,sizeof(data),&entry);
+    assert(actual && entry.size==24 && !strcmp(actual,name));
 }
 static void broker_directories(void) {
     char path[128]; snprintf(path, sizeof(path), "/tmp/md-directories-%d", getpid());
@@ -163,16 +166,8 @@ static void broker_directories(void) {
     memset(large, 0x5a, capacity);
     long bytes = syscall(SYS_getdents64, fd, large, capacity);
     assert(bytes > 4096 && (size_t)bytes <= capacity);
-    unsigned char seen[512] = {0}; unsigned records = 0, aliases = 0;
-    for (size_t offset = 0; offset < (size_t)bytes;) {
-        struct { uint64_t inode; int64_t next; unsigned short size; unsigned char type; char name[]; } *entry = (void *)(large + offset);
-        assert(entry->size && offset + entry->size <= (size_t)bytes);
-        offset += entry->size; records++;
-        if (entry->name[0] == '.' || !strcmp(entry->name, "item")) continue;
-        unsigned index = (unsigned)strtoul(entry->name, NULL, 10);
-        assert(index < 512 && !seen[index]); seen[index] = 1; aliases++;
-    }
-    assert(records == 515 && aliases == 512);
+    struct stat item;
+    assert(!fstatat(fd,"item",&item,0) && md_test_directory_aliases(large,(size_t)bytes,"item",item.st_ino));
     for (size_t i = (size_t)bytes; i < capacity; i++) assert(large[i] == 0x5a);
     assert(syscall(SYS_getdents64, duplicate, large, capacity) == 0);
     assert(!munmap(large, capacity));

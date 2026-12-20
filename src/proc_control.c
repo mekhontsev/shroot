@@ -148,6 +148,74 @@ long md_proc_control_link_metadata(const struct md_proc_path *ref,long nr,const 
 long md_proc_control_metadata(const struct md_proc_path *ref,long nr,const unsigned long *a) {
     return md_proc_control_link_metadata(ref,nr,a,0);
 }
+#ifndef MD_USE_LIBC
+static long control_ioctl(void *memory,void *argument) {
+    struct md_control_ioctl layout;
+    memcpy(&layout,memory,sizeof(layout));
+    long bytes=md_control_ioctl_size(&layout);
+    if (bytes<0) return bytes;
+    if (md_control_ioctl_constant(&layout,memory))
+        return md_write_memory(argument,memory,layout.size);
+
+    unsigned direction=layout.direction;
+    long result=0;
+    if (direction&MD_CONTROL_IN) {
+        result=md_read_memory(memory,argument,layout.size);
+        if (result) return result;
+        if (layout.fields) memset((char *)memory+layout.size,0,(size_t)bytes-layout.size);
+    } else memset(memory,0,(size_t)bytes);
+    if (direction&MD_CONTROL_STRING) {
+        result=md_read_string(memory,layout.size,argument);
+        if (result<0) return result;
+    }
+    uintptr_t addresses[MD_CONTROL_IOCTL_FIELDS];
+    size_t lengths[MD_CONTROL_IOCTL_FIELDS];
+    size_t offset=layout.size;
+    for (unsigned i=0;i<layout.fields;++i) {
+        const struct md_control_ioctl_field *f=&layout.field[i];
+        memcpy(&addresses[i],(char *)memory+f->pointer,sizeof(addresses[i]));
+        lengths[i]=addresses[i] ? md_control_ioctl_field_size(&layout,i,memory) : 0;
+        if (lengths[i] && (f->direction&MD_CONTROL_IN)) {
+            result=md_read_memory((char *)memory+offset,(void *)addresses[i],lengths[i]);
+            if (result) return result;
+        }
+        offset+=f->capacity;
+    }
+    if (direction&MD_CONTROL_FD) {
+        _Static_assert(MD_CONTROL_IOCTL_MAX%8==0 && _Alignof(struct md_fd_capture_frame)<=8
+            && MD_CONTROL_IOCTL_MAX+sizeof(struct md_fd_capture_frame)<=sizeof(struct md_fs_buffer_frame),
+            "aligned ioctl data and its descriptor exchange fit the adapter");
+        int number; memcpy(&number,(char *)memory+layout.descriptor,sizeof(number));
+        const struct md_descriptor_capture_protocol protocol={.admit=MD_BUFFER_CONTROL_CAPTURE_ADMIT,
+            .ready=MD_BUFFER_CONTROL_CAPTURE_READY,.sent=MD_BUFFER_CONTROL_CAPTURE_SENT,
+            .observed=MD_BUFFER_CONTROL_CAPTURE_OBSERVED};
+        result=md_guest_buffer_control(MD_BUFFER_CONTROL_CAPTURE,0,0);
+        if (result>0) {
+            void *frame=(char *)memory+md_control_ioctl_capture_offset((size_t)bytes);
+            result=md_descriptor_capture_inputs(result,frame,&number,1,&protocol);
+        }
+        if (result) return result;
+    }
+    result=md_guest_buffer_control(MD_BUFFER_CONTROL_IOCTL,0,0);
+    if (result<0) return result;
+    offset=layout.size;
+    for (unsigned i=0;i<layout.fields;++i) {
+        const struct md_control_ioctl_field *f=&layout.field[i];
+        if (lengths[i] && (f->direction&MD_CONTROL_OUT)) {
+            size_t count=md_control_ioctl_field_size(&layout,i,memory);
+            if (count>lengths[i]) count=lengths[i];
+            long error=md_write_memory((void *)addresses[i],(char *)memory+offset,count);
+            if (error) return error;
+        }
+        offset+=f->capacity;
+    }
+    if (direction&MD_CONTROL_OUT) {
+        long error=md_write_memory(argument,memory,layout.size);
+        if (error) return error;
+    }
+    return result;
+}
+#endif
 long md_proc_control_call(long nr, const unsigned long *a, int kind) {
 #ifdef MD_USE_LIBC
     (void)nr; (void)a; (void)kind; return MD_CALL_NATIVE;
@@ -164,60 +232,7 @@ long md_proc_control_call(long nr, const unsigned long *a, int kind) {
         if (!md_proc_file_namespace((enum md_proc_file_kind)kind)) {
             struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_CONTROL_IOCTL_LAYOUT,0,0);
             if (!input.buffer) return input.value;
-            long memory=(long)input.buffer,result=input.value;
-            struct md_control_ioctl layout={0};
-            if (!result) {
-                memcpy(&layout,input.buffer,sizeof(layout));
-                result=md_control_ioctl_size(&layout);
-                if (result>=0) result=0;
-            }
-            size_t size=layout.size;
-            unsigned direction=layout.direction;
-            uintptr_t addresses[MD_CONTROL_IOCTL_FIELDS]={0};
-            size_t lengths[MD_CONTROL_IOCTL_FIELDS]={0};
-            if (!result) {
-                memset((void *)memory,0,(size_t)md_control_ioctl_size(&layout));
-                if (direction&MD_CONTROL_IN) result=md_read_memory((void *)memory,(void *)a[2],size);
-            }
-            if (!result && (direction&MD_CONTROL_STRING)) {
-                result=md_read_string((void *)memory,size,(void *)a[2]);
-                if (result>=0) result=0;
-            }
-            size_t offset=size;
-            for (unsigned i=0;!result && i<layout.fields;++i) {
-                const struct md_control_ioctl_field *f=&layout.field[i];
-                memcpy(&addresses[i],(char *)memory+f->pointer,sizeof(addresses[i]));
-                lengths[i]=addresses[i] ? md_control_ioctl_field_size(&layout,i,(void *)memory) : 0;
-                if (lengths[i] && (f->direction&MD_CONTROL_IN))
-                    result=md_read_memory((char *)memory+offset,(void *)addresses[i],lengths[i]);
-                offset+=f->capacity;
-            }
-            if (!result && (direction&MD_CONTROL_FD)) {
-                int number; memcpy(&number,(char *)memory+layout.descriptor,sizeof(number));
-                struct md_fd_capture_frame *frame=(void *)((char *)memory+md_control_ioctl_capture_offset(&layout));
-                const struct md_descriptor_capture_protocol protocol={.admit=MD_BUFFER_CONTROL_CAPTURE_ADMIT,
-                    .ready=MD_BUFFER_CONTROL_CAPTURE_READY,.sent=MD_BUFFER_CONTROL_CAPTURE_SENT,
-                    .observed=MD_BUFFER_CONTROL_CAPTURE_OBSERVED};
-                result=md_guest_buffer_control(MD_BUFFER_CONTROL_CAPTURE,0,0);
-                if (result>0) result=md_descriptor_capture_inputs(result,frame,&number,1,&protocol);
-            }
-            if (!result && !md_control_ioctl_constant(&layout,(void *)memory))
-                result=md_guest_buffer_control(MD_BUFFER_CONTROL_IOCTL,0,0);
-            offset=size;
-            for (unsigned i=0;result>=0 && i<layout.fields;++i) {
-                const struct md_control_ioctl_field *f=&layout.field[i];
-                if (lengths[i] && (f->direction&MD_CONTROL_OUT)) {
-                    size_t count=md_control_ioctl_field_size(&layout,i,(void *)memory);
-                    if (count>lengths[i]) count=lengths[i];
-                    long error=md_write_memory((void *)addresses[i],(char *)memory+offset,count);
-                    if (error) result=error;
-                }
-                offset+=f->capacity;
-            }
-            if (result>=0 && (direction&MD_CONTROL_OUT)) {
-                long error=md_write_memory((void *)a[2],(void *)memory,size);
-                if (error) result=error;
-            }
+            long result=input.value ? input.value : control_ioctl(input.buffer,(void *)a[2]);
             return md_adapter_buffer_finish(0,result);
         }
         unsigned command=(unsigned)a[1];
@@ -278,18 +293,17 @@ long md_proc_control_call(long nr, const unsigned long *a, int kind) {
         long released=md_adapter_buffer_release();
         return result<0 ? result : released<0 ? released : result;
     }
-    struct iovec vectors[MD_PROC_IO_VECTORS]; unsigned count=1;
-    if (spec.seek || spec.command) count=0;
-    else if (!vector) vectors[0]=(struct iovec){(void *)a[1],md_proc_io_length(&spec,a[2])};
-    else {
-        if (a[2]>MD_PROC_IO_VECTORS) return -EINVAL;
-        count=(unsigned)a[2];
+    int n=vector ? md_iov_syscall_count(a[2]) : !(spec.seek || spec.command);
+    if (vector && n<=0) return n;
+    unsigned count=(unsigned)n;
+    struct iovec vectors[count ? count : 1];
+    if (vector) {
         long result=md_read_memory(vectors,(void *)a[1],count*sizeof(*vectors));
         if (result) return result;
-    }
-    size_t total=0;
-    long sized=md_proc_io_vector_size(vectors,count,&total);
-    if (sized) return sized;
+    } else if (count) vectors[0]=(struct iovec){(void *)a[1],md_proc_io_length(&spec,a[2])};
+    ssize_t sized=md_iov_size(vectors,count);
+    if (sized<0) return sized;
+    size_t total=(size_t)sized;
     if (vector && !total) return 0;
     /* Legacy proc writev calls the write method for each vector. A successful
      * map write consumes its one publication; another vector cannot be joined

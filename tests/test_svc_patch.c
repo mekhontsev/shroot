@@ -676,6 +676,40 @@ static void payload_actions(uint64_t *registers) {
     assert(action_cancels==1 && action_steps==1);
     puts("PASS shared entry actions: exact effects, continuations, terminal fallback and invalid-action rejection");
 }
+static void payload_clients(uint64_t *registers) {
+    const unsigned char offers[]={MD_ENTRY_ORDINARY};
+    const struct md_entry_api api={.version=MD_ENTRY_VERSION,.size=sizeof(api),
+        .try_syscall=payload_call,.offers=offers,.syscall_count=1,.thread_identity=payload_identity};
+    struct md_svc_payload_state state={.api=&api,.admitted=1};
+    struct md_svc_client_block tail={0},head={.next=(uintptr_t)&tail};
+    enum { first=MD_SVC_INLINE_CLIENTS-1, count=MD_SVC_CLIENT_PROBES+MD_SVC_CLIENT_BLOCK+1 };
+    state.client_buckets[first%MD_SVC_CLIENT_BUCKETS]=(uintptr_t)&head;
+    uintptr_t base=(uintptr_t)registers-MD_SVC_FRAME_OFFSET;
+    registers[8]=0;
+    struct md_svc_client_slot *slots[count];
+    for (unsigned i=0;i<count;++i) {
+        state.sole_owner=first+i*MD_SVC_INLINE_CLIENTS;
+        registers[0]=1;
+        assert(md_svc_payload_dispatch(registers,&state,0x1234) && registers[0]==321);
+        struct md_entry_client *client=md_svc_frame_client(base,base+MD_SVC_SLOT_SIZE-16);
+        assert(client && !client->opaque[0]);
+        slots[i]=(void *)((char *)client-offsetof(struct md_svc_client_slot,client));
+        assert(slots[i]->tid==state.sole_owner);
+        client->opaque[0]=i+1;
+    }
+    /* Earlier owners retire. Neither the inline hole nor the free entry
+     * in the first block may shadow a live handle in the second block. */
+    *slots[0]=(struct md_svc_client_slot){0};
+    *slots[MD_SVC_CLIENT_PROBES]=(struct md_svc_client_slot){0};
+    assert(md_svc_payload_dispatch(registers,&state,0x1234));
+    struct md_entry_client *client=md_svc_frame_client(base,base+MD_SVC_SLOT_SIZE-16);
+    assert(client==&slots[count-1]->client && client->opaque[0]==count);
+    assert(!slots[0]->tid && !slots[MD_SVC_CLIENT_PROBES]->tid);
+    state.sole_owner+=MD_SVC_INLINE_CLIENTS;
+    assert(md_svc_payload_dispatch(registers,&state,0x1234));
+    assert(slots[0]->tid==state.sole_owner && !slots[0]->client.opaque[0]);
+    puts("PASS SVC client lookup: wraparound, retired holes and retained overflow owner");
+}
 static void payload_statistics(uint64_t *registers) {
     payload_actions(registers);
     unsigned char offers[]={MD_ENTRY_ORDINARY,MD_ENTRY_ORDINARY|MD_ENTRY_NATIVE_MEMORY};
@@ -745,6 +779,7 @@ static void lazy_stack_guards(void) {
     int status;
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
     assert(!*(int64_t *)(frames+MD_SVC_SLOT_SIZE+MD_SVC_GUARD_STATE));
+    payload_clients((void *)(frames+MD_SVC_FRAME_OFFSET));
     payload_statistics((void *)(frames+MD_SVC_FRAME_OFFSET));
     assert(!munmap(frames,size));
     puts("PASS SVC lazy stack guards: admission, isolated slots, fork inheritance and protection denial");
@@ -861,6 +896,7 @@ static void revoked_frames(void) {
 }
 int main(int argc,char **argv) {
     if (argc==2 && !strcmp(argv[1],"--chain-reuse")) { reused_chain_slot(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"--payload")) { lazy_stack_guards(); return 0; }
     assert(argc==1);
     native_frame_recovery();
     frame_layout();

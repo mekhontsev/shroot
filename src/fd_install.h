@@ -17,6 +17,9 @@ struct md_fd_install {
     uint64_t notification;
     int listener, source;
     int retire_error;
+    /* A successful owned install can continue into adapter activation.
+     * The owner must transfer its turn or retire it through cancel. */
+    int retain_order;
     unsigned flags;
     unsigned add_flags,number;
     struct md_fd_closed closed;

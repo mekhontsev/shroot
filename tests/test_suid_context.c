@@ -164,8 +164,14 @@ static int take_listener(int channel) {
         && c->cmsg_len == CMSG_LEN(sizeof(int)) && !CMSG_NXTHDR(&message, c));
     int fd; memcpy(&fd, CMSG_DATA(c), sizeof(fd)); return fd;
 }
-static struct task *task(pid_t pid) {
+static struct task *find_task(pid_t pid) {
+    CHECK(pid > 0);
     for (unsigned i = 0; i < MAX_TASKS; ++i) if (tasks[i].pid == pid) return &tasks[i];
+    return NULL;
+}
+static struct task *task(pid_t pid) {
+    struct task *existing = find_task(pid);
+    if (existing) return existing;
     for (unsigned i = 0; i < MAX_TASKS; ++i) if (!tasks[i].pid) {
         tasks[i] = (struct task){.pid = pid}; return &tasks[i];
     }
@@ -253,11 +259,13 @@ static int living(void) {
     return 0;
 }
 static void trace_stop(pid_t pid, int status) {
-    struct task *t = task(pid);
     if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        struct task *t = find_task(pid); CHECK(t);
+        t->pid = 0;
         CHECK(WIFEXITED(status) && !WEXITSTATUS(status) && t->born && t->phase == COPY_IDLE);
         release_context(t->fs); *t = (struct task){0}; return;
     }
+    struct task *t = task(pid);
     CHECK(WIFSTOPPED(status));
     unsigned event = (unsigned)status >> 16;
     if (event == PTRACE_EVENT_SECCOMP) {
@@ -350,7 +358,7 @@ static int resolve(struct task *t, const char *path, int flags) {
 static void notify_request(void) {
     struct seccomp_notif q = {0};
     if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, &q)) { CHECK(errno == ENOENT || errno == EINTR); return; }
-    struct task *t = task(q.pid); CHECK(t->born && t->fs);
+    struct task *t = find_task(q.pid); CHECK(t && t->born && t->fs);
     notifications++;
     int nr = q.data.nr;
     CHECK(q.data.arch == AUDIT_ARCH_AARCH64 && (nr == SYS_openat || nr == SYS_newfstatat
@@ -563,10 +571,11 @@ int main(int argc, char **argv) {
         char byte; CHECK(read(3, &byte, 1) == 1 && byte == 'G');
         child_work(); _exit(0);
     }
+    struct task *first = task(child);
     close(channel[1]);
     int root = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC); CHECK(root >= 0);
     struct fs_context initial = {.root = root, .cwd = root, .host_root = 1};
-    *task(child) = (struct task){.pid = child, .fs = copy_context(&initial), .born = 1,
+    *first = (struct task){.pid = child, .fs = copy_context(&initial), .born = 1,
         .can_exec = full_main, .copy_base = (uintptr_t)transfer};
     close(root);
     ready(channel[0]); char byte; CHECK(read(channel[0], &byte, 1) == 1 && byte == 'R');

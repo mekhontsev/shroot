@@ -1,9 +1,9 @@
 #include "supervisor_transfer.h"
 #include "supervisor_execution.h"
-#include "supervisor_fs.h"
 #include "supervisor_internal.h"
 #include "interception_memory.h"
 #include "task_copy.h"
+#include "task_memory.h"
 #include "raw.h"
 #include "cooperative_channel.h"
 #include <stdlib.h>
@@ -78,18 +78,25 @@ void transfer_progress(struct thread *t) {
     if (set_registers(t->pid,&regs)) resume(t->pid,0);
 }
 
-void transfer_begin(struct thread *t,const struct user_pt_regs *regs,uintptr_t address,void *data,size_t size,
-        enum md_guest_transfer_kind kind,void (*complete)(struct thread *,int)) {
+int read_string(pid_t pid,uintptr_t address,char *text,size_t capacity) {
+    ssize_t size=md_task_read_string(pid,address,text,capacity,md_page_size);
+    return size<0 ? (int)size : 0;
+}
+
+static void transfer_start(struct thread *t,const struct user_pt_regs *regs,uintptr_t address,void *data,size_t size,
+        enum md_guest_transfer_kind kind,void (*complete)(struct thread *,int),int direct) {
     CHECK(!t->transfer && complete && (regs || t->entry.control));
     if (address>UINTPTR_MAX-size) { complete(t,-EFAULT); return; }
     if (kind==MD_TRANSFER_STRING && size>sizeof(((struct md_guest_transfer *)0)->data)) {
         complete(t,-ENAMETOOLONG); return;
     }
-    ssize_t copied=kind==MD_TRANSFER_STRING ? read_string(t->pid,address,data,size)
-        : md_task_copy_direct(t->pid,address,data,size,kind==MD_TRANSFER_WRITE);
-    if (copied!=-EPERM && copied!=-EACCES) {
-        int error=copied<0 ? (int)copied : kind==MD_TRANSFER_STRING || copied==(ssize_t)size ? 0 : -EFAULT;
-        complete(t,error); return;
+    if (direct) {
+        ssize_t copied=kind==MD_TRANSFER_STRING ? read_string(t->pid,address,data,size)
+            : md_task_copy_direct(t->pid,address,data,size,kind==MD_TRANSFER_WRITE);
+        if (!transfer_denied(copied)) {
+            int error=copied<0 ? (int)copied : kind==MD_TRANSFER_STRING || copied==(ssize_t)size ? 0 : -EFAULT;
+            complete(t,error); return;
+        }
     }
     struct supervisor_transfer *copy=calloc(1,sizeof(*copy));
     if (!copy) { complete(t,-ENOMEM); return; }
@@ -98,6 +105,16 @@ void transfer_begin(struct thread *t,const struct user_pt_regs *regs,uintptr_t a
     if (regs) copy->saved=*regs;
     t->transfer=copy; t->phase=TRANSFERRING;
     transfer_progress(t);
+}
+
+void transfer_begin(struct thread *t,const struct user_pt_regs *regs,uintptr_t address,void *data,size_t size,
+        enum md_guest_transfer_kind kind,void (*complete)(struct thread *,int)) {
+    transfer_start(t,regs,address,data,size,kind,complete,1);
+}
+
+void transfer_via_task(struct thread *t,const struct user_pt_regs *regs,uintptr_t address,void *data,size_t size,
+        enum md_guest_transfer_kind kind,void (*complete)(struct thread *,int)) {
+    transfer_start(t,regs,address,data,size,kind,complete,0);
 }
 
 static void transfer_completed(struct thread *t,long result,struct md_guest_transfer *request) {

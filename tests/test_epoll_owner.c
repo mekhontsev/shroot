@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "control_epoll.h"
+#include "test_epoll_delivery.h"
 #include "fd_messages.h"
 #include "fd_mutation.h"
 #include "fd_weak.h"
@@ -202,7 +202,7 @@ static void target_retirement(int *budget) {
     md_fd_origins_release(files); md_fd_origins_release(child);
     assert(!md_fd_weak_expired(weak));
     assert(!md_uts_namespace_set(uts,0,"queued-target",13));
-    assert(md_control_epoll_collect(q,&out,1)==1 && out.events==EPOLLERR && out.data.u64==42);
+    assert(md_test_epoll_collect(q,&out,1)==1 && out.events==EPOLLERR && out.data.u64==42);
     files=md_fd_origins_new(); assert(files);
     assert(!md_fd_origins_prepare_batch(files,md_fd_message_origins(queued),FD_CLOEXEC,1,&update));
     int received=40;
@@ -216,7 +216,7 @@ static void target_retirement(int *budget) {
     /* The collector owns no provider reference that could keep this target
      * alive, including an unread notification racing the final close. */
     assert(!md_uts_namespace_set(uts,0,"retired",7));
-    assert(!md_control_epoll_collect(q,&out,1));
+    assert(!md_test_epoll_collect(q,&out,1));
     md_fd_origins_release(files); md_fd_weak_release(weak); md_control_epoll_release(q);
     md_uts_namespace_release(uts); md_identity_release(&id);
     assert(md_test_open_fds()==before);
@@ -279,7 +279,7 @@ static void uncertain_aliases(int *budget) {
         if (state==1) assert(md_control_epoll_admit_finish(q,1)==-ESTALE);
         assert(md_control_epoll_admit_begin(q)==-ESTALE);
         struct epoll_event event;
-        assert(md_control_epoll_collect(q,&event,1)==-ESTALE);
+        assert(md_test_epoll_collect(q,&event,1)==-ESTALE);
         assert(md_control_epoll_ctl(q,EPOLL_CTL_DEL,99,NULL,(struct md_control_file){0},NULL,-1)==-ESTALE);
         if (mutation==1) assert(md_control_epoll_admit_begin(replaced)==-ESTALE);
         else { assert(md_control_epoll_admit_begin(replaced)==1); assert(!md_control_epoll_admit_finish(replaced,0)); }
@@ -302,7 +302,7 @@ static void uncertain_wakeup(int *budget) {
     md_fd_origins_finish(&update,10);
     struct epoll_event event={.events=0};
     assert(!md_control_epoll_ctl(q,EPOLL_CTL_ADD,20,md_proc_file_object(source),md_proc_file_control(source),&event,-1));
-    assert(!md_control_epoll_collect(q,&event,1));
+    assert(!md_test_epoll_collect(q,&event,1));
     struct pollfd wake={md_control_epoll_descriptor(q),POLLIN,0};
     assert(!poll(&wake,1,0));
     mutation(files,SYS_dup,10,0,0,-EMFILE,budget);
@@ -314,7 +314,7 @@ static void uncertain_wakeup(int *budget) {
     *budget=0;
     assert(!md_fd_mutation_abandon(&op,files) && !md_fd_order_complete(&turn));
     assert(poll(&wake,1,0)==1 && (wake.revents&POLLIN));
-    assert(md_control_epoll_collect(q,&event,1)==-ESTALE);
+    assert(md_test_epoll_collect(q,&event,1)==-ESTALE);
     md_proc_file_release(source); md_uts_namespace_release(uts); md_identity_release(&id);
     md_fd_origins_release(files); md_control_epoll_release(q); *budget=-1;
     assert(md_test_open_fds()==before);
@@ -429,6 +429,20 @@ static void loan_conflicts(int *budget) {
     *budget=-1;
     puts("PASS allocation-free loan conflicts: exact identity, destructive range, copy-on-unshare and stale/reused slots");
 }
+static void drain_copied_loans(struct md_fd_origins *copy,int *budget) {
+    struct md_fd_order turn={0};
+    assert(md_fd_order_begin(copy,&turn,NULL)==1 && !md_fd_order_start(&turn));
+    *budget=0;
+    for (unsigned i=0;i<3;++i) {
+        int number=-1;
+        assert(md_fd_origins_loan_next(&turn,&number)==1);
+        assert(number==23 || number==84 || number==145);
+        assert(!md_fd_origins_close_range(copy,number,number,0));
+    }
+    assert(!md_fd_origins_has_loans(copy));
+    assert(!md_fd_order_complete(&turn));
+    md_fd_origins_release(copy); *budget=-1;
+}
 static void loan_inventory(int *budget) {
     unsigned before=md_test_open_fds();
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
@@ -452,20 +466,10 @@ static void loan_inventory(int *budget) {
         *budget=-1;
         if (!copy) { ++failures; continue; }
         ++successes;
-        struct md_fd_order turn={0};
-        assert(md_fd_order_begin(copy,&turn,NULL)==1 && !md_fd_order_start(&turn));
-        *budget=0;
-        for (unsigned i=0;i<3;++i) {
-            int number=-1;
-            assert(md_fd_origins_loan_next(&turn,&number)==1);
-            assert(number==23 || number==84 || number==145);
-            assert(!md_fd_origins_close_range(copy,number,number,0));
-        }
-        assert(!md_fd_origins_has_loans(copy));
-        assert(!md_fd_order_complete(&turn));
-        md_fd_origins_release(copy); *budget=-1;
+        drain_copied_loans(copy,budget);
     }
     assert(failures && successes);
+    struct md_fd_origins *survivor=md_fd_origins_fork(files,0); assert(survivor);
     /* Retire middle, head, tail in the loan index, all in one hash bucket. */
     int order[]={1,2,0};
     for (unsigned i=0;i<3;++i) {
@@ -475,14 +479,22 @@ static void loan_inventory(int *budget) {
         int number=-1,index=order[i]; struct md_fd_loan *found=NULL;
         assert(md_fd_origins_loan_range(&turn,numbers[index],numbers[index],&number,&found)==1);
         assert(number==numbers[index] && found==loans[index]);
+        assert(md_fd_loan_active_in(found,files) && !md_fd_loan_active_in(found,survivor));
         md_fd_loan_release(found);
         assert(!md_fd_origins_close_range(files,number,number,0));
         assert(!md_fd_origins_loan_matches(&turn,number,loans[index]));
         assert(md_fd_origins_has_loans(files)==(i<2));
         assert(!md_fd_order_complete(&turn)); *budget=-1;
     }
-    for (unsigned i=0;i<3;++i) { md_fd_loan_end(loans[i]); md_fd_loan_release(loans[i]); }
-    md_fd_origins_release(files); assert(md_test_open_fds()==before);
+    for (unsigned i=0;i<3;++i) {
+        md_fd_loan_end(loans[i]);
+        assert(!md_fd_loan_active_in(loans[i],files) && !md_fd_loan_active_in(loans[i],NULL));
+        md_fd_loan_release(loans[i]);
+    }
+    md_fd_origins_release(files);
+    /* Only the copied slots still own the loans. Their home table is gone. */
+    drain_copied_loans(survivor,budget);
+    assert(md_test_open_fds()==before);
     puts("PASS independent loan index: sparse ranges, multiple owners, fork allocation rollback and arbitrary retirement order");
 }
 void test_epoll_owner(int *budget) {
@@ -558,7 +570,7 @@ void test_epoll_owner(int *budget) {
     md_fd_origins_release(child); md_fd_origins_release(private);
     *budget=-1;
     assert(!md_uts_namespace_set(uts,0,"queued",6));
-    assert(md_control_epoll_collect(q,&out,1)==1 && out.events==(EPOLLPRI|EPOLLERR)
+    assert(md_test_epoll_collect(q,&out,1)==1 && out.events==(EPOLLPRI|EPOLLERR)
         && out.data.u64==UINT64_MAX);
     files=md_fd_origins_new(); assert(files);
     struct md_fd_origin_update delivery;

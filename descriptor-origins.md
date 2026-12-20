@@ -18,6 +18,12 @@ ownership. A fork without CLONE_FILES copies annotations; shared owners see one
 table. Registry and in-flight request pins keep it alive without counting as
 task owners. An absent entry means unknown provenance, not EBADF.
 
+Only the supervisor changes the task-owner count. A broker holding the
+table turn can still observe a peer exiting, so it reads the count atomically.
+The turn excludes new sharers: while the requesting task remains stopped,
+an exclusive table stays exclusive. The count alone neither pins the table
+nor orders descriptor publication.
+
 `md_fd_origins_native_io` requires a running table turn and sole task
 ownership. One allocation-free lookup handles known slots. A regular file
 must carry the actual anchor, not a provider exposing a path origin. Anonymous
@@ -196,9 +202,10 @@ covered separately; constrained openat2 variants still need dedicated coverage.
 
 Duplicate admission is transport-independent. When all provider selectors are
 already installed, Base and resident entries go directly to the ordered native
-mutation. Otherwise the C adapter discovers providers before taking the table
-turn, validates the discovery generation, and retains that turn across the
-duplicate, selector activation and any rollback close. Resident controls and
+mutation. Otherwise the source table supplies the object's selector requirements
+under its mutation turn. The turn covers the native duplicate, selector
+activation and any rollback close. No filesystem discovery is needed to duplicate
+an ordinary FD or a watch. Resident controls and
 native-effect receipts use the shared channel without fetching application
 registers. A cancelled effect does not publish descriptor changes; a completed
 close retains Linux's descriptor-retirement semantics even when it returns EINTR.
@@ -262,6 +269,15 @@ Close/dup/fork use the same file-table publication rules as other origins.
 Anonymous inherited pipes also retain `descriptor_inode` guest ownership and
 mode bits. Aliases share this metadata; guest chmod/chown never changes the
 Android pipe. The identity pin neither delays EOF nor intercepts ordinary IO.
+
+A caller-side native open gets file-table admission from the kernel. Before a
+service-side open can create a name or truncate data, it must first check the
+opening task's capacity, not the worker's. A task's FDSize below its soft
+NOFILE limit proves headroom. Otherwise the task checks for a hole below the
+limit before dispatch; neither FDSize nor the highest descriptor is an open
+count. A full table returns EMFILE without a filesystem effect. This preflight
+is not a kernel slot reservation: concurrent changes to the limit or table
+can still race publication. A late delivery failure never retries the open.
 
 After an application filter is installed, a completed filesystem result may
 require task-affine FD delivery. The result owner retains that completion while
@@ -395,11 +411,18 @@ A split ADDFD followed by a cancelled notification can leave an installed FD
 while the caller receives EINTR. A failed SEND is therefore not proof that no
 descriptor was installed, and rollback cannot blindly close a reusable FD number.
 For managed filesystem results with an exit checkpoint, the table owner
-publishes the annotation when ADDFD succeeds. After that it retains only the
-number to return, never an obligation to reinstall the FD. A failed gate
+publishes the annotation when ADDFD succeeds. It retains the number to
+return, never an obligation to reinstall the FD. A failed gate
 can query that result before returning to guest code, even if a peer has
 already reused the slot. An unobserved notification has no such guarantee;
 the broker delegates the open before performing its filesystem effects.
+
+When a scalar result needs selector installation or a caller-side identity
+check, the adapter retains the original table turn through that work. Rollback
+uses the normal close operation on the installed slot before admitting a
+replacement. An SCM_RIGHTS channel is free for other tables once the kernel
+receipt is consumed. Results needing no post-installation work release the
+table turn at publication.
 SCM_RIGHTS similarly installs received FDs before an application acknowledgement;
 the acknowledgement is not a shared-table publication barrier.
 

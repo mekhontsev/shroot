@@ -80,7 +80,10 @@ an exact request-generation token. An empty ppoll runs in the guest task with it
 original signal mask, without inserting the watcher into its file table. Watcher
 readiness interrupts that exact wait through ptrace; it does not inject an
 application signal. Cancellation removes the registration before closing the
-watcher. semtimedop retains its absolute deadline across
+watcher. A nonleader exec cancels the displaced leader's semaphore wait in
+its original namespace, even if the executing thread has entered a different
+namespace and has never opened its semaphore service.
+`semtimedop` retains its absolute deadline across
 readiness retries. Expiry returns EAGAIN; interruption returns EINTR, including
 with SA_RESTART. Applications must handle interrupted waits explicitly.
 
@@ -88,8 +91,9 @@ Kernel lifetime locks identify abandoned launch leases without trusting PID
 reuse. A peer reaps a dead owner's undo adjustments and waiters transactionally.
 Recovery follows the dead owner's recorded object references across IPC namespaces;
 guest key and ID lookups remain restricted to the caller's namespace.
-Lease-close events wake already blocked peers after supervisor SIGKILL. Ordinary
-thread exit does no IPC transaction unless that undo group used SEM_UNDO.
+Lease-close events wake already blocked peers after supervisor SIGKILL. A task
+with no registered wait need not update the database on exit unless it releases
+the last reference to an undo group that used SEM_UNDO.
 
 ## Limits And Checks
 
@@ -99,9 +103,10 @@ capacity requires logical CAP_SYS_RESOURCE and is capped at 1 MiB. Host authorit
 never changes. IPC_INFO/SEM_INFO/MSG_INFO, indexed enumeration and MSG_COPY are
 not implemented. These are not POSIX semaphore APIs.
 
-`test_resources.py --case mount-namespace` includes UTS/IPC clone, unshare, exec,
-protected memory, invalid combined flags, key/ID separation, semaphore wakeups,
-SEM_UNDO and SHM mappings retained across nested namespace changes. The same
+`test_resources.py --case namespaces` includes UTS/IPC clone, unshare, nonleader
+exec across IPC namespaces, protected memory, invalid combined flags, key/ID
+separation, semaphore wakeups, SEM_UNDO and SHM mappings retained across nested
+namespace changes. The same
 workflows are included in the full resource suite.
 
 `test_sysv_runtime.py` covers vector rollback, wait/wakeup, signals, removal,

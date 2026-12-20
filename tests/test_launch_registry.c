@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "test_fd_count.h"
 #include "launch_registry.h"
 #include <assert.h>
 #include <errno.h>
@@ -50,6 +51,7 @@ static pid_t launch(const char *store, char id[33]) {
     int ready[2]; assert(!pipe(ready));
     pid_t pid = fork(); assert(pid >= 0);
     if (!pid) {
+        md_test_prepare_fd_export();
         close(ready[0]);
         close(STDIN_FILENO);
         close(STDOUT_FILENO);

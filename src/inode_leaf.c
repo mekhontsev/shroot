@@ -61,13 +61,26 @@ static int leaf_path(char out[NAME_MAX+34],const char *parent,const char *name) 
     memcpy(out,parent,prefix); out[prefix]='/'; memcpy(out+prefix+1,name,length+1);
     return 0;
 }
-static int publish_stage(struct md_inode_store *s,const char *stage,int directory,const char *backing,const char *name) {
+/* Preparation can span a caller's data open. The random name reserves a
+ * location, not the identity that may be published or discarded there. */
+static int stage_matches(const struct stat *st,struct md_fd_identity expected) {
+    return S_ISREG(st->st_mode) && st->st_nlink==1 && md_fd_identity_same(md_fd_identity(st),expected);
+}
+/* A confirmed mismatch relinquishes the name. A lookup error does not. */
+static int stage_owned(int objects,const char *stage,struct md_fd_identity expected) {
+    struct stat st;
+    return fstatat(objects,stage,&st,AT_SYMLINK_NOFOLLOW) ? -errno : stage_matches(&st,expected);
+}
+static int publish_stage(struct md_inode_store *s,const char *stage,struct md_fd_identity expected,
+        int directory,const char *backing,const char *name) {
     char target[NAME_MAX+34];
     if (directory<0) {
         int r=leaf_path(target,backing,name);
         if (r) return r;
         directory=s->objects; name=target;
     }
+    int owned=stage_owned(s->objects,stage,expected);
+    if (owned<=0) return owned ? owned : -ESTALE;
     return (int)md_host_rename(s->objects,stage,directory,name,RENAME_NOREPLACE);
 }
 int mdi_leaf_mknod(struct md_inode_store *s,const struct mdi_location *loc,mode_t mode) {
@@ -85,7 +98,7 @@ int mdi_leaf_create(struct md_inode_store *s,const struct mdi_location *loc,int 
     uint32_t uid,gid;
     int r=birth_attributes(s,parent,name,&uid,&gid,&mode);
     if (r) return r;
-    flags&=~(O_CREAT|O_EXCL|O_TRUNC|O_NOFOLLOW|O_NOCTTY);
+    flags&=~(O_CREAT|O_EXCL|O_TRUNC|O_NOCTTY);
     int dir=loc->parent_descriptor-1;
     if (!(parent->acl_mask&MD_ACL_DEFAULT) && mdi_native_eligible(uid,gid,mode))
         return mdi_native_create_in(dir<0 ? s->objects : dir,dir<0 ? parent->backing : NULL,name,flags,uid,gid,mode);
@@ -97,13 +110,15 @@ int mdi_leaf_create(struct md_inode_store *s,const struct mdi_location *loc,int 
     if (fd<0) return fd;
     /* Only unpublished native births move out of the backing root. The watch
      * owner uses this exact kernel move cookie to publish CREATE then OPEN. */
-    r=publish_stage(s,stage,dir,parent->backing,name);
+    struct stat st;
+    r=fstat(fd,&st) ? -errno : publish_stage(s,stage,md_fd_identity(&st),dir,parent->backing,name);
     if (r) md_discard_open_file(s->objects,stage,fd);
     return r ? r : fd;
 }
 
 struct md_inode_birth {
     struct md_inode_store *store;
+    struct md_fd_identity identity;
     char parent[33],backing[33],stage[33],name[NAME_MAX+1];
     int catalogue,synchronous;
 };
@@ -112,9 +127,27 @@ static void birth_release(struct md_inode_birth *birth) {
     md_inode_store_close(birth->store);
     free(birth);
 }
+static int prepare_pin(struct md_inode_birth *birth,const struct mdi_node *parent,
+        int flags,uint32_t uid,uint32_t gid,mode_t mode) {
+    struct md_inode_store *s=birth->store;
+    if (!birth->catalogue && !(parent->acl_mask&MD_ACL_DEFAULT)) {
+        int pin=mdi_native_pin_create(s->objects,birth->stage,uid,gid,mode);
+        if (pin!=-EOPNOTSUPP) return pin;
+    }
+    flags&=~(O_CREAT|O_EXCL|O_TRUNC|O_NOFOLLOW|O_NOCTTY);
+    int fd=prepare_backing(s,parent,birth->stage,flags,uid,gid,mode);
+    if (fd<0) return fd;
+    /* Derive the caller's lookup pin from the creator, not a second selection
+     * by name after installing metadata or synchronizing the backing. */
+    int r=birth->catalogue ? mdi_sync(s,fd) : 0;
+    int pin=r ? r : md_open_pinned(fd,O_PATH);
+    if (pin<0) md_discard_open_file(s->objects,birth->stage,fd);
+    else close(fd);
+    return pin;
+}
 int mdi_leaf_prepare_birth(struct md_inode_store *s,const struct mdi_node *parent,const char *name,
-        int flags,mode_t mode,struct md_inode_birth **out) {
-    if (!out || *out) return -EINVAL;
+        int flags,mode_t mode,struct md_inode_birth **out,struct mdi_path_pin *pin) {
+    if (!out || *out || !pin || pin->fd>=0) return -EINVAL;
     uint32_t uid,gid;
     int r=birth_attributes(s,parent,name,&uid,&gid,&mode);
     if (!r) r=mdi_name_valid(name);
@@ -126,32 +159,27 @@ int mdi_leaf_prepare_birth(struct md_inode_store *s,const struct mdi_node *paren
     birth->synchronous=!!(flags&O_DSYNC);
     strcpy(birth->parent,parent->id); strcpy(birth->backing,parent->backing); strcpy(birth->name,name);
     r=mdi_random_id(birth->stage);
-    if (!r && !birth->catalogue && !(parent->acl_mask&MD_ACL_DEFAULT)) {
-        int pin=mdi_native_pin_create(s->objects,birth->stage,uid,gid,mode);
-        if (pin>=0) { *out=birth; return pin; }
-        if (pin!=-EOPNOTSUPP) { birth_release(birth); return pin; }
-    }
-    flags&=~(O_CREAT|O_EXCL|O_TRUNC|O_NOFOLLOW|O_NOCTTY);
-    int fd=r ? r : prepare_backing(s,parent,birth->stage,flags,uid,gid,mode);
+    int fd=r ? r : prepare_pin(birth,parent,flags,uid,gid,mode);
     if (fd<0) { birth_release(birth); return fd; }
-    /* The real caller, not this metadata preparation, owns its data open and
-     * descriptor capacity. Maintenance is excluded by the store's lifetime. */
-    int pin=openat(s->objects,birth->stage,O_PATH|O_CLOEXEC|O_NOFOLLOW);
-    r=pin<0 ? -errno : 0;
-    if (!r && birth->catalogue) r=mdi_sync(s,fd);
+    struct stat *st=&pin->physical;
+    r=fstat(fd,st) ? -errno : 0;
+    if (!r && (!S_ISREG(st->st_mode) || st->st_nlink!=1 || st->st_dev!=s->lifetime->device)) r=-ESTALE;
     if (r) {
-        if (pin>=0) close(pin);
-        md_discard_open_file(s->objects,birth->stage,fd);
+        close(fd);
         birth_release(birth);
         return r;
     }
-    close(fd);
-    *out=birth; return pin;
+    birth->identity=md_fd_identity(st);
+    pin->fd=fd;
+    *out=birth; return 0;
 }
 int md_inode_birth_discard(struct md_inode_birth **owner) {
     if (!owner || !*owner) return 0;
     struct md_inode_birth *birth=*owner;
-    if (unlinkat(birth->store->objects,birth->stage,0) && errno!=ENOENT) return -errno;
+    int objects=birth->store->objects;
+    int owned=stage_owned(objects,birth->stage,birth->identity);
+    if (owned<0 && owned!=-ENOENT) return owned;
+    if (owned>0 && unlinkat(objects,birth->stage,0) && errno!=ENOENT) return -errno;
     md_inode_birth_forget(owner); return 0;
 }
 void md_inode_birth_forget(struct md_inode_birth **owner) {
@@ -165,7 +193,9 @@ static int catalogue_birth(struct md_inode_birth **owner) {
     int pin=r ? r : openat(s->objects,birth->stage,O_PATH|O_CLOEXEC|O_NOFOLLOW);
     if (pin<0 && !r) r=-errno;
     struct stat st;
-    if (!r) r=mdi_native_stat(pin,&st);
+    if (!r && fstat(pin,&st)) r=-errno;
+    if (!r && !stage_matches(&st,birth->identity)) r=-ESTALE;
+    if (!r) r=mdi_native_project(pin,&st,NULL);
     if (!r) r=mdi_write(s);
     /* Staging events never acquire a catalogue identity. Only the final move
      * publishes CREATE/OPEN; failure before commit leaves an owned orphan. */
@@ -208,7 +238,7 @@ int md_inode_birth_commit(struct md_inode_birth **owner) {
     if (!r && birth->catalogue) return catalogue_birth(owner);
     int committed=0;
     if (!r) {
-        r=publish_stage(s,birth->stage,mdi_directory_pin(s,&parent),parent.backing,birth->name);
+        r=publish_stage(s,birth->stage,birth->identity,mdi_directory_pin(s,&parent),parent.backing,birth->name);
         if (!r) committed=1;
     }
     /* Consuming the owner records the accepted rename even if retirement fails.

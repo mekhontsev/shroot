@@ -50,6 +50,8 @@ void restart_boundary(struct thread *t,const struct user_pt_regs *original,uint6
         enum call_restart policy,enum md_task_call_boundary boundary);
 int entry_require_stop(struct thread *t,enum md_execution_context reason,long result,
     void (*continuation)(struct thread *));
+void entry_resume_control(struct thread *,const struct supervisor_control_request *,
+    const struct user_pt_regs *,const struct supervisor_control_request *retained);
 void entry_effect(struct thread *t,long number,const uint64_t args[6],void (*complete)(struct thread *,long));
 struct md_task_call_arguments;
 void entry_task_effect(struct thread *,const struct md_task_call_arguments *,void (*)(struct thread *,long));
@@ -62,7 +64,6 @@ unsigned entry_effect_reconcile(struct thread *t);
 int entry_wait_begin(struct thread *,int64_t,void (*complete)(struct thread *,long));
 void entry_wait_end(struct thread *);
 void entry_wait_complete(struct thread *,long);
-struct thread *entry_wait_deadline_owner(void);
 void entry_execution_retry(struct thread *);
 void wait_cancel_entry(struct thread *t,enum phase next);
 void wait_cancel_admitted(struct thread *t,enum phase next);

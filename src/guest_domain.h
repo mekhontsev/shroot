@@ -23,7 +23,7 @@
  * service gates in the base filter; PID/FD selectors and guest filters still
  * apply. gettid is deliberately absent: it also carries service checkpoints. */
 #define MD_DOMAIN_EXECUTION_CALLS(X) \
-    X(futex) X(set_robust_list) X(madvise) X(brk) \
+    X(futex) X(madvise) X(brk) \
     X(rt_sigaction) X(rt_sigprocmask) X(rt_sigreturn) X(sigaltstack) \
     X(getrandom) X(clock_gettime) X(clock_nanosleep) X(nanosleep)
 #define MD_DOMAIN_KERNEL_CONTROL_CALLS(X) \

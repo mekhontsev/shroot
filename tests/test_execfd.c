@@ -20,18 +20,26 @@ static void wait_child(pid_t child, int expected) {
         fprintf(stderr, "execfd child=%d status=%#x expected=%d\n", child, status, expected);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == expected);
 }
-static void execute(int fd, const char *path, int flags, int expected) {
+static void invoke(int fd, const char *path, int flags, int expected, char *interpreter, char *option) {
     pid_t child = fork(); assert(child >= 0);
     if (!child) {
         char invocation[4096];
         if (!*path || (*path != '/' && fd != AT_FDCWD))
             snprintf(invocation, sizeof(invocation), "/dev/fd/%d%s%s", fd, *path ? "/" : "", path);
         else snprintf(invocation, sizeof(invocation), "%s", path);
-        char *args[] = {"md-execfd-fixture", "child", invocation, NULL};
+        /* Exec preserves the tail after argv[0]. Carry an independent copy
+         * of the entire expected prefix, including the unsplit option. */
+        char *args[] = {"md-execfd-fixture", "child", invocation, NULL, NULL, NULL, NULL};
+        args[3] = interpreter ? interpreter : args[0];
+        if (option) args[4] = option;
+        if (interpreter) args[option ? 5 : 4] = invocation;
         syscall(SYS_execveat, fd, path, args, environ, flags);
         perror("execveat"); _exit(90);
     }
     wait_child(child, expected);
+}
+static void execute(int fd, const char *path, int flags, int expected) {
+    invoke(fd, path, flags, expected, NULL, NULL);
 }
 static void native_image(int detached) {
     const char *path="/tmp/md-native-exec";
@@ -96,8 +104,12 @@ int main(int argc, char **argv) {
         }
         return 41;
     }
-    for (int i = 1; i + 1 < argc; ++i) if (!strcmp(argv[i], "child")) {
-        assert(!strcmp((const char *)getauxval(AT_EXECFN), argv[i + 1]));
+    if (argc > 1) {
+        assert(argc >= 4 && !(argc % 2));
+        int prefix = (argc - 2) / 2;
+        assert(!strcmp(argv[prefix], "child"));
+        assert(!strcmp((const char *)getauxval(AT_EXECFN), argv[prefix + 1]));
+        for (int i = 0; i < prefix; ++i) assert(!strcmp(argv[i], argv[prefix + 2 + i]));
         assert(syscall(SYS_close_range, 3U, ~0U, 0) == 0);
         int image = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
         assert(image >= 0);
@@ -161,7 +173,13 @@ int main(int argc, char **argv) {
     const char interpreter[] = "#!/usr/bin/md-execfd-fixture\n";
     assert(write(fd, interpreter, sizeof(interpreter) - 1) == sizeof(interpreter) - 1);
     close(fd);
-    execute(AT_FDCWD, "/tmp/./md-exec-script", 0, 41);
+    invoke(AT_FDCWD, "/tmp/./md-exec-script", 0, 41, "/usr/bin/md-execfd-fixture", NULL);
+    dir = open("/tmp", O_RDONLY | O_DIRECTORY);
+    assert(dir >= 0);
+    invoke(dir, "md-exec-script", 0, 41, "/usr/bin/md-execfd-fixture", NULL);
+    assert(!fcntl(dir, F_SETFD, FD_CLOEXEC));
+    assert(syscall(SYS_execveat, dir, "md-exec-script", args, environ, 0) == -1 && errno == ENOENT);
+    assert(!close(dir));
     assert(unlink("/tmp/md-exec-script") == 0);
     assert(symlink("/usr/bin/md-execfd-fixture", "/tmp/md-exec-link") == 0);
     assert(syscall(SYS_execveat, AT_FDCWD, "/tmp/md-exec-link", args, environ, AT_SYMLINK_NOFOLLOW) == -1 && errno == ELOOP);
@@ -173,16 +191,17 @@ int main(int argc, char **argv) {
     assert(syscall(SYS_execveat, AT_FDCWD, "/tmp/md-exec-link", args, environ, AT_SYMLINK_NOFOLLOW) == -1 && errno == ELOOP);
     assert(unlink("/tmp/md-exec-link") == 0);
     puts("PASS descriptor scripts, CLOEXEC failure, nofollow, invalid arguments and original AT_EXECFN");
-    const char *headers[] = {
-        "#!/usr/bin/md-execfd-fixture",
-        "#!usr/bin/md-execfd-fixture\n",
-        "#! \t/usr/bin/md-execfd-fixture  one option with spaces \t\n",
+    const struct { char *line, *program, *option; } headers[] = {
+        {"#!/usr/bin/md-execfd-fixture", "/usr/bin/md-execfd-fixture", NULL},
+        {"#!usr/bin/md-execfd-fixture\n", "usr/bin/md-execfd-fixture", NULL},
+        {"#! \t/usr/bin/md-execfd-fixture  one option with spaces \t\n",
+            "/usr/bin/md-execfd-fixture", "one option with spaces"},
     };
     for (unsigned i = 0; i < sizeof(headers) / sizeof(*headers); ++i) {
         fd = open("/tmp/md-exec-script", O_WRONLY | O_CREAT | O_EXCL, 0700); assert(fd >= 0);
-        size_t size = strlen(headers[i]);
-        assert(write(fd, headers[i], size) == (ssize_t)size); close(fd);
-        execute(AT_FDCWD, "/tmp/md-exec-script", 0, 41);
+        size_t size = strlen(headers[i].line);
+        assert(write(fd, headers[i].line, size) == (ssize_t)size); close(fd);
+        invoke(AT_FDCWD, "/tmp/md-exec-script", 0, 41, headers[i].program, headers[i].option);
         assert(unlink("/tmp/md-exec-script") == 0);
     }
     char truncated[257]; memset(truncated, 'x', sizeof(truncated));

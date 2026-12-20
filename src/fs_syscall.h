@@ -32,6 +32,7 @@ static inline int md_fs_syscall_decode(struct md_fs_syscall *s,struct md_fs_requ
     for (unsigned i=0;i<6;++i) args[i]=a[i];
     unsigned paths=md_fs_path_call(q,nr,args);
     if (paths) {
+        if (!md_fs_name_flags_valid(nr,args[2],args[4])) return -EINVAL;
         s->operands=paths;
         if (nr==SYS_openat) s->copy=MD_FS_COPY_FD;
         return 1;

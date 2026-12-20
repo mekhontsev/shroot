@@ -2,6 +2,7 @@
 #ifdef MD_KERNEL_TESTING
 #include "kernel_profile.h"
 #endif
+#include "bootstrap_arguments.h"
 #include "cgroup.h"
 #include "launch_resources.h"
 #include "elf_admission.h"
@@ -96,23 +97,25 @@
 #include <stdlib.h>
 #include <sys/eventfd.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
 
-static void drain(void);
 /* One supervisor owns one launched tree. It never attaches to Android tasks. */
 struct md_interception_abi abi;
+unsigned startup_capabilities;
 int diagnostics;
 int signal_diagnostics;
 struct interception_statistics *statistics;
-struct md_pending_queue retry_queues[2];
+static struct md_pending_queue retry_queues[2];
 struct md_task_wait task_wait;
 struct md_debugger *debugger;
 pid_t leader;
 unsigned live, total, images, signals, copy_faults, fstat_failures;
 unsigned calls;
 struct denial denials[64];
-int result, signal_fd;
+int result;
+static int signal_fd=-1;
 int shm_residency_fd=-1;
 static int entry_wake_fd=-1;
 int listener = -1;
@@ -143,9 +146,7 @@ int socket_events=-1;
 struct md_namespace_broker *broker;
 struct md_task_registry *tasks;
 struct md_identity launch_identity;
-int launch_kernel_filtered;
-int launch_original_entry;
-int machine_entry_requested;
+struct md_launch_entry launch_entry;
 uid_t native_uid;
 int virtual_identity;
 struct md_admission admission = {.source = -1};
@@ -153,21 +154,6 @@ unsigned admitted_images;
 unsigned identity_changes;
 static struct md_network_launch launch_network;
 
-static void cleanup_resume_tracees(void);
-static void retry_progress(struct md_pending_node *node,void *context);
-static void retry_dispatch(unsigned queue);
-static void fd_progress(void);
-static void cancellation_arm(unsigned seconds);
-static void describe_pending_tasks(void);
-static void cancellation_expired(void);
-static void progress_events(const struct pollfd *events);
-static void event_sources(struct pollfd events[EVENT_SOURCES]);
-static pid_t deferred_event(int *status,struct rusage *usage);
-static pid_t kernel_event(int *status,struct rusage *usage,int runnable);
-static int checkpoint_event(pid_t pid,int *status);
-static int tasks_pending(void);
-static pid_t wait_event(int *status, struct rusage *usage);
-static void supervisor_sigsys(int signal,siginfo_t *info,void *context);
 static void report_statistics(void);
 
 void supervisor_record(const char *format,...) {
@@ -186,14 +172,18 @@ void supervisor_record(const char *format,...) {
     errno=saved;
 }
 
+static unsigned retry_queue(enum retry_kind kind) {
+    return kind>=RETRY_FD && kind!=RETRY_TRANSFER;
+}
+
 void retry_clear(struct thread *t, enum retry_kind kind) {
-    struct retry_owner *owner=&t->retries[kind>=RETRY_FD && kind!=RETRY_TRANSFER];
+    struct retry_owner *owner=&t->retries[retry_queue(kind)];
     owner->mask&=~kind;
     if (!owner->mask) md_pending_cancel(&owner->node);
 }
 
 void retry_wait(struct thread *t, enum retry_kind kind) {
-    unsigned queue=kind>=RETRY_FD && kind!=RETRY_TRANSFER;
+    unsigned queue=retry_queue(kind);
     struct retry_owner *owner=&t->retries[queue];
     owner->thread=t; owner->mask|=kind;
     md_pending_add(&retry_queues[queue],&owner->node);
@@ -216,7 +206,15 @@ static void cleanup_resume_tracees(void) {
     } while (member!=first);
 }
 
+static void startup_disconnect(void) {
+    if (startup.socket>=0) close(startup.socket);
+    startup.socket=startup.peer=startup.pending=-1;
+}
+
 void cleanup(void) {
+    /* A child waiting for attach may not have a thread record yet. Release
+     * its wait before reaping, including failures during service admission. */
+    startup_disconnect();
     image_layout_release();
     report_statistics();
     cancelling=1;
@@ -265,39 +263,7 @@ void cleanup(void) {
     md_fs_buffer_service_destroy(buffer_service); buffer_service=NULL;
     md_ipc_origins_destroy(origin_service); origin_service=NULL;
     md_broker_destroy(broker); broker=NULL;
-    while (threads) {
-        struct thread *next = threads->next;
-        md_task_wait_untrack(&task_wait,&threads->wait_member);
-        exec_images_release(threads);
-        md_process_executable_release(threads->image.executable);
-        md_fs_anchor_release(threads->image.executable_origin);
-        cooperative_buffer_release(threads);
-        md_signal_pending_release(threads->signals.pending);
-        md_signal_actions_release(threads->signals.actions);
-        md_seccomp_policy_release(threads->seccomp.admission_policy);
-        md_seccomp_policy_replace(&threads->seccomp.policy,NULL);
-        md_memory_release(threads->memory);
-        md_memory_release(threads->memory_op.remote);
-        task_continuation_discard(threads);
-        free(threads->metadata_restart);
-        if (threads->broker_completion) {
-            md_fs_buffer_open_release(&threads->broker_completion->opened);
-            free(threads->broker_completion);
-        }
-        md_fd_selector_release(threads->descriptors.selector);
-        md_fd_selector_release(threads->descriptors.deferred_selector);
-        md_shm_space_release(threads->shm_space);
-        ipc_unwatch(threads);
-        md_ipc_cancel(md_ipc_namespace_active(threads->resources.ipc),&threads->io.pending);
-        md_ipc_transport_close(&threads->io.transport);
-        md_resources_unshare_finish(&threads->resources,&threads->identity,&threads->resource_change, -ECANCELED);
-        md_resources_release(&threads->resources);
-        md_identity_release(&threads->identity);
-        identity_discard(threads);
-        md_signal_delivery_clear(&threads->signals.delivery);
-        md_task_descriptor_release(&threads->descriptor_process);
-        free(threads); threads = next;
-    }
+    thread_records_destroy();
     md_admission_close(&admission);
     md_network_launch_close(&launch_network);
     md_debugger_destroy(debugger); debugger = NULL;
@@ -309,16 +275,26 @@ void cleanup(void) {
     md_task_quiesce_destroy(memory_barrier); memory_barrier=NULL;
     md_task_quiesce_destroy(task_action_barrier); task_action_barrier=NULL;
     md_task_quiesce_destroy(mapping_barrier); mapping_barrier=NULL;
-    md_memory_release(entry_fence_memory); entry_fence_memory=NULL; entry_fence_stage=0;
+    entry_fence_discard();
     md_task_registry_destroy(tasks); tasks = NULL;
     md_cgroup_member_release(freezer); freezer=NULL;
     md_fd_exchanges_destroy(fd_exchanges); fd_exchanges=NULL;
     md_identity_release(&launch_identity);
     if (listener >= 0) close(listener);
-    if (startup.socket >= 0) close(startup.socket);
     if (fd_ready >= 0) close(fd_ready);
+    if (signal_fd>=0) close(signal_fd);
+    if (entry_wake_fd>=0) close(entry_wake_fd);
     md_resource_wakeup_release(fd_wakeup); fd_wakeup=NULL;
     free(statistics);
+}
+
+static unsigned socket_capabilities(int fd) {
+    /* An unnamed Unix endpoint has length 2 and family 1. Overlap the two
+     * outputs to observe the last write without faulting either pointer. */
+    socklen_t value=sizeof(sa_family_t);
+    if (!syscall(SYS_getsockname,fd,&value,&value) && value==AF_UNIX)
+        return MD_INTERCEPTION_ADDRESS_LENGTH_FIRST;
+    return 0;
 }
 
 /* The attach socket is private to the original bootstrap. Only a missing
@@ -344,8 +320,8 @@ int startup_listener(pid_t pid,int offered,int *peer) {
             return -EPROTO;
         }
     }
-    close(startup.socket);
-    startup.socket=-1;
+    startup_capabilities=socket_capabilities(startup.socket);
+    startup_disconnect();
     return fd;
 }
 
@@ -357,17 +333,17 @@ _Noreturn void fail(const char *what, const char *file, int line) {
 }
 
 static void retry_progress(struct md_pending_node *node,void *context) {
-    (void)context;
+    struct md_pending_queue *queue=context;
     struct retry_owner *owner=(struct retry_owner *)node;
     struct thread *t=owner->thread;
     if (retained_task_held(t)) {
-        md_pending_add(&retry_queues[owner==&t->retries[1]],node);
+        md_pending_add(queue,node);
         return;
     }
     if (owner->mask&RETRY_CLOSE) close_progress(t);
     if (!(owner->mask&~RETRY_CLOSE)) return;
     if (!memory_available(t->pid)) {
-        if (owner->mask) md_pending_add(&retry_queues[owner==&t->retries[1]],node);
+        md_pending_add(queue,node);
         return;
     }
     unsigned mask=owner->mask;
@@ -400,8 +376,9 @@ static void retry_progress(struct md_pending_node *node,void *context) {
     CHECK(!!owner->mask==!!owner->node.list);
 }
 
-static void retry_dispatch(unsigned queue) {
-    if (md_pending_dispatch(&retry_queues[queue],retry_progress,NULL)==-EBUSY) {
+static void retry_dispatch(unsigned index) {
+    struct md_pending_queue *queue=&retry_queues[index];
+    if (md_pending_dispatch(queue,retry_progress,queue)==-EBUSY) {
         /* Preserve a nested completion wakeup without recursive dispatch or
          * an unbounded drain that could starve ptrace/worker events. */
         CHECK(!md_event_signal(fd_ready));
@@ -504,28 +481,39 @@ static void drain(void) {
     }
 }
 
+enum {
+    SOURCE_SIGNAL, SOURCE_LISTENER, SOURCE_FS, SOURCE_FD, SOURCE_IPC,
+    SOURCE_SOCKET, SOURCE_CANCEL, SOURCE_ENTRY, EVENT_SOURCES
+};
+
+static void event_sources(struct pollfd events[EVENT_SOURCES]) {
+    const struct pollfd current[EVENT_SOURCES] = {
+        [SOURCE_SIGNAL]={signal_fd,POLLIN,0},
+        [SOURCE_LISTENER]={broker ? -1 : listener,POLLIN,0},
+        [SOURCE_FS]={md_fs_worker_fd(filesystem),POLLIN,0},
+        [SOURCE_FD]={fd_ready,POLLIN,0},
+        [SOURCE_IPC]={ipc_events,POLLIN,0},
+        [SOURCE_SOCKET]={socket_events,POLLIN,0},
+        [SOURCE_CANCEL]={cancellation_timer,POLLIN,0},
+        [SOURCE_ENTRY]={entry_wake_fd,POLLIN,0}
+    };
+    memcpy(events,current,sizeof(current));
+}
+
 static void progress_events(const struct pollfd *events) {
-    if (events[0].revents) drain();
-    if (events[7].revents) {
+    if (events[SOURCE_SIGNAL].revents) drain();
+    if (events[SOURCE_ENTRY].revents) {
         int callers[32];
         int count=md_entry_wakeup_read(entry_wake_fd,callers,32); CHECK(count>=0);
         for (int i=0;i<count;++i) md_broker_entry_wake(broker,callers[i]);
     }
-    if (events[6].revents) cancellation_expired();
-    if (events[2].revents) { CHECK(!md_fs_worker_dispatch(filesystem)); adapter_progress(); }
-    if (events[3].revents) fd_progress();
-    if (events[4].revents) ipc_events_ready();
-    if (events[5].revents) socket_events_ready();
-    if (events[1].revents & POLLIN) external_stat();
-    if (events[1].revents & POLLHUP) { close(listener); listener = -1; }
-}
-
-static void event_sources(struct pollfd events[EVENT_SOURCES]) {
-    const struct pollfd current[EVENT_SOURCES] = {{signal_fd,POLLIN,0}, {broker ? -1 : listener,POLLIN,0},
-        {md_fs_worker_fd(filesystem),POLLIN,0}, {fd_ready,POLLIN,0},
-        {ipc_events,POLLIN,0}, {socket_events,POLLIN,0}, {cancellation_timer,POLLIN,0},
-        {entry_wake_fd,POLLIN,0}};
-    memcpy(events,current,sizeof(current));
+    if (events[SOURCE_CANCEL].revents) cancellation_expired();
+    if (events[SOURCE_FS].revents) { CHECK(!md_fs_worker_dispatch(filesystem)); adapter_progress(); }
+    if (events[SOURCE_FD].revents) fd_progress();
+    if (events[SOURCE_IPC].revents) ipc_events_ready();
+    if (events[SOURCE_SOCKET].revents) socket_events_ready();
+    if (events[SOURCE_LISTENER].revents & POLLIN) external_stat();
+    if (events[SOURCE_LISTENER].revents & POLLHUP) { close(listener); listener = -1; }
 }
 
 static pid_t deferred_event(int *status,struct rusage *usage) {
@@ -594,6 +582,38 @@ static int tasks_pending(void) {
     return live || retained_memories || md_fs_buffer_children(buffer_service) || md_task_helpers_count(helpers);
 }
 
+/* One active wait per task, independent of how its continuation is parked.
+ * Only finite deadlines enter the list. Provider retries may change a bound. */
+static struct thread *wait_timers;
+
+void wait_timer_cancel(struct thread *t) {
+    if (!t->timer.previous) return;
+    *t->timer.previous=t->timer.next;
+    if (t->timer.next) t->timer.next->timer.previous=t->timer.previous;
+    t->timer.previous=NULL;
+    t->timer.next=NULL;
+}
+
+void wait_timer_set(struct thread *t,int64_t deadline) {
+    if (t->timer.previous && t->timer.deadline==deadline) return;
+    wait_timer_cancel(t);
+    t->timer.deadline=deadline;
+    if (deadline==INT64_MAX) return;
+    struct thread **at=&wait_timers;
+    while (*at && (*at)->timer.deadline<=deadline) at=&(*at)->timer.next;
+    t->timer.next=*at; t->timer.previous=at;
+    if (*at) (*at)->timer.previous=&t->timer.next;
+    *at=t;
+}
+
+static void wait_timer_expire(struct thread *t) {
+    if (t->entry.wait_complete) entry_wait_complete(t,-ETIMEDOUT);
+    else {
+        CHECK(t->control.pending);
+        control_progress(t);
+    }
+}
+
 static pid_t wait_event(int *status, struct rusage *usage) {
     enum { PROGRESS_BATCH=8 };
     static unsigned progress_budget;
@@ -619,8 +639,7 @@ static pid_t wait_event(int *status, struct rusage *usage) {
          * No readiness is inferred: an empty task queue immediately enters the
          * shared event wait, which also replenishes this event-count budget. */
         if (!progress_budget) {
-            struct thread *waiter=entry_wait_deadline_owner();
-            if (waiter && waiter->entry.wait.deadline<=md_event_now()) entry_wait_complete(waiter,-ETIMEDOUT);
+            if (wait_timers && wait_timers->timer.deadline<=md_event_now()) wait_timer_expire(wait_timers);
             event_sources(events);
             if (statistics) ++statistics->event_polls;
             long ready = md_event_poll(events, EVENT_SOURCES);
@@ -685,17 +704,9 @@ static pid_t wait_event(int *status, struct rusage *usage) {
         if (memory_runnable() || retained_runnable() || entry_progress) continue;
         /* EVENT_WAIT: task/resource progress, signal or cancellation timer.
          * The timer is serviced even while ptrace continuously has work. */
-        int64_t bound = INT64_MAX;
-        struct thread *entry_owner=entry_wait_deadline_owner();
-        int64_t entry_bound=entry_owner ? entry_owner->entry.wait.deadline : INT64_MAX;
-        if (entry_bound<bound) bound=entry_bound;
-        struct thread *control_owner=control_deadline_owner();
-        int64_t control_bound=control_owner ? control_owner->control.pending->deadline : INT64_MAX;
-        if (control_bound<bound) bound=control_bound;
-        if (memory_deadline()<bound) bound=memory_deadline();
-        if (mapping_execution && mapping_execution->deadline<bound) bound=mapping_execution->deadline;
-        if (entry_fence_memory && entry_fence_deadline<bound) bound=entry_fence_deadline;
-        if (entry_fence_retry_at && entry_fence_retry_at<bound) bound=entry_fence_retry_at;
+        int64_t wait_bound=wait_timers ? wait_timers->timer.deadline : INT64_MAX;
+        int64_t memory_bound=memory_deadline();
+        int64_t bound=wait_bound<memory_bound ? wait_bound : memory_bound;
         /* Dispatch may retire a source, notably bootstrap's listener on HUP.
          * A readiness snapshot cannot outlive its callbacks' descriptor owners. */
         event_sources(events);
@@ -703,20 +714,9 @@ static pid_t wait_event(int *status, struct rusage *usage) {
         int64_t sleep_start=md_cost_begin(statistics ? &statistics->event_sleep : NULL);
         long outcome = md_event_wait(events, EVENT_SOURCES, bound);
         md_cost_end(statistics ? &statistics->event_sleep : NULL,sleep_start);
-        if (outcome==-ETIMEDOUT && bound==entry_bound) {
-            CHECK(entry_owner); entry_wait_complete(entry_owner,-ETIMEDOUT); continue;
-        }
-        /* Report expiry through the transaction that owns the memory deadline. */
-        if (outcome==-ETIMEDOUT && bound==memory_deadline()) memory_progress();
-        if (outcome==-ETIMEDOUT && mapping_execution && bound==mapping_execution->deadline) mapping_progress();
-        if (outcome==-ETIMEDOUT && entry_fence_memory && bound==entry_fence_deadline) {
-            entry_fence_progress();
-            continue;
-        }
-        if (outcome==-ETIMEDOUT && entry_fence_retry_at && bound==entry_fence_retry_at) continue;
-        if (outcome==-ETIMEDOUT && bound==control_bound) {
-            CHECK(control_owner);
-            control_progress(control_owner);
+        if (outcome==-ETIMEDOUT) {
+            if (bound==wait_bound) { CHECK(wait_timers); wait_timer_expire(wait_timers); }
+            /* The memory owners process expiry at the top of the loop. */
             continue;
         }
         if (outcome < 0) {
@@ -746,6 +746,29 @@ static void supervisor_sigsys(int signal,siginfo_t *info,void *context) {
     }
     /* SA_RESETHAND preserves fatal delivery after the async-safe report. */
     if (RAW3(tgkill,RAW0(getpid),RAW0(gettid),signal)<0) RAW1(exit_group,125);
+}
+
+static struct md_launch_entry entry_admission(int mode,int machine_requested) {
+    int observed=mode==SECCOMP_MODE_DISABLED || mode==SECCOMP_MODE_FILTER;
+    /* Base preserves existing SVC sites. An explicit ABI request replaces
+     * no instruction; guest filters still need their own policy admission. */
+    return (struct md_launch_entry){
+        .kernel_filtered=mode!=SECCOMP_MODE_DISABLED,
+        .original_site=!observed || (!machine_requested && mode==SECCOMP_MODE_FILTER),
+        .cooperative=observed,
+        .machine=observed && machine_requested
+    };
+}
+
+/* Native startup helpers return negative errno, not libc's -1 and errno. */
+#define REQUIRE_STATUS(expr) do { \
+    long status_=(expr); \
+    if (status_) { errno=(int)-status_; fail(#expr,__FILE__,__LINE__); } \
+} while (0)
+
+static int buffer_copy_fd(pid_t actor,const struct md_fd_order *turn,int number) {
+    struct thread *t=find_thread(actor);
+    return t ? fd_copy_ordered(t,turn,number) : -ESRCH;
 }
 
 int main(int argc, char **argv) {
@@ -893,14 +916,12 @@ int main(int argc, char **argv) {
         fputs("SHROOT_MACHINE_ENTRY must be 0 or 1\n",stderr);
         return 125;
     }
-    machine_entry_requested=!entry_option || !strcmp(entry_option,"1");
+    int machine_entry_requested=!entry_option || !strcmp(entry_option,"1");
     /* A launcher requesting machine entry supplies a compatible host
      * environment. This does not grant native effects or capture its filter. */
     int mode = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
     int query_errno = mode<0 ? errno : 0;
-    int observed=mode==SECCOMP_MODE_DISABLED || mode==SECCOMP_MODE_FILTER;
-    launch_kernel_filtered=mode!=SECCOMP_MODE_DISABLED;
-    launch_original_entry=!observed || (!machine_entry_requested && launch_kernel_filtered);
+    launch_entry=entry_admission(mode,machine_entry_requested);
     int report_entry=statistics || diagnostics;
 #ifdef MD_KERNEL_TESTING
     const char *entry_report=getenv("SHROOT_TEST_REPORT_ENTRY");
@@ -913,35 +934,41 @@ int main(int argc, char **argv) {
             !entry_option ? "default" : machine_entry_requested ? "lazy" : "base",
             machine_entry_admitted() ? "lazy" : "base",
             !machine_entry_requested ? "base-requested" :
-                launch_original_entry ? "unobserved-launch-policy" : "launch-admitted",
+                !machine_entry_admitted() ? "unobserved-launch-policy" : "launch-admitted",
             inherited_no_new_privs,mode,query_errno);
     CHECK(argument < argc);
+    struct md_bootstrap_arguments plan={0};
+    if (store || argument+2!=argc || strcmp(argv[argument+1],"--probe")) {
+        REQUIRE_STATUS(md_bootstrap_arguments(&plan,argv+argument+1,0,NULL));
+        CHECK(plan.namespaced==!!store && (!store || !strcmp(plan.root,endpoint)));
+    }
     CHECK(!image_layout_prepare(argv[argument]));
     struct md_process_signals inherited;
     CHECK(md_process_signals_open(&inherited) >= 0);
     signal_fd = inherited.fd;
-    CHECK(!prctl(PR_SET_CHILD_SUBREAPER, 1) && !atexit(cleanup));
+    CHECK(!prctl(PR_SET_CHILD_SUBREAPER, 1));
     int channel[2]; CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel));
     int tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
     int headless = tty < 0;
     if (tty >= 0) close(tty);
     pid_t parent = getpid();
     struct md_ipc_inherited inherited_ipc={0};
-    if (store) CHECK(!md_ipc_inherited_capture(&inherited_ipc));
+    if (store) REQUIRE_STATUS(md_ipc_inherited_capture(&inherited_ipc));
     struct md_process_limits limits;
-    CHECK(!md_process_limits_read(&limits));
+    REQUIRE_STATUS(md_process_limits_read(&limits));
     leader = fork(); CHECK(leader >= 0);
     if (!leader) {
         md_owner_fds_close(&owners);
         close(channel[0]); close(signal_fd);
-        CHECK(!md_process_signals_restore(&inherited));
+        REQUIRE_STATUS(md_process_signals_restore(&inherited));
         CHECK(!prctl(PR_SET_PDEATHSIG, SIGKILL) && getppid() == parent);
         /* Headless group signals belong to the guest tree, not its guardians.
          * A controlling PTY retains its caller's foreground job-control group. */
         if (headless) CHECK(!setpgid(0, 0));
-        char byte = 'r'; CHECK(write(channel[1], &byte, 1) == 1);
-        /* EVENT_WAIT: supervisor's attach acknowledgement; the outer timeout cancels. */
-        CHECK(read(channel[1], &byte, 1) == 1 && byte == 'g');
+        char byte = 'r';
+        /* EVENT_WAIT: attach acknowledgement or supervisor rollback. */
+        if (send(channel[1],&byte,1,MSG_NOSIGNAL)!=1 || read(channel[1],&byte,1)!=1 || byte!='g')
+            _exit(125);
         CHECK(!fcntl(channel[1],F_SETFD,0));
         char **boot=argv+argument;
         if (store && machine_entry_admitted()) {
@@ -951,23 +978,24 @@ int main(int argc, char **argv) {
         }
         execv(boot[0],boot); _exit(127);
     }
-    /* Service descriptors aggregate the whole tree. The forked guest and its
-     * logical initial limits retain the caller's original soft ceiling. */
-    CHECK(!md_process_service_nofile());
-#ifdef MD_KERNEL_TESTING
-    /* Restrict only native owners. The guest must retain Shroot interception
-     * and must not inherit a test filter or its no_new_privs state. */
-    CHECK(!md_test_kernel_profile_install(kernel_profile));
-#endif
-    thread(leader)->born = 1;
-    thread(leader)->signals.pending=md_signal_pending_new(); CHECK(thread(leader)->signals.pending);
     startup.socket=channel[0];
     startup.peer=channel[1];
     close(channel[1]);
+    CHECK(!atexit(cleanup));
+    /* Service descriptors aggregate the whole tree. The forked guest and its
+     * logical initial limits retain the caller's original soft ceiling. */
+    REQUIRE_STATUS(md_process_service_nofile());
+#ifdef MD_KERNEL_TESTING
+    /* Restrict only native owners. The guest must retain Shroot interception
+     * and must not inherit a test filter or its no_new_privs state. */
+    REQUIRE_STATUS(md_test_kernel_profile_install(kernel_profile));
+#endif
+    struct thread *initial=initial_thread(leader);
+    initial->signals.pending=md_signal_pending_new(); CHECK(initial->signals.pending);
     int *keep = malloc((owners.count + 2) * sizeof(*keep)); CHECK(keep);
-    keep[0] = signal_fd; keep[1] = channel[0];
+    keep[0] = signal_fd; keep[1] = startup.socket;
     for (size_t i = 0; i < owners.count; ++i) keep[i + 2] = md_owner_fd(owners.values[i]);
-    CHECK(!md_process_close_fds(keep, (unsigned)owners.count + 2));
+    REQUIRE_STATUS(md_process_close_fds(keep, (unsigned)owners.count + 2));
     free(keep); md_arguments_close(&owners);
     if (store) entry_wake_fd=md_entry_wakeup_open();
     fd_exchanges=md_fd_exchanges_create(); CHECK(fd_exchanges);
@@ -977,28 +1005,27 @@ int main(int argc, char **argv) {
     fd_ready=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); CHECK(fd_ready>=0);
     CHECK(!md_resource_wakeup_create(fd_ready,&fd_wakeup));
     /* EVENT_WAIT: child readiness precedes attaching; timeout cancels this tree. */
-    CHECK(md_event_wait_fd(channel[0], POLLIN, md_event_now() + 5000000000LL) >= 0);
-    char byte; CHECK(read(channel[0], &byte, 1) == 1 && byte == 'r');
+    CHECK(md_event_wait_fd(startup.socket, POLLIN, md_event_now() + 5000000000LL) >= 0);
+    char byte; CHECK(read(startup.socket, &byte, 1) == 1 && byte == 'r');
     CHECK(!native_trace(PTRACE_SEIZE, leader, NULL, (void *)trace_options));
     if (store) {
         /* The guest was forked with the caller's mask. Only the native owner
          * uses zero; creation requests already contain the guest's masked mode. */
         umask(0);
-        CHECK(!md_task_registry_publish(tasks, leader, leader, &thread(leader)->identity, NULL));
+        CHECK(!md_task_registry_publish(tasks, leader, leader, &initial->identity, NULL));
         struct md_input_launch input={.endpoint=gamepad_endpoint,.wake_fd=fd_ready};
         struct md_fs_worker_launch fs_launch={.login=&launch_identity,.hostname=selected_hostname,.attachments=attachments,.attachment_count=attachment_count,
             .statistics=statistics!=NULL,.inherited=&inherited_ipc,.input=&input,.network=&network_profile};
-        int startup = md_fs_worker_start(store, endpoint, admitted_path, tasks, fd_exchanges, &fs_launch, &filesystem);
+        int worker_status = md_fs_worker_start(store, endpoint, admitted_path, tasks, fd_exchanges, &fs_launch, &filesystem);
         md_ipc_inherited_release(&inherited_ipc);
-        if (startup) errno = -startup;
-        CHECK(!startup);
+        REQUIRE_STATUS(worker_status);
         selected_hostname=md_fs_worker_hostname(filesystem);
         struct md_mount_namespace *mounts=md_fs_worker_mounts(filesystem);
         struct md_task_resources owner_resources={.mounts=mounts};
         CHECK(!md_task_registry_publish(tasks,getpid(),getpid(),&owner,&owner_resources));
-        CHECK(!md_resources_init(&thread(leader)->resources,mounts));
-        CHECK(!md_ipc_namespace_bind(thread(leader)->resources.ipc,store));
-        CHECK(!md_task_registry_publish(tasks,leader,leader,&thread(leader)->identity,&thread(leader)->resources));
+        CHECK(!md_resources_init(&initial->resources,mounts));
+        CHECK(!md_ipc_namespace_bind(initial->resources.ipc,store));
+        CHECK(!md_task_registry_publish(tasks,leader,leader,&initial->identity,&initial->resources));
         broker = md_broker_create(filesystem, statistics != NULL, delegated_notification); CHECK(broker);
         md_broker_completion_handler(broker,completed_notification);
         md_broker_control_factory(broker,md_proc_file_control_object);
@@ -1013,19 +1040,14 @@ int main(int argc, char **argv) {
         md_fs_buffer_control_factory(buffer_service,md_proc_file_control_object);
         md_fs_buffer_control_query(buffer_service,control_file_query);
         md_fs_buffer_control_capture(buffer_service,control_file_capture);
-        md_fs_buffer_descriptor_capture(buffer_service,duplicate_fd);
+        md_fs_buffer_descriptor_capture(buffer_service,buffer_copy_fd);
         md_fs_buffer_exec_capture(buffer_service,executable_capture);
         md_fs_buffer_path_capture(buffer_service,proc_path_capture);
         CHECK(!md_mount_copy_service_create(filesystem,mount_copy_complete,&mount_copy_service));
-        const char *program = "", *cwd = "/";
-        for (int i = argument+1; i+1 < argc; ++i) {
-            if (!strcmp(argv[i], "--cwd")) cwd = argv[++i];
-            else if (!strcmp(argv[i], "--namespace") && i+2 < argc) { program = argv[i+2]; break; }
-        }
-        CHECK(!md_launch_register(&registration, store, program, cwd, launch_identity.uid.effective));
+        CHECK(!md_launch_register(&registration,store,plan.command[0],plan.cwd,launch_identity.uid.effective));
     } else {
-        direct_root=argument+1<argc ? argv[argument+1] : NULL;
-        CHECK(!md_resources_init(&thread(leader)->resources,NULL));
+        direct_root=plan.root;
+        CHECK(!md_resources_init(&initial->resources,NULL));
     }
     /* The launcher's standard streams are already shared with the stopped
      * child. Pin only their identity, so later dumpability/filter changes do
@@ -1033,30 +1055,30 @@ int main(int argc, char **argv) {
     struct md_fd_input inputs[3]={0};
     for (int fd=0;fd<3;++fd) {
         if (inherited_flags[fd]<0) continue;
-        int error=md_fd_input_capture(fd,&thread(leader)->identity,inputs,(unsigned)fd);
+        int error=md_fd_input_capture(fd,&initial->identity,inputs,(unsigned)fd);
         if (error) {
             SUPERVISOR_TRACE("PROBE inherited-fd pin=%d error=%d\n",fd,-error);
             continue;
         }
         unsigned flags=(unsigned)inherited_flags[fd];
         struct md_fd_origin_update update={0};
-        CHECK(!md_fd_origins_prepare_object(thread(leader)->resources.files,inputs[fd].pin,flags,&update));
+        CHECK(!md_fd_origins_prepare_object(initial->resources.files,inputs[fd].pin,flags,&update));
         md_fd_origins_adopt(&update,fd,flags);
     }
     for (int fd=0;fd<3;++fd) md_fd_object_release(inputs[fd].pin);
-    thread(leader)->resources.process=md_process_member_new(&thread(leader)->identity,&limits);
-    CHECK(thread(leader)->resources.process);
+    initial->resources.process=md_process_member_new(&initial->identity,&limits);
+    CHECK(initial->resources.process);
     network_error=md_network_launch_open(&network_profile,launch_identity.user_namespace,&launch_network);
     if (network_error) { errno=-network_error; perror("Shroot network preparation"); return 125; }
     if (launch_network.space) {
-        md_network_namespace_release(thread(leader)->resources.network);
-        thread(leader)->resources.network=md_network_namespace_retain(launch_network.space);
+        md_network_namespace_release(initial->resources.network);
+        initial->resources.network=md_network_namespace_retain(launch_network.space);
     }
-    CHECK(!md_task_registry_publish(tasks,leader,leader,&thread(leader)->identity,&thread(leader)->resources));
-    freezer=md_cgroup_member_retain(thread(leader)->resources.cgroup);
-    if (selected_hostname) CHECK(!md_uts_namespace_set(thread(leader)->resources.uts,0,
+    CHECK(!md_task_registry_publish(tasks,leader,leader,&initial->identity,&initial->resources));
+    freezer=md_cgroup_member_retain(initial->resources.cgroup);
+    if (selected_hostname) CHECK(!md_uts_namespace_set(initial->resources.uts,0,
         selected_hostname,strlen(selected_hostname)));
-    byte = 'g'; CHECK(write(channel[0], &byte, 1) == 1);
+    byte = 'g'; CHECK(send(startup.socket, &byte, 1, MSG_NOSIGNAL) == 1);
     if (seconds) cancellation_arm((unsigned)seconds);
     while (tasks_pending()) {
         signal_entries_progress();
@@ -1096,7 +1118,7 @@ int main(int argc, char **argv) {
         CHECK(mapped>=0);
         if (mapped) { adapter_progress(); continue; }
         if (retained_event(pid,status,&usage)) continue;
-        struct thread *t = thread(pid);
+        struct thread *t = thread_for_event(pid);
         if (t->descriptors.copied && fd_copy_event(t,status)) continue;
         /* Retire a completed signal veneer before syscall-restart recovery.
          * A nested delivery must observe the handler's actual IDLE state. */
@@ -1188,7 +1210,10 @@ int main(int argc, char **argv) {
         else if (event==PTRACE_EVENT_FORK || event==PTRACE_EVENT_VFORK || event==PTRACE_EVENT_CLONE)
             task_birth_event(t,pid,event);
         else if (event==PTRACE_EVENT_STOP) task_stop_event(t,pid,status,sig);
-        else if (event == PTRACE_EVENT_SECCOMP) { execution_seccomp_event(t,pid,status,&usage); } else if (!event && sig == (SIGTRAP | 0x80)) { execution_syscall_event(t,pid,status,&usage); } else if (event==MD_TASK_CHECKPOINT_EVENT) { execution_checkpoint_event(t,pid); } else { signals_event(t,pid,sig,&signal_stop,restored_signal); }
+        else if (event==PTRACE_EVENT_SECCOMP) execution_seccomp_event(t,pid,status,&usage);
+        else if (!event && sig==(SIGTRAP|0x80)) execution_syscall_event(t,pid,status,&usage);
+        else if (event==MD_TASK_CHECKPOINT_EVENT) execution_checkpoint_event(t,pid);
+        else signals_event(t,pid,sig,&signal_stop,restored_signal);
     }
     for (unsigned i = 0; i < 64 && denials[i].count; i++)
         SUPERVISOR_TRACE("PROBE SIGSYS summary nr=%u phase=%d adapted=%u count=%u\n",
@@ -1204,7 +1229,7 @@ int main(int argc, char **argv) {
         group_stops, group_wakes, raced_wakes);
     SUPERVISOR_TRACE("PROBE identity admittedImages=%u changes=%u hostUid=%u\n",
         admitted_images, identity_changes, getuid());
-    close(signal_fd); return result;
+    return result;
 }
 
 static void report_statistics(void) {
@@ -1271,9 +1296,9 @@ static void report_statistics(void) {
             (unsigned long long)statistics->quiesce_interrupts,(unsigned long long)statistics->memory_repairs);
         fprintf(stderr,"MD_FD_NATIVE untrackedClose=%llu unchangedFlags=%llu\n",
             (unsigned long long)statistics->untracked_close,(unsigned long long)statistics->unchanged_fd_flags);
-        fprintf(stderr,"MD_ENTRY_FENCE transitions=%llu drains=%llu quiescences=%llu\n",
-            (unsigned long long)statistics->entry_fence_transitions,(unsigned long long)statistics->entry_fence_drains,
-            (unsigned long long)statistics->entry_fence_quiescences);
+        fprintf(stderr,"MD_ENTRY_FENCE transitions=%llu drains=%llu\n",
+            (unsigned long long)statistics->entry_fence_transitions,(unsigned long long)statistics->entry_fence_drains);
+        fprintf(stderr,"MD_POLICY_SYNC commits=%llu\n",(unsigned long long)statistics->tsync_commits);
         fprintf(stderr,"MD_NOTIFICATION rebounds=%llu readmissionsRetired=%llu\n",
             (unsigned long long)statistics->notification_rebounds,
             (unsigned long long)statistics->notification_readmissions_retired);

@@ -1,0 +1,45 @@
+#ifndef MD_BOOTSTRAP_ARGUMENTS_H
+#define MD_BOOTSTRAP_ARGUMENTS_H
+#include "launch_options.h"
+#include "raw.h"
+
+struct md_bootstrap_arguments {
+    const char *cwd, *root;
+    char *const *command;
+    int namespaced, observe_code_writes;
+};
+
+/* The supervisor borrows the launch coordinates. Only the bootstrap
+ * installs routes. Their operands and all program arguments are opaque. */
+static inline int md_bootstrap_arguments(struct md_bootstrap_arguments *plan,
+        char *const args[], int inherited, int (*route)(unsigned, const char *, const char *)) {
+    *plan=(struct md_bootstrap_arguments){.cwd="/"};
+    if (!inherited && *args && md_equal(*args,"--observe-code-writes")) {
+        plan->observe_code_writes=1;
+        ++args;
+    }
+    if (!inherited && *args && md_equal(*args,"--cwd")) {
+        if (!args[1] || args[1][0]!='/') return -EINVAL;
+        plan->cwd=args[1];
+        args+=2;
+    }
+    while (*args) {
+        int kind=md_socket_kind(*args);
+        if (kind<0) break;
+        if (!args[1] || !args[2]) return -EINVAL;
+        if (route) {
+            int error=route((unsigned)kind,args[1],args[2]);
+            if (error) return error;
+        }
+        args+=3;
+    }
+    if (*args && md_equal(*args,"--namespace")) {
+        plan->namespaced=1;
+        ++args;
+    }
+    if (!*args || !args[1] || (inherited && !args[2])) return -EINVAL;
+    plan->root=*args;
+    plan->command=args+1;
+    return 0;
+}
+#endif

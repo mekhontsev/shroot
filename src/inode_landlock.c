@@ -30,7 +30,7 @@ int mdi_landlock(struct md_inode_store *s,const struct mdi_node *node,
         s->landlock_scope ? s->landlock_scope->inherited : NULL);
 }
 int mdi_landlock_object(struct md_inode_store *s,const struct mdi_node *node,uint64_t access) {
-    if (!s->landlock || !access) return 0;
+    if (!s->landlock || !md_landlock_handles(s->landlock,access)) return 0;
     struct mdi_node parent;
     if (node->kind==S_IFDIR) return mdi_landlock(s,node,NULL,access);
     if (node->native) {
@@ -55,14 +55,4 @@ int mdi_landlock_object(struct md_inode_store *s,const struct mdi_node *node,uin
     sqlite3_finalize(q);
     if (!r && found) r=mdi_node(s,id,&parent);
     return r ? r : mdi_landlock(s,node,found ? &parent : NULL,access);
-}
-int md_inode_landlock_fd(struct md_inode_store *s,int fd,int flags) {
-    if (!s->landlock) return 0;
-    int r=mdi_begin(s,0);
-    if (r) return r;
-    struct mdi_node node;
-    r=mdi_fd(s,fd,&node);
-    if (!r) r=mdi_landlock_object(s,&node,s->image_open ? MD_LL_EXECUTE
-        : md_landlock_open_access(flags,node.kind));
-    return mdi_finish(s,r);
 }

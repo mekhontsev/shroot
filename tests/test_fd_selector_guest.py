@@ -53,7 +53,6 @@ def watch(slot=None):
             created = os.open(directory + '/created', os.O_WRONLY | os.O_CREAT, 0o600)
             os.close(created)
             # EVENT_WAIT: kernel/provider event publication, bounded by poll.
-            import select
             poll = select.poll()
             poll.register(fd, select.POLLIN)
             assert poll.poll(2000), 'inotify creation event missing'
@@ -305,24 +304,33 @@ def shared_table_groups(protected):
 
     libc.clone.argtypes = (callback_type, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
     pid = checked(libc.clone(reader, ctypes.addressof(stack) + len(stack), 0x400 | 17, None))
+    alias = None
     try:
-        assert os.read(ready[0], 1) == b'r'
-        source = os.open('/proc/self/stat', os.O_RDONLY | os.O_CLOEXEC)
-        checked(libc.dup3(source, 188, os.O_CLOEXEC))
-        os.close(source)
-        os.write(go[1], b'g')
+        # EVENT_WAIT: CLONE_FILES keeps both pipe ends open in the parent;
+        # a failed child cannot signal EOF at either handshake.
         poll = select.poll()
         poll.register(ready[0], select.POLLIN)
+        assert poll.poll(5000), 'foreign owner did not start'
+        assert os.read(ready[0], 1) == b'r'
+        source = os.open('/proc/self/stat', os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            alias = checked(libc.dup3(source, 188, os.O_CLOEXEC))
+        finally:
+            os.close(source)
+        os.write(go[1], b'g')
         assert poll.poll(5000), 'foreign owner admission did not complete'
         assert os.read(ready[0], 1) == b'd'
         os.write(go[1], b'x')
-        assert os.waitpid(pid, 0)[1] == 0
+        _, status = os.waitpid(pid, 0)
         pid = 0
+        assert status == 0, status
     finally:
         if pid:
             os.kill(pid, 9)
             os.waitpid(pid, 0)
-        for fd in (*ready, *go, 188):
+        if alias is not None:
+            os.close(alias)
+        for fd in (*ready, *go):
             os.close(fd)
     print('PASS selector shared-table groups: new open, dup3, protected=' + str(protected), flush=True)
 

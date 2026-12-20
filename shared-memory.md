@@ -35,7 +35,9 @@ the temporary descriptor is retired. Shared mutable writable backing
 uses a cold barrier over the exact CLONE_FILES holders before publishing its
 temporary descriptor; that barrier remains held through verified retirement. The
 existing FD-turn and loan retirement owners serialize installation, mapping and
-verified native close. Errors and caller death retire the exact loan, not a
+verified native close. The mapping owns the borrowed stop independently of the
+temporary task call, so setup failure or caller detachment can return it even
+without a live call. Errors and caller death retire the exact loan, not a
 guessed descriptor number. An uncertain mapping result invalidates its optional
 provenance and retains conservative protection checks for surviving CLONE_VM users.
 Retirement first borrows the requester's already stopped continuation. Selecting
@@ -52,13 +54,15 @@ seccomp activation, so receiving a new controlled FD does not require installing
 another filter inside that sandbox. Ordinary native descriptors keep their data
 path; this is not coherent FUSE shared-mapping support.
 
-`test_memfd_views.py` exercises protected callers, live backing, seals, COW,
-native FD balance, failed mappings, a full descriptor table, repeated death of a
-mapping caller sharing another process's FD table, concurrent mutable mappings
-by four protected CLONE_FILES processes with helper creation denied, and SCM_RIGHTS to a
-receiver denying clone and further seccomp installation, in Base and accelerated
-execution. `test_task_mapping.c` checks backing admission; FD-origin tests cover
-metadata-free loan allocation failure and retirement.
+CTest `guest_memfd_views` runs `test_memfd_views.c` in Base and Lazy modes.
+It checks live backing, seals, shared and private mappings, descriptor balance,
+failure and a full FD table. It also exercises caller death, four protected
+CLONE_FILES mappers denied helper creation, and SCM_RIGHTS to a receiver
+denied clone and further seccomp installation. `tests/test_memfd_views.py`
+runs the same binary in a selected store without requiring guest Python.
+`test_task_mapping.c` checks backing admission; `test_supervisor_state.c`
+checks stop and table release on loss of the caller during setup. FD-origin
+tests cover metadata-free loan allocation failure and retirement.
 
 ## System V
 
@@ -85,6 +89,10 @@ updating metadata, not across guest execution or waits. Each supervisor holds
 an owner lease; abandoned references are reaped using nonblocking file locks,
 not PID reuse or periodic polling. Each address space owns its mapping records.
 CLONE_VM shares them; fork copies them; exec/exit release them.
+The last release consumes the address-space reference even on a database
+error. After a failed detach, the next owner recovers abandoned records
+through the lease, without repeating the release in memory.
+
 Each mapping retains its original authority even after CLONE_NEWIPC. Fork and
 address-space release batch their metadata changes per authority; they do not
 open a transaction for each mapping. An isolated namespace's last retained
@@ -164,8 +172,15 @@ one private resource channel before the normal X11 authorization handshake.
 `GuestGraphicalConnection` selects these routes for Shroot X11 launches; ordinary
 routes, Termux and Wayland do not acquire this channel.
 
-The authenticated filesystem request captures the connecting task's IPC namespace
-and guest credentials. `shm_bridge` retains that capability for the connection;
+The authenticated filesystem request captures the connecting task's IPC namespace,
+guest credentials and original stream. The worker holds both the stream and
+the private channel while the caller executes native `connect`. No temporary
+guest descriptor or descriptor-table lock spans that call. On success the
+worker checks the original stream's exact peer address and sends the channel
+on that stream, never through a possibly reused guest FD number. Failure or
+interruption releases the pending grant without replaying the handshake.
+
+`shm_bridge` retains the capability for the connection;
 requests cannot select another namespace, store or identity. A later credential
 or namespace change does not rewrite an already established connection's grant.
 The filesystem worker services bounded batches on its existing event loop and

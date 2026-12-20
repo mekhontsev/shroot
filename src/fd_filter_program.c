@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "fd_filter_program.h"
 #include "interception.h"
+#include "interception_sites.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/seccomp.h>
@@ -22,32 +23,18 @@ unsigned md_fd_filter_instructions(const struct md_fd_filter_program *p) {
     return count;
 }
 
-/* Runtime gates normally share one code mapping. Group their high words so
- * every persistent selector does not spend five instructions per gate. */
 static void exemptions(const struct md_fd_filter_gates *gates,struct md_fd_filter_program *out) {
     const uintptr_t addresses[]={gates->raw,gates->watch,gates->task,gates->native,gates->adapter};
     _Static_assert(sizeof(addresses)/sizeof(*addresses)==MD_FD_FILTER_GATES,"FD gate capacity");
-    unsigned seen=0;
-    for (unsigned i=0;i<sizeof(addresses)/sizeof(*addresses);++i) {
-        if (!addresses[i] || (seen&(1u<<i))) continue;
-        unsigned low[MD_FD_FILTER_GATES],count=0,high=(unsigned)(addresses[i]>>32);
-        for (unsigned j=i;j<sizeof(addresses)/sizeof(*addresses);++j)
-            if (addresses[j] && (unsigned)(addresses[j]>>32)==high) {
-                seen|=1u<<j;
-                unsigned k=0;
-                while (k<count && low[k]!=(unsigned)addresses[j]) ++k;
-                if (k==count) low[count++]=(unsigned)addresses[j];
-            }
-        out->code[out->count++]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,
-            offsetof(struct seccomp_data,instruction_pointer)+4);
-        out->code[out->count++]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,high,0,1+2*count);
-        out->code[out->count++]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,
-            offsetof(struct seccomp_data,instruction_pointer));
-        for (unsigned k=0;k<count;++k) {
-            out->code[out->count++]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,low[k],0,1);
-            out->code[out->count++]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
-        }
+    struct md_interception_site sites[MD_FD_FILTER_GATES];
+    unsigned count=0;
+    for (unsigned i=0;i<MD_FD_FILTER_GATES;++i) {
+        if (!addresses[i]) continue;
+        unsigned j=0;
+        while (j<count && sites[j].pc!=addresses[i]) ++j;
+        if (j==count) sites[count++]=(struct md_interception_site){addresses[i],-1,SECCOMP_RET_ALLOW};
     }
+    out->count+=md_interception_sites(sites,count,out->code+out->count);
 }
 static void compact_all_descriptors(struct md_fd_filter_program *out) {
     unsigned positions[MD_FD_FILTER_INSTRUCTIONS+1],used=0;
@@ -233,6 +220,20 @@ int md_fd_filter_build_window(enum md_fd_selector_kind kind,int fd,unsigned widt
         if (kind==MD_FD_SELECTOR_IOCTL) SELECT_OPERATIONS(OP(ioctl,1,PROC));
         SELECT_OPERATIONS(OP(read,1,WATCH),OP(readv,1,WATCH),OP(ioctl,1,WATCH),
             OP(splice,1,WATCH),OP(tee,1,WATCH),OP(sendfile,2,WATCH));
+    }
+    if (kind==MD_FD_SELECTOR_STATUS) {
+        const struct sock_filter prefix[]={
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_fcntl,0,6),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,F_GETFL,0,4),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+        BPF_STMT(BPF_ALU|BPF_AND|BPF_K,mask),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(unsigned)fd&mask,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|MD_INTERCEPT_PROC),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr))};
+        for (unsigned i=0;i<sizeof(prefix)/sizeof(*prefix);++i) out->code[out->count++]=prefix[i];
+        int error=descriptor_operations(out,fd,mask,NULL,0);
+        return error ? error : finish(gates,out,fd==-1);
     }
     if (kind==MD_FD_SELECTOR_PROC) {
         const struct sock_filter prefix[]={

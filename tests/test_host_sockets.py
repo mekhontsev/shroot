@@ -10,6 +10,8 @@ from executors.local import LocalExecutor
 from fixture_executor import FixtureWatchdog
 from kernel_profile import KernelProfile
 
+MODES = ('native', 'abstract', 'path', 'bind', 'bind-ro', 'resource')
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -17,7 +19,7 @@ def main():
     parser.add_argument('--runtime', type=Path, help='Use a different runtime with the same C workload')
     parser.add_argument('--nested', action='store_true')
     parser.add_argument('--entry', choices=['0', '1'], action='append')
-    parser.add_argument('--mode', action='append', choices=['native', 'abstract', 'path', 'bind', 'bind-ro'])
+    parser.add_argument('--mode', action='append', choices=MODES)
     parser.add_argument('--statistics', action='store_true')
     KernelProfile.add_argument(parser)
     args = FixtureWatchdog.parse(parser)
@@ -45,7 +47,7 @@ def main():
         run([*cli, 'create', root / 'image', root / 'instance'])
         if args.nested:
             run([*cli, 'create', root / 'image', root / 'outer'])
-        for mode in args.mode or ['native', 'abstract', 'path', 'bind', 'bind-ro']:
+        for mode in args.mode or MODES:
             for entry in ['0'] if mode == 'native' else args.entry or ['0', '1']:
                 directory = root / (mode + entry)
                 directory.mkdir()
@@ -72,6 +74,8 @@ def main():
                     cmd += ['--statistics']
                 if mode.startswith('bind'):
                     cmd += ['--' + mode, host, '/tmp/host']
+                elif mode == 'resource':
+                    cmd += ['--socket-resource-path', '/tmp/host/stream', directory / 'stream']
                 else:
                     for leaf in ('stream', 'packet', 'datagram', 'regular'):
                         cmd += ['--socket-path' if mode == 'abstract' else '--socket-host-path',

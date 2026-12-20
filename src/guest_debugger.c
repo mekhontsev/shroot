@@ -159,17 +159,26 @@ static int pending_peek_copy(void *context,const siginfo_t *info) {
     p->output+=sizeof(value);
     return ++p->copied==p->limit;
 }
-static int selected(struct md_debugger *d,pid_t owner, const struct seccomp_data *call, const struct inferior *p) {
-    pid_t pid=p->number;
-    if (!pid) return 0;
-    if (call->nr==SYS_waitid) {
+static int selected(struct md_debugger *d,pid_t owner,const struct seccomp_data *call,struct inferior *p) {
+    if (!p->number) return 0;
+    int id=call->nr==SYS_waitid;
+    pid_t wanted=(pid_t)call->args[id];
+    if (id) {
         if (call->args[0]==P_ALL) return 1;
-        if (call->args[0]==P_PID) return call->args[1]==(unsigned)pid;
-        return call->args[0]==P_PGID && (call->args[1] ? visible(d,owner,p->group)==(pid_t)call->args[1] : p->group==getpgid(owner));
+        if (call->args[0]==P_PID) return wanted==p->number;
+        if (call->args[0]!=P_PGID || wanted<0) return 0;
+    } else {
+        if (wanted==-1 || wanted>0) return wanted==-1 || wanted==p->number;
+        if (wanted==INT32_MIN) return 0;
+        wanted=-wanted;
     }
-    pid_t wanted=(pid_t)call->args[0];
-    return wanted==-1 || wanted==pid || (!wanted && p->group==getpgid(owner))
-        || (wanted < -1 && (int64_t)visible(d,owner,p->group)==-(int64_t)wanted);
+    /* setpgid and setsid can change a live inferior's group after attach.
+     * A queued terminal event must never look up a potentially reused PID. */
+    if (!p->terminal) {
+        pid_t group=getpgid(p->pid);
+        if (group>0) p->group=group;
+    }
+    return p->group>0 && (wanted ? visible(d,owner,p->group)==wanted : p->group==getpgid(owner));
 }
 static unsigned wait_options(const struct seccomp_data *call) {
     return (unsigned)call->args[call->nr==SYS_waitid ? 3 : 2];
@@ -433,10 +442,8 @@ int md_debugger_syscall_observed(struct md_debugger *d,pid_t pid,const struct pt
     p->syscall=*info;
     return stopped;
 }
-void md_debugger_exit(struct md_debugger *d, pid_t pid, int status) {
-    if (!md_debugger_active(d)) return;
+void md_debugger_exit(struct md_debugger *d, pid_t pid, int status, pid_t parent) {
     struct inferior *ending=find(d,pid);
-    pid_t parent=d->host.parent(pid);
     /* A subreaper can adopt a live inferior after attachment or exec. Only
      * a leader has a native parent wait result. Once published, a separate
      * tracer exit remains owned by the tracer even if the zombie is adopted. */

@@ -104,13 +104,19 @@ int md_resource_order_start(struct md_resource_order *op) {
     atomic_store_explicit(&op->state,MD_RESOURCE_ORDER_RUNNING,memory_order_release);
     return 0;
 }
+/* A broker can still observe the last turn while its owner unlinks it.
+ * Keep state atomic even on the transition back to idle. */
+static void reset_order(struct md_resource_order *op) {
+    op->queue=NULL; op->previous=NULL; op->next=NULL; op->wakeup=NULL;
+    atomic_store_explicit(&op->state,MD_RESOURCE_ORDER_IDLE,memory_order_release);
+}
 static int retire(struct md_resource_order *op) {
     struct md_resource_queue *q=op->queue;
     struct md_resource_wakeup *owner=op->wakeup, *next=NULL;
     int first=q->first==op;
     if (op->previous) op->previous->next=op->next; else q->first=op->next;
     if (op->next) op->next->previous=op->previous; else q->last=op->previous;
-    *op=(struct md_resource_order){0};
+    reset_order(op);
     if (first) next=ready_head(q);
     pthread_mutex_unlock(&q->lock);
     int error=md_resource_wakeup_signal(next);
@@ -122,10 +128,11 @@ int md_resource_order_move(struct md_resource_order *from,struct md_resource_ord
     if (to->queue || md_resource_order_state(to)!=MD_RESOURCE_ORDER_IDLE || to->wakeup || to->previous || to->next) return -EBUSY;
     struct md_resource_queue *q=from->queue;
     pthread_mutex_lock(&q->lock);
-    *to=*from;
+    to->queue=q; to->previous=from->previous; to->next=from->next; to->wakeup=from->wakeup;
     if (to->previous) to->previous->next=to; else q->first=to;
     if (to->next) to->next->previous=to; else q->last=to;
-    *from=(struct md_resource_order){0};
+    atomic_store_explicit(&to->state,md_resource_order_state(from),memory_order_release);
+    reset_order(from);
     pthread_mutex_unlock(&q->lock); return 0;
 }
 int md_resource_order_cancel(struct md_resource_order *op) {

@@ -38,18 +38,21 @@ done
 '''
 
 
-def parse_snapshot(output):
+def parse_snapshot(output, *, batteries=None):
     policies = {}
     for line in output.splitlines():
         name, field, value = line.split('\t', 2)
         if name.startswith('battery:'):
+            if batteries is not None:
+                batteries.setdefault(name.removeprefix('battery:'), {})[field] = (
+                    None if value == '-' else value.strip())
             continue
         policy = policies.setdefault(name, {})
         if value == '-':
             policy[field] = None
         elif field == 'stats/time_in_state':
             frequency, ticks = map(int, value.split())
-            if frequency <= 0 or ticks < 0:
+            if not 0 < frequency < 2**64 or not 0 <= ticks < 2**64:
                 raise ValueError('invalid time_in_state counter')
             counters = policy.setdefault(field, {})
             if str(frequency) in counters:
@@ -68,14 +71,10 @@ def snapshot(run_shell):
     result = {'startedUnixNs': time.time_ns()}
     try:
         output = run_shell(SNAPSHOT_COMMAND)
-        result['policies'] = parse_snapshot(output)
+        batteries = {}
+        result['policies'] = parse_snapshot(output, batteries=batteries)
+        result['batteries'] = batteries
         result['status'] = 'available' if result['policies'] else 'unavailable'
-        result['batteries'] = {}
-        for line in output.splitlines():
-            name, field, value = line.split('\t', 2)
-            if name.startswith('battery:'):
-                result['batteries'].setdefault(name.removeprefix('battery:'), {})[field] = (
-                    None if value == '-' else value.strip())
     except Exception as error:
         result.update(status='unavailable', error=str(error), policies={})
     result['finishedUnixNs'] = time.time_ns()
@@ -91,7 +90,10 @@ def policy_intervals(before, after):
         if not start or not end or start.get('related_cpus') != end.get('related_cpus'):
             row['reason'] = 'policy disappeared or CPU membership changed'
             continue
-        row['relatedCpus'] = start.get('related_cpus')
+        if not start.get('related_cpus'):
+            row['reason'] = 'CPU membership unavailable'
+            continue
+        row['relatedCpus'] = start['related_cpus']
         limits = ('scaling_min_freq', 'scaling_max_freq')
         row['endpointLimitsDiffer'] = (any(start[field] != end[field] for field in limits)
                                       if all(start.get(field) and end.get(field) for field in limits)

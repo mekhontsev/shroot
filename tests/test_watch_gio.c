@@ -14,10 +14,10 @@ static void changed(GFileMonitor *monitor, GFile *file, GFile *other,
         G_FILE_MONITOR_EVENT_RENAMED, G_FILE_MONITOR_EVENT_DELETED};
     const char *names[] = {"payload", "payload", "renamed"};
     char *name = g_file_get_basename(file);
-    CHECK(seen < G_N_ELEMENTS(expected) && event == expected[seen] && !strcmp(name, names[seen]));
+    CHECK(seen < G_N_ELEMENTS(expected) && event == expected[seen] && name && !strcmp(name, names[seen]));
     g_free(name);
     if (event == G_FILE_MONITOR_EVENT_RENAMED) {
-        CHECK(other); name = g_file_get_basename(other); CHECK(!strcmp(name, "renamed")); g_free(name);
+        CHECK(other); name = g_file_get_basename(other); CHECK(name && !strcmp(name, "renamed")); g_free(name);
     }
     if (++seen == G_N_ELEMENTS(expected)) g_main_loop_quit(loop);
 }

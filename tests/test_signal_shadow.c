@@ -1049,14 +1049,22 @@ static void reset_query(void) {
     assert(!pthread_join(thread, NULL));
 }
 static void action_normalization(void) {
+    /* Probe with an unwrapped disposition. Kernels predating SA_UNSUPPORTED
+     * round-trip unknown bits; newer kernels clear them, including the probe. */
+    const unsigned unsupported=0x400U, unknown=0x20000000U;
+    struct md_kernel_action probe={.handler=(uintptr_t)SIG_IGN,.flags=unsupported},saved,returned;
+    assert(!syscall(SYS_rt_sigaction,SIGUSR2,&probe,&saved,8));
+    assert(!syscall(SYS_rt_sigaction,SIGUSR2,&saved,&returned,8));
+    assert(returned.handler==probe.handler && (!returned.flags || returned.flags==unsupported));
+    unsigned expected=SA_RESTART|(returned.flags ? unsupported|unknown : 0);
     for (unsigned i = 0; i < 2; ++i) {
         int signal = i ? SIGSYS : SIGUSR1;
         struct md_kernel_action requested = {.handler = (uintptr_t)action_a,
-            .flags = SA_RESTART | 0x400U | 0x20000000U, .mask = UINT64_MAX};
+            .flags = SA_RESTART | unsupported | unknown, .mask = UINT64_MAX};
         struct md_kernel_action observed;
         assert(!syscall(SYS_rt_sigaction, signal, &requested, NULL, 8));
         assert(!syscall(SYS_rt_sigaction, signal, NULL, &observed, 8));
-        assert(observed.handler == requested.handler && observed.flags == SA_RESTART
+        assert(observed.handler == requested.handler && observed.flags == expected
             && observed.mask == md_signal_blockable_mask());
     }
 }

@@ -27,7 +27,7 @@ struct filter_install {
 struct guest_notification {
     struct md_task_call call;
     struct md_task_inbox inbox;
-    enum { NOTIFY_WAIT, NOTIFY_ADMIT, NOTIFY_IMPORT, NOTIFY_LENDING, NOTIFY_HELD, NOTIFY_REARM } stage;
+    enum { NOTIFY_WAIT, NOTIFY_ADMIT, NOTIFY_IMPORT, NOTIFY_PUBLISH, NOTIFY_LENDING, NOTIFY_HELD, NOTIFY_REARM } stage;
     int check_transfer,publication_error;
     struct seccomp_notif_resp returned;
     int returned_reply,returned_status;
@@ -36,7 +36,8 @@ struct guest_notification {
     struct md_seccomp_notification *message;
     struct seccomp_data original;
     siginfo_t host_signal;
-    int checkpoint_suspended,continuing_native,promoting;
+    enum { NOTIFY_PENDING, NOTIFY_NATIVE, NOTIFY_FD } continuation;
+    int checkpoint_suspended,promoting;
 };
 struct ptrace_syscall_info;
 
@@ -64,6 +65,8 @@ int guest_notification_kernel(struct thread *t,const struct seccomp_notif *q);
 int guest_notification_event(struct thread *t,int status);
 int guest_notification_borrow(struct thread *,struct task_action *);
 int guest_notification_parked(const struct thread *);
+int guest_notification_native_wait(const struct thread *);
+void guest_notification_continue_native(struct thread *);
 void guest_notification_return(struct thread *,struct task_action *);
 unsigned long guest_notification_route(struct thread *t,const struct seccomp_data *call);
 uint32_t host_policy_interception(const struct seccomp_data *call);

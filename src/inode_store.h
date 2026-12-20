@@ -85,6 +85,8 @@ int md_inode_store_seal(struct md_inode_store *);
  * and immutable image sealing. Persistent stores deny new write authority but
  * do not revoke writable native OFDs/mappings. Negative errno on unavailable IO. */
 int md_inode_store_readonly(struct md_inode_store *);
+/* Check an unclassified descriptor and its superblock in one read scope. */
+int md_inode_store_fd_readonly(struct md_inode_store *,int fd);
 /* Read another retained projection's policy through this catalogue connection,
  * without opening a writer for it. Foreign catalogues return EXDEV. */
 int md_inode_store_scope_readonly(struct md_inode_store *, const struct md_inode_lifetime *);
@@ -160,7 +162,8 @@ int md_inode_temporary(struct md_inode_store *);
 /* Stable store-local identity. Retained objects outlive names and open FDs. */
 int md_inode_object_id(struct md_inode_store *, int fd, char out[33]);
 int md_inode_open_object(struct md_inode_store *, const char *id, int flags);
-int md_inode_landlock_fd(struct md_inode_store *,int fd,int flags);
+/* Authorize a sealed catalogue substitution on its retained source. */
+int md_inode_snapshot_access(struct md_inode_store *,int fd,int flags);
 /* Stable physical name of an already opened backing object. The store and its
  * source leases must outlive use; guest unlink/rename/copy-up cannot retarget it.
  * EXDEV means the descriptor has no leased backing name in this store.

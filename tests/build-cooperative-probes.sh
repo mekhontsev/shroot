@@ -1,25 +1,14 @@
 #!/usr/bin/env sh
-# Refresh only workload binaries against an existing isolated musl sysroot.
+# Link the workload to an existing Alpine ARM64 SDK, including its Linux headers.
 set -eu
-test "$#" = 1
+[ "$#" = 2 ] || { echo "usage: $0 STOCK_SYSROOT OUTPUT" >&2; exit 2; }
 scripts=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
-out=$(CDPATH= cd -- "$1" && pwd)
-cc=${CC:-clang}
-builtins=${COMPILER_BUILTINS:-$("$cc" --rtlib=compiler-rt --print-libgcc-file-name)}
-test -f "$builtins"
-test -f "$out/sysroot/lib/libc.so"
-for kind in static dynamic; do
-    flags=-static
-    crt=crt1.o
-    if [ "$kind" = dynamic ]; then
-        flags='-pie -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1'
-        crt=Scrt1.o
-    fi
-    "$cc" --target=aarch64-linux-musl --sysroot="$out/sysroot" \
-        -isystem "$out/sysroot/include" -idirafter "${PREFIX:-/usr}/include" \
-        -idirafter "${PREFIX:-/usr}/include/aarch64-linux-android" \
-        -fuse-ld=lld -O2 -g -Wall -Wextra -Werror -nostdlib $flags \
-        "$out/sysroot/lib/$crt" "$out/sysroot/lib/crti.o" \
-        "$scripts/test_cooperative_libc.c" -L"$out/sysroot/lib" -lc "$builtins" \
-        "$out/sysroot/lib/crtn.o" -o "$out/probe-$kind"
-done
+. "$scripts/guest-compiler.sh"
+guest_sdk musl "$1"
+guest_builtins
+mkdir -p "$2/lib"
+out=$(CDPATH= cd -- "$2" && pwd)
+guest_cc -g -fPIE -static "$crt/crt1.o" "$crt/crti.o" "$scripts/test_cooperative_libc.c" \
+    "$crt/libc.a" "$builtins" "$crt/crtn.o" -o "$out/probe-static"
+guest_pie -g "$scripts/test_cooperative_libc.c" "$builtins" -o "$out/probe-dynamic"
+cp -L "$libc" "$out$interpreter"

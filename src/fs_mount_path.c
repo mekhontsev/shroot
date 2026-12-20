@@ -73,13 +73,13 @@ int md_view_task_path(struct md_filesystem *fs, int fd, const char *name, const 
     if (resolve&(RESOLVE_BENEATH|RESOLVE_IN_ROOT|RESOLVE_NO_XDEV)) return -EXDEV;
     if (resolve&(RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)) return -ENOTSUP;
     int n=snprintf(boundary->path,boundary->capacity,"%s/%s%s",path,name,tail);
-    return n<0 || (size_t)n>=boundary->capacity ? -ENAMETOOLONG : -EREMOTE;
+    return n<0 || (size_t)n>=boundary->capacity ? -ENAMETOOLONG : MD_FS_HOST_PATH;
 }
 /* Points retain logical identity within one provider snapshot. Only boundary
  * crossing and result publication materialize descriptors. No snapshot or
  * storage lock survives the walk, client copying, or entry to another store. */
 struct path_point {
-    int fd, logical, metadata_captured;
+    int fd, logical, metadata_captured, private_path;
     struct stat identity;
     struct mdi_node node;
 };
@@ -280,7 +280,9 @@ static int component(struct path_walk *w,struct md_mount_namespace *view,
             return -ENOTDIR;
         fd=openat(current->fd,name,flags);
     }
-    return point_native(next,fd<0 ? -errno : fd);
+    r=point_native(next,fd<0 ? -errno : fd);
+    if (!r) next->private_path=1;
+    return r;
 }
 static int enter(struct md_mount_namespace *view,
         struct path_point *p,struct md_view_mount **mount,uint64_t resolve) {
@@ -304,6 +306,7 @@ int md_view_location_mountpoint(struct md_view_location *location) {
     location->fd=-1;
     if (!error) error=enter(location->view,&point,&location->mount,0);
     location->fd=point.fd;
+    location->private_path=0;
     location->captured_metadata=point.identity;
     location->metadata_captured=point.metadata_captured;
     return error;
@@ -453,7 +456,7 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
             r = component(&walk,view,mount,&current,name,todo,0,&next);
             int placement=last && (resolve&MD_VIEW_MOUNT_TARGET);
             int devices=last && (resolve&MD_VIEW_PROVIDER_SOURCE) && boundary && boundary->native_directory;
-            if (r==-EREMOTE && view && (view->tree || placement || devices)) {
+            if (r==MD_FS_HOST_PATH && view && (view->tree || placement || devices)) {
                 /* An explicit mount covers the initial filesystem's implicit
                  * proc/dev provider. Resolve only its covered dentry here;
                  * an ordinary root bind must retain the provider fallback. */
@@ -472,10 +475,10 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
             /* Entering an admitted native mount root is not an escape or a
              * magic-link traversal. Delegating an unresolved suffix would be;
              * retain the stricter failure until its walker owns that scope. */
-            if (r==-EREMOTE && ((resolve&RESOLVE_NO_XDEV)
+            if (r==MD_FS_HOST_PATH && ((resolve&RESOLVE_NO_XDEV)
                     || ((!boundary || (!boundary->mount_root && !boundary->native_directory))
                         && (resolve&(RESOLVE_IN_ROOT|RESOLVE_BENEATH))))) r=-EXDEV;
-            if (r==-EREMOTE && md_view_nosymfollow(mount)) r=-EOPNOTSUPP;
+            if (r==MD_FS_HOST_PATH && md_view_nosymfollow(mount)) r=-EOPNOTSUPP;
         }
         else {
             if (mount && mount->backing==MD_MOUNT_PROC) {
@@ -495,7 +498,7 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
                 int native=!mount || (mount->backing==MD_MOUNT_NATIVE && !mount->provider);
                 r=native && (resolve&MD_VIEW_TASK_PATH)
                     ? md_view_task_path(fs,current.fd,name,todo,resolve,0) : 0;
-                if (r==-EREMOTE && md_view_nosymfollow(mount)) r=-EOPNOTSUPP;
+                if (r==MD_FS_HOST_PATH && md_view_nosymfollow(mount)) r=-EOPNOTSUPP;
                 int plain=plain_native(mount);
                 if (!r && plain && !strcmp(name,".") && (!last || (observer && observer->native))) {
                     /* "." searches the directory but does not select a new
@@ -626,6 +629,7 @@ component_complete:
                 out->parent=current.fd; current.fd=-1; out->fd=next.fd; next.fd=-1;
                 out->view=view; out->mount=next_mount; strcpy(out->name,name);
                 out->captured_metadata=next.identity; out->metadata_captured=next.metadata_captured;
+                out->private_path=next.private_path;
             }
             point_close(&next); break;
         }

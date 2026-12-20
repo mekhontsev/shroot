@@ -5,6 +5,7 @@
 #include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/eventfd.h>
@@ -27,9 +28,11 @@ static inline void md_test_prepare_libc_descriptors(void) {
     assert(!pthread_mutex_unlock(&mutex) && !pthread_mutex_destroy(&mutex));
 }
 
-/* A containing runtime may retain its per-table socket on first SCM_RIGHTS
- * receipt. Initialize that transport before measuring a component's FD balance. */
+/* A host may install a single right directly but still need the table
+ * channel for an exact O_PATH|O_NOFOLLOW pin on a non-directory. */
 static inline void md_test_prepare_fd_transfer(void) {
+    int pin=openat(AT_FDCWD,"/dev/null",O_PATH|O_NOFOLLOW|O_CLOEXEC);
+    assert(pin>=0 && !close(pin));
     int fd=eventfd(0,EFD_CLOEXEC);
     assert(fd>=0 && md_fs_rights_transferable(&fd,1)==MD_RIGHTS_TRANSFERABLE && !close(fd));
 }

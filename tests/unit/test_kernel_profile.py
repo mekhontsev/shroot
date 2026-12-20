@@ -94,6 +94,23 @@ class KernelProfileTest(unittest.TestCase):
                 KernelProfile('linux-5.10').prepare(Mock(return_value=evidence(
                     'linux-5.10', addfdFlagMask=mask)), '/supervisor')
 
+    def test_payload_mask_checked_on_each_launch(self):
+        profile = KernelProfile('linux-5.10')
+        supervised = evidence('linux-5.10')
+        standalone = evidence('linux-5.10', addfdFlagMask=0)
+        profile.prepare(Mock(return_value=supervised), '/supervisor')
+        for output in (standalone, supervised + standalone):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                profile.observe(output, required=True)
+        self.assertEqual([], profile.evidence['launches'])
+        profile.observe(supervised, required=True)
+        component = KernelProfile('linux-5.10', standalone=True)
+        component.observe(standalone, required=True)
+        with self.assertRaises(AssertionError):
+            component.observe(supervised, required=True)
+        with self.assertRaises(AssertionError):
+            KernelProfile('linux-5.15').observe(evidence(addfdFlagMask=2), required=True)
+
     def test_delivery_is_observed_not_inferred_from_profile(self):
         for name, route in (('linux-5.4', 'inbox'), ('linux-5.10', 'split')):
             profile = KernelProfile(name)

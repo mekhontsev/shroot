@@ -10,7 +10,6 @@
 struct md_ipc_credentials;
 struct ucred;
 struct sockaddr_un;
-#define MD_IPC_PEER_PREFIX "md-guest-peer-"
 struct md_ipc_claim {
     pid_t native;
     int pidfd;
@@ -22,9 +21,9 @@ struct md_ipc_claim {
  * identity authorizes the claim, independently of the subject's credentials. */
 int md_ipc_credentials_claim(const struct md_identity *, const struct md_pid_identity *,
     pid_t peer, const struct ucred *, struct md_ipc_claim *);
-/* Immutable application ancillary format, selected at socketpair/connect from
- * runtime-owner declarations, never from application bytes or a received FD.
- * NATIVE is also the explicit agreement when either endpoint offers none. */
+/* An adapted link's format comes from its creation-time declarations.
+ * NATIVE is still a guest agreement (private identity tokens are possible);
+ * a link exported to a native process has no agreement at all. */
 enum md_ipc_ancillary_transport { MD_IPC_TRANSPORT_NATIVE, MD_IPC_TRANSPORT_ORIGINS_V1 };
 /* Connection association, not protocol negotiation or proof that a peer is
  * alive. Opposite sides share a link, including before accept is published.
@@ -49,6 +48,11 @@ int md_ipc_credentials_bind(struct md_ipc_credentials *, int socket, struct md_i
 struct md_ipc_socket_key { uint64_t cookie; int type; };
 int md_ipc_socket_cookie(int socket,uint64_t *);
 int md_ipc_socket_identify(int socket,struct md_ipc_socket_key *);
+int md_ipc_carrier_cookie(int socket,uint64_t *);
+/* Classify a retained descriptor once. Only mixed-format incoming rights
+ * need packet inspection. A candidate is not an authenticated message. */
+enum md_ipc_right { MD_IPC_RIGHT_OTHER, MD_IPC_RIGHT_SOCKET, MD_IPC_RIGHT_PACKET };
+int md_ipc_right_classify(int fd,int inspect);
 /* Both cookies come from the same successful AF_UNIX creation, under
  * its table turn, or from the worker's retained socket descriptions. */
 int md_ipc_credentials_pair(struct md_ipc_credentials *,const struct md_identity *,
@@ -59,12 +63,17 @@ int md_ipc_credentials_bind_key(struct md_ipc_credentials *,const struct md_ipc_
  * connected peer. A pathname anchor names the exact bound inode. */
 int md_ipc_credentials_destination(struct md_ipc_credentials *,const struct sockaddr_un *,
     socklen_t,int anchor,struct md_ipc_binding *);
+/* The vector owner passes only private packet candidates to MESSAGE_READ. */
 int md_ipc_credentials_message(struct md_ipc_credentials *,const struct md_ipc_binding *,
     const struct md_identity *,const struct md_pid_identity *,const struct md_fs_request *,struct md_fs_result *);
 /* Crossing an unadapted boundary latches actual UNIX socket cookies native-only.
- * Already adapted connections/listeners fail EXDEV before any send. A failed
+ * Only outbound rights can commit a not-yet-bound pair to native IO. The first
+ * binding on either side bars export, even after the queue drains. A failed
  * or cancelled send cannot undo exposure. No descriptors are retained. */
-int md_ipc_credentials_native(struct md_ipc_credentials *, const int *fds, unsigned count);
+int md_ipc_credentials_import(struct md_ipc_credentials *, const int *fds, unsigned count);
+/* Captured Unix sockets already classified during mixed-message decoding. */
+int md_ipc_credentials_import_keys(struct md_ipc_credentials *,const uint64_t *cookies,unsigned count);
+int md_ipc_credentials_export(struct md_ipc_credentials *, const int *fds, unsigned count);
 /* Capture before forking the initial guest. It retains these sockets until
  * admission completes; known runtime agreements survive internal exec/launch.
  * Unknown inherited sockets can never acquire an adapted protocol later. */
@@ -79,7 +88,7 @@ int md_ipc_binding_same_scope(const struct md_ipc_binding *, const struct md_ipc
 void md_ipc_binding_release(struct md_ipc_binding *);
 enum md_ipc_operation {
     MD_IPC_LISTEN_BEGIN = 1, MD_IPC_LISTEN_END, MD_IPC_CONNECT_BEGIN,
-    MD_IPC_CONNECT_END, MD_IPC_ACCEPT, MD_IPC_PAIR, MD_IPC_NAME,
+    MD_IPC_CONNECT_END, MD_IPC_ACCEPT, MD_IPC_PAIR,
     MD_IPC_MESSAGE_CREATE, MD_IPC_MESSAGE_READ, MD_IPC_MESSAGE_SENDER, MD_IPC_BIND
 };
 /* Offer applies only to new listeners/connections/pairs; opening another owner
@@ -95,7 +104,9 @@ int md_ipc_credentials_dispatch(struct md_ipc_credentials *);
  * tree. Record its private kernel endpoint once; lookup survives namespace
  * changes, unlink and socket activation without retaining a socket FD. */
 int md_ipc_socket_path_publish(struct md_ipc_credentials *,const char *endpoint,const char *path);
-int md_ipc_socket_path(struct md_ipc_credentials *,const char *endpoint,char *,size_t);
+/* A private peer maps to the empty string (unnamed), not an abstract
+ * address containing one NUL. Unregistered names return -ENOENT. */
+int md_ipc_visible_name(struct md_ipc_credentials *,const char *endpoint,char *,size_t);
 void md_ipc_credentials_execute(struct md_ipc_credentials *, const struct md_identity *, const struct md_pid_identity *,
     const struct md_fs_request *, struct md_fs_result *, const struct md_fs_output *);
 #endif

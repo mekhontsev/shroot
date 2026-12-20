@@ -27,8 +27,11 @@
 #include "signal_actions.h"
 #include "signal_delivery.h"
 #include "signal_pending.h"
+#include "signal_view.h"
 #include "supervisor_actors.h"
 #include "supervisor_debug.h"
+#include "fd_mutation.h"
+#include "supervisor_descriptors.h"
 #include "supervisor_domain.h"
 #include "supervisor_execution.h"
 #include "supervisor_fs.h"
@@ -52,6 +55,7 @@
 #include "task_helper.h"
 #include "task_pending.h"
 #include "task_quiesce.h"
+#include "task_status.h"
 #include "task_stop.h"
 
 static int guest_policy_boundary(const struct thread *t,const struct seccomp_data *call);
@@ -319,15 +323,23 @@ const struct seccomp_data *guest_trace_drain_exit(struct thread *t) {
     return &t->seccomp.trace.call;
 }
 
-void guest_notification_discard(struct thread *t) {
-    struct guest_notification *n=t->seccomp.notification;
-    if (!n) return;
+static void guest_notification_release(struct guest_notification *n) {
     if (n->stage==NOTIFY_IMPORT) md_task_inbox_dispose(&n->inbox);
     if (n->stage==NOTIFY_REARM) md_seccomp_notification_rearm(n->message,n->inbox.result,0);
     md_seccomp_notification_release(n->message);
     md_seccomp_notify_release(n->queue);
+    free(n);
+}
+
+void guest_notification_discard(struct thread *t) {
+    struct guest_notification *n=t->seccomp.notification;
+    if (!n) return;
+    t->seccomp.notification=NULL;
     if (n->checkpoint_suspended) md_task_checkpoint_restore(&checkpoints,t->pid);
-    free(n); t->seccomp.notification=NULL;
+    /* A shared-table peer can survive the target. Keep the table turn and
+     * the notification until the publisher's final receipt is known. */
+    if (n->stage==NOTIFY_PUBLISH) CHECK(!md_task_helper_detach(helpers,t->pid));
+    else guest_notification_release(n);
 }
 
 static void guest_notification_wake_checked(void *wait,int descriptor,uint64_t id,int fd) {
@@ -430,7 +442,7 @@ int guest_notification_kernel(struct thread *t,const struct seccomp_notif *q) {
     /* A listener may itself be waiting for this task's debugger stop. The
      * borrowed carrier reaches its wait without going through resume(). */
     if (!task_wait_rearm(t)) return 1;
-    if (n->continuing_native) {
+    if (n->continuation) {
         struct seccomp_notif_resp reply={.id=q->id,.flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE};
         if (!ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply) || errno==ENOENT) return 1;
         /* Without CONTINUE, only an admitted gettid can use the caller's
@@ -465,13 +477,21 @@ int guest_notification_parked(const struct thread *t) {
     const struct guest_notification *n=t->seccomp.notification;
     /* A reply can release this private wait, but the carrier cannot run
      * guest code until its syscall exit is dispatched by the supervisor. */
-    return t->phase==GUEST_NOTIFICATION && n && n->message && !n->continuing_native
+    return t->phase==GUEST_NOTIFICATION && n && n->message && !n->continuation
         && n->stage==NOTIFY_WAIT;
+}
+
+int guest_notification_native_wait(const struct thread *t) {
+    /* CONTINUE consumed the listener reply. The actual syscall can block
+     * until a peer obtains one of our FDs. Its exit is still traced. */
+    const struct guest_notification *n=t->seccomp.notification;
+    return t->phase==GUEST_NOTIFICATION && n && n->continuation==NOTIFY_NATIVE
+        && n->call.effect==MD_EFFECT_UNCERTAIN;
 }
 
 int guest_notification_borrow(struct thread *t,struct task_action *owner) {
     struct guest_notification *n=t->seccomp.notification;
-    if (!n || !n->message || n->continuing_native) return 0;
+    if (!n || !n->message || n->continuation) return 0;
     if (n->borrower==owner) return n->stage==NOTIFY_HELD;
     if (n->stage!=NOTIFY_WAIT) return 0;
     int error=md_seccomp_notification_lend(n->message);
@@ -509,10 +529,32 @@ static void notification_admit(struct thread *t,long result) {
     notification_rearm(t);
 }
 
+static void notification_published(void *context,struct md_task_helper_result result) {
+    struct guest_notification *n=context;
+    struct thread *t=find_thread(n->call.actor);
+    n->inbox.result=(int)result.value;
+    if (!t || t->seccomp.notification!=n) {
+        n->stage=NOTIFY_REARM;
+        guest_notification_release(n);
+        return;
+    }
+    t->kernel_stopped=1;
+    int error=md_task_checkpoint_suspend(&checkpoints,t->pid);
+    if (error) {
+        CHECK(error==-ESRCH);
+        n->stage=NOTIFY_REARM;
+        t->resume_lost=1;
+        return;
+    }
+    n->checkpoint_suspended=1;
+    notification_rearm(t);
+}
+
 static int guest_notification_transfer(struct thread *t,int status) {
     struct guest_notification *n=t->seccomp.notification;
     struct seccomp_notif_addfd add;
-    if (n->stage==NOTIFY_REARM || n->stage==NOTIFY_HELD || n->stage==NOTIFY_ADMIT) return 0;
+    if (n->continuation || n->stage==NOTIFY_REARM || n->stage==NOTIFY_HELD
+            || n->stage==NOTIFY_ADMIT || n->stage==NOTIFY_PUBLISH) return 0;
     unsigned selectors; int number;
     int admit=n->stage==NOTIFY_WAIT && n->check_transfer
         && md_seccomp_notification_admission(n->message,&selectors,&number);
@@ -535,7 +577,24 @@ static int guest_notification_transfer(struct thread *t,int status) {
         if (n->stage==NOTIFY_WAIT) {
             n->stage=NOTIFY_IMPORT;
             ready=md_task_inbox_begin(&n->inbox,t->tgid,t->memory,t->resources.files,&add,&n->call);
-        } else ready=md_task_inbox_advance(&n->inbox,&n->call);
+        } else {
+            ready=md_task_inbox_advance(&n->inbox,&n->call);
+            if (ready==MD_TASK_INBOX_LAST_SLOT) {
+                struct user_pt_regs saved;
+                if (!registers(t->pid,&saved)) return 1;
+                const struct seccomp_notif_addfd *request=&n->inbox.request;
+                /* The collected call is parked at its exit. The publisher
+                 * owns normal checkpoint decoding until it returns this task. */
+                CHECK(n->checkpoint_suspended);
+                md_task_checkpoint_restore(&checkpoints,t->pid);
+                n->checkpoint_suspended=0;
+                n->stage=NOTIFY_PUBLISH;
+                int error=fd_publish_slot(t,&saved,request->srcfd,request->newfd_flags,
+                    notification_published,n);
+                if (error) notification_published(n,(struct md_task_helper_result){.value=error});
+                return 1;
+            }
+        }
     }
     if (ready>0) notification_rearm(t);
     else if (ready<0) { CHECK(ready==-ESRCH); t->resume_lost=1; }
@@ -568,7 +627,7 @@ int guest_notification_event(struct thread *t,int status) {
     int replied=n->message && n->stage!=NOTIFY_REARM
         ? md_seccomp_notification_result(n->message,&response) : 0;
     int continuing=replied>0 && (response.flags&SECCOMP_USER_NOTIF_FLAG_CONTINUE);
-    if (replied>0 && (!continuing || n->continuing_native)) CHECK(!md_task_call_retire_entry(&n->call));
+    if (replied>0 && (!continuing || n->continuation)) CHECK(!md_task_call_retire_entry(&n->call));
     else if (continuing && !n->host_signal.si_signo)
         CHECK(!md_task_call_preserve_admission(&n->call,&n->original));
     int ready=md_task_call_event(&n->call,status);
@@ -589,27 +648,41 @@ int guest_notification_event(struct thread *t,int status) {
     }
     return notification_returned(t,replied,response);
 }
+void guest_notification_continue_native(struct thread *t) {
+    struct guest_notification *n=t->seccomp.notification;
+    struct md_task_call_arguments args={.number=n->original.nr,.flags=MD_TASK_CALL_INTERRUPTIBLE};
+    memcpy(args.value,n->original.args,sizeof(args.value));
+    args.value[0]=t->execution.registers.regs[0];
+    /* Restoring the original entry after CONTINUE may have consumed
+     * the interrupt as well. This call can now block in the kernel. */
+    if (!task_wait_rearm(t)) return;
+    int error=md_task_call_again(&n->call,&args);
+    if (!error) error=md_task_call_retire_entry(&n->call);
+    if (error) { CHECK(error==-ESRCH); t->resume_lost=1; }
+    else t->kernel_stopped=0;
+}
 static int notification_returned(struct thread *t,int replied,struct seccomp_notif_resp response) {
     struct guest_notification *n=t->seccomp.notification;
     int continuing=replied>0 && (response.flags&SECCOMP_USER_NOTIF_FLAG_CONTINUE);
-    if (continuing && !n->continuing_native && !n->host_signal.si_signo
-            && guest_notification_route(t,&t->execution.request)==MD_INTERCEPT_NATIVE) {
-        struct md_task_call_arguments args={.number=n->original.nr,.flags=MD_TASK_CALL_INTERRUPTIBLE};
-        memcpy(args.value,n->original.args,sizeof(args.value));
-        args.value[0]=t->execution.registers.regs[0];
-        /* Restoring the original entry after CONTINUE may have consumed
-         * the interrupt as well. This call can now block in the kernel. */
-        if (!task_wait_rearm(t)) return 1;
-        n->continuing_native=1;
-        int error=md_task_call_again(&n->call,&args);
-        if (!error) error=md_task_call_retire_entry(&n->call);
-        if (error) { CHECK(error==-ESRCH); t->resume_lost=1; }
-        else t->kernel_stopped=0;
-        return 1;
+    if (continuing && !n->continuation && !n->host_signal.si_signo) {
+        unsigned long route=guest_notification_route(t,&t->execution.request);
+        if (route==MD_INTERCEPT_NATIVE) {
+            n->continuation=NOTIFY_NATIVE;
+            guest_notification_continue_native(t); return 1;
+        }
+        /* Retain the original admission through the file-table turn. The
+         * wait is no longer lendable, even while the turn is queued. */
+        if (route==MD_INTERCEPT_FD && t->resources.files &&
+                md_fd_flags_operation(n->original.nr,n->original.args[1])) {
+            n->continuation=NOTIFY_FD;
+            fd_begin(t,&t->execution.request,&t->execution.registers,route);
+            return 1;
+        }
     }
-    long result=n->continuing_native ? n->call.result
+    long result=n->continuation ? n->call.result
         : replied>0 ? response.error ? response.error : response.val : n->call.result;
-    int continued_native=n->continuing_native;
+    int continued_native=n->continuation;
+    if (n->continuation==NOTIFY_FD) fd_finish(t,result);
     if (continued_native) continuing=0;
     siginfo_t host_signal=n->host_signal;
     struct seccomp_data call=n->original;
@@ -769,8 +842,8 @@ int filter_revoke_entry(struct thread *t,const struct seccomp_data *call) {
 }
 
 int filter_entry_eligible(const struct thread *t) {
-    if (launch_original_entry) return 0;
-    if (!t->seccomp.guest_filter_count) return 1;
+    if (!entry_needs_policy(t)) return 1;
+    if (!machine_entry_admitted()) return 0;
     const struct md_svc_registry *registry=md_memory_svc(t->memory);
     return registry && md_seccomp_policy_entry_compatible(t->seccomp.policy,registry->image)
         && md_memory_snapshot_address(t->memory,md_seccomp_policy_identity(t->seccomp.policy));
@@ -994,27 +1067,44 @@ static void policy_admission_retain(struct thread *t,int pending) {
     t->seccomp.admission_policy_pending|=pending;
 }
 
+static int policy_native_sleeper(const struct thread *p) {
+    if (p->phase!=IDLE || !p->entered || p->kernel_stopped || p->listening
+            || p->interrupt_pending || (p->kernel_resume!=PTRACE_CONT && p->kernel_resume!=PTRACE_SYSCALL)
+            || !entry_fence_drained(p)) return 0;
+    /* A direct syscall has no adapter journal. INTERRUPT can restart it
+     * under the new filter. Leave its admission to kernel TSYNC; the group
+     * barrier already holds the next supervised event if the caller wakes.
+     * Observing syscall exit does not change this: a sleeping tracee has
+     * passed its entry stop and an interrupt would expose a false restart.
+     * A tracing stop or pending forced denial still needs old-policy capture.
+     * A missing observation cannot justify an interrupt. */
+    return md_task_sleep_unless_pending(p->pid,MD_SIGNAL_SYS_BIT);
+}
+
 static int policy_sync_begin(struct thread *t) {
     if (!(md_seccomp_filter_flags(t->execution.request.nr,t->execution.request.args[1])
             &SECCOMP_FILTER_FLAG_TSYNC)) return 0;
-    if (policy_installer==t) return policy_barrier_ready ? 0 : -EAGAIN;
-    if (policy_barrier || quiescence_busy(NULL) || md_task_helpers_group_busy(helpers,t->tgid)) return -EAGAIN;
-    policy_barrier=md_task_quiesce_new(quiesce_trace);
-    if (!policy_barrier) return -ENOMEM;
-    policy_installer=t; policy_barrier_ready=0;
+    if (policy_installer==t) return !policy_barrier_ready;
+    if (policy_barrier || quiescence_busy(NULL) || md_task_helpers_group_busy(helpers,t->tgid)) return 1;
+    struct md_task_quiesce *barrier=md_task_quiesce_new(quiesce_trace);
+    if (!barrier) return -ENOMEM;
     for (struct thread *p=threads;p;p=p->next) if (p->pid && p!=t && p->tgid==t->tgid) {
         /* These admitted waits cannot return to application code without an
          * owned syscall/checkpoint stop. Interrupting them would invalidate a
          * notification ID or replay a socket effect against the new policy.
          * Hold their next event instead of cancelling the native request. */
-        if ((p->seccomp.notification && !p->seccomp.notification->promoting)
-                || signal_control_parked(p) || p->phase==ADAPTER_NATIVE || p->phase==NATIVE_WAIT
-                || ((entry_native_journal(p) || p->entry.wait.complete || p->phase==SOCKET_WAITING)
+        if (task_exit_resumed(p) || (p->seccomp.notification && !p->seccomp.notification->promoting)
+                || signal_control_parked(p) || task_native_wait_admitted(p)
+                || ((entry_native_journal(p) || p->entry.wait_complete || p->phase==SOCKET_WAITING)
                     && entry_fence_drained(p))) continue;
-        CHECK(!quiesce_task_add(policy_barrier,p,0));
+        int state=policy_native_sleeper(p);
+        if (state>0) continue;
+        int error=state<0 ? state : quiesce_task_add(barrier,p,0);
+        if (error) { md_task_quiesce_destroy(barrier); return error; }
     }
+    policy_barrier=barrier; policy_installer=t; policy_barrier_ready=0;
     CHECK(!md_task_quiesce_stop(policy_barrier));
-    return -EAGAIN;
+    return 1;
 }
 
 void policy_sync_progress(void) {
@@ -1156,7 +1246,7 @@ void filter_install_progress(struct thread *t) {
         if (error) { filter_install_fail(t,error); return; }
     }
     error=policy_sync_begin(t);
-    if (error==-EAGAIN) { retry_wait(t,RETRY_FILTER); return; }
+    if (error>0) { retry_wait(t,RETRY_FILTER); return; }
     if (error) { filter_install_fail(t,error); return; }
     struct user_pt_regs call=t->execution.registers;
     call.regs[2]=install->capture.program;
@@ -1240,12 +1330,14 @@ int filter_observed(struct thread *t,const struct user_pt_regs *regs) {
     }
     int count=++t->seccomp.guest_filter_count;
     if (published) md_seccomp_policy_replace(&t->seccomp.policy,published);
-    if (flags&SECCOMP_FILTER_FLAG_TSYNC)
+    if (flags&SECCOMP_FILTER_FLAG_TSYNC) {
+        if (statistics) ++statistics->tsync_commits;
         for (struct thread *peer=threads;peer;peer=peer->next)
             if (peer->pid && peer!=t && peer->tgid==t->tgid) {
                 peer->seccomp.guest_filter_count=count;
                 if (published) md_seccomp_policy_replace(&peer->seccomp.policy,published);
             }
+    }
     if (published) md_seccomp_policy_release(published);
     SUPERVISOR_TRACE("PROBE installed-filter pid=%d instructions=%u\n",t->pid,length);
     if (filter_entry_map(t,regs,filter_install_resume)) return 1;

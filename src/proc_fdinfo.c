@@ -105,7 +105,8 @@ static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
             write_pid(out,prefix==4 ? "Pid:" : "NSpid:",pid,f->view,prefix==6);
         } else if (turn && !strncmp(line,"flags:",6)) {
             int marked=md_fd_mark_read(turn,f->number)==1;
-            if (!marked && !f->subject) { fputs(line,out); continue; }
+            unsigned add=md_fs_anchor_status_flags(f->origin);
+            if (!marked && !f->subject && !add) { fputs(line,out); continue; }
             /* Only CLOEXEC belongs to this particular slot. A pending
              * physical setter may not yet be visible in the kernel record. */
             char *end;
@@ -113,7 +114,12 @@ static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
             if (end==line+6 || (*end && *end!='\n') || flags>UINT_MAX) { error=-EPROTO; break; }
             if (marked) flags|=O_CLOEXEC;
             if (f->subject) cloexec=(int)(flags&O_CLOEXEC);
-            else fprintf(out,"flags:\t0%lo\n",flags);
+            else fprintf(out,"flags:\t0%lo\n",flags|add);
+        } else if (f->subject) {
+            /* Only the slot's CLOEXEC comes from this record. The mount
+             * and inode of a projected proc file need not describe its
+             * carrier. write_subject checks the exact OFD under the turn. */
+            continue;
         } else if (f->mount_id && !strncmp(line,"mnt_id:",7)) {
             uint64_t current;
             if (md_fdinfo_mount_value(line+7,&current)) { error=-ESTALE; break; }
@@ -121,15 +127,14 @@ static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
                 f->native_mount=current;
             if (current!=f->native_mount) { error=-ESTALE; break; }
             has_mount=1;
-            if (f->subject) continue;
             fprintf(out,"mnt_id:\t%" PRIu64 "\n",f->mount_id);
             if (turn) fprintf(out,"ino:\t%" PRIu64 "\n",f->inode);
         } else if (f->mount_id && !strncmp(line,"ino:",4)) {
             uint64_t current;
             if (sscanf(line+4,"%" SCNu64,&current)!=1 || current!=f->native_inode) { error=-ESTALE; break; }
             has_inode=1;
-            if (!turn && !f->subject) fprintf(out,"ino:\t%" PRIu64 "\n",f->inode);
-        } else if (!f->subject) fputs(line,out);
+            if (!turn) fprintf(out,"ino:\t%" PRIu64 "\n",f->inode);
+        } else fputs(line,out);
     }
     /* Native kernels without CONFIG_PID_NS omit NSpid. A logical proc mount
      * still exposes the namespace chain owned by the runtime. */
@@ -137,7 +142,7 @@ static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
     if (ferror(in)) error=errno ? -errno : -EIO;
     if (!error && has_mount && !has_inode && f->task) {
         f->ordered=1;
-        if (turn && !f->origin && !f->subject) {
+        if (turn && !f->origin) {
             /* The native record supplies flags and mount, but not inode.
              * Typed subjects are checked by exact OFD under this same turn. */
             struct stat st;
@@ -146,7 +151,7 @@ static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
         }
     }
     if (!error && turn && f->subject)
-        error=cloexec<0 || !has_mount ? -EPROTO : write_subject(out,f,turn,cloexec);
+        error=cloexec<0 ? -EPROTO : write_subject(out,f,turn,cloexec);
     if (ferror(out) && !error) error=errno ? -errno : -EIO;
     free(line); fclose(in);
     if (fclose(out) && !error) error=-errno;
@@ -256,6 +261,7 @@ void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
         f->tasks=fs->tasks; f->task=q->fdinfo_slot.task; f->number=q->fdinfo_slot.number;
         f->ordered=!!(q->mode&MD_FS_FDINFO_ORDERED_FLAGS);
         if (q->fdinfo_slot.native_origin) f->origin=md_fs_anchor_retain((struct md_fs_anchor *)q->origin[1]);
+        if (md_fs_anchor_status_flags(f->origin)) f->ordered=1;
     }
     f->view=q->offset ? md_pid_namespace_by_inode((uint64_t)q->offset) : NULL;
     if (q->offset && !f->view && (uint64_t)q->offset!=md_pid_namespace_inode(NULL)) result->error=-ENOENT;
@@ -293,16 +299,26 @@ void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
                 md_fs_anchor_mount_info(origin,&info.info);
             }
         } else md_fs_view_execute(fs,&metadata,&info,NULL);
+        int retained_id=0;
+        if (info.error==-ENOENT && !control.ops && !f->subject) {
+            int r=md_fs_anchor_proc_directory_id(origin,q->directory[1],&f->native_mount,&f->native_inode);
+            if (!r) {
+                retained_id=1; info.error=0; info.info.inode=f->native_inode;
+                md_fs_anchor_mount_info(origin,&info.info);
+            } else if (r==-ESTALE) info.error=r;
+        }
         if (info.error && (control.ops || info.error!=-EXDEV)) result->error=info.error;
         if (!info.error) { f->mount_id=info.info.mount_id; f->inode=info.info.inode; }
         struct md_statx native;
-        if (!result->error && syscall(SYS_statx,q->directory[1],"",AT_EMPTY_PATH,
-                STATX_MNT_ID|STATX_INO,&native)) result->error=-errno;
-        if (!result->error) result->error=!(native.stx_mask&STATX_INO) ? -EOPNOTSUPP
-            : md_pinned_mount_id(q->directory[1],&native,&f->native_mount);
-        if (!result->error) {
-            f->native_inode=native.stx_ino;
-            if (!f->subject && !f->mount_id && f->native_mount) {
+        if (!result->error && !f->subject && !retained_id) {
+            if (syscall(SYS_statx,q->directory[1],"",AT_EMPTY_PATH,STATX_MNT_ID|STATX_INO,&native))
+                result->error=-errno;
+            else if (!(native.stx_mask&STATX_INO)) result->error=-EOPNOTSUPP;
+            else {
+                f->native_inode=native.stx_ino;
+                result->error=md_pinned_mount_id(q->directory[1],&native,&f->native_mount);
+            }
+            if (!result->error && !f->mount_id && f->native_mount) {
                 result->error=md_fs_native_mount(fs,f->native_mount,&f->mount_id);
                 if (!control.ops) f->inode=native.stx_ino;
             }

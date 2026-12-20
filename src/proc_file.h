@@ -134,7 +134,9 @@ void md_proc_file_task_metadata(int pid,const struct md_identity *,const struct 
  * Retain the task incarnation, not only its reusable native PID. */
 int md_proc_file_backing(struct md_proc_file *,int fd,const struct stat *);
 /* Bounded native getdents records, captured under the exact task authority.
- * Copies and normalizes entries through the ordinary process-directory owner. */
+ * Admission normalizes once, before publication. Reopens of a captured
+ * directory can share the immutable records but not the cursor. */
+enum { MD_PROC_DIRECTORY_LIMIT=65536 };
 int md_proc_file_directory_snapshot(struct md_proc_file *,const void *,size_t);
 struct md_task_registry;
 /* Metadata survives task exit; reopening requires the same task incarnation. */

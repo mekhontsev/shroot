@@ -14,6 +14,15 @@ int md_host_fd_name(int fd,char *out,size_t size) {
     return 0;
 }
 
+int md_host_anonymous_file(int fd,const struct stat *observed) {
+    struct stat st;
+    if (!observed) {
+        if (RAW2(fstat,fd,&st)) return 0;
+        observed=&st;
+    }
+    return S_ISREG(observed->st_mode) && !observed->st_nlink && RAW3(fcntl,fd,F_GET_SEALS,0)>=0;
+}
+
 long md_host_chmod_fd(int fd,unsigned mode) {
     if (fd==AT_FDCWD) return RAW3(fchmodat,fd,".",mode);
     struct stat st;

@@ -12,6 +12,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include "test_fd_capacity.h"
+#include "test_fd_count.h"
+#include "test_fd_custody.h"
+#include "test_one_fd.h"
+#include "test_directory_record.h"
 #include "test_fd_flags.h"
 #include <limits.h>
 #include "../src/statx_abi.h"
@@ -20,6 +24,7 @@
 #include <linux/filter.h>
 #include <linux/futex.h>
 #include <linux/nsfs.h>
+#include <linux/openat2.h>
 #include <linux/seccomp.h>
 #include <sched.h>
 #include <pthread.h>
@@ -31,6 +36,7 @@
 #include <sys/ipc.h>
 #include <sys/auxv.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -771,12 +777,15 @@ static int range_writer_child(void *arg) {
     put(w->done);
     range_wait_for_kill();
 }
-static int range_info_marked(int info) {
+static unsigned fdinfo_flags(int info) {
     char data[256];
     ssize_t n=pread(info,data,sizeof(data)-1,0); assert(n>0);
     data[n]=0;
     const char *flags=strstr(data,"flags:"); assert(flags);
-    return !!(strtoul(flags+6,NULL,8)&O_CLOEXEC);
+    return (unsigned)strtoul(flags+6,NULL,8);
+}
+static int range_info_marked(int info) {
+    return !!(fdinfo_flags(info)&O_CLOEXEC);
 }
 static void range_writer_death(void) {
     int done[2]; assert(!pipe2(done,O_CLOEXEC|O_NONBLOCK));
@@ -1480,56 +1489,6 @@ static void origins(const char *cwd, int protected) {
     puts("PASS initial cwd and proc aliases retain native offsets and protected metadata access");
 }
 struct custody_context { pid_t parent; int protected, call, dirfd, flags, ready, release; };
-struct custody_transport { int fd; uint64_t cookie; };
-static uint64_t custody_cookie(int fd) {
-    int type=0; socklen_t size=sizeof(type);
-    assert(!getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&size) && type==SOCK_SEQPACKET);
-    assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && fcntl(fd,F_GETFL)==(O_RDWR|O_NONBLOCK));
-    /* A temporary inbox and its accepted endpoint have a bound local name.
-     * The channel endpoint is unnamed; its credential-receiving peer can
-     * have a kernel-assigned abstract name. */
-    struct sockaddr_un addr;
-    size=sizeof(addr);
-    assert(!getsockname(fd,(struct sockaddr *)&addr,&size) && addr.sun_family==AF_UNIX
-        && size==offsetof(struct sockaddr_un,sun_path));
-    size=sizeof(addr);
-    assert(!getpeername(fd,(struct sockaddr *)&addr,&size) && addr.sun_family==AF_UNIX);
-    uint64_t cookie=0; size=sizeof(cookie);
-    assert(!getsockopt(fd,SOL_SOCKET,SO_COOKIE,&cookie,&size) && size==sizeof(cookie) && cookie);
-    return cookie;
-}
-struct custody_table { int flags[256]; };
-static int custody_flags(int fd) {
-    int flags=fcntl(fd,F_GETFD);
-    assert(flags>=0 || errno==EBADF);
-    return flags;
-}
-static void custody_snapshot(struct custody_table *table) {
-    for (unsigned i=0;i<sizeof(table->flags)/sizeof(*table->flags);++i)
-        table->flags[i]=custody_flags((int)i);
-}
-/* A successful transfer can establish one table-owned channel. Once observed,
- * the number, cookie and flags must survive reuse and the sender's exit. */
-static void custody_check(const struct custody_table *table,struct custody_transport *transport,int admit) {
-    for (unsigned i=0;i<sizeof(table->flags)/sizeof(*table->flags);++i) {
-        int flags=custody_flags((int)i);
-        if (table->flags[i]<0 && flags>=0 && (int)i!=transport->fd) {
-            if (!admit || transport->fd>=0)
-                fprintf(stderr,"unexpected custody fd=%u flags=%#x channel=%d\n",i,flags,transport->fd);
-            assert(admit && transport->fd<0);
-            transport->cookie=custody_cookie((int)i);
-            transport->fd=(int)i;
-        }
-        if ((int)i!=transport->fd) assert(flags==table->flags[i]);
-    }
-    if (transport->fd>=0) assert(custody_cookie(transport->fd)==transport->cookie);
-}
-static void custody_release(const struct custody_table *table,struct custody_transport *transport) {
-    if (transport->fd<0) return;
-    assert(!close(transport->fd));
-    transport->fd=-1;
-    custody_check(table,transport,0);
-}
 static void rpc_cwd(int protected) {
     int base=open(".",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(base>=0);
     if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
@@ -1740,20 +1699,8 @@ static void buffer_open(void) {
 }
 static int import_descriptor(int original) {
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
-    char byte='x'; struct iovec data={&byte,1};
-    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-    struct msghdr message={.msg_iov=&data,.msg_iovlen=1,
-        .msg_control=control.bytes,.msg_controllen=sizeof(control.bytes)};
-    struct cmsghdr *header=CMSG_FIRSTHDR(&message);
-    header->cmsg_level=SOL_SOCKET; header->cmsg_type=SCM_RIGHTS; header->cmsg_len=CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(header),&original,sizeof(original));
-    assert(sendmsg(pair[0],&message,0)==1);
-    memset(&control,0,sizeof(control));
-    assert(recvmsg(pair[1],&message,MSG_CMSG_CLOEXEC)==1 && message.msg_flags==MSG_CMSG_CLOEXEC);
-    header=CMSG_FIRSTHDR(&message);
-    assert(header && header->cmsg_level==SOL_SOCKET && header->cmsg_type==SCM_RIGHTS
-        && header->cmsg_len==CMSG_LEN(sizeof(int)));
-    int received; memcpy(&received,CMSG_DATA(header),sizeof(received));
+    md_test_send_fd(pair[0],original,0);
+    int received=md_test_receive_fd(pair[1],MSG_CMSG_CLOEXEC);
     assert(received>=0 && !close(pair[0]) && !close(pair[1]));
     return received;
 }
@@ -1831,6 +1778,9 @@ static int capture_terminal_child(void *context) {
     assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
     char text[128];
     ssize_t result=readlink("/proc/thread-self/cwd",text,sizeof(text));
+    if (result!=4 || memcmp(text,"/dev",4))
+        fprintf(stderr,"capture cwd protected=%d stage=%d result=%zd errno=%d path=%.*s\n",
+            c->protected,c->stage,result,result<0 ? errno : 0,result>0 ? (int)result : 0,text);
     assert(result==4 && !memcmp(text,"/dev",4));
     /* Unrelated guest denials must not constrain private implementation calls.
      * Exercise the original denial after checking the allowed operation. */
@@ -2034,19 +1984,15 @@ static void directory_closefrom(void) {
         DIR *dir=fdopendir(source); assert(dir);
         int found=0;
         for (int pass=0;pass<2;++pass) {
-            struct dirent *entry;
             int saw_directory=0;
-            errno=0;
-            while ((entry=readdir(dir))) {
-                if (entry->d_name[0]=='.') continue;
-                int fd=atoi(entry->d_name);
+            for (int fd;(fd=md_test_fd_next(dir))>=0;) {
                 if (fd==dirfd(dir)) { saw_directory=1; continue; }
                 if (fd<3) continue;
+                if (pass) fprintf(stderr,"unexpected fd %d after closefrom (directory=%d)\n",fd,dirfd(dir));
                 assert(!pass && !close(fd));
                 found|=fd==extra;
-                errno=0;
             }
-            assert(!errno && saw_directory);
+            assert(saw_directory);
             if (!pass) rewinddir(dir);
         }
         assert(found && !closedir(dir));
@@ -2054,9 +2000,38 @@ static void directory_closefrom(void) {
     }
     reap(child);
 }
+static void directory_event(int watch,int wd,uint32_t mask) {
+    struct inotify_event event;
+    assert(read(watch,&event,sizeof(event))==sizeof(event));
+    assert(event.wd==wd && event.mask==(mask|IN_ISDIR) && !event.len);
+}
+static void directory_watch_reads(void) {
+    int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC); assert(watch>=0);
+    int wd=inotify_add_watch(watch,".",IN_OPEN|IN_ACCESS|IN_CLOSE_NOWRITE); assert(wd>=0);
+    int dir=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
+    int alias=dup(dir); assert(alias>=0);
+    directory_event(watch,wd,IN_OPEN);
+    char page[4096];
+    assert(syscall(SYS_getdents64,dir,page,1)==-1 && errno==EINVAL);
+    directory_event(watch,wd,IN_ACCESS);
+    assert(syscall(SYS_getdents64,dir,page,24)==24);
+    directory_event(watch,wd,IN_ACCESS);
+    assert(!lseek(alias,0,SEEK_SET));
+    assert(syscall(SYS_getdents64,dir,page,sizeof(page))>0);
+    directory_event(watch,wd,IN_ACCESS);
+    assert(!close(dir) && !syscall(SYS_getdents64,alias,page,sizeof(page)));
+    directory_event(watch,wd,IN_ACCESS);
+    struct inotify_event event;
+    assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
+    assert(!close(alias));
+    directory_event(watch,wd,IN_CLOSE_NOWRITE);
+    assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
+    assert(!close(watch));
+}
 static void buffer_directory(void) {
     directory_closefrom();
     assert(!mkdir("cursor",0700) && !chdir("cursor"));
+    directory_watch_reads();
     for (unsigned i=0;i<32;++i) {
         char path[16]; snprintf(path,sizeof(path),"n%02u",i);
         int file=open(path,O_CREAT|O_WRONLY|O_CLOEXEC,0600); assert(file>=0 && !close(file));
@@ -2065,6 +2040,13 @@ static void buffer_directory(void) {
     assert(directory>=0 && alias>=0 && !prctl(PR_SET_DUMPABLE,0));
     assert(lseek(directory,0,SEEK_SET)==0);
     char bytes[4096];
+    assert(syscall(SYS_getdents64,directory,bytes,48)==48);
+    off_t partial=lseek(alias,0,SEEK_CUR);
+    assert(partial>0 && syscall(SYS_getdents64,alias,bytes,0)==-1 && errno==EINVAL);
+    assert(lseek(directory,0,SEEK_CUR)==partial);
+    assert(syscall(SYS_getdents64,directory,bytes,sizeof(bytes))>0);
+    assert(!syscall(SYS_getdents64,alias,bytes,0));
+    assert(!lseek(directory,0,SEEK_SET));
     errno=0;
     long n=syscall(SYS_getdents64,directory,(void *)1,sizeof(bytes));
     assert(n==-1 && errno==EFAULT);
@@ -2086,9 +2068,11 @@ static void buffer_directory(void) {
     md_test_fd_fill(&fill,STDERR_FILENO);
     for (unsigned i=0;i<32;++i) {
         assert(lseek(alias,0,SEEK_SET)==0);
-        n=syscall(SYS_getdents64,directory,bytes,sizeof(bytes)); assert(n>0);
+        n=syscall(SYS_getdents64,directory,bytes,sizeof(bytes)); assert(n>0 && (size_t)n<=sizeof(bytes));
         assert(lseek(alias,0,SEEK_CUR)>0);
-        assert(!strcmp(bytes+19,"."));
+        struct md_directory_entry first;
+        const char *name=md_test_directory_record(bytes,(size_t)n,&first);
+        assert(name && !strcmp(name,"."));
         assert(lseek(directory,0,SEEK_SET)==0);
         assert(syscall(SYS_getdents64,alias,(void *)1,sizeof(bytes))==-1 && errno==EFAULT);
         assert(lseek(directory,0,SEEK_CUR)==0);
@@ -2105,9 +2089,12 @@ static void buffer_directory(void) {
                 long count=syscall(SYS_getdents64,i&1 ? directory : alias,bytes,24);
                 assert(count>=0); if (!count) break;
                 assert(count==24); unsigned index;
-                if (!strcmp(bytes+19,".")) index=32;
-                else if (!strcmp(bytes+19,"..")) index=33;
-                else assert(sscanf(bytes+19,"n%u",&index)==1 && index<32);
+                struct md_directory_entry entry;
+                const char *name=md_test_directory_record(bytes,24,&entry);
+                assert(name && entry.size==24);
+                if (!strcmp(name,".")) index=32;
+                else if (!strcmp(name,"..")) index=33;
+                else { index=md_test_directory_index(name,"n",2); assert(index<32); }
                 assert(!(mask&(1ULL<<index))); mask|=1ULL<<index;
             }
             assert(write(result[1],&mask,sizeof(mask))==sizeof(mask)); _exit(0);
@@ -2183,11 +2170,14 @@ static void buffer_export(int guest) {
     struct rlimit saved=md_test_fd_limit();
     struct md_test_fd_fill fill={0};
     md_test_fd_fill(&fill,STDERR_FILENO);
-    off_t position=lseek(directory,5,SEEK_SET);
-    if (guest) assert(position==-1 && errno==EMFILE);
-    else assert(position==5);
+    /* A seek consumes no caller FD, including the first one on a cold
+     * table. An alias must observe the exact same open description. */
+    off_t position=lseek(directory,5,SEEK_CUR);
+    if (position!=5) fprintf(stderr,"cold directory seek=%lld errno=%d\n",(long long)position,errno);
+    assert(position==5 && lseek(alias,0,SEEK_CUR)==5);
     md_test_fd_drain(&fill);
     assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    if (!guest) assert(lseek(directory,0,SEEK_CUR)==5);
     unsigned char before[256]; unsigned baseline=export_fds(before);
     position=lseek(directory,0,SEEK_SET);
     int seek_error=position<0 ? errno : 0;
@@ -2309,7 +2299,12 @@ static void metadata_export(int guest, int managed) {
     md_test_fd_drain(&fill);
     unsigned char before[256]; unsigned baseline=export_fds(before);
     assert(!fstat(file,&st) && st.st_size==1);
-    assert(export_fds(NULL)==baseline+extra);
+    unsigned admitted=export_fds(NULL);
+    if (admitted!=baseline+extra) {
+        fprintf(stderr,"metadata transfer: expected %u + %u, saw %u\n",baseline,extra,admitted);
+        md_test_dump_fds();
+    }
+    assert(admitted==baseline+extra);
     if (managed) {
         /* Managed proc traversal retains the file's origin. It must not
          * allocate a native export channel just to inspect its metadata. */
@@ -2929,11 +2924,60 @@ static void first_open_slot(void) {
     }
     puts("PASS first open: exact last FD, CLOEXEC and reuse");
 }
+static void *proc_closed_slot(void *argument) {
+    (void)argument;
+    /* Select the first free slot without asking the filesystem to open
+     * anything. A cold export must not install a channel as its own input. */
+    int number=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,0);
+    assert(number>=0 && !close(number));
+    char path[64];
+    snprintf(path,sizeof(path),"/proc/thread-self/fd/%d",number);
+    struct stat st;
+    int fd=open(path,O_RDONLY|O_CLOEXEC);
+    if (fd!=-1 || errno!=ENOENT)
+        fprintf(stderr,"closed proc target: slot=%d fd=%d errno=%d\n",number,fd,errno);
+    assert(fd==-1 && errno==ENOENT);
+    assert(custody_flags(number)==-1);
+    assert(stat(path,&st)==-1 && errno==ENOENT);
+    assert(fstat(number,&st)==-1 && errno==EBADF);
+    assert(custody_flags(number)==-1);
+    return NULL;
+}
+static void *proc_reopen_thread(void *argument) {
+    int source=*(const int *)argument;
+    char path[64];
+    snprintf(path,sizeof(path),"/proc/thread-self/fd/%d",source);
+    struct rlimit saved=md_test_fd_limit();
+    struct md_test_fd_fill fill={0};
+    md_test_fd_fill(&fill,STDERR_FILENO);
+    int last=md_test_fd_vacate(&fill);
+    /* No warmup: acquiring the source in a non-leader must leave the
+     * last slot for the independently opened file. */
+    int copy=open(path,O_RDONLY|O_CLOEXEC);
+    if (copy!=last) fprintf(stderr,"proc thread reopen: fd=%d expected=%d errno=%d\n",copy,last,errno);
+    assert(copy==last && fcntl(copy,F_GETFD)==FD_CLOEXEC);
+    struct stat a,b;
+    assert(!fstat(source,&a) && !fstat(copy,&b));
+    assert(a.st_dev==b.st_dev && a.st_ino==b.st_ino && !a.st_nlink && !b.st_nlink);
+    char text[8];
+    assert(read(copy,text,sizeof(text))==7 && !memcmp(text,"payload",7));
+    assert(lseek(source,0,SEEK_CUR)==7 && !close(copy));
+    md_test_fd_drain(&fill);
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    return NULL;
+}
 static void proc_reopen_slots(void) {
+    pthread_t thread;
+    assert(!pthread_create(&thread,NULL,proc_closed_slot,NULL));
+    /* EVENT_WAIT: the process watchdog bounds access to the absent slot. */
+    assert(!pthread_join(thread,NULL));
     int sources[]={open("proc-reopen-slots",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600),
         open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC),open("/dev/null",O_RDONLY|O_CLOEXEC)};
     for (unsigned i=0;i<3;++i) assert(sources[i]>=0);
     assert(write(sources[0],"payload",7)==7 && !unlink("proc-reopen-slots"));
+    assert(!pthread_create(&thread,NULL,proc_reopen_thread,&sources[0]));
+    /* EVENT_WAIT: the process watchdog bounds completion of the full-table checks. */
+    assert(!pthread_join(thread,NULL));
     for (unsigned source=0;source<3;++source) for (int protected=0;protected<2;++protected) {
         pid_t child=fork(); assert(child>=0);
         if (!child) {
@@ -3011,14 +3055,13 @@ static int name_events(int watch,const char *op,const char *name,const unsigned 
         if (bytes<0 && errno==EAGAIN) break;
         assert(bytes>0);
         for (size_t pos=0;pos<(size_t)bytes;) {
-            struct inotify_event *e=(void *)(events.data+pos);
-            assert((size_t)bytes-pos>=sizeof(*e) && e->len<=(size_t)bytes-pos-sizeof(*e));
-            assert(!e->len || memchr(e->name,'\0',e->len));
-            if (index>=count || e->mask!=masks[index] || !e->len || strcmp(e->name,name)) {
-                fprintf(stderr,"%s event %u: %#x name=%.*s\n",op,index,e->mask,(int)e->len,e->name);
+            struct md_test_watch_event e;
+            assert(md_test_watch_next(events.data,(size_t)bytes,&pos,&e));
+            if (index>=count || e.mask!=masks[index] || !*e.name || strcmp(e.name,name)) {
+                fprintf(stderr,"%s event %u: %#x name=%s\n",op,index,e.mask,e.name);
                 valid=0;
             }
-            ++index; pos+=sizeof(*e)+e->len;
+            ++index;
         }
     }
     if (index!=count) fprintf(stderr,"%s: expected %u events, received %u\n",op,count,index);
@@ -3083,11 +3126,73 @@ static int check_named_creation(int watch,int dir) {
     assert(!unlinkat(dir,name,0));
     return valid;
 }
+static void filtered_reopen(int dir) {
+    /* A guest policy changes who can publish a descriptor. Exercise a fresh
+     * slot before this process has opened anything with projected flags. */
+    pid_t child=fork();
+    assert(child>=0);
+    if (!child) {
+        struct sock_filter allow=BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+        struct sock_fprog program={1,&allow};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_TSYNC,&program));
+        int fd=openat(dir,"check",O_RDONLY|O_NOFOLLOW);
+        assert(fd>=0 && (md_test_status_flags(fd)&O_NOFOLLOW));
+        assert(!close(fd));
+        _exit(0);
+    }
+    reap(child);
+}
 static void native_name_events(void) {
     char name[]="name-events-XXXXXX";
     assert(mkdtemp(name));
     int dir=open(name,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     assert(dir>=0);
+    /* A metadata lookup must not occupy a free application slot or
+     * change the flags of the creator's description. */
+    for (unsigned i=0;i<2;++i) {
+        int flags=O_RDWR|O_CREAT|O_EXCL|(i ? O_NOFOLLOW|O_CLOEXEC : 0);
+        int file=openat(dir,"check",flags,0600);
+        assert(file>=0);
+        if (!i) filtered_reopen(dir);
+        int available=dup(file);
+        assert(available>=0 && !close(available));
+        struct stat info;
+        assert(!fstat(file,&info));
+        int next=dup(file);
+        if (next!=available) md_test_dump_fds();
+        assert(next==available && !close(next));
+        int descriptor=fcntl(file,F_GETFD),status=md_test_status_flags(file);
+        if (descriptor!=(i ? FD_CLOEXEC : 0) || ((status^flags)&O_NOFOLLOW))
+            fprintf(stderr,"create: requested=%#x descriptor=%d status=%#x\n",flags,descriptor,status);
+        assert(descriptor==(i ? FD_CLOEXEC : 0) && !((status^flags)&O_NOFOLLOW));
+        int reopen=openat(dir,"check",O_RDONLY|(flags&O_NOFOLLOW));
+        if (reopen<0) perror("openat existing check");
+        assert(reopen>=0);
+        status=md_test_status_flags(reopen);
+        if ((status^flags)&O_NOFOLLOW)
+            fprintf(stderr,"reopen: requested=%#x status=%#x\n",flags&O_NOFOLLOW,status);
+        assert(!((status^flags)&O_NOFOLLOW));
+        int alias=dup(reopen);
+        assert(alias>=0 && !fcntl(alias,F_SETFL,status|O_NONBLOCK));
+        status=md_test_status_flags(reopen);
+        assert((status&(O_NOFOLLOW|O_NONBLOCK))==((flags&O_NOFOLLOW)|O_NONBLOCK));
+        /* A cached slot or offset query must not grant raw status access. */
+        for (int repeat=0;repeat<4;++repeat) {
+            assert(fcntl(alias,F_GETFD)==0 && md_test_status_flags(alias)==status);
+            assert(lseek(alias,0,SEEK_CUR)==0 && md_test_status_flags(alias)==status);
+        }
+        char path[64];
+        snprintf(path,sizeof(path),"/proc/self/fdinfo/%d",alias);
+        int record=open(path,O_RDONLY|O_CLOEXEC);
+        assert(record>=0 && fdinfo_flags(record)==(unsigned)status && !close(record));
+        int plain=openat(dir,"check",O_RDONLY);
+        assert(plain>=0 && dup3(plain,alias,O_CLOEXEC)==alias);
+        assert(!(md_test_status_flags(alias)&(O_NOFOLLOW|O_NONBLOCK)));
+        assert(!close(plain) && !close(alias));
+        assert(!close(reopen));
+        assert(!close(file) && !unlinkat(dir,"check",0));
+    }
     int fd=openat(dir,"file",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
     struct stat st,expected;
     assert(fd>=0 && !fstat(fd,&expected));
@@ -3288,7 +3393,8 @@ static void xattr_events(int fd) {
     const char attribute[]="user.watch";
     char value=0;
     int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
-    assert(watch>=0 && inotify_add_watch(watch,".",IN_OPEN)>=0);
+    assert(watch>=0);
+    int wd=inotify_add_watch(watch,".",IN_OPEN); assert(wd>0);
     assert(!lsetxattr("xattr-slots",attribute,"a",1,XATTR_CREATE));
     assert(getxattr("xattr-link",attribute,&value,1)==1 && value=='a');
     assert(lsetxattr("xattr-slots",attribute,"b",1,XATTR_CREATE)==-1 && errno==EEXIST);
@@ -3301,8 +3407,7 @@ static void xattr_events(int fd) {
     assert(read(watch,record.bytes,sizeof(record.bytes))==-1 && errno==EAGAIN);
     int probe=open("xattr-slots",O_RDONLY|O_CLOEXEC); assert(probe>=0 && !close(probe));
     ssize_t n=read(watch,record.bytes,sizeof(record.bytes));
-    assert(n>0 && (size_t)n==sizeof(record.event)+record.event.len && record.event.mask==IN_OPEN
-        && record.event.len && !strcmp(record.event.name,"xattr-slots"));
+    assert(md_test_watch_named(record.bytes,n,wd,IN_OPEN,"xattr-slots"));
     close(watch);
 }
 static void xattr_slots(int guest) {
@@ -3622,6 +3727,102 @@ static void path_argument_widths(const char *link) {
     data[1]=0;
     assert(syscall(SYS_readlinkat,AT_FDCWD,"/proc/self/exe",data,high|1)==1 && !data[1]);
 }
+static void empty_pathnames(void) {
+    /* A named operation must never acquire the cwd as a descriptor merely
+     * because the caller supplied an empty string. */
+    const char *key="user.invocation";
+    struct statfs info;
+    int watch=inotify_init1(IN_CLOEXEC);
+    assert(watch>=0);
+    int failures=0;
+#define EXPECT_ERROR(call,expected) do { \
+    long result=(call); \
+    if (result!=-1 || errno!=(expected)) { \
+        fprintf(stderr,"empty path: %s returned %ld errno=%d expected %s\n",#call,result,result==-1 ? errno : 0,#expected); \
+        ++failures; \
+    } \
+} while (0)
+#define MISSING(call) EXPECT_ERROR(call,ENOENT)
+    MISSING(statfs("",&info));
+    MISSING(getxattr("",key,NULL,0));
+    MISSING(lgetxattr("",key,NULL,0));
+    MISSING(listxattr("",NULL,0));
+    MISSING(llistxattr("",NULL,0));
+    MISSING(setxattr("",key,"v",1,0));
+    MISSING(lsetxattr("",key,"v",1,0));
+    MISSING(removexattr("",key));
+    MISSING(lremovexattr("",key));
+    MISSING(inotify_add_watch(watch,"",IN_ATTRIB));
+    MISSING(mkdirat(AT_FDCWD,"",0700));
+    MISSING(symlinkat(".",AT_FDCWD,""));
+    MISSING(symlinkat("",AT_FDCWD,"empty-target"));
+    MISSING(mknodat(AT_FDCWD,"",S_IFIFO|0600,0));
+    MISSING(openat(-3,"",O_RDONLY));
+    MISSING(mkdirat(-3,"",0700));
+    MISSING(mknodat(-3,"",S_IFIFO|0600,0));
+    MISSING(unlinkat(-3,"",0));
+    MISSING(symlinkat(".",-3,""));
+    MISSING(symlinkat("",-3,"dst"));
+    MISSING(linkat(-3,"",AT_FDCWD,"dst",0));
+    MISSING(renameat(-3,"",AT_FDCWD,"dst"));
+    MISSING(linkat(AT_FDCWD,".",-3,"",0));
+    MISSING(renameat(AT_FDCWD,".",-3,""));
+#undef MISSING
+    EXPECT_ERROR(syscall(SYS_unlinkat,-3,"",2),EINVAL);
+    EXPECT_ERROR(syscall(SYS_linkat,-3,"",AT_FDCWD,"dst",2),EINVAL);
+    EXPECT_ERROR(syscall(SYS_renameat2,-3,"",AT_FDCWD,"dst",3),EINVAL);
+    EXPECT_ERROR(syscall(SYS_unlinkat,-3,"src",2),EINVAL);
+    EXPECT_ERROR(syscall(SYS_linkat,-3,"src",AT_FDCWD,"dst",2),EINVAL);
+    EXPECT_ERROR(syscall(SYS_renameat2,-3,"src",AT_FDCWD,"dst",3),EINVAL);
+    EXPECT_ERROR(syscall(SYS_unlinkat,AT_FDCWD,"src",2),EINVAL);
+    EXPECT_ERROR(syscall(SYS_linkat,AT_FDCWD,"src",AT_FDCWD,"dst",2),EINVAL);
+    EXPECT_ERROR(syscall(SYS_renameat2,AT_FDCWD,"src",AT_FDCWD,"dst",3),EINVAL);
+    EXPECT_ERROR(syscall(SYS_newfstatat,-3,"",NULL,AT_EMPTY_PATH),EBADF);
+    EXPECT_ERROR(fstatfs(AT_FDCWD,&info),EBADF);
+    EXPECT_ERROR(fgetxattr(AT_FDCWD,key,NULL,0),EBADF);
+    EXPECT_ERROR(flistxattr(AT_FDCWD,NULL,0),EBADF);
+    EXPECT_ERROR(fsetxattr(AT_FDCWD,key,"v",1,0),EBADF);
+    EXPECT_ERROR(fremovexattr(AT_FDCWD,key),EBADF);
+#undef EXPECT_ERROR
+    assert(!close(watch));
+    assert(!failures);
+}
+static int effectful_open(const char *path,int flags,int extended) {
+    if (!extended) return open(path,flags,0600);
+    struct open_how how={.flags=(unsigned)flags,.mode=(flags&O_CREAT) ? 0600 : 0};
+    return (int)syscall(SYS_openat2,AT_FDCWD,path,&how,sizeof(how));
+}
+static void open_effects_at_capacity(int held,const char *existing,const char *absent,int extended) {
+    char alias[64],data[4];
+    snprintf(alias,sizeof(alias),"/proc/self/fd/%d",held);
+    const char *path[]={existing,alias,absent};
+    for (unsigned i=0;i<3;++i) {
+        int flags=O_WRONLY|O_CLOEXEC|(i==2 ? O_CREAT|O_EXCL : O_TRUNC);
+        int probes[3];
+        struct md_test_fd_capacity full=md_test_fd_hold(probes,3);
+        int fd=effectful_open(path[i],flags,extended),error=errno;
+        struct stat st;
+        ssize_t size=pread(held,data,sizeof(data),0);
+        int missing=stat(absent,&st)<0 && errno==ENOENT;
+        if (fd!=-1 || error!=EMFILE || size!=4 || !missing)
+            fprintf(stderr,"open at capacity: path=%s extended=%d fd=%d errno=%d bytes=%zd missing=%d\n",
+                path[i],extended,fd,error,size,missing);
+        assert(fd==-1 && error==EMFILE);
+        assert(size==4 && !memcmp(data,"body",4) && missing);
+        /* FDSize and the highest open number have not changed. Only the
+         * hole matters: the same open must now succeed in that exact slot. */
+        assert(!close(probes[0]));
+        fd=effectful_open(path[i],flags,extended);
+        if (fd!=probes[0]) fprintf(stderr,"open into hole: path=%s fd=%d wanted=%d errno=%d\n",
+            path[i],fd,probes[0],errno);
+        assert(fd==probes[0] && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+        assert(!fstat(fd,&st) && !st.st_size && !close(fd));
+        md_test_fd_restore(full);
+        assert(!close(probes[1]) && !close(probes[2]));
+        if (i==2) assert(!unlink(absent));
+        else assert(pwrite(held,"body",4,0)==4);
+    }
+}
 static void path_invocation(int guest) {
     char cwd[PATH_MAX]; assert(getcwd(cwd,sizeof(cwd)));
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
@@ -3667,6 +3868,9 @@ static void path_invocation(int guest) {
             assert(syscall(SYS_unlinkat,AT_FDCWD,memory+page,0)==-1 && errno==EFAULT);
             assert(syscall(SYS_renameat2,AT_FDCWD,other,AT_FDCWD,memory+page,0)==-1 && errno==EFAULT);
             assert(!stat(other,&renamed) && renamed.st_size==4);
+            open_effects_at_capacity(fd,other,name,0);
+            /* A native 5.4 control need not provide openat2. */
+            if (guest) open_effects_at_capacity(fd,other,name,1);
             int retained=(int)syscall(SYS_openat,AT_FDCWD,other,O_PATH,0);
             assert(retained>=0 && !fcntl(retained,F_GETFD));
             assert(!syscall(SYS_unlinkat,AT_FDCWD,other,0));
@@ -3683,6 +3887,7 @@ static void path_invocation(int guest) {
             int base=open("invocation-dir",O_PATH|O_DIRECTORY|O_CLOEXEC);
             int peer=open("invocation-peer",O_PATH|O_DIRECTORY|O_CLOEXEC);
             assert(base>=0 && peer>=0 && !chdir("invocation-peer"));
+            empty_pathnames();
             fd=test_open_registers(base,"relative",O_CREAT|O_EXCL|O_RDWR,0666);
             assert(fd>=0 && !fcntl(fd,F_GETFD));
             assert(!fstat(fd,&st) && (st.st_mode&0777)==0600 && !close(fd));
@@ -3790,13 +3995,14 @@ void test_overlay_guest(void);
 void test_setns_guest(void);
 int test_mount_flags_guest(int, char **);
 int test_uts_namespace_guest(int, char **);
-void test_ipc_namespace_guest(void);
+void test_ipc_namespace_guest(const char *);
 int test_user_namespace_guest(int, char **);
 int test_user_namespace_lifecycle(void);
 int test_user_namespace_limits(void);
 int test_namespace_handles_guest(void);
 int test_namespace_mounts_pid_guest(void);
 int test_devpts_guest(int);
+int test_memfd_views(void);
 int test_cgroup_guest(int);
 int test_cgroup_namespace_guest(void);
 int test_device_nodes_guest(void);
@@ -3844,13 +4050,14 @@ static int resource_case(int argc, char **argv) {
     if (argc>=2 && !strcmp(argv[1],"namespace-mounts-pid")) return test_namespace_mounts_pid_guest();
     if (argc>=2 && !strcmp(argv[1],"devpts")) return test_devpts_guest(0);
     if (argc>=2 && !strcmp(argv[1],"devpts-pid")) return test_devpts_guest(1);
+    if (argc==2 && !strcmp(argv[1],"memfd-views")) return test_memfd_views();
     if (argc==2 && !strcmp(argv[1],"cgroup")) return test_cgroup_guest(0);
     if (argc==2 && !strcmp(argv[1],"device-nodes")) return test_device_nodes_guest();
     if (argc==2 && !strcmp(argv[1],"cgroup-pid")) return test_cgroup_guest(1);
     if (argc==2 && !strcmp(argv[1],"cgroup-namespace")) return test_cgroup_namespace_guest();
     if ((argc==2 || argc==3) && !strcmp(argv[1],"native-metadata"))
         return test_native_metadata_guest(argc==3 ? argv[2] : ".");
-    if (argc==2 && !strcmp(argv[1],"ipc-namespace")) { test_ipc_namespace_guest(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"ipc-namespace")) { test_ipc_namespace_guest(argv[0]); return 0; }
     setbuf(stdout, NULL); alarm(40);
     if (argc==4 && !strcmp(argv[1],"metadata-signal")) {
         extern int test_metadata_signal_guest(int);

@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "host_policy.h"
 #include "notification_id.h"
-#include <linux/netlink.h>
 #include <sys/ioctl.h>
 #include "adapter_buffer.h"
 #include "descriptor_calls.h"
@@ -116,7 +115,6 @@ static int svc_clients_prepare(struct thread *t);
 static struct md_guest_execution execution_prepare(struct thread *t);
 static struct md_guest_execution execution_description(struct thread *t);
 static struct user_pt_regs dispatch_registers(const struct thread *t,const struct md_guest_execution *call);
-static struct thread *entry_waiters;
 
 static void describe_process(pid_t pid, uint64_t pc) {
     if (!diagnostics) return;
@@ -150,7 +148,7 @@ static long checkpoint_native_trace(int request, pid_t pid, void *address, void 
 
 int checkpoint_restricted(pid_t pid) {
     struct thread *t=find_thread(pid);
-    if (!t || launch_original_entry) return 1;
+    if (!t || launch_entry.original_site) return 1;
     return t->seccomp.guest_filter_count && !guest_service_gates_bound(t);
 }
 
@@ -319,7 +317,7 @@ void cooperative_buffer_release(struct thread *t) {
     entry_wait_end(t);
     md_uts_namespace_unsubscribe(&t->entry.uts);
     t->entry.selectors=NULL; t->entry.selector_revision=0; t->entry.route_flags=0;
-    t->entry.control=NULL; t->entry.admission=0;
+    t->entry.control=NULL; t->entry.origin=ENTRY_ORDINARY;
     t->entry.completing_buffer=0;
     t->entry.stop.resume=NULL;
     t->entry.stop.reason=MD_CONTEXT_COUNT;
@@ -401,18 +399,21 @@ long cooperative_bind(struct thread *t) {
 
 int registers(pid_t pid, struct user_pt_regs *out) {
     struct iovec iov = {out, sizeof(*out)};
-    if (!tracee_request(thread(pid), PTRACE_GETREGSET, (void *)NT_PRSTATUS, &iov, "get-registers")) return 0;
+    struct thread *t=find_thread(pid);
+    if (!t || !tracee_request(t, PTRACE_GETREGSET, (void *)NT_PRSTATUS, &iov, "get-registers")) return 0;
     CHECK(iov.iov_len == sizeof(*out)); return 1;
 }
 
 int set_registers(pid_t pid, struct user_pt_regs *regs) {
     struct iovec iov = {regs, sizeof(*regs)};
-    return tracee_request(thread(pid), PTRACE_SETREGSET, (void *)NT_PRSTATUS, &iov, "set-registers");
+    struct thread *t=find_thread(pid);
+    return t && tracee_request(t, PTRACE_SETREGSET, (void *)NT_PRSTATUS, &iov, "set-registers");
 }
 
 int skip(pid_t pid) {
     int nr = -1; struct iovec iov = {&nr, sizeof(nr)};
-    return tracee_request(thread(pid), PTRACE_SETREGSET, (void *)NT_ARM_SYSTEM_CALL, &iov, "skip-syscall");
+    struct thread *t=find_thread(pid);
+    return t && tracee_request(t, PTRACE_SETREGSET, (void *)NT_ARM_SYSTEM_CALL, &iov, "skip-syscall");
 }
 
 int cooperative_native_observe(pid_t pid,struct md_entry_native *native,int terminal) {
@@ -444,7 +445,7 @@ int entry_reply(struct thread *t,long value,uintptr_t extra) {
     struct md_entry_channel *channel=t->entry.control;
     if (!channel) return 0;
     CHECK(!t->entry.effect);
-    t->entry.control=NULL; t->entry.admission=0;
+    t->entry.control=NULL; t->entry.origin=ENTRY_ORDINARY;
     if (t->entry.completing_buffer) {
         CHECK(t->entry.execution==channel);
         t->entry.completing_buffer=0;
@@ -458,7 +459,7 @@ int entry_reply(struct thread *t,long value,uintptr_t extra) {
 }
 
 int entry_pending(const struct thread *t) {
-    return t->entry.control && t->entry.admission;
+    return t->entry.control && t->entry.origin==ENTRY_ADMISSION;
 }
 
 int entry_context(struct thread *t,enum md_execution_context reason) {
@@ -485,7 +486,7 @@ int task_stop_pending(const struct thread *t) {
  * the original stream IO, not at a broker wait or a non-consuming peek. */
 int task_wait_rearm(struct thread *t) {
     if (t->interrupt_pending) return 1;
-    int transfer=t->phase==WATCH_READ && t->watch_wait==2
+    int transfer=t->phase==WATCH_READ && t->watch_op==WATCH_NATIVE_IO
         && md_descriptor_stream_call(t->execution.request.nr) && md_signal_delivery_pending(&t->signals.delivery);
     if (!transfer && !task_stop_pending(t)) return 1;
     return tracee_request(t,PTRACE_INTERRUPT,NULL,NULL,"interruptible-wait");
@@ -552,6 +553,8 @@ void native_continue(struct thread *t) {
 
 void control_return(struct thread *t,struct user_pt_regs *regs,long value,uintptr_t extra) {
     if (entry_reply(t,value,extra)) return;
+    /* A stopped FD checkpoint can return into a resident C adapter. */
+    if (t->entry.execution) t->entry.execution->adapter_native_managed=t->descriptors.job==MD_FD_DUPLICATE_BEGIN;
     regs->regs[0]=value; regs->regs[1]=extra;
     if (set_registers(t->pid,regs)) resume(t->pid,0);
 }
@@ -631,7 +634,7 @@ int entry_require_stop(struct thread *t,enum md_execution_context reason,long re
     CHECK(continuation && reason<MD_CONTEXT_COUNT);
     CHECK(!t->entry.stop.resume && !t->entry.effect);
     struct md_entry_channel *channel=t->entry.control;
-    t->entry.control=NULL; t->entry.admission=0; t->entry.stop.resume=continuation;
+    t->entry.control=NULL; t->entry.stop.resume=continuation;
     t->entry.stop.reason=reason;
     if (statistics) {
         ++statistics->entry_promotions;
@@ -641,6 +644,21 @@ int entry_require_stop(struct thread *t,enum md_execution_context reason,long re
      * owned operation. Its resource request and result remain retained. */
     md_broker_entry_reply(broker,channel,MD_ENTRY_NEEDS_STOP,result);
     return 1;
+}
+
+void entry_resume_control(struct thread *t,const struct supervisor_control_request *control,
+        const struct user_pt_regs *r,const struct supervisor_control_request *retained) {
+    int fd=t->entry.origin==ENTRY_DESCRIPTOR;
+    CHECK(r && !t->entry.control && retained==(fd ? &t->descriptors.request : &t->fs.request));
+    CHECK(control->command==retained->command && control->args[0]==retained->args[0]
+        && control->args[1]==retained->args[1] && (!fd || control->args[2]==retained->args[2]));
+    void (*continuation)(struct thread *)=t->entry.stop.resume;
+    CHECK(continuation && t->entry.stop.reason<MD_CONTEXT_COUNT);
+    t->entry.stop.resume=NULL; t->entry.stop.reason=MD_CONTEXT_COUNT;
+    t->entry.origin=ENTRY_ORDINARY;
+    if (fd) t->descriptors.registers=*r;
+    else buffer_capture(t,r);
+    continuation(t);
 }
 
 static void entry_effect_begin(struct thread *t,long number,const uint64_t args[6],int interruptible,
@@ -683,7 +701,7 @@ int entry_has_guest_receipt(const struct thread *t) {
     /* A resident C adapter must report its result before guest code can run.
      * A native continuation already released to the caller makes no such promise. */
     return t->entry.execution && t->phase==DISPATCHING && !t->entry.control
-        && !t->entry.stop.resume && !t->entry.effect && !t->entry.wait.complete && !t->action;
+        && !t->entry.stop.resume && !t->entry.effect && !t->entry.wait_complete && !t->action;
 }
 
 int entry_effect_observe(struct thread *t) {
@@ -704,16 +722,13 @@ unsigned entry_effect_reconcile(struct thread *t) {
 }
 
 void entry_wait_end(struct thread *t) {
-    if (!t->entry.wait.complete) return;
-    if (t->entry.wait.previous) {
-        *t->entry.wait.previous=t->entry.wait.next;
-        if (t->entry.wait.next) t->entry.wait.next->entry.wait.previous=t->entry.wait.previous;
-    }
-    memset(&t->entry.wait,0,sizeof(t->entry.wait));
+    if (!t->entry.wait_complete) return;
+    wait_timer_cancel(t);
+    t->entry.wait_complete=NULL;
 }
 
 void entry_wait_complete(struct thread *t,long result) {
-    void (*complete)(struct thread *,long)=t->entry.wait.complete;
+    void (*complete)(struct thread *,long)=t->entry.wait_complete;
     if (!complete) return;
     entry_wait_end(t);
     complete(t,result);
@@ -722,19 +737,10 @@ void entry_wait_complete(struct thread *t,long result) {
 int entry_wait_begin(struct thread *t,int64_t deadline,void (*complete)(struct thread *,long)) {
     if ((!t->entry.execution && !entry_pending(t)) || !t->entry.control) return 0;
     CHECK(complete && !t->entry.effect && !t->entry.stop.resume);
-    CHECK(!t->entry.wait.complete || t->entry.wait.complete==complete);
-    if (!t->entry.wait.complete || t->entry.wait.deadline!=deadline) {
-        entry_wait_end(t);
-        t->entry.wait.complete=complete; t->entry.wait.deadline=deadline;
-        /* Infinite waits need no timer index. Ordered finite deadlines make
-         * the event loop's earliest-deadline query independent of idle tasks. */
-        if (deadline<INT64_MAX) {
-            struct thread **at=&entry_waiters;
-            while (*at && (*at)->entry.wait.deadline<=deadline) at=&(*at)->entry.wait.next;
-            t->entry.wait.next=*at; t->entry.wait.previous=at;
-            if (*at) (*at)->entry.wait.previous=&t->entry.wait.next;
-            *at=t;
-        }
+    CHECK(!t->entry.wait_complete || t->entry.wait_complete==complete);
+    if (!t->entry.wait_complete || t->timer.deadline!=deadline) {
+        t->entry.wait_complete=complete;
+        wait_timer_set(t,deadline);
         md_broker_entry_wait(t->entry.control);
         freezer_park(t);
     }
@@ -744,10 +750,6 @@ int entry_wait_begin(struct thread *t,int64_t deadline,void (*complete)(struct t
     if (md_signal_delivery_pending(&t->signals.delivery) || md_debugger_stop_pending(debugger,t->pid))
         entry_wait_complete(t,-EINTR);
     return 1;
-}
-
-struct thread *entry_wait_deadline_owner(void) {
-    return entry_waiters;
 }
 
 static void wait_cancel(struct thread *t,enum phase next,int admitted) {
@@ -865,7 +867,7 @@ static void dispatch_native_io(struct thread *t,int watch) {
     struct user_pt_regs regs=t->execution.registers;
     syscall_issue_operands(&regs,&t->execution.request);
     regs.pc=RAW_GATE-4;
-    t->watch_wait=watch ? 1 : 2;
+    t->watch_op=watch ? WATCH_READY_PEEK : WATCH_NATIVE_IO;
     if (watch) {
         /* EVENT_WAIT: native MSG_PEEK waits without consuming queue data.
          * Original signals/restart policy apply; the worker stays runnable. */
@@ -936,9 +938,8 @@ void execution_begin(struct thread *t,const struct seccomp_data *call,const stru
         return;
     }
     execution_retain(t,call,NULL);
-    struct md_guest_execution execution=execution_description(t);
     uint64_t args[6]; memcpy(args,call->args,sizeof(args));
-    enum md_execution_context reason=md_execution_dispatch_context(&execution);
+    enum md_execution_context reason=md_execution_dispatch_context(nr);
     if (reason==MD_CONTEXT_COUNT && md_execution_native_context(nr,args)==MD_CONTEXT_WAIT
             && checkpoint_restricted(t->pid)) reason=MD_CONTEXT_POLICY;
     if (reason!=MD_CONTEXT_COUNT) {
@@ -952,7 +953,7 @@ void entry_execution_begin(struct thread *t) {
     CHECK(entry_pending(t) && t->phase==IDLE && !t->entry.execution && !t->entry.effect);
     struct md_guest_execution execution=execution_description(t);
     struct md_entry_channel *channel=t->entry.control;
-    t->entry.control=NULL; t->entry.admission=0; t->entry.execution=channel;
+    t->entry.control=NULL; t->entry.origin=ENTRY_ORDINARY; t->entry.execution=channel;
     t->execution.restart=0;
     t->phase=DISPATCHING; ++calls; ++t->calls;
     execution.prepared=dispatch_input(t,execution.policy);
@@ -972,7 +973,7 @@ void entry_execution_begin(struct thread *t) {
 
 static void entry_begin(struct thread *t,struct md_entry_channel *channel) {
     struct seccomp_data call=entry_request(channel);
-    t->entry.control=channel; t->entry.admission=1;
+    t->entry.control=channel; t->entry.origin=ENTRY_ADMISSION;
     channel->return_checkpoint=0;
     if (statistics) {
         ++statistics->entry_executions;
@@ -1007,7 +1008,7 @@ static void entry_begin(struct thread *t,struct md_entry_channel *channel) {
 static struct md_entry_channel *entry_execution_release(struct thread *t) {
     struct md_entry_channel *channel=t->entry.execution;
     CHECK(channel && !t->entry.control && !t->entry.completing_buffer && !t->entry.stop.resume && !t->entry.effect
-        && !t->entry.wait.complete && !t->signals.shielded);
+        && !t->entry.wait_complete && !t->signals.shielded);
     if (statistics) ++statistics->entry_completions;
     t->entry.execution=NULL; t->entry.kernel_context=0; t->phase=IDLE;
     CHECK(!md_task_registry_publish(tasks,t->pid,t->tgid,&t->identity,&t->resources));
@@ -1103,7 +1104,7 @@ static void entry_restart_stopped(struct thread *t) {
 }
 
 void entry_restart(struct thread *t,enum call_restart policy) {
-    CHECK(entry_pending(t) && !t->entry.execution && !t->entry.wait.complete && t->phase==IDLE);
+    CHECK(entry_pending(t) && !t->entry.execution && !t->entry.wait_complete && t->phase==IDLE);
     t->execution.restart=policy;
     t->fs.request=(struct supervisor_control_request){.command=MD_BUFFER_FINISH,.args={0,(unsigned long)policy,0}};
     CHECK(entry_require_stop(t,MD_CONTEXT_SIGNAL,policy,entry_restart_stopped));
@@ -1303,6 +1304,7 @@ void entry_control(pid_t pid,struct md_entry_channel *channel) {
     struct supervisor_control_request control={.command=command,
         .args={channel->call.args[0],channel->call.args[1],channel->call.args[2]}};
     t->entry.control=channel;
+    t->entry.origin=fd ? ENTRY_DESCRIPTOR : ENTRY_ORDINARY;
     if (fd) fd_control(t,&control,NULL);
     else buffer_control(t,&control,NULL);
 }
@@ -1322,13 +1324,7 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
         return;
     }
     if (t->entry.stop.resume) {
-        CHECK(r && !t->entry.control && control->command==t->fs.request.command
-            && control->args[0]==t->fs.request.args[0] && control->args[1]==t->fs.request.args[1]);
-        void (*continuation)(struct thread *)=t->entry.stop.resume;
-        CHECK(t->entry.stop.reason<MD_CONTEXT_COUNT);
-        t->entry.stop.resume=NULL; t->entry.stop.reason=MD_CONTEXT_COUNT;
-        buffer_capture(t,r);
-        continuation(t); return;
+        entry_resume_control(t,control,r,&t->fs.request); return;
     }
     if (t->fs.waiting || t->fs.return_waiting || (t->fs.call && !md_fs_buffer_ack_pending(t->fs.call)
             && !md_fs_buffer_export_pending(t->fs.call)
@@ -1350,7 +1346,7 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
             && control->command!=MD_BUFFER_PROCESS_WAIT
             && control->command!=MD_BUFFER_SIGNAL_SEND
             && control->command!=MD_BUFFER_SIGNAL_QUERY
-            && control->command!=MD_BUFFER_PROC_IO && control->command!=MD_BUFFER_PROC_ACK
+            && control->command!=MD_FS_BUFFER_PROC_LINK && control->command!=MD_BUFFER_PROC_IO && control->command!=MD_BUFFER_PROC_ACK
             && control->command!=MD_BUFFER_FINISH && control->command!=MD_BUFFER_PROC_START
             && control->command!=MD_BUFFER_PROC_OPEN && control->command!=MD_BUFFER_PROC_META && control->command!=MD_FS_BUFFER_RIGHTS_READY
             && control->command!=MD_FS_BUFFER_RIGHTS_DONE && control->command!=MD_FS_BUFFER_CHANNEL_OBSERVED
@@ -1603,7 +1599,7 @@ void execution_publish(struct thread *t,int resuming) {
     int raw=eligible && paths && !md_seccomp_policy_may_trace(t->seccomp.policy) && !md_seccomp_policy_may_notify(t->seccomp.policy);
     int direct=eligible && filter_entry_eligible(t) && !t->debug.options
         && !t->debug.call_active && !t->debug.step_call && !md_debugger_traced(debugger,t->pid);
-    int opens=direct && paths && !t->seccomp.guest_filter_count;
+    int opens=direct && paths && !launch_entry.original_site && !t->seccomp.guest_filter_count;
     struct md_svc_registry *registry=md_memory_svc(t->memory);
     int discovery=direct && machine_entry_admitted() && registry && !registry->disabled && !md_memory_exposed(t->memory);
     cooperative_memory_publish(t,discovery && !t->entry.blocked);
@@ -1614,8 +1610,8 @@ void execution_publish(struct thread *t,int resuming) {
 }
 
 void resume(pid_t pid, int sig) {
-    struct thread *t = thread(pid);
-    if (t->resume_lost) return;
+    struct thread *t=find_thread(pid);
+    if (!t || t->resume_lost) return;
     if (retained_task_held(t) || t->process_op.child_notice_wait.list) return;
     if (t->phase==IDLE && t->seccomp.trace.stage==GUEST_TRACE_DISPATCH)
         t->seccomp.trace.stage=GUEST_TRACE_NONE;
@@ -1852,7 +1848,7 @@ int restore_mask(struct thread *t) {
 }
 
 uintptr_t dispatch_input(struct thread *t,unsigned policy) {
-    if (t->descriptors.marked_read) return t->descriptors.marked_read;
+    if (t->descriptors.flag_query) return t->descriptors.flag_query;
     if (t->execution.prepared) return md_memory_buffer_address(t->memory,&t->fs.buffer);
     long nr=(long)t->execution.request.nr;
     unsigned long count=nr==SYS_ppoll ? t->execution.request.args[1] : t->execution.request.args[0];
@@ -1861,7 +1857,7 @@ uintptr_t dispatch_input(struct thread *t,unsigned policy) {
     int exec=(nr==SYS_execve || nr==SYS_execveat) && t->endpoint[0];
     /* Network and device-event adapters own their buffer lifecycle; only the
      * ordinary receive adapter consumes this prepared frame. */
-    if (t->fs.buffer.pool || (policy&(MD_DISPATCH_NETWORK_DATA|MD_DISPATCH_NETWORK_CONTROL|MD_DISPATCH_DEVICE_EVENTS))
+    if (t->fs.buffer.pool || (policy&MD_DISPATCH_NETWORK_ADAPTER)
             || (nr!=SYS_recvmsg && nr!=SYS_recvmmsg && !poll && !exec)) return 0;
     /* Opportunistic admission, not a retained per-thread cache. Pool pressure
      * keeps the adapter's normal queued TAKE; unrelated calls allocate nothing. */
@@ -1887,16 +1883,14 @@ unsigned dispatch_policy(struct thread *t) {
     else if (t->execution.request.nr==SYS_socketpair && (int)t->execution.request.args[0]==AF_UNIX
             && t->endpoint[0] && md_fd_origins_sole_owner(t->resources.files))
         policy|=MD_DISPATCH_PRIVATE_PAIR;
-    if (t->execution.request.nr==SYS_socket && t->execution.request.args[0]==AF_NETLINK
-            && t->execution.request.args[2]==NETLINK_KOBJECT_UEVENT && md_fs_worker_device_events(filesystem))
-        policy|=MD_DISPATCH_DEVICE_EVENTS;
     return policy|domain_descriptor_policy(t,&t->execution.request);
 }
 
 static struct md_guest_execution execution_description(struct thread *t) {
     struct md_guest_execution call={.number=(long)t->execution.request.nr,.policy=dispatch_policy(t),
         .control=t->proc.file ? (int)md_proc_file_kind(t->proc.file) : -1};
-    for (unsigned i=0;i<6;++i) call.args[i]=t->execution.request.args[i];
+    if (call.policy&MD_DISPATCH_NETWORK_ADAPTER) domain_network_arguments(&t->execution.request,call.args);
+    else memcpy(call.args,t->execution.request.args,sizeof(call.args));
     return call;
 }
 
@@ -1978,7 +1972,7 @@ int interrupted_operation(struct thread *t) {
     if (notification_unexecuted(t) && !t->metadata_restart) {
         if (!registers(t->pid,&regs)) return 1;
         context=&regs;
-        if (notification_entry_context(t,context,&t->metadata.request.data)) {
+        if (notification_entry_context(t,context,&t->notification.data)) {
             /* The interrupt can reach a new lazy entry instead of the
              * cancelled syscall. Retire only unexecuted admission and let the
              * entry unwind; never combine its private SP with application PC. */
@@ -2004,7 +1998,7 @@ int interrupted_operation(struct thread *t) {
     default: break;
     }
     if (t->phase!=DELEGATE_CANCEL) return 0;
-    const struct seccomp_notif *q=&t->metadata.request;
+    const struct seccomp_notif *q=&t->notification;
     CHECK(md_notification_validate(listener,q->id)==-ENOENT);
     if (t->metadata_restart) regs=t->metadata_restart->saved;
     else CHECK(context);
@@ -2448,9 +2442,20 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
         struct user_pt_regs returned;
         if (!registers(pid, &returned)) return;
         long value = (long)returned.regs[0];
-        if (value == MD_WATCH_TASK_AFFINE || (t->watch_wait == 1 && value > 0)) {
+        if (t->watch_waking) {
+            t->watch_waking=0;
+            if (md_syscall_restarting(value) && !task_stop_pending(t)
+                    && !md_signal_delivery_pending(&t->signals.delivery)) {
+                /* EVENT_WAIT: a service interrupt stopped the private IO
+                 * gate. Follow the kernel restart to its entry, not a second
+                 * guest admission or an observable debugger syscall exit. */
+                if (!shield(t)) return;
+                t->phase=WATCH_ENTRY; resume(pid,0); return;
+            }
+        }
+        if (value == MD_WATCH_TASK_AFFINE || (t->watch_op==WATCH_READY_PEEK && value>0)) {
             if (!shield(t)) return;
-            t->watch_wait = 0;
+            t->watch_op=WATCH_BROKER_IO;
             dispatch_with_stack(t); return;
         }
         struct user_pt_regs regs = t->execution.registers; regs.regs[0] = returned.regs[0];
@@ -2627,7 +2632,8 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
         regs.regs[1]=peer;
         t->ready = 1;
         t->entry.registration_revoked=entry_needs_policy(t) || t->entry.blocked;
-        regs.regs[0]=t->entry.registration_revoked ? 0 : MD_INTERCEPTION_COOPERATIVE;
+        regs.regs[0]=startup_capabilities;
+        if (!t->entry.registration_revoked) regs.regs[0]|=MD_INTERCEPTION_COOPERATIVE;
         if (broker && machine_entry_admitted() && !t->entered && (!t->entry.registration_revoked
                 || (t->seccomp.guest_filter_count && md_seccomp_policy_entry_checkpoint(t->seccomp.policy)>=0))
                 && !t->debug.options && !md_memory_exposed(t->memory))

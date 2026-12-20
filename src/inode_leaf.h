@@ -26,5 +26,5 @@ void mdi_leaf_admit(struct md_inode_store *);
 int mdi_leaf_create(struct md_inode_store *,const struct mdi_location *,int flags,mode_t);
 int mdi_leaf_mknod(struct md_inode_store *,const struct mdi_location *,mode_t);
 int mdi_leaf_prepare_birth(struct md_inode_store *,const struct mdi_node *,const char *,
-        int flags,mode_t,struct md_inode_birth **);
+        int flags,mode_t,struct md_inode_birth **,struct mdi_path_pin *);
 #endif

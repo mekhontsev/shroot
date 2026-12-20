@@ -17,7 +17,8 @@ enum md_resource_order_state { MD_RESOURCE_ORDER_IDLE, MD_RESOURCE_ORDER_QUEUED,
 /* Caller-owned, zero-initialized storage. One serialized owner starts, cancels
  * or completes it; sharing that owner across threads requires external locking.
  * Queue mutation is locked; readiness is release-published for acquire-only
- * observation. Observers must retain the record and serialize with its owner. */
+ * observation. Only state may be sampled concurrently. Observers must pin
+ * storage and exclude whole-record initialization, replacement and reuse. */
 struct md_resource_order {
     struct md_resource_queue *queue;
     struct md_resource_order *previous, *next;

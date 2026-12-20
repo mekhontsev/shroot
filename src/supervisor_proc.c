@@ -4,11 +4,13 @@
 #include "control_ioctl.h"
 #include "descriptor_calls.h"
 #include "fd_inbox.h"
+#include "fd_client.h"
 #include "fd_install.h"
 #include "fd_native_pin.h"
 #include "fd_object.h"
 #include "fd_origins.h"
 #include "file_metadata.h"
+#include "file_open.h"
 #include "file_permissions.h"
 #include "file_snapshot.h"
 #include "filesystem_ioctl.h"
@@ -23,6 +25,7 @@
 #include "guest_domain.h"
 #include "guest_execution.h"
 #include "guest_identity.h"
+#include "host_open.h"
 #include "identity_call.h"
 #include "interception_buffers.h"
 #include "interception_memory.h"
@@ -259,7 +262,7 @@ static struct md_control_file proc_control_view(struct thread *t,enum md_proc_ki
         struct thread *target=find_thread(process);
         if (!target) { errno=EXDEV; return (struct md_control_file){0}; }
         if (!target->born) { errno=ENOENT; return (struct md_control_file){0}; }
-        return md_network_proc_new(target->resources.network,(enum md_network_table)(kind-MD_PROC_NET_TCP));
+        return md_network_proc_new(target->resources.network,kind);
     }
     if (kind==MD_PROC_MAX_USER_NAMESPACES) return md_user_sysctl_new(t->identity.user_namespace,NULL);
     if (md_proc_catalogue(kind)) return md_proc_catalogue_new(kind,t->identity.user_namespace,NULL,
@@ -363,12 +366,8 @@ static int proc_node_metadata(struct thread *t, const struct md_proc_metadata_re
 
 /* Proc providers share ordinary file-result publication and cancellation.
  * The input descriptor remains independent of the newly opened result. */
-static int proc_file_publish(struct thread *t,struct md_proc_file *file) {
-    if (t->proc.image_fd>=0 || t->fs.open.fd>=0) return -EBUSY;
-    int fd=md_proc_file_descriptor(file);
-    if (fd<0) { SUPERVISOR_TRACE("PROBE proc-carrier pid=%d error=%d\n",t->pid,fd); return fd; }
-    struct md_fs_buffer_open opened={.fd=fd,.flags=(unsigned)md_proc_file_flags(file),
-        .object=md_fd_object_retain(md_proc_file_object(file))};
+static int proc_descriptor_publish(struct thread *t,int fd,unsigned flags,struct md_fd_object *object) {
+    struct md_fs_buffer_open opened={.fd=fd,.flags=flags,.object=md_fd_object_retain(object)};
     if (!buffer_service) {
         /* Direct-root launches have no filesystem worker. Use the same
          * retained result and rights transfer as their network providers. */
@@ -384,6 +383,13 @@ static int proc_file_publish(struct thread *t,struct md_proc_file *file) {
      * task cancellation releases it without replaying the open. */
     if (!error) adapter_progress();
     return error;
+}
+
+static int proc_file_publish(struct thread *t,struct md_proc_file *file) {
+    if (t->proc.image_fd>=0 || t->fs.open.fd>=0) return -EBUSY;
+    int fd=md_proc_file_descriptor(file);
+    if (fd<0) { SUPERVISOR_TRACE("PROBE proc-carrier pid=%d error=%d\n",t->pid,fd); return fd; }
+    return proc_descriptor_publish(t,fd,(unsigned)md_proc_file_flags(file),md_proc_file_object(file));
 }
 
 static int control_mount_path(const struct md_proc_file *file) {
@@ -507,6 +513,36 @@ int proc_path_capture(pid_t actor,pid_t process,unsigned kind,struct md_task_sna
     return md_task_registry_read(tasks,process,0,snapshot);
 }
 
+static int executable_publish(struct thread *t,struct thread *target,int flags) {
+    struct md_process_executable *image=target->image.executable;
+    if (buffer_service) {
+        if (target->image.executable_origin || !image) return -EXDEV;
+    } else {
+        int pin=md_process_executable_pin(image);
+        if (pin<0) return pin;
+        if (!(flags&O_PATH) && (flags&(O_ACCMODE|O_TRUNC))) return -ETXTBSY;
+        if (flags&O_DIRECTORY) return -ENOTDIR;
+        int fd=md_open_pinned(pin,flags);
+        if (fd>=0) return proc_descriptor_publish(t,fd,(unsigned)flags,NULL);
+        /* A memfd admitted by descriptor may not be reopenable via proc
+         * on Android. Never substitute a view for a denied ordinary file. */
+        if ((fd!=-EACCES && fd!=-EPERM) || (flags&O_PATH) || !md_host_anonymous_file(pin,NULL)) return fd;
+        if (t->execution.request.nr==SYS_execve || t->execution.request.nr==SYS_execveat) {
+            /* The ELF reader needs only a temporary positioned-read FD.
+             * It closes it internally, not as an application file. */
+            fd=fcntl(pin,F_DUPFD_CLOEXEC,0);
+            return fd<0 ? -errno : proc_descriptor_publish(t,fd,(unsigned)flags,NULL);
+        }
+    }
+    struct md_control_file view=md_process_executable_view(image);
+    struct md_proc_file *file=md_proc_file_open_control(view.ops,view.context,
+        &(struct md_control_opener){.identity=&t->identity,.network=t->resources.network},flags);
+    if (!file) return -errno;
+    int error=proc_file_publish(t,file);
+    md_proc_file_release(file);
+    return error;
+}
+
 static void proc_file_request(struct thread *t, const struct md_proc_open_request *q) {
     struct { long val; int error; } reply={0};
     unsigned operation=(unsigned)q->operation;
@@ -568,22 +604,11 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
         reply.error=proc_snapshot_collect(t,q);
     } else if (operation==MD_PROC_FILE_OPEN && q->selector==MD_PROC_EXE) {
         struct thread *target=find_thread((pid_t)q->process);
-        int flags=(int)q->flags;
-        struct md_proc_file *file=NULL;
-        if (!target || (target!=t && !proc_allowed(t->pid,target->pid))) reply.error=-EACCES;
+        if (!target) reply.error=buffer_service ? -EACCES : MD_FS_HOST_PATH;
+        else if (target!=t && !proc_allowed(t->pid,target->pid)) reply.error=-EACCES;
         else if (t->proc.image_fd>=0 || q->view) reply.error=-EINVAL;
-        else if (target->image.executable_origin || !target->image.executable) reply.error=-EXDEV;
-        else {
-            struct md_control_file view=md_process_executable_view(target->image.executable);
-            file=md_proc_file_open_control(view.ops,view.context,
-                &(struct md_control_opener){.identity=&t->identity,.network=t->resources.network},flags);
-            if (!file) reply.error=-errno;
-            else {
-                reply.error=proc_file_publish(t,file);
-                if (!reply.error) { md_proc_file_release(file); return; }
-            }
-        }
-        md_proc_file_release(file);
+        else reply.error=executable_publish(t,target,(int)q->flags);
+        if (!reply.error) return;
     } else if (operation==MD_PROC_FILE_OPEN || operation==MD_PROC_FILE_REOPEN) {
         struct thread *target=find_thread((pid_t)q->process);
         struct proc_owner selected=proc_selected_owner((pid_t)q->process,target);
@@ -829,22 +854,23 @@ static int proc_write_capture(struct thread *t,size_t *total) {
     for (unsigned i=0;i<6;++i) args[i]=t->execution.request.args[i];
     struct md_proc_io_spec spec;
     if (md_proc_io_decode(t->execution.request.nr,args,&spec) || !spec.writing || spec.splice) return 0;
-    struct iovec vectors[MD_PROC_IO_VECTORS];
-    unsigned count=1;
+    int count=spec.vector ? md_iov_syscall_count(args[2]) : 1;
+    if (count<=0) return 0;
+    struct iovec vectors[count];
     if (!spec.vector) vectors[0]=(struct iovec){(void *)args[1],args[2]};
     else {
-        if (args[2]>MD_PROC_IO_VECTORS) return 0;
-        count=(unsigned)args[2];
         struct iovec local={vectors,count*sizeof(*vectors)},remote={(void *)args[1],local.iov_len};
         if (process_vm_readv(t->pid,&local,1,&remote,1,0)!=(ssize_t)local.iov_len) return 0;
     }
-    if (md_proc_io_vector_size(vectors,count,total) || !*total) return 0;
+    ssize_t sized=md_iov_size(vectors,count);
+    if (sized<=0) return 0;
+    *total=(size_t)sized;
     if (md_buffers_take(md_memory_buffers(t->memory),&t->fs.buffer)) return 0;
     struct md_buffer_span span;
     CHECK(!md_buffer_span(&t->fs.buffer,&span) && span.size>=MD_CONTROL_IO_MAX);
     size_t size=*total<MD_CONTROL_IO_MAX ? *total : MD_CONTROL_IO_MAX,remaining=size;
     unsigned captured=0;
-    for (unsigned i=0;i<count && remaining;++i) {
+    for (int i=0;i<count && remaining;++i) {
         struct iovec v=vectors[i];
         if (v.iov_len>remaining) v.iov_len=remaining;
         if (v.iov_len) { vectors[captured++]=v; remaining-=v.iov_len; }
@@ -876,14 +902,29 @@ void proc_buffer_control(struct thread *t,const struct supervisor_control_reques
     switch (control->command) {
     case MD_FS_BUFFER_PROC_LINK: {
         if (!t->fs.buffer.pool || t->fs.open.fd>=0 || t->phase!=DISPATCHING
-                || !control->args[0] || control->args[0]>INT_MAX || control->args[1]) break;
+                || !control->args[0] || control->args[0]>INT_MAX
+                || control->args[1]!=(buffer_service ? MD_PROC_LINK_NAME : MD_PROC_LINK_ANCHOR)) break;
         struct thread *target=find_thread((pid_t)control->args[0]);
-        if (!target || !proc_allowed(t->pid,target->pid)) { result=-EACCES; break; }
+        if (!target) { result=buffer_service ? -EACCES : MD_FS_HOST_PATH; break; }
+        if (!proc_allowed(t->pid,target->pid)) { result=-EACCES; break; }
         struct md_buffer_span span;
         result=md_buffer_span(&t->fs.buffer,&span);
         if (result) break;
         struct md_fs_buffer_frame *frame=span.data;
-        result=md_process_image_link(target->pid,target->image.process_image,process_image_memory(t,target),frame->reply.data,PATH_MAX);
+        if (!buffer_service) {
+            int pin=md_process_executable_pin(target->image.executable);
+            if (pin<0) { result=pin; break; }
+            /* The caller retains its own image throughout dispatch. A
+             * different image can disappear on exec/exit before the task
+             * follows the link, so give the buffer its own lease. */
+            if (target->image.executable!=t->image.executable) {
+                pin=fcntl(pin,F_DUPFD_CLOEXEC,0);
+                if (pin<0) { result=-errno; break; }
+                t->fs.open=(struct md_fs_buffer_open){.fd=pin,.task_path=1};
+            }
+            md_descriptor_path(frame->source,getpid(),(unsigned)pin);
+            frame->source[sizeof(frame->source)-1]=0;
+        } else result=md_process_image_link(target->pid,target->image.process_image,process_image_memory(t,target),frame->reply.data,PATH_MAX);
         if (result<0) SUPERVISOR_TRACE("PROBE proc-image-link caller=%d target=%d error=%ld\n",t->pid,target->pid,result);
         break;
     }
@@ -936,7 +977,24 @@ void proc_lookup_start(struct thread *t) {
     unsigned long args[6];
     for (unsigned i=0;i<6;++i) args[i]=call->args[i];
     long nr=call->nr;
-    struct md_proc_file *file=proc_file_capture(t,(int)args[nr==SYS_mmap ? 4 : 0]);
+    int number=(int)args[nr==SYS_mmap ? 4 : 0];
+    struct md_fd_object *object=md_fd_origins_object(t->resources.files,number,NULL);
+    struct md_proc_file *file=md_proc_file_from_object(object);
+    if (!file) {
+        unsigned add=nr==SYS_fcntl && (unsigned)args[1]==F_GETFL
+            ? md_fs_anchor_status_flags(md_fs_anchor_direct(object)) : 0;
+        md_fd_object_release(object);
+        if (add) {
+            /* Keep this exact slot through the native status read. Mutable
+             * flags and errors are never reconstructed from the open. */
+            CHECK(!md_fd_order_move(&t->proc.lookup,&t->descriptors.order));
+            t->phase=IDLE;
+            t->descriptors.job=MD_FD_USE;
+            t->descriptors.flag_query=add;
+            execution_begin(t,call,regs,"pinned-file-flags");
+            return;
+        }
+    }
     t->proc.splice_write=!file;
     if (!file && (nr==SYS_sendfile || nr==SYS_tee || nr==SYS_splice || nr==SYS_copy_file_range))
         file=proc_file_capture(t,(int)args[nr==SYS_sendfile || nr==SYS_tee ? 1 : 2]);
@@ -1008,7 +1066,7 @@ void proc_lookup_start(struct thread *t) {
         execution_begin(t,call,NULL,"proc-lookup-mask");
         return;
     }
-    t->watch_wait=0;
+    t->watch_op=WATCH_BROKER_IO;
     if (!save_signal_mask(t,&t->execution.mask,"proc-lookup-mask")
             || !shield(t) || !skip(t->pid)) return;
     if (file || filesystem_call) {

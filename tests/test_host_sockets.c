@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "resource_protocol.h"
+#include "test_fd_capacity.h"
 #include "test_fd_count.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -6,6 +8,8 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/ipc.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -41,6 +45,21 @@ static void discard_right(int fd,char expected) {
     CHECK(recvmsg(fd,&m,0)==1 && byte==expected && (m.msg_flags&MSG_CTRUNC));
     CHECK(md_test_open_fds()==before);
 }
+static void receive_rights(int fd,void *data,size_t size,int *fds,unsigned count) {
+    union { struct cmsghdr header; char bytes[CMSG_SPACE(2*sizeof(int))]; } control={0};
+    struct iovec vec={data,size};
+    struct msghdr m={.msg_iov=&vec,.msg_iovlen=1,.msg_control=&control,.msg_controllen=sizeof(control)};
+    ssize_t received=recvmsg(fd,&m,MSG_CMSG_CLOEXEC);
+    if (received!=(ssize_t)size || (m.msg_flags&(MSG_CTRUNC|MSG_TRUNC)))
+        fprintf(stderr,"SCM_RIGHTS: expected %zu bytes and %u rights, got %zd bytes, control=%zu flags=%#x errno=%d\n",
+            size,count,received,(size_t)m.msg_controllen,m.msg_flags,received<0 ? errno : 0);
+    CHECK(received==(ssize_t)size && !(m.msg_flags&(MSG_CTRUNC|MSG_TRUNC)));
+    struct cmsghdr *c=CMSG_FIRSTHDR(&m);
+    CHECK(c && !CMSG_NXTHDR(&m,c) && c->cmsg_type==SCM_RIGHTS && c->cmsg_level==SOL_SOCKET
+        && c->cmsg_len==CMSG_LEN(count*sizeof(int)));
+    memcpy(fds,CMSG_DATA(c),count*sizeof(int));
+    for (unsigned i=0;i<count;i++) CHECK(fcntl(fds[i],F_GETFD)==FD_CLOEXEC);
+}
 static void rights(int fd,int sending,char byte) {
     union { struct cmsghdr header; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
     struct iovec vec={&byte,1};
@@ -55,11 +74,8 @@ static void rights(int fd,int sending,char byte) {
         CHECK(sendmsg(fd,&m,0)==1);
     } else {
         char expected=byte; byte=0;
-        CHECK(recvmsg(fd,&m,MSG_CMSG_CLOEXEC)==1 && byte==expected && !(m.msg_flags&MSG_CTRUNC));
-        struct cmsghdr *c=CMSG_FIRSTHDR(&m);
-        CHECK(c && c->cmsg_type==SCM_RIGHTS && c->cmsg_level==SOL_SOCKET && c->cmsg_len==CMSG_LEN(sizeof(memory)));
-        memcpy(&memory,CMSG_DATA(c),sizeof(memory));
-        CHECK(fcntl(memory,F_GETFD)==FD_CLOEXEC && pread(memory,&byte,1,0)==1 && byte==expected);
+        receive_rights(fd,&byte,1,&memory,1);
+        CHECK(byte==expected && pread(memory,&byte,1,0)==1 && byte==expected);
     }
     CHECK(!close(memory));
 }
@@ -101,6 +117,34 @@ static void busy_listener(int listener,const char *base,int abstract,int request
     put(response,'Q'); get(request,'I');
     close(arrive(listener)); close(queued);
     CHECK(!listen(listener,16)); put(response,'!');
+}
+static void serve_resource(const char *base,int request,int response) {
+    int listener=endpoint(base,0,1);
+    put(response,'!');
+    for (unsigned attempt=0;attempt<2;attempt++) {
+        if (attempt) busy_listener(listener,base,1,request,response);
+        int fd=arrive(listener),channel;
+        char hello;
+        receive_rights(fd,&hello,1,&channel,1);
+        CHECK(hello==LORIE_RESOURCE_HELLO);
+        int type=0;
+        socklen_t len=sizeof(type);
+        CHECK(!getsockopt(channel,SOL_SOCKET,SO_TYPE,&type,&len) && type==SOCK_SEQPACKET);
+        struct lorie_resource_request q={LORIE_RESOURCE_MAGIC,LORIE_RESOURCE_SHM,0,0};
+        CHECK(recv(fd,&q.id,sizeof(q.id),MSG_WAITALL)==sizeof(q.id));
+        CHECK(send(channel,&q,sizeof(q),MSG_NOSIGNAL)==sizeof(q));
+        struct pollfd pollfd={channel,POLLIN,0};
+        CHECK(poll(&pollfd,1,-1)==1);
+        struct lorie_resource_reply reply;
+        int exported[2];
+        receive_rights(channel,&reply,sizeof(reply),exported,2);
+        CHECK(!reply.error && !reply.reserved && reply.size==4096);
+        CHECK(!close(channel));
+        CHECK(pwrite(exported[0],"X",1,0)==1);
+        put(fd,'X'); get(fd,'!');
+        CHECK(!close(exported[0]) && !close(exported[1]) && !close(fd));
+    }
+    CHECK(!close(listener));
 }
 static void serve(const char *base,int request,int response,int abstract,int directory) {
     get(request,'?');
@@ -243,6 +287,38 @@ static void interrupted(const char *base) {
     replace=source=-1;
     get(fd,'F'); close(fd); close(pipefd[0]); close(pipefd[1]);
 }
+static void resource_client(void) {
+    struct sockaddr_un a;
+    socklen_t n=address(&a,GUEST,names[0],0);
+    get(0,'!');
+    close(dial(GUEST,names[0],1,EPROTOTYPE));
+    int id=syscall(SYS_shmget,IPC_PRIVATE,4096,0600); CHECK(id>=0);
+    volatile char *mapping=(void *)syscall(SYS_shmat,id,NULL,0); CHECK(mapping!=(void *)-1);
+    unsigned before=0;
+    for (unsigned attempt=0;attempt<2;attempt++) {
+        if (attempt) {
+            get(0,'Q'); interrupted(GUEST); put(1,'I'); get(0,'!');
+            CHECK(md_test_open_fds()==before);
+        }
+        int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); CHECK(fd>=0);
+        if (attempt) {
+            struct rlimit saved=md_test_fd_limit();
+            struct md_test_fd_fill fill={0};
+            md_test_fd_fill(&fill,fd);
+            CHECK(!connect(fd,(void *)&a,n));
+            md_test_fd_drain(&fill);
+            CHECK(!setrlimit(RLIMIT_NOFILE,&saved));
+        } else CHECK(!connect(fd,(void *)&a,n));
+        *mapping='-';
+        CHECK(write(fd,&id,sizeof(id))==sizeof(id));
+        get(fd,'X'); CHECK(*mapping=='X');
+        put(fd,'!'); CHECK(!close(fd));
+        if (!attempt) before=md_test_open_fds();
+        else CHECK(md_test_open_fds()==before);
+    }
+    CHECK(!syscall(SYS_shmdt,mapping) && !syscall(SYS_shmctl,id,IPC_RMID,NULL));
+    fprintf(stderr,"PASS resource route: preface, SHM export, interrupt, full guest table and FD balance\n");
+}
 static void client(const char *mode,const char *base,int readonly) {
     int abstract=!strcmp(mode,"abstract"),native=!strcmp(mode,"native");
     int directory=native || !strncmp(mode,"bind",4);
@@ -262,9 +338,9 @@ static void client(const char *mode,const char *base,int readonly) {
             CHECK(open(child,O_CREAT|O_EXCL|O_RDWR,0600)<0 && errno==EROFS);
         }
         DIR *dir=opendir(base); CHECK(dir);
-        int found=0;
-        for (struct dirent *e;(e=readdir(dir));) if (!strcmp(e->d_name,"stream")) found++;
-        CHECK(found==1 && !closedir(dir));
+        CHECK(md_test_directory_exact(dir,(const char *[]){".","..","regular","alias","loop","outside",
+            names[0],names[1],names[2],NULL}));
+        CHECK(!closedir(dir));
     } else CHECK(stat(path,&st)<0 && errno==ENOENT);
     for (int i=0;i<3;i++) {
         int fd=dial(base,names[i],i,0);
@@ -336,7 +412,8 @@ static void client(const char *mode,const char *base,int readonly) {
 int main(int argc,char **argv) {
     CHECK(argc>=3);
     if (!strcmp(argv[1],"guest")) {
-        client(argv[2],GUEST,!strcmp(argv[2],"bind-ro"));
+        if (!strcmp(argv[2],"resource")) resource_client();
+        else client(argv[2],GUEST,!strcmp(argv[2],"bind-ro"));
         return 0;
     }
     const char *mode=argv[1],*base=argv[2];
@@ -353,8 +430,10 @@ int main(int argc,char **argv) {
     close(request[1]); close(response[0]);
     pid_t server=fork(); CHECK(server>=0);
     if (!server) {
+        md_test_prepare_fd_export();
         unsigned before=md_test_open_fds();
-        serve(base,request[0],response[1],!strcmp(mode,"abstract"),native || !strncmp(mode,"bind",4));
+        if (!strcmp(mode,"resource")) serve_resource(base,request[0],response[1]);
+        else serve(base,request[0],response[1],!strcmp(mode,"abstract"),native || !strncmp(mode,"bind",4));
         CHECK(md_test_open_fds()==before);
         return 0;
     }

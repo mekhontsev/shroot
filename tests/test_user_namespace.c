@@ -536,14 +536,10 @@ static void proc_files(void) {
     md_identity_release(&stripped); md_identity_release(&parent);
 }
 static unsigned process_leaf_fds(const struct stat *leaf,int access) {
-    DIR *dir=opendir("/proc/self/fd"); assert(dir);
+    DIR *dir=opendir("/proc/thread-self/fd"); assert(dir);
     unsigned count=0;
-    for (;;) {
-        errno=0;
-        struct dirent *entry=readdir(dir);
-        if (!entry) { assert(!errno); break; }
-        if (entry->d_name[0]=='.') continue;
-        int fd; assert(sscanf(entry->d_name,"%d",&fd)==1);
+    for (int fd;(fd=md_test_fd_next(dir))>=0;) {
+        if (fd==dirfd(dir)) continue;
         struct stat st; assert(!fstat(fd,&st));
         if (st.st_dev!=leaf->st_dev || st.st_ino!=leaf->st_ino) continue;
         assert(fcntl(fd,F_GETFD)==FD_CLOEXEC);

@@ -24,6 +24,7 @@
 #include "fs_storage.h"
 #include "task_registry.h"
 #include "ipc_credentials.h"
+#include "socket_endpoint.h"
 #include "inode_internal.h"
 #include "inode_lifetime.h"
 #include "linux_abi.h"
@@ -68,9 +69,15 @@ void md_fs_view_execute(struct md_filesystem *fs, const struct md_fs_request *q,
     }
     int native=q->origin[0] && !q->origin[0]->view
         && (!q->path[0] || q->path[0][0]!='/' || (q->resolve&RESOLVE_IN_ROOT));
+    if (native && q->operation==MD_FS_REOPEN) {
+        md_fs_native_reopen(fs,q,out,output); return;
+    }
     if (native) *out=(struct md_fs_result){.fd=-1,
         .error=md_view_anchor_check(fs,q->directory[0],q->origin[0])};
-    if (native && !out->error) out->error=-EXDEV;
+    if (native && !out->error) {
+        out->error=-EXDEV;
+        out->host_fd=md_fs_descriptor_fallback(q);
+    }
     else if (!native && (md_mount_namespace_attached(fs->mounts) || q->origin[0] || q->origin[1]
             || md_view_policy_walk(fs,q)))
         md_fs_mounts_execute(fs,q,out,output);
@@ -127,12 +134,8 @@ static int watch_add(struct md_filesystem *fs, int instance, int object,
         if (r) return r;
     }
     if (!md_view_inode(mount)) {
-        int r=md_inode_watch_add(fs->store,instance,object,flags);
-        if (r==-EACCES || r==-EPERM) {
-            int fallback=md_pty_events_watch(fs->pty_events,fs->store,instance,object,flags);
-            if (fallback!=-EOPNOTSUPP) r=fallback;
-        }
-        return r;
+        int r=md_pty_events_watch(fs->pty_events,fs->store,instance,object,flags);
+        return r==-EOPNOTSUPP ? md_inode_watch_add(fs->store,instance,object,flags) : r;
     }
     struct md_fs_storage_scope scope;
     int r=md_fs_storage_enter(fs,mount,&scope);
@@ -167,7 +170,7 @@ static void task_accessed(struct md_filesystem *fs,const struct md_fs_request *q
     int directory=md_fs_task_directory(q->mode);
     *out=(struct md_fs_result){.fd=-1,.error=access->error};
     int fd=q->directory[0];
-    if (out->error==-EXDEV) out->error=syscall(SYS_faccessat2,fd,"",directory ? X_OK : W_OK,
+    if (access->host_fd) out->error=syscall(SYS_faccessat2,fd,"",directory ? X_OK : W_OK,
         AT_EMPTY_PATH|MD_AT_EACCESS) ? -errno : 0;
     if (out->error) return;
     if (directory) {
@@ -384,7 +387,7 @@ static void context_execute(struct md_fs_context *context,
     }
     const struct md_task_snapshot *task=&context->task;
     if (q->operation==MD_FS_SHM_CHANNEL) {
-        int fd=context->authenticated ? md_shm_bridge_connect(&fs->shm_bridge,task) : -EACCES;
+        int fd=context->authenticated ? md_shm_bridge_connect(&fs->shm_bridge,task,q->directory[0]) : -EACCES;
         *out=(struct md_fs_result){.fd=fd<0 ? -1 : fd,.error=fd<0 ? fd : 0};
         return;
     }
@@ -395,6 +398,19 @@ static void context_execute(struct md_fs_context *context,
         else md_ipc_credentials_execute(ipc,&task->identity,task->pid_group,q,out,output);
         return;
     }
+    if (q->operation==MD_FS_SOCKET_NAME) {
+        /* Names captured from the kernel belong to the live IPC namespace,
+         * not the caller's current root. Only a missing inode name needs
+         * the filesystem provider fallback. */
+        struct md_ipc_credentials *ipc=NULL;
+        int error=fs->ipc_store ? md_fs_ipc_authority(fs,&ipc) : -ENOENT;
+        char *data=output ? output->data : NULL;
+        if (!error) error=md_ipc_visible_name(ipc,q->path[0],data,output ? output->capacity : 0);
+        if (error!=-ENOENT || !md_inode_endpoint_channel(q->path[0])) {
+            *out=(struct md_fs_result){.fd=-1,.error=error,.size=error ? 0 : strlen(data)+1};
+            return;
+        }
+    }
     if (context->authenticated && !task->mounts) {
         *out=(struct md_fs_result){.fd=-1,.error=-ENOTSUP};
         return;
@@ -404,6 +420,8 @@ static void context_execute(struct md_fs_context *context,
     int previous_execute=fs->store->image_open;
     struct md_identity access;
     fs->store->identity=context->has_identity ? &task->identity : NULL;
+    /* Select once for the walk and all of its providers, also on resume.
+     * The original flags still govern any native access syscall. */
     if (context->has_identity && q->operation==MD_FS_ACCESS && !(q->flags&MD_AT_EACCESS)) {
         access=md_identity_access(&task->identity,0);
         fs->store->identity=&access;
@@ -452,13 +470,13 @@ static void context_execute(struct md_fs_context *context,
     }
     else if (q->operation==MD_FS_XATTR || q->operation==MD_FS_FXATTR) md_fs_xattr(fs,q,out,output);
     else md_fs_view_execute(fs,q,out,output);
-    if (out->error==-EXDEV && q->operation==MD_FS_PATH && q->mode==MD_FS_PATH_DISPLAY
+    if (out->host_fd && q->operation==MD_FS_PATH
             && output && output->data && output->capacity) {
         int error=md_host_fd_name(q->directory[0],output->data,output->capacity);
         /* Anonymous descriptions and native proc/device names retain their
          * kernel spelling. Storage paths still require guest translation. */
         if (!error && (*(char *)output->data!='/' || md_host_path(output->data))) {
-            out->error=0; out->size=strlen(output->data)+1;
+            out->host_fd=0; out->error=0; out->size=strlen(output->data)+1;
         }
     }
     if (boundary.requires_task_capture) out->requires_task_capture=1;
@@ -469,29 +487,28 @@ static void context_execute(struct md_fs_context *context,
     int proc_link_delegated=(out->error==-EACCES || out->error==-EPERM) && boundary.proc_link_mount
         && (q->operation==MD_FS_READLINK || (q->operation==MD_FS_STAT && (q->flags&AT_SYMLINK_NOFOLLOW))
             || (q->operation==MD_FS_OPEN && (md_fs_lookup_flags(q)&(O_PATH|O_NOFOLLOW))==(O_PATH|O_NOFOLLOW)));
-    if (proc_link_delegated) out->error=-EREMOTE;
-    if (out->error==-EREMOTE && boundary.path) {
+    if (proc_link_delegated) out->error=MD_FS_HOST_PATH;
+    if (out->error==MD_FS_HOST_PATH && boundary.path) {
         /* Implicit native proc bindings retain namespace capability checks
          * before either the worker or the calling task performs native IO. */
         int error=md_procfs_check(fs,NULL,boundary.path,1);
         if (error) out->error=error;
     }
-    if (out->error==-EREMOTE && fs->store->landlock) {
+    if (out->error==MD_FS_HOST_PATH && fs->store->landlock) {
         int error=md_fs_landlock_delegate(fs,q,boundary.path ? boundary.path : "");
         if (error) out->error=error;
     }
-    if (out->error==-EREMOTE && boundary.proc_entry)
+    if (out->error==MD_FS_HOST_PATH && boundary.proc_entry)
         md_fs_proc_task(fs,boundary.proc_entry,boundary.path,q,out,output);
-    if (out->error==-EXDEV && fs->store->landlock
-            && q->operation!=MD_FS_LINK && q->operation!=MD_FS_RENAME) {
-        int error=md_fs_landlock_native(fs,q,NULL,q->directory[0]);
-        if (error) out->error=error;
+    if (out->host_fd) {
+        int error=fs->store->landlock ? md_fs_landlock_native(fs,q,NULL,q->directory[0],0) : 0;
+        if (error) { out->host_fd=0; out->error=error; }
+        else md_fs_native_descriptor(fs,q,out,output);
     }
-    if (out->error==-EXDEV) md_fs_native_descriptor(fs,q,out,output);
     fs->store->boundary=previous_boundary;
-    if (out->error==-EREMOTE && !fs->store->landlock)
+    if (out->error==MD_FS_HOST_PATH && !fs->store->landlock)
         md_fs_native_boundary(fs,&boundary,q,out,output);
-    if (out->error==-EREMOTE && (boundary.mount_root || boundary.native_directory) && q->resolve) {
+    if (out->error==MD_FS_HOST_PATH && (boundary.mount_root || boundary.native_directory) && q->resolve) {
         /* The logical walker admitted this native root. Resolve the remaining
          * suffix under that root in one kernel operation, never discard the
          * application's openat2 constraints in a plain-open fallback. Crossing
@@ -510,13 +527,15 @@ static void context_execute(struct md_fs_context *context,
             if (!out->error) md_view_capture_open(fs,NULL,NULL,out,output,how.flags);
         }
     }
-    if (out->error==-EREMOTE) {
+    if (out->error==MD_FS_HOST_FD) {
+        out->host_fd=1; out->error=-EXDEV;
+    } else if (out->error==MD_FS_HOST_PATH) {
         if (boundary.path && boundary.capacity) {
             out->error=0; out->host_path=boundary.operand+1; out->size=strlen(boundary.path)+1;
             out->proc_namespace=boundary.proc_namespace;
             if (proc_link_delegated || q->operation==MD_FS_STAT)
                 out->info.mount_id=boundary.proc_link_mount;
-        }
+        } else out->error=-EREMOTE;
     }
     if (!out->error && (q->operation==MD_FS_MOUNT || (q->operation==MD_FS_FSCONFIG
             && q->mode==FSCONFIG_CMD_RECONFIGURE))) md_fs_mount_table_changed(fs);
@@ -589,7 +608,10 @@ void md_fs_context_execute(struct md_fs_context *context,
     int64_t begin=md_cost_begin(cost);
     struct md_fs_request mapped;
     const struct md_identity *id=context->has_identity ? &context->task.identity : NULL;
-    if (q->operation==MD_FS_OPEN_TREE && !(q->mode&OPEN_TREE_CLONE) && !q->value_size) {
+    if (q->operation==MD_FS_OPEN && q->flags!=md_open_effective_flags(q->flags)) {
+        mapped=*q; mapped.flags=md_open_effective_flags(q->flags);
+        q=&mapped;
+    } else if (q->operation==MD_FS_OPEN_TREE && !(q->mode&OPEN_TREE_CLONE) && !q->value_size) {
         /* Lookup-only open_tree is an ordinary path open at every provider,
          * including proc delegation. NOFOLLOW does not belong to its result. */
         mapped=*q;
@@ -656,28 +678,13 @@ static void inode_execute(struct md_filesystem *fs,
     case MD_FS_REOPEN:
         r=md_catalogue_reopen(images,s,first,(int)q->flags,!!(q->mode&MD_FS_REOPEN_MUTABLE),
             &delivery);
-        if (r==-EXDEV && (q->mode&MD_FS_REOPEN_NATIVE) && !(output && output->native_open_plan)) {
-            /* A retained native proc pin has no mount provider to enforce
-             * guest credentials. Reopening it must use the same admission. */
-            if (fstat(first,&st)) { r=-errno; break; }
-            char path[PATH_MAX];
-            struct stat projected=st;
-            r=md_procfs_native_metadata(fs,first,&projected,path,sizeof(path));
-            if (r>0) r=md_procfs_open_access(fs,path,&projected,q->flags);
-            if (r<0) break;
-            r=md_reopen_file(first,(int)q->flags,&st,&out->open_completion);
-            if ((r==-EACCES || r==-EPERM) && !(q->flags&(MD_O_ACCMODE|O_PATH|O_TRUNC|O_DIRECTORY
-                    |O_DIRECT|O_ASYNC|O_NOFOLLOW|O_CREAT|O_EXCL))) {
-                struct md_control_file file=md_readonly_file_new(first);
-                if (file.ops) {
-                    int carrier=file.ops->descriptor(file.context,(int)q->flags);
-                    out->error=md_fs_control_publish(carrier,file,NULL,s->identity,(int)q->flags,out,output);
-                    md_control_file_release(file); return;
-                }
-            }
+        if (r==-EXDEV && !q->origin[0] && (q->mode&MD_FS_REOPEN_NATIVE)) {
+            md_fs_native_reopen(fs,q,out,output); return;
         }
         goto opened;
-    case MD_FS_WATCH_CREATE: r = md_inode_watch_create(s, (int)q->flags|O_CLOEXEC); goto opened;
+    case MD_FS_WATCH_CREATE:
+        r=md_inode_watch_open(s,(int)q->flags|O_CLOEXEC,output ? output->object : NULL);
+        goto opened;
     case MD_FS_WATCH_PATH:
         r=md_inode_watch_add_path(s,second,first,a,q->flags);
         if (r>=0) { out->position=r; r=0; }
@@ -724,12 +731,7 @@ static void inode_execute(struct md_filesystem *fs,
     }
     case MD_FS_SOCKET_ADDRESS: case MD_FS_SOCKET_NAME:
         if (q->operation==MD_FS_SOCKET_ADDRESS) r=md_inode_socket_address(s,first,q->path[0],data,capacity);
-        else {
-            struct md_ipc_credentials *ipc=NULL;
-            r=fs->ipc_store ? md_fs_ipc_authority(fs,&ipc) : 0;
-            if (!r) r=ipc ? md_ipc_socket_path(ipc,a,data,capacity) : -ENOENT;
-            if (r==-ENOENT) r=md_inode_socket_name(s,a,data,capacity);
-        }
+        else r=md_inode_socket_name(s,a,data,capacity);
         if (!r) out->size = strlen(data) + 1;
         break;
     case MD_FS_CREATE: r = md_inode_create(s, first, a, q->mode); goto opened;
@@ -803,7 +805,11 @@ static void inode_execute(struct md_filesystem *fs,
             const struct md_view_mount *mount=fs->inode_mount ? fs->inode_mount
                 : fs->mounts ? &fs->mounts->base : NULL;
             unsigned policy=mount ? md_mount_policy_flags(&mount->policy) : 0;
-            int readonly=md_inode_store_readonly(s);
+            /* A pathname or retained placement has already selected this
+             * store. An inherited descriptor may instead belong to the host. */
+            int verify=!*a && !q->origin[0] && !fs->inode_mount;
+            if (verify && images) fd=md_catalogue_original_fd(images,s,fd);
+            int readonly=md_inode_store_fd_readonly(s,verify ? fd : -1);
             if (readonly<0) out->error=readonly;
             else {
                 if (readonly) policy|=MD_MOUNT_READONLY;
@@ -956,6 +962,9 @@ void md_fs_inode_execute(struct md_filesystem *fs, const struct md_fs_request *q
     if (fs->mounts && (fs->inode_mount ? md_view_readonly(fs->inode_mount)
             : !!(md_mount_policy_flags(&fs->mounts->base.policy)&MD_MOUNT_READONLY))) store->mount_readonly=1;
     inode_execute(fs,q,out,output);
+    /* Only the store can decline a foreign description here. A mounted
+     * provider's EXDEV, including on asynchronous resume, is its answer. */
+    if (out->error==-EXDEV && md_fs_descriptor_fallback(q)) out->host_fd=1;
     store->directory_pins=previous_pins;
     store->mount_readonly=readonly;
     store->nodev=nodev;

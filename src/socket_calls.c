@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "socket_abi.h"
+#include "iovec_abi.h"
 #include "socket_calls.h"
 #include "network_calls.h"
 #include "file_calls.h"
@@ -15,8 +16,7 @@
 #include "fd_range.h"
 #include "proc_paths.h"
 #include "raw.h"
-#include "fs_wire.h"
-#include "resource_protocol.h"
+#include "fs_rpc.h"
 #include "guest_execution.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -45,11 +45,20 @@ long md_socket_invoke(long nr, const unsigned long *a) {
         return md_guest_native_call(nr,a);
     return md_raw(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
 }
-/* Linux copies payload before the recvfrom address. Validate its in/out
- * length here, not before waiting for a datagram. */
+static int address_length_first;
+void md_socket_address_order(int length_first) {
+    address_length_first=length_first;
+}
+
+/* Linux copies payload before the recvfrom address. Order the two address
+ * writes as on the host: both faults and overlapping outputs observe it. */
 long md_socket_address_result(void *target,socklen_t capacity,void *length_address,const void *data,socklen_t size) {
     if ((int)capacity<0) return -EINVAL;
     socklen_t bytes=capacity<size ? capacity : size;
+    if (address_length_first) {
+        long error=md_write_memory(length_address,&size,sizeof(size));
+        return error || !bytes ? error : md_write_memory(target,data,bytes);
+    }
     long error=bytes ? md_write_memory(target,data,bytes) : 0;
     return error ? error : md_write_memory(length_address,&size,sizeof(size));
 }
@@ -74,24 +83,11 @@ static void connect_held(void *context,const char *path) {
 }
 static long resource_connect(const struct md_fs *fs,int fd,const struct sockaddr_un *address,unsigned length) {
     if (!fs->endpoint[0]) return -ENOTSUP;
-    int type=0; unsigned size=sizeof(type);
-    long r=RAW5(getsockopt,fd,SOL_SOCKET,SO_TYPE,&type,&size);
-    if (r<0) return r;
-    if (type!=SOCK_STREAM) return -EPROTOTYPE;
-    struct md_fs_request q={.operation=MD_FS_SHM_CHANNEL,.directory={-1,-1}};
+    struct md_fs_request q={.operation=MD_FS_SHM_CHANNEL,.directory={fd,-1},
+        .value=address,.value_size=length};
     struct md_fs_response response;
-    r=md_fs_call(fs->endpoint,5000,&q,&response);
-    if (!r) r=response.result.error;
-    if (r<0) return r;
-    int channel=response.result.fd;
-    r=connect_native(fd,address,length);
-    if (!r) {
-        char hello=LORIE_RESOURCE_HELLO;
-        do { r=md_fs_send_fds(fd,&hello,1,&channel,1); } while (r==-EINTR);
-        if (r==1) r=0;
-        else { RAW2(shutdown,fd,SHUT_RDWR); if (r>=0) r=-EIO; }
-    }
-    RAW1(close,channel); return r;
+    long r=md_fs_call(fs->endpoint,5000,&q,&response);
+    return r ? r : response.result.error;
 }
 long md_socket_pair(const struct md_fs *fs, const unsigned long *a, int offline,int private_table) {
     if (offline && (int)a[0]!=AF_UNIX) return -EAFNOSUPPORT;
@@ -109,7 +105,7 @@ long md_socket_pair(const struct md_fs *fs, const unsigned long *a, int offline,
 long md_socket_offline_error(long nr, const unsigned long *a) {
     /* Offline socketpairs have no address namespace or autobind. Payload and
      * SCM_RIGHTS on their established connection remain native. */
-    if (nr==SYS_sendto) return a[4] && a[5] ? -EOPNOTSUPP : 0;
+    if (nr==SYS_sendto) return a[4] && (unsigned)a[5] ? -EOPNOTSUPP : 0;
     if (nr==SYS_sendmmsg) return -EOPNOTSUPP;
     if (nr==SYS_sendmsg) {
         struct md_msghdr message;
@@ -225,7 +221,7 @@ static int message_remaining(const struct md_msghdr *message, unsigned sent) {
     if (md_page_size && sent == ((unsigned)INT_MAX & ~(md_page_size - 1))) return 0;
     // The successful send already validated the iovecs. A concurrent change
     // must not turn a completed message into an error or trigger a replay.
-    if (message->msg_iovlen > 1024) return 1;
+    if (message->msg_iovlen > MD_UIO_MAXIOV) return 1;
     size_t remaining = sent;
     for (size_t i = 0; i < message->msg_iovlen;) {
         struct iovec vectors[8];
@@ -245,7 +241,7 @@ static int message_remaining(const struct md_msghdr *message, unsigned sent) {
 long md_socket_send_batch(const struct md_fs *fs,const char *exe,const unsigned long *a,int routed) {
     unsigned count = (unsigned)a[2];
     if (!count) return md_socket_invoke(SYS_sendmmsg,a);
-    if (count > 1024) count = 1024; // Linux caps the vector at UIO_MAXIOV.
+    if (count > MD_UIO_MAXIOV) count = MD_UIO_MAXIOV;
     for (unsigned i = 0; i < count; ++i) {
         uintptr_t offset = i * sizeof(struct md_mmsghdr), pointer = a[1] + offset;
         long r = -EFAULT;
@@ -271,6 +267,43 @@ long md_socket_send_batch(const struct md_fs *fs,const char *exe,const unsigned 
     }
     return count;
 }
+static long output_address(const struct md_fs *fs,long nr,const unsigned long *a) {
+    unsigned index=nr==SYS_recvfrom ? 4 : 1;
+    if (!fs->endpoint[0]) return md_socket_invoke(nr,a);
+    int accepting=nr==SYS_accept4;
+    /* A null address suppresses peer output for accept/recvfrom. Name
+     * queries still return the projected size at zero buffer capacity. */
+    int project=a[index+1] && (a[index] || (!accepting && nr!=SYS_recvfrom));
+    if (project) {
+        /* SO_DOMAIN selects a fast path; only the requested call owns its
+         * error ordering. An unknown family can still use address projection. */
+        long family=domain((int)a[0]);
+        project=family<0 || family==AF_UNIX;
+    }
+    struct sockaddr_storage address;
+    unsigned length=sizeof(address);
+    unsigned long args[6];
+    if (project) {
+        memcpy(args,a,sizeof(args));
+        args[index]=(unsigned long)&address;
+        args[index+1]=(unsigned long)&length;
+    }
+    long result=md_socket_invoke(nr,project ? args : a);
+    if (result<0) return result;
+    long error=0;
+    int register_peer=accepting;
+    if (project) {
+        /* Registered clients have a transport name even when their guest
+         * address is unnamed. Inspect the kernel result before projection. */
+        register_peer=accepting && length>offsetof(struct sockaddr_un,sun_path) && address.ss_family==AF_UNIX;
+        error=md_namespace_socket_restore(fs,&address,&length,NULL);
+        if (!error) error=md_socket_address_output((void *)a[index],(void *)a[index+1],&address,length);
+    }
+    if (!error && register_peer)
+        error=md_socket_identity_call(fs,MD_IPC_ACCEPT,(int)result,-1,0,NULL,0);
+    if (error<0 && accepting) RAW1(close,result);
+    return error<0 ? error : result;
+}
 static long address_call(const struct md_fs *fs, const char *exe, long nr, const unsigned long *a) {
     unsigned long accepted[6];
     if (nr==SYS_accept) {
@@ -284,20 +317,15 @@ static long address_call(const struct md_fs *fs, const char *exe, long nr, const
     if (nr == SYS_getsockopt) return md_socket_identity_option(fs, a);
     if (nr == SYS_listen) {
         if (!fs->endpoint[0] || domain((int)a[0])!=AF_UNIX) return md_socket_invoke(nr,a);
-        long r = md_socket_identity_call(fs, MD_IPC_LISTEN_BEGIN, (int)a[0], -1, 0, NULL, 0);
-        if (r < 0) return r;
-        r = md_socket_invoke(nr, a);
+        long tracked = md_socket_identity_call(fs, MD_IPC_LISTEN_BEGIN, (int)a[0], -1, 0, NULL, 0);
+        if (tracked < 0) return tracked;
+        long r = md_socket_invoke(nr, a);
+        if (!tracked) return r;
         long published = md_socket_identity_call(fs, MD_IPC_LISTEN_END, (int)a[0], -1, r, NULL, 0);
         return r < 0 ? r : published;
     }
     if (nr == SYS_getsockname || nr == SYS_getpeername || nr == SYS_accept4
-            || nr == SYS_recvfrom) {
-        if (!fs->endpoint[0] || (nr == SYS_accept4 && !a[1]))
-            return md_socket_invoke(nr, a);
-        long family = domain((int)a[0]);
-        if (family < 0) return family;
-        return family == AF_UNIX ? md_namespace_socket_output(fs, nr, a) : md_socket_invoke(nr, a);
-    }
+            || nr == SYS_recvfrom) return output_address(fs,nr,a);
     if (nr == SYS_sendmmsg) {
         return fs->endpoint[0] ? md_socket_send_batch(fs,exe,a,0) : md_socket_invoke(nr,a);
     }
@@ -311,10 +339,6 @@ long md_socket_call(const struct md_fs *fs, const char *exe, long nr, const unsi
     if (!r && nr==SYS_bind && fs->endpoint[0] && domain((int)a[0])==AF_UNIX) {
         long error=md_socket_identity_call(fs,MD_IPC_BIND,(int)a[0],-1,0,NULL,0);
         if (error<0) r=error;
-    }
-    if (r >= 0 && (nr == SYS_accept || nr == SYS_accept4) && fs->endpoint[0]) {
-        long error = md_socket_identity_call(fs, MD_IPC_ACCEPT, (int)r, -1, 0, NULL, 0);
-        if (error < 0 && error != -EAFNOSUPPORT && error != -EPROTOTYPE) { RAW1(close, r); return error; }
     }
     return r;
 }

@@ -57,13 +57,17 @@ int md_fs_landlock_scope(struct md_filesystem *fs,const struct md_view_mount *mo
     return 0;
 }
 int md_fs_landlock_native(struct md_filesystem *fs,const struct md_fs_request *q,
-        struct md_view_mount *mount,int fd) {
+        struct md_view_mount *mount,int fd,mode_t kind) {
     if (!fs->store->landlock) return 0;
     if (q->operation==MD_FS_LINK || q->operation==MD_FS_RENAME) return -EOPNOTSUPP;
-    struct stat st={.st_mode=S_IFREG};
-    if (fd>=0 && fstat(fd,&st)) return -errno;
-    uint64_t access=requested(q,st.st_mode,fd>=0);
-    if (!access) return 0;
+    if (fd>=0 && !(kind&S_IFMT) && (q->operation==MD_FS_OPEN || q->operation==MD_FS_REOPEN
+            || q->operation==MD_FS_OPEN_OBJECT)) {
+        struct stat st;
+        if (fstat(fd,&st)) return -errno;
+        kind=st.st_mode;
+    }
+    uint64_t access=requested(q,kind,fd>=0 || (kind&S_IFMT));
+    if (!md_landlock_handles(fs->store->landlock,access)) return 0;
     /* Native grants need a provider-owned ancestry contract. Until present,
      * only a retained guest mountpoint can supply inherited authority; an
      * arbitrary inherited host FD is not underneath the guest root. */

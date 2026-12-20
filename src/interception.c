@@ -5,13 +5,18 @@
 #include "interception_program.h"
 #include "linux_abi.h"
 #include "fd_client.h"
+#include "socket_calls.h"
 #include "fd_inbox.h"
+#include "descriptor_capture.h"
 #include "fd_cleanup.h"
 #include "fs_buffer.h"
 #include "fs_wire.h"
 #include "adapter_buffer.h"
 #include "process_owner.h"
 #include "host_policy.h"
+#include "guest_transfer.h"
+#include "cooperative_native.h"
+#include "svc_runtime.h"
 #include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -34,14 +39,12 @@ long md_guest_export(int descriptor) {
         reply=md_guest_export_control(MD_EXPORT_OBSERVED,cookie,flags<0 ? 0 : flags,length,error);
     }
     if (reply.endpoint==MD_EXPORT_ADMIT) {
-        long installed=RAW1(prctl,MD_GUEST_FD_CHANNEL);
+        long installed=md_descriptor_capture_validate(&descriptor,1);
+        if (!installed) installed=RAW1(prctl,MD_GUEST_FD_CHANNEL);
         int joined=-1;
         if (installed==MD_FD_INBOX_REQUIRED) installed=md_guest_channel_inbox(MD_GUEST_FD_CHANNEL,&joined);
         reply=md_guest_export_control(MD_EXPORT_READY,0,0,0,installed<0 ? (int)installed : 0);
         if (reply.endpoint<0 && joined>=0 && installed<0) md_fd_inbox_close(joined);
-        /* Cold admission must not turn an invalid application source into the
-         * infrastructure endpoint which just occupied that number. */
-        if (reply.endpoint>=0 && reply.endpoint==descriptor) descriptor=-1;
     }
     if (reply.endpoint<0) return reply.endpoint;
     if (!reply.token) return -EPROTO;
@@ -70,68 +73,57 @@ static long md_guest_receive_open(unsigned flags) {
 
 struct ready_reply { long capabilities, channel; };
 extern struct ready_reply md_guest_ready(int, const char *, uint64_t, const struct md_interception_abi *);
-extern void md_guest_done(void), md_guest_allocate(void), md_guest_allocated(void);
-extern char md_guest_ready_checkpoint[],md_guest_done_checkpoint[],md_guest_export_control_checkpoint[];
-extern char md_guest_fd_control_checkpoint[],md_guest_buffer_control_checkpoint[],md_guest_task_control_checkpoint[];
-extern char md_guest_exported_checkpoint[],md_enter_checkpoint[];
+extern void md_guest_done(void), md_guest_allocate(void);
 extern void md_guest_dispatch_entry(void);
 extern void md_guest_exported(void);
-#include "guest_transfer.h"
 extern char md_guest_copy_begin[], md_guest_copy_end[], md_pair_stored[];
 extern char md_guest_watch_gate[], md_guest_watch_return[];
 extern char md_guest_native_return[];
 extern char md_guest_ipc_wait[];
-extern struct md_fd_observation md_guest_fd_control(unsigned, uint64_t, long, long);
 extern char md_guest_anchor_return[];
-extern long md_guest_buffer_control(unsigned, unsigned long, unsigned long);
-extern char md_guest_task_control[], md_guest_task_call[], md_guest_task_return[];
+extern char md_guest_task_call[], md_guest_task_return[];
 extern char md_guest_task_abort[], md_guest_task_abort_return[];
-extern char md_guest_task_collect[], md_guest_task_collected[];
+extern char md_guest_task_collect[];
 extern char md_fd_inbox_closed[];
-extern char md_guest_task_completed[], md_guest_watch_completed[];
-extern char md_guest_compare_exchange[], md_guest_exchanged[];
+extern char md_guest_compare_exchange[];
 extern char md_guest_buffer_admitted[];
-#include "cooperative_native.h"
-#include "svc_runtime.h"
-#include "svc_direct.h"
-#include "task_checkpoint.h"
 extern char __executable_start[],_etext[];
 extern char md_guest_signal_entry[],md_guest_signal_entry_committed[],md_guest_signal_entry_end[];
+#define DECLARE_CHECKPOINT(field,symbol) extern const unsigned char symbol[];
+MD_CHECKPOINT_SITES(DECLARE_CHECKPOINT)
+#undef DECLARE_CHECKPOINT
 static struct md_interception_abi abi = {
+#define PUBLISH_CHECKPOINT(field,symbol) .field=(uintptr_t)symbol,
+    MD_CHECKPOINT_SITES(PUBLISH_CHECKPOINT)
+#undef PUBLISH_CHECKPOINT
     .code_begin=(uintptr_t)__executable_start,.code_end=(uintptr_t)_etext,
     .signal_entry=(uintptr_t)md_guest_signal_entry,
     .signal_entry_committed=(uintptr_t)md_guest_signal_entry_committed,
     .signal_entry_end=(uintptr_t)md_guest_signal_entry_end,
     .svc_runtime=(uintptr_t)&md_svc_runtime,
-    .svc_return=(uintptr_t)md_svc_signal_checkpoint,
     .cooperative_registration=(uintptr_t)&md_cooperative_registration,
     .native_begin=(uintptr_t)md_cooperative_native,
     .native_call=(uintptr_t)md_cooperative_native_call,
     .native_return=(uintptr_t)md_cooperative_native_return,
     .native_end=(uintptr_t)md_cooperative_native_end,
-    .task_control=(uintptr_t)md_guest_task_control_checkpoint, .task_call=(uintptr_t)md_guest_task_call,
+    .task_call=(uintptr_t)md_guest_task_call,
     .task_return=(uintptr_t)md_guest_task_return, .task_abort=(uintptr_t)md_guest_task_abort,
     .task_abort_return=(uintptr_t)md_guest_task_abort_return,
-    .task_completed=(uintptr_t)md_guest_task_completed,
-    .compare_exchange=(uintptr_t)md_guest_compare_exchange, .exchanged=(uintptr_t)md_guest_exchanged,
-    .task_collect=(uintptr_t)md_guest_task_collect, .task_collected=(uintptr_t)md_guest_task_collected,
+    .compare_exchange=(uintptr_t)md_guest_compare_exchange,
+    .task_collect=(uintptr_t)md_guest_task_collect,
     .task_inbox=(uintptr_t)md_private_fd_receive,
     .task_clear=(uintptr_t)md_close_fd_mask,
     .inbox_closed=(uintptr_t)md_fd_inbox_closed,
-    .buffer_control=(uintptr_t)md_guest_buffer_control_checkpoint,
     .buffer_admit=(uintptr_t)md_guest_buffer_admitted,
     .buffer_result=(uintptr_t)md_guest_buffer_result,
     .buffer_enter=(uintptr_t)md_guest_buffer_admit,
-    .fd_control=(uintptr_t)md_guest_fd_control_checkpoint,
     .capture_gate=(uintptr_t)md_guest_anchor_return,
     .ipc_wait = (uintptr_t)md_guest_ipc_wait,
     .magic = MD_INTERCEPTION_MAGIC, .size = sizeof(struct md_interception_abi),
-    .ready = (uintptr_t)md_guest_ready_checkpoint, .done = (uintptr_t)md_guest_done_checkpoint,
     .done_entry = (uintptr_t)md_guest_done,
     .exported_entry = (uintptr_t)md_guest_exported,
-    .allocate = (uintptr_t)md_guest_allocate, .allocated = (uintptr_t)md_guest_allocated,
+    .allocate = (uintptr_t)md_guest_allocate,
     .dispatch = (uintptr_t)md_guest_dispatch_entry, .export_fd = (uintptr_t)md_guest_export,
-    .exported = (uintptr_t)md_guest_exported_checkpoint, .export_control = (uintptr_t)md_guest_export_control_checkpoint,
     .proc_open=(uintptr_t)md_guest_open_proc_fds, .proc_open_path=(uintptr_t)proc_fds_path,
     .receive_open=(uintptr_t)md_guest_receive_open,
     .transfer = (uintptr_t)md_guest_transfer,
@@ -140,9 +132,7 @@ static struct md_interception_abi abi = {
     .copy_begin = (uintptr_t)md_guest_copy_begin, .copy_end = (uintptr_t)md_guest_copy_end,
     .pair_stored=(uintptr_t)md_pair_stored,
     .watch_gate = (uintptr_t)md_guest_watch_gate,
-    .watch_return = (uintptr_t)md_guest_watch_return,
-    .watch_completed = (uintptr_t)md_guest_watch_completed,
-    .enter = (uintptr_t)md_enter_checkpoint
+    .watch_return = (uintptr_t)md_guest_watch_return
 };
 
 static int bootstrap_inbox;
@@ -223,6 +213,7 @@ int md_interception_install(int inherited,int observe_code_writes) {
             return (int)reply.capabilities;
         }
         capabilities=(int)reply.capabilities;
+        md_socket_address_order(!!(capabilities&MD_INTERCEPTION_ADDRESS_LENGTH_FIRST));
         /* Exec inherits the installed program. Reconstruct the same routes
          * without probing again under the new image's policy. */
         if (inherited) {

@@ -52,6 +52,12 @@ static void string_operands(void) {
         if (nr==SYS_setxattr || nr==SYS_lsetxattr || nr==SYS_fsetxattr) args[4]=0;
         struct md_fs_syscall decoded;
         struct md_fs_request request;
+        if (nr==SYS_unlinkat || nr==SYS_linkat || nr==SYS_renameat2) {
+            assert(md_fs_syscall_decode(&decoded,&request,nr,args,4096)==-EINVAL);
+            uint64_t high=UINT64_C(1)<<32;
+            if (nr==SYS_unlinkat) args[2]=high|AT_REMOVEDIR;
+            else args[4]=high|(nr==SYS_linkat ? AT_SYMLINK_FOLLOW : RENAME_EXCHANGE);
+        }
         int result=md_fs_syscall_decode(&decoded,&request,nr,args,4096);
         if (nr!=SYS_openat2 && nr!=SYS_getuid && nr!=SYS_close && nr!=-1) assert(result>0);
         if (result>0) {
@@ -165,8 +171,8 @@ static void open_admission(void) {
         unsigned flags=O_PATH | (i&1 ? O_DIRECTORY : 0) | (i&2 ? O_CLOEXEC : 0)
             | (i&4 ? O_NOFOLLOW : 0);
         uint64_t args[]={AT_FDCWD,1,flags,0,0,0};
-        for (unsigned birth=0;birth<2;++birth)
-            assert(md_open_native_plan(flags,birth));
+        for (unsigned named=0;named<2;++named)
+            assert(md_open_native_plan(flags,named));
         assert(md_entry_native_open(SYS_openat,args));
         assert(md_open_native_kind(flags,S_IFDIR));
         assert(md_open_native_kind(flags,S_IFREG)==!(flags&O_NOFOLLOW));
@@ -176,7 +182,11 @@ static void open_admission(void) {
         assert(opened==flags && !strcmp(path,flags&O_NOFOLLOW ? "/proc/123/fd/456/" : "/proc/123/fd/456"));
     }
     assert(md_open_native_plan(O_RDONLY|O_NOFOLLOW,0));
+    assert(!md_open_native_kind(O_RDONLY|O_NOFOLLOW,S_IFREG));
+    assert(md_open_native_kind(O_RDONLY|O_NOFOLLOW,S_IFDIR));
+    assert(!md_open_native_plan(O_CREAT|O_EXCL|O_RDWR|O_NOFOLLOW,1));
     assert(md_open_native_plan(O_CREAT|O_EXCL|O_RDWR,1));
+    assert(!md_open_native_plan(O_CREAT|O_EXCL|O_RDWR,0));
     puts("PASS native open admission: directory NOFOLLOW plans, exact non-directory custody and source flags");
 }
 

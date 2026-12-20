@@ -2,6 +2,7 @@
 #include "host_open.h"
 #include "linux_abi.h"
 #include "file_permissions.h"
+#include "file_write.h"
 #include "procfs_view.h"
 #include "startup_progress.h"
 #include "directory_cursor.h"
@@ -119,16 +120,7 @@ int md_procfs_kernel_snapshot(int upper,int lower) {
     if (size<0 || (size_t)size>=sizeof(text)) return -EOVERFLOW;
     int fd=openat(upper,"version",O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0444);
     if (fd<0) return -errno;
-    size_t offset=0;
-    int error=0;
-    while (offset<(size_t)size) {
-        ssize_t n=write(fd,text+offset,(size_t)size-offset);
-        if (n<0 && errno==EINTR) continue;
-        if (n<=0) { error=n<0 ? -errno : -EIO; break; }
-        offset+=(size_t)n;
-    }
-    if (close(fd) && !error) error=-errno;
-    return error;
+    return md_file_write_close(fd,text,(size_t)size);
 }
 struct md_provider_tree *md_procfs_new(int parent,const char *text,const struct md_identity *id,
         const struct md_startup_progress *progress) {
@@ -337,7 +329,7 @@ int md_procfs_ownership(struct md_filesystem *fs,const char *path,struct stat *s
     return 0;
 }
 int md_procfs_task_access(struct md_filesystem *fs,const char *path,const struct stat *st,
-        unsigned mode,int effective) {
+        unsigned mode) {
     if (mode&~7U) return -EINVAL;
     /* Linux's fd directory grants its own thread group access after set-ID.
      * Other process directories, including fdinfo, retain ordinary DAC. */
@@ -352,8 +344,7 @@ int md_procfs_task_access(struct md_filesystem *fs,const char *path,const struct
             if (own) return 0;
         } else if (error!=-ESRCH) return error;
     }
-    struct md_identity actor=md_identity_access(fs->store->identity,effective);
-    return md_file_permissions(st,mode,&actor);
+    return md_file_permissions(st,mode,fs->store->identity);
 }
 int md_procfs_noatime(struct md_filesystem *fs,int fd,const char *path) {
     struct stat st;
@@ -366,7 +357,7 @@ int md_procfs_open_access(struct md_filesystem *fs,const char *path,const struct
     if (flags&O_PATH) return 0;
     unsigned mode=(flags&MD_O_ACCMODE)==O_RDWR ? R_OK|W_OK : (flags&MD_O_ACCMODE)==O_WRONLY ? W_OK : R_OK;
     if (flags&O_TRUNC) mode|=W_OK;
-    int error=md_procfs_task_access(fs,path,st,mode,1);
+    int error=md_procfs_task_access(fs,path,st,mode);
     return error ? error : md_procfs_content_access(fs,path);
 }
 static ino_t catalogue_inode(const char *name) {
@@ -547,10 +538,6 @@ static int network_link_visible(const struct md_network_names *links,const char 
     for (unsigned i=0;i<links->count;++i) if (!strcmp(name,links->names[i])) return 1;
     return 0;
 }
-static int magic_link(enum md_proc_kind kind) {
-    return md_proc_object_link(kind)
-        || (kind>=MD_PROC_NS_USER && kind<=MD_PROC_NS_CGROUP) || kind==MD_PROC_NS_UNSUPPORTED;
-}
 struct proc_lookup {
     struct md_provider_lookup base;
     struct md_fs_task_input input;
@@ -627,21 +614,21 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
             if (*tail) return -ENOTDIR;
             md_fs_anchor_release(boundary->proc_entry); boundary->proc_entry=NULL;
             int error=md_view_anchor_child(fs,view,mount,fd,parent,name,&boundary->proc_entry);
-            return error ? error : -EREMOTE;
+            return error ? error : MD_FS_HOST_PATH;
         }
         if (no_links || (resolve&RESOLVE_NO_MAGICLINKS)) {
-            if (magic_link(kind) && (follow_final || (selected.tail && *selected.tail))) return -ELOOP;
+            if (md_proc_magic_link(kind) && (follow_final || (selected.tail && *selected.tail))) return -ELOOP;
             /* Unclassified task-affine suffixes cannot discard the selected
              * mount's traversal policy when delegated to a native provider. */
             if (kind==MD_PROC_NONE && *tail) return -EOPNOTSUPP;
         }
         int sysctl=md_proc_file_sysctl((enum md_proc_file_kind)(kind-MD_PROC_UID_MAP));
-        int link_inode=magic_link(kind) && !follow_final && selected.tail && !*selected.tail;
+        int link_inode=md_proc_magic_link(kind) && !follow_final && selected.tail && !*selected.tail;
         boundary->proc_link_mount=link_inode ? mount->id : 0;
         /* Namespace links exist in the guest even when CONFIG_*_NS is absent
          * on Android. Their no-follow metadata belongs to the same provider
          * as their target, never to a coincidentally present host proc link. */
-        if (kind>=MD_PROC_NS_USER && kind<=MD_PROC_NS_CGROUP) return -EREMOTE;
+        if (kind>=MD_PROC_NS_USER && kind<=MD_PROC_NS_CGROUP) return MD_FS_HOST_PATH;
         if (link_inode && boundary->proc_link_descriptor) {
             int captured=(int)(boundary->proc_link_descriptor-1);
             char actual[PATH_MAX];
@@ -656,7 +643,7 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
         }
         if (!link_inode && !sysctl && kind!=MD_PROC_MAX_USER_NAMESPACES && !md_proc_catalogue(kind) && kind!=MD_PROC_KERNEL_POLICY
                 && (!fs->actor || !md_network_namespace_managed(fs->actor->network)
-                || !md_proc_network_sysctl(kind))) return -EREMOTE;
+                || !md_proc_network_sysctl(kind))) return MD_FS_HOST_PATH;
     }
     int next;
     if (carrier && mount->provider) {
@@ -722,14 +709,14 @@ ssize_t md_procfs_readlink(struct md_filesystem *fs,const struct md_view_mount *
         struct md_proc_path ref=md_proc_path_for(path,0,0);
         enum md_proc_kind kind=md_proc_target_kind(&ref);
         struct md_inode_boundary *boundary=fs->store->boundary;
-        if (magic_link(kind) && boundary && boundary->path) {
+        if (md_proc_magic_link(kind) && boundary && boundary->path) {
             /* The link inode retains this mount for stat/open(NO_FOLLOW).
              * Only its target text needs the caller's virtual FD/namespace. */
             size_t length=strlen(path)+1;
             if (length>boundary->capacity) return -ENAMETOOLONG;
             memcpy(boundary->path,path,length);
             boundary->proc_namespace=md_pid_namespace_inode(mount->pid_namespace);
-            return -EREMOTE;
+            return MD_FS_HOST_PATH;
         }
         ssize_t n=readlinkat(fd,"",data,capacity); return n<0 ? -errno : n;
     }
@@ -789,15 +776,10 @@ ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *
             : syscall(SYS_getdents64,fd,data,capacity);
         if (n<0 && !entries) n=-errno;
         struct md_inode_boundary *boundary=fs->store->boundary;
-        if ((n==-EACCES || n==-EPERM || n==-ENOENT) && boundary && boundary->path) {
-            /* No namespace remapping or filtering is needed here. The native
-             * cursor and access check belong to the actual reading task. */
-            size_t length=strlen(path)+1;
-            if (length>boundary->capacity) return -ENAMETOOLONG;
-            memcpy(boundary->path,path,length);
-            boundary->proc_namespace=md_pid_namespace_inode(mount->pid_namespace);
-            return -EREMOTE;
-        }
+        /* Only the unfiltered kernel cursor can return to the reading task.
+         * A merged directory cannot be replaced by its lower description. */
+        if (!entries && (n==-EACCES || n==-EPERM || n==-ENOENT) && boundary && boundary->path)
+            return MD_FS_HOST_FD;
         return n;
     }
     /* Repack into caller storage: a namespace number may have more digits

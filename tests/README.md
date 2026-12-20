@@ -134,6 +134,14 @@ startup, fork/exec/wait, exit status, arguments, environment, hardlink/symlink
 metadata and descriptor isolation. `--depth 3` extends this to eight combinations
 and 24 launches. Both depths pass on the Android Termux host above.
 
+The debugger, signal, mapping and wait cases default to one runtime.
+Pass `--depth N` to run the same C workload in the innermost of N runtimes.
+The runner creates a separate store for each level and tries all selected
+Base/lazy combinations. `--native-control` runs the host control only once.
+The mapping case runs the two SHM_LOCK launches under one parent. This lets
+the second launch unlock the segment while the first launch's resident is
+still alive, including when that parent is itself a guest.
+
 In the distribution test, Alpine hosts Debian. All 272 native functional cases
 completed from Debian across the full run and focused rechecks, including FIFO
 and two-layer OCI import into Debian's inode-backed temporary directory. The

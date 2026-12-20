@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "image_export.h"
 #include "image_files.h"
-#include "image_io.h"
+#include "file_write.h"
 #include "image_publish.h"
 #include "inode_store.h"
 #include <errno.h>
@@ -24,7 +24,7 @@ static int copy_file(int input, int target, const char *name, struct export_stat
         if (!count) break;
         if ((size_t)count > state->bytes) { r = -E2BIG; break; }
         state->bytes -= (size_t)count;
-        r = md_image_write(output, state->data, (size_t)count);
+        r = md_file_write_all(output, state->data, (size_t)count);
     }
     if (close(output) && !r) r = -errno;
     return r;

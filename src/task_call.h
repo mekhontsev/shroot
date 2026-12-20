@@ -38,6 +38,7 @@ struct md_task_call {
     enum md_task_call_effect effect;
     int restarting, restart_pending, replaced_entry, cancelled_entry, retire_entry, admitted_entry;
     int interrupt_requested, interrupt_pending, interrupted_entry;
+    int service_interrupt;
     enum md_task_call_boundary boundary;
     struct user_pt_regs saved, entry;
     uintptr_t call,returned;

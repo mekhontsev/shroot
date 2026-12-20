@@ -40,6 +40,7 @@ void md_memory_release(struct md_interception_memory *);
 int md_memory_exposure_begin(struct md_interception_memory *,struct md_interception_memory **lease);
 void md_memory_exposure_end(struct md_interception_memory **lease,int published);
 int md_memory_exposed(const struct md_interception_memory *);
+/* Zero means no stack was borrowed. It can be returned but never added. */
 uintptr_t md_memory_stack_take(struct md_interception_memory *);
 int md_memory_stack_add(struct md_interception_memory *, uintptr_t);
 void md_memory_stack_return(struct md_interception_memory *, uintptr_t);

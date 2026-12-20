@@ -35,6 +35,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include "test_seized_child.h"
 #include <time.h>
 #include <unistd.h>
 
@@ -212,7 +213,7 @@ static void retained_termination(void) {
 enum { CREATOR=INT_MAX-1, RETAINER=INT_MAX };
 static struct user_pt_regs creator_regs,actor_regs;
 static struct ptrace_syscall_info creator_stop;
-static unsigned unmaps;
+static unsigned unmaps,actor_listens;
 static long setup_trace(int request,pid_t pid,void *address,void *data) {
     assert(pid==CREATOR || pid==RETAINER);
     struct user_pt_regs *regs=pid==CREATOR ? &creator_regs : &actor_regs;
@@ -228,6 +229,7 @@ static long setup_trace(int request,pid_t pid,void *address,void *data) {
             }
             break;
         }
+        case PTRACE_LISTEN: assert(pid==RETAINER && !address && !data); ++actor_listens; break;
         case PTRACE_GET_SYSCALL_INFO: *(struct ptrace_syscall_info *)data=creator_stop; break;
         case PTRACE_GETSIGMASK: *(uint64_t *)data=UINT64_MAX; break;
         case PTRACE_GETSIGINFO: case PTRACE_SETSIGMASK: case PTRACE_INTERRUPT:
@@ -264,6 +266,13 @@ static void cancelled_probe(enum probe_loss loss) {
     assert(!md_task_retained_begin(&r,setup_trace,CREATOR,MD_TASK_CALL_USER,&saved,&abi));
     r.actor=RETAINER; /* No proc directory or status for this synthetic TID. */
     if (loss!=LATE_CREATOR) assert(!creator_result(&r,RETAINER));
+    if (loss==LATE_CREATOR || loss==LOSE_ACTOR) {
+        int group=(PTRACE_EVENT_STOP<<16)|(SIGSTOP<<8)|0x7f;
+        int stage=r.stage;
+        actor_listens=0;
+        assert(!md_task_retained_event(&r,RETAINER,group));
+        assert(actor_listens==1 && r.stage==stage);
+    }
     assert(!md_task_retained_event(&r,RETAINER,stopped(PTRACE_EVENT_STOP)));
     assert(r.stage==SYS_close_range && !actor_result(&r,-ENOSYS));
     assert(r.stage==SYS_mmap);
@@ -427,21 +436,9 @@ static pid_t retain_mm(pid_t pid,int expected_error,enum cleanup_case test) {
         names[test],range,maps,probes,releases,retained.error);
     return retained.actor;
 }
-static void seize(pid_t child) {
-    unsigned long options=PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACEFORK|PTRACE_O_TRACECLONE
-        |PTRACE_O_TRACEEXEC|PTRACE_O_TRACEEXIT|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL;
-    assert(!ptrace(PTRACE_SEIZE,child,NULL,(void *)options));
-}
 static pid_t seized_child(void) {
-    int channel[2]; assert(!pipe2(channel,O_CLOEXEC));
-    pid_t child=fork(); assert(child>=0);
-    if (!child) {
-        close(channel[1]); char ready; assert(read(channel[0],&ready,1)==1); close(channel[0]);
-    } else {
-        close(channel[0]); seize(child);
-        assert(write(channel[1],"r",1)==1); close(channel[1]);
-    }
-    return child;
+    return md_test_fork_seized(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACEFORK|PTRACE_O_TRACECLONE
+        |PTRACE_O_TRACEEXEC|PTRACE_O_TRACEEXIT|PTRACE_O_TRACESECCOMP,MD_TEST_TRACE_RUNNING);
 }
 static void kill_agent(pid_t agent) {
     assert(!kill(agent,SIGKILL));

@@ -4,6 +4,9 @@
 #include "task_filter.h"
 #include "task_quiesce.h"
 #include "interception.h"
+#include "test_seized_child.h"
+#include "test_one_fd.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <elf.h>
 #include <errno.h>
@@ -63,16 +66,20 @@ static void check_registers(const struct user_pt_regs *saved,const struct user_p
         saved->sp,now->sp,saved->pc,now->pc,saved->pstate,now->pstate);
     assert(!memcmp(saved,now,sizeof(*saved)));
 }
+static pid_t wait_task(pid_t pid,int *status) {
+    /* EVENT_WAIT: exact tracee stop/exit; the fixture runner bounds failure. */
+    pid_t got;
+    do { got=waitpid(pid,status,__WALL); } while (got<0 && errno==EINTR);
+    return got;
+}
 static int stop(pid_t pid) {
-    /* EVENT_WAIT: exact tracee stop/exit; fixture alarm bounds failure. */
-    int status; pid_t got;
-    do { got=waitpid(pid,&status,__WALL); } while (got<0 && errno==EINTR);
+    int status; pid_t got=wait_task(pid,&status);
     assert(got==pid); return status;
 }
+enum { TRACE_CALLS=PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP };
 static void unexpected_trap(int number) { (void)number; _exit(92); }
-static void child(int start,int reader,int ep,struct shared *shared,int denied,int reading,int protected) {
-    assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-    char byte; assert(read(start,&byte,1)==1);
+static void child(int reader,int ep,struct shared *shared,int denied,int reading,int protected) {
+    char byte;
     if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
     struct sigaction trap={.sa_handler=unexpected_trap},observed;
     sigemptyset(&trap.sa_mask); assert(!sigaction(SIGTRAP,&trap,NULL));
@@ -148,16 +155,12 @@ static void install(pid_t pid,int fd,struct shared *shared,const struct user_pt_
 static int run(int denied,int reading,int protected) {
     struct shared *shared=mmap(NULL,sizeof(*shared),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(shared!=MAP_FAILED);
-    int start[2],data[2]; assert(!pipe2(start,O_CLOEXEC) && !pipe2(data,O_CLOEXEC));
+    int data[2]; assert(!pipe2(data,O_CLOEXEC));
     int ep=epoll_create1(EPOLL_CLOEXEC); assert(ep>=0);
     struct epoll_event event={.events=EPOLLIN,.data.u64=123};
     assert(!epoll_ctl(ep,EPOLL_CTL_ADD,data[0],&event));
-    pid_t pid=fork(); assert(pid>=0);
-    if (!pid) child(start[0],data[0],ep,shared,denied,reading,protected);
-    assert(!ptrace(PTRACE_SEIZE,pid,0,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(!ptrace(PTRACE_INTERRUPT,pid,0,0));
-    assert(WIFSTOPPED(stop(pid)));
-    assert(write(start[1],"s",1)==1);
+    pid_t pid=md_test_fork_seized(TRACE_CALLS,MD_TEST_TRACE_STOPPED);
+    if (!pid) child(data[0],ep,shared,denied,reading,protected);
     /* Observe the intended wait's entry rather than a timed settling delay. */
     for (;;) {
         assert(!ptrace(PTRACE_SYSCALL,pid,0,0));
@@ -193,7 +196,7 @@ static int run(int denied,int reading,int protected) {
     }
     assert(!WEXITSTATUS(status) && shared->completed && intercepted==(denied==0 ? 1u : 0u));
     int first_error=shared->first_error;
-    close(ep); close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    close(ep); close(data[0]); close(data[1]);
     assert(!munmap(shared,sizeof(*shared)));
     return first_error;
 }
@@ -220,13 +223,12 @@ static void *sibling(void *context) {
 static void group(int divergent,int protected) {
     struct shared *shared=mmap(NULL,sizeof(*shared),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(shared!=MAP_FAILED);
-    int start[2],data[2],ready[2],release[2];
-    assert(!pipe2(start,O_CLOEXEC) && !pipe2(data,O_CLOEXEC)
+    int data[2],ready[2],release[2];
+    assert(!pipe2(data,O_CLOEXEC)
         && !pipe2(ready,O_CLOEXEC) && !pipe2(release,O_CLOEXEC));
-    pid_t pid=fork(); assert(pid>=0);
+    pid_t pid=md_test_fork_seized(TRACE_CALLS|PTRACE_O_TRACECLONE,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-        char byte; assert(read(start[0],&byte,1)==1);
+        char byte;
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
         struct sibling s={shared,ready[1],release[0],data[0],divergent};
@@ -238,12 +240,10 @@ static void group(int divergent,int protected) {
         assert(!pthread_join(thread,NULL));
         shared->completed=1; _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,0,(void *)(PTRACE_O_TRACECLONE|PTRACE_O_TRACESECCOMP|PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1);
     pid_t other=0;
     for (;;) {
         /* EVENT_WAIT: clone, newborn or exact owner pause. No sampling delay. */
-        int status; pid_t got=waitpid(-1,&status,__WALL); assert(got>0 && WIFSTOPPED(status));
+        int status; pid_t got=wait_task(-1,&status); assert(got>0 && WIFSTOPPED(status));
         unsigned event=(unsigned)status>>16;
         if (got==pid && !event && WSTOPSIG(status)==SIGTRAP) {
             struct user_pt_regs r=get(pid); assert(r.pc==(uintptr_t)remote_paused);
@@ -262,7 +262,7 @@ static void group(int divergent,int protected) {
     assert(!ptrace(PTRACE_CONT,pid,0,0));
     unsigned intercepted=0,exited=0;
     while (exited<2) {
-        int status; pid_t got=waitpid(-1,&status,__WALL);
+        int status; pid_t got=wait_task(-1,&status);
         assert(got==pid || got==other);
         if (WIFEXITED(status)) { assert(!WEXITSTATUS(status)); ++exited; continue; }
         assert(WIFSTOPPED(status) && (unsigned)status>>16==PTRACE_EVENT_SECCOMP);
@@ -272,7 +272,7 @@ static void group(int divergent,int protected) {
         ++intercepted; assert(!ptrace(PTRACE_CONT,got,0,0));
     }
     assert(shared->completed && intercepted==(divergent ? 0u : 2u));
-    close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    close(data[0]); close(data[1]);
     close(ready[0]); close(ready[1]); close(release[0]); close(release[1]);
     assert(!munmap(shared,sizeof(*shared)));
 }
@@ -292,10 +292,9 @@ static void pending_call(int boundary,int denied,int protected,int cancelled) {
     assert(shared!=MAP_FAILED);
     uint32_t *code_page=syscall_page(SYS_write);
     uintptr_t remote_written=(uintptr_t)(code_page+2);
-    int start[2],data[2]; assert(!pipe2(start,O_CLOEXEC) && !pipe2(data,O_CLOEXEC|O_NONBLOCK));
-    pid_t pid=fork(); assert(pid>=0);
+    int data[2]; assert(!pipe2(data,O_CLOEXEC|O_NONBLOCK));
+    pid_t pid=md_test_fork_seized(TRACE_CALLS,MD_TEST_TRACE_STOPPED);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_handler=SIG_IGN};
         assert(!sigaction(SIGTRAP,&action,NULL));
@@ -324,9 +323,6 @@ static void pending_call(int boundary,int denied,int protected,int cancelled) {
         assert(!sigprocmask(SIG_SETMASK,NULL,&mask) && sigismember(&mask,SIGTRAP));
         shared->completed=1; _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,0,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(!ptrace(PTRACE_INTERRUPT,pid,0,0)); assert(WIFSTOPPED(stop(pid)));
-    assert(write(start[1],"s",1)==1);
     struct user_pt_regs saved;
     int original_status;
     for (;;) {
@@ -394,7 +390,7 @@ static void pending_call(int boundary,int denied,int protected,int cancelled) {
     char byte[2]; assert(shared->completed);
     if (!cancelled) assert(read(data[0],byte,2)==1 && byte[0]=='q');
     assert(read(data[0],byte,2)==-1 && errno==EAGAIN);
-    close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    close(data[0]); close(data[1]);
     assert(!munmap(code_page,(size_t)sysconf(_SC_PAGESIZE)));
     assert(!munmap(shared,sizeof(*shared)));
 }
@@ -430,10 +426,9 @@ static int call_event(struct md_task_call *call,struct call_events *events) {
 static void task_context(int protected,int interrupted,int boundary,int collected) {
     struct shared *shared=mmap(NULL,sizeof(*shared),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(shared!=MAP_FAILED);
-    int start[2],data[2]; assert(!pipe2(start,O_CLOEXEC) && !pipe2(data,O_CLOEXEC));
-    pid_t pid=fork(); assert(pid>=0);
+    int data[2]; assert(!pipe2(data,O_CLOEXEC));
+    pid_t pid=md_test_fork_seized(TRACE_CALLS,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         sigset_t mask; sigemptyset(&mask); sigaddset(&mask,SIGUSR1);
         assert(!sigprocmask(SIG_BLOCK,&mask,NULL));
@@ -456,8 +451,6 @@ static void task_context(int protected,int interrupted,int boundary,int collecte
             && sigismember(&mask,SIGUSR2)==0 && sigismember(&mask,SIGTRAP)==1);
         shared->completed=1; _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,0,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1);
     int status=stop(pid); assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
     struct user_pt_regs saved=get(pid);
     assert(saved.pc==(uintptr_t)remote_signal_paused && saved.regs[7]==0x4321);
@@ -540,7 +533,7 @@ static void task_context(int protected,int interrupted,int boundary,int collecte
         status=stop(pid);
     }
     assert(WIFEXITED(status) && !WEXITSTATUS(status) && shared->completed);
-    close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    close(data[0]); close(data[1]);
     assert(!munmap(shared,sizeof(*shared)));
 }
 static void caught_signal(int signal) { assert(signal==SIGUSR2); }
@@ -548,10 +541,10 @@ static void restart_exit(int protected,int interrupted) {
     struct shared *shared=mmap(NULL,sizeof(*shared),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(shared!=MAP_FAILED);
     uint32_t *code_page=syscall_page(SYS_read);
-    int start[2],data[2]; assert(!pipe2(start,O_CLOEXEC) && !pipe2(data,O_CLOEXEC));
-    pid_t pid=fork(); assert(pid>=0);
+    int data[2]; assert(!pipe2(data,O_CLOEXEC));
+    pid_t pid=md_test_fork_seized(TRACE_CALLS,MD_TEST_TRACE_STOPPED);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
+        char byte;
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_handler=caught_signal,.sa_flags=SA_RESTART};
         sigemptyset(&action.sa_mask); assert(!sigaction(SIGUSR2,&action,NULL));
@@ -559,9 +552,6 @@ static void restart_exit(int protected,int interrupted) {
         assert(((long (*)(int,void *,size_t))code_page)(data[0],&byte,1)==1 && byte=='q');
         shared->completed=1; _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,0,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(!ptrace(PTRACE_INTERRUPT,pid,0,0)); assert(WIFSTOPPED(stop(pid)));
-    assert(write(start[1],"s",1)==1);
     for (;;) {
         assert(!ptrace(PTRACE_SYSCALL,pid,0,0)); assert(WIFSTOPPED(stop(pid)));
         struct ptrace_syscall_info info={0};
@@ -606,16 +596,15 @@ static void restart_exit(int protected,int interrupted) {
         status=stop(pid);
     }
     assert(WIFEXITED(status) && !WEXITSTATUS(status) && shared->completed);
-    close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    close(data[0]); close(data[1]);
     assert(!munmap(code_page,(size_t)sysconf(_SC_PAGESIZE)));
     assert(!munmap(shared,sizeof(*shared)));
 }
 static void killed_signal(int signal) { (void)signal; _exit(94); }
 static void killed_injection(int protected,int boundary,int interruptible,int blocked,int caught) {
-    int start[2]; assert(!pipe(start));
-    pid_t pid=fork(); assert(pid>=0);
+    /* No TRACEEXIT: a terminal syscall stop must not count as completion. */
+    pid_t pid=md_test_fork_seized(TRACE_CALLS,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_handler=caught ? killed_signal : SIG_IGN};
         assert(!sigaction(SIGSYS,&action,NULL));
@@ -635,10 +624,6 @@ static void killed_injection(int protected,int boundary,int interruptible,int bl
         assert(!syscall(SYS_tkill,syscall(SYS_gettid),SIGSTOP));
         assert(syscall(SYS_getpid)>0); _exit(93);
     }
-    /* Deliberately omit TRACEEXIT: death must not be mistaken for a completed
-     * injected call even when the kernel first publishes a syscall-exit stop. */
-    assert(!ptrace(PTRACE_SEIZE,pid,0,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1);
     int status=stop(pid); assert(WSTOPSIG(status)==SIGSTOP);
     if (boundary) for (;;) {
         assert(!ptrace(PTRACE_SYSCALL,pid,0,0)); status=stop(pid);
@@ -660,16 +645,15 @@ static void killed_injection(int protected,int boundary,int interruptible,int bl
             boundary,interruptible,blocked,caught,call.stage,status,result);
         assert(!result);
     }
-    close(start[0]); close(start[1]);
 }
 static volatile sig_atomic_t notification_signal_seen;
 static void notification_signal(int signal) { notification_signal_seen=signal; }
 static void notification_injection(int protected,int interrupt,int retire,int collected) {
-    int start[2],sockets[2]; assert(!pipe(start));
-    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,sockets));
-    pid_t pid=fork(); assert(pid>=0);
+    int sockets[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,sockets));
+    pid_t pid=md_test_fork_seized(TRACE_CALLS,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
+        assert(!close(sockets[0]));
         pid_t self=getpid();
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         if (interrupt) {
@@ -688,33 +672,21 @@ static void notification_injection(int protected,int interrupt,int retire,int co
         assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
         int fd=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_NEW_LISTENER,&program);
         assert(fd>=0);
-        struct iovec io={&byte,1};
-        union { struct cmsghdr header; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-        struct msghdr message={.msg_iov=&io,.msg_iovlen=1,
-            .msg_control=&control,.msg_controllen=sizeof(control)};
-        control.header=(struct cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,.cmsg_len=CMSG_LEN(sizeof(fd))};
-        memcpy(CMSG_DATA(&control.header),&fd,sizeof(fd));
-        assert(sendmsg(sockets[1],&message,0)==1 && !close(fd));
+        md_test_send_fd(sockets[1],fd,0);
+        assert(!close(fd) && !close(sockets[1]));
         assert(syscall(SYS_getpid,0x12345678)==(retire ? 713 : self) && notification_signal_seen==interrupt); _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,0,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1);
-    char byte; struct iovec io={&byte,1};
-    union { struct cmsghdr header; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-    struct msghdr message={.msg_iov=&io,.msg_iovlen=1,.msg_control=&control,.msg_controllen=sizeof(control)};
-    assert(recvmsg(sockets[0],&message,MSG_CMSG_CLOEXEC)==1
-        && !(message.msg_flags&(MSG_TRUNC|MSG_CTRUNC)));
-    assert(control.header.cmsg_level==SOL_SOCKET && control.header.cmsg_type==SCM_RIGHTS
-        && control.header.cmsg_len==CMSG_LEN(sizeof(int)));
-    int listener; memcpy(&listener,CMSG_DATA(&control.header),sizeof(listener));
+    assert(!close(sockets[1]));
     int status=stop(pid); assert((unsigned)status>>16==PTRACE_EVENT_SECCOMP);
+    int listener=md_test_receive_fd(sockets[0],MSG_CMSG_CLOEXEC);
+    assert(!close(sockets[0]));
     struct user_pt_regs saved=get(pid);
     struct md_task_call call={0}; struct md_task_call_arguments args={.number=SYS_getppid,
         .value={0x87654321,1,2,3,4,5},.flags=interrupt ? MD_TASK_CALL_INTERRUPTIBLE : 0};
     assert(!md_task_call_begin(&call,trace,pid,MD_TASK_CALL_SECCOMP,&saved,
         (uintptr_t)remote_call,(uintptr_t)remote_return,&args));
     struct seccomp_notif request={0};
-    /* EVENT_WAIT: replacement admission, bounded by the fixture's alarm. */
+    /* EVENT_WAIT: replacement admission, bounded by the fixture runner. */
     assert(!ioctl(listener,SECCOMP_IOCTL_NOTIF_RECV,&request));
     assert(request.pid==(unsigned)pid && request.data.nr==SYS_getppid
         && request.data.instruction_pointer==(uintptr_t)remote_return);
@@ -771,9 +743,11 @@ static void notification_injection(int protected,int interrupt,int retire,int co
         assert(!ptrace(PTRACE_CONT,pid,0,(void *)(intptr_t)interrupt)); status=stop(pid);
     }
     assert(WIFEXITED(status) && !WEXITSTATUS(status));
-    close(listener); close(start[0]); close(start[1]); close(sockets[0]); close(sockets[1]);
+    assert(!close(listener));
 }
 int main(void) {
+    md_test_prepare_fd_export();
+    unsigned before=md_test_open_fds();
     for (int protected=0;protected<2;++protected) {
         notification_injection(protected,0,0,0);
         notification_injection(protected,0,1,0);
@@ -824,5 +798,6 @@ int main(void) {
     puts("PASS restart-exit calls: recovered kernel arguments, restored registers/mask and native signal restart");
     puts("PASS task-context call: protected signalfd readiness, repeated syscall, SIG_IGN and exact register/mask restoration");
     puts("PASS task-context job control: STOP/LISTEN/CONT, read/ppoll/timer restart and original SIGCONT siginfo");
+    assert(md_test_open_fds()==before);
     return 0;
 }

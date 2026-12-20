@@ -209,6 +209,9 @@ static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
     int bound=binding.scope!=NULL && (r->kind==RECEIVE || !binding.receive_only);
     r->transport=bound ? binding.transport : MD_IPC_TRANSPORT_NATIVE;
     int framed=r->transport==MD_IPC_TRANSPORT_ORIGINS_V1;
+    /* A native peer has no authenticated way to learn that a suffix was
+     * stripped during capture. Never silently send it a shorter vector. */
+    if (!error && !framed && md_fd_message_truncated(r->message)) error=-EACCES;
     if (!error && r->kind==PREPARE) error=md_fd_message_export_begin(r->message);
     if (!error && !framed && r->kind==PREPARE && r->message) {
         struct md_fd_object *const *objects=md_fd_message_origins(r->message);
@@ -219,9 +222,9 @@ static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
     }
     if (!error && r->kind==RECEIVE && !framed) error=-ENOTSUP;
     if (!error && r->kind==PREPARE && !bound && r->socket.type && r->source->count>1)
-        error=md_ipc_credentials_native(authority,r->source->fds+1,r->source->count-1);
+        error=md_ipc_credentials_export(authority,r->source->fds+1,r->source->count-1);
     if (!error && atomic_load_explicit(&r->cancelled,memory_order_relaxed)) error=-ECANCELED;
-    if (!error && framed && r->source->count>1) {
+    if (!error && framed && (r->kind==RECEIVE || r->message)) {
         if (!s->capsules) error=md_ipc_capsules_new(&binding,&s->capsules);
         if (!error) error=r->kind==RECEIVE
             ? md_ipc_capsules_receive(s->capsules,&binding,r->source->fds[1],&r->result)
@@ -279,8 +282,9 @@ static int begin(struct md_ipc_origins *s, int kind, struct md_fd_message *messa
     if (!s || !source || !complete || !out || *out || source->count<1
             || source->count>MD_FD_RECEIPT_MAX+1
             || (kind==RECEIVE && source->count!=2)
-            || (kind==PREPARE && source->count==1 && !options)
-            || (kind==PREPARE && (source->count>1 ? !message || md_fd_message_count(message)!=source->count-1 : message!=NULL))
+            || (kind==PREPARE && !message && !options)
+            || (kind==PREPARE && (md_fd_message_count(message)!=source->count-1
+                || source->truncated!=md_fd_message_truncated(message)))
             || (options && (!task || options->length>sizeof(options->address)))) return -EINVAL;
     for (unsigned i=0;i<source->count;++i) if (source->fds[i]<0) return -EBADF;
     struct md_ipc_origin_request *r=calloc(1,sizeof(*r));

@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
+#include "test_child.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -8,19 +10,28 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static pid_t children[8];
+struct launch { pid_t pid; int output; };
+static struct launch children[4];
 static unsigned count;
 static const char *user = "2000:2000";
 static void cleanup(void) {
-    for (unsigned i = 0; i < count; ++i) if (children[i] > 0) kill(children[i], SIGTERM);
-    while (waitpid(-1, NULL, 0) > 0 || errno == EINTR) { }
+    for (unsigned i = 0; i < count; ++i)
+        if (children[i].pid > 0) kill(children[i].pid, SIGTERM);
+    for (unsigned i = 0; i < count; ++i) {
+        int status;
+        if (children[i].pid > 0) md_test_wait_child(&children[i].pid, &status, 0);
+    }
 }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"launch line=%d %s errno=%d\n",__LINE__,#x,errno); exit(1); } } while (0)
-static pid_t launch(const char *run, const char *store, const char *mode, int *output) {
-    int p[2]; CHECK(!pipe(p));
+static struct launch *launch(const char *run, const char *store, const char *mode) {
+    CHECK(count < sizeof(children) / sizeof(*children));
+    int p[2]; CHECK(!pipe2(p, O_CLOEXEC));
     pid_t pid = fork(); CHECK(pid >= 0);
     if (!pid) {
-        close(p[0]); CHECK(dup2(p[1], STDOUT_FILENO) == STDOUT_FILENO); close(p[1]);
+        count = 0;
+        close(p[0]);
+        if (p[1] == STDOUT_FILENO) CHECK(!fcntl(p[1], F_SETFD, 0));
+        else { CHECK(dup2(p[1], STDOUT_FILENO) == STDOUT_FILENO); close(p[1]); }
         if (!strcmp(mode, "gio")) {
             execl(run, run, "--statistics", "--user", user, "--store", store, "--home", "/tmp", "--cwd", "/", "--",
                 "/bin/watch-gio", "/tmp/shared", (char *)NULL);
@@ -30,15 +41,18 @@ static pid_t launch(const char *run, const char *store, const char *mode, int *o
             "/tmp/shared", (char *)NULL);
         _exit(127);
     }
-    close(p[1]); *output = p[0]; children[count++] = pid;
-    return pid;
+    close(p[1]);
+    children[count] = (struct launch){pid, p[0]};
+    return &children[count++];
 }
-static void complete(pid_t pid, int output) {
+static void complete(struct launch *child) {
+    int output = child->output;
     char bytes[512]; ssize_t n;
     while ((n = read(output, bytes, sizeof(bytes))) > 0) CHECK(write(STDOUT_FILENO, bytes, (size_t)n) == n);
     CHECK(!n); close(output);
-    int status; CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
-    for (unsigned i = 0; i < count; ++i) if (children[i] == pid) children[i] = 0;
+    int status;
+    CHECK(md_test_wait_child(&child->pid, &status, 0) > 0);
+    CHECK(WIFEXITED(status) && !WEXITSTATUS(status));
 }
 static void ready(int output) {
     const char *expected = "READY\n";
@@ -57,20 +71,16 @@ int main(int argc, char **argv) {
         else { CHECK(!strcmp(argv[i],"gio") && !gio_mode); gio_mode=1; }
     }
     CHECK(!atexit(cleanup));
-    int output;
-    pid_t pid;
     if (gio_mode) {
-        int monitor;
-        pid_t gio = launch(argv[1], argv[2], "gio", &monitor); ready(monitor);
-        pid = launch(argv[1], argv[2], "writer", &output); complete(pid, output);
-        complete(gio, monitor); return 0;
+        struct launch *gio = launch(argv[1], argv[2], "gio"); ready(gio->output);
+        complete(launch(argv[1], argv[2], "writer"));
+        complete(gio); return 0;
     }
-    pid = launch(argv[1], argv[2], "setup", &output); complete(pid, output);
-    int first, second;
-    pid_t a = launch(argv[1], argv[2], "observer", &first); ready(first);
-    pid_t b = launch(argv[1], argv[2], "observer", &second); ready(second);
-    pid = launch(argv[1], argv[2], "writer", &output); complete(pid, output);
-    complete(a, first); complete(b, second);
+    complete(launch(argv[1], argv[2], "setup"));
+    struct launch *a = launch(argv[1], argv[2], "observer"); ready(a->output);
+    struct launch *b = launch(argv[1], argv[2], "observer"); ready(b->output);
+    complete(launch(argv[1], argv[2], "writer"));
+    complete(a); complete(b);
     puts("PASS two independent watch owners observe a third launch on one store");
     return 0;
 }

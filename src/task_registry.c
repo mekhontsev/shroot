@@ -17,19 +17,13 @@ struct md_task_snapshot_state {
     atomic_int status_fd;
     struct md_task_snapshot value;
 };
-struct reaped_sender {
-    uid_t uid;
-    unsigned count;
-    int reboot_signal;
-    struct md_pid_number_value *numbers;
-};
 struct entry {
     struct entry *next;
     struct entry *retired_next, **retired_previous;
     pid_t tid, tgid, parent;
     uint64_t generation;
     int retired, reaped;
-    struct reaped_sender sender;
+    struct md_reaped_sender sender;
     struct task_group *group;
     struct md_process_member *process;
     struct md_identity value;
@@ -118,7 +112,7 @@ static void release_entry(struct entry *e) {
     release_live(e); md_identity_release(&e->value);
     md_pid_identity_release(e->pid);
     md_cgroup_member_depart(e->cgroup,e->tid); md_cgroup_member_release(e->cgroup);
-    free(e->sender.numbers);
+    free((void *)e->sender.numbers);
     free(e);
 }
 struct md_task_registry *md_task_registry_create(void) {
@@ -268,18 +262,22 @@ void md_task_registry_retire(struct md_task_registry *r,pid_t tid,pid_t parent,c
         snapshot_release(live.snapshot);
     }
 }
+static struct md_task_retired_view retired_view(const struct entry *e) {
+    return (struct md_task_retired_view){.identity=e->reaped ? NULL : &e->value,
+        .pid=e->pid,.cgroup=e->cgroup,.process=e->process,.parent=e->parent,
+        .sender=e->reaped ? &e->sender : NULL};
+}
 struct md_task_retired_view md_task_registry_retired(const struct md_task_registry *r,pid_t tid) {
     if (!r || tid<=0) return (struct md_task_retired_view){0};
     const struct entry *e=find_entry(r,tid);
-    return e && e->retired ? (struct md_task_retired_view){e->reaped ? NULL : &e->value,e->pid,e->cgroup,e->process,e->parent}
-        : (struct md_task_retired_view){0};
+    return e && e->retired ? retired_view(e) : (struct md_task_retired_view){0};
 }
 int md_task_registry_has_retired(const struct md_task_registry *r) { return r && r->retired!=NULL; }
 void md_task_registry_retired_processes(const struct md_task_registry *r,
         void (*visit)(void *,pid_t,struct md_task_retired_view),void *context) {
     if (!r) return;
     for (const struct entry *e=r->retired;e;e=e->retired_next) if (e->tid==e->tgid && !e->reaped)
-        visit(context,e->tid,(struct md_task_retired_view){&e->value,e->pid,e->cgroup,e->process,e->parent});
+        visit(context,e->tid,retired_view(e));
 }
 void md_task_registry_reap(struct md_task_registry *r,pid_t tid) {
     if (!r || tid<=0) return;
@@ -305,7 +303,7 @@ void md_task_registry_reap_deferred(struct md_task_registry *r,pid_t tid) {
         struct md_pid_number_value *numbers=count ? malloc(count*sizeof(*numbers)) : NULL;
         if (!count || numbers) {
             released=*e;
-            e->sender=(struct reaped_sender){.uid=e->value.uid.real,.numbers=numbers,
+            e->sender=(struct md_reaped_sender){.uid=e->value.uid.real,.numbers=numbers,
                 .reboot_signal=md_pid_identity_reboot_signal(e->pid),
                 .count=md_pid_identity_export(e->pid,numbers)};
             e->reaped=1; e->value=(struct md_identity){0};
@@ -346,9 +344,15 @@ void md_task_registry_collect(struct md_task_registry *r,int (*gone)(pid_t)) {
     }
 }
 void md_task_registry_collect_limits(struct md_task_registry *r,int (*gone)(pid_t)) {
-    for (struct entry *e=r->retired;e;e=e->retired_next) if (e->process && gone(e->tid)) {
-        md_cgroup_member_reaped(e->cgroup);
-        md_process_member_release(e->process); e->process=NULL;
+    for (struct entry *e=r->retired;e;e=e->retired_next) {
+        if (e->reaped || md_pid_identity_live(e->pid) || !gone(e->tid)) continue;
+        md_task_registry_reap_deferred(r,e->tid);
+        /* Even if the PID snapshot could not be allocated, process and
+         * cgroup admission must not charge a kernel-reaped child. */
+        if (e->process) {
+            md_cgroup_member_reaped(e->cgroup);
+            md_process_member_release(e->process); e->process=NULL;
+        }
     }
 }
 static int admitted_entry(struct md_task_registry *r,pid_t tid,pid_t peer,struct entry **out) {

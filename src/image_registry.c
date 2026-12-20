@@ -3,6 +3,7 @@
 #include "image_registry.h"
 #include "image_oci.h"
 #include "image_io.h"
+#include "file_write.h"
 #include "image_json.h"
 #include <ctype.h>
 #include "private_tree.h"
@@ -278,9 +279,7 @@ static int manifest(struct registry *reg,char **out,struct md_image_descriptor *
 static int save_json(int directory,const char *name,const char *text) {
     int fd=openat(directory,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if (fd<0) return -errno;
-    int r=md_image_write(fd,text,strlen(text));
-    if (close(fd) && !r) r=-errno;
-    return r;
+    return md_file_write_close(fd,text,strlen(text));
 }
 int md_registry_pull(sqlite3 *json,const char *reference,int cache,int layout,
         const struct md_http_trust *trust,char digest[72]) {

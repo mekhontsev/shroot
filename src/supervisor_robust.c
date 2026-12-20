@@ -31,9 +31,10 @@
 #include "task_status.h"
 #include "task_wait.h"
 #include <stdlib.h>
-struct retained_memory *retained_memories,*retained_creation,*retained_work;
+struct retained_memory *retained_memories,*retained_creation;
+static struct retained_memory *retained_work;
 static struct retained_memory *retained_actors[RETAINED_ACTOR_BUCKETS];
-static unsigned robust_replays;
+static struct md_pending_list robust_replays;
 static uint64_t retirement_pass;
 static struct md_pending_queue child_sends;
 static struct retained_memory *notice_owners;
@@ -45,6 +46,7 @@ static void retained_schedule(struct retained_memory *m);
 static void retained_unschedule(struct retained_memory *m);
 static int robust_managed(const struct thread *t);
 static void robust_register_complete(struct thread *t,long error);
+static void robust_registration_cancel(struct thread *t);
 static void retained_creation_finish(struct retained_memory *m,long error);
 static void retained_track_actor(struct retained_memory *m);
 static void robust_cleanup_complete(struct retained_memory *m,int state);
@@ -55,18 +57,58 @@ static int retained_retirement_group_ready(pid_t parent,uint64_t pass);
 static void retained_retirement_progress(void);
 static void retained_retire_child(struct retained_memory *m);
 
+/* Each membership has its own lifetime. Its incoming pointer is also the
+ * membership test, including when this is the only node in the list. */
+static void retained_insert(struct retained_memory **head,struct retained_memory *m,enum retained_list list) {
+    struct retained_link *link=&m->links[list];
+    CHECK(!link->previous);
+    link->previous=head; link->next=*head;
+    if (*head) (*head)->links[list].previous=&link->next;
+    *head=m;
+}
+
+static void retained_remove(struct retained_memory *m,enum retained_list list) {
+    struct retained_link *link=&m->links[list];
+    CHECK(link->previous && *link->previous==m);
+    *link->previous=link->next;
+    if (link->next) link->next->links[list].previous=link->previous;
+    *link=(struct retained_link){0};
+}
+
+static void retained_parent(struct retained_memory *m,struct thread *parent,int signal) {
+    if (m->parent) retained_remove(m,RETAINED_CHILDREN);
+    m->parent=parent; m->parent_exit_signal=signal;
+    if (parent) retained_insert(&parent->robust.children,m,RETAINED_CHILDREN);
+}
+
 int retained_task_held(const struct thread *t) {
     /* Registration and terminal cleanup own the exact stopped continuation,
      * including the interval before their deferred event is replayed. */
-    return t->robust.registering || t->robust.terminal || t->robust.replay || t->robust.mm_departure;
+    return t->robust.stage!=ROBUST_IDLE || t->robust.departing;
+}
+
+int retained_terminal_held(const struct thread *t) {
+    return t->robust.stage==ROBUST_CLEANUP || t->robust.stage==ROBUST_COMPLETED || t->robust.stage==ROBUST_REPLAY;
 }
 
 int retained_cleanup_pending(const struct thread *t) {
-    return t->memory_actor && (t->memory_actor->pending || t->memory_actor->cleaning);
+    return t->memory_actor && (t->memory_actor->pending.first || t->memory_actor->cleaning);
+}
+
+/* A terminal event supersedes an unsubmitted registration. Its continuation
+ * then belongs to exactly one mm, a running cleanup, or the replay list. */
+static void robust_enqueue(struct md_pending_list *list,struct thread *t,enum robust_stage stage) {
+    CHECK(!t->robust.wait.list);
+    t->robust.stage=stage;
+    md_pending_append(list,&t->robust.wait);
+}
+
+static struct thread *robust_front(const struct md_pending_list *list) {
+    return list->first ? (void *)((char *)list->first - offsetof(struct thread,robust.wait)) : NULL;
 }
 
 struct retained_memory *retained_actor(pid_t pid) {
-    for (struct retained_memory *m=retained_actors[(unsigned)pid%RETAINED_ACTOR_BUCKETS];m;m=m->indexed)
+    for (struct retained_memory *m=retained_actors[(unsigned)pid%RETAINED_ACTOR_BUCKETS];m;m=m->links[RETAINED_INDEX].next)
         if (m->retained.actor==pid) return m;
     return NULL;
 }
@@ -82,15 +124,11 @@ int retained_child_identity(const struct retained_memory *m,pid_t *parent,pid_t 
 }
 
 static void retained_schedule(struct retained_memory *m) {
-    if (m->queued) return;
-    m->queued=1; m->work_next=retained_work; retained_work=m;
+    if (!m->links[RETAINED_WORK].previous) retained_insert(&retained_work,m,RETAINED_WORK);
 }
 
 static void retained_unschedule(struct retained_memory *m) {
-    if (!m->queued) return;
-    struct retained_memory **link=&retained_work;
-    while (*link!=m) link=&(*link)->work_next;
-    *link=m->work_next; m->work_next=NULL; m->queued=0;
+    if (m->links[RETAINED_WORK].previous) retained_remove(m,RETAINED_WORK);
 }
 
 static int robust_managed(const struct thread *t) {
@@ -103,7 +141,8 @@ struct retained_memory *retained_memory_get(struct thread *t) {
     if (old && old->replacement) return old->replacement;
     struct retained_memory *m=calloc(1,sizeof(*m));
     if (!m) return NULL;
-    m->memory=t->memory; m->next=retained_memories; retained_memories=m;
+    m->memory=t->memory;
+    retained_insert(&retained_memories,m,RETAINED_ALL);
     if (old) {
         /* Keep the old mm readable and its child indexed until the new
          * actor is actually ready. A failed birth cannot erase registration. */
@@ -120,19 +159,25 @@ struct retained_memory *retained_memory_get(struct thread *t) {
 
 static void retained_drop_member(struct thread *t) {
     struct retained_memory *m=t->memory_actor;
-    t->memory_actor=NULL; t->robust.head=0; t->robust.tid=0; t->robust.registering=0;
-    t->robust.registering_head=0;
+    if (t->robust.stage==ROBUST_REGISTERING) robust_registration_cancel(t);
+    CHECK(!t->robust.wait.list);
+    t->memory_actor=NULL; t->robust.head=0; t->robust.tid=0;
     if (!m) return;
     CHECK(m->members && m->terminal!=t && m->creator!=t);
     if (!--m->members) { m->memory=NULL; m->retiring=1; retained_schedule(m); }
 }
 
+static void retained_end_departure(struct retained_memory *m) {
+    CHECK(m->departing && m->departing->robust.departing==m);
+    m->departing->robust.departing=NULL;
+    m->departing=NULL; m->departure=0;
+}
+
 void retained_detach(struct thread *t) {
-    for (struct retained_memory *m=retained_memories;m;m=m->next) {
-        if (m->parent==t) m->parent=NULL;
-        if (m->departing==t) m->departing=NULL;
-    }
-    t->robust.mm_departure=0;
+    /* A parent may have adopted several actors unrelated to its current mm.
+     * The old-mm wait can likewise outlive membership in that mm. */
+    while (t->robust.children) retained_parent(t->robust.children,NULL,0);
+    if (t->robust.departing) retained_end_departure(t->robust.departing);
     retained_drop_member(t);
 }
 
@@ -148,8 +193,8 @@ int retained_depart(struct thread *t,enum retained_departure departure) {
     /* The actor is infrastructure, not a surviving CLONE_VM guest. Its
      * final native status proves exit_mm has finished, but consuming that
      * status belongs to retirement under the actual parent's signal barrier. */
-    CHECK(!m->departing && !m->cleaning && !m->pending && m->wait.pid);
-    m->departing=t; t->robust.mm_departure=departure;
+    CHECK(!t->robust.departing && !m->departing && !m->cleaning && !m->pending.first && m->wait.pid);
+    m->departing=t; m->departure=departure; t->robust.departing=m;
     SUPERVISOR_TRACE("PROBE mm-departure pid=%d actor=%d kind=%d\n",t->pid,m->wait.pid,departure);
     md_task_wait_guard_exit(&task_wait,&m->wait);
     retained_retire_child(m);
@@ -163,7 +208,6 @@ static void robust_register(struct thread *t,uintptr_t head) {
 
 static void robust_register_complete(struct thread *t,long error) {
     struct user_pt_regs regs=t->robust.registers;
-    t->robust.registering=0;
     if (!error) robust_register(t,t->robust.registering_head);
     t->robust.registering_head=0;
     return_task_value(t,&regs,error,t->robust.boundary);
@@ -205,7 +249,7 @@ int robust_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
     struct retained_memory *m=retained_memory_get(t);
     if (!m) { robust_register_complete(t,-ENOMEM); return 1; }
     if (m->ready) { robust_register_complete(t,0); return 1; }
-    t->robust.registering=1;
+    robust_enqueue(&m->registrations,t,ROBUST_REGISTERING);
     retained_schedule(m);
     /* EVENT_WAIT: one mm's first registration creates its private executor;
      * other registrations wait for the same birth, never another actor. */
@@ -221,10 +265,32 @@ static void retained_replace_finish(struct retained_memory *m,int commit) {
     if (commit) {
         for (struct thread *p=threads;p;p=p->next)
             if (p->memory_actor==old) p->memory_actor=m;
-        m->members=old->members; m->pending=old->pending;
-        old->members=old->pending=0; old->retiring=1; old->memory=NULL;
+        m->members=old->members;
+        while (old->pending.first) {
+            struct md_pending_node *node=old->pending.first;
+            md_pending_cancel(node);
+            md_pending_append(&m->pending,node);
+        }
+        old->members=0; old->retiring=1; old->memory=NULL;
     }
     retained_schedule(old);
+}
+
+static void robust_registration_cancel(struct thread *t) {
+    struct md_pending_list *list=t->robust.wait.list;
+    CHECK(list && t->robust.stage==ROBUST_REGISTERING);
+    struct retained_memory *m=(void *)((char *)list - offsetof(struct retained_memory,registrations));
+    md_pending_cancel(&t->robust.wait);
+    t->robust.stage=ROBUST_IDLE;
+    t->robust.registering_head=0;
+    /* A submitted birth owns its turn until completion, independently of
+     * the waiters. An unstarted turn must not outlive its last applicant. */
+    if (list->first || m->creator) return;
+    if (m->order.queue) CHECK(!md_resource_order_cancel(&m->order));
+    if (m->previous) {
+        retained_replace_finish(m,0);
+        m->retiring=1; m->memory=NULL;
+    } else retained_unschedule(m);
 }
 
 static void retained_creation_finish(struct retained_memory *m,long error) {
@@ -238,7 +304,7 @@ static void retained_creation_finish(struct retained_memory *m,long error) {
     retained_replace_finish(m,!error);
     if (t && !m->retained.parent_terminal) {
         t->kernel_stopped=1;
-        t->robust.boundary=m->retained.parent.boundary;
+        if (m->retained.parent.actor) t->robust.boundary=m->retained.parent.boundary;
     }
     if (error) {
         /* A cancelled birth can still own a native child. Keep its exact PID
@@ -249,9 +315,11 @@ static void retained_creation_finish(struct retained_memory *m,long error) {
         }
         m->memory=NULL;
     }
-    for (struct thread *p=threads;p;p=p->next) if (p->pid && p->robust.registering
-            && (p->memory_actor==m || (error && p->memory==t->memory))) {
-        if (p==t && m->retained.parent_terminal) p->robust.registering=0;
+    struct thread *p;
+    while ((p=robust_front(&m->registrations))) {
+        md_pending_cancel(&p->robust.wait);
+        p->robust.stage=ROBUST_IDLE;
+        if (p==t && m->retained.parent_terminal) p->robust.registering_head=0;
         else robust_register_complete(p,error);
     }
     task_action_unpark();
@@ -260,7 +328,8 @@ static void retained_creation_finish(struct retained_memory *m,long error) {
 void retained_creation_begin(struct retained_memory *m,struct thread *t,
         const struct user_pt_regs *regs,enum md_task_call_boundary call) {
     CHECK(!retained_creation && !m->ready && !m->creator && !m->retiring);
-    m->creator=t; m->parent=t; m->parent_exit_signal=0; retained_creation=m;
+    retained_schedule(m);
+    m->creator=t; retained_parent(m,t,0); retained_creation=m;
     int error=task_observe_exit(t);
     if (error) { retained_creation_finish(m,error); return; }
     int boundary=md_task_checkpoint_suspend(&checkpoints,t->pid);
@@ -276,7 +345,7 @@ void retained_creation_begin(struct retained_memory *m,struct thread *t,
 static void retained_track_actor(struct retained_memory *m) {
     if (!m->retained.actor || m->wait.pid) return;
     unsigned bucket=(unsigned)m->retained.actor%RETAINED_ACTOR_BUCKETS;
-    m->indexed=retained_actors[bucket]; retained_actors[bucket]=m;
+    retained_insert(&retained_actors[bucket],m,RETAINED_INDEX);
     md_task_wait_track(&task_wait,&m->wait,m->retained.actor);
     int initial=helper_newborn(m->retained.actor);
     if (initial==MD_TASK_BIRTH_PENDING) return;
@@ -297,7 +366,8 @@ static void robust_cleanup_complete(struct retained_memory *m,int state) {
     if (state!=1) { m->cleaning=state==2 ? 2 : 1; return; }
     struct thread *t=m->terminal;
     t->robust.subject->robust.head=0;
-    t->robust.subject=NULL; t->robust.terminal=2; ++robust_replays;
+    t->robust.subject=NULL;
+    robust_enqueue(&robust_replays,t,ROBUST_COMPLETED);
     m->terminal=NULL; m->cleaning=0;
     m->cleanup=(struct md_task_robust){0};
 }
@@ -312,11 +382,11 @@ static pid_t retained_terminal_reader(const struct thread *t) {
 void retained_progress(void) {
     if (!retained_work) return;
     if (task_wait.guarded) {
-        for (struct retained_memory *m=retained_work;m;m=m->work_next) {
+        for (struct retained_memory *m=retained_work;m;m=m->links[RETAINED_WORK].next) {
             struct thread *t=m->departing;
             if (!t || (m->wait.exit_state!=MD_EXIT_OBSERVED && !m->dead)) continue;
-            int departure=t->robust.mm_departure;
-            m->departing=NULL; t->robust.mm_departure=0;
+            enum retained_departure departure=m->departure;
+            retained_end_departure(m);
             SUPERVISOR_TRACE("PROBE mm-released pid=%d actor=%d kind=%d\n",t->pid,m->wait.pid,departure);
             if (departure==RETAINED_EXEC) task_exec_layout(t);
             else { CHECK(departure==RETAINED_EXIT); resume(t->pid,0); }
@@ -324,33 +394,24 @@ void retained_progress(void) {
     }
     retained_retirement_progress();
     for (struct retained_memory *m=retained_work,*next;m;m=next) {
-        next=m->work_next;
-        if (m->ready && !m->cleaning && !m->pending && !m->retiring) {
+        next=m->links[RETAINED_WORK].next;
+        if (m->ready && !m->cleaning && !m->pending.first && !m->retiring) {
             retained_unschedule(m); continue;
         }
         if (m->cleaning==2) robust_cleanup_complete(m,md_task_robust_progress(&m->cleanup));
-        if (m->pending && m->ready && !m->cleaning && !m->retiring && !m->replacement && !quiescence_busy(NULL)) {
-            for (struct thread *t=threads;t;t=t->next) if (t->pid && t->memory_actor==m && t->robust.terminal==1) {
-                --m->pending;
-                m->terminal=t;
-                pid_t reader=m->core_exit ? retained_terminal_reader(t) : m->retained.actor;
-                robust_cleanup_complete(m,reader ? md_task_robust_begin(&m->cleanup,
-                    m->exit_held || m->core_exit ? NULL : native_trace,reader,&abi,
-                    t->robust.subject->robust.head,t->robust.subject->robust.tid) : -EOWNERDEAD);
-                break;
-            }
+        if (m->pending.first && m->ready && !m->cleaning && !m->retiring && !m->replacement && !quiescence_busy(NULL)) {
+            struct thread *t=robust_front(&m->pending);
+            CHECK(t->memory_actor==m && t->robust.stage==ROBUST_CLEANUP);
+            md_pending_cancel(&t->robust.wait);
+            m->terminal=t;
+            pid_t reader=m->core_exit ? retained_terminal_reader(t) : m->retained.actor;
+            robust_cleanup_complete(m,reader ? md_task_robust_begin(&m->cleanup,
+                m->exit_held || m->core_exit ? NULL : native_trace,reader,&abi,
+                t->robust.subject->robust.head,t->robust.subject->robust.tid) : -EOWNERDEAD);
         }
         if (m->ready || m->retiring || m->creator || retained_barrier || quiescence_busy(NULL)) continue;
-        struct thread *t;
-        struct retained_memory *owner=m->previous ? m->previous : m;
-        for (t=threads;t;t=t->next) if (t->pid && t->memory_actor==owner && t->robust.registering) break;
-        if (!t) {
-            if (m->previous) {
-                retained_replace_finish(m,0); m->retiring=1; m->memory=NULL;
-                if (m->order.queue) CHECK(!md_resource_order_cancel(&m->order));
-            }
-            continue;
-        }
+        struct thread *t=robust_front(&m->registrations);
+        if (!t) continue;
         if (!m->order.queue) CHECK(md_memory_order_begin(t->memory,&m->order,fd_wakeup)>=0);
         if (md_resource_order_state(&m->order)!=MD_RESOURCE_ORDER_READY) continue;
         CHECK(!md_resource_order_start(&m->order));
@@ -360,40 +421,43 @@ void retained_progress(void) {
 
 static void private_notice_begin(struct retained_memory *m,pid_t group) {
     if (m->notice_group) { CHECK(m->notice_group==group); return; }
-    m->notice_group=group; m->notice_next=notice_owners; notice_owners=m;
+    m->notice_group=group;
+    retained_insert(&notice_owners,m,RETAINED_NOTICES);
 }
 
 static void private_notice_end(struct retained_memory *m,int publish) {
     if (!m->notice_group) return;
-    struct retained_memory **at=&notice_owners;
-    while (*at!=m) at=&(*at)->notice_next;
     pid_t group=m->notice_group;
-    *at=m->notice_next; m->notice_next=NULL; m->notice_group=0; m->notice_committed=0;
+    retained_remove(m,RETAINED_NOTICES);
+    m->notice_group=0; m->notice_committed=0;
     if (publish && m->child_notice) retained_publish_child_notice(group);
     m->child_notice=0;
     if (child_sends.lists[child_sends.current].first) child_sends_released=1;
 }
 
+static void retained_unregister(struct retained_memory *m,int publish) {
+    while (m->registrations.first) md_pending_cancel(m->registrations.first);
+    while (m->pending.first) md_pending_cancel(m->pending.first);
+    if (m->departing) retained_end_departure(m);
+    retained_parent(m,NULL,0);
+    retained_remove(m,RETAINED_ALL);
+    retained_unschedule(m);
+    if (m->wait.pid) retained_remove(m,RETAINED_INDEX);
+    md_task_wait_untrack(&task_wait,&m->wait);
+    private_notice_end(m,publish);
+}
+
 static void retained_memory_release(struct retained_memory *m) {
     CHECK(!m->members && !m->creator && !m->cleaning && !m->previous && !m->replacement && !m->departing);
-    struct retained_memory **link=&retained_memories;
-    while (*link && *link!=m) link=&(*link)->next;
-    CHECK(*link==m); *link=m->next;
-    retained_unschedule(m);
-    if (m->wait.pid) {
-        link=&retained_actors[(unsigned)m->retained.actor%RETAINED_ACTOR_BUCKETS];
-        while (*link!=m) link=&(*link)->indexed;
-        *link=m->indexed;
-    }
-    md_task_wait_untrack(&task_wait,&m->wait);
-    private_notice_end(m,1);
+    CHECK(!m->registrations.first && !m->pending.first && !m->order.queue);
+    retained_unregister(m,1);
     free(m);
 }
 
 void retained_publish_child_notice(pid_t recipient) {
     if (notice_owners) {
         struct thread *target=find_thread(recipient);
-        for (struct retained_memory *m=notice_owners;target && m;m=m->notice_next) {
+        for (struct retained_memory *m=notice_owners;target && m;m=m->links[RETAINED_NOTICES].next) {
             if (!m->notice_committed || target->tgid!=m->notice_group) continue;
             /* The private child's native SIGCHLD may be the one the kernel
              * kept. Coalesce real notices separately until its exact reap. */
@@ -412,7 +476,7 @@ static int child_send_overlaps(pid_t target,pid_t parent) {
 
 int retained_child_send_begin(struct thread *t,pid_t group) {
     CHECK(group && !t->process_op.child_notice_target);
-    for (struct retained_memory *m=notice_owners;m;m=m->notice_next) if (child_send_overlaps(group,m->notice_group)) {
+    for (struct retained_memory *m=notice_owners;m;m=m->links[RETAINED_NOTICES].next) if (child_send_overlaps(group,m->notice_group)) {
         md_pending_add(&child_sends,&t->process_op.child_notice_wait);
         return 0;
     }
@@ -540,7 +604,7 @@ static void retained_retirement_progress(void) {
         ++retirement_pass;
     }
     for (struct retained_memory *m=retained_work,*next;m;m=next) {
-        next=m->work_next;
+        next=m->links[RETAINED_WORK].next;
         if (!m->retiring || m->members || m->cleaning || m->creator || m->replacement || m->departing) continue;
         if (!m->retained.actor) { retained_memory_release(m); continue; }
         pid_t stable_parent,group; int signal;
@@ -562,7 +626,7 @@ static void retained_retirement_progress(void) {
             if (owner && owner->born && !owner->terminal_stop && !owner->resume_lost
                     && !md_task_child_class(m->retained.actor,&group,&signal)
                     && group==m->retained.actor) {
-                m->parent=owner; m->parent_exit_signal=signal;
+                retained_parent(m,owner,signal);
             }
         }
         if (parent==getpid() || (m->dead && parent==-ENOENT)) {
@@ -637,7 +701,7 @@ int retained_barrier_event(pid_t pid,int status,const struct rusage *usage) {
 }
 
 int retained_runnable(void) {
-    for (struct retained_memory *m=retained_work;m;m=m->work_next) if (m->cleaning==2) return 1;
+    for (struct retained_memory *m=retained_work;m;m=m->links[RETAINED_WORK].next) if (m->cleaning==2) return 1;
     return 0;
 }
 
@@ -662,11 +726,13 @@ pid_t retained_take(int *status,struct rusage *usage) {
         child_sends_released=0;
         CHECK(!md_pending_dispatch(&child_sends,retained_child_send_retry,NULL));
     }
-    if (robust_replays) for (struct thread *t=threads;t;t=t->next) if (t->pid && t->robust.terminal==2) {
-        --robust_replays;
+    struct thread *t=robust_front(&robust_replays);
+    if (t) {
+        CHECK(t->pid && t->robust.stage==ROBUST_COMPLETED);
+        md_pending_cancel(&t->robust.wait);
         *status=t->robust.status; if (usage) *usage=t->robust.usage;
         if (filesystem) memory_completions_pending=1;
-        t->robust.terminal=0; t->robust.replay=1; return t->pid;
+        t->robust.stage=ROBUST_REPLAY; return t->pid;
     }
     return 0;
 }
@@ -717,7 +783,7 @@ int retained_event(pid_t pid,int status,const struct rusage *usage) {
         retained_track_actor(birth);
         if (!m && birth->retained.parent_terminal) {
             if (!state) {
-                CHECK(!t->robust.terminal && birth->retained.scan);
+                CHECK(!retained_terminal_held(t) && birth->retained.scan);
                 t->robust.status=status;
                 t->robust.usage=usage ? *usage : (struct rusage){0};
                 return 1;
@@ -757,7 +823,9 @@ int retained_event(pid_t pid,int status,const struct rusage *usage) {
     }
     struct thread *t=find_thread(pid);
     if (!t) return 0;
-    if (t->robust.replay) { t->robust.replay=0; return 0; }
+    if (t->robust.stage==ROBUST_REPLAY) { t->robust.stage=ROBUST_IDLE; return 0; }
+    if (t->robust.stage==ROBUST_REGISTERING && (!WIFSTOPPED(status) || event==PTRACE_EVENT_EXIT || event==PTRACE_EVENT_EXEC))
+        robust_registration_cancel(t);
     if (!WIFSTOPPED(status) || (event!=PTRACE_EVENT_EXIT && event!=PTRACE_EVENT_EXEC)) return 0;
     struct thread *subject=t;
     if (event==PTRACE_EVENT_EXEC) {
@@ -774,16 +842,17 @@ int retained_event(pid_t pid,int status,const struct rusage *usage) {
     }
     if (!subject || !subject->robust.head) return 0;
     CHECK(subject->memory_actor && subject->memory_actor->ready && t->memory_actor==subject->memory_actor);
-    CHECK(!t->robust.terminal);
-    ++subject->memory_actor->pending; retained_schedule(subject->memory_actor);
+    CHECK(t->robust.stage==ROBUST_IDLE);
+    robust_enqueue(&subject->memory_actor->pending,t,ROBUST_CLEANUP);
+    retained_schedule(subject->memory_actor);
     t->kernel_stopped=1; t->robust.subject=subject;
-    t->robust.terminal=1; t->robust.status=status;
+    t->robust.status=status;
     t->robust.usage=usage ? *usage : (struct rusage){0};
     return 1;
 }
 
 void retained_cancel(void) {
-    for (struct retained_memory *m=retained_memories;m;m=m->next)
+    for (struct retained_memory *m=retained_memories;m;m=m->links[RETAINED_ALL].next)
         if (m->retained.actor && !m->dead) kill(m->retained.actor,SIGKILL);
 }
 
@@ -797,13 +866,12 @@ void retained_destroy(void) {
     }
     md_task_quiesce_destroy(retained_barrier); retained_barrier=NULL;
     while (retained_memories) {
-        struct retained_memory *m=retained_memories; retained_memories=m->next;
+        struct retained_memory *m=retained_memories;
         md_task_retained_discard(&m->retained);
-        md_task_wait_untrack(&task_wait,&m->wait);
+        retained_unregister(m,0);
         md_resource_order_release(&m->order);
         free(m);
     }
-    retained_creation=NULL; notice_owners=NULL; child_sends_released=0;
-    retained_work=NULL; robust_replays=0;
-    memset(retained_actors,0,sizeof(retained_actors));
+    while (robust_replays.first) md_pending_cancel(robust_replays.first);
+    retained_creation=NULL; child_sends_released=0;
 }

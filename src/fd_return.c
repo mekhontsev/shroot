@@ -130,7 +130,13 @@ int md_fd_return_finish(struct md_fd_return *r, long received, uint64_t token) {
             /* Never lose an installed caller-owned FD because a later guest
              * acknowledgement failed. Publication does not turn a vector's
              * native output error into success; scalar opens return that FD. */
-            if (!r->vector) result=r->number;
+            if (!r->vector) {
+                result=r->number;
+                if (r->activation) {
+                    int error=md_fd_activation_take(r->activation,&r->files,result);
+                    if (error) result=error;
+                }
+            }
             else if (received==(long)sizeof(uint64_t) && token==r->request) result=0;
         } else if (received==(long)sizeof(uint64_t) && token==r->request
                 && (r->vector || (r->delivery.receipt->message.msg_flags&MSG_CTRUNC))) result=r->vector ? 0 : -EMFILE;

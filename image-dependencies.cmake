@@ -68,6 +68,27 @@ set(HAVE_ZSTD_compressStream 1 CACHE INTERNAL "Bundled zstd streaming compressor
 set(HAVE_ZSTD_minCLevel 1 CACHE INTERNAL "Bundled zstd compression bounds" FORCE)
 FetchContent_MakeAvailable(guest_archive)
 
+# Linux paths are byte strings. Even in a UTF-8 locale libarchive normalizes
+# distinct PAX names to NFC. Use its binary path when the caller has not
+# requested conversion. Keep the pinned source tree (possibly shared) intact.
+function(shroot_tar_paths)
+    set(reader archive_read_support_format_tar.c)
+    set(input "${guest_archive_SOURCE_DIR}/libarchive/${reader}")
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/${reader}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+    file(READ "${input}" source)
+    string(REPLACE "if (!tar->pax_hdrcharset_utf8)"
+        "if (!tar->pax_hdrcharset_utf8 || !tar->opt_sconv)" adapted "${source}")
+    get_target_property(files archive_static SOURCES)
+    if(source STREQUAL adapted OR NOT reader IN_LIST files)
+        message(FATAL_ERROR "Review the PAX path conversion in the pinned libarchive")
+    endif()
+    file(CONFIGURE OUTPUT "${output}" CONTENT "@adapted@" @ONLY)
+    list(REMOVE_ITEM files "${reader}")
+    set_property(TARGET archive_static PROPERTY SOURCES ${files} "${output}")
+endfunction()
+shroot_tar_paths()
+
 configure_file(${guest_zlib_SOURCE_DIR}/LICENSE ${shroot_license_directory}/zlib.txt COPYONLY)
 configure_file(${guest_zstd_SOURCE_DIR}/LICENSE ${shroot_license_directory}/zstd.txt COPYONLY)
 configure_file(${guest_xz_SOURCE_DIR}/COPYING.0BSD ${shroot_license_directory}/xz.txt COPYONLY)

@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "inode_watch.h"
+#include "fd_object.h"
+#include "fd_selector.h"
 #include "inode_internal.h"
 #include "host_open.h"
 #include "watch_queue.h"
@@ -24,7 +26,7 @@ enum { PROVIDER_EVENT_BUDGET=16384 };
 struct subscription {
     struct subscription *next;
     int wd, native, native_leaf, detached;
-    unsigned mask;
+    unsigned mask,provider_events;
     char object[33];
     int64_t after;
     struct watch_source *source;
@@ -34,6 +36,7 @@ struct subscription {
     uint64_t provider_object,provider_after;
 };
 struct instance {
+    struct md_fd_object object;
     struct instance *next;
     struct subscription *subscriptions;
     struct md_watch_queue *queue;
@@ -89,6 +92,9 @@ static int watch_path(int native, int fd, const char *name, unsigned mask) {
     int wd = inotify_add_watch(native, path, mask);
     return wd < 0 ? -errno : wd;
 }
+int md_inode_watch_native_pin(int native,int object,unsigned lookup) {
+    return watch_path(native,object,"",IN_ALL_EVENTS|IN_MASK_ADD|(lookup&IN_ONLYDIR));
+}
 static int journal_end(struct md_inode_store *s, int64_t *end) {
     sqlite3_stmt *q = NULL;
     int r = mdi_query_acquire(s, MDI_EVENT_END, &q);
@@ -106,7 +112,10 @@ static struct instance *find(struct md_inode_store *s, int fd) {
         if (st.st_dev == i->device && st.st_ino == i->inode) return i;
     return NULL;
 }
-int md_inode_watch_contains(struct md_inode_store *s, int fd) { return find(s, fd) != NULL; }
+struct md_fd_object *md_inode_watch_object(struct md_inode_store *s, int fd) {
+    struct instance *i=find(s,fd);
+    return i ? &i->object : NULL;
+}
 static void retire_native(struct md_inode_watches *w, struct watch_source *source, int wd) {
     if (wd<0 || wd==source->database || wd==source->control) return;
     for (struct instance *i = w->instances; i; i = i->next)
@@ -227,12 +236,18 @@ static void unlink_subscription(struct md_inode_watches *w,struct subscription *
     md_user_charge_release(p->charge,MD_USER_INOTIFY_WATCHES);
     free(p);
 }
+static void destroy(struct md_fd_object *object) { free(object); }
+static const struct md_fd_object_type watch_type={
+    .destroy=destroy,.selectors=1U<<MD_FD_SELECTOR_WATCH,.rediscoverable=1
+};
 static void free_instance(struct md_inode_watches *w, struct instance *i) {
     while (i->subscriptions) unlink_subscription(w,&i->subscriptions);
     epoll_ctl(w->epoll, EPOLL_CTL_DEL, md_watch_queue_lifetime(i->queue), NULL);
     md_watch_queue_destroy(i->queue);
     md_user_charge_release(i->charge,MD_USER_INOTIFY_INSTANCES);
-    free(i);
+    /* An annotation can outlive the last reader, but must never pin the
+     * queue, subscriptions or quota after kernel hangup. */
+    md_fd_object_release(&i->object);
 }
 static void source_close(struct watch_source *p) {
     if (p->native>=0) close(p->native);
@@ -298,7 +313,7 @@ static int start(struct md_inode_store *s) {
     s->watches=w;
     return 0;
 }
-int md_inode_watch_create(struct md_inode_store *s, int flags) {
+int md_inode_watch_open(struct md_inode_store *s, int flags, struct md_fd_object **out) {
     if (flags & ~(IN_NONBLOCK | IN_CLOEXEC)) return -EINVAL;
     int r = md_inode_watch_pump(s);
     if (!r) r = start(s);
@@ -321,6 +336,8 @@ int md_inode_watch_create(struct md_inode_store *s, int flags) {
         if (!w->instances) md_inode_watch_close(s);
         return r;
     }
+    md_fd_object_init(&i->object,&watch_type);
+    if (out) *out=md_fd_object_retain(&i->object);
     i->device = st.st_dev; i->inode = st.st_ino;
     i->next = w->instances; w->instances = i;
     return fd;
@@ -566,7 +583,8 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
                 /* The gate serializes namespace writers, not retained-FD IO.
                  * Publication hides its physical move but never guest data IO. */
                 unsigned mask=event->mask;
-                if (p->native_leaf) {
+                if (p->provider) mask&=IN_ALL_EVENTS&~p->provider_events;
+                else if (p->native_leaf) {
                     /* The leaf ID survives promotion. At its physical move
                      * hand data delivery to the already armed store source. */
                     if (backend->publishing && (mask&IN_MOVE_SELF)) {
@@ -608,7 +626,7 @@ static int drain_native(struct md_inode_watches *w, struct watch_source *source,
 static int subscribed_to(const struct instance *i,const struct watch_source *source,
         const struct provider_source *provider) {
     for (const struct subscription *p=i ? i->subscriptions : NULL;p;p=p->next)
-        if (p->source==source && p->provider==provider) return 1;
+        if (source ? p->source==source : p->provider==provider) return 1;
     return 0;
 }
 static int pump(struct md_inode_store *s,int reader,struct instance **selected) {
@@ -714,7 +732,7 @@ static int new_subscription(struct instance *i,unsigned mask,struct subscription
 static struct subscription *subscription_for(struct instance *i,struct watch_source *source,
         const struct mdi_node *node,int native) {
     for (struct subscription *p=i->subscriptions;p;p=p->next) {
-        if (p->source!=source) continue;
+        if (p->source!=source || p->provider) continue;
         if (node ? !strcmp(p->object,node->id) : !*p->object && p->native==native) return p;
     }
     return NULL;
@@ -761,8 +779,9 @@ static int add(struct md_inode_store *owner,struct md_inode_store *selected,int 
     if (!r && !node) {
         /* Only the kernel wd identifies a foreign object. Never follow a
          * substituted final symlink after mount resolution. */
-        native=watch_path(source->native,object,path ? path : "",
-            IN_ALL_EVENTS|IN_MASK_ADD|(mask&IN_ONLYDIR)|(path ? IN_DONT_FOLLOW : 0));
+        native=path ? watch_path(source->native,object,path,
+            IN_ALL_EVENTS|IN_MASK_ADD|(mask&IN_ONLYDIR)|IN_DONT_FOLLOW)
+            : md_inode_watch_native_pin(source->native,object,mask);
         if (native<0) r=native;
     }
     struct subscription *p=r ? NULL : subscription_for(i,source,node,native);
@@ -817,6 +836,13 @@ int md_inode_watch_add_native(struct md_inode_store *s,int instance,int parent,c
 }
 int md_inode_watch_add_provider(struct md_inode_store *owner,int fd,struct md_watch_source *source,
         uint64_t object,unsigned mode,unsigned mask) {
+    return md_inode_watch_add_backed_provider(owner,fd,source,object,mode,mask,-1,IN_ALL_EVENTS);
+}
+/* The provider owns identity, lifetime and a fixed set of events. A real
+ * carrier may supply the rest without gaining a second guest wd or quota.
+ * Drain before finding a subscription: delivery may retire a oneshot. */
+int md_inode_watch_add_backed_provider(struct md_inode_store *owner,int fd,struct md_watch_source *source,
+        uint64_t object,unsigned mode,unsigned mask,int carrier,unsigned provider_events) {
     if (!source || !valid_mask(mask)) return -EINVAL;
     if ((mask&IN_ONLYDIR) && !S_ISDIR(mode)) return -ENOTDIR;
     int error=md_inode_watch_pump(owner);
@@ -824,13 +850,30 @@ int md_inode_watch_add_provider(struct md_inode_store *owner,int fd,struct md_wa
     struct instance *i=find(owner,fd);
     if (!i) return -EINVAL;
     struct md_inode_watches *w=owner->watches;
+    struct watch_source *backend=NULL;
+    if (mask&IN_ALL_EVENTS&~provider_events) {
+        error=source_get(owner,owner,&backend);
+        if (!error) error=drain_snapshot(w,backend);
+        if (error) return error;
+    }
     struct provider_source *p=w->providers;
     while (p && p->source!=source) p=p->next;
     for (struct subscription *s=i->subscriptions;p && s;s=s->next) {
         if (s->provider!=p || s->provider_object!=object) continue;
         if (mask&IN_MASK_CREATE) return -EEXIST;
+        if (backend && !s->source) {
+            int wd=md_inode_watch_native_pin(backend->native,carrier,0);
+            if (wd<0) { source_collect(w); return wd; }
+            s->source=backend; s->native=wd;
+            ++backend->subscriptions;
+        }
         s->mask=mask&IN_MASK_ADD ? s->mask|mask : mask;
-        md_watch_listener_update(p->listener,s->interest,s->mask);
+        md_watch_listener_update(p->listener,s->interest,s->mask&(provider_events|IN_EXCL_UNLINK));
+        if (!(s->mask&IN_ALL_EVENTS&~provider_events) && s->source) {
+            drop_watch(w,s->source,&s->native);
+            --s->source->subscriptions;
+            s->source=NULL;
+        }
         return s->wd;
     }
     struct subscription *sub;
@@ -844,11 +887,20 @@ int md_inode_watch_add_provider(struct md_inode_store *owner,int fd,struct md_wa
         if (error) { md_watch_source_unsubscribe(p->listener); free(p); goto fail; }
         p->source=source; p->next=w->providers; w->providers=p;
     }
-    error=md_watch_listener_admit(p->listener,object,mask,&sub->interest,&sub->provider_after);
-    if (error) { source_collect(w); goto fail; }
+    if (backend) {
+        int wd=md_inode_watch_native_pin(backend->native,carrier,0);
+        if (wd<0) { error=wd; goto fail; }
+        sub->source=backend; sub->native=wd;
+    }
+    error=md_watch_listener_admit(p->listener,object,mask&(provider_events|IN_EXCL_UNLINK),
+        &sub->interest,&sub->provider_after);
+    if (error) goto fail;
+    sub->provider_events=provider_events;
     sub->provider=p; sub->provider_object=object;
     return link_subscription(i,sub);
 fail:
+    if (sub->source) retire_native(w,sub->source,sub->native);
+    source_collect(w);
     md_user_charge_release(sub->charge,MD_USER_INOTIFY_WATCHES); free(sub); return error;
 }
 int md_inode_watch_remove(struct md_inode_store *s, int fd, int wd) {

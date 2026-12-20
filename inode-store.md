@@ -26,6 +26,10 @@ enter the catalogue when an operation needs shared identity; later adding an
 alias neither copies nor moves the object.
 Within one current backing, descriptors opened before and after linking share the actual kernel device/inode,
 data, mappings and file locks. Data IO, mmap and descriptor duplication stay native.
+After copy-up, an existing description still reads the lower file. Reopening
+it selects the logical inode's current backing. If the original FD no longer
+identifies that backing, the worker verifies the new pin before opening it
+for data or truncation.
 
 `md_inode_stat/fstat` combine native data attributes with logical UID/GID/mode,
 stable logical device/inode identity and the namespace's transactional link
@@ -238,13 +242,19 @@ cached launch plans. Existing launches retain their captured store; changing a
 catalog record cannot retarget them. No switching command, snapshot catalog,
 process checkpoint or cross-store transaction engine is implemented now.
 
+## Retained Views And Overlays
+
 Each retained view selects its own root and physical-to-logical inode mapping.
 Different views can share a native body without aliasing their logical metadata.
+Registration uses the physical identity observed during layer validation,
+not a second lookup by name. Matching a shared body and its metadata does
+not require opening it for data. Distinct logical inodes within a single view
+require separate bodies, so a necessary copy can still fail for lack of read access.
 Copying metadata between two views of the same prepared body does not change
-its host permissions. Copy-up retains old descriptor identity within the originating
-view. Roots in
-the same store share one SQLite transaction and one short-lived object-directory
-gate. There is no second database journal for projection publication.
+its host permissions. Copy-up retains old descriptor identity within the
+originating view. Roots in the same store share one SQLite transaction and
+one short-lived object-directory gate. There is no second database journal
+for projection publication.
 Projection roots carry independent kernel leases through local references and
 SCM custody. Collection removes an unleased projection's metadata; native bodies
 remain while other stores may retain source leases. Exclusive maintenance
@@ -277,17 +287,21 @@ tombstones that mask native attributes. Ordinary xattr operations and logical
 ACL/capability attributes execute through the same typed inode operation; backing
 FDs do not escape for a second, detached xattr mutation. Overlay views hide private
 control attributes. First copy-up inherits guest logical attributes but leaves
-upper whiteouts and opacity under the writer's control. Further logical changes
-update the merged entry and its upper in one transaction. Directory attributes
-come from the selected layer.
+upper whiteouts and opacity under the writer's control. First publication
+installs all aliases of the merged inode. Later link and rename operations
+publish only changed names; an existing mapping does not replace the target's
+backing identity check. Metadata changes update the merged entry and its
+upper in one transaction. Directory attributes come from the selected layer.
 Character-device `0:0` whiteouts and regular-file whiteout xattrs use the same
 merge policy. They hide lower names and are not exposed by merged enumeration.
 
 An overlay retains the mounting identity, supplementary groups and owning user
 namespace independently of the mounting task. Access checks apply both caller
 DAC/ACL and the saved identity's underlying-layer permissions. Copy-up requires
-read access to the lower body; upper-name changes check directory and sticky-bit
-permissions before publication. Metadata, ACL and capability changes use the same
+read access to the lower body, including when a link or rename triggers the
+copy. Upper-name changes check directory and sticky-bit permissions before
+publication, using the copied owner, mode and ACL even for the first child.
+Metadata, ACL and capability changes use the same
 typed authorization helpers as ordinary stores. A sealed credential snapshot
 travels with cold custody transfers and reconnects; ordinary file IO does not
 serialize credentials or allocate an identity. Native SELinux checks remain in
@@ -350,6 +364,13 @@ metadata, syncs it once, then atomically publishes the name with
 existing maintenance to collect, never a visible file with incomplete permissions.
 These creates also need no SQL writes. Parents with default ACLs or physical
 permissions still use the catalogue allocator.
+
+For a deferred open, the caller's lookup pin and the pending creation share
+one physical identity. No transaction spans the caller's data open. Publication
+requires the private name to still select that single-link regular file;
+cancellation leaves a replacement untouched. The store gate serializes
+publication by cooperating writers. The private directory is not an interface
+for concurrent host edits.
 
 Writable overlays share admitted upper-directory bodies with their merged
 projection. `inode_overlay_native.c` admits native births and renames only when
@@ -599,8 +620,15 @@ are not reused after deletion. Enumeration uses an indexed database read snapsho
 per batch; changes between batches have ordinary non-snapshot traversal semantics.
 An undersized first-record buffer fails without advancing the cursor. A successful
 batch publishes the last returned record's cookie; EOF leaves that cookie intact.
-Enumeration visits catalogue names, then native leaves using a separate temporary
-directory description. Large host cookies use persistent store-wide mappings;
+Enumeration visits catalogue names, then native leaves on the same verified
+directory description. Within its serialized turn the reader seeks to the
+physical cookie and restores the original logical offset before delivery, even
+on error. It needs no spare FD and creates no additional open or close events.
+When catalogue records alone fill the page, one bounded read on the backing
+still lets the kernel apply its access-time policy and notify observers.
+Native read-ahead is bounded by the remaining capacity plus the physical dots
+and a maximum-size record. An empty buffer distinguishes EOF from a pending name.
+Large host cookies use persistent store-wide mappings;
 small cookies encode directly. Published offsets stay below INT32_MAX for F2FS
 directory-seek compatibility; exhausted cookie ranges fail with EOVERFLOW. These
 mappings preserve saved positions across reconnect and cold SCM transfer, rather
@@ -743,10 +771,14 @@ independent of OCI parsing and launch-local directory attachments.
   to 32, keeping cold creation inexpensive without a separate bulk-write path.
   All backing files and their containing directory are synced before inventory
   rows enter the WAL. Claim removal and logical-object publication share one
-  transaction. No live or unlinked object is recycled. A claim restored by loss
+  transaction. A claim pins a single-link regular file on the store volume.
+  The backing index rules out a matching device and inode in any view,
+  including old copy-up bodies, before any reset. A claim restored by loss
   of unsynced WAL has its data, guest xattrs and timestamps reset before reuse;
   the host SELinux label remains untouched. Final native metadata is synced
-  before publication. Failed refills leave only unreachable objects.
+  before publication. New regular-file carriers must still have their
+  creator's physical identity at publication, including after filling or
+  syncing them. Failed refills leave only unreachable objects.
   Active directory watches retain the single-open allocation path, avoiding
   exposure of internal preparation events. Trusted operations without virtual
   credentials preserve native umask semantics and also allocate directly.

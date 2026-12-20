@@ -355,7 +355,10 @@ sandbox-enabled user/PID route and JavaScript execution. These application
 checks do not certify kernel-equivalent confinement or Docker Engine support.
 
 `test_native_reads_runtime.py BUILD STORE` checks inode, bind and native reads
-under shell, including protected callers and managed proc-FD observations.
+under the selected executor, including protected callers and managed proc-FD
+observations. Use `--metadata` or `--lsof` for measurements and
+`--executor shell --compare-installed` to include the installed runtime.
+`--profile` enables counters on both sides of a comparison.
 Bind aliases retain the opened descriptor's exact mount provenance.
 Process credentials, kernel dumpability and logical namespace handles retain
 their respective access rules. The filesystem directory suite also checks

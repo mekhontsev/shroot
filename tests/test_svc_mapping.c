@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include "test_fd_flags.h"
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -15,11 +16,13 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -255,11 +258,22 @@ static void first_encounter(int patched,int filtered) {
     puts("PASS SVC first encounter: common prctl entry, task execution, failed arguments and mapping effects");
 }
 static size_t unmap_page;
-static atomic_int *native_seen;
-static pid_t native_reader;
 static int native_pipe[2];
-static int native_jump;
+static volatile sig_atomic_t native_jump,native_ack;
 static sigjmp_buf native_escape;
+static void joined(pid_t child);
+static void waiter_blocked_tid(pid_t group,pid_t tid,long number,int descriptor,int watch_peek);
+static void native_read_admission(int patched) {
+    /* A native FD needs no interception. Discover the same read site with a
+     * managed descriptor before checking the native path through that site. */
+    int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    assert(watch>=0);
+    struct inotify_event event;
+    publication_check((uintptr_t)live_native_read,0);
+    assert(live_native_read(watch,&event,sizeof(event),0)==-EAGAIN);
+    publication_check((uintptr_t)live_native_read,patched);
+    assert(!close(watch));
+}
 static void native_signal(int number,siginfo_t *info,void *opaque) {
     (void)info;
     ucontext_t *u=opaque;
@@ -269,18 +283,8 @@ static void native_signal(int number,siginfo_t *info,void *opaque) {
     assert(u->uc_mcontext.regs[8]==SYS_read);
     uintptr_t sp=u->uc_mcontext.sp,here=(uintptr_t)&u;
     assert(sp>here && sp-here<65536);
-    atomic_store_explicit(native_seen,1,memory_order_release);
+    if (write(native_ack,"s",1)!=1) _exit(91);
     if (native_jump) siglongjmp(native_escape,1);
-}
-static void native_sender(void) {
-    /* EVENT_WAIT: deliver until the handler observes the original wait site;
-     * the fixture alarm bounds failure, not a presumed settling interval. */
-    while (!atomic_load_explicit(native_seen,memory_order_acquire)) {
-        assert(!kill(native_reader,SIGUSR1));
-        struct timespec pause={0,100000}; nanosleep(&pause,NULL);
-    }
-    assert(write(native_pipe[1],"x",1)==1);
-    _exit(0);
 }
 static void native_waits(int patched) {
     alarm(30);
@@ -298,29 +302,37 @@ static void native_waits(int patched) {
     native_ioctls(patched,1);
     char byte;
     int fd=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(fd>=0);
+    native_read_admission(patched);
     for (unsigned i=0;i<1024;++i) assert(!live_native_read(fd,&byte,1,0));
     publication_check((uintptr_t)live_native_read,patched);
     assert(live_native_read(fd,&byte,1,7)==-EACCES);
-    native_seen=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
-    assert(native_seen!=MAP_FAILED); native_reader=getpid();
     for (unsigned mode=0;mode<3;++mode) {
-        struct sigaction action={.sa_sigaction=native_signal,.sa_flags=SA_SIGINFO|(mode ? SA_RESTART : 0)};
-        sigemptyset(&action.sa_mask); assert(!sigaction(SIGUSR1,&action,NULL));
-        assert(!pipe(native_pipe)); atomic_store(native_seen,0); native_jump=mode==2;
+        int ack[2]; assert(!pipe(native_pipe) && !pipe(ack));
         pid_t peer=fork(); assert(peer>=0);
-        if (!peer) native_sender();
-        if (!sigsetjmp(native_escape,1)) {
-            long result=live_native_read(native_pipe[0],&byte,1,0);
-            assert(result==(mode ? 1 : -EINTR));
-            assert(!native_jump);
-        } else assert(native_jump);
-        int status;
-        assert(waitpid(peer,&status,0)==peer && WIFEXITED(status) && !WEXITSTATUS(status));
-        assert(atomic_load(native_seen));
-        assert(!close(native_pipe[0]) && !close(native_pipe[1]));
-        for (unsigned i=0;i<128;++i) assert(!live_native_read(fd,&byte,1,0));
+        if (!peer) {
+            assert(!close(ack[0]) && !close(native_pipe[1]));
+            native_ack=ack[1]; native_jump=mode==2;
+            struct sigaction action={.sa_sigaction=native_signal,.sa_flags=SA_SIGINFO|(mode ? SA_RESTART : 0)};
+            sigemptyset(&action.sa_mask); assert(!sigaction(SIGUSR1,&action,NULL));
+            publication_check((uintptr_t)live_native_read,patched);
+            if (!sigsetjmp(native_escape,1)) {
+                long result=live_native_read(native_pipe[0],&byte,1,0);
+                assert(!native_jump && (mode ? result==1 && byte=='x' : result==-EINTR));
+            } else assert(native_jump);
+            for (unsigned i=0;i<128;++i) assert(!live_native_read(fd,&byte,1,0));
+            _exit(0);
+        }
+        assert(!close(ack[1]) && !close(native_pipe[0]));
+        /* EVENT_WAIT: signal one blocked read, not the instruction before it;
+         * only supply data for a restart after the handler has acknowledged. */
+        waiter_blocked_tid(peer,peer,SYS_read,native_pipe[0],0);
+        assert(!kill(peer,SIGUSR1));
+        assert(read(ack[0],&byte,1)==1 && byte=='s');
+        if (mode==1) assert(write(native_pipe[1],"x",1)==1);
+        assert(!close(ack[0]) && !close(native_pipe[1]));
+        joined(peer);
     }
-    assert(!close(fd) && !munmap(native_seen,4096)); alarm(0);
+    assert(!close(fd)); alarm(0);
     puts("PASS SVC native waits: policy, original signal frame, EINTR, restart and longjmp");
 }
 static volatile sig_atomic_t task_signals;
@@ -938,7 +950,11 @@ static long expected_uid;
 static int protected;
 enum { FILTER_WAITERS = 6 };
 static int waiters, wait_provider, wake_pipes[FILTER_WAITERS][2];
-static int watch_descriptor;
+static int watch_descriptor,watch_id;
+static void watch_creates(const char *path) {
+    watch_descriptor=inotify_init1(IN_CLOEXEC); assert(watch_descriptor>=0);
+    watch_id=inotify_add_watch(watch_descriptor,path,IN_CREATE); assert(watch_id>0);
+}
 static pid_t waiter_tids[FILTER_WAITERS];
 static const char *image_path;
 static void *waiting_peer(void *argument) {
@@ -966,9 +982,8 @@ static void *waiting_peer(void *argument) {
     atomic_fetch_add(&ready,1);
     if (index==4) {
         char events[4096];
-        assert(read(watch_descriptor,events,sizeof(events))>0);
-        struct inotify_event *event=(void *)events;
-        assert((event->mask&IN_CREATE) && !strcmp(event->name,"filter-wait.event"));
+        ssize_t n=read(watch_descriptor,events,sizeof(events));
+        assert(md_test_watch_named(events,n,watch_id,IN_CREATE|IN_ISDIR,"filter-wait.event"));
         return NULL;
     }
     if (index==1) {
@@ -999,64 +1014,151 @@ static void *waiting_peer(void *argument) {
     if (epoll>=0) assert(!close(epoll));
     return NULL;
 }
-static void waiter_blocked_tid(pid_t tid,long number,int peek_descriptor) {
+static void waiter_blocked_tid(pid_t group,pid_t tid,long number,int descriptor,int watch_peek) {
     char path[96],data[256];
-    snprintf(path,sizeof(path),"/proc/self/task/%d/syscall",tid);
+    snprintf(path,sizeof(path),"/proc/%d/task/%d/syscall",group,tid);
     for (;;) {
         int fd=open(path,O_RDONLY|O_CLOEXEC); assert(fd>=0);
         ssize_t n=read(fd,data,sizeof(data)-1); assert(n>0);
         assert(!close(fd)); data[n]=0;
         long current=-1;
-        if (sscanf(data,"%ld",&current)==1 && current==number) return;
+        unsigned long first,buffer,size,flags;
+        int fields=sscanf(data,"%ld %lx %lx %lx %lx",&current,&first,&buffer,&size,&flags);
+        if (fields>=2 && current==number && (descriptor<0 || first==(unsigned)descriptor)) return;
         /* A resident watch read retains its original operation while waiting
          * non-consumingly on the same queue. Observe that exact kernel wait,
          * not an arbitrary futex or presumed startup delay. */
-        unsigned long descriptor,buffer,size,flags;
-        if (peek_descriptor>=0 && sscanf(data,"%ld %lx %lx %lx %lx",
-                &current,&descriptor,&buffer,&size,&flags)==5 && current==SYS_recvfrom
-                && (int)descriptor==peek_descriptor && size==1 && flags==MSG_PEEK) return;
+        if (watch_peek && fields==5 && current==SYS_recvfrom && first==(unsigned)descriptor &&
+            size==1 && flags==MSG_PEEK) return;
         sched_yield();
     }
 }
 static void waiter_blocked(unsigned index,long number) {
-    waiter_blocked_tid(waiter_tids[index],number,index==4 ? watch_descriptor : -1);
+    waiter_blocked_tid(getpid(),waiter_tids[index],number,index==4 ? watch_descriptor : -1,index==4);
 }
-static atomic_int native_waiter_tid;
-static int native_waiter_patched;
-static void *native_fence_peer(void *unused) {
-    (void)unused;
-    assert(!unshare(CLONE_FILES));
-    char byte;
-    assert(!live_native_read(native_pipe[0],&byte,0,0));
-    publication_check((uintptr_t)live_native_read,native_waiter_patched);
-    atomic_store_explicit(&native_waiter_tid,(int)syscall(SYS_gettid),memory_order_release);
+struct native_fence {
+    atomic_int tid,committed;
+    int warm,patched,racing,consumed;
+};
+static void *native_fence_peer(void *opaque) {
+    struct native_fence *f=opaque;
+    char byte=0;
+    if (f->warm) {
+        assert(!unshare(CLONE_FILES));
+        assert(!live_native_read(native_pipe[0],&byte,0,0));
+    }
+    publication_check((uintptr_t)live_native_read,f->warm && f->patched);
+    atomic_store_explicit(&f->tid,(int)syscall(SYS_gettid),memory_order_release);
     long result=live_native_read(native_pipe[0],&byte,1,0);
     if (result!=1 || byte!='x')
         fprintf(stderr,"native wait fence: read=%ld byte=%u tid=%d\n",result,(unsigned char)byte,(int)syscall(SYS_gettid));
     assert(result==1 && byte=='x');
+    if (f->racing) {
+        result=live_native_read(native_pipe[0],&byte,1,0);
+        assert(result==-EACCES || (result==1 && byte=='y'));
+        f->consumed=result==1;
+        while (!atomic_load_explicit(&f->committed,memory_order_acquire)) sched_yield();
+    }
     assert(live_native_read(native_pipe[0],&byte,1,0)==-EACCES);
     return NULL;
 }
-static void native_wait_fence(int patched) {
-    alarm(30); native_waiter_patched=patched;
-    struct sock_filter allow[]={BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
-    struct sock_fprog initial={1,allow};
-    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
-    assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&initial));
-    assert(!pipe(native_pipe));
-    pthread_t peer; assert(!pthread_create(&peer,NULL,native_fence_peer,NULL));
-    while (!atomic_load_explicit(&native_waiter_tid,memory_order_acquire)) sched_yield();
-    waiter_blocked_tid(atomic_load(&native_waiter_tid),SYS_read,-1);
+static void deny_subsequent_reads(int fd) {
     struct sock_filter code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_read,0,3),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(unsigned)native_pipe[0],0,1),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(unsigned)fd,0,1),
         BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
         BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
     struct sock_fprog program={sizeof(code)/sizeof(*code),code};
     assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_TSYNC,&program));
-    assert(write(native_pipe[1],"x",1)==1 && !pthread_join(peer,NULL));
+}
+static void *watch_fence_peer(void *opaque) {
+    atomic_int *tid=opaque;
+    _Alignas(struct inotify_event) char data[256];
+    atomic_store(tid,(int)syscall(SYS_gettid));
+    ssize_t n=read(watch_descriptor,data,sizeof(data));
+    if (n<0) perror("watch read across TSYNC");
+    else if (n>=(ssize_t)sizeof(struct inotify_event)) {
+        const struct inotify_event *e=(const void *)data;
+        if (!md_test_watch_named(data,n,watch_id,IN_CREATE|IN_ISDIR,"first"))
+            fprintf(stderr,"watch read across TSYNC: bytes=%zd wd=%d mask=%x\n",n,e->wd,e->mask);
+    }
+    assert(md_test_watch_named(data,n,watch_id,IN_CREATE|IN_ISDIR,"first"));
+    assert(read(watch_descriptor,data,sizeof(data))==-1 && errno==EACCES);
+    return NULL;
+}
+static void watch_wait_fence(void) {
+    alarm(30);
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    const char *base=getenv("TMPDIR");
+    char path[PATH_MAX];
+    int length=snprintf(path,sizeof(path),"%s/watch-fence-XXXXXX",base && *base ? base : "/tmp");
+    assert(length>0 && length<(int)sizeof(path));
+    if (!mkdtemp(path)) { perror("watch-fence mkdtemp"); abort(); }
+    int dir=open(path,O_DIRECTORY|O_RDONLY|O_CLOEXEC); assert(dir>=0);
+    watch_creates(path);
+    atomic_int tid=0;
+    pthread_t peer; assert(!pthread_create(&peer,NULL,watch_fence_peer,&tid));
+    while (!atomic_load(&tid)) sched_yield();
+    waiter_blocked_tid(getpid(),atomic_load(&tid),SYS_read,watch_descriptor,1);
+    deny_subsequent_reads(watch_descriptor);
+    assert(!mkdirat(dir,"first",0700));
+    assert(!pthread_join(peer,NULL));
+    assert(!mkdirat(dir,"second",0700));
+    int queued; assert(!ioctl(watch_descriptor,FIONREAD,&queued) && queued>0);
+    char data[256]; assert(read(watch_descriptor,data,sizeof(data))==-1 && errno==EACCES);
+    int remaining; assert(!ioctl(watch_descriptor,FIONREAD,&remaining) && remaining==queued);
+    assert(!close(watch_descriptor) && !unlinkat(dir,"first",AT_REMOVEDIR));
+    assert(!unlinkat(dir,"second",AT_REMOVEDIR) && !close(dir) && !rmdir(path));
+    alarm(0); puts("PASS SVC watch wait: admitted read survives TSYNC, denied read leaves event queued");
+}
+static void native_wait_fence(int warm,int patched,int racing,int reuse) {
+    alarm(30);
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    if (warm) {
+        struct sock_filter allow[]={BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        struct sock_fprog initial={1,allow};
+        assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&initial));
+    }
+    /* A watch selector outlives its descriptor. An ordinary pipe at that
+     * number must still finish its admitted read exactly once. */
+    int former=-1;
+    if (reuse) { former=inotify_init1(IN_CLOEXEC); assert(former>=0 && !close(former)); }
+    assert(!pipe(native_pipe));
+    assert(!reuse || native_pipe[0]==former);
+    if (warm) native_read_admission(patched);
+    int release[2]; pid_t writer=-1;
+    if (racing) {
+        assert(!pipe(release));
+        writer=fork(); assert(writer>=0);
+        if (!writer) {
+            char byte;
+            assert(read(release[0],&byte,1)==1);
+            assert(write(native_pipe[1],"xyz",3)==3);
+            _exit(0);
+        }
+    }
+    struct native_fence f={.warm=warm,.patched=patched,.racing=racing};
+    pthread_t peer; assert(!pthread_create(&peer,NULL,native_fence_peer,&f));
+    while (!atomic_load_explicit(&f.tid,memory_order_acquire)) sched_yield();
+    waiter_blocked_tid(getpid(),atomic_load(&f.tid),SYS_read,native_pipe[0],0);
+    /* A writer outside the thread group is not stopped by the installer's
+     * barrier. Either ordering is valid for the middle read, but the queue
+     * must reflect exactly the byte count observed by the reader. */
+    if (racing) assert(write(release[1],"!",1)==1);
+    deny_subsequent_reads(native_pipe[0]);
+    atomic_store_explicit(&f.committed,1,memory_order_release);
+    if (!racing) assert(write(native_pipe[1],"x",1)==1);
+    assert(!pthread_join(peer,NULL));
+    if (racing) {
+        joined(writer);
+        assert(!close(release[0]) && !close(release[1]));
+        int remaining;
+        assert(!ioctl(native_pipe[0],FIONREAD,&remaining) && remaining==2-f.consumed);
+        printf("PASS concurrent pipe wake: second read %s, queued_bytes=%d\n",
+            f.consumed ? "completed" : "denied",remaining);
+    }
     assert(!close(native_pipe[0]) && !close(native_pipe[1])); alarm(0);
     puts("PASS SVC native wait fence: admitted read survives TSYNC, next read denied");
 }
@@ -1164,8 +1266,7 @@ static void entry_transition_race(void) {
             pthread_t sleepers[FILTER_WAITERS];
             int filtered_epoll=-1;
             if (waiters) {
-                watch_descriptor=inotify_init1(IN_CLOEXEC); assert(watch_descriptor>=0);
-                assert(inotify_add_watch(watch_descriptor,".",IN_CREATE)>=0);
+                watch_creates(".");
                 filtered_epoll=epoll_create1(EPOLL_CLOEXEC); assert(filtered_epoll>=0);
                 int source=provider>=0 ? provider : watch_descriptor;
                 struct epoll_event event={.events=EPOLLIN,.data.fd=source};
@@ -1340,8 +1441,10 @@ int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"native-waits")) {
         native_waits(argc>2 && !strcmp(argv[2],"patched")); return 0;
     }
-    if (argc>1 && !strcmp(argv[1],"native-wait-fence")) {
-        native_wait_fence(argc>2 && !strcmp(argv[2],"patched")); return 0;
+    if (argc>1 && !strcmp(argv[1],"watch-wait-fence")) { watch_wait_fence(); return 0; }
+    if (argc>1 && (!strcmp(argv[1],"native-wait-fence") || !strcmp(argv[1],"native-wait-cold"))) {
+        native_wait_fence(!strcmp(argv[1],"native-wait-fence"),argc>2 && !strcmp(argv[2],"patched"),
+            argc>3 && !strcmp(argv[3],"concurrent"),argc>3 && !strcmp(argv[3],"reused-fd")); return 0;
     }
     if (argc>1 && !strcmp(argv[1],"native-unmap")) { native_unmap(); return 0; }
     if (argc>1 && !strcmp(argv[1],"native-protect")) { native_protect(); return 0; }

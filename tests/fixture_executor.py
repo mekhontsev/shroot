@@ -52,6 +52,29 @@ def bounded_shell(executor, command, timeout, *, kill_after=None):
     return shlex.join(['timeout', *grace, str(seconds)]) + ' ' + command
 
 
+def bounded_command(executor, argv, timeout, *, kill_after=None):
+    command = shlex.join(map(str, argv))
+    if executor.mode != 'local':
+        # A shell function is not an executable for timeout. Keep the
+        # executor's command shell and its function lookup inside the deadline.
+        shell = getattr(executor, 'command_shell', shlex.quote(executor.shell))
+        command = shell + ' -c ' + shlex.quote(command)
+    return bounded_shell(executor, command, timeout, kill_after=kill_after)
+
+
+def guest_command(runner, store, *options):
+    # The installed shell selects the runtime (not the management CLI) by argv[1].
+    return [runner, '--store', store, *options]
+
+
+def check_installed_comparison(parser, executor, profile):
+    if executor != 'shell':
+        parser.error('--compare-installed requires --executor shell: local has no installed adapter '
+                     'and app runs the packaged helpers for both candidates')
+    if profile.options:
+        parser.error('Kernel profiles require fixture helpers, not installed APK helpers')
+
+
 def add_diagnostics_argument(parser):
     parser.add_argument('--diagnostics', nargs='?', const='all', choices=('all', 'signals'),
                         help='Record Shroot transitions or only guest faults/abnormal exits; not for timing')
@@ -62,7 +85,8 @@ def diagnostic_options(mode):
 
 
 def probe_native_capability(observe, report, fixture, name, *, timeout=30):
-    result = observe([fixture, '--probe-' + name], quiet=True, timeout=timeout)
+    command = fixture if isinstance(fixture, (list, tuple)) else [fixture]
+    result = observe([*command, '--probe-' + name], quiet=True, timeout=timeout)
     assert result['exitCode'] in (0, 77, 159), result
     available = result['exitCode'] == 0
     report.setdefault('nativeCapabilities', []).append(
@@ -84,6 +108,8 @@ class FixtureExecutor:
 
     @classmethod
     def connect(cls, output, mode=None, prefix='fixture', *, config=None, server=None):
+        if not __debug__:
+            raise RuntimeError('Fixture checks require Python assertions; disable -O and PYTHONOPTIMIZE')
         mode = mode or os.environ.get('SHROOT_TEST_EXECUTOR', 'local')
         if mode == 'local':
             from executors.local import LocalExecutor

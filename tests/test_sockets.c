@@ -195,12 +195,10 @@ static int client(const char *base, const char *files, int stream, int packet, i
 #ifdef MD_SOCKET_DRIVER
     md_test_prepare_fd_transfer();
 #endif
-    /* Namespace rights delivery admits one reusable CLOEXEC table channel.
-     * Qualify that cold admission separately from per-operation FD balance. */
-    unsigned cold=md_test_open_fds();
+    /* A cold SCM_RIGHTS delivery must not reserve an application slot. */
+    unsigned before=md_test_open_fds();
     connection(base, "s", stream, SOCK_STREAM, creator);
-    unsigned before = md_test_open_fds();
-    CHECK(before==cold+(guest==2));
+    CHECK(md_test_open_fds()==before);
     for (unsigned i=0;i<16;++i) {
         connection(base, "s", stream, SOCK_STREAM, creator);
         connection(base, "p", packet, SOCK_SEQPACKET, creator);
@@ -323,9 +321,9 @@ static int driver(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "routed-client")) {
         int listener = atoi(argv[2]); pid_t creator = (pid_t)atoi(argv[3]);
-        unsigned cold=md_test_open_fds();
+        unsigned before=md_test_open_fds();
         connection("/tmp/virtual-display", "s", listener, SOCK_STREAM, creator);
-        unsigned before=md_test_open_fds(); CHECK(before==cold+1);
+        CHECK(md_test_open_fds()==before);
         for (unsigned i = 0; i < 16; i++) {
             connection("/tmp/virtual-display", "s", listener, SOCK_STREAM, creator);
             connection("@/tmp/virtual-display", "s", listener, SOCK_STREAM, creator);

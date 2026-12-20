@@ -2,8 +2,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
+#include "test_prlimit_filter.h"
 #include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -168,16 +167,7 @@ static void foreign(void) {
 }
 static void denied(void) {
     struct rlimit old, after, next={128,128}; assert(!getrlimit(RLIMIT_NOFILE,&old));
-    struct sock_filter code[]={
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_prlimit64,0,3),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[2])),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,1,0),
-        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EPERM),
-        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
-    struct sock_fprog filter={sizeof(code)/sizeof(code[0]),code};
-    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
-    assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&filter));
+    md_test_deny_limit_write(EPERM);
     errno=0; assert(syscall(SYS_prlimit64,0,RLIMIT_NOFILE,&next,NULL)==-1 && errno==EPERM);
     assert(!getrlimit(RLIMIT_NOFILE,&after) && after.rlim_cur==old.rlim_cur && after.rlim_max==old.rlim_max);
     puts("PASS nofile application seccomp denial");

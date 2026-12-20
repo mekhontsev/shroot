@@ -96,6 +96,9 @@ an interruptible service wait resumes, an outstanding debugger stop is handed
 to that wait's cancellation owner. Provider waits distinguish that interruption
 from data readiness; a pending stop cannot cause a resume/interrupt loop while
 waiting for data that the debugger itself will supply after detach.
+A signal wait interrupted before it can sleep still consumes an already
+pending matching signal. With none pending it returns `EINTR`; a completed
+dequeue is never retried.
 Boundary recovery observes registers only for an outstanding stop request or
 deferred signal, not on every continuation of a traced process. Actual syscall,
 single-step and signal stops retain their own context owners.
@@ -283,6 +286,10 @@ observer's PID namespace. Nonleader exec captures its former visible TID before
 retiring that identity. Native parent observation accounts for orphan adoption;
 it is not fixed at clone time. Terminal wait consumption releases retired PID
 lookup state without revoking an application's retained pidfd.
+Task retirement and debugger exit notification use the same parent observation.
+Only a positive parent PID establishes adoption. A concurrent native reap can
+leave a readable status with `PPid: 0`; it does not turn a real child into a
+second, debugger-owned exit.
 Debugger exit notifications and real-parent reaping have separate ownership.
 The debugger retains its visible number until its own notification is consumed;
 consuming that notification does not remove the real parent's pending result.

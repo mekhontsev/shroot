@@ -12,7 +12,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-enum { OPEN, CONNECT, RECEIVE, PLACE, CLOSE_RIGHT, CLOSE_SOCKET, DONE };
+enum { OPEN, CONNECT, RECEIVE, PLACE, CLOSE_RIGHT, CLOSE_SOCKET, CLOSE_LAST, DONE };
 struct parcel {
     struct sockaddr_un address;
     socklen_t length;
@@ -106,6 +106,12 @@ int md_task_inbox_advance(struct md_task_inbox *p,struct md_task_call *call) {
     if (error) return error;
     struct parcel *data=span.data;
     const struct seccomp_notif_addfd *add=&p->request;
+    if (p->stage==CLOSE_LAST) {
+        p->client=-1;
+        if (value<0) p->result=value;
+        finish(p,call);
+        return value<0 ? 1 : MD_TASK_INBOX_LAST_SLOT;
+    }
     if (p->stage==CLOSE_RIGHT) p->received=-1;
     else if (p->stage==CLOSE_SOCKET) p->client=-1;
     else if (value<0) p->result=value;
@@ -122,6 +128,11 @@ int md_task_inbox_advance(struct md_task_inbox *p,struct md_task_call *call) {
         error=md_fd_receipt_one(&data->receipt,&p->received);
         int valid=p->channel ? value==sizeof(data->token) && data->token==p->token
             : value==1 && data->receipt.byte=='f';
+        /* CTRUNC with no right is proof that no installation took place.
+         * Only a one-shot socket can give back the requested slot. */
+        if (valid && error==-EMFILE && !p->channel &&
+                (!(add->flags&SECCOMP_ADDFD_FLAG_SETFD) || add->newfd==(unsigned)p->client))
+            return issue(p,call,CLOSE_LAST,SYS_close,p->client,0,0);
         if (error || !valid) {
             p->result=error ? error : -EPROTO;
             break;

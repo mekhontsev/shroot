@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -287,6 +288,33 @@ static void channel_volume(const char *base,const char *image_base) {
     assert(origin>0 && !strcmp(channel,from.id));
     md_inode_store_close(s); md_inode_store_close(source);
 }
+static void replaced_upper(struct md_inode_store *s,int lower,int upper) {
+    struct mdi_node node;
+    assert(!mdi_begin(s,0) && !mdi_fd(s,upper,&node) && !mdi_finish(s,0));
+    assert(!renameat(s->objects,node.backing,s->objects,"held-upper"));
+    int other=openat(s->objects,node.backing,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
+    assert(other>=0 && write(other,"keep",4)==4);
+    /* A retained lower descriptor identifies the logical object, not the
+     * file now occupying its upper backing name. Check before any effect. */
+    int truncated=md_inode_reopen(s,lower,O_WRONLY|O_TRUNC,0);
+    char data[5];
+    assert(pread(other,data,sizeof(data),0)==4 && !memcmp(data,"keep",4));
+    assert(truncated==-EIO);
+    struct md_identity root=md_identity_new(0,0);
+    s->identity=&root;
+    assert(md_inode_reopen(s,lower,O_PATH,0)==-EIO);
+    assert(md_inode_reopen(s,lower,O_PATH|O_NOFOLLOW,0)==-EIO);
+    struct md_open_completion plan;
+    assert(md_inode_plan_reopen(s,lower,O_PATH,0,&plan,1)==-EIO);
+    s->identity=NULL;
+    md_identity_release(&root);
+    assert(pread(lower,data,sizeof(data),0)==5 && !memcmp(data,"lower",5));
+    assert(pread(upper,data,sizeof(data),0)==5 && !memcmp(data,"upper",5));
+    assert(!close(other) && !renameat(s->objects,"held-upper",s->objects,node.backing));
+    int restored=md_inode_reopen(s,lower,O_RDONLY,0);
+    assert(restored>=0 && pread(restored,data,sizeof(data),0)==5 && !memcmp(data,"upper",5));
+    assert(!close(restored));
+}
 static void renumbered(const char *base,const char *image_base,int repaired) {
     const char *name=repaired ? "repaired-device" : "old-device";
     struct md_inode_store *lower=store(image_base,repaired ? "image-r" : "image-d");
@@ -319,6 +347,7 @@ static void renumbered(const char *base,const char *image_base,int repaired) {
     value(s,"/body","lower");
     fd=open_file(s,"/body",O_RDWR);
     assert(pwrite(fd,"upper",5,0)==5 && !md_inode_fstat(s,before,&actual));
+    replaced_upper(s,before,fd);
     assert(!mdi_begin(s,1) && !mdi_sources_prune(s) && !mdi_commit(s,0));
     assert(!fstat(before,&actual));
     source_object(s,before,&actual);
@@ -426,9 +455,9 @@ int main(int argc, char **argv) {
     assert(n > 0);
     int modified = 0;
     for (size_t offset = 0; offset < (size_t)n;) {
-        struct inotify_event *e = (void *)(events+offset);
-        if (e->wd == wd && (e->mask & IN_MODIFY)) modified++;
-        offset += sizeof(*e) + e->len;
+        struct md_test_watch_event e;
+        assert(md_test_watch_next(events,(size_t)n,&offset,&e));
+        if (e.wd == wd && (e.mask & IN_MODIFY)) modified++;
     }
     assert(modified == 1);
     value(a, "/data/file", "upper"); value(a, "/data/alias", "upper");

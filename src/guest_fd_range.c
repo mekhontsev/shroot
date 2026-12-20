@@ -309,10 +309,10 @@ static long scan_slots(struct mark_list *list,unsigned first,unsigned last,unsig
     return 0;
 }
 
-long md_guest_marked_flags(int fd,unsigned plan) {
-    long result=RAW2(fcntl,fd,F_GETFD);
+long md_guest_ordered_flags(int fd,unsigned command,unsigned plan) {
+    long result=RAW2(fcntl,fd,command);
     int reused=0;
-    if (!result && plan>1) {
+    if (command==F_GETFD && !result && plan>1) {
         /* Starting with a live slot excludes it from this census. If all
          * remaining attempts have other reservations, this file cannot be
          * their result. A free slot, failed probe or partial walk cannot
@@ -324,6 +324,7 @@ long md_guest_marked_flags(int fd,unsigned plan) {
     }
     long released=md_fd_control(MD_FD_RELEASE,0,reused,0);
     if (released) md_die("descriptor observation release",released);
+    if (command==F_GETFL) return result<0 ? result : result|plan;
     return !result && !reused ? FD_CLOEXEC : result;
 }
 

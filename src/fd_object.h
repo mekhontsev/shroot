@@ -16,6 +16,9 @@ struct md_fd_object_type {
     /* Additional requirements of a retained object's current state. This may
      * run on a worker; the owner publishes transitions atomically. */
     unsigned (*selector_mask)(const struct md_fd_object *);
+    /* SCM_RIGHTS carries all the identity this provider needs. The receiving
+     * worker can reconstruct the annotation from the native description. */
+    int rediscoverable;
     /* Optional metadata whose native OFD can escape without this authority.
      * Reserve against virtual activation, then finish after actual send.
      * A committed/uncertain escape must remain native for its whole lifetime.

@@ -10,6 +10,7 @@
 #include "watch_broker.h"
 #include "watch_calls.h"
 #include "task_descriptor.h"
+#include "task_status.h"
 #include "ofd_order.h"
 #include "fd_install.h"
 #include "fd_mutation.h"
@@ -73,8 +74,8 @@ struct operation {
     int retirement_error;
     long native_result;
     int provisional_fd;
-    int native_plan;
-    int borrow_pending;
+    enum { NATIVE_NONE, NATIVE_PLAN, NATIVE_OFFERED, NATIVE_RETIRING } native_plan;
+    int borrow_pending, delivery_waiting;
     int64_t native_started;
     struct md_fs_anchor *input_origin, *output_origin;
     struct md_fs_request request;
@@ -86,7 +87,8 @@ struct operation {
     int control_descriptor;
     int64_t position;
     enum { OPEN_UNOWNED, OPEN_ATOMIC, OPEN_CHECKPOINT } owned_open;
-    int listener, directory, undelivered, executed, recovering;
+    int listener, directory, undelivered, recovering;
+    atomic_int executed;
     char path[PATH_MAX];
     char second_path[PATH_MAX];
     void *value;
@@ -176,13 +178,18 @@ struct task {
         struct task *next;
     } result;
 };
+/* Under the broker lock. The installer initializes and clears its entire
+ * record privately; only a published wait exposes the atomic order state. */
+static int delivery_queued(const struct operation *op) {
+    return op->delivery_waiting && md_notification_result_queued(&op->completion);
+}
 static void describe_task(const struct task *t,int fd) {
     dprintf(fd,"Shroot: broker pid=%d eligible=%d stopped=%d held=%d status=%#x borrowed=%d operation=%d recovering=%d\n",
         t->pid,t->eligible,t->stopped,t->held,t->status,t->borrowed,t->operation!=NULL,t->recovering);
     if (t->operation) dprintf(fd,"Shroot: broker operation pid=%d nativePlan=%d files=%d fs=%d executed=%d deliveryQueued=%d direct=%d nativeBorrowed=%d\n",
         t->pid,t->operation->native_plan,md_fd_order_state(&t->operation->order),
-        md_fs_order_state(&t->operation->fs_order),t->operation->executed,
-        md_notification_result_queued(&t->operation->completion),
+        md_fs_order_state(&t->operation->fs_order),atomic_load_explicit(&t->operation->executed,memory_order_relaxed),
+        delivery_queued(t->operation),
         t->operation->channel!=NULL,t->native_borrowed);
     struct md_entry_channel *c=t->channel;
     if (c) dprintf(fd,"Shroot: channel pid=%d state=%u enabled=%u caller=%u awake=%u sleeping=%u native=%u\n",
@@ -410,7 +417,7 @@ int md_broker_hold_event(struct md_namespace_broker *b,pid_t pid,int status,cons
         t->status=status; t->usage=usage ? *usage : (struct rusage){0}; held=1;
     } else if (t) {
         if (t->operation || t->control_active) {
-            if (t->operation && t->operation->native_plan==2) {
+            if (t->operation && t->operation->native_plan==NATIVE_OFFERED) {
                 int terminal=!WIFSTOPPED(status) || (unsigned)status>>16==PTRACE_EVENT_EXIT
                     || (unsigned)status>>16==PTRACE_EVENT_EXEC;
                 int error=b->native_observe ? b->native_observe(pid,&t->channel->native,terminal) : -ENOTSUP;
@@ -480,8 +487,7 @@ int md_broker_task_active(struct md_namespace_broker *b,pid_t pid) {
 int md_broker_native_borrow(struct md_namespace_broker *b,pid_t pid,int *stopped) {
     if (!b) return 0;
     pthread_mutex_lock(&b->lock);
-    struct task *t=b->task_index[(unsigned)pid%TASK_BUCKETS];
-    while (t && t->pid!=pid) t=t->indexed;
+    struct task *t=find_task(b,pid);
     int result=0;
     if (t) {
         struct operation *op=t->operation;
@@ -496,8 +502,8 @@ int md_broker_native_borrow(struct md_namespace_broker *b,pid_t pid,int *stopped
              * or birth stop. Let its current owner publish that event before
              * borrowing a later syscall or synthetic interrupt boundary. */
             result=-EBUSY;
-        else if (op && op->native_plan!=3 && md_fd_order_state(&op->order)!=MD_RESOURCE_ORDER_QUEUED
-                && !md_notification_result_queued(&op->completion)) {
+        else if (op && op->native_plan!=NATIVE_RETIRING && md_fd_order_state(&op->order)!=MD_RESOURCE_ORDER_QUEUED
+                && !delivery_queued(op)) {
             op->borrow_pending=1;
             result=-EBUSY;
         }
@@ -511,8 +517,7 @@ int md_broker_native_borrow(struct md_namespace_broker *b,pid_t pid,int *stopped
 void md_broker_native_return(struct md_namespace_broker *b,pid_t pid) {
     if (!b) return;
     pthread_mutex_lock(&b->lock);
-    struct task *t=b->task_index[(unsigned)pid%TASK_BUCKETS];
-    while (t && t->pid!=pid) t=t->indexed;
+    struct task *t=find_task(b,pid);
     if (!t || !t->native_borrowed) abort();
     t->native_borrowed=0;
     pthread_mutex_unlock(&b->lock);
@@ -543,7 +548,6 @@ static int result_clear(struct md_namespace_broker *b, struct task *t) {
     int error=md_notification_result_clear(&t->result.completion);
     if (error) return error;
     result_unqueue(b,t);
-    memset(&t->result,0,sizeof(t->result));
     return 0;
 }
 static int result_receive(struct md_namespace_broker *b, struct task *t, const struct seccomp_notif *q) {
@@ -623,7 +627,7 @@ static void execute(struct operation *op,
         .control=op->owned_open && op->owner->control ? control_open : NULL,.control_context=op,
         .continuation=&op->continuation};
     if (valid(op)) {
-        op->executed=1;
+        atomic_store_explicit(&op->executed,1,memory_order_relaxed);
         struct md_fs_continuation *previous=op->continuation;
         if (previous) md_fs_context_resume(&op->context,previous,&op->result,&output);
         else md_fs_context_execute(&op->context, &op->request, &op->result, &output);
@@ -631,7 +635,7 @@ static void execute(struct operation *op,
         /* Read-scope admission has not performed the open. A signal before
          * its unscoped attempt must retain EINTR/restart, not a saved errno. */
         if (op->result.error==-EAGAIN && op->result.open_completion.kind==MD_OPEN_NEEDS_WRITE)
-            op->executed=0;
+            atomic_store_explicit(&op->executed,0,memory_order_relaxed);
         if (!op->result.error && op->result.fd>=0 && op->control_descriptor>=0) {
             close(op->result.fd); op->result.fd=op->control_descriptor; op->control_descriptor=-1;
         }
@@ -682,7 +686,6 @@ static int release_operation(struct operation *op) {
     op->directory=-1;
     md_fd_origins_finish(&op->update,-1);
     md_fd_mutation_discard(&op->mutation);
-    op->native_plan=0;
     md_fs_anchor_release(op->input_origin); op->input_origin=NULL;
     md_fs_anchor_release(op->second_origin); op->second_origin=NULL;
     md_fs_anchor_release(op->output_origin); op->output_origin=NULL;
@@ -695,9 +698,16 @@ static int release_operation(struct operation *op) {
 }
 static int recycle(struct md_namespace_broker *b, struct operation *op) {
     int64_t start=md_cost_begin(b->counts ? &b->retirement : NULL);
-    int cleared=md_notification_result_clear(&op->completion);
-    if (cleared) return cleared;
-    cleared=md_inode_birth_discard(&op->birth);
+    if (op->completion.active) {
+        if (op->delivery_waiting) {
+            pthread_mutex_lock(&b->lock);
+            op->delivery_waiting=0;
+            pthread_mutex_unlock(&b->lock);
+        }
+        int error=md_notification_result_clear(&op->completion);
+        if (error) return error;
+    }
+    int cleared=md_inode_birth_discard(&op->birth);
     if (cleared) return cleared;
     int error=release_operation(op);
     pthread_mutex_lock(&b->lock);
@@ -708,10 +718,11 @@ static int recycle(struct md_namespace_broker *b, struct operation *op) {
         op->task=NULL;
     }
     op->free = b->free; b->free = op;
+    /* Both the worker and the supervisor retire operations into this pool. */
+    md_cost_end(b->counts ? &b->retirement : NULL,start);
     pthread_mutex_unlock(&b->lock);
     wake_target(b,pending);
     if (borrower) md_fs_worker_notify(b->worker);
-    md_cost_end(b->counts ? &b->retirement : NULL,start);
     return error;
 }
 static void capture_input_paths(struct operation *op,const struct md_entry_channel *channel) {
@@ -723,7 +734,7 @@ static void capture_input_paths(struct operation *op,const struct md_entry_chann
         op->captured_path[i]=channel->input.address[i];
     }
 }
-static int prepare_call(struct md_filesystem *fs, struct operation *op, size_t capacity) {
+static int prepare_call(struct md_filesystem *fs, struct operation *op, size_t capacity,int eligibility) {
     const struct seccomp_notif *q = &op->notification;
     if (op->native_plan && !md_entry_open(q->data.nr)) {
         int error=md_task_registry_files(fs->tasks,(int)q->pid,0,&op->context.task.files);
@@ -738,9 +749,21 @@ static int prepare_call(struct md_filesystem *fs, struct operation *op, size_t c
     if (!op->native_plan && (q->data.nr==SYS_openat || q->data.nr==SYS_fsopen)) {
         int checked=atomic_load_explicit(&op->owner->fd_checkpoint_required,memory_order_relaxed);
         if (checked && op->channel) return 0;
-        if (op->owner->recover && (op->task->eligible&MD_BROKER_OPEN))
+        int effect=q->data.nr==SYS_openat && md_open_effectful(q->data.args[2]);
+        if (op->owner->recover && (eligibility&MD_BROKER_OPEN)) {
+            if (effect) {
+                struct rlimit limit;
+                if (md_task_limit(q->pid,RLIMIT_NOFILE,&limit)
+                        || !md_task_fd_headroom(q->pid,limit.rlim_cur)) return 0;
+            }
             op->owned_open=checked ? OPEN_CHECKPOINT : OPEN_ATOMIC;
-        else if (checked || q->data.nr==SYS_fsopen || (q->data.args[2]&(O_CREAT|O_TRUNC))) return 0;
+        } else if (checked || q->data.nr==SYS_fsopen || effect
+                || (q->data.args[2]&(O_NOFOLLOW|O_DIRECTORY))==O_NOFOLLOW) {
+            /* A regular file reopened through a pin can need a status
+             * selector. Without completion custody we cannot transfer that
+             * open to its caller, and repeating it would emit IN_OPEN twice. */
+            return 0;
+        }
     }
     uint64_t arguments[6];
     for (unsigned i=0;i<6;++i) arguments[i]=q->data.args[i];
@@ -766,6 +789,9 @@ static int prepare_call(struct md_filesystem *fs, struct operation *op, size_t c
         char *path=i ? op->second_path : op->path;
         if (op->captured_path[i]!=op->syscall.path[i]
                 && pathname(q->pid,op->syscall.path[i],path,PATH_MAX)) return 0;
+        if (!*path && (i ? op->syscall.operands==2 || nr==SYS_symlinkat
+                         : op->syscall.operands && !md_fs_empty_path_operand(nr,arguments[4])))
+            return -ENOENT;
         op->request.path[i]=path;
     }
     /* NULL path operands are not descriptor operations. Preserve task-affine
@@ -811,10 +837,10 @@ static int prepare_call(struct md_filesystem *fs, struct operation *op, size_t c
     if (md_domain_restricted(op->context.task.fs)) return 0;
     return 1;
 }
-static int prepare(struct md_filesystem *fs, struct operation *op, size_t capacity) {
+static int prepare(struct md_filesystem *fs, struct operation *op, size_t capacity,int eligibility) {
     struct md_cost *cost=op->owner->counts ? &op->owner->preparation : NULL;
     int64_t start=md_cost_begin(cost);
-    int result=prepare_call(fs,op,capacity);
+    int result=prepare_call(fs,op,capacity,eligibility);
     md_cost_end(cost,start);
     return result;
 }
@@ -882,12 +908,12 @@ static void recover(struct operation *op) {
 static struct md_fd_object *opened_object(const struct operation *op) {
     return op->output_object ? op->output_object : md_fs_anchor_object(op->output_origin);
 }
-static int native_offer(struct operation *op) {
+static int native_offer(struct operation *op,const struct md_fd_native *view) {
     int64_t start=md_cost_begin(op->owner->counts ? &op->owner->native_prepare : NULL);
     struct md_entry_channel *c=op->channel;
     struct md_entry_native *n=&c->native;
     c->native_commit=!!op->birth;
-    *n=(struct md_entry_native){.number=md_entry_open(op->notification.data.nr) ? SYS_openat : op->notification.data.nr};
+    n->number=md_entry_open(op->notification.data.nr) ? SYS_openat : op->notification.data.nr;
     if (n->number==SYS_openat) {
         int error=md_fd_origins_prepare_object(op->context.task.files,opened_object(op),
             op->request.flags&O_CLOEXEC ? FD_CLOEXEC : 0,&op->update);
@@ -898,6 +924,8 @@ static int native_offer(struct operation *op) {
             if (error) return error;
         }
         n->args[0]=(uint64_t)(int64_t)AT_FDCWD;
+        n->args[1]=0;
+        n->args[3]=n->args[4]=n->args[5]=0;
         n->args[2]=md_open_plan_path(c->native_path,op->owner->process,
             (unsigned)md_fs_anchor_fd(op->output_origin),op->request.flags,op->result.open_completion.mode);
     } else memcpy(n->args,op->notification.data.args,sizeof(n->args));
@@ -910,20 +938,18 @@ static int native_offer(struct operation *op) {
         else ++op->owner->native_flags;
     }
     unsigned lease=0, flags=0,kind=0;
-    if (md_fd_origins_exclusive(&op->order)) {
-        struct md_fd_native native;
+    if ((view || n->number==SYS_openat) && md_fd_origins_exclusive(&op->order)) {
         if (n->number==SYS_openat && !op->birth && md_fs_anchor_kind(op->output_origin)==S_IFREG
                 && !md_fd_origins_has_loans(op->context.task.files)) {
             lease=MD_FD_VIEW_RESULT; kind=S_IFREG;
             flags=op->request.flags&O_CLOEXEC ? FD_CLOEXEC : 0;
-        } else if (md_fd_origins_native(&op->order,(int)n->args[0],&native)
-                && md_fd_view_query(n->number,n->args,native.kind,native.flags)) {
-            lease=(unsigned)n->args[0]+1; flags=native.flags; kind=native.kind;
+        } else if (view && md_fd_view_query(n->number,n->args,view->kind,view->flags)) {
+            lease=(unsigned)n->args[0]+1; flags=view->flags; kind=view->kind;
         }
     }
     pthread_mutex_lock(&op->owner->lock);
-    op->native_plan=2;
-    if (lease && !op->task->stopped) {
+    op->native_plan=NATIVE_OFFERED;
+    if (lease && may_publish_view(op->task,c)) {
         md_fd_view_publish(&c->descriptor,lease,flags,kind);
     }
     op->native_started=md_cost_begin(op->owner->counts ? &op->owner->native_roundtrip : NULL);
@@ -940,7 +966,7 @@ static int native_descriptor(struct operation *op) {
         struct md_fd_object *object=md_fd_origins_object(op->context.task.files,number,NULL);
         int native=md_control_epoll_native_wait(object);
         md_fd_object_release(object);
-        return native ? native_offer(op) : 0;
+        return native ? native_offer(op,NULL) : 0;
     }
     struct md_fd_native native={0};
     if (md_fd_origins_has_loans(op->context.task.files)
@@ -959,12 +985,20 @@ static int native_descriptor(struct operation *op) {
             && !target.selectors;
     }
     if (!allowed) return 0;
+    /* A projected description still owns a native offset and mutable flags.
+     * Only the status query and installation in another slot require its
+     * selector. A reusable view must not authorize a later raw F_GETFL. */
+    if (md_fs_anchor_status_flags(native.origin)) {
+        int nr=op->notification.data.nr;
+        if ((nr==SYS_fcntl && command==F_GETFL) || md_descriptor_duplicate_call(nr,command)) return 0;
+        native.kind=0;
+    }
     if (slot_query) {
         /* The table turn owns a live kernel slot with authoritative flags.
          * Reading them or setting the same value needs no native effect. */
         if (md_fd_origins_exclusive(&op->order)) {
             pthread_mutex_lock(&op->owner->lock);
-            if (!op->task->stopped)
+            if (may_publish_view(op->task,op->channel))
                 md_fd_view_publish(&op->channel->descriptor,(unsigned)number+1,native.flags,native.kind);
             pthread_mutex_unlock(&op->owner->lock);
         }
@@ -974,7 +1008,7 @@ static int native_descriptor(struct operation *op) {
     }
     unsigned long args[6]; memcpy(args,op->notification.data.args,sizeof(args));
     int error=md_fd_mutation_prepare(op->context.task.files,op->notification.data.nr,args,&op->mutation);
-    return error ? error : native_offer(op);
+    return error ? error : native_offer(op,&native);
 }
 static int native_metadata(struct operation *op) {
     const struct seccomp_data *call=&op->notification.data;
@@ -989,20 +1023,21 @@ static int native_metadata(struct operation *op) {
 }
 /* Zero requests task-affine handling, one means delivered/cancelled. */
 static int reply(struct operation *op, const void *data) {
-    if (op->result.error == -EXDEV || op->result.error == -EREMOTE || op->result.host_path || op->result.requires_control
+    if (op->result.error==MD_OPEN_PLAN_DECLINED || op->result.host_fd
+            || op->result.host_path || op->result.requires_control
             || op->result.requires_task_status || op->result.requires_task_capture || op->undelivered) return 0;
     if (op->native_plan && !op->result.error) {
         if (op->result.open_completion.kind!=MD_OPEN_PLAN || !op->output_origin) return 0;
-        return native_offer(op);
+        return native_offer(op,NULL);
     }
     struct seccomp_notif_resp response = {.id = op->notification.id, .error = op->result.error};
-    if (op->owned_open && op->executed) {
+    if (op->owned_open && atomic_load_explicit(&op->executed,memory_order_relaxed)) {
         /* An unchecked notification cannot publish a split FD. Transfer the
          * completed open, not its pathname, to the checked receiver. Scalar
          * errors need neither a descriptor checkpoint nor another lookup. */
         if (!op->result.error && (op->owned_open==OPEN_CHECKPOINT
                 || op->result.fd<0 || op->result.open_completion.kind!=MD_OPEN_READY
-                || md_fd_object_selectors(op->output_object))) {
+                || md_fd_object_selectors(opened_object(op)))) {
             recover(op); return 0;
         }
         /* An executed failure is a retained result too. Deliver it without
@@ -1017,13 +1052,7 @@ static int reply(struct operation *op, const void *data) {
         if (result==MD_NOTIFICATION_STATUS) result=md_notification_result_reply(&op->completion);
         result_observed(op->owner,result);
         if (result==MD_NOTIFICATION_CANCELLED) { recover(op); return 0; }
-        if (result==MD_NOTIFICATION_WAIT) {
-            /* A selector/capture owner may hold this table and need the
-             * receiver. The effect is complete: publish borrowable admission,
-             * retaining the result if interrupting its notification cancels it. */
-            md_fs_worker_notify(op->owner->worker);
-            return 2;
-        }
+        if (result==MD_NOTIFICATION_WAIT) return 2;
         if (result==MD_NOTIFICATION_DELIVERED) op->result.error=op->completion.value<0 ? (int)op->completion.value : 0;
         return result<0 ? result : 1;
     }
@@ -1106,7 +1135,7 @@ void md_broker_completion_taken(struct md_namespace_broker *b,pid_t pid) {
     pthread_mutex_unlock(&b->lock);
 }
 int md_broker_result_begin(struct md_namespace_broker *b, int pid, const struct seccomp_data *call,
-        struct md_fd_origins *files, int source, struct md_fd_object *origin, unsigned flags) {
+        struct md_fd_origins *files, int source, struct md_fd_object *origin, unsigned flags,unsigned selectors) {
     if (!b || !call || !call->instruction_pointer
             || (!md_broker_filesystem_call(call->nr) && call->nr!=SYS_gettid)
             || !files || source<0 || flags&~O_CLOEXEC) return -EINVAL;
@@ -1114,6 +1143,7 @@ int md_broker_result_begin(struct md_namespace_broker *b, int pid, const struct 
     struct task *t=find_task(b,pid);
     int error=!t ? -ESRCH : t->result.completion.active ? -EBUSY
         : md_notification_result_fd(&t->result.completion,call,files,source,origin,flags);
+    if (!error) t->result.completion.retain_order=!!selectors;
     if (!error && atomic_load_explicit(&b->fd_checkpoint_required,memory_order_relaxed)) {
         t->result.completion.checked_install=1; error=1;
     }
@@ -1133,12 +1163,16 @@ long md_broker_result_interrupted(struct md_namespace_broker *b,int pid,long err
     pthread_mutex_unlock(&b->lock);
     return value;
 }
-int md_broker_result_finish(struct md_namespace_broker *b, int pid, long *value) {
+int md_broker_result_finish(struct md_namespace_broker *b, int pid, long *value,struct md_fd_activation *activation) {
     if (!b) return 0;
     pthread_mutex_lock(&b->lock);
     struct task *t=find_task(b,pid);
-    int delivered=t ? md_notification_result_outcome(&t->result.completion,value) : 0;
-    int error=t ? result_clear(b,t) : 0;
+    struct md_notification_result *r=t ? &t->result.completion : NULL;
+    int delivered=md_notification_result_outcome(r,value);
+    int error=0;
+    if (activation && delivered && r->value>=0 && r->retain_order)
+        error=md_fd_activation_take(activation,&r->install.files,(int)r->value);
+    if (!error && t) error=result_clear(b,t);
     pthread_mutex_unlock(&b->lock); return error ? error : delivered;
 }
 static unsigned task_resumed(struct task *t) {
@@ -1286,8 +1320,10 @@ static int wait_for_files(struct md_namespace_broker *b,struct operation *op,
     /* A selector/capture owner may have found the caller busy during prepare
      * and then retained the table this request now needs. QUEUED publishes a
      * borrowable boundary; table retirement alone cannot break that cycle.
-     * Ordinary table contention has no such observer and needs no wake. */
+     * The same rule covers installing an already completed open. Ordinary
+     * table contention has no such observer and needs no wake. */
     pthread_mutex_lock(&b->lock);
+    op->delivery_waiting=op->completion.active;
     int pending=op->borrow_pending; op->borrow_pending=0;
     pthread_mutex_unlock(&b->lock);
     if (pending) md_fs_worker_notify(b->worker);
@@ -1314,7 +1350,7 @@ static int perform(struct md_namespace_broker *b, struct operation *op, int prep
              * operation's store gate while its kernel IO is in progress. */
             int error=window ? md_execution_window_end(window) : 0;
             if (error) return error;
-            int effect=native_offer(op);
+            int effect=native_offer(op,NULL);
             if (effect<0) return effect;
             op->waiting=b->waiting; b->waiting=op; return 0;
         }
@@ -1397,8 +1433,9 @@ static int perform(struct md_namespace_broker *b, struct operation *op, int prep
         int result=reply(op,b->output);
         md_cost_end(cost,start);
         if (result==2) {
+            if (op->native_plan!=NATIVE_OFFERED) return wait_for_files(b,op,window);
             op->waiting=b->waiting; b->waiting=op;
-            return window && op->native_plan!=2 ? md_execution_window_end(window) : 0;
+            return 0;
         }
         if (result) {
             if (count) count->handled++;
@@ -1446,7 +1483,7 @@ static int native_progress(struct md_namespace_broker *b,struct md_execution_win
     struct operation **at=&b->waiting;
     while (*at) {
         struct operation *op=*at;
-        if (op->native_plan==3) {
+        if (op->native_plan==NATIVE_RETIRING) {
             if (!atomic_load_explicit(&op->retirement_done,memory_order_acquire)) { at=&op->waiting; continue; }
             if (op->retirement_error) return op->retirement_error;
             *at=op->waiting; op->waiting=NULL;
@@ -1459,7 +1496,7 @@ static int native_progress(struct md_namespace_broker *b,struct md_execution_win
             int error=recycle(b,op); if (error) return error;
             continue;
         }
-        if (op->native_plan==2) {
+        if (op->native_plan==NATIVE_OFFERED) {
             unsigned state=atomic_load_explicit(&op->channel->native.state,memory_order_acquire);
             if (!md_native_resolved(state)) {
                 if (pending) ++*pending;
@@ -1495,7 +1532,7 @@ static int native_progress(struct md_namespace_broker *b,struct md_execution_win
                         md_fd_origins_finish(&op->update,(int)value);
                         op->native_result=error; op->provisional_fd=(int)value;
                         pthread_mutex_lock(&b->lock);
-                        op->native_plan=3;
+                        op->native_plan=NATIVE_RETIRING;
                         atomic_store_explicit(&op->channel->native.state,MD_NATIVE_EMPTY,memory_order_release);
                         pthread_mutex_unlock(&b->lock);
                         atomic_store_explicit(&op->retirement_done,0,memory_order_relaxed);
@@ -1557,7 +1594,7 @@ static int progress(struct md_namespace_broker *b,struct md_execution_window *wi
     struct operation **at=&b->waiting;
     while (*at) {
         struct operation *op=*at;
-        if (op->native_plan==2 || op->native_plan==3) { at=&op->waiting; continue; }
+        if (op->native_plan==NATIVE_OFFERED || op->native_plan==NATIVE_RETIRING) { at=&op->waiting; continue; }
         if (op->completion.active) {
             int done=md_notification_result_progress(&op->completion);
             if (done==MD_NOTIFICATION_STATUS) done=md_notification_result_reply(&op->completion);
@@ -1577,7 +1614,7 @@ static int progress(struct md_namespace_broker *b,struct md_execution_window *wi
          * the reservation before publishing the stop, then let entry fall back.
          * Native effects and pending result delivery have separate owners above. */
         int interrupted=0;
-        if (op->channel && !op->executed) {
+        if (op->channel && !atomic_load_explicit(&op->executed,memory_order_relaxed)) {
             pthread_mutex_lock(&b->lock);
             interrupted=op->task->stopped;
             pthread_mutex_unlock(&b->lock);
@@ -1621,15 +1658,24 @@ static int complete(struct md_fs_work *work) {
 }
 /* Caller holds the broker lock. The owner and callbacks belong to the pool
  * slot, not to an individual request. */
-static struct operation *operation_take(struct md_namespace_broker *b) {
+static struct operation *operation_take(struct md_namespace_broker *b,struct task *task) {
     struct operation *op=b->free;
-    if (op) { b->free=op->free; return op; }
-    op=calloc(1,sizeof(*op));
-    if (op) {
+    if (op) b->free=op->free;
+    else {
+        op=calloc(1,sizeof(*op));
+        if (!op) return NULL;
         op->owner=b; op->work.complete=complete;
         op->retirement_work.complete=retirement_start;
         op->all=b->all; b->all=op;
     }
+    if (task) ++task->borrowed;
+    op->task=task;
+    op->native_plan=NATIVE_NONE;
+    op->captured_path[0]=op->captured_path[1]=0;
+    op->directory=op->second_directory=op->control_descriptor=-1;
+    op->owned_open=OPEN_UNOWNED;
+    op->undelivered=op->recovering=0;
+    atomic_store_explicit(&op->executed,0,memory_order_relaxed);
     return op;
 }
 static uint64_t cooperative_clock(void) {
@@ -1828,7 +1874,7 @@ static int cooperative_progress(struct md_namespace_broker *b,struct md_filesyst
             int available=channel_available(t);
             if (available && state==MD_ENTRY_REQUEST && !md_entry_control_request(t->channel->call.reserved)) break;
             native_pending|=md_entry_fd_pending(state);
-            effect_pending|=t->operation && t->operation->native_plan==2;
+            effect_pending|=t->operation && t->operation->native_plan==NATIVE_OFFERED;
             /* A supervisor-owned wait cannot continue filesystem work until
              * its receipt/event. Worker-owned native plans retain their own
              * effect_pending batching, including open/close fast paths. */
@@ -1863,11 +1909,10 @@ static int cooperative_progress(struct md_namespace_broker *b,struct md_filesyst
         if (spinning) {
             md_spin_observed(&b->spin,1,cooperative_clock(),idle+spin); spinning=0;
         }
-        struct operation *op=operation_take(b);
+        struct operation *op=operation_take(b,t);
         if (!op) { pthread_mutex_unlock(&b->lock); error=-ENOMEM; break; }
-        op->task=t; ++t->borrowed; t->operation=op;
+        t->operation=op;
         op->channel=t->channel; op->sequence=t->channel->sequence;
-        op->captured_path[0]=op->captured_path[1]=0;
         capture_input_paths(op,op->channel);
         struct md_entry_request call=t->channel->call;
         int native=md_entry_native_fd(call.number,call.args)
@@ -1875,16 +1920,15 @@ static int cooperative_progress(struct md_namespace_broker *b,struct md_filesyst
         enum md_entry_route route=md_entry_route(call.number);
         /* A retained result owns the interrupted syscall. Decline the
          * unexecuted entry so its original kernel route can take that result. */
+        int eligibility=t->eligible;
         int admitted=!t->recovering && md_entry_next_sequence(t->sequence,op->sequence)
-            && (t->eligible&MD_BROKER_COOPERATIVE) && !call.reserved
+            && (eligibility&MD_BROKER_COOPERATIVE) && !call.reserved
                 && (route==MD_ENTRY_WORKER || route==MD_ENTRY_VALUE || native);
         t->sequence=op->sequence;
         atomic_store_explicit(&t->channel->state,MD_ENTRY_RUNNING,memory_order_release);
         op->notification=(struct seccomp_notif){.pid=t->pid,.data={.nr=call.number}};
         memcpy(op->notification.data.args,call.args,sizeof(call.args));
-        op->directory=op->second_directory=op->control_descriptor=-1; op->undelivered=0;
-        op->owned_open=op->executed=op->recovering=0;
-        op->native_plan=admitted && native;
+        if (admitted && native) op->native_plan=NATIVE_PLAN;
         op->syscall=(struct md_fs_syscall){0}; op->request=(struct md_fs_request){0};
         op->result=(struct md_fs_result){.fd=-1};
         pthread_mutex_unlock(&b->lock);
@@ -1895,7 +1939,7 @@ static int cooperative_progress(struct md_namespace_broker *b,struct md_filesyst
             if (!error) error=retired;
             goto settled;
         }
-        if (admitted && route==MD_ENTRY_VALUE) {
+        if (route==MD_ENTRY_VALUE) {
             error=md_execution_window_end(&window);
             if (!error) {
                 struct md_task_credentials credentials;
@@ -1911,7 +1955,7 @@ static int cooperative_progress(struct md_namespace_broker *b,struct md_filesyst
             if (!error) error=retired;
             goto settled;
         }
-        int prepared=admitted ? prepare(fs,op,sizeof(b->output)) : 0;
+        int prepared=prepare(fs,op,sizeof(b->output),eligibility);
         int descriptors=op->native_plan;
         for (unsigned i=0;prepared>0 && i<op->syscall.operands;++i)
             descriptors|=!op->request.path[i] || *op->request.path[i]!='/';
@@ -1969,7 +2013,7 @@ static int prepare_wait(void *context) {
         next=t->watch_next[MD_ENTRY_WORKER_OWNER];
         unsigned ready=md_entry_prepare_wait(t->channel,MD_ENTRY_WORKER_OWNER);
         int active=(channel_available(t) && (ready&MD_ENTRY_PENDING_CALL))
-            || (t->operation && t->operation->native_plan==2 && (ready&MD_ENTRY_PENDING_NATIVE));
+            || (t->operation && t->operation->native_plan==NATIVE_OFFERED && (ready&MD_ENTRY_PENDING_NATIVE));
         if (active) pending=1;
         else channel_unwatch(t,MD_ENTRY_WORKER_OWNER);
     }
@@ -1994,7 +2038,7 @@ static int receive_one(struct md_namespace_broker *b,struct md_filesystem *fs,
     struct counters *count = b->counts && (unsigned)q.data.nr < 512 ? &b->counts[q.data.nr] : NULL;
     if (count) count->received++;
     pthread_mutex_lock(&b->lock);
-    int eligible = 0, available = 0, watch = 0;
+    int admitted=0, available=0, watch=0;
     struct task *task = find_task(b, (int)q.pid);
     if (task && task->native_signal_query && !task->stopped && !task->recovering
             && q.data.nr==SYS_rt_sigprocmask && !q.data.args[1]
@@ -2014,7 +2058,7 @@ static int receive_one(struct md_namespace_broker *b,struct md_filesystem *fs,
         pthread_mutex_lock(&b->lock);
         task=find_task(b,(int)q.pid);
     }
-    if (task && task->channel && task->operation && task->operation->native_plan==2) {
+    if (task && task->channel && task->operation && task->operation->native_plan==NATIVE_OFFERED) {
         /* A caller can already be in its next kernel syscall. Retire the
          * completed native result before selecting that syscall's route. */
         pthread_mutex_unlock(&b->lock);
@@ -2056,9 +2100,9 @@ static int receive_one(struct md_namespace_broker *b,struct md_filesystem *fs,
             if (discovery_sample(task,q.data.instruction_pointer)) available=0;
         }
         watch = q.data.instruction_pointer == task->watch_gate;
-        task->borrowed++;
     }
     if (watch) {
+        ++task->borrowed;
         pthread_mutex_unlock(&b->lock);
         int closed=md_execution_window_end(window);
         int fd = md_watch_ioctl_native(q.data.nr,q.data.args[1]) ? -1
@@ -2071,50 +2115,41 @@ static int receive_one(struct md_namespace_broker *b,struct md_filesystem *fs,
         if (!b->watches) { if (fd >= 0) close(fd); return -ENOMEM; }
         return md_watch_broker_submit(b->watches, fs->store, b->listener, &q, fd);
     }
-    struct operation *op=operation_take(b);
-    if (!op && task) task_release(task);
-    pthread_mutex_unlock(&b->lock);
-    if (!op) return -ENOMEM;
+    /* A task reference pins storage, not its policy. Select the route and
+     * open authority together, before publishing this operation to stops. */
+    struct operation *op=operation_take(b,task);
+    if (!op) { pthread_mutex_unlock(&b->lock); return -ENOMEM; }
     op->notification = q; op->listener = b->listener;
     op->channel=NULL;
-    op->captured_path[0]=op->captured_path[1]=0;
-    op->directory = op->second_directory = op->control_descriptor = -1; op->undelivered = 0;
-    op->owned_open=op->executed=op->recovering=0;
-    op->native_plan=0;
-    op->task=task;
-    pthread_mutex_lock(&b->lock);
-    if (task && available) {
-        available=!task->stopped && !task->recovering && !task->operation && !task->control_active;
-        if (available) {
-            eligible=!!(task->eligible&MD_BROKER_READ);
-            struct md_entry_channel *c=task->channel;
-            if (c && (task->eligible&MD_BROKER_COOPERATIVE)
-                    && atomic_load_explicit(&c->state,memory_order_acquire)==MD_ENTRY_FD_REQUEST
-                    && md_entry_route(q.data.nr)==MD_ENTRY_FD
-                    && c->call.number==q.data.nr && !c->call.reserved
-                    && !memcmp(c->call.args,q.data.args,sizeof(c->call.args))
-                    && md_entry_next_sequence(task->sequence,c->sequence)) {
-                eligible=1;
-                op->sequence=c->sequence; task->sequence=c->sequence;
-                memcpy(op->notification.data.args,c->call.args,sizeof(c->call.args));
-                /* Copy before releasing the channel record. A signal or next
-                 * request cannot overwrite these worker-owned path bytes. */
-                capture_input_paths(op,c);
-                if (b->counts) b->carrier_paths+=!!op->captured_path[0]+!!op->captured_path[1];
-                /* The exact kernel notification now owns the request and all
-                 * remaining guest-memory access. Retire only the copied channel
-                 * record, not the syscall or descriptor. The caller must still
-                 * complete its original SVC; no second retirement wait is needed
-                 * after ADDFD_SEND has already returned the authoritative FD. */
-                channel_reply(b,c,op->sequence,MD_ENTRY_COMPLETED,0);
-                if (b->counts) ++b->cooperative_descriptors;
-            }
-            if (eligible) task->operation=op;
+    int eligibility=task ? task->eligible : 0;
+    if (available && !task->operation && !task->control_active) {
+        admitted=!!(eligibility&MD_BROKER_READ);
+        struct md_entry_channel *c=task->channel;
+        if (c && (eligibility&MD_BROKER_COOPERATIVE)
+                && atomic_load_explicit(&c->state,memory_order_acquire)==MD_ENTRY_FD_REQUEST
+                && md_entry_route(q.data.nr)==MD_ENTRY_FD
+                && c->call.number==q.data.nr && !c->call.reserved
+                && !memcmp(c->call.args,q.data.args,sizeof(c->call.args))
+                && md_entry_next_sequence(task->sequence,c->sequence)) {
+            admitted=1;
+            op->sequence=c->sequence; task->sequence=c->sequence;
+            /* Copy before releasing the channel record. A signal or next
+             * request cannot overwrite these worker-owned path bytes. */
+            capture_input_paths(op,c);
+            if (b->counts) b->carrier_paths+=!!op->captured_path[0]+!!op->captured_path[1];
+            /* The exact kernel notification now owns the request and all
+             * remaining guest-memory access. Retire only the copied channel
+             * record, not the syscall or descriptor. The caller must still
+             * complete its original SVC; no second retirement wait is needed
+             * after ADDFD_SEND has already returned the authoritative FD. */
+            channel_reply(b,c,op->sequence,MD_ENTRY_COMPLETED,0);
+            if (b->counts) ++b->cooperative_descriptors;
         }
+        if (admitted) task->operation=op;
     }
     pthread_mutex_unlock(&b->lock);
     op->result = (struct md_fs_result){.fd = -1};
-    int prepared = eligible ? prepare(fs, op, sizeof(b->output)) : 0;
+    int prepared=admitted ? prepare(fs,op,sizeof(b->output),eligibility) : 0;
     /* Absolute metadata/link lookups neither borrow nor publish a caller FD.
      * Task-relative proc objects delegate before execution and acquire their
      * own table turn. Do not serialize ordinary pathname reads with close/dup. */

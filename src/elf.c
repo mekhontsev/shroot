@@ -9,6 +9,12 @@ struct elf_data { Elf64_Ehdr header; Elf64_Phdr ph[MD_ELF_PHDR_LIMIT]; struct st
 static uintptr_t down(uintptr_t n) { return n & ~(md_page_size - 1); }
 static uintptr_t up(uintptr_t n) { return (n + md_page_size - 1) & ~(md_page_size - 1); }
 
+struct md_elf_pages md_elf_segment_pages(const Elf64_Phdr *p) {
+    uintptr_t start=down(p->p_vaddr);
+    return (struct md_elf_pages){start,p->p_filesz ? up(p->p_vaddr+p->p_filesz) : start,
+        up(p->p_vaddr+p->p_memsz)};
+}
+
 static int read_elf(int fd, struct elf_data *data, int loader) {
     Elf64_Ehdr *h = &data->header;
     long r = RAW2(fstat, fd, &data->st);
@@ -128,28 +134,27 @@ int md_elf_load(int fd, int loader, struct md_image *image) {
     for (unsigned i = 0; i < data.header.e_phnum; ++i) {
         Elf64_Phdr *p = data.ph + i;
         if (p->p_type != PT_LOAD || !p->p_memsz) continue;
-        uintptr_t start = down(p->p_vaddr), end = up(p->p_vaddr + p->p_memsz);
-        uintptr_t file_end = p->p_filesz ? up(p->p_vaddr + p->p_filesz) : start;
+        struct md_elf_pages pages = md_elf_segment_pages(p);
         int prot = (p->p_flags & PF_R ? PROT_READ : 0) | (p->p_flags & PF_W ? PROT_WRITE : 0)
                 | (p->p_flags & PF_X ? PROT_EXEC : 0);
         size_t padding = p->p_filesz && p->p_memsz > p->p_filesz
-                ? file_end - p->p_vaddr - p->p_filesz : 0;
+                ? pages.file_end - p->p_vaddr - p->p_filesz : 0;
         /* Executable segments normally need no writes. Mapping them with
          * final permissions preserves inherited W^X/MDWE restrictions. */
         int initial = padding && !(prot & PROT_WRITE) ? PROT_READ | PROT_WRITE : prot;
         // MAP_FIXED is restricted to the range reserved by this loader above.
-        if (file_end > start) {
-            long mapped = RAW6(mmap, base + start, file_end - start, initial,
+        if (pages.file_end > pages.start) {
+            long mapped = RAW6(mmap, base + pages.start, pages.file_end - pages.start, initial,
                     MAP_PRIVATE | MAP_FIXED, fd, down(p->p_offset));
             if (mapped < 0) { r = (int)mapped; goto fail; }
             if (padding) memset((void *)(base + p->p_vaddr + p->p_filesz), 0, padding);
             if (initial != prot) {
-                r = (int)RAW3(mprotect, base + start, file_end - start, prot);
+                r = (int)RAW3(mprotect, base + pages.start, pages.file_end - pages.start, prot);
                 if (r < 0) goto fail;
             }
         }
-        if (end > file_end) {
-            long mapped = RAW6(mmap, base + file_end, end - file_end, prot,
+        if (pages.end > pages.file_end) {
+            long mapped = RAW6(mmap, base + pages.file_end, pages.end - pages.file_end, prot,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
             if (mapped < 0) { r = (int)mapped; goto fail; }
         }

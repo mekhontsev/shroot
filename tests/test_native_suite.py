@@ -12,6 +12,7 @@ from client_fixture import archive_fixture
 from fixture_executor import FixtureWatchdog
 from kernel_profile import KernelProfile
 from rootfs_oci_fixture import write_layout
+from test_guest_policy import SYNC_NOTIFICATIONS
 from test_oci_services import Server, Suite
 
 
@@ -137,9 +138,14 @@ def check_profile(build, root, layout, native_reserve, profile, entry, options):
         for case in ('modern-mount', 'modern-mount-filtered', 'modern-mount-denied'):
             output = suite.command([*launch, *suite.run(store, '--', '/bin/libshroot_guest_guest_policy.so', case)])
             assert 'PASS modern mount:' in output, output
-        output = suite.command([*launch, *suite.run(store, '--', '/bin/libshroot_guest_guest_policy.so',
-                                                   'listener-interrupt')])
-        assert 'PASS listener ' in output, output
+        for case in ('listener-interrupt', 'listener-continue-read', 'listener-addfd-last-cold'):
+            output = suite.command([*launch, *suite.run(store, '--', '/bin/libshroot_guest_guest_policy.so', case)])
+            assert 'PASS listener ' in output, output
+        for case in SYNC_NOTIFICATIONS:
+            suite.command([*launch, *suite.run(store, '--user', '0:0', '--',
+                '/bin/libshroot_guest_guest_policy.so', case)])
+        suite.command([*launch, *suite.run(store, '--user', '0:0', '--',
+            '/bin/signal-shadow', 'guest', '22')])
         suite.command([*launch, *suite.guest(store, '--', '/bin/client-guest', 'exit42')], expected=42)
         if profile == 'native' and native_reserve == 0:
             suite.command(suite.guest(store, '--', '/bin/client-guest', 'reserve-large-range'))
@@ -189,6 +195,7 @@ def main():
         binaries = [] if args.launch_policy_only else [
             (build / 'libshroot_guest_resource_guest.so', 'bin/resource-guest'),
             (build / 'libshroot_guest_readiness_guest.so', 'bin/readiness'),
+            (build / 'libshroot_guest_signal_shadow.so', 'bin/signal-shadow'),
             (build / 'libshroot_guest_guest_policy.so', 'bin/libshroot_guest_guest_policy.so')]
         archive_fixture(build, archive, binaries=binaries, timeout=args.wall_timeout(30))
         layout = root / 'layout'

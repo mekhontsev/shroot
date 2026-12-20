@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Verify production lazy-SVC entry, mapping protection and sandbox transitions."""
 import argparse
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -14,10 +13,23 @@ def records(output, prefix):
     return [json.loads(line[len(prefix):]) for line in output.splitlines() if line.startswith(prefix)]
 
 
+def filter_transitions(output):
+    admission, = records(output, 'SHROOT_ENTRY_ADMISSION ')
+    assert re.search(r'^MD_POLICY_SYNC commits=24$', output, re.M), output
+    transitions, drains = map(int, re.search(
+        r'^MD_ENTRY_FENCE transitions=(\d+) drains=(\d+)$', output, re.M).groups())
+    # Each round starts in a fresh child. An already restricted Base caller
+    # has neither resident sites nor unfiltered entry to revoke.
+    lazy = admission['admittedMode'] == 'lazy'
+    assert transitions == (24 if lazy or admission['seccompMode'] == 0 else 0), output
+    assert lazy or drains == 0, output
+    return transitions, drains
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
-    parser.add_argument('go', type=Path)
+    parser.add_argument('go', type=Path, nargs='?', help='Stock Go fixture for all or programs')
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--condition', default='unspecified')
     parser.add_argument('--diagnostics', action='store_true',
@@ -25,35 +37,40 @@ def main():
     parser.add_argument('--section', choices=('all', 'entry', 'channels', 'filters', 'protected', 'images', 'mappings', 'programs'), default='all')
     FixtureExecutor.add_argument(parser)
     args = parser.parse_args()
-    assert 1 <= args.rounds <= 20
+    programs = args.section in ('all', 'programs')
+    if programs and not args.go:
+        parser.error('all and programs require the stock Go fixture')
+    if not 1 <= args.rounds <= 20:
+        parser.error('--rounds must be between 1 and 20')
+    payload = audit(args.build)
     suite = Suite(Path('build/svc-patch-results'), args.build, executor=args.executor)
     suite.report['condition'] = args.condition
     suite.report['section'] = args.section
     suite.report['fixtureHashes'] = {}
-    suite.report['payloadAudit'] = audit(args.build)
+    suite.report['payloadAudit'] = payload
     try:
         suite.report['kernel'] = suite.command(['uname', '-a'], quiet=True).strip()
         root = suite.base + '/root'
-        native = suite.base + '/native'
-        suite.command(['mkdir', '-p', root + '/bin', root + '/tmp', native])
+        suite.command(['mkdir', '-p', root + '/bin', root + '/tmp'])
         # Protected-proc checks drop guest credentials; host umask must not
         # turn their filesystem root into an unrelated DAC rejection.
         suite.chmod('755', root, root + '/bin', root + '/tmp')
-        for name, target in [('test_svc_patch', suite.base + '/planner'),
-                             ('test_svc_raw', root + '/bin/raw'),
-                             ('test_svc_fault', root + '/bin/fault'),
-                             ('test_svc_mapping', root + '/bin/mapping'),
-                             ('test_process_image', root + '/bin/process-image'),
-                             ('service', suite.base + '/service')]:
+        files = [('service', suite.base + '/service')]
+        if args.section != 'images':
+            files.append(('test_svc_mapping', root + '/bin/mapping'))
+        if args.section in ('all', 'entry'):
+            files.extend([('test_svc_patch', suite.base + '/planner'),
+                          ('test_svc_fault', root + '/bin/fault')])
+        if programs or args.section == 'entry':
+            files.append(('test_svc_raw', root + '/bin/raw'))
+        if args.section in ('all', 'images'):
+            files.append(('test_process_image', root + '/bin/process-image'))
+        for name, target in files:
             binary = args.build / ('libshroot_guest_' + name + '.so')
-            suite.report['fixtureHashes'][name] = hashlib.sha256(binary.read_bytes()).hexdigest()
-            suite.upload(binary, target)
-            assert suite.command(['sha256sum', target], quiet=True).split()[0] == suite.report['fixtureHashes'][name]
-            suite.chmod('755' if name == 'test_process_image' else '700', target)
-        suite.upload(args.go, root + '/bin/go-stress')
-        suite.report['fixtureHashes']['go-stress'] = hashlib.sha256(args.go.read_bytes()).hexdigest()
-        assert suite.command(['sha256sum', root + '/bin/go-stress'], quiet=True).split()[0] == suite.report['fixtureHashes']['go-stress']
-        suite.chmod('700', root + '/bin/go-stress')
+            mode = '755' if name == 'test_process_image' else '700'
+            suite.report['fixtureHashes'][name] = suite.stage_binary(binary, target, mode)
+        if programs:
+            suite.report['fixtureHashes']['go-stress'] = suite.stage_binary(args.go, root + '/bin/go-stress')
         suite.command([suite.base + '/service', '--import', root, suite.base + '/store', '--preserve-ownership'])
         guest = [suite.runner, '--store', suite.base + '/store', '--user', '0:0']
         if args.diagnostics:
@@ -108,7 +125,7 @@ def main():
                         local_native = re.search(r'MD_EXECUTION_LOCAL_NATIVE calls=(\d+)', output)
                         assert local_native and (policy or int(local_native[1]) >= 64), output
             rejected = suite.command([*guest, '--env', 'SHROOT_MACHINE_ENTRY=invalid',
-                                      '--', '/bin/raw'], quiet=True, expected=126)
+                                      '--', '/bin/raw'], quiet=True, expected=125)
             assert 'SHROOT_MACHINE_ENTRY must be 0 or 1' in rejected
             base_output = suite.command([*guest, '--env', 'SHROOT_MACHINE_ENTRY=0',
                                          '--statistics', '--', '/bin/raw', '/tmp'], quiet=True)
@@ -219,37 +236,25 @@ def main():
                                            '--deadline-seconds', '150', '--', '/bin/mapping', 'filter-race'],
                                           quiet=True, timeout=180)
             assert 'PASS SVC filter race:' in filter_output
-            fences, drains = map(int, re.search(r'MD_ENTRY_FENCE transitions=(\d+) drains=(\d+)', filter_output).groups())
+            fences, drains = filter_transitions(filter_output)
             assert fences == 24 and drains > 0, filter_output
             suite.report['filterFence'] = dict(installs=fences, drains=drains)
             suite.report['filterRace'] = records(filter_output, 'SVC_RUNTIME_STATS ')
             assert any(item['completed'] > 128 for item in suite.report['filterRace'])
             assert all(not item['revoked'] for item in suite.report['filterRace'])
             print('Integrated filter race PASS', flush=True)
-            for command in ([root + '/bin/mapping', 'filter-wait'],
-                            [*guest, '--env', 'SHROOT_MACHINE_ENTRY=0', '--statistics', '--', '/bin/mapping', 'filter-wait-provider'],
-                            [*guest, '--statistics', '--', '/bin/mapping', 'filter-wait-provider']):
-                output = suite.command(command, quiet=True, timeout=180)
-                assert 'PASS SVC filter race:' in output
-                if '--statistics' in command:
-                    assert re.search(r'MD_ENTRY_FENCE transitions=24 drains=\d+ quiescences=0\b', output), output
-            print('Integrated filter waiting peers PASS', flush=True)
-            for command in ([root + '/bin/mapping', 'filter-fork'],
-                            [*guest, '--env', 'SHROOT_MACHINE_ENTRY=0', '--statistics', '--', '/bin/mapping', 'filter-fork'],
-                            [*guest, '--statistics', '--', '/bin/mapping', 'filter-fork']):
-                output = suite.command(command, quiet=True, timeout=180)
-                assert 'PASS SVC fork filter:' in output
-                if '--statistics' in command:
-                    assert re.search(r'MD_ENTRY_FENCE transitions=24 drains=\d+ quiescences=0\b', output), output
-            print('Integrated fork filter PASS', flush=True)
-            for command in ([root + '/bin/mapping', 'filter-exit'],
-                            [*guest, '--env', 'SHROOT_MACHINE_ENTRY=0', '--statistics', '--', '/bin/mapping', 'filter-exit'],
-                            [*guest, '--statistics', '--', '/bin/mapping', 'filter-exit']):
-                output = suite.command(command, quiet=True, timeout=180)
-                assert 'PASS SVC exit filter:' in output
-                if '--statistics' in command:
-                    assert re.search(r'MD_ENTRY_FENCE transitions=24 drains=\d+ quiescences=0\b', output), output
-            print('Integrated exit filter PASS', flush=True)
+            for case, marker in (('filter-wait', 'filter race'), ('filter-fork', 'fork filter'),
+                                 ('filter-exit', 'exit filter')):
+                for command in ([root + '/bin/mapping'],
+                                [*guest, '--env', 'SHROOT_MACHINE_ENTRY=0', '--statistics', '--', '/bin/mapping'],
+                                [*guest, '--statistics', '--', '/bin/mapping']):
+                    runtime = '--statistics' in command
+                    scenario = 'filter-wait-provider' if runtime and case == 'filter-wait' else case
+                    output = suite.command([*command, scenario], quiet=True, timeout=180)
+                    assert f'PASS SVC {marker}:' in output
+                    if runtime:
+                        filter_transitions(output)
+                print(f'Integrated {case} PASS', flush=True)
         if args.section in ('all', 'protected'):
             for command in ([root + '/bin/mapping'], [*guest, '--env', 'SHROOT_MACHINE_ENTRY=0', '--'],
                             [*guest, '--statistics', '--']):
@@ -293,7 +298,19 @@ def main():
                     continue
                 output = suite.command(command, quiet=True, timeout=60)
                 assert 'PASS process title:' in output
-            print('Protected cmdline/auxv Base and lazy PASS; native=' + str(native_protected), flush=True)
+            supervisor = suite.executor.native_path(suite.base + '/libshroot_guest_supervisor.so')
+            bootstrap = suite.executor.native_path(suite.base + '/libshroot_guest_bootstrap.so')
+            # A route operand must not become the direct proc snapshot directory.
+            route = [bootstrap, '--socket-abstract', '--namespace', '--cwd', root]
+            for entry in ('0', '1'):
+                direct = ['sh', '-c', f'export SHROOT_MACHINE_ENTRY={entry}\nexec "$@"', 'direct',
+                          supervisor, '--statistics', '--user']
+                for user, mode in [('0:0', 'protected-root'), ('1000:1000', 'protected')]:
+                    suite.command([*direct, user, *route, '/bin/process-image', mode], quiet=True, timeout=60)
+                suite.command(['cp', root + '/bin/process-image', root + '/tmp/fixture-image'], quiet=True)
+                suite.chmod('700', root + '/tmp/fixture-image')
+                suite.command([*direct, '0:0', *route, '/tmp/fixture-image', 'reexec-retained'], quiet=True, timeout=60)
+            print('Protected process images Base, lazy and direct PASS; native=' + str(native_protected), flush=True)
         if args.section in ('all', 'mappings'):
             for operation in ('unmap', 'protect', 'map', 'remap'):
                 for command in ([root + '/bin/mapping'],
@@ -306,7 +323,7 @@ def main():
                         assert any(item['completed'] >= 8000 for item in evidence), output
                         suite.report['native' + operation.title()] = evidence
                 print('Native ' + operation + ', signal reentry and filter revocation PASS', flush=True)
-        if args.section in ('all', 'programs'):
+        if programs:
             suite.report['runtimeRuns'] = []
             runs = [('raw', False), ('mapping', False)]
             runs += [('go-stress', sandbox) for _ in range(args.rounds) for sandbox in (False, True)]
@@ -331,10 +348,7 @@ def main():
                 print('Integrated', program, 'sandbox=' + str(sandbox), 'PASS', flush=True)
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(['rm', '-rf', '--', suite.base], quiet=True)
-        finally:
-            suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

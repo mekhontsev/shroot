@@ -11,7 +11,7 @@ import sys
 import threading
 
 
-def child(device, inode, remaining):
+def child(device, inode, expected_seals, remaining):
     libc = ctypes.CDLL(None, use_errno=True)
     assert libc.syscall(436, 3, ctypes.c_uint(-1), 0) == 0
     link = os.readlink('/proc/self/exe')
@@ -22,7 +22,7 @@ def child(device, inode, remaining):
     assert os.read(fd, 4) == b'\x7fELF'
     assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
     seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
-    assert seals >= 0
+    assert seals == expected_seals, (seals, expected_seals)
     duplicate = os.dup(fd)
     assert os.lseek(duplicate, 0, os.SEEK_CUR) == 4
     assert os.lseek(duplicate, 0, os.SEEK_END) == info.st_size
@@ -44,7 +44,7 @@ def child(device, inode, remaining):
     assert fcntl.fcntl(other, fcntl.F_GETFL) & os.O_NONBLOCK
     assert not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK
     os.close(other)
-    assert os.stat('/proc/self/exe').st_ino == inode
+    assert os.path.samestat(info, os.stat('/proc/self/exe'))
     try:
         os.open('/proc/self/exe', os.O_WRONLY)
         raise AssertionError('writable executable')
@@ -57,11 +57,11 @@ def child(device, inode, remaining):
             os.close(write_end)
             assert os.read(read_end, 1) == b'x'
             os.close(read_end)
-            os.execve('/proc/self/exe', arguments(device, inode, remaining - 1), environment())
+            os.execve('/proc/self/exe', arguments(device, inode, expected_seals, remaining - 1), environment())
         os.close(read_end)
         assert os.readlink(f'/proc/{nested}/fd/{read_end}').startswith('pipe:[')
         with open(f'/proc/{nested}/exe', 'rb') as image:
-            assert os.fstat(image.fileno()).st_ino == inode
+            assert os.path.samestat(info, os.fstat(image.fileno()))
             assert image.read(4) == b'\x7fELF'
         os.write(write_end, b'x')
         os.close(write_end)
@@ -74,8 +74,8 @@ def environment():
     return dict(os.environ, PYTHONHOME='/usr')
 
 
-def arguments(device, inode, remaining):
-    return ['python3', __file__, '--child', str(device), str(inode), str(remaining)]
+def arguments(device, inode, seals, remaining):
+    return ['python3', __file__, '--child', str(device), str(inode), str(seals), str(remaining)]
 
 
 def guest():
@@ -85,14 +85,15 @@ def guest():
             while data := source.read(65536):
                 assert os.write(fd, data) == len(data)
         assert os.fstat(fd).st_mode & 0o111, 'kernel memfd must permit execution'
+        expected = 0
         if sealed:
-            fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
-                        fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+            expected = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, expected)
         info = os.fstat(fd)
         pid = os.fork()
         if pid == 0:
             def execute():
-                os.execve(fd, arguments(info.st_dev, info.st_ino, 2), environment())
+                os.execve(fd, arguments(info.st_dev, info.st_ino, expected, 2), environment())
             try:
                 if sealed:
                     worker = threading.Thread(target=execute)
@@ -112,23 +113,11 @@ def guest():
 
 
 def main():
-    from test_oci_services import Suite, add_machine_entry_argument
+    from python_fixture import run_python_fixture
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
     parser.add_argument('store')
-    add_machine_entry_argument(parser)
-    args = parser.parse_args()
-    suite = Suite(args.build, args.build, machine_entry=args.machine_entry)
-    target = '/tmp/md-anonymous-exec-' + suite.report['id']
-    prefix = suite.guest(args.store, '--user', '0:0')
-    try:
-        suite.upload(Path(__file__), suite.base + '/test.py')
-        with suite.guest_directories(prefix, target):
-            suite.command(prefix + ['--bind-ro', suite.base, target, '--deadline-seconds', '90', '--',
-                                    '/usr/bin/python3', target + '/test.py', '--guest'], timeout=110)
-        suite.report['passed'] = True
-    finally:
-        suite.finish()
+    run_python_fixture(parser, __file__, 'PASS anonymous ELF:')
 
 
 if __name__ == '__main__':

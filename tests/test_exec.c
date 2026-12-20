@@ -1,13 +1,14 @@
 #define _GNU_SOURCE
+#include "test_fd_count.h"
 #include "test_filter_count.h"
 #include <assert.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,15 +40,8 @@ static struct resource_snapshot resources(void) {
     }
     if (diagnostic) fprintf(stderr, "EXEC_MAPS_END bytes=%lu\n", result.mapped);
     assert(!ferror(f) && beginning);
-    fclose(f);
-    DIR *directory = opendir("/proc/self/fd");
-    assert(directory);
-    struct dirent *entry;
-    errno = 0;
-    while ((entry = readdir(directory)))
-        if (entry->d_name[0] != '.') ++result.descriptors;
-    assert(!errno);
-    assert(!closedir(directory));
+    assert(!fclose(f));
+    result.descriptors = md_test_open_fds();
     return result;
 }
 static void resources_unchanged(struct resource_snapshot before) {
@@ -73,6 +67,25 @@ static void *small_stack(void *ignored) {
         close(fd);
     }
     return NULL;
+}
+static unsigned char application_stack[65536];
+static volatile sig_atomic_t on_stack;
+static void check_stack(int value) {
+    on_stack = (uintptr_t)&value - (uintptr_t)application_stack < sizeof(application_stack);
+}
+static void alternate_stack(void) {
+    stack_t stack = {.ss_sp = application_stack, .ss_size = sizeof(application_stack)}, observed;
+    assert(!sigaltstack(&stack, &observed) && (observed.ss_flags & SS_DISABLE));
+    assert(!sigaltstack(NULL, &observed) && !observed.ss_flags);
+    assert(observed.ss_sp == stack.ss_sp && observed.ss_size == stack.ss_size);
+    struct sigaction action = {.sa_handler = check_stack, .sa_flags = SA_ONSTACK}, previous;
+    assert(!sigemptyset(&action.sa_mask) && !sigaction(SIGUSR1, &action, &previous));
+    assert(!raise(SIGUSR1) && on_stack);
+    assert(!sigaction(SIGUSR1, &previous, NULL));
+    stack.ss_flags = SS_DISABLE;
+    assert(!sigaltstack(&stack, NULL));
+    assert(!sigaltstack(NULL, &observed) && (observed.ss_flags & SS_DISABLE));
+    puts("PASS application owns SIGSYS and its alternate signal stack");
 }
 static pthread_t signal_target;
 static volatile sig_atomic_t signal_reads, signal_failure;
@@ -233,15 +246,7 @@ int main(int argc, char **argv) {
     assert(!pthread_attr_destroy(&attr));
     puts("PASS thread and failed-spawn syscall stacks have bounded lifetimes");
 
-    stack_t alternate = {0};
-    assert(!sigaltstack(NULL, &alternate) && (alternate.ss_flags & SS_DISABLE));
-    alternate = (stack_t){.ss_sp = memory, .ss_size = 32768};
-    stack_t observed;
-    assert(!sigaltstack(&alternate, NULL) && !sigaltstack(NULL, &observed));
-    assert(observed.ss_sp == memory && observed.ss_size == 32768 && !observed.ss_flags);
-    alternate = (stack_t){.ss_flags = SS_DISABLE};
-    assert(!sigaltstack(&alternate, NULL));
-    puts("PASS application owns SIGSYS and its alternate signal stack");
+    alternate_stack();
 
     struct sigaction action = {.sa_handler = file_signal, .sa_flags = SA_RESTART};
     assert(!sigemptyset(&action.sa_mask) && !sigaction(SIGUSR2, &action, NULL));

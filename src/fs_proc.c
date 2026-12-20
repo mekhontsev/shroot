@@ -44,8 +44,8 @@ static int proc_task_apply(struct md_filesystem *fs,struct md_fs_anchor *origin,
         md_fs_stat_info(&st,&out->info); md_fs_anchor_mount_info(origin,&out->info);
         break;
     case MD_FS_ACCESS:
-        error=(q->mode&W_OK) && md_view_readonly(origin->mount) ? -EROFS
-            : md_proc_file_task_access(fs->store->identity,&st,q->mode,1);
+        error=md_view_access_result(origin->mount,st.st_mode,q->mode,
+            md_proc_file_task_access(fs->store->identity,&st,q->mode,1));
         break;
     case MD_FS_OPEN: case MD_FS_REOPEN: {
         error=md_proc_file_task_open_access(fs->store->identity,&st,(int)q->flags,md_view_readonly(origin->mount));
@@ -98,8 +98,8 @@ static void proc_native_metadata(struct md_filesystem *fs,const struct md_view_m
     int error=md_procfs_ownership(fs,path,&st);
     if (!error && q->operation==MD_FS_ACCESS) {
         error=(q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) ? -EINVAL
-            : (q->mode&W_OK) && md_view_readonly(mount) ? -EROFS
-            : md_procfs_task_access(fs,path,&st,q->mode,!!(q->flags&MD_AT_EACCESS));
+            : md_view_access_result(mount,st.st_mode,q->mode,
+                md_procfs_task_access(fs,path,&st,q->mode));
     }
     *out=(struct md_fs_result){.fd=-1,.error=error};
     if (!error && q->operation!=MD_FS_ACCESS) {
@@ -162,7 +162,7 @@ static void proc_capture_begin(struct md_fs_anchor *origin,struct md_task_snapsh
     else snprintf(capture->path,sizeof(capture->path),"/proc/%d/%s",capture->target.tid,md_proc_file_process_name(kind));
     capture->input=(struct md_fs_task_input){.request={capture->path,flags},
         .subject={capture->target.tid,capture->target.generation},.descriptor=-1,
-        .directory_limit=!path && kind==MD_PROC_FILE_PROCESS_DIRECTORY && !(flags&O_PATH) ? 65536 : 0};
+        .directory_limit=!path && kind==MD_PROC_FILE_PROCESS_DIRECTORY && !(flags&O_PATH) ? MD_PROC_DIRECTORY_LIMIT : 0};
     capture->base.task_input=&capture->input;
     capture->base.ready=proc_capture_ready; capture->base.resume=proc_capture_resume;
     capture->base.destroy=proc_capture_destroy;
@@ -188,7 +188,7 @@ int md_fs_proc_capture_open(struct md_filesystem *fs,struct md_mount_namespace *
     if (allowed) {
         struct stat logical=st;
         int error=md_procfs_ownership(fs,path,&logical);
-        if (!error && !(flags&O_PATH)) error=md_procfs_task_access(fs,path,&logical,R_OK,1);
+        if (!error && !(flags&O_PATH)) error=md_procfs_task_access(fs,path,&logical,R_OK);
         if (!error) error=md_view_anchor_pin(fs,view,mount,fd,&st,&origin);
         *out=(struct md_fs_result){.fd=-1,.error=error ? error : denied};
         if (!error) proc_capture_begin(origin,&target,MD_PROC_FILE_PROCESS_DIRECTORY,path,flags|O_CLOEXEC,q,out,output);
@@ -349,7 +349,6 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
             r=md_view_readonly(mount) ? -EROFS : -EACCES; break;
         case MD_FS_ACCESS:
             r=(q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) || (q->mode&~7U) ? -EINVAL
-                : (q->mode&W_OK) && md_view_readonly(mount) ? -EROFS
                 : q->mode&(W_OK|X_OK) ? -EACCES : 0;
             break;
         case MD_FS_READLINK: r=-EINVAL; break;
@@ -458,8 +457,8 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
     }
     if (sysctl && q->operation==MD_FS_ACCESS) {
         if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) r=-EINVAL;
-        else if ((q->mode&W_OK) && md_view_readonly(mount)) r=-EROFS;
-        else r=md_proc_sysctl_access(kind,fs->store->identity,q->mode,!!(q->flags&MD_AT_EACCESS));
+        else r=md_view_access_result(mount,S_IFREG,q->mode,
+            md_proc_sysctl_access(kind,fs->store->identity,q->mode,!!(q->flags&MD_AT_EACCESS)));
         if (r) out->error=r;
         return 1;
     }
@@ -492,12 +491,7 @@ int md_fs_proc_operation(struct md_filesystem *fs,struct md_mount_namespace *vie
         if (!r) { md_fs_stat_info(&st,&out->info); out->info.mount_id=mount->id; }
         break;
     }
-    case MD_FS_ACCESS: {
-        if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) { r=-EINVAL; break; }
-        if ((q->mode&W_OK) && md_view_readonly(mount)) { r=-EROFS; break; }
-        struct md_identity actor=md_identity_access(id,!!(q->flags&MD_AT_EACCESS));
-        r=file.ops->access(file.context,&actor,q->mode); break;
-    }
+    case MD_FS_ACCESS: r=md_fs_control_access(file,mount,id,q); break;
     case MD_FS_STATFS:
         md_fs_statfs_result(fd,md_view_policy_flags(mount),NULL,out,output);
         break;

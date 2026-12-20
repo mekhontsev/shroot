@@ -36,15 +36,18 @@ struct readiness_owner {
     struct readiness_loan loans[READINESS_QUEUES];
     unsigned lending;
     struct md_epoll_task_control *task_control;
-    int task_target, task_started, park_pending, loan_pending, restore_completed;
+    enum { READINESS_LOAN_IDLE, READINESS_LOAN_QUEUED, READINESS_LOAN_REPLY,
+        READINESS_LOAN_OWNED_REPLY } loan_stage;
+    int task_target, task_started, park_pending, restore_completed;
     int poll_collect;
     int delivery_claimed, delivery_waiting, copy_pending, resample;
-    int evicting, parked, finishing, signal_ready, signal_pending;
+    struct readiness_loan *evicting;
+    int parked, finishing, signal_ready, signal_pending;
     long finish_result;
     int operation,number,reserved,sealed,classified,done,io_waiting;
     struct md_epoll_frame *detached;
     enum { READINESS_ATTACHED, READINESS_RESTORE_WAIT, READINESS_RESTORE_LOAN,
-        READINESS_RESTORE_REPLY } restoring;
+        READINESS_RESTORE_REPLY, READINESS_RESTORE_COPY } restoring;
     long restore_result;
 };
 
@@ -53,13 +56,14 @@ extern struct readiness_owner *readiness_activation;
 unsigned readiness_admission_purpose(const struct thread *t,const struct seccomp_data *call);
 void readiness_unwatch(struct thread *t);
 void readiness_wait_cancel(struct thread *t);
-void readiness_evict_park(struct thread *t,int finished,long result);
+void readiness_revoke(struct thread *waiter,struct readiness_loan *slot);
 void readiness_release(struct thread *t);
+long readiness_output_finish(struct thread *t,long result);
 
 void readiness_reply(struct thread *t,long result);
 void readiness_deliver(struct thread *t);
 int readiness_loan_admit(struct thread *t,uint64_t notification);
-void readiness_loan_closed(pid_t pid,long result);
+void readiness_loan_closed(struct thread *waiter,long result);
 void readiness_start(struct thread *t);
 
 void readiness_progress(struct thread *t);

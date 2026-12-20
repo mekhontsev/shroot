@@ -248,8 +248,12 @@ int md_task_quiesce_newborn(struct md_task_quiesce *q,pid_t pid) {
     struct deferred *d=pending(q,pid);
     if (!d) return 0;
     unsigned event=(unsigned)d->status>>16;
-    if (!WIFSTOPPED(d->status) || WSTOPSIG(d->status)!=SIGTRAP
-            || (event!=PTRACE_EVENT_STOP && event!=PTRACE_EVENT_EXIT)) return -EPROTO;
+    if (!WIFSTOPPED(d->status)) return -EPROTO;
+    int ready;
+    if (event==PTRACE_EVENT_STOP) ready=md_task_private_stop(q->trace,pid,WSTOPSIG(d->status));
+    else if (event==PTRACE_EVENT_EXIT && WSTOPSIG(d->status)==SIGTRAP) ready=MD_TASK_BIRTH_EXIT;
+    else return -EPROTO;
+    if (ready<0) return ready;
     discard(q,d);
-    return event==PTRACE_EVENT_EXIT ? MD_TASK_BIRTH_EXIT : MD_TASK_BIRTH_READY;
+    return ready;
 }

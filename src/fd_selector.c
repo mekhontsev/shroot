@@ -39,7 +39,8 @@ void md_fd_selector_release(struct md_fd_selector *a) {
 }
 static int all_covered(const struct md_fd_selector *a,unsigned kind) {
     unsigned mask=1U<<kind;
-    if (kind==MD_FD_SELECTOR_WATCH || kind==MD_FD_SELECTOR_IOCTL) mask|=1U<<MD_FD_SELECTOR_PROC;
+    if (kind==MD_FD_SELECTOR_WATCH || kind==MD_FD_SELECTOR_IOCTL || kind==MD_FD_SELECTOR_STATUS)
+        mask|=1U<<MD_FD_SELECTOR_PROC;
     return !!(a->all&mask);
 }
 int md_fd_selector_has(struct md_fd_selector *a, unsigned kind, int fd) {

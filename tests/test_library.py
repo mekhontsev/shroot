@@ -47,6 +47,7 @@ class CliHelpTest(unittest.TestCase):
                 with self.subTest(command=command):
                     launch = help_text(command)
                     self.assertIn(launch, full)
+                    self.assertIn("--socket-host-path GUEST_PATH HOST_PATH", launch)
                     for flag, guest in (("--socket-path", "GUEST_PATH"),
                                         ("--socket-abstract", "GUEST_NAME"),
                                         ("--socket-resource-path", "GUEST_PATH"),

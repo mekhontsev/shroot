@@ -4,6 +4,9 @@
 #include "fd_channel.h"
 #include "fd_cleanup.h"
 #include "fs_mount_internal.h"
+#include "test_fd_capacity.h"
+#include "test_fd_set.h"
+#include "test_one_fd.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -22,7 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { COUNT=253, LIMIT=4096 };
+enum { COUNT=MD_FD_RECEIPT_MAX };
 enum output { NORMAL, HEADER_FAULT, WORD_FAULT, MESSAGE_FAULT, CANCELLED, EMPTY_CONTROL, QUOTA, NO_QUOTA, PEEK,
     KILLED_BEFORE, KILLED_AFTER, BAD_ACK };
 struct child { int channel, endpoint, protected, cloexec; enum output output; pid_t parent; };
@@ -33,51 +36,13 @@ static int wait_child(pid_t child) {
     do { result=waitpid(child,&status,__WALL); } while (result<0 && errno==EINTR);
     assert(result==child); return status;
 }
-static void send_fds(int socket, int fd, unsigned count) {
-    char byte=1;
-    struct iovec io={&byte,1};
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(COUNT*sizeof(int))]; } control={0};
-    struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,
-        .msg_controllen=CMSG_SPACE(count*sizeof(int))};
-    struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
-    c->cmsg_len=CMSG_LEN(count*sizeof(int)); c->cmsg_level=SOL_SOCKET; c->cmsg_type=SCM_RIGHTS;
-    for (unsigned i=0;i<count;++i) memcpy(CMSG_DATA(c)+i*sizeof(int),&fd,sizeof(fd));
-    assert(sendmsg(socket,&msg,MSG_NOSIGNAL|MSG_DONTWAIT)==1);
-}
-static int receive_fd(int socket) {
-    char byte;
-    struct iovec io={&byte,1};
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-    struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control)};
-    assert(recvmsg(socket,&msg,MSG_DONTWAIT|MSG_CMSG_CLOEXEC)==1);
-    struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
-    assert(c && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS && c->cmsg_len==CMSG_LEN(sizeof(int)));
-    int fd; memcpy(&fd,CMSG_DATA(c),sizeof(fd)); return fd;
-}
-static void membership(DIR *directory, unsigned char *present) {
-    memset(present,0,LIMIT); rewinddir(directory); errno=0;
-    struct dirent *entry;
-    while ((entry=readdir(directory))) {
-        if (entry->d_name[0]=='.') continue;
-        char *end; long fd=strtol(entry->d_name,&end,10);
-        assert(!*end && fd>=0 && fd<LIMIT); present[fd]=1;
-    }
-    if (errno) fprintf(stderr,"proc membership: %s\n",strerror(errno));
-    assert(!errno);
-}
-static unsigned descriptors(void) {
-    DIR *directory=opendir("/proc/self/fd"); assert(directory);
-    unsigned char present[LIMIT]; membership(directory,present); unsigned count=0;
-    for (unsigned i=0;i<LIMIT;++i) count+=present[i];
-    assert(!closedir(directory)); return count;
-}
 struct capture { int channel; pid_t owner; };
 static int capture_directory(void *opaque) {
     struct capture *c=opaque;
     assert(!md_close_fds_except(0,&c->channel,1,MD_FD_CLEANUP_RANGES));
     char path[64]; snprintf(path,sizeof(path),"/proc/%d/fd",c->owner);
     int fd=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
-    send_fds(c->channel,fd,1);
+    md_test_send_fd(c->channel,fd,0);
     syscall(SYS_exit,0); __builtin_unreachable();
 }
 static void export_directory(int channel) {
@@ -111,16 +76,8 @@ static int receiver(void *opaque) {
         assert(!mprotect(memory+page,page,PROT_NONE));
     } else if (c->output==MESSAGE_FAULT) assert(!mprotect(msg,page,PROT_READ));
     else if (c->output==EMPTY_CONTROL) msg->msg_controllen=0;
-    if (c->output==QUOTA || c->output==NO_QUOTA) {
-        struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-        unsigned available=c->output==QUOTA ? 3 : 0;
-        for (rlim_t fd=0;fd<limit.rlim_cur;++fd) {
-            if (fcntl((int)fd,F_GETFD)>=0) continue;
-            assert(errno==EBADF);
-            if (available) { --available; continue; }
-            limit.rlim_cur=fd; assert(!setrlimit(RLIMIT_NOFILE,&limit)); break;
-        }
-    }
+    if (c->output==QUOTA || c->output==NO_QUOTA)
+        md_test_fd_receiver_limit(c->output==QUOTA ? 3 : 0);
     if (c->output!=CANCELLED) {
         ssize_t result=syscall(SYS_recvmsg,c->endpoint,msg,MSG_DONTWAIT
             |(c->cloexec ? MSG_CMSG_CLOEXEC : 0)|(c->output==PEEK ? MSG_PEEK : 0));
@@ -131,9 +88,9 @@ static int receiver(void *opaque) {
     _exit(0);
 }
 static void run(int shared, int protected, int cloexec, enum output output) {
-    unsigned original=descriptors();
+    unsigned original=md_test_open_fds();
     int channel[2],pipefd[2];
-    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,channel));
     assert(!pipe2(pipefd,O_CLOEXEC|O_NONBLOCK));
     struct md_fd_channel *return_channel=NULL; assert(!md_fd_channel_new(&return_channel));
     int endpoint=fcntl(md_fd_channel_endpoint(return_channel),F_DUPFD_CLOEXEC,0); assert(endpoint>=0);
@@ -158,10 +115,11 @@ static void run(int shared, int protected, int cloexec, enum output output) {
     assert(child>0);
     int status=wait_child(child); assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
     assert(!ptrace(PTRACE_SETOPTIONS,child,0,PTRACE_O_TRACEEXIT|PTRACE_O_EXITKILL));
-    int fd=receive_fd(channel[0]);
+    int fd=md_test_receive_fd(channel[0],MSG_CMSG_CLOEXEC);
     DIR *directory=fdopendir(fd); assert(directory);
-    unsigned char before[LIMIT],after[LIMIT];
-    membership(directory,before);
+    /* This borrowed cursor belongs to the observer, not necessarily the
+     * observed table. Never exclude its number from the receiver's set. */
+    struct md_test_fd_set before=md_test_fd_snapshot(directory,0);
     struct md_fd_table_observation observation={0};
     struct md_fd_return_publication publication={.origins=origins,.updates=updates,.numbers=numbers,
         .observation=&observation,.directory=fd,.flags=cloexec ? FD_CLOEXEC : 0};
@@ -172,12 +130,11 @@ static void run(int shared, int protected, int cloexec, enum output output) {
     assert(!ptrace(PTRACE_CONT,child,0,0));
     status=wait_child(child);
     assert(WIFSTOPPED(status) && (unsigned)status>>16==PTRACE_EVENT_EXIT);
-    membership(directory,after);
-    int installed[COUNT]; unsigned count=0;
-    for (int i=0;i<LIMIT;++i) {
-        assert(!before[i] || after[i]);
-        if (!before[i] && after[i]) { assert(count<COUNT); installed[count++]=i; }
-    }
+    rewinddir(directory);
+    struct md_test_fd_set after=md_test_fd_snapshot(directory,0);
+    int installed[COUNT];
+    unsigned count=md_test_fd_additions(before,after,installed,COUNT);
+    free(before.numbers); free(after.numbers);
     unsigned expected=output==CANCELLED || output==EMPTY_CONTROL || output==NO_QUOTA || output==KILLED_BEFORE ? 0
         : output==WORD_FAULT || output==QUOTA ? 3 : COUNT;
     assert(count==expected);
@@ -208,12 +165,12 @@ static void run(int shared, int protected, int cloexec, enum output output) {
     char byte; assert(read(pipefd[0],&byte,1)==0);
     close(pipefd[0]); closedir(directory); md_fs_anchor_release(anchor); md_mount_namespace_release(view);
     assert(!munmap(stack,stack_size));
-    assert(descriptors()==original);
+    assert(md_test_open_fds()==original);
     printf("PASS FD table observation shared=%d protected=%d cloexec=%d output=%d installed=%u\n",shared,protected,cloexec,output,count);
 }
 static void rejected_observation(void) {
-    unsigned before=descriptors();
-    int directory=open("/proc/self/fd",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(directory>=0);
+    unsigned before=md_test_open_fds();
+    int directory=open("/proc/thread-self/fd",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(directory>=0);
     struct md_fd_table_observation o={0};
     int output[3]={-19,-19,-19};
     assert(md_fd_table_observation_read(&o,output)==-EINVAL);
@@ -232,12 +189,24 @@ static void rejected_observation(void) {
     assert(md_fd_table_observation_read(&o,output)==-EPROTO && output[0]==-19);
     close(o.candidates[0]); close(displaced); close(directory);
     assert(md_fd_table_observation_read(&o,output)==-EBADF && output[0]==-19);
-    assert(descriptors()==before);
+    assert(md_test_open_fds()==before);
     puts("PASS FD observation rejection: unarmed, duplicate arm, non-prefix mutation and lost directory leave output unchanged");
+}
+static void sparse_observation(void) {
+    /* A receiver may already have a slot well above its transfer quota. */
+    struct md_test_fd_capacity limit=md_test_fd_reserve(4097);
+    int minimum=limit.saved.rlim_max>4096 ? 4096 : (int)limit.saved.rlim_max-1;
+    int high=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,minimum);
+    assert(high>=minimum);
+    md_test_fd_restore(limit);
+    run(1,1,1,QUOTA);
+    assert(fcntl(high,F_GETFD)==FD_CLOEXEC && !close(high));
+    printf("PASS sparse FD observation: retained slot %d above receiver quota\n",high);
 }
 int main(void) {
     setvbuf(stdout,NULL,_IOLBF,0); alarm(30);
     rejected_observation();
+    sparse_observation();
     for (int shared=0;shared<2;++shared) for (int protected=0;protected<2;++protected) for (int cloexec=0;cloexec<2;++cloexec)
         for (enum output output=NORMAL;output<=BAD_ACK;++output) run(shared,protected,cloexec,output);
     puts("PASS native FD table observation and terminal custody");

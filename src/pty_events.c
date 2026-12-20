@@ -100,15 +100,43 @@ static void export_end(struct md_fd_object *object,int escaped) { if (escaped) l
 static const struct md_fd_object_type type={.destroy=destroy,.origin=origin,.published=published,.portable_origin=1,
     .alias_lost=lost,.export_begin=export_begin,.export_end=export_end};
 
-static int admit(struct md_pty_events *p,int pin) {
+/* Registration alone does not establish that opening the peer by ioctl
+ * generates IN_OPEN, or that lookup pins are invisible. Never unlock the
+ * caller's master to find out. */
+static int native_peer_events(int watch) {
+    int master=open("/dev/ptmx",O_RDWR|O_CLOEXEC|O_NOCTTY);
+    if (master<0) return 0;
+    unsigned number;
+    int ok=0,unlock=0;
+    if (ioctl(master,TIOCGPTN,&number) || ioctl(master,TIOCSPTLCK,&unlock)) goto done;
+    char path[64]; snprintf(path,sizeof(path),"/dev/pts/%u",number);
+    int pin=open(path,O_PATH|O_CLOEXEC|O_NOFOLLOW);
+    if (pin<0) goto done;
+    int wd=md_inode_watch_native_pin(watch,pin,0);
+    close(pin);
+    if (wd<0) goto done;
+    pin=open(path,O_PATH|O_CLOEXEC|O_NOFOLLOW);
+    if (pin<0) goto done;
+    close(pin);
+    struct inotify_event event;
+    if (read(watch,&event,sizeof(event))>=0 || errno!=EAGAIN) goto done;
+    int peer=ioctl(master,TIOCGPTPEER,(unsigned long)(O_RDONLY|O_CLOEXEC|O_NOCTTY));
+    if (peer<0) goto done;
+    close(peer);
+    ok=read(watch,&event,sizeof(event))==sizeof(event) && event.wd==wd && event.mask==IN_OPEN
+        && read(watch,&event,sizeof(event))==sizeof(event) && event.wd==wd && event.mask==IN_CLOSE_NOWRITE;
+done:
+    close(master);
+    return ok;
+}
+static int admit(struct md_pty_events *p) {
     if (p->mode) return 0;
     int watch=inotify_init1(IN_CLOEXEC|IN_NONBLOCK);
-    if (watch<0) return -errno;
-    char path[64]; md_descriptor_path(path,0,pin);
-    int result=inotify_add_watch(watch,path,IN_ALL_EVENTS);
-    int error=result<0 ? errno : 0; close(watch);
-    if (!error) { p->mode=NATIVE; return 0; }
-    if (error!=EACCES && error!=EPERM) return -error;
+    if (watch>=0) {
+        int native=native_peer_events(watch);
+        close(watch);
+        if (native) { p->mode=NATIVE; return 0; }
+    }
     int r=md_watch_source_new(&p->source);
     if (!r) p->mode=TRACKED;
     return r;
@@ -155,7 +183,7 @@ int md_pty_events_open(struct md_pty_events **owner,int fd,struct md_fs_anchor *
     }
     struct md_pty_events *p=*owner;
     if (!p) return 0;
-    int error=master ? admit(p,pin) : 0;
+    int error=master ? admit(p) : 0;
     if (error || p->mode!=TRACKED) { if (pin>=0) close(pin); return error; }
     struct description *d=calloc(1,sizeof(*d));
     if (!d) { if (pin>=0) close(pin); return -ENOMEM; }
@@ -186,13 +214,13 @@ int md_pty_events_open(struct md_pty_events **owner,int fd,struct md_fs_anchor *
 int md_pty_events_watch(struct md_pty_events *p,struct md_inode_store *store,
         int instance,int object,unsigned mask) {
     if (!p || p->mode!=TRACKED) return -EOPNOTSUPP;
-    if (mask&IN_ALL_EVENTS&~(IN_OPEN|IN_CLOSE|IN_DELETE_SELF)) return -EOPNOTSUPP;
     struct stat st;
     if (fstat(object,&st)) return -errno;
     pthread_mutex_lock(&p->lock);
     struct terminal *t=find(p,md_fd_identity(&st));
     int r=t && !t->uncertain
-        ? md_inode_watch_add_provider(store,instance,p->source,t->id,st.st_mode,mask) : -EOPNOTSUPP;
+        ? md_inode_watch_add_backed_provider(store,instance,p->source,t->id,st.st_mode,mask,
+            object,IN_OPEN|IN_CLOSE|IN_DELETE_SELF) : -EOPNOTSUPP;
     pthread_mutex_unlock(&p->lock);
     return r;
 }

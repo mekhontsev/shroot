@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fs_engine.h"
+#include "test_directory_record.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -30,13 +31,15 @@ int main(int argc, char **argv) {
                 q = (struct md_fs_request){.operation = MD_FS_GETDENTS, .directory = {dir.fd, -1}, .capacity = sizeof(data)};
                 struct md_fs_result entries;
                 md_fs_execute(&(struct md_filesystem){.store=store}, &q, &entries, &output); assert(!entries.error);
+                assert(entries.size<=sizeof(data));
                 if (!entries.size) break;
                 for (unsigned offset = 0; offset < entries.size;) {
-                    struct md_directory_entry *e = (void *)(data + offset);
-                    assert(e->size && e->size <= entries.size - offset); offset += e->size;
-                    if (!strcmp(e->name, ".") || !strcmp(e->name, "..")) continue;
+                    struct md_directory_entry entry;
+                    const char *name=md_test_directory_record(data+offset,entries.size-offset,&entry);
+                    assert(name); offset+=entry.size;
+                    if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
                     q = (struct md_fs_request){.operation = MD_FS_STAT, .directory = {dir.fd, -1},
-                        .path = {e->name, NULL}, .flags = AT_SYMLINK_NOFOLLOW};
+                        .path = {name, NULL}, .flags = AT_SYMLINK_NOFOLLOW};
                     struct md_fs_result a, opened, b;
                     md_fs_execute(&(struct md_filesystem){.store=store}, &q, &a, NULL); assert(!a.error);
                     q.operation = MD_FS_OPEN; q.flags = O_RDONLY | O_CLOEXEC;

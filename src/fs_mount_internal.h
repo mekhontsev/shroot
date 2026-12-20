@@ -13,6 +13,8 @@
 #include "mount_source.h"
 #include "proc_namespace.h"
 #include "fd_identity.h"
+#include "file_permissions.h"
+#include "linux_abi.h"
 #include <limits.h>
 #include <errno.h>
 #include <stdatomic.h>
@@ -49,7 +51,7 @@ struct md_view_location;
 struct md_landlock_scope;
 void md_fs_bpf(struct md_filesystem *,const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
 void md_fs_landlock(struct md_filesystem *,const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
-int md_fs_landlock_native(struct md_filesystem *,const struct md_fs_request *,struct md_view_mount *,int fd);
+int md_fs_landlock_native(struct md_filesystem *,const struct md_fs_request *,struct md_view_mount *,int fd,mode_t kind);
 int md_fs_landlock_delegate(struct md_filesystem *,const struct md_fs_request *,const char *);
 int md_fs_landlock_scope(struct md_filesystem *,const struct md_view_mount *,struct md_landlock_scope *);
 int md_fs_proc_operation(struct md_filesystem *,struct md_mount_namespace *,struct md_view_mount *,
@@ -110,6 +112,19 @@ static inline unsigned md_view_policy_flags(const struct md_view_mount *m) {
 }
 static inline int md_view_readonly(const struct md_view_mount *m) {
     return !!(md_view_policy_flags(m)&MD_MOUNT_READONLY);
+}
+/* A read-only bind restricts an otherwise successful access probe. */
+static inline int md_view_access_result(const struct md_view_mount *m,mode_t kind,unsigned mode,int result) {
+    return !result && md_file_access_writes_storage(kind,mode) && md_view_readonly(m) ? -EROFS : result;
+}
+static inline int md_view_access_attributes(const struct md_view_mount *m,const struct stat *st,
+        const struct md_identity *id,const struct md_fs_request *q) {
+    if (!id) {
+        /* A standalone probe can establish a mount denial, never a grant. */
+        int denied=md_view_access_result(m,st->st_mode,q->mode,0);
+        return q->mode&~7U || !denied ? -EINVAL : denied;
+    }
+    return md_view_access_result(m,st->st_mode,q->mode,md_file_permissions(st,q->mode,id));
 }
 int md_view_require_root(struct md_filesystem *,const struct md_view_location *);
 static inline int md_view_nosymfollow(const struct md_view_mount *m) {
@@ -176,10 +191,16 @@ struct md_view_location {
      * metadata. A native name operation can retain it without a child FD. */
     struct stat captured_metadata;
     int metadata_captured;
+    /* A fresh private O_PATH, not a duplicate of a caller or provider FD. */
+    int private_path;
     struct md_mount_namespace *view;
     struct md_view_mount *mount;
     char name[NAME_MAX+1];
 };
+static inline int md_view_location_take_fd(struct md_view_location *p) {
+    int fd=p->fd; p->fd=-1;
+    return fd;
+}
 static inline int md_view_location_stat(const struct md_view_location *p,struct stat *st) {
     if (p->metadata_captured) { *st=p->captured_metadata; return 0; }
     return fstat(p->fd,st) ? -errno : 0;
@@ -216,6 +237,9 @@ struct md_fs_anchor {
     /* A provider-only leaf pins its real parent, never an inert carrier. */
     char *child;
 };
+static inline int md_view_regular_slot(const struct md_fs_anchor *p) {
+    return p && p->fd<0 && p->kind==S_IFREG && !p->child && !p->endpoint.inode;
+}
 static inline int md_view_same(const struct stat *a,const struct stat *b) {
     return a->st_dev==b->st_dev && a->st_ino==b->st_ino;
 }
@@ -343,6 +367,8 @@ void md_view_capture_open(struct md_filesystem *,struct md_mount_namespace *,str
         struct md_fs_result *,const struct md_fs_output *,int fd_flags);
 void md_view_capture_open_from(struct md_filesystem *,struct md_mount_namespace *,struct md_view_mount *,
         struct md_fs_result *,const struct md_fs_output *,int fd_flags,const struct md_fs_anchor *);
+void md_view_capture_selected(struct md_filesystem *,struct md_view_location *,
+        struct md_fs_result *,const struct md_fs_output *,int fd_flags);
 /* Duplicate an existing pin, otherwise strip the data description and its locks. */
 int md_view_path_pin(int fd,mode_t kind,int retained);
 #endif

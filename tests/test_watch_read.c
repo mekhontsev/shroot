@@ -3,6 +3,7 @@
 #include "../src/event_wait.h"
 #include "../src/notification_id.h"
 #include "../src/watch_queue.h"
+#include "test_child.h"
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -51,7 +52,7 @@ static int signal_mode(enum mode mode) {
     return mode == EINTR_TEST || mode == RESTART_TEST || mode == NATIVE_EINTR || mode == NATIVE_RESTART;
 }
 static void cleanup(void) {
-    if (!child) return;
+    if (child <= 0) return;
     kill(child, SIGKILL);
     /* EVENT_WAIT: reap this fixture's child after cancellation; the outer
      * fixture runner bounds unexpected kernel teardown hangs. */
@@ -186,8 +187,9 @@ static void read_records(enum mode mode) {
         CHECK(md_watch_read_call(reader, output, 128, SYS_read) == 32);
     }
     struct inotify_event event; memcpy(&event, output, sizeof(event));
-    CHECK(event.wd == 9 && event.mask == IN_CREATE && event.len == 16);
-    CHECK(!strcmp((char *)output + sizeof(event), "created"));
+    CHECK(event.wd == 9 && event.mask == IN_CREATE && !event.cookie && event.len == 16);
+    const char expected[16] = "created";
+    CHECK(!memcmp(output + sizeof(event), expected, sizeof(expected)));
 }
 static struct user_pt_regs registers(void) {
     struct user_pt_regs r; struct iovec v = {&r, sizeof(r)};
@@ -222,8 +224,8 @@ static void run(enum mode mode, const char *name) {
             || mode == NATIVE_RECORDS || mode == NATIVE_IP_FILTER)
         CHECK(!md_watch_queue_emit(queue, 9, IN_CREATE, 0, "created"));
     int sockets[2]; CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets));
-    pid_t parent = getpid(); child = fork(); CHECK(child >= 0);
-    if (!child) {
+    pid_t parent = getpid(), pid = fork(); CHECK(pid >= 0);
+    if (!pid) {
         close(signals); close(sockets[0]); close(md_watch_queue_lifetime(queue));
         CHECK(!prctl(PR_SET_PDEATHSIG, SIGKILL) && getppid() == parent);
         CHECK(!sigprocmask(SIG_SETMASK, &original_mask, NULL));
@@ -248,6 +250,7 @@ static void run(enum mode mode, const char *name) {
             (long long)native, (long long)traced);
         fflush(stdout); _exit(0);
     }
+    child = pid;
     close(sockets[1]); ready(sockets[0]); char byte;
     CHECK(read(sockets[0], &byte, 1) == 1 && byte == 'r');
     CHECK(!ptrace(PTRACE_SEIZE, child, 0, PTRACE_O_TRACESECCOMP | PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL));
@@ -258,17 +261,16 @@ static void run(enum mode mode, const char *name) {
     struct user_pt_regs saved = {0};
     unsigned trace = 0, notifications = 0, forwarded = 0, interrupted_count = 0;
     unsigned read_notifications = 0;
-    uint64_t pending = 0;
+    uint64_t pending_id = 0;
+    int pending = 0;
     int64_t deadline = md_event_now() + 10000000000LL;
-    int exited = 0;
-    while (!exited) {
-        int status; pid_t pid = waitpid(child, &status, __WALL | WNOHANG);
-        if (pid < 0 && errno == EINTR) continue;
-        CHECK(pid >= 0);
-        if (pid) {
-            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+    while (child) {
+        int status; pid_t result_pid = md_test_wait_child(&child, &status, __WALL | WNOHANG);
+        CHECK(result_pid >= 0);
+        if (result_pid) {
+            if (!child) {
                 if (!(WIFEXITED(status) && !WEXITSTATUS(status))) fprintf(stderr, "child status=%x\n", status);
-                CHECK(WIFEXITED(status) && !WEXITSTATUS(status)); child = 0; exited = 1; continue;
+                CHECK(WIFEXITED(status) && !WEXITSTATUS(status)); break;
             }
             CHECK(WIFSTOPPED(status));
             unsigned event = (unsigned)status >> 16; int signal = WSTOPSIG(status);
@@ -313,7 +315,7 @@ static void run(enum mode mode, const char *name) {
                 CHECK(phase == IDLE);
                 if (!native_mode(mode)) {
                     CHECK(pending);
-                    CHECK(md_notification_validate(listener,pending)==-ENOENT);
+                    CHECK(md_notification_validate(listener, pending_id) == -ENOENT);
                 }
                 pending = 0; interrupted_count++; resume(PTRACE_CONT, signal);
             } else { fprintf(stderr, "unexpected phase=%d event=%u signal=%d\n", phase, event, signal); CHECK(0); }
@@ -326,8 +328,11 @@ static void run(enum mode mode, const char *name) {
         if (p[0].revents) drain();
         if (!(p[1].revents & POLLIN)) continue;
         struct seccomp_notif request = {0};
-        if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, &request) && errno == EINTR) continue;
-        CHECK(request.id && request.pid == (unsigned)child); notifications++;
+        if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, &request)) {
+            CHECK(errno == EINTR || errno == ENOENT);
+            continue;
+        }
+        CHECK(request.pid == (unsigned)child); notifications++;
         struct seccomp_notif_resp reply = {.id = request.id};
         if (request.data.nr == SYS_getuid) reply.val = 2000;
         else {
@@ -347,7 +352,8 @@ static void run(enum mode mode, const char *name) {
             } else CHECK(request.data.args[1] == (uintptr_t)output);
             read_notifications++;
             if ((mode == EINTR_TEST || mode == RESTART_TEST) && !interrupted_count) {
-                CHECK(!pending && !md_watch_queue_bytes(queue)); pending = request.id;
+                CHECK(!pending && !md_watch_queue_bytes(queue));
+                pending_id = request.id; pending = 1;
                 CHECK(!sigqueue(child, SIGUSR1, (union sigval){.sival_int = 31})); continue;
             }
             if (mode == EINTR_TEST || mode == RESTART_TEST)

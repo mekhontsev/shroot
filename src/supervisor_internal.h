@@ -42,7 +42,7 @@ struct interception_statistics {
     uint64_t checkpoints[CHECKPOINT_COUNT];
     struct { uint64_t calls, stopped; } buffer_commands[128];
     uint64_t event_polls, event_waits;
-    uint64_t quiesce_interrupts, memory_repairs, entry_fence_transitions, entry_fence_drains, entry_fence_quiescences;
+    uint64_t quiesce_interrupts, memory_repairs, entry_fence_transitions, entry_fence_drains, tsync_commits;
     uint64_t notification_rebounds, notification_readmissions_retired;
     uint64_t direct_status, direct_open, direct_fallback, direct_admit, direct_retry, compact_close, native_io;
     uint64_t captured_writes, captured_receives, entry_receives;
@@ -64,20 +64,18 @@ void supervisor_record(const char *format,...) __attribute__((format(printf,1,2)
 
 struct denial { unsigned nr, adapted, count; enum phase phase; };
 
-enum { EVENT_SOURCES = 8 };
-
 extern struct md_interception_abi abi;
+extern unsigned startup_capabilities;
 extern int diagnostics;
 extern int signal_diagnostics;
 extern struct interception_statistics *statistics;
-extern struct md_pending_queue retry_queues[2];
 extern struct md_task_wait task_wait;
 extern struct md_debugger *debugger;
 extern pid_t leader;
 extern unsigned live, total, images, signals, copy_faults, fstat_failures;
 extern unsigned calls;
 extern struct denial denials[64];
-extern int result, signal_fd;
+extern int result;
 extern int shm_residency_fd;
 extern int listener;
 int startup_listener(pid_t pid,int offered,int *peer);
@@ -104,17 +102,21 @@ extern int socket_events;
 extern struct md_namespace_broker *broker;
 extern struct md_task_registry *tasks;
 extern struct md_identity launch_identity;
-extern int launch_kernel_filtered;
-extern int launch_original_entry;
-extern int machine_entry_requested;
+struct md_launch_entry {
+    int kernel_filtered;
+    int original_site;
+    int cooperative;
+    int machine;
+};
+extern struct md_launch_entry launch_entry;
 static inline int machine_entry_admitted(void) {
-    return machine_entry_requested && !launch_original_entry;
+    return launch_entry.machine;
 }
 static inline int effective_filter(const struct thread *t) {
-    return launch_kernel_filtered || t->seccomp.guest_filter_count;
+    return launch_entry.kernel_filtered || t->seccomp.guest_filter_count;
 }
 static inline int entry_needs_policy(const struct thread *t) {
-    return launch_original_entry || t->seccomp.guest_filter_count;
+    return !launch_entry.cooperative || t->seccomp.guest_filter_count;
 }
 extern uid_t native_uid;
 extern int virtual_identity;
@@ -124,6 +126,8 @@ extern unsigned identity_changes;
 
 void retry_clear(struct thread *t, enum retry_kind kind);
 void retry_wait(struct thread *t, enum retry_kind kind);
+void wait_timer_set(struct thread *t,int64_t deadline);
+void wait_timer_cancel(struct thread *t);
 void retry_buffer_slot(struct thread *,enum retry_kind,struct md_interception_buffers *,enum md_buffer_partition);
 void cleanup(void);
 _Noreturn void fail(const char *what, const char *file, int line);

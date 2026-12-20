@@ -2,8 +2,8 @@
 #include "command.h"
 #include "file_calls.h"
 #include "host_open.h"
+#include "open_request.h"
 #include "linux_abi.h"
-#include "proc_paths.h"
 #include "raw.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -15,8 +15,8 @@ static long readable(int fd) {
     struct stat st;
     long r=RAW2(fstat,fd,&st);
     if (r<0) return r;
-    if (S_ISLNK(st.st_mode)) return -ELOOP;
-    if (!S_ISREG(st.st_mode)) return -EACCES;
+    r=md_open_image_type(st.st_mode);
+    if (r) return r;
     long flags=RAW2(fcntl,fd,F_GETFL);
     if (flags<0) return flags;
     /* Do not reopen readable sealed memfds through proc: Android may deny it. */
@@ -42,10 +42,9 @@ static long acquire(const struct md_fs *fs, int base, const char *path, int flag
     char host[PATH_MAX];
     long fd=md_file_open_direct(fs,exe,base,path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|flags,0,host);
     if (fd<0) return fd;
-    struct md_proc_path ref=md_proc_path(path);
-    int r=ref.kind==MD_PROC_EXE && !*ref.tail && *exe
-        ? md_copy(program->identity.path,sizeof(program->identity.path),exe)
-        : md_fs_guest(fs,host,program->identity.path);
+    int r=md_fs_guest(fs,host,program->identity.path);
+    if (r==-EXDEV && md_host_anonymous_file((int)fd,NULL))
+        r=md_copy(program->identity.path,sizeof(program->identity.path),host);
     if (r<0) { RAW1(close,fd); return r; }
     return fd;
 }

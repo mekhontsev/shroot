@@ -17,7 +17,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-struct image_segment { uintptr_t offset; size_t size; int entry; };
+struct image_segment { uintptr_t offset; size_t size; };
 static struct {
     uintptr_t entry,base;
     size_t size,count,alignment;
@@ -37,12 +37,14 @@ struct bootstrap_move {
     uint64_t mask;
     size_t step;
     long expected;
-    int entered,code_moved,number,initial_placement;
+    int entered,number,initial_placement;
 };
 
-static int segment_order(const void *left,const void *right) {
-    const struct image_segment *a=left,*b=right;
-    return a->entry-b->entry;
+static uintptr_t image_layout_entry(const struct bootstrap_move *move) {
+    /* Step zero reserves the destination. The final mremap moves the
+     * instruction driving relocation, before any padding is released. */
+    uintptr_t base=move->step>bootstrap_layout.count ? bootstrap_layout.base : move->source;
+    return base+bootstrap_layout.entry;
 }
 
 int image_layout_prepare(const char *path) {
@@ -56,26 +58,26 @@ int image_layout_prepare(const char *path) {
     struct image_segment *segments=calloc((size_t)image.header.e_phnum*2,sizeof(*segments));
     if (!segments) return -ENOMEM;
     size_t count=0;
-    int entry_found=0;
+    struct image_segment entry={0};
     for (unsigned i=0;i<image.header.e_phnum;++i) {
         const Elf64_Phdr *p=image.segments+i;
         if (p->p_type!=PT_LOAD || !p->p_memsz) continue;
-        uintptr_t low=p->p_vaddr&~(md_page_size-1);
-        uintptr_t file=(p->p_vaddr+p->p_filesz+md_page_size-1)&~(md_page_size-1);
-        uintptr_t high=(p->p_vaddr+p->p_memsz+md_page_size-1)&~(md_page_size-1);
-        int entry=(p->p_flags&PF_X) && image.header.e_entry>=p->p_vaddr
-            && image.header.e_entry-p->p_vaddr<p->p_filesz;
-        if (entry && p->p_filesz-(image.header.e_entry-p->p_vaddr)<MD_BOOTSTRAP_ENTRY_BYTES) {
-            error=-ENOEXEC; break;
+        struct md_elf_pages pages=md_elf_segment_pages(p);
+        if (pages.file_end>pages.start) {
+            struct image_segment file={pages.start,pages.file_end-pages.start};
+            if ((p->p_flags&PF_X) && image.header.e_entry>=p->p_vaddr
+                    && image.header.e_entry<p->p_vaddr+p->p_filesz) {
+                if (p->p_vaddr+p->p_filesz-image.header.e_entry<MD_BOOTSTRAP_ENTRY_BYTES) {
+                    free(segments); return -ENOEXEC;
+                }
+                entry=file;
+            } else segments[count++]=file;
         }
-        entry_found|=entry;
-        if (p->p_filesz) segments[count++]=(struct image_segment){low,file-low,entry};
-        else file=low;
-        if (high>file) segments[count++]=(struct image_segment){file,high-file,0};
+        if (pages.end>pages.file_end)
+            segments[count++]=(struct image_segment){pages.file_end,pages.end-pages.file_end};
     }
-    if (!error && !entry_found) error=-ENOEXEC;
-    if (error) { free(segments); return error; }
-    qsort(segments,count,sizeof(*segments),segment_order);
+    if (!entry.size) { free(segments); return -ENOEXEC; }
+    segments[count++]=entry;
     bootstrap_layout.entry=image.header.e_entry; bootstrap_layout.size=image.high;
     bootstrap_layout.alignment=image.alignment;
     bootstrap_layout.count=count; bootstrap_layout.segments=segments;
@@ -198,9 +200,8 @@ int image_layout_event(struct thread *t,int status) {
     if (!tracee_request(t,PTRACE_GET_SYSCALL_INFO,(void *)sizeof(info),&info,"bootstrap-placement-boundary")
             || !registers(t->pid,&regs)) return 1;
     if (info.op==PTRACE_SYSCALL_INFO_ENTRY) {
-        uintptr_t source=move->code_moved ? bootstrap_layout.base : move->source;
         if (move->entered || info.entry.nr!=SYS_gettid
-                || info.instruction_pointer!=source+bootstrap_layout.entry+MD_BOOTSTRAP_ENTRY_BYTES) {
+                || info.instruction_pointer!=image_layout_entry(move)+MD_BOOTSTRAP_ENTRY_BYTES) {
             image_layout_failed(t,"unexpected syscall entry"); return 1;
         }
         if (!image_layout_call(t,&regs)) return 1;
@@ -226,14 +227,12 @@ int image_layout_event(struct thread *t,int status) {
             move->step,(long)regs.regs[0],move->expected,(unsigned long)move->source,bootstrap_layout.size);
         image_layout_failed(t,"mapping operation rejected"); return 1;
     }
-    if (move->step && move->step<=bootstrap_layout.count
-            && bootstrap_layout.segments[move->step-1].entry) move->code_moved=1;
     ++move->step;
     if (move->step==bootstrap_layout.count+1 && !move->prefix) ++move->step;
     if (move->step==bootstrap_layout.count+2 && !move->suffix) ++move->step;
     if (move->step<=bootstrap_layout.count+2) {
         regs=move->initial;
-        regs.pc=(move->code_moved ? bootstrap_layout.base : move->source)+bootstrap_layout.entry;
+        regs.pc=image_layout_entry(move);
         move->entered=0;
         if (set_registers(t->pid,&regs)) image_layout_resume(t);
         return 1;

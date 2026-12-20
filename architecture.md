@@ -215,6 +215,13 @@ stays out of the PID index until its last owner releases it; any undelivered
 event is discarded. New identities enter the index only after successful
 preparation and never inherit the previous occupant's stop.
 
+The broker selects notification routing and open-result ownership together
+when admitting a request. A later eligibility update applies to subsequent
+requests; retaining a task record is not a snapshot of its policy. Actual
+filesystem access still goes through the captured task context. A completed
+open waiting for a file-table turn exposes that wait to a competing owner,
+not the delivery record being initialized or cleared.
+
 See [process lifetime](process-lifetime.md), [interception](interception.md)
 and [process resources](process-resources.md) for scheduler, cancellation,
 quiescence and ownership rules.
@@ -354,7 +361,15 @@ whose state depends on successful guest copying. The queue and last-close
 semantics, last-task HUP independent of FD lifetime, receiver-relative PID views
 and metadata-only O_PATH reopenings are coordinator-tested. Guest filter
 installation, original-call dispatch, CONTINUE, interruption/restart and ADDFD
-are connected to this owner. Typed ioctl input capture and `fd_install` retain
+are connected to this owner. A parked notification has already passed
+guest policy. TSYNC governs the next entry, not a pending CONTINUE. A
+continued descriptor flag operation retains admission while it waits for
+the file-table turn and commits metadata only on native success.
+After a native continuation starts, a peer can borrow the stopped task for
+descriptor capture without another listener reply. Internal stops resume a
+restartable kernel operation under its existing admission. A completed
+operation is never replayed.
+Typed ioctl input capture and `fd_install` retain
 source OFDs, fixed-slot metadata and atomic SEND semantics, including protected
 callers. Native read/write/poll paths do not consult this queue.
 
@@ -506,7 +521,10 @@ when its libc uses narrower fields or larger reserved structures. `linux_abi.h`
 also separates kernel access-mode bits from libc's POSIX O_SEARCH/O_PATH mask.
 Native host-libc calls keep their own types; no conversion is added to ordinary
 native data IO.
-ELF segments use private RW mappings followed by final protections, never RWX.
+ELF segments are mapped privately with their final protections. Only a
+non-writable file segment with a partial page to zero needs a temporary RW
+mapping before final protections are applied. Writable executable segments
+are rejected.
 Fixed images use `MAP_FIXED_NOREPLACE` and returned-address validation; conflicts
 fail before replacement. Hardened policies may still deny RW-to-RX transitions.
 

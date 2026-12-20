@@ -10,6 +10,9 @@ struct md_task_call;
 struct md_interception_memory;
 struct md_fd_origins;
 struct md_fd_channel;
+/* Progress: zero while running, one when settled. A cold socket may
+ * consume the sole free slot; the caller still owns the original turn. */
+enum { MD_TASK_INBOX_LAST_SLOT=2 };
 struct md_task_inbox {
     struct md_interception_buffer buffer;
     struct md_resource_order output;

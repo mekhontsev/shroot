@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "test_fd_count.h"
 #include "kernel_clone.h"
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -16,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -32,13 +32,7 @@ static void descriptor_balance(unsigned expected) {
     unsigned actual=md_test_open_fds();
     if (actual!=expected) {
         fprintf(stderr,"result-custody descriptors expected=%u actual=%u\n",expected,actual);
-        DIR *d=opendir("/proc/self/fd"); CHECK(d);
-        for (struct dirent *e;(e=readdir(d));) if (e->d_name[0]!='.') {
-            char target[PATH_MAX];
-            ssize_t n=readlinkat(dirfd(d),e->d_name,target,sizeof(target)-1);
-            if (n>=0) { target[n]=0; fprintf(stderr,"result-custody fd=%s target=%s\n",e->d_name,target); }
-        }
-        CHECK(!closedir(d));
+        md_test_dump_fds();
     }
     CHECK(actual==expected);
 }
@@ -226,7 +220,7 @@ int test_parallel_read_guest(const char *base) {
     printf("PASS parallel read: threads=%u completed=%u, nonblocking regular IO, exact bytes/EOF and no FD growth\n",COUNT,completed);
     return 0;
 }
-struct read_capture { int watch, stream; };
+struct read_capture { int watch, stream, wd; };
 static void *read_captured(void *context) {
     struct read_capture *work=context;
     union { struct inotify_event event; char bytes[256]; } buffer;
@@ -234,7 +228,7 @@ static void *read_captured(void *context) {
     CHECK(!ioctl(work->watch,FIONREAD,&available) && available>0);
     struct iovec vector={buffer.bytes,sizeof(buffer.bytes)};
     CHECK(readv(work->watch,&vector,1)==available);
-    CHECK(buffer.event.mask==IN_CREATE && !strcmp(buffer.event.name,"event"));
+    CHECK(md_test_watch_named(buffer.bytes,available,work->wd,IN_CREATE,"event"));
     errno=0; CHECK(read(work->watch,buffer.bytes,sizeof(buffer.bytes))==-1 && errno==EAGAIN);
     CHECK(read(work->stream,buffer.bytes,1)==1 && buffer.bytes[0]=='a');
     vector=(struct iovec){buffer.bytes,2};
@@ -251,7 +245,7 @@ static void read_capture_cycle(const char *base) {
     CHECK(snprintf(event,sizeof(event),"%s/event",path)<(int)sizeof(event));
     CHECK(!mkdir(path,0700));
     int watch=inotify_init1(IN_CLOEXEC|IN_NONBLOCK); CHECK(watch>=0);
-    CHECK(inotify_add_watch(watch,path,IN_CREATE)>=0);
+    int wd=inotify_add_watch(watch,path,IN_CREATE); CHECK(wd>0);
     int file=open(event,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600); CHECK(file>=0 && !close(file));
     int pair[2]; CHECK(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
     /* Reusing a watch-selected slot must preserve native IO ownership. The
@@ -259,7 +253,7 @@ static void read_capture_cycle(const char *base) {
     int stream=dup(watch); CHECK(stream>=0 && !close(stream));
     CHECK(dup3(pair[0],stream,O_CLOEXEC)==stream && !close(pair[0]));
     CHECK(write(pair[1],"abc",3)==3 && !close(pair[1]));
-    struct read_capture work={watch,stream};
+    struct read_capture work={watch,stream,wd};
     CHECK(!pthread_create(&thread,NULL,read_captured,&work));
     CHECK(!pthread_join(thread,NULL));
     CHECK(!close(watch) && !unlink(event) && !rmdir(path));
@@ -279,7 +273,7 @@ static void reap(pid_t pid,int killed) {
 }
 static void cleanup(void) {
     DIR *d=opendir(directory); CHECK(d);
-    for (struct dirent *e;(e=readdir(d));) {
+    for (struct dirent *e;(e=md_test_directory_next(d));) {
         if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..")) continue;
         CHECK(!unlinkat(dirfd(d),e->d_name,0));
     }

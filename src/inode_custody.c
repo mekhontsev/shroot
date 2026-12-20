@@ -184,21 +184,17 @@ static int import(struct md_inode_custody_parcel *p, int expected, struct md_ino
     if (r) return r;
     struct md_inode_lifetime *owner=mdi_lifetime_new(p->fd[1],&root);
     if (!owner) { md_user_namespace_release(namespace); return -ENOMEM; }
+    take(p,1);
     owner->owner=namespace;
     if (credentials) {
         owner->overlay_identity=calloc(1,sizeof(*owner->overlay_identity));
         r=owner->overlay_identity ? md_identity_snapshot_import(p->fd[p->count-1],namespace,owner->overlay_identity) : -ENOMEM;
-        if (r) {
-            owner->root=-1;
-            md_inode_lifetime_release(owner);
-            return r;
-        }
+        if (r) { md_inode_lifetime_release(owner); return r; }
     }
     owner->temporary=!!(data.flags&TEMPORARY);
     owner->filesystem_kind=(enum md_filesystem_kind)kind;
     memcpy(owner->scope,scope_id,sizeof(scope_id));
     if (scoped) owner->scope_lease=take(p,2);
-    take(p,1);
     for (unsigned i=0;i<data.count;++i) {
         unsigned source=data.entries[i].source;
         int objects=take(p,start+2*i);

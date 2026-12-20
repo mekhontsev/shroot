@@ -9,6 +9,8 @@ struct md_view_mount;
  * after all fallible descriptor preparation has completed. */
 int md_fs_control_publish(int carrier,struct md_control_file file,struct md_fs_anchor *,
     const struct md_identity *,int flags,struct md_fs_result *,const struct md_fs_output *);
+int md_fs_control_access(struct md_control_file,const struct md_view_mount *,
+    const struct md_identity *,const struct md_fs_request *);
 
 /* Opaque anonymous files. Static type identity distinguishes objects even
  * when they share the same carrier name, mode and operations. */

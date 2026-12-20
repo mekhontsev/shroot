@@ -1,5 +1,5 @@
 #define _DEFAULT_SOURCE 1
-#include "directory_record.h"
+#include "test_directory_record.h"
 #include <assert.h>
 #include <dirent.h>
 #include <limits.h>
@@ -17,8 +17,24 @@ static void check_types(void) {
     }
 }
 
+static void check_fixture_names(void) {
+    /* A NUL in the next record cannot terminate this one. Hand-encode the
+     * first header independently of the runtime writer. */
+    unsigned char data[48]={[16]=24,[18]=DT_REG,[19]='n',[20]='0',[21]='1',[22]='x',[23]='x'};
+    struct md_directory_entry entry;
+    assert(!md_test_directory_record(data,sizeof(data),&entry));
+    data[22]=0;
+    const char *name=md_test_directory_record(data,sizeof(data),&entry);
+    assert(name && entry.size==24 && entry.type==DT_REG && md_test_directory_index(name,"n",2)==1);
+    assert(md_test_directory_index("entry-095","entry-",3)==95);
+    const char *invalid[]={"n","n1","n+1","n01x","n 1","n000","x00"};
+    for (size_t i=0;i<sizeof(invalid)/sizeof(*invalid);++i)
+        assert(md_test_directory_index(invalid[i],"n",2)==UINT_MAX);
+    assert(md_test_directory_index("4294967296","",10)==UINT_MAX);
+}
 int main(void) {
     check_types();
+    check_fixture_names();
     unsigned char bytes[320]; char name[NAME_MAX+1];
     memset(name,'n',sizeof(name));
     const size_t header=offsetof(struct md_directory_entry,name);

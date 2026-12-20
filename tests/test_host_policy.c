@@ -135,6 +135,11 @@ static void native_access(const char *root) {
 }
 int main(int argc, char **argv) {
     optional_access();
+    assert(!md_host_identity_admit(MD_HOST_ANDROID,9999,9999,9999,9999));
+    assert(md_host_identity_admit(MD_HOST_ANDROID,10000,10000,10000,10000));
+    assert(md_app_uid_active);
+    assert(md_host_identity_admit(MD_HOST_LINUX,9999,9999,9999,9999));
+    assert(!md_app_uid_active);
     assert(md_host_identity_admit(MD_HOST_LINUX,1000,1000,1000,1000));
     assert(!md_app_uid_active);
     assert(md_host_identity_admit(MD_HOST_LINUX,10123,10123,10123,10123));
@@ -150,6 +155,7 @@ int main(int argc, char **argv) {
     capabilities=0;
     assert(md_launch_identity(0, 0, 0, 0));
     assert(md_launch_identity(2000, 2000, 2000, 2000));
+    assert(!md_launch_identity(2000, 0, 2000, 0));
     assert(!md_app_uid_active);
 #ifdef __ANDROID__
     assert(!md_launch_identity(1000, 1000, 1000, 1000));

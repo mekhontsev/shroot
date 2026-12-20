@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "socket_abi.h"
+#include "iovec_abi.h"
 #include "network_packet.h"
 #include "socket_calls.h"
 #include "guest_execution.h"
@@ -70,7 +71,9 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
         error=md_read_memory(&original,(void *)a[1],sizeof(original)); flags=(int)a[2];
         if (!error && md_socket_invalid_name(&original)) return -EINVAL;
     } else if (nr==SYS_readv) {
-        original.msg_iov=(void *)a[1]; original.msg_iovlen=a[2];
+        int count=md_iov_syscall_count(a[2]);
+        if (count<=0) return count;
+        original.msg_iov=(void *)a[1]; original.msg_iovlen=(unsigned)count;
     } else {
         original.msg_iov=&scalar; original.msg_iovlen=1;
         if (nr==SYS_recvfrom) {
@@ -78,8 +81,7 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
         }
     }
     if (error) return error;
-    if (original.msg_iovlen>1024) return nr==SYS_readv ? -EINVAL : -EMSGSIZE;
-    if (nr==SYS_readv && !original.msg_iovlen) return 0;
+    if (original.msg_iovlen>MD_UIO_MAXIOV) return -EMSGSIZE;
     size_t bytes=(original.msg_iovlen+1)*sizeof(struct iovec);
     struct iovec *vectors=local;
     if (bytes>sizeof(local)) {
@@ -92,11 +94,8 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
     if (nr==SYS_recvmsg || nr==SYS_readv)
         error=md_read_memory(vectors+1,original.msg_iov,original.msg_iovlen*sizeof(struct iovec));
     else vectors[1]=scalar;
-    size_t total=0;
-    for (size_t i=1;!error && i<=original.msg_iovlen;++i) {
-        if (vectors[i].iov_len>(size_t)LONG_MAX-total) error=-EINVAL;
-        else total+=vectors[i].iov_len;
-    }
+    ssize_t total=error ? error : md_iov_size(vectors+1,(unsigned)original.msg_iovlen);
+    if (total<0) error=total;
     /* read/readv return before consulting an empty buffer's socket. recv*
      * still consumes a datagram (or reports its size with MSG_TRUNC). */
     if (!error && !total && (nr==SYS_read || nr==SYS_readv)) {
@@ -106,7 +105,7 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
     void *head=NULL;
     struct iovec first={0};
     size_t head_size=0,count=original.msg_iovlen+1;
-    if (!error && original.msg_iovlen==1024) {
+    if (!error && original.msg_iovlen==MD_UIO_MAXIOV) {
         /* Keep the native 1024-vector ABI. Only its first fragment needs a
          * bounded staging area when the private prefix exhausts that limit. */
         first=vectors[1];
@@ -117,7 +116,7 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
         if (memory<0) error=memory;
         else {
             head=(void *)memory; vectors[0]=(struct iovec){head,head_size};
-            memmove(vectors+1,vectors+2,1023*sizeof(*vectors)); --count;
+            memmove(vectors+1,vectors+2,(MD_UIO_MAXIOV-1)*sizeof(*vectors)); --count;
         }
     }
     long options=error ? error : receive_state();
@@ -190,6 +189,6 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
         if (!error) error=md_write_memory((char *)a[1]+offsetof(struct md_msghdr,msg_flags),
             &original.msg_flags,sizeof(original.msg_flags));
     }
-    if (!(flags&MSG_TRUNC) && (size_t)result>total) result=(long)total;
+    if (!(flags&MSG_TRUNC) && result>total) result=total;
     return error ? error : result;
 }

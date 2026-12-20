@@ -12,7 +12,7 @@ struct md_notification_result {
     struct md_fd_install install;
     struct seccomp_data call;
     int source, active, delivered, pending;
-    int checked_install, installed;
+    int checked_install, installed, retain_order;
     int listener;
     uint64_t notification;
     long value;

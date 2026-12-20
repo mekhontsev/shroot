@@ -41,6 +41,6 @@ static inline int md_range_mark_flags(unsigned flags) {
 enum md_range_split { MD_RANGE_KEEP, MD_RANGE_SPLIT_NATIVE, MD_RANGE_SPLIT_FILES };
 long md_guest_range_mark(unsigned first,unsigned last,enum md_range_split split);
 long md_guest_range_close(unsigned first,unsigned last,int detach);
-long md_guest_marked_flags(int fd,unsigned plan);
+long md_guest_ordered_flags(int fd,unsigned command,unsigned plan);
 void md_guest_allocation_finish(long fd);
 #endif

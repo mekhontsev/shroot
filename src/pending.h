@@ -14,6 +14,8 @@ struct md_pending_queue {
     unsigned current;
     int running;
 };
+/* One-shot owners drain their list directly. Reentrant dispatch uses a queue. */
+void md_pending_append(struct md_pending_list *, struct md_pending_node *);
 void md_pending_add(struct md_pending_queue *, struct md_pending_node *);
 void md_pending_cancel(struct md_pending_node *);
 /* Each admitted node runs at most once per dispatch. Callbacks may cancel any

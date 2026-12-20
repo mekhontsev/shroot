@@ -6,7 +6,7 @@
 #include <sys/un.h>
 
 #define MD_FS_MAGIC 0x4d444653U
-#define MD_FS_VERSION 22U
+#define MD_FS_VERSION 23U
 #define MD_FS_MAX_FDS 2
 enum { MD_FS_REPLY_CHUNK=65536 };
 /* One admission record only for a parked operation. It is not a result and
@@ -35,7 +35,9 @@ _Static_assert(offsetof(struct md_fs_packet,data)==offsetof(struct md_fs_packet_
 #define MD_FS_REPLY_LAYOUT(name,capacity) struct name { \
     uint32_t magic, version; \
     int32_t error; \
-    uint32_t descriptors, size, host_path, open_completion, receipt; /* descriptor count, not request slot mask */ \
+    uint32_t descriptors, size; /* descriptor count, not request slot mask */ \
+    uint16_t host_path, host_fd; \
+    uint32_t open_completion, receipt; \
     int64_t position; \
     uint64_t proc_namespace; \
     struct md_fs_info info; \
@@ -64,15 +66,18 @@ long md_fs_receive_reply(int socket,unsigned timeout_ms,
  * truncation/malformed control and publishes count only on success. */
 long md_fs_send_fds(int socket, const void *, size_t, const int *, unsigned count);
 long md_fs_receive_fds(int socket, void *, size_t, int *, unsigned capacity, unsigned *count);
-/* Capture channel: also require one kernel credential from this executor.
- * The request owner checks the sender PID against the reserved table turn. */
-long md_fs_receive_inputs(int socket, void *, size_t, int *, unsigned capacity, unsigned *count, pid_t *sender);
-/* Same bounded parser and ownership as receive; leaves the packet queued.
- * Only for a selected private transport, never arbitrary application FDs. */
-long md_fs_peek_fds(int socket, void *, size_t, int *, unsigned capacity, unsigned *count);
 /* Explicit host refusal is distinct from a missing ancillary right: concurrent
  * FD exhaustion can strip a right too. Negative results are setup/IO errors. */
 enum { MD_RIGHTS_DENIED, MD_RIGHTS_TRANSFERABLE, MD_RIGHTS_STRIPPED };
+/* Capture channel: only a complete envelope with a verified sender may report
+ * a kernel-truncated prefix. The owner checks PID and token and owns all
+ * received FDs, including on a negative delivery (local capacity error). */
+struct md_fs_input_sender { pid_t pid; int delivery; };
+long md_fs_receive_inputs(int socket, void *, size_t, int *, unsigned capacity, unsigned *count,
+    struct md_fs_input_sender *);
+/* Same bounded parser and ownership as receive; leaves the packet queued.
+ * Only for a selected private transport, never arbitrary application FDs. */
+long md_fs_peek_fds(int socket, void *, size_t, int *, unsigned capacity, unsigned *count);
 int md_fs_rights_transferable(const int *, unsigned count);
 void md_fs_close_rights(struct md_fs_rights *);
 long md_fs_address(const char *, struct sockaddr_un *);

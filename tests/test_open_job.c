@@ -192,7 +192,8 @@ static void initial_readiness(void) {
     struct md_fifo_readiness *gate=md_fifo_readiness_new(control,opened.writers);
     assert(gate && !md_fifo_readiness_attach(gate,reader));
     struct md_control_file file=md_fifo_readiness_control(gate);
-    int wake=-1; assert(!file.ops->poll_descriptor(file.context,&wake));
+    long mask;
+    int wake=-1; assert(!file.ops->poll_wait(file.context,&mask,&wake) && !mask && wake>=0);
     assert(file.ops->poll(file.context)==0);
     struct pollfd poller={wake,POLLIN,0};
     assert(poll(&poller,1,0)==0);

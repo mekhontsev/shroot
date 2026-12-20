@@ -38,8 +38,8 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
         return md_process_query(nr,args);
     if (nr==SYS_wait4 || nr==SYS_waitid) return md_process_wait_result(nr,args);
     if (nr==SYS_clone3) return md_clone3_prepare(a0,a1);
-    if (nr==SYS_fcntl && (unsigned)a1==F_GETFD && call->prepared)
-        return md_guest_marked_flags((int)a0,(unsigned)call->prepared);
+    if (nr==SYS_fcntl && ((unsigned)a1==F_GETFD || (unsigned)a1==F_GETFL) && call->prepared)
+        return md_guest_ordered_flags((int)a0,(unsigned)a1,(unsigned)call->prepared);
     if (nr==SYS_close_range) {
         /* Keep native denials and errors. A missing syscall still needs the
          * same argument validation as the native operation. */
@@ -73,7 +73,7 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
         return md_proc_control_call(nr,args,call->control);
     if (nr==SYS_ioctl && md_pidfd_namespace_command((unsigned)a1)) return md_pidfd_namespace(args);
     if (nr==SYS_ioctl && md_terminal_identity_command((unsigned)a1))
-        return md_pid_terminal(args);
+        return md_terminal_identity(args);
     if (nr==SYS_ioctl && md_terminal_attributes_command((unsigned)a1))
         return md_terminal_attributes(args);
     if (nr==SYS_ioctl && md_filesystem_ioctl_command((unsigned)a1))
@@ -104,7 +104,7 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
     if (nr==SYS_read || nr==SYS_readv || nr==SYS_ioctl || nr==SYS_splice
             || nr==SYS_tee || nr==SYS_sendfile) return md_watch_read_local(fs,nr,args);
     if (nr==SYS_dup || nr==SYS_dup3 || nr==SYS_fcntl || nr==SYS_pidfd_getfd)
-        return md_descriptor_duplicate(fs,nr,args);
+        return md_descriptor_duplicate(nr,args);
     if (nr==SYS_inotify_init1 || nr==SYS_inotify_rm_watch)
         return md_watch_call(fs,nr,args);
     if (nr==SYS_recvmmsg) return md_socket_ancillary_batch(fs,args,call->prepared);

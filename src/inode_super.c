@@ -27,11 +27,18 @@ int mdi_super_refresh(struct md_inode_store *s,sqlite3_int64 version) {
     if (!r) { s->super_version=version; s->super_checked=1; }
     return r;
 }
-int md_inode_store_readonly(struct md_inode_store *s) {
+int md_inode_store_fd_readonly(struct md_inode_store *s,int fd) {
     int r=mdi_begin(s,0);
     if (r) return r;
+    if (fd>=0) {
+        struct mdi_node node;
+        r=mdi_fd(s,fd,&node);
+    }
     int value=mdi_readonly(s);
-    r=mdi_finish(s,0); return r ? r : value;
+    r=mdi_finish(s,r); return r ? r : value;
+}
+int md_inode_store_readonly(struct md_inode_store *s) {
+    return md_inode_store_fd_readonly(s,-1);
 }
 int md_inode_store_scope_readonly(struct md_inode_store *s,const struct md_inode_lifetime *scope) {
     if (!s || !scope) return -EINVAL;

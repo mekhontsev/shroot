@@ -65,8 +65,16 @@ long md_fs_send_fds(int socket, const void *data, size_t size, const int *fds, u
 long md_fs_receive(int socket, void *data, size_t size, struct md_fs_rights *rights) {
     return md_fs_receive_fds(socket,data,size,rights->fd,MD_FS_MAX_FDS,&rights->count);
 }
+/* Test capacity before releasing any installed prefix. Never turn a full
+ * private descriptor table into a guest-visible short control message. */
+static int short_delivery(int socket) {
+    long slot=RAW3(fcntl,socket,F_DUPFD_CLOEXEC,0);
+    if (slot<0) return (int)slot;
+    RAW1(close,slot);
+    return MD_RIGHTS_STRIPPED;
+}
 static long receive_fds(int socket,void *data,size_t size,int *fds,unsigned capacity,
-        unsigned *count,int flags,pid_t *sender) {
+        unsigned *count,int flags,struct md_fs_input_sender *sender) {
     if (!count || capacity>MD_FD_RECEIPT_MAX || (capacity && !fds)) return -EINVAL;
     *count=0;
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(capacity*sizeof(int))+
@@ -78,7 +86,7 @@ static long receive_fds(int socket,void *data,size_t size,int *fds,unsigned capa
     if (r < 0) return r;
     if (sender && !r && !msg.msg_controllen) return -EPIPE;
     pid_t peer=0;
-    int invalid = msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC);
+    int invalid = (msg.msg_flags&MSG_TRUNC) || (!sender && (msg.msg_flags&MSG_CTRUNC));
     size_t offset = 0; unsigned received=0;
     while (offset + sizeof(struct cmsghdr) <= msg.msg_controllen) {
         struct cmsghdr *c = (struct cmsghdr *)(control + offset);
@@ -107,7 +115,8 @@ static long receive_fds(int socket,void *data,size_t size,int *fds,unsigned capa
         for (unsigned i=0;i<received;++i) RAW1(close,fds[i]);
         return -EPROTO;
     }
-    if (sender) *sender=peer;
+    if (sender) *sender=(struct md_fs_input_sender){peer,
+        msg.msg_flags&MSG_CTRUNC ? short_delivery(socket) : MD_RIGHTS_TRANSFERABLE};
     *count=received;
     return r;
 }
@@ -115,7 +124,7 @@ long md_fs_receive_fds(int socket, void *data, size_t size, int *fds, unsigned c
     return receive_fds(socket,data,size,fds,capacity,count,0,NULL);
 }
 long md_fs_receive_inputs(int socket,void *data,size_t size,int *fds,unsigned capacity,
-        unsigned *count,pid_t *sender) {
+        unsigned *count,struct md_fs_input_sender *sender) {
     if (!sender) return -EINVAL;
     return receive_fds(socket,data,size,fds,capacity,count,0,sender);
 }
@@ -136,11 +145,7 @@ static int transferable_right(int fd) {
         int received; unsigned installed=0;
         r=md_fs_receive_fds(pair[1],&byte,1,&received,1,&installed);
         if (installed) RAW1(close,received);
-        if (r==-EPROTO || (r==1 && !installed)) {
-            long slot=RAW3(fcntl,pair[1],F_DUPFD_CLOEXEC,0);
-            if (slot>=0) RAW1(close,slot);
-            result=slot<0 ? (int)slot : MD_RIGHTS_STRIPPED;
-        }
+        if (r==-EPROTO || (r==1 && !installed)) result=short_delivery(pair[1]);
     }
     RAW1(close,pair[1]);
     if (result!=MD_RIGHTS_TRANSFERABLE) return result;

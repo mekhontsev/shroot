@@ -81,11 +81,12 @@ def guest():
         struct.pack_into('II', changed, 36, 123457, 123457)
         try:
             fcntl.ioctl(slave, setters[0], changed)
+        except OSError as error:
+            assert error.errno == errno.EOPNOTSUPP, error
+        else:
             actual = bytearray(44)
             fcntl.ioctl(slave, get, actual)
             assert struct.unpack_from('I', actual, 40)[0] == 123457
-        except OSError as error:
-            assert error.errno == errno.EOPNOTSUPP, error
         print('PASS termios2: roundtrip, standard rates, control bytes, invalid inputs and explicit BOTHER support')
     finally:
         fcntl.ioctl(slave, setters[0], original)
@@ -94,29 +95,16 @@ def guest():
 
 
 def main():
-    from test_oci_services import Suite, add_machine_entry_argument
-
+    from python_fixture import run_python_fixture
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True)
     parser.add_argument('--store', required=True)
-    add_machine_entry_argument(parser)
-    args = parser.parse_args()
-    suite = Suite(Path('build/terminal-attributes-results'), args.build, machine_entry=args.machine_entry)
-    target = '/tmp/md-terminal-' + suite.report['id']
-    prefix = suite.guest(args.store, '--user', '0:0')
-    try:
-        with suite.guest_directories(prefix, target):
-            suite.upload(Path(__file__), suite.base + '/test.py')
-            result = suite.command(prefix + ['--bind', suite.base, target, '--deadline-seconds', '30',
-                                            '--', '/usr/bin/python3', target + '/test.py', '--guest'])
-            assert 'PASS termios2:' in result
-        suite.report['passed'] = True
-    finally:
-        suite.finish()
+    run_python_fixture(parser, __file__, 'PASS terminal job control:', 'PASS termios2:',
+                       output=Path('build/terminal-attributes-results'), deadline=30)
 
 
 if __name__ == '__main__':
-    if '--guest' in sys.argv:
+    if sys.argv[1:] == ['--guest']:
         guest()
     else:
         main()

@@ -21,7 +21,7 @@ enum { EMULATING=1, SKIPPED_EXIT, NATIVE_ENTRY, MARKER_INTERRUPT, MARKER_REARM }
 struct md_task_checkpoint {
     struct md_task_checkpoint *next;
     pid_t pid;
-    int scoped,stage,suspended,emulated;
+    int scoped,stage,suspended,emulated,managed;
     uintptr_t marker;
     int registers_valid,event_valid,info_valid;
     long info_size;
@@ -42,7 +42,10 @@ static long forward(struct md_task_checkpoints *m,struct md_task_checkpoint *c,
     long result=m->trace(request,pid,address,data);
     if (result>=0 && (request==PTRACE_CONT || request==PTRACE_SYSCALL
             || request==PTRACE_SINGLESTEP || request==PTRACE_SYSEMU)) {
-        if (c && !c->suspended) c->emulated=request==PTRACE_SYSEMU;
+        if (c && !c->suspended) {
+            c->emulated=request==PTRACE_SYSEMU;
+            c->managed=c->stage!=0;
+        }
         if (m->resumed) m->resumed(pid,request);
     }
     return result;
@@ -119,7 +122,10 @@ long md_task_checkpoint_trace(struct md_task_checkpoints *m,int request,pid_t pi
 }
 long md_task_checkpoint_continue(struct md_task_checkpoints *m,int request,pid_t pid) {
     struct md_task_checkpoint *c=find(m,pid,0);
-    if (c && !c->suspended && c->stage) request=PTRACE_CONT;
+    /* A register rewrite can retire the stage while a barrier still holds
+     * the old kernel request. Re-evaluate the logical CONT in the new scope;
+     * caller-owned SYSCALL and SYSEMU requests must stay explicit. */
+    if (c && !c->suspended && c->managed) request=PTRACE_CONT;
     return md_task_checkpoint_trace(m,request,pid,NULL,NULL);
 }
 static int marker(struct md_task_checkpoints *m,struct md_task_checkpoint *c,pid_t pid,

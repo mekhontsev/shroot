@@ -37,6 +37,8 @@ int md_landlock_rule_add(struct md_landlock_ruleset *,const struct md_landlock_k
 struct md_landlock_policy *md_landlock_restrict(const struct md_landlock_policy *,const struct md_landlock_ruleset *);
 struct md_landlock_policy *md_landlock_retain(struct md_landlock_policy *);
 void md_landlock_release(struct md_landlock_policy *);
+/* Whether any layer restricts a requested right. Grants remain per-layer. */
+int md_landlock_handles(const struct md_landlock_policy *,uint64_t access);
 /* Matching runs under the same namespace transaction as the operation. A
  * negative match is a lookup failure, not permission to skip that rule. */
 int md_landlock_check(const struct md_landlock_policy *,uint64_t,

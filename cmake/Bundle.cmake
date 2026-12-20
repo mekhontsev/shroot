@@ -28,6 +28,7 @@ if(SHROOT_BUILD_RUNTIME)
 endif()
 
 set(CPACK_GENERATOR TGZ CACHE STRING "CPack generators for the native bundle")
+list(APPEND CPACK_PRE_BUILD_SCRIPTS "${CMAKE_CURRENT_LIST_DIR}/PackageDirectories.cmake")
 if(SHROOT_TERMUX_PACKAGE AND (NOT ANDROID OR NOT SHROOT_BUILD_RUNTIME OR SHROOT_BUILD_TESTS))
     message(FATAL_ERROR "The Termux package needs a production Android ARM64 runtime build")
 endif()

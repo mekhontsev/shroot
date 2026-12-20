@@ -80,9 +80,14 @@ static unsigned drain(int fd) {
     for (;;) {
         ssize_t n = read(fd, bytes, sizeof(bytes));
         if (n < 0 && errno == EAGAIN) return count;
-        assert(n > 0);
+        assert(n > 0 && (size_t)n <= sizeof(bytes));
         for (size_t at = 0; at < (size_t)n;) {
-            struct inotify_event e; memcpy(&e, bytes + at, sizeof(e));
+            struct inotify_event e;
+            size_t remaining = (size_t)n - at;
+            assert(remaining >= sizeof(e));
+            memcpy(&e, bytes + at, sizeof(e));
+            assert(e.len <= remaining - sizeof(e));
+            assert(!e.len || !bytes[at + sizeof(e) + e.len - 1]);
             assert(!(e.mask & IN_Q_OVERFLOW));
             at += sizeof(e) + e.len; count++;
         }
@@ -132,8 +137,9 @@ int main(int argc, char **argv) {
             for (;;) {
                 /* EVENT_WAIT: data or parent completion; outer process deadline cancels hangs. */
                 assert(poll(fds, 2, -1) > 0);
+                assert(!(fds[0].revents & ~POLLIN) && !(fds[1].revents & ~POLLHUP));
                 events += drain(fd);
-                if (fds[1].revents) break;
+                if (fds[1].revents & POLLHUP) break;
             }
             if (!strcmp(argv[1], "metadata")) assert(events > 0);
             printf("MD_WATCH events=%u mode=external\n", events); fflush(stdout);

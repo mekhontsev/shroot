@@ -291,7 +291,7 @@ print('PASS gdb-jit')
 
 def commands(*, proot=False):
     cases = [(name, [TARGET, name]) for name in ('attach', 'seize', 'trace-exit', 'syscall', 'syscall-edit-close', 'exec', 'syscall-exec', 'syscall-signal', 'credential-transition', 'mixed', 'wait-signal',
-                                               'syscall-info', 'seccomp-trace', 'syscall-emulation', 'seccomp-interrupt',
+                                               'syscall-info', 'seccomp-trace', 'syscall-emulation', 'seccomp-interrupt', 'signal-wait-interrupt',
                                                'pidfd-copy', 'proc-fd', 'service-gates', 'pending-peek',
                                                'kill-stopped', 'owner-exit', 'exitkill', 'thread-exec', 'syscall-thread-exec', 'clone-untraced', 'shared-files-debugger', 'self-dump-threads', 'self-dump-io', 'perf-event')]
     cases += [('filtered-' + name, [TARGET, 'filtered-' + name])
@@ -358,7 +358,10 @@ def debugger_sources():
     # Keep quoted includes relative to the C file in both guest workspaces.
     root = Path(__file__).resolve().parents[1]
     return {name: (root / name).read_text() for name in (
-        DEBUGGER_SOURCE, 'tests/trace_stop_diagnostic.h', 'src/process_owner.h', 'src/signal_abi.h')}
+        DEBUGGER_SOURCE, 'tests/test_seized_child.h', 'tests/test_watch_record.h',
+        'tests/test_wait_signal.h',
+        'tests/trace_stop_diagnostic.h',
+        'src/process_owner.h', 'src/signal_abi.h')}
 
 
 def compile_debugger(directory):
@@ -449,9 +452,8 @@ def main():
                         child = (['unshare', '--mount', '--pid', '--fork', '--mount-proc']
                                  if args.pid_namespace else []) + argv
                         if args.pid_namespace:
-                            command = [suite.runner, *suite.entry_options, *options, '--store', args.instance,
-                                       '--user', '0:0', '--', '/bin/sh', '-c', 'exec "$@"',
-                                       'debugger-test', *child]
+                            command = suite.guest(args.instance, *options, '--user', '0:0',
+                                                  '--', '/bin/sh', '-c', 'exec "$@"', 'debugger-test', *child)
                         else:
                             command = suite.run(args.instance, *options, *(['--user', '0:0']
                                 if name == 'credential-transition' else []), '--', *argv)

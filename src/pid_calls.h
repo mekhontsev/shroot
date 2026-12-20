@@ -31,5 +31,4 @@ long md_pidfd_signal(const unsigned long *);
 long md_pidfd_copy_begin(const unsigned long *,void **);
 long md_pidfd_namespace(const unsigned long *);
 long md_setns(const unsigned long *);
-long md_pid_terminal(const unsigned long *);
 #endif

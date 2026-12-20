@@ -130,10 +130,11 @@ int md_watch_broker_submit(struct md_watch_broker *b, struct md_inode_store *s, 
         return reply(listener, q->id, result, 0);
     }
     int vectored = q->data.nr == SYS_readv;
-    if (vectored && q->data.args[2] > MD_WATCH_IOV_MAX) {
-        close(reader); return reply(listener, q->id, -EINVAL, 0);
+    int count = vectored ? md_iov_syscall_count(q->data.args[2]) : 1;
+    if (count <= 0) {
+        close(reader); return reply(listener, q->id, count, 0);
     }
-    struct watch_read *r = acquire(b, vectored ? (int)q->data.args[2] : 1);
+    struct watch_read *r = acquire(b, count);
     if (!r) { close(reader); return reply(listener, q->id, -ENOMEM, 0); }
     r->reader = reader; r->listener = listener; r->id = q->id;
     r->pid = q->pid; r->vectored = vectored;
@@ -151,7 +152,7 @@ int md_watch_broker_submit(struct md_watch_broker *b, struct md_inode_store *s, 
                 error = copied < 0 && (errno == EPERM || errno == EACCES) ? -EACCES : -EFAULT;
         }
         if (!error) {
-            ssize_t total = md_watch_iov_size(r->vectors, r->vector_count);
+            ssize_t total = md_iov_size(r->vectors, r->vector_count);
             if (total < 0) error = (int)total;
             else if (!total) r->vector = r->vector_count;
         }

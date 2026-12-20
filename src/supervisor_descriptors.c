@@ -65,6 +65,7 @@
 #include "supervisor_internal.h"
 #include "supervisor_io.h"
 #include "supervisor_proc.h"
+#include "supervisor_seccomp.h"
 #include "supervisor_signals.h"
 #include "supervisor_task.h"
 #include "sysv_shm.h"
@@ -129,6 +130,22 @@ int fd_copy_ordered(struct thread *t,const struct md_fd_order *turn,int number) 
     return fd_capture_result(t,source,fd);
 }
 
+int fd_publish_slot(struct thread *t,const struct user_pt_regs *regs,int source,unsigned flags,
+        md_task_helper_complete callback,void *context) {
+    struct md_interception_buffer scratch={0};
+    int error=task_observe_exit(t);
+    if (!error) error=md_buffers_take(md_memory_buffers(t->memory),&scratch);
+    if (!error) {
+        struct md_task_helper_request request={.kind=MD_TASK_HELPER_PUBLISH,
+            .publication_fd=source,.flags=flags&O_CLOEXEC};
+        error=md_task_helper_begin(helpers,t->pid,t->tgid,regs,&abi,
+            t->memory,&scratch,&request,callback,context);
+    }
+    CHECK(!md_buffer_release(&scratch));
+    if (!error) t->kernel_stopped=0;
+    return error;
+}
+
 int fd_capture_ordered(struct thread *t,const struct md_fd_order *turn,const int *numbers,
         unsigned count,struct md_received_fds **out) {
     struct thread *source;
@@ -186,7 +203,13 @@ static int foreign_duplicate_ready(struct thread *t) {
 }
 
 void fd_return(struct thread *t,struct user_pt_regs *regs,long result) {
-    if (t->entry.control && t->entry.execution) control_return(t,NULL,result,0);
+    if (t->phase==GUEST_NOTIFICATION) {
+        struct guest_notification *n=t->seccomp.notification;
+        CHECK(n && n->continuation==NOTIFY_FD);
+        enum md_task_call_boundary boundary=n->call.boundary;
+        guest_notification_discard(t); t->phase=IDLE;
+        return_task_value(t,regs,result,boundary);
+    } else if (t->entry.control && t->entry.execution) control_return(t,NULL,result,0);
     else return_value(t,regs,result);
 }
 
@@ -295,7 +318,7 @@ static void pair_retire_next(struct thread *t,long result) {
 
 void fd_discard(struct thread *t) {
     copy_discard(t);
-    t->descriptors.marked_read=0;
+    t->descriptors.flag_query=0;
     md_fd_attempt_terminal(&t->descriptors.attempt,-1);
     /* No setter was admitted until its entire journal was reserved.
      * A terminal event supersedes any missing setter or rollback receipt. */
@@ -423,6 +446,13 @@ void fd_finish(struct thread *t, long result) {
     if (t->descriptors.fs_order.fs) CHECK(!md_fs_order_complete(&t->descriptors.fs_order));
     if (t->descriptors.job==MD_FD_DUPLICATE_BEGIN)
         t->descriptors.duplicate_result=nr==SYS_close || result<0 ? -1 : (int)result;
+    else if (t->descriptors.capture && result>=0 && (int)t->descriptors.call.args[4]==MD_FS_BUFFER_SOURCE
+            && (t->fs.open.source_parent || t->fs.open.selectors
+                || ((t->fs.open.flags&O_APPEND) && !(t->descriptors.call.args[2]&O_APPEND)))) {
+        /* Verify a named pin or restore deferred append before the installed
+         * number can be replaced. Ordinary O_PATH captures finish here. */
+        CHECK(!md_fd_activation_take(&t->fs.activation,&t->descriptors.order,(int)result));
+    }
     else if (!flag_turn(t)) CHECK(!md_fd_order_complete(&t->descriptors.order));
     t->descriptors.running=0; t->descriptors.cwd=0; t->descriptors.capture=0;
     fd_image_release(t);
@@ -446,9 +476,8 @@ void mount_copy_complete(struct md_mount_copy_request *request, int actor, int e
 static int resources_unshare_prepare(struct thread *t,unsigned long flags) {
     int error=md_resources_unshare_prepare(&t->resources,flags,&t->identity,&t->resource_change);
     if (error==-ENOSPC && (flags&CLONE_NEWUSER) && md_task_registry_has_retired(tasks)) {
-        /* A native wait may reap after the exit-time collection. Retry only
-         * on quota pressure, preserving in-flight PID translation owners. */
-        pid_collection_pending=1; pid_collect();
+        /* An unrelated in-flight wait can postpone normal PID collection. */
+        md_task_registry_collect_limits(tasks,pid_gone);
         error=md_resources_unshare_prepare(&t->resources,flags,&t->identity,&t->resource_change);
     }
     return error;
@@ -561,14 +590,6 @@ void fd_start(struct thread *t) {
         CHECK(!md_fd_order_complete(&t->descriptors.order)); t->descriptors.job=0;
         control_return(t,r,error,0); return;
     }
-    if (t->descriptors.job==MD_FD_DUPLICATE_BEGIN && !t->descriptors.foreign) {
-        int error=md_fd_origins_validate(&t->descriptors.order,t->descriptors.request.args[0]);
-        if (error) {
-            CHECK(!md_fd_order_complete(&t->descriptors.order)); t->descriptors.job=0;
-            control_return(t,r,error,0);
-            return;
-        }
-    }
     if ((!t->descriptors.job || t->descriptors.job==MD_FD_DUPLICATE_BEGIN || range_turn(t))
             && !fd_loans_ready(t)) return;
     int needs_fs=t->descriptors.job==MD_FD_INPUT ? (int)t->descriptors.request.args[1]==AT_FDCWD || (int)t->descriptors.request.args[2]==AT_FDCWD
@@ -650,13 +671,14 @@ static void fd_native_start(struct thread *t) {
     struct user_pt_regs *r=&t->descriptors.registers;
     const struct seccomp_data *call=&t->descriptors.call;
     if (call->nr==SYS_fcntl && (unsigned)call->args[1]==F_GETFD
-            && !t->descriptors.job && t->phase==IDLE && abi.range_fallback) {
+            && !t->descriptors.job && (t->phase==IDLE || t->phase==GUEST_NOTIFICATION) && abi.range_fallback) {
         unsigned plan=md_fd_mark_read(&t->descriptors.order,(int)call->args[0]);
         if (plan) {
             /* The reader borrows this turn through its actual F_GETFD and
              * any bitmap observations. No gap for a close or a restart. */
             t->descriptors.job=MD_FD_USE;
-            t->descriptors.marked_read=plan;
+            t->descriptors.flag_query=plan;
+            if (t->phase==GUEST_NOTIFICATION) { guest_notification_discard(t); t->phase=IDLE; }
             execution_begin(t,call,r,"pending-fd-flags");
             return;
         }
@@ -823,7 +845,8 @@ static void fd_native_start(struct thread *t) {
      * admission, immediately before kernel clone copies it into the child. */
     if (t->process_op.clone_prepared && !restore_mask(t)) return;
     t->descriptors.running=1;
-    if (t->entry.control) {
+    if (t->phase==GUEST_NOTIFICATION) guest_notification_continue_native(t);
+    else if (t->entry.control) {
         uint64_t args[6]; memcpy(args,call->args,sizeof(args));
         entry_effect(t,call->nr,args,fd_entry_complete);
     } else resume(t->pid,0);
@@ -863,7 +886,8 @@ static int image_order_required(const struct thread *t,long nr) {
 
 void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *r,unsigned operation) {
     long nr=call->nr;
-    if (nr==SYS_fcntl && (unsigned)call->args[1]==F_GETFD && md_fd_flags_direct(t->resources.files,(int)call->args[0])) {
+    if (nr==SYS_fcntl && (unsigned)call->args[1]==F_GETFD && t->phase!=GUEST_NOTIFICATION
+            && md_fd_flags_direct(t->resources.files,(int)call->args[0])) {
         native_continue(t); return;
     }
     if (nr==SYS_close_range && t->ready && t->entered && t->phase==IDLE && !t->descriptors.job
@@ -883,6 +907,22 @@ void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user
             || (nr==SYS_close_range && (call->args[2]&CLOSE_RANGE_UNSHARE)))
             && entry_context(t,md_clone_call(nr) ? MD_CONTEXT_BIRTH
                 : nr==SYS_execve || nr==SYS_execveat ? MD_CONTEXT_EXEC : MD_CONTEXT_NAMESPACE)) return;
+    if (t->fs.result_active && t->fs.open.selectors && nr==SYS_close && call->instruction_pointer==RAW_GATE)
+        buffer_result_take(t,NULL);
+    if (t->fs.activation.files.table) {
+        /* The adapter can undo only the actual installation. Reuse its
+         * turn through the normal close effect, including provider cleanup. */
+        if (operation!=MD_INTERCEPT_FD || nr!=SYS_close || call->instruction_pointer!=RAW_GATE
+                || (int)call->args[0]!=t->fs.activation.number || t->descriptors.running
+                || t->descriptors.job || t->descriptors.order.table) {
+            struct user_pt_regs rejected;
+            if (r) rejected=*r;
+            fd_return(t,r ? &rejected : NULL,-EPERM); return;
+        }
+        CHECK(!md_fd_order_move(&t->fs.activation.files,&t->descriptors.order));
+        descriptor_retain(t,call,r);
+        fd_native_start(t); return;
+    }
     if (flag_turn(t)) {
         /* The mark and its rollback are one mutation relative to fork,
          * exec and slot replacements. Observe each real F_SETFD result
@@ -1108,8 +1148,8 @@ int fd_native_io(struct thread *t,const struct ptrace_syscall_info *info) {
 
 static void fd_control_needs_stop(struct thread *t) {
     struct md_entry_channel *channel=t->entry.control;
-    CHECK(channel && !t->entry.admission && !t->entry.effect);
-    t->entry.control=NULL;
+    CHECK(channel && !entry_pending(t) && !t->entry.effect);
+    t->entry.control=NULL; t->entry.origin=ENTRY_ORDINARY;
     md_broker_entry_reply(broker,channel,MD_ENTRY_DECLINED,0);
 }
 
@@ -1122,26 +1162,21 @@ static int fd_observe_exit(struct thread *t,struct user_pt_regs *r) {
 }
 
 void fd_control(struct thread *t,const struct supervisor_control_request *control,struct user_pt_regs *r) {
+    if (t->entry.stop.resume) {
+        entry_resume_control(t,control,r,&t->descriptors.request); return;
+    }
     unsigned operation=(unsigned)control->command;
     uint64_t id=control->args[0];
     long result=0;
-    uintptr_t extra=control->args[0];
-    if (operation==MD_FD_KIND || operation==MD_FD_SELECTORS) {
+    if (operation==MD_FD_KIND) {
         if (t->phase!=DISPATCHING || id || (long)control->args[1]<INT_MIN
                 || (long)control->args[1]>INT_MAX || control->args[2]) result=-EINVAL;
         else {
-            if (operation==MD_FD_SELECTORS) {
-                struct md_fd_observation view;
-                result=md_fd_origins_observe(t->resources.files,(int)control->args[1],&view);
-                extra=result ? 0 : view.generation;
-                if (!result) result=view.selectors;
-            } else {
-                struct md_fd_object *object=md_fd_origins_object(t->resources.files,(int)control->args[1],NULL);
-                struct md_proc_file *file=md_proc_file_from_object(object);
-                result=md_proc_file_filesystem_paths(file) ? MD_DESCRIPTOR_FILESYSTEM
-                    : file ? md_proc_file_kind(file)+1 : md_descriptor_inode_is(object) ? MD_DESCRIPTOR_ANONYMOUS : 0;
-                md_fd_object_release(object);
-            }
+            struct md_fd_object *object=md_fd_origins_object(t->resources.files,(int)control->args[1],NULL);
+            struct md_proc_file *file=md_proc_file_from_object(object);
+            result=md_proc_file_filesystem_paths(file) ? MD_DESCRIPTOR_FILESYSTEM
+                : file ? md_proc_file_kind(file)+1 : md_descriptor_inode_is(object) ? MD_DESCRIPTOR_ANONYMOUS : 0;
+            md_fd_object_release(object);
         }
     } else if (operation==MD_FD_MARK_PENDING) {
         const struct seccomp_data *range=&t->execution.request;
@@ -1187,7 +1222,7 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
         long nr=t->execution.request.nr;
         unsigned command=(unsigned)t->execution.request.args[1];
         int duplicate=nr==SYS_pidfd_getfd || md_descriptor_duplicate_call(nr,command);
-        if (t->phase!=DISPATCHING || !duplicate || (nr==SYS_pidfd_getfd ? id || !t->descriptors.foreign : !id)
+        if (t->phase!=DISPATCHING || !duplicate || id || (nr==SYS_pidfd_getfd && !t->descriptors.foreign)
                 || control->args[1] || control->args[2]
                 || t->descriptors.order.table || t->descriptors.running || t->descriptors.job) result=-EINVAL;
         else {
@@ -1239,6 +1274,8 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
                     || md_fd_order_state(turn)!=MD_RESOURCE_ORDER_RUNNING))) result=-EINVAL;
         else if (allocating && md_fd_origins_exclusive(turn)) result=0;
         else {
+            if (operation==MD_FD_SELECTOR_INSTALL && t->fs.result_active)
+                buffer_result_take(t,NULL);
             result=selector_has(t,(unsigned)id,(int)control->args[1]);
             if (operation!=MD_FD_SELECTOR_QUERY && result>=0) {
                 if (result) result=0;
@@ -1308,13 +1345,14 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
             CHECK(!md_fd_order_complete(&t->descriptors.order)); t->descriptors.job=0;
         }
     } else if (operation==MD_FD_RELEASE) {
-        if (id || control->args[1]>(unsigned)(range_turn(t) || t->descriptors.marked_read>1) || control->args[2]
+        int marked=t->descriptors.flag_query>1 && (unsigned)t->execution.request.args[1]==F_GETFD;
+        if (id || control->args[1]>(unsigned)(range_turn(t) || marked) || control->args[2]
                 || (t->descriptors.job!=MD_FD_USE && t->descriptors.job!=MD_FD_ATTEMPT_END)
                 || md_fd_order_state(&t->descriptors.order)!=MD_RESOURCE_ORDER_RUNNING) result=-EINVAL;
         else {
-            if (t->descriptors.marked_read && control->args[1])
+            if (marked && control->args[1])
                 md_fd_mark_replaced(&t->descriptors.order,(int)t->execution.request.args[0]);
-            t->descriptors.marked_read=0;
+            t->descriptors.flag_query=0;
             if (t->descriptors.journal)
                 md_fd_journal_finish(&t->descriptors.order,&t->descriptors.journal,
                     control->args[1] ? MD_FD_ROLLED_BACK : MD_FD_APPLIED);
@@ -1339,7 +1377,7 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
     if (r) r->regs[0]=result;
     if (operation==MD_FD_DUPLICATE_END && !result
             && (t->entry.control ? close_entry_begin(t,0,0,close_control_reply) : close_begin(t,r,0))) return;
-    control_return(t,r,result,extra);
+    control_return(t,r,result,id);
 }
 
 void close_detach(struct thread *t) {
@@ -1481,7 +1519,7 @@ void close_progress(struct thread *t) {
     }
     t->close.done=1;
     if (t->close.complete) {
-        if (t->entry.wait.complete) entry_wait_complete(t,0);
+        if (t->entry.wait_complete) entry_wait_complete(t,0);
         else close_entry_ready(t,0);
         return;
     }
@@ -1578,9 +1616,16 @@ static void control_capture_step(struct thread *t,unsigned command,long value) {
     int error=md_buffer_span(&t->fs.buffer,&span);
     if (!error) error=!md_control_ioctl_available(file) ? -ENOTTY
         : file.ops->ioctl_spec(file.context,(unsigned)t->execution.request.args[1],&spec);
-    if (!error && (md_control_ioctl_size(&spec)<0 || !(spec.direction&MD_CONTROL_FD)
-            || md_control_ioctl_capture_offset(&spec)+sizeof(struct md_fd_capture_frame)>span.size)) error=-EINVAL;
-    struct md_fd_capture_frame *frame=error ? NULL : (void *)((char *)span.data+md_control_ioctl_capture_offset(&spec));
+    struct md_fd_capture_frame *frame=NULL;
+    if (!error) {
+        long bytes=md_control_ioctl_size(&spec);
+        if (bytes<0 || !(spec.direction&MD_CONTROL_FD)) error=-EINVAL;
+        else {
+            size_t offset=md_control_ioctl_capture_offset((size_t)bytes);
+            if (offset+sizeof(*frame)>span.size) error=-EINVAL;
+            else frame=(void *)((char *)span.data+offset);
+        }
+    }
     if (!error && command==MD_BUFFER_CONTROL_CAPTURE) {
         memcpy(&t->control.input_number,(char *)span.data+spec.descriptor,sizeof(int));
         t->control.origin=md_fd_origins_object(t->resources.files,t->control.input_number,NULL);
@@ -1595,7 +1640,7 @@ static void control_capture_step(struct thread *t,unsigned command,long value) {
         }
         if (!error && command==MD_BUFFER_CONTROL_CAPTURE_OBSERVED)
             error=md_fd_capture_observed(&t->control.capture,t->resources.files,frame);
-        if (!error) error=md_fd_capture_progress(&t->control.capture,t->resources.files,t->tgid,1,frame);
+        if (!error) error=md_fd_capture_progress(&t->control.capture,t->resources.files,t->tgid,1,MD_FD_CAPTURE_EXACT,frame);
         if (error>0) { buffer_reply(t,error); return; }
         if (!error) {
             t->control.input=md_fd_capture_take(&t->control.capture);
@@ -1612,13 +1657,20 @@ void buffer_descriptor_start(struct thread *t) {
     if (t->fs.descriptor_operation==MD_BUFFER_CONTROL_CAPTURE) {
         control_capture_step(t,MD_BUFFER_CONTROL_CAPTURE,0); return;
     }
+    if (t->fs.descriptor_operation==MD_FS_BUFFER_EXEC_RETAIN) {
+        t->fs.descriptor_operation=0;
+        int error=exec_images_retain(t);
+        if (error==MD_OPERATION_PENDING) return;
+        CHECK(!md_fd_order_complete(&t->fs.descriptor_order));
+        buffer_reply(t,error); return;
+    }
     int network=t->fs.descriptor_operation==MD_BUFFER_NETWORK_CALL;
     int fd=network ? (int)t->execution.request.args[0] : (int)t->fs.descriptor_argument;
     struct md_fd_object *object=md_fd_origins_object(t->resources.files,fd,NULL);
     struct md_buffer_span span;
     long result=md_buffer_span(&t->fs.buffer,&span),nr=t->execution.request.nr;
     if (!result && network) {
-        unsigned long args[6]; for (unsigned i=0;i<6;++i) args[i]=t->execution.request.args[i];
+        unsigned long args[6]; domain_network_arguments(&t->execution.request,args);
         struct md_network_target resolver={.context=t,.resolve=network_namespace_capture};
         struct md_network_request *request=span.data;
         int sending=nr==SYS_sendto || nr==SYS_sendmsg;
@@ -1660,8 +1712,8 @@ void buffer_descriptor_begin(struct thread *t,const struct supervisor_control_re
     int error=md_fd_order_begin(t->resources.files,&t->fs.descriptor_order,fd_wakeup);
     if (error<0) { t->fs.descriptor_operation=0; buffer_reply(t,error); return; }
     /* EVENT_WAIT: preceding close/dup publication, cancelled on task death.
-     * Only nonblocking typed operations and retained namespace-FD lookup run
-     * under this turn; it ends before the adapter copies the result to userspace. */
+     * A private export takes this turn until the source slots are captured.
+     * All turns end before the adapter copies the result to userspace. */
     buffer_descriptor_start(t);
 }
 
@@ -1816,9 +1868,10 @@ static void pidfd_export_complete(struct thread *t,struct md_task_helper_result 
     struct foreign_duplicate *copy=t->descriptors.foreign;
     int error=(int)result.value;
     if (!error && !copy) error=-EPROTO;
+    int fd;
+    if (!error) error=md_received_fds_take_raw(result.received,&fd,1);
     if (!error) {
-        struct md_fs_buffer_open opened={.fd=result.received->fds[0],.flags=O_CLOEXEC,.object=copy->object};
-        result.received->count=0;
+        struct md_fs_buffer_open opened={.fd=fd,.flags=O_CLOEXEC,.object=copy->object};
         copy->object=NULL;
         error=buffer_stage_rights(t,opened);
     }
@@ -1930,7 +1983,8 @@ static void pidfd_capture_step(struct thread *t,unsigned command,long value) {
     }
     if (!error && command==MD_BUFFER_PIDFD_OBSERVED)
         error=md_fd_capture_observed(&t->descriptors.pidfd_capture,t->resources.files,&frame->capture);
-    if (!error) error=md_fd_capture_progress(&t->descriptors.pidfd_capture,t->resources.files,t->tgid,1,&frame->capture);
+    if (!error) error=md_fd_capture_progress(&t->descriptors.pidfd_capture,t->resources.files,t->tgid,
+        1,MD_FD_CAPTURE_EXACT,&frame->capture);
     if (error>0) { buffer_reply(t,error); return; }
     struct md_received_fds *captured=error ? NULL : md_fd_capture_take(&t->descriptors.pidfd_capture);
     md_fd_capture_cancel(&t->descriptors.pidfd_capture);
@@ -1969,14 +2023,6 @@ static void pidfd_begin(struct thread *t) {
         return;
     }
     pidfd_capture_step(t,MD_BUFFER_PIDFD_READY,0);
-}
-
-int network_descriptor_call(long nr) {
-    return nr==SYS_bind || nr==SYS_connect || nr==SYS_listen || nr==SYS_accept || nr==SYS_accept4
-        || nr==SYS_setsockopt || nr==SYS_getsockopt || nr==SYS_getsockname || nr==SYS_getpeername
-        || nr==SYS_ioctl || nr==SYS_read || nr==SYS_readv || nr==SYS_write || nr==SYS_writev
-        || nr==SYS_sendto || nr==SYS_sendmsg || nr==SYS_sendmmsg
-        || nr==SYS_recvfrom || nr==SYS_recvmsg || nr==SYS_recvmmsg;
 }
 
 int descriptor_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r, unsigned long cookie) {

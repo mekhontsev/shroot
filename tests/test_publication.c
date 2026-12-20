@@ -303,6 +303,31 @@ static void conflicts(const char *path) {
     close(fd); close(directory); md_inode_store_close(s);
     puts("PASS conflicting identity blocks admission without replacing either file");
 }
+struct moved_conflict { int objects; char name[33]; };
+static void replace_moved(enum md_inode_checkpoint point,void *context) {
+    if (point!=MD_PUBLICATION_MOVED) return;
+    struct moved_conflict *c=context;
+    assert(!renameat(c->objects,c->name,c->objects,"saved"));
+    int fd=openat(c->objects,c->name,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    assert(fd>=0 && write(fd,"foreign",7)==7);
+    assert(!mdi_native_metadata(fd,41,42,0640,true) && !close(fd));
+}
+static void moved_conflict(const char *path) {
+    struct md_inode_store *s;
+    int directory,fd=setup(path,&s,&directory);
+    struct moved_conflict c={.objects=s->objects};
+    assert(!md_inode_object_id(s,fd,c.name));
+    md_inode_observe(s,replace_moved,&c);
+    int result=promote(s,directory,fd);
+    md_inode_observe(s,NULL,NULL);
+    assert(result==-EIO && mdi_publication_pending(s));
+    int other=openat(s->objects,c.name,O_RDONLY|O_CLOEXEC);
+    char data[8];
+    assert(other>=0 && read(other,data,sizeof(data))==7 && !memcmp(data,"foreign",7));
+    assert(!close(other) && !renameat(s->objects,"saved",s->objects,c.name));
+    check(s,fd);
+    close(fd); close(directory); md_inode_store_close(s);
+}
 static void hot_path(const char *path) {
     struct md_inode_store *s;
     assert(!md_inode_store_open(path,1,&s));
@@ -466,6 +491,7 @@ int main(int argc,char **argv) {
         snprintf(path,sizeof(path),"%s/error-%d",argv[1],i); errors(path,i);
     }
     snprintf(path,sizeof(path),"%s/conflict",argv[1]); conflicts(path);
+    snprintf(path,sizeof(path),"%s/replaced",argv[1]); moved_conflict(path);
     snprintf(path,sizeof(path),"%s/recovery",argv[1]); recovery_killed(path);
     snprintf(path,sizeof(path),"%s/hot",argv[1]); hot_path(path);
     snprintf(path,sizeof(path),"%s/admission",argv[1]); admission(path);

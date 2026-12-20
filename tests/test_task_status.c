@@ -9,13 +9,18 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-static int source,interrupt_open,reads;
+static int source,interrupt_open,reads,status_error,stat_error,stat_opens;
 static long fragment;
 long __real_md_raw(long,long,long,long,long,long,long);
 long __wrap_md_raw(long nr,long a,long b,long c,long d,long e,long f) {
     if (nr==SYS_openat) {
         assert(!strncmp((const char *)b,"/proc/42/",9));
         if (interrupt_open) { interrupt_open=0; return -EINTR; }
+        if (!strcmp((const char *)b+9,"status") && status_error) return -status_error;
+        if (!strcmp((const char *)b+9,"stat")) {
+            ++stat_opens;
+            if (stat_error) return -stat_error;
+        }
         int fd=fcntl(source,F_DUPFD_CLOEXEC,3);
         assert(fd>=0);
         return fd;
@@ -37,8 +42,14 @@ int main(void) {
     interrupt_open=1;
     assert(md_task_fd_capacity(42)==1073741824);
     assert(reads==1 && md_task_parent(42)==123);
+    assert(!md_task_fd_headroom(42,1073741824));
+    assert(md_task_fd_headroom(42,1073741825));
+    assert(!md_task_fd_headroom(42,64));
     snapshot("FDSize:\t2147483648\n");
     assert(md_task_fd_capacity(42)==-EIO);
+    assert(!md_task_fd_headroom(42,RLIM_INFINITY));
+    snapshot("FDSize:\t0\n");
+    assert(!md_task_fd_headroom(42,64));
     snapshot("FDSize:\t123");
     assert(md_task_fd_capacity(42)==-EIO);
     char status[9300]="Groups:\t";
@@ -55,6 +66,37 @@ int main(void) {
     snapshot("SigCgt:\t1\nSigIgn:\twrong\n");
     uint64_t caught=5,ignored=6;
     assert(md_task_signal_dispositions(42,&caught,&ignored)==-EIO && caught==5 && ignored==6);
+    const uint64_t low=UINT64_C(1)<<30,high=UINT64_C(1)<<63;
+    snapshot("Name:\tState: S\nState:\tt (tracing stop)\nSigPnd:\t0\n");
+    assert(!md_task_sleep_unless_pending(42,low));
+    snapshot("State:\tRunning\n");
+    assert(md_task_sleep_unless_pending(42,low)==-EIO);
+    snapshot("State:\t\n");
+    assert(md_task_sleep_unless_pending(42,low)==-EIO);
+    snapshot("State:\tS (sleeping)\nSigPnd:\tbad-mask\n");
+    assert(md_task_sleep_unless_pending(42,low)==-EIO);
+    snapshot("State:\tS (sleeping)\nShdPnd:\t0\n");
+    assert(md_task_sleep_unless_pending(42,high)==-ENOTSUP);
+    snapshot("State:\tD (disk sleep)\nSigPnd:\t8000000040000000\n");
+    assert(!md_task_sleep_unless_pending(42,low) && !md_task_sleep_unless_pending(42,high));
+    assert(md_task_sleep_unless_pending(42,1)==1);
+    snapshot("State:\tS (sleeping)\nSigPnd:\t0\nShdPnd:\t1\n");
+    assert(md_task_sleep_unless_pending(42,1)==1 && !stat_opens);
+    char stat[256]="42 (name) with\nparens) S";
+    for (unsigned field=4;field<31;++field) strcat(stat," 0");
+    strcat(stat," 1073741824 0\n");
+    snapshot(stat);
+    status_error=EACCES;
+    assert(!md_task_fd_headroom(42,RLIM_INFINITY));
+    assert(!md_task_sleep_unless_pending(42,low));
+    assert(md_task_sleep_unless_pending(42,1)==1 && stat_opens==2);
+    assert(md_task_sleep_unless_pending(42,high)==-EACCES && stat_opens==2);
+    stat_error=EPERM;
+    assert(md_task_sleep_unless_pending(42,low)==-EPERM);
+    stat_error=0;
+    snapshot("42 (name) S 0 0\n");
+    assert(md_task_sleep_unless_pending(42,low)==-EIO);
+    status_error=0;
     snapshot("Umask:\t0027\n");
     assert(md_task_umask_fd(source)==0027);
     snapshot("Max open files            512                  unlimited            files\n");

@@ -16,11 +16,37 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 
+static void robust_routing(struct md_interception_routes *routes,struct md_interception_abi abi) {
+    /* A managed registration cannot rely on a host SIGSYS for set while
+     * answering get from the supervisor's record. Check without host policy
+     * enforcement, including a kernel that accepts both operations. */
+    for (unsigned managed=0;managed<2;++managed) {
+        abi.host_policy=managed;
+        assert(!md_interception_routes_init(routes,&abi));
+        const struct md_fd_selector_view empty={0};
+        const struct sock_fprog filter={routes->base.count,routes->base.code};
+        const int calls[]={SYS_set_robust_list,SYS_get_robust_list};
+        for (unsigned i=0;i<2;++i) {
+            struct seccomp_data call={.arch=AUDIT_ARCH_AARCH64,.nr=calls[i],
+                .instruction_pointer=0x4010000004};
+            uint32_t expected=managed || call.nr==SYS_get_robust_list
+                ? SECCOMP_RET_TRACE|MD_INTERCEPT_OBSERVE : SECCOMP_RET_ALLOW;
+            uint32_t result;
+            assert(!md_seccomp_program_eval(&filter,&call,&result) && result==expected);
+            assert(!md_interception_routes_eval(routes,&empty,0,&call,&result) && result==expected);
+            assert(!md_interception_routes_eval(routes,&empty,MD_ROUTE_PID,&call,&result));
+            assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_PROCESS));
+        }
+    }
+    puts("PASS robust routes: managed registration and query share an owner independently of host traps");
+}
+
 static void routing_contract(void) {
     static struct md_interception_routes routes;
     struct md_interception_abi abi={.raw_gate=0x2010000000,.watch_return=0x2010000010,
         .task_return=0x2010000020,.native_return=0x2010000030,.adapter_native_return=0x2010000040,.ready=0x2010000100,
         .buffer_admit=0x2010000200,.svc_return=0x2010000300,.host_policy=1,.filesystem_endpoint=1};
+    robust_routing(&routes,abi);
     assert(!md_interception_routes_init(&routes,&abi));
     const int checkpoints[]={SYS_gettid,SYS_getpid,SYS_getuid,SYS_geteuid,SYS_getgid,SYS_getegid,SYS_getppid};
     struct sock_fprog base={routes.base.count,routes.base.code};
@@ -221,6 +247,49 @@ static int pid_sensitive(const struct seccomp_data *d) {
     }
     return 0;
 }
+static void service_filters(void) {
+    /* Equal low words in different regions, a boundary crossing, and the
+     * normal compact PIE layout must all select only the exact sites. */
+    const uintptr_t sites[][4]={
+        {0x2010000010,0x2110000010,0x2210000010,0x2310000010},
+        {0x20fffffff0,0x2100000010,0x20fffffff8,0x2100000020},
+        {0x2010000010,0x2010000020,0x2010000030,0x2010000040}
+    };
+    unsigned split_pid=0,split_signal=0;
+    for (unsigned layout=0;layout<sizeof(sites)/sizeof(*sites);++layout) {
+        const uintptr_t *s=sites[layout];
+        struct md_interception_abi abi={.raw_gate=s[0],.task_return=s[1],.native_return=s[2],
+            .adapter_native_return=s[3],.host_policy=1};
+        struct md_pid_filter_program pid;
+        struct md_interception_program signals;
+        md_pid_filter_build(&abi,&pid);
+        md_signal_program_build(&abi,&signals);
+        struct sock_filter query[MD_SIGNAL_QUERY_INSTRUCTIONS+1];
+        unsigned count=md_signal_query_program(&abi,SECCOMP_RET_USER_NOTIF,query);
+        assert(count<=MD_SIGNAL_QUERY_INSTRUCTIONS);
+        query[count++]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+        for (unsigned i=0;i<4;++i) for (unsigned adjacent=0;adjacent<2;++adjacent) {
+            struct seccomp_data d={.nr=SYS_getpid,.instruction_pointer=s[i]+4*adjacent};
+            assert(evaluate_program(pid.code,pid.count,&d,NULL)==(adjacent ?
+                SECCOMP_RET_TRACE|MD_INTERCEPT_PROCESS : SECCOMP_RET_ALLOW));
+            d.nr=SYS_rt_sigprocmask;
+            assert(evaluate_program(query,count,&d,NULL)==(adjacent ? SECCOMP_RET_USER_NOTIF : SECCOMP_RET_ALLOW));
+            assert(evaluate_program(signals.code,signals.count,&d,NULL)==SECCOMP_RET_ALLOW);
+            for (unsigned half=0;half<2;++half) {
+                d.args[1]=UINT64_C(1)<<(32*half);
+                assert(evaluate_program(query,count,&d,NULL)==SECCOMP_RET_ALLOW);
+                assert(evaluate_program(signals.code,signals.count,&d,NULL)==(adjacent ?
+                    SECCOMP_RET_TRACE|MD_INTERCEPT_SIGNAL : SECCOMP_RET_ALLOW));
+            }
+            d.nr=SYS_gettid;
+            unsigned reads=0;
+            assert(evaluate_program(signals.code,signals.count,&d,&reads)==SECCOMP_RET_ALLOW && !reads);
+        }
+        printf("service filter layout %u: pid=%u signals=%u query=%u\n",layout,pid.count,signals.count,count-1);
+        if (!layout) { split_pid=pid.count; split_signal=signals.count; }
+        else assert(pid.count<split_pid && signals.count<split_signal);
+    }
+}
 static void pid_filter(void) {
     struct md_pid_filter_program p;
     const uintptr_t gate=UINT64_C(0x2012345678),task=UINT64_C(0x3012345698),native=UINT64_C(0x40123456a8);
@@ -260,6 +329,8 @@ static unsigned expected(unsigned kind,int fd,const struct seccomp_data *d) {
         }
     } else if (kind==MD_FD_SELECTOR_IOCTL) {
         selected=d->nr==SYS_ioctl && _IOC_DIR((unsigned)d->args[1])!=_IOC_NONE;
+    } else if (kind==MD_FD_SELECTOR_STATUS) {
+        selected=d->nr==SYS_fcntl && (unsigned)d->args[1]==F_GETFL;
     } else if (kind==MD_FD_SELECTOR_PROC) {
         if (d->nr==SYS_ioctl && ((unsigned)d->args[1]==FIOCLEX || (unsigned)d->args[1]==FIONCLEX))
             return SECCOMP_RET_ALLOW;
@@ -287,12 +358,13 @@ static unsigned expected(unsigned kind,int fd,const struct seccomp_data *d) {
     for (unsigned n=0;n<6;++n) if ((selected&(1u<<n))
             && (fd==-1 || (d->args[n]&MD_FD_SELECTOR_MASK)==((unsigned)fd&MD_FD_SELECTOR_MASK)))
         return SECCOMP_RET_TRACE|(kind==MD_FD_SELECTOR_WATCH ? MD_INTERCEPT_WATCH
-            : kind==MD_FD_SELECTOR_IOCTL ? MD_INTERCEPT_PROC
+            : kind==MD_FD_SELECTOR_IOCTL || kind==MD_FD_SELECTOR_STATUS ? MD_INTERCEPT_PROC
             : kind==MD_FD_SELECTOR_PROC ? (d->nr==SYS_sendto || d->nr==SYS_recvfrom
                 ? MD_INTERCEPT_DISPATCH : MD_INTERCEPT_PROC) : MD_INTERCEPT_READINESS);
     return SECCOMP_RET_ALLOW;
 }
 void test_fd_filter_program(void) {
+    service_filters();
     pid_filter();
     const struct sock_filter close_code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),

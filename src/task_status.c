@@ -158,22 +158,32 @@ long md_task_core_dumping(int tid) {
     long value=status_value(tid,"CoreDumping:");
     return value>1 ? -EIO : value;
 }
-int md_task_child_class(pid_t tid,pid_t *group,int *exit_signal) {
+enum { TASK_STAT_SIZE=2048 };
+static int task_stat(pid_t tid,char text[TASK_STAT_SIZE],const char **fields) {
     long fd=task_open(tid,"/stat");
     if (fd<0) return (int)fd;
     /* comm can contain spaces, newlines and parentheses. The final ')' precedes
      * field 3; pgrp and exit_signal are stable proc-stat fields 5 and 38. */
-    char text[2048];
     size_t size=0;
     long n=0;
-    while (size<sizeof(text)-1 && (n=read_at((int)fd,text+size,sizeof(text)-1-size,size))>0)
+    while (size<TASK_STAT_SIZE-1 && (n=read_at((int)fd,text+size,TASK_STAT_SIZE-1-size,size))>0)
         size+=(size_t)n;
     RAW1(close,fd);
     if (n<0) return (int)n;
     text[size]=0;
     while (size && text[size-1]!=')') --size;
-    if (!size) return -EIO;
-    const char *p=text+size;
+    if (!size || text[size]!=' ') return -EIO;
+    *fields=text+size+1;
+    return 0;
+}
+static const char *next_field(const char *p) {
+    while (*p && *p!=' ' && *p!='\n') ++p;
+    return spaces(p);
+}
+int md_task_child_class(pid_t tid,pid_t *group,int *exit_signal) {
+    char text[TASK_STAT_SIZE]; const char *p;
+    int error=task_stat(tid,text,&p);
+    if (error) return error;
     pid_t pgid=0;
     for (unsigned field=3;field<=38;++field) {
         while (*p==' ') ++p;
@@ -183,9 +193,60 @@ int md_task_child_class(pid_t tid,pid_t *group,int *exit_signal) {
             if (value<0 || (*p!=' ' && *p!='\n' && *p)) return -EIO;
             if (field==5) pgid=(pid_t)value;
             else { *group=pgid; *exit_signal=(int)value; }
-        } else while (*p && *p!=' ' && *p!='\n') ++p;
+        } else p=next_field(p);
     }
     return 0;
+}
+static int signal_mask(const char *p,uint64_t *out) {
+    uint64_t value=0; unsigned digits=0;
+    for (p=spaces(p);*p;++p) {
+        unsigned digit=*p>='0' && *p<='9' ? (unsigned)(*p-'0')
+            : *p>='a' && *p<='f' ? (unsigned)(*p-'a'+10) : 16;
+        if (digit>=16 || ++digits>16) return -EIO;
+        value=(value<<4)|digit;
+    }
+    if (!digits) return -EIO;
+    *out=value;
+    return 0;
+}
+static int sleep_snapshot(int fd,uint64_t mask) {
+    struct lines lines={0};
+    const char *p;
+    int r,sleeping=0;
+    while ((r=next_line(fd,&lines,&p))>0) {
+        if (md_prefix(p,"State:")) {
+            p=spaces(p+6);
+            if (!*p || (p[1] && p[1]!=' ' && p[1]!='\t')) return -EIO;
+            if (*p!='S' && *p!='D') return 0;
+            sleeping=1;
+        } else if (sleeping && md_prefix(p,"SigPnd:")) {
+            uint64_t pending;
+            int error=signal_mask(p+7,&pending);
+            return error ? error : !(pending&mask);
+        }
+    }
+    return r<0 ? r : -ENOTSUP;
+}
+int md_task_sleep_unless_pending(int tid,uint64_t mask) {
+    long fd=md_task_status_open(tid);
+    int result=(int)fd;
+    if (fd>=0) {
+        result=sleep_snapshot((int)fd,mask);
+        RAW1(close,fd);
+    }
+    /* stat field 31 reports only signals 1..31. Never use a truncated
+     * observation to claim that a real-time signal is absent. */
+    if (mask>INT32_MAX || (result!=-EPERM && result!=-EACCES && result!=-ENOENT && result!=-ENOTSUP))
+        return result;
+    char text[TASK_STAT_SIZE]; const char *p;
+    int error=task_stat(tid,text,&p);
+    if (error) return error;
+    if (!*p || p[1]!=' ') return -EIO;
+    if (*p!='S' && *p!='D') return 0;
+    for (unsigned field=3;field<31;++field) p=next_field(p);
+    long pending=unsigned_field(&p,10);
+    if (pending<0 || *p!=' ') return -EIO;
+    return !((uint64_t)pending&mask);
 }
 static int signal_masks(int fd,uint64_t *caught,uint64_t *ignored) {
     struct lines lines={0};
@@ -198,16 +259,8 @@ static int signal_masks(int fd,uint64_t *caught,uint64_t *ignored) {
         if (md_prefix(p,"SigCgt:")) index=0;
         else if (md_prefix(p,"SigIgn:")) index=1;
         else continue;
-        p=spaces(p+7);
-        uint64_t value=0; unsigned digits=0;
-        for (;*p;++p) {
-            unsigned digit=*p>='0' && *p<='9' ? (unsigned)(*p-'0')
-                : *p>='a' && *p<='f' ? (unsigned)(*p-'a'+10) : 16;
-            if (digit>=16 || ++digits>16) return -EIO;
-            value=(value<<4)|digit;
-        }
-        if (!digits) return -EIO;
-        masks[index]=value;
+        int error=signal_mask(p+7,&masks[index]);
+        if (error) return error;
         found|=1U<<index;
         if (found==3) { *caught=masks[0]; *ignored=masks[1]; return 0; }
     }

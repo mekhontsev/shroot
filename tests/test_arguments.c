@@ -22,11 +22,13 @@ static void image_auxv(const char *path,struct image_values expected) {
     int fd=open(path,O_RDONLY|O_CLOEXEC); assert(fd>=0);
     Elf64_auxv_t value;
     unsigned found=0;
-    while (read(fd,&value,sizeof(value))==sizeof(value) && value.a_type) {
-        if (value.a_type==AT_ENTRY) { assert(value.a_un.a_val==expected.entry); found|=1; }
-        if (value.a_type==AT_PHDR) { assert(value.a_un.a_val==expected.headers); found|=2; }
+    for (;;) {
+        assert(read(fd,&value,sizeof(value))==sizeof(value));
+        if (value.a_type==AT_NULL) break;
+        if (value.a_type==AT_ENTRY) { assert(!(found&1) && value.a_un.a_val==expected.entry); found|=1; }
+        if (value.a_type==AT_PHDR) { assert(!(found&2) && value.a_un.a_val==expected.headers); found|=2; }
     }
-    assert(found==3 && value.a_type==AT_NULL);
+    assert(found==3 && !read(fd,&value,1));
     assert(write(fd,"x",1)==-1 && errno==EBADF); close(fd);
     assert(open(path,O_WRONLY)==-1 && errno==EACCES);
     assert(open(path,O_RDONLY|O_TRUNC)==-1 && errno==EACCES);
@@ -66,23 +68,63 @@ static int mappings(void) {
     assert(!ferror(f)); fclose(f); return n;
 }
 static void payload(char *out,int i) { snprintf(out,32,"argument-%d",i); }
+static void check_payload(char **args,int count) {
+    for (int i=0;i<count;++i) {
+        char text[32]; payload(text,i);
+        assert(!strcmp(args[i],text));
+    }
+}
+
+static void check_batch(void) {
+    DIR *dir=opendir(".");
+    assert(dir && md_test_directory_exact(dir,(const char *[]){".","..",NULL}));
+    assert(!closedir(dir));
+    dir=opendir("../early");
+    assert(dir);
+    unsigned char seen[4096]={0};
+    unsigned count=0;
+    for (struct dirent *entry;(entry=md_test_directory_next(dir));) {
+        if (!strcmp(entry->d_name,".") || !strcmp(entry->d_name,"..")) continue;
+        unsigned i;
+        assert(sscanf(entry->d_name,"file-%u",&i)==1 && i<sizeof(seen) && !seen[i]);
+        char expected[32],data[32];
+        snprintf(expected,sizeof(expected),"file-%u.zst",i);
+        assert(!strcmp(entry->d_name,expected));
+        int fd=openat(dirfd(dir),entry->d_name,O_RDONLY|O_NOFOLLOW);
+        int n=snprintf(expected,sizeof(expected),"file %u\n",i);
+        assert(fd>=0 && read(fd,data,sizeof(data))==n && !memcmp(data,expected,(size_t)n));
+        assert(!close(fd));
+        seen[i]=1; ++count;
+    }
+    assert(count==sizeof(seen) && !closedir(dir));
+    puts("PASS mkinitcpio-style cp/rm: 4096 operands, contents retained");
+}
+
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
+    if (argc>1 && !strcmp(argv[1],"vector")) {
+        assert(argc==4098);
+        check_payload(argv+2,4096);
+        snapshot("/proc/self/cmdline",argc,argv);
+        puts("PASS 4096 ordered launch arguments");
+        return 0;
+    }
+    if (argc==2 && !strcmp(argv[1],"batch")) {
+        check_batch();
+        return 0;
+    }
     if (argc>1 && !strcmp(argv[1],"bulk")) {
         assert(argc==650000);
         for (int i=2;i<argc;++i) assert(!*argv[i]);
         return 0;
     }
-    int start=1;
-    while (start<argc && strcmp(argv[start],"child")) ++start;
-    if (start<argc) {
+    if (argc>1) {
+        int start=!strcmp(argv[1],"script") ? 3 : 1;
+        assert(argc>start+3 && !strcmp(argv[start],"child"));
         int count=atoi(argv[start+1]), ready=atoi(argv[start+2]), release=atoi(argv[start+3]);
-        assert(argc==start+4+count && count>0);
-        for (int i=0;i<count-1;++i) {
-            char text[32]; payload(text,i);
-            assert(!strcmp(argv[start+4+i],text));
-        }
-        assert(strlen(argv[argc-1])==32768);
+        assert(count>0 && count==argc-start-4);
+        check_payload(argv+start+4,count-1);
+        assert(strspn(argv[argc-1],"z")==32768 && !argv[argc-1][32768]);
         snapshot("/proc/self/cmdline",argc,argv);
         snapshot("/proc/thread-self/cmdline",argc,argv);
         char *saved=argv[0]; argv[0]=(char *)1;
@@ -91,6 +133,7 @@ int main(int argc,char **argv) {
         snapshot("/proc/self/cmdline",argc,original);
         argv[0]=saved; free(original);
         struct image_values values={getauxval(AT_ENTRY),getauxval(AT_PHDR)};
+        assert(values.entry && values.headers);
         assert(write(ready,&values,sizeof(values))==sizeof(values));
         char byte;
         // EVENT_WAIT: parent finishes the foreign /proc snapshot before release.

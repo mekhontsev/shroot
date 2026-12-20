@@ -3,23 +3,13 @@
 #include "proc_paths.h"
 #include "file_metadata.h"
 #include "control_file.h"
+#include "iovec_abi.h"
 #include <errno.h>
 #include <linux/nsfs.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
-enum { MD_PROC_IO_VECTORS=1024 };
-static inline int md_proc_io_vector_size(const struct iovec *vectors,unsigned count,size_t *out) {
-    if (count>MD_PROC_IO_VECTORS) return -EINVAL;
-    size_t total=0;
-    for (unsigned i=0;i<count;++i) {
-        if (vectors[i].iov_len>(size_t)PTRDIFF_MAX-total) return -EINVAL;
-        total+=vectors[i].iov_len;
-    }
-    *out=total; return 0;
-}
 struct md_proc_io_spec { int writing, vector, seek, directory, positional, splice, command; int64_t offset; int whence; };
 static inline size_t md_proc_io_length(const struct md_proc_io_spec *spec,unsigned long count) {
     return spec->directory ? (unsigned)count : count;

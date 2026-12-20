@@ -21,21 +21,25 @@ static inline void freezer_park(const struct thread *t) {
 
 void exec_images_release(struct thread *t);
 void exec_images_activate(struct thread *t);
-int exec_images_retain(struct thread *t,int program,int loader);
+int exec_images_retain(struct thread *t);
 void release_operation(struct thread *t);
 struct thread *find_thread(pid_t pid);
-struct thread *thread(pid_t pid);
+struct thread *thread_for_event(pid_t pid);
+struct thread *initial_thread(pid_t pid);
 void pid_birth_release(struct thread *child);
 void pid_store_add(struct thread *t, uintptr_t address, pid_t value);
 void release_thread(struct thread *t);
+void thread_records_destroy(void);
 int image_enter(struct thread *t,uintptr_t image,uintptr_t address,size_t count,unsigned long machine);
 void image_entry_complete(struct thread *t,const struct user_pt_regs *regs);
 void image_request(struct thread *t, const struct seccomp_notif *q);
 int birth_stop_pending(const struct thread *t);
 void task_buffer_control(struct thread *t,const struct supervisor_control_request *control);
 pid_t visible_pid(struct thread *t, pid_t native);
+pid_t wait_visible_pid(struct thread *t,pid_t native);
 pid_t native_pid(struct thread *t,pid_t visible);
 pid_t process_self(const struct thread *t,long number);
+int process_wait_target(struct thread *,const struct seccomp_data *,pid_t *target);
 void process_reboot_info(pid_t pid,int *code,int *status);
 int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r,unsigned long *cookie);
 void process_retry(struct thread *t);

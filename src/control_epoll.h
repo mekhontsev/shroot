@@ -57,9 +57,13 @@ int md_control_epoll_admit_add(struct md_control_epoll *,int fd,
  * Once virtual, the authority requires local typed transfer, even after DEL. */
 int md_control_epoll_ctl(struct md_control_epoll *,int operation,int fd,
     struct md_fd_object *,struct md_control_file,const struct epoll_event *,int native);
-/* Nonblocking, allocation-free. At most one bounded ready-list turn per call.
- * Caller provides a separate result slice from native epoll_wait output. */
-int md_control_epoll_collect(struct md_control_epoll *,struct epoll_event *,int capacity);
+/* One bounded, allocation-free ready-list turn. The caller retains the queue
+ * and a stable, zero-initialized delivery until it reports the copied prefix
+ * (zero on cancellation). Other waiters and ctl may continue in between. */
+struct md_epoll_delivery { struct md_epoll_interest *head; };
+int md_control_epoll_collect(struct md_control_epoll *,struct md_epoll_delivery *,
+    struct epoll_event *,int capacity);
+void md_control_epoll_finish(struct md_control_epoll *,struct md_epoll_delivery *,int copied);
 /* Task-affine native targets use a separate kernel queue. Only their caller
  * executes ctl/wait on it; application data never becomes an internal token.
  * A ctl reservation serializes native publication with metadata commit.
@@ -78,7 +82,7 @@ int md_control_epoll_task_ready(struct md_control_epoll *,const struct md_contro
 /* Serialize only nonblocking task-queue collection/publication, never sleep.
  * Native output must be copied by the kernel to the actual application buffer;
  * the caller guards that mapping until token translation finishes. Logical
- * delivery commits only after successful output copying. */
+ * delivery commits only the copied prefix, in complete events. */
 int md_control_epoll_task_delivery_begin(struct md_control_epoll *);
 /* After a native task result, give other registrations' logical readiness
  * a turn before the next consuming kernel probe, under the same reservation. */

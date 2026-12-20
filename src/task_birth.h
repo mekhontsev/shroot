@@ -1,9 +1,16 @@
 #ifndef MD_TASK_BIRTH_H
 #define MD_TASK_BIRTH_H
+#include <signal.h>
 #include <sys/types.h>
 
 /* Ownership transfer preserves a newborn's already collected terminal stop. */
 enum md_task_birth_stop { MD_TASK_BIRTH_PENDING, MD_TASK_BIRTH_READY, MD_TASK_BIRTH_EXIT };
+
+static inline int md_task_group_signal(int sig) {
+    return sig==SIGSTOP || sig==SIGTSTP || sig==SIGTTIN || sig==SIGTTOU;
+}
+/* A private task's EVENT_STOP may be job control rather than admission. */
+int md_task_private_stop(long (*trace)(int,pid_t,void *,void *),pid_t,int signal);
 
 /* Read an observed FORK/VFORK/CLONE stop, before changing child ownership.
  * A concurrent group exit can replace its message with an exit code. In that

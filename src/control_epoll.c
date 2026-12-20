@@ -8,12 +8,13 @@
 #include <stdlib.h>
 #include <sys/eventfd.h>
 
-struct interest {
-    struct interest *next,*previous,*ready_next,*ready_previous;
+struct md_epoll_interest {
+    struct md_epoll_interest *next,*previous,*ready_next,*ready_previous;
+    struct md_epoll_delivery *delivery;
     struct md_fd_weak *identity;
     struct md_control_file provider;
     struct epoll_event event;
-    int fd,wake,lifetime,armed,lifetime_armed,queued,disabled,owned_provider;
+    int fd,wake,lifetime,armed,lifetime_armed,queued,disabled,owned_provider,slot;
 };
 struct task_interest {
     struct task_interest *next,*previous,*selected_next;
@@ -36,7 +37,7 @@ struct md_control_epoll {
     int events,ready,signalled;
     enum md_epoll_source next_source;
     unsigned pending;
-    struct interest *first,*head,*tail;
+    struct md_epoll_interest *first,*head,*tail;
     int task_events, task_delivery, offered_native, logical_first;
     uint64_t task_token;
     struct task_interest *tasks,*task_tail,*selected,*selected_tail;
@@ -70,31 +71,37 @@ static int ready_signal(struct md_control_epoll *q) {
     if (!error) q->signalled=pending;
     return error;
 }
-static void enqueue(struct md_control_epoll *q,struct interest *i) {
+static void enqueue(struct md_control_epoll *q,struct md_epoll_interest *i) {
     if (i->queued || (i->disabled && !md_fd_weak_expired(i->identity))) return;
+    /* A fresh edge during copying belongs to the next wait. */
+    if (i->delivery) { i->queued=1; return; }
     i->ready_previous=q->tail; i->ready_next=NULL;
     if (q->tail) q->tail->ready_next=i; else q->head=i;
     q->tail=i; i->queued=1; ++q->pending;
 }
-static void dequeue(struct md_control_epoll *q,struct interest *i) {
-    if (!i->queued) return;
-    if (i->ready_previous) i->ready_previous->ready_next=i->ready_next; else q->head=i->ready_next;
-    if (i->ready_next) i->ready_next->ready_previous=i->ready_previous; else q->tail=i->ready_previous;
-    i->ready_next=i->ready_previous=NULL; i->queued=0; --q->pending;
+static void dequeue(struct md_control_epoll *q,struct md_epoll_interest *i) {
+    if (!i->delivery && !i->queued) return;
+    if (i->ready_previous) i->ready_previous->ready_next=i->ready_next;
+    else if (i->delivery) i->delivery->head=i->ready_next;
+    else q->head=i->ready_next;
+    if (i->ready_next) i->ready_next->ready_previous=i->ready_previous;
+    else if (!i->delivery) q->tail=i->ready_previous;
+    if (!i->delivery) --q->pending;
+    i->ready_next=i->ready_previous=NULL; i->queued=0; i->delivery=NULL;
 }
-static int arm(struct md_control_epoll *q,struct interest *i) {
+static int arm(struct md_control_epoll *q,struct md_epoll_interest *i) {
     if (i->wake<0 || i->armed) return 0;
     struct epoll_event event={.events=EPOLLIN|EPOLLET,.data.ptr=i};
     if (!i->owned_provider) event.events|=i->event.events&EPOLLEXCLUSIVE;
     if (epoll_ctl(q->events,EPOLL_CTL_ADD,i->wake,&event)) return -errno;
     i->armed=1; return 0;
 }
-static int disarm(struct md_control_epoll *q,struct interest *i) {
+static int disarm(struct md_control_epoll *q,struct md_epoll_interest *i) {
     if (!i->armed) return 0;
     if (epoll_ctl(q->events,EPOLL_CTL_DEL,i->wake,NULL)) return -errno;
     i->armed=0; return 0;
 }
-static void discard(struct md_control_epoll *q,struct interest *i) {
+static void discard(struct md_control_epoll *q,struct md_epoll_interest *i) {
     dequeue(q,i);
     if (i->wake>=0) {
         /* Explicit DEL is required: another registration can retain a dup of
@@ -210,9 +217,9 @@ int md_control_epoll_admit_finish(struct md_control_epoll *q,int commit) {
         }
     }
 }
-static struct interest *find(struct md_control_epoll *q,int fd,const struct md_fd_object *identity) {
+static struct md_epoll_interest *find(struct md_control_epoll *q,int fd,const struct md_fd_object *identity) {
     struct md_fd_weak *weak=atomic_load_explicit(&identity->weak,memory_order_acquire);
-    for (struct interest *i=q->first;i;i=i->next)
+    for (struct md_epoll_interest *i=q->first;i;i=i->next)
         if (i->fd==fd && i->identity==weak) return i;
     return NULL;
 }
@@ -227,7 +234,7 @@ static int harvest(struct md_control_epoll *q) {
     return 0;
 }
 static void reap(struct md_control_epoll *q) {
-    for (struct interest *i=q->head,*next;i;i=next) {
+    for (struct md_epoll_interest *i=q->head,*next;i;i=next) {
         next=i->ready_next;
         if (md_fd_weak_expired(i->identity)) discard(q,i);
     }
@@ -257,7 +264,7 @@ static int control(struct md_control_epoll *q,int operation,int fd,
     reap(q);
     observed=ready_signal(q);
     if (observed) return observed;
-    struct interest *i=find(q,fd,identity);
+    struct md_epoll_interest *i=find(q,fd,identity);
     if (operation==EPOLL_CTL_DEL) {
         if (!i) return -ENOENT;
         int error=disarm(q,i);
@@ -337,8 +344,9 @@ int md_control_epoll_ctl(struct md_control_epoll *q,int operation,int fd,
     }
     return control(q,operation,fd,identity,provider,event,native);
 }
-int md_control_epoll_collect(struct md_control_epoll *q,struct epoll_event *out,int capacity) {
-    if (!q || capacity<=0) return -EINVAL;
+int md_control_epoll_collect(struct md_control_epoll *q,struct md_epoll_delivery *delivery,
+        struct epoll_event *out,int capacity) {
+    if (!q || !delivery || delivery->head || capacity<=0) return -EINVAL;
     if (!out) return -EFAULT;
     unsigned state=atomic_load_explicit(&q->admission,memory_order_acquire);
     if (state&UNCERTAIN) return -ESTALE;
@@ -350,7 +358,7 @@ int md_control_epoll_collect(struct md_control_epoll *q,struct epoll_event *out,
     unsigned turn=q->pending;
     int delivered=0,error=0;
     while (turn-- && q->head && delivered<capacity) {
-        struct interest *i=q->head;
+        struct md_epoll_interest *i=q->head;
         dequeue(q,i);
         struct md_fd_object *owner=md_fd_weak_lock(i->identity);
         if (!owner) { discard(q,i); continue; }
@@ -359,15 +367,38 @@ int md_control_epoll_collect(struct md_control_epoll *q,struct epoll_event *out,
         if (mask<0) { enqueue(q,i); error=(int)mask; break; }
         uint32_t events=(uint32_t)mask&requested(&i->event);
         if (!events) continue;
-        if (i->event.events&EPOLLONESHOT) {
-            error=disarm(q,i);
-            if (error) { enqueue(q,i); break; }
-            i->disabled=1;
-        } else if (!(i->event.events&EPOLLET)) enqueue(q,i);
+        if (i->event.events&(EPOLLET|EPOLLONESHOT)) {
+            /* Reuse the ready links while reserved. MOD/DEL can unlink this
+             * offer in O(1), without invalidating the other result slots. */
+            i->delivery=delivery; i->slot=delivered;
+            i->ready_next=delivery->head;
+            if (delivery->head) delivery->head->ready_previous=i;
+            delivery->head=i;
+        } else enqueue(q,i);
         out[delivered++]=(struct epoll_event){.events=events,.data=i->event.data};
     }
     int signal_error=ready_signal(q);
     return delivered ? delivered : error ? error : signal_error;
+}
+void md_control_epoll_finish(struct md_control_epoll *q,struct md_epoll_delivery *delivery,int copied) {
+    if (!delivery->head) return;
+    while (delivery->head) {
+        struct md_epoll_interest *i=delivery->head;
+        int notified=i->queued;
+        dequeue(q,i);
+        if (md_fd_weak_expired(i->identity)) { discard(q,i); continue; }
+        if (i->slot>=copied) {
+            /* Offers are in reverse order. Restore the uncommitted suffix
+             * ahead of later arrivals, rechecking readiness on collection. */
+            i->ready_next=q->head;
+            if (q->head) q->head->ready_previous=i; else q->tail=i;
+            q->head=i; i->queued=1; ++q->pending;
+        } else if (i->event.events&EPOLLONESHOT) {
+            i->disabled=1;
+            disarm(q,i);
+        } else if (notified) enqueue(q,i);
+    }
+    ready_signal(q);
 }
 int md_control_epoll_task_descriptor(const struct md_control_epoll *q) {
     return q ? q->task_events : -1;
@@ -521,14 +552,15 @@ int md_control_epoll_task_logical_first(const struct md_control_epoll *q) {
 }
 void md_control_epoll_task_delivery_finish(struct md_control_epoll *q,int copied) {
     if (!q || !q->task_delivery) return;
-    if (copied && q->selected) q->logical_first=q->offered_native;
+    if (copied>0 && q->selected) q->logical_first=q->offered_native;
     q->offered_native=0;
     /* No ctl can change the list during delivery. Rotate only the entries
      * actually copied, in order; a fault must leave the next turn intact. */
     while (q->selected) {
         struct task_interest *i=q->selected;
         q->selected=i->selected_next;
-        if (copied) {
+        if (copied>0) {
+            --copied;
             i->seen=i->offered;
             if (i->event.events&EPOLLONESHOT) i->disabled=1;
             if (i!=q->task_tail) { task_unlink(q,i); task_append(q,i); }

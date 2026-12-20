@@ -4,6 +4,7 @@
 #include "process_oom.h"
 #include "process_owner.h"
 #include "task_status.h"
+#include "test_prlimit_filter.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -128,16 +129,7 @@ static void service_nofile(void) {
                 int fd=fcntl(STDERR_FILENO,F_DUPFD_CLOEXEC,200);
                 assert(fd==200 && !close(fd));
             }
-            struct sock_filter code[]={
-                BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-                BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_prlimit64,0,3),
-                BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[2])),
-                BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,1,0),
-                BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EACCES),
-                BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
-            struct sock_fprog filter={sizeof(code)/sizeof(*code),code};
-            assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
-            assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
+            md_test_deny_limit_write(EACCES);
             assert(md_process_service_nofile()==(denied ? -EACCES : 0));
             assert(!getrlimit(RLIMIT_NOFILE,&current));
             assert(current.rlim_cur==(denied ? 64 : 256) && current.rlim_max==256);

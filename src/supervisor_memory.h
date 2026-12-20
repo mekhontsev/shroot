@@ -41,7 +41,8 @@ struct mapping_owner {
     struct md_fd_order files;
     struct md_fd_origin_update delivery;
     struct task_action *loan;
-    int started, admitted, file, noexec, readonly, guarded, borrowed, retiring;
+    int started, admitted, file, noexec, readonly, guarded, retiring;
+    pid_t borrowed_pid;
     int64_t deadline;
 };
 
@@ -91,11 +92,7 @@ struct memory_execution {
     char scratch[];
 };
 
-extern struct md_interception_memory *entry_fence_memory;
 extern struct thread *entry_fence_owner;
-extern int entry_fence_stage, entry_fence_error;
-extern int64_t entry_fence_retry_at;
-extern int64_t entry_fence_deadline;
 extern struct md_task_quiesce *mapping_barrier;
 extern struct mapping_owner *mapping_execution;
 extern struct md_task_quiesce *memory_barrier;
@@ -103,6 +100,7 @@ extern int memory_completions_pending;
 extern struct memory_execution *memory_execution;
 
 void entry_fence_cancel(struct thread *t);
+void entry_fence_discard(void);
 void memory_capture_discard(struct thread *t);
 void memory_buffers_discard(struct thread *t);
 void memory_operation_discard(struct thread *t);

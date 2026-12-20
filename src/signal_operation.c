@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "signal_operation.h"
+#include "iovec_abi.h"
 #include "signal_view.h"
 #include "event_wait.h"
 #include "syscall_result.h"
@@ -50,12 +51,12 @@ static int descriptor_progress(struct md_signal_operation *c) {
         c->stage=ready ? WAIT_OUTPUT : WAIT_PROBE;
         c->descriptor_stage=FD_VECTOR_DONE;
         if (r->nr==SYS_readv) {
-            if (r->args[2]>1024) return finished(c,-EINVAL);
-            c->vector_count=(unsigned)r->args[2];
-            if (!c->vector_count) return finished(c,0);
-            c->vectors=calloc(c->vector_count,sizeof(*c->vectors));
-            if (!c->vectors) return finished(c,-ENOMEM);
-            return transfer(c,r->args[1],c->vectors,c->vector_count*sizeof(*c->vectors),0);
+            int count=md_iov_syscall_count(r->args[2]);
+            if (count<=0) return finished(c,count);
+            c->vector_count=(unsigned)count;
+            size_t bytes=count*sizeof(*c->vectors);
+            if (count>1 && !(c->vectors=malloc(bytes))) return finished(c,-ENOMEM);
+            return transfer(c,r->args[1],c->vectors ? c->vectors : &c->scalar,bytes,0);
         } else {
             c->scalar=(struct iovec){(void *)r->args[1],r->args[2]}; c->vector_count=1;
         }
@@ -70,6 +71,7 @@ static int descriptor_progress(struct md_signal_operation *c) {
             total+=vectors[i].iov_len;
         }
         c->descriptor_available=total;
+        if (!total && r->nr==SYS_readv) return finished(c,0);
         if (total<sizeof(c->record)) return finished(c,-EINVAL);
         c->waiting=1;
         return md_signal_operation_continue(c);
@@ -305,13 +307,18 @@ int md_signal_operation_park(struct md_signal_operation *c,uintptr_t page) {
 }
 int md_signal_operation_continue(struct md_signal_operation *c) {
     if (!c || (!c->waiting && !c->descriptor) || c->invoking || c->copying) return -EINVAL;
-    if (!c->waiting || c->stage!=WAIT_PARKED) return progress(c);
+    if (c->waiting && c->stage==WAIT_PARKED) return -EINVAL;
+    return progress(c);
+}
+int md_signal_operation_start_wait(struct md_signal_operation *c,int interrupted) {
+    if (!c || !c->waiting || c->stage!=WAIT_PARKED || c->invoking || c->copying) return -EINVAL;
     /* Preparation released its mapping turn. A virtual signal or descriptor
      * update during that interval had no native wait to interrupt. */
     int pending=md_signal_pending_has(c->pending_owner,MD_SIGNAL_PRIVATE)
         || md_signal_pending_has(c->pending_owner,MD_SIGNAL_SHARED);
-    if ((pending && ((c->wait_set&MD_SIGNAL_SYS_BIT) || !*c->blocked))
+    if (interrupted || (pending && ((c->wait_set&MD_SIGNAL_SYS_BIT) || !*c->blocked))
             || (c->descriptor==2 && c->wait_set!=md_signal_fd_mask(c->signal_file))) {
+        c->wait_interrupt=interrupted;
         c->wait_native=0; c->stage=WAIT_PROBE;
         return MD_SIGNAL_WAIT_ACQUIRE;
     }

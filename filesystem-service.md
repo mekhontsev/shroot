@@ -25,6 +25,9 @@ separate from successful namespace package-lifecycle checks.
   shut down the service or acquire a different execution identity.
 - `md_fs_service_open` activates the bound listener after allocating the service
   resources. The worker and standalone service report startup success only then.
+  The standalone service checks both inherited channels before opening storage.
+  It writes one native `int` (zero or negative errno) to the ready channel;
+  EOF without that record is not success. Stop-channel hangup requests shutdown.
   `md_fs_service_run` drives the prepare/dispatch loop; the owner closes the
   service after stop or error. A prepared poll snapshot is
   borrowed until dispatch or the next preparation. Its monotonic deadline stays
@@ -62,6 +65,16 @@ cancellation owners. The task remains stopped until the supervisor writes the
 completed result. Missing capture authority delegates before execution; accepted
 mutations are never replayed after cancellation or signals.
 
+Exclusive creation rejects a final symlink through `O_CREAT|O_EXCL`, without
+adding an observable `O_NOFOLLOW` to the caller's file description. When the
+caller requests that flag, creation retains the original data description.
+For a directory a trailing slash preserves the flag on the pinned alias.
+For an existing regular file, reopening a verified pin can require following
+the private proc link. The descriptor origin then supplies just the missing
+lookup bit for `F_GETFL` and `fdinfo`; mutable flags remain live. A narrow
+selector leaves data IO native. Reopening never resolves the original name
+a second time to obtain this flag.
+
 Metadata-only descriptor delivery uses the already admitted object's native
 flags, not a second interpretation of the original pathname flags. Native
 providers can normalize `O_NOFOLLOW` when reopening a non-link pin. Such results
@@ -74,9 +87,13 @@ are relaxed. This adds no work to ordinary data IO or direct regular-file opens.
 
 `file_metadata.h` owns conversion between native stat, fixed-width metadata and
 guest stat/statx, including device identity, allocated blocks and timestamps.
-Only known mount IDs are advertised. Access checks use a borrowed
-`md_identity_access` value for real or effective credentials; they never mutate
-the request's retained identity. `file_permissions.h` supplies common mode-bit
+Only known mount IDs are advertised. The worker selects filesystem credentials
+for the entire access check, including directory search and resumed providers.
+Real-ID probes use a borrowed `md_identity_access` value; effective-ID probes
+keep the request's filesystem IDs. Neither mutates the retained identity.
+Virtual metadata alone can establish a mount denial but cannot grant access
+without an actor. Native probes retain the original syscall flags.
+`file_permissions.h` supplies common mode-bit
 and DAC capability rules for inode storage, virtual providers and descriptor
 metadata. Inode ACLs and provider-specific restrictions remain with their owners.
 
@@ -129,6 +146,32 @@ Linux errno range and never becomes a completed guest result. Terminal errors,
 including `EINPROGRESS`, retire the operation normally. Provider and transport
 boundaries validate errors before publication; cancellation retains the same
 request owner until retirement.
+
+Path resolution distinguishes a completed provider error from an unexecuted
+handoff. A native path travels in the explicit host-path reply; only a resolved
+proc executable can request task-side image capture. Neither is inferred from
+`EREMOTE`. A native open plan can be declined before an endpoint is opened.
+Only that explicit decline permits retrying the open without the plan.
+A named plan can resolve an existing object without a creation owner:
+`O_CREAT|O_EXCL` still reports `EEXIST`. Only actual creation requires a
+staged birth. Ordinary `openat` drops ignored `O_PATH` flags before lookup;
+`openat2` validates the original combination before entering the same walker.
+A named lookup returning `EXDEV` is final: its directory FD is not the object
+being queried. On a descriptor operation, only an explicit native-FD handoff
+authorizes the caller to act on its description. An error from the provider
+that owns the description never authorizes a retry on its carrier.
+
+An empty pathname is not an implicit request to use a descriptor. The syscall
+adapter checks the original operand and flags before resolving the directory.
+For a pathless `readlinkat` on a pinned proc magic link, the worker can return
+the exact link and its proc namespace for task-side resolution. A proc directory
+read cannot use a pathname instead of the original stream: an unfiltered native
+read can fall back to that FD, while filtered or merged views retain their cursor.
+
+Reopening an unclaimed native descriptor does not attach it to the guest root
+mount. Read-only state follows the selected mount or verified store membership.
+Landlock can rule out an unhandled request using the union of handled rights,
+but each handling layer must grant its own rights independently.
 
 Private-memory repair drains an in-flight guest-output copy, not the filesystem
 worker. Notification validation and `process_vm_writev` share one copy interval
@@ -200,7 +243,10 @@ description to the caller, received with CLOEXEC. IO, mmap and file locks do not
 cross the service; they operate on the actual shared kernel object.
 Image preparation uses a read-only open operation that returns both the exact
 descriptor and its logical identity. A sealed catalogue image retains its original
-namespace object ID; admission and executable access checks remain separate.
+namespace object ID. Sealing fixes the bytes, not the right to execute them:
+opening the image by name, through a mount alias or from a retained descriptor
+checks the source inode's current execute permission. It does not require the
+guest to have read permission. The selected mount still owns execution policy.
 Xattrs use bounded captured values through the shared filesystem operation
 contract. Inode-backed attributes retain guest metadata and permissions; native
 attachments retain their real xattrs and kernel access checks. Both paths hide
@@ -230,6 +276,18 @@ directory can establish a reusable channel. Later seeks and reads work even
 when the FD table fills up. Without that proof and without an existing channel,
 use a one-shot transfer: a cursor may enumerate its own descriptor table and
 must not keep finding a new channel after closing the previous one.
+
+Filesystem capture supplies the caller's running table turn to the common
+descriptor owner. A nonleader can use the leader's pidfd only while the
+same table is held, and only when thread pidfds are unsupported.
+When descriptor copying is unavailable, a regular-file identity lookup can
+pin a proc alias only if the host does not emit open/close events for that
+pin. Otherwise the worker imports the descriptor under the same table turn.
+Without an existing channel, a single identity pin uses a one-shot transfer
+so a metadata query does not occupy a guest slot needed by a later open.
+If the table is full, a private table can export the original descriptions
+under the same turn. This also covers a cursor's first seek without a channel.
+Only the input transfer moves; the caller still needs room for any result FD.
 
 Import is an offline store operation, not a blocking request on this event loop.
 

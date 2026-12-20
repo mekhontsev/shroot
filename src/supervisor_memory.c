@@ -63,20 +63,21 @@
 static void mapping_discard(struct mapping_owner *owner);
 
 struct probe_owner { pid_t caller; struct user_pt_regs continuation; };
-struct md_interception_memory *entry_fence_memory;
 struct thread *entry_fence_owner;
-int entry_fence_stage, entry_fence_error;
-static uint64_t entry_fence_slots;
-int64_t entry_fence_retry_at;
+static struct entry_fence_state {
+    struct md_interception_memory *memory;
+    uint64_t slots;
+    int64_t retry_at,deadline;
+    int releasing,error;
+} entry_fence;
+/* Waiters can span fences and address spaces. */
 static unsigned entry_fence_waiters;
-int64_t entry_fence_deadline;
 struct md_task_quiesce *mapping_barrier;
 struct mapping_owner *mapping_execution;
 struct md_task_quiesce *memory_barrier;
 int memory_completions_pending;
 struct memory_execution *memory_execution;
 
-static void probe_complete(void *context, struct md_task_helper_result result);
 static void buffer_mapping_release(struct buffer_mapping *owner);
 void memory_capture_discard(struct thread *t) {
     if (t->memory_op.capture) {
@@ -217,32 +218,7 @@ int svc_pool_event(pid_t pid,int status) {
     free(owner); return 1;
 }
 
-static void probe_begin(struct thread *t, const struct user_pt_regs *regs);
-static void buffer_mapping_turn_end(struct buffer_mapping *owner);
-static void buffer_mapping_complete(void *context,struct md_task_helper_result result);
-static void buffer_mapping_begin(struct thread *t,const struct user_pt_regs *regs);
-static void entry_mapping_begin(struct thread *t,const struct user_pt_regs *regs,int clients);
 static void mapping_begin(struct thread *t);
-static void mapping_delivery_release(struct mapping_owner *owner);
-static void mapping_guard_release(struct mapping_owner *owner);
-static void mapping_complete(void *context, struct md_task_helper_result result);
-static void mapping_retired(void *context,long error);
-static void mapping_retire(struct mapping_owner *owner,struct thread *t);
-static int mapping_helper_start(struct thread *t);
-static int mapping_direct_start(struct thread *t);
-static int memory_context(struct thread *t,struct user_pt_regs *regs);
-static int memory_observation(struct thread *t,const struct ptrace_syscall_info *info,
-        struct seccomp_data *observed,int *native_entry);
-static void memory_capture_complete(void *context,struct md_task_helper_result result);
-static void memory_captured(void *context);
-static int entry_fence_adapter_drained(const struct thread *t);
-static int entry_fence_boundary(const struct thread *t);
-static int memory_participant(void *context,pid_t pid,int stopped,int request);
-static void memory_complete(void *context,struct md_task_helper_result result);
-static void memory_call(struct memory_execution *execution,const struct md_memory_replace_call *call);
-static void memory_finish(struct memory_execution *execution);
-static void memory_replay_unmodified(struct memory_execution *execution,int status,const struct rusage *usage);
-static int memory_yield_retirement(struct memory_execution *execution);
 
 void entry_fence_cancel(struct thread *t) {
     if (t->entry.fence_waiting) {
@@ -594,14 +570,30 @@ static void mapping_delivery_release(struct mapping_owner *owner) {
     CHECK(!md_fd_order_release(&owner->files));
 }
 
+static void mapping_return_stop(struct mapping_owner *owner) {
+    /* The stop predates task-call setup and survives caller detachment. */
+    if (!owner->borrowed_pid) return;
+    CHECK(!md_task_quiesce_return(mapping_barrier,owner->borrowed_pid));
+    owner->borrowed_pid=0;
+}
+
 static void mapping_guard_release(struct mapping_owner *owner) {
     if (owner!=mapping_execution) return;
-    if (owner->borrowed) {
-        CHECK(!md_task_quiesce_return(mapping_barrier,owner->direct.call.actor));
-        owner->borrowed=0;
-    }
+    mapping_return_stop(owner);
     CHECK(!md_task_quiesce_release(mapping_barrier));
     mapping_execution=NULL;
+}
+
+static void mapping_release(struct mapping_owner *owner) {
+    /* A committed attachment has consumed pending. All other exits release
+     * the reservation before dropping its address space. */
+    if (owner->pending) CHECK(!md_shm_abort(&owner->pending));
+    CHECK(!md_shm_space_release(&owner->space));
+    md_pid_identity_release(owner->process);
+    if (owner->request.source>=0) close(owner->request.source);
+    CHECK(!md_resource_order_release(&owner->order));
+    md_memory_release(owner->memory);
+    free(owner);
 }
 
 static void mapping_complete(void *context, struct md_task_helper_result result) {
@@ -622,26 +614,19 @@ static void mapping_complete(void *context, struct md_task_helper_result result)
         if (value>=0) {
             unsigned long args[4]={(unsigned long)value};
             CHECK(!md_shm_call(NULL,owner->space,&owner->pending,NULL,owner->group,owner->process,MD_SHM_ATTACHED,args,NULL));
-        } else {
-            if (value==-EEXIST && (owner->request.flags&MAP_FIXED_NOREPLACE)) value=-EINVAL;
-            CHECK(!md_shm_abort(&owner->pending));
-        }
+        } else if (value==-EEXIST && (owner->request.flags&MAP_FIXED_NOREPLACE)) value=-EINVAL;
     }
-    CHECK(!md_shm_space_release(owner->space));
-    md_pid_identity_release(owner->process);
-    if (owner->request.source>=0) close(owner->request.source);
-    CHECK(!md_resource_order_release(&owner->order));
-    md_memory_release(owner->memory);
     struct thread *t=owner->caller ? find_thread(owner->caller) : NULL;
-    if (t && t->memory_op.mapping==owner) {
+    if (t && t->memory_op.mapping!=owner) t=NULL;
+    if (t) {
         t->memory_op.mapping=NULL;
         if (owner->admitted) {
             t->kernel_stopped=1;
             buffer_capture(t,&owner->continuation);
         }
-        buffer_reply(t,value);
     }
-    free(owner);
+    mapping_release(owner);
+    if (t) buffer_reply(t,value);
     if (guarded) task_action_unpark();
 }
 
@@ -653,10 +638,7 @@ static void mapping_retired(void *context,long error) {
 }
 
 static void mapping_retire(struct mapping_owner *owner,struct thread *t) {
-    if (owner->borrowed) {
-        CHECK(!md_task_quiesce_return(mapping_barrier,owner->direct.call.actor));
-        owner->borrowed=0;
-    }
+    mapping_return_stop(owner);
     owner->retiring=1;
     owner->loan->retired=mapping_retired; owner->loan->retired_context=owner;
     loan_retire(owner->loan,t,&owner->files,NULL); owner->loan=NULL;
@@ -761,7 +743,7 @@ static int mapping_direct_start(struct thread *t) {
         struct md_task_quiesce_stop stop;
         CHECK(!md_task_quiesce_borrow(mapping_barrier,t->pid,&stop));
         CHECK(stop.kind==MD_TASK_QUIESCE_HELD);
-        owner->borrowed=1;
+        owner->borrowed_pid=t->pid;
     }
     int error=loan_reserve(t->resources.files,&owner->loan);
     if (!error) error=md_fd_origins_prepare(t->resources.files,NULL,FD_CLOEXEC,&owner->delivery);
@@ -873,62 +855,55 @@ int mapping_guard_event(pid_t pid,int status,const struct rusage *usage) {
 }
 
 static void mapping_begin(struct thread *t) {
+    const struct seccomp_data *call=&t->execution.request;
+    int file=call->nr==SYS_mmap;
+    if (t->phase!=DISPATCHING || (!file && call->nr!=SYS_shmat) || t->memory_op.mapping
+            || !t->fs.buffer.pool || t->fs.call || t->io.transport.packet) {
+        buffer_reply(t,-EPERM); return;
+    }
     struct md_shm *shm=NULL;
-    int file=t->execution.request.nr==SYS_mmap;
-    long error=file ? 0 : md_ipc_namespace_memory(t->resources.ipc,&shm);
-    if (!error && (t->phase!=DISPATCHING || (!file && t->execution.request.nr!=SYS_shmat)
-            || t->memory_op.mapping || !t->fs.buffer.pool || t->fs.call || t->io.transport.packet)) error=-EPERM;
-    unsigned flags=t->execution.request.args[2];
-    uintptr_t address=t->execution.request.args[1];
-    if (!file) {
+    unsigned flags=call->args[2];
+    uintptr_t address=call->args[1];
+    int error=0;
+    if (file) {
+        if (!t->proc.file || t->control.mapping_fd<0) error=-EBADF;
+    } else {
+        error=md_ipc_namespace_memory(t->resources.ipc,&shm);
         if (!error) error=md_shm_address(&address,flags,md_page_size);
-    } else if (!t->proc.file || t->control.mapping_fd<0) error=-EBADF;
-    struct mapping_owner *owner=error ? NULL : calloc(1,sizeof(*owner));
-    if (!error && !owner) error=-ENOMEM;
-    int fd=-1;
-    if (!error) {
-        *owner=(struct mapping_owner){.caller=t->pid,.group=t->tgid,.process=md_pid_identity_retain(t->resources.pid_group),
-            .request={.source=-1},.file=file};
-        owner->space=md_shm_space_fork(t->shm_space,1);
-        owner->memory=md_memory_fork(t->memory,1);
-        if (!owner->space || !owner->memory) error=-ENOMEM;
     }
-    if (!error && !file) {
-        unsigned long args[4]={t->execution.request.args[0],flags};
-        fd=(int)md_shm_call(shm,owner->space,&owner->pending,&t->identity,t->tgid,t->resources.pid_group,MD_SHM_OPEN,args,NULL);
+    if (error) { buffer_reply(t,error); return; }
+    struct mapping_owner *owner=calloc(1,sizeof(*owner));
+    if (!owner) { buffer_reply(t,-ENOMEM); return; }
+    *owner=(struct mapping_owner){.caller=t->pid,.group=t->tgid,.process=md_pid_identity_retain(t->resources.pid_group),
+        .request={.source=-1},.file=file,.space=md_shm_space_fork(t->shm_space,1),.memory=md_memory_fork(t->memory,1)};
+    if (!owner->space || !owner->memory) error=-ENOMEM;
+    else if (file) {
+        struct md_control_file control=md_proc_file_control(t->proc.file);
+        struct md_fs_anchor *origin=control.ops->origin ? control.ops->origin(control.context) : NULL;
+        owner->noexec=!!(md_fs_anchor_policy(origin)&MD_MOUNT_NOEXEC);
+        owner->readonly=control.ops->mapping_readonly && (call->args[3]&MAP_SHARED);
+        owner->request=(struct md_task_mapping_request){.source=t->control.mapping_fd,
+            .address=call->args[0],.size=call->args[1],.protection=call->args[2],
+            .flags=call->args[3],.offset=call->args[5]};
+        t->control.mapping_fd=-1;
+        if (owner->noexec && (owner->request.protection&PROT_EXEC)) error=-EPERM;
+    } else {
+        unsigned long args[4]={call->args[0],flags};
+        int fd=(int)md_shm_call(shm,owner->space,&owner->pending,&t->identity,t->tgid,
+            owner->process,MD_SHM_OPEN,args,NULL);
         if (fd<0) error=fd;
+        else owner->request=(struct md_task_mapping_request){.source=fd,.address=address,
+            .size=md_shm_pending_size(owner->pending),
+            .flags=MAP_SHARED|((flags&SHM_REMAP) ? MAP_FIXED : call->args[1] ? MAP_FIXED_NOREPLACE : 0),
+            .protection=PROT_READ|((flags&SHM_RDONLY) ? 0 : PROT_WRITE)|((flags&SHM_EXEC) ? PROT_EXEC : 0)};
     }
-    if (!error) {
-        if (file) {
-            struct md_control_file control=md_proc_file_control(t->proc.file);
-            struct md_fs_anchor *origin=control.ops->origin ? control.ops->origin(control.context) : NULL;
-            owner->noexec=!!(md_fs_anchor_policy(origin)&MD_MOUNT_NOEXEC);
-            owner->readonly=control.ops->mapping_readonly && (t->execution.request.args[3]&MAP_SHARED);
-            owner->request=(struct md_task_mapping_request){.source=t->control.mapping_fd,
-                .address=t->execution.request.args[0],.size=t->execution.request.args[1],.protection=t->execution.request.args[2],
-                .flags=t->execution.request.args[3],.offset=t->execution.request.args[5]};
-            t->control.mapping_fd=-1;
-            if (owner->noexec && (owner->request.protection&PROT_EXEC)) error=-EPERM;
-        } else owner->request=(struct md_task_mapping_request){.source=fd,.address=address,
-                .size=md_shm_pending_size(owner->pending),
-                .flags=MAP_SHARED|((flags&SHM_REMAP) ? MAP_FIXED : t->execution.request.args[1] ? MAP_FIXED_NOREPLACE : 0),
-                .protection=PROT_READ|((flags&SHM_RDONLY) ? 0 : PROT_WRITE)|((flags&SHM_EXEC) ? PROT_EXEC : 0)};
-        fd=-1;
-        if (!error) error=md_memory_order_begin(owner->memory,&owner->order,fd_wakeup);
-        if (error>=0) { t->memory_op.mapping=owner; mapping_start(t); return; }
+    if (!error) error=md_memory_order_begin(owner->memory,&owner->order,fd_wakeup);
+    if (error<0) {
+        mapping_release(owner);
+        buffer_reply(t,error); return;
     }
-    if (fd>=0) close(fd);
-    if (!error) return;
-    t->memory_op.mapping=NULL;
-    if (owner) {
-        CHECK(!md_shm_abort(&owner->pending));
-        CHECK(!md_shm_space_release(owner->space));
-        md_pid_identity_release(owner->process);
-        if (owner->request.source>=0) close(owner->request.source);
-        md_memory_release(owner->memory);
-        free(owner);
-    }
-    buffer_reply(t,error);
+    t->memory_op.mapping=owner;
+    mapping_start(t);
 }
 
 /* A native observation needs operands, not a restorable GPR image. Capture
@@ -1262,12 +1237,12 @@ static int entry_fence_boundary(const struct thread *t) {
 }
 
 int entry_fence_drained(const struct thread *t) {
-    if (entry_fence_boundary(t)) return 1;
+    if (!entry_fence_adapter_drained(t)) return 0;
+    if (t->phase==IDLE) return 1;
     /* An admitted native readiness wait can depend on the filter installer.
      * Its syscall has passed kernel admission; retain its owned completion
      * across TSYNC instead of waiting for the application event. */
-    if (!entry_fence_adapter_drained(t)) return 0;
-    if (t->entry.execution && t->entry.wait.complete) return 1;
+    if (t->entry.execution && t->entry.wait_complete) return 1;
     if (t->phase==SOCKET_WAITING && !t->readiness
             && ((t->io.outgoing && !t->io.outgoing->files.table && !t->io.outgoing->fs_order.fs)
                 || (t->io.receive && !t->io.receive->files.table))) return 1;
@@ -1279,23 +1254,24 @@ int entry_fence_drained(const struct thread *t) {
         if (!o || (!o->files.table && !o->publication_memory.queue
                 && !o->evicting && !o->finishing)) return 1;
     }
-    if (signal_control_parked(t)) return 1;
+    /* A listener can install a filter before answering this request. The
+     * owned wait's exit stops before the thread can use a revoked entry. */
+    if (guest_notification_parked(t) || guest_notification_native_wait(t)
+            || signal_control_parked(t)) return 1;
     /* A debugger parked in its admitted poll may await this installer's next
      * stop. It owns no active entry; its original wait resumes after wake. */
     if (t->phase==DEBUG_PARK_EXIT) return 1;
     if (t->phase==PROCESS_OBSERVING && (t->execution.request.nr==SYS_wait4 || t->execution.request.nr==SYS_waitid)) return 1;
-    /* Native fallback and broker-owned reads have already admitted the original
-     * call and released task-affine preparation. A blocking inotify read may
-     * itself await the installer. MSG_PEEK is only a preparatory wait and must
-     * still drain before its task-affine operation can cross the transition. */
-    if ((t->phase==WATCH_READ && t->watch_wait!=1) || t->phase==ADAPTER_NATIVE || t->phase==NATIVE_WAIT) return 1;
+    /* A watch event may have to be produced by the installer. Its peek
+     * resumes the admitted read, not a new invocation from guest code. */
+    if (task_native_wait_admitted(t)) return 1;
     return t->phase==EPOLL_WAIT && t->readiness
         && t->readiness->native_caller && !t->readiness->evicting && !t->readiness->finishing;
 }
 
 int entry_fence_adapt(const struct thread *t) {
-    return entry_fence_memory && entry_fence_stage!=3 && t
-        && t->memory==entry_fence_memory && t!=entry_fence_owner && !t->entry.fence_waiting
+    return entry_fence.memory && !entry_fence.releasing && t
+        && t->memory==entry_fence.memory && t!=entry_fence_owner && !t->entry.fence_waiting
         && entry_fence_boundary(t);
 }
 
@@ -1344,69 +1320,79 @@ int entry_fence_admission(struct thread *t,const struct user_pt_regs *r,int stat
 }
 
 void entry_fence_progress(void) {
-    if (!entry_fence_memory) {
+    if (!entry_fence.memory) {
         if (!entry_fence_waiters || quiescence_busy(NULL)) return;
         struct thread *caller=threads;
         while (caller && (!caller->pid || !caller->entry.fence_waiting)) caller=caller->next;
         if (!caller) return;
-        entry_fence_memory=md_memory_fork(caller->memory,1); CHECK(entry_fence_memory);
-        entry_fence_stage=2; entry_fence_slots=0; entry_fence_retry_at=0;
-        entry_fence_error=0; entry_fence_deadline=md_event_now()+5000000000LL;
+        entry_fence=(struct entry_fence_state){.memory=md_memory_fork(caller->memory,1),
+            .deadline=md_event_now()+5000000000LL};
+        CHECK(entry_fence.memory);
         if (statistics) ++statistics->entry_fence_transitions;
         return;
     }
-    if (md_event_now()>=entry_fence_deadline) {
+    if (entry_fence.releasing || entry_fence.error) return;
+    if (md_event_now()>=entry_fence.deadline) {
         /* Admission remains revoked; a filter cannot commit over an active entry. */
         if (diagnostics) for (struct thread *p=threads;p;p=p->next)
-            if (p->pid && p->memory==entry_fence_memory) {
+            if (p->pid && p->memory==entry_fence.memory) {
                 struct user_pt_regs r={0};
                 if (p->kernel_stopped) registers(p->pid,&r);
                 SUPERVISOR_TRACE("PROBE entry-fence-timeout pid=%d phase=%d drained=%d waiting=%d held=%d direct=%d call=%d metadata=%d pc=%llx sp=%llx\n",
                     p->pid,p->phase,entry_fence_drained(p),p->entry.fence_waiting,p->entry.fence_held,
                     p->fs.direct,p->fs.call!=NULL,p->metadata_restart!=NULL,r.pc,r.sp);
             }
-        entry_fence_error=-EBUSY; entry_fence_deadline=INT64_MAX;
+        entry_fence.error=-EBUSY; entry_fence.retry_at=0;
     }
 }
 
-pid_t entry_fence_take(int *status,struct rusage *usage) {
-    if (!entry_fence_memory) return 0;
-    if (entry_fence_owner) return 0;
-    if (entry_fence_stage!=3 && !entry_fence_error) {
-        {
-            int64_t now=md_event_now();
-            if (entry_fence_retry_at>now) return 0;
-            entry_fence_retry_at=0;
-            struct thread *reader=threads;
-            while (reader && (!reader->pid || reader->memory!=entry_fence_memory || !reader->entry.fence_waiting))
-                reader=reader->next;
-            uint64_t slots=0;
-            int error=reader ? md_svc_registry_occupied(md_memory_svc(entry_fence_memory),reader->pid,&slots) : 0;
-            if (error) entry_fence_error=error;
-            else if (slots) {
-                if (statistics) statistics->entry_fence_drains+=(unsigned)__builtin_popcountll(slots&~entry_fence_slots);
-                entry_fence_slots|=slots;
-                /* EVENT_WAIT: revoked frame owners release their slots; no
-                 * interrupt of native waits and no periodic warm-path work. */
-                entry_fence_retry_at=now+1000000;
-                return 0;
-            }
-        }
-        for (struct thread *p=threads;p;p=p->next) if (p->pid && p->memory==entry_fence_memory
-                && !p->entry.fence_waiting && !p->terminal_stop && !p->process_op.vfork_child
-                && !entry_fence_drained(p)) return 0;
-        struct md_svc_registry *registry=md_memory_svc(entry_fence_memory);
-        if (registry) registry->entry_fence_drained=1;
+/* Only a waiting installer can attest to this revocation. Its predecessor
+ * may already have rearmed entry before the old fence releases peers. */
+static int entry_fence_drain(pid_t reader) {
+    int64_t now=md_event_now();
+    if (entry_fence.retry_at>now) return 0;
+    entry_fence.retry_at=0;
+    struct md_svc_registry *registry=md_memory_svc(entry_fence.memory);
+    uint64_t slots;
+    int error=md_svc_registry_occupied(registry,reader,&slots);
+    if (error) return error;
+    if (slots) {
+        if (statistics) statistics->entry_fence_drains+=(unsigned)__builtin_popcountll(slots&~entry_fence.slots);
+        entry_fence.slots|=slots;
+        /* EVENT_WAIT: revoked frame owners release their slots; no
+         * interrupt of native waits and no periodic warm-path work. */
+        entry_fence.retry_at=now+1000000;
+        return 0;
     }
-    if (entry_fence_stage!=3) {
-        for (struct thread *p=threads;p;p=p->next) if (p->pid && p->memory==entry_fence_memory && p->entry.fence_waiting) {
+    for (struct thread *p=threads;p;p=p->next) if (p->pid && p->memory==entry_fence.memory
+            && !p->entry.fence_waiting && !p->terminal_stop && !p->process_op.vfork_child
+            && !entry_fence_drained(p)) return 0;
+    if (registry) registry->entry_fence_drained=1;
+    return 1;
+}
+
+void entry_fence_discard(void) {
+    md_memory_release(entry_fence.memory);
+    entry_fence=(struct entry_fence_state){0};
+    entry_fence_owner=NULL;
+}
+
+pid_t entry_fence_take(int *status,struct rusage *usage) {
+    if (!entry_fence.memory || entry_fence_owner) return 0;
+    if (!entry_fence.releasing) {
+        for (struct thread *p=threads;p;p=p->next) if (p->pid && p->memory==entry_fence.memory && p->entry.fence_waiting) {
+            if (!entry_fence.error) {
+                int drained=entry_fence_drain(p->pid);
+                if (!drained) return 0;
+                if (drained<0) entry_fence.error=drained;
+            }
             entry_fence_cancel(p);
             entry_fence_owner=p;
-            p->entry.fence_result=entry_fence_error; *status=p->entry.fence_status;
+            p->entry.fence_result=entry_fence.error; *status=p->entry.fence_status;
             if (usage) *usage=p->entry.fence_usage;
             return p->pid;
         }
-        entry_fence_stage=3; entry_fence_deadline=INT64_MAX;
+        entry_fence.releasing=1;
         task_action_unpark();
     }
     for (struct thread *p=threads;p;p=p->next) if (p->pid && p->entry.fence_held) {
@@ -1414,8 +1400,7 @@ pid_t entry_fence_take(int *status,struct rusage *usage) {
         if (usage) *usage=p->entry.fence_usage;
         return p->pid;
     }
-    md_memory_release(entry_fence_memory); entry_fence_memory=NULL; entry_fence_stage=0; entry_fence_error=0;
-    entry_fence_retry_at=0;
+    entry_fence_discard();
     /* A replayed peer may have queued a new request. Its drain and deadline
      * belong to the next fence, even when the address space is unchanged. */
     if (entry_fence_waiters) CHECK(!md_event_signal(fd_ready));
@@ -1423,7 +1408,13 @@ pid_t entry_fence_take(int *status,struct rusage *usage) {
 }
 
 int64_t memory_deadline(void) {
-    return memory_execution ? memory_execution->deadline : INT64_MAX;
+    int64_t bound=memory_execution ? memory_execution->deadline : INT64_MAX;
+    if (mapping_execution && mapping_execution->deadline<bound) bound=mapping_execution->deadline;
+    if (entry_fence.memory && !entry_fence.releasing && !entry_fence.error) {
+        if (entry_fence.deadline<bound) bound=entry_fence.deadline;
+        if (entry_fence.retry_at && entry_fence.retry_at<bound) bound=entry_fence.retry_at;
+    }
+    return bound;
 }
 
 void memory_discard(void) {
@@ -1501,11 +1492,11 @@ static void memory_call(struct memory_execution *execution,const struct md_memor
 
 static void memory_finish(struct memory_execution *execution) {
     struct thread *t=execution->actor;
-    int terminal=execution->terminal;
-    if (!terminal) {
+    int restored=0;
+    if (!execution->terminal) {
         struct user_pt_regs restore=execution->returned;
         restore.regs[0]=execution->error ? -EACCES : 0;
-        CHECK(set_registers(t->pid,&restore));
+        restored=set_registers(t->pid,&restore);
     }
     CHECK(!md_buffer_release(&execution->buffer));
     md_private_memory_scan_end(execution->scan);
@@ -1533,7 +1524,7 @@ static void memory_finish(struct memory_execution *execution) {
     CHECK(!md_resource_order_complete(&t->memory_op.order)); t->memory_op.action=0;
     t->memory_op.arguments_only=0;
     t->phase=IDLE;
-    if (!terminal) resume(t->pid,0);
+    if (restored) resume(t->pid,0);
 }
 
 static void memory_replay_unmodified(struct memory_execution *execution,int status,const struct rusage *usage) {
@@ -1777,7 +1768,7 @@ int memory_event(pid_t pid,int status,const struct rusage *usage) {
             unsigned event=(unsigned)status>>16;
             if (event==PTRACE_EVENT_SECCOMP || event==MD_TASK_CHECKPOINT_EVENT) {
                 struct user_pt_regs regs;
-                CHECK(registers(pid,&regs));
+                if (!registers(pid,&regs)) return 1;
                 pid_t target=0;
                 if (event==PTRACE_EVENT_SECCOMP) {
                     if (regs.regs[8]==SYS_ptrace) target=native_pid(t,(pid_t)regs.regs[1]);

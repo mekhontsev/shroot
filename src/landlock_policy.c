@@ -22,6 +22,7 @@ struct md_landlock_ruleset {
 struct md_landlock_policy {
     atomic_uint refs;
     unsigned depth;
+    uint64_t handled;
     struct md_landlock_policy *parent;
     struct md_landlock_ruleset *rules;
 };
@@ -92,7 +93,11 @@ struct md_landlock_policy *md_landlock_restrict(const struct md_landlock_policy 
     }
     p->parent=md_landlock_retain((struct md_landlock_policy *)parent);
     p->depth=parent ? parent->depth+1 : 1;
+    p->handled=r->handled|(parent ? parent->handled : 0);
     return p;
+}
+int md_landlock_handles(const struct md_landlock_policy *p,uint64_t access) {
+    return p && (p->handled&access);
 }
 int md_landlock_check(const struct md_landlock_policy *p,uint64_t access,
         int (*matches)(void *,const struct md_landlock_key *),void *context,const uint64_t *inherited) {

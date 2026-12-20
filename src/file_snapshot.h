@@ -10,5 +10,5 @@ int md_file_snapshot_append(struct md_file_snapshot *, const void *, size_t);
 /* Append a final chunk (NULL,0 for an already populated snapshot), then
  * return a read-only/O_PATH result. Consumes the writer even on failure. */
 int md_file_snapshot_finish(struct md_file_snapshot *,const void *,size_t);
-void md_file_snapshot_close(struct md_file_snapshot *);
+int md_file_snapshot_close(struct md_file_snapshot *);
 #endif

@@ -46,7 +46,9 @@ int md_shm_export(struct md_shm *,const struct md_identity *,pid_t,const struct 
     int readonly,int descriptors[2],uint64_t *size);
 struct md_shm_space *md_shm_space_new(void);
 struct md_shm_space *md_shm_space_fork(struct md_shm_space *, int shared);
-int md_shm_space_release(struct md_shm_space *);
+/* Consumes the caller's reference even when detaching the last mappings
+ * fails. Retrying disposal must never touch a released address space. */
+int md_shm_space_release(struct md_shm_space **);
 /* Includes pending attachments; fork must order behind their publication. */
 int md_shm_space_used(const struct md_shm_space *);
 int md_shm_abort(struct md_shm_mapping **);

@@ -43,6 +43,24 @@ class LocalCommands(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'host utility: taskset'):
                 self.executor.host_tool('taskset')
 
+    def test_host_tools_prefer_path_over_platform_bin(self):
+        root = Path(self.output.name)
+        prefix = root / 'prefix'
+        system = root / 'bin'
+        prefix.mkdir()
+        system.mkdir()
+        for directory in (prefix, system):
+            tool = directory / 'time'
+            tool.touch(mode=0o700)
+        with mock.patch.dict(os.environ, PATH=str(prefix), ANDROID_ROOT=str(root)):
+            self.assertEqual(self.executor.host_tool('time'), str(prefix / 'time'))
+            (prefix / 'time').unlink()
+            self.assertEqual(self.executor.host_tool('time'), str(system / 'time'))
+            self.assertEqual(os.environ['PATH'], str(prefix))
+            del os.environ['ANDROID_ROOT']
+            with self.assertRaisesRegex(RuntimeError, 'host utility: time'):
+                self.executor.host_tool('time')
+
     def test_background_server_records_entry_once(self):
         suite = Suite.__new__(Suite)
         suite.executor = self.executor
@@ -86,6 +104,11 @@ class LocalCommands(unittest.TestCase):
         self.assertEqual(cases[0]['lazyCompleted'], 7)
         self.assertFalse(cases[1]['passed'])
         self.assertEqual(cases[1]['lazyCompleted'], 0)
+        with self.assertRaisesRegex(AssertionError, 'No completed lazy'):
+            with suite.case('required', fail_fast=True):
+                pass
+        self.assertFalse(cases[2]['passed'])
+        self.assertEqual(cases[2]['lazyCompleted'], 0)
 
     def test_guest_directories_release_only_successful_creations(self):
         suite = Suite.__new__(Suite)

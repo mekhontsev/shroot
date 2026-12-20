@@ -20,6 +20,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include "test_seized_child.h"
 #include <unistd.h>
 
 extern char admission_call[],admission_return[],admission_paused[];
@@ -85,12 +86,11 @@ static void publish(struct md_fd_origins *files,struct md_fd_object *object,int 
 static void run(int denied,int protected) {
     struct shared *shared=mmap(NULL,sizeof(*shared),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(shared!=MAP_FAILED);
-    int start[2]; assert(!pipe2(start,O_CLOEXEC));
     int ep=epoll_create1(EPOLL_CLOEXEC); assert(ep>=0);
     int alias=fcntl(ep,F_DUPFD_CLOEXEC,ep+1); assert(alias>=0);
-    pid_t first=fork(); assert(first>=0);
+    pid_t first=md_test_fork_seized(PTRACE_O_TRACEFORK|PTRACE_O_TRACECLONE
+        |PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP,MD_TEST_TRACE_RUNNING);
     if (!first) {
-        char byte; assert(read(start[0],&byte,1)==1);
         void *stack=malloc(65536); assert(stack);
         struct argument args[ACTORS];
         for (unsigned i=0;i<ACTORS;++i) args[i]=(struct argument){shared,(int)i,{ep,alias},denied,protected};
@@ -103,10 +103,7 @@ static void run(int denied,int protected) {
         assert(waitpid(copy,&status,0)==copy && WIFEXITED(status) && !WEXITSTATUS(status));
         free(stack); _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,first,0,(void *)(PTRACE_O_TRACEFORK|PTRACE_O_TRACECLONE
-        |PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1);
-    close(start[0]); close(start[1]); close(ep); close(alias);
+    close(ep); close(alias);
     struct user_pt_regs continuations[ACTORS];
     unsigned stopped=0,births=0;
     while (stopped<ACTORS) {

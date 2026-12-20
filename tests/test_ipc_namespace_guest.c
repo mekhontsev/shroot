@@ -4,6 +4,7 @@
 #include <linux/msg.h>
 #include <linux/sem.h>
 #include <linux/shm.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -84,7 +85,40 @@ static int isolated(void *argument) {
     assert(!syscall(SYS_shmdt,c->mapping));
     return 0;
 }
-void test_ipc_namespace_guest(void) {
+struct waiter_exec { const char *self; int sem,open_private; };
+static void *replace_waiter(void *arg) {
+    const struct waiter_exec *exec=arg;
+    /* STATE_POLL: GETNCNT is the observable registration boundary. The
+     * child alarm bounds a failure to block; elapsed time is not success. */
+    for (;;) {
+        long count=syscall(SYS_semctl,exec->sem,0,GETNCNT,0);
+        assert(count>=0);
+        if (count==1) break;
+        sched_yield();
+    }
+    assert(!unshare(CLONE_NEWIPC));
+    if (exec->open_private) fresh();
+    execl(exec->self,exec->self,"exec-custody-target",(char *)NULL);
+    _exit(99);
+}
+static void exec_across_namespaces(const char *self,int sem) {
+    for (int active=0;active<=1;++active) {
+        pid_t child=fork(); assert(child>=0);
+        if (!child) {
+            alarm(30);
+            struct waiter_exec exec={self,sem,active};
+            pthread_t peer; assert(!pthread_create(&peer,NULL,replace_waiter,&exec));
+            struct sembuf op={.sem_op=-1};
+            syscall(SYS_semop,sem,&op,1);
+            _exit(98);
+        }
+        completed(child);
+        long count=syscall(SYS_semctl,sem,0,GETNCNT,0);
+        if (count) fprintf(stderr,"nonleader exec: open=%d waiters=%ld\n",active,count);
+        assert(!count);
+    }
+}
+void test_ipc_namespace_guest(const char *self) {
     alarm(60);
     struct context c={.sem=syscall(SYS_semget,314,1,IPC_CREAT|IPC_EXCL|0600),
         .msg=syscall(SYS_msgget,314,IPC_CREAT|IPC_EXCL|0600),
@@ -100,6 +134,7 @@ void test_ipc_namespace_guest(void) {
     free(stack);
     assert(syscall(SYS_semget,314,1,0)==c.sem && syscall(SYS_shmget,314,4096,0)==c.shm);
     assert(!strcmp(c.mapping,"outer"));
+    exec_across_namespaces(self,c.sem);
     assert(!syscall(SYS_semctl,c.sem,0,SETVAL,1));
     child=fork(); assert(child>=0);
     if (!child) {

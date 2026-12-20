@@ -2,6 +2,7 @@
 #define MD_FILE_OPEN_H
 #include "linux_abi.h"
 #include "fd_identity.h"
+#include "operation_result.h"
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -16,20 +17,19 @@ enum md_open_kind { MD_OPEN_READY, MD_OPEN_FIFO, MD_OPEN_PIPE, MD_OPEN_CALLER, M
 static inline int md_open_readonly_plan(unsigned flags) {
     return !(flags & ~(O_CLOEXEC | O_NOFOLLOW | MD_O_LARGEFILE));
 }
-/* Ordinary endpoints; exclusive creation additionally needs unpublished birth
- * custody. Keep offer, provider and execution-window admission in agreement. */
-static inline int md_open_native_plan(unsigned flags,int birth) {
-    if (birth) flags&=~O_EXCL;
-    /* The provider additionally checks kind: NOFOLLOW metadata opens can
-     * reopen directories through fd/ without changing their status flags. */
+/* Named plans may look up a create request. Only an absent name requires
+ * birth custody; reopening a descriptor has no creation semantics. */
+static inline int md_open_native_plan(unsigned flags,int named) {
+    /* A proc alias can retain NOFOLLOW only for directories (fd/N/).
+     * A new regular file needs the creator's exact description. */
     if (flags&O_PATH) return 1;
-    return (flags&(O_CREAT|O_EXCL))!=(O_CREAT|O_EXCL)
-        && (flags&MD_O_ACCMODE)!=MD_O_ACCMODE && !(flags & ~(MD_O_ACCMODE | O_CLOEXEC
+    if ((flags&(O_CREAT|O_NOFOLLOW))==(O_CREAT|O_NOFOLLOW)) return 0;
+    return (flags&MD_O_ACCMODE)!=MD_O_ACCMODE && !(flags & ~(MD_O_ACCMODE | O_CLOEXEC
         | O_NOFOLLOW | MD_O_LARGEFILE | O_APPEND | O_TRUNC | O_NONBLOCK | O_NOCTTY
-        | O_NOATIME | O_SYNC | O_DSYNC | O_DIRECT | O_CREAT | O_DIRECTORY));
+        | O_NOATIME | O_SYNC | O_DSYNC | O_DIRECT | O_DIRECTORY | (named ? O_CREAT|O_EXCL : 0)));
 }
 static inline int md_open_native_kind(unsigned flags,unsigned mode) {
-    return S_ISDIR(mode) || (S_ISREG(mode) && (flags&(O_PATH|O_NOFOLLOW))!=(O_PATH|O_NOFOLLOW));
+    return S_ISDIR(mode) || (S_ISREG(mode) && !(flags&O_NOFOLLOW));
 }
 struct md_open_completion {
     enum md_open_kind kind;
@@ -43,6 +43,8 @@ struct md_open_completion {
     /* Worker-local membership proof, retained only with the opened identity.
      * Attributes and catalogue promotion remain live observations. */
     unsigned native_leaf;
+    /* A regular data open through a proc pin consumes the lookup flag. */
+    unsigned pinned_nofollow;
     /* Worker-local, stable catalogue dentry selected by this open. */
     uint64_t dentry;
 };
@@ -52,6 +54,9 @@ static inline struct md_open_completion md_open_plan(const struct stat *physical
 }
 int md_open_plan_pin(int fd,const struct stat *physical,struct md_open_completion *);
 int md_open_device(unsigned mode, uint64_t device, int flags, int caller, struct md_open_completion *);
+static inline struct md_open_completion md_open_caller(unsigned mode) {
+    return (struct md_open_completion){.kind=MD_OPEN_CALLER,.mode=mode&S_IFMT};
+}
 int md_open_caller_pin(int fd,unsigned mode,struct md_open_completion *);
 /* A controlling terminal belongs to the opener's session. Even a successful
  * append open in a worker does not imply its PTY description is transferable. */

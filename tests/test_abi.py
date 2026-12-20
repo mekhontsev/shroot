@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import tarfile
+import tempfile
 import uuid
 from fixture_executor import FILTER_OBSERVER, FixtureExecutor, filter_observer_prefix
 from test_oci_services import Suite, add_machine_entry_argument
@@ -23,22 +24,20 @@ def main():
         fixture_uid, fixture_gid = map(int, args.user.split(":"))
     except ValueError:
         parser.error("--user requires numeric UID:GID")
+    if not all(0 <= value < 2**32 - 1 for value in (fixture_uid, fixture_gid)):
+        parser.error("--user IDs must fit Linux uid_t and gid_t")
+    args.user = f"{fixture_uid}:{fixture_gid}"
     tag = uuid.uuid4().hex
     files = [args.libc_build / ("md-" + name + "-fixture") for name in ["exec", "execfd", "process_image", "arguments", "ipc"]]
-    files += [args.static_build / ("md-static-" + name) for name in ["exec", "pie", "exec-2m", "pie-2m"]]
-    files += [args.build / "md-freestanding-fixture"]
-    archive = args.build / ("abi-" + args.libc + "-" + tag + ".tar")
+    static = {args.static_build / f"md-static-{kind}{suffix}": [args.user, kind, str(alignment)]
+              for kind in ("exec", "pie") for suffix, alignment in (("", 65536), ("-2m", 2097152))}
+    files += [*static, args.static_build / "md-freestanding-fixture"]
     def fixture_metadata(info):
         info.uid, info.gid = fixture_uid, fixture_gid
         info.uname = info.gname = ""
         info.mode = 0o755 if info.name.startswith("usr/bin/") else 0o644
         return info
 
-    with tarfile.open(archive, "w") as output:
-        for path in files:
-            output.add(path, arcname="usr/bin/" + path.name, recursive=False, filter=fixture_metadata)
-        output.add(Path(__file__).with_name("fixtures") / "md-guest-fixture",
-                   arcname="etc/md-guest-fixture", recursive=False, filter=fixture_metadata)
     suite = Suite(args.build, args.build, executor=args.executor, machine_entry=args.machine_entry)
     result, command = suite.report, suite.command
     result.update(libc=args.libc, store=args.store, user=args.user, checks=[])
@@ -46,14 +45,20 @@ def main():
     root = suite.guest(args.store, '--user', '0:0')
     try:
         observer = suite.base + '/' + FILTER_OBSERVER
-        result['filterObserver'] = suite.upload(args.build / FILTER_OBSERVER, observer)
-        suite.chmod('700', observer)
-        result['bundle'] = suite.upload(archive, suite.base + '/fixtures.tar')
+        result['filterObserver'] = suite.stage_binary(args.build / FILTER_OBSERVER, observer)
+        with tempfile.TemporaryDirectory() as staging:
+            archive = Path(staging) / "fixtures.tar"
+            with tarfile.open(archive, "w", dereference=True) as output:
+                for path in files:
+                    output.add(path, arcname="usr/bin/" + path.name, recursive=False, filter=fixture_metadata)
+                output.add(Path(__file__).with_name("fixtures") / "md-guest-fixture",
+                           arcname="etc/md-guest-fixture", recursive=False, filter=fixture_metadata)
+            result['bundle'] = suite.stage_file(archive, suite.base + '/fixtures.tar')
         with suite.guest_directories(root, mount):
             command(root + ['--bind-ro', suite.base, mount, '--', '/bin/tar', '-xf', mount + '/fixtures.tar', '-C', '/'])
             for path in files:
                 # EVENT_WAIT: console command completion; timeout terminates a hung fixture tree.
-                arguments = ["/usr/bin/" + path.name]
+                arguments = ["/usr/bin/" + path.name, *static.get(path, ())]
                 if path.name == "md-ipc-fixture": arguments += ["local", "/tmp/md-ipc-" + tag]
                 launch = suite.guest(args.store, '--user', args.user,
                                      '--deadline-seconds', '60', '--', *arguments)
@@ -70,11 +75,7 @@ def main():
         result["failure"] = str(error)
         raise
     finally:
-        archive.unlink(missing_ok=True)
-        try:
-            command(['rm', '-rf', '--', suite.base], quiet=True)
-        finally:
-            suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == "__main__":

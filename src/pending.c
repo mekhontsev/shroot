@@ -2,12 +2,14 @@
 #include <errno.h>
 #include <stddef.h>
 
-void md_pending_add(struct md_pending_queue *queue, struct md_pending_node *node) {
+void md_pending_append(struct md_pending_list *list, struct md_pending_node *node) {
     if (node->list) return;
-    struct md_pending_list *list=&queue->lists[queue->current];
     node->list=list; node->previous=list->last;
     if (list->last) list->last->next=node; else list->first=node;
     list->last=node;
+}
+void md_pending_add(struct md_pending_queue *queue, struct md_pending_node *node) {
+    md_pending_append(&queue->lists[queue->current],node);
 }
 void md_pending_cancel(struct md_pending_node *node) {
     struct md_pending_list *list=node->list;

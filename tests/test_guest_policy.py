@@ -14,15 +14,20 @@ POLICY = ('plain', 'blocked', 'ignored', 'allow', 'errno', 'trap', 'blocked-trap
           'optional-native-calls', 'unavailable-calls', 'accept-calls', 'socket-service-filter',
           'vfork-shared-socket', 'namespace-service-filter', 'relative-path-filter',
           'proc', 'proc-limits', 'dumpability')
-SYNC = ('filter-flags', 'tsync-after-exit', 'tsync-cold', 'tsync-cold-fork', 'tsync-notification', 'tsync-notification-native',
-        'tsync-continue', 'tsync-continue-native', 'tsync-continue-identity',
-        'tsync-continue-fcntl', 'tsync-continue-open', 'tsync-continue-stat', 'tsync-continue-pid', 'socket-tsync',
-        'signal-wait-tsync', 'signal-epoll-tsync')
-NOTIFICATIONS = ('listener', 'listener-continue', 'listener-error', 'listener-close',
+SYNC_NOTIFICATIONS = (
+    'tsync-notification', 'tsync-notification-native',
+    'tsync-continue', 'tsync-continue-native', 'tsync-continue-identity',
+    'tsync-continue-fcntl', 'tsync-continue-setfd', 'tsync-continue-dup',
+    'tsync-continue-fioclex', 'tsync-continue-fionclex',
+    'tsync-continue-open', 'tsync-continue-stat', 'tsync-continue-pid')
+SYNC = ('filter-flags', 'tsync-after-exit', 'tsync-cold', 'tsync-cold-fork',
+        *SYNC_NOTIFICATIONS, 'socket-tsync', 'signal-wait-tsync', 'signal-epoll-tsync')
+NOTIFICATIONS = ('listener', 'listener-continue', 'listener-continue-read', 'listener-error', 'listener-close',
                  'listener-stat', 'listener-stat-interrupt', 'listener-stat-restart',
                  'listener-reject', 'listener-cold', 'listener-cold-continue',
                  'listener-interrupt', 'listener-restart', 'listener-cold-interrupt',
-                 'listener-cold-restart', 'listener-addfd-send', 'listener-addfd-last', 'listener-addfd',
+                 'listener-cold-restart', 'listener-addfd-send', 'listener-addfd-last',
+                 'listener-addfd-last-cold', 'listener-addfd',
                  'listener-addfd-fixed', 'listener-addfd-fixed-send', 'listener-addfd-readonly',
                  'listener-addfd-queue', 'listener-addfd-queue-fixed',
                  'listener-addfd-queue-shared', 'listener-addfd-queue-shared-fixed', 'listener-addfd-queue-shared-send',

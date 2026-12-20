@@ -12,6 +12,12 @@ The worker opens its store, image catalogue and RPC endpoint on its own thread.
 An eventfd publishes readiness or an exact startup error; the 30-second limit
 is a failure bound, not a delay. No SQLite connection is inherited by the guest.
 
+After fork the supervisor owns the attach socket before allocating the first
+task record. Until it acknowledges readiness, the child cannot enter the
+bootstrap. On failure the supervisor closes its endpoint before reaping,
+so even an unregistered child can leave the handshake. Only the supervisor
+installs the process-tree cleanup handler.
+
 `process_owner.c` implements the guardian as a Linux child subreaper. Headless
 launches create a separate session; an inherited controlling PTY is retained so
 the guest shell can own foreground job control. It starts the native syscall
@@ -82,7 +88,25 @@ Supervisors use signalfd, pidfds and ppoll. The caller's original signal mask an
 watched dispositions are restored in the guest before exec. There are no
 signal-handler locks or periodic process scans. The syscall supervisor maintains
 explicit thread/address-space records on clone/exec/exit events; waiting itself
-does not allocate per poll iteration.
+does not allocate per poll iteration. The PID index and live task list retire
+a record together. Its storage can be reused without making subsequent walks
+visit empty slots from an earlier peak. A resource disposal failure is reported
+after retirement so launch cleanup cannot act on a reaped task a second time.
+
+The first stop of a new task and the parent's clone event can arrive in
+either order. An early stop reserves a TID for wait collection, not a guest
+identity, address space or descriptor table. The parent identifies the child
+as a private helper or publishes its inherited guest resources. Neither a
+group stop nor a subsequent `SIGCONT` permits execution before that handoff.
+A task already in `PTRACE_LISTEN` is quiescent; a barrier must not wait for
+another stop or resume it on release.
+
+On nonleader exec, the leader PID survives but its former task does not.
+The supervisor retires that task's pending operations against their original
+resources before adopting the executing thread's state. In particular,
+[SysV IPC waits](sysv-ipc.md#waiting-and-lifetime) belong to the namespace
+that registered them, not necessarily the new image's namespace.
+
 Guest `CLONE_UNTRACED` suppresses automatic attachment by a guest debugger,
 not runtime supervision. The native clone omits that flag while the retained
 guest flags still control debugger birth publication and resource inheritance.
@@ -126,6 +150,12 @@ kernel path. Original guest seccomp admission and process-inspection checks
 still apply. Ordinary futex waits and wakes are not intercepted for this feature;
 priority inheritance is a separate unsupported contract in logical PID views.
 
+Managed registration and query use the same task record even when the host
+accepts both syscalls. A host denial is not the trigger for registration.
+Registrations waiting for a private actor share its creation turn. A terminal
+event withdraws only that task's request. The last withdrawal releases an
+unstarted turn; a submitted creation retains ownership until completion.
+
 One private `task_retained` actor per participating address space retains the old
 mm across thread exit, SIGKILL and exec, including exec from a nonleader. The
 supervisor's retained-memory owner shares this actor between managed robust
@@ -166,10 +196,11 @@ after the caller has received the setup error.
 `robust_futex` bounds list traversal to 2048 nodes; `task_robust` yields after
 32 read steps, atomically replaces the matching owner word with OWNER_DIED
 and wakes a native waiter. Invalid lists and inaccessible words terminate their
-cleanup without invoking a guest SIGSEGV handler. The supervisor owns queued
-terminal events and replays each once cleanup finishes. Only pending mm owners
-enter its work queue; private actor lookup uses a PID index rather than a
-scan on every syscall.
+cleanup without invoking a guest SIGSEGV handler. Each address space queues
+terminal events in arrival order. Completed cleanups return the original
+status and resource usage to the event loop once, in completion order.
+The PID index identifies private actors; a separate parent list tracks
+adoption independently of address-space membership.
 
 If an idle actor receives a fatal signal, its ptrace exit stop still holds the
 original address space. Read-only robust cleanup can finish there without
@@ -275,8 +306,10 @@ without sleeps. Tests cover double-fork/setsid descendants using the namespace
 after root exit, root exit/signal status, concurrent launches, rapid orphaning,
 ignored SIGTERM, acknowledged SIGSTOP, escalation, frontend/namespace-owner SIGKILL,
 failed launches, unrelated-process isolation, descriptor release and final ECHILD.
-Capability fixtures also exercise repeated bootstrap admission failures; missing
-guest-only kernel operations must not become supervisor or shared-shell failures.
+The capability fixture checks both rejection of the supervisor's descriptor
+budget and repeated bootstrap admission failures. An outer subreaper verifies
+that neither leaves descendants. Missing guest-only kernel operations must not
+become supervisor or shared-shell failures.
 
 Coverage is NX809J / API 36 / Linux 6.12.23 under actual UID 2000. Other kernels,
 Android releases and SELinux policies need verification. This is not cgroup

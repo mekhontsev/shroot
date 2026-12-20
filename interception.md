@@ -278,9 +278,11 @@ Seccomp installation revokes entry
 and drains occupied private frames without interrupting native waits. New public
 adapter admissions wait until the installing task completes its kernel call;
 already started adapters continue to completion. This applies to Base as well
-as lazy SVC. Fully admitted native poll/select and broker-owned inotify reads
-can retain their wait ownership through filter installation; preparatory
-MSG_PEEK and private-memory transitions still drain. The revoked-slot observation has a bounded 1 ms retry only during
+as lazy SVC. Native poll/select and inotify reads retain an admitted wait
+through filter installation, including a non-consuming watch peek. Its
+completion resumes only the original read; the next read uses the new policy.
+Pending adapter preparation and private-memory transitions still drain.
+The revoked-slot observation has a bounded 1 ms retry only during
 that transition, because a slot's userspace release need not emit a kernel
 event. No slot observation or timer is added to ordinary syscall execution.
 Kernel events without debugger accounting explicitly carry zero `rusage`.

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "event_wait.h"
 #include "test_fd_accounting.h"
+#include "test_directory_record.h"
 #include "fs_service.h"
 #include "fs_engine.h"
 #include "fs_native.h"
@@ -14,7 +15,6 @@
 #include "ipc_credentials.h"
 #include "filesystem_ioctl.h"
 #include "bpf_request.h"
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -28,6 +28,7 @@
 #include <sys/file.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
@@ -304,7 +305,10 @@ static void semantics(const char *exe) {
         && result.result.info.mode==(uint32_t)native.st_mode
         && result.result.info.rdev==(uint64_t)native.st_rdev);
     /* Native metadata is valid; it does not invent a logical store identity. */
-    call(e,MD_FS_OBJECT_ID,foreign,NULL,-1,NULL,0,0,-EXDEV);
+    result=call(e,MD_FS_OBJECT_ID,foreign,NULL,-1,NULL,0,0,-EXDEV);
+    CHECK(!result.result.host_fd);
+    result=call(e,MD_FS_IOCTL,foreign,NULL,-1,NULL,0,FS_IOC_GETFLAGS,-EXDEV);
+    CHECK(result.result.host_fd);
     close(foreign);
     call(e, MD_FS_UNLINK, dir, "sym", -1, NULL, 0, 0, 0);
     call(e, MD_FS_UNLINK, -1, "moved", -1, NULL, AT_REMOVEDIR, 0, 0);
@@ -394,11 +398,10 @@ static int connect_peer(const char *endpoint) {
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); CHECK(fd >= 0);
     CHECK(connect(fd, (struct sockaddr *)&address, (socklen_t)n) == 0); return fd;
 }
-struct watch_delivery { struct service *service; int fd, kill; };
+struct watch_delivery { struct service *service; int fd, kill, wd; };
 static int reject_watch_delivery(void *context, const void *data, size_t size) {
     struct watch_delivery *d = context;
-    const struct inotify_event *event = data;
-    CHECK(size == 32 && event->mask == IN_CREATE && !strcmp(event->name, "first"));
+    CHECK(size == 32 && md_test_watch_named(data, 32, d->wd, IN_CREATE, "first"));
     if (d->kill) { CHECK(!kill(d->service->pid, SIGKILL)); return 0; }
     struct md_fs_request q = {.operation = MD_FS_WATCH_READ, .directory = {d->fd, -1}, .capacity = 64};
     struct md_fs_response out;
@@ -413,17 +416,18 @@ static void watch_delivery(void) {
         struct service s; start(&s, NORMAL, NULL, 5000);
         int dir = call(s.endpoint, MD_FS_OPEN, -1, "/", -1, NULL, O_RDONLY | O_DIRECTORY, 0, 0).result.fd;
         int fd = call(s.endpoint, MD_FS_WATCH_CREATE, -1, NULL, -1, NULL, IN_NONBLOCK, 0, 0).result.fd;
-        call(s.endpoint, MD_FS_WATCH_ADD, fd, NULL, dir, NULL, IN_CREATE, 0, 0);
+        int wd = call(s.endpoint, MD_FS_WATCH_ADD, fd, NULL, dir, NULL, IN_CREATE, 0, 0).result.position;
+        CHECK(wd > 0);
         close(call(s.endpoint, MD_FS_CREATE, -1, "first", -1, NULL, 0, 0600, 0).result.fd);
         struct md_fs_request q = {.operation = MD_FS_WATCH_READ, .directory = {fd, -1}, .capacity = 64};
         struct md_fs_response out;
-        struct watch_delivery d = {&s, fd, killed};
+        struct watch_delivery d = {&s, fd, killed, wd};
         long r = md_fs_call_deliver(s.endpoint, 5000, &q, &out, reject_watch_delivery, &d);
         CHECK(killed ? r < 0 && out.delivery == MD_FS_UNCONFIRMED : r == -EFAULT && out.delivery == MD_FS_REPLIED);
         if (!killed) {
             CHECK(!md_fs_call(s.endpoint, 5000, &q, &out) && !out.result.error && out.result.size == 64);
-            const struct inotify_event *a = (void *)out.data, *b = (void *)(out.data + 32);
-            CHECK(!strcmp(a->name, "first") && !strcmp(b->name, "second"));
+            CHECK(md_test_watch_named(out.data, 32, wd, IN_CREATE, "first"));
+            CHECK(md_test_watch_named(out.data + 32, 32, wd, IN_CREATE, "second"));
             CHECK(!md_fs_call(s.endpoint, 5000, &q, &out) && out.result.error == -EAGAIN);
             close(call(s.endpoint, MD_FS_CREATE, -1, "third", -1, NULL, 0, 0600, 0).result.fd);
             int peer = connect_peer(s.endpoint);
@@ -469,16 +473,6 @@ static void task_paths(void) {
     CHECK(md_test_open_fds()==before && !close(file) && !close(dir) && !close(saved));
     stop(&s,0);
     puts("PASS filesystem task paths: chdir and fchdir share directory completion, truncate and exact FD balance");
-}
-static void dump_fds(void) {
-    DIR *dir=opendir("/proc/self/fd"); CHECK(dir);
-    struct dirent *entry;
-    while ((entry=readdir(dir))) if (entry->d_name[0]!='.') {
-        char target[PATH_MAX];
-        ssize_t size=readlinkat(dirfd(dir),entry->d_name,target,sizeof(target)-1);
-        if (size>=0) { target[size]=0; fprintf(stderr,"fd %s: %s\n",entry->d_name,target); }
-    }
-    closedir(dir);
 }
 struct exchange_service {
     struct md_filesystem fs;
@@ -620,7 +614,7 @@ static void exchange_retirement(void) {
         unsigned remaining=md_test_open_fds();
         if (remaining!=baseline) {
             fprintf(stderr,"exchange result=%u after=%u baseline=%u remaining=%u\n",result,after,baseline,remaining);
-            dump_fds();
+            md_test_dump_fds();
         }
         CHECK(remaining==baseline);
     }
@@ -931,9 +925,9 @@ static struct md_fs_response directory_call(const char *endpoint, int fd, uint32
 }
 static struct md_directory_entry entry(const struct md_fs_response *r, const char *name, int type) {
     struct md_directory_entry d;
-    CHECK(r->result.size >= offsetof(struct md_directory_entry, name));
-    memcpy(&d, r->data, offsetof(struct md_directory_entry, name));
-    CHECK(d.size == r->result.size && d.type == type && !strcmp(r->data+offsetof(struct md_directory_entry, name), name));
+    CHECK(r->result.size<=sizeof(r->data));
+    const char *actual=md_test_directory_record(r->data,r->result.size,&d);
+    CHECK(actual && d.size==r->result.size && d.type==type && !strcmp(actual,name));
     return d;
 }
 struct reader { const char *endpoint; int fd; uint64_t mask; };
@@ -942,11 +936,14 @@ static void *directory_reader(void *context) {
     for (;;) {
         struct md_fs_response r = directory_call(reader->endpoint, reader->fd, MD_FS_GETDENTS, 24, 0, 0, 0);
         if (!r.result.size) break;
-        const char *name = r.data+offsetof(struct md_directory_entry, name);
+        CHECK(r.result.size==24);
+        struct md_directory_entry d;
+        const char *name=md_test_directory_record(r.data,r.result.size,&d);
+        CHECK(name && d.size==r.result.size);
         unsigned index;
         if (!strcmp(name,".")) index=48;
         else if (!strcmp(name,"..")) index=49;
-        else { CHECK(sscanf(name,"n%u",&index) == 1 && index < 48); }
+        else { index=md_test_directory_index(name,"n",2); CHECK(index<48); }
         CHECK(!(reader->mask & (1ULL << index))); reader->mask |= 1ULL << index;
     }
     return NULL;
@@ -991,6 +988,7 @@ static void directories(const char *exe) {
     call(s.endpoint,MD_FS_UNLINK,fd,"sym",-1,NULL,0,0,0);
     r=directory_call(s.endpoint,fd,MD_FS_GETDENTS,24,0,0,0); entry(&r,"sub",DT_DIR);
     close(duplicate); close(fd); stop(&s,0);
+    puts("PASS directory RPC: paging, shared dup/fork/exec cursor, service restart and cookies");
 }
 
 static void shared_directory_readers(void) {
@@ -1065,7 +1063,9 @@ struct publication { int fd, calls, error; };
 static int engine_publish(void *context, const void *data, size_t size) {
     struct publication *p = context;
     CHECK(lseek(p->fd, 0, SEEK_CUR) == 0 && size > PATH_MAX);
-    CHECK(!strcmp(((const struct md_directory_entry *)data)->name, "."));
+    struct md_directory_entry d;
+    const char *name=md_test_directory_record(data,size,&d);
+    CHECK(name && !strcmp(name,"."));
     p->calls++;
     return p->error;
 }
@@ -1133,16 +1133,8 @@ static void engine_buffers(void) {
     md_fs_execute(&(struct md_filesystem){.store=s}, &q, &r, &output);
     CHECK(!r.error && r.size > PATH_MAX && r.size <= output.capacity && p.calls == 2);
     for (size_t i = output.capacity; i < sizeof(data); i++) CHECK(data[i] == 0x5a);
-    unsigned records = 0, aliases = 0; unsigned char seen[512] = {0};
-    for (size_t offset = 0; offset < r.size;) {
-        struct md_directory_entry *e = (void *)(data + offset);
-        CHECK(e->size && offset + e->size <= r.size); offset += e->size; records++;
-        if (e->name[0] == '.') continue;
-        if (!strcmp(e->name, "source")) continue;
-        unsigned index = (unsigned)strtoul(e->name, NULL, 10);
-        CHECK(index < 512 && !seen[index]); seen[index] = 1; aliases++;
-    }
-    CHECK(records == 515 && aliases == 512);
+    struct stat source;
+    CHECK(!md_inode_fstat(s,file,&source) && md_test_directory_aliases(data,r.size,"source",source.st_ino));
     output.deliver = NULL;
     md_fs_execute(&(struct md_filesystem){.store=s}, &q, &r, &output); CHECK(!r.error && !r.size);
     CHECK(md_inode_seekdir(s, fd, 0, SEEK_SET) == 0);
@@ -1330,6 +1322,20 @@ static void request_contract(void) {
     value.directory[0]=3; value.path[0]=NULL; CHECK(!md_fs_request_validate(&value));
     value.directory[0]=AT_FDCWD; CHECK(md_fs_request_validate(&value)==-EBADF);
     CHECK(md_fs_operation_data_inputs(value.operation)==1);
+    struct sockaddr_un channel={.sun_family=AF_UNIX,.sun_path="\0x\0y"};
+    struct md_fs_request grant={.operation=MD_FS_SHM_CHANNEL,.directory={3,-1},
+        .value=&channel,.value_size=sizeof(channel)};
+    CHECK(!md_fs_request_validate(&grant));
+    grant.value_size++; CHECK(md_fs_request_validate(&grant)==-EINVAL);
+    grant.value_size=offsetof(struct sockaddr_un,sun_path)+1;
+    CHECK(md_fs_request_validate(&grant)==-EINVAL);
+    grant.value_size++; CHECK(!md_fs_request_validate(&grant));
+    channel.sun_path[0]='/'; CHECK(md_fs_request_validate(&grant)==-EINVAL);
+    channel.sun_path[0]=0; grant.directory[0]=-1; CHECK(md_fs_request_validate(&grant)==-EINVAL);
+    grant.directory[0]=3; grant.operation=MD_FS_IPC_PEER;
+    CHECK(md_fs_request_validate(&grant)==-EINVAL);
+    grant.operation=MD_FS_GETACL; grant.mode=MD_ACL_ACCESS;
+    CHECK(md_fs_request_validate(&grant)==-EINVAL);
     struct md_fs_request fdinfo={.operation=MD_FS_FDINFO,.directory={-1,3},
         .capture={{"/proc/123/fdinfo/3",O_CLOEXEC}}};
     CHECK(md_fs_operation_data_inputs(fdinfo.operation)==2);
@@ -1357,6 +1363,37 @@ static void result_contract(void) {
     struct md_fs_request q={.operation=MD_FS_STAT};
     struct md_fs_result r={.fd=-1};
     CHECK(md_fs_result_valid(&q,&r,guard,0,0));
+    struct md_fs_request meta={.operation=MD_FS_CHMOD,.directory={3,-1}};
+    struct md_fs_result native={.fd=-1,.host_fd=1,.error=-EXDEV};
+    CHECK(md_fs_result_valid(&meta,&native,guard,0,0));
+    struct md_fs_result redirect={.fd=-1,.host_path=1,.size=3};
+    CHECK(!md_fs_result_valid(&meta,&redirect,"/x",3,0));
+    struct md_fs_request link={.operation=MD_FS_READLINK,.directory={3,-1},.path={"",NULL}};
+    const char target[]="/proc/123/exe";
+    struct md_fs_result magic={.fd=-1,.host_path=1,.size=sizeof(target),.proc_namespace=42};
+    CHECK(md_fs_result_valid(&link,&magic,target,sizeof(target),0));
+    CHECK(!md_fs_result_valid(&meta,&magic,target,sizeof(target),0));
+    CHECK(!md_fs_result_valid(&link,&magic,"/proc/123/net",sizeof(target),0));
+    CHECK(!md_fs_result_valid(&link,&magic,"/tmp/1234/exe",sizeof(target),0));
+    link.directory[0]=-1;
+    CHECK(!md_fs_result_valid(&link,&magic,target,sizeof(target),0));
+    link.directory[0]=3; magic.proc_namespace=0;
+    CHECK(!md_fs_result_valid(&link,&magic,target,sizeof(target),0));
+    meta.path[0]="";
+    CHECK(!md_fs_result_valid(&meta,&redirect,"/x",3,0));
+    CHECK(md_fs_result_valid(&meta,&native,guard,0,0));
+    meta.directory[0]=-1;
+    CHECK(!md_fs_result_valid(&meta,&native,guard,0,0));
+    meta.capture[0]=(struct md_fs_task_capture){"/proc/123/fd/3",O_PATH};
+    CHECK(md_fs_result_valid(&meta,&native,guard,0,0));
+    meta.capture[0]=(struct md_fs_task_capture){0}; meta.directory[0]=3;
+    CHECK(!md_fs_result_valid(&q,&native,guard,0,0));
+    meta.path[0]="child";
+    CHECK(!md_fs_result_valid(&meta,&native,guard,0,0));
+    native.host_fd=0;
+    CHECK(md_fs_result_valid(&meta,&native,guard,0,0));
+    meta.path[0]=NULL; native.host_fd=1; native.error=-EIO;
+    CHECK(!md_fs_result_valid(&meta,&native,guard,0,0));
     struct md_fs_request address={.operation=MD_FS_SOCKET_ADDRESS,.flags=MD_FS_SOCKET_PIN};
     CHECK(md_fs_result_valid(&address,&r,guard,0,1));
     CHECK(!md_fs_result_valid(&address,&r,guard,0,0));
@@ -1365,6 +1402,7 @@ static void result_contract(void) {
     CHECK(md_fs_result_valid(&address,&endpoint,"abc",4,0));
     CHECK(!md_fs_result_valid(&address,&endpoint,"abc",4,1));
     endpoint.host_path=1;
+    address.path[0]="/socket";
     CHECK(md_fs_result_valid(&address,&endpoint,"/ab",4,0));
     CHECK(!md_fs_result_valid(&address,&endpoint,"/ab",4,1));
     endpoint=(struct md_fs_result){.fd=-1,.error=-EACCES};
@@ -1411,17 +1449,33 @@ static void result_contract(void) {
     q.operation=MD_FS_READLINK;
     CHECK(md_fs_result_valid(&q,&r,"/x!",3,0));
     r.host_path=1;
+    q.path[0]="link";
     CHECK(md_fs_result_valid(&q,&r,"/x",3,0));
     CHECK(!md_fs_result_valid(&q,&r,"xx",3,0));
     r.host_path=2;
     CHECK(!md_fs_result_valid(&q,&r,"/x",3,0));
     q.operation=MD_FS_RENAME;
+    CHECK(!md_fs_result_valid(&q,&r,"/x",3,0));
+    q.path[1]="target";
     CHECK(md_fs_result_valid(&q,&r,"/x",3,0));
     q.operation=MD_FS_LINK;
     CHECK(md_fs_result_valid(&q,&r,"/x",3,0));
+    q.operation=MD_FS_SYMLINK;
+    CHECK(!md_fs_result_valid(&q,&r,"/x",3,0));
+    q.operation=MD_FS_XATTR;
+    CHECK(!md_fs_result_valid(&q,&r,"/x",3,0));
+    q.operation=MD_FS_MOUNT;
+    const unsigned pairs[]={MD_FS_MOUNT_BIND,MD_FS_MOUNT_MOVE,MD_FS_MOUNT_MOVE_FD,MD_FS_MOUNT_PIVOT};
+    for (unsigned i=0;i<sizeof(pairs)/sizeof(*pairs);++i) {
+        q.mode=pairs[i];
+        CHECK(md_fs_result_valid(&q,&r,"/x",3,0));
+    }
+    q.mode=MD_FS_MOUNT_FUSE;
+    CHECK(!md_fs_result_valid(&q,&r,"/x",3,0));
+    q.operation=MD_FS_LINK; q.mode=0;
     r.error=-EACCES;
     CHECK(!md_fs_result_valid(&q,&r,"/x",3,0));
-    q.operation=MD_FS_OBJECT_ID; r=(struct md_fs_result){.fd=-1,.size=32};
+    q=(struct md_fs_request){.operation=MD_FS_OBJECT_ID}; r=(struct md_fs_result){.fd=-1,.size=32};
     CHECK(!md_fs_result_valid(&q,&r,guard,32,0));
     char object[]="0123456789abcdef0123456789abcdef";
     r.size=sizeof(object);
@@ -1539,6 +1593,60 @@ static void peer_deadline(struct md_filesystem *fs,int listener,const char *endp
     CHECK(!md_fs_service_prepare(service,&wait) && wait.deadline==INT64_MAX && wait.count==idle);
     md_fs_service_close(service); close(stop);
 }
+static void service_entry(const char *program,const char *path) {
+    unsigned before=md_test_open_fds();
+    struct md_inode_store *store=NULL;
+    CHECK(!md_inode_store_open(path,1,&store));
+    md_inode_store_close(store);
+    char endpoint[96],missing[PATH_MAX];
+    snprintf(endpoint,sizeof(endpoint),"md-service-entry-%d",getpid());
+    CHECK(snprintf(missing,sizeof(missing),"%s/missing",path)<PATH_MAX);
+    enum { CLOSED_STOP, CLOSED_READY, WRONG_STOP, WRONG_READY, SIGNED_FD, LOST_READER, MISSING_STORE, RUN };
+    for (int mode=CLOSED_STOP;mode<=RUN;++mode) {
+        int ready[2],stop[2];
+        CHECK(!pipe2(ready,O_CLOEXEC) && !pipe2(stop,O_CLOEXEC));
+        if (mode==LOST_READER) close(ready[0]);
+        pid_t pid=fork(); CHECK(pid>=0);
+        if (!pid) {
+            int output=mode==WRONG_READY ? ready[0] : ready[1];
+            int input=mode==WRONG_STOP ? stop[1] : stop[0];
+            char out[32],in[32];
+            snprintf(out,sizeof(out),"%s%d",mode==SIGNED_FD ? "+" : "",output);
+            snprintf(in,sizeof(in),"%d",input);
+            if (mode!=CLOSED_READY) CHECK(!fcntl(output,F_SETFD,0));
+            if (mode!=CLOSED_STOP) CHECK(!fcntl(input,F_SETFD,0));
+            execl(program,program,mode==MISSING_STORE ? missing : path,endpoint,out,in,(char *)NULL);
+            _exit(127);
+        }
+        close(ready[1]); close(stop[0]);
+        ssize_t report=0;
+        if (mode!=LOST_READER) {
+            int result=1;
+            /* EVENT_WAIT: readiness or EOF, bounded by the component runner. */
+            report=read(ready[0],&result,sizeof(result));
+            close(ready[0]);
+            if (mode==RUN) {
+                CHECK(report==sizeof(result) && !result);
+                call(endpoint,MD_FS_STAT,-1,"/",-1,NULL,0,0,0);
+            } else if (mode==MISSING_STORE) {
+                CHECK(report==sizeof(result) && result==-ENOENT);
+            } else if (report) {
+                fprintf(stderr,"unexpected service report mode=%d bytes=%zd status=%d\n",mode,report,result);
+                kill(pid,SIGKILL);
+            }
+        }
+        close(stop[1]);
+        int status,expected=mode==RUN ? 0 : (mode==LOST_READER || mode==MISSING_STORE) ? 1 : 2;
+        /* EVENT_WAIT: exact child completion after invalid launch or stop EOF. */
+        CHECK(waitpid(pid,&status,0)==pid);
+        if (expected==2) CHECK(!report);
+        if (!WIFEXITED(status) || WEXITSTATUS(status)!=expected)
+            fprintf(stderr,"service mode=%d status=%#x expected=%d\n",mode,status,expected);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status)==expected);
+    }
+    CHECK(md_test_open_fds()==before);
+    puts("PASS standalone service: inherited channels, readiness, failed delivery and stop EOF");
+}
 static void service_lifecycle(void) {
     unsigned before=md_test_open_fds();
     char directory[PATH_MAX],endpoint[96];
@@ -1645,6 +1753,10 @@ static void transport_contract(void) {
 }
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc==4 && !strcmp(argv[1],"--service-entry")) {
+        md_test_prepare_fd_transfer();
+        service_entry(argv[2],argv[3]); return 0;
+    }
     if (argc==2 && !strcmp(argv[1],"--directory-cursor")) {
         provider_directory_cursor(); return 0;
     }

@@ -2,6 +2,7 @@
 #include "provider_tree.h"
 #include "private_tree.h"
 #include "directory_record.h"
+#include "test_fd_capacity.h"
 #include "fs_mount_internal.h"
 #include "inode_internal.h"
 #include "procfs_view.h"
@@ -107,24 +108,24 @@ static void descriptor_budget(struct md_provider_tree *tree,int fd) {
     /* Each active layer needs one independent cursor, not another dup for DIR. */
     struct rlimit saved;
     assert(!getrlimit(RLIMIT_NOFILE,&saved));
-    int a=dup(fd),b=dup(fd);
-    assert(a>=0 && b>a && !close(a) && !close(b));
     char page[128];
     struct rlimit limit=saved;
     limit.rlim_cur=0;
     assert(!setrlimit(RLIMIT_NOFILE,&limit));
     assert(md_provider_tree_getdents(tree,fd,page,sizeof(page))==-EMFILE);
     assert(!lseek(fd,0,SEEK_CUR));
-    limit.rlim_cur=(rlim_t)a+1;
-    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    int probes[2];
+    struct md_test_fd_capacity capacity=md_test_fd_hold(probes,2);
+    assert(!close(probes[0]));
     assert(md_provider_tree_getdents(tree,fd,page,sizeof(page))==-EMFILE);
     assert(!lseek(fd,0,SEEK_CUR));
     assert(md_provider_tree_read_directory(tree,fd,"/",MD_PROVIDER_LOWER,page,sizeof(page))>0);
     assert(!lseek(fd,0,SEEK_SET));
-    limit.rlim_cur=(rlim_t)b+1;
-    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    assert(!close(probes[1]));
     assert(md_provider_tree_getdents(tree,fd,page,sizeof(page))>0);
-    assert(!setrlimit(RLIMIT_NOFILE,&saved) && !lseek(fd,0,SEEK_SET));
+    md_test_fd_restore(capacity);
+    assert(!lseek(fd,0,SEEK_SET));
 }
 static void typed_directory(int parent) {
     /* A partial set of controls is not a transferable device tree. */
@@ -145,14 +146,12 @@ static void typed_directory(int parent) {
     assert(imported && md_device_tree_portable(imported));
     md_provider_tree_release(tree); tree=imported;
     int fd=openat(md_provider_tree_root(tree),".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-    struct rlimit saved;
-    assert(fd>=0 && !getrlimit(RLIMIT_NOFILE,&saved));
-    int slot=dup(fd); assert(slot>=0 && !close(slot));
-    struct rlimit limit=saved; limit.rlim_cur=(rlim_t)slot+1;
-    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    assert(fd>=0);
+    struct md_test_fd_capacity capacity=md_test_fd_slots(1);
     char page[4096];
     ssize_t n=md_provider_tree_read_directory(tree,fd,"/",MD_PROVIDER_UPPER,page,sizeof(page));
-    assert(!setrlimit(RLIMIT_NOFILE,&saved) && n>0);
+    md_test_fd_restore(capacity);
+    assert(n>0);
     unsigned seen=0;
     for (size_t at=0;at<(size_t)n;) {
         struct md_directory_entry entry;
@@ -211,22 +210,36 @@ static void retained_proc_directories(int parent) {
         _exit(read(gate[0],&byte,1)==0 ? 0 : 1);
     }
     close(gate[0]);
-    int fds[4]; char data[4096];
+    int fds[4]; struct md_fs_anchor pins[4]={0}; char data[4096],paths[4][80];
     for (unsigned i=0;i<4;++i) {
-        char path[80];
+        char *path=paths[i];
         const char *leaf=i&1 ? "fdinfo" : "fd";
-        if (i<2) snprintf(path,sizeof(path),"/proc/%d/%s",pid,leaf);
-        else snprintf(path,sizeof(path),"/proc/%d/task/%d/%s",pid,pid,leaf);
+        if (i<2) snprintf(path,sizeof(paths[i]),"/proc/%d/%s",pid,leaf);
+        else snprintf(path,sizeof(paths[i]),"/proc/%d/task/%d/%s",pid,pid,leaf);
         fds[i]=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(fds[i]>=0);
+        struct stat st;
+        assert(!fstat(fds[i],&st));
+        pins[i]=(struct md_fs_anchor){.fd=open(path,O_PATH|O_CLOEXEC|O_DIRECTORY),.kind=S_IFDIR,
+            .mount=&mount,.device=st.st_dev,.inode=st.st_ino};
+        assert(pins[i].fd>=0 && !md_fs_anchor_check_fd(&pins[i],fds[i]));
         assert(md_procfs_getdents(&fs,&mount,fds[i],data,sizeof(data))>0);
     }
     close(gate[1]); int status;
     assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
     for (unsigned i=0;i<4;++i) {
+        assert(!md_fs_anchor_check_fd(&pins[i],fds[i]));
+        assert(md_fs_anchor_check_fd(&pins[i^1],fds[i])==-ESTALE);
+        char link[64];
+        snprintf(link,sizeof(link),"/proc/self/fd/%d",fds[i]);
+        ssize_t n=readlink(link,data,sizeof(data)-1);
+        assert(n>0 && (size_t)n<sizeof(data));
+        data[n]=0;
+        size_t length=strlen(paths[i]);
+        assert(!strncmp(data,paths[i],length) && (!data[length] || !strcmp(data+length," (deleted)")));
         assert(!lseek(fds[i],0,SEEK_SET));
         assert(md_procfs_getdents(&fs,&mount,fds[i],data,sizeof(data))==-ENOENT);
-        assert(!close(fds[i]));
     }
+    for (unsigned i=0;i<4;++i) assert(!close(fds[i]) && !close(pins[i].fd));
     md_provider_tree_release(mount.provider);
 }
 static int proc_child(struct md_filesystem *fs,struct md_view_mount *mount,int parent,const char *name) {

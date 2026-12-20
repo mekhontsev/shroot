@@ -969,30 +969,34 @@ int md_network_endpoint_accept(struct md_fd_object *o,int fd,struct md_fd_object
     if (error) { free_endpoint(e); return error; }
     *out=&e->object; return 0;
 }
-static int inode_order(const void *left,const void *right) {
-    uint64_t a=((const struct md_network_endpoint_info *)left)->inode;
-    uint64_t b=((const struct md_network_endpoint_info *)right)->inode;
-    return (a>b)-(a<b);
+static int in_table(const struct md_network_endpoint *e,const struct md_network_namespace *n,
+        unsigned family,int protocol) {
+    /* Route addresses may be normalized to IPv4 on a dual-stack socket.
+     * The socket's own ABI family still selects its proc table. */
+    return e->space==n && e->family==family && e->protocol==protocol && e->inode && e->bound;
 }
-int md_network_endpoint_snapshot(struct md_network_namespace *n,int protocol,
-        struct md_network_endpoint_info **out,size_t *count) {
-    *out=NULL; *count=0;
+int md_network_endpoint_snapshot(struct md_network_namespace *n,unsigned family,int protocol,
+        struct md_network_endpoint_table *out) {
+    *out=(struct md_network_endpoint_table){0};
     if (!md_network_namespace_managed(n)) return -EXDEV;
     pthread_mutex_lock(&n->fabric->lock);
-    size_t size=0;
+    size_t count=0;
     for (struct md_network_endpoint *e=n->fabric->endpoints;e;e=e->next)
-        if (e->space==n && e->protocol==protocol && e->inode && e->bound) ++size;
-    struct md_network_endpoint_info *items=size ? calloc(size,sizeof(*items)) : NULL;
-    if (size && !items) { pthread_mutex_unlock(&n->fabric->lock); return -ENOMEM; }
-    for (struct md_network_endpoint *e=n->fabric->endpoints;e;e=e->next)
-        if (e->space==n && e->protocol==protocol && e->inode && e->bound) {
-            int result=md_network_connection_result(e->connection,NULL);
-            unsigned state=e->listening ? TCP_LISTEN : !e->connected ? TCP_CLOSE
-                : result==-EINPROGRESS ? TCP_SYN_SENT : result ? TCP_CLOSE : TCP_ESTABLISHED;
-            items[(*count)++]=(struct md_network_endpoint_info){
-                .inode=e->inode,.uid=e->uid,.state=state,.local=e->local,.peer=e->peer};
-        }
+        if (in_table(e,n,family,protocol)) ++count;
+    if (!count) { pthread_mutex_unlock(&n->fabric->lock); return 0; }
+    struct md_network_endpoint_info *items=calloc(count,sizeof(*items));
+    if (!items) { pthread_mutex_unlock(&n->fabric->lock); return -ENOMEM; }
+    size_t native=0,local=count;
+    for (struct md_network_endpoint *e=n->fabric->endpoints;e;e=e->next) {
+        if (!in_table(e,n,family,protocol)) continue;
+        int result=e->connected ? md_network_connection_result(e->connection,NULL) : 0;
+        unsigned state=e->listening ? TCP_LISTEN : !e->connected ? TCP_CLOSE
+            : result==-EINPROGRESS ? TCP_SYN_SENT : result ? TCP_CLOSE : TCP_ESTABLISHED;
+        size_t index=e->local_carrier ? --local : native++;
+        items[index]=(struct md_network_endpoint_info){
+            .inode=e->inode,.uid=e->uid,.state=state,.local=e->local,.peer=e->peer};
+    }
     pthread_mutex_unlock(&n->fabric->lock);
-    if (size) qsort(items,size,sizeof(*items),inode_order);
-    *out=items; return 0;
+    *out=(struct md_network_endpoint_table){.items=items,.count=count,.native_count=native};
+    return 0;
 }

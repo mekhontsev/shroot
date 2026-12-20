@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
+#include "file_open.h"
+#include "host_open.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -61,30 +63,41 @@ static int clear_attributes(int fd) {
     }
     return 0;
 }
-int mdi_reserve_file(struct md_inode_store *s,char id[33],int flags,mode_t mode) {
+static int claim(struct md_inode_store *s,const char *id,const struct stat *st) {
+    if (!S_ISREG(st->st_mode) || st->st_nlink!=1 || st->st_dev!=s->lifetime->device) return -EIO;
+    sqlite3_stmt *q=NULL;
+    int r=mdi_query_acquire(s,MDI_RESERVE_TAKE,&q);
+    if (!r) r=mdi_bind_id(q,1,id);
+    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,2,(sqlite3_int64)s->volume));
+    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,3,(sqlite3_int64)st->st_ino));
+    if (!r) r=mdi_sql_error(mdi_step(s,q));
+    if (!r && !sqlite3_changes(s->db)) r=-EIO;
+    return mdi_query_release(q,r);
+}
+int mdi_reserve_file(struct md_inode_store *s,char id[33],int flags,mode_t mode,struct stat *st) {
     int r=first(s,id);
     if (r==-ENOENT) { r=refill(s); if (!r) r=first(s,id); }
-    /* A lost, unsynced claim may reappear after power failure. Reset contents,
-     * attributes and times before handing it out again. Committed claims and
-     * retained/unlinked backings are absent from this inventory. */
-    if (!r && fchmodat(s->objects,id,0600,0)) r=-errno;
-    int reset=r ? -1 : openat(s->objects,id,O_RDWR|O_CLOEXEC|O_NOFOLLOW);
-    if (!r && reset<0) r=-errno;
-    struct stat st;
-    if (!r && fstat(reset,&st)) r=-errno;
-    if (!r && (!S_ISREG(st.st_mode) || st.st_nlink!=1)) r=-EIO;
-    if (!r && ftruncate(reset,0)) r=-errno;
-    if (!r) r=clear_attributes(reset);
-    if (!r && futimens(reset,NULL)) r=-errno;
-    int fd=r ? -1 : openat(s->objects,id,(flags&~(O_CREAT|O_EXCL|O_TRUNC))|O_CLOEXEC|O_NOFOLLOW);
-    if (!r && fd<0) r=-errno;
-    if (!r && fchmod(reset,mode)) r=-errno;
-    if (reset>=0) close(reset);
-    sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_query_acquire(s,MDI_RESERVE_TAKE,&q);
-    if (!r) r=mdi_bind_id(q,1,id);
-    if (!r) r=mdi_sql_error(mdi_step(s,q));
-    r=mdi_query_release(q,r);
-    if (r && fd>=0) close(fd);
+    if (r) return r;
+    int pin=openat(s->objects,id,O_PATH|O_CLOEXEC|O_NOFOLLOW);
+    if (pin<0) return -errno;
+    r=fstat(pin,st) ? -errno : claim(s,id,st);
+    /* A lost, unsynced claim may reappear after power failure. Only the
+     * admitted body may be reset, even if its name changes during fill. */
+    if (!r && (st->st_mode&0600)!=0600) r=(int)md_host_chmod_fd(pin,0600);
+    if (!r && st->st_size && !(flags&O_ACCMODE)) {
+        int reset=md_open_pinned(pin,O_WRONLY|O_TRUNC);
+        if (reset<0) r=reset;
+        else if (close(reset)) r=-errno;
+    }
+    /* A procfs reopen cannot preserve the caller's O_NOFOLLOW. */
+    int fd=r ? r : (flags&O_NOFOLLOW) ? mdi_open_created(s,id,flags,st)
+        : md_open_pinned(pin,flags&~O_TRUNC);
+    close(pin);
+    if (fd<0) return fd;
+    if (st->st_size && (flags&O_ACCMODE) && ftruncate(fd,0)) r=-errno;
+    if (!r) r=clear_attributes(fd);
+    if (!r && futimens(fd,NULL)) r=-errno;
+    if (!r && (st->st_mode&07777)!=mode && fchmod(fd,mode)) r=-errno;
+    if (r) close(fd);
     return r ? r : fd;
 }

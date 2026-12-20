@@ -2,6 +2,7 @@
 #define MD_INODE_INTERNAL_H
 #include "inode_store.h"
 #include "inode_xattr.h"
+#include "fd_identity.h"
 #include "hex_id.h"
 #include <limits.h>
 #include <sqlite3.h>
@@ -12,6 +13,7 @@
 #include "filesystem_kind.h"
 #include "landlock_policy.h"
 #include "inode_mount_boundary.h"
+#include "operation_result.h"
 struct md_fs_result;
 struct md_fs_output;
 struct md_inode_boundary {
@@ -155,6 +157,15 @@ int mdi_super_refresh(struct md_inode_store *, sqlite3_int64 version);
 static inline const char *mdi_root(const struct md_inode_store *s) {
     return s->root_id ? s->root_id : s->lifetime->scope;
 }
+/* Special nodes have regular metadata carriers, distinct from their live
+ * endpoints. Zero rejects a kind outside the catalogue's domain. */
+static inline mode_t mdi_backing_kind(mode_t kind) {
+    switch (kind) {
+    case S_IFDIR: case S_IFLNK: return kind;
+    case S_IFREG: case S_IFSOCK: case S_IFIFO: case S_IFCHR: case S_IFBLK: return S_IFREG;
+    default: return 0;
+    }
+}
 struct mdi_node {
     char id[33], parent[33], backing[NAME_MAX+34], scope[33];
     mode_t kind;
@@ -239,7 +250,8 @@ int mdi_sync_batch_end(struct md_inode_store *,int result);
 enum { MDI_RESERVE_INITIAL = 2, MDI_RESERVE_BATCH = 32 };
 /* Claims one durable, previously unpublished physical file in this transaction.
  * No live backing is recycled. The caller still syncs its final attributes. */
-int mdi_reserve_file(struct md_inode_store *, char id[33], int flags, mode_t mode);
+int mdi_reserve_file(struct md_inode_store *,char id[33],int flags,mode_t mode,struct stat *identity);
+int mdi_open_created(struct md_inode_store *,const char *id,int flags,const struct stat *identity);
 int mdi_begin(struct md_inode_store *, int write);
 /* Runtime custody only: no guest inode, name, attribute or content changes.
  * Channel lifetime remains writable on readonly guest mounts/superblocks. */
@@ -270,6 +282,7 @@ int mdi_fd(struct md_inode_store *, int, struct mdi_node *);
 /* Unprojected descriptor identity. Cached directory pins supply only device, inode and type. */
 int mdi_fd_identity(struct md_inode_store *, int, struct mdi_node *, struct stat *);
 int mdi_descriptor_node(struct md_inode_store *,const struct stat *,struct mdi_node *);
+int mdi_backing_node(struct md_inode_store *,struct md_fd_identity,struct mdi_node *);
 int mdi_leaf_link(struct md_inode_store *,const struct stat *,const char *link,
         struct mdi_node *directory,char backing[NAME_MAX+34]);
 /* The caller authenticates the live regular slot under its table turn. Only
@@ -291,6 +304,8 @@ int mdi_fstat_observed(struct md_inode_store *,int fd,struct mdi_node *,struct s
 int mdi_access(struct md_inode_store *, const struct mdi_node *, int);
 /* Optional projected attributes belong to this node in this operation only. */
 int mdi_permission(struct md_inode_store *,const struct mdi_node *,int mode,int real,const struct stat *observed);
+int mdi_access_probe(struct md_inode_store *,const struct mdi_node *,const struct md_fs_request *,
+    const struct stat *observed,int mount_readonly);
 int mdi_permission_as(struct md_inode_store *, const struct mdi_node *, int, const struct md_identity *);
 int mdi_open_permission(struct md_inode_store *, const struct mdi_node *, int flags, const struct stat *observed);
 int mdi_sticky(struct md_inode_store *, const struct mdi_location *);
@@ -372,9 +387,16 @@ dev_t mdi_volume_new(const struct md_inode_store *,dev_t live);
 int mdi_discard_untracked_backings(struct md_inode_store *);
 int mdi_retire_detached_objects(struct md_inode_store *);
 int mdi_source_register(struct md_inode_store *, int objects, int *source);
-int mdi_import_shared(struct md_inode_store *, int source, const char *backing, struct mdi_node *);
+/* Register a regular body already observed under the source lease. A guest
+ * stat projects logical device/inode and cannot supply its physical key. */
+static inline struct md_fd_identity mdi_physical_id(const struct mdi_node *node) {
+    return (struct md_fd_identity){node->device,node->inode};
+}
+int mdi_import_shared(struct md_inode_store *, int source, const char *backing,
+    struct md_fd_identity physical, struct mdi_node *);
 int mdi_backing_directory(struct md_inode_store *, const struct mdi_node *);
 int mdi_backing_open(struct md_inode_store *, const struct mdi_node *, int flags);
+int mdi_backing_pin(struct md_inode_store *,const struct mdi_node *,struct stat *);
 int mdi_backing_path(struct md_inode_store *, const struct mdi_node *, char *, size_t);
 /* Consumes the outermost lookup scope before acquiring any channel lease. */
 int mdi_fifo_finish(struct md_inode_store *,const struct mdi_node *,int flags,uint64_t dentry,

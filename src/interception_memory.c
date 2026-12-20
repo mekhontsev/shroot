@@ -246,12 +246,14 @@ uintptr_t md_memory_stack_take(struct md_interception_memory *s) {
     return 0;
 }
 int md_memory_stack_add(struct md_interception_memory *s, uintptr_t top) {
+    if (!top) return -EINVAL;
     struct md_stack_slot *p = malloc(sizeof(*p));
     if (!p) return -ENOMEM;
     *p = (struct md_stack_slot){.top = top, .used = 1, .next = s->slots}; s->slots = p;
     return 0;
 }
 void md_memory_stack_return(struct md_interception_memory *s, uintptr_t top) {
+    if (!top) return;
     for (struct md_stack_slot *p = s->slots; p; p = p->next)
         if (p->top == top) { p->used = 0; return; }
 }

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Namespace reads under UID 2000, with an unmodified external FD owner."""
+"""Namespace reads with an external descriptor owner under the selected executor."""
 import argparse
 from pathlib import Path
 import shlex
+from fixture_executor import FixtureExecutor, check_installed_comparison, guest_command
+from kernel_profile import KernelProfile
 from test_oci_services import Suite
 from benchmark_cpu import observe_suite_cpu
 
@@ -13,21 +15,27 @@ def main():
     parser.add_argument('store')
     parser.add_argument('--lsof', action='store_true', help='Measure the installed guest lsof without DNS')
     parser.add_argument('--metadata', action='store_true', help='Measure ordinary inode-tree metadata and links')
-    parser.add_argument('--profile', action='store_true', help='Enable candidate cost counters; adds clock sampling')
+    parser.add_argument('--profile', action='store_true', help='Enable cost counters for each measured runner; adds clock sampling')
     parser.add_argument('--compare-installed', action='store_true', help='Compare the same store/arguments with the installed runtime')
+    FixtureExecutor.add_argument(parser)
     args = parser.parse_args()
-    suite = Suite(args.build, args.build)
+    if args.compare_installed:
+        check_installed_comparison(parser, args.executor, KernelProfile())
+    if (args.compare_installed or args.profile) and not (args.metadata or args.lsof):
+        parser.error('Measurements require --metadata or --lsof')
+    suite = Suite(args.build, args.build, executor=args.executor)
     target = '/tmp/md-native-reads-' + suite.report['id']
-    base = [suite.runner, '--store', args.store, '--user', '0:0', '--deadline-seconds', '120']
+    options = ['--user', '0:0', '--deadline-seconds', '120']
+    base = suite.guest(args.store, *options)
     try:
         suite.upload(Path(__file__).with_name('test_native_reads_guest.py'), suite.base + '/probe.py')
-        suite.command([suite.executor.shell, '-c',
-                       'printf "native data" > "$1/target"; ln -s target "$1/link"', 'fixture', suite.base])
+        suite.command([suite.executor.shell, '-ec',
+                       'printf "native data" > "$1/target"\nln -s target "$1/link"', 'fixture', suite.base])
         with suite.guest_directories(base, target, target + '-alias'):
             command = shlex.join(base + ['--bind-ro', suite.base, target, '--', '/usr/bin/python3', target + '/probe.py'])
-            suite.command([suite.executor.shell, '-c', 'exec 3< "$1/target"\n' + command + ' "$$" ' + shlex.quote(target)
-                           + ' ' + shlex.quote(target + '-alias'),
-                           'fixture', suite.base])
+            # Keep the FD owner alive even on shells that exec their last command.
+            suite.command([suite.executor.shell, '-c', 'exec 3< "$1/target"\n' + command + ' "$$" "$2" "$3"\nexit $?',
+                           'fixture', suite.base, target, target + '-alias'])
             workloads = []
             if args.metadata:
                 workloads.append(('metadata', '''import os, time
@@ -63,13 +71,14 @@ with socket.socket() as listener:
         print('lsof_seconds=%.6f' % elapsed, flush=True)
 '''
                 workloads.append(('lsof', code))
+            candidates = [('installed', guest_command('shroot', args.store, *options))] if args.compare_installed else []
+            candidates.append(('candidate', base))
+            counters = ['--statistics'] if args.profile else []
             for name, code in workloads:
-                candidates = [('installed', ['shroot', *base[1:]])] if args.compare_installed else []
-                candidates.append(('candidate', base + (['--statistics'] if args.profile else [])))
                 for candidate, runner in candidates:
                     print(candidate.upper() + ' ' + name, flush=True)
                     with observe_suite_cpu(suite) as cpu:
-                        output = suite.command(runner + ['--', '/usr/bin/python3', '-c', code])
+                        output = suite.command([*runner, *counters, '--', '/usr/bin/python3', '-c', code])
                     suite.report.setdefault('measurements', []).append(
                         dict(workload=name, candidate=candidate, cpu=cpu, output=output))
         suite.report['passed'] = True

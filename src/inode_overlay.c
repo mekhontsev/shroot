@@ -161,12 +161,10 @@ static int security_equal(struct merge *m, const struct mdi_node *source, const 
 }
 static int shared_alias(struct merge *m, const struct mdi_node *source,
         const struct mdi_node *parent, struct mdi_node *target,const struct stat *original) {
-    int directory=mdi_backing_directory(m->source,source);
-    if (directory<0) return directory;
-    int fd=openat(directory,source->backing,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
-    if (fd<0) return -errno;
+    /* The source was observed under the layer lease. Matching an existing
+     * projection needs its physical key, not read access to its data. */
     struct mdi_node existing;
-    int r=mdi_fd(m->index,fd,&existing);
+    int r=mdi_backing_node(m->index,mdi_physical_id(source),&existing);
     struct stat current;
     if (!r) r=mdi_stat(m->index,&existing,&current);
     int same=!r && existing.kind==S_IFREG && existing.device==source->device
@@ -189,16 +187,29 @@ static int shared_alias(struct merge *m, const struct mdi_node *source,
         same=security_equal(m,source,&existing);
         if (same<0) r=same;
     }
-    if (!r && same) *target=existing;
-    else if (!r) {
-        /* One OFD must identify one logical inode inside a view. Distinct
-         * metadata sharing an OCI body gets its own backing on this cold path. */
-        struct stat native;
-        if (fstat(fd,&native)) r=-errno;
-        if (!r && (native.st_dev!=source->device || native.st_ino!=source->inode)) r=-ESTALE;
-        if (!r) r=mdi_clone_file(m->index,parent->id,target,fd,&native);
-    }
+    if (r) return r;
+    if (same) { *target=existing; return 0; }
+    /* One OFD must identify one logical inode inside a view. Distinct
+     * metadata sharing an OCI body gets its own backing on this cold path. */
+    int fd=mdi_backing_open(m->source,source,O_RDONLY|O_NONBLOCK);
+    if (fd<0) return fd;
+    struct stat native;
+    if (fstat(fd,&native)) r=-errno;
+    if (!r && !md_fd_identity_same(md_fd_identity(&native),mdi_physical_id(source))) r=-ESTALE;
+    if (!r) r=mdi_clone_file(m->index,parent->id,target,fd,&native);
     close(fd); return r;
+}
+int mdi_overlay_allocate_special(struct md_inode_store *dst,const char *parent,
+        struct md_inode_store *src,const struct mdi_node *from,struct mdi_node *to,int *fd) {
+    if (from->kind==S_IFREG || !mdi_backing_kind(from->kind)) return -EOPNOTSUPP;
+    char link[PATH_MAX];
+    if (from->kind==S_IFLNK) {
+        ssize_t n=mdi_readlink(src,from,link,sizeof(link),0);
+        if (n<0) return (int)n;
+        if ((size_t)n==sizeof(link)) return -ENAMETOOLONG;
+        link[n]=0;
+    }
+    return mdi_allocate(dst,from->kind,0700,O_RDWR,from->kind==S_IFLNK ? link : NULL,parent,to,fd);
 }
 static int copy_node(struct merge *m, const struct mdi_node *source,
         const struct mdi_node *parent, struct mdi_node *target,const struct stat *observed) {
@@ -222,21 +233,9 @@ static int copy_node(struct merge *m, const struct mdi_node *source,
             if (!r) r=mdi_sources_open(m->index);
             if (!r) *registered=(unsigned)layer+1;
         }
-        if (!r) r=mdi_import_shared(m->index,layer,source->backing,target);
+        if (!r) r=mdi_import_shared(m->index,layer,source->backing,mdi_physical_id(source),target);
         if (r==-EEXIST) r=shared_alias(m,source,parent,target,observed);
-    } else if (source->kind==S_IFDIR || source->kind==S_IFLNK || source->kind==S_IFIFO || source->kind==S_IFSOCK
-            || source->kind==S_IFCHR || source->kind==S_IFBLK) {
-        char link[PATH_MAX];
-        r=0;
-        if (source->kind==S_IFLNK) {
-            ssize_t n=readlinkat(m->source->objects,source->backing,link,sizeof(link));
-            if (n<0) r=-errno;
-            else if ((size_t)n==sizeof(link)) r=-ENAMETOOLONG;
-            else link[n]=0;
-        }
-        if (!r) r=mdi_allocate(m->index,source->kind,0700,O_RDWR,
-            source->kind==S_IFLNK ? link : NULL,parent->id,target,&fd);
-    } else return -EOPNOTSUPP;
+    } else r=mdi_overlay_allocate_special(m->index,parent->id,m->source,source,target,&fd);
     /* Directories receive their final metadata after merging their children. */
     if (!r && source->kind!=S_IFDIR) r=properties(m,source,target,observed);
     if (!r && source->kind!=S_IFDIR) r=alias(m,source,target,1);

@@ -16,6 +16,13 @@ from fixture_executor import FixtureWatchdog
 from kernel_profile import KernelProfile
 
 
+def await_tree(process, wall):
+    # EVENT_WAIT: a single atomic record confirms both guest processes are running.
+    assert select.select([process.stdout], [], [], wall(30))[0], 'guest tree did not start'
+    ready = os.read(process.stdout.fileno(), 6)
+    assert ready == b'ready\n', (ready, process.poll(), process.args)
+
+
 def owner_lifetime(command, wall):
     reader, owner = socket.socketpair()
     process = None
@@ -23,12 +30,11 @@ def owner_lifetime(command, wall):
         process = subprocess.Popen(command + ['--owner-fd', str(owner.fileno()), '--', '/bin/client-guest', 'hold'],
                                    pass_fds=(owner.fileno(),), stdout=subprocess.PIPE)
         owner.close()
-        assert select.select([process.stdout], [], [], wall(30))[0], 'guest did not start'
-        ready = os.read(process.stdout.fileno(), 6)
-        assert ready == b'ready\n', (ready, process.poll(), command)
+        await_tree(process, wall)
         assert not select.select([reader], [], [], 0)[0], 'owner FD closed before tree exit'
         process.terminate()
-        process.communicate(timeout=wall(30))
+        output, _ = process.communicate(timeout=wall(30))
+        assert output == b'', output
         assert process.returncode in (128 + signal.SIGTERM, -signal.SIGTERM), process.returncode
         assert select.select([reader], [], [], 5)[0], 'owner FD survived tree exit'
         assert reader.recv(1) == b''
@@ -46,9 +52,7 @@ def parent_lifetime(cli, instance, wall):
                                 '--', '/bin/client-guest', 'hold'],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
-        # EVENT_WAIT: the guest acknowledges startup before its frontend exits.
-        assert select.select([process.stdout], [], [], wall(30))[0], 'guest did not start'
-        assert process.stdout.read(12) == b'ready\nready\n'
+        await_tree(process, wall)
         process.kill()
         output, _ = process.communicate(timeout=wall(30))
         assert process.returncode == -signal.SIGKILL

@@ -204,17 +204,17 @@ int md_fs_slot_info(struct md_filesystem *fs,const struct md_fs_anchor *origin,s
 int md_fs_slot_stat(struct md_filesystem *fs,const struct md_fs_anchor *origin,struct stat *st,
         const char *proc_path) {
     if (!origin || origin->fd>=0 || origin->kind!=S_IFREG || !origin->mount || origin->child
-            || origin->endpoint.inode || origin->tmpfile_lease>=0) return -EREMOTE;
+            || origin->endpoint.inode || origin->tmpfile_lease>=0) return MD_FS_HOST_PATH;
     if (!S_ISREG(st->st_mode) || st->st_dev!=origin->device || st->st_ino!=origin->inode) return -ESTALE;
     if (md_fs_anchor_native_slot(origin,NULL)) return 0;
-    if (!md_view_inode(origin->mount) || origin->mount->provider || origin->mount->file.ops) return -EREMOTE;
+    if (!md_view_inode(origin->mount) || origin->mount->provider || origin->mount->file.ops) return MD_FS_HOST_PATH;
     struct md_fs_storage_scope scope;
     int r=md_fs_storage_enter(fs,origin->mount,&scope);
     if (!r) {
         r=mdi_observe_regular_stat(scope.store,st,proc_path,origin->native_leaf && !origin->dentry);
         md_fs_storage_leave(&scope);
     }
-    return r==-EXDEV ? -EREMOTE : r;
+    return r==-EXDEV ? MD_FS_HOST_PATH : r;
 }
 static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount *m,const struct observed_link *link,
         const struct md_view_mount *boundary,uint64_t dentry,int native_birth,char *out, size_t size) {
@@ -234,18 +234,24 @@ static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount 
          * detached below that boundary have no reachable pathname. */
         if (m->detached && m!=boundary) return -ENOENT;
         struct stat st;
+        int getattr=1;
         if (link) st=*link->st;
-        else if (fstat(fd,&st)) return -errno;
+        else if (fstat(fd,&st)) {
+            if (errno!=ENOENT || m->backing!=MD_MOUNT_PROC) return -errno;
+            /* A departed task is not this mount's root. The retained proc
+             * dentry still supplies its name; compose it under the same root. */
+            getattr=0;
+        }
         if (m==boundary) {
-            if (!st.st_nlink) return -ENOENT;
+            if (getattr && !st.st_nlink) return -ENOENT;
             int r=backing_dentry_path(fs,fd,m,dentry,native_birth,path,sizeof(path));
             if (r) return r;
             break;
         }
         /* Mount roots use their covered dentry; file binds need no backing
          * name reconstruction and empty overmounts add no path component. */
-        if (!md_view_same(&st,&m->native)) {
-            if (!st.st_nlink) return -ENOENT;
+        if (!getattr || !md_view_same(&st,&m->native)) {
+            if (getattr && !st.st_nlink) return -ENOENT;
             int r=md_view_backing_path(fs,md_mount_fd(m->source),m,root,sizeof(root));
             if (!r && !link) r=backing_dentry_path(fs,fd,m,dentry,native_birth,path,sizeof(path));
             if (r) return r;
@@ -269,15 +275,15 @@ int md_view_native_link(struct md_filesystem *fs,const struct md_fs_anchor *orig
         const struct stat *st,const char *path,char *out,size_t size) {
     /* A proc link already supplied the native leaf's name and identity under
      * the table turn. Compose its mount suffix without opening the leaf. */
-    if (origin->view!=fs->mounts || fs->native_root || fs->store->root_id) return -EREMOTE;
+    if (origin->view!=fs->mounts || fs->native_root || fs->store->root_id) return MD_FS_HOST_PATH;
     if (md_view_inode(origin->mount) && md_view_base(origin->view,origin->mount)) {
         int r=observed_inode(fs,origin,st,path,out,size,NULL);
-        return r==-EXDEV ? -EREMOTE : r;
+        return r==-EXDEV ? MD_FS_HOST_PATH : r;
     }
-    if (!md_fs_anchor_native_slot(origin,NULL) || !origin->mount->source) return -EREMOTE;
+    if (!md_fs_anchor_native_slot(origin,NULL) || !origin->mount->source) return MD_FS_HOST_PATH;
     struct observed_link link={st,path};
     int r=location_path(fs,-1,origin->mount,&link,NULL,0,0,out,size);
-    return r==-EXDEV ? -EREMOTE : r;
+    return r==-EXDEV ? MD_FS_HOST_PATH : r;
 }
 int md_view_path(struct md_filesystem *fs, int fd, struct md_view_mount *m, char *out, size_t size) {
     return md_view_dentry_path(fs,fd,m,0,0,out,size);

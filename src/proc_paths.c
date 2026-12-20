@@ -31,13 +31,8 @@ int md_host_path(const char *p) {
     return word(&p, "proc");
 }
 static enum md_proc_kind network_table(const char **p) {
-    if (word(p,"tcp")) return MD_PROC_NET_TCP;
-    if (word(p,"tcp6")) return MD_PROC_NET_TCP6;
-    if (word(p,"udp")) return MD_PROC_NET_UDP;
-    if (word(p,"udp6")) return MD_PROC_NET_UDP6;
-    if (word(p,"if_inet6")) return MD_PROC_NET_IF_INET6;
-    if (word(p,"route")) return MD_PROC_NET_ROUTE;
-    if (word(p,"ipv6_route")) return MD_PROC_NET_ROUTE6;
+    for (enum md_proc_kind kind=MD_PROC_NET_TCP;kind<=MD_PROC_NET_ROUTE6;++kind)
+        if (word(p,md_proc_network_name(kind))) return kind;
     return MD_PROC_NONE;
 }
 /* Lookup, directory projection and typed control dispatch share this list. */

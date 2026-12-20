@@ -29,6 +29,9 @@ int md_catalogue_open_image(struct md_image_catalogue *, struct md_inode_store *
 int md_catalogue_open_object(struct md_image_catalogue *, struct md_inode_store *, const char *, int,
         struct md_catalogue_delivery *);
 int md_catalogue_object_id(struct md_image_catalogue *, struct md_inode_store *, int, char [33]);
+/* Borrow the storage descriptor behind a sealed image, otherwise the input.
+ * The selected descriptor still needs normal store membership checks. */
+int md_catalogue_original_fd(struct md_image_catalogue *,struct md_inode_store *,int);
 int md_catalogue_path(struct md_image_catalogue *, struct md_inode_store *, int, char *, size_t);
 int md_catalogue_stat(struct md_image_catalogue *, struct md_inode_store *, int, const char *, int, struct stat *);
 void md_catalogue_stat_project(struct md_image_catalogue *, struct stat *);

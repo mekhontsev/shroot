@@ -274,8 +274,8 @@ long md_namespace_paths_resolve(const struct md_fs *fs,const struct md_fs_reques
     unsigned captured=0;
     int entries=q->operation==MD_FS_LINK || q->operation==MD_FS_RENAME || q->operation==MD_FS_SOCKET_BIND;
     for (;;) {
-        long r=md_namespace_request(fs,q,out);
-        if (r!=-EREMOTE) return r;
+        long r=md_namespace_route(fs,q,out);
+        if (r!=MD_FS_HOST_PATH) return r;
         unsigned index=out->result.host_path-1;
         if (index>1 || (captured&(1U<<index))) return -ELOOP;
         captured|=1U<<index;
@@ -339,9 +339,9 @@ static long host_readlink(const struct md_fs *fs, const struct md_proc_path *ref
     struct md_fs_request q = {.operation = MD_FS_PATH, .mode=MD_FS_PATH_DISPLAY, .directory = {fd, -1},
         .capture={{borrowed ? NULL : selected,borrowed ? 0 : O_PATH}}};
     struct md_fs_response out;
-    r = md_namespace_request(fs, &q, &out);
+    r = md_namespace_route(fs, &q, &out);
     if (!r) return link_result(out.data,a);
-    if (r < 0 && r != -EXDEV && (borrowed || out.delivery!=MD_FS_NOT_SENT)) return r;
+    if (r<0 && r!=MD_FS_HOST_FD && (borrowed || out.delivery!=MD_FS_NOT_SENT)) return r;
     /* A retained logical target owns its name. Its native carrier may name an
      * unrelated object, especially when another runtime supplies that carrier. */
     long n=RAW4(readlinkat,AT_FDCWD,path,text,sizeof(text)-1);
@@ -600,13 +600,14 @@ static long host_call(const struct md_fs *fs, const char *exe, long nr, const un
         while (*relative=='/') ++relative;
         result=md_namespace_path_call(fs,nr,args,operand,*relative ? relative : ".");
     } else result=target_call(fs,nr,args,operand);
-    if (result==-EXDEV) result=native_call(fs,nr,args);
+    if (result==MD_FS_HOST_FD) result=native_call(fs,nr,args);
     if (owned>=0) RAW1(close,owned);
     return result;
 }
 long md_namespace_host_call(const struct md_fs *fs,const char *exe,long nr,const unsigned long *a,
         unsigned path_index,const char *path,uint64_t proc_namespace) {
     long result=host_call(fs,exe,nr,a,path_index,path,proc_namespace);
+    if (result==MD_FS_HOST_FD) return -EXDEV;
     if (result==-EBADF && nr!=SYS_inotify_add_watch) {
         /* Borrowing a proc target is an internal FD operation. A closed target
          * is a missing pathname to the caller, not an invalid syscall dirfd. */

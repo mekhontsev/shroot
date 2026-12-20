@@ -5,6 +5,7 @@ import subprocess
 import tarfile
 
 from bundle_layout import elf_details, elf_interpreter
+from image_fixture_io import FixtureDirectories
 
 
 def installed_resolver(build, store, destination, *, timeout=30):
@@ -43,29 +44,15 @@ def archive_fixture(build, archive, *, binaries=(), directories=(), timeout=30):
         return entry
 
     with tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT) as tar:
-        # Implicit archive parents are private. Declare the entire path so
-        # users other than the importer can reach programs and their loader.
-        declared = {Path('.')}
-
-        def directory(path):
-            if path.is_absolute() or '..' in path.parts:
-                raise ValueError(f'not a fixture directory: {path}')
-            if path in declared:
-                return
-            directory(path.parent)
-            entry = tarfile.TarInfo(str(path))
-            entry.type = tarfile.DIRTYPE
-            entry.mode = 0o1777 if path == Path("tmp") else 0o755
-            tar.addfile(entry)
-            declared.add(path)
+        parents = FixtureDirectories(tar)
 
         def install(source, name):
             path = Path(name)
-            directory(path.parent)
+            parents.add(path.parent)
             tar.add(source, arcname=str(path), filter=installed_file)
 
         for name in ("tmp", "etc", *directories):
-            directory(Path(name))
+            parents.add(name)
         install(build / "client-guest", "bin/client-guest")
         libraries = set()
         for path, name in binaries:

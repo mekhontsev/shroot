@@ -137,7 +137,10 @@ static void create_leaf(int directory) {
     path_opens=path_stats=0;
     int fd=md_host_open_resolved(directory,"new",&how);
     assert(fd>=0 && path_opens==1 && !path_stats);
-    assert(fcntl(fd,F_GETFD)==0 && !(md_test_status_flags(fd)&O_NOFOLLOW));
+    int descriptor=fcntl(fd,F_GETFD),status=md_test_status_flags(fd);
+    if (descriptor || (status&O_NOFOLLOW))
+        fprintf(stderr,"exclusive create: descriptor=%d status=%#x\n",descriptor,status);
+    assert(!descriptor && !(status&O_NOFOLLOW));
     assert(write(fd,"abc",3)==3 && !close(fd));
     assert(md_host_open_resolved(directory,"new",&how)==-EEXIST);
     assert(md_host_open_resolved(directory,"linkfile",&how)==-EEXIST);

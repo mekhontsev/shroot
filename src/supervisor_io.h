@@ -59,7 +59,6 @@ void wait_poll_start(struct thread *t,enum phase phase);
 int wait_poll_entry(struct thread *t);
 void control_park(struct thread *t);
 void control_reply(struct thread *t,long result);
-struct thread *control_deadline_owner(void);
 void control_progress(struct thread *t);
 void outgoing_start(struct thread *t);
 void socket_unwatch(struct thread *t);

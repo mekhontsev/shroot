@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -56,6 +57,26 @@ static inline void md_test_fd_restore(struct md_test_fd_capacity scope) {
     if (scope.guard>=0) assert(!close(scope.guard));
 }
 
+/* CLONE_FILES: adjust only the receiver's quota. Even temporary probe
+ * descriptors would change the table observed by its surviving peer.
+ * The table must be stable until the receiver starts its operation. */
+static inline struct rlimit md_test_fd_receiver_limit(unsigned available) {
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    for (rlim_t fd=0;fd<saved.rlim_cur && fd<=INT_MAX;++fd) {
+        if (fcntl((int)fd,F_GETFD)>=0) continue;
+        assert(errno==EBADF);
+        if (available) { --available; continue; }
+        struct rlimit limit=saved;
+        limit.rlim_cur=fd;
+        assert(!setrlimit(RLIMIT_NOFILE,&limit));
+        return saved;
+    }
+    /* No further hole: the inherited limit may already be exact. */
+    assert(!available);
+    return saved;
+}
+
 /* Unlike md_test_fd_slots(), these fixtures need a fixed SCM_RIGHTS quota
  * or an actual saturated interval. Set the limit before cloning a task
  * which must inherit it; CLONE_FILES alone does not share rlimits. */
@@ -73,18 +94,21 @@ static inline struct rlimit md_test_fd_limit(void) {
 
 /* A child which exits with its private table may omit the release list.
  * The last allocated number is not necessarily the limit minus one. */
-static inline int md_test_fd_fill(struct md_test_fd_fill *fill,int source) {
+static inline int md_test_fd_fill_bounded(int source,unsigned limit,int *held,unsigned *count) {
     int last=-1,fd;
     while ((fd=fcntl(source,F_DUPFD_CLOEXEC,0))>=0) {
-        assert(fd<MD_TEST_FD_LIMIT);
-        if (fill) {
-            assert(fill->count<MD_TEST_FD_LIMIT);
-            fill->held[fill->count++]=fd;
+        assert((unsigned)fd<limit);
+        if (held) {
+            assert(*count<limit);
+            held[(*count)++]=fd;
         }
         last=fd;
     }
     assert(errno==EMFILE);
     return last;
+}
+static inline int md_test_fd_fill(struct md_test_fd_fill *fill,int source) {
+    return md_test_fd_fill_bounded(source,MD_TEST_FD_LIMIT,fill ? fill->held : NULL,fill ? &fill->count : NULL);
 }
 
 static inline int md_test_fd_fill_child(int source,unsigned slots) {

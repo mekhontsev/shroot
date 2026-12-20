@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "socket_abi.h"
 #include "launch_registry.h"
-#include <linux/netlink.h>
 #include "adapter_buffer.h"
 #include "control_file.h"
 #include "cooperative_native.h"
@@ -50,6 +49,7 @@
 #include "supervisor_actors.h"
 #include "supervisor_debug.h"
 #include "supervisor_descriptors.h"
+#include "supervisor_domain.h"
 #include "supervisor_execution.h"
 #include "supervisor_fs.h"
 #include "supervisor_internal.h"
@@ -183,6 +183,7 @@ void control_pending_complete(struct thread *t,long result) {
     struct md_control_pending *pending=t->control.pending;
     t->control.pending=NULL;
     if (!pending) return;
+    if (!t->entry.wait_complete) wait_timer_cancel(t);
     if (result>=0 && pending->copied) {
         CHECK(!t->control.publication);
         t->control.publication=pending;
@@ -294,7 +295,7 @@ void ipc_events_ready(void) {
         struct thread *t=threads;
         while (t && (!t->pid || t->io.event!=events[i].data.u64)) t=t->next;
         if (!t) continue;
-        if (t->entry.wait.complete==ipc_wait_shared) {
+        if (t->entry.wait_complete==ipc_wait_shared) {
             entry_wait_complete(t,0); continue;
         }
         CHECK(t->phase==IPC_WAITING);
@@ -335,9 +336,11 @@ int wait_poll_entry(struct thread *t) {
 }
 
 void control_park(struct thread *t) {
-    if (t->phase==CONTROL_WAIT_ENTRY || t->phase==CONTROL_WAITING) return;
-    if (entry_wait_begin(t,t->control.pending ? t->control.pending->deadline : INT64_MAX,control_wait_shared)) return;
-    if (t->entry.stop.resume==control_park) return;
+    int parked=t->phase==CONTROL_WAIT_ENTRY || t->phase==CONTROL_WAITING || t->entry.stop.resume==control_park;
+    int64_t deadline=t->control.pending ? t->control.pending->deadline : INT64_MAX;
+    if (!parked && entry_wait_begin(t,deadline,control_wait_shared)) return;
+    if (t->control.pending) wait_timer_set(t,deadline);
+    if (parked) return;
     if (entry_require_stop(t,MD_CONTEXT_WAIT,0,control_park)) return;
     if (t->control.done) {
         t->control.done=0; control_deliver(t,t->control.result); return;
@@ -373,21 +376,6 @@ void control_reply(struct thread *t,long result) {
     t->control.done=1; t->control.result=result;
     if (t->phase==CONTROL_WAITING && !t->listening)
         tracee_request(t,PTRACE_INTERRUPT,NULL,NULL,"control-ready");
-}
-
-struct thread *control_deadline_owner(void) {
-    struct md_pending_queue *queue=&retry_queues[RETRY_CONTROL>=RETRY_FD];
-    struct thread *first=NULL;
-    /* The continuation registry already owns every active control wait.
-     * Idle and retired thread slots have no deadline to inspect. */
-    for (unsigned i=0;i<2;++i) for (struct md_pending_node *node=queue->lists[i].first;node;node=node->next) {
-        struct retry_owner *owner=(struct retry_owner *)node;
-        if (!(owner->mask&RETRY_CONTROL)) continue;
-        struct thread *t=owner->thread;
-        CHECK(t->pid && t->control.pending);
-        if (!first || t->control.pending->deadline<first->control.pending->deadline) first=t;
-    }
-    return first;
 }
 
 void control_progress(struct thread *t) {
@@ -463,7 +451,9 @@ static void outgoing_exported(void *context, struct md_task_helper_result result
     }
     if (!owner->brokered) t->kernel_stopped=1;
     int error=(int)result.value;
-    if (!error && (!result.received || result.received->count!=owner->input.count)) error=-EPROTO;
+    if (!error && result.received && result.received->truncated)
+        error=md_fd_message_truncate(owner->message,result.received->count-1);
+    else if (!error && (!result.received || result.received->count!=owner->input.count)) error=-EPROTO;
     if (!error && !origin_service) error=md_ipc_origins_new(filesystem,registration.id,&origin_service);
     if (!error) error=md_ipc_origins_send(origin_service,owner->message,result.received,
         &owner->context,&owner->options,outgoing_prepared,owner,&owner->preparation);
@@ -497,7 +487,8 @@ static void outgoing_capture_task(struct thread *t) {
     int error=task_observe_exit(t);
     if (!error) {
         struct md_task_helper_request request={.kind=MD_TASK_HELPER_EXPORT,
-            .descriptors=owner->input.keep,.descriptor_count=owner->input.count,.captured=outgoing_captured};
+            .descriptors=owner->input.keep,.descriptor_count=owner->input.count,.outgoing_rights=1,
+            .captured=outgoing_captured};
         error=md_task_helper_begin(helpers,t->pid,t->tgid,&owner->continuation,&abi,t->memory,&t->fs.buffer,
             &request,outgoing_exported,owner);
     }
@@ -521,7 +512,6 @@ void outgoing_start(struct thread *t) {
     if (!error) {
         owner->context.actor=t->pid; owner->context.peer=t->tgid;
         owner->context.authenticated=owner->context.has_identity=1;
-        owner->brokered|=reusable_io_channel(t);
         error=md_fs_order_complete(&owner->fs_order);
     }
     if (!error && owner->input.count>1)
@@ -541,6 +531,9 @@ void outgoing_start(struct thread *t) {
             return;
         }
     }
+    /* A send transfers existing descriptors. It must not install a channel
+     * in the caller's table, even after a descriptor sweep. */
+    if (!error) owner->brokered=reusable_io_channel(t);
     owner->stage=OUTGOING_CAPTURE;
     if (!error && owner->brokered) { ipc_capture_step(t,MD_FS_BUFFER_IPC_CAPTURE_READY,0); return; }
     if (error) outgoing_complete(owner,(struct md_task_helper_result){.value=error,.descriptor=-1});
@@ -675,7 +668,8 @@ static void ipc_capture_step(struct thread *t, unsigned command, long value) {
     }
     if (!error && command==MD_FS_BUFFER_IPC_CAPTURE_OBSERVED)
         error=md_fd_capture_observed(capture,order->table,frame);
-    if (!error) error=md_fd_capture_progress(capture,order->table,t->tgid,out ? out->input.count : 1,frame);
+    if (!error) error=md_fd_capture_progress(capture,order->table,t->tgid,out ? out->input.count : 1,
+        out ? MD_FD_CAPTURE_OUTGOING : MD_FD_CAPTURE_EXACT,frame);
     if (error>0) { buffer_reply(t,error); return; }
     struct md_received_fds *received=error ? NULL : md_fd_capture_take(capture);
     if (!error && !received) error=-EPROTO;
@@ -822,7 +816,7 @@ void socket_events_ready(void) {
         struct thread *t=find_thread((pid_t)events[i].data.u32);
         if (t && ((t->io.outgoing && t->io.outgoing->io_waiting) || (t->io.receive && t->io.receive->io_waiting)
                 || (t->readiness && t->readiness->io_waiting))) {
-            if (t->entry.wait.complete==socket_wait_shared) {
+            if (t->entry.wait_complete==socket_wait_shared) {
                 entry_wait_complete(t,0); continue;
             }
             CHECK(t->phase==SOCKET_WAITING || t->phase==SOCKET_WAIT_ENTRY || readiness_waiting(t));
@@ -886,7 +880,11 @@ void receive_start(struct thread *t) {
     }
     if (!error) {
         int reuse=reusable_io_channel(t);
-        if (!reuse && !owner->network.number && (owner->brokered ? owner->request.accepts_rights!=0
+        /* An ordinary IP send with control data needs the socket's true
+         * domain, not a persistent FD for rights it cannot transfer. */
+        if (!reuse && (owner->network.number
+            ? owner->network.number==SYS_sendmsg && !owner->network.endpoint
+            : owner->brokered ? owner->request.accepts_rights!=0
                 : md_process_nofile_can_reserve(t->resources.process))) {
             /* A new channel would occupy a rights slot. A private receive
              * would export its socket and rights only AFTER consuming data,
@@ -918,10 +916,10 @@ static void receive_begin(struct thread *t, const struct user_pt_regs *regs,unsi
         if (command==MD_BUFFER_NETWORK_DATA) {
             owner->brokered=1; owner->network.number=t->execution.request.nr;
             owner->network.identity=&t->identity;
-            for (unsigned i=0;i<6;++i) owner->network.args[i]=t->execution.request.args[i];
+            domain_network_arguments(&t->execution.request,owner->network.args);
             if (owner->network.number==SYS_sendmmsg) {
                 owner->network.number=SYS_sendmsg;
-                owner->network.args[2]=t->execution.request.args[3];
+                owner->network.args[2]=owner->network.args[3];
             }
             owner->request.socket=(int)t->execution.request.args[0];
         }
@@ -1112,8 +1110,8 @@ void io_buffer_control(struct thread *t,const struct supervisor_control_request 
         struct md_buffer_span span;
         result=md_buffer_span(&t->fs.buffer,&span);
         if (result) break;
-        struct md_device_events *events=md_fs_worker_device_events(filesystem);
-        result=events && t->execution.request.args[0]==AF_NETLINK && t->execution.request.args[2]==NETLINK_KOBJECT_UEVENT
+        struct md_device_events *events=domain_socket_events(&t->execution.request);
+        result=events
             ? md_device_events_socket(events,(int)t->execution.request.args[1],&t->fs.open.object,&t->fs.open.fd)
             : md_network_socket_open(t->resources.network,&t->identity,(int)t->execution.request.args[0],
                 (int)t->execution.request.args[1],(int)t->execution.request.args[2],&t->fs.open.object,&t->fs.open.fd);
@@ -1163,7 +1161,7 @@ void io_buffer_control(struct thread *t,const struct supervisor_control_request 
 
 static struct receive_owner *receive_prepare(struct thread *t,unsigned policy) {
     if (t->execution.request.nr!=SYS_recvmsg || !t->execution.prepared || !t->endpoint[0]
-            || (policy&(MD_DISPATCH_NETWORK_DATA|MD_DISPATCH_NETWORK_CONTROL|MD_DISPATCH_DEVICE_EVENTS|MD_DISPATCH_OFFLINE_SOCKET))
+            || (policy&(MD_DISPATCH_NETWORK_ADAPTER|MD_DISPATCH_OFFLINE_SOCKET))
             || t->io.receive || t->descriptors.order.table || t->descriptors.running || t->descriptors.fs_order.fs
             || t->debug.options || t->debug.call_active || t->debug.step_call
             || md_debugger_traced(debugger,t->pid)) return NULL;
@@ -1347,7 +1345,7 @@ static void control_interrupted(struct thread *t,long value) {
      * writes/ioctls. Ordinary IO retains its unadmitted/no-prefix rule. */
     enum call_restart retry=interrupted ? control_wait_restart(t) : 0;
     retry_clear(t,RETRY_CONTROL); retry_clear(t,RETRY_PROC_IO);
-    if (t->control.pending) { t->control.pending->dispose(t->control.pending); t->control.pending=NULL; }
+    control_pending_complete(t,-ECANCELED);
     CHECK(!md_proc_file_io_cancel(&t->proc.io));
     t->proc.waiting=0;
     control_deliver(t,retry ? retry : interrupted ? -EINTR : value<0 ? value : -EIO);

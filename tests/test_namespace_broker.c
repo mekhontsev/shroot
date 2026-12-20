@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "namespace_broker.h"
 #include "fs_buffer.h"
+#include "fd_selector.h"
 #include "notification_result.h"
 #include "fs_mounts.h"
 #include "task_resources.h"
@@ -14,6 +15,7 @@
 #include "entry_wakeup.h"
 #include "process_owner.h"
 #include "test_fd_count.h"
+#include "test_directory_record.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -45,6 +47,7 @@
 
 static atomic_int cancel_pid;
 static atomic_int queued_admission;
+static atomic_int created_for_delivery;
 static atomic_int deferred_operation, deferred_ready, deferred_created, deferred_destroyed;
 static int deferred_can_resume(struct md_fs_continuation *continuation) {
     (void)continuation;
@@ -66,7 +69,15 @@ void __wrap_md_fs_context_execute(struct md_fs_context *context,const struct md_
         struct md_fs_result *result,const struct md_fs_output *output) {
     int operation=atomic_load_explicit(&deferred_operation,memory_order_acquire);
     if (!operation || request->operation!=(unsigned)operation || request->actor!=getpid()) {
-        __real_md_fs_context_execute(context,request,result,output); return;
+        __real_md_fs_context_execute(context,request,result,output);
+        if (request->operation==MD_FS_OPEN && result->fd>=0
+                && atomic_load_explicit(&created_for_delivery,memory_order_acquire)==-1) {
+            assert((request->flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL));
+            assert(write(result->fd,"held",4)==4);
+            atomic_store(&created_for_delivery,result->fd+1);
+            atomic_store_explicit(&queued_admission,1,memory_order_release);
+        }
+        return;
     }
     atomic_store(&deferred_operation,0);
     assert(output && output->continuation && !*output->continuation);
@@ -79,7 +90,7 @@ void __wrap_md_fs_context_execute(struct md_fs_context *context,const struct md_
     atomic_store_explicit(&deferred_created,1,memory_order_release);
 }
 static struct md_fd_origins *queued_table;
-static pid_t queued_owner;
+static pid_t queued_owner,delivery_pid;
 int __real_md_fd_order_begin(struct md_fd_origins *,struct md_fd_order *,struct md_resource_wakeup *);
 int __wrap_md_fd_order_begin(struct md_fd_origins *table,struct md_fd_order *turn,struct md_resource_wakeup *wake) {
     if (atomic_load_explicit(&queued_admission,memory_order_acquire)==1
@@ -170,17 +181,17 @@ static void reader(int socket,int directory,int cancel,pid_t parent) {
     assert(syscall(SYS_getdents64,directory,partial+page-16,sizeof(data))==-1 && errno==EFAULT);
     assert(!munmap(partial,page*2));
     for (;;) {
-        long n=syscall(SYS_getdents64,directory,data,sizeof(data)); assert(n>=0);
+        long n=syscall(SYS_getdents64,directory,data,sizeof(data)); assert(n>=0 && (size_t)n<=sizeof(data));
         if (!n) break;
         for (size_t at=0;at<(size_t)n;) {
-            struct md_directory_entry *entry=(void *)(data+at);
-            assert(entry->size>offsetof(struct md_directory_entry,name) && at+entry->size<=(size_t)n);
-            if (strcmp(entry->name,".") && strcmp(entry->name,"..")) {
-                unsigned index=96;
-                assert(sscanf(entry->name,"entry-%u",&index)==1 && index<96 && !seen[index]++);
+            struct md_directory_entry entry;
+            const char *name=md_test_directory_record(data+at,(size_t)n-at,&entry); assert(name);
+            if (strcmp(name,".") && strcmp(name,"..")) {
+                unsigned index=md_test_directory_index(name,"entry-",3);
+                assert(index<96 && !seen[index]++);
                 ++count;
             }
-            at+=entry->size;
+            at+=entry.size;
         }
     }
     if (count!=96) fprintf(stderr,"directory entries: expected=96 actual=%u cancelled=%d\n",count,cancel);
@@ -194,7 +205,43 @@ static void unexpected_completion(pid_t pid,struct md_broker_completion *result)
     fprintf(stderr,"unexpected open recovery: pid=%d error=%d\n",pid,result->result.error);
     assert(0);
 }
-static void failed_opens(const char *store,int checked) {
+static void cancelled_open(pid_t pid,struct md_broker_completion *result) {
+    assert(pid==delivery_pid && !result->notification_live && !result->result.error);
+    int fd=result->opened.fd;
+    assert(result->call.nr==SYS_openat && fd>=0 && atomic_exchange(&created_for_delivery,0)==fd+1);
+    assert(lseek(fd,0,SEEK_CUR)==4 && write(fd,"!",1)==1);
+    md_fs_buffer_open_release(&result->opened);
+}
+static void interrupt_delivery(struct md_namespace_broker *broker,struct md_fs_worker *worker,
+        pid_t child,int socket) {
+    /* EVENT_WAIT: the create ran, but the result has not taken its table turn. */
+    while (atomic_load_explicit(&queued_admission,memory_order_acquire)!=2) sched_yield();
+    struct md_fd_order holder={0};
+    assert(md_fd_order_begin(queued_table,&holder,NULL)==1 && !md_fd_order_start(&holder));
+    struct pollfd ready={.fd=md_fs_worker_fd(worker),.events=POLLIN};
+    while (poll(&ready,1,0)==1) assert(!md_fs_worker_dispatch(worker));
+    int stopped=0;
+    assert(md_broker_native_borrow(broker,child,&stopped)==-EBUSY);
+    atomic_store_explicit(&queued_admission,3,memory_order_release);
+    /* EVENT_WAIT: the blocked borrower is notified while still holding the table. */
+    assert(poll(&ready,1,5000)==1 && !md_fs_worker_dispatch(worker));
+    assert(md_broker_native_borrow(broker,child,&stopped)==1 && !stopped);
+    assert(!kill(child,SIGUSR1));
+    char byte;
+    assert(read(socket,&byte,1)==1 && byte=='s');
+    md_broker_native_return(broker,child);
+    md_fs_worker_wake(worker);
+    /* The cancelled delivery must return its original OFD before the table
+     * owner can progress. Reopening would lose the offset or hit EEXIST. */
+    while (atomic_load(&created_for_delivery)) {
+        assert(poll(&ready,1,5000)==1 && !md_fs_worker_dispatch(worker));
+    }
+    md_broker_completion_taken(broker,child);
+    assert(!md_fd_order_complete(&holder));
+    atomic_store(&queued_admission,0);
+    assert(write(socket,"r",1)==1);
+}
+static void open_replies(const char *store,int checked) {
     unsigned before=md_test_open_fds();
     int sockets[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,sockets));
     pid_t parent=getpid(),child=fork(); assert(child>=0);
@@ -211,6 +258,14 @@ static void failed_opens(const char *store,int checked) {
             assert(open("/entries",O_WRONLY)==-1 && errno==EISDIR);
             assert(open("/entries/entry-000",O_CREAT|O_EXCL|O_RDWR,0600)==-1 && errno==EEXIST);
         }
+        if (!checked) {
+            struct sigaction action={.sa_handler=interrupted};
+            signal_pipe[1]=sockets[1];
+            sigemptyset(&action.sa_mask); assert(!sigaction(SIGUSR1,&action,NULL));
+            assert(open("/cancel-delivery",O_CREAT|O_EXCL|O_RDWR,0600)==-1 && errno==EINTR);
+            assert(read(sockets[1],&byte,1)==1 && byte=='r');
+            assert(open("/cancel-delivery",O_CREAT|O_EXCL|O_RDWR,0600)==-1 && errno==EEXIST);
+        }
         assert(write(sockets[1],"d",1)==1); _exit(0);
     }
     close(sockets[1]); int fd=receive_listener(sockets[0]);
@@ -225,10 +280,15 @@ static void failed_opens(const char *store,int checked) {
     assert(!md_task_registry_publish(tasks,child,child,&id,&resources));
     struct md_namespace_broker *broker=md_broker_create(worker,1,unexpected_delegate); assert(broker);
     if (checked) md_broker_require_fd_checkpoint(broker);
-    md_broker_completion_handler(broker,unexpected_completion);
+    md_broker_completion_handler(broker,checked ? unexpected_completion : cancelled_open);
+    if (!checked) {
+        queued_owner=syscall(SYS_gettid); queued_table=resources.files; delivery_pid=child;
+        atomic_store_explicit(&created_for_delivery,-1,memory_order_release);
+    }
     assert(!md_broker_task(broker,child,MD_BROKER_READ|MD_BROKER_OPEN,0,0,NULL,1));
     md_broker_listen(broker,fd);
     assert(write(sockets[0],"r",1)==1);
+    if (!checked) interrupt_delivery(broker,worker,child,sockets[0]);
     for (;;) {
         struct pollfd events[]={{sockets[0],POLLIN,0},{md_fs_worker_fd(worker),POLLIN,0}};
         /* EVENT_WAIT: direct replies complete without a supervisor recovery. */
@@ -240,6 +300,16 @@ static void failed_opens(const char *store,int checked) {
     int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
     assert(!md_fs_worker_error(worker)); md_broker_forget(broker,child);
     assert(!md_fs_worker_stop(worker)); md_broker_destroy(broker);
+    if (!checked) {
+        queued_table=NULL;
+        struct md_inode_store *s=NULL;
+        assert(!md_inode_store_open(store,0,&s));
+        int file=md_inode_open(s,-1,"/cancel-delivery",O_RDONLY,0);
+        char data[6];
+        assert(file>=0 && read(file,data,sizeof(data))==5 && !memcmp(data,"held!",5));
+        assert(!close(file)); md_inode_store_close(s);
+        puts("PASS cancelled open delivery: original OFD recovered once behind a busy table");
+    }
     md_task_registry_destroy(tasks); md_identity_release(&id);
     md_domain_release(resources.fs); md_fd_origins_release(resources.files);
     close(fd); close(sockets[0]); assert(md_test_open_fds()==before);
@@ -367,7 +437,9 @@ static void discovery(const char *store) {
     puts("PASS broker discovery cache: 32 sites, bounded repeat suppression, evicted-site retry and new owner");
     puts("PASS broker admission: entry and discovery flags do not authorize raw notifications");
 }
-static void completed_result(const char *store,int nr,int checked) {
+static void result_destroy(struct md_fd_object *object) { (void)object; }
+enum result_consumer { RESULT_REPLAY, RESULT_SELECTOR, RESULT_DISCARD };
+static void completed_result(const char *store,int nr,int checked,int typed,enum result_consumer consumer) {
     unsigned before=md_test_open_fds();
     struct seccomp_data call={.nr=nr,.arch=AUDIT_ARCH_AARCH64,.instruction_pointer=(uintptr_t)result_return,
         .args={6,11,22,33,44,55}};
@@ -416,13 +488,16 @@ static void completed_result(const char *store,int nr,int checked) {
     struct md_namespace_broker *broker=md_broker_create(worker,1,unexpected_delegate); assert(broker);
     assert(!md_broker_task(broker,child,0,0,0,NULL,1));
     long value=-123;
-    assert(!md_broker_result_finish(broker,child,&value) && value==-123);
+    assert(!md_broker_result_finish(broker,child,&value,NULL) && value==-123);
     if (checked) md_broker_require_fd_checkpoint(broker);
     int checkpoint=checked && nr==SYS_gettid;
     assert(md_broker_result_interrupted(broker,child,-EINTR)==-EPERM);
-    assert(md_broker_result_begin(broker,child,&call,files,source,NULL,O_CLOEXEC)==checked);
+    const struct md_fd_object_type type={.destroy=result_destroy,.selectors=1U<<MD_FD_SELECTOR_PROC};
+    struct md_fd_object object;
+    md_fd_object_init(&object,&type);
+    assert(md_broker_result_begin(broker,child,&call,files,source,typed ? &object : NULL,O_CLOEXEC,typed ? type.selectors : 0)==checked);
     assert(md_broker_result_interrupted(broker,child,-EACCES)==(checkpoint ? -EACCES : -EPERM));
-    assert(md_broker_result_begin(broker,child,&call,files,source,NULL,O_CLOEXEC)==-EBUSY);
+    assert(md_broker_result_begin(broker,child,&call,files,source,NULL,O_CLOEXEC,0)==-EBUSY);
     /* No request is pending. A valid flag reaches ID lookup; an unknown
      * flag fails validation before lookup. Neither outcome installs an FD. */
     struct seccomp_notif_addfd probe={.flags=SECCOMP_ADDFD_FLAG_SEND,.srcfd=source,.newfd_flags=O_CLOEXEC};
@@ -434,16 +509,41 @@ static void completed_result(const char *store,int nr,int checked) {
     /* EVENT_WAIT: child confirms the kernel result and rejection of replay. */
     assert(read(channel[0],&result,sizeof(result))==sizeof(result));
     assert(md_broker_result_interrupted(broker,child,-EINTR)==(checkpoint ? result : -EPERM));
-    assert(md_broker_result_finish(broker,child,&value)==(checked ? MD_RESULT_INSTALLED : MD_RESULT_REPLIED) && value==result);
+    /* A peer may replace the slot as soon as the kernel returns it. Only a
+     * result still requiring selector installation may hold that peer back. */
+    struct md_fd_order peer={0};
+    int installed=typed && result>=0;
+    assert(md_fd_order_begin(files,&peer,NULL)==!installed);
+    struct md_fd_activation activation={0};
+    /* A selector checkpoint and cancellation both omit the scalar. Only
+     * cancellation retires the installed slot's turn at this boundary. */
+    int outcome=md_broker_result_finish(broker,child,consumer==RESULT_REPLAY ? &value : NULL,
+        consumer==RESULT_DISCARD ? NULL : &activation);
+    assert(outcome==(checked ? MD_RESULT_INSTALLED : MD_RESULT_REPLIED));
+    assert(value==(consumer==RESULT_REPLAY ? result : -123));
+    assert(!!activation.files.table==(installed && consumer!=RESULT_DISCARD));
+    if (activation.files.table) {
+        assert(activation.number==result && md_fd_order_state(&peer)==MD_RESOURCE_ORDER_QUEUED);
+        assert(!md_fd_order_complete(&activation.files));
+    }
+    assert(!md_fd_order_start(&peer));
+    if (installed) {
+        struct md_fd_object *published=md_fd_origins_object(files,(int)result,NULL);
+        assert(published==&object);
+        md_fd_object_release(published);
+    }
+    assert(!md_fd_order_complete(&peer));
     assert(md_broker_result_interrupted(broker,child,-EINTR)==-EPERM);
-    value=-123; assert(!md_broker_result_finish(broker,child,&value) && value==-123);
+    value=-123; assert(!md_broker_result_finish(broker,child,&value,NULL) && value==-123);
     assert(write(channel[0],"f",1)==1);
     int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
     assert(!md_fs_worker_error(worker)); md_broker_forget(broker,child);
     assert(!md_fs_worker_stop(worker)); md_broker_destroy(broker);
     md_task_registry_destroy(tasks); md_fd_origins_release(files);
+    assert(atomic_load(&object.references)==1);
+    md_fd_object_release(&object);
     assert(!close(source) && !close(fd) && !close(channel[0]) && md_test_open_fds()==before);
-    printf("PASS completed FD result: carrier=%d exact arguments, rejected replay, confirmed result and no FD leak\n",nr);
+    printf("PASS completed FD result: carrier=%d consumer=%d exact arguments, rejected replay, confirmed result and no FD leak\n",nr,consumer);
 }
 static unsigned native_provider_released;
 static void native_provider_release(struct md_fd_object *object) {
@@ -480,7 +580,7 @@ static void proc_pin_error(struct md_filesystem *fs,const struct md_inode_bounda
         const struct md_fs_output *output,int error) {
     for (unsigned op=0;op<2;++op) {
         struct md_fs_request q={.operation=op ? MD_FS_STAT : MD_FS_READLINK};
-        struct md_fs_result out={.fd=-1,.error=-EREMOTE};
+        struct md_fs_result out={.fd=-1,.error=MD_FS_HOST_PATH};
         md_fs_native_boundary(fs,boundary,&q,&out,output);
         assert(out.error==error);
     }
@@ -563,7 +663,7 @@ static void managed_proc_pins(struct md_inode_store *store,struct md_task_regist
             boundary.proc_namespace=view ? md_pid_namespace_inode(NULL) : 0;
             boundary.proc_link_mount=view ? UINT64_C(0x123456789) : 0;
             struct md_fs_request q={.operation=MD_FS_READLINK};
-            struct md_fs_result out={.fd=-1,.error=-EREMOTE};
+            struct md_fs_result out={.fd=-1,.error=MD_FS_HOST_PATH};
             md_fs_native_boundary(&fs,&boundary,&q,&out,&output);
             assert(!out.error && out.size==strlen(names[i]) && !memcmp(data,names[i],out.size));
             if (i==SLOT_INODE) {
@@ -576,7 +676,7 @@ static void managed_proc_pins(struct md_inode_store *store,struct md_task_regist
             assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
 
             q=(struct md_fs_request){.operation=MD_FS_STAT,.mode=MD_FS_STAT_MOUNT};
-            out=(struct md_fs_result){.fd=-1,.error=-EREMOTE};
+            out=(struct md_fs_result){.fd=-1,.error=MD_FS_HOST_PATH};
             md_fs_native_boundary(&fs,&boundary,&q,&out,&output);
             assert(!out.error && out.info.inode==st.st_ino && out.info.mode==st.st_mode
                 && out.info.device==st.st_dev && out.info.mount_id==expected.mount_id
@@ -585,7 +685,7 @@ static void managed_proc_pins(struct md_inode_store *store,struct md_task_regist
             assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
             if (view) {
                 q.flags=AT_SYMLINK_NOFOLLOW;
-                out=(struct md_fs_result){.fd=-1,.error=-EREMOTE};
+                out=(struct md_fs_result){.fd=-1,.error=MD_FS_HOST_PATH};
                 md_fs_native_boundary(&fs,&boundary,&q,&out,&output);
                 assert(!out.error && S_ISLNK(out.info.mode) && out.info.mount_id==boundary.proc_link_mount);
                 assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
@@ -596,12 +696,12 @@ static void managed_proc_pins(struct md_inode_store *store,struct md_task_regist
              * Nor may a known target TID bypass a nonexistent task alias. */
             fs.actor=&peer;
             peer.identity.gid.fs++;
-            proc_pin_error(&fs,&boundary,&output,-EREMOTE);
+            proc_pin_error(&fs,&boundary,&output,MD_FS_HOST_PATH);
             peer.identity.gid.fs--;
             char alias[96];
             snprintf(alias,sizeof(alias),"/proc/%d/task/%d/fd/%d",peer.tgid,getpid(),opened.fd);
             struct md_inode_boundary missing={.path=alias,.capacity=sizeof(alias)};
-            proc_pin_error(&fs,&missing,&output,-EREMOTE);
+            proc_pin_error(&fs,&missing,&output,MD_FS_HOST_PATH);
             assert(read(watch,&event,sizeof(event))==-1 && errno==EAGAIN);
         }
         fs.actor=&actor;
@@ -706,7 +806,7 @@ static void managed_proc_reads(const char *store,const char *native_path) {
                 selected.proc_link_mount=i==2 ? UINT64_C(0x123456789) : 0;
                 struct md_fs_request stat={.operation=MD_FS_STAT,.mode=MD_FS_STAT_MOUNT,
                     .flags=i ? AT_SYMLINK_NOFOLLOW : 0};
-                struct md_fs_result result={.fd=-1,.error=-EREMOTE};
+                struct md_fs_result result={.fd=-1,.error=MD_FS_HOST_PATH};
                 md_fs_native_boundary(&fs,&selected,&stat,&result,&output);
                 assert(!result.error && result.info.mount_id==
                     (i==2 ? selected.proc_link_mount : i ? link_mount : target_mount));
@@ -723,12 +823,12 @@ static void managed_proc_reads(const char *store,const char *native_path) {
             boundary.proc_namespace=views[view];
             struct md_fs_request q={.operation=op==2 ? MD_FS_READLINK : MD_FS_STAT,
                 .flags=op==1 ? AT_SYMLINK_NOFOLLOW : 0};
-            struct md_fs_result out={.fd=-1,.error=-EREMOTE};
+            struct md_fs_result out={.fd=-1,.error=MD_FS_HOST_PATH};
             md_fs_native_boundary(&fs,&boundary,&q,&out,&output);
             if (view==2 || (scenario>=1 && scenario<=3) || scenario==6) {
-                if (out.error!=-EREMOTE)
+                if (out.error!=MD_FS_HOST_PATH)
                     fprintf(stderr,"proc boundary scenario=%u operation=%u result=%d\n",scenario,op,out.error);
-                assert(out.error==-EREMOTE); continue;
+                assert(out.error==MD_FS_HOST_PATH); continue;
             }
             if (out.error || out.host_path || out.fd!=-1)
                 fprintf(stderr,"proc boundary scenario=%u view=%u operation=%u result=%d fd=%d\n",
@@ -750,8 +850,6 @@ static void managed_proc_reads(const char *store,const char *native_path) {
     md_fd_object_release(&typed); assert(native_provider_released==1);
     md_fs_mounts_close(&fs);
     md_inode_store_close(s);
-    failed_opens(store,0);
-    failed_opens(store,1);
     assert(md_test_open_fds()==before);
     puts("PASS managed proc observations: socket identity, descriptor reuse, credentials, busy table and typed provider fallback, no FD leak");
 }
@@ -1167,6 +1265,20 @@ static void registration_retirement(const char *store,int control) {
     }
     assert(write(sockets[0],"c",1)==1); int status;
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    /* A response releases the caller before worker retirement. Follow the
+     * terminal event through the broker before releasing its channel. */
+    int held=md_broker_hold_event(registration.broker,child,status,NULL);
+    assert(held==0 || held==1);
+    if (held) {
+        int observed=-1;
+        pid_t pid;
+        while (!(pid=md_broker_take_event(registration.broker,&observed,NULL))) {
+            struct pollfd ready={.fd=md_fs_worker_fd(registration.worker),.events=POLLIN};
+            /* EVENT_WAIT: worker retirement publishes this child's exact exit. */
+            assert(poll(&ready,1,5000)==1 && !md_fs_worker_dispatch(registration.worker));
+        }
+        assert(pid==child && observed==status);
+    }
     md_broker_forget(registration.broker,child);
     md_broker_entry_wake(registration.broker,child);
     assert(!md_broker_entry_progress(registration.broker));
@@ -1270,8 +1382,14 @@ void md_test_namespace_broker(const char *root) {
     }
     assert(!close(directory) && !close(attached));
     for (int checked=0;checked<=1;++checked) {
-        completed_result(store,SYS_fstat,checked); completed_result(store,SYS_gettid,checked);
+        completed_result(store,SYS_fstat,checked,0,RESULT_REPLAY);
+        completed_result(store,SYS_gettid,checked,0,RESULT_REPLAY);
+        completed_result(store,SYS_gettid,checked,1,RESULT_REPLAY);
+        completed_result(store,SYS_gettid,checked,1,RESULT_SELECTOR);
+        completed_result(store,SYS_gettid,checked,1,RESULT_DISCARD);
     }
+    open_replies(store,0);
+    open_replies(store,1);
     managed_proc_reads(store,native);
     for (enum deferred_end end=DEFERRED_REPLY;end<=DEFERRED_REPLACE_READY;++end)
         for (int xattr=0;xattr<2;++xattr) deferred_operation_lifetime(store,xattr,end);

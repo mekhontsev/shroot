@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/wait.h>
 #include <signal.h>
 #include <unistd.h>
@@ -854,18 +855,25 @@ static void mutations(struct md_fs_context *context,struct md_fuse_connection *c
     assert(size>0);
     unsigned masks=0,cookie=0; int rename_pair=0;
     for (size_t at=0;at<(size_t)size;) {
-        struct inotify_event *event=(void *)(events.bytes+at);
-        assert(event->wd==wd && event->len);
-        masks|=event->mask;
-        if ((event->mask&IN_MOVED_FROM) && !strcmp(event->name,"created")) { cookie=event->cookie; assert(cookie); }
-        if ((event->mask&IN_MOVED_TO) && !strcmp(event->name,"renamed")) { assert(event->cookie==cookie); rename_pair=1; }
-        at+=sizeof(*event)+event->len;
+        struct md_test_watch_event event;
+        assert(md_test_watch_next(events.bytes,(size_t)size,&at,&event));
+        assert(event.wd==wd && *event.name);
+        masks|=event.mask;
+        if (event.mask&IN_MOVED_FROM) {
+            assert(!cookie && event.cookie && !strcmp(event.name,"created"));
+            cookie=event.cookie;
+        } else if (event.mask&IN_MOVED_TO) {
+            assert(cookie && !rename_pair && event.cookie==cookie && !strcmp(event.name,"renamed"));
+            rename_pair=1;
+        } else assert(!event.cookie);
     }
     unsigned expected=IN_CREATE|IN_OPEN|IN_CLOSE_WRITE|IN_ATTRIB|IN_DELETE|IN_MOVED_FROM|IN_MOVED_TO|IN_ISDIR;
     assert((masks&expected)==expected && rename_pair);
     assert(!md_inode_watch_remove(context->filesystem->store,watch,wd));
     size=md_inode_watch_read(context->filesystem->store,watch,events.bytes,sizeof(events.bytes),NULL,NULL);
-    assert(size==sizeof(struct inotify_event) && ((struct inotify_event *)events.bytes)->mask==IN_IGNORED);
+    struct md_test_watch_event ignored;
+    assert(size==sizeof(struct inotify_event) && md_test_watch_single(events.bytes,(size_t)size,&ignored));
+    assert(ignored.wd==wd && ignored.mask==IN_IGNORED && !ignored.cookie && !*ignored.name);
     close(watch); assert(!md_inode_watch_pump(context->filesystem->store));
     puts("PASS FUSE watches: create/open/close, attributes, rename cookie, delete, directory and removal");
 }
@@ -945,9 +953,10 @@ static void notifications(struct md_fs_context *context,struct md_fuse_connectio
     assert(count>0);
     unsigned masks=0;
     for (size_t at=0;at<(size_t)count;) {
-        const struct inotify_event *event=(const void *)(events.bytes+at);
-        assert(event->wd==wd); masks|=event->mask;
-        at+=sizeof(*event)+event->len;
+        struct md_test_watch_event event;
+        assert(md_test_watch_next(events.bytes,(size_t)count,&at,&event));
+        assert(event.wd==wd && !event.cookie && !*event.name);
+        masks|=event.mask;
     }
     assert((masks&(IN_DELETE_SELF|IN_IGNORED))==(IN_DELETE_SELF|IN_IGNORED));
     assert(md_inode_watch_remove(context->filesystem->store,watch,wd)==-EINVAL);
@@ -1176,6 +1185,17 @@ static void lease_permissions(struct md_fs_context *context) {
     assert(getattrs==attrs); /* Leased metadata is not a cached permission decision. */
     context->task.identity.uid.fs=0;
     assert(!run_request(context,connection,&q,(struct md_fs_output){0}).error && getattrs==attrs);
+    context->task.identity.caps.effective=caps;
+    struct md_fs_request ro={.operation=MD_FS_MOUNT,.mode=MD_FS_MOUNT_REMOUNT,
+        .flags=MS_REMOUNT|MS_BIND|MS_RDONLY,.directory={-1,-1},.path={"/fuse-permissions",NULL}};
+    assert(!run_request(context,connection,&ro,(struct md_fs_output){0}).error);
+    context->task.identity.caps.effective=0;
+    attrs=getattrs;
+    assert(run_request(context,connection,&q,(struct md_fs_output){0}).error==-EROFS);
+    context->task.identity.uid.fs=1234;
+    assert(run_request(context,connection,&q,(struct md_fs_output){0}).error==-EACCES);
+    context->task.identity.uid.fs=0;
+    assert(getattrs==attrs);
     md_control_file_release(device);
     assert(run(context,NULL,MD_FS_STAT,"/fuse-permissions/file",0,NULL,0).error==-ENOTCONN);
     struct md_proc_file *opened=NULL;
@@ -1286,6 +1306,11 @@ void md_test_fuse_filesystem(struct md_filesystem *fs) {
     assert(!memcmp(statfs.fsid,original.fsid,sizeof(statfs.fsid)));
     r=run(&context,connection,MD_FS_OPEN,"/fuse-readonly/file",O_WRONLY,NULL,0);
     assert(r.error==-EROFS && r.fd<0);
+    struct md_fs_request probe={.operation=MD_FS_ACCESS,.directory={-1,-1},
+        .path={"/fuse-readonly/file",NULL},.mode=W_OK};
+    assert(run_request(&context,connection,&probe,(struct md_fs_output){0}).error==-EROFS);
+    probe.path[0]="/fuse/file";
+    assert(!run_request(&context,connection,&probe,(struct md_fs_output){0}).error);
     struct md_fs_request by_fd={.operation=MD_FS_STATFS,.directory={retained_fd.fd,-1},.origin={retained,NULL}};
     r=run_request(&context,connection,&by_fd,(struct md_fs_output){.data=&statfs,.capacity=sizeof(statfs)});
     assert(!r.error && statfs.flags==(MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC));

@@ -5,32 +5,21 @@ if [ "$#" -ne 3 ]; then
     exit 2
 fi
 src=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
-sysroot=$(CDPATH= cd -- "$2" && pwd)
-mkdir -p "$3/rootfs/bin" "$3/rootfs/tmp" "$3/rootfs/lib"
+. "$src/guest-compiler.sh"
+guest_sdk "$1" "$2"
+mkdir -p "$3"
 out=$(CDPATH= cd -- "$3" && pwd)
-case "$1" in
-    glibc)
-        target=aarch64-linux-gnu
-        headers=$sysroot/usr/include/aarch64-linux-gnu
-        crt=$sysroot/usr/lib/aarch64-linux-gnu
-        lib=$sysroot/lib/aarch64-linux-gnu
-        libc=libc.so.6
-        interpreter=/lib/ld-linux-aarch64.so.1
-        mkdir -p "$out/rootfs/lib/aarch64-linux-gnu"
-        cp -L "$lib/libc.so.6" "$out/rootfs/lib/aarch64-linux-gnu/libc.so.6"
-        cp -L "$sysroot/lib/ld-linux-aarch64.so.1" "$out/rootfs/lib/ld-linux-aarch64.so.1" ;;
-    musl)
-        target=aarch64-linux-musl
-        headers=$sysroot/usr/include
-        crt=$sysroot/usr/lib
-        lib=$sysroot/lib
-        libc=ld-musl-aarch64.so.1
-        interpreter=/lib/ld-musl-aarch64.so.1
-        cp -L "$lib/ld-musl-aarch64.so.1" "$out/rootfs/lib/ld-musl-aarch64.so.1" ;;
-    *) exit 2 ;;
-esac
-${CC:-clang} --target="$target" --sysroot="$sysroot" -isystem "$headers" \
-    -fuse-ld=lld -std=c17 -O2 -g -Wall -Wextra -Werror -fPIC -nostdlib -pie \
-    "$crt/Scrt1.o" "$crt/crti.o" "$src/test_watch_guest.c" "$crt/crtn.o" \
-    -L"$lib" -l:"$libc" -Wl,--dynamic-linker="$interpreter" -o "$out/rootfs/bin/watch"
-tar -czf "$out/rootfs.tar.gz" -C "$out/rootfs" .
+work=$(mktemp -d "$out/.watch.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+root=$work/rootfs
+umask 022
+mkdir -p "$root/bin" "$root/tmp" "$root/lib"
+chmod 1777 "$root/tmp"
+if [ "$1" = glibc ]; then
+    install -D -m 755 "$libc" "$root/lib/aarch64-linux-gnu/libc.so.6"
+fi
+install -m 755 "$sysroot$interpreter" "$root$interpreter"
+guest_pie -g "$src/test_watch_guest.c" -o "$root/bin/watch"
+tar --owner=0 --group=0 -czf "$work/rootfs.tar.gz" -C "$root" .
+mv -f "$work/rootfs.tar.gz" "$out/rootfs.tar.gz"

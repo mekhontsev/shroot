@@ -63,7 +63,9 @@ static void image_links(const char *proc,pid_t process,int extended) {
         snprintf(path,sizeof(path),"%s/%d/%s",proc,process,links[i]);
         int pin=open(path,O_PATH|O_NOFOLLOW|O_CLOEXEC); assert(pin>=0);
         struct stat source,retained; assert(!fstat(pin,&source) && S_ISLNK(source.st_mode));
-        ssize_t size=readlinkat(pin,"",text,sizeof(text)); assert(size>0);
+        ssize_t size=readlinkat(pin,"",text,sizeof(text));
+        if (size<=0) fprintf(stderr,"pinned readlink %s: %zd (errno=%d)\n",path,size,size<0 ? errno : 0);
+        assert(size>0);
         for (unsigned variant=0;variant<(extended ? 4U : 2U);++variant) {
             unsigned relative=variant&1;
             snprintf(alias,sizeof(alias),"%s/self/fd/%d/%s",proc,base,links[i]);

@@ -15,6 +15,9 @@ static inline void md_namespace_set_operand(struct md_fs_request *q,unsigned i,s
 }
 
 /* Paths are adapter-owned; other syscall pointers are validated when used. */
+/* Use route only when consuming an explicit MD_FS_HOST_PATH or MD_FS_HOST_FD
+ * handoff. Other callers receive a terminal errno from request. */
+long md_namespace_route(const struct md_fs *, struct md_fs_request *, struct md_fs_response *);
 long md_namespace_request(const struct md_fs *, struct md_fs_request *, struct md_fs_response *);
 long md_namespace_open_result(struct md_fs_result *, int flags);
 long md_namespace_creation_mode(const struct md_fs *, unsigned);

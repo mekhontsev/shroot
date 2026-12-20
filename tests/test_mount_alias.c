@@ -4,6 +4,7 @@
 #include "inode_internal.h"
 #include "task_registry.h"
 #include "task_resources.h"
+#include "test_fd_capacity.h"
 #include "test_fd_count.h"
 #include <assert.h>
 #include <errno.h>
@@ -20,6 +21,126 @@ static struct md_fs_result call(struct md_filesystem *fs, unsigned op, const cha
     struct md_fs_output output={.data=data,.capacity=capacity,.origin=capture};
     struct md_fs_result r;
     md_fs_execute(fs,&q,&r,&output); return r;
+}
+/* Replace the name after the real access check, not before path selection.
+ * The replacement may also be the first object at an absent name. */
+static _Thread_local int replace_directory=-1;
+static _Thread_local int second_directory=-1;
+static _Thread_local int open_slots=-1;
+static _Thread_local struct md_test_fd_capacity capacity;
+int __real_md_fs_landlock_native(struct md_filesystem *,const struct md_fs_request *,
+    struct md_view_mount *,int,mode_t);
+int __wrap_md_fs_landlock_native(struct md_filesystem *fs,const struct md_fs_request *q,
+        struct md_view_mount *mount,int fd,mode_t kind) {
+    int error=__real_md_fs_landlock_native(fs,q,mount,fd,kind);
+    if (!error && replace_directory>=0 && q->operation==MD_FS_OPEN) {
+        int dir=replace_directory;
+        replace_directory=-1;
+        assert(!renameat(dir,"incoming",dir,"selected"));
+    } else if (!error && second_directory>=0 && q->operation==MD_FS_OPEN) {
+        int dir=second_directory;
+        second_directory=-1;
+        assert(!renameat(dir,"target",dir,"second"));
+    }
+    if (!error && open_slots>=0 && q->operation==MD_FS_OPEN) {
+        assert(fd>=0);
+        capacity=md_test_fd_slots((unsigned)open_slots);
+        open_slots=-1;
+    }
+    return error;
+}
+static void native_open_slots(struct md_filesystem *fs) {
+    /* Once the walk has a private path FD, only an independent result
+     * description needs a spare slot. A plan returns the pin itself. */
+    for (unsigned i=0;i<4;++i) {
+        struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},
+            .path={"/rw/planned",NULL},.flags=i==1 ? O_PATH : O_RDONLY};
+        struct md_fs_result r;
+        struct md_fs_anchor *origin=NULL;
+        open_slots=i==2 ? 0 : 1;
+        md_fs_execute(fs,&q,&r,&(struct md_fs_output){.origin=&origin,.native_open_plan=i==2,.caller_open=i==3});
+        assert(open_slots==-1);
+        md_test_fd_restore(capacity);
+        if (r.error) fprintf(stderr,"native pin custody case=%u: error=%d\n",i,r.error);
+        assert(!r.error && origin && md_fs_anchor_fd(origin)>=0);
+        int pin=md_fs_anchor_fd(origin);
+        assert(fcntl(pin,F_GETFD)==FD_CLOEXEC && (fcntl(pin,F_GETFL)&O_PATH));
+        if (i==2) assert(r.open_completion.kind==MD_OPEN_PLAN && r.fd<0);
+        else {
+            assert(r.fd>=0 && r.fd!=pin && !md_fs_anchor_check_fd(origin,r.fd));
+            if (i==3) assert(r.open_completion.kind==MD_OPEN_CALLER);
+            else assert(r.open_completion.kind==MD_OPEN_READY && !(fcntl(r.fd,F_GETFL)&O_NOFOLLOW));
+            close(r.fd);
+        }
+        md_fs_anchor_release(origin);
+    }
+}
+static void native_open_selection(struct md_filesystem *fs,const char *parent) {
+    unsigned before=md_test_open_fds();
+    int dir=open(parent,O_PATH|O_DIRECTORY|O_CLOEXEC);
+    assert(dir>=0);
+    int replacement=openat(dir,"target",O_CREAT|O_EXCL|O_RDWR,0600);
+    assert(replacement>=0 && write(replacement,"keep",4)==4);
+    struct md_fs_anchor *origin=NULL;
+    struct md_fs_result r;
+    assert(!symlinkat("target",dir,"selected"));
+    struct md_image_identity image;
+    r=call(fs,MD_FS_OPEN_IMAGE,"/ro/selected",-1,NULL,O_NOFOLLOW,&image,sizeof(image),&origin);
+    assert(r.error==-ELOOP && r.fd<0 && !origin);
+    r=call(fs,MD_FS_OPEN_IMAGE,"/ro",-1,NULL,O_NOFOLLOW,&image,sizeof(image),&origin);
+    assert(r.error==-EACCES && r.fd<0 && !origin);
+    unsigned path_flags=O_PATH|O_CREAT|O_EXCL|O_TRUNC;
+    int direct=openat(dir,"selected",path_flags,0600);
+    assert(direct>=0);
+    r=call(fs,MD_FS_OPEN,"/ro/selected",-1,NULL,path_flags,NULL,0,&origin);
+    assert(!r.error && r.fd>=0 && origin && !md_fs_anchor_check_fd(origin,replacement));
+    assert(fcntl(r.fd,F_GETFL)==fcntl(direct,F_GETFL));
+    close(direct); close(r.fd); md_fs_anchor_release(origin); origin=NULL;
+    assert(!unlinkat(dir,"selected",0));
+    r=call(fs,MD_FS_OPEN,"/ro/selected",-1,NULL,path_flags,NULL,0,&origin);
+    assert(r.error==-ENOENT && r.fd<0 && !origin);
+
+    /* A competing creator publishes a guest symlink, not a host path.
+     * Only the nonexclusive open may select its target. */
+    for (unsigned i=0;i<3;++i) {
+        assert(!symlinkat("/rw/target",dir,"incoming"));
+        replace_directory=dir;
+        unsigned flags=O_CREAT|O_RDWR|(i==1 ? O_EXCL : i==2 ? O_NOFOLLOW : 0);
+        r=call(fs,MD_FS_OPEN,"/rw/selected",-1,NULL,flags,NULL,0,&origin);
+        assert(replace_directory==-1);
+        if (!i) {
+            assert(!r.error && r.fd>=0 && origin && !md_fs_anchor_check_fd(origin,replacement));
+            char text[4];
+            assert(read(r.fd,text,4)==4 && !memcmp(text,"keep",4));
+            close(r.fd); md_fs_anchor_release(origin); origin=NULL;
+        } else assert(r.error==(i==1 ? -EEXIST : -ELOOP) && r.fd<0 && !origin);
+        assert(!unlinkat(dir,"selected",0));
+    }
+    /* A second collision after following the new link must not replay
+     * the open indefinitely or truncate the new winner. */
+    assert(!symlinkat("second",dir,"incoming"));
+    replace_directory=second_directory=dir;
+    r=call(fs,MD_FS_OPEN,"/rw/selected",-1,NULL,O_CREAT|O_TRUNC|O_RDWR,NULL,0,&origin);
+    assert(replace_directory==-1 && second_directory==-1);
+    assert(r.error==-EAGAIN && r.fd<0 && !origin);
+    assert(!renameat(dir,"second",dir,"target") && !unlinkat(dir,"selected",0));
+    int original=openat(dir,"selected",O_CREAT|O_EXCL|O_RDWR,0600);
+    assert(original>=0 && write(original,"old",3)==3);
+    assert(!renameat(dir,"target",dir,"incoming"));
+    replace_directory=dir;
+    r=call(fs,MD_FS_OPEN,"/rw/selected",-1,NULL,O_CREAT|O_TRUNC|O_RDWR,NULL,0,&origin);
+    assert(replace_directory==-1 && !r.error && r.fd>=0 && origin);
+    struct stat old,current;
+    assert(!fstat(original,&old) && !fstat(replacement,&current));
+    assert(old.st_size==0 && current.st_size==4);
+    assert(!md_fs_anchor_check_fd(origin,original) && !md_fs_anchor_check_fd(origin,r.fd));
+    assert(md_fs_anchor_check_fd(origin,replacement)==-ESTALE);
+    assert(!(fcntl(r.fd,F_GETFL)&O_NOFOLLOW));
+    close(r.fd); md_fs_anchor_release(origin); close(original);
+    assert(!unlinkat(dir,"selected",0));
+    close(replacement); close(dir);
+    assert(md_test_open_fds()==before);
+    puts("PASS native open: retained truncation target, competing create and guest symlink resolution");
 }
 static void captured_lifetime(struct md_filesystem *fs, const char *parent) {
     unsigned before=md_test_open_fds(), objects=fs->mounts->tree->objects;
@@ -50,6 +171,7 @@ static void native_open_plans(struct md_filesystem *fs,const char *parent) {
     int fd=open(path,O_CREAT|O_WRONLY|O_CLOEXEC,0600); assert(fd>=0);
     assert(write(fd,"plan",4)==4); close(fd);
     unsigned before=md_test_open_fds();
+    native_open_slots(fs);
     for (unsigned flags_index=0;flags_index<3;++flags_index) {
         unsigned flags=flags_index==0 ? O_RDONLY : flags_index==1 ? O_PATH : O_WRONLY|O_TRUNC;
         for (unsigned readonly=0;readonly<2;++readonly) {
@@ -81,7 +203,7 @@ static void native_open_plans(struct md_filesystem *fs,const char *parent) {
     q.path[0]="/rw/missing-plan"; q.flags=O_CREAT|O_RDWR; q.mode=0600;
     origin=NULL;
     md_fs_execute(fs,&q,&r,&(struct md_fs_output){.origin=&origin,.native_open_plan=1});
-    assert(r.error==-EXDEV && !origin && r.fd<0);
+    assert(r.error==MD_OPEN_PLAN_DECLINED && !origin && r.fd<0);
     q.flags=O_RDONLY;
     md_fs_execute(fs,&q,&r,NULL); assert(r.error==-ENOENT);
     test_format(path,sizeof(path),"%s/no-search",parent); assert(!mkdir(path,0000));
@@ -207,13 +329,14 @@ void test_mount_alias(const char *base) {
     assert(!md_inode_mkdir(s,-1,"/rw",0700) && !md_inode_mkdir(s,-1,"/ro",0700));
     struct md_fs_attachment entries[]={{host[0],"/rw",0},{host[1],"/ro",1}};
     struct md_filesystem fs={.store=s}; assert(!md_fs_mounts_open(&fs,entries,2));
-    /* Construct a duplicated bind source before exposing the view. Public
-     * launch admission still rejects this until FD provenance is connected. */
+    /* Construct an internal alias: launch attachments reject overlapping
+     * sources, but a guest bind can still share this underlying object. */
     struct md_view_mount *rw=&fs.mounts->tree->mounts[0], *ro=&fs.mounts->tree->mounts[1];
     md_mount_endpoint_release(ro->source); ro->source=md_mount_endpoint_retain(rw->source);
     ro->native=rw->native;
     captured_lifetime(&fs,host[0]);
     native_open_plans(&fs,host[0]);
+    native_open_selection(&fs,host[0]);
     file_aliases(&fs,files[0],0); file_aliases(&fs,files[0],1); root_aliases(&fs);
     md_fs_mounts_close(&fs); md_inode_store_close(s);
     assert(md_test_open_fds()==before);

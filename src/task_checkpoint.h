@@ -26,8 +26,8 @@ struct md_task_checkpoints {
 /* All caller ptrace requests use this owner. Stop decoding hands off each
  * retained observation once; other requests/events invalidate the snapshot. */
 long md_task_checkpoint_trace(struct md_task_checkpoints *,int,pid_t,void *,void *);
-/* Resume an unchanged continuation after a quiescence barrier. A retained
- * checkpoint stage owns its resume mode, not the barrier's earlier snapshot. */
+/* Release a barrier using the last resume's owner. A checkpoint continuation
+ * follows its current stage and scope, even after a native result changed PC. */
 long md_task_checkpoint_continue(struct md_task_checkpoints *,int,pid_t);
 /* 1 consumed an intermediate stop; 0 publishes the original or typed
  * checkpoint event. Negative errno retains the actor for caller cleanup. */

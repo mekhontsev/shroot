@@ -54,18 +54,12 @@ int md_fifo_readiness_attach(struct md_fifo_readiness *f,int endpoint) {
     if (error) { if (query>=0) close(query); if (wake>=0) close(wake); return error; }
     f->query=query; f->wake=wake; return 0;
 }
-static int poll_descriptor(void *context,int *descriptor) {
-    struct md_fifo_readiness *f=context;
-    if (f->wake<0) return -EBADF;
-    *descriptor=f->wake; return 0;
-}
 static long poll_value(void *context) {
     struct md_fifo_readiness *f=context;
     if (f->query<0) return -EBADF;
     struct epoll_event events[2];
-    int count=epoll_wait(f->wake,events,2,0);
-    if (count<0) return -errno;
-    count=epoll_wait(f->query,events,1,0);
+    if (!f->active && epoll_wait(f->wake,events,2,0)<0) return -errno;
+    int count=epoll_wait(f->query,events,1,0);
     if (count<0) return -errno;
     unsigned mask=count ? events[0].events : 0;
     if (!f->active) {
@@ -85,12 +79,16 @@ static int poll_wait(void *context,long *mask,int *descriptor) {
     *mask=poll_value(f);
     if (*mask<0) return (int)*mask;
     if (f->active) return 1;
-    return descriptor ? poll_descriptor(f,descriptor) : 0;
+    if (descriptor) *descriptor=f->wake;
+    return 0;
 }
 static int subscribe(void *context,int native,uint32_t events,struct md_control_file *out) {
+    /* A level wake for pre-writer pollers is not a new FIFO edge. Each
+     * epoll interest observes the endpoint itself, including across MOD. */
+    if (!(events&EPOLLEXCLUSIVE)) events=EPOLLIN|EPOLLRDNORM;
     return md_control_subscription(md_fifo_readiness_control(context),native,-1,events,out);
 }
-static const struct md_control_file_ops operations={.poll_descriptor=poll_descriptor,.poll=poll_value,
+static const struct md_control_file_ops operations={.poll=poll_value,
     .poll_wait=poll_wait,.poll_subscribe=subscribe};
 struct md_control_file md_fifo_readiness_control(struct md_fifo_readiness *f) {
     return f ? (struct md_control_file){&operations,f} : (struct md_control_file){0};

@@ -30,6 +30,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include "test_seized_child.h"
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -106,8 +107,14 @@ static int stopped(pid_t pid) {
 static void resume(pid_t pid,int request,int signal) {
     assert(!ptrace(request,pid,NULL,(void *)(intptr_t)signal));
 }
-static void skipped_exit(pid_t pid) {
-    int signal=stopped(pid);
+static int skipped_exit(pid_t pid) {
+    int status;
+    assert(waitpid(pid,&status,0)==pid);
+    /* A fatal filter can terminate the task before a syscall-exit stop.
+     * The caller still checks TRACEEXIT, SIGSYS and zero user progress. */
+    if (WIFSIGNALED(status) || (unsigned)status>>16==PTRACE_EVENT_EXIT) return status;
+    assert(WIFSTOPPED(status));
+    int signal=WSTOPSIG(status);
     if (control_flags&TRACE_SKIP) {
         assert(signal==SIGTRAP);
         struct ptrace_syscall_info info={0};
@@ -118,6 +125,7 @@ static void skipped_exit(pid_t pid) {
         signal=stopped(pid);
     }
     assert(signal==(control_flags&UNTAGGED ? SIGTRAP : SIGTRAP|0x80));
+    return 0;
 }
 static void child(unsigned flags,struct report *out) {
     pid_t self=(pid_t)syscall(SYS_getpid);
@@ -202,7 +210,7 @@ static int shared_child(void *opaque) {
     child(args->flags,args->out);
     return 99;
 }
-static void checkpoint(pid_t pid,struct user_pt_regs saved,int mode) {
+static int checkpoint(pid_t pid,struct user_pt_regs saved,int mode) {
     saved.pc=(uintptr_t)(mode==BREAKPOINT ? checkpoint_brk
         : mode==SINGLESTEP ? checkpoint_step : mode==SYSEMU_CONTEXT ? sysemu_preserved : checkpoint_syscall);
     saved.regs[8]=SYS_gettid;
@@ -215,7 +223,7 @@ static void checkpoint(pid_t pid,struct user_pt_regs saved,int mode) {
         siginfo_t info;
         assert(signal==SIGTRAP && !ptrace(PTRACE_GETSIGINFO,pid,NULL,&info));
         assert(info.si_code==(mode==BREAKPOINT ? TRAP_BRKPT : TRAP_TRACE));
-        return;
+        return 0;
     }
     int untagged=control_flags&UNTAGGED;
     assert(signal==(mode==SECCOMP || untagged ? SIGTRAP : SIGTRAP|0x80));
@@ -224,14 +232,16 @@ static void checkpoint(pid_t pid,struct user_pt_regs saved,int mode) {
     if (untagged) assert(info.op==PTRACE_SYSCALL_INFO_NONE);
     else assert(info.op==(mode==SECCOMP ? PTRACE_SYSCALL_INFO_SECCOMP : PTRACE_SYSCALL_INFO_ENTRY)
         && info.entry.nr==SYS_gettid);
-    if (mode>=SYSEMU) return;
+    if (mode>=SYSEMU) return 0;
     int skip=-1; struct iovec io={&skip,sizeof(skip)};
     assert(!ptrace(PTRACE_SETREGSET,pid,(void *)NT_ARM_SYSTEM_CALL,&io));
-    if (mode==SECCOMP) return;
+    if (mode==SECCOMP) return 0;
     resume(pid,PTRACE_SYSCALL,0);
-    skipped_exit(pid);
+    int terminal=skipped_exit(pid);
+    if (terminal) return terminal;
     assert(ptrace(PTRACE_GET_SYSCALL_INFO,pid,(void *)sizeof(info),&info)>0);
     assert(info.op==(untagged ? PTRACE_SYSCALL_INFO_NONE : PTRACE_SYSCALL_INFO_EXIT));
+    return 0;
 }
 static void replay(pid_t pid,struct user_pt_regs saved,unsigned flags,const struct report *out) {
     const int signals[]={SIGUSR1,SIGTRAP};
@@ -282,7 +292,7 @@ static void replay(pid_t pid,struct user_pt_regs saved,unsigned flags,const stru
         int skip=-1; struct iovec io={&skip,sizeof(skip)};
         assert(!ptrace(PTRACE_SETREGSET,pid,(void *)NT_ARM_SYSTEM_CALL,&io));
         resume(pid,PTRACE_SYSCALL,0);
-        skipped_exit(pid);
+        assert(!skipped_exit(pid));
     }
 }
 static double run(int mode,unsigned flags,unsigned repetitions) {
@@ -317,14 +327,21 @@ static double run(int mode,unsigned flags,unsigned repetitions) {
     }
     struct timespec begin,end;
     assert(!clock_gettime(CLOCK_MONOTONIC,&begin));
-    if (!(flags&EXTERNAL))
-        for (unsigned i=0;i<repetitions;++i) { checkpoint(pid,saved,mode); assert(!out->progress); }
+    int status=0;
+    if (!(flags&EXTERNAL)) {
+        for (unsigned i=0;i<repetitions;++i) {
+            status=checkpoint(pid,saved,mode);
+            assert(!out->progress);
+            if (status) { assert(mode==SYSCALL && (flags&DENY_SKIP)); break; }
+        }
+    }
     assert(!clock_gettime(CLOCK_MONOTONIC,&end));
-    if (flags&REPLAY) replay(pid,saved,flags,out);
-    set_registers(pid,&saved); set_mask(pid,mask);
-    resume(pid,PTRACE_CONT,flags&EXTERNAL ? SIGTRAP : 0);
-    int status;
-    assert(waitpid(pid,&status,0)==pid);
+    if (!status) {
+        if (flags&REPLAY) replay(pid,saved,flags,out);
+        set_registers(pid,&saved); set_mask(pid,mask);
+        resume(pid,PTRACE_CONT,flags&EXTERNAL ? SIGTRAP : 0);
+        assert(waitpid(pid,&status,0)==pid);
+    }
     if (mode==SYSCALL && flags&DENY_SKIP && !(flags&EXTERNAL)) {
         if (flags&TRACE_DEATH) {
             assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGTRAP
@@ -393,11 +410,10 @@ static void strict_sysemu(int protected,int tsync,int negative,int convention,in
     uintptr_t checkpoint=(uintptr_t)(convention ? sysemu_preserved_svc : sysemu_gate)+4;
     volatile uint64_t *executed=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(executed!=MAP_FAILED);
-    int start[2],request[2],reply[2];
-    assert(!pipe(start) && !pipe(request) && !pipe(reply));
-    pid_t pid=fork(); assert(pid>=0);
+    int request[2],reply[2];
+    assert(!pipe(request) && !pipe(reply));
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_handler=SIG_IGN};
         assert(!sigaction(SIGTRAP,&action,NULL));
@@ -416,8 +432,6 @@ static void strict_sysemu(int protected,int tsync,int negative,int convention,in
         assert(!*executed);
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"g",1)==1);
     assert(stopped(pid)==SIGSTOP);
     struct user_pt_regs saved=registers(pid),gate=saved;
     assert(saved.regs[7]==0x4321);
@@ -466,7 +480,7 @@ static void strict_sysemu(int protected,int tsync,int negative,int convention,in
     if (negative) assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
     else assert(WIFEXITED(status) && !WEXITSTATUS(status));
     assert(!*executed && !munmap((void *)executed,4096));
-    close(start[0]); close(start[1]); close(request[0]); close(request[1]); close(reply[0]); close(reply[1]);
+    close(request[0]); close(request[1]); close(reply[0]); close(reply[1]);
 }
 static struct ptrace_syscall_info call_info(pid_t pid,unsigned operation) {
     struct ptrace_syscall_info info={0};
@@ -490,10 +504,9 @@ static void native_admission(pid_t pid) {
 static void native_within_sysemu(int protected,int policy) {
     volatile long *output=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(output!=MAP_FAILED);
-    int start[2],data[2]; assert(!pipe(start) && !pipe2(data,O_NONBLOCK));
-    pid_t pid=fork(); assert(pid>=0);
+    int data[2]; assert(!pipe2(data,O_NONBLOCK));
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_handler=SIG_IGN}; assert(!sigaction(SIGTRAP,&action,NULL));
         assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
@@ -515,8 +528,7 @@ static void native_within_sysemu(int protected,int policy) {
         assert(!sigaction(SIGTRAP,NULL,&action) && action.sa_handler==SIG_IGN);
         assert(!output[1]); _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     struct user_pt_regs saved=registers(pid),gate=saved;
     gate.pc=(uintptr_t)sysemu_native;
     gate.regs[8]=policy==1 ? SYS_getpgid : SYS_write;
@@ -539,7 +551,7 @@ static void native_within_sysemu(int protected,int policy) {
     assert(stopped(pid)==SIGTRAP); call_info(pid,PTRACE_SYSCALL_INFO_NONE);
     assert(!output[1]); set_registers(pid,&saved); resume(pid,PTRACE_CONT,0);
     int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
-    assert(!munmap((void *)output,4096)); close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    assert(!munmap((void *)output,4096)); close(data[0]); close(data[1]);
 }
 struct signal_observation {
     volatile sig_atomic_t count;
@@ -563,12 +575,10 @@ static void pending_native_signal(int protected,int kind,int process_directed) {
     assert(out!=MAP_FAILED);
     char *alternate=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(alternate!=MAP_FAILED);
-    int start[2]; assert(!pipe(start));
     int signal=kind==0 ? SIGUSR1 : kind==1 ? SIGTRAP : SIGCONT;
-    pid_t pid=fork(); assert(pid>=0);
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
     if (!pid) {
         signal_observation=out;
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         stack_t stack={.ss_sp=alternate,.ss_size=65536}; assert(!sigaltstack(&stack,NULL));
         struct sigaction action={.sa_sigaction=observe_signal,.sa_flags=SA_SIGINFO|SA_ONSTACK|SA_RESTART};
@@ -585,8 +595,7 @@ static void pending_native_signal(int protected,int kind,int process_directed) {
             && !sigismember(&mask,signal));
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     struct user_pt_regs saved=registers(pid),gate=saved;
     uint64_t mask;
     assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(mask),&mask));
@@ -633,16 +642,15 @@ static void pending_native_signal(int protected,int kind,int process_directed) {
         && out->info.si_pid==info.si_pid && out->info.si_uid==info.si_uid);
     assert(out->pc==saved.pc && out->sp==saved.sp && out->x0==saved.regs[0] && out->x7==saved.regs[7]);
     assert(out->handler_stack>=(uintptr_t)alternate && out->handler_stack<(uintptr_t)alternate+65536);
-    assert(!munmap(out,4096) && !munmap(alternate,65536)); close(start[0]); close(start[1]);
+    assert(!munmap(out,4096) && !munmap(alternate,65536));
 }
 static void interrupted_native_call(int protected,int restart) {
     struct signal_observation *out=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(out!=MAP_FAILED);
-    int start[2],data[2]; assert(!pipe(start) && !pipe(data));
-    pid_t pid=fork(); assert(pid>=0);
+    int data[2]; assert(!pipe(data));
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
     if (!pid) {
         signal_observation=out;
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_sigaction=observe_signal,.sa_flags=SA_SIGINFO|(restart ? SA_RESTART : 0)};
         assert(!sigaction(SIGUSR1,&action,NULL));
@@ -655,8 +663,7 @@ static void interrupted_native_call(int protected,int restart) {
         assert(!sigaction(SIGTRAP,NULL,&action) && action.sa_handler==SIG_IGN);
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     struct user_pt_regs saved=registers(pid),gate=saved;
     char *byte=(char *)out+sizeof(*out);
     gate.pc=(uintptr_t)sysemu_native; gate.regs[8]=SYS_read;
@@ -702,7 +709,7 @@ static void interrupted_native_call(int protected,int restart) {
     assert(stopped(pid)==SIGTRAP); call_info(pid,PTRACE_SYSCALL_INFO_NONE);
     set_registers(pid,&saved); resume(pid,PTRACE_CONT,0);
     int status; assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
-    assert(!munmap(out,4096)); close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    assert(!munmap(out,4096)); close(data[0]); close(data[1]);
 }
 struct replay_observation {
     struct signal_observation signal[2];
@@ -725,11 +732,9 @@ static void sysemu_signal_replay(int protected,int ignored,int blocked,int pendi
     struct replay_observation *out=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     char *alternate=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(out!=MAP_FAILED && alternate!=MAP_FAILED);
-    int start[2]; assert(!pipe(start));
-    pid_t pid=fork(); assert(pid>=0);
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
     if (!pid) {
         replay_observation=out;
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         stack_t stack={.ss_sp=alternate,.ss_size=65536}; assert(!sigaltstack(&stack,NULL));
         sigset_t signals; sigemptyset(&signals); sigaddset(&signals,SIGUSR1); sigaddset(&signals,SIGTRAP);
@@ -763,8 +768,7 @@ static void sysemu_signal_replay(int protected,int ignored,int blocked,int pendi
         assert(syscall(SYS_getpgid,0)==-1 && errno==ENOKEY);
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     struct user_pt_regs saved=registers(pid),gate=saved;
     uint64_t mask,shield=UINT64_MAX&~bit(SIGSTOP)&~bit(SIGKILL);
     assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(mask),&mask));
@@ -818,7 +822,7 @@ static void sysemu_signal_replay(int protected,int ignored,int blocked,int pendi
             assert(observed->handler_stack>=(uintptr_t)alternate && observed->handler_stack<(uintptr_t)alternate+65536);
         }
     }
-    assert(!munmap(out,4096) && !munmap(alternate,65536)); close(start[0]); close(start[1]);
+    assert(!munmap(out,4096) && !munmap(alternate,65536));
 }
 static void sysemu_register_copy(int protected,int fault,int negative) {
     uint64_t *source=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
@@ -826,10 +830,9 @@ static void sysemu_register_copy(int protected,int fault,int negative) {
     assert(source!=MAP_FAILED && output!=MAP_FAILED);
     for (unsigned i=0;i<16;++i) source[i]=0x98760000+i;
     source[5]=SYS_getpid;
-    int start[2],data[2]; assert(!pipe(start) && !pipe(data));
-    pid_t pid=fork(); assert(pid>=0);
+    int data[2]; assert(!pipe(data));
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction trap={.sa_handler=SIG_IGN}; assert(!sigaction(SIGTRAP,&trap,NULL));
         struct sigaction segv={.sa_handler=fault==2 ? SIG_IGN : unexpected};
@@ -857,8 +860,7 @@ static void sysemu_register_copy(int protected,int fault,int negative) {
         assert(!sigprocmask(SIG_SETMASK,NULL,&mask) && sigismember(&mask,SIGTRAP));
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     struct user_pt_regs saved=registers(pid),gate=saved;
     gate.pc=(uintptr_t)sysemu_copy; gate.regs[0]=(uintptr_t)source; gate.regs[2]=(uintptr_t)output;
     set_registers(pid,&gate); resume(pid,negative ? PTRACE_CONT : PTRACE_SYSEMU,0);
@@ -890,7 +892,7 @@ static void sysemu_register_copy(int protected,int fault,int negative) {
     }
     for (unsigned i=0;i<16;++i) assert(output[i]==(fault ? 0 : source[i]));
     assert(!munmap(source,4096) && !munmap(output,4096));
-    close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    close(data[0]); close(data[1]);
 }
 static ssize_t kernel_copy(pid_t self,int writing,void *guest,void *trusted,size_t size) {
     struct iovec local={trusted,size},remote={guest,size};
@@ -1008,12 +1010,11 @@ static void copy_costs(void) {
 static void replay_at_native_entry(int protected,int restart,int writing,int seccomp) {
     struct signal_observation *out=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(out!=MAP_FAILED);
-    int start[2],data[2]; assert(!pipe(start) && !pipe(data));
+    int data[2]; assert(!pipe(data));
     long number=writing ? SYS_write : SYS_read;
-    pid_t pid=fork(); assert(pid>=0);
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP,MD_TEST_TRACE_RUNNING);
     if (!pid) {
         signal_observation=out;
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_sigaction=observe_signal,.sa_flags=SA_SIGINFO|(restart ? SA_RESTART : 0)};
         assert(!sigaction(SIGUSR1,&action,NULL));
@@ -1031,16 +1032,14 @@ static void replay_at_native_entry(int protected,int restart,int writing,int sec
             assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
         }
         assert(!syscall(SYS_kill,syscall(SYS_getpid),SIGSTOP));
-        byte='q';
+        char byte='q';
         out->result=replay_original(number,data[writing ? 1 : 0],&byte,&out->progress);
         assert(out->count==1 && out->progress==0x4321);
         assert((long)out->result==(writing || restart ? 1 : -EINTR) && byte=='q');
         assert(!sigaction(SIGTRAP,NULL,&action) && action.sa_handler==SIG_IGN);
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,
-        (void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     for (;;) {
         resume(pid,PTRACE_SYSCALL,0); assert(stopped(pid)==(SIGTRAP|0x80));
         struct ptrace_syscall_info info={0};
@@ -1084,13 +1083,18 @@ static void replay_at_native_entry(int protected,int restart,int writing,int sec
     char byte[2];
     if (writing || !restart) assert(read(data[0],byte,2)==1 && byte[0]=='q');
     assert(read(data[0],byte,2)==-1 && errno==EAGAIN);
-    assert(!munmap(out,4096)); close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    assert(!munmap(out,4096)); close(data[0]); close(data[1]);
 }
 static long task_trace(int request,pid_t pid,void *address,void *data) {
     return ptrace(request,pid,address,data);
 }
 static int checkpoint_restricted;
 static int checkpoint_stop_instead;
+static int checkpoint_resume;
+static void checkpoint_resumed(pid_t pid,int request) {
+    assert(pid>0);
+    checkpoint_resume=request;
+}
 static unsigned checkpoint_register_reads,checkpoint_register_writes,checkpoint_event_reads,checkpoint_info_reads;
 static long checkpoint_trace(int request,pid_t pid,void *address,void *data) {
     if (request==PTRACE_INTERRUPT && checkpoint_stop_instead) {
@@ -1106,8 +1110,9 @@ static long checkpoint_trace(int request,pid_t pid,void *address,void *data) {
     return ptrace(request,pid,address,data);
 }
 static int checkpoint_policy(pid_t pid) { (void)pid; return checkpoint_restricted; }
-extern char unified_native[],md_guest_buffer_control_checkpoint[];
-__asm__(".text\n.balign 4\n.global unified_native\nunified_native:\nsvc #0\n"
+extern char unified_hold[],unified_native[],md_guest_buffer_control_checkpoint[];
+__asm__(".text\n.balign 4\n.global unified_hold\nunified_hold:\nb .\n"
+    ".global unified_native\nunified_native:\nsvc #0\n"
     "str x0,[x23]\nmov x8,x25\nb md_guest_buffer_control_kernel\n");
 static int checkpoint_site(uintptr_t pc) { return pc==(uintptr_t)md_guest_buffer_control_checkpoint+4; }
 extern char entry_scalar_gate[],entry_scalar_return[],md_guest_done_checkpoint[];
@@ -1129,10 +1134,8 @@ static void scalar_checkpoint(int protected,int restricted,unsigned command,int 
     extern long md_guest_buffer_control_kernel(unsigned,unsigned long,unsigned long);
     volatile uint64_t *output=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(output!=MAP_FAILED);
-    int start[2]; assert(!pipe(start));
-    pid_t pid=fork(); assert(pid>=0);
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_handler=SIG_IGN}; assert(!sigaction(SIGTRAP,&action,NULL));
         sigset_t set; sigemptyset(&set); sigaddset(&set,SIGTRAP);
@@ -1152,8 +1155,7 @@ static void scalar_checkpoint(int protected,int restricted,unsigned command,int 
         assert(!sigprocmask(SIG_SETMASK,NULL,&set) && sigismember(&set,SIGTRAP));
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     struct user_pt_regs saved=registers(pid),gate=saved;
     gate.pc=(uintptr_t)entry_scalar_gate; gate.regs[23]=(uintptr_t)output;
     gate.regs[21]=descriptor ? (uintptr_t)md_guest_fd_control_kernel : (uintptr_t)md_guest_buffer_control_kernel;
@@ -1188,18 +1190,17 @@ static void scalar_checkpoint(int protected,int restricted,unsigned command,int 
     assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
     assert(!md_task_checkpoint_event(&runtime,pid,&status));
     md_task_checkpoints_clear(&runtime);
-    assert(!munmap((void *)output,4096)); close(start[0]); close(start[1]);
+    assert(!munmap((void *)output,4096));
 }
 static int nested_task_call(pid_t,int,struct md_task_checkpoints *);
-static void unified_checkpoint(int protected,int restricted,int denied,int invalid_number,int injection) {
+static void unified_checkpoint(int protected,int restricted,int denied,int invalid_number,int injection,int barrier) {
     unsigned guest_cookie=invalid_number ? MD_INTERCEPT_CHECKPOINT : MD_INTERCEPT_SIGNAL;
     _Static_assert(MD_INTERCEPT_CHECKPOINT!=MD_INTERCEPT_SIGNAL,"Distinct interception owners");
     volatile long *output=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(output!=MAP_FAILED);
-    int start[2],data[2]; assert(!pipe(start) && !pipe2(data,O_NONBLOCK));
-    pid_t pid=fork(); assert(pid>=0);
+    int data[2]; assert(!pipe2(data,O_NONBLOCK));
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_handler=SIG_IGN}; assert(!sigaction(SIGTRAP,&action,NULL));
         sigset_t set; sigemptyset(&set); sigaddset(&set,SIGTRAP);
@@ -1229,8 +1230,7 @@ static void unified_checkpoint(int protected,int restricted,int denied,int inval
         assert(!sigprocmask(SIG_SETMASK,NULL,&set) && sigismember(&set,SIGTRAP));
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     struct user_pt_regs saved=registers(pid),gate=saved;
     gate.pc=(uintptr_t)unified_native;
     gate.regs[8]=denied ? SYS_getpgid : SYS_write;
@@ -1239,11 +1239,28 @@ static void unified_checkpoint(int protected,int restricted,int denied,int inval
     gate.regs[25]=invalid_number ? UINT64_MAX : SYS_gettid;
     checkpoint_restricted=restricted;
     struct md_task_checkpoints runtime={.trace=checkpoint_trace,.restricted=checkpoint_policy,.marker=checkpoint_site,
-        .begin=(uintptr_t)unified_native,.end=(uintptr_t)unified_native+16};
+        .begin=(uintptr_t)unified_hold,.end=(uintptr_t)unified_native+16};
     checkpoint_stop_instead=injection<-1;
     struct iovec io={&gate,sizeof(gate)};
+    if (barrier) {
+        /* A native result owner replaces the continuation while the barrier
+         * still holds the kernel resume mode from before the interruption. */
+        int stop;
+        runtime.resumed=checkpoint_resumed;
+        checkpoint_resume=0;
+        gate.pc=(uintptr_t)unified_hold;
+        assert(!md_task_checkpoint_trace(&runtime,PTRACE_SETREGSET,pid,(void *)NT_PRSTATUS,&io));
+        assert(!md_task_checkpoint_trace(&runtime,PTRACE_CONT,pid,NULL,NULL));
+        assert(checkpoint_resume==(restricted ? PTRACE_SYSEMU : PTRACE_CONT));
+        assert(!md_task_checkpoint_trace(&runtime,PTRACE_INTERRUPT,pid,NULL,NULL));
+        assert(waitpid(pid,&stop,0)==pid && WIFSTOPPED(stop) && WSTOPSIG(stop)==SIGTRAP);
+        assert((unsigned)stop>>16==PTRACE_EVENT_STOP && !md_task_checkpoint_event(&runtime,pid,&stop));
+        assert(registers(pid).pc==(uintptr_t)unified_hold);
+        gate.pc=(uintptr_t)unified_native;
+    }
     assert(!md_task_checkpoint_trace(&runtime,PTRACE_SETREGSET,pid,(void *)NT_PRSTATUS,&io));
-    assert(!md_task_checkpoint_trace(&runtime,PTRACE_CONT,pid,NULL,NULL));
+    if (barrier) assert(!md_task_checkpoint_continue(&runtime,checkpoint_resume,pid));
+    else assert(!md_task_checkpoint_trace(&runtime,PTRACE_CONT,pid,NULL,NULL));
     unsigned writes=checkpoint_register_writes;
     int status,native_stops=0,group_stops=0,continue_stops=0;
     for (unsigned stops=0;;++stops) {
@@ -1374,7 +1391,7 @@ static void unified_checkpoint(int protected,int restricted,int denied,int inval
     assert(WIFEXITED(status) && !WEXITSTATUS(status));
     assert(!md_task_checkpoint_event(&runtime,pid,&status));
     md_task_checkpoints_clear(&runtime); assert(!runtime.count);
-    assert(!munmap((void *)output,4096)); close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    assert(!munmap((void *)output,4096)); close(data[0]); close(data[1]);
 }
 static struct md_task_checkpoints *borrowed_checkpoint;
 static long borrowed_trace(int request,pid_t pid,void *address,void *data) {
@@ -1437,6 +1454,7 @@ static long borrowing_trace(int request,pid_t pid,void *address,void *data) {
 static void borrowing_boundaries(void) {
     struct md_task_checkpoints runtime={.trace=borrowing_trace};
     assert(!md_task_checkpoint_trace(&runtime,PTRACE_SYSEMU,1,NULL,NULL));
+    assert(!md_task_checkpoint_continue(&runtime,PTRACE_SYSEMU,1));
     for (unsigned boundary=0;boundary<=PTRACE_SYSCALL_INFO_SECCOMP;++boundary) {
         borrowed_boundary=boundary;
         assert(md_task_checkpoint_suspend(&runtime,1)==(boundary==PTRACE_SYSCALL_INFO_ENTRY));
@@ -1487,7 +1505,7 @@ static void chained_native_replay(int protected,int restart,int writing,int boun
     struct replay_observation *out=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     char *alternate=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(out!=MAP_FAILED && alternate!=MAP_FAILED);
-    int start[2],data[2]; assert(!pipe(start) && !pipe(data));
+    int data[2]; assert(!pipe(data));
     long number=writing ? SYS_write : SYS_read;
     uint64_t shield=UINT64_MAX&~bit(SIGSTOP)&~bit(SIGKILL);
     int realtime=SIGRTMIN+3;
@@ -1495,10 +1513,10 @@ static void chained_native_replay(int protected,int restart,int writing,int boun
         |(disposition==3 ? bit(SIGUSR1) : 0);
     int effective_restart=restart || interposed==3;
     int reads=writing || effective_restart || disposition==3;
-    pid_t pid=fork(); assert(pid>=0);
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP
+        |(injected==2 ? PTRACE_O_TRACEEXIT : 0),MD_TEST_TRACE_RUNNING);
     if (!pid) {
         replay_observation=out;
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         stack_t stack={.ss_sp=alternate,.ss_size=65536}; assert(!sigaltstack(&stack,NULL));
         sigset_t signals; sigemptyset(&signals); sigaddset(&signals,SIGUSR1); sigaddset(&signals,SIGTRAP);
@@ -1523,7 +1541,7 @@ static void chained_native_replay(int protected,int restart,int writing,int boun
             assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
         }
         assert(!syscall(SYS_kill,syscall(SYS_getpid),SIGSTOP));
-        byte='q';
+        char byte='q';
         long result=replay_original(number | (injected ? UINT64_C(0x123400000000) : 0),
             data[writing ? 1 : 0],&byte,&out->x7);
         assert(result==(reads ? 1 : -EINTR) && byte=='q' && out->x7==0x4321);
@@ -1561,10 +1579,7 @@ static void chained_native_replay(int protected,int restart,int writing,int boun
         }
         ++out->progress; _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,
-        (void *)(intptr_t)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL
-            |(injected==2 ? PTRACE_O_TRACEEXIT : 0))));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     for (;;) {
         resume(pid,PTRACE_SYSCALL,0); assert(stopped(pid)==(SIGTRAP|0x80));
         struct ptrace_syscall_info info={0};
@@ -1737,7 +1752,7 @@ rejected:
     assert(read(data[0],byte,2)==-1 && errno==EAGAIN);
 cleanup:
     assert(!munmap(out,4096) && !munmap(alternate,65536));
-    close(start[0]); close(start[1]); close(data[0]); close(data[1]);
+    close(data[0]); close(data[1]);
 }
 static int pending_shared(pid_t pid,int signal) {
     struct ptrace_peeksiginfo_args args={.flags=PTRACE_PEEKSIGINFO_SHARED,.nr=64};
@@ -1747,18 +1762,15 @@ static int pending_shared(pid_t pid,int signal) {
     return 0;
 }
 static void stale_continue_control(int protected) {
-    int start[2]; assert(!pipe(start));
-    pid_t pid=fork(); assert(pid>=0);
+    pid_t pid=md_test_fork_seized(0,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         sigset_t mask; sigemptyset(&mask); sigaddset(&mask,SIGCONT);
         assert(!sigprocmask(SIG_SETMASK,&mask,NULL));
         assert(!syscall(SYS_kill,syscall(SYS_getpid),SIGSTOP));
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)PTRACE_O_EXITKILL));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     assert(!kill(pid,SIGCONT) && pending_shared(pid,SIGCONT));
     assert(!kill(pid,SIGSTOP) && !pending_shared(pid,SIGCONT));
     resume(pid,PTRACE_CONT,0);
@@ -1782,7 +1794,6 @@ static void stale_continue_control(int protected) {
     assert(pending_shared(pid,SIGCONT));
     resume(pid,PTRACE_CONT,0);
     assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
-    close(start[0]); close(start[1]);
 }
 static int continue_queue(pid_t pid,const siginfo_t *origin) {
     int queue=0;
@@ -1799,18 +1810,15 @@ static int continue_queue(pid_t pid,const siginfo_t *origin) {
     return queue;
 }
 static int continue_case(int protected,int process,int native) {
-    int start[2]; assert(!pipe(start));
-    pid_t pid=fork(); assert(pid>=0);
+    pid_t pid=md_test_fork_seized(0,MD_TEST_TRACE_RUNNING);
     if (!pid) {
-        char byte; assert(read(start[0],&byte,1)==1);
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
         struct sigaction action={.sa_handler=unexpected};
         assert(!sigaction(SIGCONT,&action,NULL));
         assert(!syscall(SYS_kill,syscall(SYS_getpid),SIGSTOP));
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)PTRACE_O_EXITKILL));
-    assert(write(start[1],"s",1)==1 && stopped(pid)==SIGSTOP);
+    assert(stopped(pid)==SIGSTOP);
     assert(!(process ? kill(pid,SIGCONT) : syscall(SYS_tkill,pid,SIGCONT)));
     resume(pid,PTRACE_CONT,0);
     int status;
@@ -1858,7 +1866,6 @@ static int continue_case(int protected,int process,int native) {
     }
     assert(continued==1 && WIFEXITED(status) && !WEXITSTATUS(status));
     md_signal_delivery_clear(&queue);
-    close(start[0]); close(start[1]);
     return where;
 }
 static void retained_continue(int protected,int process) {
@@ -1893,6 +1900,27 @@ static void *birth_worker(void *argument) {
         if (!child) _exit(17);
     }
     return birth_waiter(NULL);
+}
+static void reap_terminal_group(pid_t leader,pid_t actor,pid_t newborn,int separate,int code) {
+    /* A duplicate leader result must not compensate for a missing thread.
+     * Only a separate newborn process can stop again after group death. */
+    pid_t pending[]={leader,actor,newborn};
+    int status;
+    pid_t pid;
+    while ((pid=waitpid(-1,&status,__WALL))>0) {
+        unsigned i=0;
+        while (i<3 && pending[i]!=pid) ++i;
+        if (i==3) fprintf(stderr,"unexpected or duplicate wait pid=%d leader=%d actor=%d newborn=%d\n",
+            pid,leader,actor,newborn);
+        assert(i<3);
+        if (WIFSTOPPED(status)) {
+            assert(separate && pid==newborn);
+            resume(pid,PTRACE_CONT,0); continue;
+        }
+        assert(WIFEXITED(status) && WEXITSTATUS(status)==(separate && pid==newborn ? 17 : code));
+        pending[i]=0;
+    }
+    assert(errno==ECHILD && !pending[0] && !pending[1] && !pending[2]);
 }
 static void birth_terminal_race(int kind,int protected,int code) {
     int channel[2]; assert(!pipe2(channel,O_CLOEXEC));
@@ -1949,17 +1977,7 @@ static void birth_terminal_race(int kind,int protected,int code) {
     /* A separate process survives its creator's group death. */
     resume((pid_t)newborn,PTRACE_CONT,0);
     resume(actor,PTRACE_CONT,0); resume(child,PTRACE_CONT,0);
-    unsigned reaped=0; pid_t pid;
-    while ((pid=waitpid(-1,&status,__WALL))>0) {
-        assert(pid==child || pid==actor || pid==(pid_t)newborn);
-        if (WIFSTOPPED(status)) {
-            assert(kind && pid==(pid_t)newborn);
-            resume(pid,PTRACE_CONT,0); continue;
-        }
-        assert(WIFEXITED(status) && WEXITSTATUS(status)==(kind && pid==(pid_t)newborn ? 17 : code));
-        ++reaped;
-    }
-    assert(errno==ECHILD && reaped==3);
+    reap_terminal_group(child,actor,(pid_t)newborn,kind!=0,code);
     close(channel[0]); close(channel[1]);
 }
 static void terminal_race(int protected,int entry) {
@@ -2021,12 +2039,7 @@ static void terminal_race(int protected,int entry) {
     if (entry==3) assert(md_task_call_event(&injected,original)==-ESRCH);
     else assert(md_task_checkpoint_event(&runtime,actor,&original)==-ESRCH);
     resume(actor,PTRACE_CONT,0); resume(child,PTRACE_CONT,0);
-    unsigned reaped=0; pid_t pid;
-    while ((pid=waitpid(-1,&status,__WALL))>0) {
-        assert((pid==child || pid==actor) && WIFEXITED(status) && !WEXITSTATUS(status));
-        ++reaped;
-    }
-    assert(errno==ECHILD && reaped==2);
+    reap_terminal_group(child,actor,0,0,0);
     md_task_checkpoints_clear(&runtime); close(channel[0]); close(channel[1]);
 }
 static void checkpoint_costs(int native_skip) {
@@ -2088,19 +2101,23 @@ int main(int argc,char **argv) {
         for (int protected=0;protected<2;++protected)
             for (int restricted=0;restricted<2;++restricted)
                 for (int injection=-3;injection<=-2;++injection)
-                    unified_checkpoint(protected,restricted,0,0,injection);
+                    unified_checkpoint(protected,restricted,0,0,injection,0);
         puts("PASS checkpoint group stops: CONT rearms only the consumed interrupt; LISTEN retains native job control");
         if (argc==2) return 0;
     }
     if (argc==1 || (argc==2 && !strcmp(argv[1],"--checkpoint-borrow"))) {
         borrowing_boundaries();
+        for (int restricted=0;restricted<2;++restricted)
+            for (int denied=0;denied<2;++denied)
+                unified_checkpoint(0,restricted,denied,0,-1,1);
+        puts("PASS checkpoint barrier: replaced adapter resumes native IO and filter denial exactly once");
         for (int protected=0;protected<2;++protected) caller_checkpoint(protected);
         puts("PASS explicit SYSEMU borrowing: exact native calls, registers and masks under strict seccomp");
         for (int protected=0;protected<2;++protected)
             for (int denied=0;denied<2;++denied) {
                 for (int invalid=0;invalid<2;++invalid)
                     for (int stage=0;stage<(denied ? 5 : 6);++stage)
-                        unified_checkpoint(protected,1,denied,invalid,stage);
+                        unified_checkpoint(protected,1,denied,invalid,stage,0);
                 printf("PASS checkpoint borrowing group: protected=%d denied=%d\n",protected,denied);
             }
         puts("PASS checkpoint borrowing: intermediate stages retain exact-once IO and registers");
@@ -2140,7 +2157,7 @@ int main(int argc,char **argv) {
         MD_BUFFER_NETWORK_CREDENTIALS,MD_BUFFER_IDENTITY,MD_BUFFER_IDENTITY_QUERY,
         MD_FS_BUFFER_CALL,MD_FS_BUFFER_EXEC_PREPARE,MD_FS_BUFFER_EXEC_CANCEL,MD_FS_BUFFER_PROC_LINK,
         MD_FS_BUFFER_IPC_IO_PREPARE,MD_FS_BUFFER_IPC_IO_COPY,MD_FS_BUFFER_IPC_IO_SELECT};
-    const unsigned fd_commands[]={MD_FD_KIND,MD_FD_SELECTORS,MD_FD_SELECTOR_QUERY,
+    const unsigned fd_commands[]={MD_FD_KIND,MD_FD_SELECTOR_QUERY,
         MD_FD_SENT,MD_FD_RECEIVED,MD_FD_END,MD_FD_RELEASE,MD_FD_PAIR_BEGIN,MD_FD_PAIR_IDENTITY,
         MD_FD_PAIR_END,MD_FD_DUPLICATE_END};
     assert(!md_adapter_buffer_scalar(MD_BUFFER_FINISH) && !md_adapter_buffer_scalar(MD_BUFFER_PROC_START));
@@ -2162,7 +2179,7 @@ int main(int argc,char **argv) {
     for (int protected=0;protected<2;++protected)
         for (int restricted=0;restricted<2;++restricted)
             for (int denied=0;denied<2;++denied) for (int invalid=0;invalid<2;++invalid)
-                unified_checkpoint(protected,restricted,denied,invalid,-1);
+                unified_checkpoint(protected,restricted,denied,invalid,-1,0);
     puts("PASS unified checkpoint owner: 16 cases; TRACE/SYSEMU, protected tasks, denied calls, exact-once IO, x0/x7, invalid incoming x8, SIG_IGN and blocked SIGTRAP");
     unsigned cases=0;
     for (int mode=BREAKPOINT;mode<=SYSEMU_CONTEXT;++mode)
@@ -2199,7 +2216,7 @@ int main(int argc,char **argv) {
     for (unsigned flags=0;flags<8;++flags)
         run(SYSCALL,FILTER|DENY_SKIP|TRACE_DEATH|(flags&1 ? PROTECTED : 0)
             |(flags&2 ? KILL_THREAD : 0)|(flags&4 ? UNTAGGED|TRACE : 0),1);
-    puts("PASS fatal checkpoints: syscall exit precedes TRACEEXIT and terminal SIGSYS without user progress");
+    puts("PASS fatal checkpoints: terminal SIGSYS without user progress, with and without TRACEEXIT");
     for (int protected=0;protected<2;++protected)
         for (int tsync=0;tsync<2;++tsync)
             for (int negative=0;negative<2;++negative)

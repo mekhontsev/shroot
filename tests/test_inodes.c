@@ -5,7 +5,10 @@
 #include "fs_operation.h"
 #include "linux_abi.h"
 #include "test_sql_plan.h"
+#include "test_directory_record.h"
 #include "test_capabilities.h"
+#include "test_fd_capacity.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include "test_fd_flags.h"
@@ -830,9 +833,9 @@ static void runtime_directories(void) {
     for (unsigned i=0;i<2;++i) {
         CHECK(!md_inode_stat(s,-1,"/dev//.//./shm",0,&st));
         CHECK(st.st_dev==expected.st_dev && st.st_ino==expected.st_ino);
-        CHECK(md_inode_stat(s,-1,"/dev/./shmallow",0,&st)==-EREMOTE);
+        CHECK(md_inode_stat(s,-1,"/dev/./shmallow",0,&st)==MD_FS_HOST_PATH);
         CHECK(!strcmp(host,"/dev/./shmallow"));
-        CHECK(md_inode_stat(s,-1,"/dev/../shm",0,&st)==-EREMOTE);
+        CHECK(md_inode_stat(s,-1,"/dev/../shm",0,&st)==MD_FS_HOST_PATH);
     }
     s->boundary=NULL;
     CHECK(!md_inode_store_reconfigure(s,1));
@@ -1066,7 +1069,7 @@ static void path_prefixes(void) {
     char delegated[PATH_MAX];
     struct md_inode_boundary host={.path=delegated,.capacity=sizeof(delegated)};
     s->boundary=&host;
-    CHECK(md_inode_stat(s,-1,"/proc/child/file",0,&st)==-EREMOTE);
+    CHECK(md_inode_stat(s,-1,"/proc/child/file",0,&st)==MD_FS_HOST_PATH);
     CHECK(!strcmp(delegated,"/proc/child/file")); s->boundary=NULL;
     CHECK(!md_inode_operation_window_pause(s));
     CHECK(!s->locked && s->operation_window_paused);
@@ -1215,7 +1218,9 @@ struct directory_delivery { int fd, error, calls; off_t offset; };
 static int deliver_entries(void *data, const void *entries, size_t size) {
     struct directory_delivery *delivery = data;
     CHECK(lseek(delivery->fd, 0, SEEK_CUR) == delivery->offset);
-    CHECK(size == 24 && !strcmp(((const struct md_directory_entry *)entries)->name, "."));
+    struct md_directory_entry entry;
+    const char *name=md_test_directory_record(entries,size,&entry);
+    CHECK(size==24 && name && !strcmp(name,"."));
     delivery->calls++;
     return delivery->error;
 }
@@ -1238,7 +1243,9 @@ static void directory_publication(void) {
     CHECK(md_inode_getdents_deliver(s, dir, entries, sizeof(entries), deliver_entries, &delivery) == 24);
     CHECK(lseek(dir, 0, SEEK_CUR) == 1 && delivery.calls == 3);
     CHECK(md_inode_getdents(s, dir, entries, sizeof(entries)) == 24);
-    CHECK(!strcmp(((struct md_directory_entry *)entries)->name, ".."));
+    struct md_directory_entry e;
+    const char *name=md_test_directory_record(entries,sizeof(entries),&e);
+    CHECK(name && !strcmp(name,".."));
     struct md_identity id=md_identity_new(0,0); s->identity=&id; s->native_files=1;
     CHECK(!md_inode_mkdir(s,dir,"mixed",0700));
     int mixed=md_inode_open(s,dir,"mixed",O_RDONLY|O_DIRECTORY,0); CHECK(mixed>=0);
@@ -1248,8 +1255,30 @@ static void directory_publication(void) {
     CHECK(!md_inode_getdents_prepare(s,mixed,dots,sizeof(dots),&next) && next==2);
     CHECK(!md_inode_symlink(s,"target",mixed,"later"));
     CHECK(md_inode_getdents(s,mixed,dots,sizeof(dots))==32);
-    struct md_directory_entry e; CHECK(md_directory_record_read(dots,32,&e)==5);
-    CHECK(!strcmp(dots+offsetof(struct md_directory_entry,name),"later") && lseek(mixed,0,SEEK_CUR)==e.next);
+    name=md_test_directory_record(dots,32,&e);
+    CHECK(name && e.size==32 && !strcmp(name,"later") && lseek(mixed,0,SEEK_CUR)==e.next);
+    off_t saved=e.next;
+    int leaf=md_inode_create(s,mixed,"native",0600); CHECK(leaf>=0 && !close(leaf));
+    struct stat st;
+    CHECK(!fstatat(mixed,"native",&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode));
+    int alias=dup(mixed); CHECK(alias>=0);
+    CHECK(md_inode_getdents_prepare(s,alias,dots,0,&next)==-EINVAL);
+    CHECK(md_inode_getdents_prepare(s,mixed,dots,24,&next)==-EINVAL);
+    CHECK(lseek(alias,0,SEEK_CUR)==saved);
+    CHECK(md_inode_getdents_prepare(s,alias,dots,sizeof(dots),&next)==32);
+    name=md_test_directory_record(dots,32,&e);
+    CHECK(name && !strcmp(name,"native") && e.type==DT_REG && e.next==next && next!=saved);
+    CHECK(lseek(mixed,0,SEEK_CUR)==saved);
+    /* A prepared native page must be repeatable without reopening the directory. */
+    struct rlimit limits=md_test_fd_limit();
+    struct md_test_fd_fill fill={0};
+    md_test_fd_fill(&fill,STDERR_FILENO);
+    CHECK(md_inode_getdents(s,mixed,dots,sizeof(dots))==32);
+    CHECK(!md_inode_getdents(s,alias,dots,0));
+    CHECK(lseek(alias,0,SEEK_CUR)==next && !md_inode_getdents(s,alias,dots,sizeof(dots)));
+    CHECK(lseek(mixed,0,SEEK_CUR)==next);
+    md_test_fd_drain(&fill);
+    CHECK(!setrlimit(RLIMIT_NOFILE,&limits) && !close(alias));
     close(mixed);
     close(dir); md_inode_store_close(s);
     puts("PASS directory publication: rejected/cancelled output preserves the shared cursor");
@@ -1280,8 +1309,11 @@ static void metadata_queries(void) {
     CHECK(md_inode_getdents(s, dir, entries, sizeof(entries)) > 0);
     CHECK(md_inode_getdents(s, dir, entries, sizeof(entries)) == 0);
     int next = md_inode_create(writer, MD_INODE_ROOT, "later", 0600); CHECK(next >= 0);
-    CHECK(md_inode_getdents(s, dir, entries, sizeof(entries)) > 0);
-    CHECK(!strcmp(((struct md_directory_entry *)entries)->name, "later"));
+    ssize_t size=md_inode_getdents(s,dir,entries,sizeof(entries));
+    CHECK(size>0 && (size_t)size<=sizeof(entries));
+    struct md_directory_entry entry;
+    const char *name=md_test_directory_record(entries,(size_t)size,&entry);
+    CHECK(name && entry.size==size && !strcmp(name,"later"));
     CHECK(statistics.link_count_queries == links && statistics.membership_queries == 3);
     CHECK(!md_inode_mkdir(writer, MD_INODE_ROOT, "child", 0700));
     CHECK(!md_inode_fstat(s, dir, &st) && st.st_nlink == 3);
@@ -1519,20 +1551,12 @@ static void foreign_key_indexes(sqlite3 *db) {
     int next;
     while ((next=sqlite3_step(keys))==SQLITE_ROW) {
         CHECK(sqlite3_column_int(keys,2)==0);
-        char *sql=sqlite3_mprintf("EXPLAIN QUERY PLAN SELECT 1 FROM \"%w\" WHERE \"%w\"=?1",
+        char *sql=sqlite3_mprintf("SELECT 1 FROM \"%w\" WHERE \"%w\"=?1",
             sqlite3_column_text(keys,0),sqlite3_column_text(keys,1));
         CHECK(sql);
-        sqlite3_stmt *plan=NULL;
-        CHECK(sqlite3_prepare_v2(db,sql,-1,&plan,NULL)==SQLITE_OK);
+        CHECK(test_sql_indexed_lookup(db,sql)==1);
         sqlite3_free(sql);
-        CHECK(sqlite3_step(plan)==SQLITE_ROW);
-        const char *detail=(const char *)sqlite3_column_text(plan,3);
-        if (!detail || strncmp(detail,"SEARCH ",7))
-            fprintf(stderr,"Unindexed foreign key %s.%s: %s\n",sqlite3_column_text(keys,0),
-                sqlite3_column_text(keys,1),detail ? detail : "missing plan");
-        CHECK(detail && !strncmp(detail,"SEARCH ",7));
-        CHECK(sqlite3_step(plan)==SQLITE_DONE);
-        sqlite3_finalize(plan); ++count;
+        ++count;
     }
     CHECK(next==SQLITE_DONE && count>=18);
     sqlite3_finalize(keys);
@@ -1545,7 +1569,8 @@ static void lookup_indexes(struct md_inode_store *s) {
         const char *sql=sqlite3_sql(q);
         /* The reserve takes the first row of its primary-key index once;
          * other retained lookups must seek rather than scan or sort. */
-        if (i!=MDI_RESERVE_FIRST && !strncmp(sql,"SELECT ",7)) test_sql_indexed_lookup(s->db,sql);
+        if (i==MDI_RESERVE_TAKE || (i!=MDI_RESERVE_FIRST && !strncmp(sql,"SELECT ",7)))
+            test_sql_indexed_lookup(s->db,sql);
         CHECK(!mdi_query_release(q,0));
     }
     test_sql_indexed_lookup(s->db,"SELECT s.address FROM sockets s JOIN inode_channels c ON c.object=s.object "
@@ -1607,7 +1632,7 @@ static void counter_audit(void) {
         NULL, NULL, NULL) == SQLITE_OK);
     CHECK(!md_inode_audit(s, &audit));
     md_inode_store_close(s);
-    CHECK(sqlite3_exec(db,"DROP INDEX objects_parent; DROP INDEX backings_object;"
+    CHECK(sqlite3_exec(db,"DROP INDEX objects_parent; DROP INDEX backings_object; DROP INDEX backings_inode;"
         "DROP INDEX inode_views_upper; DROP INDEX inode_views_work; DROP INDEX overlay_origins_object;"
         "DROP INDEX overlay_links_upper; DROP INDEX file_paths_parent; DROP INDEX inode_channels_channel",NULL,NULL,NULL)==SQLITE_OK);
     s=store("counter-audit",0);
@@ -1702,6 +1727,10 @@ static void native_births(void) {
     for (unsigned exclusive=0;exclusive<2;++exclusive) {
         struct md_open_completion plan;
         int flags=O_CREAT|O_RDWR|(exclusive ? O_EXCL : 0);
+        /* Lack of birth custody prevents creation, not the lookup of
+         * an existing name or an exclusive conflict. */
+        CHECK(md_inode_plan_open(s,-1,"work/planned",flags,0666,0,&plan,1,NULL)==MD_OPEN_PLAN_DECLINED);
+        CHECK(md_inode_stat(s,-1,"work/planned",0,&st)==-ENOENT);
         struct md_inode_statistics costs={0}; md_inode_measure(s,&costs);
         int planned=md_inode_plan_open(s,-1,"work/planned",flags,0666,0,&plan,1,&birth);
         md_inode_measure(s,NULL);
@@ -1712,6 +1741,9 @@ static void native_births(void) {
         CHECK(!md_inode_birth_commit(&birth) && !birth);
         CHECK(!md_inode_stat(s,-1,"work/planned",0,&st) && (st.st_mode&0777)==0640);
         close(planned);
+        planned=md_inode_plan_open(s,-1,"work/planned",flags,0666,0,&plan,1,NULL);
+        if (exclusive) CHECK(planned==-EEXIST);
+        else { CHECK(planned>=0 && plan.kind==MD_OPEN_PLAN); close(planned); }
         planned=md_inode_plan_open(s,-1,"work/planned",flags,0666,0,&plan,1,&birth);
         CHECK(!birth);
         if (exclusive) CHECK(planned==-EEXIST);
@@ -2019,9 +2051,9 @@ static void native_plans(void) {
     CHECK(!md_inode_symlink(s,"value",-1,"link"));
     const unsigned rejected[]={O_CREAT|O_EXCL,O_ASYNC};
     for (unsigned i=0;i<sizeof(rejected)/sizeof(*rejected);++i)
-        CHECK(md_inode_plan_open(s,-1,"missing",rejected[i],0600,0,&completion,1,NULL)==-EXDEV);
+        CHECK(md_inode_plan_open(s,-1,"missing",rejected[i],0600,0,&completion,1,NULL)==MD_OPEN_PLAN_DECLINED);
     struct stat st; CHECK(md_inode_stat(s,-1,"missing",0,&st)==-ENOENT);
-    CHECK(md_inode_plan_open(s,-1,"missing",O_CREAT|O_RDWR,0600,0,&completion,1,NULL)==-EXDEV);
+    CHECK(md_inode_plan_open(s,-1,"missing",O_CREAT|O_RDWR,0600,0,&completion,1,NULL)==MD_OPEN_PLAN_DECLINED);
     CHECK(md_inode_stat(s,-1,"missing",0,&st)==-ENOENT);
     CHECK(md_inode_plan_open(s,-1,"value",O_TRUNC,0,0,&completion,1,NULL)==-EINVAL);
     const unsigned directories[]={O_RDONLY,O_DIRECTORY,O_RDONLY|O_NOFOLLOW,O_DIRECTORY|O_NOFOLLOW,O_PATH|O_DIRECTORY,
@@ -2036,7 +2068,10 @@ static void native_plans(void) {
         if (observed!=(int)directories[i]) fprintf(stderr,"reopened directory flags=%#x expected=%#x\n",observed,directories[i]);
         CHECK(observed==(int)directories[i]);
         close(opened);
+        /* The original is the directory pin. Only the result needs a slot. */
+        struct md_test_fd_capacity capacity=md_test_fd_slots(1);
         opened=md_inode_reopen(s,directory,directories[i],0);
+        md_test_fd_restore(capacity);
         CHECK(opened>=0 && (fcntl(opened,F_GETFL)&~MD_O_LARGEFILE)==(int)directories[i]);
         close(opened);
         opened=md_inode_open(s,-1,"directory",directories[i],0);
@@ -2046,9 +2081,10 @@ static void native_plans(void) {
         CHECK(md_inode_plan_open(s,-1,"missing",directories[i],0,0,&completion,1,NULL)==-ENOENT);
     }
     CHECK(md_inode_plan_open(s,-1,"value",O_DIRECTORY,0,0,&completion,1,NULL)==-ENOTDIR);
-    CHECK(md_inode_plan_open(s,-1,"value",O_PATH|O_NOFOLLOW,0,0,&completion,1,NULL)==-EXDEV);
-    CHECK(md_inode_plan_open(s,-1,"link",O_PATH|O_NOFOLLOW,0,0,&completion,1,NULL)==-EXDEV);
-    CHECK(md_inode_plan_open(s,-1,"fifo",O_RDONLY,0,0,&completion,1,NULL)==-EXDEV);
+    CHECK(md_inode_plan_open(s,-1,"/value",O_RDONLY,0,RESOLVE_BENEATH,&completion,1,NULL)==-EXDEV);
+    CHECK(md_inode_plan_open(s,-1,"value",O_PATH|O_NOFOLLOW,0,0,&completion,1,NULL)==MD_OPEN_PLAN_DECLINED);
+    CHECK(md_inode_plan_open(s,-1,"link",O_PATH|O_NOFOLLOW,0,0,&completion,1,NULL)==MD_OPEN_PLAN_DECLINED);
+    CHECK(md_inode_plan_open(s,-1,"fifo",O_RDONLY,0,0,&completion,1,NULL)==MD_OPEN_PLAN_DECLINED);
     CHECK(!md_inode_read_scope_begin(s));
     CHECK(md_inode_plan_open(s,-1,"fifo",O_RDONLY,0,0,&completion,0,NULL)==-EAGAIN);
     CHECK(completion.kind==MD_OPEN_NEEDS_WRITE && s->read_depth==1 && !s->write_transaction && !s->fifos);

@@ -89,6 +89,23 @@ static void large_environment(shroot_store *store) {
     assert(!shroot_launch(store, &options, NULL, &job));
     success(job);
 }
+static int live_registration(shroot_store *store) {
+    int output[2]; assert(!pipe2(output,O_CLOEXEC));
+    struct shroot_io io={-1,output[1],-1,NULL};
+    shroot_job *query=NULL;
+    assert(!shroot_launches(store,&io,&query));
+    close(output[1]);
+    FILE *stream=fdopen(output[0],"r"); assert(stream);
+    char *row=NULL; size_t capacity=0;
+    ssize_t size=getline(&row,&capacity,stream);
+    int valid=size>0
+        && strstr(row,"\"program\":\"/bin/client-guest\"") && strstr(row,"\"cwd\":\"/bin\"")
+        && fgetc(stream)==EOF && feof(stream);
+    if (!valid) fprintf(stderr,"unexpected launch record: %s\n",size>0 ? row : "(missing)");
+    free(row); fclose(stream);
+    success(query);
+    return valid;
+}
 static void cancellation(shroot_store *store) {
     int ready[2]; assert(!pipe2(ready, O_CLOEXEC));
     int leases[2][2];
@@ -103,7 +120,13 @@ static void cancellation(shroot_store *store) {
         snprintf(cookies[i],sizeof(cookies[i]),"%llu",cookie);
     }
     const char *argv[] = {"/bin/client-guest", "hold-owner", cookies[0], cookies[1], cookies[2], NULL};
-    struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv, .owner_fds=owners, .owner_fd_count=2};
+    /* Abstract names are data even when they spell bootstrap switches. */
+    const struct shroot_socket_route routes[]={
+        {SHROOT_SOCKET_ABSTRACT,"--cwd","target"},
+        {SHROOT_SOCKET_ABSTRACT,"service","--namespace"}
+    };
+    struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv, .owner_fds=owners, .owner_fd_count=2,
+        .cwd="/bin", .routes=routes, .route_count=2};
     struct shroot_io io = {leases[0][0], ready[1], 2, NULL};
     shroot_job *job = NULL;
     assert(!shroot_launch(store, &options, &io, &job));
@@ -114,7 +137,9 @@ static void cancellation(shroot_store *store) {
     close(ready[1]);
     struct pollfd fd = {ready[0], POLLIN, 0};
     await_readable(&fd, job, "hold-owner");
-    char data[6]; assert(read(ready[0], data, sizeof(data)) == sizeof(data));
+    char data[6];
+    assert(read(ready[0], data, sizeof(data)) == sizeof(data) && !memcmp(data, "ready\n", sizeof(data)));
+    int registered=live_registration(store);
     for (int i = 0; i < 2; ++i) {
         struct pollfd lease = {leases[i][0], POLLIN, 0};
         assert(poll(&lease, 1, 0) == 0);
@@ -127,12 +152,15 @@ static void cancellation(shroot_store *store) {
     fd.revents = 0;
     /* EVENT_WAIT: no descendant retains the output pipe after tree cleanup. */
     assert(poll(&fd, 1, 5000) == 1 && (fd.revents & POLLHUP));
+    assert(read(ready[0], data, sizeof(data)) == 0);
     close(ready[0]);
     for (int i = 0; i < 2; ++i) {
         struct pollfd lease = {leases[i][0], POLLIN, 0};
         assert(poll(&lease, 1, 5000) == 1 && (lease.revents & POLLHUP));
         close(leases[i][0]);
     }
+    assert(registered);
+    puts("PASS launch registry: route operands cannot override the program or cwd");
     puts("PASS owner FDs: caller flags retained, guest isolation, whole-tree custody and cancellation release");
 }
 int main(int argc, char **argv) {

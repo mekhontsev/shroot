@@ -21,6 +21,8 @@ struct md_fd_channel_input {
     unsigned count;
     int fd[2];
 };
+struct md_received_fds;
+enum md_fd_capture_mode { MD_FD_CAPTURE_EXACT, MD_FD_CAPTURE_OUTGOING };
 /* Caller-owned, zero-initialized lease on an accepted input vector. The channel
  * dispatches all packets, so independent table/request owners cannot discard
  * each other's rights. Supervisor-thread only; no allocation or callback. */
@@ -28,10 +30,10 @@ struct md_fd_channel_capture {
     struct md_fd_channel *channel;
     struct md_fd_channel_capture *next;
     uint64_t request;
-    pid_t peer;
-    unsigned expected;
+    uint16_t expected, outgoing;
+    int delivery;
     struct md_fd_channel_input input;
-    int *vector;
+    struct md_received_fds *vector;
 };
 int md_fd_channel_capture_begin(struct md_fd_channel *, pid_t peer, unsigned count,
         struct md_fd_channel_capture *);
@@ -39,9 +41,11 @@ int md_fd_channel_capture_begin(struct md_fd_channel *, pid_t peer, unsigned cou
  * both outcomes retire the lease. Cancel closes its queued/captured rights. */
 int md_fd_channel_capture_finish(struct md_fd_channel_capture *, struct md_fd_channel_input *);
 void md_fd_channel_capture_cancel(struct md_fd_channel_capture *);
-/* Optional caller-owned storage avoids enlarging every two-operand request. */
+/* Borrow exclusive reserved storage through finish or cancel. Only an outgoing
+ * socket followed by SCM_RIGHTS may preserve a kernel-truncated prefix. */
 int md_fd_channel_capture_vector_begin(struct md_fd_channel *, pid_t, unsigned,
-        int *, struct md_fd_channel_capture *);
+        struct md_received_fds *,enum md_fd_capture_mode,struct md_fd_channel_capture *);
+/* Success appends to the vector. Error and cancellation leave it unchanged. */
 int md_fd_channel_capture_vector_finish(struct md_fd_channel_capture *);
 int md_fd_channel_new(struct md_fd_channel **);
 struct md_fd_channel *md_fd_channel_retain(struct md_fd_channel *);

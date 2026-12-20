@@ -47,6 +47,19 @@ static inline int md_proc_native_task(enum md_proc_kind kind) {
 static inline int md_proc_network_table(enum md_proc_kind kind) {
     return kind>=MD_PROC_NET_TCP && kind<=MD_PROC_NET_ROUTE6;
 }
+/* The path classifier and the native counter reader use the same names. */
+static inline const char *md_proc_network_name(enum md_proc_kind kind) {
+    switch (kind) {
+    case MD_PROC_NET_TCP: return "tcp";
+    case MD_PROC_NET_TCP6: return "tcp6";
+    case MD_PROC_NET_UDP: return "udp";
+    case MD_PROC_NET_UDP6: return "udp6";
+    case MD_PROC_NET_IF_INET6: return "if_inet6";
+    case MD_PROC_NET_ROUTE: return "route";
+    case MD_PROC_NET_ROUTE6: return "ipv6_route";
+    default: return NULL;
+    }
+}
 struct md_proc_net_leaf { const char *name; enum md_network_parameter parameter; };
 struct md_proc_net_branch {
     const char *name;
@@ -94,6 +107,10 @@ static inline int md_proc_path_anchor(enum md_proc_kind kind) {
 }
 static inline int md_proc_object_link(enum md_proc_kind kind) {
     return md_proc_path_anchor(kind) || kind==MD_PROC_EXE;
+}
+static inline int md_proc_magic_link(enum md_proc_kind kind) {
+    return md_proc_object_link(kind)
+        || (kind>=MD_PROC_NS_USER && kind<=MD_PROC_NS_CGROUP) || kind==MD_PROC_NS_UNSUPPORTED;
 }
 /* These regular inodes belong to procfs even when their data is task-affine. */
 static inline int md_proc_task_data_inode(enum md_proc_kind kind) {

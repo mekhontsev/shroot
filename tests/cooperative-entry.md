@@ -47,26 +47,35 @@ current build. Ordinary reads must retain selective interception.
 
 ## Stock Libc Workloads
 
-Compile the `test_cooperative_libc.c` workload against an existing distribution
-sysroot:
+Compile only `test_cooperative_libc.c`. Choose a stock ARM64 SDK with its
+distribution's libc, startup objects and Linux headers:
 
 ```sh
-python tests/build_svc_glibc.py STOCK_SYSROOT OUTPUT --build BUILD --store STORE --executor local
-python tests/test_svc_libc.py BUILD OUTPUT/probe-stock --checks-only
+# Debian glibc, using GCC from a separate guest toolchain store
+python tests/build_svc_glibc.py DEBIAN_SYSROOT OUTPUT --build BUILD --store STORE --executor local
+python tests/test_cooperative_libc.py BUILD OUTPUT --libc-kind glibc --checks-only
+
+# Alpine musl, using Clang and LLD on the build host
+sh tests/build-cooperative-probes.sh ALPINE_SYSROOT OUTPUT
+python tests/test_cooperative_libc.py BUILD OUTPUT --libc-kind musl --checks-only
 ```
 
-The builder compiles only the probe. Dynamic checks require `--dynamic-loader`,
-`--dynamic-libc` and each required `--dynamic-extra` from the same sysroot.
-Stock musl needs only the workload compiled against musl. Tests hash staged
-runtime and workload files and require unmodified distribution libraries.
+Use a separate output directory for each libc. Both builders produce
+`probe-static`, `probe-dynamic` and the matching runtime files in `lib/`.
+Set `COMPILER_BUILTINS` to an ARM64 compiler runtime archive if Clang has no
+builtins installed for the musl target. No libc build or distribution download
+is involved. Tests hash the staged runtime and workload files.
 
 `test_svc_libc.py` checks static/dynamic libc, thread retirement, fork/exec and
 real filters; `--signal-storm` adds asynchronous signal delivery. `--checks-only`
-omits timing. A successful libc workload is not full runtime or GUI coverage.
+omits timing. If a native ABI check receives SIGSYS, both libc runners probe
+startup with the same executable, loader and environment. Only a blocked
+startup leaves the native control unavailable; guest checks still run in
+full. Timings require a working native control. A successful libc workload
+is not full runtime or GUI coverage.
 
-For broader measurements use `test_cooperative_libc.py BUILD STOCK_FIXTURE`.
-Its fixture directory contains `probe-static`, `probe-dynamic` and `sysroot/lib`;
-select `--libc-kind glibc` for a glibc fixture. Its options include:
+For broader measurements omit `--checks-only` from the corresponding runner
+command above. Its options include:
 
 - `--rounds N --scale N --workloads ...` for workload families.
 - `--reference-build BUILD --reference-kernel` for interleaved candidate and

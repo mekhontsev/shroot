@@ -8,6 +8,16 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+int md_fs_control_access(struct md_control_file file,const struct md_view_mount *mount,
+        const struct md_identity *id,const struct md_fs_request *q) {
+    if (!id || q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS) || q->mode&~7U) return -EINVAL;
+    int r=file.ops->access(file.context,id,q->mode);
+    if (r || !(q->mode&W_OK) || !md_view_readonly(mount)) return r;
+    struct stat st;
+    r=file.ops->stat(file.context,&st);
+    return r ? r : md_file_special(st.st_mode) ? 0 : -EROFS;
+}
+
 int md_fs_control_publish(int carrier,struct md_control_file file,struct md_fs_anchor *origin,
         const struct md_identity *identity,int flags,struct md_fs_result *out,const struct md_fs_output *output) {
     if (carrier<0) return carrier;
@@ -58,12 +68,8 @@ int md_fs_control_operation(struct md_filesystem *fs,struct md_mount_namespace *
     case MD_FS_ACCESS: {
         struct stat st;
         if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) r=-EINVAL;
-        else if ((q->mode&W_OK) && md_view_readonly(mount)) r=-EROFS;
         else r=source->stat(source->context,fd,&st);
-        if (!r) {
-            struct md_identity actor=md_identity_access(fs->store->identity,!!(q->flags&MD_AT_EACCESS));
-            r=md_file_permissions(&st,q->mode,&actor);
-        }
+        if (!r) r=md_view_access_attributes(mount,&st,fs->store->identity,q);
         break;
     }
     case MD_FS_STATFS:

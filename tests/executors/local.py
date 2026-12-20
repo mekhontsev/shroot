@@ -195,5 +195,11 @@ class LocalExecutor:
     def host_tool(self, name):
         path = shutil.which(name)
         if path is None:
+            # Termux can expose only its own prefix in PATH. Resolve the
+            # requested utility without changing lookup for child processes.
+            platform_root = os.environ.get('ANDROID_ROOT')
+            if platform_root and os.path.isabs(platform_root):
+                path = shutil.which(name, path=os.path.join(platform_root, 'bin'))
+        if path is None:
             raise RuntimeError('Native fixture requires host utility: ' + name)
         return path

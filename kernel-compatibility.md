@@ -101,6 +101,14 @@ The common socket IO owner treats `MSG_ERRQUEUE` as an immediate query, includin
 on blocking sockets; an empty error queue returns `EAGAIN` without an IO waiter.
 `supervisor_state` covers IPv4/IPv6 error-queue admission.
 
+Linux kernels differ in whether they write the socket address or its length
+first. Overlapping outputs and a fault in either buffer expose the order.
+The supervisor checks it once with `getsockname` on the unnamed startup
+socketpair. The ready reply carries the result across exec. If the probe
+is denied, projected addresses use address-first copying. Direct socket IO
+is unchanged. `ipc-paths` compares the native control with both entry modes
+for name queries and datagram receives, including message batches.
+
 The optional gamepad bus uses baseline Unix stream/datagram socketpairs,
 eventfd, poll/epoll, SCM credentials and the existing typed descriptor transport.
 Evdev/joydev/uinput and udev discovery are guest providers; no native uinput
@@ -509,6 +517,11 @@ a second one. Hosts with atomic SEND still use one ioctl. The
 `listener-addfd-send` and `listener-addfd-fixed-send` guest cases exercise
 both fresh and replaced slots; the `seccomp-notify` component case interrupts
 delivery after installation and checks the FD, flags and retained reply.
+When the initial receive endpoint occupies the only free slot, a verified
+truncated transfer with no installed FD can release that endpoint. The
+destination-table owner then publishes into the last slot using the same
+helper as a managed open, retaining the listener request until settlement.
+The cold-slot case is covered by `listener-addfd-last-cold`.
 
 ### ARM64 Kernel VM Checks
 
@@ -636,9 +649,10 @@ UID-2000 execution does not enable host-SIGSYS translation.
 The combined `signal-study` uses baseline rt_sigaction/procmask/pending,
 process_vm_readv/writev and the same ptrace events. It verifies native TSYNC
 publication ordering, partial-size pending masks and EFAULT-after-commit
-behavior. The native `test_signal_shadow.c` controls require `SA_UNSUPPORTED`
-normalization (scenario 22) and atomic `ADDFD|SEND` (scenario 41). These
-are fixture requirements, not prerequisites for guest launch. Native component
+behavior. In `test_signal_shadow.c`, scenario 22 probes `SA_UNSUPPORTED` on
+an ignored disposition before checking native flag preservation or normalization
+on caught signals. Scenario 41 requires atomic `ADDFD|SEND` for its native
+control, not for guest launch. Native component
 fixtures retain real dumpable=0 to exercise the `task_call` owner's fault-aware
 process_vm self-copy. Supervised guests use logical dumpability instead. The fixture uses baseline
 PTRACE_SEIZE/SYSEMU at handler-entry checkpoints and observes rt_sigreturn exit;
@@ -661,9 +675,9 @@ These results do not qualify physical devices on 5.4, 5.10 or 5.15.
 Fatal seccomp can terminate directly at the kernel exit event (ARM64
 5.10.223) or first report syscall exit (5.15.30). The [guest debugger](debugging.md)
 completes only a still-outstanding observation of the matching fatal call.
-`component_signal_checkpoint` checks the syscall stop and irreversible SIGSYS
-with and without TRACEEXIT, including protected tasks. A bare host control
-does not provide this normalization.
+`component_signal_checkpoint` accepts either native exit ordering while
+requiring irreversible SIGSYS, with and without TRACEEXIT, including protected
+tasks. A bare host control does not provide debugger normalization.
 
 The native notification protocol fixture retains a real kernel listener. Its exact-PC
 getpid carrier selects the winning captured filter, while other captured filters
@@ -993,10 +1007,14 @@ the existing ptrace syscall boundary and exact native descriptor, not a new
 kernel operation or a guest FD. Guest tests cover pending/process signals,
 virtual wakeups, simultaneous ready events/signals, equal event data and filtered
 cross-owner queue activation.
-Shared-table waits use the same caller context with a loan of the captured
-queue. Atomic ADDFD_SEND remains the fast path. Without it, the table owner
-records the installed loan before replying; the wait handshake consumes its
-confirmed number, including after an interrupted reply. A rejected installation
+Shared-table waits use the same caller context with a temporary descriptor
+for the exact queue. Resident waits can duplicate it locally. Displacing a
+local duplicate preserves the queue with ordered capture or private export.
+For imported descriptors, ADDFD orders installation at notification. The
+inbox transport acquires the turn before the caller opens the receiver socket
+so a pending replacement cannot overwrite it. Without atomic ADDFD_SEND, the
+table owner records the installed loan before replying; the wait handshake
+consumes its confirmed number, including after an interrupted reply. A rejected installation
 does not create a loan. Loan retirement reuses baseline close/close_range and the
 common short-call/quiescence owner. Regression coverage includes exact-number
 reuse, close_range, fork/unshare while waiting, retained CLOEXEC, denied close,
@@ -1083,7 +1101,13 @@ descendant cleanup, protected wait output and sigtimedwait in Base and lazy
 entry. Native-only signal payload limits remain in [PID views](namespace-providers.md#pid-and-proc-views).
 Child-notification ownership uses baseline PTRACE_PEEKSIGINFO (3.10), including
 its shared-queue flag, at existing lifecycle stops before releasing sender
-metadata. It adds no native wait4 interception. Shared `pid-namespace` fixtures
+metadata. It adds no native wait4 interception. On an interrupted translated
+`wait4`, the guest PID or process group must also be restored in the kernel's
+restart argument, not just the visible registers. The regular signal
+boundary applies `SA_RESTART`; a completed wait is never replayed. Under
+quota pressure a confirmed reap can release namespace references while
+retaining sender values for pending wait results and signals.
+Shared `pid-namespace` fixtures
 cover SIGCHLD after waitpid/waitid and automatic reaping, coalescing, another
 thread's wait, nonleader exec, handlers, signalfd and guest debugger delivery in
 App UID and Shell, Base and lazy entry. Arbitrary SI_QUEUE payloads remain
@@ -1136,7 +1160,11 @@ cover ordinary/protected tasks, PID namespaces and debugger ownership.
 For projected `/proc/PID/fdinfo/N`, `proc_fdinfo.c` uses the inode in the
 kernel record when present. On hosts needing ordered descriptor flags,
 the same table turn projects a confirmed close-on-exec bit into the
-kernel flags, leaving all open-description flags intact.
+kernel flags. A regular file opened through a pin can additionally retain
+the caller's `O_NOFOLLOW` bit. Mutable flags still come from the live OFD.
+For managed proc files only the slot's close-on-exec bit comes from the
+carrier. The exact live proc description supplies its own position, flags,
+mount and inode; a second open of the same name is not that description.
 When procfs supplies only the mount ID (as on
 5.10), the filesystem adapter identifies the slot from the caller's matching
 proc operands. Reading a managed task's record and confirming its live origin
@@ -1225,11 +1253,17 @@ backing it requires size seals and either `F_SEAL_WRITE` or
 `F_SEAL_FUTURE_WRITE`. Task-local controlled mappings use atomic ADDFD+SEND
 when available and otherwise retain the [descriptor loan](#syscall-entry-and-fd-publication)
 across the reply. The optional `MFD_NOEXEC_SEAL` variant in
-`test_memfd_views.py` requires Linux 6.3 and skips
+`test_memfd_views.c` requires Linux 6.3 and skips
 that variant on EINVAL; its ordinary memfd tests and production path remain
 independent of this flag.
 `test_anonymous_exec.py` checks ordinary/sealed images and process-image lifetime;
 firmware execution-policy rejection remains an error, not an implicit elevation.
+Direct-root execution retains the program and loader under one descriptor-table
+turn. Without `pidfd_getfd`, positioned ELF reads can use the pinned regular
+file. If a fresh proc open is unavailable, the task exports its already opened
+descriptions. `test_svc_patch.py --section images` covers replacement, unlink
+and re-execution of a sealed memfd through `/proc/self/exe`.
+
 Portable backing custody uses the same sealed-manifest primitive and transfers
 existing root/lower directory descriptions through SCM_RIGHTS. CLOEXEC duplication
 and queued rights preserve their existing flock leases; import never relocks
@@ -1655,7 +1689,11 @@ does not implement the complete procfs ERR/poll contract.
 `terminal_calls.c` first tries native termios2 on the original task/FD. Firmware
 EACCES or ENOTTY falls back to legacy termios for representable standard baud
 rates only; arbitrary BOTHER rates return EOPNOTSUPP when native termios2 is
-unavailable. `test_terminal_attributes.py` checks both ABI and terminal identity.
+unavailable. The kernel still checks the descriptor and terminal job control
+before a failed input conversion can be reported. TIOCSPGRP translates the
+caller's PID view without passing unknown guest IDs to host process groups.
+`--case devpts` covers error ordering, background setters and both PID views.
+`test_terminal_attributes.py` exercises the extended ABI through CPython.
 
 `sysfs_view` retains the existing logical network owner and exposes its loopback
 state through typed control files, O_PATH provenance and a private native name
@@ -1685,7 +1723,7 @@ matching host requirement. Unadapted guest syscalls retain native errors.
 | `pidfd_getfd` (5.6) | `task_descriptor.c`, descriptor and task owners; capture, debugger and quota tests. | Transfer the same open description through the owning table when authorized. A pidfd alone grants no access. |
 | `MREMAP_DONTUNMAP` (5.7) | `interception_memory.c` and memory admission tests. | Native errors propagate; track both addresses only on success. |
 | `faccessat2` (5.8) | `host_policy.c`; host-policy and capability tests. | [Equivalent-credential access](#host-opens-and-filter-admission) or an explicit error. |
-| `STATX_MNT_ID` (5.8) | `pinned_mount.h`; bind, native anchor and proc FD fixtures. | When the kernel omits the field, read `mnt_id` from the pinned descriptor's fdinfo. A reported zero is not a missing field. |
+| `STATX_MNT_ID` (5.8) | `pinned_mount.h`; bind, native anchor and proc FD fixtures. | When the kernel omits the field, read `mnt_id` from the pinned descriptor's fdinfo. A reported zero is not a missing field. When proc getattr returns ENOENT on a retained FD directory, identity-only checks can use `mnt_id` and `ino` from fdinfo; an absent field is not proof of identity. |
 | `SECCOMP_IOCTL_NOTIF_ADDFD` (5.9) | `private_fd_delivery.h`, `fd_inbox.c`, `fd_channel.c`, `task_inbox.c`; FD inbox, capability and guest listener tests. | [Receiver-owned transfer](#syscall-entry-and-fd-publication) with explicit receipt and lifetime tracking. |
 | `close_range`, `CLOSE_RANGE_UNSHARE` (5.9) and `CLOSE_RANGE_CLOEXEC` (5.11) | `interception.c`, `guest_execution.c`, `guest_fd_range.c` and the file-table owner; `test_fd_range`, `guest_fd_range_*`. | [Ordered slot operations](#syscall-entry-and-fd-publication) on `ENOSYS`; only marking needs emulation on a valid flag rejection. |
 | `epoll_pwait2` (5.11) | `supervisor_readiness.c` and `epoll_wait.c`; `test_supervisor_state`, mixed epoll and `--case wait-fast-paths`. | Only a probe result of `ENOSYS` selects [caller-context waits](#namespace-events-and-readiness) using `epoll_pwait` and `ppoll` with the original deadline and mask. |
@@ -1718,7 +1756,7 @@ precedence; availability of these syscalls on the host does not change this poli
 | `STATX_MNT_ID_UNIQUE` | 6.8 | `namespace_proc.c`: distinguishes globally unique mount IDs from the runtime's ordinary mount-ID namespace. | The adapter strips the UNIQUE request and asks for `STATX_MNT_ID` (5.8); returned masks do not claim UNIQUE support. |
 | `PROCMAP_QUERY` | 6.11 | `test_mapping_task.c`: optional binary mapping-observation control, with its own ABI declaration for older build headers. | Production `mapping_observation.c` reads a retained maps file. The fixture records unavailable ioctl access separately and verifies the text path; newer headers cross-check the declared ABI. |
 | `MFD_EXEC` | 6.3 | `test_exec_policy.c`: explicit executable-memfd policy experiment. | This experiment reports failure; production image admission does not require this flag. |
-| `MFD_NOEXEC_SEAL` | 6.3 | `test_memfd_views.py`: optional sealed non-executable memfd variant. | EINVAL skips only this variant; ordinary memfd coverage and production mapping remain available. |
+| `MFD_NOEXEC_SEAL` | 6.3 | `test_memfd_views.c`: optional sealed non-executable memfd variant. | EINVAL skips only this variant; ordinary memfd coverage and production mapping remain available. |
 | `AT_EXECVE_CHECK` | 6.14 | Execution-policy boundary, not an enabled host dependency. | The adapter rejects unsupported execveat flags rather than treating an X_OK check as equivalent. |
 
 Version references: [pidfd_open flags](https://man7.org/linux/man-pages/man2/pidfd_open.2.html),
@@ -1801,6 +1839,7 @@ but rejects `CLOEXEC` on the host. A syscall filter cannot inspect a pointed-to
 payload. The test supervisor therefore rejects only `SECCOMP_ADDFD_FLAG_SEND`
 at its typed ADDFD boundary, leaving plain ADDFD and SETFD to the host.
 Admission checks the listener before and after applying those restrictions.
+The runner checks the reported flag mask at probe time and on each launch.
 The payload restriction does not follow a standalone `--host` exec. It does
 not affect guest listener calls or simulate missing NOTIF_SEND `CONTINUE`.
 
@@ -1822,7 +1861,7 @@ operations and emits `SHROOT_KERNEL_PROFILE` with the real host kernel. Test run
 retain this evidence separately from guest output and reject missing admission.
 The probe-only errors never enter a supervised workload.
 
-`kernel_profile.py` owns runner selection and a disposable executable launcher.
+`kernel_profile.py` owns runner selection, launch arguments and receipt validation.
 `--kernel-profile` is available on the resources, watches, systemd,
 OCI services and render runners. Other runners using `test_oci_services.Suite`
 can select it with `SHROOT_TEST_KERNEL_PROFILE=linux-5.15`. They require an

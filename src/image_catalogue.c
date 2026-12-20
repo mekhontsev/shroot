@@ -22,7 +22,7 @@ static int same(const struct stat *a, const struct stat *b) {
 static int selected(struct md_image_catalogue *c, const struct stat *st) {
     return c && (same(st, &c->physical) || same(st, &c->source.physical));
 }
-static int original_fd(struct md_image_catalogue *c, struct md_inode_store *s, int fd) {
+int md_catalogue_original_fd(struct md_image_catalogue *c, struct md_inode_store *s, int fd) {
     if (!c) return fd;
     struct stat st;
     if (fstat(fd, &st)) return fd;
@@ -67,8 +67,8 @@ static int open_selected(struct md_image_catalogue *c,struct md_inode_store *s,i
             return readonly<0 ? readonly : readonly ? -EROFS : -EACCES;
         }
     }
-    if (delivery->plan==MD_CATALOGUE_CALLER) return -EXDEV;
-    int error=md_inode_landlock_fd(s,c->source.pin,flags);
+    if (delivery->plan==MD_CATALOGUE_CALLER) return MD_OPEN_PLAN_DECLINED;
+    int error=md_inode_snapshot_access(s,c->source.pin,flags);
     return error ? error : open_snapshot(c,flags,delivery);
 }
 int md_image_catalogue_open(struct md_inode_store *s, const char *path, struct md_image_catalogue **out) {
@@ -127,7 +127,7 @@ int md_catalogue_open(struct md_image_catalogue *c, struct md_inode_store *s, in
     }
     int result=md_inode_plan_open(s,dir,path,flags,mode,resolve,completion,
         delivery->plan==MD_CATALOGUE_LOCAL || delivery->plan==MD_CATALOGUE_CALLER,delivery->birth);
-    if (result==-EXDEV && delivery->plan==MD_CATALOGUE_LOCAL)
+    if (result==MD_OPEN_PLAN_DECLINED && delivery->plan==MD_CATALOGUE_LOCAL)
         result=md_inode_prepare_open(s,dir,path,flags,mode,resolve,completion);
     return result;
 }
@@ -146,21 +146,21 @@ int md_catalogue_open_image(struct md_image_catalogue *c, struct md_inode_store 
     return fd;
 }
 int md_catalogue_object_id(struct md_image_catalogue *c, struct md_inode_store *s, int fd, char out[33]) {
-    return md_inode_object_id(s, original_fd(c, s, fd), out);
+    return md_inode_object_id(s, md_catalogue_original_fd(c, s, fd), out);
 }
 int md_catalogue_reopen(struct md_image_catalogue *c, struct md_inode_store *s, int fd, int flags, int mutable,
         struct md_catalogue_delivery *delivery) {
     struct md_open_completion *completion=delivery->completion;
     *completion = (struct md_open_completion){0};
-    int original = original_fd(c, s, fd);
+    int original = md_catalogue_original_fd(c, s, fd);
     if (c && original == c->source.pin) return mutable ? -EROFS : open_selected(c,s,flags,delivery);
     return md_inode_plan_reopen(s,original,flags,mutable,completion,delivery->plan==MD_CATALOGUE_CALLER);
 }
 int md_catalogue_path(struct md_image_catalogue *c, struct md_inode_store *s, int fd, char *out, size_t size) {
-    return md_inode_path(s, original_fd(c, s, fd), out, size);
+    return md_inode_path(s, md_catalogue_original_fd(c, s, fd), out, size);
 }
 int md_catalogue_fstat(struct md_image_catalogue *c, struct md_inode_store *s, int fd, struct stat *st,int native_leaf) {
-    int source = original_fd(c, s, fd);
+    int source = md_catalogue_original_fd(c, s, fd);
     int error = md_inode_fstat_origin(s, source, st, native_leaf && source==fd);
     if (!error && c && source == c->source.pin) {
         nlink_t links = st->st_nlink;

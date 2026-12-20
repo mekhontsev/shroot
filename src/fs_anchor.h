@@ -19,12 +19,15 @@ void md_fs_anchor_release(struct md_fs_anchor *);
 /* Borrowed O_PATH descriptor, never data IO. A regular file placed with
  * its live table slot can have no independent descriptor (-1). */
 int md_fs_anchor_fd(const struct md_fs_anchor *);
+/* The authenticated table slot, not a private pin, holds this regular inode. */
+int md_fs_anchor_regular_slot(const struct md_fs_anchor *);
 /* The unpublished birth is owned exclusively by the pending table update.
  * The application now owns the data file; retire its temporary lookup pin
  * before the staged name becomes observable. */
 void md_fs_anchor_finish_birth(struct md_fs_anchor *);
 /* Immutable type when captured; zero means unknown, never a guessed type. */
 unsigned md_fs_anchor_kind(const struct md_fs_anchor *);
+unsigned md_fs_anchor_status_flags(const struct md_fs_anchor *);
 /* A single native data identity; excludes synthetic children and alternate carriers. */
 unsigned md_fs_anchor_carrier_kind(const struct md_fd_object *);
 /* Provider-only child: the pin identifies its parent, not a data inode. */
@@ -49,4 +52,5 @@ int md_fs_anchor_same(const struct md_fs_anchor *, const struct md_fs_anchor *);
 /* Object identity only, not authority to associate an arbitrary FD with a view.
  * Callers establish that association before checking the actual kernel object. */
 int md_fs_anchor_check_fd(const struct md_fs_anchor *, int);
+int md_fs_anchor_proc_directory_id(const struct md_fs_anchor *,int,uint64_t *,uint64_t *);
 #endif

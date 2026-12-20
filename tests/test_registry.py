@@ -72,7 +72,7 @@ class RegistryTest(unittest.TestCase):
                         "-keyout", str(cls.key), "-out", str(cls.cert), "-days", "1",
                         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
                         "-addext", "basicConstraints=critical,CA:TRUE"],
-                       check=True, capture_output=True, timeout=cls.watchdog.wall_timeout(30))
+                       check=True, timeout=cls.watchdog.wall_timeout(30))
 
     @classmethod
     def tearDownClass(cls):

@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
+#include "test_directory_entries.h"
 #include <assert.h>
-#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -58,10 +58,14 @@ int main(int argc, char **argv) {
     close(fd);
     FILE *stream = fopen("/etc/md-guest-fixture", "r");
     assert(stream && fgets(value, sizeof(value), stream));
-    fclose(stream);
+    assert(!strcmp(value, "guest-value\n") && fgetc(stream) == EOF && feof(stream));
+    assert(!fclose(stream));
     DIR *directory = opendir("/etc");
     assert(directory);
-    closedir(directory);
+    unsigned seen = 0;
+    for (struct dirent *entry; (entry = md_test_directory_next(directory));)
+        seen += !strcmp(entry->d_name, "md-guest-fixture");
+    assert(seen == 1 && !closedir(directory));
     struct stat metadata;
     assert(!stat("/etc/md-guest-fixture", &metadata) && metadata.st_size == 12);
     assert(!chdir("/etc"));
@@ -71,7 +75,7 @@ int main(int argc, char **argv) {
     int dirfd = open(".", O_RDONLY | O_DIRECTORY);
     assert(dirfd >= 0);
     fd = openat(dirfd, "md-guest-fixture", O_RDONLY);
-    assert(fd >= 0);
+    assert(fd >= 0 && read(fd, value, sizeof(value)) == 12 && !memcmp(value, "guest-value\n", 12));
     close(fd);
     close(dirfd);
     puts("PASS libc, identity, file APIs, cwd and dirfd");
@@ -95,11 +99,20 @@ int main(int argc, char **argv) {
     if (linked < 0) {
         assert(errno == EACCES);
         puts("LIMIT hard links denied by selected shell policy (EACCES)");
-    } else {
-        assert(!unlink("/tmp/files/hard"));
     }
     assert(!rename("/tmp/files/a", "/tmp/files/moved"));
+    struct stat alias;
+    if (!linked) {
+        assert(!stat("/tmp/files/moved", &metadata) && metadata.st_nlink == 2);
+        assert(!stat("/tmp/files/hard", &alias) && alias.st_dev == metadata.st_dev
+            && alias.st_ino == metadata.st_ino && alias.st_nlink == 2);
+    }
     assert(!unlink("/tmp/files/moved"));
+    if (!linked) {
+        assert(!stat("/tmp/files/hard", &alias) && alias.st_dev == metadata.st_dev
+            && alias.st_ino == metadata.st_ino && alias.st_nlink == 1);
+        assert(!unlink("/tmp/files/hard"));
+    }
     assert(!unlink("/tmp/files/absolute"));
     assert(!unlink("/tmp/files/relative"));
     assert(!rmdir("/tmp/files"));
@@ -148,7 +161,8 @@ int main(int argc, char **argv) {
         _exit(0);
     }
     close(sockets[1]);
-    assert(read(sockets[0], value, sizeof(value)) == 3);
+    assert(read(sockets[0], value, sizeof(value)) == 3 && !memcmp(value, "ipc", 3));
+    assert(!read(sockets[0], value, 1));
     close(sockets[0]);
     wait_child(pid, 0);
     puts("PASS inherited Unix socket");

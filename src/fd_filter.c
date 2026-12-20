@@ -28,9 +28,6 @@ static long arm(enum md_fd_selector_kind kind,int fd,unsigned operation) {
     }
 #endif
 }
-long md_fd_filter_arm(enum md_fd_selector_kind kind, int fd) {
-    return fd<0 ? -EINVAL : arm(kind,fd,MD_FD_SELECTOR_INSTALL);
-}
 static long arm_mask(unsigned selectors,int fd) {
     if (selectors&~((1U<<MD_FD_SELECTOR_KINDS)-1)) return -EINVAL;
     for (unsigned kind=0;kind<MD_FD_SELECTOR_KINDS;++kind) if (selectors&(1U<<kind)) {

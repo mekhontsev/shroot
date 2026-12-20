@@ -314,6 +314,12 @@ static void base_symlinks(const char *base) {
     md_fs_execute(&fs,&q,&r,NULL); assert(r.error==-ELOOP);
     assert(!md_mount_policy_set(&fs.mounts->base.policy,0));
     md_fs_execute(&fs,&q,&r,NULL); assert(!r.error); close(r.fd);
+    q.operation=MD_FS_ACCESS; q.flags=0; q.mode=W_OK;
+    md_fs_execute(&fs,&q,&r,NULL); assert(!r.error);
+    assert(!md_mount_policy_set(&fs.mounts->base.policy,MD_MOUNT_READONLY));
+    md_fs_execute(&fs,&q,&r,NULL); assert(r.error==-EROFS);
+    q.path[0]="value"; q.mode=R_OK;
+    md_fs_execute(&fs,&q,&r,NULL); assert(!r.error);
     md_fs_anchor_release(origin); close(root);
     md_fs_mounts_close(&fs); md_inode_store_close(fs.store);
     assert(md_test_open_fds()==before);

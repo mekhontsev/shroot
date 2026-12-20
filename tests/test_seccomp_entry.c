@@ -146,6 +146,9 @@ int main(int argc,char **argv) {
         } else { assert(!result && stat.st_size==4 && S_ISREG(stat.st_mode)); sum+=stat.st_size; }
     }
     uint64_t elapsed=now()-before;
+    assert(sum==count*(number==SYS_openat ? 1 : 4));
+    assert(denied==(userspace ? 1U : 0U));
+    assert(evaluated==(userspace ? count*(number==SYS_openat ? 2 : 1)+1 : 0));
     assert(!entry_call(SYS_fstat,stat_args) && stat.st_size==4);
     assert(!entry_call(SYS_close,(uint64_t[6]){(uint64_t)fd}));
     printf("{\"workload\":\"%s\",\"policy\":\"%s\",\"instructions\":%u,\"iterations\":%lu,"

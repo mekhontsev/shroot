@@ -60,50 +60,88 @@ static int directory(struct md_inode_store *s, int fd, struct mdi_node *node, in
     if (node->kind!=S_IFDIR) return -ENOTDIR;
     return require_attached && !node->attached ? -ENOENT : 0;
 }
-static int native_entries(struct md_inode_store *s,const struct mdi_node *node,void *out,
-        size_t capacity,size_t *used,int64_t start,int64_t *offset) {
-    if (node->mode<0) return 0;
-    int64_t position;
-    int r=cookie(s,node->id,start,0,&position);
-    int fd=r ? -1 : mdi_backing_open(s,node,O_RDONLY|O_DIRECTORY);
-    if (!r && fd<0) r=fd;
-    if (!r) r=md_directory_seek_exact(fd,position);
+struct directory_page {
+    char *data;
+    size_t capacity,used;
+    int64_t offset;
+    int full;
+};
+static void append_entry(struct directory_page *page,const char *name,size_t length,
+        uint64_t inode,int64_t next,uint8_t type) {
+    size_t n=md_directory_record_write(page->data+page->used,page->capacity-page->used,
+        name,length,inode,next,type);
+    if (n) {
+        page->used+=n;
+        page->offset=next;
+    }
+    page->full=!n || page->capacity-page->used<md_directory_record_size(1);
+}
+static int catalogue_entries(struct md_inode_store *s,const struct mdi_node *node,struct directory_page *page) {
+    while (page->offset<2) {
+        struct mdi_node parent;
+        uint64_t inode=node->logical_inode;
+        if (page->offset && strcmp(node->id,mdi_root(s))) {
+            int r=mdi_node(s,node->parent,&parent);
+            if (r) return r;
+            inode=parent.logical_inode;
+        }
+        append_entry(page,page->offset ? ".." : ".",page->offset ? 2 : 1,inode,page->offset+1,DT_DIR);
+        if (page->full) return 0;
+    }
+    sqlite3_stmt *q=NULL;
+    int r=mdi_query_acquire(s,MDI_READDIR,&q);
+    if (!r) r=mdi_bind_id(q,1,node->id);
+    if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,2,page->offset-2));
+    while (!r && !page->full) {
+        int rc=mdi_step(s,q);
+        if (rc==SQLITE_DONE) break;
+        if (rc!=SQLITE_ROW) { r=mdi_sql_failure(rc); break; }
+        const char *name;
+        int length=mdi_borrow_name(q,1,&name);
+        if (length<0) { r=length; break; }
+        int64_t key=sqlite3_column_int64(q,0);
+        if (key<=page->offset-2 || key>=NATIVE_BASE-2) { r=-EOVERFLOW; break; }
+        append_entry(page,name,(size_t)length,(uint64_t)sqlite3_column_int64(q,2),key+2,
+            md_directory_record_type(sqlite3_column_int(q,3)));
+    }
+    return mdi_query_release(q,r);
+}
+static int native_entries(struct md_inode_store *s,const struct mdi_node *node,int fd,
+        struct directory_page *page) {
     unsigned char buffer[16384] __attribute__((aligned(8)));
-    while (!r) {
-        ssize_t count=syscall(SYS_getdents64,fd,buffer,sizeof(buffer));
-        if (count<0) { r=-errno; break; }
-        if (!count) break;
-        for (size_t at=0;!r && at<(size_t)count;) {
+    /* A catalogue-only page still accesses the directory. Let the kernel own
+     * atime and notify all observers; no physical name belongs in that page. */
+    if (page->full || node->mode<0)
+        return syscall(SYS_getdents64,fd,buffer,md_directory_record_size(NAME_MAX))<0 ? -errno : 0;
+    for (;;) {
+        /* Look ahead only far enough to skip the physical dots and decide
+         * whether the next leaf fits, even for an empty guest buffer. */
+        size_t want=page->capacity-page->used+2*md_directory_record_size(2)+md_directory_record_size(NAME_MAX);
+        ssize_t count=syscall(SYS_getdents64,fd,buffer,want<sizeof(buffer) ? want : sizeof(buffer));
+        if (count<=0) return count<0 ? -errno : 0;
+        for (size_t at=0;at<(size_t)count;) {
             struct md_directory_entry entry;
             size_t length=md_directory_record_read(buffer+at,(size_t)count-at,&entry);
-            if (!length || length>NAME_MAX) { r=-EIO; break; }
+            if (!length || length>NAME_MAX) return -EIO;
             const char *name=(const char *)buffer+at+offsetof(struct md_directory_entry,name);
             at+=entry.size;
             if (!strcmp(name,".") || !strcmp(name,"..")) continue;
             int regular=entry.type==DT_REG;
             if (entry.type==DT_UNKNOWN) {
                 struct stat st;
-                if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)) { r=-errno; break; }
+                if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
                 regular=S_ISREG(st.st_mode);
             }
-            if (!regular) { r=-EIO; break; }
-            size_t size=md_directory_record_size(length);
-            if (capacity-*used<size) {
-                if (!*used) r=-EINVAL;
-                goto done;
-            }
+            if (!regular) return -EIO;
+            /* Do not allocate a persistent cookie for an undeliverable name. */
+            if (page->capacity-page->used<md_directory_record_size(length)) { page->full=1; return 0; }
             int64_t next;
-            r=cookie(s,node->id,entry.next,1,&next);
-            if (!r) {
-                *used+=md_directory_record_write((char *)out+*used,capacity-*used,name,length,entry.inode,next,DT_REG);
-                *offset=next;
-                if (capacity-*used<md_directory_record_size(1)) goto done;
-            }
+            int r=cookie(s,node->id,entry.next,1,&next);
+            if (r) return r;
+            append_entry(page,name,length,entry.inode,next,DT_REG);
+            if (page->full) return 0;
         }
     }
-done:
-    if (fd>=0) close(fd);
-    return r;
 }
 int64_t md_inode_seekdir(struct md_inode_store *s, int fd, int64_t offset, int whence) {
     if (whence != SEEK_SET && whence != SEEK_CUR) return -EINVAL;
@@ -121,49 +159,26 @@ static ssize_t read_entries(struct md_inode_store *s, int fd, void *out, size_t 
     int r = mdi_begin(s, 0); if (r) return r;
     struct mdi_node node;
     r = directory(s, fd, &node, 1);
-    int64_t offset = 0;
-    if (!r && (offset = lseek(fd, 0, SEEK_CUR)) < 0) r = -errno;
-    size_t used = 0;
-    while (!r && offset < 2) {
-        struct mdi_node entry = node;
-        if (offset==1 && strcmp(node.id,mdi_root(s))) r=mdi_node(s,node.parent,&entry);
-        if (r) break;
-        size_t n = md_directory_record_write((char *)out + used, capacity-used, offset ? ".." : ".",
-            offset ? 2 : 1, entry.logical_inode, offset+1, DT_DIR);
-        if (!n) { if (!used) r = -EINVAL; break; }
-        used += n; ++offset;
-        if (capacity-used<md_directory_record_size(1)) break;
+    struct directory_page page={.data=out,.capacity=capacity};
+    if (!r && (page.offset=lseek(fd,0,SEEK_CUR))<0) r=-errno;
+    const int64_t before=page.offset;
+    int64_t position=0;
+    if (!r && before<NATIVE_BASE) r=catalogue_entries(s,&node,&page);
+    else if (!r && node.mode>=0) r=cookie(s,node.id,before,0,&position);
+    if (!r) {
+        /* Borrow the ordered OFD, never reopen a watched directory. Its
+         * physical position must not escape into delivery or cancellation. */
+        if (position!=before) r=md_directory_seek_exact(fd,position);
+        if (!r) r=native_entries(s,&node,fd,&page);
+        int restore=md_directory_seek_exact(fd,before);
+        if (restore) r=restore;
+        if (!r && page.full && !page.used) r=-EINVAL;
     }
-    sqlite3_stmt *q = NULL;
-    int64_t native_start=offset>=NATIVE_BASE ? offset : -1;
-    if (!r && offset>=2 && offset<NATIVE_BASE && (!used || capacity-used>=md_directory_record_size(1)))
-        r=mdi_query_acquire(s,MDI_READDIR,&q);
-    if (!r && q) r = mdi_bind_id(q, 1, node.id);
-    if (!r && q) r = mdi_sql_error(sqlite3_bind_int64(q, 2, offset-2));
-    while (!r && q) {
-        int rc = mdi_step(s, q);
-        if (rc==SQLITE_DONE) { native_start=NATIVE_BASE; break; }
-        if (rc != SQLITE_ROW) { r = mdi_sql_failure(rc); break; }
-        const char *name;
-        int length=mdi_borrow_name(q,1,&name);
-        if (length<0) { r=length; break; }
-        int64_t next = sqlite3_column_int64(q, 0) + 2;
-        if (next <= offset || next>=NATIVE_BASE) { r = -EOVERFLOW; break; }
-        size_t n = md_directory_record_write((char *)out + used, capacity-used, name, (size_t)length,
-            (uint64_t)sqlite3_column_int64(q, 2), next, md_directory_record_type(sqlite3_column_int(q, 3)));
-        if (!n) { if (!used) r = -EINVAL; break; }
-        used += n; offset = next;
-        if (capacity-used<md_directory_record_size(1)) break;
-    }
-    r = mdi_query_release(q, r);
-    /* Entering the backing directory is not itself a published entry cookie. */
-    if (!r && native_start>=0 && used<capacity)
-        r=native_entries(s,&node,out,capacity,&used,native_start,&offset);
     r = mdi_finish(s, r);
-    if (!r && deliver) r = deliver(context, out, used);
-    if (!r && next) *next=offset;
-    else if (!r && used) r=md_directory_seek_exact(fd,offset);
-    return r ? r : (ssize_t)used;
+    if (!r && deliver) r=deliver(context,out,page.used);
+    if (!r && next) *next=page.offset;
+    else if (!r && page.used) r=md_directory_seek_exact(fd,page.offset);
+    return r ? r : (ssize_t)page.used;
 }
 ssize_t md_inode_getdents_prepare(struct md_inode_store *s, int fd, void *out, size_t capacity, int64_t *next) {
     if (!next) return -EINVAL;

@@ -79,8 +79,11 @@ static inline int md_entry_api_valid(const struct md_entry_api *api) {
     return api && api->version==MD_ENTRY_VERSION && api->size>=sizeof(*api)
         && api->try_syscall && api->offers && !api->reserved && api->thread_identity;
 }
+static inline unsigned md_entry_offers(const struct md_entry_api *api,long number) {
+    return api && (unsigned long)number<api->syscall_count ? api->offers[number] : 0;
+}
 static inline int md_entry_offered(const struct md_entry_api *api,long number,unsigned kind) {
-    return api && (unsigned long)number<api->syscall_count && (api->offers[number]&kind);
+    return !!(md_entry_offers(api,number)&kind);
 }
 /* One caller-owned action, shared by the ordinary API and resident driver.
  * Inline even in the relocation-free resident payload. Neither transport

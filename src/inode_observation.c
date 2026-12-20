@@ -7,14 +7,9 @@
 #include <string.h>
 #include <unistd.h>
 
-/* The catalogue backing of a special object is a file. An open
- * description can instead be its live endpoint (notably a FIFO). */
-static mode_t backing_kind(mode_t kind) {
-    return kind==S_IFSOCK || kind==S_IFIFO || kind==S_IFCHR || kind==S_IFBLK ? S_IFREG : kind;
-}
 static int descriptor_matches(const struct mdi_node *node,const struct stat *st) {
     mode_t kind=st->st_mode&S_IFMT;
-    return kind==backing_kind(node->kind) || (kind==node->kind && kind!=S_IFSOCK);
+    return kind==mdi_backing_kind(node->kind) || (kind==node->kind && kind!=S_IFSOCK);
 }
 
 int mdi_directory_pin(const struct md_inode_store *s,const struct mdi_node *node) {
@@ -55,7 +50,7 @@ static void project_kind(const struct mdi_node *node,struct stat *st) {
 }
 static int backing_identity(const struct mdi_node *node,struct stat *st) {
     if (st->st_dev!=node->device || st->st_ino!=node->inode ||
-            (st->st_mode&S_IFMT)!=backing_kind(node->kind)) return -EIO;
+            (st->st_mode&S_IFMT)!=mdi_backing_kind(node->kind)) return -EIO;
     project_kind(node,st);
     return 0;
 }

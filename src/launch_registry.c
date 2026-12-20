@@ -4,6 +4,7 @@
 #include "hex_id.h"
 #include "private_tree.h"
 #include "launch_registry.h"
+#include "file_write.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -55,10 +56,7 @@ int md_launch_register(struct md_launch_registration *owner, const char *store,
     strcpy(info.program, program); strcpy(info.cwd, cwd);
     const char *label = getenv("SHROOT_GUEST_LABEL");
     if (label && strlen(label) < sizeof(info.label)) strcpy(info.label, label);
-    if (!r) {
-        ssize_t n=write(owner->record,&info,sizeof(info));
-        if (n!=sizeof(info)) r=n<0 ? -errno : -EIO;
-    }
+    if (!r) r=md_file_write_all(owner->record,&info,sizeof(info));
     if (!r && !md_name_retained(fd,temporary,owner->record)) r = -ESTALE;
     if (!r) r=(int)md_host_rename(fd,temporary,fd,owner->id,RENAME_NOREPLACE);
     if (r) {

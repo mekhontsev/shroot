@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "linux_abi.h"
 #include "host_open.h"
+#include "open_request.h"
 #include "inode_internal.h"
 #include "inode_view.h"
 #include "inode_overlay.h"
@@ -9,6 +10,7 @@
 #include "inode_xattr.h"
 #include "storage_paths.h"
 #include "private_tree.h"
+#include "fd_identity.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -39,6 +41,26 @@ int mdi_backing_open(struct md_inode_store *s,const struct mdi_node *node,int fl
         fd=openat(dir,node->backing,flags|O_NOFOLLOW|O_CLOEXEC);
     }
     return fd<0 ? -errno : fd;
+}
+/* A not-yet-catalogued carrier has no logical node to check against.
+ * The creator's observation, not the current occupant of its name, owns it. */
+int mdi_open_created(struct md_inode_store *s,const char *id,int flags,const struct stat *identity) {
+    int fd=openat(s->objects,id,(flags&~(O_CREAT|O_EXCL|O_TRUNC))|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return -errno;
+    struct stat opened;
+    int r=fstat(fd,&opened) ? -errno : 0;
+    if (!r && !md_fd_identity_same(md_fd_identity(identity),md_fd_identity(&opened))) r=-ESTALE;
+    if (r) close(fd);
+    return r ? r : fd;
+}
+/* A name can select a different inode even when the caller retained a
+ * valid old description. Validate the pin before opening it for data. */
+int mdi_backing_pin(struct md_inode_store *s,const struct mdi_node *node,struct stat *st) {
+    int fd=mdi_backing_open(s,node,O_PATH);
+    if (fd<0) return fd;
+    int r=mdi_backing_fstat(node,fd,st);
+    if (r) close(fd);
+    return r ? r : fd;
 }
 static int descriptor_source(struct md_inode_store *s, int fd, char *out, size_t capacity) {
     struct stat opened, named;
@@ -187,21 +209,19 @@ int mdi_source_register(struct md_inode_store *s, int objects, int *id) {
     sqlite3_finalize(q); return r ? r : mdi_volume_admit(s,label,st.st_dev);
 }
 
-int mdi_import_shared(struct md_inode_store *s, int source, const char *backing, struct mdi_node *node) {
+int mdi_import_shared(struct md_inode_store *s, int source, const char *backing,
+        struct md_fd_identity physical, struct mdi_node *node) {
     if (source < 0 || source >= MDI_SOURCES || (source && s->lifetime->sources[source] < 0)
             || !md_hex_id(backing)) return -EINVAL;
-    struct stat st;
-    if (fstatat(source ? s->lifetime->sources[source] : s->objects, backing, &st, AT_SYMLINK_NOFOLLOW)) return -errno;
-    if (!S_ISREG(st.st_mode)) return -EINVAL;
     char id[33];
     int r = mdi_random_id(id);
     dev_t label;
-    if (!r) r=mdi_volume_label(s,st.st_dev,&label);
+    if (!r) r=mdi_volume_label(s,physical.device,&label);
     sqlite3_stmt *q = NULL;
     if (!r) r = mdi_query_acquire(s, MDI_IMPORT_SHARED, &q);
     if (!r) r = mdi_bind_id(q, 1, id);
     if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 2, (sqlite3_int64)label));
-    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 3, (sqlite3_int64)st.st_ino));
+    if (!r) r = mdi_sql_error(sqlite3_bind_int64(q, 3, (sqlite3_int64)physical.inode));
     if (!r) r = mdi_bind_id(q, 4, backing);
     if (!r) r = mdi_sql_error(sqlite3_bind_int(q, 5, source));
     if (!r) r = mdi_bind_id(q,6,s->lifetime->scope);
@@ -307,8 +327,8 @@ int mdi_clone_file(struct md_inode_store *s,const char *parent,struct mdi_node *
         int source,const struct stat *before) {
     return mdi_allocate_filled(s,parent,node,copy_body,&(struct backing_copy){s,source,before});
 }
-static int regular_backing(const struct mdi_node *node, const struct stat *st) {
-    return node->kind==S_IFREG && S_ISREG(st->st_mode)
+static int current_backing(const struct mdi_node *node, const struct stat *st) {
+    return node->kind==(st->st_mode&S_IFMT)
         && st->st_dev==node->device && st->st_ino==node->inode;
 }
 static int bind_body(struct md_inode_store *s,struct mdi_node *to,const char *backing,dev_t device,ino_t inode) {
@@ -335,7 +355,7 @@ int mdi_copy_up(struct md_inode_store *s, struct mdi_node *node) {
     if (source < 0) return -errno;
     struct stat before = {0}, after = {0};
     int r = fstat(source, &before) ? -errno : 0;
-    if (!r && !regular_backing(node,&before)) r = -ESTALE;
+    if (!r && !current_backing(node,&before)) r = -ESTALE;
     char temporary[sizeof(MDI_COPY_PREFIX)+32]=MDI_COPY_PREFIX;
     char *backing=temporary+sizeof(MDI_COPY_PREFIX)-1;
     if (!r) r = mdi_random_id(backing);
@@ -380,6 +400,37 @@ int md_inode_store_seal(struct md_inode_store *s) {
     if (!r) s->readonly = 1;
     return r;
 }
+static int reopen_access(struct md_inode_store *s,const struct mdi_node *node,const struct stat *physical,
+        int flags,int mutable) {
+    /* A retained FD may still name the lower backing after copy-up. */
+    struct stat observed;
+    int current=node->kind==S_IFREG && current_backing(node,physical) && (!(flags&O_PATH) || mutable);
+    if (current) {
+        observed=*physical;
+        mdi_stat_project(node,&observed);
+    }
+    int r=mdi_open_permission(s,node,flags,current ? &observed : NULL);
+    if (!r) r=mdi_landlock_object(s,node,s->image_open ? MD_LL_EXECUTE : md_landlock_open_access(flags,node->kind));
+    if (!r && mutable && (flags&O_PATH) && s->identity) {
+        if (!current) r=mdi_stat(s,node,&observed);
+        if (!r && observed.st_uid!=s->identity->uid.fs
+                && !md_identity_file_capable(s->identity,observed.st_uid,observed.st_gid,CAP_FOWNER)) r=-EPERM;
+    }
+    return r;
+}
+int md_inode_snapshot_access(struct md_inode_store *s,int fd,int flags) {
+    /* Data reads use the catalogue's public mode. Executing a snapshot
+     * still requires the live source's execute permission, never read access. */
+    if (!s->image_open && !s->landlock) return 0;
+    int r=mdi_begin(s,0);
+    if (r) return r;
+    struct mdi_node node;
+    struct stat physical;
+    r=mdi_fd_identity(s,fd,&node,&physical);
+    if (!r) r=s->image_open ? reopen_access(s,&node,&physical,flags,0)
+        : mdi_landlock_object(s,&node,md_landlock_open_access(flags,node.kind));
+    return mdi_finish(s,r);
+}
 int md_inode_reopen(struct md_inode_store *s, int original, int flags, int mutable) {
     struct md_open_completion completion;
     int fd = md_inode_plan_reopen(s, original, flags, mutable, &completion, 0);
@@ -388,12 +439,12 @@ int md_inode_reopen(struct md_inode_store *s, int original, int flags, int mutab
 int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int mutable,
         struct md_open_completion *completion, int native_plan) {
     *completion = (struct md_open_completion){0};
-    if (native_plan && (mutable || !md_open_native_plan(flags,0))) return -EXDEV;
+    if (native_plan && (mutable || !md_open_native_plan(flags,0))) return MD_OPEN_PLAN_DECLINED;
     if (flags & ~(O_PATH | O_CLOEXEC | O_NONBLOCK | O_DIRECTORY | MD_O_LARGEFILE | MD_O_ACCMODE
             | O_APPEND | O_TRUNC | O_NOFOLLOW | O_SYNC | O_DSYNC | O_DIRECT | O_NOCTTY | O_NOATIME)) return -EINVAL;
     if ((flags & MD_O_ACCMODE) == MD_O_ACCMODE) return -EINVAL;
     if ((flags & O_TRUNC) && !(flags & MD_O_ACCMODE)) return -EINVAL;
-    if (flags & O_PATH) flags &= O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
+    flags=md_open_effective_flags(flags);
     int write = mutable || (flags & (O_WRONLY | O_RDWR | O_TRUNC));
     int r = mdi_begin(s, 0);
     if (r) return r;
@@ -401,29 +452,13 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
     struct stat physical;
     r = mdi_fd_identity(s, original, &node, &physical);
     if (!r && (flags & O_DIRECTORY) && node.kind != S_IFDIR) r = -ENOTDIR;
-    if (!r && node.kind==S_IFLNK && !(flags&O_PATH)) r=-ELOOP;
-    if (!r && node.kind==S_IFSOCK && !(flags&O_PATH)) r=-ENXIO;
+    if (!r) r=md_open_inode_type(node.kind,flags,s->image_open);
     if (!r && node.kind==S_IFDIR && (flags&(O_WRONLY|O_RDWR|O_TRUNC))) r=-EISDIR;
     if (!r && write && (mutable || node.kind==S_IFREG) && mdi_readonly(s)) r=-EROFS;
     int device=!r && (node.kind==S_IFCHR || node.kind==S_IFBLK) && !(flags&O_PATH);
     if (device && s->nodev) r=-EACCES;
-    struct stat observed;
-    int leaf=!r && node.descriptor==original+1;
-    /* Original may still name the lower backing after copy-up. Only
-     * project this observation when it describes the current regular file. */
-    int use_observed=!r && regular_backing(&node,&physical) && (!(flags&O_PATH) || mutable);
-    if (use_observed) {
-        observed=physical;
-        mdi_stat_project(&node,&observed);
-    }
-    if (!r) r=mdi_open_permission(s,&node,flags,use_observed ? &observed : NULL);
-    if (!r) r=mdi_landlock_object(s,&node,s->image_open ? MD_LL_EXECUTE : md_landlock_open_access(flags,node.kind));
-    if (!r && mutable && (flags & O_PATH) && s->identity) {
-        if (!use_observed) r=mdi_stat(s,&node,&observed);
-        if (!r && observed.st_uid!=s->identity->uid.fs
-                && !md_identity_file_capable(s->identity,observed.st_uid,observed.st_gid,CAP_FOWNER)) r=-EPERM;
-    }
-    if (!r && native_plan && !md_open_native_kind(flags,node.kind)) r=-EXDEV;
+    if (!r) r=reopen_access(s,&node,&physical,flags,mutable);
+    if (!r && native_plan && !md_open_native_kind(flags,node.kind)) r=MD_OPEN_PLAN_DECLINED;
     int copy_up=!r && write && (mutable || node.kind==S_IFREG)
         && (node.shared || (s->overlay && !node.native));
     int deferred=!r && node.kind==S_IFIFO && !(flags&O_PATH);
@@ -437,18 +472,20 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
     }
     if (!r && deferred) return mdi_fifo_finish(s,&node,flags,0,completion);
     int fd = -1;
+    struct stat st;
     int directory = r ? -1 : mdi_backing_directory(s, &node);
     if (!r && directory < 0) r = directory;
     if (!r) {
-        /* An old descriptor still resolves to its catalogue object after copy-up.
-         * Reopen only the current backing. Keep the catalogue's named pin
-         * for O_PATH|O_NOFOLLOW: a proc magic link would lose NOFOLLOW. */
+        /* Recheck against the post-copy-up node. A directory can retain
+         * NOFOLLOW through /proc/self/fd/N/; a regular file needs its named
+         * pin for O_PATH|O_NOFOLLOW unless selected as a native leaf. */
         int ready=!device && !native_plan;
-        if (ready && regular_backing(&node,&physical)
-                && (leaf || (flags&(O_PATH|O_NOFOLLOW))!=(O_PATH|O_NOFOLLOW)))
+        int named_pin=(flags&(O_PATH|O_NOFOLLOW))==(O_PATH|O_NOFOLLOW) && node.descriptor!=original+1;
+        int direct=node.kind==S_IFDIR || (node.kind==S_IFREG && !named_pin);
+        if (ready && direct && current_backing(&node,&physical))
             fd=md_open_pinned(original,flags);
         else {
-            fd=mdi_backing_open(s,&node,O_PATH);
+            fd=mdi_backing_pin(s,&node,&st);
             if (fd>=0 && ready) {
                 int pin=fd;
                 fd=md_open_pinned(pin,flags);
@@ -457,12 +494,12 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
         }
         if (fd<0) r=fd;
     }
-    struct stat st;
-    if (!r && native_plan) r=mdi_backing_fstat(&node,fd,&st);
     if (!r && (flags&O_DSYNC) && (!native_plan || s->write_transaction)) s->sync_requested=1;
     r = mdi_finish(s, r);
     if (r && fd >= 0) close(fd);
     if (!r && native_plan) *completion=md_open_plan(&st);
+    if (!r && node.kind==S_IFREG && (flags&(O_NOFOLLOW|O_PATH))==O_NOFOLLOW)
+        completion->pinned_nofollow=1;
     if (!r) completion->native_leaf=node.native;
     if (!r && device) *completion=(struct md_open_completion){.kind=MD_OPEN_DEVICE,.device=node.rdev,.mode=node.kind};
     return r ? r : fd;

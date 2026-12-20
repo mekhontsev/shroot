@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "bootstrap.h"
+#include "bootstrap_arguments.h"
 #include "elf.h"
 #include "namespace.h"
 #include "raw.h"
@@ -23,6 +24,10 @@ char md_bootstrap[PATH_MAX];
 char md_executable[PATH_MAX];
 static struct md_process_image process_image;
 static struct md_socket_routes connections;
+
+static int install_route(unsigned kind,const char *source,const char *target) {
+    return md_socket_route_add(&connections,kind,source,target);
+}
 
 void md_boot(uintptr_t *kernel_stack) {
     size_t argc = *kernel_stack;
@@ -84,8 +89,6 @@ void md_boot(uintptr_t *kernel_stack) {
     }
     int inherited = argc > 1 && md_equal(argv[1], "--resume");
     unsigned root_arg = inherited ? 2 : 1;
-    int observe_code_writes=!inherited && root_arg<argc && md_equal(argv[root_arg],"--observe-code-writes");
-    if (observe_code_writes) ++root_arg;
     int retained_loader=0, retained_execfd=0;
     const char *execfn = NULL;
     const char *object = "";
@@ -108,32 +111,18 @@ void md_boot(uintptr_t *kernel_stack) {
         if (!*execfn) md_die("missing executable invocation", -EINVAL);
         root_arg += 2;
     }
-    const char *cwd = NULL;
-    if (!inherited && root_arg+2<argc && md_equal(argv[root_arg], "--cwd")) {
-        cwd = argv[root_arg + 1];
-        root_arg += 2;
-        if (cwd[0] != '/') md_die("guest cwd must be absolute", -EINVAL);
-    }
-    while (root_arg < argc) {
-        int kind=md_socket_kind(argv[root_arg]);
-        if (kind<0) break;
-        if (root_arg + 2 >= argc) md_die("missing socket route", -EINVAL);
-        long result = md_socket_route_add(&connections, kind, argv[root_arg + 1], argv[root_arg + 2]);
-        if (result < 0) md_die("invalid socket route", result);
-        root_arg += 3;
-    }
-    int namespace = argc > root_arg && md_equal(argv[root_arg], "--namespace");
-    if (namespace) ++root_arg;
-    if (argc < root_arg + (inherited ? 3U : 2U))
-        md_die("usage: md-bootstrap ROOTFS | --namespace ENDPOINT PROGRAM [ARGS]", -EINVAL);
-    long r = RAW4(readlinkat, AT_FDCWD, "/proc/self/exe", md_bootstrap, sizeof(md_bootstrap) - 1);
+    struct md_bootstrap_arguments plan;
+    long r=md_bootstrap_arguments(&plan,argv+root_arg,inherited,install_route);
+    if (r<0) md_die("invalid bootstrap arguments",r);
+    int namespace=plan.namespaced;
+    r = RAW4(readlinkat, AT_FDCWD, "/proc/self/exe", md_bootstrap, sizeof(md_bootstrap) - 1);
     if (r < 0) md_die("read bootstrap identity", r);
     md_bootstrap[r] = 0;
     if (namespace) {
-        if (md_copy(md_files.endpoint,sizeof(md_files.endpoint),argv[root_arg]) || !md_files.endpoint[0])
+        if (md_copy(md_files.endpoint,sizeof(md_files.endpoint),plan.root) || !md_files.endpoint[0])
             md_die("invalid namespace endpoint",-EINVAL);
     } else {
-        if (argv[root_arg][0] != '/' || md_copy(md_files.root, sizeof(md_files.root), argv[root_arg]))
+        if (plan.root[0] != '/' || md_copy(md_files.root, sizeof(md_files.root), plan.root))
             md_die("rootfs must be an absolute path", -EINVAL);
         size_t root_len = md_length(md_files.root);
         while (root_len > 1 && md_files.root[root_len - 1] == '/') md_files.root[--root_len] = 0;
@@ -147,21 +136,21 @@ void md_boot(uintptr_t *kernel_stack) {
             if (md_equal(md_files.root,"/")) md_die("host root is not a guest rootfs", -EINVAL);
         }
     }
-    r = md_interception_install(inherited,observe_code_writes);
+    r = md_interception_install(inherited,plan.observe_code_writes);
     if (r < 0) md_die("install syscall adapter", r);
     int machine_admitted=!!(r&MD_INTERCEPTION_MACHINE);
     int statistics=!!(r&MD_INTERCEPTION_STATISTICS);
     if (namespace && !inherited) {
         /* Initial placement uses the same authenticated descriptor publication
          * and native cwd completion as later chdir, before loading guest code. */
-        long root=md_namespace_open(&md_files,AT_FDCWD,cwd ? cwd : "/",O_PATH|O_DIRECTORY|O_CLOEXEC,0);
+        long root=md_namespace_open(&md_files,AT_FDCWD,plan.cwd,O_PATH|O_DIRECTORY|O_CLOEXEC,0);
         if(root<0) md_die("open namespace root",root);
         r=RAW1(fchdir,root); RAW1(close,root);
         if(r<0) md_die("enter namespace root",r);
     }
     struct md_command command;
-    if (!execfn) execfn = argv[root_arg + 1];
-    r=md_command_arguments(&command,argv[root_arg+1],argv+root_arg+1+inherited);
+    if (!execfn) execfn = plan.command[0];
+    r=md_command_arguments(&command,plan.command[0],plan.command+inherited);
     if (r<0) md_die("guest arguments",r);
     if (inherited) {
         if (!namespace && *object) md_die("unexpected prepared object identity", -EINVAL);

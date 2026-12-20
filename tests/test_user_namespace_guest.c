@@ -176,7 +176,7 @@ static void private_user(void) {
     if (error || st.st_uid || st.st_gid)
         fprintf(stderr,"user stat: result=%d errno=%d uid=%u gid=%u\n",error,errno,st.st_uid,st.st_gid);
     assert(!error && st.st_uid==0 && st.st_gid==0);
-    assert(!stat("/bin/test",&st) && st.st_uid==65534);
+    assert(!stat("/bin/test",&st) && st.st_uid==65534 && st.st_gid==65534);
     assert(chown("/bin/test",0,0)<0 && errno==EPERM);
 }
 static void parent_mapping(void) {
@@ -298,9 +298,11 @@ static int isolated_user(void *unused) {
 }
 int test_user_namespace_lifecycle(void) {
     alarm(60);
-    /* The child maps UID 1000, not the owner of the prepared root. */
+    /* Imported files can already belong to 1000:1000. Establish both
+     * sides of the child's single-ID mapping before dropping privileges. */
     umask(022);
     assert(!chmod("/",0755) && !chmod("/tmp",01777));
+    assert(!chown("/bin/test",0,0));
     assert(!chmod("/bin",0755) && !chmod("/bin/test",0755));
     assert(!mkdir("/tmp/user-owned",0755));
     assert(!chown("/tmp/user-owned",1000,1000));

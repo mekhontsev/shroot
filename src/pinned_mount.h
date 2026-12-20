@@ -24,7 +24,7 @@ static inline int md_fdinfo_mount_value(const char *field,uint64_t *id) {
 
 /* The caller holds this worker's slot throughout. Never consult a guest slot,
  * reopen the target by name, or infer mount equality from dev/ino. */
-static inline int md_fdinfo_mount_id(int fd,uint64_t *id) {
+static inline int md_fdinfo_identity(int fd,uint64_t *id,uint64_t *inode) {
     char path[64];
     md_descriptor_info_path(path,0,fd);
     int info=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
@@ -34,19 +34,29 @@ static inline int md_fdinfo_mount_id(int fd,uint64_t *id) {
     if (error) { close(info); return error; }
     FILE *in=fdopen(info,"r");
     if (!in) { error=-errno; close(info); return error; }
-    /* mnt_id is in the common header, before potentially large driver data. */
+    /* Stop at the common header; do not scan per-driver records for fields
+     * absent on an older kernel. */
     char line[128];
+    int mounted=0;
     error=-EOPNOTSUPP;
     while (fgets(line,sizeof(line),in)) {
         if (!strchr(line,'\n')) { error=-EPROTO; break; }
         if (!strncmp(line,"mnt_id:",7)) {
             error=md_fdinfo_mount_value(line+7,id);
+            if (error || !inode) break;
+            mounted=1;
+            error=-EOPNOTSUPP;
+        } else if (mounted) {
+            if (!strncmp(line,"ino:",4)) error=md_fdinfo_mount_value(line+4,inode);
             break;
         }
     }
     if (ferror(in)) error=errno ? -errno : -EIO;
     fclose(in);
     return error;
+}
+static inline int md_fdinfo_mount_id(int fd,uint64_t *id) {
+    return md_fdinfo_identity(fd,id,NULL);
 }
 
 static inline int md_pinned_mount_id(int fd,const struct md_statx *st,uint64_t *id) {

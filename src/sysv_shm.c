@@ -322,12 +322,14 @@ struct md_shm_space *md_shm_space_fork(struct md_shm_space *old, int shared) {
     }
     while (pending) { struct md_shm_mapping *next=pending->next; free(pending); pending=next; }
     if (r) {
-        md_shm_space_release(m); m = NULL;
+        md_shm_space_release(&m);
     }
     return m;
 }
 int md_shm_space_used(const struct md_shm_space *m) { return m && (m->maps || m->pending); }
-int md_shm_space_release(struct md_shm_space *m) {
+int md_shm_space_release(struct md_shm_space **owner) {
+    struct md_shm_space *m=*owner;
+    *owner=NULL;
     if (!m || --m->references) return 0;
     int r = 0;
     while (m->maps) {

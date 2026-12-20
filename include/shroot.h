@@ -43,10 +43,12 @@ struct shroot_io {
 /* Completion separates backend errors from a guest's ordinary exit status.
  * error is zero or negative errno; signal is zero for normal exit. */
 struct shroot_result { int error, exit_code, signal; };
-/* Borrowed pollable descriptor. Readiness means completion, not guest startup. */
+/* Borrowed pollable descriptor. Readiness indicates worker exit, not guest
+ * startup. A ptracer can delay collection of its final status. */
 int shroot_job_fd(const shroot_job *);
 pid_t shroot_job_pid(const shroot_job *);
-/* nonblocking returns -EAGAIN while active. Repeated waits return the same result.
+/* One wait owner per job; other threads may signal or cancel it. A nonblocking
+ * wait returns -EAGAIN until the status is available. Repeated waits agree.
  * The application must not reap this child through another waitpid owner.
  * Submission rejects SIGCHLD=SIG_IGN/SA_NOCLDWAIT instead of changing them. */
 int shroot_job_wait(shroot_job *, int nonblocking, struct shroot_result *);
@@ -124,11 +126,15 @@ int shroot_environment_resolver(shroot_library *, const char *name, const char *
 enum shroot_launch_kind { SHROOT_RUN, SHROOT_EXEC, SHROOT_LOGIN };
 enum shroot_bind_kind { SHROOT_BIND, SHROOT_BIND_READONLY, SHROOT_BIND_CREATE, SHROOT_BIND_STORE_READONLY,
     SHROOT_BIND_READONLY_CREATE, SHROOT_BIND_FUSE, SHROOT_BIND_FUSE_READONLY };
+/* Attach a host source at a guest target. */
 struct shroot_bind { enum shroot_bind_kind kind; const char *source, *target; };
 enum shroot_socket_kind { SHROOT_SOCKET_PATH, SHROOT_SOCKET_ABSTRACT,
     SHROOT_SOCKET_RESOURCE_PATH, SHROOT_SOCKET_RESOURCE_ABSTRACT,
     /* Guest pathname -> absolute host pathname, resolved at connect time. */
     SHROOT_SOCKET_HOST_PATH };
+/* Route connect() from a guest source to a host target without creating a
+ * guest entry. Only HOST_PATH uses a filesystem target. Abstract names are
+ * supplied without the leading NUL, even if the name starts with '/'. */
 struct shroot_socket_route { enum shroot_socket_kind kind; const char *source, *target; };
 enum shroot_launch_flags {
     SHROOT_STATISTICS = 1,

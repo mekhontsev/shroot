@@ -30,6 +30,9 @@ _Static_assert(offsetof(struct md_statx,stx_mnt_id)==144, "Linux statx mount ID 
 #ifndef STATX_INO
 #define STATX_INO 0x00000100U
 #endif
+#ifndef STATX_SIZE
+#define STATX_SIZE 0x00000200U
+#endif
 #ifndef STATX_ALL
 #define STATX_ALL 0x00000fffU
 #endif

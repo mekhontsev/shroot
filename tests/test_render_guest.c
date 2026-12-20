@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,16 @@ static void version(int fd) {
     assert(!ioctl(fd,DRM_IOCTL_VERSION,&v) && v.name_len==6 && !memcmp(name,"shrxxxxx",8));
     v.name_len=sizeof(name);
     assert(!ioctl(fd,DRM_IOCTL_VERSION,&v) && v.name_len==6 && !memcmp(name,"shrootxx",8));
+    char date[10],desc[8];
+    memset(date,'x',sizeof(date)); memset(desc,'x',sizeof(desc));
+    v.date=date; v.date_len=sizeof(date); v.desc=desc; v.desc_len=4;
+    assert(!ioctl(fd,DRM_IOCTL_VERSION,&v));
+    assert(v.name==name && v.date==date && v.desc==desc);
+    assert(v.date_len==8 && !memcmp(date,"20261019xx",sizeof(date)));
+    assert(v.desc_len==strlen("Shroot KGSL buffer discovery") && !memcmp(desc,"Shroxxxx",sizeof(desc)));
+    v.date=NULL; v.date_len=SIZE_MAX; v.desc=(void *)1; v.desc_len=0;
+    assert(!ioctl(fd,DRM_IOCTL_VERSION,&v) && v.date_len==8 && v.desc_len>0);
+    v.desc=NULL;
     v.name=(void *)1; v.name_len=6;
     assert(ioctl(fd,DRM_IOCTL_VERSION,&v)==-1 && errno==EFAULT);
     assert(ioctl(fd,DRM_IOCTL_VERSION,(void *)1)==-1 && errno==EFAULT);

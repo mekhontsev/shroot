@@ -82,7 +82,6 @@ static void task_action_progress(struct md_pending_node *node,void *context);
 static int loan_borrow(struct task_action *owner,struct thread *p,int *alive,int *stopped);
 static void loan_start(struct task_action *owner);
 static void fd_loan_closed(struct thread *t,long result);
-static int fd_loan_evict(struct thread *mutator,struct md_fd_loan *loan,int number);
 
 struct md_task_call *task_action_call(struct task_action *action) {
     return action->loan || action->capture ? &action->native : &action->filter.task;
@@ -165,10 +164,13 @@ long quiesce_trace(int request,pid_t pid,void *address,void *data) {
          * both entry and wait; it must not become application EINTR.
          * Ordinary guest syscalls keep kernel restart semantics. */
         if (t && (t->phase==IPC_WAIT_ENTRY || t->phase==IPC_WAITING)) t->io.waking=1;
+        if (t && t->phase==WATCH_READ) t->watch_waking=1;
         if (t && (t->phase==SOCKET_WAIT_ENTRY || t->phase==SOCKET_WAITING
                 || t->phase==EPOLL_CALL || readiness_waiting(t))) t->io.socket_waking=1;
         if (t && (t->phase==DEBUG_PARK_ENTRY || t->phase==DEBUG_PARK_EXIT)) t->debug.wait_waking=1;
         if (t && t->signals.control) signal_control_quiesced(t);
+        if (t && guest_notification_native_wait(t))
+            t->seccomp.notification->call.service_interrupt=1;
     }
     /* Only barrier release restores this unchanged guest continuation.
      * Injected helper execution must retain the broker's stopped state. */
@@ -192,7 +194,7 @@ int quiesce_event(struct md_task_quiesce *barrier,pid_t pid,int status,const str
      * exists. Until the parent event is replayed, its memory/files membership
      * is unknown, so participant selection cannot discover it by those owners.
      * Retain that existing stop, without replaying it or resuming the child. */
-    if (!t || t->born || !t->initial_stop || !t->kernel_stopped) return 0;
+    if (!t || t->born || !(t->listening || (t->initial_stop && t->kernel_stopped))) return 0;
     SUPERVISOR_TRACE("PROBE quiesce-newborn parent=%d child=%d observed=dispatcher\n",pid,t->pid);
     return md_task_quiesce_add(barrier,t->pid,1,0);
 }
@@ -280,7 +282,7 @@ static void task_action_finish(struct task_action *owner,long result) {
     struct thread *t=owner->requester;
     void (*complete)(struct thread *,long)=owner->complete;
     struct user_pt_regs r=owner->continuation;
-    pid_t waiter=owner->loan_waiter;
+    struct thread *waiter=owner->loan_waiter;
     struct md_broker_retirement retirement=owner->retirement;
     void (*retired)(void *,long)=owner->retired;
     void *retired_context=owner->retired_context;
@@ -319,9 +321,10 @@ void task_action_discard(struct thread *t) {
     t->action=NULL; owner->requester=NULL;
     if (owner->loan) {
         if (!owner->retired && owner->loan_turn) {
-            /* The request can disappear while a different actor is closing.
-             * Keep its queue position until that actor's receipt is resolved. */
-            if (owner==task_action_execution) CHECK(!md_fd_order_move(owner->loan_turn,&owner->files));
+            /* An interrupted wait can still be using the slot. Keep the
+             * turn through the wait's exit and any in-flight close. */
+            if (owner==task_action_execution || owner->loan_waiter)
+                CHECK(!md_fd_order_move(owner->loan_turn,&owner->files));
             owner->loan_turn=NULL;
         }
         return;
@@ -382,7 +385,7 @@ static void loan_failed(struct task_action *owner,long result,const char *stage)
     if (cancelling) return;
     fprintf(stderr,"Shroot: cannot retire temporary FD %d at %s: %s (requester=%d waiter=%d broker=%d mapping=%d)\n",
         owner->number,stage,strerror((int)-result),owner->requester ? owner->requester->pid : 0,
-        owner->loan_waiter,owner->retirement.task,owner->retired_context!=NULL);
+        owner->loan_waiter ? owner->loan_waiter->pid : 0,owner->retirement.task,owner->retired_context!=NULL);
     unsigned count=0;
     for (struct thread *p=threads;p;p=p->next) if (p->pid && p->resources.files==owner->loan_table) {
         if (++count>8) continue;
@@ -390,7 +393,7 @@ static void loan_failed(struct task_action *owner,long result,const char *stage)
         int status=0,probe=md_task_descriptor_stat(p->pid,owner->number,&st);
         quiescence_event_owner(p->pid,0,&status);
         fprintf(stderr,"Shroot: FD holder tid=%d tgid=%d phase=%d terminal=%d lost=%d robust=%d pending=%#x fd=%d type=%o\n",
-            p->pid,p->tgid,p->phase,p->terminal_stop,p->resume_lost,(p->robust.terminal || p->robust.replay) ? p->robust.status : 0,
+            p->pid,p->tgid,p->phase,p->terminal_stop,p->resume_lost,retained_terminal_held(p) ? p->robust.status : 0,
             (unsigned)status,probe,probe ? 0u : (unsigned)(st.st_mode&S_IFMT));
     }
     fprintf(stderr,"Shroot: FD table holders=%u\n",count);
@@ -658,7 +661,7 @@ static int export_prepare(struct task_action *owner,struct md_task_call_argument
      * thread before an errno can be checked. Keep that send on the helper. */
     if (capture->export_count!=1 || owner->capture_capacity_needed || actor==owner->requester
             || !capture->authorize || capture->source.table==owner->requester->resources.files
-            || launch_kernel_filtered || checkpoint_restricted(actor->pid)
+            || launch_entry.kernel_filtered || checkpoint_restricted(actor->pid)
             || !md_memory_readonly_base(actor->memory)) return 0;
     int error=capture_authorized(owner->requester,actor,capture);
     if (error) return error;
@@ -686,7 +689,7 @@ static int export_prepare(struct task_action *owner,struct md_task_call_argument
     if (!error && (!address || span.size<sizeof(struct export_message))) error=-EFAULT;
     if (!error) error=md_received_fds_reserve(&owner->export_received,1);
     if (!error) error=md_fd_channel_capture_vector_begin(channel,actor->tgid,1,
-        owner->export_received->fds,&owner->export_packet);
+        owner->export_received,MD_FD_CAPTURE_EXACT,&owner->export_packet);
     md_fd_channel_release(channel);
     if (error) return error;
     struct export_message *p=span.data;
@@ -716,7 +719,6 @@ static void export_returned(struct task_action *owner) {
     long result=sent<0 ? sent : sent!=sizeof(uint64_t) ? -EPROTO
         : md_fd_channel_capture_vector_finish(&owner->export_packet);
     if (!result) {
-        owner->export_received->count=1;
         result=capture_authorized(owner->requester,owner->actor,capture);
         if (!result) {
             capture->result.received=owner->export_received;
@@ -728,7 +730,7 @@ static void export_returned(struct task_action *owner) {
 
 int task_checkpoint_borrow(struct thread *actor,int *owned) {
     if (actor->seccomp.notification && actor->seccomp.notification->checkpoint_suspended
-            && actor->seccomp.notification->stage==NOTIFY_ADMIT) return 0;
+            && (actor->seccomp.notification->stage==NOTIFY_ADMIT || guest_notification_native_wait(actor))) return 0;
     const struct signal_control *control=actor->signals.control;
     if (actor->phase==SIGNAL_CONTROL && control && control->checkpoint_suspended) {
         /* FD admission retains the original stopped boundary. The preceding
@@ -1013,7 +1015,8 @@ int task_action_borrowable(struct thread *p,struct thread *requester) {
             /* A provider owns the pending operation, not this native wait.
              * Borrow and restore its exact boundary without cancelling it. */
             || (!p->kernel_stopped && (p->phase==IDLE || p->phase==DISPATCHING || p->phase==NATIVE_WAIT
-            || task_parked(p) || signal_control_parked(p) || p->phase==PROCESS_OBSERVING)));
+            || task_parked(p) || signal_control_parked(p) || guest_notification_native_wait(p)
+            || p->phase==PROCESS_OBSERVING)));
 }
 
 static int task_action_native_borrow(struct task_action *owner,struct thread *actor,int *stopped) {
@@ -1042,7 +1045,7 @@ static struct thread *selector_actor(struct thread *holder,struct thread *reques
 
 static const struct md_fd_order *selector_table_turn(const struct thread *t) {
     if (t->action->publication) return t->action->publication;
-    const struct md_fd_order *turns[]={&t->descriptors.order,&t->fs.returned.files,
+    const struct md_fd_order *turns[]={&t->descriptors.order,&t->fs.returned.files,&t->fs.activation.files,
         t->signals.control ? &t->signals.control->files : NULL,
         t->seccomp.install ? &t->seccomp.install->files : NULL,
         t->readiness ? &t->readiness->files : NULL};
@@ -1078,7 +1081,7 @@ void task_action_start(struct thread *t) {
         struct thread *actor=find_thread(owner->capture->subject.task);
         int error=capture_authorized(t,actor,owner->capture);
         if (error) { task_action_finish(owner,error); return; }
-        if (actor->phase==GUEST_NOTIFICATION) {
+        if (actor->phase==GUEST_NOTIFICATION && !guest_notification_native_wait(actor)) {
             /* A listener may need the blocked task's OFD before it can
              * answer. Borrow only a stop collected by that notification. */
             int held=guest_notification_borrow(actor,owner);
@@ -1270,7 +1273,7 @@ static int loan_surviving_holder(const struct task_action *owner,const struct th
     /* Inspect, but do not consume, the lifecycle owner's exact event.
      * Robust cleanup can hold either exit or exec; only exit drops custody. */
     int status;
-    if (p->robust.terminal || p->robust.replay) status=p->robust.status;
+    if (retained_terminal_held(p)) status=p->robust.status;
     else if (!quiescence_event_owner(p->pid,0,&status)) return 1;
     return !(WIFEXITED(status) || WIFSIGNALED(status)
         || (WIFSTOPPED(status) && ((unsigned)status>>16)==PTRACE_EVENT_EXIT));
@@ -1297,6 +1300,7 @@ static int loan_borrow(struct task_action *owner,struct thread *p,int *alive,int
 
 static void loan_start(struct task_action *owner) {
     if (owner->resident || cancelling || quiescence_busy(owner->retired_context)) return;
+    if (owner->loan_waiter && !owner->loan_waiter->readiness->parked) return;
     struct md_fd_order *turn=owner->loan_turn ? owner->loan_turn : &owner->files;
     if (!turn->table) {
         int error=md_fd_order_begin(owner->loan_table,turn,fd_wakeup);
@@ -1619,44 +1623,72 @@ int task_action_event(pid_t pid,int status,const struct rusage *usage) {
 }
 
 static void fd_loan_closed(struct thread *t,long result) {
-    if (!result && t->descriptors.job==MD_FD_DUPLICATE_BEGIN) {
-        /* fd_start validated discovery before retirement. This close owns the
-         * same uninterrupted table turn: do not retry our own generation bump
-         * and let the waiter lend the just-retired slot again indefinitely. */
-        CHECK(md_fd_order_state(&t->descriptors.order)==MD_RESOURCE_ORDER_RUNNING);
-        struct md_fd_observation view;
-        result=md_fd_origins_observe(t->resources.files,(int)t->execution.request.args[0],&view);
-        if (!result) {
-            t->descriptors.request.args[0]=view.generation;
-        }
-    }
-    if (result) { fd_discard(t); fd_return(t,&t->descriptors.registers,result); }
-    else fd_start(t);
+    if (!result) { fd_start(t); return; }
+    int control=t->descriptors.job!=0;
+    fd_discard(t);
+    if (control) control_return(t,&t->descriptors.registers,result,0);
+    else fd_return(t,&t->descriptors.registers,result);
 }
 
-static int fd_loan_evict(struct thread *mutator,struct md_fd_loan *loan,int number) {
-    /* An already finished wait queued its own retirement. Yield this not-yet
-     * executed mutation behind that close instead of holding up its owner.
-     * A fork copy belongs to a different kernel table and closes independently. */
-    for (struct task_action *s=loan_retirements;s;s=s->next)
-        if (s->loan==loan && s->loan_table==mutator->resources.files && s->number==number) {
-            CHECK(!md_fd_order_complete(&mutator->descriptors.order));
-            CHECK(md_fd_order_begin(mutator->resources.files,&mutator->descriptors.order,fd_wakeup)>=0);
-            retry_wait(mutator,RETRY_FD); return 0;
-        }
-    if (!md_fd_loan_active_in(loan,mutator->resources.files)) {
-        struct task_action *retirement=calloc(1,sizeof(*retirement));
-        if (!retirement) {
-            fd_discard(mutator); return_value(mutator,&mutator->descriptors.registers,-ENOMEM); return 0;
-        }
-        int selected=-1;
-        CHECK(md_fd_origins_loan_range(&mutator->descriptors.order,number,number,&selected,&retirement->loan)==1);
-        CHECK(selected==number && retirement->loan==loan);
-        retirement->number=number;
-        retirement->loan_table=md_fd_origins_pin(mutator->resources.files);
-        loan_retire(retirement,mutator,&mutator->descriptors.order,fd_loan_closed);
-        return 0;
+static void loan_revoke(struct thread *mutator,struct thread *waiter,struct readiness_loan *slot) {
+    /* Commit before requesting the wake. The turn survives the mutator;
+     * the wait releases use of the FD at park. */
+    loan_retire(slot->retirement,mutator,&mutator->descriptors.order,fd_loan_closed);
+    readiness_revoke(waiter,slot);
+}
+
+static void loan_queue_exported(struct thread *mutator,struct md_task_helper_result result) {
+    /* The TID only locates a candidate. The same turn has excluded any
+     * replacement of this table slot since the start of the export. */
+    struct md_fd_order *turn=&mutator->descriptors.order;
+    int number=mutator->descriptors.eviction.number;
+    struct thread *waiter=find_thread(mutator->descriptors.eviction.waiter);
+    struct readiness_owner *o=waiter ? waiter->readiness : NULL;
+    struct readiness_loan *slot=o ? &o->loans[READINESS_NATIVE_QUEUE] : NULL;
+    struct task_action *owner=slot ? slot->retirement : NULL;
+    CHECK(md_fd_order_state(turn)==MD_RESOURCE_ORDER_RUNNING);
+    if (!owner || owner->number!=number || owner->loan_table!=turn->table) {
+        /* Completion or exit queued its own retirement. No snapshot needed. */
+        md_received_fds_release(result.received);
+        fd_start(mutator); return;
     }
+    CHECK(!o->received && md_fd_origins_loan_matches(turn,number,owner->loan)==1);
+    if (result.value) {
+        md_received_fds_release(result.received);
+        fd_loan_closed(mutator,result.value); return;
+    }
+    o->received=result.received;
+    loan_revoke(mutator,waiter,slot);
+}
+
+static int loan_preserve_queue(struct thread *mutator,struct thread *waiter,int number) {
+    /* Resident waits normally own only a local duplicate. On revocation
+     * that slot, not the original application number, names the queue. */
+    struct md_fd_order *turn=&mutator->descriptors.order;
+    int result=fd_capture_ordered(mutator,turn,&number,1,&waiter->readiness->received);
+    if (result>0) return 1;
+    if (!result) {
+        /* An admission has no C checkpoint to resume. No guest mutation
+         * has started: let the stopped caller take the turn for export. */
+        if (entry_pending(mutator)) {
+            CHECK(!mutator->descriptors.job && !mutator->descriptors.running);
+            CHECK(!md_fd_order_complete(turn));
+            CHECK(entry_context(mutator,MD_CONTEXT_DESCRIPTOR));
+            return 0;
+        }
+        result=task_export_private(mutator,turn,&number,1,loan_queue_exported);
+        if (result==MD_OPERATION_PENDING) {
+            mutator->descriptors.eviction.waiter=waiter->pid;
+            mutator->descriptors.eviction.number=number;
+            mutator->capture->resume_turn=turn;
+            return 0;
+        }
+    }
+    fd_loan_closed(mutator,result);
+    return 0;
+}
+
+static void revoke_active_loan(struct thread *mutator,const struct md_fd_loan *loan,int number) {
     for (struct thread *p=threads;p;p=p->next) {
         struct readiness_owner *o=p->readiness;
         if (!p->pid || !o) continue;
@@ -1664,24 +1696,13 @@ static int fd_loan_evict(struct thread *mutator,struct md_fd_loan *loan,int numb
         for (unsigned n=0;n<READINESS_QUEUES;++n)
             if (o->loans[n].retirement && o->loans[n].retirement->loan==loan) owned=&o->loans[n];
         if (!owned) continue;
-        o->evicting=1;
-        if (o->delivery_waiting) readiness_evict_park(p,0,0);
-        if (!o->parked) {
-            /* EVENT_WAIT: the calling thread leaves its exact native wait
-             * before a destructive table mutation. No table lock spans IO. */
-            if (readiness_waiting(p) && !p->io.socket_waking) {
-                p->io.socket_waking=1;
-                tracee_request(p,PTRACE_INTERRUPT,NULL,NULL,"epoll-loan-revoke");
-            }
-            retry_wait(mutator,RETRY_FD); return 0;
-        }
-        struct task_action *retirement=owned->retirement;
-        owned->retirement=NULL;
-        retirement->loan_waiter=p->pid;
-        loan_retire(retirement,mutator,&mutator->descriptors.order,fd_loan_closed);
-        return 0;
+        CHECK(owned->retirement->number==number);
+        if (owned==&o->loans[READINESS_NATIVE_QUEUE] && o->native_caller && !o->received
+                && !loan_preserve_queue(mutator,p,number)) return;
+        loan_revoke(mutator,p,owned);
+        return;
     }
-    CHECK(0); return 0;
+    CHECK(0);
 }
 
 int fd_loans_ready(struct thread *t) {
@@ -1696,11 +1717,33 @@ int fd_loans_ready(struct thread *t) {
     int number=-1;
     int result=copying ? md_fd_origins_loan_range(&t->descriptors.order,0,UINT_MAX,&number,&loan)
         : md_fd_mutation_loan(&t->descriptors.order,nr,a,&number,&loan);
-    if (result<0) { fd_discard(t); return_value(t,&t->descriptors.registers,result); return 0; }
+    if (result<0) { fd_loan_closed(t,result); return 0; }
     if (!result) return 1;
-    int ready=fd_loan_evict(t,loan,number);
-    md_fd_loan_release(loan);
-    return ready;
+    if (md_fd_loan_active_in(loan,t->resources.files)) {
+        revoke_active_loan(t,loan,number);
+        md_fd_loan_release(loan);
+        return 0;
+    }
+    /* A completed wait can already have its own close queued behind us.
+     * Yield the unstarted mutation to that exact table, slot and loan. */
+    for (struct task_action *s=loan_retirements;s;s=s->next)
+        if (s->loan==loan && s->loan_table==t->resources.files && s->number==number) {
+            md_fd_loan_release(loan);
+            CHECK(!md_fd_order_complete(&t->descriptors.order));
+            CHECK(md_fd_order_begin(t->resources.files,&t->descriptors.order,fd_wakeup)>=0);
+            retry_wait(t,RETRY_FD); return 0;
+        }
+    /* A fork copy closes independently. Transfer the reference selected
+     * under this turn; no second lookup or parent revocation is needed. */
+    struct task_action *retirement=calloc(1,sizeof(*retirement));
+    if (!retirement) {
+        md_fd_loan_release(loan);
+        fd_loan_closed(t,-ENOMEM); return 0;
+    }
+    retirement->loan=loan; retirement->number=number;
+    retirement->loan_table=md_fd_origins_pin(t->resources.files);
+    loan_retire(retirement,t,&t->descriptors.order,fd_loan_closed);
+    return 0;
 }
 
 void selector_progress(struct thread *t) {
@@ -1717,15 +1760,16 @@ void selector_progress(struct thread *t) {
 
 int helper_newborn(pid_t pid) {
     int held=md_task_quiesce_newborn(memory_barrier,pid);
-    if (held) return held;
+    if (held<0) return held;
     struct thread *t=find_thread(pid);
-    if (!t) return 0;
+    if (!t) return held;
     CHECK(!t->born && (t->initial_stop || t->listening));
     /* The first stop can already be a group stop, consumed with LISTEN before
      * the parent's birth event. Transfer ownership without resuming that child;
      * the helper starts at its subsequent CONT acknowledgement. */
-    int ready=t->terminal_stop ? MD_TASK_BIRTH_EXIT
-        : t->initial_stop && !t->listening ? MD_TASK_BIRTH_READY : MD_TASK_BIRTH_PENDING;
+    /* A barrier may have collected the wake or exit after our LISTEN. */
+    int ready=held ? held : t->terminal_stop ? MD_TASK_BIRTH_EXIT
+        : t->listening ? MD_TASK_BIRTH_PENDING : MD_TASK_BIRTH_READY;
     release_thread(t);
     return ready;
 }

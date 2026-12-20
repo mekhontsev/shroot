@@ -75,11 +75,14 @@ struct md_task_helper_request {
     struct md_task_receive receive;
     /* EXPORT only: copies 1..254 ordered numbers before acceptance. The private
      * table captures them together at clone; repeated entries retain their OFD.
-     * Result.received owns that exact vector after helper reaping. No origin
+     * Result.received owns the delivered vector after helper reaping. No origin
      * is inferred: caller snapshots metadata under the same source-table turn,
      * ending it at captured(), never before clone or after blocking IO. */
     const int *descriptors;
     unsigned descriptor_count;
+    /* Only a socket followed by outgoing application SCM_RIGHTS can
+     * deliver a truncated prefix. Never relax private descriptor imports. */
+    int outgoing_rights;
     /* Exact CLONE_FILES separation, before any potentially blocking IO. */
     void (*captured)(void *);
 };

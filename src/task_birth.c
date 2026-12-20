@@ -7,6 +7,15 @@
 #include <signal.h>
 #include <sys/ptrace.h>
 
+int md_task_private_stop(long (*trace)(int,pid_t,void *,void *),pid_t pid,int signal) {
+    if (signal==SIGTRAP) return MD_TASK_BIRTH_READY;
+    if (!md_task_group_signal(signal)) return -EPROTO;
+    /* EVENT_WAIT: only CONT or terminal delivery can advance this owner.
+     * Death may overtake LISTEN; the exact exit still needs collecting. */
+    if (trace(PTRACE_LISTEN,pid,NULL,NULL)<0 && errno!=ESRCH) return -errno;
+    return MD_TASK_BIRTH_PENDING;
+}
+
 long md_task_birth_terminal(long (*trace)(int,pid_t,void *,void *),pid_t pid,
         long number,unsigned long argument) {
     struct user_pt_regs r;

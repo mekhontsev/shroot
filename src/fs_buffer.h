@@ -7,6 +7,7 @@
 #include "received_info.h"
 #include <fcntl.h>
 
+enum md_proc_link_request { MD_PROC_LINK_NAME, MD_PROC_LINK_ANCHOR };
 enum md_fs_buffer_control { MD_FS_BUFFER_CALL=16, MD_FS_BUFFER_ACK, MD_FS_BUFFER_SENT,
     MD_FS_BUFFER_EXEC_PREPARE, MD_FS_BUFFER_EXEC_CANCEL,
     MD_FS_BUFFER_SNAPSHOT_BEGIN, MD_FS_BUFFER_SNAPSHOT_APPEND, MD_FS_BUFFER_SNAPSHOT_FINISH,
@@ -46,10 +47,12 @@ enum { MD_FS_BUFFER_SOURCE=-2 };
 /* Kernel ancillary FDs do not index a capsule-expanded application vector. */
 enum md_received_source { MD_RECEIVED_KERNEL, MD_RECEIVED_APPLICATION };
 enum md_fs_buffer_transfer { MD_FS_BUFFER_NO_FD, MD_FS_BUFFER_ANCHOR, MD_FS_BUFFER_ADDFD, MD_FS_BUFFER_RIGHTS,
-    MD_FS_BUFFER_TASK_PATH, MD_FS_BUFFER_CALLER_OPEN, MD_FS_BUFFER_REPLAY_ADDFD, MD_FS_BUFFER_CHECKED_ADDFD };
+    MD_FS_BUFFER_TASK_PATH, MD_FS_BUFFER_TASK_SOCKET, MD_FS_BUFFER_CALLER_OPEN,
+    MD_FS_BUFFER_REPLAY_ADDFD, MD_FS_BUFFER_CHECKED_ADDFD };
 enum { MD_FS_BUFFER_EXPORT=2, MD_FS_BUFFER_IMPORT=3, MD_FS_BUFFER_CHANNEL_CHECK=4,
     MD_FS_BUFFER_IPC_ADMIT=5, MD_FS_BUFFER_RESULT_ADMIT=6, MD_FS_BUFFER_EPOLL_ADMIT=7,
-    MD_FS_BUFFER_EPOLL_LOAN=8, MD_FS_BUFFER_CURSOR_EXPORT=9, MD_FS_BUFFER_RIGHT_INSTALL=10 };
+    MD_FS_BUFFER_EPOLL_LOAN=8, MD_FS_BUFFER_ONESHOT_EXPORT=9, MD_FS_BUFFER_RIGHT_INSTALL=10,
+    MD_FS_BUFFER_CHECK_CAPACITY=11 };
 struct md_fs_buffer_input {
     int base[2];
     unsigned flags, mode, capacity, value_size;
@@ -78,6 +81,7 @@ struct md_fs_buffer_frame {
     union {
         struct { uint64_t request; unsigned mask; int number; } export;
         struct { uint64_t name; int recipient; } inbox;
+        unsigned open_limit;
     };
     char source[64+NAME_MAX];
     struct {

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "test_child.h"
 #include "../src/event_wait.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -389,8 +390,9 @@ int main(int argc, char **argv) {
             _exit(0);
         }
         close(channel[1]);
-        domains[i] = (struct domain){.pid = pid, .listener = take_listener(channel[0]),
+        domains[i] = (struct domain){.pid = pid, .listener = -1,
             .root = roots[i % 2], .mode = modes[i]};
+        domains[i].listener = take_listener(channel[0]);
         if (modes[i] == LISTENER_LOSS) {
             close(domains[i].listener); domains[i].listener = -1;
         }
@@ -413,10 +415,11 @@ int main(int argc, char **argv) {
         for (unsigned i = 0; i < CHILDREN; ++i) {
             struct domain *d = &domains[i];
             if (d->pid <= 0) continue;
-            int status; pid_t pid = waitpid(d->pid, &status, WNOHANG);
-            CHECK(pid == 0 || pid == d->pid);
+            int status; pid_t pid = md_test_wait_child(&d->pid, &status, WNOHANG);
+            CHECK(pid >= 0);
             if (!pid) continue;
-            d->pid = 0; --living;
+            CHECK(!d->pid);
+            --living;
             if (d->listener >= 0) close(d->listener);
             d->listener = -1;
             if (d->mode == KILL_POLICY) CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS);

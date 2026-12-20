@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Shroot's network backend through stock Linux tools as UID 2000."""
+"""Exercise routed networking through stock Linux tools on the selected executor."""
 import ctypes
 import errno
 import json
@@ -94,6 +94,9 @@ def socket_tables():
                     capture_output=True, text=True, timeout=30)
                 assert result.returncode == 0, result
                 assert f'p{os.getpid()}\n' in result.stdout and f'u{os.geteuid()}\n' in result.stdout, result.stdout
+                print('PASS lsof: TCP endpoint PID and UID', flush=True)
+            else:
+                print('SKIP lsof: not installed', flush=True)
             result = subprocess.run(['unshare', '-n', 'cat', '/proc/net/tcp'],
                                     capture_output=True, text=True, timeout=15)
             assert result.returncode == 0 and len(result.stdout.splitlines()) == 1, result
@@ -111,7 +114,7 @@ def socket_tables():
         udp.bind(('127.0.0.1', 0))
         check_socket_table(udp, 'udp')
     assert not socket_table('tcp6') and not socket_table('udp6')
-    print('PASS proc socket tables: logical ports, peers, UID/inode, lsof, rewind, close and private namespace', flush=True)
+    print('PASS proc socket tables: logical ports, peers, UID/inode, rewind, close and private namespace', flush=True)
 
 def send_batch(udp, address):
     native = ctypes.create_string_buffer(struct.pack('=H', socket.AF_INET)
@@ -502,8 +505,9 @@ def guest():
         print('PASS private UDP endpoint: addressed datagrams and logical reply ports', flush=True)
         run('ip', 'link', 'del', 'veth-host')
         os.write(to_child, b'X')
-        assert os.waitpid(child, 0)[1] == 0
+        _, status = os.waitpid(child, 0)
         child = 0
+        assert status == 0, status
     finally:
         if namespace >= 0:
             os.close(namespace)
@@ -521,23 +525,31 @@ def guest():
 
 
 def main():
-    from test_oci_services import Suite
-    build, store = Path(sys.argv[1]), sys.argv[2]
-    suite = Suite(build, build, machine_entry=True if '--machine-entry' in sys.argv else False if '--base' in sys.argv else None)
+    import argparse
+    from fixture_executor import FixtureExecutor
+    from python_fixture import PythonScript
+    from test_oci_services import Suite, add_machine_entry_argument
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('build', type=Path)
+    parser.add_argument('store')
+    parser.add_argument('--internet', action='store_true')
+    FixtureExecutor.add_argument(parser)
+    add_machine_entry_argument(parser)
+    args = parser.parse_args()
+    suite = Suite(args.build, args.build, machine_entry=args.machine_entry, executor=args.executor)
     target = '/tmp/md-network-' + suite.report['id']
-    prefix = [suite.runner, '--store', store, '--user', '0:0']
+    prefix = suite.guest(args.store, '--user', '0:0')
     try:
-        suite.upload(Path(__file__), suite.base + '/test.py')
-        with suite.guest_directories(prefix, target):
-            suite.command(prefix + suite.entry_options + ['--network', 'routed', '--bind-ro', suite.base, target,
-                                    '--deadline-seconds', '120', '--', '/usr/bin/python3', target + '/test.py', '--guest']
-                          + (['--internet'] if '--internet' in sys.argv else []))
-            suite.command(prefix + suite.entry_options + ['--network', 'routed', '--bind-ro', suite.base, target,
-                '--deadline-seconds', '120', '--', '/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc',
-                '/usr/bin/python3', target + '/test.py', '--tables'])
+        script = PythonScript(suite, __file__, target)
+        routed = [*prefix, '--network', 'routed']
+        with suite.guest_directories(prefix, target, recursive=True):
+            script.run(routed, 'PASS stock iproute2:', deadline=120,
+                       args=('--guest', '--internet') if args.internet else ('--guest',))
+            script.run(routed, 'PASS proc socket tables:', args=('--tables',), deadline=120,
+                       wrapper=('/usr/bin/unshare', '--mount', '--pid', '--fork', '--mount-proc'))
         suite.report['passed'] = True
     finally:
-        suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

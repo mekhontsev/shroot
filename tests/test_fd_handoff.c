@@ -12,6 +12,8 @@
 #include "fd_messages.h"
 #include "test_fd_capacity.h"
 #include "test_fd_count.h"
+#include "test_format.h"
+#include "test_child.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -68,14 +70,14 @@ static void send_message(int socket, struct message value, int fd) {
     if (n!=sizeof(value)) fprintf(stderr,"send_message kind=%d fd=%d result=%zd errno=%d\n",value.kind,fd,n,errno);
     assert(n==sizeof(value));
 }
-static struct message receive_message(int socket, int *fd) {
+static struct message receive_packet(int socket, int *fd, int flags) {
     struct message value;
     struct iovec vector={&value,sizeof(value)};
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
     struct msghdr message={.msg_iov=&vector,.msg_iovlen=1,
         .msg_control=control.bytes,.msg_controllen=sizeof(control)};
     /* EVENT_WAIT: explicit peer acknowledgement, not a settling interval. */
-    ssize_t n; do { n=recvmsg(socket,&message,MSG_CMSG_CLOEXEC); } while (n<0 && errno==EINTR);
+    ssize_t n; do { n=recvmsg(socket,&message,MSG_CMSG_CLOEXEC|flags); } while (n<0 && errno==EINTR);
     assert(n==sizeof(value) && !(message.msg_flags&(MSG_TRUNC|MSG_CTRUNC)));
     struct cmsghdr *c=CMSG_FIRSTHDR(&message);
     if (fd) *fd=-1;
@@ -83,8 +85,12 @@ static struct message receive_message(int socket, int *fd) {
         assert(fd && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS
             && c->cmsg_len==CMSG_LEN(sizeof(int)) && !CMSG_NXTHDR(&message,c));
         memcpy(fd,CMSG_DATA(c),sizeof(*fd));
+        assert(*fd>=0 && fcntl(*fd,F_GETFD)==FD_CLOEXEC);
     }
     return value;
+}
+static struct message receive_message(int socket, int *fd) {
+    return receive_packet(socket,fd,0);
 }
 static void signal_handler(int signal) { (void)signal; }
 static int ordered(enum scenario scenario) { return scenario==ORDERED_ATOMIC || scenario==ORDERED_RIGHTS; }
@@ -150,13 +156,11 @@ static void *requester(void *context) {
         assert(result==-1 && error==(f->scenario==PATH_FD ? ENOTSUP : EINTR));
         assert(lseek(f->target,0,SEEK_CUR)==(f->scenario==CANCEL_SPLIT ? 11 : 47));
     }
-    send_message(f->control,(struct message){.kind=DONE,.number=(int)result,.error=error,
-        .position=lseek(f->target,0,SEEK_CUR)},-1);
+    send_message(f->control,(struct message){.kind=DONE},-1);
     return NULL;
 }
 static void child(struct fixture *f, pid_t parent) {
-    assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-    if (getppid()!=parent) _exit(1);
+    md_test_follow_parent(parent);
     alarm(20);
     struct sigaction action={.sa_handler=signal_handler}; sigemptyset(&action.sa_mask);
     assert(!sigaction(SIGUSR1,&action,NULL));
@@ -270,10 +274,10 @@ static void scenario(enum scenario scenario, const char *directory) {
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,control));
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,data));
     char source_path[PATH_MAX], initial_path[PATH_MAX];
-    assert(snprintf(source_path,sizeof(source_path),"%s/source",directory)<(int)sizeof(source_path));
-    assert(snprintf(initial_path,sizeof(initial_path),"%s/initial",directory)<(int)sizeof(initial_path));
+    test_format(source_path,sizeof(source_path),"%s/source",directory);
+    test_format(initial_path,sizeof(initial_path),"%s/initial",directory);
     int source=create_file(source_path,11), initial=create_file(initial_path,47);
-    char path[64]; snprintf(path,sizeof(path),"/proc/self/fd/%d",source);
+    char path[64]; test_format(path,sizeof(path),"/proc/self/fd/%d",source);
     int replacement=open(source_path,O_RDWR|O_CLOEXEC); assert(replacement>=0);
     assert(!unlink(source_path) && !unlink(initial_path));
     assert(lseek(replacement,29,SEEK_SET)==29);
@@ -337,39 +341,37 @@ static void scenario(enum scenario scenario, const char *directory) {
     close(control[0]); close(data[0]); close(source); close(replacement); close(initial); close(target);
     assert(md_test_open_fds()==before);
 }
-static void limit_free_descriptors(unsigned available) {
-    struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-    /* Only the isolated receiver changes its limit. Existing high descriptors
-     * remain usable; exactly `available` empty slots are below the new bound. */
-    for (rlim_t fd=0;fd<limit.rlim_cur && fd<=INT_MAX;++fd) {
-        if (fcntl((int)fd,F_GETFD)>=0) continue;
-        assert(errno==EBADF);
-        if (available) { --available; continue; }
-        limit.rlim_cur=fd; assert(!setrlimit(RLIMIT_NOFILE,&limit)); return;
-    }
-    assert(0 && "fixture cannot establish requested descriptor quota");
-}
 struct receipt_child {
-    int socket, receipt, truncated, flags, limited;
+    int socket, receipt, truncated, flags, limited, expected;
     pid_t parent;
     unsigned capacity, available;
 };
 static int receive_and_exit(void *opaque) {
     struct receipt_child *f=opaque;
-    assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-    if (getppid()!=f->parent) _exit(1);
+    md_test_follow_parent(f->parent);
     struct md_fd_receipt *receipt=mmap(NULL,md_fd_receipt_size(f->capacity),PROT_READ|PROT_WRITE,MAP_SHARED,f->receipt,0);
     assert(receipt!=MAP_FAILED);
     assert(!md_fd_receipt_reset(receipt,f->capacity));
     if (f->truncated) receipt->message.msg_controllen=CMSG_LEN(sizeof(int));
-    if (f->limited) limit_free_descriptors(f->available);
-    syscall(SYS_recvmsg,f->socket,&receipt->message,MSG_CMSG_CLOEXEC|MSG_DONTWAIT|f->flags);
+    if (f->limited) md_test_fd_receiver_limit(f->available);
+    long result=syscall(SYS_recvmsg,f->socket,&receipt->message,MSG_CMSG_CLOEXEC|MSG_DONTWAIT|f->flags);
+    assert((result<0 ? -errno : result)==f->expected);
     /* No publication/FD-number acknowledgement from the receiver. */
     _exit(0);
 }
+static void terminal_receipt(void *top,struct receipt_child *context,int expected) {
+    context->parent=getpid();
+    context->expected=expected;
+    pid_t child=clone(receive_and_exit,top,CLONE_FILES|SIGCHLD,context);
+    assert(child>0);
+    int status;
+    /* EVENT_WAIT: only the exact receiver's exit precedes publication.
+     * The fixture alarm bounds failure; no result/FD ACK is available. */
+    assert(md_test_wait_child(&child,&status,0)>0 && WIFEXITED(status) && !WEXITSTATUS(status));
+}
 static void retained_receipt(const char *directory, unsigned count, int truncated) {
     unsigned before=md_test_open_fds();
-    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/receipt",directory);
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/receipt",directory);
     int source=create_file(path,11); assert(!unlink(path));
     struct md_mount_namespace *view=md_mount_namespace_new(); assert(view);
     struct md_fs_anchor *origin=capture(source,view);
@@ -400,13 +402,8 @@ static void retained_receipt(const char *directory, unsigned count, int truncate
     size_t stack_size=65536;
     void *stack=mmap(NULL,stack_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(stack!=MAP_FAILED);
-    struct receipt_child context={.socket=sockets[1],.receipt=fd,.truncated=truncated,
-        .parent=getpid(),.capacity=capacity};
-    pid_t child=clone(receive_and_exit,(char *)stack+stack_size,CLONE_FILES|SIGCHLD,&context);
-    assert(child>0);
-    int status;
-    /* EVENT_WAIT: actual receiver death; the fixture alarm bounds failure. */
-    assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    struct receipt_child context={.socket=sockets[1],.receipt=fd,.truncated=truncated,.capacity=capacity};
+    terminal_receipt((char *)stack+stack_size,&context,count ? 1 : -EAGAIN);
     assert(md_fd_order_cancel(&turn)==1);
     assert(!md_fd_exchange_received(exchange));
     assert(!md_fd_order_complete(&turn));
@@ -431,7 +428,7 @@ static void origin_vector_handoff(const char *directory, unsigned count, int tru
     assert(count>=4 && count<=MAX_RIGHTS);
     assert(available<0 || terminal);
     unsigned before=md_test_open_fds();
-    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/origin-vector",directory);
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/origin-vector",directory);
     int first=create_file(path,11), second=open(path,O_RDWR|O_CLOEXEC), unknown=open(path,O_RDWR|O_CLOEXEC);
     assert(second>=0 && unknown>=0 && lseek(second,47,SEEK_SET)==47 && lseek(unknown,76,SEEK_SET)==76);
     assert(!unlink(path));
@@ -452,8 +449,7 @@ static void origin_vector_handoff(const char *directory, unsigned count, int tru
     assert(!md_fd_origins_capture_objects(source,numbers,count,origins));
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-        if (getppid()!=parent) _exit(1);
+        md_test_follow_parent(parent);
         char byte='v'; struct iovec io={&byte,1};
         union { struct cmsghdr align; char bytes[CMSG_SPACE(MAX_RIGHTS*sizeof(int))]; } control={0};
         struct msghdr message={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,
@@ -487,13 +483,15 @@ static void origin_vector_handoff(const char *directory, unsigned count, int tru
         if (terminal) {
             struct receipt_child context={.socket=sockets[1],.receipt=md_fd_delivery_receipt(&delivery),
                 .truncated=truncated && !peek,.flags=peek ? MSG_PEEK : 0,
-                .parent=getpid(),.capacity=count,.limited=available>=0,
+                .capacity=count,.limited=available>=0,
                 .available=available>=0 ? (unsigned)available : 0};
-            child=clone(receive_and_exit,(char *)stack+stack_size,CLONE_FILES|SIGCHLD,&context);
-            assert(child>0);
-            /* EVENT_WAIT: the exact receiver exits without an ACK. Publication
-             * must read retained kernel output before the next table turn. */
-            assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+            /* The first peek inherits an already exact quota. The second
+             * reaches the same result by lowering only the receiver's limit. */
+            int bounded=!pass && (available==0 || available==1);
+            struct md_test_fd_capacity inherited;
+            if (bounded) inherited=md_test_fd_slots(context.available);
+            terminal_receipt((char *)stack+stack_size,&context,pass==3 ? 0 : 1);
+            if (bounded) md_test_fd_restore(inherited);
             assert(md_fd_order_cancel(&turn)==1);
         } else {
             assert(!md_fd_receipt_reset(receipt,count));
@@ -587,18 +585,6 @@ static void origin_message_dispatch(struct md_fd_messages *messages, unsigned re
     assert(md_fd_messages_dispatch(messages)==(int)retired);
     assert(md_fd_messages_count(messages)==before-retired);
 }
-static int origin_message_receive(int route, int peek) {
-    struct message ignored;
-    struct iovec io={&ignored,sizeof(ignored)};
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-    struct msghdr packet={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control)};
-    assert(recvmsg(route,&packet,MSG_DONTWAIT|MSG_CMSG_CLOEXEC|(peek ? MSG_PEEK : 0))==sizeof(ignored));
-    assert(!(packet.msg_flags&(MSG_CTRUNC|MSG_TRUNC)));
-    struct cmsghdr *header=CMSG_FIRSTHDR(&packet);
-    assert(header && header->cmsg_level==SOL_SOCKET && header->cmsg_type==SCM_RIGHTS
-        && header->cmsg_len==CMSG_LEN(sizeof(int)) && !CMSG_NXTHDR(&packet,header));
-    int fd; memcpy(&fd,CMSG_DATA(header),sizeof(fd)); return fd;
-}
 static void origin_message_publish(const struct md_fd_message *record, int carrier,
         struct md_fd_origins *target, unsigned delivered, const off_t *positions) {
     unsigned count=md_fd_message_count(record);
@@ -621,7 +607,10 @@ static void origin_message_publish(const struct md_fd_message *record, int carri
     for (unsigned i=0;i<delivered;++i) {
         origin_at(target,numbers[i],md_fs_anchor_from_object(origins[i]));
         assert(fcntl(numbers[i],F_GETFD)==FD_CLOEXEC);
-        if (positions) assert(lseek(numbers[i],0,SEEK_CUR)==positions[i]);
+        if (positions) {
+            assert(lseek(numbers[i],0,SEEK_CUR)==positions[i]);
+            if (positions[i]<0) assert(errno==ESPIPE);
+        }
         assert(!close(numbers[i]) && !md_fd_origins_close_range(target,numbers[i],numbers[i],0));
     }
 }
@@ -635,7 +624,7 @@ static void origin_message_register(struct md_ipc_credentials *authority, const 
 }
 static void origin_message_association(const char *directory, struct md_ipc_credentials *authority, int type, int discard) {
     unsigned before=md_test_open_fds();
-    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/message-origin",directory);
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/message-origin",directory);
     int a=create_file(path,11), b=open(path,O_RDWR|O_CLOEXEC), unknown=open(path,O_RDONLY|O_CLOEXEC);
     assert(b>=0 && unknown>=0 && lseek(b,47,SEEK_SET)==47 && !unlink(path));
     int pipefd[2], route[2], other[2];
@@ -676,7 +665,7 @@ static void origin_message_association(const char *directory, struct md_ipc_cred
     assert(!origin_message_find(NULL,authority,route[1],carriers[0],&error) && error==-ENODATA);
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==parent);
+        md_test_follow_parent(parent);
         for (unsigned i=0;i<3;++i)
             send_message(route[0],(struct message){.kind=DONE,.number=123},carriers[order[i]]);
         _exit(0);
@@ -691,9 +680,11 @@ static void origin_message_association(const char *directory, struct md_ipc_cred
         unsigned index=order[i];
         if (discard) {
             struct message bytes;
-            assert(read(route[1],&bytes,sizeof(bytes))==sizeof(bytes));
+            assert(read(route[1],&bytes,sizeof(bytes))==sizeof(bytes) && bytes.kind==DONE && bytes.number==123);
         } else for (unsigned pass=0;pass<3;++pass) {
-            int carrier=origin_message_receive(route[1],pass<2);
+            int carrier;
+            struct message packet=receive_packet(route[1],&carrier,MSG_DONTWAIT|(pass<2 ? MSG_PEEK : 0));
+            assert(packet.kind==DONE && packet.number==123 && carrier>=0);
             struct md_fd_message *record=origin_message_find(messages,authority,route[1],carrier,&error);
             assert(!error && record==records[index]);
             unsigned delivered=pass==1 ? 1 : md_fd_message_count(record);
@@ -728,8 +719,8 @@ static int origin_message_live(unsigned inode, uint64_t cookie) {
             .udiag_cookie={(uint32_t)cookie,(uint32_t)(cookie>>32)}}};
     struct sockaddr_nl address={.nl_family=AF_NETLINK};
     int error=0;
-    if (sendto(fd,&request,request.header.nlmsg_len,MSG_DONTWAIT,(void *)&address,sizeof(address))
-            !=request.header.nlmsg_len) error=-errno;
+    ssize_t sent=sendto(fd,&request,request.header.nlmsg_len,MSG_DONTWAIT,(void *)&address,sizeof(address));
+    if (sent!=request.header.nlmsg_len) error=sent<0 ? -errno : -EIO;
     if (!error) {
         struct pollfd wait={.fd=fd,.events=POLLIN};
         /* EVENT_WAIT: exact kernel diagnostic reply, not a retry loop.
@@ -896,7 +887,7 @@ enum parcel_action { PARCEL_DELIVER, PARCEL_TRUNCATE, PARCEL_READ, PARCEL_CLOSE,
  * the peer/cookie binding; no native endpoint is given this private envelope. */
 static void kernel_parcel(const char *directory, int type, enum parcel_action action) {
     unsigned before=md_test_open_fds();
-    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/kernel-parcel",directory);
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/kernel-parcel",directory);
     int source=create_file(path,11), pathfd=open(path,O_PATH|O_CLOEXEC);
     assert(pathfd>=0 && !unlink(path));
     int pipefd[2], envelope[2], route[2];
@@ -907,8 +898,7 @@ static void kernel_parcel(const char *directory, int type, enum parcel_action ac
     uint64_t cookie=socket_cookie(envelope[1]);
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-        if (getppid()!=parent) _exit(1);
+        md_test_follow_parent(parent);
         union { struct cmsghdr align; char bytes[CMSG_SPACE(MD_FD_RECEIPT_MAX*sizeof(int))]; } control={0};
         control.align=(struct cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,
             .cmsg_len=CMSG_LEN(MD_FD_RECEIPT_MAX*sizeof(int))};
@@ -960,14 +950,9 @@ static void kernel_parcel(const char *directory, int type, enum parcel_action ac
             parcel_lifetime(envelope[0],0);
         }
         if (action==PARCEL_PEEK) {
-            union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
-            struct message payload; struct iovec io={&payload,sizeof(payload)};
-            struct msghdr message={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control.bytes)};
-            assert(recvmsg(route[1],&message,MSG_PEEK|MSG_CMSG_CLOEXEC)==sizeof(payload) && payload.kind==DONE);
-            assert(control.align.cmsg_level==SOL_SOCKET && control.align.cmsg_type==SCM_RIGHTS
-                && control.align.cmsg_len==CMSG_LEN(sizeof(int)));
-            memcpy(&parcel,CMSG_DATA(&control.align),sizeof(parcel));
-            assert(read(route[1],&payload,sizeof(payload))==sizeof(payload));
+            assert(receive_packet(route[1],&parcel,MSG_PEEK).kind==DONE);
+            struct message payload;
+            assert(read(route[1],&payload,sizeof(payload))==sizeof(payload) && payload.kind==DONE);
         } else {
             assert(receive_message(route[1],&parcel).kind==DONE);
         }
@@ -1004,8 +989,7 @@ static void kernel_parcel(const char *directory, int type, enum parcel_action ac
 static void parcel_fd_pressure(int wrapped, unsigned count, unsigned available) {
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-        if (getppid()!=parent) _exit(1);
+        md_test_follow_parent(parent);
         int route[2], parcel[2]={-1,-1}, source=open("/dev/null",O_RDWR|O_CLOEXEC);
         assert(source>=0 && !socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,route));
         if (wrapped) assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,parcel));
@@ -1018,7 +1002,7 @@ static void parcel_fd_pressure(int wrapped, unsigned count, unsigned available) 
         assert(sendmsg(wrapped ? parcel[0] : route[0],&message,MSG_NOSIGNAL)==1);
         if (wrapped) send_message(route[0],(struct message){.kind=DONE},parcel[1]);
         if (wrapped) assert(!close(parcel[1]));
-        limit_free_descriptors(available);
+        md_test_fd_receiver_limit(available);
         unsigned capacity=count; size_t size=md_fd_receipt_size(capacity);
         struct md_fd_receipt *receipt=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
         assert(receipt!=MAP_FAILED);
@@ -1055,10 +1039,9 @@ static int parcel_relay(const char *directory, unsigned count, unsigned availabl
         int peek, int terminal, int protected_receiver, int wrong_cookie) {
     pid_t owner=getpid(), child=fork(); assert(child>=0);
     if (!child) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-        if (getppid()!=owner) _exit(1);
+        md_test_follow_parent(owner);
         unsigned before=md_test_open_fds();
-        char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/relay",directory);
+        char path[PATH_MAX]; test_format(path,sizeof(path),"%s/relay",directory);
         int source=create_file(path,11), pathfd=open(path,O_PATH|O_CLOEXEC), pipefd[2];
         assert(pathfd>=0 && !unlink(path) && !pipe2(pipefd,O_CLOEXEC|O_NONBLOCK));
         int route[2], envelope[2], relay[2];
@@ -1088,8 +1071,7 @@ static int parcel_relay(const char *directory, unsigned count, unsigned availabl
         assert(!close(envelope[1]) && !close(route[0]) && !close(source) && !close(pathfd) && !close(pipefd[1]));
         pid_t parent=getpid(), broker=fork(); assert(broker>=0);
         if (!broker) {
-            assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-            if (getppid()!=parent) _exit(1);
+            md_test_follow_parent(parent);
             assert(!close(relay[0]) && !close(route[1]) && !close(envelope[0]) && !close(pipefd[0]));
             int parcel=-1;
             struct message request=receive_message(relay[1],&parcel);
@@ -1121,8 +1103,7 @@ static int parcel_relay(const char *directory, unsigned count, unsigned availabl
         }
         assert(!close(relay[1]));
         if (protected_receiver) assert(!prctl(PR_SET_DUMPABLE,0));
-        struct rlimit old_limit; assert(!getrlimit(RLIMIT_NOFILE,&old_limit));
-        limit_free_descriptors(available);
+        struct rlimit old_limit=md_test_fd_receiver_limit(available);
         union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } outer={0};
         struct message payload; struct iovec vector={&payload,sizeof(payload)};
         struct msghdr packet={.msg_iov=&vector,.msg_iovlen=1,.msg_control=outer.bytes,.msg_controllen=sizeof(outer.bytes)};
@@ -1163,12 +1144,8 @@ static int parcel_relay(const char *directory, unsigned count, unsigned availabl
                     void *stack=mmap(NULL,stack_size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
                     assert(stack!=MAP_FAILED);
                     struct receipt_child context={.socket=relay[0],.receipt=md_fd_delivery_receipt(&delivery),
-                        .parent=getpid(),.capacity=count};
-                    pid_t receiver=clone(receive_and_exit,(char *)stack+stack_size,CLONE_FILES|SIGCHLD,&context);
-                    assert(receiver>0);
-                    int status;
-                    /* EVENT_WAIT: terminal receiver, without a result/FD ACK. */
-                    assert(waitpid(receiver,&status,0)==receiver && WIFEXITED(status) && !WEXITSTATUS(status));
+                        .capacity=count};
+                    terminal_receipt((char *)stack+stack_size,&context,1);
                     assert(!munmap(stack,stack_size) && md_fd_order_cancel(&turn)==1);
                 } else {
                     assert(!md_fd_receipt_reset(delivery.receipt,count));
@@ -1241,20 +1218,18 @@ static int parcel_cycle(int wrapped, int type) {
 }
 static void pidfd_pull(const char *directory, int protected_source, int protected_receiver) {
     unsigned before=md_test_open_fds();
-    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/pidfd-pull",directory);
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/pidfd-pull",directory);
     int source=create_file(path,11), pathfd=open(path,O_PATH|O_CLOEXEC), pipefd[2];
     assert(pathfd>=0 && !unlink(path) && !pipe2(pipefd,O_CLOEXEC|O_NONBLOCK));
     pid_t parent=getpid(), provider=fork(); assert(provider>=0);
     if (!provider) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-        if (getppid()!=parent) _exit(1);
+        md_test_follow_parent(parent);
         assert(prctl(PR_GET_DUMPABLE)==1);
         if (protected_source) assert(!prctl(PR_SET_DUMPABLE,0));
         pid_t owner=getpid();
         pid_t receiver=fork(); assert(receiver>=0);
         if (!receiver) {
-            assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-            if (getppid()!=owner) _exit(1);
+            md_test_follow_parent(owner);
             /* Compare the pull direction without changing Android identity or
              * making a protected provider dumpable. Inherited copies are not
              * used as substitutes for descriptors pulled from the provider. */
@@ -1296,8 +1271,7 @@ static void local_ring_probe(void) {
     unsigned before=md_test_open_fds();
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-        if (getppid()!=parent) _exit(1);
+        md_test_follow_parent(parent);
         struct io_uring_params parameters={0};
         int ring=(int)syscall(SYS_io_uring_setup,2,&parameters);
         if (ring<0) {
@@ -1321,8 +1295,7 @@ static void parcel_source_quota(rlim_t limit, int lifetime_marker) {
     unsigned before=md_test_open_fds();
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
-        assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-        if (getppid()!=parent) _exit(1);
+        md_test_follow_parent(parent);
         int route[2], parcel[2], pipefd[2];
         assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,route)
             && !socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,parcel)
@@ -1398,11 +1371,10 @@ struct local_parcel_child {
 static int local_parcel_receive(void *opaque) {
     struct local_parcel_child *f=opaque;
     struct local_parcel *r=f->result;
-    assert(!prctl(PR_SET_PDEATHSIG,SIGKILL));
-    if (getppid()!=f->parent) _exit(1);
+    md_test_follow_parent(f->parent);
     if (f->protected_receiver) assert(!prctl(PR_SET_DUMPABLE,0));
     assert(!md_fd_receipt_reset(r->envelope,1) && !md_fd_receipt_reset(r->payload,f->capacity));
-    limit_free_descriptors(f->available);
+    md_test_fd_receiver_limit(f->available);
     assert(syscall(SYS_recvmsg,f->socket,&r->envelope->message,MSG_CMSG_CLOEXEC|MSG_DONTWAIT|(f->peek ? MSG_PEEK : 0))==1);
     int parcel=-1;
     int count=md_fd_receipt_read(r->envelope,1,&parcel);
@@ -1431,7 +1403,7 @@ static void parcel_local_slot(const char *directory, unsigned available, int pee
         int high=fcntl(slot,F_DUPFD_CLOEXEC,512); assert(high>=0);
         assert(!close(slot)); slot=high;
     }
-    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/local-slot",directory);
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/local-slot",directory);
     int source=create_file(path,11), pathfd=open(path,O_PATH|O_CLOEXEC), pipefd[2];
     assert(pathfd>=0 && !unlink(path) && !pipe2(pipefd,O_CLOEXEC|O_NONBLOCK));
     int route[2], envelope[2];
@@ -1577,7 +1549,7 @@ struct mapped_receiver {
 };
 static int mapped_receive(void *opaque) {
     struct mapped_receiver *c=opaque;
-    assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==c->parent);
+    md_test_follow_parent(c->parent);
     assert(!prctl(PR_SET_DUMPABLE,0) && !prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     if (c->mode==1) _exit(0);
     if (c->mode==3) {
@@ -1590,7 +1562,7 @@ static int mapped_receive(void *opaque) {
         struct sock_fprog program={sizeof(code)/sizeof(*code),code};
         assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
     }
-    limit_free_descriptors(c->slots);
+    md_test_fd_receiver_limit(c->slots);
     long result=syscall(SYS_recvmsg,c->endpoint,&c->receipt->message,MSG_CMSG_CLOEXEC|MSG_DONTWAIT);
     c->result=result<0 ? -errno : result;
     _exit(0);
@@ -1605,7 +1577,7 @@ static void mapped_return(const char *directory, int mode, unsigned slots, int p
     md_fd_origins_finish(&update,endpoint);
     struct md_fd_origins *copy=md_fd_origins_fork(files,0); assert(copy);
     int pipefd[2]; assert(!pipe2(pipefd,O_NONBLOCK|O_CLOEXEC));
-    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/mapped-return",directory);
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/mapped-return",directory);
     int spare=create_file(path,17);
     int source=path_only ? open(path,O_PATH|O_NOFOLLOW|O_CLOEXEC) : pipefd[1]; assert(source>=0);
     if (path_only) assert(!close(pipefd[1]));
@@ -1642,6 +1614,8 @@ static void mapped_return(const char *directory, int mode, unsigned slots, int p
     assert(md_resource_order_state(&second.channel_order)==MD_RESOURCE_ORDER_QUEUED);
     assert(!md_fd_return_begin(&third,files,spare,NULL,FD_CLOEXEC,last,NULL));
     assert(md_fd_return_progress(&third,NULL)==MD_FD_RETURN_WAIT);
+    struct md_fd_activation activation={0};
+    first.activation=&activation;
     void *stack=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(stack!=MAP_FAILED);
     pid_t child=clone(mapped_receive,(char *)stack+65536,CLONE_FILES|SIGCHLD,context); assert(child>0);
@@ -1651,12 +1625,19 @@ static void mapped_return(const char *directory, int mode, unsigned slots, int p
     int number=-1,count=md_fd_receipt_read(receipt,1,&number);
     int expected_count=(mode==0 || mode==2) && slots;
     assert(count==expected_count);
+    if (mode==1) assert(context->result==-ECANCELED);
+    else if (mode==3) assert(context->result==-EPERM);
+    else assert(context->result==sizeof(*token) && *token==expected);
     if (mode==0) {
-        assert(context->result==8 && *token==expected);
         assert(md_fd_return_finish(&first,context->result,*token)==(count ? number : -EMFILE));
     } else assert(!md_fd_return_cancel(&first));
     assert(md_resource_order_state(&second.channel_order)==MD_RESOURCE_ORDER_READY);
     assert(!md_fd_return_cancel(&second));
+    if (count && !mode) {
+        assert(activation.files.table==files && activation.number==number);
+        assert(md_fd_return_progress(&third,NULL)==MD_FD_RETURN_WAIT);
+        assert(!md_fd_order_complete(&activation.files));
+    } else assert(!activation.files.table);
     assert(md_fd_return_progress(&third,NULL)==MD_FD_RETURN_READY);
     assert(!md_fd_return_cancel(&third));
     if (count) {
@@ -1684,14 +1665,15 @@ static void install_signal(int signal) {
 }
 static void atomic_install(const char *directory, int available, int protected, int cloexec, int cancel) {
     unsigned before=md_test_open_fds();
-    char path[PATH_MAX]; snprintf(path,sizeof(path),"%s/install",directory);
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/install",directory);
     int source=create_file(path,11); assert(!unlink(path));
     struct md_mount_namespace *view=md_mount_namespace_new(); assert(view);
     struct md_fs_anchor *origin=capture(source,view);
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
     int sockets[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,sockets));
-    pid_t child=fork(); assert(child>=0);
+    pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
+        md_test_follow_parent(parent);
         close(sockets[0]);
         if (cancel>=3) {
             install_signal_socket=sockets[1];

@@ -26,9 +26,14 @@ int md_fd_message_capture(struct md_fd_origins *, const int *, unsigned,
 struct md_fd_message *md_fd_message_retain(struct md_fd_message *);
 void md_fd_message_release(struct md_fd_message *);
 unsigned md_fd_message_count(const struct md_fd_message *);
+/* Complete an exclusive, unbound capture after the kernel discarded a
+ * suffix. Even an empty prefix must report MSG_CTRUNC to the receiver. */
+int md_fd_message_truncate(struct md_fd_message *,unsigned retained);
+int md_fd_message_truncated(const struct md_fd_message *);
 struct md_fd_object *const *md_fd_message_origins(const struct md_fd_message *);
 
-/* Reserve optional native exports before serializing a message. Other typed
+/* A rediscoverable annotation needs no export reservation. Reserve optional
+ * native exports for stateful owners before serializing a message. Other typed
  * authorities keep their existing local/portable policy. EOPNOTSUPP leaves
  * that entry local; other failures roll back the whole reservation set.
  * Preparation belongs to one worker, completion to the sending owner after

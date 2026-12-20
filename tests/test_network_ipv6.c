@@ -200,12 +200,12 @@ static void policy(void) {
     assert(n && child);
     struct md_identity reader=md_identity_new(0,0);
     struct md_control_actor route_actor={.identity=&reader};
-    for (unsigned table=MD_NET_TABLE_ROUTE;table<=MD_NET_TABLE_ROUTE6;++table) {
+    for (enum md_proc_kind table=MD_PROC_NET_ROUTE;table<=MD_PROC_NET_ROUTE6;++table) {
         struct md_control_file routes=md_network_proc_new(n,table);
         char data[4096]; long length=routes.ops->read(routes.context,&route_actor,data,sizeof(data)-1,0);
         assert(length>0); data[length]=0;
         assert(strstr(data,"eth0"));
-        if (table==MD_NET_TABLE_ROUTE) assert(strstr(data,"eth0\t00000000\t0202000A\t0003"));
+        if (table==MD_PROC_NET_ROUTE) assert(strstr(data,"eth0\t00000000\t0202000A\t0003"));
         else assert(strstr(data,"fd6d6473000000000000000000000000"));
         assert(routes.ops->read(routes.context,&route_actor,data,sizeof(data),length)==0);
         md_control_file_release(routes);
@@ -245,7 +245,7 @@ static void policy(void) {
     struct md_inet_address unbound;
     assert(!md_inet_name(fd,0,&unbound) && !unbound.port);
     close(fd); md_fd_object_release(endpoint);
-    struct md_control_file file=md_network_proc_new(n,MD_NET_TABLE_IF_INET6);
+    struct md_control_file file=md_network_proc_new(n,MD_PROC_NET_IF_INET6);
     struct md_control_actor actor={.identity=&root}; char text[4096]={0};
     assert(file.ops && file.ops->read(file.context,&actor,text,sizeof(text)-1,0)>0);
     assert(strstr(text,"00000000000000000000000000000001") && strstr(text,"fe80"));

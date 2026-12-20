@@ -32,20 +32,36 @@ static inline struct md_entry_client *md_svc_frame_client(uintptr_t frames,uintp
     uintptr_t frame=sp-offset;
     return *(struct md_entry_client **)(frame+MD_SVC_CLIENT_OFFSET);
 }
-/* Lookup only: publication and retirement remain with the entry registry. */
-static __attribute__((always_inline)) inline struct md_entry_client *md_svc_client_find(
-        struct md_svc_payload_state *s,uint64_t tid) {
-    for (unsigned j=0;j<MD_SVC_CLIENT_PROBES;++j) {
-        struct md_svc_client_slot *slot=&s->clients[(tid+j)%MD_SVC_INLINE_CLIENTS];
-        if (__atomic_load_n(&slot->tid,__ATOMIC_ACQUIRE)==tid) return &slot->client;
+/* During lookup retired holes do not terminate a probe. Only after a
+ * complete miss may a new owner take the first hole it can actually claim. */
+static __attribute__((always_inline)) inline struct md_entry_client *md_svc_client_probe(
+        struct md_svc_client_slot *slots,unsigned count,unsigned probes,unsigned hash,
+        uint64_t tid,int claim) {
+    for (unsigned j=0;j<probes;++j) {
+        struct md_svc_client_slot *slot=slots+(hash+j)%count;
+        uint64_t owner=__atomic_load_n(&slot->tid,__ATOMIC_ACQUIRE);
+        if (owner==tid) return &slot->client;
+        if (claim && !owner && __atomic_compare_exchange_n(&slot->tid,&owner,tid,0,
+                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return &slot->client;
     }
+    return NULL;
+}
+static __attribute__((always_inline)) inline struct md_entry_client *md_svc_client_in_block(
+        struct md_svc_client_block *block,uint64_t tid,int claim) {
+    return md_svc_client_probe(block->slots,MD_SVC_CLIENT_BLOCK,MD_SVC_CLIENT_BLOCK,
+        (unsigned)(tid/MD_SVC_CLIENT_BUCKETS),tid,claim);
+}
+static __attribute__((always_inline)) inline struct md_entry_client *md_svc_client_search(
+        struct md_svc_payload_state *s,uint64_t tid,int claim) {
+    struct md_entry_client *client=md_svc_client_probe(s->clients,MD_SVC_INLINE_CLIENTS,
+        MD_SVC_CLIENT_PROBES,(unsigned)tid,tid,claim);
+    if (client) return client;
     struct md_svc_client_block *block=(void *)__atomic_load_n(
         &s->client_buckets[tid%MD_SVC_CLIENT_BUCKETS],__ATOMIC_ACQUIRE);
-    for (;block;block=(void *)block->next)
-        for (unsigned j=0;j<MD_SVC_CLIENT_BLOCK;++j) {
-            struct md_svc_client_slot *slot=&block->slots[(tid/MD_SVC_CLIENT_BUCKETS+j)%MD_SVC_CLIENT_BLOCK];
-            if (__atomic_load_n(&slot->tid,__ATOMIC_ACQUIRE)==tid) return &slot->client;
-        }
+    for (;block;block=(void *)block->next) {
+        client=md_svc_client_in_block(block,tid,claim);
+        if (client) return client;
+    }
     return NULL;
 }
 extern unsigned char __start_md_svc_payload[],__stop_md_svc_payload[];

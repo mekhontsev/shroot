@@ -48,8 +48,9 @@ int test_native_metadata_guest(const char *directory) {
     for (unsigned i=0;i<2;++i) {
         struct md_statx x={0}; unsigned mask=STATX_ALL|(i ? STATX_MNT_ID : 0);
         int r=syscall(SYS_statx,fd,"",AT_EMPTY_PATH,mask,&x);
-        printf("memfd statx mask=%x result=%d errno=%d returned=%x mount=%llu\n",mask,r,errno,x.stx_mask,(unsigned long long)x.stx_mnt_id);
-        fflush(stdout); assert(!r && x.stx_size==6 && x.stx_ino==st.st_ino);
+        printf("memfd statx mask=%x result=%d errno=%d returned=%x mount=%llu\n",mask,r,r<0 ? errno : 0,x.stx_mask,(unsigned long long)x.stx_mnt_id);
+        fflush(stdout); assert(!r && (x.stx_mask&(STATX_SIZE|STATX_INO))==(STATX_SIZE|STATX_INO));
+        assert(x.stx_size==6 && x.stx_ino==st.st_ino);
     }
     close(fd);
     int pipefd[2]; assert(!pipe2(pipefd,O_CLOEXEC));

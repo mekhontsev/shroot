@@ -65,10 +65,10 @@ long md_epoll_call(long nr,const unsigned long *a) {
             f->admission.number ? &f->admission : NULL};
         result=md_descriptor_capture_inputs(result,&f->capture,&fd,1,&p);
     }
-    while (result==MD_EPOLL_LOAN || result==MD_EPOLL_PARK || result==MD_EPOLL_COPY) {
+    while (result==MD_EPOLL_LOAN || result==MD_EPOLL_PARK || result==MD_EPOLL_COPY || result==MD_EPOLL_FINAL_COPY) {
         int loan=result==MD_EPOLL_LOAN;
         int park=result==MD_EPOLL_PARK;
-        int copying=result==MD_EPOLL_COPY;
+        int copying=result==MD_EPOLL_COPY || result==MD_EPOLL_FINAL_COPY;
         long copied=0;
         if (loan) {
             long raw=accept_loan(f);
@@ -76,9 +76,17 @@ long md_epoll_call(long nr,const unsigned long *a) {
         }
         if (copying) {
             size_t size=(size_t)f->copy_count*sizeof(*f->events);
-            void *output=(void *)(a[1]+(size_t)f->copy_offset*sizeof(*f->events));
-            copied=f->copy_read ? md_read_memory(f->task_events,output,size)
-                : md_write_memory(output,f->events,size);
+            struct epoll_event *output=(void *)(a[1]+(size_t)f->copy_offset*sizeof(*f->events));
+            if (f->copy_read) copied=md_read_memory(f->task_events,output,size);
+            else {
+                while (copied<f->copy_count && !md_write_memory(output+copied,f->events+copied,sizeof(*output)))
+                    ++copied;
+                if (!copied) copied=-EFAULT;
+                if (result==MD_EPOLL_FINAL_COPY) {
+                    result=copied>0 ? f->copy_offset+copied : f->copy_offset ? f->copy_offset : copied;
+                    break;
+                }
+            }
         }
         if (park) parked=f->park;
         struct md_adapter_input reply=md_guest_buffer_start(MD_BUFFER_READINESS_WAIT,
@@ -86,11 +94,7 @@ long md_epoll_call(long nr,const unsigned long *a) {
         result=reply.value;
         f=reply.buffer;
     }
-    if (result==MD_EPOLL_DONE) result=f->result;
-    if (result>0 && result!=MD_EPOLL_NATIVE && nr!=SYS_epoll_ctl) {
-        if (result>f->capacity) result=-EPROTO;
-        else if (!f->native_output
-                && md_write_memory((void *)a[1],f->events,(size_t)result*sizeof(*f->events))) result=-EFAULT;
-    }
+    if (result>=MD_EPOLL_DONE && result<=MD_EPOLL_DONE+MD_EPOLL_EVENTS) result-=MD_EPOLL_DONE;
+    if (result>0 && result!=MD_EPOLL_NATIVE && nr!=SYS_epoll_ctl && result>(int)a[2]) result=-EPROTO;
     return md_adapter_buffer_finish(0,result==MD_EPOLL_NATIVE ? MD_CALL_NATIVE : result);
 }

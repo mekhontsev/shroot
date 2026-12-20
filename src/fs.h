@@ -14,7 +14,11 @@ struct md_fs {
 static inline int md_fs_host_path(const struct md_fs *fs, const char *path) {
     return !fs->managed_paths && md_host_path(path);
 }
-enum md_path_follow { MD_PATH_NOFOLLOW, MD_PATH_FOLLOW, MD_PATH_ENTRY };
+enum md_path_mode {
+    MD_PATH_NOFOLLOW, MD_PATH_FOLLOW, MD_PATH_ENTRY,
+    /* Permit a leaf relative to the original dirfd, for *at calls only. */
+    MD_PATH_AT = 4
+};
 int md_fs_guest(const struct md_fs *, const char *, char *);
 int md_fs_resolve(const struct md_fs *, int, const char *, int, char *);
 #endif

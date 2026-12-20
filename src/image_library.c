@@ -3,6 +3,7 @@
 #include "install_source.h"
 #include "image_library.h"
 #include "image_io.h"
+#include "file_write.h"
 #include "image_json.h"
 #include "image_import.h"
 #include "image_registry.h"
@@ -224,7 +225,7 @@ static int publish(struct md_library *lib,const struct md_environment *item) {
         struct stat identity;
         if (fstat(fd,&identity)) r=md_image_finish_file(fd,-errno);
         else {
-            r=md_image_finish_file(fd,md_image_write(fd,json,strlen(json)));
+            r=md_image_finish_file(fd,md_file_write_all(fd,json,strlen(json)));
             r=md_publish_closed_file(lib->names,stage,&identity,lib->names,name,r);
         }
     }

@@ -1,8 +1,10 @@
 """Shared command transport preserves executor selection and test evidence."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import io
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -18,8 +20,14 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
     from kernel_profile import KernelProfile
     from k3s_fixture import prepare_node_state
     from test_oci_services import Server, Suite
+    import test_cooperative_libc
+    from build_svc_glibc import stock_inputs
+    import build_prepared
     from test_debugger_runtime import outcome
     from test_ipc_credentials_runtime import custody_cases
+    from browser import run as browser_run
+    import test_native_reads_runtime
+    import test_resources
     from list_unittests import cases as unittest_cases
     import test_nested_runtime
     import test_bundle
@@ -29,6 +37,56 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
 
 
 class GuestFixtureTest(unittest.TestCase):
+    def test_disabled_python_checks_fail_before_qualification(self):
+        for check in ('from audit_bundle import verify_checksum',
+                      'from fixture_executor import FixtureExecutor; FixtureExecutor.connect(None, "local")'):
+            with self.subTest(check=check):
+                result = subprocess.run([sys.executable, '-O', '-c', check], cwd=lab,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('require Python assertions', result.stderr)
+
+    def test_prepared_guest_only_receives_outputs_of_this_build(self):
+        def compile_fixtures(*args):
+            for name in ('md-fixture.so', 'md-sandbox-fixture'):
+                path = Path(args[-1]) / name
+                path.write_bytes(b'current')
+                path.chmod(0o700)
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            root = work / 'guest'
+            for name in ('usr/lib', 'usr/bin'):
+                (root / name).mkdir(parents=True)
+            for name in ('md-stale-fixture', 'md-sandbox-guest-fixture'):
+                (work / name).write_bytes(b'old')
+            with patch.object(build_prepared, 'run', side_effect=compile_fixtures):
+                build_prepared.install_libc_fixtures(work / 'sdk', work, root)
+            self.assertEqual(list((root / 'usr/bin').iterdir()), [root / 'usr/bin/md-sandbox-fixture'])
+            for name in ('usr/bin/md-sandbox-fixture', 'usr/lib/md-fixture.so'):
+                self.assertEqual((root / name).read_bytes(), b'current')
+                self.assertEqual((root / name).stat().st_mode & 0o777, 0o755)
+            self.assertEqual((work / 'md-sandbox-guest-fixture').read_bytes(), b'current')
+            self.assertEqual((work / 'md-stale-fixture').read_bytes(), b'old')
+
+    def test_stock_sdk_uses_the_library_behind_the_soname(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'sdk'
+            lib = root / 'usr/lib/aarch64-linux-gnu'
+            lib.mkdir(parents=True)
+            for name in ('crt1.o', 'crti.o', 'crtn.o', 'Scrt1.o', 'libc.a', 'libc_nonshared.a',
+                         'libc.so.6', 'ld-linux-aarch64.so.1', 'libgcc_s.so.1.0'):
+                (lib / name).touch()
+            alias = lib / 'libgcc_s.so.1'
+            alias.symlink_to('libgcc_s.so.1.0')
+            self.assertEqual(stock_inputs(root)[alias.name], lib / 'libgcc_s.so.1.0')
+            outside = Path(temporary) / 'host-library'
+            outside.touch()
+            alias.unlink()
+            alias.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, 'libgcc_s'):
+                stock_inputs(root)
+
     def test_android_vdso_is_virtual_but_unresolved_libraries_are_errors(self):
         loader = Path('/system/bin/linker64')
         binary = Path('/system/bin/toybox')
@@ -90,6 +148,47 @@ class GuestFixtureTest(unittest.TestCase):
                          {name.split(':')[1] for name in names if name.startswith('syscall-signal:')})
         self.assertEqual({'install', 'wait-restart', 'getpid', 'getuid', 'openat', 'getpgid', 'sigmask', 'skip'},
                          {name.split(':')[1] for name in names if name.startswith('seccomp-trace:')})
+
+    def test_explicit_depth_launches_each_layer_without_changing_the_workload(self):
+        with patch.object(sys, 'argv', ['nested', '/build', '--case', 'waits', '--depth', '2',
+                  '--native-control']), patch('test_nested_runtime.archive_fixture') as archive, \
+                patch('test_nested_runtime.run_fixture', return_value=Mock(returncode=0)) as run, \
+                patch('builtins.print'):
+            test_nested_runtime.main()
+        calls = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(sum('create' in argv for argv in calls), 2)
+        self.assertIn('runtime/libshroot_guest_run.so', [path for _, path in archive.call_args.kwargs['binaries']])
+        self.assertEqual(sum('native-wait-cold' in argv and 'exec' not in argv for argv in calls), 3)
+        commands = [argv for argv in calls if 'exec' in argv and 'native-wait-fence' in argv
+                    and 'concurrent' in argv]
+        self.assertEqual(len(commands), 4)
+        modes = set()
+        for argv in commands:
+            self.assertEqual(argv.count('/runtime/libshroot_guest_run.so'), 1)
+            self.assertIn('/nested/level-1', argv)
+            outer, inner = [arg[-1] for arg in argv if arg.startswith('SHROOT_MACHINE_ENTRY=')]
+            modes.add((outer, inner))
+            self.assertEqual(argv[argv.index('/bin/mapping'):], [
+                '/bin/mapping', 'native-wait-fence', 'patched' if inner == '1' else 'original', 'concurrent'])
+        self.assertEqual(modes, {('0', '0'), ('0', '1'), ('1', '0'), ('1', '1')})
+
+    def test_lock_pair_runs_in_the_immediate_parent_of_the_tested_runtime(self):
+        runner = '/runtime/libshroot_guest_run.so'
+        for depth in (1, 2, 3):
+            with self.subTest(depth=depth), patch.object(sys, 'argv',
+                    ['nested', '/build', '--case', 'mappings', '--entry', '0', '--depth', str(depth)]), \
+                    patch('test_nested_runtime.archive_fixture'), patch('builtins.print'), \
+                    patch('test_nested_runtime.run_fixture', return_value=Mock(returncode=0)) as run:
+                test_nested_runtime.main()
+                commands = [call.args[0] for call in run.call_args_list]
+                pairs = [cmd for cmd in commands if 'shm-lock-launches' in cmd]
+                self.assertEqual(len(pairs), 1)
+                command = pairs[0]
+                index = command.index('shm-lock-launches')
+                self.assertEqual(command[:index].count(runner), max(depth - 2, 0))
+                self.assertEqual(command[index + 1], runner if depth > 1 else '/build/shroot')
+                self.assertEqual(command[-2:], ['--', '/bin/service'])
+                self.assertFalse(any(cmd[-1] in ('shm-lock-publish', 'shm-lock-consume') for cmd in commands))
 
     def test_prebuilt_bundle_relocation_does_not_install_or_modify_its_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -279,6 +378,89 @@ class GuestFixtureTest(unittest.TestCase):
                 suite.client.call.assert_not_called()
                 self.assertEqual(19, suite.report['commands'][0]['exitCode'])
 
+    def test_installed_server_uses_the_selected_shell_inside_timeout(self):
+        suite = self.suite()
+        suite.runner, suite.entry_options = 'shroot', ['--statistics']
+        suite.executor.fork.return_value = suite.executor
+        argv = suite.guest('/store dir', '--', '/bin/service', "a'b")
+        with patch.object(threading.Thread, 'start'):
+            server = Server(suite, argv, timeout=16)
+        command = shlex.split(server.command.splitlines()[-1])
+        self.assertEqual(['timeout', '16', '$TEST_SHELL', '-c'], command[:-1])
+        self.assertEqual(argv, shlex.split(command[-1]))
+
+    def test_browser_store_dispatch_precedes_optional_flags(self):
+        with tempfile.TemporaryDirectory() as output:
+            executor = self.suite().executor
+            executor.root, executor.state, executor.uid = '/fixture', {}, 2000
+            executor.closed, executor.evidence = True, {}
+            executor.download.side_effect = lambda source, target: target.write_text('done')
+            argv = ['run.py', '--installed', '--executor', 'shell', '--build', output,
+                    '--store', '/store dir', '--machine-entry', '--expect-output', 'done',
+                    '--', '/bin/browser', "a'b"]
+            with patch.object(browser_run.FixtureExecutor, 'connect', return_value=executor), \
+                    patch.object(sys, 'argv', argv), patch('builtins.print'):
+                self.assertEqual(0, browser_run.main())
+            command, = [call.args[0] for call in executor.execute.call_args_list if '--diagnostics' in call.args[0]]
+            launch = shlex.split(command)
+            self.assertEqual(['$TEST_SHELL', '-c'], launch[4:6])
+            runtime = shlex.split(launch[6])
+            self.assertEqual(['shroot', '--store', '/store dir'], runtime[:3])
+            self.assertEqual(['--', '/bin/browser', "a'b"], runtime[-3:])
+            self.assertIn('--statistics', runtime)
+
+    def test_installed_comparison_requires_two_runners_before_setup(self):
+        for module, operands in ((test_resources, []), (test_native_reads_runtime, ['/store', '--metadata'])):
+            for mode in ('local', 'app'):
+                argv = ['test', '/unused', *operands, '--compare-installed', '--executor', mode]
+                with self.subTest(test=module.__name__, mode=mode), patch.object(sys, 'argv', argv), \
+                        patch('fixture_executor.FixtureExecutor.connect', side_effect=AssertionError('started')), \
+                        patch.object(sys, 'stderr', new_callable=io.StringIO) as errors:
+                    with self.assertRaises(SystemExit) as failure:
+                        module.main()
+                    self.assertEqual(2, failure.exception.code)
+                    self.assertIn('--executor shell', errors.getvalue())
+
+    def test_native_only_does_not_stage_a_guest_or_reuse_a_session(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            for options in (dict(build=path), dict(session={}), dict(machine_entry=False)):
+                with self.subTest(options=options), self.assertRaises(ValueError):
+                    Suite(path, executor='local', native_only=True, **options)
+            with self.assertRaisesRegex(ValueError, 'require --build'):
+                Suite(path, executor='local')
+            suite = Suite(path, executor='local', native_only=True, kernel_profile='native')
+            try:
+                self.assertIsNone(suite.runner)
+                self.assertIsNone(suite.image)
+                self.assertEqual('native', suite.report['entryMode'])
+                self.assertFalse(suite.report['commands'])
+                suite.report['passed'] = True
+            finally:
+                suite.finish_scratch()
+
+    def test_staged_binary_must_match_before_chmod(self):
+        suite = self.suite(output='wrong  /fixture/test\n')
+        source = Path(__file__)
+        with self.assertRaisesRegex(AssertionError, 'wrong'):
+            suite.stage_binary(source, '/fixture/test')
+        suite.executor.upload.assert_called_once_with(source, '/fixture/test')
+        suite.executor.chmod.assert_not_called()
+
+    def test_pinned_input_rejected_before_upload(self):
+        suite = self.suite()
+        with self.assertRaisesRegex(ValueError, 'Unexpected SHA-256'):
+            suite.stage_file(Path(__file__), '/fixture/archive', expected='0' * 64)
+        suite.executor.upload.assert_not_called()
+
+    def test_local_copy_receipt_is_the_destination_digest(self):
+        suite = self.suite('local')
+        suite.executor.upload.return_value = {'sha256': 'wrong'}
+        with self.assertRaisesRegex(AssertionError, 'wrong'):
+            suite.stage_binary(Path(__file__), '/fixture/test')
+        suite.executor.execute.assert_not_called()
+        suite.executor.chmod.assert_not_called()
+
     def test_scratch_cleanup_never_targets_another_workspace(self):
         for mode in ('app', 'shell', 'local'):
             suite = self.suite(mode)
@@ -397,6 +579,27 @@ class GuestFixtureTest(unittest.TestCase):
             self.assertTrue(probe_native_capability(observe, report, '/fixture', 'example', timeout=timeout))
             observe.assert_called_once_with(['/fixture', '--probe-example'], quiet=True, timeout=timeout)
             self.assertEqual(report['nativeCapabilities'][0]['exitCode'], 0)
+
+    def test_libc_native_abi_is_required_unless_startup_itself_is_denied(self):
+        launch = ['env', 'MODE=1', '/loader', '--library-path', '/lib', '/stock', '/native']
+        check = test_cooperative_libc.native_libc_abi
+        suite = self.suite(output='PASS musl ABI: absent provider\n')
+        self.assertTrue(check(suite, launch, checks_only=True))
+        self.assertEqual(1, len(suite.report['commands']))
+        for abi, startup, checks_only in ((159, 0, True), (159, 159, False), (159, 139, True),
+                                         (134, 159, True), (0, 159, True)):
+            with self.subTest(abi=abi, startup=startup, checks_only=checks_only), patch('builtins.print'):
+                suite = self.suite()
+                suite.executor.execute.side_effect = [dict(exitCode=code, output='') for code in (abi, startup)]
+                with self.assertRaises(AssertionError):
+                    check(suite, launch, checks_only=checks_only)
+                self.assertEqual(2 if abi == 159 else 1, len(suite.report['commands']))
+        suite = self.suite(code=159)
+        with patch('builtins.print'):
+            self.assertFalse(check(suite, launch, checks_only=True))
+        self.assertFalse(suite.report['nativeCapabilities'][0]['available'])
+        self.assertIn(shlex.join(launch + ['abi']), suite.report['commands'][0]['command'])
+        self.assertIn(shlex.join(launch[:-1] + ['--probe-startup']), suite.report['commands'][1]['command'])
 
     def test_profile_keeps_raw_evidence_in_report(self):
         suite = self.suite()

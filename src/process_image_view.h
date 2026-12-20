@@ -4,8 +4,11 @@
 #include <sys/types.h>
 /* The supervisor authorizes identity/lifetime before taking a guest snapshot. */
 struct md_process_executable;
-/* Supervisor-owned anonymous executable; no descriptor remains in the guest. */
+/* Anonymous images borrow the loader FD. A direct-root image instead
+ * transfers its exact pin (or the native capture error) at entry. */
 struct md_process_executable *md_process_executable_new(int fd);
+struct md_process_executable *md_process_executable_take(int fd);
+int md_process_executable_pin(const struct md_process_executable *);
 struct md_process_executable *md_process_executable_retain(struct md_process_executable *);
 void md_process_executable_release(struct md_process_executable *);
 struct md_control_file md_process_executable_view(struct md_process_executable *);

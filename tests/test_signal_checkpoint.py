@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Native controls for the signal-transparent Shroot protocol."""
 import argparse
-import hashlib
 from pathlib import Path
 import re
 import statistics
@@ -24,24 +23,22 @@ def main():
     if args.copy_fault and args.mode != 'all':
         parser.error('--copy-fault cannot be combined with --mode')
     mode = 'copy-fault' if args.copy_fault else args.mode
-    suite = Suite(Path('build/signal-checkpoints') / mode, args.build.resolve(), executor=args.executor)
+    suite = Suite(Path('build/signal-checkpoints') / mode, executor=args.executor, native_only=True,
+                  external_watchdog=args.external_watchdog)
     try:
         suite.report['suiteMode'] = mode
         suite.report['kernel'] = suite.command(['uname', '-r'], quiet=True).strip()
         binary = suite.base + '/signal-checkpoint'
         source = args.build / 'libshroot_guest_test_signal_checkpoint.so'
-        with source.open('rb') as stream:
-            suite.report['fixtureSha256'] = hashlib.file_digest(stream, 'sha256').hexdigest()
-        suite.upload(source, binary)
-        suite.chmod('700', binary)
+        suite.report['fixtureSha256'] = suite.stage_binary(source, binary)
         native_skip = args.copy_fault or probe_native_capability(
-            suite.observe, suite.report, binary, 'syscall-skip', timeout=None if args.external_watchdog else 30)
+            suite.observe, suite.report, binary, 'syscall-skip')
         options = ['--copy-fault'] if args.copy_fault else [] if native_skip else ['--without-syscall-skip']
         if args.mode != 'all':
             options.append('--' + args.mode + '-only')
         with observe_suite_cpu(suite) as cpu:
             suite.report['cpu'] = cpu
-            output = suite.command([binary, *options], timeout=None if args.external_watchdog else 80)
+            output = suite.command([binary, *options], timeout=80)
         if args.copy_fault:
             assert f'PASS copy fault controls: uid={suite.executor.uid}' in output
             assert 'PASS kernel copy: 72 controls;' in output
@@ -104,10 +101,7 @@ def main():
         }
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(['rm', '-rf', suite.base])
-        finally:
-            suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

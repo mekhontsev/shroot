@@ -11,30 +11,34 @@ import hashlib
 import json
 import lzma
 from pathlib import Path
-import shutil
-import tempfile
+from image_fixture_io import copy_hashed, file_sha256, new_tree
 
 
 def write_layout(archives, destination):
-    destination.mkdir()
+    with new_tree(destination) as staging:
+        return build_layout(archives, staging)
+
+
+def build_layout(archives, destination):
     blobs = destination / 'blobs/sha256'
     blobs.mkdir(parents=True)
     media = 'application/vnd.oci.image.'
     layers, differences = [], []
     for archive in archives:
-        with tempfile.TemporaryDirectory(prefix='md-oci-layer-') as temporary:
-            compressed = archive
-            if archive.suffix == '.xz':
-                compressed = Path(temporary) / 'layer.tar.gz'
-                with lzma.open(archive, 'rb') as source, compressed.open('wb') as output:
-                    with gzip.GzipFile(filename='', mode='wb', fileobj=output, compresslevel=1, mtime=0) as target:
-                        shutil.copyfileobj(source, target, 1024 * 1024)
-            with compressed.open('rb') as stream:
-                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-            with gzip.open(compressed, 'rb') as stream:
+        # Both identities must describe the exact bytes being published.
+        staged = blobs / 'layer'
+        if archive.suffix == '.xz':
+            with lzma.open(archive, 'rb') as source, staged.open('wb') as output:
+                with gzip.GzipFile(filename='', mode='wb', fileobj=output, compresslevel=1, mtime=0) as target:
+                    diff, _ = copy_hashed(source, target)
+            digest = file_sha256(staged)
+            size = staged.stat().st_size
+        else:
+            with archive.open('rb') as source, staged.open('wb') as output:
+                digest, size = copy_hashed(source, output)
+            with gzip.open(staged, 'rb') as stream:
                 diff = hashlib.file_digest(stream, 'sha256').hexdigest()
-            size = compressed.stat().st_size
-            shutil.copyfile(compressed, blobs / digest)
+        staged.replace(blobs / digest)
         layers.append({'mediaType': media + 'layer.v1.tar+gzip',
                        'digest': 'sha256:' + digest, 'size': size})
         differences.append('sha256:' + diff)

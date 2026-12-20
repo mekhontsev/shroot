@@ -5,6 +5,7 @@
 #include <linux/openat2.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,7 +94,7 @@ static void proc_files(void) {
     assert(access(path,X_OK)<0 && errno==EACCES);
     assert(syscall(SYS_pwrite64,fd,(void *)1,5,0)<0 && errno==EFAULT); content(fd,"parent\n");
     struct iovec vec[]={{"joined",6},{"-name\n",6}};
-    assert(writev(fd,vec,2)==12); content(fd,"joined-name\n");
+    assert(syscall(SYS_writev,fd,vec,UINT64_C(0x100000002))==12); content(fd,"joined-name\n");
     assert(lseek(fd,0,SEEK_CUR)==12);
     assert(write(fd,"ignored",7)==7 && lseek(fd,0,SEEK_CUR)==12);
     content(fd,"joined-name\n");

@@ -981,7 +981,7 @@ static void provider_delegation(const char *base) {
     assert(!md_view_walk(&fs,selected.fd,origin,".",1,0,MD_VIEW_TASK_PATH,&child));
     md_view_location_close(&child); md_fs_anchor_release(origin);
     md_view_location_close(&selected);
-    assert(md_view_walk(&fs,lower,NULL,"sys/kernel",1,0,MD_VIEW_TASK_PATH,&selected)==-EREMOTE);
+    assert(md_view_walk(&fs,lower,NULL,"sys/kernel",1,0,MD_VIEW_TASK_PATH,&selected)==MD_FS_HOST_PATH);
     assert(!strcmp(delegated,"/proc/sys/kernel"));
     fs.store->boundary=NULL;
     md_provider_tree_release(tree); close(lower); close(parent);
@@ -1129,7 +1129,7 @@ static void devpts_open_plans(struct md_filesystem *fs) {
     struct md_fs_result result;
     /* A master allocates a new pair and must publish its membership. */
     md_fs_execute(fs,&q,&result,&output);
-    assert(result.error==-EXDEV && result.fd<0 && !origin);
+    assert(result.error==MD_OPEN_PLAN_DECLINED && result.fd<0 && !origin);
     struct md_fs_anchor *master=NULL;
     md_fs_execute(fs,&q,&result,&(struct md_fs_output){.origin=&master});
     assert(!result.error && result.fd>=0 && master);
@@ -1165,7 +1165,7 @@ static void devpts_open_plans(struct md_filesystem *fs) {
     md_identity_release(&other);
     q.flags|=O_APPEND;
     md_fs_execute(fs,&q,&result,&output);
-    assert(result.error==-EXDEV && !origin && result.fd<0);
+    assert(result.error==MD_OPEN_PLAN_DECLINED && !origin && result.fd<0);
     assert(!close(fd));
     md_fs_anchor_release(master);
     assert(md_test_open_fds()==before);

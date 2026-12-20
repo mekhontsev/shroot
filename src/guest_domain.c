@@ -310,6 +310,8 @@ int md_domain_native_call(long nr, const unsigned long a[6]) {
     MD_DOMAIN_KERNEL_CALLS(NATIVE_CASE)
     MD_DOMAIN_FD_CALLS(NATIVE_CASE)
 #undef NATIVE_CASE
+    /* Only unmanaged registrations reach the filesystem domain check. */
+    case SYS_set_robust_list:
     case SYS_lseek: case SYS_getdents64: case SYS_socketpair: case SYS_pipe2:
     case SYS_mmap: case SYS_munmap: case SYS_mremap: case SYS_mprotect:
     /* Keep the original wait stop for the guest-debugger adapter. Restricted

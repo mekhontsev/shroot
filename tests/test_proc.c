@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "test_fd_count.h"
-#include <dirent.h>
+#include "test_fd_custody.h"
+#include "test_directory_entries.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -102,6 +103,9 @@ int main(int argc, char **argv) {
     namespace = argc > 2 && !strcmp(argv[2], "namespace");
     CHECK(mkdir(argv[1], 0700) == 0 && chdir(argv[1]) == 0);
     unsigned before = md_test_open_fds();
+    struct custody_table table;
+    struct custody_transport channel = {.fd = -1};
+    if (namespace) custody_snapshot(&table);
     int fd = open("data", O_CREAT | O_EXCL | O_RDWR, 0600);
     CHECK(fd >= 0 && write(fd, "data", 4) == 4);
     char original[4096], path[4096], other[4096], text[4096];
@@ -121,6 +125,13 @@ int main(int argc, char **argv) {
         close(linked);
     }
     file_checks(fd, original, namespace ? 2 : 1);
+    if (namespace) {
+        /* Initial descriptor delivery may need one table-owned channel.
+         * No worker may allocate another or replace it in place. */
+        CHECK((unsigned)fd < sizeof(table.flags)/sizeof(*table.flags) && table.flags[fd] < 0);
+        table.flags[fd] = 0;
+        custody_check(&table, &channel, 1);
+    }
     alias(path, sizeof(path), 0, fd);
     CHECK(fchmod(fd, 0) == 0);
     CHECK(open(path, O_RDONLY) == -1 && errno == EACCES);
@@ -162,12 +173,8 @@ int main(int argc, char **argv) {
         alias(path, sizeof(path), i, dir);
         DIR *listing = opendir(path);
         CHECK(listing);
-        int saw_child = 0, saw_link = 0; struct dirent *entry;
-        while ((entry = readdir(listing))) {
-            saw_child |= !strcmp(entry->d_name, "child"); saw_link |= !strcmp(entry->d_name, "link");
-        }
-        closedir(listing);
-        CHECK(saw_child && saw_link);
+        CHECK(md_test_directory_exact(listing, (const char *[]){".", "..", "child", "link", NULL}));
+        CHECK(closedir(listing) == 0);
         strcat(path, "/link");
         CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
         text_link(path, "child");
@@ -255,7 +262,11 @@ int main(int argc, char **argv) {
     int status;
     /* EVENT_WAIT: exec child's exit; outer fixture timeout cancels failure. */
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
-    close(fd);
+    if (namespace) {
+        custody_check(&table, &channel, 0);
+        custody_release(&table, &channel);
+    }
+    CHECK(!close(fd));
     alias(path, sizeof(path), 0, fd);
     CHECK(open(path, O_RDONLY) == -1 && errno == ENOENT);
     CHECK(stat(path, &st) == -1 && errno == ENOENT);

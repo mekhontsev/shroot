@@ -15,6 +15,7 @@ struct metadata_restart {
 
 void completed_event_discard(struct thread *t);
 void buffer_admission_yield(struct thread *t);
+void delegate_begin(struct thread *t, const struct seccomp_notif *q);
 void notification_release(struct thread *t);
 int notification_unexecuted(const struct thread *t);
 int notification_entry_context(struct thread *t,const struct user_pt_regs *regs,

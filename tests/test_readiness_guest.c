@@ -638,7 +638,11 @@ static int race_mutator(void *opaque) {
     int slot=await_loan(c->ep,c->other,1);
     if (c->mode==0) assert(dup3(c->event,slot,O_CLOEXEC)==slot);
     if (c->mode==1) assert(!syscall(SYS_close_range,slot,slot,0));
-    if (c->mode==2) assert(dup3(c->other,c->ep,O_CLOEXEC)==c->ep);
+    if (c->mode==2 || c->mode==7) assert(dup3(c->other,c->ep,O_CLOEXEC)==c->ep);
+    /* A restarted wait must still sample its original queue after both
+     * the application descriptor and its temporary alias are displaced. */
+    if (c->mode==7) assert(!syscall(SYS_close_range,slot,slot,0));
+    if (c->mode==8) assert(close(slot)==-1 && errno==EBADF);
     if (c->mode==3) {
         pid_t child=fork(); assert(child>=0);
         if (!child) { assert(loan_slot(c->ep,c->other)<0); _exit(0); }
@@ -663,7 +667,7 @@ static int race_waiter(void *opaque) {
     assert(!"killed waiter returned"); return 0;
 }
 static void shared_races(int fd) {
-    for (int mode=0;mode<7;++mode) {
+    for (int mode=0;mode<9;++mode) {
         int ep=epoll_create1(EPOLL_CLOEXEC),event=eventfd(0,EFD_CLOEXEC),other=epoll_create1(EPOLL_CLOEXEC);
         int ready[2]; assert(ep>=0 && event>=0 && other>=0 && !pipe2(ready,O_CLOEXEC));
         struct epoll_event e={.events=0,.data.u64=42},out;
@@ -966,10 +970,60 @@ static void ready_rotation(const char *fifo) {
     assert(!close(writer) && !close(ep) && !sigprocmask(SIG_SETMASK,&previous,NULL));
     puts("PASS mixed epoll rotation: FIFO, eventfd, signalfd and alias with bounded output");
 }
+static void fault_delivery(const char *fifo,uint32_t policy,int host,int prefix,int affine) {
+    int reader=open(fifo,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+    int writer=open(fifo,O_WRONLY|O_NONBLOCK|O_CLOEXEC);
+    int second=host ? eventfd(1,EFD_NONBLOCK|EFD_CLOEXEC) : dup(reader);
+    int ep=epoll_create1(EPOLL_CLOEXEC);
+    assert(reader>=0 && writer>=0 && second>=0 && ep>=0);
+    sigset_t mask;
+    sigemptyset(&mask); sigaddset(&mask,SIGUSR1);
+    int signal_fd=affine ? signalfd(-1,&mask,SFD_NONBLOCK|SFD_CLOEXEC) : -1;
+    struct epoll_event event={.events=EPOLLIN|policy,.data.u64=3};
+    if (affine) assert(signal_fd>=0 && !epoll_ctl(ep,EPOLL_CTL_ADD,signal_fd,&event));
+    event.data.u64=1;
+    assert(!epoll_ctl(ep,EPOLL_CTL_ADD,reader,&event));
+    event.data.u64=2;
+    assert(!epoll_ctl(ep,EPOLL_CTL_ADD,second,&event));
+    if (!host || prefix) byte_write(writer);
+
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    char *area=mmap(NULL,page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(area!=MAP_FAILED && !mprotect(area+page,page,PROT_NONE));
+    struct epoll_event *bad=(void *)(area+page-prefix*sizeof(event));
+    int n=epoll_wait(ep,bad,2,0);
+    if (prefix) assert(n==1 && bad->events==EPOLLIN);
+    else assert(n==-1 && errno==EFAULT);
+    unsigned seen=prefix ? bad->data.u64 : 0;
+    if (prefix) assert(seen==1 || seen==2);
+    unsigned expected=host && !prefix ? 2 : 3;
+    while (seen!=expected) {
+        assert(epoll_wait(ep,&event,1,0)==1 && event.events==EPOLLIN);
+        assert((event.data.u64==1 || event.data.u64==2) && !(seen&event.data.u64));
+        seen|=event.data.u64;
+    }
+    n=epoll_wait(ep,&event,1,0);
+    if (n) fprintf(stderr,"epoll after fault: policy=%#x host=%d prefix=%d affine=%d n=%d data=%llu events=%#x\n",
+        policy,host,prefix,affine,n,(unsigned long long)event.data.u64,event.events);
+    assert(!n);
+    assert(!munmap(area,page*2));
+    assert(!close(ep) && !close(second) && !close(reader) && !close(writer));
+    if (affine) assert(!close(signal_fd));
+}
+static void copy_faults(const char *fifo) {
+    for (int affine=0;affine<=1;++affine)
+        for (int host=0;host<=1;++host)
+            for (int prefix=0;prefix<=1;++prefix) {
+                fault_delivery(fifo,EPOLLONESHOT,host,prefix,affine);
+                fault_delivery(fifo,EPOLLET,host,prefix,affine);
+            }
+    puts("PASS mixed epoll copy faults retain undelivered edges and one-shots");
+}
 static void exclusive_sources(void) {
     char path[96];
     snprintf(path,sizeof(path),"/tmp/md-exclusive-%ld",(long)getpid());
     assert(!mkfifo(path,0600));
+    copy_faults(path);
     int reader=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC),writer=-1;
     assert(reader>=0);
     int alias=dup(reader); assert(alias>=0);
@@ -1074,6 +1128,12 @@ static void pidfd_exit(void) {
     close(ep); puts("PASS mixed epoll: one-shot pidfd readiness publishes nonblocking child status");
 }
 int main(int argc,char **argv) {
+    if (argc==3 && !strcmp(argv[1],"--copy-faults")) {
+        assert(!mkfifo(argv[2],0600));
+        copy_faults(argv[2]);
+        assert(!unlink(argv[2]));
+        return 0;
+    }
     if (argc==2 && !strcmp(argv[1],"--wait-fence")) { wait_fence(); return 0; }
     setbuf(stdout,NULL);
     if (argc==2 && !strcmp(argv[1],"--pidfd-exit")) { pidfd_exit(); return 0; }
@@ -1095,6 +1155,12 @@ int main(int argc,char **argv) {
     if (argc==2 && !strcmp(argv[1],"--mixed")) { mixed(0,0); return 0; }
     if (argc==2 && !strcmp(argv[1],"--filtered")) { mixed(1,0); return 0; }
     if (argc==2 && !strcmp(argv[1],"--shared")) { mixed(0,1); return 0; }
+    if (argc==2 && !strcmp(argv[1],"--shared-races")) {
+        assert(!unshare(CLONE_NEWNS|CLONE_NEWUTS));
+        assert(!mount("proc","/proc","proc",0,NULL));
+        int fd=open("/proc/sys/kernel/hostname",O_RDONLY|O_CLOEXEC); assert(fd>=0);
+        shared_races(fd); close(fd); return 0;
+    }
     if (argc==2 && !strcmp(argv[1],"--shared-filtered")) { mixed(1,1); return 0; }
     if (argc==2 && !strcmp(argv[1],"--close-filtered")) { close_filtered(0); return 0; }
     if (argc==2 && !strcmp(argv[1],"--retire-filtered")) { close_filtered(1); return 0; }

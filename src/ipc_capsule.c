@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "ipc_capsule.h"
+#include "file_write.h"
 #include "ipc_scope.h"
 #include "private_tree.h"
 #include "fd_bundle.h"
@@ -24,7 +25,8 @@
 enum { MAGIC=0x4d444643, VERSION=4, KEY_BYTES=32,
     PORTABLE=0, LOCAL=1, PORTABLE_TYPED=2 };
 struct capsule {
-    uint32_t magic, version, metadata, kind;
+    uint32_t magic, version, metadata;
+    uint16_t kind, truncated;
     struct md_fd_message_route route;
     unsigned char tag[KEY_BYTES];
 };
@@ -33,44 +35,46 @@ struct md_ipc_capsules {
     struct md_fs_origin_imports *imports;
     unsigned char key[KEY_BYTES];
 };
+static int create_epoch_key(int dir,unsigned char *key) {
+    /* The gate has one writer. Discard only an unpublished predecessor. */
+    if (unlinkat(dir,"auth.pending",0) && errno!=ENOENT) return -errno;
+    int error=md_random_bytes(key,KEY_BYTES);
+    if (error) return error;
+    int fd=openat(dir,"auth.pending",O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (fd<0) return -errno;
+    struct stat identity;
+    if (fstat(fd,&identity)) {
+        error=-errno;
+        md_discard_open_file(dir,"auth.pending",fd);
+        return error;
+    }
+    error=md_file_write_close(fd,key,KEY_BYTES);
+    return md_publish_closed_file(dir,"auth.pending",&identity,dir,"auth",error);
+}
+static int load_epoch_key(int dir,unsigned char *key) {
+    int fd=openat(dir,"auth",O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) return errno==ENOENT ? create_epoch_key(dir,key) : -errno;
+    struct stat st;
+    int error=0;
+    if (fstat(fd,&st)) error=-errno;
+    else if (!S_ISREG(st.st_mode) || st.st_size!=KEY_BYTES || st.st_uid!=getuid()
+            || (st.st_mode&0077)) error=-EPROTO;
+    for (size_t used=0;!error && used<KEY_BYTES;) {
+        ssize_t n=read(fd,key+used,KEY_BYTES-used);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) error=n<0 ? -errno : -EIO;
+        else used+=(size_t)n;
+    }
+    close(fd);
+    return error;
+}
 static int epoch_key(const struct md_ipc_scope *scope, unsigned char *key) {
     int dir=openat(scope->root,"ipc",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if (dir<0) return -errno;
-    int gate=openat(dir,"gate",O_RDWR|O_CLOEXEC|O_NOFOLLOW), fd=-1, created=0;
-    int error=gate<0 ? -errno : 0;
+    int gate=openat(dir,"gate",O_RDWR|O_CLOEXEC|O_NOFOLLOW);
     /* EVENT_WAIT: the existing epoch metadata gate releases; interruption fails
      * admission. No IPC message or application table turn is held here. */
-    if (!error && flock(gate,LOCK_EX)) error=-errno;
-    if (!error) {
-        fd=openat(dir,"auth",O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
-        if (fd<0 && errno!=ENOENT) error=-errno;
-        else if (fd<0) {
-            /* The gate has one writer. A killed creator leaves at most this
-             * unpublished file; the next creator replaces it before admission. */
-            if (unlinkat(dir,"auth.pending",0) && errno!=ENOENT) error=-errno;
-            if (!error) {
-                fd=openat(dir,"auth.pending",O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
-                if (fd<0) error=-errno; else created=1;
-            }
-        }
-    }
-    if (!error && created) {
-        ssize_t n;
-        error=md_random_bytes(key,KEY_BYTES);
-        if (!error && (n=write(fd,key,KEY_BYTES))!=KEY_BYTES) error=n<0 ? -errno : -EIO;
-        if (!error && renameat(dir,"auth.pending",dir,"auth")) error=-errno;
-    } else if (!error) {
-        struct stat st;
-        if (fstat(fd,&st)) error=-errno;
-        else if (!S_ISREG(st.st_mode) || st.st_size!=KEY_BYTES || st.st_uid!=getuid()
-                || (st.st_mode&0077)) error=-EPROTO;
-        if (!error) {
-            ssize_t n=read(fd,key,KEY_BYTES);
-            if (n!=KEY_BYTES) error=n<0 ? -errno : -EIO;
-        }
-    }
-    if (error && created) md_discard_open_file(dir,"auth.pending",fd);
-    else if (fd>=0) close(fd);
+    int error=gate<0 || flock(gate,LOCK_EX) ? -errno : load_epoch_key(dir,key);
     if (gate>=0) close(gate);
     close(dir); return error;
 }
@@ -115,7 +119,8 @@ static unsigned direct_rights(const struct capsule *p) {
 }
 int md_ipc_capsules_publish(struct md_ipc_capsules *s, const struct md_ipc_binding *b,
         const char *launch, struct md_fd_message *message, const int *fds, unsigned count, int *out) {
-    if (!message || !fds || !count || count!=md_fd_message_count(message) || !out || *out>=0) return -EINVAL;
+    if (!message || !fds || (!count && !md_fd_message_truncated(message))
+            || count!=md_fd_message_count(message) || !out || *out>=0) return -EINVAL;
     int error=binding(s,b);
     int local=0, anonymous=0, anchored=0, published=0, lifetime[2]={-1,-1};
     struct md_fd_object *const *origins=md_fd_message_origins(message);
@@ -146,7 +151,7 @@ int md_ipc_capsules_publish(struct md_ipc_capsules *s, const struct md_ipc_bindi
     }
     int pair[2]={-1,-1}, rights[2]={-1,-1};
     struct md_fs_origin_parcel parcel={0};
-    struct capsule p={.magic=MAGIC,.version=VERSION};
+    struct capsule p={.magic=MAGIC,.version=VERSION,.truncated=md_fd_message_truncated(message)};
     if (!error && socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair)) error=-errno;
     if (!error) error=md_fd_message_bind(message,b,launch);
     if (!error) error=md_fd_message_issue(message,pair[1]);
@@ -208,15 +213,17 @@ static int verify(struct md_ipc_capsules *s, const struct md_ipc_binding *b,
     if (p->magic!=MAGIC || p->version!=VERSION || p->kind>PORTABLE_TYPED
             || (p->kind==LOCAL && p->metadata) || (p->kind==PORTABLE_TYPED && !p->metadata)
             || p->metadata>MD_FS_ORIGIN_MAX_RIGHTS || p->route.magic!=MD_FD_ROUTE_MAGIC
-            || p->route.version!=MD_FD_ROUTE_VERSION || !p->route.count
+            || p->route.version!=MD_FD_ROUTE_VERSION || p->truncated>1
+            || (!p->route.count && (!p->truncated || p->kind!=PORTABLE || p->metadata))
             || p->route.count>MD_FD_RECEIPT_MAX) return -EPROTO;
-    uint64_t cookie=0; socklen_t length=sizeof(cookie);
-    if (getsockopt(carrier,SOL_SOCKET,SO_COOKIE,&cookie,&length)) return -errno;
-    if (length!=sizeof(cookie) || !cookie || cookie!=p->route.cookie
+    uint64_t cookie;
+    int error=md_ipc_socket_cookie(carrier,&cookie);
+    if (error) return error;
+    if (cookie!=p->route.cookie
             || p->route.side!=b->connection.side
             || memcmp(p->route.link,b->connection.link,sizeof(p->route.link))) return -EXDEV;
     unsigned char tag[KEY_BYTES];
-    int error=authenticate(s,p,tag);
+    error=authenticate(s,p,tag);
     if (!error && mbedtls_ct_memcmp(tag,p->tag,sizeof(tag))) error=-EACCES;
     mbedtls_platform_zeroize(tag,sizeof(tag)); return error;
 }
@@ -234,9 +241,9 @@ int md_ipc_capsules_receive(struct md_ipc_capsules *s, const struct md_ipc_bindi
     struct capsule p={0}, observed={0};
     /* Inspect packet bytes and full length without receiving ancillary rights. */
     ssize_t n=recv(carrier,&p,sizeof(p),MSG_PEEK|MSG_DONTWAIT|MSG_TRUNC);
-    /* Named datagram endpoints also accept independent native senders. Only
-     * a recognized capsule enters authentication; arbitrary rights stay data. */
-    if (b->receive_only && ((n<0 && (errno==ENOTSOCK || errno==EAGAIN || errno==EINVAL))
+    /* Readiness may describe a queued accept rather than a packet. Only
+     * named datagrams allow ordinary rights alongside private carriers. */
+    if (b->receive_only && ((n<0 && (errno==ENOTSOCK || errno==EAGAIN || errno==EINVAL || errno==ENOTCONN))
             || (n>=0 && (n<(ssize_t)sizeof(p.magic) || p.magic!=MAGIC)))) return -ENODATA;
     if (n<0) return -errno;
     if (n!=sizeof(p)) return -EPROTO;
@@ -264,10 +271,10 @@ int md_ipc_capsules_receive(struct md_ipc_capsules *s, const struct md_ipc_bindi
         if (!error) parcel.count=p.metadata;
     }
     if (!error && p.metadata && !s->imports) error=md_fs_origin_imports_new(b->scope->root,&s->imports);
-    if (!error) error=md_received_fds_reserve(&received,p.route.count);
+    if (!error) error=md_received_fds_reserve(&received,p.route.count ? p.route.count : 1);
     if (!error) {
         error=take_vector(rights,p.route.count,received->fds,direct);
-        if (!error) received->count=p.route.count;
+        if (!error) { received->count=p.route.count; received->truncated=p.truncated; }
     }
     if (!error && p.kind==PORTABLE && p.metadata)
         error=md_fs_origin_import(s->imports,&p.route,&parcel,received,&vector);

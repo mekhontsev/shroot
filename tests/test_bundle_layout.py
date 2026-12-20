@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import runpy
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -22,9 +24,9 @@ NEEDED = '  0x000001 (NEEDED) Shared library: [libc.so]\n'
 
 
 class ElfLayout(unittest.TestCase):
-    def audit(self, details, dynamic=False, system='Android'):
+    def audit(self, details, dynamic=False, system='Android', *, executable=False):
         with patch('bundle_layout.elf_details', return_value=details):
-            return audit_elf(Path('fixture'), 'readelf', dynamic=dynamic, system=system)
+            return audit_elf(Path('fixture'), 'readelf', dynamic=dynamic, executable=executable, system=system)
 
     def test_static_and_dynamic(self):
         self.assertEqual(self.audit(ELF), [])
@@ -49,6 +51,15 @@ class ElfLayout(unittest.TestCase):
             with self.subTest(details=details, dynamic=dynamic), self.assertRaises(AssertionError):
                 self.audit(details, dynamic)
 
+    def test_dynamic_dependencies_must_exist_on_target_platform(self):
+        for soname in ('libc.so.6', 'libc.musl-aarch64.so.1', 'libpthread.so.0',
+                       'libgcc_s.so.1', 'ld-linux-aarch64.so.1'):
+            details = ELF + NEEDED.replace('libc.so', soname)
+            with self.subTest(soname=soname):
+                self.assertEqual(self.audit(details, True, 'Linux'), [soname])
+                with self.assertRaises(AssertionError):
+                    self.audit(details, True, 'Android')
+
     def test_reject_build_machine_library_paths(self):
         for tag in ('RPATH', 'RUNPATH'):
             with self.subTest(tag=tag), self.assertRaises(AssertionError):
@@ -60,11 +71,18 @@ class ElfLayout(unittest.TestCase):
                                     ('Linux', '/lib/ld-musl-aarch64.so.1')):
             details = ELF + NEEDED + f'  [Requesting program interpreter: {interpreter}]\n'
             with self.subTest(system=system, interpreter=interpreter):
-                self.audit(details, True, system)
+                self.audit(details, True, system, executable=True)
                 with self.assertRaises(AssertionError):
-                    self.audit(details, False, system)
+                    self.audit(details, False, system, executable=True)
                 with self.assertRaises(AssertionError):
-                    self.audit(details, True, 'Linux' if system == 'Android' else 'Android')
+                    self.audit(details, True, 'Linux' if system == 'Android' else 'Android', executable=True)
+
+    def test_dynamic_executable_and_library_have_different_interpreter_requirements(self):
+        with self.assertRaises(AssertionError):
+            self.audit(ELF + NEEDED, dynamic=True, executable=True)
+        with self.assertRaises(AssertionError):
+            self.audit(ELF + NEEDED + '  [Requesting program interpreter: /system/bin/linker64]\n',
+                       dynamic=True, executable=False)
 
 
 class BundleLayout(unittest.TestCase):
@@ -78,7 +96,9 @@ class BundleLayout(unittest.TestCase):
                              architecture='aarch64', testHooks=False,
                              helpers={role: f'libshroot_guest_{role}.so' for role in HELPERS})
         paths = ['bin/shroot', 'lib/libshroot.so', 'include/shroot.h', 'lib/libshroot.a',
-                 'lib/cmake/Shroot/ShrootConfig.cmake', 'share/doc/shroot/LICENSE']
+                 'share/doc/shroot/LICENSE']
+        paths += [f'lib/cmake/Shroot/{name}.cmake' for name in
+                  ('ShrootConfig', 'ShrootConfigVersion', 'ShrootTargets', 'ShrootTargets-release')]
         paths += [f'libexec/shroot/{name}' for name in self.metadata['helpers'].values()]
         paths += [f'share/doc/shroot/licenses/{name}.txt'
                   for name in ('sqlite', 'curl', 'mbedtls', 'lwip', 'zlib', 'zstd', 'xz', 'libarchive')]
@@ -86,6 +106,8 @@ class BundleLayout(unittest.TestCase):
             path = self.prefix / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
+            if name.startswith(('bin/', 'libexec/')):
+                path.chmod(0o755)
         elf = patch('bundle_layout.audit_elf', return_value=[])
         self.elf = elf.start()
         self.addCleanup(elf.stop)
@@ -131,6 +153,29 @@ class BundleLayout(unittest.TestCase):
                 self.metadata['helpers']['image'] = name
                 self.audit()
 
+    def test_helper_names_match_the_ones_clients_execute(self):
+        original = self.runtime / self.metadata['helpers']['run']
+        original.rename(self.runtime / 'renamed.so')
+        self.metadata['helpers']['run'] = 'renamed.so'
+        with self.assertRaises(AssertionError):
+            self.audit()
+
+    def test_require_installed_cmake_package(self):
+        for path in sorted((self.prefix / 'lib/cmake/Shroot').glob('*.cmake')):
+            with self.subTest(path=path.name):
+                path.unlink()
+                with self.assertRaisesRegex(AssertionError, 'Shroot'):
+                    self.audit()
+                path.touch()
+
+    def test_executables_require_owner_execute_bit(self):
+        for path in [self.prefix / 'bin/shroot', self.runtime / self.metadata['helpers']['image']]:
+            with self.subTest(path=path):
+                path.chmod(0o655)
+                with self.assertRaisesRegex(AssertionError, 'Non-executable'):
+                    self.audit()
+                path.chmod(0o755)
+
     def test_reject_symlinked_runtime(self):
         path = self.runtime / self.metadata['helpers']['image']
         path.unlink()
@@ -145,12 +190,38 @@ class ArchiveLayout(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.archive = Path(temporary.name) / 'runtime.tar.gz'
 
-    def create(self, name='bundle/bin/shroot', mode=0o755, link=None):
+    def test_watch_archive_declares_parents_of_empty_directories(self):
+        root = self.archive.parent / 'source'
+        for name in ('usr/bin/gio', 'usr/bin/dbus-run-session', 'usr/bin/dbus-daemon',
+                     'usr/bin/dbus-send', 'bin/sh', 'lib/ld-linux-aarch64.so.1',
+                     'usr/share/dbus-1/session.conf'):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'fixture')
+        script = Path(__file__).with_name('prepare-watch-userspace.py')
+        with patch.object(sys, 'argv', [str(script), str(root), str(self.archive)]), \
+                patch('subprocess.check_output', return_value=b'[{"NeededLibraries":[]}]'), \
+                patch('builtins.print'):
+            runpy.run_path(str(script), run_name='__main__')
+        with tarfile.open(self.archive) as archive:
+            declared = {Path('.')}
+            for entry in archive:
+                path = Path(entry.name)
+                self.assertIn(path.parent, declared, entry.name)
+                if entry.isdir():
+                    self.assertNotIn(path, declared)
+                    self.assertEqual(entry.mode, 0o1777 if entry.name == 'tmp' else 0o755)
+                    declared.add(path)
+            self.assertIn(Path('etc/dbus-1/session.d'), declared)
+
+    def create(self, name='bundle/bin/shroot', mode=0o755, link=None, *, directory=False):
         with tarfile.open(self.archive, 'w:gz') as stream:
             info = tarfile.TarInfo(name)
             info.mode = mode
             if link:
                 info.type, info.linkname = tarfile.SYMTYPE, link
+            elif directory:
+                info.type = tarfile.DIRTYPE
             stream.addfile(info, io.BytesIO())
         self.digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
         Path(str(self.archive) + '.sha256').write_text(f'{self.digest}  {self.archive.name}\n')
@@ -191,6 +262,16 @@ class ArchiveLayout(unittest.TestCase):
         self.create(mode=0o644)
         with self.assertRaisesRegex(AssertionError, 'Non-executable'):
             audit_archive(self.archive, 'readelf')
+
+    def test_packaged_directory_is_accessible_to_other_users(self):
+        for mode in (0o755, 0o700, 0o750, 0o744, 0o777):
+            self.create('bundle/bin', mode=mode, directory=True)
+            with self.subTest(mode=oct(mode)), patch('audit_bundle.audit_bundle', return_value={}):
+                if mode == 0o755:
+                    audit_archive(self.archive, 'readelf')
+                else:
+                    with self.assertRaisesRegex(AssertionError, 'directory permissions'):
+                        audit_archive(self.archive, 'readelf')
 
 
 if __name__ == '__main__':

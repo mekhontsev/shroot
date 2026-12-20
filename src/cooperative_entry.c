@@ -35,11 +35,10 @@ void md_cooperative_revoke(void) {
 void md_cooperative_init(void) {
     for (unsigned i=0;i<sizeof(offers);++i) {
         enum md_entry_route route=md_entry_route(i);
-        struct md_guest_execution call={.number=i};
         offers[i]=MD_ENTRY_ORDINARY
             |(route==MD_ENTRY_FD ? MD_ENTRY_CANCELLATION : 0)
             |(route==MD_ENTRY_MEMORY ? MD_ENTRY_NATIVE_MEMORY : 0)
-            |(md_execution_dispatch_context(&call)!=MD_CONTEXT_COUNT ? MD_ENTRY_ORIGINAL_CONTEXT : 0);
+            |(md_execution_dispatch_context(i)!=MD_CONTEXT_COUNT ? MD_ENTRY_ORIGINAL_CONTEXT : 0);
         strings[i]=(unsigned char)md_fs_syscall_strings(i);
     }
 }
@@ -814,7 +813,7 @@ static int control_request(unsigned kind,unsigned command,const uint64_t args[6]
     if (!tid) {
         tid=(long)__atomic_load_n(&state->sole_owner,__ATOMIC_ACQUIRE);
         if (!tid) tid=RAW0(gettid);
-        client=tid>0 ? md_svc_client_find(state,(uint64_t)tid) : NULL;
+        client=tid>0 ? md_svc_client_search(state,(uint64_t)tid,0) : NULL;
     }
     if (!client) return 0;
     uintptr_t control=__atomic_fetch_or(&client->opaque[MD_ENTRY_CLIENT_CONTROL],MD_ENTRY_CLIENT_BUSY,__ATOMIC_ACQUIRE);

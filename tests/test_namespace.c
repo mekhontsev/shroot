@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include <dirent.h>
+#include "test_directory_entries.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include "test_watch_record.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -15,7 +16,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-// ARM64 Linux ABI; bookworm's userspace headers predate fchmodat2.
+/* ARM64 Linux ABI for guest headers without fchmodat2. */
 #if defined(__aarch64__) && !defined(SYS_fchmodat2)
 #define SYS_fchmodat2 452
 #endif
@@ -35,7 +36,7 @@ static void *creator(void *argument) {
         return NULL;
     }
     *won = 1;
-    close(fd);
+    CHECK(close(fd) == 0);
     return NULL;
 }
 int main(int argc, char **argv) {
@@ -49,7 +50,7 @@ int main(int argc, char **argv) {
         CHECK(getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/tmp/ns-moved"));
         int created = open("child", O_CREAT | O_EXCL | O_WRONLY, 0777);
         CHECK(created >= 0 && fstat(created, &st) == 0 && (st.st_mode & 0777) == 0700);
-        close(created);
+        CHECK(close(created) == 0 && close(fd) == 0);
         puts("PASS namespace exec preserves cwd, real umask and open-unlinked FD");
         return 0;
     }
@@ -84,7 +85,7 @@ int main(int argc, char **argv) {
     int directory = open(".", O_RDONLY | O_DIRECTORY);
     CHECK(directory >= 0);
     CHECK(fsetxattr(directory, "system.posix_acl_default", "", 1, 0) == -1 && errno == EINVAL);
-    close(directory);
+    CHECK(close(directory) == 0);
     CHECK(openat(-1, "a", O_RDONLY) == -1 && errno == EBADF);
     CHECK(fstat(-1, &b) == -1 && errno == EBADF);
     CHECK(fstatat(-1, "", &b, AT_EMPTY_PATH) == -1 && errno == EBADF);
@@ -104,7 +105,7 @@ int main(int argc, char **argv) {
     CHECK(symlink("target", "pending") == 0);
     int created = open("pending", O_CREAT | O_RDWR, 0666);
     CHECK(created >= 0);
-    close(created);
+    CHECK(close(created) == 0);
     CHECK(lstat("pending", &b) == 0 && S_ISLNK(b.st_mode) && stat("target", &b) == 0);
     CHECK(open("pending", O_CREAT | O_EXCL | O_RDWR, 0600) == -1 && errno == EEXIST);
     created = open("zero", O_CREAT | O_EXCL | O_RDONLY, 0000);
@@ -112,7 +113,7 @@ int main(int argc, char **argv) {
     CHECK((fcntl(created, F_GETFL) & O_ACCMODE) == O_RDONLY && fstat(created, &b) == 0 &&
           (b.st_mode & 0777) == 0);
     CHECK(open("zero", O_RDONLY) == -1 && errno == EACCES);
-    close(created);
+    CHECK(close(created) == 0);
     pthread_t threads[8];
     int wins[8] = {0}, total = 0;
     for (unsigned i = 0; i < 8; ++i)
@@ -125,16 +126,11 @@ int main(int argc, char **argv) {
     CHECK(total == 1);
     DIR *dir = opendir(".");
     CHECK(dir);
-    unsigned count = 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir))) {
-        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, ".."))
-            ++count;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) rewinddir(dir);
+        CHECK(md_test_directory_exact(dir, (const char *[]){".", "..", "pending", "target", "zero", "race", NULL}));
     }
-    CHECK(count == 4);
-    rewinddir(dir);
-    CHECK(readdir(dir));
-    closedir(dir);
+    CHECK(closedir(dir) == 0);
     pid_t masks[2];
     for (unsigned i = 0; i < 2; ++i) {
         masks[i] = fork();
@@ -143,7 +139,7 @@ int main(int argc, char **argv) {
             umask(i ? 0077 : 0022);
             int f = open(i ? "mask-private" : "mask-public", O_CREAT | O_EXCL | O_WRONLY, 0666);
             CHECK(f >= 0 && fstat(f, &b) == 0 && (b.st_mode & 0777) == (i ? 0600 : 0644));
-            close(f);
+            CHECK(close(f) == 0);
             _exit(0);
         }
     }
@@ -166,28 +162,28 @@ int main(int argc, char **argv) {
     int status;
     /* EVENT_WAIT: actual exec'd child exit, bounded by the fixture runner. */
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    munmap(one, 4096);
-    munmap(two, 4096);
-    close(fd);
-    close(other);
+    CHECK(munmap(one, 4096) == 0 && munmap(two, 4096) == 0);
+    char alias[64];
+    snprintf(alias, sizeof(alias), "/proc/self/fd/%d", fd);
+    CHECK(symlink(alias, "held") == 0 && lstat("held", &b) == 0 && S_ISLNK(b.st_mode));
+    CHECK(stat("held", &b) == 0 && b.st_dev == a.st_dev && b.st_ino == a.st_ino && !b.st_nlink);
+    CHECK(close(fd) == 0 && stat("held", &b) == -1 && errno == ENOENT);
+    CHECK(fstat(other, &b) == 0 && b.st_ino == a.st_ino && !b.st_nlink);
+    CHECK(unlink("held") == 0 && close(other) == 0);
     CHECK(chmod("target", 0644) == 0 && stat("target", &b) == 0 && (b.st_mode & 0777) == 0644);
-    long mode_result = syscall(SYS_fchmodat2, AT_FDCWD, "target", 0600, 0);
-    if (mode_result == -1 && errno == ENOSYS) {
-        puts("LIMIT kernel fchmodat2 unavailable; legacy chmod checked");
-    } else {
-        CHECK(mode_result == 0 && stat("target", &b) == 0 && (b.st_mode & 0777) == 0600);
-        int mode_fd = open("target", O_PATH | O_CLOEXEC);
-        CHECK(mode_fd >= 0);
-        CHECK(syscall(SYS_fchmodat2, mode_fd, "", 0640, AT_EMPTY_PATH) == 0);
-        CHECK(fstat(mode_fd, &b) == 0 && (b.st_mode & 0777) == 0640);
-        CHECK(syscall(SYS_fchmodat2, AT_FDCWD, "target", 0600, 0x40000000) == -1 && errno == EINVAL);
-        CHECK(syscall(SYS_fchmodat2, AT_FDCWD, (void *)1, 0600, 0) == -1 && errno == EFAULT);
-        CHECK(symlink("target", "mode-link") == 0);
-        CHECK(syscall(SYS_fchmodat2, AT_FDCWD, "mode-link", 0600, AT_SYMLINK_NOFOLLOW) == -1 && errno == EOPNOTSUPP);
-        CHECK(stat("target", &b) == 0 && (b.st_mode & 0777) == 0640);
-        close(mode_fd);
-        puts("PASS namespace fchmodat2: path, O_PATH, flags, pointers and nofollow symlink");
-    }
+    CHECK(syscall(SYS_fchmodat2, AT_FDCWD, "target", 0600, 0) == 0);
+    CHECK(stat("target", &b) == 0 && (b.st_mode & 0777) == 0600);
+    int mode_fd = open("target", O_PATH | O_CLOEXEC);
+    CHECK(mode_fd >= 0);
+    CHECK(syscall(SYS_fchmodat2, mode_fd, "", 0640, AT_EMPTY_PATH) == 0);
+    CHECK(fstat(mode_fd, &b) == 0 && (b.st_mode & 0777) == 0640);
+    CHECK(syscall(SYS_fchmodat2, AT_FDCWD, "target", 0600, 0x40000000) == -1 && errno == EINVAL);
+    CHECK(syscall(SYS_fchmodat2, AT_FDCWD, (void *)1, 0600, 0) == -1 && errno == EFAULT);
+    CHECK(symlink("target", "mode-link") == 0);
+    CHECK(syscall(SYS_fchmodat2, AT_FDCWD, "mode-link", 0600, AT_SYMLINK_NOFOLLOW) == -1 && errno == EOPNOTSUPP);
+    CHECK(stat("target", &b) == 0 && (b.st_mode & 0777) == 0640);
+    CHECK(close(mode_fd) == 0);
+    puts("PASS namespace fchmodat2: path, O_PATH, flags, pointers and nofollow symlink");
     CHECK(truncate("target", 42) == 0 && stat("target", &b) == 0 && b.st_size == 42);
     struct timespec times[2] = {{1000000000, 123}, {1000000001, 456}};
     CHECK(utimensat(AT_FDCWD, "target", times, 0) == 0 && stat("target", &b) == 0 &&
@@ -198,16 +194,15 @@ int main(int argc, char **argv) {
     int watch = inotify_add_watch(notifications, ".", IN_CREATE);
     CHECK(watch > 0);
     created = open("notification-created", O_CREAT | O_EXCL | O_RDWR, 0600);
-    CHECK(created >= 0); close(created);
+    CHECK(created >= 0 && close(created) == 0);
     char events[256];
-    CHECK(read(notifications, events, sizeof(events)) > (ssize_t)sizeof(struct inotify_event));
-    const struct inotify_event *event = (const void *)events;
-    CHECK(event->wd == watch && event->mask == IN_CREATE && !strcmp(event->name, "notification-created"));
-    close(notifications);
+    ssize_t bytes = read(notifications, events, sizeof(events));
+    CHECK(md_test_watch_named(events, bytes, watch, IN_CREATE, "notification-created"));
+    CHECK(close(notifications) == 0);
     puts("PASS namespace syscalls: atomic open, hard links, stat/statx, mmap/flock, symlinks and directory "
          "cursors");
     puts("PASS namespace hard-link xattrs, descriptor access checks and malformed ACL rejection");
     puts("PASS namespace directory notifications through the guest syscall adapter");
-    puts("LIMIT cross-mount symlinks are not implemented");
+    puts("PASS namespace symlink into proc: retained unlinked inode and closed FD");
     return 0;
 }

@@ -78,7 +78,8 @@ static int valid(const struct md_fs_packet *q, size_t size, const struct md_fs_r
 }
 static int capture_result(const struct md_fs_result *result,struct md_fs_reply *out,struct md_fs_rights *output) {
     out->info=result->info; out->size=result->size; out->position=result->position;
-    out->host_path=result->host_path; out->proc_namespace=result->proc_namespace;
+    out->host_path=result->host_path; out->host_fd=result->host_fd;
+    out->proc_namespace=result->proc_namespace;
     out->open_completion=result->open_completion.kind;
     if (result->fd>=0) output->fd[output->count++]=result->fd;
     if (result->open_completion.kind==MD_OPEN_PIPE) output->fd[output->count++]=result->open_completion.control;
@@ -162,8 +163,7 @@ static int directory_progress(struct peer *peer) {
         struct md_fs_result result;
         md_fs_context_execute(&peer->context,&peer->directory,&result,&output);
         if (md_fs_continuation_pending(NULL,&peer->continuation,&result)) { peer->phase=DEFERRED; return 0; }
-        peer->reply.error=result.error; peer->reply.size=result.size; peer->reply.position=result.position;
-        peer->reply.host_path=result.host_path; peer->reply.proc_namespace=result.proc_namespace;
+        peer->reply.error=capture_result(&result,&peer->reply,&peer->output);
         peer->directory_reserved=output.directory_position && !result.error && !result.host_path;
         const struct md_fs_packet observed={.operation=peer->directory.operation};
         OBSERVE(MD_FS_AFTER_DISPATCH,&observed);
@@ -180,6 +180,7 @@ static void reply_finish(struct peer *peer) {
     if (reply->error) {
         md_fs_close_rights(&peer->output);
         reply->size=reply->host_path=reply->open_completion=0;
+        if (reply->error!=-EXDEV) reply->host_fd=0;
         reply->proc_namespace=0; reply->position=0;
     }
     reply->descriptors=peer->output.count;

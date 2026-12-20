@@ -50,6 +50,7 @@ int md_task_quiesce_terminal(struct md_task_quiesce *,pid_t,int,const struct rus
 /* Releases only synthetic stops. Deferred events remain owned until take. */
 int md_task_quiesce_release(struct md_task_quiesce *);
 pid_t md_task_quiesce_take(struct md_task_quiesce *, int *, struct rusage *);
-/* Transfer an initial/terminal stop as md_task_birth_stop or negative errno. */
+/* Transfer a private task's initial/terminal stop as md_task_birth_stop or
+ * negative errno. A group stop enters LISTEN and remains pending. */
 int md_task_quiesce_newborn(struct md_task_quiesce *, pid_t);
 #endif

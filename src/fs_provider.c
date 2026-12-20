@@ -81,12 +81,9 @@ int md_fs_provider_operation(struct md_filesystem *fs,struct md_mount_namespace 
     const struct md_identity *id=fs->store->identity;
     switch (q->operation) {
     case MD_FS_ACCESS: {
-        if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS) || q->mode&~7U) result=-EINVAL;
-        else if ((q->mode&W_OK) && md_view_readonly(mount)) result=-EROFS;
-        else {
-            struct md_identity actor=md_identity_access(id,!!(q->flags&MD_AT_EACCESS));
-            result=file.ops ? file.ops->access(file.context,&actor,q->mode) : md_file_permissions(&st,q->mode,&actor);
-        }
+        if (file.ops) result=md_fs_control_access(file,mount,id,q);
+        else if (q->flags&~(AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS)) result=-EINVAL;
+        else result=md_view_access_attributes(mount,&st,id,q);
         break;
     }
     case MD_FS_OPEN: case MD_FS_REOPEN: {

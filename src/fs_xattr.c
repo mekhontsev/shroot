@@ -100,7 +100,7 @@ static struct md_fs_request open_request(const struct md_fs_request *q) {
 static void planned(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *open,struct md_fs_anchor **origin,struct md_fs_result *out,
         const struct md_fs_output *output) {
-    if (open->error!=-EXDEV) { opened(fs,q,open,origin,out,output); return; }
+    if (open->error!=MD_OPEN_PLAN_DECLINED) { opened(fs,q,open,origin,out,output); return; }
     /* A declined native plan has no effect. Resolve the same operand through
      * its provider, preserving a possible asynchronous path walk. */
     struct md_fs_request request=open_request(q);

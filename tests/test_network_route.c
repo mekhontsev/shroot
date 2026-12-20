@@ -12,6 +12,8 @@
 #include "network_vxlan.h"
 #include "network_stack.h"
 #include "test_network_fixture.h"
+#include "test_fd_count.h"
+#include "test_fd_capacity.h"
 #include "guest_identity.h"
 #include "sysfs_view.h"
 #include <assert.h>
@@ -683,14 +685,11 @@ static void sysfs_no_directory_pins(int root) {
     struct stat net,classes;
     assert(!fstatat(root,"devices/virtual/net",&net,AT_SYMLINK_NOFOLLOW));
     assert(!fstatat(root,"class/net",&classes,AT_SYMLINK_NOFOLLOW));
-    DIR *fds=opendir("/proc/self/fd"); assert(fds);
-    for (;;) {
-        errno=0;
-        struct dirent *entry=readdir(fds);
-        if (!entry) { assert(!errno); break; }
-        if (entry->d_name[0]=='.') continue;
+    DIR *fds=opendir("/proc/thread-self/fd"); assert(fds);
+    for (int fd;(fd=md_test_fd_next(fds))>=0;) {
+        if (fd==dirfd(fds)) continue;
         struct stat st;
-        assert(!fstat(atoi(entry->d_name),&st));
+        assert(!fstat(fd,&st));
         assert(st.st_dev!=net.st_dev || st.st_ino!=net.st_ino);
         assert(st.st_dev!=classes.st_dev || st.st_ino!=classes.st_ino);
     }
@@ -699,20 +698,13 @@ static void sysfs_no_directory_pins(int root) {
 static void sysfs_refresh_budget(struct md_network_namespace *n,struct md_sysfs *view,unsigned index) {
     int root=md_sysfs_root(view);
     sysfs_no_directory_pins(root);
-    /* Fail first while acquiring the pair, then while staging a new veth.
-     * dup finds the lowest free slots even with gaps in the inherited table. */
-    struct rlimit saved;
-    assert(!getrlimit(RLIMIT_NOFILE,&saved));
-    int slots[2];
-    for (unsigned i=0;i<2;++i) { slots[i]=dup(root); assert(slots[i]>=0); }
-    for (unsigned i=0;i<2;++i) assert(!close(slots[i]));
-    struct rlimit limit=saved;
-    for (unsigned i=0;i<2;++i) {
-        limit.rlim_cur=(rlim_t)slots[i]+1;
-        assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    /* Fail first while acquiring the pair, then while staging a new veth. */
+    unsigned before=md_test_open_fds();
+    for (unsigned slots=1;slots<=2;++slots) {
+        struct md_test_fd_capacity capacity=md_test_fd_slots(slots);
         int error=md_sysfs_refresh(view);
-        assert(!setrlimit(RLIMIT_NOFILE,&saved));
-        assert(error==-EMFILE);
+        md_test_fd_restore(capacity);
+        assert(error==-EMFILE && md_test_open_fds()==before);
         sysfs_no_directory_pins(root);
     }
     assert(!md_sysfs_refresh(view));
@@ -721,7 +713,9 @@ static void sysfs_refresh_budget(struct md_network_namespace *n,struct md_sysfs 
     int fd=openat(root,"class/net/veth-guest/ifindex",O_PATH|O_CLOEXEC);
     assert(fd>=0);
     struct md_sysfs_node node;
-    limit.rlim_cur=0;
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    struct rlimit limit=saved; limit.rlim_cur=0;
     assert(!setrlimit(RLIMIT_NOFILE,&limit));
     int error=md_sysfs_node(view,fd,NULL,&node);
     assert(!setrlimit(RLIMIT_NOFILE,&saved));
@@ -1250,7 +1244,9 @@ void test_network_route(void) {
     struct rtattr *priority=attr(h,RTA_PRIORITY,&metric,sizeof(metric));
     assert(md_network_route(child,&root,h,h->nlmsg_len,91,0,NULL,rejected.bytes,sizeof(rejected),&refusal)==-EAGAIN);
     assert(!child->route_count);
-    assert(!ack(child,&root,h,NULL) && test_network_default(child,AF_INET)->metric==100);
+    assert(!ack(child,&root,h,NULL));
+    const struct md_network_route_entry *default_route=test_network_default(child,AF_INET);
+    assert(default_route && default_route->metric==100);
     struct packet dump_packet;
     struct nlmsghdr *dump_header=request(&dump_packet,RTM_GETROUTE,NLM_F_DUMP);
     dump_header->nlmsg_len=NLMSG_LENGTH(sizeof(struct rtmsg));
@@ -1334,7 +1330,9 @@ void test_network_route(void) {
     assert(md_network_route_find(child,md_ip_v4(htonl(0x01010101)),&selected_route) && selected_route.metric==99);
     h->nlmsg_type=RTM_DELROUTE;
     assert(!ack(child,&root,h,NULL) && child->route_count==1);
-    assert(ack(child,&root,h,NULL)==-ESRCH && test_network_default(child,AF_INET)->metric==100);
+    assert(ack(child,&root,h,NULL)==-ESRCH);
+    default_route=test_network_default(child,AF_INET);
+    assert(default_route && default_route->metric==100);
     memcpy(RTA_DATA(priority),&metric,4);
     assert(!ack(child,&root,h,NULL) && !child->route_count);
     h=request(&p,RTM_DELLINK,0);

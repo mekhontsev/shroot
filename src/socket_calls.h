@@ -4,8 +4,8 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 
-/* Address and identity metadata are adapted; payload and FD transport is native. */
 #include "syscall_catalog.h"
+/* No address to translate. Socket-specific routing is a separate decision. */
 static inline int md_socket_payload_native(long nr, unsigned long address) {
     return !address && (nr==SYS_sendto || nr==SYS_recvfrom);
 }
@@ -20,6 +20,7 @@ static inline int md_socket_wait_call(long nr, unsigned long arg2, unsigned long
 }
 long md_socket_invoke(long, const unsigned long *);
 long md_socket_send_batch(const struct md_fs *,const char *,const unsigned long *,int routed);
+void md_socket_address_order(int length_first);
 long md_socket_address_output(void *target,void *length_address,const void *data,socklen_t size);
 long md_socket_address_result(void *target,socklen_t capacity,void *length_address,const void *data,socklen_t size);
 long md_socket_call(const struct md_fs *, const char *, long, const unsigned long *,unsigned long);

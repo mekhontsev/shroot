@@ -485,6 +485,29 @@ void test_fs_control(const char *base) {
     assert(md_fs_control_operation(&fs,NULL,&mount,fd,&source,&q,&out,NULL) && out.error==-EINVAL);
     mount.policy.local|=MD_MOUNT_READONLY; q.flags=0; q.mode=W_OK;
     assert(md_fs_control_operation(&fs,NULL,&mount,fd,&source,&q,&out,NULL) && out.error==-EROFS);
+    /* A mount can deny a write by itself. Without an actor no DAC check
+     * or typed callback can authorize access, even with AT_EACCESS. */
+    assert(!store->identity);
+    for (unsigned i=0;i<2;++i) {
+        q.flags=i ? MD_AT_EACCESS : 0;
+        q.mode=R_OK;
+        out=(struct md_fs_result){.fd=-1};
+        assert(md_fs_control_operation(&fs,NULL,&mount,fd,&source,&q,&out,NULL) && out.error==-EINVAL);
+        assert(md_fs_control_access((struct md_control_file){&ops,&provider},&mount,NULL,&q)==-EINVAL);
+        q.mode=W_OK|8;
+        out=(struct md_fs_result){.fd=-1};
+        assert(md_fs_control_operation(&fs,NULL,&mount,fd,&source,&q,&out,NULL) && out.error==-EINVAL);
+    }
+    struct stat attr={.st_mode=S_IFREG|0600,.st_uid=123,.st_gid=456};
+    struct md_identity actor=md_identity_new(1000,1000);
+    q.mode=W_OK;
+    assert(md_view_access_attributes(&mount,&attr,&actor,&q)==-EACCES);
+    attr.st_uid=actor.uid.fs;
+    assert(md_view_access_attributes(&mount,&attr,&actor,&q)==-EROFS);
+    attr.st_mode=S_IFIFO|0600;
+    assert(!md_view_access_attributes(&mount,&attr,&actor,&q));
+    assert(md_view_access_attributes(&mount,&attr,NULL,&q)==-EINVAL);
+    md_identity_release(&actor);
     q.operation=MD_FS_OPEN; q.flags=O_RDWR;
     assert(md_fs_control_operation(&fs,NULL,&mount,fd,&source,&q,&out,NULL) && out.error==-EROFS);
     q.flags=O_CREAT|O_EXCL;

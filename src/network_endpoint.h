@@ -73,9 +73,14 @@ struct md_network_endpoint_info {
     unsigned state;
     struct md_inet_address local, peer;
 };
-/* An owned, namespace-scoped snapshot, sorted by native socket inode. */
-int md_network_endpoint_snapshot(struct md_network_namespace *,int,
-    struct md_network_endpoint_info **,size_t *);
+/* One owned allocation. Only the leading native_count entries have IP
+ * carriers whose counters can be looked up by inode in the host table. */
+struct md_network_endpoint_table {
+    struct md_network_endpoint_info *items;
+    size_t count,native_count;
+};
+int md_network_endpoint_snapshot(struct md_network_namespace *,unsigned family,int protocol,
+    struct md_network_endpoint_table *);
 struct md_network_filter;
 int md_network_endpoint_policy_update(struct md_network_namespace *,struct md_network_filter *);
 /* Called under the fabric lock before changing TCP namespace defaults. */

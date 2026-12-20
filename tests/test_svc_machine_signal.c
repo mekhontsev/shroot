@@ -20,6 +20,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include "test_seized_child.h"
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -129,8 +130,8 @@ static void retry_observation(pid_t pid) {
 static void run(unsigned selected,int timed) {
     mode=selected; shared->handled=0; word=0;
     expected_restart=(mode&(IGNORE|SUPPRESS)) || ((mode&RESTART) && !timed);
-    int gate[2],data[2]; assert(!pipe(gate) && !pipe(data));
-    pid_t pid=fork(); assert(pid>=0);
+    int data[2]; assert(!pipe(data));
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP,MD_TEST_TRACE_STOPPED);
     if (!pid) {
         stack_t stack={.ss_sp=alternate,.ss_size=sizeof(alternate)};
         assert(!sigaltstack(&stack,NULL));
@@ -159,7 +160,7 @@ static void run(unsigned selected,int timed) {
             assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
             assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
         }
-        char byte; assert(read(gate[0],&byte,1)==1);
+        char byte=0;
         if (!sigsetjmp(escape,1)) {
             struct timespec timeout={.tv_sec=30};
             long result=timed ? alias_call(SYS_futex,(long)&word,FUTEX_WAIT_PRIVATE,0,(long)&timeout)
@@ -171,9 +172,6 @@ static void run(unsigned selected,int timed) {
         assert(shared->handled==((mode&(IGNORE|SUPPRESS)) ? 0 : 1));
         _exit(0);
     }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP|PTRACE_O_EXITKILL)));
-    assert(!ptrace(PTRACE_INTERRUPT,pid,NULL,NULL)); stop(pid);
-    assert(write(gate[1],"x",1)==1);
     for (;;) {
         assert(!ptrace(PTRACE_SYSCALL,pid,NULL,NULL));
         int status=stop(pid); assert(WSTOPSIG(status)==(SIGTRAP|0x80));
@@ -221,7 +219,7 @@ static void run(unsigned selected,int timed) {
         assert(returned.pc==(uintptr_t)original_svc+4 && returned.regs[0]==1);
         assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
         assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
-        assert(!close(gate[0]) && !close(gate[1]) && !close(data[0]) && !close(data[1]));
+        assert(!close(data[0]) && !close(data[1]));
         return;
     }
     assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
@@ -261,17 +259,15 @@ static void run(unsigned selected,int timed) {
         assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
     }
     assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
-    assert(!close(gate[0]) && !close(gate[1]) && !close(data[0]) && !close(data[1]));
+    assert(!close(data[0]) && !close(data[1]));
 }
 static void interrupted_native_frame(void) {
     size_t size=2*MD_SVC_POOL_SIZE;
     void *allocation=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(allocation!=MAP_FAILED);
     uintptr_t frame=((uintptr_t)allocation+MD_SVC_POOL_SIZE-1)&~(uintptr_t)(MD_SVC_POOL_SIZE-1);
-    pid_t pid=fork(); assert(pid>=0);
-    if (!pid) { for (;;) pause(); }
-    assert(!ptrace(PTRACE_SEIZE,pid,NULL,(void *)PTRACE_O_EXITKILL) && !ptrace(PTRACE_INTERRUPT,pid,NULL,NULL));
-    assert((unsigned)stop(pid)>>16==PTRACE_EVENT_STOP);
+    pid_t pid=md_test_fork_seized(0,MD_TEST_TRACE_STOPPED);
+    if (!pid) _exit(1);
     struct md_svc_site site={.state=MD_SVC_PAUSED,
         .original=0xd4000001,.replacement=0x14000000,
         .direct={.frames=frame,.svc=(uintptr_t)original_svc,.gate=0x4000,.number=SYS_read}};

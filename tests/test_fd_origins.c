@@ -14,6 +14,7 @@
 #include "fd_delivery.h"
 #include "fd_receipt.h"
 #include "fd_channel.h"
+#include "fd_inbox.h"
 #include "fd_native_pin.h"
 #include "fd_view.h"
 #include "descriptor_inode.h"
@@ -224,6 +225,27 @@ static unsigned drain_closed(struct md_fd_closed *closed) {
         ++count;
     }
     return count;
+}
+static void *release_peer(void *files) {
+    md_fd_origins_release(files);
+    return NULL;
+}
+static void peer_exit_during_turn(void) {
+    struct md_fd_origins *files=md_fd_origins_new(); assert(files);
+    struct md_fd_origins *peer=md_fd_origins_fork(files,1); assert(peer==files);
+    struct md_fd_order turn={0};
+    assert(md_fd_order_begin(files,&turn,NULL)==1 && !md_fd_order_start(&turn));
+    assert(!md_fd_origins_exclusive(&turn));
+    /* Exit needs no table turn. The broker may see either count, but once
+     * exclusive it must stay so: a new sharer requires this very turn. */
+    pthread_t thread;
+    assert(!pthread_create(&thread,NULL,release_peer,peer));
+    int first=md_fd_origins_exclusive(&turn);
+    assert(md_fd_origins_exclusive(&turn)>=first);
+    assert(!pthread_join(thread,NULL));
+    assert(md_fd_origins_exclusive(&turn));
+    assert(!md_fd_order_complete(&turn));
+    md_fd_origins_release(files);
 }
 static void close_lifecycle(void) {
     static const struct md_fd_object_type type={.destroy=closing_destroy,.close=closing_close};
@@ -1263,14 +1285,9 @@ static void deliveries(struct md_fs_anchor *a, struct md_fs_anchor *b) {
         }
         assert(md_test_open_fds()==prepared_before);
     }
-    struct rlimit limit; assert(!getrlimit(RLIMIT_NOFILE,&limit));
-    int first_free=0;
-    while (fcntl(first_free,F_GETFD)>=0) ++first_free;
-    assert(errno==EBADF && (rlim_t)first_free<limit.rlim_cur);
-    struct rlimit exhausted=limit; exhausted.rlim_cur=(rlim_t)first_free;
-    assert(!setrlimit(RLIMIT_NOFILE,&exhausted));
+    struct md_test_fd_capacity exhausted=md_test_fd_slots(0);
     int error=md_fd_delivery_prepare(&delivery,files,origins,0,3,updates,numbers);
-    assert(!setrlimit(RLIMIT_NOFILE,&limit));
+    md_test_fd_restore(exhausted);
     assert(error==-EMFILE && !delivery.capacity && md_test_open_fds()==prepared_before);
     for (unsigned i=0;i<3;++i) {
         assert(!updates[i].table && !updates[i].entry);
@@ -1441,6 +1458,49 @@ static void capture_send(struct md_fd_channel *channel, uint64_t token, int fd, 
     for (unsigned i=0;i<count;++i) memcpy(CMSG_DATA(header)+i*sizeof(fd),&fd,sizeof(fd));
     assert(sendmsg(md_fd_channel_endpoint(channel),&message,MSG_NOSIGNAL)==sizeof(token));
 }
+static void capture_capacity(void) {
+    unsigned before=md_test_open_fds();
+    struct md_fd_channel *channel=NULL;
+    assert(!md_fd_channel_new(&channel));
+    struct md_fd_origins *files=md_fd_origins_new(); assert(files);
+    for (unsigned slots=0;slots<=2;++slots) {
+        int p[2]; assert(!pipe2(p,O_NONBLOCK|O_CLOEXEC));
+        struct md_received_fds *fds=NULL; assert(!md_received_fds_reserve(&fds,2));
+        struct md_fd_channel_capture lease={0},next={0};
+        assert(!md_fd_channel_capture_vector_begin(channel,getpid(),2,fds,MD_FD_CAPTURE_OUTGOING,&lease));
+        capture_send(channel,lease.request,p[1],2);
+        if (slots<2) assert(!md_fd_channel_capture_begin(channel,getpid(),1,&next));
+        if (slots==1) capture_send(channel,next.request,p[1],1);
+        assert(!close(p[1]));
+        struct md_test_fd_capacity limit=md_test_fd_slots(slots);
+        if (!slots) {
+            /* Draining another lease latches our failure without an FD.
+             * This is a receipt, not a cold lease eligible for migration. */
+            md_fd_channel_capture_cancel(&next);
+            int endpoint=md_fd_channel_endpoint(channel),confirmed=0;
+            struct md_fd_channel_gate gate={.listener=-1,.recipient=getpid(),.slot=endpoint,.inbox=MD_FD_CHANNEL_JOIN};
+            assert(md_fd_channel_admit_input(&channel,files,&endpoint,&confirmed,&gate,&lease)==-ESTALE);
+        }
+        int result=md_fd_channel_capture_vector_finish(&lease);
+        if (slots==1) {
+            struct md_fd_channel_input in={0};
+            assert(!md_fd_channel_capture_finish(&next,&in) && in.count==1);
+            assert(write(in.fd[0],"x",1)==1);
+            md_fd_channel_input_close(&in);
+            char byte; assert(read(p[0],&byte,1)==1 && byte=='x');
+        }
+        md_test_fd_restore(limit);
+        assert(!lease.channel && !fds->truncated);
+        if (slots<2) assert(result==-EMFILE && !fds->count);
+        else assert(!result && fds->count==2);
+        md_received_fds_release(fds);
+        char byte; assert(!read(p[0],&byte,1) && !close(p[0]));
+    }
+    md_fd_origins_release(files);
+    md_fd_channel_release(channel);
+    assert(md_test_open_fds()==before);
+    puts("PASS channel capacity: missing slots are not a stripped suffix, exact EOF and channel reuse");
+}
 static void channel_captures(void) {
     unsigned before=md_test_open_fds();
     struct md_fd_channel *channel=NULL,*other=NULL;
@@ -1527,9 +1587,10 @@ static void vector_custody(void) {
     for (unsigned count=1;count<=253;count+=252) for (int cancel=0;cancel<2;++cancel) {
         struct md_fd_channel *channel=NULL; assert(!md_fd_channel_new(&channel));
         int pipefd[2]; assert(!pipe2(pipefd,O_NONBLOCK|O_CLOEXEC));
-        int output[253];
+        struct md_received_fds *output=NULL;
+        assert(!md_received_fds_reserve(&output,count));
         struct md_fd_channel_capture capture={0};
-        assert(!md_fd_channel_capture_vector_begin(channel,getpid(),count,output,&capture));
+        assert(!md_fd_channel_capture_vector_begin(channel,getpid(),count,output,MD_FD_CAPTURE_EXACT,&capture));
         union { struct cmsghdr align; char bytes[CMSG_SPACE(253*sizeof(int))]; } control={0};
         struct iovec vector={&capture.request,sizeof(capture.request)};
         struct msghdr message={.msg_iov=&vector,.msg_iovlen=1,.msg_control=control.bytes,
@@ -1539,10 +1600,9 @@ static void vector_custody(void) {
         assert(sendmsg(md_fd_channel_endpoint(channel),&message,MSG_NOSIGNAL)==sizeof(uint64_t));
         assert(!close(pipefd[1]));
         if (cancel) md_fd_channel_capture_cancel(&capture);
-        else {
-            assert(!md_fd_channel_capture_vector_finish(&capture));
-            for (unsigned i=0;i<count;++i) assert(!close(output[i]));
-        }
+        else assert(!md_fd_channel_capture_vector_finish(&capture));
+        assert(output->count==(cancel ? 0 : count) && !output->truncated);
+        md_received_fds_release(output);
         char byte; assert(read(pipefd[0],&byte,1)==0);
         close(pipefd[0]); md_fd_channel_release(channel);
         assert(md_test_open_fds()==before);
@@ -1694,6 +1754,29 @@ static void received_custody(void) {
     assert(!close(pipes[0]) && md_test_open_fds()==before);
     puts("PASS received FD custody: immutable shared vector, allocation-free pins, owner cancellation and last-reader EOF");
 }
+static void received_export(void) {
+    unsigned before=md_test_open_fds();
+    int pipes[2],out[2]={-1,-1};
+    assert(!pipe2(pipes,O_CLOEXEC));
+    struct md_received_fds *sources=NULL;
+    for (unsigned i=0;i<2;++i) assert(!md_received_fds_append(&sources,pipes[i],NULL));
+    assert(md_received_fds_take_raw(sources,out,1)==-EPROTO);
+    sources->truncated=1;
+    assert(md_received_fds_take_raw(sources,out,2)==-EPROTO);
+    sources->truncated=0;
+    struct md_received_fds *pin=md_received_fds_retain(sources);
+    assert(md_received_fds_take_raw(sources,out,2)==-EBUSY);
+    md_received_fds_release(pin);
+    assert(out[0]==-1 && out[1]==-1 && sources->count==2);
+    allocation_budget=0;
+    assert(!md_received_fds_take_raw(sources,out,2) && !sources->count);
+    md_received_fds_release(sources);
+    allocation_budget=-1;
+    char byte;
+    assert(out[0]==pipes[0] && out[1]==pipes[1]);
+    assert(write(out[1],"!",1)==1 && read(out[0],&byte,1)==1 && byte=='!');
+    assert(!close(out[1]) && !close(out[0]) && md_test_open_fds()==before);
+}
 static void received_origins(struct md_fs_anchor *a, struct md_fs_anchor *b) {
     unsigned before=md_test_open_fds();
     struct md_received_fds *sources=NULL;
@@ -1710,6 +1793,8 @@ static void received_origins(struct md_fs_anchor *a, struct md_fs_anchor *b) {
     assert(md_received_fds_annotate(sources,origins,4)==-ENOMEM && !sources->origins);
     allocation_budget=1;
     assert(!md_received_fds_annotate(sources,origins,4) && !allocation_budget);
+    int raw[4]={-1,-1,-1,-1};
+    assert(md_received_fds_take_raw(sources,raw,4)==-EOPNOTSUPP && sources->count==4 && raw[0]==-1);
     allocation_budget=0;
     assert(md_received_fds_annotate(sources,unknown,4)==-EBUSY);
     assert(md_received_fds_reserve(&sources,4)==-EBUSY);
@@ -2105,14 +2190,11 @@ static void native_input_pin(void) {
     close(pipe_fds[0]);
     assert(!pipe2(pipe_fds,O_NONBLOCK|O_CLOEXEC));
     struct md_identity root=md_identity_new(0,0);
-    int spare=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(spare>=0);
-    struct rlimit saved; assert(!getrlimit(RLIMIT_NOFILE,&saved));
-    struct rlimit one=saved; one.rlim_cur=(rlim_t)spare+1;
-    assert(!setrlimit(RLIMIT_NOFILE,&one) && !close(spare));
+    struct md_test_fd_capacity one=md_test_fd_slots(1);
     struct md_fd_input inputs[2]={0};
     assert(!md_fd_input_capture(pipe_fds[1],&root,inputs,0));
     assert(!md_fd_input_capture(pipe_fds[0],&root,inputs,1));
-    assert(!setrlimit(RLIMIT_NOFILE,&saved));
+    md_test_fd_restore(one);
     pin=inputs[0].pin;
     assert(pin && md_descriptor_inode_is(pin));
     assert(inputs[1].pin==pin);
@@ -2419,24 +2501,28 @@ static void pending_flags(void) {
     assert(!a.table);
 }
 void test_fd_origins(void) {
+    unsigned before=md_test_open_fds();
     interrupted_range();
     pending_flags();
     native_input_pin();
     native_loans();
+    peer_exit_during_turn();
     close_lifecycle();
     extern void test_task_receive(int *);
     extern void test_epoll_owner(int *);
     test_epoll_owner(&allocation_budget);
     test_task_receive(&allocation_budget);
     received_custody();
+    received_export();
     message_worker();
     export_messages();
     infrastructure();
     channel_reconciliation();
     channel_captures();
+    capture_capacity();
     single_right_custody();
     vector_custody();
-    unsigned before=md_test_open_fds();
+    assert(md_test_open_fds()==before);
     struct md_mount_namespace *first=md_mount_namespace_new(), *second=md_mount_namespace_new();
     assert(first && second);
     struct md_fs_anchor *a=capture(first,open("/",O_PATH|O_CLOEXEC));

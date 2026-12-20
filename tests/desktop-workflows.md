@@ -467,19 +467,22 @@ with an enlarged soft stack limit (requiring a sufficient host hard limit).
 
 ```sh
 python tests/test_arguments.py --store DISPOSABLE_HOST_STORE \
-  --fixtures LIBC_FIXTURE_DIRECTORY [--build NATIVE_BUILD_DIRECTORY]
+  --fixtures LIBC_FIXTURE_DIRECTORY --build NATIVE_BUILD_DIRECTORY \
+  --executor local [--base | --machine-entry]
 ```
 
-The device workflow also checks initial/OCI launch vectors and coreutils cp/rm
-with 4096 operands, matching mkinitcpio's compressed-file move. That part needs
-bash and coreutils; it is not a complete kernel-image maintenance test. Omitting
-`--build` selects the installed runtime. `test_abi.py` includes the libc argument
-fixture without requiring those package tools.
+Both the native runner and image exec must deliver all 4096 distinct operands
+in order, including their bytes in proc. The mkinitcpio-style cp/rm check
+verifies every destination name and payload and an empty source directory.
+It needs bash and coreutils; it is not a complete kernel-image maintenance test.
+Local runs require `--build`. Use `--executor shell` without `--build` for the
+installed runner. `test_abi.py` includes the libc argument fixture without
+requiring those package tools.
 
 `build-libc-fixtures.sh glibc|musl SYSROOT OUTPUT` builds the same execution,
 thread/signal and IPC tests against the selected libc, without libc-specific
-runtime branches. The musl fixture uses the official Alpine 3.23 ARM64 minirootfs
-and its matching `musl-dev` headers/CRT. Prepare the distribution's ordinary
+runtime branches. For musl use an Alpine ARM64 minirootfs and its matching
+`musl-dev` headers/CRT. Prepare the distribution's ordinary
 dependencies and toolkit caches before importing the tree; the ELF loader does
 not install packages or create accounts. `fixtures/md-prepare-alpine` configures
 only disposable GUI-test data for the real shell identity. Fixtures require the
@@ -494,10 +497,15 @@ lifetimes, and optionally verifies name isolation from another store.
 These are not directory-inotify or abstract-socket isolation tests.
 
 `build-static-fixtures.sh glibc|musl SYSROOT OUTPUT` additionally builds static
-ET_EXEC and PIE programs at 64 KiB and 2 MiB alignment. The glibc sysroot requires
-its matching `libc6-dev` and GCC 14 static support libraries; musl requires its
-matching development archive and compiler builtins. `build.sh` also builds a
-freestanding raw-SVC ELF without libc or mapped program headers.
+ET_EXEC and PIE programs at 64 KiB and 2 MiB alignment, plus a freestanding
+raw-SVC ELF without libc or mapped program headers. The glibc sysroot needs
+its matching `libc6-dev` and ARM64 GCC startup objects and support archives;
+musl needs its development archive and ARM64 compiler builtins. The static
+libc fixtures check the requested guest UID:GID, auxiliary vector, ELF type
+and load alignment both at startup and after descriptor exec.
+The freestanding fixture compares the complete initial auxiliary vector on
+the stack with `/proc/self/auxv` before any loader can modify it. The libc
+check permits the loader to mask hardware capability bits, never to add them.
 
 ```sh
 python tests/test_abi.py BUILD \

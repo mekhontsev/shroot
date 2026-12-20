@@ -16,6 +16,8 @@
 #include <linux/mount.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 const char *md_fs_operation_name(unsigned operation) {
@@ -78,10 +80,8 @@ int md_fs_request_validate(const struct md_fs_request *q) {
                 && (q->operation==MD_FS_MKDIR || (q->operation==MD_FS_OPEN
                     && md_open_creates(q->flags))))) return -EINVAL;
     if (q->resolve && q->operation != MD_FS_OPEN) return -EINVAL;
-    if (q->value_size>MD_FS_VALUE_MAX || (q->value_size && !q->value)
-            || (q->value_size && q->operation!=MD_FS_XATTR && q->operation!=MD_FS_FXATTR && q->operation!=MD_FS_XATTR_OBJECT
-                && q->operation!=MD_FS_SETACL && q->operation!=MD_FS_MOUNT && q->operation!=MD_FS_OPEN_TREE
-                && q->operation!=MD_FS_FSCONFIG && q->operation!=MD_FS_BPF && q->operation!=MD_FS_LANDLOCK)) return -EINVAL;
+    if (q->value_size>MD_FS_VALUE_MAX
+            || (q->value_size && (!q->value || !md_fs_operation_value_input(q->operation)))) return -EINVAL;
     if (q->operation==MD_FS_LANDLOCK) {
         unsigned expected=q->mode==MD_LL_CREATE ? 0 : q->mode==MD_LL_ADD ? 3 : 1;
         return q->mode<MD_LL_CREATE || q->mode>MD_LL_RESTRICT || descriptors!=expected
@@ -175,8 +175,7 @@ int md_fs_request_validate(const struct md_fs_request *q) {
         return -EOPNOTSUPP;
     }
     if (q->operation==MD_FS_MOUNT) {
-        int pair=q->mode==MD_FS_MOUNT_BIND || q->mode==MD_FS_MOUNT_PIVOT || q->mode==MD_FS_MOUNT_MOVE
-            || q->mode==MD_FS_MOUNT_MOVE_FD;
+        int pair=md_fs_has_second_path(q);
         int fuse=q->mode==MD_FS_MOUNT_FUSE;
         if ((!*a && !(descriptors&1)) || q->mode<MD_FS_MOUNT_BIND || q->mode>MD_FS_MOUNT_BINFMT
                 || q->capacity || q->offset || q->value_size>(fuse ? MD_FUSE_MOUNT_MAX : PATH_MAX)
@@ -207,8 +206,14 @@ int md_fs_request_validate(const struct md_fs_request *q) {
     }
     if (q->operation==MD_FS_UMASK)
         return descriptors || *a || *b || q->flags || q->mode || q->capacity || q->offset ? -EINVAL : 0;
-    if (q->operation==MD_FS_SHM_CHANNEL)
-        return descriptors || *a || *b || q->flags || q->mode || q->capacity || q->offset ? -EINVAL : 0;
+    if (q->operation==MD_FS_SHM_CHANNEL) {
+        struct sockaddr_un address;
+        if (descriptors!=1 || *a || *b || q->flags || q->mode || q->capacity || q->offset
+                || q->value_size<=offsetof(struct sockaddr_un,sun_path)+1
+                || q->value_size>sizeof(address)) return -EINVAL;
+        memcpy(&address,q->value,q->value_size);
+        return address.sun_family==AF_UNIX && !address.sun_path[0] ? 0 : -EINVAL;
+    }
     if (q->operation==MD_FS_STATFS)
         return (descriptors&2) || (!*a && descriptors!=1) || *b || q->flags || q->mode || q->capacity || q->offset ? -EINVAL : 0;
     if (q->operation==MD_FS_WATCH_PATH)
@@ -284,7 +289,7 @@ int md_fs_request_validate(const struct md_fs_request *q) {
             || (q->flags&~MD_FS_SOCKET_PIN) || q->mode ? -EINVAL : 0;
     if (q->operation == MD_FS_SOCKET_NAME)
         return descriptors || !*a || *b || q->flags || q->mode ? -EINVAL : 0;
-    int binary = q->operation == MD_FS_LINK || q->operation == MD_FS_RENAME;
+    int binary=md_fs_has_second_path(q);
     int proc_leaf=q->operation==MD_FS_OPEN && (q->flags&(O_PATH|O_NOFOLLOW))==(O_PATH|O_NOFOLLOW);
     if ((!binary && !proc_leaf && (descriptors & 2))
             || (!binary && q->operation != MD_FS_SYMLINK && *b)

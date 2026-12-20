@@ -279,7 +279,9 @@ int main(void) {
     backing_reuse();
     struct md_interception_memory *parent = md_memory_new();
     assert(parent && !md_memory_stack_take(parent));
+    assert(md_memory_stack_add(parent,0)==-EINVAL);
     assert(!md_memory_stack_add(parent, 0x10000));
+    md_memory_stack_return(parent,0);
     struct md_interception_memory *thread = md_memory_fork(parent, 1);
     assert(thread == parent && !md_memory_stack_take(thread));
     assert(!md_memory_stack_add(thread, 0x20000));

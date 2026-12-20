@@ -94,14 +94,14 @@ static void result_handler(int number, siginfo_t *info, void *context) {
     cookie = info->si_errno;
     ((ucontext_t *)context)->uc_mcontext.regs[0] = 711;
 }
-#ifndef MD_GUEST_PROBE
-extern long md_policy_probe(long number);
-extern const char md_policy_probe_return[];
 static void install(void (*handler)(int, siginfo_t *, void *), int flags) {
     struct sigaction action = {.sa_sigaction = handler, .sa_flags = SA_SIGINFO | flags};
     sigemptyset(&action.sa_mask);
     CHECK(!sigaction(SIGSYS, &action, NULL));
 }
+#ifndef MD_GUEST_PROBE
+extern long md_policy_probe(long number);
+extern const char md_policy_probe_return[];
 static void trap_over_errno(void) {
     install(result_handler, 0);
     add_filter(SYS_getppid, SECCOMP_RET_TRAP | 42, 0);
@@ -133,6 +133,7 @@ static void notification_priority(void) {
     CHECK(!poll(&fd, 1, 0));
     close(listener);
 }
+#endif
 static unsigned char application_stack[65536] __attribute__((aligned(16)));
 static volatile sig_atomic_t runtime_calls, application_calls, user_signals;
 static void multiplex(int number, siginfo_t *info, void *context) {
@@ -159,8 +160,12 @@ static void cooperative_signals(void) {
     CHECK(syscall(SYS_getuid) == 722 && application_calls == 1 && runtime_calls == 1);
     CHECK(!raise(SIGSYS) && user_signals == 1);
     stack_t actual;
-    CHECK(!sigaltstack(NULL, &actual) && actual.ss_sp == stack.ss_sp && !(actual.ss_flags & SS_ONSTACK));
+    CHECK(!sigaltstack(NULL, &actual) && actual.ss_sp == stack.ss_sp
+        && actual.ss_size == stack.ss_size && !actual.ss_flags);
+    stack.ss_flags = SS_DISABLE;
+    CHECK(!sigaltstack(&stack, NULL));
 }
+#ifndef MD_GUEST_PROBE
 static void blocked_signal(void) {
     install(result_handler, SA_NODEFER);
     add_filter(SYS_getppid, SECCOMP_RET_TRAP | 42, 0);
@@ -291,26 +296,13 @@ static void filesystem_service(const char *executable, const char *store) {
     close(stop[1]); reap(server, 0);
 }
 #else
-static void guest_signals(void) {
-    struct sigaction action = {.sa_sigaction = result_handler, .sa_flags = SA_SIGINFO};
-    sigemptyset(&action.sa_mask);
-    errno = 0;
-    CHECK(sigaction(SIGSYS, &action, NULL) == 0);
-    unsigned char memory[32768]; stack_t stack = {.ss_sp = memory, .ss_size = sizeof(memory)};
-    errno = 0;
-    CHECK(sigaltstack(&stack, NULL) == 0);
-    stack.ss_flags = SS_DISABLE;
-    CHECK(sigaltstack(&stack, NULL) == 0);
-}
 static void guest_errno(void) {
     add_filter(SYS_openat, SECCOMP_RET_ERRNO | EACCES, 0);
     int fd = syscall(SYS_openat, AT_FDCWD, "/", O_RDONLY | O_DIRECTORY, 0);
     CHECK(fd == -1 && errno == EACCES);
 }
 static void guest_trap(void) {
-    struct sigaction action = {.sa_sigaction = result_handler, .sa_flags = SA_SIGINFO};
-    sigemptyset(&action.sa_mask);
-    CHECK(sigaction(SIGSYS, &action, NULL) == 0);
+    install(result_handler, 0);
     add_filter(SYS_openat, SECCOMP_RET_TRAP | 73, 0);
     int fd = syscall(SYS_openat, AT_FDCWD, "/", O_RDONLY | O_DIRECTORY, 0);
     CHECK(fd == 711 && cookie == 73);
@@ -340,7 +332,7 @@ int main(int argc, char **argv) {
     filesystem_service(argv[1], argv[2]);
 #else
     (void)argc; (void)argv;
-    run("production adapter preserves application SIGSYS and altstack", guest_signals, 0);
+    run("production adapter preserves application SIGSYS and altstack", cooperative_signals, 0);
     run("application ERRNO denies openat before runtime adaptation", guest_errno, 0);
     run("application TRAP reaches its own handler with the original cookie", guest_trap, 0);
     run("kernel KILL remains effective inside the production adapter", guest_kill, SIGSYS);

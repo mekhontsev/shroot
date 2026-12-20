@@ -95,6 +95,16 @@ static void descriptor_names(void) {
     assert(!strcmp(large,"/proc/thread-self/fd/2147483647/item"));
 }
 static void network_paths(void) {
+    const char *tables[]={"tcp","tcp6","udp","udp6","if_inet6","route","ipv6_route"};
+    _Static_assert(sizeof(tables)/sizeof(*tables)==MD_PROC_NET_ROUTE6-MD_PROC_NET_TCP+1,"network tables");
+    for (unsigned i=0;i<sizeof(tables)/sizeof(*tables);++i) {
+        char path[64];
+        snprintf(path,sizeof(path),"/proc/net/%s",tables[i]);
+        assert(md_proc_path(path).kind==MD_PROC_NET_TCP+i);
+        snprintf(path,sizeof(path),"/proc/self/net//./%s/tail",tables[i]);
+        struct md_proc_path p=md_proc_path_for(path,42,42);
+        assert(p.kind==MD_PROC_NET_TCP+i && p.tail && !strcmp(p.tail,"/tail"));
+    }
     unsigned seen[MD_NET_PARAMETER_COUNT]={0};
     for (const struct md_proc_net_branch *b=md_proc_net_branches;b->name;++b)
         for (int scoped=0;scoped<=1;++scoped) {

@@ -14,6 +14,7 @@
 #include "descriptor_parcel.h"
 #include "test_fd_count.h"
 #include "test_mount_fault.h"
+#include "test_close_fault.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -395,7 +396,15 @@ static void capsule_sender(int channel, const char *base, int unknown) {
     assert(!r.error); md_identity_release(&id);
     struct md_ipc_binding sender={0}; assert(!md_ipc_credentials_bind(authority,app[0],&sender));
     char pending[PATH_MAX]; path(pending,store,"ipc/auth.pending"); file(pending,"partial");
-    struct md_ipc_capsules *owner=NULL; assert(!md_ipc_capsules_new(&sender,&owner));
+    struct md_ipc_capsules *owner=NULL;
+    unsigned retained=md_test_open_fds();
+    md_test_close_writer=1;
+    assert(md_ipc_capsules_new(&sender,&owner)==-EIO && !owner && !md_test_close_writer);
+    char published[PATH_MAX]; path(published,store,"ipc/auth");
+    assert(access(published,F_OK)<0 && errno==ENOENT);
+    assert(access(pending,F_OK)<0 && errno==ENOENT);
+    assert(md_test_open_fds()==retained);
+    assert(!md_ipc_capsules_new(&sender,&owner));
     assert(access(pending,F_OK)<0 && errno==ENOENT);
     struct md_fs_anchor *entries[253]; int fds[253];
     int lifetime[2]; assert(!pipe2(lifetime,O_NONBLOCK|O_CLOEXEC)); int plain=lifetime[1];
@@ -785,14 +794,26 @@ static void capsule_rights_boundary(struct md_ipc_capsules *writer,const struct 
     struct md_fd_object *unknown[MD_FD_RECEIPT_MAX]={0};
     int data[MD_FD_RECEIPT_MAX];
     for (unsigned i=0;i<MD_FD_RECEIPT_MAX;++i) data[i]=ends[i%2];
-    for (unsigned n=MD_FD_RECEIPT_MAX-2;n<=MD_FD_RECEIPT_MAX;++n) {
+    const unsigned counts[]={0,1,MD_FD_RECEIPT_MAX-2,MD_FD_RECEIPT_MAX-1,MD_FD_RECEIPT_MAX};
+    for (unsigned i=0;i<sizeof(counts)/sizeof(*counts);++i) {
+        unsigned n=counts[i];
         int carrier=-1;
-        struct md_fd_message *message=capture_objects(unknown,n);
+        int truncated=n<2;
+        struct md_fd_message *message=capture_objects(unknown,truncated ? 2 : n);
+        if (truncated) {
+            assert(md_fd_message_truncate(message,2)==-EINVAL);
+            struct md_fd_message *shared=md_fd_message_retain(message);
+            assert(md_fd_message_truncate(message,n)==-EBUSY);
+            md_fd_message_release(shared);
+            assert(!md_fd_message_truncate(message,n));
+            assert(md_fd_message_truncate(message,0)==-EINVAL);
+        }
         assert(!md_ipc_capsules_publish(writer,sender,"0123456789abcdef0123456789abcdef",message,data,n,&carrier));
         md_fd_message_release(message);
         for (unsigned peek=0;peek<2;++peek) {
             struct md_received_fds *result=NULL;
             assert(!md_ipc_capsules_receive(reader,receiver,carrier,&result) && result->count==n && !result->origins);
+            assert(result->truncated==truncated);
             for (unsigned i=0;i<n;++i)
                 assert(fcntl(result->fds[i],F_GETFD)==FD_CLOEXEC
                     && fcntl(result->fds[i],F_GETFL)==fcntl(data[i],F_GETFL));

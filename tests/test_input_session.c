@@ -6,7 +6,6 @@
 #include "event_wait.h"
 #include "task_registry.h"
 #include "device_events.h"
-#include "descriptor_path.h"
 #include "sysfs_view.h"
 #include "mount_graph.h"
 #include "inode_internal.h"
@@ -22,7 +21,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
-#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -228,44 +226,45 @@ static ssize_t receive_udev(int fd,char *data,size_t size) {
     assert(group==2 && n>(ssize_t)sizeof(group) && !(message.msg_flags&MSG_TRUNC));
     return n-(ssize_t)sizeof(group);
 }
+/* IN_OPEN also reports O_PATH on some hosts. Count the carrier's actual
+ * data opens, including an attempt that failed before publishing a file. */
+static _Thread_local unsigned *data_open_count;
+int __real_md_open_pinned(int,int);
+int __wrap_md_open_pinned(int fd,int flags) {
+    if (data_open_count && !(flags&O_PATH)) ++*data_open_count;
+    return __real_md_open_pinned(fd,flags);
+}
 static struct md_control_file sysfs_trigger(struct md_filesystem *fs,int monitor) {
     const char *path="/sys/class/input/event0/uevent";
     struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
     fs->store->identity=&root;
-    struct md_view_location location;
-    assert(!md_view_walk(fs,AT_FDCWD,NULL,path,1,0,0,&location));
-    char carrier[64]; md_descriptor_path(carrier,0,(unsigned)location.fd);
-    int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
-    assert(watch>=0 && inotify_add_watch(watch,carrier,IN_OPEN)>=0);
-    md_view_location_close(&location);
+    unsigned opens=0; data_open_count=&opens;
     struct md_fs_result st=request(fs,MD_FS_STAT,path,0,NULL,NULL);
     int page=getpagesize();
     assert(!st.error && st.info.mode==(S_IFREG|0644) && !st.info.uid && st.info.size==page);
     assert(st.info.block_size==(unsigned)page);
-    struct inotify_event event;
-    assert(read(watch,&event,sizeof(event))<0 && errno==EAGAIN);
+    assert(!opens);
     struct md_fs_request access={.operation=MD_FS_ACCESS,.mode=W_OK,.directory={-1,-1},.path={path,NULL}};
     md_fs_execute(fs,&access,&st,NULL); assert(!st.error);
     fs->store->identity=&user;
     md_fs_execute(fs,&access,&st,NULL); assert(st.error==-EACCES);
     fs->store->identity=&root;
-    assert(read(watch,&event,sizeof(event))<0 && errno==EAGAIN);
+    assert(!opens);
     struct md_control_file file={0};
     struct md_fs_result pin=request(fs,MD_FS_OPEN,path,O_PATH,&file,NULL);
     struct stat attr;
     assert(!pin.error && pin.fd>=0 && file.ops && !file.ops->stat(file.context,&attr));
     assert(attr.st_mode==(S_IFREG|0644) && attr.st_size==page && attr.st_blksize==page);
     close(pin.fd); md_control_file_release(file); file=(struct md_control_file){0};
-    assert(read(watch,&event,sizeof(event))<0 && errno==EAGAIN);
+    assert(!opens);
     mount_request(fs,MD_FS_MOUNT_REMOUNT,MS_REMOUNT|MS_BIND|MS_RDONLY,"/sys",NULL);
     assert(request(fs,MD_FS_OPEN,path,O_WRONLY,&file,NULL).error==-EROFS && !file.ops);
-    assert(read(watch,&event,sizeof(event))<0 && errno==EAGAIN);
+    assert(!opens);
     mount_request(fs,MD_FS_MOUNT_REMOUNT,MS_REMOUNT|MS_BIND|MS_NODEV,"/sys",NULL);
     struct md_fs_result opened=request(fs,MD_FS_OPEN,path,O_RDWR|O_TRUNC,&file,NULL);
     if (opened.error) fprintf(stderr,"uevent open: %d\n",opened.error);
     assert(!opened.error && opened.fd>=0 && file.ops); close(opened.fd);
-    assert(read(watch,&event,sizeof(event))==sizeof(event) && (event.mask&IN_OPEN));
-    close(watch);
+    assert(opens==1); data_open_count=NULL;
     char original[512],after[512],packet[4096];
     struct md_control_actor actor={.identity=&root};
     long bytes=file.ops->read(file.context,&actor,original,sizeof(original),0);

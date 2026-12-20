@@ -70,7 +70,8 @@ jobs:
         run: |
           cmake --install build/client --prefix "$RUNNER_TEMP/shroot client" --component Shroot --strip
           cmake -S examples/client -B build/consumer -G Ninja \
-            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/shroot client" -DCMAKE_C_COMPILER=${{ matrix.compiler }}
+            -DCMAKE_FIND_ROOT_PATH="$RUNNER_TEMP/shroot client" -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
+            -DCMAKE_PREFIX_PATH=/ -DCMAKE_C_COMPILER=${{ matrix.compiler }}
           cmake --build build/consumer --parallel 4
           readelf -d build/consumer/shroot-inspect | grep -F 'Shared library: [libshroot.so.1]'
 
@@ -124,6 +125,7 @@ jobs:
       - name: Package and audit production artifact
         if: matrix.sqlite == 'bundled'
         run: |
+          umask 077
           cpack --config build/release/CPackConfig.cmake -B artifacts
           for archive in artifacts/*.tar.gz; do
             python3 tests/audit_bundle.py "$archive" --system Linux --version "${{ needs.version.outputs.version }}" --production

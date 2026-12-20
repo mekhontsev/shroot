@@ -2,10 +2,9 @@
 // Build-only sysroot preparation, never package installation or maintainer scripts.
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {parseArgs} from 'node:util';
-import {archiveSuites, verifyRelease} from './verify-release.mjs';
+import {archiveSuites, indexName, sha256, verifyIndex, verifyRelease} from './verify-release.mjs';
 import {packagePlan} from './package-plan.mjs';
 
 const {values, positionals} = parseArgs({allowPositionals: true, options: {
@@ -20,10 +19,10 @@ if (!output || positionals.length !== 1)
   throw new Error('Usage: node prepare.mjs OUTPUT_DIRECTORY [--graphics|--gtk|--applications|--qt|--desktop] [--suite bookworm|trixie] [--package NAME ...] [--cache PREPARED_DIRECTORY]');
 const suite = values.suite;
 const signingKey = archiveSuites[suite];
-if (!signingKey) throw new Error('Expected bookworm or trixie');
+if (!Object.hasOwn(archiveSuites, suite)) throw new Error('Expected bookworm or trixie');
 if (values.qt || values.desktop) values.applications = true;
 if (values.applications) values.gtk = true;
-if (fs.existsSync(path.join(output, 'sysroot')))
+if (fs.existsSync(path.join(output, 'sysroot')) || fs.existsSync(path.join(output, 'manifest.json')))
   throw new Error('Use a fresh output directory; do not mix sysroot package versions');
 const base = 'https://deb.debian.org/debian/';
 const packages = ['libc6', 'libc6-dev', 'linux-libc-dev', 'dash', 'coreutils',
@@ -57,7 +56,6 @@ async function download(relative) {
   if (!response.ok) throw new Error(`${relative}: HTTP ${response.status}`);
   return Buffer.from(await response.arrayBuffer());
 }
-function hash(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex'); }
 const release = await download(`dists/${suite}/Release`);
 const releaseFile = path.resolve(output, 'Release');
 fs.writeFileSync(releaseFile, release);
@@ -72,64 +70,49 @@ run('gpg', ['--no-options', '--batch', '--yes', '--homedir', keyHome, '--dearmor
 const signatureFile = path.resolve(output, 'Release.gpg');
 fs.writeFileSync(signatureFile, await download(`dists/${suite}/Release.gpg`));
 verifyRelease(keyring, keyHome, signatureFile, releaseFile, suite);
-const indexName = 'main/binary-arm64/Packages.xz';
-const hashes = release.toString().split('SHA256:\n')[1]?.split('\nSHA')[0];
-const indexRecord = hashes?.split('\n').map(line => line.trim().split(/\s+/))
-  .find(fields => fields[2] === indexName);
-if (!indexRecord) throw new Error('Release has no SHA256 for ARM64 package index');
 const index = await download(`dists/${suite}/${indexName}`);
-if (hash(index) !== indexRecord[0] || index.length !== Number(indexRecord[1]))
-  throw new Error('Package index integrity mismatch');
+const indexSha256 = verifyIndex(release, index);
 const archive = path.join(output, 'Packages.xz');
 fs.writeFileSync(archive, index);
-const indexText = run('xz', ['-dc', archive]);
-const records = indexText.toString().split('\n\n').map(record => {
-  const fields = new Map();
-  let key;
-  for (const line of record.split('\n')) {
-    if (/^[ \t]/.test(line) && key) fields.set(key, fields.get(key) + '\n' + line.slice(1));
-    else {
-      const colon = line.indexOf(':');
-      if (colon < 1) continue;
-      key = line.slice(0, colon);
-      fields.set(key, line.slice(colon + 1).trim());
-    }
-  }
-  return fields;
-});
-if (values.gtk || values.package.length) {
-  const selected = packagePlan(output, indexText, records,
-    [...(values.gtk ? ['gtk-3-examples', 'fontconfig', 'fonts-dejavu-core', 'libglib2.0-bin', 'dbus-x11'] : []),
-      ...(values.applications ? ['mousepad', 'galculator', 'curl', 'ca-certificates'] : []),
-      ...(values.desktop ? ['xfwm4', 'xfce4-panel', 'xfdesktop4', 'xfce4-session',
-        'xfce4-settings', 'xfce4-terminal', 'thunar', 'libx11-dev', 'libdbus-1-dev'] : []),
-      ...(values.qt ? ['qml-qt6', 'qt6-wayland', 'qml6-module-qtquick-controls',
-        'qml6-module-qtquick-layouts', 'qml6-module-qtquick-window',
-        'qml6-module-qtqml-workerscript', 'qml6-module-qtquick-templates'] : []), ...values.package], suite);
-  for (const name of selected) if (!packages.includes(name)) packages.push(name);
-}
-const root = path.join(output, 'sysroot');
-fs.mkdirSync(root, {recursive: true});
+const seeds = [...values.package];
+if (values.gtk) seeds.push('gtk-3-examples', 'fontconfig', 'fonts-dejavu-core', 'libglib2.0-bin', 'dbus-x11');
+if (values.applications) seeds.push('mousepad', 'galculator', 'curl', 'ca-certificates');
+if (values.desktop) seeds.push('xfwm4', 'xfce4-panel', 'xfdesktop4', 'xfce4-session',
+  'xfce4-settings', 'xfce4-terminal', 'thunar', 'libx11-dev', 'libdbus-1-dev');
+if (values.qt) seeds.push('qml-qt6', 'qt6-wayland', 'qml6-module-qtquick-controls',
+  'qml6-module-qtquick-layouts', 'qml6-module-qtquick-window',
+  'qml6-module-qtqml-workerscript', 'qml6-module-qtquick-templates');
+const selected = await packagePlan(output, archive, packages, seeds, suite);
 const manifest = {suite, architecture: 'arm64', profile: values.desktop ? 'desktop' : values.applications ? 'applications' : values.gtk ? 'gtk' : values.graphics ? 'graphics' : 'base', base,
   additionalPackages: values.package,
   trust: 'Pinned Debian archive OpenPGP signature and Release -> Packages -> deb SHA256 chain',
   signingKeyFingerprint: signingKey.fingerprint,
-  releaseSha256: hash(release), indexSha256: hash(index), packages: []};
-for (const name of packages) {
-  const p = records.find(p => p.get('Package') === name && ['arm64', 'all'].includes(p.get('Architecture')));
-  if (!p) throw new Error(`Package not found: ${name}`);
-  const bytes = await download(p.get('Filename'));
-  if (hash(bytes) !== p.get('SHA256') || bytes.length !== Number(p.get('Size')))
-    throw new Error(`Package integrity mismatch: ${name}`);
-  const file = path.join(output, path.basename(p.get('Filename')));
-  fs.writeFileSync(file, bytes);
-  if (!archiveOnly.has(name)) run('dpkg-deb', ['-x', file, root]);
-  manifest.packages.push({name, version: p.get('Version'), file: p.get('Filename'),
-    sha256: p.get('SHA256'), size: bytes.length, extracted: !archiveOnly.has(name)});
-  process.stdout.write(`${name} ${p.get('Version')} verified${archiveOnly.has(name) ? ' (archive only)' : ' and extracted'}\n`);
-}
-fs.writeFileSync(path.join(output, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-// Debian's merged-/usr packages rely on these distribution aliases.
-for (const directory of ['bin', 'sbin', 'lib']) {
-  if (!fs.existsSync(path.join(root, directory))) fs.symlinkSync('usr/' + directory, path.join(root, directory));
+  releaseSha256: sha256(release), indexSha256, packages: []};
+// Leave verified archives available for retry, never a partial compiler root.
+const stage = fs.mkdtempSync(path.join(output, '.prepare-'));
+try {
+  const root = path.join(stage, 'sysroot');
+  fs.mkdirSync(root);
+  for (const record of selected) {
+    const {name, version, file, size} = record;
+    const bytes = await download(file);
+    if (bytes.length !== size || sha256(bytes) !== record.sha256)
+      throw new Error(`Package integrity mismatch: ${name}`);
+    const local = path.join(output, path.basename(file));
+    fs.writeFileSync(local, bytes);
+    const extracted = !archiveOnly.has(name);
+    if (extracted) run('dpkg-deb', ['-x', local, root]);
+    manifest.packages.push({...record, extracted});
+    process.stdout.write(`${name} ${version} verified${extracted ? ' and extracted' : ' (archive only)'}\n`);
+  }
+  // Debian's merged-/usr packages rely on these distribution aliases.
+  for (const directory of ['bin', 'sbin', 'lib']) {
+    if (!fs.existsSync(path.join(root, directory))) fs.symlinkSync('usr/' + directory, path.join(root, directory));
+  }
+  const metadata = path.join(stage, 'manifest.json');
+  fs.writeFileSync(metadata, JSON.stringify(manifest, null, 2) + '\n');
+  fs.renameSync(root, path.join(output, 'sysroot'));
+  fs.renameSync(metadata, path.join(output, 'manifest.json'));
+} finally {
+  fs.rmSync(stage, {recursive: true, force: true});
 }

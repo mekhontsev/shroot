@@ -584,7 +584,11 @@ never replayed.
 
 `--case fs-buffer` selects the mapped-output checks also included in the default
 suite, exercising the production syscall adapter and bootstrap with native
-controls. Known-cwd getcwd remains usable at EMFILE with real KILL_THREAD
+controls. Path invocation checks that a failed open at EMFILE preserves file
+contents through both a name and a proc FD link, and leaves a new name absent.
+Freeing one low slot must admit the same open with the requested CLOEXEC flag.
+The guest checks openat and openat2; the native control uses openat.
+Known-cwd getcwd remains usable at EMFILE with real KILL_THREAD
 filters denying socket/connect/sendmsg/recvmsg, both dumpable and protected,
 after fork and real exec. ERANGE/EFAULT are checked without changing the cwd;
 48 simultaneous callers share the bounded pool. Unit checks cover CLONE_VM
@@ -991,8 +995,11 @@ cost; pipe EOF and flock/OFD-lock release remain observable with both views aliv
 absolute/relative links, nested parent traversal, openat2 constraints, cross-view
 link/rename rejection and root restoration. It also checks inode/native mount IDs,
 reopen, FD-number reuse with another inode, rename, source-view teardown, completed
-FIFO identity/EOF, flock/OFD-lock release and EMFILE capture cleanup. These are
-engine checks, not guest namespace-creation tests.
+FIFO identity/EOF, flock/OFD-lock release and EMFILE capture cleanup.
+`component_fs_anchor` checks that mount transport admission fails with no
+free slots and succeeds with exactly two. It establishes a working in-flight
+rights quota using independent directory transfers before filling the table.
+These are engine checks, not guest namespace-creation tests.
 Message-origin checks close every source connection and retain only the message
 pins, with no additional descriptors for capture. Independent maintenance probes
 must remain busy for the store and its lower layer. A sequential reopened worker
@@ -1007,8 +1014,11 @@ cleanup. This internal fixture does not enable duplicated-source launch admissio
 distribution's dynamic loader, shell and nested exec in disposable inode-backed
 and attached-native directories.
 
-`test_resources.py BUILD --compare-installed` stages a disposable store under
+`test_resources.py BUILD --executor shell --compare-installed` stages a disposable store under
 the selected shell UID and compares the same static metadata/spawn fixtures
 against the installed runtime. Uninstrumented samples alternate execution order;
 opt-in counters are separate runs. Reports preserve both timings and operation
 counts without treating scheduler variation as a throughput guarantee.
+An installed comparison requires the external Shell adapter and native kernel
+profile. The local executor has no installed adapter, and the app executor
+uses the APK's own binaries for both runs.

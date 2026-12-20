@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include "fs_mount_internal.h"
+#include "fd_selector.h"
 #include "host_open.h"
 #include "fs_open_result.h"
 #include "inode_lifetime.h"
 #include "inode_fifo.h"
 #include "mount_graph.h"
+#include "pinned_mount.h"
 #include "temporary_directory.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -87,9 +89,13 @@ static void destroy(struct md_fd_object *object) {
     md_inode_lifetime_release(p->lifetime); free(p->child); free(p);
 }
 static const struct md_fd_object_type type={.destroy=destroy};
+static const struct md_fd_object_type nofollow={.destroy=destroy,.selectors=1U<<MD_FD_SELECTOR_STATUS};
+unsigned md_fs_anchor_status_flags(const struct md_fs_anchor *p) {
+    return p && p->object.type==&nofollow ? O_NOFOLLOW : 0;
+}
 struct md_fd_object *md_fs_anchor_object(struct md_fs_anchor *p) { return p ? &p->object : NULL; }
 struct md_fs_anchor *md_fs_anchor_direct(struct md_fd_object *p) {
-    return p && p->type==&type ? (void *)p : NULL;
+    return p && (p->type==&type || p->type==&nofollow) ? (void *)p : NULL;
 }
 struct md_fs_anchor *md_fs_anchor_from_object(struct md_fd_object *p) {
     struct md_fs_anchor *anchor=md_fs_anchor_direct(p);
@@ -100,6 +106,7 @@ struct md_fs_anchor *md_fs_anchor_retain(struct md_fs_anchor *p) {
 }
 void md_fs_anchor_release(struct md_fs_anchor *p) { md_fd_object_release(md_fs_anchor_object(p)); }
 int md_fs_anchor_fd(const struct md_fs_anchor *p) { return p ? p->fd : -1; }
+int md_fs_anchor_regular_slot(const struct md_fs_anchor *p) { return md_view_regular_slot(p); }
 void md_fs_anchor_finish_birth(struct md_fs_anchor *p) {
     if (p && p->independent_path && p->kind==S_IFREG && p->fd>=0) {
         close(p->fd); p->fd=-1; p->independent_path=0;
@@ -107,7 +114,7 @@ void md_fs_anchor_finish_birth(struct md_fs_anchor *p) {
 }
 unsigned md_fs_anchor_kind(const struct md_fs_anchor *p) { return p ? p->kind : 0; }
 unsigned md_fs_anchor_carrier_kind(const struct md_fd_object *object) {
-    if (!object || object->type!=&type) return 0;
+    if (!object || (object->type!=&type && object->type!=&nofollow)) return 0;
     const struct md_fs_anchor *p=(const void *)object;
     return !p->child && !p->endpoint.inode ? p->kind : 0;
 }
@@ -129,7 +136,7 @@ int md_fs_anchor_native_metadata(const struct md_fs_anchor *p) {
         && !md_view_readonly(p->mount);
 }
 int md_fs_anchor_native_slot(const struct md_fs_anchor *p,struct md_fs_info *out) {
-    if (!p || p->fd>=0 || p->kind!=S_IFREG || !p->mount || p->mount->backing!=MD_MOUNT_NATIVE
+    if (!md_view_regular_slot(p) || !p->mount || p->mount->backing!=MD_MOUNT_NATIVE
             || p->mount->provider || p->mount->file.ops || p->tmpfile_lease>=0) return 0;
     if (out) {
         out->inode=p->inode; out->device=p->device;
@@ -155,6 +162,18 @@ int md_fs_anchor_same(const struct md_fs_anchor *a, const struct md_fs_anchor *b
 struct md_mount_namespace *md_fs_anchor_view(const struct md_fs_anchor *p) {
     return p ? p->view : NULL;
 }
+/* proc getattr can fail after task exit. Compare the pinned object's
+ * identity without synthesizing metadata or resolving a possibly reused PID. */
+int md_fs_anchor_proc_directory_id(const struct md_fs_anchor *p,int fd,uint64_t *mount,uint64_t *inode) {
+    if (!p || p->fd<0 || p->kind!=S_IFDIR || !p->mount || p->mount->backing!=MD_MOUNT_PROC) return -ENOENT;
+    int error=md_fdinfo_identity(fd,mount,inode);
+    if (error) return error;
+    if (*inode!=p->inode) return -ESTALE;
+    if (fd==p->fd) return 0;
+    uint64_t expected;
+    error=md_fdinfo_mount_id(p->fd,&expected);
+    return error ? error : *mount==expected ? 0 : -ESTALE;
+}
 static int check_fd(const struct md_fs_anchor *p, int fd,struct stat *physical) {
     if (!p || fd<0) return -EINVAL;
     /* The retained anchor owns this descriptor until its final release. Only
@@ -163,7 +182,15 @@ static int check_fd(const struct md_fs_anchor *p, int fd,struct stat *physical) 
     if (p->child) return -ESTALE;
     struct stat st;
     if (!physical) physical=&st;
-    if (fstat(fd,physical)) return -errno;
+    if (fstat(fd,physical)) {
+        int error=-errno;
+        if (error==-ENOENT && physical==&st) {
+            uint64_t mount,inode;
+            int r=md_fs_anchor_proc_directory_id(p,fd,&mount,&inode);
+            if (!r || r==-ESTALE) return r;
+        }
+        return error;
+    }
     return (physical->st_dev==p->device && physical->st_ino==p->inode)
         || (p->endpoint.inode && physical->st_dev==p->endpoint.device && physical->st_ino==p->endpoint.inode)
         ? 0 : -ESTALE;
@@ -244,19 +271,25 @@ int md_view_path_pin(int fd,mode_t kind,int retained) {
     char proc[64]; md_descriptor_path(proc,0,(unsigned)fd);
     return open(proc,O_PATH|O_CLOEXEC);
 }
-void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespace *view,
+static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *view,
         struct md_view_mount *mount, struct md_fs_result *out, const struct md_fs_output *output,
-        int fd_flags,const struct md_fs_anchor *source) {
+        int fd_flags,const struct md_fs_anchor *source,struct md_view_location *selected) {
     if (out->error || out->fd<0 || !output || !output->origin) return;
     int r=0;
     if (!view && mount) r=-EINVAL;
     if (!mount && view) mount=&view->base;
     int transfer=out->open_completion.kind==MD_OPEN_PLAN;
+    const struct stat *pin=selected && selected->private_path && selected->fd>=0
+        && out->open_completion.kind==MD_OPEN_READY ? &selected->captured_metadata : NULL;
     struct md_fd_identity backing={0};
     mode_t mode=0;
     if (transfer) {
         backing=out->open_completion.backing;
         mode=out->open_completion.mode;
+    } else if (pin && (fd_flags&O_PATH)) {
+        /* A path-only reopen of the walk pin cannot switch carriers. */
+        backing=md_fd_identity(pin);
+        mode=pin->st_mode;
     } else if (!r) {
         struct stat st;
         if (fstat(out->fd,&st)) r=-errno;
@@ -270,7 +303,8 @@ void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespa
     int same_source=!r && data_path && source && !source->endpoint.inode
             && source->view==view && source->mount==mount && source->device==backing.device && source->inode==backing.inode
             && md_inode_lifetime_same(source->lifetime,md_inode_store_lifetime(fs->store));
-    if (same_source && (source->independent_path || (source->fd<0 && output->slot_origin))) {
+    if (same_source && !!md_fs_anchor_status_flags(source)==out->open_completion.pinned_nofollow
+            && (source->independent_path || (source->fd<0 && output->slot_origin))) {
         *output->origin=md_fs_anchor_retain((struct md_fs_anchor *)source);
         return;
     }
@@ -279,8 +313,11 @@ void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespa
     else if (!r && !(output->slot_origin && view && data_path && S_ISREG(mode)
             && ((fd_flags&O_CREAT) || same_source)
             && (md_view_inode(mount) || (mount->backing==MD_MOUNT_NATIVE && !mount->provider)))) {
-        /* A pending open can return a carrier, not the requested description. */
-        fd=md_view_path_pin(out->fd,mode,(fd_flags&O_PATH) && out->open_completion.kind==MD_OPEN_READY);
+        /* Opening a device or a provider may select a different carrier.
+         * Adopt a private walk pin only for the confirmed final object. */
+        if (pin && data_path && md_fd_identity_same(backing,md_fd_identity(pin)))
+            fd=md_view_location_take_fd(selected);
+        else fd=md_view_path_pin(out->fd,mode,(fd_flags&O_PATH) && out->open_completion.kind==MD_OPEN_READY);
         if (fd<0) r=-errno;
     }
     struct md_fs_anchor *p=r ? NULL : md_view_anchor_new(md_inode_store_lifetime(fs->store),
@@ -291,6 +328,7 @@ void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespa
         md_fs_result_release(out); out->error=r;
         return;
     }
+    if (out->open_completion.pinned_nofollow) p->object.type=&nofollow;
     p->native_leaf=out->open_completion.native_leaf;
     p->dentry=out->open_completion.dentry;
     /* Inode data plans transfer a private lookup pin. Native mount plans
@@ -302,9 +340,18 @@ void md_view_capture_open_from(struct md_filesystem *fs, struct md_mount_namespa
     *output->origin=p;
     if (transfer) out->fd=-1;
 }
+void md_view_capture_open_from(struct md_filesystem *fs,struct md_mount_namespace *view,
+        struct md_view_mount *mount,struct md_fs_result *out,const struct md_fs_output *output,
+        int fd_flags,const struct md_fs_anchor *source) {
+    capture_open(fs,view,mount,out,output,fd_flags,source,NULL);
+}
+void md_view_capture_selected(struct md_filesystem *fs,struct md_view_location *selected,
+        struct md_fs_result *out,const struct md_fs_output *output,int fd_flags) {
+    capture_open(fs,selected->view,selected->mount,out,output,fd_flags,NULL,selected);
+}
 void md_view_capture_open(struct md_filesystem *fs,struct md_mount_namespace *view,
         struct md_view_mount *mount,struct md_fs_result *out,const struct md_fs_output *output,int fd_flags) {
-    md_view_capture_open_from(fs,view,mount,out,output,fd_flags,NULL);
+    capture_open(fs,view,mount,out,output,fd_flags,NULL,NULL);
 }
 void md_view_capture(struct md_filesystem *fs,struct md_mount_namespace *view,
         struct md_view_mount *mount,struct md_fs_result *out,const struct md_fs_output *output) {

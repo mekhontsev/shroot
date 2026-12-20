@@ -1,6 +1,7 @@
 #ifndef MD_INTERCEPTION_PROGRAM_H
 #define MD_INTERCEPTION_PROGRAM_H
 #include "interception.h"
+#include "interception_sites.h"
 #include "fd_filter_program.h"
 #include "filesystem_ioctl.h"
 #include "terminal_calls.h"
@@ -23,70 +24,19 @@ struct md_interception_program {
     unsigned short count;
     struct sock_filter code[MD_INTERCEPTION_PROGRAM_INSTRUCTIONS];
 };
-struct md_interception_site { uintptr_t pc; int number; uint32_t result; };
-/* Group exact sites by their high word. PIE may cross a 4 GiB boundary;
- * the usual single-group layout still rejects ordinary PCs with one check. */
-static inline unsigned md_interception_sites(const struct md_interception_site *sites,
-        unsigned count,struct sock_filter *out) {
-    unsigned used=0;
-    for (unsigned i=0;i<count;++i) {
-        uint32_t high=(uint32_t)(sites[i].pc>>32);
-        unsigned prior=0;
-        while (prior<i && (uint32_t)(sites[prior].pc>>32)!=high) ++prior;
-        if (prior<i) continue;
-        out[used++]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,
-            offsetof(struct seccomp_data,instruction_pointer)+4);
-        unsigned branch=used++;
-        int low_loaded=0;
-        for (unsigned j=i;j<count;++j) {
-            const struct md_interception_site *s=sites+j;
-            if ((uint32_t)(s->pc>>32)!=high) continue;
-            if (!low_loaded) out[used++]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,
-                offsetof(struct seccomp_data,instruction_pointer));
-            out[used++]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,
-                (uint32_t)s->pc,0,s->number<0 ? 1 : 3);
-            if (s->number>=0) {
-                out[used++]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,
-                    offsetof(struct seccomp_data,nr));
-                out[used++]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,s->number,0,1);
-            }
-            out[used++]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,s->result);
-            low_loaded=s->number<0;
-        }
-        out[branch]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,high,0,used-branch-1);
-    }
-    return used;
-}
-enum { MD_SIGNAL_SERVICE_INSTRUCTIONS=4*5+1, MD_SIGNAL_QUERY_INSTRUCTIONS=6+MD_SIGNAL_SERVICE_INSTRUCTIONS };
-static inline unsigned md_signal_service_program(const struct md_interception_abi *abi,
-        uint32_t fallback,struct sock_filter *out) {
-    const uintptr_t sites[]={abi->raw_gate,abi->task_return,abi->native_return,abi->adapter_native_return};
-    unsigned count=0;
-    for (unsigned i=0;i<sizeof(sites)/sizeof(*sites);++i) {
-        const struct sock_filter code[]={
-            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)+4),
-            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)(sites[i]>>32),0,3),
-            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)),
-            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)sites[i],0,1),
-            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
-        for (unsigned n=0;n<sizeof(code)/sizeof(*code);++n) out[count++]=code[n];
-    }
-    out[count++]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,fallback);
-    return count;
-}
+enum { MD_SIGNAL_QUERY_INSTRUCTIONS=6+MD_SERVICE_RETURN_MAX };
 static inline unsigned md_signal_query_program(const struct md_interception_abi *abi,
         uint32_t result,struct sock_filter *out) {
     if (!abi->host_policy) return 0;
-    struct sock_filter code[]={
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_rt_sigprocmask,0,MD_SIGNAL_QUERY_INSTRUCTIONS-2),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,0,MD_SIGNAL_QUERY_INSTRUCTIONS-4),
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])+4),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,0,MD_SIGNAL_QUERY_INSTRUCTIONS-6)};
-    unsigned count=sizeof(code)/sizeof(*code);
-    for (unsigned i=0;i<count;++i) out[i]=code[i];
-    return count+md_signal_service_program(abi,result,out+count);
+    /* All three misses continue after the variable-length return-site matcher. */
+    unsigned count=6+md_service_return_program(abi,result,out+6);
+    out[0]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr));
+    out[1]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_rt_sigprocmask,0,count-2);
+    out[2]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1]));
+    out[3]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,0,count-4);
+    out[4]=(struct sock_filter)BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])+4);
+    out[5]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0,0,count-6);
+    return count;
 }
 /* One definition for native installation and original-call continuation.
  * Reconstruct only on a cold USER_NOTIF CONTINUE, never on ordinary syscalls. */
@@ -335,6 +285,11 @@ static inline void md_interception_program_build(const struct md_interception_ab
             TRACE(msgget) TRACE(msgctl) TRACE(msgsnd) TRACE(msgrcv)
 #undef IDENTITY
             OBSERVE(unshare) OBSERVE(setns) OBSERVE(get_robust_list)
+            /* Managed registration must reach the same owner as the query
+             * even when the host permits the call. A logical PID namespace
+             * selects both operations independently in the PID filter. */
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_set_robust_list,0,1),
+            BPF_STMT(BPF_RET|BPF_K,abi->host_policy ? SECCOMP_RET_TRACE|MD_INTERCEPT_OBSERVE : SECCOMP_RET_ALLOW),
             OBSERVE(seccomp)
 #define NOTIFY(n) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##n,0,1), \
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF),
@@ -430,6 +385,6 @@ static inline void md_signal_program_build(const struct md_interception_abi *abi
     unsigned query=md_signal_query_program(abi,SECCOMP_RET_ALLOW,out->code);
     out->count=sizeof(code)/sizeof(*code)+query;
     for (unsigned i=0;i<sizeof(code)/sizeof(*code);++i) out->code[i+query]=code[i];
-    out->count+=md_signal_service_program(abi,SECCOMP_RET_TRACE|MD_INTERCEPT_SIGNAL,out->code+out->count);
+    out->count+=md_service_return_program(abi,SECCOMP_RET_TRACE|MD_INTERCEPT_SIGNAL,out->code+out->count);
 }
 #endif

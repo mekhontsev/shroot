@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 from fixture_executor import FixtureExecutor
+from python_fixture import PythonScript
 from test_oci_services import Suite
 
 
@@ -13,27 +14,21 @@ def main():
     parser.add_argument('--entry', choices=('lazy', 'base'), default='lazy')
     FixtureExecutor.add_argument(parser)
     args = parser.parse_args()
-    suite = Suite(args.build, args.build, executor=args.executor)
+    suite = Suite(args.build, args.build, machine_entry=args.entry == 'lazy', executor=args.executor)
     target = '/tmp/md-proc-root-' + suite.report['id']
-    base = [suite.runner, '--store', args.store, '--user', '0:0',
-            '--env', 'SHROOT_MACHINE_ENTRY=' + ('0' if args.entry == 'base' else '1')]
-    suite.report['entryMode'] = args.entry
+    base = suite.guest(args.store, '--user', '0:0')
     try:
-        suite.upload(Path(__file__).with_name('test_proc_root_guest.py'), suite.base + '/probe.py')
-        suite.upload(Path(__file__).with_name('test_fd_selector_guest.py'), suite.base + '/selectors.py')
-        with suite.guest_directories(base, target):
-            suite.command(base + ['--bind-ro', suite.base, target, '--deadline-seconds', '60', '--',
-                                  '/usr/bin/python3', target + '/selectors.py'])
+        probe = PythonScript(suite, Path(__file__).with_name('test_proc_root_guest.py'), target)
+        selectors = PythonScript(suite, Path(__file__).with_name('test_fd_selector_guest.py'), target)
+        with suite.guest_directories(base, target, recursive=True):
+            selectors.run(base, 'PASS descriptor selector order: proc watch',
+                          'PASS descriptor selector order: watch proc', deadline=60)
             for wrapper in ([], ['/usr/bin/unshare', '--pid', '--fork', '--mount-proc']):
-                output = suite.command(base + ['--bind-ro', suite.base, target, '--deadline-seconds', '90',
-                                               '--'] + wrapper + ['/usr/bin/python3', '-X', 'faulthandler', target + '/probe.py'])
-                assert 'PASS foreign proc root: namespace, chroot, suffix' in output, output
+                probe.run(base, 'PASS foreign proc root: namespace, chroot, suffix',
+                          wrapper=wrapper, flags=('-X', 'faulthandler'))
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(['rm', '-rf', suite.base], quiet=True)
-        finally:
-            suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

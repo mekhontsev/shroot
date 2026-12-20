@@ -3,6 +3,7 @@
 #include "fs_wire.h"
 #include "fd_inbox.h"
 #include "fd_origins.h"
+#include "received_fds.h"
 #include "notification_addfd.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -99,7 +100,7 @@ int md_fd_channel_admit_input(struct md_fd_channel **slot,struct md_fd_origins *
     }
     if (!gate->cookie && c->send>=0) {
         if (*endpoint!=number || c->inputs!=reserved || (reserved &&
-                (reserved->next || reserved->input.count || reserved->channel!=c))) return -ESTALE;
+                (reserved->next || reserved->input.request || reserved->channel!=c))) return -ESTALE;
         struct sockaddr_un address; socklen_t length;
         int listener=md_fd_inbox_listen(&address,&length);
         if (listener<0) return listener;
@@ -266,7 +267,12 @@ void md_fd_channel_input_close(struct md_fd_channel_input *message) {
     for (unsigned i=0;i<message->count;++i) close(message->fd[i]);
     message->count=0;
 }
-struct input_vector { uint64_t request; pid_t peer; unsigned count; int fd[MD_FD_RECEIPT_MAX]; };
+struct input_vector {
+    uint64_t request;
+    struct md_fs_input_sender sender;
+    unsigned count;
+    int fd[MD_FD_RECEIPT_MAX];
+};
 static void close_vector(struct input_vector *v) {
     for (unsigned i=0;i<v->count;++i) close(v->fd[i]);
     v->count=0;
@@ -275,13 +281,16 @@ static int read_input(struct md_fd_channel *c, struct input_vector *out) {
     if (!c || !out) return -EINVAL;
     long n;
     do n=md_fs_receive_inputs(c->receive,&out->request,sizeof(out->request),out->fd,
-        MD_FD_RECEIPT_MAX,&out->count,&out->peer); while (n==-EINTR);
+        MD_FD_RECEIPT_MAX,&out->count,&out->sender); while (n==-EINTR);
     if (n<0) return n==-EAGAIN ? 0 : (int)n;
-    if (n!=sizeof(out->request) || !out->request || !out->count) {
+    if (n!=sizeof(out->request) || !out->request || (!out->count && out->sender.delivery==MD_RIGHTS_TRANSFERABLE)) {
         close_vector(out);
         return -EPROTO;
     }
     return 1;
+}
+static int *capture_slots(struct md_fd_channel_capture *r) {
+    return r->vector ? r->vector->fds+r->vector->count : r->input.fd;
 }
 static int dispatch_inputs(struct md_fd_channel *c) {
     for (;;) {
@@ -291,11 +300,21 @@ static int dispatch_inputs(struct md_fd_channel *c) {
         if (result<=0) return result;
         struct md_fd_channel_capture *r=c->inputs;
         while (r && r->request!=input.request) r=r->next;
-        if (r && !r->input.count && r->peer==input.peer && r->expected==input.count) {
-            r->input.request=input.request; r->input.peer=input.peer; r->input.count=input.count;
-            memcpy(r->vector ? r->vector : r->input.fd,input.fd,input.count*sizeof(int));
-            input.count=0;
+        int complete=input.sender.delivery==MD_RIGHTS_TRANSFERABLE;
+        if (r && !r->input.request && r->input.peer==input.sender.pid
+                && (complete ? input.count==r->expected : input.count<r->expected)) {
+            r->input.request=input.request;
+            r->delivery=input.sender.delivery;
+            /* The socket is mandatory even if all application rights are lost. */
+            if (r->delivery==MD_RIGHTS_STRIPPED && (!r->outgoing || (!r->vector->count && !input.count)))
+                r->delivery=-EACCES;
+            if (r->delivery>=0) {
+                r->input.count=input.count;
+                memcpy(capture_slots(r),input.fd,input.count*sizeof(int));
+                continue;
+            }
         }
+        /* Release rejected prefixes before the next receipt needs a slot. */
         close_vector(&input);
     }
 }
@@ -304,36 +323,51 @@ static void release_capture(struct md_fd_channel_capture *r) {
     struct md_fd_channel_capture **p=&c->inputs;
     while (*p && *p!=r) p=&(*p)->next;
     if (*p) *p=r->next;
-    for (unsigned i=0;i<r->input.count;++i) close((r->vector ? r->vector : r->input.fd)[i]);
+    for (unsigned i=0;i<r->input.count;++i) close(capture_slots(r)[i]);
     *r=(struct md_fd_channel_capture){0};
     md_fd_channel_release(c);
 }
-int md_fd_channel_capture_vector_begin(struct md_fd_channel *c, pid_t peer, unsigned count,
-        int *vector, struct md_fd_channel_capture *r) {
+static int capture_begin(struct md_fd_channel *c,pid_t peer,unsigned count,
+        struct md_received_fds *vector,enum md_fd_capture_mode mode,struct md_fd_channel_capture *r) {
     if (!c || !r || r->channel || peer<=0 || !count || count>(vector ? MD_FD_RECEIPT_MAX : 2U)) return -EINVAL;
     if (c->sequence==UINT64_MAX) return -EOVERFLOW;
     *r=(struct md_fd_channel_capture){.channel=md_fd_channel_retain(c),.request=++c->sequence,
-        .peer=peer,.expected=count,.next=c->inputs,.vector=vector};
+        .input.peer=peer,.expected=count,.outgoing=mode==MD_FD_CAPTURE_OUTGOING,.next=c->inputs,.vector=vector};
     c->inputs=r; return 0;
+}
+int md_fd_channel_capture_vector_begin(struct md_fd_channel *c,pid_t peer,unsigned count,
+        struct md_received_fds *vector,enum md_fd_capture_mode mode,struct md_fd_channel_capture *r) {
+    if (!vector || vector->references!=1 || vector->origins || vector->truncated ||
+            vector->count>vector->capacity || count>vector->capacity-vector->count) return -EINVAL;
+    return capture_begin(c,peer,count,vector,mode,r);
 }
 int md_fd_channel_capture_begin(struct md_fd_channel *c, pid_t peer, unsigned count,
         struct md_fd_channel_capture *r) {
-    return md_fd_channel_capture_vector_begin(c,peer,count,NULL,r);
+    return capture_begin(c,peer,count,NULL,MD_FD_CAPTURE_EXACT,r);
+}
+static int finish_capture(struct md_fd_channel_capture *r,struct md_fd_channel_input *out) {
+    int result=dispatch_inputs(r->channel);
+    if (!result && !r->input.request) result=-EPROTO;
+    if (!result && r->delivery<0) result=r->delivery;
+    if (!result) {
+        if (out) *out=r->input;
+        else {
+            r->vector->count+=r->input.count;
+            r->vector->truncated=r->delivery==MD_RIGHTS_STRIPPED;
+        }
+        r->input.count=0;
+    }
+    release_capture(r); return result;
 }
 int md_fd_channel_capture_vector_finish(struct md_fd_channel_capture *r) {
     if (!r || !r->channel || !r->vector) return -EINVAL;
-    int result=dispatch_inputs(r->channel);
-    if (!result && !r->input.count) result=-EPROTO;
-    if (!result) r->input.count=0;
-    release_capture(r); return result;
+    return finish_capture(r,NULL);
 }
 int md_fd_channel_capture_finish(struct md_fd_channel_capture *r, struct md_fd_channel_input *out) {
-    if (!r || !r->channel || r->vector || !out) return -EINVAL;
+    if (!out) return -EINVAL;
     *out=(struct md_fd_channel_input){0};
-    int result=dispatch_inputs(r->channel);
-    if (!result && !r->input.count) result=-EPROTO;
-    if (!result) { *out=r->input; r->input.count=0; }
-    release_capture(r); return result;
+    if (!r || !r->channel || r->vector) return -EINVAL;
+    return finish_capture(r,out);
 }
 void md_fd_channel_capture_cancel(struct md_fd_channel_capture *r) {
     if (!r || !r->channel) return;

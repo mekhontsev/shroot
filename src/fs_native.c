@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "fs_native.h"
+#include "fs_control.h"
+#include "readonly_file.h"
 #include "directory_cursor.h"
 #include "host_open.h"
 #include "fs_mount_internal.h"
@@ -22,6 +24,11 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+void md_fs_directory_seek(const struct md_fs_request *q,struct md_fs_result *out) {
+    off_t pos=lseek(q->directory[0],q->offset,(int)q->flags);
+    out->error=pos<0 ? -errno : 0;
+    if (pos>=0) out->position=pos;
+}
 void md_fs_directory_read(const struct md_fs_request *q, struct md_fs_result *out,
         const struct md_fs_output *output, md_fs_directory_reader reader, void *context) {
     out->size=0;
@@ -79,6 +86,42 @@ static int native_mount_info(struct md_filesystem *fs,int fd,unsigned mode,struc
         md_fs_info_mount(info,info->mount_id,!!(native.stx_attributes&STATX_ATTR_MOUNT_ROOT));
     return error;
 }
+void md_fs_native_reopen(struct md_filesystem *fs,const struct md_fs_request *q,
+        struct md_fs_result *out,const struct md_fs_output *output) {
+    int fd=q->directory[0];
+    struct stat st;
+    *out=(struct md_fs_result){.fd=-1};
+    out->error=q->origin[0] ? md_view_anchor_check_stat(fs,fd,q->origin[0],&st)
+        : fstat(fd,&st) ? -errno : 0;
+    if (out->error) return;
+    if (!(q->mode&MD_FS_REOPEN_NATIVE) || (output && output->native_open_plan)) {
+        out->error=-EXDEV; return;
+    }
+    if (fs->store->landlock) {
+        out->error=md_fs_landlock_native(fs,q,NULL,fd,st.st_mode);
+        if (out->error) return;
+    }
+    /* A retained native proc pin has no mount provider to enforce guest
+     * credentials. Recheck access, then keep the result outside guest mounts. */
+    char path[PATH_MAX];
+    struct stat projected=st;
+    int r=md_procfs_native_metadata(fs,fd,&projected,path,sizeof(path));
+    if (r>0) r=md_procfs_open_access(fs,path,&projected,q->flags);
+    if (r<0) { out->error=r; return; }
+    r=md_reopen_file(fd,(int)q->flags,&st,&out->open_completion);
+    if ((r==-EACCES || r==-EPERM) && !(q->flags&(MD_O_ACCMODE|O_PATH|O_TRUNC|O_DIRECTORY
+            |O_DIRECT|O_ASYNC|O_NOFOLLOW|O_CREAT|O_EXCL))) {
+        struct md_control_file file=md_readonly_file_new(fd);
+        if (file.ops) {
+            int carrier=file.ops->descriptor(file.context,(int)q->flags);
+            out->error=md_fs_control_publish(carrier,file,NULL,fs->store->identity,(int)q->flags,out,output);
+            md_control_file_release(file); return;
+        }
+    }
+    if (r<0) { out->error=r; return; }
+    out->fd=r;
+    md_view_capture_open_from(fs,NULL,NULL,out,output,q->flags,q->origin[0]);
+}
 static int native_descriptor_info(struct md_filesystem *fs,int fd,struct md_fs_info *info) {
     struct stat st;
     if (fstat(fd,&st)) return -errno;
@@ -90,25 +133,28 @@ static int native_descriptor_info(struct md_filesystem *fs,int fd,struct md_fs_i
 }
 void md_fs_native_descriptor(struct md_filesystem *fs,const struct md_fs_request *q, struct md_fs_result *out,
         const struct md_fs_output *output) {
+    out->host_fd=0;
     if (q->operation==MD_FS_FSTAT) {
         out->error=native_descriptor_info(fs,q->directory[0],&out->info);
         if (!out->error) out->error=native_mount_info(fs,q->directory[0],q->mode,&out->info);
-    } else if (q->operation==MD_FS_ACCESS && (!q->path[0] || !*q->path[0])) {
+    } else if (q->operation==MD_FS_ACCESS) {
         struct stat st;
         if (fstat(q->directory[0],&st)) { out->error=-errno; return; }
         char path[PATH_MAX];
         int result=md_procfs_native_metadata(fs,q->directory[0],&st,path,sizeof(path));
         if (result<0) out->error=result;
         else if (result) out->error=q->flags&~(AT_EMPTY_PATH|AT_SYMLINK_NOFOLLOW|MD_AT_EACCESS) ? -EINVAL
-            : md_procfs_task_access(fs,path,&st,q->mode,!!(q->flags&MD_AT_EACCESS));
-    } else if (q->operation==MD_FS_STATFS && (!q->path[0] || !*q->path[0])) {
+            : md_procfs_task_access(fs,path,&st,q->mode);
+        else out->host_fd=1;
+    } else if (q->operation==MD_FS_STATFS) {
         out->error=0;
         md_fs_statfs_result(q->directory[0],0,NULL,out,output);
     } else if (q->operation==MD_FS_GETDENTS) md_fs_directory_read(q,out,output,native_directory,fs);
+    else if (q->operation==MD_FS_SEEKDIR) md_fs_directory_seek(q,out);
     else if (q->operation==MD_FS_READLINK) {
         struct statfs type;
         if (fstatfs(q->directory[0],&type)) { out->error=-errno; return; }
-        if (type.f_type!=PROC_SUPER_MAGIC) return;
+        if (type.f_type!=PROC_SUPER_MAGIC) { out->host_fd=1; return; }
         if (!output || !output->data || !output->capacity) { out->error=-EINVAL; return; }
         /* A pinned proc link has the same target semantics with or without
          * an explicit guest proc mount. Never expose its storage backing. */
@@ -116,7 +162,7 @@ void md_fs_native_descriptor(struct md_filesystem *fs,const struct md_fs_request
         ssize_t n=md_procfs_readlink(fs,&proc,q->directory[0],output->data,output->capacity);
         out->error=n<0 ? (int)n : 0;
         if (n>=0) out->size=(size_t)n;
-    }
+    } else out->host_fd=1;
 }
 
 /* Only a busy descriptor table suspends a proc lookup. Keep the resolved
@@ -326,7 +372,7 @@ static int follow_target(struct md_filesystem *fs,struct proc_target *target,con
         struct stat *metadata) {
     const struct md_fs_anchor *origin=target->origin;
     if (!target->reuse) {
-        if (origin && md_fs_anchor_fd(origin)<0) return -EREMOTE;
+        if (origin && md_fs_anchor_fd(origin)<0) return MD_FS_HOST_PATH;
         target->fd=open(path,O_PATH|O_CLOEXEC);
         return target->fd<0 ? -errno : 0;
     }
@@ -368,7 +414,8 @@ static void native_link(struct md_filesystem *fs, const char *path, int fd, mode
         struct md_fs_output name={.data=output->data,.capacity=output->capacity};
         md_fs_view_execute(fs,&query,out,&name);
         if (!out->error) { if (out->size) --out->size; return; }
-        if (out->error!=-EXDEV) return;
+        if (!out->host_fd) return;
+        out->host_fd=0;
     }
     out->error=0;
     out->size=(size_t)n<output->capacity ? (size_t)n : output->capacity;
@@ -426,7 +473,8 @@ void md_fs_native_boundary(struct md_filesystem *fs, const struct md_inode_bound
                 struct md_fs_request query={.operation=MD_FS_FSTAT,.directory={target.fd,-1},.origin={target.origin,NULL},
                     .mode=q->mode&MD_FS_STAT_MOUNT};
                 md_fs_view_execute(fs,&query,out,output);
-                if (out->error==-EXDEV) {
+                if (out->host_fd) {
+                    out->host_fd=0;
                     out->error=native_descriptor_info(fs,target.fd,&out->info);
                     if (!out->error) mount_error=native_mount_info(fs,target.fd,query.mode,&out->info);
                 }
@@ -445,7 +493,7 @@ void md_fs_native_boundary(struct md_filesystem *fs, const struct md_inode_bound
 finished:
     /* Proc access is caller-affine: a protected task can inspect itself even
      * when this worker cannot. Retry under that task's unchanged credentials. */
-    if (out->error==-EACCES || out->error==-EPERM || out->error==-ENOENT) out->error=-EREMOTE;
+    if (out->error==-EACCES || out->error==-EPERM || out->error==-ENOENT) out->error=MD_FS_HOST_PATH;
     /* A failed probe on an admitted pin must not restart pathname resolution. */
     if (mount_error) out->error=mount_error;
     if (!target.reuse && target.fd>=0) close(target.fd);

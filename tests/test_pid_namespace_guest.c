@@ -1,8 +1,9 @@
 #define _GNU_SOURCE
+#include "test_directory_entries.h"
 #include <assert.h>
 #include <errno.h>
-#include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/ioprio.h>
 #include <linux/capability.h>
 #include <linux/reboot.h>
@@ -24,6 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "test_leader_exit.h"
+#include "test_wait_signal.h"
 
 static void reap(pid_t child) {
     int status=0;
@@ -149,7 +151,7 @@ static void proc_cases(void) {
     link_is("/tmp/pid-proc/thread-self","1/task/1");
     DIR *dir=opendir("/tmp/pid-proc"); assert(dir);
     struct dirent *entry; unsigned processes=0;
-    while ((entry=readdir(dir))) if (entry->d_name[0]>='0' && entry->d_name[0]<='9') {
+    while ((entry=md_test_directory_next(dir))) if (entry->d_name[0]>='0' && entry->d_name[0]<='9') {
         assert(!strcmp(entry->d_name,"1")); ++processes;
     }
     assert(processes==1);
@@ -164,7 +166,7 @@ static void proc_cases(void) {
     fd=openat(dirfd(dir),"1/task/1/stat",O_RDONLY|O_CLOEXEC); assert(fd>=0);
     n=read(fd,text,sizeof(text)-1); assert(n>0); text[n]=0;
     assert(text[0]=='1' && text[1]==' '); close(fd);
-    closedir(dir);
+    assert(!closedir(dir));
     puts("PASS mounted proc namespace: self, thread-self, enumeration and relative namespace handles");
 }
 static void zombie_signal_case(int credentials) {
@@ -329,7 +331,66 @@ static void reaped_debugger_case(int detach) {
     assert(!ptrace(detach ? PTRACE_DETACH : PTRACE_CONT,tracee,NULL,(void *)SIGCHLD)); reap(tracee);
     puts("PASS debugger and recipient retain reaped SIGCHLD identity");
 }
+static void group_waits(void) {
+    pid_t traced=fork(); assert(traced>=0);
+    if (!traced) {
+        assert(!setpgid(0,0));
+        assert(!ptrace(PTRACE_TRACEME,0,NULL,NULL));
+        raise(SIGSTOP);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(traced,&status,0)==traced && WIFSTOPPED(status));
+    pid_t ordinary=fork(); assert(ordinary>=0);
+    if (!ordinary) {
+        assert(!setpgid(0,traced));
+        _exit(17);
+    }
+    /* A real exit is ready while a traced group member has no new event. */
+    siginfo_t info={0};
+    assert(!waitid(P_PID,ordinary,&info,WEXITED|WNOWAIT) && info.si_pid==ordinary);
+    assert(waitpid(-traced,&status,WNOHANG)==ordinary && WIFEXITED(status) && WEXITSTATUS(status)==17);
+    assert(!ptrace(PTRACE_CONT,traced,NULL,NULL));
+    reap(traced);
+
+    traced=fork(); assert(traced>=0);
+    if (!traced) {
+        assert(!ptrace(PTRACE_TRACEME,0,NULL,NULL));
+        raise(SIGSTOP);
+        raise(SIGSTOP);
+        _exit(0);
+    }
+    assert(waitpid(traced,&status,0)==traced && WIFSTOPPED(status));
+    assert(!setpgid(traced,traced));
+    assert(!ptrace(PTRACE_CONT,traced,NULL,NULL));
+    assert(!waitid(P_PID,traced,&info,WSTOPPED|WNOWAIT) && info.si_pid==traced);
+    assert(!waitid(P_PGID,traced,&info,WSTOPPED|WNOWAIT|WNOHANG) && info.si_pid==traced);
+    assert(waitpid(-traced,&status,WNOHANG)==traced && WIFSTOPPED(status));
+    assert(!ptrace(PTRACE_CONT,traced,NULL,NULL));
+    reap(traced);
+    puts("PASS group waits: mixed children and process group change after attach");
+}
+
+static void interrupted_waits(void) {
+    for (int group=0;group<2;++group) for (int id=0;id<2;++id) for (int restart=0;restart<2;++restart) {
+        int release[2]; assert(!pipe(release));
+        pid_t child=fork(); assert(child>=0);
+        if (!child) {
+            close(release[1]);
+            char byte; assert(read(release[0],&byte,1)==1);
+            _exit(0);
+        }
+        close(release[0]);
+        if (group) assert(!setpgid(child,child));
+        test_wait_signal(group ? -child : child,release[1],id,restart);
+        close(release[1]);
+    }
+    puts("PASS interrupted namespace waits: PID and group selectors, EINTR and SA_RESTART");
+}
+
 static void wait_cases(void) {
+    interrupted_waits();
+    group_waits();
     reaped_signal_cases();
     reaped_debugger_case(0); reaped_debugger_case(1);
     reaped_exec_case();
@@ -581,9 +642,36 @@ static void debugger_exec(void) {
     assert(exec_seen);
     puts("PASS debugger nonleader exec reports namespace-visible former TID");
 }
+static void pid_selectors(void) {
+    pid_t pid=getpid(),tid=syscall(SYS_gettid);
+    siginfo_t info={.si_code=SI_QUEUE,.si_pid=pid,.si_uid=getuid()};
+    assert(!syscall(SYS_tgkill,pid,tid,0));
+    assert(!syscall(SYS_rt_tgsigqueueinfo,pid,tid,0,&info));
+    for (int bad=0;bad>=-1;--bad) {
+        assert(syscall(SYS_tgkill,bad,tid,0)==-1 && errno==EINVAL);
+        assert(syscall(SYS_tgkill,pid,bad,0)==-1 && errno==EINVAL);
+        assert(syscall(SYS_tkill,bad,0)==-1 && errno==EINVAL);
+        assert(syscall(SYS_rt_tgsigqueueinfo,bad,tid,0,&info)==-1 && errno==EINVAL);
+        assert(syscall(SYS_rt_tgsigqueueinfo,pid,bad,0,&info)==-1 && errno==EINVAL);
+        assert(syscall(SYS_pidfd_open,bad,0)==-1 && errno==EINVAL);
+    }
+    assert(syscall(SYS_tgkill,INT_MAX,tid,0)==-1 && errno==ESRCH);
+    assert(syscall(SYS_rt_tgsigqueueinfo,pid,INT_MAX,0,&info)==-1 && errno==ESRCH);
+    assert(syscall(SYS_pidfd_open,INT_MAX,0)==-1 && errno==ESRCH);
+    /* A queued send reads the payload before looking up the recipient. */
+    assert(syscall(SYS_rt_tgsigqueueinfo,pid,0,0,NULL)==-1 && errno==EFAULT);
+    assert(syscall(SYS_rt_tgsigqueueinfo,pid,INT_MAX,0,NULL)==-1 && errno==EFAULT);
+    assert(syscall(SYS_rt_sigqueueinfo,INT_MAX,0,NULL)==-1 && errno==EFAULT);
+    info.si_code=SI_USER;
+    assert(syscall(SYS_rt_tgsigqueueinfo,pid,INT_MAX,0,&info)==-1 && errno==EPERM);
+    assert(syscall(SYS_rt_sigqueueinfo,INT_MAX,0,&info)==-1 && errno==EPERM);
+    puts("PASS PID selectors: invalid numbers, missing identities and self");
+}
+
 static int init(void *inherited) {
     printf("pid init self=%d tid=%ld parent=%d\n",getpid(),syscall(SYS_gettid),getppid());
     assert(getpid()==1 && syscall(SYS_gettid)==1 && getppid()==0);
+    pid_selectors();
     inherited_proc_status(2);
     struct ucred outside; socklen_t size=sizeof(outside);
     int fd=*(int *)inherited;
@@ -664,6 +752,12 @@ static void parent_namespace_case(void *stack) {
 }
 int test_pid_namespace_guest(int argc,char **argv) {
     setbuf(stdout,NULL); alarm(30);
+    if (argc==3 && !strcmp(argv[2],"selectors")) {
+        pid_selectors(); return 0;
+    }
+    if (argc==3 && !strcmp(argv[2],"group-waits")) {
+        group_waits(); return 0;
+    }
     if (argc==3 && !strcmp(argv[2],"cleanup")) {
         assert(!rmdir("/tmp/pid-proc") || errno==ENOENT); return 0;
     }

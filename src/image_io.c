@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "host_open.h"
 #include "image_io.h"
+#include "file_write.h"
 #include "image_sink.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -9,16 +10,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-int md_image_write(int fd, const void *buffer, size_t size) {
-    const unsigned char *p = buffer;
-    while (size) {
-        ssize_t n = write(fd, p, size);
-        if (n < 0) { if (errno == EINTR) continue; return -errno; }
-        if (!n) return -EIO;
-        p += n; size -= (size_t)n;
-    }
-    return 0;
-}
 int md_image_finish_file(int fd, int result) {
     if (!result && fsync(fd)) result = -errno;
     if (close(fd) && !result) result = -errno;
@@ -27,7 +18,7 @@ int md_image_finish_file(int fd, int result) {
 int md_image_save(int directory, const char *name, const char *text) {
     int fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -errno;
-    return md_image_finish_file(fd, md_image_write(fd, text, strlen(text)));
+    return md_image_finish_file(fd, md_file_write_all(fd, text, strlen(text)));
 }
 int md_image_read(int fd, size_t limit, char **out) {
     *out = NULL;
@@ -73,7 +64,7 @@ int md_image_sink_begin(struct md_image_sink *s, int fd, uint64_t limit, char di
 }
 int md_image_sink_write(struct md_image_sink *s, const void *data, size_t size) {
     if (size > s->limit - s->size) return -EFBIG;
-    int r = s->fd < 0 ? 0 : md_image_write(s->fd, data, size);
+    int r = s->fd < 0 ? 0 : md_file_write_all(s->fd, data, size);
     if (!r && s->digest && mbedtls_sha256_update(&s->hash, data, size)) r = -EIO;
     if (!r) s->size += size;
     return r;

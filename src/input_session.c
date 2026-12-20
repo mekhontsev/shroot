@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "input_session.h"
+#include "file_write.h"
 #include "input_devices.h"
 #include "input_uinput.h"
 #include "device_events.h"
@@ -69,14 +70,7 @@ static int text_file(int root,const char *path,const char *format,...) {
     if (length<0 || (size_t)length>=sizeof(text)) return -EOVERFLOW;
     int fd=openat(root,path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0644);
     if (fd<0) return -errno;
-    int error=0; size_t offset=0;
-    while (offset<(size_t)length) {
-        ssize_t n=write(fd,text+offset,(size_t)length-offset);
-        if (n<0 && errno==EINTR) continue;
-        if (n<=0) { error=n<0 ? -errno : -EIO; break; }
-        offset+=(size_t)n;
-    }
-    close(fd); return error;
+    return md_file_write_close(fd,text,(size_t)length);
 }
 static int link_file(int root,const char *target,const char *path) {
     return symlinkat(target,root,path) ? -errno : 0;

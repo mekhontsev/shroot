@@ -5,11 +5,35 @@
 #include "statx_abi.h"
 #include <fcntl.h>
 #include <errno.h>
+#include <linux/fs.h>
 #include <linux/mount.h>
 #include <sys/syscall.h>
 
 /* Scalar decoding is shared by stopped-task capture and the task-local adapter.
  * Capturing operands and deciding host boundaries remain their owners' jobs. */
+static inline int md_fs_name_flags_valid(long nr,unsigned arg2,unsigned arg4) {
+    /* Reject invalid namespace mutations before copying either pathname. */
+    switch (nr) {
+    case SYS_unlinkat: return !(arg2&~AT_REMOVEDIR);
+    case SYS_linkat: return !(arg4&~(AT_EMPTY_PATH|AT_SYMLINK_FOLLOW));
+    case SYS_renameat2:
+        if (arg4&RENAME_EXCHANGE) return arg4==RENAME_EXCHANGE;
+        return !(arg4&~(RENAME_NOREPLACE|RENAME_WHITEOUT));
+    default: return 1;
+    }
+}
+/* Only at syscall capture: an internal request may already hold a resolved
+ * object (e.g. /proc/self/fd/N) and legitimately have no name left. */
+static inline int md_fs_empty_path_operand(long nr,unsigned arg4) {
+    switch (nr) {
+    case SYS_readlinkat: return 1;
+    case SYS_linkat: return !!(arg4&AT_EMPTY_PATH);
+    case SYS_newfstatat: case SYS_statx: case SYS_faccessat2:
+    case SYS_fchmodat2: case SYS_fchownat: case SYS_utimensat:
+        return 1; /* Metadata decoders validate flags, including AT_EMPTY_PATH. */
+    default: return 0;
+    }
+}
 static inline int md_fs_stat_flags(long nr,unsigned arg2,unsigned arg3) {
     unsigned flags=arg3;
     if (nr==SYS_statx) {

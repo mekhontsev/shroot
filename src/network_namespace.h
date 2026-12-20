@@ -59,7 +59,7 @@ struct md_fd_object *md_network_socket_new(struct md_network_namespace *);
 int md_network_socket_offline(const struct md_fd_object *);
 int md_network_socket_control(const struct md_fd_object *);
 struct md_network_namespace *md_network_socket_namespace(const struct md_fd_object *);
-int md_network_interface_ioctl(unsigned long);
+int md_network_interface_ioctl(unsigned);
 int md_network_netlink_destination(const struct md_network_send *,uint32_t *groups);
 int md_network_socket_open(struct md_network_namespace *, const struct md_identity *, int family, int type, int protocol,
     struct md_fd_object **, int *fd);

@@ -9,6 +9,7 @@
 #include "native_identity.h"
 #include "bpf_request.h"
 #include "filesystem_ioctl.h"
+#include "proc_paths.h"
 #include <errno.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -53,12 +54,12 @@ int md_fs_result_valid(const struct md_fs_request *request, const struct md_fs_r
     int opens=descriptor_result(request)!=MD_FS_NO_DESCRIPTOR;
     int socket_pin=operation==MD_FS_SOCKET_ADDRESS && request->flags==MD_FS_SOCKET_PIN && !reply->size;
     if (socket_pin) opens=1;
-    if (reply->error > 0 || reply->error < -4095 || reply->host_path>2
+    /* A handoff can only select an operand the caller actually supplied. */
+    if (reply->host_fd && (reply->host_fd!=1 || reply->error!=-EXDEV
+            || (request->directory[0]<0 && request->directory[0]!=AT_FDCWD && !request->capture[0].path)
+            || !md_fs_descriptor_fallback(request))) return 0;
+    if (reply->error > 0 || reply->error < -4095
             || (reply->proc_namespace && !reply->host_path)
-            || (reply->host_path==2 && operation!=MD_FS_LINK && operation!=MD_FS_RENAME
-                && (operation!=MD_FS_MOUNT || (request->mode!=MD_FS_MOUNT_BIND
-                && request->mode!=MD_FS_MOUNT_PIVOT && request->mode!=MD_FS_MOUNT_MOVE
-                && request->mode!=MD_FS_MOUNT_MOVE_FD)))
             || reply->open_completion.kind > MD_OPEN_CALLER || reply->open_completion.kind < MD_OPEN_READY
             || (reply->open_completion.kind && (reply->error || reply->host_path || reply->size
                 || (operation != MD_FS_OPEN && operation != MD_FS_REOPEN && operation != MD_FS_OPEN_OBJECT && !peer)
@@ -126,6 +127,18 @@ int md_fs_result_valid(const struct md_fs_request *request, const struct md_fs_r
     if (reply->host_path && (reply->error || reply->position || !reply->size || reply->size>PATH_MAX || data[0]!='/')) return 0;
     if (!reply->error && (path || reply->host_path)
             && (!reply->size || data[reply->size-1] || md_length(data)!=reply->size-1)) return 0;
+    if (reply->host_path) {
+        unsigned index=reply->host_path-1;
+        if (index>1 || (index && !md_fs_has_second_path(request))) return 0;
+        if (!request->path[index] || !*request->path[index]) {
+            /* readlinkat(pin, "") can select an already pinned proc link.
+             * Only its task-relative text needs the reader's namespace. */
+            if (operation!=MD_FS_READLINK || !reply->proc_namespace
+                    || (request->directory[0]<0 && !request->capture[0].path)) return 0;
+            struct md_proc_path ref=md_proc_path_for(data,0,0);
+            if (!md_proc_magic_link(md_proc_target_kind(&ref)) || !ref.tail || *ref.tail) return 0;
+        }
+    }
     if (!reply->error && !reply->host_path && operation == MD_FS_OPEN_IMAGE) {
         const struct md_image_identity *image = (const void *)data;
         int valid = reply->size > offsetof(struct md_image_identity, path) + 1
@@ -249,7 +262,7 @@ long md_fs_receive_reply(int socket,unsigned timeout_ms,
     }
     struct md_fs_result result={.error=reply->error,.fd=rights.count ? rights.fd[0] : -1,
         .info=reply->info,.size=reply->size,.position=reply->position,.host_path=reply->host_path,
-        .proc_namespace=reply->proc_namespace,
+        .host_fd=reply->host_fd,.proc_namespace=reply->proc_namespace,
         .open_completion={.kind=(enum md_open_kind)reply->open_completion,.control=rights.count>1 ? rights.fd[1] : -1}};
     if (!md_fs_result_valid(request,&result,reply->data,capacity,rights.count)) {
         md_fs_close_rights(&rights); return -EPROTO;

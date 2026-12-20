@@ -1,12 +1,12 @@
 #define _GNU_SOURCE
 #include "socket_abi.h"
+#include "iovec_abi.h"
 #include "network_calls.h"
 #include "network_endpoint.h"
 #include "network_packet.h"
 #include "network_ioctl.h"
 #include "adapter_buffer.h"
 #include "fs_buffer.h"
-#include "fd_filter.h"
 #include "interception.h"
 #include "socket_ancillary.h"
 #include "socket_calls.h"
@@ -32,12 +32,7 @@ long md_network_open(const unsigned long *a) {
     struct md_fs_buffer_frame *frame=(void *)memory;
     long result=md_guest_buffer_control(MD_BUFFER_NETWORK_OPEN,0,0);
     if (!result) result=md_adapter_receive_fd(frame,a[1]&SOCK_CLOEXEC,MD_FS_BUFFER_RIGHTS_BEGIN);
-    unsigned selectors=result>=0 ? frame->reply.result.selectors : 0;
-    long released=md_adapter_buffer_release();
-    if (result>=0) {
-        long armed=released ? released : md_fd_filter_arm_mask(selectors,(int)result);
-        if (armed<0) { RAW1(close,result); return armed; }
-    }
+    md_adapter_buffer_release();
     return result;
 }
 static long copy_output(void *target,void *length_address,const void *data,unsigned bytes,unsigned reported) {
@@ -46,6 +41,12 @@ static long copy_output(void *target,void *length_address,const void *data,unsig
 }
 static unsigned device_name_size(unsigned size) {
     return size<IFNAMSIZ ? size : IFNAMSIZ-1;
+}
+/* Validate the syscall's input length before copying guest memory or
+ * applying transport-specific size limits. getsockopt takes a pointer. */
+static int invalid_input_length(long nr,const unsigned long *a) {
+    if (nr==SYS_bind || nr==SYS_connect) return a[2]>sizeof(struct sockaddr_storage);
+    return nr==SYS_setsockopt && (int)a[4]<0;
 }
 static int queue_option(unsigned long level,unsigned long option) {
     if (level!=SOL_SOCKET) return 0;
@@ -125,15 +126,14 @@ long md_network_data_call(long nr,const unsigned long *a,int local_option) {
     int option=device || transport;
     if (nr==SYS_read || nr==SYS_write || nr==SYS_readv || nr==SYS_writev
             || md_socket_payload_native(nr,a[4])
-            || (nr==SYS_getsockopt && !option) || (nr==SYS_ioctl && (a[1]==FIONBIO || a[1]==FIONREAD || a[1]==TIOCOUTQ)))
+            || ((nr==SYS_getsockopt || nr==SYS_setsockopt) && !option)
+            || (nr==SYS_ioctl && (a[1]==FIONBIO || a[1]==FIONREAD || a[1]==TIOCOUTQ)))
         return md_raw(nr,a[0],a[1],a[2],a[3],a[4],a[5]);
-    if (nr==SYS_setsockopt && !option) {
-        return md_raw(nr,a[0],a[1],a[2],a[3],a[4],a[5]);
-    }
     if (nr==SYS_sendto || nr==SYS_recvfrom || nr==SYS_sendmsg || nr==SYS_recvmsg)
         return data_message(nr,a,NULL,NULL);
     if (nr!=SYS_bind && nr!=SYS_connect && nr!=SYS_accept && nr!=SYS_accept4 && nr!=SYS_listen
             && nr!=SYS_getsockname && nr!=SYS_getpeername && !option) return -EOPNOTSUPP;
+    if (invalid_input_length(nr,a)) return -EINVAL;
     long address=md_adapter_buffer_take(); if (address<0) return address;
     struct md_task_receive_frame *frame=(void *)address;
     frame->input=(struct md_task_receive){.socket=(int)a[0]};
@@ -141,28 +141,20 @@ long md_network_data_call(long nr,const unsigned long *a,int local_option) {
     frame->io.size=0;
     long result=0;
     if (device && nr==SYS_setsockopt) {
-        unsigned length=(unsigned)a[4];
-        if ((int)length<0) result=-EINVAL;
-        else {
-            length=device_name_size(length);
-            frame->io.address_size=length;
-            result=md_read_memory(&frame->io.address,(void *)a[3],length);
-            ((char *)&frame->io.address)[length]=0;
-        }
+        unsigned length=device_name_size((unsigned)a[4]);
+        frame->io.address_size=length;
+        result=md_read_memory(&frame->io.address,(void *)a[3],length);
+        ((char *)&frame->io.address)[length]=0;
     } else if (transport && nr==SYS_setsockopt) {
-        if ((int)a[4]<0 || a[4]>sizeof(frame->io.control)) result=-EINVAL;
+        if (a[4]>sizeof(frame->io.control)) result=-EINVAL;
         else {
             frame->io.address_size=a[4];
             result=md_read_memory(frame->io.control,(void *)a[3],a[4]);
         }
+    } else if (nr==SYS_bind || nr==SYS_connect) {
+        frame->io.address_size=a[2];
+        result=md_read_memory(&frame->io.address,(void *)a[1],a[2]);
     } else if (option) result=md_read_memory(&frame->io.address_size,(void *)a[4],sizeof(socklen_t));
-    if (nr==SYS_bind || nr==SYS_connect) {
-        if (a[2]>sizeof(frame->io.address)) result=-EINVAL;
-        else {
-            frame->io.address_size=a[2];
-            result=md_read_memory(&frame->io.address,(void *)a[1],a[2]);
-        }
-    }
     if (!result) result=md_socket_capture_inputs(md_guest_buffer_control(MD_BUFFER_NETWORK_DATA,0,0),
         &frame->capture,&frame->input.socket,1);
     if (result==MD_IPC_TASK_IO) result=md_guest_buffer_control(MD_FS_BUFFER_IPC_RECEIVE,0,0);
@@ -173,18 +165,14 @@ long md_network_data_call(long nr,const unsigned long *a,int local_option) {
         result=md_socket_address_output((void *)a[1],(void *)a[2],&frame->io.address,frame->io.address_size);
     long dropped=md_guest_buffer_control(MD_FS_BUFFER_RECEIVED_DROP,0,0);
     if (!result && dropped) result=dropped;
-    unsigned selectors=0;
     if (!result && (nr==SYS_accept || nr==SYS_accept4)) {
         struct md_fs_buffer_frame *delivery=(void *)address;
         delivery->transfer=MD_FS_BUFFER_RIGHTS;
         result=md_adapter_receive_fd(delivery,nr==SYS_accept4 ? a[3]&SOCK_CLOEXEC : 0,MD_FS_BUFFER_RIGHTS_BEGIN);
-        if (result>=0) selectors=delivery->reply.result.selectors;
+        md_adapter_buffer_release();
+        return result;
     }
     long released=md_adapter_buffer_release();
-    if (result>=0 && (nr==SYS_accept || nr==SYS_accept4)) {
-        long armed=released ? released : md_fd_filter_arm_mask(selectors,(int)result);
-        if (armed<0) { RAW1(close,result); return armed; }
-    }
     return result ? result : released;
 }
 static long control_call(long nr,const unsigned long *a,enum md_packet_prefix prefix) {
@@ -203,6 +191,7 @@ static long control_call(long nr,const unsigned long *a,enum md_packet_prefix pr
         return RAW3(ioctl,a[0],a[1],a[2]);
     if (nr==SYS_read || nr==SYS_readv || nr==SYS_recvfrom || nr==SYS_recvmsg || nr==SYS_recvmmsg)
         return md_network_packet_receive(nr,a,prefix);
+    if (invalid_input_length(nr,a)) return -EINVAL;
     size_t size=0; const void *input=NULL;
     socklen_t option_capacity=0;
     if (nr==SYS_getsockopt) {
@@ -231,7 +220,9 @@ static long control_call(long nr,const unsigned long *a,enum md_packet_prefix pr
             error=md_read_memory(&destination.value,message.msg_name,destination.size); if (error) return error;
         }
     } else if (nr==SYS_writev) {
-        message.msg_iov=(void *)a[1]; message.msg_iovlen=a[2];
+        int count=md_iov_syscall_count(a[2]);
+        if (count<=0) return count;
+        message.msg_iov=(void *)a[1]; message.msg_iovlen=(unsigned)count;
     }
     else if (nr==SYS_ioctl) {
         input=(void *)a[2];
@@ -258,10 +249,7 @@ static long control_call(long nr,const unsigned long *a,enum md_packet_prefix pr
         }
     } else if (nr==SYS_setsockopt) {
         size=a[4]; input=(void *)a[3];
-        if (a[1]==SOL_SOCKET && a[2]==SO_BINDTODEVICE) {
-            if ((int)size<0) return -EINVAL;
-            size=device_name_size((unsigned)size);
-        }
+        if (a[1]==SOL_SOCKET && a[2]==SO_BINDTODEVICE) size=device_name_size((unsigned)size);
         if (a[1]==SOL_SOCKET && a[2]==SO_ATTACH_FILTER) {
             if (size!=sizeof(struct sock_fprog)) return -EINVAL;
             struct sock_fprog program;
@@ -286,6 +274,9 @@ static long control_call(long nr,const unsigned long *a,enum md_packet_prefix pr
                 md_socket_vectors_close(&vectors); return -EMSGSIZE;
             }
             size+=message.msg_iov[i].iov_len;
+        }
+        if (nr==SYS_writev && !size) {
+            md_socket_vectors_close(&vectors); return 0;
         }
     }
     long memory=size>MD_NETWORK_BUFFER_SIZE

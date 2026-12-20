@@ -11,10 +11,30 @@ from test_oci_services import Suite
 import proot_fixture
 
 
+def native_libc_launch(suite, program, directory, *, loader=None, environment=()):
+    command = [program, directory]
+    if loader:
+        # A stock loader cannot load the launcher's host-libc interposer.
+        command = [loader, '--library-path', str(Path(loader).parent), *command]
+        environment = ['LD_PRELOAD=', 'LD_LIBRARY_PATH=', *environment]
+    command[0] = suite.executor.native_path(command[0])
+    return ['env', *environment, *command] if environment else command
+
+
+def native_libc_abi(suite, launch, *, checks_only, label=''):
+    """Keep ABI failures distinct from host policy blocking libc before main."""
+    result = suite.observe([*launch, 'abi'], quiet=True)
+    if result['exitCode'] == 159 and not suite.native_capability(launch[:-1], 'startup'):
+        assert checks_only, 'Timing requires a working native libc control'
+        return False
+    assert result['exitCode'] == 0 and label + ' ABI: absent provider' in result['output'], result
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
-    parser.add_argument('musl', type=Path)
+    parser.add_argument('fixture', type=Path, help='Stock libc probe bundle')
     parser.add_argument('--libc-kind', choices=('musl', 'glibc'), default='musl')
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--cpu-mask', default='3')
@@ -54,33 +74,22 @@ def main():
         if args.directory_mode == 'imported':
             suite.command(['mkdir', root + '/bench'])
         files = [(args.build / 'libshroot_guest_service.so', suite.base + '/service')]
-        if args.libc_kind == 'musl':
-            files += [(args.musl / 'sysroot/lib/libc.so', root + loader)]
-        else:
+        files.append((args.fixture / loader.lstrip('/'), root + loader))
+        if args.libc_kind == 'glibc':
             suite.command(['ln', '-s', 'lib', root + '/lib64'])
-            for name in ('ld-linux-aarch64.so.1', 'libc.so.6', 'libgcc_s.so.1'):
-                source = next(p for p in (args.musl / 'sysroot/lib64' / name,
-                                         args.musl / 'sysroot/lib' / name,
-                                         args.musl / 'sysroot/usr/lib' / name) if p.is_file())
-                files += [(source, root + '/lib/' + name)]
-        files += [(args.musl / ('probe-' + kind), root + '/bin/' + kind) for kind in ('static', 'dynamic')]
+            for name in ('libc.so.6', 'libgcc_s.so.1'):
+                files.append((args.fixture / 'lib' / name, root + '/lib/' + name))
+        files += [(args.fixture / ('probe-' + kind), root + '/bin/' + kind) for kind in ('static', 'dynamic')]
         if args.busybox:
             files += [(args.busybox, root + '/bin/busybox'),
                       (Path(__file__).parent / 'fixtures/cooperative-userspace.sh', root + '/bin/userspace-check')]
         suite.report['libcFixtureHashes'] = {}
         for source, target in files:
-            with source.open('rb') as stream:
-                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-            suite.upload(source, target)
-            assert suite.command(['sha256sum', target], quiet=True).split()[0] == digest
-            suite.report['libcFixtureHashes'][str(source)] = digest
-            suite.chmod('700', target)
+            suite.report['libcFixtureHashes'][str(source)] = suite.stage_binary(source, target)
         for kind in ('static', 'dynamic'):
-            command = [root + '/bin/' + kind, native, 'abi']
-            if kind == 'dynamic':
-                command = [root + loader, '--library-path', root + '/lib', *command]
-            output = suite.command(command)
-            assert label + ' ABI: absent provider' in output
+            command = native_libc_launch(suite, root + '/bin/' + kind, native,
+                                         loader=root + loader if kind == 'dynamic' else None)
+            native_libc_abi(suite, command, checks_only=args.checks_only, label=label)
         suite.command([suite.base + '/service', '--import', root, suite.base + '/store'])
         guest = [suite.runner, '--store', suite.base + '/store', '--user', '0:0', '--']
         reference = None
@@ -100,14 +109,11 @@ def main():
             return [reference if mode.startswith('reference') else guest[0], *guest[1:-1],
                     '--env', 'SHROOT_MACHINE_ENTRY=' + ('0' if kernel_mode(mode) else '1')]
 
-        def executable(mode, kind='static'):
-            return ['/bin/' + kind]
-
         guest_modes = ['kernel', 'entry'] + (['reference'] if reference else []) \
             + (['reference-kernel'] if args.reference_kernel else [])
         for kind in ('static', 'dynamic'):
             for mode in guest_modes:
-                output = suite.command([*launch(mode), '--statistics', '--', *executable(mode, kind), '/bench', 'check'])
+                output = suite.command([*launch(mode), '--statistics', '--', '/bin/' + kind, '/bench', 'check'])
                 assert label + ': real libc metadata, threads, cancellation, signal longjmp, fork/exec and seccomp' in output
                 assert label + ' FD:' in output and label + ' paths:' in output
                 assert label + ' cancellation:' in output
@@ -147,7 +153,18 @@ def main():
             proot = invocation + prefix + ['/bin/static', '/bench']
         samples = []
         suite.report['samples'] = samples
+        native_command = native_libc_launch(suite, root + '/bin/static', native)
         modes = ['native', *(['proot'] if proot else []), *guest_modes]
+
+        def workload_command(mode, workload, count, *, statistics):
+            if mode == 'native':
+                prefix = native_command
+            elif mode == 'proot':
+                prefix = proot
+            else:
+                prefix = [*launch(mode), *(['--statistics'] if statistics else []), '--', '/bin/static', '/bench']
+            return ['taskset', args.cpu_mask, *prefix, workload, str(count), *(['filtered'] if args.sandbox else [])]
+
         counts = dict(metadata=32768, **{'metadata-absolute': 32768, 'metadata-dirfd': 32768, 'metadata-fd': 32768, 'opens-cloexec': 4096,
                       'opens-write': 4096, 'opens-create': 4096, 'opens-truncate': 4096, 'files-create': 2048,
                       'native-stream': 65536, 'native-vector': 65536},
@@ -162,15 +179,9 @@ def main():
                 if round_number % 2:
                     order.reverse()
                 for mode in order:
-                    if mode == 'native':
-                        command = [root + '/bin/static', native, workload, str(count)]
-                    elif mode == 'proot':
-                        command = [*proot, workload, str(count)]
-                    else:
-                        command = [*launch(mode), *(['--statistics'] if args.sample_statistics else []),
-                                   '--', *executable(mode), '/bench', workload, str(count)]
+                    command = workload_command(mode, workload, count, statistics=args.sample_statistics)
                     with observe_suite_cpu(suite) as cpu:
-                        output = suite.command(['taskset', args.cpu_mask, *command, *(['filtered'] if args.sandbox else [])], quiet=True)
+                        output = suite.command(command, quiet=True)
                     record = next(json.loads(line) for line in output.splitlines() if line.startswith('{"workload"'))
                     record.update(mode=mode, round=round_number, cpu=cpu)
                     if args.sample_statistics:
@@ -189,8 +200,7 @@ def main():
                     print(json.dumps({k: v for k, v in record.items() if k not in ('statistics', 'cpu')}), flush=True)
             if args.profile:
                 for mode in guest_modes:
-                    suite.command(['taskset', args.cpu_mask, *launch(mode), '--statistics', '--',
-                                   *executable(mode), '/bench', workload, str(count), *(['filtered'] if args.sandbox else [])])
+                    suite.command(workload_command(mode, workload, count, statistics=True))
         suite.report['mediansMs'] = {
             workload: {mode: statistics.median(r['nanoseconds'] for r in samples
                                                if r['mode'] == mode and r['workload'] == workload) / 1e6
@@ -222,9 +232,8 @@ def main():
                     'fixture changed during runtime checks'
         suite.report['libcFixturesUnchanged'] = True
         suite.report['passed'] = True
-        suite.command(['rm', '-rf', suite.base])
     finally:
-        suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

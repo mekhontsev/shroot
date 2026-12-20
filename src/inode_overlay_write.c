@@ -4,7 +4,6 @@
 #include "inode_xattr.h"
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
@@ -46,13 +45,19 @@ int mdi_overlay_rename_directory(struct md_inode_store *s,const struct mdi_node 
     int r=link_info(s,node,id,&lower);
     return r ? r : lower ? -EXDEV : 0;
 }
+static int copy_permission(struct md_inode_store *s,const struct mdi_node *node,int lower,const char *upper) {
+    return s->lifetime->overlay_identity && lower && !*upper && node->kind==S_IFREG
+        ? mdi_permission_as(s,node,R_OK,s->lifetime->overlay_identity) : 0;
+}
 int mdi_overlay_touch(struct md_inode_store *s,const struct mdi_node *node) {
     struct mdi_overlay_writer *w=s->overlay;
     if (!w || w->flushing || node->native) return 0;
-    char upper[33]; int lower=0;
-    int r=s->lifetime->overlay_identity ? link_info(s,node,upper,&lower) : 0;
-    if (!r && s->lifetime->overlay_identity && lower && !*upper && node->kind==S_IFREG)
-        r=mdi_permission_as(s,node,R_OK,s->lifetime->overlay_identity);
+    int r=0;
+    if (s->lifetime->overlay_identity && node->kind==S_IFREG) {
+        char upper[33]; int lower=0;
+        r=link_info(s,node,upper,&lower);
+        if (!r) r=copy_permission(s,node,lower,upper);
+    }
     if (!r) r=mdi_bind_id(w->touch,1,node->id);
     if (!r) r=mdi_sql_error(mdi_step(s,w->touch));
     return mdi_query_release(w->touch,r);
@@ -106,49 +111,57 @@ static int set_name(struct md_inode_store *s,const struct mdi_node *parent,const
     if (!r && node) r=mdi_event(u,parent->id,node,name,IN_CREATE,NULL);
     return r;
 }
-static int promote(struct md_inode_store *s,const char *id,struct mdi_node *upper,unsigned depth) {
+enum promotion { UPPER_PARENT, UPPER_TARGET, SYNC_DIRTY_OBJECT };
+static int promote(struct md_inode_store *s,struct mdi_node *node,struct mdi_node *upper,
+        enum promotion purpose,unsigned depth) {
     if (depth>256) return -ELOOP;
-    struct mdi_node node;
-    int r=mdi_node(s,id,&node);
     char mapped[33]; int lower=0;
-    if (!r) r=link_info(s,&node,mapped,&lower);
+    int r=link_info(s,node,mapped,&lower);
     struct md_inode_store *u=&s->overlay->upper;
-    if (!r && *mapped) r=mdi_node(u,mapped,upper);
-    if (!r && node.kind==S_IFREG) r=mdi_copy_up(s,&node);
+    if (!r && *mapped) {
+        r=mdi_node(u,mapped,upper);
+        if (r || purpose==UPPER_PARENT) return r;
+        if (purpose==UPPER_TARGET) {
+            /* An existing mapping does not prove that the linked body is
+             * still the same. Directory access is checked by set_name. */
+            struct stat st;
+            return mdi_backing_stat(s,node,&st);
+        }
+    }
+    /* A name-only change may be the first request to copy this lower body.
+     * An already prepared dirty body was authorized before its metadata changed. */
+    if (!r && (purpose==UPPER_TARGET || node->shared)) r=copy_permission(s,node,lower,mapped);
+    if (!r && node->kind==S_IFREG) r=mdi_copy_up(s,node);
+    struct stat observed;
+    if (!r) r=mdi_stat(s,node,&observed);
     if (!r && !*mapped) {
-        if (node.kind==S_IFREG) {
-            r=mdi_import_shared(u,0,node.backing,upper);
-            if (!r) r=mdi_bind_body(s,&node,upper);
-        } else if (node.kind==S_IFDIR || node.kind==S_IFLNK || node.kind==S_IFIFO || node.kind==S_IFSOCK
-                || node.kind==S_IFCHR || node.kind==S_IFBLK) {
-            char target[PATH_MAX];
-            if (node.kind==S_IFLNK) {
-                ssize_t n=readlinkat(s->objects,node.backing,target,sizeof(target));
-                if (n<0) r=-errno;
-                else if ((size_t)n==sizeof(target)) r=-ENAMETOOLONG;
-                else target[n]=0;
-            }
+        if (node->kind==S_IFREG) {
+            r=mdi_import_shared(u,0,node->backing,mdi_physical_id(node),upper);
+            if (!r) r=mdi_bind_body(s,node,upper);
+        } else {
             int fd=-1;
-            if (!r) r=mdi_allocate(u,node.kind,0700,O_RDWR,node.kind==S_IFLNK ? target : NULL,
-                mdi_root(u),upper,&fd);
+            r=mdi_overlay_allocate_special(u,mdi_root(u),s,node,upper,&fd);
             if (fd>=0) close(fd);
-            if (!r && node.kind==S_IFDIR) r=mdi_bind_body(s,&node,upper);
-            if (!r && node.kind==S_IFDIR && !lower) r=mdi_xattr_virtual_set(u,upper,
+            if (!r && node->kind==S_IFDIR) r=mdi_bind_body(s,node,upper);
+            if (!r && node->kind==S_IFDIR && !lower) r=mdi_xattr_virtual_set(u,upper,
                 s->overlay->user_xattr ? "user.overlay.opaque" : "trusted.overlay.opaque","y",1);
-        } else r=-EOPNOTSUPP;
-        if (!r) r=mdi_xattr_virtual_copy(u,upper,s,&node,MDI_XATTR_COPY_UP);
+        }
+        if (!r) r=mdi_xattr_virtual_copy(u,upper,s,node,MDI_XATTR_COPY_UP);
         sqlite3_stmt *q=NULL;
         if (!r) r=mdi_prepare(s,"INSERT INTO overlay_links(object,upper,lower) VALUES(?1,?2,0) "
             "ON CONFLICT(object) DO UPDATE SET upper=excluded.upper",&q);
-        if (!r) r=mdi_bind_id(q,1,node.id);
+        if (!r) r=mdi_bind_id(q,1,node->id);
         if (!r) r=mdi_bind_id(q,2,upper->id);
         if (!r) r=mdi_sql_error(mdi_step(s,q));
         sqlite3_finalize(q);
-    } else if (!r && node.kind==S_IFREG) r=mdi_bind_body(s,&node,upper);
-    if (!r) r=mdi_overlay_metadata(u,upper,s,&node,NULL,MDI_WRITE_UPPER);
+    } else if (!r && node->kind==S_IFREG) r=mdi_bind_body(s,node,upper);
+    if (!r) r=mdi_overlay_metadata(u,upper,s,node,&observed,MDI_WRITE_UPPER);
+    if (r || *mapped) return r;
+    /* Only first publication needs the complete set of existing aliases.
+     * Subsequent namespace changes have individual entries in overlay_names. */
     sqlite3_stmt *q=NULL;
-    if (!r) r=mdi_prepare(s,"SELECT parent,name FROM names WHERE object=?1",&q);
-    if (!r) r=mdi_bind_id(q,1,node.id);
+    r=mdi_prepare(s,"SELECT parent,name FROM names WHERE object=?1",&q);
+    if (!r) r=mdi_bind_id(q,1,node->id);
     while (!r) {
         int next=mdi_step(s,q);
         if (next==SQLITE_DONE) break;
@@ -156,21 +169,27 @@ static int promote(struct md_inode_store *s,const char *id,struct mdi_node *uppe
         char parent[33],name[NAME_MAX+1];
         r=mdi_read_id(q,0,parent);
         if (!r) r=mdi_read_name(q,1,name);
-        struct mdi_node upper_parent;
-        if (!r) r=promote(s,parent,&upper_parent,depth+1);
+        struct mdi_node base,upper_parent;
+        if (!r) r=mdi_node(s,parent,&base);
+        if (!r) r=promote(s,&base,&upper_parent,UPPER_PARENT,depth+1);
         if (!r) r=set_name(s,&upper_parent,name,upper);
     }
-    sqlite3_finalize(q); return r;
+    sqlite3_finalize(q);
+    /* A caller about to publish a child needs the copied owner, mode and ACL,
+     * not the mounter's temporary allocation permissions. */
+    if (!r && purpose==UPPER_PARENT) r=mdi_node(u,upper->id,upper);
+    return r;
 }
 static int sync_name(struct md_inode_store *s,const char *parent,const char *name) {
     struct mdi_node up,node,base;
-    int r=promote(s,parent,&up,0);
-    if (!r) r=mdi_node(s,parent,&base);
-    int found=r ? r : mdi_lookup(s,&base,name,&node,NULL,NULL);
+    int r=mdi_node(s,parent,&base);
+    if (!r) r=promote(s,&base,&up,UPPER_PARENT,0);
+    if (r) return r;
+    int found=mdi_lookup(s,&base,name,&node,NULL,NULL);
     if (found && found!=-ENOENT) return found;
     if (!found) {
         struct mdi_node target;
-        r=promote(s,node.id,&target,0);
+        r=promote(s,&node,&target,UPPER_TARGET,0);
         return r ? r : set_name(s,&up,name,&target);
     }
     sqlite3_stmt *q=NULL;
@@ -208,8 +227,9 @@ int mdi_overlay_flush(struct md_inode_store *s) {
         if (next!=SQLITE_ROW) { r=mdi_sql_failure(next); break; }
         char id[33];
         r=mdi_read_id(q,0,id);
-        struct mdi_node upper;
-        if (!r) r=promote(s,id,&upper,0);
+        struct mdi_node node,upper;
+        if (!r) r=mdi_node(s,id,&node);
+        if (!r) r=promote(s,&node,&upper,SYNC_DIRTY_OBJECT,0);
     }
     sqlite3_finalize(q); q=NULL;
     if (!r) r=mdi_prepare(s,"SELECT parent,name FROM temp.overlay_names",&q);

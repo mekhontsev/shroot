@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "temporary_directory.h"
+#include "file_write.h"
 #include "host_open.h"
 #include "private_tree.h"
 #include "private_stage.h"
@@ -65,9 +66,7 @@ int md_temporary_directory_create(int parent,int collect_abandoned) {
         if (fd<0) r=-errno;
         else {
             struct identity data={0x4d445444U,1,(uint64_t)st.st_dev,(uint64_t)st.st_ino};
-            ssize_t n=write(fd,&data,sizeof(data));
-            if (n!=sizeof(data)) r=n<0 ? -errno : -EIO;
-            if (close(fd) && !r) r=-errno;
+            r=md_file_write_close(fd,&data,sizeof(data));
         }
     }
     if (r && root>=0) {

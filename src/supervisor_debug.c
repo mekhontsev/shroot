@@ -113,7 +113,7 @@ void debugger_signal_translate(pid_t observer,const struct md_signal_origin *ori
 
 pid_t debugger_visible_pid(pid_t observer,pid_t native) {
     struct thread *t=find_thread(observer);
-    return t ? visible_pid(t,native) : 0;
+    return t ? wait_visible_pid(t,native) : 0;
 }
 
 pid_t debugger_native_pid(pid_t observer,pid_t visible) {
@@ -254,9 +254,14 @@ int debugger_interrupt(pid_t pid) {
     if (!t) return -ESRCH;
     entry_wait_complete(t,-EINTR);
     /* An owned stop already queued by clone is itself the interruption boundary. */
-    if (t->kernel_stopped || birth_stop_pending(t)) return 0;
-    if (native_trace(PTRACE_INTERRUPT,pid,NULL,NULL)) return -errno;
-    t->interrupt_pending=1; return 0;
+    if (!t->kernel_stopped && !birth_stop_pending(t)) {
+        if (native_trace(PTRACE_INTERRUPT,pid,NULL,NULL)) return -errno;
+        t->interrupt_pending=1;
+    }
+    struct signal_control *owner=t->signals.control;
+    if (owner && !owner->resident && md_debugger_stop_pending(debugger,pid))
+        md_task_signal_stop_requested(&owner->control);
+    return 0;
 }
 
 int debugger_observe(pid_t owner) {
@@ -270,7 +275,7 @@ int debugger_observe(pid_t owner) {
          * registers. Only a native child wait needs debugger re-admission. */
         if (entry_pending(t) && t->execution.request.nr!=SYS_wait4
                 && t->execution.request.nr!=SYS_waitid) continue;
-        if (entry_pending(t) && t->entry.wait.complete) { entry_wait_complete(t,0); continue; }
+        if (entry_pending(t) && t->entry.wait_complete) { entry_wait_complete(t,0); continue; }
         if (entry_pending(t) && debugger_wait_pending(t)) continue;
         int error=debugger_interrupt(t->pid);
         if (error && error!=-ESRCH) return error;
@@ -308,7 +313,7 @@ void debugger_wait_wake(pid_t pid) {
     struct thread *t=find_thread(pid);
     if (!t || t->debug.wait_waking) return;
     if (entry_pending(t)) {
-        CHECK(t->entry.wait.complete);
+        CHECK(t->entry.wait_complete);
         entry_wait_complete(t,0); return;
     }
     CHECK(t->phase==DEBUG_PARK_ENTRY || t->phase==DEBUG_PARK_EXIT);
@@ -372,15 +377,14 @@ void debugger_wait(pid_t pid,const struct seccomp_data *call,enum md_debugger_wa
     }
     const struct user_pt_regs *original=&t->execution.registers;
     uint64_t args[6]; memcpy(args,call->args,sizeof(args));
-    unsigned index=call->nr==SYS_waitid ? 1 : 0;
-    if ((action==MD_DEBUG_WAIT_PROBE || action==MD_DEBUG_WAIT_REPROBE)
-            && (call->nr==SYS_wait4 || call->args[0]==P_PID || call->args[0]==P_PGID) && (pid_t)call->args[index]>0) {
-        pid_t mapped=native_pid(t,(pid_t)call->args[index]);
-        if (!mapped) {
+    if (action==MD_DEBUG_WAIT_PROBE || action==MD_DEBUG_WAIT_REPROBE) {
+        pid_t mapped;
+        int error=process_wait_target(t,call,&mapped);
+        if (error) {
             debugger_wait_release(t); t->phase=IDLE;
-            md_debugger_wait_complete(debugger,pid,-ECHILD,NULL); return;
+            md_debugger_wait_complete(debugger,pid,error,NULL); return;
         }
-        args[index]=mapped;
+        args[call->nr==SYS_waitid]=mapped;
     }
     unsigned output=call->nr==SYS_waitid ? 2 : 1;
     if ((action==MD_DEBUG_WAIT_PROBE || action==MD_DEBUG_WAIT_REPROBE)

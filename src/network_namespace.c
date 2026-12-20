@@ -287,7 +287,7 @@ struct md_network_namespace *md_network_socket_namespace(const struct md_fd_obje
         return ((const struct namespace_socket *)object)->space;
     return md_network_endpoint_namespace(object);
 }
-int md_network_interface_ioctl(unsigned long command) {
+int md_network_interface_ioctl(unsigned command) {
     return md_network_arp_ioctl(command) || command==SIOCDEVPRIVATE || command==SIOCGIFCONF || command==SIOCGIFNAME || command==SIOCGIFINDEX || command==SIOCGIFFLAGS || command==SIOCGIFMTU
         || command==SIOCGIFHWADDR || command==SIOCSIFHWADDR || command==SIOCBRADDIF || command==SIOCGIFTXQLEN
         || command==SIOCSIFFLAGS || command==SIOCSIFMTU || md_network_address_ioctl(command) || md_network_family_ioctl(command);

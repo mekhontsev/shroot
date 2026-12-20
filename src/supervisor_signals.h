@@ -39,7 +39,6 @@ void signal_host_fatal(struct thread *t);
 int signal_control_parked(const struct thread *t);
 void signal_control_quiesced(struct thread *t);
 int signal_ignored(struct thread *t,int signal,struct md_task_signal_stop *stop);
-int signal_identity_allowed(const struct thread *from,const struct md_identity *identity,pid_t group,int signal);
 int signal_allowed(const struct thread *from,const struct thread *to,int signal);
 void deliver_signal(pid_t pid,int sig,int restored,struct md_task_signal_stop *stop);
 void resume_signal(pid_t pid,int sig,const struct md_signal_origin *origin,int delivery_stop);
@@ -47,7 +46,8 @@ int init_signal_suppressed(const struct thread *from,const struct thread *to,int
 
 int signal_logical_enqueue(struct thread *to,enum md_signal_scope scope,const siginfo_t *info);
 int signal_return_pending(const struct thread *t);
-long signal_logical_send(struct thread *from,const struct seccomp_data *call,const siginfo_t *supplied);
+/* Zero hands the translated request back to the native execution owner. */
+int signal_send_begin(struct thread *,const struct seccomp_data *,struct user_pt_regs *,struct seccomp_data *native);
 long signal_process_next(struct thread *from,pid_t selector,int signal,pid_t after);
 void signal_control_discard(struct thread *t);
 void signal_wait_return_commit(struct thread *t);

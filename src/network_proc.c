@@ -18,7 +18,7 @@
 struct network_proc {
     atomic_uint references;
     struct md_network_namespace *network;
-    enum md_network_table table;
+    enum md_proc_kind table;
     char *text;
     size_t size;
 };
@@ -34,7 +34,7 @@ static void release(void *context) {
 static int metadata(void *context,struct stat *out) {
     struct network_proc *f=context;
     const struct md_user_namespace *owner=md_network_namespace_owner(f->network);
-    *out=(struct stat){.st_dev=UINT32_C(0xfffc0000)+(unsigned)f->table,
+    *out=(struct stat){.st_dev=UINT32_C(0xfffc0000)+(unsigned)(f->table-MD_PROC_NET_TCP),
         .st_ino=md_network_namespace_inode(f->network),.st_mode=S_IFREG|0444,
         .st_nlink=1,.st_blksize=MD_PROC_INODE_BLKSIZE,
         .st_uid=md_user_namespace_into(owner,0,0),.st_gid=md_user_namespace_into(owner,1,0)};
@@ -58,11 +58,7 @@ static void socket_address(FILE *out,const struct md_inet_address *a,int ipv6) {
     } else fprintf(out,"%08X",a->ip.v4);
     fprintf(out,":%04X",ntohs(a->port));
 }
-static int interface_snapshot(struct network_proc *f) {
-    struct md_network_namespace *n=f->network;
-    char *text=NULL; size_t size=0;
-    FILE *out=open_memstream(&text,&size);
-    if (!out) return -errno;
+static void interface_rows(FILE *out,struct md_network_namespace *n) {
     pthread_mutex_lock(&n->fabric->lock);
     for (unsigned i=0;i<n->count;++i) for (unsigned j=0;j<n->links[i].address_count;++j) {
         const struct md_network_ip_assignment *a=&n->links[i].addresses[j];
@@ -73,8 +69,6 @@ static int interface_snapshot(struct network_proc *f) {
         fprintf(out," %02x %02x %02x %02x %8s\n",n->links[i].info.index,a->prefix,scope,a->flags,n->links[i].info.name);
     }
     pthread_mutex_unlock(&n->fabric->lock);
-    if (fclose(out)) { int error=-errno; free(text); return error; }
-    free(f->text); f->text=text; f->size=size; return 0;
 }
 static void route6_address(FILE *out,struct md_ip_address address) {
     for (unsigned i=0;i<16;++i) fprintf(out,"%02x",address.family==AF_INET6 ? address.bytes[i] : 0);
@@ -94,11 +88,7 @@ static void route_row(FILE *out,int ipv6,const struct md_network_route_entry *r,
             name,r->destination.v4,r->gateway.v4,flags,r->metric,mask);
     }
 }
-static int route_snapshot(struct network_proc *f) {
-    struct md_network_namespace *n=f->network;
-    char *text=NULL; size_t size=0;
-    FILE *out=open_memstream(&text,&size); if (!out) return -errno;
-    int ipv6=f->table==MD_NET_TABLE_ROUTE6;
+static void route_rows(FILE *out,struct md_network_namespace *n,int ipv6) {
     if (!ipv6) fputs("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",out);
     pthread_mutex_lock(&n->fabric->lock);
     for (unsigned i=0;i<n->count;++i) for (unsigned j=0;j<n->links[i].address_count;++j) {
@@ -121,73 +111,84 @@ static int route_snapshot(struct network_proc *f) {
         route_row(out,ipv6,r,link ? link->info.name : "*");
     }
     pthread_mutex_unlock(&n->fabric->lock);
-    int error=ferror(out) ? -EIO : 0;
-    if (fclose(out) && !error) error=-errno;
-    if (error) { free(text); return error; }
-    free(f->text); f->text=text; f->size=size; return 0;
 }
-static int snapshot(struct network_proc *f,const struct md_identity *identity) {
-    if (f->table==MD_NET_TABLE_IF_INET6) return interface_snapshot(f);
-    if (f->table==MD_NET_TABLE_ROUTE || f->table==MD_NET_TABLE_ROUTE6) return route_snapshot(f);
-    struct md_network_endpoint_info *items=NULL;
-    size_t count=0;
-    int protocol=f->table>=MD_NET_TABLE_UDP ? IPPROTO_UDP : IPPROTO_TCP;
-    int error=md_network_endpoint_snapshot(f->network,protocol,&items,&count);
+static void socket_prefix(FILE *out,const struct md_network_endpoint_info *e,int ipv6,unsigned index) {
+    fprintf(out,"%4u: ",index);
+    socket_address(out,&e->local,ipv6);
+    fputc(' ',out); socket_address(out,&e->peer,ipv6);
+}
+static int native_rows(FILE *out,FILE *in,struct md_network_endpoint_table *table,int ipv6,
+        const struct md_identity *identity,unsigned *index) {
+    char *line=NULL;
+    size_t capacity=0;
+    if (table->native_count>1)
+        qsort(table->items,table->native_count,sizeof(*table->items),inode_order);
+    int error=0;
+    for (;;) {
+        errno=0;
+        if (getline(&line,&capacity,in)<0) {
+            if (ferror(in) || !feof(in)) error=errno ? -errno : -EIO;
+            break;
+        }
+        unsigned sl,state,tx,rx,timer,when,retry,uid,timeout;
+        unsigned long long inode; int end=0;
+        if (sscanf(line," %u: %*s %*s %x %x:%x %x:%x %x %u %u %llu%n",
+                &sl,&state,&tx,&rx,&timer,&when,&retry,&uid,&timeout,&inode,&end)!=10)
+            continue;
+        struct md_network_endpoint_info key={.inode=inode};
+        const struct md_network_endpoint_info *e=bsearch(&key,table->items,table->native_count,
+            sizeof(*table->items),inode_order);
+        if (!e) continue;
+        socket_prefix(out,e,ipv6,(*index)++);
+        fprintf(out," %02X %08X:%08X %02X:%08X %08X %5u %8u %llu%s",state,tx,rx,timer,when,retry,
+            md_identity_visible_id(identity,0,e->uid),timeout,inode,line+end);
+    }
+    free(line);
+    return error;
+}
+static int socket_rows(FILE *out,struct network_proc *f,const struct md_identity *identity) {
+    int ipv6=f->table==MD_PROC_NET_TCP6 || f->table==MD_PROC_NET_UDP6;
+    int protocol=f->table==MD_PROC_NET_UDP || f->table==MD_PROC_NET_UDP6 ? IPPROTO_UDP : IPPROTO_TCP;
+    struct md_network_endpoint_table table;
+    int error=md_network_endpoint_snapshot(f->network,ipv6 ? AF_INET6 : AF_INET,protocol,&table);
     if (error) return error;
-    char *text=NULL; size_t size=0;
-    FILE *out=open_memstream(&text,&size);
-    if (!out) { free(items); return -errno; }
-    int ipv6=f->table==MD_NET_TABLE_TCP6 || f->table==MD_NET_TABLE_UDP6;
-    const char *names[]={"tcp","tcp6","udp","udp6"};
-    /* The native table supplies state/queues, never addresses or ownership.
-     * Only live endpoints in this exact logical namespace are published.
-     * Snapshot first, then read proc without holding the fabric lock. */
     fputs(ipv6
         ? "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
         : "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",out);
-    if (count) {
-        char path[64]; snprintf(path,sizeof(path),"/proc/self/net/%s",names[f->table]);
+    /* Match only native IP carriers, outside the fabric lock. The kernel
+     * supplies counters and state, never guest addresses or ownership. */
+    unsigned index=0;
+    size_t managed=0;
+    if (table.native_count) {
+        char path[64]; snprintf(path,sizeof(path),"/proc/self/net/%s",md_proc_network_name(f->table));
         FILE *in=fopen(path,"re");
-        if (!in) {
-            error=-errno;
-            if (error==-EACCES || error==-EPERM || error==-ENOENT) {
-                /* Host policy can conceal all native socket tables. Publish
-                 * the namespace's owned endpoints and managed lifecycle;
-                 * unavailable kernel queue/timer counters remain zero. Never
-                 * retain native sockets just for diagnostic observation. */
-                unsigned index=0;
-                for (size_t i=0;i<count;++i) {
-                    const struct md_network_endpoint_info *e=&items[i];
-                    if (e->local.ip.family!=(ipv6 ? AF_INET6 : AF_INET)) continue;
-                    fprintf(out,"%4u: ",index++); socket_address(out,&e->local,ipv6);
-                    fputc(' ',out); socket_address(out,&e->peer,ipv6);
-                    fprintf(out," %02X 00000000:00000000 00:00000000 00000000 %5u        0 %llu\n",
-                        e->state,md_identity_visible_id(identity,0,e->uid),(unsigned long long)e->inode);
-                }
-                error=0;
-            }
-        }
-        else {
-            char *line=NULL; size_t capacity=0; unsigned index=0;
-            while (getline(&line,&capacity,in)>=0) {
-                unsigned sl,state,tx,rx,timer,when,retry,uid,timeout;
-                unsigned long long inode; int end=0;
-                if (sscanf(line," %u: %*s %*s %x %x:%x %x:%x %x %u %u %llu%n",
-                        &sl,&state,&tx,&rx,&timer,&when,&retry,&uid,&timeout,&inode,&end)!=10)
-                    continue;
-                struct md_network_endpoint_info key={.inode=inode};
-                const struct md_network_endpoint_info *e=bsearch(&key,items,count,sizeof(*items),inode_order);
-                if (!e) continue;
-                fprintf(out,"%4u: ",index++); socket_address(out,&e->local,ipv6);
-                fputc(' ',out); socket_address(out,&e->peer,ipv6);
-                fprintf(out," %02X %08X:%08X %02X:%08X %08X %5u %8u %llu%s",state,tx,rx,timer,when,retry,
-                    md_identity_visible_id(identity,0,e->uid),timeout,inode,line+end);
-            }
-            if (ferror(in)) error=-EIO;
-            free(line); fclose(in);
-        }
+        if (in) {
+            error=native_rows(out,in,&table,ipv6,identity,&index);
+            fclose(in);
+            managed=table.native_count;
+        } else if (errno!=EACCES && errno!=EPERM && errno!=ENOENT) error=-errno;
     }
-    free(items);
+    /* A local carrier has no native IP row. If host policy conceals the
+     * table, the same managed state is authoritative for every endpoint. */
+    for (size_t i=managed;!error && i<table.count;++i) {
+        const struct md_network_endpoint_info *e=&table.items[i];
+        socket_prefix(out,e,ipv6,index++);
+        fprintf(out," %02X 00000000:00000000 00:00000000 00000000 %5u        0 %llu\n",
+            e->state,md_identity_visible_id(identity,0,e->uid),(unsigned long long)e->inode);
+    }
+    free(table.items);
+    return error;
+}
+static int snapshot(struct network_proc *f,const struct md_identity *identity) {
+    char *text=NULL; size_t size=0;
+    FILE *out=open_memstream(&text,&size);
+    if (!out) return -errno;
+    int error=0;
+    if (f->table==MD_PROC_NET_IF_INET6) interface_rows(out,f->network);
+    else if (f->table==MD_PROC_NET_ROUTE || f->table==MD_PROC_NET_ROUTE6)
+        route_rows(out,f->network,f->table==MD_PROC_NET_ROUTE6);
+    else error=socket_rows(out,f,identity);
+    if (!error && ferror(out)) error=-EIO;
     if (fclose(out) && !error) error=-errno;
     if (error) { free(text); return error; }
     free(f->text); f->text=text; f->size=size; return 0;
@@ -212,9 +213,9 @@ static void *open_file(void *context,const struct md_control_opener *opener,int 
 }
 static const struct md_control_file_ops ops={.retain=retain,.release=release,.stat=metadata,
     .access=file_access,.read=read_value,.open=open_file,.filesystem=PROC_SUPER_MAGIC};
-struct md_control_file md_network_proc_new(struct md_network_namespace *network,enum md_network_table table) {
+struct md_control_file md_network_proc_new(struct md_network_namespace *network,enum md_proc_kind table) {
     if (!md_network_namespace_managed(network)) { errno=EXDEV; return (struct md_control_file){0}; }
-    if ((unsigned)table>MD_NET_TABLE_ROUTE6) { errno=EINVAL; return (struct md_control_file){0}; }
+    if (!md_proc_network_table(table)) { errno=EINVAL; return (struct md_control_file){0}; }
     struct network_proc *f=calloc(1,sizeof(*f));
     if (!f) return (struct md_control_file){0};
     atomic_init(&f->references,1);

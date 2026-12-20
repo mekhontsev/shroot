@@ -35,8 +35,9 @@ static inline int md_control_ioctl_constant(const struct md_control_ioctl *s,voi
     memcpy(data,&s->value,s->size);
     return 1;
 }
-static inline size_t md_control_ioctl_capture_offset(const struct md_control_ioctl *s) {
-    return ((size_t)md_control_ioctl_size(s)+7)&~(size_t)7;
+/* The validated extent includes all indirect arrays, not just the argument. */
+static inline size_t md_control_ioctl_capture_offset(size_t bytes) {
+    return (bytes+7)&~(size_t)7;
 }
 static inline size_t md_control_ioctl_field_size(const struct md_control_ioctl *s,unsigned index,const void *data) {
     size_t length;

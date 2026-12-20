@@ -10,10 +10,13 @@ class KernelProfile:
     variable = 'SHROOT_TEST_KERNEL_PROFILE'
     marker = 'SHROOT_KERNEL_PROFILE '
 
-    def __init__(self, name=None):
+    def __init__(self, name=None, *, standalone=False):
         self.name = name if name is not None else os.environ.get(self.variable, 'native')
         if self.name not in self.choices:
             raise ValueError('Unknown kernel profile: ' + self.name)
+        # A standalone --host exec inherits the BPF ceiling, not the
+        # supervisor's typed restriction on the pointed-to ADDFD payload.
+        self.addfd_mask = 2 if self.name == 'linux-5.10' and not standalone else 0
         self.options = [] if self.name == 'native' else ['--env', self.variable + '=' + self.name]
         # Android APK paths contain '='. env would consume the executable as
         # another assignment; pass it as a positional shell argument instead.
@@ -37,6 +40,9 @@ class KernelProfile:
                 record = json.loads(line[len(self.marker):])
                 if record.get('profile') != self.name or record.get('scope') != 'host' or record.get('verified') is not True:
                     raise AssertionError('Invalid kernel profile evidence: ' + repr(record))
+                mask = record.get('addfdFlagMask')
+                if type(mask) is not int or mask != self.addfd_mask:
+                    raise AssertionError(f'{self.name}: expected ADDFD mask {self.addfd_mask}, got {mask!r}')
                 records.append(record)
         if required and self.options and not records:
             raise AssertionError('No verified host kernel profile; a production or unprofiled helper was launched')
@@ -65,8 +71,6 @@ class KernelProfile:
             records = self._records(output, required=True)
             if len(records) != 1:
                 raise AssertionError('Expected one host kernel profile probe')
-            if self.name == 'linux-5.10' and records[0].get('addfdFlagMask') != 2:
-                raise AssertionError('The 5.10 supervisor must reject ADDFD_FLAG_SEND only')
             self.evidence['probe'] = records[0]
 
     def bind_session(self, command, state):

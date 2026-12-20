@@ -57,13 +57,15 @@ int mdi_native_pin_create(int directory,const char *name,uint32_t uid,uint32_t g
 }
 int mdi_native_create_in(int directory,const char *parent,const char *name,int flags,uint32_t uid,uint32_t gid,mode_t mode) {
     if (!mdi_native_eligible(uid,gid,mode)) return -EOPNOTSUPP;
-    if (flags&~(MD_O_ACCMODE|O_CLOEXEC|O_NONBLOCK|O_APPEND|O_SYNC|O_DSYNC|O_DIRECT|O_NOATIME|MD_O_LARGEFILE)
+    if (flags&~(MD_O_ACCMODE|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_APPEND|O_SYNC|O_DSYNC|O_DIRECT|O_NOATIME|MD_O_LARGEFILE)
             || (flags&MD_O_ACCMODE)==MD_O_ACCMODE) return -EINVAL;
     char path[NAME_MAX+34];
     int r=native_path(path,parent,name);
     if (r) return r;
     name=path;
-    int fd=openat(directory,name,flags|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,mode);
+    /* Exclusive creation already rejects a final symlink. NOFOLLOW is
+     * observable through F_GETFL and belongs to the caller. */
+    int fd=openat(directory,name,flags|O_CREAT|O_EXCL|O_CLOEXEC,mode);
     return fd<0 ? -errno : fd;
 }
 int mdi_native_create(int directory,const char *name,int flags,uint32_t uid,uint32_t gid,mode_t mode) {
