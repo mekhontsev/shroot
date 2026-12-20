@@ -2535,6 +2535,40 @@ static void module_catalogue(void) {
     }
     md_network_namespace_release(n);
 }
+static void control_ready(struct md_network_fabric *fabric,const unsigned char *data) {
+    int pair[2],limit=128*1024;
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
+    assert(!setsockopt(pair[1],SOL_SOCKET,SO_SNDBUF,&limit,sizeof(limit)));
+    struct md_network_control_queue q={0};
+    struct { struct md_network_packet envelope; struct packet payload; } packet;
+    size_t size=3*sizeof(packet.payload)+sizeof(struct nlmsghdr);
+    /* A nonblocking netlink client drains echoes immediately after sendmsg.
+     * Exclude the reactor to exercise that ordering deterministically. */
+    pthread_mutex_lock(&fabric->lock);
+    assert(md_network_control_publish(&q,fabric,pair[1],data,size-1)==-EINVAL);
+    assert(recv(pair[0],&packet,sizeof(packet),MSG_DONTWAIT)<0 && errno==EAGAIN);
+    for (unsigned pressure=0;pressure<2;++pressure) {
+        if (pressure) {
+            limit=16384;
+            assert(!setsockopt(pair[1],SOL_SOCKET,SO_SNDBUF,&limit,sizeof(limit)));
+            size=256*1024;
+        }
+        assert(!md_network_control_publish(&q,fabric,pair[1],data,size));
+        if (pressure) assert(q.head && q.event);
+        for (size_t offset=0;offset<size;) {
+            if (offset && q.head) md_network_control_refill(&q);
+            ssize_t bytes=recv(pair[0],&packet,sizeof(packet),MSG_DONTWAIT|MSG_TRUNC);
+            assert(bytes>(ssize_t)sizeof(packet.envelope) && bytes<=(ssize_t)sizeof(packet));
+            size_t payload=(size_t)bytes-sizeof(packet.envelope);
+            assert(payload<=size-offset && !memcmp(packet.payload.data,data+offset,payload));
+            offset+=payload;
+        }
+        assert(!q.head && !q.event && !q.bytes && !q.error);
+        assert(recv(pair[0],&packet,sizeof(packet),MSG_DONTWAIT)<0 && errno==EAGAIN);
+    }
+    pthread_mutex_unlock(&fabric->lock);
+    close(pair[0]); close(pair[1]);
+}
 static void control_queue(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
     assert(n);
@@ -2548,6 +2582,7 @@ static void control_queue(void) {
         struct nlmsghdr h={.nlmsg_len=sizeof(h),.nlmsg_type=NLMSG_NOOP,.nlmsg_seq=(uint32_t)i};
         memcpy(data+i,&h,sizeof(h));
     }
+    control_ready(n->fabric,data);
     pthread_mutex_lock(&n->fabric->lock);
     for (unsigned i=0;i<4;++i) assert(!md_network_control_publish(&q,n->fabric,pair[1],data,size));
     assert(md_network_control_publish(&q,n->fabric,pair[1],data,size)==-ENOBUFS);

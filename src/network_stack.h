@@ -33,7 +33,8 @@ void md_network_stack_retire(struct md_network_namespace *);
 void md_network_stack_nat_ports(struct md_network_namespace *,const struct md_filter_packet *,struct md_network_nat_ports *);
 /* A native socketpair joins the existing relay to a packet transport. The
  * relay owns the returned FD and channel; neither retains a guest payload FD.
- * result is EINPROGRESS until the remote TCP handshake, not the local one. */
+ * The result tracks the remote TCP handshake, not the local one. A terminal
+ * error remains available until relay close, even after interface removal. */
 int md_network_stack_connect(struct md_network_fabric *,const struct md_network_flow_path *,int,
     struct md_stack_channel **);
 int md_network_stack_result(struct md_stack_channel *);

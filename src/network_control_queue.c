@@ -20,10 +20,8 @@ void md_network_control_clear(struct md_network_control_queue *q) {
     }
     q->tail=NULL; q->bytes=0;
 }
-static void ready(void *context,uint32_t events) {
-    struct md_network_control_queue *q=context;
-    (void)events;
-    for (unsigned i=0;q->head && i<REPLY_BUDGET;++i) {
+static void drain(struct md_network_control_queue *q,unsigned budget) {
+    for (unsigned i=0;q->head && i<budget;++i) {
         struct md_control_reply *p=q->head;
         size_t bytes=0;
         while (p->sent+bytes<p->size) {
@@ -43,31 +41,43 @@ static void ready(void *context,uint32_t events) {
     }
     if (!q->head) { md_network_event_remove(q->event); q->event=NULL; }
 }
+void md_network_control_refill(struct md_network_control_queue *q) {
+    /* Each receive normally frees one slot. Don't probe a full socket
+     * again after replacing that datagram. */
+    drain(q,1);
+}
+static void ready(void *context,uint32_t events) {
+    (void)events;
+    drain(context,REPLY_BUDGET);
+}
 int md_network_control_publish(struct md_network_control_queue *q,struct md_network_fabric *fabric,
         int peer,const void *data,size_t size) {
     if (q->error) return q->error;
     if (!size) return 0;
     if (size>QUEUE_BYTES-q->bytes) return -ENOBUFS;
     long remaining=(long)size;
-    const struct nlmsghdr *h=data;
+    const struct nlmsghdr *first=data,*h=first;
     for (;NLMSG_OK(h,remaining);h=NLMSG_NEXT(h,remaining))
         if (NLMSG_ALIGN(h->nlmsg_len)>MD_NETWORK_PACKET_MAX) return -EMSGSIZE;
     if (remaining) return -EINVAL;
-    if (!q->head && size<=REPLY_PACKET) {
+    int direct=!q->head && (size<=REPLY_PACKET || NLMSG_ALIGN(first->nlmsg_len)==size);
+    if (direct) {
         int error=md_packet_reply(peer,data,size);
         if (error!=-EAGAIN && error!=-EWOULDBLOCK) return error;
     }
     struct md_control_reply *p=malloc(sizeof(*p)+size);
     if (!p) return -ENOMEM;
     *p=(struct md_control_reply){.size=size}; memcpy(p->data,data,size);
-    if (!q->event) {
+    if (!q->head) {
         int error=md_network_event_add(fabric,peer,EPOLLOUT,ready,q,&q->event);
         if (error) { free(p); return error; }
     }
     q->peer=peer;
     if (q->tail) q->tail->next=p; else q->head=p;
     q->tail=p; q->bytes+=size;
-    /* Admission reserves the complete reply before mutation commits. The
-     * existing event loop drains it without blocking the submitting task. */
-    return 0;
+    /* Reserve the whole reply before exposing any prefix. A client may
+     * poll with zero timeout as soon as sendmsg returns. Only backpressure
+     * or the work bound should defer delivery to the reactor. */
+    if (!direct) drain(q,REPLY_BUDGET);
+    return q->error;
 }

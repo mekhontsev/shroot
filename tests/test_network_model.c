@@ -12,13 +12,13 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
-struct event_test { struct md_network_event_source *source; int input, done; unsigned count; };
+struct event_test { struct md_network_event_source *source; int input, done, keep; unsigned count; };
 static void event_ready(void *context,uint32_t events) {
     struct event_test *t=context;
     assert(events&EPOLLIN);
     uint64_t value; assert(read(t->input,&value,sizeof(value))==sizeof(value));
     ++t->count;
-    md_network_event_remove(t->source); t->source=NULL;
+    if(!t->keep) { md_network_event_remove(t->source); t->source=NULL; }
     assert(write(t->done,&value,sizeof(value))==sizeof(value));
 }
 static void events(void) {
@@ -38,6 +38,28 @@ static void events(void) {
         assert(!t.source && t.count==i+1);
         pthread_mutex_unlock(&n->fabric->lock);
     }
+    uint32_t mask=EPOLLIN|EPOLLONESHOT;
+    pthread_mutex_lock(&n->fabric->lock);
+    assert(!md_network_event_add(n->fabric,t.input,mask,event_ready,&t,&t.source));
+    for(unsigned i=0;i<2;++i) {
+        t.keep=!i;
+        uint64_t one=1; assert(write(t.input,&one,sizeof(one))==sizeof(one));
+        if(i) assert(!md_network_event_update(t.source,mask));
+        pthread_mutex_unlock(&n->fabric->lock);
+        /* EVENT_WAIT: the same mask must rearm a consumed one-shot. */
+        struct pollfd p={.fd=t.done,.events=POLLIN}; assert(poll(&p,1,2000)==1);
+        assert(read(t.done,&one,sizeof(one))==sizeof(one) && one==1);
+        pthread_mutex_lock(&n->fabric->lock);
+    }
+    assert(!t.source && t.count==34);
+    mask=EPOLLIN|EPOLLEXCLUSIVE;
+    assert(!md_network_event_add(n->fabric,t.input,mask,event_ready,&t,&t.source));
+    assert(md_network_event_update(t.source,mask)==-EINVAL);
+    /* A failed MOD cannot make the requested level mask current. */
+    assert(md_network_event_update(t.source,EPOLLIN)==-EINVAL);
+    assert(md_network_event_update(t.source,EPOLLIN)==-EINVAL);
+    md_network_event_remove(t.source);
+    pthread_mutex_unlock(&n->fabric->lock);
     md_network_namespace_release(n); close(t.input); close(t.done);
     puts("PASS network event sources: shared loop, readiness update, callback retirement and shutdown");
 }

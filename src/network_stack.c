@@ -196,11 +196,12 @@ void md_network_stack_changed(struct md_network_namespace *n) {
         struct md_stack_interface *i=*at;
         struct md_network_interface *link=md_network_interface_find(n,i->index,NULL);
         if(!link || link->policy_id!=i->policy) {
-            *at=i->next; netif_remove(&i->netif); free(i);
+            *at=i->next;
+            md_stack_channels_unlink(i);
+            netif_remove(&i->netif); free(i);
         } else { synchronize(i,link); at=&i->next; }
     }
     if(s->interfaces) netif_set_default(&s->interfaces->netif);
-    md_stack_channels_changed(s);
     md_stack_arm(s); md_lwip_leave(previous);
 }
 static void timer_ready(void *context,uint32_t events) {

@@ -29,6 +29,7 @@ struct listener {
     struct listener *next;
     struct flow *clients;
     uint64_t id, space;
+    uint32_t mask;
     const void *endpoint;
     int fd, reserved, type, active, external, published, listening, endpoint_listening, v6only, reuse;
     int upstream_fd, upstream_connecting;
@@ -50,6 +51,7 @@ struct flow {
     struct listener *publication;
     struct md_network_forward *owner;
     uint64_t id, space, checked[2], receiver_generation;
+    uint32_t mask[2];
     const void *endpoint, *receiver;
     int fd[2], type, connecting, eof[2], denied[2], receiver_closed, draining;
     struct md_stack_channel *packet_channel;
@@ -83,6 +85,7 @@ struct md_network_event_source {
     struct md_network_forward *owner;
     uint64_t id;
     int fd;
+    uint32_t mask;
     void (*ready)(void *,uint32_t);
     void *context;
 };
@@ -149,9 +152,15 @@ int md_network_forward_nat_port(struct md_network_namespace *n,struct md_filter_
     }
     return -EADDRNOTAVAIL;
 }
-static int watch(struct md_network_forward *f,int command,int fd,uint64_t id,unsigned leg,uint32_t mask) {
+static int watch(struct md_network_forward *f,int command,int fd,uint64_t id,unsigned leg,uint32_t mask,
+        uint32_t *installed) {
+    /* A level registration stays armed. A one-shot or edge may need MOD
+     * with the same mask; an exclusive registration must report its error. */
+    if(command==EPOLL_CTL_MOD && *installed==mask && !(mask&(EPOLLONESHOT|EPOLLET|EPOLLEXCLUSIVE))) return 0;
     struct epoll_event e={.events=mask,.data.u64=id*4+leg};
-    return epoll_ctl(f->epoll,command,fd,&e) ? -errno : 0;
+    if(epoll_ctl(f->epoll,command,fd,&e)) return -errno;
+    if(installed) *installed=mask;
+    return 0;
 }
 static int borrowed_front(const struct flow *c) {
     return c->publication && c->type==SOCK_DGRAM;
@@ -161,7 +170,7 @@ static void listener_interests(struct md_network_forward *f,struct listener *l) 
     uint32_t events=EPOLLIN;
     for (struct flow *c=l->clients;c;c=c->sibling)
         if (c->datagrams[1].head) { events|=EPOLLOUT; break; }
-    watch(f,EPOLL_CTL_MOD,l->fd,l->id,2,events);
+    watch(f,EPOLL_CTL_MOD,l->fd,l->id,2,events,&l->mask);
 }
 static int interests(struct md_network_forward *,struct flow *);
 static unsigned datagram_output(unsigned direction,const struct datagram_target *target) {
@@ -193,8 +202,10 @@ static void drop_flow(struct md_network_forward *f,struct flow *c) {
     }
     --f->flows;
     if (c->type==SOCK_STREAM) --f->streams;
-    if (!borrowed_front(c) && c->fd[0]>=0) { epoll_ctl(f->epoll,EPOLL_CTL_DEL,c->fd[0],NULL); close(c->fd[0]); }
-    if (c->fd[1]>=0) { epoll_ctl(f->epoll,EPOLL_CTL_DEL,c->fd[1],NULL); close(c->fd[1]); }
+    for (unsigned leg=0;leg<2;++leg) if (c->fd[leg]>=0 && (leg || !borrowed_front(c))) {
+        if (!c->draining) epoll_ctl(f->epoll,EPOLL_CTL_DEL,c->fd[leg],NULL);
+        close(c->fd[leg]);
+    }
     md_network_stack_close(c->packet_channel);
     md_network_stack_close(c->front_channel);
     clear_traffic(f,c);
@@ -206,7 +217,10 @@ static void drop_listener(struct md_network_forward *f,struct listener *l) {
     struct listener **at=&f->ports;
     while (*at && *at!=l) at=&(*at)->next;
     if (*at) { *at=l->next; --f->listeners; }
-    if (l->fd>=0) { epoll_ctl(f->epoll,EPOLL_CTL_DEL,l->fd,NULL); close(l->fd); }
+    if (l->fd>=0) {
+        if (l->listening) epoll_ctl(f->epoll,EPOLL_CTL_DEL,l->fd,NULL);
+        close(l->fd);
+    }
     if (l->reserved>=0) close(l->reserved);
     if (l->upstream_fd>=0) close(l->upstream_fd);
     md_network_stack_close(l->packet_channel);
@@ -424,7 +438,7 @@ static int interests(struct md_network_forward *f,struct flow *c) {
             if (!c->eof[leg] && !c->buffer[leg].end && !check(f,c,leg)) events|=EPOLLIN|EPOLLRDHUP;
             if (c->buffer[1-leg].end && !check(f,c,1-leg)) events|=EPOLLOUT;
         }
-        int error=watch(f,EPOLL_CTL_MOD,c->fd[leg],c->id,leg,events);
+        int error=watch(f,EPOLL_CTL_MOD,c->fd[leg],c->id,leg,events,&c->mask[leg]);
         if (error) return error;
     }
     return 0;
@@ -489,7 +503,7 @@ static struct flow *new_flow(struct md_network_forward *f,struct flow_front fron
     }
     c->deadline=c->type==SOCK_DGRAM || c->connecting ? md_network_lifetime_now()+30000 : INT64_MAX;
     for (unsigned leg=0;leg<2;++leg) if (c->fd[leg]>=0 && (leg || !borrowed_front(c)))
-        if (watch(f,EPOLL_CTL_ADD,c->fd[leg],c->id,leg,0)) goto failed;
+        if (watch(f,EPOLL_CTL_ADD,c->fd[leg],c->id,leg,0,&c->mask[leg])) goto failed;
     c->previous=&f->connections; c->next=f->connections;
     if (c->next) c->next->previous=&c->next;
     f->connections=c; ++f->flows;
@@ -656,7 +670,7 @@ static int reconnect_datagram(struct md_network_forward *f,struct flow *c) {
     int connecting=0,fd=path.packet_space ? md_network_stack_connect(f->fabric,&path,SOCK_DGRAM,&channel)
         : connect_target(c->endpoint,SOCK_DGRAM,path.transport,&target,&remote,&connecting,!!path.destination);
     if (fd<0) return fd;
-    error=watch(f,EPOLL_CTL_ADD,fd,c->id,1,EPOLLIN);
+    error=watch(f,EPOLL_CTL_ADD,fd,c->id,1,EPOLLIN,&c->mask[1]);
     if (error) { close(fd); md_network_stack_close(channel); return error; }
     if (c->fd[1]>=0) { epoll_ctl(f->epoll,EPOLL_CTL_DEL,c->fd[1],NULL); close(c->fd[1]); }
     c->fd[1]=fd; c->packet_channel=channel; c->path=path; c->target=target; c->remote=remote;
@@ -986,7 +1000,7 @@ static int ensure(struct md_network_fabric *fabric) {
     if (f->epoll<0) { int error=-errno; free(f); return error; }
     f->wake=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
     int error=f->wake<0 ? -errno : 0;
-    if (!error) error=watch(f,EPOLL_CTL_ADD,f->wake,0,0,EPOLLIN);
+    if (!error) error=watch(f,EPOLL_CTL_ADD,f->wake,0,0,EPOLLIN,NULL);
     if (!error) error=-pthread_create(&f->thread,NULL,run,f);
     if (error) { if (f->wake>=0) close(f->wake); close(f->epoll); free(f); return error; }
     fabric->forward=f; return 0;
@@ -1001,12 +1015,12 @@ int md_network_event_add(struct md_network_fabric *fabric,int fd,uint32_t mask,
     struct md_network_event_source *s=calloc(1,sizeof(*s));
     if (!s) return -ENOMEM;
     *s=(struct md_network_event_source){.owner=f,.id=++f->next_id,.fd=fd,.ready=ready,.context=context};
-    error=watch(f,EPOLL_CTL_ADD,fd,s->id,3,mask);
+    error=watch(f,EPOLL_CTL_ADD,fd,s->id,3,mask,&s->mask);
     if (error) { free(s); return error; }
     s->next=f->sources; f->sources=s; *out=s; return 0;
 }
 int md_network_event_update(struct md_network_event_source *s,uint32_t mask) {
-    return watch(s->owner,EPOLL_CTL_MOD,s->fd,s->id,3,mask);
+    return watch(s->owner,EPOLL_CTL_MOD,s->fd,s->id,3,mask,&s->mask);
 }
 void md_network_event_remove(struct md_network_event_source *s) {
     if (!s) return;
@@ -1038,7 +1052,7 @@ static struct listener *new_listener(struct md_network_forward *f,uint64_t space
         if (setsockopt(l->fd,v6 ? IPPROTO_IPV6 : IPPROTO_IP,v6 ? IPV6_RECVPKTINFO : IP_PKTINFO,&one,sizeof(one))) error=-errno;
     }
     l->listening=type==SOCK_DGRAM || listening;
-    if (!error && l->listening && l->reserved<0) error=watch(f,EPOLL_CTL_ADD,l->fd,l->id,2,EPOLLIN);
+    if (!error && l->listening && l->reserved<0) error=watch(f,EPOLL_CTL_ADD,l->fd,l->id,2,EPOLLIN,&l->mask);
     if (error) {
         close(l->fd); if (l->reserved>=0) close(l->reserved);
         free(l); errno=-error; return NULL;
@@ -1117,7 +1131,7 @@ static int publish_reserved(struct md_network_forward *f,struct listener *l,int 
     if (md_inet_name(l->fd,0,&address)) return -errno;
     int fd=socket_bound(SOCK_STREAM,&address,l->v6only);
     if (fd<0) return fd;
-    int error=listen(fd,backlog) ? -errno : watch(f,EPOLL_CTL_ADD,fd,l->id,2,EPOLLIN);
+    int error=listen(fd,backlog) ? -errno : watch(f,EPOLL_CTL_ADD,fd,l->id,2,EPOLLIN,&l->mask);
     if (error) { close(fd); return error; }
     l->reserved=l->fd; l->fd=fd; l->listening=1;
     return 0;

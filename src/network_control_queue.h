@@ -13,5 +13,6 @@ struct md_network_control_queue {
     int peer, error;
 };
 int md_network_control_publish(struct md_network_control_queue *,struct md_network_fabric *,int,const void *,size_t);
+void md_network_control_refill(struct md_network_control_queue *);
 void md_network_control_clear(struct md_network_control_queue *);
 #endif

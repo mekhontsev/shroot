@@ -13,18 +13,15 @@ struct received { struct received *next; struct pbuf *packet; size_t offset; };
 struct md_stack_listener {
     struct md_stack_listener *next;
     struct tcp_pcb *pcb;
-    unsigned index;
-    uint64_t policy;
+    struct md_stack_interface *interface;
 };
 struct md_stack_channel {
-    struct md_stack_channel *next;
-    struct md_network_stack *owner;
+    struct md_stack_channel *next, **previous;
+    struct md_stack_interface *interface;
     struct md_network_event_source *source;
     struct tcp_pcb *tcp;
     struct udp_pcb *udp;
     struct received *head, **tail;
-    unsigned index;
-    uint64_t policy;
     size_t queued, packets;
     int fd, result, write_closed, read_closed, blocked;
     void *policy_context;
@@ -35,20 +32,53 @@ void md_network_stack_set_policy(struct md_stack_channel *c,void *context,unsign
         int (*check)(void *,unsigned,size_t,struct md_network_rejection *)) {
     if(c) { c->policy_context=context; c->policy_direction=direction; c->check_policy=check; }
 }
+static void fail(struct md_stack_channel *c,int error) {
+    if(!c->source) return;
+    c->result=error;
+    md_network_event_remove(c->source); c->source=NULL;
+    shutdown(c->fd,SHUT_RDWR);
+    md_network_forward_wake(c->interface->owner->space->fabric);
+}
 static void interests(struct md_stack_channel *c) {
     if(!c->source) return;
+    if(c->read_closed && c->write_closed && !c->head) {
+        md_network_event_remove(c->source); c->source=NULL;
+        return;
+    }
     uint32_t events=0;
     if(!c->result) {
         if(!c->write_closed && !c->blocked && (c->udp || (c->tcp && tcp_sndbuf(c->tcp)))) events|=EPOLLIN;
         if(c->head) events|=EPOLLOUT;
     }
-    md_network_event_update(c->source,events);
+    int error=md_network_event_update(c->source,events);
+    if(error) fail(c,error);
 }
-static void fail(struct md_stack_channel *c,int error) {
-    c->result=error;
-    md_network_event_remove(c->source); c->source=NULL;
-    shutdown(c->fd,SHUT_RDWR);
-    md_network_forward_wake(c->owner->space->fabric);
+static struct tcp_pcb *release_tcp(struct md_stack_channel *c) {
+    struct tcp_pcb *pcb=c->tcp;
+    tcp_arg(pcb,NULL); tcp_err(pcb,NULL); tcp_recv(pcb,NULL); tcp_sent(pcb,NULL); tcp_poll(pcb,NULL,0);
+    c->tcp=NULL;
+    return pcb;
+}
+static void finish_half_close(struct md_stack_channel *c) {
+    /* Once both FINs are admitted, lwIP owns the closing handshake and
+     * TIME_WAIT. Queued carrier payload retains its own pbuf references. */
+    if(c->write_closed && c->read_closed) release_tcp(c);
+}
+/* The relay owns the result until close. Only a live interface owns the
+ * transport. Detach outside its callbacks, before lwIP removes the netif. */
+static void detach(struct md_stack_channel *c,int error) {
+    if(error) fail(c,error);
+    else md_network_event_remove(c->source);
+    *c->previous=c->next;
+    if(c->next) c->next->previous=c->previous;
+    if(c->tcp) {
+        /* Don't emit a reset on a retired route or in reply to ICMP. */
+        tcp_abandon(release_tcp(c),!error);
+    }
+    if(c->udp) udp_remove(c->udp);
+    while(c->head) { struct received *q=c->head; c->head=q->next; pbuf_free(q->packet); free(q); }
+    close(c->fd);
+    c->interface=NULL;
 }
 static void tcp_error(void *context,err_t error) {
     struct md_stack_channel *c=context; c->tcp=NULL;
@@ -56,13 +86,13 @@ static void tcp_error(void *context,err_t error) {
 }
 void md_stack_channel_refused(struct md_stack_interface *i,const struct md_filter_packet *tuple,uint32_t sequence,int error) {
     ip_addr_t local=md_stack_ip(tuple->source),remote=md_stack_ip(tuple->destination);
-    for(struct md_stack_channel *c=i->owner->channels;c;c=c->next) {
+    for(struct md_stack_channel *c=i->channels;c;c=c->next) {
         struct tcp_pcb *pcb=c->tcp;
-        if(c->index!=i->index || !pcb || pcb->state!=SYN_SENT || c->result!=-EINPROGRESS
+        if(!pcb || pcb->state!=SYN_SENT || c->result!=-EINPROGRESS
                 || pcb->local_port!=ntohs(tuple->source_port) || pcb->remote_port!=ntohs(tuple->destination_port)
                 || !ip_addr_cmp_zoneless(&pcb->local_ip,&local) || !ip_addr_cmp_zoneless(&pcb->remote_ip,&remote)
                 || sequence!=pcb->lastack) continue;
-        fail(c,error); return;
+        detach(c,error); return;
     }
 }
 static void flush(struct md_stack_channel *c) {
@@ -96,7 +126,7 @@ static int received(struct md_stack_channel *c,struct pbuf *p) {
 }
 static err_t tcp_received(void *context,struct tcp_pcb *pcb,struct pbuf *p,err_t error) {
     (void)pcb; (void)error; struct md_stack_channel *c=context;
-    if(!p) { c->read_closed=1; flush(c); return ERR_OK; }
+    if(!p) { c->read_closed=1; finish_half_close(c); flush(c); return ERR_OK; }
     return received(c,p) ? ERR_MEM : ERR_OK;
 }
 static err_t sent_callback(void *context,struct tcp_pcb *pcb,u16_t bytes) {
@@ -106,8 +136,9 @@ static err_t sent_callback(void *context,struct tcp_pcb *pcb,u16_t bytes) {
 static err_t retry_callback(void *context,struct tcp_pcb *pcb) { return sent_callback(context,pcb,0); }
 static err_t tcp_connected(void *context,struct tcp_pcb *pcb,err_t error) {
     (void)pcb; struct md_stack_channel *c=context;
+    if(c->result!=-EINPROGRESS) return ERR_OK;
     c->result=md_stack_error(error); interests(c);
-    md_network_forward_wake(c->owner->space->fabric); return ERR_OK;
+    md_network_forward_wake(c->interface->owner->space->fabric); return ERR_OK;
 }
 static void udp_received(void *context,struct udp_pcb *pcb,struct pbuf *p,const ip_addr_t *a,u16_t port) {
     (void)pcb; (void)a; (void)port;
@@ -115,7 +146,8 @@ static void udp_received(void *context,struct udp_pcb *pcb,struct pbuf *p,const 
 }
 static void ready(void *context,uint32_t events) {
     struct md_stack_channel *c=context;
-    struct md_lwip_context *previous=md_lwip_enter(c->owner->context);
+    struct md_stack_interface *i=c->interface;
+    struct md_lwip_context *previous=md_lwip_enter(i->owner->context);
     if(events&EPOLLOUT) flush(c);
     unsigned char data[UINT16_MAX];
     for(unsigned budget=0;!c->result && !c->write_closed && budget<16;++budget) {
@@ -135,11 +167,10 @@ static void ready(void *context,uint32_t events) {
             error=ERR_MEM;
             if(p) {
                 pbuf_take(p,data,(u16_t)bytes);
-                struct md_stack_interface *i=md_stack_interface(c->owner,c->index);
                 /* The fabric admits the retained tuple. Its source may be a
                  * routed/NAT address, not an address of the egress netif. */
-                error=i && i->policy==c->policy ? udp_sendto_if_src(c->udp,p,
-                    &c->udp->remote_ip,c->udp->remote_port,&i->netif,&c->udp->local_ip) : ERR_RTE;
+                error=udp_sendto_if_src(c->udp,p,
+                    &c->udp->remote_ip,c->udp->remote_port,&i->netif,&c->udp->local_ip);
                 pbuf_free(p);
             }
             /* UDP has no retransmission queue. Drop on resource pressure,
@@ -149,7 +180,8 @@ static void ready(void *context,uint32_t events) {
             error=tcp_shutdown(c->tcp,0,1);
             if(!error) {
                 c->write_closed=1;
-                md_network_forward_wake(c->owner->space->fabric);
+                finish_half_close(c);
+                md_network_forward_wake(i->owner->space->fabric);
             }
             if(error==ERR_MEM) c->blocked=1;
             else if(error) fail(c,md_stack_error(error));
@@ -160,19 +192,21 @@ static void ready(void *context,uint32_t events) {
         if(c->tcp && recv(c->fd,data,(size_t)bytes,MSG_DONTWAIT)!=bytes) { fail(c,-EIO); break; }
     }
     if(c->tcp && !c->result) tcp_output(c->tcp);
-    interests(c); md_stack_arm(c->owner); md_lwip_leave(previous);
+    interests(c); md_stack_arm(i->owner); md_lwip_leave(previous);
 }
 int md_network_stack_result(struct md_stack_channel *c) { return c ? c->result : 0; }
 int md_network_stack_write_closed(struct md_stack_channel *c) { return !c || c->write_closed; }
 static struct md_stack_channel *new_channel(struct md_stack_interface *i,int type,int *peer) {
     struct md_stack_channel *c=calloc(1,sizeof(*c)); if(!c) { *peer=-ENOMEM; return NULL; }
-    c->owner=i->owner; c->index=i->index; c->policy=i->policy; c->fd=-1; c->tail=&c->head;
+    c->interface=i; c->tail=&c->head;
     int fds[2];
     if(socketpair(AF_UNIX,type|SOCK_CLOEXEC|SOCK_NONBLOCK,0,fds)) { *peer=-errno; free(c); return NULL; }
     c->fd=fds[0];
     int error=md_network_event_add(i->owner->space->fabric,c->fd,0,ready,c,&c->source);
     if(error) { close(fds[0]); close(fds[1]); free(c); *peer=error; return NULL; }
-    c->next=i->owner->channels; i->owner->channels=c;
+    c->previous=&i->channels; c->next=i->channels;
+    if(c->next) c->next->previous=&c->next;
+    i->channels=c;
     *peer=fds[1]; return c;
 }
 static void attach_tcp(struct md_stack_channel *c,struct tcp_pcb *pcb) {
@@ -183,8 +217,7 @@ static void attach_tcp(struct md_stack_channel *c,struct tcp_pcb *pcb) {
 static int attach_udp(struct md_stack_channel *c,const ip_addr_t *local,u16_t port,
         const ip_addr_t *remote,u16_t remote_port) {
     c->udp=udp_new_ip_type(IP_GET_TYPE(local)); if(!c->udp) return -ENOMEM;
-    struct md_stack_interface *i=md_stack_interface(c->owner,c->index);
-    udp_bind_netif(c->udp,&i->netif); udp_recv(c->udp,udp_received,c);
+    udp_bind_netif(c->udp,&c->interface->netif); udp_recv(c->udp,udp_received,c);
     ip_set_option(c->udp,SOF_REUSEADDR);
     int error=md_stack_error(udp_bind(c->udp,local,port));
     if(!error) error=md_stack_error(udp_connect(c->udp,remote,remote_port));
@@ -210,12 +243,12 @@ int md_network_stack_connect(struct md_network_fabric *fabric,const struct md_ne
     if(!i || !(i->netif.flags&NETIF_FLAG_UP)) return -ENETUNREACH;
     int peer;
     struct md_stack_channel *c=new_channel(i,type,&peer); if(!c) return peer;
-    int error=0;
+    int error;
     struct md_lwip_context *previous=md_lwip_enter(n->stack->context);
     ip_addr_t local=md_stack_ip(path->translated.source),remote=md_stack_ip(path->translated.destination);
     if(IP_IS_V6(&local)) ip6_addr_assign_zone(ip_2_ip6(&local),IP6_UNICAST,&i->netif);
     if(IP_IS_V6(&remote)) ip6_addr_assign_zone(ip_2_ip6(&remote),IP6_UNICAST,&i->netif);
-    if(!error && type==SOCK_STREAM) {
+    if(type==SOCK_STREAM) {
         c->tcp=tcp_new_ip_type(IP_GET_TYPE(&local));
         if(!c->tcp) error=-ENOMEM;
         else {
@@ -228,7 +261,7 @@ int md_network_stack_connect(struct md_network_fabric *fabric,const struct md_ne
             c->result=-EINPROGRESS;
             if(!error) error=md_stack_error(tcp_connect(c->tcp,&remote,ntohs(path->translated.destination_port),tcp_connected));
         }
-    } else if(!error) {
+    } else {
         error=attach_udp(c,&local,ntohs(path->translated.source_port),&remote,ntohs(path->translated.destination_port));
     }
     if(!error) { interests(c); md_stack_arm(n->stack); }
@@ -256,8 +289,7 @@ int md_stack_channel_input(struct md_stack_interface *i,struct pbuf *buffer,cons
     unsigned protocol=t->protocol;
     ip_addr_t local=*ip_current_dest_addr(),remote=*ip_current_src_addr();
     u16_t port=ntohs(t->destination_port),remote_port=ntohs(t->source_port);
-    for(struct md_stack_channel *c=s->channels;c;c=c->next) {
-        if(c->index!=i->index) continue;
+    for(struct md_stack_channel *c=i->channels;c;c=c->next) {
         int matches=protocol==IPPROTO_UDP
             ? c->udp && c->udp->local_port==port && c->udp->remote_port==remote_port
                 && ip_addr_cmp(&c->udp->local_ip,&local) && ip_addr_cmp(&c->udp->remote_ip,&remote)
@@ -300,7 +332,7 @@ int md_stack_channel_input(struct md_stack_interface *i,struct pbuf *buffer,cons
         struct md_stack_listener **oldest=&s->listeners;
         for(struct md_stack_listener **at=&s->listeners;*at;at=&(*at)->next) {
             struct md_stack_listener *l=*at;
-            if(l->index==i->index && l->pcb->local_port==port && ip_addr_cmp(&l->pcb->local_ip,&local)) {
+            if(l->interface==i && l->pcb->local_port==port && ip_addr_cmp(&l->pcb->local_ip,&local)) {
                 *at=l->next; l->next=s->listeners; s->listeners=l;
                 return 0;
             }
@@ -321,42 +353,32 @@ int md_stack_channel_input(struct md_stack_interface *i,struct pbuf *buffer,cons
         struct tcp_pcb *listener=result ? NULL : tcp_listen_with_backlog_and_err(pcb,32,&result);
         if(!listener) { tcp_abort(pcb); free(l); return 0; }
         tcp_arg(listener,s); tcp_accept(listener,accept_packet);
-        *l=(struct md_stack_listener){.next=s->listeners,.pcb=listener,.index=i->index,.policy=i->policy};
+        *l=(struct md_stack_listener){.next=s->listeners,.pcb=listener,.interface=i};
         s->listeners=l;
     }
     return 0;
 }
 void md_network_stack_close(struct md_stack_channel *c) {
     if(!c) return;
-    struct md_network_stack *s=c->owner;
-    struct md_lwip_context *previous=md_lwip_enter(s->context);
-    struct md_stack_channel **at=&s->channels;
-    while(*at && *at!=c) at=&(*at)->next;
-    if(*at) *at=c->next;
-    md_network_event_remove(c->source);
-    if(c->tcp) {
-        tcp_arg(c->tcp,NULL); tcp_err(c->tcp,NULL); tcp_recv(c->tcp,NULL); tcp_sent(c->tcp,NULL); tcp_poll(c->tcp,NULL,0);
-        if(!c->read_closed || !c->write_closed || tcp_close(c->tcp)!=ERR_OK) tcp_abort(c->tcp);
+    if(c->interface) {
+        struct md_network_stack *s=c->interface->owner;
+        struct md_lwip_context *previous=md_lwip_enter(s->context);
+        detach(c,0);
+        md_stack_arm(s); md_lwip_leave(previous);
     }
-    if(c->udp) udp_remove(c->udp);
-    while(c->head) { struct received *q=c->head; c->head=q->next; pbuf_free(q->packet); free(q); }
-    if(c->fd>=0) close(c->fd);
-    md_stack_arm(s); md_lwip_leave(previous); free(c);
+    free(c);
 }
 void md_stack_channels_retire(struct md_network_stack *s) {
-    while(s->channels) md_network_stack_close(s->channels);
+    for(struct md_stack_interface *i=s->interfaces;i;i=i->next)
+        while(i->channels) md_network_stack_close(i->channels);
     while(s->listeners) { struct md_stack_listener *l=s->listeners; s->listeners=l->next; free(l); }
 }
-void md_stack_channels_changed(struct md_network_stack *s) {
-    for(struct md_stack_channel *c=s->channels;c;c=c->next) {
-        struct md_stack_interface *i=md_stack_interface(s,c->index);
-        if(!i || i->policy!=c->policy) fail(c,-ENETUNREACH);
-    }
-    struct md_stack_listener **at=&s->listeners;
+void md_stack_channels_unlink(struct md_stack_interface *i) {
+    while(i->channels) detach(i->channels,-ENETUNREACH);
+    struct md_stack_listener **at=&i->owner->listeners;
     while(*at) {
         struct md_stack_listener *l=*at;
-        struct md_stack_interface *i=md_stack_interface(s,l->index);
-        if(!i || i->policy!=l->policy) { *at=l->next; tcp_close(l->pcb); free(l); }
+        if(l->interface==i) { *at=l->next; tcp_close(l->pcb); free(l); }
         else at=&l->next;
     }
 }

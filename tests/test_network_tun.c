@@ -668,6 +668,80 @@ static void retiring_destination(void) {
     md_network_namespace_release(parent); md_identity_release(&root);
     puts("PASS packet destination retirement: pending cross-namespace connect, error delivery and channel lifetime");
 }
+static void retiring_channels(void) {
+    struct md_identity root=md_identity_new(0,0);
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE);
+    struct md_control_file tun=open_tun(n,&root),other=open_tun(n,&root);
+    struct ifreq req={.ifr_name="first",.ifr_flags=IFF_TUN|IFF_NO_PI};
+    assert(!control(tun,&root,TUNSETIFF,0,&req));
+    pthread_mutex_lock(&n->fabric->lock);
+    struct md_network_interface *link=md_network_interface_find(n,0,"first");
+    link->info.flags|=IFF_UP;
+    test_network_v4(link,htonl(0x0a170001),24);
+    md_network_links_changed(n->fabric);
+    /* A routed source need not be the interface's own address. Removing its
+     * local address alone cannot retire these protocol bindings. */
+    struct md_network_flow_path path={.packet_space=n->inode,.packet_output=link->info.index,
+        .translated={.source=md_ip_v4(htonl(0xc6336407)),.destination=md_ip_v4(htonl(0x0a170002)),
+            .source_port=htons(41000),.destination_port=htons(40000),.protocol=IPPROTO_TCP}};
+    struct md_stack_channel *tcp,*udp,*refused;
+    int stream=md_network_stack_connect(n->fabric,&path,SOCK_STREAM,&tcp);
+    path.translated.protocol=IPPROTO_UDP;
+    int datagram=md_network_stack_connect(n->fabric,&path,SOCK_DGRAM,&udp);
+    path.translated.protocol=IPPROTO_TCP;
+    path.translated.source_port=htons(41001);
+    int rejected=md_network_stack_connect(n->fabric,&path,SOCK_STREAM,&refused);
+    assert(stream>=0 && datagram>=0 && rejected>=0);
+    struct md_lwip_context *previous=md_lwip_enter(n->stack->context);
+    struct md_stack_interface *i=md_stack_interface(n->stack,path.packet_output);
+    struct tcp_pcb *syn=tcp_active_pcbs;
+    while(syn && syn->local_port!=41001) syn=syn->next;
+    assert(syn && syn->state==SYN_SENT);
+    md_stack_channel_refused(i,&path.translated,syn->lastack+1,-EACCES);
+    assert(md_network_stack_result(refused)==-EINPROGRESS);
+    md_stack_channel_refused(i,&path.translated,syn->lastack,-EACCES);
+    assert(md_network_stack_result(refused)==-EACCES);
+    ip_addr_t address=md_stack_ip(path.translated.source);
+    struct udp_pcb *probe=udp_new_ip_type(IPADDR_TYPE_V4); assert(probe);
+    assert(udp_bind(probe,&address,41000)==ERR_USE);
+    md_lwip_leave(previous);
+    path.translated.source_port=htons(41000);
+    assert(md_network_forward_nat_port(n,&path.translated,41000,41000)==-EADDRNOTAVAIL);
+    pthread_mutex_unlock(&n->fabric->lock);
+
+    req=(struct ifreq){.ifr_name="other",.ifr_flags=IFF_TUN|IFF_NO_PI};
+    assert(!control(other,&root,TUNSETIFF,0,&req));
+    assert(!md_network_route_set_flags(n,&root,"other",IFF_UP));
+    pthread_mutex_lock(&n->fabric->lock);
+    assert(md_network_stack_result(tcp)==-EINPROGRESS && !md_network_stack_result(udp));
+    pthread_mutex_unlock(&n->fabric->lock);
+    md_control_file_release(tun);
+    pthread_mutex_lock(&n->fabric->lock);
+    assert(md_network_stack_result(tcp)==-ENETUNREACH && md_network_stack_result(udp)==-ENETUNREACH);
+    /* The relay still owns all three handles. An earlier refusal is final,
+     * but neither transport may retain the tuple on the replacement path. */
+    previous=md_lwip_enter(n->stack->context);
+    err_t binding=udp_bind(probe,&address,41000);
+    udp_remove(probe);
+    md_lwip_leave(previous);
+    int port=md_network_forward_nat_port(n,&path.translated,41000,41000);
+    int result=md_network_stack_result(refused);
+    if(result!=-EACCES || binding!=ERR_OK || port)
+        fprintf(stderr,"retired channels: refusal=%d udp_bind=%d tcp_port=%d\n",result,binding,port);
+    assert(result==-EACCES && binding==ERR_OK && !port);
+    path.packet_output=md_network_interface_find(n,0,"other")->info.index;
+    struct md_stack_channel *fresh;
+    int replacement=md_network_stack_connect(n->fabric,&path,SOCK_STREAM,&fresh);
+    assert(replacement>=0);
+    md_network_stack_close(tcp); md_network_stack_close(udp); md_network_stack_close(refused);
+    assert(md_network_stack_result(fresh)==-EINPROGRESS);
+    assert(md_network_forward_nat_port(n,&path.translated,41000,41000)==-EADDRNOTAVAIL);
+    md_network_stack_close(fresh);
+    pthread_mutex_unlock(&n->fabric->lock);
+    close(stream); close(datagram); close(rejected); close(replacement);
+    md_control_file_release(other); md_network_namespace_release(n); md_identity_release(&root);
+    puts("PASS packet channel retirement: terminal refusal, TCP/UDP tuple reuse before relay close");
+}
 static err_t echo_tcp(void *context,struct tcp_pcb *pcb,struct pbuf *p,err_t error) {
     (void)context; assert(!error);
     if(!p) { tcp_close(pcb); return ERR_OK; }
@@ -676,6 +750,22 @@ static err_t echo_tcp(void *context,struct tcp_pcb *pcb,struct pbuf *p,err_t err
 }
 static err_t accept_tcp(void *context,struct tcp_pcb *pcb,err_t error) {
     (void)context; assert(!error); tcp_recv(pcb,echo_tcp); return ERR_OK;
+}
+struct half_close_observer { int done; unsigned bytes; };
+static err_t after_fin(void *context,struct tcp_pcb *pcb,struct pbuf *p,err_t error) {
+    struct half_close_observer *o=context; assert(!error);
+    if(p) {
+        assert(p->tot_len==1 && pbuf_get_at(p,0)=='y' && !o->bytes);
+        ++o->bytes; tcp_recved(pcb,p->tot_len); pbuf_free(p);
+    } else {
+        assert(o->bytes==1 && tcp_close(pcb)==ERR_OK);
+        assert(!eventfd_write(o->done,1));
+    }
+    return ERR_OK;
+}
+static err_t accept_half_closed(void *context,struct tcp_pcb *pcb,err_t error) {
+    assert(!error); tcp_arg(pcb,context); tcp_recv(pcb,after_fin);
+    assert(!tcp_shutdown(pcb,0,1)); return ERR_OK;
 }
 static void echo_udp(void *context,struct udp_pcb *pcb,struct pbuf *p,const ip_addr_t *address,u16_t port) {
     (void)context;
@@ -797,6 +887,9 @@ static void tcp_retained_ports(int ipv6) {
     ip_addr_t any=md_stack_ip(md_ip_any(addresses[1].family));
     struct tcp_pcb *pcb=tcp_new_ip_type(IP_GET_TYPE(&any)); assert(pcb);
     assert(!tcp_bind(pcb,&any,40000)); pcb=tcp_listen(pcb); assert(pcb); tcp_accept(pcb,accept_tcp);
+    struct half_close_observer o={.done=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC)}; assert(o.done>=0);
+    pcb=tcp_new_ip_type(IP_GET_TYPE(&any)); assert(pcb && !tcp_bind(pcb,&any,40001));
+    pcb=tcp_listen(pcb); assert(pcb); tcp_arg(pcb,&o); tcp_accept(pcb,accept_half_closed);
     md_stack_arm(server->stack); md_lwip_leave(previous);
     pthread_mutex_unlock(&server->fabric->lock);
     assert(!pthread_create(&cable.thread,NULL,cable_run,&cable));
@@ -821,12 +914,16 @@ static void tcp_retained_ports(int ipv6) {
         assert(poll(&ready,1,5000)==1 && recv(fd,&byte,1,0)==0);
         close(fd);
         pthread_mutex_lock(&client->fabric->lock);
-        md_network_stack_close(channel);
         previous=md_lwip_enter(client->stack->context);
         unsigned retained=0;
-        for(pcb=tcp_tw_pcbs;pcb;pcb=pcb->next) if(pcb->local_port==41000+round) ++retained;
+        for(pcb=tcp_tw_pcbs;pcb;pcb=pcb->next) if(pcb->local_port==41000+round) {
+            assert(!pcb->callback_arg && !pcb->errf);
+            ++retained;
+        }
         assert(retained==1);
         md_lwip_leave(previous);
+        assert(!md_network_stack_result(channel));
+        md_network_stack_close(channel);
         pthread_mutex_unlock(&client->fabric->lock);
     }
     pthread_mutex_lock(&client->fabric->lock);
@@ -839,8 +936,22 @@ static void tcp_retained_ports(int ipv6) {
     struct md_stack_channel *channel=NULL;
     int fd=md_network_stack_connect(client->fabric,&path,SOCK_STREAM,&channel);
     assert(fd>=0 && channel);
-    close(fd); md_network_stack_close(channel);
     pthread_mutex_unlock(&client->fabric->lock);
+    /* EVENT_WAIT: receive the peer's FIN before finishing our writable half. */
+    struct pollfd ready={.fd=fd,.events=POLLIN}; char byte;
+    assert(poll(&ready,1,5000)==1 && recv(fd,&byte,1,0)==0);
+    assert(send(fd,"y",1,MSG_NOSIGNAL)==1 && !shutdown(fd,SHUT_WR));
+    ready.fd=o.done;
+    assert(poll(&ready,1,5000)==1);
+    pthread_mutex_lock(&client->fabric->lock);
+    previous=md_lwip_enter(client->stack->context);
+    for(pcb=tcp_active_pcbs;pcb;pcb=pcb->next) if(pcb->remote_port==40001)
+        assert(pcb->state==LAST_ACK && !pcb->callback_arg && !pcb->errf);
+    md_lwip_leave(previous);
+    assert(!md_network_stack_result(channel));
+    md_network_stack_close(channel);
+    pthread_mutex_unlock(&client->fabric->lock);
+    close(fd); close(o.done);
     cable_close(&cable,spaces); md_identity_release(&root);
     printf("PASS packet IPv%u NAT retains TCP TIME_WAIT tuples without reserving unrelated destinations\n",ipv6 ? 6 : 4);
 }
@@ -1140,7 +1251,7 @@ static void packet_reject(int tap,int ipv6) {
 void test_network_tun(void) {
     retiring_neighbor(0); retiring_neighbor(1);
     queue_wakeup(); packet_batch();
-    lifecycle(); attach_failure();
+    lifecycle(); attach_failure(); retiring_channels();
     packet_contract(); virtio_header(); virtio_packets(); group_packets(); arp_control(); noarp_packets(); retiring_destination();
     for(int v6=0;v6<2;++v6) { udp_lengths(v6); tcp_retained_ports(v6); }
     for(int server=0;server<3;++server) for(int tap=0;tap<2;++tap) for(int v6=0;v6<2;++v6) for(int tcp=0;tcp<2;++tcp)

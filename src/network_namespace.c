@@ -488,7 +488,12 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
         case AF_INET: result=md_network_raw4_options(&s->raw4); break;
         case AF_INET6: result=md_network_raw6_options(&s->raw6); break;
         case AF_PACKET: result=MD_NETWORK_PACKET_ETHERNET | (s->ethernet.auxiliary ? MD_NETWORK_PACKET_AUXDATA : 0); break;
-        case AF_NETLINK: result=(int)s->carrier.options; break;
+        case AF_NETLINK:
+            /* Refill space freed by preceding reads without waiting for
+             * the peer's EPOLLOUT threshold or a reactor scheduling turn. */
+            if (s->replies.head) md_network_control_refill(&s->replies);
+            result=(int)s->carrier.options;
+            break;
         }
         pthread_mutex_unlock(&space->fabric->lock);
         return result;

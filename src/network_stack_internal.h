@@ -10,6 +10,7 @@
 struct md_stack_interface {
     struct md_stack_interface *next;
     struct md_network_stack *owner;
+    struct md_stack_channel *channels;
     struct netif netif;
     unsigned index;
     uint64_t policy;
@@ -23,7 +24,6 @@ struct md_network_stack {
     struct md_network_namespace *space;
     struct md_lwip_context *context;
     struct md_stack_interface *interfaces;
-    struct md_stack_channel *channels;
     struct md_stack_listener *listeners;
     struct md_stack_packet *head, **tail;
     size_t packets, bytes;
@@ -49,7 +49,7 @@ struct md_stack_transport {
 struct md_stack_view { const unsigned char *data; void *copy; };
 err_t md_stack_packet_view(const struct pbuf *,unsigned,unsigned,struct md_stack_view *);
 void md_stack_channels_retire(struct md_network_stack *);
-void md_stack_channels_changed(struct md_network_stack *);
+void md_stack_channels_unlink(struct md_stack_interface *);
 int md_stack_channel_input(struct md_stack_interface *,struct pbuf *,const struct md_stack_transport *);
 int md_stack_packet_input(struct pbuf *,struct netif *,unsigned);
 int md_stack_packet_output(struct md_stack_interface *,struct pbuf *);

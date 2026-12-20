@@ -316,9 +316,11 @@ def device_binding():
             assert accepted.getsockopt(socket.SOL_SOCKET, bind_index) == loopback
             assert accepted.getsockopt(socket.SOL_SOCKET, socket.SO_PRIORITY) == 7
             client.sendall(b'INHERITED')
-            assert accepted.recv(100) == b'INHERITED'
+            with accepted.makefile('rb') as request:
+                assert request.read(9) == b'INHERITED'
             accepted.sendall(b'REPLY')
-            assert client.recv(100) == b'REPLY'
+            with client.makefile('rb') as response:
+                assert response.read(5) == b'REPLY'
     print('PASS device-bound sockets: options, dup, UDP, routing exclusion and accepted TCP inheritance', flush=True)
 
 
@@ -411,7 +413,8 @@ def guest():
                     connection.settimeout(15)
                     check_socket_table(listener, 'tcp')
                     check_socket_table(connection, 'tcp', True)
-                    assert connection.recv(4) == b'PING'
+                    with connection.makefile('rb') as request:
+                        assert request.read(4) == b'PING'
                     connection.sendall(b'PONG')
                     print('TCP child peer', peer, flush=True)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -482,7 +485,8 @@ def guest():
         with socket.create_connection(('172.18.0.2', 18080), timeout=15) as connection:
             assert connection.getpeername() == ('172.18.0.2', 18080)
             connection.sendall(b'PING')
-            assert connection.recv(4) == b'PONG'
+            with connection.makefile('rb') as response:
+                assert response.read(4) == b'PONG'
         print('PASS private TCP endpoint: logical bind, native stream, accepted FD and peer', flush=True)
         assert select.select([to_parent], [], [], 20)[0], 'UDP listener setup stalled'
         assert os.read(to_parent, 1) == b'U'

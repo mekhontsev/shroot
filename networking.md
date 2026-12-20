@@ -495,8 +495,15 @@ without copying the payload again.
 `network_stack_channel` connects packet TCP/UDP to the existing endpoint,
 filter/NAT and native-socket forwarding owners. TCP acceptance retains the
 remote handshake result; write acknowledgement follows admitted buffering.
+Each channel belongs to the interface instance that admitted it. Removing
+that interface releases its live transports and listeners without waiting for
+relay cleanup. The relay retains the first terminal error; a replacement
+interface does not inherit the channel.
 Graceful relay retirement waits until the packet owner has drained its carrier
-and queued FIN. Exhausted relay descriptors leave epoll while this completes;
+and queued FIN. Receiving FIN leaves the opposite direction writable. Once
+both FINs are admitted, lwIP owns the closing handshake and any TIME_WAIT;
+the carrier can still drain payload already received. Exhausted relay
+descriptors leave epoll while this completes;
 the packet owner's completion wakes retirement without a delay or HUP spin.
 `network_stack_packet` validates reassembled transport and delivers raw
 observations without a second IP reassembler. Broadcast/multicast UDP enters the
@@ -630,9 +637,11 @@ ACK; its observed-state rollback boundary is described above.
 
 Control requests/replies are bounded at 1 MiB. Large requests borrow contiguous
 slots from the existing adapter buffer owner. `network_control_queue` admits a
-complete response before mutation commit, then drains complete netlink messages
-through the existing epoll reactor. Each socket has a 4 MiB queue, bounded callback
-work and explicit backpressure; ordinary data IO is unaffected. A ruleset
+complete response before mutation commit. It publishes whole netlink messages
+inline so nonblocking clients can observe replies immediately after sending.
+When backpressure or the per-turn work limit leaves a tail, the epoll reactor
+and subsequent receives resume the same ordered queue. Each socket has a
+4 MiB queue; ordinary data IO is unaffected. A ruleset
 has at most 256 tables, 256 chains, 1024 rules, 64 expressions per rule and 1024
 elements per set. Overflow fails explicitly. Incomplete batches are rejected,
 not retained across socket calls. Loops, excessive jump depth and transitive
