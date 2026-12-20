@@ -2,6 +2,8 @@
 #define MD_FS_NATIVE_H
 #include "fs_engine.h"
 struct md_inode_boundary;
+struct md_proc_path;
+ssize_t md_fs_native_pinned_link(struct md_filesystem *,const struct md_proc_path *,int,void *,size_t);
 /* Only after logical resolution and access checks. Task-relative or virtual
  * objects keep MD_FS_HOST_PATH or -EXDEV for their existing owner. */
 void md_fs_native_boundary(struct md_filesystem *, const struct md_inode_boundary *,

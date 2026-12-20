@@ -2,6 +2,7 @@
 #include "socket_abi.h"
 #include "test_directory_entries.h"
 #include <assert.h>
+#include "test_netlink_reply.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
@@ -460,16 +461,16 @@ static void loopback_query(int fd,unsigned flags,int index,const char *name,int 
     }
     struct sockaddr_nl kernel={.nl_family=AF_NETLINK};
     assert(sendto(fd,request.bytes,h->nlmsg_len,0,(void *)&kernel,sizeof(kernel))==h->nlmsg_len);
-    ssize_t count=recv(fd,answer.bytes,sizeof(answer.bytes),0); assert(count>0);
-    unsigned remaining=(unsigned)count; int links=0,done=0,acks=0;
+    long remaining=test_netlink_receive_packet(fd,&answer,sizeof(answer));
+    int links=0,done=0,acks=0;
     for (struct nlmsghdr *a=(void *)answer.bytes;NLMSG_OK(a,remaining);a=NLMSG_NEXT(a,remaining)) {
         assert(a->nlmsg_seq==19);
         if (a->nlmsg_type==NLMSG_ERROR) {
-            assert(a->nlmsg_len>=NLMSG_LENGTH(sizeof(struct nlmsgerr)));
-            assert(((struct nlmsgerr *)NLMSG_DATA(a))->error==expected); ++acks;
-        } else if (a->nlmsg_type==NLMSG_DONE) { assert(!expected); ++done; }
+            assert(test_netlink_ack(a,remaining)->error==expected); ++acks;
+        } else if (a->nlmsg_type==NLMSG_DONE) { assert(!expected); test_netlink_dump_done(a,remaining); ++done; }
         else {
             assert(!expected && a->nlmsg_type==RTM_NEWLINK);
+            assert(a->nlmsg_len>=NLMSG_LENGTH(sizeof(struct ifinfomsg)));
             struct ifinfomsg *m=NLMSG_DATA(a); assert(m->ifi_index==1); ++links;
             int bytes=(int)a->nlmsg_len-(int)NLMSG_LENGTH(sizeof(*m)),named=0;
             for (struct rtattr *r=IFLA_RTA(m);RTA_OK(r,bytes);r=RTA_NEXT(r,bytes))
@@ -524,16 +525,17 @@ static void generic_network(void) {
             h->nlmsg_len+=RTA_ALIGN(a->rta_len);
         }
         assert(sendto(fd,h,h->nlmsg_len,0,(void *)&kernel,sizeof(kernel))==h->nlmsg_len);
-        ssize_t length=recv(fd,response.bytes,sizeof(response.bytes),0); assert(length>0);
-        unsigned remaining=(unsigned)length; int found=0,acks=0,done=0;
+        long remaining=test_netlink_receive_packet(fd,&response,sizeof(response));
+        int found=0,acks=0,done=0;
         for (struct nlmsghdr *r=&response.align;NLMSG_OK(r,remaining);r=NLMSG_NEXT(r,remaining)) {
             assert(r->nlmsg_seq==44);
             if (r->nlmsg_type==NLMSG_ERROR) {
-                int error=((struct nlmsgerr *)NLMSG_DATA(r))->error;
+                int error=test_netlink_ack(r,remaining)->error;
                 assert(error==(attempt==3 ? -ENOENT : attempt==4 ? -EOPNOTSUPP : 0)); ++acks;
-            } else if (r->nlmsg_type==NLMSG_DONE) { assert(attempt==0); ++done; }
+            } else if (r->nlmsg_type==NLMSG_DONE) { assert(attempt==0); test_netlink_dump_done(r,remaining); ++done; }
             else {
                 assert(attempt<3 && r->nlmsg_type==GENL_ID_CTRL);
+                assert(r->nlmsg_len>=NLMSG_LENGTH(GENL_HDRLEN));
                 g=NLMSG_DATA(r); assert(g->cmd==CTRL_CMD_NEWFAMILY && g->version==2);
                 int bytes=(int)r->nlmsg_len-(int)NLMSG_LENGTH(GENL_HDRLEN),named=0;
                 for (struct rtattr *a=(void *)((char *)g+GENL_HDRLEN);RTA_OK(a,bytes);a=RTA_NEXT(a,bytes))
@@ -573,12 +575,14 @@ static void routing_policy(int fd) {
             else query.body.tc.tcm_family=AF_UNSPEC;
             assert(sendto(fd,&query,query.header.nlmsg_len,0,(void *)&kernel,sizeof(kernel))==query.header.nlmsg_len);
             union { struct nlmsghdr align; unsigned char bytes[1024]; } answer;
-            ssize_t count=recv(fd,answer.bytes,sizeof(answer.bytes),0); assert(count>0);
-            unsigned remaining=(unsigned)count,rules=0,done=0,counts[2]={0};
+            long remaining=test_netlink_receive_packet(fd,&answer,sizeof(answer));
+            unsigned rules=0,done=0,counts[2]={0};
             for (struct nlmsghdr *h=&answer.align;NLMSG_OK(h,remaining);h=NLMSG_NEXT(h,remaining)) {
                 assert(h->nlmsg_seq==67);
-                if (h->nlmsg_type==NLMSG_DONE) { ++done; continue; }
-                assert(h->nlmsg_type==RTM_NEWRULE && !i);
+                if (!test_netlink_dump_item(h,remaining,RTM_NEWRULE,sizeof(struct fib_rule_hdr))) {
+                    ++done; continue;
+                }
+                assert(!i);
                 const struct fib_rule_hdr *rule=NLMSG_DATA(h);
                 assert(rule->family==AF_INET || rule->family==AF_INET6);
                 assert(!families[family] || rule->family==families[family]);
@@ -607,9 +611,8 @@ static void routing_policy(int fd) {
         change.header.nlmsg_type=step==1 ? RTM_DELRULE : RTM_NEWRULE;
         if (step==2) change.body.action=FR_ACT_GOTO;
         assert(sendto(fd,&change,sizeof(change),0,(void *)&kernel,sizeof(kernel))==sizeof(change));
-        assert(recv(fd,answer.bytes,sizeof(answer.bytes),0)>=(ssize_t)NLMSG_LENGTH(sizeof(struct nlmsgerr)));
-        assert(answer.align.nlmsg_type==NLMSG_ERROR
-            && ((struct nlmsgerr *)NLMSG_DATA(&answer.align))->error==(step==2 ? -EOPNOTSUPP : 0));
+        ssize_t length=recv(fd,answer.bytes,sizeof(answer.bytes),0);
+        assert(test_netlink_ack(&answer.align,length)->error==(step==2 ? -EOPNOTSUPP : 0));
     }
 }
 static volatile sig_atomic_t netlink_interrupted;
@@ -651,8 +654,7 @@ static void netlink_vector_boundary(int route,int monitor) {
     *pad=(struct rtattr){.rta_type=FRA_PAD,.rta_len=SIZE/2};
     for (size_t i=65536;i<SIZE;++i) sent[i]=(unsigned char)i;
     assert(sendto(route,sent,SIZE,0,(void *)&destination,sizeof(destination))==SIZE);
-    char reply[4096];
-    assert(recv(route,reply,sizeof(reply),0)>0);
+    assert(test_netlink_receive_dump(route,request->nlmsg_seq,RTM_NEWRULE,sizeof(struct fib_rule_hdr)));
     struct iovec many[COUNT];
     many[0]=(struct iovec){received,SIZE-COUNT+1};
     for (unsigned i=1;i<COUNT;++i) many[i]=(struct iovec){received+SIZE-COUNT+i,1};
@@ -746,12 +748,14 @@ static void network_argument_widths(int route) {
     assert(!syscall(SYS_bind,monitor,&address,high|sizeof(address)));
     assert(!close(monitor) && !close(pair[0]) && !close(pair[1]));
 }
+int test_netlink_filter_guest(void);
 static void offline_network(void) {
     int host=open("/proc/self/ns/net",O_RDONLY|O_CLOEXEC); assert(host>=0);
     struct stat before,after; assert(!fstat(host,&before));
     int inherited[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM,0,inherited));
     assert(!unshare(CLONE_NEWNET));
     generic_network();
+    assert(!test_netlink_filter_guest());
     raw_device_binding(AF_INET);
     raw_device_binding(AF_INET6);
     assert(!stat("/proc/self/ns/net",&after) && before.st_ino!=after.st_ino);
@@ -876,6 +880,7 @@ static void offline_network(void) {
         } else assert(!c);
         if (attempt) {
             const struct nlmsghdr *h=(void *)bytes;
+            assert(NLMSG_OK(h,n) && h->nlmsg_len>=NLMSG_LENGTH(sizeof(struct ifinfomsg)));
             assert(h->nlmsg_type==RTM_NEWLINK && !h->nlmsg_pid && !h->nlmsg_seq);
             assert(((const struct ifinfomsg *)NLMSG_DATA(h))->ifi_flags&IFF_UP);
         }

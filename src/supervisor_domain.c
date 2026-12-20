@@ -344,7 +344,7 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
     }
     if (md_clone_call(nr)) {
         if (entry_context(t,MD_CONTEXT_BIRTH)) return 1;
-        unsigned long flags=call->args[0];
+        unsigned long flags=(uint32_t)call->args[0];
         if (nr==SYS_clone3) {
             struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
             flags=((struct clone_args *)span.data)->flags;

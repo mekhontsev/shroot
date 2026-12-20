@@ -212,11 +212,11 @@ unowned host directories, suffix operations use the retained native directory
 through its proc alias. The guest `root` and `exe` links select the virtual root
 and the supplied guest executable, rather than Android's root or the bootstrap.
 
-Readlink can reconstruct a namespace directory's current parent path, including
-renames. Regular files retain unambiguous parent/name history, including deleted
-names. Any hardlink history makes descriptor-dentry reconstruction ambiguous:
-readlink then returns ENOTSUP rather than guessing a surviving name or exposing
-a backing-store filename. Native pipe/socket
+Readlink follows parent renames. For a managed open it reports the specific
+directory entry used to open the file, with ` (deleted)` after unlink even
+if another hardlink survives. Only descriptors without a recorded entry
+fall back to inode history; ambiguous history returns `ENOTSUP` rather than
+guessing a surviving name or exposing a backing-store filename. Native pipe/socket
 link text and unowned host links retain kernel behavior. Detached directory
 paths are not fabricated. A bind mount's root has an exact mountpoint path even
 when its backing file has hardlink aliases; no backing name is guessed.

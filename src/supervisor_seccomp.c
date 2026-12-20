@@ -754,6 +754,10 @@ uint32_t host_policy_interception(const struct seccomp_data *call) {
     CHECK(!md_seccomp_program_eval(&program,call,&decision));
     unsigned action=decision&SECCOMP_RET_ACTION_FULL;
     unsigned cookie=decision&SECCOMP_RET_DATA;
+    /* Only the timespec ABI has a complete implementation using older
+     * waits. A denial of the scalar operation itself remains a denial. */
+    if (decision==(SECCOMP_RET_TRACE|MD_INTERCEPT_READINESS) && call->nr==SYS_epoll_pwait2)
+        return SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH;
     if (action==SECCOMP_RET_ERRNO || action==SECCOMP_RET_USER_NOTIF
             || (action==SECCOMP_RET_TRACE && (cookie==MD_INTERCEPT_IDENTITY
                 || cookie==MD_INTERCEPT_OBSERVE || cookie==MD_INTERCEPT_DISPATCH))) return decision;
@@ -774,6 +778,7 @@ static int host_policy_dispatch(struct thread *t,struct user_pt_regs *regs,const
     }
     unsigned long cookie=action==SECCOMP_RET_USER_NOTIF ? MD_INTERCEPT_DISPATCH : decision&SECCOMP_RET_DATA;
     regs->pc=call->instruction_pointer;
+    if (call->nr==SYS_epoll_pwait2) machine_observe(t,regs->pc,call->nr);
     execution_retain(t,call,regs); ++calls; ++t->calls;
     if (robust_call(t,call,regs,MD_TASK_CALL_USER)) return 1;
     if (identity_call(t,call,regs,cookie) || domain_call(t,call,regs,cookie)) return 1;
@@ -868,9 +873,10 @@ void filter_entry_rearm(struct thread *t) {
     int filtered;
     if (!filter_entry_shared_policy(t,&filtered)) return;
     if (filtered && statistics && !registry->filter_statistics) {
-        struct md_svc_payload_state state;
-        if (!md_svc_registry_read(t->pid,registry->frames+MD_SVC_POOL_SIZE,&state,sizeof(state))) {
-            registry->filter_completed_start=state.completed;
+        uintptr_t counter=registry->frames+MD_SVC_POOL_SIZE+offsetof(struct md_svc_payload_state,completed);
+        uint64_t completed;
+        if (!md_svc_registry_peek(t->pid,-1,counter,&completed,sizeof(completed))) {
+            registry->filter_completed_start=completed;
             registry->filter_statistics=1;
         }
     }

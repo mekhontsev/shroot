@@ -197,8 +197,10 @@ after the caller has received the setup error.
 32 read steps, atomically replaces the matching owner word with OWNER_DIED
 and wakes a native waiter. Invalid lists and inaccessible words terminate their
 cleanup without invoking a guest SIGSEGV handler. Each address space queues
-terminal events in arrival order. Completed cleanups return the original
-status and resource usage to the event loop once, in completion order.
+terminal events in arrival order. If a final wait overtakes an exit stop,
+it replaces the saved status and resource usage without restarting cleanup.
+The task record stays live until cleanup returns that receipt to the event
+loop once, in completion order. There is no resume after a final wait.
 The PID index identifies private actors; a separate parent list tracks
 adoption independently of address-space membership.
 

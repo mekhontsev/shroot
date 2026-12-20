@@ -50,6 +50,12 @@ static void pidfd_filesystem(void) {
     assert(!md_fd_filesystem(fd,&fallback) && !memcmp(&value,&fallback,sizeof(value)));
     int copy=dup(fd); assert(copy>=0 && !close(fd));
     assert(!md_fd_filesystem(copy,&fallback) && !memcmp(&value,&fallback,sizeof(value)));
+    rules[1].k=SYS_statfs;
+    assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
+    /* A host can also deny statfs via /proc/self/fd. Without a readable
+     * mount ID, old anon_inodefs has the baseline zero FSID. */
+    if (value.f_type==ANON_INODE_FS_MAGIC) memset(&value.f_fsid,0,sizeof(value.f_fsid));
+    assert(!md_fd_filesystem(copy,&fallback) && !memcmp(&value,&fallback,sizeof(value)));
     assert(md_fd_filesystem(event,&fallback)==-EACCES);
     assert(md_fd_filesystem(file,&fallback)==-EACCES);
     close(copy); close(event); close(file);

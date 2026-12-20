@@ -84,7 +84,7 @@ struct world {
     uint64_t sampled_cpu,sampled_memory;
     uint64_t user_ticks,system_ticks,minor_faults,major_faults;
     long ticks;
-    cpu_set_t cpus,mems;
+    struct md_cgroup_machine machine;
     struct md_cgroup_member **sample;
     size_t sample_capacity;
 };
@@ -229,7 +229,8 @@ void md_cgroup_member_account_exit(struct md_cgroup_member *m) {
     pthread_mutex_lock(&m->world->lock);
     int error=task_sample(m);
     if (error) m->world->accounting_error=error;
-    m->accounted_exit=1; m->world->sampled_cpu=m->world->sampled_memory=0;
+    m->accounted_exit=1;
+    m->world->sampled_memory=0;
     pthread_mutex_unlock(&m->world->lock);
 }
 static int member_order(const void *left,const void *right) {
@@ -302,12 +303,23 @@ int md_cgroup_cpu_usage(struct md_cgroup_member *m,uint64_t *user,uint64_t *syst
     pthread_mutex_unlock(&w->lock);
     return error;
 }
-static void effective_set(struct world *w,struct group *g,int cpu,cpu_set_t *out) {
-    *out=cpu ? w->cpus : w->mems;
-    for (;g;g=g->parent) {
-        const cpu_set_t *mask=cpu ? &g->policy.cpus : &g->policy.mems;
-        if (CPU_COUNT(mask)) CPU_AND(out,out,mask);
+static int effective_set(const struct world *w,const struct group *g,int cpu,cpu_set_t *out) {
+    /* A disjoint request inherits the parent's effective set. Resolve from the
+     * root so a later ancestor change can reactivate an unchanged request. */
+    const cpu_set_t *local[16],**path=local;
+    size_t depth=0;
+    for (const struct group *p=g;p->parent;p=p->parent) ++depth;
+    if (depth>sizeof(local)/sizeof(*local) && !(path=reallocarray(NULL,depth,sizeof(*path)))) return -ENOMEM;
+    for (size_t i=depth;i;g=g->parent)
+        path[--i]=cpu ? &g->policy.cpus : &g->policy.mems;
+    *out=cpu ? w->machine.cpus : w->machine.mems;
+    for (size_t i=0;i<depth;++i) {
+        cpu_set_t effective;
+        CPU_AND(&effective,out,path[i]);
+        if (CPU_COUNT(&effective)) *out=effective;
     }
+    if (path!=local) free(path);
+    return 0;
 }
 static struct group *namespace_root(const struct md_cgroup_namespace *ns,const struct md_cgroup_view *v) {
     struct group *root=NULL;
@@ -439,7 +451,10 @@ static void membership_change(struct md_cgroup_view *v,struct group *old,struct 
     if (!v || v->kind!=UNIFIED || old==next) return;
     if (old) --old->direct;
     if (next) ++next->direct;
-    v->world->sampled_cpu=v->world->sampled_memory=0;
+    /* CPU is cumulative: exit and migration settle this member's delta
+     * in its old hierarchy. Other tasks keep their normal sample interval.
+     * RSS is a snapshot of the current membership and must be rebuilt. */
+    v->world->sampled_memory=0;
     struct group *common=common_ancestor(old,next);
     for (struct group *g=old;g!=common;g=g->parent) {
         if (stopped) --g->stopped;
@@ -699,7 +714,7 @@ struct md_cgroup_view *md_cgroup_mount(struct md_cgroup_member *member,int paren
     struct md_cgroup_view *v=calloc(1,sizeof(*v));
     struct group *g=calloc(1,sizeof(*g));
     int error=(!v || !g) ? -ENOMEM : 0;
-    if (!error && kind==UNIFIED) error=md_cgroup_machine_sets(&w->cpus,&w->mems);
+    if (!error && kind==UNIFIED) error=md_cgroup_machine_sets(&w->machine);
     if (kind==NAMED && w->next_hierarchy>INT32_MAX) error=-ENOSPC;
     if (v) { v->world=w; v->storage=-1; v->kind=kind; memcpy(v->name,name,sizeof(name)); }
     if (g) g->fd=-1;
@@ -1127,8 +1142,8 @@ static long control_read(void *ctx,const struct md_control_actor *actor,void *da
             cpu_set_t mask;
             int cpu=resource==MD_CG_CPUSET_CPUS_EFFECTIVE;
             int effective=cpu || resource==MD_CG_CPUSET_MEMS_EFFECTIVE;
-            if (effective) effective_set(v->world,o->group,cpu,&mask);
-            md_cgroup_resource_text(stream,&o->group->policy,resource,&o->group->usage,effective ? &mask : NULL);
+            if (effective) error=effective_set(v->world,o->group,cpu,&mask);
+            if (!error) md_cgroup_resource_text(stream,&o->group->policy,resource,&o->group->usage,effective ? &mask : NULL);
         }
         break;
     }
@@ -1226,12 +1241,7 @@ static long control_write(void *ctx,const struct md_control_actor *actor,const v
     case DENY: r=-EOPNOTSUPP; break;
     default:
         if (o->file<BASE_FILES) { r=-EACCES; break; }
-        unsigned resource=o->file-BASE_FILES;
-        cpu_set_t mask;
-        int cpu=resource==MD_CG_CPUSET_CPUS;
-        int cpuset=cpu || resource==MD_CG_CPUSET_MEMS;
-        if (cpuset) effective_set(v->world,o->group->parent,cpu,&mask);
-        r=md_cgroup_policy_write(&o->group->policy,resource,text,cpuset ? &mask : NULL);
+        r=md_cgroup_policy_write(&o->group->policy,o->file-BASE_FILES,text,&v->world->machine);
         break;
     }
     pthread_mutex_unlock(&v->world->lock); return r ? r : (long)size;

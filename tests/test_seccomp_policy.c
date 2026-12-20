@@ -63,9 +63,11 @@ static void actions(void) {
     value=md_signal_view_native(SIGUSR1,caught,entry); value.handler=(uintptr_t)SIG_DFL;
     value=md_signal_actions_decode(parent,SIGUSR1,value,entry);
     assert(value.handler==(uintptr_t)SIG_DFL && value.flags==caught.flags && value.mask==caught.mask);
+    md_signal_actions_entry_configure(forked,entry);
     struct md_signal_actions *exec=md_signal_actions_exec(forked);
     struct md_signal_actions *cleared=md_signal_actions_fork(forked,0,1);
     assert(exec && cleared);
+    assert(!md_signal_actions_entry(exec,0) && md_signal_actions_entry(cleared,0)==entry);
     struct md_signal_actions *reset[]={exec,cleared};
     for (unsigned i=0;i<2;++i) {
         assert(!md_signal_actions_read(reset[i],SIGUSR1,&value));

@@ -6,6 +6,7 @@
 #include "test_child.h"
 #include "test_format.h"
 #include "test_one_fd.h"
+#include "test_sql_plan.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -752,6 +753,7 @@ static void datagram_snapshot(const char *directory,struct md_ipc_credentials *o
     assert(!md_database_open(ipc,"credentials.db",0,&db));
     /* A second owner can publish between lookups. Do not retain a snapshot
      * or truncate an unknown 64-bit transport into a supported format. */
+    test_sql_indexed_lookup(db,"SELECT link,transport FROM datagrams WHERE device=?1 AND inode=?2");
     assert(sqlite3_exec(db,"UPDATE datagrams SET transport=4294967297",NULL,NULL,NULL)==SQLITE_OK);
     assert(md_ipc_credentials_bind(owner,fd,&current)==-EPROTO && !current.scope);
     assert(md_ipc_credentials_destination(owner,&name,sizeof(name),-1,&current)==-EPROTO && !current.scope);

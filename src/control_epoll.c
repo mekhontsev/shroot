@@ -150,7 +150,7 @@ static unsigned selectors(const struct md_fd_object *object) {
     return atomic_load_explicit(&q->admission,memory_order_acquire)&(VIRTUAL|PREPARING)
         ? (1U<<MD_FD_SELECTOR_EPOLL)|(1U<<MD_FD_SELECTOR_EPOLL_TARGET) : 0;
 }
-static const struct md_fd_object_type type={.destroy=destroy,.selector_mask=selectors,
+static const struct md_fd_object_type type={.destroy=destroy,.native_link=1,.selector_mask=selectors,
     .export_begin=export_begin,.export_end=export_end,.alias_lost=alias_lost};
 struct md_control_epoll *md_control_epoll_new(void) {
     struct md_control_epoll *q=calloc(1,sizeof(*q));

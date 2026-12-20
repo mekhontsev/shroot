@@ -6,6 +6,8 @@
 #include "task_resources.h"
 #include "test_fd_capacity.h"
 #include "test_fd_count.h"
+#include "test_fd_flags.h"
+#include "test_ofd_control.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -52,6 +54,7 @@ int __wrap_md_fs_landlock_native(struct md_filesystem *fs,const struct md_fs_req
 static void native_open_slots(struct md_filesystem *fs) {
     /* Once the walk has a private path FD, only an independent result
      * description needs a spare slot. A plan returns the pin itself. */
+    int query_ofd=0;
     for (unsigned i=0;i<4;++i) {
         struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},
             .path={"/rw/planned",NULL},.flags=i==1 ? O_PATH : O_RDONLY};
@@ -64,12 +67,17 @@ static void native_open_slots(struct md_filesystem *fs) {
         if (r.error) fprintf(stderr,"native pin custody case=%u: error=%d\n",i,r.error);
         assert(!r.error && origin && md_fs_anchor_fd(origin)>=0);
         int pin=md_fs_anchor_fd(origin);
-        assert(fcntl(pin,F_GETFD)==FD_CLOEXEC && (fcntl(pin,F_GETFL)&O_PATH));
+        assert(fcntl(pin,F_GETFD)==FD_CLOEXEC && (md_test_status_flags(pin)&O_PATH));
         if (i==2) assert(r.open_completion.kind==MD_OPEN_PLAN && r.fd<0);
         else {
             assert(r.fd>=0 && r.fd!=pin && !md_fs_anchor_check_fd(origin,r.fd));
+            if (i==0) query_ofd=md_test_exact_ofd(r.fd);
+            if (i==1) {
+                assert(md_test_status_flags(pin)==md_test_status_flags(r.fd));
+                if (query_ofd) assert(fcntl(r.fd,F_DUPFD_QUERY,pin)==1);
+            }
             if (i==3) assert(r.open_completion.kind==MD_OPEN_CALLER);
-            else assert(r.open_completion.kind==MD_OPEN_READY && !(fcntl(r.fd,F_GETFL)&O_NOFOLLOW));
+            else assert(r.open_completion.kind==MD_OPEN_READY && !(md_test_status_flags(r.fd)&O_NOFOLLOW));
             close(r.fd);
         }
         md_fs_anchor_release(origin);
@@ -94,7 +102,7 @@ static void native_open_selection(struct md_filesystem *fs,const char *parent) {
     assert(direct>=0);
     r=call(fs,MD_FS_OPEN,"/ro/selected",-1,NULL,path_flags,NULL,0,&origin);
     assert(!r.error && r.fd>=0 && origin && !md_fs_anchor_check_fd(origin,replacement));
-    assert(fcntl(r.fd,F_GETFL)==fcntl(direct,F_GETFL));
+    assert(md_test_status_flags(r.fd)==md_test_status_flags(direct));
     close(direct); close(r.fd); md_fs_anchor_release(origin); origin=NULL;
     assert(!unlinkat(dir,"selected",0));
     r=call(fs,MD_FS_OPEN,"/ro/selected",-1,NULL,path_flags,NULL,0,&origin);
@@ -135,7 +143,7 @@ static void native_open_selection(struct md_filesystem *fs,const char *parent) {
     assert(old.st_size==0 && current.st_size==4);
     assert(!md_fs_anchor_check_fd(origin,original) && !md_fs_anchor_check_fd(origin,r.fd));
     assert(md_fs_anchor_check_fd(origin,replacement)==-ESTALE);
-    assert(!(fcntl(r.fd,F_GETFL)&O_NOFOLLOW));
+    assert(!(md_test_status_flags(r.fd)&O_NOFOLLOW));
     close(r.fd); md_fs_anchor_release(origin); close(original);
     assert(!unlinkat(dir,"selected",0));
     close(replacement); close(dir);

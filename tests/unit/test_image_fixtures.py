@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 from email.message import Message
 import gzip
 import hashlib
+import importlib
 import io
 import json
 import lzma
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import fetch_oci_fixture as registry
+    suid_source = importlib.import_module('build-suid-context')
     from rootfs_oci_fixture import write_layout
 
 
@@ -134,3 +136,27 @@ class FixtureInputs(unittest.TestCase):
         self.fetch(ref, {ref: raw, layer_id: layer}, '--resume')
         self.assertEqual((blobs / sha256(layer)).read_bytes(), layer)
         self.assertTrue((self.destination / 'index.json').is_file())
+
+    def test_compiler_input_is_published_only_after_verification(self):
+        body = b'test source'
+        name = 'subdir/source.c'
+        path = self.destination / ('chromium-' + suid_source.VERSION) / name
+        args = ['build-suid-context.py', str(self.destination)]
+        with patch.object(sys, 'argv', args), patch.dict(suid_source.FILES, {name: sha256(body)}, clear=True), \
+                patch('urllib.request.urlopen', side_effect=[io.BytesIO(b'bad'), io.BytesIO(body)]) as fetch, \
+                patch.object(suid_source.subprocess, 'run') as compile_test:
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                suid_source.main()
+            self.assertFalse(path.exists())
+            compile_test.assert_not_called()
+            suid_source.main()
+            self.assertEqual(body, path.read_bytes())
+            suid_source.main()
+            self.assertEqual(2, fetch.call_count)
+            self.assertEqual(2, compile_test.call_count)
+            self.assertEqual({name: sha256(body)},
+                             json.loads((self.destination / 'suid-source.json').read_text())['sha256'])
+            path.write_bytes(b'incomplete old cache')
+            with patch('urllib.request.urlopen', return_value=io.BytesIO(body)):
+                suid_source.main()
+            self.assertEqual(body, path.read_bytes())

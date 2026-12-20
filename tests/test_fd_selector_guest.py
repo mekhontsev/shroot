@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import traceback
+from netlink_dump import dump_records
 
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -129,23 +130,19 @@ def netlink_exchange(fd, datagram):
         assert os.write(fd, request) == len(request)
     poll = select.poll()
     poll.register(fd, select.POLLIN)
-    while True:
+    def receive():
         # EVENT_WAIT: netlink dump completion; missing response is failure.
         assert poll.poll(2000), 'typed netlink response missing'
         if datagram:
             data = ctypes.create_string_buffer(65536)
-            length = checked(libc.syscall(207, fd, data, len(data), socket.MSG_DONTWAIT, 0, 0))
-            packet = data.raw[:length]
-        else:
-            packet = os.read(fd, 65536)
-        offset = 0
-        while offset < len(packet):
-            size, kind, _, seq, _ = struct.unpack_from('=IHHII', packet, offset)
-            assert 16 <= size <= len(packet) - offset and seq == 42, packet
-            if kind == 3:  # NLMSG_DONE
-                return
-            assert kind == 16, packet  # RTM_NEWLINK
-            offset += (size + 3) & ~3
+            length = checked(libc.syscall(207, fd, data, len(data), socket.MSG_DONTWAIT | socket.MSG_TRUNC, 0, 0))
+            assert length <= len(data)
+            return data.raw[:length]
+        packet = os.read(fd, 65537)
+        assert len(packet) <= 65536
+        return packet
+
+    assert sum(1 for _ in dump_records(receive, 42, 16, 16)) > 0  # RTM_NEWLINK, ifinfomsg
 
 
 def duplicates(source, check, label):

@@ -2,7 +2,7 @@
 """Stock Debian account tools under the selected Android executor."""
 import argparse
 from pathlib import Path
-from fixture_executor import FixtureExecutor
+from fixture_executor import FixtureExecutor, guest_tool
 from test_oci_services import Suite
 
 
@@ -26,7 +26,7 @@ def main():
         suite.chmod('700', destination)
         runner = suite.runner
         root = [runner, '--store', args.store, '--user', '0:0', '--deadline-seconds', '60']
-        command(root + ['--', '/bin/mkdir', '-p', '/fixture'])
+        command(guest_tool(root, 'mkdir', '-p', '/fixture'))
         fixture = 'libshroot_guest_guest_interfaces.so'
         native = command([base + '/fixtures/' + fixture, 'native'])
         controls = next(line for line in native.splitlines() if line.startswith('controls '))

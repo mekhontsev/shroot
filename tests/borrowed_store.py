@@ -47,7 +47,7 @@ class Labels:
 
 
 def identity(path):
-    value = os.lstat(path)
+    value = os.fstat(path) if isinstance(path, int) else os.lstat(path)
     return [value.st_dev, value.st_ino]
 
 
@@ -93,7 +93,7 @@ def inventory(roots, labels):
             key = f'{info.st_dev}:{info.st_ino}'
             if owner != default:
                 raise RuntimeError('Mixed host ownership/labels require explicit preparation: ' + str(path))
-            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
                 count, expected = linked.get(key, (0, info.st_nlink))
                 linked[key] = count + 1, expected
             if labels.get(path, 'security.capability'):
@@ -156,7 +156,7 @@ def lock_stores(stack, records):
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if identity(path) != record['identity']:
+        if identity(fd) != record['identity'] or identity(path) != record['identity']:
             raise RuntimeError('Store identity changed: ' + path)
         descriptors.append(fd)
     return descriptors
@@ -165,29 +165,70 @@ def lock_stores(stack, records):
 def mounts():
     def decode(text):
         return text.replace('\\040', ' ').replace('\\011', '\t').replace('\\012', '\n').replace('\\134', '\\')
-    return {Path(decode(line.split()[4])) for line in Path('/proc/self/mountinfo').read_text().splitlines()}
+    with open('/proc/self/mountinfo', 'rb') as stream:
+        for line in stream:
+            yield Path(decode(os.fsdecode(line.split()[4])))
+
+
+def check_mounts(roots, expected=None):
+    """Validate the entire closure before detaching a mount or changing access."""
+    roots = set(roots)
+    active = set()
+    for path in mounts():
+        if expected and path in expected:
+            if path in active or identity(path) != expected[path]:
+                raise RuntimeError('Unexpected mounted store: ' + str(path))
+            active.add(path)
+        elif path in roots or any(parent in roots for parent in path.parents):
+            raise RuntimeError('Unexpected mount in borrowed tree: ' + str(path))
+    return active
+
+
+def create_scaffold(data):
+    target = Path(data['target'])
+    points = [Path(record['target']) for record in data['roots']]
+    parents = dict.fromkeys(point.parent for point in points)
+    for path in (target, *parents, *points):
+        path.mkdir(mode=0o700)
+        data['scaffold'][str(path)] = identity(path)
+
+
+def checked_scaffold(data, *, missing_ok=False):
+    # Validate ancestors first. A retry can find directories already removed.
+    directories = {}
+    for name, expected in data.get('scaffold', {}).items():
+        path = Path(name)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            if missing_ok:
+                continue
+            raise
+        if not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != expected:
+            raise RuntimeError('Borrow directory identity changed: ' + name)
+        directories[path] = info
+    return directories
+
+
+def remove_scaffold(data):
+    # Never enumerate the target as a source of deletion authority.
+    for path in reversed(checked_scaffold(data, missing_ok=True)):
+        os.rmdir(path)
 
 
 def restore(journal, data, labels):
     with ExitStack() as stack:
         lock_stores(stack, data['roots'])
-        active = mounts()
+        roots = [Path(record['path']) for record in data['roots']]
+        points = {Path(record['target']): record['identity'] for record in data['roots']}
+        active = check_mounts([*roots, Path(data['target'])], points)
+        for point in points:
+            if point in active:
+                subprocess.run(['/system/bin/umount', str(point)], check=True)
         for record in data['roots']:
-            root = Path(record['path'])
-            target = Path(record['target'])
-            if target in active:
-                if identity(target) != record['identity']:
-                    raise RuntimeError('Unexpected mounted store: ' + str(target))
-                subprocess.run(['/system/bin/umount', str(target)], check=True)
-            for path, info in entries(root):
+            for path, info in entries(record['path']):
                 set_access(path, info, record['default'], labels)
-        # Only the helper's empty scaffolding is removed, never guest data.
-        target = Path(data['target'])
-        if target.exists():
-            for base, directories, files in os.walk(target, topdown=False):
-                if files:
-                    raise RuntimeError('Unexpected files in borrowed mount scaffolding: ' + base)
-                os.rmdir(base)
+        remove_scaffold(data)
         data['restored'] = True
         write_journal(journal, data)
 
@@ -201,8 +242,7 @@ def prepare(args, stack, labels):
     fcntl.lockf(catalog, fcntl.LOCK_EX | fcntl.LOCK_NB)
     roots = closure(library, args.store, args.image)
     descriptors = lock_stores(stack, [dict(path=str(root), identity=identity(root)) for root in roots])
-    if any(mount == root or root in mount.parents for mount in mounts() for root in roots):
-        raise RuntimeError('An existing mount overlaps a borrowed store')
+    check_mounts(roots)
     target = args.target.resolve()
     if target.exists() or not target.parent.is_dir() or target.is_relative_to(library):
         raise ValueError('Borrow target must be a new directory outside the source library')
@@ -213,25 +253,29 @@ def prepare(args, stack, labels):
     records = inventory(roots, labels)
     for record in records:
         record['target'] = str(target / Path(record['path']).relative_to(library))
-    data = dict(library=str(library), target=str(target), roots=records, restored=False,
+    data = dict(library=str(library), target=str(target), roots=records, restored=False, scaffold={},
                 store=str(target / args.store.resolve().relative_to(library)), owner=owner)
-    write_journal(args.journal, data)
+    try:
+        create_scaffold(data)
+        write_journal(args.journal, data)
+    except BaseException:
+        remove_scaffold(data)
+        raise
     return data, descriptors
 
 
 def expose(data, descriptors, labels):
-    target, owner = Path(data['target']), data['owner']
+    owner = data['owner']
     try:
-        target.mkdir(mode=0o700)
-        set_access(target, os.lstat(target), owner, labels)
+        directories = checked_scaffold(data)
         for record in data['roots']:
-            mountpoint = Path(record['target'])
-            mountpoint.parent.mkdir(mode=0o700, exist_ok=True)
-            set_access(mountpoint.parent, os.lstat(mountpoint.parent), owner, labels)
-            mountpoint.mkdir(mode=0o700)
+            del directories[Path(record['target'])]
             for path, info in entries(record['path']):
                 set_access(path, info, owner, labels)
-            subprocess.run(['/system/bin/mount', '--bind', record['path'], str(mountpoint)], check=True)
+            subprocess.run(['/system/bin/mount', '--bind', record['path'], record['target']], check=True)
+        # Leave covered mountpoints alone. Publish the top directory last.
+        for path, info in reversed(directories.items()):
+            set_access(path, info, owner, labels)
     finally:
         for fd in descriptors:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -243,7 +287,6 @@ class BorrowedStore:
         if suite.executor.mode != 'app':
             raise ValueError('Borrowing requires an explicit app executor')
         self.journal = suite.output.parent.resolve() / ('borrow-' + suite.report['id'] + '.json')
-        self.log = self.journal.with_suffix('.log').open('w')
         parent = suite.executor.home + '/no_backup/borrowed-stores'
         suite.command(['mkdir', '-p', parent], quiet=True)
         argv = [sys.executable, str(Path(__file__).resolve()), 'prepare', '--library', str(library),
@@ -251,8 +294,9 @@ class BorrowedStore:
                 '--target', parent + '/' + suite.report['id'], '--journal', str(self.journal)]
         if retain:
             argv.append('--retain')
-        self.process = subprocess.Popen(['su', '-mm', '-c', shlex.join(argv)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True)
+        with self.journal.with_suffix('.log').open('w') as log:
+            self.process = subprocess.Popen(['su', '-mm', '-c', shlex.join(argv)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
         try:
             line = self.process.stdout.readline()
             if not line:
@@ -269,7 +313,6 @@ class BorrowedStore:
             self.process.stdin.close()
         code = self.process.wait()
         self.process.stdout.close()
-        self.log.close()
         if code and check:
             raise RuntimeError('Borrow helper failed; retain/recover journal ' + str(self.journal))
 
@@ -307,10 +350,10 @@ def main():
             exposed = False
             try:
                 expose(data, descriptors, labels)
-                exposed = True
                 print(json.dumps(dict(store=data['store'], roots=len(data['roots']),
                                       retained=args.retain,
                                       entries=sum(root['entries'] for root in data['roots']))), flush=True)
+                exposed = True
                 sys.stdin.read()
             finally:
                 if not args.retain or not exposed:

@@ -1558,7 +1558,7 @@ static void buffer_native_path_delivery(struct md_fs_buffer_service *service,
         struct md_fs_worker *worker,struct md_guest_domain *fs,
         const struct md_interception_buffer *buffer,struct md_fs_buffer_frame *frame) {
     unsigned before=md_test_open_fds();
-    const char *paths[]={"/dev/null","/dev/full"};
+    const char *paths[]={"/dev/null","/dev/zero"};
     for (unsigned i=0;i<sizeof(paths)/sizeof(*paths);++i) {
         /* Native providers reopen admitted non-links through a retained pin,
          * normalizing NOFOLLOW before delivery to the caller. */

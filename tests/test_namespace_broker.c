@@ -6,6 +6,10 @@
 #include "fs_mounts.h"
 #include "task_resources.h"
 #include "fs_native.h"
+#include "mount_instance.h"
+#include "procfs_view.h"
+#include "network_namespace.h"
+#include "descriptor_inode.h"
 #include "pinned_mount.h"
 #include "fs_continuation.h"
 #include "inode_internal.h"
@@ -725,6 +729,63 @@ static void managed_proc_pins(struct md_inode_store *store,struct md_task_regist
     md_fd_origins_release(peer.files); md_domain_release(peer.fs); md_identity_release(&peer.identity);
     md_task_snapshot_release(&actor);
 }
+static void mounted_proc_link(struct md_inode_store *store,struct md_task_registry *tasks) {
+    struct md_task_snapshot task;
+    assert(!md_task_registry_read(tasks,getpid(),0,&task));
+    struct md_task_snapshot actor={.tid=getpid()+100000,.tgid=getpid()+100000,
+        .identity=md_identity_copy(&task.identity),.fs=md_domain_new()};
+    struct md_filesystem fs={.store=store,.actor=&actor,.tasks=tasks};
+    struct md_pid_namespace *ns=md_pid_namespace_new(NULL,task.identity.user_namespace);
+    assert(ns && actor.fs);
+    const struct md_view_mount view={.backing=MD_MOUNT_PROC,.pid_namespace=ns};
+    int pair[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
+    char name[96],path[128],data[128],expected[128];
+    snprintf(name,sizeof(name),"/proc/%d/fd/%d",getpid(),pair[0]);
+    int pin=open(name,O_PATH|O_CLOEXEC|O_NOFOLLOW); assert(pin>=0);
+    struct md_inode_boundary boundary={.path=path,.capacity=sizeof(path),.proc_link_mount=1};
+    assert(!store->boundary); store->boundary=&boundary;
+    struct md_network_namespace *net=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    assert(net);
+    for (unsigned i=0;i<2;++i) {
+        ssize_t size=readlink(name,expected,sizeof(expected)); assert(size>1);
+        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data))==size && !memcmp(data,expected,size));
+        struct md_fd_object *object=i ? md_descriptor_inode_new(&task.identity,S_IFIFO|0600)
+            : md_network_socket_new(net);
+        struct md_fd_origin_update update;
+        assert(object && !md_fd_origins_prepare_object(task.files,object,0,&update));
+        md_fd_origins_finish(&update,pair[0]); md_fd_object_release(object);
+        assert(md_procfs_readlink(&fs,&view,pin,data,1)==1 && data[0]==expected[0]);
+        struct md_fs_request q={.operation=MD_FS_READLINK};
+        struct md_fs_result result={.fd=-1,.error=MD_FS_HOST_PATH};
+        struct md_inode_boundary implicit={.path=name,.capacity=sizeof(name)};
+        struct md_fs_output output={.data=data,.capacity=sizeof(data)};
+        md_fs_native_boundary(&fs,&implicit,&q,&result,&output);
+        assert(!result.error && result.size==(size_t)size && !memcmp(data,expected,size));
+        struct md_fd_order busy={0};
+        assert(md_fd_order_begin(task.files,&busy,NULL)==1 && !md_fd_order_start(&busy));
+        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data))==MD_FS_HOST_PATH);
+        assert(!md_fd_order_complete(&busy));
+        actor.identity.uid.fs=1001;
+        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data))==MD_FS_HOST_PATH);
+        actor.identity.uid.fs=task.identity.uid.fs;
+        assert(!md_fd_origins_close_range(task.files,pair[0],pair[0],0));
+        if (!i) {
+            int pipefd[2]; assert(!pipe2(pipefd,O_CLOEXEC));
+            assert(dup2(pipefd[0],pair[0])==pair[0]);
+            assert(!close(pipefd[0]) && !close(pipefd[1]));
+        }
+    }
+    md_network_namespace_release(net);
+    int regular=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(regular>=0);
+    assert(dup2(regular,pair[0])==pair[0] && !close(regular));
+    data[0]='?';
+    assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data))==MD_FS_HOST_PATH && data[0]=='?');
+    assert(!strcmp(path,name));
+    store->boundary=NULL;
+    assert(!close(pair[0]) && !close(pair[1]) && !close(pin));
+    md_pid_namespace_release(ns); md_domain_release(actor.fs);
+    md_identity_release(&actor.identity); md_task_snapshot_release(&task);
+}
 void md_test_managed_proc_pins(const char *root) {
     unsigned before=md_test_open_fds();
     char store[PATH_MAX],native[PATH_MAX];
@@ -744,6 +805,7 @@ void md_test_managed_proc_pins(const char *root) {
     int dumpable=prctl(PR_GET_DUMPABLE); assert(dumpable>=0);
     assert(!prctl(PR_SET_DUMPABLE,1));
     managed_proc_pins(s,tasks,native);
+    mounted_proc_link(s,tasks);
     assert(!prctl(PR_SET_DUMPABLE,dumpable));
     md_task_registry_destroy(tasks); md_fd_origins_release(resources.files);
     md_domain_release(resources.fs); md_identity_release(&id);

@@ -187,7 +187,7 @@ def main():
     args = parser.parse_args()
     table = 'md_connect_' + str(os.getpid())
     if args.mediated:
-        rules = (f'add table inet {table}\n'
+        rules = (f'create table inet {table}\n'
                  f'add chain inet {table} output {{ type filter hook output priority 0; policy accept; }}\n'
                  f'add rule inet {table} output counter\n')
         subprocess.run(['nft', '-f', '-'], input=rules, text=True, check=True, timeout=10)

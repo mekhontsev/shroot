@@ -21,7 +21,12 @@ struct md_signal_actions *md_signal_actions_new(void) {
 struct md_signal_actions *md_signal_actions_fork(struct md_signal_actions *parent,int shared,int clear) {
     if (!parent || (shared && clear)) { errno=EINVAL; return NULL; }
     if (shared) { ++parent->references; return parent; }
-    if (clear) return md_signal_actions_exec(parent);
+    if (clear) {
+        struct md_signal_actions *actions=md_signal_actions_exec(parent);
+        /* Dispositions reset as at exec, but the mapped entry is inherited. */
+        if (actions) actions->entry=parent->entry;
+        return actions;
+    }
     struct md_signal_actions *actions=malloc(sizeof(*actions));
     if (!actions) return NULL;
     *actions=*parent; actions->references=1;

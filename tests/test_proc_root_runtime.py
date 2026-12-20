@@ -19,7 +19,8 @@ def main():
     base = suite.guest(args.store, '--user', '0:0')
     try:
         probe = PythonScript(suite, Path(__file__).with_name('test_proc_root_guest.py'), target)
-        selectors = PythonScript(suite, Path(__file__).with_name('test_fd_selector_guest.py'), target)
+        selectors = PythonScript(suite, Path(__file__).with_name('test_fd_selector_guest.py'), target,
+                                 modules=('netlink_dump.py',))
         with suite.guest_directories(base, target, recursive=True):
             selectors.run(base, 'PASS descriptor selector order: proc watch',
                           'PASS descriptor selector order: watch proc', deadline=60)

@@ -165,6 +165,17 @@ def main():
                 svc_cases(command + ['--', '/bin/mapping'], modes[-1])
                 if args.case == 'waits':
                     return
+                # The old leader exits while a sibling owns exec. Reporting its
+                # counters must not block the exec that releases the old mm.
+                output = run(launch(modes, stats_at={len(modes) - 1}) + [
+                    '--', '/bin/mapping', 'filter-probe-exec-thread'], capture=True).stdout
+                assert 'PASS SVC filter exec:' in output, output
+                if modes[-1] == '1':
+                    samples = [json.loads(line.removeprefix('SVC_RUNTIME_STATS '))
+                               for line in output.splitlines() if line.startswith('SVC_RUNTIME_STATS ')]
+                    before, after = samples
+                    assert before['pid'] == after['pid'] and before['completed'] > 0, output
+                    assert before['filteredCompleted'] == 0 and after['filteredCompleted'] >= 1000, output
                 for case in ('shm-remap', 'shm-inventory', 'shm-lock'):
                     run(command + ['--', '/bin/service', case])
                 run_lock_launches(modes)

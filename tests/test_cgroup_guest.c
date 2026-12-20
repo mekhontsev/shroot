@@ -559,6 +559,38 @@ static void memory_events(void) {
         if (disable) { assert(!rmdir(group)); assert(writing(subtree,"+memory")==7); }
     }
 }
+static void cpuset_inheritance(const char *name,const char *inherited) {
+    const char *subtree="/tmp/cgv2/resources/cgroup.subtree_control";
+    const char *leaf="/tmp/cgv2/resources/leaf";
+    char parent[128],request[128],effective[128],text[4096];
+    snprintf(parent,sizeof(parent),"/tmp/cgv2/resources/cpuset.%s",name);
+    snprintf(request,sizeof(request),"%s/cpuset.%s",leaf,name);
+    snprintf(effective,sizeof(effective),"%s/cpuset.%s.effective",leaf,name);
+    assert(writing(subtree,"+cpuset")==7);
+    assert(!mkdir(leaf,0700));
+    char first[32],second[32],separator;
+    unsigned a,b;
+    int fields=sscanf(inherited,"%u%c%u",&a,&separator,&b);
+    assert(fields>=1);
+    snprintf(first,sizeof(first),"%u\n",a);
+    assert(writing(parent,first)==(ssize_t)strlen(first));
+    assert(writing(request,inherited)==(ssize_t)strlen(inherited));
+    read_text(request,text,sizeof(text)); assert(!strcmp(text,inherited));
+    read_text(effective,text,sizeof(text)); assert(!strcmp(text,first));
+    if (fields==3) {
+        /* A disjoint request inherits now, but becomes active after a parent update. */
+        snprintf(second,sizeof(second),"%u\n",b);
+        assert(writing(request,second)==(ssize_t)strlen(second));
+        read_text(request,text,sizeof(text)); assert(!strcmp(text,second));
+        read_text(effective,text,sizeof(text)); assert(!strcmp(text,first));
+        assert(writing(parent,inherited)==(ssize_t)strlen(inherited));
+        read_text(effective,text,sizeof(text)); assert(!strcmp(text,second));
+    }
+    assert(writing(request,"\n")==1);
+    read_text(effective,text,sizeof(text)); assert(!strcmp(text,inherited));
+    assert(!rmdir(leaf));
+    assert(writing(subtree,"-cpuset")==7);
+}
 static void resource_controllers(void) {
     const char *root="/tmp/cgv2/cgroup.subtree_control";
     const char *child="/tmp/cgv2/resources";
@@ -594,6 +626,7 @@ static void resource_controllers(void) {
         assert(writing(path,"999999")<0 && errno==ERANGE);
         snprintf(path,sizeof(path),"%s/cpuset.%s.effective",child,name);
         read_text(path,text,sizeof(text)); assert(!strcmp(text,inherited));
+        cpuset_inheritance(name,inherited);
     }
     assert(writing("/tmp/cgv2/resources/cgroup.subtree_control","+memory")==7);
     assert(writing(root,"-memory -cpu")<0 && errno==EBUSY);

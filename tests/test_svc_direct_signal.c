@@ -2,6 +2,7 @@
 #include "svc_direct.h"
 #include "svc_text.h"
 #include "svc_frame.h"
+#include "test_fd_count.h"
 #include <assert.h>
 #include <elf.h>
 #include <errno.h>
@@ -32,8 +33,9 @@ static struct frame input,output;
 static sigjmp_buf escape;
 static struct shared {
     uintptr_t sp;
-    unsigned effects,seen,mode,decline,busy,at_handler,unsafe;
-    unsigned expected_signals;
+    unsigned effects,mode,decline,busy,at_handler,unsafe;
+    volatile sig_atomic_t seen;
+    sig_atomic_t expected_signals;
     unsigned collisions;
     uint64_t occupied;
     struct { uintptr_t handler,flags,restorer; uint64_t mask; } action;
@@ -149,9 +151,15 @@ static void child(int injected) {
     int escaped=sigsetjmp(escape,1);
     if (!escaped) md_svc_lab_context(&input,&output);
     if (shared->mode&32) {
-        sigset_t mask; sigemptyset(&mask);
-        /* EVENT_WAIT: queued RT delivery completes; alarm bounds lost signals. */
-        while (shared->seen<shared->expected_signals) sigsuspend(&mask);
+        sigset_t rt,saved;
+        sigemptyset(&rt); sigaddset(&rt,SIGRTMIN+4);
+        assert(!sigprocmask(SIG_BLOCK,&rt,&saved));
+        sigset_t waiting=saved; sigdelset(&waiting,SIGRTMIN+4);
+        /* EVENT_WAIT: atomically unblock RT after checking the count, so
+         * the last delivery cannot occur just before entering the wait. */
+        while (shared->seen<shared->expected_signals)
+            assert(sigsuspend(&waiting)==-1 && errno==EINTR);
+        assert(!sigprocmask(SIG_SETMASK,&saved,NULL));
     }
     struct frame expected=input;
     expected.x[7]=0; expected.x[8]=input.x[6]; expected.x[30]=(uintptr_t)md_svc_lab_context_return;
@@ -268,7 +276,7 @@ static void exercise(uintptr_t target,unsigned mode) {
         return;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) || (target && !injected) || pending) {
-        fprintf(stderr,"failed target=%#lx offset=%ld mode=%u status=%#x effect=%u seen=%u\n",
+        fprintf(stderr,"failed target=%#lx offset=%ld mode=%u status=%#x effect=%u seen=%d\n",
             (unsigned long)target,(long)(target-plan.gate),mode,status,shared->effects,shared->seen);
         abort();
     }
@@ -365,11 +373,9 @@ int main(int argc,char **argv) {
     struct md_svc_direct_fallback exits={cold,cold,cold}; uint32_t branch;
     assert(!md_svc_direct_signal_plan(&plan,(uintptr_t)callback,exits,code,page,&branch));
     __builtin___clear_cache(code,(char *)code+page); assert(!mprotect(code,page,PROT_READ|PROT_EXEC));
-    int mem=open("/proc/self/mem",O_RDWR|O_CLOEXEC); assert(mem>=0);
-    uintptr_t text=plan.svc&~(uintptr_t)(page-1);
-    struct md_svc_text mirror={.fd=-1};
-    assert(!md_svc_text_install(&mirror,mem,text,text,page));
-    assert(!md_svc_text_publish(&mirror,plan.svc,branch));
+    unsigned before_text=md_test_open_fds();
+    assert(!md_test_svc_install_branch(branch));
+    assert(md_test_open_fds()==before_text);
     for (unsigned i=0;i<31;++i) input.x[i]=0xabc00000+i;
     input.x[6]=SYS_getpid; input.nzcv=UINT64_C(0xa0000000);
     input.fpcr=UINT64_C(1)<<22; input.fpsr=UINT64_C(1)<<4;

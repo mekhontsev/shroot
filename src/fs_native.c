@@ -306,22 +306,11 @@ void md_fs_socket_destination(struct md_fs_context *context,const char *path,
 
 struct proc_target {
     struct md_fs_anchor *origin;
-    int reuse, fd, caller_slot, object_link;
+    int reuse, fd, caller_slot, object_link, native_link;
 };
 
-static int task_relative(struct md_filesystem *fs, const char *path,
-        const struct md_fs_request *q, struct md_fd_order *order, struct proc_target *target) {
-    /* Boundary suffixes have not been walked by the guest resolver. Never
-     * reinterpret parent traversal or a self alias in the worker's context. */
-    for (const char *p=path; *p;) {
-        while (*p=='/') ++p;
-        const char *end=strchr(p,'/');
-        size_t n=end ? (size_t)(end-p) : strlen(p);
-        if ((n==2 && !memcmp(p,"..",2)) || (n==4 && !memcmp(p,"self",4))
-                || (n==11 && !memcmp(p,"thread-self",11))) return 1;
-        p+=n;
-    }
-    struct md_proc_path ref=md_proc_path_for(path,fs->actor->tid,fs->actor->tgid);
+static int proc_target_select(struct md_filesystem *fs,struct md_proc_path ref,
+        unsigned operation,struct md_fd_order *order,struct proc_target *target) {
     if (!ref.process) return ref.kind!=MD_PROC_NONE;
     struct md_task_snapshot task;
     int error=md_task_registry_probe(fs->tasks,ref.process,0,&task);
@@ -337,7 +326,7 @@ static int task_relative(struct md_filesystem *fs, const char *path,
     enum md_proc_kind kind=md_proc_target_kind(&ref);
     target->object_link=md_proc_object_link(kind) && ref.tail && !*ref.tail;
     if (!error && task.files && kind==MD_PROC_FD && ref.tail && !*ref.tail
-            && (q->operation==MD_FS_STAT || q->operation==MD_FS_READLINK)
+            && (operation==MD_FS_STAT || operation==MD_FS_READLINK)
         && (task.tgid==fs->actor->tgid || (!md_domain_restricted(fs->actor->fs)
                 && md_process_may_inspect(&fs->actor->identity,&task.identity,1,task.access)))) {
         /* Capture metadata and the kernel target under the same table turn.
@@ -360,12 +349,57 @@ static int task_relative(struct md_filesystem *fs, const char *path,
                 struct md_fd_object *object=md_fd_origins_object(task.files,ref.descriptor,NULL);
                 target->origin=md_fs_anchor_retain(md_fs_anchor_from_object(object));
                 relative=object && (object!=md_fs_anchor_object(target->origin) || md_fs_anchor_virtual(target->origin));
+                target->native_link=operation==MD_FS_READLINK && !target->origin
+                    && (!object || object->type->native_link)
+                    && !md_domain_restricted(task.fs) && !md_domain_restricted(fs->actor->fs);
                 md_fd_object_release(object);
             }
         }
     }
     md_task_snapshot_release(&task);
     return relative;
+}
+
+static int task_relative(struct md_filesystem *fs, const char *path,
+        const struct md_fs_request *q, struct md_fd_order *order, struct proc_target *target) {
+    /* Boundary suffixes have not been walked by the guest resolver. Never
+     * reinterpret parent traversal or a self alias in the worker's context. */
+    for (const char *p=path; *p;) {
+        while (*p=='/') ++p;
+        const char *end=strchr(p,'/');
+        size_t n=end ? (size_t)(end-p) : strlen(p);
+        if ((n==2 && !memcmp(p,"..",2)) || (n==4 && !memcmp(p,"self",4))
+                || (n==11 && !memcmp(p,"thread-self",11))) return 1;
+        p+=n;
+    }
+    struct md_proc_path ref=md_proc_path_for(path,fs->actor->tid,fs->actor->tgid);
+    return proc_target_select(fs,ref,q->operation,order,target);
+}
+
+/* Keep any untranslated storage path out of the caller's buffer, including
+ * when it only requested the first byte. */
+static ssize_t anonymous_link(int fd,void *data,size_t capacity) {
+    char name[128];
+    ssize_t n=readlinkat(fd,"",name,sizeof(name));
+    if (n<=0 || name[0]=='/' || ((size_t)n==sizeof(name) && capacity>sizeof(name))) return MD_FS_HOST_PATH;
+    size_t size=(size_t)n<capacity ? (size_t)n : capacity;
+    memcpy(data,name,size);
+    return (ssize_t)size;
+}
+
+/* The mounted proc walker has already translated the PID and pinned the
+ * link inode. Its slot can still be replaced. Observe only a non-path name
+ * under the target table turn, without ever opening the target itself. */
+ssize_t md_fs_native_pinned_link(struct md_filesystem *fs,const struct md_proc_path *ref,
+        int fd,void *data,size_t capacity) {
+    if (!fs->actor || fs->store->landlock || !capacity) return MD_FS_HOST_PATH;
+    struct md_fd_order order={0};
+    struct proc_target target={.fd=-1};
+    proc_target_select(fs,*ref,MD_FS_READLINK,&order,&target);
+    ssize_t result=target.native_link ? anonymous_link(fd,data,capacity) : MD_FS_HOST_PATH;
+    md_fs_anchor_release(target.origin);
+    int error=md_fd_order_release(&order);
+    return error ? error : result;
 }
 
 static int follow_target(struct md_filesystem *fs,struct proc_target *target,const char *path,
@@ -436,7 +470,8 @@ void md_fs_native_boundary(struct md_filesystem *fs, const struct md_inode_bound
     struct md_fd_order order={0};
     struct proc_target target={.fd=-1};
     int mount_error=0;
-    if (task_relative(fs,boundary->path,q,&order,&target)) goto finished;
+    int relative=task_relative(fs,boundary->path,q,&order,&target);
+    if (relative && !target.native_link) goto finished;
     /* Pin a non-symlink prefix in one kernel walk. In particular /proc/net and
      * /dev/fd must not resolve through this worker's self links. NO_SYMLINKS
      * still permits the final O_PATH|O_NOFOLLOW link for readlink/lstat. */
@@ -448,7 +483,12 @@ void md_fs_native_boundary(struct md_filesystem *fs, const struct md_inode_bound
     }
     struct stat st;
     if (fstat(fd,&st)) { out->error=-errno; close(fd); goto finished; }
-    if (q->operation==MD_FS_READLINK) {
+    if (relative) {
+        if (output && output->data && output->capacity && S_ISLNK(st.st_mode)) {
+            ssize_t n=anonymous_link(fd,output->data,output->capacity);
+            if (n>=0) { out->size=(size_t)n; out->error=0; }
+        }
+    } else if (q->operation==MD_FS_READLINK) {
         native_link(fs,boundary->path,fd,st.st_mode,&target,out,output);
     } else if (q->operation==MD_FS_STAT) {
         if (!S_ISLNK(st.st_mode) || (q->flags&AT_SYMLINK_NOFOLLOW)) {

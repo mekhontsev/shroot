@@ -20,22 +20,20 @@ def main():
         suite.report['environment'] = info
         store = info['store']
         binary = 'libshroot_guest_clone3_guest.so'
-        suite.upload(args.build / binary, suite.base + '/' + binary)
-        suite.chmod('755', suite.base + '/' + binary)
-        suite.command([suite.base + '/' + binary, '--native'])
+        directory = suite.base + '/fixture'
+        suite.command(['mkdir', directory])
+        suite.stage_binary(args.build / binary, directory + '/' + binary)
+        suite.command([directory + '/' + binary, '--native'])
         with suite.guest_directories(suite.guest(store, '--user', '0:0'), mount):
             for mode in (0, 1):
                 result = suite.command(suite.guest(store, '--user', '0:0',
                     '--env', 'SHROOT_MACHINE_ENTRY=' + str(mode),
-                    '--bind-ro', suite.base, mount, '--deadline-seconds', '90', '--',
+                    '--bind-ro', directory, mount, '--deadline-seconds', '90', '--',
                     mount + '/' + binary), timeout=120)
-                assert 'PASS clone3' in result
+                assert 'PASS clone3 fork, TIDs, pidfd, protected callers and namespace lifecycle' in result.splitlines()
         suite.report['passed'] = True
     finally:
-        try:
-            suite.command(['rm', '-rf', '--', suite.base], quiet=True)
-        finally:
-            suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

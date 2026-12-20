@@ -17,6 +17,9 @@
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <linux/ptrace.h>
+#include "test_seized_child.h"
 #include <sys/wait.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -85,7 +88,16 @@ static void stack_cases(void) {
     assert(parent_tls==current_tls);
     assert(!munmap(stack,65536));
 }
-static void argument_cases(void) {
+/* A structurally invalid clone cannot create a child. A nonzero extension
+ * fails with E2BIG before flag validation on a host that lacks the field. */
+static int native_field_error(struct clone_args args) {
+    args.flags=CLONE_DETACHED;
+    assert(syscall(SYS_clone3,&args,sizeof(args))==-1);
+    int error=errno;
+    assert(error==EINVAL || error==E2BIG);
+    return error==E2BIG ? E2BIG : 0;
+}
+static void argument_cases(int native) {
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
     unsigned char *memory=mmap(NULL,2*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(memory!=MAP_FAILED && !mprotect(memory+page,page,PROT_NONE));
@@ -103,18 +115,26 @@ static void argument_cases(void) {
         assert(!mprotect(memory,page,PROT_READ|PROT_WRITE));
     }
     struct clone_args args={.exit_signal=SIGCHLD,.set_tid=1};
-    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==EINVAL);
+    int tid_error=native ? native_field_error(args) : 0;
+    int cgroup_error=native ? native_field_error((struct clone_args){.cgroup=7}) : 0;
+    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==(tid_error ? tid_error : EINVAL));
     args.set_tid=0; args.set_tid_size=1;
-    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==EINVAL);
+    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==(tid_error ? tid_error : EINVAL));
     args.set_tid=1;
-    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==EFAULT);
+    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==(tid_error ? tid_error : EFAULT));
     args.exit_signal=UINT64_C(1)<<32;
-    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==EINVAL);
+    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==(tid_error ? tid_error : EINVAL));
     args=(struct clone_args){.flags=CLONE_INTO_CGROUP|CLONE_DETACHED,
         .exit_signal=SIGCHLD,.cgroup=INT_MAX};
-    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==EINVAL);
+    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==(cgroup_error ? cgroup_error : EINVAL));
     args.flags=CLONE_INTO_CGROUP|CLONE_VM|CLONE_SIGHAND|CLONE_CLEAR_SIGHAND;
-    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==EINVAL);
+    assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==(cgroup_error ? cgroup_error : EINVAL));
+    args=(struct clone_args){.exit_signal=SIGCHLD,.cgroup=7};
+    long child=syscall(SYS_clone3,&args,sizeof(args));
+    if (!child) _exit(0);
+    if (cgroup_error) assert(child==-1 && errno==cgroup_error);
+    else { assert(child>0); reaped(child); }
+    assert(args.cgroup==7);
     assert(syscall(SYS_clone3,memory,page+1)==-1 && errno==E2BIG);
     assert(!munmap(memory,2*page));
 }
@@ -126,23 +146,62 @@ static void interrupted(int signal) {
     if (fd>=0) close(fd);
     ++signal_count; errno=saved;
 }
-static void clear_sighand_case(void) {
-    struct sigaction caught={.sa_handler=interrupted},ignored={.sa_handler=SIG_IGN},old[2],actual;
+static void check_clear_delivery(void) {
+    /* No sigaction query or repair in the child before either delivery. */
+    pid_t pid=(pid_t)syscall(SYS_getpid);
+    if (syscall(SYS_kill,pid,SIGTERM) || syscall(SYS_kill,pid,SIGUSR1)) _exit(92);
+    _exit(93);
+}
+static void legacy_flags_case(void) {
+    /* clone takes the low 32 bits. In particular SIGSYS's logical disposition
+     * must not be reset by a clone3-only flag in the high word. */
+    struct sigaction action={.sa_handler=interrupted},old,observed;
+    sigemptyset(&action.sa_mask);
+    assert(!sigaction(SIGSYS,&action,&old));
+    long child=syscall(SYS_clone,CLONE_CLEAR_SIGHAND|CLONE_INTO_CGROUP|SIGCHLD,0,0,0,0);
+    if (!child) {
+        assert(!sigaction(SIGSYS,NULL,&observed) && observed.sa_handler==interrupted);
+        _exit(0);
+    }
+    assert(child>0); reaped(child);
+    assert(!sigaction(SIGSYS,&old,NULL));
+}
+static void clear_sighand_case(int native) {
+    struct sigaction caught={.sa_handler=interrupted,.sa_flags=SA_RESTART},
+        ignored={.sa_handler=SIG_IGN,.sa_flags=SA_RESTART},old[2],actual;
     sigemptyset(&caught.sa_mask); sigemptyset(&ignored.sa_mask);
-    assert(!sigaction(SIGUSR1,&caught,&old[0]) && !sigaction(SIGWINCH,&ignored,&old[1]));
+    sigaddset(&caught.sa_mask,SIGUSR2); sigaddset(&ignored.sa_mask,SIGUSR2);
+    assert(!sigaction(SIGUSR1,&caught,&old[0]) && !sigaction(SIGTERM,&ignored,&old[1]));
     struct clone_args args={.flags=CLONE_CLEAR_SIGHAND,.exit_signal=SIGCHLD};
     long child=syscall(SYS_clone3,&args,sizeof(args));
-    assert(child>=0);
+    if (native && child<0 && errno==EINVAL)
+        puts("Native clone3: CLEAR_SIGHAND unavailable");
+    else assert(child>=0);
     if (!child) {
         assert(!sigaction(SIGUSR1,NULL,&actual) && actual.sa_handler==SIG_DFL);
-        assert(!sigaction(SIGWINCH,NULL,&actual) && actual.sa_handler==SIG_IGN);
+        assert(!actual.sa_flags && !sigismember(&actual.sa_mask,SIGUSR2));
+        assert(!sigaction(SIGTERM,NULL,&actual) && actual.sa_handler==SIG_IGN);
+        assert(!actual.sa_flags && !sigismember(&actual.sa_mask,SIGUSR2));
         mask_unchanged(); _exit(0);
     }
-    reaped((pid_t)child);
+    if (child>0) {
+        reaped((pid_t)child);
+        void *stack=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        assert(stack!=MAP_FAILED);
+        int pidfd=-1,status;
+        args.flags|=CLONE_VM|CLONE_VFORK|CLONE_PIDFD;
+        args.pidfd=(uintptr_t)&pidfd; args.stack=(uintptr_t)stack; args.stack_size=65536;
+        child=clone_stack(&args,sizeof(args),check_clear_delivery);
+        assert(child>0 && pidfd>=0 && waitpid((pid_t)child,&status,0)==child);
+        assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGUSR1);
+        assert(!close(pidfd) && !munmap(stack,65536));
+        mask_unchanged();
+    }
     assert(!sigaction(SIGUSR1,NULL,&actual) && actual.sa_handler==interrupted);
-    args.flags|=CLONE_SIGHAND|CLONE_VM;
+    args=(struct clone_args){.flags=CLONE_CLEAR_SIGHAND|CLONE_SIGHAND|CLONE_VM,.exit_signal=SIGCHLD};
     assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==EINVAL);
-    assert(!sigaction(SIGUSR1,&old[0],NULL) && !sigaction(SIGWINCH,&old[1],NULL));
+    assert(!sigaction(SIGTERM,NULL,&actual) && actual.sa_handler==SIG_IGN);
+    assert(!sigaction(SIGUSR1,&old[0],NULL) && !sigaction(SIGTERM,&old[1],NULL));
 }
 static void signal_cases(void) {
     struct sigaction action={.sa_handler=interrupted},previous;
@@ -164,6 +223,7 @@ static void signal_cases(void) {
         long child=syscall(SYS_clone3,&args,sizeof(args));
         if (!child) { mask_unchanged(); _exit(0); }
         assert(child>0); reaped((pid_t)child);
+        if (i%8==7) printf("clone3 signal progress: %u/64\n",i+1);
     }
     close(channel[1]); reaped(sender);
     assert(signal_count && !sigaction(SIGUSR1,&previous,NULL));
@@ -217,6 +277,36 @@ static void fork_case(unsigned long flags,int protected) {
     }
     reaped((pid_t)child);
     if (protected) assert(!prctl(PR_SET_DUMPABLE,1));
+}
+static void unexpected_child_entry(void) { _exit(94); }
+static void service_birth_case(int target) {
+    pid_t parent=md_test_fork_seized(PTRACE_O_TRACEVFORK,MD_TEST_TRACE_RUNNING);
+    int status;
+    if (!parent) {
+        struct sigaction action={.sa_handler=interrupted};
+        sigemptyset(&action.sa_mask);
+        assert(!sigaction(SIGUSR1,&action,NULL));
+        void *stack=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        assert(stack!=MAP_FAILED);
+        int pidfd=-1;
+        struct clone_args args={.flags=CLONE_VM|CLONE_VFORK|CLONE_PIDFD|CLONE_CLEAR_SIGHAND|CLONE_INTO_CGROUP,
+            .stack=(uintptr_t)stack,.stack_size=65536,.pidfd=(uintptr_t)&pidfd,.cgroup=(unsigned)target,.exit_signal=SIGCHLD};
+        long child=clone_stack(&args,sizeof(args),unexpected_child_entry);
+        assert(child>0 && pidfd>=0 && waitpid(child,&status,0)==child);
+        assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGUSR1);
+        assert(!close(pidfd) && !munmap(stack,65536));
+        assert(!sigaction(SIGUSR1,NULL,&action) && action.sa_handler==interrupted);
+        _exit(0);
+    }
+    /* EVENT_WAIT: both tasks are held at birth; queue the fatal signal before
+     * the newborn's first application instruction, not after a child handshake. */
+    assert(waitpid(parent,&status,__WALL)==parent && (unsigned)status>>16==PTRACE_EVENT_VFORK);
+    unsigned long child=0;
+    assert(!ptrace(PTRACE_GETEVENTMSG,parent,0,&child) && child);
+    assert(waitpid(child,&status,__WALL)==(pid_t)child && WIFSTOPPED(status));
+    assert(!kill((pid_t)child,SIGUSR1));
+    assert(!ptrace(PTRACE_DETACH,child,0,0) && !ptrace(PTRACE_DETACH,parent,0,0));
+    reaped(parent);
 }
 static void cgroup_cases(void);
 static void selected_pid_cases(void) {
@@ -283,6 +373,7 @@ static void cgroup_cases(void) {
     int root=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(root>=0);
     assert(!mkdirat(root,"child",0755));
     int target=openat(root,"child",O_PATH|O_CLOEXEC); assert(target>=0);
+    service_birth_case(target);
     struct clone_args a={.flags=CLONE_INTO_CGROUP,.cgroup=(unsigned)target,.exit_signal=SIGCHLD};
     int wrong[2]; assert(!pipe(wrong));
     a.cgroup=(unsigned)wrong[0];
@@ -357,7 +448,7 @@ static void cgroup_cases(void) {
     assert(!umount(path) && !rmdir(path));
 }
 int main(int argc,char **argv) {
-    alarm(60);
+    setvbuf(stdout,NULL,_IONBF,0);
     sigset_t block,previous;
     sigemptyset(&block); sigaddset(&block,SIGUSR2);
     assert(!sigprocmask(SIG_BLOCK,&block,&previous));
@@ -385,12 +476,24 @@ int main(int argc,char **argv) {
     child=syscall(SYS_clone3,&extended,sizeof(extended));
     if (!child) _exit(0);
     assert(child>0); reaped((pid_t)child);
-    argument_cases();
+    argument_cases(native);
+    puts("PASS clone3 argument ABI");
+    legacy_flags_case();
+    puts("PASS legacy clone flag width");
     stack_cases();
-    clear_sighand_case();
+    puts("PASS clone3 child stack");
+    clear_sighand_case(native);
+    puts("PASS clone3 signal disposition contract");
     signal_cases();
+    puts("PASS clone3 signal delivery");
     denied_case();
-    if (!native) { selected_pid_cases(); cgroup_cases(); }
+    puts("PASS clone3 denied admission");
+    if (!native) {
+        selected_pid_cases();
+        puts("PASS clone3 selected PID lifecycle");
+        cgroup_cases();
+        puts("PASS clone3 cgroup placement and child birth");
+    }
     for (int protected=0;protected<2;++protected) {
         fork_case(0,protected);
         fork_case(CLONE_PARENT_SETTID|CLONE_CHILD_SETTID,protected);

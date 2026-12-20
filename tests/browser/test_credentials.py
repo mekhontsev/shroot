@@ -4,8 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
-import subprocess
-import sys
+from browser_receipt import run_browser
 import uuid
 
 
@@ -29,25 +28,17 @@ def main():
                helper, control, "helper-retained"], "PASS retained proc capabilities")]
     try:
         for name, admitted, program, marker in cases:
-            command = [sys.executable, str(Path(__file__).with_name("run.py")),
-                       "--build", str(args.build), "--store", args.store,
+            command = ["--build", str(args.build), "--store", args.store,
                        "--admit-elf", admitted, "--user", "2000:2000",
                        "--deadline-seconds", "60", "--quiet", "--scope",
                        "zygote-ipc-only" if name.startswith("renderer-") else "application",
                        "--expect-output", marker, "--", *program]
-            # EVENT_WAIT: exact owned-tree completion; runner deadlines fail and cancel hangs.
-            result = subprocess.run(command, text=True, capture_output=True)
-            print(result.stdout, end="", flush=True)
-            print(result.stderr, end="", file=sys.stderr, flush=True)
-            paths = re.findall(r"^Report: (.+)$", result.stdout, re.MULTILINE)
-            assert len(paths) == 1, "missing exact report"
-            run = json.loads(Path(paths[0]).read_text())
-            entry = {"case": name, "report": paths[0], "verified": False}
+            returncode, path, run, output = run_browser(command)
+            entry = {"case": name, "report": path, "verified": False}
             report["runs"].append(entry)
-            assert result.returncode == run["exitCode"] == 0 and run["consoleClosed"], entry
+            assert returncode == run["exitCode"] == 0 and run["consoleClosed"], entry
             assert run["workloadCompleted"] and run["expectedOutput"]["found"], entry
             assert run["uid"] == run["executor"]["uid"] and run["admittedElf"] == admitted
-            output = Path(run['log']).read_text()
             assert "PROBE FAIL" not in output and "fstatFailures=0" in output
             if name != "catalogue":
                 assert re.search(r"PROBE admitted-image pid=\d+ fd=\d+ euid=0 secure=1", output)

@@ -60,7 +60,8 @@ int md_network_control_publish(struct md_network_control_queue *q,struct md_netw
     for (;NLMSG_OK(h,remaining);h=NLMSG_NEXT(h,remaining))
         if (NLMSG_ALIGN(h->nlmsg_len)>MD_NETWORK_PACKET_MAX) return -EMSGSIZE;
     if (remaining) return -EINVAL;
-    int direct=!q->head && (size<=REPLY_PACKET || NLMSG_ALIGN(first->nlmsg_len)==size);
+    int idle=!q->head;
+    int direct=idle && (size<=REPLY_PACKET || NLMSG_ALIGN(first->nlmsg_len)==size);
     if (direct) {
         int error=md_packet_reply(peer,data,size);
         if (error!=-EAGAIN && error!=-EWOULDBLOCK) return error;
@@ -68,16 +69,16 @@ int md_network_control_publish(struct md_network_control_queue *q,struct md_netw
     struct md_control_reply *p=malloc(sizeof(*p)+size);
     if (!p) return -ENOMEM;
     *p=(struct md_control_reply){.size=size}; memcpy(p->data,data,size);
-    if (!q->head) {
+    if (idle) {
         int error=md_network_event_add(fabric,peer,EPOLLOUT,ready,q,&q->event);
         if (error) { free(p); return error; }
+        q->peer=peer;
     }
-    q->peer=peer;
     if (q->tail) q->tail->next=p; else q->head=p;
     q->tail=p; q->bytes+=size;
-    /* Reserve the whole reply before exposing any prefix. A client may
-     * poll with zero timeout as soon as sendmsg returns. Only backpressure
-     * or the work bound should defer delivery to the reactor. */
-    if (!direct) drain(q,REPLY_BUDGET);
+    /* A client may poll immediately after sendmsg. Start a newly admitted
+     * multipart reply inline, but only a receive or EPOLLOUT can make a
+     * blocked head writable. Appending work must not retry it. */
+    if (idle && !direct) drain(q,REPLY_BUDGET);
     return q->error;
 }

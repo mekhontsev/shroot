@@ -317,7 +317,12 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
          * Adopt a private walk pin only for the confirmed final object. */
         if (pin && data_path && md_fd_identity_same(backing,md_fd_identity(pin)))
             fd=md_view_location_take_fd(selected);
-        else fd=md_view_path_pin(out->fd,mode,(fd_flags&O_PATH) && out->open_completion.kind==MD_OPEN_READY);
+        else {
+            /* Release the private lookup slot before duplicating the public
+             * O_PATH description. Its status flags need not match the walk's. */
+            if (pin && (fd_flags&O_PATH)) close(md_view_location_take_fd(selected));
+            fd=md_view_path_pin(out->fd,mode,(fd_flags&O_PATH) && out->open_completion.kind==MD_OPEN_READY);
+        }
         if (fd<0) r=-errno;
     }
     struct md_fs_anchor *p=r ? NULL : md_view_anchor_new(md_inode_store_lifetime(fs->store),

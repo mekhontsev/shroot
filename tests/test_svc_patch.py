@@ -146,8 +146,9 @@ def main():
                 assert 'PASS SVC native waits:' in output
                 if patched:
                     assert max(row['nativeCompleted'] for row in records(output, 'SVC_RUNTIME_STATS ')) >= 1024, output
-            for command in ([root + '/bin/fault'], [*guest, '--env', 'SHROOT_MACHINE_ENTRY=0', '--', '/bin/fault'],
-                            [*guest, '--', '/bin/fault']):
+            for command in ([root + '/bin/fault', 'original'],
+                            [*guest, '--env', 'SHROOT_MACHINE_ENTRY=0', '--', '/bin/fault', 'original'],
+                            [*guest, '--env', 'SHROOT_MACHINE_ENTRY=1', '--', '/bin/fault', 'patched']):
                 output = suite.command(command, quiet=True)
                 assert 'PASS SVC fault: original instruction PC' in output
         if args.section in ('all', 'channels'):

@@ -94,6 +94,9 @@ int md_task_call_cancel_entry(long (*trace)(int,pid_t,void *,void *),pid_t,uintp
 /* Exact kernel notification of the currently executing borrowed call. */
 struct seccomp_notif;
 int md_task_call_notification(const struct md_task_call *,const struct seccomp_notif *);
+/* Does an EXIT stop still hold the exact injected input? This proves
+ * cancellation only when x0 cannot also be a result of that operation. */
+int md_task_call_exit_input(const struct md_task_call *,int status);
 /* Run another syscall from a completed or collected result. */
 int md_task_call_again(struct md_task_call *,const struct md_task_call_arguments *);
 #endif

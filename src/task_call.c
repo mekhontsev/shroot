@@ -66,7 +66,11 @@ static int calling(struct md_task_call *f) {
         error=trace(f,PTRACE_SYSCALL,NULL,NULL);
         if (!error) {
             f->stage=CALLING;
-            if (!f->interrupted_entry) f->effect=MD_EFFECT_UNCERTAIN;
+            /* A replacement at SECCOMP has already crossed the filter stop.
+             * Otherwise a traced operation is still withdrawable at entry. */
+            if (!f->interrupted_entry && (!(f->arguments.flags&MD_TASK_CALL_TRACED)
+                    || (f->replaced_entry && f->boundary==MD_TASK_CALL_SECCOMP)))
+                f->effect=MD_EFFECT_UNCERTAIN;
         }
     }
     return error;
@@ -113,7 +117,7 @@ int md_task_call_begin(struct md_task_call *f,long (*operation)(int,pid_t,void *
         pid_t actor,enum md_task_call_boundary boundary,const struct user_pt_regs *resume,
         uintptr_t call,uintptr_t returned,const struct md_task_call_arguments *arguments) {
     if (!f || !operation || actor<=0 || !resume || !arguments || !call
-            || arguments->flags&~MD_TASK_CALL_INTERRUPTIBLE
+            || arguments->flags&~(MD_TASK_CALL_INTERRUPTIBLE|MD_TASK_CALL_TRACED)
             || returned!=call+4 || boundary<MD_TASK_CALL_USER || boundary>MD_TASK_CALL_EMULATED_ENTRY) return -EINVAL;
     if (f->stage) return -EBUSY;
     *f=(struct md_task_call){.trace=operation,.actor=actor,.boundary=boundary,
@@ -214,7 +218,7 @@ int md_task_call_preserve_admission(struct md_task_call *f,const struct seccomp_
 }
 int md_task_call_again(struct md_task_call *f,const struct md_task_call_arguments *arguments) {
     if (!f || (f->stage!=COMPLETE && f->stage!=COLLECTED) || !arguments
-            || arguments->flags&~MD_TASK_CALL_INTERRUPTIBLE) return -EINVAL;
+            || arguments->flags&~(MD_TASK_CALL_INTERRUPTIBLE|MD_TASK_CALL_TRACED)) return -EINVAL;
     int collected=f->stage==COLLECTED;
     if (!collected) {
         uint64_t blocked=md_signal_blockable_mask();
@@ -282,6 +286,18 @@ static int restore_boundary(struct md_task_call *f) {
 int md_task_call_finish(struct md_task_call *f) {
     if (!f || (f->stage!=COMPLETE && f->stage!=COLLECTED)) return -EINVAL;
     return f->stage==COMPLETE ? 1 : restore_boundary(f);
+}
+static int task_call_gate(const struct md_task_call *f,const struct user_pt_regs *r) {
+    return r->pc==f->returned && r->regs[8]==(unsigned long)f->active_number
+        && (f->active_number==SYS_restart_syscall
+            || !memcmp(r->regs,f->arguments.value,sizeof(f->arguments.value)));
+}
+int md_task_call_exit_input(const struct md_task_call *f,int status) {
+    if (!WIFSTOPPED(status) || (unsigned)status>>16!=PTRACE_EVENT_EXIT
+            || f->stage!=CALLING || f->effect!=MD_EFFECT_UNCERTAIN
+            || f->active_number!=f->arguments.number || f->active_number==SYS_restart_syscall) return 0;
+    struct user_pt_regs r;
+    return !md_task_registers_access(f->trace,f->actor,&r,0) && task_call_gate(f,&r);
 }
 static int task_call_event(struct md_task_call *f,int status,int collect) {
     if (!f || !f->stage || f->stage==COMPLETE || f->stage==COLLECTED) return -EINVAL;
@@ -398,15 +414,14 @@ static int task_call_event(struct md_task_call *f,int status,int collect) {
             f->cookie=cookie;
             return finish(f,f->admitted_entry || current.pstate!=f->saved.pstate);
         }
-        if (f->stage!=CALLING || cookie!=MD_INTERCEPT_TASK || current.pc!=f->returned
-                || current.regs[8]!=(unsigned long)f->active_number
-                || (f->active_number!=SYS_restart_syscall
-                    && memcmp(current.regs,f->arguments.value,sizeof(f->arguments.value)))) return -EPROTO;
+        if (f->stage!=CALLING || cookie!=MD_INTERCEPT_TASK || !task_call_gate(f,&current)) return -EPROTO;
         if (f->interrupt_requested) {
             error=number(f,-1); if (error) return error;
             f->interrupted_entry=1;
         }
-        return trace(f,PTRACE_SYSCALL,NULL,NULL);
+        error=trace(f,PTRACE_SYSCALL,NULL,NULL);
+        if (!error && !f->interrupted_entry) f->effect=MD_EFFECT_UNCERTAIN;
+        return error;
     }
     if (f->stage!=CALLING || event || signal!=(SIGTRAP|0x80)) return -EPROTO;
     struct ptrace_syscall_info observed;

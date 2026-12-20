@@ -21,6 +21,7 @@ struct accounting {
 };
 struct limits {
     unsigned references;
+    unsigned native_execs;
     struct md_process_limits value;
     rlim_t native_nofile_max;
     rlim_t reserved_nofile;
@@ -134,6 +135,7 @@ int md_process_member_fork(struct md_process_member *parent,const struct md_iden
         m->limits=malloc(sizeof(*m->limits));
         if (m->limits) {
             *m->limits=*parent->limits; m->limits->references=1;
+            m->limits->native_execs=0;
             m->limits->reserved_nofile=0;
         }
     }
@@ -146,6 +148,16 @@ int md_process_member_exec(struct md_process_member *m) {
     if (!m || !m->exec_check) return 0;
     if (overlimit(m->account,m->limits->value.nproc.rlim_cur,0)) return -EAGAIN;
     m->exec_check=0; return 0;
+}
+void md_process_exec_begin(struct md_process_member *m) {
+    ++m->limits->native_execs;
+}
+void md_process_exec_end(struct md_process_member *m) {
+    assert(m->limits->native_execs);
+    --m->limits->native_execs;
+}
+int md_process_exec_pending(const struct md_process_member *m) {
+    return m && m->limits->native_execs;
 }
 struct md_process_limits md_process_limits_value(const struct md_process_member *m) { return m->limits->value; }
 struct md_process_oom *md_process_member_oom(struct md_process_member *m) { return m ? &m->limits->oom : NULL; }

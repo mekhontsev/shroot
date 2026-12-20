@@ -8,6 +8,8 @@
 #include "test_private_files.h"
 #include "test_fd_count.h"
 #include "test_fd_flags.h"
+#include "test_robust_abi.h"
+#include "test_seized_child.h"
 #include "notification_id.h"
 #include "../src/supervisor_identity.c"
 #include "../src/supervisor_signals.c"
@@ -714,6 +716,80 @@ static __attribute__((noinline)) void retained_replacement(void) {
     retained_detach(&caller); retained_detach(&peer); retained_memory_release(next);
     assert(!retained_work && !retained_memories); threads=saved;
     puts("PASS retained replacement: shared birth, rollback and exact transfer of registrations and pending exits");
+}
+static void retained_early_final(void) {
+    /* Only the order of the owner's wait receipts is synthetic. The retained
+     * actor runs the actual CAS and wake against a survivor's shared page. */
+    struct mutex_page { struct md_robust_head head; uint64_t next; uint32_t word; };
+    struct mutex_page *page=mmap(NULL,md_page_size,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+    assert(page!=MAP_FAILED && !threads && !spare_records && !retained_memories);
+    unsigned saved_total=total;
+    struct md_interception_abi saved=abi;
+    struct md_task_checkpoints original=checkpoints;
+    abi=retained_abi();
+    checkpoints=(struct md_task_checkpoints){.trace=checkpoint_native_trace,.marker=checkpoint_marker,
+        .restricted=checkpoint_restricted,.begin=1,.end=UINTPTR_MAX};
+    for (unsigned arrival=0;arrival<=3;++arrival) {
+        struct thread *peer=initial_thread(MODEL_TID);
+        struct thread *t=thread_for_event(MODEL_TID+1);
+        t->born=1; t->tgid=peer->tgid; t->memory=md_memory_fork(peer->memory,1);
+        struct retained_memory *m=retained_memory_get(t);
+        assert(m && m->members==2 && peer->memory_actor==m);
+        page->head=(struct md_robust_head){.next=(uintptr_t)&page->next,.offset=sizeof(page->next)};
+        page->next=(uintptr_t)&page->head;
+        page->word=FUTEX_WAITERS|42;
+        t->robust.head=(uintptr_t)&page->head; t->robust.tid=42;
+        pid_t actor=md_test_fork_seized(PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
+        if (!actor) { raise(SIGSTOP); _exit(1); }
+        int status;
+        assert(waitpid(actor,&status,__WALL)==actor && WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
+        m->retained.actor=actor; m->ready=1;
+        retained_track_actor(m);
+        int stop=(PTRACE_EVENT_EXIT<<16)|(SIGTRAP<<8)|0x7f;
+        assert(retained_event(t->pid,stop,NULL));
+        int final=arrival%2 ? SIGKILL : 0;
+        struct rusage usage={.ru_minflt=74};
+        for (unsigned step=0;step<=3;++step) {
+            if (arrival==step) {
+                assert(retained_event(t->pid,final,&usage));
+                assert(find_thread(t->pid)==t && m->members==2 && retained_terminal_held(t));
+            }
+            if (!step) {
+                retained_progress();
+                assert(m->terminal==t && m->cleanup.running);
+            } else if (step<3) {
+                assert(m->cleanup.cleanup.request.operation==(step==1 ? MD_ROBUST_CMPXCHG : MD_ROBUST_WAKE));
+                int progress;
+                do {
+                    /* EVENT_WAIT: one task checkpoint, bounded by the fixture watchdog. */
+                    assert(waitpid(actor,&status,__WALL)==actor && WIFSTOPPED(status));
+                    progress=md_task_checkpoint_event(&checkpoints,actor,&status);
+                    assert(progress>=0);
+                } while (progress);
+                assert((unsigned)status>>16==MD_TASK_CHECKPOINT_EVENT && retained_event(actor,status,NULL));
+                assert(page->word==(FUTEX_OWNER_DIED|FUTEX_WAITERS));
+            }
+        }
+        assert(!m->terminal && !m->cleaning && !m->pending.first && !t->robust.head);
+        struct rusage observed={0};
+        assert(retained_take(&status,&observed)==t->pid && status==final && observed.ru_minflt==74);
+        assert(!retained_event(t->pid,status,&observed) && !retained_task_held(t));
+        task_terminal_event(t,t->pid,status);
+        assert(!find_thread(MODEL_TID+1) && m->members==1 && peer->memory_actor==m);
+        struct thread *newborn=thread_for_event(MODEL_TID+2);
+        assert(newborn==t && !retained_task_held(newborn) && !retained_take(&status,NULL));
+        release_thread(newborn);
+        assert(!kill(actor,SIGKILL) && waitpid(actor,&status,__WALL)==actor && WIFSIGNALED(status));
+        assert(!md_task_checkpoint_event(&checkpoints,actor,&status));
+        release_thread(peer); retained_memory_release(m);
+    }
+    md_task_checkpoints_clear(&checkpoints);
+    checkpoints=original; abi=saved;
+    assert(!threads && !retained_memories && !live && !task_wait.members);
+    thread_records_destroy();
+    total=saved_total;
+    assert(!munmap(page,md_page_size));
+    puts("PASS early final status: retained owner death, one CAS and wake, final usage and deferred slot reuse");
 }
 static void retained_registration_cancel(void) {
     struct thread *saved=threads;
@@ -1510,7 +1586,7 @@ static void borrowed_replay_pstate(void) {
 }
 static long rejected_resume_trace(int request,pid_t pid,void *address,void *data) {
     if (request==PTRACE_SYSCALL) { errno=ESRCH; return -1; }
-    return continuation_trace(request,pid,address,data);
+    return replay_trace(request,pid,address,data);
 }
 static void borrowed_close_release_receipt(void) {
     struct user_pt_regs saved={.pc=0x2004};
@@ -1529,6 +1605,27 @@ static void borrowed_close_release_receipt(void) {
         assert(call.effect==(reject ? MD_EFFECT_UNSTARTED : MD_EFFECT_UNCERTAIN));
     }
     puts("PASS borrowed close: actor loss before and after accepted release has distinct custody");
+}
+static void borrowed_close_gate(void) {
+    struct md_task_call_arguments args=loan_close_call(14,SYS_close);
+    for (unsigned admitted=0;admitted<2;++admitted) {
+        struct user_pt_regs saved={.pc=0x2004,.regs={[0]=14,[8]=SYS_getpid}};
+        struct md_task_call call={0};
+        continuation_mask=0;
+        continuation_info=(struct ptrace_syscall_info){.op=admitted ? PTRACE_SYSCALL_INFO_SECCOMP :
+            PTRACE_SYSCALL_INFO_ENTRY,.instruction_pointer=saved.pc,.entry={.nr=SYS_getpid,.args={14}}};
+        assert(!md_task_call_begin(&call,replay_trace,123,admitted ? MD_TASK_CALL_SECCOMP : MD_TASK_CALL_ENTRY,
+            &saved,0x1000,0x1004,&args));
+        if (admitted) {
+            /* A replacement at the filter itself receives no second TRACE. */
+            assert(call.effect==MD_EFFECT_UNCERTAIN);
+        } else {
+            assert(call.effect==MD_EFFECT_UNSTARTED);
+            call.trace=rejected_resume_trace;
+            assert(md_task_call_event(&call,(PTRACE_EVENT_SECCOMP<<16)|(SIGTRAP<<8)|0x7f)==-ESRCH);
+            assert(call.effect==MD_EFFECT_UNSTARTED);
+        }
+    }
 }
 static long native_receipt_value;
 static unsigned native_receipts;
@@ -1816,7 +1913,11 @@ static void debug_host_exit(void) {
     }
     debug_host_registers.regs[8]=debug_host_signal.si_syscall=SYS_getpid;
     assert(!debug_host_policy_pending(&t,&info));
-    const int optional[]={SYS_set_robust_list,SYS_get_robust_list,SYS_rseq,
+    debug_host_registers.regs[8]=debug_host_signal.si_syscall=SYS_epoll_pwait2;
+    assert(debug_host_policy_pending(&t,&info)==1);
+    debug_host_registers.regs[8]=debug_host_signal.si_syscall=SYS_epoll_pwait;
+    assert(!debug_host_policy_pending(&t,&info));
+    const int optional[]={SYS_set_robust_list,SYS_get_robust_list,SYS_rseq,SYS_clone3,
         SYS_get_mempolicy,SYS_set_mempolicy,SYS_mbind,SYS_adjtimex,SYS_clock_adjtime,SYS_kcmp};
     for (unsigned i=0;i<sizeof(optional)/sizeof(*optional);++i) {
         debug_host_registers.regs[8]=debug_host_signal.si_syscall=optional[i];
@@ -2641,6 +2742,19 @@ static void filter_publication(void) {
     puts("PASS filter publication: captured chain, slot retirement, listener results, failed TSYNC, exact peer scope and bootstrap isolation");
 }
 static void filter_birth_order(void) {
+    /* A 5.4 host rejects nonzero extension bytes before checking flags.
+     * A native ancestor TID, unlike virtual placement, still needs VER1. */
+    const struct clone_args guest={.flags=CLONE_INTO_CGROUP|CLONE_NEWNS|CLONE_PIDFD|CLONE_CLEAR_SIGHAND,
+        .set_tid=0x1000,.set_tid_size=2,.cgroup=7,.pidfd=0x2000,.exit_signal=SIGCHLD};
+    for (unsigned selected=1;selected<=2;++selected) {
+        struct clone_args host=guest;
+        size_t length=md_clone3_host_args(&host,0x4000,CLONE_NEWNS,selected);
+        assert(host.flags==(CLONE_PIDFD|CLONE_CLEAR_SIGHAND) && !host.cgroup);
+        assert(host.pidfd==guest.pidfd && host.exit_signal==guest.exit_signal);
+        assert(host.set_tid_size==2-selected);
+        if (selected==2) assert(length==CLONE_ARGS_SIZE_VER0 && !host.set_tid);
+        else assert(length==CLONE_ARGS_SIZE_VER1 && host.set_tid==0x4000+offsetof(struct md_clone_request,tids[1]));
+    }
     const long numbers[]={SYS_clone,SYS_clone3,SYS_execve,SYS_execveat};
     for (unsigned i=0;i<sizeof(numbers)/sizeof(*numbers);++i) {
         struct thread t={.pid=123,.phase=IDLE,.memory=md_memory_new()}; assert(t.memory);
@@ -2955,6 +3069,7 @@ static long lost_stop_trace(int request,pid_t pid,void *address,void *data) {
 }
 static void lost_stop_delivery(void) {
     struct thread t={.pid=123};
+    lost_stop_reads=0;
     checkpoints.trace=lost_stop_trace;
     assert(!lost_stop_event(&t,PTRACE_EVENT_SECCOMP) && !lost_stop_reads);
     t.resume_lost=1;
@@ -3124,6 +3239,45 @@ static void stopped_path_admission(void) {
     launch_entry=saved;
 }
 
+static void exec_peer_discovery(void) {
+    struct md_process_limits limits;
+    assert(!md_process_limits_read(&limits));
+    for (int mode=0;mode<6;++mode) {
+        struct thread t={.pid=123,.phase=EXECUTING,.memory=md_memory_new()};
+        struct thread peer={.pid=INT_MAX,.entered=1,.memory=t.memory};
+        struct md_svc_registry *r=md_svc_registry_new(0x1000000,0x4000,0x5000);
+        assert(t.memory && r && !md_memory_svc_set(t.memory,r));
+        t.resources.process=md_process_member_new(&t.identity,&limits);
+        assert(t.resources.process && !md_process_member_fork(t.resources.process,&t.identity,
+            CLONE_VM|CLONE_SIGHAND|CLONE_THREAD,&peer.resources.process));
+        t.resources.files=md_fd_origins_new();
+        assert(t.resources.files && md_fd_order_begin(t.resources.files,&t.descriptors.order,NULL)==1);
+        assert(!md_fd_order_start(&t.descriptors.order));
+        t.descriptors.call.nr=mode&1 ? SYS_execveat : SYS_execve;
+        assert(!thread_index[t.pid%THREAD_BUCKETS]);
+        thread_index[t.pid%THREAD_BUCKETS]=&t; checkpoints.trace=continuation_trace;
+        fd_native_start(&t);
+        assert(t.descriptors.running);
+        /* A cold miss on an inaccessible instruction is normally cached. A
+         * peer stopped across native exec must not even read that address. */
+        assert(!machine_observe(&peer,0x2004,SYS_close));
+        assert(!r->deferred_count && !r->count);
+        struct thread child={.pid=INT_MAX,.entered=1,.memory=t.memory};
+        assert(!md_process_member_fork(t.resources.process,&t.identity,CLONE_VM,&child.resources.process));
+        assert(!machine_observe(&child,0x6004,SYS_close));
+        assert(md_svc_registry_deferred(r,0x6000,4));
+        md_process_member_release(child.resources.process);
+        if (mode&2) fd_discard(&t);
+        else fd_finish(&t,mode&4 ? 0 : -ENOEXEC);
+        assert(!machine_observe(&peer,0x2004,SYS_close));
+        assert(md_svc_registry_deferred(r,0x2000,4));
+        checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
+        md_process_member_release(peer.resources.process);
+        md_process_member_release(t.resources.process);
+        md_fd_origins_release(t.resources.files); md_memory_release(t.memory);
+    }
+    puts("PASS native exec: peer-only discovery exclusion, independent CLONE_VM, success, failure and cancellation");
+}
 static void machine_context_admission(void) {
     struct thread t={.pid=123,.entered=1,.memory=md_memory_new()}; assert(t.memory);
     struct ptrace_syscall_info info={.op=PTRACE_SYSCALL_INFO_SECCOMP,
@@ -8758,6 +8912,17 @@ static void debugger_newborn_group(void) {
         child->born=1;
         child->debug.birth=md_debugger_birth(debugger,123,child->pid,PTRACE_EVENT_CLONE);
         assert(child->debug.birth==1);
+        /* Group death can replace the debugger-held birth stop while
+         * a clone syscall-exit record is still queued in the broker. */
+        struct thread actor={.pid=123,.phase=OBSERVING,.debug.options=PTRACE_O_TRACECLONE|PTRACE_O_TRACEEXIT};
+        actor.execution.request.nr=SYS_clone;
+        assert(md_debugger_stop_owner(debugger,actor.pid)==getpid());
+        lost_stop_reads=0;
+        checkpoints.trace=lost_stop_trace;
+        lost_stop_code=SIGTRAP|((early ? PTRACE_EVENT_EXEC : PTRACE_EVENT_EXIT)<<8);
+        execution_syscall_event(&actor,actor.pid,(SIGTRAP|0x80)<<8|0x7f,NULL);
+        assert(lost_stop_reads==1 && actor.resume_lost && actor.phase==OBSERVING && !actor.terminal_stop);
+        checkpoints.trace=newborn_trace;
         if (!early) {
             birth_stop(child,SIGSTOP);
             assert(md_debugger_stop_owner(debugger,child->pid)==getpid());
@@ -9311,33 +9476,49 @@ static void borrowed_debugger_release(void) {
 }
 /* Advance the real executor to a chosen boundary, using synthetic kernel
  * observations. No native descriptor is closed by this fixture. */
-static void borrowed_close_boundary(struct md_task_call *call,long nr,unsigned steps,long result) {
+enum close_boundary { BEFORE_ENTRY, BEFORE_TRACE, WITHDRAWN_TRACE, DISPLACED_TRACE, AFTER_TRACE, AFTER_EXIT };
+static void borrowed_close_boundary(struct md_task_call *call,int number,long nr,enum close_boundary boundary,long result) {
     struct user_pt_regs saved={.pc=0x2004,.regs={[8]=SYS_getpid}};
-    struct md_task_call_arguments args={.number=nr,.value={14,nr==SYS_close_range ? 14 : 0}};
+    struct md_task_call_arguments args=loan_close_call(number,nr);
     continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_EXIT,.instruction_pointer=saved.pc};
     continuation_mask=0;
-    assert(!md_task_call_begin(call,continuation_trace,123,MD_TASK_CALL_EXIT,&saved,0x1000,0x1004,&args));
-    for (unsigned i=0;i<steps;++i) {
-        continuation_info=(struct ptrace_syscall_info){.op=i ? PTRACE_SYSCALL_INFO_EXIT : PTRACE_SYSCALL_INFO_ENTRY,
-            .instruction_pointer=0x1004};
-        if (i) continuation_info.exit.rval=result;
-        else { continuation_info.entry.nr=nr; memcpy(continuation_info.entry.args,args.value,sizeof(args.value)); }
-        assert(!md_task_call_event(call,((SIGTRAP|0x80)<<8)|0x7f));
-    }
+    assert(!md_task_call_begin(call,replay_trace,123,MD_TASK_CALL_EXIT,&saved,0x1000,0x1004,&args));
+    if (boundary==BEFORE_ENTRY) return;
+    int stop=((SIGTRAP|0x80)<<8)|0x7f;
+    continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_ENTRY,
+        .instruction_pointer=0x1004,.entry={.nr=nr}};
+    memcpy(continuation_info.entry.args,args.value,sizeof(args.value));
+    assert(!md_task_call_event(call,stop));
+    if (boundary==BEFORE_TRACE) return;
+    continuation_registers.pc=0x1004;
+    assert(!md_task_call_event(call,(PTRACE_EVENT_SECCOMP<<16)|(SIGTRAP<<8)|0x7f));
+    if (boundary==WITHDRAWN_TRACE) return;
+    if (boundary==DISPLACED_TRACE) { continuation_registers.pc+=4; return; }
+    continuation_registers.regs[0]=result;
+    if (boundary==AFTER_TRACE) return;
+    continuation_info=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_EXIT,
+        .instruction_pointer=0x1004,.exit={.rval=result}};
+    assert(!md_task_call_event(call,stop));
 }
 static __attribute__((noinline)) void borrowed_action_terminal(void) {
     const int terminal[]={(PTRACE_EVENT_EXIT<<16)|(SIGTRAP<<8)|0x7f,
         (PTRACE_EVENT_EXEC<<16)|(SIGTRAP<<8)|0x7f,SIGKILL,7<<8};
     int saved_fd=fd_ready; fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd_ready>=0);
-    const struct { unsigned steps; long nr,result; int remaining; } closes[]={
-        {0,SYS_close,0,1},{1,SYS_close,0,-ESTALE},{2,SYS_close,0,0},
-        {2,SYS_close,-EINTR,0},{2,SYS_close,-EIO,0},{2,SYS_close,-EBADF,0},{2,SYS_close,-EPERM,1},
-        {2,SYS_close,-512,-ESTALE}, /* kernel restart, not a final result */
-        {0,SYS_close_range,0,1},{1,SYS_close_range,0,-ESTALE},{2,SYS_close_range,0,0}
+    const struct { enum close_boundary boundary; long nr,result; int remaining; } closes[]={
+        {BEFORE_ENTRY,SYS_close,0,1},{BEFORE_TRACE,SYS_close,0,1},{AFTER_TRACE,SYS_close,0,-ESTALE},
+        {AFTER_EXIT,SYS_close,0,0},{AFTER_EXIT,SYS_close,-EINTR,0},{AFTER_EXIT,SYS_close,-EIO,0},
+        {AFTER_EXIT,SYS_close,-EBADF,0},{AFTER_EXIT,SYS_close,-EPERM,1},
+        {AFTER_EXIT,SYS_close,-512,-ESTALE}, /* kernel restart, not a final result */
+        {WITHDRAWN_TRACE,SYS_close,0,-ESTALE},{WITHDRAWN_TRACE,SYS_close_range,0,-ESTALE},
+        {DISPLACED_TRACE,SYS_close,0,-ESTALE},
+        {BEFORE_ENTRY,SYS_close_range,0,1},{BEFORE_TRACE,SYS_close_range,0,1},
+        {AFTER_TRACE,SYS_close_range,0,-ESTALE},{AFTER_EXIT,SYS_close_range,0,0}
     };
     for (unsigned helper=0;helper<2;++helper) for (unsigned outer=0;outer<2;++outer)
         for (unsigned c=0;c<(helper ? 1 : sizeof(closes)/sizeof(*closes));++c)
+        for (int zero=0;zero<=(closes[c].boundary==WITHDRAWN_TRACE);++zero)
         for (unsigned i=0;i<sizeof(terminal)/sizeof(*terminal);++i) {
+        int number=zero ? 0 : 14;
         struct thread actor={.pid=123,.tgid=123,.born=1,.initial_stop=1,.kernel_resume=PTRACE_CONT};
         assert(!thread_index[123%THREAD_BUCKETS]); thread_index[123%THREAD_BUCKETS]=&actor;
         struct md_fd_origins *files=md_fd_origins_new(); assert(files);
@@ -9352,7 +9533,7 @@ static __attribute__((noinline)) void borrowed_action_terminal(void) {
         struct md_task_quiesce_stop stop;
         assert(!md_task_quiesce_borrow(*slot,actor.pid,&stop) && stop.kind==MD_TASK_QUIESCE_SYNTHETIC);
         struct task_action loan_owner={.actor=&actor,.remote=1,.borrowed=1,.synthetic=1,
-            .loan=loan,.loan_table=files,.number=14,.outer_barrier=outer ? *slot : NULL};
+            .loan=loan,.loan_table=files,.number=number,.outer_barrier=outer ? *slot : NULL};
         struct thread requester={.pid=456};
         struct task_action *owner=&loan_owner;
         struct md_fd_order successor={0};
@@ -9377,8 +9558,8 @@ static __attribute__((noinline)) void borrowed_action_terminal(void) {
             assert(!md_fd_order_begin(files,&successor,NULL));
             struct md_fd_origin_update update;
             assert(!md_fd_origins_prepare(files,NULL,FD_CLOEXEC,&update));
-            assert(!md_fd_origins_prepare_loan(&update,loan)); md_fd_origins_finish(&update,14);
-            borrowed_close_boundary(&owner->native,closes[c].nr,closes[c].steps,closes[c].result);
+            assert(!md_fd_origins_prepare_loan(&update,loan)); md_fd_origins_finish(&update,number);
+            borrowed_close_boundary(&owner->native,number,closes[c].nr,closes[c].boundary,closes[c].result);
         }
         task_action_execution=owner;
         if (!helper && outer) {
@@ -9399,11 +9580,14 @@ static __attribute__((noinline)) void borrowed_action_terminal(void) {
             thread_index[456%THREAD_BUCKETS]=NULL;
         } else {
             assert(!owner->actor && !owner->borrowed && !owner->synthetic);
-            assert(md_fd_origins_loan_matches(&owner->files,14,loan)==closes[c].remaining);
+            int remaining=closes[c].remaining;
+            if (!zero && closes[c].boundary==WITHDRAWN_TRACE && (unsigned)terminal[i]>>16==PTRACE_EVENT_EXIT)
+                remaining=1; /* Unchanged positive input at the exact gate, not a close result. */
+            assert(md_fd_origins_loan_matches(&owner->files,number,loan)==remaining);
             requester.resources.files=files; requester.next=threads; threads=&requester;
-            assert(loan_close_needed(owner,&owner->files)==closes[c].remaining);
+            assert(loan_close_needed(owner,&owner->files)==remaining);
             threads=requester.next;
-            if (closes[c].remaining==-ESTALE) {
+            if (remaining==-ESTALE) {
                 actor.resources.files=files; actor.next=threads; threads=&actor;
                 int exec=(unsigned)terminal[i]>>16==PTRACE_EVENT_EXEC;
                 assert(loan_close_needed(owner,&owner->files)==(exec ? -ESTALE : 0));
@@ -10472,6 +10656,8 @@ static void service_gate_admission(void) {
         {abi.buffer_admit,SYS_gettid,SECCOMP_RET_USER_NOTIF},
         {abi.task_return,SYS_gettid,SECCOMP_RET_USER_NOTIF},
         {abi.task_return,SYS_getpid,SECCOMP_RET_TRACE|MD_INTERCEPT_TASK},
+        {abi.task_return,SYS_close,SECCOMP_RET_TRACE|MD_INTERCEPT_TASK},
+        {abi.task_return,SYS_close_range,SECCOMP_RET_TRACE|MD_INTERCEPT_TASK},
         {abi.capture_gate,SYS_openat,SECCOMP_RET_TRACE|MD_INTERCEPT_CAPTURE},
         {abi.watch_return,SYS_read,SECCOMP_RET_USER_NOTIF},
         {abi.raw_gate,SYS_read,SECCOMP_RET_ALLOW},
@@ -12329,6 +12515,11 @@ int main(int argc,char **argv) {
         else if (!strcmp(argv[2],"newborn-barrier")) quiescent_birth();
         else if (!strcmp(argv[2],"retire-shm")) terminal_cleanup_shm();
         else if (!strcmp(argv[2],"retained-registration")) retained_registration_cancel();
+        else if (!strcmp(argv[2],"retained-final")) retained_early_final();
+        else if (!strcmp(argv[2],"loan-terminal")) {
+            service_gate_admission(); borrowed_close_release_receipt(); borrowed_close_gate();
+            borrowed_action_terminal(); uncertain_loan_with_survivor();
+        }
         else if (!strcmp(argv[2],"loan-cancel")) readiness_loan_cancellation(0);
         else if (!strcmp(argv[2],"loan-replace")) readiness_loan_cancellation(1);
         else if (!strcmp(argv[2],"loan-handoff")) readiness_loan_handoff();
@@ -12395,9 +12586,11 @@ int main(int argc,char **argv) {
     borrowed_interrupt();
     borrowed_replay_pstate();
     borrowed_close_release_receipt();
+    borrowed_close_gate();
     borrowed_continuations();
     native_child_membership();
     retained_replacement();
+    retained_early_final();
     retained_registration_cancel();
     retained_actor_lifetimes();
     retained_retirement_shared_parent();
@@ -12487,6 +12680,7 @@ int main(int argc,char **argv) {
     memory_observation_routes();
     entry_revocation_lost_stop();
     stopped_path_admission();
+    exec_peer_discovery();
     machine_context_admission();
     native_alias_routing();
     execution_context_contract();

@@ -1202,6 +1202,10 @@ static int publish_birth(struct thread *t,pid_t child,unsigned event) {
         CHECK(c->signals.actions);
     }
     c->entry.blocked=t->entry.blocked;
+    if (t->process_op.clone_prepared && (t->process_op.cloning&CLONE_CLEAR_SIGHAND)) {
+        struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
+        c->process_op.clear_pending=((struct md_clone_request *)span.data)->clear_at_birth;
+    }
     c->entry.registration_revoked=t->entry.registration_revoked;
     c->identity = md_identity_copy(&t->identity);
     c->tgid = t->process_op.cloning & CLONE_THREAD ? t->tgid : c->pid;
@@ -1317,7 +1321,7 @@ void task_exit_event(struct thread *t,pid_t pid) {
     if (t->descriptors.running && t->process_op.reservation && md_clone_call(t->execution.request.nr)) {
         unsigned long argument=t->process_op.clone_prepared
             ? md_memory_buffer_address(t->memory,&t->fs.buffer)
-            : t->process_op.cloning&~((unsigned long)t->resource_change.namespaces|CLONE_UNTRACED);
+            : t->execution.request.args[0]&~((unsigned long)t->resource_change.namespaces|CLONE_UNTRACED);
         long child=md_task_birth_terminal(native_trace,pid,t->execution.request.nr,argument);
         if (child==-ESRCH) { t->resume_lost=1; return; }
         if (child<0) errno=(int)-child;
@@ -1350,8 +1354,12 @@ void task_exit_event(struct thread *t,pid_t pid) {
         CHECK(!error);
     }
     if (machine && statistics && t->pid==t->tgid) {
+        /* A nonleader exec waits for this exit stop. Do not reacquire the
+         * group's mm or copy the client table just to sample its counters. */
+        const struct md_private_memory_access *access=md_memory_private_access(t->memory);
         struct md_svc_payload_state state;
-        if (!md_svc_registry_read(pid,machine->frames+MD_SVC_POOL_SIZE,&state,sizeof(state)))
+        if (!md_svc_registry_peek(pid,access ? access->memory : -1,machine->frames+MD_SVC_POOL_SIZE,
+                &state,offsetof(struct md_svc_payload_state,clients)))
             supervisor_record("SVC_RUNTIME_STATS {\"pid\":%d,\"sites\":%u,\"completed\":%llu,"
                 "\"declined\":%llu,\"unknown\":%llu,\"retiredClients\":%llu,\"revoked\":%u,"
                 "\"filteredCompleted\":%llu,\"nativeCompleted\":%llu}\n",

@@ -11,6 +11,7 @@
 #include "network_control_queue.h"
 #include "network_tracking.h"
 #include "netlink_attributes.h"
+#include "test_netlink_reply.h"
 #include "proc_static.h"
 #include "network_profile.h"
 #include "guest_identity.h"
@@ -77,16 +78,43 @@ static int result_at(struct md_network_namespace *n,const struct md_identity *id
     struct packet reply={0};
     long length=md_network_nft(n,identity,o->data,o->size,port,0,reply.data,sizeof(reply.data),NULL);
     assert(length>0);
-    for (struct nlmsghdr *h=(void *)reply.data;NLMSG_OK(h,length);h=NLMSG_NEXT(h,length)) {
-        assert(h->nlmsg_type==NLMSG_ERROR && h->nlmsg_pid==port);
-        int error=((struct nlmsgerr *)NLMSG_DATA(h))->error;
-        if (error) return error;
+    long remaining=length;
+    int first_error=0;
+    for (struct nlmsghdr *h=(void *)reply.data;NLMSG_OK(h,remaining);h=NLMSG_NEXT(h,remaining)) {
+        int error=test_netlink_ack(h,remaining)->error;
+        assert(h->nlmsg_pid==port);
+        if (!first_error) first_error=error;
     }
-    assert(!length);
+    assert(!remaining);
+    if (first_error) return first_error;
+    /* A successful transaction owes a reply to each request that asked for one. */
+    remaining=(long)o->size;
+    const struct nlmsghdr *h=(const void *)reply.data;
+    for (const struct nlmsghdr *req=(const void *)o->data;NLMSG_OK(req,remaining);req=NLMSG_NEXT(req,remaining)) {
+        if (!(req->nlmsg_flags&NLM_F_ACK)) continue;
+        assert(length>0 && !memcmp(&test_netlink_ack(h,length)->msg,req,sizeof(*req)));
+        h=NLMSG_NEXT(h,length);
+    }
+    assert(!remaining && !length);
     return 0;
 }
 static int result(struct md_network_namespace *n,const struct md_identity *identity,const struct md_network_message *o) {
     return result_at(n,identity,o,43);
+}
+static void check_generation(const struct nlmsghdr *h,long length,uint32_t port,uint32_t sequence,uint32_t expected) {
+    assert(NLMSG_OK(h,length) && NLMSG_ALIGN(h->nlmsg_len)==length);
+    assert(h->nlmsg_type==((NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWGEN) && h->nlmsg_seq==sequence && h->nlmsg_pid==port);
+    const struct nfgenmsg *nf=NLMSG_DATA(h);
+    assert(h->nlmsg_len>=NLMSG_LENGTH(sizeof(*nf)) && nf->version==NFNETLINK_V0 && ntohs(nf->res_id)==(uint16_t)expected);
+    struct md_netlink_cursor cursor={nf+1,h->nlmsg_len-NLMSG_LENGTH(sizeof(*nf))};
+    struct md_netlink_attribute attr;
+    int found=0,more;
+    while ((more=md_netlink_attribute_next(&cursor,&attr))>0) if (attr.type==NFTA_GEN_ID) {
+        uint32_t generation;
+        assert(!found && !md_netlink_read(&attr,&generation,sizeof(generation)) && ntohl(generation)==expected);
+        found=1;
+    }
+    assert(!more && found);
 }
 static int fail_publish(void *context,const void *data,size_t size) {
     (void)context; (void)data; assert(size); return -EAGAIN;
@@ -274,6 +302,7 @@ static void object_echoes(void) {
         assert(NLMSG_OK(h,length) && h->nlmsg_type==((NFNL_SUBSYS_NFTABLES<<8)|operation));
         assert(h->nlmsg_seq==sequence && h->nlmsg_pid==43);
         struct nfgenmsg *nf=NLMSG_DATA(h);
+        assert(h->nlmsg_len>=NLMSG_LENGTH(sizeof(*nf)));
         struct md_netlink_cursor cursor={nf+1,h->nlmsg_len-NLMSG_LENGTH(sizeof(*nf))};
         struct md_netlink_attribute attr;
         int more;
@@ -283,8 +312,7 @@ static void object_echoes(void) {
         }
         assert(!more && handles[i]);
         h=NLMSG_NEXT(h,length);
-        assert(NLMSG_OK(h,length) && h->nlmsg_type==NLMSG_ERROR);
-        assert(h->nlmsg_seq==sequence && !((struct nlmsgerr *)NLMSG_DATA(h))->error);
+        assert(!test_netlink_ack(h,length)->error && h->nlmsg_seq==sequence && h->nlmsg_pid==43);
         h=NLMSG_NEXT(h,length); assert(!length);
     }
     assert(handles[0]==handles[6] && handles[1]==handles[2] && handles[1]==handles[5] && handles[3]==handles[4]);
@@ -493,12 +521,10 @@ static void batch_validation(void) {
     long length=run(n,&root,&o,&reply,NULL);
     struct nlmsghdr *h=(void *)reply.data;
     for (unsigned i=0;i<3;++i) {
-        assert(NLMSG_OK(h,length) && h->nlmsg_type==NLMSG_ERROR && h->nlmsg_seq==sequences[i]);
-        assert(!((struct nlmsgerr *)NLMSG_DATA(h))->error);
+        assert(!test_netlink_ack(h,length)->error && h->nlmsg_seq==sequences[i]);
         h=NLMSG_NEXT(h,length);
     }
-    assert(NLMSG_OK(h,length) && h->nlmsg_type==NLMSG_ERROR && h->nlmsg_seq==sequences[0]);
-    assert(((struct nlmsgerr *)NLMSG_DATA(h))->error==-EOPNOTSUPP);
+    assert(test_netlink_ack(h,length)->error==-EOPNOTSUPP && h->nlmsg_seq==sequences[0]);
     h=NLMSG_NEXT(h,length); assert(!length && !n->filter);
     md_identity_release(&root); md_network_namespace_release(n);
     puts("PASS nft commit validation: retained operation ACKs, no rejected mutation echoes or premature end ACK");
@@ -1227,18 +1253,33 @@ static void policy_counters(void) {
     free(a.cells);
     puts("PASS base-chain counters: policy fallthrough, goto/return, explicit verdict exclusion and NAT established bypass");
 }
-static int parse_transport(struct md_network_filter *f,struct md_filter_rule *r,int tcp,unsigned inversion,unsigned flags) {
+enum xt_kind { XT_PREDICATE, XT_ACTION };
+/* The caller supplies the ABI bytes, including any padding or intentional truncation. */
+static int parse_xt(struct md_network_filter *f,struct md_filter_rule *rule,enum xt_kind kind,
+        const char *name,uint32_t revision,const void *info,size_t size) {
     struct packet p;
     struct md_network_message o={.data=p.data,.capacity=sizeof(p.data)};
-    add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-    size_t start=o.size;
+    assert(f->count==1 && !rule->count && !rule->wire);
+    add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,f->tables[0].family);
     size_t entry,data;
+    int match=kind==XT_PREDICATE;
     assert(!md_network_message_nest(&o,NFTA_LIST_ELEM,&entry));
-    assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,"match",6));
+    assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,match ? "match" : "target",match ? 6 : 7));
     assert(!md_network_message_nest(&o,NFTA_EXPR_DATA,&data));
-    assert(!md_network_message_attribute(&o,NFTA_MATCH_NAME,tcp ? "tcp" : "udp",4));
-    uint32_t revision=0;
-    assert(!md_network_message_attribute(&o,NFTA_MATCH_REV,&revision,4));
+    assert(!md_network_message_attribute(&o,match ? NFTA_MATCH_NAME : NFTA_TARGET_NAME,name,strlen(name)+1));
+    attribute_u32(&o,match ? NFTA_MATCH_REV : NFTA_TARGET_REV,revision);
+    assert(!md_network_message_attribute(&o,match ? NFTA_MATCH_INFO : NFTA_TARGET_INFO,info,size));
+    assert(!md_network_message_end_nest(&o,data));
+    assert(!md_network_message_end_nest(&o,entry));
+    int error=md_nft_expressions(f,f->tables[0].handle,rule,o.data+entry,o.size-entry);
+    if (error) return error;
+    assert(rule->count==1 && rule->wire_size==o.size-entry && !memcmp(rule->wire,o.data+entry,rule->wire_size));
+    o.size=entry;
+    assert(!md_nft_emit_expressions(f,rule,&o));
+    assert(o.size==entry+NLA_HDRLEN+rule->wire_size && !memcmp(o.data+entry+NLA_HDRLEN,rule->wire,rule->wire_size));
+    return 0;
+}
+static int parse_transport(struct md_network_filter *f,struct md_filter_rule *r,int tcp,unsigned inversion,unsigned flags) {
     unsigned char info[16]={0};
     if (tcp) {
         struct xt_tcp value={.spts={1000,2000},.dpts={4000,4001},.invflags=inversion,.flg_mask=flags};
@@ -1247,10 +1288,7 @@ static int parse_transport(struct md_network_filter *f,struct md_filter_rule *r,
         struct xt_udp value={.spts={1000,2000},.dpts={4000,4001},.invflags=inversion};
         memcpy(info,&value,sizeof(value));
     }
-    assert(!md_network_message_attribute(&o,NFTA_MATCH_INFO,info,sizeof(info)));
-    assert(!md_network_message_end_nest(&o,data));
-    assert(!md_network_message_end_nest(&o,entry));
-    return md_nft_expressions(f,1,r,o.data+start,o.size-start);
+    return parse_xt(f,r,XT_PREDICATE,tcp ? "tcp" : "udp",0,info,sizeof(info));
 }
 static void compat_transport(void) {
     struct md_network_filter_table table={.handle=1,.family=NFPROTO_IPV4};
@@ -1260,12 +1298,6 @@ static void compat_transport(void) {
     for (unsigned tcp=0;tcp<2;++tcp) for (unsigned invert=0;invert<4;++invert) {
         assert(md_nft_compat_supported(NFPROTO_IPV4,tcp ? "tcp" : "udp",0,0));
         assert(!parse_transport(&f,&rule,tcp,invert,0) && rule.count==1);
-        struct packet dump;
-        struct md_network_message out={.data=dump.data,.capacity=sizeof(dump.data)};
-        add(&out,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-        size_t start=out.size;
-        assert(!md_nft_emit_expressions(&f,&rule,&out));
-        assert(out.size==start+NLA_HDRLEN+rule.wire_size && !memcmp(dump.data+start+NLA_HDRLEN,rule.wire,rule.wire_size));
         free(rule.wire); rule.wire=NULL;
         rule.expressions[1]=(struct md_filter_expression){.code=MD_FILTER_NAT,.operation=NFT_NAT_DNAT,
             .constant=1,.family=AF_INET,.aux=1,.nat_port=htons(5000)};
@@ -1306,22 +1338,9 @@ static void compat_multiport(void) {
         .transport={.protocol=IPPROTO_TCP,.source={0,65535},.destination={30000,32767}}}}}};
     struct md_network_filter f={.tables=&table,.count=1,.chains=chains,.chain_count=2,.rules=rules,.rule_count=2};
     for (unsigned direction=0;direction<3;++direction) for (unsigned invert=0;invert<2;++invert) {
-        struct packet p;
-        struct md_network_message out={.data=p.data,.capacity=sizeof(p.data)};
-        add(&out,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-        size_t start=out.size,entry,data;
-        assert(!md_network_message_nest(&out,NFTA_LIST_ELEM,&entry));
-        assert(!md_network_message_attribute(&out,NFTA_EXPR_NAME,"match",6));
-        assert(!md_network_message_nest(&out,NFTA_EXPR_DATA,&data));
-        assert(!md_network_message_attribute(&out,NFTA_MATCH_NAME,"multiport",10));
-        uint32_t revision=htonl(1);
-        assert(!md_network_message_attribute(&out,NFTA_MATCH_REV,&revision,4));
         struct { unsigned char direction,count; uint16_t ports[15]; unsigned char ranges[15],invert; } info={
             .direction=direction,.count=3,.ports={80,4000,4001},.ranges={0,1},.invert=invert};
-        assert(!md_network_message_attribute(&out,NFTA_MATCH_INFO,&info,sizeof(info)));
-        assert(!md_network_message_end_nest(&out,data));
-        assert(!md_network_message_end_nest(&out,entry));
-        assert(!md_nft_expressions(&f,1,rules,out.data+start,out.size-start));
+        assert(!parse_xt(&f,rules,XT_PREDICATE,"multiport",1,&info,sizeof(info)));
         free(rules[0].wire); rules[0].wire=NULL;
         rules[0].expressions[1]=(struct md_filter_expression){.code=MD_FILTER_NAT,.operation=NFT_NAT_DNAT,
             .constant=1,.family=AF_INET,.aux=1,.nat_port=htons(5000)};
@@ -1343,20 +1362,7 @@ static void compat_multiport(void) {
 }
 static int parse_statistic(struct md_network_filter *f,struct md_filter_rule *rule,
         const struct xt_statistic_info *info,size_t size) {
-    struct packet p;
-    struct md_network_message out={.data=p.data,.capacity=sizeof(p.data)};
-    add(&out,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,f->tables[0].family);
-    size_t start=out.size,entry,data;
-    assert(!md_network_message_nest(&out,NFTA_LIST_ELEM,&entry));
-    assert(!md_network_message_attribute(&out,NFTA_EXPR_NAME,"match",6));
-    assert(!md_network_message_nest(&out,NFTA_EXPR_DATA,&data));
-    assert(!md_network_message_attribute(&out,NFTA_MATCH_NAME,"statistic",10));
-    uint32_t revision=0;
-    assert(!md_network_message_attribute(&out,NFTA_MATCH_REV,&revision,4));
-    assert(!md_network_message_attribute(&out,NFTA_MATCH_INFO,info,size));
-    assert(!md_network_message_end_nest(&out,data));
-    assert(!md_network_message_end_nest(&out,entry));
-    return md_nft_expressions(f,1,rule,out.data+start,out.size-start);
+    return parse_xt(f,rule,XT_PREDICATE,"statistic",0,info,size);
 }
 static void compat_statistic(void) {
     for (unsigned v6=0;v6<2;++v6) for (unsigned mode=0;mode<2;++mode) for (unsigned invert=0;invert<2;++invert) {
@@ -1440,21 +1446,8 @@ static void compat_nat(void) {
             unsigned char wire[(sizeof(r)+7)&~(size_t)7]={0};
             size_t size=rev==0 ? sizeof(r0) : rev==1 ? sizeof(r1) : sizeof(r);
             memcpy(wire,rev==0 ? (void *)&r0 : rev==1 ? (void *)&r1 : (void *)&r,size);
-            struct packet p;
-            struct md_network_message o={.data=p.data,.capacity=sizeof(p.data)};
-            add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-            size_t start=o.size,entry,data;
-            assert(!md_network_message_nest(&o,NFTA_LIST_ELEM,&entry));
-            assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,"target",7));
-            assert(!md_network_message_nest(&o,NFTA_EXPR_DATA,&data));
-            assert(!md_network_message_attribute(&o,NFTA_TARGET_NAME,name,strlen(name)+1));
-            uint32_t revision=htonl(rev);
-            assert(!md_network_message_attribute(&o,NFTA_TARGET_REV,&revision,4));
-            assert(!md_network_message_attribute(&o,NFTA_TARGET_INFO,wire,((size+7)&~(size_t)7)-(variant==7)));
-            assert(!md_network_message_end_nest(&o,data));
-            assert(!md_network_message_end_nest(&o,entry));
             struct md_filter_rule rule={.chain=2};
-            int error=md_nft_expressions(&f,1,&rule,o.data+start,o.size-start);
+            int error=parse_xt(&f,&rule,XT_ACTION,name,rev,wire,((size+7)&~(size_t)7)-(variant==7));
             if (variant>=3 && !((variant==4 || variant==5) && snat)) { assert(error==(variant==7 ? -EINVAL : -EOPNOTSUPP)); continue; }
             assert(!error && rule.count==1 && rule.expressions[0].code==MD_FILTER_NAT);
             f.rules=&rule; f.rule_count=1;
@@ -1467,9 +1460,12 @@ static void compat_nat(void) {
                 assert((snat ? flow.source.v4 : flow.destination.v4)==(variant==2 ? htonl(snat ? 0xc0000201 : 0xc0000202) : r.min_addr.ip));
                 assert((snat ? flow.source_port : flow.destination_port)==(variant==1 ? htons(snat ? 40000 : 443) : r.min_proto.all));
             }
-            o.size=NLMSG_HDRLEN; o.message=(void *)p.data;
+            struct packet p;
+            struct md_network_message o={.data=p.data,.capacity=sizeof(p.data)};
+            add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
+            size_t start=o.size;
             assert(!md_nft_emit_expressions(&f,&rule,&o));
-            struct nlattr *list=(void *)(p.data+NLMSG_HDRLEN);
+            struct nlattr *list=(void *)(p.data+start);
             struct md_filter_rule copy={.chain=2};
             assert(!md_nft_expressions(&f,1,&copy,list+1,list->nla_len-sizeof(*list)));
             assert(copy.wire_size==rule.wire_size && !memcmp(copy.wire,rule.wire,rule.wire_size));
@@ -1487,16 +1483,6 @@ static void compat_masquerade(void) {
     assert(md_nft_compat_supported(NFPROTO_IPV6,"MASQUERADE",0,1));
     assert(!md_nft_compat_supported(NFPROTO_IPV4,"MASQUERADE",0,0));
     for (unsigned variant=0;variant<8;++variant) {
-        struct packet p;
-        struct md_network_message o={.data=p.data,.capacity=sizeof(p.data)};
-        add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-        size_t start=o.size,entry,data;
-        assert(!md_network_message_nest(&o,NFTA_LIST_ELEM,&entry));
-        assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,"target",7));
-        assert(!md_network_message_nest(&o,NFTA_EXPR_DATA,&data));
-        assert(!md_network_message_attribute(&o,NFTA_TARGET_NAME,"MASQUERADE",11));
-        uint32_t revision=0;
-        assert(!md_network_message_attribute(&o,NFTA_TARGET_REV,&revision,4));
         struct nf_nat_ipv4_multi_range_compat info={.rangesize=variant==1 ? 2 : 1};
         if (variant==2) info.range[0].flags=NF_NAT_RANGE_PROTO_SPECIFIED;
         if (variant==3) info.range[0].min_ip=htonl(1);
@@ -1509,11 +1495,8 @@ static void compat_masquerade(void) {
         }
         unsigned char wire[(sizeof(info)+7)&~(size_t)7];
         memset(wire,0,sizeof(wire)); memcpy(wire,&info,sizeof(info));
-        assert(!md_network_message_attribute(&o,NFTA_TARGET_INFO,wire,sizeof(wire)));
-        assert(!md_network_message_end_nest(&o,data));
-        assert(!md_network_message_end_nest(&o,entry));
         struct md_filter_rule rule={.chain=2};
-        int error=md_nft_expressions(&f,1,&rule,o.data+start,o.size-start);
+        int error=parse_xt(&f,&rule,XT_ACTION,"MASQUERADE",0,wire,sizeof(wire));
         if (variant==1 || variant==3 || variant==6) { assert(error==(variant==6 ? -EINVAL : -EOPNOTSUPP)); continue; }
         assert(!error && rule.count==1 && rule.expressions[0].code==MD_FILTER_MASQUERADE);
         f.rules=&rule; f.rule_count=1;
@@ -1576,33 +1559,13 @@ static void nft_source_port_range(void) {
 static void compat_comment(void) {
     struct md_network_filter_table table={.handle=1,.family=NFPROTO_IPV4};
     struct md_network_filter f={.tables=&table,.count=1};
-    struct packet p;
-    struct md_network_message o={.data=p.data,.capacity=sizeof(p.data)};
-    add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-    size_t start=o.size,entry,data;
-    assert(!md_network_message_nest(&o,NFTA_LIST_ELEM,&entry));
-    assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,"match",6));
-    assert(!md_network_message_nest(&o,NFTA_EXPR_DATA,&data));
-    assert(!md_network_message_attribute(&o,NFTA_MATCH_NAME,"comment",8));
-    uint32_t revision=0;
-    assert(!md_network_message_attribute(&o,NFTA_MATCH_REV,&revision,4));
     struct xt_comment_info comment={.comment="container forwarding"};
-    assert(!md_network_message_attribute(&o,NFTA_MATCH_INFO,&comment,sizeof(comment)));
-    assert(!md_network_message_end_nest(&o,data));
-    assert(!md_network_message_end_nest(&o,entry));
     struct md_filter_rule rule={0};
     assert(md_nft_compat_supported(NFPROTO_IPV4,"comment",0,0));
     assert(!md_nft_compat_supported(NFPROTO_IPV4,"comment",1,0));
-    assert(!md_nft_expressions(&f,1,&rule,o.data+start,o.size-start));
+    assert(!parse_xt(&f,&rule,XT_PREDICATE,"comment",0,&comment,sizeof(comment)));
     assert(rule.count==1 && rule.expressions[0].code==MD_FILTER_VERDICT
         && (int)rule.expressions[0].operation==NFT_CONTINUE);
-    struct packet dump;
-    struct md_network_message out={.data=dump.data,.capacity=sizeof(dump.data)};
-    add(&out,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-    start=out.size;
-    assert(!md_nft_emit_expressions(&f,&rule,&out));
-    assert(out.size==start+NLA_HDRLEN+rule.wire_size
-        && !memcmp(dump.data+start+NLA_HDRLEN,rule.wire,rule.wire_size));
     free(rule.wire);
     puts("PASS xt comment: unconditional predicate and exact dump preservation");
 }
@@ -1613,16 +1576,6 @@ static void compat_conntrack(void) {
     assert(md_nft_compat_supported(NFPROTO_IPV4,"conntrack",3,0));
     assert(!md_nft_compat_supported(NFPROTO_IPV4,"conntrack",2,0));
     for (unsigned variant=0;variant<8;++variant) {
-        struct packet p;
-        struct md_network_message o={.data=p.data,.capacity=sizeof(p.data)};
-        add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-        size_t start=o.size,entry,data;
-        assert(!md_network_message_nest(&o,NFTA_LIST_ELEM,&entry));
-        assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,"match",6));
-        assert(!md_network_message_nest(&o,NFTA_EXPR_DATA,&data));
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_NAME,"conntrack",10));
-        uint32_t revision=htonl(3);
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_REV,&revision,4));
         struct xt_conntrack_mtinfo3 info={.match_flags=XT_CONNTRACK_STATE,.state_mask=6,
             .invert_flags=variant&1 ? XT_CONNTRACK_STATE : 0};
         if (variant==2) info.match_flags|=XT_CONNTRACK_PROTO;
@@ -1630,11 +1583,8 @@ static void compat_conntrack(void) {
         if (variant>=4) info.state_mask|=variant<6 ? XT_CONNTRACK_STATE_SNAT : XT_CONNTRACK_STATE_DNAT;
         unsigned char wire[(sizeof(info)+7)&~(size_t)7];
         memset(wire,0,sizeof(wire)); memcpy(wire,&info,sizeof(info));
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_INFO,wire,sizeof(wire)));
-        assert(!md_network_message_end_nest(&o,data));
-        assert(!md_network_message_end_nest(&o,entry));
         struct md_filter_rule rule={.chain=2};
-        int error=md_nft_expressions(&f,1,&rule,o.data+start,o.size-start);
+        int error=parse_xt(&f,&rule,XT_PREDICATE,"conntrack",3,wire,sizeof(wire));
         if (variant==2 || variant==3) { assert(error==-EOPNOTSUPP); continue; }
         assert(!error && rule.count==1);
         rule.expressions[rule.count++]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT};
@@ -1657,31 +1607,16 @@ static void compat_mark(void) {
     assert(md_nft_compat_supported(NFPROTO_IPV4,"mark",1,0));
     assert(!md_nft_compat_supported(NFPROTO_IPV4,"MARK",0,1));
     for (unsigned variant=0;variant<3;++variant) {
-        struct packet p;
-        struct md_network_message o={.data=p.data,.capacity=sizeof(p.data)};
-        add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-        size_t start=o.size,entry,data;
-        assert(!md_network_message_nest(&o,NFTA_LIST_ELEM,&entry));
-        assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,variant ? "match" : "target",variant ? 6 : 7));
-        assert(!md_network_message_nest(&o,NFTA_EXPR_DATA,&data));
-        uint32_t revision=htonl(variant ? 1 : 2);
+        struct md_filter_rule rule={.chain=2};
         if (variant) {
             struct xt_mark_mtinfo1 info={.mark=0x2000,.mask=0x2000,.invert=variant==2};
             unsigned char wire[(sizeof(info)+7)&~(size_t)7];
             memset(wire,0,sizeof(wire)); memcpy(wire,&info,sizeof(info));
-            assert(!md_network_message_attribute(&o,NFTA_MATCH_NAME,"mark",5));
-            assert(!md_network_message_attribute(&o,NFTA_MATCH_REV,&revision,4));
-            assert(!md_network_message_attribute(&o,NFTA_MATCH_INFO,wire,sizeof(wire)));
+            assert(!parse_xt(&f,&rule,XT_PREDICATE,"mark",1,wire,sizeof(wire)));
         } else {
             struct xt_mark_tginfo2 info={.mark=0x2001,.mask=0x2000};
-            assert(!md_network_message_attribute(&o,NFTA_TARGET_NAME,"MARK",5));
-            assert(!md_network_message_attribute(&o,NFTA_TARGET_REV,&revision,4));
-            assert(!md_network_message_attribute(&o,NFTA_TARGET_INFO,&info,sizeof(info)));
+            assert(!parse_xt(&f,&rule,XT_ACTION,"MARK",2,&info,sizeof(info)));
         }
-        assert(!md_network_message_end_nest(&o,data));
-        assert(!md_network_message_end_nest(&o,entry));
-        struct md_filter_rule rule={.chain=2};
-        assert(!md_nft_expressions(&f,1,&rule,o.data+start,o.size-start));
         rule.expressions[rule.count++]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT};
         f.rules=&rule; f.rule_count=1;
         for (unsigned bit=0;bit<2;++bit) {
@@ -1702,24 +1637,13 @@ static void compat_connmark(void) {
     assert(md_nft_compat_supported(NFPROTO_IPV6,"connmark",1,0));
     assert(!md_nft_compat_supported(NFPROTO_IPV4,"CONNMARK",2,1));
     for (unsigned variant=0;variant<5;++variant) {
-        struct packet p; struct md_network_message out={.data=p.data,.capacity=sizeof(p.data)};
-        add(&out,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-        size_t start=out.size,entry,data;
         int match=variant>=3;
-        assert(!md_network_message_nest(&out,NFTA_LIST_ELEM,&entry));
-        assert(!md_network_message_attribute(&out,NFTA_EXPR_NAME,match ? "match" : "target",match ? 6 : 7));
-        assert(!md_network_message_nest(&out,NFTA_EXPR_DATA,&data));
-        uint32_t revision=htonl(1);
-        assert(!md_network_message_attribute(&out,match ? NFTA_MATCH_NAME : NFTA_TARGET_NAME,match ? "connmark" : "CONNMARK",9));
-        assert(!md_network_message_attribute(&out,match ? NFTA_MATCH_REV : NFTA_TARGET_REV,&revision,4));
         struct xt_connmark_tginfo1 target={.ctmark=0x2001,.ctmask=0x6000,.nfmask=0x2000,.mode=variant};
         struct xt_connmark_mtinfo1 predicate={.mark=0x2000,.mask=0x2000,.invert=variant==4};
         unsigned char wire[16]={0};
         memcpy(wire,match ? (void *)&predicate : (void *)&target,match ? sizeof(predicate) : sizeof(target));
-        assert(!md_network_message_attribute(&out,match ? NFTA_MATCH_INFO : NFTA_TARGET_INFO,wire,sizeof(wire)));
-        assert(!md_network_message_end_nest(&out,data)); assert(!md_network_message_end_nest(&out,entry));
         struct md_filter_rule rule={.chain=2};
-        assert(!md_nft_expressions(&f,1,&rule,out.data+start,out.size-start));
+        assert(!parse_xt(&f,&rule,match ? XT_PREDICATE : XT_ACTION,match ? "connmark" : "CONNMARK",1,wire,sizeof(wire)));
         rule.expressions[rule.count++]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT};
         f.rules=&rule; f.rule_count=1;
         for (unsigned bit=0;bit<2;++bit) {
@@ -1741,25 +1665,12 @@ static void compat_addrtype(void) {
     assert(md_nft_compat_supported(NFPROTO_IPV4,"addrtype",1,0));
     assert(!md_nft_compat_supported(NFPROTO_IPV4,"addrtype",0,0));
     for (unsigned variant=0;variant<4;++variant) {
-        struct packet p;
-        struct md_network_message o={.data=p.data,.capacity=sizeof(p.data)};
-        add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-        size_t start=o.size,entry,data;
-        assert(!md_network_message_nest(&o,NFTA_LIST_ELEM,&entry));
-        assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,"match",6));
-        assert(!md_network_message_nest(&o,NFTA_EXPR_DATA,&data));
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_NAME,"addrtype",9));
-        uint32_t revision=htonl(1);
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_REV,&revision,4));
         struct xt_addrtype_info_v1 info={.source=XT_ADDRTYPE_UNICAST,.dest=XT_ADDRTYPE_LOCAL,
             .flags=variant==1 ? XT_ADDRTYPE_INVERT_DEST : 0};
         if (variant==2) info.flags|=XT_ADDRTYPE_LIMIT_IFACE_IN;
         if (variant==3) info.dest|=XT_ADDRTYPE_BROADCAST;
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_INFO,&info,sizeof(info)));
-        assert(!md_network_message_end_nest(&o,data));
-        assert(!md_network_message_end_nest(&o,entry));
         struct md_filter_rule rule={.chain=2};
-        int error=md_nft_expressions(&f,1,&rule,o.data+start,o.size-start);
+        int error=parse_xt(&f,&rule,XT_PREDICATE,"addrtype",1,&info,sizeof(info));
         if (variant>=2) { assert(error==-EOPNOTSUPP); continue; }
         assert(!error);
         rule.expressions[rule.count++]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT};
@@ -1796,8 +1707,12 @@ static void compat_revisions(void) {
             long size=run(n,&root,&o,&reply,NULL);
             struct nlmsghdr *h=(void *)reply.data;
             assert(NLMSG_OK(h,size) && h->nlmsg_type==((NFNL_SUBSYS_NFT_COMPAT<<8)|NFNL_MSG_COMPAT_GET));
+            assert(h->nlmsg_seq==o.message->nlmsg_seq && h->nlmsg_pid==43);
+            assert(h->nlmsg_len==o.message->nlmsg_len
+                && !memcmp(NLMSG_DATA(h),NLMSG_DATA(o.message),NLMSG_PAYLOAD(h,0)));
             h=NLMSG_NEXT(h,size);
-            assert(NLMSG_OK(h,size) && h->nlmsg_type==NLMSG_ERROR && !((struct nlmsgerr *)NLMSG_DATA(h))->error);
+            assert(!test_netlink_ack(h,size)->error && h->nlmsg_seq==o.message->nlmsg_seq);
+            h=NLMSG_NEXT(h,size); assert(!size);
         }
     }
     md_identity_release(&root); md_network_namespace_release(n);
@@ -1817,24 +1732,11 @@ static void packet_route_matches(void) {
     for (unsigned kind=0;kind<2;++kind) for (unsigned flags=0;flags<(kind ? 16U : 2U);++flags) {
         const char *name=kind ? "rpfilter" : "pkttype";
         assert(md_nft_compat_supported(NFPROTO_IPV4,name,0,0));
-        struct packet packet;
-        struct md_network_message o={.data=packet.data,.capacity=sizeof(packet.data)};
-        add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,NFPROTO_IPV4);
-        size_t start=o.size,entry,data;
-        assert(!md_network_message_nest(&o,NFTA_LIST_ELEM,&entry));
-        assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,"match",6));
-        assert(!md_network_message_nest(&o,NFTA_EXPR_DATA,&data));
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_NAME,name,strlen(name)+1));
-        uint32_t revision=0;
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_REV,&revision,4));
         unsigned char info[8]={0};
         if (kind) info[0]=flags;
         else { struct xt_pkttype_info type={.pkttype=PACKET_HOST,.invert=(int)flags}; memcpy(info,&type,sizeof(type)); }
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_INFO,info,sizeof(info)));
-        assert(!md_network_message_end_nest(&o,data));
-        assert(!md_network_message_end_nest(&o,entry));
         rule=(struct md_filter_rule){.chain=2};
-        assert(!md_nft_expressions(&f,1,&rule,o.data+start,o.size-start));
+        assert(!parse_xt(&f,&rule,XT_PREDICATE,name,0,info,sizeof(info)));
         rule.expressions[rule.count++]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT};
         for (unsigned wrong=0;wrong<2;++wrong) {
             struct md_filter_packet p={.source=md_ip_v4(htonl(0xc0000201)),.destination=md_ip_loopback(AF_INET),
@@ -1900,21 +1802,8 @@ static void compat_icmp(void) {
         struct md_filter_chain chain={.table=1,.handle=2,.hook=NF_INET_LOCAL_IN,.policy=NF_DROP};
         struct md_filter_rule rule={.chain=2};
         struct md_network_filter f={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
-        struct packet packet;
-        struct md_network_message o={.data=packet.data,.capacity=sizeof(packet.data)};
-        add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWRULE,0,family);
-        size_t start=o.size,entry,data;
-        assert(!md_network_message_nest(&o,NFTA_LIST_ELEM,&entry));
-        assert(!md_network_message_attribute(&o,NFTA_EXPR_NAME,"match",6));
-        assert(!md_network_message_nest(&o,NFTA_EXPR_DATA,&data));
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_NAME,name,strlen(name)+1));
-        uint32_t revision=0;
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_REV,&revision,4));
         unsigned char info[8]={wildcard ? 255 : (ipv6 ? 128 : 8),1,3,invert};
-        assert(!md_network_message_attribute(&o,NFTA_MATCH_INFO,info,sizeof(info)));
-        assert(!md_network_message_end_nest(&o,data));
-        assert(!md_network_message_end_nest(&o,entry));
-        assert(!md_nft_expressions(&f,1,&rule,o.data+start,o.size-start));
+        assert(!parse_xt(&f,&rule,XT_PREDICATE,name,0,info,sizeof(info)));
         rule.expressions[rule.count++]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NF_ACCEPT};
         assert(!md_filter_compile(&f));
         for (unsigned type=0;type<256;++type) for (unsigned code=0;code<5;++code) {
@@ -2240,7 +2129,8 @@ static void conntrack_queries(void) {
     assert(result(n,&user,&o)==-EPERM);
     long length=run(n,&root,&o,&reply,NULL);
     struct nlmsghdr *h=(void *)reply.data;
-    assert(length==NLMSG_LENGTH(sizeof(int)) && h->nlmsg_type==NLMSG_DONE);
+    test_netlink_dump_done(h,length);
+    assert(length==NLMSG_LENGTH(sizeof(int)));
     struct md_network_publication fail={.publish=fail_publish};
     assert(run(n,&root,&o,&reply,&fail)==-EAGAIN);
     o.size=0;
@@ -2360,7 +2250,9 @@ static void ipsets(void) {
         ipset_request(&o,IPSET_CMD_SAVE,NULL);
         long length=run(n,&root,&o,&reply,NULL);
         struct nlmsghdr *h=(void *)reply.data;
-        assert(length>0 && h->nlmsg_type==((NFNL_SUBSYS_IPSET<<8)|IPSET_CMD_SAVE) && (h->nlmsg_flags&NLM_F_MULTI));
+        assert(test_netlink_dump_item(h,length,(NFNL_SUBSYS_IPSET<<8)|IPSET_CMD_SAVE,sizeof(struct nfgenmsg)));
+        h=NLMSG_NEXT(h,length);
+        test_netlink_dump_done(h,length);
         ipset_create_request(&o,"replacement",address.family,1);
         assert(!result(n,&root,&o));
         /* A rule binds the stable set identity, not the old element allocation. */
@@ -2535,6 +2427,12 @@ static void module_catalogue(void) {
     }
     md_network_namespace_release(n);
 }
+static _Thread_local unsigned reply_attempts;
+int __real_md_packet_reply(int,const void *,size_t);
+int __wrap_md_packet_reply(int peer,const void *data,size_t size) {
+    ++reply_attempts;
+    return __real_md_packet_reply(peer,data,size);
+}
 static void control_ready(struct md_network_fabric *fabric,const unsigned char *data) {
     int pair[2],limit=128*1024;
     assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
@@ -2554,7 +2452,17 @@ static void control_ready(struct md_network_fabric *fabric,const unsigned char *
             size=256*1024;
         }
         assert(!md_network_control_publish(&q,fabric,pair[1],data,size));
-        if (pressure) assert(q.head && q.event);
+        if (pressure) {
+            assert(q.head && q.event);
+            /* New requests are not writable events. Append short replies
+             * behind the blocked dump, without probing its head again. */
+            unsigned attempts=reply_attempts;
+            for (unsigned i=0;i<16;++i) {
+                assert(!md_network_control_publish(&q,fabric,pair[1],data+size,sizeof(struct nlmsghdr)));
+                size+=sizeof(struct nlmsghdr);
+            }
+            assert(reply_attempts==attempts);
+        }
         for (size_t offset=0;offset<size;) {
             if (offset && q.head) md_network_control_refill(&q);
             ssize_t bytes=recv(pair[0],&packet,sizeof(packet),MSG_DONTWAIT|MSG_TRUNC);
@@ -2673,15 +2581,11 @@ void test_network_nft(void) {
     assert(result(n,&user,&o)==-EPERM);
     long length=run(n,&root,&o,&reply,NULL);
     struct nlmsghdr *h=(void *)reply.data;
-    assert(length>0 && h->nlmsg_type==((NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWGEN));
-    assert(ntohs(((struct nfgenmsg *)NLMSG_DATA(h))->res_id)==1);
-    struct nlattr *a=(void *)((struct nfgenmsg *)NLMSG_DATA(h)+1);
-    uint32_t generation; memcpy(&generation,a+1,sizeof(generation));
-    assert(a->nla_type==NFTA_GEN_ID && ntohl(generation)==1);
+    check_generation(h,length,43,o.message->nlmsg_seq,1);
 
     o.size=0; table(&o,NFT_MSG_GETTABLE,NLM_F_DUMP,AF_UNSPEC,NULL);
     length=run(n,&root,&o,&reply,NULL); h=(void *)reply.data;
-    assert(length>0 && h->nlmsg_type==NLMSG_DONE);
+    test_netlink_dump_done(h,length);
     o.size=0; table(&o,NFT_MSG_NEWTABLE,NLM_F_CREATE,NFPROTO_INET,"test");
     assert(result(n,&root,&o)==-EINVAL && !n->filter);
     o.size=0; begin(&o,1);
@@ -2712,8 +2616,7 @@ void test_network_nft(void) {
     length=run(n,&root,&o,&reply,NULL); h=(void *)reply.data;
     int errors[]={0,0,-EEXIST,-EINVAL};
     for (unsigned i=0;i<4;++i) {
-        assert(NLMSG_OK(h,length) && h->nlmsg_type==NLMSG_ERROR && h->nlmsg_seq==sequences[i]);
-        assert(((struct nlmsgerr *)NLMSG_DATA(h))->error==errors[i]);
+        assert(test_netlink_ack(h,length)->error==errors[i] && h->nlmsg_seq==sequences[i]);
         h=NLMSG_NEXT(h,length);
     }
     assert(!length && n->filter->count==1 && n->filter->generation==2 && n->filter->next_handle==2);
@@ -2725,14 +2628,13 @@ void test_network_nft(void) {
 
     o.size=0; table(&o,NFT_MSG_GETTABLE,NLM_F_DUMP,AF_UNSPEC,NULL);
     length=run(n,&root,&o,&reply,NULL); h=(void *)reply.data;
-    assert(length>0 && h->nlmsg_type==((NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWTABLE));
-    assert(h->nlmsg_flags&NLM_F_MULTI);
-    h=NLMSG_NEXT(h,length);
-    assert(NLMSG_OK(h,length) && h->nlmsg_type==((NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWTABLE));
-    h=NLMSG_NEXT(h,length);
-    assert(NLMSG_OK(h,length) && h->nlmsg_type==NLMSG_DONE);
+    for (unsigned i=0;i<2;++i) {
+        assert(test_netlink_dump_item(h,length,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWTABLE,sizeof(struct nfgenmsg)));
+        h=NLMSG_NEXT(h,length);
+    }
+    test_netlink_dump_done(h,length);
     length=run(child,&root,&o,&reply,NULL); h=(void *)reply.data;
-    assert(length>0 && h->nlmsg_type==NLMSG_DONE);
+    test_netlink_dump_done(h,length);
 
     o.size=0; begin(&o,3);
     table(&o,NFT_MSG_DELTABLE,0,NFPROTO_INET,"test");
@@ -2765,19 +2667,20 @@ void test_network_nft(void) {
 
     /* Mutation echoes and subsequent queries expose the same wrapped generation. */
     n->filter->generation=UINT32_MAX;
+    o.size=0; add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_GETGEN,0,AF_UNSPEC);
+    length=run(n,&root,&o,&reply,NULL);
+    check_generation((const void *)reply.data,length,43,o.message->nlmsg_seq,UINT32_MAX);
     o.size=0; begin(&o,UINT32_MAX);
     table(&o,NFT_MSG_NEWTABLE,NLM_F_CREATE|NLM_F_EXCL|NLM_F_ECHO,NFPROTO_INET,"wrapped");
     end(&o);
     length=run(n,&root,&o,&reply,NULL); h=(void *)reply.data;
-    assert(length>0 && h->nlmsg_type==((NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWTABLE));
+    assert(NLMSG_OK(h,length) && h->nlmsg_len>=NLMSG_LENGTH(sizeof(struct nfgenmsg))
+        && h->nlmsg_type==((NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWTABLE));
     assert(ntohs(((struct nfgenmsg *)NLMSG_DATA(h))->res_id)==1 && n->filter->generation==1);
     assert(result(n,&root,&o)==-ERESTART && n->filter->generation==1);
     o.size=0; add(&o,(NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_GETGEN,0,AF_UNSPEC);
     length=run(n,&root,&o,&reply,NULL); h=(void *)reply.data;
-    assert(length>0 && ntohs(((struct nfgenmsg *)NLMSG_DATA(h))->res_id)==1);
-    a=(void *)((struct nfgenmsg *)NLMSG_DATA(h)+1);
-    memcpy(&generation,a+1,sizeof(generation));
-    assert(a->nla_type==NFTA_GEN_ID && ntohl(generation)==1);
+    check_generation(h,length,43,o.message->nlmsg_seq,1);
 
     /* Kernel queue framing and capabilities are identical to the other netlink
      * owners, including poll readiness and retained creation namespace. */
@@ -2788,9 +2691,9 @@ void test_network_nft(void) {
     assert(md_network_socket_call(socket,&root,SYS_sendto,args,o.data,o.capacity,o.size,92,0,NULL,NULL)==(long)o.size);
     struct { struct md_network_packet envelope; struct packet payload; } received;
     /* EVENT_WAIT: the queued response must arrive within the fixture alarm. */
-    assert(read(fd,&received,sizeof(received))>0 && !received.envelope.group);
-    h=(void *)((char *)&received+sizeof(struct md_network_packet));
-    assert(h->nlmsg_type==((NFNL_SUBSYS_NFTABLES<<8)|NFT_MSG_NEWGEN) && h->nlmsg_pid==92);
+    ssize_t size=read(fd,&received,sizeof(received));
+    assert(size>(ssize_t)sizeof(received.envelope) && !received.envelope.group);
+    check_generation((const void *)received.payload.data,size-(ssize_t)sizeof(received.envelope),92,o.message->nlmsg_seq,1);
     close(fd); md_fd_object_release(socket);
     md_identity_release(&root); md_identity_release(&user);
     md_network_namespace_release(child); md_network_namespace_release(n);

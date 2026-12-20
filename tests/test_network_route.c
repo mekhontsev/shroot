@@ -12,6 +12,7 @@
 #include "network_vxlan.h"
 #include "network_stack.h"
 #include "test_network_fixture.h"
+#include "test_netlink_reply.h"
 #include "test_fd_count.h"
 #include "test_fd_capacity.h"
 #include "guest_identity.h"
@@ -56,15 +57,27 @@ static int ack(struct md_network_namespace *n,const struct md_identity *id,struc
         const struct md_network_target *resolver) {
     struct packet reply;
     long length=md_network_route(n,id,h,h->nlmsg_len,91,0,resolver,reply.bytes,sizeof(reply),NULL);
-    assert(length>=(long)NLMSG_LENGTH(sizeof(struct nlmsgerr)));
     struct nlmsghdr *out=(void *)reply.bytes;
-    assert(out->nlmsg_type==NLMSG_ERROR && out->nlmsg_seq==71 && out->nlmsg_pid==91);
-    int error=((struct nlmsgerr *)NLMSG_DATA(out))->error;
+    int error=test_netlink_ack(out,length)->error;
+    assert(out->nlmsg_seq==71 && out->nlmsg_pid==91 && NLMSG_ALIGN(out->nlmsg_len)==length);
     if (error) {
         assert(length==(long)(NLMSG_LENGTH(sizeof(struct nlmsgerr))+h->nlmsg_len-sizeof(*h)));
         assert(!memcmp((char *)NLMSG_DATA(out)+sizeof(struct nlmsgerr),NLMSG_DATA(h),h->nlmsg_len-sizeof(*h)));
     } else assert(out->nlmsg_flags&NLM_F_CAPPED);
     return error;
+}
+static int dump_item(const struct nlmsghdr *h,long length,unsigned type) {
+    size_t body;
+    switch (type) {
+    case RTM_NEWLINK: body=sizeof(struct ifinfomsg); break;
+    case RTM_NEWADDR: body=sizeof(struct ifaddrmsg); break;
+    case RTM_NEWROUTE: body=sizeof(struct rtmsg); break;
+    case RTM_NEWRULE: body=sizeof(struct fib_rule_hdr); break;
+    default: abort();
+    }
+    int item=test_netlink_dump_item(h,length,type,body);
+    assert(h->nlmsg_pid==91 && h->nlmsg_seq==71);
+    return item;
 }
 static int resolve(void *context,struct md_network_target_reference ref,struct md_network_namespace **out) {
     if (ref.kind==MD_NETWORK_TARGET_FD) { if (ref.value!=7) return -EBADF; }
@@ -77,14 +90,10 @@ static int reject_response(void *context,const void *data,size_t size) {
 }
 static int reject_after_notification(void *context,const void *data,size_t size) {
     (void)data; assert(size);
-    unsigned char packet[2048];
-    int fd=*(int *)context;
-    ssize_t bytes=recv(fd,packet,sizeof(packet),MSG_DONTWAIT);
-    assert(bytes>(ssize_t)(sizeof(struct md_network_packet)+sizeof(struct nlmsghdr)));
-    struct md_network_packet envelope; memcpy(&envelope,packet,sizeof(envelope));
-    assert(envelope.group==RTNLGRP_IPV6_IFADDR);
-    struct nlmsghdr header; memcpy(&header,packet+sizeof(envelope),sizeof(header));
-    assert(header.nlmsg_type==RTM_NEWADDR && !header.nlmsg_seq);
+    struct test_route_event event;
+    assert(test_route_event_read(*(int *)context,&event));
+    const struct ifaddrmsg *m=test_route_event_body(&event,RTNLGRP_IPV6_IFADDR,RTM_NEWADDR,sizeof(*m));
+    assert(m->ifa_family==AF_INET6);
     return -EAGAIN;
 }
 static void route_prefixes(void) {
@@ -149,11 +158,12 @@ static void route_metrics(void) {
     struct md_network_message out={.data=reply.bytes,.capacity=sizeof(reply)};
     assert(!md_network_route_reply(&out,h,91,1,link,&route,NULL));
     struct nlmsghdr *rh=(void *)reply.bytes;
-    unsigned remaining=rh->nlmsg_len-NLMSG_LENGTH(sizeof(struct rtmsg));
+    assert(test_netlink_dump_item(rh,(long)out.size,RTM_NEWROUTE,sizeof(struct rtmsg)));
+    int remaining=RTM_PAYLOAD(rh);
     struct rtattr *found=NULL;
     for (struct rtattr *a=RTM_RTA((struct rtmsg *)NLMSG_DATA(rh));RTA_OK(a,remaining);a=RTA_NEXT(a,remaining))
         if ((a->rta_type&NLA_TYPE_MASK)==RTA_METRICS) found=a;
-    assert(found && RTA_PAYLOAD(found)==RTA_PAYLOAD(nested));
+    assert(!remaining && found && RTA_PAYLOAD(found)==RTA_PAYLOAD(nested));
     assert(!memcmp(RTA_DATA(found),RTA_DATA(nested),RTA_PAYLOAD(found)));
     h->nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|NLM_F_REPLACE;
     struct md_fd_object *socket; int fd;
@@ -290,13 +300,19 @@ static void point_to_point(void) {
         assert(md_network_connected_index(link,assignment)==(int)family);
         struct md_network_message out={.data=reply.bytes,.capacity=sizeof(reply)};
         assert(!md_network_address_reply(&out,h,91,1,link,assignment));
+        assert(test_netlink_dump_item(&reply.align,(long)out.size,RTM_NEWADDR,sizeof(struct ifaddrmsg)));
         struct ifaddrmsg *wire=NLMSG_DATA(&reply.align);
-        unsigned length=reply.align.nlmsg_len-NLMSG_LENGTH(sizeof(*wire)),seen=0;
+        int length=IFA_PAYLOAD(&reply.align);
+        unsigned seen=0;
         for (struct rtattr *a=IFA_RTA(wire);RTA_OK(a,length);a=RTA_NEXT(a,length)) {
-            if (a->rta_type==IFA_LOCAL) { assert(!memcmp(RTA_DATA(a),local.bytes,bytes)); seen|=1; }
-            if (a->rta_type==IFA_ADDRESS) { assert(!memcmp(RTA_DATA(a),peer.bytes,bytes)); seen|=2; }
+            if (a->rta_type==IFA_LOCAL || a->rta_type==IFA_ADDRESS) {
+                unsigned flag=a->rta_type==IFA_LOCAL ? 1 : 2;
+                assert(!(seen&flag) && RTA_PAYLOAD(a)==bytes);
+                assert(!memcmp(RTA_DATA(a),flag==1 ? local.bytes : peer.bytes,bytes));
+                seen|=flag;
+            }
         }
-        assert(seen==3);
+        assert(!length && seen==3);
         h->nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK|NLM_F_REPLACE;
         memcpy(RTA_DATA(peer_attr),other.bytes,bytes);
         struct md_network_publication refusal={.publish=reject_response};
@@ -378,7 +394,9 @@ static void onlink_routes(unsigned family) {
     ((struct rtmsg *)NLMSG_DATA(h))->rtm_family=family;
     attr(h,RTA_DST,destination.bytes,md_ip_size(destination));
     long bytes=md_network_route(n,&root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),NULL);
-    assert(bytes>0 && ((struct rtmsg *)NLMSG_DATA(&reply.align))->rtm_flags==RTNH_F_ONLINK);
+    assert(NLMSG_OK(&reply.align,bytes) && reply.align.nlmsg_type==RTM_NEWROUTE
+        && reply.align.nlmsg_len>=NLMSG_LENGTH(sizeof(struct rtmsg)));
+    assert(((struct rtmsg *)NLMSG_DATA(&reply.align))->rtm_flags==RTNH_F_ONLINK);
     md_identity_release(&root); md_network_namespace_release(n);
     puts("PASS onlink routes: explicit interface, flags, rollback and route lookup readback");
 }
@@ -401,8 +419,7 @@ static void policy_routes(unsigned family) {
     long bytes=md_network_route(n,&user,query,query->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),NULL);
     assert(bytes>0);
     unsigned defaults=0;
-    for (struct nlmsghdr *message=&reply.align;NLMSG_OK(message,bytes);message=NLMSG_NEXT(message,bytes)) {
-        if (message->nlmsg_type!=RTM_NEWRULE) continue;
+    for (struct nlmsghdr *message=&reply.align;dump_item(message,bytes,RTM_NEWRULE);message=NLMSG_NEXT(message,bytes)) {
         const struct fib_rule_hdr *rule=NLMSG_DATA(message);
         unsigned table_attribute=0;
         int remaining=message->nlmsg_len-NLMSG_LENGTH(sizeof(*rule));
@@ -411,7 +428,7 @@ static void policy_routes(unsigned family) {
                 uint32_t table; assert(RTA_PAYLOAD(a)==sizeof(table)); memcpy(&table,RTA_DATA(a),sizeof(table));
                 assert(table==rule->table); ++table_attribute;
             }
-        assert(rule->family==family && table_attribute==1); ++defaults;
+        assert(!remaining && rule->family==family && table_attribute==1); ++defaults;
     }
     assert(defaults==(family==AF_INET ? 3U : 2U));
     struct nlmsghdr *h=request(&p,RTM_NEWROUTE,NLM_F_CREATE|NLM_F_EXCL);
@@ -437,10 +454,10 @@ static void policy_routes(unsigned family) {
     n->listeners=&observer;
     assert(md_network_route(n,&root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),&refusal)==-EAGAIN);
     assert(n->rule_count==original+1);
-    unsigned char event[1024];
-    assert(recv(queue[1],event,sizeof(event),MSG_DONTWAIT)>(ssize_t)sizeof(struct md_network_packet));
-    struct nlmsghdr header; memcpy(&header,event+sizeof(struct md_network_packet),sizeof(header));
-    assert(header.nlmsg_type==RTM_NEWRULE);
+    struct test_route_event event;
+    assert(test_route_event_read(queue[1],&event));
+    const struct fib_rule_hdr *change=test_route_event_body(&event,group,RTM_NEWRULE,sizeof(*change));
+    assert(change->family==family);
     assert(ack(n,&root,h,NULL)==-EEXIST);
     int error;
     assert(md_network_policy_route(n,source,destination,mark|1,0,&route,&error)->info.index==index && !error);
@@ -468,8 +485,9 @@ static void policy_routes(unsigned family) {
     assert(ack(n,&root,h,NULL)==-ENOENT && n->rule_count==original+1);
     protocol=RTPROT_BOOT; memcpy(RTA_DATA(protocol_attribute),&protocol,1);
     assert(!ack(n,&root,h,NULL) && n->rule_count==original);
-    assert(recv(queue[1],event,sizeof(event),MSG_DONTWAIT)>(ssize_t)sizeof(struct md_network_packet));
-    memcpy(&header,event+sizeof(struct md_network_packet),sizeof(header)); assert(header.nlmsg_type==RTM_DELRULE);
+    assert(test_route_event_read(queue[1],&event));
+    change=test_route_event_body(&event,group,RTM_DELRULE,sizeof(*change));
+    assert(change->family==family);
     assert(ack(n,&root,h,NULL)==-ENOENT);
     h=request(&p,RTM_NEWRULE,NLM_F_CREATE); h->nlmsg_len=NLMSG_LENGTH(sizeof(struct fib_rule_hdr));
     *(struct fib_rule_hdr *)NLMSG_DATA(h)=(struct fib_rule_hdr){.family=family,.action=FR_ACT_PROHIBIT,.flags=FIB_RULE_INVERT};
@@ -602,9 +620,7 @@ static void vxlan_neighbors(void) {
     h=request(&p,RTM_GETNEIGH,NLM_F_DUMP); h->nlmsg_len=NLMSG_LENGTH(sizeof(struct ndmsg));
     memset(NLMSG_DATA(h),0,sizeof(struct ndmsg));
     long length=md_network_route(n,&root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),NULL);
-    assert(length>0);
-    for(struct nlmsghdr *message=(void *)reply.bytes;NLMSG_OK(message,length);message=NLMSG_NEXT(message,length))
-        assert(message->nlmsg_type!=RTM_NEWNEIGH);
+    test_netlink_dump_done(&reply.align,length);
     uint32_t zero=0;
     attr(h,NDA_IFINDEX,&zero,sizeof(zero));
     attr(h,NDA_IFINDEX,&zero,sizeof(zero));
@@ -768,11 +784,10 @@ static void peer_deletion(const struct md_identity *root) {
     assert(!peer->listeners); peer->listeners=&listener;
     assert(md_network_route(n,root,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),&refusal)==-EAGAIN);
     assert(!md_network_interface_find(n,index,NULL) && !md_network_interface_find(peer,peer_index,NULL));
-    assert(recv(updates[1],reply.bytes,sizeof(reply),MSG_DONTWAIT)>
-        (ssize_t)(sizeof(struct md_network_packet)+NLMSG_LENGTH(sizeof(struct ndmsg))));
-    const struct nlmsghdr *event=(const void *)(reply.bytes+sizeof(struct md_network_packet));
-    assert(event->nlmsg_type==RTM_DELNEIGH && ((struct ndmsg *)NLMSG_DATA(event))->ndm_ifindex==(int)peer_index);
-    assert(recv(updates[1],reply.bytes,sizeof(reply),MSG_DONTWAIT)<0 && errno==EAGAIN);
+    struct test_route_event event;
+    assert(test_route_event_read(updates[1],&event));
+    const struct ndmsg *removed=test_route_event_body(&event,RTNLGRP_NEIGH,RTM_DELNEIGH,sizeof(*removed));
+    assert(removed->ndm_ifindex==(int)peer_index && !test_route_event_read(updates[1],&event));
     peer->listeners=NULL; close(updates[0]); close(updates[1]);
     md_network_namespace_release(peer); md_network_namespace_release(n);
 }
@@ -849,13 +864,12 @@ void test_network_route(void) {
     assert(!n->listeners); n->listeners=&listener;
     assert(md_network_socket_call(socket,&user,SYS_ioctl,bridge_io,&br,sizeof(br),sizeof(br),1,NULL,NULL,NULL)==-EPERM);
     assert(!md_network_socket_call(socket,&root,SYS_ioctl,bridge_io,&br,sizeof(br),sizeof(br),1,NULL,NULL,NULL));
-    struct packet event;
-    assert(recv(updates[1],event.bytes,sizeof(event),MSG_DONTWAIT)>
-        (ssize_t)(sizeof(struct md_network_packet)+NLMSG_LENGTH(sizeof(struct ifinfomsg))));
-    const struct nlmsghdr *update=(const void *)(event.bytes+sizeof(struct md_network_packet));
-    assert(update->nlmsg_type==RTM_NEWLINK && ((struct ifinfomsg *)NLMSG_DATA(update))->ifi_index==(int)bridge);
+    struct test_route_event event;
+    assert(test_route_event_read(updates[1],&event));
+    const struct ifinfomsg *update=test_route_event_body(&event,RTNLGRP_LINK,RTM_NEWLINK,sizeof(*update));
+    assert(update->ifi_index==(int)bridge);
     assert(!md_network_socket_call(socket,&root,SYS_ioctl,bridge_io,&br,sizeof(br),sizeof(br),1,NULL,NULL,NULL));
-    assert(recv(updates[1],event.bytes,sizeof(event),MSG_DONTWAIT)<0 && errno==EAGAIN);
+    assert(!test_route_event_read(updates[1],&event));
     n->listeners=NULL; close(updates[0]); close(updates[1]);
     br.args[0]=BRCTL_GET_BRIDGE_INFO;
     assert(!md_network_socket_call(socket,&user,SYS_ioctl,bridge_io,&br,sizeof(br),sizeof(br),1,NULL,NULL,NULL));
@@ -870,7 +884,7 @@ void test_network_route(void) {
     automatic[0]=1;
     assert(md_network_parameter_write(n,MD_NET_IPV6_AUTOCONF,scope,automatic)==-EOPNOTSUPP);
     assert(!md_network_parameter_read(n,MD_NET_IPV6_AUTOCONF,scope,automatic) && !automatic[0]);
-    unsigned char conf_buffer[sizeof(struct md_network_ifconf)+8*sizeof(struct ifreq)];
+    _Alignas(struct md_network_ifconf) unsigned char conf_buffer[sizeof(struct md_network_ifconf)+8*sizeof(struct ifreq)];
     struct md_network_ifconf *conf=(void *)conf_buffer;
     unsigned long conf_io[6]={0,SIOCGIFCONF};
     conf->capacity=-1;
@@ -982,32 +996,28 @@ void test_network_route(void) {
     struct packet reply;
     long length=md_network_route(n,&user,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),NULL);
     assert(length>0);
-    unsigned links=0,done=0,bridges=0;
-    for (struct nlmsghdr *item=(void *)reply.bytes;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-        assert(item->nlmsg_seq==71);
-        if (item->nlmsg_type==RTM_NEWLINK) {
-            ++links;
-            const struct ifinfomsg *m=NLMSG_DATA(item);
-            int left=IFLA_PAYLOAD(item);
-            for (const struct rtattr *a=IFLA_RTA(m);RTA_OK(a,left);a=RTA_NEXT(a,left)) {
-                assert(a->rta_type!=(IFLA_LINKINFO|NLA_F_NESTED));
-                if (a->rta_type==IFLA_LINKINFO && (unsigned)m->ifi_index==bridge) {
-                    const struct rtattr *kind=RTA_DATA(a);
-                    assert(kind->rta_type==IFLA_INFO_KIND && !strcmp(RTA_DATA(kind),"bridge"));
-                    ++bridges;
-                }
+    unsigned links=0,bridges=0;
+    for (struct nlmsghdr *item=&reply.align;dump_item(item,length,RTM_NEWLINK);item=NLMSG_NEXT(item,length)) {
+        ++links;
+        const struct ifinfomsg *m=NLMSG_DATA(item);
+        int left=IFLA_PAYLOAD(item);
+        for (const struct rtattr *a=IFLA_RTA(m);RTA_OK(a,left);a=RTA_NEXT(a,left)) {
+            assert(a->rta_type!=(IFLA_LINKINFO|NLA_F_NESTED));
+            if (a->rta_type==IFLA_LINKINFO && (unsigned)m->ifi_index==bridge) {
+                const struct rtattr *kind=RTA_DATA(a);
+                assert(RTA_OK(kind,RTA_PAYLOAD(a)) && kind->rta_type==IFLA_INFO_KIND);
+                assert(RTA_PAYLOAD(kind)==sizeof("bridge") && !memcmp(RTA_DATA(kind),"bridge",sizeof("bridge")));
+                ++bridges;
             }
         }
-        else { assert(item->nlmsg_type==NLMSG_DONE); ++done; }
+        assert(!left);
     }
-    assert(!length && links==4 && done==1 && bridges==1);
+    assert(links==4 && bridges==1);
     h=request(&p,RTM_GETRULE,NLM_F_DUMP);
     h->nlmsg_len=NLMSG_LENGTH(sizeof(struct fib_rule_hdr));
     length=md_network_route(n,&user,h,h->nlmsg_len,91,MD_NETWORK_ROUTE_STRICT,NULL,reply.bytes,sizeof(reply),NULL);
     unsigned rules=0;
-    for (struct nlmsghdr *item=&reply.align;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-        if (item->nlmsg_type==NLMSG_DONE) continue;
-        assert(item->nlmsg_type==RTM_NEWRULE);
+    for (struct nlmsghdr *item=&reply.align;dump_item(item,length,RTM_NEWRULE);item=NLMSG_NEXT(item,length)) {
         const struct fib_rule_hdr *rule=NLMSG_DATA(item);
         int left=item->nlmsg_len-NLMSG_LENGTH(sizeof(*rule)),protocols=0;
         for (const struct rtattr *a=(const void *)(rule+1);RTA_OK(a,left);a=RTA_NEXT(a,left))
@@ -1017,12 +1027,12 @@ void test_network_route(void) {
             }
         assert(!left && protocols==1); ++rules;
     }
-    assert(!length && rules==5);
+    assert(rules==5);
     h=request(&p,RTM_GETNEXTHOP,NLM_F_DUMP);
     h->nlmsg_len=NLMSG_LENGTH(8); /* struct nhmsg */
     length=md_network_route(n,&user,h,h->nlmsg_len,91,MD_NETWORK_ROUTE_STRICT,NULL,reply.bytes,sizeof(reply),NULL);
-    assert(length==(long)NLMSG_LENGTH(sizeof(int)) && reply.align.nlmsg_type==NLMSG_DONE);
-    assert(*(int *)NLMSG_DATA(&reply.align)==0);
+    test_netlink_dump_done(&reply.align,length);
+    assert(length==(long)NLMSG_LENGTH(sizeof(int)));
     h=request(&p,RTM_NEWNEXTHOP,0);
     h->nlmsg_len=NLMSG_LENGTH(8);
     assert(ack(n,&root,h,NULL)==-EINVAL);
@@ -1034,32 +1044,22 @@ void test_network_route(void) {
         if (bad==2) body->__ifi_pad=1;
         if (bad==3) attr(h,IFLA_IFNAME,"lo",3);
         length=md_network_route(n,&user,h,h->nlmsg_len,91,MD_NETWORK_ROUTE_STRICT,NULL,reply.bytes,sizeof(reply),NULL);
-        assert(length>=(long)NLMSG_LENGTH(sizeof(struct nlmsgerr)));
-        assert(reply.align.nlmsg_type==NLMSG_ERROR);
-        assert(((struct nlmsgerr *)NLMSG_DATA(&reply.align))->error==(bad==3 ? -EOPNOTSUPP : -EINVAL));
+        assert(test_netlink_ack(&reply.align,length)->error==(bad==3 ? -EOPNOTSUPP : -EINVAL));
     }
-    h=request(&p,RTM_GETLINK,NLM_F_DUMP);
-    length=md_network_route(n,&user,h,h->nlmsg_len,91,MD_NETWORK_ROUTE_STRICT,NULL,reply.bytes,sizeof(reply),NULL);
-    assert(length>0); links=done=0;
-    for (struct nlmsghdr *item=&reply.align;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-        assert(item->nlmsg_type==RTM_NEWLINK || item->nlmsg_type==NLMSG_DONE);
-        if (item->nlmsg_type==RTM_NEWLINK) ++links; else ++done;
-    }
-    assert(!length && links==4 && done==1);
-    /* IPv4 queries and legacy generic link queries share the same catalogue. */
-    const unsigned link_families[]={AF_INET,AF_UNIX};
-    for (unsigned family=0;family<2;++family) for (unsigned strict=0;strict<2;++strict) {
+    /* Legacy generic requests and full strict queries share one catalogue. */
+    const unsigned link_families[]={AF_UNSPEC,AF_INET,AF_UNIX,AF_INET6};
+    for (unsigned i=0;i<sizeof(link_families)/sizeof(*link_families);++i) for (unsigned strict=0;strict<2;++strict) {
         h=request(&p,RTM_GETLINK,NLM_F_DUMP);
-        ((struct ifinfomsg *)NLMSG_DATA(h))->ifi_family=link_families[family];
+        ((struct ifinfomsg *)NLMSG_DATA(h))->ifi_family=link_families[i];
         if (!strict) h->nlmsg_len=NLMSG_LENGTH(sizeof(struct rtgenmsg));
         length=md_network_route(n,&user,h,h->nlmsg_len,91,strict ? MD_NETWORK_ROUTE_STRICT : 0,
             NULL,reply.bytes,sizeof(reply),NULL);
-        assert(length>0); links=done=0;
-        for (struct nlmsghdr *item=&reply.align;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-            assert(item->nlmsg_type==RTM_NEWLINK || item->nlmsg_type==NLMSG_DONE);
-            if (item->nlmsg_type==RTM_NEWLINK) ++links; else ++done;
+        links=0;
+        for (struct nlmsghdr *item=&reply.align;dump_item(item,length,RTM_NEWLINK);item=NLMSG_NEXT(item,length)) {
+            if (link_families[i]==AF_INET6) assert(((struct ifinfomsg *)NLMSG_DATA(item))->ifi_family==AF_INET6);
+            ++links;
         }
-        assert(!length && links==4 && done==1);
+        assert(links==4);
     }
     h=request(&p,RTM_GETLINK,0);
     ((struct ifinfomsg *)NLMSG_DATA(h))->ifi_family=AF_INET;
@@ -1077,29 +1077,12 @@ void test_network_route(void) {
         struct ifaddrmsg *body=NLMSG_DATA(h);
         *body=(struct ifaddrmsg){.ifa_family=family ? AF_INET6 : AF_INET,.ifa_index=1};
         length=md_network_route(n,&user,h,h->nlmsg_len,91,MD_NETWORK_ROUTE_STRICT,NULL,reply.bytes,sizeof(reply),NULL);
-        unsigned addresses=0; done=0;
-        for (struct nlmsghdr *item=&reply.align;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-            if (item->nlmsg_type==RTM_NEWADDR) {
-                const struct ifaddrmsg *a=NLMSG_DATA(item);
-                assert(a->ifa_index==1 && a->ifa_family==body->ifa_family); ++addresses;
-            } else { assert(item->nlmsg_type==NLMSG_DONE && !*(int *)NLMSG_DATA(item)); ++done; }
+        unsigned addresses=0;
+        for (struct nlmsghdr *item=&reply.align;dump_item(item,length,RTM_NEWADDR);item=NLMSG_NEXT(item,length)) {
+            const struct ifaddrmsg *a=NLMSG_DATA(item);
+            assert(a->ifa_index==1 && a->ifa_family==body->ifa_family); ++addresses;
         }
-        assert(!length && addresses==1 && done==1);
-    }
-    for (unsigned strict=0;strict<2;++strict) {
-        h=request(&p,RTM_GETLINK,NLM_F_DUMP);
-        ((struct ifinfomsg *)NLMSG_DATA(h))->ifi_family=AF_INET6;
-        if (!strict) h->nlmsg_len=NLMSG_LENGTH(sizeof(struct rtgenmsg));
-        length=md_network_route(n,&user,h,h->nlmsg_len,91,strict ? MD_NETWORK_ROUTE_STRICT : 0,
-            NULL,reply.bytes,sizeof(reply),NULL);
-        assert(length>0); links=done=0;
-        for (struct nlmsghdr *item=&reply.align;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-            if (item->nlmsg_type==RTM_NEWLINK) {
-                assert(((struct ifinfomsg *)NLMSG_DATA(item))->ifi_family==AF_INET6);
-                ++links;
-            } else { assert(item->nlmsg_type==NLMSG_DONE && !*(int *)NLMSG_DATA(item)); ++done; }
-        }
-        assert(!length && links==4 && done==1);
+        assert(addresses==1);
     }
     h=request(&p,RTM_NEWLINK,NLM_F_CREATE|NLM_F_EXCL);
     ((struct ifinfomsg *)NLMSG_DATA(h))->ifi_family=AF_INET6;
@@ -1113,19 +1096,17 @@ void test_network_route(void) {
     af->rta_len=(char *)h+h->nlmsg_len-(char *)af;
     assert(!ack(n,&root,h,NULL));
     assert(md_network_interface_find(n,1,NULL)->ipv6.addr_gen_mode==1);
-    const unsigned queries[]={RTM_GETLINK,RTM_GETADDR,RTM_GETROUTE};
+    const struct { unsigned request,reply; } queries[]={
+        {RTM_GETLINK,RTM_NEWLINK},{RTM_GETADDR,RTM_NEWADDR},{RTM_GETROUTE,RTM_NEWROUTE}};
     const unsigned dump_flags[]={NLM_F_ROOT,NLM_F_MATCH,NLM_F_DUMP};
     for (unsigned q=0;q<3;++q) for (unsigned padding=1;padding<=4;padding*=4)
             for (unsigned flag=0;flag<3;++flag) {
-        h=request(&p,queries[q],dump_flags[flag]);
+        h=request(&p,queries[q].request,dump_flags[flag]);
         h->nlmsg_len=NLMSG_LENGTH(padding);
         length=md_network_route(n,&user,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),NULL);
         assert(length>0);
-        done=0;
         unsigned addresses=0;
-        for (struct nlmsghdr *item=(void *)reply.bytes;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-            assert(item->nlmsg_type!=NLMSG_ERROR && item->nlmsg_seq==71);
-            if (item->nlmsg_type==NLMSG_DONE) ++done;
+        for (struct nlmsghdr *item=&reply.align;dump_item(item,length,queries[q].reply);item=NLMSG_NEXT(item,length)) {
             if (item->nlmsg_type==RTM_NEWADDR) {
                 const struct ifaddrmsg *address=NLMSG_DATA(item);
                 int left=IFA_PAYLOAD(item),found=0;
@@ -1141,8 +1122,7 @@ void test_network_route(void) {
                 ++addresses;
             }
         }
-        assert(!length && done==1);
-        if (queries[q]==RTM_GETADDR) assert(addresses==5);
+        if (queries[q].request==RTM_GETADDR) assert(addresses==5);
     }
     h=request(&p,RTM_NEWLINK,NLM_F_CREATE|NLM_F_EXCL);
     info=attr(h,IFLA_LINKINFO,NULL,0);
@@ -1199,26 +1179,24 @@ void test_network_route(void) {
     h=request(&p,RTM_GETLINK,NLM_F_DUMP);
     ((struct ifinfomsg *)NLMSG_DATA(h))->ifi_family=AF_BRIDGE;
     length=md_network_route(n,&user,h,h->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),NULL);
-    assert(length>0); links=done=0;
-    for (struct nlmsghdr *item=&reply.align;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-        if (item->nlmsg_type==NLMSG_DONE) { ++done; continue; }
-        assert(item->nlmsg_type==RTM_NEWLINK);
+    links=0;
+    for (struct nlmsghdr *item=&reply.align;dump_item(item,length,RTM_NEWLINK);item=NLMSG_NEXT(item,length)) {
         const struct ifinfomsg *m=NLMSG_DATA(item);
         assert(m->ifi_family==AF_BRIDGE && (unsigned)m->ifi_index==generated_index);
         int left=IFLA_PAYLOAD(item), found=0;
         for (const struct rtattr *a=IFLA_RTA(m);RTA_OK(a,left);a=RTA_NEXT(a,left))
             if ((a->rta_type&NLA_TYPE_MASK)==IFLA_PROTINFO) {
                 const struct rtattr *mode=RTA_DATA(a);
-                assert(mode->rta_type==IFLA_BRPORT_MODE && RTA_PAYLOAD(mode)==1);
+                assert(RTA_OK(mode,RTA_PAYLOAD(a)) && mode->rta_type==IFLA_BRPORT_MODE && RTA_PAYLOAD(mode)==1);
                 assert(*(const unsigned char *)RTA_DATA(mode)==1); ++found;
                 int nested=RTA_PAYLOAD(a);
                 mode=RTA_NEXT(mode,nested);
                 assert(RTA_OK(mode,nested) && mode->rta_type==IFLA_BRPORT_ISOLATED && RTA_PAYLOAD(mode)==1);
                 assert(*(const unsigned char *)RTA_DATA(mode)==1);
             }
-        assert(found==1); ++links;
+        assert(!left && found==1); ++links;
     }
-    assert(!length && links==1 && done==1);
+    assert(links==1);
     h=request(&p,RTM_GETLINK,0);
     *(struct ifinfomsg *)NLMSG_DATA(h)=(struct ifinfomsg){.ifi_family=AF_BRIDGE,.ifi_index=1};
     assert(ack(n,&user,h,NULL)==-ENODEV);
@@ -1254,14 +1232,14 @@ void test_network_route(void) {
     length=md_network_route(child,&root,dump_header,dump_header->nlmsg_len,91,0,NULL,reply.bytes,sizeof(reply),NULL);
     assert(length>0);
     unsigned metrics=0;
-    for (struct nlmsghdr *item=(void *)reply.bytes;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-        if (item->nlmsg_type!=RTM_NEWROUTE) continue;
+    for (struct nlmsghdr *item=&reply.align;dump_item(item,length,RTM_NEWROUTE);item=NLMSG_NEXT(item,length)) {
         const struct rtmsg *body=NLMSG_DATA(item);
         int left=RTM_PAYLOAD(item);
         for (const struct rtattr *a=RTM_RTA(body);RTA_OK(a,left);a=RTA_NEXT(a,left))
             if (a->rta_type==RTA_PRIORITY) {
                 assert(RTA_PAYLOAD(a)==4 && !memcmp(RTA_DATA(a),&metric,4)); ++metrics;
             }
+        assert(!left);
     }
     assert(metrics==1);
     dump_header=request(&dump_packet,RTM_GETROUTE,NLM_F_DUMP);
@@ -1272,11 +1250,9 @@ void test_network_route(void) {
         NULL,reply.bytes,sizeof(reply),NULL);
     assert(length>0);
     unsigned legacy_routes=0;
-    for (struct nlmsghdr *item=&reply.align;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-        assert(item->nlmsg_type==RTM_NEWROUTE || item->nlmsg_type==NLMSG_DONE);
-        legacy_routes+=item->nlmsg_type==RTM_NEWROUTE;
-    }
-    assert(!length && legacy_routes>=2);
+    for (struct nlmsghdr *item=&reply.align;dump_item(item,length,RTM_NEWROUTE);item=NLMSG_NEXT(item,length))
+        ++legacy_routes;
+    assert(legacy_routes>=2);
     const unsigned protocols[]={RTPROT_UNSPEC,RTPROT_BOOT,RTPROT_KERNEL,RTPROT_RA,RTPROT_UNSPEC};
     const unsigned types[]={RTN_UNICAST,RTN_UNSPEC,RTN_UNICAST,RTN_UNICAST,RTN_LOCAL};
     const unsigned expected[]={2,1,1,0,0};
@@ -1288,16 +1264,13 @@ void test_network_route(void) {
             NULL,reply.bytes,sizeof(reply),NULL);
         assert(length>0);
         unsigned routes=0;
-        for (struct nlmsghdr *item=&reply.align;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-            assert(item->nlmsg_type==RTM_NEWROUTE || item->nlmsg_type==NLMSG_DONE);
-            if (item->nlmsg_type==RTM_NEWROUTE) {
-                const struct rtmsg *route=NLMSG_DATA(item);
-                assert(!selected->rtm_type || selected->rtm_type==route->rtm_type);
-                assert(!selected->rtm_protocol || selected->rtm_protocol==route->rtm_protocol);
-                ++routes;
-            }
+        for (struct nlmsghdr *item=&reply.align;dump_item(item,length,RTM_NEWROUTE);item=NLMSG_NEXT(item,length)) {
+            const struct rtmsg *route=NLMSG_DATA(item);
+            assert(!selected->rtm_type || selected->rtm_type==route->rtm_type);
+            assert(!selected->rtm_protocol || selected->rtm_protocol==route->rtm_protocol);
+            ++routes;
         }
-        assert(!length && routes==expected[filter]);
+        assert(routes==expected[filter]);
     }
     for (unsigned selection=0;selection<6;++selection) {
         dump_header=request(&dump_packet,RTM_GETROUTE,NLM_F_DUMP);
@@ -1313,14 +1286,11 @@ void test_network_route(void) {
             NULL,reply.bytes,sizeof(reply),NULL);
         assert(length>0);
         if (selection==2 || selection==4) {
-            assert(reply.align.nlmsg_type==NLMSG_ERROR);
-            assert(((struct nlmsgerr *)NLMSG_DATA(&reply.align))->error==(selection==2 ? -EINVAL : -EOPNOTSUPP));
+            assert(test_netlink_ack(&reply.align,length)->error==(selection==2 ? -EINVAL : -EOPNOTSUPP));
         } else {
             unsigned routes=0;
-            for (struct nlmsghdr *item=&reply.align;NLMSG_OK(item,length);item=NLMSG_NEXT(item,length)) {
-                assert(item->nlmsg_type==RTM_NEWROUTE || item->nlmsg_type==NLMSG_DONE);
-                routes+=item->nlmsg_type==RTM_NEWROUTE;
-            }
+            for (struct nlmsghdr *item=&reply.align;dump_item(item,length,RTM_NEWROUTE);item=NLMSG_NEXT(item,length))
+                ++routes;
             assert(selection==1 || selection==3 ? routes==0 : routes==2);
         }
     }
@@ -1463,15 +1433,21 @@ void test_network_route_lifetimes(void) {
     ((struct ifaddrmsg *)NLMSG_DATA(h))->ifa_prefixlen=80;
     assert(!ack(n,&root,h,NULL));
     unsigned added=0,removed=0,addresses=0;
-    unsigned char event[2048]; ssize_t bytes;
-    while ((bytes=recv(queue[1],event,sizeof(event),MSG_DONTWAIT))>0) {
-        assert(bytes>(ssize_t)(sizeof(struct md_network_packet)+sizeof(struct nlmsghdr)));
-        struct nlmsghdr header; memcpy(&header,event+sizeof(struct md_network_packet),sizeof(header));
-        added+=header.nlmsg_type==RTM_NEWROUTE; removed+=header.nlmsg_type==RTM_DELROUTE;
-        addresses+=header.nlmsg_type==RTM_NEWADDR;
-        assert(header.nlmsg_type!=RTM_DELADDR);
+    struct test_route_event event;
+    while (test_route_event_read(queue[1],&event)) {
+        unsigned type=event.message.header.nlmsg_type;
+        if (type==RTM_NEWADDR) {
+            const struct ifaddrmsg *m=test_route_event_body(&event,RTNLGRP_IPV6_IFADDR,type,sizeof(*m));
+            assert(m->ifa_family==AF_INET6 && m->ifa_index==index);
+            ++addresses;
+        } else {
+            assert(type==RTM_NEWROUTE || type==RTM_DELROUTE);
+            const struct rtmsg *m=test_route_event_body(&event,RTNLGRP_IPV6_ROUTE,type,sizeof(*m));
+            assert(m->rtm_family==AF_INET6);
+            if (type==RTM_NEWROUTE) ++added; else ++removed;
+        }
     }
-    assert(errno==EAGAIN && added==1 && removed==1 && addresses==1);
+    assert(added==1 && removed==1 && addresses==1);
     n->listeners=NULL; close(queue[0]); close(queue[1]);
     md_identity_release(&root); md_network_namespace_release(n);
     puts("PASS route configuration: nexthops, rollback, lifetimes, expiry, notification-before-ACK and lost ACK custody");

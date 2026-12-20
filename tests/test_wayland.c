@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -23,7 +24,7 @@ static struct wl_keyboard *keyboard;
 static struct xdg_wm_base *wm;
 static struct wl_surface *surface;
 static struct wl_buffer *buffer;
-static int configured, closed, framed, released, buttons, keys;
+static int configured, closed, framed, released, buttons, keys, keymap_read;
 enum { WIDTH = 640, HEIGHT = 400, BYTES = WIDTH * HEIGHT * 4 };
 
 static void release_buffer(void *data, struct wl_buffer *value) {
@@ -39,7 +40,8 @@ static const struct wl_callback_listener frame_listener = {.done = frame_done};
 static void configure_surface(void *data, struct xdg_surface *xdg, uint32_t serial) {
     (void)data; xdg_surface_ack_configure(xdg, serial);
     if (!configured++) {
-        wl_callback_add_listener(wl_surface_frame(surface), &frame_listener, NULL);
+        struct wl_callback *frame = wl_surface_frame(surface);
+        CHECK(frame && !wl_callback_add_listener(frame, &frame_listener, NULL));
         wl_surface_attach(surface, buffer, 0, 0);
         wl_surface_damage(surface, 0, 0, WIDTH, HEIGHT);
         wl_surface_commit(surface);
@@ -70,7 +72,9 @@ static void pointer_motion(void *data, struct wl_pointer *p, uint32_t time, wl_f
 static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
     (void)data; (void)p; (void)serial; (void)time;
     printf("EVENT pointer button %u %u\n", button, state);
-    if (button == 272) buttons |= state == WL_POINTER_BUTTON_STATE_PRESSED ? 1 : 2;
+    if (button != 272) return;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) buttons |= 1;
+    if (state == WL_POINTER_BUTTON_STATE_RELEASED && buttons) buttons |= 2;
 }
 static void pointer_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value) {
     (void)data; (void)p; (void)time; (void)axis; (void)value;
@@ -81,10 +85,15 @@ static const struct wl_pointer_listener pointer_listener = {
 };
 static void keymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size) {
     (void)data; (void)k;
-    CHECK(format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size > 0);
-    void *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0); CHECK(map != MAP_FAILED);
-    CHECK(!memcmp(map, "xkb_keymap", size < 10 ? size : 10));
-    munmap(map, size); close(fd); puts("EVENT server keymap FD readable");
+    const char prefix[] = "xkb_keymap";
+    CHECK(format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size >= sizeof(prefix));
+    struct stat st;
+    CHECK(!fstat(fd, &st) && (!S_ISREG(st.st_mode) || st.st_size >= size));
+    char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0); CHECK(map != MAP_FAILED);
+    CHECK(!memcmp(map, prefix, sizeof(prefix) - 1) && !map[size - 1]);
+    CHECK(!munmap(map, size) && !close(fd));
+    keymap_read = 1;
+    puts("EVENT server keymap FD readable");
 }
 static void key_enter(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys) {
     (void)data; (void)k; (void)serial; (void)s; (void)keys;
@@ -95,7 +104,9 @@ static void key_leave(void *data, struct wl_keyboard *k, uint32_t serial, struct
 static void key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t code, uint32_t state) {
     (void)data; (void)k; (void)serial; (void)time;
     printf("EVENT key %u %u\n", code, state);
-    if (code == 30) keys |= state == WL_KEYBOARD_KEY_STATE_PRESSED ? 1 : 2;
+    if (code != 30) return;
+    if (state == WL_KEYBOARD_KEY_STATE_PRESSED) keys |= 1;
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED && keys) keys |= 2;
 }
 static void modifiers(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group) {
     (void)data; (void)k; (void)serial; (void)dep; (void)lat; (void)lock; (void)group;
@@ -106,10 +117,12 @@ static const struct wl_keyboard_listener key_listener = {
 static void capabilities(void *data, struct wl_seat *s, uint32_t caps) {
     (void)data;
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !pointer) {
-        pointer = wl_seat_get_pointer(s); wl_pointer_add_listener(pointer, &pointer_listener, NULL);
+        pointer = wl_seat_get_pointer(s);
+        CHECK(pointer && !wl_pointer_add_listener(pointer, &pointer_listener, NULL));
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !keyboard) {
-        keyboard = wl_seat_get_keyboard(s); wl_keyboard_add_listener(keyboard, &key_listener, NULL);
+        keyboard = wl_seat_get_keyboard(s);
+        CHECK(keyboard && !wl_keyboard_add_listener(keyboard, &key_listener, NULL));
     }
 }
 static const struct wl_seat_listener seat_listener = {.capabilities = capabilities};
@@ -119,11 +132,11 @@ static void global(void *data, struct wl_registry *registry, uint32_t name, cons
     if (!strcmp(interface, "wl_shm")) shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
     if (!strcmp(interface, "xdg_wm_base")) {
         wm = wl_registry_bind(registry, name, &xdg_wm_base_interface, 1);
-        xdg_wm_base_add_listener(wm, &wm_listener, NULL);
+        CHECK(wm && !xdg_wm_base_add_listener(wm, &wm_listener, NULL));
     }
     if (!strcmp(interface, "wl_seat")) {
         seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
-        wl_seat_add_listener(seat, &seat_listener, NULL);
+        CHECK(seat && !wl_seat_add_listener(seat, &seat_listener, NULL));
     }
 }
 static void removed(void *data, struct wl_registry *registry, uint32_t name) { (void)data; (void)registry; (void)name; }
@@ -136,10 +149,10 @@ int main(int argc, char **argv) {
     display = wl_display_connect(NULL); CHECK(display);
     struct ucred peer; socklen_t size = sizeof(peer);
     CHECK(getsockopt(wl_display_get_fd(display), SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0);
-    CHECK(peer.uid != 0 && peer.uid != getuid());
+    CHECK(size == sizeof(peer) && peer.uid != 0 && peer.uid != getuid());
     printf("CONNECTED clientUid=%u peerUid=%u pid=%d\n", getuid(), peer.uid, getpid());
     struct wl_registry *registry = wl_display_get_registry(display);
-    wl_registry_add_listener(registry, &registry_listener, NULL);
+    CHECK(registry && !wl_registry_add_listener(registry, &registry_listener, NULL));
     /* EVENT_WAIT: registry and seat announcements; the invoking timeout cancels a silent server. */
     CHECK(wl_display_roundtrip(display) >= 0 && compositor && shm && wm);
     CHECK(wl_display_roundtrip(display) >= 0);
@@ -160,16 +173,18 @@ int main(int argc, char **argv) {
     if (n >= 0) { label[n] = 0; printf("BUFFER label=%s\n", label); }
     else printf("BUFFER label unavailable errno=%d\n", errno);
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, BYTES);
+    CHECK(pool);
     buffer = wl_shm_pool_create_buffer(pool, 0, WIDTH, HEIGHT, WIDTH * 4, WL_SHM_FORMAT_XRGB8888);
-    wl_buffer_add_listener(buffer, &buffer_listener, NULL);
+    CHECK(buffer && !wl_buffer_add_listener(buffer, &buffer_listener, NULL));
     wl_shm_pool_destroy(pool); close(fd);
     CHECK(wl_display_roundtrip(display) >= 0);
     puts("EVENT SHM creation roundtrip completed");
     surface = wl_compositor_create_surface(compositor);
+    CHECK(surface);
     struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(wm, surface);
-    xdg_surface_add_listener(xdg, &surface_listener, NULL);
+    CHECK(xdg && !xdg_surface_add_listener(xdg, &surface_listener, NULL));
     struct xdg_toplevel *top = xdg_surface_get_toplevel(xdg);
-    xdg_toplevel_add_listener(top, &top_listener, NULL);
+    CHECK(top && !xdg_toplevel_add_listener(top, &top_listener, NULL));
     xdg_toplevel_set_title(top, argv[1]);
     xdg_toplevel_set_app_id(top, "org.shroot.RuntimeFixture");
     xdg_toplevel_set_min_size(top, WIDTH, HEIGHT);
@@ -177,7 +192,7 @@ int main(int argc, char **argv) {
     wl_surface_commit(surface);
     /* EVENT_WAIT: configure/frame/input/close; caller bounds the complete fixture, not a settling delay. */
     while (!closed) CHECK(wl_display_dispatch(display) >= 0);
-    CHECK(configured && framed && buttons == 3 && keys == 3);
+    CHECK(configured && framed && keymap_read && buttons == 3 && keys == 3);
     printf("PASS Wayland guest: protocol close, configured=%d frames=%d releases=%d\n", configured, framed, released);
     xdg_toplevel_destroy(top); xdg_surface_destroy(xdg); wl_surface_destroy(surface);
     wl_buffer_destroy(buffer); munmap(pixels, BYTES);

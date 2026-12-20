@@ -404,6 +404,11 @@ static int loan_close_denied(long number,long result) {
     return number==SYS_close && (result==-EPERM || result==-EACCES || result==-ENOSYS);
 }
 
+static struct md_task_call_arguments loan_close_call(int number,long nr) {
+    return (struct md_task_call_arguments){.number=nr,.flags=MD_TASK_CALL_TRACED,
+        .value={(unsigned long)number,nr==SYS_close_range ? (unsigned long)number : 0}};
+}
+
 static struct md_fd_mutation loan_close_mutation(const struct task_action *owner) {
     return (struct md_fd_mutation){.nr=owner->native.arguments.number,
         .args={owner->native.arguments.value[0],owner->native.arguments.value[1],owner->native.arguments.value[2]}};
@@ -443,11 +448,9 @@ static void loan_entry_complete(struct thread *t,long result) {
     owner->resident=0;
     if (t->entry.effect_cancelled) { loan_start(owner); return; }
     if (loan_close_denied(owner->native.arguments.number,result)) {
-        owner->native.arguments=(struct md_task_call_arguments){.number=SYS_close_range,
-            .value={(unsigned long)owner->number,(unsigned long)owner->number,0}};
-        uint64_t args[6]={owner->number,owner->number,0};
+        owner->native.arguments=loan_close_call(owner->number,SYS_close_range);
         owner->resident=1;
-        entry_effect(t,SYS_close_range,args,loan_entry_complete); return;
+        entry_task_effect(t,&owner->native.arguments,loan_entry_complete); return;
     }
     result=loan_close_finish(owner,result);
     if (result<0) { loan_failed(owner,result,"resident close"); return; }
@@ -799,7 +802,7 @@ static void task_action_call_start(struct task_action *owner) {
     int direct=owner->capture ? export_prepare(owner,&args) : 0;
     if (direct<0) { task_action_call_complete(direct,0); return; }
     if (owner->loan || direct) {
-        if (owner->loan) args=(struct md_task_call_arguments){.number=SYS_close,.value={(unsigned long)owner->number}};
+        if (owner->loan) args=loan_close_call(owner->number,SYS_close);
         int error=direct ? task_observe_exit(actor) : 0;
         if (!error) error=md_task_call_begin(&owner->native,native_trace,actor->pid,boundary,
             &saved,abi.task_call,abi.task_return,&args);
@@ -1316,11 +1319,9 @@ static void loan_start(struct task_action *owner) {
     if (!owner->verify_loan && t && t->pid && !t->kernel_stopped && !t->listening && !t->terminal_stop && !t->resume_lost
             && t->resources.files==owner->loan_table
             && t->entry.control && !t->entry.effect && !t->entry.stop.resume && task_continuation_available(t)) {
-        owner->native.arguments=(struct md_task_call_arguments){.number=SYS_close,
-            .value={(unsigned long)owner->number}};
-        uint64_t args[6]={owner->number};
+        owner->native.arguments=loan_close_call(owner->number,SYS_close);
         owner->resident=1;
-        entry_effect(t,SYS_close,args,loan_entry_complete); return;
+        entry_task_effect(t,&owner->native.arguments,loan_entry_complete); return;
     }
     struct thread *candidate=NULL;
     int alive=0,stopped=0;
@@ -1531,6 +1532,11 @@ int task_action_event(pid_t pid,int status,const struct rusage *usage) {
     if ((helper || (call && call->stage))
             && (!WIFSTOPPED(status) || event==PTRACE_EVENT_EXIT || event==PTRACE_EVENT_EXEC)) {
         int remote=owner->remote;
+        /* Fatal delivery can withdraw a close even after TRACE resumed.
+         * Neither close operation returns a positive FD. Zero, however,
+         * is indistinguishable from success: retain the uncertain slot. */
+        if (owner->loan && owner->number>0 && md_task_call_exit_input(call,status))
+            call->effect=MD_EFFECT_UNSTARTED;
         if (remote) {
             /* A terminal event replaces the borrowed synthetic stop. Revoke
              * its resume before releasing the action; the barrier retains the
@@ -1585,8 +1591,7 @@ int task_action_event(pid_t pid,int status,const struct rusage *usage) {
         t->kernel_stopped=1;
         if (owner->capture) { export_returned(owner); return 1; }
         if (owner->loan && loan_close_denied(call->arguments.number,call->result)) {
-            struct md_task_call_arguments args={.number=SYS_close_range,
-                .value={(unsigned long)owner->number,(unsigned long)owner->number,0}};
+            struct md_task_call_arguments args=loan_close_call(owner->number,SYS_close_range);
             result=md_task_call_again(call,&args);
             if (result) { CHECK(result==-ESRCH); t->resume_lost=1; }
             else t->kernel_stopped=0;

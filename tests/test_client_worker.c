@@ -15,6 +15,9 @@ static void message(unsigned phase, int error) {
     assert(send(SHROOT_CLIENT_FD, &value, sizeof(value), MSG_NOSIGNAL) == sizeof(value));
 }
 int main(int argc, char **argv) {
+    if (argc==3 && !strcmp(argv[2],"--probe")) {
+        puts(argv[1]); puts(argv[2]); return 42;
+    }
     assert(argc >= 3 && !strcmp(argv[1], SHROOT_CLIENT_OPTION));
     assert(argc >= 4);
     int owners = atoi(argv[2]);

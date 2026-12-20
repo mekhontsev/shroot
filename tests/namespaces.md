@@ -176,6 +176,11 @@ needs Python and util-linux, not host BPF permission or a compiler.
 
 ### Networking
 
+The namespace suite exercises classic socket filters on a guest netlink
+socket, including truncated replies, replacement through aliases, rejected
+updates and locking. `test_netlink_filter.py BUILD STORE` runs the same C
+fixture in a prepared store without a guest interpreter.
+
 `test_network_sysctl.py BUILD STORE` checks namespace-owned IPv4 parameters,
 bounded parsing, coordinated port ranges, namespace isolation and writer
 authority. It includes retained FDs across unshare, shared dup offsets, positional

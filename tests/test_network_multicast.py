@@ -80,10 +80,13 @@ def peer(family):
 
 def guest():
     namespace = 'md-multicast-' + str(os.getpid())
-    command('ip', 'netns', 'add', namespace)
-    try:
+    with contextlib.ExitStack() as topology:
+        command('ip', 'netns', 'add', namespace)
+        topology.callback(command, 'ip', 'netns', 'del', namespace)
         command('ip', 'link', 'add', 'md-mc-br', 'type', 'bridge')
+        topology.callback(command, 'ip', 'link', 'del', 'md-mc-br')
         command('ip', 'link', 'add', 'md-mc-port', 'type', 'veth', 'peer', 'name', 'md-mc-peer')
+        topology.callback(command, 'ip', 'link', 'del', 'md-mc-port')
         command('ip', 'link', 'set', 'md-mc-peer', 'netns', namespace)
         command('ip', 'link', 'set', 'md-mc-port', 'master', 'md-mc-br')
         command('ip', 'addr', 'add', '10.204.0.1/24', 'dev', 'md-mc-br')
@@ -121,7 +124,7 @@ def guest():
                             for input_rule in (False, True):
                                 prefix = ['ip', 'netns', 'exec', namespace] if input_rule else []
                                 hook = 'input' if input_rule else 'output'
-                                command(*prefix, 'nft', 'add', 'table', 'inet', 'md_multicast')
+                                command(*prefix, 'nft', 'create', 'table', 'inet', 'md_multicast')
                                 try:
                                     command(*prefix, 'nft', 'add', 'chain', 'inet', 'md_multicast', 'filter',
                                             '{ type filter hook ' + hook + ' priority 0; policy accept; }')
@@ -156,10 +159,6 @@ def guest():
                     child.communicate(timeout=5)
             print(f'PASS IPv{4 if family == socket.AF_INET else 6}: namespace bridge multicast, '
                   'fanout, leave/loop, packet info, per-message hops and unicast reply', flush=True)
-    finally:
-        for link in ('md-mc-port', 'md-mc-br'):
-            command('ip', 'link', 'del', link)
-        command('ip', 'netns', 'del', namespace)
 
 
 def main():

@@ -73,8 +73,25 @@ class LocalCommands(unittest.TestCase):
             server.completed()
         finally:
             server.close()
+        server.close()
         self.assertEqual(evidence, {'completed': 7, 'processes': [{'completed': 7, 'unknown': 0}]})
-        self.assertEqual(suite.report['servers'][0]['log'], record + '\n')
+        receipt, = suite.report['servers']
+        self.assertEqual(receipt['log'], record + '\n')
+        self.assertFalse(Path(server.executor.root).exists())
+        self.assertTrue(Path(self.executor.root).is_dir())
+
+    def test_server_start_failure_releases_its_directory(self):
+        suite = Suite.__new__(Suite)
+        suite.executor = self.executor
+        suite.kernel_profile = KernelProfile('native')
+        child = self.executor.fork()
+        self.addCleanup(child.close)
+        with mock.patch.object(self.executor, 'fork', return_value=child), \
+                mock.patch.object(threading.Thread, 'start', side_effect=RuntimeError('cannot start')), \
+                self.assertRaisesRegex(RuntimeError, 'cannot start'):
+            Server(suite, ['true'])
+        self.assertFalse(Path(child.root).exists())
+        self.assertEqual(self.executor.execute('printf usable')['output'], 'usable')
 
     def test_fixture_labels_identify_at_most_one_launch(self):
         suite = Suite.__new__(Suite)
@@ -118,15 +135,16 @@ class LocalCommands(unittest.TestCase):
         def command(argv, **kwargs):
             self.assertEqual(argv[:len(prefix) + 1], prefix + ['--'])
             tool, *paths = argv[len(prefix) + 1:]
-            self.assertIn(tool, ('/bin/mkdir', '/bin/rmdir', '/bin/rm', '/bin/sh'))
+            self.assertEqual(tool, '/bin/sh')
+            self.assertIn('/nix/var/nix/profiles/system/sw/bin', paths[1])
             result = self.executor.execute(shlex.join([Path(tool).name, *paths]))
             if result['exitCode']:
-                raise RuntimeError(tool)
+                raise RuntimeError(paths[3])
 
         suite.command = command
         root = Path(self.executor.root)
         (root / 'existing').mkdir()
-        with self.assertRaisesRegex(RuntimeError, '/bin/mkdir'):
+        with self.assertRaisesRegex(RuntimeError, 'mkdir'):
             with suite.guest_directories(prefix, 'owned', 'existing'):
                 self.fail('accepted an existing directory')
         self.assertTrue((root / 'existing').is_dir())
@@ -134,11 +152,12 @@ class LocalCommands(unittest.TestCase):
         with suite.guest_directories(prefix, 'outer', 'outer/inner'):
             self.assertTrue((root / 'outer/inner').is_dir())
         self.assertFalse((root / 'outer').exists())
-        with suite.guest_directories(prefix, 'using path', search_path=True):
-            self.assertTrue((root / 'using path').is_dir())
-        self.assertFalse((root / 'using path').exists())
+        unusual = "-dir with spaces ' $(exit 4)"
+        with suite.guest_directories(prefix, unusual):
+            self.assertTrue((root / unusual).is_dir())
+        self.assertFalse((root / unusual).exists())
         (root / 'existing/retain').touch()
-        with self.assertRaisesRegex(RuntimeError, '/bin/mkdir'):
+        with self.assertRaisesRegex(RuntimeError, 'mkdir'):
             with suite.guest_directories(prefix, 'existing', recursive=True):
                 self.fail('accepted a pre-existing tree')
         self.assertTrue((root / 'existing/retain').exists())
@@ -151,10 +170,10 @@ class LocalCommands(unittest.TestCase):
             with suite.guest_directories(prefix, 'busy'):
                 (root / 'busy/content').touch()
                 raise ValueError('workload')
-        self.assertIn('/bin/rmdir', error.exception.__notes__[0])
+        self.assertIn('rmdir', error.exception.__notes__[0])
         self.assertFalse(suite.report['passed'])
         self.assertTrue((root / 'busy/content').exists())
-        with self.assertRaisesRegex(RuntimeError, '/bin/rmdir'):
+        with self.assertRaisesRegex(RuntimeError, 'rmdir'):
             with suite.guest_directories(prefix, 'nonempty'):
                 (root / 'nonempty/content').touch()
 

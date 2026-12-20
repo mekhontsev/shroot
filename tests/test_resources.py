@@ -907,7 +907,7 @@ def main():
             for mode in ("0", "1", "post-0", "post-1"):
                 filtered = int(mode[-1])
                 check("native wait control " + mode, executable("wait_guest") + " "
-                      + mode, "PASS native wait fast paths")
+                      + mode + " --native-control", "PASS native wait fast paths")
                 # Only the native control may lack epoll_pwait2. The guest
                 # must complete every iteration, including under guest policy.
                 value = check("guest wait fast paths " + mode, guest_run

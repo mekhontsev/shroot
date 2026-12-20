@@ -4,8 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
-import subprocess
-import sys
+from browser_receipt import run_browser
 import uuid
 
 
@@ -30,24 +29,16 @@ def main():
                "PASS stock Chromium renderer filter and nonempty Mojo startup", 0) for index in range(3)]
     try:
         for name, program, marker, expected_exit in cases:
-            command = [sys.executable, str(Path(__file__).with_name("run.py")),
-                       "--build", str(args.build), "--store", args.store,
-                       "--deadline-seconds", "60", "--quiet",
+            command = ["--build", str(args.build), "--store", args.store,
+                       "--deadline-seconds", "60", "--quiet", "--user", "2000:2000",
                        "--scope", "zygote-ipc-only" if name.startswith("zygote-") else "application",
                        "--expect-output", marker, "--", *program]
-            # EVENT_WAIT: runner completion with its exact owned-tree deadline.
-            result = subprocess.run(command, text=True, capture_output=True)
-            print(result.stdout, end="", flush=True)
-            print(result.stderr, end="", file=sys.stderr, flush=True)
-            paths = re.findall(r"^Report: (.+)$", result.stdout, re.MULTILINE)
-            assert len(paths) == 1, "missing exact report"
-            run = json.loads(Path(paths[0]).read_text())
-            entry = {"case": name, "report": paths[0], "expectedExitCode": expected_exit, "verified": False}
+            returncode, path, run, output = run_browser(command)
+            entry = {"case": name, "report": path, "expectedExitCode": expected_exit, "verified": False}
             report["runs"].append(entry)
-            assert result.returncode == expected_exit == run["exitCode"] and run["consoleClosed"], entry
+            assert returncode == expected_exit == run["exitCode"] and run["consoleClosed"], entry
             assert run["workloadCompleted"] == (expected_exit == 0), entry
             assert run["expectedOutput"]["found"], entry
-            output = run["commands"][-1]["output"]
             assert "PROBE FAIL" not in output and "fstatFailures=0" in output
             if name == "job-control":
                 stops, wakes = map(int, re.search(r"PROBE job-control stops=(\d+) wakes=(\d+)", output).groups())

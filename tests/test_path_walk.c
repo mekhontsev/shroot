@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "test_format.h"
+#include "test_fd_flags.h"
 #include "fs_mount_internal.h"
 #include "inode_internal.h"
 #include <assert.h>
@@ -48,7 +49,8 @@ static void directory_opens(struct md_filesystem *fs,const char *target) {
     r=request(fs,MD_FS_OPEN,path,O_PATH|O_DIRECTORY|O_NOFOLLOW,0,RESOLVE_IN_ROOT,NULL,0);
     if (r.error) fprintf(stderr,"O_PATH %s: %d, leaf lookups=%u\n",path,r.error,leaf_lookups);
     assert(!r.error && r.fd>=0);
-    assert((fcntl(r.fd,F_GETFL)&(O_PATH|O_DIRECTORY|O_NOFOLLOW))==(O_PATH|O_DIRECTORY|O_NOFOLLOW));
+    const int expected=O_PATH|O_DIRECTORY|O_NOFOLLOW;
+    assert((md_test_status_flags(r.fd)&expected)==expected);
     close(r.fd);
     r=request(fs,MD_FS_OPEN,path,O_RDONLY|O_DIRECTORY,0,RESOLVE_IN_ROOT,NULL,0);
     assert(r.error==-EACCES && r.fd<0);

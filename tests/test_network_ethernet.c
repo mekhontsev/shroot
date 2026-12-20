@@ -5,6 +5,7 @@
 #include "network_profile.h"
 #include "network_route.h"
 #include "test_network_fixture.h"
+#include "test_netlink_reply.h"
 #include "guest_identity.h"
 #include <assert.h>
 #include <errno.h>
@@ -36,9 +37,8 @@ static int isolated(struct md_network_namespace *n,const struct md_identity *id,
     *a=(struct rtattr){.rta_type=IFLA_BRPORT_ISOLATED,.rta_len=RTA_LENGTH(1)};
     *(unsigned char *)RTA_DATA(a)=value;
     h->nlmsg_len+=RTA_ALIGN(nest->rta_len);
-    assert(md_network_route(n,id,h,h->nlmsg_len,1,0,NULL,reply.bytes,sizeof(reply),NULL)>0);
-    assert(reply.alignment.nlmsg_type==NLMSG_ERROR);
-    return ((struct nlmsgerr *)NLMSG_DATA(&reply.alignment))->error;
+    long length=md_network_route(n,id,h,h->nlmsg_len,1,0,NULL,reply.bytes,sizeof(reply),NULL);
+    return test_netlink_ack(&reply.alignment,length)->error;
 }
 static void isolated_bridge(void) {
     struct md_network_namespace *host=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);

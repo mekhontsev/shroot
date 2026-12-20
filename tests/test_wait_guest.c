@@ -129,8 +129,24 @@ static void sandbox(void) {
     assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
     assert(syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program)<0 && errno==EPERM);
 }
+static int native_pwait2(void) {
+    /* Only the native control may lack this ABI. Isolate the invalid-FD
+     * probe because Android can deliver SIGSYS instead of ENOSYS. */
+    pid_t pid=fork(); assert(pid>=0);
+    if (!pid) {
+        struct epoll_event event;
+        long result=syscall(SYS_epoll_pwait2,-1,&event,1,NULL,NULL,8);
+        assert(result==-1 && (errno==EBADF || errno==ENOSYS));
+        _exit(errno==ENOSYS);
+    }
+    /* EVENT_WAIT: the fixture watchdog bounds this exact probe's exit. */
+    int status; assert(waitpid(pid,&status,0)==pid);
+    if (WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS) return SIGSYS;
+    assert(WIFEXITED(status) && WEXITSTATUS(status)<=1);
+    return WEXITSTATUS(status) ? ENOSYS : 0;
+}
 int main(int argc,char **argv) {
-    assert(argc==2);
+    assert(argc==2 || (argc==3 && !strcmp(argv[2],"--native-control")));
     if (!strcmp(argv[1],"custody")) { epoll_custody(1); return 0; }
     int post=!strncmp(argv[1],"post-",5);
     const char *mode=argv[1]+(post ? 5 : 0);
@@ -142,7 +158,7 @@ int main(int argc,char **argv) {
     assert(!epoll_ctl(ep,EPOLL_CTL_ADD,fd,&event));
     if (filtered) sandbox();
     epoll_custody(post);
-    int pwait2=1;
+    int unavailable=argc==3 ? native_pwait2() : 0;
     struct timespec start,end; assert(!clock_gettime(CLOCK_MONOTONIC,&start));
     for (unsigned i=0;i<10000;++i) {
         struct pollfd p={fd,POLLIN,0};
@@ -150,13 +166,9 @@ int main(int argc,char **argv) {
         assert(syscall(SYS_ppoll,&p,1,&zero,NULL,8)==1 && p.revents==POLLIN);
         assert(syscall(SYS_epoll_pwait,ep,&out,1,0,NULL,8)==1);
         assert(out.events==EPOLLIN && out.data.u64==event.data.u64);
-        if (pwait2) {
+        if (!unavailable) {
             long result=syscall(SYS_epoll_pwait2,ep,&out,1,&zero,NULL,8);
-            if (!i && result==-1 && errno==ENOSYS) {
-                pwait2=0;
-            } else {
-                assert(result==1 && out.events==EPOLLIN && out.data.u64==event.data.u64);
-            }
+            assert(result==1 && out.events==EPOLLIN && out.data.u64==event.data.u64);
         }
         fd_set read; FD_ZERO(&read); FD_SET(fd,&read);
         assert(syscall(SYS_pselect6,fd+1,&read,NULL,NULL,&zero,NULL)==1 && FD_ISSET(fd,&read));
@@ -166,6 +178,6 @@ int main(int argc,char **argv) {
     close(fd); close(ep);
     uint64_t ns=(end.tv_sec-start.tv_sec)*UINT64_C(1000000000)+end.tv_nsec-start.tv_nsec;
     printf("PASS native wait fast paths filtered=%d iterations=10000 epoll_pwait2=%s elapsedNs=%llu\n",
-           filtered,pwait2 ? "ready" : "ENOSYS",(unsigned long long)ns);
+           filtered,!unavailable ? "ready" : unavailable==SIGSYS ? "SIGSYS" : "ENOSYS",(unsigned long long)ns);
     return 0;
 }

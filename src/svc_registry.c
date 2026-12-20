@@ -17,6 +17,16 @@ int md_svc_registry_read(pid_t pid,uintptr_t at,void *data,size_t size) {
     if (size>UINTPTR_MAX-at) return -EFAULT;
     struct iovec local={data,size},remote={(void *)at,size};
     if (process_vm_readv(pid,&local,1,&remote,1,0)==(ssize_t)size) return 0;
+    return md_svc_registry_peek(pid,-1,at,data,size);
+}
+int md_svc_registry_peek(pid_t pid,int memory_fd,uintptr_t at,void *data,size_t size) {
+    if (size>UINTPTR_MAX-at) return -EFAULT;
+    if (memory_fd>=0) {
+        ssize_t n;
+        do n=pread(memory_fd,data,size,(off_t)at); while (n<0 && errno==EINTR);
+        if (n==(ssize_t)size) return 0;
+        if (!n) return -ESRCH;
+    }
     for (size_t i=0;i<size;) {
         uintptr_t aligned=(at+i)&~(uintptr_t)7;
         size_t skip=(at+i)-aligned,bytes=8-skip;
@@ -212,8 +222,8 @@ struct md_svc_site *md_svc_registry_direct_at(struct md_svc_registry *r,pid_t pi
     if (sp>r->frames && sp<=r->frames+MD_SVC_POOL_SIZE) {
         uintptr_t frame=(sp-1)&~(uintptr_t)(MD_SVC_SLOT_SIZE-1);
         uint64_t busy;
-        if (md_svc_registry_read(pid,frame,&busy,8) || !busy
-                || md_svc_registry_read(pid,frame+MD_SVC_OWNER_OFFSET,&owner,8)) owner=0;
+        if (md_svc_registry_peek(pid,-1,frame,&busy,8) || !busy
+                || md_svc_registry_peek(pid,-1,frame+MD_SVC_OWNER_OFFSET,&owner,8)) owner=0;
     }
     for (unsigned i=0;i<r->count;++i) {
         struct md_svc_site *s=&r->sites[i];

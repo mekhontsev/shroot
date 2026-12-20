@@ -1,6 +1,7 @@
 """Shared command transport preserves executor selection and test evidence."""
 from concurrent.futures import ThreadPoolExecutor
 import io
+import json
 from pathlib import Path
 import shlex
 import subprocess
@@ -25,6 +26,9 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
     from test_ipc_credentials_runtime import custody_cases
     from browser import run as browser_run
     import test_native_reads_runtime
+    import resource_fixture
+    import test_netlink_filter
+    import test_network_multicast
     import test_resources
     from list_unittests import cases as unittest_cases
     import test_nested_runtime
@@ -32,9 +36,78 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
     import test_client_runtime
     import test_library
     import test_oci
+    import test_service_runtime
 
 
 class GuestFixtureTest(unittest.TestCase):
+    def test_service_mountpoints_are_owned_and_released_on_every_exit(self):
+        for failure in (None, 'second-mount', 'workload'):
+            suite = Mock(base='/scratch', report={'passed': False})
+            owned, removed = [], []
+            suite.guest.side_effect = lambda store, *args: [store, *args]
+            suite.guest_directories = Suite.guest_directories.__get__(suite, Suite)
+
+            def command(argv, **kwargs):
+                if 'mkdir' in argv and '--' in argv:
+                    if failure == 'second-mount' and argv[0] == '/second':
+                        raise RuntimeError('fixture failure')
+                    self.assertNotIn(argv[0], owned)
+                    owned.append(argv[0])
+                elif 'rmdir' in argv and '--' in argv:
+                    owned.remove(argv[0])
+                    removed.append(argv[0])
+                elif argv[-1] == 'all' and failure == 'workload':
+                    raise RuntimeError('fixture failure')
+                return ''
+
+            suite.command.side_effect = command
+            with self.subTest(failure=failure), patch.object(test_service_runtime, 'Suite', return_value=suite), \
+                    patch.object(sys, 'argv', ['services', 'build', '/first', '/second', '--base']):
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError, 'fixture failure'):
+                        test_service_runtime.main()
+                else:
+                    test_service_runtime.main()
+            self.assertEqual([], owned)
+            self.assertEqual(['/first'] if failure == 'second-mount' else ['/second', '/first'], removed)
+            self.assertEqual(suite.report['passed'], failure is None)
+            suite.finish_scratch.assert_called_once()
+
+    def test_proot_control_uses_staged_programs_and_actual_executor_identity(self):
+        from test_cooperative_libc import proot_fixture
+        suite = Mock(base='/scratch', report={})
+        suite.executor.uid = 10876
+        suite.executor.native_path.side_effect = lambda path: '/exec/' + Path(path).name
+        suite.stage_binary.side_effect = lambda source, target: source.name
+        suite.command.return_value = 'fixture version'
+        argv = proot_fixture.stage(suite, Path('/source'))
+        self.assertEqual('/exec/proot', argv[-1])
+        self.assertIn('PROOT_LOADER=/exec/loader', argv)
+        self.assertIn('PROOT_LOADER_32=/exec/loader32', argv)
+        self.assertEqual(10876, suite.report['proot']['uid'])
+        self.assertEqual({name: Path(name).name for name in proot_fixture.ASSETS}, suite.report['proot']['hashes'])
+        self.assertEqual(len(proot_fixture.ASSETS), suite.stage_binary.call_count)
+
+    def test_partial_multicast_topology_releases_only_acquired_objects(self):
+        namespace = 'md-multicast-42'
+        for fail, owned in (
+                (('link', 'add', 'md-mc-br'), [namespace]),
+                (('link', 'add', 'md-mc-port'), ['md-mc-br', namespace]),
+                (('link', 'set', 'md-mc-peer'), ['md-mc-port', 'md-mc-br', namespace])):
+            removed = []
+
+            def command(ip, kind, op, name, *rest):
+                if (kind, op, name) == fail:
+                    raise RuntimeError('setup refused')
+                if op == 'del':
+                    removed.append(name)
+
+            with self.subTest(fail=fail), patch.object(test_network_multicast.os, 'getpid', return_value=42), \
+                    patch.object(test_network_multicast, 'command', command):
+                with self.assertRaisesRegex(RuntimeError, 'setup refused'):
+                    test_network_multicast.guest()
+                self.assertEqual(removed, owned)
+
     def test_disabled_python_checks_fail_before_qualification(self):
         for check in ('from audit_bundle import verify_checksum',
                       'from fixture_executor import FixtureExecutor; FixtureExecutor.connect(None, "local")'):
@@ -363,6 +436,38 @@ class GuestFixtureTest(unittest.TestCase):
         suite.runner, suite.image = '/run', '/image'
         return suite
 
+    def test_resource_probe_only_credits_its_own_receipt(self):
+        for marker, completed, failure in (
+                (True, 0, 'No completed lazy'), (False, 1, 'Missing guest completion'), (True, 1, None)):
+            suite = self.suite('local')
+            suite.base = '/fixture'
+            suite.report.update(id='probe', cases=[], passed=False, machineEntry=dict(completed=0, processes=[]))
+            suite.guest = Mock(return_value=['/run', 'store'])
+            suite.stage_binary = Mock(return_value='digest')
+            suite.finish = Mock()
+
+            def command(argv, **kwargs):
+                probe = '--bind-ro-create' in argv
+                count = completed if probe else 10
+                suite.record_entry('SVC_RUNTIME_STATS {"completed":%d}' % count)
+                return 'PASS netlink BPF: done' if marker or not probe else ''
+
+            suite.command = Mock(side_effect=command)
+            with self.subTest(marker=marker, completed=completed), \
+                    patch.object(resource_fixture, 'Suite', return_value=suite), \
+                    patch.object(sys, 'argv', ['probe', 'build', 'store', '--machine-entry', '--executor', 'local']):
+                if failure:
+                    with self.assertRaisesRegex(AssertionError, failure):
+                        test_netlink_filter.main()
+                else:
+                    test_netlink_filter.main()
+                    self.assertEqual(suite.report['cases'][0]['lazyCompleted'], 1)
+                self.assertEqual(suite.report['passed'], failure is None)
+                self.assertEqual(suite.report['cases'][0]['passed'], failure is None)
+                self.assertEqual(suite.command.call_args.args[0][-4:], ['rm', '-rf', '--',
+                                                                        '/tmp/md-netlink-filter-probe'])
+                suite.finish.assert_called_once()
+
     def test_observe_uses_the_selected_executor(self):
         for mode in ('app', 'shell'):
             with self.subTest(mode=mode):
@@ -387,12 +492,68 @@ class GuestFixtureTest(unittest.TestCase):
         self.assertEqual(['timeout', '16', '$TEST_SHELL', '-c'], command[:-1])
         self.assertEqual(argv, shlex.split(command[-1]))
 
+    def server_suite(self, mode):
+        suite = self.suite(mode)
+        suite.report.update(servers=[], passed=True)
+        suite.executor.root = '/fixture/parent'
+        child = suite.executor.fork.return_value
+        child.mode, child.root = mode, '/fixture/server 1'
+        child.shell, child.command_shell = suite.executor.shell, suite.executor.command_shell
+        child.execute.return_value = dict(exitCode=0, output='')
+        return suite, child
+
+    def test_server_releases_only_its_fork_after_completion_or_start_failure(self):
+        for mode in ('shell', 'app'):
+            for start in (True, False):
+                with self.subTest(mode=mode, start=start):
+                    suite, child = self.server_suite(mode)
+                    if start:
+                        server = Server(suite, ['/server'])
+                        server.completed()
+                        server.close()
+                        server.close()
+                    else:
+                        with patch.object(threading.Thread, 'start', side_effect=RuntimeError('cannot start')), \
+                                self.assertRaisesRegex(RuntimeError, 'cannot start'):
+                            Server(suite, ['/server'])
+                    child.close.assert_called_once()
+                    suite.executor.close.assert_not_called()
+                    suite.executor.execute.assert_called_once()
+                    command = shlex.split(suite.executor.execute.call_args.args[0])
+                    self.assertEqual(shlex.split(command[-1]), ['rmdir', '--', child.root])
+
+    def test_server_cleanup_failure_invalidates_the_receipt(self):
+        for mode in ('shell', 'app'):
+            with self.subTest(mode=mode):
+                suite, child = self.server_suite(mode)
+                suite.executor.execute.return_value = dict(exitCode=1, output='still in use')
+                server = Server(suite, ['/server'])
+                server.completed()
+                with self.assertRaisesRegex(AssertionError, 'still in use'):
+                    server.close()
+                child.close.assert_called_once()
+                self.assertFalse(suite.report['passed'])
+                record, = suite.report['servers']
+                self.assertEqual(record['result']['exitCode'], 0)
+                self.assertIn('still in use', record['cleanupFailure'])
+
+    def test_server_cleanup_rejects_the_parent_workspace(self):
+        suite, child = self.server_suite('shell')
+        child.root = suite.executor.root
+        server = Server(suite, ['/server'])
+        server.completed()
+        with self.assertRaisesRegex(ValueError, 'not independent'):
+            server.close()
+        suite.executor.execute.assert_not_called()
+        self.assertFalse(suite.report['passed'])
+
     def test_browser_store_dispatch_precedes_optional_flags(self):
         with tempfile.TemporaryDirectory() as output:
             executor = self.suite().executor
             executor.root, executor.state, executor.uid = '/fixture', {}, 2000
             executor.closed, executor.evidence = True, {}
-            executor.download.side_effect = lambda source, target: target.write_text('done')
+            executor.download.side_effect = lambda source, target: target.write_text(
+                'done\nSVC_RUNTIME_STATS {"completed":1,"unknown":0}\n')
             argv = ['run.py', '--installed', '--executor', 'shell', '--build', output,
                     '--store', '/store dir', '--machine-entry', '--expect-output', 'done',
                     '--', '/bin/browser', "a'b"]
@@ -406,6 +567,85 @@ class GuestFixtureTest(unittest.TestCase):
             self.assertEqual(['shroot', '--store', '/store dir'], runtime[:3])
             self.assertEqual(['--', '/bin/browser', "a'b"], runtime[-3:])
             self.assertIn('--statistics', runtime)
+
+    def test_browser_requires_measured_lazy_coverage(self):
+        for stats in ('', 'SVC_RUNTIME_STATS {"completed":1,"unknown":1}\n'):
+            with self.subTest(stats=stats), tempfile.TemporaryDirectory() as output:
+                executor = self.suite().executor
+                executor.root, executor.state, executor.uid = '/fixture', {}, 2000
+                executor.closed, executor.evidence = True, {}
+                executor.download.side_effect = lambda src, dest: dest.write_text('done\n' + stats)
+                argv = ['run.py', '--installed', '--executor', 'shell', '--build', output,
+                        '--store', '/store', '--machine-entry', '--expect-output', 'done', '--', 'app']
+                with patch.object(browser_run.FixtureExecutor, 'connect', return_value=executor), \
+                        patch.object(sys, 'argv', argv), patch('builtins.print'):
+                    self.assertEqual(1, browser_run.main())
+                path, = Path(output).glob('browser-results-*.json')
+                report = json.loads(path.read_text())
+                self.assertFalse(report['workloadCompleted'])
+                self.assertIn('coverageFailure', report)
+
+    def test_browser_lost_receipt_preserves_remote_workspaces(self):
+        for interrupted in ('fixture mkdir', '--diagnostics', 'fixture rm'):
+            with self.subTest(interrupted=interrupted), tempfile.TemporaryDirectory() as output:
+                executor = self.suite().executor
+                executor.root, executor.state, executor.uid = '/fixture', {}, 2000
+                executor.closed, executor.evidence = True, {}
+                executor.download.side_effect = lambda src, dest: dest.write_text('done')
+
+                def execute(command, timeout):
+                    if interrupted in command:
+                        raise TimeoutError('no receipt')
+                    return dict(exitCode=0, output='')
+
+                executor.execute.side_effect = execute
+                argv = ['run.py', '--installed', '--executor', 'shell', '--build', output,
+                        '--store', '/store', '--work-dir', '/tmp/profile', '--expect-output', 'done', '--', 'app']
+                with patch.object(browser_run.FixtureExecutor, 'connect', return_value=executor), \
+                        patch.object(sys, 'argv', argv), patch('builtins.print'):
+                    with self.assertRaisesRegex(TimeoutError, 'no receipt'):
+                        browser_run.main()
+                self.assertIn(interrupted, executor.execute.call_args_list[-1].args[0])
+                executor.close.assert_called_once()
+                path, = Path(output).glob('browser-results-*.json')
+                report = json.loads(path.read_text())
+                self.assertEqual('/fixture', report['workspaceRetained'])
+                self.assertEqual('/tmp/profile', report['guestDirectory'])
+                self.assertIn(interrupted, report['unconfirmedCommand'])
+
+    def test_browser_validates_delivered_bytes_and_cleans_only_owned_directory(self):
+        signature = b'\x89PNG\r\n\x1a\n'
+        for created, payload in ((True, signature), (True, b'not PNG'), (False, signature)):
+            with self.subTest(created=created, payload=payload), tempfile.TemporaryDirectory() as output:
+                executor = self.suite().executor
+                executor.root, executor.state, executor.uid = '/fixture', {}, 2000
+                executor.closed, executor.evidence = True, {}
+                commands = []
+
+                def execute(command, timeout):
+                    commands.append(command)
+                    if '/usr/bin/od' in command:
+                        return dict(exitCode=0, output=signature.hex(' '))
+                    return dict(exitCode=int(not created and 'fixture mkdir' in command), output='')
+
+                executor.execute.side_effect = execute
+                executor.download.side_effect = lambda src, dest: dest.write_bytes(
+                    payload if str(src).endswith('.png') else b'workload')
+                argv = ['run.py', '--installed', '--executor', 'shell', '--build', output,
+                        '--store', '/store', '--work-dir', '/tmp/profile', '--quiet',
+                        '--expect-artifact', '/tmp/profile/page.png', '--', '/bin/browser']
+                with patch.object(browser_run.FixtureExecutor, 'connect', return_value=executor), \
+                        patch.object(sys, 'argv', argv), patch('builtins.print'):
+                    if created:
+                        self.assertEqual(int(payload != signature), browser_run.main())
+                    else:
+                        with self.assertRaises(AssertionError):
+                            browser_run.main()
+                self.assertEqual(sum('fixture rm -rf -- /tmp/profile' in cmd for cmd in commands), int(created))
+                report, = Path(output).glob('browser-results-*.json')
+                record = json.loads(report.read_text())
+                self.assertEqual(record['workloadCompleted'], created and payload == signature)
+                self.assertEqual(len(list(Path(output).glob('*.png'))), int(created and payload == signature))
 
     def test_installed_comparison_requires_two_runners_before_setup(self):
         for module, operands in ((test_resources, []), (test_native_reads_runtime, ['/store', '--metadata'])):

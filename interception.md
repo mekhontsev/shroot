@@ -81,6 +81,13 @@ After exec separates the file table, the bootstrap takes each lease through
 validates and maps the load segments without reopening filenames or reparsing
 the command. Failed exec or task loss
 releases the leases; nonleader exec transfers them to the resulting task identity.
+
+While native exec is outstanding, another stop in the same thread group
+cannot open maps or acquire a new memory view for SVC discovery: exec may
+already be waiting for that stop. These calls retain their normal dispatcher
+without recording a failed site. Existing continuations still retire. A
+separate process sharing the address space does not share this exclusion.
+
 Program publication also prepares logical exec credentials from that same retained
 image. The final entry checkpoint registers actual mappings from those retained
 backings, commits credentials, updates both live and proc-snapshot auxv, and
@@ -253,7 +260,10 @@ Failed argument reads and unknown authorities retain normal adaptation.
 Adapted calls run on guarded scratch stacks leased by `interception_memory`, the
 address-space owner. CLONE_VM shares it. A private fork can reuse only stacks
 published before native clone admission; it inherits no active lease. Stacks a
-peer publishes later remain available to that peer. Exec starts with no stacks.
+peer publishes later remain available to that peer. Each new image reserves
+one guarded stack at bootstrap so a guest lowering its address-space limit
+does not depend on which operation first used the adapter. Additional leases
+are mapped on demand; allocation errors belong to the requesting operation.
 Completed calls return their lease. Thread records are reused without a fixed
 thread-count ceiling. Stack leases and ordering records are reused.
 Origin-bearing opens and RPC exchanges allocate their own retained state; ordinary
@@ -864,19 +874,24 @@ descriptor-read policy, and application seccomp filters still apply.
 
 ### Statistics And Raw Gates
 
-`shroot --statistics --store STORE -- PROGRAM` enables aggregate
+`shroot exec NAME --statistics -- PROGRAM` enables aggregate
 syscall/ptrace/stop counters, broker handling/delegation counts, engine operation
 times, SQLite costs and CPU usage, printed once on completion. `MD_WORKER`
 separates queue wait, execution, completion-delivery wait and supervisor
 completion; execution overlaps engine/SQLite times and is not an extra cost.
 `MD_DIRECT` also counts cancelled fast admissions retried at the shielded gate.
-Namespace-worker
-CPU is a subset of supervisor process CPU, not an additional cost. Collection and clock
+Namespace-worker CPU is a subset of supervisor process CPU, not an additional cost. Collection and clock
 sampling are opt-in; there are no per-call logs. Engine counters cover direct,
 mapped and RPC execution; transport selection does not hide filesystem work.
-Operation times include kernel
-waiting and descheduling; nested filesystem/SQLite totals must not be added as
+Operation times include kernel waiting and descheduling; nested filesystem/SQLite totals must not be added as
 independent CPU costs. Detailed `--diagnostics` is a separate mode.
+
+`SVC_RUNTIME_STATS` samples the outgoing leader's entry counters at its exit
+stop. When a sibling executes a new image, the same PID can appear in separate
+records for the old and new images. Retirement and sampling use the retained
+address space or the existing trace stop: acquiring fresh memory access can
+wait on the very exec that needs this stop released.
+
 `--diagnostics=signals` records guest faults, their instruction/stack context and
 abnormal task exits without tracing successful calls. A fault record alone is
 not a crash: an application handler may recover it. These modes are disabled

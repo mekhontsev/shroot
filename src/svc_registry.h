@@ -52,6 +52,9 @@ int md_svc_registry_pool(struct md_svc_registry *,uintptr_t);
 int md_svc_registry_pool_reserve(struct md_svc_registry *);
 int md_svc_registry_pool_candidate(const struct md_svc_registry *,pid_t,uintptr_t svc,uintptr_t after,uintptr_t *);
 int md_svc_registry_read(pid_t,uintptr_t,void *,size_t);
+/* At an owned stop, use only a retained mm or the existing trace relationship.
+ * A sibling in exec can hold the lock needed to acquire fresh mm access. */
+int md_svc_registry_peek(pid_t,int memory_fd,uintptr_t,void *,size_t);
 int md_svc_registry_write(pid_t,uintptr_t,const void *,size_t);
 /* Unpublished code only: partial writes may be retried before its branch is
  * installed. Live instruction publication still uses the word writer. */

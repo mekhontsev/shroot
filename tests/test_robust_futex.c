@@ -36,6 +36,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include "test_seized_child.h"
+#include "test_robust_abi.h"
 #include <time.h>
 #include <unistd.h>
 
@@ -116,13 +117,7 @@ static void malformed(void) {
     e=(struct execution){.fault=(uintptr_t)&h}; run(&h,&e);
     assert(e.reads==1 && !e.exchanges && !e.wakes);
 }
-extern char md_guest_compare_exchange[],md_guest_exchanged[],md_raw_syscall[];
-extern char md_test_task_call[],md_test_task_return[],md_test_task_completed[];
-static struct md_interception_abi retained_abi(void) {
-    return (struct md_interception_abi){.compare_exchange=(uintptr_t)md_guest_compare_exchange,
-        .exchanged=(uintptr_t)md_guest_exchanged,.task_call=(uintptr_t)md_test_task_call,
-        .task_return=(uintptr_t)md_test_task_return,.task_completed=(uintptr_t)md_test_task_completed};
-}
+extern char md_raw_syscall[];
 static size_t register_reply_size;
 static int register_reply_error,register_writes;
 static long register_reply(int request,pid_t pid,void *address,void *data) {

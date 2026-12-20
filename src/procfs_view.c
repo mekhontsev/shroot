@@ -7,6 +7,7 @@
 #include "startup_progress.h"
 #include "directory_cursor.h"
 #include "fs_mount_internal.h"
+#include "fs_native.h"
 #include "fs_continuation.h"
 #include "inode_internal.h"
 #include "proc_paths.h"
@@ -710,6 +711,10 @@ ssize_t md_procfs_readlink(struct md_filesystem *fs,const struct md_view_mount *
         enum md_proc_kind kind=md_proc_target_kind(&ref);
         struct md_inode_boundary *boundary=fs->store->boundary;
         if (md_proc_magic_link(kind) && boundary && boundary->path) {
+            if (kind==MD_PROC_FD && boundary->proc_link_mount) {
+                ssize_t n=md_fs_native_pinned_link(fs,&ref,fd,data,capacity);
+                if (n!=MD_FS_HOST_PATH) return n;
+            }
             /* The link inode retains this mount for stat/open(NO_FOLLOW).
              * Only its target text needs the caller's virtual FD/namespace. */
             size_t length=strlen(path)+1;

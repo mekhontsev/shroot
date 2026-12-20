@@ -56,6 +56,7 @@
 #include "task_helper.h"
 #include "task_mapping.h"
 #include "task_quiesce.h"
+#include "process_limits.h"
 #include "task_registers.h"
 #include <stdlib.h>
 #include <sys/ioctl.h>
@@ -120,6 +121,7 @@ void memory_operation_discard(struct thread *t) {
 }
 
 static int svc_pool_candidate(struct thread *t,struct svc_pool_mapping *owner,uintptr_t svc) {
+    if (md_process_exec_pending(t->resources.process)) return -EAGAIN;
     int error=md_svc_registry_pool_candidate(md_memory_svc(t->memory),t->pid,svc,
         owner->address ? owner->address+MD_SVC_CODE_BYTES : 0,&owner->address);
     if (!error) owner->call.arguments=(struct md_task_call_arguments){.number=SYS_mmap,

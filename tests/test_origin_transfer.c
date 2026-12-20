@@ -13,6 +13,7 @@
 #include "descriptor_inode.h"
 #include "descriptor_parcel.h"
 #include "test_fd_count.h"
+#include "test_fd_flags.h"
 #include "test_mount_fault.h"
 #include "test_close_fault.h"
 #include <assert.h>
@@ -816,7 +817,7 @@ static void capsule_rights_boundary(struct md_ipc_capsules *writer,const struct 
             assert(result->truncated==truncated);
             for (unsigned i=0;i<n;++i)
                 assert(fcntl(result->fds[i],F_GETFD)==FD_CLOEXEC
-                    && fcntl(result->fds[i],F_GETFL)==fcntl(data[i],F_GETFL));
+                    && md_test_status_flags(result->fds[i])==md_test_status_flags(data[i]));
             md_received_fds_release(result);
         }
         close(carrier);

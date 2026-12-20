@@ -19,11 +19,11 @@ CMake options. SQLite uses the bundled dependency by default; see the
 
 ```sh
 sh tests/browser/build.sh build/guest-browser
-python tests/browser/run.py --build build/guest-browser --store DEVICE_GUEST_STORE --expect-artifact /tmp/NEW_FIREFOX_PROFILE/page.png -- /bin/sh -ec 'mkdir /tmp/NEW_FIREFOX_PROFILE; exec /usr/bin/firefox-esr --headless --no-remote --profile /tmp/NEW_FIREFOX_PROFILE --window-size 800,600 --screenshot /tmp/NEW_FIREFOX_PROFILE/page.png "data:text/html,<h1>Shroot guest browser</h1>"'
+python tests/browser/run.py --build build/guest-browser --store DEVICE_GUEST_STORE --work-dir /tmp/NEW_FIREFOX_PROFILE --expect-artifact /tmp/NEW_FIREFOX_PROFILE/page.png -- /usr/bin/firefox-esr --headless --no-remote --profile /tmp/NEW_FIREFOX_PROFILE --window-size 800,600 --screenshot /tmp/NEW_FIREFOX_PROFILE/page.png "data:text/html,<h1>Shroot guest browser</h1>"
 python tests/browser/test_browser.py --build build/guest-browser --store DEVICE_GUEST_STORE
 ```
 
-Use `--software` for the same DOM, screenshot and sandbox checks without Turnip
+Use `test_browser.py --software` for the same DOM, screenshot and sandbox checks without Turnip
 or a render node. It selects CPU rendering, not `--no-sandbox`. The app executor
 uses the fixture-enabled APK and verifies its helper hashes against `--build`.
 
@@ -64,6 +64,10 @@ path and checks the resulting PNG signature; visual content needs separate
 inspection. `--expect-output` requires an explicit marker. `workloadCompleted`
 requires a successful exit and expectations. `sandboxSupportEstablished` and
 `layerOneEstablished` remain false: no test here certifies full isolation.
+The report's `log` points to the workload output, separate from setup and
+cleanup diagnostics. `--work-dir` creates a new private guest directory
+directly under `/tmp` and removes it after observation; an existing name is
+rejected and left untouched.
 
 ## Regression Groups
 

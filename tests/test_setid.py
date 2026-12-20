@@ -210,6 +210,7 @@ def guest(directory):
 
 def main():
     from test_oci_services import Suite, add_machine_entry_argument
+    from fixture_executor import guest_tool
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
     parser.add_argument('store')
@@ -223,7 +224,7 @@ def main():
         suite.upload(Path(__file__).parent / 'fixtures/setid-probe.c', suite.base + '/probe.c')
         suite.upload(Path(__file__).parent / 'fixtures/setid-library.c', suite.base + '/library.c')
         with suite.guest_directories(prefix, target, mode=0o755, recursive=True):
-            suite.command(prefix + ['--', '/bin/mkdir', '-m', '755', target + '/trusted', target + '/untrusted'])
+            suite.command(guest_tool(prefix, 'mkdir', '-m', '755', target + '/trusted', target + '/untrusted'))
             for name, value in [('trusted', 7), ('untrusted', 99)]:
                 suite.command(prefix + ['--bind-ro', suite.base, '/mnt', '--', '/usr/bin/cc',
                     '-shared', '-fPIC', '-O2', '-DSETID_LIBRARY_VALUE=' + str(value), '/mnt/library.c',

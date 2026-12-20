@@ -1,6 +1,6 @@
 """Shared runtime fixture, executor and service lifecycle."""
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -14,22 +14,31 @@ import threading
 import time
 import uuid
 from kernel_profile import KernelProfile
-from fixture_executor import FixtureExecutor, FixtureWatchdog, probe_native_capability, bounded_command, guest_command
+from fixture_executor import (FixtureExecutor, FixtureWatchdog, bounded_command, guest_command,
+                              guest_tool, probe_native_capability)
 
 
 class Server:
     def __init__(self, suite, argv, timeout=180):
         self.suite = suite
-        self.executor = suite.executor.fork('server')
         self.lines = queue.Queue()
         self.log = []
         self.result = None
         self.error = None
+        self.closed = False
         self.timeout = suite.wall_timeout(timeout)
         argv = [suite.executor.native_path(argv[0]), *argv[1:]]
-        self.command = suite.kernel_profile.shell(bounded_command(self.executor, argv, self.timeout))
         self.process = threading.Thread(target=self.execute)
-        self.process.start()
+        self.executor = suite.executor.fork('server')
+        try:
+            self.command = suite.kernel_profile.shell(bounded_command(self.executor, argv, self.timeout))
+            self.process.start()
+        except BaseException as primary:
+            try:
+                self._release()
+            except Exception as cleanup:
+                primary.add_note(f'Server cleanup: {cleanup}')
+            raise
 
     def record(self, line):
         self.log.append(line)
@@ -61,28 +70,51 @@ class Server:
             if matched:
                 return
 
+    def _join(self, timeout=30):
+        # EVENT_WAIT: drain the command and log owners; timeout fails the fixture.
+        self.process.join(timeout)
+        assert not self.process.is_alive(), 'fixture owner still active'
+
     def completed(self, expected=0, timeout=30):
-        # EVENT_WAIT: supervised command completion; timeout is a test failure.
-        self.process.join(self.suite.wall_timeout(timeout))
-        assert not self.process.is_alive(), 'server did not exit after shutdown'
+        self._join(self.suite.wall_timeout(timeout))
         assert self.error is None, self.error
         assert self.result['exitCode'] == expected, self.result
 
+    def _release(self):
+        # Closing the Shell console cancels the command. Other transports
+        # must stay open until the command owner has recorded its result.
+        with ExitStack() as cleanup:
+            if self.process.ident is None:
+                self.executor.close()
+            elif self.executor.mode == 'shell':
+                cleanup.callback(self._join)
+                self.executor.close()
+            else:
+                cleanup.callback(self.executor.close)
+                cleanup.callback(self._join)
+                self.executor.cancel()
+        # LocalExecutor owns its directory. The parent's live transport
+        # can remove an empty remote workspace after child console closure.
+        if self.executor.mode != 'local':
+            if self.executor.root == self.suite.executor.root:
+                raise ValueError('Server workspace is not independent')
+            self.suite.command(['rmdir', '--', self.executor.root], quiet=True)
+
     def close(self):
-        self.executor.cancel()
-        if self.executor.mode == 'shell':
-            self.executor.close()
-        # EVENT_WAIT: cancellation drains the command and log owners before fixture exit.
-        self.process.join(30)
+        if self.closed:
+            return
+        self.closed = True
+        record = {'command': self.command}
         try:
-            assert not self.process.is_alive(), 'fixture owner still active'
-            if self.executor.mode == 'app':
-                self.executor.execute(shlex.join(['rmdir', self.executor.root]))
+            self._release()
+        except BaseException as error:
+            record['cleanupFailure'] = repr(error)
+            self.suite.report['passed'] = False
+            raise
         finally:
-            self.executor.close()
             output = ''.join(self.log)
-            self.suite.report['servers'].append({'command': self.command, 'log': output,
-                                                'result': self.result, 'error': self.error})
+            record.update(log=output, result=self.result, error=self.error)
+            self.suite.report['servers'].append(record)
         self.suite.record_entry(output)
         self.suite.kernel_profile.observe(output, required=True)
 
@@ -93,6 +125,31 @@ def add_machine_entry_argument(parser):
                        default=None, help='Require measured lazy SVC completions')
     modes.add_argument('--base', dest='machine_entry', action='store_const', const=False,
                        help='Disable lazy SVC entry; otherwise use the production default')
+
+
+def record_machine_entry(evidence, output):
+    if evidence is None:
+        return
+    for line in output.splitlines():
+        if line.startswith('SVC_RUNTIME_STATS '):
+            record = json.loads(line.removeprefix('SVC_RUNTIME_STATS '))
+            evidence['processes'].append(record)
+            evidence['completed'] += record['completed']
+        elif line.startswith('SHROOT_ENTRY_ADMISSION '):
+            record = json.loads(line.removeprefix('SHROOT_ENTRY_ADMISSION '))
+            if record not in evidence.setdefault('admission', []):
+                evidence['admission'].append(record)
+
+
+def machine_entry_failure(evidence):
+    if not evidence['completed']:
+        reason = 'No completed lazy SVC calls; Base-only execution is not a pass'
+        if evidence.get('admission'):
+            reason += ': ' + json.dumps(evidence['admission'])
+        return reason
+    if any(item['unknown'] for item in evidence['processes']):
+        return 'Lazy SVC entry reported an unknown outcome'
+    return None
 
 
 class Suite(FixtureWatchdog):
@@ -312,22 +369,15 @@ class Suite(FixtureWatchdog):
         return guest_command(self.runner, store, *self.entry_options, *options)
 
     @contextmanager
-    def guest_directories(self, prefix, path, *others, quiet=False, search_path=False,
-                          mode=None, recursive=False):
+    def guest_directories(self, prefix, path, *others, quiet=False, mode=None, recursive=False):
         """Own only directories created by this fixture, under the same guest identity."""
-        command = [*prefix, '--']
-        if search_path:
-            command += ['/bin/sh', '-ec', 'exec "$@"', 'fixture']
-        tools = '' if search_path else '/bin/'
-        create = [*command, tools + 'mkdir']
-        if mode is not None:
-            create += ['-m', format(mode, 'o')]
-        remove = [tools + 'rm', '-rf', '--'] if recursive else [tools + 'rmdir']
+        create = ['mkdir'] if mode is None else ['mkdir', '-m', format(mode, 'o')]
+        remove = ['rm', '-rf'] if recursive else ['rmdir']
         owned = []
         primary = None
         try:
             for target in (path, *others):
-                self.command([*create, target], quiet=quiet)
+                self.command(guest_tool(prefix, *create, '--', target), quiet=quiet)
                 owned.append(target)
             yield
         except BaseException as error:
@@ -336,7 +386,7 @@ class Suite(FixtureWatchdog):
         finally:
             if owned:
                 try:
-                    self.command([*command, *remove, *reversed(owned)], quiet=quiet)
+                    self.command(guest_tool(prefix, *remove, '--', *reversed(owned)), quiet=quiet)
                 except Exception as cleanup:
                     self.report.update(passed=False, guestDirectoryFailure=repr(cleanup))
                     if primary is None:
@@ -364,18 +414,7 @@ class Suite(FixtureWatchdog):
         print(name, case, flush=True)
 
     def record_entry(self, output):
-        evidence = self.report.get('machineEntry')
-        if evidence is None:
-            return
-        for line in output.splitlines():
-            if line.startswith('SVC_RUNTIME_STATS '):
-                record = json.loads(line.removeprefix('SVC_RUNTIME_STATS '))
-                evidence['processes'].append(record)
-                evidence['completed'] += record['completed']
-            elif line.startswith('SHROOT_ENTRY_ADMISSION '):
-                record = json.loads(line.removeprefix('SHROOT_ENTRY_ADMISSION '))
-                if record not in evidence.setdefault('admission', []):
-                    evidence['admission'].append(record)
+        record_machine_entry(self.report.get('machineEntry'), output)
 
     def finish_scratch(self):
         """Release one-shot staging only. A failed transport may still have live users."""
@@ -406,12 +445,7 @@ class Suite(FixtureWatchdog):
             self.report['executor'] = self.executor.evidence
             evidence = self.report.get('machineEntry')
             if self.report['passed'] and evidence is not None:
-                if not evidence['completed']:
-                    coverage_error = 'No completed lazy SVC calls; Base-only execution is not a pass'
-                    if evidence.get('admission'):
-                        coverage_error += ': ' + json.dumps(evidence['admission'])
-                elif any(item['unknown'] for item in evidence['processes']):
-                    coverage_error = 'Lazy SVC entry reported an unknown outcome'
+                coverage_error = machine_entry_failure(evidence)
                 if coverage_error:
                     self.report.update(passed=False, coverageFailure=coverage_error)
             self.output.write_text(json.dumps(self.report, indent=2) + '\n')

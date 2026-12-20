@@ -103,18 +103,26 @@ static int read_text(const char *path,char *out,size_t size) {
     if (!error) out[n]=0;
     return error;
 }
-int md_cgroup_machine_sets(cpu_set_t *cpus,cpu_set_t *mems) {
-    if (sched_getaffinity(0,sizeof(*cpus),cpus)) return -errno;
+static int machine_set(const char *path,cpu_set_t *set) {
     char text[4096];
-    int error=read_text("/sys/devices/system/node/online",text,sizeof(text));
-    if (error==-ENOENT) { CPU_ZERO(mems); CPU_SET(0,mems); return 0; }
+    int error=read_text(path,text,sizeof(text));
     if (error) return error;
     text[strcspn(text,"\n")]=0;
-    return parse_set(text,mems);
+    return parse_set(text,set);
 }
-int md_cgroup_policy_write(struct md_cgroup_policy *p,unsigned file,char *text,const cpu_set_t *allowed) {
+int md_cgroup_machine_sets(struct md_cgroup_machine *machine) {
+    if (sched_getaffinity(0,sizeof(machine->cpus),&machine->cpus)) return -errno;
+    /* A restricted affinity is an effective mask, not the set of valid CPU IDs. */
+    if (machine_set("/sys/devices/system/cpu/possible",&machine->possible_cpus))
+        machine->possible_cpus=machine->cpus;
+    int error=machine_set("/sys/devices/system/node/online",&machine->mems);
+    if (error==-ENOENT) { CPU_ZERO(&machine->mems); CPU_SET(0,&machine->mems); return 0; }
+    return error;
+}
+int md_cgroup_policy_write(struct md_cgroup_policy *p,unsigned file,char *text,const struct md_cgroup_machine *machine) {
     if (file>=MD_CG_RESOURCE_COUNT || !(md_cgroup_resource_controls[file].mode&0200)) return -EACCES;
     if (file==MD_CG_CPUSET_CPUS || file==MD_CG_CPUSET_MEMS) {
+        const cpu_set_t *allowed=file==MD_CG_CPUSET_CPUS ? &machine->possible_cpus : &machine->mems;
         cpu_set_t next,intersection;
         int error=parse_set(text,&next); if (error) return error;
         CPU_AND(&intersection,&next,allowed);

@@ -209,7 +209,7 @@ queries, replacement, detach and locking belong to the socket description and
 survive dup/fork. Unsupported ancillary pseudo-loads and programs requiring an
 unavailable scratch register fail explicitly; translation beyond the kernel's
 instruction bound is rejected. `test_socket_filter.c` compares native filtering
-and `test_netlink_filter.py` checks the guest ABI.
+and `test_netlink_filter.c` checks the guest ABI in the namespace suite.
 
 `network_ethernet` supplies CAP_NET_RAW-checked `AF_PACKET` raw/datagram sockets
 on the logical fabric. It reuses control queues, BPF and native guest-thread

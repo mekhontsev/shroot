@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Build white-box controls of Chromium's unmodified sandbox helper."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import urllib.request
+
+from image_fixture_io import copy_hashed, file_sha256
 
 VERSION = "154.0.8037.57"
 FILES = {
@@ -24,19 +26,20 @@ def main():
     args = parser.parse_args()
     args.build.mkdir(parents=True, exist_ok=True)
     vendor = args.build / ("chromium-" + VERSION)
-    hashes = {}
-    for name in FILES:
+    for name, expected in FILES.items():
         path = vendor / name
-        if not path.exists():
-            with urllib.request.urlopen("https://raw.githubusercontent.com/chromium/chromium/"
-                                        + VERSION + "/" + name, timeout=30) as response:
-                data = response.read()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-        if hashes[name] != FILES[name]:
-            raise ValueError("Chromium source checksum mismatch: " + name)
-    (args.build / "suid-source.json").write_text(json.dumps({"version": VERSION, "sha256": hashes}, indent=2) + "\n")
+        if path.is_file() and file_sha256(path) == expected:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        url = f"https://raw.githubusercontent.com/chromium/chromium/{VERSION}/{name}"
+        with tempfile.TemporaryDirectory(dir=path.parent) as work:
+            staged = Path(work) / 'source'
+            with urllib.request.urlopen(url, timeout=30) as response, staged.open('wb') as stream:
+                digest, _ = copy_hashed(response, stream)
+            if digest != expected:
+                raise ValueError("Chromium source checksum mismatch: " + name)
+            staged.replace(path)
+    (args.build / "suid-source.json").write_text(json.dumps({"version": VERSION, "sha256": FILES}, indent=2) + "\n")
     src = Path(__file__).resolve().parent
     runtime = src.parent / "src"
     subprocess.run(['sh', str(src / 'compile-host.sh'), "-DMD_NO_START", "-DMD_USE_LIBC",

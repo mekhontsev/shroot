@@ -88,7 +88,7 @@ struct md_interception_abi {
     uintptr_t task_completed,watch_completed;
     uintptr_t task_abort_return;
     uintptr_t compare_exchange, exchanged;
-    uintptr_t signal_entry, signal_entry_committed, signal_entry_end;
+    uintptr_t signal_entry, signal_entry_committed, signal_entry_end, clone_clear_actions;
     unsigned host_policy,filesystem_endpoint,range_fallback,observe_code_writes;
 };
 long md_guest_buffer_admit(unsigned purpose);

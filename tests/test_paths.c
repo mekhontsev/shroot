@@ -211,7 +211,7 @@ int main(int argc, char **argv) {
     assert(md_host_fd_name(fd,actual,size-1)==-ENAMETOOLONG);
     private_slot(&g,fd);
     close(fd);
-    fd = open("/", O_RDONLY | O_DIRECTORY);
+    fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
     assert(fd >= 0);
     assert(md_fs_resolve(&g, fd, "value", 1, actual) == -EXDEV);
     close(fd);

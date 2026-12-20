@@ -491,9 +491,14 @@ metadata is read from that FD rather than by replaying a reusable proc spelling.
 Typed proc descriptors keep their logical provider metadata. Foreign executable
 stat retains the guest image description for worker resolution, not the Android
 bootstrap or a temporary descriptor installed in the caller.
-Readlink resolves retained logical targets before consulting native carriers;
-only unknown origins require the native fallback. Both paths retain their
-process-access checks.
+Readlink resolves retained logical targets before consulting native carriers.
+Both paths retain their process-access checks.
+For descriptor types whose anonymous link name belongs to the kernel, readlink
+uses the pinned proc link under the target's descriptor-table turn. Explicit
+proc mounts and the implicit proc view share this admission. Reading the name
+does not capture or reopen the target, and never authorizes following the link.
+Native path names, restricted views and busy tables retain their existing
+resolution path; no untranslated storage path reaches the caller's buffer.
 Typed metadata uses the common `md_fs_info` representation. Providers with a
 retained filesystem origin add its mount ID and mount-root attribute without
 restatting their inert carrier or resolving a path. This applies to ordinary and
@@ -929,7 +934,9 @@ update ancestor counters without scanning tasks or reading proc.
 `cgroup_resources` owns policy parsing and sampled accounting. CPU and memory
 snapshots are independently refreshed on demand, with a 100 ms reuse bound; there
 is no background sampler. CPU uses per-thread native ticks and retains final
-usage at existing exit stops once accounting has been requested. Processes which
+usage at existing exit stops once accounting has been requested. Moving or
+exiting a task settles its CPU usage in the old group without forcing an
+early resample of unrelated tasks. Membership changes invalidate RSS. Processes which
 finished before accounting began are not reconstructed. RSS and swap are sampled
 once per process, not once per thread; shared pages between processes may still be
 counted more than once, and these values are not kernel memory-cgroup charges.
@@ -938,8 +945,11 @@ retain one snapshot; seeking to the beginning refreshes it.
 
 CPU weights/quotas, cpuset masks, memory protection/limits and OOM-group policy
 are validated and retained, but do not enforce host scheduling, page charging or
-OOM kills. Effective cpuset masks inherit from ancestors within the executor's
-available CPU/node sets; they do not change native thread affinity. No throttling
+OOM kills. A cpuset retains its request independently of its parent's grant.
+Each effective set is the nonempty intersection with the parent's effective
+set, or the whole parent grant if the intersection is empty. The root grant
+uses the executor's available CPUs and online memory nodes at mount time.
+Reading or changing a cpuset does not change native thread affinity. No throttling
 or OOM events are fabricated. `memory.events` and `memory.events.local` expose
 zero counters and use the same per-open watch/poll protocol as `pids.events`.
 Reading clears initial readiness; changing an advisory limit does not invent an

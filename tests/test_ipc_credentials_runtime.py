@@ -2,7 +2,7 @@
 """Unix IPC identities and stock D-Bus under the selected Android executor."""
 import argparse
 from pathlib import Path
-from fixture_executor import FixtureExecutor
+from fixture_executor import FixtureExecutor, guest_tool
 from test_oci_services import Suite, add_machine_entry_argument
 
 
@@ -38,7 +38,7 @@ def main():
             suite.upload(args.build / filename, destination)
             suite.chmod('700', destination)
         run = suite.guest(args.store, '--user', '0:0', '--deadline-seconds', '30')
-        command(run + ['--', '/bin/mkdir', '-p', '/fixture'])
+        command(guest_tool(run, 'mkdir', '-p', '/fixture'))
         if args.custody:
             failures = []
             fixture = '/fixture/libshroot_guest_ipc_credentials_guest.so'

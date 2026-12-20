@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <asm/hwcap.h>
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -148,6 +150,9 @@ int main(void) {
     for (int i = 0; i < 3; ++i) assert(dup2(console, i) == i);
     if (console > 2) close(console);
     setvbuf(stdout, NULL, _IONBF, 0);
+    unsigned long hwcap=getauxval(AT_HWCAP);
+    printf("VM host pageSize=%ld hwcap=%#lx atomics=%d\n",
+        sysconf(_SC_PAGESIZE),hwcap,!!(hwcap&HWCAP_ATOMICS));
     assert(!mount("proc", "/proc", "proc", 0, NULL));
     assert(!mount("sysfs","/sys","sysfs",MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC,NULL));
     int fd = open("/proc/cmdline", O_RDONLY); assert(fd >= 0);

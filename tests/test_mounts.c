@@ -40,6 +40,7 @@ void test_mount_graph_stores(const char *base);
 void test_mount_table_policy(const char *base);
 void test_transient_store(const char *base);
 void test_fs_context(const char *base);
+void test_cgroup_cpu_sampling(const char *base);
 void test_inode_view(const char *base);
 int test_transient_store_child(int argc, char **argv);
 void test_fs_anchor(const char *base);
@@ -858,6 +859,7 @@ int main(int argc,char **argv) {
         {"--mount-table-policy",test_mount_table_policy,1},
         {"--transient-store",test_transient_store,0},
         {"--transient-store",test_fs_context,0},
+        {"--cgroup-cpu-sampling",test_cgroup_cpu_sampling,0},
         {"--transient-store",test_inode_view,0},
         {"--mount-transport",test_fs_mount_transport,1},
         {"--data-reopen",test_fs_data_reopen,1},

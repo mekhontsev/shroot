@@ -8,6 +8,8 @@
 #include "network_packet.h"
 #include "guest_identity.h"
 #include <assert.h>
+#include "test_netlink_reply.h"
+#include "test_network_fixture.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/if_ether.h>
@@ -61,19 +63,17 @@ static long call(struct md_network_namespace *n,const struct md_identity *id,uni
 static int ack(struct md_network_namespace *n,const struct md_identity *id,union packet *p) {
     union packet out;
     long r=call(n,id,p,&out,sizeof(out),NULL);
-    assert(r>=(long)NLMSG_LENGTH(sizeof(struct nlmsgerr)) && out.header.nlmsg_type==NLMSG_ERROR);
+    int error=test_netlink_ack(&out.header,r)->error;
     assert(out.header.nlmsg_seq==17 && out.header.nlmsg_pid==31);
-    return ((struct nlmsgerr *)NLMSG_DATA(&out.header))->error;
+    return error;
 }
 static unsigned dump(struct md_network_namespace *n,const struct md_identity *id,unsigned type,unsigned index) {
     union packet p,out; request(&p,type,NLM_F_DUMP,index,0,0,0);
     long r=call(n,id,&p,&out,sizeof(out),NULL); assert(r>0);
-    unsigned size=(unsigned)r,count=0;
-    for (struct nlmsghdr *h=&out.header;NLMSG_OK(h,size);h=NLMSG_NEXT(h,size)) {
-        assert(h->nlmsg_type==type-2 || h->nlmsg_type==NLMSG_DONE);
-        if (h->nlmsg_type==type-2) ++count;
-    }
-    assert(!size); return count;
+    unsigned count=0;
+    for (struct nlmsghdr *h=&out.header;test_netlink_dump_item(h,r,type-2,sizeof(struct tcmsg));h=NLMSG_NEXT(h,r))
+        ++count;
+    return count;
 }
 static int refuse(void *context,const void *data,size_t size) { (void)context; (void)data; assert(size); return -EAGAIN; }
 static void put16(unsigned char *p,unsigned v) { p[0]=v>>8; p[1]=v; }
@@ -170,12 +170,10 @@ void test_network_tc(void) {
     struct md_network_listener observer={.peer=queue[0],.protocol=NETLINK_ROUTE,.groups.mask=RTMGRP_TC};
     n->listeners=&observer;
     assert(call(n,&root,&p,&out,sizeof(out),&publication)==-EAGAIN);
-    unsigned char event[2048];
-    ssize_t bytes=recv(queue[1],event,sizeof(event),MSG_DONTWAIT);
-    assert(bytes>(ssize_t)(sizeof(struct md_network_packet)+sizeof(struct nlmsghdr)));
-    struct md_network_packet envelope; memcpy(&envelope,event,sizeof(envelope));
-    struct nlmsghdr header; memcpy(&header,event+sizeof(envelope),sizeof(header));
-    assert(envelope.group==RTNLGRP_TC && header.nlmsg_type==RTM_NEWTFILTER && !header.nlmsg_seq);
+    struct test_route_event event;
+    assert(test_route_event_read(queue[1],&event));
+    const struct tcmsg *change=test_route_event_body(&event,RTNLGRP_TC,RTM_NEWTFILTER,sizeof(*change));
+    assert(change->tcm_ifindex==(int)index);
     n->listeners=NULL; close(queue[0]); close(queue[1]);
     assert(dump(n,&root,RTM_GETTFILTER,index)==1);
     struct md_network_tc *saved=md_network_interface_find(n,index,NULL)->tc;

@@ -38,7 +38,7 @@ enum phase { IDLE, ALLOCATING, DISPATCHING, EXECUTING, OBSERVING, NATIVE_WAIT, T
     WAIT_CANCEL_EXIT, EPOLL_PROBE, EPOLL_CALL, EPOLL_WAIT,
     DEBUG_WAIT_BUFFER, DEBUG_WAIT_ENTRY, DEBUG_WAIT_EXIT, DEBUG_PARK_ENTRY, DEBUG_PARK_EXIT,
     MEMORY_WAIT, RESULT_REPLAY_ENTRY, RESULT_REPLAY_EXIT, PROCESS_OBSERVING,
-    PROCESS_INIT_ENTRY, PROCESS_INIT_EXIT, PROC_LOOKUP,
+    PROCESS_INIT_ENTRY, PROCESS_INIT_EXIT, PROCESS_CLEAR_ACTIONS, PROC_LOOKUP,
     CLONE_ENTRY, CLONE_ADMISSION, FILTER_CAPTURE, SIGNAL_CONTROL, SIGNAL_ENTRY, SIGNAL_NATIVE_EXIT,
     GUEST_NOTIFICATION, FILTER_MAPPING, IMAGE_RELOCATING };
 
@@ -216,6 +216,7 @@ struct supervisor_descriptors_state {
     struct md_fd_selector *selector;
     struct md_fd_selector *fork_selector;
     struct md_memory_birth fork_memory;
+    struct md_process_member *exec_member;
     struct md_fd_selector *deferred_selector;
     enum md_task_call_boundary deferred_boundary;
     pid_t selector_exit;
@@ -357,6 +358,7 @@ struct supervisor_process_op_state {
     int birth_waiting;
     int birth_signal;
     int init_pending;
+    int clear_pending;
     int wait_result;
     int wait_recheck;
     pid_t child_notice_target;

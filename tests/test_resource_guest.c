@@ -2140,8 +2140,10 @@ static int export_child(void *argument) {
         syscall(SYS_sendmsg,-1,NULL,0);
         assert(!"denied application sendmsg returned");
     } else if (c->mode==3) {
-        char number[24]; snprintf(number,sizeof(number),"%d",c->channel);
-        execl(executable,executable,"export-exec",number,(char *)NULL); return 99;
+        struct stat st; assert(!fstat(c->channel,&st) && S_ISSOCK(st.st_mode));
+        char number[24],inode[32]; snprintf(number,sizeof(number),"%d",c->channel);
+        snprintf(inode,sizeof(inode),"%llu",(unsigned long long)st.st_ino);
+        execl(executable,executable,"export-exec",number,inode,(char *)NULL); return 99;
     } else {
         if (c->mode==2) assert(!syscall(SYS_close_range,c->channel,c->channel,CLOSE_RANGE_UNSHARE));
         else assert(!close(c->channel));
@@ -2156,6 +2158,18 @@ static void buffer_export(int guest) {
     int alias=directory<0 ? -1 : dup(directory);
     int separate=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     assert(directory>=0 && alias>=0 && separate>=0);
+    /* Opening a directory without ADDFD can itself install the table's
+     * channel. Start the EMFILE test cold on either transport. */
+    if (guest) {
+        int warm=0;
+        for (int fd=3;fd<256;++fd) {
+            if (fd==alias || fd==separate || custody_flags(fd)<0) continue;
+            struct stat st;
+            assert(!warm && fcntl(fd,F_GETFD)==FD_CLOEXEC);
+            assert(!fstat(fd,&st) && S_ISSOCK(st.st_mode) && !close(fd));
+            warm=1;
+        }
+    }
     assert(!prctl(PR_SET_DUMPABLE,0) && !prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     struct sock_filter code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
@@ -2179,6 +2193,7 @@ static void buffer_export(int guest) {
     assert(!setrlimit(RLIMIT_NOFILE,&saved));
     if (!guest) assert(lseek(directory,0,SEEK_CUR)==5);
     unsigned char before[256]; unsigned baseline=export_fds(before);
+    if (guest) assert(baseline==5);
     position=lseek(directory,0,SEEK_SET);
     int seek_error=position<0 ? errno : 0;
     unsigned admitted=export_fds(NULL);
@@ -4000,6 +4015,7 @@ int test_user_namespace_guest(int, char **);
 int test_user_namespace_lifecycle(void);
 int test_user_namespace_limits(void);
 int test_namespace_handles_guest(void);
+int test_netlink_filter_guest(void);
 int test_namespace_mounts_pid_guest(void);
 int test_devpts_guest(int);
 int test_memfd_views(void);
@@ -4047,6 +4063,7 @@ static int resource_case(int argc, char **argv) {
     if (argc>=2 && !strcmp(argv[1],"user-namespace")) return test_user_namespace_lifecycle();
     if (argc>=2 && !strcmp(argv[1],"user-limits")) return test_user_namespace_limits();
     if (argc>=2 && !strcmp(argv[1],"namespace-handles")) return test_namespace_handles_guest();
+    if (argc>=2 && !strcmp(argv[1],"netlink-filter")) return test_netlink_filter_guest();
     if (argc>=2 && !strcmp(argv[1],"namespace-mounts-pid")) return test_namespace_mounts_pid_guest();
     if (argc>=2 && !strcmp(argv[1],"devpts")) return test_devpts_guest(0);
     if (argc>=2 && !strcmp(argv[1],"devpts-pid")) return test_devpts_guest(1);
@@ -4092,10 +4109,16 @@ static int resource_case(int argc, char **argv) {
     if (argc==3 && !strcmp(argv[1],"proc-metadata-quota")) { proc_metadata_quota(); return 0; }
     if (argc>=3 && !strcmp(argv[1],"proc-snapshot")) { proc_snapshot(argc,argv); return 0; }
     if (argc==4 && !strcmp(argv[1],"range-origin-reuse")) { range_origin_reuse(atoi(argv[2]),atoi(argv[3])); return 0; }
-    assert(argc == 3); executable = argv[0];
-    if (!strcmp(argv[1],"export-exec")) {
-        assert(fcntl(atoi(argv[2]),F_GETFD)==-1 && errno==EBADF); return 0;
+    if (argc==4 && !strcmp(argv[1],"export-exec")) {
+        /* Exec may already have reused the slot for a new channel. The
+         * parent still holds the old socket, so its inode cannot be reused. */
+        struct stat st;
+        if (fstat(atoi(argv[2]),&st)<0) assert(errno==EBADF);
+        else assert(S_ISSOCK(st.st_mode) && st.st_ino!=strtoull(argv[3],NULL,10)
+            && fcntl(atoi(argv[2]),F_GETFD)==FD_CLOEXEC);
+        return 0;
     }
+    assert(argc == 3); executable = argv[0];
     if (!strcmp(argv[1],"buffer-exec") || !strcmp(argv[1],"buffer-exec-protected")) {
         buffer_cwd_calls(argv[2],!strcmp(argv[1],"buffer-exec-protected")); return 0;
     }

@@ -15,7 +15,7 @@ static void destroy(struct md_fd_object *object) {
     close(pin->descriptor);
     free(pin);
 }
-static const struct md_fd_object_type type={.destroy=destroy};
+static const struct md_fd_object_type type={.destroy=destroy,.native_link=1};
 static int path_pin(int fd) {
     char path[64];
     md_descriptor_path(path,0,fd);

@@ -173,6 +173,7 @@ int md_ipc_credentials_open(const char *store, enum md_ipc_ancillary_transport o
         "CREATE INDEX IF NOT EXISTS connection_link ON connections(link,side);"
         "CREATE INDEX IF NOT EXISTS endpoint_cookie ON endpoints(cookie);"
         "CREATE TABLE IF NOT EXISTS datagrams(name BLOB PRIMARY KEY,cookie INTEGER UNIQUE,device INTEGER,inode INTEGER,link BLOB,transport INTEGER NOT NULL);"
+        "CREATE INDEX datagram_inode ON datagrams(device,inode) WHERE inode IS NOT NULL;"
         "CREATE TABLE IF NOT EXISTS native_sockets(cookie INTEGER PRIMARY KEY);"
         "CREATE TABLE IF NOT EXISTS socket_paths(endpoint TEXT PRIMARY KEY,path TEXT NOT NULL);"
         "CREATE TABLE IF NOT EXISTS messages(nonce BLOB PRIMARY KEY,link BLOB,device INTEGER,inode INTEGER,pid INTEGER,uid INTEGER,gid INTEGER,side INTEGER,process BLOB);"
@@ -758,11 +759,14 @@ static int datagram_bind(struct md_ipc_credentials *s,int fd,uint64_t key) {
     r=statement(s,"INSERT INTO datagrams VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(name) DO UPDATE SET "
         "cookie=excluded.cookie,device=excluded.device,inode=excluded.inode,link=excluded.link,transport=excluded.transport",&q);
     if (!r) {
-        sqlite3_bind_blob(q,1,name.sun_path,length,SQLITE_STATIC);
-        sqlite3_bind_int64(q,2,(sqlite3_int64)key);
-        sqlite3_bind_int64(q,3,st.st_dev); sqlite3_bind_int64(q,4,st.st_ino);
-        sqlite3_bind_blob(q,5,link,sizeof(link),SQLITE_STATIC); sqlite3_bind_int(q,6,s->offer);
-        r=sql(sqlite3_step(q));
+        r=sql(sqlite3_bind_blob(q,1,name.sun_path,length,SQLITE_STATIC));
+        if (!r) r=sql(sqlite3_bind_int64(q,2,(sqlite3_int64)key));
+        /* Abstract endpoints have no filesystem identity to index. */
+        if (!r && name.sun_path[0]) r=sql(sqlite3_bind_int64(q,3,st.st_dev));
+        if (!r && name.sun_path[0]) r=sql(sqlite3_bind_int64(q,4,st.st_ino));
+        if (!r) r=sql(sqlite3_bind_blob(q,5,link,sizeof(link),SQLITE_STATIC));
+        if (!r) r=sql(sqlite3_bind_int(q,6,s->offer));
+        if (!r) r=sql(sqlite3_step(q));
     }
     sqlite3_finalize(q); return r;
 }

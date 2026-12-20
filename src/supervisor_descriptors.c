@@ -214,6 +214,10 @@ void fd_return(struct thread *t,struct user_pt_regs *regs,long result) {
 }
 
 static void fd_image_release(struct thread *t) {
+    if (t->descriptors.exec_member) {
+        md_process_exec_end(t->descriptors.exec_member);
+        t->descriptors.exec_member=NULL;
+    }
     CHECK(!md_resource_order_release(&t->descriptors.image_order));
 }
 
@@ -825,13 +829,10 @@ static void fd_native_start(struct thread *t) {
             unsigned depth=md_pid_namespace_depth(t->resource_change.next.pid_children
                 ? t->resource_change.next.pid_children : t->resources.pid_children);
             unsigned selected=args->set_tid_size<depth ? args->set_tid_size : depth;
-            args->flags&=~((uint64_t)t->resource_change.namespaces|CLONE_UNTRACED|CLONE_INTO_CGROUP);
             native.regs[0]=md_memory_buffer_address(t->memory,&t->fs.buffer);
-            args->set_tid_size-=selected;
-            args->set_tid=args->set_tid_size ? native.regs[0]+offsetof(struct md_clone_request,tids)
-                +selected*sizeof(pid_t) : 0;
-            native.regs[1]=sizeof(*args);
             CHECK(native.regs[0]);
+            native.regs[1]=md_clone3_host_args(args,native.regs[0],t->resource_change.namespaces,selected);
+            if (((struct md_clone_request *)args)->clear_at_birth) args->flags&=~(uint64_t)CLONE_CLEAR_SIGHAND;
         } else native.regs[0]&=~(uint64_t)t->resource_change.namespaces;
         /* Guest debugger policy cannot detach a child from runtime ownership. */
         if (call->nr==SYS_clone) native.regs[0]&=~(uint64_t)CLONE_UNTRACED;
@@ -844,6 +845,10 @@ static void fd_native_start(struct thread *t) {
     /* Argument replay is internal. Restore the application's mask only after
      * admission, immediately before kernel clone copies it into the child. */
     if (t->process_op.clone_prepared && !restore_mask(t)) return;
+    if (exec && t->resources.process) {
+        t->descriptors.exec_member=t->resources.process;
+        md_process_exec_begin(t->descriptors.exec_member);
+    }
     t->descriptors.running=1;
     if (t->phase==GUEST_NOTIFICATION) guest_notification_continue_native(t);
     else if (t->entry.control) {

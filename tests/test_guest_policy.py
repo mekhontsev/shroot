@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Guest seccomp and signal contracts, identical for every Android executor."""
 import argparse
+from contextlib import nullcontext
 from pathlib import Path
 
 from fixture_executor import FixtureExecutor
@@ -11,7 +12,7 @@ POLICY = ('plain', 'blocked', 'ignored', 'allow', 'errno', 'trap', 'blocked-trap
           'ignored-trap', 'kill', 'protected-creation', 'modern-mount',
           'modern-mount-filtered', 'modern-mount-denied', 'cold-identity',
           'cold-identity-denied', 'oom-sharing', 'pid-init-signals', 'process-group-selection',
-          'optional-native-calls', 'unavailable-calls', 'accept-calls', 'socket-service-filter',
+          'optional-native-calls', 'clone-fallback', 'unavailable-calls', 'accept-calls', 'socket-service-filter',
           'vfork-shared-socket', 'namespace-service-filter', 'relative-path-filter',
           'proc', 'proc-limits', 'dumpability')
 SYNC_NOTIFICATIONS = (
@@ -63,6 +64,7 @@ def main():
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--name')
     target.add_argument('--store')
+    target.add_argument('--scratch', action='store_true', help='Use a disposable minimal guest')
     parser.add_argument('--output', type=Path, default=Path('build/guest-policy'))
     parser.add_argument('--group', choices=('all', *GROUPS), default='all')
     parser.add_argument('--case', action='append', choices=[name for name, _, _ in cases('all')])
@@ -75,12 +77,22 @@ def main():
     suite = Suite(args.output, args.build, executor=args.executor)
     mount = '/tmp/md-policy-' + suite.report['id']
     try:
-        store = args.store or suite.installed_environment(args.name)['store']
+        if args.scratch:
+            root, store = suite.base + '/root', suite.base + '/store'
+            suite.command(['mkdir', '-p', root + mount, root + '/proc', root + '/dev'])
+            service = suite.base + '/service'
+            suite.stage_binary(args.build / 'libshroot_guest_service.so', service)
+            suite.command([service, '--import', root, store])
+        else:
+            store = args.store or suite.installed_environment(args.name)['store']
+        binaries = suite.base + '/fixtures'
+        suite.command(['mkdir', binaries])
         for fixture in sorted({item[1] for item in selected}):
             binary = 'libshroot_guest_' + fixture + '.so'
-            suite.upload(args.build / binary, suite.base + '/' + binary)
-            suite.chmod('755', suite.base + '/' + binary)
-        with suite.guest_directories(suite.guest(store, '--user', '0:0'), mount, quiet=True):
+            suite.stage_binary(args.build / binary, binaries + '/' + binary, mode='755')
+        directories = nullcontext() if args.scratch else suite.guest_directories(
+            suite.guest(store, '--user', '0:0'), mount, quiet=True)
+        with directories:
             for entry in ((0, 1) if args.entry == 'both' else (int(args.entry == 'lazy'),)):
                 for name, fixture, options in selected:
                     record = dict(name=name, entry=entry, passed=False)
@@ -89,7 +101,7 @@ def main():
                         output = suite.command(suite.guest(store, '--user', '0:0',
                             *(['--diagnostics'] if args.diagnostics else []),
                             '--env', 'SHROOT_MACHINE_ENTRY=' + str(entry),
-                            '--bind-ro', suite.base, mount, '--deadline-seconds', '60', '--',
+                            '--bind-ro', binaries, mount, '--deadline-seconds', '60', '--',
                             mount + '/libshroot_guest_' + fixture + '.so', *options), timeout=75, quiet=True)
                         assert 'PASS' in output and 'FAIL' not in output, output
                         record['passed'] = True
@@ -98,10 +110,7 @@ def main():
                     print(('PASS' if record['passed'] else 'FAIL') + f' {name} entry={entry}', flush=True)
         suite.report['passed'] = all(record['passed'] for record in suite.report['cases'])
     finally:
-        try:
-            suite.command(['rm', '-rf', suite.base], quiet=True)
-        finally:
-            suite.finish()
+        suite.finish_scratch()
     assert suite.report['passed'], 'Failed policy cases: ' + str(suite.output)
 
 

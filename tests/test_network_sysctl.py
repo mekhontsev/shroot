@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 import sys
 import tempfile
+from netlink_dump import socket_dump
 
 BASE = '/proc/sys/net/ipv4/'
 GLOBAL4 = ('ip_unprivileged_port_start', 'ping_group_range', 'ip_local_port_range',
@@ -73,6 +74,10 @@ def host_coexistence():
     after = snapshot()
     assert after == before, [(old, new) for old, new in zip(before, after) if old != new]
     print('PASS native parent proc remains native after managed child sysctl lookup', flush=True)
+
+
+def link_dump(stream, sequence):
+    return socket_dump(stream, sequence, 16, 16)  # RTM_NEWLINK, ifinfomsg
 
 
 def guest():
@@ -141,22 +146,7 @@ def guest():
         first.settimeout(5)
         request = struct.pack('=IHHII', 32, 18, 0x301, 71, 0) + bytes([socket.AF_INET6]) + bytes(15)
         assert first.sendto(request, (0, 0)) == len(request)
-        complete, links = False, 0
-        while not complete:
-            reply, source = first.recvfrom(65536)
-            assert source == (0, 0)
-            offset = 0
-            while offset < len(reply):
-                size, kind, flags, seq, port = struct.unpack_from('=IHHII', reply, offset)
-                assert seq == 71 and port == first.getsockname()[0] and kind in (3, 16)
-                if kind == 16:
-                    assert reply[offset + 16] == socket.AF_INET6
-                    links += 1
-                else:
-                    assert struct.unpack_from('=i', reply, offset + 16)[0] == 0
-                    complete = True
-                offset += (size + 3) & ~3
-        assert links == 1
+        assert [link[0] for link in link_dump(first, 71)] == [socket.AF_INET6]
         # Standalone nexthops are an empty catalogue, not an unsupported
         # subscription. Modern network managers subscribe before dumping it.
         first.setsockopt(270, 1, 32)  # SOL_NETLINK, ADD_MEMBERSHIP, NEXTHOP
@@ -207,16 +197,7 @@ def guest():
             credentials = next(value for level, kind, value in ancillary
                                if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS)
             assert struct.unpack('=iii', credentials) == (os.getpid(), os.getuid(), os.getgid())
-            complete = False
-            while not complete:
-                data, source = sender.recvfrom(65536)
-                assert source == (0, 0), source
-                offset = 0
-                while offset < len(data):
-                    size, kind, _, seq, _ = struct.unpack_from('=IHHII', data, offset)
-                    assert size >= 16 and seq == sequence and kind in (3, 16)
-                    complete |= kind == 3
-                    offset += (size + 3) & ~3
+            assert list(link_dump(sender, sequence))
         child = os.fork()
         if not child:
             os.setuid(1234)
@@ -479,28 +460,29 @@ def guest():
 
 
 def main():
+    from fixture_executor import FixtureExecutor
+    from python_fixture import PythonScript
+    from test_oci_services import Suite
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
     parser.add_argument('store')
     parser.add_argument('--entry', choices=('base', 'lazy'), default='lazy')
+    FixtureExecutor.add_argument(parser)
     args = parser.parse_args()
-    from test_oci_services import Suite
-    suite = Suite(args.build, args.build, machine_entry=args.entry == 'lazy')
+    suite = Suite(args.build, args.build, machine_entry=args.entry == 'lazy', executor=args.executor)
     target = '/tmp/md-net-sysctl-' + suite.report['id']
-    prefix = [suite.runner, '--store', args.store, '--user', '0:0']
     try:
-        suite.upload(Path(__file__), suite.base + '/test.py')
-        with suite.guest_directories(prefix, target):
-            suite.command(prefix + suite.entry_options + ['--network', 'host', '--bind-ro', suite.base, target,
-                                    '--deadline-seconds', '30', '--', '/usr/bin/python3', target + '/test.py', '--host-guest'],
-                          timeout=50)
-            suite.command(prefix + suite.entry_options + ['--network', 'routed', '--bind-ro', suite.base, target, '--deadline-seconds', '60', '--',
-                                    '/usr/bin/unshare', '--net', '--mount', '--pid', '--fork',
-                                    '/usr/bin/python3', target + '/test.py', '--guest'],
-                          timeout=80)
+        prefix = suite.guest(args.store, '--user', '0:0')
+        script = PythonScript(suite, __file__, target, modules=('netlink_dump.py',))
+        with suite.guest_directories(prefix, target, recursive=True):
+            script.run([*prefix, '--network', 'host'], 'PASS native parent proc',
+                       args=('--host-guest',), deadline=30)
+            script.run([*prefix, '--network', 'routed'], 'PASS repeated sysctl opens',
+                       wrapper=('/usr/bin/unshare', '--net', '--mount', '--pid', '--fork'),
+                       args=('--guest',), deadline=60)
         suite.report['passed'] = True
     finally:
-        suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

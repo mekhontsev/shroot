@@ -122,11 +122,21 @@ md_guest_watch_return:
 .global md_guest_allocate
 .type md_guest_allocate, %function
 md_guest_allocate:
-    adrp x20, md_page_size
-    ldr x20, [x20, :lo12:md_page_size]
+    bl md_guest_stack_reserve
+    MARKER md_guest_allocated
+.size md_guest_allocate, .-md_guest_allocate
+
+/* Bootstrap calls this directly; later leases can enter with no usable SP.
+ * The raw syscall leaf only executes svc and ret. */
+.global md_guest_stack_reserve
+.type md_guest_stack_reserve, %function
+md_guest_stack_reserve:
+    mov x12, x30
+    adrp x10, md_page_size
+    ldr x10, [x10, :lo12:md_page_size]
     mov x0, #0
     mov x1, #MD_TASK_STACK_SIZE
-    add x1, x1, x20, lsl #1
+    add x1, x1, x10, lsl #1
     mov x2, #0
     mov x3, #0x22
     mov x4, #-1
@@ -134,25 +144,26 @@ md_guest_allocate:
     mov x8, #__NR_mmap
     bl md_raw_syscall
     tbnz x0, #63, 2f
-    mov x19, x0
-    add x0, x0, x20
+    mov x9, x0
+    add x0, x0, x10
     mov x1, #MD_TASK_STACK_SIZE
     mov x2, #3
     mov x8, #__NR_mprotect
     bl md_raw_syscall
     tbnz x0, #63, 1f
-    add x0, x19, #MD_TASK_STACK_SIZE
-    add x0, x0, x20
+    add x0, x9, #MD_TASK_STACK_SIZE
+    add x0, x0, x10
     b 2f
 1:
-    mov x21, x0
-    mov x0, x19
+    mov x11, x0
+    mov x0, x9
     mov x1, #MD_TASK_STACK_SIZE
-    add x1, x1, x20, lsl #1
+    add x1, x1, x10, lsl #1
     mov x8, #__NR_munmap
     bl md_raw_syscall
-    mov x0, x21
+    mov x0, x11
 2:
-    MARKER md_guest_allocated
-.size md_guest_allocate, .-md_guest_allocate
+    mov x30, x12
+    ret
+.size md_guest_stack_reserve, .-md_guest_stack_reserve
 .section .note.GNU-stack,"",%progbits

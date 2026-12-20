@@ -6,6 +6,7 @@
 #include "fd_admission.h"
 #include "epoll_wait.h"
 int readiness_waiting(const struct thread *);
+void readiness_pwait2_admitted(void);
 
 enum { READINESS_NATIVE_QUEUE, READINESS_TASK_QUEUE, READINESS_QUEUES };
 

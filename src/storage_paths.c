@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int md_storage_directory_path(int directory,char *path,size_t size) {
@@ -18,12 +19,31 @@ int md_storage_directory_path(int directory,char *path,size_t size) {
     memcpy(path,resolved,length+1); return 0;
 }
 
-int md_storage_source_path(const char *directory,const char *source,char *out,size_t size) {
+static int source_path(const char *directory,const char *source,char *out,size_t size) {
     if (!directory || *directory!='/' || !source || !*source || size<2) return -EINVAL;
+    int n=*source=='/' ? snprintf(out,size,"%s",source)
+        : snprintf(out,size,"%s/%s",directory,source);
+    return n<0 || (size_t)n>=size ? -ENAMETOOLONG : 0;
+}
+
+int md_storage_source_parent(const char *directory,const char *source,struct stat *st,
+                             char *out,size_t size) {
     char joined[PATH_MAX];
-    int n=*source=='/' ? snprintf(joined,sizeof(joined),"%s",source)
-        : snprintf(joined,sizeof(joined),"%s/%s",directory,source);
-    if (n<0 || n>=(int)sizeof(joined)) return -ENAMETOOLONG;
+    int r=source_path(directory,source,joined,sizeof(joined));
+    if (r) return r;
+    /* A backing directory may be gone. Resolve its owner independently,
+     * leaving intermediate ".." components to the kernel. */
+    size_t n=strlen(joined);
+    while (n>1 && (joined[n-1]=='/' || (joined[n-1]=='.' && joined[n-2]=='/'))) joined[--n]=0;
+    char *last=strrchr(joined,'/');
+    if (!last || last==joined) return -EINVAL;
+    if (!strcmp(last+1,"..")) {
+        if (n+sizeof("/..")>sizeof(joined)) return -ENAMETOOLONG;
+        memcpy(joined+n,"/..",sizeof("/.."));
+    } else *last=0;
+    if (!stat(joined,st)) return S_ISDIR(st->st_mode) ? 0 : -ENOTDIR;
+    if (errno!=ENOENT) return -errno;
+    if (size<2) return -ENAMETOOLONG;
     size_t used=1;
     out[0]='/';
     for (const char *p=joined; *p;) {
@@ -40,7 +60,10 @@ int md_storage_source_path(const char *directory,const char *source,char *out,si
         if (used>1) out[used++]='/';
         memcpy(out+used,start,length); used+=length;
     }
-    out[used]=0; return 0;
+    if (used==1) return -EINVAL;
+    out[used]=0;
+    if (stat(out,st)) return -errno;
+    return S_ISDIR(st->st_mode) ? 0 : -ENOTDIR;
 }
 
 int md_storage_relative_path(const char *directory,const char *target,char *path,size_t size) {
@@ -84,13 +107,9 @@ static void rebase(sqlite3_context *context,int argc,sqlite3_value **argv) {
         roots->error=-EINVAL;
         sqlite3_result_error(context,"Invalid source path",-1); return;
     }
-    char absolute[PATH_MAX],relative[PATH_MAX];
-    int r=0;
-    char joined[PATH_MAX];
-    int n=*path=='/' ? snprintf(joined,sizeof(joined),"%s",path)
-        : snprintf(joined,sizeof(joined),"%s/%s",roots->previous,path);
-    if (n<0 || n>=(int)sizeof(joined)) r=-ENAMETOOLONG;
-    else if (!realpath(joined,absolute)) r=-errno;
+    char absolute[PATH_MAX],relative[PATH_MAX],joined[PATH_MAX];
+    int r=source_path(roots->previous,path,joined,sizeof(joined));
+    if (!r && !realpath(joined,absolute)) r=-errno;
     if (!r && roots->boundary) {
         size_t length=strlen(roots->boundary);
         if (strncmp(absolute,roots->boundary,length) ||

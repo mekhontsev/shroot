@@ -10,6 +10,7 @@
 #include "test_network_fixture.h"
 #include "guest_identity.h"
 #include <assert.h>
+#include "test_netlink_reply.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -382,9 +383,8 @@ static void forget_connections(struct md_network_namespace *n,const struct md_id
     assert(md_network_conntrack(n,identity,&request,sizeof(request),0,0,reply,sizeof(reply),&failure)==-EAGAIN);
     assert(connection_count(n)==count);
     long size=md_network_conntrack(n,identity,&request,sizeof(request),0,0,reply,sizeof(reply),NULL);
-    assert(size>=(long)NLMSG_LENGTH(sizeof(struct nlmsgerr)));
     struct nlmsghdr *header=(void *)reply;
-    assert(header->nlmsg_type==NLMSG_ERROR && !((struct nlmsgerr *)NLMSG_DATA(header))->error);
+    assert(!test_netlink_ack(header,size)->error);
     assert(!connection_count(n));
 }
 static int handoff_received(int fd,struct md_fd_object *endpoint,const struct md_inet_address *source,

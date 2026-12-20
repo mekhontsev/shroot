@@ -10,29 +10,27 @@
 #include <time.h>
 #include <poll.h>
 
-static int has_extension(const char *extensions, const char *name)
+#include "graphics_extension.h"
+#include "test_clock.h"
+
+static unsigned component(unsigned long pixel, unsigned long mask)
 {
-    size_t length = strlen(name);
-    const char *match = extensions;
-    while (match && (match = strstr(match, name))) {
-        if ((match == extensions || match[-1] == ' ') &&
-            (match[length] == '\0' || match[length] == ' '))
-            return 1;
-        match += length;
-    }
-    return 0;
+    if (!mask) return 256;
+    unsigned shift = __builtin_ctzl(mask);
+    unsigned long maximum = mask >> shift;
+    return (unsigned)((((pixel & mask) >> shift) * UINT64_C(255) + maximum / 2) / maximum);
 }
 
-static int expected_pixel(unsigned long pixel)
+static int expected_pixel(unsigned long pixel, const XImage *image)
 {
-    return (pixel & 0xffffff) == 0x33994c ||
-           (pixel & 0xffffff) == 0x33994d;
+    unsigned blue = component(pixel, image->blue_mask);
+    return component(pixel, image->red_mask) == 51 && component(pixel, image->green_mask) == 153 &&
+           (blue == 76 || blue == 77);
 }
 
 static int await_pixel(Display *display, Window window)
 {
-    struct timespec start, now;
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t start = md_test_now_ns();
     unsigned long pixel = 0;
     /* Bounded state probe: Vulkan presentation may follow GL completion.
      * Expiry fails the frame; a polling interval is not a readiness claim. */
@@ -41,16 +39,15 @@ static int await_pixel(Display *display, Window window)
         if (!image)
             return 5;
         pixel = XGetPixel(image, 0, 0);
+        int matched = expected_pixel(pixel, image);
         XDestroyImage(image);
-        if (expected_pixel(pixel)) {
+        if (matched) {
             printf("presented_pixel=%#lx\n", pixel);
             return 0;
         }
         struct timespec interval = {.tv_nsec = 10000000};
         nanosleep(&interval, NULL);
-        clock_gettime(CLOCK_MONOTONIC, &now);
-    } while ((now.tv_sec - start.tv_sec) * 1000000000LL +
-             now.tv_nsec - start.tv_nsec < 2000000000LL);
+    } while (md_test_now_ns() - start < UINT64_C(2000000000));
     fprintf(stderr, "unexpected presented_pixel=%#lx\n", pixel);
     return 6;
 }
@@ -62,7 +59,7 @@ int main(int argc, char **argv)
     Display *display = XOpenDisplay(NULL);
     if (!display)
         return 1;
-    int attributes[] = {GLX_RGBA, GLX_DOUBLEBUFFER, None};
+    int attributes[] = {GLX_RGBA, GLX_DOUBLEBUFFER, GLX_RED_SIZE, 8, GLX_GREEN_SIZE, 8, GLX_BLUE_SIZE, 8, None};
     XVisualInfo *visual = glXChooseVisual(display, DefaultScreen(display), attributes);
     if (!visual)
         return 2;
@@ -79,7 +76,9 @@ int main(int argc, char **argv)
         return 3;
     const char *extensions = glXQueryExtensionsString(display, visual->screen);
     int swap = has_extension(extensions, "GLX_EXT_swap_control");
-    printf("renderer=%s swap_control=%d\n", glGetString(GL_RENDERER), swap);
+    const GLubyte *renderer = glGetString(GL_RENDERER);
+    if (!renderer || !extensions) return 3;
+    printf("renderer=%s swap_control=%d\n", renderer, swap);
     fflush(stdout);
     if (swap) {
         unsigned interval = 0, maximum = 0;
@@ -112,7 +111,8 @@ int main(int argc, char **argv)
             break;
     }
     XWindowAttributes mapped;
-    XGetWindowAttributes(display, window, &mapped);
+    if (!XGetWindowAttributes(display, window, &mapped) || mapped.map_state != IsViewable)
+        return 8;
     printf("mapped=%d geometry=%d,%d %dx%d depth=%d\n", mapped.map_state,
            mapped.x, mapped.y, mapped.width, mapped.height, mapped.depth);
     fflush(stdout);

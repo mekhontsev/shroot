@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -42,10 +43,15 @@ static void modes(shroot_context *context) {
         assert(result.error == (i == 4 ? -EBUSY : -EPROTO));
     }
 }
+static FILE *capture_output(void) {
+    int fd=memfd_create("client-output",MFD_CLOEXEC); assert(fd>=0);
+    FILE *stream=fdopen(fd,"w+"); assert(stream);
+    return stream;
+}
 static void arguments(shroot_context *context, const char *directory) {
     shroot_store *store = NULL;
     assert(!shroot_store_open(context, directory, &store));
-    FILE *file = tmpfile(); assert(file);
+    FILE *file = capture_output();
     char *env[] = {"SHROOT_TEST_MODE=args", NULL};
     struct shroot_io io = {-1, fileno(file), -1, env};
     const char *argv[] = {"/bin/program", "spaces ' ; $(false)", "", NULL};
@@ -101,7 +107,7 @@ static void arguments(shroot_context *context, const char *directory) {
     assert(!result.error && !result.signal && result.exit_code == 42);
     shroot_library *library=NULL;
     assert(!shroot_library_open(context,"/missing/catalog with spaces",&library));
-    file=tmpfile(); assert(file);
+    file=capture_output();
     io=(struct shroot_io){-1,fileno(file),-1,env};
     struct shroot_install_options install={.kind=SHROOT_SOURCE_ROOTFS,.source="/input ' literal",
         .name="named",.resolver="nameserver 192.0.2.1\n"};
@@ -115,7 +121,7 @@ static void arguments(shroot_context *context, const char *directory) {
     assert(shroot_environment_install(library,&install,&io,&job)==-EINVAL && !job);
     install.kind=SHROOT_SOURCE_REGISTRY;
     install.source="alpine:latest";
-    file=tmpfile(); assert(file); io.output=fileno(file);
+    file=capture_output(); io.output=fileno(file);
     install.replace_resolver=1;
     assert(!shroot_environment_install(library,&install,&io,&job));
     assert(!wait_job(job).error);
@@ -132,7 +138,7 @@ static void arguments(shroot_context *context, const char *directory) {
         .source="https://example.invalid/rootfs.tar.zst",.ca_file="/private/ca.pem"};
     assert(shroot_environment_install(library,&install,&io,&job)==-EINVAL && !job);
     install.sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    file=tmpfile(); assert(file); io.output=fileno(file);
+    file=capture_output(); io.output=fileno(file);
     assert(!shroot_environment_install(library,&install,&io,&job));
     assert(!wait_job(job).error);
     rewind(file); memset(output,0,sizeof(output)); assert(fread(output,1,sizeof(output)-1,file)>0);

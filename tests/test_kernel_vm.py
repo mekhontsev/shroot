@@ -5,17 +5,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
-
-
-def sha256(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+from image_fixture_io import copy_hashed, file_sha256 as sha256
 
 
 def contract_archive(work, init, fixture, argv=None):
@@ -60,9 +55,13 @@ def write_archive(root, archive, init, binaries, argv, host_initramfs=(), report
     for name in directories:
         (root / name).mkdir()
         (root / name).chmod(0o755)
+    staged = {}
     for name, source in {'init': init, **binaries}.items():
-        shutil.copyfile(source, root / name)
+        with source.open('rb') as input_file, (root / name).open('wb') as output_file:
+            staged[name], _ = copy_hashed(input_file, output_file)
         (root / name).chmod(0o644 if name == 'rootfs.tar' else 0o755)
+    if report is not None:
+        report['stagedSha256'] = staged
     entries = [*directories, 'init', *binaries]
     if argv is not None:
         (root / 'runtime.argv').write_bytes(b''.join(os.fsencode(word) + b'\0' for word in argv))
@@ -126,6 +125,7 @@ def parse_options(argv):
     parser.add_argument('--qemu', default='qemu-system-aarch64')
     parser.add_argument('--accel', choices=ACCELERATORS, default='tcg',
                         help='Use kvm on ARM64 Linux or hvf on Apple silicon; no fallback')
+    parser.add_argument('--cpu', help='QEMU CPU model for TCG (default: max); KVM/HVF use the host CPU')
     parser.add_argument('--kernel', type=Path, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--fixture', type=Path)
@@ -172,6 +172,8 @@ def parse_options(argv):
         args.guest_args = argv[end + 1:]
     else:
         args = parser.parse_args(argv)
+    if args.cpu is not None and (not args.cpu or args.accel != 'tcg'):
+        parser.error('--cpu requires a nonempty TCG CPU model')
     return parser, args
 
 
@@ -223,10 +225,8 @@ def main():
                 names.append('image')
             paths = [args.build / f'libshroot_guest_{name}.so' for name in names]
             binaries = {'runtime/' + path.name: path for path in paths}
-            report['runtimeSha256'] = {name: sha256(path) for name, path in binaries.items()}
             if runtime:
                 binaries['rootfs.tar' if args.runtime_rootfs else 'work/contract'] = runtime
-                report['fixtureSha256'] = sha256(runtime)
                 observe = (['--env', 'SHROOT_TEST_REPORT_ENTRY=1'] if args.admission_only else
                            ['--diagnostics' if args.trace else '--statistics'])
                 report['observation'] = 'admission-only' if args.admission_only else observe[0][2:]
@@ -253,15 +253,22 @@ def main():
         else:
             report['fixtureArgv'] = ['/contract', *(args.guest_args if args.guest_args is not None else ['/work'])]
             binaries = {'contract': args.fixture}
-            report['fixtureSha256'] = sha256(args.fixture)
         if args.store_module:
             report['storeModules'] = []
             for i, module in enumerate(args.store_module):
                 binaries[f'modules/{i}.ko'] = module
-                report['storeModules'].append({'name': module.name, 'sha256': sha256(module)})
+                report['storeModules'].append({'name': module.name})
         archive = fixture_archive(work, init, binaries, report.get('runtimeArgv', report.get('fixtureArgv')),
                                   args.host_initramfs, report)
-        report.update({'kernelSha256': sha256(args.kernel), 'initSha256': sha256(init)})
+        staged = report['stagedSha256']
+        if not args.fixture:
+            report['runtimeSha256'] = {name: digest for name, digest in staged.items() if name.startswith('runtime/')}
+        if args.fixture or runtime:
+            fixture_name = 'contract' if args.fixture else 'rootfs.tar' if args.runtime_rootfs else 'work/contract'
+            report['fixtureSha256'] = staged[fixture_name]
+        for i, module in enumerate(report.get('storeModules', [])):
+            module['sha256'] = staged[f'modules/{i}.ko']
+        report.update({'kernelSha256': sha256(args.kernel), 'initSha256': staged['init']})
         boot = ('console=ttyAMA0 rdinit=/init panic=-1 shroot.kernel_fixture=1 random.trust_cpu=on'
                 f' shroot.epoch={int(time.time())}')
         if args.nofile is not None:
@@ -275,6 +282,8 @@ def main():
             if args.outer:
                 boot += ' shroot.nested=1'
         machine, cpu, accelerator = ACCELERATORS[args.accel]
+        if args.cpu is not None:
+            cpu = args.cpu
         disk_args = []
         if disk_requested:
             if args.store_snapshot:
@@ -300,14 +309,16 @@ def main():
                    *disk_args, '-append', boot]
         report['command'] = command
         status, output = run_vm(command, work / 'serial.log', args.timeout, report, store)
-        if status or 'PASS kernel contract in VM status=0' not in output:
+        results = [line for line in output.splitlines(keepends=True)
+                   if line.startswith(('PASS kernel contract in VM ', 'FAIL kernel contract in VM '))]
+        if status or results != ['PASS kernel contract in VM status=0\n']:
             raise RuntimeError(f'VM contract failed (QEMU exit {status}); see {work}/serial.log')
         if store:
             expected = ([args.outer] if args.outer else []) + ['base' if args.base else 'lazy']
             actual = [record['admittedMode'] for record in report['admissions']]
             if actual[:len(expected)] != expected:
                 raise RuntimeError(f'Expected runtime admissions {expected}, observed {actual}')
-        if args.runtime_probe and 'machine-entry=1' not in output:
+        if args.runtime_probe and 'machine-entry=1\n' not in output.splitlines(keepends=True):
             raise RuntimeError('runtime exited without reporting machine entry')
         report['passed'] = True
     except Exception as error:

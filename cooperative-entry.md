@@ -1101,7 +1101,12 @@ terminal cleanup reconciles the receipt before releasing a borrowed table turn.
 For a borrowed close, observing its kernel result and restoring the actor are
 separate events. Losing the actor between them does not erase the result. If
 the requester exits first, the in-flight close retains its place in the table
-queue. A rejected resume at the syscall entry does not start the close.
+queue. A fresh task-gate `close` or `close_range` must pass its TRACE stop;
+resuming syscall entry alone does not start it. A replacement at an existing
+seccomp stop needs no second admission. Even after admission, fatal delivery
+can withdraw the operation. Only an exit stop retaining the exact call site,
+number and arguments with a positive FD proves this: neither close returns a
+positive value. FD zero is ambiguous because success also returns zero.
 If execution may have started but no result is known, Shroot never repeats the
 close. It retains the table turn and checks the FD entry through a stopped
 holder of that table. A verified empty slot retires only the loan metadata;

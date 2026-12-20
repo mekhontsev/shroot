@@ -7,6 +7,6 @@ fi
 src=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 build=$1
 shift
-cmake -S "$src" -B "$build" -G Ninja -DSHROOT_BUILD_TESTS=ON "$@"
+cmake -S "$src" -B "$build" -G Ninja "$@" -DSHROOT_BUILD_RUNTIME=ON -DSHROOT_BUILD_TESTS=ON
 cmake --build "$build" --target shroot-check-fixtures --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
-ctest --test-dir "$build" --output-on-failure
+ctest --test-dir "$build" --output-on-failure --no-tests=error

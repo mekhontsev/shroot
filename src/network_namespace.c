@@ -263,8 +263,8 @@ static unsigned socket_selectors(const struct md_fd_object *o) {
      * change its packet topology; retain the namespace owner's ioctl check. */
     return s->space->fabric->endpoints_enabled ? 0 : 1U<<MD_FD_SELECTOR_IOCTL;
 }
-static const struct md_fd_object_type socket_type={.destroy=namespace_socket_destroy,.selector_mask=socket_selectors};
-static const struct md_fd_object_type control_type={.destroy=socket_destroy,
+static const struct md_fd_object_type socket_type={.destroy=namespace_socket_destroy,.native_link=1,.selector_mask=socket_selectors};
+static const struct md_fd_object_type control_type={.destroy=socket_destroy,.native_link=1,
     .selectors=1U<<MD_FD_SELECTOR_PROC};
 struct md_fd_object *md_network_socket_new(struct md_network_namespace *n) {
     if (!md_network_namespace_managed(n)) { errno=EINVAL; return NULL; }

@@ -23,13 +23,41 @@
     } while (0)
 static uint64_t now(void) {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+    REQUIRE(!clock_gettime(CLOCK_MONOTONIC_RAW, &t));
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static void check_domains(VkInstance instance, VkPhysicalDevice physical, int khr) {
+    PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT get_domains =
+        (void *)vkGetInstanceProcAddr(instance, khr ? "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR"
+                                                   : "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT");
+    REQUIRE(get_domains);
+    uint32_t count;
+    CHECK(get_domains(physical, &count, NULL));
+    REQUIRE(count);
+    VkTimeDomainEXT *domains = calloc(count, sizeof(*domains));
+    REQUIRE(domains);
+    CHECK(get_domains(physical, &count, domains));
+    int gpu = 0, raw = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        gpu |= domains[i] == VK_TIME_DOMAIN_DEVICE_EXT;
+        raw |= domains[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT;
+    }
+    free(domains);
+    REQUIRE(gpu && raw);
+}
+
+/* Compare elapsed ticks within one short submission. A wrapped counter is
+ * valid; a backward jump or an ambiguous half-range interval is not. */
+static int ordered(uint64_t mask, uint64_t start, uint64_t first, uint64_t last, uint64_t end) {
+    uint64_t a = (first - start) & mask, b = (last - start) & mask, span = (end - start) & mask;
+    return a <= b && b <= span && span <= mask / 2;
 }
 
 int main(int argc, char **argv) {
     int disabled = argc > 1 && !strcmp(argv[1], "disabled");
     int khr = argc > 1 && !strcmp(argv[1], "khr");
+    if (argc > 2 || (argc == 2 && !khr && !disabled)) return 64;
     VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                             .apiVersion = VK_API_VERSION_1_2};
     VkInstanceCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -38,8 +66,10 @@ int main(int argc, char **argv) {
     CHECK(vkCreateInstance(&ii, NULL, &instance));
     uint32_t n = 1;
     VkPhysicalDevice physical;
-    CHECK(vkEnumeratePhysicalDevices(instance, &n, &physical));
-    REQUIRE(n);
+    /* Qualify the first device reported by the selected loader. A second
+     * available device doesn't invalidate that sample. */
+    VkResult enumeration = vkEnumeratePhysicalDevices(instance, &n, &physical);
+    REQUIRE((enumeration == VK_SUCCESS || enumeration == VK_INCOMPLETE) && n == 1);
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
     CHECK(vkEnumerateDeviceExtensionProperties(physical, NULL, &n, NULL));
@@ -54,18 +84,20 @@ int main(int argc, char **argv) {
             hasKhr = 1;
     }
     free(ext);
-    printf("device=%s period=%g calibrated=%d\n", props.deviceName, props.limits.timestampPeriod,
-           has);
+    printf("device=%s period=%g calibrated=%d khr=%d\n", props.deviceName, props.limits.timestampPeriod,
+           has, hasKhr);
     REQUIRE(has != disabled);
     REQUIRE(hasKhr == has);
+    if (has) check_domains(instance, physical, khr);
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, NULL);
     VkQueueFamilyProperties *families = calloc(n, sizeof(*families));
     REQUIRE(families);
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &n, families);
     uint32_t family = 0;
-    while (family < n && !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+    while (family < n && (!(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
+                          !families[family].timestampValidBits))
         ++family;
-    REQUIRE(family < n && families[family].timestampValidBits);
+    REQUIRE(family < n && families[family].timestampValidBits <= 64);
     uint32_t bits = families[family].timestampValidBits;
     free(families);
     uint64_t mask = bits == 64 ? UINT64_MAX : ((UINT64_C(1) << bits) - 1);
@@ -120,8 +152,9 @@ int main(int argc, char **argv) {
         uint64_t before[2] = {0}, after[2] = {0}, deviation = 0, result[2];
         if (has) {
             REQUIRE(calibrated);
+            uint64_t start = now();
             CHECK(calibrated(device, 2, infos, before, &deviation));
-            REQUIRE(deviation > 0);
+            REQUIRE(deviation > 0 && before[1] >= start && before[1] <= now());
         }
         VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                            .commandBufferCount = 1,
@@ -136,15 +169,13 @@ int main(int argc, char **argv) {
         if (has)
             CHECK(calibrated(device, 2, infos, after, &deviation));
         uint64_t cpu1 = now();
-        REQUIRE((result[0] & mask) <= (result[1] & mask));
-        if (has) {
-            REQUIRE((before[0] & mask) <= (result[0] & mask));
-            REQUIRE((result[1] & mask) <= (after[0] & mask));
-            REQUIRE(after[1] >= cpu0 && after[1] <= cpu1 && before[1] <= after[1]);
-        }
         printf("sample=%d gpu=%" PRIu64 "..%" PRIu64 " calibrated=%" PRIu64 "..%" PRIu64
                " deviation=%" PRIu64 "\n",
                i, result[0], result[1], before[0], after[0], deviation);
+        if (has) {
+            REQUIRE(ordered(mask, before[0], result[0], result[1], after[0]));
+            REQUIRE(deviation > 0 && after[1] >= cpu0 && after[1] <= cpu1 && before[1] <= after[1]);
+        } else REQUIRE(ordered(mask, result[0], result[0], result[1], result[1]));
     }
     vkDestroyFence(device, fence, NULL);
     vkDestroyCommandPool(device, pool, NULL);

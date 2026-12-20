@@ -252,7 +252,10 @@ follows a replacement symlink.
 
 Pruning checks the complete dependency graph before deleting unreferenced
 stores, removes dependents before their sources, and retains layers used by
-surviving stores. Unknown stores and cycles fail explicitly. An indexed in-memory
+surviving stores. Dependencies identify the containing directory by device and
+inode, so alternate paths to the same store protect it even when its backing
+objects are missing. Only catalog paths are used for deletion.
+Unknown stores and cycles fail explicitly. An indexed in-memory
 graph avoids repeated whole-library scans for long source chains; it is not
 another persistent database or work on the syscall path. Native leases still
 arbitrate live use. Completed-removal journals and unpublished input files use

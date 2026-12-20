@@ -25,8 +25,7 @@ class CliHelpTest(unittest.TestCase):
     def test_probe_uses_selected_runtime_and_preserves_its_status(self):
         with tempfile.TemporaryDirectory(prefix="shroot-probe-") as directory:
             helper = Path(directory) / "libshroot_guest_supervisor.so"
-            helper.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"; exit 42\n")
-            helper.chmod(0o700)
+            helper.symlink_to((BUILD / "client-fixture/libshroot_guest_image.so").resolve(strict=True))
             run = subprocess.run([BUILD / "shroot", "--runtime", directory, "--probe"],
                                  capture_output=True, text=True)
             self.assertEqual(42, run.returncode, run.stderr)
@@ -131,7 +130,7 @@ class LibraryTest(FixtureWatchdog, unittest.TestCase):
         self.assertTrue((self.root / "work").is_dir())
         default("restore", "copy.tar.zst", "--name", "work")
         store = Path(json.loads(default("resolve", "work"))["store"])
-        default("exec", os.path.relpath(store, self.root), "--", "/bin/client-guest", "exit42", code=42)
+        default("exec", os.path.relpath(store, self.root.resolve()), "--", "/bin/client-guest", "exit42", code=42)
 
     def test_host_default_and_explicit_library_have_distinct_precedence(self):
         host = dict(os.environ, SHROOT_LIBRARY=str(self.root / "host library"))
@@ -336,13 +335,22 @@ class LibraryTest(FixtureWatchdog, unittest.TestCase):
     def test_alias_and_dependent_protect_selected_store(self):
         base, base_record = self.synthetic("base")
         middle, middle_record = self.synthetic("middle", ["../" + base.name + "/objects"])
-        work, work_record = self.synthetic("work", [middle / "objects"])
+        # A recorded absolute path can name the same store through a parent
+        # alias, even when its objects directory is no longer present.
+        alias_root = self.root / "instances-alias"
+        alias_root.symlink_to(self.library / "instances", target_is_directory=True)
+        layer = self.library / "layers" / ("layer-v1-" + "a" * 64)
+        layer.mkdir()
+        work, work_record = self.synthetic("work", [
+            alias_root / middle.name / "objects",
+            alias_root / ".." / "layers" / layer.name / "objects",
+        ])
         self.call("remove", "base", code=1)
         self.call("remove", "middle", code=1)
         base_record.unlink()
         middle_record.unlink()
         self.call("prune")
-        self.assertTrue(base.exists() and middle.exists())
+        self.assertTrue(base.exists() and middle.exists() and layer.exists())
         alias = self.library / "names/alias.json"
         data = json.loads(work_record.read_text())
         data["name"] = "alias"
@@ -358,17 +366,21 @@ class LibraryTest(FixtureWatchdog, unittest.TestCase):
         finally:
             os.close(lock)
         self.call("prune")
-        self.assertFalse(base.exists() or middle.exists() or work.exists())
+        self.assertFalse(base.exists() or middle.exists() or work.exists() or layer.exists())
 
     def test_cycles_and_unknown_store_fail_before_removal(self):
         a, ar = self.synthetic("a")
-        b, br = self.synthetic("b", [a / "objects"])
+        alias = self.root / "alias-to-a"
+        alias.symlink_to(a, target_is_directory=True)
+        b, br = self.synthetic("b", [alias / "objects"])
         ar.unlink()
         br.unlink()
-        with closing(sqlite3.connect(a / "namespace.db")) as db, db:
-            db.execute("INSERT INTO sources VALUES(?)", (str(b / "objects"),))
-        self.call("prune", code=1)
-        self.assertTrue(a.exists() and b.exists())
+        for parent in (b, b / "gone" / ".."):
+            with closing(sqlite3.connect(a / "namespace.db")) as db, db:
+                db.execute("DELETE FROM sources")
+                db.execute("INSERT INTO sources VALUES(?)", (str(parent / "objects"),))
+            self.call("prune", code=1)
+            self.assertTrue(a.exists() and b.exists())
         (a / "namespace.db").write_bytes(b"not SQLite")
         self.call("prune", code=1)
         self.assertTrue(a.exists() and b.exists())

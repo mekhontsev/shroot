@@ -4,8 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
-import subprocess
-import sys
+from browser_receipt import run_browser
 import uuid
 
 
@@ -23,28 +22,21 @@ def main():
     try:
         for index in range(args.repeat):
             marker = "MD-JS-500500-" + str(index)
+            work = "/tmp/md-renderer-" + tag + "-" + str(index)
             page = ('data:text/html,<body><script>let s=0;for(let i=1;i<=1000;i++)s+=i;'
                     'document.body.textContent="MD-JS-"+s+"-' + str(index) + '";</script>')
-            command = [sys.executable, str(Path(__file__).with_name("run.py")),
-                       "--build", str(args.build), "--store", args.store,
+            command = ["--build", str(args.build), "--store", args.store,
                        "--scope", "renderer-seccomp-only", "--deadline-seconds", "30", "--quiet",
+                       "--user", "2000:2000", "--work-dir", work,
                        "--expect-output", marker, "--", "/usr/lib/chromium/chromium", "--no-sandbox",
                        "--renderer-cmd-prefix=/usr/bin/python3 /tmp/renderer-prefix.py", "--headless",
                        "--disable-background-networking", "--no-first-run", "--disable-component-update",
-                       "--user-data-dir=/tmp/md-renderer-" + tag + "-" + str(index), "--dump-dom", page]
-            # EVENT_WAIT: subprocess completion; its owned-tree deadline is 30 s.
-            # The runner remains responsible for cancellation and console cleanup.
-            completed = subprocess.run(command, text=True, capture_output=True)
-            print(completed.stdout, end="", flush=True)
-            print(completed.stderr, end="", file=sys.stderr, flush=True)
-            paths = re.findall(r"^Report: (.+)$", completed.stdout, re.MULTILINE)
-            assert len(paths) == 1, "missing exact process report"
-            run = json.loads(Path(paths[0]).read_text())
-            entry = {"report": paths[0], "verified": False}
+                       "--user-data-dir=" + work + "/profile", "--dump-dom", page]
+            returncode, path, run, output = run_browser(command)
+            entry = {"report": path, "verified": False}
             report["runs"].append(entry)
-            assert completed.returncode == 0 and run["workloadCompleted"] and run["consoleClosed"]
-            assert run["adapter"] == "experimental-TRACE-USER_NOTIF-fstat"
-            output = run["commands"][-1]["output"]
+            assert returncode == 0 and run["workloadCompleted"] and run["consoleClosed"]
+            assert run["productionAdapter"] and run["scope"] == "renderer-seccomp-only"
             renderers = {int(pid) for pid in re.findall(r"RENDERER_PROBE pid=(\d+) ", output)}
             filters = {int(pid): int(size) for pid, size in re.findall(
                 r"PROBE installed-filter pid=(\d+) instructions=(\d+)", output)}

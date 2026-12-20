@@ -33,7 +33,7 @@ static void destroy(struct md_fd_object *object) {
     if (node->pin>=0) close(node->pin);
     pthread_mutex_destroy(&node->lock); free(node);
 }
-static const struct md_fd_object_type type={.destroy=destroy};
+static const struct md_fd_object_type type={.destroy=destroy,.native_link=1};
 int md_descriptor_inode_is(const struct md_fd_object *object) { return object && object->type==&type; }
 static struct descriptor_inode *allocate(void) {
     struct descriptor_inode *node=calloc(1,sizeof(*node)); if (!node) return NULL;

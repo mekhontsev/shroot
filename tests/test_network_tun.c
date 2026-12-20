@@ -41,11 +41,14 @@ static void *cable_run(void *context) {
     unsigned char packet[65536];
     for(;;) {
         /* EVENT_WAIT: packet readiness or explicit test shutdown. */
-        assert(poll(fds,3,5000)>0);
-        if(fds[2].revents) return NULL;
+        int ready=poll(fds,3,-1);
+        if(ready<0 && errno==EINTR) continue;
+        assert(ready>0);
+        if(fds[2].revents) { assert(fds[2].revents==POLLIN); return NULL; }
         for(unsigned i=0;i<2;++i) {
+            if(!fds[i].revents) continue;
+            assert(fds[i].revents==POLLIN);
             struct md_control_file a=c->tun[i],b=c->tun[1-i];
-            a.ops->poll(a.context);
             for(unsigned budget=0;budget<64;++budget) {
                 long size=a.ops->read(a.context,NULL,packet,sizeof(packet),0);
                 if(size==-EAGAIN) break;
@@ -470,26 +473,31 @@ static void retiring_neighbor(int tap) {
     assert(!n->listeners); n->listeners=&listener;
     pthread_mutex_unlock(&n->fabric->lock);
     assert(!md_network_stack_arp(n,SIOCSARP,&arp));
-    struct { struct md_network_packet packet; struct nlmsghdr h; struct ndmsg m; } event;
-    assert(recv(updates[1],&event,sizeof(event),MSG_DONTWAIT)<0 && errno==EAGAIN);
+    struct test_route_event event;
+    assert(!test_route_event_read(updates[1],&event));
     if (tap) md_control_file_release(f);
     else md_network_namespace_release(peer);
     assert(!md_network_interface_find(n,index,NULL));
     uint32_t expected=listener.groups.mask;
-    ssize_t size;
-    while ((size=recv(updates[1],&event,sizeof(event),MSG_DONTWAIT))>=0) {
-        assert(size==sizeof(event));
-        unsigned group=event.packet.group;
+    while (test_route_event_read(updates[1],&event)) {
+        unsigned group=event.envelope.group;
         assert(group && group<=32 && (expected&(1U<<(group-1))));
         expected&=~(1U<<(group-1));
         if (group==RTNLGRP_NEIGH) {
-            assert(event.h.nlmsg_type==RTM_DELNEIGH);
-            assert(event.m.ndm_family==AF_INET && event.m.ndm_ifindex==(int)index);
-        } else if (group==RTNLGRP_LINK) assert(event.h.nlmsg_type==RTM_DELLINK);
-        else if (group==RTNLGRP_IPV4_IFADDR) assert(event.h.nlmsg_type==RTM_DELADDR);
-        else assert(event.h.nlmsg_type==RTM_DELROUTE);
+            const struct ndmsg *m=test_route_event_body(&event,group,RTM_DELNEIGH,sizeof(*m));
+            assert(m->ndm_family==AF_INET && m->ndm_ifindex==(int)index);
+        } else if (group==RTNLGRP_LINK) {
+            const struct ifinfomsg *m=test_route_event_body(&event,group,RTM_DELLINK,sizeof(*m));
+            assert(m->ifi_index==(int)index);
+        } else if (group==RTNLGRP_IPV4_IFADDR) {
+            const struct ifaddrmsg *m=test_route_event_body(&event,group,RTM_DELADDR,sizeof(*m));
+            assert(m->ifa_family==AF_INET && m->ifa_index==index);
+        } else {
+            const struct rtmsg *m=test_route_event_body(&event,RTNLGRP_IPV4_ROUTE,RTM_DELROUTE,sizeof(*m));
+            assert(m->rtm_family==AF_INET);
+        }
     }
-    assert(!expected && errno==EAGAIN);
+    assert(!expected);
     pthread_mutex_lock(&n->fabric->lock);
     n->listeners=NULL;
     pthread_mutex_unlock(&n->fabric->lock);

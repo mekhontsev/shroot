@@ -67,6 +67,15 @@ def guest_command(runner, store, *options):
     return [runner, '--store', store, *options]
 
 
+def guest_tool(prefix, name, *arguments):
+    """Resolve fixture utilities in the guest, independently of the workload's environment."""
+    # The low-level launcher opens the exact pathname. Some guests provide
+    # only sh in /bin and have no login shell to select their system profile.
+    return [*prefix, '--', '/bin/sh', '-ec',
+            'PATH=${PATH:+$PATH:}/nix/var/nix/profiles/system/sw/bin; exec "$@"',
+            'fixture', name, *arguments]
+
+
 def check_installed_comparison(parser, executor, profile):
     if executor != 'shell':
         parser.error('--compare-installed requires --executor shell: local has no installed adapter '

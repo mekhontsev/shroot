@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/prctl.h>
@@ -95,12 +96,13 @@ static void descriptor_paths(const char *self) {
     descriptor_path(fd,"/tmp/md-fd-moved/file (deleted)");
     descriptor_path(next,"/tmp/md-fd-moved/file");
     assert(!link("/tmp/md-fd-moved/file","/tmp/md-fd-moved/alias"));
+    int alias=open("/tmp/md-fd-moved/alias",O_RDONLY); assert(alias>=0);
     assert(!unlink("/tmp/md-fd-moved/file"));
-    char path[64], value[4096]; snprintf(path,sizeof(path),"/proc/self/fd/%d",next);
-    errno=0; assert(readlink(path,value,sizeof(value))==-1 && errno==ENOTSUP);
-    close(next); close(copy); close(fd);
+    descriptor_path(next,"/tmp/md-fd-moved/file (deleted)");
+    descriptor_path(alias,"/tmp/md-fd-moved/alias");
+    close(alias); close(next); close(copy); close(fd);
     assert(!unlink("/tmp/md-fd-moved/alias") && !rmdir("/tmp/md-fd-moved"));
-    puts("PASS FD paths: parent rename, dup/fork/exec, deleted identity, name reuse and alias uncertainty");
+    puts("PASS FD paths: parent rename, dup/fork/exec, name reuse and distinct hardlink origins");
 }
 static void descriptors(void) {
     int native = open("/dev/pts", O_PATH | O_DIRECTORY | O_CLOEXEC); assert(native >= 0);
@@ -344,7 +346,11 @@ static void capabilities(const char *self) {
         struct __user_cap_header_struct wrong={0};
         errno=0; assert(syscall(SYS_capget,&wrong,c)==-1 && errno==EINVAL && wrong.version==_LINUX_CAPABILITY_VERSION_3);
         errno=0; assert(syscall(SYS_capget,(void *)1,c)==-1 && errno==EFAULT);
-        caps_read(c); c[0].permitted|=1U<<CAP_SYS_ADMIN;
+        caps_read(c);
+        c[0].effective&=~(1U<<CAP_SYS_ADMIN);
+        c[0].permitted&=~(1U<<CAP_SYS_ADMIN);
+        assert(!caps_write(c));
+        c[0].permitted|=1U<<CAP_SYS_ADMIN;
         errno=0; assert(caps_write(c)==-1 && errno==EPERM);
         assert(!prctl(PR_SET_KEEPCAPS,1,0,0,0));
         assert(!syscall(SYS_setresuid,999,999,999)); caps_read(c);
@@ -375,6 +381,17 @@ static void capabilities(const char *self) {
     }
     child_ok(child); puts("PASS capabilities protected copies, drops, keepcaps, exec, ambient, securebits, seccomp precedence");
 }
+static void check_file_exec(int fd,const char *path,int nnp,int grant) {
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        assert(!syscall(SYS_setresgid,999,999,999) && !syscall(SYS_setresuid,999,999,999));
+        errno=0; assert(fremovexattr(fd,"security.capability")==-1 && errno==EPERM);
+        if (nnp) assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        execl(path,path,"filecap-exec",grant ? "grant" : "deny",NULL);
+        perror("filecap exec"); _exit(90);
+    }
+    child_ok(child);
+}
 static void file_capabilities(const char *self) {
     const char *path="/tmp/md-filecap", *alias="/tmp/md-filecap-link";
     int source=open(self,O_RDONLY), fd=open(path,O_CREAT|O_EXCL|O_RDWR,0755);
@@ -398,20 +415,22 @@ static void file_capabilities(const char *self) {
     errno=0; assert(flistxattr(fd,buffer,1)==-1 && errno==ERANGE);
     assert(!link(path,alias) && !unlink(path));
     assert(getxattr(alias,"security.capability",copy,sizeof(copy))==sizeof(value));
-    pid_t child=fork(); assert(child>=0);
-    if (!child) {
-        assert(!syscall(SYS_setresgid,999,999,999) && !syscall(SYS_setresuid,999,999,999));
-        errno=0; assert(fremovexattr(fd,"security.capability")==-1 && errno==EPERM);
-        execl(alias,alias,"filecap-exec",NULL); perror("filecap exec"); _exit(90);
-    }
-    child_ok(child);
+    assert(!close(fd));
+    fd=open(alias,O_RDONLY|O_CLOEXEC); assert(fd>=0);
+    int target=open(path,O_CREAT|O_EXCL|O_RDONLY,0600); assert(target>=0 && !close(target));
+    assert(!mount(alias,path,NULL,MS_BIND,NULL));
+    assert(!mount(NULL,path,NULL,MS_BIND|MS_REMOUNT|MS_NOSUID,NULL));
+    check_file_exec(fd,path,0,0);
+    check_file_exec(fd,alias,1,0);
+    check_file_exec(fd,alias,0,1);
+    assert(!umount2(path,0) && !unlink(path));
     assert(!fremovexattr(fd,"security.capability"));
     errno=0; assert(getxattr(alias,"security.capability",copy,sizeof(copy))==-1 && errno==ENODATA);
     assert(!setxattr(alias,"security.capability",value,sizeof(value),0));
     assert(!chown(alias,123,456));
     errno=0; assert(fgetxattr(fd,"security.capability",copy,sizeof(copy))==-1 && errno==ENODATA);
     close(fd); assert(!unlink(alias));
-    puts("PASS inode file capabilities: names/FDs, hardlinks/unlink, sizes, permissions, chown and nosuid exec");
+    puts("PASS inode file capabilities: names/FDs, hardlinks/unlink, sizes, permissions, chown, exec, NNP and nosuid");
 }
 static void host_identity(const char *self,const char *expected) {
     struct utsname host; assert(!uname(&host) && !strcmp(host.nodename,expected));
@@ -674,7 +693,7 @@ static void stack_boundary(void) {
 static void copy_attributes(void) {
     int fd=open("/etc/os-release",O_RDONLY|O_CLOEXEC); assert(fd>=0);
     const char *key="user.md-copy";
-    assert(!fsetxattr(fd,key,"copy",4,0));
+    assert(!fsetxattr(fd,key,"copy",4,XATTR_CREATE));
     char names[512],value[8]; ssize_t n=flistxattr(fd,names,sizeof(names)); assert(n>0);
     int found=0;
     for(ssize_t i=0;i<n;i+=strlen(names+i)+1) found|=!strcmp(names+i,key);
@@ -689,6 +708,8 @@ static void access_lists(void) {
     const char *access="system.posix_acl_access", *defaults="system.posix_acl_default";
     assert(!mkdir("/tmp/md-acl",0777));
     int dir=open("/tmp/md-acl",O_RDONLY|O_DIRECTORY); assert(dir>=0);
+    /* Check the file ACL as another user, independent of the launcher's umask. */
+    assert(!fchmod(dir,0755));
     assert(!fsetxattr(dir,defaults,&acl,sizeof(acl),XATTR_CREATE));
     mode_t old=umask(077);
     int fd=open("/tmp/md-acl/file",O_CREAT|O_EXCL|O_RDWR,0666); assert(fd>=0);
@@ -781,8 +802,12 @@ int main(int argc,char **argv) {
         struct utsname host; assert(argc==3 && !uname(&host) && !strcmp(host.nodename,argv[2])); return 0;
     }
     if (!strcmp(argv[1],"filecap-exec")) {
+        assert(argc==3 && (!strcmp(argv[2],"grant") || !strcmp(argv[2],"deny")));
+        unsigned expected=!strcmp(argv[2],"grant") ? 1U<<CAP_SETUID : 0;
         struct __user_cap_data_struct c[2]; caps_read(c);
-        assert(getuid()==999 && !c[0].effective && !c[1].effective); return 0;
+        assert(getuid()==999 && geteuid()==999 && getgid()==999 && getegid()==999);
+        assert(c[0].effective==expected && c[0].permitted==expected && !c[0].inheritable);
+        assert(!c[1].effective && !c[1].permitted && !c[1].inheritable); return 0;
     }
     if (!strcmp(argv[1],"caps-exec")) {
         struct __user_cap_data_struct c[2]; caps_read(c);

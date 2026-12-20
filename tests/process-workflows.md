@@ -25,6 +25,13 @@ values through original and newly mounted proc views, including denied writers
 and explicitly rejected strict overcommit. Repeat supported fixtures with
 `--kernel-profile linux-5.15` to exercise capability fallbacks.
 
+`test_clone3.py --build BUILD --store STORE` runs native controls followed by
+Base and Lazy in a prepared disposable store. It checks clone argument versions,
+child stacks/TLS, signal dispositions and delivery, selected PIDs, cgroup
+placement and pidfds. The C fixture reports completed phases and progress during
+the repeated signal case. Launchers own the overall watchdog; the fixture does
+not insert a separate alarm or alter its workload for nesting depth.
+
 ## Thread Identity And Owner Death
 
 `test_thread_identity_runtime.py BUILD STORE [FIXTURE] --debuggers` checks libc
@@ -79,6 +86,14 @@ Tests use stock libraries with default lazy entry or explicit Base. This is
 guest credential behavior, not Android privilege or
 complete kernel-equivalent isolation. The browser fixture separately verifies
 stock Chromium's set-ID sandbox and its no-new-privileges rejection.
+
+`test_service_runtime.py BUILD STORE OTHER_STORE [--base | --machine-entry]`
+runs C assertions for file capabilities, ACLs, mounts, descriptors, FIFOs and
+shared memory, including persistence across launches and separation between
+stores. File-capability checks compare normal execution, `no_new_privs` and a
+`nosuid` alias of the same executable. Both prepared stores need `/bin/mkdir`
+and `/bin/rmdir` for fixture cleanup. Alternatively, `--layout LAYOUT` creates
+two disposable stores from an OCI layout; no guest shell or compiler is needed.
 
 `test_nproc.py BUILD STORE` verifies per-real-UID process/thread quotas, shared
 thread limits, fork copies, unreaped children, UID-change/exec admission,

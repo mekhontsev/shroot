@@ -58,7 +58,7 @@ static void relative_entries(const struct md_fs *fs) {
     assert(!symlinkat("/fixture",dir,"link"));
     fd=md_file_call(fs,"",SYS_openat,(unsigned long[6]){dir,(uintptr_t)"link",O_RDONLY});
     assert(fd>=0 && !close(fd) && !unlinkat(dir,"link",0));
-    int outside=open("/",O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+    int outside=open("/",O_DIRECTORY|O_PATH|O_CLOEXEC);
     assert(outside>=0);
     assert(md_file_call(fs,"",SYS_openat,(unsigned long[6]){outside,(uintptr_t)"fixture",O_NOFOLLOW})==-EXDEV);
     assert(!close(outside));

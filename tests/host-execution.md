@@ -325,13 +325,18 @@ capabilities, external physical hardlinks and existing nested mounts are rejecte
 before changing access. Large installations require a metadata walk; borrow once
 for a batch, not once for each test case.
 
-Without `retain=True`, completion or coordinator EOF restores host access and
-removes only the empty mount scaffolding. Preparation failures restore access
-even when retention was requested. The durable `borrow-ID.json` journal permits explicit
-recovery after a killed helper or reboot: run the same helper as root in the
-global mount namespace with `restore --journal /absolute/path/borrow-ID.json`.
-A live guest blocks restoration; stop its exact launch before recovery. Retain
-the journal until it records `restored: true`.
+Without `retain=True`, completion or coordinator EOF restores host access.
+Preparation failures also trigger recovery, even when retention was requested.
+The helper checks the entire mount set before detaching the recorded binds,
+then restores access and removes only empty directories it created and can
+still identify. A live guest, unexpected mount or changed store identity
+blocks restoration.
+
+After a killed helper, stop its exact guest launch and run the same helper as
+root in the global mount namespace with
+`restore --journal /absolute/path/borrow-ID.json`. Keep the journal until it
+records `restored: true`. Restore before rebooting: the journal checks live
+device and inode numbers, which need not survive a reboot.
 
 This is an access handoff, not a snapshot: guest file changes persist. Use
 non-destructive checks or clean up their owned files. Root is a requirement of

@@ -97,7 +97,7 @@ def raw_ipv4():
             assert info[4:8] == socket.inet_aton('192.0.2.2')
             assert info[8:12] == socket.inet_aton('255.255.255.255')
             for hook, device in (('output', 'oifname "md-raw-a"'), ('input', 'iifname "md-raw-b"')):
-                rules = ('add table ip md_raw\n'
+                rules = ('create table ip md_raw\n'
                          f'add chain ip md_raw blocked {{ type filter hook {hook} priority 0; policy accept; }}\n'
                          f'add rule ip md_raw blocked {device} udp dport 67 counter drop\n')
                 subprocess.run(['nft', '-f', '-'], input=rules, text=True, check=True)
@@ -158,7 +158,7 @@ def raw_ipv4():
                 assert packet[28:] == b'raw-only-reply' and peer[0] == '192.0.2.2', (packet, peer)
                 ip('addr', 'add', '192.0.2.10/24', 'dev', 'md-raw-b')
                 sender.bind(('192.0.2.9', 0))
-                rules = ('add table ip md_raw\n'
+                rules = ('create table ip md_raw\n'
                          'add chain ip md_raw translate { type nat hook prerouting priority -100; }\n'
                          'add rule ip md_raw translate ip daddr 192.0.2.10 udp dport 67 dnat to 192.0.2.2:67\n')
                 subprocess.run(['nft', '-f', '-'], input=rules, text=True, check=True)

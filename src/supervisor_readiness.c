@@ -833,12 +833,13 @@ static void readiness_mask_saved(struct thread *t,long result) {
     readiness_start(t);
 }
 
-static int host_scalar_timeout_only(void) {
-    /* Supervisor-thread only. An invalid descriptor cannot consume an event.
-     * A policy error is not evidence that the kernel lacks the operation. */
-    static int abi;
-    if (!abi) abi=syscall(SYS_epoll_pwait2,-1,NULL,0,NULL,NULL,8)<0 && errno==ENOSYS ? -1 : 1;
-    return abi<0;
+/* A host TRAP precedes the normal seccomp stop and would kill a probing
+ * supervisor. Wait for actual kernel admission before probing on such a
+ * host. A resident call is not proof of admission. Supervisor-thread only. */
+static int pwait2_abi;
+void readiness_pwait2_admitted(void) {
+    if (!pwait2_abi)
+        pwait2_abi=syscall(SYS_epoll_pwait2,-1,NULL,0,NULL,NULL,8)<0 && errno==ENOSYS ? -1 : 1;
 }
 
 static void readiness_begin(struct thread *t,const struct user_pt_regs *r) {
@@ -848,10 +849,13 @@ static void readiness_begin(struct thread *t,const struct user_pt_regs *r) {
     if (!error && !o) error=-ENOMEM;
     if (error) { buffer_reply(t,error); return; }
     if (r) o->continuation=*r;
-    if (t->execution.request.nr==SYS_epoll_pwait2)
-        o->wait.scalar_timeout_only=host_scalar_timeout_only();
+    if (t->execution.request.nr==SYS_epoll_pwait2) {
+        if (!t->signals.host) readiness_pwait2_admitted();
+        o->wait.scalar_timeout_only=pwait2_abi<=0;
+    }
     if ((t->execution.request.nr==SYS_epoll_pwait || t->execution.request.nr==SYS_epoll_pwait2
-            || t->execution.request.nr==SYS_epoll_ctl) && !guest_service_gates_bound(t)) {
+            || t->execution.request.nr==SYS_epoll_ctl) && !guest_service_gates_bound(t)
+            && !(t->execution.request.nr==SYS_epoll_pwait2 && !pwait2_abi)) {
         /* Reuse the admitted call for ADDFD, not an unrelated service syscall
          * which an application filter may deny. The owner validates replay. */
         struct md_epoll_frame *frame=span.data;

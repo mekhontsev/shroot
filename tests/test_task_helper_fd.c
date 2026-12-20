@@ -13,6 +13,7 @@
 #include "fd_messages.h"
 #include "fs_mount_internal.h"
 #include "test_fd_count.h"
+#include "test_fd_flags.h"
 #include "test_one_fd.h"
 #include <assert.h>
 #include <dirent.h>
@@ -819,7 +820,7 @@ static void exercise_request(int protected, enum scenario scenario, unsigned exp
                 assert(!fstat(inputs[i],&original) && !fstat(c.result.received->fds[i],&actual)
                     && original.st_dev==actual.st_dev && original.st_ino==actual.st_ino);
                 assert(fcntl(c.result.received->fds[i],F_GETFD)==FD_CLOEXEC);
-                assert(fcntl(c.result.received->fds[i],F_GETFL)==fcntl(inputs[i],F_GETFL));
+                assert(md_test_status_flags(c.result.received->fds[i])==md_test_status_flags(inputs[i]));
             }
             struct md_fd_object *annotations[254]={0};
             memcpy(annotations+skip,md_fd_message_origins(message),(exported-skip)*sizeof(*annotations));
@@ -883,7 +884,7 @@ static void exercise_request(int protected, enum scenario scenario, unsigned exp
                         int source=i%3==0 ? pipes[1] : i%3==1 ? file : path;
                         struct stat a,b;
                         assert(!fstat(rights[i],&a) && !fstat(source,&b) && a.st_dev==b.st_dev && a.st_ino==b.st_ino);
-                        assert(fcntl(rights[i],F_GETFD)==FD_CLOEXEC && fcntl(rights[i],F_GETFL)==fcntl(source,F_GETFL));
+                        assert(fcntl(rights[i],F_GETFD)==FD_CLOEXEC && md_test_status_flags(rights[i])==md_test_status_flags(source));
                         if (i%3==1) assert(lseek(rights[i],0,SEEK_CUR)==1);
                         close(rights[i]);
                     }

@@ -2,6 +2,7 @@
 #include "bootstrap.h"
 #include "raw.h"
 #include "interception.h"
+#include "clone_call.h"
 #include "interception_program.h"
 #include "linux_abi.h"
 #include "fd_client.h"
@@ -72,7 +73,8 @@ static long md_guest_receive_open(unsigned flags) {
 }
 
 struct ready_reply { long capabilities, channel; };
-extern struct ready_reply md_guest_ready(int, const char *, uint64_t, const struct md_interception_abi *);
+extern struct ready_reply md_guest_ready(int, const char *, uint64_t, const struct md_interception_abi *,long);
+extern long md_guest_stack_reserve(void);
 extern void md_guest_done(void), md_guest_allocate(void);
 extern void md_guest_dispatch_entry(void);
 extern void md_guest_exported(void);
@@ -98,6 +100,7 @@ static struct md_interception_abi abi = {
 #undef PUBLISH_CHECKPOINT
     .code_begin=(uintptr_t)__executable_start,.code_end=(uintptr_t)_etext,
     .signal_entry=(uintptr_t)md_guest_signal_entry,
+    .clone_clear_actions=(uintptr_t)md_clone_clear_actions,
     .signal_entry_committed=(uintptr_t)md_guest_signal_entry_committed,
     .signal_entry_end=(uintptr_t)md_guest_signal_entry_end,
     .svc_runtime=(uintptr_t)&md_svc_runtime,
@@ -197,13 +200,16 @@ int md_interception_install(int inherited,int observe_code_writes) {
         }
     } else if (RAW1(prctl, PR_GET_SECCOMP) != SECCOMP_MODE_FILTER) result = -EINVAL;
     if (!result) {
-        struct ready_reply reply=md_guest_ready(listener, md_files.endpoint, MD_INTERCEPTION_MAGIC, &abi);
+        /* Reserve one guarded lease before a guest can lower RLIMIT_AS.
+         * A listener handoff retry belongs to the same address space. */
+        long stack=md_guest_stack_reserve();
+        struct ready_reply reply=md_guest_ready(listener,md_files.endpoint,MD_INTERCEPTION_MAGIC,&abi,stack);
         if (listener>=0) {
             int channel=(int)reply.channel;
             if (reply.capabilities==-ENOSYS) {
                 long n;
                 do n=md_fs_send_fds(channel,"l",1,&listener,1); while (n==-EINTR);
-                if (n==1) reply=md_guest_ready(listener,md_files.endpoint,MD_INTERCEPTION_MAGIC,&abi);
+                if (n==1) reply=md_guest_ready(listener,md_files.endpoint,MD_INTERCEPTION_MAGIC,&abi,stack);
                 else reply.capabilities=n<0 ? n : -EIO;
             }
             RAW1(close,channel);

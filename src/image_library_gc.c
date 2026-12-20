@@ -7,6 +7,7 @@
 #include "storage_paths.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,20 @@ static int directory(struct md_library *lib,const char *group,int (*visit)(int,c
     int r=md_directory_each(fd,visit,opaque);
     close(fd); return r;
 }
+/* The key exists only for this locked GC pass. Keep the owned pathname
+ * separately: a recorded alias is evidence of use, never a deletion target. */
+static void directory_key(const struct stat *st,char key[64]) {
+    snprintf(key,64,"%ju:%ju",(uintmax_t)st->st_dev,(uintmax_t)st->st_ino);
+}
+static int lookup_key(const char *path,char key[64],const char **ref) {
+    struct stat st;
+    if (stat(path,&st)) {
+        if (errno!=ENOENT) return -errno;
+        *ref=NULL; return 0;
+    }
+    if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+    directory_key(&st,key); *ref=key; return 0;
+}
 static int add_resource(int parent,const char *name,void *opaque) {
     struct graph *g=opaque;
     if (md_image_stage_name(name)) return 0;
@@ -57,27 +72,27 @@ static int add_resource(int parent,const char *name,void *opaque) {
     struct stat st;
     if (!r && fstatat(parent,name,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
     if (!r && !S_ISDIR(st.st_mode)) r=-EINVAL;
-    if (!r) r=update(g->lib->json,"INSERT INTO resource(path) VALUES(?1)",path,NULL);
-    return r;
-}
-struct edge { sqlite3 *db; const char *owner; };
-static int add_edge(const char *source,void *opaque) {
-    struct edge *edge=opaque;
-    char path[PATH_MAX];
-    /* Sources may outlive their bodies after interrupted deletion. Resolve the
-     * recorded path lexically, without requiring its target to be readable. */
-    int r=md_storage_source_path(edge->owner,source,path,sizeof(path));
-    char *last=r ? NULL : strrchr(path,'/');
-    if (!r && (!last || last==path || !last[1])) r=-EINVAL;
     if (!r) {
-        *last=0;
-        if (strcmp(path,edge->owner)) r=update(edge->db,"INSERT OR IGNORE INTO dependency VALUES(?1,?2)",edge->owner,path);
+        char key[64]; directory_key(&st,key);
+        r=update(g->lib->json,"INSERT INTO resource(path,id) VALUES(?1,?2)",path,key);
     }
     return r;
 }
+struct edge { sqlite3 *db; const char *owner,*id; };
+static int add_edge(const char *source,void *opaque) {
+    struct edge *edge=opaque;
+    char path[PATH_MAX];
+    struct stat st;
+    int r=md_storage_source_parent(edge->owner,source,&st,path,sizeof(path));
+    if (r && r!=-ENOENT) return r;
+    char key[64]; const char *ref=path;
+    if (!r) { directory_key(&st,key); ref=key; }
+    return !strcmp(ref,edge->id) ? 0
+        : update(edge->db,"INSERT OR IGNORE INTO dependency VALUES(?1,?2)",edge->id,ref);
+}
 static int graph(struct md_library *lib,const char *excluded) {
     int r=sql(lib->json,
-        "CREATE TABLE resource(path TEXT PRIMARY KEY,retained INTEGER NOT NULL DEFAULT 0,indegree INTEGER NOT NULL DEFAULT 0);"
+        "CREATE TABLE resource(path TEXT PRIMARY KEY,id TEXT UNIQUE NOT NULL,retained INTEGER NOT NULL DEFAULT 0,indegree INTEGER NOT NULL DEFAULT 0);"
         "CREATE INDEX resource_ready ON resource(retained,indegree,path);"
         "CREATE TABLE dependency(owner TEXT,source TEXT,PRIMARY KEY(owner,source));"
         "CREATE INDEX dependency_source ON dependency(source,owner);");
@@ -86,10 +101,10 @@ static int graph(struct md_library *lib,const char *excluded) {
     g.group="images";
     if (!r) r=directory(lib,g.group,add_resource,&g);
     sqlite3_stmt *q=NULL;
-    if (!r) r=query(lib->json,"SELECT path FROM resource",NULL,NULL,&q);
+    if (!r) r=query(lib->json,"SELECT path,id FROM resource",NULL,NULL,&q);
     int step=SQLITE_DONE;
     while (!r && (step=sqlite3_step(q))==SQLITE_ROW) {
-        struct edge edge={lib->json,(const char *)sqlite3_column_text(q,0)};
+        struct edge edge={lib->json,(const char *)sqlite3_column_text(q,0),(const char *)sqlite3_column_text(q,1)};
         r=md_image_source_visit(edge.owner,add_edge,&edge);
     }
     if (!r && step!=SQLITE_DONE) r=-EIO;
@@ -106,7 +121,9 @@ int md_library_check_remove(struct md_library *lib,const struct md_environment *
     if (!r) r=md_library_path(lib,"instances",item->key,path);
     if (!r) r=graph(lib,path);
     if (!r) {
-        r=exists(lib->json,"SELECT 1 FROM dependency WHERE source=?1 LIMIT 1",path);
+        char key[64]; const char *ref=NULL;
+        r=lookup_key(path,key,&ref);
+        if (!r) r=exists(lib->json,"SELECT 1 FROM dependency WHERE source=?1 LIMIT 1",ref ? ref : path);
         if (r>0) r=-EBUSY;
     }
     return r;
@@ -125,11 +142,11 @@ static int retain_record(struct md_library *lib,const struct md_environment *ite
 static int plan(struct md_library *lib) {
     int r=md_library_records(lib,retain_record,NULL);
     if (!r) r=sql(lib->json,
-        "WITH RECURSIVE kept(path) AS (SELECT path FROM resource WHERE retained=1 UNION "
-        "SELECT source FROM dependency JOIN kept ON owner=kept.path) "
-        "UPDATE resource SET retained=1 WHERE path IN kept;"
-        "UPDATE resource SET indegree=(SELECT count(*) FROM dependency JOIN resource owner ON owner.path=dependency.owner "
-        "WHERE source=resource.path AND owner.retained=0) WHERE retained=0;"
+        "WITH RECURSIVE kept(id) AS (SELECT id FROM resource WHERE retained=1 UNION "
+        "SELECT source FROM dependency JOIN kept ON owner=kept.id) "
+        "UPDATE resource SET retained=1 WHERE id IN kept;"
+        "UPDATE resource SET indegree=(SELECT count(*) FROM dependency JOIN resource owner ON owner.id=dependency.owner "
+        "WHERE source=resource.id AND owner.retained=0) WHERE retained=0;"
         "CREATE TABLE removal(sequence INTEGER PRIMARY KEY,path TEXT);");
     while (!r) {
         sqlite3_stmt *q=NULL;
@@ -143,7 +160,7 @@ static int plan(struct md_library *lib) {
         if (!r) r=update(lib->json,"INSERT INTO removal(path) VALUES(?1)",path,NULL);
         if (!r) r=update(lib->json,"UPDATE resource SET retained=2 WHERE path=?1",path,NULL);
         if (!r) r=update(lib->json,"UPDATE resource SET indegree=indegree-1 WHERE retained=0 "
-            "AND path IN (SELECT source FROM dependency WHERE owner=?1)",path,NULL);
+            "AND id IN (SELECT source FROM dependency WHERE owner=(SELECT id FROM resource WHERE path=?1))",path,NULL);
         free(path);
     }
     if (!r) { r=exists(lib->json,"SELECT 1 FROM resource WHERE retained=0 LIMIT 1",NULL); if (r>0) r=-ELOOP; }
@@ -173,13 +190,17 @@ static int clean_input(int directory,const char *name,void *opaque) {
     return unlinkat(directory,name,0) ? -errno : 0;
 }
 static int remove_layer(int directory,const char *name,void *opaque) {
-    (void)directory;
     struct md_library *lib=opaque;
     if (md_image_stage_name(name)) return 0;
     char path[PATH_MAX];
     int r=md_library_path(lib,"layers",name,path);
-    if (!r) r=exists(lib->json,"SELECT 1 FROM dependency JOIN resource ON resource.path=dependency.owner "
-        "WHERE resource.retained=1 AND source=?1 LIMIT 1",path);
+    struct stat st;
+    if (!r && fstatat(directory,name,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
+    if (!r) {
+        char key[64]; directory_key(&st,key);
+        r=exists(lib->json,"SELECT 1 FROM dependency JOIN resource ON resource.id=dependency.owner "
+            "WHERE resource.retained=1 AND source=?1 LIMIT 1",key);
+    }
     if (r<0) return r;
     return r ? 0 : md_image_remove(path,1);
 }

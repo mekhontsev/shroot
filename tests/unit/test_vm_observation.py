@@ -1,10 +1,11 @@
 """A stopped VM retains serial evidence but cannot qualify its workload."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import BytesIO, StringIO
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,10 +14,65 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location('vm_driver',
     Path(__file__).resolve().parents[1] / 'test_kernel_vm.py')
 vm = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(vm)
+with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.path]):
+    spec.loader.exec_module(vm)
 
 
 class VMObservation(unittest.TestCase):
+    def test_guest_output_cannot_supersede_the_vm_result(self):
+        success = 'PASS kernel contract in VM status=0'
+        failure = 'FAIL kernel contract in VM status=256'
+        with tempfile.TemporaryDirectory() as work:
+            init = Path(work) / 'libshroot_guest_vm_init.so'
+            init.touch()
+            argv = ['vm', work, '--kernel', str(init), '--fixture', str(init)]
+            for output in (success + '\n' + failure + '\n', 'expected: ' + success + '\n',
+                           success + '1\n', success + '\n' + success + '\n', success):
+                with self.subTest(output=output), patch.object(vm.sys, 'argv', argv), \
+                        patch.object(vm, 'run_vm', return_value=(0, output)), \
+                        patch.object(vm.subprocess, 'run'), redirect_stdout(self.output), \
+                        self.assertRaisesRegex(RuntimeError, 'VM contract failed'):
+                    vm.main()
+
+    def test_cpu_selection_belongs_to_tcg(self):
+        prefix = ['build', '--kernel', 'linux', '--fixture', 'guest']
+        self.assertIsNone(vm.parse_options(prefix)[1].cpu)
+        self.assertEqual(vm.parse_options(prefix + ['--cpu', 'cortex-a72'])[1].cpu, 'cortex-a72')
+        for options in (['--accel', 'kvm', '--cpu', 'max'],
+                        ['--accel', 'hvf', '--cpu', 'host'], ['--cpu', '']):
+            with self.subTest(options=options), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                vm.parse_options(prefix + options)
+
+    def test_report_hashes_staged_payload_not_changed_sources(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            init = root / 'libshroot_guest_vm_init.so'
+            fixture = root / 'fixture'
+            init.write_bytes(b'init')
+            fixture.write_bytes(b'original')
+            argv = ['vm', work, '--kernel', str(init), '--fixture', str(fixture)]
+            original_pack = vm.fixture_archive
+
+            def pack(*args, **kwargs):
+                fixture.write_bytes(b'staged')
+                return original_pack(*args, **kwargs)
+
+            def consume(command, *, cwd, **kwargs):
+                self.assertEqual((cwd / 'contract').read_bytes(), b'staged')
+                fixture.write_bytes(b'later')
+
+            with patch.object(vm.sys, 'argv', argv), \
+                    patch.object(vm, 'run_vm', return_value=(0, 'PASS kernel contract in VM status=0\n')) as run, \
+                    patch.object(vm, 'fixture_archive', side_effect=pack), \
+                    patch.object(vm.subprocess, 'run', side_effect=consume), redirect_stdout(self.output):
+                vm.main()
+            command, _, _, report, _ = run.call_args.args
+            self.assertEqual(command[command.index('-cpu') + 1], 'max')
+            self.assertEqual(report['fixtureSha256'], hashlib.sha256(b'staged').hexdigest())
+            self.assertEqual(report['initSha256'], hashlib.sha256(b'init').hexdigest())
+            self.assertEqual(report['stagedSha256']['contract'], report['fixtureSha256'])
+            self.assertEqual(fixture.read_bytes(), b'later')
+
     def test_prepared_disk_is_never_attached_writable(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -29,7 +85,7 @@ class VMObservation(unittest.TestCase):
             argv = ['vm', work, '--kernel', str(init), '--fixture', str(init), '--host-initramfs', str(host),
                     '--store-snapshot', str(disk), '--accel', 'hvf']
             with patch.object(vm.sys, 'argv', argv), \
-                    patch.object(vm, 'run_vm', return_value=(0, 'PASS kernel contract in VM status=0')) as run, \
+                    patch.object(vm, 'run_vm', return_value=(0, 'PASS kernel contract in VM status=0\n')) as run, \
                     patch.object(vm.subprocess, 'run') as pack, \
                     redirect_stdout(self.output):
                 vm.main()

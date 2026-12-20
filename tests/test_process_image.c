@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "native_probe.h"
+#include "test_fd_flags.h"
 
 struct image_open_how { uint64_t flags, mode, resolve; };
 enum { NO_XDEV = 1, NO_MAGICLINKS = 2, NO_SYMLINKS = 4, BENEATH = 8, IN_ROOT = 16, CACHED = 32 };
@@ -204,7 +205,7 @@ static void retained_executable(void) {
         assert(read(again,magic,SELFMAG)==SELFMAG && !memcmp(magic,ELFMAG,SELFMAG));
         assert(!close(again));
         int pin=openat(proc,"exe",O_PATH|O_CLOEXEC);
-        assert(pin>=0 && (fcntl(pin,F_GETFL)&O_PATH) && !fstat(pin,&observed));
+        assert(pin>=0 && (md_test_status_flags(pin)&O_PATH) && !fstat(pin,&observed));
         assert(observed.st_dev==expected.st_dev && observed.st_ino==expected.st_ino && !close(pin));
         assert(!close(image) && !stat("/proc/self/exe",&observed));
         assert(observed.st_dev==expected.st_dev && observed.st_ino==expected.st_ino);

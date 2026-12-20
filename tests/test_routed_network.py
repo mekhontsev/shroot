@@ -325,6 +325,7 @@ def device_binding():
 
 
 def legacy_route_dump():
+    from netlink_dump import socket_dump
     # Older netlink clients reuse their mutation header for a route dump.
     # Only NETLINK_GET_STRICT_CHK makes these fields dump selectors.
     body = struct.pack('=BBBBBBBBI', socket.AF_INET, 0, 0, 0, 254, 3, 0, 1, 0)
@@ -332,21 +333,9 @@ def legacy_route_dump():
         netlink.bind((0, 0))
         netlink.settimeout(5)
         netlink.sendto(struct.pack('=IHHII', 16 + len(body), 26, 0x301, 17, 0) + body, (0, 0))
-        routes = 0
-        while True:
-            # EVENT_WAIT: complete multipart dump; timeout is failure.
-            packet = netlink.recv(65536)
-            offset = 0
-            while offset < len(packet):
-                length, kind, flags, sequence, port = struct.unpack_from('=IHHII', packet, offset)
-                assert length >= 16 and offset + length <= len(packet) and sequence == 17
-                if kind == 3:
-                    assert routes >= 2 and (length == 16 or struct.unpack_from('=i', packet, offset + 16)[0] == 0)
-                    print('PASS legacy IPv4 route dump with mutation-header defaults', flush=True)
-                    return
-                assert kind == 24, (kind, packet[offset:offset + length])
-                routes += 1
-                offset += (length + 3) & ~3
+        # EVENT_WAIT: complete multipart dump; timeout is failure.
+        assert sum(1 for _ in socket_dump(netlink, 17, 24, len(body))) >= 2  # RTM_NEWROUTE
+        print('PASS legacy IPv4 route dump with mutation-header defaults', flush=True)
 
 
 def guest():
@@ -544,7 +533,7 @@ def main():
     target = '/tmp/md-network-' + suite.report['id']
     prefix = suite.guest(args.store, '--user', '0:0')
     try:
-        script = PythonScript(suite, __file__, target)
+        script = PythonScript(suite, __file__, target, modules=('netlink_dump.py',))
         routed = [*prefix, '--network', 'routed']
         with suite.guest_directories(prefix, target, recursive=True):
             script.run(routed, 'PASS stock iproute2:', deadline=120,

@@ -824,6 +824,14 @@ int retained_event(pid_t pid,int status,const struct rusage *usage) {
     struct thread *t=find_thread(pid);
     if (!t) return 0;
     if (t->robust.stage==ROBUST_REPLAY) { t->robust.stage=ROBUST_IDLE; return 0; }
+    if ((WIFEXITED(status) || WIFSIGNALED(status)) && retained_terminal_held(t)) {
+        /* A final wait can overtake an exit stop. It supersedes the
+         * continuation, not the old mm's queued or in-flight cleanup.
+         * Replay the final receipt once, without resuming the dead task. */
+        t->robust.status=status;
+        t->robust.usage=usage ? *usage : (struct rusage){0};
+        return 1;
+    }
     if (t->robust.stage==ROBUST_REGISTERING && (!WIFSTOPPED(status) || event==PTRACE_EVENT_EXIT || event==PTRACE_EVENT_EXEC))
         robust_registration_cancel(t);
     if (!WIFSTOPPED(status) || (event!=PTRACE_EVENT_EXIT && event!=PTRACE_EVENT_EXEC)) return 0;

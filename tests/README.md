@@ -279,8 +279,16 @@ exact packaged helper hashes; `shell` verifies UID 2000 and the shell SELinux
 domain. App artifacts use an app-UID console and authenticated, SHA-256-checked
 loopback file transfer; this adapter requires the runner on the same device and
 does not use `run-as`. On-device service tests use a loopback log channel. Graphical checks
-still require MagicDesk and its graphics/placement services; a local headless
-browser pass does not qualify Android presentation or audio.
+of Android presentation still require MagicDesk and its graphics/placement
+services. A local headless browser pass does not qualify Android presentation or audio.
+
+On Linux, `sh tests/test_xfce_readiness.sh` checks the desktop readiness
+observers against a private Xvfb server and session bus, without starting Xfce.
+It requires a C compiler, pkg-config, Xlib and libdbus headers, `xvfb-run`
+with xauth, `dbus-run-session` and `timeout`. It distinguishes stale WM
+properties and old session states from a live manager and mapped clients.
+When compiling standalone graphics fixtures in a guest, keep their local
+headers alongside the C sources (or add the checkout's `tests/` include path).
 
 Commands using `$APP_TESTS` run the application-owned drivers from that
 directory. Other `tests/` paths refer to this native repository.
@@ -346,6 +354,12 @@ independent instances, files, graphical clients, backup and recovery.
   client's sandbox to obtain a pass.
 
 ## Kernel Profiles
+
+`guest_optional_abis` is a regular CTest integration check with a disposable
+minimal store. Its C assertions exercise optional native calls, guest policy
+precedence and `clone3` child creation with a legacy fallback in Base and Lazy.
+It requires no installed distribution. Run it on real Android app UIDs as
+well as Linux: a kernel-version ceiling does not model zygote's syscall policy.
 
 Use a native build configured with `-DSHROOT_BUILD_TESTS=ON`. The profiles
 restrict the supervisor and its workers, without putting a denial filter

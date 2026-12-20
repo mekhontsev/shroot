@@ -50,7 +50,7 @@ def main():
     parser.add_argument('--scale', type=int, default=1, help='Multiply workload iterations')
     parser.add_argument('--reference-build', type=Path, help='Interleave entry-enabled samples from another runtime build')
     parser.add_argument('--reference-kernel', action='store_true', help='Also compare the reference runtime without cooperative entry')
-    parser.add_argument('--proot-prefix', type=Path, help='Stage installed PRoot for the same shell UID control')
+    parser.add_argument('--proot-prefix', type=Path, help='Stage installed Termux PRoot for a same-UID control')
     parser.add_argument('--busybox', type=Path, help='Unmodified dynamic musl BusyBox for isolated real-userspace checks')
     parser.add_argument('--condition', default='unspecified', help='Recorded measurement conditions, e.g. charging')
     args = parser.parse_args()

@@ -249,6 +249,10 @@ int machine_observe(struct thread *t,uintptr_t pc,long number) {
     struct md_svc_registry *registry=md_memory_svc(t->memory);
     if (!machine_discovery(t) || !md_entry_supported((int)number)
             || pc<4 || pc==RAW_GATE) return 0;
+    /* A peer in native exec can hold the mm access lock while waiting for
+     * this stop. Skip cold publication only; never cache a miss or revoke
+     * resident entry. A failed exec leaves the site eligible for retry. */
+    if (md_process_exec_pending(t->resources.process)) return 0;
     /* Publication belongs to the instruction, not this invocation's fast-path
      * eligibility. The common entry checks arguments, policy and ownership on
      * every call; original-context operations retain their Base owners. */
@@ -814,7 +818,7 @@ static enum execution_continuation execution_complete(struct thread *t,long *res
         t->process_op.clone_prepared=1;
         return EXECUTION_CLONE;
     }
-    if (t->fs.direct==DIRECT_RESULT) {
+    if (t->fs.direct==DIRECT_RESULT || t->fs.direct==DIRECT_PREPARE_RESULT) {
         CHECK(!buffer_cleanup(t)); t->fs.direct=DIRECT_NONE;
     }
     /* Terminal acknowledgement owns the remaining socket custody. */
@@ -1609,6 +1613,28 @@ void execution_publish(struct thread *t,int resuming) {
         RAW_GATE,abi.watch_return,registry,resuming));
 }
 
+static void dispatch_clear_actions(struct thread *t) {
+    struct user_pt_regs regs=t->execution.registers;
+    regs.pc=abi.clone_clear_actions; regs.sp=t->execution.stack; regs.regs[30]=abi.done_entry;
+    t->phase=PROCESS_CLEAR_ACTIONS;
+    if (set_registers(t->pid,&regs)) resume(t->pid,0);
+}
+
+static void clear_actions_failed(struct thread *t,long error) {
+    fprintf(stderr,"Shroot: newborn signal reset failed: %ld\n",error);
+    syscall(SYS_tgkill,t->tgid,t->pid,SIGKILL);
+    resume(t->pid,0);
+}
+
+/* Either lend an existing adapter stack or let ALLOCATED resume its owner. */
+static int execution_stack_ready(struct thread *t) {
+    if (!t->execution.stack) t->execution.stack=md_memory_stack_take(t->memory);
+    if (t->execution.stack) return 1;
+    struct user_pt_regs regs=t->execution.registers; regs.pc=ALLOCATE;
+    if (set_registers(t->pid,&regs)) { t->phase=ALLOCATING; resume(t->pid,0); }
+    return 0;
+}
+
 void resume(pid_t pid, int sig) {
     struct thread *t=find_thread(pid);
     if (!t || t->resume_lost) return;
@@ -1683,6 +1709,16 @@ void resume(pid_t pid, int sig) {
     if (t->memory_op.access_pending && t->born && t->initial_stop) {
         t->memory_op.access_pending=0;
         memory_access_capture(t);
+    }
+    if (t->process_op.clear_pending && t->initial_stop && t->born && t->phase==IDLE) {
+        struct user_pt_regs regs;
+        if (!registers(pid,&regs)) return;
+        execution_capture(t,&regs);
+        if (!save_signal_mask(t,&t->execution.mask,"clone-action-mask")
+                || !signal_mask(t,md_signal_blockable_mask(),"clone-action-shield")) return;
+        t->signals.shielded=1;
+        if (execution_stack_ready(t)) dispatch_clear_actions(t);
+        return;
     }
     if (t->descriptors.copied && !t->descriptors.running && t->ready && t->initial_stop && t->born && t->phase==IDLE) {
         t->descriptors.copied->signal=sig;
@@ -1936,13 +1972,7 @@ void dispatch(struct thread *t) {
 
 void dispatch_with_stack(struct thread *t) {
     if (proc_write_direct(t)) return;
-    if (!t->execution.stack) t->execution.stack = md_memory_stack_take(t->memory);
-    if (t->execution.stack) dispatch(t);
-    else {
-        struct user_pt_regs regs = t->execution.registers; regs.pc = ALLOCATE;
-        if (!set_registers(t->pid, &regs)) return;
-        t->phase = ALLOCATING; resume(t->pid, 0);
-    }
+    if (execution_stack_ready(t)) dispatch(t);
 }
 
 void signal_wait_restore(struct thread *t) {
@@ -2072,6 +2102,7 @@ void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct 
         if (!tracee_request(t,PTRACE_GET_SYSCALL_INFO,(void *)sizeof(info),&info,"seccomp-call")) return;
         if (info.op==PTRACE_SYSCALL_INFO_SECCOMP) {
             cookie=info.seccomp.ret_data; observed=&info;
+            if (info.seccomp.nr==SYS_epoll_pwait2) readiness_pwait2_admitted();
             if (t->seccomp.trace.stage!=GUEST_TRACE_EXECUTION
                     && t->seccomp.trace.stage!=GUEST_TRACE_ADMISSION && memory_observed(t,&info)) return;
         }
@@ -2326,6 +2357,17 @@ static void adapter_native_exit(struct thread *t) {
 }
 
 void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct rusage *usage) {
+    /* A debugger-held stop has not been resumed. Group death can still
+     * queue a syscall exit and replace it with EXIT before we process it.
+     * Register reads can succeed there; CONT would swallow the real event. */
+    if ((t->phase==NATIVE_WAIT && task_exit_option(t))
+            || (t->debug.options && md_debugger_stop_owner(debugger,pid))) {
+        int displaced=md_task_stop_displaced(checkpoints.trace,pid);
+        if (displaced) {
+            tracee_stop_error(t,displaced>0 ? ESRCH : -displaced,"syscall-exit");
+            return;
+        }
+    }
     if (t->phase==ADAPTER_NATIVE) { adapter_native_exit(t); return; }
     if (t->phase==SIGNAL_NATIVE_EXIT) {
         signal_native_complete(t);
@@ -2466,15 +2508,6 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
     }
     if (((t->phase == EXPORT_ENTRY) || (t->phase == EXPORT_RETURN || t->phase == EXPORT_NOTIFY)) && fs_export_exit(t,pid)) return;
     if (t->phase==NATIVE_WAIT) {
-        /* There is no result to read here. SIGKILL can replace the collected
-         * syscall exit with a still-unreported EXIT; CONT would consume it. */
-        if (task_exit_option(t)) {
-            int displaced=md_task_stop_displaced(checkpoints.trace,pid);
-            if (displaced) {
-                tracee_stop_error(t,displaced>0 ? ESRCH : -displaced,"native-wait-exit");
-                return;
-            }
-        }
         t->phase=IDLE; resume(pid,0); return;
     }
     if (t->phase == OBSERVING) {
@@ -2622,6 +2655,11 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
             listener=fd;
             if (broker) md_broker_listen(broker,listener);
         }
+        if ((long)regs.regs[4]>0) {
+            CHECK(!(regs.regs[4]&(md_page_size-1)));
+            CHECK(!md_memory_stack_add(t->memory,regs.regs[4]));
+            md_memory_stack_return(t->memory,regs.regs[4]);
+        }
         memory_access_capture(t);
         CHECK(!read_string(pid, regs.regs[1], t->endpoint, sizeof(t->endpoint)));
         if (admitted_path && !admission.image) {
@@ -2646,8 +2684,20 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
         describe_process(pid, 0);
         SUPERVISOR_TRACE("PROBE guest image ready pid=%d\n", pid); resume(pid, 0);
     } else if (checkpoint == ALLOCATED && t->phase == ALLOCATING) {
-        CHECK((long)regs.regs[0] > 0 && !(regs.regs[0] & (md_page_size - 1)));
-        t->execution.stack = regs.regs[0]; CHECK(!md_memory_stack_add(t->memory, t->execution.stack)); dispatch(t);
+        if ((long)regs.regs[0]<=0) {
+            long error=regs.regs[0] ? (long)regs.regs[0] : -ENOMEM;
+            if (t->process_op.clear_pending) { clear_actions_failed(t,error); return; }
+            t->phase=DISPATCHING;
+            dispatch_complete(t,error); return;
+        }
+        CHECK(!(regs.regs[0] & (md_page_size - 1)));
+        t->execution.stack = regs.regs[0]; CHECK(!md_memory_stack_add(t->memory, t->execution.stack));
+        if (t->process_op.clear_pending) dispatch_clear_actions(t); else dispatch(t);
+    } else if (checkpoint==DONE && t->phase==PROCESS_CLEAR_ACTIONS) {
+        if ((long)regs.regs[0]) { clear_actions_failed(t,(long)regs.regs[0]); return; }
+        if (!set_registers(pid,&t->execution.registers) || !restore_mask(t)) return;
+        md_memory_stack_return(t->memory,t->execution.stack); t->execution.stack=0;
+        t->process_op.clear_pending=0; t->phase=IDLE; resume(pid,0);
     } else if (checkpoint == DONE && t->phase == DISPATCHING) {
         dispatch_complete(t,(long)regs.regs[0]);
     } else {

@@ -43,13 +43,16 @@ class BorrowedStoreTest(unittest.TestCase):
         (store / 'a').write_text('data')
         info = list(os.stat(store / 'a'))
         info[3] = 2
-        linked = os.stat_result(info)
-        scanned = [(store, os.stat(store)), (store / 'a', linked)]
-        with patch.object(borrow, 'entries', return_value=scanned):
-            with self.assertRaisesRegex(RuntimeError, 'hardlink'):
-                borrow.inventory([store], self.labels)
-        with patch.object(borrow, 'entries', return_value=[*scanned, (store / 'b', linked)]):
-            self.assertEqual(3, borrow.inventory([store], self.labels)[0]['entries'])
+        for kind in (stat.S_IFREG, stat.S_IFLNK):
+            with self.subTest(kind=kind):
+                info[0] = kind | 0o600
+                linked = os.stat_result(info)
+                scanned = [(store, os.stat(store)), (store / 'a', linked)]
+                with patch.object(borrow, 'entries', return_value=scanned):
+                    with self.assertRaisesRegex(RuntimeError, 'hardlink'):
+                        borrow.inventory([store], self.labels)
+                with patch.object(borrow, 'entries', return_value=[*scanned, (store / 'b', linked)]):
+                    self.assertEqual(3, borrow.inventory([store], self.labels)[0]['entries'])
 
     def test_mixed_host_access_is_not_silently_normalized(self):
         path = self.root / 'file'
@@ -126,17 +129,171 @@ class BorrowedStoreTest(unittest.TestCase):
         with ExitStack() as stack, self.assertRaisesRegex(RuntimeError, 'identity'):
             borrow.lock_stores(stack, records)
 
+    def test_lock_must_cover_the_named_object(self):
+        other = self.root / 'other'
+        other.mkdir()
+        records = [dict(path=str(self.root), identity=borrow.identity(self.root))]
+        fd = os.open(other, os.O_RDONLY | os.O_DIRECTORY)
+        with ExitStack() as stack, patch.object(borrow.os, 'open', return_value=fd):
+            with self.assertRaisesRegex(RuntimeError, 'identity'):
+                borrow.lock_stores(stack, records)
+
+    def test_restore_preserves_unrecorded_empty_directories(self):
+        source = self.root / 'source'
+        source.mkdir()
+        target = self.root / 'borrowed'
+        mount = target / 'instances' / 'test'
+        mount.mkdir(parents=True)
+        unexpected = target / 'extra'
+        unexpected.mkdir()
+        record = dict(path=str(source), target=str(mount), identity=borrow.identity(source),
+                      default=[2000, 2000, b'shell'.hex()])
+        data = dict(roots=[record], target=str(target), restored=False,
+                    scaffold={str(p): borrow.identity(p) for p in (target, mount.parent, mount)})
+        journal = self.root / 'journal.json'
+        with patch.object(borrow, 'mounts', return_value=set()), patch.object(borrow, 'set_access'):
+            with self.assertRaises((OSError, RuntimeError)):
+                borrow.restore(journal, data, self.labels)
+            self.assertTrue(unexpected.is_dir())
+            self.assertFalse(data['restored'])
+            unexpected.rmdir()
+            borrow.restore(journal, data, self.labels)
+        self.assertTrue(data['restored'])
+        self.assertFalse(target.exists())
+
+    def test_restore_requires_same_scaffold_identity(self):
+        target = self.root / 'borrowed'
+        target.mkdir()
+        data = dict(roots=[], target=str(target), restored=False, scaffold={str(target): borrow.identity(target)})
+        target.rename(self.root / 'moved')
+        target.mkdir()
+        with patch.object(borrow, 'mounts', return_value=set()), self.assertRaisesRegex(RuntimeError, 'identity'):
+            borrow.restore(self.root / 'journal.json', data, self.labels)
+        self.assertTrue(target.is_dir())
+
+    def test_partial_scaffold_is_released_without_touching_a_preexisting_path(self):
+        target = self.root / 'borrowed'
+        data = dict(target=str(target), roots=[dict(target=str(target / 'instances' / 'a'))], scaffold={})
+        target.mkdir()
+        with self.assertRaises(FileExistsError):
+            borrow.create_scaffold(data)
+        borrow.remove_scaffold(data)
+        self.assertTrue(target.is_dir())
+        target.rmdir()
+        data['roots'] *= 2
+        with self.assertRaises(FileExistsError):
+            borrow.create_scaffold(data)
+        borrow.remove_scaffold(data)
+        self.assertFalse(target.exists())
+
+    def two_stores(self):
+        roots = []
+        target = self.root / 'borrowed'
+        for name in ('a', 'b'):
+            source = self.root / name
+            source.mkdir()
+            roots.append(dict(path=str(source), target=str(target / 'instances' / name),
+                              identity=borrow.identity(source), default=[2000, 2000, b'shell'.hex()]))
+        data = dict(roots=roots, target=str(target), restored=False, scaffold={})
+        borrow.create_scaffold(data)
+        return data
+
+    def test_restore_rechecks_mounts_before_walking_any_store(self):
+        data = self.two_stores()
+        target = Path(data['target'])
+        source = Path(data['roots'][-1]['path'])
+        for nested in (source / 'new', target / 'instances/b/new', target / 'instances/b'):
+            with self.subTest(nested=nested), patch.object(borrow, 'mounts', return_value={nested}), \
+                    patch.object(borrow, 'set_access') as change, patch.object(borrow.subprocess, 'run') as unmount:
+                with self.assertRaisesRegex(RuntimeError, 'mount'):
+                    borrow.restore(self.root / 'journal.json', data, self.labels)
+                change.assert_not_called()
+                unmount.assert_not_called()
+        self.assertFalse(data['restored'])
+
+    def test_all_mounts_must_detach_before_any_metadata_restoration(self):
+        data = self.two_stores()
+        points = {Path(r['target']): r['identity'] for r in data['roots']}
+        original = borrow.identity
+
+        def mounted(path):
+            return points[path] if path in points else original(path)
+
+        with patch.object(borrow, 'mounts', return_value=list(points)), \
+                patch.object(borrow, 'identity', side_effect=mounted), patch.object(borrow, 'set_access') as change, \
+                patch.object(borrow.subprocess, 'run', side_effect=[None, OSError('busy')]) as unmount:
+            with self.assertRaisesRegex(OSError, 'busy'):
+                borrow.restore(self.root / 'journal.json', data, self.labels)
+            self.assertEqual(2, unmount.call_count)
+            change.assert_not_called()
+        self.assertFalse(data['restored'])
+
+    def test_prepare_publish_and_recover_with_a_journal(self):
+        library = self.root / 'library'
+        store = library / 'instances/test'
+        store.mkdir(parents=True)
+        (library / 'library.lock').touch()
+        (store / 'namespace.db').touch()
+        target = self.root / 'borrowed'
+        journal = self.root / 'journal.json'
+        args = Mock(library=library, store=store, target=target, journal=journal, uid=10647, image='/image')
+        original_stat = os.stat
+
+        def app_parent(path, *args, **kwargs):
+            info = original_stat(path, *args, **kwargs)
+            if path != self.root:
+                return info
+            fields = list(info)
+            fields[stat.ST_UID] = 10647
+            return os.stat_result(fields)
+
+        with patch.object(borrow.os, 'stat', side_effect=app_parent), \
+                patch.object(borrow.subprocess, 'check_output', return_value='[]'), \
+                patch.object(borrow, 'mounts', return_value=[]), patch.object(borrow, 'set_access') as change, \
+                patch.object(borrow.subprocess, 'run') as command:
+            with ExitStack() as stack, patch.object(borrow, 'write_journal', side_effect=OSError('no space')):
+                with self.assertRaisesRegex(OSError, 'no space'):
+                    borrow.prepare(args, stack, self.labels)
+            change.assert_not_called()
+            self.assertFalse(target.exists())
+            with ExitStack() as stack:
+                data, descriptors = borrow.prepare(args, stack, self.labels)
+                self.assertEqual(data, json.loads(journal.read_text()))
+                borrow.expose(data, descriptors, self.labels)
+            command.assert_called_once_with(['/system/bin/mount', '--bind', str(store),
+                                             str(target / 'instances/test')], check=True)
+            self.assertEqual([store, store / 'namespace.db', target / 'instances', target],
+                             [call.args[0] for call in change.call_args_list])
+            # The helper died, and the bind has already disappeared.
+            borrow.restore(journal, json.loads(journal.read_text()), self.labels)
+            self.assertTrue(json.loads(journal.read_text())['restored'])
+            self.assertFalse(target.exists())
+            self.assertTrue((store / 'namespace.db').is_file())
+
+    def test_helper_spawn_failure_closes_log(self):
+        suite = Mock()
+        suite.executor.mode = 'app'
+        suite.executor.home = '/private/app'
+        suite.executor.uid = 10647
+        suite.output = self.root / 'report.json'
+        suite.report = dict(id='spawn')
+        suite.image = '/image'
+        with patch.object(borrow.subprocess, 'Popen', side_effect=OSError('spawn')) as spawn:
+            with self.assertRaisesRegex(OSError, 'spawn'):
+                borrow.BorrowedStore(suite, self.root, self.root / 'store')
+        self.assertTrue(spawn.call_args.kwargs['stderr'].closed)
+
     def test_partial_preparation_restores_original_and_new_files(self):
         source = self.root / 'source'
         source.mkdir()
         (source / 'old').write_text('same bytes')
         (source / 'new').touch()
         target = self.root / 'borrowed'
-        (target / 'instances/store').mkdir(parents=True)
         original = borrow.identity(source / 'old')
         record = dict(path=str(source), target=str(target / 'instances/store'),
                       identity=borrow.identity(source), default=[2000, 2000, b'shell'.hex()])
-        data = dict(roots=[record], target=str(target), restored=False)
+        data = dict(roots=[record], target=str(target), restored=False, scaffold={})
+        borrow.create_scaffold(data)
         journal = self.root / 'journal.json'
         with patch.object(borrow, 'mounts', return_value=set()), patch.object(borrow, 'set_access') as change:
             borrow.restore(journal, data, self.labels)
@@ -152,21 +309,23 @@ class BorrowedStoreTest(unittest.TestCase):
         argv = ['borrowed_store.py', 'prepare', '--journal', str(self.root / 'journal.json'),
                 '--library', '/library', '--store', '/library/store', '--image', '/image',
                 '--target', '/private/store', '--uid', '10647']
-        for retain, fail in ((False, False), (True, False), (False, True), (True, True)):
+        for retain, fail in ((False, None), (True, None), (False, 'bind'), (True, 'bind'), (True, 'publish')):
             with self.subTest(retain=retain, fail=fail), ExitStack() as stack:
                 stack.enter_context(patch.object(sys, 'argv', argv + (['--retain'] if retain else [])))
                 stack.enter_context(patch.object(sys, 'stdin', io.StringIO('')))
                 output = stack.enter_context(patch.object(sys, 'stdout', io.StringIO()))
+                if fail == 'publish':
+                    output.write = Mock(side_effect=BrokenPipeError('publish failed'))
                 stack.enter_context(patch.object(borrow.os, 'getuid', return_value=0))
                 stack.enter_context(patch.object(borrow.os, 'readlink', return_value='mnt:[1]'))
                 stack.enter_context(patch.object(borrow.signal, 'signal'))
                 stack.enter_context(patch.object(borrow, 'Labels', return_value=self.labels))
                 stack.enter_context(patch.object(borrow, 'prepare', return_value=(data, [])))
                 stack.enter_context(patch.object(borrow, 'expose',
-                                                side_effect=OSError('bind failed') if fail else None))
+                                                side_effect=OSError('bind failed') if fail == 'bind' else None))
                 restore = stack.enter_context(patch.object(borrow, 'restore'))
                 if fail:
-                    with self.assertRaisesRegex(OSError, 'bind failed'):
+                    with self.assertRaisesRegex(OSError, fail + ' failed'):
                         borrow.main()
                     self.assertEqual('', output.getvalue())
                 else:
@@ -201,7 +360,6 @@ class BorrowedStoreTest(unittest.TestCase):
         helper.journal = self.root / 'journal.json'
         helper.process = Mock(stdin=io.StringIO(), stdout=io.StringIO(''))
         helper.process.wait.return_value = 1
-        helper.log = io.StringIO()
         with self.assertRaisesRegex(RuntimeError, 'Borrow helper failed; retain/recover journal'):
             helper.close()
 

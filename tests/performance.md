@@ -53,15 +53,6 @@ three file loops, application correctness or desktop responsiveness. Compare
 candidate and reference bundles interleaved on the same store; fewer traced
 stops alone do not establish a speedup.
 
-### Native Bundle Comparison
-
-The independent native bundle also has a focused interleaved Android comparison
-against the integrated backend, using the same Alpine store and guest binary
-without instrumentation and with CPU-frequency observations. Sustained poll/epoll
-medians differ by less than one percent; repeated open/close shows no slowdown.
-This checks native integration, not a new chroot/PRoot comparison or a complete
-performance matrix.
-
 ## Method
 
 - Device: nubia NX809J, Android 16/API 36, Linux 6.12.23, AArch64.

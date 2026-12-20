@@ -21,6 +21,11 @@ int md_process_member_fork(struct md_process_member *, const struct md_identity 
     unsigned long flags, struct md_process_member **);
 void md_process_member_forked(struct md_process_member *);
 int md_process_member_exec(struct md_process_member *);
+/* The kernel serializes exec and acquisition of a peer's mm per thread
+ * group, not per address space (a vfork child has its own group). */
+void md_process_exec_begin(struct md_process_member *);
+void md_process_exec_end(struct md_process_member *);
+int md_process_exec_pending(const struct md_process_member *);
 int md_process_limit_access(const struct md_identity *actor,const struct md_identity *target,int same_group);
 int md_process_limit(struct md_process_member *, const struct md_identity *actor,
     const struct md_identity *target, int same_group, unsigned resource,

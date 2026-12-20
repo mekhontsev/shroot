@@ -2,7 +2,7 @@
 """Virtual guest credentials under the explicitly selected Android executor."""
 import argparse
 from pathlib import Path
-from fixture_executor import FixtureExecutor
+from fixture_executor import FixtureExecutor, guest_tool
 from test_oci_services import Suite, add_machine_entry_argument
 
 
@@ -30,7 +30,7 @@ def main():
         command([base + '/libshroot_guest_test_credentials.so', base + '/contract'])
         store = suite.prepare('credentials', args.layout)
         root = suite.guest(store, '--user', '0:0')
-        command([*root, '--', '/bin/mkdir', '/fixture'])
+        command(guest_tool(root, 'mkdir', '/fixture'))
         run_fixture = [*root, '--bind-ro', base + '/fixtures', '/fixture', '--deadline-seconds', '60', '--']
         command([*run_fixture, '/fixture/libshroot_guest_credentials_guest.so'])
         for index, fixture in enumerate(args.fixture):

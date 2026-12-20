@@ -10,6 +10,7 @@
 #include "network_nft_objects.h"
 #include "network_nft_expression.h"
 #include <assert.h>
+#include "test_netlink_reply.h"
 #include <errno.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
@@ -218,9 +219,9 @@ static void publication_ack(struct md_network_namespace *gateway) {
     int probe=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
     assert(probe>=0 && !bind(probe,(void *)&address,sizeof(address)));
     close(probe);
-    assert(md_network_nft(gateway,&root,bytes,out.size,43,0,reply,sizeof(reply),NULL)>0);
+    long length=md_network_nft(gateway,&root,bytes,out.size,43,0,reply,sizeof(reply),NULL);
     struct nlmsghdr *ack=(void *)reply;
-    assert(ack->nlmsg_type==NLMSG_ERROR && ack->nlmsg_seq==3 && !((struct nlmsgerr *)NLMSG_DATA(ack))->error);
+    assert(!test_netlink_ack(ack,length)->error && ack->nlmsg_seq==3);
     assert(gateway->filter->generation!=generation);
     probe=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
     assert(probe>=0 && bind(probe,(void *)&address,sizeof(address))==-1 && errno==EADDRINUSE);

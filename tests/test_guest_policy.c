@@ -11,6 +11,7 @@
 #include <linux/mount.h>
 #include <linux/rtnetlink.h>
 #include <linux/seccomp.h>
+#include <linux/sched.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
@@ -485,10 +486,13 @@ static int socket_signals(void) {
          * The pipe observes a handler or terminal close, never a settling delay. */
         int status=0, exited=0, notified=0;
         struct socket_signal_notice notice={0};
-        for (unsigned attempt=0;attempt<100 && !exited;++attempt) {
+        enum { retry_ms=20, attempts=100 };
+        for (unsigned attempt=0;attempt<(action ? attempts : 1) && !exited;++attempt) {
             assert(!kill(child,SIGTERM));
             struct pollfd event={channel[0],POLLIN|POLLHUP,0};
-            assert(poll(&event,1,20)>=0);
+            /* Default termination needs one signal even if it precedes the
+             * socket call. Retry only when an early handler could return. */
+            assert(poll(&event,1,action ? retry_ms : retry_ms*attempts)>=0);
             if (event.revents&POLLIN) {
                 assert(read(channel[0],&notice,sizeof(notice))==sizeof(notice) && notice.signal==SIGTERM);
                 notified=1;
@@ -497,13 +501,17 @@ static int socket_signals(void) {
                  * another signal; an immediate resend can starve the caller
                  * forever at the same interrupted PC. Timeout retries the
                  * case where delivery preceded the blocking operation. */
-                if (action!=2) assert(poll(&event,1,20)>=0);
+                if (action!=2) assert(poll(&event,1,retry_ms)>=0);
             }
-            pid_t waited=waitpid(child,&status,WNOHANG); assert(waited==0 || waited==child);
+            /* HUP remains ready during exit teardown. Only waitpid owns the
+             * final status; polling that closed pipe cannot pace retries. */
+            pid_t waited=waitpid(child,&status,event.revents&POLLHUP ? 0 : WNOHANG);
+            assert(waited==0 || waited==child);
             exited=waited==child;
             if (action==2 && notified) break;
         }
         if (action==2 && notified) {
+            assert(!exited); /* The restarted call still needs the peer below. */
             int client=socket(family,type|SOCK_CLOEXEC,0);
             assert(client>=0 && !connect(client,(void *)&address,length));
             if (operation==2) assert(write(client,"p",1)==1);
@@ -839,10 +847,30 @@ static int policy(const char *mode) {
     if (!strcmp(mode, "plain")) { assert(!raise(SIGSYS)); assert(seen == 1); }
     return 0;
 }
+static int clone_fallback(void) {
+    const uint64_t flags[]={0,CLONE_CLEAR_SIGHAND};
+    for (unsigned i=0;i<sizeof(flags)/sizeof(*flags);++i) {
+        struct clone_args args={.flags=flags[i],.exit_signal=SIGCHLD};
+        pid_t child=syscall(SYS_clone3,&args,sizeof(args));
+        int fallback=child<0;
+        if (fallback) {
+            assert(errno==ENOSYS);
+            child=fork();
+        }
+        assert(child>=0);
+        if (!child) _exit(43);
+        int status;
+        assert(waitpid(child,&status,0)==child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status)==43);
+        assert(args.flags==flags[i] && args.exit_signal==SIGCHLD);
+        printf("PASS clone3 birth flags=%llu fallback=%d\n",(unsigned long long)flags[i],fallback);
+    }
+    return 0;
+}
 static int host(void) {
     const long numbers[] = {SYS_getpid, SYS_waitid, SYS_mount, SYS_shmget,
         SYS_pidfd_getfd, SYS_faccessat2, SYS_fchmodat2, SYS_openat2,
-        SYS_set_robust_list, SYS_get_robust_list, SYS_rseq, SYS_kcmp};
+        SYS_set_robust_list, SYS_get_robust_list, SYS_rseq, SYS_kcmp, SYS_clone3};
     for (unsigned i = 0; i < sizeof(numbers) / sizeof(*numbers); ++i) {
         pid_t child = fork(); assert(child >= 0);
         if (!child) {
@@ -2533,6 +2561,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "filter-flags")) return filter_flags();
     if (!strcmp(argv[1], "socket-filter-copy")) return socket_filter_copy();
     if (!strcmp(argv[1], "optional-native-calls")) return capability_calls(0);
+    if (!strcmp(argv[1], "clone-fallback")) return clone_fallback();
     if (!strcmp(argv[1], "unavailable-calls")) return capability_calls(1);
     if (!strcmp(argv[1], "accept-calls")) return accept_calls();
     if (!strcmp(argv[1], "socket-service-filter")) return socket_service_filter();

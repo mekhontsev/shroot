@@ -5,7 +5,7 @@ from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
-import subprocess
+from browser_receipt import run_browser
 import sys
 from urllib.parse import quote
 import uuid
@@ -60,10 +60,11 @@ def main():
                     'let total=0;for(let n=0;n<' + str(50000 + index) + ';n++)total+=n;'
                     'document.getElementById("result").textContent="MD-JS-"+total;'
                     '</script></body>')
-            artifact = "/tmp/md-chrome-" + token + ".png"
+            work = "/tmp/md-chrome-" + token
+            artifact = work + "/page.png"
             program = ["/usr/bin/env", "CHROME_DEVEL_SANDBOX=" + args.helper,
                        "/usr/lib/chromium/chromium", "--headless", "--no-first-run", "--enable-logging=stderr",
-                       "--user-data-dir=/tmp/md-chrome-profile-" + token, "--window-size=800,600", "--dump-dom"]
+                       "--user-data-dir=" + work + "/profile", "--window-size=800,600", "--dump-dom"]
             if args.setuid_route:
                 program.append("--disable-namespace-sandbox")
             if args.software:
@@ -73,37 +74,29 @@ def main():
             program.append("data:text/html," + quote(page))
             if rejected:
                 program = ["/usr/bin/env", "setpriv", "--no-new-privs", "--", *program]
-            command = [sys.executable, str(Path(__file__).with_name("run.py")),
-                       "--build", str(args.build), "--store", args.store,
+            command = ["--build", str(args.build), "--store", args.store,
                        '--executor', args.executor,
-                       '--cleanup-path', '/tmp/md-chrome-profile-' + token,
+                       '--work-dir', work,
                        "--user", args.user, "--deadline-seconds", "60", "--quiet",
                        "--expect-output", "The setuid sandbox is not running as root."
                        if rejected else ">" + expected + "</h1>"]
             if index == 2:
-                command += ["--expect-artifact", artifact, '--cleanup-path', artifact]
+                command += ["--expect-artifact", artifact]
             if args.installed:
                 command += ["--installed"]
             if args.machine_entry is not None:
                 command += ['--machine-entry' if args.machine_entry else '--base']
             command += ["--", *program]
-            # EVENT_WAIT: owned browser completion and cleanup; expiry fails.
-            result = subprocess.run(command, text=True, capture_output=True)
-            print(result.stdout, end="", flush=True)
-            print(result.stderr, end="", file=sys.stderr, flush=True)
-            paths = re.findall(r"^Report: (.+)$", result.stdout, re.MULTILINE)
-            assert len(paths) == 1, "missing exact run report"
-            run = json.loads(Path(paths[0]).read_text())
+            returncode, path, run, output = run_browser(command)
             entry = {"case": "helper-no-new-privs" if rejected else f"javascript-{index}",
-                     "report": paths[0], "verified": False, "noSandbox": False,
+                     "report": path, "verified": False, "noSandbox": False,
                      "selectedSandboxRoute": "setuid" if args.setuid_route else "automatic"}
             report["runs"].append(entry)
             assert run['executor']['mode'] == args.executor
             assert run["consoleClosed"] and run["guestUser"] == args.user
-            output = next(item["output"] for item in run["commands"] if "--diagnostics " in item["command"])
             assert "PROBE FAIL" not in output and "fstatFailures=0" in output
             if rejected:
-                assert result.returncode == run["exitCode"] == 134 and not run["workloadCompleted"]
+                assert returncode == run["exitCode"] == 134 and not run["workloadCompleted"]
                 assert run["admittedElf"] is None and run["expectedOutput"]["found"]
                 # Chromium versions differ in the parent diagnostic; require
                 # the actual child failure as well as the helper's denial.
@@ -115,7 +108,7 @@ def main():
                 entry["verified"] = True
                 print("PASS stock Chromium cannot elevate its helper under no_new_privs", flush=True)
                 continue
-            assert result.returncode == run["exitCode"] == 0 and run["workloadCompleted"]
+            assert returncode == run["exitCode"] == 0 and run["workloadCompleted"]
             assert run["admittedElf"] is None
             assert "The setuid sandbox is not running as root" not in output
             html = re.search(r"^<html>.*</html>$", output, re.MULTILINE)
@@ -133,8 +126,7 @@ def main():
             assert "PROBE installed-filter" in output
             if args.machine_entry:
                 ready = {int(pid) for pid in re.findall(r"PROBE filter-entry-ready pid=(\d+)", output)}
-                counters = [json.loads(value) for value in re.findall(r"^SVC_RUNTIME_STATS (.+)$", output, re.MULTILINE)]
-                accelerated = [value for value in counters
+                accelerated = [value for value in run['machineEntry']['processes']
                                if value['pid'] in ready and value['filteredCompleted'] > 0]
                 assert accelerated, "no completed accelerated calls after Chromium's filter installation"
                 entry['filteredEntry'] = accelerated

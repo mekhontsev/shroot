@@ -6,22 +6,26 @@ from test_oci_services import Suite, add_machine_entry_argument
 
 
 class PythonScript:
-    """Stage once; expose only this script and qualify each invocation separately."""
+    """Expose the script and its declared sibling modules, not their host directory."""
 
-    def __init__(self, suite, source, directory):
+    def __init__(self, suite, source, directory, *, modules=()):
         source = Path(source)
         self.suite = suite
         self.name = source.name
-        self.script = suite.base + '/' + source.name
         self.target = directory + '/' + source.name
-        self.digest = suite.stage_file(source, self.script)
-        suite.report.setdefault('fixtureHashes', {})[source.name] = self.digest
+        self.bindings = []
+        hashes = suite.report.setdefault('fixtureHashes', {})
+        for path in (source, *(source.with_name(module) for module in modules)):
+            staged = suite.base + '/' + path.name
+            hashes[path.name] = suite.stage_file(path, staged)
+            self.bindings += ['--bind-ro-create', staged, directory + '/' + path.name]
+        self.digest = hashes[source.name]
 
     def run(self, prefix, *markers, args=(), wrapper=(), flags=(), deadline=90):
         name = ' '.join([*wrapper, self.name, *args])
         with self.suite.case(name, fail_fast=True):
             output = self.suite.command(
-                [*prefix, '--bind-ro-create', self.script, self.target,
+                [*prefix, *self.bindings,
                  '--deadline-seconds', str(deadline), '--env', 'PYTHONOPTIMIZE=0',
                  '--', *wrapper, '/usr/bin/python3', *flags, self.target, *args],
                 timeout=deadline + 20)

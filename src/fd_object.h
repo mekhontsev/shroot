@@ -13,6 +13,9 @@ void md_fd_weak_retire(struct md_fd_weak *);
 struct md_fd_object_type {
     void (*destroy)(struct md_fd_object *);
     unsigned selectors;
+    /* A non-path proc FD name is the kernel's own identity, even when
+     * metadata or IO is virtual. This never authorizes following the link. */
+    int native_link;
     /* Additional requirements of a retained object's current state. This may
      * run on a worker; the owner publishes transitions atomically. */
     unsigned (*selector_mask)(const struct md_fd_object *);
