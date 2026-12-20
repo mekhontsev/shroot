@@ -220,8 +220,8 @@ worker progress, metadata/mutations, failed publication, cancellation, snapshot
 invalidation, independent metadata TTLs, late replies, indexed-name collisions,
 rename exchange, cancelled-write cursor ownership, bounded watch overflow,
 shared-mapping write/truncate visibility across opens and fork, write protection
-and carrier FD limits. `test_fuse.py` exercises installed stock
-clients in a private runtime under Android UID 2000:
+and carrier FD limits. Application checks with stock clients under Android
+UID 2000 cover:
 
 - `rofiles`: mutations, concurrent append, `F_SETFL`, positional IO, inotify
   lifetimes and daemon-wait cancellation. Ordinary operations use stock cache
@@ -244,53 +244,41 @@ clients in a private runtime under Android UID 2000:
   signals, caller death, replacement/range closes, debugger/exec/exit barriers and the
   connection-scoped unsupported-operation cache, with and without a guest filter.
 
-`test_snap.py` separately boots stock systemd and snapd in a disposable Debian-like
-store and requires install, run, refresh and removal of hello-world or Firefox.
+To verify Snap, boot stock systemd and snapd in a disposable Ubuntu store.
+Install, run, refresh and remove hello-world or Firefox. Mount the root shared
+before snapd creates image mounts so that mount propagation works. Do not
+patch snapd or suppress unmount errors.
 Firefox must render a known page and produce the expected PNG pixel; successful
-namespace construction alone is not an application pass. It uses a
-shared root mount before snapd creates image mounts, as required by its
-mount propagation. The fixture launcher establishes that topology; it does not
-patch snapd or suppress unmount errors. Hello-world also passes under strace;
-Firefox is tested without tracing, which heavily perturbs cold namespace setup.
-`--app-launches N` requires a fresh profile and validated image on every launch.
-The complete application log is retained and checked for loader and child-process
-failures: browser recovery must not conceal a failed subprocess behind a good PNG.
+namespace construction alone is not an application pass. Use a fresh profile
+and check the complete log for loader and child-process failures on each
+launch. Avoid tracing Firefox when measuring cold namespace setup.
 A refresh with no available update verifies the refresh command,
 not migration to a different snap revision.
 
-`--namespace-only` measures one fresh confined-shell launch per boot; it retains
-the snap for another independent boot. `--snap-file PATH` can use a cached
-official image with normal signature checks when the external store is
-unavailable. `--cold-launch-checks N` also exercises repeated launches within
-one boot, with namespace-start/finish markers separate from total elapsed time.
+Measure namespace preparation separately from total startup time. Distinguish
+the first launch after boot from repeated launches in the same boot.
 Real cgroup population events let systemd retire completed scopes. The cgroup
 freezer parks tasks at owned interception boundaries without injecting SIGSTOP;
 new children inherit effective freezing, including the first member of an empty
 frozen group. CUPS boot checks exercise snapd's freezer and namespace preparation
 through repeated starts and real IPP requests, with the stock Snap timeouts.
 
-Init fixtures mount private `/tmp` and `/var/tmp`, as well as `/run`, before
-booting systemd. Its tmpfiles cleanup must not remove another launch's compiler
-files.
+Mount private `/tmp`, `/var/tmp` and `/run` before booting systemd. Its
+tmpfiles cleanup must not remove another launch's files.
 
-The Snap fixture uses stock Ubuntu and snap-owned libraries. Default lazy entry
-and explicit `--base` share the same filesystem and FUSE owners;
-`--machine-entry` additionally requires measured accelerated completions.
+Base and lazy entry share the same filesystem and FUSE owners.
 Application filters retain original-call admission, regardless of the caller's
 libc. Eligible IP-independent inherited chains can retain lazy entry after exec;
 other chains use Base. An installed filter alone is not evidence of direct-entry
 completions.
 
-`--user-session` starts stock `user@0.service`, uses its session bus and requires
-a successful transient user unit before invoking Snap. It also works with
-`--namespace-only` for a focused boot/delegation/scope check that retains the
-installed image. The guest identity is root; the Android executor remains shell.
-This is distinct from GUI verification. Non-root guest portal tests use the
+To verify delegation as guest root, start `user@0.service` and run a transient
+user unit on its session bus before invoking Snap. The Android executor
+remains shell. This is distinct from GUI verification. Non-root guest portal tests use the
 packaged fusermount set-ID metadata through ordinary execution, with no
 `--admit-elf` override.
-The [Firefox Snap GUI fixture](tests/desktop-workflows.md#ubuntu-firefox-snap)
-checks keyboard/pointer input and download/chooser readback under Wayland.
-Its hardware WebRender and WebGL checks use the installer's local GPU content
+For Firefox under Wayland, check keyboard and pointer input, downloads
+and file chooser readback. Hardware WebRender and WebGL use the local GPU content
 provider; see [Snap GPU drivers](https://github.com/mekhontsev/magicdesk/blob/develop/docs/graphics.md#snap-gpu-drivers).
 
 Testing Snap is not evidence of AppArmor confinement: the tested Android kernel lacks

@@ -1,6 +1,5 @@
 """Shared command transport preserves executor selection and test evidence."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
 import io
 from pathlib import Path
 import shlex
@@ -18,7 +17,6 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
     from executors.local import LocalExecutor
     from fixture_executor import probe_native_capability
     from kernel_profile import KernelProfile
-    from k3s_fixture import prepare_node_state
     from test_oci_services import Server, Suite
     import test_cooperative_libc
     from build_svc_glibc import stock_inputs
@@ -481,20 +479,6 @@ class GuestFixtureTest(unittest.TestCase):
             self.assertFalse(suite.report['passed'])
             suite.finish_scratch()
             suite.command.assert_not_called()
-
-    def test_partial_node_setup_releases_only_created_paths_in_their_store(self):
-        suite = self.suite()
-        suite.observe = Mock(side_effect=[
-            dict(exitCode=0, output='K3S_STATE_DIR /etc/rancher\nK3S_STATE_DIR /var/lib/cni\n'),
-            dict(exitCode=1, output='K3S_STATE_DIR /var/lib/kubelet\nsetup failed\n')])
-        suite.command = Mock()
-        with self.assertRaisesRegex(AssertionError, 'setup failed'):
-            with ExitStack() as mounts:
-                prepare_node_state(suite, ['/run', '--store', 'server'], mounts)
-                prepare_node_state(suite, ['/run', '--store', 'agent'], mounts)
-        releases = [call.args[0] for call in suite.command.call_args_list]
-        self.assertEqual([(argv[2], argv[argv.index('rmdir') + 1:]) for argv in releases], [
-            ('agent', ['/var/lib/kubelet']), ('server', ['/var/lib/cni', '/etc/rancher'])])
 
     def test_command_requires_the_expected_exit(self):
         suite = self.suite(code=19)

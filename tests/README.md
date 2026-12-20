@@ -1,8 +1,8 @@
 # Shroot Test Guide
 
-Start with the native suite for runtime changes. Use a distribution workflow
-when the assertion depends on a real application, service, or graphical session.
-The [distribution matrix](validation-matrix.md) records what was actually run.
+Start with the native suite for runtime changes. It runs from this repository
+alone. See the [distribution report](validation-matrix.md) for selected
+application results, which are separate from the native suite.
 
 ## Standalone Native Checks
 
@@ -246,7 +246,6 @@ explicitly; local tests never select a global distribution.
 ```sh
 python tests/test_resources.py build --executor local --case supervisor-state
 python tests/test_watch_runtime.py build --executor local
-python tests/test_oci_services.py build/results --build build --python /path/to/oci-layout
 ```
 
 Build the fixtures used by the chosen workload; `shroot-check-fixtures` builds
@@ -261,7 +260,7 @@ They implement `executor(output, mode, prefix, config=None, server=None)` and
 reuse the same guest assertions. Shroot never searches for another checkout or
 silently substitutes execution identity. Its local executor needs no adapter.
 
-MagicDesk owns its adapter and graphical, installer and APK-specific drivers in
+MagicDesk provides the Android adapter and APK integration checks in
 [`tests/shroot`](https://github.com/mekhontsev/magicdesk/tree/develop/tests/shroot).
 To run an engine fixture with that adapter from this checkout:
 
@@ -290,13 +289,10 @@ directory. Other `tests/` paths refer to this native repository.
 
 | Contract | Guide |
 | --- | --- |
-| Per-recipe qualification by executor and entry mode | [Distribution validation matrix](validation-matrix.md) |
+| Selected distribution results by executor and entry mode | [Distribution report](validation-matrix.md) |
 | Bubblewrap, namespaces, credentials and application filters | [Namespace fixtures](namespaces.md) |
-| SteamOS, X11/Wayland desktops, audio and GPU | [Desktop workflows](desktop-workflows.md) |
 | OCI images, mounts, filesystem operations and watches | [Filesystem workflows](filesystem-workflows.md) |
-| GDB, strace and matched performance measurements | [Developer workflows](developer-workflows.md) |
 | Entry contracts, stock musl/glibc workloads and native/PRoot comparisons | [Cooperative entry](cooperative-entry.md), [runtime contract](../cooperative-entry.md) |
-| Init systems and distribution boot | [Init matrix](init-matrix.md) |
 | Browser workload and sandbox evidence | [Browser fixtures](browser/README.md) |
 | Kernel seccomp/ptrace controls | [Sandbox controls](sandbox-research.md) |
 | Shared regression under real Android application and shell identities | [Host execution identities](host-execution.md) |
@@ -306,9 +302,12 @@ directory. Other `tests/` paths refer to this native repository.
 
 ### Network Fixtures
 
-Use [network fixtures](network-workflows.md) for launch profiles, k3s,
-container port publication, DHCP and firewall tests. For proc, cgroups,
-signals and descriptor lifecycle, use [process fixtures](process-workflows.md).
+Use `component_task_resources_nft` for transactions, reply readiness and
+backpressure, and `component_task_resources_tun` for packet transport.
+These checks do not establish that a packaged firewall or container engine
+configured the expected rules. Verify traffic through the running service.
+For proc, cgroups, signals and descriptor lifecycle, use
+[process fixtures](process-workflows.md).
 
 ### Installer Acceptance
 
@@ -320,22 +319,13 @@ packaged application, default catalog and ordinary interactive recipe.
 [Environment workflows](https://github.com/mekhontsev/magicdesk/blob/develop/tests/shroot/recipe-workflows.md#named-environment-workflows) cover
 independent instances, files, graphical clients, backup and recovery.
 
-### Prepared Runtime Fixtures
-
-[Prepared rootfs fixtures](https://github.com/mekhontsev/magicdesk/blob/develop/tests/shroot/recipe-workflows.md#prepared-rootfs-fixtures) run
-stock userspace and graphical workloads from authenticated packages.
-
-### Graphics Adaptation (Paused)
-
-KWin and Weston package changes belong to the [MagicDesk recipe tests](https://github.com/mekhontsev/magicdesk/blob/develop/tests/shroot/compositor-adaptation.md), not the Shroot runtime.
-
 ## Evidence Rules
 
 - Guest assertions are shared across executor identities. App-UID launchers
   establish the real Zygote context; they do not define a separate Shroot ABI
-  or weaker expected results. `k3s_fixture.py` and `test_proc_inspection.py`
-  run unchanged under either executor. Proc inspection covers dumpable and
-  protected tasks, absolute and dirfd-relative reads, and stable process start
+  or weaker expected results. For example, `test_proc_inspection.py` runs
+  unchanged under either executor. Proc inspection
+  covers dumpable and protected tasks, absolute and dirfd-relative reads, and stable process start
   identity. `--busy` exercises an active task; `--fifo` exercises a task parked
   in FIFO open while its observer has not yet opened the peer.
 - Record the APK/helper identity, image source, executor UID and firmware/kernel.
@@ -379,7 +369,6 @@ python tests/test_resources.py BUILD --case kernel-smoke --kernel-profile linux-
 python tests/test_resources.py BUILD --case kernel-baseline --kernel-profile linux-5.4
 python tests/test_resources.py BUILD --case fs-results --kernel-profile linux-5.15
 python tests/test_watch_runtime.py BUILD --kernel-profile linux-5.15
-python tests/test_systemd.py --build BUILD --store STORE --kernel-profile linux-5.15 --machine-entry
 SHROOT_TEST_KERNEL_PROFILE=linux-5.15 python tests/test_clone3.py --build BUILD --name ENVIRONMENT
 ```
 

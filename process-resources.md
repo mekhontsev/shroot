@@ -132,8 +132,9 @@ This is not a host-wide quota or a cgroup pids controller. Separate launches hav
 separate counters, even if they share a store. Other resource limits, Android's
 physical task ceiling and real-time scheduling permissions remain native. A
 logical capability does not grant Android `CAP_SYS_NICE` or raise host hard limits.
-Coverage: `test_nproc.py` (NPROC and NOFILE, both entry modes), `test_process_limits`, packaged `test_rtkit.py`, and
-Fedora `test_os_boot.py --rtkit` with the original service sandbox.
+Native coverage: `test_nproc.py` (NPROC and NOFILE, both entry modes) and
+`test_process_limits`. For service-level verification, keep the packaged
+RTKit daemon's original service sandbox enabled during boot.
 
 ### OOM Policy
 

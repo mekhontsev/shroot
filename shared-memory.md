@@ -252,23 +252,20 @@ fixture also measures native VmLck, rejects a denied mlock, kills a holder
 and reuses quota after an exported attachment closes.
 `test_service_runtime.c` checks bytes shared across fork and independent launches,
 store separation, permissions, read-only faults, fork/exec/exit, IPC_RMID, partial
-munmap and unrelated mappings in holes. `test_oci_services.py` runs stock PostgreSQL
-initdb, SQL traffic, shutdown and fresh-process readback. Device scope is recorded
+munmap and unrelated mappings in holes. For stock PostgreSQL, verify initdb,
+SQL traffic, shutdown and readback after restart. Device scope is recorded
 in the [distribution matrix](tests/validation-matrix.md).
 
 `test_ipc_database.c` and `test_shm_bridge.c` check namespace/credential capture,
 read-only enforcement, invalid requests, malformed/extra ancillary FDs, queued
 response cancellation, `IPC_RMID`, creator/broker/consumer death, duplicate leases,
-orphan-file recovery and descriptor balance. `test_x11_shm.py BUILD STORE` uses
-stock libX11/libXext/libxcb against the app-UID server: real pixel readback,
-private IPC rejection, read-only rejection, shared-pixmap retention, swapped
-request replay, abrupt client teardown, and modern
-AttachFd/CreateSegment with both resource and ordinary X11 admission. The guest
-needs Python 3, util-linux and these X libraries; no compiler is required.
-`--installed` tests the APK's actual shell launcher and immutable helper staging,
-rather than uploading a separate native runtime build.
-`test_steamos_graphics.py --client glx --renderer lavapipe --require-shm` verifies
-changing frames using the installed software profile without the `noshm` bypass.
+orphan-file recovery and descriptor balance.
+
+For X11, check pixel readback with stock libX11/libXext/libxcb against the
+app-UID server. Verify private IPC and read-only rejection, shared-pixmap
+retention, swapped request replay, abrupt client teardown and modern
+AttachFd/CreateSegment with both resource and ordinary X11 admission.
+For GLX with lavapipe, require changing frames without the `noshm` bypass.
 
 `test_sysv_runtime.py --case shm-slots --case shm-denied` checks repeated zero-slot
 and one-slot attachment/detachment and rejected shmat, with ordinary and

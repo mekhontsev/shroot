@@ -129,7 +129,7 @@ locking, rollback visibility and symlink rejection.
 Query-plan checks reject full-table scans and temporary sorting in queue
 selection and semaphore bookkeeping lookups.
 
-`test_sysv_apps.py` exercises stock fakeroot-sysv, Symfony SemaphoreStore,
+Application coverage includes stock fakeroot-sysv, Symfony SemaphoreStore,
 PHP SysV message queues and Apache prefork with `Mutex sysvsem default` and two
 listeners. It requires actual cross-process traffic and clean service completion,
 not just initialization. The prepared Ubuntu 24.04 packages are fakeroot 1.33,

@@ -11,21 +11,6 @@ Stock namespace clients and credential workflows. Logical namespace success must
 
 ### Init And Proc Visibility
 
-`test_systemd.py --build BUILD --store STORE` runs stock systemd as guest PID 1
-under actual UID 2000. The disposable Debian-like store needs systemd, bash and
-util-linux including `script`; optional `--trace` also needs strace. It creates private namespaces,
-proc, `/run`, a private `/dev` with a PTY console, sysfs and cgroup2, then boots a dedicated target without distro
-hardware units. Assertions cover system/user managers, oneshot/notify services,
-TCP socket and timer activation, stop and normal manager exit. The supervised deadline
-bounds failures; it never invokes a host reboot or shutdown target. This is not
-a default-target boot or GNOME login test.
-`--property KEY=VALUE` extends the tested oneshot's service restrictions.
-The combined `StateDirectory=md-init-probe` and `SetCredential=md-probe:hello`
-case covers filesystem metadata ioctls, read-only tmpfs reconfiguration and
-Arch 262's nosymfollow credentials mount. A diagnostic `MountFlags=slave` case
-can isolate other namespace policies, but does not certify default propagation.
-The combined hardening case also covers `ProtectProc=invisible` and `ProcSubset=pid`.
-
 `test_proc_policy.py BUILD STORE` checks mounted proc visibility with stock
 Python/util-linux: all four hidepid modes, primary/supplementary exception groups,
 fsuid, native dumpability, retained directory FDs, zombies, subset filtering,
@@ -33,28 +18,6 @@ fsconfig, bind aliases and namespace copies. Invalid creation options and
 unsupported option remounts must fail, not silently relax a policy. The native
 resource-owner fixture checks allocation-free credential snapshots before and
 after task retirement, with exact descriptor cleanup.
-
-`test_os_boot.py --build BUILD --store STORE` boots the packaged default target
-and asserts a non-degraded result. Its observer waits for systemd's startup
-jobs, checks journal write/readback, system D-Bus and logind restart, and collects
-this invocation's failed units and service state. Ubuntu, Arch and Fedora pass
-default boot; Debian needs an explicit `--drop-capability sys_module` container
-policy. Degraded boots are failures, never whitelisted. The
-[extended matrix](init-matrix.md) records additional userspaces, source identity,
-init policy and the distinction between manager checks and stock default boot.
-`--trace` includes pathname lookup, metadata,
-both mount APIs, process/exec boundaries, application seccomp installation and
-epoll creation/registration/waits, using the same syscall set as the manager
-fixture. `--init openrc` uses Alpine's real
-`openrc-init`, stock container service policy and a private runlevel selection.
-It checks the default services, restart/stop and exact launch-registry cleanup.
-The device transport is closed only after that launch has terminated.
-`--init runit` retains the distribution's stock stages and default runsvdir.
-A private service checks start/restart/stop with a generation-aware readiness
-hook and exact PID retirement. Default hardware service status is diagnostic,
-separate from the asserted init/service lifecycle.
-`init_fixture.py` owns the shared private-filesystem/console setup; OpenRC's
-in-guest observer does not import host-side transport dependencies.
 
 ### Control Events And Descriptor Lifetime
 
@@ -118,14 +81,6 @@ confirmed selectors and allow native waits through those residual filters.
 These checks do not whitelist default-boot
 failures or establish guest virtual-subscription admission.
 
-`test_journald.py --build BUILD --store STORE --probe-only --trace` starts a
-private systemd target and runs a selective TSYNC-filter probe in the same
-process that execs stock journald. The service retains its distribution security
-policy. The probe changes only an invalid epoll descriptor's error result;
-successful native waits remain native. Probe-only success establishes filter
-admission, not journald readiness. Without `--probe-only`, a failed journal
-service fails the fixture. Trace output uses the shared init syscall set.
-
 The native `fd-lifecycle` case checks `KCMP_EPOLL_TFD` identity across duplicate
 descriptors and queued SCM_RIGHTS, automatic removal after final release and FD
 reuse. Its private observer does not retain the target OFD, but adds a nesting
@@ -133,14 +88,7 @@ level: a valid maximally nested application epoll rejects it with ELOOP. This
 is a diagnostic boundary, not a production ownership mechanism. The fixture
 discovers the native depth rather than requiring a particular kernel's limit.
 
-### OpenRC And Namespace Lifecycles
-
-`test_openrc.py --build BUILD --store STORE` needs an Alpine store with openrc
-and util-linux. It runs stock sysinit/boot initialization and dedicated runlevels
-inside private mounts/PIDs, checks dependency order and daemon status/restart,
-then verifies stop and process cleanup. It neither creates a fake OpenRC boot
-marker nor invokes reboot/shutdown. The fixture shell owns PID 1; this does not
-test the separate `openrc-init` program or default distro hardware services.
+### Namespace Lifecycles
 
 `test_resources.py BUILD --case mount-namespace` includes offline network
 namespace identity/authority, inherited IPC, private devpts membership and
@@ -190,11 +138,6 @@ Tmpfs cases cover permissive capacity requests, malformed options, native writes
 and shared mappings, aliases and detached ownership. Key-service absence checks
 cover protected callers, fork/exec, namespaces, chroot and application filters.
 
-`test_namespace_apps.py BUILD STORE --case split-root` runs stock Bubblewrap
-with separate `/etc` and `/usr` binds, merged-usr links, proc/dev mounts and
-private tmpfs. Its guest checks realpath and atomic replacement through proc-FD
-paths. The prepared store supplies Bubblewrap and ordinary shell utilities.
-
 ### Mount And Device Providers
 
 `test_mount_api.py BUILD STORE` checks descriptor-based mounts with stock
@@ -231,7 +174,7 @@ warmed FD cleanup. It verifies that return-zero programs do not enforce device
 restrictions and that network hooks/maps/BTF remain unavailable. The store
 needs Python and util-linux, not host BPF permission or a compiler.
 
-### Networking And Container Engines
+### Networking
 
 `test_network_sysctl.py BUILD STORE` checks namespace-owned IPv4 parameters,
 bounded parsing, coordinated port ranges, namespace isolation and writer
@@ -243,47 +186,6 @@ written. The prepared store needs Python and util-linux.
 iproute2: bridge/veth topology, namespace-FD moves, routes, TCP/UDP, addressed
 messages and teardown. The native resource-owner tests cover atomic netlink
 mutation/ACK rollback, port conflicts, credentials and endpoint ownership.
-
-`probe_nft_runtime.py BUILD STORE` exercises stock nft from a prepared Linux
-store with Python, util-linux and nftables. It checks tables, chains, rules, sets,
-expression encoding, referenced-chain deletion, private namespaces, atomic
-rollback and a 150-table batch larger than 4 KiB. Unsupported expressions must
-fail without committing earlier changes.
-`test_network_nft`, included in `test_task_resources`, additionally covers
-generation conflicts, response-publication failure, insufficient buffers,
-permissions, malformed attributes, control-socket framing, hook validation,
-jump/return semantics, reverse-direction bypass eligibility and finite NAT publication.
-
-`probe_nft_traffic.py BUILD STORE` adds actual TCP/UDP filtering, established-flow
-policy changes, addressed UDP state, source-conditional DNAT and published-port
-rollback/cleanup observed from another Android UID. It checks atomic `EBUSY`
-when attempting to revoke direct native IO. Five-sample loopback direct/filter/
-NAT benchmarks report TCP echo throughput and addressed UDP round trips; run
-without concurrent suites for meaningful timing, not as a fixed performance gate.
-
-`probe_podman_runtime.py BUILD STORE --exercise-ports` runs stock
-Podman/crun/conmon/netavark with overlay, bridge/nftables, logical cgroups and
-application seccomp. It checks DNS/HTTP, two named peers, repeated TCP/UDP port
-publication, collisions and cleanup. Ordinary acceptance uses Shroot's logical
-NOFILE/NPROC limits without container overrides. The optional diagnostic
-`--host-limits` sets them to inherited shell ceilings; that control is not a
-substitute for testing normal defaults. The store needs these
-packages plus Python and nftables. Optional `--trace` records exec, DNS-service
-and removal calls; its tracer drains after network teardown.
-`--cache` reuses only the fixture's disposable image storage.
-
-`probe_docker_runtime.py BUILD STORE --profile routed --cgroup v2
---storage-driver overlay2 --image python:3.13-alpine --exercise-ports` runs stock
-Docker/containerd/runc under the selected executor. It requires those packages
-in a disposable Debian store. Assertions cover two containers with identical
-internal ports, bidirectional peer exchange, outbound DNS/HTTP, TCP/UDP `-p`
-publication from an observer outside Shroot, conflict rejection, port release
-and daemon shutdown. VFS is selectable independently. Diagnostic profiles
-without `--exercise-ports` record capabilities, not passing port coverage.
-Both engine fixtures perform twenty resolver queries per container and record
-their timings. A failed query retains the failure and adds raw A/AAAA diagnostics;
-it is not retried into a passing result. Internet DNS/HTTP requires a working
-external network, separately from local port and peer-exchange checks.
 
 ### Proc, Sysfs And Desktop Services
 
@@ -298,17 +200,6 @@ file/directory binds, detached descriptors, cgroup nesting, metadata and
 unsupported mutation errors. It also checks that native truncate cannot modify
 the carriers of sysfs or cgroup controls. The prepared store needs Python,
 util-linux and strace.
-
-`test_glycin_runtime.py BUILD STORE --library libglycin-2.so.0` invokes the real
-distribution loader with Bubblewrap and its original seccomp filter. It asserts
-the decoded RGB pixels, not just process startup. The explicit
-`--fixture-deb PATH` option extracts additional packages only into the selected
-disposable test store; `--trace` retains diagnostics and strace output. It must
-not be used against a user's installed environment. Glycin 1.2.1's ARM64 filter
-can reject the libc uname call used for SVE detection; Glycin 2.x includes the
-upstream correction. Selecting a newer loader does not disable sandboxing.
-`--format png|svg` selects exact pixel checks; Fedora 44's stock Glycin 2.1.5
-passes both formats under UID 2000.
 
 `test_proc_root_runtime.py BUILD STORE` checks foreign proc-root traversal,
 retained roots after target exit, credential rejection, protected readers,
@@ -334,21 +225,6 @@ The fixture also checks explicit PI-futex rejection in a logical PID namespace,
 libc's PI-mutex admission and ordinary-mutex fallback, with private/shared and
 clock flags and nondumpable callers. The native PID view retains working PI
 mutexes. Both workflows use stock distribution libraries.
-
-`test_desktop_services_runtime.py BUILD STORE` checks a stock system D-Bus daemon,
-authentication from the `developer` account and PipeWire's real `pw-cli info 0`
-request. It creates a private PID/proc/run view and waits on daemon output;
-no systemd boot or host bus is required.
-
-`test_gnome_runtime.py BUILD STORE` runs Fedora 44 GNOME devkit in that private
-service arrangement with PipeWire/WirePlumber and llvmpipe. The disposable store
-needs GNOME Shell, GNOME Text Editor, the `developer` account and their ordinary
-distribution dependencies; the host needs ImageMagick. It creates its own virtual
-display, checks rendered content and Alt+F2, launches the editor and verifies
-both its bus registration and visible window. Screenshots and the exact launch
-recipe are retained in the report. Cleanup stops the graphics session and removes
-the display. `--trace` adds strace diagnostics. This is not a GDM login, booted
-systemd session or GPU test.
 
 `browser/test_browser.py --build BUILD --store STORE` checks stock Chromium's
 sandbox-enabled user/PID route and JavaScript execution. These application

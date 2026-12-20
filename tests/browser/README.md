@@ -104,71 +104,24 @@ supply these explicitly; they are not downloaded by the runtime.
 
 ## Video And Input Measurement
 
-The application driver `$APP_TESTS/benchmark_browser.py` runs the installed Chromium in headless software mode with its
-ordinary sandbox. It serves a supplied local WebM, waits for actual video frames,
-then alternates Base/lazy runs with fresh owned profiles. It requires the host
-Python `websocket-client` package. Root observes host thread CPU counters only;
-browser execution retains the selected executor and guest UID 2000.
+The functional checks above do not measure video playback. For a reproducible
+comparison, alternate Base and lazy runs with fresh profiles, the same browser
+and sandbox, host identity, display mode and local video. Start timing once
+frames advance. Record frame and drop counts, startup time, input latency and
+CPU deltas for the supervisor and its workers separately from browser CPU.
+Use one core as 100%. A DevTools input-to-animation-frame round trip does not
+measure physical keyboard-to-display latency.
 
-Use `--url https://...` instead of `--video` for an actual streaming page.
-The page keeps its player, network traffic and advertisements; a small fixture
-input measures renderer responsiveness independently of site markup. Reports
-include browser readiness and time to 30 video frames, plus the current video
-source, title and YouTube advertisement state. Readiness and input focus are
-checked in the same live document; navigation never extends the startup bound.
-Advertisements do not satisfy readiness, and an advertisement observed during
-measurement rejects that sample. Compare like playback segments.
-Live-page runs also retain bounded Media events and failed network requests,
-with URL queries and fragments removed and without response headers. This
-diagnostic collection is not enabled for the local-video timing control.
-Failure observations include the page text and an available bounded player error.
-The debugger uses a specific loopback port: Chromium treats port zero as an
-explicit request for automation-controlled behavior, which can change a live
-site's responses. Reports retain the observed `navigator.webdriver` value;
-headless execution can still enable it. No browser properties or site responses
-are overridden. See Chromium's
-[runtime feature selection](https://chromium.googlesource.com/chromium/src/+/HEAD/content/child/runtime_features.cc).
+Keep profiling separate from timing. Check accelerated completions during
+playback, not just at startup. Avoid concurrent tests and builds; record CPU
+frequency, battery temperature and display mode when available. Do not infer
+thermal or frequency stability from endpoint samples alone.
 
-```sh
-python "$APP_TESTS/benchmark_browser.py" --build BUILD --store DEVICE_GUEST_STORE --executor app --video LOCAL_VIDEO.webm --output build/browser-video --seconds 45 --rounds 2
-```
-
-`--chromium` selects the installed ELF. Use `--executor shell` with a Shell-owned
-store for the same workload. Reports retain the video hash, browser version,
-supervisor/thread CPU deltas, CPU-frequency samples, host display state/mode
-before and after playback, video frame/drop counters,
-input receipts and screenshots. A per-second timeline retains the existing
-input/frame observations for correlation with external CPU samples, without
-additional browser polling. Input latency is the DevTools insertion and
-next-animation-frame round trip, not a physical-keyboard-to-display measurement.
-CPU percentages use one core as 100%; they exclude the browser's own processes.
-The shared CPU observation also records readable battery temperature, charging
-status and capacity at each endpoint. Missing host values remain unavailable;
-no power or thermal polling runs inside the measured interval.
-Display snapshots are read outside the timing interval and do not change refresh
-rate; they do not observe every intermediate mode change.
-Profiles and processes are removed after each run; images and reports remain.
-
-For a running `installed_desktop.py` graphical fixture, replace `--build` and
-`--store` with `--desktop-session PATH/session.json`. This uses its existing
-runtime, desktop user and stock Flatpak Chromium, without headless mode or a
-GPU-disable flag. `--flatpak` selects the application ID. The fixture creates
-its own DevTools target; internal browser pages are never selected implicitly.
-It records GPU configuration alongside the same video and input receipts.
-The caller owns the desktop lifetime and awake lease. Stop the retained fixture
-after measurement to collect its supervisor counters; browser stderr alone
-does not contain the shared desktop supervisor's statistics.
-
-Run `--statistics --modes lazy --rounds 1` separately to require measured
-post-filter completions. `--diagnostics` adds detailed runtime transitions.
-`--profile` records supervisor/worker CPU samples with root `simpleperf` only
-during playback, retaining the recording, sampling log and symbol report.
-Instrumented variants are not timing baselines. A few accelerated calls do
-not prove that video's hot path is accelerated. Do not overlap timing runs with
-builds or other tests. Local-media results do not qualify streaming/network
-behavior. This fixture does not certify Wayland, hardware decoding or desktop
-presentation. The retained-desktop variant tests
-that selected compositor and GPU configuration, not other devices or displays.
+Headless software rendering does not qualify a compositor, hardware decoding
+or presentation. For desktop playback, record the active renderer and GPU
+configuration. A local file cannot establish streaming performance: compare
+the same content and playback segment, exclude advertisements, and separate
+network stalls from input and rendering delays.
 
 ## Coverage And Limits
 

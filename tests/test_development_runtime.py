@@ -1,8 +1,4 @@
-#!/usr/bin/env python3
-"""GCC/G++ and an in-guest debugger in a disposable Debian OCI instance."""
-import argparse
-from pathlib import Path
-from test_oci_services import Suite, write_script
+"""Guest program sources shared by native debugger checks and toolchain qualification."""
 
 
 def development_sources():
@@ -84,56 +80,3 @@ python assert int(gdb.parse_and_eval("$_exitcode")) == 0
 echo PASS GDB breakpoint, step, locals, backtrace and normal exit\\n
 '''
     }
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('output', type=Path)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument('--debian', type=Path)
-    source.add_argument('--instance')
-    parser.add_argument('--build', type=Path)
-    parser.add_argument('--install', action='store_true', help='Install Debian compiler/debugger packages')
-    args = parser.parse_args()
-    suite = Suite(args.output, args.build)
-    try:
-        store = suite.prepare('development', args.debian) if args.debian else args.instance
-        if args.install:
-            suite.command(suite.run(store, '--env', 'DEBIAN_FRONTEND=noninteractive', '--', '/bin/sh', '-ec',
-                                    'printf "nameserver 1.1.1.1\\n" >/etc/resolv.conf\n'
-                                    'apt-get update\napt-get install -y --no-install-recommends gcc g++ gdb libc6-dev\n'
-                                    'dpkg --audit'))
-        sources = development_sources()
-        for name, content in sources.items():
-            write_script(suite, store, name, content)
-        compiler = {'name': 'gcc-g++', 'passed': False}
-        suite.report['cases'].append(compiler)
-        suite.command(suite.run(store, '--', '/bin/sh', '-ec',
-                                'gcc -O0 -g -fPIC -shared /tmp/md-library.c -o /tmp/libmd-answer.so\n'
-                                'g++ -O0 -g -pthread /tmp/md-program.cpp -L/tmp -Wl,-rpath,/tmp -lmd-answer -o /tmp/md-program\n'
-                                'gcc -O0 -g /tmp/md-debug.c -o /tmp/md-debug\n'
-                                'gcc -O0 -g -pthread /tmp/md-debug-events.c -o /tmp/md-debug-events\n'
-                                '/tmp/md-program\n/tmp/md-debug\n/tmp/md-debug-events'))
-        assert suite.command(suite.run(store, '--', '/bin/cat', '/tmp/md-compiled-result')) == '42'
-        compiler['passed'] = True
-        debugger = {'name': 'gdb-live-debugging', 'passed': False}
-        suite.report['cases'].append(debugger)
-        try:
-            output = suite.command(suite.run(store, '--', 'gdb', '--batch', '-nx', '-x', '/tmp/md-gdb.commands'))
-            assert 'PASS GDB breakpoint, step, locals, backtrace and normal exit' in output
-            output = suite.command(suite.run(store, '--', 'gdb', '--batch', '-nx', '-x', '/tmp/md-gdb-events.commands'))
-            assert 'PASS GDB threads, signal delivery, fork detach and child exec' in output
-            debugger['passed'] = True
-        except Exception as error:
-            debugger['error'] = repr(error)
-        suite.report['passed'] = all(case['passed'] for case in suite.report['cases'])
-    except Exception as error:
-        suite.report['failure'] = repr(error)
-        raise
-    finally:
-        suite.finish()
-    assert suite.report['passed'], suite.report['cases']
-
-
-if __name__ == '__main__':
-    main()

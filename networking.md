@@ -132,9 +132,9 @@ catalog entry, control FD or per-read resolver work. Last-FD closure reclaims th
 backing file even after abrupt process exit. Persistent DNS installation and
 launch-local resolver configuration remain separate operations.
 
-`test_launch_network.py` exercises independent native clients,
-TCP/UDP publication, real resolver IO, outbound traffic and cleanup; native model
-tests also cover partial reservation rollback and typed nft round trips.
+Native model tests cover partial reservation rollback and typed nft round
+trips. To verify a launch end to end, check TCP and UDP publication from
+independent clients, resolver IO, outbound traffic and cleanup after exit.
 
 ## Network Namespaces
 
@@ -392,8 +392,7 @@ UDP endpoints and admitted raw observers. No packet privileges are requested
 from Android. Packet-stack links support IPv4/IPv6 fragmentation and reassembly;
 the lightweight Ethernet control path without a packet stack does not. General
 IP forwarding and arbitrary raw IPv6 protocols are not implied.
-`test_network_dhcp.py` runs an unmodified dhcpcd in
-a separate guest namespace against a fixture server, checking IPv4/IPv6 lease
+With stock dhcpcd in a separate guest namespace, check IPv4/IPv6 leases
 and renewal, DNS options, installed routes and bidirectional UDP. This exercises
 DHCP transport, not a built-in Shroot DHCP server or Android network control.
 IPv6 route metrics accept MTU and hop limit, with `QUICKACK=0` retaining native
@@ -535,9 +534,9 @@ Ordinary native socket/file payload reads and writes do not enter this stack.
 `test_lwip_context` covers concurrent independent contexts, repeated tuples,
 fragmentation, TCP/UDP and retirement. `test_network_tun` covers packet ABI,
 permissions, queue lifetime, raw ICMP and IPv4/IPv6 TCP/UDP between both packet
-and native endpoints. The rootless mode of `probe_podman_runtime.py` checks
-stock slirp4netns, UID mappings, container DNS/HTTP, TCP/UDP publication and
-cleanup with the normal container seccomp policy.
+and native endpoints. For rootless Podman with stock slirp4netns, verify UID
+mappings, container DNS/HTTP, TCP/UDP publication and cleanup with the normal
+container seccomp policy.
 
 ### VXLAN And Static Neighbors
 
@@ -572,16 +571,15 @@ additional VXLAN extensions fail explicitly. This is not a complete Linux
 bridge/VXLAN control plane. Static catalogs are bounded at 1024 entries per
 namespace. UDP checksums are produced by the native transport.
 
-`test_network_vxlan.py` checks an independent UDP wire peer, malformed headers,
-VNI isolation, shared-port retirement, MTU, outer filtering, IPv4/IPv6 underlays,
-local and routed TCP/UDP payloads, fragmentation and namespace cleanup. The
-two-node k3s fixture additionally exercises stock Flannel, cross-node DNS,
-Services, NetworkPolicy and independent node restarts.
-`probe_packet_runtime.py` checks stock tun2socks through a SOCKS5 TCP/UDP proxy
-and stock QEMU TCG through TAP/virtio-net. Both cover IPv4/IPv6, bulk transfers,
-fragmentation and TCP half-close; QEMU additionally runs the peer inside a real
-Linux kernel and checks connections initiated in both directions. These use the
-same packet and relay owners, without application-specific runtime handling.
+Verify VXLAN against an independent UDP peer: malformed headers, VNI isolation,
+shared-port retirement, MTU, outer filtering, IPv4/IPv6 underlays, local and
+routed TCP/UDP payloads, fragmentation and namespace cleanup. For two-node k3s,
+also check stock Flannel, cross-node DNS, Services and NetworkPolicy across
+independent node restarts.
+
+Stock tun2socks over SOCKS5 and QEMU TCG over TAP/virtio-net exercise the same
+packet and relay owners. Check IPv4/IPv6, bulk transfers, fragmentation and TCP
+half-close. With a Linux peer inside QEMU, initiate connections in both directions.
 
 ### Nftables and Flow Forwarding
 

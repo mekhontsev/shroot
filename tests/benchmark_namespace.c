@@ -8,8 +8,9 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Same tiny-file checks as fixtures/runtime-workloads.c, without syscall
- * interception or transport. Store preparation is outside the measured interval. */
+/* Measure the filesystem directly, without syscall interception or transport.
+ * Prepopulate /bench/tree/d0 through d15 with 16 single-link files each,
+ * all containing 32 bytes of 0x2a. */
 int main(int argc, char **argv) {
     assert(argc == 2);
     struct md_inode_store *store;

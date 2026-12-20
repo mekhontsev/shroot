@@ -368,9 +368,7 @@ ordinary installed recipes on virtual displays:
 
 Browser checks require input, download, portal chooser, WebGL output and normal
 close; VS Code checks editor/save, watchers, terminal, debugger and reload.
-The corresponding workflow owners are in [desktop workflows](desktop-workflows.md)
-and the [fixture guide](README.md). A passing native unit suite does not
-substitute for these application workflows.
+A passing native unit suite does not substitute for these application workflows.
 
 Use the [distribution matrix](validation-matrix.md) for current application
 results. Firefox's privacy-masked renderer string does not establish GPU

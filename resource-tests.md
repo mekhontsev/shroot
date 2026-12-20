@@ -37,13 +37,13 @@ kernel notifications and the production resume path.
 These are deterministic event-order checks, not a substitute for target-kernel
 stress coverage.
 
-`test_namespace_apps.py BUILD STORE` runs stock Bubblewrap in a disposable
-Debian userspace under actual UID 2000. Cases cover a basic command, a read-only
+For application coverage, run stock Bubblewrap in a disposable Debian
+userspace under actual UID 2000. Check a basic command, a read-only
 root with writable tmpfs, mapped UID/GID and hostname, and nested user/mount/UTS/
 IPC owners with independent temporary filesystems, PID namespaces with proc/dev
-preparation, and GDB start/continue/exit inside a PID namespace. `--trace` repeats these
-production paths through stock strace. Both the command exit and explicit output
-are checked; this is compatibility coverage, not kernel-equivalent isolation.
+preparation, and GDB start/continue/exit inside a PID namespace. Repeat under
+stock strace. Check both exit status and output; this tests compatibility,
+not kernel-equivalent isolation.
 Chromium automatic user/PID and explicit set-ID routes are checked separately in
 [browser fixtures](tests/browser/README.md).
 `test_resources.py BUILD --case mount-namespace` also checks PID reservations,

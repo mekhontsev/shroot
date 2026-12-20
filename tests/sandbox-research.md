@@ -17,20 +17,25 @@ SIGSYS handlers and alternate stacks belong to the application. See the
 
 ## Reproduction
 
-Use a disposable prepared glibc store and an immutable staged runtime:
+Build the native probes, including `test_sandbox.c`, against a matching
+runtime build. Run guest controls only in a disposable glibc store.
 
 ```sh
 python tests/build_prepared.py BUILD --native-build NATIVE_BUILD
-python "$APP_TESTS/test_sandbox.py" BUILD \
-  --runtime IMMUTABLE_STAGED_HELPERS --store DISPOSABLE_GLIBC_STORE
+```
+
+For the Android hybrid control, configure the [Android adapter](README.md)
+and use the application fixture:
+
+```sh
 sh tests/build-hybrid-fixture.sh BUILD
 python "$APP_TESTS/test_hybrid.py" BUILD --runs 50
 ```
 
-The runners record device/kernel identity, actual UID, helper hashes, output
+Record device/kernel identity, actual UID, helper hashes, output
 and cleanup. Synthetic-policy controls affect owned child processes only.
 A completed observation suite is not a passing arbitrary-browser workload.
-`test_notifications.py` supplies separate notification-lifecycle controls.
+`$APP_TESTS/test_notifications.py` supplies separate notification-lifecycle controls.
 
 ## Policy Boundaries
 
@@ -272,7 +277,7 @@ The [interception contract](../interception.md) and [debugger contract](../debug
 describe production owners. Guest-requested single-step is a debugger operation,
 not an internal completion marker. Use the benchmark CTest label for checkpoint
 cost; for end-to-end effects, compare matched workloads as described in
-[performance fixtures](developer-workflows.md#runtime-benchmarks).
+[performance measurements](performance.md).
 
 ## Real Browser Boundaries
 

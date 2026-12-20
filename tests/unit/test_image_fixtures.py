@@ -7,7 +7,6 @@ import io
 import json
 import lzma
 from pathlib import Path
-import shutil
 import sys
 import tarfile
 import tempfile
@@ -16,7 +15,6 @@ from unittest.mock import patch
 
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import fetch_oci_fixture as registry
-    import prepare_astra_userspace as astra
     from rootfs_oci_fixture import write_layout
 
 
@@ -122,14 +120,6 @@ class FixtureInputs(unittest.TestCase):
             self.fetch(ref, {ref: raw}, '--resume')
         self.assertEqual(path.read_bytes(), installed)
 
-    @unittest.skipUnless(shutil.which('dpkg'), 'Astra package selection requires dpkg')
-    def test_astra_versions_are_not_selected_by_index_order(self):
-        records = ['Package: test\nVersion: ' + version + '\nArchitecture: ' + arch + '\n'
-                   for version, arch in [('9', 'arm64'), ('10', 'arm64'), ('11', 'amd64')]]
-        with patch.object(astra, 'PACKAGES', ('test',)):
-            for order in [records, records[::-1]]:
-                self.assertEqual(astra.choose_packages(io.StringIO('\n'.join(order)))['test']['Version'], '10')
-
     def test_resume_reuses_only_verified_blobs(self):
         config, layer = b'{}', b'payload'
         config_id, layer_id = descriptor(config)['digest'], descriptor(layer)['digest']
@@ -144,20 +134,3 @@ class FixtureInputs(unittest.TestCase):
         self.fetch(ref, {ref: raw, layer_id: layer}, '--resume')
         self.assertEqual((blobs / sha256(layer)).read_bytes(), layer)
         self.assertTrue((self.destination / 'index.json').is_file())
-
-    def test_astra_verifies_index_and_cached_package_before_unpack(self):
-        package = self.destination.with_name('test.deb')
-        package.write_bytes(b'wrong')
-        index = gzip.compress(('Package: test\nVersion: 1\nArchitecture: arm64\n'
-                              'Filename: pool/test.deb\nSize: 5\nSHA256: ' + sha256(b'right') + '\n').encode())
-        for expected in [sha256(b'other'), sha256(index)]:
-            release = f'Suite: fixture\nSHA256:\n {expected} {len(index)} main/binary-arm64/Packages.gz\n'
-            args = ['prepare', str(self.destination), '--cache', str(package.parent)]
-            with self.subTest(expected=expected), patch.object(sys, 'argv', args), \
-                    patch.object(astra, 'PACKAGES', ('test',)), \
-                    patch('urllib.request.urlopen', side_effect=[io.BytesIO(release.encode()), io.BytesIO(index)]) as get, \
-                    patch('subprocess.Popen', side_effect=AssertionError('unverified package')):
-                with self.assertRaisesRegex(ValueError, 'Packages.gz' if expected != sha256(index) else 'test.deb'):
-                    astra.main()
-                self.assertEqual(get.call_count, 2)
-                self.assertFalse(self.destination.exists())

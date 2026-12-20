@@ -83,25 +83,13 @@ stock Chromium's set-ID sandbox and its no-new-privileges rejection.
 `test_nproc.py BUILD STORE` verifies per-real-UID process/thread quotas, shared
 thread limits, fork copies, unreaped children, UID-change/exec admission,
 protected memory, seccomp denial and `/proc/*/limits`, both directly and in a
-private PID/mount namespace. `test_rtkit.py BUILD STORE` starts the distribution's
-unmodified RTKit daemon with its original chroot, identity and NPROC limit,
-checks the canary/watchdog threads and D-Bus responses, then releases the owned
-processes. `test_os_boot.py --build BUILD --store STORE --rtkit` additionally checks the
-packaged service unit through a real systemd boot, restart and stop. RTKit's
-ability to obtain native realtime scheduling is a separate Android permission,
-not a success implied by daemon readiness.
+private PID/mount namespace.
 
 `test_readonly_exec.py BUILD STORE` creates fresh executable leaves, then checks
 first exec, `/proc/self/exe` reexec, file-watch registration and mutation denials
 on the base mount, a bind, a tmpfs bind and a read-only tmpfs superblock. This
 guards systemd generator sandboxes against representation changes being mistaken
-for guest writes. `test_os_boot.py` also rejects generator failures even when
-systemd reaches its default target.
-
-Root desktop recipes use an owned XDG autostart profile to omit the unnecessary
-XFCE authentication agent. Packaged files and user overrides remain intact;
-ordinary-user sessions retain their distribution configuration. GUI checks reject
-the known empty PolicyKit error dialog as well as lost X11 authorization.
+for guest writes.
 
 ## Descriptor And Wait Semantics
 

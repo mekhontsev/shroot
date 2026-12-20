@@ -128,6 +128,8 @@ changes. Use current public names in command examples, download links and test
 guides; link to tagged instructions rather than repeating retired commands.
 Keep host-independent probes and engine contracts here. ShrootKit owns
 distribution recipes and their installer tests; MagicDesk owns Android integration
-and device qualification. Link to the owner instead of duplicating its manual.
+and device qualification. Keep focused runtime regressions here. Building
+Shroot and running its native suite must not require another checkout.
+Document observable application behavior, not external test infrastructure.
 All substantive source edits use apply_patch; mechanical relocation or
 bulk path rewrites may use appropriate tooling.
