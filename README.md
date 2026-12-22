@@ -248,18 +248,26 @@ cmake --build build -j 4
 cmake --install build --prefix "$HOME/.local" --component Shroot
 ```
 
-Ensure `$HOME/.local/bin` is on `PATH`. Android cross builds use the NDK CMake
-toolchain with `ANDROID_ABI=arm64-v8a` and `ANDROID_PLATFORM=android-34`.
+Ensure `$HOME/.local/bin` is on `PATH`. Android builds share the
+[`cmake/Android.cmake`](cmake/Android.cmake) profile: ARM64, Android 11
+(API 30), Release. To cross-compile on Linux with the Android NDK:
+
+```sh
+cmake -S . -B build/android -G Ninja -C cmake/Android.cmake \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+cmake --build build/android -j 4
+```
 
 To build on an ARM64 Android device, use Termux Clang and set
 `ANDROID_NDK_HOME` to an extracted Android NDK (r27). The
-`cmake/TermuxHost.cmake` profile uses its ARM64 headers, startup files and
-static libraries, without running the NDK's host programs. To produce a
+`cmake/TermuxHost.cmake` profile includes the Android profile and uses the
+NDK's headers, startup files and static libraries without running its host
+programs. To produce a
 Termux package, add the packaging profile in a separate build directory:
 
 ```sh
 cmake -S . -B build/termux -G Ninja -C cmake/TermuxHost.cmake \
-  -C packaging/termux.cmake -DCMAKE_BUILD_TYPE=Release
+  -C packaging/termux.cmake
 cmake --build build/termux -j 4
 cpack --config build/termux/CPackConfig.cmake -B build/packages
 ```
@@ -268,6 +276,9 @@ The package installs one `shroot` command and selects `$PREFIX/var/lib/shroot`
 at build time. Cross-packagers use `packaging/termux.cmake` with the target
 `TERMUX_PREFIX` and the NDK toolchain instead of `cmake/TermuxHost.cmake`.
 The package does not contain or own any installed environments.
+
+With `ccache` installed, add `-DCMAKE_C_COMPILER_LAUNCHER=ccache` to the
+configure command to reuse unchanged C compilations across clean builds.
 
 Dependencies are pinned and linked statically by default. SQLite can instead
 come from the system or an embedding project's CMake target, subject to the

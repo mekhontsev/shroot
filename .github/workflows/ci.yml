@@ -164,6 +164,8 @@ jobs:
       NDK_VERSION: 27.3.13750724
       TARGET: ${{ matrix.target }}
       TERMUX_PREFIX: /data/data/com.termux/files/usr
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 256M
     defaults:
       run:
         shell: bash
@@ -178,15 +180,28 @@ jobs:
           readelf="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           test -x "$readelf"
           printf 'SHROOT_NDK=%s\nSHROOT_READELF=%s\n' "$ndk" "$readelf" >> "$GITHUB_ENV"
+      - name: Set up Android compiler cache
+        run: |
+          if ! command -v ccache; then
+            sudo apt-get update
+            sudo apt-get install -y ccache
+          fi
+          echo "CCACHE_DIR=$RUNNER_TEMP/shroot-ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/shroot-ccache
+          key: shroot-${{ matrix.target }}-ndk${{ env.NDK_VERSION }}-${{ github.sha }}
+          restore-keys: shroot-${{ matrix.target }}-ndk${{ env.NDK_VERSION }}-
       - name: Configure production Android bundle
         run: |
           profile=()
           if [[ $TARGET == termux ]]; then profile=(-C packaging/termux.cmake); fi
-          cmake -S . -B build/android -G Ninja "${profile[@]}" -DCMAKE_BUILD_TYPE=Release \
+          cmake -S . -B build/android -G Ninja -C cmake/Android.cmake "${profile[@]}" \
             -DSHROOT_VERSION_SUFFIX=${{ needs.version.outputs.suffix }} \
             "-DCMAKE_TOOLCHAIN_FILE=$SHROOT_NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 -DSHROOT_BUILD_TESTS=OFF
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DSHROOT_BUILD_TESTS=OFF
       - run: cmake --build build/android --parallel 4
+      - run: ccache --show-stats
       - run: cpack --config build/android/CPackConfig.cmake -B artifacts
       - name: Audit archive without executing Android code
         run: |
