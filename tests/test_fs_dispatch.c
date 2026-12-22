@@ -2460,6 +2460,17 @@ static void snapshot_lifetime(struct md_inode_store *store,const char *directory
     assert(before==md_test_open_fds());
     puts("PASS snapshot ownership: direct and store writers consumed on success and final write failure");
 }
+static unsigned table_pins(const struct stat *table) {
+    DIR *dir=opendir("/proc/thread-self/fd"); assert(dir);
+    unsigned count=0;
+    for (int fd;(fd=md_test_fd_next(dir))>=0;) {
+        struct stat st;
+        if (!fstat(fd,&st) && st.st_dev==table->st_dev && st.st_ino==table->st_ino) ++count;
+    }
+    assert(!closedir(dir));
+    return count;
+}
+
 static void buffer_service_lifetime(const char *store, unsigned cancelled_operation) {
     unsigned before=md_test_open_fds();
     struct md_task_registry *tasks=md_task_registry_create(); assert(tasks);
@@ -2626,6 +2637,16 @@ static void buffer_service_lifetime(const char *store, unsigned cancelled_operat
     md_fs_anchor_release(base);
     const unsigned operations[]={MD_FS_TEMPORARY,MD_FS_MOUNT_TABLE};
     for (unsigned i=0;i<sizeof(operations)/sizeof(*operations);++i) {
+        /* procfs can recycle an unreferenced leaf. Check custody without
+         * waiting for eviction or relying on a particular cache size. */
+        struct stat table;
+        unsigned pins=0;
+        int reference=-1;
+        if (operations[i]==MD_FS_MOUNT_TABLE) {
+            reference=open("/proc/self/mounts",O_PATH|O_CLOEXEC);
+            assert(reference>=0 && !fstat(reference,&table));
+            pins=table_pins(&table);
+        }
         int callbacks=buffer_callbacks;
         *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1}}};
         assert(!md_fs_buffer_begin(service,getpid(),resources.fs,operations[i],&task,&request));
@@ -2638,6 +2659,8 @@ static void buffer_service_lifetime(const char *store, unsigned cancelled_operat
         if (operations[i]==MD_FS_MOUNT_TABLE) {
             struct md_proc_file *file=md_proc_file_from_object(buffered_open.object);
             assert(file && !md_proc_file_control_stat(file,&st) && S_ISREG(st.st_mode));
+            assert(st.st_dev==table.st_dev && st.st_ino==table.st_ino);
+            assert(table_pins(&table)==pins+1);
             char data[4096]; struct md_proc_file_io io={0};
             assert(md_proc_file_io_begin(&io,file,MD_PROC_FILE_READ,0,0,0,sizeof(data)-1,token)==1);
             io.actor=(struct md_control_actor){.pid=getpid(),.identity=&identity,.resources=&resources};
@@ -2647,6 +2670,7 @@ static void buffer_service_lifetime(const char *store, unsigned cancelled_operat
             assert(frame->reply.result.selectors==md_fd_object_selectors(buffered_open.object));
         } else assert(!fstat(buffered_open.fd,&st) && S_ISREG(st.st_mode));
         md_fs_buffer_open_release(&buffered_open);
+        if (reference>=0) assert(table_pins(&table)==pins && !close(reference));
     }
     int callbacks=buffer_callbacks;
     int gate=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK),started=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-/* A retained /proc/thread-self/maps description, opened by the mapping task.
+/* A retained maps description of the stopped mapping task's exact mm.
  * Read before that task leaves PTRACE_EVENT_EXIT, including nondumpable tasks.
  * Identity and file offsets, not a pathname or syscall return register, prove
  * that the complete requested range has the expected sharing mode and backing. */

@@ -15,6 +15,7 @@ static long task_open(int tid,const char *suffix) {
     return fd;
 }
 long md_task_status_open(int tid) { return task_open(tid,"/status"); }
+long md_task_maps_open(int tid) { return task_open(tid,"/maps"); }
 
 static long read_at(int fd,char *out,size_t size,size_t offset) {
     long n;

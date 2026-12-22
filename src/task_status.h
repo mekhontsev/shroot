@@ -5,6 +5,7 @@
 #include <sys/resource.h>
 /* Kernel state read by its native owner, never cached or changed to inspect it. */
 long md_task_status_open(int tid);
+long md_task_maps_open(int tid);
 /* The caller owns the descriptor; each read starts a fresh proc snapshot. */
 long md_task_umask_fd(int fd);
 long md_task_umask(int tid);

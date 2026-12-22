@@ -302,7 +302,7 @@ struct md_mount_table_file {
     char path[64];
     unsigned info;
     uint64_t generation;
-    int latest, reading, error, linked, dirty;
+    int proc_leaf, latest, reading, error, linked, dirty;
     int reader, writer, packet;
 };
 static void *table_retain(void *context) {
@@ -321,6 +321,7 @@ static void table_release(void *context) {
     }
     pthread_mutex_unlock(&view->tables_lock);
     if (!last) return;
+    if (f->proc_leaf>=0) close(f->proc_leaf);
     if (f->latest>=0) close(f->latest);
     if (f->reading>=0) close(f->reading);
     if (f->reader>=0) close(f->reader);
@@ -530,12 +531,40 @@ static int table_signal(struct md_mount_table_file *f) {
     return n==2 ? 0 : n<0 ? -errno : -EIO;
 }
 
+static int table_carrier(struct md_filesystem *fs,struct md_mount_table_file *f,int flags) {
+    /* A path-only reference keeps the same proc identity but never subscribes
+     * to updates. Its carrier is a guest snapshot, not the host mount table. */
+    if (flags&O_PATH) {
+        int fd=f->latest; f->latest=-1; return fd;
+    }
+    if (fs->store->identity) { f->identity=md_identity_copy(fs->store->identity); f->has_identity=1; }
+    int root=md_view_root_fd(fs);
+    if (root<0) return root;
+    int error=md_view_anchor_duplicate(fs,fs->mounts,md_view_root_mount(fs),root,&f->root_anchor);
+    if (!error) error=md_fs_root_capture(fs,root,f->root_anchor,&f->root);
+    close(root);
+    if (error) return error;
+    do error=table_socket(f); while (error==-EINTR);
+    if (error==-EOPNOTSUPP) {
+        do error=table_packet(f); while (error==-EINTR);
+        /* A missing, restricted or exhausted devpts must not prevent
+         * reading mount tables. A regular descriptor rejects epoll. */
+        if (error==-ENOENT || error==-ENODEV || error==-ENXIO || error==-EACCES
+                || error==-EPERM || error==-ENOSPC || error==-ENOTTY || error==-EOPNOTSUPP) error=0;
+    }
+    if (error) return error;
+    pthread_mutex_lock(&f->view->tables_lock);
+    f->next=f->view->tables; f->view->tables=f; f->linked=1;
+    pthread_mutex_unlock(&f->view->tables_lock);
+    return table_descriptor(f,flags);
+}
+
 static void table_open(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *out,const struct md_fs_output *output,const struct stat *metadata,
         pid_t process,pid_t group) {
     int fd=md_fs_mount_table(fs,q->mode,q->flags&(O_PATH|O_CLOEXEC));
     if (fd<0) { out->error=fd; return; }
-    if ((q->flags&O_PATH) || !output || !output->control) {
+    if (!output || !output->control) {
         out->fd=fd; md_view_capture_open(fs,fs->mounts,fs->inode_mount,out,output,q->flags); return;
     }
     struct md_mount_table_file *f=calloc(1,sizeof(*f));
@@ -543,36 +572,22 @@ static void table_open(struct md_filesystem *fs,const struct md_fs_request *q,
     int error=-pthread_mutex_init(&f->lock,NULL);
     if (error) { close(fd); free(f); out->error=error; return; }
     atomic_init(&f->references,1); f->view=md_mount_namespace_retain(fs->mounts);
-    if (fs->store->identity) { f->identity=md_identity_copy(fs->store->identity); f->has_identity=1; }
-    f->latest=fd; f->reading=f->reader=f->writer=-1; f->info=q->mode;
-    int root=md_view_root_fd(fs);
-    error=root<0 ? root : md_view_anchor_duplicate(fs,fs->mounts,md_view_root_mount(fs),root,&f->root_anchor);
-    if (!error) error=md_proc_file_mount_path(f->path,sizeof(f->path),q->offset,process,group,f->info);
-    if (!error) error=md_fs_root_capture(fs,root,f->root_anchor,&f->root);
-    if (root>=0) close(root);
-    if (metadata) f->metadata=*metadata;
-    else if (!error) {
+    f->latest=fd; f->proc_leaf=f->reading=f->reader=f->writer=-1; f->info=q->mode;
+    error=md_proc_file_mount_path(f->path,sizeof(f->path),q->offset,process,group,f->info);
+    /* The snapshot and readiness descriptors do not pin the proc inode.
+     * Keep the selected leaf alive across refresh, dup and dcache reclaim. */
+    if (!error && metadata) {
+        f->proc_leaf=fcntl(q->directory[0],F_DUPFD_CLOEXEC,0);
+        if (f->proc_leaf<0) error=-errno;
+        else f->metadata=*metadata;
+    } else if (!error) {
         char path[64];
         snprintf(path,sizeof(path),"/proc/%d/%s",process,q->mode ? "mountinfo" : "mounts");
-        if (stat(path,&f->metadata)) error=-errno;
+        f->proc_leaf=open(path,O_PATH|O_CLOEXEC);
+        if (f->proc_leaf<0 || fstat(f->proc_leaf,&f->metadata)) error=-errno;
     }
-    if (!error) {
-        do error=table_socket(f); while (error==-EINTR);
-        if (error==-EOPNOTSUPP) {
-            do error=table_packet(f); while (error==-EINTR);
-            /* A missing, restricted or exhausted devpts must not prevent
-             * reading mount tables. A regular descriptor rejects epoll. */
-            if (error==-ENOENT || error==-ENODEV || error==-ENXIO || error==-EACCES
-                    || error==-EPERM || error==-ENOSPC || error==-ENOTTY || error==-EOPNOTSUPP) error=0;
-        }
-    }
-    if (!error) {
-        pthread_mutex_lock(&f->view->tables_lock);
-        f->next=f->view->tables; f->view->tables=f; f->linked=1;
-        pthread_mutex_unlock(&f->view->tables_lock);
-        error=md_fs_control_publish(table_descriptor(f,(int)q->flags),
-            (struct md_control_file){&table_ops,f},NULL,fs->store->identity,(int)q->flags,out,output);
-    }
+    if (!error) error=md_fs_control_publish(table_carrier(fs,f,(int)q->flags),
+        (struct md_control_file){&table_ops,f},NULL,fs->store->identity,(int)q->flags,out,output);
     table_release(f); if (error) out->error=error;
 }
 void md_fs_mount_table_open(struct md_filesystem *fs,const struct md_fs_request *q,

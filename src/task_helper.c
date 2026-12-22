@@ -24,6 +24,7 @@
 #include "task_wait.h"
 #include "task_pending.h"
 #include "task_stack.h"
+#include "task_status.h"
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -404,7 +405,17 @@ static int request_fd(struct helper *m) {
     unsigned long args[6]={MD_GUEST_TASK_HELPER,helper_fd_kind(m->operation)};
     return call(m,m->child,SYS_gettid,args);
 }
+static int map_backing(struct helper *m);
 static int cleared(struct helper *m) {
+    if (m->kind==MD_TASK_HELPER_MAP) {
+        /* Pin the stopped mapper's mm before mmap. A caller at its
+         * SCM_RIGHTS limit can still map memory. Only restricted proc
+         * access needs a task-local open and descriptor transfer. */
+        m->maps=(int)md_task_maps_open(m->child);
+        if (m->maps>=0) return map_backing(m);
+        int error=md_fd_channel_new(&m->channel);
+        if (error) { m->result=error; return abort_child(m); }
+    }
     if (io_helper(m)) {
         if (m->kind==MD_TASK_HELPER_SEND_CAPTURED) {
             int channel=m->send_address || m->send_inputs->count>1;
@@ -1144,7 +1155,8 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
         m->backing=fcntl(request->mapping.source,F_DUPFD_CLOEXEC,0);
         error=m->backing<0 ? -errno : md_mapping_source(m->backing,&m->source);
     }
-    if (!error && !publish && (request->kind!=MD_TASK_HELPER_SEND_CAPTURED || m->send_address || m->send_inputs->count>1))
+    if (!error && !publish && request->kind!=MD_TASK_HELPER_MAP
+            && (request->kind!=MD_TASK_HELPER_SEND_CAPTURED || m->send_address || m->send_inputs->count>1))
         error=md_fd_channel_new(&m->channel);
     if (!error && request->kind==MD_TASK_HELPER_SEND_CAPTURED && m->send_address)
         error=md_fd_channel_output_vector(m->channel,&m->send_anchor,1,&m->anchor_token);

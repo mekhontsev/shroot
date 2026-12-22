@@ -464,7 +464,10 @@ before delegation, then select the target's retained guest root and mount view.
 The inode is checked against PID reuse; Android's mount contents are never
 returned as a substitute. The existing live mount-table provider owns reads,
 poll notifications and lifetime after target exit. Self observations retain
-their direct path without another process capture. Constrained openat2 first
+their direct path without another process capture. Readable and O_PATH opens
+hold the selected proc inode, so stat, fstat and the descriptor name agree
+even under cache pressure. O_PATH does not subscribe to mount changes.
+Constrained openat2 first
 checks the original dirfd/path/resolve request in the caller.
 Logical mount entries follow public mount-ID order, independently of reusable
 internal slots. A newly attached mount follows the existing entries; a table

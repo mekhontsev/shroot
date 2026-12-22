@@ -30,22 +30,20 @@ static long mount_table_open(const struct md_fs *fs,const struct md_proc_path *r
     if (!(flags&O_PATH) && (flags&O_DIRECT)) return -EINVAL;
     enum md_proc_kind kind=md_proc_target_kind(ref);
     struct md_fs_request q={.operation=MD_FS_MOUNT_TABLE,.directory={-1,-1},
-        .mode=kind==MD_PROC_MOUNTINFO,.flags=(unsigned)flags&(O_PATH|O_CLOEXEC)};
+        .mode=kind==MD_PROC_MOUNTINFO,.flags=(unsigned)flags&(O_PATH|O_CLOEXEC),
+        .offset=(int64_t)proc_namespace};
     char selected[PATH_MAX];
     if (ref->kind==MD_PROC_FOREIGN)
         q.capture[0]=(struct md_fs_task_capture){path,(flags&O_PATH)|O_CLOEXEC};
-    if (!(flags&O_PATH)) {
-        q.flags|=(unsigned)flags&MD_PROC_MOUNT_STATUS_FLAGS;
-        q.offset=(int64_t)proc_namespace;
-    }
-    if (!(flags&O_PATH) && ref->kind!=MD_PROC_FOREIGN && ref->process) {
+    if (!(flags&O_PATH)) q.flags|=(unsigned)flags&MD_PROC_MOUNT_STATUS_FLAGS;
+    if (ref->kind!=MD_PROC_FOREIGN && ref->process) {
         /* A task/ entry has its own proc inode even for the group leader.
          * Pin thread-self before delegating lookup to the capture helper. */
         long error=md_proc_task_path(path,selected,sizeof(selected));
         if (error<0) return error;
         if (md_proc_path_for(selected,0,0).process
                 && md_proc_path_for(selected,0,(int)(md_native_ids()>>32)).kind==MD_PROC_FOREIGN)
-            q.capture[0]=(struct md_fs_task_capture){selected,O_RDONLY|O_CLOEXEC};
+            q.capture[0]=(struct md_fs_task_capture){selected,(flags&O_PATH)|O_CLOEXEC};
     }
     struct md_fs_response response;
     long error=md_fs_call(fs->endpoint,5000,&q,&response);

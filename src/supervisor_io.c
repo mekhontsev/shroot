@@ -846,6 +846,18 @@ static void receive_capture_task(struct thread *t) {
     else t->kernel_stopped=0;
 }
 
+static int receive_needs_snapshot(const struct thread *t,const struct receive_owner *owner) {
+    if (owner->network.number)
+        return owner->network.number==SYS_sendmsg && !owner->network.endpoint;
+    if (owner->brokered) return owner->request.accepts_rights!=0;
+    /* A signal targets the caller, not its private-table helper. Only a
+     * per-call guarantee of nonblocking IO permits receiving in the helper;
+     * a peer can change O_NONBLOCK at any time. A reduced sender quota also
+     * requires exporting the socket before consuming any rights. */
+    return !(owner->request.flags&(MSG_DONTWAIT|MSG_ERRQUEUE))
+        || md_process_nofile_can_reserve(t->resources.process);
+}
+
 void receive_start(struct thread *t) {
     retry_clear(t,RETRY_RECEIVE);
     struct receive_owner *owner=t->io.receive;
@@ -882,14 +894,9 @@ void receive_start(struct thread *t) {
         int reuse=reusable_io_channel(t);
         /* An ordinary IP send with control data needs the socket's true
          * domain, not a persistent FD for rights it cannot transfer. */
-        if (!reuse && (owner->network.number
-            ? owner->network.number==SYS_sendmsg && !owner->network.endpoint
-            : owner->brokered ? owner->request.accepts_rights!=0
-                : md_process_nofile_can_reserve(t->resources.process))) {
-            /* A new channel would occupy a rights slot. A private receive
-             * would export its socket and rights only AFTER consuming data,
-             * too late to recover from a reduced sender quota. Snapshot just
-             * the socket before IO, when only that transfer can need a retry. */
+        if (!reuse && receive_needs_snapshot(t,owner)) {
+            /* A new channel would occupy a rights slot. Snapshot only
+             * the socket and release the table turn before waiting. */
             owner->started=owner->brokered=1;
             error=task_export_private(t,&owner->files,&owner->request.socket,1,ipc_capture_private_finish);
             if (error==MD_OPERATION_PENDING) return;
@@ -1309,16 +1316,8 @@ static void socket_wait_result(struct thread *t,long value,int restart,int wakin
 void socket_wait_cancelled(struct thread *t) {
     int error=t->execution.wait_error; t->execution.wait_error=0; t->io.socket_waking=0;
     if (!error) { socket_io_progress(t); return; }
-    socket_unwatch(t);
-    if (t->readiness) {
-        readiness_wait_cancel(t); readiness_reply(t,error); return;
-    }
-    struct md_ipc_io *op=socket_operation(t);
-    if (op->job.started) {
-        md_ipc_io_interrupt(op);
-        if (op->native_result==-EINTR) op->native_result=error;
-        socket_io_progress(t);
-    } else socket_complete(t,error);
+    int interrupted=error==RESTART_SIGNAL;
+    socket_wait_result(t,interrupted ? -EINTR : error,interrupted,0);
 }
 
 static enum call_restart control_wait_restart(const struct thread *t) {
@@ -1371,7 +1370,11 @@ int socket_wait_exit(struct thread *t,pid_t pid) {
             wait_cancel_entry(t,SOCKET_WAITING);
             return 1;
         }
-        int error=socket_watch(t);
+        /* A signal retained during capture or trampoline entry is no
+         * longer pending in the kernel. Drain the unstarted wait and let
+         * the IO owner reconcile any completed bytes or received rights. */
+        int error=!t->readiness && md_signal_delivery_pending(&t->signals.delivery)
+            ? RESTART_SIGNAL : socket_watch(t);
         if (error) {
             t->execution.wait_error=error;
             wait_cancel_entry(t,SOCKET_WAITING);

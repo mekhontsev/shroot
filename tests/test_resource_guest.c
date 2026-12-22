@@ -2670,6 +2670,17 @@ static int exec_custody(int guest, int proc) {
     printf("PASS %s custody channel=%d\n",create ? "umask" : proc ? "proc snapshot" : "exec preparation",retained);
     return 0;
 }
+static void mapping_under_quota(int id) {
+    /* A mapping needs an observation of the exact mm, not an application
+     * SCM_RIGHTS send. The quota control immediately before this must fail. */
+    unsigned char *view=(void *)syscall(SYS_shmat,id,NULL,0);
+    if (view==MAP_FAILED) perror("shmat with queued rights");
+    assert(view!=MAP_FAILED);
+    assert(*view==0);
+    *view=1;
+    assert(!syscall(SYS_shmdt,view));
+}
+
 static void proc_metadata_quota(void) {
     /* SCM_RIGHTS charges the sender against all outstanding rights for its
      * real UID. Keep a packet queued while the caller has a small soft limit. */
@@ -2717,9 +2728,22 @@ static void proc_metadata_quota(void) {
         pid_t child=fork(); assert(child>=0);
         if (child) { reap(child); continue; }
         if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
+        int id=(int)syscall(SYS_shmget,IPC_PRIVATE,4096,IPC_CREAT|0600);
+        assert(id>=0);
         const char *names[]={"/proc/self/cmdline","/proc/self/auxv","/proc/self/mem"};
-        struct stat expected[sizeof(names)/sizeof(*names)];
-        for (size_t i=0;i<sizeof(names)/sizeof(*names);++i) assert(!stat(names[i],&expected[i]));
+        enum { count=sizeof(names)/sizeof(*names) };
+        struct stat expected[count];
+        int pins[count];
+        /* procfs allocates inode numbers on lookup. Compare the same live
+         * objects across the quota change, not two potentially cold lookups. */
+        for (size_t i=0;i<count;++i) {
+            pins[i]=open(names[i],O_PATH|O_CLOEXEC);
+            if (pins[i]<0) perror(names[i]);
+            assert(pins[i]>=0 && !stat(names[i],&expected[i]));
+            struct stat pinned;
+            assert(!fstat(pins[i],&pinned) && pinned.st_dev==expected[i].st_dev
+                && pinned.st_ino==expected[i].st_ino);
+        }
         assert(!setrlimit(RLIMIT_NOFILE,&low));
         msg.msg_controllen=CMSG_SPACE(sizeof(int));
         h->cmsg_len=CMSG_LEN(sizeof(int));
@@ -2727,15 +2751,23 @@ static void proc_metadata_quota(void) {
         if (sent!=-1 || errno!=ETOOMANYREFS)
             fprintf(stderr,"in-flight control protected=%d sent=%zd errno=%d\n",protected,sent,sent<0 ? errno : 0);
         assert(sent==-1 && errno==ETOOMANYREFS);
-        for (size_t i=0;i<sizeof(names)/sizeof(*names);++i) {
-            struct stat actual;
+        for (size_t i=0;i<count;++i) {
+            struct stat actual={0};
             int r=stat(names[i],&actual);
-            if (r) fprintf(stderr,"metadata with queued rights: %s protected=%d errno=%d\n",names[i],protected,errno);
-            assert(!r && actual.st_dev==expected[i].st_dev && actual.st_ino==expected[i].st_ino
+            int same=!r && actual.st_dev==expected[i].st_dev && actual.st_ino==expected[i].st_ino
                 && actual.st_mode==expected[i].st_mode && actual.st_uid==expected[i].st_uid
-                && actual.st_gid==expected[i].st_gid);
+                && actual.st_gid==expected[i].st_gid;
+            if (!same) fprintf(stderr,"metadata with queued rights: %s protected=%d errno=%d "
+                "dev:ino mode uid:gid %ju:%ju %#o %u:%u -> %ju:%ju %#o %u:%u\n",names[i],protected,
+                r ? errno : 0,(uintmax_t)expected[i].st_dev,(uintmax_t)expected[i].st_ino,
+                expected[i].st_mode,expected[i].st_uid,expected[i].st_gid,
+                (uintmax_t)actual.st_dev,(uintmax_t)actual.st_ino,actual.st_mode,actual.st_uid,actual.st_gid);
+            assert(same);
             assert(!access(names[i],F_OK));
         }
+        for (size_t i=0;i<count;++i) assert(!close(pins[i]));
+        mapping_under_quota(id);
+        assert(!syscall(SYS_shmctl,id,IPC_RMID,NULL));
         _exit(0);
     }
     assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==1);

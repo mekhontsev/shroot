@@ -632,8 +632,27 @@ static void check_table_descriptor(int fd,const char *table,long long position) 
     text[n]=0;
     snprintf(name,sizeof(name),"/proc/%d/%s",getpid(),table);
     assert(!strcmp(text,name));
-    struct stat target;
-    assert(!stat(name,&target) && target.st_ino==st.st_ino);
+    struct stat target={0};
+    rc=stat(name,&target);
+    if (rc || target.st_dev!=st.st_dev || target.st_ino!=st.st_ino)
+        fprintf(stderr,"%s slot=%d pos=%lld: fstat %ju:%ju stat %ju:%ju errno=%d\n",
+            name,fd,position,(uintmax_t)st.st_dev,(uintmax_t)st.st_ino,
+            (uintmax_t)target.st_dev,(uintmax_t)target.st_ino,rc ? errno : 0);
+    assert(!rc && target.st_dev==st.st_dev && target.st_ino==st.st_ino);
+    int pin=open(name,O_PATH|O_CLOEXEC);
+    struct stat pinned;
+    assert(pin>=0 && !fstat(pin,&pinned));
+    if (pinned.st_dev!=st.st_dev || pinned.st_ino!=st.st_ino)
+        fprintf(stderr,"%s: open %ju:%ju O_PATH %ju:%ju\n",name,(uintmax_t)st.st_dev,
+            (uintmax_t)st.st_ino,(uintmax_t)pinned.st_dev,(uintmax_t)pinned.st_ino);
+    assert(pinned.st_dev==st.st_dev && pinned.st_ino==st.st_ino);
+    assert(fcntl(pin,F_GETFD)==FD_CLOEXEC && (md_test_status_flags(pin)&O_PATH));
+    char link[64];
+    snprintf(link,sizeof(link),"/proc/self/fd/%d",pin);
+    n=readlink(link,text,sizeof(text));
+    assert(n==(ssize_t)strlen(name) && !memcmp(text,name,(size_t)n));
+    assert(read(pin,text,1)==-1 && errno==EBADF);
+    assert(!close(pin));
     assert(lseek(fd,0,SEEK_END)==-1 && errno==EINVAL);
     assert(lseek(fd,0,SEEK_CUR)==position);
     snprintf(name,sizeof(name),"/proc/self/fdinfo/%d",fd);

@@ -556,10 +556,15 @@ without installing a descriptor in the application. A sender can reuse an
 admitted channel. Otherwise an export uses a private table, preserving the
 sender's in-flight quota without consuming a slot in its application table.
 Single-socket identity queries without an existing channel use a one-shot
-transfer when native capture is unavailable. If native capture is
-unavailable, unfiltered receive with neither an admitted channel nor a reduced
-descriptor limit runs in a same-process private-table helper. Its socket is captured
-under the destination table turn; the turn ends at clone, before blocking IO.
+transfer when native capture is unavailable.
+
+Without native capture or an admitted channel, a potentially blocking receive
+exports just the socket before IO. The caller must remain interruptible: a
+signal sent to it cannot wake a helper blocked in its place. Only an unfiltered
+receive with a per-call nonblocking guarantee (MSG_DONTWAIT or MSG_ERRQUEUE)
+and no reduced descriptor limit can receive in a private-table helper.
+O_NONBLOCK alone is mutable through a shared open description. The helper
+captures its socket under the destination table turn; the turn ends at clone.
 Unrelated inherited descriptors are closed before receiving. The helper exports
 the actual socket and received rights through an owned channel and is reaped
 before the adapter resumes. An allocation-free cursor packs the socket and rights
@@ -587,7 +592,7 @@ descriptors and has no such channel, a private snapshot exports just the
 socket before IO. This leaves the receiver's slots available. The caller's
 original control capacity, not private space for credentials, determines
 whether any entry can receive a descriptor.
-With a reduced descriptor limit, an unfiltered private receiver also
+With a reduced descriptor limit, even an unfiltered nonblocking receive
 exports only the socket before IO. Exporting the result afterwards could
 hit the sender's in-flight quota after the payload was already consumed.
 
@@ -608,7 +613,10 @@ ancillary-parser, integer-size and native quota limits remain explicit.
 
 Ordinary blocking IO first uses a nonblocking kernel attempt and event-driven
 readiness. The caller waits in its interruptible ppoll trampoline with its actual
-signal mask. No file-table turn spans that wait. Socket timeout and partial
+signal mask. A signal already retained during capture or wait entry cancels
+the new wait before it can sleep. The same completion path reconciles partial
+transfers and received descriptors in either case. No file-table turn spans
+that wait. Socket timeout and partial
 progress determine the result; SA_RESTART is decided by the kernel against the
 original syscall context. SIGPIPE is delivered only for an actual native EPIPE
 without MSG_NOSIGNAL, including blocked delivery through sigwaitinfo.

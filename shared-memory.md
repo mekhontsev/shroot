@@ -75,6 +75,11 @@ descriptor copies, receives a backing FD in its private table and executes mmap
 against the shared address space. Kernel thread termination closes every private
 FD, including after filters, caller death or exec. No temporary backing FD or
 socket enters the application's table, and a full application table is supported.
+Before mapping, the supervisor opens the stopped helper's maps file directly
+to retain the exact address space. This avoids charging an SCM_RIGHTS transfer
+to the caller just to observe a mapping. If proc access is restricted, the
+helper opens its own maps file for descriptor capture instead. The same
+observation path covers controlled memfd mappings.
 IPC_STAT uses the common adapter-buffer lease, with no temporary guest FD.
 No payload bytes pass through SQLite, RPC or the supervisor. Host UID and kernel
 capabilities do not change, and the host kernel need not implement SysV IPC.

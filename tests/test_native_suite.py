@@ -124,6 +124,8 @@ def check_profile(build, root, layout, native_reserve, profile, entry, options):
                              ('proc-snapshot', 'PASS proc snapshots:')):
             output = suite.command([*launch, *suite.run(store, '--', '/bin/resource-guest', case, '/tmp')])
             assert marker in output, output
+        output = suite.command([*launch, *suite.run(store, '--', '/bin/ipc-io-job', '--partial')])
+        assert 'PASS interrupted receive preserves the completed datagram' in output, output
         for mode in ('--exclusive', '--exclusive-filtered'):
             output = suite.command([*launch, *suite.run(store, '--user', '0:0', '--', '/bin/readiness', mode)])
             assert 'PASS mixed epoll: exclusive FIFO and signalfd' in output, output
@@ -187,13 +189,15 @@ def main():
     build = args.build.resolve()
     native_reserve = None
     if not args.launch_policy_only:
-        native_reserve = subprocess.run([build / 'client-guest', 'reserve-large-range']).returncode
+        native_reserve = subprocess.run([build / 'client-guest', 'reserve-large-range'],
+                                        timeout=args.wall_timeout(30)).returncode
         assert native_reserve in (0, 77), native_reserve
     with tempfile.TemporaryDirectory(prefix='shroot-native-suite-') as temporary:
         root = Path(temporary)
         archive = root / 'rootfs.tar.gz'
         binaries = [] if args.launch_policy_only else [
             (build / 'libshroot_guest_resource_guest.so', 'bin/resource-guest'),
+            (build / 'libshroot_guest_ipc_io_job.so', 'bin/ipc-io-job'),
             (build / 'libshroot_guest_readiness_guest.so', 'bin/readiness'),
             (build / 'libshroot_guest_signal_shadow.so', 'bin/signal-shadow'),
             (build / 'libshroot_guest_guest_policy.so', 'bin/libshroot_guest_guest_policy.so')]

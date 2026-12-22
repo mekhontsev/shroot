@@ -43,8 +43,39 @@ static void pending_accept(void) {
     assert(!close(server));
 }
 
-int main(void) {
+static void cancel_partial_batch(void) {
+    int pair[2],size=4096;
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,pair));
+    assert(!setsockopt(pair[0],SOL_SOCKET,SO_SNDBUF,&size,sizeof(size)));
+    char payload[4096]={'x'};
+    assert(send(pair[0],payload,sizeof(payload),0)==sizeof(payload));
+    struct pollfd sender={.fd=pair[0],.events=POLLOUT};
+    assert(!md_event_poll(&sender,1));
+    char bytes[2]={0};
+    struct iovec vectors[2]={{bytes,1},{bytes+1,1}};
+    struct mmsghdr batch[2]={0};
+    _Alignas(struct cmsghdr) char controls[2][128]={0};
+    for (unsigned i=0;i<2;++i)
+        batch[i].msg_hdr=(struct msghdr){.msg_iov=&vectors[i],.msg_iovlen=1,
+            .msg_control=controls[i],.msg_controllen=sizeof(controls[i])};
+    struct md_ipc_io_job job={0};
+    long args[5]={pair[1],(long)batch,2,MSG_CMSG_CLOEXEC,0};
+    assert(!md_ipc_io_job_start(&job,SYS_recvmmsg,args));
+    /* EVENT_WAIT: only consumption of the first datagram restores write
+     * readiness. Cancel the actual receiver while the second slot is empty. */
+    assert(!md_event_wait_fd(pair[0],POLLOUT,md_event_now()+2000000000LL));
+    assert(md_ipc_io_job_cancel(&job)==1);
+    assert(bytes[0]=='x' && batch[0].msg_len==1 && (batch[0].msg_hdr.msg_flags&MSG_TRUNC));
+    assert(!bytes[1] && !batch[1].msg_len);
+    assert(!close(pair[0]) && !close(pair[1]));
+    puts("PASS interrupted receive preserves the completed datagram");
+}
+
+int main(int argc,char **argv) {
     alarm(30);
+    cancel_partial_batch();
+    if (argc==2 && !strcmp(argv[1],"--partial")) return 0;
+    assert(argc==1);
     pending_accept();
     for (unsigned round=0;round<256;++round) {
         int sockets[2], pipefd[2];
