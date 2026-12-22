@@ -77,6 +77,8 @@ void md_debugger_exit(struct md_debugger *, pid_t, int status, pid_t parent);
  * waits only; the kernel owns the corresponding SIGCHLD notification. */
 void md_debugger_child_changed(struct md_debugger *,pid_t);
 int md_debugger_step(struct md_debugger *, pid_t);
+/* Guest-requested continuation; a task without a tracer runs with PTRACE_CONT. */
+int md_debugger_resume_request(struct md_debugger *,pid_t);
 int md_debugger_traced(struct md_debugger *, pid_t);
 pid_t md_debugger_owner(struct md_debugger *, pid_t);
 /* A published stop with no pending interrupt. This grants no inspection rights. */
@@ -86,8 +88,6 @@ int md_debugger_stop_pending(struct md_debugger *,pid_t);
 int md_debugger_active(struct md_debugger *);
 int md_debugger_boundary(struct md_debugger *, pid_t);
 int md_debugger_newborn(struct md_debugger *, pid_t);
-int md_debugger_syscall_mode(struct md_debugger *, pid_t);
-int md_debugger_syscall_emulated(struct md_debugger *, pid_t);
 int md_debugger_syscall_observed(struct md_debugger *,pid_t,const struct ptrace_syscall_info *);
 /* Retained kernel entry arguments, before a result overwrites x0. */
 int md_debugger_syscall_entry(struct md_debugger *,pid_t,struct seccomp_data *);

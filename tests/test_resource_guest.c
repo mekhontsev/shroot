@@ -14,7 +14,7 @@
 #include "test_fd_capacity.h"
 #include "test_fd_count.h"
 #include "test_fd_custody.h"
-#include "test_one_fd.h"
+#include "test_fd_rights.h"
 #include "test_directory_record.h"
 #include "test_fd_flags.h"
 #include <limits.h>
@@ -777,15 +777,8 @@ static int range_writer_child(void *arg) {
     put(w->done);
     range_wait_for_kill();
 }
-static unsigned fdinfo_flags(int info) {
-    char data[256];
-    ssize_t n=pread(info,data,sizeof(data)-1,0); assert(n>0);
-    data[n]=0;
-    const char *flags=strstr(data,"flags:"); assert(flags);
-    return (unsigned)strtoul(flags+6,NULL,8);
-}
 static int range_info_marked(int info) {
-    return !!(fdinfo_flags(info)&O_CLOEXEC);
+    return !!(md_test_fdinfo_flags(info)&O_CLOEXEC);
 }
 static void range_writer_death(void) {
     int done[2]; assert(!pipe2(done,O_CLOEXEC|O_NONBLOCK));
@@ -1255,6 +1248,13 @@ static void restricted_descriptors(int via_prctl) {
         assert(fcntl(target,F_GETFD)==FD_CLOEXEC);
         /* The kernel takes a 32-bit command even when the raw ABI has high bits. */
         unsigned long high=1UL<<32;
+        long flags=fcntl(file,F_GETFL);
+        assert(flags>=0 && syscall(SYS_fcntl,file,F_GETFL|high,0UL)==flags);
+        assert(syscall(SYS_fcntl,target,F_GETFD|high,0UL)==FD_CLOEXEC);
+        char name[16];
+        struct rlimit limit;
+        assert(syscall(SYS_prctl,PR_GET_NAME|high,name,0UL,0UL,0UL)==-1 && errno==EPERM);
+        assert(syscall(SYS_prlimit64,high,RLIMIT_STACK,NULL,&limit)==-1 && errno==EPERM);
         assert(!syscall(SYS_fcntl,target,high|F_SETFD,0));
         assert(fcntl(target,F_GETFD)==0);
         int wide=syscall(SYS_fcntl,copy,high|F_DUPFD_CLOEXEC,101); assert(wide>=101);
@@ -2158,18 +2158,7 @@ static void buffer_export(int guest) {
     int alias=directory<0 ? -1 : dup(directory);
     int separate=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     assert(directory>=0 && alias>=0 && separate>=0);
-    /* Opening a directory without ADDFD can itself install the table's
-     * channel. Start the EMFILE test cold on either transport. */
-    if (guest) {
-        int warm=0;
-        for (int fd=3;fd<256;++fd) {
-            if (fd==alias || fd==separate || custody_flags(fd)<0) continue;
-            struct stat st;
-            assert(!warm && fcntl(fd,F_GETFD)==FD_CLOEXEC);
-            assert(!fstat(fd,&st) && S_ISSOCK(st.st_mode) && !close(fd));
-            warm=1;
-        }
-    }
+    if (guest) assert(export_fds(NULL)==5); /* stdio, alias, separate */
     assert(!prctl(PR_SET_DUMPABLE,0) && !prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     struct sock_filter code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
@@ -2404,6 +2393,11 @@ static void retained_root_open(void) {
     puts("PASS retained root open: same directory, caller flags, repeated close and native ENOENT");
 }
 static const char *return_paths[2];
+static int leave_cold_result(void *context) {
+    int expected=*(int *)context;
+    assert(open(return_paths[0],O_PATH|O_NOFOLLOW|O_CLOEXEC)==expected);
+    return 0;
+}
 static int return_child(void *unused) {
     (void)unused;
     struct sock_filter code[]={
@@ -2424,6 +2418,7 @@ static void buffer_return(int guest) {
     return_paths[0]=guest ? "/attached/null" : "/dev/null";
     return_paths[1]=guest ? "/attached/zero" : "/dev/zero";
     int directory=open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(directory>=0);
+    if (guest) directory=capture_source(directory);
     assert(!prctl(PR_SET_DUMPABLE,0) && !prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     struct sock_filter code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
@@ -2435,25 +2430,40 @@ static void buffer_return(int guest) {
     struct sock_fprog program={sizeof(code)/sizeof(*code),code};
     assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
     unsigned baseline=export_fds(NULL);
-    for (int slots=0;slots<2;++slots) {
+    for (int slots=0;slots<=3;++slots) {
         pid_t child=fork(); assert(child>=0);
         if (!child) {
             md_test_fd_limit();
             int fd,last=md_test_fd_fill_child(STDERR_FILENO,slots);
             fd=open(return_paths[0],O_PATH|O_NOFOLLOW|O_CLOEXEC);
-            if ((guest || !slots) && !(fd==-1 && errno==EMFILE))
+            if (slots ? fd!=last : !(fd==-1 && errno==EMFILE))
                 fprintf(stderr,"cold protected return guest=%d slots=%d fd=%d errno=%d last=%d\n",
                     guest,slots,fd,errno,last);
-            if (guest || !slots) assert(fd==-1 && errno==EMFILE);
-            else assert(fd==last && !close(fd));
+            if (!slots) assert(fd==-1 && errno==EMFILE);
+            else assert(fd==last && fcntl(fd,F_GETFD)==FD_CLOEXEC
+                && fcntl(fd,F_GETFL)==(O_PATH|O_NOFOLLOW) && !close(fd));
             _exit(0);
         }
         reap(child); assert(export_fds(NULL)==baseline);
     }
+    /* A peer's exit leaves only the requested description in the shared
+     * table, not a transport descriptor or a newly admitted channel. */
+    int expected=0;
+    while (fcntl(expected,F_GETFD)>=0) ++expected;
+    assert(errno==EBADF);
+    void *stack=malloc(1024*1024); assert(stack);
+    pid_t opener=md_test_clone(leave_cold_result,(char *)stack+1024*1024,CLONE_FILES|SIGCHLD,&expected);
+    assert(opener>0); reap(opener);
+    assert(export_fds(NULL)==baseline+1 && fcntl(expected,F_GETFD)==FD_CLOEXEC);
+    assert(fcntl(expected,F_GETFL)==(O_PATH|O_NOFOLLOW) && !close(expected));
     int fd=open(return_paths[0],O_PATH|O_NOFOLLOW|O_CLOEXEC);
     assert(fd>=0 && fcntl(fd,F_GETFL)==(O_PATH|O_NOFOLLOW));
-    assert(export_fds(NULL)==baseline+1+(unsigned)guest && !close(fd));
+    assert(export_fds(NULL)==baseline+1 && !close(fd));
+    /* A protected input needs its own channel. Exercise reuse separately
+     * from the cold output, which must not allocate a persistent slot. */
+    assert(lseek(directory,0,SEEK_SET)==0);
     baseline+=(unsigned)guest;
+    assert(export_fds(NULL)==baseline);
     for (int slots=0;slots<2;++slots) for (int cloexec=0;cloexec<2;++cloexec) {
         struct rlimit saved=md_test_fd_limit();
         struct md_test_fd_fill fill={0};
@@ -2484,7 +2494,6 @@ static void buffer_return(int guest) {
         }
     }
     for (unsigned i=0;i<12;++i) reap(children[i]);
-    void *stack=malloc(1024*1024); assert(stack);
     for (int i=0;i<16;++i) {
         pid_t child=md_test_clone(return_child,(char *)stack+1024*1024,CLONE_FILES|SIGCHLD,NULL);
         assert(child>0);
@@ -2496,7 +2505,7 @@ static void buffer_return(int guest) {
         assert(fd>=0 && !close(fd) && export_fds(NULL)==baseline);
     }
     free(stack); assert(!close(directory));
-    puts("PASS protected return: O_PATH nofollow, forbidden RPC, exact 0/1 result slots, fork channel ordering and terminal receiver cleanup");
+    puts("PASS protected return: O_PATH nofollow, forbidden RPC, exact 0-3 free slots, fork channel ordering and terminal receiver cleanup");
 }
 static int last_slot_writer(void *argument) {
     int *p=argument;
@@ -3200,7 +3209,7 @@ static void native_name_events(void) {
         char path[64];
         snprintf(path,sizeof(path),"/proc/self/fdinfo/%d",alias);
         int record=open(path,O_RDONLY|O_CLOEXEC);
-        assert(record>=0 && fdinfo_flags(record)==(unsigned)status && !close(record));
+        assert(record>=0 && md_test_fdinfo_flags(record)==(unsigned)status && !close(record));
         int plain=openat(dir,"check",O_RDONLY);
         assert(plain>=0 && dup3(plain,alias,O_CLOEXEC)==alias);
         assert(!(md_test_status_flags(alias)&(O_NOFOLLOW|O_NONBLOCK)));
@@ -4004,6 +4013,8 @@ static void buffer_park(int protected,int busy) {
     get(parked[0]); abort();
 }
 void test_mount_namespace_guest(void);
+int test_mount_capacity(void);
+int test_mqueue_guest(const char *);
 void test_mount_monitor_guest(void);
 void test_tmpfs_guest(void);
 void test_overlay_guest(void);
@@ -4020,6 +4031,7 @@ int test_namespace_mounts_pid_guest(void);
 int test_devpts_guest(int);
 int test_memfd_views(void);
 int test_cgroup_guest(int);
+int test_cgroup_bpf_guest(int, char **);
 int test_cgroup_namespace_guest(void);
 int test_device_nodes_guest(void);
 int test_keyring_guest(int, char **);
@@ -4031,11 +4043,13 @@ int test_pair_output(void);
 int test_parallel_read_guest(const char *);
 int test_read_capture_guest(const char *);
 int test_kernel_profile_guest(void);
+int test_cold_open(void);
 int test_kernel_profile_child(void);
 #include "native_probe.h"
 static int resource_case(int argc, char **argv) {
     md_test_native_probe(argc,argv);
     if (argc==2 && !strcmp(argv[1],"kernel-profile")) return test_kernel_profile_guest();
+    if (argc==2 && !strcmp(argv[1],"cold-open")) return test_cold_open();
     if (argc==2 && !strcmp(argv[1],"kernel-profile-child")) return test_kernel_profile_child();
     if (argc==2 && (!strcmp(argv[1],"processor-state") || !strcmp(argv[1],"processor-state-exec"))) {
         alarm(40); return processor_state(argv[0],!strcmp(argv[1],"processor-state-exec"));
@@ -4068,12 +4082,39 @@ static int resource_case(int argc, char **argv) {
     if (argc>=2 && !strcmp(argv[1],"devpts")) return test_devpts_guest(0);
     if (argc>=2 && !strcmp(argv[1],"devpts-pid")) return test_devpts_guest(1);
     if (argc==2 && !strcmp(argv[1],"memfd-views")) return test_memfd_views();
+    if (argc==2 && !strcmp(argv[1],"mount-capacity")) return test_mount_capacity();
+    if ((argc==2 || argc==3) && !strcmp(argv[1],"mqueue")) return test_mqueue_guest(argc==2 ? "/tmp" : argv[2]);
+    if ((argc==2 || argc==3) && (!strcmp(argv[1],"proc-inspection") || !strcmp(argv[1],"proc-fifo-names"))) {
+        extern int test_proc_inspection_guest(const char *,int);
+        return test_proc_inspection_guest(argc==2 ? "/tmp" : argv[2],!strcmp(argv[1],"proc-fifo-names"));
+    }
+    if (argc==2 && !strcmp(argv[1],"--probe-proc-pressure")) {
+        extern int test_proc_pressure_probe(void);
+        return test_proc_pressure_probe();
+    }
+    if ((argc==3 || argc==4) && !strcmp(argv[1],"proc-policy")) {
+        extern int test_proc_policy_guest(const char *,const char *);
+        return test_proc_policy_guest(argc==4 ? argv[2] : NULL,argv[argc-1]);
+    }
+    if (argc==5 && !strcmp(argv[1],"proc-mount-policy")) {
+        extern int test_proc_mount_guest(const char *,int,const char *);
+        return test_proc_mount_guest(argv[2],atoi(argv[3]),argv[4]);
+    }
     if (argc==2 && !strcmp(argv[1],"cgroup")) return test_cgroup_guest(0);
+    if (argc>=2 && !strcmp(argv[1],"cgroup-bpf")) return test_cgroup_bpf_guest(argc,argv);
     if (argc==2 && !strcmp(argv[1],"device-nodes")) return test_device_nodes_guest();
+    if ((argc==2 || argc==3) && !strcmp(argv[1],"device-bind")) {
+        extern int test_device_bind_guest(const char *);
+        return test_device_bind_guest(argc==2 ? "/tmp" : argv[2]);
+    }
     if (argc==2 && !strcmp(argv[1],"cgroup-pid")) return test_cgroup_guest(1);
     if (argc==2 && !strcmp(argv[1],"cgroup-namespace")) return test_cgroup_namespace_guest();
     if ((argc==2 || argc==3) && !strcmp(argv[1],"native-metadata"))
         return test_native_metadata_guest(argc==3 ? argv[2] : ".");
+    if (argc>=2 && !strcmp(argv[1],"descriptor-metadata")) {
+        extern int test_descriptor_metadata(int,char **);
+        return test_descriptor_metadata(argc,argv);
+    }
     if (argc==2 && !strcmp(argv[1],"ipc-namespace")) { test_ipc_namespace_guest(argv[0]); return 0; }
     setbuf(stdout, NULL); alarm(40);
     if (argc==4 && !strcmp(argv[1],"metadata-signal")) {

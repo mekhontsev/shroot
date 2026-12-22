@@ -1,5 +1,6 @@
 #include <asm/unistd.h>
 #include "bootstrap_entry.h"
+#include "interception.h"
 .text
 #ifndef MD_NO_START
 .global _start
@@ -42,17 +43,22 @@ md_raw_return:
     ret
 .size md_raw, .-md_raw
 
-/* The transport retires only its temporary sockets. In particular it must
- * not reacquire the table turn held by the operation receiving a channel. */
-.global md_fd_inbox_close
-.type md_fd_inbox_close, %function
-md_fd_inbox_close:
-    mov x8, #__NR_close
+/* The transport owns its temporary sockets through close. Never reacquire
+ * the file-table turn of the operation carrying the description. */
+.macro inbox_call name, number
+.global md_fd_inbox_\name
+.type md_fd_inbox_\name, %function
+md_fd_inbox_\name:
+    mov x8, #\number
     svc #0
-.global md_fd_inbox_closed
-md_fd_inbox_closed:
+.global md_fd_inbox_\name\()_return
+md_fd_inbox_\name\()_return:
     ret
-.size md_fd_inbox_close, .-md_fd_inbox_close
+.size md_fd_inbox_\name, .-md_fd_inbox_\name
+.endm
+#define INBOX(name) inbox_call name, __NR_##name ;
+MD_INBOX_SITES(INBOX)
+#undef INBOX
 
 .global md_guest_native_call_kernel
 .type md_guest_native_call_kernel, %function

@@ -213,6 +213,13 @@ int md_network_profile_add(struct md_network_profile *p,const char *option,const
     if (equal(option,"--subnet") || equal(option,"--gateway") || equal(option,"--ip") || equal(option,"--ip6"))
         return addressing(p,option,value);
     if (!equal(option,"-p") && !equal(option,"--publish")) return -EINVAL;
+    if (equal(value,"auto")) {
+        if (p->count) return -EINVAL;
+        if (p->auto_publish) return -EEXIST;
+        p->auto_publish=1;
+        return 0;
+    }
+    if (p->auto_publish) return -EINVAL;
     struct md_network_public_port port;
     int error=publication(value,&port);
     if (error) return error;
@@ -230,6 +237,7 @@ int md_network_profile_validate(const struct md_network_profile *p) {
     if (!p || (unsigned)p->policy>MD_NETWORK_BACKEND_ROUTED || p->count>MD_NETWORK_PUBLICATIONS_MAX
             || p->dns_count>MD_NETWORK_DNS_MAX) return -EINVAL;
     if (p->count && p->policy!=MD_NETWORK_BRIDGE) return -EINVAL;
+    if (p->auto_publish && p->policy!=MD_NETWORK_BACKEND_ROUTED) return -EINVAL;
     if (p->dns_count && p->policy==MD_NETWORK_NONE) return -EINVAL;
     for (unsigned i=0;i<2;++i) {
         const struct md_network_family_options *o=&p->families[i];
@@ -243,7 +251,7 @@ int md_network_profile_validate(const struct md_network_profile *p) {
     return 0;
 }
 unsigned md_network_profile_arguments(const struct md_network_profile *p,char **out) {
-    unsigned count=2*(p->selected+p->count+p->dns_count);
+    unsigned count=2*(p->selected+p->auto_publish+p->count+p->dns_count);
     for (unsigned i=0;i<2;++i) count+=2*(!!p->families[i].subnet+!!p->families[i].address+!!p->families[i].gateway);
     if (!out) return count;
     unsigned n=0;
@@ -251,6 +259,7 @@ unsigned md_network_profile_arguments(const struct md_network_profile *p,char **
         const char *names[]={"host","none","bridge","routed"};
         out[n++]="--network"; out[n++]=(char *)names[p->policy];
     }
+    if (p->auto_publish) { out[n++]="--publish"; out[n++]="auto"; }
     for (unsigned i=0;i<p->count;++i) { out[n++]="-p"; out[n++]=(char *)p->ports[i].argument; }
     for (unsigned i=0;i<p->dns_count;++i) { out[n++]="--dns"; out[n++]=(char *)p->dns[i]; }
     for (unsigned i=0;i<2;++i) {

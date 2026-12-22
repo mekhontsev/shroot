@@ -350,7 +350,7 @@ static int descriptor(struct md_filesystem *fs, const struct md_fs_request *q,
     case MD_FS_READLINK: {
         if (!data || !capacity) { r=-EINVAL; break; }
         ssize_t n=p->mount->backing==MD_MOUNT_PROC
-            ? md_procfs_readlink(fs,p->mount,q->directory[0],data,capacity)
+            ? md_procfs_readlink(fs,p->mount,q->directory[0],data,capacity,MD_PROC_LINK_TEXT)
             : readlinkat(q->directory[0],"",data,capacity);
         if (n<0) r=p->mount->backing==MD_MOUNT_PROC ? (int)n : -errno; else out->size=(size_t)n;
         break;
@@ -424,13 +424,16 @@ static int requires_absence(const struct md_fs_request *q) {
         || (q->operation==MD_FS_OPEN && !(q->flags&O_PATH)
             && (q->flags&(O_CREAT|O_EXCL))==(O_CREAT|O_EXCL));
 }
+static int location_exists(const struct md_view_location *location) {
+    return location->fd>=0 || location->metadata_captured;
+}
 static int mutates(const struct md_fs_request *q, const struct md_view_location *location) {
     switch (q->operation) {
     case MD_FS_CREATE: case MD_FS_MKDIR: case MD_FS_MKNOD: case MD_FS_SYMLINK: case MD_FS_LINK:
     case MD_FS_UNLINK: case MD_FS_RENAME: case MD_FS_SOCKET_BIND:
     case MD_FS_CHMOD: case MD_FS_CHOWN: case MD_FS_UTIMENS:
         return 1;
-    case MD_FS_OPEN: return writable(q->flags&~(location->fd>=0 ? O_CREAT : 0));
+    case MD_FS_OPEN: return writable(q->flags&~(location_exists(location) ? O_CREAT : 0));
     default: return 0;
     }
 }
@@ -661,7 +664,7 @@ static int native(struct md_filesystem *fs, const struct md_fs_request *q,
         break;
     case MD_FS_READLINK: {
         if (!data || !capacity) { r=-EINVAL; break; }
-        ssize_t n = a->mount->backing==MD_MOUNT_PROC ? md_procfs_readlink(fs,a->mount,a->fd,data,capacity)
+        ssize_t n = a->mount->backing==MD_MOUNT_PROC ? md_procfs_readlink(fs,a->mount,a->fd,data,capacity,MD_PROC_LINK_TEXT)
             : readlinkat(a->fd, "", data, capacity);
         if (n < 0) r=a->mount->backing==MD_MOUNT_PROC ? (int)n : -errno; else out->size = (size_t)n;
         /* This branch resolved a nonempty pathname; descriptor-only requests
@@ -772,6 +775,14 @@ static int observe_inode(void *context,struct md_inode_store *store,struct md_vi
     const struct md_fs_request *q=o->request;
     struct md_fs_result *out=o->result;
     switch (q->operation) {
+    case MD_FS_WATCH_PATH: {
+        /* Closing even an O_PATH pin can notify the new watch. Subscribe
+         * to the selected inode without manufacturing a file description. */
+        int wd=md_inode_watch_add_node(o->fs->store,store,q->directory[1],node,q->flags);
+        if (wd<0) return wd;
+        out->position=wd;
+        return 0;
+    }
     case MD_FS_READLINK: {
         ssize_t n=mdi_readlink(store,node,o->output ? o->output->data : NULL,
             o->output ? o->output->capacity : 0,0);
@@ -917,6 +928,10 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
                 && !(out->error==MD_FS_HOST_PATH && md_mount_namespace_managed_paths(fs->mounts))
                 && !(out->error==-EROFS && guard.filter))) return;
         *out=(struct md_fs_result){.fd=-1};
+    } else if (q->operation==MD_FS_WATCH_PATH) {
+        /* The local path already did this before discovering a crossing. */
+        int error=md_inode_watch_pump(fs->store);
+        if (error) { out->error=error; return; }
     }
     int pause_error=md_inode_operation_window_pause(fs->store);
     if (pause_error) { out->error=pause_error; return; }
@@ -990,16 +1005,19 @@ static void mounts_execute(struct md_filesystem *fs, const struct md_fs_request 
 paths:;
     struct md_view_location a = {.parent=-1,.fd=-1}, b = {.parent=-1,.fd=-1};
     struct observation observation={fs,q,out,output};
-    int inspect=q->operation==MD_FS_STAT || q->operation==MD_FS_READLINK || q->operation==MD_FS_ACCESS;
+    int inspect=q->operation==MD_FS_STAT || q->operation==MD_FS_READLINK || q->operation==MD_FS_ACCESS
+        || q->operation==MD_FS_WATCH_PATH;
     int exclusive=requires_absence(q);
     /* These native commands consume a dentry. A followed attribute mutation
      * or object-specific policy continues to require the selected child FD. */
     int nofollow_attr=q->flags==AT_SYMLINK_NOFOLLOW && (q->operation==MD_FS_UTIMENS || q->operation==MD_FS_CHOWN);
     int dentry=!fs->store->landlock && (q->operation==MD_FS_UNLINK || q->operation==MD_FS_RENAME
         || q->operation==MD_FS_WATCH_PATH || nofollow_attr);
+    int inode_dentry=q->operation==MD_FS_OPEN;
     struct md_view_observer observer={.context=&observation,.complete=inspect ? observe_inode : NULL,
+        .inode_dentry=inode_dentry,
         .native=q->operation==MD_FS_STAT || exclusive ? observe_native : NULL,.native_dentry=dentry};
-    struct md_view_observer *observer_ptr=inspect || exclusive || dentry ? &observer : NULL;
+    struct md_view_observer *observer_ptr=inspect || exclusive || dentry || inode_dentry ? &observer : NULL;
     struct md_view_walk_pending *pending=NULL;
     unsigned operand=0;
     if (resume) {
@@ -1059,7 +1077,7 @@ paths:;
         if (r==MD_FS_HOST_PATH && fs->store->boundary) fs->store->boundary->operand=1;
     }
     if (!r && pair && (a.view != b.view || a.mount != b.mount)) r = -EXDEV;
-    if (!r && a.fd>=0 && exclusive) r=-EEXIST;
+    if (!r && exclusive && location_exists(&a)) r=-EEXIST;
     if (!r && q->operation==MD_FS_CHMOD && a.metadata_captured && S_ISLNK(a.captured_metadata.st_mode))
         r=chmod_link(a.mount);
     if (!r && mutates(q,&a) && a.mount && md_view_readonly(a.mount)) {

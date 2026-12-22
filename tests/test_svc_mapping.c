@@ -259,7 +259,7 @@ static void first_encounter(int patched,int filtered) {
 }
 static size_t unmap_page;
 static int native_pipe[2];
-static volatile sig_atomic_t native_jump,native_ack;
+static volatile sig_atomic_t native_mode,native_ack;
 static sigjmp_buf native_escape;
 static void joined(pid_t child);
 static void waiter_blocked_tid(pid_t group,pid_t tid,long number,int descriptor,int watch_peek);
@@ -277,14 +277,15 @@ static void native_read_admission(int patched) {
 static void native_signal(int number,siginfo_t *info,void *opaque) {
     (void)info;
     ucontext_t *u=opaque;
-    assert(number==SIGUSR1);
+    assert(number==SIGUSR1 || number==SIGCONT);
     uintptr_t pc=u->uc_mcontext.pc;
-    if (pc!=(uintptr_t)live_native_read+4 && pc!=(uintptr_t)live_native_read+8) return;
+    assert(pc==(uintptr_t)live_native_read+(native_mode ? 4 : 8));
+    assert((long)u->uc_mcontext.regs[0]==(native_mode ? native_pipe[0] : -EINTR));
     assert(u->uc_mcontext.regs[8]==SYS_read);
     uintptr_t sp=u->uc_mcontext.sp,here=(uintptr_t)&u;
     assert(sp>here && sp-here<65536);
     if (write(native_ack,"s",1)!=1) _exit(91);
-    if (native_jump) siglongjmp(native_escape,1);
+    if (native_mode==2) siglongjmp(native_escape,1);
 }
 static void native_waits(int patched) {
     alarm(30);
@@ -306,19 +307,25 @@ static void native_waits(int patched) {
     for (unsigned i=0;i<1024;++i) assert(!live_native_read(fd,&byte,1,0));
     publication_check((uintptr_t)live_native_read,patched);
     assert(live_native_read(fd,&byte,1,7)==-EACCES);
-    for (unsigned mode=0;mode<3;++mode) {
+    for (unsigned variant=0;variant<7;++variant) {
+        unsigned mode=variant==6 ? 1 : variant%3;
+        int signal=variant<3 ? SIGUSR1 : SIGCONT;
+        int uncaught=variant==6;
         int ack[2]; assert(!pipe(native_pipe) && !pipe(ack));
         pid_t peer=fork(); assert(peer>=0);
         if (!peer) {
             assert(!close(ack[0]) && !close(native_pipe[1]));
-            native_ack=ack[1]; native_jump=mode==2;
+            native_ack=ack[1]; native_mode=mode;
             struct sigaction action={.sa_sigaction=native_signal,.sa_flags=SA_SIGINFO|(mode ? SA_RESTART : 0)};
-            sigemptyset(&action.sa_mask); assert(!sigaction(SIGUSR1,&action,NULL));
+            if (uncaught) action.sa_handler=SIG_DFL;
+            sigemptyset(&action.sa_mask); assert(!sigaction(signal,&action,NULL));
             publication_check((uintptr_t)live_native_read,patched);
             if (!sigsetjmp(native_escape,1)) {
                 long result=live_native_read(native_pipe[0],&byte,1,0);
-                assert(!native_jump && (mode ? result==1 && byte=='x' : result==-EINTR));
-            } else assert(native_jump);
+                if (mode==2 || (mode ? result!=1 || byte!='x' : result!=-EINTR))
+                    fprintf(stderr,"interrupted read: mode=%u signal=%d result=%ld\n",mode,signal,result);
+                assert(mode!=2 && (mode ? result==1 && byte=='x' : result==-EINTR));
+            } else assert(mode==2);
             for (unsigned i=0;i<128;++i) assert(!live_native_read(fd,&byte,1,0));
             _exit(0);
         }
@@ -326,8 +333,13 @@ static void native_waits(int patched) {
         /* EVENT_WAIT: signal one blocked read, not the instruction before it;
          * only supply data for a restart after the handler has acknowledged. */
         waiter_blocked_tid(peer,peer,SYS_read,native_pipe[0],0);
-        assert(!kill(peer,SIGUSR1));
-        assert(read(ack[0],&byte,1)==1 && byte=='s');
+        if (signal==SIGCONT) {
+            assert(!kill(peer,SIGSTOP));
+            int status;
+            assert(waitpid(peer,&status,WUNTRACED)==peer && WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
+        }
+        assert(!kill(peer,signal));
+        if (!uncaught) assert(read(ack[0],&byte,1)==1 && byte=='s');
         if (mode==1) assert(write(native_pipe[1],"x",1)==1);
         assert(!close(ack[0]) && !close(native_pipe[1]));
         joined(peer);

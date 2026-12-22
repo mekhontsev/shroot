@@ -214,7 +214,7 @@ static long native_metadata_fallback(const struct md_fs *fs,long nr,const unsign
 long md_file_call(const struct md_fs *fs, const char *exe, long nr, const unsigned long *a) {
     if (!md_fs_name_flags_valid(nr,a[2],a[4])) return -EINVAL;
     if (nr==SYS_readlinkat && (int)a[3]<=0) return -EINVAL;
-    if (nr==SYS_pipe2) return md_descriptor_pair(nr,a,&(struct md_pair_result){0});
+    if (nr==SYS_pipe2) return md_descriptor_pair(nr,a,MD_PAIR_ORIGINS);
     if (nr==SYS_fsync || nr==SYS_fdatasync || nr==SYS_syncfs)
         return fs->endpoint[0] ? md_namespace_call(fs,exe,nr,a) : md_raw(nr,a[0],0,0,0,0,0);
     if (nr == SYS_openat2) return open_extended(fs, exe, a);

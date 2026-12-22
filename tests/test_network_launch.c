@@ -11,6 +11,7 @@
 #include "network_nft_expression.h"
 #include <assert.h>
 #include "test_netlink_reply.h"
+#include "test_network_fixture.h"
 #include <errno.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
@@ -118,6 +119,62 @@ static void routes(void) {
     md_identity_release(&identity);
     md_network_launch_close(&a); md_network_launch_close(&b);
     puts("PASS host no-op, offline loopback, private bridge and unmediated outbound flow");
+}
+static void routed_ports(void) {
+    struct md_network_profile p={0};
+    assert(!md_network_profile_add(&p,"--network","routed"));
+    struct md_network_launch guest={0},published={0};
+    assert(!md_network_launch_open(&p,NULL,&guest));
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    int held,fd,other;
+    struct sockaddr_in local={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK),
+        .sin_port=htons(reserve(&held))};
+    struct md_fd_object *server,*client;
+    assert(!md_network_endpoint_open(guest.space,0,AF_INET,SOCK_STREAM,0,&server,&fd));
+    assert(!md_network_endpoint_bind(server,fd,&root,(void *)&local,sizeof(local)));
+    assert(!md_network_endpoint_listen(server,fd,1));
+    assert(!md_network_endpoint_open(guest.space,0,AF_INET,SOCK_STREAM,0,&client,&other));
+    assert(md_network_endpoint_bind(client,other,&root,(void *)&local,sizeof(local))==-EADDRINUSE);
+    struct sockaddr_storage destination; socklen_t length;
+    assert(!md_network_endpoint_prepare(client,other,(void *)&local,sizeof(local),NULL,&destination,&length));
+    assert(!connect(other,(void *)&destination,length));
+    struct pollfd ready={.fd=fd,.events=POLLIN};
+    /* EVENT_WAIT: the guest listener, not a native peer, must receive the connection. */
+    assert(poll(&ready,1,2000)==1 && (ready.revents&POLLIN));
+    int accepted=accept(fd,NULL,NULL); assert(accepted>=0);
+    close(accepted); close(other); md_fd_object_release(client);
+    assert(!md_network_profile_add(&p,"--publish","auto"));
+    char *args[4];
+    assert(md_network_profile_arguments(&p,NULL)==4 && md_network_profile_arguments(&p,args)==4);
+    struct md_network_profile copy={0};
+    for (unsigned i=0;i<4;i+=2) assert(!md_network_profile_add(&copy,args[i],args[i+1]));
+    assert(!md_network_launch_open(&copy,NULL,&published));
+    assert(!md_network_endpoint_open(published.space,0,AF_INET,SOCK_STREAM,0,&client,&other));
+    assert(md_network_endpoint_bind(client,other,&root,(void *)&local,sizeof(local))==-EADDRINUSE);
+    close(held);
+    assert(!md_network_endpoint_bind(client,other,&root,(void *)&local,sizeof(local)));
+    close(other); md_fd_object_release(client);
+    close(fd); md_fd_object_release(server);
+    md_network_launch_close(&published);
+    local.sin_port=htons(67); local.sin_addr.s_addr=INADDR_ANY;
+    assert(!md_network_endpoint_open(guest.space,1000,AF_INET,SOCK_DGRAM,0,&server,&fd));
+    assert(md_network_endpoint_bind(server,fd,&user,(void *)&local,sizeof(local))==-EACCES);
+    assert(!md_network_endpoint_bind(server,fd,&root,(void *)&local,sizeof(local)));
+    assert(!guest.space->fabric->forward);
+    close(fd); md_fd_object_release(server);
+    md_identity_release(&user); md_identity_release(&root);
+    md_network_launch_close(&guest);
+    assert(md_network_profile_add(&p,"-p","auto")==-EEXIST);
+    assert(md_network_profile_add(&p,"-p","8080:80")==-EINVAL);
+    p=(struct md_network_profile){0};
+    assert(!md_network_profile_add(&p,"-p","auto"));
+    assert(md_network_profile_validate(&p)==-EINVAL);
+    assert(!md_network_profile_add(&p,"--network","bridge"));
+    assert(md_network_profile_validate(&p)==-EINVAL);
+    p=bridge();
+    assert(!md_network_profile_add(&p,"-p","8080:80"));
+    assert(md_network_profile_add(&p,"--publish","auto")==-EINVAL);
+    puts("PASS routed: private TCP/UDP, guest privileges, independent host conflicts and explicit publication");
 }
 static void addressing(void) {
     struct md_network_profile p=bridge();
@@ -328,8 +385,7 @@ static void port_state(const struct sockaddr_in *address,int listening) {
     close(fd);
 }
 static void reserved_publication(void) {
-    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
-    assert(n);
+    struct md_network_namespace *n=test_network_published();
     int held=-1,token=0;
     unsigned number=reserve(&held); close(held);
     struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK),.sin_port=htons(number)};
@@ -368,6 +424,12 @@ static void reserved_publication(void) {
     f.rules=rules; f.rule_count=2;
     assert(!md_filter_compile(&f));
     struct md_filter_port failed={0};
+    struct md_network_namespace *other=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    assert(other);
+    pthread_mutex_lock(&other->fabric->lock);
+    assert(!md_network_forward_prepare(other,&f,&update,NULL) && !update && !other->fabric->forward);
+    pthread_mutex_unlock(&other->fabric->lock);
+    md_network_namespace_release(other);
     assert(md_network_forward_prepare(n,&f,&update,&failed)==-EADDRINUSE && !update);
     assert(failed.port==port && failed.protocol==IPPROTO_TCP);
     port_state(&address,0);
@@ -442,8 +504,7 @@ static void reserved_publication(void) {
 static void loopback_origin(void) {
     for (unsigned udp=0;udp<2;++udp) {
         int type=udp ? SOCK_DGRAM : SOCK_STREAM;
-        struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
-        assert(n);
+        struct md_network_namespace *n=test_network_published();
         struct md_identity root=md_identity_new(0,0);
         struct md_fd_object *endpoint=NULL;
         int server=-1;
@@ -521,7 +582,7 @@ static void reject_streams(void) {
         struct md_inet_address address={.ip=md_ip_loopback(family)};
         struct sockaddr_storage wire; socklen_t size;
         assert(!md_inet_encode(&address,0,&wire,&size));
-        struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED); assert(n);
+        struct md_network_namespace *n=test_network_published();
         struct md_identity root=md_identity_new(0,0);
         struct md_fd_object *endpoint=NULL;
         int server=-1;
@@ -595,7 +656,7 @@ static void reject_admission(void) {
     puts("PASS ICMP refusal admission: IPv4/IPv6 TCP/UDP receive typed errors without payload interception");
 }
 static void independent_datagram_budget(void) {
-    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_network_namespace *n=test_network_published();
     struct md_identity root=md_identity_new(0,0);
     struct md_fd_object *sender,*receiver;
     int from,to;
@@ -691,6 +752,6 @@ static void source_nat_ports(void) {
     puts("PASS source NAT ranges: IPv4/IPv6 TCP/UDP, pending connects, collisions, exhaustion, retained bindings, rollback and release");
 }
 void test_network_launch(void) {
-    parsing(); routes(); addressing(); ports(); partial_rollback(); reserved_publication();
+    parsing(); routes(); routed_ports(); addressing(); ports(); partial_rollback(); reserved_publication();
     loopback_origin(); reject_streams(); reject_admission(); source_nat_ports(); independent_datagram_budget();
 }

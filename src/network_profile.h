@@ -23,7 +23,7 @@ struct md_network_family_config {
  * network byte order; parsing is shared with the freestanding runner. */
 struct md_network_profile {
     enum md_network_policy policy;
-    unsigned selected, count, dns_count;
+    unsigned selected, auto_publish, count, dns_count;
     struct md_network_public_port ports[MD_NETWORK_PUBLICATIONS_MAX];
     const char *dns[MD_NETWORK_DNS_MAX];
     struct md_network_family_options families[2];

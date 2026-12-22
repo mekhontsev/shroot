@@ -8,6 +8,13 @@
 #include <linux/rtnetlink.h>
 #include <sys/socket.h>
 
+static inline struct md_network_namespace *test_network_published(void) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    assert(n);
+    n->publish_ports=1;
+    return n;
+}
+
 struct test_route_event {
     struct md_network_packet envelope;
     union { struct nlmsghdr header; unsigned char bytes[2048]; } message;

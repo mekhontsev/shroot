@@ -664,7 +664,7 @@ static int export_prepare(struct task_action *owner,struct md_task_call_argument
      * thread before an errno can be checked. Keep that send on the helper. */
     if (capture->export_count!=1 || owner->capture_capacity_needed || actor==owner->requester
             || !capture->authorize || capture->source.table==owner->requester->resources.files
-            || launch_entry.kernel_filtered || checkpoint_restricted(actor->pid)
+            || launch_entry.kernel_filtered || task_checkpoint_restricted(actor)
             || !md_memory_readonly_base(actor->memory)) return 0;
     int error=capture_authorized(owner->requester,actor,capture);
     if (error) return error;

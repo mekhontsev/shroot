@@ -93,14 +93,8 @@ long md_socket_pair(const struct md_fs *fs, const unsigned long *a, int offline,
     if (offline && (int)a[0]!=AF_UNIX) return -EAFNOSUPPORT;
     int identify=(int)a[0]==AF_UNIX && fs->endpoint[0];
     if (!offline && !identify) return md_socket_invoke(SYS_socketpair,a);
-    struct md_pair_result pair={.ends={-1,-1},.identify=identify};
-    long r=offline || !private_table ? md_descriptor_pair(SYS_socketpair,a,&pair) : md_pair_create(SYS_socketpair,a,&pair);
-    if (r<0) { md_pair_cancel(&pair); return r; }
-    if (!identify || pair.receipt) return r;
-    if (pair.ends[0]<0 || pair.ends[1]<0) return -EFAULT;
-    r=md_socket_identity_call(fs,MD_IPC_PAIR,pair.ends[0],pair.ends[1],0,NULL,0);
-    if (r<0) md_pair_cancel(&pair);
-    return r;
+    return md_descriptor_pair(SYS_socketpair,a,!identify ? MD_PAIR_ORIGINS :
+        !offline && private_table ? MD_PAIR_PEER_ONLY : MD_PAIR_ORIGINS_AND_PEER);
 }
 long md_socket_offline_error(long nr, const unsigned long *a) {
     /* Offline socketpairs have no address namespace or autobind. Payload and

@@ -324,7 +324,7 @@ long md_guest_ordered_flags(int fd,unsigned command,unsigned plan) {
     }
     long released=md_fd_control(MD_FD_RELEASE,0,reused,0);
     if (released) md_die("descriptor observation release",released);
-    if (command==F_GETFL) return result<0 ? result : result|plan;
+    if (command==F_GETFL) return result<0 ? result : result^plan;
     return !result && !reused ? FD_CLOEXEC : result;
 }
 

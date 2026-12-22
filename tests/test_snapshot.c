@@ -197,12 +197,32 @@ static void relocated_sources(const char *base) {
     md_inode_store_close(a); md_inode_store_close(c);
     /* Existing absolute source rows are converted transactionally before move. */
     b=reopen(moved,"child");
-    assert(snprintf(source_path,sizeof(source_path),"%s/image/objects",moved)<(int)sizeof(source_path));
+    assert(snprintf(source_path,sizeof(source_path),"%s/body",moved)<(int)sizeof(source_path));
+    assert(!symlink("image/objects",source_path));
+    assert(snprintf(source_path,sizeof(source_path),"%s/body/.",moved)<(int)sizeof(source_path));
     assert(sqlite3_prepare_v2(b->db,"UPDATE sources SET path=?1",-1,&q,NULL)==SQLITE_OK);
     assert(sqlite3_bind_text(q,1,source_path,-1,SQLITE_STATIC)==SQLITE_OK);
     assert(sqlite3_step(q)==SQLITE_DONE); sqlite3_finalize(q);
+    md_inode_store_close(b);
+    b=reopen(moved,"child"); value(b,"/file","lower");
     char directory[PATH_MAX];
     assert(!md_storage_directory_path(b->lifetime->root,directory,sizeof(directory)));
+    /* GC must retain the same source owner as runtime admission, including
+     * when a link to objects is followed by a directory component. */
+    struct stat expected,actual;
+    assert(!fstatat(b->lifetime->root,"../image",&expected,0));
+    const char *names[]={source_path,"../body/","../body//./","../image/objects/."};
+    for (unsigned i=0;i<sizeof(names)/sizeof(*names);++i) {
+        char missing[PATH_MAX];
+        assert(!md_storage_source_parent(directory,names[i],&actual,missing,sizeof(missing)));
+        assert(expected.st_dev==actual.st_dev && expected.st_ino==actual.st_ino);
+    }
+    char missing[PATH_MAX];
+    assert(!symlinkat("absent",b->lifetime->root,"dangling"));
+    assert(md_storage_source_parent(directory,"dangling/.",&actual,missing,sizeof(missing))==-ESTALE);
+    assert(!unlinkat(b->lifetime->root,"dangling",0));
+    assert(!md_storage_source_parent(directory,"../image/absent/.",&actual,missing,sizeof(missing)));
+    assert(expected.st_dev==actual.st_dev && expected.st_ino==actual.st_ino);
     assert(!mdi_runtime_begin(b));
     assert(!md_storage_sources_rebase(b->db,directory,directory,NULL));
     assert(!mdi_commit(b,0)); md_inode_store_close(b);

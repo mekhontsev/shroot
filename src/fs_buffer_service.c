@@ -82,6 +82,10 @@ struct md_fs_buffer_request {
     union {
         uint64_t pair_cookies[2];
         struct md_fs_result status_result;
+        struct {
+            struct stat identity;
+            int reader;
+        } watch;
     };
     int adopted;
     int restricted;
@@ -126,10 +130,12 @@ struct md_fs_buffer_request {
     unsigned capture_active;
     int capturing;
     int export_number, exporting, export_confirmed, inbox;
+    enum { WATCH_DIRECT, WATCH_CHECK, WATCH_EXPORT } watch_phase;
     pid_t actor;
     int submitted, error, executable;
     atomic_int cancelled;
-    int reserved, delivering, finishing, delivered;
+    enum md_fs_receipt receipt;
+    int reserved, delivered;
     int task_pending, task_started;
     char path[];
 };
@@ -239,13 +245,13 @@ int md_fs_buffer_task_finish(struct md_fs_buffer_request **owner, long result) {
     r->task_started=0; *owner=NULL; dispose(r); return error;
 }
 static int finish(struct md_fs_buffer_request *r, int delivered) {
-    r->delivering=0; r->finishing=1; r->delivered=delivered;
+    r->receipt=MD_FS_SETTLING; r->delivered=delivered;
     int error=md_fs_worker_submit(r->service->worker,&r->work);
     if (!error) r->submitted=1;
     return error;
 }
-int md_fs_buffer_ack_pending(const struct md_fs_buffer_request *r) {
-    return r && r->delivering;
+enum md_fs_receipt md_fs_buffer_receipt(const struct md_fs_buffer_request *r) {
+    return r ? r->receipt : MD_FS_NO_RECEIPT;
 }
 int md_fs_buffer_ack(struct md_fs_buffer_request *r, int copied) {
     if (!md_fs_buffer_ack_pending(r) || copied>0 || copied < -4095) return -EINVAL;
@@ -272,9 +278,20 @@ static int ready(struct md_fs_work *work) {
     struct md_fs_buffer_request *r=(void *)work;
     return r->cancelled || !r->service->admit || r->service->admit(r->actor);
 }
+static int export_begin(struct md_fs_buffer_request *);
 static int complete(struct md_fs_work *work) {
     struct md_fs_buffer_request *r=(void *)work;
     r->submitted=0;
+    if (r->receipt==MD_FS_SETTLING) r->receipt=MD_FS_SETTLED;
+    if (!r->cancelled && !r->error && r->watch_phase==WATCH_EXPORT) {
+        /* No reservation yet. Only now does this request need the actual
+         * reader. Its slot is still ordered; the worker never saw its number. */
+        r->watch_phase=WATCH_DIRECT;
+        r->request.directory[0]=r->watch.reader;
+        r->export_mask=1;
+        r->error=export_begin(r);
+        if (!r->error) return 0;
+    }
     if (!r->cancelled && (r->opening_wait || r->capturing)) {
         r->service->complete(r,r->actor,0);
         return 0;
@@ -329,12 +346,12 @@ static int complete(struct md_fs_work *work) {
         }
         r->error=error;
     }
-    if (r->reserved && !r->finishing) {
+    if (r->reserved && r->receipt==MD_FS_NO_RECEIPT) {
         if (r->cancelled) {
             /* The reply was never offered to the task. Restore its records. */
             if (!finish(r,0)) return 0;
         } else {
-            r->delivering=1;
+            r->receipt=MD_FS_COPYING;
             r->service->complete(r,r->actor,r->error);
             return 0;
         }
@@ -402,7 +419,7 @@ int md_fs_buffer_child(struct md_fs_buffer_service *s, pid_t pid, int status) {
     return 1;
 }
 static void submit(struct md_fs_buffer_request *r, int error) {
-    if (r->files.table) {
+    if (r->files.table && r->watch_phase!=WATCH_CHECK) {
         int released=md_fd_order_complete(&r->files);
         if (!error) error=released;
     }
@@ -473,12 +490,15 @@ static int export_begin(struct md_fs_buffer_request *r) {
         r->service->complete(r,r->actor,MD_FS_BUFFER_CHANNEL_CHECK);
         return 0;
     }
-    /* A proc cursor must not discover its own transport on rewind.
-     * Single-object identity queries (including connect and peer lookup)
-     * must not introduce a persistent descriptor into the caller either. */
+    /* A proc cursor must not discover its transport on rewind. A single
+     * input to open must not occupy the result slot. Observations and
+     * reads of received watches must likewise leave no transport behind. */
     if (!error && !r->export && r->export_mask==1 &&
-            ((md_fs_operation_cursor(r->request.operation) && !md_fs_anchor_stored_directory(r->input[0]))
+            (md_fs_operation_slot_open(r->request.operation)
+                || (md_fs_operation_cursor(r->request.operation) && !md_fs_anchor_stored_directory(r->input[0]))
                 || r->request.operation==MD_FS_IPC || r->request.operation==MD_FS_IPC_PEER
+                || r->request.operation==MD_FS_WATCH_READ || r->request.operation==MD_FS_WATCH_CONTAINS
+                || r->request.operation==MD_FS_WATCH_BYTES || r->request.operation==MD_FS_WATCH_REMOVE
                 || r->export_pins)) {
         r->inbox=md_fd_inbox_open(&r->output->inbox.name);
         if (r->inbox<0) return r->inbox;
@@ -563,15 +583,15 @@ static int slot_can_pin(struct md_fs_buffer_request *r,unsigned index) {
     const struct md_fs_request *q=&r->request;
     const struct md_fs_anchor *origin=q->origin[index];
     switch (q->operation) {
-    case MD_FS_FSTAT: case MD_FS_READLINK: case MD_FS_WATCH_CONTAINS:
-        if (!origin || md_fs_anchor_fd(origin)>=0) return 1;
-        break;
+    case MD_FS_FSTAT: case MD_FS_READLINK:
+        if (!origin || md_fs_anchor_fd(origin)>=0) break;
+        /* fall through */
     case MD_FS_REOPEN: case MD_FS_PATH: case MD_FS_STATFS:
+        if (!md_fs_anchor_regular_slot(origin)) return 0;
         break;
     default:
         return 0;
     }
-    if (!md_fs_anchor_regular_slot(origin)) return 0;
     /* The supervisor serializes fallback capture for this service. */
     if (!r->service->silent_path_pin)
         r->service->silent_path_pin=probe_silent_path_pin() ? 1 : -1;
@@ -591,6 +611,18 @@ static int capture_slot(struct md_fs_buffer_request *r,unsigned index,int number
     }
     return fd;
 }
+static int observe_watch(struct md_fs_buffer_request *r,int number) {
+    struct md_fs_request *q=&r->request;
+    if ((!md_fs_watch_observes(q->operation) && q->operation!=MD_FS_WATCH_READ)
+            || r->input[0] || !md_fd_origins_exclusive(&r->files)
+            || md_task_descriptor_stat(r->actor,number,&r->watch.identity)) return 0;
+    q->directory[0]=-1;
+    if (q->operation==MD_FS_WATCH_READ) {
+        r->watch_phase=WATCH_CHECK;
+        r->watch.reader=number;
+    } else q->watch_stat=&r->watch.identity;
+    return 1;
+}
 static void capture_next(struct md_fs_buffer_request *,int);
 static void capture_begin(struct md_fs_buffer_request *r) {
     unsigned first=r->capture_mask&1 ? 0 : 1;
@@ -609,8 +641,11 @@ static void capture_begin(struct md_fs_buffer_request *r) {
         int error=md_task_registry_read(r->service->tasks,p.process,0,&target);
         /* In /proc/PID/task/TID, a local TID alone does not prove that the
          * prefix belongs to its thread group. Let proc resolve other prefixes. */
-        int local=!error && target.tgid==r->context.task.tgid && target.files==r->files.table
+        int local=!error && target.tgid==r->context.task.tgid
+            && target.files==r->context.task.files && target.files==r->files.table
             && (p.kind==MD_PROC_FD || md_proc_path_for(path,target.tid,target.tgid).kind==MD_PROC_FD);
+        if (!error && target.files!=r->files.table && r->files.table!=r->context.task.files)
+            error=-ESTALE;
         if (!error && target.files!=r->files.table) {
             int ready=md_fd_order_begin(target.files,&r->proc_files,NULL);
             error=ready>0 ? md_fd_order_start(&r->proc_files) : ready<0 ? ready : -EAGAIN;
@@ -884,6 +919,19 @@ static int cursor_ready(struct md_fs_work *work) {
     int error=md_ofd_order_start(&r->cursor);
     return error ? error : 1;
 }
+/* The blocked caller alone keeps this slot open. An identity can decide an
+ * empty read or native fallback, never consume the queue's readiness byte. */
+static void check_watch_reader(struct md_fs_buffer_request *r) {
+    const struct md_fs_request probe={.actor=r->actor,.peer=r->context.peer,
+        .operation=MD_FS_WATCH_BYTES,.flags=MD_FS_WATCH_PROBE,
+        .directory={-1,-1},.watch_stat=&r->watch.identity};
+    struct md_fs_result result;
+    md_fs_context_execute(&r->context,&probe,&result,NULL);
+    if (!result.error && result.position) { r->watch_phase=WATCH_EXPORT; return; }
+    if (!result.error) result.error=-EAGAIN;
+    r->output->reply.result=result;
+    r->output->reply.delivery=MD_FS_REPLIED;
+}
 static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
     struct md_fs_buffer_request *r=(void *)work;
     r->error=error;
@@ -896,7 +944,7 @@ static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
         r->adopted=0;
         prepare_open(r,fs); return;
     }
-    if (r->finishing) {
+    if (r->receipt==MD_FS_SETTLING) {
         if (r->request.operation==MD_FS_GETDENTS) {
             if (r->delivered) r->error=md_directory_seek_exact(r->captured[0],r->position);
         } else r->error=md_inode_watch_complete(fs->store,r->captured[0],r->delivered);
@@ -954,6 +1002,7 @@ static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
         if (r->error) return;
     }
     r->output->transfer=MD_FS_BUFFER_NO_FD;
+    if (r->watch_phase==WATCH_CHECK) { check_watch_reader(r); return; }
     struct md_fs_output output={.data=reply->data,.capacity=sizeof(reply->data),
         .reopens_path=1,
         .caller_open=md_fs_worker_caller_open(r->service->worker,&r->request),
@@ -1138,11 +1187,29 @@ static int request_context(struct md_fs_buffer_request *r,struct md_guest_domain
     r->request.peer=r->context.peer=r->context.task.tgid;
     return 0;
 }
+/* A single followed /proc/PID/fd/N has no input in the caller's table.
+ * Queue on the table that can replace N, before acquiring CLONE_FS. This
+ * selects an ordering domain only: capture still authorizes the target. */
+static struct md_fd_origins *capture_table(struct md_fs_buffer_request *r) {
+    const struct md_fs_request *q=&r->request;
+    if (q->operation!=MD_FS_PATH || q->mode!=MD_FS_PATH_DISPLAY
+            || q->directory[0]!=-1 || q->directory[1]!=-1 || r->capture_mask!=1
+            || q->path[1] || !q->capture[0].path) return NULL;
+    const struct md_fs_task_capture *capture=&q->capture[0];
+    if ((capture->flags&(O_PATH|O_NOFOLLOW))!=O_PATH) return NULL;
+    struct md_proc_path path=md_proc_path_for(capture->path,r->actor,r->context.task.tgid);
+    if (path.foreign_kind!=MD_PROC_FD || *path.tail) return NULL;
+    struct md_fd_origins *table=NULL;
+    md_task_registry_files(r->service->tasks,path.process,0,&table);
+    return table;
+}
 static int request_admit(struct md_fs_buffer_request *r,struct md_guest_domain *fs,
         struct md_fs_buffer_request **out) {
     int error=request_context(r,fs);
     if (!error) {
-        error=md_fd_order_begin(r->context.task.files,&r->files,r->service->wake);
+        struct md_fd_origins *target=r->capture_mask ? capture_table(r) : NULL;
+        error=md_fd_order_begin(target ? target : r->context.task.files,&r->files,r->service->wake);
+        if (target) md_fd_origins_unpin(target);
         if (error>0) error=0;
     }
     if (error) { dispose(r); return error; }
@@ -1659,8 +1726,9 @@ int md_fs_buffer_progress(struct md_fs_buffer_service *s) {
                     if (pin>=0 && fd<0) fd=-errno;
                     md_fd_object_release(object);
                     if (fd>=0) r->request.directory[i]=r->captured[i]=fd;
-                    else if (md_task_descriptor_needs_export(fd))
-                        r->export_mask|=1U<<i;
+                    else if (md_task_descriptor_needs_export(fd)) {
+                        if (i || !observe_watch(r,base)) r->export_mask|=1U<<i;
+                    }
                     else error=fd;
                 } else {
                     r->capture_mask|=1U<<i;
@@ -1724,7 +1792,7 @@ void md_fs_buffer_cancel(struct md_fs_buffer_request **owner) {
     }
     /* Once offered, a lost acknowledgement cannot prove that bytes were not
      * copied. Retire the reservation instead of duplicating delivered events. */
-    if (r->reserved && !finish(r,r->delivering)) return;
+    if (r->reserved && !finish(r,md_fs_buffer_ack_pending(r))) return;
     dispose(r);
 }
 void md_fs_buffer_describe(struct md_fs_buffer_service *s, int fd) {
@@ -1732,8 +1800,8 @@ void md_fs_buffer_describe(struct md_fs_buffer_service *s, int fd) {
     /* A worker continuation can retire and reacquire its FS turn. */
     for (unsigned i=0;i<LIST_COUNT;++i)
         for (struct md_fs_buffer_request *r=s->requests[i];r;r=r->next)
-            dprintf(fd,"PROBE buffer-pending actor=%d operation=%u files=%d fs=%d submitted=%d cancelled=%d delivering=%d finishing=%d\n",
+            dprintf(fd,"PROBE buffer-pending actor=%d operation=%u files=%d fs=%d submitted=%d cancelled=%d receipt=%d\n",
                 r->actor,r->request.operation,md_fd_order_state(&r->files),
                 r->submitted ? -1 : (int)md_fs_order_state(&r->order),
-                r->submitted,r->cancelled,r->delivering,r->finishing);
+                r->submitted,r->cancelled,r->receipt);
 }

@@ -44,12 +44,13 @@ static inline int md_fs_buffer_shared(unsigned long command) {
     return md_fs_buffer_scalar(command) || md_fs_buffer_resident(command);
 }
 enum { MD_FS_BUFFER_SOURCE=-2 };
+enum { MD_FS_BUFFER_SLOT_HELPER=1 };
 /* Kernel ancillary FDs do not index a capsule-expanded application vector. */
 enum md_received_source { MD_RECEIVED_KERNEL, MD_RECEIVED_APPLICATION };
 enum md_fs_buffer_transfer { MD_FS_BUFFER_NO_FD, MD_FS_BUFFER_ANCHOR, MD_FS_BUFFER_ADDFD, MD_FS_BUFFER_RIGHTS,
     MD_FS_BUFFER_TASK_PATH, MD_FS_BUFFER_TASK_SOCKET, MD_FS_BUFFER_CALLER_OPEN,
     MD_FS_BUFFER_REPLAY_ADDFD, MD_FS_BUFFER_CHECKED_ADDFD };
-enum { MD_FS_BUFFER_EXPORT=2, MD_FS_BUFFER_IMPORT=3, MD_FS_BUFFER_CHANNEL_CHECK=4,
+enum { MD_FS_BUFFER_EXPORT=2, MD_FS_BUFFER_CHANNEL_CHECK=4,
     MD_FS_BUFFER_IPC_ADMIT=5, MD_FS_BUFFER_RESULT_ADMIT=6, MD_FS_BUFFER_EPOLL_ADMIT=7,
     MD_FS_BUFFER_EPOLL_LOAN=8, MD_FS_BUFFER_ONESHOT_EXPORT=9, MD_FS_BUFFER_RIGHT_INSTALL=10,
     MD_FS_BUFFER_CHECK_CAPACITY=11 };
@@ -107,6 +108,7 @@ static inline int md_fs_buffer_source_matches(const struct md_fs_buffer_frame *f
 }
 /* Bootstrap-only FD setup; ordinary calls exchange registers and mapped bytes. */
 #ifndef MD_USE_LIBC
+long md_adapter_receive_fd(struct md_fs_buffer_frame *, unsigned flags);
 long md_guest_buffer_result(unsigned flags,unsigned mode,struct md_fs_buffer_frame *);
 int md_fs_buffer_accepts(const struct md_fs_request *);
 long md_fs_buffer_exec_prepare(const struct md_fs_request *, struct md_command_recipe *, unsigned long);

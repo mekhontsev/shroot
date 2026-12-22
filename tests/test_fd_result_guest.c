@@ -108,6 +108,13 @@ static void check_pair_creator_exit(int sockets) {
     CHECK(!munmap(stack,size) && !munmap(p,sizeof(*p)));
 }
 int test_pair_output(void) {
+    /* Registration must not occupy an extra slot before either end is used. */
+    unsigned cold=md_test_open_fds();
+    int fresh[2];
+    CHECK(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,fresh));
+    descriptor_balance(cold+2);
+    CHECK(!close(fresh[0]) && !close(fresh[1]));
+    descriptor_balance(cold);
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
     char *area=mmap(NULL,2*page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     CHECK(area!=MAP_FAILED);

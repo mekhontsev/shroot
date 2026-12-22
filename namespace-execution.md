@@ -150,14 +150,17 @@ its separate provenance requirements.
 
 Unix client destination paths reuse this same file contract through
 `socket_calls.c`, including explicitly inherited host-directory aliases.
-The namespace creates socket inodes backed by unique abstract kernel endpoints;
-bind and pathname publication belong to its filesystem service. Offline import
-does not import live sockets. Explicit launch routes
-translate selected connect addresses to executor-owned abstract endpoints without
-creating filesystem nodes; independent X11 and Wayland GTK clients use this path.
-Native credentials
-and SCM_RIGHTS are retained. Returned addresses restore the original bound name;
-Unix sendmmsg shares this translation with partial-batch and short-stream semantics. See the
+The namespace creates its own socket inodes backed by unique abstract kernel
+endpoints; bind and pathname publication belong to its filesystem service.
+Offline import does not import live sockets. A native directory attachment can
+expose existing host socket entries for discovery and connection through the
+resolved, retained object. It does not delegate guest server-side bind(2).
+An explicit launch route instead redirects connect to one executor-owned
+abstract endpoint or absolute host pathname without publishing a guest inode
+or exposing the host directory. The guest address kind does not determine the
+host destination kind. Native credentials and SCM_RIGHTS are retained. Returned
+addresses restore the original bound name; Unix sendmmsg shares destination
+resolution with partial-batch and short-stream semantics. See the
 [transport and native shell restriction](architecture.md#application-integration).
 
 RPC deadlines bound failure, not kernel IO duration or remote cancellation.
@@ -258,9 +261,9 @@ mappings; explicit ACL values use a bounded descriptor payload.
 
 ## Verification
 
-The device runner uses a new owned laboratory directory on each run. It imports
-a prepared rootfs, then executes stock Debian dash/cat/wc/stat from the inode
-namespace under UID 2000. No Android installation or user distribution changes.
+The namespace fixture uses a disposable store and imports a prepared rootfs
+before executing stock guest programs. It does not modify an installed
+environment.
 
 `test_namespace.c` verifies actual intercepted syscalls, not direct model calls:
 atomic/exclusive creation, access modes, umask, native hard-link data/FD/mmap/lock
@@ -314,7 +317,7 @@ is not a replacement for full kernel execution policy.
 The [software GUI fixture](tests/README.md#prepared-runtime-fixtures)
 also runs from the imported namespace. Its Wayland connection survives the service/guardian/guest launch
 boundary without extra copies retained by those supervisors. Both a native
-memfd and an unlinked namespace file supply wl_shm pixels to MagicDesk's app-UID
+memfd and an unlinked namespace file supply wl_shm pixels to an app-UID
 compositor. Android pixel inspection, pointer/key delivery and protocol close
 use the same fixture as the direct backend, without Desktop or root.
 The authenticated GTK profile also imports a 312 MB prepared tree, then runs

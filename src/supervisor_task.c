@@ -72,7 +72,9 @@
 #include "task_registry.h"
 #include "task_resources.h"
 #include "task_status.h"
+#include "task_stop.h"
 #include "task_wait.h"
+#include "wait_selector.h"
 #include "terminal_calls.h"
 #include <linux/futex.h>
 #include <linux/ioprio.h>
@@ -751,15 +753,12 @@ static int process_wait_interrupt(struct thread *t) {
 /* wait4 encodes an explicit process group with a minus sign. Keep wildcards,
  * descriptors and invalid selectors (notably INT_MIN) for kernel validation. */
 int process_wait_target(struct thread *t,const struct seccomp_data *call,pid_t *target) {
-    int id=call->nr==SYS_waitid;
-    pid_t selected=(pid_t)call->args[id];
-    *target=selected;
-    if (id && call->args[0]!=P_PID && call->args[0]!=P_PGID) return 0;
-    int group=!id && selected<-1 && selected!=INT32_MIN;
-    if (selected<=0 && !group) return 0;
-    pid_t mapped=native_pid(t,group ? -selected : selected);
+    struct md_wait_selector selector=md_wait_selector(call);
+    *target=(pid_t)call->args[call->nr==SYS_waitid];
+    if ((selector.type!=P_PID && selector.type!=P_PGID) || selector.id<=0) return 0;
+    pid_t mapped=native_pid(t,selector.id);
     if (!mapped) return -ECHILD;
-    *target=group ? -mapped : mapped;
+    *target=call->nr==SYS_wait4 && selector.type==P_PGID ? -mapped : mapped;
     return 0;
 }
 
@@ -768,12 +767,13 @@ static int handoff_wait_exit(struct thread *t,const struct seccomp_data *call,pi
         if (!(call->args[2]&WNOHANG)) return 0;
     } else {
         if ((call->args[3]&(WNOHANG|WEXITED))!=(WNOHANG|WEXITED)) return 0;
-        if (call->args[0]==P_PIDFD) {
+        struct md_wait_selector selector=md_wait_selector(call);
+        if (selector.type==P_PIDFD) {
             struct md_fd_object *object=md_fd_origins_object(t->resources.files,(int)call->args[1],NULL);
             pid=md_pid_identity_native(md_pid_descriptor_identity(object));
             md_fd_object_release(object);
             if (!pid) pid=md_pid_descriptor_hint(t->pid,(int)call->args[1]);
-        } else if (call->args[0]!=P_PID) return 0;
+        } else if (selector.type!=P_PID) return 0;
     }
     struct thread *child=pid>0 ? find_thread(pid) : NULL;
     if (!child || !child->born || child->parent!=t->tgid || md_debugger_traced(debugger,pid)) return 0;
@@ -863,7 +863,7 @@ int process_call(struct thread *t,const struct seccomp_data *call,struct user_pt
     }
     /* Native waits retain their exact result through the signal-aware journal.
      * A restricted inherited policy still needs its original-site admission. */
-    if (waiting && entry_pending(t) && checkpoint_restricted(t->pid)) {
+    if (waiting && entry_pending(t) && task_checkpoint_restricted(t)) {
         entry_context(t,MD_CONTEXT_POLICY); return 1;
     }
     if (wait_error) { return_value(t,r,wait_error); return 1; }
@@ -1065,23 +1065,19 @@ int private_wait_children(pid_t pid,const struct seccomp_data *call,pid_t **cand
     if (!retained_memories) return 0;
     struct thread *t=find_thread(pid);
     CHECK(t);
-    int id=call->nr==SYS_waitid;
-    pid_t selected=(pid_t)call->args[id ? 1 : 0];
-    if (id && call->args[0]==P_PIDFD) return 0;
-    if ((id && call->args[0]==P_PID) || (!id && selected>0)) {
-        return retained_actor(native_pid(t,selected))!=NULL;
-    }
+    struct md_wait_selector selector=md_wait_selector(call);
+    if (selector.type==P_PID) return retained_actor(native_pid(t,selector.id))!=NULL;
+    if (selector.type!=P_ALL && selector.type!=P_PGID) return 0;
     struct private_child_selection selection={.caller=t,
-        .options=(unsigned)call->args[id ? 3 : 2]};
-    selection.grouped=id ? call->args[0]==P_PGID : selected!=-1;
+        .options=(unsigned)call->args[call->nr==SYS_waitid ? 3 : 2]};
+    selection.grouped=selector.type==P_PGID;
     if (selection.grouped) {
-        if (!selected) {
+        if (!selector.id) {
             selection.group=getpgid(pid);
             if (selection.group<0) return -errno;
         } else {
-            if (id && selected<0) return -EINVAL;
-            if (selected==INT32_MIN) return 0;
-            selection.group=native_pid(t,id ? selected : -selected);
+            if (selector.id<0) return call->nr==SYS_waitid ? -EINVAL : 0;
+            selection.group=native_pid(t,selector.id);
             if (!selection.group) return -ECHILD;
         }
     }
@@ -1153,11 +1149,7 @@ int task_trace_options(struct thread *t) {
 }
 
 int task_observe_exit(struct thread *t) {
-    /* Observation is monotonic for this native task, including exec. Reusing
-     * it must not add a ptrace mutation to each capture or mapping. */
-    if (!t->terminal_observation) {
-        t->terminal_observation=1; t->trace_options_dirty=1;
-    }
+    task_require_exit(t);
     return task_trace_options(t);
 }
 
@@ -1410,9 +1402,13 @@ void task_exit_event(struct thread *t,pid_t pid) {
 }
 
 void task_vfork_done_event(struct thread *t,pid_t pid,unsigned event) {
-    unsigned long child;
-    if (!tracee_request(t,PTRACE_GETEVENTMSG,NULL,&child,"vfork-complete")) return;
-    CHECK(t->process_op.vfork_child==(pid_t)child);
+    /* A blocked caller cannot begin a second vfork. Birth owns the PID;
+     * validate the current stop, not its numerically ambiguous payload. */
+    siginfo_t info;
+    if (!tracee_request(t,PTRACE_GETSIGINFO,NULL,&info,"vfork-complete")) return;
+    if (md_task_replacing_stop(&info)) { t->resume_lost=1; return; }
+    pid_t child=t->process_op.vfork_child;
+    CHECK(info.si_signo==SIGTRAP && info.si_code==(int)(SIGTRAP|(event<<8)) && child>0);
     t->process_op.vfork_child=0;
     if (!md_debugger_event(debugger,pid,event,child)) resume(pid,0);
 }

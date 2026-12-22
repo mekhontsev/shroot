@@ -71,7 +71,7 @@ void md_boot(uintptr_t *kernel_stack) {
         long frame=md_adapter_buffer_take();
         if (frame<0) md_die("probe mapped request lease",frame);
         check=md_guest_buffer_control(MD_BUFFER_PROBE,0,0);
-        long published=check<0 ? check : md_adapter_receive_fd((void *)frame,O_CLOEXEC,MD_FS_BUFFER_RIGHTS_BEGIN);
+        long published=check<0 ? check : md_adapter_receive_fd((void *)frame,O_CLOEXEC);
         long released=md_adapter_buffer_release();
         if (check<0) md_die("probe private-table helper",check);
         if (published<0) md_die("probe application descriptor publication",published);

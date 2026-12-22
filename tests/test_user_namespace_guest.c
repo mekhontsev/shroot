@@ -142,7 +142,10 @@ int test_user_namespace_limits(void) {
         assert(prctl(PR_GET_DUMPABLE)==0 && !prctl(PR_SET_DUMPABLE,1));
         assert(open(limit_path,O_WRONLY)<0 && errno==EACCES);
         int fd=open(limit_path,O_RDONLY); assert(fd>=0 && read_limit(fd)==INT_MAX); close(fd);
+        assert(!prctl(PR_SET_DUMPABLE,0));
         assert(!unshare(CLONE_NEWUSER));
+        assert(open("/proc/self/uid_map",O_WRONLY|O_CLOEXEC)<0 && errno==EACCES);
+        assert(!prctl(PR_SET_DUMPABLE,1));
         write_map("uid_map","0 1000 1\n"); write_map("setgroups","deny\n"); write_map("gid_map","0 1000 1\n");
         assert(geteuid()==0);
         const char *names[]={"max_user_instances","max_user_watches","max_queued_events"};

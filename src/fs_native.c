@@ -159,7 +159,7 @@ void md_fs_native_descriptor(struct md_filesystem *fs,const struct md_fs_request
         /* A pinned proc link has the same target semantics with or without
          * an explicit guest proc mount. Never expose its storage backing. */
         const struct md_view_mount proc={.backing=MD_MOUNT_PROC};
-        ssize_t n=md_procfs_readlink(fs,&proc,q->directory[0],output->data,output->capacity);
+        ssize_t n=md_procfs_readlink(fs,&proc,q->directory[0],output->data,output->capacity,MD_PROC_LINK_TEXT);
         out->error=n<0 ? (int)n : 0;
         if (n>=0) out->size=(size_t)n;
     } else out->host_fd=1;
@@ -343,7 +343,7 @@ static int proc_target_select(struct md_filesystem *fs,struct md_proc_path ref,
                 /* The admitted target's turn protects its placement even
                  * when the caller owns a different table. */
                 target->reuse=mount && (md_view_inode(mount) || mount->backing==MD_MOUNT_NATIVE)
-                    && (type==S_IFDIR || type==S_IFREG);
+                    && (type==S_IFDIR || type==S_IFREG || type==S_IFIFO);
                 target->caller_slot=ref.kind==MD_PROC_FD && ref.process==fs->actor->tid;
             } else {
                 struct md_fd_object *object=md_fd_origins_object(task.files,ref.descriptor,NULL);
@@ -423,16 +423,26 @@ static int follow_target(struct md_filesystem *fs,struct proc_target *target,con
     return 0;
 }
 
-static void native_link(struct md_filesystem *fs, const char *path, int fd, mode_t mode,
+static void native_link(struct md_filesystem *fs, const char *path, int fd,
         struct proc_target *target, struct md_fs_result *out, const struct md_fs_output *output) {
     if (!output || !output->data || !output->capacity) { out->error=-EINVAL; return; }
     char text[PATH_MAX];
     ssize_t n=readlinkat(fd,"",text,sizeof(text));
-    if (n<0) { out->error=errno==ENOENT && !S_ISLNK(mode) ? -EINVAL : -errno; return; }
-    if (n && text[0]=='/' && target->object_link) {
-        /* A native process may hold an object also visible through this guest's
-         * bind/store. Preserve that logical name, as the task-affine adapter
-         * does; socket/pipe identities need no target open or namespace query. */
+    if (n<0) {
+        out->error=-errno;
+        /* This pin represents a nonempty pathname. Only an empty-path
+         * ENOENT needs a type check to distinguish a non-link. */
+        if (out->error==-ENOENT) {
+            struct stat st;
+            if (fstat(fd,&st)) out->error=-errno;
+            else if (!S_ISLNK(st.st_mode)) out->error=-EINVAL;
+        }
+        return;
+    }
+    if (target->object_link && ((target->origin && target->origin->view) || (n && text[0]=='/'))) {
+        /* A retained guest name takes precedence even when the carrier is
+         * anonymous (e.g. a named FIFO). Unannotated native paths can still
+         * belong to a bind/store; ordinary pipe and socket names need no walk. */
         struct stat st;
         out->error=follow_target(fs,target,path,&st);
         if (out->error) return;
@@ -482,14 +492,14 @@ void md_fs_native_boundary(struct md_filesystem *fs, const struct md_inode_bound
         goto finished;
     }
     struct stat st;
-    if (fstat(fd,&st)) { out->error=-errno; close(fd); goto finished; }
-    if (relative) {
-        if (output && output->data && output->capacity && S_ISLNK(st.st_mode)) {
+    if (q->operation==MD_FS_READLINK) {
+        if (!relative) native_link(fs,boundary->path,fd,&target,out,output);
+        else if (output && output->data && output->capacity) {
             ssize_t n=anonymous_link(fd,output->data,output->capacity);
             if (n>=0) { out->size=(size_t)n; out->error=0; }
         }
-    } else if (q->operation==MD_FS_READLINK) {
-        native_link(fs,boundary->path,fd,st.st_mode,&target,out,output);
+    } else if (fstat(fd,&st)) {
+        out->error=-errno;
     } else if (q->operation==MD_FS_STAT) {
         if (!S_ISLNK(st.st_mode) || (q->flags&AT_SYMLINK_NOFOLLOW)) {
             out->error=0; md_fs_stat_info(&st,&out->info);

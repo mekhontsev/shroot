@@ -27,6 +27,11 @@ Registering by name selects the logical inode or the resolved native child
 without opening it for data. Native aliases and retained descriptors that
 resolve to the same kernel watch update one subscription. Replacing a name
 does not redirect a watch already attached to the original object.
+For a mounted inode tree, including tmpfs and its bind aliases, the walker
+passes the selected node to the watch owner inside the same read scope.
+The subscription retains the store connection, not a temporary open of
+the watched file. Registration, mask changes and rejected updates therefore
+do not open or close that file.
 
 The store includes `events` and `watch.lock`. Each active watch owner
 holds a shared kernel lock; mutators check its presence inside store admission.
@@ -88,6 +93,14 @@ state. The owner checks again on close, combining consecutive closes of the
 same object in one batch. Store markers bracket the private lease check and
 order DELETE_SELF and IN_IGNORED after queued IO. No per-open bookkeeping,
 periodic scan or change to the backing's lifetime is required.
+
+Some kernels also notify on private `O_PATH` opens and closes. On first
+interest in either event, the store checks a private file with a separate
+inotify instance. If pins are observable or the check is inconclusive,
+ordinary non-truncating regular-file opens in that worker use the live
+descriptor slot for identity while this interest exists. The worker verifies
+the backing before opening and verifies the returned file itself. No events
+are removed from subscriber queues to compensate for internal opens.
 
 ## Descriptors And Delivery
 
@@ -172,6 +185,22 @@ inotify-FD ABI; native recv/write/shutdown must not be used on it.
 
 When pidfd export or remote memory access is denied, the same scratch-stack
 adapter copies records in the calling task, without restoring dumpability.
+The adapter sends one read request per nonempty iovec, or one for a scalar
+read. The queue owner identifies the reader and reserves whole records that
+fit. An unrelated socket that reused the FD number returns to native IO. A
+pending delivery counts towards `FIONREAD`, but a second reader cannot take
+its records until the delivery finishes.
+
+When direct FD capture is unavailable and the blocked caller alone owns its
+file table, a queue query can identify the open reader by statting its proc FD
+entry without reopening it. An empty queue needs no FD transfer. If records
+are available, the same request obtains the actual reader before reserving
+them; another reader may have got there first. With a shared file table the
+request captures the reader before checking the queue, so concurrent close
+and reuse cannot change its target. Reading records and removing watches use
+an existing transfer channel when available, otherwise a request-scoped
+handoff. Neither leaves a permanent reader alias.
+
 The worker reserves the queue head and removes readiness until the client
 acknowledges its copy. A rejected copy releases the reservation without consuming
 records; successful delivery consumes them before sending confirmation. Appends
@@ -179,13 +208,10 @@ remain possible but cannot coalesce into leased records. No store/SQLite lock is
 held across delivery. A missing acknowledgement consumes possibly delivered
 records rather than duplicating them; the caller reports unconfirmed transport
 failure and must not retry automatically. RPC has a bounded peer deadline for a
-missing client. When actual descriptor capture is available, the task-affine
-adapter uses mapped payloads and register control instead: the worker retains the
-request through an explicit copy acknowledgement. Cancellation before the reply
-is offered restores the records; cancellation afterward retires possible delivery.
-The worker remains the reservation owner, without a guest service socket or a
-lock held across the task-local copy. Kernel descriptor-inspection denial retains
-RPC; it is not bypassed by changing dumpability.
+missing client. The task-affine adapter uses a mapped reply. Its copy
+acknowledgement settles the reservation and releases the caller's frame.
+Cancellation before the reply is offered restores the records; cancellation
+afterward retires possible delivery. The worker holds no lock across the copy.
 
 Protected empty blocking reads wait through native `recvfrom(MSG_PEEK)` on the
 readiness socket, with their original signal mask restored. This does not consume
@@ -242,6 +268,10 @@ See [fixture commands](tests/filesystem-workflows.md#production-watch-checks).
 - Representation promotion can produce native OPEN/CLOSE data notifications from
   internal body synchronization. Its hidden namespace moves are suppressed, but
   this is not complete kernel-equivalent data-event provenance.
+- Avoiding extra data pins is local to the worker with the subscriptions.
+  Independent workers, intermediate directory pins and operations requiring a
+  pin before an effect, such as truncation, can still be observable on kernels
+  that notify on `O_PATH`.
 - A catalogue lease check cannot count an O_PATH-only reference. Shared or
   lower bodies do not identify one view's openers. Those bodies, other
   catalogue types and hosts without usable leases retain logical deletion

@@ -11,6 +11,7 @@ static inline void shroot_launch_usage(FILE *out) {
         "  --network host|none|bridge|routed   --dns IP\n"
         "  --subnet CIDR   --gateway IP   --ip IPv4   --ip6 IPv6\n"
         "  -p, --publish [IP:]HOST_PORT:GUEST_PORT[/tcp|/udp] (bridge only)\n"
+        "  -p, --publish auto  Publish eligible root sockets and DNAT ports on the host (routed only)\n"
         "  --bind HOST GUEST          --bind-ro HOST GUEST  (regular file or directory)\n"
         "  --bind-create HOST GUEST   --bind-ro-create HOST GUEST\n"
         "  --bind-store-ro STORE GUEST\n"

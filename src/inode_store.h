@@ -114,10 +114,11 @@ int md_inode_open_resolved(struct md_inode_store *, int, const char *, int, mode
 int md_inode_prepare_open(struct md_inode_store *, int, const char *, int, mode_t, uint64_t,
         struct md_open_completion *);
 struct md_inode_birth;
+enum md_inode_open_plan { MD_INODE_DATA, MD_INODE_PIN, MD_INODE_SLOT };
 /* Optional birth custody lets a native plan prepare a missing leaf in the same
  * resolved scope as an existing open. NULL retains effect-free decline. */
 int md_inode_plan_open(struct md_inode_store *, int, const char *, int, mode_t, uint64_t,
-        struct md_open_completion *, int native_plan,struct md_inode_birth **);
+        struct md_open_completion *, enum md_inode_open_plan,struct md_inode_birth **);
 /* Unpublished regular-file birth. Retains its worker-local connection. The
  * returned O_PATH pin belongs to the caller; no guest name exists until commit.
  * Commit consumes the owner on success. Failure retains it for discard after

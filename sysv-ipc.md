@@ -128,10 +128,3 @@ independent concurrent connections, retained-directory rename, WAL/rollback
 locking, rollback visibility and symlink rejection.
 Query-plan checks reject full-table scans and temporary sorting in queue
 selection and semaphore bookkeeping lookups.
-
-Application coverage includes stock fakeroot-sysv, Symfony SemaphoreStore,
-PHP SysV message queues and Apache prefork with `Mutex sysvsem default` and two
-listeners. It requires actual cross-process traffic and clean service completion,
-not just initialization. The prepared Ubuntu 24.04 packages are fakeroot 1.33,
-Symfony Lock 6.4.5, PHP 8.3.6 and Apache 2.4.58. Device coverage remains
-NX809J/API 36/Linux 6.12 under actual UID 2000; other kernels require validation.

@@ -172,7 +172,7 @@ int md_reopen_file(int fd,int flags,const struct stat *st,struct md_open_complet
         if (flags&O_NOFOLLOW) return (int)C(fcntl,fd,F_DUPFD_CLOEXEC,3,0,0,0);
     }
     if (S_ISREG(st->st_mode) && (flags&(O_NOFOLLOW|O_PATH))==O_NOFOLLOW)
-        completion->pinned_nofollow=1;
+        completion->nofollow_diff=1;
     return open_pinned(fd,flags,st->st_mode);
 }
 static long interruptible_open(void *context,const char *path,int flags) {

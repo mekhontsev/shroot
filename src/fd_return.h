@@ -16,8 +16,10 @@ struct md_fd_return {
     struct md_fd_delivery delivery;
     struct md_fd_table_observation *observation;
     struct md_fd_origin_update update;
-    enum { MD_FD_RETURN_PENDING, MD_FD_RETURN_QUEUED, MD_FD_RETURN_DIRECT, MD_FD_RETURN_SINGLE } state;
+    enum { MD_FD_RETURN_PENDING, MD_FD_RETURN_QUEUED, MD_FD_RETURN_DIRECT, MD_FD_RETURN_SINGLE,
+        MD_FD_RETURN_HELPER } state;
     int source, endpoint, number, admission, checking, observation_directory, confirmed;
+    unsigned mailbox_plus_one;
     const int *vector;
     unsigned count;
     uint64_t request;
@@ -43,17 +45,18 @@ struct md_fd_return_publication {
  * SCM_RIGHTS delivery can use application control memory directly. */
 int md_fd_return_vector_begin(struct md_fd_return *, struct md_fd_origins *,
         const int *, unsigned, const struct md_fd_return_publication *, struct md_resource_wakeup *);
-/* ADMIT means the table has no channel. Scalars admit one before the receive;
- * vectors publish directly without changing future slot availability. READY means a packet
- * is queued for a single nonblocking task-local receive. */
+/* ADMIT means the table has no channel. Publish directly without consuming
+ * another slot. READY means a packet is queued on an existing channel. */
 int md_fd_return_progress(struct md_fd_return *, struct md_resource_wakeup *);
 /* On ADMIT, select direct ADDFD if the destination needs no receipt. */
 int md_fd_return_try_single(struct md_fd_return *);
-struct md_fd_channel_gate;
-int md_fd_return_install(struct md_fd_return *,const struct md_fd_channel_gate *);
+/* A zero name selects helper publication without any temporary caller FD. */
+int md_fd_return_mailbox(struct md_fd_return *,uint64_t *name);
+int md_fd_return_offer(struct md_fd_return *,pid_t recipient,uint64_t cookie);
 int md_fd_return_observed(struct md_fd_return *, const struct md_fd_channel_observation *);
-/* Cold scalar channel admission consumed the last slot. Retain the same
- * ordered publication across a one-shot transfer, including caller exit. */
+/* Keep the same ordered publication across a helper transfer. Never re-offer
+ * a queued application right. */
+int md_fd_return_slot_available(const struct md_fd_return *);
 int md_fd_return_take_slot(struct md_fd_return *,struct md_fd_order *,struct md_fd_origin_update *);
 /* Scalar result FD, vector success (zero), or errno. Vector native output errors
  * survive even when some rights were installed and their origins published.

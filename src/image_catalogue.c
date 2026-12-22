@@ -125,8 +125,9 @@ int md_catalogue_open(struct md_image_catalogue *c, struct md_inode_store *s, in
             }
         } else if (fd != -ENOENT) return fd;
     }
-    int result=md_inode_plan_open(s,dir,path,flags,mode,resolve,completion,
-        delivery->plan==MD_CATALOGUE_LOCAL || delivery->plan==MD_CATALOGUE_CALLER,delivery->birth);
+    enum md_inode_open_plan plan=delivery->plan==MD_CATALOGUE_SLOT ? MD_INODE_SLOT
+        : delivery->plan==MD_CATALOGUE_LOCAL || delivery->plan==MD_CATALOGUE_CALLER ? MD_INODE_PIN : MD_INODE_DATA;
+    int result=md_inode_plan_open(s,dir,path,flags,mode,resolve,completion,plan,delivery->birth);
     if (result==MD_OPEN_PLAN_DECLINED && delivery->plan==MD_CATALOGUE_LOCAL)
         result=md_inode_prepare_open(s,dir,path,flags,mode,resolve,completion);
     return result;

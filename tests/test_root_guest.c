@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -101,6 +102,19 @@ static void failure(void) {
     assert(chroot("/jail")==-1 && errno==EPERM);
     content("/outside","outside");
 }
+static void native_scalars(int fd) {
+    const unsigned long high=1UL<<32;
+    char name[16],wide_name[16];
+    struct rlimit limit,wide_limit;
+    long flags=syscall(SYS_fcntl,fd,F_GETFL,0UL);
+    assert(flags>=0 && syscall(SYS_fcntl,fd,F_GETFL|high,0UL)==flags);
+    assert(!syscall(SYS_prctl,PR_GET_NAME,name,0UL,0UL,0UL));
+    assert(!syscall(SYS_prctl,PR_GET_NAME|high,wide_name,0UL,0UL,0UL));
+    assert(!strcmp(name,wide_name));
+    assert(!syscall(SYS_prlimit64,0UL,RLIMIT_STACK,NULL,&limit));
+    assert(!syscall(SYS_prlimit64,high,RLIMIT_STACK,NULL,&wide_limit));
+    assert(limit.rlim_cur==wide_limit.rlim_cur && limit.rlim_max==wide_limit.rlim_max);
+}
 static void proc_root(int protected) {
     int root=open("/",O_PATH|O_DIRECTORY); assert(root>=0);
     struct stat before,after;
@@ -122,6 +136,7 @@ static void proc_root(int protected) {
     assert(before.st_dev==after.st_dev && before.st_ino==after.st_ino);
     int status=open("/self/status",O_RDONLY); assert(status>=0);
     char bytes[256]={0}; assert(read(status,bytes,sizeof(bytes)-1)>0);
+    native_scalars(status);
     assert(strstr(bytes,"Name:") && strstr(bytes,"Pid:")); close(status);
     absent("/outside");
     assert(!fchdir(root)); content("outside","outside");

@@ -7,7 +7,7 @@ from pathlib import Path
 from benchmark_cpu import observe_suite_cpu
 from test_cooperative_libc import native_libc_abi, native_libc_launch
 from test_oci_services import Suite
-from test_svc_patch import records
+from fixture_executor import fixture_records as records
 from audit_svc_payload import audit
 
 

@@ -13,7 +13,7 @@ struct md_catalogue_source {
 struct md_catalogue_delivery {
     struct md_open_completion *completion;
     struct md_inode_birth **birth;
-    enum { MD_CATALOGUE_DIRECT, MD_CATALOGUE_LOCAL, MD_CATALOGUE_CALLER, MD_CATALOGUE_IMAGE } plan;
+    enum { MD_CATALOGUE_DIRECT, MD_CATALOGUE_LOCAL, MD_CATALOGUE_CALLER, MD_CATALOGUE_IMAGE, MD_CATALOGUE_SLOT } plan;
     int controls;
     /* A selected image borrows metadata, never the application's data FD.
      * A controlled result must go to the IO owner, not to the application. */

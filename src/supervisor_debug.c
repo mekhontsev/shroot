@@ -327,7 +327,7 @@ void debugger_wait_wake(pid_t pid) {
 
 int debugger_wait_admit(pid_t pid) {
     struct thread *t=find_thread(pid);
-    return t && (!entry_pending(t) || !checkpoint_restricted(pid));
+    return t && (!entry_pending(t) || !task_checkpoint_restricted(t));
 }
 
 static void debugger_wait_result(struct thread *t,long result) {

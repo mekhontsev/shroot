@@ -54,13 +54,24 @@ descriptors, reopened aliases and another process's descriptor table, including
 a freshly mounted PID-scoped proc. Typed descriptor placement remains separate
 from the anonymous carrier and retains namespace IO and ioctl semantics.
 
+`test_resources.py BUILD --case descriptor-metadata` checks descriptor flags,
+independent dup slots and object identity across exec, anonymous-pipe ownership
+and permissions, O_PATH metadata, SCM_RIGHTS and final-endpoint closure.
+The same C assertions run in a prepared store through
+`test_descriptor_metadata.py BUILD STORE`, with host or routed networking,
+mapped users and transfer between independent launches. Descriptor counts
+exclude the one-time setup of the reusable typed-FD channel; repeated pipe
+creation and failed publication must leave the count unchanged. The nested
+resources fixture runs the core assertions across Base/Lazy layer combinations.
+
 The device-node checks require `/dev/full` semantics for the canonical path and
 guest-created aliases, independently of host device permissions: paged zero
 reads, ENOSPC writes, seeks, native readiness, metadata, descriptor transfer and
 nodev policy. `test_setid.py BUILD STORE` additionally closes stdin, stdout,
 stderr and all three before secure exec, including descriptor-based exec.
-The probe reports through a separate inherited pipe and checks libc's standard
-descriptor repair without relaxing credentials or `AT_SECURE`.
+The C probe checks libc's standard descriptor repair, credentials and
+`AT_SECURE` in the executed image. Its parent checks the exit status without
+relying on a working standard descriptor in the child.
 
 The same mount-namespace suite's `user-limits` case checks live
 `max_user_namespaces` control files in initial and freshly mounted proc views:
@@ -439,8 +450,8 @@ two observations. This is bounded storage and two event-bound observations, not
 periodic polling, a retained copy of the file table or additional data OFDs.
 The ordinary receipt path acquires no observation directory.
 
-`--case fd-observation` exercises this production publication owner under UID
-2000 with task-local private-table capture, protected/unprotected receivers,
+`--case fd-observation` exercises this publication owner under the selected
+executor with task-local private-table capture, protected/unprotected receivers,
 separate/shared tables and both CLOEXEC modes. Cases include full 253-FD output,
 unwritable control/message headers, partially writable FD words, zero control
 space, zero/three free slots, peek, no receive and SIGKILL before/after receive.
@@ -466,13 +477,24 @@ origin scratch. CLOEXEC policy comes from the captured receive request, not a
 later mutable output frame. Ordinary FD creators need no extra ordering solely
 to predict the numbers of a received vector.
 
-The same case runs 12 checks of the production helper, including protected
+The same case checks the production helper, including protected
 callers, full caller tables, repeated capture, rejected open, fatal helper
 filters and cancellation during channel admission or after export. Completion
 returns the stack lease once, installs no caller FD and leaves pipe EOF and
 descriptor counts unchanged. Caller-supplied directory paths/flags are rejected.
+For result publication the fixture checks single-right delivery with and
+without a spare slot, exact vector truncation, duplicate denial, and detach
+after duplication or after the kernel receipt. Delayed interrupts stop
+both pending closes during cancellation. A surviving table observer
+checks the actual slots, CLOEXEC and file identity. The nested cold-open case
+also checks that a second thread can leave its O_PATH result to the opener's
+peer without consuming a transport slot.
+The `component_task_helper_reap` cases hold the parent's return until the
+helper is reaped, for both direct and borrowed launches. The old TID must
+then be free for unrelated events and notifications while the original result
+still reaches the parent exactly once.
 
-Its source-export matrix adds 24 cases: ordinary/protected callers, 1/254 rights,
+Source-export checks cover ordinary/protected callers, 1/254 rights,
 repeated capture, full caller tables, unavailable helper slots, invalid inputs,
 clone/send filter rejection, fatal filters and cancellation before or during
 either export packet. A real CLONE_FILES sibling replaces a source with a new
@@ -751,13 +773,18 @@ does not establish general application FD-transfer support.
 
 ## Proc Custody
 
-`test_proc_inspection.py` runs inside an installed Linux environment under either
-executor. It checks live child metadata, status and descriptor names for files,
-devices, pipes, FIFOs and sockets with real dumpable=0/1. `--busy` overlaps parent
-inspection with the child's own proc capture and file operations; both must
-complete without changing dumpability or descriptor identity.
+`test_proc_inspection.py BUILD STORE` stages the C guest fixture in an installed
+Linux environment under either executor. It checks live child metadata, status
+and descriptor names for files, devices, pipes, FIFOs and sockets with real
+dumpable=0/1. The fixture overlaps parent inspection with the child's own proc
+capture and file operations, and separately parks the child in FIFO open until
+the observer admits its peer. Both must complete without changing dumpability
+or descriptor identity.
 
-`--case proc-custody` checks snapshots and umask queries with CLONE_FILES callers
+`--case proc-custody` runs the [mounted proc policy fixture](tests/namespaces.md#init-and-proc-visibility)
+in Base and Lazy. Inherited task directories are checked before and after the
+first page has been read. Only an authorized reader advances the shared cursor.
+It also checks snapshots and umask queries with CLONE_FILES callers
 killed by filters at the former task-local write/read points. Ordinary and
 nondumpable callers leave the peer's exact FD set unchanged. Large-argv checks
 cover chunking, rejected copying, O_PATH, CLOEXEC, read-only data, native seek and

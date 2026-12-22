@@ -8,6 +8,7 @@
 #include <linux/magic.h>
 #include <linux/netlink.h>
 #include <linux/openat2.h>
+#include <linux/seccomp.h>
 #include "task_lifetime.h"
 #include "path_number.h"
 #include <pthread.h>
@@ -297,13 +298,13 @@ int md_domain_socket_error(int family, int protocol) {
      * Report protocol absence, never successful logging or a translated denial. */
     return family == AF_NETLINK && protocol == NETLINK_AUDIT ? -EPROTONOSUPPORT : 0;
 }
-int md_domain_native_call(long nr, const unsigned long a[6]) {
-#define FD_ARGUMENT(name, index, value) if (nr == SYS_##name && (unsigned)a[index] == (unsigned)(value)) return 1;
-    MD_DOMAIN_FD_ARGUMENTS(FD_ARGUMENT)
-#undef FD_ARGUMENT
-#define ARGUMENT(name, index, value) if (nr == SYS_##name && a[index] == (unsigned long)(value)) return 1;
-    MD_DOMAIN_KERNEL_ARGUMENTS(ARGUMENT)
-#undef ARGUMENT
+int md_domain_native_call(const struct seccomp_data *call) {
+    int nr=call->nr;
+#define INT_ARGUMENT(name, index, value) \
+    if (nr==SYS_##name && (uint32_t)call->args[index]==(uint32_t)(value)) return 1;
+    MD_DOMAIN_FD_ARGUMENTS(INT_ARGUMENT)
+    MD_DOMAIN_KERNEL_INT_ARGUMENTS(INT_ARGUMENT)
+#undef INT_ARGUMENT
     switch (nr) {
 #define NATIVE_CASE(name) case SYS_##name:
     MD_GATE_TRANSPORT_CALLS(NATIVE_CASE)
@@ -320,9 +321,9 @@ int md_domain_native_call(long nr, const unsigned long a[6]) {
     case SYS_getsockname: case SYS_getpeername:
     case SYS_recvfrom: case SYS_sendmmsg:
     case SYS_seccomp: case SYS_getresuid: case SYS_getresgid: return 1;
-    case SYS_sendto: return !a[4];
+    case SYS_sendto: return !call->args[4];
     case SYS_prctl: {
-        int op=(int)a[0];
+        int op=(int)call->args[0];
         return op==PR_SET_DUMPABLE || op==PR_GET_DUMPABLE || op==PR_SET_SECCOMP
             || op==PR_SET_NO_NEW_PRIVS || op==PR_GET_NO_NEW_PRIVS || op==PR_GET_SECCOMP;
     }

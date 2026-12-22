@@ -48,8 +48,13 @@ struct md_task_helper_request {
     int flags;
     /* PUBLISH only: the caller holds the destination table turn until
      * completion. A scalar retains its OFD, a vector borrows its ordered
-     * sources through completion. Neither reserves a slot during delivery. */
+     * sources through completion. Neither leaves a transport slot behind.
+     * A single right can use a spare slot for its receiver; a vector must
+     * retain its entire deliverable prefix. */
     int publication_fd;
+    /* Known soft FD ceiling at admission. This is a strategy hint only;
+     * the kernel still selects every number. Zero prefers last-slot delivery. */
+    uint64_t publication_limit;
     struct md_task_publication *publication;
     int capture_metadata;
     /* A private O_PATH operand needs the selected dentry and mount, not the

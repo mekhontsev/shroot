@@ -42,7 +42,6 @@ static void *buffer(size_t size, void *local, size_t capacity) {
     return p < 0 ? NULL : (void *)p;
 }
 static void release(void *p, void *local, size_t size) { if (p && p != local) RAW2(munmap,p,size); }
-extern long md_guest_buffer_control(unsigned, unsigned long, unsigned long);
 long md_socket_capture_inputs(long state, struct md_fd_capture_frame *f, const int *numbers, unsigned count) {
     static const struct md_descriptor_capture_protocol p={MD_FS_BUFFER_IPC_ADMIT,MD_FS_BUFFER_IPC_CAPTURE_READY,
         MD_FS_BUFFER_IPC_CAPTURE_SENT,MD_FS_BUFFER_IPC_CAPTURE_OBSERVED,MD_IPC_TASK_IO,NULL};

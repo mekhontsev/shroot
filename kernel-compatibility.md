@@ -473,6 +473,19 @@ over an authenticated Unix socket. Only an unsupported command on the
 bootstrap's first buffer transfer (`EINVAL`, `ENOTTY` or `ENOSYS`) selects
 this transport. That transfer has a live source and no replacement target.
 The receipt determines the actual FD, not the listener's former number.
+Returning a file without an established channel does not reserve a guest
+descriptor for future transfers. This also applies to O_PATH results that
+cannot use ADDFD on newer kernels.
+For a cold scalar return in an exclusive table, a Unix datagram transfers
+only a temporary seqpacket endpoint. SCM_CREDENTIALS, SO_PEERCRED and
+SO_COOKIE identify its sender and endpoint before the result is queued.
+The mailbox ends with the request. Shared tables and receivers without room
+for three temporary sockets use the publication helper instead. For one
+right it uses F_DUPFD_CLOEXEC to move its receive socket out of the lowest
+free slot. A receiver already at the soft ceiling goes straight to the
+two-packet last-slot transfer. If a duplicate returns EMFILE it selects
+the same transfer; other errors propagate. A multi-right vector never loses
+a slot to this optimization.
 Only explicit replacement targets a fixed slot. For a cold input channel
 with room for just one endpoint, the receiver connects to a supervisor
 listener instead of allocating an additional accepted socket. Peer identity,
@@ -1178,8 +1191,9 @@ cover ordinary/protected tasks, PID namespaces and debugger ownership.
 For projected `/proc/PID/fdinfo/N`, `proc_fdinfo.c` uses the inode in the
 kernel record when present. On hosts needing ordered descriptor flags,
 the same table turn projects a confirmed close-on-exec bit into the
-kernel flags. A regular file opened through a pin can additionally retain
-the caller's `O_NOFOLLOW` bit. Mutable flags still come from the live OFD.
+kernel flags. Regular-file origins project the caller's `O_NOFOLLOW` bit
+whether a private pin consumed it or a guarded data open supplied it.
+Mutable flags still come from the live OFD.
 For managed proc files only the slot's close-on-exec bit comes from the
 carrier. The exact live proc description supplies its own position, flags,
 mount and inode; a second open of the same name is not that description.
@@ -1369,8 +1383,9 @@ O_PATH capture can retain the stopped private helper's object through
 back to SCM_RIGHTS; nofollow and stateful descriptions retain exact transfer.
 `--case fd-observation` checks regular/directory/nofollow objects, protected
 callers, filters, full tables, cancellation, name replacement and `/dev/full`
-custody. `test_device_bind.py` checks device binding separately from the native
-data-access denial. No post-5.4 primitive or privilege change is required.
+custody. `test_device_bind.py` checks guest device binding independently of
+that native probe. Guest mount IDs come from the retained attachment, not
+the host carrier. No post-5.4 primitive or privilege change is required.
 This is an alternative observation fixture, not the guest annotated-return path.
 Production annotated return uses the existing mapped kernel receipt and
 SCM_RIGHTS, including O_PATH, without proc-table capture or ADDFD_SETFD. Filtered
@@ -1594,9 +1609,10 @@ pointers; variable-length replies copy only the requested prefix. Metadata-only
 queries do not transfer instructions. This uses the pre-5.15 program-info ABI,
 not host JIT or BTF support.
 Unsupported commands/features fail explicitly rather than falling through to
-Android. `test_cgroup_bpf.py` covers program/attachment lifetime, protected exec,
+the host. The `guest_cgroup_bpf` CTest and `test_cgroup_bpf.py` store runner use
+the same native fixture for program/attachment lifetime, protected exec,
 SCM_RIGHTS, readonly policy, failed FD publication, invalid attributes and exact
-warmed descriptor cleanup under UID 2000, plus map capacity/flags, key iteration,
+warmed descriptor cleanup, plus map capacity/flags, key iteration,
 bad-pointer returns, shared descriptor identity, program-held map lifetime and
 two-stage instruction queries with short buffers, short ABI and invalid pointers.
 
@@ -1804,10 +1820,15 @@ do not establish a single suite pass. Neither VM execution nor a profile
 qualifies Android firmware on the corresponding kernel or guest execution through an
 API 34 APK.
 
-In ARM64 ext4 controls, 5.15.30 reports `IN_OPEN` and `IN_CLOSE_NOWRITE`
-when pinning a directory or reopening a file through `/proc/self/fd` with
-`O_PATH`. The same operations on 5.10.223 and Ubuntu 5.15.225 produce no
-such events. The [native name checks](tests/filesystem-workflows.md#native-names-and-publication)
+On ARM64 ext4, a temporary regular-file `O_PATH` pin can emit `IN_OPEN`
+and `IN_CLOSE_NOWRITE` on 5.4.0-216. In separate controls 5.15.30 also
+reports these events when pinning a directory or reopening a file through
+`/proc/self/fd` with `O_PATH`. The same operations on 5.10.223 and Ubuntu
+5.15.225 produce no such events.
+[Watch registration](watches.md#namespace-events) uses the resolved
+logical inode without a temporary pin. A private probe selects the regular-file
+open path when local subscribers request these events. The
+[native name checks](tests/filesystem-workflows.md#native-names-and-publication)
 on 5.15.30 show extra directory events during intermediate lookups and an
 extra close after successful creation. A pass on a different 5.15 build
 does not cover this limitation. Masking newer operations does not reproduce

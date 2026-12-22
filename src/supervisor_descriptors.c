@@ -137,6 +137,7 @@ int fd_publish_slot(struct thread *t,const struct user_pt_regs *regs,int source,
     if (!error) error=md_buffers_take(md_memory_buffers(t->memory),&scratch);
     if (!error) {
         struct md_task_helper_request request={.kind=MD_TASK_HELPER_PUBLISH,
+            .publication_limit=md_process_native_nofile(t->resources.process),
             .publication_fd=source,.flags=flags&O_CLOEXEC};
         error=md_task_helper_begin(helpers,t->pid,t->tgid,regs,&abi,
             t->memory,&scratch,&request,callback,context);
@@ -343,7 +344,8 @@ void fd_discard(struct thread *t) {
     md_process_member_release(t->process_op.reservation); t->process_op.reservation=NULL;
     retry_clear(t,RETRY_FD);
     fork_image_discard(t);
-    if (t->descriptors.job==MD_FD_PAIR_BEGIN) pair_discard(&t->descriptors.pair);
+    if (t->descriptors.job==MD_FD_PAIR_BEGIN || t->descriptors.pair.identity)
+        pair_discard(&t->descriptors.pair);
     md_pid_identity_release(t->process_op.pid_reservation); t->process_op.pid_reservation=NULL;
     md_mount_copy_cancel(&t->descriptors.mount_copy);
     if (t->descriptors.task) {
@@ -497,7 +499,7 @@ static int pair_order(struct thread *t) {
         if (error==-EAGAIN) { retry_buffer_slot(t,RETRY_FD,pool,MD_BUFFER_ORDINARY); return 0; }
         if (error) return error;
         *pair_frame(pair)=(struct md_pair_receipt){.ends={-1,-1},
-            .capture_cookies=t->execution.request.nr==SYS_socketpair && checkpoint_restricted(t->pid)};
+            .capture_cookies=t->execution.request.nr==SYS_socketpair && task_checkpoint_restricted(t)};
         uintptr_t peer=md_memory_buffer_address(t->memory,&pair->buffer);
         if (!peer) return -EINVAL;
         t->descriptors.request.args[0]=peer;
@@ -505,13 +507,12 @@ static int pair_order(struct thread *t) {
     return md_fd_order_begin(t->resources.files,&t->descriptors.order,fd_wakeup);
 }
 
-static int pair_register(struct thread *t,const struct md_pair_receipt *frame,uint64_t cookies[2]) {
-    if (t->execution.request.nr!=SYS_socketpair || !t->endpoint[0]) return -EINVAL;
-    if (!cookies[0] && !cookies[1] && frame->capture_cookies) {
-        /* Only the held table turn makes a lookup by number authoritative.
-         * No worker has been submitted if we need the caller's help. */
+static int pair_register(struct thread *t,const int *ends,uint64_t cookies[2]) {
+    if (ends) {
+        /* Either a shared-table turn or its stopped sole owner holds these
+         * slots. No worker has been submitted if local cookies are needed. */
         for (unsigned i=0;i<2;++i) {
-            int fd=fd_copy_ordered(t,&t->descriptors.order,frame->ends[i]);
+            int fd=fd_copy_ordered(t,&t->descriptors.order,ends[i]);
             if (fd<0) return md_task_descriptor_needs_export(fd) || fd==-EMFILE || fd==-ENFILE
                 ? MD_PAIR_NEED_COOKIES : fd;
             int error=md_ipc_socket_cookie(fd,cookies+i);
@@ -520,6 +521,21 @@ static int pair_register(struct thread *t,const struct md_pair_receipt *frame,ui
         }
     }
     return md_fs_buffer_pair_begin(buffer_service,t->pid,t->resources.fs,cookies,&t->descriptors.pair.identity);
+}
+
+static int pair_ready(const struct thread *t,const struct md_pair_receipt *frame,unsigned operation,uint64_t id) {
+    if (t->phase!=DISPATCHING || t->descriptors.pair.identity) return 0;
+    if (operation==MD_FD_PAIR_ABORT) {
+        if (id || !frame) return 0;
+    } else if (operation!=MD_FD_PAIR_IDENTITY || (id!=MD_PAIR_CAPTURE && id!=MD_PAIR_COOKIES)
+            || t->execution.request.nr!=SYS_socketpair || (int)t->execution.request.args[0]!=AF_UNIX
+            || !t->endpoint[0]) return 0;
+    if (!frame) return md_fd_origins_sole_owner(t->resources.files);
+    return t->descriptors.job==MD_FD_PAIR_BEGIN
+        && md_fd_order_state(&t->descriptors.order)==MD_RESOURCE_ORDER_RUNNING
+        && atomic_load_explicit(&frame->create.state,memory_order_acquire)==MD_NATIVE_DONE
+        && !frame->create.result && md_fd_numbers_distinct(frame->ends,2)
+        && !atomic_load_explicit(&frame->delivered,memory_order_acquire);
 }
 
 static int pair_prepare(struct thread *t) {
@@ -804,6 +820,9 @@ static void fd_native_start(struct thread *t) {
         fd_discard(t); fd_return(t,r,error); return;
     }
     if (md_clone_call(call->nr)) {
+        /* A child may outlive its creator without a collected birth stop.
+         * Preserve the creator's final registers before entering clone. */
+        task_require_exit(t);
         /* Snapshot before kernel clone. Concurrent TSYNC may reach the parent
          * after the child copied its filters; a later metadata snapshot would
          * incorrectly claim that the child inherited that new selector. */
@@ -1000,11 +1019,7 @@ void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user
     CHECK(!t->descriptors.order.table && !t->descriptors.running);
     t->descriptors.job=0;
     t->descriptors.capture=operation==MD_INTERCEPT_CAPTURE;
-    if (t->descriptors.capture && !t->terminal_observation) {
-        /* Retain terminal registers independently of a guest debugger. Enable
-         * once per task lifetime, not around each native descriptor operation. */
-        t->terminal_observation=1; t->trace_options_dirty=1;
-    }
+    if (t->descriptors.capture) task_require_exit(t);
     t->descriptors.cwd=operation==MD_INTERCEPT_CWD || (t->descriptors.capture && (int)call->args[4]==AT_FDCWD);
     descriptor_retain(t,call,r);
     if (image_order_required(t,nr) && !t->memory_op.order.queue) {
@@ -1321,14 +1336,13 @@ void fd_control(struct thread *t,const struct supervisor_control_request *contro
     } else if (operation==MD_FD_PAIR_IDENTITY || operation==MD_FD_PAIR_ABORT) {
         struct supervisor_pair *pair=&t->descriptors.pair;
         struct md_pair_receipt *frame=pair->buffer.pool ? pair_frame(pair) : NULL;
-        if (id || !frame || t->descriptors.job!=MD_FD_PAIR_BEGIN || pair->identity
-                || md_fd_order_state(&t->descriptors.order)!=MD_RESOURCE_ORDER_RUNNING
-                || atomic_load_explicit(&frame->create.state,memory_order_acquire)!=MD_NATIVE_DONE
-                || frame->create.result || !md_fd_numbers_distinct(frame->ends,2)
-                || atomic_load_explicit(&frame->delivered,memory_order_acquire)) result=-EINVAL;
+        if (!pair_ready(t,frame,operation,id)) result=-EINVAL;
         else if (operation==MD_FD_PAIR_IDENTITY) {
             if (r) t->descriptors.registers=*r;
-            result=pair_register(t,frame,(uint64_t[2]){control->args[1],control->args[2]});
+            int ends[2]={(int)control->args[1],(int)control->args[2]};
+            const int *capture=id==MD_PAIR_CAPTURE ? (frame ? frame->ends : ends) : NULL;
+            result=capture && !md_fd_numbers_distinct(capture,2) ? -EINVAL :
+                pair_register(t,capture,(uint64_t[2]){control->args[1],control->args[2]});
             if (!result) return;
         } else {
             if (r) t->descriptors.registers=*r;
@@ -1912,7 +1926,7 @@ static void pidfd_result(struct thread *t,struct md_pid_identity *identity,pid_t
     /* A pidfd's flag contract precedes target liveness and ptrace admission. */
     if (!error && joining) error=md_resources_setns_process_flags((unsigned)t->execution.request.args[1]);
     if (!error && copying && (unsigned)t->execution.request.args[2]) error=-EINVAL;
-    if (!error && copying && !native) error=-EBADF;
+    if (!error && !joining && !namespace && !native) error=-EBADF;
     if (!error && (native<0 || (identity && (!target
             || (target->resources.pid_group!=identity && target->resources.pid!=identity))))) error=-ESRCH;
     if (!error && target && !target->born) error=-ESRCH;
@@ -2118,6 +2132,10 @@ int descriptors_native_exit(struct thread *t) {
     if (t->descriptors.running && !t->entry.effect) {
         long result;
         if (!stopped_result(t,&result)) return 1;
+        /* A successful birth normally consumes this reservation before the
+         * syscall exit. Group death can replace that stop while x0 still
+         * holds the child PID. Only the terminal owner may publish it then. */
+        if (result>0 && t->process_op.reservation && tracee_stop_displaced(t)) return 1;
         long nr=t->descriptors.task ? t->descriptors.call.nr : t->descriptors.mutation.nr;
         fd_finish(t,result);
         if (t->descriptors.copied) { fd_copy_begin(t,MD_TASK_CALL_EXIT); return 1; }

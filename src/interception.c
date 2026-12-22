@@ -67,7 +67,7 @@ static long md_guest_open_proc_fds(int directory, unsigned long flags) {
 static long md_guest_receive_open(unsigned flags) {
     long address=md_adapter_buffer_take();
     if (address<0) return address;
-    long result=md_adapter_receive_fd((void *)address,flags,MD_FS_BUFFER_RIGHTS_BEGIN);
+    long result=md_adapter_receive_fd((void *)address,flags);
     md_adapter_buffer_release();
     return result;
 }
@@ -86,7 +86,9 @@ extern char md_guest_anchor_return[];
 extern char md_guest_task_call[], md_guest_task_return[];
 extern char md_guest_task_abort[], md_guest_task_abort_return[];
 extern char md_guest_task_collect[];
-extern char md_fd_inbox_closed[];
+#define INBOX(name) extern char md_fd_inbox_##name##_return[];
+MD_INBOX_SITES(INBOX)
+#undef INBOX
 extern char md_guest_compare_exchange[];
 extern char md_guest_buffer_admitted[];
 extern char __executable_start[],_etext[];
@@ -116,7 +118,9 @@ static struct md_interception_abi abi = {
     .task_collect=(uintptr_t)md_guest_task_collect,
     .task_inbox=(uintptr_t)md_private_fd_receive,
     .task_clear=(uintptr_t)md_close_fd_mask,
-    .inbox_closed=(uintptr_t)md_fd_inbox_closed,
+#define INBOX(name) .inbox_##name=(uintptr_t)md_fd_inbox_##name##_return,
+    MD_INBOX_SITES(INBOX)
+#undef INBOX
     .buffer_admit=(uintptr_t)md_guest_buffer_admitted,
     .buffer_result=(uintptr_t)md_guest_buffer_result,
     .buffer_enter=(uintptr_t)md_guest_buffer_admit,

@@ -31,7 +31,7 @@ long md_network_open(const unsigned long *a) {
     long memory=md_adapter_buffer_take(); if (memory<0) return memory;
     struct md_fs_buffer_frame *frame=(void *)memory;
     long result=md_guest_buffer_control(MD_BUFFER_NETWORK_OPEN,0,0);
-    if (!result) result=md_adapter_receive_fd(frame,a[1]&SOCK_CLOEXEC,MD_FS_BUFFER_RIGHTS_BEGIN);
+    if (!result) result=md_adapter_receive_fd(frame,a[1]&SOCK_CLOEXEC);
     md_adapter_buffer_release();
     return result;
 }
@@ -168,7 +168,7 @@ long md_network_data_call(long nr,const unsigned long *a,int local_option) {
     if (!result && (nr==SYS_accept || nr==SYS_accept4)) {
         struct md_fs_buffer_frame *delivery=(void *)address;
         delivery->transfer=MD_FS_BUFFER_RIGHTS;
-        result=md_adapter_receive_fd(delivery,nr==SYS_accept4 ? a[3]&SOCK_CLOEXEC : 0,MD_FS_BUFFER_RIGHTS_BEGIN);
+        result=md_adapter_receive_fd(delivery,nr==SYS_accept4 ? a[3]&SOCK_CLOEXEC : 0);
         md_adapter_buffer_release();
         return result;
     }

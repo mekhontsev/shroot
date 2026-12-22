@@ -695,16 +695,18 @@ static void inode_execute(struct md_filesystem *fs,
         break;
     case MD_FS_WATCH_REMOVE: r = md_inode_watch_remove(s, first, (int)q->flags); break;
     case MD_FS_WATCH_CONTAINS:
-        out->position = md_inode_watch_contains(s, first); r = 0; break;
     case MD_FS_WATCH_BYTES:
-        r = (int)md_inode_watch_bytes(s, first);
-        if (r >= 0) { out->position = r; r = 0; }
+        r=md_inode_watch_query(s,first,q->watch_stat,q->operation==MD_FS_WATCH_CONTAINS
+            ? MD_WATCH_INSTANCE : q->flags&MD_FS_WATCH_PROBE ? MD_WATCH_READABLE : MD_WATCH_BYTES,&out->position);
+        if (r>=0) r=!r && q->operation==MD_FS_WATCH_BYTES ? MD_FS_HOST_FD : 0;
         break;
     case MD_FS_WATCH_READ:
-        r = output && output->reserve_watch
-            ? (int)md_inode_watch_reserve(s, first, data, q->capacity < capacity ? q->capacity : capacity)
-            : (int)md_inode_watch_read(s, first, data, q->capacity < capacity ? q->capacity : capacity,
-                output ? output->deliver : NULL, output ? output->context : NULL);
+        if (capacity>q->capacity) capacity=q->capacity;
+        if (output && output->reserve_watch) {
+            r=(int)md_inode_watch_reserve(s,first,data,capacity);
+            if (!r) r=MD_FS_HOST_FD;
+        } else r=(int)md_inode_watch_read(s,first,data,capacity,
+            output ? output->deliver : NULL,output ? output->context : NULL);
         if (r >= 0) { out->size = (size_t)r; r = 0; }
         break;
     case MD_FS_OPEN_IMAGE: {
@@ -740,7 +742,11 @@ static void inode_execute(struct md_filesystem *fs,
          * Do not speculate on creation: its publication belongs to the actual
          * opener. Special endpoints decline before effects and retain their
          * deferred FIFO/device completion path. */
-        if (delivery.plan==MD_CATALOGUE_CALLER) delivery.birth=output->birth;
+        if (s->pin_observers && output && output->origin && output->slot_origin && fs->mounts
+                && !(q->flags&(O_PATH|O_TRUNC|O_DIRECTORY)) && delivery.plan!=MD_CATALOGUE_IMAGE) {
+            if (delivery.plan==MD_CATALOGUE_CALLER) { r=MD_OPEN_PLAN_DECLINED; break; }
+            delivery.plan=MD_CATALOGUE_SLOT;
+        } else if (delivery.plan==MD_CATALOGUE_CALLER) delivery.birth=output->birth;
         else if (delivery.plan==MD_CATALOGUE_DIRECT && output && output->origin
                 && !(q->flags&O_CREAT) && md_open_native_plan(q->flags,0))
             delivery.plan=MD_CATALOGUE_LOCAL;

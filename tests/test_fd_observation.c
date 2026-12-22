@@ -6,7 +6,7 @@
 #include "fs_mount_internal.h"
 #include "test_fd_capacity.h"
 #include "test_fd_set.h"
-#include "test_one_fd.h"
+#include "test_fd_rights.h"
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>

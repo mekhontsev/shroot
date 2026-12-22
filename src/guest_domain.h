@@ -32,7 +32,8 @@
     X(getrusage) X(getrlimit) X(gettimeofday)
 #define MD_DOMAIN_KERNEL_CALLS(X) \
     MD_DOMAIN_WAIT_CALLS(X) MD_DOMAIN_EXECUTION_CALLS(X) MD_DOMAIN_KERNEL_CONTROL_CALLS(X)
-#define MD_DOMAIN_KERNEL_ARGUMENTS(X) \
+/* Each selector names an int argument in the native kernel ABI. */
+#define MD_DOMAIN_KERNEL_INT_ARGUMENTS(X) \
     X(fcntl, 1, F_GETFD) X(fcntl, 1, F_GETFL) X(fcntl, 1, F_SETFL) \
     X(fcntl, 1, F_SETLK) X(fcntl, 1, F_SETLKW) \
     X(fcntl, 1, F_OFD_SETLK) X(fcntl, 1, F_OFD_SETLKW) \
@@ -85,7 +86,8 @@ int md_domain_chdir_root(struct md_guest_domain *);
 int md_domain_path_error(const struct md_guest_domain *);
 /* Unsupported guest interfaces fail before entering an unrelated host service. */
 int md_domain_socket_error(int family, int protocol);
-int md_domain_native_call(long nr, const unsigned long args[6]);
+struct seccomp_data;
+int md_domain_native_call(const struct seccomp_data *);
 /* Application ancillary calls retain custody under a restricted filesystem. */
 int md_domain_ipc_call(long nr);
 /* Resolve beneath the retained resource. Proc self uses the requesting task's

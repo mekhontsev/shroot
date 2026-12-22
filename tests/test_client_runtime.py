@@ -210,6 +210,11 @@ def main():
                                       "--env", "SHROOT_MACHINE_ENTRY=" + entry,
                                       "--", "/bin/client-guest", "limits"], check=True, timeout=wall(60),
                                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (128, 4096)))
+                published = subprocess.run(cli + ["exec", str(instance), "--network", "routed",
+                                                "--publish", "auto", "--env", "SHROOT_MACHINE_ENTRY=" + entry,
+                                                "--", "/bin/client-guest", "exit42"],
+                                           timeout=wall(30))
+                assert published.returncode == 42
                 assert resource.getrlimit(resource.RLIMIT_NOFILE) == limits
         if args.case in (None, 'filter_budget'):
             for entry in ('0', '1'):

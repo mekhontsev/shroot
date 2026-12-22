@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
 #include "inode_schema.h"
+#include "fs_operation.h"
 #include "fixtures/storage/format17.h"
 #include <assert.h>
 #include <errno.h>
@@ -22,6 +23,8 @@ static const char *const upgrades[]={
     "ALTER TABLE future_metadata ADD COLUMN generation INTEGER NOT NULL DEFAULT 2;"
     "SELECT schema_fault();"
 };
+static const char *const frozen[]={format17_revision1,format17_revision2,format17_revision3,
+    format17_revision4,format17_revision5,format17_revision6};
 static const char *future_steps[32];
 static struct mdi_schema_plan future;
 static const struct mdi_schema_plan *selected;
@@ -135,12 +138,7 @@ static void historical(const char *path,int revision,struct stat *file) {
     char database[PATH_MAX]; assert(snprintf(database,sizeof(database),"%s/namespace.db",path)<(int)sizeof(database));
     sqlite3 *db=NULL; assert(sqlite3_open(database,&db)==SQLITE_OK);
     assert(sqlite3_exec(db,"PRAGMA journal_mode=WAL; BEGIN",NULL,NULL,NULL)==SQLITE_OK);
-    assert(sqlite3_exec(db,format17_revision1,NULL,NULL,NULL)==SQLITE_OK);
-    if (revision>=2) assert(sqlite3_exec(db,format17_revision2,NULL,NULL,NULL)==SQLITE_OK);
-    if (revision>=3) assert(sqlite3_exec(db,format17_revision3,NULL,NULL,NULL)==SQLITE_OK);
-    if (revision>=4) assert(sqlite3_exec(db,format17_revision4,NULL,NULL,NULL)==SQLITE_OK);
-    if (revision>=5) assert(sqlite3_exec(db,format17_revision5,NULL,NULL,NULL)==SQLITE_OK);
-    if (revision>=6) assert(sqlite3_exec(db,format17_revision6,NULL,NULL,NULL)==SQLITE_OK);
+    assert(sqlite3_exec(db,frozen[0],NULL,NULL,NULL)==SQLITE_OK);
     sqlite3_stmt *q=NULL;
     assert(sqlite3_prepare_v2(db,"INSERT INTO objects(object,kind,device,inode,parent,backing,logical_inode,logical_device,scope,mode) "
         "VALUES(?1,?2,?3,?4,?5,?1,?4,?3,?6,?7)",-1,&q,NULL)==SQLITE_OK);
@@ -159,8 +157,30 @@ static void historical(const char *path,int revision,struct stat *file) {
     assert(sqlite3_finalize(q)==SQLITE_OK);
     assert(sqlite3_exec(db,"INSERT INTO inode_views(scope,kind) VALUES('00000000000000000000000000000000',0);"
         "INSERT INTO names(parent,name,object) VALUES('00000000000000000000000000000000',x'66696c65','11111111111111111111111111111111'),"
-        "('00000000000000000000000000000000',x'616c696173','11111111111111111111111111111111');COMMIT",NULL,NULL,NULL)==SQLITE_OK);
+        "('00000000000000000000000000000000',x'616c696173','11111111111111111111111111111111');"
+        "INSERT INTO overlay_attributes SELECT object,1,x'' FROM objects WHERE kind=32768;"
+        "INSERT INTO overlay_attributes SELECT object,2,x'790078' FROM objects WHERE kind=32768;"
+        "INSERT INTO overlay_attributes SELECT object,3,NULL FROM objects WHERE kind=32768;"
+        "INSERT INTO overlay_attributes SELECT object,4,x'79' FROM objects WHERE kind=32768;",NULL,NULL,NULL)==SQLITE_OK);
+    for (int i=1;i<revision;++i) assert(sqlite3_exec(db,frozen[i],NULL,NULL,NULL)==SQLITE_OK);
+    assert(sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK);
     assert(sqlite3_close(db)==SQLITE_OK); close(objects); close(root);
+}
+static void historical_attributes(struct md_inode_store *s) {
+    static const struct { const char *name,*value; size_t size; } cases[]={
+        {"user.overlay.whiteout","",0},{"user.overlay.opaque","y\0x",3},
+        {"trusted.overlay.whiteout",NULL,0},{"trusted.overlay.opaque","y",1},
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        char data[8];
+        struct md_fs_request q={.operation=MD_FS_XATTR,.mode=MD_FS_XATTR_GET,.directory={-1,-1},
+            .path={"alias",cases[i].name},.capacity=sizeof(data)};
+        struct md_fs_output output={.data=data,.capacity=sizeof(data)};
+        struct md_fs_result result={.fd=-1};
+        md_inode_xattr(s,&q,&result,&output);
+        if (!cases[i].value) assert(result.error==-ENODATA);
+        else assert(!result.error && result.size==cases[i].size && !memcmp(data,cases[i].value,result.size));
+    }
 }
 static void native_value(struct md_inode_store *s) {
     struct stat st;
@@ -196,6 +216,7 @@ static void baseline(const char *path,int revision,struct md_inode_store *fresh)
     assert(scalar(s,"SELECT value FROM properties WHERE key='schema-revision'")==md_inode_store_revision());
     assert(scalar(s,"SELECT count(*) FROM native_publication")==0);
     same_schema(fresh->db,s->db);
+    historical_attributes(s);
     if (revision>=2) native_value(s);
     md_inode_store_close(s);
     printf("PASS frozen format-17 revision-%d: contents, identities and fresh/upgraded schema equivalence\n",revision);
@@ -393,10 +414,16 @@ static void inspection(const char *root) {
     assert(!mdi_finish(s,0)); md_inode_store_close(s);
 }
 int main(int argc,char **argv) {
-    if (argc==3 && !strcmp(argv[1],"--check-history-backup")) {
+    if (argc==3 && (!strcmp(argv[1],"--check-history-backup")
+            || !strcmp(argv[1],"--check-oci-backup"))) {
         struct md_inode_store *s=NULL; assert(!md_inode_store_open(argv[2],0,&s));
-        check(s); native_value(s); assert(!scalar(s,"SELECT count(*) FROM sources")); md_inode_store_close(s);
-        puts("PASS historical metadata survives portable backup without shared sources"); return 0;
+        check(s); native_value(s);
+        int historical=!strcmp(argv[1],"--check-history-backup");
+        if (historical) historical_attributes(s);
+        assert(!scalar(s,"SELECT count(*) FROM sources")); md_inode_store_close(s);
+        puts(historical ? "PASS historical metadata and attributes survive portable backup without shared sources"
+            : "PASS independent OCI metadata survives portable backup without shared sources");
+        return 0;
     }
     assert(argc==2 && !mkdir(argv[1],0700));
     assert(mdi_schema_current.count+2<sizeof(future_steps)/sizeof(*future_steps));
@@ -406,7 +433,9 @@ int main(int argc,char **argv) {
     char path[PATH_MAX];
     snprintf(path,sizeof(path),"%s/fresh",argv[1]); initialize(path);
     struct md_inode_store *fresh=NULL; assert(!md_inode_store_open(path,0,&fresh));
-    for (int revision=1;revision<=6;++revision) {
+    int last=(int)(sizeof(frozen)/sizeof(*frozen));
+    assert(last==md_inode_store_revision());
+    for (int revision=1;revision<=last;++revision) {
         snprintf(path,sizeof(path),"%s/revision-%d",argv[1],revision); baseline(path,revision,fresh);
     }
     md_inode_store_close(fresh);

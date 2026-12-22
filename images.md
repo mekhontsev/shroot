@@ -348,7 +348,8 @@ mounting its directory, use a [socket route](library.md#connect-to-a-host-unix-s
 
 `--bind-create HOST GUEST` and `--bind-ro-create HOST GUEST` additionally create
 an absent guest mountpoint of the source's type under an existing parent. The latter is read-only
-from its first publication. Neither option creates or broadens access to the
+from its first publication. The attachment ends with the launch; the guest
+mountpoint remains. Neither option creates or broadens access to the
 host source; an existing target of the wrong type remains an error. The C API
 exposes these as `SHROOT_BIND_CREATE` and `SHROOT_BIND_READONLY_CREATE`.
 

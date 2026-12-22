@@ -1200,7 +1200,9 @@ int main(int argc, char **argv) {
             CHECK(owned>=0);
             if (owned) {
                 if (md_signal_delivery_pending(&t->signals.delivery)) entry_wait_complete(t,-EINTR);
-                deliver_signal(pid,deliver,restored_signal,&signal_stop); continue;
+                if (owned==MD_SVC_SIGNAL_RETAINED) resume(pid,deliver);
+                else deliver_signal(pid,deliver,restored_signal,&signal_stop);
+                continue;
             }
         }
         if (!event && sig!=(SIGTRAP|0x80)) notification_interrupted(t);

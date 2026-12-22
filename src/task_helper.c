@@ -48,7 +48,7 @@ enum operation { ALLOCATE, PROTECT_STACK, RELEASE_STACK, CLONE, CLEAR, CHANNEL, 
     SEND_INPUT, SEND_CHANNEL, SEND_ANCHOR, SEND_IMPORT, SEND_CLOSE, SEND_SOCKET, SEND,
     RECEIVE_CHANNEL, RECEIVE, RECEIVE_EXPORT, RECEIVE_COLLECT, CLEAR_BOUND, CLEAR_CLOSE,
     SEND_CAPACITY, SLOT_CLONE, SLOT_RECEIVE, SLOT_FAILED, SLOT_HELD, SLOT_CLOSE,
-    SLOT_OPEN, SLOT_CONNECT, SLOT_BLOCK, SLOT_DISCARD };
+    SLOT_OPEN, SLOT_CONNECT, SLOT_DUP, SLOT_VACATE, SLOT_DIRECT, SLOT_BLOCK, SLOT_DISCARD };
 struct slot_frame {
     struct md_mmsghdr messages[2];
     struct iovec vectors[2];
@@ -78,8 +78,10 @@ struct helper {
     struct md_task_wait_member wait_member;
     struct helper *closer, *receiver;
     uint64_t slot_event;
-    pid_t owner, group, child;
-    int parent_ready, reaped, started, cancelled, before, observed, child_stopped;
+    /* Only child is routable. A delayed clone return still needs its TID
+     * after the terminal wait has released that number for reuse. */
+    pid_t owner, group, child, reaped_child;
+    int parent_ready, started, cancelled, before, observed, child_stopped;
     enum operation parent_operation, operation;
     long result;
     struct md_interception_abi abi;
@@ -107,11 +109,13 @@ struct helper {
     uintptr_t send_address;
     int send_anchor;
     struct md_task_publication *publication;
+    uint64_t publication_limit;
     uint64_t anchor_token;
     uint64_t send_token;
     int endpoint;
     int rendezvous;
     socklen_t address_length;
+    unsigned packets;
     unsigned keep_index, clear_from;
     struct clear_scan *scan;
     siginfo_t signal;
@@ -136,6 +140,9 @@ static int io_helper(const struct helper *m) {
 static int descriptor_helper(const struct helper *m) {
     return m->kind==MD_TASK_HELPER_CAPTURE || m->kind==MD_TASK_HELPER_FD_TABLE;
 }
+static pid_t clone_tid(const struct helper *m) {
+    return m->child ? m->child : m->reaped_child;
+}
 static struct md_task_receive_frame *receive_frame(struct helper *m) {
     struct md_buffer_span span;
     return md_buffer_span(&m->buffer,&span) ? NULL : span.data;
@@ -153,8 +160,8 @@ static long trace(struct helper *m, int request, pid_t pid, void *address, void 
 }
 static int protocol_error(struct helper *m,int line) {
     fprintf(stderr,"guest-runtime: helper protocol line=%d owner=%d child=%d kind=%d parent=%d operation=%d ready=%d reaped=%d cancelled=%d started=%d\n",
-        line,m->owner,m->child,m->kind,m->parent_operation,m->operation,
-        m->parent_ready,m->reaped,m->cancelled,m->started);
+        line,m->owner,clone_tid(m),m->kind,m->parent_operation,m->operation,
+        m->parent_ready,!!m->reaped_child,m->cancelled,m->started);
     if (m->borrowed) fprintf(stderr,"guest-runtime: helper call stage=%u boundary=%d result=%ld syscall=%ld argument=%#lx original=%#llx\n",
         m->parent_call.stage,m->parent_call.boundary,m->parent_call.result,
         m->parent_call.arguments.number,m->parent_call.arguments.value[0],
@@ -271,28 +278,30 @@ static int slot_failure(struct helper *m,int error) {
     if (m->channel) return shutdown(md_fd_channel_endpoint(m->channel),SHUT_RD) ? -errno : 0;
     return shutdown(m->rendezvous,SHUT_WR) && errno!=ENOTCONN ? -errno : 0;
 }
+static int send_publication(struct helper *m) {
+    const uint64_t token=1;
+    const struct md_task_publication *v=m->publication;
+    long n;
+    do n=md_fs_send_fds(m->rendezvous,&token,sizeof(token),v ? v->fds : &m->backing,v ? v->count : 1);
+    while (n==-EINTR);
+    if (n!=sizeof(token)) return n<0 ? (int)n : -EIO;
+    m->send_token=token;
+    return 0;
+}
 static int finish_close(struct helper *closer) {
     struct helper *m=closer->receiver;
     int error=(int)closer->result;
     m->closer=NULL;
     dispose(closer);
-    if (m->reaped) return (!m->owner || m->parent_ready) ? complete(m) : 0;
+    if (!m->child) return (!m->owner || m->parent_ready) ? complete(m) : 0;
     if (m->operation!=SLOT_RECEIVE || m->cancelled) return 0;
     if (!error && m->channel) error=md_fd_channel_output_send(m->channel,m->send_inputs->fds[0],&m->send_token);
-    else if (!error) {
-        const uint64_t token=1;
-        long n;
-        const struct md_task_publication *v=m->publication;
-        do n=md_fs_send_fds(m->rendezvous,&token,sizeof(token),v ? v->fds : &m->backing,v ? v->count : 1);
-        while (n==-EINTR);
-        if (n==sizeof(token)) m->send_token=token;
-        else error=n<0 ? (int)n : -EIO;
-    }
+    else if (!error) error=send_publication(m);
     return error ? slot_failure(m,error) : 0;
 }
 static int slot_close(struct helper *closer) {
     struct helper *m=closer->receiver;
-    if (m->cancelled || m->reaped || m->operation==EXIT || m->operation==SLOT_FAILED)
+    if (m->cancelled || !m->child || m->operation==EXIT || m->operation==SLOT_FAILED)
         return abort_child(closer);
     if (m->operation!=SLOT_RECEIVE || m->slot_event) return 0;
     closer->operation=SLOT_CLOSE;
@@ -303,7 +312,7 @@ static int slot_close(struct helper *closer) {
 int md_task_helper_socket_ready(struct md_task_helpers *manager,uint64_t key) {
     for (struct helper *m=manager->first;m;m=m->next) {
         if (m->slot_event!=key || m->operation!=SLOT_RECEIVE || !m->closer
-                || m->cancelled || m->reaped) continue;
+                || m->cancelled || !m->child) continue;
         int error=m->channel ? md_fd_channel_marker_consumed(m->channel) : md_fd_handoff_consumed(m->rendezvous);
         if (error) return slot_failure(m,error);
         m->slot_event=0;
@@ -311,9 +320,8 @@ int md_task_helper_socket_ready(struct md_task_helpers *manager,uint64_t key) {
     }
     return 0; /* A cancelled handoff may already be in this epoll batch. */
 }
-static int slot_receive(struct helper *m,long child) {
-    if (!m->closer || m->cancelled) return abort_child(m);
-    if (!child || child!=m->closer->child) return protocol_error(m,__LINE__);
+static int slot_receive(struct helper *m,unsigned packets) {
+    m->packets=packets;
     struct md_buffer_span span;
     if (md_buffer_span(&m->buffer,&span)) return protocol_error(m,__LINE__);
     struct slot_frame *p=(void *)((char *)span.data+m->send_import-m->parcel);
@@ -321,12 +329,20 @@ static int slot_receive(struct helper *m,long child) {
     *p=(struct slot_frame){.vectors={
         {(void *)(base+offsetof(struct slot_frame,marker)),sizeof(p->marker)},
         {(void *)(base+offsetof(struct slot_frame,token)),sizeof(p->token)}}};
-    for (int i=0;i<2;++i) {
+    for (unsigned i=2-packets;i<2;++i) {
         p->messages[i].msg_hdr.msg_iov=(void *)(base+offsetof(struct slot_frame,vectors)+i*sizeof(struct iovec));
         p->messages[i].msg_hdr.msg_iovlen=1;
     }
     p->messages[1].msg_hdr.msg_control=(void *)(m->publication ? m->publication->control : base+offsetof(struct slot_frame,control));
     p->messages[1].msg_hdr.msg_controllen=m->publication ? m->publication->capacity : sizeof(p->control);
+    unsigned flags=m->kind!=MD_TASK_HELPER_PUBLISH || (m->flags&O_CLOEXEC) ? MSG_CMSG_CLOEXEC : 0;
+    if (packets==1) {
+        int error=send_publication(m);
+        if (error) { m->result=error; return abort_child(m); }
+        m->operation=SLOT_DIRECT;
+        return call(m,m->child,SYS_recvmmsg,(unsigned long[6]){
+            m->endpoint,base+offsetof(struct slot_frame,messages[1]),1,flags|MSG_DONTWAIT});
+    }
     int *events=m->manager->callbacks.socket_events;
     if (!events) return protocol_error(m,__LINE__);
     if (*events<0) *events=epoll_create1(EPOLL_CLOEXEC);
@@ -337,7 +353,6 @@ static int slot_receive(struct helper *m,long child) {
     /* EVENT_WAIT: marker consumption releases the closer; only its successful
      * reaping queues packet two. Detach or failure interrupts the receive. */
     m->operation=SLOT_RECEIVE;
-    unsigned flags=m->kind!=MD_TASK_HELPER_PUBLISH || (m->flags&O_CLOEXEC) ? MSG_CMSG_CLOEXEC : 0;
     return call(m,m->child,SYS_recvmmsg,(unsigned long[6]){m->endpoint,base,2,flags});
 }
 static int slot_receipt(struct helper *m) {
@@ -345,9 +360,9 @@ static int slot_receipt(struct helper *m) {
     if (md_buffer_span(&m->buffer,&span)) return -EPROTO;
     struct slot_frame *p=(void *)((char *)span.data+m->send_import-m->parcel);
     struct md_msghdr *msg=&p->messages[1].msg_hdr;
-    if (m->closer || p->messages[0].msg_len!=sizeof(p->marker) || p->marker[0]!=1
-            || p->messages[0].msg_hdr.msg_flags&(MSG_TRUNC|MSG_CTRUNC)
-            || p->messages[1].msg_len!=sizeof(p->token) || p->token!=m->send_token
+    if (m->packets==2 && (p->messages[0].msg_len!=sizeof(p->marker) || p->marker[0]!=1
+            || p->messages[0].msg_hdr.msg_flags&(MSG_TRUNC|MSG_CTRUNC))) return -EPROTO;
+    if (m->closer || p->messages[1].msg_len!=sizeof(p->token) || p->token!=m->send_token
             || msg->msg_flags&MSG_TRUNC) return -EPROTO;
     if (m->publication) {
         if (msg->msg_controllen>m->publication->capacity) return -EPROTO;
@@ -523,7 +538,7 @@ static int child_begin(struct helper *m) {
     return clear_next(m);
 }
 static int child_adopt(struct helper *m,pid_t child) {
-    if (m->child || m->parent_operation!=CLONE || child<=0) return protocol_error(m,__LINE__);
+    if (clone_tid(m) || m->parent_operation!=CLONE || child<=0) return protocol_error(m,__LINE__);
     m->child=child;
     if (m->captured) { m->captured(m->completion); m->captured=NULL; }
     int ready=m->manager->callbacks.newborn(child);
@@ -601,13 +616,29 @@ static int advance(struct helper *m, long value) {
     if (m->operation==SLOT_FAILED || (m->cancelled && (m->operation==SLOT_RECEIVE
             || m->operation==SEND_CAPACITY || m->operation==SLOT_CLONE))) return abort_child(m);
     if (m->operation==SLOT_DISCARD) return abort_child(m);
+    /* A successful duplicate owns two numbers even if the caller just
+     * detached. Close the low one before testing cancellation; abort_child
+     * then owns the sole remaining socket. Never move an installed result. */
+    if (m->operation==SLOT_DUP && value>=0) {
+        if (value>INT_MAX || value==m->endpoint) return protocol_error(m,__LINE__);
+        /* An earlier in-flight reservation can have released a lower
+         * number since socket(). Keep the higher of the two, not the newer. */
+        int low=(int)value;
+        if (low>m->endpoint) { low=m->endpoint; m->endpoint=(int)value; }
+        m->operation=SLOT_VACATE;
+        return call(m,m->child,SYS_close,(unsigned long[6]){low});
+    }
     if (m->kind==MD_TASK_HELPER_PUBLISH && m->cancelled) {
         if (m->operation==SLOT_OPEN && value>=0 && value<=INT_MAX) m->endpoint=(int)value;
         return abort_child(m);
     }
-    if (m->operation==SLOT_RECEIVE && value>=0) {
+    if (m->operation==SLOT_DUP && value==-EMFILE) {
+        m->operation=SLOT_BLOCK;
+        return call(m,m->child,SYS_fcntl,(unsigned long[6]){m->endpoint,F_SETFL,0});
+    }
+    if ((m->operation==SLOT_RECEIVE || m->operation==SLOT_DIRECT) && value>=0) {
         if (m->kind==MD_TASK_HELPER_PUBLISH) {
-            m->result=value==2 && m->send_token ? 0 : -EINTR;
+            m->result=value==m->packets && m->send_token ? 0 : -EINTR;
             return abort_child(m);
         }
         value=value==2 ? slot_receipt(m) : -EINTR;
@@ -710,9 +741,17 @@ static int advance(struct helper *m, long value) {
             if (socket<0) { m->result=socket; return abort_child(m); }
             close(m->rendezvous);
             m->rendezvous=socket;
+            /* A single result needs only one free slot below the endpoint.
+             * A longer vector must retain its entire kernel-selected prefix. */
+            if ((!m->publication || m->publication->count==1) && (uint64_t)m->endpoint+1<m->publication_limit) {
+                m->operation=SLOT_DUP;
+                return call(m,m->child,SYS_fcntl,(unsigned long[6]){m->endpoint,F_DUPFD_CLOEXEC,0});
+            }
             m->operation=SLOT_BLOCK;
             return call(m,m->child,SYS_fcntl,(unsigned long[6]){m->endpoint,F_SETFL,0});
         }
+        case SLOT_VACATE:
+            return slot_receive(m,1);
         case SEND_CAPACITY: {
             struct md_buffer_span span;
             if (md_buffer_span(&m->buffer,&span)) return protocol_error(m,__LINE__);
@@ -737,7 +776,9 @@ static int advance(struct helper *m, long value) {
             break;
         }
         case SLOT_CLONE:
-            return slot_receive(m,value);
+            if (!m->closer || m->cancelled) return abort_child(m);
+            if (!value || value!=m->closer->child) return protocol_error(m,__LINE__);
+            return slot_receive(m,2);
         case SLOT_CLOSE:
             m->result=value ? -EPROTO : 0;
             return abort_child(m);
@@ -1088,6 +1129,7 @@ static int helper_begin(struct md_task_helpers *manager, pid_t owner, pid_t grou
             m->send_import=m->parcel;
             m->flags=request->flags;
             m->publication=request->publication;
+            m->publication_limit=request->publication_limit;
             if (!m->publication) {
                 m->backing=fcntl(request->publication_fd,F_DUPFD_CLOEXEC,0);
                 if (m->backing<0) error=-errno;
@@ -1172,7 +1214,7 @@ int md_task_helper_detach(struct md_task_helpers *manager, pid_t owner) {
     if (!manager) return 0;
     for (struct helper *m=manager->first;m;m=m->next) if (m->owner==owner) {
         m->owner=0; m->cancelled=1;
-        if (!m->child || m->reaped) return complete(m);
+        if (!m->child) return complete(m);
         if (m->operation==SLOT_RECEIVE) {
             int failure=slot_failure(m,-ECANCELED);
             if (failure) return failure;
@@ -1226,10 +1268,24 @@ int md_task_helper_notification(struct md_task_helpers *manager, int listener, c
     }
     return 0;
 }
+static int parent_cloned(struct helper *m,long value) {
+    if (m->parent_operation!=CLONE) return protocol_error(m,__LINE__);
+    if (value<0) {
+        if (clone_tid(m)) return protocol_error(m,__LINE__);
+        m->result=value;
+        return complete(m);
+    }
+    if (!value || value!=clone_tid(m)) return protocol_error(m,__LINE__);
+    /* EVENT_WAIT: the clone return and exact child reap may arrive in either
+     * order. Only the second releases the caller's continuation. */
+    m->parent_ready=1;
+    return m->reaped_child ? complete(m) : 0;
+}
 static int borrowed_parent(struct helper *m,int status) {
     int ready=md_task_call_event(&m->parent_call,status);
     if (ready<=0) return ready;
     long value=m->parent_call.result;
+    if (m->parent_operation==CLONE) return parent_cloned(m,value);
     if (m->parent_operation==PROTECT_STACK) {
         int error=value<0 ? (int)value : 0;
         if (!error) {
@@ -1246,7 +1302,7 @@ static int borrowed_parent(struct helper *m,int status) {
     }
     if (value<0 || m->parent_operation==RELEASE_STACK) {
         if (m->parent_operation!=RELEASE_STACK) m->result=value;
-        if (m->child) return protocol_error(m,__LINE__);
+        if (clone_tid(m)) return protocol_error(m,__LINE__);
         return complete(m);
     }
     if (m->parent_operation==ALLOCATE) {
@@ -1256,20 +1312,32 @@ static int borrowed_parent(struct helper *m,int status) {
             .value={m->stack_mapping+(size_t)getpagesize(),MD_TASK_STACK_SIZE,PROT_READ|PROT_WRITE}};
         return md_task_call_again(&m->parent_call,&call);
     }
-    if (m->parent_operation!=CLONE || !m->child || value!=m->child) return protocol_error(m,__LINE__);
-    m->parent_ready=1;
-    return m->reaped ? complete(m) : 0;
+    return protocol_error(m,__LINE__);
+}
+/* A delayed interrupt is not the result of the pending operation. Let its
+ * checkpoint settle ownership before advance handles cancellation. */
+static int finish_on_detach(const struct helper *m) {
+    switch (m->operation) {
+        case SLOT_OPEN: case SLOT_DUP:      /* allocations in the shared table */
+        case SLOT_VACATE: case SLOT_DISCARD: /* close owns its number until return */
+        case CLEAR_BOUND:                  /* probe must release its temporary mapping */
+            return 1;
+        case MAP:
+            return m->started && m->before && md_mapping_replaces(m->request.flags);
+        default:
+            return 0;
+    }
 }
 int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status) {
     struct helper *m=manager ? manager->first : NULL;
     while (m && m->owner!=pid && m->child!=pid) m=m->next;
     if (!m) return 0;
     int child=pid==m->child;
-    if (child) m->child_stopped=1;
     if (WIFEXITED(status) || WIFSIGNALED(status)) {
         if (!child) return 0;
         md_task_wait_untrack(manager->callbacks.wait,&m->wait_member);
-        m->reaped=1;
+        m->reaped_child=m->child;
+        m->child=0;
         if (m->closer && m->closer->operation==SLOT_HELD) {
             int error=abort_child(m->closer);
             return error ? error : 1;
@@ -1278,10 +1346,11 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
         return error ? error : 1;
     }
     if (!WIFSTOPPED(status)) return protocol_error(m,__LINE__);
+    if (child) m->child_stopped=1;
     unsigned event=(unsigned)status>>16;
     int sig=WSTOPSIG(status), error=0;
     if (!child && (event==PTRACE_EVENT_EXIT || event==PTRACE_EVENT_EXEC)) {
-        if (event==PTRACE_EVENT_EXIT && !m->child && m->parent_operation==CLONE) {
+        if (event==PTRACE_EVENT_EXIT && !clone_tid(m) && m->parent_operation==CLONE) {
             /* Group exit can replace the parent's CLONE stop before wait4
              * observes it. Retain its exact child through terminal reaping. */
             long born=md_task_birth_terminal(manager->callbacks.trace,pid,SYS_clone,clone_flags(m));
@@ -1294,7 +1363,7 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
         }
         return 0;
     }
-    if (!child && !m->borrowed && !event && sig==SIGSYS && !m->child && m->parent_operation==CLONE) {
+    if (!child && !m->borrowed && !event && sig==SIGSYS && !clone_tid(m) && m->parent_operation==CLONE) {
         siginfo_t info;
         error=(int)trace(m,PTRACE_GETSIGINFO,pid,NULL,&info);
         if (error) return error;
@@ -1358,11 +1427,7 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
             if (!error) m->child_stopped=0;
         } else if (!m->operation) error=child_begin(m);
         else if (m->operation==SLOT_HELD) error=slot_close(m);
-        /* A large table_bound probe may own a temporary mapping in the
-         * shared VM. Finish its zero-timeout call and unmap before advance
-         * observes cancellation, without starting a close or admission. */
-        else if (m->cancelled && m->operation!=CLEAR_BOUND
-                && !(m->operation==MAP && m->started && m->before && md_mapping_replaces(m->request.flags))) {
+        else if (m->cancelled && !finish_on_detach(m)) {
             struct user_pt_regs r;
             error=registers(m,pid,&r,0);
             if (!error && m->operation==MAP) error=observe(m,&r);
@@ -1398,17 +1463,7 @@ int md_task_helper_event(struct md_task_helpers *manager, pid_t pid, int status)
             error=advance(m,(long)r.regs[0]);
         } else if (!error && r.pc==m->abi.task_completed+4) {
             if (child) error=advance(m,(long)r.regs[0]);
-            else {
-                if ((long)r.regs[0]<0) {
-                    if (m->child) return protocol_error(m,__LINE__);
-                    m->result=(long)r.regs[0]; error=complete(m); return error ? error : 1;
-                }
-                if (!m->child || r.regs[0]!=(unsigned)m->child) return protocol_error(m,__LINE__);
-                /* EVENT_WAIT: exact helper reaping. Completion owns the caller
-                 * continuation; no userspace wait or settling delay is used. */
-                m->parent_ready=1;
-                if (m->reaped) { error=complete(m); return error ? error : 1; }
-            }
+            else error=parent_cloned(m,(long)r.regs[0]);
         } else if (!error) return protocol_error(m,__LINE__);
     } else if (child) {
         m->result=-EINTR;
@@ -1428,7 +1483,7 @@ int md_task_helpers_visit(struct md_task_helpers *manager,struct md_interception
         int error=m->owner ? visit(context,m->owner,m->parent_ready,PTRACE_CONT) : 0;
         /* Before child_begin, EVENT_STOP is its initial stop, not a barrier
          * interrupt. Only the helper owner may initialize and resume it. */
-        if (!error && m->child && !m->reaped)
+        if (!error && m->child)
             error=visit(context,m->child,m->child_stopped,m->operation ? PTRACE_CONT : 0);
         if (error) return error;
     }
@@ -1443,8 +1498,8 @@ int md_task_helper_owns(struct md_task_helpers *manager,pid_t owner,pid_t task) 
 void md_task_helpers_describe(struct md_task_helpers *manager,pid_t owner,int output) {
     for (struct helper *m=manager ? manager->first : NULL;m;m=m->next) if (m->owner==owner) {
         dprintf(output,"Shroot: helper owner=%d child=%d kind=%d parent=%d operation=%d ready=%d reaped=%d stopped=%d cancelled=%d started=%d\n",
-            m->owner,m->child,m->kind,m->parent_operation,m->operation,
-            m->parent_ready,m->reaped,m->child_stopped,m->cancelled,m->started);
+            m->owner,clone_tid(m),m->kind,m->parent_operation,m->operation,
+            m->parent_ready,!!m->reaped_child,m->child_stopped,m->cancelled,m->started);
         const pid_t actors[]={m->owner,m->child};
         dprintf(output,"Shroot: helper notifications=%u result=%d\n",m->notifications,m->notification_result);
         for (unsigned i=0;i<2;++i) if (actors[i]) {
@@ -1472,6 +1527,6 @@ struct md_interception_memory *md_task_helper_memory(struct md_task_helpers *man
 }
 int md_task_helper_retiring(struct md_task_helpers *manager,pid_t group,pid_t task) {
     for (struct helper *m=manager ? manager->first : NULL;m;m=m->next)
-        if (m->group==group && m->child==task && !m->reaped && m->operation==EXIT) return 1;
+        if (m->group==group && m->child==task && m->operation==EXIT) return 1;
     return 0;
 }

@@ -331,6 +331,31 @@ static void reaped_debugger_case(int detach) {
     assert(!ptrace(detach ? PTRACE_DETACH : PTRACE_CONT,tracee,NULL,(void *)SIGCHLD)); reap(tracee);
     puts("PASS debugger and recipient retain reaped SIGCHLD identity");
 }
+static void wide_wait_peek(int type,pid_t wanted,pid_t expected,int events,int code,int status) {
+    const unsigned long high=1UL<<32;
+    siginfo_t info={0};
+    /* A preceding WNOWAIT established readiness. No other child can satisfy
+     * the selector in these fixtures. Neither peek may consume the event. */
+    long result=syscall(SYS_waitid,high|type,high|(unsigned)wanted,&info,
+        high|events|WNOWAIT|WNOHANG,NULL);
+    if (result || info.si_pid!=expected)
+        fprintf(stderr,"wide waitid: type=%d wanted=%d result=%ld errno=%d pid=%d expected=%d\n",
+            type,wanted,result,errno,info.si_pid,expected);
+    assert(!result && info.si_pid==expected && info.si_code==code && info.si_status==status);
+}
+static void waitid_selectors(void) {
+    pid_t child=fork(); assert(child>=0);
+    if (!child) { assert(!setpgid(0,0)); _exit(29); }
+    siginfo_t info={0};
+    assert(!waitid(P_PID,child,&info,WEXITED|WNOWAIT) && info.si_pid==child);
+    wide_wait_peek(P_PID,child,child,WEXITED,CLD_EXITED,29);
+    wide_wait_peek(P_PGID,child,child,WEXITED,CLD_EXITED,29);
+    wide_wait_peek(P_ALL,0,child,WEXITED,CLD_EXITED,29);
+    assert(syscall(SYS_waitid,(1UL<<32)|INT_MAX,child,&info,WEXITED|WNOHANG,NULL)==-1 && errno==EINVAL);
+    int status;
+    assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==29);
+    puts("PASS waitid selectors: full registers, 32-bit type, id and options, one final reap");
+}
 static void group_waits(void) {
     pid_t traced=fork(); assert(traced>=0);
     if (!traced) {
@@ -365,6 +390,8 @@ static void group_waits(void) {
     assert(!ptrace(PTRACE_CONT,traced,NULL,NULL));
     assert(!waitid(P_PID,traced,&info,WSTOPPED|WNOWAIT) && info.si_pid==traced);
     assert(!waitid(P_PGID,traced,&info,WSTOPPED|WNOWAIT|WNOHANG) && info.si_pid==traced);
+    wide_wait_peek(P_PID,traced,traced,WSTOPPED,CLD_TRAPPED,SIGSTOP);
+    wide_wait_peek(P_PGID,traced,traced,WSTOPPED,CLD_TRAPPED,SIGSTOP);
     assert(waitpid(-traced,&status,WNOHANG)==traced && WIFSTOPPED(status));
     assert(!ptrace(PTRACE_CONT,traced,NULL,NULL));
     reap(traced);
@@ -389,6 +416,7 @@ static void interrupted_waits(void) {
 }
 
 static void wait_cases(void) {
+    waitid_selectors();
     interrupted_waits();
     group_waits();
     reaped_signal_cases();
@@ -421,6 +449,8 @@ static void wait_cases(void) {
     close(barrier[1]);
     assert(!prctl(PR_SET_DUMPABLE,0));
     info=(siginfo_t){0};
+    assert(!syscall(SYS_waitid,(1UL<<32)|3,fd,&info,WEXITED|WNOWAIT,NULL));
+    assert(info.si_pid==child && info.si_code==CLD_EXITED && info.si_status==19);
     assert(!syscall(SYS_waitid,3,fd,&info,WEXITED,NULL));
     assert(info.si_pid==child && info.si_uid==getuid() && info.si_status==19);
     assert(!prctl(PR_SET_DUMPABLE,1));
@@ -753,13 +783,10 @@ static void parent_namespace_case(void *stack) {
 int test_pid_namespace_guest(int argc,char **argv) {
     setbuf(stdout,NULL); alarm(30);
     if (argc==3 && !strcmp(argv[2],"selectors")) {
-        pid_selectors(); return 0;
+        pid_selectors(); waitid_selectors(); return 0;
     }
     if (argc==3 && !strcmp(argv[2],"group-waits")) {
         group_waits(); return 0;
-    }
-    if (argc==3 && !strcmp(argv[2],"cleanup")) {
-        assert(!rmdir("/tmp/pid-proc") || errno==ENOENT); return 0;
     }
     if (argc==3 && !strcmp(argv[2],"zombie-signal-native")) {
         zombie_signal_case(0); return 0;
@@ -794,6 +821,9 @@ int test_pid_namespace_guest(int argc,char **argv) {
     pid_t child=clone(init,(char *)stack+1024*1024,CLONE_NEWPID|SIGCHLD,&pair[0]);
     if (child<0) perror("clone PID namespace");
     assert(child>0); reap(child);
+    /* The child's private proc mount is gone. Retire our shared underlying
+     * directory now, before another run reuses the same store. */
+    assert(!rmdir("/tmp/pid-proc"));
     close(pair[0]); close(pair[1]);
     child=clone(threaded_init,(char *)stack+1024*1024,CLONE_NEWPID|SIGCHLD,NULL);
     assert(child>0); reap(child);

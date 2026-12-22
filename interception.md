@@ -385,13 +385,16 @@ full child list is expensive when a desktop has many sleeping threads. An actual
 empty general wait after several collected statuses selects bounded batching
 for the next burst. A full or sparse batch restores directed discovery; the
 preference never substitutes for an empty-queue observation or a new signal.
-Group exit can replace an already collected seccomp or syscall-entry stop with
+Group exit can replace an already collected seccomp, syscall-entry or syscall-exit stop with
 a terminal stop even when ptrace still succeeds. An inconsistent protocol event
 therefore checks the current stop's exact signal information before rejecting it.
 A successful syscall-info read reporting NONE uses that same cold check;
 successful ptrace access alone does not prove that a saved syscall stop survives.
 A confirmed EXIT/EXEC replacement retires only the stale observation; its terminal
-event keeps the normal dispatch path. Ordinary valid stops need no extra query.
+event keeps the normal dispatch path. A readiness wait whose return PC no
+longer matches does not publish a result or release the wait on a confirmed
+replacement. A mismatch at a live stop remains an error. Ordinary valid stops
+need no extra query.
 Birth messages require a current-stop check before publishing any PID. If group
 death replaces a collected FORK/VFORK/CLONE stop, `task_birth` recovers the child
 from the completed native clone result at EXIT, not from the overwritten event
@@ -691,8 +694,9 @@ Inherited shared bytes are not isolation between mutually hostile guest processe
 ### Descriptor Channels
 
 `fd_channel` owns both receive queues of a seqpacket pair in the supervisor.
-A file table acquires its CLOEXEC endpoint on the first protected input export
-or result-rights transfer. Without atomic SEND, a retry returns the endpoint
+A file table acquires its CLOEXEC endpoint for protected input export.
+Results reuse an existing endpoint but do not allocate one. Without atomic
+SEND, a retry of input admission returns the endpoint
 number recorded by that admission, not a new FD.
 Sparse descriptor metadata follows its aliases
 through dup, close/range, fork, unshare and exec. The file-table turn covers
@@ -739,9 +743,10 @@ termination publishes installed origins before releasing the table turn. The
 supervisor drains unreceived rights through its retained copy of the guest
 endpoint before releasing the channel turn. No cleanup syscall is injected into
 a dying task, and no installed caller FD is closed as transport cleanup.
-An admitted channel needs only the result slot. Cold admission needs one extra
-infrastructure slot; receive truncation at EMFILE releases queued rights rather
-than retrying the lookup. Application recvmsg restrictions still apply.
+An admitted channel needs only the result slot. With no channel, a scalar
+return uses a request-local reply socket or the helper for a shared or
+capacity-limited table. Neither reserves a persistent guest slot, and neither
+repeats the lookup. See [descriptor origins](descriptor-origins.md).
 
 Regular-file seeks use a supervisor fast path after the original syscall's
 seccomp admission and domain checks. A task-affine duplicated FD retains the

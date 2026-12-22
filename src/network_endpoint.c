@@ -214,11 +214,13 @@ static int address(struct md_network_endpoint *e,const struct sockaddr *a,sockle
     if (!error && out->ip.family!=e->family && (e->family!=AF_INET6 || e->v6only)) error=-EAFNOSUPPORT;
     return error;
 }
-static int publishable(const struct md_network_namespace *n,struct md_ip_address ip,
+static int publishable(struct md_network_namespace *n,struct md_ip_address ip,
         const struct md_network_interface *device,const struct md_network_interface *local) {
-    if (n->mode!=MD_NETWORK_ROUTED || md_ip_multicast(ip)) return 0;
+    if (!n->publish_ports || md_ip_multicast(ip)) return 0;
     if (device && device->kind!=MD_LINK_UPLINK && device->kind!=MD_LINK_LOOPBACK) return 0;
-    return md_ip_unspecified(ip) || md_ip_is_loopback(ip) || (local && local->kind==MD_LINK_UPLINK);
+    if (md_ip_unspecified(ip) || md_ip_is_loopback(ip)) return 1;
+    if (!local) local=md_network_local_interface(n,ip,0);
+    return local && local->kind==MD_LINK_UPLINK;
 }
 static int matches(const struct md_network_endpoint *e,struct md_ip_address ip) {
     if (e->local.ip.family==ip.family) return md_ip_unspecified(e->local.ip) || md_ip_unspecified(ip) || md_ip_equal(e->local.ip,ip);
@@ -264,7 +266,7 @@ static int device_set(struct md_fd_object *o,const struct md_identity *identity,
         int publish=0;
         if (!error && e->bound && e->publication_requested) {
             struct md_network_interface *link=next.index ? md_network_interface_find(n,next.index,NULL) : NULL;
-            publish=(!next.index || link) && publishable(n,local.ip,link,md_network_local_interface(n,local.ip,0));
+            publish=(!next.index || link) && publishable(n,local.ip,link,NULL);
         }
         struct md_network_port_reservation *reservation=NULL;
         if (!error && publish && !e->published) {
@@ -343,7 +345,7 @@ static int bind_locked(struct md_network_endpoint *e,int fd,struct md_inet_addre
     /* A scoped IPv6 bind selects the same live device as SO_BINDTODEVICE. */
     struct md_network_device binding=md_network_device_of(device);
     if (!error && logical.port && conflicts(e,&logical,binding,0)) error=-EADDRINUSE;
-    int published=external && publishable(n,logical.ip,device,logical.scope ? device : local);
+    int published=!error && external && publishable(n,logical.ip,device,logical.scope ? device : local);
     if (!error) {
         native.ip=md_ip_is_loopback(logical.ip) ? md_ip_loopback(e->family) : md_ip_any(e->family);
         native.scope=0;
@@ -435,7 +437,7 @@ int md_network_endpoint_listen(struct md_fd_object *o,int fd,int backlog) {
     if (error) { pthread_mutex_unlock(&e->space->fabric->lock); return error; }
     struct md_network_port_reservation *reservation=NULL;
     struct md_network_interface *device=md_network_interface_find(e->space,e->device.index,NULL);
-    int external=e->published || publishable(e->space,e->local.ip,device,md_network_local_interface(e->space,e->local.ip,0));
+    int external=e->published || publishable(e->space,e->local.ip,device,NULL);
     if (!md_network_device_matches(e->device,device)) error=-ENODEV;
     else if (conflicts(e,&e->local,e->device,1)) error=-EADDRINUSE;
     else if (external && !e->published) error=md_network_forward_bind(e->space,e,e->type,&e->local,e->v6only,&reservation);

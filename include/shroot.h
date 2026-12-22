@@ -149,6 +149,7 @@ struct shroot_launch_options {
     const char *const *arguments;
     const char *const *environment;
     const char *const *dns;
+    /* Bridge port mappings or a single "auto" for routed host publication. */
     const char *const *ports;
     /* One subnet/gateway per address family, validated by the network owner. */
     const char *const *subnets;

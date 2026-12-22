@@ -341,9 +341,9 @@ static long host_readlink(const struct md_fs *fs, const struct md_proc_path *ref
     struct md_fs_response out;
     r = md_namespace_route(fs, &q, &out);
     if (!r) return link_result(out.data,a);
-    if (r<0 && r!=MD_FS_HOST_FD && (borrowed || out.delivery!=MD_FS_NOT_SENT)) return r;
-    /* A retained logical target owns its name. Its native carrier may name an
-     * unrelated object, especially when another runtime supplies that carrier. */
+    /* Only the filesystem can establish that the native name is authoritative.
+     * A failed capture may still refer to a retained logical target. */
+    if (r!=MD_FS_HOST_FD) return r;
     long n=RAW4(readlinkat,AT_FDCWD,path,text,sizeof(text)-1);
     if (n<0) return n;
     text[n]=0;

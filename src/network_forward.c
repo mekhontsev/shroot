@@ -1142,9 +1142,10 @@ static void restore_reserved(struct md_network_forward *f,struct listener *l) {
 }
 int md_network_forward_prepare(struct md_network_namespace *n,struct md_network_filter *filter,struct md_network_forward_update **out,struct md_filter_port *failed) {
     *out=NULL;
+    if (!n->publish_ports) return 0;
     struct md_filter_port ports[MD_NETWORK_LISTENER_LIMIT]; size_t count=0;
     int error=0;
-    if (n->mode==MD_NETWORK_ROUTED) for (unsigned i=0;i<2 && !error;++i) {
+    for (unsigned i=0;i<2 && !error;++i) {
         struct md_ip_address target=md_ip_any(i ? AF_INET6 : AF_INET);
         struct md_network_interface *uplink=md_network_route_find(n,target,NULL);
         size_t added=0;

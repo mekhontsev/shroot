@@ -20,6 +20,7 @@
 #include "fs_buffer_service.h"
 #include "fd_mutation.h"
 #include "fd_channel.h"
+#include "fd_inbox.h"
 #include "received_fds.h"
 #include "ipc_credentials.h"
 #include "ipc_namespace.h"
@@ -952,13 +953,15 @@ static void root_run(struct md_fs_work *work, struct md_filesystem *fs, int erro
 static int root_complete(struct md_fs_work *work) {
     ((struct root_capture *)work)->completed=1; return 0;
 }
-static int buffer_callbacks,buffer_error;
+static int buffer_callbacks,buffer_error,buffer_receipts;
 static pid_t buffer_actor;
 static struct md_fs_buffer_request *buffer_pending;
 static struct md_fs_buffer_open buffered_open={.fd=-1};
 static struct md_fs_result status_result;
 static void buffer_completed(struct md_fs_buffer_request *request, pid_t actor, int error) {
     assert(request && actor==(buffer_actor ? buffer_actor : getpid())); ++buffer_callbacks; buffer_error=error;
+    assert(md_fs_buffer_receipt(request)!=MD_FS_SETTLING);
+    if (md_fs_buffer_receipt(request)==MD_FS_SETTLED) ++buffer_receipts;
     buffer_pending=md_fs_buffer_ack_pending(request) || md_fs_buffer_snapshot_pending(request)
         || md_fs_buffer_export_pending(request) || md_fs_buffer_task_pending(request)
         || md_fs_buffer_capture_pending(request) || md_fs_buffer_open_waiting(request) ? request : NULL;
@@ -1435,6 +1438,62 @@ static int reject_subject_copy(pid_t actor,const struct md_fd_order *turn,int fd
     assert(md_fd_order_state(turn)==MD_RESOURCE_ORDER_RUNNING);
     assert(actor==getpid() && fd>=0); return -EIO;
 }
+static struct md_fd_origins *remote_files;
+static int remote_capture(pid_t actor,const char *path,struct md_fd_object **out) {
+    int number=-1;
+    assert(actor==getpid() && sscanf(path,"/proc/900001/fd/%d",&number)==1);
+    *out=md_fd_origins_object(remote_files,number,NULL);
+    return *out!=NULL;
+}
+static void buffer_remote_slot(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
+        struct md_task_registry *tasks,const struct md_identity *identity,const struct md_task_resources *caller,
+        const struct md_interception_buffer *buffer,struct md_fs_buffer_frame *frame,
+        const struct md_fs_buffer_open *subject,struct md_resource_wakeup *wake) {
+    struct md_task_resources peer=*caller;
+    peer.files=remote_files=md_fd_origins_new();
+    assert(peer.files && !md_task_registry_publish(tasks,900001,900001,identity,&peer));
+    struct md_fd_origin_update update={0};
+    assert(!md_fd_origins_prepare(peer.files,subject->origin,0,&update));
+    md_fd_origins_finish(&update,subject->fd);
+    md_fs_buffer_control_capture(service,remote_capture);
+    for (int cancel=1;cancel>=0;--cancel) {
+        struct md_fd_order held={0},local={0};
+        assert(md_fd_order_begin(peer.files,&held,wake)==1 && !md_fd_order_start(&held));
+        *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.mode=MD_FS_PATH_DISPLAY,.capture_flags={O_PATH}}};
+        frame->input.capture_length[0]=1+snprintf(frame->input.capture_path[0],sizeof(frame->input.capture_path[0]),
+            "/proc/900001/fd/%d",subject->fd);
+        int callbacks=buffer_callbacks;
+        struct md_fs_buffer_request *request=NULL;
+        assert(!md_fs_buffer_begin(service,getpid(),caller->fs,MD_FS_PATH,buffer,&request));
+        assert(!md_fs_buffer_progress(service));
+        assert(buffer_callbacks==callbacks && md_fs_buffer_waiting_files(request));
+        /* No caller slots are inputs. Waiting on the peer must not order a
+         * local close behind the request, even with a shared CLONE_FS. */
+        struct md_fs_order domain={0};
+        assert(md_fd_order_begin(caller->files,&local,wake)==1 && !md_fd_order_start(&local));
+        assert(md_fs_order_begin(caller->fs,&domain,wake)==1 && !md_fs_order_start(&domain));
+        assert(!md_fs_order_complete(&domain));
+        if (cancel) md_fs_buffer_cancel(&request);
+        assert(!md_fd_order_complete(&held) && !md_fs_buffer_progress(service));
+        if (cancel) assert(!request && buffer_callbacks==callbacks);
+        else {
+            assert(buffer_callbacks==callbacks+1 && !buffer_error && buffer_pending==request);
+            assert(!md_fs_buffer_capture_start(request));
+            int fd=dup(subject->fd);
+            assert(fd>=0 && !md_fs_buffer_capture_finish(request,fd,0,NULL,NULL,0));
+            while (buffer_callbacks==callbacks+1) worker_event(worker);
+            assert(!buffer_error && !buffer_pending && !frame->reply.result.error);
+            assert(!strcmp(frame->reply.data,"/fdinfo-subject"));
+        }
+        assert(!md_fd_order_complete(&local));
+        assert(md_fd_order_begin(peer.files,&held,wake)==1 && !md_fd_order_cancel(&held));
+    }
+    md_fs_buffer_control_capture(service,NULL);
+    md_task_registry_forget(tasks,900001);
+    md_fd_origins_release(peer.files);
+    remote_files=NULL;
+    puts("PASS foreign proc slot: ordered capture, independent caller and cancellation");
+}
 static void buffer_numeric_fdinfo(const char *root) {
     unsigned before=md_test_open_fds();
     char store[PATH_MAX],endpoint[64];
@@ -1472,6 +1531,7 @@ static void buffer_numeric_fdinfo(const char *root) {
     assert(!md_fd_origins_prepare(resources.files,subject.origin,0,&update));
     md_fd_origins_finish(&update,subject.fd);
     md_fs_buffer_descriptor_capture(service,reject_subject_copy);
+    buffer_remote_slot(service,worker,tasks,&identity,&resources,&buffer,frame,&subject,token);
     *frame=(struct md_fs_buffer_frame){.input={.base={-1,subject.fd},.capture_flags={O_CLOEXEC}}};
     frame->input.capture_length[0]=1+snprintf(frame->input.capture_path[0],sizeof(frame->input.capture_path[0]),
         "/proc/%d/fdinfo/%d",getppid(),subject.fd);
@@ -1523,6 +1583,11 @@ static void buffer_leaf_delivery(struct md_fs_buffer_service *service,
     *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.mode=0700,
         .path={"/mapped-native-parent"},.length={sizeof("/mapped-native-parent"),0}}};
     assert(!buffer_request(service,worker,fs,buffer,MD_FS_MKDIR) && !frame->reply.result.error);
+    *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.flags=O_PATH|O_DIRECTORY,
+        .path={"/mapped-native-parent"},.length={sizeof("/mapped-native-parent"),0}}};
+    assert(!buffer_request(service,worker,fs,buffer,MD_FS_OPEN) && !frame->reply.result.error);
+    int parent=buffered_open.fd; assert(parent>=0);
+    buffered_open.fd=-1; md_fs_buffer_open_release(&buffered_open);
     for (int restricted=0;restricted<2;++restricted) {
         buffer_source_restricted=restricted;
         *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.mode=0600,
@@ -1531,14 +1596,20 @@ static void buffer_leaf_delivery(struct md_fs_buffer_service *service,
         assert(!buffer_request(service,worker,fs,buffer,MD_FS_OPEN));
         assert(!frame->reply.result.error && buffered_open.fd>=0);
         struct stat expected,actual; assert(!fstat(buffered_open.fd,&expected));
+        int leaf=fstatat(parent,"leaf",&actual,AT_SYMLINK_NOFOLLOW)==0;
+        if (leaf) assert(expected.st_dev==actual.st_dev && expected.st_ino==actual.st_ino);
+        else assert(errno==ENOENT);
         md_fs_buffer_open_release(&buffered_open);
         *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},
             .flags=O_PATH|O_NOFOLLOW|O_CLOEXEC,.path={"/mapped-native-parent/leaf"},
             .length={sizeof("/mapped-native-parent/leaf"),0}}};
         assert(!buffer_request(service,worker,fs,buffer,MD_FS_OPEN));
         assert(!frame->reply.result.error && buffered_open.fd>=0);
-        assert(frame->transfer==(restricted ? MD_FS_BUFFER_ANCHOR : MD_FS_BUFFER_RIGHTS));
-        int delivered=restricted ? open(frame->source,frame->source_flags)
+        /* A catalogue backing already has a stable name, including on hosts
+         * where native leaves are unavailable. Only a private leaf needs rights. */
+        int anchor=restricted || !leaf;
+        assert(frame->transfer==(anchor ? MD_FS_BUFFER_ANCHOR : MD_FS_BUFFER_RIGHTS));
+        int delivered=anchor ? open(frame->source,frame->source_flags)
             : fcntl(buffered_open.fd,F_DUPFD_CLOEXEC,0);
         assert(delivered>=0 && fcntl(delivered,F_GETFL)==(O_PATH|O_NOFOLLOW));
         assert(!fstat(delivered,&actual) && expected.st_dev==actual.st_dev && expected.st_ino==actual.st_ino);
@@ -1550,7 +1621,7 @@ static void buffer_leaf_delivery(struct md_fs_buffer_service *service,
     }
     *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.flags=AT_REMOVEDIR,
         .path={"/mapped-native-parent"},.length={sizeof("/mapped-native-parent"),0}}};
-    assert(!buffer_request(service,worker,fs,buffer,MD_FS_UNLINK) && !frame->reply.result.error);
+    assert(!buffer_request(service,worker,fs,buffer,MD_FS_UNLINK) && !frame->reply.result.error && !close(parent));
     md_fs_buffer_restricted(service,NULL);
     puts("PASS O_PATH leaf delivery: exact FD without publication, restricted source, flags and identity after unlink");
 }
@@ -1895,6 +1966,8 @@ static void buffer_directory_delivery(struct md_fs_buffer_service *service,
         *frames[0]=(struct md_fs_buffer_frame){.input={.base={fd,-1},.capacity=24}};
         struct md_fs_buffer_request *read=buffer_request(service,worker,resources->fs,buffers,MD_FS_GETDENTS);
         assert(read && frames[0]->reply.result.size==24 && !frames[0]->reply.result.error);
+        assert(md_fs_buffer_receipt(read)==MD_FS_COPYING);
+        int receipts=buffer_receipts;
         assert(lseek(alias,0,SEEK_CUR)==0);
         int callbacks=buffer_callbacks;
         *frames[1]=(struct md_fs_buffer_frame){.input={.base={alias,-1},.flags=SEEK_CUR,.offset=mode==3 ? 5 : 0}};
@@ -1919,6 +1992,7 @@ static void buffer_directory_delivery(struct md_fs_buffer_service *service,
         int expected=callbacks+1+(mode!=2)+(mode!=3);
         while (buffer_callbacks<expected) worker_event(worker);
         assert(buffer_callbacks==expected && !buffer_error);
+        assert(buffer_receipts==receipts+(mode!=2));
         assert(lseek(alias,0,SEEK_CUR)==(mode==1 ? 0 : 1));
         assert(!frames[2]->reply.result.error && frames[2]->reply.result.position==7);
         assert(lseek(independent,0,SEEK_CUR)==7);
@@ -1940,6 +2014,184 @@ static void buffer_directory_delivery(struct md_fs_buffer_service *service,
     printf("PASS mapped directory delivery: %s ordering, independent opens, rejected copy and both cancellation owners\n",
         exact ? "exact OFD" : "conservative inode");
 }
+static int no_descriptor_copy(pid_t actor,const struct md_fd_order *turn,int fd) {
+    assert(actor==getpid() && fd>=0 && md_fd_order_state(turn)==MD_RESOURCE_ORDER_RUNNING);
+    return -ENOSYS;
+}
+static void buffer_watch_identity(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
+        struct md_guest_domain *fs,const struct md_interception_buffer *buffer,struct md_fs_buffer_frame *frame,
+        const char *directory) {
+    char path[PATH_MAX]; assert(snprintf(path,sizeof(path),"%s/watch-identity",directory)<(int)sizeof(path));
+    int reader=open(path,O_CREAT|O_EXCL|O_RDONLY|O_CLOEXEC,0600),observer=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    assert(reader>=0 && observer>=0);
+    int wd=inotify_add_watch(observer,path,IN_CLOSE_NOWRITE); assert(wd>=0);
+    md_fs_buffer_descriptor_capture(service,no_descriptor_copy);
+    unsigned operations[]={MD_FS_WATCH_CONTAINS,MD_FS_WATCH_BYTES,MD_FS_WATCH_READ};
+    for (unsigned i=0;i<sizeof(operations)/sizeof(*operations);++i) {
+        struct md_fs_worker_pause pause={0};
+        assert(!md_fs_worker_pause_begin(worker,&pause)); pause_wait(worker,&pause);
+        *frame=(struct md_fs_buffer_frame){.input={.base={reader,-1}}};
+        struct md_fs_buffer_request *request=NULL;
+        int callbacks=buffer_callbacks;
+        assert(!md_fs_buffer_begin(service,getpid(),fs,operations[i],buffer,&request));
+        unsigned before=md_test_open_fds();
+        assert(!md_fs_buffer_progress(service));
+        unsigned captured=md_test_open_fds();
+        worker_checkpoint(worker,&pause);
+        assert(buffer_callbacks==callbacks+1 && !buffer_error && !buffer_pending);
+        assert(frame->reply.result.error==(i ? -EXDEV : 0) && frame->reply.result.host_fd==!!i
+            && !frame->reply.result.position);
+        struct inotify_event event;
+        assert(read(observer,&event,sizeof(event))==-1 && errno==EAGAIN);
+        assert(captured==before);
+    }
+    const unsigned inspections[]={MD_FS_FSTAT,MD_FS_READLINK};
+    for (unsigned i=0;i<sizeof(inspections)/sizeof(*inspections);++i) {
+        struct md_fs_result control={0};
+        for (int fallback=0;fallback<=1;++fallback) {
+            md_fs_buffer_descriptor_capture(service,fallback ? no_descriptor_copy : NULL);
+            *frame=(struct md_fs_buffer_frame){.input={.base={reader,-1}}};
+            struct md_fs_buffer_request *request=NULL;
+            int callbacks=buffer_callbacks;
+            assert(!md_fs_buffer_begin(service,getpid(),fs,inspections[i],buffer,&request));
+            assert(!md_fs_buffer_progress(service));
+            if (buffer_callbacks!=callbacks && buffer_error==MD_FS_BUFFER_ONESHOT_EXPORT) {
+                assert(buffer_pending==request && !md_fd_inbox_offer(frame->inbox.name,frame->inbox.recipient,reader));
+                ++callbacks;
+                assert(!md_fs_buffer_export_sent(request,0));
+            }
+            while (buffer_callbacks==callbacks) worker_event(worker);
+            assert(!buffer_error && !buffer_pending);
+            if (!fallback) control=frame->reply.result;
+            else {
+                assert(frame->reply.result.error==control.error && frame->reply.result.host_fd==control.host_fd);
+                if (!control.error && !i) assert(S_ISREG(control.info.mode)
+                    && frame->reply.result.info.mode==control.info.mode && frame->reply.result.info.inode==control.info.inode
+                    && frame->reply.result.info.device==control.info.device);
+            }
+            struct inotify_event event;
+            assert(read(observer,&event,sizeof(event))==-1 && errno==EAGAIN);
+        }
+    }
+    md_fs_buffer_descriptor_capture(service,NULL);
+    assert(!close(reader));
+    struct inotify_event event;
+    assert(read(observer,&event,sizeof(event))==sizeof(event) && event.wd==wd && event.mask==IN_CLOSE_NOWRITE);
+    assert(!close(observer) && !unlink(path));
+    puts("PASS watch identity: no transient FD or close event, real close delivered");
+}
+static void cold_watch_read(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
+        const struct md_task_resources *resources,const struct md_interception_buffer *buffer,
+        struct md_fs_buffer_frame *frame,int root) {
+    struct md_guest_domain *fs=resources->fs;
+    *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.flags=IN_NONBLOCK}};
+    assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_CREATE));
+    int watch=buffered_open.fd; assert(watch>=0);
+    buffered_open.fd=-1; md_fs_buffer_open_release(&buffered_open);
+    *frame=(struct md_fs_buffer_frame){.input={.base={watch,root},.flags=IN_CREATE}};
+    assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_ADD));
+    int wd=(int)frame->reply.result.position; assert(wd>0);
+    struct inotify_event event;
+    const struct md_fs_buffer_frame read_request={.input={.base={watch,-1},.capacity=sizeof(event)}};
+    *frame=read_request;
+    md_fs_buffer_descriptor_capture(service,no_descriptor_copy);
+    assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_READ));
+    assert(frame->reply.result.error==-EAGAIN && !frame->reply.result.host_fd);
+    md_fs_buffer_descriptor_capture(service,NULL);
+    *frame=(struct md_fs_buffer_frame){.input={.base={watch,-1},.flags=(unsigned)wd}};
+    assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_REMOVE) && !frame->reply.result.error);
+    md_fs_buffer_descriptor_capture(service,no_descriptor_copy);
+    unsigned before=md_test_open_fds();
+    for (int attempt=0;attempt<4;++attempt) {
+        *frame=read_request;
+        int callbacks=buffer_callbacks;
+        struct md_fs_buffer_request *request=NULL;
+        assert(!md_fs_buffer_begin(service,getpid(),fs,MD_FS_WATCH_READ,buffer,&request));
+        assert(!md_fs_buffer_progress(service));
+        while (buffer_callbacks==callbacks) worker_event(worker);
+        assert(buffer_pending==request && buffer_error==MD_FS_BUFFER_ONESHOT_EXPORT);
+        assert(frame->input.base[0]==watch && frame->inbox.name);
+        if (!attempt) {
+            md_fs_buffer_cancel(&request); buffer_pending=NULL;
+        } else {
+            callbacks=buffer_callbacks;
+            if (attempt>1) assert(!md_fd_inbox_offer(frame->inbox.name,frame->inbox.recipient,watch));
+            assert(!md_fs_buffer_export_sent(request,attempt==1 ? -EMFILE : 0));
+            while (buffer_callbacks==callbacks) worker_event(worker);
+            if (attempt==1) assert(buffer_error==-EMFILE && !buffer_pending);
+            else {
+                assert(buffer_pending==request && !buffer_error && !frame->reply.result.error);
+                assert(frame->reply.result.size==sizeof(event));
+                memcpy(&event,frame->reply.data,sizeof(event));
+                assert(event.wd==wd && event.mask==IN_IGNORED);
+                callbacks=buffer_callbacks;
+                int receipts=buffer_receipts;
+                assert(!md_fs_buffer_ack(request,attempt==2 ? -EFAULT : 0));
+                assert(md_fs_buffer_receipt(request)==MD_FS_SETTLING);
+                while (buffer_callbacks==callbacks) worker_event(worker);
+                assert(!buffer_error && !buffer_pending && buffer_receipts==receipts+1);
+            }
+        }
+        assert(md_test_open_fds()==before);
+    }
+    *frame=read_request;
+    assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_READ));
+    assert(frame->reply.result.error==-EAGAIN && !frame->reply.result.host_fd);
+    md_fs_buffer_descriptor_capture(service,NULL);
+    assert(!close(watch));
+    puts("PASS cold watch read: empty without transfer, cancelled and failed capture, rollback and exact retirement");
+}
+static void shared_watch_identity(struct md_fs_buffer_service *service,struct md_fs_worker *worker,
+        const struct md_task_resources *resources,const struct md_interception_buffer *buffer,
+        struct md_fs_buffer_frame *frame,int root) {
+    struct md_fd_origins *shared=md_fd_origins_fork(resources->files,1);
+    assert(shared==resources->files);
+    const unsigned operations[]={MD_FS_WATCH_CONTAINS,MD_FS_WATCH_BYTES,MD_FS_WATCH_READ};
+    for (unsigned i=0;i<sizeof(operations)/sizeof(*operations);++i) {
+        *frame=(struct md_fs_buffer_frame){.input={.base={-1,-1},.flags=IN_NONBLOCK}};
+        assert(!buffer_request(service,worker,resources->fs,buffer,MD_FS_WATCH_CREATE));
+        int watch=buffered_open.fd; assert(watch>=0);
+        buffered_open.fd=-1; md_fs_buffer_open_release(&buffered_open);
+        *frame=(struct md_fs_buffer_frame){.input={.base={watch,root},.flags=IN_CREATE}};
+        assert(!buffer_request(service,worker,resources->fs,buffer,MD_FS_WATCH_ADD));
+        assert(!frame->reply.result.error && frame->reply.result.position>0);
+        int wd=(int)frame->reply.result.position;
+        *frame=(struct md_fs_buffer_frame){.input={.base={watch,-1},.flags=(unsigned)wd}};
+        assert(!buffer_request(service,worker,resources->fs,buffer,MD_FS_WATCH_REMOVE) && !frame->reply.result.error);
+        md_fs_buffer_descriptor_capture(service,no_descriptor_copy);
+        struct md_fs_worker_pause pause={0};
+        assert(!md_fs_worker_pause_begin(worker,&pause)); pause_wait(worker,&pause);
+        *frame=(struct md_fs_buffer_frame){.input={.base={watch,-1}}};
+        if (operations[i]==MD_FS_WATCH_READ) frame->input.capacity=sizeof(struct inotify_event);
+        struct md_fs_buffer_request *request=NULL;
+        assert(!md_fs_buffer_begin(service,getpid(),resources->fs,operations[i],buffer,&request));
+        assert(!md_fs_buffer_progress(service) && buffer_pending==request && buffer_error==MD_FS_BUFFER_ONESHOT_EXPORT);
+        assert(!md_fd_inbox_offer(frame->inbox.name,frame->inbox.recipient,watch));
+        assert(!md_fs_buffer_export_sent(request,0));
+        assert(dup3(root,watch,O_CLOEXEC)==watch);
+        worker_checkpoint(worker,&pause);
+        assert(!buffer_error && !frame->reply.result.error);
+        if (operations[i]==MD_FS_WATCH_READ) {
+            struct inotify_event event;
+            assert(buffer_pending==request && frame->reply.result.size==sizeof(event));
+            memcpy(&event,frame->reply.data,sizeof(event));
+            assert(event.wd==wd && event.mask==IN_IGNORED);
+            int callbacks=buffer_callbacks;
+            assert(!md_fs_buffer_ack(request,0));
+            while (buffer_callbacks==callbacks) worker_event(worker);
+            assert(!buffer_error && !buffer_pending);
+        } else {
+            assert(!buffer_pending);
+            assert(frame->reply.result.position==(i ? (int)sizeof(struct inotify_event) : 1));
+        }
+        md_fs_buffer_descriptor_capture(service,NULL);
+        *frame=(struct md_fs_buffer_frame){.input={.base={watch,-1}}};
+        assert(!buffer_request(service,worker,resources->fs,buffer,MD_FS_WATCH_CONTAINS));
+        assert(!frame->reply.result.error && !frame->reply.result.position && !close(watch));
+    }
+    md_fd_origins_release(shared);
+    puts("PASS shared watch identity: observations and delivery retain the reader across last close and FD reuse");
+}
 static void buffer_watch_delivery(struct md_fs_buffer_service *service,
         struct md_fs_worker *worker, struct md_guest_domain *fs,
         struct md_interception_buffers *pool, struct md_interception_buffer *buffer,
@@ -1953,9 +2205,18 @@ static void buffer_watch_delivery(struct md_fs_buffer_service *service,
         assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_ADD));
         assert(!frame->reply.result.error && frame->reply.result.position>0);
         int wd=(int)frame->reply.result.position;
+        *frame=(struct md_fs_buffer_frame){.input={.base={watch,-1},.flags=MD_FS_WATCH_PROBE}};
+        assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_BYTES));
+        assert(!frame->reply.result.error && !frame->reply.result.host_fd && !frame->reply.result.position);
         *frame=(struct md_fs_buffer_frame){.input={.base={watch,-1},.flags=(unsigned)wd}};
         assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_REMOVE));
         assert(!frame->reply.result.error);
+        *frame=(struct md_fs_buffer_frame){.input={.base={watch,-1},.flags=MD_FS_WATCH_PROBE}};
+        assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_BYTES));
+        assert(!frame->reply.result.error && frame->reply.result.position==1);
+        *frame=(struct md_fs_buffer_frame){.input={.base={watch,-1}}};
+        assert(!buffer_request(service,worker,fs,buffer,MD_FS_WATCH_BYTES));
+        assert(!frame->reply.result.error && frame->reply.result.position==sizeof(struct inotify_event));
         *frame=(struct md_fs_buffer_frame){.input={.base={watch,-1},.capacity=sizeof(struct inotify_event)}};
         struct md_fs_buffer_request *request=NULL;
         int callbacks=buffer_callbacks;
@@ -2339,6 +2600,7 @@ static void buffer_service_lifetime(const char *store, unsigned cancelled_operat
         md_fs_buffer_open_release(&buffered_open);
         assert(blocked.completed && !close(fd) && !close(gate) && !close(started));
     }
+    buffer_watch_identity(service,worker,resources.fs,&task,frame,store);
     buffer_reopen_delivery(service,worker,resources.fs,&task,frame);
     buffer_leaf_delivery(service,worker,resources.fs,&task,frame);
     buffer_native_path_delivery(service,worker,resources.fs,&task,frame);
@@ -2357,6 +2619,8 @@ static void buffer_service_lifetime(const char *store, unsigned cancelled_operat
     buffer_channel_check(service,worker,tasks,&resources,&identity,&task,frame);
     buffer_received_inspection(service,worker,tasks,&resources,&identity,pool,&task,frame);
     buffer_watch_delivery(service,worker,resources.fs,pool,&task,frame,md_fs_anchor_fd(base));
+    cold_watch_read(service,worker,&resources,&task,frame,md_fs_anchor_fd(base));
+    shared_watch_identity(service,worker,&resources,&task,frame,md_fs_anchor_fd(base));
     buffer_child_admission(service,worker,resources.fs,&wait,&task,frame);
     buffer_resource_delivery(service,worker,&resources,&task,frame,token);
     md_fs_anchor_release(base);

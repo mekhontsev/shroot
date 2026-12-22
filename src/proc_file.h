@@ -181,6 +181,7 @@ struct md_proc_file_io {
     struct md_proc_file *file;
     enum md_proc_file_operation operation;
     int positional, whence, executed, offered;
+    pid_t reader_group;
     int64_t offset, next_position;
     size_t length, read_page, transferred;
     long result;

@@ -38,9 +38,7 @@ enum { MD_DESCRIPTOR_ANONYMOUS=0x10000, MD_DESCRIPTOR_FILESYSTEM };
 long md_descriptor_kind(int fd);
 /* Interception requirements come from the typed owner, not its proc kind. */
 long md_descriptor_duplicate(long nr, const unsigned long *);
-struct md_pair_result { int ends[2],identify; struct md_pair_receipt *receipt; };
-long md_pair_create(long nr,const unsigned long *,struct md_pair_result *);
-void md_pair_cancel(struct md_pair_result *);
-long md_descriptor_pair(long nr,const unsigned long *,struct md_pair_result *);
+enum md_pair_mode { MD_PAIR_ORIGINS, MD_PAIR_ORIGINS_AND_PEER, MD_PAIR_PEER_ONLY };
+long md_descriptor_pair(long nr,const unsigned long *,enum md_pair_mode);
 long md_descriptor_metadata(const struct md_fs *, int fd, long nr, const unsigned long *);
 #endif

@@ -779,6 +779,15 @@ void buffer_complete(struct md_fs_buffer_request *request, pid_t pid, int error)
         export_stat_complete(t,result,error); return;
     }
     CHECK(t && t->fs.call==request);
+    enum md_fs_receipt receipt=md_fs_buffer_receipt(request);
+    if (receipt==MD_FS_SETTLED) {
+        /* The caller copied the reply before sending its receipt. Retire
+         * its frame here; the worker's own pin lasts through this callback. */
+        t->fs.call=NULL;
+        int released=buffer_cleanup(t);
+        buffer_reply(t,error ? error : released);
+        return;
+    }
     if (md_fs_buffer_open_waiting(request) && t->entry.execution && t->entry.control) {
         if (md_fs_buffer_open_ready(request)) file_wait_shared(t,0);
         else CHECK(entry_wait_begin(t,INT64_MAX,file_wait_shared));
@@ -811,7 +820,7 @@ void buffer_complete(struct md_fs_buffer_request *request, pid_t pid, int error)
         direct_status_complete(t,result,error); return;
     }
     if (md_fs_buffer_capture_pending(request)) { capture_start(t,request); return; }
-    if (!md_fs_buffer_ack_pending(request) && !md_fs_buffer_export_pending(request)
+    if (receipt!=MD_FS_COPYING && !md_fs_buffer_export_pending(request)
             && !md_fs_buffer_snapshot_pending(request) && !md_fs_buffer_task_pending(request)) t->fs.call=NULL;
     if (!error) {
         struct md_received_fds *expanded=NULL;
@@ -951,6 +960,9 @@ void buffer_return_progress(struct thread *t) {
             frame->receive.mapped=r->delivery.receipt!=NULL;
             result=result==MD_FD_RETURN_ADMIT && !fd_inbox_required() && md_fd_return_try_single(r)
                 ? MD_FS_BUFFER_RIGHT_INSTALL : 0;
+            if (!result && r->endpoint<0 && !r->vector) {
+                result=md_fd_return_mailbox(r,&frame->inbox.name);
+            }
         }
     }
     t->fs.return_waiting=0;
@@ -1038,6 +1050,7 @@ static void publish_vector(struct thread *t) {
                 +offsetof(struct md_fs_buffer_frame,receipt)+offsetof(struct md_fd_receipt,control)
                 : frame->receive.control};
         struct md_task_helper_request request={.kind=MD_TASK_HELPER_PUBLISH,.publication=&p->vector,
+            .publication_limit=md_process_native_nofile(t->resources.process),
             .flags=frame->receive.flags&MSG_CMSG_CLOEXEC ? O_CLOEXEC : 0};
         error=md_task_helper_begin(helpers,t->pid,t->tgid,&t->fs.registers,&abi,
             t->memory,&p->output,&request,vector_complete,p);
@@ -1056,8 +1069,8 @@ static void publish_vector(struct thread *t) {
     adapter_progress();
 }
 
-static void publish_last_slot(struct thread *t) {
-    if (entry_require_stop(t,MD_CONTEXT_DESCRIPTOR,0,publish_last_slot)) return;
+static void publish_scalar(struct thread *t) {
+    if (entry_require_stop(t,MD_CONTEXT_DESCRIPTOR,0,publish_scalar)) return;
     struct buffer_publication *p=calloc(1,sizeof(*p));
     int error=-ENOMEM;
     if (p) {
@@ -1179,12 +1192,13 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
         buffer_finish_control(t); return;
     }
     case MD_FS_BUFFER_ACK:
-        if (control->args[1] || (long)control->args[0]>0 || (long)control->args[0]<-4095) break;
+        if (!md_fs_buffer_ack_pending(t->fs.call) || control->args[1]
+                || (long)control->args[0]>0 || (long)control->args[0]<-4095) break;
         result=md_fs_buffer_ack(t->fs.call,(int)control->args[0]);
         /* EVENT_WAIT: worker commits or rejects reserved records/cursor;
          * process cancellation retires an unconfirmed delivery. */
         if (!result) return;
-        md_fs_buffer_cancel(&t->fs.call);
+        buffer_cleanup(t);
         break;
     case MD_FS_BUFFER_SENT: {
         if (control->args[1] || (long)control->args[0]>0 || (long)control->args[0]<-4095) break;
@@ -1246,13 +1260,10 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
     }
     case MD_FS_BUFFER_RIGHTS_READY: {
         const struct md_fd_return *r=&t->fs.returned;
-        if (!r->files.table || r->state!=MD_FD_RETURN_PENDING || t->fs.publication
-                || control->args[0] || control->args[1]) break;
-        if (r->endpoint<0) {
-            if (!r->admission || !r->vector || !t->io.receive) break;
-            publish_vector(t); return;
-        }
-        t->fs.return_waiting=1; buffer_return_progress(t); return;
+        if (!r->files.table || r->state!=MD_FD_RETURN_PENDING || t->fs.publication || control->args[1]) break;
+        if (!r->vector) { result=md_fd_return_offer(&t->fs.returned,t->tgid,control->args[0]); break; }
+        if (control->args[0] || !r->admission || !t->io.receive || r->endpoint>=0) break;
+        publish_vector(t); return;
     }
     case MD_FS_BUFFER_RIGHTS_DONE: {
         if (!t->fs.buffer.pool || (long)control->args[0]<-4095) break;
@@ -1260,12 +1271,13 @@ void fs_buffer_control(struct thread *t,const struct supervisor_control_request 
         /* A receive owns this buffer just for publication. Scalar opens
          * still need the same frame to settle the filesystem operation. */
         int release=control->args[1]==MD_BUFFER_RELEASE;
-        if ((control->args[1] && !release) || (release && !t->io.receive)
+        long error=(long)control->args[0];
+        int delegate=control->args[1]==MD_FS_BUFFER_SLOT_HELPER && (error==-EMFILE || error==-ETOOMANYREFS
+            || (!error && r->state==MD_FD_RETURN_HELPER));
+        if ((control->args[1] && !release && !delegate) || (release && !t->io.receive)
                 || (r->files.table && release!=!!r->vector)) break;
-        if ((long)control->args[0]==-EMFILE && fd_inbox_required() && r->admission
-                && r->endpoint>=0 && !r->confirmed && r->state==MD_FD_RETURN_PENDING && !r->vector
-                && !(t->fs.open.flags&O_PATH)) {
-            publish_last_slot(t); return;
+        if (delegate && md_fd_return_slot_available(r)) {
+            publish_scalar(t); return;
         }
         struct md_buffer_span span;
         result=md_buffer_span(&t->fs.buffer,&span);

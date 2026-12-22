@@ -53,6 +53,12 @@ static inline int md_fs_operation_value(unsigned operation) {
 enum { MD_FS_STAT_MOUNT_ID = 1, MD_FS_STAT_CANONICAL = 2, MD_FS_STAT_MOUNT_ROOT = 4,
     MD_FS_STAT_MOUNT = MD_FS_STAT_MOUNT_ID | MD_FS_STAT_MOUNT_ROOT };
 enum { MD_FS_FDINFO_ORDERED_FLAGS = 1 };
+/* WATCH_BYTES normally samples the entire queue (FIONREAD). A read only
+ * needs to know whether a reservation is worth attempting. */
+enum { MD_FS_WATCH_PROBE = 1 };
+static inline int md_fs_watch_observes(unsigned operation) {
+    return operation==MD_FS_WATCH_CONTAINS || operation==MD_FS_WATCH_BYTES;
+}
 /* A proc magic-link description may name another mount tree. It is display
  * text, not an executable identity or a path known to resolve in the caller. */
 enum { MD_FS_PATH_DISPLAY = 1 };
@@ -126,6 +132,9 @@ struct md_fs_request {
     /* Adapter-only kernel path selection, captured in a private task table.
      * Transports resolve it before worker execution; never an OFD substitute. */
     struct md_fs_task_capture capture[2];
+    /* Trusted identity of a reader held by its blocked, sole table owner.
+     * Only for watch observations; never a wire operand or a consumable FD. */
+    const struct stat *watch_stat;
     const struct md_fs_pin_action *on_pin;
     /* Optional trusted provenance for the already captured base descriptors.
      * RPC peers cannot supply pointers or claim another task's mount view. */
@@ -163,7 +172,7 @@ static inline int md_fs_descriptor_fallback(const struct md_fs_request *q) {
     switch (q->operation) {
     case MD_FS_FSTAT: case MD_FS_STATFS: case MD_FS_GETDENTS: case MD_FS_SEEKDIR: case MD_FS_READLINK:
     case MD_FS_ACCESS: case MD_FS_CHMOD: case MD_FS_CHOWN: case MD_FS_UTIMENS:
-    case MD_FS_SYNC: case MD_FS_IOCTL:
+    case MD_FS_SYNC: case MD_FS_IOCTL: case MD_FS_WATCH_BYTES: case MD_FS_WATCH_READ:
         return 1;
     case MD_FS_PATH: return q->mode==MD_FS_PATH_DISPLAY;
     default: return 0;

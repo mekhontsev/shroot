@@ -158,9 +158,11 @@ int md_network_launch_open(const struct md_network_profile *profile,struct md_us
     struct md_network_fabric *fabric=launch->space->fabric;
     pthread_mutex_lock(&fabric->lock);
     fabric->endpoints_enabled=1;
+    launch->space->publish_ports=profile->auto_publish;
     if (profile->policy==MD_NETWORK_NONE) fabric->loopback_parent=launch->temporary_parent;
     error=configure(launch->space,1,htonl(INADDR_LOOPBACK),8);
     if (!error && launch->gateway) {
+        launch->gateway->publish_ports=profile->count!=0;
         error=topology(launch,families);
         if (!error) error=publications(launch->gateway,profile,families);
     }

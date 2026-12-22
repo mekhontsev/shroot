@@ -56,6 +56,9 @@ void md_watch_queue_destroy(struct md_watch_queue *q) {
 }
 int md_watch_queue_lifetime(const struct md_watch_queue *q) { return q->writer; }
 size_t md_watch_queue_bytes(const struct md_watch_queue *q) { return q->bytes; }
+int md_watch_queue_readable(const struct md_watch_queue *q) {
+    return q->error ? q->error : q->head && !q->reserved;
+}
 
 static int signal_ready(struct md_watch_queue *q) {
     char marker = 1;
@@ -110,9 +113,8 @@ int md_watch_queue_emit(struct md_watch_queue *q, int wd, uint32_t mask, uint32_
     return result;
 }
 ssize_t md_watch_queue_reserve(struct md_watch_queue *q, int reader, void *buffer, size_t capacity) {
-    if (q->error) return q->error;
-    if (q->reserved) return -EAGAIN;
-    if (!q->head) return -EAGAIN;
+    int ready=md_watch_queue_readable(q);
+    if (ready<=0) return ready ? ready : -EAGAIN;
     if (capacity < q->head->size) return -EINVAL;
     if (!buffer) return -EFAULT;
     size_t used = 0;

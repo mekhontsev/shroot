@@ -5,7 +5,7 @@
 #include "task_quiesce.h"
 #include "interception.h"
 #include "test_seized_child.h"
-#include "test_one_fd.h"
+#include "test_fd_rights.h"
 #include "test_fd_count.h"
 #include <assert.h>
 #include <elf.h>

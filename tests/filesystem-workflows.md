@@ -55,9 +55,10 @@ Stable O_PATH nofollow sources must preserve the same inode after guest
 rename/unlink; the buffered-open runtime fixture uses a guest-created parent
 and forbids hidden socket RPC. Format-17 revision admission must preserve existing data and
 reject a metadata upgrade while another owner holds the old revision.
-Frozen revision-1/revision-2 SQL and sparse-metadata literals are independent of
-current creation code. Tests compare upgraded/fresh schemas, preserve identities
-and hardlinks, inject ENOSPC and death around revision commits, and reject full
+Frozen SQL for each format-17 revision and sparse-metadata literals are
+independent of current creation code. Tests compare upgraded/fresh schemas,
+read migrated attributes through hardlinks, inject ENOSPC and death around
+revision commits, and reject full
 audits or schema admission on file-operation paths. The shell runner also checks
 an independently generated OCI snapshot, native-revision export/restore and distinct source
 dependencies across persistent scopes. Reopened COW generations must address
@@ -193,6 +194,18 @@ limitations, not successful runtime workarounds. Production integration and
 its ownership limits are described in the [watch contract](../watches.md).
 
 ## Production Watch Checks
+
+Run the guest registration control in Base and Lazy without an installed distribution:
+
+```sh
+python tests/test_resources.py BUILD_DIRECTORY --executor local --case watch-registration
+```
+
+The C fixture checks the store, a tmpfs and a bind alias. Registration,
+updates and failed exclusive creation must leave the queue empty. Data
+opens check live flags, aliases, final close and one-shot retirement. Use
+a real kernel that reports `O_PATH` activity to cover observable private
+pins; a syscall profile alone cannot reproduce those events.
 
 Configure Shroot with `-DSHROOT_BUILD_TESTS=ON`, then build
 `bootstrap supervisor run service watch_guest watch_launch watch_store

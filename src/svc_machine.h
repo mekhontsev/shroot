@@ -13,7 +13,7 @@ typedef long (*md_svc_trace_fn)(int,pid_t,void *,void *);
 struct md_svc_machine_thread {
     unsigned pool_failed;
     int syscall_exit, draining;
-    uintptr_t retry_svc;
+    uintptr_t retry_svc,group_restart_alias;
     uint64_t retry_number;
     uintptr_t signal_alias, signal_svc, signal_sp;
     struct user_pt_regs restored;
@@ -48,6 +48,13 @@ int md_svc_machine_native_entry(const struct md_svc_registry *,uintptr_t pc,long
  * continuation at exit, after the kernel has restored its temporary x7. */
 int md_svc_machine_redirect(md_svc_trace_fn,struct md_svc_machine_thread *,pid_t,const struct user_pt_regs *);
 int md_svc_machine_exit(md_svc_trace_fn,struct md_svc_machine_thread *,pid_t);
+enum md_svc_signal_result {
+    MD_SVC_SIGNAL_UNOWNED,
+    MD_SVC_SIGNAL_DELIVER,
+    MD_SVC_SIGNAL_RETAINED
+};
+/* DELIVER has a guest continuation. RETAINED must resume the private frame,
+ * with the returned signal only for native requeue, never debugger delivery. */
 int md_svc_machine_signal(struct md_svc_registry *,struct md_svc_machine_thread *,pid_t,
     struct md_signal_delivery *,struct md_task_signal_stop *,int *deliver);
 /* Kernel denial at a native alias: retain its action, but publish the original
@@ -55,6 +62,9 @@ int md_svc_machine_signal(struct md_svc_registry *,struct md_svc_machine_thread 
 int md_svc_machine_seccomp(struct md_svc_registry *,pid_t,struct md_task_signal_stop *);
 /* Complete kernel signal delivery before another stop owner borrows registers. */
 int md_svc_machine_signal_committed(md_svc_trace_fn,struct md_svc_registry *,struct md_svc_machine_thread *,pid_t,int status);
+/* A group stop exposes the application restart PC. If a signal is then
+ * injected before retry, the kernel still owns its SA_RESTART decision. */
+int md_svc_machine_group_signal(struct md_svc_machine_thread *,pid_t,struct md_task_signal_stop *);
 /* Reconstruct the guest continuation before publishing queued signals.
  * Return 1 while a native operation must first reach its owned checkpoint. */
 int md_svc_machine_flush(md_svc_trace_fn,struct md_svc_registry *,struct md_svc_machine_thread *,pid_t);

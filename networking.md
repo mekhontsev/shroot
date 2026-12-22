@@ -24,7 +24,7 @@ same store with different policies; they do not implicitly share a network.
 | Omitted or `--network host` | Native host networking; no virtual network or relay |
 | `--network none` | Private loopback without an uplink |
 | `--network bridge` | Prepared private IPv4/IPv6 topology, outbound access and optional port publication |
-| `--network routed` | Logical routed backend for guests that configure their own topology, including container engines |
+| `--network routed` | Guest-managed topology with an uplink and guest-local ports |
 
 Run an Alpine BusyBox HTTP server with a loopback-only published port:
 
@@ -38,8 +38,26 @@ Repeated `-p` / `--publish` accepts `[IPv4:]HOST:GUEST[/tcp|/udp]` or
 `[IPv6]:HOST:GUEST[/tcp|/udp]`; TCP is the default. Omitted addresses bind all host
 IPv4 addresses. Use `127.0.0.1` or `[::1]` for local access only. Ports must be
 1-65535, with at most 128 publications and no ranges or automatic selection.
-Publication requires bridge mode. Conflicts reject the launch and release all
+These mappings require bridge mode. Conflicts reject the launch and release all
 reservations; normal exit and cancellation also release its ports.
+
+Use routed mode for a guest that manages its own interfaces and routes:
+
+```sh
+shroot login debian --user 0:0 --network routed
+shroot login debian --user 0:0 --network routed --publish auto
+```
+
+The first launch keeps service ports and DNAT rules inside the guest. For
+example, a guest DHCP server can bind UDP 67 without reserving host port 67.
+Guest capabilities, port ranges and conflicts still apply. The second launch
+also publishes eligible TCP/UDP sockets and DNAT ports from the initial
+network namespace on the same host port numbers. This lets a host client
+reach dynamically published container ports. It applies to **all** eligible
+services, not just containers: wildcard listeners can be reachable from
+other devices, and a denied or occupied host port fails the corresponding
+bind, listen or rule update. For a fixed set of mappings use bridge instead.
+`--publish auto` is a single routed-only option, not a port mapping.
 
 Bridge addressing can be selected per launch:
 
@@ -234,12 +252,15 @@ launch-owned fabric with an IPv4/IPv6 uplink in its initial namespace. Children 
 offline; configured bridge/veth routes grant connectivity. `network_endpoint`
 retains creation-namespace provenance, logical bind/peer addresses and private
 port translation, never a data OFD. The weak fabric endpoint list unlinks before
-final release. Namespace peers can use identical internal ports. Root-fabric
-explicit binds (including port zero) and listeners reserve real Android ports
+final release. Namespace peers and independent routed launches can use identical
+internal ports. Outbound routing is independent of publication: a guest-local
+receiver takes precedence over the routed fallback to host loopback.
+Only with `--publish auto` do initial-namespace explicit binds (including
+port zero) and listeners on wildcard, loopback or uplink addresses reserve host ports
 through separate forwarding frontends; automatic outgoing binds do not publish
 a listener. Both a published zero-port bind and a first `listen` without
 `bind` select a host-permitted port within the guest's ephemeral range.
-An explicit port keeps the host's denial.
+An explicitly published port keeps the host's denial.
 Guest backing sockets use ephemeral native ports. Conflicts and
 final release belong to the same endpoint/forwarding owners.
 Reuse options apply to guest bindings and public listeners, not to the
@@ -790,6 +811,9 @@ just like guest-local connections, not PREROUTING. Both OUTPUT and INPUT policy
 still apply; DNAT cannot silently bypass a local proxy through a private bridge.
 Other native arrivals retain PREROUTING. This classification occurs only when
 admitting a flow, not on each payload transfer.
+Only the bridge gateway with explicit mappings and the routed launch root
+with `--publish auto` prepare native listeners for DNAT. Other namespaces
+still apply NAT to guest traffic without enumerating or reserving host ports.
 NAT publications are inferred from finite PREROUTING/OUTPUT port predicates by abstract evaluation,
 not a trial packet with guessed source fields. Unbounded publication is rejected.
 Every real flow still evaluates the full predicates, including source addresses.

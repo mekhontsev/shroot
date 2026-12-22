@@ -10,6 +10,7 @@ Already-open descriptors, mmap and descriptor passing use native data IO.
 - [Ownership](#ownership)
 - [Operations](#operations)
 - [Embedded X11 Attachments](#embedded-x11-attachments)
+- [Locked Segments](#locked-segments)
 - [Checks](#checks)
 
 ## Read-Only Anonymous Views
@@ -213,7 +214,7 @@ SQLite work, Binder copy or X11 stream proxy. These mechanisms are available on
 Linux 5.4. The renderer remains app-UID; no host SysV support, root or new
 persistent storage family is required.
 
-## Locked segments
+## Locked Segments
 
 `SHM_LOCK` and `SHM_UNLOCK` operate on a segment, not a particular attachment.
 The owner, creator or a caller with CAP_IPC_LOCK in the IPC owner's user

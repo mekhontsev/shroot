@@ -31,7 +31,8 @@ __asm__(".text\n.balign 4\n.global alias_call\nalias_call:\n"
     ".global alias_svc\nalias_svc:\nsvc #0\nb original_svc+4\n"
     ".global original_svc\noriginal_svc:\nsvc #0\nret\n");
 enum { RESTART=1, ALTSTACK=2, FILTER=4, IGNORE=8, SUPPRESS=16, ESCAPE=32,
-    NATIVE_ENTRY=64, QUIET_RETURN=128, KERNEL_CHILD=256 };
+    NATIVE_ENTRY=64, QUIET_RETURN=128, KERNEL_CHILD=256, GROUP_STOP=512,
+    DIRECT_CONTROL=1024, CATCH_CONT=2048 };
 static struct { volatile int handled; } *shared;
 static unsigned mode;
 static int expected_restart, word;
@@ -93,10 +94,11 @@ static void register_observations(void) {
 static void handler(int number,siginfo_t *info,void *context) {
     ucontext_t *uc=context;
     char stack;
-    assert(number==(mode&KERNEL_CHILD ? SIGCHLD : SIGUSR1));
+    assert(number==(mode&CATCH_CONT ? SIGCONT : mode&KERNEL_CHILD ? SIGCHLD : SIGUSR1));
     assert(info->si_code==(mode&KERNEL_CHILD ? CLD_EXITED : SI_USER));
     if (mode&KERNEL_CHILD) assert(info->si_pid==12345 && info->si_status==7);
-    assert(uc->uc_mcontext.pc==(uintptr_t)original_svc+(expected_restart ? 0 : 4));
+    uintptr_t origin=(uintptr_t)(mode&DIRECT_CONTROL ? alias_svc : original_svc);
+    assert(uc->uc_mcontext.pc==origin+(expected_restart ? 0 : 4));
     assert(expected_restart || (long)uc->uc_mcontext.regs[0]==-EINTR);
     uintptr_t at=(uintptr_t)&stack;
     assert(!!(mode&ALTSTACK)==(at>=(uintptr_t)alternate && at<(uintptr_t)alternate+sizeof(alternate)));
@@ -127,9 +129,50 @@ static void retry_observation(pid_t pid) {
         } else assert(!memcmp(&call,&untouched,sizeof(call)));
     }
 }
+static void group_stop_resume(pid_t pid,struct md_svc_registry *registry,struct md_svc_machine_thread *machine,
+        int data,int status) {
+    for (;;) {
+        assert((unsigned)status>>16==PTRACE_EVENT_STOP);
+        if (registry) assert(!md_svc_machine_signal_committed(signal_trace,registry,machine,pid,status));
+        if (WSTOPSIG(status)==SIGSTOP) break;
+        assert(WSTOPSIG(status)==SIGTRAP);
+        assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
+        status=stop(pid);
+    }
+    struct user_pt_regs stopped;
+    struct iovec io={&stopped,sizeof(stopped)};
+    assert(!ptrace(PTRACE_GETREGSET,pid,(void *)NT_PRSTATUS,&io));
+    assert(stopped.pc==(uintptr_t)(registry ? original_svc : alias_svc));
+    assert(!ptrace(PTRACE_LISTEN,pid,NULL,NULL));
+    assert(!kill(pid,SIGCONT));
+    status=stop(pid);
+    assert((unsigned)status>>16==PTRACE_EVENT_STOP && WSTOPSIG(status)==SIGTRAP);
+    assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
+    status=stop(pid);
+    assert(WSTOPSIG(status)==SIGCONT && !((unsigned)status>>16));
+    if (registry) {
+        assert(machine->group_restart_alias==(uintptr_t)alias_svc);
+        struct md_task_signal_stop observation;
+        md_task_signal_stop_init(&observation,signal_trace);
+        assert(!md_task_signal_registers(pid,&observation));
+        unsigned reads=register_reads;
+        assert(!md_svc_machine_group_signal(machine,pid,&observation));
+        assert(observation.regs.pc==(uintptr_t)alias_svc && register_reads==reads);
+    }
+    assert(write(data,"x",1)==1);
+    assert(!ptrace(PTRACE_CONT,pid,NULL,(void *)(uintptr_t)SIGCONT));
+    if (registry) {
+        status=stop(pid);
+        assert((unsigned)status>>16==PTRACE_EVENT_STOP && WSTOPSIG(status)==SIGTRAP);
+        assert(!md_svc_machine_signal_committed(signal_trace,registry,machine,pid,status));
+        assert(!machine->signal_alias && !machine->group_restart_alias);
+        assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
+    }
+}
 static void run(unsigned selected,int timed) {
     mode=selected; shared->handled=0; word=0;
-    expected_restart=(mode&(IGNORE|SUPPRESS)) || ((mode&RESTART) && !timed);
+    expected_restart=(mode&(IGNORE|SUPPRESS)) || ((mode&GROUP_STOP) && !(mode&CATCH_CONT))
+        || ((mode&RESTART) && !timed);
     int data[2]; assert(!pipe(data));
     pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACESECCOMP,MD_TEST_TRACE_STOPPED);
     if (!pid) {
@@ -139,7 +182,7 @@ static void run(unsigned selected,int timed) {
             |(mode&RESTART ? SA_RESTART : 0)|(mode&ALTSTACK ? SA_ONSTACK : 0)};
         sigemptyset(&action.sa_mask);
         if (mode&IGNORE) action.sa_handler=SIG_IGN;
-        assert(!sigaction(mode&KERNEL_CHILD ? SIGCHLD : SIGUSR1,&action,NULL));
+        assert(!sigaction(mode&CATCH_CONT ? SIGCONT : mode&KERNEL_CHILD ? SIGCHLD : SIGUSR1,&action,NULL));
         if (mode&FILTER) {
             struct sock_filter instructions[]={
                 BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
@@ -169,7 +212,8 @@ static void run(unsigned selected,int timed) {
             assert(result==(expected_restart ? 1 : -EINTR));
             if (expected_restart) assert(byte=='x');
         } else assert(mode&ESCAPE);
-        assert(shared->handled==((mode&(IGNORE|SUPPRESS)) ? 0 : 1));
+        int no_handler=(mode&(IGNORE|SUPPRESS)) || ((mode&GROUP_STOP) && !(mode&CATCH_CONT));
+        assert(shared->handled==!no_handler);
         _exit(0);
     }
     for (;;) {
@@ -223,7 +267,7 @@ static void run(unsigned selected,int timed) {
         return;
     }
     assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
-    int signal=mode&KERNEL_CHILD ? SIGCHLD : SIGUSR1;
+    int signal=mode&GROUP_STOP ? SIGSTOP : mode&KERNEL_CHILD ? SIGCHLD : SIGUSR1;
     assert(!kill(pid,signal));
     int status=stop(pid); assert(WSTOPSIG(status)==signal);
     if (mode&KERNEL_CHILD) {
@@ -234,13 +278,17 @@ static void run(unsigned selected,int timed) {
     struct md_svc_machine_thread machine={0};
     struct md_signal_delivery queue={0};
     int deliver=0;
-    {
+    if (mode&DIRECT_CONTROL) {
+        assert(!ptrace(PTRACE_CONT,pid,NULL,(void *)(uintptr_t)SIGSTOP));
+        group_stop_resume(pid,NULL,NULL,data[1],stop(pid));
+    } else {
         struct md_task_signal_stop observation;
         md_task_signal_stop_init(&observation,signal_trace);
         info_reads=register_reads=0;
         assert(!md_task_signal_info(pid,&observation));
         assert(!md_task_signal_registers(pid,&observation));
-        assert(md_svc_machine_signal(&registry,&machine,pid,&queue,&observation,&deliver)==1 && deliver==signal);
+        assert(md_svc_machine_signal(&registry,&machine,pid,&queue,&observation,&deliver)==MD_SVC_SIGNAL_DELIVER
+            && deliver==signal);
         assert(info_reads==1 && register_reads==1);
         assert(machine.signal_alias==(uintptr_t)alias_svc);
         assert(md_svc_machine_flush(signal_trace,&registry,&machine,pid)==1);
@@ -251,15 +299,49 @@ static void run(unsigned selected,int timed) {
         assert(before.pc==(uintptr_t)alias_svc);
         assert(!ptrace(PTRACE_CONT,pid,NULL,(void *)(intptr_t)(mode&SUPPRESS ? 0 : deliver)));
         status=stop(pid);
-        assert((unsigned)status>>16==PTRACE_EVENT_STOP && !shared->handled);
-        int result=md_svc_machine_signal_committed(signal_trace,&registry,&machine,pid,status);
-        if (result) fprintf(stderr,"signal commit mode=%u timed=%d error=%d\n",mode,timed,result);
-        assert(!result && !machine.signal_alias && !machine.draining);
-        assert(write(data[1],"x",1)==1);
-        assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
+        if (mode&GROUP_STOP) group_stop_resume(pid,&registry,&machine,data[1],status);
+        else {
+            assert((unsigned)status>>16==PTRACE_EVENT_STOP && !shared->handled);
+            int result=md_svc_machine_signal_committed(signal_trace,&registry,&machine,pid,status);
+            if (result) fprintf(stderr,"signal commit mode=%u timed=%d error=%d\n",mode,timed,result);
+            assert(!result && !machine.signal_alias && !machine.draining);
+            assert(write(data[1],"x",1)==1);
+            assert(!ptrace(PTRACE_CONT,pid,NULL,NULL));
+        }
     }
     assert(waitpid(pid,&status,0)==pid && WIFEXITED(status) && !WEXITSTATUS(status));
     assert(!close(data[0]) && !close(data[1]));
+}
+static void retained_frame_signals(pid_t pid,struct md_svc_registry *registry,uintptr_t frame) {
+    uint64_t saved;
+    assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(saved),&saved));
+    const uint64_t cont=UINT64_C(1)<<(SIGCONT-1);
+    uint64_t initial=saved&~cont;
+    assert(!ptrace(PTRACE_SETSIGMASK,pid,(void *)sizeof(initial),&initial));
+    assert(!md_svc_registry_write(pid,frame,&frame,8));
+    assert(!md_svc_registry_write(pid,frame+MD_SVC_OWNER_OFFSET,&registry->sites[0].direct.gate,8));
+    const int signals[]={SIGSTOP,SIGCONT,SIGUSR1};
+    for (unsigned i=0;i<sizeof(signals)/sizeof(*signals);++i) {
+        int signal=signals[i],deliver=-1;
+        uint64_t pending=0;
+        assert(!md_svc_registry_write(pid,frame+MD_SVC_DIRECT_PENDING,&pending,8));
+        struct md_svc_machine_thread machine={0};
+        struct md_signal_delivery delivery={0};
+        struct md_task_signal_stop stop={.trace=signal_trace,.has_regs=1,.has_info=1,
+            .info={.si_signo=signal,.si_code=SI_USER},.regs={.pc=0x9000,.sp=frame+MD_SVC_SLOT_SIZE-16}};
+        assert(md_svc_machine_signal(registry,&machine,pid,&delivery,&stop,&deliver)==MD_SVC_SIGNAL_RETAINED);
+        assert(!md_svc_registry_read(pid,frame+MD_SVC_DIRECT_PENDING,&pending,8) && pending==1);
+        assert(machine.draining && md_signal_delivery_pending(&delivery));
+        assert(delivery.stopping==(signal==SIGSTOP));
+        assert(deliver==(signal==SIGCONT ? signal : 0));
+        assert(delivery.kernel_mask==(signal==SIGCONT ? cont : 0));
+        uint64_t observed;
+        assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(observed),&observed));
+        assert(observed==(initial|delivery.kernel_mask));
+        assert(!ptrace(PTRACE_SETSIGMASK,pid,(void *)sizeof(initial),&initial));
+        md_signal_delivery_clear(&delivery);
+    }
+    assert(!ptrace(PTRACE_SETSIGMASK,pid,(void *)sizeof(saved),&saved));
 }
 static void interrupted_native_frame(void) {
     size_t size=2*MD_SVC_POOL_SIZE;
@@ -273,6 +355,7 @@ static void interrupted_native_frame(void) {
         .direct={.frames=frame,.svc=(uintptr_t)original_svc,.gate=0x4000,.number=SYS_read}};
     struct md_svc_registry registry={.frames=frame,.disabled=1,.sites=&site,.count=1,
         .native={0x2000,0x2020,0x2030}};
+    retained_frame_signals(pid,&registry,frame);
     const struct { unsigned state; uintptr_t pc; int done; } cases[]={
         {MD_NATIVE_READY,0x9000,0},{MD_NATIVE_RUNNING,0x2000,0},
         {MD_NATIVE_RUNNING,0x2020,0},{MD_NATIVE_RUNNING,0x2024,1},
@@ -386,8 +469,13 @@ int main(int argc,char **argv) {
         run_case(flags|KERNEL_CHILD,0);
         run_case(flags|KERNEL_CHILD,1);
     }
-    const unsigned expected[]={77,0,40,21,16};
-    assert(cases==77 && executed==(selected_case<0 ? expected[selected_group] : 1));
+    for (unsigned i=0;i<3;++i) {
+        unsigned stop=GROUP_STOP|(i ? CATCH_CONT : 0)|(i==2 ? RESTART : 0);
+        run_case(stop|DIRECT_CONTROL,0);
+        run_case(stop,0);
+    }
+    const unsigned expected[]={83,0,46,21,16};
+    assert(cases==83 && executed==(selected_case<0 ? expected[selected_group] : 1));
     assert(!munmap(shared,4096));
     printf("PASS native alias signal commit: %u cases; EINTR, restart, restart-block, altstack, filter, ignored, suppressed and longjmp\n",executed);
 }

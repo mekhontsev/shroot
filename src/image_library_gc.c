@@ -4,40 +4,39 @@
 #include "image_publish.h"
 #include "image_registry.h"
 #include "private_tree.h"
+#include "storage_database.h"
 #include "storage_paths.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 struct graph { struct md_library *lib; const char *group, *excluded; int layer; };
 static int sql(sqlite3 *db,const char *text) {
-    int r=sqlite3_exec(db,text,NULL,NULL,NULL);
-    return r==SQLITE_OK ? 0 : r==SQLITE_NOMEM ? -ENOMEM : -EIO;
+    return md_database_result(sqlite3_exec(db,text,NULL,NULL,NULL));
 }
 static int query(sqlite3 *db,const char *text,const char *first,const char *second,sqlite3_stmt **out) {
     *out=NULL;
-    int r=sqlite3_prepare_v2(db,text,-1,out,NULL)==SQLITE_OK ? 0 : -ENOMEM;
-    if (!r && first && sqlite3_bind_text(*out,1,first,-1,SQLITE_STATIC)!=SQLITE_OK) r=-ENOMEM;
-    if (!r && second && sqlite3_bind_text(*out,2,second,-1,SQLITE_STATIC)!=SQLITE_OK) r=-ENOMEM;
+    int r=md_database_result(sqlite3_prepare_v2(db,text,-1,out,NULL));
+    if (!r && first) r=md_database_result(sqlite3_bind_text(*out,1,first,-1,SQLITE_STATIC));
+    if (!r && second) r=md_database_result(sqlite3_bind_text(*out,2,second,-1,SQLITE_STATIC));
     return r;
 }
 static int update(sqlite3 *db,const char *text,const char *first,const char *second) {
     sqlite3_stmt *q=NULL;
     int r=query(db,text,first,second,&q);
-    if (!r && sqlite3_step(q)!=SQLITE_DONE) r=-EIO;
+    if (!r) r=md_database_result(sqlite3_step(q));
     sqlite3_finalize(q); return r;
 }
 static int exists(sqlite3 *db,const char *text,const char *path) {
     sqlite3_stmt *q=NULL;
     int r=query(db,text,path,NULL,&q);
     if (!r) {
-        int step=sqlite3_step(q);
-        r=step==SQLITE_ROW ? 1 : step==SQLITE_DONE ? 0 : -EIO;
+        int step=md_database_step(q);
+        r=step<0 ? step : step==SQLITE_ROW;
     }
     sqlite3_finalize(q); return r;
 }
@@ -91,9 +90,11 @@ static int add_edge(const char *source,void *opaque) {
         : update(edge->db,"INSERT OR IGNORE INTO dependency VALUES(?1,?2)",edge->id,ref);
 }
 static int graph(struct md_library *lib,const char *excluded) {
+    /* Index only the ready queue. An index starting with retained also
+     * invites a scan of all pending nodes for every outgoing edge. */
     int r=sql(lib->json,
         "CREATE TABLE resource(path TEXT PRIMARY KEY,id TEXT UNIQUE NOT NULL,retained INTEGER NOT NULL DEFAULT 0,indegree INTEGER NOT NULL DEFAULT 0);"
-        "CREATE INDEX resource_ready ON resource(retained,indegree,path);"
+        "CREATE INDEX resource_ready ON resource(path) WHERE retained=0 AND indegree=0;"
         "CREATE TABLE dependency(owner TEXT,source TEXT,PRIMARY KEY(owner,source));"
         "CREATE INDEX dependency_source ON dependency(source,owner);");
     struct graph g={.lib=lib,.group="instances",.excluded=excluded};
@@ -103,11 +104,11 @@ static int graph(struct md_library *lib,const char *excluded) {
     sqlite3_stmt *q=NULL;
     if (!r) r=query(lib->json,"SELECT path,id FROM resource",NULL,NULL,&q);
     int step=SQLITE_DONE;
-    while (!r && (step=sqlite3_step(q))==SQLITE_ROW) {
+    while (!r && (step=md_database_step(q))==SQLITE_ROW) {
         struct edge edge={lib->json,(const char *)sqlite3_column_text(q,0),(const char *)sqlite3_column_text(q,1)};
-        r=md_image_source_visit(edge.owner,add_edge,&edge);
+        r=edge.owner && edge.id ? md_image_source_visit(edge.owner,add_edge,&edge) : -ENOMEM;
     }
-    if (!r && step!=SQLITE_DONE) r=-EIO;
+    if (!r && step<0) r=step;
     sqlite3_finalize(q); return r;
 }
 static int check_alias(struct md_library *lib,const struct md_environment *item,void *opaque) {
@@ -147,22 +148,22 @@ static int plan(struct md_library *lib) {
         "UPDATE resource SET retained=1 WHERE id IN kept;"
         "UPDATE resource SET indegree=(SELECT count(*) FROM dependency JOIN resource owner ON owner.id=dependency.owner "
         "WHERE source=resource.id AND owner.retained=0) WHERE retained=0;"
-        "CREATE TABLE removal(sequence INTEGER PRIMARY KEY,path TEXT);");
+        "CREATE TABLE removal(sequence INTEGER PRIMARY KEY,path TEXT NOT NULL);"
+        "CREATE TRIGGER schedule AFTER DELETE ON resource BEGIN "
+        "INSERT INTO removal(path) VALUES(OLD.path);"
+        "UPDATE resource SET indegree=indegree-1 WHERE retained=0 "
+        "AND id IN (SELECT source FROM dependency WHERE owner=OLD.id); END;");
+    /* Each step schedules one dependent and releases its outgoing edges.
+     * Keep the loop outside SQL so chain length never sets trigger depth. */
+    sqlite3_stmt *q=NULL;
+    if (!r) r=query(lib->json,"DELETE FROM resource WHERE path="
+        "(SELECT path FROM resource WHERE retained=0 AND indegree=0 LIMIT 1)",NULL,NULL,&q);
     while (!r) {
-        sqlite3_stmt *q=NULL;
-        r=query(lib->json,"SELECT path FROM resource WHERE retained=0 AND indegree=0 LIMIT 1",NULL,NULL,&q);
-        int step=r ? SQLITE_ERROR : sqlite3_step(q);
-        char *path=NULL;
-        if (!r && step==SQLITE_ROW) { path=strdup((const char *)sqlite3_column_text(q,0)); if (!path) r=-ENOMEM; }
-        else if (!r && step!=SQLITE_DONE) r=-EIO;
-        sqlite3_finalize(q);
-        if (!r && !path) break;
-        if (!r) r=update(lib->json,"INSERT INTO removal(path) VALUES(?1)",path,NULL);
-        if (!r) r=update(lib->json,"UPDATE resource SET retained=2 WHERE path=?1",path,NULL);
-        if (!r) r=update(lib->json,"UPDATE resource SET indegree=indegree-1 WHERE retained=0 "
-            "AND id IN (SELECT source FROM dependency WHERE owner=(SELECT id FROM resource WHERE path=?1))",path,NULL);
-        free(path);
+        r=md_database_result(sqlite3_step(q));
+        if (r || !sqlite3_changes(lib->json)) break;
+        r=md_database_result(sqlite3_reset(q));
     }
+    sqlite3_finalize(q);
     if (!r) { r=exists(lib->json,"SELECT 1 FROM resource WHERE retained=0 LIMIT 1",NULL); if (r>0) r=-ELOOP; }
     return r;
 }
@@ -220,8 +221,11 @@ int md_library_prune(struct md_library *lib) {
     sqlite3_stmt *q=NULL;
     if (!r) r=query(lib->json,"SELECT path FROM removal ORDER BY sequence",NULL,NULL,&q);
     int step=SQLITE_DONE;
-    while (!r && (step=sqlite3_step(q))==SQLITE_ROW) r=md_image_remove((const char *)sqlite3_column_text(q,0),0);
-    if (!r && step!=SQLITE_DONE) r=-EIO;
+    while (!r && (step=md_database_step(q))==SQLITE_ROW) {
+        const char *path=(const char *)sqlite3_column_text(q,0);
+        r=path ? md_image_remove(path,0) : -ENOMEM;
+    }
+    if (!r && step<0) r=step;
     sqlite3_finalize(q);
     if (!r) r=directory(lib,"layers",remove_layer,lib);
     char work[PATH_MAX];

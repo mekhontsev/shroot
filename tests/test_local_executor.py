@@ -126,6 +126,10 @@ class LocalCommands(unittest.TestCase):
                 pass
         self.assertFalse(cases[2]['passed'])
         self.assertEqual(cases[2]['lazyCompleted'], 0)
+        with suite.case('native control', guest=False):
+            pass
+        self.assertTrue(cases[3]['passed'])
+        self.assertNotIn('lazyCompleted', cases[3])
 
     def test_guest_directories_release_only_successful_creations(self):
         suite = Suite.__new__(Suite)

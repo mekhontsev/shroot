@@ -437,6 +437,36 @@ static void receive_batch_snapshot(void) {
     }
 }
 static int socket_error(int socket);
+static void receive_batch_interrupted(int reset) {
+    size_t page=(size_t)sysconf(_SC_PAGESIZE);
+    void *guard=mmap(NULL,page,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(guard!=MAP_FAILED);
+    for (unsigned bad=0;bad<2;++bad) {
+        int s[2]; char first=0,tail=0;
+        unsigned words[]={42,75};
+        assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,s));
+        assert(send(s[0],"x",1,0)==1 && send(s[0],words,sizeof(words),0)==sizeof(words));
+        assert(send(s[0],"q",1,0)==1 && !close(s[0]));
+        if (reset) reset_receiver(s[1]);
+        struct mmsghdr messages[3]={0};
+        struct iovec one={&first,1},two[2],three={&tail,1};
+        two[bad]=(struct iovec){guard,sizeof(*words)};
+        two[1-bad]=(struct iovec){&messages[0].msg_len,sizeof(messages[0].msg_len)};
+        messages[0].msg_hdr=(struct msghdr){.msg_iov=&one,.msg_iovlen=1};
+        messages[1].msg_hdr=(struct msghdr){.msg_iov=two,.msg_iovlen=2};
+        messages[2].msg_hdr=(struct msghdr){.msg_iov=&three,.msg_iovlen=1};
+        int completed=recvmmsg(s[1],messages,3,MSG_DONTWAIT,NULL);
+        assert(completed==1 && first=='x' && !tail);
+        int pending=socket_error(s[1]);
+        ssize_t n=recv(s[1],&tail,1,MSG_DONTWAIT);
+        assert((pending==0 || pending==EFAULT) && (n==1 || (n==-1 && errno==EAGAIN)));
+        printf("OBS interrupted bad-index=%u first-len=%u pending=%d queued=%d\n",
+            bad,messages[0].msg_len,pending,n==1);
+        assert(messages[0].msg_len==1 || messages[0].msg_len==42);
+        assert(!close(s[1]));
+    }
+    assert(!munmap(guard,page));
+}
 static void receive_batch_order(int reset,int fault) {
     /* A later payload may reuse an earlier output, even when publishing
      * that output involved installing a descriptor. The last writer wins. */
@@ -1011,6 +1041,8 @@ int md_test_ancillary_contract(const char *name) {
     else if (!strcmp(name,"receive-batch-snapshot")) receive_batch_snapshot();
     else if (!strcmp(name,"receive-batch-order")) receive_batch_order(0,0);
     else if (!strcmp(name,"receive-batch-order-reset")) receive_batch_order(1,0);
+    else if (!strcmp(name,"receive-batch-interrupted")) receive_batch_interrupted(0);
+    else if (!strcmp(name,"receive-batch-interrupted-reset")) receive_batch_interrupted(1);
     else if (!strcmp(name,"rights-fault")) rights_fault();
     else if (!strcmp(name,"rights-control-fault")) {
         rights_control_fault(1);

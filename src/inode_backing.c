@@ -499,7 +499,7 @@ int md_inode_plan_reopen(struct md_inode_store *s, int original, int flags, int 
     if (r && fd >= 0) close(fd);
     if (!r && native_plan) *completion=md_open_plan(&st);
     if (!r && node.kind==S_IFREG && (flags&(O_NOFOLLOW|O_PATH))==O_NOFOLLOW)
-        completion->pinned_nofollow=1;
+        completion->nofollow_diff=1;
     if (!r) completion->native_leaf=node.native;
     if (!r && device) *completion=(struct md_open_completion){.kind=MD_OPEN_DEVICE,.device=node.rdev,.mode=node.kind};
     return r ? r : fd;

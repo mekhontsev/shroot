@@ -155,9 +155,11 @@ executor. It does not grant protection from Android's OOM killer, implement
 guest memory quotas, or change Android's policy for unrelated processes.
 Unmanaged tasks and inherited native proc descriptors retain native behavior.
 
-`test_process_limits` covers the policy owner; `test_process_oom.py` exercises
-the mounted guest interface. The app-UID policy fixture includes shared-mm and
-vfork checks alongside cold credential calls and application-filter admission.
+`test_process_limits` covers the policy owner. The `guest_process_oom` CTest
+executes `test_process_oom.c` through the mounted guest interface in Base and Lazy,
+using a disposable minimal store. It checks ranges, descriptor offsets, credential
+changes, shared-mm and vfork policy, fork/exec, and private readonly proc mounts.
+Run it with `ctest --test-dir BUILD -R '^guest_process_oom$' --output-on-failure`.
 
 ## Request Context
 

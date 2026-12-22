@@ -748,25 +748,37 @@ static void mounted_proc_link(struct md_inode_store *store,struct md_task_regist
     assert(net);
     for (unsigned i=0;i<2;++i) {
         ssize_t size=readlink(name,expected,sizeof(expected)); assert(size>1);
-        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data))==size && !memcmp(data,expected,size));
+        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data),MD_PROC_LINK_TEXT)==size && !memcmp(data,expected,size));
         struct md_fd_object *object=i ? md_descriptor_inode_new(&task.identity,S_IFIFO|0600)
             : md_network_socket_new(net);
         struct md_fd_origin_update update;
         assert(object && !md_fd_origins_prepare_object(task.files,object,0,&update));
         md_fd_origins_finish(&update,pair[0]); md_fd_object_release(object);
-        assert(md_procfs_readlink(&fs,&view,pin,data,1)==1 && data[0]==expected[0]);
+        assert(md_procfs_readlink(&fs,&view,pin,data,1,MD_PROC_LINK_TEXT)==1 && data[0]==expected[0]);
+        data[0]='?';
+        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data),MD_PROC_LINK_TRAVERSAL)==MD_FS_HOST_PATH);
+        assert(data[0]=='?' && !strcmp(path,name));
         struct md_fs_request q={.operation=MD_FS_READLINK};
         struct md_fs_result result={.fd=-1,.error=MD_FS_HOST_PATH};
         struct md_inode_boundary implicit={.path=name,.capacity=sizeof(name)};
         struct md_fs_output output={.data=data,.capacity=sizeof(data)};
         md_fs_native_boundary(&fs,&implicit,&q,&result,&output);
         assert(!result.error && result.size==(size_t)size && !memcmp(data,expected,size));
+        /* An empty-path read already has a pin. No pathname walk supplied a
+         * mount ID, but the same table turn must still resolve the text. */
+        boundary.proc_link_mount=0;
+        struct md_fs_request held={.operation=MD_FS_READLINK,.directory={pin,-1}};
+        result=(struct md_fs_result){.fd=-1,.error=MD_FS_HOST_PATH};
+        data[0]='?';
+        md_fs_native_descriptor(&fs,&held,&result,&output);
+        assert(!result.error && !result.host_fd && result.size==(size_t)size && !memcmp(data,expected,size));
+        boundary.proc_link_mount=1;
         struct md_fd_order busy={0};
         assert(md_fd_order_begin(task.files,&busy,NULL)==1 && !md_fd_order_start(&busy));
-        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data))==MD_FS_HOST_PATH);
+        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data),MD_PROC_LINK_TEXT)==MD_FS_HOST_PATH);
         assert(!md_fd_order_complete(&busy));
         actor.identity.uid.fs=1001;
-        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data))==MD_FS_HOST_PATH);
+        assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data),MD_PROC_LINK_TEXT)==MD_FS_HOST_PATH);
         actor.identity.uid.fs=task.identity.uid.fs;
         assert(!md_fd_origins_close_range(task.files,pair[0],pair[0],0));
         if (!i) {
@@ -779,8 +791,14 @@ static void mounted_proc_link(struct md_inode_store *store,struct md_task_regist
     int regular=open("/dev/null",O_RDONLY|O_CLOEXEC); assert(regular>=0);
     assert(dup2(regular,pair[0])==pair[0] && !close(regular));
     data[0]='?';
-    assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data))==MD_FS_HOST_PATH && data[0]=='?');
+    assert(md_procfs_readlink(&fs,&view,pin,data,sizeof(data),MD_PROC_LINK_TEXT)==MD_FS_HOST_PATH && data[0]=='?');
     assert(!strcmp(path,name));
+    struct md_fs_request q={.operation=MD_FS_READLINK};
+    struct md_fs_result result={.fd=-1,.error=MD_FS_HOST_PATH};
+    struct md_inode_boundary plain={.path="/dev/null",.capacity=sizeof("/dev/null")};
+    struct md_fs_output output={.data=data,.capacity=sizeof(data)};
+    md_fs_native_boundary(&fs,&plain,&q,&result,&output);
+    assert(result.error==-EINVAL && data[0]=='?');
     store->boundary=NULL;
     assert(!close(pair[0]) && !close(pair[1]) && !close(pin));
     md_pid_namespace_release(ns); md_domain_release(actor.fs);

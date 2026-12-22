@@ -134,6 +134,11 @@ startup, fork/exec/wait, exit status, arguments, environment, hardlink/symlink
 metadata and descriptor isolation. `--depth 3` extends this to eight combinations
 and 24 launches. Both depths pass on the Android Termux host above.
 
+`--case resources` also defaults to two runtimes. It checks PID namespaces,
+message queues, device binds and descriptor metadata with routed networking.
+It verifies the admitted entry mode at every level and counts Lazy completions
+in the innermost runtime. Its native control covers PID selectors only.
+
 The debugger, signal, mapping and wait cases default to one runtime.
 Pass `--depth N` to run the same C workload in the innermost of N runtimes.
 The runner creates a separate store for each level and tries all selected
@@ -180,8 +185,9 @@ This case and `syscall-info` compare the saved first argument with an
 independent native register edit on the same host. The interrupted wait
 must expose that value both at signal delivery and on restart.
 `--native-control` also executes the selected scenarios directly on the host.
-An inherited Android filter can deliver SIGSYS instead of a native TRACE
-for syscall -1 (`skip`); the guest still has to pass that case.
+An independent native probe checks whether the host permits syscall -1
+(`skip`). If unavailable, only its native TRACE control is omitted. Both
+guest modes still have to pass that case.
 `--case signals` reuses the signal-delivery
 and machine-context fixtures under Base and lazy entry, including ignored signals
 and interrupts during native signal-frame construction. Machine-context groups
@@ -331,11 +337,10 @@ independent instances, files, graphical clients, backup and recovery.
 
 - Guest assertions are shared across executor identities. App-UID launchers
   establish the real Zygote context; they do not define a separate Shroot ABI
-  or weaker expected results. For example, `test_proc_inspection.py` runs
-  unchanged under either executor. Proc inspection
-  covers dumpable and protected tasks, absolute and dirfd-relative reads, and stable process start
-  identity. `--busy` exercises an active task; `--fifo` exercises a task parked
-  in FIFO open while its observer has not yet opened the peer.
+  or weaker expected results. For example, `test_proc_inspection_guest.c`
+  supplies the same assertions under either executor. Proc inspection covers
+  dumpable and protected tasks, absolute and dirfd-relative reads, stable
+  process start identity, an active child and a child parked in FIFO open.
 - Record the APK/helper identity, image source, executor UID and firmware/kernel.
   A staged helper validates that helper, not APK packaging or installer delivery.
 - Keep native controls, Shroot component tests and real-application workflows

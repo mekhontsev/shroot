@@ -771,6 +771,7 @@ void proc_io_progress(struct thread *t) {
     if (result>=0) {
         enum md_proc_file_kind kind=md_proc_file_kind(t->proc.io.file);
         t->proc.io.tasks=tasks;
+        t->proc.io.reader_group=t->tgid;
         if (result) proc_read_snapshot(t,kind,md_proc_file_get_node(t->proc.io.file).process);
         if (md_proc_file_oom(kind)) {
             pid_t pid=md_proc_file_get_node(t->proc.io.file).process;
@@ -981,16 +982,16 @@ void proc_lookup_start(struct thread *t) {
     struct md_fd_object *object=md_fd_origins_object(t->resources.files,number,NULL);
     struct md_proc_file *file=md_proc_file_from_object(object);
     if (!file) {
-        unsigned add=nr==SYS_fcntl && (unsigned)args[1]==F_GETFL
-            ? md_fs_anchor_status_flags(md_fs_anchor_direct(object)) : 0;
+        unsigned difference=nr==SYS_fcntl && (unsigned)args[1]==F_GETFL
+            ? md_fs_anchor_status_difference(md_fs_anchor_direct(object)) : 0;
         md_fd_object_release(object);
-        if (add) {
+        if (difference) {
             /* Keep this exact slot through the native status read. Mutable
              * flags and errors are never reconstructed from the open. */
             CHECK(!md_fd_order_move(&t->proc.lookup,&t->descriptors.order));
             t->phase=IDLE;
             t->descriptors.job=MD_FD_USE;
-            t->descriptors.flag_query=add;
+            t->descriptors.flag_query=difference;
             execution_begin(t,call,regs,"pinned-file-flags");
             return;
         }

@@ -2,6 +2,7 @@
 """Guest seccomp and signal contracts, identical for every Android executor."""
 import argparse
 from contextlib import nullcontext
+import json
 from pathlib import Path
 
 from fixture_executor import FixtureExecutor
@@ -11,7 +12,7 @@ from test_oci_services import Suite
 POLICY = ('plain', 'blocked', 'ignored', 'allow', 'errno', 'trap', 'blocked-trap',
           'ignored-trap', 'kill', 'protected-creation', 'modern-mount',
           'modern-mount-filtered', 'modern-mount-denied', 'cold-identity',
-          'cold-identity-denied', 'oom-sharing', 'pid-init-signals', 'process-group-selection',
+          'cold-identity-denied', 'oom-sharing', 'oom-policy', 'pid-init-signals', 'process-group-selection',
           'optional-native-calls', 'clone-fallback', 'unavailable-calls', 'accept-calls', 'socket-service-filter',
           'vfork-shared-socket', 'namespace-service-filter', 'relative-path-filter',
           'proc', 'proc-limits', 'dumpability')
@@ -79,10 +80,15 @@ def main():
     try:
         if args.scratch:
             root, store = suite.base + '/root', suite.base + '/store'
-            suite.command(['mkdir', '-p', root + mount, root + '/proc', root + '/dev'])
+            source_dirs = [root + mount, root + '/proc', root + '/dev']
+            suite.command(['mkdir', '-p', *source_dirs])
+            # A credential drop must still be able to traverse the guest root
+            # even if the host created the disposable tree with umask 077.
+            suite.chmod('755', root, *source_dirs)
+            suite.chmod('1777', root + '/tmp')
             service = suite.base + '/service'
             suite.stage_binary(args.build / 'libshroot_guest_service.so', service)
-            suite.command([service, '--import', root, store])
+            suite.command([service, '--import', root, store, '--preserve-ownership'])
         else:
             store = args.store or suite.installed_environment(args.name)['store']
         binaries = suite.base + '/fixtures'
@@ -101,8 +107,16 @@ def main():
                         output = suite.command(suite.guest(store, '--user', '0:0',
                             *(['--diagnostics'] if args.diagnostics else []),
                             '--env', 'SHROOT_MACHINE_ENTRY=' + str(entry),
+                            '--env', 'SHROOT_TEST_REPORT_ENTRY=1',
                             '--bind-ro', binaries, mount, '--deadline-seconds', '60', '--',
                             mount + '/libshroot_guest_' + fixture + '.so', *options), timeout=75, quiet=True)
+                        prefix = 'SHROOT_ENTRY_ADMISSION '
+                        admissions = record['admissions'] = [
+                            json.loads(line.removeprefix(prefix)) for line in output.splitlines()
+                            if line.startswith(prefix)]
+                        mode = 'lazy' if entry else 'base'
+                        assert [(item.get('requestedMode'), item.get('admittedMode'))
+                                for item in admissions] == [(mode, mode)], admissions
                         assert 'PASS' in output and 'FAIL' not in output, output
                         record['passed'] = True
                     except Exception as error:

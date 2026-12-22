@@ -50,6 +50,14 @@ int pid_gone(pid_t pid);
 void pid_collect(void);
 unsigned long task_exit_option(const struct thread *t);
 int task_trace_options(struct thread *t);
+/* Applied by the next resume. The native task keeps this requirement
+ * across exec and independently of a guest debugger's current options. */
+static inline void task_require_exit(struct thread *t) {
+    if (!t->terminal_observation) {
+        t->terminal_observation=1;
+        t->trace_options_dirty=1;
+    }
+}
 int task_observe_exit(struct thread *t);
 void task_terminal_event(struct thread *t,pid_t pid,int status);
 void task_exit_event(struct thread *t,pid_t pid);

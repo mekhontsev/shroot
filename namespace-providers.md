@@ -378,6 +378,9 @@ options. Both mount APIs create it; bind and mount-namespace copies retain it.
 `2` hides those directories, while `4` always requires inspection permission,
 including for the exception group. `subset=pid` omits non-task root entries.
 Traversal, directory reads and descriptor operations share the same policy.
+An open task directory retains its mount and cursor, not the opener's right
+to enumerate it. Each reader must qualify even for previously buffered entries.
+A denied read leaves the shared position unchanged.
 Inspection captures only group identity, credentials and retirement state from
 the registry, without allocations or unrelated resource pins. It checks fs IDs,
 namespace-scoped CAP_SYS_PTRACE and effective capability coverage. Unprivileged
@@ -494,9 +497,11 @@ bootstrap or a temporary descriptor installed in the caller.
 Readlink resolves retained logical targets before consulting native carriers.
 Both paths retain their process-access checks.
 For descriptor types whose anonymous link name belongs to the kernel, readlink
-uses the pinned proc link under the target's descriptor-table turn. Explicit
-proc mounts and the implicit proc view share this admission. Reading the name
-does not capture or reopen the target, and never authorizes following the link.
+uses the pinned proc link under the target's descriptor-table turn. This also
+applies to `readlinkat(fd, "", ...)` on a retained link: it observes the current
+occupant of the slot, not the object that occupied it at open. Explicit proc
+mounts and the implicit proc view share this admission. Reading the name does
+not capture or reopen the target, and never authorizes following the link.
 Native path names, restricted views and busy tables retain their existing
 resolution path; no untranslated storage path reaches the caller's buffer.
 Typed metadata uses the common `md_fs_info` representation. Providers with a
@@ -936,7 +941,9 @@ snapshots are independently refreshed on demand, with a 100 ms reuse bound; ther
 is no background sampler. CPU uses per-thread native ticks and retains final
 usage at existing exit stops once accounting has been requested. Moving or
 exiting a task settles its CPU usage in the old group without forcing an
-early resample of unrelated tasks. Membership changes invalidate RSS. Processes which
+early resample of unrelated tasks. Migration checks permissions for all selected
+threads but samples only those changing groups. Membership changes invalidate RSS.
+Processes which
 finished before accounting began are not reconstructed. RSS and swap are sampled
 once per process, not once per thread; shared pages between processes may still be
 counted more than once, and these values are not kernel memory-cgroup charges.
@@ -987,8 +994,11 @@ Admission accepts at most 4096 forward-only instructions from a limited
 arithmetic/branch subset, with device-context field reads for CGROUP_DEVICE.
 CGROUP_SKB accepts the same arithmetic subset without packet access, but
 network attachment returns EOPNOTSUPP. Loading is separate from attaching;
-neither action installs a host BPF program. Maps, helpers, loops, JIT/BTF
-exports, pinning, replacement and other attachment types are unavailable.
+neither action installs a host BPF program. Hash maps support keyed operations,
+iteration and lookup by ID. A device program can retain maps and describe
+a map lookup; instruction queries expose the retained map ID in place of
+the loading task's FD. Other map types and helpers, loops, JIT/BTF exports,
+pinning, replacement and other attachment types are unavailable.
 Unavailable bpf commands return EINVAL, as for Linux command feature probes;
 unsupported operations within recognized commands fail explicitly.
 

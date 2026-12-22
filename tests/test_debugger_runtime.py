@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Matched debugger lifecycle and profiler workflows for Shroot and Termux PRoot."""
 import argparse
-from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 
 from test_oci_services import Suite, add_machine_entry_argument, write_script
@@ -13,7 +13,7 @@ from fixture_executor import FixtureExecutor
 from test_proot_debugger import run
 from test_development_runtime import development_sources
 
-TARGET = '/tmp/md-debugger-tests'
+TARGET = './md-debugger-tests'
 DEBUGGER_SOURCE = 'tests/test_debugger_guest.c'
 STRACE_DETACH = r'''
 import selectors
@@ -29,7 +29,7 @@ temporary = tempfile.TemporaryDirectory(prefix='md-strace-detach-')
 pair = socket.socketpair() if socket_mode else None
 program = ['python3', '-u', '-c',
     'import socket; s=socket.socket(fileno=0); print("READY"); '
-    'assert s.recv(1)==b"x"; print("PASS strace-target")'] if socket_mode else ['/tmp/md-debugger-tests', 'strace-target']
+    'assert s.recv(1)==b"x"; print("PASS strace-target")'] if socket_mode else ['./md-debugger-tests', 'strace-target']
 child = subprocess.Popen(program, stdin=pair[1] if pair else subprocess.PIPE,
                          stdout=subprocess.PIPE, text=True)
 if pair:
@@ -74,7 +74,7 @@ try:
     if pair:
         pair[0].sendall(b'x')
     output, _ = child.communicate(None if pair else 'x', timeout=10)
-    assert child.returncode == 0 and 'PASS strace-target' in output, output
+    assert child.returncode == 0 and 'PASS strace-target' in output.splitlines(), output
     print('PASS strace-detach' + ('-socket' if pair else ''))
 finally:
     for process in (tracer, child):
@@ -89,7 +89,7 @@ GDB_ATTACH = r'''
 import subprocess
 import sys
 target = sys.argv[1] if len(sys.argv) > 1 else 'gdb-target'
-child = subprocess.Popen(['/tmp/md-debugger-tests', target],
+child = subprocess.Popen(['./md-debugger-tests', target],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 try:
     # EVENT_WAIT: target readiness and debugger completion; outer launch bounds failures.
@@ -98,9 +98,9 @@ try:
         '-ex', 'set debuginfod enabled off',
         '-ex', 'attach '+str(child.pid), '-ex', 'echo MD_ATTACHED\\n',
         '-ex', 'python assert len(gdb.selected_inferior().threads()) == '
-               + ('41' if target == 'gdb-thread-target' else '1'),
+               + ('41' if target == 'gdb-thread-target' else '1') + '; print("MD_THREADS_OK")',
         '-ex', 'thread apply all bt 8', '-ex', 'echo MD_BACKTRACE\\n',
-        '-ex', 'python assert int(gdb.parse_and_eval("magic_value")) == 42',
+        '-ex', 'python assert int(gdb.parse_and_eval("magic_value")) == 42; print("MD_VALUE_OK")',
         '-ex', 'set var magic_value=43', '-ex', 'detach', '-ex', 'echo MD_DETACHED\\n'],
         capture_output=True, text=True, timeout=20)
     print(result.stdout, result.stderr)
@@ -109,8 +109,8 @@ try:
         assert target.replace('-', '_') in result.stdout, result.stdout
         assert 'corrupt stack' not in result.stdout, result.stdout
     output, _ = child.communicate('x', timeout=10)
-    assert child.returncode == 0 and 'PASS '+target in output
-    assert all(stage in result.stdout for stage in ('MD_ATTACHED', 'MD_BACKTRACE', 'MD_DETACHED'))
+    assert child.returncode == 0 and 'PASS '+target in output.splitlines()
+    assert {'MD_ATTACHED', 'MD_THREADS_OK', 'MD_BACKTRACE', 'MD_VALUE_OK', 'MD_DETACHED'} <= set(result.stdout.splitlines())
     suffix = {'gdb-thread-target': '-threads', 'gdb-poll-target': '-poll',
               'gdb-epoll-target': '-epoll', 'gdb-socket-target': '-socket'}.get(target, '')
     print('PASS gdb-attach' + suffix)
@@ -125,7 +125,7 @@ LLDB = r'''
 import subprocess
 try:
     # EVENT_WAIT: LLDB completes the breakpoint/step/exit workflow; expiry fails it.
-    result = subprocess.run(['lldb', '--batch', '/tmp/md-debugger-step',
+    result = subprocess.run(['lldb', '--batch', './md-debugger-step',
         '-o', 'settings set target.disable-aslr false',
         '-o', 'breakpoint set -n answer', '-o', 'run',
         '-o', 'frame variable input', '-o', 'next', '-o', 'frame variable result',
@@ -143,7 +143,7 @@ GDB_IO = r'''
 import subprocess
 import sys
 target = sys.argv[1] if len(sys.argv) > 1 else 'gdb-io-target'
-child = subprocess.Popen(['/tmp/md-debugger-tests', target],
+child = subprocess.Popen(['./md-debugger-tests', target],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 debugger = None
 try:
@@ -168,7 +168,7 @@ try:
     assert debugger.wait(timeout=10) == 0
     remaining, _ = child.communicate(timeout=10)
     print(remaining)
-    assert child.returncode == 0 and 'PASS '+target in remaining
+    assert child.returncode == 0 and 'PASS '+target in remaining.splitlines()
     output = ''.join(output)
     assert output.count('MD_IO_BREAK') == 16 and 'MD_DETACHED' in output
     assert 'Error while executing Python code' not in output
@@ -198,7 +198,7 @@ if '--selector' in sys.argv[1:]:
     with select.epoll() as queue:
         queue.register(fd, select.EPOLLIN | select.EPOLLERR)
     os.close(fd)
-child = subprocess.Popen(['/tmp/md-debugger-tests', 'gdb-fork-target'],
+child = subprocess.Popen(['./md-debugger-tests', 'gdb-fork-target'],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 debugger = None
 try:
@@ -231,7 +231,7 @@ try:
     assert debugger.wait(timeout=10) == 0
     remaining, _ = child.communicate(timeout=10)
     print(remaining)
-    assert child.returncode == 0 and 'PASS gdb-fork-target' in remaining
+    assert child.returncode == 0 and 'PASS gdb-fork-target' in remaining.splitlines()
     output = ''.join(output)
     assert output.count('Detaching after fork') == 4 and 'exited normally' in output
     assert 'Error while executing Python code' not in output
@@ -244,7 +244,7 @@ finally:
 '''
 GDB_SHM = r'''
 import subprocess
-commands = ['gdb', '--batch', '-nx', '/tmp/md-debugger-tests',
+commands = ['gdb', '--batch', '-nx', './md-debugger-tests',
     '-ex', 'set debuginfod enabled off', '-ex', 'set args shm-target',
     '-ex', 'break shm_marker', '-ex', 'run']
 for _ in range(4):
@@ -259,14 +259,14 @@ except subprocess.TimeoutExpired as error:
     raise
 print(result.stdout, result.stderr)
 assert result.returncode == 0 and result.stdout.count('MD_SHM_BREAK') == 4
-assert 'PASS shm-target' in result.stdout and 'exited normally' in result.stdout
+assert 'PASS shm-target' in result.stdout.splitlines() and 'exited normally' in result.stdout
 assert 'Error while executing Python code' not in result.stderr
 assert '[New ' not in result.stdout
 print('PASS gdb-shm')
 '''
 GDB_JIT = r'''
 import subprocess
-commands = ['gdb', '--batch', '-nx', '/tmp/md-debugger-tests',
+commands = ['gdb', '--batch', '-nx', './md-debugger-tests',
     '-ex', 'set debuginfod enabled off', '-ex', 'set args jit-target',
     '-ex', 'break jit_marker', '-ex', 'run']
 for value in range(37, 41):
@@ -282,18 +282,33 @@ except subprocess.TimeoutExpired as error:
     raise
 print(result.stdout, result.stderr)
 assert result.returncode == 0 and result.stdout.count('MD_JIT_BREAK') == 4
-assert 'PASS jit-target' in result.stdout and 'exited normally' in result.stdout
+assert 'PASS jit-target' in result.stdout.splitlines() and 'exited normally' in result.stdout
 assert 'Error while executing Python code' not in result.stderr
 assert '[New ' not in result.stdout
 print('PASS gdb-jit')
 '''
 
 
+def traced_target(name, checks, forbidden, options=''):
+    log = 'md-debugger-' + name + '.log'
+    errors = 'md-debugger-' + name + '.err'
+    # A negated command is exempt from sh -e. Only grep status 1 means no match.
+    script = [f'strace -f -qq {options} -o {log} {TARGET} {name}-target 2>{errors}',
+              f'cat {errors}', f'test ! -s {errors}']
+    script.extend(f"""test "$(grep -c '{pattern}' {log})" = 4""" for pattern in checks)
+    script += [f"""if grep -E '{forbidden}' {log}; then exit 1; else test "$?" -eq 1; fi""",
+               'echo PASS strace-' + name]
+    return 'strace-' + name, ['/bin/sh', '-ec', '\n'.join(script)]
+
+
 def commands(*, proot=False):
-    cases = [(name, [TARGET, name]) for name in ('attach', 'seize', 'trace-exit', 'syscall', 'syscall-edit-close', 'exec', 'syscall-exec', 'syscall-signal', 'credential-transition', 'mixed', 'wait-signal',
-                                               'syscall-info', 'seccomp-trace', 'syscall-emulation', 'seccomp-interrupt', 'signal-wait-interrupt',
-                                               'pidfd-copy', 'proc-fd', 'service-gates', 'pending-peek',
-                                               'kill-stopped', 'owner-exit', 'exitkill', 'thread-exec', 'syscall-thread-exec', 'clone-untraced', 'shared-files-debugger', 'self-dump-threads', 'self-dump-io', 'perf-event')]
+    cases = [(name, [TARGET, name]) for name in (
+        'attach', 'seize', 'seize-stopped', 'trace-exit', 'syscall', 'syscall-edit-close', 'exec',
+        'syscall-exec', 'syscall-signal', 'credential-transition', 'mixed', 'wait-signal', 'syscall-info',
+        'seccomp-trace', 'syscall-emulation', 'seccomp-interrupt', 'signal-wait-interrupt', 'pidfd-copy',
+        'pidfd-types', 'proc-fd', 'proc-thread', 'service-gates', 'pending-peek', 'kill-stopped',
+        'owner-exit', 'exitkill', 'exitkill-terminal', 'thread-exec', 'syscall-thread-exec',
+        'clone-untraced', 'shared-files-debugger', 'self-dump-threads', 'self-dump-io', 'perf-event')]
     cases += [('filtered-' + name, [TARGET, 'filtered-' + name])
               for name in ('exec', 'syscall-exec', 'thread-exec', 'syscall-thread-exec')]
     cases.append(('strace-detach', ['python3', '-c', STRACE_DETACH]))
@@ -309,48 +324,38 @@ def commands(*, proot=False):
     cases.append(('gdb-shm', ['python3', '-c', GDB_SHM]))
     cases.append(('gdb-jit', ['python3', '-c', GDB_JIT]))
     cases.append(('lldb', ['python3', '-c', LLDB]))
-    cases.append(('gdbserver', ['gdb', '--batch', '-nx', '-x', '/tmp/md-gdbserver.commands']))
+    cases.append(('gdbserver', ['gdb', '--batch', '-nx', '-x', 'md-gdbserver.commands']))
     cases.append(('gprof', ['/bin/sh', '-ec',
         'crt=$(gcc -print-file-name=gcrt1.o)\n'
         'if [ "$crt" = gcrt1.o ] || [ ! -f "$crt" ]; then\n'
         '  echo "UNAVAILABLE gprof: compiler does not supply gcrt1.o"; exit 0\nfi\n'
-        'cd /tmp\ngcc -pg -O0 -g md-debugger-step.c -o md-debugger-profile\n'
+        'gcc -pg -O0 -g md-debugger-step.c -o md-debugger-profile\n'
         './md-debugger-profile\ntest -s gmon.out\n'
-        'gprof ./md-debugger-profile gmon.out | grep answer\necho PASS gprof']))
+        'gprof ./md-debugger-profile gmon.out >md-gprof.out\ngrep answer md-gprof.out\necho PASS gprof']))
     cases.append(('callgrind', ['/bin/sh', '-ec',
-        'valgrind --tool=callgrind --callgrind-out-file=/tmp/md-callgrind.out /tmp/md-debugger-step\n'
-        'grep "fn=.*answer" /tmp/md-callgrind.out\n'
-        'grep -E "summary: [1-9]" /tmp/md-callgrind.out\necho PASS callgrind']))
+        'valgrind --tool=callgrind --callgrind-out-file=md-callgrind.out ./md-debugger-step\n'
+        'grep "fn=.*answer" md-callgrind.out\n'
+        'grep -E "summary: [1-9]" md-callgrind.out\necho PASS callgrind']))
     cases.append(('strace', ['/bin/sh', '-ec',
-        "strace -f -qq -o /tmp/md-debugger-strace.log /bin/sh -c 'cat /etc/passwd >/dev/null; test -r /etc/passwd' 2>/tmp/md-debugger-strace.err\n"
-        "cat /tmp/md-debugger-strace.err\n"
-        "test ! -s /tmp/md-debugger-strace.err\n"
-        "grep -E 'openat\\(AT_FDCWD, \"/etc/passwd\", O_RDONLY(\\|O_LARGEFILE)?\\)' /tmp/md-debugger-strace.log\n"
-        "grep 'execve(' /tmp/md-debugger-strace.log\n"
-        "grep -E 'clone3?\\(' /tmp/md-debugger-strace.log\necho PASS strace"]))
-    cases.append(('strace-shm', ['/bin/sh', '-ec',
-        "strace -f -qq -o /tmp/md-debugger-shm.log /tmp/md-debugger-tests shm-target 2>/tmp/md-debugger-shm.err\n"
-        "cat /tmp/md-debugger-shm.err\n"
-        "test ! -s /tmp/md-debugger-shm.err\n"
-        "test \"$(grep -c '^.*shmat(' /tmp/md-debugger-shm.log)\" = 4\n"
-        "test \"$(grep -c '^.*shmdt(' /tmp/md-debugger-shm.log)\" = 4\n"
-        "! grep -E 'clone3?\\(|close_range\\(0,' /tmp/md-debugger-shm.log\necho PASS strace-shm"]))
-    cases.append(('strace-jit', ['/bin/sh', '-ec',
-        "strace -f -qq -e trace=mprotect,mremap,clone,clone3 -o /tmp/md-debugger-jit.log "
-        "/tmp/md-debugger-tests jit-target 2>/tmp/md-debugger-jit.err\n"
-        "cat /tmp/md-debugger-jit.err\n"
-        "test ! -s /tmp/md-debugger-jit.err\n"
-        "test \"$(grep -c 'mprotect(.*PROT_READ|PROT_EXEC) *= 0' /tmp/md-debugger-jit.log)\" = 4\n"
-        "! grep -E 'mremap\\(|clone3?\\(|= -1' /tmp/md-debugger-jit.log\necho PASS strace-jit"]))
+        "strace -f -qq -o md-debugger-strace.log /bin/sh -ec 'cat /etc/passwd >/dev/null; test -r /etc/passwd' 2>md-debugger-strace.err\n"
+        "cat md-debugger-strace.err\n"
+        "test ! -s md-debugger-strace.err\n"
+        "grep -E 'openat\\(AT_FDCWD, \"/etc/passwd\", O_RDONLY(\\|O_LARGEFILE)?\\)' md-debugger-strace.log\n"
+        "grep 'execve(' md-debugger-strace.log\n"
+        "grep -E 'clone3?\\(' md-debugger-strace.log\necho PASS strace"]))
+    cases.append(traced_target('shm', ('shmat(', 'shmdt('), r'clone3?\(|close_range\(0,'))
+    cases.append(traced_target('jit', ('mprotect(.*PROT_READ|PROT_EXEC) *= 0',),
+                               r'mremap\(|clone3?\(|= -1', '-e trace=mprotect,mremap,clone,clone3'))
     return cases
 
 
 def outcome(name, output):
-    if name == 'perf-event' and 'UNAVAILABLE perf-event errno=' in output:
+    lines = output.splitlines()
+    if name == 'perf-event' and any(line.startswith('UNAVAILABLE perf-event errno=') for line in lines):
         return {'passed': None, 'status': 'unavailable'}
-    if name == 'gprof' and 'UNAVAILABLE gprof: compiler does not supply gcrt1.o' in output:
+    if name == 'gprof' and 'UNAVAILABLE gprof: compiler does not supply gcrt1.o' in lines:
         return {'passed': None, 'status': 'unavailable', 'reason': 'toolchain lacks gcrt1.o'}
-    passed = 'PASS '+name in output
+    passed = 'PASS '+name in lines
     return {'passed': passed, 'status': 'passed' if passed else 'failed'}
 
 
@@ -364,8 +369,36 @@ def debugger_sources():
         'src/process_owner.h', 'src/signal_abi.h')}
 
 
-def compile_debugger(directory):
-    return ['gcc', '-O0', '-g', '-pthread', directory + '/' + DEBUGGER_SOURCE, '-o', TARGET]
+def preparation(cases, fixture, server):
+    """Files, executables and builds relative to either executor's private workspace."""
+    names = {name for name, _ in cases}
+    files, binaries, builds = {}, {}, []
+    if names - {'strace', 'strace-detach-socket', 'gdbserver', 'gprof', 'callgrind', 'lldb'}:
+        if fixture:
+            binaries['md-debugger-tests'] = fixture
+        else:
+            files.update(debugger_sources())
+            builds.append(['gcc', '-O0', '-g', '-pthread', DEBUGGER_SOURCE, '-o', TARGET])
+    if names & {'gdbserver', 'gprof', 'callgrind', 'lldb'}:
+        sources = development_sources()
+        files['md-debugger-step.c'] = sources['/tmp/md-debug.c']
+        if names & {'gdbserver', 'callgrind', 'lldb'}:
+            builds.append(['gcc', '-O0', '-g', 'md-debugger-step.c', '-o', 'md-debugger-step'])
+        if 'gdbserver' in names:
+            if server:
+                binaries['md-gdbserver'] = server
+            program = './md-gdbserver' if server else 'gdbserver'
+            remote = sources['/tmp/md-gdb.commands'].replace('/tmp/md-debug', './md-debugger-step')
+            remote = remote.replace('run\n', f'target remote | {program} --once --no-startup-with-shell '
+                                    '--no-disable-randomization - ./md-debugger-step\ncontinue\n')
+            files['md-gdbserver.commands'] = remote + 'echo PASS gdbserver\\n\n'
+    return files, binaries, builds
+
+
+def record_fixture(report, name, source, digest):
+    report.setdefault('fixtures', {})[name] = digest
+    if name == 'md-gdbserver':
+        report['gdbserverBinary'] = {'path': str(source), 'sha256': digest}
 
 
 def main():
@@ -375,6 +408,7 @@ def main():
     backend.add_argument('--proot')
     backend.add_argument('--instance')
     parser.add_argument('--build', type=Path)
+    parser.add_argument('--fixture', type=Path, help='Use a prebuilt test_debugger_guest instead of compiling it with guest GCC')
     parser.add_argument('--case', action='append', choices=[name for name, _ in commands()])
     parser.add_argument('--diagnostics', action='store_true')
     FixtureExecutor.add_argument(parser)
@@ -387,38 +421,32 @@ def main():
                       or args.executor == 'app'):
         parser.error('runtime and namespace options apply only to Shroot')
     args.output.mkdir(parents=True, exist_ok=True)
-    fixture = debugger_sources()
-    sources = development_sources()
-    step = sources['/tmp/md-debug.c']
-    remote = sources['/tmp/md-gdb.commands'].replace('/tmp/md-debug', '/tmp/md-debugger-step')
-    remote = remote.replace('run\n', 'target remote | gdbserver --once --no-startup-with-shell --no-disable-randomization - /tmp/md-debugger-step\ncontinue\n')
-    if args.gdbserver_binary:
-        remote = remote.replace('| gdbserver ', '| /tmp/md-gdbserver ')
-    remote += 'echo PASS gdbserver\\n\n'
     cases = [(n, a) for n, a in commands(proot=bool(args.proot)) if not args.case or n in args.case]
     assert cases
+    files, binaries, builds = preparation(cases, args.fixture, args.gdbserver_binary)
     if args.proot:
         env = os.environ.copy()
         env['LC_ALL'] = 'C'
         report = {'uid': os.getuid(), 'kernel': os.uname().release, 'cases': []}
         with tempfile.TemporaryDirectory(prefix='md-debugger-') as temporary:
-            for name, text in fixture.items():
+            for name, text in files.items():
                 path = Path(temporary, name)
                 path.parent.mkdir(exist_ok=True)
                 path.write_text(text)
-            Path(temporary, 'md-debugger-step.c').write_text(step)
-            Path(temporary, 'md-gdbserver.commands').write_text(remote)
-            prefix = ['proot-distro', 'login', '--isolated', '--bind', temporary + ':/tmp']
-            if args.gdbserver_binary:
-                prefix += ['--bind', str(args.gdbserver_binary.resolve()) + ':/tmp/md-gdbserver']
+            prefix = ['proot-distro', 'login', '--isolated', '--work-dir', '/tmp', '--bind', temporary + ':/tmp']
+            for name, path in binaries.items():
+                staged = Path(temporary, name)
+                shutil.copyfile(path, staged)
+                staged.chmod(0o755)
+                with staged.open('rb') as binary:
+                    record_fixture(report, name, path, hashlib.file_digest(binary, 'sha256').hexdigest())
             prefix += [args.proot, '--']
-            setup = run(prefix + compile_debugger('/tmp'), env, 30)
-            assert setup['exitCode'] == 0, setup
-            setup = run(prefix + ['gcc', '-O0', '-g', '/tmp/md-debugger-step.c', '-o', '/tmp/md-debugger-step'], env, 30)
-            assert setup['exitCode'] == 0, setup
+            for build in builds:
+                setup = run(prefix + build, env, 30)
+                assert not setup['timedOut'] and setup['exitCode'] == 0, setup
             for name, argv in cases:
                 result = run(prefix + argv, env, 35)
-                result.update(name=name, **(outcome(name, result['output']) if result['exitCode'] == 0
+                result.update(name=name, **(outcome(name, result['output']) if not result['timedOut'] and result['exitCode'] == 0
                                            else {'passed': False, 'status': 'failed'}))
                 report['cases'].append(result)
                 print(name, result, flush=True)
@@ -427,52 +455,42 @@ def main():
     else:
         suite = Suite(args.output, args.build, machine_entry=args.machine_entry, executor=args.executor)
         try:
-            with ExitStack() as cleanup:
-                cleanup.callback(suite.command, ['rm', '-rf', '--', suite.base], quiet=True)
-                directory = '/tmp/md-debugger-src-' + suite.report['id']
-                suite.command(suite.run(args.instance, '--', 'mkdir', '-m', '700', directory))
-                cleanup.callback(suite.command, suite.run(args.instance, '--', 'rm', '-rf', '--', directory))
-                suite.command(suite.run(args.instance, '--', 'mkdir', directory + '/tests', directory + '/src'))
-                for name, text in fixture.items():
+            directory = '/tmp/md-debugger-' + suite.report['id']
+            prefix = suite.run(args.instance, '--entrypoint', '')
+            with suite.guest_directories(prefix, directory, mode=0o700, recursive=True):
+                if DEBUGGER_SOURCE in files:
+                    suite.command([*prefix, '--cwd', directory, '--', 'mkdir', 'tests', 'src'])
+                for name, text in files.items():
                     write_script(suite, args.instance, directory + '/' + name, text)
-                if args.gdbserver_binary:
-                    suite.upload(args.gdbserver_binary, suite.base+'/md-gdbserver')
-                    suite.command(suite.run(args.instance, '--bind-ro', suite.base, '/mnt', '--',
-                                            '/bin/sh', '-ec', 'cp /mnt/md-gdbserver /tmp/md-gdbserver; chmod 755 /tmp/md-gdbserver'))
-                write_script(suite, args.instance, '/tmp/md-debugger-step.c', step)
-                write_script(suite, args.instance, '/tmp/md-gdbserver.commands', remote)
-                suite.command(suite.run(args.instance, '--', *compile_debugger(directory)))
-                suite.command(suite.run(args.instance, '--', 'gcc', '-O0', '-g', '/tmp/md-debugger-step.c', '-o', '/tmp/md-debugger-step'))
+                for build in builds:
+                    suite.command([*prefix, '--cwd', directory, '--', *build])
+                options = ['--cwd', directory, '--env', 'LC_ALL=C', '--env', 'TMPDIR=' + directory]
+                if args.diagnostics:
+                    options.append('--diagnostics')
+                for name, path in binaries.items():
+                    staged = suite.base + '/' + name
+                    digest = suite.stage_binary(path, staged, '755')
+                    record_fixture(suite.report, name, path, digest)
+                    options.extend(['--bind-ro-create', staged, directory + '/' + name])
                 for name, argv in cases:
-                    case = {'name': name, 'passed': False}; suite.report['cases'].append(case)
-                    try:
-                        options = ['--env', 'LC_ALL=C']
-                        if args.diagnostics:
-                            options.append('--diagnostics')
-                        child = (['unshare', '--mount', '--pid', '--fork', '--mount-proc']
-                                 if args.pid_namespace else []) + argv
+                    with suite.case(name) as case:
                         if args.pid_namespace:
                             command = suite.guest(args.instance, *options, '--user', '0:0',
-                                                  '--', '/bin/sh', '-c', 'exec "$@"', 'debugger-test', *child)
+                                                  '--', '/bin/sh', '-c', 'exec "$@"', 'debugger-test',
+                                                  'unshare', '--mount', '--pid', '--fork', '--mount-proc', *argv)
                         else:
-                            command = suite.run(args.instance, *options, *(['--user', '0:0']
-                                if name == 'credential-transition' else []), '--', *argv)
+                            user = ['--user', '0:0'] if name == 'credential-transition' else []
+                            command = [*prefix, *options, *user, '--', *argv]
                         output = suite.command(command, timeout=35)
-                        case.update(outcome(name, output))
-                        assert case['passed'] is not False, output
-                    except Exception as error:
-                        case['error'] = str(error)
-                    print(name, case, flush=True)
+                        result = outcome(name, output)
+                        assert result['passed'] is not False, output
+                        if result['passed'] is None:
+                            case.update(result)
+                    case['status'] = {False: 'failed', True: 'passed', None: 'unavailable'}[case['passed']]
             suite.report['passed'] = all(c['passed'] is not False for c in suite.report['cases'])
         finally:
-            suite.finish()
+            suite.finish_scratch()
         report = suite.report
-    if args.gdbserver_binary:
-        with args.gdbserver_binary.open('rb') as binary:
-            report['gdbserverBinary'] = {'path': str(args.gdbserver_binary),
-                'sha256': hashlib.file_digest(binary, 'sha256').hexdigest()}
-        destination = args.output/'proot.json' if args.proot else suite.output
-        destination.write_text(json.dumps(report, indent=2)+'\n')
     return 0 if report['passed'] else 1
 
 

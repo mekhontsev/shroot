@@ -6,7 +6,8 @@
 #include "mount_stream.h"
 #include "fs_mount_internal.h"
 #include "fs_storage.h"
-#include "test_fd_accounting.h"
+#include "fs_wire.h"
+#include "test_fd_count.h"
 #include "test_fd_capacity.h"
 #include "test_mount_change.h"
 #include "test_mount_fault.h"
@@ -1881,8 +1882,6 @@ static void propagation(const char *base) {
     puts("PASS mount propagation: peer/slave attach and detach, private isolation, graph publication and allocation rollback");
 }
 void test_mount_publication(const char *base) {
-    md_test_prepare_libc_descriptors();
-    md_test_prepare_fd_transfer();
     stream_transactions(); stream_replacement(); bounded_update(base); unordered(base);
     private_publication(base); initial_pivot(base); provider_pins(base);
 }

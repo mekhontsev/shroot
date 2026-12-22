@@ -2,6 +2,8 @@
 #define MD_INTERCEPTION_H
 /* Internal admission only: outside Linux's errno range, never application EINTR. */
 #define MD_BUFFER_ADMIT_RETRY (-8192)
+/* Only the transport's own temporary endpoints use these sites. */
+#define MD_INBOX_SITES(X) X(close) X(socket) X(connect) X(getsockopt)
 #ifndef __ASSEMBLER__
 #include <stdint.h>
 #include "guest_execution.h"
@@ -77,7 +79,10 @@ struct md_interception_abi {
     uintptr_t capture_gate;
     uintptr_t buffer_control;
     uintptr_t task_control, task_call, task_return, task_abort;
-    uintptr_t task_collect, task_collected, task_inbox, inbox_closed, task_clear;
+    uintptr_t task_collect, task_collected, task_inbox, task_clear;
+#define INBOX_SITE(name) uintptr_t inbox_##name;
+    MD_INBOX_SITES(INBOX_SITE)
+#undef INBOX_SITE
     uintptr_t buffer_admit;
     uintptr_t buffer_result;
     uintptr_t buffer_enter;

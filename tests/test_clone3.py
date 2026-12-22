@@ -24,6 +24,9 @@ def main():
         suite.command(['mkdir', directory])
         suite.stage_binary(args.build / binary, directory + '/' + binary)
         suite.command([directory + '/' + binary, '--native'])
+        suite.command([suite.base + '/libshroot_guest_supervisor.so', '--user', '0:0',
+                       suite.executor.native_path(suite.base + '/libshroot_guest_bootstrap.so'),
+                       directory, '/' + binary, '--cgroup-descriptor'])
         with suite.guest_directories(suite.guest(store, '--user', '0:0'), mount):
             for mode in (0, 1):
                 result = suite.command(suite.guest(store, '--user', '0:0',

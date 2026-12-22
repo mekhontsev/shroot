@@ -590,7 +590,7 @@ component_complete:
                 n=readlinkat(directory,next.node.backing,scratch,space);
                 if (n<0) n=-errno;
             } else if (next_mount->backing==MD_MOUNT_PROC)
-                n=md_procfs_readlink(fs,next_mount,next.fd,scratch,space);
+                n=md_procfs_readlink(fs,next_mount,next.fd,scratch,space,MD_PROC_LINK_TRAVERSAL);
             else {
                 n=readlinkat(next.fd,"",scratch,space);
                 if (n<0) n=-errno;
@@ -624,11 +624,15 @@ component_complete:
                 if (!r) { point_close(&current); r=point_native(&current,duplicate(next.fd)); strcpy(name,"."); }
             }
             if (!r) r=point_fd(&walk,&current);
-            if (!r) r=point_fd(&walk,&next);
+            /* An ordinary file open consumes parent/name under its own
+             * admission. A second pin here is unused and observable. */
+            int dentry=observer && observer->inode_dentry && next.logical
+                && !out->boundary && next.node.kind==S_IFREG;
+            if (!r && !dentry) r=point_fd(&walk,&next);
             if (!r) {
                 out->parent=current.fd; current.fd=-1; out->fd=next.fd; next.fd=-1;
                 out->view=view; out->mount=next_mount; strcpy(out->name,name);
-                out->captured_metadata=next.identity; out->metadata_captured=next.metadata_captured;
+                out->captured_metadata=next.identity; out->metadata_captured=dentry || next.metadata_captured;
                 out->private_path=next.private_path;
             }
             point_close(&next); break;

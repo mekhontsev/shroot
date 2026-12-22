@@ -111,13 +111,6 @@ static inline int md_test_fd_fill(struct md_test_fd_fill *fill,int source) {
     return md_test_fd_fill_bounded(source,MD_TEST_FD_LIMIT,fill ? fill->held : NULL,fill ? &fill->count : NULL);
 }
 
-static inline int md_test_fd_fill_child(int source,unsigned slots) {
-    int last=md_test_fd_fill(NULL,source);
-    assert(last>=0 && slots<=1);
-    if (slots) assert(!close(last));
-    return last;
-}
-
 static inline int md_test_fd_vacate(struct md_test_fd_fill *fill) {
     assert(fill->count);
     int fd=fill->held[--fill->count];
@@ -127,6 +120,14 @@ static inline int md_test_fd_vacate(struct md_test_fd_fill *fill) {
 
 static inline void md_test_fd_drain(struct md_test_fd_fill *fill) {
     while (fill->count) md_test_fd_vacate(fill);
+}
+
+static inline int md_test_fd_fill_child(int source,unsigned slots) {
+    struct md_test_fd_fill fill={0};
+    int last=md_test_fd_fill(&fill,source);
+    assert(last>=0 && slots<=fill.count);
+    while (slots--) last=md_test_fd_vacate(&fill);
+    return last;
 }
 
 /* /proc enumeration would itself need a free slot. Only use this for

@@ -105,8 +105,8 @@ static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
             write_pid(out,prefix==4 ? "Pid:" : "NSpid:",pid,f->view,prefix==6);
         } else if (turn && !strncmp(line,"flags:",6)) {
             int marked=md_fd_mark_read(turn,f->number)==1;
-            unsigned add=md_fs_anchor_status_flags(f->origin);
-            if (!marked && !f->subject && !add) { fputs(line,out); continue; }
+            unsigned difference=md_fs_anchor_status_difference(f->origin);
+            if (!marked && !f->subject && !difference) { fputs(line,out); continue; }
             /* Only CLOEXEC belongs to this particular slot. A pending
              * physical setter may not yet be visible in the kernel record. */
             char *end;
@@ -114,7 +114,7 @@ static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
             if (end==line+6 || (*end && *end!='\n') || flags>UINT_MAX) { error=-EPROTO; break; }
             if (marked) flags|=O_CLOEXEC;
             if (f->subject) cloexec=(int)(flags&O_CLOEXEC);
-            else fprintf(out,"flags:\t0%lo\n",flags|add);
+            else fprintf(out,"flags:\t0%lo\n",flags^difference);
         } else if (f->subject) {
             /* Only the slot's CLOEXEC comes from this record. The mount
              * and inode of a projected proc file need not describe its
@@ -261,7 +261,7 @@ void md_fs_fdinfo(struct md_filesystem *fs,const struct md_fs_request *q,
         f->tasks=fs->tasks; f->task=q->fdinfo_slot.task; f->number=q->fdinfo_slot.number;
         f->ordered=!!(q->mode&MD_FS_FDINFO_ORDERED_FLAGS);
         if (q->fdinfo_slot.native_origin) f->origin=md_fs_anchor_retain((struct md_fs_anchor *)q->origin[1]);
-        if (md_fs_anchor_status_flags(f->origin)) f->ordered=1;
+        if (md_fs_anchor_status_difference(f->origin)) f->ordered=1;
     }
     f->view=q->offset ? md_pid_namespace_by_inode((uint64_t)q->offset) : NULL;
     if (q->offset && !f->view && (uint64_t)q->offset!=md_pid_namespace_inode(NULL)) result->error=-ENOENT;

@@ -117,6 +117,8 @@ struct md_inode_store {
     struct mdi_stat_location *stat_location;
     const struct mdi_directory_pins *directory_pins;
     struct md_inode_watches *watches;
+    int path_pin_events; /* zero unknown, negative silent, positive observable */
+    unsigned pin_observers;
     struct mdi_fifo_owner *fifos;
     struct md_inode_statistics *statistics;
     struct mdi_overlay_writer *overlay;

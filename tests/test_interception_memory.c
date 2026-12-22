@@ -305,8 +305,9 @@ int main(void) {
     assert(md_wait_storage_acquire(thread,1)==page && md_wait_storage_address(page)==0x30000);
     md_wait_storage_release(other);
     struct md_interception_memory *image=md_memory_new_image(parent);
+    assert(image);
     struct md_wait_storage *image_page=md_wait_storage_acquire(image,1);
-    assert(image && image_page && !md_wait_storage_address(image_page) && !md_memory_stack_take(image));
+    assert(image_page && !md_wait_storage_address(image_page) && !md_memory_stack_take(image));
     md_wait_storage_release(image_page);
     md_wait_storage_release(child_page); md_wait_storage_release(page);
     md_memory_release(image);

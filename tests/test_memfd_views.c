@@ -5,7 +5,7 @@
 #include "test_fd_count.h"
 #include "test_fd_custody.h"
 #include "test_fd_flags.h"
-#include "test_one_fd.h"
+#include "test_fd_rights.h"
 #include <linux/filter.h>
 #include <linux/memfd.h>
 #include <linux/seccomp.h>

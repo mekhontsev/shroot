@@ -1046,6 +1046,14 @@ static long process_directory_page(struct md_proc_file_io *io,const struct proc_
 }
 static long directory_entries(struct md_proc_file_io *io, void *bytes, size_t capacity) {
     struct md_proc_file *f=io->file;
+    /* Records belong to the OFD, but hidepid is evaluated for each reader,
+     * including after fork, descriptor transfer or a credential change. */
+    const struct md_procfs_policy *policy=md_fs_anchor_proc_policy(f->placement);
+    if (policy && policy->hidepid) {
+        struct md_procfs_reader caller={io->tasks,io->actor.identity,io->actor.pid,io->reader_group};
+        int access=md_procfs_check_pid(caller,policy,f->node.process,1);
+        if (access) return access;
+    }
     char path[64];
     if (f->backing<0) snprintf(path,sizeof(path),"/proc/%d%s",f->node.process,
         f->kind==MD_PROC_FILE_NS_DIRECTORY ? "/ns" : "");

@@ -5,7 +5,7 @@
 #include "storage_database.h"
 #include "test_child.h"
 #include "test_format.h"
-#include "test_one_fd.h"
+#include "test_fd_rights.h"
 #include "test_sql_plan.h"
 #include <assert.h>
 #include <errno.h>

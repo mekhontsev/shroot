@@ -874,6 +874,8 @@ int main(int argc,char **argv) {
     assert(argc==2 || argc==3);
     const char *root=argv[argc-1];
     assert(root[0]=='/' && !mkdir(root,0700));
+    /* Process-wide descriptors must precede even the outermost balance check. */
+    md_test_prepare_libc_descriptors();
     md_test_prepare_fd_transfer();
     unsigned ran=0;
     for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {

@@ -6,7 +6,7 @@
 #include "inode_watch.h"
 #include "inode_view.h"
 #include "inode_overlay.h"
-#include "test_fd_accounting.h"
+#include "test_fd_count.h"
 #include "test_mount_fault.h"
 #include <assert.h>
 #include <dirent.h>
@@ -273,6 +273,31 @@ static void watches(struct md_filesystem *fs, const char *extra) {
     for (unsigned i=0;i<2;++i) md_inode_store_close(peers[i]);
     unsigned before=md_test_open_fds();
     int reader=md_inode_watch_create(fs->store,IN_CLOEXEC|IN_NONBLOCK); assert(reader>=0);
+    /* A silent O_PATH implementation would otherwise hide an unnecessary
+     * open. The walk already has the node and the active store connection. */
+    struct md_inode_store *selected=NULL;
+    assert(!md_fs_storage_get(fs,&fs->mounts->tree->mounts[0],&selected));
+    struct md_inode_statistics stats={0};
+    md_inode_measure(selected,&stats);
+    unsigned connections=policy_connections;
+    struct md_fs_request q={.operation=MD_FS_WATCH_PATH,.directory={-1,reader},
+        .path={"/volume/value",NULL},.flags=IN_CLOSE_NOWRITE|IN_ONLYDIR};
+    assert(call(fs,q,NULL).error==-ENOTDIR);
+    q.flags=IN_CLOSE_NOWRITE;
+    struct md_fs_result file=call(fs,q,NULL);
+    assert(!file.error && file.position>0);
+    q.path[0]="/alias/dir/up";
+    struct md_fs_result alias=call(fs,q,NULL);
+    assert(!alias.error && alias.position==file.position);
+    assert(stats.walk_components && !stats.walk_materializations && policy_connections==connections);
+    md_inode_measure(selected,NULL);
+    assert(!md_inode_watch_remove(fs->store,reader,file.position));
+    union { struct inotify_event align; char bytes[4096]; } events;
+    ssize_t ignored=md_inode_watch_read(fs->store,reader,events.bytes,sizeof(events.bytes),NULL,NULL);
+    size_t cursor=0;
+    struct md_test_watch_event removed;
+    assert(ignored>0 && md_test_watch_next(events.bytes,(size_t)ignored,&cursor,&removed));
+    assert(cursor==(size_t)ignored && removed.mask==IN_IGNORED && removed.wd==file.position);
     int base=subscribe(fs,reader,"/"), mounted=subscribe(fs,reader,"/volume");
     assert(base!=mounted && subscribe(fs,reader,"/alias")==mounted);
     struct md_inode_store *writer=NULL;
@@ -282,7 +307,6 @@ static void watches(struct md_filesystem *fs, const char *extra) {
     assert(!md_inode_unlink(writer,-1,"/watch-moved",0));
     md_inode_store_close(writer);
     put(fs->store,"/watch-base","base");
-    union { struct inotify_event align; char bytes[4096]; } events;
     ssize_t n=md_inode_watch_read(fs->store,reader,events.bytes,sizeof(events.bytes),NULL,NULL);
     assert(n>0);
     const unsigned masks[]={IN_CREATE,IN_MOVED_FROM,IN_MOVED_TO,IN_DELETE};
@@ -714,7 +738,6 @@ static void mixed_graph_custody(const char *base,int projected) {
         : "PASS mixed graph custody: interleaved layered stores, publisher exit and swapped store rejection");
 }
 void test_mount_graph_stores(const char *base) {
-    md_test_prepare_fd_transfer();
     mixed_graph_custody(base,0);
     char scopes[PATH_MAX];
     assert(snprintf(scopes,sizeof(scopes),"%s/scoped-custody",base)<PATH_MAX && !mkdir(scopes,0700));
@@ -795,6 +818,9 @@ void test_mount_storage(const char *base) {
     mount_call(&copy,MD_FS_MOUNT_REMOUNT,MS_REMOUNT|MS_BIND|MS_RDONLY,"/volume",NULL);
     planned(&copy,"/volume/value",O_WRONLY|O_TRUNC,NULL,-EROFS);
     planned(&copy,"/volume/value",O_RDONLY,"shared",0);
+    planned(&copy,"/volume/value",O_RDONLY|O_CREAT,"shared",0);
+    planned(&copy,"/volume/value",O_RDONLY|O_CREAT|O_EXCL,NULL,-EEXIST);
+    planned(&copy,"/volume/missing",O_RDONLY|O_CREAT,NULL,-EROFS);
     planned(&copy,"/alias/value",O_WRONLY|O_TRUNC,"shared",0);
     r=call(&copy,(struct md_fs_request){.operation=MD_FS_OPEN,.directory={-1,-1},
         .path={"/volume/value",NULL},.flags=O_WRONLY},NULL);

@@ -124,8 +124,11 @@ a real delivery stop before debugger publication. The existing private-queue
 scan identifies unused carrier numbers so a blocked signal stays available to
 PEEKSIGINFO and sigwait. If another sender wins the enqueue, the kernel can
 requeue its signal under the next carrier's mask without running guest code.
-Suppression and injection do not expose adapter registers. Untraced
-processes retain kernel job control.
+Suppression and injection do not expose adapter registers. A tracer seizing
+an already group-stopped task also sees its application registers, not the
+resident call frame. LISTEN and continuation use kernel job control. If a
+caught signal follows an interrupted native call, its disposition still
+decides restart or EINTR; observing the stopped PC does not decide it.
 Borrowed interruptible calls cancel through their call owner before publishing
 that stop. Signals recovered from native or provider waits pass the same debugger
 admission as ordinary delivery. Debugger continuation and an already-admitted

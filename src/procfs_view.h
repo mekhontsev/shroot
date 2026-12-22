@@ -36,6 +36,15 @@ int md_procfs_pressure_probe(int proc_root);
 int md_procfs_kernel_snapshot(int upper,int lower);
 int md_procfs_options(const struct md_view_mount *,const struct md_identity *,char *,size_t);
 int md_procfs_check(struct md_filesystem *,const struct md_view_mount *,const char *path,unsigned minimum);
+struct md_procfs_reader {
+    struct md_task_registry *tasks;
+    const struct md_identity *identity;
+    pid_t tid,tgid;
+};
+int md_procfs_inspect_task(struct md_procfs_reader,pid_t native,int native_policy);
+/* The mount policy belongs to the retained placement. Access belongs to the
+ * current reader. Return zero or a guest errno, including ENOENT for hidden PIDs. */
+int md_procfs_check_pid(struct md_procfs_reader,const struct md_procfs_policy *,pid_t native,unsigned minimum);
 int md_procfs_path(const struct md_view_mount *,int,const struct stat *,char *,size_t,int *upper);
 /* Descriptive filesystem-relative name, with this proc mount's PID numbers. */
 int md_procfs_guest_path(const struct md_view_mount *,int,char *,size_t);
@@ -57,6 +66,9 @@ struct md_provider_lookup;
 int md_procfs_step(struct md_filesystem *,struct md_mount_namespace *,struct md_view_mount *,int directory,
     const struct stat *parent,const char *name,const char *tail,int follow_final,uint64_t resolve,
     struct stat *,struct md_provider_lookup **);
-ssize_t md_procfs_readlink(struct md_filesystem *,const struct md_view_mount *,int,void *,size_t);
+/* An anonymous descriptor name is display text, never a path component. */
+enum md_proc_link_use { MD_PROC_LINK_TEXT, MD_PROC_LINK_TRAVERSAL };
+ssize_t md_procfs_readlink(struct md_filesystem *,const struct md_view_mount *,int,void *,size_t,
+    enum md_proc_link_use);
 ssize_t md_procfs_getdents(struct md_filesystem *,const struct md_view_mount *,int,void *,size_t);
 #endif

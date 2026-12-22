@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in smoke test against an authenticated, running Termux:X11 display."""
 import argparse
+from functools import partial
 import os
 from pathlib import Path
 import selectors
@@ -8,6 +9,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
+
+from fixture_executor import guest_directories
 
 
 def main():
@@ -23,12 +27,15 @@ def main():
     address = "/tmp/.X11-unix/X" + str(args.display)
     endpoint = str(Path(os.environ["TMPDIR"]) / ".X11-unix" / ("X" + str(args.display)))
     host = dict(os.environ, DISPLAY=display, XAUTHORITY=str(args.authority.resolve(strict=True)))
-    with tempfile.TemporaryDirectory(prefix="shroot-xauth-") as directory:
+    prefix = [args.cli, *(["--library", args.library] if args.library else []),
+              "exec", args.environment]
+    target = "/tmp/shroot-test-xauth-" + uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(prefix="shroot-xauth-") as directory, \
+            guest_directories(partial(subprocess.check_output, timeout=15), prefix, target):
         shutil.copyfile(args.authority, Path(directory) / "cookie")
-        command = [args.cli, *(["--library", args.library] if args.library else []),
-                   "exec", args.environment, "--env", "DISPLAY=" + display,
-                   "--env", "XAUTHORITY=/tmp/shroot-test-xauth/cookie",
-                   "--bind-ro-create", directory, "/tmp/shroot-test-xauth",
+        command = [*prefix, "--env", "DISPLAY=" + display,
+                   "--env", "XAUTHORITY=" + target + "/cookie",
+                   "--bind-ro", directory, target,
                    "--socket-path", address, endpoint, "--socket-abstract", address, endpoint, "--"]
         info = subprocess.check_output([*command, "/usr/bin/xdpyinfo"], timeout=15)
         assert b"version number:" in info and display.encode() in info
@@ -56,7 +63,7 @@ def main():
         finally:
             window.terminate()
             window.communicate(timeout=15)
-        print("PASS Termux:X11: guest connected, window mapped, button and key received")
+    print("PASS Termux:X11: guest connected, window mapped, button and key received")
 
 
 if __name__ == "__main__":

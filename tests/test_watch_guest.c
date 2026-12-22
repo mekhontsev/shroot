@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "test_filter_count.h"
 #include "test_fd_count.h"
+#include "test_fd_capacity.h"
 #include "test_watch_record.h"
 #include <assert.h>
 #include <errno.h>
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -39,7 +41,12 @@ static ssize_t events(int fd) {
 }
 static int single(const void *data, size_t size, unsigned mask, const char *name) {
     struct md_test_watch_event e;
-    CHECK(md_test_watch_single(data, size, &e));
+    if (!md_test_watch_single(data,size,&e)) {
+        size_t at=0;
+        while (md_test_watch_next(data,size,&at,&e))
+            fprintf(stderr,"expected single %#x, got wd=%d mask=%#x name=%s\n",mask,e.wd,e.mask,e.name);
+        CHECK(0);
+    }
     CHECK(e.mask == mask && !e.cookie && !strcmp(e.name, name ? name : ""));
     CHECK(mask == IN_Q_OVERFLOW ? e.wd == -1 : e.wd > 0);
     return e.wd;
@@ -50,6 +57,74 @@ static int one(int fd, unsigned mask, const char *name) {
 }
 static void create(const char *name) {
     int fd = open(name, O_CREAT | O_EXCL | O_RDWR, 0600); CHECK(fd >= 0); CHECK(!close(fd));
+}
+static void empty_queue(int fd,const char *path,const char *phase) {
+    ssize_t n=read(fd,buffer,sizeof(buffer));
+    if (n>0) {
+        struct md_test_watch_event event;
+        size_t at=0;
+        while (md_test_watch_next(buffer,n,&at,&event))
+            fprintf(stderr,"%s: %s produced wd=%d mask=%#x\n",path,phase,event.wd,event.mask);
+    }
+    CHECK(n==-1 && errno==EAGAIN);
+}
+static void check_open_status(int file,int flags) {
+    int status=md_test_status_flags(file);
+    CHECK((status&(O_ACCMODE|O_NOFOLLOW|O_NONBLOCK))==flags);
+    char path[64];
+    snprintf(path,sizeof(path),"/proc/self/fdinfo/%d",file);
+    int info=open(path,O_RDONLY|O_CLOEXEC); CHECK(info>=0);
+    CHECK(md_test_fdinfo_flags(info)==(unsigned)status);
+    CHECK(!close(info));
+}
+static void registration(const char *path) {
+    create(path);
+    int fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC); CHECK(fd>=0);
+    int wd=inotify_add_watch(fd,path,IN_CLOSE_NOWRITE); CHECK(wd>0);
+    empty_queue(fd,path,"registration");
+    CHECK(inotify_add_watch(fd,path,IN_MASK_ADD|IN_CLOSE_WRITE|IN_OPEN)==wd);
+    empty_queue(fd,path,"mask update");
+    CHECK(inotify_add_watch(fd,path,IN_MASK_CREATE|IN_CLOSE)==-1 && errno==EEXIST);
+    empty_queue(fd,path,"failed registration");
+    CHECK(open(path,O_CREAT|O_EXCL|O_WRONLY,0600)==-1 && errno==EEXIST);
+    empty_queue(fd,path,"exclusive create of an existing file");
+    for (unsigned i=0;i<8;i++) {
+        int flags=(i&1 ? O_WRONLY : O_RDONLY)|(i&2 ? O_NOFOLLOW : 0);
+        int file=open(path,flags|O_CLOEXEC|(i&4 ? O_CREAT : 0),0600); CHECK(file>=0);
+        CHECK(one(fd,IN_OPEN,NULL)==wd);
+        int alias=dup(file); CHECK(alias>=0 && !close(file));
+        empty_queue(fd,path,"open and nonfinal close");
+        check_open_status(alias,flags);
+        CHECK(!fcntl(alias,F_SETFL,O_NONBLOCK));
+        check_open_status(alias,flags|O_NONBLOCK);
+        empty_queue(fd,path,"status queries");
+        CHECK(!close(alias) && one(fd,i&1 ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE,NULL)==wd);
+        empty_queue(fd,path,"event consumption");
+    }
+    CHECK(inotify_add_watch(fd,path,IN_CLOSE_NOWRITE|IN_ONESHOT)==wd);
+    empty_queue(fd,path,"one-shot registration");
+    int file=open(path,O_RDONLY); CHECK(file>=0);
+    empty_queue(fd,path,"one-shot open");
+    CHECK(!close(file));
+    size_t n=events(fd),at=0;
+    struct md_test_watch_event e;
+    CHECK(md_test_watch_next(buffer,n,&at,&e) && e.wd==wd && e.mask==IN_CLOSE_NOWRITE);
+    if (at==n) { n=events(fd); at=0; }
+    CHECK(md_test_watch_next(buffer,n,&at,&e) && e.wd==wd && e.mask==IN_IGNORED && at==n);
+    CHECK(!close(fd) && !unlink(path));
+}
+static int watch_registration(void) {
+    CHECK(!unshare(CLONE_NEWNS));
+    CHECK(!mkdir("/tmp/ram",0700) && !mkdir("/tmp/alias",0700));
+    CHECK(!mount("tmpfs","/tmp/ram","tmpfs",0,"mode=0700"));
+    CHECK(!mount("/tmp/ram","/tmp/alias",NULL,MS_BIND,NULL));
+    registration("/tmp/ram/file");
+    registration("/tmp/alias/file");
+    registration("/tmp/regular");
+    CHECK(!umount2("/tmp/alias",MNT_DETACH) && !umount2("/tmp/ram",MNT_DETACH));
+    CHECK(!rmdir("/tmp/alias") && !rmdir("/tmp/ram"));
+    puts("PASS watch registration: store, tmpfs, bind and final close");
+    return 0;
 }
 static int exec_watch(int fd, int round, int expected) {
     one(fd, IN_CREATE, "exec-event");
@@ -164,6 +239,37 @@ static int guest_filters(int status) {
         }
     }
 }
+static void received_watch_empty(int fd) {
+    struct rlimit saved=md_test_fd_receiver_limit(0);
+    CHECK(fcntl(fd,F_DUPFD_CLOEXEC,0)==-1 && errno==EMFILE);
+    CHECK(read(fd,buffer,sizeof(buffer))==-1 && errno==EAGAIN);
+    struct iovec vec={buffer,sizeof(buffer)};
+    CHECK(readv(fd,&vec,1)==-1 && errno==EAGAIN);
+    CHECK(!readv(fd,&vec,0));
+    CHECK(syscall(SYS_readv,fd,(void *)-1,1)==-1 && errno==EFAULT);
+    int bytes=-1;
+    CHECK(!ioctl(fd,FIONREAD,&bytes) && !bytes);
+    CHECK(!setrlimit(RLIMIT_NOFILE,&saved));
+}
+static void ordinary_socket_reuse(int slot) {
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pair));
+    if (pair[1]==slot) {
+        int swap=pair[0]; pair[0]=pair[1]; pair[1]=swap;
+    } else if (pair[0]!=slot) {
+        CHECK(dup3(pair[0],slot,O_CLOEXEC)==slot && !close(pair[0]));
+    }
+    int bytes=-1;
+    CHECK(write(pair[1],"hello",5)==5);
+    CHECK(!ioctl(slot,FIONREAD,&bytes) && bytes==5);
+    CHECK(read(slot,buffer,sizeof(buffer))==5 && !memcmp(buffer,"hello",5));
+    CHECK(write(pair[1],"ok",2)==2);
+    CHECK(!syscall(SYS_readv,slot,NULL,0));
+    CHECK(syscall(SYS_readv,slot,(void *)-1,1)==-1 && errno==EFAULT);
+    struct iovec vec={buffer,2};
+    CHECK(readv(slot,&vec,1)==2 && !memcmp(buffer,"ok",2));
+    CHECK(!close(slot) && !close(pair[1]));
+}
 static int receive_filtered(void) {
     unsigned before=md_test_open_fds();
     int sockets[2],pipefd[2];
@@ -208,13 +314,14 @@ static int receive_filtered(void) {
     CHECK(fds[0]==-1 && fds[1]==-1 && fds[2]==-1);
     for (unsigned i=0;i<1024;++i) CHECK(fcntl((int)i,F_GETFD)==previous[i]);
     CHECK(guest_filters(guest)==1 && filters()==installed);
-    int slots[3],observed[2];
+    int slots[4],observed[2];
     unsigned available=0;
-    for (int i=0;i<1024 && available<3;++i)
+    for (int i=0;i<1024 && available<4;++i)
         if (previous[i]<0) slots[available++]=i;
-    CHECK(available==3);
+    CHECK(available==4);
     for (int round=0;round<2;++round) {
         receive_fds(sockets[1],fds,3,round,(char)(round+1));
+        CHECK(fcntl(slots[3],F_GETFD)==-1 && errno==EBADF);
         /* Neither cold delivery nor reuse may take an application slot. */
         for (unsigned i=0;i<3;++i) CHECK(fds[i]==slots[i]);
         observed[round]=filters();
@@ -223,9 +330,22 @@ static int receive_filtered(void) {
             CHECK(observed[0]==installed || observed[0]==installed+1);
         } else CHECK(observed[1]==observed[0]);
         CHECK(guest_filters(guest)==1);
+        received_watch_empty(fds[1]);
+        int queued=-1;
+        CHECK(!ioctl(fds[1],FIONREAD,&queued) && !queued);
+        CHECK(fcntl(slots[3],F_GETFD)==-1 && errno==EBADF);
         CHECK(read(fds[1],buffer,sizeof(buffer))==-1 && errno==EAGAIN);
+        CHECK(fcntl(slots[3],F_GETFD)==-1 && errno==EBADF);
         create("/tmp/received-event");
-        one(fds[1],IN_CREATE,"received-event"); CHECK(!unlink("/tmp/received-event"));
+        struct rlimit saved;
+        if (round) {
+            saved=md_test_fd_receiver_limit(0);
+            CHECK(fcntl(fds[1],F_DUPFD_CLOEXEC,0)==-1 && errno==EMFILE);
+            CHECK(syscall(SYS_read,fds[1],(void *)-1,sizeof(buffer))==-1 && errno==EFAULT);
+        }
+        one(fds[1],IN_CREATE,"received-event");
+        if (round) CHECK(!setrlimit(RLIMIT_NOFILE,&saved));
+        CHECK(!unlink("/tmp/received-event"));
         CHECK(write(fds[0],"a",1)==1 && write(fds[2],"b",1)==1);
         char payload[2]; CHECK(read(pipefd[0],payload,sizeof(payload))==2 && !memcmp(payload,"ab",2));
         for (unsigned i=0;i<3;++i) CHECK(!close(fds[i]));
@@ -235,7 +355,13 @@ static int receive_filtered(void) {
     CHECK(!close(sockets[1]));
     CHECK(read(pipefd[0],&byte,1)==0 && !close(pipefd[0]));
     CHECK(!close(guest));
-    CHECK(md_test_open_fds()==before);
+    ordinary_socket_reuse(slots[1]);
+    unsigned after=md_test_open_fds();
+    if (after!=before) {
+        fprintf(stderr,"filtered receipt: FDs %u -> %u\n",before,after);
+        md_test_dump_fds();
+    }
+    CHECK(after==before);
     printf("PASS sandboxed receive: denied peek, watch FD %d reused, filters %d/%d/%d, guest=1, inotify events and pipe EOF\n",
         slots[1],installed,observed[0],observed[1]);
     return 0;
@@ -370,6 +496,7 @@ static int quotas(void) {
     return 0;
 }
 int main(int argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"registration")) return watch_registration();
     if (argc==2 && !strcmp(argv[1],"copy-received")) return copy_received_watch();
     if (argc==2 && !strcmp(argv[1],"quotas")) return quotas();
     if (argc == 2 && !strcmp(argv[1], "receive-filtered")) return receive_filtered();
@@ -569,7 +696,10 @@ int main(int argc, char **argv) {
     puts("PASS queued SCM_RIGHTS lifetime, descriptor reuse and unrelated native reads"); fflush(stdout);
     child = fork(); CHECK(child >= 0);
     if (!child) {
-        fd = inotify_init1(IN_NONBLOCK); CHECK(fd >= 0);
+        /* Leave the startup library's low slots free on every exec. Moving
+         * its O_NOFOLLOW opens would legitimately arm another status slot. */
+        int reader = inotify_init1(IN_NONBLOCK | IN_CLOEXEC); CHECK(reader >= 0);
+        fd = fcntl(reader,F_DUPFD,32); CHECK(fd==32 && !close(reader));
         CHECK(inotify_add_watch(fd, ".", IN_CREATE) > 0);
         create("exec-event");
         return exec_watch(fd, 64, 0);

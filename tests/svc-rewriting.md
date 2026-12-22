@@ -240,50 +240,22 @@ entry, plus a differing guest-identity control.
 
 ## Common-Entry Acceptance
 
-The qualified device is an NX809J, Android 16, kernel 6.12.23, with Alpine 3.23.6
-for stock application workloads. User and Shell use the same executable and
-fixture contracts. This is not coverage of another firmware or a physical 5.15
-kernel. The full SVC suite, signal-checkpoint suite, cooperative-entry contracts,
-and the supervisor-state, namespace, control-event, FS-buffer, FD-observation and
-task-mapping resource groups check completion, interruption, policy publication
-and original-context fallback
-independently of timing. Stock sandboxed headless Chromium with software video,
-Docker and Podman exercise real programs;
-their lazy completion counts are separate from merely starting successfully.
+The full SVC and signal-checkpoint suites, cooperative-entry contracts and
+affected supervisor, namespace, FS-buffer, FD-observation and task-mapping
+resource groups check completion, interruption, policy publication and
+original-context fallback independently of timing. Run Base controls alongside
+Lazy and require nonzero Lazy completions with zero unknown outcomes; a
+successful application launch alone does not establish Lazy coverage. Repeat
+affected checks under the supported host profiles and at the nesting depth
+that exposed a defect. Record the exact runtime, host kernel, page size and
+executor with each result.
 
-The interleaved Shell comparison uses the saved `a383439f` runtime as reference,
-not Base. Both runtimes have lazy entry enabled. File batches contain 16 blocks
-of 1,024 operations, over four rounds;
-readiness contains 10,000 calls under a guest ALLOW filter, over four rounds.
-Timings have statistics disabled. CPU-frequency observations, per-command CPU
-usage, binary hashes and complete samples are in the run receipts. A separate
-12-round readiness repeat reverses the initial four-round timing difference;
-frequency changes prevent treating either aggregate as a stable speedup or
-slowdown. Those samples are retained in
-`build/common-entry-benchmark-readiness-repeat/`.
-
-In three interleaved 30-second Chromium video/input pairs against that reference,
-median supervisor-thread CPU was 20.63% versus 20.56%, and process CPU including
-its worker was 27.23% versus 26.73%. Median input latency was 29.81 versus
-25.03 ms. These counters exclude guest-process and Android compositor CPU;
-this series does not establish a general browser speedup. Frequency observations
-cover each command envelope, not a particular thread. Receipts are in
-`build/common-entry-browser-qualified-{0,1,2}-{reference,current}/`.
-
-Separate two-round Base/lazy video/input checks pass in both User and Shell.
-Instrumented 15-second runs complete 9,273 filtered calls in Shell and 10,298
-in User, with zero unknown entry outcomes. Guest-local native decisions total
-5,094 and 4,556 respectively; shared task completions total 4,455 and 4,433.
-These categories are not additive syscall totals. Context counters still show
-substantial wait and memory ownership: acceleration is not elimination of every
-ptrace stop. Browser receipts and nonblank captures are in
-`build/common-entry-browser-{shell,app}/` and the corresponding `browser-counts`
-directories. These are software headless checks, not GPU or HDMI qualification.
-
-File, readiness and startup receipts are in
-`build/common-entry-benchmark-{files,readiness,startup}/`. Base/lazy comparisons
-measure the complete lazy mechanism; reference/current comparisons isolate this
-change. Neither should be presented as the other.
+For performance comparisons, use identical workloads and visibility guarantees,
+disable statistics during timed runs and collect completion evidence separately.
+Measure the guest, supervisor and helpers; fewer ptrace stops alone do not
+establish an end-to-end gain. Software headless browser checks do not qualify
+GPU output or a physical display. Use the [distribution matrix](validation-matrix.md)
+for application-level coverage and its current limitations.
 
 ## Regression Commands
 

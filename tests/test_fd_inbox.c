@@ -87,6 +87,25 @@ static void join_last_slot(void) {
     assert(md_fd_inbox_joined(listener,getppid(),pair)==-EACCES);
     close(listener);
 }
+static void rejected_offer(void) {
+    uint64_t name;
+    int listener=md_fd_inbox_open(&name);
+    int fd=eventfd(9,EFD_CLOEXEC);
+    assert(listener>=0 && fd>=0);
+    int next=dup(fd);
+    assert(next>=0 && !close(next));
+    /* A temporary socket must neither become its own source nor hand the
+     * description to a listener with a different process identity. */
+    assert(md_fd_inbox_offer(name,getpid(),next)==-EBADF);
+    assert(md_fd_inbox_offer(name,getpid()+1,fd)==-EACCES);
+    int peer=md_fd_inbox_accept(listener,getpid());
+    assert(peer==next);
+    char byte;
+    assert(!read(peer,&byte,1));
+    eventfd_t n;
+    assert(!eventfd_read(fd,&n) && n==9);
+    assert(!close(peer) && !close(listener) && !close(fd));
+}
 static void truncated(unsigned bytes,unsigned rights) {
     struct sockaddr_un address; socklen_t size;
     int inbox=md_fd_inbox_listen(&address,&size);
@@ -103,6 +122,7 @@ static void truncated(unsigned bytes,unsigned rights) {
 }
 int main(void) {
     join_last_slot();
+    rejected_offer();
     truncated(2,1);
     truncated(1,2);
     receive(MD_GUEST_BUFFER,4096,0,-1);

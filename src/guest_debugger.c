@@ -3,6 +3,7 @@
 #include "pid_calls.h"
 #include "task_pending.h"
 #include "task_registers.h"
+#include "wait_selector.h"
 #include "resource_abi.h"
 #include <elf.h>
 #include <errno.h>
@@ -17,9 +18,6 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#ifndef P_PIDFD
-#define P_PIDFD 3
-#endif
 
 struct inferior {
     struct inferior *next,*indexed;
@@ -30,8 +28,8 @@ struct inferior {
     uid_t uid;
     unsigned long options, message;
     uint64_t syscall_marker;
-    int stopped, status, step, terminal;
-    int seized, pending, syscall_mode, syscall_stop;
+    int stopped, status, terminal;
+    int seized, pending, resume_request, syscall_stop;
     struct ptrace_syscall_info syscall;
     struct rusage usage;
     siginfo_t info;
@@ -114,6 +112,7 @@ static int add(struct md_debugger *d, pid_t pid, pid_t owner, unsigned long opti
     struct inferior *p=calloc(1,sizeof(*p));
     if (!p) return -ENOMEM;
     *p=(struct inferior){.next=d->inferiors,.pid=pid,.owner=owner,.options=options,
+        .resume_request=PTRACE_CONT,
         .number=d->host.visible_pid ? d->host.visible_pid(owner,pid) : pid,
         .group=getpgid(pid)};
     d->inferiors=p; index_add(d,p);
@@ -159,19 +158,12 @@ static int pending_peek_copy(void *context,const siginfo_t *info) {
     p->output+=sizeof(value);
     return ++p->copied==p->limit;
 }
-static int selected(struct md_debugger *d,pid_t owner,const struct seccomp_data *call,struct inferior *p) {
+static int selected(struct md_debugger *d,pid_t owner,struct md_wait_selector selector,struct inferior *p) {
     if (!p->number) return 0;
-    int id=call->nr==SYS_waitid;
-    pid_t wanted=(pid_t)call->args[id];
-    if (id) {
-        if (call->args[0]==P_ALL) return 1;
-        if (call->args[0]==P_PID) return wanted==p->number;
-        if (call->args[0]!=P_PGID || wanted<0) return 0;
-    } else {
-        if (wanted==-1 || wanted>0) return wanted==-1 || wanted==p->number;
-        if (wanted==INT32_MIN) return 0;
-        wanted=-wanted;
-    }
+    pid_t wanted=selector.id;
+    if (selector.type==P_ALL) return 1;
+    if (selector.type==P_PID) return wanted==p->number;
+    if (selector.type!=P_PGID || wanted<0) return 0;
     /* setpgid and setsid can change a live inferior's group after attach.
      * A queued terminal event must never look up a potentially reused PID. */
     if (!p->terminal) {
@@ -232,10 +224,11 @@ static int wait_result(struct md_debugger *d, pid_t owner,const struct seccomp_d
     struct inferior *chosen=NULL,*exact=NULL;
     *children=0;
     int id=call->nr==SYS_waitid;
-    int directed=id ? call->args[0]==P_PID : (pid_t)call->args[0]>0;
+    struct md_wait_selector selector=md_wait_selector(call);
+    int directed=selector.type==P_PID;
     struct inferior *first=d->inferiors;
     if (directed && first) {
-        pid_t number=(pid_t)call->args[id ? 1 : 0];
+        pid_t number=selector.id;
         struct inferior *indexed=find(d,native(d,owner,number));
         /* A real parent may already have retired the namespace entry while
          * the debugger still owns its terminal event and visible number. */
@@ -245,13 +238,13 @@ static int wait_result(struct md_debugger *d, pid_t owner,const struct seccomp_d
     /* Publication order belongs to the event queue, not to the complete task
      * population. Sleeping inferiors need no visit when an event is ready. */
     if (!directed) for (struct inferior *p=d->ready;p;p=p->ready_next) {
-        if ((p->owner!=owner && d->host.group(p->owner)!=group) || !selected(d,owner,call,p)) continue;
+        if ((p->owner!=owner && d->host.group(p->owner)!=group) || !selected(d,owner,selector,p)) continue;
         if (!id || (wait_options(call)&(p->terminal ? WEXITED : WSTOPPED))) {
             chosen=p; *children=1; break;
         }
     }
     for (struct inferior *p=chosen ? NULL : first; p; p=p->next) {
-        if ((p->owner!=owner && d->host.group(p->owner)!=group) || !selected(d,owner,call,p)) continue;
+        if ((p->owner!=owner && d->host.group(p->owner)!=group) || !selected(d,owner,selector,p)) continue;
         *children=1;
         if (directed) {
             exact=p;
@@ -333,7 +326,8 @@ int md_debugger_stop(struct md_debugger *d, pid_t pid, int status, const siginfo
     /* Any published ptrace stop satisfies INTERRUPT, including a syscall
      * exit racing its delivery. Internal runtime stops never reach here. */
     p->pending=0;
-    p->stopped=1; p->status=status; p->message=message; p->step=0;
+    p->stopped=1; p->status=status; p->message=message;
+    if (p->resume_request==PTRACE_SINGLESTEP) p->resume_request=PTRACE_CONT;
     p->uid=d->host.uid(pid);
     d->host.usage(pid,&p->usage);
     p->syscall.op=PTRACE_SYSCALL_INFO_NONE;
@@ -381,9 +375,12 @@ int md_debugger_birth(struct md_debugger *d, pid_t parent, pid_t child, unsigned
     find(d,child)->seized=p->seized;
     return md_debugger_stop(d,parent,(SIGTRAP<<8)|0x7f|(event<<16),NULL,(unsigned long)child);
 }
+int md_debugger_resume_request(struct md_debugger *d,pid_t pid) {
+    struct inferior *p=d ? find(d,pid) : NULL;
+    return p ? p->resume_request : PTRACE_CONT;
+}
 int md_debugger_step(struct md_debugger *d, pid_t pid) {
-    struct inferior *p=find(d,pid);
-    return p && p->step;
+    return md_debugger_resume_request(d,pid)==PTRACE_SINGLESTEP;
 }
 int md_debugger_traced(struct md_debugger *d, pid_t pid) {
     struct inferior *p=d ? find(d,pid) : NULL;
@@ -415,14 +412,6 @@ int md_debugger_boundary(struct md_debugger *d, pid_t pid) {
     struct inferior *p=find(d,pid);
     return p && !p->stopped && p->pending ? md_debugger_newborn(d,pid) : 0;
 }
-int md_debugger_syscall_mode(struct md_debugger *d, pid_t pid) {
-    struct inferior *p=find(d,pid);
-    return p && p->syscall_mode;
-}
-int md_debugger_syscall_emulated(struct md_debugger *d,pid_t pid) {
-    struct inferior *p=find(d,pid);
-    return p && p->syscall_mode==PTRACE_SYSEMU;
-}
 int md_debugger_syscall_entry(struct md_debugger *d,pid_t pid,struct seccomp_data *call) {
     struct inferior *p=find(d,pid);
     if (!p || (p->syscall_stop!=1 && p->syscall.op!=PTRACE_SYSCALL_INFO_SECCOMP)) return 0;
@@ -435,7 +424,7 @@ int md_debugger_syscall_observed(struct md_debugger *d,pid_t pid,const struct pt
     int entry=info->op==PTRACE_SYSCALL_INFO_ENTRY;
     if (!entry && info->op!=PTRACE_SYSCALL_INFO_EXIT) return 0;
     struct inferior *p=find(d,pid);
-    if (!p || !p->syscall_mode || (!entry && p->syscall_mode==PTRACE_SYSEMU)) return 0;
+    if (!p || (p->resume_request!=PTRACE_SYSCALL && !(entry && p->resume_request==PTRACE_SYSEMU))) return 0;
     int stopped=md_debugger_stop(d,pid,((SIGTRAP|(p->options&PTRACE_O_TRACESYSGOOD ? 0x80 : 0))<<8)|0x7f,NULL,0);
     p->syscall_stop=entry ? 1 : 2;
     p->syscall_marker=entry ? 0 : 1;
@@ -726,13 +715,12 @@ static long control(struct md_debugger *d, pid_t caller, const struct seccomp_da
         struct md_signal_origin origin=p->origin;
         int delivery_stop=!p->syscall_stop && !((unsigned)p->status>>16);
         p->origin.valid=0;
-        p->stopped=0; ready_remove(d,p); p->step=op==PTRACE_SINGLESTEP;
-        p->syscall_mode=op==PTRACE_SYSCALL || op==PTRACE_SYSEMU ? op : 0;
+        p->stopped=0; ready_remove(d,p);
         if (op==PTRACE_DETACH) {
             struct inferior **at=&d->inferiors;
             while (*at!=p) at=&(*at)->next;
             unlink_inferior(d,at); free(p); d->host.options(pid,0);
-        }
+        } else p->resume_request=op;
         d->host.resume(pid,(int)data,&origin,delivery_stop); return 0;
     }
     default: return -EIO;
@@ -770,9 +758,10 @@ int md_debugger_call(struct md_debugger *d,pid_t pid,struct seccomp_data call) {
     unsigned valid=WNOHANG|WUNTRACED|WCONTINUED|__WALL|__WCLONE|__WNOTHREAD;
     int id=call.nr==SYS_waitid;
     if (id) valid|=WEXITED|WNOWAIT;
+    struct md_wait_selector selector=md_wait_selector(&call);
     if ((options&~valid) || (id && (!(options&(WEXITED|WSTOPPED|WCONTINUED))
-            || (call.args[0]!=P_ALL && call.args[0]!=P_PID && call.args[0]!=P_PGID && call.args[0]!=P_PIDFD)
-            || (call.args[0]==P_PID && (int)call.args[1]<=0)))) {
+            || (selector.type!=P_ALL && selector.type!=P_PID && selector.type!=P_PGID && selector.type!=P_PIDFD)
+            || (selector.type==P_PID && selector.id<=0)))) {
         d->host.complete(pid,-EINVAL); return 1;
     }
     int children;

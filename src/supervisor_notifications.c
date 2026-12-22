@@ -189,7 +189,6 @@ static int channel_gate(struct thread *t,unsigned purpose,const struct md_fd_cha
     struct md_fd_capture *capture=NULL;
     struct md_fd_order *order=NULL;
     switch (purpose) {
-    case MD_FS_BUFFER_IMPORT: return md_fd_return_install(&t->fs.returned,gate);
     case MD_FS_BUFFER_RIGHT_INSTALL: return buffer_install_right(t,gate);
     case MD_FS_BUFFER_EXPORT: return md_fs_buffer_export_install(t->fs.call,gate);
     case MD_FS_BUFFER_IPC_ADMIT:
@@ -419,7 +418,7 @@ void handle_notification(const struct seccomp_notif *request) {
         CHECK(q.id != t->notification.id && !memcmp(&q.data, &t->notification.data, sizeof(q.data)));
         if (q.data.nr != SYS_fstat) { retained_result(t, &q); return; }
         struct seccomp_notif_resp reply = {.id = q.id, .error = op->error};
-        CHECK(!ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, &reply));
+        CHECK(!ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, &reply) || errno == ENOENT);
         t->phase = EXPORT_RETURN; return;
     }
     if (q.data.nr != SYS_fstat) {

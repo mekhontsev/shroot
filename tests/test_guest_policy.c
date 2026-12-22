@@ -637,34 +637,7 @@ static int cold_identity(int denied) {
     puts("PASS cold credentials: raw setuid, pointer results and guest-filter precedence");
     return 0;
 }
-static void oom_write(const char *value) {
-    int fd=open("/proc/self/oom_score_adj",O_WRONLY|O_CLOEXEC); assert(fd>=0);
-    assert(write(fd,value,strlen(value))==(ssize_t)strlen(value)); close(fd);
-}
-static int oom_read(void) {
-    char value[32]={0};
-    int fd=open("/proc/self/oom_score_adj",O_RDONLY|O_CLOEXEC); assert(fd>=0);
-    assert(read(fd,value,sizeof(value)-1)>0); close(fd); return atoi(value);
-}
-static int oom_shared_child(void *unused) {
-    (void)unused;
-    assert(oom_read()==-900); oom_write("-700"); assert(oom_read()==-700);
-    return 0;
-}
-static int oom_sharing(void) {
-    void *memory=mmap(NULL,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-    assert(memory!=MAP_FAILED);
-    for (unsigned borrow=0;borrow<2;++borrow) {
-        oom_write("-900");
-        pid_t child=clone(oom_shared_child,(char *)memory+65536,CLONE_VM|SIGCHLD|(borrow ? CLONE_VFORK : 0),NULL);
-        assert(child>0);
-        int status; assert(waitpid(child,&status,0)==child && !status);
-        assert(oom_read()==(borrow ? -900 : -700));
-    }
-    assert(!munmap(memory,65536));
-    puts("PASS OOM shared-mm propagation and private vfork policy");
-    return 0;
-}
+int test_process_oom(const char *program,const char *mode);
 static int init_signal_pipe[2],init_release_pipe[2];
 static void init_handler(int signal) {
     char event=signal==SIGUSR1 ? 'U' : 'S';
@@ -2584,7 +2557,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "signal-descriptors-filtered")) return signal_descriptors(1);
     if (!strcmp(argv[1], "signal-epoll")) return signal_epoll(0);
     if (!strcmp(argv[1], "cold-identity")) return cold_identity(0);
-    if (!strcmp(argv[1], "oom-sharing")) return oom_sharing();
+    if (!strncmp(argv[1],"oom-",4)) return test_process_oom(argv[0],argv[1]+4);
     if (!strcmp(argv[1], "pid-init-signals")) return pid_init_signals();
     if (!strcmp(argv[1], "process-group-selection")) return process_group_selection();
     if (!strcmp(argv[1], "cold-identity-denied")) return cold_identity(1);

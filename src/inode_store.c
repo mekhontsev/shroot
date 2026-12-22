@@ -136,7 +136,7 @@ ssize_t md_inode_readlink(struct md_inode_store *s, int dirfd, const char *path,
     return r ? r : n;
 }
 static int open_resolved(struct md_inode_store *, int, const char *, int, mode_t, uint64_t,
-        struct md_image_identity *, struct md_open_completion *, int,struct md_inode_birth **);
+        struct md_image_identity *, struct md_open_completion *, enum md_inode_open_plan,struct md_inode_birth **);
 static int birth_permission(struct md_inode_store *s,const struct mdi_location *loc,int flags) {
     int r=loc->trailing ? -EISDIR : mdi_readonly(s) ? -EROFS : 0;
     if (!r) r=mdi_parent_writable(s,&loc->parent);
@@ -164,12 +164,13 @@ int md_inode_prepare_open(struct md_inode_store *s, int dirfd, const char *path,
     return md_inode_plan_open(s,dirfd,path,flags,mode,resolve,completion,0,NULL);
 }
 int md_inode_plan_open(struct md_inode_store *s,int dirfd,const char *path,int flags,mode_t mode,
-        uint64_t resolve,struct md_open_completion *completion,int native_plan,struct md_inode_birth **birth) {
-    return open_resolved(s, dirfd, path, flags, mode, resolve, NULL, completion, native_plan,birth);
+        uint64_t resolve,struct md_open_completion *completion,enum md_inode_open_plan plan,struct md_inode_birth **birth) {
+    return open_resolved(s, dirfd, path, flags, mode, resolve, NULL, completion, plan,birth);
 }
 static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, int flags, mode_t mode,
-        uint64_t resolve, struct md_image_identity *image, struct md_open_completion *completion, int native_plan,
+        uint64_t resolve, struct md_image_identity *image, struct md_open_completion *completion, enum md_inode_open_plan delivery,
         struct md_inode_birth **birth) {
+    int native_plan=delivery==MD_INODE_PIN;
     *completion = (struct md_open_completion){0};
     if (birth && (!native_plan || *birth)) return -EINVAL;
     if (native_plan && !md_open_native_plan(flags,1)) return MD_OPEN_PLAN_DECLINED;
@@ -273,7 +274,12 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     }
     int plan=!r && native_plan;
     struct stat st=pin.physical;
-    int reopen=!plan && !device && !(flags&O_NOFOLLOW);
+    /* A data slot can carry the identity without a second file description.
+     * Keep the final no-follow protection and verify the actual opened FD.
+     * Truncation still requires a verified pin before its first effect. */
+    int slot=!r && delivery==MD_INODE_SLOT && loc.node.kind==S_IFREG
+        && !loc.node.descriptor && !(flags&(O_PATH|O_TRUNC));
+    int reopen=!slot && !plan && !device && !(flags&O_NOFOLLOW);
     int pin_first=plan || device || reopen;
     /* Verify the selected pin, not a second name lookup. A direct
      * O_NOFOLLOW data open still needs validation before any effect. */
@@ -284,6 +290,7 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
             : mdi_backing_open(s,&loc.node,flags & ~(O_CREAT | O_EXCL));
         if (fd<0) r=fd;
     }
+    if (!r && slot) r=mdi_backing_fstat(&loc.node,fd,&st);
     /* Private lookup flags belong to the pin, not the published description. */
     if (!r && reopen) {
         int pin=fd;
@@ -304,8 +311,13 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     r = mdi_finish(s, r);
     if (r) { if (fd >= 0) close(fd); return r; }
     if (plan) *completion=md_open_plan(&st);
-    if (loc.node.descriptor && loc.node.kind==S_IFREG && (flags&(O_NOFOLLOW|O_PATH))==O_NOFOLLOW)
-        completion->pinned_nofollow=1;
+    if (slot) {
+        completion->slot_data=1;
+        completion->backing=md_fd_identity(&st);
+        completion->mode=st.st_mode&S_IFMT;
+        completion->nofollow_diff=!(flags&O_NOFOLLOW);
+    } else if (loc.node.descriptor && loc.node.kind==S_IFREG && (flags&(O_NOFOLLOW|O_PATH))==O_NOFOLLOW)
+        completion->nofollow_diff=1;
     completion->native_leaf=loc.node.native;
     if (device) *completion=(struct md_open_completion){.kind=MD_OPEN_DEVICE,
         .device=loc.node.rdev,.mode=loc.node.kind};

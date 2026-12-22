@@ -65,6 +65,7 @@ long md_fs_receive_reply(int socket,unsigned timeout_ms,
 /* Bounded private seqpacket vectors. Receive closes every installed right on
  * truncation/malformed control and publishes count only on success. */
 long md_fs_send_fds(int socket, const void *, size_t, const int *, unsigned count);
+long md_fs_send_fds_to(int socket,const struct sockaddr_un *,socklen_t,const void *,size_t,const int *,unsigned);
 long md_fs_receive_fds(int socket, void *, size_t, int *, unsigned capacity, unsigned *count);
 /* Explicit host refusal is distinct from a missing ancillary right: concurrent
  * FD exhaustion can strip a right too. Negative results are setup/IO errors. */

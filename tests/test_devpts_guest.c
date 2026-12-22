@@ -5,7 +5,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include "test_fd_flags.h"
-#include "test_one_fd.h"
+#include "test_fd_rights.h"
 #include <poll.h>
 #include <sched.h>
 #include <stdio.h>

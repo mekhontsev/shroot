@@ -79,7 +79,11 @@ another process object.
 The shared connection key contains a random link identity and its side, resolved
 from the captured socket's kernel cookie. A shared-table socketpair captures
 both cookies under its creation turn, before either number is delivered to
-the application. Slot reuse cannot retarget this registration. Socketpair records both sides;
+the application. A private table registers the actual created ends while its
+sole owner is stopped. If native capture is unavailable, the caller supplies
+their kernel cookies without exporting the descriptors or reserving a channel
+slot. Both paths use the same registration owner. Slot reuse cannot retarget
+this registration. Socketpair records both sides;
 connect/accept publish opposite sides independently. A client may queue a
 message and exit before accept, and accept may complete before the client's
 connect result is published. Pending, invalid and unregistered keys are not
@@ -749,6 +753,18 @@ socket-owned error/readiness contract shared by aliases, fork and consumers.
 Stopping a userspace loop alone does not preserve SO_ERROR, read/recv, poll/epoll
 or native timeout behavior. Writable-memory preflights cannot replace the actual
 publication event, and replay cannot restore consumed messages.
+
+The private-table helper has a separate ordering limit when a later payload
+overlaps an earlier output header and that payload faults partway through its
+iovec list. The kernel can write the valid prefix before returning the error;
+publishing the earlier header afterwards overwrites that prefix. The
+`receive-batch-interrupted` comparison uses both iovec orders to keep this
+distinct from a header-copy fault. In the failing order, the helper preserves
+the queued suffix and deferred SO_ERROR, but republishes the earlier msg_len as
+1 instead of the native value 42. The ordinary broker path has the inverse
+boundary: it can publish in order but receives later messages into host scratch
+before it knows application publication faulted. Neither result is treated as
+native-equivalent.
 
 The error contract includes send/write, not just receive. Comparative checks on
 stream/datagram/seqpacket sockets establish these additional boundaries:

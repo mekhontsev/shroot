@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -28,6 +29,89 @@
 #include <unistd.h>
 
 static uint64_t expected_mask;
+enum { BIRTH_WORKERS=6, BIRTH_STACK=32768 };
+static char birth_stacks[BIRTH_WORKERS][BIRTH_STACK] __attribute__((aligned(16)));
+static atomic_uint *birth_count;
+static atomic_uint birth_ready, birth_start, birth_release;
+static int synchronized_birth;
+
+static void vfork_done_identity(void) {
+    int channel[2]; assert(!pipe2(channel,O_CLOEXEC));
+    pid_t caller=md_test_fork_seized(PTRACE_O_TRACEVFORKDONE,MD_TEST_TRACE_RUNNING);
+    if (!caller) {
+        close(channel[0]);
+        pid_t child=vfork(); if (!child) _exit(0);
+        assert(child>0 && write(channel[1],&child,sizeof(child))==sizeof(child));
+        int status; assert(waitpid(child,&status,0)==child && !status);
+        _exit(0);
+    }
+    close(channel[1]);
+    unsigned long message=0;
+    for (;;) {
+        int status; assert(waitpid(caller,&status,__WALL)==caller);
+        if (WIFEXITED(status)) { assert(!WEXITSTATUS(status)); break; }
+        assert(WIFSTOPPED(status));
+        if ((unsigned)status>>16==PTRACE_EVENT_VFORK_DONE) {
+            assert(!message && !ptrace(PTRACE_GETEVENTMSG,caller,NULL,&message) && message>0);
+        } else assert(WSTOPSIG(status)==SIGCHLD);
+        assert(!ptrace(PTRACE_CONT,caller,NULL,NULL));
+    }
+    pid_t returned;
+    assert(read(channel[0],&returned,sizeof(returned))==sizeof(returned) && message==(unsigned long)returned);
+    close(channel[0]);
+}
+
+static int exiting_vfork_child(void *unused) {
+    (void)unused;
+    atomic_fetch_add(birth_count,1);
+    /* EVENT_WAIT: the whole cohort is born before the group exits. */
+    while (synchronized_birth && !atomic_load(&birth_release)) sched_yield();
+    return 19;
+}
+static void *exiting_vfork_worker(void *arg) {
+    atomic_fetch_add(&birth_ready,1);
+    while (!atomic_load(&birth_start)) sched_yield();
+    assert(md_test_clone(exiting_vfork_child,(char *)arg+BIRTH_STACK,CLONE_VM|CLONE_VFORK|SIGCHLD,NULL)>0);
+    return NULL;
+}
+static void group_exit_during_birth(void) {
+    vfork_done_identity();
+    pid_t collector=fork(); assert(collector>=0);
+    if (!collector) {
+        assert(!prctl(PR_SET_CHILD_SUBREAPER,1));
+        birth_count=mmap(NULL,sizeof(*birth_count),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
+        assert(birth_count!=MAP_FAILED);
+        for (unsigned round=0;round<8;++round) {
+            atomic_store(birth_count,0);
+            pid_t group=fork(); assert(group>=0);
+            if (!group) {
+                synchronized_birth=round%2;
+                for (unsigned i=0;i<BIRTH_WORKERS;++i) {
+                    pthread_t thread;
+                    assert(!pthread_create(&thread,NULL,exiting_vfork_worker,birth_stacks[i]));
+                }
+                while (atomic_load(&birth_ready)!=BIRTH_WORKERS) sched_yield();
+                atomic_store(&birth_start,1);
+                /* Exit either during birth publication or during vfork completion. */
+                while (atomic_load(birth_count)<(synchronized_birth ? BIRTH_WORKERS : 1U)) sched_yield();
+                atomic_store(&birth_release,1);
+                _exit(27);
+            }
+            int status;
+            assert(waitpid(group,&status,0)==group && WIFEXITED(status) && WEXITSTATUS(status)==27);
+            unsigned reaped=0;
+            while (waitpid(-1,&status,0)>0) {
+                assert(WIFEXITED(status) && WEXITSTATUS(status)==19);
+                ++reaped;
+            }
+            assert(errno==ECHILD && reaped>0 && reaped==atomic_load(birth_count));
+        }
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(collector,&status,0)==collector && WIFEXITED(status) && !WEXITSTATUS(status));
+    puts("PASS vfork group exit: each surviving child runs and is reaped exactly once");
+}
 static void mask_unchanged(void) {
     uint64_t mask=0;
     assert(!syscall(SYS_rt_sigprocmask,SIG_SETMASK,NULL,&mask,sizeof(mask)));
@@ -366,6 +450,16 @@ static void selected_pid_cases(void) {
     cgroup_cases();
     _exit(0);
 }
+static void cgroup_descriptor_errors(void) {
+    int wrong[2]; assert(!pipe(wrong));
+    struct clone_args a={.flags=CLONE_INTO_CGROUP,.cgroup=(unsigned)wrong[0],.exit_signal=SIGCHLD};
+    long result=syscall(SYS_clone3,&a,sizeof(a));
+    int error=errno;
+    if (result!=-1 || error!=EINVAL) fprintf(stderr,"clone3 with pipe: result=%ld errno=%d\n",result,error);
+    assert(result==-1 && error==EINVAL);
+    assert(!close(wrong[0]) && !close(wrong[1]));
+    assert(syscall(SYS_clone3,&a,sizeof(a))==-1 && errno==EBADF);
+}
 static void cgroup_cases(void) {
     char path[]="/tmp/md-clone3-XXXXXX";
     assert(mkdtemp(path));
@@ -374,13 +468,8 @@ static void cgroup_cases(void) {
     assert(!mkdirat(root,"child",0755));
     int target=openat(root,"child",O_PATH|O_CLOEXEC); assert(target>=0);
     service_birth_case(target);
+    cgroup_descriptor_errors();
     struct clone_args a={.flags=CLONE_INTO_CGROUP,.cgroup=(unsigned)target,.exit_signal=SIGCHLD};
-    int wrong[2]; assert(!pipe(wrong));
-    a.cgroup=(unsigned)wrong[0];
-    assert(syscall(SYS_clone3,&a,sizeof(a))==-1 && errno==EINVAL);
-    close(wrong[0]); close(wrong[1]);
-    assert(syscall(SYS_clone3,&a,sizeof(a))==-1 && errno==EBADF);
-    a.cgroup=(unsigned)target;
     int pidfd;
     a.flags|=CLONE_PIDFD; a.pidfd=(uintptr_t)&pidfd;
     for (int protected=0;protected<2;++protected) {
@@ -449,6 +538,12 @@ static void cgroup_cases(void) {
 }
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
+    if (argc==2 && !strcmp(argv[1],"--birth-exit")) { group_exit_during_birth(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"--cgroup-descriptor")) {
+        cgroup_descriptor_errors();
+        puts("PASS clone3 cgroup descriptor validation");
+        return 0;
+    }
     sigset_t block,previous;
     sigemptyset(&block); sigaddset(&block,SIGUSR2);
     assert(!sigprocmask(SIG_BLOCK,&block,&previous));
@@ -465,6 +560,7 @@ int main(int argc,char **argv) {
     }
     reaped((pid_t)child);
     if (probe) { puts("PASS clone3 fork/wait"); return 0; }
+    group_exit_during_birth();
     assert(syscall(SYS_clone3,&args,0)==-1 && errno==EINVAL);
     assert(syscall(SYS_clone3,(void *)1,sizeof(args))==-1 && errno==EFAULT);
     struct clone_args invalid={.flags=CLONE_SIGHAND,.exit_signal=SIGCHLD};

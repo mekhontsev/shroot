@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
 """Verify production lazy-SVC entry, mapping protection and sandbox transitions."""
 import argparse
-import json
 import re
 from pathlib import Path
 from test_oci_services import Suite
-from fixture_executor import FixtureExecutor
+from fixture_executor import FixtureExecutor, fixture_records as records
 from audit_svc_payload import audit
-
-
-def records(output, prefix):
-    return [json.loads(line[len(prefix):]) for line in output.splitlines() if line.startswith(prefix)]
 
 
 def filter_transitions(output):

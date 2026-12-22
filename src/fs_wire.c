@@ -16,9 +16,10 @@ long md_fs_address(const char *name, struct sockaddr_un *out) {
     }
     return offsetof(struct sockaddr_un, sun_path) + 1 + n;
 }
+extern long md_fd_inbox_getsockopt(int,int,int,void *,socklen_t *);
 long md_fs_peer(int socket, pid_t *pid) {
     struct ucred cred; unsigned size = sizeof(cred);
-    long r = RAW5(getsockopt, socket, SOL_SOCKET, SO_PEERCRED, &cred, &size);
+    long r=md_fd_inbox_getsockopt(socket,SOL_SOCKET,SO_PEERCRED,&cred,&size);
     if (r < 0) return r;
     if (size!=sizeof(cred) || cred.uid!=(unsigned)RAW0(geteuid)) return -EACCES;
     if (pid) *pid=cred.pid;
@@ -48,11 +49,15 @@ long md_fs_send(int socket, const void *data, size_t size, const struct md_fs_ri
     return md_fs_send_fds(socket,data,size,rights->fd,rights->count);
 }
 long md_fs_send_fds(int socket, const void *data, size_t size, const int *fds, unsigned count) {
+    return md_fs_send_fds_to(socket,NULL,0,data,size,fds,count);
+}
+long md_fs_send_fds_to(int socket,const struct sockaddr_un *address,socklen_t length,
+        const void *data,size_t size,const int *fds,unsigned count) {
     if (count>MD_FD_RECEIPT_MAX || (count && !fds)) return -EINVAL;
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(count * sizeof(int))];
     memset(control,0,sizeof(control));
     struct iovec io = {(void *)data, size};
-    struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1};
+    struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1,.msg_name=(void *)address,.msg_namelen=length};
     if (count) {
         size_t n = count * sizeof(int);
         msg.msg_control = control; msg.msg_controllen = CMSG_SPACE(n);

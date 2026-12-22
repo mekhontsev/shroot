@@ -38,13 +38,15 @@ struct md_open_completion {
     /* Worker-local device selection; resolved before protocol publication. */
     uint64_t device;
     unsigned mode; /* Pinned type for deferred opens and native plans. */
-    /* MD_OPEN_PLAN only: identity verified on the returned O_PATH pin. */
+    /* Identity verified on the returned O_PATH plan or data slot. */
     struct md_fd_identity backing;
     /* Worker-local membership proof, retained only with the opened identity.
      * Attributes and catalogue promotion remain live observations. */
     unsigned native_leaf;
-    /* A regular data open through a proc pin consumes the lookup flag. */
-    unsigned pinned_nofollow;
+    /* A private proc reopen consumes NOFOLLOW; a guarded direct open
+     * supplies it. Project only that immutable difference on the live FD. */
+    unsigned nofollow_diff:1;
+    unsigned slot_data:1;
     /* Worker-local, stable catalogue dentry selected by this open. */
     uint64_t dentry;
 };

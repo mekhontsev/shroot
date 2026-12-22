@@ -27,7 +27,8 @@ int md_fs_anchor_regular_slot(const struct md_fs_anchor *);
 void md_fs_anchor_finish_birth(struct md_fs_anchor *);
 /* Immutable type when captured; zero means unknown, never a guessed type. */
 unsigned md_fs_anchor_kind(const struct md_fs_anchor *);
-unsigned md_fs_anchor_status_flags(const struct md_fs_anchor *);
+/* Immutable lookup bits to XOR with the live kernel status flags. */
+unsigned md_fs_anchor_status_difference(const struct md_fs_anchor *);
 /* A single native data identity; excludes synthetic children and alternate carriers. */
 unsigned md_fs_anchor_carrier_kind(const struct md_fd_object *);
 /* Provider-only child: the pin identifies its parent, not a data inode. */
@@ -46,6 +47,8 @@ int md_fs_anchor_native_slot(const struct md_fs_anchor *,struct md_fs_info *);
 struct md_cgroup_view;
 /* Borrowed provider identity, pinned by this anchor's mount lifetime. */
 struct md_cgroup_view *md_fs_anchor_cgroup(const struct md_fs_anchor *);
+struct md_procfs_policy;
+const struct md_procfs_policy *md_fs_anchor_proc_policy(const struct md_fs_anchor *);
 /* Add placement identity to provider metadata without exposing its carrier. */
 void md_fs_anchor_mount_info(const struct md_fs_anchor *,struct md_fs_info *);
 int md_fs_anchor_same(const struct md_fs_anchor *, const struct md_fs_anchor *);

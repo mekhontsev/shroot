@@ -2,10 +2,12 @@
 #include "fd_return.h"
 #include "fd_return_policy.h"
 #include "fd_channel.h"
+#include "fd_inbox.h"
 #include <errno.h>
 #include <fcntl.h>
 
 static int release(struct md_fd_return *r) {
+    if (r->mailbox_plus_one) md_fd_inbox_close((int)(r->mailbox_plus_one-1));
     int error=md_fd_channel_output_end(r->channel,&r->channel_order,r->request);
     md_fd_delivery_dispose(&r->delivery);
     md_fd_channel_release(r->channel);
@@ -97,20 +99,38 @@ int md_fd_return_observed(struct md_fd_return *r, const struct md_fd_channel_obs
     md_fd_channel_release(r->channel); r->channel=NULL; r->endpoint=-1; r->checking=0;
     return 0;
 }
-int md_fd_return_install(struct md_fd_return *r,const struct md_fd_channel_gate *gate) {
-    if (!r || !r->admission || r->vector || r->state!=MD_FD_RETURN_PENDING
+int md_fd_return_mailbox(struct md_fd_return *r,uint64_t *name) {
+    if (!r || !r->admission || r->vector || r->channel || r->mailbox_plus_one || r->state!=MD_FD_RETURN_PENDING
             || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING) return -EPERM;
-    if (!r->channel) {
-        if (!gate) return -ENODATA;
-        int error=md_fd_channel_new(&r->channel);
-        if (error) return error;
+    if (!md_fd_origins_exclusive(&r->files)) {
+        /* A dying caller cannot retire temporary endpoints in a shared table. */
+        r->state=MD_FD_RETURN_HELPER; *name=0; return 0;
     }
-    return md_fd_channel_admit(r->channel,r->files.table,&r->endpoint,&r->confirmed,gate);
+    int fd=md_fd_inbox_mailbox(name);
+    if (fd<0) return fd;
+    r->mailbox_plus_one=(unsigned)fd+1;
+    return 0;
+}
+int md_fd_return_offer(struct md_fd_return *r,pid_t recipient,uint64_t cookie) {
+    if (!r || !cookie || !r->mailbox_plus_one || r->state!=MD_FD_RETURN_PENDING) return -EPERM;
+    int socket=(int)(r->mailbox_plus_one-1);
+    int error=md_fd_inbox_deliver(socket,recipient,cookie,r->source);
+    if (error==MD_FD_INBOX_NEEDS_SLOT) return error;
+    md_fd_inbox_close(socket); r->mailbox_plus_one=0;
+    if (!error) r->state=MD_FD_RETURN_QUEUED;
+    return error;
+}
+int md_fd_return_slot_available(const struct md_fd_return *r) {
+    if ((r->state!=MD_FD_RETURN_HELPER && !(r->state==MD_FD_RETURN_PENDING && r->mailbox_plus_one))
+            || r->channel || r->vector
+            || r->delivery.capacity!=1 || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING)
+        return 0;
+    /* Never offer the source again if the kernel already installed it. */
+    int number;
+    return md_fd_receipt_read(r->delivery.receipt,1,&number)==0;
 }
 int md_fd_return_take_slot(struct md_fd_return *r,struct md_fd_order *files,struct md_fd_origin_update *update) {
-    if (!r->admission || r->state!=MD_FD_RETURN_PENDING || r->confirmed || r->endpoint<0 || r->vector
-            || r->delivery.capacity!=1 || md_fd_order_state(&r->files)!=MD_RESOURCE_ORDER_RUNNING)
-        return -EINVAL;
+    if (!md_fd_return_slot_available(r)) return -EINVAL;
     int error=md_fd_order_move(&r->files,files);
     if (error) return error;
     *update=r->update;

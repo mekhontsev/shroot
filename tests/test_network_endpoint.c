@@ -431,7 +431,7 @@ static uint16_t bind_datagram_port(struct md_fd_object *endpoint,int fd,const st
     return bound.port;
 }
 static void published_datagram_disconnect(unsigned family,int wildcard,int fixed) {
-    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_network_namespace *n=test_network_published();
     struct md_identity identity=md_identity_new(0,0);
     struct md_fd_object *endpoint=NULL;
     struct md_inet_address local={.ip=md_ip_loopback(family)},peers[2]={local,local};
@@ -509,7 +509,7 @@ static void published_datagram_disconnect(unsigned family,int wildcard,int fixed
         family==AF_INET ? 4 : 6,wildcard ? "wildcard" : "loopback",fixed ? "fixed port" : "bind(0)");
 }
 static int published_datagram_handoff(unsigned family,int early_close) {
-    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_network_namespace *n=test_network_published();
     struct md_identity identity=md_identity_new(0,0);
     struct md_fd_object *listener,*worker;
     int server,reply,one=1;
@@ -664,7 +664,7 @@ static void datagram_idle(void) {
         pairs[i].external=variant==4 || variant==5;
         pairs[i].group=variant==6;
         struct md_network_namespace *n=pairs[i].space=pairs[i].external
-            ? md_network_namespace_new(NULL,MD_NETWORK_ROUTED) : md_network_namespace_copy(root,NULL);
+            ? test_network_published() : md_network_namespace_copy(root,NULL);
         assert(n);
         struct md_network_interface *loop=md_network_interface_find(n,0,"lo");
         loop->info.flags|=IFF_UP; md_network_interface_up(loop);
@@ -785,8 +785,28 @@ int __wrap_md_inet_bind(int fd,const struct md_inet_address *address,unsigned fa
     }
     return __real_md_inet_bind(fd,address,family);
 }
-static void published_automatic_port(unsigned family,int type,int implicit) {
+static void private_routed_port(unsigned family,int type,int implicit) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_fd_object *o;
+    int fd;
+    assert(n && !md_network_endpoint_open(n,0,family,type,0,&o,&fd));
+    struct md_inet_address address={.ip=md_ip_any(family),.port=htons(53)};
+    struct sockaddr_storage wire; socklen_t size;
+    assert(!md_inet_encode(&address,0,&wire,&size));
+    port_policy.deny_all=1; port_policy.denial=EACCES; port_policy.attempts=0;
+    if (!implicit) assert(!md_network_endpoint_bind(o,fd,&root,(void *)&wire,size));
+    if (type==SOCK_STREAM) assert(!md_network_endpoint_listen(o,fd,1));
+    assert(!port_policy.attempts);
+    port_policy.denial=port_policy.deny_all=0;
+    assert(!md_network_endpoint_name(o,fd,0,&wire,&size));
+    assert(!md_inet_decode((void *)&wire,size,&address) && address.port);
+    if (!implicit) assert(address.port==htons(53));
+    close(fd); md_fd_object_release(o);
+    md_identity_release(&root); md_network_namespace_release(n);
+}
+static void published_automatic_port(unsigned family,int type,int implicit) {
+    struct md_network_namespace *n=test_network_published();
     struct md_identity identity=md_identity_new(0,0);
     struct md_inet_address address={.ip=implicit ? md_ip_any(family) : md_ip_loopback(family)};
     int sample=socket(family,type|SOCK_CLOEXEC,0);
@@ -825,7 +845,7 @@ static void published_automatic_port(unsigned family,int type,int implicit) {
     md_identity_release(&identity); md_network_namespace_release(n);
 }
 static void published_datagram_options(unsigned family) {
-    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_network_namespace *n=test_network_published();
     struct md_identity identity=md_identity_new(0,0);
     struct md_fd_object *objects[3]; int fds[3],one=1,zero=0;
     assert(n);
@@ -936,7 +956,7 @@ static void published_exchange(int client,int server,const struct sockaddr_stora
     assert(read(client,&byte,1)==1 && byte=='r');
 }
 static void published_datagram_reuse(unsigned family) {
-    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_network_namespace *n=test_network_published();
     struct md_identity identity=md_identity_new(0,0);
     struct md_fd_object *objects[3]; int fds[3],one=1;
     assert(n);
@@ -1147,7 +1167,7 @@ void test_network_multicast(void) {
     multicast(AF_INET,SO_REUSEPORT);
 }
 static void device_binding(void) {
-    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_network_namespace *n=test_network_published();
     struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
     unsigned first,second;
     assert(!md_network_interface_add(n,MD_LINK_BRIDGE,"device-a",&first));
@@ -1373,8 +1393,11 @@ static void unspecified_destination(unsigned family,int type) {
 void test_network_endpoint(void) {
     for (unsigned v6=0;v6<2;++v6) {
         unsigned family=v6 ? AF_INET6 : AF_INET;
-        published_automatic_port(family,SOCK_STREAM,0);
-        published_automatic_port(family,SOCK_STREAM,1);
+        for (int implicit=0;implicit<2;++implicit) {
+            private_routed_port(family,SOCK_STREAM,implicit);
+            published_automatic_port(family,SOCK_STREAM,implicit);
+        }
+        private_routed_port(family,SOCK_DGRAM,0);
         published_automatic_port(family,SOCK_DGRAM,0);
     }
     unspecified_destination(AF_INET,SOCK_STREAM); unspecified_destination(AF_INET6,SOCK_STREAM);

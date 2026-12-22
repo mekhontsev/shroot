@@ -146,10 +146,13 @@ static long checkpoint_native_trace(int request, pid_t pid, void *address, void 
     return ptrace(request,pid,address,data);
 }
 
+int task_checkpoint_restricted(const struct thread *t) {
+    return launch_entry.original_site || (t->seccomp.guest_filter_count && !guest_service_gates_bound(t));
+}
+
 int checkpoint_restricted(pid_t pid) {
     struct thread *t=find_thread(pid);
-    if (!t || launch_entry.original_site) return 1;
-    return t->seccomp.guest_filter_count && !guest_service_gates_bound(t);
+    return !t || task_checkpoint_restricted(t);
 }
 
 static int checkpoint_marker(uintptr_t pc) {
@@ -189,16 +192,20 @@ static void checkpoint_resumed(pid_t pid,int request) {
     if (t) { t->kernel_resume=request; t->kernel_stopped=0; }
 }
 
+int tracee_stop_displaced(struct thread *t) {
+    int displaced=md_task_stop_displaced(checkpoints.trace,t->pid);
+    if (displaced<0) errno=-displaced;
+    CHECK(displaced>=0);
+    if (displaced) t->resume_lost=1;
+    return displaced;
+}
+
 int tracee_request(struct thread *t, int request, void *address, void *data, const char *operation) {
     if (t->resume_lost) return 0;
     if (native_trace(request, t->pid, address, data)>=0) {
         if (request==PTRACE_GET_SYSCALL_INFO
-                && ((struct ptrace_syscall_info *)data)->op==PTRACE_SYSCALL_INFO_NONE) {
-            int displaced=md_task_stop_displaced(checkpoints.trace,t->pid);
-            if (displaced<0) errno=-displaced;
-            CHECK(displaced>=0);
-            if (displaced) { t->resume_lost=1; return 0; }
-        }
+                && ((struct ptrace_syscall_info *)data)->op==PTRACE_SYSCALL_INFO_NONE
+                && tracee_stop_displaced(t)) return 0;
         if (request==PTRACE_INTERRUPT) t->interrupt_pending=1;
         return 1;
     }
@@ -345,7 +352,7 @@ void cooperative_buffer_release(struct thread *t) {
 void cooperative_routes_publish(struct thread *t) {
     if (!t->entry.buffer.pool) return;
     unsigned flags=(t->process_op.filter ? MD_ROUTE_PID : 0)|(t->signals.host ? MD_ROUTE_SIGNALS : 0);
-    if (!checkpoint_restricted(t->pid)) flags|=MD_ROUTE_ADMITTED_KERNEL;
+    if (!task_checkpoint_restricted(t)) flags|=MD_ROUTE_ADMITTED_KERNEL;
     if (t->signals.native_query) flags|=MD_ROUTE_NATIVE_SIGNAL_QUERY;
     uint64_t revision=md_fd_selector_revision(t->descriptors.selector);
     if (t->entry.selectors==t->descriptors.selector && t->entry.selector_revision==revision && t->entry.route_flags==flags) return;
@@ -506,7 +513,7 @@ void entry_complete(struct thread *t,long result) {
 }
 
 static int entry_native_return(const struct thread *t,enum md_execution_context reason) {
-    return (reason==MD_CONTEXT_WAIT || reason==MD_CONTEXT_COUNT) && !checkpoint_restricted(t->pid);
+    return (reason==MD_CONTEXT_WAIT || reason==MD_CONTEXT_COUNT) && !task_checkpoint_restricted(t);
 }
 
 static struct seccomp_data entry_request(const struct md_entry_channel *channel) {
@@ -945,7 +952,7 @@ void execution_begin(struct thread *t,const struct seccomp_data *call,const stru
     uint64_t args[6]; memcpy(args,call->args,sizeof(args));
     enum md_execution_context reason=md_execution_dispatch_context(nr);
     if (reason==MD_CONTEXT_COUNT && md_execution_native_context(nr,args)==MD_CONTEXT_WAIT
-            && checkpoint_restricted(t->pid)) reason=MD_CONTEXT_POLICY;
+            && task_checkpoint_restricted(t)) reason=MD_CONTEXT_POLICY;
     if (reason!=MD_CONTEXT_COUNT) {
         md_proc_file_release(t->proc.file); t->proc.file=NULL;
         entry_context(t,reason); return;
@@ -1272,12 +1279,10 @@ void entry_control(pid_t pid,struct md_entry_channel *channel) {
         CHECK(reason==MD_CONTEXT_COUNT || reason==MD_CONTEXT_WAIT);
         t->entry.control=channel;
         if (t->descriptors.job==MD_FD_DUPLICATE_BEGIN) {
-            struct seccomp_data call={.nr=(int)command,.arch=AUDIT_ARCH_AARCH64,
-                .instruction_pointer=channel->instruction_pointer};
-            memcpy(call.args,channel->call.args,sizeof(call.args));
+            struct seccomp_data call=entry_request(channel);
             fd_begin(t,&call,NULL,MD_INTERCEPT_FD); return;
         }
-        entry_effect(t,command,channel->call.args,entry_adapter_native_done);
+        entry_effect_begin(t,command,channel->call.args,reason==MD_CONTEXT_WAIT,entry_adapter_native_done);
         return;
     }
     if (kind==MD_ENTRY_EFFECT_DONE) {
@@ -1340,34 +1345,9 @@ static void buffer_control(struct thread *t,const struct supervisor_control_requ
         buffer_reply(t,channel_gate_interrupted(t,control->args[0],(long)control->args[1]));
         return;
     }
-    if (!buffer_service && control->command!=MD_BUFFER_MAPPED && control->command!=MD_BUFFER_READONLY_MAPPED
-            && control->command!=MD_FS_BUFFER_EXEC_RETAIN && control->command!=MD_FS_BUFFER_EXEC_CANCEL
-            && control->command!=MD_BUFFER_READONLY_INSTALL
-            && control->command!=MD_BUFFER_SIGNAL_ENABLE && control->command!=MD_BUFFER_TAKE
-            && control->command!=MD_BUFFER_RELEASE && control->command!=MD_BUFFER_PROBE && control->command!=MD_BUFFER_UTS
-            && control->command!=MD_BUFFER_IDENTITY && control->command!=MD_BUFFER_IDENTITY_QUERY
-            && control->command!=MD_BUFFER_PROCESS_QUERY
-            && control->command!=MD_BUFFER_PROCESS_WAIT
-            && control->command!=MD_BUFFER_SIGNAL_SEND
-            && control->command!=MD_BUFFER_SIGNAL_QUERY
-            && control->command!=MD_FS_BUFFER_PROC_LINK && control->command!=MD_BUFFER_PROC_IO && control->command!=MD_BUFFER_PROC_ACK
-            && control->command!=MD_BUFFER_FINISH && control->command!=MD_BUFFER_PROC_START
-            && control->command!=MD_BUFFER_PROC_OPEN && control->command!=MD_BUFFER_PROC_META && control->command!=MD_FS_BUFFER_RIGHTS_READY
-            && control->command!=MD_FS_BUFFER_RIGHTS_DONE && control->command!=MD_FS_BUFFER_CHANNEL_OBSERVED
-            && control->command!=MD_BUFFER_PID_NUMBER && control->command!=MD_BUFFER_NATIVE_IDENTITY
-            && control->command!=MD_BUFFER_DESCRIPTOR_META && control->command!=MD_BUFFER_FD_RANGE
-            && control->command!=MD_BUFFER_FD_CAPACITY && control->command!=MD_BUFFER_PIDFD_NAMESPACE
-            && control->command!=MD_BUFFER_PIDFD_SIGNAL && control->command!=MD_BUFFER_PIDFD_COPY
-            && control->command!=MD_BUFFER_PIDFD_EXPORT
-            && control->command!=MD_BUFFER_PIDFD_READY && control->command!=MD_BUFFER_PIDFD_SENT && control->command!=MD_BUFFER_PIDFD_OBSERVED
-            && control->command!=MD_BUFFER_CONTROL_IOCTL
-            && control->command!=MD_BUFFER_CONTROL_MAP && control->command!=MD_BUFFER_CONTROL_IOCTL_LAYOUT
-            && control->command!=MD_BUFFER_NETWORK_OPEN && control->command!=MD_BUFFER_NETWORK_CALL && control->command!=MD_BUFFER_NETWORK_DATA
-            && control->command!=MD_BUFFER_NETWORK_CREDENTIALS
-            && control->command!=MD_BUFFER_MEMORY_OPEN && control->command!=MD_BUFFER_MEMORY_OPEN_RESULT
-            && control->command!=MD_BUFFER_MEMORY_MAP
-            && !(control->command>=MD_BUFFER_EPOLL_BEGIN && control->command<=MD_BUFFER_POLL_COPY)
-            && control->command!=MD_FS_BUFFER_RIGHTS_BEGIN) {
+    /* A direct root has no store-backed SysV namespace. Fail these queries
+     * before taking a buffer or waiting for a slot. */
+    if (!buffer_service && (control->command==MD_BUFFER_IPC_PREPARE || control->command==MD_BUFFER_SHM_STAT)) {
         buffer_reply(t,-ENOTSUP); return;
     }
     if (t->io.transport.packet && control->command!=MD_BUFFER_RELEASE) {
@@ -1423,22 +1403,26 @@ void buffer_take(struct thread *t) {
 
 static void dispatch_buffer(struct thread *t,const struct supervisor_control_request *control,
         const struct user_pt_regs *r) {
+    /* Gate each store protocol at its owner. A direct root still has ordinary
+     * buffer leases, descriptor turns and task controls. */
     switch (control->command) {
     case MD_FS_BUFFER_RESULT_REPLAY:
     case MD_FS_BUFFER_RESULT_SETTLE:
-    case MD_BUFFER_TAKE:
     case MD_FS_BUFFER_CALL:
     case MD_FS_BUFFER_EXEC_PREPARE:
-    case MD_FS_BUFFER_EXEC_RETAIN:
-    case MD_FS_BUFFER_EXEC_CANCEL:
     case MD_FS_BUFFER_SNAPSHOT_BEGIN:
     case MD_FS_BUFFER_SNAPSHOT_APPEND:
     case MD_FS_BUFFER_SNAPSHOT_FINISH:
-    case MD_BUFFER_RELEASE:
     case MD_FS_BUFFER_TASK_DONE:
-    case MD_BUFFER_FINISH:
     case MD_FS_BUFFER_ACK:
     case MD_FS_BUFFER_SENT:
+        if (!buffer_service) break;
+        __attribute__((fallthrough));
+    case MD_BUFFER_TAKE:
+    case MD_BUFFER_RELEASE:
+    case MD_BUFFER_FINISH:
+    case MD_FS_BUFFER_EXEC_RETAIN:
+    case MD_FS_BUFFER_EXEC_CANCEL:
     case MD_FS_BUFFER_CHANNEL_OBSERVED:
     case MD_FS_BUFFER_RIGHTS_BEGIN:
     case MD_FS_BUFFER_RIGHTS_READY:
@@ -1463,22 +1447,26 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
     case MD_FS_BUFFER_SEND_PREPARE:
     case MD_FS_BUFFER_SEND_COMMIT:
     case MD_FS_BUFFER_TASK_RECEIVE:
-    case MD_BUFFER_NETWORK_DATA:
     case MD_FS_BUFFER_RECEIVED_DROP:
     case MD_FS_BUFFER_RECEIVED_INSPECT:
     case MD_FS_BUFFER_RECEIVED_RIGHTS:
+        if (!buffer_service) break;
+        __attribute__((fallthrough));
     case MD_BUFFER_IPC_PREPARE:
+    case MD_BUFFER_SHM_STAT:
+    case MD_BUFFER_NETWORK_DATA:
     case MD_BUFFER_NETWORK_OPEN:
     case MD_BUFFER_NETWORK_CALL:
     case MD_BUFFER_NETWORK_CREDENTIALS:
-    case MD_BUFFER_SHM_STAT:
         io_buffer_control(t,control,r); return;
+    case MD_BUFFER_CHANNEL_INSTALL:
+    case MD_BUFFER_CLIENT_INSTALL:
+        if (!buffer_service) break;
+        __attribute__((fallthrough));
     case MD_BUFFER_PROBE:
     case MD_BUFFER_MAPPED:
     case MD_BUFFER_READONLY_MAPPED:
     case MD_BUFFER_READONLY_INSTALL:
-    case MD_BUFFER_CHANNEL_INSTALL:
-    case MD_BUFFER_CLIENT_INSTALL:
     case MD_BUFFER_MEMORY_OPEN:
     case MD_BUFFER_MEMORY_OPEN_RESULT:
     case MD_BUFFER_MEMORY_MAP:
@@ -1494,6 +1482,12 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
     case MD_BUFFER_PROC_IO:
     case MD_BUFFER_PROC_ACK:
         proc_buffer_control(t,control); return;
+    case MD_BUFFER_CONTROL_CAPTURE:
+    case MD_BUFFER_CONTROL_CAPTURE_READY:
+    case MD_BUFFER_CONTROL_CAPTURE_SENT:
+    case MD_BUFFER_CONTROL_CAPTURE_OBSERVED:
+        if (!buffer_service) break;
+        __attribute__((fallthrough));
     case MD_BUFFER_FD_RANGE:
     case MD_BUFFER_FD_CAPACITY:
     case MD_BUFFER_DESCRIPTOR_META:
@@ -1505,10 +1499,6 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
     case MD_BUFFER_PIDFD_SENT:
     case MD_BUFFER_PIDFD_OBSERVED:
     case MD_BUFFER_CONTROL_MAP:
-    case MD_BUFFER_CONTROL_CAPTURE:
-    case MD_BUFFER_CONTROL_CAPTURE_READY:
-    case MD_BUFFER_CONTROL_CAPTURE_SENT:
-    case MD_BUFFER_CONTROL_CAPTURE_OBSERVED:
     case MD_BUFFER_CONTROL_IOCTL_LAYOUT:
     case MD_BUFFER_CONTROL_IOCTL:
         descriptors_buffer_control(t,control); return;
@@ -1524,6 +1514,7 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
     case MD_BUFFER_IDENTITY:
         identity_buffer_control(t,control); return;
     }
+    if (!buffer_service) { buffer_reply(t,-ENOTSUP); return; }
     buffer_reply(t,-EINVAL); adapter_progress();
 }
 
@@ -1633,6 +1624,52 @@ static int execution_stack_ready(struct thread *t) {
     struct user_pt_regs regs=t->execution.registers; regs.pc=ALLOCATE;
     if (set_registers(t->pid,&regs)) { t->phase=ALLOCATING; resume(t->pid,0); }
     return 0;
+}
+
+static int operation_needs_syscall_stop(const struct thread *t,enum phase phase) {
+    switch (phase) {
+    case OBSERVING: case NATIVE_WAIT: case PROCESS_OBSERVING: case IMAGE_RELOCATING:
+    case PROCESS_INIT_ENTRY: case PROCESS_INIT_EXIT:
+    case EXPORT_ENTRY: case EXPORT_NOTIFY: case EXPORT_RETURN: case EXECUTING:
+    case WATCH_CANCEL: case WATCH_ENTRY: case WATCH_READ: case ADAPTER_NATIVE:
+    case DEBUG_WAIT_ENTRY: case DEBUG_WAIT_EXIT: case DEBUG_PARK_ENTRY: case DEBUG_PARK_EXIT:
+    case IPC_WAIT_ENTRY: case IPC_WAITING: case SOCKET_WAIT_ENTRY: case SOCKET_WAITING:
+    case CALL_RESTART_EXIT: case EPOLL_PROBE: case EPOLL_CALL:
+    case FILE_WAIT_ENTRY: case FILE_WAITING: case CONTROL_WAIT_ENTRY: case CONTROL_WAITING:
+    case CLOSE_WAIT_ENTRY: case CLOSE_WAITING: case WAIT_CANCEL_EXIT:
+    case CLONE_ENTRY: case CLONE_ADMISSION: case SIGNAL_NATIVE_EXIT:
+    case RESULT_REPLAY_ENTRY: case RESULT_REPLAY_EXIT:
+        return 1;
+    case EPOLL_WAIT:
+        if (!t->readiness || !t->readiness->signal_pending) return 1;
+        break;
+    case IDLE:
+        if (t->machine.retry_svc || (t->metadata_restart &&
+                (t->metadata_restart->stage==METADATA_ENTRY || t->metadata_restart->stage==METADATA_WAIT))) return 1;
+        break;
+    default: break;
+    }
+    return t->signals.return_pending || t->machine.syscall_exit || t->fs.direct==DIRECT_ADMIT
+        || (t->descriptors.running && !t->entry.effect)
+        || t->seccomp.trace.stage==GUEST_TRACE_REPLAY || t->seccomp.trace.stage==GUEST_TRACE_ADMISSION
+        || t->seccomp.trace.stage==GUEST_TRACE_DRAIN;
+}
+
+static int debugger_traces_syscalls(int request) {
+    return request==PTRACE_SYSCALL || request==PTRACE_SYSEMU;
+}
+
+static int resume_request(const struct thread *t,enum phase phase) {
+    if (phase==CALL_RESTART_ENTRY) return PTRACE_SYSEMU;
+    int observe=operation_needs_syscall_stop(t,phase);
+    /* A signal carrier hides the guest boundary, not the operation's own
+     * completion. Sample the tracer only after carrier publication. */
+    if (!t->entered || t->machine.draining || !debugger_at_boundary(t))
+        return observe ? PTRACE_SYSCALL : PTRACE_CONT;
+    int request=md_debugger_resume_request(debugger,t->pid);
+    if (observe || (t->image.process_image && (t->debug.call_active || debugger_traces_syscalls(request))))
+        return request==PTRACE_SYSEMU ? PTRACE_SYSEMU : PTRACE_SYSCALL;
+    return request==PTRACE_SINGLESTEP ? PTRACE_SINGLESTEP : PTRACE_CONT;
 }
 
 void resume(pid_t pid, int sig) {
@@ -1815,33 +1852,7 @@ void resume(pid_t pid, int sig) {
     if (!t->signals.shielded
             && (task_parked(t) || phase==ADAPTER_NATIVE || phase==NATIVE_WAIT)
             && !task_wait_rearm(t)) return;
-    /* A signal carrier suppresses guest debugger stepping through
-     * debugger_at_boundary(), not an operation's owned kernel completion. */
-    t->kernel_resume=phase==CALL_RESTART_ENTRY ? PTRACE_SYSEMU
-        : (t->metadata_restart && phase==IDLE
-            && (t->metadata_restart->stage==METADATA_ENTRY || t->metadata_restart->stage==METADATA_WAIT))
-            || t->signals.return_pending || t->machine.syscall_exit || (phase==IDLE && t->machine.retry_svc)
-            || t->fs.direct==DIRECT_ADMIT || (t->descriptors.running && !t->entry.effect)
-            || phase == OBSERVING || phase==NATIVE_WAIT || phase==PROCESS_OBSERVING || phase==IMAGE_RELOCATING
-            || phase==PROCESS_INIT_ENTRY || phase==PROCESS_INIT_EXIT || phase == EXPORT_ENTRY || phase == EXPORT_NOTIFY
-            || phase == EXPORT_RETURN || phase == EXECUTING || phase == WATCH_CANCEL
-            || phase == WATCH_ENTRY || phase == WATCH_READ || phase==ADAPTER_NATIVE || phase==DEBUG_WAIT_ENTRY || phase==DEBUG_WAIT_EXIT
-            || phase==DEBUG_PARK_ENTRY || phase==DEBUG_PARK_EXIT
-            || phase==IPC_WAIT_ENTRY || phase==IPC_WAITING || phase==SOCKET_WAIT_ENTRY || phase==SOCKET_WAITING
-            || phase==CALL_RESTART_ENTRY || phase==CALL_RESTART_EXIT || phase==EPOLL_PROBE || phase==EPOLL_CALL
-            || (phase==EPOLL_WAIT && (!t->readiness || !t->readiness->signal_pending))
-            || phase==FILE_WAIT_ENTRY || phase==FILE_WAITING
-            || phase==CONTROL_WAIT_ENTRY || phase==CONTROL_WAITING || phase==CLOSE_WAIT_ENTRY || phase==CLOSE_WAITING
-            || phase==WAIT_CANCEL_EXIT || phase==CLONE_ENTRY || phase==CLONE_ADMISSION
-            || phase==SIGNAL_NATIVE_EXIT
-            || phase==RESULT_REPLAY_ENTRY || phase==RESULT_REPLAY_EXIT
-            || t->seccomp.trace.stage==GUEST_TRACE_REPLAY || t->seccomp.trace.stage==GUEST_TRACE_ADMISSION
-            || t->seccomp.trace.stage==GUEST_TRACE_DRAIN
-            || (debugger_at_boundary(t) && t->entered && t->image.process_image
-                && (t->debug.call_active || md_debugger_syscall_mode(debugger,pid))) ? PTRACE_SYSCALL
-                : debugger_at_boundary(t) && t->entered && md_debugger_step(debugger,pid) ? PTRACE_SINGLESTEP : PTRACE_CONT;
-    if (t->kernel_resume==PTRACE_SYSCALL && debugger_at_boundary(t) && t->entered
-            && md_debugger_syscall_emulated(debugger,pid)) t->kernel_resume=PTRACE_SYSEMU;
+    t->kernel_resume=resume_request(t,phase);
     if (!native_trace(t->kernel_resume,
             pid, NULL, (void *)(uintptr_t)sig)) { t->kernel_stopped=0; t->signals.retained=0; return; }
     CHECK(errno == ESRCH);
@@ -2324,9 +2335,7 @@ void execution_admitted(struct thread *t,int status,const struct rusage *usage,u
     }
     if (cookie==MD_INTERCEPT_READINESS) cookie=MD_INTERCEPT_DISPATCH;
     if (cookie != MD_INTERCEPT_DISPATCH || !t->ready || t->phase != IDLE) {
-        int displaced=md_task_stop_displaced(checkpoints.trace,pid);
-        CHECK(displaced>=0);
-        if (displaced) { t->resume_lost=1; return; }
+        if (tracee_stop_displaced(t)) return;
         unsigned long raw_cookie=0;
         struct ptrace_syscall_info raw_info={0};
         long raw_event=ptrace(PTRACE_GETEVENTMSG,pid,NULL,&raw_cookie);
@@ -2360,14 +2369,9 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
     /* A debugger-held stop has not been resumed. Group death can still
      * queue a syscall exit and replace it with EXIT before we process it.
      * Register reads can succeed there; CONT would swallow the real event. */
-    if ((t->phase==NATIVE_WAIT && task_exit_option(t))
-            || (t->debug.options && md_debugger_stop_owner(debugger,pid))) {
-        int displaced=md_task_stop_displaced(checkpoints.trace,pid);
-        if (displaced) {
-            tracee_stop_error(t,displaced>0 ? ESRCH : -displaced,"syscall-exit");
-            return;
-        }
-    }
+    if (((t->phase==NATIVE_WAIT && task_exit_option(t))
+            || (t->debug.options && md_debugger_stop_owner(debugger,pid)))
+            && tracee_stop_displaced(t)) return;
     if (t->phase==ADAPTER_NATIVE) { adapter_native_exit(t); return; }
     if (t->phase==SIGNAL_NATIVE_EXIT) {
         signal_native_complete(t);
@@ -2419,8 +2423,9 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
         if (guest_trace_syscall(t,&info,replay ? &regs : NULL)) return;
         if (info.op==PTRACE_SYSCALL_INFO_ENTRY) {
             if (t->debug.replay_entry) { t->debug.replay_entry=0; resume(pid,0); return; }
-            t->debug.call_active=md_debugger_syscall_mode(debugger,pid);
-            if (t->entered && t->image.process_image && md_debugger_syscall_observed(debugger,pid,&info)) return;
+            t->debug.call_active=debugger_traces_syscalls(md_debugger_resume_request(debugger,pid));
+            if (t->debug.call_active && t->entered && t->image.process_image
+                    && md_debugger_syscall_observed(debugger,pid,&info)) return;
         } else if (info.op==PTRACE_SYSCALL_INFO_EXIT) {
             int pending=debug_host_policy_pending(t,&info);
             if (pending<0) { CHECK(pending==-ESRCH); t->resume_lost=1; return; }
@@ -2611,9 +2616,7 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
                     CHECK(!md_svc_registry_pause(registry,pid,MD_SVC_PAUSE_FILTER));
                     registry->entry_fence_drained=1;
                 }
-                if (!t->terminal_observation) {
-                    t->terminal_observation=1; t->trace_options_dirty=1;
-                }
+                task_require_exit(t);
             }
         }
         t->image.process_image=regs.regs[2];

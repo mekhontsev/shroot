@@ -3,6 +3,7 @@
 #include "host_open.h"
 #include "storage_database.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,13 +32,30 @@ int md_storage_source_parent(const char *directory,const char *source,struct sta
     char joined[PATH_MAX];
     int r=source_path(directory,source,joined,sizeof(joined));
     if (r) return r;
-    /* A backing directory may be gone. Resolve its owner independently,
-     * leaving intermediate ".." components to the kernel. */
-    size_t n=strlen(joined);
-    while (n>1 && (joined[n-1]=='/' || (joined[n-1]=='.' && joined[n-2]=='/'))) joined[--n]=0;
+    /* A trailing directory component makes even the last named component
+     * traversable. Match the source lease, not the parent of a symlink. */
     char *last=strrchr(joined,'/');
-    if (!last || last==joined) return -EINVAL;
+    if (!last) return -EINVAL;
+    if (!last[1] || !strcmp(last+1,".")) {
+        int fd=open(joined,O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (fd>=0) {
+            r=fstatat(fd,"..",st,0) ? -errno : 0;
+            close(fd);
+            return r==-ENOENT ? -ESTALE : r;
+        }
+        if (errno!=ENOENT) return -errno;
+        /* A missing leaf still has an owner; a dangling link does not
+         * tell us which store it referred to. */
+        size_t n=strlen(joined);
+        while (n>1 && (joined[n-1]=='/' || (joined[n-1]=='.' && joined[n-2]=='/'))) joined[--n]=0;
+        if (!lstat(joined,st)) return -ESTALE;
+        if (errno!=ENOENT) return -errno;
+        last=strrchr(joined,'/');
+    }
+    /* Resolve the owner independently, leaving ".." to the kernel. */
+    if (last==joined) return -EINVAL;
     if (!strcmp(last+1,"..")) {
+        size_t n=strlen(joined);
         if (n+sizeof("/..")>sizeof(joined)) return -ENAMETOOLONG;
         memcpy(joined+n,"/..",sizeof("/.."));
     } else *last=0;

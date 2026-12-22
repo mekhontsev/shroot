@@ -368,6 +368,22 @@ class LibraryTest(FixtureWatchdog, unittest.TestCase):
         self.call("prune")
         self.assertFalse(base.exists() or middle.exists() or work.exists() or layer.exists())
 
+    def test_directory_suffix_keeps_source_owner(self):
+        source, record = self.synthetic("source")
+        objects = source / "objects"
+        objects.mkdir()
+        alias = self.root / "body"
+        alias.symlink_to(objects, target_is_directory=True)
+        _, dependent = self.synthetic("work", [str(alias) + "/."])
+        self.call("remove", "source", code=1)
+        record.unlink()
+        self.call("prune")
+        self.assertTrue(alias.samefile(objects))
+        dependent.unlink()
+        self.call("prune")
+        self.assertFalse(source.exists())
+        self.assertTrue(alias.is_symlink())
+
     def test_cycles_and_unknown_store_fail_before_removal(self):
         a, ar = self.synthetic("a")
         alias = self.root / "alias-to-a"

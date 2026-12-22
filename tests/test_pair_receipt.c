@@ -18,7 +18,7 @@
 static int output[2],created[2],reported[2];
 static int copy_fault,turn,identity_failed,publication_failed,identity_calls,closes,observed_output[2];
 static int stop_after_delivery;
-static int lookup,queries,shared_table,aborts;
+static int lookup,queries,shared_table,aborts,fail_query,pair_begins;
 static struct md_pair_receipt receipt;
 struct output_receiver { int ends[2],replacement[2],ready[2],ack[2]; };
 static struct output_receiver *receiver;
@@ -45,6 +45,7 @@ static void after_delivery(void *dst) {
 }
 
 long md_raw(long nr,long a,long b,long c,long d,long e,long f) {
+    if (nr==SYS_getsockopt && fail_query==queries+1) return -EACCES;
     long result=syscall(nr,a,b,c,d,e,f);
     if (result<0) return -errno;
     if (nr==SYS_pipe2 || nr==SYS_socketpair) {
@@ -53,7 +54,7 @@ long md_raw(long nr,long a,long b,long c,long d,long e,long f) {
         after_delivery(destination);
         if (destination==output) output[0]=output[1]=-1;
     } else if (nr==SYS_getsockopt) {
-        assert(turn && b==SOL_SOCKET && c==SO_COOKIE);
+        assert(b==SOL_SOCKET && c==SO_COOKIE);
         ++queries;
     } else {
         assert(!turn && nr==SYS_close && (a==created[0] || a==created[1]));
@@ -71,31 +72,37 @@ long md_guest_native_record(struct md_entry_native *n) {
 }
 long md_fd_pair_begin(struct md_pair_receipt **out) {
     assert(!turn); turn=1;
-    receipt=(struct md_pair_receipt){.capture_cookies=lookup!=0};
+    ++pair_begins;
+    receipt=(struct md_pair_receipt){.ends={-1,-1},.capture_cookies=lookup!=0};
     *out=stop_after_delivery || receiver || shared_table ? &receipt : NULL;
     return 0;
 }
 long md_fd_control(unsigned operation,uint64_t id,long a,long b) {
-    assert(!id);
     if (operation==MD_FD_PAIR_IDENTITY) {
-        assert(turn && !atomic_load(&receipt.delivered));
-        if (lookup==2 && !a && !b) return MD_PAIR_NEED_COOKIES;
-        for (int i=0;i<2;++i) {
-            uint64_t cookie;
-            socklen_t len=sizeof(cookie);
-            assert(!getsockopt(created[i],SOL_SOCKET,SO_COOKIE,&cookie,&len));
-            assert(len==sizeof(cookie) && cookie && ((lookup==1 && !a && !b) || cookie==(uint64_t)(i ? b : a)));
-            identity_ends[i]=created[i];
+        if (turn) assert(!atomic_load(&receipt.delivered));
+        if (id==MD_PAIR_CAPTURE) {
+            assert(a==created[0] && b==created[1]);
+            if (lookup==2) return MD_PAIR_NEED_COOKIES;
+        } else {
+            assert(id==MD_PAIR_COOKIES);
+            for (int i=0;i<2;++i) {
+                uint64_t cookie;
+                socklen_t len=sizeof(cookie);
+                assert(!getsockopt(created[i],SOL_SOCKET,SO_COOKIE,&cookie,&len));
+                assert(len==sizeof(cookie) && cookie && cookie==(uint64_t)(i ? b : a));
+            }
         }
+        memcpy(identity_ends,created,sizeof(created));
         ++identity_calls;
         return identity_failed ? -ENOMEM : 0;
     }
     if (operation==MD_FD_PAIR_ABORT) {
+        assert(!id);
         assert(turn && !atomic_load(&receipt.delivered) && !memcmp(created,receipt.ends,sizeof(created)));
         assert(!close(created[0]) && !close(created[1]));
         turn=0; ++aborts; return 0;
     }
-    assert(operation==MD_FD_PAIR_END && turn); turn=0;
+    assert(operation==MD_FD_PAIR_END && !id && turn); turn=0;
     reported[0]=(int)a; reported[1]=(int)b;
     return publication_failed ? -EIO : 0;
 }
@@ -124,10 +131,9 @@ long md_write_memory(void *out,const void *in,size_t size) {
 long md_socket_identity_call(const struct md_fs *fs,unsigned operation,int fd,int second,
         long result,const struct sockaddr_un *name,unsigned length) {
     (void)fs;(void)operation;(void)name;(void)length;
-    assert(!turn && !result);
-    identity_ends[0]=fd; identity_ends[1]=second; ++identity_calls;
-    if (!receiver) assert(fd==created[0] && second==created[1]);
-    return identity_failed ? -ENOMEM : 0;
+    (void)fd;(void)second;(void)result;
+    assert(0 && "pair registration must not export descriptors");
+    return -EINVAL;
 }
 int md_fd_ordered_flags;
 long md_guest_native_call(long n,const unsigned long a[6]) {
@@ -142,7 +148,7 @@ static int create_then_stop(void *context) {
     unsigned long pipe_args[6]={(uintptr_t)call->ends,O_CLOEXEC};
     unsigned long socket_args[6]={AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,(uintptr_t)call->ends};
     if (call->kind) md_socket_pair(&fs,socket_args,call->kind==2,0);
-    else md_descriptor_pair(SYS_pipe2,pipe_args,&(struct md_pair_result){0});
+    else md_descriptor_pair(SYS_pipe2,pipe_args,MD_PAIR_ORIGINS);
     return 1;
 }
 static void check_interrupted_creation(void) {
@@ -185,7 +191,7 @@ static int check_shared_reuse(void) {
         assert(peer>0);
         unsigned long addr=(uintptr_t)receiver->ends;
         long result=kind ? md_socket_pair(&fs,(unsigned long[6]){AF_UNIX,SOCK_STREAM,0,addr},kind==2,0)
-            : md_descriptor_pair(SYS_pipe2,(unsigned long[6]){addr},&(struct md_pair_result){0});
+            : md_descriptor_pair(SYS_pipe2,(unsigned long[6]){addr},MD_PAIR_ORIGINS);
         int status;
         assert(waitpid(peer,&status,0)==peer && WIFEXITED(status) && !WEXITSTATUS(status));
         assert(!result && !memcmp(receiver->ends,receiver->replacement,sizeof(created)));
@@ -206,20 +212,36 @@ static int check_shared_reuse(void) {
     receiver=NULL;
     return ok ? 0 : 1;
 }
+static void check_cookie_failure(void) {
+    struct md_fs fs={0}; fs.endpoint[0]='x';
+    unsigned before=md_test_open_fds();
+    lookup=2;
+    for (int kind=0;kind<3;++kind) for (fail_query=1;fail_query<=2;++fail_query) {
+        shared_table=kind==2;
+        queries=identity_calls=aborts=closes=pair_begins=0;
+        assert(md_socket_pair(&fs,(unsigned long[6]){AF_UNIX,SOCK_STREAM,0,(uintptr_t)output},
+            kind==1,kind==0)==-EACCES);
+        assert(!turn && !identity_calls && pair_begins==(kind!=0));
+        assert(aborts==shared_table && closes==(shared_table ? 0 : 2) && md_test_open_fds()==before);
+    }
+    shared_table=fail_query=0;
+}
 int main(int argc,char **argv) {
     if (argc==2 && !strcmp(argv[1],"--shared-reuse")) return check_shared_reuse();
     assert(argc==1);
+    check_cookie_failure();
     struct md_fs fs={0}; fs.endpoint[0]='x';
-    for (int kind=0;kind<3;++kind) for (int failure=0;failure<4;++failure) {
+    for (lookup=0;lookup<3;++lookup) for (int kind=0;kind<3;++kind) for (int failure=0;failure<4;++failure) {
         copy_fault=failure==1; identity_failed=failure==2; publication_failed=failure==3;
         if ((!kind && identity_failed) || (kind==1 && publication_failed)) continue;
-        closes=identity_calls=0;
+        closes=identity_calls=pair_begins=0;
         unsigned long pipe_args[6]={(uintptr_t)output,O_CLOEXEC};
         unsigned long socket_args[6]={AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,(uintptr_t)output};
         long result=kind ? md_socket_pair(&fs,socket_args,kind==2,1)
-            : md_descriptor_pair(SYS_pipe2,pipe_args,&(struct md_pair_result){0});
-        assert(!turn && identity_calls==(kind && !copy_fault && !publication_failed));
-        if (kind!=1 && !copy_fault) assert(!memcmp(reported,created,sizeof(created)));
+            : md_descriptor_pair(SYS_pipe2,pipe_args,MD_PAIR_ORIGINS);
+        assert(pair_begins==(kind!=1));
+        assert(!turn && identity_calls==(kind && !copy_fault));
+        if (kind!=1 && !copy_fault && !identity_failed) assert(!memcmp(reported,created,sizeof(created)));
         if (!failure) {
             assert(!result && !closes && !memcmp(observed_output,created,sizeof(created)));
             char byte;

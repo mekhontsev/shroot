@@ -438,16 +438,29 @@ only the listener fits, an input operation can connect from the single free
 slot instead. The supervisor accepts and authenticates the peer and the exact
 connected description; that socket becomes the channel, with no change to
 the caller's limit. An existing capture keeps its original packet token.
-For an ordinary scalar FD result, the slot must instead hold the result. The
-table owner lends its running turn and prepared annotation to a one-shot
-receiver. It connects to a supervisor listener instead of accepting another
-socket. A marker consumed inside recvmmsg proves the kernel holds the socket;
-only then may the closer release its number. The sender queues the retained
-open description after the close completes. The receiver's kernel-written
+Scalar returns reuse an established channel but never allocate a persistent
+slot to deliver an output. With an exclusive table, the receiver sends one
+end of a private seqpacket pair to the result owner's one-shot datagram
+mailbox. The owner checks sender credentials, peer identity and the socket
+cookie from the active request before sending the file on that pair. The
+datagram never carries the application file. Both lower temporary slots are
+released before receipt, so the kernel selects the lowest free number, also
+for O_PATH. The kernel-written receipt records it; close-on-exec is set at
+installation when requested.
+
+With a shared table, or if the temporary endpoints cannot fit, the table
+owner lends its running turn and prepared annotation to a helper. An exiting
+caller cannot strand private transport sockets in a peer's table. The helper
+connects to a supervisor listener. For a single right and a spare slot,
+the helper duplicates the socket and frees the lower number before receiving.
+If the receiver already has the last number below its limit, it need not
+attempt the duplicate. With no spare slot, or for a longer vector, a marker
+consumed inside recvmmsg proves the kernel holds the socket; only then may a second helper release its
+number. Both paths queue the retained description only after the close
+completes. The receiver's kernel-written
 receipt, inspected through reaping, publishes the actual result even when
 the caller exits with CLONE_FILES peers. No limit changes, second open or
-persistent channel are needed. Scalar O_PATH opens retain their own admission
-contract.
+persistent channel are needed.
 
 Ancillary returns reuse a table channel when available. They never reserve
 a new channel slot: it could displace a descriptor in this or a later

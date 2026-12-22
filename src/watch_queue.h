@@ -14,6 +14,8 @@ void md_watch_queue_destroy(struct md_watch_queue *);
 /* Borrowed peer: poll with events=0 to observe HUP/ERR on last close. */
 int md_watch_queue_lifetime(const struct md_watch_queue *);
 size_t md_watch_queue_bytes(const struct md_watch_queue *);
+/* An outstanding delivery still counts towards FIONREAD but cannot be read. */
+int md_watch_queue_readable(const struct md_watch_queue *);
 ssize_t md_watch_queue_reserve(struct md_watch_queue *, int, void *, size_t);
 int md_watch_queue_complete(struct md_watch_queue *, int delivered);
 int md_watch_queue_emit(struct md_watch_queue *, int wd, uint32_t mask, uint32_t cookie,

@@ -53,13 +53,19 @@ static inline void md_interception_program_build(const struct md_interception_ab
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 #define DESCRIPTOR(n) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 1), \
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_FD),
-/* Compare the full policy argument, not only its low kernel int. */
-#define NATIVE_ARGUMENT(n, index, value) \
+/* Match the kernel's int operand without rewriting the guest's registers. */
+#define INT_ARGUMENT_RESULT(n, index, value, result) \
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 4), \
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[index])), \
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, 0, 1), \
+            BPF_STMT(BPF_RET | BPF_K, result), \
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+#define NATIVE_NULL_POINTER(n, index) \
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 6), \
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[index]) + 4), \
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3), \
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[index])), \
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, 0, 1), \
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1), \
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW), \
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         struct sock_filter prefix[] = {
@@ -109,7 +115,11 @@ static inline void md_interception_program_build(const struct md_interception_ab
             /* Descriptor admission has no dependency on application prctl
              * policy. The installed chain must admit this exact service site. */
             {admit,SYS_gettid,SECCOMP_RET_USER_NOTIF},
-            {abi->inbox_closed,SYS_close,SECCOMP_RET_ALLOW},
+            /* The private handoff checks the actual peer before sending.
+             * Neither ordinary guest nor generic adapter sockets use it. */
+#define INBOX(name) {abi->inbox_##name,SYS_##name,SECCOMP_RET_ALLOW},
+            MD_INBOX_SITES(INBOX)
+#undef INBOX
             /* Exact private-helper termination site. Its admitted service
              * policy must not strand the private file table because ordinary
              * guest exit is denied. Guest exits never use this site. */
@@ -152,16 +162,13 @@ static inline void md_interception_program_build(const struct md_interception_ab
             MD_DOMAIN_FD_CALLS(DESCRIPTOR)
             /* Descriptor commands use the kernel's unsigned-int argument. */
 #define FD_ARGUMENT(n, index, value) \
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 4), \
-            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[index])), \
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, 0, 1), \
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_FD), \
-            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            INT_ARGUMENT_RESULT(n,index,value,SECCOMP_RET_TRACE | MD_INTERCEPT_FD)
             MD_DOMAIN_FD_ARGUMENTS(FD_ARGUMENT)
 #undef FD_ARGUMENT
             /* No peer address or ancillary result needs adaptation. Provider
              * FD selectors retain virtual socket ownership, just as for IO. */
-            NATIVE_ARGUMENT(sendto,4,0) NATIVE_ARGUMENT(recvfrom,4,0)
+            NATIVE_NULL_POINTER(sendto,4) NATIVE_NULL_POINTER(recvfrom,4)
+#undef NATIVE_NULL_POINTER
             NATIVE(read) NATIVE(write) NATIVE(readv) NATIVE(writev)
             NATIVE(pread64) NATIVE(pwrite64)
             /* Internal mappings, admitted regular-file cursors and descriptor
@@ -207,8 +214,9 @@ static inline void md_interception_program_build(const struct md_interception_ab
             LIMIT(getrlimit,0) LIMIT(setrlimit,0) LIMIT(prlimit64,1)
 #undef LIMIT
             MD_DOMAIN_KERNEL_CONTROL_CALLS(NATIVE)
-            MD_DOMAIN_KERNEL_ARGUMENTS(NATIVE_ARGUMENT)
-#undef NATIVE_ARGUMENT
+#define KERNEL_ARGUMENT(n,index,value) INT_ARGUMENT_RESULT(n,index,value,SECCOMP_RET_ALLOW)
+            MD_DOMAIN_KERNEL_INT_ARGUMENTS(KERNEL_ARGUMENT)
+#undef KERNEL_ARGUMENT
             /* Report missing guest providers without exposing host resources.
              * Application ERRNO/TRAP/KILL filters still apply. */
 #define UNAVAILABLE(n) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##n,0,1), \
@@ -234,14 +242,10 @@ static inline void md_interception_program_build(const struct md_interception_ab
             /* The adapter requests the carrier's native state after original
              * guest-policy admission. These queries neither mutate slots nor
              * require an exit observer. Match the kernel's command width. */
-#define NATIVE_QUERY(name,value) \
-            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##name,0,4), \
-            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])), \
-            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,value,0,1), \
-            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW), \
-            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+#define NATIVE_QUERY(name,value) INT_ARGUMENT_RESULT(name,1,value,SECCOMP_RET_ALLOW)
             MD_DESCRIPTOR_SERVICE_QUERIES(NATIVE_QUERY)
 #undef NATIVE_QUERY
+#undef INT_ARGUMENT_RESULT
             /* Immutable properties of the underlying socket. Peer credentials,
              * pending errors and protocol-specific options keep their owners. */
             BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getsockopt,0,8),

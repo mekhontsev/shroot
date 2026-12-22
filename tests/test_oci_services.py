@@ -1,6 +1,7 @@
 """Shared runtime fixture, executor and service lifecycle."""
 import base64
 from contextlib import ExitStack, contextmanager
+from functools import partial
 import hashlib
 import json
 import os
@@ -15,7 +16,7 @@ import time
 import uuid
 from kernel_profile import KernelProfile
 from fixture_executor import (FixtureExecutor, FixtureWatchdog, bounded_command, guest_command,
-                              guest_tool, probe_native_capability)
+                              guest_directories, probe_native_capability)
 
 
 class Server:
@@ -368,37 +369,16 @@ class Suite(FixtureWatchdog):
     def guest(self, store, *options):
         return guest_command(self.runner, store, *self.entry_options, *options)
 
-    @contextmanager
     def guest_directories(self, prefix, path, *others, quiet=False, mode=None, recursive=False):
-        """Own only directories created by this fixture, under the same guest identity."""
-        create = ['mkdir'] if mode is None else ['mkdir', '-m', format(mode, 'o')]
-        remove = ['rm', '-rf'] if recursive else ['rmdir']
-        owned = []
-        primary = None
-        try:
-            for target in (path, *others):
-                self.command(guest_tool(prefix, *create, '--', target), quiet=quiet)
-                owned.append(target)
-            yield
-        except BaseException as error:
-            primary = error
-            raise
-        finally:
-            if owned:
-                try:
-                    self.command(guest_tool(prefix, *remove, '--', *reversed(owned)), quiet=quiet)
-                except Exception as cleanup:
-                    self.report.update(passed=False, guestDirectoryFailure=repr(cleanup))
-                    if primary is None:
-                        raise
-                    primary.add_note(f'Guest directory cleanup: {cleanup}')
+        return guest_directories(partial(self.command, quiet=quiet), prefix, path, *others,
+                                 mode=mode, recursive=recursive, report=self.report)
 
     @contextmanager
-    def case(self, name, *, fail_fast=False):
-        """Record one workload without crediting setup or another case for its entry coverage."""
+    def case(self, name, *, fail_fast=False, guest=True):
+        """Record one workload; require per-case entry evidence only for guest execution."""
         case = {'name': name, 'passed': False}
         self.report['cases'].append(case)
-        evidence = self.report.get('machineEntry')
+        evidence = self.report.get('machineEntry') if guest else None
         before = evidence['completed'] if evidence is not None else 0
         try:
             yield case
@@ -406,9 +386,11 @@ class Suite(FixtureWatchdog):
                 case['lazyCompleted'] = evidence['completed'] - before
                 if not case['lazyCompleted']:
                     raise AssertionError('No completed lazy SVC calls in this case')
-            case['passed'] = True
+            # A capability probe can explicitly report unavailable, not success.
+            if case['passed'] is not None:
+                case['passed'] = True
         except Exception as error:
-            case['error'] = repr(error)
+            case.update(passed=False, error=repr(error))
             if fail_fast:
                 raise
         print(name, case, flush=True)

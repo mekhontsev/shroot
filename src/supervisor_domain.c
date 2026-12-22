@@ -405,9 +405,7 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
         }
         return_value(t, r, -EPERM); return 1;
     }
-    unsigned long args[6];
-    for (unsigned i = 0; i < 6; i++) args[i] = call->args[i];
-    if (md_domain_native_call(nr, args)) {
+    if (md_domain_native_call(call)) {
         if (cookie == MD_INTERCEPT_OBSERVE || cookie == MD_INTERCEPT_WATCH
                 || cookie==MD_INTERCEPT_FD || cookie==MD_INTERCEPT_PROC || cookie==MD_INTERCEPT_MEMORY) return 0;
         native_continue(t); return 1;

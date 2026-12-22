@@ -6,6 +6,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -682,9 +683,15 @@ static void *pidfd_notified_peer(void *unused) {
     assert(seccomp_trace_call(SYS_getpid,&number)==617);
     return NULL;
 }
-static void pidfd_copy_watch(int foreign) {
-    char directory[]="/tmp/pidfd-watch-XXXXXX";
+static void debugger_directory(char directory[PATH_MAX]) {
+    const char *base=getenv("TMPDIR");
+    int n=snprintf(directory,PATH_MAX,"%s/md-debugger-XXXXXX",base && *base ? base : "/tmp");
+    assert(n>0 && n<PATH_MAX);
     assert(mkdtemp(directory));
+}
+static void pidfd_copy_watch(int foreign) {
+    char directory[PATH_MAX];
+    debugger_directory(directory);
     int channel[2];
     if (foreign) assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
     pid_t child=foreign ? fork() : 0;
@@ -709,8 +716,9 @@ static void pidfd_copy_watch(int foreign) {
         exited(child,0);
     } else assert(!close(original.fd));
     assert(!close(target));
-    char path[128];
-    snprintf(path,sizeof(path),"%s/item",directory);
+    char path[PATH_MAX];
+    int n=snprintf(path,sizeof(path),"%s/item",directory);
+    assert(n>0 && n<(int)sizeof(path));
     int fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600); assert(fd>=0 && !close(fd));
     struct pollfd p={copy,POLLIN,0};
     /* EVENT_WAIT: publication must wake the alias after the original closes. */
@@ -765,6 +773,44 @@ static void pidfd_copy_read(void) {
     assert(info.op==PTRACE_SYSCALL_INFO_EXIT && info.exit.rval==1);
     assert(!ptrace(PTRACE_CONT,child,0,0));
     exited(child,0);
+}
+static void pidfd_type_test(void) {
+    int file=memfd_create("pidfd-type",MFD_CLOEXEC);
+    int stream[2],pair[2];
+    assert(file>=0 && !pipe2(stream,O_CLOEXEC));
+    assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
+    int directory=open("/proc/self",O_PATH|O_CLOEXEC);
+    assert(directory>=0);
+    const int descriptors[]={file,stream[0],pair[0],directory,-1};
+    for (unsigned i=0;i<sizeof(descriptors)/sizeof(*descriptors);++i) {
+        int fd=descriptors[i];
+        errno=0;
+        long result=syscall(SYS_pidfd_send_signal,fd,0,NULL,0);
+        if (result!=-1 || errno!=EBADF)
+            fprintf(stderr,"pidfd type index=%u result=%ld errno=%d\n",i,result,errno);
+        assert(result==-1 && errno==EBADF);
+    }
+    assert(!close(file) && !close(stream[0]) && !close(stream[1]));
+    assert(!close(pair[0]) && !close(pair[1]) && !close(directory));
+    int gate[2]; assert(!pipe2(gate,O_CLOEXEC));
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        assert(!close(gate[1]));
+        /* EVENT_WAIT: the parent releases the child after the live-pidfd probe. */
+        char byte; assert(read(gate[0],&byte,1)==0);
+        _exit(0);
+    }
+    assert(!close(gate[0]));
+    int process=syscall(SYS_pidfd_open,child,0); assert(process>=0);
+    assert(!syscall(SYS_pidfd_send_signal,process,0,NULL,0));
+    assert(!close(gate[1]));
+    int status; assert(waitpid(child,&status,0)==child && !status);
+    errno=0;
+    assert(syscall(SYS_pidfd_send_signal,process,0,NULL,0)==-1 && errno==ESRCH);
+    assert(!close(process));
+    errno=0;
+    assert(syscall(SYS_pidfd_send_signal,process,0,NULL,0)==-1 && errno==EBADF);
+    puts("PASS pidfd descriptor type, live identity, reaped identity and closed slot");
 }
 static void pidfd_copy_test(void) {
     pidfd_copy_read();
@@ -881,11 +927,18 @@ static void pidfd_copy_test(void) {
 struct proc_thread_input { int fd; ino_t inode; pid_t leader; };
 static void *proc_thread_files(void *opaque) {
     const struct proc_thread_input *input=opaque;
+    /* Bionic realpath uses /proc/self/fd, which names the leader's table
+     * even after this thread closes and reuses a descriptor privately. */
+    char *expected_cwd=realpath("/etc",NULL);
+    assert(expected_cwd && strcmp(expected_cwd,"/"));
     assert(!unshare(CLONE_FILES|CLONE_FS));
     assert(!close(input->fd));
     char path[128],text[1024],owner[64];
     assert(!chdir("/etc"));
-    assert(readlink("/proc/thread-self/cwd",text,sizeof(text))==4 && !memcmp(text,"/etc",4));
+    ssize_t length=readlink("/proc/thread-self/cwd",text,sizeof(text));
+    assert(length>0 && length<(ssize_t)sizeof(text) && (size_t)length==strlen(expected_cwd)
+        && !memcmp(text,expected_cwd,length));
+    free(expected_cwd);
     snprintf(path,sizeof(path),"/proc/thread-self/fd/%d",input->fd);
     errno=0; assert(readlink(path,text,sizeof(text))==-1 && errno==ENOENT);
     for (unsigned i=0;i<3;++i) {
@@ -923,7 +976,7 @@ static void proc_thread_test(void) {
     assert(fcntl(input.fd,F_GETFD)==FD_CLOEXEC && !close(input.fd));
     char cwd[2]; assert(getcwd(cwd,sizeof(cwd)) && !strcmp(cwd,"/"));
 }
-static void proc_fd_test(void) {
+static void proc_fd_test(int native_control) {
     int cwd=open(".",O_PATH|O_DIRECTORY|O_CLOEXEC); assert(cwd>=0);
     int ready[2],release[2]; assert(!pipe(ready) && !pipe(release));
     pid_t child=fork(); assert(child>=0);
@@ -958,7 +1011,11 @@ static void proc_fd_test(void) {
         struct stat st; assert(!fstat(fd,&st));
         struct stat named; assert(!stat(path,&named));
         assert(st.st_dev==named.st_dev && st.st_ino==named.st_ino);
-        assert(!access(path,R_OK));
+        /* An O_PATH handle does not imply read access to the host's /dev.
+         * Its proc alias must preserve the same denial, not grant access. */
+        int denied=native_control && access(expected,R_OK) ? errno : 0;
+        if (denied) assert(denied==EACCES && access(path,R_OK)==-1 && errno==denied);
+        else assert(!access(path,R_OK));
         errno=0;
         int changed=chdir(path);
         if (i==1) assert(changed==-1 && errno==ENOTDIR);
@@ -1283,6 +1340,61 @@ static void attach_test(int seize, int trace_exit) {
         assert(write(release[1], "x", 1) == 1);
     }
     close(release[1]); exited(child, 7);
+}
+static void seize_stopped_test(void) {
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        sigset_t set;
+        sigemptyset(&set); sigaddset(&set,SIGCONT);
+        assert(!sigprocmask(SIG_UNBLOCK,&set,NULL));
+        pid_t self=getpid();
+        /* Warm the same kill site used to enter the untraced group stop.
+         * x6 names its continuation independently of the observer's PC. */
+        for (int i=0;i<=32;++i) {
+            register long x0 __asm__("x0")=self;
+            register long x1 __asm__("x1")=i==32 ? SIGSTOP : 0;
+            register long x6 __asm__("x6");
+            register long x8 __asm__("x8")=SYS_kill;
+            __asm__ volatile("adr x6,1f\n\tsvc #0\n1:\tnop" : "+r"(x0),"=r"(x6)
+                             : "r"(x1),"r"(x8) : "memory","cc");
+            assert(!x0);
+        }
+        assert(syscall(SYS_gettid)==self);
+        _exit(0);
+    }
+    int status;
+    /* EVENT_WAIT: attach only once the real group stop is observable. */
+    assert(waitpid(child,&status,WUNTRACED)==child && WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
+    assert(!ptrace(PTRACE_SEIZE,child,0,PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL));
+    assert(!ptrace(PTRACE_INTERRUPT,child,0,0));
+    status=stop(child);
+    assert((unsigned)status>>16==PTRACE_EVENT_STOP && WSTOPSIG(status)==SIGSTOP);
+    struct user_pt_regs regs;
+    struct iovec io={&regs,sizeof(regs)};
+    assert(!ptrace(PTRACE_GETREGSET,child,NT_PRSTATUS,&io));
+    int context=regs.pc==regs.regs[6] && !regs.regs[0];
+    if (!context) fprintf(stderr,"stopped kill pc=%#llx continuation=%#llx result=%lld\n",
+        (unsigned long long)regs.pc,(unsigned long long)regs.regs[6],(long long)regs.regs[0]);
+    assert(!ptrace(PTRACE_LISTEN,child,0,0));
+    assert(!kill(child,SIGCONT));
+    status=stop(child);
+    assert((unsigned)status>>16==PTRACE_EVENT_STOP && WSTOPSIG(status)==SIGTRAP);
+    assert(!ptrace(PTRACE_SYSCALL,child,0,0));
+    assert(WSTOPSIG(stop(child))==SIGCONT);
+    assert(!ptrace(PTRACE_SYSCALL,child,0,SIGCONT));
+    for (int entry=1;entry>=0;--entry) {
+        assert(WSTOPSIG(stop(child))==(SIGTRAP|0x80));
+        struct ptrace_syscall_info info={0};
+        assert(ptrace(PTRACE_GET_SYSCALL_INFO,child,sizeof(info),&info)>0);
+        if (entry) {
+            if (info.op!=PTRACE_SYSCALL_INFO_ENTRY || info.entry.nr!=SYS_gettid)
+                fprintf(stderr,"after SIGCONT op=%u nr=%llu\n",info.op,(unsigned long long)info.entry.nr);
+            assert(info.op==PTRACE_SYSCALL_INFO_ENTRY && info.entry.nr==SYS_gettid);
+        } else assert(info.op==PTRACE_SYSCALL_INFO_EXIT && info.exit.rval==child);
+        assert(!ptrace(entry ? PTRACE_SYSCALL : PTRACE_CONT,child,0,0));
+    }
+    exited(child,0);
+    assert(context);
 }
 static int shared_files_target(void *argument) {
     int *fds=argument;
@@ -1857,7 +1969,7 @@ static int dump_active_io;
 static void *gdb_io_worker(void *argument);
 static atomic_int io_exit;
 static atomic_uint io_calls;
-static char io_directory[]="/tmp/md-debugger-io.XXXXXX";
+static char io_directory[PATH_MAX];
 static void *dump_worker(void *argument) {
     size_t index=(size_t)argument;
     dump_threads[index]=(pid_t)syscall(SYS_gettid);
@@ -1883,7 +1995,7 @@ static int dump_collector(void *unused) {
 static void self_dump_threads(int active_io) {
     pthread_t workers[40];
     dump_active_io=active_io;
-    if (active_io) assert(mkdtemp(io_directory));
+    if (active_io) debugger_directory(io_directory);
     dump_threads[0]=getpid();
     assert(!pthread_barrier_init(&ready_barrier,NULL,41));
     for (size_t i=0;i<40;++i) assert(!pthread_create(&workers[i],NULL,dump_worker,(void *)(i+1)));
@@ -1982,9 +2094,11 @@ static void gdb_epoll_target(void) {
     assert(!close(queue) && !close(watch));
 }
 static void *gdb_io_worker(void *argument) {
-    char path[128], renamed[128];
-    snprintf(path,sizeof(path),"%s/%zu",io_directory,(size_t)argument);
-    snprintf(renamed,sizeof(renamed),"%s/%zu.done",io_directory,(size_t)argument);
+    char path[PATH_MAX], renamed[PATH_MAX];
+    int n=snprintf(path,sizeof(path),"%s/%zu",io_directory,(size_t)argument);
+    assert(n>0 && n<(int)sizeof(path));
+    n=snprintf(renamed,sizeof(renamed),"%s.done",path);
+    assert(n>0 && n<(int)sizeof(renamed));
     pthread_barrier_wait(&ready_barrier);
     while (!atomic_load(&io_exit)) {
         assert(!access("/etc/passwd", R_OK));
@@ -2045,7 +2159,7 @@ static void *gdb_wait_worker(void *argument) {
 }
 static void gdb_io_target(int waiting) {
     pthread_t workers[8];
-    if (!waiting) assert(mkdtemp(io_directory));
+    if (!waiting) debugger_directory(io_directory);
     assert(!pthread_barrier_init(&ready_barrier, NULL, 9));
     for (size_t i=0;i<8;++i) {
         if (waiting) assert(!(i%4==1 ? socketpair(AF_UNIX,SOCK_STREAM,0,debugger_wait_fds[i])
@@ -2120,19 +2234,29 @@ int main(int argc, char **argv) {
         argv[1]+=9;
     }
     assert(argc==2 || !strcmp(argv[1],"syscall") || !strcmp(argv[1],"syscall-signal")
-        || !strcmp(argv[1],"seccomp-trace"));
+        || !strcmp(argv[1],"seccomp-trace") || !strcmp(argv[1],"seize-stopped"));
     if (!strcmp(argv[1], "attach")) attach_test(0, 0);
     else if (!strcmp(argv[1], "seccomp-trace")) seccomp_trace_test(argc>2 ? argv[2] : NULL,native_control);
     else if (!strcmp(argv[1], "seccomp-interrupt")) seccomp_interrupt_test();
     else if (!strcmp(argv[1], "signal-wait-interrupt")) signal_wait_interrupt_test();
     else if (!strcmp(argv[1], "pidfd-copy")) pidfd_copy_test();
-    else if (!strcmp(argv[1], "proc-fd")) proc_fd_test();
+    else if (!strcmp(argv[1], "pidfd-types")) pidfd_type_test();
+    else if (!strcmp(argv[1], "proc-fd")) proc_fd_test(native_control);
     else if (!strcmp(argv[1], "proc-thread")) proc_thread_test();
     else if (!strcmp(argv[1], "service-gates")) service_gate_test();
     else if (!strcmp(argv[1], "pending-peek")) pending_peek_test();
     else if (!strcmp(argv[1], "syscall-emulation")) syscall_emulation_test();
     else if (!strcmp(argv[1], "syscall-info")) syscall_info_test();
     else if (!strcmp(argv[1], "seize")) attach_test(1, 0);
+    else if (!strcmp(argv[1], "seize-stopped")) {
+        if (argc==2) seize_stopped_test();
+        else {
+            assert(!strcmp(argv[2],"pid") && !unshare(CLONE_NEWPID));
+            pid_t init=fork(); assert(init>=0);
+            if (!init) { assert(getpid()==1); seize_stopped_test(); _exit(0); }
+            exited(init,0);
+        }
+    }
     else if (!strcmp(argv[1], "trace-exit")) attach_test(1, 1);
     else if (!strcmp(argv[1], "syscall")) syscall_test(argc>2 ? argv[2] : "/etc/passwd");
     else if (!strcmp(argv[1], "syscall-edit-close")) syscall_edit_close_test();

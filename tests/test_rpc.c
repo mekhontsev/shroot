@@ -399,6 +399,10 @@ static int connect_peer(const char *endpoint) {
     CHECK(connect(fd, (struct sockaddr *)&address, (socklen_t)n) == 0); return fd;
 }
 struct watch_delivery { struct service *service; int fd, kill, wd; };
+static void check_watch_state(const char *endpoint,int fd,int bytes,int readable) {
+    CHECK(call(endpoint,MD_FS_WATCH_BYTES,fd,NULL,-1,NULL,0,0,0).result.position==bytes);
+    CHECK(call(endpoint,MD_FS_WATCH_BYTES,fd,NULL,-1,NULL,MD_FS_WATCH_PROBE,0,0).result.position==readable);
+}
 static int reject_watch_delivery(void *context, const void *data, size_t size) {
     struct watch_delivery *d = context;
     CHECK(size == 32 && md_test_watch_named(data, 32, d->wd, IN_CREATE, "first"));
@@ -409,6 +413,8 @@ static int reject_watch_delivery(void *context, const void *data, size_t size) {
     struct pollfd ready = {d->fd, POLLIN, 0};
     CHECK(!poll(&ready, 1, 0));
     close(call(d->service->endpoint, MD_FS_CREATE, -1, "second", -1, NULL, 0, 0600, 0).result.fd);
+    /* FIONREAD sees both records. A second reader cannot lease either yet. */
+    check_watch_state(d->service->endpoint,d->fd,64,0);
     return -EFAULT;
 }
 static void watch_delivery(void) {
@@ -418,16 +424,20 @@ static void watch_delivery(void) {
         int fd = call(s.endpoint, MD_FS_WATCH_CREATE, -1, NULL, -1, NULL, IN_NONBLOCK, 0, 0).result.fd;
         int wd = call(s.endpoint, MD_FS_WATCH_ADD, fd, NULL, dir, NULL, IN_CREATE, 0, 0).result.position;
         CHECK(wd > 0);
+        check_watch_state(s.endpoint,fd,0,0);
         close(call(s.endpoint, MD_FS_CREATE, -1, "first", -1, NULL, 0, 0600, 0).result.fd);
+        check_watch_state(s.endpoint,fd,32,1);
         struct md_fs_request q = {.operation = MD_FS_WATCH_READ, .directory = {fd, -1}, .capacity = 64};
         struct md_fs_response out;
         struct watch_delivery d = {&s, fd, killed, wd};
         long r = md_fs_call_deliver(s.endpoint, 5000, &q, &out, reject_watch_delivery, &d);
         CHECK(killed ? r < 0 && out.delivery == MD_FS_UNCONFIRMED : r == -EFAULT && out.delivery == MD_FS_REPLIED);
         if (!killed) {
+            check_watch_state(s.endpoint,fd,64,1);
             CHECK(!md_fs_call(s.endpoint, 5000, &q, &out) && !out.result.error && out.result.size == 64);
             CHECK(md_test_watch_named(out.data, 32, wd, IN_CREATE, "first"));
             CHECK(md_test_watch_named(out.data + 32, 32, wd, IN_CREATE, "second"));
+            check_watch_state(s.endpoint,fd,0,0);
             CHECK(!md_fs_call(s.endpoint, 5000, &q, &out) && out.result.error == -EAGAIN);
             close(call(s.endpoint, MD_FS_CREATE, -1, "third", -1, NULL, 0, 0600, 0).result.fd);
             int peer = connect_peer(s.endpoint);
@@ -1285,6 +1295,13 @@ static void request_contract(void) {
         q.resolve=1;
         CHECK(md_fs_request_validate(&q)==-EINVAL);
     }
+    struct stat observation={0};
+    struct md_fs_request watch={.operation=MD_FS_WATCH_CONTAINS,.directory={-1,-1},.watch_stat=&observation};
+    CHECK(!md_fs_request_validate(&watch));
+    watch.operation=MD_FS_WATCH_BYTES; CHECK(!md_fs_request_validate(&watch));
+    watch.operation=MD_FS_WATCH_READ; CHECK(md_fs_request_validate(&watch)==-EINVAL);
+    watch.operation=MD_FS_WATCH_CONTAINS; watch.directory[0]=3; CHECK(md_fs_request_validate(&watch)==-EINVAL);
+    watch.directory[0]=-1; watch.watch_stat=NULL; CHECK(md_fs_request_validate(&watch)==-EINVAL);
     struct md_fs_request table={.operation=MD_FS_MOUNT_TABLE,.directory={-1,-1},.mode=1,
         .capture={{"/proc/123/mountinfo",O_CLOEXEC}}};
     CHECK(!md_fs_request_validate(&table));
@@ -1354,6 +1371,12 @@ static void request_contract(void) {
     CHECK(!md_fs_request_validate(&peer));
     peer.mode=FS_IOC_GETFLAGS; CHECK(md_fs_request_validate(&peer)==-EINVAL);
     peer.flags=0; CHECK(!md_fs_request_validate(&peer));
+    struct md_fs_request probe={.operation=MD_FS_WATCH_BYTES,.directory={3,-1},.flags=MD_FS_WATCH_PROBE};
+    CHECK(!md_fs_request_validate(&probe));
+    probe.flags|=2; CHECK(md_fs_request_validate(&probe)==-EINVAL);
+    probe.flags=MD_FS_WATCH_PROBE;
+    probe.operation=MD_FS_WATCH_READ; CHECK(md_fs_request_validate(&probe)==-EINVAL);
+    probe.operation=MD_FS_WATCH_CONTAINS; CHECK(md_fs_request_validate(&probe)==-EINVAL);
     puts("PASS common request contract: resolution fields belong only to open");
 }
 static void result_contract(void) {
@@ -1366,6 +1389,22 @@ static void result_contract(void) {
     struct md_fs_request meta={.operation=MD_FS_CHMOD,.directory={3,-1}};
     struct md_fs_result native={.fd=-1,.host_fd=1,.error=-EXDEV};
     CHECK(md_fs_result_valid(&meta,&native,guard,0,0));
+    struct md_fs_request probe={.operation=MD_FS_WATCH_BYTES,.directory={3,-1},.flags=MD_FS_WATCH_PROBE};
+    struct md_fs_result state={.fd=-1,.position=1};
+    CHECK(md_fs_result_valid(&probe,&native,guard,0,0));
+    CHECK(md_fs_result_valid(&probe,&state,guard,0,0));
+    state.position=32;
+    CHECK(!md_fs_result_valid(&probe,&state,guard,0,0));
+    probe.flags=0;
+    CHECK(md_fs_result_valid(&probe,&state,guard,0,0));
+    probe.operation=MD_FS_WATCH_CONTAINS;
+    CHECK(!md_fs_result_valid(&probe,&state,guard,0,0));
+    CHECK(!md_fs_result_valid(&probe,&native,guard,0,0));
+    probe.operation=MD_FS_WATCH_READ;
+    CHECK(md_fs_result_valid(&probe,&native,guard,0,0));
+    CHECK(!md_fs_result_valid(&probe,&state,guard,0,0));
+    probe.directory[0]=-1;
+    CHECK(!md_fs_result_valid(&probe,&native,guard,0,0));
     struct md_fs_result redirect={.fd=-1,.host_path=1,.size=3};
     CHECK(!md_fs_result_valid(&meta,&redirect,"/x",3,0));
     struct md_fs_request link={.operation=MD_FS_READLINK,.directory={3,-1},.path={"",NULL}};

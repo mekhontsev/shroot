@@ -5,8 +5,8 @@
 
 int md_storage_directory_path(int directory, char *path, size_t size);
 int md_storage_relative_path(const char *directory, const char *target, char *path, size_t size);
-/* Preserve symlink traversal for lookup. Only recover lexically if the
- * source parent no longer exists. On -ENOENT, missing holds its normalized path. */
+/* Use the physical source parent even when a directory suffix follows
+ * a symlink. On -ENOENT, missing holds the normalized absent parent. */
 struct stat;
 int md_storage_source_parent(const char *directory, const char *source, struct stat *st,
                              char *missing, size_t size);

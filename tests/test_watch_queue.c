@@ -92,13 +92,17 @@ static void records(void) {
     CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
     unsigned char bytes[4096];
     CHECK(!readable(fd) && !md_watch_queue_bytes(q));
+    CHECK(!md_watch_queue_readable(q));
     CHECK(!md_watch_queue_emit(q, 9, IN_CREATE, 0, "reserved"));
+    CHECK(md_watch_queue_readable(q)==1);
     CHECK(md_watch_queue_reserve(q, fd, bytes, sizeof(bytes)) == 32);
     CHECK(!readable(fd));
     CHECK(md_watch_queue_read(q, fd, bytes, sizeof(bytes), NULL, NULL) == -EAGAIN);
     CHECK(!md_watch_queue_emit(q, 9, IN_CREATE, 0, "reserved"));
     CHECK(md_watch_queue_bytes(q) == 64 && !readable(fd));
+    CHECK(!md_watch_queue_readable(q));
     CHECK(!md_watch_queue_complete(q, 1));
+    CHECK(md_watch_queue_readable(q)==1);
     CHECK(md_watch_queue_read(q, fd, bytes, sizeof(bytes), NULL, NULL) == 32);
     CHECK(!md_watch_queue_emit(q, 9, IN_CREATE, 0, "rejected"));
     CHECK(md_watch_queue_reserve(q, fd, bytes, sizeof(bytes)) == 32);

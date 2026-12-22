@@ -689,7 +689,7 @@ void readiness_start(struct thread *t) {
                 CHECK(!md_fd_order_complete(&o->files));
                 readiness_progress(t); return;
             }
-            if (t->entry.control && !checkpoint_restricted(t->pid)) {
+            if (t->entry.control && !task_checkpoint_restricted(t)) {
                 readiness_duplicate(t); return;
             }
             readiness_capture(t,MD_BUFFER_EPOLL_CAPTURE_READY,0); return;
@@ -905,7 +905,7 @@ static void readiness_poll_load(struct thread *t) {
         buffer_reply(t,MD_POLL_LOAD); return;
     }
     if (!md_poll_wait_virtual(o->poll) && !(t->signals.host && f->wait.masked)
-            && (!t->entry.execution || !checkpoint_restricted(t->pid))) {
+            && (!t->entry.execution || !task_checkpoint_restricted(t))) {
         /* The resident driver's native journal owns signals and restart too.
          * Retire classification before entering a wholly native wait; policy
          * restrictions and logical masks still retain their readiness owner. */
@@ -1345,11 +1345,14 @@ int readiness_native_event(struct thread *t,int status) {
         t->io.socket_waking=0;
         resume(t->pid,0); return 1;
     }
-    if (regs.pc!=(event==MD_TASK_CHECKPOINT_EVENT ? abi.task_completed+4 : abi.task_return))
+    uintptr_t expected_pc=event==MD_TASK_CHECKPOINT_EVENT ? abi.task_completed+4 : abi.task_return;
+    if (regs.pc!=expected_pc) {
+        if (tracee_stop_displaced(t)) return 1;
         fprintf(stderr,"Shroot: readiness stop pid=%d phase=%d status=%#x pc=%#lx return=%#lx completed=%#lx nr=%lu value=%ld waking=%d\n",
             t->pid,t->phase,status,(unsigned long)regs.pc,(unsigned long)abi.task_return,
             (unsigned long)abi.task_completed,(unsigned long)regs.regs[8],(long)regs.regs[0],t->io.socket_waking);
-    CHECK(regs.pc==(event==MD_TASK_CHECKPOINT_EVENT ? abi.task_completed+4 : abi.task_return));
+        CHECK(regs.pc==expected_pc);
+    }
     long value=(long)regs.regs[0];
     int restart=md_syscall_restarting(value);
     int waking=t->io.socket_waking; t->io.socket_waking=0;

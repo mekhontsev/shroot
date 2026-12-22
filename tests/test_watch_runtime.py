@@ -99,6 +99,9 @@ def main():
         for entry in (0, 1):
             command("timeout 60 " + shlex.quote(runner_path) + " --user 0:0"
                     + f" --env SHROOT_MACHINE_ENTRY={entry} --store " + directory
+                    + "/store -- /bin/watch registration")
+            command("timeout 60 " + shlex.quote(runner_path) + " --user 0:0"
+                    + f" --env SHROOT_MACHINE_ENTRY={entry} --store " + directory
                     + "/store -- /bin/watch quotas")
         if args.contracts:
             for name in ("inodes", "import", "rpc"):

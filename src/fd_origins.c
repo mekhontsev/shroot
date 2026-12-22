@@ -568,7 +568,7 @@ int md_fd_origins_matches_native(struct md_fd_origins *t,int fd,const struct md_
      * pinless predecessor. Dup and fork retain the exact annotation. */
     int match=describe_entry(existing(t,fd),&slot) && (slot.origin==origin
         || (md_fs_anchor_fd(origin)>=0 && md_fs_anchor_same(slot.origin,origin)
-            && md_fs_anchor_status_flags(origin)==md_fs_anchor_status_flags(slot.origin)));
+            && md_fs_anchor_status_difference(origin)==md_fs_anchor_status_difference(slot.origin)));
     pthread_mutex_unlock(&t->lock); return match;
 }
 int md_fd_origins_native(const struct md_fd_order *turn,int fd,struct md_fd_native *out) {

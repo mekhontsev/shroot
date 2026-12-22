@@ -20,7 +20,8 @@ CASES = ('waitid-peek', 'wait-errors', 'traceme-late-wait4', 'traceme-late-waiti
          'rights-batch-fault', 'rights-socket-error', 'rights-socket-error-reset', 'rights-publication-error',
          'rights-error-consumers', 'rights-publication-consumers', 'rights-watch-fault',
          'receive-entry', 'receive-entry-signals', 'receive-vectors', 'receive-full-table',
-         'receive-large-batch', 'receive-batch-snapshot', 'receive-batch-order', 'receive-batch-order-reset')
+         'receive-large-batch', 'receive-batch-snapshot', 'receive-batch-order', 'receive-batch-order-reset',
+         'receive-batch-interrupted', 'receive-batch-interrupted-reset')
 
 
 def observations(name, output):

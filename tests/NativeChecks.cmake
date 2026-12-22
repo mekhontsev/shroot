@@ -19,7 +19,7 @@ if(SHROOT_HERD7)
 endif()
 add_custom_target(shroot-check-fixtures DEPENDS
     shroot-cli test_client test_client_worker test_client_integration client-guest
-    bootstrap supervisor run service image resource_guest readiness_guest cooperative_guest guest_policy signal_shadow
+    bootstrap supervisor run service image resource_guest mount_api_guest readiness_guest cooperative_guest guest_policy signal_shadow
     test_database test_image_registry test_host_policy
     archive-audit-fixtures)
 function(shroot_component name target)
@@ -62,6 +62,7 @@ shroot_component(capabilities capabilities $<TARGET_FILE:supervisor> $<TARGET_FI
 shroot_component(fd_range test_fd_range)
 shroot_component(pair_receipt test_pair_receipt)
 shroot_component(fd_inbox test_fd_inbox)
+shroot_component(task_helper_reap task_helper_fd @WORK@ --reap)
 function(shroot_guest_resource name case)
     add_test(NAME guest_${name} COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_resources.py" "${CMAKE_CURRENT_BINARY_DIR}"
@@ -72,8 +73,16 @@ foreach(group table birth shared publication)
     shroot_guest_resource(fd_range_${group} fd-range --range-group ${group})
 endforeach()
 shroot_guest_resource(native_name_events native-name-events)
+shroot_guest_resource(watch_registration watch-registration)
 shroot_guest_resource(devpts devpts)
+shroot_guest_resource(pid_namespace pid-namespace)
+shroot_guest_resource(device_binds device-binds)
+shroot_guest_resource(proc_fifo_names proc-fifo-names)
+shroot_guest_resource(descriptor_metadata descriptor-metadata)
 shroot_guest_resource(memfd_views memfd-views)
+shroot_guest_resource(mount_capacity mount-capacity)
+shroot_guest_resource(mqueue mqueue)
+shroot_guest_resource(cgroup_bpf cgroup-bpf)
 add_dependencies(shroot-check-fixtures test_input_guest kmsg_guest)
 shroot_guest_resource(input_session input-session)
 shroot_guest_resource(kmsg kmsg)
@@ -87,10 +96,19 @@ set_tests_properties(host_sockets PROPERTIES LABELS integration TIMEOUT 180)
 shroot_guest_resource(ipc_paths ipc-paths)
 add_dependencies(shroot-check-fixtures wait_guest)
 shroot_guest_resource(wait_fast_paths wait-fast-paths)
-add_test(NAME guest_optional_abis COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_guest_policy.py" --build "${CMAKE_CURRENT_BINARY_DIR}"
-    --executor local --scratch --case clone-fallback --case optional-native-calls)
-set_tests_properties(guest_optional_abis PROPERTIES LABELS integration TIMEOUT 180)
+# A directory guest can reach clone without prior image or FD capture.
+add_dependencies(shroot-check-fixtures clone3_guest)
+shroot_component(birth_exit supervisor --user 0:0 $<TARGET_FILE:bootstrap>
+    $<TARGET_FILE_DIR:clone3_guest> /$<TARGET_FILE_NAME:clone3_guest> --birth-exit)
+function(shroot_guest_policy name)
+    add_test(NAME guest_${name} COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_guest_policy.py" --build "${CMAKE_CURRENT_BINARY_DIR}"
+        --executor local --scratch ${ARGN})
+    set_tests_properties(guest_${name} PROPERTIES LABELS integration TIMEOUT 180)
+endfunction()
+shroot_guest_policy(optional_abis --case clone-fallback --case optional-native-calls)
+shroot_guest_policy(process_oom --case oom-sharing --case oom-policy)
+shroot_guest_policy(proc_dumpability --case dumpability)
 shroot_component(fs_worker fs_dispatch --worker-pause @WORK@/store)
 shroot_component(fs_buffers fs_dispatch --buffers @WORK@/store)
 shroot_component(fs_anchor test_mounts --fs-anchor @WORK@/anchor)

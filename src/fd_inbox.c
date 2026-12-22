@@ -8,6 +8,8 @@
 /* Linux autobind returns a NUL and five hex digits. Carry it in a register
  * so the transport also works before any request buffer has been mapped. */
 enum { NAME_BYTES=5, ADDRESS_SIZE=offsetof(struct sockaddr_un,sun_path)+1+NAME_BYTES };
+extern long md_fd_inbox_socket(int,int,int);
+extern long md_fd_inbox_connect(int,const struct sockaddr_un *,socklen_t);
 static int open_socket(void) {
     return (int)RAW3(socket,AF_UNIX,MD_INBOX_TYPE,0);
 }
@@ -50,14 +52,79 @@ static int send_right(int socket,pid_t recipient,int source) {
     }
     return (int)error;
 }
+int md_fd_inbox_mailbox(uint64_t *name) {
+    int fd=(int)RAW3(socket,AF_UNIX,SOCK_DGRAM|MD_INBOX_FLAGS,0);
+    if (fd<0) return fd;
+    struct sockaddr_un address={.sun_family=AF_UNIX};
+    int yes=1;
+    long result=RAW5(setsockopt,fd,SOL_SOCKET,SO_PASSCRED,&yes,sizeof(yes));
+    if (!result) result=RAW3(bind,fd,&address,sizeof(address.sun_family));
+    if (!result) result=md_fd_inbox_name(fd);
+    if (result<0) { md_fd_inbox_close(fd); return (int)result; }
+    *name=(uint64_t)result;
+    return fd;
+}
+static int socket_cookie(int fd,uint64_t *cookie) {
+    socklen_t size=sizeof(*cookie);
+    long r=RAW5(getsockopt,fd,SOL_SOCKET,SO_COOKIE,cookie,&size);
+    return r<0 ? (int)r : size!=sizeof(*cookie) || !*cookie ? -EPROTO : 0;
+}
+int md_fd_inbox_receiver(uint64_t name,uint64_t *cookie,int *limited) {
+    *limited=0;
+    if (!name || name>=MD_FD_CHANNEL_JOIN) return -EINVAL;
+    /* A named datagram carries only a fresh reply endpoint, never the
+     * application description. Release both temporary senders before receipt. */
+    int courier=(int)RAW3(socket,AF_UNIX,SOCK_DGRAM|MD_INBOX_FLAGS,0);
+    if (courier<0) return courier;
+    int pair[2];
+    long error=RAW4(socketpair,AF_UNIX,MD_INBOX_TYPE,0,pair);
+    if (error<0) {
+        *limited=error==-EMFILE; md_fd_inbox_close(courier); return (int)error;
+    }
+    struct sockaddr_un address={.sun_family=AF_UNIX};
+    memcpy(address.sun_path+1,&name,NAME_BYTES);
+    error=socket_cookie(pair[0],cookie);
+    if (!error) {
+        long n;
+        do n=md_fs_send_fds_to(courier,&address,ADDRESS_SIZE,"r",1,pair,1); while (n==-EINTR);
+        error=n==1 ? 0 : n<0 ? n : -EIO;
+        *limited=error==-ETOOMANYREFS;
+    }
+    md_fd_inbox_close(courier); md_fd_inbox_close(pair[0]);
+    if (error) { md_fd_inbox_close(pair[1]); return (int)error; }
+    return pair[1];
+}
+int md_fd_inbox_deliver(int mailbox,pid_t recipient,uint64_t cookie,int source) {
+    int reply=-1; char byte; unsigned count=0;
+    struct md_fs_input_sender sender={0};
+    long n;
+    do n=md_fs_receive_inputs(mailbox,&byte,1,&reply,1,&count,&sender); while (n==-EINTR);
+    if (n<0) return (int)n;
+    int error=n!=1 || byte!='r' ? -EPROTO : sender.pid!=recipient ? -EACCES :
+        sender.delivery<0 ? sender.delivery :
+        sender.delivery==MD_RIGHTS_STRIPPED && !count ? MD_FD_INBOX_NEEDS_SLOT :
+        count!=1 || sender.delivery!=MD_RIGHTS_TRANSFERABLE ? -EPROTO : 0;
+    if (!error) {
+        long peer=md_fs_private_peer(reply);
+        uint64_t observed=0;
+        error=peer<0 ? (int)peer : peer!=recipient ? -EACCES : socket_cookie(reply,&observed);
+        if (!error && observed!=cookie) error=-ESTALE;
+        if (!error) {
+            do n=md_fs_send_fds(reply,"f",1,&source,1); while (n==-EINTR);
+            error=n==1 ? 0 : n<0 ? (int)n : -EIO;
+        }
+    }
+    if (count) md_fd_inbox_close(reply);
+    return error;
+}
 int md_fd_inbox_offer(uint64_t name,pid_t recipient,int source) {
     if (!name || name>>(8*NAME_BYTES) || recipient<=0 || source<0) return -EINVAL;
     struct sockaddr_un address={.sun_family=AF_UNIX};
     memcpy(address.sun_path+1,&name,NAME_BYTES);
-    int socket=open_socket();
+    int socket=(int)md_fd_inbox_socket(AF_UNIX,MD_INBOX_TYPE,0);
     if (socket<0) return socket;
     /* A bad input number may have been the first free slot. */
-    long error=socket==source ? -EBADF : RAW3(connect,socket,&address,ADDRESS_SIZE);
+    long error=socket==source ? -EBADF : md_fd_inbox_connect(socket,&address,ADDRESS_SIZE);
     if (!error) error=send_right(socket,recipient,source);
     md_fd_inbox_close(socket);
     return (int)error;
@@ -134,10 +201,14 @@ int md_fd_inbox_receive(int inbox,pid_t sender,struct md_fd_receipt *receipt) {
      * the installed FD: the receive itself can consume a slot. */
     md_fd_inbox_close(inbox);
     if (socket<0) return socket;
+    return md_fd_inbox_collect(socket,receipt,1);
+}
+int md_fd_inbox_collect(int socket,struct md_fd_receipt *receipt,int cloexec) {
     int fd;
     md_fd_receipt_reset(receipt,1);
     long n;
-    do n=RAW3(recvmsg,socket,&receipt->message,MSG_DONTWAIT|MSG_CMSG_CLOEXEC); while (n==-EINTR);
+    int flags=MSG_DONTWAIT|(cloexec ? MSG_CMSG_CLOEXEC : 0);
+    do n=RAW3(recvmsg,socket,&receipt->message,flags); while (n==-EINTR);
     int error=md_fd_receipt_one(receipt,&fd);
     if (n<0) error=(int)n;
     else if (!error && (n!=1 || receipt->byte!='f')) error=-EPROTO;

@@ -36,15 +36,20 @@ not insert a separate alarm or alter its workload for nesting depth.
 
 `test_thread_identity_runtime.py BUILD STORE [FIXTURE] --debuggers` checks libc
 thread identities and multi-threaded setuid/setgid/setgroups, including strace
-both inside and outside a PID namespace. The store must contain strace and GDB.
-`--executor app|shell` selects the Android identity; without a prebuilt fixture,
-the test compiles against that store's libc. `--case robust` independently checks
-ten cases both directly and inside a logical PID namespace: list registration/
+both inside and outside a PID namespace. The store needs util-linux `unshare`,
+and `--debuggers` requires strace and GDB. `--executor local|app|shell` selects
+the host identity. Without a prebuilt fixture, the test needs `cc` and the
+development files for the store's libc. The harness creates a private mountpoint
+and removes it after the workload, including on failure. `--machine-entry`
+requires observed Lazy completions in each guest workload, not just in setup.
+`--case robust` independently checks
+eleven cases both directly and inside a logical PID namespace: list registration/
 query, owner death after thread/process exit, SIGKILL, leader/nonleader exec,
 childless and real-child waits, thread-specific waits, native SIGCHLD readers
 and subreaper adoption. Wait coverage includes WNOWAIT, NULL waitid output and
-stop/continue events. `--native-control --executor shell` builds a static fixture
-and runs the same assertions directly under Android before the Shroot variants.
+stop/continue events. `--native-control --executor shell` runs the same assertions
+directly under Android before the Shroot variants. Supply a static fixture or
+let the guest compiler build one.
 It distinguishes kernel limitations without weakening the managed-path checks;
 libc accepting a robust attribute alone is not a pass.
 `test_resources.py BUILD --case robust-futex --executor app|shell` tests the
@@ -76,8 +81,9 @@ followed by contended ordinary mutexes, including with `dumpable=0`.
 ## Guest Credentials And Executable Policy
 
 `test_setid.py BUILD STORE [--base | --machine-entry]` builds a small ELF and two
-competing shared libraries inside a disposable store with Python and a C
-compiler. It checks stored setuid/setgid metadata through initial entry, path
+competing shared libraries with the disposable store's C compiler, or on the
+host with `--glibc-sysroot DIR` and a matching ARM64 guest SDK. The guest runs
+only the C probe and its libraries. It checks setuid/setgid through initial entry, path
 exec, descriptor exec and an unlinked executable, without `--admit-elf`.
 Assertions cover real/effective/saved/filesystem IDs, auxv, `AT_SECURE`, actual
 loader rejection of an untrusted `LD_LIBRARY_PATH`, `no_new_privs`, ptrace,
@@ -130,3 +136,12 @@ cases without lazy entry. `test_debugger_runtime.py` also accepts
 `--machine-entry`; `--case strace-detach-socket` verifies that detaching does not
 need data to arrive on a blocked socket. These regressions cover common Base
 owners, not just SVC publication.
+
+Use `--fixture PATH` with `test_debugger_runtime.py` to stage the built
+`libshroot_guest_debugger_guest.so` instead of installing GCC for the C
+fixture. Real-tool cases still require the tools they exercise.
+`--case seize-stopped` checks the registers seen on attaching to a stopped
+task, one SIGCONT delivery, and the next guest syscall entry and exit.
+`test_nested_runtime.py --depth 2 --entry 1` requires completed Lazy calls
+at the innermost runtime for each `waits`, `signals` or `debugger` case;
+an outer runtime's statistics do not satisfy that check.

@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
@@ -22,7 +23,8 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
     import test_cooperative_libc
     from build_svc_glibc import stock_inputs
     import build_prepared
-    from test_debugger_runtime import outcome
+    import test_debugger_runtime
+    from test_debugger_runtime import commands as debugger_commands, outcome
     from test_ipc_credentials_runtime import custody_cases
     from browser import run as browser_run
     import test_native_reads_runtime
@@ -32,6 +34,9 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
     import test_resources
     from list_unittests import cases as unittest_cases
     import test_nested_runtime
+    import test_guest_policy
+    import test_thread_identity_runtime
+    import test_termux_x11
     import test_bundle
     import test_client_runtime
     import test_library
@@ -40,6 +45,147 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
 
 
 class GuestFixtureTest(unittest.TestCase):
+    def test_x11_smoke_owns_only_its_mountpoint_on_failure(self):
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as work:
+                authority = Path(work) / 'authority'
+                authority.write_bytes(b'fixture')
+                commands = []
+
+                def launch(argv, **kwargs):
+                    commands.append(argv)
+                    if conflict or '/usr/bin/xdpyinfo' in argv:
+                        raise subprocess.CalledProcessError(1, argv)
+                    return b''
+
+                with patch.dict(test_termux_x11.os.environ, TMPDIR=work), \
+                        patch.object(sys, 'argv', ['x11', 'guest', '--display', '1',
+                            '--authority', str(authority)]), \
+                        patch.object(test_termux_x11.subprocess, 'check_output', side_effect=launch), \
+                        self.assertRaises(subprocess.CalledProcessError):
+                    test_termux_x11.main()
+                self.assertIn('mkdir', commands[0])
+                target = commands[0][-1]
+                self.assertTrue(target.startswith('/tmp/shroot-test-xauth-'))
+                if conflict:
+                    self.assertEqual(len(commands), 1)
+                else:
+                    self.assertEqual(len(commands), 3)
+                    self.assertEqual(commands[1][commands[1].index('--bind-ro') + 2], target)
+                    self.assertIn('XAUTHORITY=' + target + '/cookie', commands[1])
+                    self.assertEqual(commands[-1][-3:], ['rmdir', '--', target])
+
+    def test_thread_identity_requires_workload_output_and_entry_evidence(self):
+        for marker, completed, passed in ((False, 1, False), (True, 0, False), (True, 1, True)):
+            evidence = {'completed': 0}
+            suite = Mock(base='/private', report={'id': 'probe', 'cases': [], 'passed': False,
+                                                   'machineEntry': evidence})
+            suite.guest.side_effect = lambda store, *args: ['runner', '--store', store, *args]
+            suite.case = Suite.case.__get__(suite, Suite)
+            suite.guest_directories = Suite.guest_directories.__get__(suite, Suite)
+
+            def command(argv, **kwargs):
+                if argv[-1].endswith('/thread'):
+                    evidence['completed'] += completed
+                    return 'PASS thread identity: verified\n' if marker else ''
+                # A setup or cleanup launch is not evidence for the workload.
+                evidence['completed'] += 10
+                return ''
+
+            suite.command.side_effect = command
+            with self.subTest(marker=marker, completed=completed), \
+                    patch.object(test_thread_identity_runtime, 'Suite', return_value=suite), \
+                    patch.object(sys, 'argv', ['thread', '/build', '/store', '/fixture', '--executor', 'local',
+                        '--case', 'identity', '--machine-entry']), patch('builtins.print'):
+                if passed:
+                    test_thread_identity_runtime.main()
+                else:
+                    with self.assertRaisesRegex(AssertionError, 'Thread identity failures'):
+                        test_thread_identity_runtime.main()
+            self.assertEqual(passed, suite.report['passed'])
+            self.assertEqual([passed, passed], [case['passed'] for case in suite.report['cases']])
+            self.assertEqual([False, True], [case['pidNamespace'] for case in suite.report['cases']])
+            workload = [call.args[0] for call in suite.command.call_args_list
+                        if call.args[0][-1].endswith('/thread')]
+            self.assertEqual(len(workload), 2)
+            for argv in workload:
+                self.assertIn('--bind-ro', argv)
+                self.assertIn('/private/fixtures', argv)
+            commands = [call.args[0] for call in suite.command.call_args_list]
+            self.assertEqual(commands[0][-3:], ['mkdir', '--', '/tmp/md-thread-probe'])
+            self.assertEqual(commands[-1][-3:], ['rmdir', '--', '/tmp/md-thread-probe'])
+            suite.finish_scratch.assert_called_once()
+
+    def test_thread_identity_scopes_compile_and_native_control_to_staged_fixture(self):
+        suite = Mock(base='/private', report={'id': 'probe', 'cases': [], 'passed': False})
+        suite.guest.side_effect = lambda store, *args: ['runner', '--store', store, *args]
+        suite.executor.native_path.side_effect = lambda path: '/exec' + path
+        suite.case = Suite.case.__get__(suite, Suite)
+        suite.guest_directories = Suite.guest_directories.__get__(suite, Suite)
+        suite.command.return_value = 'PASS thread identity: verified\n'
+        with patch.object(test_thread_identity_runtime, 'Suite', return_value=suite), \
+                patch.object(sys, 'argv', ['thread', '/build', '/store', '--executor', 'shell',
+                    '--case', 'identity', '--debuggers', '--native-control']), patch('builtins.print'):
+            test_thread_identity_runtime.main()
+        directory, target = '/private/fixtures', '/tmp/md-thread-probe'
+        commands = [call.args[0] for call in suite.command.call_args_list]
+        self.assertEqual(['mkdir', '--', target], commands[0][-3:])
+        self.assertEqual(['mkdir', directory], commands[1])
+        self.assertEqual(['rmdir', '--', target], commands[-1][-3:])
+        compile_command, native, *guest_commands = commands[2:-1]
+        self.assertEqual(['--bind', directory, target],
+                         compile_command[compile_command.index('--bind'):][:3])
+        self.assertEqual(['cc', '-O2', '-pthread', '-static', target + '/test_thread_identity.c',
+                          '-o', target + '/thread'], compile_command[-7:])
+        self.assertEqual([directory + '/test_thread_identity.c', directory + '/kernel_clone.h'],
+                         [call.args[1] for call in suite.stage_file.call_args_list])
+        self.assertEqual(['/exec' + directory + '/thread'], native)
+        self.assertEqual(6, len(guest_commands))
+        for command in guest_commands:
+            offset = command.index('--bind-ro')
+            self.assertEqual([directory, target], command[offset + 1:offset + 3])
+            self.assertEqual(target + '/thread', command[-1])
+        self.assertEqual(['identity', 'identity', 'identity', 'strace', 'strace-outer',
+                          'strace-inner', 'gdb-inner'], [case['name'] for case in suite.report['cases']])
+        self.assertTrue(suite.report['passed'])
+        suite.finish_scratch.assert_called_once()
+
+    def test_policy_runner_requires_exact_entry_and_traversable_scratch_root(self):
+        admitted = dict(requestedMode='lazy', admittedMode='lazy')
+        downgraded = dict(requestedMode='lazy', admittedMode='base')
+        for records, passed in (([admitted], True), ([], False), ([downgraded], False),
+                                ([admitted, admitted], False)):
+            suite = Mock(base='/private', report={'id': 'probe', 'cases': [], 'passed': False})
+            suite.guest.side_effect = lambda store, *args: ['runner', '--store', store, *args]
+            output = ''.join('SHROOT_ENTRY_ADMISSION ' + json.dumps(item) + '\n' for item in records)
+
+            def command(argv, **kwargs):
+                if argv[0] == 'runner':
+                    self.assertIn('SHROOT_TEST_REPORT_ENTRY=1', argv)
+                    return output + 'PASS fixture\n'
+                return ''
+
+            suite.command.side_effect = command
+            with self.subTest(records=records), patch.object(test_guest_policy, 'Suite', return_value=suite), \
+                    patch.object(sys, 'argv', ['policy', '--build', '/build', '--executor', 'local',
+                        '--scratch', '--entry', 'lazy', '--case', 'dumpability']), patch('builtins.print'):
+                if passed:
+                    test_guest_policy.main()
+                else:
+                    with self.assertRaisesRegex(AssertionError, 'Failed policy cases'):
+                        test_guest_policy.main()
+            self.assertEqual(passed, suite.report['passed'])
+            self.assertEqual(passed, suite.report['cases'][0]['passed'])
+            self.assertEqual(records, suite.report['cases'][0]['admissions'])
+            suite.chmod.assert_any_call('755', '/private/root',
+                '/private/root/tmp/md-policy-probe',
+                '/private/root/proc', '/private/root/dev')
+            suite.chmod.assert_any_call('1777', '/private/root/tmp')
+            imports = [call.args[0] for call in suite.command.call_args_list if '--import' in call.args[0]]
+            self.assertEqual(imports, [['/private/service', '--import', '/private/root',
+                                       '/private/store', '--preserve-ownership']])
+            suite.finish_scratch.assert_called_once()
+
     def test_service_mountpoints_are_owned_and_released_on_every_exit(self):
         for failure in (None, 'second-mount', 'workload'):
             suite = Mock(base='/scratch', report={'passed': False})
@@ -220,11 +366,34 @@ class GuestFixtureTest(unittest.TestCase):
         self.assertEqual({'install', 'wait-restart', 'getpid', 'getuid', 'openat', 'getpgid', 'sigmask', 'skip'},
                          {name.split(':')[1] for name in names if name.startswith('seccomp-trace:')})
 
+    def test_native_skip_probe_never_excludes_guest_trace_cases(self):
+        for status in (0, -signal.SIGSYS, -signal.SIGABRT):
+            with self.subTest(status=status), patch.object(sys, 'argv', [
+                    'nested', '/build', '--native-control', '--scenario', 'seccomp-trace:skip']), \
+                    patch('test_nested_runtime.archive_fixture'), patch('builtins.print'), \
+                    patch('test_nested_runtime.run_fixture') as run:
+                run.side_effect = lambda argv, **kwargs: Mock(
+                    returncode=status if '--probe-syscall-skip' in argv else 0,
+                    stdout=('SVC_RUNTIME_STATS {"completed":1,"unknown":0}\n'
+                            if 'SHROOT_MACHINE_ENTRY=1' in argv else ''))
+                if status == -signal.SIGABRT:
+                    with self.assertRaises(AssertionError):
+                        test_nested_runtime.main()
+                    continue
+                test_nested_runtime.main()
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(sum('--native-control' in command for command in commands), int(not status))
+                guests = [cmd for cmd in commands if cmd[-3:] == ['/bin/debugger', 'seccomp-trace', 'skip']]
+                self.assertEqual(len(guests), 2)
+
     def test_explicit_depth_launches_each_layer_without_changing_the_workload(self):
         with patch.object(sys, 'argv', ['nested', '/build', '--case', 'waits', '--depth', '2',
                   '--native-control']), patch('test_nested_runtime.archive_fixture') as archive, \
-                patch('test_nested_runtime.run_fixture', return_value=Mock(returncode=0)) as run, \
+                patch('test_nested_runtime.run_fixture') as run, \
                 patch('builtins.print'):
+            run.side_effect = lambda argv, **kwargs: Mock(
+                returncode=0, stdout=('SVC_RUNTIME_STATS {"completed":1,"unknown":0}\n'
+                                      if 'SHROOT_MACHINE_ENTRY=1' in argv else ''))
             test_nested_runtime.main()
         calls = [call.args[0] for call in run.call_args_list]
         self.assertEqual(sum('create' in argv for argv in calls), 2)
@@ -243,15 +412,73 @@ class GuestFixtureTest(unittest.TestCase):
                 '/bin/mapping', 'native-wait-fence', 'patched' if inner == '1' else 'original', 'concurrent'])
         self.assertEqual(modes, {('0', '0'), ('0', '1'), ('1', '0'), ('1', '1')})
 
+    def test_nested_lazy_rejects_base_only_completion(self):
+        for stats in ('', 'SVC_RUNTIME_STATS {"completed":0,"unknown":0}\n',
+                      'SVC_RUNTIME_STATS {"completed":1,"unknown":1}\n'):
+            with self.subTest(stats=stats), patch.object(sys, 'argv',
+                    ['nested', '/build', '--case', 'waits', '--entry', '1']), \
+                    patch('test_nested_runtime.archive_fixture'), patch('builtins.print'), \
+                    patch('test_nested_runtime.run_fixture',
+                          return_value=Mock(returncode=0, stdout=stats)) as run:
+                with self.assertRaises(AssertionError):
+                    test_nested_runtime.main()
+                guest = next(call for call in run.call_args_list if '/bin/mapping' in call.args[0])
+                self.assertIn('--statistics', guest.args[0])
+                self.assertTrue(guest.kwargs['capture'])
+
+    def test_nested_resources_require_both_admissions_and_inner_work(self):
+        markers = {
+            ('cold-open',): 'PASS cold open:',
+            ('pid-namespace',): 'PASS guest PID namespaces:',
+            ('mqueue',): 'PASS guest mqueue:',
+            ('cgroup-bpf',): 'PASS guest cgroup BPF:',
+            ('device-bind',): 'PASS guest device binds:',
+            ('descriptor-metadata', 'routed', '/tmp'): 'PASS descriptor metadata: routed',
+        }
+        for fault in ('downgraded', 'missing', 'idle', 'omitted', None):
+            def execute(argv, **kwargs):
+                if '/bin/test' not in argv:
+                    return Mock(returncode=0)
+                self.assertTrue(kwargs['capture'])
+                self.assertEqual(argv.count('--statistics'), 1)
+                self.assertGreater(argv.index('--statistics'), argv.index('/runtime/libshroot_guest_run.so'))
+                admission = 'SHROOT_ENTRY_ADMISSION {"requestedMode":"lazy","admittedMode":"lazy"}\n'
+                outer = '' if fault == 'missing' else admission
+                inner = admission.replace('"admittedMode":"lazy"', '"admittedMode":"base"') if fault == 'downgraded' else admission
+                completed = int(fault != 'idle')
+                marker = markers[tuple(argv[argv.index('/bin/test') + 1:])]
+                if fault == 'omitted':
+                    marker = 'diagnostics: ' + marker
+                return Mock(returncode=0, stdout=outer + inner + marker + '\n'
+                            + 'SVC_RUNTIME_STATS {"completed":%d}\n' % completed)
+
+            with self.subTest(fault=fault), patch.object(sys, 'argv', ['nested', '/build', '--case',
+                    'resources', '--entry', '1', '--native-control']), \
+                    patch('test_nested_runtime.archive_fixture'), patch('builtins.print'), \
+                    patch('test_nested_runtime.run_fixture', side_effect=execute) as run:
+                if fault:
+                    with self.assertRaises(AssertionError):
+                        test_nested_runtime.main()
+                else:
+                    test_nested_runtime.main()
+                    calls = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual(calls[0][1:], ['pid-namespace', 'selectors'])
+                    self.assertEqual([tuple(cmd[cmd.index('/bin/test') + 1:]) for cmd in calls
+                                      if '/bin/test' in cmd], list(markers))
+
     def test_lock_pair_runs_in_the_immediate_parent_of_the_tested_runtime(self):
         runner = '/runtime/libshroot_guest_run.so'
         for depth in (1, 2, 3):
             with self.subTest(depth=depth), patch.object(sys, 'argv',
                     ['nested', '/build', '--case', 'mappings', '--entry', '0', '--depth', str(depth)]), \
                     patch('test_nested_runtime.archive_fixture'), patch('builtins.print'), \
-                    patch('test_nested_runtime.run_fixture', return_value=Mock(returncode=0)) as run:
+                    patch('test_nested_runtime.run_fixture',
+                          return_value=Mock(returncode=0, stdout='PASS SVC filter exec:\n')) as run:
                 test_nested_runtime.main()
                 commands = [call.args[0] for call in run.call_args_list]
+                probes = [call for call in run.call_args_list if 'filter-probe-exec-thread' in call.args[0]]
+                self.assertEqual(len(probes), 1)
+                self.assertTrue(probes[0].kwargs['capture'])
                 pairs = [cmd for cmd in commands if 'shm-lock-launches' in cmd]
                 self.assertEqual(len(pairs), 1)
                 command = pairs[0]
@@ -842,6 +1069,61 @@ class GuestFixtureTest(unittest.TestCase):
         self.assertEqual('failed', outcome('gprof', 'gcc: compilation failed')['status'])
         self.assertEqual('failed', outcome('gdb-attach', missing)['status'])
         self.assertEqual('passed', outcome('gprof', 'PASS gprof')['status'])
+
+    def test_debugger_evidence_belongs_to_the_workload(self):
+        for marker, completed, expected in (('PASS perf-event', 0, False),
+                                            ('PASS perf-event', 1, True),
+                                            ('UNAVAILABLE perf-event errno=1 (denied)', 1, None)):
+            evidence = {'completed': 0}
+            suite = Mock(base='/private', report={'id': 'probe', 'cases': [], 'passed': False,
+                                                   'machineEntry': evidence})
+            suite.run.side_effect = lambda store, *args: ['image', 'run', store, *args]
+            suite.case = Suite.case.__get__(suite, Suite)
+            suite.guest_directories = Suite.guest_directories.__get__(suite, Suite)
+
+            def command(argv, **kwargs):
+                if argv[-1] == 'perf-event':
+                    evidence['completed'] += completed
+                    return marker
+                evidence['completed'] += 10
+                return ''
+
+            suite.command.side_effect = command
+            with self.subTest(marker=marker, completed=completed), tempfile.TemporaryDirectory() as work, \
+                    patch.object(test_debugger_runtime, 'Suite', return_value=suite), \
+                    patch.object(sys, 'argv', ['debugger', work, '--instance', '/instance', '--build', 'build',
+                                              '--machine-entry', '--case', 'perf-event']), patch('builtins.print'):
+                test_debugger_runtime.main()
+                self.assertIs(suite.report['cases'][0]['passed'], expected)
+                self.assertEqual(suite.report['passed'], expected is not False)
+                command_args, = [c.args[0] for c in suite.command.call_args_list if c.args[0][-1] == 'perf-event']
+                directory = command_args[command_args.index('--cwd') + 1]
+                self.assertEqual(directory, suite.command.call_args.args[0][-1])
+                suite.finish_scratch.assert_called_once()
+
+    def test_debugger_requires_its_own_completion_line(self):
+        self.assertFalse(outcome('syscall', 'PASS syscall-info\n')['passed'])
+        self.assertFalse(outcome('strace', 'PASS strace-target\n')['passed'])
+        self.assertFalse(outcome('gdb-attach', 'echo PASS gdb-attach\n')['passed'])
+        self.assertTrue(outcome('syscall', 'trace\nPASS syscall\r\nstats')['passed'])
+
+    def test_debugger_rejects_forbidden_trace_records(self):
+        commands = dict(debugger_commands())
+        for kind, record, forbidden in (
+                ('shm', 'shmat(1, NULL, 0) = 0x1000\nshmdt(0x1000) = 0\n',
+                 ('clone3(...) = 22', 'close_range(0, 9, 0) = 0')),
+                ('jit', 'mprotect(0x2000, 4096, PROT_READ|PROT_EXEC) = 0\n',
+                 ('mremap(...) = 0x4000', 'clone(...) = 22', 'mprotect(...) = -1 EINVAL'))):
+            name = 'strace-' + kind
+            script = commands[name][-1]
+            with tempfile.TemporaryDirectory() as directory:
+                for extra in ('', *forbidden):
+                    with self.subTest(case=name, extra=extra):
+                        Path(directory, 'md-debugger-' + kind + '.log').write_text(record * 4 + extra + '\n')
+                        result = subprocess.run(['sh', '-ec', 'strace() { :; }\n' + script],
+                                                cwd=directory, capture_output=True, text=True)
+                        self.assertEqual(not extra, result.returncode == 0, result)
+                        self.assertEqual(not extra, outcome(name, result.stdout)['passed'])
 
 
 if __name__ == '__main__':

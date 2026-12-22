@@ -1205,6 +1205,37 @@ static void group_listen_publication(void) {
     puts("PASS group-stop publication: native and guest-debugger LISTEN wake the real parent after admission");
 }
 static unsigned birth_resumes;
+static long birth_replaced_trace(int request,pid_t pid,void *address,void *data) {
+    assert(pid==MODEL_TID);
+    if (request==PTRACE_GETSIGINFO) {
+        *(siginfo_t *)data=(siginfo_t){.si_signo=SIGTRAP,.si_code=SIGTRAP|(PTRACE_EVENT_EXIT<<8)};
+    } else {
+        struct iovec *io=data;
+        assert(request==PTRACE_GETREGSET && (uintptr_t)address==NT_PRSTATUS && io->iov_len==sizeof(long));
+        *(long *)io->iov_base=321;
+    }
+    return 0;
+}
+static void birth_stop_replacement(void) {
+    struct thread t={.pid=MODEL_TID,.kernel_stopped=1};
+    checkpoints.trace=birth_replaced_trace;
+    for (unsigned collision=0;collision<2;++collision) {
+        pid_t child=collision ? 27<<8 : 321;
+        t.resume_lost=0; t.process_op.vfork_child=child;
+        task_vfork_done_event(&t,t.pid,PTRACE_EVENT_VFORK_DONE);
+        assert(t.resume_lost && t.kernel_stopped && t.process_op.vfork_child==child);
+    }
+    t.resume_lost=0; t.process_op.vfork_child=0;
+    struct md_process_limits limits; assert(!md_process_limits_read(&limits));
+    struct md_process_member *reservation=md_process_member_new(&t.identity,&limits); assert(reservation);
+    t.process_op.reservation=reservation; t.descriptors.running=1;
+    t.descriptors.mutation.nr=t.execution.request.nr=SYS_clone;
+    assert(descriptors_native_exit(&t) && t.resume_lost && t.kernel_stopped);
+    assert(t.descriptors.running && t.process_op.reservation==reservation);
+    md_process_member_release(reservation);
+    checkpoints.trace=checkpoint_native_trace;
+    puts("PASS displaced clone and vfork stops preserve terminal ownership, including PID/status collision");
+}
 static long newborn_trace(int request,pid_t pid,void *address,void *data) {
     assert(pid==MODEL_TID && !address && !data);
     if (request==PTRACE_CONT) ++birth_resumes;
@@ -4646,17 +4677,19 @@ static void readiness_ignored_effect(void) {
     puts("PASS ignored readiness signal: resident effect reaches its retained completion without stranded restart");
 }
 static unsigned readiness_terminal_queries;
+static int readiness_stop_code;
 static long readiness_terminal_trace(int request,pid_t pid,void *address,void *data) {
     assert(pid==123);
     if (request==PTRACE_GETREGSET) {
         assert((uintptr_t)address==NT_PRSTATUS);
         *(struct user_pt_regs *)((struct iovec *)data)->iov_base=readiness_before_call;
     } else if (request==PTRACE_GET_SYSCALL_INFO) {
+        assert(find_thread(pid)->phase==EPOLL_CALL);
         *(struct ptrace_syscall_info *)data=(struct ptrace_syscall_info){.op=PTRACE_SYSCALL_INFO_NONE};
     } else {
         assert(request==PTRACE_GETSIGINFO && !address);
         ++readiness_terminal_queries;
-        *(siginfo_t *)data=(siginfo_t){.si_signo=SIGTRAP,.si_code=SIGTRAP|(PTRACE_EVENT_EXIT<<8)};
+        *(siginfo_t *)data=(siginfo_t){.si_signo=SIGTRAP,.si_code=readiness_stop_code};
     }
     return 0;
 }
@@ -4665,12 +4698,42 @@ static void readiness_terminal_replacement(void) {
     struct thread t={.pid=123,.phase=EPOLL_CALL,.readiness=&owner};
     readiness_before_call=(struct user_pt_regs){.pc=abi.task_return};
     readiness_before_call.regs[8]=SYS_epoll_pwait;
+    readiness_terminal_queries=0; readiness_stop_code=SIGTRAP|(PTRACE_EVENT_EXIT<<8);
     thread_index[t.pid%THREAD_BUCKETS]=&t; checkpoints.trace=readiness_terminal_trace;
     assert(readiness_native_event(&t,((SIGTRAP|0x80)<<8)|0x7f));
     assert(readiness_terminal_queries==1 && t.resume_lost && t.readiness==&owner);
     assert(!t.terminal_stop && !owner.done && !owner.finishing);
     checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
     puts("PASS readiness terminal replacement: missing syscall snapshot retains exact exit cleanup");
+}
+static void readiness_return_replacement(void) {
+    struct readiness_owner owner={.native_call.number=SYS_ppoll,.wait.blocking=1};
+    struct thread t={.pid=123,.phase=EPOLL_WAIT,.readiness=&owner,.kernel_stopped=1,.io.socket_waking=1};
+    int status=((SIGTRAP|0x80)<<8)|0x7f;
+    readiness_before_call=(struct user_pt_regs){.pc=abi.task_return^4};
+    readiness_before_call.regs[8]=SYS_ppoll;
+    thread_index[t.pid%THREAD_BUCKETS]=&t; checkpoints.trace=readiness_terminal_trace;
+    readiness_terminal_queries=0; readiness_stop_code=SIGTRAP|(PTRACE_EVENT_EXIT<<8);
+    assert(readiness_native_event(&t,status));
+    assert(readiness_terminal_queries==1 && t.resume_lost && t.kernel_stopped && t.phase==EPOLL_WAIT);
+    assert(t.readiness==&owner && !owner.done && !owner.finishing && t.io.socket_waking);
+    assert(!lost_stop_event(&t,PTRACE_EVENT_EXIT));
+
+    /* Identical registers at a live syscall stop are still a protocol error. */
+    int output[2]; assert(!pipe2(output,O_CLOEXEC));
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        close(output[0]); assert(dup2(output[1],STDERR_FILENO)==STDERR_FILENO); close(output[1]);
+        t.resume_lost=0; readiness_stop_code=SIGTRAP|0x80;
+        readiness_native_event(&t,status);
+        _exit(92);
+    }
+    close(output[1]);
+    int result; assert(waitpid(child,&result,0)==child && WIFEXITED(result) && WEXITSTATUS(result)==125);
+    char report[1024]={0}; assert(read(output[0],report,sizeof(report)-1)>0); close(output[0]);
+    assert(strstr(report,"readiness stop") && strstr(report,"supervisor failure"));
+    checkpoints.trace=checkpoint_native_trace; thread_index[t.pid%THREAD_BUCKETS]=NULL;
+    puts("PASS readiness return: displaced ppoll result retains exit ownership, live PC mismatch fails");
 }
 static void readiness_signal_return(void) {
     struct md_fd_origins *files=md_fd_origins_new(); assert(files);
@@ -6460,7 +6523,9 @@ static void process_shared_waits(void) {
     assert(!process_wait_target(&caller,&extreme,&target) && target==INT32_MIN);
     const struct seccomp_data calls[]={
         {.nr=SYS_wait4,.instruction_pointer=0x1000,.args={123,0x2000,WNOHANG,0x3000}},
-        {.nr=SYS_waitid,.instruction_pointer=0x1000,.args={P_PID,123,0x2000,WEXITED|WNOWAIT,0x3000}}};
+        {.nr=SYS_waitid,.instruction_pointer=0x1000,.args={P_PID,123,0x2000,WEXITED|WNOWAIT,0x3000}},
+        {.nr=SYS_waitid,.instruction_pointer=0x1000,.args={P_PID|(1UL<<32),123,0x2000,WEXITED|WNOWAIT,0x3000}},
+        {.nr=SYS_waitid,.instruction_pointer=0x1000,.args={P_PGID|(1UL<<32),123,0x2000,WEXITED|WNOWAIT,0x3000}}};
     for (unsigned translated=0;translated<2;++translated) for (unsigned i=0;i<sizeof(calls)/sizeof(*calls);++i) {
         struct md_entry_channel channel={.call={.reserved=MD_ENTRY_EXECUTION_BEGIN}};
         struct thread t={.pid=123,.tgid=123,.entry={.control=&channel,.origin=ENTRY_ADMISSION}};
@@ -10001,6 +10066,42 @@ static void debugger_boundary_demand(void) {
     md_memory_release(t.memory);
     puts("PASS debugger boundary: context observation only for a demanded stop, once before publication");
 }
+static void debugger_resume_priority(void) {
+    struct md_debugger_host host={.group=debugger_test_group,.parent=debugger_test_parent,
+        .attachable=debugger_test_attachable,.observe=debugger_test_observe,
+        .options=debugger_test_options,.complete=debugger_test_complete,.resume=debugger_index_resume,
+        .uid=debugger_test_uid,.usage=debugger_test_usage};
+    struct thread t={.pid=123,.born=1,.initial_stop=1,.entered=1,.image.process_image=1};
+    assert(!debugger && !broker && !thread_index[t.pid%THREAD_BUCKETS]);
+    debugger=md_debugger_create(&host); assert(debugger);
+    thread_index[t.pid%THREAD_BUCKETS]=&t;
+    checkpoints.trace=debugger_quiesce_trace;
+    struct seccomp_data call={.nr=SYS_ptrace,.args={PTRACE_SEIZE,t.pid}};
+    assert(md_debugger_call(debugger,getpid(),call) && !debugger_result);
+    const int modes[]={PTRACE_SINGLESTEP,PTRACE_SYSCALL,PTRACE_SYSEMU,PTRACE_CONT};
+    for (unsigned i=0;i<sizeof(modes)/sizeof(*modes);++i) {
+        assert(md_debugger_stop(debugger,t.pid,(SIGTRAP<<8)|0x7f,NULL,0));
+        call.args[0]=modes[i];
+        assert(md_debugger_call(debugger,getpid(),call) && !debugger_result);
+        debugger_continuations=0;
+        /* Internal continuations must not consume the tracer's next guest step. */
+        t.phase=CALL_RESTART_ENTRY; resume(t.pid,0);
+        assert(t.kernel_resume==PTRACE_SYSEMU);
+        t.phase=CALL_RESTART_EXIT; resume(t.pid,0);
+        assert(t.kernel_resume==PTRACE_SYSCALL);
+        t.phase=IDLE; t.signals.delivery.active=1; resume(t.pid,0);
+        assert(t.kernel_resume==PTRACE_CONT);
+        t.signals.delivery.active=0;
+        t.machine.draining=1;
+        assert(resume_request(&t,IDLE)==PTRACE_CONT);
+        assert(resume_request(&t,OBSERVING)==PTRACE_SYSCALL);
+        t.machine.draining=0; resume(t.pid,0);
+        assert(t.kernel_resume==modes[i] && debugger_continuations==4);
+    }
+    md_debugger_destroy(debugger); debugger=NULL;
+    thread_index[t.pid%THREAD_BUCKETS]=NULL; checkpoints.trace=NULL;
+    puts("PASS debugger resume: restart and signal continuations preserve the guest's trace mode");
+}
 static void debugger_signal_delivery(void) {
     struct md_debugger_host host={.trace=native_trace,.group=debugger_test_group,.parent=debugger_test_parent,
         .attachable=debugger_test_attachable,.observe=debugger_test_observe,
@@ -11386,6 +11487,9 @@ static void relocated_service_sites(void) {
 #define CHECKPOINT(field,symbol) SITE(field,4)
         MD_CHECKPOINT_SITES(CHECKPOINT)
 #undef CHECKPOINT
+#define INBOX(name) SITE(inbox_##name,0)
+        MD_INBOX_SITES(INBOX)
+#undef INBOX
         SITE(raw_gate,0) SITE(watch_return,0) SITE(capture_gate,0)
         SITE(task_return,0) SITE(task_abort_return,0) SITE(buffer_admit,0)
         SITE(native_return,0) SITE(adapter_native_return,0)
@@ -11421,10 +11525,9 @@ static void descriptor_command_selection(void) {
             uint32_t result;
             assert(!md_seccomp_program_eval(&filter,&call,&result));
             assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_FD));
-            unsigned long args[6]; memcpy(args,call.args,sizeof(args));
-            assert(md_domain_native_call(call.nr,args));
+            assert(md_domain_native_call(&call));
             struct thread t={0};
-            struct user_pt_regs regs={.regs={[8]=SYS_ioctl,[0]=17,[1]=args[1],[2]=args[2]}};
+            struct user_pt_regs regs={.regs={[8]=SYS_ioctl,[0]=17,[1]=call.args[1],[2]=call.args[2]}};
             struct seccomp_data request=syscall_description(&regs);
             assert(!domain_call(&t,&request,&regs,MD_INTERCEPT_FD));
         }
@@ -11441,7 +11544,7 @@ static void descriptor_command_selection(void) {
             uint32_t result;
             assert(!md_seccomp_program_eval(&filter,&call,&result));
             if (ordered && site) assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_FD));
-            else if (!high || !site) assert(result==SECCOMP_RET_ALLOW);
+            else assert(result==SECCOMP_RET_ALLOW);
             call.args[1]=F_GETFL;
             assert(!md_seccomp_program_eval(&filter,&call,&result) && result==SECCOMP_RET_ALLOW);
         }
@@ -11456,30 +11559,79 @@ static void file_lock_selection(void) {
         struct md_interception_program program;
         md_interception_program_build(&abi,&program);
         struct sock_fprog filter={program.count,program.code};
-        for (unsigned site=0;site<2;++site) for (unsigned i=0;i<4;++i) {
+        for (unsigned site=0;site<2;++site) for (unsigned i=0;i<4;++i) for (unsigned high=0;high<2;++high) {
             struct seccomp_data call={.nr=SYS_fcntl,.arch=AUDIT_ARCH_AARCH64,
                 .instruction_pointer=site ? abi.raw_gate : 0x1000,
-                .args={17,commands[i],~0UL}};
+                .args={17,commands[i]|((uint64_t)high<<32),~0UL}};
             uint32_t result;
             assert(!md_seccomp_program_eval(&filter,&call,&result));
             assert(result==SECCOMP_RET_ALLOW);
-            unsigned long args[6]; memcpy(args,call.args,sizeof(args));
-            assert(md_domain_native_call(call.nr,args));
+            assert(md_domain_native_call(&call));
             /* Lock queries can return a PID; descriptor mutations retain
              * their publication owner instead of borrowing this fast path. */
-            call.args[1]=F_GETLK;
+            call.args[1]=F_GETLK|((uint64_t)high<<32);
             assert(!md_seccomp_program_eval(&filter,&call,&result));
             assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_NATIVE));
-            call.args[1]=F_DUPFD_CLOEXEC;
+            call.args[1]=F_DUPFD_CLOEXEC|((uint64_t)high<<32);
             assert(!md_seccomp_program_eval(&filter,&call,&result));
             assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_FD));
             call.nr=SYS_flock;
             assert(!md_seccomp_program_eval(&filter,&call,&result));
             assert(result==SECCOMP_RET_ALLOW);
-            assert(md_domain_native_call(call.nr,args));
+            assert(md_domain_native_call(&call));
         }
     }
     puts("PASS file lock selection: native POSIX/OFD locks and flock, retained query/mutation owners");
+}
+static void native_scalar_selection(void) {
+    char name[16],wide_name[16];
+    struct rlimit limit,wide_limit;
+    const unsigned long high=1UL<<32;
+    /* Native ABI controls: these commands consume an int, not a register. */
+    assert(!syscall(SYS_prctl,PR_GET_NAME,name,0UL,0UL,0UL));
+    assert(!syscall(SYS_prctl,PR_GET_NAME|high,wide_name,0UL,0UL,0UL));
+    assert(!strcmp(name,wide_name));
+    assert(!syscall(SYS_prlimit64,0UL,RLIMIT_STACK,NULL,&limit));
+    assert(!syscall(SYS_prlimit64,high,RLIMIT_STACK,NULL,&wide_limit));
+    assert(limit.rlim_cur==wide_limit.rlim_cur && limit.rlim_max==wide_limit.rlim_max);
+    int fd=open("/dev/null",O_RDONLY|O_CLOEXEC);
+    assert(fd>=0);
+    const long flags=syscall(SYS_fcntl,fd,F_GETFL,0UL);
+    assert(flags>=0 && syscall(SYS_fcntl,fd,F_GETFL|high,0UL)==flags);
+    assert(!close(fd));
+
+    struct md_interception_abi abi={.raw_gate=0x2000000040};
+    struct md_interception_program program;
+    for (unsigned host=0;host<2;++host) {
+        abi.host_policy=host;
+        md_interception_program_build(&abi,&program);
+        struct sock_fprog filter={program.count,program.code};
+        struct seccomp_data calls[]={
+            {.nr=SYS_prctl,.args={PR_GET_NAME|high}},
+            {.nr=SYS_prctl,.args={PR_SET_NAME|high}},
+            {.nr=SYS_prlimit64,.args={high,RLIMIT_STACK}},
+            {.nr=SYS_fcntl,.args={17,F_GETFL|high}},
+            {.nr=SYS_fcntl,.args={17,F_SETFL|high}},
+        };
+        for (size_t i=0;i<sizeof(calls)/sizeof(*calls);++i) {
+            struct seccomp_data *call=&calls[i];
+            call->arch=AUDIT_ARCH_AARCH64;
+            call->instruction_pointer=0x1000;
+            uint32_t result;
+            assert(!md_seccomp_program_eval(&filter,call,&result));
+            assert(result==SECCOMP_RET_ALLOW && md_domain_native_call(call));
+        }
+        /* Logical resource overrides and pointer comparisons keep their width. */
+        struct seccomp_data call={.nr=SYS_prlimit64,.arch=AUDIT_ARCH_AARCH64,
+            .instruction_pointer=0x1000,.args={high,RLIMIT_NOFILE}};
+        uint32_t result;
+        assert(!md_seccomp_program_eval(&filter,&call,&result));
+        assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_IDENTITY));
+        call.nr=SYS_sendto; call.args[4]=high;
+        assert(!md_seccomp_program_eval(&filter,&call,&result));
+        assert(result!=SECCOMP_RET_ALLOW);
+    }
+    puts("PASS native scalar selection: kernel int width, logical limit override and full pointer width");
 }
 static void file_effect_selection(void) {
     struct md_interception_abi abi={.raw_gate=0x2000000040};
@@ -11562,11 +11714,30 @@ static void descriptor_service_queries(void) {
     const struct { int number; unsigned command; } queries[]={MD_DESCRIPTOR_SERVICE_QUERIES(QUERY)};
 #undef QUERY
     struct md_interception_abi abi={.raw_gate=0x2000000040,.task_return=0x2000000080};
+    uintptr_t pc=abi.task_return;
+#define INBOX(name) abi.inbox_##name=(pc+=16);
+    MD_INBOX_SITES(INBOX)
+#undef INBOX
+#define INBOX(name) {abi.inbox_##name,SYS_##name},
+    const struct { uintptr_t site; int nr; } inbox[]={MD_INBOX_SITES(INBOX)};
+#undef INBOX
     for (unsigned host=0;host<2;++host) {
         abi.host_policy=host;
         struct md_interception_program program;
         md_interception_program_build(&abi,&program);
         struct sock_fprog filter={program.count,program.code};
+        for (unsigned i=0;i<sizeof(inbox)/sizeof(*inbox);++i) {
+            struct seccomp_data call={.nr=inbox[i].nr,.arch=AUDIT_ARCH_AARCH64,
+                .args={17,SOL_SOCKET,SO_PEERCRED}};
+            uint32_t result;
+            for (unsigned j=0;j<sizeof(inbox)/sizeof(*inbox);++j) {
+                call.instruction_pointer=inbox[j].site;
+                assert(!md_seccomp_program_eval(&filter,&call,&result));
+                assert((result==SECCOMP_RET_ALLOW)==(i==j));
+            }
+            call.instruction_pointer=0x1000;
+            assert(!md_seccomp_program_eval(&filter,&call,&result) && result!=SECCOMP_RET_ALLOW);
+        }
         for (unsigned i=0;i<sizeof(queries)/sizeof(*queries);++i)
             for (unsigned high=0;high<2;++high) for (unsigned site=0;site<4;++site) {
                 struct seccomp_data call={.nr=queries[i].number,.arch=AUDIT_ARCH_AARCH64,
@@ -11575,7 +11746,7 @@ static void descriptor_service_queries(void) {
                     .args={17,queries[i].command|((uint64_t)high<<32),~0UL}};
                 uint32_t result;
                 assert(!md_seccomp_program_eval(&filter,&call,&result));
-                int native=!site || (!high && queries[i].number==SYS_fcntl
+                int native=!site || (queries[i].number==SYS_fcntl
                     && (queries[i].command==F_GETFD || queries[i].command==F_GETFL));
                 assert((result==SECCOMP_RET_ALLOW)==native);
             }
@@ -11950,7 +12121,42 @@ static void pair_terminal_receipt(void) {
     thread_index[t.pid%THREAD_BUCKETS]=NULL; checkpoints.trace=checkpoint_native_trace; abi=saved;
     puts("PASS pair terminal receipt: reserved, installed, partial copy, delivered before and after acknowledgment");
 }
+static void pair_identity_turn_admission(void) {
+    struct thread t={.pid=123,.phase=DISPATCHING,.endpoint={'x'}};
+    assert(!md_resources_init(&t.resources,NULL));
+    t.execution.request.nr=SYS_socketpair;
+    t.execution.request.args[0]=AF_UNIX;
+    assert(dispatch_policy(&t)&MD_DISPATCH_PRIVATE_PAIR);
+    assert(pair_ready(&t,NULL,MD_FD_PAIR_IDENTITY,MD_PAIR_CAPTURE));
+    assert(pair_ready(&t,NULL,MD_FD_PAIR_IDENTITY,MD_PAIR_COOKIES));
+    assert(!pair_ready(&t,NULL,MD_FD_PAIR_ABORT,0));
+    assert(!pair_ready(&t,NULL,MD_FD_PAIR_IDENTITY,UINT64_MAX));
+    t.execution.request.args[0]=AF_INET;
+    assert(!pair_ready(&t,NULL,MD_FD_PAIR_IDENTITY,MD_PAIR_CAPTURE));
+    t.execution.request.args[0]=AF_UNIX;
+    struct md_task_resources peer;
+    assert(!md_resources_fork(&t.resources,CLONE_THREAD|CLONE_VM|CLONE_SIGHAND|CLONE_FILES,NULL,&peer));
+    assert(peer.files==t.resources.files && !(dispatch_policy(&t)&MD_DISPATCH_PRIVATE_PAIR));
+    assert(!pair_ready(&t,NULL,MD_FD_PAIR_IDENTITY,MD_PAIR_CAPTURE));
+    struct md_pair_receipt frame={.ends={5,6}};
+    atomic_store(&frame.create.state,MD_NATIVE_DONE);
+    assert(!pair_ready(&t,&frame,MD_FD_PAIR_IDENTITY,MD_PAIR_CAPTURE));
+    t.descriptors.job=MD_FD_PAIR_BEGIN;
+    assert(md_fd_order_begin(t.resources.files,&t.descriptors.order,NULL)==1);
+    assert(!md_fd_order_start(&t.descriptors.order));
+    assert(pair_ready(&t,&frame,MD_FD_PAIR_IDENTITY,MD_PAIR_CAPTURE));
+    assert(pair_ready(&t,&frame,MD_FD_PAIR_ABORT,0));
+    atomic_store(&frame.delivered,1);
+    assert(!pair_ready(&t,&frame,MD_FD_PAIR_ABORT,0));
+    assert(!md_fd_order_complete(&t.descriptors.order));
+    t.descriptors.job=0;
+    assert(!md_resources_release(&peer));
+    assert(dispatch_policy(&t)&MD_DISPATCH_PRIVATE_PAIR);
+    assert(!md_resources_release(&t.resources));
+    puts("PASS socketpair: CLONE_FILES disables private publication until the last peer leaves");
+}
 static void pair_rollback_custody(void) {
+    pair_identity_turn_admission();
     pair_terminal_receipt();
     assert(!loan_retirements && !task_action_calls);
     int saved=fd_ready; fd_ready=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(fd_ready>=0);
@@ -12511,7 +12717,7 @@ int main(int argc,char **argv) {
         else if (!strcmp(argv[2],"freezer-entry")) freezer_entry_return();
         else if (!strcmp(argv[2],"private-descriptors")) private_descriptor_table();
         else if (!strcmp(argv[2],"task-membership")) task_membership();
-        else if (!strcmp(argv[2],"newborn-group")) { newborn_group_wake(); debugger_newborn_group(); }
+        else if (!strcmp(argv[2],"newborn-group")) { newborn_group_wake(); debugger_newborn_group(); birth_stop_replacement(); }
         else if (!strcmp(argv[2],"newborn-barrier")) quiescent_birth();
         else if (!strcmp(argv[2],"retire-shm")) terminal_cleanup_shm();
         else if (!strcmp(argv[2],"retained-registration")) retained_registration_cancel();
@@ -12525,7 +12731,7 @@ int main(int argc,char **argv) {
         else if (!strcmp(argv[2],"loan-handoff")) readiness_loan_handoff();
         else if (!strcmp(argv[2],"loan-inbox")) readiness_inbox_order();
         else if (!strcmp(argv[2],"loan-control")) descriptor_checkpoint();
-        else if (!strcmp(argv[2],"loan-stop")) { readiness_cancel_entry(); readiness_terminal_replacement(); }
+        else if (!strcmp(argv[2],"loan-stop")) { readiness_cancel_entry(); readiness_terminal_replacement(); readiness_return_replacement(); }
         else if (!strcmp(argv[2],"loan-wake")) readiness_revoke_during_resample();
         else if (!strcmp(argv[2],"loan-export")) queued_loan_retirement(1);
         else if (!strcmp(argv[2],"capture-replace")) replaced_capture();
@@ -12613,6 +12819,7 @@ int main(int argc,char **argv) {
     relocated_service_sites();
     descriptor_command_selection();
     file_lock_selection();
+    native_scalar_selection();
     file_effect_selection();
     descriptor_service_queries();
     retained_child_selection();
@@ -12620,10 +12827,12 @@ int main(int argc,char **argv) {
     signal_descriptor_readiness();
     signal_immediate_waits();
     debugger_boundary_demand();
+    debugger_resume_priority();
     debugger_index_lifetime();
     debugger_reparent();
     group_listen_publication();
     newborn_group_wake();
+    birth_stop_replacement();
     debugger_newborn_group();
     native_terminal_journal();
     debugger_observed_syscalls();
@@ -12674,6 +12883,7 @@ int main(int argc,char **argv) {
     metadata_policy_delivery();
     readiness_publication_eviction();
     readiness_terminal_replacement();
+    readiness_return_replacement();
     process_snapshot();
     memory_context_capture();
     memory_shared_mutations();

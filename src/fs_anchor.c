@@ -7,6 +7,7 @@
 #include "inode_fifo.h"
 #include "mount_graph.h"
 #include "pinned_mount.h"
+#include "procfs_view.h"
 #include "temporary_directory.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -90,7 +91,7 @@ static void destroy(struct md_fd_object *object) {
 }
 static const struct md_fd_object_type type={.destroy=destroy};
 static const struct md_fd_object_type nofollow={.destroy=destroy,.selectors=1U<<MD_FD_SELECTOR_STATUS};
-unsigned md_fs_anchor_status_flags(const struct md_fs_anchor *p) {
+unsigned md_fs_anchor_status_difference(const struct md_fs_anchor *p) {
     return p && p->object.type==&nofollow ? O_NOFOLLOW : 0;
 }
 struct md_fd_object *md_fs_anchor_object(struct md_fs_anchor *p) { return p ? &p->object : NULL; }
@@ -146,6 +147,9 @@ int md_fs_anchor_native_slot(const struct md_fs_anchor *p,struct md_fs_info *out
 }
 struct md_cgroup_view *md_fs_anchor_cgroup(const struct md_fs_anchor *p) {
     return p && p->mount ? p->mount->cgroup : NULL;
+}
+const struct md_procfs_policy *md_fs_anchor_proc_policy(const struct md_fs_anchor *p) {
+    return p && p->mount ? md_procfs_tree_policy(p->mount->provider) : NULL;
 }
 void md_fs_anchor_mount_info(const struct md_fs_anchor *p,struct md_fs_info *info) {
     if (!p || !p->mount) return;
@@ -283,7 +287,7 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
         && out->open_completion.kind==MD_OPEN_READY ? &selected->captured_metadata : NULL;
     struct md_fd_identity backing={0};
     mode_t mode=0;
-    if (transfer) {
+    if (transfer || out->open_completion.slot_data) {
         backing=out->open_completion.backing;
         mode=out->open_completion.mode;
     } else if (pin && (fd_flags&O_PATH)) {
@@ -303,7 +307,7 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
     int same_source=!r && data_path && source && !source->endpoint.inode
             && source->view==view && source->mount==mount && source->device==backing.device && source->inode==backing.inode
             && md_inode_lifetime_same(source->lifetime,md_inode_store_lifetime(fs->store));
-    if (same_source && !!md_fs_anchor_status_flags(source)==out->open_completion.pinned_nofollow
+    if (same_source && !!md_fs_anchor_status_difference(source)==out->open_completion.nofollow_diff
             && (source->independent_path || (source->fd<0 && output->slot_origin))) {
         *output->origin=md_fs_anchor_retain((struct md_fs_anchor *)source);
         return;
@@ -311,7 +315,7 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
     int fd=-1;
     if (!r && transfer) fd=out->fd;
     else if (!r && !(output->slot_origin && view && data_path && S_ISREG(mode)
-            && ((fd_flags&O_CREAT) || same_source)
+            && ((fd_flags&O_CREAT) || same_source || out->open_completion.slot_data)
             && (md_view_inode(mount) || (mount->backing==MD_MOUNT_NATIVE && !mount->provider)))) {
         /* Opening a device or a provider may select a different carrier.
          * Adopt a private walk pin only for the confirmed final object. */
@@ -333,7 +337,7 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
         md_fs_result_release(out); out->error=r;
         return;
     }
-    if (out->open_completion.pinned_nofollow) p->object.type=&nofollow;
+    if (out->open_completion.nofollow_diff) p->object.type=&nofollow;
     p->native_leaf=out->open_completion.native_leaf;
     p->dentry=out->open_completion.dentry;
     /* Inode data plans transfer a private lookup pin. Native mount plans

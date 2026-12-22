@@ -58,6 +58,8 @@ static void arguments(shroot_context *context, const char *directory) {
     const char *overrides[] = {"VALUE=quotes ' \" $()", NULL};
     const char *subnets[] = {"192.0.2.0/24", "2001:db8::/64", NULL};
     const char *gateways[] = {"192.0.2.1", "2001:db8::1", NULL};
+    const char *mappings[] = {"127.0.0.1:8080:80", NULL};
+    const char *ports[] = {"auto", NULL};
     struct shroot_bind binds[] = {
         {SHROOT_BIND, "/host", "/guest"},
         {SHROOT_BIND_READONLY, "/host a", "/guest a"},
@@ -75,7 +77,7 @@ static void arguments(shroot_context *context, const char *directory) {
     struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv, .environment=overrides,
         .binds=binds, .bind_count=sizeof(binds)/sizeof(*binds),
         .routes=routes, .route_count=sizeof(routes)/sizeof(*routes),
-        .subnets=subnets, .gateways=gateways};
+        .network="bridge", .ports=mappings, .subnets=subnets, .gateways=gateways};
     shroot_job *job = NULL;
     assert(!shroot_launch(store, &options, &io, &job));
     assert(!wait_job(job).error);
@@ -95,7 +97,15 @@ static void arguments(shroot_context *context, const char *directory) {
                           "--socket-host-path\n/guest/service\n/host/service\n"));
     assert(strstr(output, "--subnet\n192.0.2.0/24\n--subnet\n2001:db8::/64\n"));
     assert(strstr(output, "--gateway\n192.0.2.1\n--gateway\n2001:db8::1\n"));
+    assert(strstr(output, "--network\nbridge\n") && strstr(output, "-p\n127.0.0.1:8080:80\n"));
     assert(strstr(output, "--\n/bin/program\nspaces ' ; $(false)\n\n"));
+    fclose(file);
+    options.network="routed"; options.ports=ports; options.subnets=NULL; options.gateways=NULL;
+    file=capture_output(); io=(struct shroot_io){-1,fileno(file),-1,env};
+    assert(!shroot_launch(store,&options,&io,&job));
+    assert(!wait_job(job).error);
+    rewind(file); memset(output,0,sizeof(output)); assert(fread(output,1,sizeof(output)-1,file)>0);
+    assert(strstr(output,"--network\nrouted\n") && strstr(output,"-p\nauto\n"));
     fclose(file);
     options.flags = 16;
     assert(shroot_launch(store, &options, &io, &job) == -EINVAL && !job);

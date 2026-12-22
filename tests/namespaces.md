@@ -11,10 +11,12 @@ Stock namespace clients and credential workflows. Logical namespace success must
 
 ### Init And Proc Visibility
 
-`test_proc_policy.py BUILD STORE` checks mounted proc visibility with stock
-Python/util-linux: all four hidepid modes, primary/supplementary exception groups,
-fsuid, native dumpability, retained directory FDs, zombies, subset filtering,
-fsconfig, bind aliases and namespace copies. Invalid creation options and
+`test_proc_policy.py BUILD STORE` runs the same C fixture as
+`test_resources.py BUILD --case proc-custody` in an installed guest. No guest
+Python interpreter is required. It checks all four hidepid modes, primary and
+supplementary exception groups, fsuid, dumpability, retained directory FDs,
+zombies, subset filtering, fsconfig, bind aliases and namespace copies.
+The host probe measures PSI under the executor's identity. Invalid creation options and
 unsupported option remounts must fail, not silently relax a policy. The native
 resource-owner fixture checks allocation-free credential snapshots before and
 after task retirement, with exact descriptor cleanup.
@@ -22,7 +24,7 @@ after task retirement, with exact descriptor cleanup.
 ### Control Events And Descriptor Lifetime
 
 `test_resources.py BUILD --case control-event` runs source and virtual-interest
-model fixtures as UID 2000. They cover generation coalescing, concurrent
+model fixtures under the selected executor. They cover generation coalescing, concurrent
 publication/subscription/retirement, duplicate event data, open-description
 identity, level/edge/one-shot delivery, bounded fairness and failed admission.
 Weak authority checks race final release against temporary acquisition for
@@ -145,34 +147,67 @@ util-linux consumers. It covers filesystem-context lifetime and authority,
 SCM_RIGHTS, detached IO, recursive mount attributes and all-or-nothing rejection
 of locked policies. ABI checks include empty paths, nofollow, versioned
 structures, shared openat2 validation, protected callers and explicit errors
-for unsupported attributes. The prepared store needs Python and util-linux.
+for unsupported attributes. The C lifetime checks execute a copy of the probe
+inside the store, not from its host bind. They retain a renamed inode through
+a threaded bind, an executable through detached-mount collection and subtree
+FDs across mountpoint replacement. Table checks distinguish construction from
+attachment, then verify notification, ordering and FD cleanup. The guest's
+libc reads alternating mountinfo snapshots under signals without `SA_RESTART`.
+The util-linux checks follow successful descriptor chains in the strace output.
+Use `--base` or `--machine-entry` (requires measured Lazy completions).
+The store needs util-linux, strace and a C compiler with libc headers. For a
+glibc guest without a compiler, pass `--glibc-sysroot DIR` to cross-build
+the dynamic probe against a matching SDK.
 
-`test_mount_capacity.py BUILD STORE` checks 192 simultaneous guest bind mounts,
-distinct mountinfo identities, namespace-copy isolation, detached directory FDs
-and slot reuse. The native mount-graph fixture also checks all 512 slots, copies,
-exact FD cleanup and graph transport beyond one SCM_RIGHTS message.
+`python tests/test_resources.py BUILD --executor local --case mount-capacity`
+executes `test_mount_capacity.c` in Base and Lazy using a disposable minimal store.
+It checks 192 simultaneous guest bind mounts, distinct mountinfo identities,
+namespace-copy isolation, detached directory FDs and slot reuse with a different
+source tree. It is also registered as the `guest_mount_capacity` CTest.
+The native mount-graph fixture checks all 512 slots, copies, exact FD cleanup and
+graph transport beyond one SCM_RIGHTS message.
 
-`test_mqueue_mount.py BUILD STORE` checks the limited IPC-owned mqueue filesystem:
-mount/fsopen capture, shared metadata, isolated owners, setns, copied/bound mounts,
-readonly policy, detached descriptors and explicit unsupported queue operations.
-It requires Python, util-linux and strace, but no compiler or host mqueue support.
+`guest_mqueue` runs `test_mqueue_guest.c` in Base and Lazy on a disposable image:
+mount/fsopen capture, shared metadata, isolated IPC owners, setns, copied and
+read-only mounts, retained descriptors, and unsupported queue operations. It
+needs no guest utilities or host mqueue filesystem.
+`test_mqueue_mount.py BUILD STORE` runs the same fixture in an installed guest
+and separately checks a successful `move_mount` from its util-linux `mount`
+using `strace`. The guest needs util-linux and strace, not Python or a compiler.
 The native resource-owner fixture separately checks final-owner tree/FD cleanup.
 
-`test_device_bind.py BUILD STORE` checks logical character/block-device creation,
-proc-FD bind targets, native rdev/IO, nodev and detached FD lifetime.
-Regular-file/FIFO creation and non-root denial remain covered. It requires
-Python and util-linux. `/dev/full` binding and metadata are required even when
-Android denies data access; the bound path must preserve that denial.
-Native `/dev/full` IO is conditional on Android shell
-access; a denied source is reported separately, not counted as successful IO.
+`guest_device_binds` checks character and block nodes, proc-FD bind targets,
+device IO, nodev and detached descriptions. After a new bind at the same name,
+both O_PATH and data descriptors, their duplicates and SCM_RIGHTS recipients
+must still report the original mount ID. The guest supplies `/dev/full`
+semantics even when the host device cannot be opened.
+`test_device_bind.py BUILD STORE` runs the bind fixture in an installed guest
+without guest Python.
 
-`test_cgroup_bpf.py BUILD STORE` checks permissive cgroup2 device-program
-load/info/ID lookup, multi-attach, detach, inherited queries and removed-group
+`guest_proc_fifo_names` checks named FIFO proc links through rename, unlink,
+name reuse, FD duplication and pinned links in a minimal store. The installed
+guest check `test_proc_inspection.py BUILD STORE` additionally covers process
+and descriptor enumeration, scoped proc opens, active and protected children,
+and `O_NOATIME` ownership. Guest assertions are in
+`test_proc_inspection_guest.c`; the Python file only stages and runs the fixture.
+
+`guest_pid_namespace` runs a native PID and waitid selector control and checks
+translation, reaping, debugger waits and pidfds in Base and Lazy.
+`test_nested_runtime.py BUILD --case resources --native-control` repeats the
+PID namespace, mqueue, cgroup BPF, device-bind and routed descriptor-metadata
+C fixtures at two runtime levels for all four Base/Lazy combinations.
+It verifies admission at each level and
+counts Lazy completions only in the innermost runtime.
+
+`guest_cgroup_bpf` runs the permissive cgroup2 BPF fixture in Base and Lazy.
+`test_cgroup_bpf.py BUILD STORE` runs the same native probe in an installed store.
+It checks device-program load/info/ID lookup, multi-attach, detach, inherited queries and removed-group
 lifetime. Coverage includes dup/fork/protected exec, SCM_RIGHTS, readonly
 targets, full FD tables, ENOSPC/EFAULT, versioned attributes and repeated exact
-warmed FD cleanup. It verifies that return-zero programs do not enforce device
-restrictions and that network hooks/maps/BTF remain unavailable. The store
-needs Python and util-linux, not host BPF permission or a compiler.
+warmed FD cleanup. Hash-map checks cover keyed operations, limits, ID lookup,
+and references retained by programs. Return-zero programs do not enforce device
+restrictions, and network attachment and BTF remain unavailable. The guest
+requires neither Python nor util-linux; no host BPF permission is needed.
 
 ### Networking
 
@@ -194,9 +229,12 @@ mutation/ACK rollback, port conflicts, credentials and endpoint ownership.
 
 ### Proc, Sysfs And Desktop Services
 
-`test_proc_mount_policy.py BUILD STORE` checks omission of unsupported host-kernel
-controls in namespace-mounted proc, consistent lookup/enumeration, ordinary proc
-binds and readonly remounts. It never writes host control files.
+`test_proc_mount_policy.py BUILD STORE` runs a C probe through the guest's
+`unshare --mount`. It checks scoped opens on detached and mounted proc,
+compares a live external process with its native cgroup, and exercises
+recursive binds and read-only remounts. Restricted kernel control names must
+be listed once with the expected type and no permissions; data opens must
+fail. The fixture never writes host control files.
 
 `test_sysfs.py BUILD STORE` checks the logical offline sysfs provider through
 legacy mount and stock util-linux's descriptor API. Coverage includes live

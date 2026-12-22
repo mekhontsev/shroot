@@ -46,6 +46,8 @@ separate from successful namespace package-lifecycle checks.
   The freestanding guest uses a mapped frame; native clients reuse one
   invocation-local wire buffer for request and reply. A copy callback consumes
   the validated bytes directly, before acknowledging a directory or watch read.
+  For mapped reads this acknowledgement also releases the caller's frame.
+  The worker keeps its own reference until commit or rollback finishes.
   Host path redirects stay in the response for the caller. Guest-pointer
   validation remains the adapter's responsibility.
 - `fs_wire.c` owns bounded packets, native FD transfer, peer checks and deadline
@@ -70,10 +72,12 @@ adding an observable `O_NOFOLLOW` to the caller's file description. When the
 caller requests that flag, creation retains the original data description.
 For a directory a trailing slash preserves the flag on the pinned alias.
 For an existing regular file, reopening a verified pin can require following
-the private proc link. The descriptor origin then supplies just the missing
-lookup bit for `F_GETFL` and `fdinfo`; mutable flags remain live. A narrow
-selector leaves data IO native. Reopening never resolves the original name
-a second time to obtain this flag.
+the private proc link. Conversely, [watched opens](watches.md#namespace-events)
+can use a guarded data open that adds `O_NOFOLLOW` to avoid an observable
+private pin. The origin records the difference, so `F_GETFL` and `fdinfo`
+report the requested lookup bit in both cases. Mutable flags remain live.
+A narrow selector leaves data IO native. Reopening never resolves the original
+name a second time to obtain this flag.
 
 Metadata-only descriptor delivery uses the already admitted object's native
 flags, not a second interpretation of the original pathname flags. Native
@@ -84,6 +88,15 @@ of that device through a socket. The buffer publishes internal reopen flags;
 the supervisor validates them against its own result custody. Symlink pins keep
 their no-follow delivery, and neither device data permissions nor mount policy
 are relaxed. This adds no work to ordinary data IO or direct regular-file opens.
+
+For descriptor inspection, a proc-FD reopen is not always invisible to inotify.
+When direct capture is unavailable, the service tests this property on a private
+inode before substituting an `O_PATH` pin for the caller's description. If the
+pin can produce a close event, or the probe is inconclusive, inspection uses the
+original description instead. [Watch queue queries](watches.md) can use identity
+alone while the blocked caller keeps the reader open.
+When an open needs one input FD and the table has no transfer channel,
+the handoff is temporary: only the new file occupies a guest slot on return.
 
 `file_metadata.h` owns conversion between native stat, fixed-width metadata and
 guest stat/statx, including device identity, allocated blocks and timestamps.

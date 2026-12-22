@@ -105,12 +105,20 @@ static int journal_end(struct md_inode_store *s, int64_t *end) {
     }
     return mdi_query_release(q, r);
 }
-static struct instance *find(struct md_inode_store *s, int fd) {
+static struct instance *find_observed(struct md_inode_store *s,int fd,const struct stat *observed) {
     struct stat st;
-    if (!s->watches || fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return NULL;
+    if (!s->watches) return NULL;
+    if (!observed) {
+        if (fstat(fd,&st)) return NULL;
+        observed=&st;
+    }
+    if (!S_ISSOCK(observed->st_mode)) return NULL;
     for (struct instance *i = s->watches->instances; i; i = i->next)
-        if (st.st_dev == i->device && st.st_ino == i->inode) return i;
+        if (observed->st_dev==i->device && observed->st_ino==i->inode) return i;
     return NULL;
+}
+static struct instance *find(struct md_inode_store *s,int fd) {
+    return find_observed(s,fd,NULL);
 }
 struct md_fd_object *md_inode_watch_object(struct md_inode_store *s, int fd) {
     struct instance *i=find(s,fd);
@@ -175,6 +183,20 @@ static int data_watches(struct md_inode_watches *w,struct watch_source *source,
     }
     return 0;
 }
+/* O_PATH can generate data notifications on some kernels. Probe a private
+ * store file once, with a separate queue; never consume a subscriber event.
+ * If the probe cannot run, use the observable-pin discipline. */
+static int path_pin_events(struct md_inode_store *s) {
+    int fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    if (fd<0) return 1;
+    int bytes=0;
+    int wd=watch_path(fd,s->watch_presence,"",IN_OPEN|IN_CLOSE_NOWRITE);
+    int pin=wd<0 ? -1 : openat(s->lifetime->root,"watch.lock",O_PATH|O_CLOEXEC|O_NOFOLLOW);
+    if (pin>=0) close(pin);
+    int visible=pin<0 || ioctl(fd,FIONREAD,&bytes) || bytes;
+    close(fd);
+    return visible ? 1 : -1;
+}
 static int logical_interest_change(struct md_inode_watches *w,struct watch_source *source,
         unsigned previous,unsigned next) {
     struct logical_interest interest=source->logical;
@@ -202,6 +224,15 @@ static int logical_interest_change(struct md_inode_watches *w,struct watch_sourc
             return r;
         }
         if (combined!=after) data_watches(w,source,combined,after);
+    }
+    unsigned pins=IN_OPEN|IN_CLOSE_NOWRITE;
+    if (!!(before&pins)!=!!(after&pins)) {
+        struct md_inode_store *s=source->store;
+        if (!s->path_pin_events) s->path_pin_events=path_pin_events(s);
+        if (s->path_pin_events>0) {
+            if (after&pins) ++s->pin_observers;
+            else --s->pin_observers;
+        }
     }
     source->logical=interest;
     return 0;
@@ -297,8 +328,10 @@ static int source_get(struct md_inode_store *owner, struct md_inode_store *store
     for (unsigned i=0;i<MDI_SOURCES;++i) p->sources[i]=-1;
     int r=0;
     if (md_inode_lifetime_same(store->lifetime,owner->lifetime)) p->store=owner;
-    else { r=md_inode_store_reconnect(store->lifetime,&p->store); p->owned=1; }
-    if (!r && (p->native=inotify_init1(IN_NONBLOCK|IN_CLOEXEC))<0) r=-errno;
+    /* A mounted source shares the worker's connection. A second connection
+     * would try to acquire the walk's gate again during registration. */
+    else { p->store=md_inode_store_retain(store); p->owned=1; }
+    if ((p->native=inotify_init1(IN_NONBLOCK|IN_CLOEXEC))<0) r=-errno;
     if (!r) r=epoll_add(w->epoll,p->native,EPOLLIN);
     if (r) source_close(p);
     else { p->next=w->sources; w->sources=p; *out=p; }
@@ -629,8 +662,7 @@ static int subscribed_to(const struct instance *i,const struct watch_source *sou
         if (source ? p->source==source : p->provider==provider) return 1;
     return 0;
 }
-static int pump(struct md_inode_store *s,int reader,struct instance **selected) {
-    if (selected) *selected=NULL;
+static int pump(struct md_inode_store *s,struct instance **selected) {
     struct md_inode_watches *w = s->watches;
     if (!w) return 0;
     /* Bounded dispatch batch, independent of the configurable user quota. */
@@ -643,11 +675,15 @@ static int pump(struct md_inode_store *s,int reader,struct instance **selected) 
     for (int j = 0; j < n; ++j) if (events[j].events & (EPOLLERR | EPOLLHUP)) {
         struct instance **link = &w->instances;
         while (*link && md_watch_queue_lifetime((*link)->queue) != events[j].data.fd) link = &(*link)->next;
-        if (*link) { struct instance *i = *link; *link = i->next; free_instance(w, i); }
+        if (*link) {
+            struct instance *i=*link;
+            if (selected && *selected==i) *selected=NULL;
+            *link=i->next;
+            free_instance(w,i);
+        }
     }
     if (!w->instances) { md_inode_watch_close(s); return 0; }
-    struct instance *target=selected ? find(s,reader) : NULL;
-    if (selected) *selected=target;
+    struct instance *target=selected ? *selected : NULL;
     for (struct watch_source *p=w->sources;p;p=p->next) {
         /* WAL changes wake the same native source even if a writer dies before
          * publishing its marker. Idle sources need no catalogue snapshot. */
@@ -710,7 +746,7 @@ static int pump(struct md_inode_store *s,int reader,struct instance **selected) 
     source_collect(w);
     return 0;
 }
-int md_inode_watch_pump(struct md_inode_store *s) { return pump(s,-1,NULL); }
+int md_inode_watch_pump(struct md_inode_store *s) { return pump(s,NULL); }
 int md_inode_watch_pollfd(struct md_inode_store *s) { return s->watches ? s->watches->epoll : -1; }
 /* Registration excludes already queued native data. Snapshot the finite
  * backlog so writers cannot extend registration indefinitely. */
@@ -743,35 +779,36 @@ static int watch_node(struct watch_source *source,const struct mdi_node *node,in
     return watch_path(source->native,directory,object<0 ? node->backing : "",
         IN_ALL_EVENTS|IN_MASK_ADD|(node->kind==S_IFDIR ? IN_ONLYDIR : 0)|(object<0 ? IN_DONT_FOLLOW : 0));
 }
-enum watch_lookup { WATCH_FD, WATCH_STORE_PATH, WATCH_NATIVE_CHILD };
-static int add(struct md_inode_store *owner,struct md_inode_store *selected,int fd,
-        enum watch_lookup lookup,int object,const char *path,unsigned mask) {
-    if (!valid_mask(mask)) return -EINVAL;
-    int r=md_inode_watch_pump(owner);
-    if (r) return r;
-    struct instance *i=find(owner,fd);
-    if (!i) return -EINVAL;
-    struct watch_source *source;
-    r=source_get(owner,selected,&source);
-    if (r) return r;
-    struct md_inode_watches *w=owner->watches;
+struct watch_target {
+    enum { WATCH_FD, WATCH_STORE_PATH, WATCH_STORE_NODE, WATCH_NATIVE_CHILD } kind;
+    int fd;
+    const char *path;
+    const struct mdi_node *node;
+};
+static int subscribe(struct md_inode_watches *w,struct watch_source *source,struct instance *i,
+        struct md_inode_store *selected,struct watch_target target,unsigned mask) {
     struct md_inode_store *s=source->store;
-    int gated=lookup!=WATCH_NATIVE_CHILD || source->logical.subscriptions;
+    const struct mdi_node *node=target.node;
+    int borrowed=target.kind==WATCH_STORE_NODE;
+    if (borrowed && (!node || s!=selected || !s->read_depth)) return -EINVAL;
+    int gated=!borrowed && (target.kind!=WATCH_NATIVE_CHILD || source->logical.subscriptions);
+    int r=0;
     if (gated && (r=mdi_begin(s,0))) return r;
 
     /* Keep selection, permission, backlog and registration in one snapshot.
      * Attached leaves already have the ID that catalogue publication will use. */
-    struct mdi_node watched,*node=NULL;
-    if (lookup!=WATCH_NATIVE_CHILD) {
+    struct mdi_node watched;
+    if (target.kind!=WATCH_NATIVE_CHILD) {
         const struct md_identity *previous=s->identity;
         s->identity=selected->identity;
-        r=lookup==WATCH_FD ? mdi_fd(s,object,&watched)
-            : mdi_walk_node(s,object,path,mask&IN_DONT_FOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW,&watched,NULL);
-        if (lookup==WATCH_FD && r==-EXDEV) r=0;
-        else if (!r) {
-            node=&watched;
-            r=(mask&IN_ONLYDIR) && node->kind!=S_IFDIR ? -ENOTDIR : mdi_permission(s,node,R_OK,0,NULL);
+        if (!borrowed) {
+            r=target.kind==WATCH_FD ? mdi_fd(s,target.fd,&watched)
+                : mdi_walk_node(s,target.fd,target.path,mask&IN_DONT_FOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW,&watched,NULL);
+            if (target.kind==WATCH_FD && r==-EXDEV) r=0;
+            else if (!r) node=&watched;
         }
+        if (node)
+            r=(mask&IN_ONLYDIR) && node->kind!=S_IFDIR ? -ENOTDIR : mdi_permission(s,node,R_OK,0,NULL);
         s->identity=previous;
     }
     if (!r) r=drain_snapshot(w,source);
@@ -779,9 +816,9 @@ static int add(struct md_inode_store *owner,struct md_inode_store *selected,int 
     if (!r && !node) {
         /* Only the kernel wd identifies a foreign object. Never follow a
          * substituted final symlink after mount resolution. */
-        native=path ? watch_path(source->native,object,path,
+        native=target.kind==WATCH_NATIVE_CHILD ? watch_path(source->native,target.fd,target.path,
             IN_ALL_EVENTS|IN_MASK_ADD|(mask&IN_ONLYDIR)|IN_DONT_FOLLOW)
-            : md_inode_watch_native_pin(source->native,object,mask);
+            : md_inode_watch_native_pin(source->native,target.fd,mask);
         if (native<0) r=native;
     }
     struct subscription *p=r ? NULL : subscription_for(i,source,node,native);
@@ -801,7 +838,7 @@ static int add(struct md_inode_store *owner,struct md_inode_store *selected,int 
         p->detached=detached_body(node);
         r=journal_end(s,&p->after);
         if (!r && (node->native || node->kind==S_IFDIR)) {
-            native=watch_node(source,node,lookup==WATCH_FD ? object : -1);
+            native=watch_node(source,node,target.kind==WATCH_FD ? target.fd : -1);
             if (native<0) r=native;
         }
         if (!r) r=logical_interest_change(w,source,0,interest(p,mask));
@@ -817,22 +854,40 @@ static int add(struct md_inode_store *owner,struct md_inode_store *selected,int 
     p->source=source; p->native=native;
     return link_subscription(i,p);
 }
+static int add(struct md_inode_store *owner,struct md_inode_store *selected,int fd,
+        struct watch_target target,unsigned mask) {
+    if (!valid_mask(mask)) return -EINVAL;
+    /* A mounted lookup drains before entering its read scope. Never pump
+     * unrelated stores while holding that scope's admission lock. */
+    int r=target.kind==WATCH_STORE_NODE ? 0 : md_inode_watch_pump(owner);
+    if (r) return r;
+    struct instance *i=find(owner,fd);
+    if (!i) return -EINVAL;
+    struct watch_source *source;
+    r=source_get(owner,selected,&source);
+    if (r) return r;
+    r=subscribe(owner->watches,source,i,selected,target,mask);
+    if (r<0 && source->owned && !source->subscriptions) source_collect(owner->watches);
+    return r;
+}
 int md_inode_watch_add_from(struct md_inode_store *owner, struct md_inode_store *selected,
         int fd, int object, unsigned mask) {
-    int r=add(owner,selected,fd,WATCH_FD,object,NULL,mask);
-    if (r<0 && owner->watches) source_collect(owner->watches);
-    return r;
+    return add(owner,selected,fd,(struct watch_target){.kind=WATCH_FD,.fd=object},mask);
+}
+int md_inode_watch_add_node(struct md_inode_store *owner,struct md_inode_store *selected,
+        int fd,const struct mdi_node *node,unsigned mask) {
+    return add(owner,selected,fd,(struct watch_target){.kind=WATCH_STORE_NODE,.node=node},mask);
 }
 int md_inode_watch_add(struct md_inode_store *s, int fd, int object, unsigned mask) {
     return md_inode_watch_add_from(s,s,fd,object,mask);
 }
 int md_inode_watch_add_path(struct md_inode_store *s,int instance,int directory,const char *path,unsigned mask) {
     if (!path) return -EINVAL;
-    return add(s,s,instance,WATCH_STORE_PATH,directory,path,mask);
+    return add(s,s,instance,(struct watch_target){.kind=WATCH_STORE_PATH,.fd=directory,.path=path},mask);
 }
 int md_inode_watch_add_native(struct md_inode_store *s,int instance,int parent,const char *name,unsigned mask) {
     if (!name || !*name || strchr(name,'/') || !strcmp(name,".") || !strcmp(name,"..")) return -EINVAL;
-    return add(s,s,instance,WATCH_NATIVE_CHILD,parent,name,mask);
+    return add(s,s,instance,(struct watch_target){.kind=WATCH_NATIVE_CHILD,.fd=parent,.path=name},mask);
 }
 int md_inode_watch_add_provider(struct md_inode_store *owner,int fd,struct md_watch_source *source,
         uint64_t object,unsigned mode,unsigned mask) {
@@ -914,22 +969,40 @@ int md_inode_watch_remove(struct md_inode_store *s, int fd, int wd) {
     source_collect(s->watches);
     return r;
 }
+int md_inode_watch_query(struct md_inode_store *s,int fd,const struct stat *observed,
+        enum md_watch_query query,int64_t *value) {
+    struct instance *i=find_observed(s,fd,observed);
+    if (!i) return 0;
+    if (query==MD_WATCH_INSTANCE) { *value=1; return 1; }
+    /* A real reservation pumps again. Only an empty queue needs a fresh
+     * source sample before declining a read without exporting its reader. */
+    if (query!=MD_WATCH_READABLE || !md_watch_queue_bytes(i->queue)) {
+        int error=pump(s,&i);
+        if (error || !i) return error ? error : -EINVAL;
+    }
+    if (query==MD_WATCH_READABLE) {
+        int ready=md_watch_queue_readable(i->queue);
+        if (ready<0) return ready;
+        *value=ready;
+    } else *value=(int64_t)md_watch_queue_bytes(i->queue);
+    return 1;
+}
 ssize_t md_inode_watch_bytes(struct md_inode_store *s, int fd) {
-    struct instance *i;
-    int r = pump(s,fd,&i);
-    if (r) return r;
-    return i ? (ssize_t)md_watch_queue_bytes(i->queue) : -EINVAL;
+    int64_t bytes=0;
+    int found=md_inode_watch_query(s,fd,NULL,MD_WATCH_BYTES,&bytes);
+    return found>0 ? bytes : found ? found : -EINVAL;
 }
 ssize_t md_inode_watch_read(struct md_inode_store *s, int fd, void *data, size_t capacity,
         int (*deliver)(void *, const void *, size_t), void *context) {
-    struct instance *i;
-    int r = pump(s,fd,&i);
+    struct instance *i=find(s,fd);
+    int r=pump(s,&i);
     if (r) return r;
     return i ? md_watch_queue_read(i->queue, fd, data, capacity, deliver, context) : -EINVAL;
 }
 ssize_t md_inode_watch_reserve(struct md_inode_store *s, int fd, void *data, size_t capacity) {
-    struct instance *i;
-    int r = pump(s,fd,&i);
+    struct instance *i=find(s,fd);
+    if (!i) return 0;
+    int r=pump(s,&i);
     if (r) return r;
     return i ? md_watch_queue_reserve(i->queue, fd, data, capacity) : -EINVAL;
 }

@@ -39,7 +39,11 @@ unsigned md_fs_buffer_open_selectors(struct md_fs_buffer_open *);
 /* A successful watch/directory read retains its request through copy
  * acknowledgement. Only directory reads retain their exact OFD turn;
  * no filesystem or file-table turn is held across copying. */
-int md_fs_buffer_ack_pending(const struct md_fs_buffer_request *);
+enum md_fs_receipt { MD_FS_NO_RECEIPT, MD_FS_COPYING, MD_FS_SETTLING, MD_FS_SETTLED };
+enum md_fs_receipt md_fs_buffer_receipt(const struct md_fs_buffer_request *);
+static inline int md_fs_buffer_ack_pending(const struct md_fs_buffer_request *r) {
+    return md_fs_buffer_receipt(r)==MD_FS_COPYING;
+}
 int md_fs_buffer_ack(struct md_fs_buffer_request *, int copied);
 /* Captured context and table turn survive the task-local, export-only send.
  * The install function returns an ADDFD_SEND result, not a generic FD number. */

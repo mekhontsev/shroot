@@ -2,6 +2,7 @@
 #include "svc_machine.h"
 #include "cooperative_channel.h"
 #include "signal_protocol.h"
+#include "task_birth.h"
 #include "mapping_reader.h"
 #include <elf.h>
 #include <errno.h>
@@ -125,26 +126,24 @@ static int retry(struct md_svc_registry *r,struct md_svc_machine_thread *s,pid_t
     if (!error) {
         s->retry_svc=registers->pc;
         s->retry_number=registers->regs[8];
+        s->group_restart_alias=0;
     }
     return error;
 }
+enum recovery_stop { FRAME_DRAIN, TASK_INTERRUPT, SIGNAL_DELIVERY };
 static int recover(struct md_svc_registry *r,struct md_svc_machine_thread *s,pid_t pid,
-        struct user_pt_regs *registers,int interrupted) {
-    struct md_svc_site *site=md_svc_registry_direct_at(r,pid,registers->pc,registers->sp);
-    if (!site) return 0;
-    if (registers->pc==site->kernel_alias) {
-        registers->pc+=4;
-        return md_svc_machine_return(r,s,pid,registers);
-    } else if (registers->pc==site->kernel_alias+4) {
+        const struct md_svc_site *site,struct user_pt_regs *registers,enum recovery_stop stop) {
+    int result=0;
+    if (registers->pc==site->kernel_alias) result=MD_SVC_NATIVE_RESTART;
+    else if (registers->pc==site->kernel_alias+4) {
         registers->pc=site->direct.svc+4;
-        s->draining=0;
-        return 1;
-    }
-    int result=interrupted ? md_svc_direct_native_recover(&site->direct,&r->native,
-        registers,memory,(void *)(intptr_t)pid) : 0;
+        result=1;
+    } else if (stop!=FRAME_DRAIN)
+        result=md_svc_direct_native_recover(&site->direct,&r->native,registers,memory,(void *)(intptr_t)pid);
     if (result==MD_SVC_NATIVE_RESTART) {
-        /* EVENT_STOP follows the kernel's restart decision: unlike a signal
-         * delivery stop, it no longer needs the native gate's original PC. */
+        /* At signal delivery the kernel still compares the interrupted PC.
+         * Draining or observing a completed interrupt can expose the retry. */
+        if (stop==SIGNAL_DELIVERY) return result;
         registers->pc=site->direct.svc;
         result=1;
     }
@@ -182,7 +181,7 @@ int md_svc_machine_drain(md_svc_trace_fn trace,struct md_svc_registry *r,struct 
         } else if (!adapter) s->draining=1;
         return 0;
     }
-    int result=recover(r,s,pid,&registers,0);
+    int result=recover(r,s,pid,site,&registers,FRAME_DRAIN);
     if (result==2) s->draining=1;
     if (result==1) return regs(trace,pid,PTRACE_SETREGSET,&registers);
     return result<0 ? result : 0;
@@ -201,62 +200,61 @@ int md_svc_machine_flush(md_svc_trace_fn trace,struct md_svc_registry *r,struct 
         if (trace(PTRACE_GETSIGINFO,pid,NULL,&info)<0) return -errno;
         interrupted=info.si_signo==SIGTRAP && info.si_code==(SIGTRAP|(PTRACE_EVENT_STOP<<8));
     }
-    int recovery=recover(r,s,pid,&registers,interrupted);
+    const struct md_svc_site *site=md_svc_registry_direct_at(r,pid,registers.pc,registers.sp);
+    int recovery=site ? recover(r,s,pid,site,&registers,interrupted ? TASK_INTERRUPT : FRAME_DRAIN) : 0;
     if (recovery<0) return recovery;
     if (recovery==1 && (error=regs(trace,pid,PTRACE_SETREGSET,&registers))) return error;
     if (!recovery) s->draining=0;
     return recovery==2;
 }
+/* EVENT_WAIT: let the kernel decide restart or EINTR at the actual SVC,
+ * then translate the saved PC before the first handler instruction. */
+static int signal_commit_begin(md_svc_trace_fn trace,struct md_svc_machine_thread *s,pid_t pid,
+        uintptr_t alias,uintptr_t svc,uintptr_t sp) {
+    if (trace(PTRACE_INTERRUPT,pid,NULL,NULL)<0) return -errno;
+    s->signal_alias=alias; s->signal_svc=svc; s->signal_sp=sp;
+    return 0;
+}
 int md_svc_machine_signal(struct md_svc_registry *r,struct md_svc_machine_thread *s,pid_t pid,
         struct md_signal_delivery *queue,struct md_task_signal_stop *stop,int *deliver) {
     md_svc_trace_fn trace=stop->trace;
     int error=md_task_signal_info(pid,stop);
-    if (error) return error==-EINVAL ? 0 : error;
+    if (error) return error==-EINVAL ? MD_SVC_SIGNAL_UNOWNED : error;
     siginfo_t info=stop->info;
     int signal=info.si_signo;
-    if (signal<=0 || signal>=NSIG) return 0;
-    if (signal==SIGSTOP || signal==SIGKILL || md_signal_synchronous(&info))
-        return 0;
+    if (signal<=0 || signal>=NSIG || signal==SIGKILL || md_signal_synchronous(&info))
+        return MD_SVC_SIGNAL_UNOWNED;
     error=md_task_signal_registers(pid,stop);
     if (error) return error;
     struct user_pt_regs registers=stop->regs;
     struct md_svc_site *site=md_svc_registry_direct_at(r,pid,registers.pc,registers.sp);
-    if (site) {
-        int native=md_svc_direct_native_recover(&site->direct,&r->native,&registers,memory,(void *)(intptr_t)pid);
-        if (native<0) return native;
-        if (native) {
-            if (native==MD_SVC_NATIVE_RESTART) {
-                /* Keep the kernel's restart PC until do_signal has applied
-                 * SA_RESTART, but construct the handler on the guest stack. */
-                if (trace(PTRACE_INTERRUPT,pid,NULL,NULL)<0) return -errno;
-                s->signal_alias=r->native.call; s->signal_svc=site->direct.svc;
-                s->signal_sp=registers.sp;
-            } else if (registers.pc==site->direct.svc && (error=retry(r,s,pid,&registers))) return error;
-            error=regs(trace,pid,PTRACE_SETREGSET,&registers);
-            if (error) return error;
-            *deliver=signal; return 1;
+    if (!site) return MD_SVC_SIGNAL_UNOWNED;
+    int recovery=recover(r,s,pid,site,&registers,SIGNAL_DELIVERY);
+    if (recovery==MD_SVC_NATIVE_RESTART) {
+        error=signal_commit_begin(trace,s,pid,registers.pc,site->direct.svc,registers.sp);
+        if (error) return error;
+        if (registers.pc==site->kernel_alias) {
+            *deliver=signal; return MD_SVC_SIGNAL_DELIVER;
         }
+        recovery=1;
     }
-    if (site && registers.pc==site->kernel_alias) {
-        /* EVENT_WAIT: do_signal must compare its original restart PC before
-         * we translate it. INTERRUPT stops after that decision and signal-frame
-         * construction, before any handler instruction. Only interrupted native
-         * aliases need this boundary, not ordinary syscalls or accelerated calls. */
-        if (trace(PTRACE_INTERRUPT,pid,NULL,NULL)<0) return -errno;
-        s->signal_alias=site->kernel_alias; s->signal_svc=site->direct.svc;
-        s->signal_sp=registers.sp;
-        *deliver=signal; return 1;
-    }
-    int recovery=recover(r,s,pid,&registers,0);
     if (recovery<0) return recovery;
     if (recovery==2) {
-        error=md_signal_delivery_retain(queue,pid,&info);
+        /* Even an untraced group stop may acquire a debugger later. Finish
+         * the owned frame before publishing its registers or native stop. */
+        error=signal==SIGSTOP ? md_signal_delivery_defer_stop(queue,&info)
+            : md_signal_delivery_retain(queue,pid,&info);
         if (error<0) return error;
-        *deliver=error; return 1;
+        s->draining=1;
+        *deliver=error; return MD_SVC_SIGNAL_RETAINED;
     }
-    if (recovery==1 && (error=regs(trace,pid,PTRACE_SETREGSET,&registers))) return error;
-    if (recovery) { *deliver=signal; return 1; }
-    return 0;
+    if (recovery==1) {
+        error=regs(trace,pid,PTRACE_SETREGSET,&registers);
+        if (error) return error;
+        stop->has_regs=0;
+        *deliver=signal; return MD_SVC_SIGNAL_DELIVER;
+    }
+    return MD_SVC_SIGNAL_UNOWNED;
 }
 int md_svc_machine_seccomp(struct md_svc_registry *r,pid_t pid,struct md_task_signal_stop *stop) {
     md_svc_trace_fn trace=stop->trace;
@@ -279,7 +277,8 @@ int md_svc_machine_seccomp(struct md_svc_registry *r,pid_t pid,struct md_task_si
 int md_svc_machine_signal_committed(md_svc_trace_fn trace,struct md_svc_registry *r,struct md_svc_machine_thread *s,
         pid_t pid,int status) {
     if (!s->signal_alias || !WIFSTOPPED(status)
-            || (unsigned)status>>16!=PTRACE_EVENT_STOP || WSTOPSIG(status)!=SIGTRAP) return 0;
+            || (unsigned)status>>16!=PTRACE_EVENT_STOP
+            || (WSTOPSIG(status)!=SIGTRAP && !md_task_group_signal(WSTOPSIG(status)))) return 0;
     struct user_pt_regs current;
     int error=regs(trace,pid,PTRACE_GETREGSET,&current);
     if (error) return error;
@@ -301,10 +300,28 @@ int md_svc_machine_signal_committed(md_svc_trace_fn trace,struct md_svc_registry
         &continuation.pc,sizeof(continuation.pc));
     else error=regs(trace,pid,PTRACE_SETREGSET,&continuation);
     if (!error) {
+        if (restarting && md_task_group_signal(WSTOPSIG(status)) && !frame)
+            s->group_restart_alias=s->signal_alias;
         s->signal_alias=s->signal_svc=s->signal_sp=0;
         s->draining=0;
     }
     return error;
+}
+int md_svc_machine_group_signal(struct md_svc_machine_thread *s,pid_t pid,struct md_task_signal_stop *stop) {
+    int error=md_task_signal_registers(pid,stop);
+    if (error) return error;
+    if (stop->regs.pc==s->retry_svc) {
+        /* get_signal can select a handler after LISTEN without returning to
+         * userspace. ARM64 compares the actual interrupted SVC address when
+         * deciding whether the handler should observe a restart or EINTR. */
+        error=signal_commit_begin(stop->trace,s,pid,s->group_restart_alias,s->retry_svc,stop->regs.sp);
+        if (error) return error;
+        stop->regs.pc=s->group_restart_alias;
+        error=regs(stop->trace,pid,PTRACE_SETREGSET,&stop->regs);
+        if (error) { stop->has_regs=0; return error; }
+    }
+    s->group_restart_alias=0;
+    return 0;
 }
 int md_svc_machine_return(struct md_svc_registry *r,struct md_svc_machine_thread *s,
         pid_t pid,struct user_pt_regs *registers) {
@@ -377,6 +394,6 @@ int md_svc_machine_retry(md_svc_trace_fn trace,struct md_svc_machine_thread *s,p
             .instruction_pointer=info.instruction_pointer};
         memcpy(observed->args,info.entry.args,sizeof(observed->args));
     }
-    s->retry_svc=0;
+    s->retry_svc=s->group_restart_alias=0;
     return original;
 }

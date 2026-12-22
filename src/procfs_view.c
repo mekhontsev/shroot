@@ -227,32 +227,9 @@ int md_procfs_guest_path(const struct md_view_mount *mount,int fd,char *out,size
     }
     return length<0 || (size_t)length>=size ? -ERANGE : 0;
 }
-static int inspect(struct md_filesystem *fs,pid_t native,int native_policy) {
-    if (!fs->actor || !fs->store->identity) return 0;
-    if (native==fs->actor->tid || native==fs->actor->tgid) return 1;
-    struct md_task_credentials task;
-    int r=md_task_registry_credentials(fs->tasks,native,&task);
-    if (r) return r==-ESRCH ? !native_policy : r;
-    const struct md_identity target=task.identity;
-    const struct md_identity *from=fs->store->identity;
-    int same=task.group==fs->actor->tgid;
-    int privileged=md_identity_capable_in(from,target.user_namespace,CAP_SYS_PTRACE);
-    int allowed=same || md_process_may_inspect(from,&target,1,task.access);
-    md_task_credentials_release(&task);
-    if (!native_policy || !allowed || same || privileged || task.retired) return allowed;
-    /* proc io performs READ_FSCREDS at read time, including dumpability and
-     * LSM checks, even for zombies whose namespace links are already gone. */
-    char path[64],byte;
-    snprintf(path,sizeof(path),"/proc/%d/io",native);
-    int fd=open(path,O_RDONLY|O_CLOEXEC);
-    int error=fd<0 ? errno : 0;
-    if (fd>=0) { if (read(fd,&byte,1)<0) error=errno; close(fd); }
-    return !error ? 1 : error==EACCES || error==EPERM || error==ENOENT || error==ESRCH ? 0 : -error;
-}
-static int permitted(struct md_filesystem *fs,const struct md_procfs_policy *p,pid_t native,unsigned minimum) {
-    if (!p || !p->hidepid || (p->hidepid!=4 && (p->hidepid<minimum
-            || (fs->store->identity && p->gid!=UINT32_MAX && md_identity_in_group(fs->store->identity,p->gid))))) return 1;
-    return inspect(fs,native,1);
+static struct md_procfs_reader reader(struct md_filesystem *fs) {
+    return fs->actor ? (struct md_procfs_reader){fs->tasks,fs->store->identity,fs->actor->tid,fs->actor->tgid}
+        : (struct md_procfs_reader){0};
 }
 int md_procfs_check(struct md_filesystem *fs,const struct md_view_mount *mount,const char *path,unsigned minimum) {
     const struct md_procfs_policy *p=policy(mount);
@@ -260,8 +237,7 @@ int md_procfs_check(struct md_filesystem *fs,const struct md_view_mount *mount,c
     const char *end;
     pid_t native=md_proc_pid(path+6,&end);
     if (!native) return 0;
-    int r=permitted(fs,p,native,minimum);
-    return r<0 ? r : r ? 0 : p->hidepid==1 ? -EPERM : -ENOENT;
+    return md_procfs_check_pid(reader(fs),p,native,minimum);
 }
 /* Returns a native TGID for a task directory, -1 for the proc root, else zero. */
 static pid_t directory(const char *path) {
@@ -288,7 +264,7 @@ static int memory_access(struct md_filesystem *fs,const char *path,const char *l
             || !strcmp(leaf,"auxv") || !strcmp(leaf,"mem");
     if (!protected) return 0;
     struct md_proc_path ref=md_proc_path_for(path,0,0);
-    int allowed=inspect(fs,ref.process,0);
+    int allowed=md_procfs_inspect_task(reader(fs),ref.process,0);
     return allowed<0 ? allowed : allowed ? 0 : -EACCES;
 }
 int md_procfs_content_access(struct md_filesystem *fs,const char *path) {
@@ -599,8 +575,8 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
         snprintf(mapped,sizeof(mapped),"%d",native); name=mapped;
     }
     if (selected_pid && p && p->hidepid==4) {
-        int allowed=permitted(fs,p,selected_pid,1);
-        if (allowed<=0) return allowed ? allowed : -ENOENT;
+        r=md_procfs_check_pid(reader(fs),p,selected_pid,1);
+        if (r) return r;
     }
     struct md_inode_boundary *boundary=fs->store->boundary;
     if (boundary && boundary->path && control(path,name,suffix)) {
@@ -697,7 +673,7 @@ int md_procfs_step(struct md_filesystem *fs,struct md_mount_namespace *view,stru
     return next;
 }
 ssize_t md_procfs_readlink(struct md_filesystem *fs,const struct md_view_mount *mount,
-        int fd,void *data,size_t capacity) {
+        int fd,void *data,size_t capacity,enum md_proc_link_use use) {
     char path[PATH_MAX], value[64];
     int r=md_procfs_path(mount,fd,NULL,path,sizeof(path),NULL);
     if (r) return r;
@@ -710,11 +686,12 @@ ssize_t md_procfs_readlink(struct md_filesystem *fs,const struct md_view_mount *
         struct md_proc_path ref=md_proc_path_for(path,0,0);
         enum md_proc_kind kind=md_proc_target_kind(&ref);
         struct md_inode_boundary *boundary=fs->store->boundary;
-        if (md_proc_magic_link(kind) && boundary && boundary->path) {
-            if (kind==MD_PROC_FD && boundary->proc_link_mount) {
+        if (md_proc_magic_link(kind)) {
+            if (kind==MD_PROC_FD && use==MD_PROC_LINK_TEXT) {
                 ssize_t n=md_fs_native_pinned_link(fs,&ref,fd,data,capacity);
                 if (n!=MD_FS_HOST_PATH) return n;
             }
+            if (!boundary || !boundary->path) return MD_FS_HOST_PATH;
             /* The link inode retains this mount for stat/open(NO_FOLLOW).
              * Only its target text needs the caller's virtual FD/namespace. */
             size_t length=strlen(path)+1;
@@ -815,8 +792,12 @@ ssize_t md_procfs_getdents(struct md_filesystem *fs,const struct md_view_mount *
                     snprintf(mapped,sizeof(mapped),"%d",number); name=mapped;
                 }
             }
-            int allowed=net.directory==NET_LINKS ? network_link_visible(&links,name)
-                : native && number ? permitted(fs,p,native,2) : 1;
+            int allowed=net.directory==NET_LINKS ? network_link_visible(&links,name) : 1;
+            if (net.directory!=NET_LINKS && native && number && p && p->hidepid>=2) {
+                int access=md_procfs_check_pid(reader(fs),p,native,2);
+                if (access && access!=-ENOENT) return access;
+                allowed=!access;
+            }
             if (allowed<0) return allowed;
             if (allowed && (!native || number) && !(group==-1 && omitted(mount,p,name,number))) {
                 ino_t inode=group==-1 && !native ? catalogue_inode(name) : 0;

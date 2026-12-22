@@ -7,10 +7,12 @@ struct md_entry_native;
 extern const unsigned long trace_options;
 extern struct md_task_checkpoints checkpoints;
 
+int task_checkpoint_restricted(const struct thread *t);
 int checkpoint_restricted(pid_t pid);
 int trace_continues(int request);
 long native_trace(int request,pid_t pid,void *address,void *data);
 int tracee_request(struct thread *t, int request, void *address, void *data, const char *operation);
+int tracee_stop_displaced(struct thread *t);
 int tracee_stop_error(struct thread *,int error,const char *operation);
 static inline int tracee_stop_valid(struct thread *t,int result,const char *operation) {
     return result>=0 || tracee_stop_error(t,-result,operation);

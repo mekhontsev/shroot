@@ -98,8 +98,17 @@ either order. An early stop reserves a TID for wait collection, not a guest
 identity, address space or descriptor table. The parent identifies the child
 as a private helper or publishes its inherited guest resources. Neither a
 group stop nor a subsequent `SIGCONT` permits execution before that handoff.
+If group exit overtakes a clone return, its pending child reservation stays
+with the terminal handler. A displaced vfork completion cannot report the
+exit status as a child PID, even if the numeric values coincide.
 A task already in `PTRACE_LISTEN` is quiescent; a barrier must not wait for
 another stop or resume it on release.
+
+A private helper can exit before the supervisor handles the parent's return
+from `clone`. The terminal wait immediately removes the helper from event,
+notification and memory lookup. Its former TID remains only for checking the
+clone result. The request keeps the stack, buffer and result until both sides
+finish or the parent detaches and the helper has been reaped.
 
 On nonleader exec, the leader PID survives but its former task does not.
 The supervisor retires that task's pending operations against their original

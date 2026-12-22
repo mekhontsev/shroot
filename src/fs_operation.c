@@ -44,6 +44,11 @@ int md_fs_request_validate(const struct md_fs_request *q) {
     if (!q) return -EINVAL;
     if (q->operation==MD_FS_UNLINK && (q->flags&~AT_REMOVEDIR)) return -EINVAL;
     unsigned descriptors=0;
+    if (q->watch_stat) {
+        if (!md_fs_watch_observes(q->operation) || q->directory[0]!=-1 || q->origin[0]
+                || q->object[0] || q->capture[0].path) return -EINVAL;
+        descriptors=1;
+    }
     for (unsigned i=0;i<2;++i) {
         if (q->capture[i].path) {
             struct md_proc_path proc=md_proc_path_for(q->capture[i].path,0,0);
@@ -265,6 +270,7 @@ int md_fs_request_validate(const struct md_fs_request *q) {
     if (q->operation >= MD_FS_WATCH_CREATE && q->operation <= MD_FS_WATCH_READ) {
         unsigned expected = q->operation == MD_FS_WATCH_CREATE ? 0 : q->operation == MD_FS_WATCH_ADD ? 3 : 1;
         if (descriptors != expected || *a || *b || q->mode) return -EINVAL;
+        if (q->operation==MD_FS_WATCH_BYTES) return q->flags&~MD_FS_WATCH_PROBE ? -EINVAL : 0;
         if (q->flags && q->operation != MD_FS_WATCH_CREATE && q->operation != MD_FS_WATCH_ADD
                 && q->operation != MD_FS_WATCH_REMOVE) return -EINVAL;
         return 0;

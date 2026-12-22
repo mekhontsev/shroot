@@ -51,7 +51,7 @@ long md_descriptor_duplicate(long nr, const unsigned long *a) {
             /* The source description and its origin are now independent of
              * both tables. Delivery owns its own ordered destination turn. */
             result=md_fd_control(MD_FD_DUPLICATE_END,0,0,0);
-            if (!result) result=md_adapter_receive_fd(buffer,O_CLOEXEC,MD_FS_BUFFER_RIGHTS_BEGIN);
+            if (!result) result=md_adapter_receive_fd(buffer,O_CLOEXEC);
             md_adapter_buffer_release();
             return result;
         }
@@ -67,27 +67,24 @@ long md_descriptor_duplicate(long nr, const unsigned long *a) {
     if (buffer) md_adapter_buffer_release();
     return result<0 ? result : released<0 ? released : result;
 }
-static long pair_identity(const struct md_pair_receipt *shared) {
-    /* A task-local query is cheaper unless each call needs a checkpoint.
-     * Request local cookies only if capture failed before registration. */
-    if (shared->capture_cookies) {
-        long result=md_fd_control(MD_FD_PAIR_IDENTITY,0,0,0);
+static long pair_identity(const int ends[2],const struct md_pair_receipt *shared) {
+    /* Capture by number only while the caller owns both slots. If capture
+     * is unavailable, no registration has started and local queries suffice. */
+    if (!shared || shared->capture_cookies) {
+        long result=md_fd_control(MD_FD_PAIR_IDENTITY,MD_PAIR_CAPTURE,ends[0],ends[1]);
         if (result!=MD_PAIR_NEED_COOKIES) return result;
     }
     uint64_t cookies[2];
     for (unsigned i=0;i<2;++i) {
         unsigned length=sizeof(cookies[i]);
-        long result=RAW5(getsockopt,shared->ends[i],SOL_SOCKET,SO_COOKIE,&cookies[i],&length);
+        long result=RAW5(getsockopt,ends[i],SOL_SOCKET,SO_COOKIE,&cookies[i],&length);
         if (result<0) return result;
         if (length!=sizeof(cookies[i]) || !cookies[i]) return -EPROTO;
     }
-    return md_fd_control(MD_FD_PAIR_IDENTITY,0,cookies[0],cookies[1]);
+    return md_fd_control(MD_FD_PAIR_IDENTITY,MD_PAIR_COOKIES,cookies[0],cookies[1]);
 }
-long md_pair_create(long nr,const unsigned long *a,struct md_pair_result *pair) {
+static long pair_create(long nr,const unsigned long *a,int ends[2],struct md_pair_receipt *shared,int identify) {
     int *output=(int *)a[nr==SYS_pipe2 ? 0 : 3];
-    struct md_pair_receipt *shared=pair->receipt;
-    int *ends=shared ? shared->ends : pair->ends;
-    ends[0]=ends[1]=-1;
     struct md_entry_native local={0};
     struct md_entry_native *create=shared ? &shared->create : &local;
     create->number=nr;
@@ -99,45 +96,41 @@ long md_pair_create(long nr,const unsigned long *a,struct md_pair_result *pair) 
     }
     long result=md_guest_native_record(create);
     if (result<0) {
-        /* socketpair can put reserved numbers before creation fails. They
-         * are output, not installed FDs. Preserve the kernel's write and
-         * its earlier copy fault without acquiring rollback custody. */
+        /* Reserved numbers can be visible even on failure. They are never
+         * installed descriptors and give us no authority to close them. */
         if (ends[0]>=0) {
-            long copied=md_write_memory(output,ends,ends[1]>=0 ? sizeof(pair->ends) : sizeof(int));
+            long copied=md_write_memory(output,ends,ends[1]>=0 ? 2*sizeof(int) : sizeof(int));
             if (copied<0) result=copied;
         }
-        pair->ends[0]=pair->ends[1]=-1;
+        ends[0]=ends[1]=-1;
         return result;
     }
-    if (!shared) return md_write_memory(output,ends,sizeof(pair->ends));
-    memcpy(pair->ends,ends,sizeof(pair->ends));
-    if (pair->identify) {
-        result=pair_identity(shared);
-        if (result<0) return result;
-    }
-    return md_pair_store(output,ends,&shared->delivered);
+    if (!shared) result=md_write_memory(output,ends,2*sizeof(int));
+    if (!result && identify) result=pair_identity(ends,shared);
+    if (!result && shared) result=md_pair_store(output,ends,&shared->delivered);
+    return result;
 }
-void md_pair_cancel(struct md_pair_result *pair) {
-    /* close is itself ordered. Only a sole owner can use its authenticated
-     * kernel result after releasing the creation turn. */
-    if (!pair->receipt && pair->ends[0]>=0) {
-        RAW1(close,pair->ends[0]); RAW1(close,pair->ends[1]);
-        pair->ends[0]=pair->ends[1]=-1;
-    }
-}
-long md_descriptor_pair(long nr,const unsigned long *a,struct md_pair_result *pair) {
-    pair->ends[0]=pair->ends[1]=-1;
-    long result=md_fd_pair_begin(&pair->receipt);
+long md_descriptor_pair(long nr,const unsigned long *a,enum md_pair_mode mode) {
+    struct md_pair_receipt *shared=NULL;
+    long result=mode==MD_PAIR_PEER_ONLY ? 0 : md_fd_pair_begin(&shared);
     if (result<0) return result;
+    int local[2]={-1,-1};
+    int *ends=shared ? shared->ends : local;
     if (result) result=md_fd_filter_prepare_all((unsigned)result);
-    if (!result) result=md_pair_create(nr,a,pair);
-    if (result<0 && pair->receipt && pair->ends[0]>=0) {
+    if (!result) result=pair_create(nr,a,ends,shared,mode!=MD_PAIR_ORIGINS);
+    if (result<0 && shared && ends[0]>=0) {
         long rollback=md_fd_control(MD_FD_PAIR_ABORT,0,0,0);
         return rollback<0 ? rollback : result;
     }
-    long published=md_fd_control(MD_FD_PAIR_END,0,result<0 ? -1 : pair->ends[0],result<0 ? -1 : pair->ends[1]);
-    if (!result) result=published;
-    if (result<0) md_pair_cancel(pair);
+    if (mode!=MD_PAIR_PEER_ONLY) {
+        long published=md_fd_control(MD_FD_PAIR_END,0,result<0 ? -1 : ends[0],result<0 ? -1 : ends[1]);
+        if (!result) result=published;
+    }
+    /* A shared receipt belongs to the supervisor after END. A private
+     * table has no other task that can reuse either installed slot. */
+    if (result<0 && local[0]>=0) {
+        RAW1(close,local[0]); RAW1(close,local[1]);
+    }
     return result;
 }
 long md_descriptor_metadata(const struct md_fs *fs,int fd, long nr, const unsigned long *a) {

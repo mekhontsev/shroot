@@ -620,7 +620,9 @@ static void execute(struct operation *op,
     struct md_fs_output output = {.data = data, .capacity = capacity,
         .directory_position=op->request.operation==MD_FS_GETDENTS ? &op->position : NULL,
         .origin=op->request.operation==MD_FS_OPEN ? &op->output_origin : NULL,
-        .slot_origin=op->request.operation==MD_FS_OPEN,
+        /* An unowned atomic reply cannot install a projected-status selector.
+         * Keep its ordinary pin unless this operation can hand off custody. */
+        .slot_origin=op->request.operation==MD_FS_OPEN && (op->owned_open || op->native_plan),
         .native_open_plan=op->native_plan,
         .caller_open=op->owned_open==OPEN_CHECKPOINT && md_fs_worker_caller_open(op->owner->worker,&op->request),
         .birth=op->native_plan && op->owner->retire ? &op->birth : NULL,
@@ -988,7 +990,7 @@ static int native_descriptor(struct operation *op) {
     /* A projected description still owns a native offset and mutable flags.
      * Only the status query and installation in another slot require its
      * selector. A reusable view must not authorize a later raw F_GETFL. */
-    if (md_fs_anchor_status_flags(native.origin)) {
+    if (md_fs_anchor_status_difference(native.origin)) {
         int nr=op->notification.data.nr;
         if ((nr==SYS_fcntl && command==F_GETFL) || md_descriptor_duplicate_call(nr,command)) return 0;
         native.kind=0;

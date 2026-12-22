@@ -1558,6 +1558,67 @@ static void channel_captures(void) {
     assert(md_test_open_fds()==before);
     puts("PASS channel captures: independent owners, reverse/duplicate delivery, wrong peer/count/channel, cancellation, late tokens and exact EOF without allocation");
 }
+static void cold_scalar_custody(struct md_fs_anchor *anchor) {
+    unsigned before=md_test_open_fds();
+    int data[2]; assert(!pipe2(data,O_CLOEXEC|O_NONBLOCK));
+    struct md_fd_origins *files=md_fd_origins_new(); assert(files);
+    for (int step=0;step<6;++step) {
+        int flags=step==1 ? FD_CLOEXEC : 0;
+        struct md_fd_origins *peer=step==5 ? md_fd_origins_fork(files,1) : NULL;
+        assert(step!=5 || peer==files);
+        _Alignas(struct md_fd_receipt) unsigned char storage[offsetof(struct md_fd_receipt,control)+MD_CMSG_SPACE(sizeof(int))];
+        struct md_fd_receipt *receipt=(void *)storage;
+        assert(!md_fd_receipt_reset(receipt,1));
+        struct md_fd_return r={0};
+        assert(!md_fd_return_begin(&r,files,data[1],md_fs_anchor_object(anchor),flags,receipt,NULL));
+        assert(md_fd_return_progress(&r,NULL)==MD_FD_RETURN_ADMIT);
+        uint64_t name;
+        assert(!md_fd_return_mailbox(&r,&name));
+        assert(md_fd_return_slot_available(&r));
+        if (peer) {
+            /* The opener can die before closing an auxiliary socket. No
+             * ephemeral mailbox receiver may start in a surviving table. */
+            assert(!name);
+            struct md_fd_order turn={0};
+            struct md_fd_origin_update update={0};
+            assert(!md_fd_return_take_slot(&r,&turn,&update));
+            md_fd_origins_release(peer);
+            md_fd_origins_finish(&update,-ECANCELED);
+            assert(!md_fd_order_complete(&turn)); continue;
+        }
+        uint64_t cookie=0;
+        int limited=0,receiver=md_fd_inbox_receiver(name,&cookie,&limited);
+        assert(receiver>=0 && !limited);
+        if (step>=3) {
+            long error=step==3 ? md_fd_return_offer(&r,getpid()+1,cookie)
+                : md_fd_return_offer(&r,getpid(),cookie^UINT64_C(0x8000000000000000));
+            assert(error==(step==3 ? -EACCES : -ESTALE));
+            char byte;
+            assert(recv(receiver,&byte,1,MSG_DONTWAIT)==0);
+            assert(!md_fd_return_slot_available(&r) && !md_fd_return_cancel(&r));
+            assert(!close(receiver)); continue;
+        }
+        assert(!md_fd_return_offer(&r,getpid(),cookie));
+        assert(md_fd_return_offer(&r,getpid(),cookie)<0);
+        if (!step) {
+            assert(!md_fd_return_cancel(&r) && !close(receiver));
+            expect(files,receiver,NULL,0); continue;
+        }
+        int fd=md_fd_inbox_collect(receiver,receipt,flags);
+        assert(fd>=0 && fcntl(fd,F_GETFD)==flags);
+        assert(!md_fd_return_slot_available(&r));
+        struct md_fd_order turn={0};
+        struct md_fd_origin_update update={0};
+        assert(md_fd_return_take_slot(&r,&turn,&update)<0 && !turn.table);
+        if (step==1) assert(!md_fd_return_cancel(&r));
+        else assert(md_fd_return_finish(&r,-EMFILE,0)==fd);
+        expect(files,fd,anchor,(unsigned)flags);
+        char byte; assert(write(fd,"a",1)==1 && read(data[0],&byte,1)==1 && byte=='a');
+        assert(!close(fd) && !md_fd_origins_retire_slot(files,fd,NULL));
+    }
+    md_fd_origins_release(files);
+    assert(!close(data[0]) && !close(data[1]) && md_test_open_fds()==before);
+}
 static void single_right_custody(void) {
     unsigned before=md_test_open_fds();
     int pair[2]; assert(!pipe2(pair,O_NONBLOCK|O_CLOEXEC));
@@ -2527,6 +2588,7 @@ void test_fd_origins(void) {
     assert(first && second);
     struct md_fs_anchor *a=capture(first,open("/",O_PATH|O_CLOEXEC));
     struct md_fs_anchor *b=capture(second,open("/",O_PATH|O_CLOEXEC));
+    cold_scalar_custody(a);
     native_continuity(first);
     native_io_proofs(first,a);
     native_anonymous_io();

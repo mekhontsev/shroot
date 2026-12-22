@@ -11,6 +11,7 @@ struct md_pair_receipt {
     int capture_cookies;
 };
 enum { MD_PAIR_NEED_COOKIES=1 };
+enum { MD_PAIR_COOKIES, MD_PAIR_CAPTURE };
 long md_pair_store(int *output,const int ends[2],atomic_uint *delivered);
 extern char md_pair_stored[];
 #endif

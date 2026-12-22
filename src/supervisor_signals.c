@@ -338,6 +338,10 @@ static void signal_deliver(struct thread *t,int sig,int restored,struct md_task_
         if (error==-ESRCH) { t->resume_lost=1; return; }
         CHECK(!error);
     }
+    if (sig && t->machine.group_restart_alias) {
+        int error=md_svc_machine_group_signal(&t->machine,pid,stop);
+        if (!tracee_stop_valid(t,error,"group-signal-restart")) return;
+    }
     if (signal_control_delivery(t,sig,stop)) return;
     resume(pid,sig);
 }

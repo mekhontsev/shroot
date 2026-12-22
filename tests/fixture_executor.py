@@ -1,11 +1,18 @@
 """Select a fixture transport without changing identity or test semantics."""
 import argparse
+from contextlib import contextmanager
+import json
 import os
 import shlex
 from host_integration import adapter
 
 MAX_DEADLINE_SECONDS = 7200
 FILTER_OBSERVER = 'libshroot_guest_capabilities.so'
+
+
+def fixture_records(output, prefix):
+    """Parse only complete receipt lines, not prefixes embedded in diagnostics."""
+    return [json.loads(line[len(prefix):]) for line in output.splitlines() if line.startswith(prefix)]
 
 
 def filter_observer_prefix(executor, name=FILTER_OBSERVER):
@@ -74,6 +81,33 @@ def guest_tool(prefix, name, *arguments):
     return [*prefix, '--', '/bin/sh', '-ec',
             'PATH=${PATH:+$PATH:}/nix/var/nix/profiles/system/sw/bin; exec "$@"',
             'fixture', name, *arguments]
+
+
+@contextmanager
+def guest_directories(command, prefix, path, *others, mode=None, recursive=False, report=None):
+    """Release only paths whose creation this fixture observed, under the same identity."""
+    create = ['mkdir'] if mode is None else ['mkdir', '-m', format(mode, 'o')]
+    remove = ['rm', '-rf'] if recursive else ['rmdir']
+    owned = []
+    primary = None
+    try:
+        for target in (path, *others):
+            command(guest_tool(prefix, *create, '--', target))
+            owned.append(target)
+        yield
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        if owned:
+            try:
+                command(guest_tool(prefix, *remove, '--', *reversed(owned)))
+            except Exception as cleanup:
+                if report is not None:
+                    report.update(passed=False, guestDirectoryFailure=repr(cleanup))
+                if primary is None:
+                    raise
+                primary.add_note(f'Guest directory cleanup: {cleanup}')
 
 
 def check_installed_comparison(parser, executor, profile):

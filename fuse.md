@@ -6,6 +6,7 @@ mounts. Android's real FUSE device and kernel mount permission are not used.
 The selected executor identity, namespace owner, DAC, Landlock and mount policy
 remain authoritative. This adds no persistent store format or APK dependency.
 
+- [External Trees](#external-trees)
 - [Ownership](#ownership)
 - [Protocol and Policy](#protocol-and-policy)
 - [Append and Notifications](#append-and-notifications)

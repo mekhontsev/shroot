@@ -46,6 +46,7 @@ static void transfer(int socket, int fd[4], int receive) {
         struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
         assert(c && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS && c->cmsg_len==CMSG_LEN(4*sizeof(int)));
         memcpy(fd,CMSG_DATA(c),4*sizeof(int));
+        for (unsigned i=0;i<4;++i) assert(fcntl(fd[i],F_GETFD)==FD_CLOEXEC);
     }
 }
 static void finished(pid_t pid) {

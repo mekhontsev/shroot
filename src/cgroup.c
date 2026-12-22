@@ -1159,6 +1159,57 @@ static long control_read(void *ctx,const struct md_control_actor *actor,void *da
     pthread_mutex_unlock(&v->world->lock);
     free(text); return result;
 }
+/* All three phases see the same live membership under the world lock. */
+static struct md_cgroup_member *process_member(struct md_cgroup_member *m,pid_t tgid) {
+    while (m && (!m->tid || m->tgid!=tgid)) m=m->next;
+    return m;
+}
+static struct md_cgroup_member *next_member(struct md_cgroup_member *m,struct md_cgroup_member *last) {
+    return m==last ? NULL : process_member(m->next,m->tgid);
+}
+static int migrate(struct opened *o,struct md_cgroup_member *target) {
+    struct md_cgroup_view *v=o->view;
+    if (o->file==THREADS && resource_domain(target->groups[0])!=resource_domain(o->group))
+        return -EOPNOTSUPP;
+    int process=o->file==PROCS;
+    struct md_cgroup_member *first=NULL,*last=NULL;
+    for (struct md_cgroup_member *m=process ? process_member(v->world->members,target->tgid) : target;
+            m;m=next_member(m,process ? NULL : target)) {
+        struct group *source=*member_group(m,v);
+        int r=attach_allowed(v,source,o->group,&o->opener,o->namespace);
+        if (r) return r;
+        if (source==o->group) continue;
+        if (!first) first=m;
+        last=m;
+    }
+    if (!first) return 0;
+    /* Settle only moving threads before publishing any change. */
+    if (v->kind==UNIFIED && v->world->accounting) {
+        for (struct md_cgroup_member *m=first;m;m=next_member(m,last)) {
+            if (m->groups[0]==o->group) continue;
+            int r=task_sample(m);
+            if (r) return r;
+        }
+    }
+    int changed=0;
+    for (struct md_cgroup_member *m=first;m;m=next_member(m,last)) {
+        struct group **slot=member_group(m,v);
+        if (*slot==o->group) continue;
+        if (v->kind==UNIFIED && m->charged) {
+            pids_uncharge(m);
+            for (struct group *g=o->group;g;g=g->parent) ++g->pids_charged;
+            m->charged=1;
+        }
+        membership_change(v,*slot,o->group,m->stopped);
+        if (v->kind==UNIFIED && (*slot)->effective_freeze!=o->group->effective_freeze) {
+            m->freezing=o->group->effective_freeze;
+            changed=1;
+        }
+        *slot=o->group;
+    }
+    if (changed) freezer_changed(v->world);
+    return 0;
+}
 static long control_write(void *ctx,const struct md_control_actor *actor,const void *data,size_t size,int64_t offset) {
     (void)offset;
     if (!actor || !actor->resources || !actor->identity || size>=4096) return -EINVAL;
@@ -1187,36 +1238,7 @@ static long control_write(void *ctx,const struct md_control_actor *actor,const v
                         || (o->file==PROCS && (visible ? md_pid_identity_number(m->pid_group,visible) : m->tgid)==(pid_t)value))) {
                 target=m; break;
             }
-        if (!target) { r=-ESRCH; break; }
-        if (o->file==THREADS && resource_domain(target->groups[0])!=resource_domain(o->group)) {
-            r=-EOPNOTSUPP; break;
-        }
-        for (struct md_cgroup_member *m=v->world->members;m && !r;m=m->next)
-            if (m==target || (o->file==PROCS && m->tid && m->tgid==target->tgid))
-                r=attach_allowed(v,*member_group(m,v),o->group,&o->opener,o->namespace);
-        if (r) break;
-        if (v->kind==UNIFIED && v->world->accounting)
-            for (struct md_cgroup_member *m=v->world->members;m && !r;m=m->next)
-                if (m==target || (o->file==PROCS && m->tid && m->tgid==target->tgid)) r=task_sample(m);
-        if (r) break;
-        int changed=0;
-        for (struct md_cgroup_member *m=v->world->members;m;m=m->next)
-            if (m==target || (o->file==PROCS && m->tid && m->tgid==target->tgid)) {
-                struct group **slot=member_group(m,v);
-                if (*slot==o->group) continue;
-                if (v->kind==UNIFIED && m->charged) {
-                    pids_uncharge(m);
-                    for (struct group *g=o->group;g;g=g->parent) ++g->pids_charged;
-                    m->charged=1;
-                }
-                if (m->tid) membership_change(v,*slot,o->group,m->stopped);
-                if (v->kind==UNIFIED && (*slot)->effective_freeze!=o->group->effective_freeze) {
-                    m->freezing=o->group->effective_freeze;
-                    changed=1;
-                }
-                *slot=o->group;
-            }
-        if (changed) freezer_changed(v->world);
+        r=target ? migrate(o,target) : -ESRCH;
         break;
     }
     case SUBTREE: r=subtree_write(v,o->group,text); break;

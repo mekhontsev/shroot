@@ -77,6 +77,7 @@ struct md_network_namespace {
     uint64_t inode, next_policy;
     struct md_user_namespace *owner;
     enum md_network_mode mode;
+    unsigned publish_ports; /* Assigned at launch, never inherited by a new network namespace. */
     struct md_network_fabric *fabric;
     struct md_network_namespace *next;
     struct md_network_interface *links;

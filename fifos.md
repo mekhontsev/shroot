@@ -12,8 +12,10 @@ Independent-supervisor transfer uses authenticated typed parcels. Metadata is
 published lazily in an O_TMPFILE carrier with OFD locking and shared generations;
 ordinary pipe IO neither opens that carrier nor acquires its lock. Native peers
 receive ordinary kernel pipe descriptors, not a rewritten payload.
-`test_descriptor_inode.c`, `test_descriptor_metadata.py` and the origin-transfer
-suite check metadata sharing, malformed imports and exact descriptor cleanup.
+`test_descriptor_inode.c`, `test_descriptor_metadata_guest.c` and the
+origin-transfer suite check metadata sharing, malformed imports and exact
+descriptor cleanup. `test_descriptor_metadata.py` runs the C fixture in a
+prepared store, including mapped users and two independent launches.
 
 ## Named Pipes
 

@@ -17,7 +17,6 @@
 #include <limits.h>
 #include <sys/resource.h>
 
-extern long md_guest_buffer_control(unsigned, unsigned long, unsigned long);
 long md_guest_channel_result(unsigned purpose,long result,int capture) {
     int joined=-1;
     if (result==MD_FD_INBOX_REQUIRED) result=md_guest_channel_inbox(purpose,capture ? &joined : NULL);
@@ -58,25 +57,33 @@ static long activate_fd(long fd,unsigned selectors) {
     RAW1(close,fd);
     return error;
 }
-long md_adapter_receive_fd(struct md_fs_buffer_frame *frame, unsigned flags, unsigned begin) {
+static long receive_cold_fd(struct md_fs_buffer_frame *frame,unsigned flags,int *delegate) {
+    if (!frame->inbox.name) { *delegate=1; return 0; }
+    uint64_t cookie=0;
+    int socket=md_fd_inbox_receiver(frame->inbox.name,&cookie,delegate);
+    if (socket<0) return socket;
+    long error=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_READY,cookie,0);
+    if (error) {
+        md_fd_inbox_close(socket);
+        if (error!=MD_FD_INBOX_NEEDS_SLOT) return error;
+        *delegate=1;
+        return -EMFILE;
+    }
+    return md_fd_inbox_collect(socket,(void *)frame->receipt,flags&O_CLOEXEC);
+}
+long md_adapter_receive_fd(struct md_fs_buffer_frame *frame, unsigned flags) {
     struct md_fd_receipt *receipt=(void *)frame->receipt;
     int error=md_fd_receipt_reset(receipt,1);
     if (error) return error;
     frame->receive.token=0; frame->receive.number=-1;
     receipt->vector=(struct iovec){&frame->receive.token,sizeof(frame->receive.token)};
-    long result=check_channels(frame,md_guest_buffer_control(begin,0,0));
-    if (!result && frame->receive.number<0) {
-        result=admit_transfer(MD_FS_BUFFER_IMPORT);
-        if (result>=0) result=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_READY,0,0);
-        else if (result==-EMFILE) {
-            long error=md_fd_filter_before_allocation(frame->reply.result.selectors);
-            if (error) result=error;
-        }
-    }
+    long result=check_channels(frame,md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_BEGIN,0,0));
     if (!result) result=md_fd_filter_before_allocation(frame->reply.result.selectors);
-    if (!result) result=RAW3(recvmsg,frame->receive.number,&receipt->message,
-        MSG_DONTWAIT|((flags&O_CLOEXEC) ? MSG_CMSG_CLOEXEC : 0));
-    result=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_DONE,(unsigned long)result,0);
+    int delegate=0;
+    if (!result) result=frame->receive.number<0 ? receive_cold_fd(frame,flags,&delegate)
+        : RAW3(recvmsg,frame->receive.number,&receipt->message,
+            MSG_DONTWAIT|((flags&O_CLOEXEC) ? MSG_CMSG_CLOEXEC : 0));
+    result=md_guest_buffer_control(MD_FS_BUFFER_RIGHTS_DONE,(unsigned long)result,delegate ? MD_FS_BUFFER_SLOT_HELPER : 0);
     return activate_fd(result,frame->reply.result.selectors);
 }
 static long receive_result(struct md_fs_buffer_frame *frame, const struct md_fs_request *q,
@@ -122,7 +129,7 @@ static long receive_result(struct md_fs_buffer_frame *frame, const struct md_fs_
         if (fd<0) out->result.error=(int)fd;
         else out->result.fd=(int)fd;
     } else if (transfer==MD_FS_BUFFER_RIGHTS) {
-        long fd=md_adapter_receive_fd(frame,md_fs_publication_flags(q),MD_FS_BUFFER_RIGHTS_BEGIN);
+        long fd=md_adapter_receive_fd(frame,md_fs_publication_flags(q));
         if (fd<0) out->result.error=(int)fd;
         else out->result.fd=(int)fd;
     } else if (transfer==MD_FS_BUFFER_ANCHOR || transfer==MD_FS_BUFFER_CALLER_OPEN) {
@@ -152,11 +159,6 @@ static long receive_result(struct md_fs_buffer_frame *frame, const struct md_fs_
     }
     if (!result && !out->result.error && (out->result.size || deliver))
         result=md_fs_deliver_payload(out,data,deliver,context);
-    if (md_fs_operation_receipt(q->operation) && !out->result.error && !out->result.host_path) {
-        long committed=md_guest_buffer_control(MD_FS_BUFFER_ACK,(unsigned long)result,0);
-        if (committed) out->delivery=MD_FS_UNCONFIRMED;
-        if (!result) result=committed;
-    }
     return result;
 }
 long md_guest_buffer_result(unsigned flags,unsigned mode,struct md_fs_buffer_frame *frame) {
@@ -256,7 +258,15 @@ static long exchange(const struct md_fs_request *q, struct md_fs_response *out,
         result=md_guest_buffer_control(MD_FS_BUFFER_SENT,(unsigned long)sent,0);
     }
     if (!result && recipe) memcpy(recipe,&frame->command,sizeof(*recipe));
-    if (!result && out) result=receive_result(frame,q,out,deliver,context);
+    if (!result && out) {
+        result=receive_result(frame,q,out,deliver,context);
+        if (md_fs_operation_receipt(q->operation) && !out->result.error && !out->result.host_path) {
+            /* A receipt ends this lease, including on rejected copies. */
+            long committed=md_guest_buffer_control(MD_FS_BUFFER_ACK,(unsigned long)result,0);
+            if (committed) out->delivery=MD_FS_UNCONFIRMED;
+            return result ? result : committed;
+        }
+    }
     return prepared ? result : release_response(result,out);
 }
 long md_fs_buffer_proc_link(int process, void *out, int capacity) {

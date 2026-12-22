@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -58,10 +59,63 @@ static void socket_table_capture(int split) {
     for (unsigned i=0;i<2;++i) { close(c.shared[i]); close(c.other[i]); }
 }
 
+/* A secure loader repairs standard descriptors before main. Service channels
+ * must not take the first hole, or a later one, even for O_PATH results. */
+struct cold_request { const char *path; int flags,fd; };
+static void *cold_open_peer(void *context) {
+    struct cold_request *request=context;
+    request->fd=open(request->path,request->flags);
+    if (request->fd<0) _exit(100+errno);
+    return NULL;
+}
+static void cold_open(unsigned first,int flags,int shared) {
+    pid_t pid=fork();
+    assert(pid>=0);
+    if (!pid) {
+        assert(!syscall(SYS_close_range,first,~0U,0));
+        for (unsigned i=first;i<5;++i) {
+            int mode=flags&O_PATH ? O_PATH : i ? O_RDONLY : O_WRONLY;
+            struct cold_request request={i ? "/dev/null" : "/dev/full",mode|O_NOFOLLOW|flags,-1};
+            if (shared && i==first) {
+                /* The next open must find the slot immediately after the
+                 * peer's file, not a helper socket left after thread exit. */
+                pthread_t peer;
+                assert(!pthread_create(&peer,NULL,cold_open_peer,&request));
+                assert(!pthread_join(peer,NULL));
+            } else cold_open_peer(&request);
+            int fd=request.fd;
+            if (fd!=(int)i) _exit(fd<80 ? 10+fd : 90);
+            struct stat st;
+            assert(fcntl(fd,F_GETFD)==(flags&O_CLOEXEC ? FD_CLOEXEC : 0));
+            assert((fcntl(fd,F_GETFL)&(O_ACCMODE|O_PATH))==mode);
+            assert(!fstat(fd,&st));
+            assert(S_ISCHR(st.st_mode) && st.st_rdev==makedev(1,i ? 3 : 7));
+        }
+        _exit(0);
+    }
+    int status;
+    /* EVENT_WAIT: the fixture alarm bounds child termination. */
+    assert(waitpid(pid,&status,0)==pid);
+    if (status) fprintf(stderr,"cold open first=%u flags=%#x shared=%d status=%#x exit=%d\n",
+        first,flags,shared,status,WEXITSTATUS(status));
+    assert(!status);
+}
+
+int test_cold_open(void) {
+    for (unsigned first=0;first<=3;++first) cold_open(first,0,0);
+    cold_open(3,O_PATH|O_CLOEXEC,0);
+    cold_open(0,O_PATH,0);
+    cold_open(3,O_PATH|O_CLOEXEC,1);
+    cold_open(0,O_PATH,1);
+    puts("PASS cold open: lowest slots, flags and retained devices across thread exit");
+    return 0;
+}
+
 int test_kernel_profile_guest(void) {
     alarm(30);
     assert(!getenv("SHROOT_TEST_KERNEL_PROFILE"));
     assert(!prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0));
+    test_cold_open();
     socket_table_capture(0);
     socket_table_capture(1);
     const char *path="/tmp/kernel-profile-file";
