@@ -21,6 +21,7 @@ Machine: AArch64
   LOAD 0x000000 0x000000 0x000000 0x010000 0x010000 R E 0x4000
 '''
 NEEDED = '  0x000001 (NEEDED) Shared library: [libc.so]\n'
+COMMANDS = ('shroot', 'shroot-native')
 
 
 class ElfLayout(unittest.TestCase):
@@ -95,8 +96,8 @@ class BundleLayout(unittest.TestCase):
         self.metadata = dict(format=1, version='1.0.0-dev', minimumKernel='5.4', system='Android',
                              architecture='aarch64', testHooks=False,
                              helpers={role: f'libshroot_guest_{role}.so' for role in HELPERS})
-        paths = ['bin/shroot', 'lib/libshroot.so', 'include/shroot.h', 'lib/libshroot.a',
-                 'share/doc/shroot/LICENSE']
+        paths = [f'bin/{command}' for command in COMMANDS]
+        paths += ['lib/libshroot.so', 'include/shroot.h', 'lib/libshroot.a', 'share/doc/shroot/LICENSE']
         paths += [f'lib/cmake/Shroot/{name}.cmake' for name in
                   ('ShrootConfig', 'ShrootConfigVersion', 'ShrootTargets', 'ShrootTargets-release')]
         paths += [f'libexec/shroot/{name}' for name in self.metadata['helpers'].values()]
@@ -118,7 +119,8 @@ class BundleLayout(unittest.TestCase):
 
     def test_default_production_bundle(self):
         self.audit(production=True, system='Android', version='1.0.0-dev')
-        self.assertEqual(len(self.elf.call_args_list), 7)
+        self.assertCountEqual([call.args[0].name for call in self.elf.call_args_list],
+                              [*COMMANDS, 'libshroot.so', *self.metadata['helpers'].values()])
         dynamic = {call.args[0].name for call in self.elf.call_args_list if call.kwargs['dynamic']}
         self.assertEqual(dynamic, {'libshroot.so', 'libshroot_guest_image.so'})
 
@@ -169,7 +171,9 @@ class BundleLayout(unittest.TestCase):
                 path.touch()
 
     def test_executables_require_owner_execute_bit(self):
-        for path in [self.prefix / 'bin/shroot', self.runtime / self.metadata['helpers']['image']]:
+        paths = [self.prefix / 'bin' / name for name in COMMANDS]
+        paths += [self.runtime / name for name in self.metadata['helpers'].values()]
+        for path in paths:
             with self.subTest(path=path):
                 path.chmod(0o655)
                 with self.assertRaisesRegex(AssertionError, 'Non-executable'):
@@ -259,9 +263,10 @@ class ArchiveLayout(unittest.TestCase):
             audit_archive(self.archive, 'readelf')
 
     def test_reject_lost_executable_permission(self):
-        self.create(mode=0o644)
-        with self.assertRaisesRegex(AssertionError, 'Non-executable'):
-            audit_archive(self.archive, 'readelf')
+        for name in COMMANDS:
+            self.create(f'bundle/bin/{name}', mode=0o644)
+            with self.subTest(name=name), self.assertRaisesRegex(AssertionError, 'Non-executable'):
+                audit_archive(self.archive, 'readelf')
 
     def test_packaged_directory_is_accessible_to_other_users(self):
         for mode in (0o755, 0o700, 0o750, 0o744, 0o777):
