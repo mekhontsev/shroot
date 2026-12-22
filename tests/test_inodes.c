@@ -1283,6 +1283,109 @@ static void directory_publication(void) {
     close(dir); md_inode_store_close(s);
     puts("PASS directory publication: rejected/cancelled output preserves the shared cursor");
 }
+static unsigned directory_children(struct md_inode_store *s,int dir,unsigned seen,int once) {
+    char bytes[24];
+    for (;;) {
+        ssize_t size=md_inode_getdents(s,dir,bytes,sizeof(bytes));
+        if (!size) return seen;
+        CHECK(size==sizeof(bytes));
+        struct md_directory_entry entry;
+        const char *name=md_test_directory_record(bytes,sizeof(bytes),&entry);
+        CHECK(name && entry.next==lseek(dir,0,SEEK_CUR));
+        if (!strcmp(name,".") || !strcmp(name,"..")) continue;
+        CHECK(entry.type==DT_REG && name[0]=='c' && name[1]>='0' && name[1]<='7' && !name[2]);
+        unsigned bit=1U<<(name[1]-'0');
+        CHECK(!(seen&bit));
+        seen|=bit;
+        if (once) return seen;
+    }
+}
+static void directory_promotion(void) {
+    struct md_identity id=md_identity_new(0,0);
+    struct md_inode_store *s=store("cursor-promotion",1),*peer=store("cursor-promotion",0);
+    s->identity=peer->identity=&id;
+    s->native_files=peer->native_files=1;
+    CHECK(!md_inode_mkdir(s,-1,"d",0700));
+    int dir=md_inode_open(s,-1,"d",O_RDONLY|O_DIRECTORY,0); CHECK(dir>=0);
+    int alias=dup(dir); CHECK(alias>=0);
+    char child[]="c0";
+    for (unsigned i=0;i<8;i++) {
+        child[1]='0'+i;
+        int fd=md_inode_create(s,dir,child,0755); CHECK(fd>=0 && !close(fd));
+        struct stat st; CHECK(!fstatat(dir,child,&st,AT_SYMLINK_NOFOLLOW));
+    }
+    unsigned first=directory_children(s,dir,0,1); CHECK(first);
+    off_t saved=lseek(alias,0,SEEK_CUR); CHECK(saved>0);
+    /* Publish an unread name, then an already returned one. Neither operation
+     * changes the set of names visible in d, regardless of filesystem order. */
+    child[1]=first==1 ? '1' : '0';
+    struct md_image_identity image;
+    int fd=md_inode_open_image(peer,dir,child,0,&image); CHECK(fd>=0 && !close(fd));
+    CHECK(directory_children(s,alias,first,0)==255);
+    child[1]='0'+__builtin_ctz(first);
+    CHECK(!md_inode_link(peer,dir,child,-1,"outside",0));
+    md_inode_store_close(s);
+    s=store("cursor-promotion",0); s->identity=&id;
+    CHECK(md_inode_seekdir(s,dir,saved,SEEK_SET)==saved);
+    CHECK(directory_children(s,alias,first,0)==255);
+    CHECK(!md_inode_seekdir(s,dir,0,SEEK_SET));
+    CHECK(directory_children(s,alias,0,0)==255);
+    /* A deferred catalogue leaf before an ordinary SQL name must not be
+     * forgotten on the next page, even when the previous scan was cold. */
+    CHECK(!md_inode_symlink(peer,"x",dir,"sym"));
+    CHECK(md_inode_seekdir(s,dir,2,SEEK_SET)==2);
+    char bytes[24];
+    CHECK(md_inode_getdents(s,dir,bytes,sizeof(bytes))==sizeof(bytes));
+    struct md_directory_entry entry;
+    const char *name=md_test_directory_record(bytes,sizeof(bytes),&entry);
+    CHECK(name && !strcmp(name,"sym"));
+    CHECK(directory_children(peer,alias,0,0)==255);
+    close(alias); close(dir); md_inode_store_close(peer); md_inode_store_close(s); md_identity_release(&id);
+    puts("PASS directory cursor across peer image and link publication, dup, reopen, seek and rewind");
+}
+static void directory_collision(void) {
+    /* These names share the compact cookie bucket. Removing its first
+     * member must not shift the second one behind the saved cursor. */
+    static const char *const names[]={"1f3xp2x","tqezyq"};
+    struct md_identity id=md_identity_new(0,0);
+    struct md_inode_store *s=store("cursor-collision",1),*peer=store("cursor-collision",0);
+    s->identity=peer->identity=&id;
+    s->native_files=peer->native_files=1;
+    CHECK(!md_inode_mkdir(s,-1,"d",0700));
+    int dir=md_inode_open(s,-1,"d",O_RDONLY|O_DIRECTORY,0); CHECK(dir>=0);
+    for (unsigned i=0;i<2;++i) {
+        int fd=md_inode_create(s,dir,names[i],0600); CHECK(fd>=0 && !close(fd));
+    }
+    CHECK(md_inode_seekdir(s,dir,2,SEEK_SET)==2);
+    char bytes[32];
+    struct md_directory_entry entry;
+    sqlite3_int64 writes=sqlite3_total_changes64(s->db);
+    CHECK(md_inode_getdents(s,dir,bytes,sizeof(bytes))==sizeof(bytes));
+    CHECK(sqlite3_total_changes64(s->db)==writes+1);
+    const char *name=md_test_directory_record(bytes,sizeof(bytes),&entry);
+    CHECK(name && !strcmp(name,names[0]));
+    int64_t saved=entry.next;
+    CHECK(!md_inode_unlink(peer,dir,names[0],0));
+    CHECK(md_inode_getdents(s,dir,bytes,sizeof(bytes))==sizeof(bytes));
+    name=md_test_directory_record(bytes,sizeof(bytes),&entry);
+    CHECK(name && !strcmp(name,names[1]) && entry.next!=saved);
+    CHECK(!md_inode_getdents(s,dir,bytes,sizeof(bytes)));
+    CHECK(md_inode_seekdir(peer,dir,saved,SEEK_SET)==saved);
+    CHECK(md_inode_getdents(peer,dir,bytes,sizeof(bytes))==sizeof(bytes));
+    name=md_test_directory_record(bytes,sizeof(bytes),&entry);
+    CHECK(name && !strcmp(name,names[1]));
+    int replaced=md_inode_create(peer,dir,names[0],0600);
+    CHECK(replaced>=0 && !close(replaced));
+    CHECK(md_inode_seekdir(s,dir,2,SEEK_SET)==2);
+    CHECK(md_inode_getdents(s,dir,bytes,sizeof(bytes))==sizeof(bytes));
+    CHECK(lseek(dir,0,SEEK_CUR)==saved);
+    writes=sqlite3_total_changes64(peer->db);
+    CHECK(!md_inode_unlink(peer,dir,names[1],0));
+    CHECK(sqlite3_total_changes64(peer->db)==writes);
+    CHECK(!md_inode_getdents(s,dir,bytes,sizeof(bytes)));
+    close(dir); md_inode_store_close(peer); md_inode_store_close(s); md_identity_release(&id);
+    puts("PASS directory collision: removal, native-only invalidation and cold seek");
+}
 static void metadata_queries(void) {
     struct md_inode_store *s = store("metadata", 1), *writer = store("metadata", 0);
     int fd = md_inode_create(writer, MD_INODE_ROOT, "value", 0600); CHECK(fd >= 0);
@@ -2263,7 +2366,8 @@ int main(int argc, char **argv) {
     }
     if (!selected || !strcmp(selected,"metadata")) {
         metadata_working_set(); permission_snapshot(); reused_queries(); metadata_queries(); cached_path_names();
-        backing_cache(); recent_cache_keys(); mutation_cache(); directory_publication(); membership_queries();
+        backing_cache(); recent_cache_keys(); mutation_cache(); directory_publication(); directory_promotion();
+        directory_collision(); membership_queries();
         directory_name_cost(); counter_audit(); retained_journal(); ++executed;
     }
     if (!selected || !strcmp(selected,"recovery")) { crash_recovery(); detached_maintenance(); ++executed; }

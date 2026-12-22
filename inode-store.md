@@ -620,19 +620,28 @@ are not reused after deletion. Enumeration uses an indexed database read snapsho
 per batch; changes between batches have ordinary non-snapshot traversal semantics.
 An undersized first-record buffer fails without advancing the cursor. A successful
 batch publishes the last returned record's cookie; EOF leaves that cookie intact.
-Enumeration visits catalogue names, then native leaves on the same verified
-directory description. Within its serialized turn the reader seeks to the
-physical cookie and restores the original logical offset before delivery, even
-on error. It needs no spare FD and creates no additional open or close events.
-When catalogue records alone fill the page, one bounded read on the backing
-still lets the kernel apply its access-time policy and notify observers.
-Native read-ahead is bounded by the remaining capacity plus the physical dots
-and a maximum-size record. An empty buffer distinguishes EOF from a pending name.
-Large host cookies use persistent store-wide mappings;
-small cookies encode directly. Published offsets stay below INT32_MAX for F2FS
-directory-seek compatibility; exhausted cookie ranges fail with EOVERFLOW. These
-mappings preserve saved positions across reconnect and cold SCM transfer, rather
-than keeping a process-local iterator. Native-phase order is filesystem-defined.
+
+Enumeration visits ordinary catalogue names in cookie order, then native leaves
+and their published names together. A published leaf retains its scope-qualified
+identity. Moving the body into the object store must neither skip an unread name
+nor repeat a delivered one. The second pass orders names, not inode numbers or
+host positions: hardlinks are separate entries. Its cookies encode the end of
+a name-hash bucket directly, using the existing store-wide mapping for positions
+inside a collision. A final leaf marks the end of that traversal. Rewind to see
+subsequent additions. Offsets stay below INT32_MAX for F2FS directory seeks;
+exhausted cookie ranges fail with EOVERFLOW.
+
+The reader borrows the verified directory description and restores its original
+logical offset before delivery, even on failure. Every page includes a kernel
+directory access for atime and notifications, without reopening the directory.
+An empty buffer distinguishes EOF from a pending name. The leaf pass scans
+and orders the directory's leaves before returning the first one. Scratch
+space scales with their number and name bytes. For a split batch a connection
+can retain one ordered result while the catalogue generation is current and
+an optional inotify watch confirms no physical name change. Missing capacity,
+an unavailable watch, any event, or a cold transfer requires reconstruction;
+neither an extra FD nor process-local state is required for correctness.
+
 An optional synchronous delivery callback runs after the read transaction and
 before cursor advancement. Rejected or cancelled delivery leaves the offset
 unchanged; successful delivery precedes the native seek. The namespace owner

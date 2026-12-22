@@ -360,7 +360,7 @@ int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stm
         /* A directory has one incoming name. A parent-index range is also a
          * SEARCH to SQLite, but scans every sibling on large directory trees. */
         [MDI_DIRECTORY_NAME] = "SELECT name FROM names INDEXED BY names_object WHERE parent=?1 AND object=?2",
-        [MDI_READDIR] = ("SELECT n.cookie,n.name,o.logical_inode,o.kind FROM names n JOIN objects o ON o.object=n.object "
+        [MDI_READDIR] = ("SELECT n.cookie,n.name,o.logical_inode,o.kind,n.object FROM names n JOIN objects o ON o.object=n.object "
             "WHERE n.parent=?1 AND n.cookie>?2 ORDER BY n.cookie"),
         [MDI_BEGIN_WRITE] = "BEGIN IMMEDIATE",
         [MDI_COMMIT] = "COMMIT", [MDI_ROLLBACK] = "ROLLBACK",
@@ -816,6 +816,7 @@ void md_inode_store_close(struct md_inode_store *s) {
     if (s->watch_presence >= 0) close(s->watch_presence);
     md_inode_lifetime_release(s->lifetime);
     mdi_path_cache_destroy(s);
+    mdi_directory_batch_destroy(s);
     free(s->read_cache); free(s);
 }
 #ifdef MD_INODE_TESTING

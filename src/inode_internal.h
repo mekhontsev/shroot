@@ -69,6 +69,12 @@ enum mdi_query { MDI_NODE, MDI_FD, MDI_LOOKUP, MDI_DIRECTORY_NAME, MDI_READDIR,
     MDI_CHANNEL, MDI_FIFO_DESCRIPTOR, MDI_QUERY_COUNT };
 struct mdi_read_cache;
 struct mdi_path_cache;
+struct mdi_dependency { unsigned slot; uint64_t version; };
+struct mdi_directory_version {
+    char parent[33];
+    uint64_t epoch;
+    struct mdi_dependency children;
+};
 struct mdi_stat_location {
     char *path; /* Optional PATH_MAX buffer for mount lookup without a selected view. */
     int directory_only;
@@ -127,6 +133,11 @@ struct md_inode_store {
     unsigned directory_sync_batch;
     unsigned reserve_batch;
     struct mdi_read_cache *read_cache;
+    struct mdi_directory_batch *directory_batch;
+    struct {
+        struct mdi_directory_version version;
+        int64_t through;
+    } directory_prefix;
     struct mdi_path_cache *path_cache;
     int cache_checked;
     unsigned read_depth;
@@ -217,7 +228,6 @@ void mdi_cache_invalidate(struct md_inode_store *);
 void mdi_cache_rolled_back(struct md_inode_store *);
 void mdi_cache_snapshot(struct md_inode_store *, sqlite3_int64 version);
 enum mdi_dependency_kind { MDI_DEP_OBJECT, MDI_DEP_ENTRY, MDI_DEP_CHILDREN, MDI_DEP_PATH, MDI_DEP_BACKING };
-struct mdi_dependency { unsigned slot; uint64_t version; };
 uint64_t mdi_cache_epoch(const struct md_inode_store *);
 struct mdi_dependency mdi_cache_dependency(struct md_inode_store *,enum mdi_dependency_kind,
     const void *,size_t,const void *,size_t);
@@ -230,6 +240,7 @@ struct md_path_cursor;
 int mdi_path_prefix_start(struct md_inode_store *,struct md_path_cursor *,struct mdi_node *,struct mdi_path_prefix *);
 void mdi_path_prefix_put(struct md_inode_store *,const char *,size_t,const struct mdi_path_prefix *);
 void mdi_path_cache_destroy(struct md_inode_store *);
+void mdi_directory_batch_destroy(struct md_inode_store *);
 int mdi_landlock(struct md_inode_store *,const struct mdi_node *,const struct mdi_node *,uint64_t);
 int mdi_landlock_matches(struct md_inode_store *,const struct mdi_node *,const struct mdi_node *,
     const char *root,const struct md_landlock_key *);
