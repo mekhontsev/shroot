@@ -805,16 +805,21 @@ static void mounted_proc_link(struct md_inode_store *store,struct md_task_regist
     md_identity_release(&actor.identity); md_task_snapshot_release(&task);
 }
 void md_test_managed_proc_pins(const char *root) {
-    unsigned before=md_test_open_fds();
-    char store[PATH_MAX],native[PATH_MAX];
-    assert(strlen(root)+sizeof("/native")<=PATH_MAX && !mkdir(root,0700));
+    char store[PATH_MAX],native[PATH_MAX],warmup[PATH_MAX];
+    assert(strlen(root)+sizeof("/prepare")<=PATH_MAX && !mkdir(root,0700));
     snprintf(store,sizeof(store),"%s/store",root);
     snprintf(native,sizeof(native),"%s/native",root);
+    snprintf(warmup,sizeof(warmup),"%s/prepare",root);
+    /* A first store can establish the guest table's descriptor channel. */
+    struct md_inode_store *s=NULL;
+    assert(!md_inode_store_open(warmup,1,&s));
+    md_inode_store_close(s);
+    unsigned before=md_test_open_fds();
     assert(!mkdir(native,0700));
     int dir=open(native,O_DIRECTORY|O_RDONLY|O_CLOEXEC); assert(dir>=0);
     int fd=openat(dir,"entry-000",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
     assert(fd>=0 && !close(fd) && !close(dir));
-    struct md_inode_store *s=NULL; assert(!md_inode_store_open(store,1,&s));
+    s=NULL; assert(!md_inode_store_open(store,1,&s));
     assert(!md_inode_mkdir(s,-1,"/native",0755));
 
     struct md_identity id=md_identity_new(1000,1000);
@@ -828,7 +833,12 @@ void md_test_managed_proc_pins(const char *root) {
     md_task_registry_destroy(tasks); md_fd_origins_release(resources.files);
     md_domain_release(resources.fs); md_identity_release(&id);
     md_inode_store_close(s);
-    assert(md_test_open_fds()==before);
+    unsigned after=md_test_open_fds();
+    if (after!=before) {
+        fprintf(stderr,"managed proc pins: FDs %u -> %u\n",before,after);
+        md_test_dump_fds();
+    }
+    assert(after==before);
     puts("PASS managed proc pins: names, mount identity, no extra watch events and stale descriptor rejection");
 }
 static void managed_proc_reads(const char *store,const char *native_path) {

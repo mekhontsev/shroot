@@ -621,7 +621,12 @@ static void ipc_mount_lifetime(void) {
         struct stat original;
         assert(!fstat(root,&original) && S_ISDIR(original.st_mode));
         assert(!close(root));
-        assert(md_test_open_fds()==baseline+1); /* Only the private storage lease. */
+        unsigned after_open=md_test_open_fds();
+        if (after_open!=baseline+1) {
+            fprintf(stderr,"mqueue owner iteration=%u: FDs %u -> %u\n",i,baseline,after_open);
+            md_test_dump_fds();
+        }
+        assert(after_open==baseline+1); /* Only the private storage lease. */
         assert(!md_ipc_namespace_active(task.ipc));
         assert(!md_task_registry_publish(registry,getpid(),getpid(),&id,&task));
         struct md_task_snapshot snapshot;
@@ -704,6 +709,7 @@ void test_task_mapping(void);
 static void ownership(void) {
     md_test_prepare_libc_descriptors();
     md_test_prepare_fd_transfer();
+    md_test_prepare_fd_export();
     struct md_identity identity=md_identity_new(0,0);
     struct md_task_resources r; assert(!md_resources_init(&r,NULL));
     struct md_resource_change change;

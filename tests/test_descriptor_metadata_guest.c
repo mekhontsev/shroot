@@ -274,10 +274,7 @@ int test_descriptor_metadata(int argc,char **argv) {
     if (!strcmp(role,"inherited")) inherited(atoi(value));
     else if (!strcmp(role,"pipe")) metadata(atoi(value),42,42,0620);
     else {
-        /* In a managed network even a Unix socket can be the first typed
-         * delivery. Establish its reusable FD channel before accounting. */
-        int probe=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);
-        assert(probe>=0 && !close(probe));
+        md_test_prepare_fd_export();
         unsigned before=md_test_open_fds();
         if (!strcmp(role,"server") || !strcmp(role,"client")) transfer(value,!strcmp(role,"server"));
         else {

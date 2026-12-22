@@ -1088,6 +1088,7 @@ static void reap_before_return(void) {
 int main(int argc, char **argv) {
     assert(argc==2 || argc==3); directory_path=argv[1];
     setvbuf(stdout,NULL,_IOLBF,0); alarm(90);
+    md_test_prepare_fd_export();
     if (argc==3 && !strcmp(argv[2],"--native-anchor")) {
         for (int protected=0;protected<2;++protected) exercise(protected,ANCHOR_DELIVER,0,253);
         puts("PASS captured native pathname delivery and exact release"); return 0;

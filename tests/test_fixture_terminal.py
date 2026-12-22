@@ -12,8 +12,8 @@ def main():
     binary = sys.argv[1]
     if sys.argv[2:] == ['--observer']:
         fcntl.ioctl(1, termios.TIOCSCTTY, 0)
-        subprocess.run([binary, 'foreground'], check=True, stdin=subprocess.DEVNULL)
-        run_fixture([binary, 'isolated'], timeout=None).check_returncode()
+        subprocess.run([binary, 'foreground'], check=True, stdin=subprocess.DEVNULL, timeout=30)
+        run_fixture([binary, 'isolated'], timeout=30).check_returncode()
         return
     master, slave = os.openpty()
     try:

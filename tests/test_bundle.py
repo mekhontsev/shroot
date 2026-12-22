@@ -35,11 +35,12 @@ def main():
         cli = relocated / 'bin/shroot'
         version = subprocess.check_output([str(cli), '--version'], text=True, timeout=args.wall_timeout(10))
         assert metadata['version'] == version.strip()
+        # The client runner bounds each launch, including setup and teardown.
         subprocess.run([sys.executable, str(Path(__file__).with_name('test_client_runtime.py')),
                         str(build), '--prefix', str(relocated),
                         *(['--case', args.case] if args.case else []),
                         *(['--external-watchdog'] if args.external_watchdog else [])],
-                       check=True, timeout=args.wall_timeout(180))
+                       check=True)
         print('PASS relocated installed bundle: static dependencies, stripped helpers,', args.case or 'API and CLI execution')
 
 

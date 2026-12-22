@@ -507,24 +507,27 @@ class GuestFixtureTest(unittest.TestCase):
                 options = ['--case', 'cli'] + (['--external-watchdog'] if external else [])
                 with patch.object(sys, 'argv', ['bundle', '/read-only-build', '--prefix', str(source), *options]), \
                         patch('test_bundle.audit_bundle', side_effect=audit), \
-                        patch('test_bundle.subprocess.check_output', return_value='test\n'), \
+                        patch('test_bundle.subprocess.check_output', return_value='test\n') as version, \
                         patch('test_bundle.subprocess.run') as run, patch('builtins.print'):
                     test_bundle.main()
+                self.assertEqual(version.call_args.kwargs['timeout'], None if external else 10)
                 run.assert_called_once()
                 self.assertTrue(run.call_args.args[0][1].endswith('test_client_runtime.py'))
                 self.assertEqual(options, run.call_args.args[0][-len(options):])
-                self.assertEqual(run.call_args.kwargs, dict(check=True, timeout=None if external else 180))
+                self.assertEqual(run.call_args.kwargs, dict(check=True))
             self.assertEqual('unchanged', (source / 'payload').read_text())
             self.assertEqual(Path('payload'), (source / 'alias').readlink())
 
     def test_nested_workloads_stage_only_their_inputs_in_private_storage(self):
+        runtime = ['runtime/libshroot_guest_' + name + '.so' for name in ('run', 'supervisor', 'service', 'bootstrap')]
         workloads = (
             (['--case', 'debugger', '--scenario', 'syscall-info'], ['bin/debugger'], 1),
             (['--case', 'debugger', '--scenario', 'seccomp-trace:wait-restart'], ['bin/debugger'], 1),
             (['--case', 'debugger', '--scenario', 'seccomp-trace:openat'], ['bin/debugger'], 1),
             (['--case', 'signals'], ['bin/signal_delivery', 'bin/svc_machine_signal', 'bin/signal_checkpoint'], 1),
-            (['--case', 'nested', '--depth', '3'],
-             ['runtime/libshroot_guest_' + name + '.so' for name in ('run', 'supervisor', 'service', 'bootstrap')], 3))
+            (['--case', 'waits', '--depth', '2'], ['bin/mapping', *runtime], 2),
+            (['--case', 'nested'], ['bin/probe', 'bin/service', *runtime], 2),
+            (['--case', 'nested', '--depth', '3'], runtime, 3))
         for options, binaries, stores in workloads:
             with self.subTest(options=options), patch.object(sys, 'argv',
                     ['nested', '/read-only-build', '--entry', '0', *options]), \
@@ -610,8 +613,9 @@ class GuestFixtureTest(unittest.TestCase):
     def test_client_api_command_keeps_exit_checks_with_external_watchdog(self):
         for options, timeout in (([], 180), (['--external-watchdog'], None)):
             with patch.object(sys, 'argv', ['client', '/fixture', '--case', 'api', *options]), \
-                    patch.object(test_client_runtime, 'archive_fixture'), patch('subprocess.run') as run:
+                    patch.object(test_client_runtime, 'archive_fixture') as archive, patch('subprocess.run') as run:
                 test_client_runtime.main()
+                self.assertEqual(archive.call_args.kwargs['timeout'], None if options else 30)
                 self.assertEqual(run.call_args.kwargs, dict(check=True, timeout=timeout))
                 self.assertEqual(run.call_args.args[0][:2], ['/fixture/test_client_integration', '/fixture'])
 

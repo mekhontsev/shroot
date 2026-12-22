@@ -89,7 +89,8 @@ def main():
             except AssertionError as error:
                 entry.update(passed=False, profileFailure=str(error))
                 raise
-        print(("PASS " if passed else "FAIL ") + name + "\n" + value["output"], flush=True)
+        status = f"PASS {name}" if passed else f"FAIL {name}: exit={value['exitCode']} expected={exit_code}"
+        print(status + "\n" + value["output"], flush=True)
         if not passed:
             if failures is None:
                 raise RuntimeError(name)

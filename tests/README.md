@@ -234,11 +234,14 @@ it to its client test. This replaces command wall timeouts, not protocol deadlin
 not pass a depth, option or environment variable to the program under test.
 The outer runner records elapsed time, checks progress across the owned process
 tree, and handles cancellation; lack of output alone is not evidence of a hang.
-Ordinary runs keep their runner timeouts. Size the observer for the work in
-one invocation (including repeated launches), independently of the machine
-and nesting depth. Before extending that budget, verify completion with the
-same inputs and assertions under an outer observer. Do not adjust a deadline
-that is part of the behavior under test.
+
+In ordinary runs, bound each command independently. Register runners that
+already do this with `shroot_command_suite`: CTest must not charge later
+commands for time spent on earlier ones. This includes runners called by
+another suite, such as the relocated bundle's client checks. Keep a CTest
+watchdog for individual tests that rely on it. Before extending a command
+budget, verify completion with the same inputs and assertions under an
+outer observer. Do not adjust a deadline that is part of the behavior under test.
 
 ## Fixture Transports
 

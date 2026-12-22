@@ -1633,8 +1633,14 @@ static void peer_deadline(struct md_filesystem *fs,int listener,const char *endp
     md_fs_service_close(service); close(stop);
 }
 static void service_entry(const char *program,const char *path) {
-    unsigned before=md_test_open_fds();
+    char warmup[PATH_MAX];
+    CHECK(snprintf(warmup,sizeof(warmup),"%s-prepare",path)<PATH_MAX);
+    /* Keep one-time descriptor-channel admission outside the FD balance. */
     struct md_inode_store *store=NULL;
+    CHECK(!md_inode_store_open(warmup,1,&store));
+    md_inode_store_close(store);
+    unsigned before=md_test_open_fds();
+    store=NULL;
     CHECK(!md_inode_store_open(path,1,&store));
     md_inode_store_close(store);
     char endpoint[96],missing[PATH_MAX];

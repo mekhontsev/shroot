@@ -8,6 +8,9 @@ import tarfile
 import tempfile
 
 def inspect(cli, files, check_transport=False):
+    def query(*args):
+        return subprocess.check_output([cli, *args], timeout=30)
+
     with tempfile.TemporaryDirectory(prefix="shroot-logo-") as tmp:
         archive, store = Path(tmp) / "root.tar", Path(tmp) / "image"
         with tarfile.open(archive, "w") as tar:
@@ -19,14 +22,13 @@ def inspect(cli, files, check_transport=False):
                 else:
                     entry.size = len(data)
                     tar.addfile(entry, io.BytesIO(data))
-        subprocess.run([cli, "rootfs", archive, store], check=True, stdout=subprocess.DEVNULL)
+        query("rootfs", archive, store)
         if check_transport:
-            reply = subprocess.check_output([cli, "files", store, "read", "512", "/missing",
-                                             "/usr/lib/os-release", "--next", "/missing"])
+            reply = query("files", store, "read", "512", "/missing", "/usr/lib/os-release", "--next", "/missing")
             assert reply.decode().splitlines() == ["1:" + files["usr/lib/os-release"].hex(), "-"]
-            roots = subprocess.check_output([cli, "application-roots", store]).decode().splitlines()
+            roots = query("application-roots", store).decode().splitlines()
             assert "/usr/share" in [bytes.fromhex(path).decode() for path in roots]
-        return json.loads(subprocess.check_output([cli, "os-info", store]))
+        return json.loads(query("os-info", store))
 
 
 if __name__ == "__main__":

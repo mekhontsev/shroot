@@ -877,6 +877,7 @@ int main(int argc,char **argv) {
     /* Process-wide descriptors must precede even the outermost balance check. */
     md_test_prepare_libc_descriptors();
     md_test_prepare_fd_transfer();
+    md_test_prepare_fd_export();
     unsigned ran=0;
     for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
         if (argc==3 ? !cases[i].option || strcmp(cases[i].option,argv[1]) : cases[i].focused_only) continue;

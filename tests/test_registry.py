@@ -84,7 +84,7 @@ class RegistryTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.library = self.root / "library"
         archive = self.root / "rootfs.tar.gz"
-        archive_fixture(BUILD, archive)
+        archive_fixture(BUILD, archive, timeout=self.watchdog.wall_timeout(30))
         layout = self.root / "layout"
         self.identity = write_layout([archive], layout)
         self.blobs = {"sha256:" + file.name: file.read_bytes()
@@ -120,7 +120,8 @@ class RegistryTest(unittest.TestCase):
         server.fixture, server.role = self, role
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(self.cert, self.key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        # A stalled handshake must not block the accept loop during shutdown.
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05})
         thread.start()
 
@@ -256,7 +257,8 @@ class RegistryTest(unittest.TestCase):
     def test_https_rootfs_uses_archive_bytes_not_url_extension(self):
         archive = self.root / "rootfs.tar.gz"
         tar = gzip.decompress(archive.read_bytes())
-        zst = subprocess.run(["zstd", "-q", "-c"], input=tar, capture_output=True, check=True).stdout
+        zst = subprocess.run(["zstd", "-q", "-c"], input=tar, capture_output=True, check=True,
+                             timeout=self.watchdog.wall_timeout(30)).stdout
         # Split across two XZ streams inside a tar record, not at an entry boundary.
         xz = lzma.compress(tar[:777]) + lzma.compress(tar[777:])
         for codec, data in (("tar", tar), ("zstd", zst), ("xz", xz)):
@@ -424,7 +426,7 @@ class RegistryTest(unittest.TestCase):
                 self.payload_release.set()
                 if process.poll() is None:
                     process.kill()
-                    process.communicate()
+                    process.communicate(timeout=self.watchdog.wall_timeout(5))
 
 
 if __name__ == "__main__":

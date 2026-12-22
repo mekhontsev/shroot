@@ -61,7 +61,7 @@ def parent_lifetime(cli, instance, wall):
     finally:
         if process.poll() is None:
             process.kill()
-            process.wait()
+            process.wait(timeout=wall(15))
 
 
 def network_inbox(build, instance, wall):
@@ -102,7 +102,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="shroot-client-") as directory:
         root = Path(directory)
         archive = root / "rootfs.tar"
-        archive_fixture(build, archive)
+        archive_fixture(build, archive, timeout=wall(30))
         if args.case in (None, 'api'):
             subprocess.run([str(build / "test_client_integration"), str(runtime), str(archive), str(root)],
                            check=True, timeout=wall(180))

@@ -71,7 +71,7 @@ def main():
         def cli(*args):
             subprocess.run([build/"shroot", "--library",tmp/"library", *args], check=True,
                            timeout=options.wall_timeout(60))
-        archive_fixture(build, tmp/"root.tar.gz")
+        archive_fixture(build, tmp/"root.tar.gz", timeout=options.wall_timeout(30))
         cli("install",tmp/"root.tar.gz","--rootfs","--name","folders")
         with Server(str(tmp/"rw"), Peer) as rw, Server(str(tmp/"ro"), Peer) as ro:
             for server in (rw,ro):
