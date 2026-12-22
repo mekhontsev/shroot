@@ -216,6 +216,13 @@ static long setup_trace(int request,pid_t pid,void *address,void *data) {
         case PTRACE_GETREGSET:
         case PTRACE_SETREGSET: {
             struct iovec *io=data;
+            if ((uintptr_t)address==NT_ARM_SVE || (uintptr_t)address==NT_ARM_SSVE) {
+                assert(pid==CREATOR && request==PTRACE_GETREGSET && io->iov_len>=sizeof(struct user_sve_header));
+                struct user_sve_header header={.size=sizeof(header),.flags=SVE_PT_REGS_FPSIMD};
+                memcpy(io->iov_base,&header,sizeof(header));
+                io->iov_len=sizeof(header);
+                break;
+            }
             assert((uintptr_t)address==NT_PRSTATUS && io->iov_len==sizeof(*regs));
             if (request==PTRACE_GETREGSET) memcpy(io->iov_base,regs,sizeof(*regs));
             else {

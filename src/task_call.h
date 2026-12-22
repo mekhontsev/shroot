@@ -41,6 +41,7 @@ struct md_task_call {
     int service_interrupt;
     enum md_task_call_boundary boundary;
     struct user_pt_regs saved, entry;
+    struct md_task_vectors *vectors;
     uintptr_t call,returned;
     struct md_task_call_arguments arguments;
     uint64_t mask;
@@ -49,6 +50,9 @@ struct md_task_call {
     long result, active_number;
     unsigned long cookie;
 };
+/* Release an abandoned continuation (exit, exec or shutdown). Completed
+ * calls have already restored and released their vector state. */
+void md_task_call_discard(struct md_task_call *);
 int md_task_call_begin(struct md_task_call *,long (*trace)(int,pid_t,void *,void *),
     pid_t,enum md_task_call_boundary,const struct user_pt_regs *resume,
     uintptr_t call,uintptr_t returned,const struct md_task_call_arguments *);

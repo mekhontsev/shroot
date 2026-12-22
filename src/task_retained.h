@@ -33,6 +33,6 @@ int md_task_retained_begin(struct md_task_retained *,long (*trace)(int,pid_t,voi
  * drains its scratch mapping. Replay the exact event when scan becomes NULL.
  * Other negative results retain any born actor for cancellation and exact reaping. */
 int md_task_retained_event(struct md_task_retained *,pid_t,int status);
-/* Drop temporary descriptor observation on cancellation, not task custody. */
+/* Drop the interrupted frame and descriptor scan on cancellation, not task custody. */
 void md_task_retained_discard(struct md_task_retained *);
 #endif

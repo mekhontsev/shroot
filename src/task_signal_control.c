@@ -135,6 +135,8 @@ int md_task_signal_descriptor_changed(struct md_task_signal_control *c,const str
     return c && md_signal_operation_descriptor_changed(&c->operation,file) ? md_task_call_interrupt(&c->native) : 0;
 }
 void md_task_signal_control_dispose(struct md_task_signal_control *c) {
+    md_task_call_discard(&c->native);
+    md_task_call_discard(&c->copy.call);
     md_signal_operation_dispose(&c->operation);
 }
 struct md_task_call *md_task_signal_control_call(struct md_task_signal_control *c) {

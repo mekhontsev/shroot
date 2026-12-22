@@ -324,6 +324,7 @@ const struct seccomp_data *guest_trace_drain_exit(struct thread *t) {
 }
 
 static void guest_notification_release(struct guest_notification *n) {
+    md_task_call_discard(&n->call);
     if (n->stage==NOTIFY_IMPORT) md_task_inbox_dispose(&n->inbox);
     if (n->stage==NOTIFY_REARM) md_seccomp_notification_rearm(n->message,n->inbox.result,0);
     md_seccomp_notification_release(n->message);
@@ -933,6 +934,8 @@ void filter_install_discard(struct thread *t) {
     if (!install) return;
     policy_sync_release(t);
     if (install->checkpoint_suspended) md_task_checkpoint_restore(&checkpoints,t->pid);
+    md_task_call_discard(&install->copy.call);
+    md_task_call_discard(&install->admission);
     md_seccomp_capture_discard(&install->capture);
     if (install->virtual_listener && install->source>=0) close(install->source);
     loan_discard_custody(&install->listener,&install->loan);

@@ -30,8 +30,12 @@ struct md_retained_scan {
     size_t bytes;
     int bound; /* After munmap: grow (0), scan (>0) or fail (<0). */
 };
-void md_task_retained_discard(struct md_task_retained *r) {
+static void release_scan(struct md_task_retained *r) {
     free(r->scan); r->scan=NULL;
+}
+void md_task_retained_discard(struct md_task_retained *r) {
+    md_task_call_discard(&r->parent);
+    release_scan(r);
 }
 static int trace(struct md_task_retained *r,int request,pid_t pid,void *address,void *data) {
     return r->parent.trace(request,pid,address,data)<0 ? -errno : 0;
@@ -94,7 +98,7 @@ static void actor_lost(struct md_task_retained *r,unsigned event) {
 static int parent_release(struct md_task_retained *r) {
     struct md_task_call_arguments args={.number=SYS_munmap,
         .value={r->scan->scratch,r->scan->bytes}};
-    md_task_retained_discard(r);
+    release_scan(r);
     r->parent_ready=0;
     return md_task_call_again(&r->parent,&args);
 }
@@ -138,7 +142,7 @@ static int clear_next(struct md_task_retained *r) {
     } else if (s->index<s->page.count) {
         return call(r,SYS_close,s->page.numbers[s->index++],0);
     }
-    md_task_retained_discard(r);
+    release_scan(r);
     return call(r,SYS_setsid,0,0);
 }
 static int actor_event(struct md_task_retained *r,unsigned event) {
@@ -268,7 +272,7 @@ int md_task_retained_event(struct md_task_retained *r,pid_t pid,int status) {
             } else if (event!=PTRACE_EVENT_SECCOMP && event!=MD_TASK_CHECKPOINT_EVENT) return -EAGAIN;
             r->error=actor_event(r,event);
         }
-        if (r->error && r->stage!=PARENT_RELEASE) md_task_retained_discard(r);
+        if (r->error && r->stage!=PARENT_RELEASE) release_scan(r);
     }
     if (r->parent_ready && r->stage==PARENT_RELEASE && r->parent.result==r->actor)
         return parent_release(r);

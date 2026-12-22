@@ -8,6 +8,13 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
+#ifndef NT_ARM_SVE
+#define NT_ARM_SVE 0x405
+#endif
+#ifndef NT_ARM_SSVE
+#define NT_ARM_SSVE 0x40b
+#endif
+
 /* Internal continuations require a complete frame, unlike a debugger's valid
  * prefix requests. Keep raw access separate from guest lifecycle/ESRCH policy. */
 static inline int md_task_registers_access(long (*trace)(int,pid_t,void *,void *),

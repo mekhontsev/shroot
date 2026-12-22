@@ -231,6 +231,7 @@ static void export_release(struct task_action *owner) {
 
 static void task_action_release(struct task_action *owner) {
     CHECK(owner!=task_action_execution);
+    md_task_call_discard(task_action_call(owner));
     export_release(owner);
     if (owner->notification_actor) {
         struct thread *actor=find_thread(owner->notification_actor);
@@ -499,6 +500,7 @@ static void task_action_call_complete(long result,int retry) {
     if (owner->synthetic && !owner->outer_barrier) actor->kernel_stopped=0;
     CHECK(!md_buffer_release(&owner->buffer));
     md_fd_selector_release(owner->group); owner->group=NULL;
+    md_task_call_discard(task_action_call(owner));
     owner->actor=NULL; owner->borrowed=owner->synthetic=0; owner->filter=(struct md_task_filter){0};
     task_action_releasing=1;
     task_action_execution=NULL;

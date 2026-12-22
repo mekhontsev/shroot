@@ -6,12 +6,15 @@
 #include "interception.h"
 #include "signal_protocol.h"
 #include "task_pending.h"
+#include <asm/hwcap.h>
 #include <elf.h>
 #include <errno.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/ptrace.h>
 #include <linux/audit.h>
 #include <linux/ptrace.h>
@@ -23,6 +26,9 @@
 #ifndef PTRACE_SYSEMU
 #define PTRACE_SYSEMU 31
 #endif
+#ifndef HWCAP2_SME
+#define HWCAP2_SME (1UL<<23)
+#endif
 enum { CALL_ENTRY=1, CALLING, USER_RESTORING, REENTERING, RESTORING,
     EXIT_REENTERING, EXIT_SKIPPING, COMPLETE, RECOVERING, TERMINATING, EMULATED_EXIT, COLLECTED };
 _Static_assert((int)MD_TASK_CALL_USER==PTRACE_SYSCALL_INFO_NONE
@@ -31,6 +37,56 @@ _Static_assert((int)MD_TASK_CALL_USER==PTRACE_SYSCALL_INFO_NONE
     && (int)MD_TASK_CALL_SECCOMP==PTRACE_SYSCALL_INFO_SECCOMP,"ptrace boundary values");
 static int trace(struct md_task_call *f,int request,void *address,void *data) {
     return f->trace(request,f->actor,address,data)<0 ? -errno : 0;
+}
+struct md_task_vectors {
+    uintptr_t note;
+    size_t size;
+    unsigned char data[];
+};
+void md_task_call_discard(struct md_task_call *f) {
+    if (!f->vectors) return;
+    free(f->vectors);
+    f->vectors=NULL;
+}
+/* A syscall preserves FPSIMD but clears scalable lanes, predicates, FFR
+ * and streaming mode. Only a loan between user instructions can interrupt
+ * a live vector computation. Keep one snapshot across collected effects. */
+static int save_vectors(struct md_task_call *f,uintptr_t note) {
+    union {
+        struct user_sve_header header;
+        unsigned char bytes[SVE_PT_SIZE(2,SVE_PT_REGS_SVE)];
+    } buf;
+    struct iovec io={&buf,sizeof(buf)};
+    int error=trace(f,PTRACE_GETREGSET,(void *)note,&io);
+    if (error) return error;
+    if (io.iov_len<sizeof(buf.header) || io.iov_len>sizeof(buf)) return -EPROTO;
+    if ((buf.header.flags&SVE_PT_REGS_MASK)!=SVE_PT_REGS_SVE) return 0;
+    size_t size=buf.header.size;
+    if (size<sizeof(buf.header) || size>buf.header.max_size) return -EPROTO;
+    struct md_task_vectors *v=malloc(sizeof(*v)+size);
+    if (!v) return -ENOMEM;
+    v->note=note; v->size=size;
+    if (size<=io.iov_len) memcpy(v->data,buf.bytes,size);
+    else {
+        io=(struct iovec){v->data,size};
+        error=trace(f,PTRACE_GETREGSET,(void *)note,&io);
+        if (error || io.iov_len!=size) { free(v); return error ? error : -EPROTO; }
+    }
+    f->vectors=v;
+    return 0;
+}
+static int shield(struct md_task_call *f) {
+    int error=0;
+    if (f->boundary==MD_TASK_CALL_USER) {
+        if (getauxval(AT_HWCAP2)&HWCAP2_SME) error=save_vectors(f,NT_ARM_SSVE);
+        if (!error && !f->vectors && (getauxval(AT_HWCAP)&HWCAP_SVE))
+            error=save_vectors(f,NT_ARM_SVE);
+        if (error) return error;
+    }
+    uint64_t blocked=md_signal_blockable_mask();
+    error=trace(f,PTRACE_SETSIGMASK,(void *)sizeof(blocked),&blocked);
+    if (error) md_task_call_discard(f);
+    return error;
 }
 static int regs(struct md_task_call *f,int request,struct user_pt_regs *r) {
     return md_task_registers_access(f->trace,f->actor,r,request==PTRACE_SETREGSET);
@@ -156,8 +212,7 @@ int md_task_call_begin(struct md_task_call *f,long (*operation)(int,pid_t,void *
     }
     if (!error) error=trace(f,PTRACE_GETSIGMASK,(void *)sizeof(f->mask),&f->mask);
     if (error) { *f=(struct md_task_call){0}; return error; }
-    uint64_t blocked=md_signal_blockable_mask();
-    error=trace(f,PTRACE_SETSIGMASK,(void *)sizeof(blocked),&blocked);
+    error=shield(f);
     if (error) { *f=(struct md_task_call){0}; return error; }
     f->stage=CALL_ENTRY;
     if (restarting) {
@@ -181,6 +236,13 @@ int md_task_call_begin(struct md_task_call *f,long (*operation)(int,pid_t,void *
 static int finish(struct md_task_call *f,int restore) {
     int error=restore ? regs(f,PTRACE_SETREGSET,&f->saved) : 0;
     if (!error && f->cancelled_entry) error=number(f,-1);
+    if (!error && f->vectors) {
+        struct md_task_vectors *v=f->vectors;
+        struct iovec io={v->data,v->size};
+        error=trace(f,PTRACE_SETREGSET,(void *)v->note,&io);
+        if (!error && io.iov_len!=v->size) error=-EPROTO;
+        if (!error) md_task_call_discard(f);
+    }
     if (!error) error=trace(f,PTRACE_SETSIGMASK,(void *)sizeof(f->mask),&f->mask);
     if (!error && f->restarting) {
         /* The first restart consumed the interrupt's pending kernel work.
@@ -221,8 +283,7 @@ int md_task_call_again(struct md_task_call *f,const struct md_task_call_argument
             || arguments->flags&~(MD_TASK_CALL_INTERRUPTIBLE|MD_TASK_CALL_TRACED)) return -EINVAL;
     int collected=f->stage==COLLECTED;
     if (!collected) {
-        uint64_t blocked=md_signal_blockable_mask();
-        int error=trace(f,PTRACE_SETSIGMASK,(void *)sizeof(blocked),&blocked);
+        int error=shield(f);
         if (error) return error;
     }
     f->arguments=*arguments; f->stage=CALL_ENTRY; f->effect=MD_EFFECT_UNSTARTED;

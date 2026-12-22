@@ -105,6 +105,7 @@ void memory_operation_discard(struct thread *t) {
     retry_clear(t,RETRY_MEMORY_ACCESS); t->memory_op.access_retry=NULL;
     if (t->memory_op.svc_pool) {
         struct svc_pool_mapping *owner=t->memory_op.svc_pool;
+        md_task_call_discard(&owner->call);
         CHECK(!md_resource_order_release(&owner->order));
         t->memory_op.svc_pool=NULL; free(owner);
     }
@@ -587,6 +588,7 @@ static void mapping_guard_release(struct mapping_owner *owner) {
 }
 
 static void mapping_release(struct mapping_owner *owner) {
+    md_task_call_discard(&owner->direct.call);
     /* A committed attachment has consumed pending. All other exits release
      * the reservation before dropping its address space. */
     if (owner->pending) CHECK(!md_shm_abort(&owner->pending));

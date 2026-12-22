@@ -8,6 +8,7 @@
 #include "test_fd_rights.h"
 #include "test_fd_count.h"
 #include <assert.h>
+#include <asm/hwcap.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +19,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -423,6 +425,55 @@ static int call_event(struct md_task_call *call,struct call_events *events) {
     }
     return md_task_call_event(call,status);
 }
+/* Stop between computing a vector and using it, with no guest syscall.
+ * Count only lanes where the predicate, FFR and data all survived. */
+extern long vector_pause(void);
+extern char vector_paused[];
+__asm__(".text\n.arch_extension sve\n.global vector_pause\nvector_pause:\n"
+    "ptrue p0.b\ndup z0.b,#7\nsetffr\n"
+    ".global vector_paused\nvector_paused:\nbrk #0\n"
+    "rdffr p1.b\nand p1.b,p0/z,p0.b,p1.b\ncmpeq p1.b,p1/z,z0.b,#7\n"
+    "cntp x0,p0,p1.b\ncntb x1\nsub x0,x1,x0\nret\n.arch_extension nosve\n");
+enum vector_loan { VECTOR_CONTROL, VECTOR_SINGLE, VECTOR_CHAIN, VECTOR_CANCEL };
+static void vector_context(enum vector_loan borrow) {
+    pid_t pid=md_test_fork_seized(TRACE_CALLS,MD_TEST_TRACE_RUNNING);
+    if (!pid) _exit(vector_pause()!=0);
+    int status=stop(pid);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status)==SIGTRAP);
+    struct user_pt_regs saved=get(pid);
+    assert(saved.pc==(uintptr_t)vector_paused);
+    if (borrow!=VECTOR_CONTROL) {
+        struct md_task_call call={0};
+        struct md_task_call_arguments args={.number=SYS_getpid};
+        assert(!md_task_call_begin(&call,trace,pid,MD_TASK_CALL_USER,&saved,
+            (uintptr_t)remote_call,(uintptr_t)remote_return,&args));
+        assert(call.vectors);
+        if (borrow==VECTOR_CANCEL) {
+            assert(!kill(pid,SIGKILL));
+            do { status=stop(pid); } while (WIFSTOPPED(status));
+            assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+            md_task_call_discard(&call);
+            assert(!call.vectors);
+            return;
+        }
+        int ready;
+        if (borrow==VECTOR_CHAIN) {
+            do { ready=md_task_call_collect(&call,stop(pid)); } while (!ready);
+            assert(ready==1 && call.result==pid && call.vectors);
+            assert(!md_task_call_again(&call,&args));
+        }
+        do { ready=md_task_call_event(&call,stop(pid)); } while (!ready);
+        assert(ready==1 && call.result==pid && !call.vectors);
+    }
+    struct user_pt_regs restored=get(pid);
+    check_registers(&saved,&restored);
+    restored.pc+=4;
+    struct iovec io={&restored,sizeof(restored)};
+    assert(!ptrace(PTRACE_SETREGSET,pid,(void *)NT_PRSTATUS,&io));
+    assert(!ptrace(PTRACE_CONT,pid,0,0));
+    status=stop(pid);
+    assert(WIFEXITED(status) && !WEXITSTATUS(status));
+}
 static void task_context(int protected,int interrupted,int boundary,int collected) {
     struct shared *shared=mmap(NULL,sizeof(*shared),PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0);
     assert(shared!=MAP_FAILED);
@@ -645,6 +696,7 @@ static void killed_injection(int protected,int boundary,int interruptible,int bl
             boundary,interruptible,blocked,caught,call.stage,status,result);
         assert(!result);
     }
+    md_task_call_discard(&call);
 }
 static volatile sig_atomic_t notification_signal_seen;
 static void notification_signal(int signal) { notification_signal_seen=signal; }
@@ -748,6 +800,13 @@ static void notification_injection(int protected,int interrupt,int retire,int co
 int main(void) {
     md_test_prepare_fd_export();
     unsigned before=md_test_open_fds();
+    if (getauxval(AT_HWCAP)&HWCAP_SVE) {
+        vector_context(VECTOR_CONTROL);
+        vector_context(VECTOR_SINGLE);
+        vector_context(VECTOR_CHAIN);
+        vector_context(VECTOR_CANCEL);
+        puts("PASS interrupted SVE computation: live lanes, predicates and FFR");
+    }
     for (int protected=0;protected<2;++protected) {
         notification_injection(protected,0,0,0);
         notification_injection(protected,0,1,0);

@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include "test_leader_exit.h"
 #include "test_wait_signal.h"
+#include "trace_stop_diagnostic.h"
 
 static void reap(pid_t child) {
     int status=0;
@@ -661,6 +662,10 @@ static void debugger_exec(void) {
         }
         assert(WIFSTOPPED(status));
         unsigned event=(unsigned)status>>16;
+        if (!event && WSTOPSIG(status)!=SIGSTOP && WSTOPSIG(status)!=SIGCHLD) {
+            report_unexpected_stop(pid,status);
+            assert(!"unexpected signal in nonleader exec");
+        }
         if (event==PTRACE_EVENT_CLONE || event==PTRACE_EVENT_EXEC) {
             unsigned long message=0;
             assert(!ptrace(PTRACE_GETEVENTMSG,pid,NULL,&message));

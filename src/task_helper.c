@@ -197,6 +197,7 @@ static void clear_release(struct helper *m) {
     free(m->scan); m->scan=NULL;
 }
 static void dispose(struct helper *m) {
+    md_task_call_discard(&m->parent_call);
     clear_release(m);
     struct md_task_helpers *manager=m->manager;
     md_task_wait_untrack(manager->callbacks.wait,&m->wait_member);

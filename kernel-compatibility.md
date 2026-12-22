@@ -984,6 +984,14 @@ Native-call completion uses SYSCALL exit rather than executing a return BRK.
 A baseline PTRACE_INTERRUPT yields a non-syscall boundary before restoring USER
 registers, including ARM64's hidden-at-syscall-stop x7. The executor owns these
 interrupts and its resume mode across foreign interrupts and group-stop wakes.
+When borrowing an interrupted user computation, the executor preserves live
+scalable registers via `NT_ARM_SVE` (or `NT_ARM_SSVE` in streaming mode) on
+hosts advertising the corresponding HWCAP. A service syscall must not clear
+predicates, FFR or upper vector lanes between guest instructions. FPSIMD-only
+state needs no writeback; ordinary syscall stops need no vector query.
+`component_fd_filter_remote` compares a suspended SVE computation with and
+without a borrowed call on SVE hosts.
+
 Injected ERESTART results wait for the kernel's restarted entry, including
 restart_block via restart_syscall; they are not completed results or userspace
 retries. Tests retain blocked SIGTRAP/SIG_IGN, masks, pending signalfd readiness,

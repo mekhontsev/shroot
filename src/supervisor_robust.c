@@ -502,6 +502,7 @@ static void retained_retirement_finish(int completed) {
     CHECK(!md_task_quiesce_release(retained_barrier));
     if (r->synthetic) t->kernel_stopped=0;
     if (completed) retained_memory_release(r->memory);
+    md_task_call_discard(&r->reap.call);
     free(r); retained_retirement=NULL;
     task_action_unpark();
 }
@@ -666,6 +667,8 @@ static void retained_retirement_progress(void) {
     CHECK(checkpoint>=0);
     enum md_task_call_boundary boundary=(enum md_task_call_boundary)info.op;
     if (checkpoint && boundary==MD_TASK_CALL_ENTRY) boundary=MD_TASK_CALL_EMULATED_ENTRY;
+    SUPERVISOR_TRACE("PROBE retirement-borrow pid=%d boundary=%d pc=%#lx\n",
+        t->pid,boundary,(unsigned long)saved.pc);
     /* Direct children are held with the parent group: a private notice
      * cannot coalesce a new real terminal notice during exact reaping. */
     int error=md_task_child_reap_begin(&r->reap,native_trace,t->pid,t->tgid,m->retained.actor,
@@ -874,6 +877,7 @@ void retained_destroy(void) {
         if (r->borrowed) md_task_quiesce_return(retained_barrier,r->actor->pid);
         md_buffer_release(&r->buffer);
         md_resource_order_release(&r->order);
+        md_task_call_discard(&r->reap.call);
         free(r); retained_retirement=NULL;
     }
     md_task_quiesce_destroy(retained_barrier); retained_barrier=NULL;

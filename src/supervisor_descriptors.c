@@ -244,6 +244,7 @@ static void copy_discard(struct thread *t) {
     struct fd_copied_flags *copy=t->descriptors.copied;
     if (!copy) return;
     if (copy->call.stage) md_task_checkpoint_restore(&checkpoints,t->pid);
+    md_task_call_discard(&copy->call);
     free(copy); t->descriptors.copied=NULL;
 }
 
