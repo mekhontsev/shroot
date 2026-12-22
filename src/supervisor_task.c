@@ -330,7 +330,6 @@ void release_thread(struct thread *t) {
     process_notice_discard(t);
     image_layout_discard(t);
     int buffered=t->fs.buffer.pool || t->fs.call || t->fs.waiting || t->action || t->debug.wait_output;
-    debugger_wait_release(t);
     retained_detach(t);
     entry_fence_cancel(t);
     if (entry_fence_owner==t) entry_fence_owner=NULL;

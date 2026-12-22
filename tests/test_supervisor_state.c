@@ -7360,9 +7360,10 @@ static void debugger_shared_waits(void) {
     const struct md_debugger_host host={.wait_children=wait_test_children,.complete=wait_test_complete,
         .wait=debugger_wait,.wait_admit=debugger_wait_admit,.wait_wake=debugger_wait_wake,
         .parent=debug_wait_parent,.group=debug_wait_group,.reaped=debug_wait_reaped};
-    for (unsigned id=0;id<2;++id) for (unsigned mode=0;mode<5;++mode) {
+    for (unsigned id=0;id<2;++id) for (unsigned mode=0;mode<6;++mode) {
         struct md_entry_channel channel={0};
         struct thread t={.pid=getpid(),.tgid=getpid(),.memory=md_memory_new(),
+            .fs.open.fd=-1,.proc.image_fd=-1,.control.mapping_fd=-1,
             .entry={.control=&channel,.origin=ENTRY_ADMISSION}};
         assert(t.memory && !md_memory_buffers_prepare(t.memory,1,sizeof(union md_process_wait),0,0));
         assert(!md_memory_buffers_mapped(t.memory,0x100000,md_buffers_size(md_memory_buffers(t.memory))));
@@ -7380,12 +7381,18 @@ static void debugger_shared_waits(void) {
         assert(atomic_load(&channel.state)==MD_ENTRY_NATIVE && channel.native.number==call.nr);
         assert(channel.native.args[id ? 3 : 2]&WNOHANG);
         assert(channel.native.args[id ? 2 : 1]>=0x100000);
-        if (mode==1 || mode==2) {
+        if (mode==1 || mode==2 || mode==5) {
             channel.native.result=0; atomic_store(&channel.native.state,MD_NATIVE_DONE);
             channel.call.reserved=MD_ENTRY_EFFECT_DONE; entry_control(t.pid,&channel);
             assert(t.entry.wait_complete==debugger_entry_woken && !t.entry.effect && !wait_test_done);
             assert(!t.debug.wait_output && !pid_collection_waiting(&t));
-            if (mode==2) { debug_stop_reply=&channel; entry_wait_complete(&t,-EINTR); }
+            if (mode==5) {
+                /* The wait dies at the exit stop, not at the later final reap. */
+                adapter_discard(&t);
+                assert(!__real_md_debugger_active(debugger));
+                md_debugger_child_changed(debugger,1);
+                assert(!wait_test_done);
+            } else if (mode==2) { debug_stop_reply=&channel; entry_wait_complete(&t,-EINTR); }
             else {
                 /* A synchronous wake can consume/remove its own model node. */
                 wait_test_last=0;

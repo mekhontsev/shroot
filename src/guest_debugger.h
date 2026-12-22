@@ -90,6 +90,7 @@ static inline int md_debugger_stop_pending(struct md_debugger *d,pid_t pid) {
     return md_debugger_stop_state(d,pid)==MD_DEBUG_STOP_REQUESTED;
 }
 int md_debugger_active(struct md_debugger *);
+void md_debugger_describe(struct md_debugger *,pid_t,int fd);
 int md_debugger_boundary(struct md_debugger *, pid_t);
 int md_debugger_newborn(struct md_debugger *, pid_t);
 int md_debugger_syscall_observed(struct md_debugger *,pid_t,const struct ptrace_syscall_info *);
@@ -97,6 +98,8 @@ int md_debugger_syscall_observed(struct md_debugger *,pid_t,const struct ptrace_
 int md_debugger_syscall_entry(struct md_debugger *,pid_t,struct seccomp_data *);
 /* Optional captured result when the application supplied no output pointer. */
 void md_debugger_wait_complete(struct md_debugger *,pid_t,long,const union md_process_wait *);
+/* The old syscall no longer exists after exit/exec; never deliver a wake to it. */
+void md_debugger_wait_discard(struct md_debugger *,pid_t);
 /* Zero means event wake; -512 requests kernel-owned restart/signal delivery. */
 void md_debugger_wait_resumed(struct md_debugger *, pid_t, long);
 void md_debugger_rekey(struct md_debugger *, pid_t, pid_t);

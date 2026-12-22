@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <linux/audit.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ptrace.h>
 #include <linux/ptrace.h>
@@ -403,6 +404,15 @@ pid_t md_debugger_stop_owner(struct md_debugger *d,pid_t target) {
     return inferior_stop(p)==MD_DEBUG_STOP_HELD ? p->owner : 0;
 }
 int md_debugger_active(struct md_debugger *d) { return d->inferiors!=NULL || d->waiters!=NULL; }
+void md_debugger_describe(struct md_debugger *d,pid_t pid,int fd) {
+    if (!d) return;
+    struct inferior *p=find(d,pid);
+    if (p) dprintf(fd,"Shroot: inferior pid=%d visible=%d tracer=%d stopped=%d status=%#x queued=%d pending=%d terminal=%d\n",
+        pid,p->number,p->owner,p->stopped,p->status,!!p->ready_previous,p->pending,p->terminal);
+    for (struct waiting *w=d->waiters;w;w=w->next) if (w->pid==pid)
+        dprintf(fd,"Shroot: debugger wait pid=%d probing=%d retry=%d filtered=%d candidates=%zu/%zu\n",
+            pid,w->probing,w->retry,w->filtered,w->candidate,w->count);
+}
 int md_debugger_newborn(struct md_debugger *d, pid_t pid) {
     struct inferior *p=find(d,pid);
     return p && md_debugger_stop(d,pid,p->seized ? (SIGTRAP<<8)|0x7f|(PTRACE_EVENT_STOP<<16)
@@ -430,7 +440,14 @@ int md_debugger_syscall_observed(struct md_debugger *d,pid_t pid,const struct pt
     p->syscall=*info;
     return stopped;
 }
+void md_debugger_wait_discard(struct md_debugger *d,pid_t pid) {
+    if (!d) return;
+    for (struct waiting **at=&d->waiters;*at;at=&(*at)->next) if ((*at)->pid==pid) {
+        struct waiting *w=*at; *at=w->next; wait_free(w); return;
+    }
+}
 void md_debugger_exit(struct md_debugger *d, pid_t pid, int status, pid_t parent) {
+    md_debugger_wait_discard(d,pid);
     struct inferior *ending=find(d,pid);
     /* A subreaper can adopt a live inferior after attachment or exec. Only
      * a leader has a native parent wait result. Once published, a separate
@@ -460,14 +477,6 @@ void md_debugger_exit(struct md_debugger *d, pid_t pid, int status, pid_t parent
             free(p);
         } else at=&p->next;
     }
-    struct waiting **waiting=&d->waiters;
-    while (*waiting) {
-        struct waiting *w=*waiting;
-        if (w->pid==pid) {
-            *waiting=w->next;
-            wait_free(w);
-        } else waiting=&w->next;
-    }
     if (notify) wake(d,notify);
     /* Real children already publish a kernel SIGCHLD, respecting SIG_IGN and
      * SA_NOCLDWAIT. Only the synthetic tracer relationship needs a notice. */
@@ -487,11 +496,8 @@ void md_debugger_rekey(struct md_debugger *d, pid_t old, pid_t pid) {
         if (p->owner==old) p->owner=pid;
         at=&p->next;
     }
-    struct waiting **w=&d->waiters;
-    while (*w) {
-        if ((*w)->pid==old) { struct waiting *gone=*w; *w=gone->next; wait_free(gone); }
-        else w=&(*w)->next;
-    }
+    md_debugger_wait_discard(d,old);
+    md_debugger_wait_discard(d,pid);
 }
 static unsigned long supported_options(const struct md_debugger *d) {
     return PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACEFORK|PTRACE_O_TRACEVFORK|PTRACE_O_TRACECLONE

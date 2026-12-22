@@ -115,6 +115,8 @@ static void buffer_publication_release(struct thread *t) {
 }
 
 void adapter_discard(struct thread *t) {
+    md_debugger_wait_discard(debugger,t->pid);
+    debugger_wait_release(t);
     transfer_discard(t);
     entry_wait_end(t);
     ipc_unwatch(t);

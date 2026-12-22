@@ -427,13 +427,25 @@ static void describe_pending_tasks(void) {
         if (!group) ++total;
         if (shown==16 || (t->pid==t->tgid)!=!group) continue;
         ++shown;
-        fprintf(stderr,"Shroot: pending pid=%d tgid=%d phase=%d stopped=%d resume=%d listening=%d interrupt=%d syscall=%d buffer=%d broker=%d ipc=%d outgoing=%d action=%d readiness=%d\n",
+        char path[64],native_call[20]="unknown";
+        snprintf(path,sizeof(path),"/proc/%d/syscall",t->pid);
+        FILE *snapshot=fopen(path,"re");
+        if (snapshot) { if (fscanf(snapshot,"%19s",native_call)!=1) strcpy(native_call,"unknown"); fclose(snapshot); }
+        fprintf(stderr,"Shroot: pending pid=%d tgid=%d phase=%d stopped=%d resume=%d listening=%d interrupt=%d lastRequest=%d nativeCall=%s buffer=%d broker=%d ipc=%d outgoing=%d action=%d readiness=%d\n",
             t->pid,t->tgid,t->phase,t->kernel_stopped,t->kernel_resume,t->listening,t->interrupt_pending,t->execution.request.nr,
-            t->fs.call!=NULL,t->broker_completion!=NULL,t->io.pending!=NULL,t->io.outgoing!=NULL,
+            native_call,t->fs.call!=NULL,t->broker_completion!=NULL,t->io.pending!=NULL,t->io.outgoing!=NULL,
             t->action!=NULL,t->readiness!=NULL);
         selector_describe_pending(t);
+        md_debugger_describe(debugger,t->pid,STDERR_FILENO);
+        if (t->resume_lost || t->terminal_stop || t->robust.stage || t->robust.departing || t->memory_op.resume)
+            fprintf(stderr,"Shroot: pending continuation pid=%d lost=%d terminal=%d robust=%d departing=%d resumeQueued=%d\n",
+                t->pid,t->resume_lost,t->terminal_stop,t->robust.stage,!!t->robust.departing,t->memory_op.resume);
     }
     if (total>shown) fprintf(stderr,"Shroot: pending tasks shown=%u total=%u\n",shown,total);
+    if (retained_retirement) fprintf(stderr,"Shroot: retained retirement actor=%d child=%d stage=%d reap=%d\n",
+        retained_retirement->actor->pid,retained_retirement->memory->retained.actor,
+        retained_retirement->stage,retained_retirement->reap.stage);
+    if (retained_barrier) md_task_quiesce_describe(retained_barrier,STDERR_FILENO);
     if (task_action_execution) {
         struct task_action *owner=task_action_execution;
         fprintf(stderr,"Shroot: task action requester=%d actor=%d stage=%d brokerBorrowed=%d\n",
