@@ -943,6 +943,43 @@ static void retained_retirement_shared_parent(void) {
     threads=saved; statistics=previous;
     puts("PASS private-child retirement: one blocked-group scan per pass, no repeated actor search for adopted siblings");
 }
+static void retained_retirement_already_stopped(void) {
+    /* A stopped parent awaiting FD coverage is immediately borrowable. No
+     * interrupt (and hence no new kernel event) will drive the first step. */
+    struct task_action action={0};
+    struct thread parent={.pid=MODEL_TID,.tgid=MODEL_TID,.born=1,.ready=1,.entered=1,
+        .initial_stop=1,.kernel_stopped=1,.action=&action,.memory=md_memory_new()};
+    struct retained_memory child={.retained.actor=MODEL_TID-1,.ready=1,.retiring=1,.killed=1};
+    int saved_fd=fd_ready,saved_ready=task_continuations_ready;
+    struct thread *saved=threads;
+    assert(!retained_work && !retained_barrier && !retained_retirement && !quiescence_busy(NULL));
+    assert(!thread_index[parent.pid%THREAD_BUCKETS] && parent.memory);
+    assert(!md_memory_buffers_prepare(parent.memory,1,sizeof(struct md_task_child_reap_scratch),0,1));
+    fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd_ready>=0);
+    threads=&parent; thread_index[parent.pid%THREAD_BUCKETS]=&parent;
+    retained_parent(&child,&parent,0);
+    retained_schedule(&child);
+    assert(task_action_borrowable(&parent,NULL));
+    md_task_wait_track(&task_wait,&child.wait,child.retained.actor);
+    md_task_wait_guard_exit(&task_wait,&child.wait);
+    retained_progress();
+    struct retained_retirement *r=retained_retirement;
+    assert(r && r->actor==&parent && r->borrowed && r->stage==1);
+    assert(child.notice_committed && child.wait.exit_state==MD_EXIT_DELIVER);
+    retained_progress();
+    assert(retained_retirement==r && r->stage==1 && !retained_runnable());
+    retained_retirement_finish(0);
+    int status;
+    assert(!retained_take(&status,NULL) && !retained_barrier && parent.kernel_stopped);
+    md_task_wait_untrack(&task_wait,&child.wait);
+    private_notice_end(&child,0);
+    retained_unschedule(&child);
+    retained_detach(&parent);
+    md_memory_release(parent.memory);
+    thread_index[parent.pid%THREAD_BUCKETS]=NULL; threads=saved;
+    close(fd_ready); fd_ready=saved_fd; task_continuations_ready=saved_ready;
+    puts("PASS private-child retirement: already stopped parent releases guarded exit without another event");
+}
 static void retained_retirement_notice(void) {
     pid_t self=getpid();
     struct thread parent={.pid=self,.tgid=self};
@@ -10034,8 +10071,10 @@ static void debugger_boundary_demand(void) {
     struct md_debugger_host host={.trace=native_trace,.group=debugger_test_group,.parent=debugger_test_parent,
         .attachable=debugger_test_attachable,.observe=debugger_test_observe,
         .options=debugger_test_options,.interrupt=debugger_interrupt,.complete=debugger_test_complete,
-        .uid=debugger_test_uid,.usage=debugger_test_usage};
-    struct thread t={.pid=123,.phase=IDLE,.kernel_stopped=1,.memory=md_memory_new()};
+        .uid=debugger_test_uid,.usage=debugger_test_usage,.resume=debugger_index_resume};
+    struct thread requester={.pid=getpid()};
+    struct thread t={.pid=123,.phase=IDLE,.kernel_stopped=1,.memory=md_memory_new(),
+        .born=1,.initial_stop=1,.ready=1};
     assert(t.memory);
     struct md_svc_registry *r=md_svc_registry_new(MD_SVC_POOL_SIZE,0x4000,0x5000); assert(r);
     r->disabled=1; r->pause_reasons=MD_SVC_PAUSE_DEBUGGER;
@@ -10050,16 +10089,26 @@ static void debugger_boundary_demand(void) {
     call.args[0]=PTRACE_INTERRUPT;
     assert(md_debugger_call(debugger,getpid(),call) && !debugger_result);
     assert(md_debugger_stop_pending(debugger,t.pid));
+    assert(!task_action_borrowable(&t,&requester));
     assert(debugger_boundary(&t) && debugger_boundary_queries==3);
     assert(md_debugger_stop_owner(debugger,t.pid)==getpid());
+    assert(task_action_borrowable(&t,&requester));
     assert(!debugger_boundary(&t) && debugger_boundary_queries==3);
     const int stops[]={(SIGTRAP|0x80)<<8|0x7f,(SIGUSR1<<8)|0x7f,
         (PTRACE_EVENT_SECCOMP<<16)|(SIGTRAP<<8)|0x7f};
+    struct seccomp_data resume={.nr=SYS_ptrace,.args={PTRACE_CONT,t.pid}};
     for (unsigned i=0;i<sizeof(stops)/sizeof(*stops);++i) {
         assert(md_debugger_call(debugger,getpid(),call) && !debugger_result);
-        assert(md_debugger_stop_owner(debugger,t.pid)!=getpid());
+        assert(md_debugger_stop_owner(debugger,t.pid)==getpid());
+        assert(task_action_borrowable(&t,&requester));
+        assert(!task_action_borrowable(&t,NULL));
+        assert(!md_debugger_boundary(debugger,t.pid));
+        assert(md_debugger_call(debugger,getpid(),resume) && !debugger_result);
+        assert(!md_debugger_stop_owner(debugger,t.pid) && md_debugger_stop_pending(debugger,t.pid));
+        assert(!task_action_borrowable(&t,&requester));
         assert(md_debugger_stop(debugger,t.pid,stops[i],NULL,0));
         assert(md_debugger_stop_owner(debugger,t.pid)==getpid());
+        assert(!md_debugger_stop_pending(debugger,t.pid));
     }
     md_debugger_destroy(debugger); debugger=NULL;
     thread_index[t.pid%THREAD_BUCKETS]=NULL; checkpoints.trace=NULL;
@@ -12800,6 +12849,7 @@ int main(int argc,char **argv) {
     retained_registration_cancel();
     retained_actor_lifetimes();
     retained_retirement_shared_parent();
+    retained_retirement_already_stopped();
     retained_retirement_notice();
     private_wait_selection();
     with_buffer_wakeup(private_wait_buffer_cancel);

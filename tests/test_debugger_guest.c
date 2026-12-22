@@ -621,7 +621,7 @@ static void pidfd_copy_position(void) {
     assert(!close(replaced));
     assert(!close(copy) && !close(target) && !close(ready[0]) && !close(release[1]));
 }
-static void pidfd_copy_stopped(void) {
+static void pidfd_copy_stopped(int interrupt_again) {
     /* A debugger holds the stop while a different process (the parent)
      * copies an OFD. Neither operation depends on the debugger continuing. */
     int channel[2];
@@ -665,6 +665,9 @@ static void pidfd_copy_stopped(void) {
     struct user_pt_regs saved,actual;
     struct iovec io={&saved,sizeof(saved)};
     assert(!ptrace(PTRACE_GETREGSET,child,NT_PRSTATUS,&io) && io.iov_len==sizeof(saved));
+    /* A second interrupt is owed on continuation. It must neither block
+     * the copy at the current stop nor be consumed by the borrowed call. */
+    if (interrupt_again) assert(!ptrace(PTRACE_INTERRUPT,child,0,0));
     assert(write(channel[0],"x",1)==1);
     /* Sample the stopped image during the handoff as well as after it. */
     for (unsigned i=0;i<=8;i++) {
@@ -672,6 +675,10 @@ static void pidfd_copy_stopped(void) {
         io=(struct iovec){&actual,sizeof(actual)};
         assert(!ptrace(PTRACE_GETREGSET,child,NT_PRSTATUS,&io) && io.iov_len==sizeof(actual));
         assert(!memcmp(&actual,&saved,sizeof(saved)));
+    }
+    if (interrupt_again) {
+        assert(!ptrace(PTRACE_CONT,child,0,0));
+        assert((unsigned)stop(child)>>16==PTRACE_EVENT_STOP);
     }
     assert(!ptrace(PTRACE_DETACH,child,0,0));
     assert(write(channel[0],"x",1)==1 && !close(channel[0]));
@@ -817,7 +824,8 @@ static void pidfd_copy_test(void) {
     pidfd_copy_watch(1);
     pidfd_copy_watch(0);
     pidfd_copy_position();
-    pidfd_copy_stopped();
+    pidfd_copy_stopped(0);
+    pidfd_copy_stopped(1);
     for (unsigned self=0;self<2;++self) for (unsigned query=0;query<3;++query) {
         int nr=query ? SYS_rt_sigprocmask : SYS_getpid;
         int continuing=query==2;

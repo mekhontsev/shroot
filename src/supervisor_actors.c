@@ -998,21 +998,17 @@ int task_action_borrowable(struct thread *p,struct thread *requester) {
         || (p->action && !task_action_call(p->action)->stage));
     int mapping_active=p->memory_op.mapping
         && md_fd_order_state(&p->memory_op.mapping->files)!=MD_RESOURCE_ORDER_QUEUED;
-    int traced=md_debugger_traced(debugger,p->pid);
-    /* A stable stop is a continuation, not a lock on the files table.
-     * The operation checks access separately. A concurrent debugger request
-     * waits for the borrowed registers to be restored in task_access_defer. */
-    int debug_held=traced && requester && p->kernel_stopped && debugger_at_boundary(p)
-        && md_debugger_stop_owner(debugger,p->pid);
-    /* Tracing does not own a running task. Borrow its exact kernel boundary
-     * while preserving debugger state, just as for an untraced task. Excluding
-     * it could strand a temporary FD behind the table turn needed by every
-     * peer. A pending interrupt still belongs to the debugger. */
-    int debug_running=traced && md_debugger_running(debugger,p->pid);
+    /* A running inferior is like any other task. The debugger owns the
+     * transition to a stop, but a published stop is a stable continuation.
+     * Access is checked separately; task_access_defer protects its registers. */
+    enum md_debugger_stop_state stop=md_debugger_stop_state(debugger,p->pid);
+    if (stop==MD_DEBUG_STOP_REQUESTED) return 0;
+    int debug_held=stop==MD_DEBUG_STOP_HELD;
+    if (debug_held && (!requester || !p->kernel_stopped || !debugger_at_boundary(p))) return 0;
     return p->ready && !birth_stop_pending(p) && !p->resume_lost && !p->terminal_stop
         && !p->listening && !p->process_op.vfork_child && !p->interrupt_pending && !p->signals.return_pending
         && !mapping_active && !p->memory_op.capture && !p->memory_op.svc_pool
-        && !p->descriptors.running && (!traced || debug_held || debug_running)
+        && !p->descriptors.running
         && !md_task_helper_owns(helpers,p->pid,p->pid)
         && (waiter || debug_held || (p->freezer_resume && debugger_at_boundary(p))
             /* A provider owns the pending operation, not this native wait.

@@ -259,8 +259,10 @@ may borrow an acknowledged guest-boundary stop for an independently authorized
 operation, including a parent's `pidfd_getfd` while a debugger holds the child
 stopped. A concurrent debugger request waits for the original context to be
 restored. The debugger retains its stop, registers and siginfo; no inferior
-user code runs and no internal stop is published. Pending stop delivery and
-active adapter work remain ineligible. Ordinary launches gain no new polling.
+user code runs and no internal stop is published. An interrupt requested while
+stopped belongs to the next continuation, so it neither blocks the borrow nor
+is consumed by it. A stop still awaiting publication and active adapter work
+remain ineligible. Ordinary launches gain no new polling.
 
 Native-only poll/select/epoll fallback also leaves the adapter before waiting.
 An inherited readiness selector can still intercept these calls after its last

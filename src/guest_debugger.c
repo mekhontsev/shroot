@@ -390,17 +390,17 @@ pid_t md_debugger_owner(struct md_debugger *d,pid_t pid) {
     struct inferior *p=find(d,pid);
     return p && !p->terminal ? p->owner : 0;
 }
+static enum md_debugger_stop_state inferior_stop(const struct inferior *p) {
+    if (!p || p->terminal) return MD_DEBUG_STOP_NONE;
+    if (p->stopped) return MD_DEBUG_STOP_HELD;
+    return p->pending ? MD_DEBUG_STOP_REQUESTED : MD_DEBUG_STOP_NONE;
+}
+enum md_debugger_stop_state md_debugger_stop_state(struct md_debugger *d,pid_t pid) {
+    return inferior_stop(d ? find(d,pid) : NULL);
+}
 pid_t md_debugger_stop_owner(struct md_debugger *d,pid_t target) {
     struct inferior *p=d ? find(d,target) : NULL;
-    return p && p->stopped && !p->terminal && !p->pending ? p->owner : 0;
-}
-int md_debugger_running(struct md_debugger *d,pid_t target) {
-    struct inferior *p=d ? find(d,target) : NULL;
-    return p && !p->terminal && !p->stopped && !p->pending;
-}
-int md_debugger_stop_pending(struct md_debugger *d,pid_t pid) {
-    struct inferior *p=d ? find(d,pid) : NULL;
-    return p && !p->terminal && !p->stopped && p->pending;
+    return inferior_stop(p)==MD_DEBUG_STOP_HELD ? p->owner : 0;
 }
 int md_debugger_active(struct md_debugger *d) { return d->inferiors!=NULL || d->waiters!=NULL; }
 int md_debugger_newborn(struct md_debugger *d, pid_t pid) {
@@ -409,8 +409,7 @@ int md_debugger_newborn(struct md_debugger *d, pid_t pid) {
         : (SIGSTOP<<8)|0x7f,NULL,0);
 }
 int md_debugger_boundary(struct md_debugger *d, pid_t pid) {
-    struct inferior *p=find(d,pid);
-    return p && !p->stopped && p->pending ? md_debugger_newborn(d,pid) : 0;
+    return md_debugger_stop_pending(d,pid) ? md_debugger_newborn(d,pid) : 0;
 }
 int md_debugger_syscall_entry(struct md_debugger *d,pid_t pid,struct seccomp_data *call) {
     struct inferior *p=find(d,pid);

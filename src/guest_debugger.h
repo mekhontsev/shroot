@@ -81,10 +81,14 @@ int md_debugger_step(struct md_debugger *, pid_t);
 int md_debugger_resume_request(struct md_debugger *,pid_t);
 int md_debugger_traced(struct md_debugger *, pid_t);
 pid_t md_debugger_owner(struct md_debugger *, pid_t);
-/* A published stop with no pending interrupt. This grants no inspection rights. */
+/* A published stop stays held until continuation, even with a further
+ * interrupt queued. This grants no inspection rights. */
+enum md_debugger_stop_state { MD_DEBUG_STOP_NONE, MD_DEBUG_STOP_REQUESTED, MD_DEBUG_STOP_HELD };
+enum md_debugger_stop_state md_debugger_stop_state(struct md_debugger *,pid_t);
 pid_t md_debugger_stop_owner(struct md_debugger *,pid_t target);
-int md_debugger_running(struct md_debugger *, pid_t target);
-int md_debugger_stop_pending(struct md_debugger *,pid_t);
+static inline int md_debugger_stop_pending(struct md_debugger *d,pid_t pid) {
+    return md_debugger_stop_state(d,pid)==MD_DEBUG_STOP_REQUESTED;
+}
 int md_debugger_active(struct md_debugger *);
 int md_debugger_boundary(struct md_debugger *, pid_t);
 int md_debugger_newborn(struct md_debugger *, pid_t);

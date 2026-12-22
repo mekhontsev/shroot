@@ -545,57 +545,7 @@ void retained_barrier_blocked(pid_t pid) {
     retained_retirement_finish(0);
 }
 
-static void retained_retirement_progress(void) {
-    struct retained_retirement *r=retained_retirement;
-    if (r) {
-        if (!r->borrowed && !md_task_quiesce_ready(retained_barrier)) return;
-        struct retained_memory *m=r->memory;
-        struct thread *t=r->actor;
-        if (!r->borrowed) {
-            struct md_task_quiesce_stop stop;
-            CHECK(!md_task_quiesce_borrow(retained_barrier,t->pid,&stop));
-            r->borrowed=1; r->synthetic=stop.kind==MD_TASK_QUIESCE_SYNTHETIC;
-            if (stop.kind==MD_TASK_QUIESCE_EVENT) {
-                unsigned event=(unsigned)stop.status>>16;
-                if (event!=PTRACE_EVENT_SECCOMP && (event || WSTOPSIG(stop.status)!=(SIGTRAP|0x80))) {
-                    /* No child has been killed yet. Replay a real signal or
-                     * lifecycle event before borrowing the next boundary. */
-                    retained_retirement_finish(0); return;
-                }
-            }
-        }
-        if (!r->stage) {
-            CHECK(md_resource_order_state(&r->order)==MD_RESOURCE_ORDER_RUNNING);
-            CHECK(!md_buffers_take_reserved(md_memory_buffers(t->memory),&r->buffer));
-            r->peer=md_memory_buffer_address(t->memory,&r->buffer);
-            m->notice_committed=1;
-            md_task_wait_release_exit(&task_wait,&m->wait);
-            retained_retire_child(m);
-            r->stage=1;
-        }
-        if (!m->dead || r->stage!=1) return;
-        struct user_pt_regs saved;
-        struct ptrace_syscall_info info={0};
-        if (!registers(t->pid,&saved)
-                || !tracee_request(t,PTRACE_GET_SYSCALL_INFO,(void *)sizeof(info),&info,"retirement-boundary")) {
-            retained_retirement_finish(0); return;
-        }
-        int checkpoint=task_checkpoint_borrow(t,&r->checkpoint_suspended);
-        CHECK(checkpoint>=0);
-        enum md_task_call_boundary boundary=(enum md_task_call_boundary)info.op;
-        if (checkpoint && boundary==MD_TASK_CALL_ENTRY) boundary=MD_TASK_CALL_EMULATED_ENTRY;
-        /* Direct children are held with the parent group: a private notice
-         * cannot coalesce a new real terminal notice during exact reaping. */
-        int error=md_task_child_reap_begin(&r->reap,native_trace,t->pid,t->tgid,m->retained.actor,
-            boundary,&saved,abi.task_call,abi.task_return,&r->scratch,r->peer,NULL);
-        if (error) {
-            CHECK(error==-ESRCH); t->resume_lost=1;
-            if (!r->reap.call.stage) retained_retirement_finish(0);
-            return;
-        }
-        r->stage=2; t->kernel_stopped=0;
-        return;
-    }
+static void retained_retirement_begin(void) {
     if (quiescence_busy(NULL) || retained_barrier) return;
     /* One event-loop turn cannot release a blocked parent group midway
      * through this scan. Many adopted actors therefore share one check. */
@@ -651,7 +601,7 @@ static void retained_retirement_progress(void) {
         int stopped=actor->kernel_stopped;
         int borrowed=md_broker_native_borrow(broker,actor->pid,&stopped);
         if (borrowed<0) continue;
-        r=calloc(1,sizeof(*r)); CHECK(r);
+        struct retained_retirement *r=calloc(1,sizeof(*r)); CHECK(r);
         r->memory=m; r->actor=actor; r->broker_borrowed=borrowed;
         /* Never stop writers while waiting behind their memory transaction.
          * Retirement can retry at the next owner completion; no private child
@@ -672,6 +622,60 @@ static void retained_retirement_progress(void) {
         CHECK(!md_task_quiesce_stop(retained_barrier));
         return;
     }
+}
+
+static void retained_retirement_progress(void) {
+    /* A stopped parent and its peers may already satisfy the barrier.
+     * In that case no interrupt will bring us back to start retirement. */
+    if (!retained_retirement) retained_retirement_begin();
+    struct retained_retirement *r=retained_retirement;
+    if (!r) return;
+    if (!r->borrowed && !md_task_quiesce_ready(retained_barrier)) return;
+    struct retained_memory *m=r->memory;
+    struct thread *t=r->actor;
+    if (!r->borrowed) {
+        struct md_task_quiesce_stop stop;
+        CHECK(!md_task_quiesce_borrow(retained_barrier,t->pid,&stop));
+        r->borrowed=1; r->synthetic=stop.kind==MD_TASK_QUIESCE_SYNTHETIC;
+        if (stop.kind==MD_TASK_QUIESCE_EVENT) {
+            unsigned event=(unsigned)stop.status>>16;
+            if (event!=PTRACE_EVENT_SECCOMP && (event || WSTOPSIG(stop.status)!=(SIGTRAP|0x80))) {
+                /* No child has been killed yet. Replay a real signal or
+                 * lifecycle event before borrowing the next boundary. */
+                retained_retirement_finish(0); return;
+            }
+        }
+    }
+    if (!r->stage) {
+        CHECK(md_resource_order_state(&r->order)==MD_RESOURCE_ORDER_RUNNING);
+        CHECK(!md_buffers_take_reserved(md_memory_buffers(t->memory),&r->buffer));
+        r->peer=md_memory_buffer_address(t->memory,&r->buffer);
+        m->notice_committed=1;
+        md_task_wait_release_exit(&task_wait,&m->wait);
+        retained_retire_child(m);
+        r->stage=1;
+    }
+    if (!m->dead || r->stage!=1) return;
+    struct user_pt_regs saved;
+    struct ptrace_syscall_info info={0};
+    if (!registers(t->pid,&saved)
+            || !tracee_request(t,PTRACE_GET_SYSCALL_INFO,(void *)sizeof(info),&info,"retirement-boundary")) {
+        retained_retirement_finish(0); return;
+    }
+    int checkpoint=task_checkpoint_borrow(t,&r->checkpoint_suspended);
+    CHECK(checkpoint>=0);
+    enum md_task_call_boundary boundary=(enum md_task_call_boundary)info.op;
+    if (checkpoint && boundary==MD_TASK_CALL_ENTRY) boundary=MD_TASK_CALL_EMULATED_ENTRY;
+    /* Direct children are held with the parent group: a private notice
+     * cannot coalesce a new real terminal notice during exact reaping. */
+    int error=md_task_child_reap_begin(&r->reap,native_trace,t->pid,t->tgid,m->retained.actor,
+        boundary,&saved,abi.task_call,abi.task_return,&r->scratch,r->peer,NULL);
+    if (error) {
+        CHECK(error==-ESRCH); t->resume_lost=1;
+        if (!r->reap.call.stage) retained_retirement_finish(0);
+        return;
+    }
+    r->stage=2; t->kernel_stopped=0;
 }
 
 int retained_barrier_event(pid_t pid,int status,const struct rusage *usage) {
