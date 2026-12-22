@@ -43,6 +43,7 @@
 #include "supervisor_task.h"
 #include "supervisor_transfer.h"
 #include "svc_machine.h"
+#include "task_birth.h"
 #include "task_call.h"
 #include "task_checkpoint.h"
 #include "task_copy.h"
@@ -225,6 +226,15 @@ int signal_allowed(const struct thread *from,const struct thread *to,int signal)
 
 static int namespace_init(const struct thread *t) {
     return md_pid_identity_number(t->resources.pid_group,md_pid_identity_namespace(t->resources.pid))==1;
+}
+
+int signal_native_terminal_stop(const struct thread *t,int signal) {
+    /* A SIGCONT between selection and delivery cancels the original group
+     * stop. Reinjection under a temporary signal mask would queue a NEW
+     * stop after that SIGCONT. Only handlers need a restored guest frame. */
+    return signal!=SIGSTOP && md_task_group_signal(signal)
+        && !md_debugger_traced(debugger,t->pid) && !namespace_init(t)
+        && md_signal_actions_caught(t->signals.actions,signal)==0;
 }
 
 int signal_ignored(struct thread *t,int signal,struct md_task_signal_stop *stop) {

@@ -33,8 +33,10 @@ int md_signal_delivery_generated(struct md_signal_delivery *,const siginfo_t *);
  * before publication. Ordinary memory faults must never use this route. */
 int md_signal_delivery_seccomp(struct md_signal_delivery *,const siginfo_t *);
 /* A shielded delivery stop: retain a signal in the queue, or return
- * the same blocked job-control signal for native requeue. Negative errno is a
- * failure. The caller must resume with the nonnegative return value. */
+ * the same blocked job-control signal for native requeue. An unhandled
+ * terminal stop must instead be forwarded at its original delivery stop:
+ * requeueing it after SIGCONT would create a new group stop. Negative errno
+ * is a failure. The caller must resume with the nonnegative return value. */
 int md_signal_delivery_retain(struct md_signal_delivery *,pid_t,const siginfo_t *);
 static inline int md_signal_delivery_pending(const struct md_signal_delivery *q) {
     return q->first || q->realtime || q->kernel_mask;

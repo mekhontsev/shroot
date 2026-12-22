@@ -10475,6 +10475,82 @@ static void notification_loans(void) {
     close(pair[0]); close(listener); listener=-1; close(fd_ready); fd_ready=saved;
     puts("PASS notification loans: concurrent CONTINUE, terminal cancellation and exact exit replay");
 }
+static volatile sig_atomic_t terminal_caught;
+static void terminal_handler(int sig) { terminal_caught=sig; }
+
+static void terminal_stop_order(int sig,int early_continue,int caught) {
+    pid_t pid=md_test_fork_seized(PTRACE_O_TRACESYSGOOD,MD_TEST_TRACE_RUNNING);
+    if (!pid) {
+        /* A separate, non-orphaned process group in the parent's session. */
+        assert(!setpgid(0,0));
+        sigset_t empty;
+        sigemptyset(&empty);
+        assert(!sigprocmask(SIG_SETMASK,&empty,NULL));
+        assert(signal(SIGCONT,SIG_DFL)!=SIG_ERR);
+        assert(signal(sig,caught ? terminal_handler : SIG_DFL)!=SIG_ERR);
+        assert(!kill(getpid(),sig));
+        syscall(SYS_getpid);
+        assert(terminal_caught==(caught ? sig : 0));
+        _exit(42);
+    }
+    int status;
+    assert(waitpid(pid,&status,0)==pid && WIFSTOPPED(status) && !(status>>16) && WSTOPSIG(status)==sig);
+    if (early_continue) assert(!kill(pid,SIGCONT));
+
+    struct thread t={.pid=pid,.tgid=pid,.kernel_stopped=1};
+    t.signals.actions=md_signal_actions_exec(NULL);
+    assert(t.signals.actions);
+    if (caught) {
+        struct md_kernel_action action={.handler=(uintptr_t)terminal_handler};
+        assert(!md_signal_actions_commit(t.signals.actions,sig,&action));
+    }
+    /* Model only the borrowed call's setup. Delivery, mask changes, resume
+     * and the resulting group-stop events all go through the real kernel. */
+    struct md_task_call call={0};
+    struct user_pt_regs original={.pc=0x2004};
+    struct md_task_call_arguments args={.number=SYS_read,.flags=MD_TASK_CALL_INTERRUPTIBLE};
+    assert(!md_task_call_begin(&call,borrowed_trace,123,MD_TASK_CALL_EXIT,&original,0x1000,0x1004,&args));
+    call.actor=pid; call.trace=checkpoint_native_trace;
+    assert(task_call_signal(&t,&call,status));
+    int published=0,stops=0;
+    for (;;) {
+        assert(waitpid(pid,&status,0)==pid);
+        if (WIFEXITED(status)) break;
+        assert(WIFSTOPPED(status));
+        unsigned event=(unsigned)status>>16;
+        int signo=WSTOPSIG(status),deliver=0;
+        if (event==PTRACE_EVENT_STOP && signo==sig) {
+            assert(!early_continue && !caught && !stops++);
+            assert(!ptrace(PTRACE_LISTEN,pid,NULL,NULL));
+            assert(!kill(pid,SIGCONT));
+            continue;
+        }
+        if (event) assert(event==PTRACE_EVENT_STOP && signo==SIGTRAP);
+        else if (signo==(SIGTRAP|0x80)) {
+            assert(!published++);
+            if (caught) assert(md_signal_delivery_pending(&t.signals.delivery));
+            assert(!md_signal_delivery_publish(&t.signals.delivery,pid,pid));
+        } else {
+            assert(signo==SIGCONT || (signo==sig && published));
+            deliver=signo;
+        }
+        assert(!ptrace(published ? PTRACE_CONT : PTRACE_SYSCALL,pid,NULL,(void *)(intptr_t)deliver));
+    }
+    assert(WEXITSTATUS(status)==42 && published && stops==(!early_continue && !caught));
+    assert(!md_signal_delivery_pending(&t.signals.delivery));
+    md_signal_delivery_clear(&t.signals.delivery);
+    md_signal_actions_release(t.signals.actions);
+}
+static void terminal_stops(void) {
+    const int signals[]={SIGTSTP,SIGTTIN,SIGTTOU};
+    for (unsigned i=0;i<sizeof(signals)/sizeof(*signals);++i) {
+        terminal_stop_order(signals[i],1,0);
+        terminal_stop_order(signals[i],0,0);
+        terminal_stop_order(signals[i],1,1);
+        terminal_stop_order(signals[i],0,1);
+    }
+    puts("PASS terminal stops: early CONT cancels the stop, ordinary stops and caught handlers survive");
+}
 static void debugger_borrowed_stop(void) {
     debugger_signal_wait_entry();
     debugger_notification_wait(&borrowed_debugger_host);
@@ -12758,7 +12834,8 @@ int main(int argc,char **argv) {
     native_uid=getuid();
     md_page_size=(size_t)sysconf(_SC_PAGESIZE);
     if (argc==3 && !strcmp(argv[1],"--case")) {
-        if (!strcmp(argv[2],"seccomp-notify")) md_test_seccomp_notify();
+        if (!strcmp(argv[2],"terminal-stop")) terminal_stops();
+        else if (!strcmp(argv[2],"seccomp-notify")) md_test_seccomp_notify();
         else if (!strcmp(argv[2],"signalfd-information")) signalfd_information();
         else if (!strcmp(argv[2],"pid-collection")) pid_collection_waiters();
         else if (!strcmp(argv[2],"pair-rollback")) pair_rollback_custody();
@@ -13020,6 +13097,7 @@ int main(int argc,char **argv) {
     debugger_resident_wait();
     debugger_signal_delivery();
     notification_loans();
+    terminal_stops();
     debugger_borrowed_stop();
     md_task_checkpoints_clear(&checkpoints);
     puts("PASS supervisor completed open: exhausted buffer, failed adoption and single standard/realtime delivery");

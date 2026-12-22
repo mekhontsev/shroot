@@ -1506,6 +1506,9 @@ int task_call_signal(struct thread *t,struct md_task_call *call,int status) {
         }
     }
     if (!WIFSTOPPED(status) || (unsigned)status>>16 || WSTOPSIG(status)==(SIGTRAP|0x80)) return 0;
+    if (signal_native_terminal_stop(t,WSTOPSIG(status))) {
+        task_call_resume(t,call,WSTOPSIG(status)); return 1;
+    }
     siginfo_t info;
     if (!tracee_request(t,PTRACE_GETSIGINFO,NULL,&info,"task-call-signal")) return 1;
     if (md_signal_synchronous(&info)) return 0;

@@ -1137,6 +1137,13 @@ int main(int argc, char **argv) {
             if (owned==MD_SIGNAL_CARRIER) { resume(pid,deliver); continue; }
             restored_signal=owned==MD_SIGNAL_RESTORED;
             if (restored_signal) status=(deliver<<8)|0x7f;
+            else if (WSTOPSIG(status)!=(SIGTRAP|0x80) && signal_native_terminal_stop(t,WSTOPSIG(status))) {
+                t->kernel_stopped=1;
+                t->interrupt_pending=0;
+                notification_interrupted(t);
+                resume(pid,WSTOPSIG(status));
+                continue;
+            }
         }
         if (completed_notification_event(t,status,&usage)) continue;
         if (metadata_restart_event(t,status)) continue;
