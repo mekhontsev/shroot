@@ -113,7 +113,8 @@ set(src ${CMAKE_CURRENT_SOURCE_DIR}/src)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(identity ${src}/guest_identity.c ${src}/process_access.c ${src}/user_namespace.c ${src}/namespace_identity.c ${src}/pid_namespace.c ${src}/process_limits.c ${src}/process_oom.c ${src}/task_status.c)
 set(raw ${src}/raw.c ${src}/memory.c ${src}/raw.S)
-set(wire ${src}/fs_wire.c ${src}/fd_inbox.c ${src}/event_wait.c)
+set(parcel_wire ${src}/fs_wire.c ${src}/fd_inbox.c ${src}/fd_inbox_calls.S)
+set(wire ${parcel_wire} ${src}/event_wait.c)
 set(host_files ${src}/descriptor_path.c ${src}/host_file.c ${src}/fd_cleanup.c ${src}/process_signals.c)
 # The NDK's fortified headers call libc even with -ffreestanding. Apply the
 # same contract to archive members pulled into the libc-free images.
@@ -129,7 +130,7 @@ target_compile_options(guest-mappings PRIVATE -O2 -Wall -Wextra -Werror ${shroot
 add_library(guest-svc STATIC ${src}/svc_registry.c ${src}/svc_direct.c ${src}/svc_patch.c ${src}/svc_frame.c ${src}/svc_single.S)
 target_link_libraries(guest-svc PUBLIC guest-mappings)
 target_compile_options(guest-svc PRIVATE -O2 -Wall -Wextra -Werror ${shroot_archive_code})
-add_library(guest-parcels STATIC ${src}/fd_bundle.c ${src}/fs_wire.c ${src}/fd_inbox.c)
+add_library(guest-parcels STATIC ${src}/fd_bundle.c ${parcel_wire})
 target_compile_definitions(guest-parcels PRIVATE MD_NO_START MD_USE_LIBC)
 target_compile_options(guest-parcels PRIVATE -O2 -Wall -Wextra -Werror ${shroot_archive_code})
 target_link_libraries(guest-parcels PUBLIC guest-raw)
@@ -215,32 +216,53 @@ function(guest_freestanding name)
     # Use one driver for C/ASM images; CMake's ASM driver otherwise appends
     # the C archives' implicit host libc/compiler libraries despite -nostdlib.
     set_property(TARGET ${name} PROPERTY LINKER_LANGUAGE C)
-    target_compile_options(${name} PRIVATE -fno-pie)
     # These images have their own entry and layout, never a host dynamic linker.
-    set_property(TARGET ${name} PROPERTY LINK_OPTIONS -static LINKER:-no-pie -nostdlib
+    if("STATIC_PIE" IN_LIST ARGN)
+        target_compile_options(${name} PRIVATE -fPIE)
+        target_compile_definitions(${name} PRIVATE MD_STATIC_PIE)
+        set(link -static-pie)
+    else()
+        target_compile_options(${name} PRIVATE -fno-pie)
+        set(link -static LINKER:-no-pie)
+    endif()
+    set_property(TARGET ${name} PROPERTY LINK_OPTIONS ${link} -nostdlib
         -Wl,-z,defs -Wl,-z,noexecstack -Wl,-z,max-page-size=16384)
 endfunction()
 
-guest_executable(bootstrap ${src}/bootstrap.c ${src}/elf.c ${src}/exec.c ${src}/command.c ${src}/command_image.c
+function(elf_startup name)
+    guest_freestanding(${name} STATIC_PIE)
+    target_sources(${name} PRIVATE ${src}/elf.c ${src}/elf_entry.c ${src}/bootstrap_relocate.c
+        ${src}/raw.c ${src}/raw.S ${src}/freestanding_memory.c)
+    target_compile_options(${name} PRIVATE -mgeneral-regs-only)
+endfunction()
+
+function(native_elf_executable name source)
+    add_executable(${name} ${source} ${src}/elf_native.S)
+    guest_compile(${name} "")
+    target_compile_options(${name} PRIVATE -iquote ${src})
+    elf_startup(${name})
+endfunction()
+
+native_elf_executable(shroot-native ${src}/native_main.c)
+target_sources(shroot-native PRIVATE ${src}/descriptor_path.c)
+install(TARGETS shroot-native RUNTIME DESTINATION bin COMPONENT Shroot)
+
+guest_executable(bootstrap ${src}/bootstrap.c ${src}/exec.c ${src}/command.c ${src}/command_image.c
     ${src}/interception.c ${src}/interception_entry.S ${src}/buffer_admission.S ${src}/checkpoint_entry.S ${src}/clone_call.c ${src}/fd_client.c ${src}/watch_calls.c ${src}/fd_filter.c ${src}/shm_calls.c ${src}/ipc_calls.c ${src}/pid_filter.c ${src}/pid_calls.c ${src}/terminal_calls.c
     ${src}/file_calls.c ${src}/fs.c ${src}/proc_paths.c ${src}/proc_image.c ${src}/proc_control.c ${src}/program_files.c ${src}/task_status.c
     ${src}/namespace.c ${src}/namespace_proc.c ${src}/namespace_mount.c ${src}/namespace_mount_fd.c ${src}/namespace_bpf.c ${src}/namespace_landlock.c ${src}/socket_calls.c ${src}/socket_namespace.c ${src}/socket_identity.c ${src}/socket_ancillary.c ${src}/socket_routes.c
-    ${src}/task_receive.c ${src}/fs_client.c ${src}/fs_buffer_client.c ${src}/adapter_buffer.c ${src}/file_open.c ${wire} ${src}/raw.c ${src}/raw.S)
-target_sources(bootstrap PRIVATE ${src}/guest_execution.c ${src}/guest_fd_range.c ${src}/guest_transfer.c ${src}/identity_transfer.c ${src}/signal_calls.c ${src}/descriptor_calls.c ${src}/epoll_calls.c ${src}/descriptor_capture.c ${src}/freestanding_memory.c)
+    ${src}/task_receive.c ${src}/fs_client.c ${src}/fs_buffer_client.c ${src}/adapter_buffer.c ${src}/file_open.c ${wire})
+target_sources(bootstrap PRIVATE ${src}/guest_execution.c ${src}/guest_fd_range.c ${src}/guest_transfer.c ${src}/identity_transfer.c ${src}/signal_calls.c ${src}/descriptor_calls.c ${src}/epoll_calls.c ${src}/descriptor_capture.c)
 target_sources(bootstrap PRIVATE ${src}/host_open.c ${src}/fd_cleanup.c)
 target_sources(bootstrap PRIVATE ${src}/fd_filter_program.c)
 target_sources(bootstrap PRIVATE ${src}/task_atomic.S)
 target_sources(bootstrap PRIVATE ${src}/pid_filter_program.c)
-guest_freestanding(bootstrap)
-target_sources(bootstrap PRIVATE ${src}/arguments.c ${src}/guest_copy.S ${src}/cooperative_entry.c ${src}/cooperative_native.S
+elf_startup(bootstrap)
+target_sources(bootstrap PRIVATE ${src}/arguments.c ${src}/guest_copy.c ${src}/guest_copy.S ${src}/cooperative_entry.c ${src}/cooperative_native.S
     ${src}/fd_inbox_client.c)
 target_sources(bootstrap PRIVATE ${src}/svc_runtime.c ${src}/svc_payload.c)
 set_source_files_properties(${src}/cooperative_entry.c PROPERTIES COMPILE_OPTIONS -mno-outline-atomics)
-target_compile_options(bootstrap PRIVATE -mgeneral-regs-only -fPIE)
 target_compile_definitions(bootstrap PRIVATE MD_BOOTSTRAP_PIE)
-target_sources(bootstrap PRIVATE ${src}/bootstrap_relocate.c)
-set_property(TARGET bootstrap PROPERTY LINK_OPTIONS -static-pie -nostdlib
-    -Wl,-z,defs -Wl,-z,noexecstack -Wl,-z,max-page-size=16384)
 
 guest_executable(supervisor ${src}/supervisor.c ${src}/arguments.c ${src}/task_resources.c ${src}/launch_registry.c ${src}/process_owner.c ${src}/interception_memory.c ${src}/interception_buffers.c ${src}/guest_domain.c
     ${src}/mount_copy_service.c ${src}/uts_namespace.c ${src}/ipc_namespace_services.c
@@ -325,7 +347,7 @@ function(guest_host_fixture executable)
     target_sources(${executable} PRIVATE tests/host_fixture.c)
     target_compile_options(${executable} PRIVATE -iquote ${src} -UNDEBUG)
 endfunction()
-foreach(executable bootstrap supervisor run service image)
+foreach(executable bootstrap supervisor run service image shroot-native)
     guest_host_policy(${executable})
 endforeach()
 
@@ -640,7 +662,8 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(kernel_contract tests/test_kernel_contract.c
         tests/test_ancillary_contract.c)
     target_compile_options(kernel_contract PRIVATE -UNDEBUG)
-    guest_executable(test_elf tests/test_elf.c ${src}/elf.c ${raw})
+    guest_executable(test_elf tests/test_elf.c ${src}/elf.c ${src}/elf_entry.c ${raw})
+    native_elf_executable(test_elf_native tests/test_elf_native.c)
     guest_executable(test_input_devices tests/test_input_devices.c ${src}/input_devices.c)
     target_compile_options(test_input_devices PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_input_uinput tests/test_input_uinput.c ${src}/input_devices.c ${src}/input_uinput.c ${src}/event_wait.c)

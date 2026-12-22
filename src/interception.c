@@ -81,6 +81,7 @@ extern void md_guest_exported(void);
 extern char md_guest_copy_begin[], md_guest_copy_end[], md_pair_stored[];
 extern char md_guest_watch_gate[], md_guest_watch_return[];
 extern char md_guest_native_return[];
+extern long md_enter(uintptr_t entry, uintptr_t stack, const void *image, void *aux, unsigned count, int machine);
 extern char md_guest_ipc_wait[];
 extern char md_guest_anchor_return[];
 extern char md_guest_task_call[], md_guest_task_return[];

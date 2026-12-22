@@ -1,9 +1,12 @@
 #define _GNU_SOURCE
 #include "elf.h"
+#include "elf_entry.h"
+#include "arguments.h"
 #include "raw.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +67,58 @@ static void check(int error, int loader) {
         assert(md_elf_load(descriptor, loader, &image) == error);
     }
 }
+static void interpreter_entry(const char *path) {
+    char name[PATH_MAX];
+    int n = snprintf(name,sizeof(name),"%s.loader",path);
+    assert(n>0 && (size_t)n<sizeof(name));
+    int loader = open(name,O_CREAT|O_EXCL|O_RDWR,0700);
+    assert(loader>=0 && !unlink(name));
+    seed();
+    segments[1].p_type = PT_NULL;
+    assert(write(loader,bytes,image_size)==(ssize_t)image_size);
+
+    /* Each failed preparation must release this exact nonzero reservation.
+     * The next attempt would otherwise collide with its predecessor. */
+    void *slot = mmap(NULL,image_size,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(slot!=MAP_FAILED && !munmap(slot,image_size));
+    seed();
+    header->e_type = ET_EXEC;
+    header->e_entry += (uintptr_t)slot;
+    segments[0].p_vaddr += (uintptr_t)slot;
+    segments[2].p_vaddr += (uintptr_t)slot;
+    check(0,0);
+
+    char *args[] = {"alias","with space",NULL};
+    Elf64_auxv_t aux[] = {{.a_type=AT_PHDR},{.a_type=AT_PHNUM},{.a_type=AT_ENTRY},
+        {.a_type=AT_BASE},{.a_type=AT_EXECFN},{.a_type=AT_PAGESZ,.a_un.a_val=md_page_size}};
+    Elf64_auxv_t extra = {.a_type=AT_EXECFD,.a_un.a_val=42};
+    struct md_elf_launch launch = {.argv=args,.argc=2,.execfn="/original",
+        .auxv=aux,.auxc=sizeof(aux)/sizeof(*aux),.extra=&extra,.extra_count=1};
+    struct md_elf_entry entry;
+    struct md_elf_layout program;
+    assert(!md_elf_layout_read(descriptor,0,&program));
+    assert(md_elf_prepare(&launch,&program,-1,&entry)==-ENOEXEC);
+    assert(md_elf_prepare(&launch,&program,descriptor,&entry)==-ENOEXEC);
+    launch.argc = MD_EXEC_POINTERS+1;
+    assert(md_elf_prepare(&launch,&program,loader,&entry)==-E2BIG);
+    launch.argc = 2;
+    assert(!md_elf_prepare(&launch,&program,loader,&entry));
+    assert(!close(loader));
+    const uintptr_t *sp = (const uintptr_t *)entry.stack;
+    assert(!(entry.stack&15) && sp[0]==2 && !sp[3] && !sp[4]);
+    assert((const char *)sp[1]==entry.arguments && !strcmp((const char *)sp[2],args[1]));
+    assert(entry.argument_bytes==sizeof("alias")+sizeof("with space") && !entry.environment_bytes);
+    const Elf64_auxv_t *v = entry.auxv;
+    assert(v==(const Elf64_auxv_t *)(sp+5) && entry.auxc==7 && v[7].a_type==AT_NULL);
+    assert(v[0].a_un.a_val==(uintptr_t)slot+header->e_phoff && v[1].a_un.a_val==header->e_phnum);
+    assert(v[2].a_un.a_val==entry.program && entry.program==header->e_entry);
+    assert(v[3].a_un.a_val && entry.entry==v[3].a_un.a_val+256 && entry.entry!=entry.program);
+    assert(!strcmp((const char *)v[4].a_un.a_val,launch.execfn));
+    assert(v[5].a_un.a_val==md_page_size && v[6].a_type==AT_EXECFD && v[6].a_un.a_val==42);
+    assert(!aux[2].a_un.a_val && !aux[3].a_un.a_val);
+    puts("PASS independent ELF preparation: interpreter, initial stack, auxiliary data and rollback");
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     descriptor = open(argv[1], O_CREAT | O_EXCL | O_RDWR, 0700); assert(descriptor >= 0);
@@ -133,6 +188,7 @@ int main(int argc, char **argv) {
     assert(md_elf_load(descriptor, 0, &image) == -EEXIST);
     assert(owned[0] == 0x5a && owned[md_page_size] == 0xa5);
     assert(!munmap(owned, 2 * md_page_size));
+    interpreter_entry(argv[1]);
     free(bytes); close(descriptor); assert(!unlink(argv[1]));
     puts("PASS ELF preflight: generic interpreter, ABI, segments, entry and malformed ranges at 4/16/64 KiB alignment");
     return 0;

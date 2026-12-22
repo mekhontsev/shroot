@@ -17,7 +17,7 @@ if(SHROOT_HERD7)
     set_tests_properties(model_exchange_ordering PROPERTIES LABELS model TIMEOUT 100)
 endif()
 add_custom_target(shroot-check-fixtures DEPENDS
-    shroot-cli test_client test_client_worker test_client_integration client-guest
+    shroot-cli shroot-native test_client test_client_worker test_client_integration client-guest
     bootstrap supervisor run service image resource_guest mount_api_guest readiness_guest cooperative_guest guest_policy signal_shadow
     test_database test_image_registry test_host_policy
     archive-audit-fixtures)
@@ -141,6 +141,7 @@ foreach(mode exit kill exec exec-fault exec-real-first exec-private-first exec-d
     shroot_component(robust_futex_${mode} test_robust_futex --native ${mode})
 endforeach()
 shroot_component(elf test_elf @WORK@/elf)
+shroot_component(elf_native test_elf_native)
 shroot_component(paths test_paths @WORK@)
 shroot_component(openat2 test_openat2 @WORK@)
 shroot_component(process_context test_process_context @WORK@/files)

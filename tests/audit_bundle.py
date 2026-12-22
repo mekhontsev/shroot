@@ -61,7 +61,7 @@ def audit_archive(archive, readelf, **options):
                 if member.isdir():
                     check_package_directory(member.name, member.mode)
                 if member.isfile() and ('/libexec/shroot/' in member.name and member.name.endswith('.so')
-                                        or member.name.endswith('/bin/shroot')):
+                                        or member.name.endswith(('/bin/shroot', '/bin/shroot-native'))):
                     assert member.mode & 0o100, ('Non-executable archive member', member.name)
             stream.extractall(directory, filter='data')
         prefix = Path(directory) / roots.pop()

@@ -78,6 +78,7 @@ def audit_bundle(prefix, readelf='readelf', *, production=False, system=None, ve
         audit_elf(path, readelf, dynamic=dynamic, executable=executable, system=metadata['system'], timeout=timeout)
 
     binary(prefix / 'bin/shroot', dynamic=False, executable=True)
+    binary(prefix / 'bin/shroot-native', dynamic=False, executable=True)
     binary(prefix / 'lib/libshroot.so', dynamic=True, executable=False)
     for role, name in metadata['helpers'].items():
         binary(runtime / name, dynamic=role == 'image', executable=True)

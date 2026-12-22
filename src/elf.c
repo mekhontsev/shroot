@@ -5,7 +5,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
-struct elf_data { Elf64_Ehdr header; Elf64_Phdr ph[MD_ELF_PHDR_LIMIT]; struct stat st; char interpreter[MD_INTERPRETER_MAX]; };
 static uintptr_t down(uintptr_t n) { return n & ~(md_page_size - 1); }
 static uintptr_t up(uintptr_t n) { return (n + md_page_size - 1) & ~(md_page_size - 1); }
 
@@ -15,25 +14,26 @@ struct md_elf_pages md_elf_segment_pages(const Elf64_Phdr *p) {
         up(p->p_vaddr+p->p_memsz)};
 }
 
-static int read_elf(int fd, struct elf_data *data, int loader) {
+static int read_elf(int fd, struct md_elf_layout *data, int loader) {
     Elf64_Ehdr *h = &data->header;
-    long r = RAW2(fstat, fd, &data->st);
+    struct stat st;
+    long r = RAW2(fstat, fd, &st);
     if (r < 0) return (int)r;
-    if (!S_ISREG(data->st.st_mode) || (data->st.st_mode & (S_ISUID | S_ISGID))) return -EACCES;
+    if (!S_ISREG(st.st_mode) || (st.st_mode & (S_ISUID | S_ISGID))) return -EACCES;
     if (RAW4(pread64, fd, h, sizeof(*h), 0) != sizeof(*h)) return -ENOEXEC;
     if (!md_elf_native_header(h) || (loader && h->e_type!=ET_DYN)
             || h->e_phentsize != sizeof(Elf64_Phdr)
             || !h->e_phnum || h->e_phnum > MD_ELF_PHDR_LIMIT) return -ENOEXEC;
     size_t size = h->e_phnum * sizeof(Elf64_Phdr);
-    if (data->st.st_size < 0 || h->e_phoff > (uint64_t)data->st.st_size
-            || size > (uint64_t)data->st.st_size - h->e_phoff
-            || RAW4(pread64, fd, data->ph, size, h->e_phoff) != (long)size) return -ENOEXEC;
+    if (st.st_size < 0 || h->e_phoff > (uint64_t)st.st_size
+            || size > (uint64_t)st.st_size - h->e_phoff
+            || RAW4(pread64, fd, data->segments, size, h->e_phoff) != (long)size) return -ENOEXEC;
     int interpreted = 0;
     data->interpreter[0] = 0;
     for (unsigned i = 0; i < h->e_phnum; ++i) {
-        Elf64_Phdr *p = data->ph + i;
-        if (p->p_offset > (uint64_t)data->st.st_size
-                || p->p_filesz > (uint64_t)data->st.st_size - p->p_offset) return -ENOEXEC;
+        Elf64_Phdr *p = data->segments + i;
+        if (p->p_offset > (uint64_t)st.st_size
+                || p->p_filesz > (uint64_t)st.st_size - p->p_offset) return -ENOEXEC;
         if (p->p_type == PT_INTERP) {
             char *interpreter = data->interpreter;
             if (loader || interpreted++ || p->p_filesz < 2 || p->p_filesz > sizeof(data->interpreter)
@@ -44,15 +44,17 @@ static int read_elf(int fd, struct elf_data *data, int loader) {
     }
     return 0;
 }
-struct elf_layout { uintptr_t low, high, phdr, alignment; };
-static int layout(const struct elf_data *data, struct elf_layout *out) {
+int md_elf_layout_read(int fd,int loader,struct md_elf_layout *data) {
+    if (!data) return -EINVAL;
+    int error=read_elf(fd,data,loader);
+    if (error) return error;
     uintptr_t low = UINTPTR_MAX, high = 0, previous = 0;
     int executable_entry = 0;
     size_t phsize = data->header.e_phnum * sizeof(Elf64_Phdr);
     uintptr_t phdr = 0;
     uintptr_t alignment = md_page_size;
     for (unsigned i = 0; i < data->header.e_phnum; ++i) {
-        const Elf64_Phdr *p = data->ph + i;
+        const Elf64_Phdr *p = data->segments + i;
         if (p->p_type != PT_LOAD) continue;
         if (p->p_filesz > p->p_memsz) return -ENOEXEC;
         if (!p->p_memsz) continue;
@@ -76,45 +78,31 @@ static int layout(const struct elf_data *data, struct elf_layout *out) {
     }
     if (!executable_entry || high <= low) return -ENOEXEC;
     if (alignment - md_page_size > SIZE_MAX - (high - low)) return -ENOEXEC;
-    *out = (struct elf_layout){low, high, phdr, alignment};
+    data->low=low; data->high=high; data->phdr=phdr; data->alignment=alignment;
+    data->fd=fd;
     return 0;
 }
-static int inspect(int fd,int loader,struct elf_data *data,struct elf_layout *range) {
-    int error=read_elf(fd,data,loader);
-    return error ? error : layout(data,range);
-}
 int md_elf_interpreter(int fd, char interpreter[MD_INTERPRETER_MAX]) {
-    struct elf_data data;
-    struct elf_layout range;
-    int r = inspect(fd,0,&data,&range);
+    struct md_elf_layout data;
+    int r = md_elf_layout_read(fd,0,&data);
     if (!r) md_copy(interpreter, MD_INTERPRETER_MAX, data.interpreter);
     return r;
 }
 int md_elf_validate(int fd, int loader) {
-    struct elf_data data;
-    struct elf_layout range;
-    return inspect(fd,loader,&data,&range);
-}
-int md_elf_layout_read(int fd,int loader,struct md_elf_layout *out) {
-    if (!out) return -EINVAL;
-    struct elf_data data;
-    struct elf_layout range;
-    int error=inspect(fd,loader,&data,&range);
-    if (error) return error;
-    out->header=data.header;
-    memcpy(out->segments,data.ph,data.header.e_phnum*sizeof(*data.ph));
-    out->low=range.low; out->high=range.high; out->alignment=range.alignment;
-    return 0;
+    struct md_elf_layout data;
+    return md_elf_layout_read(fd,loader,&data);
 }
 int md_elf_load(int fd, int loader, struct md_image *image) {
-    struct elf_data data;
-    struct elf_layout range;
-    int r=inspect(fd,loader,&data,&range);
-    if (r) return r;
-    uintptr_t low = range.low, high = range.high, phdr = range.phdr;
-    int fixed = data.header.e_type == ET_EXEC;
+    struct md_elf_layout data;
+    int r=md_elf_layout_read(fd,loader,&data);
+    return r ? r : md_elf_map(&data,image);
+}
+int md_elf_map(const struct md_elf_layout *data,struct md_image *image) {
+    int fd=data->fd, r;
+    uintptr_t low = data->low, high = data->high;
+    int fixed = data->header.e_type == ET_EXEC;
     size_t span = high - low;
-    size_t reserved = span + (fixed ? 0 : range.alignment - md_page_size);
+    size_t reserved = span + (fixed ? 0 : data->alignment - md_page_size);
     long allocation = RAW6(mmap, fixed ? low : 0, reserved, PROT_NONE,
         MAP_PRIVATE | MAP_ANONYMOUS | (fixed ? MAP_FIXED_NOREPLACE : 0), -1, 0);
     if (allocation < 0) return (int)allocation;
@@ -124,15 +112,15 @@ int md_elf_load(int fd, int loader, struct md_image *image) {
     }
     if (!fixed) {
         // ELF alignment applies to the load bias, not just each mapped page.
-        size_t prefix = (low - (uintptr_t)allocation) & (range.alignment - 1);
+        size_t prefix = (low - (uintptr_t)allocation) & (data->alignment - 1);
         size_t suffix = reserved - prefix - span;
         if (prefix) RAW2(munmap, allocation, prefix);
         allocation += prefix;
         if (suffix) RAW2(munmap, allocation + span, suffix);
     }
     uintptr_t base = (uintptr_t)allocation - low;
-    for (unsigned i = 0; i < data.header.e_phnum; ++i) {
-        Elf64_Phdr *p = data.ph + i;
+    for (unsigned i = 0; i < data->header.e_phnum; ++i) {
+        const Elf64_Phdr *p = data->segments + i;
         if (p->p_type != PT_LOAD || !p->p_memsz) continue;
         struct md_elf_pages pages = md_elf_segment_pages(p);
         int prot = (p->p_flags & PF_R ? PROT_READ : 0) | (p->p_flags & PF_W ? PROT_WRITE : 0)
@@ -159,7 +147,9 @@ int md_elf_load(int fd, int loader, struct md_image *image) {
             if (mapped < 0) { r = (int)mapped; goto fail; }
         }
     }
-    *image = (struct md_image){base, base + data.header.e_entry, base + phdr, data.header.e_phnum};
+    *image = (struct md_image){.base=base, .entry=base+data->header.e_entry, .phdr=base+data->phdr,
+        .phnum=data->header.e_phnum,
+        .start=(uintptr_t)allocation, .size=span};
     return 0;
 fail:
     RAW2(munmap, allocation, high - low);

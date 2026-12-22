@@ -38,6 +38,12 @@ sets up and launches fixtures. The CTest total also includes tests of the
 Python harness itself, CLI integration, packaging and benchmarks; it is not
 a count of C unit tests.
 
+`component_elf` checks ELF layout, interpreter selection, stack contents and
+rollback after failed preparation. `component_elf_native` enters a second
+mapping of its own static PIE without linking the supervisor or syscall
+adapter. It checks startup state in the new image, not guest virtualization.
+Use the runtime checks for supervised launch and exec.
+
 Use CMake, Ninja, a C compiler and Python 3.11+. Archive checks use `zstd`;
 local HTTPS tests use OpenSSL. The standalone suite needs no Android
 application, privileged service or public container registry. Run cross-built

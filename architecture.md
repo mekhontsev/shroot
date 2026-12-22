@@ -13,10 +13,19 @@ For installation and everyday use, start with the [README](README.md) and
 
 ## Runtime Model
 
-The bootstrap maps an ARM64 ELF and its optional interpreter, constructs its
-initial stack/auxv, and enters the distribution's stock glibc/musl loader. Static
-ELF and raw SVC programs use the same entry admission. No PRoot process, external
-container manager or SELinux change is required.
+ELF preparation is independent of syscall virtualization. The caller admits and
+opens the ARM64 program and its optional interpreter. The loader borrows those
+descriptors, maps both images and builds the initial stack and auxiliary vector.
+It returns the program entry and the actual start address (the interpreter's
+entry for dynamic programs). A failed preparation releases its mappings.
+
+The guest bootstrap supplies guest-specific auxiliary entries and publishes
+the image through the syscall adapter. Static programs and the distribution's
+stock glibc/musl loader use the same guest admission. A fresh freestanding
+process can instead enter a prepared image directly without a supervisor.
+That handoff is not `execve`: it preserves the process's existing mappings,
+descriptors, kernel identity, host restrictions and kernel view of `/proc`.
+It grants no execution authority and is not an in-process embedding API.
 
 The freestanding bootstrap is a self-relocating PIE. Initial admission requests
 a free placement just above the 32-bit address range, leaving the large gap
@@ -88,7 +97,9 @@ Host Linux kernel: actual task lifetime, descriptors, data IO and native checks
 | Native library/image owners | Named environments, HTTPS OCI pulls, imports, shared-source dependencies, backup/restore and cleanup | Android authorization, presentation or guest syscall scheduling |
 | Application services | Authorization, launch recipes, immutable helper staging, PTY, graphics/audio/input connections | Guest syscall policy or native resource lifetime |
 | `namespace_run.c` | Explicit launch configuration and native process owner | Global current distribution or automatic privilege switching |
-| `bootstrap.c`, `elf.c`, `exec.c` | ELF admission/mapping, stack and exec reentry | Distribution-specific loader or libc policy |
+| `elf.c`, `elf_entry.c` | ELF validation, mappings, initial stack and entry addresses | Path resolution, authority, descriptor lifetime or syscall policy |
+| `bootstrap.c`, `exec.c` | Guest admission, image publication and supervised exec reentry | Distribution-specific loader or libc policy |
+| `elf_native.S` | Direct ARM64 entry on the prepared stack | Guest services or kernel exec semantics |
 | `supervisor.c` | Launch services, event-loop ordering, progress and cancellation | Operation-specific syscall implementations |
 | `supervisor_task.c`, `supervisor_debug.c`, `supervisor_robust.c` | Task birth/exec/exit, guest debugger boundaries and retained robust-futex actors | Independent event loops |
 | `supervisor_execution.c` | Shared entry, dispatch, native-effect completion and continuation selection | Duplicated resource semantics for TRACE and cooperative entry |

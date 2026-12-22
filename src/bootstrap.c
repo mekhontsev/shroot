@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "bootstrap.h"
 #include "bootstrap_arguments.h"
-#include "elf.h"
+#include "elf_entry.h"
 #include "namespace.h"
 #include "raw.h"
 #include "launch_identity.h"
@@ -29,20 +29,20 @@ static int install_route(unsigned kind,const char *source,const char *target) {
     return md_socket_route_add(&connections,kind,source,target);
 }
 
+static void publish_guest_image(const struct md_command *command, const struct md_elf_entry *entry) {
+    process_image.executable_path = md_executable;
+    memcpy(process_image.executable_object,command->object,sizeof(command->object));
+    md_proc_image_init(&process_image,entry->arguments,entry->argument_bytes,entry->environment_bytes,
+        entry->auxv,(entry->auxc+1)*sizeof(*entry->auxv));
+    md_files.image = &process_image;
+    md_files.connections = &connections;
+}
+
 void md_boot(uintptr_t *kernel_stack) {
-    size_t argc = *kernel_stack;
-    char **argv = (char **)(kernel_stack + 1), **env = argv + argc + 1;
-    size_t envc = 0; while (env[envc]) ++envc;
-    Elf64_auxv_t *aux = (Elf64_auxv_t *)(env + envc + 1);
-    size_t auxc = 0;
-    unsigned long capabilities=0;
-    while (aux[auxc].a_type) {
-        if (aux[auxc].a_type == AT_PAGESZ) md_page_size = aux[auxc].a_un.a_val;
-        if (aux[auxc].a_type == AT_HWCAP) capabilities=aux[auxc].a_un.a_val;
-        ++auxc;
-    }
-    if (md_page_size < 4096 || md_page_size > 65536 || (md_page_size & (md_page_size - 1)))
-        md_die("invalid page size", -EINVAL);
+    struct md_elf_launch launch;
+    if (md_elf_launch_init(&launch,kernel_stack)) md_die("invalid page size", -EINVAL);
+    size_t argc = launch.argc;
+    char **argv = launch.argv;
     md_cooperative_init();
     if (!md_launch_identity(RAW0(getuid), RAW0(geteuid), RAW0(getgid), RAW0(getegid)))
         md_die("unsupported host identity or capabilities", -EACCES);
@@ -166,91 +166,29 @@ void md_boot(uintptr_t *kernel_stack) {
     for (const char *p = name; *p; ++p) if (*p == '/') name = p + 1;
     r = RAW2(prctl, PR_SET_NAME, name);
     if (r < 0) md_die("guest process name", r);
-    long fd = command.fd;
-    md_files.image = &process_image;
-    md_files.connections = &connections;
-    memcpy(process_image.executable_object, command.object, sizeof(command.object));
-    process_image.executable_path = md_executable;
-    struct md_image program;
-    r = namespace || inherited ? 0 : md_interception_map_image((int)fd);
-    if (!r) r = md_elf_load((int)fd, 0, &program);
-    if (r < 0) md_die("map guest program", r);
-    struct md_image image = {.entry = program.entry};
-    if (command.interpreter_fd >= 0) {
-        fd = command.interpreter_fd;
-        r = md_elf_load((int)fd, 1, &image);
-        if (r < 0) md_die("map stock loader", r);
+    if (!namespace && !inherited) {
+        r = md_interception_map_image(command.fd);
+        if (r<0) md_die("admit guest program",r);
     }
-    RAW1(close,command.fd); command.fd=-1;
-    if (command.interpreter_fd>=0) RAW1(close,command.interpreter_fd);
-    command.interpreter_fd=-1;
-
-    const size_t stack_size = 8 * 1024 * 1024;
-    /* Preserve the kernel's stack guard gap. A plain anonymous mapping lets
-     * later reservations abut the stack, defeating libc's boundary discovery. */
-    long stack = RAW6(mmap, 0, stack_size + 2 * md_page_size, PROT_NONE,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0);
-    if (stack < 0) md_die("reserve guest stack", stack);
-    r = RAW3(mprotect, stack + md_page_size, stack_size, PROT_READ | PROT_WRITE);
-    if (r < 0) md_die("map guest stack", r);
-    size_t guest_argc = command.args.count, argument_bytes=0;
-    for (size_t i=0;i<guest_argc;++i) {
-        size_t bytes=md_length(command.args.values[i])+1;
-        if (bytes>MD_EXEC_BYTES-argument_bytes) md_die("guest arguments",-E2BIG);
-        argument_bytes+=bytes;
-    }
-    size_t environment_bytes=0, invocation_bytes=md_length(execfn)+1;
-    for (size_t i=0;i<envc;++i) {
-        size_t bytes=md_length(env[i])+1;
-        if (bytes>MD_EXEC_BYTES-environment_bytes) md_die("guest environment",-E2BIG);
-        environment_bytes+=bytes;
-    }
-    size_t words = 1 + guest_argc + 1 + envc + 1 + 2 * (auxc + 3);
-    size_t strings=argument_bytes+environment_bytes+invocation_bytes;
-    if (words*sizeof(uintptr_t)+strings+md_page_size>stack_size) md_die("guest arguments",-E2BIG);
-    /* Linux lays out argv strings, env strings, then the exec invocation.
-     * Keeping env on the bootstrap stack instead put the final argv string
-     * against PROT_NONE, exposing bounded lookahead in existing applications. */
-    char *arguments=(char *)((uintptr_t)stack+md_page_size+stack_size-sizeof(uintptr_t)-strings);
-    uintptr_t *sp = (uintptr_t *)(((uintptr_t)arguments - words * sizeof(uintptr_t)) & ~15UL);
-    uintptr_t *p = sp;
-    *p++ = guest_argc;
-    /* Like Linux arg_start/arg_end, /proc observes the string storage, not a
-     * mutable argv vector. Flatten shebang arguments into that same span. */
-    char *destination=arguments;
-    for (size_t i=0;i<guest_argc;++i) {
-        size_t bytes=md_length(command.args.values[i])+1;
-        memcpy(destination,command.args.values[i],bytes);
-        *p++=(uintptr_t)destination; destination+=bytes;
-    }
-    *p++ = 0;
-    for (size_t i=0;i<envc;++i) {
-        size_t bytes=md_length(env[i])+1;
-        memcpy(destination,env[i],bytes);
-        *p++=(uintptr_t)destination; destination+=bytes;
-    }
-    memcpy(destination,execfn,invocation_bytes);
-    execfn=destination;
-    *p++ = 0;
-    Elf64_auxv_t *guest_aux = (Elf64_auxv_t *)p;
-    memcpy(guest_aux, aux, (auxc + 1) * sizeof(*aux));
-    guest_aux[auxc++]=(Elf64_auxv_t){.a_type=MD_AT_COOPERATIVE,.a_un.a_val=(uintptr_t)&md_cooperative_entry};
-    if (command.execfd>=0) guest_aux[auxc++]=(Elf64_auxv_t){.a_type=AT_EXECFD,.a_un.a_val=(unsigned)command.execfd};
-    guest_aux[auxc]=(Elf64_auxv_t){0};
-    for (size_t i = 0; i < auxc; ++i) {
-        switch (guest_aux[i].a_type) {
-        case AT_PHDR: guest_aux[i].a_un.a_val = program.phdr; break;
-        case AT_PHNUM: guest_aux[i].a_un.a_val = program.phnum; break;
-        case AT_PHENT: guest_aux[i].a_un.a_val = sizeof(Elf64_Phdr); break;
-        case AT_ENTRY: guest_aux[i].a_un.a_val = program.entry; break;
-        case AT_BASE: guest_aux[i].a_un.a_val = image.base; break;
-        case AT_EXECFN: guest_aux[i].a_un.a_val = (uintptr_t)execfn; break;
-        }
-    }
-    if (namespace && machine_admitted) md_svc_runtime_prepare(program.entry,image.entry,capabilities,statistics);
-    md_proc_image_init(&process_image, arguments, argument_bytes, environment_bytes, guest_aux, (auxc + 1) * sizeof(*guest_aux));
+    Elf64_auxv_t extra[] = {
+        {.a_type=MD_AT_COOPERATIVE, .a_un.a_val=(uintptr_t)&md_cooperative_entry},
+        {.a_type=AT_EXECFD, .a_un.a_val=(unsigned)command.execfd}
+    };
+    launch.argv = command.args.values;
+    launch.argc = command.args.count;
+    launch.execfn = execfn;
+    launch.extra = extra;
+    launch.extra_count = command.execfd>=0 ? 2 : 1;
+    struct md_elf_entry entry;
+    struct md_elf_layout program;
+    r = md_elf_layout_read(command.fd,0,&program);
+    if (!r) r = md_elf_prepare(&launch,&program,command.interpreter_fd,&entry);
+    if (r<0) md_die("prepare guest ELF",r);
+    publish_guest_image(&command,&entry);
     command.execfd=-1; /* AT_EXECFD transfers ownership to the interpreter. */
     md_command_close(&command);
-    md_interception_enter_image(image.entry,(uintptr_t)sp,&process_image,guest_aux,(unsigned)auxc,
+    if (namespace && machine_admitted)
+        md_svc_runtime_prepare(entry.program,entry.entry,launch.hwcap,statistics);
+    md_interception_enter_image(entry.entry,entry.stack,&process_image,entry.auxv,(unsigned)entry.auxc,
         md_svc_runtime.frames!=0);
 }
