@@ -2,6 +2,12 @@
 # the NDK; its host tools need not be executable on Android.
 include("${CMAKE_CURRENT_LIST_DIR}/Android.cmake")
 string(REGEX REPLACE "^android-" "" api "${ANDROID_PLATFORM}")
+if(NOT api MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "Expected a numeric Android API level, got '${ANDROID_PLATFORM}'")
+endif()
+# The NDK toolchain exports this to dependencies (including zstd); the
+# on-device compiler uses the same level without loading that toolchain.
+set(ANDROID_PLATFORM_LEVEL "${api}" CACHE INTERNAL "Android target API level")
 set(target "--target=aarch64-linux-android${api}")
 
 # The standalone fixture drivers use the same target files without configuring
