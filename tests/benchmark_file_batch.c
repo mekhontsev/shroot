@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
+#include "fs_operation.h"
 #include "inode_internal.h"
+#include "service_memory.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -7,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -27,6 +30,22 @@ static double now(clockid_t clock) {
     struct timespec time; assert(!clock_gettime(clock,&time));
     return time.tv_sec+time.tv_nsec/1e9;
 }
+/* ru_maxrss may include the launcher before exec. Sample this image only,
+ * outside the timed interval. Leave unavailable fields unknown. */
+struct memory { long current,peak; };
+static struct memory memory_usage(void) {
+    struct memory usage={-1,-1};
+    FILE *status=fopen("/proc/self/status","r");
+    if (status) {
+        char line[256];
+        while (fgets(line,sizeof(line),status)) {
+            if (sscanf(line,"VmHWM: %ld",&usage.peak)==1) continue;
+            if (sscanf(line,"VmRSS: %ld",&usage.current)==1) break;
+        }
+        fclose(status);
+    }
+    return usage;
+}
 struct frequency { int cpu; unsigned khz; };
 static struct frequency frequency(void) {
     struct frequency sample={.cpu=sched_getcpu()};
@@ -42,6 +61,7 @@ int main(int argc,char **argv) {
     assert(count && count<=8192);
     int native=!strcmp(argv[2],"native");
     assert(native || !strcmp(argv[2],"root") || !strcmp(argv[2],"user"));
+    if (!native) md_service_memory();
     int measured=argc==5 && !strcmp(argv[4],"--statistics");
     assert(argc==4 || measured);
     assert(!mkdir(argv[1],0700));
@@ -59,23 +79,28 @@ int main(int argc,char **argv) {
     const char *dirs[]={"home","home/user","home/user/library","home/user/library/staging","home/user/library/installed"};
     for (unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);++i)
         assert(!(native ? mkdirat(directory,dirs[i],0700) : md_inode_mkdir(store,-1,dirs[i],0700)));
-    const char *phases[]={"create","open-stat-close","rename","unlink"};
-    for (unsigned phase=0;phase<4;++phase) {
+    enum { CREATE, OPEN_STAT, RENAME, UNLINK, MKDIR, TIMES, SYMLINK, CREATE_ZERO };
+    const char *phases[]={"create","open-stat-close","rename","unlink","mkdir","dir-times","symlink","create-zero"};
+    for (unsigned phase=0;phase<sizeof(phases)/sizeof(*phases);++phase) {
         struct md_inode_statistics statistics={0};
         if (store && measured) md_inode_measure(store,&statistics);
         gets=syncs=0;
         struct frequency first=frequency();
+        struct rusage before,after;
+        assert(!getrusage(RUSAGE_SELF,&before));
         double wall=now(CLOCK_MONOTONIC),cpu=now(CLOCK_PROCESS_CPUTIME_ID);
         for (unsigned i=0;i<count;++i) {
-            char source[128],target[128];
+            char source[128],target[144];
             snprintf(source,sizeof(source),"home/user/library/staging/file-%u",i);
             snprintf(target,sizeof(target),"home/user/library/installed/file-%u",i);
-            if (phase<2) {
-                int flags=phase ? O_RDONLY : O_CREAT|O_EXCL|O_RDWR;
-                int fd=native ? openat(directory,source,flags|O_CLOEXEC,0644)
-                    : md_inode_open(store,-1,source,flags,0644);
+            if (phase==CREATE || phase==OPEN_STAT || phase==CREATE_ZERO) {
+                int flags=phase==OPEN_STAT ? O_RDONLY : O_CREAT|O_EXCL|O_RDWR;
+                int mode=phase==CREATE_ZERO ? 0 : 0644;
+                const char *path=phase==CREATE_ZERO ? target : source;
+                int fd=native ? openat(directory,path,flags|O_CLOEXEC,mode)
+                    : md_inode_open(store,-1,path,flags,mode);
                 assert(fd>=0);
-                if (!phase) assert(write(fd,"data",4)==4);
+                if (phase!=OPEN_STAT) assert(write(fd,"data",4)==4);
                 else {
                     char bytes[4]; struct stat st;
                     assert(!(native ? fstat(fd,&st) : md_inode_fstat(store,fd,&st)));
@@ -83,15 +108,33 @@ int main(int argc,char **argv) {
                     assert(read(fd,bytes,sizeof(bytes))==4 && !memcmp(bytes,"data",4));
                 }
                 assert(!close(fd));
-            } else if (phase==2) assert(!(native ? renameat(directory,source,directory,target)
+            } else if (phase==RENAME) assert(!(native ? renameat(directory,source,directory,target)
                 : md_inode_rename(store,-1,source,-1,target,0)));
-            else assert(!(native ? unlinkat(directory,target,0) : md_inode_unlink(store,-1,target,0)));
+            else if (phase==UNLINK) assert(!(native ? unlinkat(directory,target,0) : md_inode_unlink(store,-1,target,0)));
+            else if (phase==MKDIR) assert(!(native ? mkdirat(directory,source,0755) : md_inode_mkdir(store,-1,source,0755)));
+            else if (phase==TIMES) {
+                const struct timespec times[]={{123,45},{456,78}};
+                struct md_fs_request q={.operation=MD_FS_UTIMENS,.directory={-1,-1},.path={source},
+                    .attributes={.seconds={123,456},.nanos={45,78}}};
+                assert(!(native ? utimensat(directory,source,times,0) : md_inode_metadata(store,&q)));
+            } else {
+                assert(phase==SYMLINK);
+                snprintf(target,sizeof(target),"%s/link",source);
+                assert(!(native ? symlinkat("value",directory,target) : md_inode_symlink(store,"value",-1,target)));
+            }
         }
         cpu=now(CLOCK_PROCESS_CPUTIME_ID)-cpu; wall=now(CLOCK_MONOTONIC)-wall;
+        assert(!getrusage(RUSAGE_SELF,&after));
         struct frequency last=frequency();
-        printf("FILE_BATCH mode=%s phase=%s count=%u wall_ms=%.3f cpu_ms=%.3f xattr_calls=%lu fsync_calls=%lu prefix_hits=%llu sql_steps=%llu cpu_start=%d khz_start=%u cpu_end=%d khz_end=%u\n",
+        struct memory rss=memory_usage();
+        printf("FILE_BATCH mode=%s phase=%s count=%u wall_ms=%.3f cpu_ms=%.3f xattr_calls=%lu fsync_calls=%lu prefix_hits=%llu sql_steps=%llu "
+            "writes=%llu commits=%llu step_ms=%.3f commit_ms=%.3f checkpoint_ms=%.3f "
+            "minflt=%ld majflt=%ld rss_kb=%ld peak_rss_kb=%ld cpu_start=%d khz_start=%u cpu_end=%d khz_end=%u\n",
             argv[2],phases[phase],count,wall*1000,cpu*1000,gets,syncs,
             (unsigned long long)statistics.path_prefix_hits,(unsigned long long)statistics.step.calls,
+            (unsigned long long)statistics.write_admissions,(unsigned long long)statistics.commit.calls,
+            statistics.step.nanoseconds/1e6,statistics.commit.nanoseconds/1e6,statistics.checkpoint.nanoseconds/1e6,
+            after.ru_minflt-before.ru_minflt,after.ru_majflt-before.ru_majflt,rss.current,rss.peak,
             first.cpu,first.khz,last.cpu,last.khz);
         if (store) md_inode_measure(store,NULL);
     }

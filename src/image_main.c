@@ -15,6 +15,7 @@
 #include "image_presentation.h"
 #include "inode_internal.h"
 #include "launch_identity.h"
+#include "service_memory.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -38,6 +39,7 @@ static int execute(int argc, char **argv) {
         unsetenv("SHROOT_IMAGE_OWNER_PID");
     }
     if (!md_launch_identity(getuid(),geteuid(),getgid(),getegid())) return -EACCES;
+    md_service_memory();
     /* Image operations set exact storage modes. Only the runner inherits the caller's mask. */
     mode_t caller_mask = umask(0);
     const char *reference = NULL, *pool = NULL, *blobs = NULL;

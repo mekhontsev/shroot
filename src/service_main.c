@@ -5,6 +5,7 @@
 #include "launch_options.h"
 #include "linux_abi.h"
 #include "process_owner.h"
+#include "service_memory.h"
 #include "raw.h"
 #include <errno.h>
 #include <stdio.h>
@@ -48,6 +49,7 @@ static int service_channel(const char *text, int direction) {
 int main(int argc, char **argv) {
     if (!md_launch_identity(getuid(), geteuid(), getgid(), getegid()))
         return 2;
+    md_service_memory();
     sigset_t mask; sigemptyset(&mask); sigaddset(&mask, SIGPIPE);
     if (sigprocmask(SIG_BLOCK, &mask, NULL)) return 2;
     md_page_size = (size_t)sysconf(_SC_PAGESIZE);

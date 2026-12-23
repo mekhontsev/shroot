@@ -51,6 +51,7 @@
 #include "process_image_view.h"
 #include "process_limits.h"
 #include "process_owner.h"
+#include "service_memory.h"
 #include "profile.h"
 #include "queue_signal.h"
 #include "raw.h"
@@ -997,6 +998,7 @@ int main(int argc, char **argv) {
     /* Service descriptors aggregate the whole tree. The forked guest and its
      * logical initial limits retain the caller's original soft ceiling. */
     REQUIRE_STATUS(md_process_service_nofile());
+    md_service_memory();
 #ifdef MD_KERNEL_TESTING
     /* Restrict only native owners. The guest must retain Shroot interception
      * and must not inherit a test filter or its no_new_privs state. */
