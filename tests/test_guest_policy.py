@@ -20,6 +20,8 @@ SYNC_NOTIFICATIONS = (
     'tsync-notification', 'tsync-notification-native',
     'tsync-continue', 'tsync-continue-native', 'tsync-continue-identity',
     'tsync-continue-fcntl', 'tsync-continue-setfd', 'tsync-continue-dup',
+    'tsync-continue-dup3', 'tsync-continue-dupfd', 'tsync-continue-dupfd-cloexec',
+    'tsync-continue-close', 'tsync-continue-range', 'tsync-continue-range-cloexec',
     'tsync-continue-fioclex', 'tsync-continue-fionclex',
     'tsync-continue-open', 'tsync-continue-stat', 'tsync-continue-pid')
 SYNC = ('filter-flags', 'tsync-after-exit', 'tsync-cold', 'tsync-cold-fork',

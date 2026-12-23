@@ -1523,9 +1523,7 @@ static int resource_call(struct thread *t,const struct seccomp_data *call,struct
      * limits translate their target before a stacked PID selector can do so. */
     if (process_limit_call(t,call,r) || process_call(t,call,r,cookie)
             || identity_call(t,call,r,*cookie) || domain_call(t,call,r,*cookie)) return 1;
-    if (fd_duplicate_prepared(t,call,*cookie)) {
-        fd_begin(t,call,r,MD_INTERCEPT_FD); return 1;
-    }
+    if (fd_duplicate_begin(t,call,r,*cookie)) return 1;
     if (t->ready && t->phase==IDLE && call->nr==SYS_shmdt) {
         memory_begin(t,call,r,MEMORY_DETACH); return 1;
     }

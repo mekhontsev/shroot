@@ -47,6 +47,8 @@ struct md_fd_absence;
 struct md_fd_order;
 void md_broker_entry_absence(struct md_namespace_broker *,int,struct md_entry_channel *,const struct md_fd_absence *);
 void md_broker_entry_native_poll(struct md_namespace_broker *,int,struct md_entry_channel *);
+struct md_fd_native;
+void md_broker_entry_native_slot(struct md_namespace_broker *,int,struct md_entry_channel *,int,const struct md_fd_native *);
 void md_broker_entry_close_offer(struct md_namespace_broker *,int,struct md_entry_channel *,struct md_fd_order *,int);
 void md_broker_files_changed(struct md_namespace_broker *,int);
 void md_broker_entry_reply(struct md_namespace_broker *,struct md_entry_channel *,enum md_entry_outcome,long);

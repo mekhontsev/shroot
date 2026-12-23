@@ -6,6 +6,7 @@
 #include "test_fd_capacity.h"
 #include "test_fd_flags.h"
 #include <linux/audit.h>
+#include <linux/close_range.h>
 #include <linux/filter.h>
 #include <linux/kcmp.h>
 #include <linux/mount.h>
@@ -2263,30 +2264,55 @@ static int policy_sync(int forking) {
     printf("PASS cold TSYNC: calls=%u fork=%d native blocking peer\n",atomic_load(&test.calls),forking);
     return 0;
 }
-static long sync_notified_number(int mode) {
-    const long extra[]={SYS_getuid,SYS_fcntl,SYS_openat,SYS_newfstatat,SYS_gettid,SYS_fcntl,SYS_dup,
-        SYS_ioctl,SYS_ioctl};
-    return mode>=4 ? extra[mode-4] : mode&1 ? SYS_getppid : SYS_mount;
-}
+static const struct sync_case {
+    const char *name;
+    long number;
+    unsigned command;
+    int continuing;
+} sync_cases[]={
+    {"tsync-notification",SYS_mount,0,0},
+    {"tsync-notification-native",SYS_getppid,0,0},
+    {"tsync-continue",SYS_mount,0,1},
+    {"tsync-continue-native",SYS_getppid,0,1},
+    {"tsync-continue-identity",SYS_getuid,0,1},
+    {"tsync-continue-fcntl",SYS_fcntl,F_GETFD,1},
+    {"tsync-continue-setfd",SYS_fcntl,F_SETFD,1},
+    {"tsync-continue-fioclex",SYS_ioctl,FIOCLEX,1},
+    {"tsync-continue-fionclex",SYS_ioctl,FIONCLEX,1},
+    {"tsync-continue-dup",SYS_dup,0,1},
+    {"tsync-continue-dup3",SYS_dup3,O_CLOEXEC,1},
+    {"tsync-continue-dupfd",SYS_fcntl,F_DUPFD,1},
+    {"tsync-continue-dupfd-cloexec",SYS_fcntl,F_DUPFD_CLOEXEC,1},
+    {"tsync-continue-close",SYS_close,0,1},
+    {"tsync-continue-range",SYS_close_range,0,1},
+    {"tsync-continue-range-cloexec",SYS_close_range,CLOSE_RANGE_CLOEXEC,1},
+    {"tsync-continue-open",SYS_openat,0,1},
+    {"tsync-continue-stat",SYS_newfstatat,0,1},
+    {"tsync-continue-pid",SYS_gettid,0,1},
+};
 #define SYNC_CALL_MARKER 0x4d445359
-static long sync_notified_call(int mode) {
+static long sync_notified_call(const struct sync_case *test,int target) {
     struct stat st;
     long args[5]={0};
-    long number=sync_notified_number(mode);
+    long number=test->number;
     switch (number) {
     case SYS_mount:
         args[0]=(long)"tmpfs"; args[1]=(long)"/tmp/does-not-exist-sync-notify"; args[2]=(long)"tmpfs";
         break;
     case SYS_fcntl:
         args[0]=STDOUT_FILENO;
-        args[1]=mode==9 ? F_SETFD : F_GETFD;
-        args[2]=mode==9 ? FD_CLOEXEC : 0;
+        args[1]=test->command;
+        if (test->command==F_SETFD) args[2]=FD_CLOEXEC;
+        if (test->command==F_DUPFD || test->command==F_DUPFD_CLOEXEC) args[2]=32;
         break;
     case SYS_ioctl:
         args[0]=STDOUT_FILENO;
-        args[1]=mode==11 ? FIOCLEX : FIONCLEX;
+        args[1]=test->command;
         break;
     case SYS_dup: args[0]=STDOUT_FILENO; break;
+    case SYS_dup3: args[0]=STDOUT_FILENO; args[1]=target; args[2]=test->command; break;
+    case SYS_close: args[0]=target; break;
+    case SYS_close_range: args[0]=args[1]=target; args[2]=test->command; break;
     case SYS_openat: args[0]=AT_FDCWD; args[1]=(long)"/dev/null"; args[2]=O_RDONLY; break;
     case SYS_newfstatat: args[0]=AT_FDCWD; args[1]=(long)"/"; args[2]=(long)&st; break;
     }
@@ -2302,34 +2328,50 @@ static long sync_notified_call(int mode) {
     return x0;
 }
 static void *sync_notified_worker(void *arg) {
-    int mode=*(int *)arg,continuing=mode>=2;
-    int change_flags=mode==9 || mode==11 || mode==12;
-    int before=mode==12 ? FD_CLOEXEC : 0;
+    const struct sync_case *test=arg;
+    long nr=test->number;
+    unsigned cmd=test->command;
+    int change_flags=nr==SYS_ioctl || (nr==SYS_fcntl && cmd==F_SETFD);
+    int before=nr==SYS_ioctl && cmd==FIONCLEX ? FD_CLOEXEC : 0;
     if (change_flags) assert(!syscall(SYS_fcntl,STDOUT_FILENO,F_SETFD,before,0L,0L,0L));
-    long result=sync_notified_call(mode);
-    fprintf(stderr,"TSYNC admitted mode=%d result=%ld\n",mode,result);
-    assert(continuing ? sync_notified_number(mode)==SYS_mount ? result==-ENOENT : result>=0 : result==713);
-    if (sync_notified_number(mode)==SYS_gettid) {
+    int target=-1;
+    if (nr==SYS_dup3 || nr==SYS_close || nr==SYS_close_range) {
+        target=dup(STDOUT_FILENO);
+        assert(target>STDERR_FILENO);
+    }
+    long result=sync_notified_call(test,target);
+    fprintf(stderr,"TSYNC admitted %s result=%ld\n",test->name,result);
+    assert(test->continuing ? nr==SYS_mount ? result==-ENOENT : result>=0 : result==713);
+    if (nr==SYS_gettid) {
         /* Clear the sixth argument so the reference call is unmarked. */
         assert(result>0 && result==syscall(SYS_gettid,0L,0L,0L,0L,0L,0L));
     }
-    if (mode==6 && result>=0) assert(!close((int)result));
+    if (nr==SYS_openat) assert(!close((int)result));
     if (change_flags)
         assert(!result && syscall(SYS_fcntl,STDOUT_FILENO,F_GETFD,0L,0L,0L,0L)==(before^FD_CLOEXEC));
-    if (mode==10) assert(result>STDERR_FILENO && !close((int)result));
-    result=sync_notified_call(mode);
-    assert(result==-EACCES);
+    if (nr==SYS_dup || nr==SYS_dup3 || (nr==SYS_fcntl && (cmd==F_DUPFD || cmd==F_DUPFD_CLOEXEC))) {
+        int flags=nr==SYS_dup3 || cmd==F_DUPFD_CLOEXEC ? FD_CLOEXEC : 0;
+        assert(nr==SYS_dup ? result>STDERR_FILENO : nr==SYS_dup3 ? result==target : result>=32);
+        assert(syscall(SYS_fcntl,result,F_GETFD,0L,0L,0L,0L)==flags);
+        assert(!close((int)result));
+    }
+    if (nr==SYS_close || nr==SYS_close_range) {
+        assert(!result);
+        if (cmd==CLOSE_RANGE_CLOEXEC) assert(fcntl(target,F_GETFD)==FD_CLOEXEC && !close(target));
+        else assert(fcntl(target,F_GETFD)==-1 && errno==EBADF);
+    }
+    assert(sync_notified_call(test,target)==-EACCES);
     return NULL;
 }
-static int policy_sync_notification(int mode) {
-    int continuing=mode>=2;
+static int policy_sync_notification(struct sync_case test) {
+    int continuing=test.continuing;
     alarm(30);
     assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     /* libc may open files while creating the first pthread. Admit only the
      * marked fixture calls, so setup never waits for its own listener. */
     struct sock_filter rules[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,sync_notified_number(mode),0,3),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,test.number,0,3),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[5])),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYNC_CALL_MARKER,0,1),
         BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF),
@@ -2338,19 +2380,19 @@ static int policy_sync_notification(int mode) {
     struct sock_fprog program={sizeof(rules)/sizeof(*rules),rules};
     int fd=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_NEW_LISTENER,&program);
     assert(fd>=0);
-    pthread_t worker; assert(!pthread_create(&worker,NULL,sync_notified_worker,&mode));
+    pthread_t worker; assert(!pthread_create(&worker,NULL,sync_notified_worker,&test));
     struct seccomp_notif request={0};
     int received=ioctl(fd,SECCOMP_IOCTL_NOTIF_RECV,&request);
-    if (received || request.data.nr!=sync_notified_number(mode) || request.data.args[5]!=SYNC_CALL_MARKER)
+    if (received || request.data.nr!=test.number || request.data.args[5]!=SYNC_CALL_MARKER)
         fprintf(stderr,"TSYNC notification: result=%d errno=%d nr=%d expected=%ld marker=%#llx id=%llu\n",
-            received,errno,request.data.nr,sync_notified_number(mode),
+            received,errno,request.data.nr,test.number,
             (unsigned long long)request.data.args[5],(unsigned long long)request.id);
-    assert(!received && request.data.nr==sync_notified_number(mode)
+    assert(!received && request.data.nr==test.number
         && request.data.args[5]==SYNC_CALL_MARKER);
     assert(!ioctl(fd,SECCOMP_IOCTL_NOTIF_ID_VALID,&request.id));
     rules[4].k=SECCOMP_RET_ERRNO|EACCES;
     long synced=syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,SECCOMP_FILTER_FLAG_TSYNC,&program);
-    if (synced) fprintf(stderr,"TSYNC mode=%d result=%ld errno=%d peer=%u\n",mode,synced,errno,request.pid);
+    if (synced) fprintf(stderr,"TSYNC %s result=%ld errno=%d peer=%u\n",test.name,synced,errno,request.pid);
     assert(!synced);
     int valid=ioctl(fd,SECCOMP_IOCTL_NOTIF_ID_VALID,&request.id);
     fprintf(stderr,"TSYNC pending notification: valid=%d errno=%d\n",valid,errno);
@@ -2584,19 +2626,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "tsync-cold")) return policy_sync(0);
     if (!strcmp(argv[1], "tsync-after-exit")) return sync_after_exit();
     if (!strcmp(argv[1], "tsync-cold-fork")) return policy_sync(1);
-    if (!strcmp(argv[1], "tsync-notification")) return policy_sync_notification(0);
-    if (!strcmp(argv[1], "tsync-notification-native")) return policy_sync_notification(1);
-    if (!strcmp(argv[1], "tsync-continue")) return policy_sync_notification(2);
-    if (!strcmp(argv[1], "tsync-continue-native")) return policy_sync_notification(3);
-    if (!strcmp(argv[1], "tsync-continue-identity")) return policy_sync_notification(4);
-    if (!strcmp(argv[1], "tsync-continue-fcntl")) return policy_sync_notification(5);
-    if (!strcmp(argv[1], "tsync-continue-open")) return policy_sync_notification(6);
-    if (!strcmp(argv[1], "tsync-continue-stat")) return policy_sync_notification(7);
-    if (!strcmp(argv[1], "tsync-continue-pid")) return policy_sync_notification(8);
-    if (!strcmp(argv[1], "tsync-continue-setfd")) return policy_sync_notification(9);
-    if (!strcmp(argv[1], "tsync-continue-dup")) return policy_sync_notification(10);
-    if (!strcmp(argv[1], "tsync-continue-fioclex")) return policy_sync_notification(11);
-    if (!strcmp(argv[1], "tsync-continue-fionclex")) return policy_sync_notification(12);
+    for (size_t i=0;i<sizeof(sync_cases)/sizeof(*sync_cases);++i)
+        if (!strcmp(argv[1],sync_cases[i].name)) return policy_sync_notification(sync_cases[i]);
     if (!strcmp(argv[1], "listener")) return listener_transfer(0);
     if (!strcmp(argv[1], "listener-continue")) return listener_transfer(1);
     if (!strcmp(argv[1], "listener-continue-read")) return listener_transfer(LISTENER_CONTINUE_READ);

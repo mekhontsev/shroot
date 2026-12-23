@@ -6263,18 +6263,31 @@ static void selector_actor_scope(void) {
     holder.entry.execution=&channel; assert(selector_actor(&holder,NULL)==&sibling);
     threads=previous; md_fd_selector_release(group); md_fd_selector_release(other);
 }
-static void duplicate_prepared_admission(void) {
+static void duplicate_admission(int prepared) {
     struct thread t={.pid=123,.phase=IDLE,.ready=1};
     t.resources.files=md_fd_origins_new(); assert(t.resources.files);
     t.descriptors.selector=md_fd_selector_new(); assert(t.descriptors.selector);
     struct user_pt_regs regs={0}; regs.regs[8]=SYS_fcntl;
     regs.regs[0]=5; regs.regs[1]=F_DUPFD_CLOEXEC;
     struct seccomp_data call=syscall_description(&regs);
-    assert(!fd_duplicate_prepared(&t,&call,MD_INTERCEPT_DISPATCH));
-    for (unsigned kind=0;kind<MD_FD_SELECTOR_KINDS;++kind)
+    struct md_fd_order busy={0};
+    assert(md_fd_order_begin(t.resources.files,&busy,NULL)==1 && !md_fd_order_start(&busy));
+    assert(!fd_duplicate_begin(&t,&call,&regs,MD_INTERCEPT_DISPATCH) && !t.descriptors.order.table);
+    assert(!md_fd_order_complete(&busy));
+    struct md_control_epoll *queue=md_control_epoll_new(); assert(queue);
+    struct md_fd_origin_update update;
+    assert(!md_fd_origins_prepare_object(t.resources.files,md_control_epoll_object(queue),0,&update));
+    md_fd_origins_finish(&update,5);
+    assert(md_control_epoll_admit_begin(queue)==1);
+    assert(!fd_duplicate_begin(&t,&call,&regs,MD_INTERCEPT_DISPATCH) && !t.descriptors.order.table);
+    assert(!md_control_epoll_admit_finish(queue,0));
+    md_control_epoll_release(queue);
+    if (!prepared) {
+        assert(!md_fd_selector_has(t.descriptors.selector,MD_FD_SELECTOR_STATUS,3));
+        assert(!md_fd_selector_mark(t.descriptors.selector,MD_FD_SELECTOR_STATUS,3));
+    } else for (unsigned kind=0;kind<MD_FD_SELECTOR_KINDS;++kind)
         if (MD_FD_SANDBOX_SELECTORS&(1U<<kind)) assert(!md_fd_selector_mark(t.descriptors.selector,kind,-1));
     struct md_fd_object *object=md_descriptor_inode_new(&t.identity,S_IFIFO|0600); assert(object);
-    struct md_fd_origin_update update;
     assert(!md_fd_origins_prepare_object(t.resources.files,object,0,&update));
     md_fd_origins_finish(&update,5);
     struct md_fd_origins *peer=md_fd_origins_fork(t.resources.files,1); assert(peer);
@@ -6286,12 +6299,10 @@ static void duplicate_prepared_admission(void) {
         regs.regs[1]=operation<2 ? (UINT64_C(1)<<32)|(operation ? F_DUPFD : F_DUPFD_CLOEXEC) : 6;
         regs.regs[2]=operation==3 ? O_CLOEXEC : 0;
         call=syscall_description(&regs);
-        assert(fd_duplicate_prepared(&t,&call,MD_INTERCEPT_DISPATCH));
-        assert(!fd_duplicate_prepared(&t,&call,MD_INTERCEPT_PROC));
+        assert(!fd_duplicate_begin(&t,&call,&regs,MD_INTERCEPT_PROC));
         t.debug.options=PTRACE_O_TRACEEXEC;
-        assert(!fd_duplicate_prepared(&t,&call,MD_INTERCEPT_DISPATCH)); t.debug.options=0;
+        assert(!fd_duplicate_begin(&t,&call,&regs,MD_INTERCEPT_DISPATCH)); t.debug.options=0;
         t.seccomp.guest_filter_count=1;
-        assert(fd_duplicate_prepared(&t,&call,MD_INTERCEPT_DISPATCH));
         fd_expected_resume=PTRACE_SYSCALL; fd_resume_calls=0;
         checkpoints.trace=shared ? no_trace : fd_resume_trace; thread_index[t.pid%THREAD_BUCKETS]=&t;
         unsigned long cookie=MD_INTERCEPT_DISPATCH;
@@ -6322,10 +6333,10 @@ static void duplicate_prepared_admission(void) {
     }
     regs.regs[8]=SYS_fcntl; regs.regs[1]=F_SETFL;
     call=syscall_description(&regs);
-    assert(!fd_duplicate_prepared(&t,&call,MD_INTERCEPT_DISPATCH));
+    assert(!fd_duplicate_begin(&t,&call,&regs,MD_INTERCEPT_DISPATCH));
     md_fd_object_release(object); md_fd_origins_release(peer); md_fd_origins_release(t.resources.files);
     md_fd_selector_release(t.descriptors.selector);
-    puts("PASS prepared duplicate: common Base/channel admission, shared authority, kernel failure, CLOEXEC and debugger fallback");
+    puts("PASS duplicate: common Base/channel admission, shared authority, kernel failure, CLOEXEC and debugger fallback");
 }
 static void fd_shared_mutations(void) {
     const struct seccomp_data calls[]={
@@ -13039,7 +13050,7 @@ int main(int argc,char **argv) {
     scalar_activation_order();
     pair_selector_scope();
     selector_actor_scope();
-    duplicate_prepared_admission();
+    duplicate_admission(0); duplicate_admission(1);
     fd_shared_mutations(); private_descriptor_table(); pidfd_shared_birth();
     process_shared_waits(); process_remote_repair(); close_shared_completion();
     process_signal_admission();

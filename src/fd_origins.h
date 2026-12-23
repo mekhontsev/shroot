@@ -199,8 +199,9 @@ int md_fd_origins_matches_native(struct md_fd_origins *,int number,const struct 
 /* Direct IO requires an exclusive running turn and a regular data file,
  * metadata-only anonymous pipe or proven anonymous kernel description.
  * Only an unannotated slot can be probed via the stopped actor (0: no probe).
- * Cache only IO classification, never filesystem authority or flags. */
-int md_fd_origins_native_io(const struct md_fd_order *,pid_t actor,int number);
+ * Cache only IO classification, never filesystem authority or flags. An
+ * optional slot observation borrows a regular origin only until turn end. */
+int md_fd_origins_native_io(const struct md_fd_order *,pid_t actor,int number,struct md_fd_native *slot);
 /* No published object can supply virtual readiness. Requires a RUNNING turn;
  * counts potential providers, not their mutable current readiness. */
 int md_fd_origins_native_poll(const struct md_fd_order *);

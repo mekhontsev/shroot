@@ -69,6 +69,9 @@ enum md_entry_wait { MD_ENTRY_WAIT_REPLY, MD_ENTRY_WAIT_OPEN, MD_ENTRY_WAIT_COMM
 static inline enum md_entry_wait md_entry_wait_kind(int number,int native_sent) {
     return native_sent ? MD_ENTRY_WAIT_COMMIT : md_entry_open(number) ? MD_ENTRY_WAIT_OPEN : MD_ENTRY_WAIT_REPLY;
 }
+/* Direct-mapped hints select a worker, never authorize an effect. */
+enum { MD_WORKER_FD_WORDS=4 };
+struct md_worker_fd_word { uint64_t bits; unsigned group; };
 struct md_entry_channel {
     _Alignas(64) atomic_uint state;
     atomic_uint enabled, awake, control_awake, sleeping;
@@ -82,9 +85,6 @@ struct md_entry_channel {
     _Alignas(64) atomic_uint copying, caller;
     int32_t owner, control_target;
     struct md_spin_policy feedback[MD_ENTRY_WAITS];
-    /* Caller-owned destination hints, never authority to execute an effect. */
-    unsigned worker_fd_base;
-    uint64_t worker_fds;
     uint64_t sequence;
     _Alignas(64) struct md_entry_request {
         uint64_t args[6];
@@ -140,6 +140,7 @@ struct md_entry_channel {
     struct md_interception_route_view routes;
     unsigned route_statistics;
     atomic_uint_fast64_t local_native;
+    struct md_worker_fd_word worker_fds[MD_WORKER_FD_WORDS];
 };
 static inline int md_entry_view_descriptor(const struct md_entry_channel *c) {
     unsigned lease=atomic_load_explicit(&c->descriptor.descriptor,memory_order_acquire);
@@ -149,18 +150,20 @@ static inline int md_entry_view_descriptor(const struct md_entry_channel *c) {
     return (int)c->native.result;
 }
 static inline int md_entry_worker_fd(const struct md_entry_channel *c,unsigned fd) {
-    unsigned offset=fd-c->worker_fd_base;
-    return offset<64 && ((c->worker_fds>>offset)&1);
+    unsigned group=fd/64;
+    const struct md_worker_fd_word *word=&c->worker_fds[group%MD_WORKER_FD_WORDS];
+    return word->group==group && ((word->bits>>(fd%64))&1);
 }
 static inline void md_entry_set_worker_fd(struct md_entry_channel *c,unsigned fd,int present) {
-    unsigned base=fd&~63u;
-    if (base!=c->worker_fd_base) {
+    unsigned group=fd/64;
+    struct md_worker_fd_word *word=&c->worker_fds[group%MD_WORKER_FD_WORDS];
+    if (group!=word->group) {
         if (!present) return;
-        c->worker_fd_base=base;
-        c->worker_fds=0;
+        word->group=group;
+        word->bits=0;
     }
-    uint64_t bit=UINT64_C(1)<<(fd-base);
-    if (present) c->worker_fds|=bit;
-    else c->worker_fds&=~bit;
+    uint64_t bit=UINT64_C(1)<<(fd%64);
+    if (present) word->bits|=bit;
+    else word->bits&=~bit;
 }
 #endif

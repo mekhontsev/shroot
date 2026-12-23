@@ -30,7 +30,6 @@
 #include "signal_view.h"
 #include "supervisor_actors.h"
 #include "supervisor_debug.h"
-#include "fd_mutation.h"
 #include "supervisor_descriptors.h"
 #include "supervisor_domain.h"
 #include "supervisor_execution.h"
@@ -671,14 +670,7 @@ static int notification_returned(struct thread *t,int replied,struct seccomp_not
             n->continuation=NOTIFY_NATIVE;
             guest_notification_continue_native(t); return 1;
         }
-        /* Retain the original admission through the file-table turn. The
-         * wait is no longer lendable, even while the turn is queued. */
-        if (route==MD_INTERCEPT_FD && t->resources.files &&
-                md_fd_flags_operation(n->original.nr,n->original.args[1])) {
-            n->continuation=NOTIFY_FD;
-            fd_begin(t,&t->execution.request,&t->execution.registers,route);
-            return 1;
-        }
+        if (fd_notification_continue(t,route)) return 1;
     }
     long result=n->continuation ? n->call.result
         : replied>0 ? response.error ? response.error : response.val : n->call.result;

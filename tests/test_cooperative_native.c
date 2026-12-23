@@ -377,6 +377,8 @@ static void descriptor_lease(void) {
     assert(!md_fd_view_query(SYS_ioctl,args,S_IFIFO,0));
     args[1]=F_GETFL;
     assert(md_fd_view_query(SYS_fcntl,args,S_IFIFO,0));
+    assert(md_fd_view_query(SYS_fcntl,args,S_IFDIR,0));
+    assert(!md_fd_view_query(SYS_lseek,args,S_IFDIR,0));
     assert(!md_fd_view_query(SYS_fcntl,args,0,0));
     args[1]=F_GETFD; assert(md_fd_view_query(SYS_fcntl,args,0,0));
     args[1]=F_SETFD; args[2]=FD_CLOEXEC;
@@ -384,8 +386,12 @@ static void descriptor_lease(void) {
     assert(!md_fd_view_query(SYS_fcntl,args,0,0));
     md_entry_set_worker_fd(&c,63,1); assert(md_entry_worker_fd(&c,63));
     md_entry_set_worker_fd(&c,127,0); assert(md_entry_worker_fd(&c,63));
+    md_entry_set_worker_fd(&c,127,1);
+    assert(md_entry_worker_fd(&c,63) && md_entry_worker_fd(&c,127));
     md_entry_set_worker_fd(&c,1024,1); assert(md_entry_worker_fd(&c,1024));
     assert(!md_entry_worker_fd(&c,63) && !md_entry_worker_fd(&c,0));
+    md_entry_set_worker_fd(&c,0,0);
+    assert(md_entry_worker_fd(&c,1024) && md_entry_worker_fd(&c,127));
     md_entry_set_worker_fd(&c,1024,0); assert(!md_entry_worker_fd(&c,1024));
     puts("PASS native descriptor lease: exact FD or successful open, cancellation, failure and revocation");
 }

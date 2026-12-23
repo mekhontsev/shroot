@@ -988,8 +988,8 @@ regular IO additionally requires a known regular-file kind. A dup3 destination
 must also have an unambiguous selector observation.
 
 Close and duplication start at the task owner unless the resident caller saw the
-filesystem worker issue the source FD or holds its native lease. A word of recent
-worker-issued slots only selects the destination. Inherited FDs, reuse, or a
+filesystem worker issue the source FD or holds its native lease. Tagged words
+of recent worker-issued slots only select the destination. Inherited FDs, reuse, or a
 different range of numbers need no synchronization of hints: both owners validate
 the live slot before acting. No periodic worker probe is needed.
 
@@ -999,10 +999,12 @@ A confirmed virtual object's slot can supply `F_GETFD` and an unchanged
 That publication grants no native `F_GETFL`, seek, or device ioctl. Changes to
 flags and provider-specific effects retain their respective owners.
 
-An admitted existing regular-file open, seek or native descriptor query on an
+An admitted existing regular-file or directory open, seek or native descriptor query on an
 exclusively owned table can publish one value-only `md_fd_view`. Open binds it only to its
 completed native result, never an expected FD or a provisional file birth.
-Subsequent `lseek` calls on that FD execute in the
+Directory flag queries may also reuse a slot confirmed under the same turn
+after successful descriptor stat. The directory cursor stays with its owner.
+Subsequent regular-file `lseek` calls on that FD execute in the
 identified resident entry, without another worker request. Linux still owns the
 shared OFD cursor and validates the offset and whence. `F_GETFD` and unchanged
 `F_SETFD` use the authoritative descriptor flags; `F_GETFL` reads the actual
@@ -1010,6 +1012,11 @@ kernel OFD. Regular-file `FIONREAD` uses the existing admitted native-effect gat
 with a private completion journal, without overwriting a preceding operation's
 pending retirement. Size and available bytes are read by the kernel, not cached.
 The same command on devices, pipes and watches retains its ordinary owner.
+A proc selector can still match a reused number. A confirmed ordinary regular
+slot can serve stream IO through the signal-aware native path after the
+original request's policy check. Initial IO classification may republish the
+slot under the exclusive file-table turn. IO-only hints, projected status
+and anonymous pipes confer no such authority.
 Changing flags retains the ordinary mutation owner. Every new channel request,
 ordinary kernel notification, task stop/resume or borrowed execution revokes
 the lease. Shared tables never receive it. The explicit entry API does not use

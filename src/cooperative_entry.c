@@ -369,7 +369,11 @@ static enum md_entry_outcome invoke_identified(struct md_entry_client *client,lo
         if (original_route(c,call,&decision)) goto kernel;
         if (decision==SECCOMP_RET_ALLOW
                 || (decision==(SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH) && tid>0
-                    && md_fd_view_native_poll(&c->descriptor,call->number,call->args))) {
+                    && md_fd_view_native_poll(&c->descriptor,call->number,call->args))
+                || (decision==(SECCOMP_RET_TRACE|MD_INTERCEPT_PROC) && tid>0
+                    && md_descriptor_stream_call(call->number) && (int)call->args[0]>=0
+                    && md_entry_view_descriptor(c)==(int)call->args[0]
+                    && c->descriptor.kind==S_IFREG && resident_client(client))) {
             if (c->route_statistics) atomic_fetch_add_explicit(&c->local_native,1,memory_order_relaxed);
             outcome=tid>0 ? admitted_kernel_call(c,call) : kernel_call(call); goto done;
         }

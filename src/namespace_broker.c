@@ -354,6 +354,10 @@ static struct task *find_task(struct md_namespace_broker *,int);
 static int may_publish_view(const struct task *t,const struct md_entry_channel *c) {
     return t && t->channel==c && !t->stopped && !t->native_borrowed;
 }
+static void publish_view_locked(const struct task *t,struct md_entry_channel *c,
+        unsigned lease,unsigned flags,unsigned kind) {
+    if (may_publish_view(t,c)) md_fd_view_publish(&c->descriptor,lease,flags,kind);
+}
 void md_broker_entry_absence(struct md_namespace_broker *b,int pid,struct md_entry_channel *c,
         const struct md_fd_absence *absence) {
     if (!b) return;
@@ -366,8 +370,7 @@ void md_broker_entry_absence(struct md_namespace_broker *b,int pid,struct md_ent
 void md_broker_entry_native_poll(struct md_namespace_broker *b,int pid,struct md_entry_channel *c) {
     if (!b) return;
     pthread_mutex_lock(&b->lock);
-    if (may_publish_view(find_task(b,pid),c))
-        md_fd_view_publish(&c->descriptor,MD_FD_VIEW_NATIVE_POLL,0,0);
+    publish_view_locked(find_task(b,pid),c,MD_FD_VIEW_NATIVE_POLL,0,0);
     pthread_mutex_unlock(&b->lock);
 }
 void md_broker_entry_close_offer(struct md_namespace_broker *b,int pid,struct md_entry_channel *c,
@@ -910,6 +913,24 @@ static void recover(struct operation *op) {
 static struct md_fd_object *opened_object(const struct operation *op) {
     return op->output_object ? op->output_object : md_fs_anchor_object(op->output_origin);
 }
+static unsigned native_view_kind(struct md_fs_anchor *origin) {
+    return md_fs_anchor_status_difference(origin) ? 0
+        : md_fs_anchor_carrier_kind(md_fs_anchor_object(origin));
+}
+void md_broker_entry_native_slot(struct md_namespace_broker *b,int pid,struct md_entry_channel *c,
+        int number,const struct md_fd_native *slot) {
+    unsigned kind=native_view_kind(slot->origin);
+    if (!b || !kind) return;
+    pthread_mutex_lock(&b->lock);
+    publish_view_locked(find_task(b,pid),c,(unsigned)number+1,slot->flags,kind);
+    pthread_mutex_unlock(&b->lock);
+}
+static void publish_slot(struct operation *op,int number,const struct md_fd_native *native) {
+    if (!md_fd_origins_exclusive(&op->order)) return;
+    pthread_mutex_lock(&op->owner->lock);
+    publish_view_locked(op->task,op->channel,(unsigned)number+1,native->flags,native_view_kind(native->origin));
+    pthread_mutex_unlock(&op->owner->lock);
+}
 static int native_offer(struct operation *op,const struct md_fd_native *view) {
     int64_t start=md_cost_begin(op->owner->counts ? &op->owner->native_prepare : NULL);
     struct md_entry_channel *c=op->channel;
@@ -941,19 +962,19 @@ static int native_offer(struct operation *op,const struct md_fd_native *view) {
     }
     unsigned lease=0, flags=0,kind=0;
     if ((view || n->number==SYS_openat) && md_fd_origins_exclusive(&op->order)) {
-        if (n->number==SYS_openat && !op->birth && md_fs_anchor_kind(op->output_origin)==S_IFREG
+        unsigned opened=n->number==SYS_openat && !op->birth && !op->output_object
+            ? native_view_kind(op->output_origin) : 0;
+        if ((opened==S_IFREG || opened==S_IFDIR)
                 && !md_fd_origins_has_loans(op->context.task.files)) {
-            lease=MD_FD_VIEW_RESULT; kind=S_IFREG;
+            lease=MD_FD_VIEW_RESULT; kind=opened;
             flags=op->request.flags&O_CLOEXEC ? FD_CLOEXEC : 0;
         } else if (view && md_fd_view_query(n->number,n->args,view->kind,view->flags)) {
-            lease=(unsigned)n->args[0]+1; flags=view->flags; kind=view->kind;
+            lease=(unsigned)n->args[0]+1; flags=view->flags; kind=native_view_kind(view->origin);
         }
     }
     pthread_mutex_lock(&op->owner->lock);
     op->native_plan=NATIVE_OFFERED;
-    if (lease && may_publish_view(op->task,c)) {
-        md_fd_view_publish(&c->descriptor,lease,flags,kind);
-    }
+    if (lease) publish_view_locked(op->task,c,lease,flags,kind);
     op->native_started=md_cost_begin(op->owner->counts ? &op->owner->native_roundtrip : NULL);
     md_native_offer(n,op->task->stopped);
     if (md_entry_publish_response(c,MD_ENTRY_NATIVE))
@@ -998,12 +1019,7 @@ static int native_descriptor(struct operation *op) {
     if (slot_query) {
         /* The table turn owns a live kernel slot with authoritative flags.
          * Reading them or setting the same value needs no native effect. */
-        if (md_fd_origins_exclusive(&op->order)) {
-            pthread_mutex_lock(&op->owner->lock);
-            if (may_publish_view(op->task,op->channel))
-                md_fd_view_publish(&op->channel->descriptor,(unsigned)number+1,native.flags,native.kind);
-            pthread_mutex_unlock(&op->owner->lock);
-        }
+        publish_slot(op,number,&native);
         cooperative_reply(op,MD_ENTRY_COMPLETED,command==F_GETFD ? native.flags : 0);
         if (op->owner->counts) ++op->owner->native_flags;
         return 1;
@@ -1109,6 +1125,16 @@ static int reply(struct operation *op, const void *data) {
          * another read immediately. Failed output never advances it. */
         if (!response.error && op->request.operation==MD_FS_GETDENTS)
             response.error=md_directory_seek_exact(op->directory,op->position);
+        /* Stat reports inode identity, not slot authority. Reacquire the
+         * live flags only for the same admitted directory under this turn. */
+        if (!response.error && op->request.operation==MD_FS_FSTAT && op->input_origin
+                && md_fs_anchor_kind(op->input_origin)==S_IFDIR && md_fd_origins_exclusive(&op->order)
+                && !md_fd_origins_has_loans(op->order.table)) {
+            int number=(int)op->notification.data.args[0];
+            struct md_fd_native native;
+            if (md_fd_origins_native(&op->order,number,&native) && native.origin==op->input_origin)
+                publish_slot(op,number,&native);
+        }
         cooperative_reply(op,MD_ENTRY_COMPLETED,response.error ? response.error : response.val);
         return 1;
     }

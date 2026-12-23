@@ -200,15 +200,24 @@ borrowing from the caller. Foreign FD directory suffixes use a captured director
 as their lookup base and retain the guest root. Plain and suffixed opens are
 covered separately; constrained openat2 variants still need dedicated coverage.
 
-Duplicate admission is transport-independent. When all provider selectors are
-already installed, Base and resident entries go directly to the ordered native
-mutation. Otherwise the source table supplies the object's selector requirements
-under its mutation turn. The turn covers the native duplicate, selector
+Duplicate admission is transport-independent. A selector for an unrelated
+object can also dispatch duplication. Base and resident entries use the
+ordered native mutation when all selectors are installed or an immediately
+available turn proves the source needs none. The latter turn stays held
+through the effect and publication. Otherwise the adapter rechecks the source
+table for the object's selector requirements under its mutation turn.
+The turn covers the native duplicate, selector
 activation and any rollback close. No filesystem discovery is needed to duplicate
 an ordinary FD or a watch. Resident controls and
 native-effect receipts use the shared channel without fetching application
 registers. A cancelled effect does not publish descriptor changes; a completed
 close retains Linux's descriptor-retirement semantics even when it returns EINTR.
+
+Listener `CONTINUE` retains the admission of the original call across a
+concurrent TSYNC. A restored notification stop cannot use the ordinary
+native duplicate or compact close shortcut. The notification owns the
+ordered effect for simple slots; selector-aware duplication and range
+fallback use the adapter. The next guest call sees the new policy.
 
 Selector coverage is not descriptor identity. Isolated numbers stay exact;
 dense runs share aligned windows within one 64-slot inventory word to bound

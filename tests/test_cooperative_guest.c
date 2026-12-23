@@ -173,6 +173,15 @@ static void fd_discovery(void) {
     assert(!close(pipes[0]) && !close(pipes[1]) && !close(fd));
     int directory=open("/tmp",O_DIRECTORY|O_RDONLY); assert(directory>=0);
     char entries[4096];
+    long status=discovery_fd(SYS_fcntl,directory,F_GETFL,0);
+    assert(status>=0 && (status&O_DIRECTORY) && !(status&O_NONBLOCK));
+    int alias=dup(directory); assert(alias>=0);
+    assert(!fcntl(alias,F_SETFL,status|O_NONBLOCK));
+    struct stat st;
+    assert(!fstatat(directory,"",&st,AT_EMPTY_PATH) && S_ISDIR(st.st_mode));
+    assert(discovery_fd(SYS_fcntl,directory,F_GETFL,0)==(status|O_NONBLOCK));
+    assert(!discovery_fd(SYS_fcntl,directory,F_GETFD,0));
+    assert(!close(alias));
     assert(discovery_fd(SYS_lseek,directory,0,SEEK_SET)==0);
     assert(syscall(SYS_getdents64,directory,entries,sizeof(entries))>0);
     assert(discovery_fd(SYS_lseek,directory,0,SEEK_CUR)>0);
@@ -347,7 +356,23 @@ static void proc_discovery(int filtered) {
         assert(!discovery_fd(SYS_lseek,provider,0,SEEK_SET));
         assert(call(provider,(uintptr_t)"resident-lookup",15,0,0,0,SYS_write)==15);
     }
-    assert(!close(provider));
+    /* A proc selector outlives the original slot. Exercise the same sites
+     * on ordinary data, then replace the live slot with the provider again. */
+    int retained=dup(provider); assert(retained>=0 && !close(provider));
+    const char *path="/tmp/ordinary-payload";
+    int file=open(path,O_CREAT|O_RDWR|O_TRUNC|O_CLOEXEC,0600); assert(file==provider);
+    for (int i=0;i<64;++i) assert(call(file,(uintptr_t)&i,sizeof(i),0,0,0,SYS_write)==sizeof(i));
+    assert(!discovery_fd(SYS_lseek,file,0,SEEK_SET));
+    for (int i=0;i<64;++i) {
+        int value=-1;
+        assert(call(file,(uintptr_t)&value,sizeof(value),0,0,0,SYS_read)==sizeof(value) && value==i);
+    }
+    assert(!call(file,(uintptr_t)entries,sizeof(entries),0,0,0,SYS_read));
+    assert(dup3(retained,file,O_CLOEXEC)==file);
+    assert(!discovery_fd(SYS_lseek,file,0,SEEK_SET));
+    assert(call(file,(uintptr_t)entries,sizeof(entries),0,0,0,SYS_read)==16);
+    assert(!memcmp(entries,"resident-lookup\n",16));
+    assert(!close(retained) && !close(file) && !unlink(path));
     provider_wait_contract();
     puts("PASS native proc discovery: cold and warm sites retain directory contents, cursor and request ownership");
 }

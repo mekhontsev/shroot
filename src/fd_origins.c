@@ -577,19 +577,23 @@ int md_fd_origins_native(const struct md_fd_order *turn,int fd,struct md_fd_nati
     if (out) *out=slot;
     return 1;
 }
-static int native_data(const struct md_fd_origin_entry *e) {
+static int native_data(const struct md_fd_origin_entry *e,struct md_fd_native *out) {
     if (e->native_io) return e->native_io>0;
     /* Anonymous-pipe ownership supplies metadata only. Byte transfer, EOF,
      * blocking and restart semantics belong entirely to its native OFD. */
     struct md_fd_native slot;
-    return describe_entry(e,&slot) && (slot.kind==S_IFREG || md_descriptor_inode_is(e->object));
+    if (!describe_entry(e,&slot)) return 0;
+    if (slot.kind!=S_IFREG) return md_descriptor_inode_is(e->object);
+    if (out) *out=slot;
+    return 1;
 }
-int md_fd_origins_native_io(const struct md_fd_order *turn,pid_t actor,int fd) {
+int md_fd_origins_native_io(const struct md_fd_order *turn,pid_t actor,int fd,struct md_fd_native *out) {
+    if (out) *out=(struct md_fd_native){0};
     if (fd<0 || !md_fd_origins_exclusive(turn)) return 0;
     struct md_fd_origins *t=turn->table;
     pthread_mutex_lock(&t->lock);
     struct md_fd_origin_entry *e=existing(t,fd);
-    int found=!!e,native=e && native_data(e);
+    int found=!!e,native=e && native_data(e,out);
     pthread_mutex_unlock(&t->lock);
     if (found || actor<=0) return native;
     /* The sole owner is stopped for both observations. Opening even an
@@ -610,7 +614,7 @@ int md_fd_origins_native_io(const struct md_fd_order *turn,pid_t actor,int fd) {
     if (ensure_buckets(t)) {
         struct md_fd_origin_entry **p=slot(t,fd);
         if (!*p) { entry_link(t,e); *p=e; e=NULL; }
-        else native=native_data(*p);
+        else native=native_data(*p,out);
     }
     pthread_mutex_unlock(&t->lock);
     free(e);

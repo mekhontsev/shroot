@@ -1038,6 +1038,37 @@ void fd_begin(struct thread *t,const struct seccomp_data *call,const struct user
      * exact completion; the launch deadline cancels the owned process tree. */
 }
 
+int fd_notification_continue(struct thread *t,unsigned long route) {
+    if (!t->resources.files) return 0;
+    const struct seccomp_data *call=&t->execution.request;
+    long nr=call->nr;
+    unsigned command=(unsigned)call->args[1];
+    int duplicate=md_descriptor_duplicate_call(nr,command);
+    /* CONTINUE owns a restored stop, not a fresh native entry. Resuming it
+     * directly would evaluate the application call again after TSYNC. Keep
+     * selector discovery and range fallback with their regular adapter. */
+    if ((route==MD_INTERCEPT_DISPATCH && duplicate)
+            || (route==MD_INTERCEPT_FD && nr==SYS_close_range)) {
+        guest_notification_discard(t); t->phase=IDLE;
+        execution_begin(t,call,&t->execution.registers,"continued-fd");
+        return 1;
+    }
+    if (route&MD_INTERCEPT_CLOSE) route=MD_INTERCEPT_FD;
+    if (route!=MD_INTERCEPT_FD || !(duplicate || nr==SYS_close || md_fd_flags_operation(nr,command))) return 0;
+    /* The reply is not lendable while waiting for the file-table turn. */
+    t->seccomp.notification->continuation=NOTIFY_FD;
+    fd_begin(t,call,&t->execution.registers,MD_INTERCEPT_FD);
+    return 1;
+}
+
+static int try_file_turn(struct thread *t,struct md_fd_order *turn) {
+    int ready=md_fd_order_begin(t->resources.files,turn,fd_wakeup);
+    CHECK(ready>=0);
+    if (!ready) { CHECK(!md_fd_order_cancel(turn)); return 0; }
+    CHECK(!md_fd_order_start(turn));
+    return 1;
+}
+
 int fd_close_compact(struct thread *t,unsigned long cookie,const struct ptrace_syscall_info *info) {
     if ((!(cookie&MD_INTERCEPT_CLOSE) && cookie!=MD_INTERCEPT_FD)
             || t->phase!=IDLE || t->descriptors.job || t->descriptors.running || t->descriptors.order.table
@@ -1055,10 +1086,7 @@ int fd_close_compact(struct thread *t,unsigned long cookie,const struct ptrace_s
         if (effective_filter(t) || !(cookie&MD_INTERCEPT_CLOSE)) return 0;
         number=(int)(cookie&MD_INTERCEPT_CLOSE_MAX);
     }
-    int ready=md_fd_order_begin(t->resources.files,&t->descriptors.order,fd_wakeup);
-    CHECK(ready>=0);
-    if (!ready) { CHECK(!md_fd_order_cancel(&t->descriptors.order)); return 0; }
-    CHECK(!md_fd_order_start(&t->descriptors.order));
+    if (!try_file_turn(t,&t->descriptors.order)) return 0;
     if (statistics) ++statistics->calls[SYS_close].trace;
     if (fd_release_untracked_close(t,number)) { resume(t->pid,0); return 1; }
     /* No register rewrite or helper is needed. Keep the same table turn until
@@ -1070,18 +1098,32 @@ int fd_close_compact(struct thread *t,unsigned long cookie,const struct ptrace_s
     resume(t->pid,0); return 1;
 }
 
-int fd_duplicate_prepared(struct thread *t,const struct seccomp_data *call,unsigned long cookie) {
+int fd_duplicate_begin(struct thread *t,const struct seccomp_data *call,const struct user_pt_regs *r,unsigned long cookie) {
     long nr=call->nr;
     if (cookie!=MD_INTERCEPT_DISPATCH || t->phase!=IDLE || !t->ready
             || !t->resources.files || t->descriptors.job || t->descriptors.running || t->descriptors.order.table
             || t->descriptors.fs_order.fs || t->debug.options || t->debug.call_active || t->debug.step_call
             || md_debugger_traced(debugger,t->pid)) return 0;
     if (!md_descriptor_duplicate_call(nr,(unsigned)call->args[1])) return 0;
-    /* All possible destinations already have every provider selector. There
-     * is no adapter discovery or filter installation left to do. The normal
-     * mutation owner still serializes the table, retires loans and publishes
-     * the copied authority only after the actual kernel result. */
-    return duplicate_selectors_ready(t);
+    if (duplicate_selectors_ready(t)) {
+        fd_begin(t,call,r,MD_INTERCEPT_FD);
+        return 1;
+    }
+    /* A selector for an unrelated object also routes every dup here. Keep the
+     * source observation and native mutation in one turn. If selector setup
+     * or loan retirement is needed, the adapter reselects under its own turn. */
+    if (!try_file_turn(t,&t->descriptors.order)) return 0;
+    struct md_fd_observation source;
+    if (md_fd_origins_has_loans(t->resources.files)
+            || md_fd_origins_observe(t->resources.files,(int)call->args[0],&source)
+            || source.selectors) {
+        CHECK(!md_fd_order_complete(&t->descriptors.order));
+        return 0;
+    }
+    t->descriptors.cwd=t->descriptors.capture=0;
+    descriptor_retain(t,call,r);
+    fd_native_start(t);
+    return 1;
 }
 
 int fd_native_classify(struct thread *t,const struct seccomp_data *call,unsigned cookie) {
@@ -1097,10 +1139,7 @@ int fd_native_classify(struct thread *t,const struct seccomp_data *call,unsigned
             : poll ? cookie!=MD_INTERCEPT_DISPATCH
             : cookie!=MD_INTERCEPT_PROC && cookie!=MD_INTERCEPT_WATCH) return 0;
     struct md_fd_order turn={0};
-    int ready=md_fd_order_begin(t->resources.files,&turn,fd_wakeup);
-    CHECK(ready>=0);
-    if (!ready) { CHECK(!md_fd_order_cancel(&turn)); return 0; }
-    CHECK(!md_fd_order_start(&turn));
+    if (!try_file_turn(t,&turn)) return 0;
     /* The sole table owner cannot replace the slot before its continuation. No
      * turn is held across blocking IO, and an absent annotation is no proof.
      * Read actual syscall arguments, never trust an application's TRACE data. */
@@ -1117,8 +1156,14 @@ int fd_native_classify(struct thread *t,const struct seccomp_data *call,unsigned
             && !call->args[4] && !effective_filter(t)
             && !t->machine.syscall_exit && !t->machine.retry_svc;
         md_fd_object_release(object);
-    } else native=poll ? md_fd_origins_native_poll(&turn)
-        : md_fd_origins_native_io(&turn,t->pid,(int)call->args[0]);
+    } else if (poll) native=md_fd_origins_native_poll(&turn);
+    else {
+        struct md_fd_native slot;
+        int fd=(int)call->args[0];
+        native=md_fd_origins_native_io(&turn,t->pid,fd,&slot);
+        if (slot.origin && entry_pending(t) && !md_fd_origins_has_loans(turn.table))
+            md_broker_entry_native_slot(broker,t->pid,t->entry.control,fd,&slot);
+    }
     if (native && poll && entry_pending(t) && md_fd_origins_exclusive(&turn))
         md_broker_entry_native_poll(broker,t->pid,t->entry.control);
     if (!native && nr==SYS_ppoll) {
