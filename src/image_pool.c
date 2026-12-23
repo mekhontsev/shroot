@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "image_pool.h"
+#include "inode_native.h"
 #include "image_io.h"
 #include "image_publish.h"
 #include "image_tar_reader.h"
@@ -55,7 +56,7 @@ static int extract(int fd, int objects) {
         r = md_image_tar_copy(ar, out, (uint64_t)size);
         struct timespec times[2] = {{archive_entry_mtime(entry), archive_entry_mtime_nsec(entry)},
             {archive_entry_mtime(entry), archive_entry_mtime_nsec(entry)}};
-        if (!r && (fchmod(out, 0600 | ((archive_entry_perm(entry) & 0111) ? 0100 : 0))
+        if (!r && (fchmod(out, mdi_catalogue_file_mode(archive_entry_perm(entry)))
                 || futimens(out, times))) r = -errno;
         r = md_image_finish_file(out, r);
         bytes += (uint64_t)size;

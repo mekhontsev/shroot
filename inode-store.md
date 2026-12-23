@@ -175,6 +175,11 @@ unpublished connection rather than returning a partially admitted owner. Retaine
 worker reconnects and `md_inode_store_open_inspect` cannot update. Inspection also
 skips index preparation. There is no per-syscall schema branch or update check.
 
+On Bionic, dedicated storage processes request the allocator's device-specific
+page release interval so successive statements can reuse temporary buffers.
+This can retain memory between requests. Neither SQLite connections nor the
+management library change an embedding process's allocator settings.
+
 WAL configuration is a storage policy, not a schema revision. Conversion from a
 rollback journal uses the same exclusive admission but occurs outside the schema
 transaction; either journal mode with the prior revision is a valid retry state.
@@ -379,13 +384,20 @@ name and mode. Mode 0700 with a nonzero owner needs explicit metadata because
 its encoding would collide with the metadata selector. Create, stat, ordinary
 chmod, rename and unlink need no SQL writes, metadata xattr or forced synchronization.
 Other ownership/modes use the same native-name representation with sparse
-metadata. Creation prepares a private backing, installs its selector and complete
-metadata, syncs it once, then atomically publishes the name with
+metadata. Creation prepares a private backing in the same store-root staging
+area as copy-up, outside the potentially large object directory. The creator
+derives mode and extended access ACL together from the parent default ACL,
+if present, before choosing the representation. It installs the selector and
+complete record, syncs it once on persistent stores, then publishes the name with
 `RENAME_NOREPLACE`. Interrupted preparation leaves only an untracked backing for
 existing maintenance to collect, never a visible file with incomplete permissions.
-These creates also need no SQL writes. Inherited regular-file ACLs are
-installed before publication. Physical-permission parents still use the
-catalogue allocator.
+These creates also need no SQL writes. Physical-permission parents still use the
+catalogue allocator. Deferred catalogue births stay in the object directory.
+The creator syncs the private data carrier and holds the logical owner, mode
+and inherited ACL until it publishes them with the name in one transaction.
+This does not require native metadata xattrs. A directory without catalogue
+custody must first be promoted by the ordinary allocator if native creation
+is unavailable.
 
 For a deferred open, the caller's lookup pin and the pending creation share
 one physical identity. No transaction spans the caller's data open. Publication
@@ -488,9 +500,9 @@ FDs resolve through their actual proc alias, including deletion; after promotion
 they resolve through the catalogue's device/inode association. Landlock file rules
 pin the original FD so host inode-number reuse cannot reassign a grant.
 
-For staged births, the watch owner pairs the move out of the backing root with
-the exact kernel cookie at the guest parent and emits CREATE then OPEN, not a
-guest rename. Subsequent data/close events follow the retained inode. Ordinary
+For staged native births, the watch owner pairs the move out of the store root
+with the exact kernel cookie at the guest parent and emits CREATE then OPEN,
+not a guest rename. Subsequent data/close events follow the retained inode. Ordinary
 native renames keep their original paired move events. No per-file SQL journal
 entry or publication-marker transaction is needed for native creation.
 
@@ -936,7 +948,7 @@ independent of OCI parsing and launch-local directory attachments.
   gate. A live owner causes EBUSY before any maintenance; ordinary `prepare`
   and guest syscalls do not perform this scan. Shared source bodies and allocated
   reserves remain referenced and are retained. The sweep also reclaims private
-  copy-up files abandoned in the store root before publication into `objects`.
+  copy-up and native birth files abandoned in the store root before publication.
   For a writable store, once only its ordinary namespace remains, maintenance
   follows names from the root and retires unreachable objects. Metadata retirement
   is committed and checkpointed before native bodies are unlinked; an interrupted

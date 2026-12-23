@@ -205,15 +205,17 @@ static int discard_backing(int objects,const char *name,void *unused) {
     if (S_ISDIR(st.st_mode)) return discard_leaves(objects,name);
     return unlinkat(objects,name,0) ? -errno : 0;
 }
-/* Copy-up stages live outside objects to keep preparation invisible to watches.
- * Only an exclusive owner can know that no publisher is still writing one. */
-static int discard_copy(int root,const char *name,void *data) {
-    if (!md_stage_name(name,MDI_COPY_PREFIX)) return 0;
+/* Both copy-up and native births use these private regular files. Only
+ * exclusive maintenance can establish that no publisher is still active. */
+struct stage_sweep { unsigned count; int discard; };
+static int private_stage(int root,const char *name,void *data) {
+    if (!md_stage_name(name,MDI_STAGE_PREFIX)) return 0;
     struct stat st;
     if (fstatat(root,name,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
     if (!S_ISREG(st.st_mode) || st.st_nlink!=1 || st.st_uid!=getuid()) return 0;
-    if (unlinkat(root,name,0)) return -errno;
-    *(int *)data=1;
+    struct stage_sweep *sweep=data;
+    if (sweep->discard && unlinkat(root,name,0)) return -errno;
+    ++sweep->count;
     return 0;
 }
 static int visit_untracked(struct md_inode_store *s,int (*visit)(int,const char *,void *),void *context) {
@@ -235,9 +237,9 @@ int mdi_discard_untracked_backings(struct md_inode_store *s) {
      * bodies have no names and cannot outlive those custodians. */
     if (!r) r=mdi_sql(s,"DELETE FROM detached_xattrs");
     if (!r) r=mdi_sync(s,s->objects);
-    int changed=0;
-    if (!r) r=md_directory_each(s->lifetime->root,discard_copy,&changed);
-    if (!r && changed) r=mdi_sync(s,s->lifetime->root);
+    struct stage_sweep stages={.discard=1};
+    if (!r) r=md_directory_each(s->lifetime->root,private_stage,&stages);
+    if (!r && stages.count) r=mdi_sync(s,s->lifetime->root);
     return r;
 }
 
@@ -309,6 +311,9 @@ int md_inode_audit(struct md_inode_store *s, struct md_inode_audit *audit) {
     if (!r && mdi_step(s, q) != SQLITE_DONE) r = -EIO;
     sqlite3_finalize(q);
     if (!r) r=visit_untracked(s,count_untracked,audit);
+    struct stage_sweep stages={0};
+    if (!r) r=md_directory_each(s->lifetime->root,private_stage,&stages);
+    if (!r) audit->untracked+=stages.count;
     return mdi_finish(s,r);
 }
 #endif

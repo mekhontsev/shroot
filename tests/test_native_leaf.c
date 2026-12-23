@@ -3,6 +3,7 @@
 #include "inode_internal.h"
 #include "inode_native.h"
 #include "inode_publication.h"
+#include "private_stage.h"
 #include "inode_xattr.h"
 #include "inode_leaf.h"
 #include "inode_watch.h"
@@ -116,8 +117,10 @@ ssize_t __wrap_getxattr(const char *path,const char *name,void *value,size_t siz
     return __real_getxattr(path,name,value,size);
 }
 int __real_fsetxattr(int,const char *,const void *,size_t,int);
+static int deny_metadata;
 int __wrap_fsetxattr(int fd,const char *name,const void *value,size_t size,int flags) {
     ++sets; if (fail()) return -1;
+    if (deny_metadata && !strcmp(name,MDI_NATIVE_METADATA)) { errno=EOPNOTSUPP; return -1; }
     int r=__real_fsetxattr(fd,name,value,size,flags);
     if (!r) after_change();
     return r;
@@ -132,12 +135,13 @@ int __wrap_fchmod(int fd,mode_t mode) {
 int __real_fsync(int);
 static int swap_before_sync=-1;
 static int swap_after_sync=-1;
-static char swapped_name[33];
+static void (*inspect_sync)(int);
+static char swapped_name[sizeof(MDI_STAGE_PREFIX)+32];
 static void replace_stage(int objects,int fd,int keep) {
     char path[PATH_MAX];
     assert(!md_host_fd_name(fd,path,sizeof(path)));
     const char *name=strrchr(path,'/');
-    assert(name && strlen(name+1)==32);
+    assert(name && (md_hex_id(name+1) || md_stage_name(name+1,MDI_STAGE_PREFIX)));
     strcpy(swapped_name,name+1);
     struct stat pinned,named;
     assert(!fstat(fd,&pinned) && !fstatat(objects,swapped_name,&named,AT_SYMLINK_NOFOLLOW));
@@ -146,6 +150,7 @@ static void replace_stage(int objects,int fd,int keep) {
     assert(!renameat(objects,"replacement",objects,swapped_name));
 }
 int __wrap_fsync(int fd) {
+    if (inspect_sync) inspect_sync(fd);
     if (swap_before_sync>=0) {
         int dir=swap_before_sync;
         swap_before_sync=-1;
@@ -331,7 +336,7 @@ static void staged(int directory) {
     int next=mdi_native_create(0,directory,"replacement",O_RDWR,0,0,0644);
     assert(next>=0);
     swap_before_sync=directory;
-    assert(mdi_native_prepare(directory,"staged",O_RDWR,42,43,0400,true)==-EIO);
+    assert(mdi_native_prepare(directory,"staged",O_RDWR,42,43,0400,NULL,0,true)==-EIO);
     assert(swap_before_sync<0);
     metadata(next,0,0,0644,1);
     assert(!unlinkat(directory,"staged",0));
@@ -340,18 +345,18 @@ static void staged(int directory) {
         reset();
         if (error) {
             fail_at=point;
-            assert(mdi_native_prepare(directory,"staged",O_RDWR,42,43,0400,true)==-EIO);
+            assert(mdi_native_prepare(directory,"staged",O_RDWR,42,43,0400,NULL,0,true)==-EIO);
             fail_at=0;
             struct stat st; assert(fstatat(directory,"staged",&st,0)<0 && errno==ENOENT);
         } else {
             pid_t child=fork(); assert(child>=0);
-            if (!child) { kill_after=point; (void)mdi_native_prepare(directory,"staged",O_RDWR,42,43,0400,true); _exit(98); }
+            if (!child) { kill_after=point; (void)mdi_native_prepare(directory,"staged",O_RDWR,42,43,0400,NULL,0,true); _exit(98); }
             int status; assert(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
             assert(!unlinkat(directory,"staged",0));
         }
     }
     reset();
-    int fd=mdi_native_prepare(directory,"staged",O_WRONLY,42,43,0400,true); assert(fd>=0);
+    int fd=mdi_native_prepare(directory,"staged",O_WRONLY,42,43,0400,NULL,0,true); assert(fd>=0);
     assert(syncs==1 && sets==1);
     assert(!syscall(SYS_renameat2,directory,"staged",directory,"published",RENAME_NOREPLACE));
     metadata(fd,42,43,0400,1); close(fd);
@@ -383,7 +388,7 @@ static void malformed(int directory) {
     puts("PASS missing, malformed and out-of-range private metadata fail explicitly");
 }
 static void metadata_reads(int directory) {
-    int fd=mdi_native_prepare(directory,"metadata-reads",O_RDWR,42,43,0644,true); assert(fd>=0);
+    int fd=mdi_native_prepare(directory,"metadata-reads",O_RDWR,42,43,0644,NULL,0,true); assert(fd>=0);
     int path=openat(directory,"metadata-reads",O_PATH|O_CLOEXEC); assert(path>=0);
     reset(); metadata(fd,42,43,0644,1); assert(gets==1);
     reset(); metadata(path,42,43,0644,1); assert(gets==2);
@@ -444,6 +449,73 @@ static const struct { uint32_t version; struct md_acl_entry entries[5]; } promot
     {MD_ACL_USER_OBJ,6,UINT32_MAX},{MD_ACL_USER,4,1000},{MD_ACL_GROUP_OBJ,0,UINT32_MAX},
     {MD_ACL_MASK,4,UINT32_MAX},{MD_ACL_OTHER,0,UINT32_MAX}}};
 static const uint32_t promoted_cap[]={0x02000001,1,0,0,0};
+static mode_t inherited_mode;
+static void inherited_barrier(int fd) {
+    struct stat st;
+    assert(!mdi_native_stat(0,fd,&st) && S_ISREG(st.st_mode));
+    assert((st.st_mode&07777)==inherited_mode);
+    _Alignas(struct md_acl) unsigned char bytes[sizeof(promoted_acl)];
+    assert(mdi_native_attribute(fd,MD_ACL_ACCESS,bytes,sizeof(bytes))==sizeof(bytes));
+    struct md_acl *acl=(void *)bytes;
+    assert(md_acl_valid(acl,sizeof(bytes)) && md_acl_mode(acl,sizeof(bytes),0)==inherited_mode);
+    assert(acl->entries[1].id==1000 && acl->entries[1].permissions==4);
+}
+static void inherited_birth(const char *path) {
+    struct md_inode_store *s; assert(!md_inode_store_open(path,1,&s));
+    struct md_identity ids=md_identity_new(0,0); s->identity=&ids;
+    assert(!md_inode_mkdir(s,-1,"parent",0700));
+    int dir=md_inode_open(s,-1,"parent",O_RDONLY|O_DIRECTORY,0); assert(dir>=0);
+    struct md_fs_result out={0};
+    md_inode_acl(s,&(struct md_fs_request){.operation=MD_FS_SETACL,.directory={dir,-1},
+        .mode=MD_ACL_DEFAULT,.value=&promoted_acl,.value_size=sizeof(promoted_acl),
+        .capacity=sizeof(promoted_acl)},&out,NULL);
+    assert(!out.error);
+    s->creation_mask=0777;
+    for (int restricted=0;restricted<=1;++restricted) {
+        inherited_mode=restricted ? 0000 : 0640;
+        reset();
+        inspect_sync=inherited_barrier;
+        int fd=md_inode_create(s,dir,"child",restricted ? 0000 : 0666);
+        inspect_sync=NULL;
+        assert(fd>=0 && syncs==1 && sets==1);
+        assert(write(fd,"x",1)==1);
+        assert(!md_inode_unlink(s,dir,"child",0));
+        inherited_barrier(fd);
+        close(fd);
+    }
+    /* A parent with catalogue custody can prepare a caller-owned open even
+     * when the volume rejects the private native metadata record. */
+    deny_metadata=1;
+    mdi_leaf_admit(s);
+    assert(!s->native_files);
+    reset();
+    struct md_inode_birth *birth=NULL;
+    struct md_open_completion plan;
+    int pin=md_inode_plan_open(s,dir,"pending",O_CREAT|O_EXCL|O_RDWR,0666,0,&plan,MD_INODE_PIN,&birth);
+    assert(pin>=0 && birth && plan.kind==MD_OPEN_PLAN && !plan.native_leaf);
+    assert(!sets && syncs==1);
+    int fd=md_open_pinned(pin,O_RDWR);
+    assert(fd>=0 && write(fd,"x",1)==1);
+    close(pin);
+    md_inode_acl(s,&(struct md_fs_request){.operation=MD_FS_REMOVEACL,.directory={dir,-1},
+        .mode=MD_ACL_DEFAULT},&out,NULL);
+    assert(!out.error);
+    struct stat st;
+    assert(md_inode_stat(s,dir,"pending",0,&st)==-ENOENT);
+    assert(!md_inode_birth_commit(&birth) && !birth);
+    assert(!md_inode_fstat(s,fd,&st) && st.st_size==1 && (st.st_mode&07777)==0640);
+    unsigned char actual[sizeof(promoted_acl)];
+    md_inode_acl(s,&(struct md_fs_request){.operation=MD_FS_GETACL,.directory={fd,-1},
+        .mode=MD_ACL_ACCESS,.capacity=sizeof(actual)},&out,
+        &(struct md_fs_output){.data=actual,.capacity=sizeof(actual)});
+    assert(!out.error && out.size==sizeof(actual) && !memcmp(actual,&promoted_acl,sizeof(actual)));
+    assert(!md_inode_unlink(s,dir,"pending",0));
+    assert(!md_inode_fstat(s,fd,&st) && !st.st_nlink && (st.st_mode&07777)==0640);
+    close(fd);
+    deny_metadata=0;
+    close(dir); md_inode_store_close(s); md_identity_release(&ids);
+    puts("PASS inherited births: one barrier covers final ACL and mode, including mode zero");
+}
 static int check_promoted(void *data,unsigned type,const void *value,size_t size) {
     unsigned *seen=data;
     assert(!(*seen&type));
@@ -1177,7 +1249,8 @@ static void birth_substitution(const char *path) {
         int kept=md_inode_plan_open(s,dir,"retry",O_CREAT|O_RDWR,0600,0,
             &(struct md_open_completion){0},1,&pending);
         assert(kept>=0 && pending);
-        stale_directory=s->objects;
+        int staging=i ? s->lifetime->root : s->objects;
+        stale_directory=staging;
         assert(md_inode_birth_discard(&pending)==-ESTALE && pending && stale_directory<0);
         assert(!md_inode_birth_discard(&pending) && !pending);
         struct stat discarded;
@@ -1185,9 +1258,9 @@ static void birth_substitution(const char *path) {
         close(kept);
         for (unsigned op=CANCEL;op<=(i ? DIRECT : PREPARE);++op) {
             char name[16]; test_format(name,sizeof(name),"born-%u",op);
-            int other=openat(s->objects,"replacement",O_RDWR|O_EXCL|O_CREAT|O_CLOEXEC,0600);
+            int other=openat(staging,"replacement",O_RDWR|O_EXCL|O_CREAT|O_CLOEXEC,0600);
             assert(other>=0 && write(other,"other",5)==5);
-            if (op>=PREPARE) swap_after_sync=s->objects;
+            if (op>=PREPARE) swap_after_sync=staging;
             struct md_inode_birth *birth=NULL;
             struct md_open_completion plan;
             int pin=op==DIRECT ? md_inode_create(s,dir,name,0400)
@@ -1199,31 +1272,44 @@ static void birth_substitution(const char *path) {
                 assert(pin>=0 && birth && plan.kind==MD_OPEN_PLAN);
                 int data=md_open_pinned(pin,O_RDWR);
                 assert(data>=0 && write(data,"mine",4)==4);
-                replace_stage(s->objects,pin,op==COMMIT);
+                replace_stage(staging,pin,op==COMMIT);
                 if (op==COMMIT) assert(md_inode_birth_commit(&birth)==-ESTALE && birth);
                 close(data);
                 assert(!md_inode_birth_discard(&birth) && !birth);
                 struct stat retained;
                 assert(!fstat(pin,&retained) && retained.st_size==4 && retained.st_nlink==(op==COMMIT));
                 assert(md_fd_identity_same(plan.backing,md_fd_identity(&retained)));
-                if (op==COMMIT) assert(!unlinkat(s->objects,"retained",0));
+                if (op==COMMIT) assert(!unlinkat(staging,"retained",0));
                 close(pin);
             }
             struct stat st,original;
             assert(md_inode_stat(s,dir,name,AT_SYMLINK_NOFOLLOW,&st)==-ENOENT);
             assert(!fstat(other,&original));
-            assert(!fstatat(s->objects,swapped_name,&st,AT_SYMLINK_NOFOLLOW));
+            assert(!fstatat(staging,swapped_name,&st,AT_SYMLINK_NOFOLLOW));
             assert(md_fd_identity_same(md_fd_identity(&st),md_fd_identity(&original)));
             char bytes[5];
             assert(st.st_size==5 && pread(other,bytes,5,0)==5 && !memcmp(bytes,"other",5));
-            assert(!unlinkat(s->objects,swapped_name,0));
+            assert(!unlinkat(staging,swapped_name,0));
             close(other);
         }
         assert(md_test_open_fds()==before);
         close(dir);
     }
+    struct md_inode_birth *lost=NULL;
+    int pin=md_inode_plan_open(s,-1,"virtual/lost",O_CREAT|O_EXCL|O_RDWR,0,0,
+        &(struct md_open_completion){0},1,&lost);
+    assert(pin>=0 && lost);
+    md_inode_birth_forget(&lost);
+    close(pin);
+    md_inode_store_close(s);
+    struct md_inode_audit audit;
+    assert(!md_inode_store_open(path,0,&s));
+    assert(!md_inode_audit(s,&audit) && audit.untracked==1);
+    md_inode_store_close(s);
+    assert(!md_inode_store_open_exclusive(path,&s));
+    assert(!md_inode_audit(s,&audit) && !audit.untracked);
     md_inode_store_close(s); md_identity_release(&ids);
-    puts("PASS staged identity: neither publish nor remove a replacement after preparation, sync or cancellation");
+    puts("PASS staged identity: protect replacements and reclaim an abandoned private file exclusively");
 }
 static void catalogue_births(const char *path) {
     struct md_inode_store *s; assert(!md_inode_store_open(path,1,&s));
@@ -1233,8 +1319,9 @@ static void catalogue_births(const char *path) {
     struct mdi_node parent; assert(!mdi_fd(s,dir,&parent) && parent.mode<0);
     for (unsigned attempt=0;attempt<3;++attempt) {
         struct md_inode_birth *birth=NULL;
+        reset();
         int pin=md_inode_plan_open(s,dir,"prepared",O_CREAT|O_EXCL|O_RDWR,0400,0,&(struct md_open_completion){0},1,&birth);
-        assert(pin>=0 && birth);
+        assert(pin>=0 && birth && syncs==1);
         struct stat st; assert(md_inode_stat(s,dir,"prepared",0,&st)==-ENOENT);
         if (!attempt) { assert(!md_inode_birth_discard(&birth) && !birth); close(pin); continue; }
         char proc[64]; test_format(proc,sizeof(proc),"/proc/self/fd/%d",pin);
@@ -2026,6 +2113,7 @@ int main(int argc,char **argv) {
     char store[PATH_MAX]; test_format(store,sizeof(store),"%s/store",argv[1]); catalogue(store);
     test_format(store,sizeof(store),"%s/detached-attributes",argv[1]); detached_attributes(store);
     test_format(store,sizeof(store),"%s/hybrid",argv[1]); hybrid(store);
+    test_format(store,sizeof(store),"%s/inherited",argv[1]); inherited_birth(store);
     test_format(store,sizeof(store),"%s/births",argv[1]); catalogue_births(store);
     test_format(store,sizeof(store),"%s/substitution",argv[1]); birth_substitution(store);
     test_format(store,sizeof(store),"%s/materialization",argv[1]); materialization_cost(store);

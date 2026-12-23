@@ -4,6 +4,7 @@
 #include "fd_selector.h"
 #include "inode_internal.h"
 #include "inode_publication.h"
+#include "private_stage.h"
 #include "host_open.h"
 #include "watch_queue.h"
 #include "watch_source.h"
@@ -57,7 +58,7 @@ struct watch_source {
     int64_t cursor;
     unsigned subscriptions;
     struct logical_interest logical;
-    unsigned birth_cookie,private_directory,private_body;
+    unsigned birth_cookie,private_stage,private_directory,private_body;
     struct mdi_publication_watch promotion;
     char probing[33], pending_close[33];
 };
@@ -164,7 +165,7 @@ static int logical_source_start(struct watch_source *source) {
     if (source->presence<0 || flock(source->presence,LOCK_SH|LOCK_NB)) return -errno;
     source->database=watch_path(source->native,root,"namespace.db-wal",IN_MODIFY);
     if (source->database<0) return source->database;
-    source->control=watch_path(source->native,root,"",IN_CREATE);
+    source->control=watch_path(source->native,root,"",IN_CREATE|IN_MOVED_FROM);
     return source->control<0 ? source->control : 0;
 }
 /* Do not overwrite a live wd on failure. Expanding a mask requires every
@@ -507,6 +508,11 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
         return overflow(w,backend,0);
     }
     if (event->wd==backend->control) {
+        if (event->mask&IN_MOVED_FROM) {
+            backend->birth_cookie=event->len && md_stage_name(event->name,MDI_STAGE_PREFIX) ? event->cookie : 0;
+            backend->private_stage=1;
+            return 0;
+        }
         if (event->len && !strncmp(event->name,"probe.",6)) {
             if (md_hex_id(event->name+6)) memcpy(backend->probing,event->name+6,33);
             else backend->probing[0]=0;
@@ -534,9 +540,13 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
     if (event->wd == backend->database) return 0;
     if (event->wd==backend->sources[0] && (event->mask&IN_MOVED_FROM)) {
         backend->birth_cookie=event->cookie;
+        backend->private_stage=0;
         return 0;
     }
-    int birth=(event->mask&IN_MOVED_TO) && event->cookie && event->cookie==backend->birth_cookie;
+    /* A private stage moved into objects is copy-up, not a guest open.
+     * Catalogue births move within objects. Native births end at a parent. */
+    int birth=(event->mask&IN_MOVED_TO) && event->cookie && event->cookie==backend->birth_cookie
+        && !(backend->private_stage && event->wd==backend->sources[0]);
     if (event->mask&(IN_MOVED_FROM|IN_MOVED_TO)) backend->birth_cookie=0;
     int r = 0;
     int source = -1;

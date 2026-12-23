@@ -343,6 +343,14 @@ static int bind_body(struct md_inode_store *s,struct mdi_node *to,const char *ba
     r=mdi_query_release(q,r);
     return r ? r : mdi_node(s,to->id,to);
 }
+int mdi_stage_init(struct md_inode_store *s,struct mdi_stage *stage,int catalogue) {
+    /* Only catalogue births publish within objects and sync that directory.
+     * Private bodies share the store root and its existing orphan sweep. */
+    stage->directory=catalogue ? s->objects : s->lifetime->root;
+    if (catalogue) return mdi_random_id(stage->name);
+    memcpy(stage->name,MDI_STAGE_PREFIX,sizeof(MDI_STAGE_PREFIX)-1);
+    return mdi_random_id(stage->name+sizeof(MDI_STAGE_PREFIX)-1);
+}
 int mdi_copy_up(struct md_inode_store *s, struct mdi_node *node) {
     if (mdi_readonly(s)) return -EROFS;
     int mark=s->overlay ? mdi_overlay_touch(s,node) : 0;
@@ -356,13 +364,13 @@ int mdi_copy_up(struct md_inode_store *s, struct mdi_node *node) {
     struct stat before = {0}, after = {0};
     int r = fstat(source, &before) ? -errno : 0;
     if (!r && !current_backing(node,&before)) r = -ESTALE;
-    char temporary[sizeof(MDI_COPY_PREFIX)+32]=MDI_COPY_PREFIX;
-    char *backing=temporary+sizeof(MDI_COPY_PREFIX)-1;
-    if (!r) r = mdi_random_id(backing);
+    struct mdi_stage stage;
+    char *backing=stage.name+sizeof(MDI_STAGE_PREFIX)-1;
+    if (!r) r=mdi_stage_init(s,&stage,0);
     int destination = -1;
     /* Prepare outside the watched backing directory, including the final close.
      * Publication exposes only future application IO to namespace observers. */
-    if (!r && (destination = openat(s->lifetime->root, temporary, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)) < 0)
+    if (!r && (destination = openat(stage.directory,stage.name,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600)) < 0)
         r = -errno;
     if (!r) {
         r=copy_body(destination,&(struct backing_copy){s,source,&before});
@@ -370,7 +378,7 @@ int mdi_copy_up(struct md_inode_store *s, struct mdi_node *node) {
         int inspected=fstat(destination,&after);
         if (inspected && !r) r=-errno;
         if (close(destination) && !r) r=-errno;
-        if (!inspected) r=md_publish_closed_file(s->lifetime->root,temporary,&after,s->objects,backing,r);
+        if (!inspected) r=md_publish_closed_file(stage.directory,stage.name,&after,s->objects,backing,r);
     }
     if (!r) r=mdi_sync(s,s->objects);
     if (!r) r=mdi_sync(s,s->lifetime->root);

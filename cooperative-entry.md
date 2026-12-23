@@ -1058,8 +1058,9 @@ engine. Preparation never performs the application's data open or truncation:
 the guest kernel open owns those effects, including `EMFILE` before truncation.
 Internal COW copying keeps its existing IO and publication contract. Nonexclusive
 `O_CREAT` may use a plan when the file already exists. Missing regular files in
-native-leaf eligible or host-permission catalogue directories use an explicit
-unpublished birth owner.
+native-leaf eligible or catalogued directories use an explicit unpublished
+birth owner. A volume without private metadata xattrs can still delegate
+the caller's data open when the catalogue can publish the file.
 
 Existing-open resolution and optional birth preparation share one namespace
 walk and store admission. A missing native leaf does not restart resolution in
@@ -1129,9 +1130,10 @@ loser may resolve the winning name only after its private effect is compensated.
 Cancellation before the effect removes the unpublished backing. Process death
 releases kernel FDs; exclusive store maintenance collects orphaned backings.
 There is no predicted close, deferred visible creation or cached negative name.
-Default ACLs are inherited into the private backing before publication, using
-the existing native metadata owner. They override umask exactly as ordinary
-creation does, and survive later hardlink promotion. Host-permission directories
+The creator captures the inherited ACL and mode together before the data open.
+They override umask exactly as for ordinary creation. Native leaves retain
+them on the backing across later hardlink promotion; catalogue births hold
+them for the publication transaction. Host-permission directories
 retain their real permissions and catalogue layout: a separate random backing
 name becomes visible only with the namespace transaction. The staging name
 never acquires a catalogue identity, so queued preparation events cannot become

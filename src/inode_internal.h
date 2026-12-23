@@ -26,7 +26,7 @@ struct md_inode_boundary {
 };
 
 #define MDI_ROOT "00000000000000000000000000000000"
-#define MDI_COPY_PREFIX ".copy-"
+#define MDI_STAGE_PREFIX ".copy-"
 #define MDI_SOURCES 256
 struct md_inode_lifetime {
     atomic_uint refs;
@@ -349,6 +349,10 @@ int mdi_acl_store(struct md_inode_store *, const struct mdi_node *, unsigned, co
 int mdi_acl_permission(struct md_inode_store *, const struct mdi_node *, const struct md_identity *, unsigned);
 int mdi_acl_chmod(struct md_inode_store *, const struct mdi_node *, unsigned);
 int mdi_acl_inherit(struct md_inode_store *, const struct mdi_node *, const struct mdi_node *, unsigned);
+/* Derive a child's access ACL and mode. Only a directory inherits a default
+ * ACL as well. The caller frees the returned extended access ACL, if any. */
+int mdi_acl_birth(struct md_inode_store *,const struct mdi_node *parent,const struct mdi_node *directory,
+        unsigned *mode,struct md_acl **access,size_t *size);
 void md_inode_acl(struct md_inode_store *, const struct md_fs_request *, struct md_fs_result *, const struct md_fs_output *);
 int mdi_attributes(struct md_inode_store *, const struct mdi_node *, void *, size_t);
 int mdi_stored_attributes(struct md_inode_store *, const struct mdi_node *, mdi_attribute_sink, void *);
@@ -406,6 +410,9 @@ int mdi_commit_owned(struct md_inode_store *,int,int *committed);
 int mdi_register_object(struct md_inode_store *,const char *id,mode_t,int,uint32_t,uint32_t,
         const struct stat *,const char *parent,const char *scope,struct mdi_node *);
 int mdi_random_id(char [33]);
+/* Borrow the directory from the store through publication or discard. */
+struct mdi_stage { int directory; char name[sizeof(MDI_STAGE_PREFIX)+32]; };
+int mdi_stage_init(struct md_inode_store *,struct mdi_stage *,int catalogue);
 int mdi_store_properties(struct md_inode_store *);
 /* Called within the namespace write transaction, before exposing any writable
  * descriptor. Native data IO remains outside the namespace after this point. */

@@ -210,18 +210,17 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
         if (!r) r=mdi_leaf_anchor_birth(s,&loc);
         if (native_plan) {
             if (!r) {
-                r=mdi_leaf_prepare_birth(s,&loc.parent,loc.name,flags,mode,birth,&pin);
-                if (r==-EOPNOTSUPP) r=MD_OPEN_PLAN_DECLINED;
+                fd=mdi_leaf_prepare_birth(s,&loc.parent,loc.name,flags,mode,birth,completion);
+                if (fd<0) r=fd==-EOPNOTSUPP ? MD_OPEN_PLAN_DECLINED : fd;
             }
             r=mdi_finish(s,r);
             if (r) {
                 int discarded=md_inode_birth_discard(birth);
-                if (pin.fd>=0) close(pin.fd);
+                if (fd>=0) close(fd);
+                *completion=(struct md_open_completion){0};
                 return discarded ? discarded : r;
             }
-            *completion=md_open_plan(&pin.physical);
-            completion->native_leaf=1;
-            return pin.fd;
+            return fd;
         }
         if (!r) {
             fd=mdi_leaf_create(s,&loc,flags,mode);

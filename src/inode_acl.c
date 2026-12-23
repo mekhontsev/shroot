@@ -77,15 +77,22 @@ int mdi_acl_chmod(struct md_inode_store *s,const struct mdi_node *node,unsigned 
     if(!r) { md_acl_chmod(acl,size,mode,0); r=mdi_acl_store(s,node,MD_ACL_ACCESS,acl,size); }
     free(acl); return r;
 }
+int mdi_acl_birth(struct md_inode_store *s,const struct mdi_node *parent,const struct mdi_node *directory,
+        unsigned *mode,struct md_acl **access,size_t *size) {
+    int r=copy_acl(s,parent,MD_ACL_DEFAULT,access,size);
+    if (!r && directory) r=mdi_acl_store(s,directory,MD_ACL_DEFAULT,*access,*size);
+    if (!r) {
+        md_acl_chmod(*access,*size,*mode,1);
+        *mode=md_acl_mode(*access,*size,*mode);
+    }
+    if (r || *size<=28) { free(*access); *access=NULL; *size=0; }
+    return r;
+}
 int mdi_acl_inherit(struct md_inode_store *s,const struct mdi_node *parent,const struct mdi_node *node,unsigned mode) {
     struct md_acl *acl=NULL; size_t size=0;
-    int r=copy_acl(s,parent,MD_ACL_DEFAULT,&acl,&size);
-    if(!r && node->kind==S_IFDIR) r=mdi_acl_store(s,node,MD_ACL_DEFAULT,acl,size);
-    if(!r) {
-        md_acl_chmod(acl,size,mode,1);
-        r=mdi_acl_store(s,node,MD_ACL_ACCESS,acl,size);
-        if(!r) r=mdi_metadata(s,node,node->uid,node->gid,md_acl_mode(acl,size,mode));
-    }
+    int r=mdi_acl_birth(s,parent,node->kind==S_IFDIR ? node : NULL,&mode,&acl,&size);
+    if (!r && acl) r=mdi_acl_store(s,node,MD_ACL_ACCESS,acl,size);
+    if (!r) r=mdi_metadata(s,node,node->uid,node->gid,mode);
     free(acl); return r;
 }
 void md_inode_acl(struct md_inode_store *s,const struct md_fs_request *request,struct md_fs_result *out,

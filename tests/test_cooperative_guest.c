@@ -1074,7 +1074,9 @@ static void native_descriptors(void) {
     assert(!pthread_create(&peer,NULL,replace_pinned_file,NULL));
     barrier(&native_barrier);
     native_action=2; call.args[1]=(uintptr_t)"/tmp/entry-pinned";
+    int checkpoints=native_checks;
     assert(md_entry_invoke(api,&client,&call)==MD_ENTRY_COMPLETED && call.result>=0);
+    assert(native_checks>checkpoints);
     fd=(int)call.result; char data[4]={0}; struct stat st;
     assert(read(fd,data,3)==3 && !strcmp(data,"old"));
     assert(!fstat(fd,&st) && st.st_size==3);
@@ -1244,7 +1246,9 @@ static void birth_retirement(void) {
         unsigned flags=O_CREAT|O_RDWR|((i%3)==1 ? 0 : O_EXCL)|((i&1) ? O_CLOEXEC : 0);
         struct md_entry_call call={.number=SYS_openat,
             .args={AT_FDCWD,(uintptr_t)name,flags,0600},.cancel=native_checkpoint};
+        int checkpoints=native_checks;
         assert((i&4 ? signal_at_effect(&call,0) : md_entry_invoke(api,&client,&call))==MD_ENTRY_COMPLETED);
+        assert(native_checks>checkpoints);
         assert(!pthread_join(peer,NULL));
         if (race.remove_parent) assert(call.result==-ENOENT);
         else {

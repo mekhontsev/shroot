@@ -13,6 +13,11 @@
  * selects explicit metadata. Guest sticky and set-ID bits are never granted
  * to the underlying file. */
 #define MDI_NATIVE_METADATA "user.shroot.metadata"
+/* Catalogue permissions are logical. Keep only the access needed to use
+ * the physical file, never granting host set-ID or group/other access. */
+static inline mode_t mdi_catalogue_file_mode(mode_t mode) {
+    return 0600 | ((mode&0111) ? 0100 : 0);
+}
 /* An implicit owner is a complete pair. Neither field alone identifies it. */
 static inline uint64_t mdi_owner_pair(uint32_t uid,uint32_t gid) {
     return (uint64_t)uid<<32 | gid;
@@ -52,7 +57,7 @@ int mdi_native_mknod_in(uint64_t owner,int directory,const char *parent,const ch
  * requires ordered disk publication; temporary stores retain live ordering
  * without flushing their disposable backing filesystem. */
 int mdi_native_prepare(int objects,const char *name,int flags,
-        uint32_t uid,uint32_t gid,mode_t mode,bool persistent);
+        uint32_t uid,uint32_t gid,mode_t mode,const void *access,size_t size,bool persistent);
 /* Importers publish only after filling and syncing the entire staged tree.
  * The offline directory importer may inherit a nonzero process umask. */
 int mdi_native_import_file(uint64_t owner,int directory,const char *name,

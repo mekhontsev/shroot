@@ -71,9 +71,13 @@ every instance for every source. Failed admission never increments them;
 remove, oneshot, unmount and instance teardown release the same ownership.
 
 Subscriptions identify logical objects, independently of current backing names.
-Owners observe local and retained immutable-source directories. Copy-up prepares
-and closes data outside those watched directories before publication, so internal
-copying does not appear as application modification. Native attached directories
+Owners observe local and retained immutable-source directories. The existing
+control watch pairs a private stage's move cookie with its destination. A
+move to a guest directory publishes CREATE then OPEN. A move to the object
+directory publishes neither: copy-up has already closed the private file,
+so copying does not appear as application IO. Deferred catalogue births move
+within the object directory and retain their own publication sequence.
+Native attached directories
 use the existing foreign-object watch path. Lower-backed data events are not
 isolated from other instances sharing those same kernel inodes.
 

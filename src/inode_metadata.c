@@ -275,7 +275,7 @@ static int metadata(struct md_inode_store *s,const struct mdi_node *node,uint32_
     if (r || !update_backing || node->shared || node->kind==S_IFLNK) return r;
     int dir=mdi_backing_directory(s,node);
     if (dir<0) return dir;
-    return fchmodat(dir,node->backing,node->kind==S_IFDIR ? 0700 : 0600|((mode&0111) ? 0100 : 0),0) ? -errno : 0;
+    return fchmodat(dir,node->backing,node->kind==S_IFDIR ? 0700 : mdi_catalogue_file_mode(mode),0) ? -errno : 0;
 }
 int mdi_metadata(struct md_inode_store *s,const struct mdi_node *node,uint32_t uid,uint32_t gid,mode_t mode) {
     return metadata(s,node,uid,gid,mode,1);

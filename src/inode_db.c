@@ -7,6 +7,7 @@
 #include "inode_schema.h"
 #include "inode_publication.h"
 #include "inode_leaf.h"
+#include "inode_native.h"
 #include "host_open.h"
 #include "host_random.h"
 #include "private_tree.h"
@@ -617,7 +618,7 @@ static int make_object(struct md_inode_store *s, char id[33], mode_t kind, mode_
     int error=mdi_birth_attributes(s,resolved,kind,mode,&attributes);
     if (error) return error;
     mode=attributes.mode;
-    mode_t native = s->identity ? (kind == S_IFDIR ? 0700 : 0600 | ((mode & 0111) ? 0100 : 0)) : mode;
+    mode_t native = s->identity ? (kind == S_IFDIR ? 0700 : mdi_catalogue_file_mode(mode)) : mode;
     *fd = -1;
     if (kind == S_IFIFO || kind == S_IFCHR || kind == S_IFBLK) native = 0600;
     /* Directory observers can resolve queued native preparation events after

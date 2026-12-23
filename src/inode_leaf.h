@@ -9,6 +9,7 @@ struct mdi_node;
 struct mdi_location;
 struct mdi_path_pin;
 struct md_inode_birth;
+struct md_open_completion;
 int mdi_leaf_id(dev_t volume,ino_t inode,const char *scope,char out[33]);
 int mdi_leaf_lookup(struct md_inode_store *,const struct mdi_node *parent,const char *name,struct mdi_node *,struct stat *,struct mdi_path_pin *);
 int mdi_leaf_descriptor(struct md_inode_store *,int,const struct stat *,struct mdi_node *);
@@ -45,5 +46,5 @@ void mdi_leaf_admit(struct md_inode_store *);
 int mdi_leaf_create(struct md_inode_store *,const struct mdi_location *,int flags,mode_t);
 int mdi_leaf_mknod(struct md_inode_store *,const struct mdi_location *,mode_t);
 int mdi_leaf_prepare_birth(struct md_inode_store *,const struct mdi_node *,const char *,
-        int flags,mode_t,struct md_inode_birth **,struct mdi_path_pin *);
+        int flags,mode_t,struct md_inode_birth **,struct md_open_completion *);
 #endif

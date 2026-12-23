@@ -151,13 +151,31 @@ static int sync_metadata(int fd) {
     int r=fsync(copy) ? -errno : 0;
     close(copy); return r;
 }
-int mdi_native_prepare(int objects,const char *name,int flags,uint32_t uid,uint32_t gid,mode_t mode,bool persistent) {
-    if (uid==UINT32_MAX || gid==UINT32_MAX || (mode&~07777)) return -EINVAL;
+struct metadata_buffer {
+    struct metadata *record;
+    _Alignas(struct metadata) unsigned char local[256];
+};
+static void release(struct metadata_buffer *buffer) {
+    if ((void *)buffer->record!=buffer->local) free(buffer->record);
+}
+int mdi_native_prepare(int objects,const char *name,int flags,uint32_t uid,uint32_t gid,mode_t mode,
+        const void *access,size_t size,bool persistent) {
+    if (uid==UINT32_MAX || gid==UINT32_MAX || (mode&~07777)
+            || (size && !attribute_valid(MD_ACL_ACCESS,access,size))) return -EINVAL;
+    if (size>65536-sizeof(struct metadata)) return -E2BIG;
     int fd=mdi_native_create(0,objects,name,flags,0,0,0600);
     if (fd<0) return fd;
-    struct metadata record={.magic=htole32(METADATA_MAGIC),.uid=htole32(uid),.gid=htole32(gid),.mode=htole32(mode)};
-    int r=change_mode(fd,METADATA_MODE);
-    if (!r) r=set(fd,&record);
+    struct metadata_buffer buffer;
+    size_t length=sizeof(struct metadata)+size;
+    buffer.record=length<=sizeof(buffer.local) ? (void *)buffer.local : malloc(length);
+    int r=buffer.record ? change_mode(fd,METADATA_MODE) : -ENOMEM;
+    if (!r) {
+        *buffer.record=(struct metadata){.magic=htole32(METADATA_MAGIC),.uid=htole32(uid),
+            .gid=htole32(gid),.mode=htole32(mode),.acl=htole32(size)};
+        if (size) memcpy(buffer.record->data,access,size);
+        r=set(fd,buffer.record);
+    }
+    release(&buffer);
     /* A crash before publication leaves only an untracked staging backing.
      * After publication, both selector and complete metadata are durable. */
     if (!r && persistent) r=sync_metadata(fd);
@@ -167,7 +185,7 @@ int mdi_native_prepare(int objects,const char *name,int flags,uint32_t uid,uint3
 int mdi_native_import_file(uint64_t owner,int directory,const char *name,
         uint32_t uid,uint32_t gid,mode_t mode,bool masked) {
     if (!mdi_native_eligible(owner,uid,gid,mode))
-        return mdi_native_prepare(directory,name,O_RDWR,uid,gid,mode,false);
+        return mdi_native_prepare(directory,name,O_RDWR,uid,gid,mode,NULL,0,false);
     int fd=mdi_native_create(owner,directory,name,O_RDWR,uid,gid,mode);
     if (fd<0 || !masked) return fd;
     int r=change_mode(fd,direct_mode(uid,gid,mode));
@@ -185,13 +203,6 @@ static int valid_physical(const struct stat *st) {
 }
 static int physical(int fd,struct stat *st) {
     return fstat(fd,st) ? -errno : valid_physical(st);
-}
-struct metadata_buffer {
-    struct metadata *record;
-    _Alignas(struct metadata) unsigned char local[256];
-};
-static void release(struct metadata_buffer *buffer) {
-    if ((void *)buffer->record!=buffer->local) free(buffer->record);
 }
 static int load(uint64_t owner,int fd,const struct metadata_path *path,const struct stat *st,struct metadata_buffer *buffer) {
     buffer->record=(void *)buffer->local;
