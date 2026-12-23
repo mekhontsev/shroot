@@ -45,6 +45,15 @@ static uintptr_t *copy_vector(uintptr_t *p, char *dest, char *const *values, siz
     return p;
 }
 
+static int inherited_auxiliary(const struct md_elf_launch *in,uintptr_t type) {
+    /* AT_EXECFD is a one-image handoff. For other caller-owned keys,
+     * remove every inherited copy: libc may return the first occurrence. */
+    if (type==AT_EXECFD) return 0;
+    for (size_t i=0;i<in->extra_count;++i)
+        if (in->extra[i].a_type==type) return 0;
+    return 1;
+}
+
 static int initial_stack(const struct md_elf_launch *in, const struct md_image *program,
         const struct md_image *loader, struct md_elf_entry *out) {
     const size_t stack_size = 8 * 1024 * 1024;
@@ -56,8 +65,8 @@ static int initial_stack(const struct md_elf_launch *in, const struct md_image *
     if (!error) error = string_bytes(in->env,in->envc,&env);
     if (error) return error;
     size_t invocation = md_length(in->execfn)+1;
-    size_t auxc = in->auxc + in->extra_count;
-    size_t vectors = (in->argc+in->envc+3)*sizeof(uintptr_t) + (auxc+1)*sizeof(Elf64_auxv_t);
+    size_t capacity = in->auxc + in->extra_count;
+    size_t vectors = (in->argc+in->envc+3)*sizeof(uintptr_t) + (capacity+1)*sizeof(Elf64_auxv_t);
     if (invocation>MD_EXEC_BYTES || vectors+args+env+invocation+md_page_size>stack_size) return -E2BIG;
 
     /* Keep a guard page at each end so libc can discover the stack boundary
@@ -83,18 +92,22 @@ static int initial_stack(const struct md_elf_launch *in, const struct md_image *
     char *execfn = strings+args+env;
     memcpy(execfn,in->execfn,invocation);
     Elf64_auxv_t *auxv = (Elf64_auxv_t *)p;
-    memcpy(auxv,in->auxv,in->auxc*sizeof(*auxv));
+    size_t auxc=0;
     for (size_t i=0; i<in->auxc; ++i) {
-        switch (auxv[i].a_type) {
-        case AT_PHDR: auxv[i].a_un.a_val = program->phdr; break;
-        case AT_PHNUM: auxv[i].a_un.a_val = program->phnum; break;
-        case AT_PHENT: auxv[i].a_un.a_val = sizeof(Elf64_Phdr); break;
-        case AT_ENTRY: auxv[i].a_un.a_val = program->entry; break;
-        case AT_BASE: auxv[i].a_un.a_val = loader->base; break;
-        case AT_EXECFN: auxv[i].a_un.a_val = (uintptr_t)execfn; break;
+        Elf64_auxv_t entry=in->auxv[i];
+        if (!inherited_auxiliary(in,entry.a_type)) continue;
+        switch (entry.a_type) {
+        case AT_PHDR: entry.a_un.a_val = program->phdr; break;
+        case AT_PHNUM: entry.a_un.a_val = program->phnum; break;
+        case AT_PHENT: entry.a_un.a_val = sizeof(Elf64_Phdr); break;
+        case AT_ENTRY: entry.a_un.a_val = program->entry; break;
+        case AT_BASE: entry.a_un.a_val = loader->base; break;
+        case AT_EXECFN: entry.a_un.a_val = (uintptr_t)execfn; break;
         }
+        auxv[auxc++]=entry;
     }
-    if (in->extra_count) memcpy(auxv+in->auxc,in->extra,in->extra_count*sizeof(*auxv));
+    if (in->extra_count) memcpy(auxv+auxc,in->extra,in->extra_count*sizeof(*auxv));
+    auxc+=in->extra_count;
     auxv[auxc] = (Elf64_auxv_t){0};
     *out = (struct md_elf_entry){.program=program->entry, .entry=loader->entry, .stack=sp,
         .arguments=strings, .argument_bytes=args, .environment_bytes=env, .auxv=auxv, .auxc=auxc};

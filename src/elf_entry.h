@@ -5,8 +5,9 @@
 #include <stdint.h>
 
 /* A startup process owns the original stack, including the storage referenced
- * by inherited auxv entries such as AT_RANDOM. The caller supplies any
- * additional ABI entries and may replace argv and the invocation spelling. */
+ * by inherited auxv entries such as AT_RANDOM. The caller supplies unique
+ * extra ABI keys for this image, replacing any inherited values. AT_EXECFD
+ * is never inherited. The caller may replace argv and invocation spelling. */
 struct md_elf_launch {
     char **argv, **env;
     size_t argc, envc;

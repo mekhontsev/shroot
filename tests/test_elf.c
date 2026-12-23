@@ -67,7 +67,7 @@ static void check(int error, int loader) {
         assert(md_elf_load(descriptor, loader, &image) == error);
     }
 }
-static void interpreter_entry(const char *path) {
+static void interpreter_entry(const char *path,int transfer_fd) {
     char name[PATH_MAX];
     int n = snprintf(name,sizeof(name),"%s.loader",path);
     assert(n>0 && (size_t)n<sizeof(name));
@@ -89,11 +89,16 @@ static void interpreter_entry(const char *path) {
     check(0,0);
 
     char *args[] = {"alias","with space",NULL};
+    /* A previous loader's private key can occur more than once. Neither
+     * stale value nor its executable descriptor belongs to this image. */
+    const unsigned key=0x12340001;
     Elf64_auxv_t aux[] = {{.a_type=AT_PHDR},{.a_type=AT_PHNUM},{.a_type=AT_ENTRY},
-        {.a_type=AT_BASE},{.a_type=AT_EXECFN},{.a_type=AT_PAGESZ,.a_un.a_val=md_page_size}};
-    Elf64_auxv_t extra = {.a_type=AT_EXECFD,.a_un.a_val=42};
+        {.a_type=key,.a_un.a_val=11},{.a_type=AT_EXECFD,.a_un.a_val=12},
+        {.a_type=AT_BASE},{.a_type=AT_EXECFN},{.a_type=AT_PAGESZ,.a_un.a_val=md_page_size},
+        {.a_type=key,.a_un.a_val=13}};
+    Elf64_auxv_t extra[] = {{.a_type=key,.a_un.a_val=41},{.a_type=AT_EXECFD,.a_un.a_val=42}};
     struct md_elf_launch launch = {.argv=args,.argc=2,.execfn="/original",
-        .auxv=aux,.auxc=sizeof(aux)/sizeof(*aux),.extra=&extra,.extra_count=1};
+        .auxv=aux,.auxc=sizeof(aux)/sizeof(*aux),.extra=extra,.extra_count=1+transfer_fd};
     struct md_elf_entry entry;
     struct md_elf_layout program;
     assert(!md_elf_layout_read(descriptor,0,&program));
@@ -109,13 +114,14 @@ static void interpreter_entry(const char *path) {
     assert((const char *)sp[1]==entry.arguments && !strcmp((const char *)sp[2],args[1]));
     assert(entry.argument_bytes==sizeof("alias")+sizeof("with space") && !entry.environment_bytes);
     const Elf64_auxv_t *v = entry.auxv;
-    assert(v==(const Elf64_auxv_t *)(sp+5) && entry.auxc==7 && v[7].a_type==AT_NULL);
+    assert(v==(const Elf64_auxv_t *)(sp+5) && entry.auxc==6+launch.extra_count && v[entry.auxc].a_type==AT_NULL);
     assert(v[0].a_un.a_val==(uintptr_t)slot+header->e_phoff && v[1].a_un.a_val==header->e_phnum);
     assert(v[2].a_un.a_val==entry.program && entry.program==header->e_entry);
     assert(v[3].a_un.a_val && entry.entry==v[3].a_un.a_val+256 && entry.entry!=entry.program);
     assert(!strcmp((const char *)v[4].a_un.a_val,launch.execfn));
-    assert(v[5].a_un.a_val==md_page_size && v[6].a_type==AT_EXECFD && v[6].a_un.a_val==42);
-    assert(!aux[2].a_un.a_val && !aux[3].a_un.a_val);
+    assert(v[5].a_un.a_val==md_page_size && v[6].a_type==key && v[6].a_un.a_val==41);
+    if (transfer_fd) assert(v[7].a_type==AT_EXECFD && v[7].a_un.a_val==42);
+    assert(!aux[2].a_un.a_val && !aux[5].a_un.a_val && aux[3].a_un.a_val==11 && aux[4].a_un.a_val==12);
     puts("PASS independent ELF preparation: interpreter, initial stack, auxiliary data and rollback");
 }
 
@@ -188,7 +194,8 @@ int main(int argc, char **argv) {
     assert(md_elf_load(descriptor, 0, &image) == -EEXIST);
     assert(owned[0] == 0x5a && owned[md_page_size] == 0xa5);
     assert(!munmap(owned, 2 * md_page_size));
-    interpreter_entry(argv[1]);
+    interpreter_entry(argv[1],0);
+    interpreter_entry(argv[1],1);
     free(bytes); close(descriptor); assert(!unlink(argv[1]));
     puts("PASS ELF preflight: generic interpreter, ABI, segments, entry and malformed ranges at 4/16/64 KiB alignment");
     return 0;

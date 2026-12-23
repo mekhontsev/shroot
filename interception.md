@@ -98,6 +98,9 @@ application-filter checks remain.
 The kernel's saved vector still describes the bootstrap, so `PR_GET_AUXV`
 and `/proc/self/auxv` both read the saved guest image; multicall programs
 therefore see the guest invocation in `AT_EXECFN`. Proc ends at `AT_NULL`.
+An image publishes its own ABI keys exactly once. Inherited keys with the
+same type do not precede the new value, and `AT_EXECFD` is present only
+when this image hands a descriptor to its interpreter.
 The prctl returns the saved table's capacity (at least 25 AArch64 pairs),
 copying at most the requested bytes and zero-filling any copied unused slots.
 Neither reading it nor querying its size requires host prctl support.
