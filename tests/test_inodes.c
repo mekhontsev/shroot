@@ -2,6 +2,7 @@
 #include "inode_store.h"
 #include "directory_cursor.h"
 #include "inode_internal.h"
+#include "host_open.h"
 #include "fs_operation.h"
 #include "linux_abi.h"
 #include "test_sql_plan.h"
@@ -12,6 +13,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include "test_fd_flags.h"
+#include "test_fd_count.h"
+#include "test_host_fifo.h"
 #include <limits.h>
 #include <linux/fs.h>
 #include <linux/openat2.h>
@@ -224,6 +227,7 @@ static void namespace(void) {
     CHECK(md_inode_link(s, MD_INODE_ROOT, "a", MD_INODE_ROOT, non_utf8, 0) == 0);
     CHECK(state(s, non_utf8, 3).st_ino == sa.st_ino);
     unsigned count = 0;
+    CHECK(md_inode_list(s, MD_INODE_ROOT, "a", listed, &count) == -ENOTDIR && !count);
     CHECK(md_inode_list(s, MD_INODE_ROOT, "/", listed, &count) == 0 && count == 3);
     int trunc = md_inode_open(s, MD_INODE_ROOT, non_utf8, O_WRONLY | O_TRUNC, 0);
     CHECK(trunc >= 0 && close(trunc) == 0 && fstat(a, &st) == 0 && st.st_size == 0);
@@ -456,15 +460,16 @@ static unsigned check_detached(struct md_inode_store *s,const struct held_inode 
     }
     return changed;
 }
-static void detached_ownership(void) {
-    struct md_inode_store *s=store("detached-ownership",1);
-    struct md_identity admin=md_identity_new(0,0),user=md_identity_new(1000,1001);
+static void detached_ownership(int tree) {
+    struct md_inode_store *s=store(tree ? "detached-tree" : "detached-ownership",1);
+    uint32_t uid=tree ? 0 : 1000,gid=tree ? 0 : 1001;
+    struct md_identity admin=md_identity_new(0,0),user=md_identity_new(uid,gid);
     s->identity=&admin;
     int top=directory(s,"/");
     CHECK(!md_inode_import_metadata(s,top,0,0,0755));
     close(top);
     CHECK(!md_inode_mkdir(s,-1,"home",0755));
-    change_owner(s,"home",1000,1001);
+    change_owner(s,"home",uid,gid);
     s->identity=&user;
     CHECK(!md_inode_mkdir(s,-1,"home/p",0755));
     CHECK(!md_inode_mkdir(s,-1,"home/p/dir",0755));
@@ -480,7 +485,13 @@ static void detached_ownership(void) {
         struct stat *st=&held[i].original;
         CHECK(held[i].fd>=0 && !md_inode_fstat(s,held[i].fd,st));
         CHECK((st->st_mode&S_IFMT)==held[i].kind && st->st_nlink);
-        CHECK(st->st_uid==1000 && st->st_gid==1001);
+        CHECK(st->st_uid==uid && st->st_gid==gid);
+        if (tree) {
+            struct mdi_node node;
+            CHECK(!mdi_begin(s,0));
+            CHECK(!mdi_fd(s,held[i].fd,&node) && node.native==(held[i].kind!=S_IFLNK));
+            CHECK(!mdi_finish(s,0));
+        }
     }
     CHECK(!md_inode_unlink(s,-1,"home/p/file",0));
     CHECK(!md_inode_unlink(s,-1,"home/p/link",0));
@@ -496,7 +507,7 @@ static void detached_ownership(void) {
     struct stat named,opened;
     CHECK(!md_inode_stat(s,-1,"home/p/replaced",0,&named) && named.st_nlink==1);
     CHECK(!md_inode_fstat(s,replacement,&opened) && opened.st_ino==named.st_ino);
-    CHECK(named.st_uid==1000 && named.st_gid==1001 && opened.st_uid==1000 && opened.st_gid==1001);
+    CHECK(named.st_uid==uid && named.st_gid==gid && opened.st_uid==uid && opened.st_gid==gid);
     changed+=check_detached(s,held,count,"parent chown");
     close(replacement);
     CHECK(!md_inode_unlink(s,-1,"home/p/replaced",0));
@@ -507,6 +518,19 @@ static void detached_ownership(void) {
     CHECK(!md_inode_mkdir(s,-1,"home/p",0755));
     change_owner(s,"home/p",3000,3001);
     changed+=check_detached(s,held,count,"path reuse");
+    /* A descriptor still names the removed directory, never a new child
+     * with the same spelling. Its metadata must remain writable. */
+    CHECK(!md_inode_mkdir(s,-1,"home/p/dir",0755));
+    int removed=held[2].fd;
+    struct md_fs_request mode={.operation=MD_FS_CHMOD,.directory={removed,-1},.mode=0510};
+    CHECK(!md_inode_metadata(s,&mode));
+    struct md_fs_request chown={.operation=MD_FS_CHOWN,.directory={removed,-1},
+        .attributes={.uid=81,.gid=82}};
+    CHECK(!md_inode_metadata(s,&chown));
+    CHECK(!md_inode_fstat(s,removed,&opened) && !opened.st_nlink && opened.st_ino==held[2].original.st_ino);
+    CHECK((opened.st_mode&07777)==0510 && opened.st_uid==81 && opened.st_gid==82);
+    CHECK(!md_inode_stat(s,-1,"home/p/dir",0,&named) && named.st_ino!=opened.st_ino);
+    CHECK((named.st_mode&07777)==0755 && !named.st_uid && !named.st_gid);
     for (size_t i=0;i<count;++i) close(held[i].fd);
     s->identity=NULL; md_identity_release(&user); md_identity_release(&admin);
     md_inode_store_close(s);
@@ -567,6 +591,8 @@ static void hierarchy(void) {
     CHECK(md_inode_unlink(s, left, "empty", AT_REMOVEDIR) == 0);
     CHECK(md_inode_fstat(s, sub, &st) == 0 && st.st_nlink == 0);
     CHECK(md_inode_path(s, sub, value, sizeof(value)) == -ENOENT);
+    unsigned detached_count=0;
+    CHECK(md_inode_list(s,sub,".",listed,&detached_count)==-ENOENT && !detached_count);
     content(file, "retained");
     CHECK(md_inode_stat(s, file, "relative", 0, &st) == -ENOTDIR);
     CHECK(md_inode_stat(s, file, "/left", 0, &st) == 0);
@@ -1022,14 +1048,18 @@ static int prefix_mount(void *context,uint64_t device,uint64_t inode) {
     const struct mdi_node *node=context;
     return node->device==device && node->inode==inode;
 }
-static void path_prefixes(void) {
-    struct md_inode_store *s=store("prefixes",1),*peer=store("prefixes",0);
+static void path_prefixes(int native) {
+    const char *path=native ? "prefixes-tree" : "prefixes";
+    struct md_inode_store *s=store(path,1),*peer=store(path,0);
     struct md_identity owner=md_identity_new(0,0),user=md_identity_new(1000,1000);
     s->identity=&owner;
     int rootfd=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0); CHECK(rootfd>=0);
     CHECK(!md_inode_import_metadata(s,rootfd,0,0,0755));
+    CHECK(s->native_files);
+    s->native_files=native;
     const char *dirs[]={"/a","/a/b","/a/b/c","/proc","/proc/child"};
     for (unsigned i=0;i<sizeof(dirs)/sizeof(*dirs);++i) CHECK(!md_inode_mkdir(s,-1,dirs[i],0755));
+    s->native_files=1;
     int fd=md_inode_create(s,-1,"/a/b/c/file",0644); CHECK(fd>=0);
     int b=md_inode_open(s,-1,"/a/b",O_RDONLY|O_DIRECTORY,0); CHECK(b>=0);
     int c=md_inode_open(s,-1,"/a/b/c",O_RDONLY|O_DIRECTORY,0); CHECK(c>=0);
@@ -1037,9 +1067,51 @@ static void path_prefixes(void) {
     CHECK(!md_inode_symlink(s,"/a/b/c",-1,"/short"));
     struct md_inode_statistics stats={0}; md_inode_measure(s,&stats);
     struct stat st;
+    if (native) {
+        peer->identity=&owner;
+        sqlite3_int64 writes=sqlite3_total_changes64(peer->db);
+        CHECK(!md_inode_mkdir(peer,-1,"/x",0700));
+        s->identity=&user;
+        CHECK(!md_inode_stat(s,-1,"/a/b/c/file",0,&st));
+        stats.path_prefix_hits=0;
+        CHECK(!md_inode_stat(s,-1,"/a/b/c/file",0,&st) && stats.path_prefix_hits && !s->locked);
+        CHECK(!md_inode_stat(s,-1,"/a/b/c/.",0,&st) && st.st_nlink==2);
+        CHECK(!md_inode_mkdir(peer,c,"subdir",0755));
+        CHECK(!md_inode_stat(s,-1,"/a/b/c/.",0,&st) && st.st_nlink==3);
+        CHECK(!md_inode_unlink(peer,c,"subdir",AT_REMOVEDIR));
+        CHECK(!md_inode_stat(s,-1,"/a/b/c/.",0,&st) && st.st_nlink==2);
+        /* Even the terminal directory and file still have their original
+         * identities. Only the search authority of an ancestor changed. */
+        CHECK(!md_inode_rename(peer,-1,"/a",-1,"/x",RENAME_EXCHANGE));
+        CHECK(!md_inode_rename(peer,-1,"/x/b",-1,"/a/b",0));
+        CHECK(md_inode_stat(s,-1,"/a/b/c/file",0,&st)==-EACCES);
+        CHECK(!md_inode_rename(peer,-1,"/a/b",-1,"/x/b",0));
+        CHECK(!md_inode_rename(peer,-1,"/a",-1,"/x",RENAME_EXCHANGE));
+        CHECK(!md_inode_stat(s,-1,"/a/b/c/file",0,&st));
+        CHECK(md_inode_stat(s,-1,"/x/missing",0,&st)==-EACCES);
+        CHECK(!md_inode_unlink(peer,-1,"/x",AT_REMOVEDIR));
+        CHECK(!md_inode_mkdir(peer,-1,"/x",0755));
+        CHECK(md_inode_stat(s,-1,"/x/missing",0,&st)==-ENOENT);
+        CHECK(sqlite3_total_changes64(peer->db)==writes);
+        peer->identity=NULL;
+        s->identity=&owner;
+        stats.path_prefix_hits=0;
+    }
     CHECK(!md_inode_operation_window_begin(s));
     CHECK(!md_inode_stat(s,-1,"/a/b/c/file",0,&st));
     CHECK(!md_inode_stat(s,-1,"/a/b/c/file",0,&st) && stats.path_prefix_hits);
+    if (native) {
+        sqlite3_int64 writes=sqlite3_total_changes64(s->db);
+        CHECK(!md_inode_rename(s,b,"c",b,"d",0));
+        CHECK(md_inode_stat(s,-1,"/a/b/c/file",0,&st)==-ENOENT);
+        CHECK(!md_inode_stat(s,-1,"/a/b/d/file",0,&st));
+        CHECK(!md_inode_mkdir(s,b,"c",0700));
+        CHECK(md_inode_stat(s,-1,"/a/b/c/file",0,&st)==-ENOENT);
+        CHECK(!md_inode_unlink(s,b,"c",AT_REMOVEDIR));
+        CHECK(!md_inode_rename(s,b,"d",b,"c",0));
+        CHECK(!md_inode_stat(s,-1,"/a/b/c/file",0,&st));
+        CHECK(sqlite3_total_changes64(s->db)==writes);
+    }
     CHECK(!ftruncate(fd,19));
     CHECK(!md_inode_stat(s,-1,"/a/b/c/file",0,&st) && st.st_size==19);
     CHECK(!md_inode_stat(s,-1,"/a/b/c/../c/file",0,&st));
@@ -1061,7 +1133,9 @@ static void path_prefixes(void) {
     s->mount_boundary=&boundary;
     CHECK(md_inode_stat(s,-1,"/a/b/c/file",0,&st)==-EXDEV && boundary.crossed);
     s->mount_boundary=NULL;
-    s->root_id=child.id;
+    char selected[33];
+    CHECK(!md_inode_root_id(s,c,selected) && !strcmp(selected,child.id));
+    s->root_id=selected;
     CHECK(md_inode_stat(s,-1,"/a/b/c/file",0,&st)==-ENOENT);
     CHECK(!md_inode_stat(s,-1,"/file",0,&st));
     s->root_id=NULL;
@@ -1086,6 +1160,43 @@ static void path_prefixes(void) {
     md_inode_store_close(peer); md_inode_store_close(s);
     puts("PASS path prefixes: warm route, live size/credentials, chmod, root, symlinks, mount/provider boundaries and paused-window external rename");
 }
+static void deep_prefixes(void) {
+    struct md_inode_store *s=store("prefix-segments",1);
+    struct md_identity owner=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    s->identity=&owner;
+    int root=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0);
+    CHECK(root>=0 && !md_inode_import_metadata(s,root,0,0,0755) && !close(root));
+    char path[PATH_MAX]="";
+    for (unsigned i=0;i<2*MDI_PATH_PREFIX_DEPTH+3;++i) {
+        strcat(path,"/d");
+        CHECK(!md_inode_mkdir(s,-1,path,0755));
+    }
+    strcat(path,"/file");
+    int fd=md_inode_create(s,-1,path,0644);
+    struct stat expected,st;
+    CHECK(fd>=0 && !fstat(fd,&expected) && !close(fd));
+    struct md_inode_statistics stats={0};
+    md_inode_measure(s,&stats);
+    CHECK(!md_inode_stat(s,-1,path,0,&st) && st.st_ino==expected.st_ino);
+    stats.path_prefix_hits=0;
+    CHECK(!md_inode_stat(s,-1,path,0,&st) && stats.path_prefix_hits>1);
+    /* A new catalogue anchor changes the backing suffix even though
+     * the logical path and every directory identity survive. */
+    int d=md_inode_open(s,-1,"/d",O_RDONLY|O_DIRECTORY,0);
+    char anchor[33];
+    CHECK(d>=0 && !md_inode_import_metadata(s,d,0,0,0700) && !md_inode_root_id(s,d,anchor) && !close(d));
+    CHECK(!md_inode_stat(s,-1,path,0,&st) && st.st_ino==expected.st_ino);
+    s->identity=&user;
+    CHECK(md_inode_stat(s,-1,path,0,&st)==-EACCES);
+    s->identity=&owner;
+    CHECK(!md_inode_rename(s,-1,"/d/d",-1,"/d/e",0));
+    CHECK(md_inode_stat(s,-1,path,0,&st)==-ENOENT);
+    path[3]='e';
+    CHECK(!md_inode_stat(s,-1,path,0,&st) && st.st_ino==expected.st_ino);
+    md_inode_store_close(s);
+    md_identity_release(&owner); md_identity_release(&user);
+    puts("PASS deep path segments: anchor replacement, search authority and native ancestor rename");
+}
 static void prefix_mutations(void) {
     struct md_inode_store *s=store("prefix-mutations",1);
     struct md_identity owner=md_identity_new(0,0);
@@ -1109,12 +1220,15 @@ static void prefix_mutations(void) {
     /* Version-bucket collisions may conservatively miss, but unrelated rows
      * must not retire every route. Exercise committed SQL writes, not only
      * native leaves which bypass the catalogue entirely. */
+    s->native_files=0;
+    sqlite3_int64 writes=sqlite3_total_changes64(s->db);
     for (unsigned i=0;i<64;++i) {
         char path[64]; snprintf(path,sizeof(path),"other/link-%u",i);
         CHECK(!md_inode_symlink(s,"target",-1,path));
         CHECK(!md_inode_stat(s,-1,"a/b/c/file",0,&st));
     }
-    CHECK(stats.path_prefix_hits>=32);
+    CHECK(stats.path_prefix_hits>=32 && sqlite3_total_changes64(s->db)>=writes+64);
+    s->native_files=1;
     CHECK(!md_inode_rename(s,-1,"a/b",-1,"other/moved",0));
     CHECK(md_inode_stat(s,-1,"a/b/c/file",0,&st)==-ENOENT);
     CHECK(!md_inode_stat(s,-1,"other/moved/c/file",0,&st) && st.st_ino==original.st_ino);
@@ -1224,6 +1338,12 @@ static int deliver_entries(void *data, const void *entries, size_t size) {
     delivery->calls++;
     return delivery->error;
 }
+static void catalogue_symlink(struct md_inode_store *s,int dir,const char *name) {
+    int native=s->native_files;
+    s->native_files=0;
+    CHECK(!md_inode_symlink(s,"target",dir,name));
+    s->native_files=native;
+}
 static void directory_publication(void) {
     struct md_inode_store *s = store("delivery", 1);
     int dir = md_inode_open(s, MD_INODE_ROOT, "/", O_RDONLY | O_DIRECTORY, 0); CHECK(dir >= 0);
@@ -1253,7 +1373,9 @@ static void directory_publication(void) {
     CHECK(md_inode_getdents(s,mixed,dots,sizeof(dots))==48);
     CHECK(lseek(mixed,0,SEEK_CUR)==2);
     CHECK(!md_inode_getdents_prepare(s,mixed,dots,sizeof(dots),&next) && next==2);
-    CHECK(!md_inode_symlink(s,"target",mixed,"later"));
+    /* Read through the last SQL cookie, not through the final leaf cookie.
+     * Only the former can have a subsequent native page without a rewind. */
+    catalogue_symlink(s,mixed,"later");
     CHECK(md_inode_getdents(s,mixed,dots,sizeof(dots))==32);
     name=md_test_directory_record(dots,32,&e);
     CHECK(name && e.size==32 && !strcmp(name,"later") && lseek(mixed,0,SEEK_CUR)==e.next);
@@ -1283,7 +1405,7 @@ static void directory_publication(void) {
     close(dir); md_inode_store_close(s);
     puts("PASS directory publication: rejected/cancelled output preserves the shared cursor");
 }
-static unsigned directory_children(struct md_inode_store *s,int dir,unsigned seen,int once) {
+static unsigned directory_children(struct md_inode_store *s,int dir,unsigned type,unsigned seen,int once) {
     char bytes[24];
     for (;;) {
         ssize_t size=md_inode_getdents(s,dir,bytes,sizeof(bytes));
@@ -1293,64 +1415,95 @@ static unsigned directory_children(struct md_inode_store *s,int dir,unsigned see
         const char *name=md_test_directory_record(bytes,sizeof(bytes),&entry);
         CHECK(name && entry.next==lseek(dir,0,SEEK_CUR));
         if (!strcmp(name,".") || !strcmp(name,"..")) continue;
-        CHECK(entry.type==DT_REG && name[0]=='c' && name[1]>='0' && name[1]<='7' && !name[2]);
+        CHECK(entry.type==type && name[0]=='c' && name[1]>='0' && name[1]<='7' && !name[2]);
         unsigned bit=1U<<(name[1]-'0');
         CHECK(!(seen&bit));
         seen|=bit;
         if (once) return seen;
     }
 }
-static void directory_promotion(void) {
+static void directory_promotion(unsigned type) {
     struct md_identity id=md_identity_new(0,0);
-    struct md_inode_store *s=store("cursor-promotion",1),*peer=store("cursor-promotion",0);
+    const char *path=type==DT_DIR ? "cursor-dir" : type==DT_LNK ? "cursor-link" : "cursor-promotion";
+    struct md_inode_store *s=store(path,1),*peer=store(path,0);
     s->identity=peer->identity=&id;
     s->native_files=peer->native_files=1;
     CHECK(!md_inode_mkdir(s,-1,"d",0700));
     int dir=md_inode_open(s,-1,"d",O_RDONLY|O_DIRECTORY,0); CHECK(dir>=0);
     int alias=dup(dir); CHECK(alias>=0);
-    char child[]="c0";
+    char child[8]="c0";
     for (unsigned i=0;i<8;i++) {
         child[1]='0'+i;
+        if (type==DT_LNK) {
+            CHECK(!md_inode_symlink(s,"../absent",dir,child));
+            struct stat st; CHECK(!fstatat(dir,child,&st,AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode));
+            continue;
+        }
+        if (type==DT_DIR) {
+            child[2]=0;
+            CHECK(!md_inode_mkdir(s,dir,child,0755));
+            strcat(child,"/x");
+        }
         int fd=md_inode_create(s,dir,child,0755); CHECK(fd>=0 && !close(fd));
         struct stat st; CHECK(!fstatat(dir,child,&st,AT_SYMLINK_NOFOLLOW));
     }
-    unsigned first=directory_children(s,dir,0,1); CHECK(first);
+    unsigned first=directory_children(s,dir,type,0,1); CHECK(first);
     off_t saved=lseek(alias,0,SEEK_CUR); CHECK(saved>0);
     /* Publish an unread name, then an already returned one. Neither operation
      * changes the set of names visible in d, regardless of filesystem order. */
     child[1]=first==1 ? '1' : '0';
-    struct md_image_identity image;
-    int fd=md_inode_open_image(peer,dir,child,0,&image); CHECK(fd>=0 && !close(fd));
-    CHECK(directory_children(s,alias,first,0)==255);
+    struct stat before,after,original,published;
+    CHECK(!md_inode_fstat(s,dir,&before));
+    CHECK(!md_inode_stat(s,dir,child,AT_SYMLINK_NOFOLLOW,&original));
+    if (type==DT_LNK) {
+        CHECK(!md_inode_link(peer,dir,child,-1,"second",0));
+        char target[16];
+        CHECK(md_inode_readlink(s,-1,"second",target,sizeof(target))==9 && !memcmp(target,"../absent",9));
+        CHECK(!md_inode_stat(s,-1,"second",AT_SYMLINK_NOFOLLOW,&published) && published.st_nlink==2);
+    } else {
+        struct md_image_identity image;
+        int fd=md_inode_open_image(peer,dir,child,0,&image); CHECK(fd>=0 && !close(fd));
+        CHECK(!strncmp(image.path,"/d/",3) && !strcmp(image.path+3,child));
+        CHECK(!md_inode_stat(s,dir,child,0,&published) && published.st_nlink==1);
+    }
+    CHECK(original.st_ino==published.st_ino && original.st_dev==published.st_dev);
+    CHECK(!md_inode_fstat(s,dir,&after) && before.st_nlink==after.st_nlink);
+    CHECK(directory_children(s,alias,type,first,0)==255);
     child[1]='0'+__builtin_ctz(first);
     CHECK(!md_inode_link(peer,dir,child,-1,"outside",0));
     md_inode_store_close(s);
-    s=store("cursor-promotion",0); s->identity=&id;
+    s=store(path,0); s->identity=&id;
     CHECK(md_inode_seekdir(s,dir,saved,SEEK_SET)==saved);
-    CHECK(directory_children(s,alias,first,0)==255);
+    CHECK(directory_children(s,alias,type,first,0)==255);
     CHECK(!md_inode_seekdir(s,dir,0,SEEK_SET));
-    CHECK(directory_children(s,alias,0,0)==255);
+    CHECK(directory_children(s,alias,type,0,0)==255);
     /* A deferred catalogue leaf before an ordinary SQL name must not be
      * forgotten on the next page, even when the previous scan was cold. */
-    CHECK(!md_inode_symlink(peer,"x",dir,"sym"));
+    catalogue_symlink(peer,dir,"sym");
     CHECK(md_inode_seekdir(s,dir,2,SEEK_SET)==2);
     char bytes[24];
     CHECK(md_inode_getdents(s,dir,bytes,sizeof(bytes))==sizeof(bytes));
     struct md_directory_entry entry;
     const char *name=md_test_directory_record(bytes,sizeof(bytes),&entry);
     CHECK(name && !strcmp(name,"sym"));
-    CHECK(directory_children(peer,alias,0,0)==255);
+    CHECK(directory_children(peer,alias,type,0,0)==255);
     close(alias); close(dir); md_inode_store_close(peer); md_inode_store_close(s); md_identity_release(&id);
     puts("PASS directory cursor across peer image and link publication, dup, reopen, seek and rewind");
 }
-static void directory_collision(void) {
+static void directory_collision(int tree) {
     /* These names share the compact cookie bucket. Removing its first
      * member must not shift the second one behind the saved cursor. */
     static const char *const names[]={"1f3xp2x","tqezyq"};
     struct md_identity id=md_identity_new(0,0);
-    struct md_inode_store *s=store("cursor-collision",1),*peer=store("cursor-collision",0);
+    const char *path=tree ? "tree-collision" : "cursor-collision";
+    struct md_inode_store *s=store(path,1),*peer=store(path,0);
     s->identity=peer->identity=&id;
     s->native_files=peer->native_files=1;
+    if (tree) {
+        int top=directory(s,"/");
+        CHECK(!md_inode_import_metadata(s,top,0,0,0755));
+        close(top);
+    }
     CHECK(!md_inode_mkdir(s,-1,"d",0700));
     int dir=md_inode_open(s,-1,"d",O_RDONLY|O_DIRECTORY,0); CHECK(dir>=0);
     for (unsigned i=0;i<2;++i) {
@@ -1360,11 +1513,20 @@ static void directory_collision(void) {
     char bytes[32];
     struct md_directory_entry entry;
     sqlite3_int64 writes=sqlite3_total_changes64(s->db);
+    unsigned open_fds=md_test_open_fds();
     CHECK(md_inode_getdents(s,dir,bytes,sizeof(bytes))==sizeof(bytes));
     CHECK(sqlite3_total_changes64(s->db)==writes+1);
+    CHECK(md_test_open_fds()==open_fds);
     const char *name=md_test_directory_record(bytes,sizeof(bytes),&entry);
     CHECK(name && !strcmp(name,names[0]));
     int64_t saved=entry.next;
+    if (tree) {
+        struct mdi_node node;
+        CHECK(!mdi_begin(s,0) && !mdi_fd(s,dir,&node) && node.native && !mdi_finish(s,0));
+        CHECK(!md_inode_metadata(peer,&(struct md_fs_request){.operation=MD_FS_CHMOD,
+            .directory={dir,-1},.mode=0500}));
+        CHECK(!mdi_begin(s,0) && !mdi_fd(s,dir,&node) && !node.native && !mdi_finish(s,0));
+    }
     CHECK(!md_inode_unlink(peer,dir,names[0],0));
     CHECK(md_inode_getdents(s,dir,bytes,sizeof(bytes))==sizeof(bytes));
     name=md_test_directory_record(bytes,sizeof(bytes),&entry);
@@ -1385,6 +1547,64 @@ static void directory_collision(void) {
     CHECK(!md_inode_getdents(s,dir,bytes,sizeof(bytes)));
     close(dir); md_inode_store_close(peer); md_inode_store_close(s); md_identity_release(&id);
     puts("PASS directory collision: removal, native-only invalidation and cold seek");
+}
+static void directory_read_ahead(void) {
+    struct md_inode_store *s=store("page-changes",1),*peer=store("page-changes",0);
+    struct md_identity id=md_identity_new(0,0);
+    s->identity=peer->identity=&id;
+    CHECK(!md_inode_mkdir(s,-1,"work",0755));
+    CHECK(!md_inode_mkdir(s,-1,"work/dir",0755));
+    int dir=directory(s,"work/dir");
+    const char *names[]={"alpha1","bravo2","delta3"};
+    for (unsigned j=0;j<3;j++) {
+        int fd=md_inode_create(s,dir,names[j],0644);
+        CHECK(fd>=0 && !close(fd));
+    }
+    unsigned listed_count=0;
+    CHECK(md_inode_list(s,dir,names[0],listed,&listed_count)==-ENOTDIR && !listed_count);
+    CHECK(!md_inode_list(s,dir,".",listed,&listed_count) && listed_count==3);
+    /* Select the last entry by observation, not by duplicating the hash. */
+    char page[32],last[NAME_MAX+1];
+    struct md_directory_entry entry;
+    CHECK(md_inode_seekdir(s,dir,2,SEEK_SET)==2);
+    for (unsigned j=0;j<3;j++) {
+        CHECK(md_inode_getdents(s,dir,page,sizeof(page))==sizeof(page));
+        const char *name=md_test_directory_record(page,sizeof(page),&entry);
+        CHECK(name); strcpy(last,name);
+    }
+    CHECK(!md_inode_unlink(s,dir,last,0));
+    const int types[]={DT_REG,DT_LNK,DT_DIR,DT_REG,DT_REG,DT_REG};
+    for (unsigned i=0;i<sizeof(types)/sizeof(types[0]);i++) {
+        if (i==5) {
+            int fd=md_inode_create(peer,-1,"work/transfer",0600);
+            CHECK(fd>=0 && !close(fd));
+        }
+        CHECK(md_inode_seekdir(s,dir,2,SEEK_SET)==2);
+        CHECK(md_inode_getdents(s,dir,page,sizeof(page))==sizeof(page) && s->directory_batch);
+        sqlite3_int64 writes=sqlite3_total_changes64(peer->db);
+        if (!i) {
+            int fd=md_inode_create(peer,dir,last,0644);
+            CHECK(fd>=0 && !close(fd));
+        } else if (i==1) CHECK(!md_inode_symlink(peer,"file",dir,last));
+        else if (i==2) CHECK(!md_inode_mkdir(peer,dir,last,0755));
+        else if (i==3) CHECK(!md_inode_mknod(peer,dir,last,S_IFREG|0644,0));
+        else if (i==4) {
+            struct md_open_completion plan;
+            struct md_inode_birth *birth=NULL;
+            int pin=md_inode_plan_open(peer,dir,last,O_CREAT|O_EXCL|O_RDWR,0640,0,&plan,MD_INODE_PIN,&birth);
+            CHECK(pin>=0 && birth);
+            int fd=md_open_pinned(pin,O_RDWR);
+            CHECK(fd>=0 && !close(pin) && !md_inode_birth_commit(&birth) && !close(fd));
+        } else CHECK(!md_inode_rename(peer,-1,"work/transfer",dir,last,0));
+        CHECK(sqlite3_total_changes64(peer->db)==writes);
+        CHECK(md_inode_getdents(s,dir,page,sizeof(page))==sizeof(page));
+        CHECK(md_inode_getdents(s,dir,page,sizeof(page))==sizeof(page));
+        const char *name=md_test_directory_record(page,sizeof(page),&entry);
+        CHECK(name && !strcmp(name,last) && entry.type==types[i]);
+        CHECK(!md_inode_unlink(peer,dir,last,types[i]==DT_DIR ? AT_REMOVEDIR : 0));
+    }
+    close(dir); md_inode_store_close(peer); md_inode_store_close(s); md_identity_release(&id);
+    puts("PASS native directory pages detect peer births and cross-directory moves without SQL writes");
 }
 static void metadata_queries(void) {
     struct md_inode_store *s = store("metadata", 1), *writer = store("metadata", 0);
@@ -1589,12 +1809,79 @@ static void mutation_cache(void) {
     puts("PASS mutation admission: existing writable opens retain read snapshots; unrelated writes retain cache rows");
     puts("PASS row invalidation: negative names, trigger counts, rollback and rejected nested promotion");
 }
-static void cached_path_names(void) {
-    struct md_inode_store *s=store("path-cache",1), *writer=store("path-cache",0);
+static void observed_path(struct md_inode_store *s,int fd,const char *expected) {
+    char link[PATH_MAX],out[PATH_MAX];
+    struct stat st;
+    CHECK(!fstat(fd,&st) && !md_host_fd_name(fd,link,sizeof(link)));
+    CHECK(!mdi_observe_regular(s,&st,link,0,1,out,sizeof(out),NULL));
+    CHECK(!strcmp(out,expected));
+}
+static void native_symlink_pins(void) {
+    struct md_inode_store *s=store("symlink-pins",1);
+    struct md_identity owner=md_identity_new(0,0);
+    s->identity=&owner;
+    CHECK(!md_inode_mkdir(s,-1,"work",0700));
+    int target=md_inode_create(s,-1,"work/body",0600);
+    CHECK(target>=0);
+    put(target,"body");
+    struct stat expected,got;
+    CHECK(!fstat(target,&expected));
+    CHECK(!md_inode_symlink(s,"body",-1,"work/one"));
+    CHECK(!md_inode_symlink(s,"one",-1,"work/two"));
+    struct mdi_node node;
+    CHECK(!mdi_begin(s,0));
+    CHECK(!mdi_walk_node(s,-1,"work/two",MDI_NOFOLLOW,&node,NULL) && node.native);
+    CHECK(!mdi_finish(s,0));
+    unsigned before=md_test_open_fds();
+    for (int promoted=0;promoted<2;++promoted) {
+        if (promoted) CHECK(!md_inode_link(s,-1,"work/body",-1,"alias",0));
+        struct md_open_completion plan;
+        int pin=md_inode_plan_open(s,-1,"work/two",O_RDONLY,0,0,&plan,MD_INODE_PIN,NULL);
+        CHECK(pin>=0 && !fstat(pin,&got) && got.st_ino==expected.st_ino && S_ISREG(got.st_mode));
+        int data=md_open_pinned(pin,O_RDONLY);
+        CHECK(data>=0);
+        content(data,"body");
+        close(data); close(pin);
+        CHECK(md_test_open_fds()==before);
+    }
+    char bytes[16];
+    sqlite3_int64 changes=sqlite3_total_changes64(s->db);
+    CHECK(md_inode_readlink(s,-1,"work/two",bytes,sizeof(bytes))==3 && !memcmp(bytes,"one",3));
+    int data=md_inode_open(s,-1,"work/two",O_RDONLY,0);
+    CHECK(data>=0);
+    content(data,"body");
+    close(data);
+    CHECK(sqlite3_total_changes64(s->db)==changes);
+    int link=md_inode_open(s,-1,"work/two",O_PATH|O_NOFOLLOW,0);
+    CHECK(link>=0);
+    CHECK(!md_inode_unlink(s,-1,"work/two",0));
+    CHECK(!md_inode_symlink(s,"other",-1,"work/two"));
+    CHECK(md_inode_readlink(s,link,"",bytes,sizeof(bytes))==3 && !memcmp(bytes,"one",3));
+    struct md_fs_request chown={.operation=MD_FS_CHOWN,.directory={link,-1},
+        .attributes={.uid=81,.gid=82}};
+    CHECK(!md_inode_metadata(s,&chown));
+    CHECK(!md_inode_fstat(s,link,&got) && !got.st_nlink && got.st_uid==81 && got.st_gid==82);
+    CHECK(!md_inode_stat(s,-1,"work/two",AT_SYMLINK_NOFOLLOW,&got) && !got.st_uid && !got.st_gid);
+    close(link); close(target);
+    md_inode_store_close(s); md_identity_release(&owner);
+    puts("PASS native symlink: final pin identity, no leaks and detached link metadata after reuse");
+}
+static void cached_path_names(int tree) {
+    const char *name=tree ? "path-native" : "path-cache";
+    struct md_inode_store *s=store(name,1), *writer=store(name,0);
+    struct md_identity owner=md_identity_new(0,0);
+    if (tree) s->identity=writer->identity=&owner;
     CHECK(!md_inode_mkdir(writer,-1,"/parent",0700));
     CHECK(!md_inode_mkdir(writer,-1,"/parent/child",0700));
     int fd=md_inode_create(writer,-1,"/parent/child/value",0600); CHECK(fd>=0);
     int dir=md_inode_open(s,-1,"/parent/child",O_PATH|O_DIRECTORY,0); CHECK(dir>=0);
+    if (tree) {
+        struct mdi_node node;
+        CHECK(!mdi_begin(s,0));
+        CHECK(!mdi_fd(s,dir,&node) && node.native);
+        CHECK(!mdi_fd(s,fd,&node) && node.native);
+        CHECK(!mdi_finish(s,0));
+    }
     char path[PATH_MAX];
     for (unsigned i=0;i<8;++i) {
         CHECK(!md_inode_path(s,fd,path,sizeof(path)) && !strcmp(path,"/parent/child/value"));
@@ -1602,11 +1889,13 @@ static void cached_path_names(void) {
     }
     CHECK(!md_inode_rename(writer,-1,"/parent",-1,"/moved",0));
     CHECK(!md_inode_path(s,fd,path,sizeof(path)) && !strcmp(path,"/moved/child/value"));
+    if (tree) observed_path(s,fd,"/moved/child/value");
     CHECK(!md_inode_path(s,dir,path,sizeof(path)) && !strcmp(path,"/moved/child"));
     CHECK(!md_inode_rename(s,-1,"/moved/child/value",-1,"/moved/child/new",0));
     CHECK(!md_inode_path(s,fd,path,sizeof(path)) && !strcmp(path,"/moved/child/new"));
     CHECK(!md_inode_unlink(writer,-1,"/moved/child/new",0));
     CHECK(!md_inode_path(s,fd,path,sizeof(path)) && !strcmp(path,"/moved/child/new (deleted)"));
+    if (tree) observed_path(s,fd,"/moved/child/new (deleted)");
     int next=md_inode_create(writer,-1,"/moved/child/new",0600); CHECK(next>=0);
     CHECK(!md_inode_path(s,next,path,sizeof(path)) && !strcmp(path,"/moved/child/new"));
     CHECK(!md_inode_link(writer,-1,"/moved/child/new",-1,"/alias",0));
@@ -1614,6 +1903,7 @@ static void cached_path_names(void) {
     CHECK(!md_inode_unlink(writer,-1,"/alias",0));
     CHECK(md_inode_path(s,next,path,sizeof(path))==-ENOTSUP);
     close(next); close(dir); close(fd); md_inode_store_close(writer); md_inode_store_close(s);
+    md_identity_release(&owner);
     puts("PASS cached path names: external parent rename, local rename, open-unlinked, reuse and hardlink ambiguity");
 }
 static void membership_queries(void) {
@@ -1937,6 +2227,74 @@ static void native_births(void) {
     md_inode_store_close(s);
     puts("PASS native birth preparation: unpublished pin, explicit commit/discard, live mask/identity, catalogue conflict and parent rename/removal");
 }
+static void tree_births(void) {
+    struct md_inode_store *s=store("tree-births",1),*peer=store("tree-births",0);
+    struct md_identity owner=md_identity_new(0,0);
+    s->identity=peer->identity=&owner;
+    CHECK(!md_inode_mkdir(s,-1,"work",0700));
+    CHECK(!md_inode_mkdir(s,-1,"work/private",0700));
+    struct md_test_fd_capacity capacity=md_test_fd_slots(1);
+    int data=md_inode_create(s,-1,"work/private/data",0600);
+    md_test_fd_restore(capacity);
+    CHECK(data>=0);
+    close(data);
+    unsigned before=md_test_open_fds();
+    for (int i=0;i<5;++i) {
+        CHECK(!md_inode_mkdir(s,-1,"work/original",0700));
+        int dir=directory(s,"work/original");
+        struct mdi_node node;
+        CHECK(!mdi_begin(s,0));
+        CHECK(!mdi_fd(s,dir,&node) && node.native);
+        CHECK(!mdi_finish(s,0));
+        sqlite3_int64 writes=sqlite3_total_changes64(s->db);
+        struct md_open_completion plan;
+        struct md_inode_birth *birth=NULL;
+        int pin=md_inode_plan_open(s,dir,"item",O_CREAT|O_EXCL|O_RDWR,0640,0,&plan,MD_INODE_PIN,&birth);
+        CHECK(pin>=0 && birth && plan.kind==MD_OPEN_PLAN && !s->read_depth && !s->write_transaction);
+        close(dir);
+        int fd=md_open_pinned(pin,O_RDWR);
+        CHECK(fd>=0);
+        close(pin);
+        put(fd,"prepared");
+        struct stat st,held;
+        CHECK(md_inode_stat(peer,-1,"work/original/item",0,&st)==-ENOENT);
+        if (i==1) {
+            CHECK(!md_inode_unlink(peer,-1,"work/original",AT_REMOVEDIR));
+        } else {
+            CHECK(!md_inode_rename(peer,-1,"work/original",-1,"work/old",0));
+            if (i==2 || i==3) {
+                /* The same parent can have a catalogue row by commit time. */
+                change_owner(peer,"work/old",81,82);
+                if (i==3) CHECK(!md_inode_mkfifo(peer,-1,"work/old/item",0600));
+            }
+        }
+        CHECK(!md_inode_mkdir(peer,-1,"work/original",0700));
+        if (i==0 || i==2) {
+            CHECK(!md_inode_birth_commit(&birth) && !birth);
+            CHECK(!md_inode_stat(peer,-1,"work/old/item",0,&st));
+            CHECK(!md_inode_fstat(s,fd,&held) && st.st_ino==held.st_ino && st.st_size==8);
+            CHECK(!st.st_uid && !st.st_gid && (st.st_mode&07777)==0640);
+            CHECK(!md_inode_unlink(peer,-1,"work/old/item",0));
+        } else {
+            if (i!=4) CHECK(md_inode_birth_commit(&birth)==(i==1 ? -ENOENT : -EEXIST) && birth);
+            CHECK(!md_inode_birth_discard(&birth) && !birth);
+            CHECK(!fstat(fd,&held) && !held.st_nlink);
+            if (i==3) {
+                CHECK(!md_inode_stat(peer,-1,"work/old/item",0,&st) && S_ISFIFO(st.st_mode));
+                CHECK(!md_inode_unlink(peer,-1,"work/old/item",0));
+            }
+        }
+        content(fd,"prepared");
+        close(fd);
+        CHECK(md_inode_stat(peer,-1,"work/original/item",0,&st)==-ENOENT);
+        CHECK(!md_inode_unlink(peer,-1,"work/original",AT_REMOVEDIR));
+        if (i!=1) CHECK(!md_inode_unlink(peer,-1,"work/old",AT_REMOVEDIR));
+        CHECK(sqlite3_total_changes64(s->db)==writes);
+        CHECK(md_test_open_fds()==before);
+    }
+    md_inode_store_close(peer); md_inode_store_close(s); md_identity_release(&owner);
+    puts("PASS deferred native tree creation: move, removal, promotion, catalogue conflict and cancellation");
+}
 static void native_birth_custody(void) {
     struct md_identity ids=md_identity_new(0,0);
     for (unsigned operation=0;operation<3;++operation) for (unsigned window=0;window<2;++window) {
@@ -2008,6 +2366,47 @@ static void native_birth_recovery(void) {
     }
     puts("PASS native birth SIGKILL: preparation/effect/publication, retained contents and exclusive orphan collection");
 }
+static void abandoned_tree(void) {
+    const char orphan[]="11111111111111111111111111111111";
+    struct md_inode_store *s=store("abandoned-tree",1);
+    char keep[PATH_MAX];
+    path(keep,"outside");
+    CHECK(!mkdir(keep,0700));
+    int outside=open(keep,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    CHECK(outside>=0);
+    int guard=openat(outside,"guard",O_CREAT|O_EXCL|O_RDWR,0600);
+    CHECK(guard>=0 && !close(guard));
+    CHECK(!mkdirat(s->objects,orphan,0700));
+    int fd=openat(s->objects,orphan,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    CHECK(fd>=0);
+    for (int i=0;i<64;i++) {
+        CHECK(!mkdirat(fd,"d",0700) && !mkdirat(fd,"sibling",0700));
+        int next=openat(fd,"d",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        CHECK(next>=0 && !close(fd));
+        fd=next;
+    }
+    CHECK(!symlinkat(keep,fd,"link"));
+    int file=openat(fd,"body",O_CREAT|O_EXCL|O_RDWR,0600);
+    CHECK(file>=0 && !close(file));
+    if (md_test_host_fifo(fd,"foreign",0600)) {
+        CHECK(!mdi_begin(s,1));
+        CHECK(mdi_commit(s,mdi_discard_untracked_backings(s))==-EIO);
+        struct stat foreign;
+        CHECK(!fstatat(fd,"foreign",&foreign,AT_SYMLINK_NOFOLLOW) && S_ISFIFO(foreign.st_mode));
+        CHECK(!unlinkat(fd,"foreign",0));
+    }
+    CHECK(!close(fd));
+    CHECK(!mdi_begin(s,1));
+    struct md_test_fd_capacity limit=md_test_fd_slots(8);
+    int r=mdi_discard_untracked_backings(s);
+    md_test_fd_restore(limit);
+    CHECK(!mdi_commit(s,r));
+    struct stat st;
+    CHECK(fstatat(s->objects,orphan,&st,AT_SYMLINK_NOFOLLOW)<0 && errno==ENOENT);
+    CHECK(!fstatat(outside,"guard",&st,AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode));
+    CHECK(!close(outside));
+    md_inode_store_close(s);
+}
 static void detached_maintenance(void) {
     char directory[PATH_MAX]; path(directory,"offline-gc");
     struct md_inode_store *s=store("offline-gc",1), *busy=NULL;
@@ -2049,6 +2448,85 @@ static void detached_maintenance(void) {
         CHECK(!close(solo)); md_inode_store_close(s);
     }
 }
+static void directory_acl(int tree,int detached) {
+    const char *name=tree ? (detached ? "removed-acl" : "tree-acl") : "catalogue-acl";
+    struct md_inode_store *s=store(name,1),*peer=store(name,0);
+    struct md_identity root=md_identity_new(0,0),reader=md_identity_new(1000,1000);
+    s->identity=peer->identity=&root;
+    int top=directory(s,"/");
+    CHECK(!md_inode_import_metadata(s,top,0,0,0755));
+    close(top);
+    CHECK(s->native_files);
+    s->native_files=tree;
+    CHECK(!md_inode_mkdir(s,-1,"work",0755));
+    CHECK(!md_inode_mkdir(s,-1,"work/dir",0755));
+    s->native_files=1;
+    int dir=directory(s,"work/dir"),pin=md_inode_open(peer,-1,"work/dir",O_PATH|O_DIRECTORY,0);
+    struct stat original,st;
+    CHECK(pin>=0 && !md_inode_fstat(peer,pin,&original));
+    struct mdi_node node;
+    CHECK(!mdi_begin(s,0) && !mdi_fd(s,dir,&node) && node.native==tree && !mdi_finish(s,0));
+    if (detached) {
+        CHECK(!md_inode_unlink(s,-1,"work/dir",AT_REMOVEDIR));
+        CHECK(!md_inode_mkdir(s,-1,"work/dir",0755));
+    }
+    struct md_fs_request cap={.operation=MD_FS_GETCAP,.directory={pin,-1}};
+    CHECK(md_inode_capability(peer,&cap,NULL,0)==-ENODATA);
+    struct { uint32_t version; struct md_acl_entry entries[5]; } acl={.version=2,.entries={
+        {MD_ACL_USER_OBJ,7,UINT32_MAX},{MD_ACL_USER,5,1000},{MD_ACL_GROUP_OBJ,0,UINT32_MAX},
+        {MD_ACL_MASK,5,UINT32_MAX},{MD_ACL_OTHER,0,UINT32_MAX}}},actual;
+    struct md_fs_request set={.operation=MD_FS_SETACL,.directory={dir,-1},.mode=MD_ACL_DEFAULT,
+        .value=&acl,.value_size=sizeof(acl),.capacity=sizeof(acl)};
+    struct md_fs_request get={.operation=MD_FS_GETACL,.directory={pin,-1},.mode=MD_ACL_DEFAULT,
+        .capacity=sizeof(actual)};
+    struct md_fs_output output={.data=&actual,.capacity=sizeof(actual)};
+    struct md_fs_result result;
+    s->identity=&reader;
+    md_inode_acl(s,&set,&result,NULL); CHECK(result.error==-EPERM);
+    s->identity=&root;
+    md_inode_acl(s,&set,&result,NULL); CHECK(!result.error);
+    md_inode_acl(peer,&get,&result,&output);
+    CHECK(!result.error && result.size==sizeof(acl) && !memcmp(&actual,&acl,sizeof(acl)));
+    get.mode=MD_ACL_ACCESS;
+    md_inode_acl(peer,&get,&result,&output); CHECK(result.error==-ENODATA);
+    set.mode=MD_ACL_ACCESS;
+    md_inode_acl(s,&set,&result,NULL); CHECK(!result.error);
+    CHECK(!md_inode_metadata(s,&(struct md_fs_request){.operation=MD_FS_CHMOD,.directory={dir,-1},.mode=0710}));
+    CHECK(!md_inode_metadata(s,&(struct md_fs_request){.operation=MD_FS_CHOWN,.directory={dir,-1},
+        .attributes={.uid=81,.gid=82}}));
+    md_inode_acl(peer,&get,&result,&output);
+    CHECK(!result.error && actual.entries[3].permissions==1);
+    get.mode=MD_ACL_DEFAULT;
+    md_inode_acl(peer,&get,&result,&output);
+    CHECK(!result.error && !memcmp(&actual,&acl,sizeof(acl)));
+    CHECK(md_inode_capability(peer,&cap,NULL,0)==-ENODATA);
+    CHECK(!md_inode_fstat(peer,pin,&st) && st.st_ino==original.st_ino && (st.st_mode&0777)==0710);
+    CHECK(!md_inode_stat(peer,-1,"work/dir",0,&st));
+    if (detached) {
+        CHECK(st.st_ino!=original.st_ino && (st.st_mode&0777)==0755);
+    } else {
+        CHECK(st.st_ino==original.st_ino && (st.st_mode&0777)==0710);
+        peer->creation_mask=0077;
+        CHECK(!md_inode_mkdir(peer,pin,"nested",0777));
+        int file=md_inode_create(peer,pin,"nested/file",0666);
+        CHECK(file>=0 && !md_inode_fstat(s,file,&st) && (st.st_mode&0777)==0640);
+        close(file);
+        s->identity=&reader;
+        file=md_inode_open(s,-1,"work/dir/nested/file",O_RDONLY,0);
+        CHECK(file>=0 && !close(file));
+        CHECK(md_inode_open(s,-1,"work/dir/nested/file",O_WRONLY,0)==-EACCES);
+        s->identity=&root;
+    }
+    set.operation=MD_FS_REMOVEACL; set.mode=MD_ACL_DEFAULT;
+    md_inode_acl(s,&set,&result,NULL); CHECK(!result.error);
+    md_inode_acl(peer,&get,&result,&output); CHECK(result.error==-ENODATA);
+    get.mode=MD_ACL_ACCESS;
+    md_inode_acl(peer,&get,&result,&output); CHECK(!result.error && actual.entries[3].permissions==1);
+    close(pin); close(dir);
+    md_inode_store_close(peer); md_inode_store_close(s);
+    md_identity_release(&reader); md_identity_release(&root);
+    printf("PASS %s: independent directory ACLs across descriptor, mode and owner changes\n",name);
+}
 static void native_birth_acl(void) {
     struct md_inode_store *s=store("native-birth-acl",1);
     struct md_identity ids=md_identity_new(0,0); s->identity=&ids;
@@ -2066,6 +2544,12 @@ static void native_birth_acl(void) {
     struct md_fs_result result;
     md_inode_acl(s,&q,&result,NULL); CHECK(!result.error);
     s->creation_mask=0077;
+    /* A symlink does not inherit the directory default ACL or umask. */
+    sqlite3_int64 writes=sqlite3_total_changes64(s->db);
+    CHECK(!md_inode_symlink(s,"target",directory,"link"));
+    struct mdi_node link;
+    CHECK(!mdi_begin(s,0) && !mdi_walk_node(s,directory,"link",MDI_ENTRY,&link,NULL) && !mdi_finish(s,0));
+    CHECK(link.native && !link.acl_mask && link.mode==0777 && sqlite3_total_changes64(s->db)==writes);
     struct md_inode_birth *birth=NULL;
     CHECK(md_inode_open(s,directory,oversized,O_CREAT|O_RDWR,0666)==-ENAMETOOLONG);
     CHECK(md_inode_plan_open(s,directory,oversized,O_CREAT|O_RDWR,0666,0,&(struct md_open_completion){0},1,&birth)==-ENAMETOOLONG);
@@ -2355,22 +2839,26 @@ int main(int argc, char **argv) {
         descriptors(); dentry_names(); namespace(); directory_times(); contention(); multiple_stores(); across_exec(argv[0]);
         ++executed;
     }
-    if (!selected || !strcmp(selected,"ownership")) { detached_ownership(); ++executed; }
+    if (!selected || !strcmp(selected,"ownership")) { detached_ownership(0); detached_ownership(1); ++executed; }
     if (!selected || !strcmp(selected,"native")) {
-        native_plans(); fifo_routes(); native_births(); native_birth_custody(); native_birth_recovery(); native_birth_acl();
+        native_plans(); native_symlink_pins(); fifo_routes(); native_births(); tree_births();
+        native_birth_custody(); native_birth_recovery(); native_birth_acl();
+        directory_acl(0,0); directory_acl(1,0); directory_acl(1,1);
         ++executed;
     }
     if (!selected || !strcmp(selected,"paths")) {
         hierarchy(); symlinks(); permissions(); kernel_reference(); scoped_paths(); runtime_directories(); read_admission_failure(); operation_windows();
-        path_prefixes(); prefix_mutations(); ++executed;
+        path_prefixes(0); path_prefixes(1); deep_prefixes(); prefix_mutations(); ++executed;
     }
     if (!selected || !strcmp(selected,"metadata")) {
-        metadata_working_set(); permission_snapshot(); reused_queries(); metadata_queries(); cached_path_names();
-        backing_cache(); recent_cache_keys(); mutation_cache(); directory_publication(); directory_promotion();
-        directory_collision(); membership_queries();
+        metadata_working_set(); permission_snapshot(); reused_queries(); metadata_queries();
+        cached_path_names(0); cached_path_names(1);
+        backing_cache(); recent_cache_keys(); mutation_cache(); directory_publication();
+        directory_promotion(DT_REG); directory_promotion(DT_DIR); directory_promotion(DT_LNK);
+        directory_collision(0); directory_collision(1); directory_read_ahead(); membership_queries();
         directory_name_cost(); counter_audit(); retained_journal(); ++executed;
     }
-    if (!selected || !strcmp(selected,"recovery")) { crash_recovery(); detached_maintenance(); ++executed; }
+    if (!selected || !strcmp(selected,"recovery")) { crash_recovery(); detached_maintenance(); abandoned_tree(); ++executed; }
     CHECK(executed && (!selected || executed==1));
     puts("PASS inode-store fixture (hierarchical model, not guest syscall integration)");
     return 0;

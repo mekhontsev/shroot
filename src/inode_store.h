@@ -16,8 +16,9 @@
  * EIO during commit has an unknown outcome; reopen and inspect before replay.
  * Files are native descriptors. No object is reclaimed while clients may exist. */
 struct md_inode_store;
-/* Worker-only read scope. Every nested operation still resolves permissions
- * and observes current native attributes. Never retain across a blocking wait. */
+/* Worker-only read scope. Nested operations can observe current attributes
+ * and plan IO, not change names or metadata, even on native objects. Never
+ * retain across a blocking wait. */
 int md_inode_read_scope_begin(void *store);
 int md_inode_read_scope_end(void *store);
 /* Bounded worker-owned store gate, not a transaction or a nested read scope.
@@ -60,6 +61,8 @@ int md_inode_store_open_inspect(const char *directory, struct md_inode_store **o
  * the store. Final connection close releases SQLite and transaction resources;
  * retained origins keep the existing backing/source maintenance leases. */
 int md_inode_store_open_exclusive(const char *directory, struct md_inode_store **out);
+/* Only explicit maintenance, never an incidental exclusive open for backup. */
+int md_inode_store_compact(struct md_inode_store *);
 struct md_inode_lifetime;
 /* New worker-local connection to retained exact backing custody. Does not
  * reopen the lease or resolve source paths that may have been renamed. */
@@ -162,6 +165,8 @@ int md_inode_realpath(struct md_inode_store *, int dirfd, const char *, char *, 
 int md_inode_temporary(struct md_inode_store *);
 /* Stable store-local identity. Retained objects outlive names and open FDs. */
 int md_inode_object_id(struct md_inode_store *, int fd, char out[33]);
+/* A selected root must also resolve by ID after its selecting FD is gone. */
+int md_inode_root_id(struct md_inode_store *, int fd, char out[33]);
 int md_inode_open_object(struct md_inode_store *, const char *id, int flags);
 /* Authorize a sealed catalogue substitution on its retained source. */
 int md_inode_snapshot_access(struct md_inode_store *,int fd,int flags);

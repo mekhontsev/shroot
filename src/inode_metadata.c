@@ -2,6 +2,7 @@
 #include "inode_internal.h"
 #include "inode_overlay.h"
 #include "inode_leaf.h"
+#include "inode_native.h"
 #include "fs_operation.h"
 #include "linux_abi.h"
 #include "file_permissions.h"
@@ -13,19 +14,44 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+int mdi_birth_attributes(struct md_inode_store *s,const struct mdi_node *parent,
+        mode_t kind,mode_t requested,struct mdi_birth_attributes *out) {
+    const struct md_identity *ids=s->identity;
+    *out=(struct mdi_birth_attributes){
+        .uid=ids ? ids->uid.fs : (uint32_t)geteuid(),
+        .gid=ids ? ids->gid.fs : (uint32_t)getegid(),
+        .mode=requested
+    };
+    if (ids && parent) {
+        struct stat st={.st_mode=parent->mode,.st_uid=parent->uid,.st_gid=parent->gid};
+        if (parent->mode<0) {
+            int r=mdi_stat(s,parent,&st);
+            if (r) return r;
+        }
+        if (st.st_mode&S_ISGID) {
+            out->gid=st.st_gid;
+            if (kind==S_IFDIR) out->mode|=S_ISGID;
+        }
+        if (kind!=S_IFDIR && (requested&S_ISGID) && !md_identity_file_capable(ids,st.st_uid,st.st_gid,CAP_FSETID)
+                && !md_identity_in_group(ids,out->gid)) out->mode&=~S_ISGID;
+        out->inherit=kind!=S_IFLNK && (parent->acl_mask&MD_ACL_DEFAULT);
+    }
+    if (kind!=S_IFLNK && !out->inherit) out->mode&=~s->creation_mask;
+    return 0;
+}
+
 int md_inode_runtime_prepare(struct md_inode_store *s) {
     const char *paths[] = {"/dev", "/dev/shm", "/sys", "/proc"};
     const mode_t modes[] = {0755, 01777, 0755, 0755};
     int r = mdi_begin(s,0);
     if (r) return r;
-    if (mdi_readonly(s)) return mdi_finish(s,-EROFS);
+    if ((r=mdi_mutation(s))) return mdi_finish(s,r);
     for (unsigned i=0; !r && i<sizeof(paths)/sizeof(*paths); i++) {
         struct mdi_location loc;
         r = mdi_walk(s,MD_INODE_ROOT,paths[i],MDI_ENTRY,1,&loc);
         if (!r && loc.exists) { if (loc.node.kind!=S_IFDIR) r=-ENOTDIR; continue; }
         int fd=-1;
-        if (!r) r=mdi_write(s);
-        if (!r) r=mdi_allocate(s,S_IFDIR,modes[i],O_RDONLY,NULL,loc.parent.id,&loc.node,&fd);
+        if (!r) r=mdi_allocate_child(s,&loc.parent,S_IFDIR,modes[i],O_RDONLY,NULL,&loc.node,&fd);
         if (!r) r=mdi_metadata(s,&loc.node,0,0,modes[i]);
         if (!r) r=mdi_add_name(s,loc.parent.id,loc.name,loc.node.id);
         if (fd>=0) close(fd);
@@ -33,10 +59,7 @@ int md_inode_runtime_prepare(struct md_inode_store *s) {
     return s->write_transaction ? mdi_commit(s,r) : mdi_finish(s,r);
 }
 
-static int permission_stat(struct md_inode_store *s,const struct mdi_node *node,struct stat *st) {
-    if (!s->locked || node->native || node->descriptor
-            || node->kind!=S_IFDIR || node->mode<0 || strlen(node->backing)!=32)
-        return mdi_stat(s,node,st);
+static int catalogue_directory_check(struct md_inode_store *s,const struct mdi_node *node) {
     int objects=mdi_backing_directory(s,node);
     if (objects<0) return objects;
     uint64_t hash=node->inode^(node->device*UINT64_C(0x9e3779b185ebca87))^(unsigned)objects;
@@ -49,7 +72,8 @@ static int permission_stat(struct md_inode_store *s,const struct mdi_node *node,
                 && !strcmp(check->backing,node->backing)) break;
     }
     if (slot==first+4) {
-        int error=mdi_backing_stat(s,node,st);
+        struct stat st;
+        int error=mdi_backing_stat(s,node,&st);
         if (error) return error;
         if (s->statistics) ++s->statistics->directory_check_misses;
         slot=first+(s->directory_check_count++%4);
@@ -60,8 +84,20 @@ static int permission_stat(struct md_inode_store *s,const struct mdi_node *node,
             .objects=objects,.device=node->device,.inode=node->inode};
         memcpy(check->backing,node->backing,sizeof(check->backing));
     } else if (s->statistics) ++s->statistics->directory_check_hits;
-    /* Only permission callers use this projection. User-visible stat, native
-     * attributes and ordinary file IO always take their own current snapshot. */
+    return 0;
+}
+static int permission_stat(struct md_inode_store *s,const struct mdi_node *node,struct stat *st) {
+    if (!s->locked || node->kind!=S_IFDIR || node->mode<0) return mdi_stat(s,node,st);
+    if (node->native) {
+        /* Lookup, fstat or a generation-validated prefix observed this
+         * directory under the same gate that serializes chmod. */
+        if (!node->attached) return mdi_stat(s,node,st);
+    } else {
+        if (node->descriptor || strlen(node->backing)!=32) return mdi_stat(s,node,st);
+        int r=catalogue_directory_check(s,node);
+        if (r) return r;
+    }
+    /* Only permission callers use this projection, never a guest stat. */
     *st=(struct stat){.st_mode=node->kind|node->mode,.st_uid=node->uid,.st_gid=node->gid,
         .st_nlink=node->links,.st_dev=node->logical_device,.st_ino=node->logical_inode};
     return 0;
@@ -149,8 +185,13 @@ int mdi_sticky_as(struct md_inode_store *s, const struct mdi_location *loc, cons
     }
     return r;
 }
-int mdi_sticky(struct md_inode_store *s, const struct mdi_location *loc) {
-    return mdi_sticky_as(s,loc,s->identity);
+int mdi_may_remove(struct md_inode_store *s,const struct mdi_location *loc,int directory) {
+    /* Unlink and both victims of rename use the same VFS ordering. */
+    int r=mdi_parent_writable(s,&loc->parent);
+    if (!r) r=mdi_sticky_as(s,loc,s->identity);
+    if (r) return r;
+    if (directory) return loc->node.kind==S_IFDIR ? 0 : -ENOTDIR;
+    return loc->node.kind==S_IFDIR ? -EISDIR : 0;
 }
 int mdi_xattr_permission_as(struct md_inode_store *s, const struct mdi_node *node,
         const char *name, int access, const struct md_identity *ids) {
@@ -247,11 +288,17 @@ int mdi_copy_metadata(struct md_inode_store *s,const struct mdi_node *to,
         && from->device==to->device && from->inode==to->inode;
     return metadata(s,to,st->st_uid,st->st_gid,st->st_mode&07777,!shared);
 }
+static int prepare_mode(struct md_inode_store *s,struct mdi_node *node,uint32_t uid,uint32_t gid,mode_t mode) {
+    if (node->native && node->kind==S_IFDIR &&
+            mdi_native_tree_eligible(s->tree_owner,node->kind,uid,gid,mode)) return 0;
+    return mdi_leaf_prepare_metadata(s,node);
+}
 int md_inode_import_metadata(struct md_inode_store *s, int fd, uint32_t uid, uint32_t gid, mode_t mode) {
     int r = mdi_begin(s, 1);
     if (r) return r;
     struct mdi_node node;
     r = mdi_fd(s, fd, &node);
+    if (!r) r=prepare_mode(s,&node,uid,gid,mode);
     if (!r) r = mdi_copy_up(s, &node);
     if (!r) r = mdi_metadata(s, &node, uid, gid, mode);
     return mdi_commit(s, r);
@@ -261,7 +308,7 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     if (q->flags & MD_AT_EACCESS && q->operation != MD_FS_ACCESS) return -EINVAL;
     int r = mdi_begin(s, 0);
     if (r) return r;
-    if (q->operation!=MD_FS_ACCESS && mdi_readonly(s)) return mdi_finish(s,-EROFS);
+    if (q->operation!=MD_FS_ACCESS && (r=mdi_mutation(s))) return mdi_finish(s,r);
     struct mdi_node node;
     struct stat st = {0};
     if (q->path[0] && *q->path[0]) {
@@ -280,8 +327,6 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
     if (!r) r=setattr_observed(s,&node,q,ids,&st);
     if (!r && q->operation==MD_FS_UTIMENS && q->attributes.nanos[0]==UTIME_OMIT
             && q->attributes.nanos[1]==UTIME_OMIT) return mdi_finish(s,0);
-    if (!r && !node.native) r=mdi_write(s);
-    if (!r) r=mdi_overlay_setattr(s,&node,q);
     uint32_t uid = st.st_uid, gid = st.st_gid;
     mode_t mode = st.st_mode & 07777;
     struct timespec times[2] = {{q->attributes.seconds[0], q->attributes.nanos[0]},
@@ -304,6 +349,9 @@ int md_inode_metadata(struct md_inode_store *s, const struct md_fs_request *q) {
         default: r = -EINVAL;
         }
     }
+    if (!r && q->operation!=MD_FS_UTIMENS) r=prepare_mode(s,&node,uid,gid,mode);
+    if (!r && !node.native) r=q->operation==MD_FS_UTIMENS ? mdi_backing_write(s,&node) : mdi_write(s);
+    if (!r) r=mdi_overlay_setattr(s,&node,q);
     if (!r) r = mdi_copy_up(s, &node);
     int dir = r ? -1 : mdi_backing_directory(s, &node);
     if (!r && dir < 0) r = dir;

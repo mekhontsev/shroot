@@ -78,8 +78,12 @@ use the existing foreign-object watch path. Lower-backed data events are not
 isolated from other instances sharing those same kernel inodes.
 
 Native-to-catalogue promotion brackets its internal namespace moves with control
-markers under the same store gate. Readers suppress those moves, not application
-data IO through retained FDs. A native file watch uses the kernel inode and its
+markers under the same store gate. Readers match the affected backing,
+inode and name to suppress internal opens, closes and moves. A private
+emptiness or materialization scan is not a guest directory read. Guest
+`getdents` still accesses the kernel directory on every page, including a
+page served from read-ahead. Directory watches continue observing native
+children when their parent is catalogued. A native file watch uses the kernel inode and its
 scope-qualified identity without changing storage. On promotion the internal
 move hands data delivery to the already armed catalogue source. The watch
 descriptor survives rename and hardlink creation. Queue overflow clears
@@ -265,9 +269,9 @@ See [fixture commands](tests/filesystem-workflows.md#production-watch-checks).
   Directory projection reports its currently linked aliases, including multiple
   hardlink names. Delayed IO around rename/unlink is not exact Linux dentry history.
   Namespace-driven ctime/parent-mtime updates remain incomplete.
-- Representation promotion can produce native OPEN/CLOSE data notifications from
-  internal body synchronization. Its hidden namespace moves are suppressed, but
-  this is not complete kernel-equivalent data-event provenance.
+- Publication markers identify private operations, not individual file
+  descriptions. They suppress matched internal OPEN/CLOSE pairs but cannot
+  reconstruct independent events already coalesced by kernel inotify.
 - Avoiding extra data pins is local to the worker with the subscriptions.
   Independent workers, intermediate directory pins and operations requiring a
   pin before an effect, such as truncation, can still be observable on kernels

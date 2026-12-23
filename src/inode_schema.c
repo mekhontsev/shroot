@@ -2,6 +2,7 @@
 #include "inode_internal.h"
 #include "inode_schema.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -10,17 +11,23 @@
 
 /* Format 17 is the compatibility baseline, not a performance/cache revision. */
 int md_inode_store_format(void) { return 17; }
-#define PUBLICATION_SCHEMA \
-    "CREATE TABLE native_publication(slot INTEGER PRIMARY KEY CHECK(slot=1)," \
-    "object TEXT NOT NULL CHECK(length(object)=32),parent TEXT NOT NULL REFERENCES objects," \
+#define PUBLICATION_FIELDS(required) \
+    "object TEXT NOT NULL CHECK(length(object)=32),parent TEXT " required "REFERENCES objects," \
     "name BLOB NOT NULL CHECK(length(name) BETWEEN 1 AND 255)," \
     "device INTEGER NOT NULL,inode INTEGER NOT NULL," \
     "uid INTEGER NOT NULL CHECK(uid>=0 AND uid<4294967295)," \
     "gid INTEGER NOT NULL CHECK(gid>=0 AND gid<4294967295)," \
-    "mode INTEGER NOT NULL CHECK(mode>=0 AND mode<=4095)) STRICT;" \
+    "mode INTEGER NOT NULL CHECK(mode>=0 AND mode<=4095)"
+#define PUBLICATION_SCHEMA \
+    "CREATE TABLE native_publication(slot INTEGER PRIMARY KEY CHECK(slot>0)," PUBLICATION_FIELDS("") "," \
+    "kind INTEGER NOT NULL CHECK(kind IN (32768,16384,40960))," \
+    "parent_sec INTEGER NOT NULL,parent_nsec INTEGER NOT NULL CHECK(parent_nsec BETWEEN 0 AND 999999999)," \
+    "child_sec INTEGER,child_nsec INTEGER CHECK(child_nsec BETWEEN 0 AND 999999999)," \
+    "CHECK((child_sec IS NOT NULL)=(kind=16384) AND (child_nsec IS NOT NULL)=(kind=16384))) STRICT;"
+#define COOKIE_FIELDS \
     "CREATE TABLE native_cookies(cookie INTEGER PRIMARY KEY AUTOINCREMENT," \
-    "parent TEXT NOT NULL REFERENCES objects ON DELETE CASCADE,position INTEGER NOT NULL," \
-    "UNIQUE(parent,position)) STRICT;"
+    "parent TEXT NOT NULL REFERENCES objects ON DELETE CASCADE,position INTEGER NOT NULL"
+#define COOKIE_SCHEMA COOKIE_FIELDS ") STRICT;"
 #define XATTR_SCHEMA \
     "CREATE TABLE inode_xattrs(object TEXT NOT NULL REFERENCES objects ON DELETE CASCADE," \
     "name TEXT NOT NULL CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 255)," \
@@ -48,9 +55,29 @@ int md_inode_store_format(void) { return 17; }
 #define DENTRY_UPGRADE DENTRY_SCHEMA \
     "INSERT INTO dentry_paths SELECT n.cookie,n.cookie,n.object,n.parent,n.name " \
     "FROM names n JOIN objects o ON n.object=o.object WHERE o.kind!=16384;"
+/* A native directory may have no catalogue row. Position keys belong to
+ * the scope, not the current representation of a directory. Retain all
+ * issued offsets even if two directories used the same key. */
+static const char sparse_upgrade[]=
+    "ALTER TABLE native_publication RENAME TO old_publication;"
+    PUBLICATION_SCHEMA
+    "INSERT INTO native_publication SELECT slot,object,parent,name,device,inode,uid,gid,mode,32768,0,0,NULL,NULL "
+    "FROM old_publication;"
+    "DROP TABLE old_publication;"
+    "ALTER TABLE native_cookies RENAME TO old_cookies;"
+    COOKIE_SCHEMA
+    "INSERT INTO native_cookies SELECT cookie,(SELECT scope FROM objects WHERE object=c.parent),position "
+        "FROM old_cookies c;"
+    "UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='old_cookies'),0)) "
+        "WHERE name='native_cookies';"
+    "DROP TABLE old_cookies;"
+    "INSERT INTO properties VALUES('tree-owner',0),('file-owner',0);";
 /* Revision 5 admits store-relative source paths; existing absolute paths remain
  * readable. The marker prevents older readers from misinterpreting new rows. */
-static const char *const revisions[]={PUBLICATION_SCHEMA,XATTR_UPGRADE,DENTRY_UPGRADE,"SELECT 1",DETACHED_XATTR_SCHEMA};
+static const char *const revisions[]={
+    "CREATE TABLE native_publication(slot INTEGER PRIMARY KEY CHECK(slot=1)," PUBLICATION_FIELDS("NOT NULL ") ") STRICT;"
+    COOKIE_FIELDS ",UNIQUE(parent,position)) STRICT;",
+    XATTR_UPGRADE,DENTRY_UPGRADE,"SELECT 1",DETACHED_XATTR_SCHEMA,sparse_upgrade};
 const struct mdi_schema_plan mdi_schema_current = {revisions,sizeof(revisions)/sizeof(*revisions)};
 int md_inode_store_revision(void) { return 1 + (int)mdi_schema_current.count; }
 
@@ -69,6 +96,7 @@ int mdi_schema_indexes(struct md_inode_store *s) {
         "CREATE INDEX IF NOT EXISTS overlay_links_upper ON overlay_links(upper);"
         "CREATE INDEX IF NOT EXISTS file_paths_parent ON file_paths(parent);"
         "CREATE INDEX IF NOT EXISTS native_publication_parent ON native_publication(parent);"
+        "CREATE INDEX IF NOT EXISTS native_cookie_position ON native_cookies(parent,position);"
         "CREATE INDEX IF NOT EXISTS inode_channels_channel ON inode_channels(channel);"
         "CREATE INDEX IF NOT EXISTS events_object ON events(object,sequence);"
         "COMMIT;");
@@ -117,6 +145,35 @@ static int set_revision(struct md_inode_store *s,int revision) {
     return mdi_sql(s,sql);
 }
 
+/* Old intents omitted the parent mtime. Observe it under the exclusive root
+ * lease before starting the SQL-only upgrade. Library relocation has that
+ * lease but no runtime backing handles or open source dependencies. */
+static int prepare_sparse_upgrade(struct md_inode_store *s,char **sql) {
+    sqlite3_stmt *q=NULL;
+    int r=mdi_prepare(s,"SELECT backing,inode FROM objects WHERE object=(SELECT parent FROM native_publication)",&q);
+    if (r) return r;
+    int rc=mdi_step(s,q);
+    if (rc!=SQLITE_ROW) {
+        sqlite3_finalize(q);
+        return rc==SQLITE_DONE ? 0 : mdi_sql_failure(rc);
+    }
+    char name[33];
+    r=mdi_read_id(q,0,name);
+    ino_t inode=(ino_t)sqlite3_column_int64(q,1);
+    sqlite3_finalize(q);
+    if (r) return r;
+    int objects=openat(s->lifetime->root,"objects",O_PATH|O_CLOEXEC|O_NOFOLLOW|O_DIRECTORY);
+    if (objects<0) return -errno;
+    struct stat root,st;
+    if (fstat(s->lifetime->root,&root) || fstatat(objects,name,&st,AT_SYMLINK_NOFOLLOW)) r=-errno;
+    close(objects);
+    if (r) return r;
+    if (!S_ISDIR(st.st_mode) || st.st_dev!=root.st_dev || st.st_ino!=inode) return -ESTALE;
+    *sql=sqlite3_mprintf("%sUPDATE native_publication SET parent_sec=%lld,parent_nsec=%d;",
+        sparse_upgrade,(sqlite3_int64)st.st_mtim.tv_sec,(int)st.st_mtim.tv_nsec);
+    return *sql ? 0 : -ENOMEM;
+}
+
 static int advance(struct md_inode_store *s, const char *step, int next) {
     int r=mdi_sql_error(sqlite3_set_authorizer(s->db,metadata_only,NULL));
     if (!r) r=mdi_sql(s,step);
@@ -154,8 +211,13 @@ int mdi_schema_admit(struct md_inode_store *s, int allow_update, int exclusive,
      * logical data; retry accepts either journal mode with the old revision. */
     if (!r && mode) r=journal_mode(s,"PRAGMA journal_mode=WAL","wal");
     while (!r && revision<current) {
+        const char *step=plan->steps[revision-1];
+        char *prepared=NULL;
+        if (step==sparse_upgrade) r=prepare_sparse_upgrade(s,&prepared);
+        if (r) return r;
         r=mdi_sql(s,"BEGIN IMMEDIATE");
-        if (!r) r=advance(s,plan->steps[revision-1],revision+1);
+        if (!r) r=advance(s,prepared ? prepared : step,revision+1);
+        sqlite3_free(prepared);
         if (!r) r=mdi_sql(s,"COMMIT");
         if (r) mdi_sql(s,"ROLLBACK");
         else ++revision;
@@ -184,7 +246,7 @@ int mdi_schema_admit_offline(int root,sqlite3 *db) {
 
 int mdi_schema_begin_create(struct md_inode_store *s) {
     int r=mdi_sql(s, "BEGIN IMMEDIATE;"
-            "PRAGMA application_id=1397248596; PRAGMA user_version=17;"
+            "PRAGMA application_id=0x53485254; PRAGMA user_version=17;"
             "CREATE TABLE allocation_reserve(backing TEXT PRIMARY KEY CHECK(length(backing)=32)) STRICT;"
             "CREATE TABLE objects(object TEXT PRIMARY KEY CHECK(length(object)=32),kind INTEGER NOT NULL,"
                 "device INTEGER NOT NULL,inode INTEGER NOT NULL,parent TEXT REFERENCES objects,"
@@ -227,7 +289,7 @@ int mdi_schema_begin_create(struct md_inode_store *s) {
             XATTR_SCHEMA
             DETACHED_XATTR_SCHEMA
             "CREATE TABLE properties(key TEXT PRIMARY KEY,value INTEGER NOT NULL) STRICT;"
-            "INSERT INTO properties VALUES('sealed',0);"
+            "INSERT INTO properties VALUES('sealed',0),('tree-owner',0),('file-owner',0);"
             "CREATE TABLE names(cookie INTEGER PRIMARY KEY AUTOINCREMENT,"
                 "parent TEXT NOT NULL REFERENCES objects,name BLOB NOT NULL,"
                 "object TEXT NOT NULL REFERENCES objects,UNIQUE(parent,name),"
@@ -271,7 +333,7 @@ int mdi_schema_begin_create(struct md_inode_store *s) {
                 "UPDATE objects SET acl_mask=acl_mask&~OLD.type WHERE object=OLD.object; END;"
             "CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT, parent TEXT NOT NULL,"
             "object TEXT NOT NULL,name BLOB NOT NULL,mask INTEGER NOT NULL,cookie INTEGER NOT NULL) STRICT;");
-    if (!r) r=mdi_sql(s,PUBLICATION_SCHEMA DENTRY_SCHEMA);
+    if (!r) r=mdi_sql(s,PUBLICATION_SCHEMA COOKIE_SCHEMA DENTRY_SCHEMA);
     if (!r) r=set_revision(s,md_inode_store_revision());
     return r;
 }

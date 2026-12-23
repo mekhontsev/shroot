@@ -18,6 +18,10 @@ int mdi_sync(struct md_inode_store *s,int fd) {
     md_cost_end(cost,begin);
     return r;
 }
+int mdi_sync_mtime(struct md_inode_store *s,int fd,struct timespec mtime) {
+    struct timespec times[2]={{0,UTIME_OMIT},mtime};
+    return futimens(fd,times) ? -errno : mdi_sync(s,fd);
+}
 int mdi_sync_batch_begin(struct md_inode_store *s) {
     if (!s->locked || !s->write_transaction || sqlite3_get_autocommit(s->db)
             || s->directory_sync_batch) return -EDEADLK;

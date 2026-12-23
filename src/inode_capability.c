@@ -11,7 +11,7 @@
 int mdi_file_capability(struct md_inode_store *s, const struct mdi_node *node,
         const void *value, size_t size) {
     if (value && (!md_file_capability_valid(value, size) || node->kind != S_IFREG)) return -EINVAL;
-    if (node->native) return mdi_leaf_attribute_set(s,node,1,value,value ? size : 0,node->mode);
+    if (node->native) return mdi_leaf_attribute_set(s,node,MDI_FILE_CAPABILITY,value,value ? size : 0,node->mode);
     sqlite3_stmt *q = NULL;
     int r = mdi_query_acquire(s, value ? MDI_CAP_SET : MDI_CAP_REMOVE, &q);
     if (!r) r = mdi_bind_id(q, 1, node->id);
@@ -27,7 +27,7 @@ int md_inode_capability(struct md_inode_store *s, const struct md_fs_request *re
     int r = mdi_begin(s, 0);
     if (r) return r;
     struct mdi_node node;
-    if (write && mdi_readonly(s)) r=-EROFS;
+    if (write) r=mdi_mutation(s);
     if (!r) r = mdi_fd(s, request->directory[0], &node);
     if (!r && write) r=mdi_setattr_permission(s,&node,request,s->identity);
     if (!r && write && !node.native) r=mdi_write(s);
@@ -35,7 +35,7 @@ int md_inode_capability(struct md_inode_store *s, const struct md_fs_request *re
     sqlite3_stmt *q = NULL;
     int present = 0, size = 0;
     if (!r && node.native) {
-        ssize_t n=mdi_leaf_attribute(s,&node,1,!write ? data : NULL,!write ? capacity : 0);
+        ssize_t n=mdi_leaf_attribute(s,&node,MDI_FILE_CAPABILITY,!write ? data : NULL,!write ? capacity : 0);
         if (n>=0) { present=1; size=(int)n; if (!write && (!data || capacity<(size_t)n)) r=-ERANGE; }
         else if (n!=-ENODATA) r=(int)n;
     } else if (!r) {

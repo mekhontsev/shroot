@@ -422,10 +422,14 @@ int md_inode_overlay_prepare_upper(struct md_inode_store *index, struct md_inode
     if (!r) r=mdi_parent_writable(&borrowed,&upper);
     if (!r) r=mdi_parent_writable(&borrowed,&work);
     if (!r) {
-        int overlap=mdi_ancestor(&borrowed,upper.id,work.id);
-        if (!overlap) overlap=mdi_ancestor(&borrowed,work.id,upper.id);
+        int overlap=mdi_contains_node(&borrowed,&upper,&work);
+        if (!overlap) overlap=mdi_contains_node(&borrowed,&work,&upper);
         if (overlap) r=overlap<0 ? overlap : -EINVAL;
     }
+    /* The view retains both roots by catalogue identity, including an empty
+     * workdir. Publish only after validating their original relationship. */
+    if (!r) r=mdi_leaf_promote(&borrowed,&upper);
+    if (!r) r=mdi_leaf_promote(&borrowed,&work);
     if (!r) r=mdi_leaf_materialize_directory(&borrowed,&work);
     if (!r) r=mdi_views_collect(index);
     sqlite3_stmt *q=NULL;

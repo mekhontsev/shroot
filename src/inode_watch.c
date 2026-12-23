@@ -3,6 +3,7 @@
 #include "fd_object.h"
 #include "fd_selector.h"
 #include "inode_internal.h"
+#include "inode_publication.h"
 #include "host_open.h"
 #include "watch_queue.h"
 #include "watch_source.h"
@@ -19,14 +20,15 @@
 
 static const unsigned data_events[]={IN_ACCESS,IN_MODIFY,IN_ATTRIB,IN_OPEN,IN_CLOSE_WRITE,IN_CLOSE_NOWRITE};
 struct logical_interest {
-    unsigned subscriptions;
+    unsigned subscriptions,mask;
     unsigned users[sizeof(data_events)/sizeof(*data_events)];
 };
 enum { PROVIDER_EVENT_BUDGET=16384 };
 struct subscription {
     struct subscription *next;
-    int wd, native, native_leaf, detached;
-    unsigned mask,provider_events;
+    int wd, native, native_kind, detached;
+    ino_t watched_inode;
+    unsigned mask,provider_events,private_open;
     char object[33];
     int64_t after;
     struct watch_source *source;
@@ -45,15 +47,18 @@ struct instance {
     ino_t inode;
     int last_wd;
 };
+enum publication_phase { PUBLICATION_IDLE, PUBLICATION_RESERVE, PUBLICATION_BODY, PUBLICATION_SCAN };
 struct watch_source {
     struct watch_source *next;
     struct md_inode_store *store;
-    int owned, native, presence, database, control, publishing;
+    int owned, native, presence, database, control;
+    enum publication_phase publishing;
     int sources[MDI_SOURCES];
     int64_t cursor;
     unsigned subscriptions;
     struct logical_interest logical;
-    unsigned birth_cookie;
+    unsigned birth_cookie,private_directory,private_body;
+    struct mdi_publication_watch promotion;
     char probing[33], pending_close[33];
 };
 struct md_inode_watches {
@@ -150,7 +155,7 @@ static void logical_source_stop(struct md_inode_watches *w,struct watch_source *
     drop_watch(w,source,&source->database);
     drop_watch(w,source,&source->control);
     if (source->presence>=0) close(source->presence);
-    source->presence=-1; source->publishing=0; source->birth_cookie=0;
+    source->presence=-1; source->publishing=PUBLICATION_IDLE; source->birth_cookie=0;
     source->probing[0]=source->pending_close[0]=0;
 }
 static int logical_source_start(struct watch_source *source) {
@@ -177,6 +182,8 @@ static int data_watches(struct md_inode_watches *w,struct watch_source *source,
         }
         if (*slot>=0 && previous==data) continue;
         unsigned mask=data|(n ? 0 : IN_CREATE|IN_MOVED_FROM|IN_MOVED_TO);
+        /* Identify private open/close pairs even for a close-only reader. */
+        if (!n && (data&IN_CLOSE_NOWRITE)) mask|=IN_OPEN;
         int wd=watch_path(source->native,dir,"",mask);
         if (wd>=0) *slot=wd;
         else if (!(previous&~data)) return wd;
@@ -234,6 +241,7 @@ static int logical_interest_change(struct md_inode_watches *w,struct watch_sourc
             else --s->pin_observers;
         }
     }
+    interest.mask=after;
     source->logical=interest;
     return 0;
 }
@@ -487,10 +495,15 @@ static int journal(struct md_inode_watches *w, struct watch_source *source,int64
     }
     return mdi_query_release(q, r);
 }
+static int private_pair(unsigned *pending,unsigned mask) {
+    if (mask&IN_OPEN) { *pending=1; return 1; }
+    if ((mask&IN_CLOSE_NOWRITE) && *pending) { *pending=0; return 1; }
+    return 0;
+}
 static int native_event(struct md_inode_watches *w, struct watch_source *backend, const struct inotify_event *event) {
     struct md_inode_store *s=backend->store;
     if (event->mask & IN_Q_OVERFLOW) {
-        backend->publishing=0; backend->birth_cookie=0; backend->probing[0]=0;
+        backend->publishing=PUBLICATION_IDLE; backend->birth_cookie=0; backend->probing[0]=0;
         return overflow(w,backend,0);
     }
     if (event->wd==backend->control) {
@@ -502,8 +515,15 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
             backend->probing[0]=0;
             return finish_detached(w,backend,event->name+5);
         }
-        if (event->len && !strcmp(event->name,"publication-v1.begin")) backend->publishing=1;
-        if (event->len && !strcmp(event->name,"publication-v1.end")) backend->publishing=0;
+        if (event->len && mdi_publication_marker(&backend->promotion,event->name)) {
+            /* A sibling batch holds one open parent across body markers.
+             * A path closes each parent before opening the next one. */
+            if (backend->publishing!=PUBLICATION_BODY) backend->private_directory=0;
+            backend->publishing=*backend->promotion.object ? PUBLICATION_BODY : PUBLICATION_SCAN;
+            backend->private_body=0;
+        }
+        if (event->len && !strcmp(event->name,"publication-v1.begin")) backend->publishing=PUBLICATION_RESERVE;
+        if (event->len && !strcmp(event->name,"publication-v1.end")) backend->publishing=PUBLICATION_IDLE;
         if (backend->logical.subscriptions && event->len && !strncmp(event->name,"events.",7)) {
             char *end; errno=0;
             long long sequence=strtoll(event->name+7,&end,10);
@@ -520,6 +540,8 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
     if (event->mask&(IN_MOVED_FROM|IN_MOVED_TO)) backend->birth_cookie=0;
     int r = 0;
     int source = -1;
+    const struct mdi_publication_watch *opening=backend->publishing==PUBLICATION_BODY &&
+        (event->mask&(IN_OPEN|IN_CLOSE_NOWRITE)) ? &backend->promotion : NULL;
     if (backend->logical.subscriptions)
         for (unsigned i=0;i<s->lifetime->source_limit;++i)
             if (event->wd==backend->sources[i]) { source=(int)i; break; }
@@ -530,6 +552,14 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
             mask=IN_OPEN;
         }
         if (event->len<33 || !md_hex_id(event->name)) return 0;
+        if (!source && backend->publishing==PUBLICATION_SCAN && (mask&IN_ISDIR) &&
+                !strcmp(backend->promotion.parent,event->name) &&
+                ((mask&IN_ACCESS) || private_pair(&backend->private_directory,mask))) return 0;
+        if (!source && opening) {
+            if (!strcmp(opening->parent,event->name) && private_pair(&backend->private_directory,mask)) return 0;
+            if (!strcmp(opening->object,event->name) && private_pair(&backend->private_body,mask)) return 0;
+        }
+        if ((event->mask&IN_OPEN) && !(backend->logical.mask&IN_OPEN)) return 0;
         if (!source && (mask&(IN_OPEN|IN_CLOSE_NOWRITE)) && !strcmp(backend->probing,event->name)) return 0;
         sqlite3_stmt *object = NULL;
         r = mdi_query_acquire(s, MDI_BACKING_OBJECT, &object);
@@ -578,7 +608,7 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
             struct subscription **link = &i->subscriptions;
             while (*link && !r) {
                 struct subscription *p = *link;
-                if (p->source==backend && !p->native_leaf && !strcmp(p->object,id)) {
+                if (p->source==backend && !p->native_kind && !strcmp(p->object,id)) {
                     if (p->detached && (mask&IN_CLOSE)) detached=1;
                     r=publish(w,i,link,mask,0,NULL);
                 }
@@ -617,12 +647,15 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
                  * Publication hides its physical move but never guest data IO. */
                 unsigned mask=event->mask;
                 if (p->provider) mask&=IN_ALL_EVENTS&~p->provider_events;
-                else if (p->native_leaf) {
-                    /* The leaf ID survives promotion. At its physical move
-                     * hand data delivery to the already armed store source. */
+                else if (opening && *p->object && (event->len ?
+                        p->watched_inode==opening->directory && !strcmp(event->name,opening->name) :
+                        p->watched_inode==opening->child) && private_pair(&p->private_open,mask)) mask=0;
+                else if (p->native_kind) {
+                    /* The store takes over self events at publication. A
+                     * directory still owns the kernel watch on child names. */
                     if (backend->publishing && (mask&IN_MOVE_SELF)) {
-                        p->native_leaf=0;
-                        drop_watch(w,backend,&p->native);
+                        if (p->native_kind!=S_IFDIR) drop_watch(w,backend,&p->native);
+                        p->native_kind=0;
                         mask=0;
                     }
                 } else if (*p->object) {
@@ -833,7 +866,8 @@ static int subscribe(struct md_inode_watches *w,struct watch_source *source,stru
     if (!r) r=new_subscription(i,mask,&p);
     if (!r && node) {
         memcpy(p->object,node->id,sizeof(p->object));
-        p->native_leaf=node->native;
+        p->native_kind=node->native ? node->kind : 0;
+        p->watched_inode=node->inode;
         /* An FD may be first observed after its last name was removed. */
         p->detached=detached_body(node);
         r=journal_end(s,&p->after);

@@ -814,17 +814,27 @@ sys.stdin.read()
         store = store or self.destination
         with database(store / 'namespace.db') as db:
             object_id = ROOT
-            for name in path.strip('/').split('/'):
+            parts = path.strip('/').split('/')
+            suffix = []
+            for index, name in enumerate(parts):
                 row = db.execute('SELECT object FROM names WHERE parent=? AND name=?',
                                  (object_id, name.encode())).fetchone()
                 if row is None:
-                    return None
+                    # The first uncatalogued component starts a private native subtree.
+                    suffix = parts[index:]
+                    break
                 object_id = row[0]
             source, backing = db.execute('SELECT source,backing FROM objects WHERE object=?',
                                          (object_id,)).fetchone()
             directory = store / pathlib.Path(db.execute('SELECT path FROM sources WHERE scope=? AND id=?', (ROOT, source)).fetchone()[0]) \
                 if source else store / 'objects'
-            return directory.resolve() / backing
+            body = directory.resolve() / backing
+            for component in suffix:
+                self.assertNotIn(component, ('', '.', '..'))
+                if body.is_symlink() or not os.path.lexists(body / component):
+                    return None
+                body /= component
+            return body
 
     def pool_import(self, layout, destination=None):
         pool = self.root / 'layers'
@@ -1228,11 +1238,21 @@ sys.stdin.read()
         self.assertIn('identity=guest', result.stdout)
         self.assertEqual(json.loads(self.command('inspect', restored).stdout)['guestUsers'], 1)
         libc.getxattr.restype = ctypes.c_ssize_t
-        self.assertEqual(libc.getxattr(os.fsencode(self.body('hello', restored)), private, None, 0), -1)
+        restored_body = self.body('hello', restored)
+        self.assertEqual(restored_body.read_bytes(), b'world')
+        self.assertEqual(libc.getxattr(os.fsencode(restored_body), private, None, 0), -1)
         self.assertEqual(ctypes.get_errno(), errno.ENODATA)
-        with database(self.destination / 'namespace.db') as original, database(restored / 'namespace.db') as copy:
-            query = "SELECT mode,uid,gid FROM objects WHERE kind=32768 ORDER BY mode,uid,gid"
-            self.assertEqual(original.execute(query).fetchall(), copy.execute(query).fetchall())
+        # Compare the exported logical attributes, independent of how the
+        # restored store represents this file or the host's actual owner.
+        second = self.root / 'second.tar.zst'
+        self.command('backup', restored, second)
+        raw = subprocess.run(['zstd', '-qdc', str(second)], check=True, capture_output=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(raw)) as ar:
+            image, = json.load(ar.extractfile('manifest.json'))
+            layer, = image['Layers']
+            with tarfile.open(fileobj=ar.extractfile(layer)) as tree:
+                self.assertEqual([(m.name, m.mode, m.uid, m.gid) for m in tree if m.isfile()],
+                                 [('hello', 0o644, 0, 0)])
 
     def test_restore_separates_guest_and_private_native_metadata(self):
         layout = self.layout([[('file', 'file', b'body', 0o644, 0, 0, {'user.shroot.metadata': b'forged'})]])

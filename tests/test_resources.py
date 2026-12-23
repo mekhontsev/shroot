@@ -22,7 +22,7 @@ def main():
     parser.add_argument("--server")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--diagnostics", action="store_true")
-    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "cgroup-bpf", "namespaces", "pid-namespace", "device-binds", "proc-fifo-names", "descriptor-metadata", "devpts", "memfd-views", "mount-capacity", "mqueue", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "kernel-smoke", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "watch-registration", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "kmsg", "rpc", "stores", "durability"), default="all",
+    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "cgroup-bpf", "namespaces", "pid-namespace", "device-binds", "proc-fifo-names", "descriptor-metadata", "devpts", "memfd-views", "mount-capacity", "tmpfs", "mqueue", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "kernel-smoke", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "watch-registration", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "kmsg", "rpc", "stores", "durability"), default="all",
                         help="Run resource regressions, FD handoff/parcel, terminal RPC custody, native FD lifecycle, or worker transport")
     parser.add_argument("--range-group", choices=("table", "birth", "shared", "publication"),
                         help="Run one independent FD range group in both execution modes")
@@ -202,6 +202,9 @@ def main():
     def check_mount_capacity():
         check_guest_modes(("mount-capacity", "PASS guest mount capacity:"))
 
+    def check_tmpfs():
+        check_guest_modes(("tmpfs", "PASS guest tmpfs:"))
+
     def check_pid_namespace():
         check("PID namespace identity indexes", executable("test_pid_namespace"),
               "PASS PID reverse index:")
@@ -234,7 +237,7 @@ def main():
         check_guest_modes(("namespace-handles", "PASS guest namespace handles:"))
         check_store_case("namespace-mounts-pid", "PASS PID-scoped namespace mounts:")
         check_mount_flags()
-        check_store_case("tmpfs", "PASS guest tmpfs:")
+        check_tmpfs()
         check_store_case("user-proc", "PASS guest user proc files:")
         check_store_case("user-namespace", "PASS guest user namespaces:")
         check_store_case("user-limits", "PASS guest user namespace limits:")
@@ -727,6 +730,7 @@ def main():
         "descriptor-metadata": check_descriptor_metadata,
         "devpts": check_devpts, "memfd-views": check_memfd_views,
         "mount-capacity": check_mount_capacity, "mount-flags": check_mount_flags,
+        "tmpfs": check_tmpfs,
         "mqueue": lambda: check_guest_modes(("mqueue", "PASS guest mqueue:")),
         "kernel-smoke": check_kernel_workflows, "kernel-baseline": check_kernel_workflows,
     }

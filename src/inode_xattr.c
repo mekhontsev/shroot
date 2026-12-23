@@ -27,6 +27,11 @@ int mdi_overlay_private_attribute(const char *name) {
 static void native_control(int key,char name[32]) {
     snprintf(name,32,"user.shroot.overlay.%d",key);
 }
+/* Only regular leaves carry overlay controls through native publication.
+ * A directory with virtual metadata is itself a catalogue anchor. */
+static int native_controls(const struct mdi_node *node) {
+    return node->native && node->kind==S_IFREG;
+}
 int mdi_xattr_virtual(const char *name) {
     return mdi_overlay_attribute(name) || !strncmp(name,"trusted.",8)
         || mdi_native_private_attribute(name);
@@ -51,7 +56,7 @@ static int detached_key(struct md_inode_store *s,const struct mdi_node *node,cha
 }
 static ssize_t virtual_get(struct md_inode_store *s,const struct mdi_node *node,const char *attribute,void *out,size_t capacity) {
     char identity[33];
-    int key=node->native ? mdi_overlay_attribute(attribute) : 0;
+    int key=native_controls(node) ? mdi_overlay_attribute(attribute) : 0;
     if (key) {
         char name[32],path[NAME_MAX+96]; native_control(key,name);
         int r=mdi_backing_path(s,node,path,sizeof(path));
@@ -82,7 +87,7 @@ int mdi_xattr_virtual_set(struct md_inode_store *s,const struct mdi_node *node,
         const char *name,const void *value,size_t size) {
     int key=mdi_overlay_attribute(name);
     if (!mdi_xattr_virtual(name) || strlen(name)>255 || size>MD_FS_VALUE_MAX || (!value && size)) return -EINVAL;
-    if (node->native && key) {
+    if (native_controls(node) && key) {
         char attribute[32],path[NAME_MAX+96]; native_control(key,attribute);
         int r=mdi_backing_path(s,node,path,sizeof(path));
         if (r) return r;
@@ -144,6 +149,7 @@ int mdi_xattr_virtual_copy(struct md_inode_store *target,const struct mdi_node *
         struct md_inode_store *source,const struct mdi_node *from,enum mdi_xattr_copy mode) {
     if (from->native) {
         if (mode!=MDI_XATTR_NEW) return -EINVAL;
+        if (!native_controls(from)) return 0;
         for (int key=1;key<=4;++key) {
             ssize_t n=virtual_get(source,from,controls[key-1],NULL,0);
             if (n==-ENODATA) continue;
@@ -231,7 +237,7 @@ ssize_t mdi_xattr_names(struct md_inode_store *s,const struct mdi_node *node,
         if (sqlite3_column_int(q,1) && visible(s,name,internal)) r=append(out,capacity,&length,name);
     }
     r=mdi_query_release(q,r);
-    if (!r && node->native) for (int key=1;key<=4;++key) {
+    if (!r && native_controls(node)) for (int key=1;key<=4;++key) {
         ssize_t n=virtual_get(s,node,controls[key-1],NULL,0);
         if (n>=0) present|=1U<<(key-1);
         else if (n!=-ENODATA) { r=(int)n; break; }
@@ -260,19 +266,21 @@ void md_inode_xattr_origin(struct md_inode_store *s,const struct md_fs_request *
     const char *name=q->path[1] ? q->path[1] : "";
     int named=q->operation==MD_FS_XATTR;
     unsigned flags=named ? q->flags&~AT_SYMLINK_NOFOLLOW : q->flags;
-    int r=mdi_begin(s,write && !named);
+    int r=mdi_begin(s,0);
     if (r) { out->error=r; return; }
     struct mdi_node node;
-    if (named) {
+    if (write && !named) r=mdi_mutation(s);
+    if (!r && named) {
         r=mdi_walk_node(s,q->directory[0],q->path[0],
             q->flags&AT_SYMLINK_NOFOLLOW ? MDI_NOFOLLOW : MDI_FOLLOW,&node,NULL);
-        if (!r && write) r=mdi_write(s);
     } else if (!write && s->identity && !s->overlay && native_leaf) {
         struct stat st;
         /* Membership belongs to the retained pin; metadata and promotion are
          * still read in this operation. Mutations need their dentry identity. */
         r=mdi_fstat_origin(s,q->directory[0],&node,&st,1);
-    } else r=mdi_fd(s,q->directory[0],&node);
+    } else if (!r) r=mdi_fd(s,q->directory[0],&node);
+    int control=!r && write && mdi_xattr_virtual(name);
+    if (!r && write) r=control ? mdi_write(s) : mdi_backing_write(s,&node);
     if (!r && !list && s->lifetime->filesystem_kind==MD_FILESYSTEM_OVERLAY && mdi_overlay_private_attribute(name))
         r=write ? -EPERM : -ENODATA;
     if (!r) r=mdi_xattr_permission(s,&node,name,list ? F_OK : write ? W_OK : R_OK);
@@ -298,13 +306,13 @@ void md_inode_xattr_origin(struct md_inode_store *s,const struct md_fs_request *
         if (result<0) r=(int)result;
     } else if (!r) {
         if (flags&~(XATTR_CREATE|XATTR_REPLACE)) r=-EINVAL;
-        int control=mdi_xattr_virtual(name);
         if (!r && control) {
             ssize_t size=mdi_xattr_get(s,&node,name,NULL,0);
             if (size<0 && size!=-ENODATA) r=(int)size;
             else if (size>=0 && set && (flags&XATTR_CREATE)) r=-EEXIST;
             else if (size==-ENODATA && (remove || (flags&XATTR_REPLACE))) r=-ENODATA;
-            if (!r && !mdi_overlay_attribute(name) && (!node.native || node.attached)) r=mdi_leaf_promote(s,&node);
+            if (!r && node.native && node.attached && !(native_controls(&node) && mdi_overlay_attribute(name)))
+                r=mdi_leaf_promote(s,&node);
             if (!r) r=set_virtual(s,&node,name,remove ? NULL : q->value_size ? q->value : "",q->value_size);
         } else if (!r) {
             r=mdi_copy_up(s,&node);

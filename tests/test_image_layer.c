@@ -9,6 +9,7 @@
 #include "inode_internal.h"
 #include "storage_database.h"
 #include "fs_operation.h"
+#include "test_fd_capacity.h"
 #include <archive.h>
 #include <archive_entry.h>
 #include <assert.h>
@@ -384,6 +385,165 @@ static void backup_names(const char *base) {
     puts("PASS backup retains UTF-8 and non-UTF-8 names, symlink contents and hardlink identity");
 }
 
+static void owner_layout(const char *base,int reverse) {
+    char boundary[NAME_MAX+3]="x/y/",directory[NAME_MAX+3]="u/v/",child[NAME_MAX+5];
+    memset(boundary+4,'f',NAME_MAX-2); memset(directory+4,'d',NAME_MAX-2);
+    snprintf(child,sizeof(child),"%s/z",directory);
+    const struct {
+        const char *path;
+        mode_t kind,mode;
+        unsigned uid,gid;
+        int native;
+    } members[]={
+        {"other",S_IFDIR,0755,0,0,0},
+        {"bin",S_IFDIR,0755,1200,1210,1},
+        {"bin/lib",S_IFDIR,0710,1200,1210,1},
+        {"bin/lib/data",S_IFREG,0644,0,42,1},
+        {"bin/target",S_IFLNK,0777,1200,1210,1},
+        {"etc",S_IFDIR,0750,1200,1210,0},
+        {"etc/special",S_IFDIR,0555,1200,1210,0},
+        {"etc/special/data",S_IFREG,0644,0,0,1},
+        {"x",S_IFDIR,0755,1200,1210,0},
+        {"x/y",S_IFDIR,0755,1200,1210,1},
+        {boundary,S_IFREG,0644,0,0,1},
+        {"u",S_IFDIR,0755,1200,1210,0},
+        {"u/v",S_IFDIR,0755,1200,1210,0},
+        {directory,S_IFDIR,0755,1200,1210,1},
+        {child,S_IFREG,0644,0,0,1},
+        {"link",S_IFLNK,0777,1200,1210,1},
+        {"root",S_IFREG,0644,0,0,1},
+        {"one",S_IFREG,0644,0,42,1},
+        {"two",S_IFREG,0750,0,42,1},
+        {"rare",S_IFREG,0644,91,92,1},
+        {"private",S_IFREG,0700,0,42,1}
+    };
+    const unsigned count=sizeof(members)/sizeof(*members);
+    char path[PATH_MAX];
+    snprintf(path,sizeof(path),"%s/archive",base);
+    int fd=open(path,O_CREAT|O_TRUNC|O_RDWR|O_CLOEXEC,0600);
+    struct archive *a=archive_write_new();
+    assert(fd>=0 && a && archive_write_set_format_pax_restricted(a)==ARCHIVE_OK);
+    assert(archive_write_open_fd(a,fd)==ARCHIVE_OK);
+    for (unsigned j=0;j<count;j++) {
+        unsigned i=reverse ? count-1-j : j;
+        struct archive_entry *e=archive_entry_new();
+        assert(e);
+        archive_entry_set_pathname(e,members[i].path);
+        archive_entry_set_mode(e,members[i].kind|members[i].mode);
+        archive_entry_set_uid(e,members[i].uid);
+        archive_entry_set_gid(e,members[i].gid);
+        archive_entry_set_mtime(e,1650000000+i,0);
+        if (members[i].kind==S_IFLNK) archive_entry_set_symlink(e,"one");
+        archive_entry_set_size(e,0);
+        assert(archive_write_header(a,e)==ARCHIVE_OK);
+        archive_entry_free(e);
+    }
+    assert(archive_write_close(a)==ARCHIVE_OK);
+    archive_write_free(a);
+    snprintf(path,sizeof(path),"%s/owners-%d",base,reverse);
+    struct md_inode_store *s;
+    assert(!md_inode_store_open(path,1,&s));
+    uint64_t bytes=0,entries=0;
+    assert(!md_image_backup_tree(s,fd,&bytes,&entries,1) && entries==count);
+    close(fd);
+    assert(!md_image_layers_finish(s,(struct md_image_owner_policy){1,1}));
+    md_inode_store_close(s);
+    assert(!md_inode_store_open(path,0,&s));
+    for (unsigned i=0;i<count;i++) {
+        struct stat st;
+        struct mdi_node node;
+        assert(!md_inode_stat(s,-1,members[i].path,AT_SYMLINK_NOFOLLOW,&st));
+        assert(st.st_mode==(members[i].kind|members[i].mode));
+        assert(st.st_uid==members[i].uid && st.st_gid==members[i].gid);
+        assert(st.st_mtim.tv_sec==1650000000+i);
+        assert(!mdi_begin(s,0) && !mdi_walk_node(s,-1,members[i].path,MDI_ENTRY,&node,NULL));
+        if (node.native!=members[i].native)
+            fprintf(stderr,"order=%d path=%s native=%d\n",reverse,members[i].path,node.native);
+        assert(node.native==members[i].native && !mdi_finish(s,0));
+        if (node.kind==S_IFREG) {
+            int file=md_inode_open(s,-1,members[i].path,O_RDONLY,0);
+            assert(file>=0 && !md_inode_fstat(s,file,&st));
+            assert(st.st_uid==members[i].uid && st.st_gid==members[i].gid);
+            assert(!fstat(file,&st));
+            int explicit_record=!strcmp(members[i].path,"rare") || !strcmp(members[i].path,"private");
+            assert(((st.st_mode&07777)==01700)==explicit_record);
+            close(file);
+        }
+    }
+    struct md_identity admin=md_identity_new(0,0),user=md_identity_new(1200,1210);
+    s->identity=&user;
+    assert(!md_inode_mkdir(s,-1,"bin/new",0755));
+    int removed=md_inode_open(s,-1,"bin/new",O_PATH|O_DIRECTORY,0);
+    assert(removed>=0 && !md_inode_unlink(s,-1,"bin/new",AT_REMOVEDIR));
+    struct stat st;
+    assert(!md_inode_fstat(s,removed,&st) && !st.st_nlink && st.st_uid==1200 && st.st_gid==1210);
+    close(removed);
+    s->identity=&admin;
+    int held=md_inode_open(s,-1,"one",O_RDWR,0);
+    assert(held>=0 && !md_inode_fstat_origin(s,held,&st,1));
+    assert(!st.st_uid && st.st_gid==42 && (st.st_mode&07777)==0644);
+    assert(!md_inode_link(s,-1,"one",-1,"alias",0));
+    assert(!md_inode_fstat_origin(s,held,&st,1) && st.st_gid==42 && st.st_nlink==2);
+    close(held);
+    assert(!md_inode_store_seal(s));
+    struct md_inode_store *copy;
+    snprintf(path,sizeof(path),"%s/copy-owners-%d",base,reverse);
+    assert(!md_inode_store_open(path,1,&copy) && !md_inode_snapshot(s,copy));
+    md_inode_store_close(s);
+    assert(!md_inode_stat(copy,-1,"bin",0,&st) && st.st_uid==1200 && st.st_gid==1210);
+    assert(!md_inode_stat(copy,-1,"two",0,&st) && !st.st_uid && st.st_gid==42);
+    copy->identity=&user;
+    assert(!md_inode_mkdir(copy,-1,"bin/new",0755));
+    md_inode_store_close(copy);
+    assert(!md_inode_store_open(path,0,&copy));
+    assert(!md_inode_stat(copy,-1,"bin/new",0,&st) && st.st_uid==1200 && st.st_gid==1210);
+    md_inode_store_close(copy);
+    md_identity_release(&user);
+    md_identity_release(&admin);
+}
+static void deep_backup(const char *base) {
+    char image[PATH_MAX],archive[PATH_MAX],name[256]="work";
+    snprintf(image,sizeof(image),"%s/deep-0",base);
+    struct md_inode_store *s;
+    assert(!md_inode_store_open(image,1,&s));
+    struct md_identity ids=md_identity_new(0,0);
+    s->identity=&ids;
+    assert(!md_inode_mkdir(s,-1,name,0755));
+    for (unsigned i=0;i<64;i++) {
+        strcat(name,"/d");
+        assert(!md_inode_mkdir(s,-1,name,0755));
+    }
+    int dir=md_inode_open(s,-1,name,O_PATH|O_DIRECTORY,0);
+    assert(dir>=0 && !md_inode_symlink(s,"body",dir,"link"));
+    int file=md_inode_create(s,dir,"body",0640);
+    assert(file>=0 && write(file,"deep",4)==4);
+    close(file); close(dir);
+    md_inode_store_close(s);
+    for (unsigned i=1;i<=2;i++) {
+        snprintf(archive,sizeof(archive),"%s/deep-%u.tar",base,i);
+        struct md_test_fd_capacity limit=md_test_fd_slots(32);
+        int r=md_image_backup(image,archive);
+        md_test_fd_restore(limit);
+        if (r) fprintf(stderr,"deep backup %u: %d\n",i,r);
+        assert(!r);
+        snprintf(image,sizeof(image),"%s/deep-%u",base,i);
+        assert(!md_image_archive_import(archive,image,MD_ARCHIVE_BACKUP));
+        assert(!md_inode_store_open(image,0,&s));
+        struct mdi_node node;
+        assert(!mdi_begin(s,0) && !mdi_walk_node(s,-1,name,MDI_FOLLOW,&node,NULL));
+        assert(node.native && !mdi_finish(s,0));
+        dir=md_inode_open(s,-1,name,O_PATH|O_DIRECTORY,0);
+        assert(dir>=0);
+        file=md_inode_open(s,dir,"link",O_RDONLY,0);
+        char data[4];
+        assert(file>=0 && read(file,data,4)==4 && !memcmp(data,"deep",4));
+        close(file); close(dir);
+        md_inode_store_close(s);
+    }
+    md_identity_release(&ids);
+    puts("PASS deep sparse backup/restore uses bounded FDs and preserves symlink and body");
+}
+
 static void export_tree(const char *base) {
     char source[PATH_MAX],destination[PATH_MAX];
     assert(snprintf(source,sizeof(source),"%s/export-store",base)<(int)sizeof(source));
@@ -460,6 +620,9 @@ int main(int argc,char **argv) {
     export_tree(argv[1]);
     replaced_stage(argv[1]);
     backup_names(argv[1]);
+    deep_backup(argv[1]);
+    owner_layout(argv[1],0);
+    owner_layout(argv[1],1);
     unsigned long long small=chain(argv[1],128,0,0),large=chain(argv[1],512,0,0);
     printf("hardlink SQL work: 128=%llu 512=%llu steps\n",small,large); fflush(stdout);
     assert(large<small*6);

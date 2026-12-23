@@ -124,6 +124,16 @@ static void point_close(struct path_point *p) {
     if (p->fd>=0) close(p->fd);
     *p=(struct path_point){.fd=-1};
 }
+/* A logical step can keep the same directory (including "." and clamped
+ * ".."). Its node still borrows the old point's pin. Move ownership when
+ * retiring that point, not while both parent and child may be needed. */
+static void point_retire(struct path_point *old,struct path_point *next) {
+    if (old->fd>=0 && next->fd<0 && next->logical && next->node.descriptor==old->fd+1) {
+        next->fd=old->fd;
+        old->fd=-1;
+    }
+    point_close(old);
+}
 static int point_native(struct path_point *p,int fd) {
     *p=(struct path_point){.fd=fd};
     if (fd<0) return fd;
@@ -335,7 +345,7 @@ static int parent(struct path_walk *w, struct md_mount_namespace *view,
     int r=point_native(&target,duplicate(fd));
     if (!r && clamped) { *next=target; target.fd=-1; }
     else if (!r) r=component(w,view,*mount,&target,"..","",0,next);
-    point_close(&target); return r;
+    point_retire(&target,next); return r;
 }
 static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anchor *origin,
         const char *path, int follow, int missing,
@@ -637,7 +647,7 @@ component_complete:
             }
             point_close(&next); break;
         }
-        point_close(&current); current=next; mount=next_mount;
+        point_retire(&current,&next); current=next; mount=next_mount;
     }
     r=walk_leave(&walk,r);
     point_close(&current);

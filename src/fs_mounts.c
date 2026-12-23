@@ -344,6 +344,17 @@ int md_view_location_path(struct md_filesystem *fs,const struct md_view_location
     }
     return error;
 }
+static int mounted_root(struct md_filesystem *fs,struct md_view_object *p,struct md_fs_location *out) {
+    if (md_view_inode(p->mount)) {
+        struct md_inode_store *store;
+        int r=md_fs_storage_get(fs,p->mount,&store);
+        if (!r && store==fs->store) r=md_inode_root_id(store,p->fd,p->inode);
+        if (r) return r;
+    }
+    out->mount=p->mount->id;
+    memcpy(out->object,p->id,sizeof(out->object));
+    return 0;
+}
 int md_fs_root_location(struct md_filesystem *fs,const struct md_fs_anchor *origin,struct md_fs_location *out) {
     *out=(struct md_fs_location){0};
     if (!origin || !origin->view) return -EXDEV;
@@ -352,7 +363,7 @@ int md_fs_root_location(struct md_filesystem *fs,const struct md_fs_anchor *orig
     int error=md_view_anchor_check(fs,origin->fd,origin);
     if (error) return error;
     if (md_view_base(fs->mounts,origin->mount) && !fs->mounts->base.source) {
-        error=md_inode_object_id(fs->store,origin->fd,out->object);
+        error=md_inode_root_id(fs->store,origin->fd,out->object);
         if (!error && !strcmp(out->object,MDI_ROOT)) out->object[0]=0;
         return error;
     }
@@ -361,8 +372,7 @@ int md_fs_root_location(struct md_filesystem *fs,const struct md_fs_anchor *orig
     struct stat st={.st_dev=origin->device,.st_ino=origin->inode,.st_mode=origin->kind};
     struct md_view_object *p=NULL;
     error=record(fs,origin->fd,origin->mount,&st,1,&p,NULL);
-    if (!error) { out->mount=p->mount->id; memcpy(out->object,p->id,sizeof(out->object)); }
-    return error;
+    return error ? error : mounted_root(fs,p,out);
 }
 static int capture_root(struct md_filesystem *fs, int fd, const struct md_fs_anchor *origin,
         struct md_fs_location *out,struct md_view_pivot_roots *roots) {
@@ -391,13 +401,12 @@ static int capture_root(struct md_filesystem *fs, int fd, const struct md_fs_anc
             if (!r) { r=md_inode_metadata(scope.store,&access); md_fs_storage_leave(&scope); }
             if (r) return r;
         } else if (syscall(SYS_faccessat2,fd,"",X_OK,AT_EMPTY_PATH|MD_AT_EACCESS)) return -errno;
-        out->mount=p->mount->id; memcpy(out->object,p->id,sizeof(out->object));
-        return 0;
+        return mounted_root(fs,p,out);
     }
     if (r!=-EXDEV) return r;
     struct md_fs_request access={.operation=MD_FS_ACCESS,.directory={fd,-1},.mode=X_OK,.flags=MD_AT_EACCESS};
     r=md_inode_metadata(fs->store,&access);
-    if (!r) r=md_inode_object_id(fs->store,fd,out->object);
+    if (!r) r=md_inode_root_id(fs->store,fd,out->object);
     if (!r && !strcmp(out->object,MDI_ROOT)) out->object[0]=0;
     if (r==-EXDEV && fs->mounts && !roots) {
         /* A caller-captured native directory is already an admitted authority.

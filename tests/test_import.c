@@ -243,6 +243,81 @@ static void preserved_ownership(void) {
     md_inode_store_close(s); close(src);
     puts("PASS preserved import: root, symlink, owner and set-ID metadata without kernel set-ID");
 }
+/* Model a root-owned subtree with a second mount of a single-link file.
+ * Only these exact source inodes are projected, never destination reads. */
+static struct stat projected[9];
+static unsigned projection;
+static int project(int r,struct stat *st) {
+    if (!r) for (unsigned j=0;j<projection;j++) {
+        if (st->st_dev!=projected[j].st_dev || st->st_ino!=projected[j].st_ino) continue;
+        if (j==1) *st=projected[0];
+        st->st_uid=st->st_gid=0;
+        break;
+    }
+    return r;
+}
+int __real_fstat(int,struct stat *);
+int __wrap_fstat(int fd,struct stat *st) {
+    return project(__real_fstat(fd,st),st);
+}
+int __real_fstatat(int,const char *,struct stat *,int);
+int __wrap_fstatat(int fd,const char *name,struct stat *st,int flags) {
+    return project(__real_fstatat(fd,name,st,flags),st);
+}
+static void preserved_subtree(void) {
+    char source_path[PATH_MAX],destination[PATH_MAX];
+    int src=source(source_path);
+    CHECK(!mkdirat(src,"root",0700) && !mkdirat(src,"root/a",0700) && !mkdirat(src,"root/b",0700));
+    CHECK(!mkdirat(src,"root/c",0700));
+    file(src,"root/a/x"); file(src,"root/b/y"); file(src,"root/c/regular"); file(src,"root/c/program");
+    CHECK(!fchmodat(src,"root/c/program",04751,0));
+    CHECK(!symlinkat("regular",src,"root/c/link"));
+    CHECK(!mkdirat(src,"root/d",0700) && !mkdirat(src,"root/d/n",0700));
+    char long_path[sizeof("root/d/n/")+NAME_MAX-2]="root/d/n/";
+    memset(long_path+strlen(long_path),'x',NAME_MAX-2);
+    file(src,long_path);
+    const char *path[]={"root/a/x","root/b/y","root/a","root/b","root/c","root/c/regular","root/c/link",
+        "root/d","root/d/n"};
+    enum { count=sizeof(path)/sizeof(path[0]) };
+    _Static_assert(count==sizeof(projected)/sizeof(projected[0]),"source projections");
+    struct timespec times[2]={{1500000000,123},{1500000001,234}};
+    for (unsigned j=0;j<count;j++) {
+        CHECK(!utimensat(src,path[j],times,AT_SYMLINK_NOFOLLOW));
+        CHECK(!fstatat(src,path[j],&projected[j],AT_SYMLINK_NOFOLLOW));
+    }
+    CHECK(projected[0].st_nlink==1);
+    struct md_inode_store *s=store(destination); CHECK(s->native_files);
+    struct md_inode_import_result result;
+    struct md_inode_import_limits bound=limits; bound.preserve_ownership=1;
+    projection=count;
+    bound.entries=11;
+    CHECK(md_inode_import_tree(s,src,&bound,&result)==-EFBIG && !names(s));
+    struct stat st; CHECK(md_inode_stat(s,-1,"root",0,&st)==-ENOENT);
+    bound.entries=12;
+    mode_t mask=umask(0077);
+    CHECK(!md_inode_import_tree(s,src,&bound,&result));
+    umask(mask); projection=0;
+    CHECK(result.entries==12 && result.aliases==1 && result.bytes==32);
+    md_inode_store_close(s);
+    CHECK(!md_inode_store_open(destination,0,&s));
+    struct stat alias;
+    CHECK(!md_inode_stat(s,-1,path[0],0,&alias) && alias.st_nlink==2);
+    for (unsigned j=0;j<count;j++) {
+        CHECK(!md_inode_stat(s,-1,path[j],AT_SYMLINK_NOFOLLOW,&st));
+        CHECK(!st.st_uid && !st.st_gid && st.st_mode==projected[j].st_mode);
+        CHECK(st.st_mtim.tv_sec==times[1].tv_sec && st.st_mtim.tv_nsec==times[1].tv_nsec);
+        if (j==1) CHECK(st.st_ino==alias.st_ino && st.st_dev==alias.st_dev);
+    }
+    imported(s,src,"root/c/program");
+    char content[8];
+    int fd=md_inode_open(s,-1,"root/c/link",O_RDONLY,0);
+    CHECK(fd>=0 && read(fd,content,8)==8 && !memcmp(content,"contents",8)); close(fd);
+    imported(s,src,long_path);
+    /* Root, both paths to the shared object and d. The n/name suffix fits. */
+    CHECK(names(s)==6);
+    md_inode_store_close(s); close(src);
+    puts("PASS preserved subtrees, mount aliases, parent times, rollback and cold reopen");
+}
 struct mutation { int fd; unsigned hits; };
 static void mutate(enum md_inode_checkpoint point,void *context) {
     struct mutation *m=context;
@@ -264,7 +339,10 @@ static void crash_at(enum md_inode_checkpoint point,void *context) {
     /* EVENT_WAIT: parent kills at exact transaction checkpoint; fixture timeout cancels a stuck test. */
     CHECK(read(c->release,&byte,1)==1); _exit(2);
 }
-static void recovery(void) {
+static void recovery(int preserve) {
+    struct md_inode_import_limits bound=limits;
+    bound.preserve_ownership=preserve;
+    unsigned expected=preserve ? 2 : 3;
     for(unsigned stage=0;stage<3;++stage) {
         char srcpath[PATH_MAX],dstpath[PATH_MAX]; int src=source(srcpath); file(src,"a");
         CHECK(mkdirat(src,"d",0700)==0); file(src,"d/b");
@@ -275,19 +353,21 @@ static void recovery(void) {
             close(notify[0]); close(release[1]); CHECK(md_inode_store_open(dstpath,0,&s)==0);
             struct crash c={(enum md_inode_checkpoint)stage,notify[1],release[0]};
             md_inode_observe(s,crash_at,&c); struct md_inode_import_result result;
-            md_inode_import_tree(s,src,&limits,&result); _exit(3);
+            md_inode_import_tree(s,src,&bound,&result); _exit(3);
         }
         close(notify[1]); close(release[0]); char byte;
         /* EVENT_WAIT: import checkpoint, then child death; outer deadline detects a stuck fixture. */
         CHECK(read(notify[0],&byte,1)==1 && byte=='x'); CHECK(kill(pid,SIGKILL)==0); int status;
         CHECK(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
         close(notify[0]); close(release[1]); CHECK(md_inode_store_open(dstpath,0,&s)==0);
-        CHECK(names(s)==(stage==MD_NAMESPACE_COMMITTED?3U:0U));
-        if(stage==MD_NAMESPACE_COMMITTED) imported(s,src,"d/b");
-        else {
+        CHECK(names(s)==(stage==MD_NAMESPACE_COMMITTED?expected:0U));
+        if(stage!=MD_NAMESPACE_COMMITTED) {
+            struct stat st;
+            CHECK(md_inode_stat(s,-1,"a",0,&st)==-ENOENT && md_inode_stat(s,-1,"d/b",0,&st)==-ENOENT);
             struct md_inode_import_result result;
-            CHECK(md_inode_import_tree(s,src,&limits,&result)==0 && names(s)==3);
+            CHECK(md_inode_import_tree(s,src,&bound,&result)==0 && names(s)==expected);
         }
+        imported(s,src,"a"); imported(s,src,"d/b");
         md_inode_store_close(s); close(src);
     }
     puts("PASS import: three deterministic SIGKILL boundaries, all-or-empty recovery and inspected retry");
@@ -296,7 +376,7 @@ int main(int argc,char **argv) {
     CHECK((argc==2 || argc==4) && argv[1][0]=='/' && strlen(argv[1])<sizeof(root)); strcpy(root,argv[1]);
     if(argc==4) complete_tree(argv[2],argv[3]);
     CHECK(mkdir(root,0700)==0);
-    semantics(); fifo_import(); failures(); preserved_ownership(); changing_source(); recovery();
-    path_boundary(); regular_batch(); preserved_acls();
+    semantics(); fifo_import(); failures(); preserved_ownership(); changing_source(); recovery(0); recovery(1);
+    path_boundary(); regular_batch(); preserved_acls(); preserved_subtree();
     puts("PASS offline import fixture (not execution from the imported namespace)"); return 0;
 }

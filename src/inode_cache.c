@@ -1,4 +1,5 @@
 #include "inode_internal.h"
+#include "inode_publication.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,7 @@ struct mdi_cache_entry {
     char id[33], name[NAME_MAX+1], scope[33];
     union {
         struct mdi_node node;
+        struct mdi_directory_route route;
         struct mdi_path_name name;
         struct { char object[33]; uint64_t id; } dentry;
     } value;
@@ -217,6 +219,7 @@ static struct mdi_cache_entry *put(struct md_inode_store *s, const struct mdi_ca
         depends(s->read_cache,entry,MDI_DEP_OBJECT,key->id,strlen(key->id),NULL,0);
     if (key->query==MDI_FD) {
         uint64_t physical[]={key->device,key->inode};
+        if (result) entry->value.route.generation=0;
         depends(s->read_cache,entry,MDI_DEP_BACKING,physical,sizeof(physical),NULL,0);
     } else if (key->query==MDI_LOOKUP || key->query==MDI_DENTRY_CAPTURE)
         depends(s->read_cache,entry,MDI_DEP_ENTRY,entry->id,strlen(entry->id),entry->name,strlen(entry->name));
@@ -225,6 +228,31 @@ static struct mdi_cache_entry *put(struct md_inode_store *s, const struct mdi_ca
         depends(s->read_cache,entry,MDI_DEP_PATH,entry->id,strlen(entry->id),NULL,0);
     s->read_cache->recent[key->query]=(unsigned)(entry-s->read_cache->entries)+1;
     return entry;
+}
+/* A negative catalogue lookup has room for a proven native directory
+ * route. It is still a miss to SQL callers. Reuse only after a fresh
+ * fstat of an attached directory in this scope, never by FD number. */
+const struct mdi_directory_route *mdi_cache_route_get(struct md_inode_store *s,const struct stat *st) {
+    if (!s->locked || s->cache_checked!=1) return NULL;
+    unsigned recent=s->read_cache->recent[MDI_FD];
+    if (!recent) return NULL;
+    struct mdi_cache_entry *entry=&s->read_cache->entries[recent-1];
+    const struct mdi_cache_key key={.query=MDI_FD,.device=st->st_dev,.inode=st->st_ino};
+    if (entry->result!=-ENOENT || !matches_key(entry,s,&key)) return NULL;
+    const struct mdi_directory_route *route=&entry->value.route;
+    return route->generation && route->generation==mdi_directory_generation(s) ? route : NULL;
+}
+void mdi_cache_route_put(struct md_inode_store *s,const struct mdi_node *node,const struct mdi_node *anchor) {
+    unsigned generation=mdi_directory_generation(s);
+    if (!generation || strcmp(node->scope,s->lifetime->scope)) return;
+    const struct mdi_cache_key key={.query=MDI_FD,.device=node->device,.inode=node->inode};
+    struct mdi_cache_entry *entry=put(s,&key,-ENOENT);
+    if (!entry) return;
+    depends(s->read_cache,entry,MDI_DEP_OBJECT,anchor->id,32,NULL,0);
+    struct mdi_directory_route *route=&entry->value.route;
+    route->generation=generation;
+    strcpy(route->backing,node->backing);
+    strcpy(route->parent,node->parent);
 }
 int mdi_cache_get(struct md_inode_store *s, const struct mdi_cache_key *key,
         struct mdi_node *node, int *result) {

@@ -30,7 +30,12 @@ int mdi_fd_identity(struct md_inode_store *s, int fd, struct mdi_node *node, str
             if (s->statistics) ++s->statistics->directory_pin_hits;
             return r ? r : node->kind==S_IFDIR ? 0 : -EIO;
         }
-        break;
+        /* The pin has ruled out a catalogue entry. Only the native
+         * attributes are missing; do not query that identity again. */
+        if (fstat(fd,physical)) return -errno;
+        if (!S_ISDIR(physical->st_mode) || physical->st_dev!=pins->entries[i].device
+                || physical->st_ino!=pins->entries[i].inode) return -EIO;
+        return mdi_leaf_descriptor(s,fd,physical,node);
     }
     if (fstat(fd,physical)) return -errno;
     int r=mdi_descriptor_node(s,physical,node);
@@ -77,7 +82,7 @@ int mdi_fstat_observed(struct md_inode_store *s,int fd,struct mdi_node *node,str
         /* The retained pin proves membership, not metadata. A catalogue entry
          * above takes precedence after hardlink/OCI/COW promotion. */
         unsigned acl=0;
-        r=mdi_native_project(fd,st,&acl);
+        r=mdi_native_project(s->file_owner,fd,st,&acl);
         if (!r) *node=(struct mdi_node){.native=1,.descriptor=fd+1,.kind=S_IFREG,
             .device=st->st_dev,.inode=st->st_ino,.logical_device=s->volume,.logical_inode=st->st_ino,
             .links=st->st_nlink,.attached=!!st->st_nlink,.mode=st->st_mode&07777,.uid=st->st_uid,.gid=st->st_gid,
@@ -103,7 +108,7 @@ int mdi_observe_regular_stat(struct md_inode_store *s,struct stat *st,const char
         if (node.kind!=S_IFREG) r=-EXDEV;
         else mdi_stat_project(&node,&projected);
     } else if (r==-EXDEV && native_birth && st->st_nlink<=1 && st->st_dev==s->lifetime->device) {
-        r=mdi_native_project_proc(proc_path,&projected);
+        r=mdi_native_project_proc(s->file_owner,proc_path,&projected);
         if (!r) projected.st_dev=s->volume;
     }
     r=mdi_finish(s,r);
@@ -112,8 +117,13 @@ int mdi_observe_regular_stat(struct md_inode_store *s,struct stat *st,const char
 }
 
 static void project_metadata(const struct mdi_node *node,struct stat *st) {
+    nlink_t native_children=node->kind==S_IFDIR && !node->native && node->attached &&
+        !node->source && node->mode>=0 && st->st_nlink>2 ? st->st_nlink-2 : 0;
     if (node->mode >= 0) { st->st_mode = node->kind | node->mode; st->st_uid = node->uid; st->st_gid = node->gid; }
-    st->st_nlink = node->links; st->st_ino = node->logical_inode; st->st_dev = node->logical_device;
+    /* A directory route can outlive a mkdir beneath it. Its physical link
+     * count, unlike the identity of the route, is not a reusable fact. */
+    if (!node->native) st->st_nlink=node->links+native_children;
+    st->st_ino = node->logical_inode; st->st_dev = node->logical_device;
 }
 void mdi_stat_project(const struct mdi_node *node,struct stat *st) {
     project_kind(node,st);
@@ -125,14 +135,22 @@ int mdi_stat(struct md_inode_store *s, const struct mdi_node *node, struct stat 
     return r;
 }
 
-int md_inode_object_id(struct md_inode_store *s, int fd, char out[33]) {
+static int object_id(struct md_inode_store *s, int fd, char out[33],int root) {
     if (!out) return -EFAULT;
     int r = mdi_begin(s, 0);
     if (r) return r;
     struct mdi_node node;
     r = mdi_fd(s, fd, &node);
+    if (!r && root && node.kind!=S_IFDIR) r=-ENOTDIR;
+    if (!r && root && node.native) r=mdi_leaf_promote(s,&node);
     if (!r) memcpy(out, node.id, sizeof(node.id));
     return mdi_finish(s, r);
+}
+int md_inode_object_id(struct md_inode_store *s,int fd,char out[33]) {
+    return object_id(s,fd,out,0);
+}
+int md_inode_root_id(struct md_inode_store *s,int fd,char out[33]) {
+    return object_id(s,fd,out,1);
 }
 static int stat_location(struct md_inode_store *s,const struct mdi_node *node) {
     struct mdi_stat_location *p=s->stat_location;

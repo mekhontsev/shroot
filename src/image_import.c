@@ -43,7 +43,7 @@ static int import_layout(int layout,int blobs,struct md_image_publish *publish,c
         struct md_image_pool shared = {.root=-1, .objects=-1};
         if (!r && pool) r = md_image_pool_open(pool, diff, fd, &shared);
         if (!r) r = pool ? md_image_layer_shared(store, fd, shared.objects, &bytes, &entries)
-            : snapshot ? md_image_backup_tree(store, fd, &bytes, &entries) : md_image_layer(store, fd, &bytes, &entries);
+            : snapshot ? md_image_backup_tree(store, fd, &bytes, &entries, writable) : md_image_layer(store, fd, &bytes, &entries);
         md_image_pool_close(&shared);
         if (fd >= 0) close(fd);
         md_image_descriptor_free(&d);

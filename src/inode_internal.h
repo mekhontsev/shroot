@@ -4,6 +4,7 @@
 #include "inode_xattr.h"
 #include "fd_identity.h"
 #include "hex_id.h"
+#include <errno.h>
 #include <limits.h>
 #include <sqlite3.h>
 #include "guest_identity.h"
@@ -108,7 +109,9 @@ struct md_inode_store {
     sqlite3 *db;
     int objects, watch_presence, locked, recording, readonly, reflink_unavailable;
     int mount_readonly, super_readonly, super_checked, nodev;
-    int native_files;
+    int native_files,exclusive;
+    /* Immutable encodings selected before any native object is published. */
+    uint64_t tree_owner,file_owner;
     int tmpfile_parent_collected;
     sqlite3_int64 super_version;
     struct md_inode_lifetime *lifetime;
@@ -122,6 +125,7 @@ struct md_inode_store {
     struct mdi_mount_boundary *mount_boundary;
     struct mdi_stat_location *stat_location;
     const struct mdi_directory_pins *directory_pins;
+    struct mdi_removed_parent *removed_parents;
     struct md_inode_watches *watches;
     int path_pin_events; /* zero unknown, negative silent, positive observable */
     unsigned pin_observers;
@@ -166,6 +170,11 @@ static inline void mdi_directory_checks_reset(struct md_inode_store *s) {
 static inline int mdi_readonly(const struct md_inode_store *s) {
     return s->readonly || s->mount_readonly || s->super_readonly;
 }
+/* The gate admits a mutation, even when it needs no catalogue transaction. */
+static inline int mdi_mutation(const struct md_inode_store *s) {
+    if (mdi_readonly(s)) return -EROFS;
+    return s->write_transaction || (s->locked && s->read_depth==1) ? 0 : -EDEADLK;
+}
 int mdi_super_refresh(struct md_inode_store *, sqlite3_int64 version);
 static inline const char *mdi_root(const struct md_inode_store *s) {
     return s->root_id ? s->root_id : s->lifetime->scope;
@@ -189,7 +198,7 @@ struct mdi_node {
     int mode;
     uint32_t uid, gid;
     unsigned acl_mask;
-    /* Native leaves are never cached. A positive descriptor borrows fd+1 only
+    /* No cached native route owns a descriptor. A positive descriptor borrows fd+1 only
      * for the enclosing operation, including after unlink or pathname reuse. */
     int native, descriptor;
 };
@@ -223,6 +232,12 @@ int mdi_cache_dentry_get(struct md_inode_store *, const struct mdi_location *, u
 void mdi_cache_dentry_put(struct md_inode_store *, const struct mdi_location *, uint64_t);
 /* A NULL node stores/reads only the query's result, e.g. catalogue emptiness. */
 int mdi_cache_get(struct md_inode_store *, const struct mdi_cache_key *, struct mdi_node *, int *result);
+struct mdi_directory_route {
+    unsigned generation;
+    char backing[NAME_MAX+34],parent[33];
+};
+const struct mdi_directory_route *mdi_cache_route_get(struct md_inode_store *,const struct stat *);
+void mdi_cache_route_put(struct md_inode_store *,const struct mdi_node *,const struct mdi_node *anchor);
 void mdi_cache_put(struct md_inode_store *, const struct mdi_cache_key *, const struct mdi_node *, int result);
 void mdi_cache_invalidate(struct md_inode_store *);
 void mdi_cache_rolled_back(struct md_inode_store *);
@@ -233,8 +248,8 @@ struct mdi_dependency mdi_cache_dependency(struct md_inode_store *,enum mdi_depe
     const void *,size_t,const void *,size_t);
 int mdi_cache_dependencies_current(const struct md_inode_store *,const struct mdi_dependency *,unsigned);
 enum { MDI_PATH_PREFIX_DEPTH=32 };
-/* Only directory prefixes are remembered, never terminal entries, native
- * attributes or authority. Symlinks and constrained walks keep their walker. */
+/* Only directory prefixes are remembered, never terminal entries or authority.
+ * Native suffixes also depend on the shared directory generation. */
 struct mdi_path_prefix { unsigned count; struct mdi_node nodes[MDI_PATH_PREFIX_DEPTH]; };
 struct md_path_cursor;
 int mdi_path_prefix_start(struct md_inode_store *,struct md_path_cursor *,struct mdi_node *,struct mdi_path_prefix *);
@@ -242,8 +257,8 @@ void mdi_path_prefix_put(struct md_inode_store *,const char *,size_t,const struc
 void mdi_path_cache_destroy(struct md_inode_store *);
 void mdi_directory_batch_destroy(struct md_inode_store *);
 int mdi_landlock(struct md_inode_store *,const struct mdi_node *,const struct mdi_node *,uint64_t);
-int mdi_landlock_matches(struct md_inode_store *,const struct mdi_node *,const struct mdi_node *,
-    const char *root,const struct md_landlock_key *);
+int mdi_landlock_collect(struct md_inode_store *,const struct mdi_node *,const char *root,
+    const struct md_landlock_policy *,uint64_t *grants);
 int mdi_landlock_object(struct md_inode_store *,const struct mdi_node *,uint64_t);
 /* ENTRY retains the final directory entry (unlink/rename/create). NOFOLLOW
  * retains a final symlink except when a trailing slash requires traversal. */
@@ -254,6 +269,7 @@ int mdi_sql(struct md_inode_store *, const char *);
 /* Publication durability follows the destination lifetime. Transient mounts
  * retain transaction rollback, but have no power-loss persistence contract. */
 int mdi_sync(struct md_inode_store *, int fd);
+int mdi_sync_mtime(struct md_inode_store *,int fd,struct timespec mtime);
 /* The caller holds the store gate, outside a SQLite transaction. */
 int mdi_checkpoint(struct md_inode_store *);
 /* Unpublished construction in one writer transaction. Only the objects
@@ -272,6 +288,7 @@ int mdi_runtime_begin(struct md_inode_store *);
 /* Promote the sole read snapshot under its already-held exclusive store gate.
  * Never releases the gate, re-resolves the pathname, or replays an operation. */
 int mdi_write(struct md_inode_store *);
+int mdi_backing_write(struct md_inode_store *,const struct mdi_node *);
 int mdi_prepare(struct md_inode_store *, const char *, sqlite3_stmt **);
 int mdi_query_acquire(struct md_inode_store *, enum mdi_query, sqlite3_stmt **);
 int mdi_query_release(sqlite3_stmt *, int result);
@@ -314,6 +331,7 @@ int mdi_fstat(struct md_inode_store *, int, struct mdi_node *, struct stat *);
 int mdi_fstat_origin(struct md_inode_store *, int, struct mdi_node *, struct stat *, int native_leaf);
 /* Projects the physical stat of this held FD sampled in the same store read scope. */
 int mdi_fstat_observed(struct md_inode_store *,int fd,struct mdi_node *,struct stat *,int native_leaf);
+/* Directory selected in the current gate, including a validated prefix. */
 int mdi_access(struct md_inode_store *, const struct mdi_node *, int);
 /* Optional projected attributes belong to this node in this operation only. */
 int mdi_permission(struct md_inode_store *,const struct mdi_node *,int mode,int real,const struct stat *observed);
@@ -321,7 +339,7 @@ int mdi_access_probe(struct md_inode_store *,const struct mdi_node *,const struc
     const struct stat *observed,int mount_readonly);
 int mdi_permission_as(struct md_inode_store *, const struct mdi_node *, int, const struct md_identity *);
 int mdi_open_permission(struct md_inode_store *, const struct mdi_node *, int flags, const struct stat *observed);
-int mdi_sticky(struct md_inode_store *, const struct mdi_location *);
+int mdi_may_remove(struct md_inode_store *,const struct mdi_location *,int directory);
 int mdi_sticky_as(struct md_inode_store *, const struct mdi_location *, const struct md_identity *);
 int mdi_metadata(struct md_inode_store *, const struct mdi_node *, uint32_t, uint32_t, mode_t);
 int mdi_copy_metadata(struct md_inode_store *,const struct mdi_node *to,const struct mdi_node *from,const struct stat *);
@@ -363,8 +381,19 @@ int mdi_add_name(struct md_inode_store *, const char *parent, const char *name, 
 int mdi_delete_name(struct md_inode_store *, const char *parent, const char *name);
 int mdi_reparent(struct md_inode_store *, const struct mdi_node *, const char *parent);
 int mdi_empty(struct md_inode_store *, const struct mdi_node *);
+struct mdi_birth_attributes {
+    uint32_t uid,gid;
+    mode_t mode;
+    int inherit;
+};
+int mdi_birth_attributes(struct md_inode_store *,const struct mdi_node *parent,
+        mode_t kind,mode_t requested,struct mdi_birth_attributes *);
 int mdi_allocate(struct md_inode_store *, mode_t kind, mode_t mode, int flags, const char *target,
         const char *parent, struct mdi_node *, int *fd);
+/* First catalogue mutation after walking a guest name. Admit its parent
+ * before allocating a body or changing rows in the caller's transaction. */
+int mdi_allocate_child(struct md_inode_store *,struct mdi_node *parent,mode_t kind,
+        mode_t mode,int flags,const char *target,struct mdi_node *,int *fd);
 /* Build an unpublished regular file. The writer borrows the FD; allocation
  * owns synchronization, registration and close, including failed writes. */
 typedef int (*mdi_fill)(int fd, const void *context);
@@ -374,9 +403,10 @@ int mdi_allocate_root(struct md_inode_store *, struct mdi_node *);
 int mdi_commit(struct md_inode_store *, int);
 /* Publication ownership follows the SQL commit, even if event/sync retirement fails. */
 int mdi_commit_owned(struct md_inode_store *,int,int *committed);
-int mdi_register_object(struct md_inode_store *,const char *,mode_t,int,uint32_t,uint32_t,
-        const struct stat *,const char *,struct mdi_node *);
+int mdi_register_object(struct md_inode_store *,const char *id,mode_t,int,uint32_t,uint32_t,
+        const struct stat *,const char *parent,const char *scope,struct mdi_node *);
 int mdi_random_id(char [33]);
+int mdi_store_properties(struct md_inode_store *);
 /* Called within the namespace write transaction, before exposing any writable
  * descriptor. Native data IO remains outside the namespace after this point. */
 int mdi_copy_up(struct md_inode_store *, struct mdi_node *);
@@ -423,5 +453,6 @@ int mdi_event(struct md_inode_store *, const char *parent, const struct mdi_node
         const char *name, unsigned mask, unsigned *cookie);
 int mdi_removed_event(struct md_inode_store *, const struct mdi_location *, int parent_event);
 int mdi_watch_marker(struct md_inode_store *,const char *);
+int mdi_watch_present(struct md_inode_store *);
 int mdi_events_committed(struct md_inode_store *);
 #endif

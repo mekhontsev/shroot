@@ -3,12 +3,13 @@
 #include "inode_internal.h"
 #include "inode_overlay.h"
 #include "inode_leaf.h"
+#include "inode_native.h"
+#include "inode_publication.h"
 #include "host_open.h"
 #include "open_request.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
-#include <stdio.h>
 #include <sys/inotify.h>
 #include <string.h>
 #include <unistd.h>
@@ -49,20 +50,23 @@ static int create_node(struct md_inode_store *s, int dirfd, const char *path,
     if (!r && loc.trailing && kind == S_IFREG) r = -EISDIR;
     if (!r && loc.exists) r = -EEXIST;
     if (!r && loc.trailing && kind != S_IFDIR) r = -ENOENT;
-    if (!r && mdi_readonly(s)) r=-EROFS;
+    if (!r) r=mdi_mutation(s);
     if (!r) r = mdi_parent_writable(s, &loc.parent);
     if (!r && (kind==S_IFCHR || kind==S_IFBLK) && s->identity
             && !md_identity_capable(s->identity,CAP_MKNOD)) r=-EPERM;
     if (!r) r=mdi_landlock(s,&loc.parent,NULL,md_landlock_make_access(kind));
+    if (!r) r=mdi_leaf_anchor_birth(s,&loc);
     if (!r && kind==S_IFREG) {
         int result=mdi_leaf_mknod(s,&loc,mode);
         if (result!=-EOPNOTSUPP) return mdi_finish(s,result);
     }
-    if (!r) r=mdi_write(s);
+    if (!r) {
+        int result=mdi_leaf_create_entry(s,&loc,kind,mode,target);
+        if (result!=-EOPNOTSUPP) return mdi_finish(s,result);
+    }
     struct mdi_node node;
     int fd=-1;
-    if (!r) r = mdi_allocate(s, kind, mode, O_PATH, target,
-        loc.parent.id, &node, pin ? &fd : NULL);
+    if (!r) r=mdi_allocate_child(s,&loc.parent,kind,mode,O_PATH,target,&node,pin ? &fd : NULL);
     if (!r && (kind==S_IFCHR || kind==S_IFBLK)) r=mdi_device_number(s,&node,device);
     if (!r) r = mdi_add_name(s, loc.parent.id, loc.name, node.id);
     if (!r) r = mdi_event(s, loc.parent.id, &node, loc.name, IN_CREATE, NULL);
@@ -116,9 +120,9 @@ ssize_t mdi_readlink(struct md_inode_store *s,const struct mdi_node *node,char *
     if (!out) return -EFAULT;
     if (!size) return -EINVAL;
     if (node->kind!=S_IFLNK) return empty ? -ENOENT : -EINVAL;
-    int directory=mdi_backing_directory(s,node);
+    int directory=node->descriptor ? node->descriptor-1 : mdi_backing_directory(s,node);
     if (directory<0) return directory;
-    ssize_t n=readlinkat(directory,node->backing,out,size);
+    ssize_t n=readlinkat(directory,node->descriptor ? "" : node->backing,out,size);
     return n<0 ? -errno : n;
 }
 ssize_t md_inode_readlink(struct md_inode_store *s, int dirfd, const char *path, char *out, size_t size) {
@@ -138,7 +142,7 @@ ssize_t md_inode_readlink(struct md_inode_store *s, int dirfd, const char *path,
 static int open_resolved(struct md_inode_store *, int, const char *, int, mode_t, uint64_t,
         struct md_image_identity *, struct md_open_completion *, enum md_inode_open_plan,struct md_inode_birth **);
 static int birth_permission(struct md_inode_store *s,const struct mdi_location *loc,int flags) {
-    int r=loc->trailing ? -EISDIR : mdi_readonly(s) ? -EROFS : 0;
+    int r=loc->trailing ? -EISDIR : mdi_mutation(s);
     if (!r) r=mdi_parent_writable(s,&loc->parent);
     if (!r) r=mdi_landlock(s,&loc->parent,NULL,MD_LL_MAKE_REG|md_landlock_open_access(flags,S_IFREG));
     return r;
@@ -203,6 +207,7 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     if (!r && !loc.exists) {
         if (native_plan && !birth) return mdi_finish(s,MD_OPEN_PLAN_DECLINED);
         r=birth_permission(s,&loc,flags);
+        if (!r) r=mdi_leaf_anchor_birth(s,&loc);
         if (native_plan) {
             if (!r) {
                 r=mdi_leaf_prepare_birth(s,&loc.parent,loc.name,flags,mode,birth,&pin);
@@ -228,8 +233,7 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
             }
             fd=-1;
         }
-        if (!r) r=mdi_write(s);
-        if (!r) r = mdi_allocate(s, S_IFREG, mode, flags, NULL, loc.parent.id, &loc.node, &fd);
+        if (!r) r=mdi_allocate_child(s,&loc.parent,S_IFREG,mode,flags,NULL,&loc.node,&fd);
         if (!r) r = mdi_add_name(s, loc.parent.id, loc.name, loc.node.id);
         if (!r) r = mdi_dentry_capture(s,&loc,&completion->dentry);
         if (!r) r = mdi_event(s, loc.parent.id, &loc.node, loc.name, IN_CREATE, NULL);
@@ -255,8 +259,11 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     if (!r && native_plan && !md_open_native_kind(flags,loc.node.kind)) r=MD_OPEN_PLAN_DECLINED;
     int copy_up=!r && !device && (flags&(O_WRONLY|O_RDWR|O_TRUNC))
         && (loc.node.shared || (s->overlay && !loc.node.native));
-    if (!r && s->read_depth>1 && (copy_up || image || (loc.node.kind==S_IFIFO && !(flags&O_PATH)))) {
-        /* FIFO channel custody, image promotion and COW may write metadata.
+    /* A symlink cannot carry user xattrs after unlink. Only an O_PATH
+     * reference to the link itself needs identity beyond its native name. */
+    int publish=image || (!r && loc.node.native && loc.node.kind==S_IFLNK && !s->readonly);
+    if (!r && s->read_depth>1 && (copy_up || publish || (loc.node.kind==S_IFIFO && !(flags&O_PATH)))) {
+        /* FIFO channel custody, promotion and COW may write metadata.
          * Leave the enclosing read scope before any such effect or retry. */
         if (fd>=0) close(fd);
         completion->kind=MD_OPEN_NEEDS_WRITE;
@@ -284,7 +291,7 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     /* Verify the selected pin, not a second name lookup. A direct
      * O_NOFOLLOW data open still needs validation before any effect. */
     if (!r && !pin_first) r=mdi_backing_stat(s,&loc.node,&st);
-    if (!r && image) r=mdi_leaf_promote(s,&loc.node);
+    if (!r && publish) r=mdi_leaf_promote(s,&loc.node);
     if (!r && fd<0) {
         fd=pin_first ? mdi_backing_pin(s,&loc.node,&st)
             : mdi_backing_open(s,&loc.node,flags & ~(O_CREAT | O_EXCL));
@@ -342,6 +349,7 @@ int md_inode_link(struct md_inode_store *s, int sourcefd, const char *source,
     if (!r && s->landlock && strcmp(a.parent.id,b.parent.id)) r=-EXDEV;
     if (!r) r=mdi_landlock(s,&b.parent,NULL,md_landlock_make_access(a.node.kind));
     if (!r) r=mdi_leaf_promote(s,&a.node);
+    if (!r && b.parent.native) r=mdi_leaf_promote(s,&b.parent);
     if (!r) r = mdi_add_name(s, b.parent.id, b.name, a.node.id);
     if (!r) r = mdi_event(s, b.parent.id, &a.node, b.name, IN_CREATE, NULL);
     if (!r) r = mdi_event(s, NULL, &a.node, NULL, IN_ATTRIB, NULL);
@@ -351,7 +359,7 @@ int md_inode_unlink(struct md_inode_store *s, int dirfd, const char *path, int f
     if (flags & ~AT_REMOVEDIR) return -EINVAL;
     int r = mdi_begin(s, 0);
     if (r) return r;
-    if (mdi_readonly(s)) return mdi_finish(s,-EROFS);
+    if ((r=mdi_mutation(s))) return mdi_finish(s,r);
     struct mdi_location loc;
     r = mdi_walk(s, dirfd, path, MDI_ENTRY, 0, &loc);
     if (!r && loc.special) {
@@ -360,20 +368,22 @@ int md_inode_unlink(struct md_inode_store *s, int dirfd, const char *path, int f
         else r = *loc.name ? -ENOTEMPTY : -EBUSY;
     }
     if (!r && loc.trailing && loc.node.kind != S_IFDIR) r = -ENOTDIR;
-    if (!r && (flags & AT_REMOVEDIR) && loc.node.kind != S_IFDIR) r = -ENOTDIR;
-    if (!r && !(flags & AT_REMOVEDIR) && loc.node.kind == S_IFDIR) r = -EISDIR;
-    if (!r && (flags & AT_REMOVEDIR)) {
+    if (!r && loc.trailing && !(flags&AT_REMOVEDIR)) r=-EISDIR;
+    if (!r) r=mdi_may_remove(s,&loc,flags&AT_REMOVEDIR);
+    if (!r) r=mdi_landlock(s,&loc.parent,NULL,loc.node.kind==S_IFDIR ? MD_LL_REMOVE_DIR : MD_LL_REMOVE_FILE);
+    /* A native directory cannot have catalogue children. Let rmdir check
+     * physical emptiness atomically without a private open or listing. */
+    if (!r && (flags & AT_REMOVEDIR) && !loc.node.native) {
         int empty = mdi_empty(s, &loc.node);
         if (empty != 1) r = empty < 0 ? empty : -ENOTEMPTY;
     }
-    if (!r) r = mdi_parent_writable(s, &loc.parent);
-    if (!r) r = mdi_sticky(s, &loc);
-    if (!r) r=mdi_landlock(s,&loc.parent,NULL,loc.node.kind==S_IFDIR ? MD_LL_REMOVE_DIR : MD_LL_REMOVE_FILE);
     if (!r) r=mdi_super_preserve_writer(s,&loc.node);
     if (!r && loc.node.native) {
         int directory=loc.parent_descriptor-1;
+        if (loc.node.kind==S_IFDIR) mdi_directory_changing(s);
+        mdi_membership_changing(s,loc.parent.inode);
         r=unlinkat(directory<0 ? s->objects : directory,
-            directory<0 ? loc.node.backing : loc.name,0) ? -errno : 0;
+            directory<0 ? loc.node.backing : loc.name,flags) ? -errno : 0;
         return mdi_finish(s,r);
     }
     if (!r) r=mdi_write(s);
@@ -386,7 +396,7 @@ int md_inode_rename(struct md_inode_store *s, int sourcefd, const char *source,
     if (flags != 0 && flags != RENAME_NOREPLACE && flags != RENAME_EXCHANGE) return -EINVAL;
     int r = mdi_begin(s, 0);
     if (r) return r;
-    if (mdi_readonly(s)) return mdi_finish(s,-EROFS);
+    if ((r=mdi_mutation(s))) return mdi_finish(s,r);
     struct mdi_location a, b;
     r = mdi_walk(s, sourcefd, source, MDI_ENTRY, 0, &a);
     if (!r) {
@@ -399,52 +409,62 @@ int md_inode_rename(struct md_inode_store *s, int sourcefd, const char *source,
     if (!r && b.trailing && b.exists && b.node.kind != S_IFDIR) r = -ENOTDIR;
     if (!r && flags == RENAME_NOREPLACE && b.exists) r = -EEXIST;
     if (!r && flags == RENAME_EXCHANGE && !b.exists) r = -ENOENT;
-    if (!r && s->landlock && strcmp(a.parent.id,b.parent.id)) r=-EXDEV;
+    int same_parent=!r && !strcmp(a.parent.id,b.parent.id);
+    if (!r && !same_parent && a.node.kind==S_IFDIR) {
+        int cycle=mdi_contains_node(s,&a.node,&b.parent);
+        if (cycle) r=cycle<0 ? cycle : -EINVAL;
+    }
+    if (!r && !same_parent && b.exists && b.node.kind==S_IFDIR) {
+        int cycle=mdi_contains_node(s,&b.node,&a.parent);
+        if (cycle) r=cycle<0 ? cycle : flags==RENAME_EXCHANGE ? -EINVAL : -ENOTEMPTY;
+    }
+    if (!r && s->landlock && !same_parent) r=-EXDEV;
     if (!r) r=mdi_landlock(s,&a.parent,NULL,(a.node.kind==S_IFDIR ? MD_LL_REMOVE_DIR : MD_LL_REMOVE_FILE)
         | md_landlock_make_access(a.node.kind)
         | (b.exists ? (b.node.kind==S_IFDIR ? MD_LL_REMOVE_DIR : MD_LL_REMOVE_FILE) : 0)
         | (flags==RENAME_EXCHANGE ? md_landlock_make_access(b.node.kind) : 0));
     /* Kernel rename between two names of the same inode preserves both names. */
     if (!r && b.exists && !strcmp(a.node.id, b.node.id)) return mdi_finish(s, 0);
+    if (!r) r=mdi_may_remove(s,&a,a.node.kind==S_IFDIR);
+    if (!r && b.exists)
+        r=mdi_may_remove(s,&b,(flags==RENAME_EXCHANGE ? b.node.kind : a.node.kind)==S_IFDIR);
+    if (!r && !b.exists && !same_parent) r=mdi_parent_writable(s,&b.parent);
     if (!r && s->overlay) r=mdi_overlay_rename_directory(s,&a.node);
     if (!r && s->overlay && flags==RENAME_EXCHANGE) r=mdi_overlay_rename_directory(s,&b.node);
-    if (!r && b.exists && flags != RENAME_EXCHANGE) {
-        if (a.node.kind == S_IFDIR && b.node.kind != S_IFDIR) r = -ENOTDIR;
-        if (a.node.kind != S_IFDIR && b.node.kind == S_IFDIR) r = -EISDIR;
-        if (!r && b.node.kind == S_IFDIR) {
-            int empty = mdi_empty(s, &b.node);
-            if (empty != 1) r = empty < 0 ? empty : -ENOTEMPTY;
-        }
-    }
-    if (!r && a.node.kind == S_IFDIR) {
-        int cycle = mdi_ancestor(s, a.node.id, b.parent.id);
-        if (cycle) r = cycle < 0 ? cycle : -EINVAL;
-    }
-    if (!r && flags == RENAME_EXCHANGE && b.node.kind == S_IFDIR) {
-        int cycle = mdi_ancestor(s, b.node.id, a.parent.id);
-        if (cycle) r = cycle < 0 ? cycle : -EINVAL;
-    }
-    if (!r) r = mdi_parent_writable(s, &a.parent);
-    if (!r) r = mdi_parent_writable(s, &b.parent);
-    if (!r) r = mdi_sticky(s, &a);
-    if (!r && b.exists) r = mdi_sticky(s, &b);
     if (!r && b.exists && flags!=RENAME_EXCHANGE) r=mdi_super_preserve_writer(s,&b.node);
     int native_name=!r && a.node.native ? mdi_overlay_native_name(s,&b.parent,b.name) : -EOPNOTSUPP;
     if (!r && native_name && native_name!=-EOPNOTSUPP) r=native_name;
-    if (!r && a.node.native && !native_name && b.parent.mode>=0 && !b.parent.source
+    size_t dst=0;
+    int relocate=0;
+    if (!r && a.node.native) {
+        dst=strlen(b.parent.backing)+1+strlen(b.name);
+        size_t src=strlen(a.node.backing);
+        relocate=dst>=sizeof(a.node.backing) || (a.node.kind==S_IFDIR && dst>src)
+            || (flags==RENAME_EXCHANGE && b.node.kind==S_IFDIR && src>dst);
+    }
+    if (!r && !relocate && a.node.native && !native_name && b.parent.mode>=0 && !b.parent.source
             && b.parent.attached && (!b.exists || b.node.native)) {
         char target[NAME_MAX+34];
-        int n=snprintf(target,sizeof(target),"%s/%s",b.parent.backing,b.name);
-        if (n<0 || (size_t)n>=sizeof(target)) r=-ENAMETOOLONG;
-        else {
+        r=mdi_native_child(target,sizeof(target),b.parent.backing,b.name);
+        if (!r) {
             int from=a.parent_descriptor-1,to=b.parent_descriptor-1;
+            if (a.node.kind==S_IFDIR || (b.exists && b.node.kind==S_IFDIR))
+                mdi_directory_changing(s);
+            mdi_membership_changing(s,a.parent.inode);
+            if (a.parent.inode!=b.parent.inode) mdi_membership_changing(s,b.parent.inode);
             r=(int)md_host_rename(from<0 ? s->objects : from,from<0 ? a.node.backing : a.name,
                     to<0 ? s->objects : to,to<0 ? target : b.name,flags);
         }
         return mdi_finish(s,r);
     }
-    if (!r) r=mdi_leaf_promote(s,&a.node);
     if (!r && b.exists) r=mdi_leaf_promote(s,&b.node);
+    if (!r && b.exists && flags!=RENAME_EXCHANGE && b.node.kind==S_IFDIR) {
+        int empty=mdi_empty(s,&b.node);
+        if (empty!=1) r=empty<0 ? empty : -ENOTEMPTY;
+    }
+    if (!r) r=mdi_leaf_promote(s,&a.node);
+    if (!r && a.parent.native) r=mdi_leaf_promote(s,&a.parent);
+    if (!r && b.parent.native) r=mdi_leaf_promote(s,&b.parent);
     if (!r) r=mdi_write(s);
     uint64_t source_entry=0,target_entry=0;
     if (!r) r=mdi_dentry_capture(s,&a,&source_entry);
@@ -467,26 +487,4 @@ int md_inode_rename(struct md_inode_store *s, int sourcefd, const char *source,
     if (!r && flags == RENAME_EXCHANGE) r = mdi_event(s, a.parent.id, &b.node, a.name, IN_MOVED_TO, &cookie);
     if (!r && flags == RENAME_EXCHANGE) r = mdi_event(s, NULL, &b.node, NULL, IN_MOVE_SELF, NULL);
     return mdi_commit(s, r);
-}
-int md_inode_list(struct md_inode_store *s, int dirfd, const char *path,
-        int (*visit)(const char *, void *), void *context) {
-    if (!visit) return -EINVAL;
-    int r = mdi_begin(s, 0);
-    if (r) return r;
-    struct mdi_node node;
-    r=mdi_walk_node(s,dirfd,path,MDI_FOLLOW,&node,NULL);
-    if (!r) r=mdi_access(s,&node,R_OK);
-    sqlite3_stmt *q = NULL;
-    if (!r) r = mdi_prepare(s, "SELECT name FROM names WHERE parent=?1 ORDER BY name", &q);
-    if (!r) r = mdi_bind_id(q, 1, node.id);
-    while (!r) {
-        int rc = mdi_step(s, q);
-        if (rc != SQLITE_ROW) { r = mdi_sql_error(rc); break; }
-        char name[NAME_MAX+1];
-        r=mdi_read_name(q,0,name);
-        if (!r) r=visit(name,context);
-    }
-    sqlite3_finalize(q);
-    if (!r) r=mdi_leaf_list(s,&node,visit,context);
-    return mdi_finish(s, r);
 }

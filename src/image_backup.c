@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "inode_leaf.h"
+#include "inode_native.h"
 #include "host_open.h"
 #include "image_import.h"
 #include "image_oci_archive.h"
@@ -78,79 +79,117 @@ static int hardlink(struct md_inode_store *s, struct exported_links *links, cons
     if (!r) r = mdi_sql_error(mdi_step(s, links->add));
     return mdi_query_release(links->add, r);
 }
+struct export_state {
+    struct md_inode_store *s;
+    struct archive *ar;
+    struct exported_links links;
+    uint64_t total,entries;
+    char path[PATH_MAX];
+};
+struct physical_walk { struct export_state *state; const struct mdi_node *dir; size_t length; };
+static int write_member(struct export_state *state,struct mdi_node node,struct stat st) {
+    struct md_inode_store *s=state->s;
+    struct archive *ar=state->ar;
+    const char *path=state->path;
+    if (++state->entries>MD_IMAGE_MAX_ENTRIES) return -EFBIG;
+    if (node.kind==S_IFSOCK) { fprintf(stderr,"Guest backup: omitted socket %s\n",path); return 0; }
+    struct archive_entry *e = archive_entry_new();
+    if (!e) return -ENOMEM;
+    const char *name = *path ? path+1 : ".";
+    archive_entry_set_pathname(e, name); archive_entry_set_mode(e, st.st_mode);
+    archive_entry_set_uid(e, st.st_uid); archive_entry_set_gid(e, st.st_gid);
+    archive_entry_set_rdev(e,st.st_rdev);
+    archive_entry_set_mtime(e, st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+    archive_entry_set_atime(e, st.st_atim.tv_sec, st.st_atim.tv_nsec);
+    archive_entry_set_size(e, 0);
+    int r = hardlink(s, &state->links, &node, name, e);
+    int linked = archive_entry_hardlink(e) != NULL;
+    int fd = -1;
+    if (!r && !linked && node.kind == S_IFREG) {
+        if (st.st_size < 0 || (uint64_t)st.st_size > MD_IMAGE_MAX_BYTES-state->total) r = -EFBIG;
+        else { state->total += st.st_size; archive_entry_set_size(e, st.st_size); }
+        int directory = mdi_backing_directory(s, &node);
+        if (!r && directory < 0) r = directory;
+        if (!r && (fd = openat(directory, node.backing, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) r = -errno;
+    }
+    if (!r && !linked && node.kind == S_IFLNK) {
+        char target[PATH_MAX];
+        ssize_t n = mdi_readlink(s, &node, target, sizeof(target), 0);
+        if (n < 0) r = (int)n;
+        else if ((size_t)n == sizeof(target)) r = -ENAMETOOLONG;
+        else { target[n] = 0; archive_entry_set_symlink(e, target); }
+    }
+    char buffer[MD_FS_VALUE_MAX];
+    if (!r && !linked && node.native && fd>=0) {
+        struct stat physical;
+        r=mdi_backing_fstat(&node,fd,&physical);
+        if (!r) r=mdi_native_attributes(fd,&physical,archive_attribute,e);
+    }
+    if (!r && !linked && !node.native) r=mdi_stored_attributes(s,&node,archive_attribute,e);
+    if (!r && !linked) r = attributes(s, &node, e, buffer, sizeof(buffer));
+    if (!r && archive_write_header(ar, e) != ARCHIVE_OK) r = -EIO;
+    for (off_t offset = 0; !r && fd >= 0 && offset < st.st_size;) {
+        size_t n = (uint64_t)(st.st_size-offset) > sizeof(buffer) ? sizeof(buffer) : (size_t)(st.st_size-offset);
+        ssize_t got = pread(fd, buffer, n, offset);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) { r = got < 0 ? -errno : -EIO; break; }
+        if (archive_write_data(ar, buffer, got) != got) r = -EIO;
+        offset += got;
+    }
+    if (fd >= 0) close(fd);
+    archive_entry_free(e);
+    return r;
+}
+static int write_physical(const char *name,void *context) {
+    const struct physical_walk *walk=context;
+    struct export_state *state=walk->state;
+    struct md_inode_store *s=state->s;
+    size_t off=walk->length,len=strlen(name);
+    if (len+off+2>sizeof(state->path)) return -EFBIG;
+    state->path[off]='/';
+    memcpy(state->path+off+1,name,len+1);
+    struct mdi_node node;
+    struct stat st;
+    int r=mdi_leaf_lookup(s,walk->dir,name,&node,&st,NULL);
+    if (!r) r=write_member(state,node,st);
+    if (!r && node.kind==S_IFDIR) {
+        struct physical_walk sub={state,&node,len+off+1};
+        r=mdi_leaf_snapshot(s,&node,write_physical,&sub);
+    }
+    state->path[off]=0;
+    return r;
+}
 static int write_tree(struct md_inode_store *s, struct archive *ar) {
-    struct exported_links links = {0};
+    struct export_state state={.s=s,.ar=ar};
     sqlite3_stmt *q = NULL;
     int r = mdi_prepare(s, "WITH RECURSIVE tree(object,path,depth) AS (SELECT '" MDI_ROOT "','',0 UNION ALL "
         "SELECT n.object,t.path||'/'||CAST(n.name AS TEXT),t.depth+1 FROM tree t JOIN names n ON n.parent=t.object) "
         "SELECT object,path FROM tree ORDER BY depth,path", &q);
-    uint64_t total = 0, entries = 0;
     while (!r) {
         int rc = mdi_step(s, q); if (rc == SQLITE_DONE) break;
         if (rc != SQLITE_ROW) { r = mdi_sql_failure(rc); break; }
         const char *path = (const char *)sqlite3_column_text(q, 1);
         int length=sqlite3_column_bytes(q,1);
         if (!path || memchr(path,0,(size_t)length)) { r=-EIO; break; }
-        if (length >= PATH_MAX || ++entries > MD_IMAGE_MAX_ENTRIES) { r = -EFBIG; break; }
+        if (length >= PATH_MAX) { r=-EFBIG; break; }
+        memcpy(state.path,path,length+1);
         struct mdi_node node; struct stat st;
-        r = mdi_column_node(s,q,0,&node);
-        if (!r) r = mdi_stat(s, &node, &st);
-        if (r) break;
-        if (node.kind == S_IFSOCK) { fprintf(stderr, "Guest backup: omitted socket %s\n", path); continue; }
-        struct archive_entry *e = archive_entry_new();
-        if (!e) { r = -ENOMEM; break; }
-        const char *name = *path ? path+1 : ".";
-        archive_entry_set_pathname(e, name); archive_entry_set_mode(e, st.st_mode);
-        archive_entry_set_uid(e, st.st_uid); archive_entry_set_gid(e, st.st_gid);
-        archive_entry_set_rdev(e,st.st_rdev);
-        archive_entry_set_mtime(e, st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
-        archive_entry_set_atime(e, st.st_atim.tv_sec, st.st_atim.tv_nsec);
-        archive_entry_set_size(e, 0);
-        r = hardlink(s, &links, &node, name, e);
-        int linked = archive_entry_hardlink(e) != NULL;
-        int fd = -1;
-        if (!r && !linked && node.kind == S_IFREG) {
-            if (st.st_size < 0 || (uint64_t)st.st_size > MD_IMAGE_MAX_BYTES-total) r = -EFBIG;
-            else { total += st.st_size; archive_entry_set_size(e, st.st_size); }
-            int directory = mdi_backing_directory(s, &node);
-            if (!r && directory < 0) r = directory;
-            if (!r && (fd = openat(directory, node.backing, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) r = -errno;
+        r=mdi_column_node(s,q,0,&node);
+        if (!r) r=mdi_stat(s,&node,&st);
+        if (!r) r=write_member(&state,node,st);
+        if (!r && node.kind==S_IFDIR && !node.source && !s->readonly) {
+            struct physical_walk walk={&state,&node,(size_t)length};
+            r=mdi_leaf_snapshot(s,&node,write_physical,&walk);
         }
-        if (!r && !linked && node.kind == S_IFLNK) {
-            char target[PATH_MAX];
-            ssize_t n = mdi_readlink(s, &node, target, sizeof(target), 0);
-            if (n < 0) r = (int)n;
-            else if ((size_t)n == sizeof(target)) r = -ENAMETOOLONG;
-            else { target[n] = 0; archive_entry_set_symlink(e, target); }
-        }
-        char buffer[MD_FS_VALUE_MAX];
-        if (!r && !linked) r = mdi_stored_attributes(s, &node, archive_attribute, e);
-        if (!r && !linked) r = attributes(s, &node, e, buffer, sizeof(buffer));
-        if (!r && archive_write_header(ar, e) != ARCHIVE_OK) r = -EIO;
-        for (off_t offset = 0; !r && fd >= 0 && offset < st.st_size;) {
-            size_t n = (uint64_t)(st.st_size-offset) > sizeof(buffer) ? sizeof(buffer) : (size_t)(st.st_size-offset);
-            ssize_t got = pread(fd, buffer, n, offset);
-            if (got < 0 && errno == EINTR) continue;
-            if (got <= 0) { r = got < 0 ? -errno : -EIO; break; }
-            if (archive_write_data(ar, buffer, got) != got) r = -EIO;
-            offset += got;
-        }
-        if (fd >= 0) close(fd);
-        archive_entry_free(e);
     }
-    sqlite3_finalize(links.find);
-    sqlite3_finalize(links.add);
+    sqlite3_finalize(state.links.find);
+    sqlite3_finalize(state.links.add);
     sqlite3_finalize(q); return r;
 }
 int md_image_backup(const char *store, const char *destination) {
     struct md_inode_store *s = NULL;
     int r = md_inode_store_open_exclusive(store, &s);
     if (r) return r;
-    if (!s->readonly) {
-        r=mdi_begin(s,0);
-        if (!r) r=mdi_finish(s,mdi_leaf_materialize(s));
-        if (r) { md_inode_store_close(s); return r; }
-    }
     char *config = NULL;
     r = md_image_config_read(s, &config);
     if (r == -ENOENT) r = (config = strdup(default_config)) ? 0 : -ENOMEM;

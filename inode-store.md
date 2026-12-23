@@ -19,11 +19,13 @@ changing identity or special-casing dpkg.
 
 Each object has a current ordinary native file, directory or symlink backing.
 Immutable image bodies can be shared through explicitly retained source directories;
-writable instances copy up shared regular files on mutation. SQLite owns directory
-parent edges, shared objects and aliases. Eligible private regular files instead
-keep their ordinary names inside the backing of their catalogued parent. They
-enter the catalogue when an operation needs shared identity; later adding an
-alias neither copies nor moves the object.
+writable instances copy up shared regular files on mutation. SQLite owns roots,
+aliases, shared objects and exceptional metadata. A catalogue directory can
+have both catalogue and native children. A native directory can have only
+native children. This gives each native object one unambiguous route from
+its nearest catalogue anchor. Publishing an exception brings its native
+ancestors into the catalogue first; unrelated branches do not move. Adding
+another alias then neither copies nor moves the object.
 Within one current backing, descriptors opened before and after linking share the actual kernel device/inode,
 data, mappings and file locks. Data IO, mmap and descriptor duplication stay native.
 After copy-up, an existing description still reads the lower file. Reopening
@@ -86,12 +88,13 @@ lookup, `inode_metadata.c` owns guest permissions and metadata mutations, and
 immutable-source snapshots; `inode_backing.c` owns source validation and copy-up.
 `inode_reserve.c` owns durable allocation inventory; `inode_durability.c` owns
 native data barriers and the metadata checkpoint boundary.
-`inode_publication.c` owns recoverable native-leaf promotion and the shared
-pending-publication hint used by independently running owners.
-`inode_native.c` owns native regular-leaf creation and sparse logical metadata,
+`inode_publication.c` owns recoverable promotion, inverse moves during
+exclusive maintenance and the live hints shared by independent owners.
+`inode_native.c` owns the native representation and sparse logical metadata,
 including retained O_PATH and open-unlinked descriptions.
 `inode_leaf.c` connects those leaves to path/FD resolution, admission and
-materialization at shared-source boundaries. Native leaf nodes are not cached.
+materialization at shared-source boundaries. A cached directory route does
+not replace an observation of the terminal object.
 `inode_overlay_native.c` owns writable-upper eligibility and atomic publication
 of shared native leaves into their upper/merged catalogue projections.
 `inode_view.c` owns retained namespace projections within one store transaction
@@ -112,7 +115,7 @@ unlink, including stale listeners; existing connections survive unlink/rebind.
 Format 17 is the compatibility baseline. SQLite `application_id=0x53485254`
 identifies Shroot, `user_version=17` identifies the storage family, and the
 `properties` row `schema-revision` identifies the metadata revision (initially 1,
-currently 6). Revision 2 adds native-publication intents and large directory-cookie
+currently 7). Revision 2 adds native-publication intents and large directory-cookie
 mappings. Revision 3 replaces fixed overlay-attribute slots with named logical
 xattrs, preserving existing overlay values and tombstones. Guest `trusted.*`
 attributes use the same inode identity and guest capability checks; they do not
@@ -122,8 +125,14 @@ Revision 5 admits store-relative shared-source paths; absolute rows remain reada
 Revision 6 retains logical xattrs of open-unlinked native files. A private random
 identity on the retained inode keys these attributes, independently of inode-number
 reuse; exclusive maintenance collects the records after all store custodians exit.
-These revisions do not move installed
-data or change image import identity.
+Revision 7 records the two native owner pairs, ordered publication intents
+with type and directory mtimes, and scope-wide cookie positions. Existing
+stores use 0:0 for both pairs and keep issued cookie values. For an older
+pending move, exclusive admission observes the parent's available mtime
+before the SQL step. Recovery uses this timestamp; a time lost before the
+upgrade cannot be recovered. The metadata steps do not move installed
+data or change image import identity. Older engines reject the upgraded
+revision rather than interpreting native subtrees as missing objects.
 Admission validates those markers before current-schema namespace queries or
 journal changes. Unknown families, missing markers and newer revisions fail;
 there is no reader/writer implementation for formats 14-16 or automatic deletion.
@@ -204,9 +213,12 @@ Lookup indexes are rebuildable and do not require a schema bump. Connection-loca
 query/metadata caches and checkpoint thresholds are runtime details. Image import
 identity is independent as documented in [images](images.md#commands).
 
-Native leaves are persistent data too. Their names and contents live inside the
-catalogued parent backing. Ordinary eligible root-owned leaves use native mode;
-exceptional ownership, mode, ACL or capability metadata uses physical mode
+Native names and contents below a catalogue anchor are persistent data too.
+Two immutable store properties describe the implicit directory/symlink owner
+and an optional alternate regular-file owner. Each value packs the entire
+UID/GID pair (UID in the high 32 bits). Both default to zero. A regular file
+without a physical sticky bit belongs to 0:0. The sticky bit selects the
+alternate pair, except that explicit metadata always uses physical mode
 `01700` and `user.shroot.metadata`. Its `SLF2` header is six little-endian uint32
 fields: magic `0x32464c53`, UID, GID, mode, ACL byte count, capability byte count,
 followed by the ACL and capability payloads. It is not a native C ABI dump.
@@ -346,24 +358,34 @@ mount with compatible creation permissions, ACL and SELinux label. Otherwise
 publication-capable creation is unsupported. `O_TMPFILE|O_EXCL` remains a
 native anonymous file and cannot be published.
 
-Eligible guest creation uses native leaves by default. The parent must be
-attached, local, have
-virtual permissions and no default ACL. The store probes user-xattr metadata on
+Eligible guest creation uses native names by default. The parent must be
+attached, local and have virtual permissions. Evaluate the inherited group,
+umask and ACL before choosing the representation. The store probes user-xattr metadata on
 an unnamed temporary file during admission/reconnection; failure retains the
 catalogue allocator. Inspection does not probe or mutate. Trusted tree imports
 using physical permissions use the catalogue allocator; OCI metadata
 and directories created with guest credentials use virtual permissions.
 
-An eligible private regular leaf (logical UID/GID zero, owner-readable/writable,
-no sticky or set-ID bits) uses its native name and mode. Create, stat, ordinary
+A private directory can retain its native mode if the owner has full access,
+there are no special mode bits and the owner pair matches the store's tree
+owner. A native symlink has that same owner and mode 0777. A no-follow
+symlink FD that must survive unlink first acquires catalogue custody; ordinary
+traversal does not. A directory can change between representable modes in
+place. Changes requiring an ACL or another owner publish the directory.
+
+An eligible private regular file (owner-readable/writable, no guest sticky
+or set-ID bits, implicit owner and an unambiguous mode) uses its native
+name and mode. Mode 0700 with a nonzero owner needs explicit metadata because
+its encoding would collide with the metadata selector. Create, stat, ordinary
 chmod, rename and unlink need no SQL writes, metadata xattr or forced synchronization.
 Other ownership/modes use the same native-name representation with sparse
 metadata. Creation prepares a private backing, installs its selector and complete
 metadata, syncs it once, then atomically publishes the name with
 `RENAME_NOREPLACE`. Interrupted preparation leaves only an untracked backing for
 existing maintenance to collect, never a visible file with incomplete permissions.
-These creates also need no SQL writes. Parents with default ACLs or physical
-permissions still use the catalogue allocator.
+These creates also need no SQL writes. Inherited regular-file ACLs are
+installed before publication. Physical-permission parents still use the
+catalogue allocator.
 
 For a deferred open, the caller's lookup pin and the pending creation share
 one physical identity. No transaction spans the caller's data open. Publication
@@ -385,14 +407,14 @@ identity, ACL, mount, readonly and Landlock policy under the existing store gate
 The executor's process umask is zero; creation receives the already-masked guest
 mode. These helpers must never interpret arbitrary native-bind files as leaves.
 
-Exceptional ownership/modes, access ACLs and file capabilities use a fixed,
+On regular files exceptional ownership/modes, access ACLs and file capabilities use a fixed,
 little-endian `user.shroot.metadata` record. Physical mode 01700 is its selector,
 not guest permission or a kernel
 set-ID grant. The first transition writes and syncs the **old** logical state,
 switches the selector, then atomically replaces the record with the new state.
 Interruption/failure leaves old or new logical permissions, never widened backing
 permissions interpreted as guest state. Later record updates require no barrier.
-Returning to an eligible root-owned state is one native chmod; the old xattr
+Returning to an eligible implicit owner and mode is one native chmod; the old xattr
 becomes inert, so subsequent stat again avoids xattr lookup. Missing or malformed
 selected metadata fails explicitly. This requires usable native user xattrs before
 enabling leaf creation in a store; capability denial must not be inferred away.
@@ -413,7 +435,7 @@ or erase a destination's record. Portable backups export logical ownership,
 permissions and guest attributes; restore cannot turn those attributes into
 host metadata.
 
-Promotion retains the same physical regular inode, including existing FDs,
+Promotion retains the same physical inode, including existing FDs,
 mappings, locks and data. The caller borrows the existing store gate and must
 have one unchanged operation snapshot. The owner syncs the native body and
 parent, commits an intent with FULL WAL synchronization, moves the body with
@@ -421,8 +443,16 @@ parent, commits an intent with FULL WAL synchronization, moves the body with
 and removes the intent in one FULL transaction. It resumes the original
 operation snapshot without releasing the gate. Ownership and mode are read from
 the validated leaf by the metadata owner, not supplied by its caller.
-Promotion changes representation,
-not the guest namespace: the enclosing operation owns its logical events.
+One intent transaction covers a path in ancestor order or a bounded group of
+siblings. Recovery accepts each body only at its recorded source or destination,
+with the expected identity and type. Restore parent mtimes and the mtime of
+a moved directory itself; never overwrite a file writer's timestamps.
+The first hardlink in a native branch can therefore pay for several directory
+moves and their durability barriers. The work follows the unpublished path
+from its nearest anchor, not the size of its subtree. Further exceptions reuse
+the published prefix.
+Promotion changes representation, not the guest namespace: the enclosing
+operation owns its logical events.
 Guest mount/superblock read-only policy is separate from sealed-store admission.
 Exec can publish a leaf in a writable backing store even
 through a read-only guest view. Ordinary mutations still reject that view with
@@ -433,21 +463,22 @@ For shared upper/merged directories, the same promotion transaction publishes
 each scope's object and name and their overlay link before deleting the intent.
 Recovery derives these projections from retained directory ownership, not a
 runtime-only writer callback. Open FDs and Landlock keys keep their original
-scope-qualified identity. No second journal or storage revision is needed.
+scope-qualified identity. All projections use one publication journal.
 
 Hardlinks, mixed native/catalogue rename and pathname-based execution promote
 before consuming catalogue identity. A [file watch](watches.md) follows the
 same identity across promotion without requiring promotion to register.
 `O_PATH|O_NOFOLLOW` delivery reuses an existing stable catalogue source when
-available. Without an application seccomp filter, native leaves retain exact-FD
+available. Without an application seccomp filter, native regular files retain exact-FD
 transfer: opening a metadata handle neither exports a mutable pathname nor
 promotes or synchronizes the file. Restricted callers retain durable source
 publication, avoiding an additional `recvmsg` requirement. Filter installation
 drains admitted operations before committing the new restriction. Unlinked native
 FDs and sealed stores that cannot publish retain exact-descriptor transfer.
-Sealing, backup and
-overlay admission materialize the selected namespace before existing SQL-based
-snapshot/COW logic runs. Moving into a physical-permission directory promotes too.
+Backup reads native names directly, without changing their representation.
+Sealing and overlay admission materialize the selected namespace before
+SQL-based snapshot/COW logic runs. Moving into a physical-permission directory
+promotes too.
 Whole-scope and subtree materialization collect directory identities once, close
 the SQL cursor, then promote leaves. Repeating a filtered, sorted `LIMIT 1`
 query per directory can rescan the scope and must not replace this snapshot.
@@ -472,9 +503,13 @@ process release retires it. This adds no permanent native-object registry or
 retained descriptor to unrelated files. Anonymous memfd execution keeps its
 separate kernel-image owner and cannot substitute for failed managed admission.
 
-`publication-v1.state` is a four-byte, shared atomic hint, not authoritative
-storage. It is set before the intent can commit and cleared only after catalogue
-publication. Existing owners inspect that memory under the store gate before
+`publication-v1.state` holds 4096 bytes of shared, non-authoritative hints.
+The low bit of its first atomic word is set before the intent can commit and
+cleared only after catalogue publication. The remaining bits invalidate
+directory routes. The other words invalidate split directory reads by physical
+parent. A saturated generation disables reuse rather than wrapping. Only
+exclusive preparation may extend a shorter hint file. Existing owners inspect
+the pending bit under the store gate before
 starting a transaction; an interrupted writer therefore cannot leave another
 live owner reading a half-published namespace. The ordinary path adds no journal
 query, file probe, sync or descriptor allocation. Cold admission always checks
@@ -558,17 +593,28 @@ read/write scopes cannot be unlocked by this handoff. No launch-topology snapsho
 cross-store lock retention is required.
 
 A bounded, connection-local prefix cache remembers up to 128 resolved directory
-routes, with at most 32 nodes per route. Catalogue mutation, rollback and an
-external data-version change retire routes. Every reuse rechecks ancestor search
+routes, with at most 32 nodes per segment. Catalogue dependencies, rollback,
+foreign commits and the live native-directory generation invalidate routes.
+Physical directory moves, removal and mode changes retire the old generation
+before the host operation. Every reuse rechecks ancestor search
 permissions, host-provider boundaries and exact current mount placement. The
-root and starting directory identity are part of the key. Terminal entries and
-native attributes are never cached here; symlink traversal, dot components,
-constrained walks and deeper suffixes continue through the ordinary resolver.
+root, starting directory identity and native backing prefix are part of the
+key. A verified directory descriptor can reuse a relative route in its existing
+negative catalogue entry. The current descriptor supplies physical identity,
+mode and link count; a number alone is never a key. Within the locked
+walk, the search permission check uses that same observation. Terminal entries,
+symlink traversal, dot components and constrained walks still require resolution.
 
-Directory hard links and moves into descendants are rejected. Replacing or
-removing a directory requires it to be empty. Removed directories retain their
+Directory hard links and moves into descendants are rejected. Renaming over
+an ancestor returns ENOTEMPTY, or EINVAL for exchange. Once pathname and
+ancestry checks pass, removal checks the parent's permissions and sticky
+ownership before rejecting a victim's type or nonempty contents, independent
+of where the names are stored. Removed directories retain their
 identity and parent for live descriptors, report zero links and cannot acquire
-new entries; reconstructing their pathname returns ENOENT.
+new entries; reconstructing their pathname returns ENOENT. From a removed
+native directory, `..` follows the retained kernel directory entry, never
+the former spelling. If the parent is itself removed, its descriptor lives
+only through the specific operation that borrowed it, including nested reads.
 
 Symlinks have native inode identity and can themselves have multiple names.
 Resolution handles relative and absolute targets, a 40-link bound, root-clamped
@@ -621,13 +667,19 @@ per batch; changes between batches have ordinary non-snapshot traversal semantic
 An undersized first-record buffer fails without advancing the cursor. A successful
 batch publishes the last returned record's cookie; EOF leaves that cookie intact.
 
+Name-only traversal and paged reads share the native record decoder and the
+same checks for directory type and attachment. Listing a file returns ENOTDIR.
+A removed directory retains its FD and parent relation but both forms of
+enumeration return ENOENT. A name-only scan has its own cursor.
+
 Enumeration visits ordinary catalogue names in cookie order, then native leaves
 and their published names together. A published leaf retains its scope-qualified
 identity. Moving the body into the object store must neither skip an unread name
 nor repeat a delivered one. The second pass orders names, not inode numbers or
 host positions: hardlinks are separate entries. Its cookies encode the end of
-a name-hash bucket directly, using the existing store-wide mapping for positions
-inside a collision. A final leaf marks the end of that traversal. Rewind to see
+a name-hash bucket directly. Positions inside a collision use a mapping
+owned by the stable scope root, independent of the directory's current
+representation. A final leaf marks the end of that traversal. Rewind to see
 subsequent additions. Offsets stay below INT32_MAX for F2FS directory seeks;
 exhausted cookie ranges fail with EOVERFLOW.
 
@@ -637,9 +689,11 @@ directory access for atime and notifications, without reopening the directory.
 An empty buffer distinguishes EOF from a pending name. The leaf pass scans
 and orders the directory's leaves before returning the first one. Scratch
 space scales with their number and name bytes. For a split batch a connection
-can retain one ordered result while the catalogue generation is current and
-an optional inotify watch confirms no physical name change. Missing capacity,
-an unavailable watch, any event, or a cold transfer requires reconstruction;
+can retain one ordered result while the catalogue dependencies and the physical
+parent's membership generation are current. Under the store gate a split page
+arms a generation bucket. The next physical mutation in that bucket retires
+it before publication, including through an alias or another connection.
+Collisions, exhaustion, missing capacity or a cold transfer require reconstruction;
 neither an extra FD nor process-local state is required for correctness.
 
 An optional synchronous delivery callback runs after the read transaction and
@@ -681,7 +735,11 @@ immutable: these checks are not an atomic snapshot of a live filesystem.
 
 Default import maps ownership to the executor and keeps the destination root's
 metadata. Explicit `preserve_ownership` retains source UID/GID/mode, including
-root-directory and set-ID metadata, in the database; the host remains unchanged.
+root-directory and set-ID metadata, without granting host privileges. The
+destination root already exists, so top-level names remain transactional.
+Only directories allocated in the unpublished transaction can receive native
+children directly. A repeated source identity promotes the first name even
+when the source reported a single link, as can happen with bind mounts.
 Neither policy reproduces ctime, sparse extents or physical layout.
 FIFO metadata is preserved without copying pipe data. Import accepts valid file
 capabilities and, with ownership preservation, POSIX access and default ACLs.
@@ -716,9 +774,14 @@ independent of OCI parsing and launch-local directory attachments.
   identity from a selected view does not require reconstructing the pathname.
   The exclusive store gate, not a read-only SQLite transaction, keeps catalogue
   observations consistent across the operation. Read scopes and native-name
-  create/rename/unlink therefore issue no BEGIN/COMMIT. Catalogue mutation admits
-  BEGIN IMMEDIATE before its first write; rollback and durable promotion keep
-  their existing atomicity. The version check and interprocess gate are retained.
+  create/rename/unlink therefore issue no BEGIN/COMMIT. The same applies to
+  timestamps and host-backed xattrs on private bodies when neither copy-up,
+  overlay publication nor a catalogue watch event is required. Watch presence
+  is checked under the same gate; native events remain kernel-owned. Nested
+  read scopes cannot change names or metadata in either representation.
+  Catalogue mutation admits BEGIN IMMEDIATE before its first write; rollback
+  and durable promotion keep their existing atomicity. The version check and
+  interprocess gate are retained.
   Local preupdate hooks invalidate dependent object/name/backing/path rows,
   including trigger changes, without running SQL from the hook. The 4096-entry
   cache separates descriptor and pathname sets. Dependency-version buckets
@@ -732,8 +795,9 @@ independent of OCI parsing and launch-local directory attachments.
   that the directory itself is empty. Name-row hooks, external data-version
   changes and rollback retire that fact before hardlink/overlay publication
   can make a catalogue entry visible.
-  Other writers invalidate the cache on the next admission. Native attributes
-  and permission decisions are not cached.
+  Other writers invalidate the cache on the next admission. Native directory
+  search modes are valid only with a current route generation. Neither
+  terminal attributes nor permission decisions are cached across operations.
   Within one locked operation/window, permission checks may reuse validation of
   logical directory physical identities in a 256-entry set-associative table.
   This avoids repeated
@@ -889,7 +953,11 @@ SQLite supplies database transactions, not Linux filesystem semantics. Reference
 
 ## Checks
 
-`test_schema` drives real cold admission with prospective revision steps: stable
+`test_schema` compares the schema of each upgraded format-17 fixture with a
+fresh store. It checks retained directory positions and restarts an interrupted
+file publication on either side of the native move, including process death
+after the metadata commit during launch preparation or offline relocation.
+Prospective revision steps exercise the same cold admission path: stable
 file/hardlink identity, inspection and downgrade rejection, busy live owners,
 concurrent updates, injected ENOSPC, and SIGKILL before/after commits including
 rollback-to-WAL preparation. It rejects transaction/journal control in upgrade
@@ -973,7 +1041,9 @@ three additional deterministic import SIGKILL boundaries. It also imports the
 prepared Debian fixture under shell UID 2000 and checks selected files and the
 namespace audit. Both current Android identities deny source hard-link creation:
 the fixture reports that alias-import branch as LIMIT rather than substituting
-copies. Use a Linux host with native hard-link support for that branch. FIFO import
+copies. A separate fixture supplies a repeated source identity to exercise
+promotion and path reuse without relying on host hardlinks. Use a Linux host
+with native hard-link support for the independent source control. FIFO import
 is covered on the Termux host; shell policy blocks creating that source fixture.
 Guest FIFO names and transport use the [named-pipe contract](fifos.md).
 Directory RPC paging, inherited/shared cursors, concurrent readers, lost replies
@@ -983,8 +1053,9 @@ and service restart are covered in `test_rpc.c`.
 
 Namespace-induced ctime updates, complete set-ID/file-capability clearing on
 native data writes,
-exact hardlink-dentry data notifications, live import/promotion, unreachable-object
-reclamation and power-loss/out-of-space recovery remain incomplete or unvalidated.
+exact hardlink-dentry data notifications, import into a live tree, reclamation
+while descriptors may be retained and power-loss/out-of-space recovery remain
+incomplete or unvalidated.
 RPC descriptor transfer does not supply storage reclamation policy.
 Host ownership stays the real executor identity; guest ownership is logical.
 

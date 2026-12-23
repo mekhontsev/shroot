@@ -84,6 +84,10 @@ shroot exec debian -- cat /etc/os-release
 Use `shroot login --help` for launch options, or see the
 [Termux:X11 example](library.md#use-termuxx11) to connect a graphical application.
 
+If you might need to downgrade Shroot, back up your environments **before**
+upgrading. Opening an environment can [update its metadata](inode-store.md#storage-evolution)
+to a revision older engines cannot read.
+
 With the environment stopped, back it up and restore it under a new name:
 
 ```sh

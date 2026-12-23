@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/openat2.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -34,6 +35,25 @@ static struct md_statx mount_stat(int fd,const char *path,unsigned mask) {
     struct md_statx st;
     assert(!syscall(SYS_statx,fd,path,*path ? AT_STATX_DONT_SYNC : AT_EMPTY_PATH,mask,&st));
     return st;
+}
+static void relative_directory(void) {
+    int saved=open(".",O_PATH|O_DIRECTORY); assert(saved>=0);
+    assert(!chdir("/tmp/temporary/sub"));
+    int dir=open(".",O_PATH|O_DIRECTORY); assert(dir>=0);
+    assert(!mkdir("./child",0700));
+    assert(!symlinkat(".",dir,"here"));
+    assert(!rename("/tmp/temporary/sub","/tmp/temporary/moved"));
+    assert(!mkdir("/tmp/temporary/sub",0700));
+    assert(!mkdirat(dir,"here/./sibling",0700));
+    struct open_how how={.flags=O_PATH|O_DIRECTORY,.resolve=RESOLVE_IN_ROOT};
+    int child=syscall(SYS_openat2,dir,".././child",&how,sizeof(how));
+    assert(child>=0);
+    struct stat expected,actual;
+    assert(!stat("/tmp/temporary/moved/child",&expected) && !fstat(child,&actual));
+    assert(expected.st_dev==actual.st_dev && expected.st_ino==actual.st_ino);
+    assert(!stat("/tmp/temporary/moved/sibling",&actual));
+    assert(stat("/tmp/temporary/sub/sibling",&actual)<0 && errno==ENOENT);
+    assert(!close(child) && !close(dir) && !fchdir(saved) && !close(saved));
 }
 static void nested_mount(void) {
     const char *path="/tmp/temporary/sub/volume";
@@ -84,6 +104,7 @@ static void private_owner(void) {
     }
     finished(child);
     assert(open("/tmp/tmpfs-user/data",O_RDONLY)<0 && errno==ENOENT);
+    assert(!rmdir("/tmp/tmpfs-user"));
     puts("PASS tmpfs user owner: mapped metadata, namespace capabilities, copied mount lifetime and parent isolation");
 }
 void test_tmpfs_guest(void) {
@@ -117,6 +138,7 @@ void test_tmpfs_guest(void) {
     file("/tmp/temporary/data","hello");
     assert(!link("/tmp/temporary/data","/tmp/temporary/link"));
     assert(!mkdir("/tmp/temporary/sub",0755));
+    relative_directory();
     nested_mount();
     assert(!symlink("../link","/tmp/temporary/sub/relative"));
     int fd=open("/tmp/temporary/sub/relative",O_RDWR); assert(fd>=0);
@@ -153,6 +175,7 @@ void test_tmpfs_guest(void) {
     assert(pread(fd,data,5,0)==5 && !memcmp(data,"Hello",5));
     close(fd); close(dir);
     assert(!umount2("/tmp/temporary",0));
+    assert(!unlink("/tmp/temporary/covered") && !rmdir("/tmp/temporary-alias") && !rmdir("/tmp/temporary"));
     private_owner();
     puts("PASS guest tmpfs: options, independent store, links, mmap, bind, readonly, copied namespace and retained detached descriptors");
 }

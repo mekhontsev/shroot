@@ -109,6 +109,8 @@ int md_inode_snapshot(struct md_inode_store *source, struct md_inode_store *targ
         if (!r) {
             /* The backup transferred the source catalogue's label namespace. */
             target->volume=mdi_volume_new(source,b.st_dev);
+            target->tree_owner=source->tree_owner;
+            target->file_owner=source->file_owner;
             target->lifetime->external_count=0;
             mdi_cache_invalidate(target);
             r=mdi_volume_admit(target,source->volume,a.st_dev);

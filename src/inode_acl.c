@@ -25,12 +25,11 @@ static int select_acl(struct md_inode_store *s,const struct mdi_node *node,unsig
 static int copy_acl(struct md_inode_store *s,const struct mdi_node *node,unsigned type,struct md_acl **out,size_t *size) {
     if (node->native) {
         *out=NULL;
-        if (type!=MD_ACL_ACCESS) return -ENODATA;
-        ssize_t n=mdi_leaf_attribute(s,node,0,NULL,0);
+        ssize_t n=mdi_leaf_attribute(s,node,type,NULL,0);
         if (n<0) return (int)n;
         *size=(size_t)n; *out=malloc(*size);
         if (!*out) return -ENOMEM;
-        n=mdi_leaf_attribute(s,node,0,*out,*size);
+        n=mdi_leaf_attribute(s,node,type,*out,*size);
         if (n!=(ssize_t)*size) { free(*out); *out=NULL; return n<0 ? (int)n : -ESTALE; }
         return 0;
     }
@@ -49,7 +48,7 @@ int mdi_acl_store(struct md_inode_store *s,const struct mdi_node *node,unsigned 
     if(value && !md_acl_valid(value,size)) return -EINVAL;
     if(size==4 || (type==MD_ACL_ACCESS && size==28)) value=NULL;
     if(type==MD_ACL_DEFAULT && node->kind!=S_IFDIR) return value ? -EACCES : 0;
-    if(node->native) return mdi_leaf_attribute_set(s,node,0,value,value ? size : 0,node->mode);
+    if(node->native) return mdi_leaf_attribute_set(s,node,type,value,value ? size : 0,node->mode);
     sqlite3_stmt *q=NULL;
     int r=mdi_query_acquire(s,value ? MDI_ACL_SET : MDI_ACL_REMOVE,&q);
     if(!r) r=mdi_bind_id(q,1,node->id);
@@ -95,11 +94,10 @@ void md_inode_acl(struct md_inode_store *s,const struct md_fs_request *request,s
     int r=mdi_begin(s,0);
     if(r) { out->error=r; return; }
     struct mdi_node node;
-    if(write && mdi_readonly(s)) r=-EROFS;
+    if(write) r=mdi_mutation(s);
     if(!r) r=mdi_fd(s,request->directory[0],&node);
     const struct md_identity *ids=s->identity;
     if(!r && write) r=mdi_setattr_permission(s,&node,request,ids);
-    if(!r && write && !node.native) r=mdi_write(s);
     if(!r && write) r=mdi_overlay_setattr(s,&node,request);
     if(!r && write && !ids) r=-ENOTSUP;
     int present=!r && (node.acl_mask&request->mode);
@@ -125,17 +123,23 @@ void md_inode_acl(struct md_inode_store *s,const struct md_fs_request *request,s
                 else if(!md_acl_valid(acl,size)) r=-EINVAL;
             }
         }
+        if(!r && request->mode!=MD_ACL_ACCESS && request->mode!=MD_ACL_DEFAULT) r=-EINVAL;
+        if(!r && node.kind==S_IFLNK) r=-EOPNOTSUPP;
+        if(!r && acl && size>4) r=mdi_leaf_prepare_metadata(s,&node);
+        if(!r && !node.native) r=mdi_write(s);
         if(!r) r=mdi_copy_up(s,&node);
         unsigned mode=node.mode;
         if(!r && acl && size>4 && request->mode==MD_ACL_ACCESS) {
             mode=md_acl_mode(acl,size,node.mode);
             if(ids && !md_identity_file_capable(ids,node.uid,node.gid,CAP_FSETID) && !md_identity_in_group(ids,node.gid)) mode&=~S_ISGID;
         }
-        if(!r && node.native && request->mode==MD_ACL_ACCESS)
-            r=mdi_leaf_attribute_set(s,&node,0,size>28 ? acl : NULL,acl && size>28 ? size : 0,mode);
-        else if(!r) {
-            r=mdi_acl_store(s,&node,request->mode,acl,size);
-            if(!r && acl && size>4 && request->mode==MD_ACL_ACCESS) r=mdi_metadata(s,&node,node.uid,node.gid,mode);
+        if(!r && (present || (acl && size>4))) {
+            if(node.native && request->mode==MD_ACL_ACCESS)
+                r=mdi_leaf_attribute_set(s,&node,MD_ACL_ACCESS,size>28 ? acl : NULL,acl && size>28 ? size : 0,mode);
+            else {
+                r=mdi_acl_store(s,&node,request->mode,acl,size);
+                if(!r && acl && size>4 && request->mode==MD_ACL_ACCESS) r=mdi_metadata(s,&node,node.uid,node.gid,mode);
+            }
         }
         if(!r) r=mdi_event(s,NULL,&node,NULL,IN_ATTRIB,NULL);
     }
@@ -191,7 +195,7 @@ int mdi_attributes(struct md_inode_store *s,const struct mdi_node *node,void *da
     sqlite3_stmt *q=NULL;
     int cap=0;
     if(node->native) {
-        ssize_t n=mdi_leaf_attribute(s,node,1,NULL,0);
+        ssize_t n=mdi_leaf_attribute(s,node,MDI_FILE_CAPABILITY,NULL,0);
         cap=n>=0; if(n<0 && n!=-ENODATA) r=(int)n;
     } else {
         r=mdi_query_acquire(s,MDI_CAP_GET,&q);

@@ -4,6 +4,7 @@
 #include "temporary_directory.h"
 #include "fs_wire.h"
 #include "test_fd_count.h"
+#include "test_fd_capacity.h"
 #include "test_host_fifo.h"
 #include "test_mount_fault.h"
 #include <assert.h>
@@ -199,6 +200,34 @@ static void recovery(int parent) {
     }
     puts("PASS transient journals: process death before/after commit, intact rollback and final retirement");
 }
+static void nested_writer(int parent) {
+    struct md_inode_store *s=NULL;
+    assert(!md_inode_store_transient(parent,NULL,&s));
+    s->lifetime->filesystem_kind=MD_FILESYSTEM_TMPFS;
+    struct md_identity admin=md_identity_new(0,0);
+    s->identity=&admin;
+    int root=md_inode_open(s,-1,"/",O_RDONLY|O_DIRECTORY,0);
+    assert(root>=0 && !md_inode_import_metadata(s,root,0,0,0755) && !close(root));
+    char path[160]="";
+    for (int i=0;i<64;i++) {
+        strcat(path,"/d");
+        assert(!md_inode_mkdir(s,-1,path,0700));
+    }
+    assert(!md_inode_symlink(s,"/d",-1,"/d/link"));
+    strcat(path,"/file");
+    int writer=md_inode_create(s,-1,path,0600);
+    struct mdi_node node;
+    assert(writer>=0 && !mdi_begin(s,0));
+    assert(!mdi_fd(s,writer,&node) && node.native && !mdi_finish(s,0));
+    struct md_test_fd_capacity limit=md_test_fd_slots(8);
+    assert(md_inode_store_reconfigure(s,1)==-EBUSY && !md_inode_store_readonly(s));
+    assert(!close(writer));
+    assert(!md_inode_store_reconfigure(s,1) && md_inode_store_readonly(s));
+    s->identity=NULL; md_identity_release(&admin);
+    md_inode_store_close(s);
+    md_test_fd_restore(limit);
+    assert(!entries(parent));
+}
 static void reconfiguration(int parent) {
     struct md_inode_store *s=NULL;
     assert(!md_inode_store_transient(parent,NULL,&s));
@@ -253,6 +282,7 @@ void test_transient_store(const char *base) {
     temporary_recovery(parent);
     recovery(parent);
     reconfiguration(parent);
+    nested_writer(parent);
     assert(md_test_open_fds()==before);
     for (unsigned i=0;i<32;++i) {
         struct md_inode_store *s=NULL; assert(!md_inode_store_transient(parent,NULL,&s));

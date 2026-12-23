@@ -1,14 +1,14 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
+#include "inode_native.h"
 #include "inode_leaf.h"
+#include "inode_publication.h"
 #include "directory_cursor.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/inotify.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -16,17 +16,19 @@
  * SCM transfer. F2FS needs offsets below INT32_MAX. */
 #define NATIVE_BASE (INT64_C(1)<<30)
 /* A direct cookie denotes the end of one hash bucket. Only an intermediate
- * position inside a collision needs the existing large-cookie mapping. */
+ * position inside a collision needs the existing large-cookie mapping.
+ * The position is a name-order key, not an inode. Use the stable scope
+ * root for new mappings, including when a directory is not catalogued. */
 #define BUCKET_SHIFT 34
 #define NATIVE_DIRECT (INT64_C(1)<<(63-BUCKET_SHIFT))
 #define NATIVE_MAPPED (NATIVE_BASE+NATIVE_DIRECT)
 #define NATIVE_END (INT32_MAX-INT64_C(1))
-static int mapped_cookie(struct md_inode_store *s,const char *parent,int64_t value,int encode,int64_t *out) {
+static int mapped_cookie(struct md_inode_store *s,const struct mdi_node *node,int64_t value,int encode,int64_t *out) {
     sqlite3_stmt *q=NULL;
     int r=mdi_prepare(s,encode
-        ? "SELECT cookie FROM native_cookies WHERE parent=?1 AND position=?2"
+        ? "SELECT cookie FROM native_cookies WHERE parent=?1 AND position=?2 ORDER BY cookie LIMIT 1"
         : "SELECT position FROM native_cookies WHERE parent=?1 AND cookie=?2",&q);
-    if (!r) r=mdi_bind_id(q,1,parent);
+    if (!r) r=mdi_bind_id(q,1,node->scope);
     if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,2,encode ? value : value-NATIVE_MAPPED));
     if (!r) {
         int rc=mdi_step(s,q);
@@ -40,7 +42,7 @@ static int mapped_cookie(struct md_inode_store *s,const char *parent,int64_t val
     sqlite3_finalize(q);
     if (r==-ENOENT && encode) {
         r=mdi_prepare(s,"INSERT INTO native_cookies(parent,position) VALUES(?1,?2)",&q);
-        if (!r) r=mdi_bind_id(q,1,parent);
+        if (!r) r=mdi_bind_id(q,1,node->scope);
         if (!r) r=mdi_sql_error(sqlite3_bind_int64(q,2,value));
         if (!r) r=mdi_sql_error(mdi_step(s,q));
         sqlite3_finalize(q);
@@ -52,6 +54,10 @@ static int mapped_cookie(struct md_inode_store *s,const char *parent,int64_t val
     }
     return r==-ENOENT ? -EINVAL : r;
 }
+static int directory_status(const struct mdi_node *node,int require_attached) {
+    if (node->kind!=S_IFDIR) return -ENOTDIR;
+    return require_attached && !node->attached ? -ENOENT : 0;
+}
 static int directory(struct md_inode_store *s, int fd, struct mdi_node *node, int require_attached) {
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0) return -errno;
@@ -59,8 +65,7 @@ static int directory(struct md_inode_store *s, int fd, struct mdi_node *node, in
     if (require_attached && s->statistics) ++s->statistics->membership_queries;
     int r=mdi_fd(s,fd,node);
     if (r) return r;
-    if (node->kind!=S_IFDIR) return -ENOTDIR;
-    return require_attached && !node->attached ? -ENOENT : 0;
+    return directory_status(node,require_attached);
 }
 struct directory_page {
     char *data;
@@ -85,6 +90,7 @@ struct leaf_entry {
     uint64_t inode;
     uint64_t key;
     char *name;
+    uint8_t type;
 };
 struct name_block {
     struct name_block *next;
@@ -96,7 +102,7 @@ struct mdi_directory_batch {
     struct leaf_entry *entries;
     size_t count,capacity,bytes;
     struct mdi_directory_version version;
-    int watch;
+    unsigned generation;
 };
 static void mark_version(struct md_inode_store *s,const struct mdi_node *node,struct mdi_directory_version *v) {
     v->epoch=mdi_cache_epoch(s);
@@ -119,29 +125,21 @@ static void release_entries(struct mdi_directory_batch *batch) {
 void mdi_directory_batch_destroy(struct md_inode_store *s) {
     struct mdi_directory_batch *batch=s->directory_batch;
     if (!batch) return;
-    close(batch->watch);
     release_entries(batch);
     free(batch);
     s->directory_batch=NULL;
 }
-/* Read-ahead is disposable. The store gate covers the scan and watch
- * registration. Any notification (including overflow), SQL mutation or
- * inability to verify the batch sends the reader through fresh enumeration. */
-static void retain_batch(struct md_inode_store *s,const struct mdi_node *node,int fd,
+/* SQL edges have row dependencies. Physical membership has a store-wide
+ * generation, armed only between pages. Neither needs another open FD. */
+static void retain_batch(struct md_inode_store *s,const struct mdi_node *node,
         struct mdi_directory_batch *batch) {
     if (s->connection_owner || !mdi_cache_epoch(s) || batch->bytes>4*1024*1024) return;
-    int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
-    if (watch<0) return;
-    char path[64];
-    snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
-    if (inotify_add_watch(watch,path,IN_CREATE|IN_DELETE|IN_MOVE|IN_DELETE_SELF|IN_MOVE_SELF)<0) {
-        close(watch); return;
-    }
+    batch->generation=mdi_directory_read_ahead(s,node->inode);
+    if (!batch->generation) return;
     struct mdi_directory_batch *saved=malloc(sizeof(*saved));
-    if (!saved) { close(watch); return; }
+    if (!saved) return;
     *saved=*batch;
     *batch=(struct mdi_directory_batch){0};
-    saved->watch=watch;
     mark_version(s,node,&saved->version);
     mdi_directory_batch_destroy(s);
     s->directory_batch=saved;
@@ -149,13 +147,12 @@ static void retain_batch(struct md_inode_store *s,const struct mdi_node *node,in
 static struct mdi_directory_batch *cached_batch(struct md_inode_store *s,const struct mdi_node *node) {
     struct mdi_directory_batch *batch=s->directory_batch;
     if (!batch || s->connection_owner) return NULL;
-    char event[sizeof(struct inotify_event)+NAME_MAX+1];
     if (current(s,node,&batch->version)
-            && read(batch->watch,event,sizeof(event))<0 && errno==EAGAIN) return batch;
+            && batch->generation==mdi_directory_read_ahead(s,node->inode)) return batch;
     mdi_directory_batch_destroy(s);
     return NULL;
 }
-static int collect(struct mdi_directory_batch *batch,const char *name,size_t length,uint64_t inode) {
+static int collect(struct mdi_directory_batch *batch,const char *name,size_t length,uint64_t inode,uint8_t type) {
     if (batch->count==batch->capacity) {
         size_t count=batch->capacity ? 2*batch->capacity : 32;
         void *items=realloc(batch->entries,count*sizeof(*batch->entries));
@@ -174,7 +171,7 @@ static int collect(struct mdi_directory_batch *batch,const char *name,size_t len
     uint64_t hash=UINT64_C(14695981039346656037);
     for (size_t i=0;i<length;++i) hash=(hash^(unsigned char)name[i])*UINT64_C(1099511628211);
     hash=(hash^(hash>>32))*UINT64_C(0x9e3779b185ebca87);
-    batch->entries[batch->count++]=(struct leaf_entry){inode,hash&INT64_MAX,copy};
+    batch->entries[batch->count++]=(struct leaf_entry){inode,hash&INT64_MAX,copy,type};
     batch->bytes+=sizeof(struct leaf_entry)+length+1;
     return 0;
 }
@@ -233,7 +230,7 @@ static int leaf_page(struct md_inode_store *s,const struct mdi_node *node,struct
         if (page->offset<NATIVE_MAPPED)
             after=(int64_t)(((uint64_t)(page->offset-NATIVE_BASE+1)<<BUCKET_SHIFT)-1);
         else {
-            int r=mapped_cookie(s,node->id,page->offset,0,&after);
+            int r=mapped_cookie(s,node,page->offset,0,&after);
             if (r) return r;
         }
         while (first<limit) {
@@ -250,10 +247,10 @@ static int leaf_page(struct md_inode_store *s,const struct mdi_node *node,struct
         if (i+1==batch->count) next=NATIVE_END;
         else if (batch->entries[i+1].key>>BUCKET_SHIFT==bucket) {
             if (page->capacity-page->used<md_directory_record_size(length)) { page->full=1; break; }
-            int r=mapped_cookie(s,node->id,item->key,1,&next);
+            int r=mapped_cookie(s,node,item->key,1,&next);
             if (r) return r;
         }
-        append_entry(page,item->name,length,item->inode,next,DT_REG);
+        append_entry(page,item->name,length,item->inode,next,item->type);
     }
     return 0;
 }
@@ -274,8 +271,9 @@ static int catalogue_entries(struct md_inode_store *s,const struct mdi_node *nod
         uint64_t inode=sqlite3_column_int64(q,2);
         mode_t kind=sqlite3_column_int(q,3);
         int leaf=0;
-        const unsigned char *object=kind==S_IFREG ? sqlite3_column_text(q,4) : NULL;
-        if (kind==S_IFREG && (!object || sqlite3_column_bytes(q,4)!=32)) { r=-EIO; break; }
+        int eligible=mdi_native_kind(kind);
+        const unsigned char *object=eligible ? sqlite3_column_text(q,4) : NULL;
+        if (eligible && (!object || sqlite3_column_bytes(q,4)!=32)) { r=-EIO; break; }
         if (object && !memcmp(prefix,object,16)) {
             char id[33];
             r=mdi_leaf_id(s->volume,inode,node->scope,id);
@@ -286,13 +284,15 @@ static int catalogue_entries(struct md_inode_store *s,const struct mdi_node *nod
         const char *name;
         int length=mdi_borrow_name(q,1,&name);
         if (length<0) { r=length; break; }
-        if (leaf) r=collect(batch,name,(size_t)length,inode);
+        if (leaf) r=collect(batch,name,(size_t)length,inode,md_directory_record_type(kind));
         else if (key<=page->offset-2 || key>=NATIVE_BASE-2) r=-EOVERFLOW;
         else append_entry(page,name,(size_t)length,inode,key+2,md_directory_record_type(kind));
     }
     return mdi_query_release(q,r);
 }
-static int native_entries(struct mdi_directory_batch *batch,int fd) {
+/* Path listings and paged reads use the same physical membership rules. */
+static int native_entries(int fd,struct mdi_directory_batch *batch,
+        int (*visit)(const char *,void *),void *context) {
     unsigned char buffer[16384] __attribute__((aligned(8)));
     for (;;) {
         ssize_t count=syscall(SYS_getdents64,fd,buffer,sizeof(buffer));
@@ -304,17 +304,50 @@ static int native_entries(struct mdi_directory_batch *batch,int fd) {
             const char *name=(const char *)buffer+at+offsetof(struct md_directory_entry,name);
             at+=entry.size;
             if (!strcmp(name,".") || !strcmp(name,"..")) continue;
-            int regular=entry.type==DT_REG;
+            uint8_t type=entry.type;
             if (entry.type==DT_UNKNOWN) {
                 struct stat st;
                 if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
-                regular=S_ISREG(st.st_mode);
+                type=md_directory_record_type(st.st_mode);
             }
-            if (!regular) return -EIO;
-            int r=collect(batch,name,length,entry.inode);
+            if (type!=DT_REG && type!=DT_DIR && type!=DT_LNK) return -EIO;
+            int r=batch ? collect(batch,name,length,entry.inode,type) : visit(name,context);
             if (r) return r;
         }
     }
+}
+int mdi_leaf_list(struct md_inode_store *s,const struct mdi_node *parent,int (*visit)(const char *,void *),void *context) {
+    /* Real-permission directories never allocate native guest leaves. They may
+     * be mode 000, and removing an empty one must not require read access. */
+    if (parent->mode<0) return 0;
+    int fd=mdi_backing_open(s,parent,O_RDONLY|O_DIRECTORY);
+    if (fd<0) return fd;
+    int r=native_entries(fd,NULL,visit,context);
+    if (close(fd) && !r) r=-errno;
+    return r;
+}
+int md_inode_list(struct md_inode_store *s, int dirfd, const char *path,
+        int (*visit)(const char *, void *), void *context) {
+    if (!visit) return -EINVAL;
+    int r = mdi_begin(s, 0);
+    if (r) return r;
+    struct mdi_node node;
+    r=mdi_walk_node(s,dirfd,path,MDI_FOLLOW,&node,NULL);
+    if (!r) r=directory_status(&node,1);
+    if (!r) r=mdi_access(s,&node,R_OK);
+    sqlite3_stmt *q = NULL;
+    if (!r && !node.native) r = mdi_prepare(s, "SELECT name FROM names WHERE parent=?1 ORDER BY name", &q);
+    if (!r && q) r = mdi_bind_id(q, 1, node.id);
+    while (!r && q) {
+        int rc = mdi_step(s, q);
+        if (rc != SQLITE_ROW) { r = mdi_sql_error(rc); break; }
+        char name[NAME_MAX+1];
+        r=mdi_read_name(q,0,name);
+        if (!r) r=visit(name,context);
+    }
+    sqlite3_finalize(q);
+    if (!r) r=mdi_leaf_list(s,&node,visit,context);
+    return mdi_finish(s, r);
 }
 static int read_page(struct md_inode_store *s,const struct mdi_node *node,int fd,
         struct directory_page *page) {
@@ -322,7 +355,7 @@ static int read_page(struct md_inode_store *s,const struct mdi_node *node,int fd
         struct mdi_node parent;
         uint64_t inode=node->logical_inode;
         if (page->offset && strcmp(node->id,mdi_root(s))) {
-            int r=mdi_node(s,node->parent,&parent);
+            int r=mdi_leaf_parent(s,node,&parent);
             if (r) return r;
             inode=parent.logical_inode;
         }
@@ -336,7 +369,7 @@ static int read_page(struct md_inode_store *s,const struct mdi_node *node,int fd
     int64_t start=page->offset;
     struct mdi_directory_batch *batch=!ended && start>=NATIVE_BASE ? cached_batch(s,node) : NULL;
     int r=0;
-    if (!ended && !page->full && !batch) {
+    if (!ended && !page->full && !batch && !node->native) {
         /* A contiguous prefix with no deferred names needs no second scan.
          * The memo is about SQL rows only, not about native membership. */
         int clean=start<=2 || (start<NATIVE_BASE && s->directory_prefix.through>=start
@@ -353,12 +386,12 @@ static int read_page(struct md_inode_store *s,const struct mdi_node *node,int fd
         /* Preserve the kernel's directory access notification and atime. */
         char buffer[sizeof(struct md_directory_entry)+NAME_MAX+8];
         if (syscall(SYS_getdents64,fd,buffer,sizeof(buffer))<0) r=-errno;
-    } else if (!r) r=native_entries(&local,fd);
+    } else if (!r) r=native_entries(fd,&local,NULL,NULL);
     if (!r && !ended && !page->full) {
         if (!batch) { batch=&local; r=order_entries(batch); }
         if (!r) r=leaf_page(s,node,page,batch);
         if (!r && batch==&local && page->used && page->offset>=NATIVE_BASE && page->offset!=NATIVE_END)
-            retain_batch(s,node,fd,&local);
+            retain_batch(s,node,&local);
         if (!r && batch!=&local && (!page->used || page->offset==NATIVE_END)) mdi_directory_batch_destroy(s);
     }
     release_entries(&local);

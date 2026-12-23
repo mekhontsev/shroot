@@ -66,6 +66,7 @@ static int execute(int argc, char **argv) {
     else if (argc == 3 && !strcmp(argv[1], "maintain")) {
         struct md_inode_store *store=NULL;
         r=md_inode_store_open_exclusive(argv[2],&store);
+        if (!r) r=md_inode_store_compact(store);
         md_inode_store_close(store);
     }
     else if (argc == 4 && !strcmp(argv[1], "create")) r = md_image_create(argv[2], argv[3]);

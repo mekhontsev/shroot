@@ -53,9 +53,12 @@ static inline int md_publish_closed_file(int parent,const char *stage,const stru
 }
 /* Caller owns a private or exclusively detached tree. Never follows symlinks. */
 int md_directory_each(int directory, int (*visit)(int,const char *,void *), void *data);
-/* Consume a fresh, readable directory FD, including on failure. */
-int md_directory_consume(int fd, int (*visit)(int,const char *,void *), void *data);
-int md_private_directory_for_removal(int pinned, mode_t mode);
+/* Borrow a pinned directory under its owner's gate. Visit children before
+ * their directory, without following symlinks or retaining an FD per level.
+ * The length is that of the entry's whole path relative to the walk root. */
+typedef int md_tree_visit(int,const char *,const struct stat *,size_t,void *);
+int md_directory_walk(int fd,md_tree_visit *visit,void *data);
+int md_private_directory_writable(int pinned, mode_t mode);
 int md_private_tree_discard(int parent, const char *name);
 int md_private_tree_retire(int parent, const char *name, int retained, const struct stat *identity);
 #endif

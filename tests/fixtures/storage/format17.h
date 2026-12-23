@@ -138,6 +138,31 @@ static const char format17_revision6[] =
         "value BLOB CHECK(length(value)<=65536),PRIMARY KEY(identity,name)) STRICT;"
     "UPDATE properties SET value=6 WHERE key='schema-revision';";
 
+static const char format17_revision7[] =
+    "ALTER TABLE native_publication RENAME TO old_publication;"
+    "CREATE TABLE native_publication(slot INTEGER PRIMARY KEY CHECK(slot>0),"
+        "object TEXT NOT NULL CHECK(length(object)=32),parent TEXT REFERENCES objects,"
+        "name BLOB NOT NULL CHECK(length(name) BETWEEN 1 AND 255),"
+        "device INTEGER NOT NULL,inode INTEGER NOT NULL,"
+        "uid INTEGER NOT NULL CHECK(uid>=0 AND uid<4294967295),"
+        "gid INTEGER NOT NULL CHECK(gid>=0 AND gid<4294967295),"
+        "mode INTEGER NOT NULL CHECK(mode>=0 AND mode<=4095),"
+        "kind INTEGER NOT NULL CHECK(kind IN (32768,16384,40960)),"
+        "parent_sec INTEGER NOT NULL,parent_nsec INTEGER NOT NULL CHECK(parent_nsec BETWEEN 0 AND 999999999),"
+        "child_sec INTEGER,child_nsec INTEGER CHECK(child_nsec BETWEEN 0 AND 999999999),"
+        "CHECK((child_sec IS NOT NULL)=(kind=16384) AND (child_nsec IS NOT NULL)=(kind=16384))) STRICT;"
+    "DROP TABLE old_publication;"
+    "ALTER TABLE native_cookies RENAME TO old_cookies;"
+    "CREATE TABLE native_cookies(cookie INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "parent TEXT NOT NULL REFERENCES objects ON DELETE CASCADE,position INTEGER NOT NULL) STRICT;"
+    "INSERT INTO native_cookies SELECT cookie,(SELECT scope FROM objects WHERE object=c.parent),position "
+        "FROM old_cookies c;"
+    "UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='old_cookies'),0)) "
+        "WHERE name='native_cookies';"
+    "DROP TABLE old_cookies;"
+    "INSERT INTO properties VALUES('tree-owner',0),('file-owner',0);"
+    "UPDATE properties SET value=7 WHERE key='schema-revision';";
+
 /* SLF2, uid=42, gid=43, mode=06750, empty ACL/capability payloads. */
 static const unsigned char format17_native_metadata[] = {
     0x53,0x4c,0x46,0x32, 42,0,0,0, 43,0,0,0, 0xe8,0x0d,0,0, 0,0,0,0, 0,0,0,0

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "inode_internal.h"
 #include "inode_schema.h"
+#include "storage_database.h"
 #include "fs_operation.h"
 #include "fixtures/storage/format17.h"
 #include <assert.h>
@@ -24,7 +25,7 @@ static const char *const upgrades[]={
     "SELECT schema_fault();"
 };
 static const char *const frozen[]={format17_revision1,format17_revision2,format17_revision3,
-    format17_revision4,format17_revision5,format17_revision6};
+    format17_revision4,format17_revision5,format17_revision6,format17_revision7};
 static const char *future_steps[32];
 static struct mdi_schema_plan future;
 static const struct mdi_schema_plan *selected;
@@ -128,6 +129,11 @@ static void historical(const char *path,int revision,struct stat *file) {
     assert(write(fd,"contents",8)==8 && !fstat(fd,file)); close(fd);
     struct stat directory; assert(!fstatat(objects,root_id,&directory,0));
     if (revision>=2) {
+        if (revision<=6) {
+            int hint=openat(root,"publication-v1.state",O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
+            uint32_t idle=0;
+            assert(hint>=0 && write(hint,&idle,sizeof(idle))==sizeof(idle) && !close(hint));
+        }
         int parent=openat(objects,root_id,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(parent>=0);
         fd=openat(parent,"native",O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600); assert(fd>=0);
         assert(write(fd,"native",6)==6 && !fchmod(fd,01700));
@@ -162,7 +168,27 @@ static void historical(const char *path,int revision,struct stat *file) {
         "INSERT INTO overlay_attributes SELECT object,2,x'790078' FROM objects WHERE kind=32768;"
         "INSERT INTO overlay_attributes SELECT object,3,NULL FROM objects WHERE kind=32768;"
         "INSERT INTO overlay_attributes SELECT object,4,x'79' FROM objects WHERE kind=32768;",NULL,NULL,NULL)==SQLITE_OK);
-    for (int i=1;i<revision;++i) assert(sqlite3_exec(db,frozen[i],NULL,NULL,NULL)==SQLITE_OK);
+    for (int i=1;i<revision;++i) {
+        assert(sqlite3_exec(db,frozen[i],NULL,NULL,NULL)==SQLITE_OK);
+        if (i==1) {
+            /* Two directories in one scope could yield the same collision
+             * key. Preserve both issued offsets and the retired high mark. */
+            assert(!mkdirat(objects,"22222222222222222222222222222222",0700));
+            struct stat other; assert(!fstatat(objects,"22222222222222222222222222222222",&other,0));
+            assert(sqlite3_prepare_v2(db,
+                "INSERT INTO objects(object,kind,device,inode,parent,backing,logical_inode,logical_device,scope,mode) "
+                "SELECT ?1,kind,device,?2,object,?1,?2,logical_device,scope,mode FROM objects WHERE kind=16384",
+                -1,&q,NULL)==SQLITE_OK);
+            assert(!sqlite3_bind_text(q,1,"22222222222222222222222222222222",-1,SQLITE_STATIC));
+            assert(!sqlite3_bind_int64(q,2,other.st_ino));
+            assert(sqlite3_step(q)==SQLITE_DONE && !sqlite3_finalize(q));
+            assert(!sqlite3_exec(db,
+                "INSERT INTO names(parent,name,object) SELECT parent,x'737562',object FROM objects WHERE object LIKE '222%';"
+                "INSERT INTO native_cookies(parent,position) SELECT object,1234 FROM objects WHERE kind=16384;"
+                "INSERT INTO native_cookies SELECT 90,object,5678 FROM objects WHERE object LIKE '222%';"
+                "DELETE FROM native_cookies WHERE cookie=90;",NULL,NULL,NULL));
+        }
+    }
     assert(sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK);
     assert(sqlite3_close(db)==SQLITE_OK); close(objects); close(root);
 }
@@ -201,6 +227,55 @@ static void same_schema(sqlite3 *a,sqlite3 *b) {
     }
     assert(sqlite3_finalize(left)==SQLITE_OK && sqlite3_finalize(right)==SQLITE_OK);
 }
+static void old_intent(const char *path,int moved,int offline) {
+    struct stat file,before,after;
+    historical(path,6,&file);
+    char name[PATH_MAX],id[33];
+    assert(snprintf(name,sizeof(name),"%s/objects",path)<(int)sizeof(name));
+    int objects=open(name,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    int parent=openat(objects,MDI_ROOT,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(objects>=0 && parent>=0 && !fstatat(parent,"native",&before,0));
+    assert(snprintf(id,sizeof(id),"%016llx%016llx",(unsigned long long)before.st_dev,
+        (unsigned long long)before.st_ino)==32);
+    if (moved) assert(!renameat(parent,"native",objects,id));
+    struct timespec times[2]={{0,UTIME_OMIT},{1650000022,123456789}};
+    assert(!futimens(parent,times));
+    assert(snprintf(name,sizeof(name),"%s/namespace.db",path)<(int)sizeof(name));
+    sqlite3 *db=NULL;
+    assert(sqlite3_open(name,&db)==SQLITE_OK);
+    sqlite3_stmt *q=NULL;
+    assert(sqlite3_prepare_v2(db,"INSERT INTO native_publication VALUES(1,?1,'" MDI_ROOT "',"
+        "x'6e6174697665',?2,?3,42,43,?4)",-1,&q,NULL)==SQLITE_OK);
+    assert(sqlite3_bind_text(q,1,id,-1,SQLITE_STATIC)==SQLITE_OK);
+    assert(sqlite3_bind_int64(q,2,before.st_dev)==SQLITE_OK);
+    assert(sqlite3_bind_int64(q,3,before.st_ino)==SQLITE_OK);
+    assert(sqlite3_bind_int(q,4,06750)==SQLITE_OK);
+    assert(sqlite3_step(q)==SQLITE_DONE);
+    assert(sqlite3_finalize(q)==SQLITE_OK && sqlite3_close(db)==SQLITE_OK);
+    struct md_inode_store *s=NULL;
+    pid_t pid=fork(); assert(pid>=0);
+    if (!pid) {
+        fault=KILL_COMMITTED; commit_count=0;
+        if (offline) {
+            int root=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+            assert(root>=0 && !flock(root,LOCK_EX|LOCK_NB));
+            assert(!md_database_open(root,"namespace.db",0,&db));
+            sqlite3_wal_hook(db,committed,NULL);
+            assert(!mdi_schema_admit_offline(root,db));
+        } else (void)md_inode_store_open(path,0,&s);
+        _exit(93);
+    }
+    int status;
+    assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+    assert(!md_inode_store_open(path,0,&s));
+    native_value(s);
+    assert(!scalar(s,"SELECT count(*) FROM native_publication"));
+    assert(!fstatat(objects,id,&after,0) && before.st_ino==after.st_ino && before.st_dev==after.st_dev);
+    assert(!fstat(parent,&after) && after.st_mtim.tv_sec==times[1].tv_sec && after.st_mtim.tv_nsec==times[1].tv_nsec);
+    close(parent); close(objects);
+    md_inode_store_close(s);
+    puts("PASS interrupted format-17 file intent and death at the schema commit preserve identity and observed mtime");
+}
 static void baseline(const char *path,int revision,struct md_inode_store *fresh) {
     struct stat before,after; historical(path,revision,&before);
     struct md_inode_store *s=NULL,*other=NULL;
@@ -217,7 +292,12 @@ static void baseline(const char *path,int revision,struct md_inode_store *fresh)
     assert(scalar(s,"SELECT count(*) FROM native_publication")==0);
     same_schema(fresh->db,s->db);
     historical_attributes(s);
-    if (revision>=2) native_value(s);
+    if (revision>=2) {
+        native_value(s);
+        assert(scalar(s,"SELECT count(*) FROM native_cookies WHERE position=1234 AND cookie IN (1,2) "
+            "AND parent='00000000000000000000000000000000'")==2);
+        assert(scalar(s,"SELECT seq FROM sqlite_sequence WHERE name='native_cookies'")==90);
+    }
     md_inode_store_close(s);
     printf("PASS frozen format-17 revision-%d: contents, identities and fresh/upgraded schema equivalence\n",revision);
 }
@@ -439,6 +519,10 @@ int main(int argc,char **argv) {
         snprintf(path,sizeof(path),"%s/revision-%d",argv[1],revision); baseline(path,revision,fresh);
     }
     md_inode_store_close(fresh);
+    for (int offline=0;offline<=1;offline++) {
+        snprintf(path,sizeof(path),"%s/old-intent-%d",argv[1],offline); old_intent(path,0,offline);
+        snprintf(path,sizeof(path),"%s/old-move-%d",argv[1],offline); old_intent(path,1,offline);
+    }
     snprintf(path,sizeof(path),"%s/lightweight",argv[1]); lightweight(path);
     snprintf(path,sizeof(path),"%s/update",argv[1]); update(path);
     snprintf(path,sizeof(path),"%s/full",argv[1]); full(path);

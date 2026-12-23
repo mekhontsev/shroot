@@ -270,8 +270,14 @@ store. These leases protect cooperating live operations; they do not replace a
 persistent image-dependency catalog or prevent external filesystem deletion.
 `maintain STORE` collects unused projections. In an idle writable store it
 retires objects no longer reachable from the root and then removes untracked
-local backings. It preserves shared sources, sealed catalogues and allocation reserves.
-Ordinary store admission and guest IO do not run this scan.
+local backings. It can also return previously published private names to native
+storage when the remaining name, inode identity, metadata and path length all
+permit it. Removing an alias does not by itself guarantee eligibility. In
+particular, a private object whose original catalogue ID cannot be derived
+from its volume and inode keeps its row. Maintenance does not renumber it.
+This is different from restoring a backup to a new, independent store.
+Maintenance preserves shared sources, sealed catalogues and allocation reserves.
+Ordinary store admission, backup and guest IO do not run this compaction.
 `remove STORE` and `remove-layer LAYER` are exclusive offline operations. Their
 caller must first verify persistent dependents. A successful admission renames
 the resource to a deterministic private tombstone before deleting it; repeating
@@ -303,6 +309,15 @@ restore the saved launch policy. Unmarked OCI images use ordinary layer and
 whiteout semantics. Shroot restores a user's literal `.wh.*` files; OCI
 consumers reserve those names for deletions and cannot reproduce them as files.
 Moving a snapshot between executors does not remap its guest UID/GID numbers.
+
+The writable snapshot importer can populate private trees directly. It plans
+eligible owners and directory headers before writing member data, so a child
+preceding its directory in the archive does not require a different layout.
+Shared layers instead need stable catalogue references for independent
+instances and copy-up. A rootfs or PRoot-Distro installation that creates a
+sealed base builds those references directly. Later private writes in an
+instance can use native names without changing the base or its dependencies.
+No private storage selectors are part of the archive.
 
 The layer preserves guest names, hardlinks, symlinks, FIFOs, device numbers,
 mode, UID/GID, POSIX ACLs, file capabilities, supported guest xattrs and

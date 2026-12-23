@@ -52,20 +52,11 @@ int md_inode_store_scope_readonly(struct md_inode_store *s,const struct md_inode
     return r ? r : s->readonly || value;
 }
 
-struct lease_scan { pid_t tid; int leaf, type; };
-static int lease_check(int directory,const char *name,void *data) {
+struct lease_scan { pid_t tid; int type; };
+static int lease_check(int directory,const char *name,const struct stat *st,size_t length,void *data) {
+    (void)length;
     const struct lease_scan *scan=data;
-    struct stat st;
-    if (fstatat(directory,name,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
-    if (S_ISDIR(st.st_mode)) {
-        /* The flat catalogue and native leaves one level below it share the gate. */
-        if (scan->leaf) return -EIO;
-        int fd=openat(directory,name,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
-        struct lease_scan leaves=*scan;
-        leaves.leaf=1;
-        return fd<0 ? -errno : md_directory_consume(fd,lease_check,&leaves);
-    }
-    if (!S_ISREG(st.st_mode)) return 0;
+    if (!S_ISREG(st->st_mode)) return 0;
     int fd=openat(directory,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if (fd<0) return -errno;
     struct f_owner_ex owner={.type=F_OWNER_TID,.pid=scan->tid};
@@ -74,6 +65,16 @@ static int lease_check(int directory,const char *name,void *data) {
     /* Closing this private open description releases the probe lease. Guest
      * opens remain excluded by the store gate, not by persistent file leases. */
     if (close(fd) && !r) r=-errno;
+    return r;
+}
+static int lease_backing(int directory,const char *name,void *data) {
+    struct stat st;
+    if (fstatat(directory,name,&st,AT_SYMLINK_NOFOLLOW)) return -errno;
+    if (!S_ISDIR(st.st_mode)) return lease_check(directory,name,&st,0,data);
+    int fd=openat(directory,name,O_PATH|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return -errno;
+    int r=md_directory_walk(fd,lease_check,data);
+    close(fd);
     return r;
 }
 
@@ -88,8 +89,8 @@ static int check_opens(struct md_inode_store *s,const char *backing,int type) {
     if (!r && sigismember(&pending,SIGIO)) r=-EBUSY;
     int drain=!r;
     if (!r) {
-        struct lease_scan scan={.tid=(pid_t)syscall(SYS_gettid),.leaf=backing!=NULL,.type=type};
-        r=backing ? lease_check(s->objects,backing,&scan) : md_directory_each(s->objects,lease_check,&scan);
+        struct lease_scan scan={.tid=(pid_t)syscall(SYS_gettid),.type=type};
+        r=backing ? lease_backing(s->objects,backing,&scan) : md_directory_each(s->objects,lease_backing,&scan);
     }
     if (drain) {
         /* Nonblocking consumption after all leases are closed. A break attempt
